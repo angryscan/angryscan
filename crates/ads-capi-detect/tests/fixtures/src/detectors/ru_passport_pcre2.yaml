@@ -1,0 +1,31 @@
+key: "ru.passport.pcre2"
+version: "1.0.0"
+severity: "high"
+category: "pii"
+pattern: '(?<=паспорт\s)\d{10}'
+capabilities_required:
+  - "pcre2"
+max_match_bytes: 32
+boundary: "Digit"
+normalizer: "DigitsOnly"
+normalizer_version: 1
+validators:
+  - "NotDegenerate"
+scoring:
+  prior: -1.5
+  report_threshold: 0.7
+  pattern_llr: 2.0
+  field_weights: {}
+  context_weights: {}
+  left_ctx: 32
+  right_ctx: 32
+mask_default:
+  strategy: "Redact"
+  keep_first: 0
+  keep_last: 0
+  mask_char: "*"
+tests:
+  tp:
+    - text: "4509123456"
+  fp:
+    - text: "1111111111"

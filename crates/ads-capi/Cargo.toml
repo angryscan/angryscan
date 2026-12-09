@@ -13,6 +13,19 @@ authors.workspace = true
 name = "angryscan"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
+[features]
+default = []
+ffi-test-hooks = ["ads-capi-detect/ffi-test-hooks"]
+
+[dependencies]
+ads-capi-detect = { version = "0.1.0", path = "../ads-capi-detect" }
+ads-detect = { version = "0.1.0", path = "../ads-detect" }
+ads-pack = { version = "0.1.0", path = "../ads-pack", default-features = false }
+ads-types = { version = "0.1.0", path = "../ads-types" }
+
+[dev-dependencies]
+tempfile = "3"
+
 [lints.rust]
 unsafe_code = "deny"
 missing_debug_implementations = "warn"

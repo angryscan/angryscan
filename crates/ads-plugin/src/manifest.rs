@@ -1,0 +1,783 @@
+//! Module manifest (`manifest.toml`), JSON Schema Draft 2020-12 configuration validation,
+//! UI field descriptor extraction (`x-ads-widget`), and Fluent `.ftl` localization.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs;
+use std::path::Path;
+use std::sync::LazyLock;
+
+use ads_mem::PoolKind;
+use fluent_bundle::FluentResource;
+use fluent_bundle::concurrent::FluentBundle;
+use semver::{Version, VersionReq};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use unic_langid::LanguageIdentifier;
+
+use crate::error::PluginError;
+use crate::native_abi::{
+    ADS_PLUGIN_KIND_ANALYZER, ADS_PLUGIN_KIND_CONNECTOR, ADS_PLUGIN_KIND_ENGINE,
+    ADS_PLUGIN_KIND_EXPORTER, ADS_PLUGIN_KIND_EXTRACTOR, ADS_PLUGIN_KIND_VALIDATOR,
+};
+use crate::supervisor::pool_for_kind;
+
+const MODULE_SCHEMA_JSON: &str = include_str!("../../../spec/schema/module.schema.json");
+
+static MODULE_SCHEMA_VALIDATOR: LazyLock<Result<jsonschema::Validator, String>> =
+    LazyLock::new(|| {
+        let schema_json: Value = serde_json::from_str(MODULE_SCHEMA_JSON)
+            .map_err(|e| format!("internal module.schema.json error: {e}"))?;
+        jsonschema::draft202012::new(&schema_json)
+            .map_err(|e| format!("internal module.schema.json compile error: {e}"))
+    });
+
+/// Module role determining `MemoryGovernor` pool assignment and allowed execution ABIs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[repr(u32)]
+pub enum PluginKind {
+    /// Custom candidate validator (`ADS_PLUGIN_KIND_VALIDATOR = 1`).
+    Validator = ADS_PLUGIN_KIND_VALIDATOR,
+    /// Span/chunk analyzer (`ADS_PLUGIN_KIND_ANALYZER = 2`).
+    Analyzer = ADS_PLUGIN_KIND_ANALYZER,
+    /// Native regex/ML scan engine (`ADS_PLUGIN_KIND_ENGINE = 3`, native-only).
+    Engine = ADS_PLUGIN_KIND_ENGINE,
+    /// Streaming container/format extractor (`ADS_PLUGIN_KIND_EXTRACTOR = 4`).
+    Extractor = ADS_PLUGIN_KIND_EXTRACTOR,
+    /// External data source connector (`ADS_PLUGIN_KIND_CONNECTOR = 5`, native-only).
+    Connector = ADS_PLUGIN_KIND_CONNECTOR,
+    /// External findings/analytics exporter (`ADS_PLUGIN_KIND_EXPORTER = 6`, native-only).
+    Exporter = ADS_PLUGIN_KIND_EXPORTER,
+}
+
+impl PluginKind {
+    /// All six supported module kinds.
+    pub const ALL: [Self; 6] = [
+        Self::Validator,
+        Self::Analyzer,
+        Self::Engine,
+        Self::Extractor,
+        Self::Connector,
+        Self::Exporter,
+    ];
+
+    /// Canonical lowercase manifest string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Validator => "validator",
+            Self::Analyzer => "analyzer",
+            Self::Engine => "engine",
+            Self::Extractor => "extractor",
+            Self::Connector => "connector",
+            Self::Exporter => "exporter",
+        }
+    }
+
+    /// Parses a manifest `kind` string.
+    #[must_use]
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s {
+            "validator" => Some(Self::Validator),
+            "analyzer" => Some(Self::Analyzer),
+            "engine" => Some(Self::Engine),
+            "extractor" => Some(Self::Extractor),
+            "connector" => Some(Self::Connector),
+            "exporter" => Some(Self::Exporter),
+            _ => None,
+        }
+    }
+
+    /// Returns the numeric `ADS_PLUGIN_KIND_*` constant matching `spec/c/ads_plugin.h`.
+    #[must_use]
+    pub const fn as_c_u32(self) -> u32 {
+        self as u32
+    }
+
+    /// Converts a numeric `ADS_PLUGIN_KIND_*` constant (`1..=6`) into [`PluginKind`].
+    #[must_use]
+    pub const fn from_c_u32(value: u32) -> Option<Self> {
+        match value {
+            ADS_PLUGIN_KIND_VALIDATOR => Some(Self::Validator),
+            ADS_PLUGIN_KIND_ANALYZER => Some(Self::Analyzer),
+            ADS_PLUGIN_KIND_ENGINE => Some(Self::Engine),
+            ADS_PLUGIN_KIND_EXTRACTOR => Some(Self::Extractor),
+            ADS_PLUGIN_KIND_CONNECTOR => Some(Self::Connector),
+            ADS_PLUGIN_KIND_EXPORTER => Some(Self::Exporter),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` for kinds that require [`PluginAbi::NativeCAbi`] (`engine`, `connector`, `exporter`).
+    #[must_use]
+    pub const fn requires_native_abi(self) -> bool {
+        matches!(self, Self::Engine | Self::Connector | Self::Exporter)
+    }
+
+    /// Returns the deterministic [`PoolKind`] in `MemoryGovernor` assigned to this module kind.
+    #[must_use]
+    pub const fn pool(self) -> PoolKind {
+        pool_for_kind(self)
+    }
+}
+
+/// Execution ABI declared by a plugin manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum PluginAbi {
+    /// WASM Component Model (`ads:plugin@1.0.0`, `"wasm-wit"`).
+    #[serde(rename = "wasm-wit")]
+    WasmWit,
+    /// Native C11 ABI (`ADS_ABI_V1`, `"native-c-abi"`).
+    #[serde(rename = "native-c-abi")]
+    NativeCAbi,
+}
+
+impl PluginAbi {
+    /// Canonical manifest string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WasmWit => "wasm-wit",
+            Self::NativeCAbi => "native-c-abi",
+        }
+    }
+
+    /// Parses a manifest `abi` string.
+    #[must_use]
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s {
+            "wasm-wit" => Some(Self::WasmWit),
+            "native-c-abi" => Some(Self::NativeCAbi),
+            _ => None,
+        }
+    }
+}
+
+/// Dynamic UI widget hints matching `$defs/uiWidgetKind` in `spec/schema/module.schema.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UiWidget {
+    /// Single-line text input.
+    Text,
+    /// Password input.
+    Password,
+    /// Masked secret input (`"x-ads-widget": "secret"`).
+    Secret,
+    /// Floating-point numeric input.
+    Number,
+    /// Integer numeric input.
+    Integer,
+    /// Boolean checkbox.
+    Boolean,
+    /// Boolean toggle switch.
+    Toggle,
+    /// Selection dropdown (typically paired with `enum`).
+    Select,
+    /// Multi-line text input.
+    Textarea,
+    /// File path picker.
+    File,
+    /// Directory path picker.
+    Directory,
+}
+
+impl UiWidget {
+    /// Parses a `"x-ads-widget"` string value.
+    #[must_use]
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s {
+            "text" => Some(Self::Text),
+            "password" => Some(Self::Password),
+            "secret" => Some(Self::Secret),
+            "number" => Some(Self::Number),
+            "integer" => Some(Self::Integer),
+            "boolean" => Some(Self::Boolean),
+            "toggle" => Some(Self::Toggle),
+            "select" => Some(Self::Select),
+            "textarea" => Some(Self::Textarea),
+            "file" => Some(Self::File),
+            "directory" => Some(Self::Directory),
+            _ => None,
+        }
+    }
+}
+
+/// Extracted UI form field metadata derived from `config.schema.json` and `.ftl` locales.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UiFieldDescriptor {
+    /// Property key in `config.schema.json`.
+    pub key: String,
+    /// JSON Schema `"type"` string, if declared.
+    pub field_type: Option<String>,
+    /// Effective UI widget (explicit `"x-ads-widget"` or inferred from schema type).
+    pub widget: UiWidget,
+    /// Explicit `"x-ads-widget"` hint, if present in the schema.
+    pub explicit_widget: Option<UiWidget>,
+    /// Whether `key` appears in the schema's top-level `"required"` list.
+    pub required: bool,
+    /// Inclusive minimum numeric constraint.
+    pub minimum: Option<f64>,
+    /// Inclusive maximum numeric constraint.
+    pub maximum: Option<f64>,
+    /// Exclusive minimum numeric constraint.
+    pub exclusive_minimum: Option<f64>,
+    /// Exclusive maximum numeric constraint.
+    pub exclusive_maximum: Option<f64>,
+    /// Minimum string length constraint.
+    pub min_length: Option<u64>,
+    /// Maximum string length constraint.
+    pub max_length: Option<u64>,
+    /// Regex pattern constraint.
+    pub pattern: Option<String>,
+    /// Allowed enum values, if specified.
+    pub enum_values: Vec<Value>,
+    /// Default value from schema, if specified.
+    pub default_value: Option<Value>,
+    /// Explicit `"x-ads-i18n-key"` message ID, if declared.
+    pub i18n_key: Option<String>,
+    /// Localized field label (with `"en"` and schema fallback).
+    pub label: String,
+    /// Localized field description (with `"en"` and schema fallback), if available.
+    pub description: Option<String>,
+}
+
+struct LocaleBundle {
+    bundle: FluentBundle<FluentResource>,
+}
+
+impl fmt::Debug for LocaleBundle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocaleBundle").finish_non_exhaustive()
+    }
+}
+
+/// Loaded Fluent `.ftl` localization bundles for a plugin module.
+#[derive(Debug, Default)]
+pub struct PluginLocales {
+    bundles: BTreeMap<String, LocaleBundle>,
+}
+
+impl PluginLocales {
+    /// Parses a map of `locale_tag -> ftl_source` into validated Fluent bundles.
+    pub fn from_ftl_map(entries: BTreeMap<String, String>) -> Result<Self, PluginError> {
+        let mut bundles = BTreeMap::new();
+        for (tag, source) in entries {
+            let langid: LanguageIdentifier =
+                tag.parse().map_err(|e| PluginError::InvalidLocale {
+                    locale: tag.clone(),
+                    details: format!("invalid BCP-47 tag: {e}"),
+                })?;
+            let canonical = langid.to_string();
+            if bundles.contains_key(&canonical) {
+                return Err(PluginError::InvalidLocale {
+                    locale: canonical,
+                    details: String::from("duplicate canonical locale tag"),
+                });
+            }
+            let resource = FluentResource::try_new(source).map_err(|(_, errs)| {
+                PluginError::InvalidLocale {
+                    locale: canonical.clone(),
+                    details: format!("Fluent parse errors: {errs:?}"),
+                }
+            })?;
+            let mut bundle = FluentBundle::new_concurrent(vec![langid]);
+            bundle
+                .add_resource(resource)
+                .map_err(|errs| PluginError::InvalidLocale {
+                    locale: canonical.clone(),
+                    details: format!("Fluent bundle error: {errs:?}"),
+                })?;
+            bundles.insert(canonical, LocaleBundle { bundle });
+        }
+        Ok(Self { bundles })
+    }
+
+    /// Loads all `*.ftl` files from a directory (`ru.ftl`, `en.ftl`, ...).
+    pub fn from_dir(dir: &Path) -> Result<Self, PluginError> {
+        if !dir.is_dir() {
+            return Ok(Self::default());
+        }
+        let mut entries = BTreeMap::new();
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_file()
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("ftl"))
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+            {
+                let content = fs::read_to_string(&path)?;
+                entries.insert(stem.to_owned(), content);
+            }
+        }
+        Self::from_ftl_map(entries)
+    }
+
+    /// Returns the sorted list of loaded canonical locale tags.
+    #[must_use]
+    pub fn locales(&self) -> Vec<&str> {
+        self.bundles.keys().map(String::as_str).collect()
+    }
+
+    /// Resolves a Fluent message value for `locale`, falling back to language-only and `"en"`.
+    #[must_use]
+    pub fn localize(&self, locale: &str, message_id: &str) -> Option<String> {
+        self.resolve_with_fallback(locale, |bundle| {
+            let msg = bundle.get_message(message_id)?;
+            let pattern = msg.value()?;
+            let mut errors = Vec::new();
+            Some(
+                bundle
+                    .format_pattern(pattern, None, &mut errors)
+                    .into_owned(),
+            )
+        })
+    }
+
+    /// Resolves a Fluent message attribute (such as `.description`) for `locale`, falling back to `"en"`.
+    #[must_use]
+    pub fn localize_attribute(
+        &self,
+        locale: &str,
+        message_id: &str,
+        attr_id: &str,
+    ) -> Option<String> {
+        self.resolve_with_fallback(locale, |bundle| {
+            let msg = bundle.get_message(message_id)?;
+            let attr = msg.get_attribute(attr_id)?;
+            let mut errors = Vec::new();
+            Some(
+                bundle
+                    .format_pattern(attr.value(), None, &mut errors)
+                    .into_owned(),
+            )
+        })
+    }
+
+    fn resolve_with_fallback<F>(&self, locale: &str, mut lookup: F) -> Option<String>
+    where
+        F: FnMut(&FluentBundle<FluentResource>) -> Option<String>,
+    {
+        if let Some(entry) = self.bundles.get(locale)
+            && let Some(val) = lookup(&entry.bundle)
+        {
+            return Some(val);
+        }
+
+        let mut fallback_to_en = locale != "en";
+        if let Ok(parsed) = locale.parse::<LanguageIdentifier>() {
+            let canonical = parsed.to_string();
+            if canonical != locale
+                && let Some(entry) = self.bundles.get(&canonical)
+                && let Some(val) = lookup(&entry.bundle)
+            {
+                return Some(val);
+            }
+            let lang_only = parsed.language.as_str();
+            if lang_only != locale
+                && lang_only != canonical
+                && let Some(entry) = self.bundles.get(lang_only)
+                && let Some(val) = lookup(&entry.bundle)
+            {
+                return Some(val);
+            }
+            if canonical == "en" || lang_only == "en" {
+                fallback_to_en = false;
+            }
+        }
+
+        if fallback_to_en && let Some(entry) = self.bundles.get("en") {
+            return lookup(&entry.bundle);
+        }
+
+        None
+    }
+}
+
+/// Compiled JSON Schema Draft 2020-12 validator and UI metadata extractor for `config.schema.json`.
+pub struct ConfigSchema {
+    raw: Value,
+    validator: jsonschema::Validator,
+}
+
+impl fmt::Debug for ConfigSchema {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConfigSchema")
+            .field("raw", &self.raw)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ConfigSchema {
+    /// Parses and compiles a `config.schema.json` string using Draft 2020-12.
+    pub fn from_json_str(schema_json: &str) -> Result<Self, PluginError> {
+        let value: Value = serde_json::from_str(schema_json)
+            .map_err(|e| PluginError::InvalidConfigSchema(format!("JSON parse error: {e}")))?;
+        Self::from_value(value)
+    }
+
+    /// Compiles a parsed JSON Schema value using Draft 2020-12 and validates `x-ads-widget` hints.
+    pub fn from_value(schema: Value) -> Result<Self, PluginError> {
+        if !schema.is_object() {
+            return Err(PluginError::InvalidConfigSchema(String::from(
+                "config schema root must be a JSON object",
+            )));
+        }
+        validate_ui_hints(&schema)?;
+
+        let validator = jsonschema::draft202012::new(&schema)
+            .map_err(|e| PluginError::InvalidConfigSchema(format!("schema compile error: {e}")))?;
+        Ok(Self {
+            raw: schema,
+            validator,
+        })
+    }
+
+    /// Returns the underlying JSON Schema value.
+    #[must_use]
+    pub const fn as_value(&self) -> &Value {
+        &self.raw
+    }
+
+    /// Parses and validates a JSON configuration string against this schema.
+    pub fn validate_json_str(&self, config_json: &str) -> Result<Value, PluginError> {
+        let value: Value = serde_json::from_str(config_json).map_err(|e| {
+            PluginError::ConfigValidationFailed(vec![format!("invalid JSON config: {e}")])
+        })?;
+        self.validate_value(&value)?;
+        Ok(value)
+    }
+
+    /// Validates a parsed JSON configuration value against this schema.
+    pub fn validate_value(&self, config: &Value) -> Result<(), PluginError> {
+        let errors: Vec<String> = self
+            .validator
+            .iter_errors(config)
+            .map(|e| format!("{}: {e}", e.instance_path()))
+            .collect();
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(PluginError::ConfigValidationFailed(errors))
+        }
+    }
+
+    /// Extracts dynamic UI field descriptors from `"properties"` with constraints and `.ftl` labels.
+    pub fn ui_descriptors(
+        &self,
+        locales: Option<&PluginLocales>,
+        locale: &str,
+    ) -> Result<Vec<UiFieldDescriptor>, PluginError> {
+        let required_set = self
+            .raw
+            .get("required")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect::<BTreeSet<_>>()
+            })
+            .unwrap_or_default();
+
+        let Some(props) = self.raw.get("properties").and_then(Value::as_object) else {
+            return Ok(Vec::new());
+        };
+
+        let mut fields = Vec::with_capacity(props.len());
+        for (key, prop_val) in props {
+            let Some(prop_obj) = prop_val.as_object() else {
+                return Err(PluginError::InvalidConfigSchema(format!(
+                    "property '{key}' schema must be a JSON object"
+                )));
+            };
+
+            let field_type = prop_obj
+                .get("type")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let explicit_widget = parse_ui_widget_hint(key, prop_obj)?;
+
+            let enum_values = prop_obj
+                .get("enum")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+
+            let widget = explicit_widget.unwrap_or(if enum_values.is_empty() {
+                match field_type.as_deref() {
+                    Some("integer") => UiWidget::Integer,
+                    Some("number") => UiWidget::Number,
+                    Some("boolean") => UiWidget::Boolean,
+                    _ => UiWidget::Text,
+                }
+            } else {
+                UiWidget::Select
+            });
+
+            let i18n_key = prop_obj
+                .get("x-ads-i18n-key")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+
+            let label = resolve_label(locales, locale, key, i18n_key.as_deref(), prop_obj);
+            let description =
+                resolve_description(locales, locale, key, i18n_key.as_deref(), prop_obj);
+
+            fields.push(UiFieldDescriptor {
+                key: key.clone(),
+                field_type,
+                widget,
+                explicit_widget,
+                required: required_set.contains(key),
+                minimum: prop_obj.get("minimum").and_then(Value::as_f64),
+                maximum: prop_obj.get("maximum").and_then(Value::as_f64),
+                exclusive_minimum: prop_obj.get("exclusiveMinimum").and_then(Value::as_f64),
+                exclusive_maximum: prop_obj.get("exclusiveMaximum").and_then(Value::as_f64),
+                min_length: prop_obj.get("minLength").and_then(Value::as_u64),
+                max_length: prop_obj.get("maxLength").and_then(Value::as_u64),
+                pattern: prop_obj
+                    .get("pattern")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                enum_values,
+                default_value: prop_obj.get("default").cloned(),
+                i18n_key,
+                label,
+                description,
+            });
+        }
+
+        Ok(fields)
+    }
+}
+
+fn parse_ui_widget_hint(
+    key: &str,
+    prop_obj: &serde_json::Map<String, Value>,
+) -> Result<Option<UiWidget>, PluginError> {
+    let Some(widget_val) = prop_obj.get("x-ads-widget") else {
+        return Ok(None);
+    };
+    let s = widget_val.as_str().ok_or_else(|| {
+        PluginError::InvalidConfigSchema(format!("property '{key}' x-ads-widget must be a string"))
+    })?;
+    let widget = UiWidget::parse_str(s).ok_or_else(|| {
+        PluginError::InvalidConfigSchema(format!("property '{key}' has unknown x-ads-widget '{s}'"))
+    })?;
+    Ok(Some(widget))
+}
+
+fn validate_ui_hints(schema: &Value) -> Result<(), PluginError> {
+    let Some(props) = schema.get("properties").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    for (key, prop) in props {
+        let Some(prop_obj) = prop.as_object() else {
+            return Err(PluginError::InvalidConfigSchema(format!(
+                "property '{key}' schema must be a JSON object"
+            )));
+        };
+        let _ = parse_ui_widget_hint(key, prop_obj)?;
+        if let Some(i18n_val) = prop_obj.get("x-ads-i18n-key") {
+            let Some(s) = i18n_val.as_str() else {
+                return Err(PluginError::InvalidConfigSchema(format!(
+                    "property '{key}' x-ads-i18n-key must be a string"
+                )));
+            };
+            if s.is_empty() {
+                return Err(PluginError::InvalidConfigSchema(format!(
+                    "property '{key}' x-ads-i18n-key cannot be empty"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resolve_label(
+    locales: Option<&PluginLocales>,
+    locale: &str,
+    key: &str,
+    i18n_key: Option<&str>,
+    prop_obj: &serde_json::Map<String, Value>,
+) -> String {
+    if let Some(loc) = locales {
+        if let Some(msg_id) = i18n_key
+            && let Some(text) = loc.localize(locale, msg_id)
+        {
+            return text;
+        }
+        let label_key = format!("{key}-label");
+        if let Some(text) = loc
+            .localize(locale, &label_key)
+            .or_else(|| loc.localize(locale, key))
+        {
+            return text;
+        }
+    }
+    prop_obj
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or(key)
+        .to_owned()
+}
+
+fn resolve_description(
+    locales: Option<&PluginLocales>,
+    locale: &str,
+    key: &str,
+    i18n_key: Option<&str>,
+    prop_obj: &serde_json::Map<String, Value>,
+) -> Option<String> {
+    if let Some(loc) = locales {
+        if let Some(msg_id) = i18n_key
+            && let Some(text) = loc
+                .localize_attribute(locale, msg_id, "description")
+                .or_else(|| loc.localize(locale, &format!("{msg_id}-description")))
+        {
+            return Some(text);
+        }
+        if let Some(text) = loc
+            .localize_attribute(locale, key, "description")
+            .or_else(|| loc.localize(locale, &format!("{key}-description")))
+        {
+            return Some(text);
+        }
+    }
+    prop_obj
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+#[derive(Debug, Deserialize)]
+struct RawManifest {
+    id: String,
+    version: String,
+    kind: PluginKind,
+    abi: PluginAbi,
+    license: String,
+    requires_core: String,
+    capabilities: Vec<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    config_schema: Option<Value>,
+}
+
+/// Validated `manifest.toml` descriptor for a Plugin ABI v1 module.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginManifest {
+    /// Unique module identifier.
+    pub id: String,
+    /// Module semantic version.
+    pub version: Version,
+    /// Module role (`validator | analyzer | engine | extractor | connector | exporter`).
+    pub kind: PluginKind,
+    /// Execution ABI (`wasm-wit | native-c-abi`).
+    pub abi: PluginAbi,
+    /// SPDX license identifier or expression.
+    pub license: String,
+    /// Compatible ADS core host `SemVer` requirement range.
+    pub requires_core: VersionReq,
+    /// Declared module capabilities.
+    pub capabilities: Vec<String>,
+    /// Optional human-readable description.
+    pub description: Option<String>,
+    /// Optional embedded JSON Schema configuration descriptor.
+    pub config_schema: Option<Value>,
+}
+
+impl PluginManifest {
+    /// Parses `manifest.toml`, validates against `spec/schema/module.schema.json`, checks
+    /// `kind`/`abi` rules, and verifies `requires_core` compatibility against `host_core_version`.
+    pub fn from_toml_str(toml_str: &str, host_core_version: &Version) -> Result<Self, PluginError> {
+        let manifest = Self::from_toml_unchecked_core(toml_str)?;
+        manifest.check_core_compatibility(host_core_version)?;
+        Ok(manifest)
+    }
+
+    /// Parses and validates `manifest.toml` without checking `host_core_version`.
+    pub fn from_toml_unchecked_core(toml_str: &str) -> Result<Self, PluginError> {
+        let toml_val: toml::Value = toml::from_str(toml_str)
+            .map_err(|e| PluginError::InvalidManifest(format!("TOML parse error: {e}")))?;
+        let json_val = serde_json::to_value(&toml_val)
+            .map_err(|e| PluginError::InvalidManifest(format!("JSON conversion error: {e}")))?;
+
+        // Check `kind` + `abi` compatibility before `module.schema.json`'s `if/then` rule so
+        // callers deterministically receive `IncompatibleAbiForKind`.
+        if let (Some(kind_str), Some(abi_str)) = (
+            json_val.get("kind").and_then(Value::as_str),
+            json_val.get("abi").and_then(Value::as_str),
+        ) && let (Some(kind), Some(abi)) = (
+            PluginKind::parse_str(kind_str),
+            PluginAbi::parse_str(abi_str),
+        ) && kind.requires_native_abi()
+            && abi != PluginAbi::NativeCAbi
+        {
+            return Err(PluginError::IncompatibleAbiForKind { kind, abi });
+        }
+
+        let validator = MODULE_SCHEMA_VALIDATOR
+            .as_ref()
+            .map_err(|msg| PluginError::InvalidManifest(msg.clone()))?;
+
+        let schema_errors: Vec<String> = validator
+            .iter_errors(&json_val)
+            .map(|e| format!("{}: {e}", e.instance_path()))
+            .collect();
+        if !schema_errors.is_empty() {
+            return Err(PluginError::InvalidManifest(schema_errors.join("; ")));
+        }
+
+        let raw: RawManifest = serde_json::from_value(json_val)
+            .map_err(|e| PluginError::InvalidManifest(format!("manifest decode error: {e}")))?;
+
+        let version = Version::parse(&raw.version).map_err(|e| {
+            PluginError::InvalidManifest(format!("invalid version '{}': {e}", raw.version))
+        })?;
+        let requires_core = VersionReq::parse(&raw.requires_core).map_err(|e| {
+            PluginError::InvalidManifest(format!(
+                "invalid requires_core '{}': {e}",
+                raw.requires_core
+            ))
+        })?;
+
+        if let Some(ref cfg_schema) = raw.config_schema {
+            let _ = ConfigSchema::from_value(cfg_schema.clone())?;
+        }
+
+        Ok(Self {
+            id: raw.id,
+            version,
+            kind: raw.kind,
+            abi: raw.abi,
+            license: raw.license,
+            requires_core,
+            capabilities: raw.capabilities,
+            description: raw.description,
+            config_schema: raw.config_schema,
+        })
+    }
+
+    /// Checks whether `host_core_version` satisfies `self.requires_core`.
+    pub fn check_core_compatibility(&self, host_core_version: &Version) -> Result<(), PluginError> {
+        if !self.requires_core.matches(host_core_version) {
+            return Err(PluginError::IncompatibleCoreVersion {
+                required: self.requires_core.to_string(),
+                host: host_core_version.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Returns the assigned `MemoryGovernor` pool for this module's `kind`.
+    #[must_use]
+    pub const fn pool(&self) -> PoolKind {
+        self.kind.pool()
+    }
+}

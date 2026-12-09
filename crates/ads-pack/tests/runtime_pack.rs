@@ -1,0 +1,941 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use ads_mask::{MaskConfig, MaskStrategy};
+use ads_pack::{
+    ADSPACK_MAGIC, OverlayDiagnostic, OverlayResolver, Pack, PackError, PackLoadLimits,
+    PackSourceKind, TrustStore, compute_pack_key_id, parse_pubkey_hex,
+};
+use ads_pattern::{BoundaryRule, BoundarySpec};
+use ads_types::{DetectorId, MAX_DETECTORS, Normalizer, Severity};
+use ads_validate::{BinTable, DictionaryProvider, InMemoryDictionaryProvider, ValidatorSpec};
+use ciborium::cbor;
+use ed25519_dalek::{Signer, SigningKey};
+use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+use semver::Version;
+
+fn signing_key_from_byte(seed_byte: u8) -> SigningKey {
+    SigningKey::from_bytes(&[seed_byte; 32])
+}
+
+fn pack_cbor_detector(
+    key: &str,
+    version: &str,
+    pattern: &str,
+    capabilities_required: &[&str],
+    max_match_bytes: Option<u64>,
+    normalizer_version: u64,
+    validators: &[ValidatorSpec],
+) -> ciborium::Value {
+    let caps: Vec<ciborium::Value> = capabilities_required
+        .iter()
+        .map(|s| ciborium::Value::Text((*s).to_owned()))
+        .collect();
+    let validators_val = ciborium::Value::serialized(&validators.to_vec()).unwrap();
+    let boundary_val =
+        ciborium::Value::serialized(&BoundaryRule::symmetric(BoundarySpec::Digit)).unwrap();
+    let mask_val = ciborium::Value::serialized(&MaskConfig {
+        strategy: MaskStrategy::PreserveFormat,
+        keep_first: 4,
+        keep_last: 4,
+        mask_char: '*',
+    })
+    .unwrap();
+    let max_mb_val = match max_match_bytes {
+        Some(n) => ciborium::Value::Integer(n.into()),
+        None => ciborium::Value::Null,
+    };
+
+    cbor!({
+        "key" => key,
+        "version" => version,
+        "severity" => "high",
+        "category" => "pii",
+        "pattern" => pattern,
+        "capabilities_required" => caps,
+        "max_match_bytes" => max_mb_val,
+        "boundary" => boundary_val,
+        "normalizer" => "DigitsOnly",
+        "normalizer_version" => normalizer_version,
+        "validators" => validators_val,
+        "scoring" => {
+            "prior" => -2.0,
+            "report_threshold" => 0.7,
+            "pattern_llr" => 1.5,
+            "field_weights" => { "pan" => 3.0 },
+            "context_weights" => { "card" => 1.5 },
+            "left_ctx" => 64,
+            "right_ctx" => 64
+        },
+        "mask_default" => mask_val
+    })
+    .unwrap()
+}
+
+fn build_cbor_payload(
+    pack_version: &str,
+    detectors: &[ciborium::Value],
+    dictionaries: &InMemoryDictionaryProvider,
+    locales: &BTreeMap<&str, &str>,
+) -> Vec<u8> {
+    let dict_val = ciborium::Value::serialized(dictionaries).unwrap();
+    let locales_val = ciborium::Value::serialized(locales).unwrap();
+    let payload = cbor!({
+        "pack_version" => pack_version,
+        "detectors" => detectors,
+        "dictionaries" => dict_val,
+        "locales" => locales_val
+    })
+    .unwrap();
+    let mut out = Vec::new();
+    ciborium::into_writer(&payload, &mut out).unwrap();
+    out
+}
+
+fn sign_adspack_container(
+    sk: &SigningKey,
+    header_ext: &[u8],
+    flags: u32,
+    uncompressed_len_override: Option<u64>,
+    compressed_len_override: Option<u64>,
+    compressed_payload: &[u8],
+    uncompressed_len_actual: u64,
+) -> Vec<u8> {
+    let vk = sk.verifying_key();
+    let key_id = compute_pack_key_id(vk.as_bytes());
+    let header_len = u32::try_from(64 + header_ext.len()).unwrap();
+    let uncompressed_len = uncompressed_len_override.unwrap_or(uncompressed_len_actual);
+    let compressed_len = compressed_len_override.unwrap_or(compressed_payload.len() as u64);
+
+    let mut header = Vec::with_capacity(64 + header_ext.len());
+    header.extend_from_slice(ADSPACK_MAGIC);
+    header.extend_from_slice(&header_len.to_le_bytes());
+    header.extend_from_slice(&flags.to_le_bytes());
+    header.extend_from_slice(&key_id);
+    header.extend_from_slice(&uncompressed_len.to_le_bytes());
+    header.extend_from_slice(&compressed_len.to_le_bytes());
+    header.extend_from_slice(header_ext);
+
+    let mut signed_msg = Vec::with_capacity(header.len() + compressed_payload.len());
+    signed_msg.extend_from_slice(&header);
+    signed_msg.extend_from_slice(compressed_payload);
+    let sig = sk.sign(&signed_msg);
+
+    let mut out = Vec::with_capacity(header.len() + 64 + compressed_payload.len());
+    out.extend_from_slice(&header);
+    out.extend_from_slice(&sig.to_bytes());
+    out.extend_from_slice(compressed_payload);
+    out
+}
+
+fn build_signed_pack_bytes(
+    sk: &SigningKey,
+    pack_version: &str,
+    detectors: &[ciborium::Value],
+    dictionaries: &InMemoryDictionaryProvider,
+    locales: &BTreeMap<&str, &str>,
+) -> Vec<u8> {
+    let cbor = build_cbor_payload(pack_version, detectors, dictionaries, locales);
+    let compressed = compress_to_vec(cbor.as_slice(), CompressionLevel::Fastest);
+    sign_adspack_container(sk, &[], 0, None, None, &compressed, cbor.len() as u64)
+}
+
+#[test]
+fn valid_pack_roundtrip_deterministic_ids_and_fluent_localization() {
+    let sk = signing_key_from_byte(7);
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(sk.verifying_key().as_bytes()).unwrap();
+
+    let mut dicts = InMemoryDictionaryProvider::new();
+    dicts.insert_bin_table("card_bins", BinTable::from_entries(["427638", "546938"]));
+
+    let mut locales = BTreeMap::new();
+    locales.insert(
+        "en",
+        "card-title = Bank Card\ngreeting = Hello, { $name }!\n",
+    );
+    locales.insert("ru", "card-title = Банковская карта\n");
+
+    // Deliberately unsorted input order: zeta first, alpha second.
+    let d_zeta = pack_cbor_detector("zeta.inn", "1.0.0", r"\d{12}", &[], None, 1, &[]);
+    let d_alpha = pack_cbor_detector(
+        "alpha.card",
+        "1.2.3",
+        r"\d{16}",
+        &[],
+        None,
+        1,
+        &[
+            ValidatorSpec::BinTableLookup {
+                dict_ref: "card_bins".to_owned(),
+                prefix_lens: None,
+            },
+            ValidatorSpec::Luhn,
+        ],
+    );
+
+    let bytes = build_signed_pack_bytes(&sk, "2.0.0", &[d_zeta, d_alpha], &dicts, &locales);
+    let pack = Pack::from_bytes(&bytes, &trust, &PackLoadLimits::default()).unwrap();
+
+    assert_eq!(pack.pack_version(), &Version::new(2, 0, 0));
+    assert_eq!(pack.detector_count(), 2);
+    assert_eq!(pack.find_detector("alpha.card"), Some(DetectorId(0)));
+    assert_eq!(pack.find_detector("zeta.inn"), Some(DetectorId(1)));
+    assert_eq!(pack.find_detector("missing"), None);
+
+    let alpha = pack.detector(DetectorId(0)).unwrap();
+    assert_eq!(alpha.key, "alpha.card");
+    assert_eq!(alpha.normalizer, Normalizer::DigitsOnly);
+    assert_eq!(alpha.severity, Severity::High);
+    assert!(
+        pack.dictionaries()
+            .bin_table("card_bins")
+            .unwrap()
+            .contains(b"427638")
+    );
+
+    assert_eq!(
+        pack.localize("ru", "card-title").as_deref(),
+        Some("Банковская карта")
+    );
+    assert_eq!(
+        pack.localize("en", "card-title").as_deref(),
+        Some("Bank Card")
+    );
+    // Fallback from "ru" (missing "greeting") or unknown locale "de" to "en"
+    assert_eq!(
+        pack.localize("de", "card-title").as_deref(),
+        Some("Bank Card")
+    );
+    assert!(pack.localize("ru", "greeting").unwrap().contains("Hello"));
+    assert_eq!(pack.localize("en", "nonexistent"), None);
+}
+
+#[test]
+fn load_file_works_and_returns_io_error_on_missing() {
+    let sk = signing_key_from_byte(11);
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(sk.verifying_key().as_bytes()).unwrap();
+
+    let det = pack_cbor_detector("ru.inn", "1.0.0", r"\d{12}", &[], None, 1, &[]);
+    let bytes = build_signed_pack_bytes(
+        &sk,
+        "1.0.0",
+        &[det],
+        &InMemoryDictionaryProvider::default(),
+        &BTreeMap::new(),
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.adspack");
+    std::fs::write(&path, &bytes).unwrap();
+
+    let pack = Pack::load_file(&path, &trust, &PackLoadLimits::default()).unwrap();
+    assert_eq!(pack.detector_count(), 1);
+
+    let err = Pack::load_file(
+        dir.path().join("missing.adspack"),
+        &trust,
+        &PackLoadLimits::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, PackError::Io(_)));
+
+    // Oversized file relative to PackLoadLimits must fail via load_file without unbounded read
+    let small_limits = PackLoadLimits {
+        max_compressed_pack_bytes: 16,
+        ..PackLoadLimits::default()
+    };
+    let too_big_err = Pack::load_file(&path, &trust, &small_limits).unwrap_err();
+    assert!(matches!(too_big_err, PackError::PackTooLarge { .. }));
+
+    // Trailing bytes on disk must return TrailingBytes even when exceeding container length
+    let trailing_path = dir.path().join("trailing.adspack");
+    let mut with_trailing = bytes;
+    with_trailing.extend_from_slice(&[0xAA; 128]);
+    std::fs::write(&trailing_path, &with_trailing).unwrap();
+    let trailing_err =
+        Pack::load_file(&trailing_path, &trust, &PackLoadLimits::default()).unwrap_err();
+    assert!(matches!(trailing_err, PackError::TrailingBytes));
+}
+
+#[test]
+fn canonicalizes_locale_tags_and_rejects_duplicate_canonical_locales() {
+    let sk = signing_key_from_byte(15);
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(sk.verifying_key().as_bytes()).unwrap();
+    let det = pack_cbor_detector("ru.inn", "1.0.0", r"\d{12}", &[], None, 1, &[]);
+
+    // Non-canonical "EN" in payload should canonicalize to "en" and resolve "en" / "EN" / "fr" fallback
+    let mut locales = BTreeMap::new();
+    locales.insert("EN", "msg = Hello\n");
+    let bytes = build_signed_pack_bytes(
+        &sk,
+        "1.0.0",
+        std::slice::from_ref(&det),
+        &InMemoryDictionaryProvider::default(),
+        &locales,
+    );
+    let pack = Pack::from_bytes(&bytes, &trust, &PackLoadLimits::default()).unwrap();
+    assert_eq!(pack.locales(), vec!["en"]);
+    assert_eq!(pack.localize("EN", "msg").as_deref(), Some("Hello"));
+    assert_eq!(pack.localize("en", "msg").as_deref(), Some("Hello"));
+    assert_eq!(pack.localize("fr", "msg").as_deref(), Some("Hello"));
+
+    // Duplicate canonical locales ("en" and "EN") must fail with CorruptCbor
+    let mut dup_locales = BTreeMap::new();
+    dup_locales.insert("en", "msg = One\n");
+    dup_locales.insert("EN", "msg = Two\n");
+    let dup_bytes = build_signed_pack_bytes(
+        &sk,
+        "1.0.0",
+        &[det],
+        &InMemoryDictionaryProvider::default(),
+        &dup_locales,
+    );
+    let err = Pack::from_bytes(&dup_bytes, &trust, &PackLoadLimits::default()).unwrap_err();
+    assert!(matches!(err, PackError::CorruptCbor(_)));
+}
+
+#[test]
+fn pre_decompression_header_and_limit_errors() {
+    let sk = signing_key_from_byte(3);
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(sk.verifying_key().as_bytes()).unwrap();
+
+    let det = pack_cbor_detector("ru.inn", "1.0.0", r"\d{12}", &[], None, 1, &[]);
+    let valid = build_signed_pack_bytes(
+        &sk,
+        "1.0.0",
+        &[det],
+        &InMemoryDictionaryProvider::default(),
+        &BTreeMap::new(),
+    );
+
+    // 1. Truncated (< 64 bytes)
+    let err = Pack::from_bytes(&valid[..63], &trust, &PackLoadLimits::default()).unwrap_err();
+    assert!(matches!(err, PackError::Truncated));
+
+    // 2. Wrong magic -> MalformedHeader
+    let mut bad_magic = valid.clone();
+    bad_magic[0..5].copy_from_slice(b"NOPE!");
+    assert!(matches!(
+        Pack::from_bytes(&bad_magic, &trust, &PackLoadLimits::default()).unwrap_err(),
+        PackError::MalformedHeader(_)
+    ));
+
+    // 3. header_len < 64 -> MalformedHeader
+    let mut small_hdr = valid.clone();
+    small_hdr[8..12].copy_from_slice(&63u32.to_le_bytes());
+    assert!(matches!(
+        Pack::from_bytes(&small_hdr, &trust, &PackLoadLimits::default()).unwrap_err(),
+        PackError::MalformedHeader(_)
+    ));
+
+    // 4. header_len > max_header_len -> MalformedHeader
+    let mut big_hdr = valid.clone();
+    big_hdr[8..12].copy_from_slice(&(65 * 1024u32).to_le_bytes());
+    assert!(matches!(
+        Pack::from_bytes(&big_hdr, &trust, &PackLoadLimits::default()).unwrap_err(),
+        PackError::MalformedHeader(_)
+    ));
+
+    // 5. flags != 0 -> UnsupportedFlags
+    let mut bad_flags = valid.clone();
+    bad_flags[12..16].copy_from_slice(&1u32.to_le_bytes());
+    assert!(matches!(
+        Pack::from_bytes(&bad_flags, &trust, &PackLoadLimits::default()).unwrap_err(),
+        PackError::UnsupportedFlags(1)
+    ));
+
+    // 6. compressed_len > max_compressed_pack_bytes BEFORE signature / ruzstd
+    // Even with unknown key_id and invalid signature, PackTooLarge must trigger first!
+    let mut too_large_hdr = valid.clone();
+    too_large_hdr[16..48].fill(0xAA); // unknown key_id
+    too_large_hdr[56..64].copy_from_slice(&(100u64).to_le_bytes());
+    let small_limits = PackLoadLimits {
+        max_compressed_pack_bytes: 50,
+        ..PackLoadLimits::default()
+    };
+    assert!(matches!(
+        Pack::from_bytes(&too_large_hdr, &trust, &small_limits).unwrap_err(),
+        PackError::PackTooLarge { .. }
+    ));
+
+    // 7. Truncated payload (< expected_total)
+    assert!(matches!(
+        Pack::from_bytes(
+            &valid[..valid.len() - 1],
+            &trust,
+            &PackLoadLimits::default()
+        )
+        .unwrap_err(),
+        PackError::Truncated
+    ));
+
+    // 8. Trailing bytes (> expected_total)
+    let mut trailing = valid.clone();
+    trailing.push(0x00);
+    assert!(matches!(
+        Pack::from_bytes(&trailing, &trust, &PackLoadLimits::default()).unwrap_err(),
+        PackError::TrailingBytes
+    ));
+}
+
+#[test]
+fn unknown_key_and_invalid_signature_checked_before_ruzstd() {
+    let sk = signing_key_from_byte(5);
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(sk.verifying_key().as_bytes()).unwrap();
+
+    // Non-zstd garbage payload! If ruzstd were ever called, it would fail with CorruptCbor,
+    // NOT UnknownSigningKey / InvalidSignature.
+    let garbage_payload = b"NOT_A_ZSTD_STREAM_AT_ALL_1234567890";
+
+    // Unknown signing key (valid signature by untrusted key, garbage zstd)
+    let untrusted_sk = signing_key_from_byte(99);
+    let untrusted_blob =
+        sign_adspack_container(&untrusted_sk, &[], 0, None, None, garbage_payload, 10);
+    assert!(matches!(
+        Pack::from_bytes(&untrusted_blob, &trust, &PackLoadLimits::default()).unwrap_err(),
+        PackError::UnknownSigningKey(_)
+    ));
+
+    // Known key, valid container over garbage payload, flip 1 byte in payload -> InvalidSignature before ruzstd!
+    let mut signed_garbage = sign_adspack_container(&sk, &[], 0, None, None, garbage_payload, 10);
+    let last = signed_garbage.len() - 1;
+    signed_garbage[last] ^= 0xFF;
+    assert!(matches!(
+        Pack::from_bytes(&signed_garbage, &trust, &PackLoadLimits::default()).unwrap_err(),
+        PackError::InvalidSignature
+    ));
+}
+
+#[test]
+fn decompression_limits_length_mismatch_and_cbor_validation_errors() {
+    let sk = signing_key_from_byte(12);
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(sk.verifying_key().as_bytes()).unwrap();
+
+    // Decompressed limit exceeded during streaming ruzstd
+    let det = pack_cbor_detector("ru.inn", "1.0.0", r"\d{12}", &[], None, 1, &[]);
+    let cbor = build_cbor_payload(
+        "1.0.0",
+        std::slice::from_ref(&det),
+        &InMemoryDictionaryProvider::default(),
+        &BTreeMap::new(),
+    );
+    let compressed = compress_to_vec(cbor.as_slice(), CompressionLevel::Fastest);
+    // Even if header lies about uncompressed_len = 10, streaming limit catches it!
+    let signed_bomb = sign_adspack_container(&sk, &[], 0, Some(10), None, &compressed, 10);
+    let tiny_decomp_limit = PackLoadLimits {
+        max_decompressed_pack_bytes: 32,
+        ..PackLoadLimits::default()
+    };
+    assert!(matches!(
+        Pack::from_bytes(&signed_bomb, &trust, &tiny_decomp_limit).unwrap_err(),
+        PackError::PackTooLarge { .. }
+    ));
+
+    // LengthMismatch when uncompressed_len != actual decompressed length
+    let wrong_len = sign_adspack_container(
+        &sk,
+        &[],
+        0,
+        Some(cbor.len() as u64 + 1),
+        None,
+        &compressed,
+        0,
+    );
+    assert!(matches!(
+        Pack::from_bytes(&wrong_len, &trust, &PackLoadLimits::default()).unwrap_err(),
+        PackError::LengthMismatch { .. }
+    ));
+
+    // DuplicateDetectorKey
+    let dup = build_signed_pack_bytes(
+        &sk,
+        "1.0.0",
+        &[det.clone(), det],
+        &InMemoryDictionaryProvider::default(),
+        &BTreeMap::new(),
+    );
+    assert!(matches!(
+        Pack::from_bytes(&dup, &trust, &PackLoadLimits::default()).unwrap_err(),
+        PackError::DuplicateDetectorKey(ref k) if k == "ru.inn"
+    ));
+
+    // normalizer_version != 1 -> CorruptCbor
+    let bad_norm = pack_cbor_detector("ru.inn", "1.0.0", r"\d{12}", &[], None, 2, &[]);
+    let bad_norm_bytes = build_signed_pack_bytes(
+        &sk,
+        "1.0.0",
+        &[bad_norm],
+        &InMemoryDictionaryProvider::default(),
+        &BTreeMap::new(),
+    );
+    assert!(matches!(
+        Pack::from_bytes(&bad_norm_bytes, &trust, &PackLoadLimits::default()).unwrap_err(),
+        PackError::CorruptCbor(_)
+    ));
+
+    // Corrupt CBOR bytes
+    let garbage_cbor = b"\xff\xff\xffnot_cbor";
+    let compressed_bad = compress_to_vec(garbage_cbor.as_slice(), CompressionLevel::Fastest);
+    let bad_cbor_pack = sign_adspack_container(
+        &sk,
+        &[],
+        0,
+        None,
+        None,
+        &compressed_bad,
+        garbage_cbor.len() as u64,
+    );
+    assert!(matches!(
+        Pack::from_bytes(&bad_cbor_pack, &trust, &PackLoadLimits::default()).unwrap_err(),
+        PackError::CorruptCbor(_)
+    ));
+}
+
+#[test]
+fn too_many_detectors_rejected() {
+    let sk = signing_key_from_byte(21);
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(sk.verifying_key().as_bytes()).unwrap();
+
+    // Build 65_536 minimal detectors (> MAX_DETECTORS = 65_535)
+    let mut detectors = Vec::with_capacity(MAX_DETECTORS + 1);
+    for i in 0..=MAX_DETECTORS {
+        detectors.push(pack_cbor_detector(
+            &format!("d.{i:05}"),
+            "1.0.0",
+            "a",
+            &[],
+            None,
+            1,
+            &[],
+        ));
+    }
+    let bytes = build_signed_pack_bytes(
+        &sk,
+        "1.0.0",
+        &detectors,
+        &InMemoryDictionaryProvider::default(),
+        &BTreeMap::new(),
+    );
+    let err = Pack::from_bytes(&bytes, &trust, &PackLoadLimits::default()).unwrap_err();
+    assert!(matches!(
+        err,
+        PackError::TooManyDetectors { count, max } if count == MAX_DETECTORS + 1 && max == MAX_DETECTORS
+    ));
+}
+
+fn build_overlay_fixture_packs(sk: &SigningKey, trust: &TrustStore) -> (Arc<Pack>, Arc<Pack>) {
+    let mut builtin_dicts = InMemoryDictionaryProvider::new();
+    builtin_dicts.insert_bin_table("bins", BinTable::from_entries(["111111"]));
+    let builtin_bytes = build_signed_pack_bytes(
+        sk,
+        "1.0.0",
+        &[
+            pack_cbor_detector("ru.passport", "1.0.0", r"\d{10}", &[], None, 1, &[]),
+            pack_cbor_detector(
+                "card.pan",
+                "1.0.0",
+                r"\d{16}",
+                &[],
+                None,
+                1,
+                &[ValidatorSpec::BinTableLookup {
+                    dict_ref: "bins".to_owned(),
+                    prefix_lens: None,
+                }],
+            ),
+        ],
+        &builtin_dicts,
+        &BTreeMap::new(),
+    );
+    let builtin_pack =
+        Arc::new(Pack::from_bytes(&builtin_bytes, trust, &PackLoadLimits::default()).unwrap());
+
+    let mut ext_dicts = InMemoryDictionaryProvider::new();
+    ext_dicts.insert_bin_table("bins", BinTable::from_entries(["427638"]));
+    let ext_bytes = build_signed_pack_bytes(
+        sk,
+        "1.1.0",
+        &[
+            pack_cbor_detector(
+                "ru.passport",
+                "1.1.0",
+                r"(?<=паспорт\s)\d{10}",
+                &["pcre2"],
+                Some(64),
+                1,
+                &[],
+            ),
+            pack_cbor_detector(
+                "card.pan",
+                "1.0.0",
+                r"\d{16}",
+                &[],
+                None,
+                1,
+                &[ValidatorSpec::BinTableLookup {
+                    dict_ref: "bins".to_owned(),
+                    prefix_lens: None,
+                }],
+            ),
+        ],
+        &ext_dicts,
+        &BTreeMap::new(),
+    );
+    let ext_pack =
+        Arc::new(Pack::from_bytes(&ext_bytes, trust, &PackLoadLimits::default()).unwrap());
+
+    (builtin_pack, ext_pack)
+}
+
+#[test]
+fn capability_aware_semver_overlay_resolution() {
+    let sk = signing_key_from_byte(33);
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(sk.verifying_key().as_bytes()).unwrap();
+    let (builtin_pack, ext_pack) = build_overlay_fixture_packs(&sk, &trust);
+
+    // Host WITHOUT pcre2 capability
+    let catalog = OverlayResolver::resolve(
+        [
+            (PackSourceKind::Builtin, Arc::clone(&builtin_pack)),
+            (PackSourceKind::External, Arc::clone(&ext_pack)),
+        ],
+        &BTreeSet::new(),
+    )
+    .unwrap();
+
+    assert_eq!(catalog.detector_count(), 2);
+    // Sorted by key: card.pan -> 0, ru.passport -> 1
+    let card_id = catalog.find_detector("card.pan").unwrap();
+    let pass_id = catalog.find_detector("ru.passport").unwrap();
+    assert_eq!(card_id, DetectorId(0));
+    assert_eq!(pass_id, DetectorId(1));
+
+    let card = catalog.detector(card_id).unwrap();
+    assert_eq!(card.source, PackSourceKind::External);
+    assert_eq!(card.detector.id, DetectorId(0));
+    // Dictionary bound to winning External pack!
+    assert!(
+        card.dictionaries()
+            .bin_table("bins")
+            .unwrap()
+            .contains(b"427638")
+    );
+    assert!(
+        !card
+            .dictionaries()
+            .bin_table("bins")
+            .unwrap()
+            .contains(b"111111")
+    );
+
+    let passport = catalog.detector(pass_id).unwrap();
+    assert_eq!(passport.source, PackSourceKind::Builtin);
+    assert_eq!(passport.detector.version, Version::new(1, 0, 0));
+
+    assert_eq!(
+        catalog.diagnostics(),
+        &[OverlayDiagnostic::DetectorSkippedUnsupportedCapabilities {
+            detector_key: "ru.passport".to_owned(),
+            version: Version::new(1, 1, 0),
+            missing_capabilities: vec!["pcre2".to_owned()],
+            source: PackSourceKind::External,
+        }]
+    );
+
+    // Host WITH pcre2 capability -> upgrades ru.passport to 1.1.0 with zero diagnostics
+    let mut caps = BTreeSet::new();
+    caps.insert("pcre2".to_owned());
+    let catalog_pcre2 = OverlayResolver::resolve(
+        [
+            (PackSourceKind::Builtin, builtin_pack),
+            (PackSourceKind::External, ext_pack),
+        ],
+        &caps,
+    )
+    .unwrap();
+    let pass_pcre2 = catalog_pcre2.detector(pass_id).unwrap();
+    assert_eq!(pass_pcre2.detector.version, Version::new(1, 1, 0));
+    assert_eq!(pass_pcre2.source, PackSourceKind::External);
+    assert_eq!(catalog_pcre2.diagnostics(), []);
+}
+
+#[test]
+fn parse_pubkey_hex_accepts_optional_crlf_and_rejects_invalid() {
+    let raw = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    assert!(parse_pubkey_hex(raw).is_ok());
+    assert!(parse_pubkey_hex(&format!("{raw}\n")).is_ok());
+    assert!(parse_pubkey_hex(&format!("{raw}\r\n")).is_ok());
+    assert!(parse_pubkey_hex(&format!("{raw}\n\n")).is_err());
+    assert!(parse_pubkey_hex("abcd").is_err());
+}
+
+#[test]
+fn overlay_rejects_over_max_detectors() {
+    let sk = signing_key_from_byte(44);
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(sk.verifying_key().as_bytes()).unwrap();
+
+    // Two valid packs with 40_000 disjoint detectors each -> 80_000 > 65_535
+    let mut dets_a = Vec::with_capacity(40_000);
+    let mut dets_b = Vec::with_capacity(40_000);
+    for i in 0..40_000 {
+        dets_a.push(pack_cbor_detector(
+            &format!("a.{i:05}"),
+            "1.0.0",
+            "a",
+            &[],
+            None,
+            1,
+            &[],
+        ));
+        dets_b.push(pack_cbor_detector(
+            &format!("b.{i:05}"),
+            "1.0.0",
+            "b",
+            &[],
+            None,
+            1,
+            &[],
+        ));
+    }
+    let pack_a = Arc::new(
+        Pack::from_bytes(
+            &build_signed_pack_bytes(
+                &sk,
+                "1.0.0",
+                &dets_a,
+                &InMemoryDictionaryProvider::default(),
+                &BTreeMap::new(),
+            ),
+            &trust,
+            &PackLoadLimits::default(),
+        )
+        .unwrap(),
+    );
+    let pack_b = Arc::new(
+        Pack::from_bytes(
+            &build_signed_pack_bytes(
+                &sk,
+                "1.0.0",
+                &dets_b,
+                &InMemoryDictionaryProvider::default(),
+                &BTreeMap::new(),
+            ),
+            &trust,
+            &PackLoadLimits::default(),
+        )
+        .unwrap(),
+    );
+
+    let err = OverlayResolver::resolve(
+        [
+            (PackSourceKind::Builtin, pack_a),
+            (PackSourceKind::External, pack_b),
+        ],
+        &BTreeSet::new(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, PackError::TooManyDetectors { .. }));
+}
+
+#[test]
+fn overlay_prefers_later_in_load_order_for_equal_source_and_semver() {
+    let sk = signing_key_from_byte(45);
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(sk.verifying_key().as_bytes()).unwrap();
+
+    let mut d1 = InMemoryDictionaryProvider::new();
+    d1.insert_bin_table("k", BinTable::from_entries(["111111"]));
+    let p1 = Arc::new(
+        Pack::from_bytes(
+            &build_signed_pack_bytes(
+                &sk,
+                "1.0.0",
+                &[pack_cbor_detector(
+                    "same.key",
+                    "1.0.0",
+                    "a",
+                    &[],
+                    None,
+                    1,
+                    &[],
+                )],
+                &d1,
+                &BTreeMap::new(),
+            ),
+            &trust,
+            &PackLoadLimits::default(),
+        )
+        .unwrap(),
+    );
+    let mut d2 = InMemoryDictionaryProvider::new();
+    d2.insert_bin_table("k", BinTable::from_entries(["222222"]));
+    let p2 = Arc::new(
+        Pack::from_bytes(
+            &build_signed_pack_bytes(
+                &sk,
+                "1.0.0",
+                &[pack_cbor_detector(
+                    "same.key",
+                    "1.0.0",
+                    "b",
+                    &[],
+                    None,
+                    1,
+                    &[],
+                )],
+                &d2,
+                &BTreeMap::new(),
+            ),
+            &trust,
+            &PackLoadLimits::default(),
+        )
+        .unwrap(),
+    );
+
+    let cat = OverlayResolver::resolve(
+        [
+            (PackSourceKind::External, p1),
+            (PackSourceKind::External, p2),
+        ],
+        &BTreeSet::new(),
+    )
+    .unwrap();
+    let winner = cat.detector(DetectorId(0)).unwrap();
+    assert!(
+        winner
+            .dictionaries()
+            .bin_table("k")
+            .unwrap()
+            .contains(b"222222")
+    );
+    assert!(
+        !winner
+            .dictionaries()
+            .bin_table("k")
+            .unwrap()
+            .contains(b"111111")
+    );
+}
+
+#[test]
+fn overlay_ignores_semver_build_metadata_so_external_beats_builtin() {
+    let sk = signing_key_from_byte(46);
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(sk.verifying_key().as_bytes()).unwrap();
+
+    let mut builtin_dicts = InMemoryDictionaryProvider::new();
+    builtin_dicts.insert_bin_table("origin", BinTable::from_entries(["111111"]));
+    let builtin_pack = Arc::new(
+        Pack::from_bytes(
+            &build_signed_pack_bytes(
+                &sk,
+                "1.0.0",
+                &[pack_cbor_detector(
+                    "same.key",
+                    "1.0.0+z",
+                    "a",
+                    &[],
+                    None,
+                    1,
+                    &[],
+                )],
+                &builtin_dicts,
+                &BTreeMap::new(),
+            ),
+            &trust,
+            &PackLoadLimits::default(),
+        )
+        .unwrap(),
+    );
+
+    let mut ext_dicts = InMemoryDictionaryProvider::new();
+    ext_dicts.insert_bin_table("origin", BinTable::from_entries(["222222"]));
+    let ext_pack = Arc::new(
+        Pack::from_bytes(
+            &build_signed_pack_bytes(
+                &sk,
+                "1.0.0",
+                &[pack_cbor_detector(
+                    "same.key",
+                    "1.0.0+a",
+                    "b",
+                    &[],
+                    None,
+                    1,
+                    &[],
+                )],
+                &ext_dicts,
+                &BTreeMap::new(),
+            ),
+            &trust,
+            &PackLoadLimits::default(),
+        )
+        .unwrap(),
+    );
+
+    let cat = OverlayResolver::resolve(
+        [
+            (PackSourceKind::Builtin, builtin_pack),
+            (PackSourceKind::External, ext_pack),
+        ],
+        &BTreeSet::new(),
+    )
+    .unwrap();
+    let winner = cat.detector(DetectorId(0)).unwrap();
+    assert_eq!(winner.source, PackSourceKind::External);
+    assert_eq!(winner.detector.version, Version::parse("1.0.0+a").unwrap());
+    assert!(
+        winner
+            .dictionaries()
+            .bin_table("origin")
+            .unwrap()
+            .contains(b"222222")
+    );
+}
+
+#[test]
+fn signed_header_uncompressed_len_exceeding_limit_returns_pack_too_large_before_decompression() {
+    let sk = signing_key_from_byte(47);
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(sk.verifying_key().as_bytes()).unwrap();
+
+    let det = pack_cbor_detector("ru.inn", "1.0.0", r"\d{12}", &[], None, 1, &[]);
+    let cbor = build_cbor_payload(
+        "1.0.0",
+        &[det],
+        &InMemoryDictionaryProvider::default(),
+        &BTreeMap::new(),
+    );
+    let compressed = compress_to_vec(cbor.as_slice(), CompressionLevel::Fastest);
+
+    // Declared uncompressed_len exceeds max_decompressed_pack_bytes even though the compressed stream is small.
+    let limits = PackLoadLimits {
+        max_decompressed_pack_bytes: 1024,
+        ..PackLoadLimits::default()
+    };
+    let declared_too_large = 2048u64;
+    let signed_pack = sign_adspack_container(
+        &sk,
+        &[],
+        0,
+        Some(declared_too_large),
+        None,
+        &compressed,
+        cbor.len() as u64,
+    );
+
+    let err = Pack::from_bytes(&signed_pack, &trust, &limits).unwrap_err();
+    assert!(matches!(
+        err,
+        PackError::PackTooLarge { actual, limit } if actual == declared_too_large && limit == 1024
+    ));
+}

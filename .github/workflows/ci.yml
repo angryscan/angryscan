@@ -20,29 +20,30 @@ jobs:
           command: check licenses bans
 
   specs:
-    name: Normative Contracts (WIT & C11 Headers)
+    name: Normative Contracts (WIT, C11 Headers & Schemas)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Install wasm-tools
         uses: taiki-e/install-action@wasm-tools
       - name: Check WIT contracts
+        run: wasm-tools component wit spec/wit
+      - name: Check C11 header compilation (smoke_check)
         run: |
-          if [ -d spec/wit ] && [ -n "$(find spec/wit -name '*.wit' -print -quit)" ]; then
-            wasm-tools component wit spec/wit
-          else
-            echo "No WIT files yet; skipping."
-          fi
-      - name: Check C11 header compilation
+          cc -std=c11 -Wall -Wextra -Werror -I spec/c -c spec/c/smoke_check.c -o /tmp/ads_smoke_check.o
+          cc -std=c11 -Wall -Wextra -Werror -DADS_SMOKE_REVERSE_ORDER -I spec/c -c spec/c/smoke_check.c -o /tmp/ads_smoke_check_reverse.o
+      - name: Check standalone C11 compilation of ads_plugin.h
+        run: cc -std=c11 -Wall -Wextra -Werror -x c -I spec/c -c - -o /tmp/ads_plugin_only.o <<< '#include "ads_plugin.h"'
+      - name: Check standalone C11 compilation of angryscan.h
+        run: cc -std=c11 -Wall -Wextra -Werror -x c -I spec/c -c - -o /tmp/ads_angryscan_only.o <<< '#include "angryscan.h"'
+      - name: Check JSON Schema syntax
         run: |
-          if [ -f spec/c/smoke_check.c ]; then
-            cc -std=c11 -Wall -Wextra -Werror -I spec/c -c spec/c/smoke_check.c -o /tmp/ads_smoke_check.o
-          else
-            echo "No C11 smoke_check.c yet; skipping."
-          fi
+          python3 -m json.tool spec/schema/detector.schema.json > /dev/null
+          python3 -m json.tool spec/schema/module.schema.json > /dev/null
+          python3 -m json.tool spec/schema/registry-index.schema.json > /dev/null
 
   rust:
-    name: Rust Format, Clippy & Tests
+    name: Rust Format, Clippy, Tests & C-ABI Audits
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -51,17 +52,67 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Check dependency tree invariants (L0/L1/C-ABI)
         run: |
-          if [ -n "$(find crates -name 'Cargo.toml' -print -quit 2>/dev/null)" ]; then
-            cargo fmt --all -- --check
+          set -euo pipefail
+          if cargo tree -e normal,build -p ads-detect -p ads-capi -p ads-capi-detect | grep -E '(^|[^a-zA-Z0-9_-])(tokio|rayon|wasmtime|rusqlite|zstd-sys) v'; then
+            echo "ERROR: forbidden runtime/C dependency found in ads-detect/ads-capi/ads-capi-detect" >&2
+            exit 1
           fi
-      - name: Clippy
-        run: |
-          if [ -n "$(find crates -name 'Cargo.toml' -print -quit 2>/dev/null)" ]; then
-            cargo clippy --workspace --all-targets -- -D warnings
+          if cargo tree -e normal,build -p ads-pack --no-default-features | grep -E '(^|[^a-zA-Z0-9_-])(tokio|rayon|wasmtime|rusqlite|zstd-sys|reqwest|hyper|http) v'; then
+            echo "ERROR: forbidden dependency found in ads-pack --no-default-features" >&2
+            exit 1
           fi
+      - name: Clippy (workspace)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy (ads-pack compiler)
+        run: cargo clippy -p ads-pack --all-targets --features compiler -- -D warnings
+      - name: Clippy (C-ABI ffi-test-hooks)
+        run: cargo clippy -p ads-capi-detect -p ads-capi --all-targets --features ffi-test-hooks -- -D warnings
       - name: Test workspace
+        run: cargo test --workspace
+      - name: Test ads-pack (compiler feature)
+        run: cargo test -p ads-pack --features compiler
+      - name: Test C-ABI crates with ffi-test-hooks
+        run: cargo test -p ads-capi-detect -p ads-capi --features ffi-test-hooks
+      - name: Run separate C11 integration tests (detect and full)
         run: |
-          if [ -n "$(find crates -name 'Cargo.toml' -print -quit 2>/dev/null)" ]; then
-            cargo test --workspace
-          fi
+          cargo test -p ads-capi-detect --test c11_detect
+          cargo test -p ads-capi --test c11_full
+          cargo test -p ads-capi-detect --test c11_detect --features ffi-test-hooks
+          cargo test -p ads-capi --test c11_full --features ffi-test-hooks
+      - name: Build release cdylibs and audit exported symbols (nm -D)
+        run: |
+          set -euo pipefail
+          cargo build --release -p ads-capi-detect -p ads-capi
+          for lib in target/release/libangryscan.so target/release/libangryscan_detect.so; do
+            syms=$(nm -D --defined-only "$lib" | awk '{print $NF}')
+            if echo "$syms" | grep -qx "ads_test_trigger_panic"; then
+              echo "ERROR: ads_test_trigger_panic must not exist in release $lib" >&2
+              exit 1
+            fi
+            bad=$(echo "$syms" | grep -Ev '^(ads_|_init$|_fini$|__bss_start$|_edata$|_end$)' || true)
+            if [ -n "$bad" ]; then
+              echo "ERROR: unexpected exported symbols in $lib:" >&2
+              echo "$bad" >&2
+              exit 1
+            fi
+            if ! echo "$syms" | grep -qx "ads_abi_version"; then
+              echo "ERROR: missing ads_abi_version in $lib" >&2
+              exit 1
+            fi
+          done
+
+  windows-latest:
+    name: Windows (ads-reveal & workspace check)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check and test ads-reveal and workspace on Windows
+        run: |
+          cargo check -p ads-reveal
+          cargo test -p ads-reveal
+          cargo check --workspace

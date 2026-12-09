@@ -1,0 +1,3 @@
+# Test BIN prefixes for card.pan fixture
+427638
+546938

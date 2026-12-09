@@ -1,0 +1,493 @@
+//! Pure-Rust `.adspack` verifier, `ruzstd` streaming loader, and Fluent localization runtime.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::Path;
+
+use ads_pattern::PatternSpec;
+use ads_types::{DetectorId, MAX_DETECTORS, NORMALIZER_VERSION_V1};
+use ads_validate::InMemoryDictionaryProvider;
+use ed25519_dalek::Signature;
+use fluent_bundle::concurrent::FluentBundle;
+use fluent_bundle::{FluentArgs, FluentResource};
+use ruzstd::decoding::StreamingDecoder;
+use semver::Version;
+use unic_langid::LanguageIdentifier;
+
+use crate::error::PackError;
+use crate::format::{
+    ADSPACK_FIXED_HEADER_LEN, ADSPACK_MAGIC, ADSPACK_SIGNATURE_LEN, PackLoadLimits,
+};
+use crate::model::{Detector, PackPayloadWire, ScoringConfig};
+use crate::trust::TrustStore;
+
+struct LocaleBundle {
+    bundle: FluentBundle<FluentResource>,
+}
+
+impl fmt::Debug for LocaleBundle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocaleBundle").finish_non_exhaustive()
+    }
+}
+
+/// Verified, immutable `.adspack` knowledge container loaded into memory.
+#[derive(Debug)]
+pub struct Pack {
+    version: Version,
+    key_id: [u8; 32],
+    detectors: Vec<Detector>,
+    dictionaries: InMemoryDictionaryProvider,
+    locales: BTreeMap<String, LocaleBundle>,
+}
+
+impl Pack {
+    /// Verifies and loads an `.adspack` container from an in-memory byte slice.
+    ///
+    /// Verification strictly runs in pre-decompression order:
+    /// 1. Framing, magic, `header_len`, and `flags == 0`.
+    /// 2. `compressed_len <= limits.max_compressed_pack_bytes`.
+    /// 3. Exact total length (`header_len + 64 + compressed_len`).
+    /// 4. `key_id` lookup in `trust_store`.
+    /// 5. Ed25519 signature verification over `header || compressed_payload`.
+    /// 6. Bounded streaming decompression via pure-Rust `ruzstd` (`<= max_decompressed_pack_bytes`).
+    /// 7. Exact decompressed length check against `uncompressed_len`.
+    /// 8. CBOR decode, schema/IR validation, deterministic `DetectorId` assignment, and Fluent FTL parsing.
+    pub fn from_bytes(
+        bytes: &[u8],
+        trust_store: &TrustStore,
+        limits: &PackLoadLimits,
+    ) -> Result<Self, PackError> {
+        let header = parse_fixed_header(bytes, limits)?;
+
+        if bytes.len() < header.expected_total {
+            return Err(PackError::Truncated);
+        }
+        if bytes.len() > header.expected_total {
+            return Err(PackError::TrailingBytes);
+        }
+
+        let verifying_key = trust_store
+            .get(&header.key_id)
+            .ok_or(PackError::UnknownSigningKey(header.key_id))?;
+
+        let header_bytes = &bytes[..header.header_len];
+        let sig_bytes = &bytes[header.header_len..header.header_len + ADSPACK_SIGNATURE_LEN];
+        let compressed_payload = &bytes[header.header_len + ADSPACK_SIGNATURE_LEN..];
+
+        let signature =
+            Signature::from_slice(sig_bytes).map_err(|_| PackError::InvalidSignature)?;
+        let mut signed_msg = Vec::with_capacity(header_bytes.len() + compressed_payload.len());
+        signed_msg.extend_from_slice(header_bytes);
+        signed_msg.extend_from_slice(compressed_payload);
+        verifying_key
+            .verify_strict(&signed_msg, &signature)
+            .map_err(|_| PackError::InvalidSignature)?;
+
+        if header.uncompressed_len > limits.max_decompressed_pack_bytes as u64 {
+            return Err(PackError::PackTooLarge {
+                actual: header.uncompressed_len,
+                limit: limits.max_decompressed_pack_bytes,
+            });
+        }
+
+        let decompressed = decompress_bounded(
+            compressed_payload,
+            header.uncompressed_len,
+            limits.max_decompressed_pack_bytes,
+        )?;
+
+        let actual_len = decompressed.len() as u64;
+        if actual_len != header.uncompressed_len {
+            return Err(PackError::LengthMismatch {
+                expected: header.uncompressed_len,
+                actual: actual_len,
+            });
+        }
+
+        Self::from_cbor_bytes(&decompressed, header.key_id)
+    }
+
+    /// Reads and verifies an `.adspack` file from disk while enforcing `limits` before full buffering.
+    pub fn load_file(
+        path: impl AsRef<Path>,
+        trust_store: &TrustStore,
+        limits: &PackLoadLimits,
+    ) -> Result<Self, PackError> {
+        let mut file = File::open(path)?;
+        let mut fixed_hdr = [0u8; ADSPACK_FIXED_HEADER_LEN];
+        let mut read_so_far = 0usize;
+        while read_so_far < ADSPACK_FIXED_HEADER_LEN {
+            match file.read(&mut fixed_hdr[read_so_far..]) {
+                Ok(0) => return Err(PackError::Truncated),
+                Ok(n) => read_so_far += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(PackError::Io(e)),
+            }
+        }
+
+        let header = parse_fixed_header(&fixed_hdr, limits)?;
+        let remaining_needed = header
+            .expected_total
+            .saturating_sub(ADSPACK_FIXED_HEADER_LEN);
+        let mut bytes = Vec::with_capacity(header.expected_total.min(1024 * 1024));
+        bytes.extend_from_slice(&fixed_hdr);
+        file.take((remaining_needed as u64).saturating_add(1))
+            .read_to_end(&mut bytes)?;
+
+        Self::from_bytes(&bytes, trust_store, limits)
+    }
+
+    fn from_cbor_bytes(cbor_bytes: &[u8], key_id: [u8; 32]) -> Result<Self, PackError> {
+        let mut cursor = cbor_bytes;
+        let payload: PackPayloadWire = ciborium::from_reader(&mut cursor)
+            .map_err(|e| PackError::CorruptCbor(format!("CBOR decode error: {e}")))?;
+        if !cursor.is_empty() {
+            return Err(PackError::CorruptCbor(String::from(
+                "unexpected trailing bytes after CBOR payload",
+            )));
+        }
+
+        if payload.detectors.len() > MAX_DETECTORS {
+            return Err(PackError::TooManyDetectors {
+                count: payload.detectors.len(),
+                max: MAX_DETECTORS,
+            });
+        }
+
+        let mut seen_keys = BTreeSet::new();
+        let mut detectors = Vec::with_capacity(payload.detectors.len());
+
+        for raw in payload.detectors {
+            if raw.key.is_empty() {
+                return Err(PackError::CorruptCbor(String::from(
+                    "detector key cannot be empty",
+                )));
+            }
+            if !seen_keys.insert(raw.key.clone()) {
+                return Err(PackError::DuplicateDetectorKey(raw.key));
+            }
+            if raw.category.is_empty() {
+                return Err(PackError::CorruptCbor(format!(
+                    "detector '{}' category cannot be empty",
+                    raw.key
+                )));
+            }
+            if raw.normalizer_version != NORMALIZER_VERSION_V1 {
+                return Err(PackError::CorruptCbor(format!(
+                    "detector '{}' has unsupported normalizer_version {} (expected {NORMALIZER_VERSION_V1})",
+                    raw.key, raw.normalizer_version
+                )));
+            }
+            validate_scoring(&raw.key, &raw.scoring)?;
+
+            let pattern = PatternSpec::parse(
+                &raw.pattern,
+                &raw.capabilities_required,
+                raw.max_match_bytes,
+            )
+            .map_err(|e| {
+                PackError::CorruptCbor(format!("detector '{}' invalid pattern: {e}", raw.key))
+            })?;
+
+            detectors.push(Detector {
+                id: DetectorId(0),
+                key: raw.key,
+                version: raw.version,
+                severity: raw.severity,
+                category: raw.category,
+                pattern,
+                capabilities_required: raw.capabilities_required,
+                boundary: raw.boundary,
+                normalizer: raw.normalizer,
+                normalizer_version: raw.normalizer_version,
+                validators: raw.validators,
+                scoring: raw.scoring,
+                mask_default: raw.mask_default,
+            });
+        }
+
+        detectors.sort_by(|a, b| a.key.cmp(&b.key));
+        for (idx, det) in detectors.iter_mut().enumerate() {
+            let raw_id = u16::try_from(idx).map_err(|_| PackError::TooManyDetectors {
+                count: idx + 1,
+                max: MAX_DETECTORS,
+            })?;
+            det.id = DetectorId::new(raw_id).ok_or(PackError::TooManyDetectors {
+                count: idx + 1,
+                max: MAX_DETECTORS,
+            })?;
+        }
+
+        let locales = build_locale_bundles(payload.locales)?;
+
+        Ok(Self {
+            version: payload.pack_version,
+            key_id,
+            detectors,
+            dictionaries: payload.dictionaries,
+            locales,
+        })
+    }
+
+    /// Returns the semantic version of this pack.
+    #[must_use]
+    pub const fn pack_version(&self) -> &Version {
+        &self.version
+    }
+
+    /// Returns the `key_id` of the Ed25519 key that signed this pack.
+    #[must_use]
+    pub const fn key_id(&self) -> &[u8; 32] {
+        &self.key_id
+    }
+
+    /// Returns the number of detectors contained in this pack.
+    #[must_use]
+    pub fn detector_count(&self) -> usize {
+        self.detectors.len()
+    }
+
+    /// Looks up a detector's dense [`DetectorId`] by canonical `key`.
+    #[must_use]
+    pub fn find_detector(&self, key: &str) -> Option<DetectorId> {
+        self.detectors
+            .binary_search_by(|d| d.key.as_str().cmp(key))
+            .ok()
+            .map(|idx| self.detectors[idx].id)
+    }
+
+    /// Returns the [`Detector`] for `id`, if present.
+    #[must_use]
+    pub fn detector(&self, id: DetectorId) -> Option<&Detector> {
+        self.detectors.get(id.as_usize())
+    }
+
+    /// Returns all detectors sorted lexicographically by `key` (`DetectorId(0..N-1)`).
+    #[must_use]
+    pub fn detectors(&self) -> &[Detector] {
+        &self.detectors
+    }
+
+    /// Returns the pack-local compiled dictionaries (`BinTable` and `FstSet`).
+    #[must_use]
+    pub const fn dictionaries(&self) -> &InMemoryDictionaryProvider {
+        &self.dictionaries
+    }
+
+    /// Returns the sorted list of locale tags bundled in this pack.
+    #[must_use]
+    pub fn locales(&self) -> Vec<&str> {
+        self.locales.keys().map(String::as_str).collect()
+    }
+
+    /// Resolves and formats a Fluent message by `locale` and `message_id` with fallback to `"en"`.
+    #[must_use]
+    pub fn localize(&self, locale: &str, message_id: &str) -> Option<String> {
+        self.localize_with_args(locale, message_id, None)
+    }
+
+    /// Resolves and formats a Fluent message with optional [`FluentArgs`] and fallback to `"en"`.
+    #[must_use]
+    pub fn localize_with_args(
+        &self,
+        locale: &str,
+        message_id: &str,
+        args: Option<&FluentArgs<'_>>,
+    ) -> Option<String> {
+        if let Some(formatted) = self.format_in_locale(locale, message_id, args) {
+            return Some(formatted);
+        }
+
+        let mut fallback_to_en = locale != "en";
+        if let Ok(parsed) = locale.parse::<LanguageIdentifier>() {
+            let canonical = parsed.to_string();
+            if canonical != locale
+                && let Some(formatted) = self.format_in_locale(&canonical, message_id, args)
+            {
+                return Some(formatted);
+            }
+            let lang_only = parsed.language.as_str();
+            if lang_only != locale
+                && lang_only != canonical
+                && let Some(formatted) = self.format_in_locale(lang_only, message_id, args)
+            {
+                return Some(formatted);
+            }
+            if canonical == "en" || lang_only == "en" {
+                fallback_to_en = false;
+            }
+        }
+
+        if fallback_to_en {
+            return self.format_in_locale("en", message_id, args);
+        }
+
+        None
+    }
+
+    fn format_in_locale(
+        &self,
+        locale: &str,
+        message_id: &str,
+        args: Option<&FluentArgs<'_>>,
+    ) -> Option<String> {
+        let entry = self.locales.get(locale)?;
+        let msg = entry.bundle.get_message(message_id)?;
+        let pattern = msg.value()?;
+        let mut errors = Vec::new();
+        let value = entry.bundle.format_pattern(pattern, args, &mut errors);
+        Some(value.into_owned())
+    }
+}
+
+fn build_locale_bundles(
+    raw_locales: BTreeMap<String, String>,
+) -> Result<BTreeMap<String, LocaleBundle>, PackError> {
+    let mut locales = BTreeMap::new();
+    for (locale_tag, ftl_source) in raw_locales {
+        let langid: LanguageIdentifier = locale_tag.parse().map_err(|e| {
+            PackError::CorruptCbor(format!("invalid locale tag '{locale_tag}': {e}"))
+        })?;
+        let canonical_tag = langid.to_string();
+        if locales.contains_key(&canonical_tag) {
+            return Err(PackError::CorruptCbor(format!(
+                "duplicate locale '{canonical_tag}'"
+            )));
+        }
+        let resource = FluentResource::try_new(ftl_source).map_err(|(_, errs)| {
+            PackError::CorruptCbor(format!(
+                "invalid Fluent resource for locale '{canonical_tag}': {errs:?}"
+            ))
+        })?;
+        let mut bundle = FluentBundle::new_concurrent(vec![langid]);
+        bundle.add_resource(resource).map_err(|errs| {
+            PackError::CorruptCbor(format!(
+                "duplicate Fluent entries in locale '{canonical_tag}': {errs:?}"
+            ))
+        })?;
+        locales.insert(canonical_tag, LocaleBundle { bundle });
+    }
+    Ok(locales)
+}
+
+fn validate_scoring(key: &str, scoring: &ScoringConfig) -> Result<(), PackError> {
+    if !scoring.prior.is_finite()
+        || !scoring.pattern_llr.is_finite()
+        || !scoring.report_threshold.is_finite()
+        || !(0.0..=1.0).contains(&scoring.report_threshold)
+    {
+        return Err(PackError::CorruptCbor(format!(
+            "detector '{key}' has invalid scoring numbers"
+        )));
+    }
+    if scoring.field_weights.values().any(|v| !v.is_finite())
+        || scoring.context_weights.values().any(|v| !v.is_finite())
+    {
+        return Err(PackError::CorruptCbor(format!(
+            "detector '{key}' has non-finite scoring weights"
+        )));
+    }
+    Ok(())
+}
+
+fn decompress_bounded(
+    compressed: &[u8],
+    uncompressed_len_hint: u64,
+    max_decompressed_bytes: usize,
+) -> Result<Vec<u8>, PackError> {
+    let initial_cap = usize::try_from(uncompressed_len_hint)
+        .unwrap_or(max_decompressed_bytes)
+        .min(max_decompressed_bytes)
+        .min(1024 * 1024);
+    let mut out = Vec::with_capacity(initial_cap);
+    let mut cursor = compressed;
+    let mut buf = vec![0u8; 32 * 1024];
+
+    while !cursor.is_empty() {
+        let mut decoder = StreamingDecoder::new(&mut cursor)
+            .map_err(|e| PackError::CorruptCbor(format!("zstd frame header error: {e}")))?;
+
+        loop {
+            let n = decoder
+                .read(&mut buf)
+                .map_err(|e| PackError::CorruptCbor(format!("zstd decode error: {e}")))?;
+            if n == 0 {
+                break;
+            }
+            let new_len = out.len().checked_add(n).ok_or(PackError::PackTooLarge {
+                actual: u64::MAX,
+                limit: max_decompressed_bytes,
+            })?;
+            if new_len > max_decompressed_bytes {
+                return Err(PackError::PackTooLarge {
+                    actual: new_len as u64,
+                    limit: max_decompressed_bytes,
+                });
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+    }
+
+    Ok(out)
+}
+
+struct ParsedHeader {
+    header_len: usize,
+    key_id: [u8; 32],
+    uncompressed_len: u64,
+    expected_total: usize,
+}
+
+fn parse_fixed_header(bytes: &[u8], limits: &PackLoadLimits) -> Result<ParsedHeader, PackError> {
+    if bytes.len() < ADSPACK_FIXED_HEADER_LEN {
+        return Err(PackError::Truncated);
+    }
+
+    if &bytes[0..8] != ADSPACK_MAGIC {
+        return Err(PackError::MalformedHeader(String::from("invalid magic")));
+    }
+
+    let header_len =
+        u32::from_le_bytes(bytes[8..12].try_into().map_err(|_| PackError::Truncated)?) as usize;
+    if header_len < ADSPACK_FIXED_HEADER_LEN || header_len > limits.max_header_len {
+        return Err(PackError::MalformedHeader(format!(
+            "header_len {header_len} outside valid range {ADSPACK_FIXED_HEADER_LEN}..={}",
+            limits.max_header_len
+        )));
+    }
+
+    let flags = u32::from_le_bytes(bytes[12..16].try_into().map_err(|_| PackError::Truncated)?);
+    if flags != 0 {
+        return Err(PackError::UnsupportedFlags(flags));
+    }
+
+    let key_id: [u8; 32] = bytes[16..48].try_into().map_err(|_| PackError::Truncated)?;
+    let uncompressed_len =
+        u64::from_le_bytes(bytes[48..56].try_into().map_err(|_| PackError::Truncated)?);
+    let compressed_len =
+        u64::from_le_bytes(bytes[56..64].try_into().map_err(|_| PackError::Truncated)?);
+
+    if compressed_len > limits.max_compressed_pack_bytes as u64 {
+        return Err(PackError::PackTooLarge {
+            actual: compressed_len,
+            limit: limits.max_compressed_pack_bytes,
+        });
+    }
+
+    let expected_total_u64 = (header_len as u64)
+        .checked_add(ADSPACK_SIGNATURE_LEN as u64)
+        .and_then(|v| v.checked_add(compressed_len))
+        .ok_or_else(|| PackError::MalformedHeader(String::from("container length overflow")))?;
+    let expected_total = usize::try_from(expected_total_u64)
+        .map_err(|_| PackError::MalformedHeader(String::from("container length exceeds usize")))?;
+
+    Ok(ParsedHeader {
+        header_len,
+        key_id,
+        uncompressed_len,
+        expected_total,
+    })
+}

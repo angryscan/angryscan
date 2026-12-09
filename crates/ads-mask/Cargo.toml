@@ -9,5 +9,13 @@ repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
 
+[dependencies]
+ads-types = { version = "0.1.0", path = "../ads-types" }
+serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
+
+[dev-dependencies]
+proptest = "1"
+serde_json = "1"
+
 [lints]
 workspace = true

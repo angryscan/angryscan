@@ -9,6 +9,9 @@ repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
 
+[dev-dependencies]
+tempfile = "3"
+
 [lints.rust]
 unsafe_code = "deny"
 missing_debug_implementations = "warn"

@@ -9,6 +9,27 @@ repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
 
+[dependencies]
+ads-mem = { version = "0.1.0", path = "../ads-mem" }
+ads-types = { version = "0.1.0", path = "../ads-types" }
+ads-validate = { version = "0.1.0", path = "../ads-validate" }
+crc32c = "0.6"
+ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "std", "zeroize"] }
+fluent-bundle = "0.16"
+hex = "0.4"
+jsonschema = { version = "0.60", default-features = false }
+semver = { version = "1", features = ["serde"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tar = { version = "0.4", default-features = false }
+toml = "1.1"
+unic-langid = "0.9"
+
+[dev-dependencies]
+libc = "0.2"
+tempfile = "3"
+
 [lints.rust]
 unsafe_code = "deny"
 missing_debug_implementations = "warn"

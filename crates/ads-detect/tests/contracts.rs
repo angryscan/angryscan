@@ -1,0 +1,885 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, OnceLock};
+
+use ads_detect::resolver::{Candidate, resolve_conflicts, spans_overlap};
+use ads_detect::scorer::{confidence_to_bp, score_candidate, sigmoid};
+use ads_detect::{
+    ADS_SCRATCH_MIN_BYTES, DEFAULT_SCRATCH_MAX_BYTES, DetectError, DetectionPlan, DetectionScratch,
+    Engine, Program, RecordField, ReferenceEngine, Scratch, ScratchBudget, scan_record, scan_text,
+    scan_text_striped,
+};
+use ads_mask::{MaskConfig, MaskStrategy};
+use ads_pack::{
+    ADSPACK_MAGIC, OverlayDiagnostic, Pack, PackLoadLimits, PackSourceKind, TrustStore,
+    compute_pack_key_id,
+};
+use ads_pattern::{BoundaryRule, BoundarySpec};
+use ads_types::{DetectorId, FindingFlags, Normalizer, Severity};
+use ads_validate::{
+    BinTable, CustomValidator, InMemoryDictionaryProvider, ValidatorSpec, ValidatorStrength,
+    Verdict,
+};
+use ciborium::cbor;
+use ed25519_dalek::{Signer, SigningKey};
+use proptest::prelude::*;
+use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+
+fn signing_key_from_byte(seed_byte: u8) -> SigningKey {
+    SigningKey::from_bytes(&[seed_byte; 32])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cbor_detector(
+    key: &str,
+    version: &str,
+    pattern: &str,
+    capabilities_required: &[&str],
+    max_match_bytes: Option<u64>,
+    boundary: &BoundaryRule,
+    normalizer: Normalizer,
+    validators: &[ValidatorSpec],
+    prior: f64,
+    report_threshold: f64,
+    pattern_llr: f64,
+    field_weights: &[(&str, f64)],
+    context_weights: &[(&str, f64)],
+    left_ctx: usize,
+    right_ctx: usize,
+) -> ciborium::Value {
+    let caps: Vec<ciborium::Value> = capabilities_required
+        .iter()
+        .map(|s| ciborium::Value::Text((*s).to_owned()))
+        .collect();
+    let validators_val = ciborium::Value::serialized(&validators.to_vec()).unwrap();
+    let boundary_val = ciborium::Value::serialized(boundary).unwrap();
+    let normalizer_val = ciborium::Value::serialized(&normalizer).unwrap();
+    let mask_val = ciborium::Value::serialized(&MaskConfig {
+        strategy: MaskStrategy::PreserveFormat,
+        keep_first: 4,
+        keep_last: 4,
+        mask_char: '*',
+    })
+    .unwrap();
+    let max_mb_val = match max_match_bytes {
+        Some(n) => ciborium::Value::Integer(n.into()),
+        None => ciborium::Value::Null,
+    };
+    let fw: BTreeMap<String, f64> = field_weights
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), *v))
+        .collect();
+    let cw: BTreeMap<String, f64> = context_weights
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), *v))
+        .collect();
+    let fw_val = ciborium::Value::serialized(&fw).unwrap();
+    let cw_val = ciborium::Value::serialized(&cw).unwrap();
+
+    cbor!({
+        "key" => key,
+        "version" => version,
+        "severity" => "high",
+        "category" => "pii",
+        "pattern" => pattern,
+        "capabilities_required" => caps,
+        "max_match_bytes" => max_mb_val,
+        "boundary" => boundary_val,
+        "normalizer" => normalizer_val,
+        "normalizer_version" => 1u64,
+        "validators" => validators_val,
+        "scoring" => {
+            "prior" => prior,
+            "report_threshold" => report_threshold,
+            "pattern_llr" => pattern_llr,
+            "field_weights" => fw_val,
+            "context_weights" => cw_val,
+            "left_ctx" => left_ctx as u64,
+            "right_ctx" => right_ctx as u64
+        },
+        "mask_default" => mask_val
+    })
+    .unwrap()
+}
+
+fn build_signed_pack(
+    sk: &SigningKey,
+    detectors: &[ciborium::Value],
+    dictionaries: &InMemoryDictionaryProvider,
+) -> Arc<Pack> {
+    let dict_val = ciborium::Value::serialized(dictionaries).unwrap();
+    let locales_val = ciborium::Value::serialized(&BTreeMap::<String, String>::new()).unwrap();
+    let payload = cbor!({
+        "pack_version" => "1.0.0",
+        "detectors" => detectors,
+        "dictionaries" => dict_val,
+        "locales" => locales_val
+    })
+    .unwrap();
+    let mut cbor_bytes = Vec::new();
+    ciborium::into_writer(&payload, &mut cbor_bytes).unwrap();
+    let compressed = compress_to_vec(cbor_bytes.as_slice(), CompressionLevel::Fastest);
+
+    let vk = sk.verifying_key();
+    let key_id = compute_pack_key_id(vk.as_bytes());
+    let header_len: u32 = 64;
+    let uncompressed_len = cbor_bytes.len() as u64;
+    let compressed_len = compressed.len() as u64;
+
+    let mut header = Vec::with_capacity(64);
+    header.extend_from_slice(ADSPACK_MAGIC);
+    header.extend_from_slice(&header_len.to_le_bytes());
+    header.extend_from_slice(&0u32.to_le_bytes());
+    header.extend_from_slice(&key_id);
+    header.extend_from_slice(&uncompressed_len.to_le_bytes());
+    header.extend_from_slice(&compressed_len.to_le_bytes());
+
+    let mut signed_msg = Vec::with_capacity(header.len() + compressed.len());
+    signed_msg.extend_from_slice(&header);
+    signed_msg.extend_from_slice(&compressed);
+    let sig = sk.sign(&signed_msg);
+
+    let mut container = Vec::with_capacity(header.len() + 64 + compressed.len());
+    container.extend_from_slice(&header);
+    container.extend_from_slice(&sig.to_bytes());
+    container.extend_from_slice(&compressed);
+
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(vk.as_bytes()).unwrap();
+    Arc::new(Pack::from_bytes(&container, &trust, &PackLoadLimits::default()).unwrap())
+}
+
+fn inn12_validators() -> Vec<ValidatorSpec> {
+    vec![
+        ValidatorSpec::NotDegenerate,
+        ValidatorSpec::WeightedMod {
+            weights: vec![7, 2, 4, 10, 3, 5, 9, 4, 6, 8],
+            modulus: 11,
+            secondary_mod: Some(10),
+            check_digit_index: 10,
+        },
+        ValidatorSpec::WeightedMod {
+            weights: vec![3, 7, 2, 4, 10, 3, 5, 9, 4, 6, 8],
+            modulus: 11,
+            secondary_mod: Some(10),
+            check_digit_index: 11,
+        },
+    ]
+}
+
+fn card_detector_cbor(left_ctx: usize, right_ctx: usize) -> ciborium::Value {
+    cbor_detector(
+        "card.pan",
+        "1.0.0",
+        r"\d{4}[ -]?\d{4}[ -]?\d{4}[ -]?\d{4}",
+        &[],
+        None,
+        &BoundaryRule::symmetric(BoundarySpec::Digit),
+        Normalizer::DigitsOnly,
+        &[
+            ValidatorSpec::NotDegenerate,
+            ValidatorSpec::BinTableLookup {
+                dict_ref: "card_bins".to_owned(),
+                prefix_lens: Some(vec![6]),
+            },
+            ValidatorSpec::Luhn,
+        ],
+        -2.0,
+        0.5,
+        2.5,
+        &[("pan", 2.0)],
+        &[("card", 1.5), ("карта", 1.5)],
+        left_ctx,
+        right_ctx,
+    )
+}
+
+fn check_program<P: Program>(p: &P) -> usize {
+    assert_eq!(p.detector_key(DetectorId(0)), Some("card.pan"));
+    p.detector_count()
+}
+
+fn check_scratch<S: Scratch>(s: &S) -> ScratchBudget {
+    s.budget()
+}
+
+#[test]
+fn scratch_budget_and_plan_mismatch_contracts() {
+    assert_eq!(ADS_SCRATCH_MIN_BYTES, 4096);
+    assert_eq!(DEFAULT_SCRATCH_MAX_BYTES, 4 * 1024 * 1024);
+
+    let default_budget = ScratchBudget::new(0).unwrap();
+    assert_eq!(default_budget.max_bytes, DEFAULT_SCRATCH_MAX_BYTES);
+
+    let err = ScratchBudget::new(100).unwrap_err();
+    assert!(matches!(
+        err,
+        DetectError::ScratchLimitExceeded {
+            used_or_requested: 100,
+            limit: ADS_SCRATCH_MIN_BYTES,
+        }
+    ));
+
+    let min_budget = ScratchBudget::new(4096).unwrap();
+    assert_eq!(min_budget.max_bytes, 4096);
+
+    let sk = signing_key_from_byte(1);
+    let mut dicts = InMemoryDictionaryProvider::new();
+    dicts.insert_bin_table("card_bins", BinTable::from_entries(["427638"]));
+    let pack = build_signed_pack(&sk, &[card_detector_cbor(32, 32)], &dicts);
+
+    let engine = ReferenceEngine::new();
+    let plan1 = engine
+        .compile_pack(Arc::clone(&pack), &BTreeSet::new())
+        .unwrap();
+    let plan2 = engine.compile_pack(pack, &BTreeSet::new()).unwrap();
+    assert_ne!(plan1.plan_id(), plan2.plan_id());
+
+    let mut scratch = engine.new_scratch(&plan1, min_budget).unwrap();
+    assert_eq!(scratch.plan_id(), plan1.plan_id());
+
+    let mismatch = engine.scan_text(&plan2, &mut scratch, "4276 3800 1234 5679", None);
+    assert!(matches!(
+        mismatch.unwrap_err(),
+        DetectError::PlanMismatch {
+            expected_plan_id,
+            actual_plan_id,
+        } if expected_plan_id == plan2.plan_id() && actual_plan_id == plan1.plan_id()
+    ));
+
+    // Verify Program & Scratch trait introspection directly
+    assert_eq!(check_program(&plan1), 1);
+    assert_eq!(check_scratch(&scratch), min_budget);
+
+    // > 64 KiB sparse text with 1 valid card MUST pass under 4096 B scratch budget!
+    let mut sparse = "x".repeat(70 * 1024);
+    sparse.push_str(" 4276 3800 1234 5679 ");
+    sparse.push_str(&"y".repeat(4096));
+    let out = scan_text(&plan1, &mut scratch, &sparse, None).unwrap();
+    assert_eq!(out.findings.len(), 1);
+    assert_eq!(out.findings[0].detector_key, "card.pan");
+
+    // Dense input with >= 256 overlapping candidates under 4096 B scratch budget MUST fail.
+    let dense_det = cbor_detector(
+        "dense.overlap",
+        "1.0.0",
+        r"\d{2,4}",
+        &[],
+        None,
+        &BoundaryRule::symmetric(BoundarySpec::None),
+        Normalizer::Raw,
+        &[],
+        0.0,
+        0.5,
+        1.0,
+        &[],
+        &[],
+        0,
+        0,
+    );
+    let dense_pack = build_signed_pack(&sk, &[dense_det], &InMemoryDictionaryProvider::new());
+    let dense_plan = engine.compile_pack(dense_pack, &BTreeSet::new()).unwrap();
+    let mut dense_scratch = engine.new_scratch(&dense_plan, min_budget).unwrap();
+    // 120 digits yields > 300 overlapping 2..4-digit candidates.
+    let dense_input = "7".repeat(120);
+    let dense_err = scan_text(&dense_plan, &mut dense_scratch, &dense_input, None).unwrap_err();
+    assert!(matches!(
+        dense_err,
+        DetectError::ScratchLimitExceeded { limit: 4096, .. }
+    ));
+    assert!(dense_scratch.peak_bytes() <= 4096);
+}
+
+#[test]
+fn calibrated_llr_scorer_inn_field_and_context_weights() {
+    assert!((sigmoid(0.0) - 0.5).abs() < 1e-12);
+    let pos_extreme = sigmoid(10_000.0);
+    let neg_extreme = sigmoid(-10_000.0);
+    assert!(pos_extreme.is_finite() && (pos_extreme - 1.0).abs() < 1e-12);
+    assert!(neg_extreme.is_finite() && neg_extreme == 0.0);
+
+    let sk = signing_key_from_byte(2);
+    let inn_det = cbor_detector(
+        "ru.inn.12",
+        "1.0.0",
+        r"\d{12}",
+        &[],
+        None,
+        &BoundaryRule::symmetric(BoundarySpec::Digit),
+        Normalizer::DigitsOnly,
+        &inn12_validators(),
+        -3.0,
+        0.70,
+        -0.5,
+        &[("inn", 4.5)],
+        &[("инн", 4.5), ("taxpayer", 1.0)],
+        12,
+        12,
+    );
+    let pack = build_signed_pack(&sk, &[inn_det], &InMemoryDictionaryProvider::new());
+    let plan = DetectionPlan::from_pack(pack, &BTreeSet::new()).unwrap();
+    let mut scratch = DetectionScratch::new(&plan, ScratchBudget::default()).unwrap();
+
+    // 1. Bare valid INN in log without context -> dropped (< 0.70)
+    let bare = scan_text(&plan, &mut scratch, "log entry 500100732259 done", None).unwrap();
+    assert_eq!(bare.findings.len(), 0);
+
+    // 2. Column "inn" and "INN" (case-insensitive exact match) -> detected with confidence >= 0.70
+    let rec = scan_record(
+        &plan,
+        &mut scratch,
+        &[
+            RecordField {
+                name: "inn",
+                value: "500100732259",
+            },
+            RecordField {
+                name: "INN",
+                value: "500100732259",
+            },
+            RecordField {
+                name: "inn_extra",
+                value: "500100732259",
+            },
+            RecordField {
+                name: "inn",
+                value: "500100732250", // invalid checksum -> Verdict::Fail
+            },
+        ],
+        None,
+    )
+    .unwrap();
+    assert_eq!(rec.findings.len(), 2);
+    assert_eq!(rec.findings[0].field_index, Some(0));
+    assert_eq!(rec.findings[1].field_index, Some(1));
+    let expected_conf = sigmoid(-3.0 - 0.5 + 4.5);
+    assert!(expected_conf >= 0.70);
+    assert!((rec.findings[0].confidence - expected_conf).abs() < 1e-12);
+    assert_eq!(
+        rec.findings[0].confidence_bp,
+        confidence_to_bp(expected_conf)
+    );
+
+    // 3. Context window with repeated keyword (counted AT MOST ONCE!) + UTF-8 outward alignment
+    // "инн инн 500100732259 TAXPAYER"
+    // Window around "500100732259" with left_ctx=12 covers "инн инн " (14 bytes, cuts into 'и' -> expands outward!)
+    let ctx_text = "инн инн 500100732259 TAXPAYER";
+    let ctx_out = scan_text(&plan, &mut scratch, ctx_text, None).unwrap();
+    assert_eq!(ctx_out.findings.len(), 1);
+    let expected_ctx_conf = sigmoid(-3.0 - 0.5 + 4.5 + 1.0);
+    assert!((ctx_out.findings[0].confidence - expected_ctx_conf).abs() < 1e-12);
+
+    let ctx_single = "инн 500100732259";
+    let ctx_single_out = scan_text(&plan, &mut scratch, ctx_single, None).unwrap();
+    assert_eq!(ctx_single_out.findings.len(), 1);
+    let expected_single_conf = sigmoid(-3.0 - 0.5 + 4.5);
+    assert!((ctx_single_out.findings[0].confidence - expected_single_conf).abs() < 1e-12);
+
+    // 4. Mid-UTF-8-char boundaries on left and right sides of context window (outward expansion)
+    // Left: 'x'(0..1) + 'и'(1..3) + 'н'(3..5) + 'н'(5..7) + "123456 "(7..14) -> start=14, 14-12=2 inside 'и' (1..3)
+    let left_mid_utf8 = "xинн123456 500100732259";
+    let left_mid_out = scan_text(&plan, &mut scratch, left_mid_utf8, None).unwrap();
+    assert_eq!(left_mid_out.findings.len(), 1);
+    assert!((left_mid_out.findings[0].confidence - expected_single_conf).abs() < 1e-12);
+
+    // Right: "500100732259"(0..12) + " 123456"(12..19) + 'и'(19..21) + 'н'(21..23) + 'н'(23..25) -> end=12, 12+12=24 inside last 'н' (23..25)
+    let right_mid_utf8 = "500100732259 123456инн";
+    let right_mid_out = scan_text(&plan, &mut scratch, right_mid_utf8, None).unwrap();
+    assert_eq!(right_mid_out.findings.len(), 1);
+    assert!((right_mid_out.findings[0].confidence - expected_single_conf).abs() < 1e-12);
+
+    // Direct scorer check with external_llr
+    let det = plan.detector(DetectorId(0)).unwrap();
+    let start = ctx_text.find("500100732259").unwrap();
+    let end = start + 12;
+    let with_ext = score_candidate(
+        &det.detector.scoring,
+        ctx_text,
+        start,
+        end,
+        Some("INN"),
+        0.25,
+    );
+    let expected_ext = sigmoid(-3.0 - 0.5 + 4.5 + 4.5 + 1.0 + 0.25);
+    assert!((with_ext - expected_ext).abs() < 1e-12);
+}
+
+fn make_candidate(
+    detector_id: u16,
+    strength: ValidatorStrength,
+    start: usize,
+    end: usize,
+    confidence: f64,
+) -> Candidate {
+    Candidate {
+        detector_id: DetectorId(detector_id),
+        severity: Severity::High,
+        field_index: None,
+        flags: FindingFlags::EMPTY,
+        strength,
+        start,
+        end,
+        confidence,
+        confidence_bp: confidence_to_bp(confidence),
+    }
+}
+
+#[test]
+fn conflict_resolver_checksum_chain_and_tie_break() {
+    // Empty half-open intervals do not overlap non-empty spans
+    assert!(!spans_overlap(5, 5, 0, 10));
+    assert!(!spans_overlap(0, 10, 5, 5));
+    assert!(!spans_overlap(5, 5, 5, 5));
+    assert!(!spans_overlap(0, 5, 5, 10));
+    assert!(spans_overlap(0, 6, 5, 10));
+
+    // 1. Unit tests on resolver directly
+    let keys = ["a.id", "b.id", "card.pan", "phone.ru", "mid.b"];
+    let lookup = |id: DetectorId| keys[id.as_usize()];
+
+    // Card (ChecksumOrCrypto) vs Phone (None)
+    let mut card_vs_phone = vec![
+        make_candidate(3, ValidatorStrength::None, 0, 10, 0.99),
+        make_candidate(2, ValidatorStrength::ChecksumOrCrypto, 0, 16, 0.80),
+    ];
+    let mut accepted = Vec::new();
+    let winners = resolve_conflicts(&mut card_vs_phone, &mut accepted, lookup);
+    assert_eq!(winners.len(), 1);
+    assert_eq!(winners[0].detector_id, DetectorId(2));
+
+    // Chain A-B-C where B has highest priority -> B wins, A and C excluded
+    let mut chain = vec![
+        make_candidate(0, ValidatorStrength::StructuralOrDictionary, 0, 10, 0.75),
+        make_candidate(4, ValidatorStrength::ChecksumOrCrypto, 5, 15, 0.80),
+        make_candidate(1, ValidatorStrength::StructuralOrDictionary, 10, 20, 0.95),
+    ];
+    let winners_chain = resolve_conflicts(&mut chain, &mut accepted, lookup);
+    assert_eq!(winners_chain.len(), 1);
+    assert_eq!(winners_chain[0].detector_id, DetectorId(4));
+
+    // Tie-break a.id vs b.id (reverse order in input!)
+    let mut tie = vec![
+        make_candidate(1, ValidatorStrength::StructuralOrDictionary, 2, 8, 0.90),
+        make_candidate(0, ValidatorStrength::StructuralOrDictionary, 2, 8, 0.90),
+    ];
+    let winners_tie = resolve_conflicts(&mut tie, &mut accepted, lookup);
+    assert_eq!(winners_tie.len(), 1);
+    assert_eq!(winners_tie[0].detector_id, DetectorId(0));
+
+    // 2. End-to-end via ReferenceEngine: 16-digit card overlapping 10-digit phone
+    let sk = signing_key_from_byte(3);
+    let mut dicts = InMemoryDictionaryProvider::new();
+    dicts.insert_bin_table("card_bins", BinTable::from_entries(["427638"]));
+    let phone_det = cbor_detector(
+        "phone.ten",
+        "1.0.0",
+        r"\d{10}",
+        &[],
+        None,
+        &BoundaryRule::symmetric(BoundarySpec::None),
+        Normalizer::DigitsOnly,
+        &[],
+        0.0,
+        0.5,
+        3.0,
+        &[],
+        &[],
+        0,
+        0,
+    );
+    let pack = build_signed_pack(&sk, &[phone_det, card_detector_cbor(0, 0)], &dicts);
+    let plan = DetectionPlan::from_pack(pack, &BTreeSet::new()).unwrap();
+    let mut scratch = DetectionScratch::new(&plan, ScratchBudget::default()).unwrap();
+    let out = scan_text(&plan, &mut scratch, "4276380012345679", None).unwrap();
+    assert_eq!(out.findings.len(), 1);
+    assert_eq!(out.findings[0].detector_key, "card.pan");
+}
+
+struct UnknownPluginValidator;
+
+impl CustomValidator for UnknownPluginValidator {
+    fn validate_batch(
+        &self,
+        _plugin_id: &str,
+        _detector_key: &str,
+        candidates: &[&[u8]],
+        out_verdicts: &mut [Verdict],
+    ) {
+        assert_eq!(candidates.len(), out_verdicts.len());
+        out_verdicts.fill(Verdict::Unknown);
+    }
+}
+
+#[test]
+fn custom_validator_unknown_fails_open_and_records_plugin_fault() {
+    let sk = signing_key_from_byte(4);
+    let corp_det = cbor_detector(
+        "corp.token",
+        "1.0.0",
+        r"CORP-[0-9]{6}",
+        &[],
+        None,
+        &BoundaryRule::symmetric(BoundarySpec::Alnum),
+        Normalizer::Raw,
+        &[
+            ValidatorSpec::NotDegenerate,
+            ValidatorSpec::CustomValidator {
+                plugin_id: "corp-validator".to_owned(),
+            },
+        ],
+        0.0,
+        0.70,
+        2.0,
+        &[],
+        &[],
+        0,
+        0,
+    );
+    let pack = build_signed_pack(&sk, &[corp_det], &InMemoryDictionaryProvider::new());
+    let plan = DetectionPlan::from_pack(pack, &BTreeSet::new()).unwrap();
+    let mut scratch = DetectionScratch::new(&plan, ScratchBudget::default()).unwrap();
+
+    let validator = UnknownPluginValidator;
+    let out = scan_text(
+        &plan,
+        &mut scratch,
+        "token CORP-135792 and CORP-246801",
+        Some(&validator),
+    )
+    .unwrap();
+
+    assert_eq!(out.findings.len(), 2);
+    for f in &out.findings {
+        assert!(f.flags.contains(FindingFlags::UNVERIFIED_PLUGIN_ERROR));
+        assert_eq!(
+            f.validator_strength,
+            ValidatorStrength::StructuralOrDictionary
+        );
+    }
+    assert_eq!(out.plugin_faults.len(), 1);
+    assert_eq!(out.plugin_faults[0].plugin_id, "corp-validator");
+    assert_eq!(out.plugin_faults[0].fault_count, 2);
+    assert!(!out.plugin_faults[0].disabled_faulted);
+
+    // Also test short-circuit on Luhn/NotDegenerate -> Verdict::Fail -> CustomValidator NOT called!
+    let sk_sc = signing_key_from_byte(8);
+    let mut dicts_sc = InMemoryDictionaryProvider::new();
+    dicts_sc.insert_bin_table("card_bins", BinTable::from_entries(["427638"]));
+    let sc_det = cbor_detector(
+        "card.with.plugin",
+        "1.0.0",
+        r"\d{4}[ -]?\d{4}[ -]?\d{4}[ -]?\d{4}",
+        &[],
+        None,
+        &BoundaryRule::symmetric(BoundarySpec::Digit),
+        Normalizer::DigitsOnly,
+        &[
+            ValidatorSpec::Luhn,
+            ValidatorSpec::CustomValidator {
+                plugin_id: "should-not-run".to_owned(),
+            },
+        ],
+        0.0,
+        0.5,
+        2.0,
+        &[],
+        &[],
+        0,
+        0,
+    );
+    let pack_sc = build_signed_pack(&sk_sc, &[sc_det], &dicts_sc);
+    let plan_sc = DetectionPlan::from_pack(pack_sc, &BTreeSet::new()).unwrap();
+    let mut scratch_sc = DetectionScratch::new(&plan_sc, ScratchBudget::default()).unwrap();
+    // Invalid Luhn (last digit 0 instead of 9) short-circuits before CustomValidator
+    let out_fail = scan_text(
+        &plan_sc,
+        &mut scratch_sc,
+        "4276 3800 1234 5670",
+        Some(&validator),
+    )
+    .unwrap();
+    assert_eq!(out_fail.findings.len(), 0);
+    assert_eq!(out_fail.plugin_faults.len(), 0);
+
+    let out_none = scan_text(&plan, &mut scratch, "CORP-135792", None).unwrap();
+    assert_eq!(out_none.findings.len(), 1);
+    assert!(
+        out_none.findings[0]
+            .flags
+            .contains(FindingFlags::UNVERIFIED_PLUGIN_ERROR)
+    );
+    assert_eq!(out_none.plugin_faults.len(), 1);
+    assert_eq!(out_none.plugin_faults[0].fault_count, 1);
+
+    // Striped scan with CustomValidator(Unknown) must also match unstriped findings & plugin_faults
+    let text_multi = "CORP-135792                                     CORP-246801";
+    let unstriped = scan_text(&plan, &mut scratch, text_multi, Some(&validator)).unwrap();
+    let striped = scan_text_striped(&plan, &mut scratch, text_multi, 16, Some(&validator)).unwrap();
+    assert_eq!(striped, unstriped);
+}
+
+#[test]
+fn scan_record_resolves_conflicts_independently_per_field() {
+    let sk = signing_key_from_byte(9);
+    let mut dicts = InMemoryDictionaryProvider::new();
+    dicts.insert_bin_table("card_bins", BinTable::from_entries(["427638"]));
+    let phone_det = cbor_detector(
+        "phone.ten",
+        "1.0.0",
+        r"\d{10}",
+        &[],
+        None,
+        &BoundaryRule::symmetric(BoundarySpec::None),
+        Normalizer::DigitsOnly,
+        &[],
+        0.0,
+        0.5,
+        3.0,
+        &[],
+        &[],
+        0,
+        0,
+    );
+    let pack = build_signed_pack(&sk, &[phone_det, card_detector_cbor(0, 0)], &dicts);
+    let plan = DetectionPlan::from_pack(pack, &BTreeSet::new()).unwrap();
+    let mut scratch = DetectionScratch::new(&plan, ScratchBudget::default()).unwrap();
+
+    let out = scan_record(
+        &plan,
+        &mut scratch,
+        &[
+            RecordField {
+                name: "col_a",
+                value: "4276380012345679",
+            },
+            RecordField {
+                name: "col_b",
+                value: "9161234567",
+            },
+        ],
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(out.findings.len(), 2);
+    assert_eq!(out.findings[0].field_index, Some(0));
+    assert_eq!(out.findings[0].detector_key, "card.pan");
+    assert_eq!(out.findings[1].field_index, Some(1));
+    assert_eq!(out.findings[1].detector_key, "phone.ten");
+}
+
+#[test]
+fn detection_plan_survives_pack_drop_skips_pcre2_and_remaps_ids() {
+    let sk = signing_key_from_byte(5);
+    let mut dicts = InMemoryDictionaryProvider::new();
+    dicts.insert_bin_table("card_bins", BinTable::from_entries(["427638"]));
+    let pcre2_det = cbor_detector(
+        "aaa.pcre2.secret",
+        "1.0.0",
+        r"(?<=secret=)[0-9]{8}",
+        &["pcre2"],
+        Some(16),
+        &BoundaryRule::symmetric(BoundarySpec::None),
+        Normalizer::Raw,
+        &[],
+        0.0,
+        0.5,
+        2.0,
+        &[],
+        &[],
+        0,
+        0,
+    );
+    let card_det = card_detector_cbor(16, 16);
+    let pack = build_signed_pack(&sk, &[pcre2_det, card_det], &dicts);
+
+    // Inside Pack: aaa.pcre2.secret -> 0, card.pan -> 1
+    assert_eq!(pack.find_detector("aaa.pcre2.secret"), Some(DetectorId(0)));
+    assert_eq!(pack.find_detector("card.pan"), Some(DetectorId(1)));
+
+    let plan = DetectionPlan::from_pack(pack, &BTreeSet::new()).unwrap();
+    // Original Arc<Pack> was moved into from_pack and dropped on caller side; plan must stay valid!
+
+    assert_eq!(plan.detector_count(), 1);
+    assert_eq!(plan.find_detector("aaa.pcre2.secret"), None);
+    // Remapped densely to DetectorId(0)!
+    assert_eq!(plan.find_detector("card.pan"), Some(DetectorId(0)));
+    assert_eq!(plan.detector_key(DetectorId(0)), Some("card.pan"));
+    assert_eq!(plan.detector_key(DetectorId(1)), None);
+    assert_eq!(
+        plan.diagnostics(),
+        &[OverlayDiagnostic::DetectorSkippedUnsupportedCapabilities {
+            detector_key: "aaa.pcre2.secret".to_owned(),
+            version: semver::Version::new(1, 0, 0),
+            missing_capabilities: vec!["pcre2".to_owned()],
+            source: PackSourceKind::Builtin,
+        }]
+    );
+
+    let mut scratch = DetectionScratch::new(&plan, ScratchBudget::default()).unwrap();
+    let out = scan_text(&plan, &mut scratch, "pan 4276 3800 1234 5679 end", None).unwrap();
+    assert_eq!(out.findings.len(), 1);
+    assert_eq!(out.findings[0].detector_id, DetectorId(0));
+    assert_eq!(out.findings[0].detector_key, "card.pan");
+}
+
+#[test]
+fn striped_regression_left_ctx_zero_and_adjacent_overlapping_chains() {
+    let sk = signing_key_from_byte(6);
+    let mut dicts = InMemoryDictionaryProvider::new();
+    dicts.insert_bin_table("card_bins", BinTable::from_entries(["427638"]));
+
+    // Explicitly left_ctx = 0!
+    let card_det = card_detector_cbor(0, 0);
+    let pack = build_signed_pack(&sk, &[card_det], &dicts);
+    let plan = DetectionPlan::from_pack(pack, &BTreeSet::new()).unwrap();
+    let mut scratch = DetectionScratch::new(&plan, ScratchBudget::default()).unwrap();
+
+    // Place '9' at byte 63 (end of stripe 0 with stripe_size = 64) and "4276 3800 1234 5679" at byte 64!
+    let mut text = "a".repeat(63);
+    text.push_str("94276 3800 1234 5679");
+    let unstriped = scan_text(&plan, &mut scratch, &text, None).unwrap();
+    assert_eq!(unstriped.findings.len(), 0);
+
+    let striped = scan_text_striped(&plan, &mut scratch, &text, 64, None).unwrap();
+    assert_eq!(striped, unstriped);
+
+    // Adjacent & overlapping chain crossing stripe boundaries
+    let tok_det = cbor_detector(
+        "tok.overlap",
+        "1.0.0",
+        r"\d{4}",
+        &[],
+        None,
+        &BoundaryRule::symmetric(BoundarySpec::None),
+        Normalizer::Raw,
+        &[],
+        0.0,
+        0.5,
+        1.0,
+        &[],
+        &[("ключ", 1.0)],
+        10,
+        10,
+    );
+    let pack2 = build_signed_pack(&sk, &[tok_det, card_detector_cbor(10, 10)], &dicts);
+    let plan2 = DetectionPlan::from_pack(pack2, &BTreeSet::new()).unwrap();
+    let mut scratch2 = DetectionScratch::new(&plan2, ScratchBudget::default()).unwrap();
+
+    let chain_text =
+        "ключ 42763800123456794276380012345679 🔒 привет 12345678 4276-3800-1234-5679 ключ";
+    let expected = scan_text(&plan2, &mut scratch2, chain_text, None).unwrap();
+    assert_ne!(expected.findings.len(), 0);
+    for stripe_size in [1, 3, 7, 16, 32, 64, 128] {
+        let actual =
+            scan_text_striped(&plan2, &mut scratch2, chain_text, stripe_size, None).unwrap();
+        assert_eq!(actual, expected, "mismatch at stripe_size={stripe_size}");
+    }
+
+    // Nullable pattern (a?) must match identically on "" and multi-stripe non-empty inputs
+    let nullable_det = cbor_detector(
+        "nullable.opt",
+        "1.0.0",
+        r"a?",
+        &[],
+        None,
+        &BoundaryRule::symmetric(BoundarySpec::None),
+        Normalizer::Raw,
+        &[],
+        0.0,
+        0.0,
+        1.0,
+        &[],
+        &[],
+        0,
+        0,
+    );
+    let nullable_pack = build_signed_pack(&sk, &[nullable_det], &InMemoryDictionaryProvider::new());
+    let nullable_plan = DetectionPlan::from_pack(nullable_pack, &BTreeSet::new()).unwrap();
+    let mut nullable_scratch =
+        DetectionScratch::new(&nullable_plan, ScratchBudget::default()).unwrap();
+
+    for input in ["", "bbbbbbbbbb", "abbbabbbba"] {
+        let expected_null = scan_text(&nullable_plan, &mut nullable_scratch, input, None).unwrap();
+        for stripe_size in [2, 3, 64] {
+            let actual_null = scan_text_striped(
+                &nullable_plan,
+                &mut nullable_scratch,
+                input,
+                stripe_size,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                actual_null, expected_null,
+                "nullable mismatch for input={input:?} stripe_size={stripe_size}"
+            );
+        }
+    }
+}
+
+fn utf8_fragment_strategy() -> impl Strategy<Value = String> {
+    let token = prop_oneof![
+        Just("4276 3800 1234 5679".to_owned()),
+        Just("94276 3800 1234 5679".to_owned()),
+        Just("4276-3800-1234-5679".to_owned()),
+        Just("500100732259".to_owned()),
+        Just("500100732250".to_owned()),
+        Just("инн".to_owned()),
+        Just("INN_CTX".to_owned()),
+        Just("card".to_owned()),
+        Just("карта".to_owned()),
+        Just("🔒".to_owned()),
+        Just("привет".to_owned()),
+        Just(" ".to_owned()),
+        Just("9".to_owned()),
+        Just("a".to_owned()),
+    ];
+    proptest::collection::vec(token, 0..=160).prop_map(|parts| parts.concat())
+}
+
+fn proptest_plan() -> &'static DetectionPlan {
+    static PLAN: OnceLock<DetectionPlan> = OnceLock::new();
+    PLAN.get_or_init(|| {
+        let sk = signing_key_from_byte(7);
+        let mut dicts = InMemoryDictionaryProvider::new();
+        dicts.insert_bin_table("card_bins", BinTable::from_entries(["427638"]));
+        let inn_det = cbor_detector(
+            "ru.inn.12",
+            "1.0.0",
+            r"\d{12}",
+            &[],
+            None,
+            &BoundaryRule::symmetric(BoundarySpec::Digit),
+            Normalizer::DigitsOnly,
+            &inn12_validators(),
+            -3.0,
+            0.70,
+            -0.5,
+            &[("inn", 4.5)],
+            &[("инн", 4.5), ("inn_ctx", 4.5)],
+            16,
+            16,
+        );
+        let pack = build_signed_pack(&sk, &[card_detector_cbor(0, 0), inn_det], &dicts);
+        DetectionPlan::from_pack(pack, &BTreeSet::new()).unwrap()
+    })
+}
+
+proptest! {
+    #[test]
+    fn proptest_striped_matches_unstriped_byte_for_byte(
+        text in utf8_fragment_strategy(),
+        stripe_size in prop_oneof![
+            3 => 64usize..=192,
+            2 => 193usize..=1024,
+            1 => 1025usize..=65536,
+        ],
+    ) {
+        let plan = proptest_plan();
+        let mut scratch = DetectionScratch::new(plan, ScratchBudget::default()).unwrap();
+
+        let full = scan_text(plan, &mut scratch, &text, None).unwrap();
+        let striped = scan_text_striped(plan, &mut scratch, &text, stripe_size, None).unwrap();
+        prop_assert_eq!(full, striped);
+    }
+}

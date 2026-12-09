@@ -1,0 +1,102 @@
+package ads:plugin@1.0.0;
+
+/// Shared types for ADS Plugin ABI v1 (WASM Component Model).
+interface types {
+    /// Validation outcome for a candidate span.
+    enum verdict {
+        pass,
+        fail,
+        unknown,
+    }
+
+    /// Candidate span submitted to a validator plugin.
+    /// Uses canonical `detector-key`, independent of local `Plan` IDs.
+    record candidate {
+        detector-key: string,
+        bytes: list<u8>,
+    }
+
+    /// Text or field chunk submitted to an analyzer plugin.
+    record chunk-batch {
+        chunk-id: u64,
+        data: list<u8>,
+        field-name: option<string>,
+    }
+
+    /// Finding span emitted by an analyzer plugin.
+    record span-finding {
+        chunk-id: u64,
+        detector-key: string,
+        start: u32,
+        end: u32,
+        confidence-bp: u16,
+    }
+
+    /// Structured plugin error reported to the host supervisor.
+    record plugin-error {
+        code: u32,
+        message: string,
+    }
+}
+
+/// Lifecycle interface exported by all ADS WASM plugins.
+interface lifecycle {
+    use types.{plugin-error};
+
+    /// Configure the plugin using JSON validated against `config.schema.json`.
+    configure: func(config-json: string) -> result<_, plugin-error>;
+}
+
+/// Host-provided sequential source stream reader for extractors.
+interface host-source {
+    use types.{plugin-error};
+
+    /// Read up to `max-bytes` from `source-id`. Returns `none` at EOF.
+    read: func(source-id: u64, max-bytes: u32) -> result<option<list<u8>>, plugin-error>;
+}
+
+/// Batched candidate validator interface.
+interface validator {
+    use types.{candidate, verdict, plugin-error};
+
+    /// Validate a batch of candidates. Result length MUST match `candidates` length.
+    validate-batch: func(candidates: list<candidate>) -> result<list<verdict>, plugin-error>;
+}
+
+/// Batched chunk analyzer interface.
+interface analyzer {
+    use types.{chunk-batch, span-finding, plugin-error};
+
+    /// Analyze a batch of chunks and return detected span findings.
+    analyze-batch: func(chunks: list<chunk-batch>) -> result<list<span-finding>, plugin-error>;
+}
+
+/// Streaming container/format extractor interface.
+interface extractor {
+    use types.{plugin-error};
+
+    /// Open a stream over `source-id` with MIME type and optional size hint.
+    open-stream: func(source-id: u64, mime: string, size-hint: option<u64>) -> result<u64, plugin-error>;
+
+    /// Read the next extracted chunk up to `max-bytes`. Returns `none` at EOF.
+    next-chunk: func(handle: u64, max-bytes: u32) -> result<option<list<u8>>, plugin-error>;
+
+    /// Close an open stream handle.
+    close-stream: func(handle: u64);
+}
+
+world validator-plugin {
+    export lifecycle;
+    export validator;
+}
+
+world analyzer-plugin {
+    export lifecycle;
+    export analyzer;
+}
+
+world extractor-plugin {
+    import host-source;
+    export lifecycle;
+    export extractor;
+}

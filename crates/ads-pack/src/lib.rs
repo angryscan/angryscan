@@ -1,3 +1,28 @@
-//! Detector YAML parser, signed `.adspack` compiler/loader, and `ads-pack-dev` CLI.
+//! `std` crate with an unconditional pure-Rust `.adspack` loader (`CBOR + ruzstd + Ed25519 + Fluent`) and an optional `compiler` feature (YAML, JSON Schema, `zstd` encoder, `ads-pack-dev`).
 
 #![forbid(unsafe_code)]
+
+pub mod error;
+pub mod format;
+pub mod model;
+pub mod overlay;
+pub mod pack;
+pub mod trust;
+
+#[cfg(feature = "compiler")]
+pub mod compiler;
+
+pub use error::{KeyError, PackError};
+pub use format::{
+    ADSPACK_FIXED_HEADER_LEN, ADSPACK_MAGIC, ADSPACK_SIGNATURE_LEN,
+    DEFAULT_MAX_COMPRESSED_PACK_BYTES, DEFAULT_MAX_DECOMPRESSED_PACK_BYTES, DEFAULT_MAX_HEADER_LEN,
+    PACK_KEY_ID_DOMAIN_V1, PackLoadLimits,
+};
+pub use model::{Detector, ScoringConfig};
+pub use overlay::{
+    OverlayDiagnostic, OverlayResolver, PackSourceKind, ResolvedCatalog, ResolvedDetector,
+};
+pub use pack::Pack;
+pub use trust::{
+    TrustStore, builtin_pubkey, compute_pack_key_id, parse_pubkey_hex, parse_seed_hex,
+};

@@ -9,5 +9,19 @@ repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
 
+[dependencies]
+ads-pack = { version = "0.1.0", path = "../ads-pack", default-features = false }
+ads-pattern = { version = "0.1.0", path = "../ads-pattern" }
+ads-types = { version = "0.1.0", path = "../ads-types" }
+ads-validate = { version = "0.1.0", path = "../ads-validate" }
+
+[dev-dependencies]
+ads-mask = { version = "0.1.0", path = "../ads-mask" }
+ciborium = "0.2"
+ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "std", "zeroize"] }
+proptest = "1"
+ruzstd = "0.9"
+semver = "1"
+
 [lints]
 workspace = true

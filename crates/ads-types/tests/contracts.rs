@@ -1,0 +1,836 @@
+use ads_types::{
+    ByteWindow, CoreRange, DetectorId, FindingFlags, FindingInput, Hmac256, IncludeRawValues,
+    Locator, LocatorSegment, MAX_DETECTORS, MaskedPreview, NORMALIZER_VERSION_V1, Normalizer,
+    ObjectFlags, PluginFaultSummary, ReadPlan, ReadPlanError, Severity, SourceFingerprint,
+    ValueAggregator, compute_core_overlap_window, compute_key_id, compute_value_hmac,
+    split_utf8_core_ranges, split_utf8_overlap_windows,
+};
+use proptest::prelude::{Just, Strategy, prop_assert, prop_assert_eq, prop_oneof, proptest};
+
+#[test]
+fn domain_types_and_flags_contracts() {
+    assert_eq!(MAX_DETECTORS, 65_535);
+    assert!(DetectorId::new(0).is_some());
+    assert!(DetectorId::new(65_534).is_some());
+    assert!(DetectorId::new(65_535).is_none());
+
+    assert_eq!(Severity::Low.as_u16(), 1);
+    assert_eq!(Severity::Medium.as_u16(), 2);
+    assert_eq!(Severity::High.as_u16(), 3);
+    assert_eq!(Severity::Critical.as_u16(), 4);
+    assert!(Severity::Low < Severity::Medium);
+    assert!(Severity::Medium < Severity::High);
+    assert!(Severity::High < Severity::Critical);
+    assert_eq!(Severity::from_u16(1), Some(Severity::Low));
+    assert_eq!(Severity::from_u16(5), None);
+
+    let f = FindingFlags::EMPTY | FindingFlags::UNVERIFIED_PLUGIN_ERROR;
+    assert_eq!(f.bits(), 1 << 0);
+    assert!(f.contains(FindingFlags::UNVERIFIED_PLUGIN_ERROR));
+
+    let o = ObjectFlags::EMPTY | ObjectFlags::LOCATORS_TRUNCATED;
+    assert_eq!(o.bits(), 1 << 0);
+    assert!(o.contains(ObjectFlags::LOCATORS_TRUNCATED));
+
+    let h1 = Hmac256([0xAB; 32]);
+    let h2 = Hmac256([0xAB; 32]);
+    let h3 = Hmac256([0xAC; 32]);
+    assert_eq!(h1, h2);
+    assert_ne!(h1, h3);
+    let dbg = format!("{h1:?}");
+    assert!(!dbg.contains("171"));
+    assert!(!dbg.contains("ab"));
+
+    let preview = MaskedPreview::new("4276 **** **** 5679");
+    assert_eq!(preview.as_str(), "4276 **** **** 5679");
+
+    let fault = PluginFaultSummary {
+        plugin_id: String::from("ru.custom.validator"),
+        fault_count: 3,
+        disabled_faulted: true,
+        last_error: Some(String::from("timeout")),
+    };
+    assert_eq!(fault.fault_count, 3);
+    assert!(fault.disabled_faulted);
+}
+
+#[test]
+fn locator_and_fingerprint_contracts() {
+    let loc = Locator {
+        source_uri: String::from("file:///tmp/archive.zip"),
+        segments: vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("docs/report.pdf"),
+            },
+            LocatorSegment::DocumentPage { page: 4 },
+            LocatorSegment::SpreadsheetCell {
+                sheet: String::from("Sheet1"),
+                row: 10,
+                col: 2,
+            },
+            LocatorSegment::DbCell {
+                table: String::from("users"),
+                pk_hash: [7u8; 16],
+                column: String::from("card_no"),
+            },
+            LocatorSegment::JsonPath {
+                path: String::from("$.payment.pan"),
+            },
+            LocatorSegment::FileByteRange { start: 10, end: 29 },
+        ],
+    };
+    assert_eq!(loc.segments.len(), 6);
+
+    let fp = SourceFingerprint {
+        size_bytes: 4096,
+        mtime_ns: Some(1_700_000_000_000_000_000),
+        etag_or_inode: Some(String::from("12345")),
+        content_sha256: Some([0x11; 32]),
+    };
+    assert_eq!(fp.size_bytes, 4096);
+    assert!(fp.content_sha256.is_some());
+}
+
+#[test]
+fn all_five_normalizer_variants_v1() {
+    assert_eq!(NORMALIZER_VERSION_V1, 1);
+
+    assert_eq!(Normalizer::Raw.normalize("  AbC-123  Я "), "  AbC-123  Я ");
+    assert_eq!(
+        Normalizer::DigitsOnly.normalize("4276-3800 1234/5679 (RU) ٠١"),
+        "4276380012345679"
+    );
+    assert_eq!(
+        Normalizer::AsciiLower.normalize("Key_AbC-XYZ_Привет"),
+        "key_abc-xyz_Привет"
+    );
+    assert_eq!(
+        Normalizer::TrimWhitespace.normalize("\u{00A0}\t  hello world \n\u{2003}"),
+        "hello world"
+    );
+    assert_eq!(
+        Normalizer::StripSeparators.normalize(" 42\t76-38_00.12/34(56)79\n"),
+        "4276380012345679\n"
+    );
+}
+
+#[test]
+fn value_hmac_injectivity_and_domain_separation() {
+    let master_key = [0x42u8; 32];
+    let key_id_a = compute_key_id(&master_key);
+    let key_id_b = [0x99u8; 32];
+
+    let h_base = compute_value_hmac(&master_key, &key_id_a, "ab", 1, b"cd");
+    // Boundary shift between detector_key and normalized_bytes must not collide.
+    let h_shift_left = compute_value_hmac(&master_key, &key_id_a, "a", 1, b"bcd");
+    let h_shift_right = compute_value_hmac(&master_key, &key_id_a, "abc", 1, b"d");
+    assert_ne!(h_base, h_shift_left);
+    assert_ne!(h_base, h_shift_right);
+
+    // Different key_id -> different HMAC.
+    let h_diff_key_id = compute_value_hmac(&master_key, &key_id_b, "ab", 1, b"cd");
+    assert_ne!(h_base, h_diff_key_id);
+
+    // Different normalizer_version -> different HMAC.
+    let h_diff_ver = compute_value_hmac(&master_key, &key_id_a, "ab", 2, b"cd");
+    assert_ne!(h_base, h_diff_ver);
+
+    // Different master_key -> different HMAC.
+    let other_master = [0x43u8; 32];
+    let h_diff_master = compute_value_hmac(&other_master, &key_id_a, "ab", 1, b"cd");
+    assert_ne!(h_base, h_diff_master);
+
+    // Deterministic.
+    assert_eq!(
+        h_base,
+        compute_value_hmac(&master_key, &key_id_a, "ab", 1, b"cd")
+    );
+}
+
+#[test]
+fn aggregator_deduplicates_card_formats_and_caps_locators() {
+    let master_key = [0x10u8; 32];
+    let key_id = compute_key_id(&master_key);
+    let mut agg = ValueAggregator::new(master_key, key_id).with_max_locators_per_object(2);
+
+    assert_eq!(IncludeRawValues::default(), IncludeRawValues::Disabled);
+
+    let uri = "file:///data/cards.txt";
+    let h1 = agg.record(FindingInput {
+        detector_id: DetectorId(0),
+        detector_key: "ru.card.pan",
+        severity: Severity::High,
+        normalizer: Normalizer::DigitsOnly,
+        normalizer_version: NORMALIZER_VERSION_V1,
+        raw_value: "4276 3800 1234 5679",
+        masked_preview: MaskedPreview::new("4276 **** **** 5679"),
+        locator: Locator::file_byte_range(uri, 0, 19),
+        confidence_bp: 9500,
+        flags: FindingFlags::EMPTY,
+    });
+    let h2 = agg.record(FindingInput {
+        detector_id: DetectorId(0),
+        detector_key: "ru.card.pan",
+        severity: Severity::High,
+        normalizer: Normalizer::DigitsOnly,
+        normalizer_version: NORMALIZER_VERSION_V1,
+        raw_value: "4276-3800-1234-5679",
+        masked_preview: MaskedPreview::new("4276-****-****-5679"),
+        locator: Locator::file_byte_range(uri, 25, 44),
+        confidence_bp: 9500,
+        flags: FindingFlags::EMPTY,
+    });
+    let h3 = agg.record(FindingInput {
+        detector_id: DetectorId(0),
+        detector_key: "ru.card.pan",
+        severity: Severity::High,
+        normalizer: Normalizer::DigitsOnly,
+        normalizer_version: NORMALIZER_VERSION_V1,
+        raw_value: "4276 3800 1234 5679",
+        masked_preview: MaskedPreview::new("4276 **** **** 5679"),
+        locator: Locator::file_byte_range(uri, 50, 69),
+        confidence_bp: 9600,
+        flags: FindingFlags::EMPTY,
+    });
+
+    assert_eq!(h1, h2);
+    assert_eq!(h2, h3);
+
+    let distinct: Vec<_> = agg.distinct_values().collect();
+    assert_eq!(distinct.len(), 1);
+    assert_eq!(distinct[0].total_count, 3);
+    assert!(distinct[0].raw_value.is_none());
+
+    let summary = agg
+        .object_summary(uri, &h1)
+        .expect("object summary must exist");
+    assert_eq!(summary.count, 3);
+    assert!(summary.flags.contains(ObjectFlags::LOCATORS_TRUNCATED));
+
+    assert_eq!(agg.occurrences().len(), 2);
+}
+
+#[test]
+fn external_report_omits_value_hmac_and_raw_values_by_default() {
+    let master_key = [0x22u8; 32];
+    let key_id = compute_key_id(&master_key);
+    let mut agg = ValueAggregator::new(master_key, key_id);
+
+    let h = agg.record(FindingInput {
+        detector_id: DetectorId(1),
+        detector_key: "ru.card.pan",
+        severity: Severity::Critical,
+        normalizer: Normalizer::DigitsOnly,
+        normalizer_version: NORMALIZER_VERSION_V1,
+        raw_value: "4276 3800 1234 5679",
+        masked_preview: MaskedPreview::new("4276 **** **** 5679"),
+        locator: Locator::file_byte_range("file:///secret.txt", 10, 29),
+        confidence_bp: 9900,
+        flags: FindingFlags::UNVERIFIED_PLUGIN_ERROR,
+    });
+
+    let report = agg.to_external_report();
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!(report.findings[0].detector_key, "ru.card.pan");
+    assert_eq!(report.findings[0].severity, Severity::Critical);
+    assert_eq!(report.findings[0].total_count, 1);
+    assert_eq!(
+        report.findings[0].masked_preview.as_str(),
+        "4276 **** **** 5679"
+    );
+    assert!(
+        report.findings[0]
+            .flags
+            .contains(FindingFlags::UNVERIFIED_PLUGIN_ERROR)
+    );
+    assert!(report.findings[0].raw_value.is_none());
+
+    let json = serde_json::to_string(&report).expect("serialize external report");
+    let hmac_json = serde_json::to_string(h.as_bytes()).expect("serialize hmac bytes");
+    assert!(!json.contains("value_hmac"));
+    assert!(!json.contains("raw_value"));
+    assert!(!json.contains("4276 3800 1234 5679"));
+    assert!(!json.contains(&hmac_json));
+    assert!(json.contains("4276 **** **** 5679"));
+}
+
+#[test]
+fn read_plan_fast_scan_golden_collapse_and_errors() {
+    const MIB_100: u64 = 100 * 1024 * 1024;
+    const KIB_128: u64 = 128 * 1024;
+    const KIB_64: u64 = 64 * 1024;
+
+    // Invalid params.
+    assert_eq!(
+        ReadPlan::FastScan {
+            seed: 42,
+            num_windows: 0,
+            window_size: KIB_64
+        }
+        .plan(MIB_100),
+        Err(ReadPlanError::InvalidFastScanParams)
+    );
+    assert_eq!(
+        ReadPlan::FastScan {
+            seed: 42,
+            num_windows: 6,
+            window_size: 0
+        }
+        .plan(MIB_100),
+        Err(ReadPlanError::InvalidFastScanParams)
+    );
+
+    // Full plan.
+    assert_eq!(
+        ReadPlan::Full.plan(0),
+        Ok(ads_types::PlannedReads {
+            windows: vec![],
+            estimated: false
+        })
+    );
+    assert_eq!(
+        ReadPlan::Full.plan(KIB_128),
+        Ok(ads_types::PlannedReads {
+            windows: vec![ByteWindow {
+                start: 0,
+                end: KIB_128
+            }],
+            estimated: false
+        })
+    );
+
+    // Collapse at 128 KiB <= 6 * 64 KiB.
+    let collapsed = ReadPlan::FastScan {
+        seed: 42,
+        num_windows: 6,
+        window_size: KIB_64,
+    }
+    .plan(KIB_128)
+    .expect("collapse plan");
+    assert!(!collapsed.estimated);
+    assert_eq!(
+        collapsed.windows,
+        vec![ByteWindow {
+            start: 0,
+            end: KIB_128
+        }]
+    );
+
+    // Golden 100 MiB, seed = 42, 6 x 64 KiB.
+    let fast = ReadPlan::FastScan {
+        seed: 42,
+        num_windows: 6,
+        window_size: KIB_64,
+    };
+    let plan_a = fast.plan(MIB_100).expect("100 MiB fast scan");
+    let plan_b = fast.plan(MIB_100).expect("100 MiB fast scan repeat");
+    assert_eq!(plan_a, plan_b);
+    assert!(plan_a.estimated);
+    assert_eq!(plan_a.windows.len(), 6);
+
+    let total_sampled: u64 = plan_a.windows.iter().map(|w| w.len()).sum();
+    assert_eq!(total_sampled, 6 * KIB_64);
+    for pair in plan_a.windows.windows(2) {
+        assert!(pair[0].end <= pair[1].start);
+    }
+
+    // Golden SplitMix64(42) offsets for 100 MiB / 6 strata of 17_476_266 bytes.
+    let expected_starts = [
+        9_186_667_u64,
+        24_752_965_u64,
+        48_089_952_u64,
+        61_398_138_u64,
+        76_308_013_u64,
+        89_767_929_u64,
+    ];
+    let actual_starts: Vec<u64> = plan_a.windows.iter().map(|w| w.start).collect();
+    assert_eq!(actual_starts, expected_starts);
+}
+
+#[test]
+fn aggregator_per_object_cap_isolation_and_include_raw_toggle() {
+    let master_key = [0x55u8; 32];
+    let key_id = compute_key_id(&master_key);
+    let mut agg = ValueAggregator::new(master_key, key_id)
+        .with_max_locators_per_object(1)
+        .with_include_raw_values(IncludeRawValues::Enabled);
+
+    let h_a = agg.record(FindingInput {
+        detector_id: DetectorId(2),
+        detector_key: "ru.inn.12",
+        severity: Severity::Medium,
+        normalizer: Normalizer::DigitsOnly,
+        normalizer_version: NORMALIZER_VERSION_V1,
+        raw_value: "500100732259",
+        masked_preview: MaskedPreview::new("5001******59"),
+        locator: Locator::file_byte_range("file:///a.txt", 0, 12),
+        confidence_bp: 9000,
+        flags: FindingFlags::EMPTY,
+    });
+    let _ = agg.record(FindingInput {
+        detector_id: DetectorId(2),
+        detector_key: "ru.inn.12",
+        severity: Severity::Medium,
+        normalizer: Normalizer::DigitsOnly,
+        normalizer_version: NORMALIZER_VERSION_V1,
+        raw_value: "500100732259",
+        masked_preview: MaskedPreview::new("5001******59"),
+        locator: Locator::file_byte_range("file:///a.txt", 20, 32),
+        confidence_bp: 9000,
+        flags: FindingFlags::EMPTY,
+    });
+    let _ = agg.record(FindingInput {
+        detector_id: DetectorId(2),
+        detector_key: "ru.inn.12",
+        severity: Severity::Medium,
+        normalizer: Normalizer::DigitsOnly,
+        normalizer_version: NORMALIZER_VERSION_V1,
+        raw_value: "500100732259",
+        masked_preview: MaskedPreview::new("5001******59"),
+        locator: Locator::file_byte_range("file:///b.txt", 0, 12),
+        confidence_bp: 9000,
+        flags: FindingFlags::EMPTY,
+    });
+
+    assert!(
+        agg.object_flags("file:///a.txt")
+            .contains(ObjectFlags::LOCATORS_TRUNCATED)
+    );
+    assert!(
+        !agg.object_flags("file:///b.txt")
+            .contains(ObjectFlags::LOCATORS_TRUNCATED)
+    );
+    assert_eq!(agg.distinct_value(&h_a).unwrap().total_count, 3);
+    assert_eq!(agg.occurrences().len(), 2);
+
+    // Even if aggregator stored raw_value, Disabled projection strips it and never emits value_hmac.
+    let disabled_report = agg.to_external_report_with(IncludeRawValues::Disabled);
+    let disabled_json = serde_json::to_string(&disabled_report).unwrap();
+    assert!(!disabled_json.contains("500100732259"));
+    assert!(!disabled_json.contains("value_hmac"));
+
+    let enabled_report = agg.to_external_report_with(IncludeRawValues::Enabled);
+    let enabled_json = serde_json::to_string(&enabled_report).unwrap();
+    assert!(enabled_json.contains("500100732259"));
+    assert!(!enabled_json.contains("value_hmac"));
+}
+
+#[test]
+fn aggregator_truncation_marks_all_distinct_summaries_for_same_object() {
+    let master_key = [0x66u8; 32];
+    let key_id = compute_key_id(&master_key);
+    let mut agg = ValueAggregator::new(master_key, key_id).with_max_locators_per_object(2);
+
+    let uri = "file:///multi.txt";
+    let other_uri = "file:///untouched.txt";
+    let h1 = agg.record(FindingInput {
+        detector_id: DetectorId(0),
+        detector_key: "ru.card.pan",
+        severity: Severity::High,
+        normalizer: Normalizer::DigitsOnly,
+        normalizer_version: NORMALIZER_VERSION_V1,
+        raw_value: "4276 3800 1234 5679",
+        masked_preview: MaskedPreview::new("4276 **** **** 5679"),
+        locator: Locator::file_byte_range(uri, 0, 19),
+        confidence_bp: 9500,
+        flags: FindingFlags::EMPTY,
+    });
+    let h2 = agg.record(FindingInput {
+        detector_id: DetectorId(1),
+        detector_key: "ru.inn.12",
+        severity: Severity::Medium,
+        normalizer: Normalizer::DigitsOnly,
+        normalizer_version: NORMALIZER_VERSION_V1,
+        raw_value: "500100732259",
+        masked_preview: MaskedPreview::new("5001******59"),
+        locator: Locator::file_byte_range(uri, 25, 37),
+        confidence_bp: 9100,
+        flags: FindingFlags::EMPTY,
+    });
+    let h_other = agg.record(FindingInput {
+        detector_id: DetectorId(1),
+        detector_key: "ru.inn.12",
+        severity: Severity::Medium,
+        normalizer: Normalizer::DigitsOnly,
+        normalizer_version: NORMALIZER_VERSION_V1,
+        raw_value: "500100732259",
+        masked_preview: MaskedPreview::new("5001******59"),
+        locator: Locator::file_byte_range(other_uri, 0, 12),
+        confidence_bp: 9100,
+        flags: FindingFlags::EMPTY,
+    });
+    // Third occurrence on `uri` triggers LOCATORS_TRUNCATED for `uri` only.
+    let h1_again = agg.record(FindingInput {
+        detector_id: DetectorId(0),
+        detector_key: "ru.card.pan",
+        severity: Severity::High,
+        normalizer: Normalizer::DigitsOnly,
+        normalizer_version: NORMALIZER_VERSION_V1,
+        raw_value: "4276-3800-1234-5679",
+        masked_preview: MaskedPreview::new("4276-****-****-5679"),
+        locator: Locator::file_byte_range(uri, 40, 59),
+        confidence_bp: 9500,
+        flags: FindingFlags::EMPTY,
+    });
+    assert_eq!(h1, h1_again);
+    assert_ne!(h1, h2);
+
+    let s1 = agg.object_summary(uri, &h1).unwrap();
+    let s2 = agg.object_summary(uri, &h2).unwrap();
+    let s_other = agg.object_summary(other_uri, &h_other).unwrap();
+    assert_eq!(s1.count, 2);
+    assert_eq!(s2.count, 1);
+    assert!(s1.flags.contains(ObjectFlags::LOCATORS_TRUNCATED));
+    assert!(s2.flags.contains(ObjectFlags::LOCATORS_TRUNCATED));
+    assert!(!s_other.flags.contains(ObjectFlags::LOCATORS_TRUNCATED));
+    assert_eq!(agg.occurrences().len(), 3);
+}
+
+#[test]
+fn external_report_order_is_independent_of_master_key() {
+    let run_with_key = |key_byte: u8| {
+        let master_key = [key_byte; 32];
+        let key_id = compute_key_id(&master_key);
+        let mut agg = ValueAggregator::new(master_key, key_id);
+        let samples = [
+            ("det.alpha", Severity::Low, "val-1", "m-1"),
+            ("det.beta", Severity::Critical, "val-2", "m-2"),
+            ("det.gamma", Severity::High, "val-3", "m-3"),
+            ("det.delta", Severity::High, "val-4", "m-4"),
+            ("det.epsilon", Severity::Medium, "val-5", "m-5"),
+            ("det.zeta", Severity::Critical, "val-6", "m-6"),
+        ];
+        for (idx, (det_key, severity, raw, masked)) in samples.iter().enumerate() {
+            agg.record(FindingInput {
+                detector_id: DetectorId(u16::try_from(idx).unwrap()),
+                detector_key: det_key,
+                severity: *severity,
+                normalizer: Normalizer::Raw,
+                normalizer_version: NORMALIZER_VERSION_V1,
+                raw_value: raw,
+                masked_preview: MaskedPreview::new(*masked),
+                locator: Locator::file_byte_range(
+                    "file:///order.txt",
+                    idx as u64,
+                    (idx + 1) as u64,
+                ),
+                confidence_bp: 9000,
+                flags: FindingFlags::EMPTY,
+            });
+        }
+        agg.to_external_report()
+    };
+
+    let base = run_with_key(1);
+    for key_byte in 2u8..=16 {
+        let other = run_with_key(key_byte);
+        assert_eq!(
+            base, other,
+            "external report order must not depend on master_key ({key_byte})"
+        );
+    }
+}
+
+#[test]
+fn utf8_overlap_window_property_sweep_cyrillic_and_emoji() {
+    struct TestRng(u64);
+    impl TestRng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+        fn gen_range(&mut self, upper: usize) -> usize {
+            usize::try_from(self.next() % (upper as u64)).unwrap()
+        }
+    }
+
+    let alphabet = [
+        'a', '9', ' ', '-', 'П', 'р', 'и', 'в', 'е', 'т', 'Я', 'ё', '€', '№', '😀', '🚀', '🦀',
+        '🧪',
+    ];
+    let mut rng = TestRng(0xDEAD_BEEF_CAFE_BABE);
+
+    for _case in 0..1_000 {
+        let char_len = rng.gen_range(80);
+        let mut s = String::new();
+        for _ in 0..char_len {
+            s.push(alphabet[rng.gen_range(alphabet.len())]);
+        }
+        let bytes = s.as_bytes();
+        let target_chunk = [1, 2, 3, 4, 5, 7, 13, 64][rng.gen_range(8)];
+        let left_ctx = [0, 1, 2, 5, 16][rng.gen_range(5)];
+        let max_match_bytes = [0, 1, 4, 16, 64][rng.gen_range(5)];
+        let right_ctx = [0, 1, 3, 12][rng.gen_range(4)];
+
+        let windows =
+            split_utf8_overlap_windows(bytes, target_chunk, left_ctx, max_match_bytes, right_ctx);
+
+        if bytes.is_empty() {
+            assert_eq!(windows, []);
+            continue;
+        }
+
+        assert_ne!(windows, []);
+        assert_eq!(windows.first().unwrap().core_start, 0);
+        assert_eq!(windows.last().unwrap().core_end, bytes.len());
+        assert!(windows.first().unwrap().is_bof);
+        assert!(windows.last().unwrap().is_eof);
+
+        for pair in windows.windows(2) {
+            assert_eq!(pair[0].core_end, pair[1].core_start);
+        }
+
+        for w in &windows {
+            assert!(w.core_start < w.core_end);
+            assert!(w.window_start <= w.core_start);
+            assert!(w.core_end <= w.window_end);
+            assert!(w.window_end <= bytes.len());
+            assert_eq!(w.is_bof, w.window_start == 0);
+            assert_eq!(w.is_eof, w.window_end == bytes.len());
+
+            // Must never split a UTF-8 code point in either core range or overlap window.
+            assert!(core::str::from_utf8(&bytes[w.core_start..w.core_end]).is_ok());
+            assert!(core::str::from_utf8(w.window_slice(bytes)).is_ok());
+
+            // Non-empty left context whenever core_start > 0, even when left_ctx == 0.
+            if w.core_start > 0 {
+                assert!(w.window_start < w.core_start);
+            }
+            if w.window_start > 0 {
+                assert!(!w.is_bof);
+            }
+            if w.window_end < bytes.len() {
+                assert!(!w.is_eof);
+            }
+        }
+    }
+}
+
+#[test]
+fn utf8_overlap_window_preserves_boundaries_and_non_empty_left_ctx() {
+    let text = "Привет😀4276 3800 1234 5679мир🚀";
+    let bytes = text.as_bytes();
+    let card_start = text.find("4276").unwrap();
+    let card_end = card_start + "4276 3800 1234 5679".len();
+
+    // core_start > 0 with left_ctx == 0 must expand at least 1 byte left, and outward past 4-byte emoji.
+    let win = compute_core_overlap_window(
+        bytes,
+        CoreRange {
+            start: card_start,
+            end: card_end,
+        },
+        0,
+        32,
+        0,
+    );
+    assert!(win.window_start < win.core_start);
+    assert!(!win.is_bof);
+    assert!(core::str::from_utf8(win.window_slice(bytes)).is_ok());
+    // Immediately before "4276" is the 4-byte emoji '😀', so left boundary must land at the start of '😀'.
+    assert_eq!(&text[win.window_start..win.core_start], "😀");
+
+    // Splitting into chunks guarantees valid UTF-8 chunks covering the whole buffer.
+    let ranges = split_utf8_core_ranges(bytes, 5);
+    assert_ne!(ranges, []);
+    assert_eq!(ranges.first().unwrap().start, 0);
+    assert_eq!(ranges.last().unwrap().end, bytes.len());
+    for pair in ranges.windows(2) {
+        assert_eq!(pair[0].end, pair[1].start);
+    }
+    for r in &ranges {
+        assert!(core::str::from_utf8(&bytes[r.start..r.end]).is_ok());
+    }
+
+    let windows = split_utf8_overlap_windows(bytes, 5, 0, 16, 4);
+    assert_eq!(windows.len(), ranges.len());
+    assert!(windows.first().unwrap().is_bof);
+    assert!(windows.last().unwrap().is_eof);
+    for w in &windows {
+        assert!(core::str::from_utf8(w.window_slice(bytes)).is_ok());
+        assert_eq!(w.is_bof, w.window_start == 0);
+        assert_eq!(w.is_eof, w.window_end == bytes.len());
+        if w.core_start > 0 {
+            assert!(w.window_start < w.core_start);
+        }
+    }
+}
+
+fn utf8_multibyte_string() -> impl Strategy<Value = String> {
+    let ascii = prop_oneof![
+        proptest::char::range('a', 'z'),
+        proptest::char::range('0', '9'),
+        Just(' '),
+        Just('-'),
+    ];
+    let cyrillic = prop_oneof![proptest::char::range('А', 'я'), Just('Ё'), Just('ё'),];
+    let three_byte = prop_oneof![
+        Just('€'),
+        Just('№'),
+        Just('₽'),
+        Just('中'),
+        Just('⌘'),
+        Just('✓'),
+    ];
+    let four_byte = prop_oneof![Just('😀'), Just('🚀'), Just('🦀'), Just('🧪'), Just('𐍈'),];
+    let ch = prop_oneof![ascii, cyrillic, three_byte, four_byte];
+    proptest::collection::vec(ch, 0..=80).prop_map(|chars| chars.into_iter().collect())
+}
+
+fn overlap_window_case() -> impl Strategy<Value = (String, usize, usize, usize, usize, usize)> {
+    utf8_multibyte_string().prop_flat_map(|text| {
+        let len = text.len();
+        (
+            Just(text),
+            0usize..=len,
+            0usize..=len,
+            prop_oneof![Just(0usize), 1usize..=64],
+            0usize..=64,
+            0usize..=64,
+        )
+    })
+}
+
+proptest! {
+    #[test]
+    fn proptest_compute_core_overlap_window_utf8_boundaries_and_left_ctx(
+        (text, raw_a, raw_b, left_ctx, max_match_bytes, right_ctx) in overlap_window_case(),
+    ) {
+        let bytes = text.as_bytes();
+        let core_start = raw_a.min(raw_b);
+        let core_end = raw_a.max(raw_b);
+        let core_range = CoreRange {
+            start: core_start,
+            end: core_end,
+        };
+
+        for ctx in [left_ctx, 0] {
+            let win = compute_core_overlap_window(
+                bytes,
+                core_range,
+                ctx,
+                max_match_bytes,
+                right_ctx,
+            );
+
+            prop_assert_eq!(win.core_start, core_start);
+            prop_assert_eq!(win.core_end, core_end);
+            prop_assert!(win.window_start <= win.core_start);
+            prop_assert!(win.window_end >= win.core_end);
+            prop_assert!(win.window_end <= text.len());
+
+            prop_assert!(text.is_char_boundary(win.window_start));
+            prop_assert!(text.is_char_boundary(win.window_end));
+
+            prop_assert_eq!(win.is_bof, win.window_start == 0);
+            prop_assert_eq!(win.is_eof, win.window_end == text.len());
+
+            if core_start > 0 {
+                prop_assert!(win.window_start < core_start);
+                let raw_start = core_start.saturating_sub(ctx.max(1));
+                prop_assert!(win.window_start <= raw_start);
+                prop_assert!(raw_start - win.window_start <= 3);
+            } else {
+                prop_assert_eq!(win.window_start, 0);
+            }
+
+            let raw_end = core_end
+                .saturating_add(max_match_bytes)
+                .saturating_add(right_ctx)
+                .min(text.len());
+            prop_assert!(win.window_end >= raw_end);
+            prop_assert!(win.window_end - raw_end <= 3);
+
+            let window_str = &text[win.window_start..win.window_end];
+            prop_assert!(core::str::from_utf8(win.window_slice(bytes)).is_ok());
+            prop_assert_eq!(window_str.as_bytes(), win.window_slice(bytes));
+
+            let (rel_start, rel_end) = win.core_range_in_window();
+            prop_assert_eq!(win.window_start + rel_start, core_start);
+            prop_assert_eq!(win.window_start + rel_end, core_end);
+            prop_assert_eq!(
+                &win.window_slice(bytes)[rel_start..rel_end],
+                &bytes[core_start..core_end]
+            );
+        }
+    }
+
+    #[test]
+    fn proptest_split_utf8_overlap_windows_invariants(
+        text in utf8_multibyte_string(),
+        target_chunk in 1usize..=64,
+        left_ctx in prop_oneof![Just(0usize), 1usize..=32],
+        max_match_bytes in 0usize..=32,
+        right_ctx in 0usize..=32,
+    ) {
+        let bytes = text.as_bytes();
+        let windows = split_utf8_overlap_windows(
+            bytes,
+            target_chunk,
+            left_ctx,
+            max_match_bytes,
+            right_ctx,
+        );
+
+        if text.is_empty() {
+            prop_assert!(windows.is_empty());
+        } else {
+            prop_assert!(!windows.is_empty());
+            prop_assert_eq!(windows.first().unwrap().core_start, 0);
+            prop_assert_eq!(windows.last().unwrap().core_end, text.len());
+            prop_assert!(windows.first().unwrap().is_bof);
+            prop_assert!(windows.last().unwrap().is_eof);
+
+            for pair in windows.windows(2) {
+                prop_assert_eq!(pair[0].core_end, pair[1].core_start);
+            }
+
+            for win in &windows {
+                prop_assert!(win.core_start < win.core_end);
+                prop_assert!(win.window_start <= win.core_start);
+                prop_assert!(win.window_end >= win.core_end);
+                prop_assert!(win.window_end <= text.len());
+
+                prop_assert!(text.is_char_boundary(win.core_start));
+                prop_assert!(text.is_char_boundary(win.core_end));
+                prop_assert!(text.is_char_boundary(win.window_start));
+                prop_assert!(text.is_char_boundary(win.window_end));
+
+                prop_assert_eq!(win.is_bof, win.window_start == 0);
+                prop_assert_eq!(win.is_eof, win.window_end == text.len());
+
+                if win.core_start > 0 {
+                    prop_assert!(win.window_start < win.core_start);
+                    let raw_start = win.core_start.saturating_sub(left_ctx.max(1));
+                    prop_assert!(win.window_start <= raw_start);
+                    prop_assert!(raw_start - win.window_start <= 3);
+                } else {
+                    prop_assert_eq!(win.window_start, 0);
+                }
+
+                let raw_end = win
+                    .core_end
+                    .saturating_add(max_match_bytes)
+                    .saturating_add(right_ctx)
+                    .min(text.len());
+                prop_assert!(win.window_end >= raw_end);
+                prop_assert!(win.window_end - raw_end <= 3);
+
+                let window_str = &text[win.window_start..win.window_end];
+                prop_assert!(core::str::from_utf8(win.window_slice(bytes)).is_ok());
+                prop_assert_eq!(window_str.as_bytes(), win.window_slice(bytes));
+
+                let (rel_start, rel_end) = win.core_range_in_window();
+                prop_assert_eq!(win.window_start + rel_start, win.core_start);
+                prop_assert_eq!(win.window_start + rel_end, win.core_end);
+                prop_assert_eq!(
+                    &win.window_slice(bytes)[rel_start..rel_end],
+                    &bytes[win.core_start..win.core_end]
+                );
+            }
+        }
+    }
+}
