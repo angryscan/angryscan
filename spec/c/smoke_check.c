@@ -1,0 +1,152 @@
+#define ADS_FFI_TEST_HOOKS 1
+
+#ifdef ADS_SMOKE_REVERSE_ORDER
+#include "ads_plugin.h"
+#include "angryscan.h"
+#else
+#include "angryscan.h"
+#include "ads_plugin.h"
+#endif
+
+/* Fixed status codes */
+_Static_assert(ADS_OK == 0, "ADS_OK must be 0");
+_Static_assert(ADS_ERR_INVALID_ARGUMENT == 1, "ADS_ERR_INVALID_ARGUMENT must be 1");
+_Static_assert(ADS_ERR_BUFFER_TOO_SMALL == 2, "ADS_ERR_BUFFER_TOO_SMALL must be 2");
+_Static_assert(ADS_ERR_INVALID_SIGNATURE == 3, "ADS_ERR_INVALID_SIGNATURE must be 3");
+_Static_assert(ADS_ERR_UNKNOWN_SIGNING_KEY == 4, "ADS_ERR_UNKNOWN_SIGNING_KEY must be 4");
+_Static_assert(ADS_ERR_PACK_FORMAT == 5, "ADS_ERR_PACK_FORMAT must be 5");
+_Static_assert(ADS_ERR_PACK_TOO_LARGE == 6, "ADS_ERR_PACK_TOO_LARGE must be 6");
+_Static_assert(ADS_ERR_NO_BUILTIN_PACK == 7, "ADS_ERR_NO_BUILTIN_PACK must be 7");
+_Static_assert(ADS_ERR_DETECTOR_NOT_FOUND == 8, "ADS_ERR_DETECTOR_NOT_FOUND must be 8");
+_Static_assert(ADS_ERR_BOUNDARY_MISMATCH == 9, "ADS_ERR_BOUNDARY_MISMATCH must be 9");
+_Static_assert(ADS_ERR_UNSUPPORTED_DIALECT == 10, "ADS_ERR_UNSUPPORTED_DIALECT must be 10");
+_Static_assert(ADS_ERR_IO == 11, "ADS_ERR_IO must be 11");
+_Static_assert(ADS_ERR_RESOURCE_LIMIT == 12, "ADS_ERR_RESOURCE_LIMIT must be 12");
+_Static_assert(ADS_ERR_ABI_VERSION == 13, "ADS_ERR_ABI_VERSION must be 13");
+_Static_assert(ADS_ERR_INVALID_STRUCT_SIZE == 14, "ADS_ERR_INVALID_STRUCT_SIZE must be 14");
+_Static_assert(ADS_ERR_INTERNAL_PANIC == 255, "ADS_ERR_INTERNAL_PANIC must be 255");
+
+/* Verdict & strength enums */
+_Static_assert(ADS_VERDICT_FAIL == 0, "ADS_VERDICT_FAIL must be 0");
+_Static_assert(ADS_VERDICT_PASS == 1, "ADS_VERDICT_PASS must be 1");
+_Static_assert(ADS_VERDICT_UNKNOWN == 2, "ADS_VERDICT_UNKNOWN must be 2");
+
+_Static_assert(ADS_STRENGTH_NONE == 0, "ADS_STRENGTH_NONE must be 0");
+_Static_assert(ADS_STRENGTH_STRUCTURAL == 1, "ADS_STRENGTH_STRUCTURAL must be 1");
+_Static_assert(ADS_STRENGTH_CHECKSUM_CRYPTO == 2, "ADS_STRENGTH_CHECKSUM_CRYPTO must be 2");
+
+/* Dialect enums */
+_Static_assert(ADS_DIALECT_RUST_REGEX == 1, "ADS_DIALECT_RUST_REGEX must be 1");
+_Static_assert(ADS_DIALECT_VECTORSCAN == 2, "ADS_DIALECT_VECTORSCAN must be 2");
+_Static_assert(ADS_DIALECT_RE2 == 3, "ADS_DIALECT_RE2 must be 3");
+_Static_assert(ADS_DIALECT_PCRE2 == 4, "ADS_DIALECT_PCRE2 must be 4");
+_Static_assert(ADS_DIALECT_POSTGRESQL == 5, "ADS_DIALECT_POSTGRESQL must be 5");
+_Static_assert(ADS_DIALECT_CLICKHOUSE == 6, "ADS_DIALECT_CLICKHOUSE must be 6");
+
+/* Mask enums */
+_Static_assert(ADS_MASK_REDACT == 1, "ADS_MASK_REDACT must be 1");
+_Static_assert(ADS_MASK_KEEP_FIRST == 2, "ADS_MASK_KEEP_FIRST must be 2");
+_Static_assert(ADS_MASK_KEEP_LAST == 3, "ADS_MASK_KEEP_LAST must be 3");
+_Static_assert(ADS_MASK_PRESERVE_FORMAT == 4, "ADS_MASK_PRESERVE_FORMAT must be 4");
+
+/* Boundary enums */
+_Static_assert(ADS_BOUNDARY_NONE == 0, "ADS_BOUNDARY_NONE must be 0");
+_Static_assert(ADS_BOUNDARY_DIGIT == 1, "ADS_BOUNDARY_DIGIT must be 1");
+_Static_assert(ADS_BOUNDARY_ALNUM == 2, "ADS_BOUNDARY_ALNUM must be 2");
+_Static_assert(ADS_BOUNDARY_WORD_ASCII == 3, "ADS_BOUNDARY_WORD_ASCII must be 3");
+_Static_assert(ADS_BOUNDARY_WORD_UNICODE == 4, "ADS_BOUNDARY_WORD_UNICODE must be 4");
+_Static_assert(ADS_BOUNDARY_CUSTOM == 5, "ADS_BOUNDARY_CUSTOM must be 5");
+
+/* Severity, trust, flags & scratch limits */
+_Static_assert(ADS_SEVERITY_LOW == 1, "ADS_SEVERITY_LOW must be 1");
+_Static_assert(ADS_SEVERITY_MEDIUM == 2, "ADS_SEVERITY_MEDIUM must be 2");
+_Static_assert(ADS_SEVERITY_HIGH == 3, "ADS_SEVERITY_HIGH must be 3");
+_Static_assert(ADS_SEVERITY_CRITICAL == 4, "ADS_SEVERITY_CRITICAL must be 4");
+_Static_assert(ADS_FLAG_UNVERIFIED_PLUGIN_ERROR == (1u << 0), "ADS_FLAG_UNVERIFIED_PLUGIN_ERROR mismatch");
+_Static_assert(ADS_FIELD_INDEX_NONE == UINT32_MAX, "ADS_FIELD_INDEX_NONE mismatch");
+_Static_assert(ADS_REFINE_TRIM_WRAPPER == (1u << 0), "ADS_REFINE_TRIM_WRAPPER mismatch");
+_Static_assert(ADS_SCRATCH_MIN_BYTES == 4096u, "ADS_SCRATCH_MIN_BYTES must be 4096");
+_Static_assert(ADS_TRUST_REPLACE_BUILTIN == 0, "ADS_TRUST_REPLACE_BUILTIN must be 0");
+_Static_assert(ADS_TRUST_INCLUDE_BUILTIN == 1, "ADS_TRUST_INCLUDE_BUILTIN must be 1");
+
+/* Plugin ABI v1 enums */
+_Static_assert(ADS_ABI_V1 == 1, "ADS_ABI_V1 must be 1");
+_Static_assert(ADS_PLUGIN_KIND_VALIDATOR == 1, "ADS_PLUGIN_KIND_VALIDATOR must be 1");
+_Static_assert(ADS_PLUGIN_KIND_ANALYZER == 2, "ADS_PLUGIN_KIND_ANALYZER must be 2");
+_Static_assert(ADS_PLUGIN_KIND_ENGINE == 3, "ADS_PLUGIN_KIND_ENGINE must be 3");
+_Static_assert(ADS_PLUGIN_KIND_EXTRACTOR == 4, "ADS_PLUGIN_KIND_EXTRACTOR must be 4");
+_Static_assert(ADS_PLUGIN_KIND_CONNECTOR == 5, "ADS_PLUGIN_KIND_CONNECTOR must be 5");
+_Static_assert(ADS_PLUGIN_KIND_EXPORTER == 6, "ADS_PLUGIN_KIND_EXPORTER must be 6");
+
+/* Struct size invariants */
+_Static_assert(sizeof(ads_slice_t) >= sizeof(const uint8_t*) + sizeof(size_t), "ads_slice_t ABI layout mismatch");
+_Static_assert(sizeof(ads_pubkey_t) == 32, "ads_pubkey_t must be 32 bytes");
+_Static_assert(ADS_PLUGIN_MIN_V1_STRUCT_SIZE == sizeof(ads_plugin_descriptor_v1_t), "ADS_PLUGIN_MIN_V1_STRUCT_SIZE mismatch");
+_Static_assert(ADS_VALIDATOR_OPS_MIN_V1_STRUCT_SIZE == sizeof(ads_validator_ops_v1_t), "ADS_VALIDATOR_OPS_MIN_V1_STRUCT_SIZE mismatch");
+
+void ads_smoke_check_signatures(void) {
+    uint32_t (*fn_abi_version)(void) = &ads_abi_version;
+    ads_status_t (*fn_last_error)(uint8_t*, size_t, size_t*) = &ads_last_error_message;
+    ads_status_t (*fn_pack_builtin)(ads_pack_t**) = &ads_pack_builtin;
+    ads_status_t (*fn_pack_load_bytes)(const uint8_t*, size_t, const ads_pubkey_t*, size_t, uint32_t, ads_pack_t**) = &ads_pack_load_bytes;
+    ads_status_t (*fn_pack_load_file)(const char*, const ads_pubkey_t*, size_t, uint32_t, ads_pack_t**) = &ads_pack_load_file;
+    ads_status_t (*fn_pack_count)(const ads_pack_t*, size_t*) = &ads_pack_detector_count;
+    ads_status_t (*fn_pack_find)(const ads_pack_t*, const uint8_t*, size_t, uint16_t*) = &ads_pack_find_detector;
+    ads_status_t (*fn_pack_key)(const ads_pack_t*, uint16_t, uint8_t*, size_t, size_t*) = &ads_pack_detector_key;
+    void (*fn_pack_free)(ads_pack_t*) = &ads_pack_free;
+
+    ads_status_t (*fn_export_pattern)(const ads_pack_t*, uint16_t, uint32_t, uint8_t*, size_t, size_t*, ads_exported_meta_t*) = &ads_export_pattern;
+    ads_status_t (*fn_refine_span)(const ads_pack_t*, uint16_t, const uint8_t*, size_t, size_t, size_t, uint32_t, size_t*, size_t*) = &ads_refine_span;
+    ads_status_t (*fn_verify)(const ads_pack_t*, uint16_t, const uint8_t*, size_t, ads_verdict_result_t*) = &ads_verify;
+    ads_status_t (*fn_verify_batch)(const ads_pack_t*, uint16_t, const ads_slice_t*, size_t, ads_verdict_result_t*) = &ads_verify_batch;
+    ads_status_t (*fn_mask)(const ads_mask_config_t*, const uint8_t*, size_t, uint8_t*, size_t, size_t*) = &ads_mask;
+    ads_status_t (*fn_mask_detector)(const ads_pack_t*, uint16_t, const uint8_t*, size_t, uint8_t*, size_t, size_t*) = &ads_mask_detector;
+
+    ads_status_t (*fn_plan_new)(const ads_pack_t*, ads_plan_t**) = &ads_plan_new;
+    void (*fn_plan_free)(ads_plan_t*) = &ads_plan_free;
+    ads_status_t (*fn_plan_count)(const ads_plan_t*, size_t*) = &ads_plan_detector_count;
+    ads_status_t (*fn_plan_find)(const ads_plan_t*, const uint8_t*, size_t, uint16_t*) = &ads_plan_find_detector;
+    ads_status_t (*fn_plan_key)(const ads_plan_t*, uint16_t, uint8_t*, size_t, size_t*) = &ads_plan_detector_key;
+
+    ads_status_t (*fn_scratch_new)(const ads_plan_t*, size_t, ads_scratch_t**) = &ads_scratch_new;
+    void (*fn_scratch_free)(ads_scratch_t*) = &ads_scratch_free;
+    ads_status_t (*fn_scan_text)(const ads_plan_t*, ads_scratch_t*, const uint8_t*, size_t, ads_findings_t**) = &ads_scan_text;
+    ads_status_t (*fn_scan_record)(const ads_plan_t*, ads_scratch_t*, const ads_field_t*, size_t, ads_findings_t**) = &ads_scan_record;
+
+    size_t (*fn_findings_len)(const ads_findings_t*) = &ads_findings_len;
+    ads_status_t (*fn_findings_get)(const ads_findings_t*, size_t, ads_finding_view_t*) = &ads_findings_get;
+    void (*fn_findings_free)(ads_findings_t*) = &ads_findings_free;
+
+    ads_status_t (*fn_test_panic)(void) = &ads_test_trigger_panic;
+    ads_plugin_entry_v1_fn fn_plugin_entry = &ads_plugin_entry_v1;
+
+    (void)fn_abi_version;
+    (void)fn_last_error;
+    (void)fn_pack_builtin;
+    (void)fn_pack_load_bytes;
+    (void)fn_pack_load_file;
+    (void)fn_pack_count;
+    (void)fn_pack_find;
+    (void)fn_pack_key;
+    (void)fn_pack_free;
+    (void)fn_export_pattern;
+    (void)fn_refine_span;
+    (void)fn_verify;
+    (void)fn_verify_batch;
+    (void)fn_mask;
+    (void)fn_mask_detector;
+    (void)fn_plan_new;
+    (void)fn_plan_free;
+    (void)fn_plan_count;
+    (void)fn_plan_find;
+    (void)fn_plan_key;
+    (void)fn_scratch_new;
+    (void)fn_scratch_free;
+    (void)fn_scan_text;
+    (void)fn_scan_record;
+    (void)fn_findings_len;
+    (void)fn_findings_get;
+    (void)fn_findings_free;
+    (void)fn_test_panic;
+    (void)fn_plugin_entry;
+}

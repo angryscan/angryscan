@@ -20,26 +20,27 @@ jobs:
           command: check licenses bans
 
   specs:
-    name: Normative Contracts (WIT & C11 Headers)
+    name: Normative Contracts (WIT, C11 Headers & Schemas)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Install wasm-tools
         uses: taiki-e/install-action@wasm-tools
       - name: Check WIT contracts
+        run: wasm-tools component wit spec/wit
+      - name: Check C11 header compilation (smoke_check)
         run: |
-          if [ -d spec/wit ] && [ -n "$(find spec/wit -name '*.wit' -print -quit)" ]; then
-            wasm-tools component wit spec/wit
-          else
-            echo "No WIT files yet; skipping."
-          fi
-      - name: Check C11 header compilation
+          cc -std=c11 -Wall -Wextra -Werror -I spec/c -c spec/c/smoke_check.c -o /tmp/ads_smoke_check.o
+          cc -std=c11 -Wall -Wextra -Werror -DADS_SMOKE_REVERSE_ORDER -I spec/c -c spec/c/smoke_check.c -o /tmp/ads_smoke_check_reverse.o
+      - name: Check standalone C11 compilation of ads_plugin.h
+        run: cc -std=c11 -Wall -Wextra -Werror -x c -I spec/c -c - -o /tmp/ads_plugin_only.o <<< '#include "ads_plugin.h"'
+      - name: Check standalone C11 compilation of angryscan.h
+        run: cc -std=c11 -Wall -Wextra -Werror -x c -I spec/c -c - -o /tmp/ads_angryscan_only.o <<< '#include "angryscan.h"'
+      - name: Validate JSON Schemas
         run: |
-          if [ -f spec/c/smoke_check.c ]; then
-            cc -std=c11 -Wall -Wextra -Werror -I spec/c -c spec/c/smoke_check.c -o /tmp/ads_smoke_check.o
-          else
-            echo "No C11 smoke_check.c yet; skipping."
-          fi
+          python3 -m json.tool spec/schema/detector.schema.json > /dev/null
+          python3 -m json.tool spec/schema/module.schema.json > /dev/null
+          python3 -m json.tool spec/schema/registry-index.schema.json > /dev/null
 
   rust:
     name: Rust Format, Clippy & Tests

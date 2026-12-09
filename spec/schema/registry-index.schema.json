@@ -1,0 +1,113 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://angryscan.dev/schemas/registry-index.schema.json",
+  "title": "ADS Module Registry Index",
+  "description": "Signed index.json schema inside .adsbundle POSIX tar archives.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "generated_at",
+    "modules"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "generated_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "modules": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/moduleEntry"
+      }
+    }
+  },
+  "$defs": {
+    "moduleEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "version",
+        "kind",
+        "abi",
+        "target_triple",
+        "filename",
+        "sha256_hex",
+        "size_bytes",
+        "requires_core"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "version": {
+          "type": "string",
+          "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "validator",
+            "analyzer",
+            "engine",
+            "extractor",
+            "connector",
+            "exporter"
+          ]
+        },
+        "abi": {
+          "type": "string",
+          "enum": [
+            "wasm-wit",
+            "native-c-abi"
+          ]
+        },
+        "target_triple": {
+          "type": "string",
+          "minLength": 1
+        },
+        "filename": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]+$",
+          "not": {
+            "enum": [".", ".."]
+          },
+          "description": "Strict basename under artifacts/ with no path separators or traversal."
+        },
+        "sha256_hex": {
+          "type": "string",
+          "pattern": "^[0-9a-fA-F]{64}$"
+        },
+        "size_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "requires_core": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "if": {
+        "properties": {
+          "kind": {
+            "enum": ["engine", "connector", "exporter"]
+          }
+        },
+        "required": ["kind"]
+      },
+      "then": {
+        "properties": {
+          "abi": {
+            "const": "native-c-abi"
+          }
+        }
+      }
+    }
+  }
+}

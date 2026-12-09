@@ -1,0 +1,136 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://angryscan.dev/schemas/module.schema.json",
+  "title": "ADS Module Manifest and UI Settings Schema",
+  "description": "Schema for Plugin ABI v1 manifest.toml and dynamic UI configuration metadata.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "version",
+    "kind",
+    "abi",
+    "license",
+    "requires_core",
+    "capabilities"
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9._-]+$",
+      "description": "Unique module identifier."
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$",
+      "description": "Semantic version of the module."
+    },
+    "kind": {
+      "type": "string",
+      "enum": [
+        "validator",
+        "analyzer",
+        "engine",
+        "extractor",
+        "connector",
+        "exporter"
+      ],
+      "description": "Module role determining MemoryGovernor pool and allowed ABI."
+    },
+    "abi": {
+      "type": "string",
+      "enum": [
+        "wasm-wit",
+        "native-c-abi"
+      ],
+      "description": "Execution ABI; engine, connector, and exporter MUST use native-c-abi."
+    },
+    "license": {
+      "type": "string",
+      "minLength": 1,
+      "description": "SPDX license identifier or expression."
+    },
+    "requires_core": {
+      "type": "string",
+      "minLength": 1,
+      "description": "SemVer requirement range for compatible ADS core host."
+    },
+    "capabilities": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "uniqueItems": true,
+      "description": "Declared capabilities provided or required by the module."
+    },
+    "description": {
+      "type": "string"
+    },
+    "config_schema": {
+      "$ref": "#/$defs/uiConfigSchema"
+    }
+  },
+  "if": {
+    "properties": {
+      "kind": {
+        "enum": ["engine", "connector", "exporter"]
+      }
+    },
+    "required": ["kind"]
+  },
+  "then": {
+    "properties": {
+      "abi": {
+        "const": "native-c-abi"
+      }
+    }
+  },
+  "$defs": {
+    "uiWidgetKind": {
+      "type": "string",
+      "enum": [
+        "text",
+        "password",
+        "secret",
+        "number",
+        "integer",
+        "boolean",
+        "toggle",
+        "select",
+        "textarea",
+        "file",
+        "directory"
+      ],
+      "description": "UI widget hint for dynamic CLI/Flutter forms via x-ads-widget."
+    },
+    "uiConfigSchema": {
+      "type": "object",
+      "description": "Draft 2020-12 configuration schema descriptor supporting x-ads-widget UI hints.",
+      "properties": {
+        "$schema": {
+          "type": "string"
+        },
+        "type": {
+          "const": "object"
+        },
+        "properties": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "x-ads-widget": {
+                "$ref": "#/$defs/uiWidgetKind"
+              },
+              "x-ads-i18n-key": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
