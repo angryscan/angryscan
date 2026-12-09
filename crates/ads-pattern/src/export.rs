@@ -97,6 +97,10 @@ fn write_expr(
             out.push(')');
         }
         Expr::Repeat { atom, min, max } => {
+            if *max == 0 || atom.max_bytes() == 0 {
+                return Ok(());
+            }
+
             let needs_group = matches!(
                 atom.as_ref(),
                 Expr::Concat(_) | Expr::Alt(_) | Expr::Repeat { .. }

@@ -670,6 +670,107 @@ fn export_escapes_open_bracket_control_chars_and_scoped_ci_negated_class() {
     }
 }
 
+#[test]
+fn unicode_letter_property_matches_general_category_l_only() {
+    let letter = LinearPattern::parse(r"\p{L}").unwrap();
+    // Lu, Ll, Lt, Lm, Lo must match
+    for ch in ["A", "a", "Я", "я", "ǅ", "ʰ", "中", "א", "カ"] {
+        assert!(letter.is_anchored_match(ch), "\\p{{L}} must match {ch:?}");
+    }
+    // Other_Alphabetic characters outside General Category L must NOT match
+    assert!(
+        !letter.is_anchored_match("\u{24B6}"),
+        "\\p{{L}} must not match circled letter U+24B6 (So)"
+    );
+    assert!(
+        !letter.is_anchored_match("\u{0345}"),
+        "\\p{{L}} must not match combining ypogegrammeni U+0345 (Mn)"
+    );
+
+    let number = LinearPattern::parse(r"\p{N}").unwrap();
+    for ch in ["0", "٢", "Ⅳ", "½"] {
+        assert!(number.is_anchored_match(ch), "\\p{{N}} must match {ch:?}");
+    }
+    assert!(!number.is_anchored_match("a"));
+    assert!(!number.is_anchored_match("\u{24B6}"));
+}
+
+#[test]
+fn boundary_spec_json_schema_format_and_empty_custom_class() {
+    assert!(BoundarySpec::None.is_unrestricted());
+    assert!(BoundarySpec::CustomClass(Vec::new()).is_unrestricted());
+    assert!(!BoundarySpec::CustomClass(vec!['-']).is_unrestricted());
+    assert!(!BoundarySpec::Digit.is_unrestricted());
+    assert!(!BoundarySpec::Alnum.is_unrestricted());
+    assert!(!BoundarySpec::WordAscii.is_unrestricted());
+    assert!(!BoundarySpec::WordUnicode.is_unrestricted());
+
+    // Empty CustomClass is unrestricted even at interior window edges (!is_bof / !is_eof).
+    let empty_custom = BoundaryRule::symmetric(BoundarySpec::CustomClass(Vec::new()));
+    assert!(empty_custom.check_boundaries("1234", 0, 4, false, false));
+
+    // All BoundarySpec variants serialize/deserialize per detector.schema.json.
+    let cases = [
+        (BoundarySpec::None, r#""None""#),
+        (BoundarySpec::Digit, r#""Digit""#),
+        (BoundarySpec::Alnum, r#""Alnum""#),
+        (BoundarySpec::WordAscii, r#""WordAscii""#),
+        (BoundarySpec::WordUnicode, r#""WordUnicode""#),
+        (
+            BoundarySpec::CustomClass(vec!['-', ':']),
+            r#"{"CustomClass":"-:"}"#,
+        ),
+    ];
+    for (spec, expected_json) in cases {
+        let json = serde_json::to_string(&spec).expect("serialize BoundarySpec");
+        assert_eq!(json, expected_json);
+        let decoded: BoundarySpec = serde_json::from_str(&json).expect("deserialize BoundarySpec");
+        assert_eq!(decoded, spec);
+    }
+
+    let rule_json = r#"{"left":"WordAscii","right":{"CustomClass":"-:"}}"#;
+    let decoded_rule: BoundaryRule =
+        serde_json::from_str(rule_json).expect("deserialize BoundaryRule");
+    assert_eq!(
+        decoded_rule,
+        BoundaryRule::new(
+            BoundarySpec::WordAscii,
+            BoundarySpec::CustomClass(vec!['-', ':']),
+        )
+    );
+    assert_eq!(serde_json::to_string(&decoded_rule).unwrap(), rule_json);
+}
+
+#[test]
+fn export_omits_zero_and_empty_repeats() {
+    let zero_repeat = LinearPattern::parse("a{0}b").unwrap();
+    let empty_repeat = LinearPattern::parse("(?:){10000}a").unwrap();
+
+    for dialect in [
+        Dialect::RustRegex,
+        Dialect::Vectorscan,
+        Dialect::RE2,
+        Dialect::PCRE2,
+        Dialect::PostgreSQL,
+        Dialect::ClickHouse,
+    ] {
+        assert_eq!(
+            zero_repeat
+                .export(dialect, BoundaryRule::default())
+                .unwrap()
+                .core_pattern,
+            "b"
+        );
+        assert_eq!(
+            empty_repeat
+                .export(dialect, BoundaryRule::default())
+                .unwrap()
+                .core_pattern,
+            "a"
+        );
+    }
+}
+
 proptest! {
     #[test]
     fn overlapping_matches_are_sorted_unique_and_anchored(

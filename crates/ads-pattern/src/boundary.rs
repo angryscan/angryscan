@@ -20,10 +20,45 @@ pub enum BoundarySpec {
     /// Adjacent Unicode word character (`char::is_alphanumeric(c) || c == '_'`) is forbidden (`ADS_BOUNDARY_WORD_UNICODE = 4`).
     WordUnicode,
     /// Adjacent character in the explicit list is forbidden (`ADS_BOUNDARY_CUSTOM = 5`).
-    CustomClass(Vec<char>),
+    CustomClass(#[serde(with = "custom_class_serde")] Vec<char>),
+}
+
+mod custom_class_serde {
+    use alloc::string::String;
+    use alloc::vec::Vec;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(chars: &[char], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut s = String::with_capacity(chars.len());
+        for &ch in chars {
+            s.push(ch);
+        }
+        serializer.serialize_str(&s)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<char>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        Ok(s.chars().collect())
+    }
 }
 
 impl BoundarySpec {
+    /// Returns `true` if this boundary specification imposes no character restrictions
+    /// (`None` or an empty `CustomClass`).
+    #[must_use]
+    pub fn is_unrestricted(&self) -> bool {
+        match self {
+            Self::None => true,
+            Self::CustomClass(chars) => chars.is_empty(),
+            Self::Digit | Self::Alnum | Self::WordAscii | Self::WordUnicode => false,
+        }
+    }
     /// Returns the numeric `ADS_BOUNDARY_*` kind code defined in `spec/c/angryscan.h`.
     #[must_use]
     pub const fn kind_code(&self) -> u32 {
@@ -79,7 +114,7 @@ impl BoundaryRule {
     /// Verifies left and right boundary rules for `text[val_start..val_end]`.
     ///
     /// When `val_start == 0`, `is_bof` indicates whether index `0` is the true beginning of file/input;
-    /// if `is_bof == false` (e.g., an interior read window) and `left != BoundarySpec::None`, the
+    /// if `is_bof == false` (e.g., an interior read window) and `!left.is_unrestricted()`, the
     /// left boundary cannot be confirmed and returns `false`. The same applies symmetrically at
     /// `val_end == text.len()` with `is_eof` and `right`.
     #[must_use]
@@ -99,7 +134,7 @@ impl BoundaryRule {
             return false;
         }
 
-        if self.left != BoundarySpec::None {
+        if !self.left.is_unrestricted() {
             if val_start == 0 {
                 if !is_bof {
                     return false;
@@ -111,7 +146,7 @@ impl BoundaryRule {
             }
         }
 
-        if self.right != BoundarySpec::None {
+        if !self.right.is_unrestricted() {
             if val_end == text.len() {
                 if !is_eof {
                     return false;

@@ -95,10 +95,7 @@ fn locator_and_fingerprint_contracts() {
 fn all_five_normalizer_variants_v1() {
     assert_eq!(NORMALIZER_VERSION_V1, 1);
 
-    assert_eq!(
-        Normalizer::Raw.normalize("  AbC-123  Я "),
-        "  AbC-123  Я "
-    );
+    assert_eq!(Normalizer::Raw.normalize("  AbC-123  Я "), "  AbC-123  Я ");
     assert_eq!(
         Normalizer::DigitsOnly.normalize("4276-3800 1234/5679 (RU) ٠١"),
         "4276380012345679"
@@ -395,8 +392,14 @@ fn aggregator_per_object_cap_isolation_and_include_raw_toggle() {
         flags: FindingFlags::EMPTY,
     });
 
-    assert!(agg.object_flags("file:///a.txt").contains(ObjectFlags::LOCATORS_TRUNCATED));
-    assert!(!agg.object_flags("file:///b.txt").contains(ObjectFlags::LOCATORS_TRUNCATED));
+    assert!(
+        agg.object_flags("file:///a.txt")
+            .contains(ObjectFlags::LOCATORS_TRUNCATED)
+    );
+    assert!(
+        !agg.object_flags("file:///b.txt")
+            .contains(ObjectFlags::LOCATORS_TRUNCATED)
+    );
     assert_eq!(agg.distinct_value(&h_a).unwrap().total_count, 3);
     assert_eq!(agg.occurrences().len(), 2);
 
@@ -506,7 +509,11 @@ fn external_report_order_is_independent_of_master_key() {
                 normalizer_version: NORMALIZER_VERSION_V1,
                 raw_value: raw,
                 masked_preview: MaskedPreview::new(*masked),
-                locator: Locator::file_byte_range("file:///order.txt", idx as u64, (idx + 1) as u64),
+                locator: Locator::file_byte_range(
+                    "file:///order.txt",
+                    idx as u64,
+                    (idx + 1) as u64,
+                ),
                 confidence_bp: 9000,
                 flags: FindingFlags::EMPTY,
             });
@@ -624,10 +631,7 @@ fn utf8_overlap_window_preserves_boundaries_and_non_empty_left_ctx() {
     assert!(!win.is_bof);
     assert!(core::str::from_utf8(win.window_slice(bytes)).is_ok());
     // Immediately before "4276" is the 4-byte emoji '😀', so left boundary must land at the start of '😀'.
-    assert_eq!(
-        &text[win.window_start..win.core_start],
-        "😀"
-    );
+    assert_eq!(&text[win.window_start..win.core_start], "😀");
 
     // Splitting into chunks guarantees valid UTF-8 chunks covering the whole buffer.
     let ranges = split_utf8_core_ranges(bytes, 5);
@@ -662,11 +666,7 @@ fn utf8_multibyte_string() -> impl Strategy<Value = String> {
         Just(' '),
         Just('-'),
     ];
-    let cyrillic = prop_oneof![
-        proptest::char::range('А', 'я'),
-        Just('Ё'),
-        Just('ё'),
-    ];
+    let cyrillic = prop_oneof![proptest::char::range('А', 'я'), Just('Ё'), Just('ё'),];
     let three_byte = prop_oneof![
         Just('€'),
         Just('№'),
@@ -675,13 +675,7 @@ fn utf8_multibyte_string() -> impl Strategy<Value = String> {
         Just('⌘'),
         Just('✓'),
     ];
-    let four_byte = prop_oneof![
-        Just('😀'),
-        Just('🚀'),
-        Just('🦀'),
-        Just('🧪'),
-        Just('𐍈'),
-    ];
+    let four_byte = prop_oneof![Just('😀'), Just('🚀'), Just('🦀'), Just('🧪'), Just('𐍈'),];
     let ch = prop_oneof![ascii, cyrillic, three_byte, four_byte];
     proptest::collection::vec(ch, 0..=80).prop_map(|chars| chars.into_iter().collect())
 }
@@ -736,9 +730,19 @@ proptest! {
 
             if core_start > 0 {
                 prop_assert!(win.window_start < core_start);
+                let raw_start = core_start.saturating_sub(ctx.max(1));
+                prop_assert!(win.window_start <= raw_start);
+                prop_assert!(raw_start - win.window_start <= 3);
             } else {
                 prop_assert_eq!(win.window_start, 0);
             }
+
+            let raw_end = core_end
+                .saturating_add(max_match_bytes)
+                .saturating_add(right_ctx)
+                .min(text.len());
+            prop_assert!(win.window_end >= raw_end);
+            prop_assert!(win.window_end - raw_end <= 3);
 
             let window_str = &text[win.window_start..win.window_end];
             prop_assert!(core::str::from_utf8(win.window_slice(bytes)).is_ok());
@@ -800,7 +804,20 @@ proptest! {
 
                 if win.core_start > 0 {
                     prop_assert!(win.window_start < win.core_start);
+                    let raw_start = win.core_start.saturating_sub(left_ctx.max(1));
+                    prop_assert!(win.window_start <= raw_start);
+                    prop_assert!(raw_start - win.window_start <= 3);
+                } else {
+                    prop_assert_eq!(win.window_start, 0);
                 }
+
+                let raw_end = win
+                    .core_end
+                    .saturating_add(max_match_bytes)
+                    .saturating_add(right_ctx)
+                    .min(text.len());
+                prop_assert!(win.window_end >= raw_end);
+                prop_assert!(win.window_end - raw_end <= 3);
 
                 let window_str = &text[win.window_start..win.window_end];
                 prop_assert!(core::str::from_utf8(win.window_slice(bytes)).is_ok());

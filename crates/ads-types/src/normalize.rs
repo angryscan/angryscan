@@ -25,7 +25,9 @@ const VALUE_HMAC_DOMAIN_V1: &[u8] = b"ads.v1";
 const KEY_ID_DOMAIN_V1: &[u8] = b"ads.v1.key_id";
 
 /// Canonical value normalizer applied before computing `value_hmac`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 pub enum Normalizer {
     /// Preserves the input string verbatim.
     #[default]
@@ -60,8 +62,8 @@ impl Normalizer {
 /// Computes `key_id = HMAC-SHA256(master_key, b"ads.v1.key_id")`.
 #[must_use]
 pub fn compute_key_id(master_key: &[u8; 32]) -> [u8; 32] {
-    let mut mac = Hmac::<Sha256>::new_from_slice(master_key)
-        .expect("HMAC-SHA256 accepts a 32-byte key");
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(master_key).expect("HMAC-SHA256 accepts a 32-byte key");
     mac.update(KEY_ID_DOMAIN_V1);
     mac.finalize().into_bytes().into()
 }
@@ -78,13 +80,13 @@ pub fn compute_value_hmac(
     normalizer_version: u16,
     normalized_bytes: &[u8],
 ) -> Hmac256 {
-    let detector_key_len = u32::try_from(detector_key.len())
-        .expect("detector_key length must fit within u32");
-    let normalized_len = u64::try_from(normalized_bytes.len())
-        .expect("normalized_bytes length must fit within u64");
+    let detector_key_len =
+        u32::try_from(detector_key.len()).expect("detector_key length must fit within u32");
+    let normalized_len =
+        u64::try_from(normalized_bytes.len()).expect("normalized_bytes length must fit within u64");
 
-    let mut mac = Hmac::<Sha256>::new_from_slice(master_key)
-        .expect("HMAC-SHA256 accepts a 32-byte key");
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(master_key).expect("HMAC-SHA256 accepts a 32-byte key");
     mac.update(VALUE_HMAC_DOMAIN_V1);
     mac.update(key_id);
     mac.update(&detector_key_len.to_le_bytes());

@@ -11,6 +11,7 @@ authors.workspace = true
 
 [dependencies]
 serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
+unicode-general-category = "1.1"
 
 [dev-dependencies]
 proptest = "1"

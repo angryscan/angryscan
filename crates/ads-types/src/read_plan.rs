@@ -309,8 +309,6 @@ pub fn split_utf8_overlap_windows(
 ) -> Vec<CoreOverlapWindow> {
     split_utf8_core_ranges(data, target_chunk_bytes)
         .into_iter()
-        .map(|core| {
-            compute_core_overlap_window(data, core, left_ctx, max_match_bytes, right_ctx)
-        })
+        .map(|core| compute_core_overlap_window(data, core, left_ctx, max_match_bytes, right_ctx))
         .collect()
 }

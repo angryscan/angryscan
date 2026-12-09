@@ -4,6 +4,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
+use unicode_general_category::{GeneralCategory, get_general_category};
 
 use crate::error::PatternError;
 use crate::ir::{CharClass, ClassItem, Expr, Shorthand, UnicodeProperty};
@@ -364,8 +365,20 @@ pub(crate) fn matches_shorthand(shorthand: Shorthand, ch: char) -> bool {
 fn matches_unicode(property: UnicodeProperty, negated: bool, ch: char) -> bool {
     let matched = match property {
         UnicodeProperty::Cyrillic => is_cyrillic(ch),
-        UnicodeProperty::Letter => ch.is_alphabetic() && !ch.is_numeric(),
-        UnicodeProperty::Number => ch.is_numeric(),
+        UnicodeProperty::Letter => matches!(
+            get_general_category(ch),
+            GeneralCategory::UppercaseLetter
+                | GeneralCategory::LowercaseLetter
+                | GeneralCategory::TitlecaseLetter
+                | GeneralCategory::ModifierLetter
+                | GeneralCategory::OtherLetter
+        ),
+        UnicodeProperty::Number => matches!(
+            get_general_category(ch),
+            GeneralCategory::DecimalNumber
+                | GeneralCategory::LetterNumber
+                | GeneralCategory::OtherNumber
+        ),
     };
     if negated { !matched } else { matched }
 }
