@@ -5,10 +5,25 @@ version = 4
 [[package]]
 name = "ads-capi"
 version = "0.1.0"
+dependencies = [
+ "ads-capi-detect",
+ "ads-detect",
+ "ads-pack",
+ "ads-types",
+ "tempfile",
+]
 
 [[package]]
 name = "ads-capi-detect"
 version = "0.1.0"
+dependencies = [
+ "ads-mask",
+ "ads-pack",
+ "ads-pattern",
+ "ads-types",
+ "ads-validate",
+ "tempfile",
+]
 
 [[package]]
 name = "ads-detect"

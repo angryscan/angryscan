@@ -1,0 +1,30 @@
+key: "custom.corp_id"
+version: "1.0.0"
+severity: "medium"
+category: "pii"
+pattern: 'CORP-\d{6}'
+boundary: "WordAscii"
+normalizer: "DigitsOnly"
+normalizer_version: 1
+validators:
+  - "NotDegenerate"
+  - CustomValidator:
+      plugin_id: "corp.id.validator"
+scoring:
+  prior: -1.0
+  report_threshold: 0.7
+  pattern_llr: 2.0
+  field_weights: {}
+  context_weights: {}
+  left_ctx: 16
+  right_ctx: 16
+mask_default:
+  strategy: "KeepFirst"
+  keep_first: 5
+  keep_last: 0
+  mask_char: "*"
+tests:
+  tp:
+    - text: "CORP-391827"
+  fp:
+    - text: "CORP-000000"

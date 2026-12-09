@@ -1,0 +1,29 @@
+key: "sec.api_token"
+version: "1.0.0"
+severity: "high"
+category: "secret"
+pattern: 'TOK-[A-Z0-9]{8}'
+boundary: "WordAscii"
+normalizer: "Raw"
+normalizer_version: 1
+validators:
+  - ShannonEntropy:
+      min_bits_per_char: 2.5
+scoring:
+  prior: -1.0
+  report_threshold: 0.7
+  pattern_llr: 2.0
+  field_weights: {}
+  context_weights: {}
+  left_ctx: 16
+  right_ctx: 16
+mask_default:
+  strategy: "PreserveFormat"
+  keep_first: 4
+  keep_last: 2
+  mask_char: "*"
+tests:
+  tp:
+    - text: "TOK-A1B2C3D4"
+  fp:
+    - text: "TOK-11111111"

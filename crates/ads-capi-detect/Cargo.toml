@@ -13,6 +13,21 @@ authors.workspace = true
 name = "angryscan_detect"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
+[features]
+default = ["export-c-symbols"]
+export-c-symbols = []
+ffi-test-hooks = []
+
+[dependencies]
+ads-mask = { version = "0.1.0", path = "../ads-mask" }
+ads-pack = { version = "0.1.0", path = "../ads-pack", default-features = false }
+ads-pattern = { version = "0.1.0", path = "../ads-pattern" }
+ads-types = { version = "0.1.0", path = "../ads-types" }
+ads-validate = { version = "0.1.0", path = "../ads-validate" }
+
+[dev-dependencies]
+tempfile = "3"
+
 [lints.rust]
 unsafe_code = "deny"
 missing_debug_implementations = "warn"
