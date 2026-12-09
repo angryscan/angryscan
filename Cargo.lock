@@ -42,6 +42,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ads-engine-rust"
+version = "0.1.0"
+dependencies = [
+ "ads-mask",
+ "ads-pack",
+ "ads-pattern",
+ "ads-types",
+ "ads-validate",
+ "aho-corasick",
+ "memchr",
+ "proptest",
+ "regex-automata",
+ "regex-syntax",
+ "semver",
+]
+
+[[package]]
 name = "ads-mask"
 version = "0.1.0"
 dependencies = [

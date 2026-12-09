@@ -1,0 +1,207 @@
+//! Multi-anchor prefilter (`packed::Searcher` / `AhoCorasick`) and phrase `LiteralSet` DFA.
+
+use std::collections::BTreeMap;
+
+use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind, Span as AcSpan, packed};
+
+use crate::EngineError;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AnchorTrigger {
+    PrefixRule { rule_slot: usize },
+    UserSignature { sig_idx: usize },
+    KeyValue { kv_idx: usize, key_len: usize },
+    DelimitedPair { dp_idx: usize, delim_len: usize },
+    AnchoredWindow { aw_idx: usize, lit_len: usize },
+}
+
+#[derive(Debug)]
+struct AnchorDispatch {
+    self_triggers: Vec<AnchorTrigger>,
+    self_and_prefix_triggers: Vec<AnchorTrigger>,
+    strict_extensions: Vec<usize>,
+}
+
+#[derive(Debug)]
+enum AnchorBackend {
+    Packed(packed::Searcher),
+    AhoCorasick(AhoCorasick),
+}
+
+#[derive(Debug)]
+pub(crate) struct AnchorSearcher {
+    backend: AnchorBackend,
+    unique_literals: Vec<Vec<u8>>,
+    dispatches: Vec<AnchorDispatch>,
+    pub(crate) max_literal_len: usize,
+}
+
+impl AnchorSearcher {
+    pub(crate) fn build(
+        entries: Vec<(Vec<u8>, AnchorTrigger)>,
+    ) -> Result<Option<Self>, EngineError> {
+        if entries.is_empty() {
+            return Ok(None);
+        }
+
+        let mut grouped: BTreeMap<Vec<u8>, Vec<AnchorTrigger>> = BTreeMap::new();
+        for (lit, trig) in entries {
+            if lit.is_empty() {
+                continue;
+            }
+            let list = grouped.entry(lit).or_default();
+            if !list.contains(&trig) {
+                list.push(trig);
+            }
+        }
+        if grouped.is_empty() {
+            return Ok(None);
+        }
+
+        let unique_literals: Vec<Vec<u8>> = grouped.keys().cloned().collect();
+        let self_trigger_lists: Vec<Vec<AnchorTrigger>> = grouped.into_values().collect();
+        let max_literal_len = unique_literals.iter().map(Vec::len).max().unwrap_or(0);
+
+        let mut dispatches = Vec::with_capacity(unique_literals.len());
+        for i in 0..unique_literals.len() {
+            let mut self_and_prefix_triggers = Vec::new();
+            let mut strict_extensions = Vec::new();
+            for j in 0..unique_literals.len() {
+                if unique_literals[i].starts_with(&unique_literals[j]) {
+                    for &t in &self_trigger_lists[j] {
+                        if !self_and_prefix_triggers.contains(&t) {
+                            self_and_prefix_triggers.push(t);
+                        }
+                    }
+                }
+                if j != i && unique_literals[j].starts_with(&unique_literals[i]) {
+                    strict_extensions.push(j);
+                }
+            }
+            dispatches.push(AnchorDispatch {
+                self_triggers: self_trigger_lists[i].clone(),
+                self_and_prefix_triggers,
+                strict_extensions,
+            });
+        }
+
+        let mut packed_cfg = packed::Config::new();
+        packed_cfg.match_kind(packed::MatchKind::LeftmostLongest);
+        let mut builder = packed_cfg.builder();
+        builder.extend(&unique_literals);
+
+        let backend = if let Some(searcher) = builder.build() {
+            AnchorBackend::Packed(searcher)
+        } else {
+            let ac = AhoCorasick::builder()
+                .match_kind(MatchKind::Standard)
+                .build(&unique_literals)
+                .map_err(|e| EngineError::CompileError(format!("anchor AC build error: {e}")))?;
+            AnchorBackend::AhoCorasick(ac)
+        };
+
+        Ok(Some(Self {
+            backend,
+            unique_literals,
+            dispatches,
+            max_literal_len,
+        }))
+    }
+
+    pub(crate) fn scan(
+        &self,
+        haystack: &[u8],
+        pos_limit: usize,
+        mut on_trigger: impl FnMut(usize, AnchorTrigger) -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        match &self.backend {
+            AnchorBackend::Packed(searcher) => {
+                let mut cursor = 0usize;
+                while cursor < haystack.len() && cursor < pos_limit {
+                    let Some(mat) =
+                        searcher.find_in(haystack, AcSpan::from(cursor..haystack.len()))
+                    else {
+                        break;
+                    };
+                    let mstart = mat.start();
+                    if mstart >= pos_limit {
+                        break;
+                    }
+                    let pat_idx = mat.pattern().as_usize();
+                    let dispatch = &self.dispatches[pat_idx];
+                    for &trig in &dispatch.self_and_prefix_triggers {
+                        on_trigger(mstart, trig)?;
+                    }
+                    for &ext_idx in &dispatch.strict_extensions {
+                        let ext_lit = &self.unique_literals[ext_idx];
+                        if haystack[mstart..].starts_with(ext_lit) {
+                            for &trig in &self.dispatches[ext_idx].self_triggers {
+                                on_trigger(mstart, trig)?;
+                            }
+                        }
+                    }
+                    cursor = mstart + 1;
+                }
+            }
+            AnchorBackend::AhoCorasick(ac) => {
+                // `find_overlapping_iter` yields matches ordered by `mat.end()`, not `mat.start()`,
+                // so a shorter overlap match with `mstart >= pos_limit` may precede a longer match
+                // starting before `pos_limit`.
+                for mat in ac.find_overlapping_iter(haystack) {
+                    let mstart = mat.start();
+                    if mstart >= pos_limit {
+                        continue;
+                    }
+                    let pat_idx = mat.pattern().as_usize();
+                    for &trig in &self.dispatches[pat_idx].self_triggers {
+                        on_trigger(mstart, trig)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct LiteralSetAutomaton {
+    pub(crate) ac: AhoCorasick,
+    pub(crate) pattern_to_rules: Vec<Vec<usize>>,
+    pub(crate) max_phrase_len: usize,
+}
+
+impl LiteralSetAutomaton {
+    pub(crate) fn build(rules: &[(usize, Vec<Vec<u8>>)]) -> Result<Option<Self>, EngineError> {
+        let mut grouped: BTreeMap<Vec<u8>, Vec<usize>> = BTreeMap::new();
+        for (rule_slot, entries) in rules {
+            for entry in entries {
+                if entry.is_empty() {
+                    continue;
+                }
+                let list = grouped.entry(entry.clone()).or_default();
+                if !list.contains(rule_slot) {
+                    list.push(*rule_slot);
+                }
+            }
+        }
+        if grouped.is_empty() {
+            return Ok(None);
+        }
+
+        let patterns: Vec<Vec<u8>> = grouped.keys().cloned().collect();
+        let pattern_to_rules: Vec<Vec<usize>> = grouped.into_values().collect();
+        let max_phrase_len = patterns.iter().map(Vec::len).max().unwrap_or(0);
+
+        let ac = AhoCorasick::builder()
+            .match_kind(MatchKind::Standard)
+            .kind(Some(AhoCorasickKind::DFA))
+            .build(&patterns)
+            .map_err(|e| EngineError::CompileError(format!("LiteralSet AC DFA error: {e}")))?;
+
+        Ok(Some(Self {
+            ac,
+            pattern_to_rules,
+            max_phrase_len,
+        }))
+    }
+}
