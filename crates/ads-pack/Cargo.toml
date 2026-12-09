@@ -9,5 +9,54 @@ repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
 
+[features]
+default = []
+compiler = [
+    "dep:clap",
+    "dep:jsonschema",
+    "dep:rand",
+    "dep:serde_json",
+    "dep:serde_yaml_ng",
+    "dep:toml",
+    "dep:zstd",
+]
+
+[[bin]]
+name = "ads-pack-dev"
+path = "src/bin/ads_pack_dev.rs"
+required-features = ["compiler"]
+
+[[test]]
+name = "compiler_pack"
+path = "tests/compiler_pack.rs"
+required-features = ["compiler"]
+
+[dependencies]
+ads-mask = { version = "0.1.0", path = "../ads-mask" }
+ads-pattern = { version = "0.1.0", path = "../ads-pattern" }
+ads-types = { version = "0.1.0", path = "../ads-types" }
+ads-validate = { version = "0.1.0", path = "../ads-validate" }
+ciborium = "0.2"
+ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "std", "zeroize"] }
+fluent-bundle = "0.16"
+hex = "0.4"
+ruzstd = "0.9"
+semver = { version = "1", features = ["serde"] }
+serde = { version = "1.0", features = ["derive"] }
+sha2 = "0.10"
+unic-langid = "0.9"
+
+# Optional compiler dependencies (never compiled in default/--no-default-features runtime)
+clap = { version = "4.6", features = ["derive"], optional = true }
+jsonschema = { version = "0.60", default-features = false, optional = true }
+rand = { version = "0.10", optional = true }
+serde_json = { version = "1.0", optional = true }
+serde_yaml_ng = { version = "0.10", optional = true }
+toml = { version = "1.1", optional = true }
+zstd = { version = "0.14", optional = true }
+
+[dev-dependencies]
+tempfile = "3"
+
 [lints]
 workspace = true
