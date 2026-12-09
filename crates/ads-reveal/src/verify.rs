@@ -1,6 +1,6 @@
 //! Live 4-step span+boundary verification and streaming truncated-locator matcher.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
 use std::ops::Range;
 
@@ -493,17 +493,41 @@ fn resolve_non_overlapping_stream_matches(
             .then_with(|| a.target_index.cmp(&b.target_index))
     });
 
+    let mut non_empty: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut empty_positions: BTreeSet<u64> = BTreeSet::new();
     let mut accepted: Vec<StreamMatchedSpan> = Vec::with_capacity(matches.len());
+
     for cand in matches {
-        let overlaps = accepted.iter().any(|existing| {
-            if cand.start == cand.end && existing.start == existing.end {
-                cand.start == existing.start
-            } else {
-                cand.start < existing.end && existing.start < cand.end
+        if cand.start == cand.end {
+            let pos = cand.start;
+            let overlaps_empty = empty_positions.contains(&pos);
+            let overlaps_non_empty = non_empty
+                .range(..=pos)
+                .next_back()
+                .is_some_and(|(&es, &ee)| es < pos && pos < ee);
+            if !overlaps_empty && !overlaps_non_empty {
+                empty_positions.insert(pos);
+                accepted.push(cand);
             }
-        });
-        if !overlaps {
-            accepted.push(cand);
+        } else {
+            let overlaps_prev = non_empty
+                .range(..=cand.start)
+                .next_back()
+                .is_some_and(|(&_es, &ee)| cand.start < ee);
+            let overlaps_next = non_empty
+                .range(cand.start..)
+                .next()
+                .is_some_and(|(&es, &_ee)| es < cand.end);
+            let inner_start = cand.start.saturating_add(1);
+            let overlaps_empty = inner_start < cand.end
+                && empty_positions
+                    .range(inner_start..cand.end)
+                    .next()
+                    .is_some();
+            if !overlaps_prev && !overlaps_next && !overlaps_empty {
+                non_empty.insert(cand.start, cand.end);
+                accepted.push(cand);
+            }
         }
     }
 
@@ -558,4 +582,128 @@ fn align_char_boundary_forward(buf: &[u8], pos: usize, max_pos: usize) -> usize 
         steps += 1;
     }
     p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_span(start: u64, end: u64, target_index: usize) -> StreamMatchedSpan {
+        StreamMatchedSpan {
+            start,
+            end,
+            value: Zeroizing::new(format!("{start}..{end}")),
+            status: SpanVerifyStatus::Verified,
+            target_index,
+        }
+    }
+
+    fn naive_resolve(mut matches: Vec<StreamMatchedSpan>) -> Vec<StreamMatchedSpan> {
+        matches.sort_by(|a, b| {
+            let len_a = a.end.saturating_sub(a.start);
+            let len_b = b.end.saturating_sub(b.start);
+            len_b
+                .cmp(&len_a)
+                .then_with(|| a.start.cmp(&b.start))
+                .then_with(|| a.target_index.cmp(&b.target_index))
+        });
+
+        let mut accepted: Vec<StreamMatchedSpan> = Vec::with_capacity(matches.len());
+        for cand in matches {
+            let overlaps = accepted.iter().any(|existing| {
+                if cand.start == cand.end && existing.start == existing.end {
+                    cand.start == existing.start
+                } else {
+                    cand.start < existing.end && existing.start < cand.end
+                }
+            });
+            if !overlaps {
+                accepted.push(cand);
+            }
+        }
+
+        accepted.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.end.cmp(&b.end)));
+        accepted
+    }
+
+    #[test]
+    fn resolve_non_overlapping_matches_is_equivalent_to_quadratic_reference() {
+        let mut cases: Vec<StreamMatchedSpan> = vec![
+            // Empty matches at boundaries, inside non-empty, and duplicated
+            make_span(0, 0, 0),
+            make_span(0, 0, 1),
+            make_span(10, 20, 0),
+            make_span(10, 10, 0),
+            make_span(15, 15, 0),
+            make_span(20, 20, 0),
+            make_span(20, 20, 1),
+            // Nested, overlapping, and touching intervals with tie-breakers
+            make_span(12, 18, 1),
+            make_span(5, 15, 0),
+            make_span(18, 25, 0),
+            make_span(20, 30, 1),
+            make_span(20, 30, 0),
+            make_span(30, 35, 0),
+            make_span(30, 36, 2),
+        ];
+
+        // Add deterministic pseudo-random dense & overlapping candidates
+        let mut seed = 0x1234_5678_9ABC_DEF0u64;
+        for i in 0..1_500usize {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let start = (seed >> 16) % 400;
+            let len = if seed.is_multiple_of(8) {
+                0
+            } else {
+                ((seed >> 32) % 25) + 1
+            };
+            cases.push(make_span(start, start + len, i % 4));
+        }
+
+        let expected: Vec<(u64, u64, usize)> = naive_resolve(
+            cases
+                .iter()
+                .map(|m| make_span(m.start, m.end, m.target_index))
+                .collect(),
+        )
+        .into_iter()
+        .map(|m| (m.start, m.end, m.target_index))
+        .collect();
+
+        let actual: Vec<(u64, u64, usize)> = resolve_non_overlapping_stream_matches(cases)
+            .into_iter()
+            .map(|m| (m.start, m.end, m.target_index))
+            .collect();
+
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn resolve_non_overlapping_matches_handles_large_truncated_scale() {
+        let mut matches = Vec::with_capacity(110_000);
+        // 50_000 disjoint 10-byte matches + 50_000 overlapping shorter matches + 10_000 empty matches
+        for i in 0..50_000u64 {
+            let start = i * 20;
+            matches.push(make_span(start, start + 10, 0));
+            matches.push(make_span(start + 2, start + 8, 1));
+            if i % 5 == 0 {
+                matches.push(make_span(start + 5, start + 5, 2));
+                matches.push(make_span(start + 15, start + 15, 2));
+            }
+        }
+
+        let resolved = resolve_non_overlapping_stream_matches(matches);
+        assert_eq!(resolved.len(), 60_000);
+        for pair in resolved.windows(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            assert!(a.start <= b.start);
+            if a.start == a.end && b.start == b.end {
+                assert_ne!(a.start, b.start);
+            } else {
+                assert!(a.end <= b.start);
+            }
+        }
+    }
 }

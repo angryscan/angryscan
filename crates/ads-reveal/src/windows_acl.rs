@@ -20,7 +20,9 @@ use windows_sys::Win32::Security::{
     OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
     TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
-use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, FILE_ALL_ACCESS, GetFileInformationByHandle,
+};
 use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -383,4 +385,29 @@ pub(crate) fn copy_file_dacl(src: &Path, dst: &Path) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WindowsFileInfo {
+    pub(crate) n_number_of_links: u32,
+    pub(crate) volume_serial_number: u32,
+    pub(crate) file_index_high: u32,
+    pub(crate) file_index_low: u32,
+}
+
+pub(crate) fn get_file_information_by_handle(file: &std::fs::File) -> io::Result<WindowsFileInfo> {
+    use std::os::windows::io::AsRawHandle;
+
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let handle: HANDLE = file.as_raw_handle();
+    let ok = unsafe { GetFileInformationByHandle(handle, &raw mut info) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(WindowsFileInfo {
+        n_number_of_links: info.nNumberOfLinks,
+        volume_serial_number: info.dwVolumeSerialNumber,
+        file_index_high: info.nFileIndexHigh,
+        file_index_low: info.nFileIndexLow,
+    })
 }

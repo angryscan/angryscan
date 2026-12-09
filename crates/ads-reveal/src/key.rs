@@ -778,7 +778,7 @@ fn create_passphrase_meta(
         message: e.to_string(),
     })?;
 
-    match write_atomic_restricted_file(meta_path, json.as_bytes(), true) {
+    match write_atomic_restricted_file(meta_path, json.as_bytes()) {
         Ok(()) => Ok(KeyProviderResult {
             master_key: derived,
             source: KeySource::ExplicitPassphrase,
@@ -859,9 +859,9 @@ fn init_auto(
                 let generated = LedgerMasterKey::generate()?;
                 let mut hex_payload = Zeroizing::new([0u8; 65]);
                 hex::encode_to_slice(generated.as_bytes(), &mut hex_payload[..64])
-                    .map_err(|e| KeyProviderError::Argon2(e.to_string()))?;
+                    .expect("32-byte key always encodes into 64 hex bytes");
                 hex_payload[64] = b'\n';
-                match write_atomic_restricted_file(disk_key_path, &*hex_payload, true) {
+                match write_atomic_restricted_file(disk_key_path, &*hex_payload) {
                     Ok(()) => {
                         return Ok(KeyProviderResult {
                             master_key: generated,
@@ -1029,7 +1029,7 @@ fn check_key_file_permissions(_path: &Path, _meta: &fs::Metadata) -> Result<(), 
     Ok(())
 }
 
-fn write_atomic_restricted_file(target: &Path, contents: &[u8], noclobber: bool) -> io::Result<()> {
+fn write_atomic_restricted_file(target: &Path, contents: &[u8]) -> io::Result<()> {
     let parent = match target.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -1058,11 +1058,7 @@ fn write_atomic_restricted_file(target: &Path, contents: &[u8], noclobber: bool)
     temp.as_file_mut().write_all(contents)?;
     temp.as_file().sync_all()?;
 
-    if noclobber {
-        temp.persist_noclobber(target).map_err(|e| e.error)?;
-    } else {
-        temp.persist(target).map_err(|e| e.error)?;
-    }
+    temp.persist_noclobber(target).map_err(|e| e.error)?;
 
     #[cfg(unix)]
     if let Ok(dir) = File::open(parent) {

@@ -22,6 +22,7 @@ use ads_types::{
 };
 use ads_validate::{CustomValidator, NoopCustomValidator, ValidatorSpec, Verdict};
 use semver::Version;
+use sha2::{Digest, Sha256};
 use tempfile::tempdir;
 use zeroize::Zeroizing;
 
@@ -1335,4 +1336,100 @@ fn truncated_mask_aborts_on_concurrent_edit_before_commit() {
         fs::read(&file_path).expect("concurrent bytes preserved"),
         concurrent
     );
+}
+
+#[test]
+fn streaming_mask_truncated_handles_large_multi_chunk_file_and_no_matches() {
+    use ads_reveal::TruncatedMaskTarget;
+
+    let dir = tempdir().expect("tempdir");
+    let file_path = dir.path().join("large_truncated.txt");
+
+    let key = LedgerMasterKey::from_bytes([0xE3u8; 32]);
+    let catalog = build_catalog();
+    let det = card_detector();
+    let hmac = key.compute_value_hmac(&det.key, det.normalizer_version, b"4276380012345679");
+
+    // Build a > 200 KiB payload (larger than DEFAULT_STREAMING_CHUNK_BYTES = 64 KiB)
+    // with matches near BOF, across multiple 64 KiB chunk boundaries, and at EOF.
+    let mut payload = String::from("4276 3800 1234 5679 header\n");
+    let filler = "padding-line-without-secrets-0123456789abcdef\n";
+    while payload.len() < 65_500 {
+        payload.push_str(filler);
+    }
+    payload.push_str("boundary-hit: 4276-3800-1234-5679\n");
+    while payload.len() < 140_000 {
+        payload.push_str(filler);
+    }
+    payload.push_str("tail-hit: 4276 3800 1234 5679");
+    write_file_with_mode(&file_path, payload.as_bytes(), 0o600);
+
+    // 1. Target with non-matching HMAC leaves file completely untouched with used_streaming_pass=true
+    let wrong_hmac = key.compute_value_hmac(&det.key, det.normalizer_version, b"0000000000000000");
+    let no_match_outcome = TransactionalMasker::mask_truncated(
+        &file_path,
+        &[TruncatedMaskTarget::new(
+            &det.key,
+            *key.key_id(),
+            wrong_hmac,
+        )],
+        &catalog,
+        &key,
+        &MaskOptions::default(),
+    );
+    let expected_orig_sha: [u8; 32] = Sha256::digest(payload.as_bytes()).into();
+    match no_match_outcome {
+        MaskOutcome::Masked {
+            replaced_count,
+            used_streaming_pass,
+            new_fingerprint,
+            ..
+        } => {
+            assert_eq!(replaced_count, 0);
+            assert!(used_streaming_pass);
+            assert_eq!(new_fingerprint.size_bytes, payload.len() as u64);
+            assert_eq!(new_fingerprint.content_sha256, Some(expected_orig_sha));
+        }
+        other => panic!("expected Masked(0), got {other:?}"),
+    }
+
+    // 2. Real streaming mask_truncated across default 64 KiB chunks replaces all 3 occurrences
+    let masked_outcome = TransactionalMasker::mask_truncated(
+        &file_path,
+        &[TruncatedMaskTarget::new(&det.key, *key.key_id(), hmac)],
+        &catalog,
+        &key,
+        &MaskOptions::default(),
+    );
+    let after = fs::read_to_string(&file_path).expect("read masked large file");
+    let expected_after = payload
+        .replace("4276 3800 1234 5679", "4276 **** **** 5679")
+        .replace("4276-3800-1234-5679", "4276-****-****-5679");
+    assert_eq!(after, expected_after);
+
+    let expected_masked_sha: [u8; 32] = Sha256::digest(after.as_bytes()).into();
+    match masked_outcome {
+        MaskOutcome::Masked {
+            replaced_count,
+            used_streaming_pass,
+            new_fingerprint,
+            ..
+        } => {
+            assert_eq!(replaced_count, 3);
+            assert!(used_streaming_pass);
+            assert_eq!(new_fingerprint.size_bytes, after.len() as u64);
+            assert_eq!(new_fingerprint.content_sha256, Some(expected_masked_sha));
+        }
+        other => panic!("expected Masked(3), got {other:?}"),
+    }
+
+    #[cfg(unix)]
+    {
+        let mode = fs::metadata(&file_path)
+            .expect("stat masked large file")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
 }

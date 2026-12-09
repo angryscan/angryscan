@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use ads_mask::{MaskConfig, mask_str};
@@ -180,11 +180,32 @@ struct PlannedReplacement {
     replacement: String,
 }
 
+struct TruncatedReplacement {
+    start: u64,
+    end: u64,
+    replacement: String,
+}
+
 struct SourceSnapshot {
     resolved_path: PathBuf,
     meta: fs::Metadata,
     fingerprint: SourceFingerprint,
     bytes: Zeroizing<Vec<u8>>,
+}
+
+struct StreamingSourceSnapshot {
+    resolved_path: PathBuf,
+    meta: fs::Metadata,
+    fingerprint: SourceFingerprint,
+    file: File,
+}
+
+#[derive(Clone, Copy)]
+struct CommitSummary {
+    replaced_count: usize,
+    used_streaming_pass: bool,
+    new_size: u64,
+    new_digest: [u8; 32],
 }
 
 /// Atomic single and batch transactional file masker.
@@ -304,12 +325,13 @@ impl TransactionalMasker {
             Err(outcome) => return outcome,
         };
 
-        let mut snapshot = match resolve_and_snapshot_source(file_path) {
+        let mut snapshot = match resolve_and_snapshot_streaming(file_path) {
             Ok(s) => s,
             Err(outcome) => return outcome,
         };
 
         if resolved_targets.is_empty() {
+            drop(snapshot.file);
             return MaskOutcome::Masked {
                 resolved_path: snapshot.resolved_path,
                 replaced_count: 0,
@@ -318,11 +340,20 @@ impl TransactionalMasker {
             };
         }
 
-        let mut replacements =
-            match find_truncated_replacements(&snapshot.bytes, &resolved_targets, options) {
-                Ok(r) => r,
-                Err(outcome) => return outcome,
-            };
+        if let Err(e) = snapshot.file.seek(SeekFrom::Start(0)) {
+            return MaskOutcome::IoError(e.to_string());
+        }
+
+        let replacements = match find_truncated_replacements(
+            &mut snapshot.file,
+            snapshot.fingerprint.size_bytes,
+            &resolved_targets,
+            options,
+        ) {
+            Ok(r) => r,
+            Err(outcome) => return outcome,
+        };
+        drop(snapshot.file);
 
         if replacements.is_empty() {
             return MaskOutcome::Masked {
@@ -333,15 +364,11 @@ impl TransactionalMasker {
             };
         }
 
-        apply_replacements_reverse(&mut snapshot.bytes, &mut replacements);
-
-        commit_masked_bytes(
+        commit_truncated_streaming(
             &snapshot.resolved_path,
             &snapshot.meta,
             &snapshot.fingerprint,
-            &snapshot.bytes,
-            replacements.len(),
-            true,
+            &replacements,
             options.before_commit,
         )
     }
@@ -479,11 +506,12 @@ fn resolve_truncated_targets<'a>(
     Ok(resolved)
 }
 
-fn find_truncated_replacements(
-    snapshot_bytes: &[u8],
+fn find_truncated_replacements<R: Read>(
+    reader: &mut R,
+    file_size: u64,
     resolved_targets: &[ResolvedTruncatedTarget<'_>],
     options: &MaskOptions<'_>,
-) -> Result<Vec<PlannedReplacement>, MaskOutcome> {
+) -> Result<Vec<TruncatedReplacement>, MaskOutcome> {
     let stream_targets: Vec<StreamTarget<'_>> = resolved_targets
         .iter()
         .enumerate()
@@ -499,12 +527,11 @@ fn find_truncated_replacements(
         })
         .collect();
 
-    let mut cursor = io::Cursor::new(snapshot_bytes);
     let chunk_bytes = options
         .streaming_chunk_bytes
         .unwrap_or(DEFAULT_STREAMING_CHUNK_BYTES);
     let matched = stream_find_matching_spans(
-        &mut cursor,
+        reader,
         &stream_targets,
         options.custom_validator,
         chunk_bytes,
@@ -520,16 +547,13 @@ fn find_truncated_replacements(
 
     let mut replacements = Vec::with_capacity(matched.len());
     for m in matched {
-        let (Ok(start), Ok(end)) = (usize::try_from(m.start), usize::try_from(m.end)) else {
-            return Err(MaskOutcome::AbortedSourceModified);
-        };
-        if start > end || end > snapshot_bytes.len() {
+        if m.start > m.end || m.end > file_size {
             return Err(MaskOutcome::AbortedSourceModified);
         }
         let mask_cfg = resolved_targets[m.target_index].mask_config;
-        replacements.push(PlannedReplacement {
-            start,
-            end,
+        replacements.push(TruncatedReplacement {
+            start: m.start,
+            end: m.end,
             replacement: mask_str(&m.value, &mask_cfg),
         });
     }
@@ -575,7 +599,7 @@ fn apply_replacements_reverse(
     *file_bytes = out;
 }
 
-fn resolve_and_snapshot_source(file_path: &Path) -> Result<SourceSnapshot, MaskOutcome> {
+fn resolve_and_open_source(file_path: &Path) -> Result<(PathBuf, fs::Metadata, File), MaskOutcome> {
     let resolved_path =
         fs::canonicalize(file_path).map_err(|e| MaskOutcome::IoError(e.to_string()))?;
 
@@ -589,16 +613,44 @@ fn resolve_and_snapshot_source(file_path: &Path) -> Result<SourceSnapshot, MaskO
         )));
     }
 
-    if is_multiply_linked(&meta) {
+    if is_multiply_linked_meta(&meta) {
         return Err(MaskOutcome::AbortedMultiplyLinked);
     }
 
-    let mut file = File::open(&resolved_path).map_err(|e| MaskOutcome::IoError(e.to_string()))?;
+    let file = File::open(&resolved_path).map_err(|e| MaskOutcome::IoError(e.to_string()))?;
+    let opened_meta = file
+        .metadata()
+        .map_err(|e| MaskOutcome::IoError(e.to_string()))?;
+    if !opened_meta.is_file() {
+        return Err(MaskOutcome::IoError(format!(
+            "target path {} is not a regular file",
+            resolved_path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (opened_meta.dev(), opened_meta.ino()) != (meta.dev(), meta.ino()) {
+            return Err(MaskOutcome::AbortedSourceModified);
+        }
+    }
+    match is_multiply_linked_file(&opened_meta, &file) {
+        Ok(true) => return Err(MaskOutcome::AbortedMultiplyLinked),
+        Ok(false) => {}
+        Err(e) => return Err(MaskOutcome::IoError(e.to_string())),
+    }
+
+    Ok((resolved_path, opened_meta, file))
+}
+
+fn resolve_and_snapshot_source(file_path: &Path) -> Result<SourceSnapshot, MaskOutcome> {
+    let (resolved_path, meta, mut file) = resolve_and_open_source(file_path)?;
     let mut bytes = Zeroizing::new(Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0)));
     file.read_to_end(&mut bytes)
         .map_err(|e| MaskOutcome::IoError(e.to_string()))?;
 
-    let fingerprint = compute_fingerprint(&meta, &bytes);
+    let fingerprint = compute_fingerprint_bytes(&meta, Some(&file), &bytes);
+    drop(file);
     Ok(SourceSnapshot {
         resolved_path,
         meta,
@@ -607,15 +659,25 @@ fn resolve_and_snapshot_source(file_path: &Path) -> Result<SourceSnapshot, MaskO
     })
 }
 
-fn commit_masked_bytes(
+fn resolve_and_snapshot_streaming(
+    file_path: &Path,
+) -> Result<StreamingSourceSnapshot, MaskOutcome> {
+    let (resolved_path, meta, mut file) = resolve_and_open_source(file_path)?;
+    let fingerprint = compute_fingerprint_streaming(&meta, &mut file)
+        .map_err(|e| MaskOutcome::IoError(e.to_string()))?;
+    Ok(StreamingSourceSnapshot {
+        resolved_path,
+        meta,
+        fingerprint,
+        file,
+    })
+}
+
+fn verify_current_source_before_commit(
     resolved_path: &Path,
-    source_meta: &fs::Metadata,
     snapshot_fp: &SourceFingerprint,
-    masked_bytes: &[u8],
-    replaced_count: usize,
-    used_streaming_pass: bool,
     before_commit: Option<&dyn Fn(&Path)>,
-) -> MaskOutcome {
+) -> Result<File, MaskOutcome> {
     if let Some(hook) = before_commit {
         hook(resolved_path);
     }
@@ -623,77 +685,83 @@ fn commit_masked_bytes(
     let current_meta = match fs::symlink_metadata(resolved_path) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return MaskOutcome::AbortedSourceModified;
+            return Err(MaskOutcome::AbortedSourceModified);
         }
-        Err(e) => return MaskOutcome::IoError(e.to_string()),
+        Err(e) => return Err(MaskOutcome::IoError(e.to_string())),
     };
     if !current_meta.is_file() {
-        return MaskOutcome::AbortedSourceModified;
+        return Err(MaskOutcome::AbortedSourceModified);
     }
-    if is_multiply_linked(&current_meta) {
-        return MaskOutcome::AbortedMultiplyLinked;
+    if is_multiply_linked_meta(&current_meta) {
+        return Err(MaskOutcome::AbortedMultiplyLinked);
     }
 
     let mut current_file = match File::open(resolved_path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return MaskOutcome::AbortedSourceModified;
+            return Err(MaskOutcome::AbortedSourceModified);
         }
-        Err(e) => return MaskOutcome::IoError(e.to_string()),
+        Err(e) => return Err(MaskOutcome::IoError(e.to_string())),
     };
-    let opened_meta = match current_file.metadata() {
-        Ok(m) => m,
-        Err(e) => return MaskOutcome::IoError(e.to_string()),
-    };
+    let opened_meta = current_file
+        .metadata()
+        .map_err(|e| MaskOutcome::IoError(e.to_string()))?;
     if !opened_meta.is_file() {
-        return MaskOutcome::AbortedSourceModified;
+        return Err(MaskOutcome::AbortedSourceModified);
     }
-    if is_multiply_linked(&opened_meta) {
-        return MaskOutcome::AbortedMultiplyLinked;
+    match is_multiply_linked_file(&opened_meta, &current_file) {
+        Ok(true) => return Err(MaskOutcome::AbortedMultiplyLinked),
+        Ok(false) => {}
+        Err(e) => return Err(MaskOutcome::IoError(e.to_string())),
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         if (opened_meta.dev(), opened_meta.ino()) != (current_meta.dev(), current_meta.ino()) {
-            return MaskOutcome::AbortedSourceModified;
+            return Err(MaskOutcome::AbortedSourceModified);
         }
     }
 
-    let mut current_bytes = Zeroizing::new(Vec::new());
-    if let Err(e) = current_file.read_to_end(&mut current_bytes) {
-        return MaskOutcome::IoError(e.to_string());
-    }
-    let current_fp = compute_fingerprint(&opened_meta, &current_bytes);
+    let current_fp = compute_fingerprint_streaming(&opened_meta, &mut current_file)
+        .map_err(|e| MaskOutcome::IoError(e.to_string()))?;
     if current_fp != *snapshot_fp {
-        return MaskOutcome::AbortedSourceModified;
+        return Err(MaskOutcome::AbortedSourceModified);
     }
 
+    Ok(current_file)
+}
+
+fn create_prepared_temp_file(resolved_path: &Path) -> Result<(&Path, NamedTempFile), MaskOutcome> {
     let Some(parent_dir) = resolved_path.parent() else {
-        return MaskOutcome::IoError(format!(
+        return Err(MaskOutcome::IoError(format!(
             "resolved path {} has no parent directory",
             resolved_path.display()
-        ));
+        )));
     };
 
-    let mut temp = match NamedTempFile::new_in(parent_dir) {
-        Ok(t) => t,
-        Err(e) => return MaskOutcome::IoError(e.to_string()),
-    };
+    let temp =
+        NamedTempFile::new_in(parent_dir).map_err(|e| MaskOutcome::IoError(e.to_string()))?;
 
-    if let Err(e) = temp.as_file_mut().write_all(masked_bytes) {
+    #[cfg(windows)]
+    if let Err(e) = crate::windows_acl::copy_file_dacl(resolved_path, temp.path()) {
+        return Err(MaskOutcome::IoError(e.to_string()));
+    }
+
+    Ok((parent_dir, temp))
+}
+
+fn finalize_temp_commit(
+    temp: NamedTempFile,
+    parent_dir: &Path,
+    resolved_path: &Path,
+    source_meta: &fs::Metadata,
+    summary: CommitSummary,
+) -> MaskOutcome {
+    if let Err(e) = temp.as_file().sync_all() {
         return MaskOutcome::IoError(e.to_string());
     }
 
     if let Err(e) = temp.as_file().set_permissions(source_meta.permissions()) {
-        return MaskOutcome::IoError(e.to_string());
-    }
-
-    #[cfg(windows)]
-    if let Err(e) = crate::windows_acl::copy_file_dacl(resolved_path, temp.path()) {
-        return MaskOutcome::IoError(e.to_string());
-    }
-
-    if let Err(e) = temp.as_file().sync_all() {
         return MaskOutcome::IoError(e.to_string());
     }
 
@@ -705,22 +773,231 @@ fn commit_masked_bytes(
     if let Err(e) = File::open(parent_dir).and_then(|dir| dir.sync_all()) {
         return MaskOutcome::IoError(e.to_string());
     }
+    #[cfg(not(unix))]
+    let _ = parent_dir;
 
     let new_meta = match fs::symlink_metadata(resolved_path) {
         Ok(m) => m,
         Err(e) => return MaskOutcome::IoError(e.to_string()),
     };
-    let new_fingerprint = compute_fingerprint(&new_meta, masked_bytes);
+
+    #[cfg(windows)]
+    let opened_new = File::open(resolved_path).ok();
+    #[cfg(not(windows))]
+    let opened_new: Option<File> = None;
+
+    let new_fingerprint = build_fingerprint(
+        &new_meta,
+        opened_new.as_ref(),
+        summary.new_size,
+        summary.new_digest,
+    );
 
     MaskOutcome::Masked {
         resolved_path: resolved_path.to_path_buf(),
-        replaced_count,
-        used_streaming_pass,
+        replaced_count: summary.replaced_count,
+        used_streaming_pass: summary.used_streaming_pass,
         new_fingerprint,
     }
 }
 
-fn compute_fingerprint(meta: &fs::Metadata, bytes: &[u8]) -> SourceFingerprint {
+fn commit_masked_bytes(
+    resolved_path: &Path,
+    source_meta: &fs::Metadata,
+    snapshot_fp: &SourceFingerprint,
+    masked_bytes: &[u8],
+    replaced_count: usize,
+    used_streaming_pass: bool,
+    before_commit: Option<&dyn Fn(&Path)>,
+) -> MaskOutcome {
+    let current_file =
+        match verify_current_source_before_commit(resolved_path, snapshot_fp, before_commit) {
+            Ok(f) => f,
+            Err(outcome) => return outcome,
+        };
+    drop(current_file);
+
+    let (parent_dir, mut temp) = match create_prepared_temp_file(resolved_path) {
+        Ok(pair) => pair,
+        Err(outcome) => return outcome,
+    };
+
+    if let Err(e) = temp.as_file_mut().write_all(masked_bytes) {
+        return MaskOutcome::IoError(e.to_string());
+    }
+
+    let new_digest: [u8; 32] = Sha256::digest(masked_bytes).into();
+    finalize_temp_commit(
+        temp,
+        parent_dir,
+        resolved_path,
+        source_meta,
+        CommitSummary {
+            replaced_count,
+            used_streaming_pass,
+            new_size: masked_bytes.len() as u64,
+            new_digest,
+        },
+    )
+}
+
+fn commit_truncated_streaming(
+    resolved_path: &Path,
+    source_meta: &fs::Metadata,
+    snapshot_fp: &SourceFingerprint,
+    replacements: &[TruncatedReplacement],
+    before_commit: Option<&dyn Fn(&Path)>,
+) -> MaskOutcome {
+    let mut current_file =
+        match verify_current_source_before_commit(resolved_path, snapshot_fp, before_commit) {
+            Ok(f) => f,
+            Err(outcome) => return outcome,
+        };
+    if let Err(e) = current_file.seek(SeekFrom::Start(0)) {
+        return MaskOutcome::IoError(e.to_string());
+    }
+
+    let (parent_dir, mut temp) = match create_prepared_temp_file(resolved_path) {
+        Ok(pair) => pair,
+        Err(outcome) => return outcome,
+    };
+
+    let mut out_hasher = Sha256::new();
+    let mut out_size = 0u64;
+    let mut copy_buf = Zeroizing::new(vec![0u8; DEFAULT_STREAMING_CHUNK_BYTES]);
+    let mut cursor = 0u64;
+    let source_size = snapshot_fp.size_bytes;
+
+    for rep in replacements {
+        if rep.start < cursor || rep.end < rep.start || rep.end > source_size {
+            return MaskOutcome::AbortedSourceModified;
+        }
+        let gap = rep.start - cursor;
+        if gap > 0
+            && let Err(outcome) = copy_exact_streaming(
+                &mut current_file,
+                temp.as_file_mut(),
+                &mut out_hasher,
+                &mut copy_buf,
+                gap,
+                &mut out_size,
+            )
+        {
+            return outcome;
+        }
+
+        let rep_bytes = rep.replacement.as_bytes();
+        if let Err(e) = temp.as_file_mut().write_all(rep_bytes) {
+            return MaskOutcome::IoError(e.to_string());
+        }
+        out_hasher.update(rep_bytes);
+        out_size = out_size.saturating_add(rep_bytes.len() as u64);
+
+        if rep.end > rep.start
+            && let Err(e) = current_file.seek(SeekFrom::Start(rep.end))
+        {
+            return MaskOutcome::IoError(e.to_string());
+        }
+        cursor = rep.end;
+    }
+
+    if cursor < source_size
+        && let Err(outcome) = copy_exact_streaming(
+            &mut current_file,
+            temp.as_file_mut(),
+            &mut out_hasher,
+            &mut copy_buf,
+            source_size - cursor,
+            &mut out_size,
+        )
+    {
+        return outcome;
+    }
+
+    drop(current_file);
+
+    let new_digest: [u8; 32] = out_hasher.finalize().into();
+    finalize_temp_commit(
+        temp,
+        parent_dir,
+        resolved_path,
+        source_meta,
+        CommitSummary {
+            replaced_count: replacements.len(),
+            used_streaming_pass: true,
+            new_size: out_size,
+            new_digest,
+        },
+    )
+}
+
+fn copy_exact_streaming<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    hasher: &mut Sha256,
+    buf: &mut [u8],
+    mut remaining: u64,
+    out_bytes_written: &mut u64,
+) -> Result<(), MaskOutcome> {
+    while remaining > 0 {
+        let want = usize::try_from(remaining)
+            .unwrap_or(buf.len())
+            .min(buf.len());
+        match reader.read(&mut buf[..want]) {
+            Ok(0) => return Err(MaskOutcome::AbortedSourceModified),
+            Ok(n) => {
+                writer
+                    .write_all(&buf[..n])
+                    .map_err(|e| MaskOutcome::IoError(e.to_string()))?;
+                hasher.update(&buf[..n]);
+                let n_u64 = n as u64;
+                remaining -= n_u64;
+                *out_bytes_written = out_bytes_written.saturating_add(n_u64);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(MaskOutcome::IoError(e.to_string())),
+        }
+    }
+    Ok(())
+}
+
+fn compute_fingerprint_bytes(
+    meta: &fs::Metadata,
+    file: Option<&File>,
+    bytes: &[u8],
+) -> SourceFingerprint {
+    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    build_fingerprint(meta, file, bytes.len() as u64, digest)
+}
+
+fn compute_fingerprint_streaming(
+    meta: &fs::Metadata,
+    file: &mut File,
+) -> io::Result<SourceFingerprint> {
+    let mut hasher = Sha256::new();
+    let mut buf = Zeroizing::new(vec![0u8; DEFAULT_STREAMING_CHUNK_BYTES]);
+    let mut size_bytes = 0u64;
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                size_bytes = size_bytes.saturating_add(n as u64);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    Ok(build_fingerprint(meta, Some(file), size_bytes, digest))
+}
+
+fn build_fingerprint(
+    meta: &fs::Metadata,
+    file: Option<&File>,
+    size_bytes: u64,
+    digest: [u8; 32],
+) -> SourceFingerprint {
     let mtime_ns =
         meta.modified()
             .ok()
@@ -732,14 +1009,27 @@ fn compute_fingerprint(meta: &fs::Metadata, bytes: &[u8]) -> SourceFingerprint {
     #[cfg(unix)]
     let etag_or_inode = {
         use std::os::unix::fs::MetadataExt;
+        let _ = file;
         Some(format!("{}:{}", meta.dev(), meta.ino()))
     };
-    #[cfg(not(unix))]
-    let etag_or_inode = None;
+    #[cfg(windows)]
+    let etag_or_inode = {
+        let _ = meta;
+        file.and_then(|f| crate::windows_acl::get_file_information_by_handle(f).ok())
+            .map(|info| {
+                let file_id =
+                    (u64::from(info.file_index_high) << 32) | u64::from(info.file_index_low);
+                format!("{}:{file_id}", info.volume_serial_number)
+            })
+    };
+    #[cfg(not(any(unix, windows)))]
+    let etag_or_inode = {
+        let _ = (meta, file);
+        None
+    };
 
-    let digest: [u8; 32] = Sha256::digest(bytes).into();
     SourceFingerprint {
-        size_bytes: bytes.len() as u64,
+        size_bytes,
         mtime_ns,
         etag_or_inode,
         content_sha256: Some(digest),
@@ -747,12 +1037,28 @@ fn compute_fingerprint(meta: &fs::Metadata, bytes: &[u8]) -> SourceFingerprint {
 }
 
 #[cfg(unix)]
-fn is_multiply_linked(meta: &fs::Metadata) -> bool {
+fn is_multiply_linked_meta(meta: &fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
     meta.nlink() > 1
 }
 
 #[cfg(not(unix))]
-fn is_multiply_linked(_meta: &fs::Metadata) -> bool {
+fn is_multiply_linked_meta(_meta: &fs::Metadata) -> bool {
     false
+}
+
+#[cfg(unix)]
+#[allow(clippy::unnecessary_wraps)]
+fn is_multiply_linked_file(meta: &fs::Metadata, _file: &File) -> io::Result<bool> {
+    Ok(is_multiply_linked_meta(meta))
+}
+
+#[cfg(windows)]
+fn is_multiply_linked_file(_meta: &fs::Metadata, file: &File) -> io::Result<bool> {
+    Ok(crate::windows_acl::get_file_information_by_handle(file)?.n_number_of_links > 1)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn is_multiply_linked_file(_meta: &fs::Metadata, _file: &File) -> io::Result<bool> {
+    Ok(false)
 }
