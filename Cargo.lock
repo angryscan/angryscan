@@ -39,6 +39,9 @@ dependencies = [
 [[package]]
 name = "ads-mem"
 version = "0.1.0"
+dependencies = [
+ "tempfile",
+]
 
 [[package]]
 name = "ads-pack"
