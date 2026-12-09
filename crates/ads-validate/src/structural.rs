@@ -1,6 +1,6 @@
 //! Zero-allocation structural and statistical validators.
 
-use crate::Verdict;
+use crate::{DateOrder, FstSet, SpanSelector, TokenMatchMode, Verdict};
 
 /// Rejects empty, single-character, constant, and strictly monotonic (+1/-1) sequences.
 #[must_use]
@@ -174,12 +174,24 @@ pub fn validate_calendar_date(input: &[u8]) -> Verdict {
 /// Validates Shannon entropy in bits per UTF-8 character (`>= min_bits_per_char`).
 #[must_use]
 pub fn validate_shannon_entropy(input: &[u8], min_bits_per_char: f32) -> Verdict {
-    if input.is_empty() || min_bits_per_char.is_nan() {
+    if min_bits_per_char.is_nan() {
         return Verdict::Fail;
     }
-    let Ok(text) = core::str::from_utf8(input) else {
+    let Some(entropy) = shannon_entropy_bits_per_char(input) else {
         return Verdict::Fail;
     };
+    if entropy >= f64::from(min_bits_per_char) {
+        Verdict::Pass
+    } else {
+        Verdict::Fail
+    }
+}
+
+fn shannon_entropy_bits_per_char(input: &[u8]) -> Option<f64> {
+    if input.is_empty() {
+        return None;
+    }
+    let text = core::str::from_utf8(input).ok()?;
 
     let mut ascii_counts = [0u32; 128];
     let mut total = 0u32;
@@ -196,7 +208,7 @@ pub fn validate_shannon_entropy(input: &[u8], min_bits_per_char: f32) -> Verdict
     }
 
     if total == 0 {
-        return Verdict::Fail;
+        return None;
     }
 
     let mut weighted_sum = 0.0f64;
@@ -208,19 +220,11 @@ pub fn validate_shannon_entropy(input: &[u8], min_bits_per_char: f32) -> Verdict
     }
 
     if has_non_ascii {
-        let Some(extra) = non_ascii_weighted_sum(text) else {
-            return Verdict::Fail;
-        };
-        weighted_sum += extra;
+        weighted_sum += non_ascii_weighted_sum(text)?;
     }
 
     let n = f64::from(total);
-    let entropy = (libm::log2(n) - weighted_sum / n).max(0.0);
-    if entropy >= f64::from(min_bits_per_char) {
-        Verdict::Pass
-    } else {
-        Verdict::Fail
-    }
+    Some((libm::log2(n) - weighted_sum / n).max(0.0))
 }
 
 #[inline(never)]
@@ -751,4 +755,758 @@ pub fn validate_pem_block(input: &[u8]) -> Verdict {
     } else {
         Verdict::Fail
     }
+}
+
+struct SplitBytes<'a> {
+    rest: Option<&'a [u8]>,
+    sep: &'a [u8],
+}
+
+impl<'a> SplitBytes<'a> {
+    fn new(input: &'a [u8], sep: &'a [u8]) -> Self {
+        Self {
+            rest: Some(input),
+            sep,
+        }
+    }
+}
+
+impl<'a> Iterator for SplitBytes<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let cur = self.rest?;
+        if let Some(pos) = cur.windows(self.sep.len()).position(|w| w == self.sep) {
+            let part = &cur[..pos];
+            self.rest = Some(&cur[pos + self.sep.len()..]);
+            Some(part)
+        } else {
+            self.rest = None;
+            Some(cur)
+        }
+    }
+}
+
+fn eval_span_selector<F>(
+    input: &[u8],
+    selector: &SpanSelector,
+    negate: bool,
+    mut predicate: F,
+) -> Verdict
+where
+    F: FnMut(&[u8]) -> Option<bool>,
+{
+    match selector {
+        SpanSelector::Full => match predicate(input) {
+            Some(ok) if ok ^ negate => Verdict::Pass,
+            _ => Verdict::Fail,
+        },
+        SpanSelector::Slice { start, end } => {
+            let s = usize::from(*start);
+            let e = usize::from(*end);
+            if s > e || e > input.len() {
+                return Verdict::Fail;
+            }
+            match predicate(&input[s..e]) {
+                Some(ok) if ok ^ negate => Verdict::Pass,
+                _ => Verdict::Fail,
+            }
+        }
+        SpanSelector::SplitIndex { sep, index } => {
+            if sep.is_empty() {
+                return Verdict::Fail;
+            }
+            let Some(part) = SplitBytes::new(input, sep.as_bytes()).nth(usize::from(*index)) else {
+                return Verdict::Fail;
+            };
+            match predicate(part) {
+                Some(ok) if ok ^ negate => Verdict::Pass,
+                _ => Verdict::Fail,
+            }
+        }
+        SpanSelector::SplitAll { sep } => {
+            if sep.is_empty() {
+                return Verdict::Fail;
+            }
+            let mut count = 0usize;
+            for part in SplitBytes::new(input, sep.as_bytes()) {
+                count += 1;
+                let Some(ok) = predicate(part) else {
+                    return Verdict::Fail;
+                };
+                if !(ok ^ negate) {
+                    return Verdict::Fail;
+                }
+            }
+            if count == 0 {
+                Verdict::Fail
+            } else {
+                Verdict::Pass
+            }
+        }
+    }
+}
+
+fn parse_ascii_i64(slice: &[u8]) -> Option<i64> {
+    if slice.is_empty() {
+        return None;
+    }
+    let (is_neg, digits) = if slice[0] == b'-' {
+        (true, &slice[1..])
+    } else {
+        (false, slice)
+    };
+    if digits.is_empty() {
+        return None;
+    }
+
+    let mut acc = 0i64;
+    for &b in digits {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        let d = i64::from(b - b'0');
+        acc = acc.checked_mul(10)?;
+        acc = if is_neg {
+            acc.checked_sub(d)?
+        } else {
+            acc.checked_add(d)?
+        };
+    }
+    Some(acc)
+}
+
+/// Validates integer values extracted by `selector` against `[min..=max]` or `allow_values`.
+///
+/// Unparseable integers or out-of-bounds selectors always yield `Verdict::Fail` regardless of `negate`.
+/// For `SplitAll`, `negate = false` requires all parts in range; `negate = true` requires no part in range.
+#[must_use]
+pub fn validate_numeric_range(
+    input: &[u8],
+    selector: &SpanSelector,
+    min: i64,
+    max: i64,
+    allow_values: &[i64],
+    negate: bool,
+) -> Verdict {
+    eval_span_selector(input, selector, negate, |part| {
+        let v = parse_ascii_i64(part)?;
+        let in_bounds = min <= max && (min..=max).contains(&v);
+        Some(in_bounds || allow_values.contains(&v))
+    })
+}
+
+fn parse_separated_date_parts(part: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    let sep_pos1 = part.iter().position(|&b| matches!(b, b'-' | b'.' | b'/'))?;
+    let sep = part[sep_pos1];
+    let rest = &part[sep_pos1 + 1..];
+    let sep_pos2 = rest.iter().position(|&b| b == sep)?;
+    let seg0 = &part[..sep_pos1];
+    let seg1 = &rest[..sep_pos2];
+    let seg2 = &rest[sep_pos2 + 1..];
+    if seg0.is_empty() || seg1.is_empty() || seg2.is_empty() {
+        return None;
+    }
+    Some((seg0, seg1, seg2))
+}
+
+fn parse_date_by_order(part: &[u8], format: DateOrder) -> Option<(u32, u32, u32)> {
+    let (year, month, day) = if part.len() == 8 && part.iter().all(u8::is_ascii_digit) {
+        match format {
+            DateOrder::Ymd => (
+                parse_digits_u32(&part[0..4])?,
+                parse_digits_u32(&part[4..6])?,
+                parse_digits_u32(&part[6..8])?,
+            ),
+            DateOrder::Dmy => (
+                parse_digits_u32(&part[4..8])?,
+                parse_digits_u32(&part[2..4])?,
+                parse_digits_u32(&part[0..2])?,
+            ),
+            DateOrder::Mdy => (
+                parse_digits_u32(&part[4..8])?,
+                parse_digits_u32(&part[0..2])?,
+                parse_digits_u32(&part[2..4])?,
+            ),
+        }
+    } else {
+        let (seg0, seg1, seg2) = parse_separated_date_parts(part)?;
+        match format {
+            DateOrder::Ymd => {
+                if seg0.len() != 4 || !(1..=2).contains(&seg1.len()) || !(1..=2).contains(&seg2.len())
+                {
+                    return None;
+                }
+                (
+                    parse_digits_u32(seg0)?,
+                    parse_digits_u32(seg1)?,
+                    parse_digits_u32(seg2)?,
+                )
+            }
+            DateOrder::Dmy => {
+                if !(1..=2).contains(&seg0.len()) || !(1..=2).contains(&seg1.len()) || seg2.len() != 4
+                {
+                    return None;
+                }
+                (
+                    parse_digits_u32(seg2)?,
+                    parse_digits_u32(seg1)?,
+                    parse_digits_u32(seg0)?,
+                )
+            }
+            DateOrder::Mdy => {
+                if !(1..=2).contains(&seg0.len()) || !(1..=2).contains(&seg1.len()) || seg2.len() != 4
+                {
+                    return None;
+                }
+                (
+                    parse_digits_u32(seg2)?,
+                    parse_digits_u32(seg0)?,
+                    parse_digits_u32(seg1)?,
+                )
+            }
+        }
+    };
+
+    if year == 0 || !(1..=12).contains(&month) {
+        return None;
+    }
+    let max_day = days_in_month(year, month);
+    if (1..=max_day).contains(&day) {
+        Some((year, month, day))
+    } else {
+        None
+    }
+}
+
+/// Validates Gregorian calendar dates extracted by `selector` and checks `min_year..=max_year`.
+///
+/// Invalid formats or invalid calendar dates (e.g. `2024-02-30`) always yield `Verdict::Fail`
+/// regardless of `negate`. When `negate = true`, valid calendar dates outside `min_year..=max_year` pass.
+#[must_use]
+pub fn validate_calendar_date_range(
+    input: &[u8],
+    selector: &SpanSelector,
+    format: DateOrder,
+    min_year: u16,
+    max_year: u16,
+    negate: bool,
+) -> Verdict {
+    eval_span_selector(input, selector, negate, |part| {
+        let (year, _month, _day) = parse_date_by_order(part, format)?;
+        Some(min_year <= max_year && (u32::from(min_year)..=u32::from(max_year)).contains(&year))
+    })
+}
+
+fn fold_token_into<'a>(tok: &[u8], buf: &'a mut [u8; 128]) -> Option<&'a [u8]> {
+    if tok.is_ascii() {
+        if tok.len() > buf.len() {
+            return None;
+        }
+        for (dst, &src) in buf[..tok.len()].iter_mut().zip(tok.iter()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        return Some(&buf[..tok.len()]);
+    }
+
+    if let Ok(s) = core::str::from_utf8(tok) {
+        let mut written = 0usize;
+        let mut tmp = [0u8; 4];
+        for ch in s.chars() {
+            for lc in ch.to_lowercase() {
+                let bytes = lc.encode_utf8(&mut tmp).as_bytes();
+                if written + bytes.len() > buf.len() {
+                    return None;
+                }
+                buf[written..written + bytes.len()].copy_from_slice(bytes);
+                written += bytes.len();
+            }
+        }
+        Some(&buf[..written])
+    } else {
+        if tok.len() > buf.len() {
+            return None;
+        }
+        for (dst, &src) in buf[..tok.len()].iter_mut().zip(tok.iter()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        Some(&buf[..tok.len()])
+    }
+}
+
+fn for_each_ws_token<'a>(input: &'a [u8], mut f: impl FnMut(usize, &'a [u8])) {
+    if let Ok(s) = core::str::from_utf8(input) {
+        for (idx, tok) in s.split_whitespace().enumerate() {
+            f(idx, tok.as_bytes());
+        }
+    } else {
+        for (idx, tok) in input
+            .split(u8::is_ascii_whitespace)
+            .filter(|t| !t.is_empty())
+            .enumerate()
+        {
+            f(idx, tok);
+        }
+    }
+}
+
+/// Validates whitespace-delimited tokens against an [`FstSet`] dictionary without heap allocations.
+#[must_use]
+pub fn validate_token_set(
+    input: &[u8],
+    set: &FstSet,
+    match_mode: TokenMatchMode,
+    token_indices: &[u8],
+    case_fold: bool,
+) -> Verdict {
+    let mut total_tokens = 0usize;
+    let mut selected_count = 0usize;
+    let mut hits = 0usize;
+    let mut misses = 0usize;
+    let mut fold_buf = [0u8; 128];
+
+    for_each_ws_token(input, |idx, tok| {
+        total_tokens += 1;
+        let is_selected = if token_indices.is_empty() {
+            true
+        } else {
+            u8::try_from(idx).is_ok_and(|i| token_indices.contains(&i))
+        };
+        if !is_selected {
+            return;
+        }
+        selected_count += 1;
+        let matched = if case_fold {
+            fold_token_into(tok, &mut fold_buf).is_some_and(|folded| set.contains(folded))
+        } else {
+            set.contains(tok)
+        };
+        if matched {
+            hits += 1;
+        } else {
+            misses += 1;
+        }
+    });
+
+    if total_tokens == 0 || selected_count == 0 {
+        return Verdict::Fail;
+    }
+    if let Some(&max_idx) = token_indices.iter().max()
+        && usize::from(max_idx) >= total_tokens
+    {
+        return Verdict::Fail;
+    }
+
+    let ok = match match_mode {
+        TokenMatchMode::All => misses == 0,
+        TokenMatchMode::Any => hits > 0,
+        TokenMatchMode::None => hits == 0,
+    };
+    if ok { Verdict::Pass } else { Verdict::Fail }
+}
+
+fn eq_ignore_unicode_case(a: &[u8], b: &[u8]) -> bool {
+    match (core::str::from_utf8(a), core::str::from_utf8(b)) {
+        (Ok(sa), Ok(sb)) => sa
+            .chars()
+            .flat_map(char::to_lowercase)
+            .eq(sb.chars().flat_map(char::to_lowercase)),
+        _ => a.eq_ignore_ascii_case(b),
+    }
+}
+
+/// Validates whitespace-delimited token counts and case-insensitive token uniqueness.
+#[must_use]
+pub fn validate_token_stats(
+    input: &[u8],
+    min_tokens: u8,
+    max_tokens: u8,
+    min_unique_tokens: u8,
+) -> Verdict {
+    if min_tokens > max_tokens {
+        return Verdict::Fail;
+    }
+
+    let max_t = usize::from(max_tokens);
+    let min_t = usize::from(min_tokens);
+    let min_u = usize::from(min_unique_tokens);
+
+    let mut tokens: [&[u8]; 255] = [b""; 255];
+    let mut total_tokens = 0usize;
+
+    if let Ok(s) = core::str::from_utf8(input) {
+        for tok in s.split_whitespace() {
+            if total_tokens >= max_t {
+                return Verdict::Fail;
+            }
+            tokens[total_tokens] = tok.as_bytes();
+            total_tokens += 1;
+        }
+    } else {
+        for tok in input
+            .split(u8::is_ascii_whitespace)
+            .filter(|t| !t.is_empty())
+        {
+            if total_tokens >= max_t {
+                return Verdict::Fail;
+            }
+            tokens[total_tokens] = tok;
+            total_tokens += 1;
+        }
+    }
+
+    if total_tokens < min_t || total_tokens < min_u {
+        return Verdict::Fail;
+    }
+
+    if min_u == 0 {
+        return Verdict::Pass;
+    }
+
+    let active = &tokens[..total_tokens];
+    let mut unique_tokens = 0usize;
+    for (i, &tok_i) in active.iter().enumerate() {
+        if !active[..i]
+            .iter()
+            .any(|&prev| eq_ignore_unicode_case(tok_i, prev))
+        {
+            unique_tokens += 1;
+            if unique_tokens >= min_u {
+                return Verdict::Pass;
+            }
+        }
+    }
+    Verdict::Fail
+}
+
+#[inline(never)]
+fn non_ascii_char_stats(text: &str) -> Option<(usize, u32)> {
+    const TABLE_CAP: usize = 4096;
+    const MASK: usize = TABLE_CAP - 1;
+
+    let mut keys = [0u32; TABLE_CAP];
+    let mut counts = [0u32; TABLE_CAP];
+    let mut used = 0usize;
+    let mut max_count = 0u32;
+
+    for ch in text.chars() {
+        let cp = ch as u32;
+        if cp < 128 {
+            continue;
+        }
+        let mut idx = (cp.wrapping_mul(0x9e37_79b9) as usize) & MASK;
+        loop {
+            if keys[idx] == cp {
+                counts[idx] += 1;
+                max_count = max_count.max(counts[idx]);
+                break;
+            }
+            if keys[idx] == 0 {
+                if used >= TABLE_CAP - (TABLE_CAP / 4) {
+                    return None;
+                }
+                keys[idx] = cp;
+                counts[idx] = 1;
+                used += 1;
+                max_count = max_count.max(1);
+                break;
+            }
+            idx = (idx + 1) & MASK;
+        }
+    }
+
+    Some((used, max_count))
+}
+
+fn is_palindrome_utf8_or_bytes(input: &[u8]) -> bool {
+    if let Ok(s) = core::str::from_utf8(input) {
+        s.chars().eq(s.chars().rev())
+    } else {
+        input.iter().eq(input.iter().rev())
+    }
+}
+
+fn has_periodic_repetition(input: &[u8], total_chars: usize, max_period: u8) -> bool {
+    let max_p = usize::from(max_period);
+    if let Ok(s) = core::str::from_utf8(input) {
+        for p in 1..=max_p {
+            if total_chars >= 2 * p && s.chars().skip(p).zip(s.chars()).all(|(a, b)| a == b) {
+                return true;
+            }
+        }
+    } else {
+        for p in 1..=max_p {
+            if total_chars >= 2 * p && input.iter().skip(p).zip(input.iter()).all(|(a, b)| a == b)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[inline(never)]
+fn non_ascii_unique_and_max(input: &[u8]) -> Option<(usize, u32)> {
+    let Ok(s) = core::str::from_utf8(input) else {
+        let mut hi_counts = [0u32; 128];
+        let mut unique = 0usize;
+        let mut max_count = 0u32;
+        for &b in input {
+            if b >= 128 {
+                let slot = &mut hi_counts[usize::from(b - 128)];
+                if *slot == 0 {
+                    unique += 1;
+                }
+                *slot += 1;
+                max_count = max_count.max(*slot);
+            }
+        }
+        return Some((unique, max_count));
+    };
+    non_ascii_char_stats(s)
+}
+
+/// Validates structural quality constraints (uniqueness, repeats, zero ratio, periodicity, palindrome, digits/letters).
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn validate_sequence_quality(
+    input: &[u8],
+    min_unique_chars: Option<u8>,
+    max_same_char_count: Option<u8>,
+    max_zero_ratio_bp: Option<u16>,
+    reject_periodic_max_period: Option<u8>,
+    reject_palindrome: bool,
+    min_digits: Option<u8>,
+    min_letters: Option<u8>,
+) -> Verdict {
+    if input.is_empty() {
+        return Verdict::Fail;
+    }
+
+    let need_freq = min_unique_chars.is_some() || max_same_char_count.is_some();
+    let mut ascii_counts = [0u32; 128];
+    let mut unique_ascii = 0usize;
+    let mut max_count = 0u32;
+    let mut has_non_ascii = false;
+
+    let mut total_chars = 0usize;
+    let mut zero_count = 0usize;
+    let mut digit_count = 0usize;
+    let mut letter_count = 0usize;
+
+    let mut record_cp = |cp: u32, is_digit: bool, is_letter: bool| {
+        total_chars += 1;
+        zero_count += usize::from(cp == u32::from(b'0'));
+        digit_count += usize::from(is_digit);
+        letter_count += usize::from(is_letter);
+        if need_freq {
+            if cp < 128 {
+                let slot = &mut ascii_counts[cp as usize];
+                if *slot == 0 {
+                    unique_ascii += 1;
+                }
+                *slot += 1;
+                max_count = max_count.max(*slot);
+            } else {
+                has_non_ascii = true;
+            }
+        }
+    };
+
+    if let Ok(s) = core::str::from_utf8(input) {
+        for ch in s.chars() {
+            record_cp(ch as u32, ch.is_ascii_digit(), ch.is_alphabetic());
+        }
+    } else {
+        for &b in input {
+            record_cp(u32::from(b), b.is_ascii_digit(), b.is_ascii_alphabetic());
+        }
+    }
+
+    if total_chars == 0
+        || min_digits.is_some_and(|n| digit_count < usize::from(n))
+        || min_letters.is_some_and(|n| letter_count < usize::from(n))
+        || max_zero_ratio_bp
+            .is_some_and(|bp| (zero_count as u64) * 10_000 > u64::from(bp) * (total_chars as u64))
+    {
+        return Verdict::Fail;
+    }
+
+    if need_freq {
+        let mut total_unique = unique_ascii;
+        if has_non_ascii {
+            let Some((extra_unique, extra_max)) = non_ascii_unique_and_max(input) else {
+                return Verdict::Fail;
+            };
+            total_unique += extra_unique;
+            max_count = max_count.max(extra_max);
+        }
+        if min_unique_chars.is_some_and(|n| total_unique < usize::from(n))
+            || max_same_char_count.is_some_and(|n| max_count > u32::from(n))
+        {
+            return Verdict::Fail;
+        }
+    }
+
+    check_seq_patterns(
+        input,
+        total_chars,
+        reject_palindrome,
+        reject_periodic_max_period,
+    )
+}
+
+fn check_seq_patterns(
+    input: &[u8],
+    total_chars: usize,
+    reject_palindrome: bool,
+    reject_periodic_max_period: Option<u8>,
+) -> Verdict {
+    if reject_palindrome && is_palindrome_utf8_or_bytes(input) {
+        return Verdict::Fail;
+    }
+    if let Some(max_period) = reject_periodic_max_period
+        && max_period > 0
+        && has_periodic_repetition(input, total_chars, max_period)
+    {
+        return Verdict::Fail;
+    }
+    Verdict::Pass
+}
+
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+        return false;
+    }
+    haystack
+        .windows(needle_lower.len())
+        .any(|w| w.eq_ignore_ascii_case(needle_lower))
+}
+
+fn starts_with_ascii_ci(haystack: &[u8], prefix_lower: &[u8]) -> bool {
+    haystack
+        .get(..prefix_lower.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix_lower))
+}
+
+fn contains_wrapped_delim(input: &[u8], open: &[u8], close: &[u8]) -> bool {
+    let Some(start) = input.windows(open.len()).position(|w| w == open) else {
+        return false;
+    };
+    let rest = &input[start + open.len()..];
+    rest.windows(close.len()).any(|w| w == close)
+}
+
+fn is_placeholder_secret(input: &[u8]) -> bool {
+    if input.is_empty() {
+        return true;
+    }
+
+    // Masked dummy strings such as "****", "xxxx", "????", "••••".
+    if let Ok(s) = core::str::from_utf8(input) {
+        if s.chars()
+            .all(|ch| matches!(ch, '*' | 'x' | 'X' | '?' | '\u{2022}' | '\u{25cf}' | '\u{00b7}'))
+        {
+            return true;
+        }
+    } else if input.iter().all(|&b| matches!(b, b'*' | b'x' | b'X' | b'?')) {
+        return true;
+    }
+
+    // Template placeholders: ${...}, {{...}}, <...>
+    if contains_wrapped_delim(input, b"${", b"}")
+        || contains_wrapped_delim(input, b"{{", b"}}")
+        || (input.len() >= 3 && input.starts_with(b"<") && input.ends_with(b">"))
+    {
+        return true;
+    }
+
+    // Exact dummy literals (case-insensitive)
+    if input.eq_ignore_ascii_case(b"null")
+        || input.eq_ignore_ascii_case(b"none")
+        || input.eq_ignore_ascii_case(b"true")
+        || input.eq_ignore_ascii_case(b"false")
+    {
+        return true;
+    }
+
+    // Prefix dummy forms
+    if starts_with_ascii_ci(input, b"your_") || starts_with_ascii_ci(input, b"your-") {
+        return true;
+    }
+
+    // Substring dummy keywords
+    contains_ascii_ci(input, b"changeme")
+        || contains_ascii_ci(input, b"example")
+        || contains_ascii_ci(input, b"password")
+        || contains_ascii_ci(input, b"passwd")
+        || contains_ascii_ci(input, b"secret")
+        || contains_ascii_ci(input, b"placeholder")
+}
+
+/// Validates secret quality: character class diversity, optional Shannon entropy (`bits_per_char * 1000`),
+/// and optional rejection of common placeholder/mask values.
+#[must_use]
+pub fn validate_secret_quality(
+    input: &[u8],
+    min_char_classes: u8,
+    min_entropy_bp: Option<u16>,
+    reject_placeholders: bool,
+) -> Verdict {
+    if input.is_empty() || min_char_classes > 4 {
+        return Verdict::Fail;
+    }
+    if reject_placeholders && is_placeholder_secret(input) {
+        return Verdict::Fail;
+    }
+
+    let mut has_lower = false;
+    let mut has_upper = false;
+    let mut has_digit = false;
+    let mut has_symbol = false;
+
+    if let Ok(s) = core::str::from_utf8(input) {
+        for ch in s.chars() {
+            if ch.is_ascii_digit() {
+                has_digit = true;
+            } else if ch.is_lowercase() {
+                has_lower = true;
+            } else if ch.is_uppercase() {
+                has_upper = true;
+            } else {
+                has_symbol = true;
+            }
+        }
+    } else {
+        for &b in input {
+            if b.is_ascii_digit() {
+                has_digit = true;
+            } else if b.is_ascii_lowercase() {
+                has_lower = true;
+            } else if b.is_ascii_uppercase() {
+                has_upper = true;
+            } else {
+                has_symbol = true;
+            }
+        }
+    }
+
+    let classes = u8::from(has_lower)
+        + u8::from(has_upper)
+        + u8::from(has_digit)
+        + u8::from(has_symbol);
+    if classes < min_char_classes {
+        return Verdict::Fail;
+    }
+
+    if let Some(min_bp) = min_entropy_bp {
+        let Some(entropy) = shannon_entropy_bits_per_char(input) else {
+            return Verdict::Fail;
+        };
+        if entropy * 1000.0 < f64::from(min_bp) {
+            return Verdict::Fail;
+        }
+    }
+
+    Verdict::Pass
 }

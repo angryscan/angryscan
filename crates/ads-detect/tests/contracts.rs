@@ -17,7 +17,7 @@ use ads_pattern::{BoundaryRule, BoundarySpec};
 use ads_types::{DetectorId, FindingFlags, Normalizer, Severity};
 use ads_validate::{
     BinTable, CustomValidator, InMemoryDictionaryProvider, ValidatorSpec, ValidatorStrength,
-    Verdict,
+    Verdict, WeightedCharMap,
 };
 use ciborium::cbor;
 use ed25519_dalek::{Signer, SigningKey};
@@ -156,12 +156,22 @@ fn inn12_validators() -> Vec<ValidatorSpec> {
             modulus: 11,
             secondary_mod: Some(10),
             check_digit_index: 10,
+            check_len: 1,
+            fallback_weights: None,
+            fallback_trigger: None,
+            char_map: WeightedCharMap::Digits,
+            check_alphabet: None,
         },
         ValidatorSpec::WeightedMod {
             weights: vec![3, 7, 2, 4, 10, 3, 5, 9, 4, 6, 8],
             modulus: 11,
             secondary_mod: Some(10),
             check_digit_index: 11,
+            check_len: 1,
+            fallback_weights: None,
+            fallback_trigger: None,
+            char_map: WeightedCharMap::Digits,
+            check_alphabet: None,
         },
     ]
 }

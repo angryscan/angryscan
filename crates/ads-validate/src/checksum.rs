@@ -2,7 +2,7 @@
 
 use sha2::{Digest, Sha256};
 
-use crate::Verdict;
+use crate::{Base58Alphabet, BinTable, Crc16Variant, Verdict, WeightedCharMap};
 
 const VERHOEFF_D: [[u8; 10]; 10] = [
     [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
@@ -41,16 +41,27 @@ const DAMM_TABLE: [[u8; 10]; 10] = [
     [2, 5, 8, 1, 4, 3, 6, 7, 9, 0],
 ];
 
-const BASE58_LUT: [u8; 128] = {
+const BASE58_BITCOIN_LUT: [u8; 128] = build_base58_lut(b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz");
+
+const BASE58_RIPPLE_LUT: [u8; 128] = build_base58_lut(b"rpshnaf39wBUDNEGHJKLM4PQRST7VWXYZ2bcdeCg65jkm8oFqi1tuvAxyz");
+
+const fn build_base58_lut(alphabet: &[u8; 58]) -> [u8; 128] {
     let mut lut = [u8::MAX; 128];
-    let alphabet = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
     let mut i = 0u8;
     while (i as usize) < alphabet.len() {
         lut[alphabet[i as usize] as usize] = i;
         i += 1;
     }
     lut
-};
+}
+
+const CASHADDR_GEN: [u64; 5] = [
+    0x98_f2bc_8e61,
+    0x79_b76d_99e2,
+    0xf3_3e5f_b3c4,
+    0xae_2eab_e2a8,
+    0x1e_4f43_e470,
+];
 
 const BECH32_LUT: [u8; 128] = {
     let mut lut = [u8::MAX; 128];
@@ -76,12 +87,24 @@ const BECH32M_CONST: u32 = 0x2bc8_30a3;
 /// Validates a modulo-10 Luhn sequence of ASCII digits.
 #[must_use]
 pub fn validate_luhn(input: &[u8]) -> Verdict {
-    if input.len() < 2 || !input.iter().all(u8::is_ascii_digit) {
+    validate_luhn_with_prefix(input, None)
+}
+
+/// Validates a modulo-10 Luhn sequence with an optional ASCII digit prefix (e.g. `"80840"` for US NPI).
+#[must_use]
+pub fn validate_luhn_with_prefix(input: &[u8], prefix: Option<&str>) -> Verdict {
+    let pfx = prefix.unwrap_or("");
+    let total_len = pfx.len().saturating_add(input.len());
+    if input.is_empty()
+        || total_len < 2
+        || !pfx.as_bytes().iter().all(u8::is_ascii_digit)
+        || !input.iter().all(u8::is_ascii_digit)
+    {
         return Verdict::Fail;
     }
 
     let mut sum = 0u32;
-    for (idx, &b) in input.iter().rev().enumerate() {
+    for (idx, &b) in input.iter().rev().chain(pfx.as_bytes().iter().rev()).enumerate() {
         let mut digit = b - b'0';
         if idx % 2 == 1 {
             digit *= 2;
@@ -99,6 +122,57 @@ pub fn validate_luhn(input: &[u8]) -> Verdict {
     }
 }
 
+#[inline]
+const fn map_weighted_char(b: u8, char_map: WeightedCharMap) -> Option<i64> {
+    match char_map {
+        WeightedCharMap::Digits => {
+            if b.is_ascii_digit() {
+                Some((b - b'0') as i64)
+            } else {
+                None
+            }
+        }
+        WeightedCharMap::Base36 => match b {
+            b'0'..=b'9' => Some((b - b'0') as i64),
+            b'A'..=b'Z' => Some((b - b'A' + 10) as i64),
+            b'a'..=b'z' => Some((b - b'a' + 10) as i64),
+            _ => None,
+        },
+        WeightedCharMap::Iso3779Vin => match b {
+            b'0'..=b'9' => Some((b - b'0') as i64),
+            b'A' | b'a' | b'J' | b'j' => Some(1),
+            b'B' | b'b' | b'K' | b'k' | b'S' | b's' => Some(2),
+            b'C' | b'c' | b'L' | b'l' | b'T' | b't' => Some(3),
+            b'D' | b'd' | b'M' | b'm' | b'U' | b'u' => Some(4),
+            b'E' | b'e' | b'N' | b'n' | b'V' | b'v' => Some(5),
+            b'F' | b'f' | b'W' | b'w' => Some(6),
+            b'G' | b'g' | b'P' | b'p' | b'X' | b'x' => Some(7),
+            b'H' | b'h' | b'Y' | b'y' => Some(8),
+            b'R' | b'r' | b'Z' | b'z' => Some(9),
+            _ => None,
+        },
+    }
+}
+
+fn compute_weighted_sum(
+    input: &[u8],
+    weights: &[i32],
+    char_map: WeightedCharMap,
+    check_start: usize,
+    check_end: usize,
+) -> Option<i64> {
+    let mut sum = 0i64;
+    for (idx, (&b, &w)) in input.iter().zip(weights.iter()).enumerate() {
+        if (check_start..check_end).contains(&idx) && w == 0 {
+            continue;
+        }
+        let d = map_weighted_char(b, char_map)?;
+        let term = d.checked_mul(i64::from(w))?;
+        sum = sum.checked_add(term)?;
+    }
+    Some(sum)
+}
+
 /// Validates a weighted modulo check digit over ASCII digits.
 #[must_use]
 pub fn validate_weighted_mod(
@@ -108,38 +182,125 @@ pub fn validate_weighted_mod(
     secondary_mod: Option<u32>,
     check_digit_index: usize,
 ) -> Verdict {
+    validate_weighted_mod_ext(
+        input,
+        weights,
+        modulus,
+        secondary_mod,
+        check_digit_index,
+        1,
+        None,
+        None,
+        WeightedCharMap::Digits,
+        None,
+    )
+}
+
+/// Extended zero-allocation weighted modulo validator supporting multi-digit checks,
+/// two-pass fallback weights (OKPO), custom character transliterations (VIN/Base36),
+/// and check-character lookup alphabets (VIN/CN RIN).
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn validate_weighted_mod_ext(
+    input: &[u8],
+    weights: &[i32],
+    modulus: u32,
+    secondary_mod: Option<u32>,
+    check_digit_index: usize,
+    check_len: u8,
+    fallback_weights: Option<&[i32]>,
+    fallback_trigger: Option<u32>,
+    char_map: WeightedCharMap,
+    check_alphabet: Option<&str>,
+) -> Verdict {
     if weights.is_empty()
         || modulus == 0
         || secondary_mod == Some(0)
-        || input.len() < weights.len()
-        || check_digit_index >= input.len()
-        || !input.iter().all(u8::is_ascii_digit)
+        || !(1..=2).contains(&check_len)
+        || (check_len == 2 && check_alphabet.is_some())
     {
         return Verdict::Fail;
     }
 
-    let mut sum = 0i64;
-    for (&b, &w) in input.iter().zip(weights.iter()) {
-        let d = i64::from(b - b'0');
-        let Some(term) = d.checked_mul(i64::from(w)) else {
-            return Verdict::Fail;
-        };
-        let Some(next) = sum.checked_add(term) else {
-            return Verdict::Fail;
-        };
-        sum = next;
+    let Some(check_end) = check_digit_index.checked_add(usize::from(check_len)) else {
+        return Verdict::Fail;
+    };
+    if input.len() < weights.len() || check_end > input.len() {
+        return Verdict::Fail;
     }
 
+    for (idx, &b) in input.iter().enumerate() {
+        if !(check_digit_index..check_end).contains(&idx)
+            && map_weighted_char(b, char_map).is_none()
+        {
+            return Verdict::Fail;
+        }
+    }
+
+    let Some(sum) = compute_weighted_sum(input, weights, char_map, check_digit_index, check_end)
+    else {
+        return Verdict::Fail;
+    };
+
     let mut rem = sum.rem_euclid(i64::from(modulus));
+    if let Some(trigger) = fallback_trigger
+        && rem >= i64::from(trigger)
+    {
+        let Some(fb_weights) = fallback_weights else {
+            return Verdict::Fail;
+        };
+        if fb_weights.is_empty() || input.len() < fb_weights.len() {
+            return Verdict::Fail;
+        }
+        let Some(fb_sum) =
+            compute_weighted_sum(input, fb_weights, char_map, check_digit_index, check_end)
+        else {
+            return Verdict::Fail;
+        };
+        rem = fb_sum.rem_euclid(i64::from(modulus));
+    }
+
     if let Some(m2) = secondary_mod {
         rem %= i64::from(m2);
     }
 
-    let expected = i64::from(input[check_digit_index] - b'0');
-    if rem == expected {
-        Verdict::Pass
+    if let Some(alpha) = check_alphabet {
+        if !alpha.is_ascii() {
+            return Verdict::Fail;
+        }
+        let Ok(rem_idx) = usize::try_from(rem) else {
+            return Verdict::Fail;
+        };
+        let Some(&expected_b) = alpha.as_bytes().get(rem_idx) else {
+            return Verdict::Fail;
+        };
+        if input[check_digit_index].eq_ignore_ascii_case(&expected_b) {
+            Verdict::Pass
+        } else {
+            Verdict::Fail
+        }
+    } else if check_len == 1 {
+        let b = input[check_digit_index];
+        if !b.is_ascii_digit() {
+            return Verdict::Fail;
+        }
+        if rem == i64::from(b - b'0') {
+            Verdict::Pass
+        } else {
+            Verdict::Fail
+        }
     } else {
-        Verdict::Fail
+        let b0 = input[check_digit_index];
+        let b1 = input[check_digit_index + 1];
+        if !b0.is_ascii_digit() || !b1.is_ascii_digit() {
+            return Verdict::Fail;
+        }
+        let expected = i64::from(b0 - b'0') * 10 + i64::from(b1 - b'0');
+        if rem == expected {
+            Verdict::Pass
+        } else {
+            Verdict::Fail
+        }
     }
 }
 
@@ -158,8 +319,23 @@ pub fn validate_mod97(input: &[u8]) -> Verdict {
         return Verdict::Fail;
     }
 
+    validate_iso7064_mod97(input, 4, 1)
+}
+
+/// Validates an ASCII alphanumeric string via ISO 7064 Mod 97 with configurable prefix rotation.
+#[must_use]
+pub fn validate_iso7064_mod97(input: &[u8], rotate_prefix: u8, expected_rem: u8) -> Verdict {
+    let rot = usize::from(rotate_prefix);
+    if input.is_empty()
+        || rot > input.len()
+        || expected_rem >= 97
+        || !input.iter().all(u8::is_ascii_alphanumeric)
+    {
+        return Verdict::Fail;
+    }
+
     let mut rem = 0u32;
-    for &b in input[4..].iter().chain(&input[..4]) {
+    for &b in input[rot..].iter().chain(&input[..rot]) {
         if b.is_ascii_digit() {
             rem = (rem * 10 + u32::from(b - b'0')) % 97;
         } else {
@@ -168,7 +344,7 @@ pub fn validate_mod97(input: &[u8]) -> Verdict {
         }
     }
 
-    if rem == 1 {
+    if rem == u32::from(expected_rem) {
         Verdict::Pass
     } else {
         Verdict::Fail
@@ -211,31 +387,42 @@ pub fn validate_damm(input: &[u8]) -> Verdict {
     }
 }
 
-/// Validates a `Base58Check` payload via double-SHA-256 4-byte checksum.
+/// Validates a Bitcoin `Base58Check` payload via double-SHA-256 4-byte checksum.
 #[must_use]
 pub fn validate_base58check(input: &[u8]) -> Verdict {
+    validate_base58check_with_alphabet(input, Base58Alphabet::Bitcoin)
+}
+
+/// Validates a `Base58Check` payload with the selected alphabet via double-SHA-256 4-byte checksum.
+#[must_use]
+pub fn validate_base58check_with_alphabet(input: &[u8], alphabet: Base58Alphabet) -> Verdict {
     const BUF_CAP: usize = 128;
     if input.is_empty() {
         return Verdict::Fail;
     }
 
+    let (lut, zero_char) = match alphabet {
+        Base58Alphabet::Bitcoin => (&BASE58_BITCOIN_LUT, b'1'),
+        Base58Alphabet::Ripple => (&BASE58_RIPPLE_LUT, b'r'),
+    };
+
     let mut buf = [0u8; BUF_CAP];
-    let mut leading_ones = 0usize;
-    let mut in_leading_ones = true;
+    let mut leading_zeros = 0usize;
+    let mut in_leading_zeros = true;
 
     for &b in input {
         if !b.is_ascii() {
             return Verdict::Fail;
         }
-        let val = BASE58_LUT[usize::from(b)];
+        let val = lut[usize::from(b)];
         if val == u8::MAX {
             return Verdict::Fail;
         }
-        if in_leading_ones && b == b'1' {
-            leading_ones += 1;
+        if in_leading_zeros && b == zero_char {
+            leading_zeros += 1;
             continue;
         }
-        in_leading_ones = false;
+        in_leading_zeros = false;
 
         let mut carry = u32::from(val);
         for slot in buf.iter_mut().rev() {
@@ -249,10 +436,10 @@ pub fn validate_base58check(input: &[u8]) -> Verdict {
     }
 
     let first_nonzero = buf.iter().position(|&b| b != 0).unwrap_or(BUF_CAP);
-    if leading_ones > first_nonzero {
+    if leading_zeros > first_nonzero {
         return Verdict::Fail;
     }
-    let decoded = &buf[first_nonzero - leading_ones..];
+    let decoded = &buf[first_nonzero - leading_zeros..];
     if decoded.len() < 5 {
         return Verdict::Fail;
     }
@@ -264,6 +451,225 @@ pub fn validate_base58check(input: &[u8]) -> Verdict {
         Verdict::Pass
     } else {
         Verdict::Fail
+    }
+}
+
+#[inline]
+fn cashaddr_polymod_step(chk: &mut u64, val: u64) {
+    let top = *chk >> 35;
+    *chk = ((*chk & 0x07_ffff_ffff) << 5) ^ val;
+    for (idx, &gen_val) in CASHADDR_GEN.iter().enumerate() {
+        if ((top >> idx) & 1) != 0 {
+            *chk ^= gen_val;
+        }
+    }
+}
+
+/// Validates a Bitcoin Cash `CashAddr` string using its 40-bit polymod checksum.
+#[must_use]
+pub fn validate_cashaddr(input: &[u8], default_prefix: Option<&str>) -> Verdict {
+    if input.is_empty() {
+        return Verdict::Fail;
+    }
+
+    let mut has_upper = false;
+    let mut has_lower = false;
+    let mut colon_pos = None;
+    for (idx, &b) in input.iter().enumerate() {
+        if !(33..=126).contains(&b) {
+            return Verdict::Fail;
+        }
+        has_upper |= b.is_ascii_uppercase();
+        has_lower |= b.is_ascii_lowercase();
+        if b == b':' {
+            if colon_pos.is_some() {
+                return Verdict::Fail;
+            }
+            colon_pos = Some(idx);
+        }
+    }
+    if has_upper && has_lower {
+        return Verdict::Fail;
+    }
+
+    let (prefix, payload) = if let Some(pos) = colon_pos {
+        if pos == 0 {
+            return Verdict::Fail;
+        }
+        (&input[..pos], &input[pos + 1..])
+    } else {
+        let Some(pfx) = default_prefix.filter(|p| !p.is_empty()) else {
+            return Verdict::Fail;
+        };
+        let pfx_bytes = pfx.as_bytes();
+        if !pfx_bytes
+            .iter()
+            .all(|&b| (33..=126).contains(&b) && b != b':')
+        {
+            return Verdict::Fail;
+        }
+        (pfx_bytes, input)
+    };
+
+    if payload.len() < 8 {
+        return Verdict::Fail;
+    }
+
+    let mut chk = 1u64;
+    for &b in prefix {
+        cashaddr_polymod_step(&mut chk, u64::from(b.to_ascii_lowercase() & 0x1f));
+    }
+    cashaddr_polymod_step(&mut chk, 0);
+    for &b in payload {
+        let lower = b.to_ascii_lowercase();
+        let val = BECH32_LUT[usize::from(lower)];
+        if val == u8::MAX {
+            return Verdict::Fail;
+        }
+        cashaddr_polymod_step(&mut chk, u64::from(val));
+    }
+
+    if chk == 1 {
+        Verdict::Pass
+    } else {
+        Verdict::Fail
+    }
+}
+
+/// Validates a BIP-39 mnemonic phrase against a sorted 2048-word [`BinTable`].
+#[must_use]
+pub fn validate_bip39(input: &[u8], wordlist: &BinTable) -> Verdict {
+    if wordlist.len() != 2048 || input.is_empty() {
+        return Verdict::Fail;
+    }
+
+    let mut packed = [0u8; 33];
+    let mut word_buf = [0u8; 32];
+    let mut word_count = 0usize;
+    let mut bit_pos = 0usize;
+
+    for word in input.split(u8::is_ascii_whitespace).filter(|w| !w.is_empty()) {
+        if word_count >= 24 || word.len() > word_buf.len() || !word.is_ascii() {
+            return Verdict::Fail;
+        }
+        for (dst, &src) in word_buf[..word.len()].iter_mut().zip(word.iter()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        let Some(word_idx) = wordlist.index_of(&word_buf[..word.len()]) else {
+            return Verdict::Fail;
+        };
+        if word_idx >= 2048 {
+            return Verdict::Fail;
+        }
+
+        for shift in (0..11).rev() {
+            if ((word_idx >> shift) & 1) != 0 {
+                packed[bit_pos / 8] |= 1 << (7 - (bit_pos % 8));
+            }
+            bit_pos += 1;
+        }
+        word_count += 1;
+    }
+
+    let ent_bytes = match word_count {
+        12 => 16usize,
+        15 => 20,
+        18 => 24,
+        21 => 28,
+        24 => 32,
+        _ => return Verdict::Fail,
+    };
+    let cs_bits = ent_bytes / 4;
+
+    let hash = Sha256::digest(&packed[..ent_bytes]);
+    let expected_cs = hash[0] >> (8 - cs_bits);
+    let actual_cs = packed[ent_bytes] >> (8 - cs_bits);
+
+    if actual_cs == expected_cs {
+        Verdict::Pass
+    } else {
+        Verdict::Fail
+    }
+}
+
+#[inline]
+const fn base64_any_val(b: u8) -> Option<(u32, bool, bool)> {
+    match b {
+        b'A'..=b'Z' => Some(((b - b'A') as u32, false, false)),
+        b'a'..=b'z' => Some(((b - b'a' + 26) as u32, false, false)),
+        b'0'..=b'9' => Some(((b - b'0' + 52) as u32, false, false)),
+        b'+' => Some((62, true, false)),
+        b'/' => Some((63, true, false)),
+        b'-' => Some((62, false, true)),
+        b'_' => Some((63, false, true)),
+        _ => None,
+    }
+}
+
+fn crc16_xmodem(data: &[u8]) -> u16 {
+    let mut crc = 0u16;
+    for &b in data {
+        crc ^= u16::from(b) << 8;
+        for _ in 0..8 {
+            if (crc & 0x8000) != 0 {
+                crc = (crc << 1) ^ 0x1021;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    crc
+}
+
+/// Validates a CRC-16 framed token (currently TON 48-char Base64/Base64URL user-friendly addresses).
+#[must_use]
+pub fn validate_crc16(input: &[u8], variant: Crc16Variant) -> Verdict {
+    match variant {
+        Crc16Variant::XmodemBase64Ton => {
+            if input.len() != 48 {
+                return Verdict::Fail;
+            }
+            let mut decoded = [0u8; 36];
+            let mut has_std = false;
+            let mut has_url = false;
+            let mut out_idx = 0usize;
+
+            for chunk in input.chunks_exact(4) {
+                let Some((s0, std0, url0)) = base64_any_val(chunk[0]) else {
+                    return Verdict::Fail;
+                };
+                let Some((s1, std1, url1)) = base64_any_val(chunk[1]) else {
+                    return Verdict::Fail;
+                };
+                let Some((s2, std2, url2)) = base64_any_val(chunk[2]) else {
+                    return Verdict::Fail;
+                };
+                let Some((s3, std3, url3)) = base64_any_val(chunk[3]) else {
+                    return Verdict::Fail;
+                };
+                has_std |= std0 || std1 || std2 || std3;
+                has_url |= url0 || url1 || url2 || url3;
+                if has_std && has_url {
+                    return Verdict::Fail;
+                }
+
+                let triple = (s0 << 18) | (s1 << 12) | (s2 << 6) | s3;
+                decoded[out_idx] = ((triple >> 16) & 0xff) as u8;
+                decoded[out_idx + 1] = ((triple >> 8) & 0xff) as u8;
+                decoded[out_idx + 2] = (triple & 0xff) as u8;
+                out_idx += 3;
+            }
+
+            if !matches!(decoded[0], 0x11 | 0x51 | 0x91 | 0xd1) {
+                return Verdict::Fail;
+            }
+            let expected = u16::from_be_bytes([decoded[34], decoded[35]]);
+            if crc16_xmodem(&decoded[..34]) == expected {
+                Verdict::Pass
+            } else {
+                Verdict::Fail
+            }
+        }
     }
 }
 

@@ -386,7 +386,7 @@ fn compile_dictionaries(
                     validate_dict_ref(&det.key, dict_ref)?;
                     bin_refs.insert(dict_ref.clone());
                 }
-                ValidatorSpec::FstSetMember { dict_ref } => {
+                ValidatorSpec::FstSetMember { dict_ref, .. } => {
                     validate_dict_ref(&det.key, dict_ref)?;
                     fst_refs.insert(dict_ref.clone());
                 }
@@ -406,7 +406,7 @@ fn compile_dictionaries(
                 .find(|(d, _, _)| {
                     d.validators.iter().any(|v| match v {
                         ValidatorSpec::BinTableLookup { dict_ref: r, .. }
-                        | ValidatorSpec::FstSetMember { dict_ref: r } => r == dict_ref,
+                        | ValidatorSpec::FstSetMember { dict_ref: r, .. } => r == dict_ref,
                         _ => false,
                     })
                 })
