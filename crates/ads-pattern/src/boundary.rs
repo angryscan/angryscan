@@ -1,0 +1,128 @@
+//! Formal boundary specification and verification outside regex core patterns.
+
+use alloc::vec::Vec;
+use serde::{Deserialize, Serialize};
+
+/// Forbidden adjacent character class at the left or right boundary of a candidate span.
+///
+/// Numeric kinds align with `ADS_BOUNDARY_*` constants in `spec/c/angryscan.h`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum BoundarySpec {
+    /// No boundary restriction (`ADS_BOUNDARY_NONE = 0`).
+    #[default]
+    None,
+    /// Adjacent ASCII digit `[0-9]` is forbidden (`ADS_BOUNDARY_DIGIT = 1`).
+    Digit,
+    /// Adjacent ASCII alphanumeric `[A-Za-z0-9]` is forbidden (`ADS_BOUNDARY_ALNUM = 2`).
+    Alnum,
+    /// Adjacent ASCII word character `[A-Za-z0-9_]` is forbidden (`ADS_BOUNDARY_WORD_ASCII = 3`).
+    WordAscii,
+    /// Adjacent Unicode word character (`char::is_alphanumeric(c) || c == '_'`) is forbidden (`ADS_BOUNDARY_WORD_UNICODE = 4`).
+    WordUnicode,
+    /// Adjacent character in the explicit list is forbidden (`ADS_BOUNDARY_CUSTOM = 5`).
+    CustomClass(Vec<char>),
+}
+
+impl BoundarySpec {
+    /// Returns the numeric `ADS_BOUNDARY_*` kind code defined in `spec/c/angryscan.h`.
+    #[must_use]
+    pub const fn kind_code(&self) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::Digit => 1,
+            Self::Alnum => 2,
+            Self::WordAscii => 3,
+            Self::WordUnicode => 4,
+            Self::CustomClass(_) => 5,
+        }
+    }
+
+    /// Returns `true` if `ch` belongs to the forbidden boundary class.
+    #[must_use]
+    pub fn matches_forbidden(&self, ch: char) -> bool {
+        match self {
+            Self::None => false,
+            Self::Digit => ch.is_ascii_digit(),
+            Self::Alnum => ch.is_ascii_alphanumeric(),
+            Self::WordAscii => ch.is_ascii_alphanumeric() || ch == '_',
+            Self::WordUnicode => ch.is_alphanumeric() || ch == '_',
+            Self::CustomClass(chars) => chars.contains(&ch),
+        }
+    }
+}
+
+/// Left and right boundary rule evaluated around a candidate match `[val_start, val_end)`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct BoundaryRule {
+    /// Forbidden character class immediately preceding `val_start`.
+    pub left: BoundarySpec,
+    /// Forbidden character class immediately following `val_end`.
+    pub right: BoundarySpec,
+}
+
+impl BoundaryRule {
+    /// Creates an asymmetric boundary rule from `left` and `right` specifications.
+    #[must_use]
+    pub const fn new(left: BoundarySpec, right: BoundarySpec) -> Self {
+        Self { left, right }
+    }
+
+    /// Creates a symmetric boundary rule using `spec` for both sides.
+    #[must_use]
+    pub fn symmetric(spec: BoundarySpec) -> Self {
+        Self {
+            left: spec.clone(),
+            right: spec,
+        }
+    }
+
+    /// Verifies left and right boundary rules for `text[val_start..val_end]`.
+    ///
+    /// When `val_start == 0`, `is_bof` indicates whether index `0` is the true beginning of file/input;
+    /// if `is_bof == false` (e.g., an interior read window) and `left != BoundarySpec::None`, the
+    /// left boundary cannot be confirmed and returns `false`. The same applies symmetrically at
+    /// `val_end == text.len()` with `is_eof` and `right`.
+    #[must_use]
+    #[allow(clippy::similar_names)]
+    pub fn check_boundaries(
+        &self,
+        text: &str,
+        val_start: usize,
+        val_end: usize,
+        is_bof: bool,
+        is_eof: bool,
+    ) -> bool {
+        if val_start > val_end || val_end > text.len() {
+            return false;
+        }
+        if !text.is_char_boundary(val_start) || !text.is_char_boundary(val_end) {
+            return false;
+        }
+
+        if self.left != BoundarySpec::None {
+            if val_start == 0 {
+                if !is_bof {
+                    return false;
+                }
+            } else if let Some(prev) = text[..val_start].chars().next_back()
+                && self.left.matches_forbidden(prev)
+            {
+                return false;
+            }
+        }
+
+        if self.right != BoundarySpec::None {
+            if val_end == text.len() {
+                if !is_eof {
+                    return false;
+                }
+            } else if let Some(next) = text[val_end..].chars().next()
+                && self.right.matches_forbidden(next)
+            {
+                return false;
+            }
+        }
+
+        true
+    }
+}
