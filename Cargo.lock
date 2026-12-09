@@ -91,6 +91,11 @@ version = "0.1.0"
 [[package]]
 name = "ads-sink"
 version = "0.1.0"
+dependencies = [
+ "ads-mem",
+ "ads-types",
+ "serde",
+]
 
 [[package]]
 name = "ads-types"
