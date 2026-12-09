@@ -128,3 +128,24 @@ impl fmt::Display for PatternError {
 }
 
 impl core::error::Error for PatternError {}
+
+/// Error returned when a [`crate::PatternScratch`] exceeds its configured byte budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScratchBudgetExceeded {
+    /// Required total byte size of the scratch buffer for the target pattern.
+    pub required_bytes: usize,
+    /// Configured maximum byte budget.
+    pub max_bytes: usize,
+}
+
+impl fmt::Display for ScratchBudgetExceeded {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "pattern scratch budget exceeded: requires {} bytes, limit {} bytes",
+            self.required_bytes, self.max_bytes
+        )
+    }
+}
+
+impl core::error::Error for ScratchBudgetExceeded {}
