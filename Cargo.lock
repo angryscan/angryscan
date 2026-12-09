@@ -17,6 +17,12 @@ version = "0.1.0"
 [[package]]
 name = "ads-mask"
 version = "0.1.0"
+dependencies = [
+ "ads-types",
+ "proptest",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "ads-mem"
@@ -63,6 +69,14 @@ dependencies = [
 [[package]]
 name = "ads-validate"
 version = "0.1.0"
+dependencies = [
+ "ads-types",
+ "libm",
+ "serde",
+ "serde_json",
+ "sha2",
+ "stats_alloc",
+]
 
 [[package]]
 name = "autocfg"
@@ -290,6 +304,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "libm"
+version = "0.2.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -484,6 +504,12 @@ dependencies = [
  "cpufeatures 0.2.17",
  "digest",
 ]
+
+[[package]]
+name = "stats_alloc"
+version = "0.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c0e04424e733e69714ca1bbb9204c1a57f09f5493439520f9f68c132ad25eec"
 
 [[package]]
 name = "subtle"
