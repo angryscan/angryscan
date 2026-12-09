@@ -3,8 +3,9 @@ use std::sync::Arc;
 
 use ads_mask::{MaskConfig, MaskStrategy};
 use ads_pack::{
-    ADSPACK_MAGIC, OverlayDiagnostic, OverlayResolver, Pack, PackError, PackLoadLimits,
-    PackSourceKind, TrustStore, compute_pack_key_id, parse_pubkey_hex,
+    ADSPACK_MAGIC, AnchorGroup, CURRENT_ENGINE_ABI, OverlayDiagnostic, OverlayResolver, Pack,
+    PackError, PackLoadLimits, PackSourceKind, RecognizerSpec, ScoringConfig, TokenAlphabet,
+    TokenRule, TrustStore, compute_pack_key_id, parse_pubkey_hex,
 };
 use ads_pattern::{BoundaryRule, BoundarySpec};
 use ads_types::{DetectorId, MAX_DETECTORS, Normalizer, Severity};
@@ -938,4 +939,446 @@ fn signed_header_uncompressed_len_exceeding_limit_returns_pack_too_large_before_
         err,
         PackError::PackTooLarge { actual, limit } if actual == declared_too_large && limit == 1024
     ));
+}
+
+#[test]
+fn loads_m0_fixture_adspack_with_default_m1_metadata() {
+    let fixture_bytes = include_bytes!("../../ads-capi-detect/tests/fixtures/fixture.adspack");
+    let fixture_pub = include_str!("../../ads-capi-detect/tests/fixtures/fixture.pub");
+    let pubkey = parse_pubkey_hex(fixture_pub).unwrap();
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(&pubkey).unwrap();
+
+    let pack = Pack::from_bytes(fixture_bytes, &trust, &PackLoadLimits::default()).unwrap();
+    assert_eq!(pack.pack_id(), "");
+    assert_eq!(pack.min_engine_abi(), 1);
+    assert_eq!(pack.detector_count(), 5);
+
+    let card = pack.detector(pack.find_detector("card.pan").unwrap()).unwrap();
+    assert_eq!(card.jurisdiction, "global");
+    assert_eq!(card.tags, Vec::<String>::new());
+    assert_eq!(card.recognizer, RecognizerSpec::Regex);
+    assert_eq!(card.scoring.full_cell_llr, 0.0);
+    assert!(card.scoring.field_token_weights.is_empty());
+    assert!(card.scoring.peer_detector_weights.is_empty());
+    assert_eq!(card.scoring.high_recall_threshold, None);
+    // card.pan: prior=-1.0, pattern_llr=2.0 -> sigmoid(1.0) = 0.731 > 0.7 -> requires_context == false
+    assert!(!card.requires_context());
+
+    let inn = pack.detector(pack.find_detector("ru.inn.12").unwrap()).unwrap();
+    // ru.inn.12: prior=-3.0, pattern_llr=-0.5 -> sigmoid(-3.5) < 0.7 -> requires_context == true
+    assert!(inn.requires_context());
+}
+
+#[test]
+fn pack_id_and_engine_abi_version_checks() {
+    assert_eq!(CURRENT_ENGINE_ABI, 1);
+    let sk = signing_key_from_byte(51);
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(sk.verifying_key().as_bytes()).unwrap();
+
+    let det = pack_cbor_detector("ru.inn", "1.0.0", r"\d{12}", &[], None, 1, &[]);
+    let dicts = ciborium::Value::serialized(&InMemoryDictionaryProvider::default()).unwrap();
+    let locales = ciborium::Value::serialized(&BTreeMap::<&str, &str>::new()).unwrap();
+
+    let build_with_meta = |pack_id: &str, min_abi: u16| -> Vec<u8> {
+        let payload = cbor!({
+            "pack_id" => pack_id,
+            "pack_version" => "1.0.0",
+            "min_engine_abi" => min_abi,
+            "detectors" => [det.clone()],
+            "dictionaries" => dicts.clone(),
+            "locales" => locales.clone()
+        })
+        .unwrap();
+        let mut cbor = Vec::new();
+        ciborium::into_writer(&payload, &mut cbor).unwrap();
+        let compressed = compress_to_vec(cbor.as_slice(), CompressionLevel::Fastest);
+        sign_adspack_container(&sk, &[], 0, None, None, &compressed, cbor.len() as u64)
+    };
+
+    let ok_bytes = build_with_meta("ads.pii.ru", 1);
+    let pack = Pack::from_bytes(&ok_bytes, &trust, &PackLoadLimits::default()).unwrap();
+    assert_eq!(pack.pack_id(), "ads.pii.ru");
+    assert_eq!(pack.min_engine_abi(), 1);
+
+    let zero_abi_bytes = build_with_meta("ads.pii.ru", 0);
+    assert!(matches!(
+        Pack::from_bytes(&zero_abi_bytes, &trust, &PackLoadLimits::default()).unwrap_err(),
+        PackError::CorruptCbor(_)
+    ));
+
+    let future_abi_bytes = build_with_meta("ads.pii.ru", 2);
+    assert!(matches!(
+        Pack::from_bytes(&future_abi_bytes, &trust, &PackLoadLimits::default()).unwrap_err(),
+        PackError::UnsupportedEngineAbi {
+            required: 2,
+            supported: 1
+        }
+    ));
+
+    // F1: ABI v2 pack containing unknown payload fields and unknown recognizer/validator variants
+    // must still return UnsupportedEngineAbi instead of CorruptCbor.
+    let mut future_det = pack_cbor_detector("future.det", "2.0.0", r"\d{6}", &[], None, 1, &[]);
+    future_det.as_map_mut().unwrap().push((
+        ciborium::Value::Text("recognizer".to_owned()),
+        cbor!({ "kind" => "future_ml_ner", "model" => "v2" }).unwrap(),
+    ));
+    let future_v2_payload = cbor!({
+        "pack_id" => "ads.future",
+        "pack_version" => "2.0.0",
+        "min_engine_abi" => 2,
+        "future_v2_header" => { "flag" => true },
+        "detectors" => [future_det],
+        "dictionaries" => dicts,
+        "locales" => locales
+    })
+    .unwrap();
+    let mut future_cbor = Vec::new();
+    ciborium::into_writer(&future_v2_payload, &mut future_cbor).unwrap();
+    let future_compressed = compress_to_vec(future_cbor.as_slice(), CompressionLevel::Fastest);
+    let future_signed = sign_adspack_container(
+        &sk,
+        &[],
+        0,
+        None,
+        None,
+        &future_compressed,
+        future_cbor.len() as u64,
+    );
+    assert!(matches!(
+        Pack::from_bytes(&future_signed, &trust, &PackLoadLimits::default()).unwrap_err(),
+        PackError::UnsupportedEngineAbi {
+            required: 2,
+            supported: 1
+        }
+    ));
+}
+
+#[test]
+fn recognizer_spec_lookback_lookahead_and_requires_external_context() {
+    let kv = RecognizerSpec::KeyValueAssign {
+        keys: vec!["password".to_owned(), "api_key".to_owned()],
+        operators: vec![":".to_owned(), "=>".to_owned()],
+        allow_quoted: true,
+        max_gap_bytes: 16,
+        also_cell_only: false,
+    };
+    assert_eq!(kv.max_left_lookback_bytes(), 49);
+    assert_eq!(kv.max_right_lookahead_bytes(), 5);
+    assert!(kv.requires_external_context());
+
+    let pair = RecognizerSpec::DelimitedPair {
+        left_pattern: r"[a-z]{3,10}".to_owned(),
+        left_boundary: BoundarySpec::WordAscii,
+        delimiters: vec![":".to_owned(), "::".to_owned()],
+        max_gap_bytes: 4,
+    };
+    assert_eq!(pair.max_left_lookback_bytes(), 24);
+    assert_eq!(pair.max_right_lookahead_bytes(), 4);
+    assert!(pair.requires_external_context());
+
+    let win = RecognizerSpec::AnchoredWindow {
+        anchor_groups: vec![AnchorGroup {
+            literals: vec!["ул.".to_owned()],
+            case_insensitive: true,
+        }],
+        min_distinct_groups: 1,
+        max_left_bytes: 120,
+        max_right_bytes: 80,
+    };
+    assert_eq!(win.max_left_lookback_bytes(), 120);
+    assert_eq!(win.max_right_lookahead_bytes(), 80);
+    assert!(win.requires_external_context());
+
+    let cell = RecognizerSpec::CellValueOnly;
+    assert_eq!(cell.max_left_lookback_bytes(), 0);
+    assert_eq!(cell.max_right_lookahead_bytes(), 0);
+    assert!(cell.requires_external_context());
+
+    for non_ctx in [
+        RecognizerSpec::Regex,
+        RecognizerSpec::PrefixAnchored {
+            prefixes: vec!["AKIA".to_owned()],
+            case_insensitive: false,
+        },
+        RecognizerSpec::LiteralSet {
+            dict_ref: "ranks".to_owned(),
+            case_insensitive: true,
+            word_stem_ru: true,
+        },
+        RecognizerSpec::TokenSequence {
+            alphabet: TokenAlphabet::CyrillicTitle,
+            word_counts: vec![2, 3],
+            min_word_len: 2,
+            max_word_len: 32,
+            token_rules: vec![
+                TokenRule::Dict {
+                    dict_ref: "surnames".to_owned(),
+                },
+                TokenRule::SuffixAny {
+                    suffixes: vec!["ович".to_owned()],
+                },
+                TokenRule::AnyWord,
+            ],
+            stop_dict_ref: Some("stop".to_owned()),
+            allow_all_caps: true,
+            allow_initials: true,
+        },
+    ] {
+        assert_eq!(non_ctx.max_left_lookback_bytes(), 0);
+        assert_eq!(non_ctx.max_right_lookahead_bytes(), 0);
+        assert!(!non_ctx.requires_external_context());
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+#[test]
+fn recognizer_spec_cbor_roundtrip_all_variants() {
+    let sk = signing_key_from_byte(52);
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(sk.verifying_key().as_bytes()).unwrap();
+
+    let all_recognizers = [
+        ("d.0.regex", RecognizerSpec::Regex),
+        (
+            "d.1.prefix",
+            RecognizerSpec::PrefixAnchored {
+                prefixes: vec!["AKIA".to_owned()],
+                case_insensitive: false,
+            },
+        ),
+        (
+            "d.2.lit",
+            RecognizerSpec::LiteralSet {
+                dict_ref: "ranks".to_owned(),
+                case_insensitive: true,
+                word_stem_ru: true,
+            },
+        ),
+        (
+            "d.3.tok",
+            RecognizerSpec::TokenSequence {
+                alphabet: TokenAlphabet::AsciiLower,
+                word_counts: vec![12],
+                min_word_len: 3,
+                max_word_len: 8,
+                token_rules: vec![TokenRule::Dict {
+                    dict_ref: "bip39_en".to_owned(),
+                }],
+                stop_dict_ref: None,
+                allow_all_caps: false,
+                allow_initials: false,
+            },
+        ),
+        (
+            "d.4.kv",
+            RecognizerSpec::KeyValueAssign {
+                keys: vec!["password".to_owned()],
+                operators: vec![":".to_owned()],
+                allow_quoted: true,
+                max_gap_bytes: 16,
+                also_cell_only: false,
+            },
+        ),
+        (
+            "d.5.pair",
+            RecognizerSpec::DelimitedPair {
+                left_pattern: r"[a-z]{3,10}".to_owned(),
+                left_boundary: BoundarySpec::WordAscii,
+                delimiters: vec![":".to_owned()],
+                max_gap_bytes: 4,
+            },
+        ),
+        ("d.6.cell", RecognizerSpec::CellValueOnly),
+        (
+            "d.7.win",
+            RecognizerSpec::AnchoredWindow {
+                anchor_groups: vec![AnchorGroup {
+                    literals: vec!["ул.".to_owned()],
+                    case_insensitive: true,
+                }],
+                min_distinct_groups: 1,
+                max_left_bytes: 120,
+                max_right_bytes: 80,
+            },
+        ),
+    ];
+
+    let detectors: Vec<ciborium::Value> = all_recognizers
+        .iter()
+        .map(|(key, rec)| {
+            let mut v = pack_cbor_detector(key, "1.0.0", r"\w{4,16}", &[], None, 1, &[]);
+            let map = v.as_map_mut().unwrap();
+            map.push((
+                ciborium::Value::Text("jurisdiction".to_owned()),
+                ciborium::Value::Text("ru".to_owned()),
+            ));
+            map.push((
+                ciborium::Value::Text("tags".to_owned()),
+                ciborium::Value::Array(vec![ciborium::Value::Text("m1".to_owned())]),
+            ));
+            map.push((
+                ciborium::Value::Text("recognizer".to_owned()),
+                ciborium::Value::serialized(rec).unwrap(),
+            ));
+            v
+        })
+        .collect();
+
+    let bytes = build_signed_pack_bytes(
+        &sk,
+        "1.0.0",
+        &detectors,
+        &InMemoryDictionaryProvider::default(),
+        &BTreeMap::new(),
+    );
+    let pack = Pack::from_bytes(&bytes, &trust, &PackLoadLimits::default()).unwrap();
+    for (key, expected_rec) in &all_recognizers {
+        let det = pack.detector(pack.find_detector(key).unwrap()).unwrap();
+        assert_eq!(det.jurisdiction, "ru");
+        assert_eq!(det.tags, vec!["m1"]);
+        assert_eq!(&det.recognizer, expected_rec);
+    }
+}
+
+#[test]
+fn runtime_loader_rejects_excessive_any_of_depth_and_invalid_scoring() {
+    let sk = signing_key_from_byte(53);
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(sk.verifying_key().as_bytes()).unwrap();
+
+    let d4 = ValidatorSpec::AnyOf {
+        validators: vec![ValidatorSpec::AnyOf {
+            validators: vec![ValidatorSpec::AnyOf {
+                validators: vec![ValidatorSpec::AnyOf {
+                    validators: vec![ValidatorSpec::NotDegenerate],
+                }],
+            }],
+        }],
+    };
+    let d5 = ValidatorSpec::AnyOf {
+        validators: vec![d4.clone()],
+    };
+    let ok_det = pack_cbor_detector("ok.d4", "1.0.0", r"\d{6}", &[], None, 1, &[d4]);
+    let ok_bytes = build_signed_pack_bytes(
+        &sk,
+        "1.0.0",
+        &[ok_det],
+        &InMemoryDictionaryProvider::default(),
+        &BTreeMap::new(),
+    );
+    assert!(Pack::from_bytes(&ok_bytes, &trust, &PackLoadLimits::default()).is_ok());
+
+    let bad_det = pack_cbor_detector("bad.d5", "1.0.0", r"\d{6}", &[], None, 1, &[d5]);
+    let bad_bytes = build_signed_pack_bytes(
+        &sk,
+        "1.0.0",
+        &[bad_det],
+        &InMemoryDictionaryProvider::default(),
+        &BTreeMap::new(),
+    );
+    assert!(matches!(
+        Pack::from_bytes(&bad_bytes, &trust, &PackLoadLimits::default()).unwrap_err(),
+        PackError::CorruptCbor(_)
+    ));
+
+    let mut bad_scoring_det = pack_cbor_detector("bad.score", "1.0.0", r"\d{6}", &[], None, 1, &[]);
+    let bad_scoring = ScoringConfig {
+        prior: -2.0,
+        report_threshold: 0.7,
+        pattern_llr: 1.5,
+        field_weights: BTreeMap::new(),
+        context_weights: BTreeMap::new(),
+        left_ctx: 16,
+        right_ctx: 16,
+        full_cell_llr: 0.0,
+        field_token_weights: BTreeMap::new(),
+        peer_detector_weights: BTreeMap::new(),
+        high_recall_threshold: Some(1.2),
+    };
+    let map = bad_scoring_det.as_map_mut().unwrap();
+    let idx = map
+        .iter()
+        .position(|(k, _)| k.as_text() == Some("scoring"))
+        .unwrap();
+    map[idx].1 = ciborium::Value::serialized(&bad_scoring).unwrap();
+    let bytes = build_signed_pack_bytes(
+        &sk,
+        "1.0.0",
+        &[bad_scoring_det],
+        &InMemoryDictionaryProvider::default(),
+        &BTreeMap::new(),
+    );
+    assert!(matches!(
+        Pack::from_bytes(&bytes, &trust, &PackLoadLimits::default()).unwrap_err(),
+        PackError::CorruptCbor(_)
+    ));
+}
+
+#[test]
+fn runtime_loader_rejects_invalid_recognizers() {
+    let sk = signing_key_from_byte(54);
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(sk.verifying_key().as_bytes()).unwrap();
+
+    let invalid_recognizers = [
+        RecognizerSpec::PrefixAnchored {
+            prefixes: vec![],
+            case_insensitive: false,
+        },
+        RecognizerSpec::KeyValueAssign {
+            keys: vec!["k".to_owned()],
+            operators: vec!["=".to_owned()],
+            allow_quoted: true,
+            max_gap_bytes: 129,
+            also_cell_only: false,
+        },
+        RecognizerSpec::DelimitedPair {
+            left_pattern: r"\w{1,300}".to_owned(),
+            left_boundary: BoundarySpec::None,
+            delimiters: vec![":".to_owned()],
+            max_gap_bytes: 0,
+        },
+        RecognizerSpec::AnchoredWindow {
+            anchor_groups: vec![AnchorGroup {
+                literals: vec!["a".to_owned()],
+                case_insensitive: false,
+            }],
+            min_distinct_groups: 2,
+            max_left_bytes: 10,
+            max_right_bytes: 10,
+        },
+        RecognizerSpec::TokenSequence {
+            alphabet: TokenAlphabet::AsciiLower,
+            word_counts: vec![25],
+            min_word_len: 1,
+            max_word_len: 5,
+            token_rules: vec![TokenRule::AnyWord],
+            stop_dict_ref: None,
+            allow_all_caps: false,
+            allow_initials: false,
+        },
+    ];
+    for bad_rec in invalid_recognizers {
+        let mut v = pack_cbor_detector("bad.rec", "1.0.0", r"\d{6}", &[], None, 1, &[]);
+        v.as_map_mut().unwrap().push((
+            ciborium::Value::Text("recognizer".to_owned()),
+            ciborium::Value::serialized(&bad_rec).unwrap(),
+        ));
+        let bytes = build_signed_pack_bytes(
+            &sk,
+            "1.0.0",
+            &[v],
+            &InMemoryDictionaryProvider::default(),
+            &BTreeMap::new(),
+        );
+        assert!(
+            matches!(
+                Pack::from_bytes(&bytes, &trust, &PackLoadLimits::default()).unwrap_err(),
+                PackError::CorruptCbor(_)
+            ),
+            "expected CorruptCbor for invalid recognizer {bad_rec:?}"
+        );
+    }
 }

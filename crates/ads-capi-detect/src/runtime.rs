@@ -266,6 +266,7 @@ pub fn map_pack_error(err: &PackError) -> FfiError {
         | PackError::DuplicateDetectorKey(_)
         | PackError::TooManyDetectors { .. } => ADS_ERR_PACK_FORMAT,
         PackError::PackTooLarge { .. } => ADS_ERR_PACK_TOO_LARGE,
+        PackError::UnsupportedEngineAbi { .. } => ADS_ERR_ABI_VERSION,
         PackError::InvalidSignature => ADS_ERR_INVALID_SIGNATURE,
         PackError::UnknownSigningKey(_) => ADS_ERR_UNKNOWN_SIGNING_KEY,
         PackError::Io(_) => ADS_ERR_IO,

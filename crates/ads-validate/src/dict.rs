@@ -306,7 +306,10 @@ impl<'a> Iterator for BinTableIter<'a> {
         if self.front >= self.back {
             return None;
         }
-        let item = self.table.get(self.front)?;
+        let Some(item) = self.table.get(self.front) else {
+            self.front = self.back;
+            return None;
+        };
         self.front += 1;
         Some(item)
     }
@@ -314,6 +317,21 @@ impl<'a> Iterator for BinTableIter<'a> {
     fn size_hint(&self) -> (usize, Option<usize>) {
         let remaining = self.back.saturating_sub(self.front);
         (remaining, Some(remaining))
+    }
+}
+
+impl DoubleEndedIterator for BinTableIter<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if self.front >= self.back {
+            return None;
+        }
+        let next_back = self.back - 1;
+        let Some(item) = self.table.get(next_back) else {
+            self.front = self.back;
+            return None;
+        };
+        self.back = next_back;
+        Some(item)
     }
 }
 
@@ -472,6 +490,15 @@ impl FstSet {
     pub fn contains(&self, key: &[u8]) -> bool {
         self.as_ref().contains(key)
     }
+
+    /// Returns `true` if the byte stream `bytes` is accepted by the automaton (zero heap allocations).
+    #[must_use]
+    pub fn contains_iter<I>(&self, bytes: I) -> bool
+    where
+        I: IntoIterator<Item = u8>,
+    {
+        self.as_ref().contains_iter(bytes)
+    }
 }
 
 impl DictionaryLookup for FstSet {
@@ -496,11 +523,20 @@ impl FstSetRef<'_> {
     /// Returns `true` if `key` is accepted by the automaton (zero heap allocations).
     #[must_use]
     pub fn contains(&self, key: &[u8]) -> bool {
+        self.contains_iter(key.iter().copied())
+    }
+
+    /// Returns `true` if the byte stream `bytes` is accepted by the automaton (zero heap allocations).
+    #[must_use]
+    pub fn contains_iter<I>(&self, bytes: I) -> bool
+    where
+        I: IntoIterator<Item = u8>,
+    {
         if self.states.is_empty() {
             return false;
         }
         let mut state_idx = 0usize;
-        for &b in key {
+        for b in bytes {
             let Some(&state) = self.states.get(state_idx) else {
                 return false;
             };

@@ -1,17 +1,15 @@
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 
-use ads_pack::compiler::validate_pack_dir;
-use ads_pack::{Pack, PackLoadLimits, TrustStore, parse_pubkey_hex};
+use ads_pack::compiler::{
+    BuildOptions, CompileError, CompileWarning, SigningSource, TestMedium, TestPeerField,
+    TestProfile, build_pack_to_file, load_pack_source, read_signing_key_file, validate_pack_dir,
+};
+use ads_pack::{Pack, PackLoadLimits, RecognizerSpec, TrustStore, parse_pubkey_hex};
 use ads_types::{DetectorId, Normalizer, Severity};
 use ads_validate::DictionaryProvider;
 use ed25519_dalek::SigningKey;
 use semver::Version;
-
-fn bin_path() -> &'static str {
-    env!("CARGO_BIN_EXE_ads-pack-dev")
-}
 
 fn write_file(path: &Path, content: &str) {
     if let Some(parent) = path.parent() {
@@ -175,38 +173,21 @@ fn validate_and_build_ephemeral_dev_key_and_reload_with_pure_rust_loader() {
         if detector_key == "ru.passport.pcre2"
     )));
 
-    let validate_out = Command::new(bin_path())
-        .args(["validate", "--dir"])
-        .arg(&pack_dir)
-        .output()
-        .unwrap();
-    assert!(
-        validate_out.status.success(),
-        "validate failed: stderr={}",
-        String::from_utf8_lossy(&validate_out.stderr)
-    );
-
     let out_pack = dir.path().join("out.adspack");
     let pubkey_out = dir.path().join("out.pub");
-    let build_out = Command::new(bin_path())
-        .args(["build", "--dir"])
-        .arg(&pack_dir)
-        .arg("--out")
-        .arg(&out_pack)
-        .args([
-            "--pack-version",
-            "2.5.0",
-            "--ephemeral-dev-key",
-            "--pubkey-out",
-        ])
-        .arg(&pubkey_out)
-        .output()
-        .unwrap();
-    assert!(
-        build_out.status.success(),
-        "build failed: stderr={}",
-        String::from_utf8_lossy(&build_out.stderr)
-    );
+    let ver_override = Version::new(2, 5, 0);
+    let build_res = build_pack_to_file(
+        &pack_dir,
+        &out_pack,
+        &BuildOptions {
+            pack_version_override: Some(&ver_override),
+            signing_source: SigningSource::Ephemeral,
+            pubkey_out: Some(&pubkey_out),
+        },
+    )
+    .unwrap();
+    assert_eq!(build_res.pack_version, ver_override);
+    assert_eq!(build_res.detectors_count, 3);
 
     let pub_hex = fs::read_to_string(&pubkey_out).unwrap();
     assert_eq!(pub_hex.len(), 64);
@@ -264,22 +245,17 @@ fn build_with_signing_key_file_with_crlf_and_verify() {
 
     let out_pack = dir.path().join("signed.adspack");
     let pubkey_out = dir.path().join("signed.pub");
-    let build_out = Command::new(bin_path())
-        .args(["build", "--dir"])
-        .arg(&pack_dir)
-        .arg("--out")
-        .arg(&out_pack)
-        .arg("--signing-key")
-        .arg(&key_file)
-        .arg("--pubkey-out")
-        .arg(&pubkey_out)
-        .output()
-        .unwrap();
-    assert!(
-        build_out.status.success(),
-        "build failed: stderr={}",
-        String::from_utf8_lossy(&build_out.stderr)
-    );
+    let sk = read_signing_key_file(&key_file).unwrap();
+    build_pack_to_file(
+        &pack_dir,
+        &out_pack,
+        &BuildOptions {
+            pack_version_override: None,
+            signing_source: SigningSource::Key(Box::new(sk)),
+            pubkey_out: Some(&pubkey_out),
+        },
+    )
+    .unwrap();
 
     let written_pub = parse_pubkey_hex(&fs::read_to_string(&pubkey_out).unwrap()).unwrap();
     assert_eq!(&written_pub, expected_vk.as_bytes());
@@ -364,13 +340,6 @@ fn rejects_failing_tp_passing_fp_duplicate_key_and_schema_violation() {
             err,
             ads_pack::compiler::CompileError::InvalidSchema { .. }
         ));
-
-        let cli_fail = Command::new(bin_path())
-            .args(["validate", "--dir"])
-            .arg(&pack_dir)
-            .output()
-            .unwrap();
-        assert!(!cli_fail.status.success());
     }
 
     // 5. Missing referenced dictionary
@@ -637,5 +606,851 @@ fn not_degenerate_plus_custom_validator_allows_fp_passing_builtin_for_linear_and
             kind: "tp",
             ..
         } if detector_key == "custom.pcre2.combo"
+    ));
+}
+
+#[test]
+fn validates_existing_m0_capi_fixture_sources() {
+    let fixture_src = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../ads-capi-detect/tests/fixtures/src");
+    let validated = validate_pack_dir(&fixture_src).unwrap();
+    assert_eq!(validated.detectors_count, 5);
+    assert_eq!(validated.pack_id, "");
+    assert_eq!(validated.min_engine_abi, 1);
+}
+
+#[allow(clippy::too_many_lines)]
+fn write_m1_test_pack(pack_dir: &Path) {
+
+    write_file(
+        &pack_dir.join("pack.toml"),
+        "pack_id = \"ads.m1.test\"\npack_version = \"1.0.0\"\nmin_engine_abi = 1\n",
+    );
+    write_file(&pack_dir.join("dictionaries/bins.txt"), "427638\n");
+    write_file(&pack_dir.join("dictionaries/words.txt"), "Alpha\nИван\n");
+    write_file(&pack_dir.join("dictionaries/words_raw.txt"), "Alpha\nИван\n");
+    write_file(&pack_dir.join("dictionaries/stop.txt"), "STOP\n");
+    write_file(&pack_dir.join("dictionaries/ru_ranks.txt"), "Секретный\nГенерал\n");
+
+    let mut bip39_words = Vec::with_capacity(2048);
+    for i in 0..2048usize {
+        let w = match i {
+            0 => "abandon".to_owned(),
+            1 | 2 => format!("abao{i:04}"),
+            3 => "about".to_owned(),
+            _ => format!("w{i:04}"),
+        };
+        bip39_words.push(w);
+    }
+    write_file(
+        &pack_dir.join("dictionaries/bip39_en.txt"),
+        &bip39_words.join("\n"),
+    );
+
+    write_file(
+        &pack_dir.join("detectors/d01_snils_and_validators.yaml"),
+        r#"key: "ru.snils.test"
+version: "1.0.0"
+severity: "high"
+category: "pii"
+jurisdiction: "ru"
+tags: ["snils", "checksum"]
+pattern: '\d{11}'
+boundary: "Digit"
+normalizer: "DigitsOnly"
+normalizer_version: 1
+validators:
+  - "NotDegenerate"
+  - WeightedMod:
+      weights: [9, 8, 7, 6, 5, 4, 3, 2, 1]
+      modulus: 101
+      secondary_mod: 100
+      check_digit_index: 9
+      check_len: 2
+  - SequenceQuality:
+      min_unique_chars: 3
+      max_zero_ratio_bp: 8000
+      reject_palindrome: true
+  - AnyOf:
+      validators:
+        - NumericRange:
+            selector: { mode: "slice", start: 0, end: 3 }
+            min: 100
+            max: 999
+        - CalendarDateRange:
+            selector: { mode: "full" }
+            format: "dmy"
+            min_year: 1900
+            max_year: 2099
+scoring:
+  prior: -3.0
+  report_threshold: 0.7
+  pattern_llr: 0.5
+  field_weights:
+    snils: 4.5
+  field_token_weights:
+    snils: 4.0
+    price: -6.0
+  peer_detector_weights:
+    ru.inn.12: 2.5
+  context_weights:
+    снилс: 3.0
+  full_cell_llr: 3.5
+  high_recall_threshold: 0.35
+  left_ctx: 48
+  right_ctx: 48
+mask_default:
+  strategy: "KeepLast"
+  keep_first: 0
+  keep_last: 4
+  mask_char: "*"
+tests:
+  tp:
+    - text: "99600020100"
+      context: "СНИЛС:"
+      medium: "cell"
+      profile: "high_recall"
+      peers:
+        - name: "inn"
+          value: "500100732259"
+  fp:
+    - text: "99600020101"
+    - text: "99600020100"
+      field: "order_timestamp"
+      medium: "cell"
+"#,
+    );
+
+    write_file(
+        &pack_dir.join("detectors/d02_crypto_and_anyof.yaml"),
+        r#"key: "crypto.mixed.test"
+version: "1.0.0"
+severity: "high"
+category: "crypto"
+pattern: '[A-Za-z0-9: ]{10,120}'
+boundary: "None"
+normalizer: "Raw"
+normalizer_version: 1
+validators:
+  - AnyOf:
+      validators:
+        - Base58Check:
+            alphabet: "ripple"
+        - "Base58Check"
+        - Base58Check: {}
+        - CashAddrChecksum:
+            default_prefix: "bitcoincash"
+        - Crc16Checksum:
+            variant: "xmodem_base64_ton"
+        - Bip39Checksum:
+            dict_ref: "bip39_en"
+        - LuhnMod10:
+            prefix: "80840"
+        - Iso7064Mod97:
+            rotate_prefix: 0
+            expected_rem: 1
+        - FstSetMember:
+            dict_ref: "words_raw"
+            negate: false
+        - TokenSetCheck:
+            dict_ref: "words"
+            match_mode: "all"
+            token_indices: [0]
+            case_fold: true
+        - TokenStats:
+            min_tokens: 1
+            max_tokens: 24
+            min_unique_tokens: 1
+        - SecretQuality:
+            min_char_classes: 1
+            min_entropy_bp: 0
+            reject_placeholders: false
+        - BinTableLookup:
+            dict_ref: "bins"
+            prefix_lens: [6]
+scoring:
+  prior: -1.0
+  report_threshold: 0.5
+  pattern_llr: 2.0
+  field_weights: {}
+  context_weights: {}
+  left_ctx: 16
+  right_ctx: 16
+mask_default:
+  strategy: "Redact"
+  keep_first: 0
+  keep_last: 0
+  mask_char: "*"
+tests:
+  tp:
+    - text: "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
+  fp:
+    - text: "not_valid_anything_here"
+"#,
+    );
+
+    // Recognizers: literal_set with word_stem_ru, token_sequence (reusing bip39_en in FstSet!), kv, delimited_pair, cell_value_only, anchored_window, prefix_anchored
+    write_file(
+        &pack_dir.join("detectors/d03_lit_stem.yaml"),
+        r#"key: "ru.rank.test"
+version: "1.0.0"
+severity: "medium"
+category: "pii"
+jurisdiction: "ru"
+pattern: '[А-Яа-яЁё]{4,32}'
+boundary: "WordUnicode"
+normalizer: "Raw"
+normalizer_version: 1
+recognizer:
+  kind: "literal_set"
+  dict_ref: "ru_ranks"
+  case_insensitive: true
+  word_stem_ru: true
+scoring:
+  prior: 0.0
+  report_threshold: 0.5
+  pattern_llr: 1.0
+  field_weights: {}
+  context_weights: {}
+  left_ctx: 0
+  right_ctx: 0
+mask_default:
+  strategy: "Redact"
+  keep_first: 0
+  keep_last: 0
+  mask_char: "*"
+tests:
+  tp:
+    - text: "секретного"
+  fp:
+    - text: "случайное"
+"#,
+    );
+
+    write_file(
+        &pack_dir.join("detectors/d04_bip39_tokseq.yaml"),
+        r#"key: "crypto.bip39.test"
+version: "1.0.0"
+severity: "critical"
+category: "crypto"
+pattern: '[a-z ]{20,200}'
+boundary: "WordAscii"
+normalizer: "Raw"
+normalizer_version: 1
+recognizer:
+  kind: "token_sequence"
+  alphabet: "ascii_lower"
+  word_counts: [12]
+  min_word_len: 3
+  max_word_len: 8
+  token_rules:
+    - op: "dict"
+      dict_ref: "bip39_en"
+  stop_dict_ref: "stop"
+  allow_all_caps: false
+  allow_initials: false
+validators:
+  - Bip39Checksum:
+      dict_ref: "bip39_en"
+scoring:
+  prior: 0.0
+  report_threshold: 0.5
+  pattern_llr: 2.0
+  field_weights: {}
+  context_weights: {}
+  left_ctx: 0
+  right_ctx: 0
+mask_default:
+  strategy: "Redact"
+  keep_first: 0
+  keep_last: 0
+  mask_char: "*"
+tests:
+  tp:
+    - text: "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+  fp:
+    - text: "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon"
+"#,
+    );
+
+    write_file(
+        &pack_dir.join("detectors/d05_kv_pair_cell_win_pfx.yaml"),
+        r#"key: "auth.kv.test"
+version: "1.0.0"
+severity: "high"
+category: "secret"
+pattern: '[^\s"'':;<>]{6,32}'
+boundary: "None"
+normalizer: "Raw"
+normalizer_version: 1
+recognizer:
+  kind: "key_value_assign"
+  keys: ["password"]
+  operators: [":", "="]
+  allow_quoted: true
+  max_gap_bytes: 16
+  also_cell_only: true
+validators:
+  - SecretQuality:
+      min_char_classes: 3
+      min_entropy_bp: 2000
+      reject_placeholders: true
+scoring:
+  prior: -2.0
+  report_threshold: 0.7
+  pattern_llr: 2.0
+  field_weights: {}
+  context_weights: {}
+  left_ctx: 16
+  right_ctx: 16
+mask_default:
+  strategy: "Redact"
+  keep_first: 0
+  keep_last: 0
+  mask_char: "*"
+tests:
+  tp:
+    - text: "\"password\": \"Tr0ub4dor&3!\""
+  fp:
+    - text: "password = Tr0ub4dor&3!"
+"#,
+    );
+
+    write_file(
+        &pack_dir.join("detectors/d06_pair.yaml"),
+        r#"key: "auth.pair.test"
+version: "1.0.0"
+severity: "high"
+category: "secret"
+pattern: '[A-Za-z0-9!@]{6,32}'
+boundary: "None"
+normalizer: "Raw"
+normalizer_version: 1
+recognizer:
+  kind: "delimited_pair"
+  left_pattern: '[a-z]{3,12}'
+  left_boundary: "WordAscii"
+  delimiters: [":"]
+  max_gap_bytes: 0
+scoring:
+  prior: 0.0
+  report_threshold: 0.5
+  pattern_llr: 1.0
+  field_weights: {}
+  context_weights: {}
+  left_ctx: 0
+  right_ctx: 0
+mask_default:
+  strategy: "Redact"
+  keep_first: 0
+  keep_last: 0
+  mask_char: "*"
+tests:
+  tp:
+    - text: "alice:Secret99"
+  fp:
+    - text: "Secret99"
+"#,
+    );
+
+    write_file(
+        &pack_dir.join("detectors/d07_cell.yaml"),
+        r#"key: "pii.cell.test"
+version: "1.0.0"
+severity: "medium"
+category: "pii"
+pattern: '\d{6}'
+boundary: "Digit"
+normalizer: "Raw"
+normalizer_version: 1
+recognizer:
+  kind: "cell_value_only"
+scoring:
+  prior: 0.0
+  report_threshold: 0.5
+  pattern_llr: 1.0
+  field_weights: {}
+  context_weights: {}
+  left_ctx: 0
+  right_ctx: 0
+mask_default:
+  strategy: "Redact"
+  keep_first: 0
+  keep_last: 0
+  mask_char: "*"
+tests:
+  tp:
+    - text: "123456"
+      medium: "cell"
+  fp:
+    - text: "123456"
+      medium: "text"
+"#,
+    );
+
+    write_file(
+        &pack_dir.join("detectors/d08_win_and_prefix.yaml"),
+        r#"key: "pii.win.test"
+version: "1.0.0"
+severity: "medium"
+category: "pii"
+pattern: '\d{6}'
+boundary: "Digit"
+normalizer: "Raw"
+normalizer_version: 1
+recognizer:
+  kind: "anchored_window"
+  anchor_groups:
+    - literals: ["ул.", "пр."]
+      case_insensitive: true
+  min_distinct_groups: 1
+  max_left_bytes: 64
+  max_right_bytes: 32
+scoring:
+  prior: 0.0
+  report_threshold: 0.5
+  pattern_llr: 1.0
+  field_weights: {}
+  context_weights: {}
+  left_ctx: 0
+  right_ctx: 0
+mask_default:
+  strategy: "Redact"
+  keep_first: 0
+  keep_last: 0
+  mask_char: "*"
+tests:
+  tp:
+    - text: "ул. Ленина 123456"
+  fp:
+    - text: "просто число 123456"
+"#,
+    );
+
+    write_file(
+        &pack_dir.join("detectors/d09_prefix.yaml"),
+        r#"key: "sec.pfx.test"
+version: "1.0.0"
+severity: "high"
+category: "secret"
+pattern: 'AKIA[A-Z0-9]{16}'
+boundary: "Alnum"
+normalizer: "Raw"
+normalizer_version: 1
+recognizer:
+  kind: "prefix_anchored"
+  prefixes: ["AKIA"]
+  case_insensitive: false
+scoring:
+  prior: 0.0
+  report_threshold: 0.5
+  pattern_llr: 2.0
+  field_weights: {}
+  context_weights: {}
+  left_ctx: 0
+  right_ctx: 0
+mask_default:
+  strategy: "Redact"
+  keep_first: 0
+  keep_last: 0
+  mask_char: "*"
+tests:
+  tp:
+    - text: "AKIAIOSFODNN7EXAMPLE"
+  fp:
+    - text: "AKIAIOSFODNN7EXAMPLE"
+      field: "not_secret"
+"#,
+    );
+}
+
+#[test]
+fn compiles_all_new_m1_validators_recognizers_scoring_and_load_pack_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let pack_dir = dir.path().join("m1_pack");
+    write_m1_test_pack(&pack_dir);
+
+    let source = load_pack_source(&pack_dir, None).unwrap();
+    assert_eq!(source.pack_id, "ads.m1.test");
+    assert_eq!(source.pack_version, Version::new(1, 0, 0));
+    assert_eq!(source.min_engine_abi, 1);
+    assert_eq!(source.detectors.len(), 9);
+
+    // Check word_stem_ru expanded BinTable (lowercased, stemmed, sorted, deduplicated)
+    let ranks = source.dictionaries.bin_table("ru_ranks").unwrap();
+    assert!(ranks.contains("секретный".as_bytes()));
+    assert!(ranks.contains("секретная".as_bytes()));
+    assert!(ranks.contains("секретного".as_bytes()));
+    assert!(ranks.contains("секретному".as_bytes()));
+    assert!(ranks.contains("секретным".as_bytes()));
+    assert!(ranks.contains("генерал".as_bytes()));
+    assert!(ranks.contains("генерала".as_bytes()));
+    assert!(ranks.contains("генералом".as_bytes()));
+
+    // Check FstSet normalization: stop_dict_ref lowercased, bip39_en in BOTH BinTable and FstSet, words folded
+    assert!(source.dictionaries.fst_set("stop").unwrap().contains(b"stop"));
+    assert!(source.dictionaries.fst_set("words").unwrap().contains("иван".as_bytes()));
+    assert!(source.dictionaries.fst_set("bip39_en").unwrap().contains(b"abandon"));
+    assert!(source.dictionaries.bin_table("bip39_en").unwrap().contains(b"abandon"));
+
+    // Check deferred L1 warnings for contextual/non-Regex fp vectors
+    let deferred_keys: Vec<&str> = source
+        .warnings
+        .iter()
+        .filter_map(|w| match w {
+            CompileWarning::TestVectorDeferredToL1 { detector_key, .. } => {
+                Some(detector_key.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(deferred_keys.contains(&"ru.snils.test")); // fp[1] has field/medium
+    assert!(deferred_keys.contains(&"auth.pair.test")); // non-Regex recognizer
+    assert!(deferred_keys.contains(&"pii.cell.test")); // non-Regex recognizer
+    assert!(deferred_keys.contains(&"pii.win.test")); // non-Regex recognizer
+    assert!(deferred_keys.contains(&"sec.pfx.test")); // non-Regex recognizer + field
+
+    // Check TestVector metadata parsed cleanly
+    let snils_src = source
+        .detectors
+        .iter()
+        .find(|d| d.detector.key == "ru.snils.test")
+        .unwrap();
+    assert_eq!(snils_src.detector.jurisdiction, "ru");
+    assert_eq!(snils_src.detector.tags, vec!["snils", "checksum"]);
+    assert_eq!(snils_src.tp[0].medium, Some(TestMedium::Cell));
+    assert_eq!(snils_src.tp[0].profile, Some(TestProfile::HighRecall));
+    assert_eq!(
+        snils_src.tp[0].peers,
+        vec![TestPeerField {
+            name: "inn".to_owned(),
+            value: "500100732259".to_owned(),
+        }]
+    );
+    assert_eq!(snils_src.tp[0].effective_text(), "СНИЛС: 99600020100");
+    assert_eq!(snils_src.detector.scoring.full_cell_llr, 3.5);
+    assert_eq!(snils_src.detector.scoring.high_recall_threshold, Some(0.35));
+
+    // Check conversion to runtime Pack & CBOR roundtrip
+    let runtime_pack = source.to_runtime_pack().unwrap();
+    assert_eq!(runtime_pack.pack_id(), "ads.m1.test");
+    assert_eq!(runtime_pack.detector_count(), 9);
+
+    let seed = [0x31u8; 32];
+    let sk = SigningKey::from_bytes(&seed);
+    let (bytes, build_res) = ads_pack::compiler::compile_pack_to_bytes(&pack_dir, None, &sk).unwrap();
+    assert_eq!(build_res.pack_id, "ads.m1.test");
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(sk.verifying_key().as_bytes()).unwrap();
+    let loaded = Pack::from_bytes(&bytes, &trust, &PackLoadLimits::default()).unwrap();
+    assert_eq!(loaded.pack_id(), "ads.m1.test");
+    assert!(matches!(
+        loaded.detector(loaded.find_detector("auth.pair.test").unwrap()).unwrap().recognizer,
+        RecognizerSpec::DelimitedPair { .. }
+    ));
+}
+
+#[allow(clippy::too_many_lines)]
+#[test]
+fn detects_conflicting_dictionary_modes_and_missing_nested_dicts() {
+    // 1. ConflictingDictionaryMode: LiteralSet case_insensitive true vs false
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let pack_dir = dir.path().join("conflict_lit");
+        create_sample_pack_dir(&pack_dir);
+        write_file(&pack_dir.join("dictionaries/shared.txt"), "Alpha\n");
+        write_file(
+            &pack_dir.join("detectors/lit_raw.yaml"),
+            r#"key: "lit.raw"
+version: "1.0.0"
+severity: "low"
+category: "pii"
+pattern: '[A-Za-z]{4,10}'
+boundary: "None"
+normalizer: "Raw"
+normalizer_version: 1
+recognizer:
+  kind: "literal_set"
+  dict_ref: "shared"
+  case_insensitive: false
+scoring: { prior: 0.0, report_threshold: 0.5, pattern_llr: 1.0, field_weights: {}, context_weights: {}, left_ctx: 0, right_ctx: 0 }
+mask_default: { strategy: "Redact", keep_first: 0, keep_last: 0, mask_char: "*" }
+tests: { tp: [{ text: "Alpha" }], fp: [{ text: "Beta" }] }
+"#,
+        );
+        write_file(
+            &pack_dir.join("detectors/lit_ci.yaml"),
+            r#"key: "lit.ci"
+version: "1.0.0"
+severity: "low"
+category: "pii"
+pattern: '[A-Za-z]{4,10}'
+boundary: "None"
+normalizer: "Raw"
+normalizer_version: 1
+recognizer:
+  kind: "literal_set"
+  dict_ref: "shared"
+  case_insensitive: true
+scoring: { prior: 0.0, report_threshold: 0.5, pattern_llr: 1.0, field_weights: {}, context_weights: {}, left_ctx: 0, right_ctx: 0 }
+mask_default: { strategy: "Redact", keep_first: 0, keep_last: 0, mask_char: "*" }
+tests: { tp: [{ text: "alpha" }], fp: [{ text: "beta" }] }
+"#,
+        );
+        let err = validate_pack_dir(&pack_dir).unwrap_err();
+        assert!(matches!(
+            err,
+            CompileError::ConflictingDictionaryMode { ref dict_ref, .. } if dict_ref == "shared"
+        ));
+    }
+
+    // 2. ConflictingDictionaryMode: TokenSetCheck case_fold=true vs FstSetMember raw
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let pack_dir = dir.path().join("conflict_fst");
+        create_sample_pack_dir(&pack_dir);
+        write_file(&pack_dir.join("dictionaries/shared_fst.txt"), "Alpha\n");
+        write_file(
+            &pack_dir.join("detectors/fst_raw.yaml"),
+            r#"key: "fst.raw"
+version: "1.0.0"
+severity: "low"
+category: "pii"
+pattern: '[A-Za-z]{4,10}'
+boundary: "None"
+normalizer: "Raw"
+normalizer_version: 1
+validators:
+  - FstSetMember: { dict_ref: "shared_fst" }
+scoring: { prior: 0.0, report_threshold: 0.5, pattern_llr: 1.0, field_weights: {}, context_weights: {}, left_ctx: 0, right_ctx: 0 }
+mask_default: { strategy: "Redact", keep_first: 0, keep_last: 0, mask_char: "*" }
+tests: { tp: [{ text: "Alpha" }], fp: [{ text: "Beta" }] }
+"#,
+        );
+        write_file(
+            &pack_dir.join("detectors/tok_fold.yaml"),
+            r#"key: "tok.fold"
+version: "1.0.0"
+severity: "low"
+category: "pii"
+pattern: '[A-Za-z]{4,10}'
+boundary: "None"
+normalizer: "Raw"
+normalizer_version: 1
+validators:
+  - TokenSetCheck: { dict_ref: "shared_fst", match_mode: "all", case_fold: true }
+scoring: { prior: 0.0, report_threshold: 0.5, pattern_llr: 1.0, field_weights: {}, context_weights: {}, left_ctx: 0, right_ctx: 0 }
+mask_default: { strategy: "Redact", keep_first: 0, keep_last: 0, mask_char: "*" }
+tests: { tp: [{ text: "Alpha" }], fp: [{ text: "Beta" }] }
+"#,
+        );
+        let err = validate_pack_dir(&pack_dir).unwrap_err();
+        assert!(matches!(
+            err,
+            CompileError::ConflictingDictionaryMode { ref dict_ref, .. } if dict_ref == "shared_fst"
+        ));
+    }
+
+    // 3. Missing dictionary inside AnyOf reports exact detector_key
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let pack_dir = dir.path().join("missing_nested");
+        create_sample_pack_dir(&pack_dir);
+        write_file(
+            &pack_dir.join("detectors/nested_dict.yaml"),
+            r#"key: "nested.dict"
+version: "1.0.0"
+severity: "low"
+category: "pii"
+pattern: '\d{6}'
+boundary: "None"
+normalizer: "Raw"
+normalizer_version: 1
+validators:
+  - AnyOf:
+      validators:
+        - BinTableLookup: { dict_ref: "nonexistent_nested" }
+scoring: { prior: 0.0, report_threshold: 0.5, pattern_llr: 1.0, field_weights: {}, context_weights: {}, left_ctx: 0, right_ctx: 0 }
+mask_default: { strategy: "Redact", keep_first: 0, keep_last: 0, mask_char: "*" }
+tests: { tp: [{ text: "123456" }], fp: [{ text: "000000" }] }
+"#,
+        );
+        let err = validate_pack_dir(&pack_dir).unwrap_err();
+        assert!(matches!(
+            err,
+            CompileError::MissingDictionary {
+                ref detector_key,
+                ref dict_ref,
+                ..
+            } if detector_key == "nested.dict" && dict_ref == "nonexistent_nested"
+        ));
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+#[test]
+fn handles_anyof_custom_validators_and_rejects_invalid_m1_metadata() {
+
+    // 4. F3: CustomValidator inside AnyOf emits CustomValidatorSkipped and skips PCRE2 when no builtin exists
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let pack_dir = dir.path().join("anyof_custom");
+        create_sample_pack_dir(&pack_dir);
+        write_file(
+            &pack_dir.join("detectors/pcre2_anyof_custom.yaml"),
+            r#"key: "pcre2.anyof.custom"
+version: "1.0.0"
+severity: "medium"
+category: "pii"
+pattern: '(?<=id=)\d{6}'
+capabilities_required: ["pcre2"]
+max_match_bytes: 16
+boundary: "Digit"
+normalizer: "DigitsOnly"
+normalizer_version: 1
+validators:
+  - AnyOf:
+      validators:
+        - CustomValidator: { plugin_id: "corp.nested" }
+scoring: { prior: 0.0, report_threshold: 0.5, pattern_llr: 1.0, field_weights: {}, context_weights: {}, left_ctx: 0, right_ctx: 0 }
+mask_default: { strategy: "Redact", keep_first: 0, keep_last: 0, mask_char: "*" }
+tests: { tp: [{ text: "123456" }], fp: [{ text: "654321" }] }
+"#,
+        );
+        let validated = validate_pack_dir(&pack_dir).unwrap();
+        assert!(validated.warnings.iter().any(|w| matches!(
+            w,
+            CompileWarning::CustomValidatorSkipped { detector_key, plugin_ids }
+            if detector_key == "pcre2.anyof.custom" && plugin_ids == &vec!["corp.nested".to_owned()]
+        )));
+        assert!(validated.warnings.iter().any(|w| matches!(
+            w,
+            CompileWarning::TestVectorValidatorSkipped { detector_key, kind: "tp/fp", .. }
+            if detector_key == "pcre2.anyof.custom"
+        )));
+    }
+
+    // 5. Compile-time rejections: min_engine_abi = 0, AnyOf depth 5, invalid RecognizerSpec, invalid ScoringConfig
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let pack_dir = dir.path().join("bad_abi");
+        create_sample_pack_dir(&pack_dir);
+        write_file(
+            &pack_dir.join("pack.toml"),
+            "pack_version = \"1.0.0\"\nmin_engine_abi = 0\n",
+        );
+        assert!(matches!(
+            validate_pack_dir(&pack_dir).unwrap_err(),
+            CompileError::InvalidManifest(_)
+        ));
+    }
+
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let pack_dir = dir.path().join("bad_anyof_depth");
+        create_sample_pack_dir(&pack_dir);
+        write_file(
+            &pack_dir.join("detectors/d5.yaml"),
+            r#"key: "bad.d5"
+version: "1.0.0"
+severity: "low"
+category: "pii"
+pattern: '\d{4}'
+boundary: "None"
+normalizer: "Raw"
+normalizer_version: 1
+validators:
+  - AnyOf:
+      validators:
+        - AnyOf:
+            validators:
+              - AnyOf:
+                  validators:
+                    - AnyOf:
+                        validators:
+                          - AnyOf:
+                              validators: ["NotDegenerate"]
+scoring: { prior: 0.0, report_threshold: 0.5, pattern_llr: 1.0, field_weights: {}, context_weights: {}, left_ctx: 0, right_ctx: 0 }
+mask_default: { strategy: "Redact", keep_first: 0, keep_last: 0, mask_char: "*" }
+tests: { tp: [{ text: "1234" }], fp: [{ text: "1111" }] }
+"#,
+        );
+        assert!(matches!(
+            validate_pack_dir(&pack_dir).unwrap_err(),
+            CompileError::InvalidSchema { .. }
+        ));
+    }
+
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let pack_dir = dir.path().join("bad_tok_bounds");
+        create_sample_pack_dir(&pack_dir);
+        write_file(
+            &pack_dir.join("detectors/bad_tok.yaml"),
+            r#"key: "bad.tok"
+version: "1.0.0"
+severity: "low"
+category: "pii"
+pattern: '[a-z]{4,10}'
+boundary: "None"
+normalizer: "Raw"
+normalizer_version: 1
+recognizer:
+  kind: "token_sequence"
+  alphabet: "ascii_lower"
+  word_counts: [2]
+  min_word_len: 8
+  max_word_len: 4
+  token_rules:
+    - op: "any_word"
+scoring: { prior: 0.0, report_threshold: 0.5, pattern_llr: 1.0, field_weights: {}, context_weights: {}, left_ctx: 0, right_ctx: 0 }
+mask_default: { strategy: "Redact", keep_first: 0, keep_last: 0, mask_char: "*" }
+tests: { tp: [{ text: "abcd" }], fp: [{ text: "efgh" }] }
+"#,
+        );
+        assert!(matches!(
+            validate_pack_dir(&pack_dir).unwrap_err(),
+            CompileError::InvalidSchema { .. }
+        ));
+    }
+
+    // F3: Unknown field in pack.toml must be rejected (not silently ignored)
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let pack_dir = dir.path().join("unknown_manifest_field");
+        create_sample_pack_dir(&pack_dir);
+        write_file(
+            &pack_dir.join("pack.toml"),
+            "pack_version = \"1.0.0\"\nmin_engine_version = 2\n",
+        );
+        assert!(matches!(
+            validate_pack_dir(&pack_dir).unwrap_err(),
+            CompileError::InvalidManifest(_)
+        ));
+    }
+}
+
+#[test]
+fn pack_source_to_runtime_pack_enforces_sort_dense_ids_and_unique_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let pack_dir = dir.path().join("src_invariants");
+    create_sample_pack_dir(&pack_dir);
+
+    let mut source = load_pack_source(&pack_dir, None).unwrap();
+    assert!(source.detectors.len() >= 2);
+    // Reverse detectors to break lexicographical order and DetectorId alignment.
+    source.detectors.reverse();
+    let pack = source.to_runtime_pack().unwrap();
+    for (expected_idx, det) in pack.detectors().iter().enumerate() {
+        assert_eq!(det.id.as_usize(), expected_idx);
+        assert_eq!(pack.find_detector(&det.key), Some(det.id));
+    }
+
+    // Duplicate detector key in mutated PackSource must be rejected.
+    let dup = source.detectors[0].clone();
+    source.detectors.push(dup);
+    assert!(matches!(
+        source.to_runtime_pack().unwrap_err(),
+        ads_pack::PackError::DuplicateDetectorKey(_)
     ));
 }

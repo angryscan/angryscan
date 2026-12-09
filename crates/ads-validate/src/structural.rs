@@ -998,39 +998,48 @@ pub fn validate_calendar_date_range(
     })
 }
 
-fn fold_token_into<'a>(tok: &[u8], buf: &'a mut [u8; 128]) -> Option<&'a [u8]> {
-    if tok.is_ascii() {
-        if tok.len() > buf.len() {
-            return None;
-        }
-        for (dst, &src) in buf[..tok.len()].iter_mut().zip(tok.iter()) {
-            *dst = src.to_ascii_lowercase();
-        }
-        return Some(&buf[..tok.len()]);
-    }
+struct LowercaseUtf8Bytes<'a> {
+    chars: core::str::Chars<'a>,
+    lower: Option<core::char::ToLowercase>,
+    buf: [u8; 4],
+    buf_pos: usize,
+    buf_len: usize,
+}
 
-    if let Ok(s) = core::str::from_utf8(tok) {
-        let mut written = 0usize;
-        let mut tmp = [0u8; 4];
-        for ch in s.chars() {
-            for lc in ch.to_lowercase() {
-                let bytes = lc.encode_utf8(&mut tmp).as_bytes();
-                if written + bytes.len() > buf.len() {
-                    return None;
-                }
-                buf[written..written + bytes.len()].copy_from_slice(bytes);
-                written += bytes.len();
+impl<'a> LowercaseUtf8Bytes<'a> {
+    fn new(s: &'a str) -> Self {
+        Self {
+            chars: s.chars(),
+            lower: None,
+            buf: [0u8; 4],
+            buf_pos: 0,
+            buf_len: 0,
+        }
+    }
+}
+
+impl Iterator for LowercaseUtf8Bytes<'_> {
+    type Item = u8;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if self.buf_pos < self.buf_len {
+                let b = self.buf[self.buf_pos];
+                self.buf_pos += 1;
+                return Some(b);
             }
+            if let Some(ref mut lower) = self.lower {
+                if let Some(lc) = lower.next() {
+                    let encoded = lc.encode_utf8(&mut self.buf);
+                    self.buf_len = encoded.len();
+                    self.buf_pos = 0;
+                    continue;
+                }
+                self.lower = None;
+            }
+            let ch = self.chars.next()?;
+            self.lower = Some(ch.to_lowercase());
         }
-        Some(&buf[..written])
-    } else {
-        if tok.len() > buf.len() {
-            return None;
-        }
-        for (dst, &src) in buf[..tok.len()].iter_mut().zip(tok.iter()) {
-            *dst = src.to_ascii_lowercase();
-        }
-        Some(&buf[..tok.len()])
     }
 }
 
@@ -1063,7 +1072,6 @@ pub fn validate_token_set(
     let mut selected_count = 0usize;
     let mut hits = 0usize;
     let mut misses = 0usize;
-    let mut fold_buf = [0u8; 128];
 
     for_each_ws_token(input, |idx, tok| {
         total_tokens += 1;
@@ -1077,7 +1085,13 @@ pub fn validate_token_set(
         }
         selected_count += 1;
         let matched = if case_fold {
-            fold_token_into(tok, &mut fold_buf).is_some_and(|folded| set.contains(folded))
+            if tok.is_ascii() {
+                set.contains_iter(tok.iter().map(u8::to_ascii_lowercase))
+            } else if let Ok(s) = core::str::from_utf8(tok) {
+                set.contains_iter(LowercaseUtf8Bytes::new(s))
+            } else {
+                set.contains_iter(tok.iter().map(u8::to_ascii_lowercase))
+            }
         } else {
             set.contains(tok)
         };

@@ -333,6 +333,11 @@ fn all_builtin_validators_perform_zero_heap_allocations() {
         ),
         Verdict::Pass
     );
+    let long_upper = [b'Z'; 200];
+    assert_eq!(
+        validate_token_set(&long_upper, fst, TokenMatchMode::None, &[], true),
+        Verdict::Pass
+    );
     assert_eq!(
         validate_token_stats("Иванов Иван".as_bytes(), 2, 4, 2),
         Verdict::Pass

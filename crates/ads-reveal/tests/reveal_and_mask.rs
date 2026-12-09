@@ -6,7 +6,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::Path;
 
 use ads_mask::MaskConfig;
-use ads_pack::{Detector, ScoringConfig};
+use ads_pack::{Detector, RecognizerSpec, ScoringConfig};
 use ads_pattern::{BoundaryRule, BoundarySpec, PatternSpec};
 use ads_reveal::{
     InMemoryDetectorCatalog, InMemoryKeystoreBackend, KeyLookup, KeyProviderConfig,
@@ -35,6 +35,10 @@ fn default_scoring() -> ScoringConfig {
         context_weights: BTreeMap::new(),
         left_ctx: 32,
         right_ctx: 32,
+        full_cell_llr: 0.0,
+        field_token_weights: BTreeMap::new(),
+        peer_detector_weights: BTreeMap::new(),
+        high_recall_threshold: None,
     }
 }
 
@@ -45,6 +49,8 @@ fn card_detector() -> Detector {
         version: Version::new(1, 0, 0),
         severity: Severity::High,
         category: String::from("pci"),
+        jurisdiction: String::from("global"),
+        tags: Vec::new(),
         pattern: PatternSpec::parse(r"\d{4}[- ]\d{4}[- ]\d{4}[- ]\d{4}", &[] as &[&str], None)
             .expect("valid card Pattern IR"),
         capabilities_required: Vec::new(),
@@ -52,6 +58,7 @@ fn card_detector() -> Detector {
         normalizer: Normalizer::DigitsOnly,
         normalizer_version: NORMALIZER_VERSION_V1,
         validators: vec![ValidatorSpec::NotDegenerate, ValidatorSpec::Luhn],
+        recognizer: RecognizerSpec::Regex,
         scoring: default_scoring(),
         mask_default: MaskConfig::preserve_format(4, 4, '*'),
     }
@@ -64,6 +71,8 @@ fn name_detector() -> Detector {
         version: Version::new(1, 0, 0),
         severity: Severity::Medium,
         category: String::from("pii"),
+        jurisdiction: String::from("ru"),
+        tags: Vec::new(),
         pattern: PatternSpec::parse(r"\p{Cyrillic}{4,16}", &[] as &[&str], None)
             .expect("valid Cyrillic Pattern IR"),
         capabilities_required: Vec::new(),
@@ -71,6 +80,7 @@ fn name_detector() -> Detector {
         normalizer: Normalizer::Raw,
         normalizer_version: NORMALIZER_VERSION_V1,
         validators: Vec::new(),
+        recognizer: RecognizerSpec::Regex,
         scoring: default_scoring(),
         mask_default: MaskConfig::keep_first(2, '*'),
     }
@@ -83,6 +93,8 @@ fn pcre2_detector() -> Detector {
         version: Version::new(1, 0, 0),
         severity: Severity::Critical,
         category: String::from("secret"),
+        jurisdiction: String::from("global"),
+        tags: Vec::new(),
         pattern: PatternSpec::parse(r"(?<=tok=)[A-Za-z0-9]{8}", &["pcre2"], Some(64))
             .expect("valid PCRE2 spec"),
         capabilities_required: vec![String::from("pcre2")],
@@ -90,6 +102,7 @@ fn pcre2_detector() -> Detector {
         normalizer: Normalizer::Raw,
         normalizer_version: NORMALIZER_VERSION_V1,
         validators: Vec::new(),
+        recognizer: RecognizerSpec::Regex,
         scoring: default_scoring(),
         mask_default: MaskConfig::redact('*'),
     }
@@ -102,6 +115,8 @@ fn plugin_detector() -> Detector {
         version: Version::new(1, 0, 0),
         severity: Severity::High,
         category: String::from("secret"),
+        jurisdiction: String::from("global"),
+        tags: Vec::new(),
         pattern: PatternSpec::parse(r"TOK-[A-Z0-9]{6}", &[] as &[&str], None)
             .expect("valid token Pattern IR"),
         capabilities_required: Vec::new(),
@@ -111,6 +126,7 @@ fn plugin_detector() -> Detector {
         validators: vec![ValidatorSpec::CustomValidator {
             plugin_id: String::from("external-verifier"),
         }],
+        recognizer: RecognizerSpec::Regex,
         scoring: default_scoring(),
         mask_default: MaskConfig::keep_first(4, '*'),
     }

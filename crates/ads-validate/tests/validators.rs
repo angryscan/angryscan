@@ -1538,3 +1538,70 @@ fn validator_spec_backwards_compat_and_new_variants_serde() {
     let multi_entry = r#"{"Base58Check": {"alphabet": "ripple"}, "Luhn": {}}"#;
     assert!(serde_json::from_str::<ValidatorSpec>(multi_entry).is_err());
 }
+
+#[test]
+fn token_set_check_long_folded_token_is_exact_and_never_fails_open() {
+    let long_ascii_lower = "a".repeat(200);
+    let long_ascii_upper = "A".repeat(200);
+    let long_cyr_lower = "и".repeat(80); // 160 UTF-8 bytes (> 128)
+    let long_cyr_upper = "И".repeat(80);
+
+    let set = FstSet::from_entries([long_ascii_lower.as_str(), long_cyr_lower.as_str()]);
+
+    assert_eq!(
+        validate_token_set(
+            long_ascii_upper.as_bytes(),
+            &set,
+            TokenMatchMode::None,
+            &[],
+            true
+        ),
+        Verdict::Fail
+    );
+    assert_eq!(
+        validate_token_set(
+            long_ascii_upper.as_bytes(),
+            &set,
+            TokenMatchMode::All,
+            &[],
+            true
+        ),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_token_set(
+            long_cyr_upper.as_bytes(),
+            &set,
+            TokenMatchMode::None,
+            &[],
+            true
+        ),
+        Verdict::Fail
+    );
+    assert_eq!(
+        validate_token_set(
+            long_cyr_upper.as_bytes(),
+            &set,
+            TokenMatchMode::All,
+            &[],
+            true
+        ),
+        Verdict::Pass
+    );
+}
+
+#[test]
+fn bin_table_iter_handles_corrupt_bounds_consistently_and_supports_double_ended() {
+    let table = BinTable::from_entries(["alpha", "beta", "gamma"]);
+    let rev: Vec<&[u8]> = table.iter().rev().collect();
+    assert_eq!(rev, vec![b"gamma".as_slice(), b"beta", b"alpha"]);
+
+    let malformed = ads_validate::BinTableRef::from_parts(b"abc", &[0, 3, 999]);
+    let mut iter = malformed.iter();
+    assert_eq!(iter.len(), 2);
+    assert_eq!(iter.next(), Some(b"abc".as_slice()));
+    assert_eq!(iter.len(), 1);
+    assert_eq!(iter.next(), None);
+    assert_eq!(iter.len(), 0);
+    assert_eq!(iter.size_hint(), (0, Some(0)));
+}

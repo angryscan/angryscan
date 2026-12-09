@@ -345,7 +345,7 @@ pub enum ValidatorSpec {
         match_mode: TokenMatchMode,
         /// Optional 0-based token indices to check; empty checks all tokens.
         token_indices: Vec<u8>,
-        /// Enables zero-alloc ASCII + Cyrillic lowercase folding in a 128-byte stack buffer.
+        /// Enables zero-alloc streaming Unicode lowercase folding when probing the `FstSet`.
         case_fold: bool,
     },
     /// Token count and uniqueness check over whitespace-delimited tokens.

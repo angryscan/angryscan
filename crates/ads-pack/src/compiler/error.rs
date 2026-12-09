@@ -58,6 +58,15 @@ pub enum CompileError {
         /// Expected file path.
         path: PathBuf,
     },
+    /// Same `dict_ref` is referenced with conflicting compile-time normalization modes.
+    ConflictingDictionaryMode {
+        /// Offending `dict_ref`.
+        dict_ref: String,
+        /// Normalization mode of the first reference.
+        first_mode: String,
+        /// Conflicting normalization mode of a subsequent reference.
+        second_mode: String,
+    },
     /// Fluent `.ftl` file failed language tag, duplicate, or syntax validation.
     InvalidLocale {
         /// Locale file path.
@@ -133,6 +142,16 @@ impl fmt::Display for CompileError {
                     path.display()
                 )
             }
+            Self::ConflictingDictionaryMode {
+                dict_ref,
+                first_mode,
+                second_mode,
+            } => {
+                write!(
+                    f,
+                    "dictionary '{dict_ref}' referenced with conflicting modes: {first_mode} vs {second_mode}"
+                )
+            }
             Self::InvalidLocale { file, details } => {
                 write!(f, "invalid locale file {}: {details}", file.display())
             }
@@ -205,6 +224,15 @@ pub enum CompileWarning {
         /// Reason for skipping.
         reason: String,
     },
+    /// A contextual, tabular, or non-regex `fp` test vector was deferred from L0 to the L1 `ads-detect` gate.
+    TestVectorDeferredToL1 {
+        /// Detector key.
+        detector_key: String,
+        /// Zero-based index inside `tests.fp`.
+        vector_index: usize,
+        /// Reason for deferring to L1.
+        reason: String,
+    },
 }
 
 impl fmt::Display for CompileWarning {
@@ -234,6 +262,16 @@ impl fmt::Display for CompileWarning {
                 write!(
                     f,
                     "[{detector_key}] skipped {kind}[{index}] validation: {reason}"
+                )
+            }
+            Self::TestVectorDeferredToL1 {
+                detector_key,
+                vector_index,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "[{detector_key}] deferred fp[{vector_index}] to L1 gate: {reason}"
                 )
             }
         }
