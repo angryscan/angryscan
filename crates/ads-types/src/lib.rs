@@ -2,3 +2,25 @@
 
 #![no_std]
 #![forbid(unsafe_code)]
+
+extern crate alloc;
+
+pub mod domain;
+pub mod locator;
+pub mod normalize;
+pub mod read_plan;
+
+pub use domain::{
+    DetectorId, FindingFlags, Hmac256, MAX_DETECTORS, MaskedPreview, ObjectFlags,
+    PluginFaultSummary, Severity,
+};
+pub use locator::{Locator, LocatorSegment, SourceFingerprint};
+pub use normalize::{
+    DEFAULT_MAX_LOCATORS_PER_OBJECT, DistinctValue, ExternalReportFinding, ExternalReportLocation,
+    ExternalReportSummary, FindingInput, IncludeRawValues, NORMALIZER_VERSION_V1, Normalizer,
+    ObjectValueSummary, Occurrence, ValueAggregator, compute_key_id, compute_value_hmac,
+};
+pub use read_plan::{
+    ByteWindow, CoreOverlapWindow, CoreRange, PlannedReads, ReadPlan, ReadPlanError,
+    compute_core_overlap_window, split_utf8_core_ranges, split_utf8_overlap_windows,
+};
