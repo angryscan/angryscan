@@ -1,0 +1,42 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/ads-types",
+    "crates/ads-pattern",
+    "crates/ads-validate",
+    "crates/ads-mask",
+    "crates/ads-pack",
+    "crates/ads-detect",
+    "crates/ads-mem",
+    "crates/ads-sink",
+    "crates/ads-plugin",
+    "crates/ads-reveal",
+    "crates/ads-capi-detect",
+    "crates/ads-capi",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+repository = "https://github.com/angryscan/angryscan"
+homepage = "https://angryscan.org"
+authors = ["Angry Data Scanner Contributors"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
