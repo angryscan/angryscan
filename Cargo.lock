@@ -13,6 +13,18 @@ version = "0.1.0"
 [[package]]
 name = "ads-detect"
 version = "0.1.0"
+dependencies = [
+ "ads-mask",
+ "ads-pack",
+ "ads-pattern",
+ "ads-types",
+ "ads-validate",
+ "ciborium",
+ "ed25519-dalek",
+ "proptest",
+ "ruzstd",
+ "semver",
+]
 
 [[package]]
 name = "ads-mask"
