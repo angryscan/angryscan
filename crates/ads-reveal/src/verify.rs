@@ -1,0 +1,561 @@
+//! Live 4-step span+boundary verification and streaming truncated-locator matcher.
+
+use std::collections::BTreeMap;
+use std::io::{self, Read};
+use std::ops::Range;
+
+use ads_pack::{Detector, Pack, ResolvedCatalog};
+use ads_pattern::{BoundaryRule, LinearPattern};
+use ads_types::{Hmac256, Locator, LocatorSegment};
+use ads_validate::{
+    CustomValidator, DictionaryProvider, InMemoryDictionaryProvider, Verdict, validate_chain,
+};
+use zeroize::Zeroizing;
+
+use crate::key::LedgerMasterKey;
+
+/// Default core window size in bytes for streaming `LOCATORS_TRUNCATED` passes (`64 KiB`).
+pub const DEFAULT_STREAMING_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Result of live 4-step span verification against current file bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SpanVerifyStatus {
+    /// Span matches `Pattern IR`, passes `BoundaryRule` and validators, and `value_hmac` matches.
+    Verified,
+    /// Span is out of bounds, invalid UTF-8, fails `is_anchored_match`, or fails a validator (`Verdict::Fail`).
+    NotAMatch,
+    /// Span matches `Pattern IR`, but adjacent bytes violate `BoundaryRule`.
+    BoundaryBroken,
+    /// Span matches `Pattern IR` and `BoundaryRule`, but normalized `value_hmac` differs from expected.
+    ValueChanged,
+    /// Verification passed pattern, boundary, and `value_hmac`, but a `CustomValidator` returned `Verdict::Unknown`.
+    UnverifiedPluginError,
+}
+
+/// Marker error indicating a detector uses `pcre2` and has no linear L0 matcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnsupportedDetectorError;
+
+/// Lookup interface providing [`Detector`] definitions and pack-local [`DictionaryProvider`]s.
+pub trait DetectorCatalog {
+    /// Looks up a detector by canonical `detector_key` along with its owning dictionary provider.
+    fn get_detector(
+        &self,
+        detector_key: &str,
+    ) -> Option<(&Detector, Option<&dyn DictionaryProvider>)>;
+}
+
+impl DetectorCatalog for Pack {
+    fn get_detector(
+        &self,
+        detector_key: &str,
+    ) -> Option<(&Detector, Option<&dyn DictionaryProvider>)> {
+        let id = self.find_detector(detector_key)?;
+        let det = self.detector(id)?;
+        Some((det, Some(self.dictionaries())))
+    }
+}
+
+impl DetectorCatalog for ResolvedCatalog {
+    fn get_detector(
+        &self,
+        detector_key: &str,
+    ) -> Option<(&Detector, Option<&dyn DictionaryProvider>)> {
+        let id = self.find_detector(detector_key)?;
+        let resolved = self.detector(id)?;
+        Some((&resolved.detector, Some(resolved.dictionaries())))
+    }
+}
+
+impl DetectorCatalog for [Detector] {
+    fn get_detector(
+        &self,
+        detector_key: &str,
+    ) -> Option<(&Detector, Option<&dyn DictionaryProvider>)> {
+        self.iter()
+            .find(|d| d.key == detector_key)
+            .map(|d| (d, None))
+    }
+}
+
+impl DetectorCatalog for Vec<Detector> {
+    fn get_detector(
+        &self,
+        detector_key: &str,
+    ) -> Option<(&Detector, Option<&dyn DictionaryProvider>)> {
+        self.as_slice().get_detector(detector_key)
+    }
+}
+
+/// Simple in-memory [`DetectorCatalog`] holding [`Detector`] definitions and optional dictionaries.
+#[derive(Debug, Clone, Default)]
+pub struct InMemoryDetectorCatalog {
+    detectors: BTreeMap<String, Detector>,
+    dictionaries: InMemoryDictionaryProvider,
+}
+
+impl InMemoryDetectorCatalog {
+    /// Creates an empty [`InMemoryDetectorCatalog`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the [`InMemoryDictionaryProvider`] shared by detectors in this catalog.
+    #[must_use]
+    pub fn with_dictionaries(mut self, dictionaries: InMemoryDictionaryProvider) -> Self {
+        self.dictionaries = dictionaries;
+        self
+    }
+
+    /// Inserts or replaces a [`Detector`] keyed by `detector.key`.
+    pub fn insert(&mut self, detector: Detector) {
+        self.detectors.insert(detector.key.clone(), detector);
+    }
+
+    /// Returns a mutable reference to the catalog's dictionary provider.
+    pub fn dictionaries_mut(&mut self) -> &mut InMemoryDictionaryProvider {
+        &mut self.dictionaries
+    }
+}
+
+impl DetectorCatalog for InMemoryDetectorCatalog {
+    fn get_detector(
+        &self,
+        detector_key: &str,
+    ) -> Option<(&Detector, Option<&dyn DictionaryProvider>)> {
+        self.detectors
+            .get(detector_key)
+            .map(|d| (d, Some(&self.dictionaries as &dyn DictionaryProvider)))
+    }
+}
+
+/// Extracts `(start, end)` iff `locator` is a flat M0 file byte-range locator
+/// (`locator.segments == [LocatorSegment::FileByteRange { start, end }]`).
+#[must_use]
+pub fn extract_flat_file_range(locator: &Locator) -> Option<(u64, u64)> {
+    match locator.segments.as_slice() {
+        [LocatorSegment::FileByteRange { start, end }] => Some((*start, *end)),
+        _ => None,
+    }
+}
+
+pub(crate) struct ByteWindowSlice<'a> {
+    pub(crate) bytes: &'a [u8],
+    pub(crate) span: Range<usize>,
+    pub(crate) at_file_start: bool,
+    pub(crate) at_file_end: bool,
+}
+
+/// Executes steps 2–4 of live span verification on `file_bytes[span]`
+/// (step 1 is key availability checked by the caller via [`crate::KeyLookup`]).
+pub fn verify_live_span(
+    file_bytes: &[u8],
+    span: Range<usize>,
+    detector: &Detector,
+    dictionaries: Option<&dyn DictionaryProvider>,
+    custom_validator: Option<&dyn CustomValidator>,
+    master_key: &LedgerMasterKey,
+    expected_value_hmac: Hmac256,
+) -> Result<SpanVerifyStatus, UnsupportedDetectorError> {
+    let window = ByteWindowSlice {
+        bytes: file_bytes,
+        span,
+        at_file_start: true,
+        at_file_end: true,
+    };
+    verify_live_span_window(
+        &window,
+        detector,
+        dictionaries,
+        custom_validator,
+        master_key,
+        expected_value_hmac,
+    )
+}
+
+pub(crate) fn verify_live_span_window(
+    window: &ByteWindowSlice<'_>,
+    detector: &Detector,
+    dictionaries: Option<&dyn DictionaryProvider>,
+    custom_validator: Option<&dyn CustomValidator>,
+    master_key: &LedgerMasterKey,
+    expected_value_hmac: Hmac256,
+) -> Result<SpanVerifyStatus, UnsupportedDetectorError> {
+    let Some(linear) = detector.pattern.as_linear() else {
+        return Err(UnsupportedDetectorError);
+    };
+
+    let (start, end) = (window.span.start, window.span.end);
+    if start > end || end > window.bytes.len() {
+        return Ok(SpanVerifyStatus::NotAMatch);
+    }
+
+    let Ok(span_str) = std::str::from_utf8(&window.bytes[start..end]) else {
+        return Ok(SpanVerifyStatus::NotAMatch);
+    };
+
+    // Step 2: Anchored L0 Pattern IR match on current bytes.
+    if !linear.is_anchored_match(span_str) {
+        return Ok(SpanVerifyStatus::NotAMatch);
+    }
+
+    // Step 3: Live BoundaryRule verification against adjacent file bytes (O(1) local window).
+    if !check_window_boundaries(&detector.boundary, window) {
+        return Ok(SpanVerifyStatus::BoundaryBroken);
+    }
+
+    // Step 4: Normalize, run validator chain, and verify value_hmac.
+    let normalized = detector.normalizer.normalize(span_str);
+    let validation = validate_chain(
+        &detector.validators,
+        &detector.key,
+        normalized.as_bytes(),
+        dictionaries,
+        custom_validator,
+    );
+    if validation.verdict == Verdict::Fail {
+        return Ok(SpanVerifyStatus::NotAMatch);
+    }
+
+    let actual_hmac = master_key.compute_value_hmac(
+        &detector.key,
+        detector.normalizer_version,
+        normalized.as_bytes(),
+    );
+    if actual_hmac != expected_value_hmac {
+        return Ok(SpanVerifyStatus::ValueChanged);
+    }
+
+    if validation.verdict == Verdict::Unknown {
+        Ok(SpanVerifyStatus::UnverifiedPluginError)
+    } else {
+        Ok(SpanVerifyStatus::Verified)
+    }
+}
+
+/// Checks `boundary` around `window.bytes[window.span]` using an `O(1)` local UTF-8 window
+/// of up to 4 bytes on each side.
+#[must_use]
+pub(crate) fn check_window_boundaries(
+    boundary: &BoundaryRule,
+    window: &ByteWindowSlice<'_>,
+) -> bool {
+    let (start, end) = (window.span.start, window.span.end);
+    if start > end || end > window.bytes.len() {
+        return false;
+    }
+    let starts_at_bof = window.at_file_start && start == 0;
+    let ends_at_eof = window.at_file_end && end == window.bytes.len();
+
+    let mut local_start = start;
+    for back in 1..=4usize {
+        if start < back {
+            break;
+        }
+        let cand = start - back;
+        if std::str::from_utf8(&window.bytes[cand..start]).is_ok() {
+            local_start = cand;
+            break;
+        }
+    }
+
+    let mut local_end = end;
+    for fwd in 1..=4usize {
+        if end + fwd > window.bytes.len() {
+            break;
+        }
+        let cand = end + fwd;
+        if std::str::from_utf8(&window.bytes[end..cand]).is_ok() {
+            local_end = cand;
+            break;
+        }
+    }
+
+    let Ok(local_str) = std::str::from_utf8(&window.bytes[local_start..local_end]) else {
+        return false;
+    };
+    boundary.check_boundaries(
+        local_str,
+        start - local_start,
+        end - local_start,
+        starts_at_bof,
+        ends_at_eof,
+    )
+}
+
+pub(crate) struct StreamTarget<'a> {
+    pub(crate) target_index: usize,
+    pub(crate) detector: &'a Detector,
+    pub(crate) linear: &'a LinearPattern,
+    pub(crate) dictionaries: Option<&'a dyn DictionaryProvider>,
+    pub(crate) master_key: &'a LedgerMasterKey,
+    pub(crate) expected_value_hmac: Hmac256,
+}
+
+pub(crate) struct StreamMatchedSpan {
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+    pub(crate) value: Zeroizing<String>,
+    pub(crate) status: SpanVerifyStatus,
+    pub(crate) target_index: usize,
+}
+
+struct WindowScanParams {
+    buf_file_offset: u64,
+    core_start: usize,
+    core_end: usize,
+    window_end: usize,
+    at_file_end: bool,
+}
+
+/// Performs a bounded-memory overlapping streaming scan of `reader` and returns
+/// conflict-resolved non-overlapping spans matching the requested `(detector, value_hmac)` targets.
+pub(crate) fn stream_find_matching_spans<R: Read>(
+    reader: &mut R,
+    targets: &[StreamTarget<'_>],
+    custom_validator: Option<&dyn CustomValidator>,
+    chunk_core_bytes: usize,
+) -> io::Result<Vec<StreamMatchedSpan>> {
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let max_match_bytes = targets
+        .iter()
+        .map(|t| t.linear.max_match_bytes())
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let core_bytes = chunk_core_bytes.max(16);
+    let left_keep_bytes = 4usize;
+    let right_margin = max_match_bytes + 8;
+
+    let mut buf: Vec<u8> = Vec::with_capacity(left_keep_bytes + core_bytes + right_margin);
+    let mut read_scratch = vec![0u8; 32 * 1024];
+    let mut buf_file_offset: u64 = 0;
+    let mut core_start_in_buf: usize = 0;
+    let mut eof_reached = false;
+    let mut raw_matches: Vec<StreamMatchedSpan> = Vec::new();
+
+    loop {
+        let target_fill = core_start_in_buf + core_bytes + right_margin;
+        while !eof_reached && buf.len() < target_fill {
+            let want = (target_fill - buf.len()).min(read_scratch.len());
+            match reader.read(&mut read_scratch[..want]) {
+                Ok(0) => eof_reached = true,
+                Ok(n) => buf.extend_from_slice(&read_scratch[..n]),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+
+        if buf.is_empty() {
+            break;
+        }
+
+        let window_end = if eof_reached {
+            buf.len()
+        } else {
+            trim_incomplete_trailing_utf8(&buf)
+        };
+
+        let core_end_in_buf = if eof_reached {
+            window_end
+        } else {
+            let raw_end = (core_start_in_buf + core_bytes)
+                .min(window_end.saturating_sub(max_match_bytes + 4))
+                .max(core_start_in_buf + 1)
+                .min(window_end);
+            align_char_boundary_backward(&buf, core_start_in_buf, raw_end)
+        };
+
+        let params = WindowScanParams {
+            buf_file_offset,
+            core_start: core_start_in_buf,
+            core_end: core_end_in_buf,
+            window_end,
+            at_file_end: eof_reached,
+        };
+        scan_stream_window(
+            &buf[..window_end],
+            &params,
+            targets,
+            custom_validator,
+            &mut raw_matches,
+        );
+
+        if eof_reached || core_end_in_buf >= window_end {
+            break;
+        }
+
+        let raw_keep = core_end_in_buf.saturating_sub(left_keep_bytes);
+        let keep_from = align_char_boundary_forward(&buf, raw_keep, core_end_in_buf);
+        buf.drain(..keep_from);
+        buf_file_offset += keep_from as u64;
+        core_start_in_buf = core_end_in_buf - keep_from;
+    }
+
+    Ok(resolve_non_overlapping_stream_matches(raw_matches))
+}
+
+fn scan_stream_window(
+    window_bytes: &[u8],
+    params: &WindowScanParams,
+    targets: &[StreamTarget<'_>],
+    custom_validator: Option<&dyn CustomValidator>,
+    out: &mut Vec<StreamMatchedSpan>,
+) {
+    let at_file_start = params.buf_file_offset == 0;
+    let mut sub_offset = 0usize;
+
+    for chunk in window_bytes.utf8_chunks() {
+        let sub_str = chunk.valid();
+        if !sub_str.is_empty() {
+            let sub_starts_at_bof = at_file_start && sub_offset == 0;
+            let sub_ends_at_eof =
+                params.at_file_end && (sub_offset + sub_str.len() == params.window_end);
+
+            for target in targets {
+                for span in target.linear.find_overlapping_matches(sub_str) {
+                    let in_buf_start = sub_offset + span.start;
+                    let is_trailing_empty = span.start == span.end
+                        && params.at_file_end
+                        && in_buf_start == params.window_end;
+                    let in_core =
+                        in_buf_start >= params.core_start && in_buf_start < params.core_end;
+                    if !in_core && !is_trailing_empty {
+                        continue;
+                    }
+
+                    if !target.detector.boundary.check_boundaries(
+                        sub_str,
+                        span.start,
+                        span.end,
+                        sub_starts_at_bof,
+                        sub_ends_at_eof,
+                    ) {
+                        continue;
+                    }
+
+                    let raw_slice = &sub_str[span.start..span.end];
+                    let normalized = target.detector.normalizer.normalize(raw_slice);
+                    let validation = validate_chain(
+                        &target.detector.validators,
+                        &target.detector.key,
+                        normalized.as_bytes(),
+                        target.dictionaries,
+                        custom_validator,
+                    );
+                    if validation.verdict == Verdict::Fail {
+                        continue;
+                    }
+
+                    let actual_hmac = target.master_key.compute_value_hmac(
+                        &target.detector.key,
+                        target.detector.normalizer_version,
+                        normalized.as_bytes(),
+                    );
+                    if actual_hmac != target.expected_value_hmac {
+                        continue;
+                    }
+
+                    let status = if validation.verdict == Verdict::Unknown {
+                        SpanVerifyStatus::UnverifiedPluginError
+                    } else {
+                        SpanVerifyStatus::Verified
+                    };
+
+                    out.push(StreamMatchedSpan {
+                        start: params.buf_file_offset + in_buf_start as u64,
+                        end: params.buf_file_offset + (sub_offset + span.end) as u64,
+                        value: Zeroizing::new(String::from(raw_slice)),
+                        status,
+                        target_index: target.target_index,
+                    });
+                }
+            }
+            sub_offset += sub_str.len();
+        }
+        sub_offset += chunk.invalid().len();
+    }
+}
+
+fn resolve_non_overlapping_stream_matches(
+    mut matches: Vec<StreamMatchedSpan>,
+) -> Vec<StreamMatchedSpan> {
+    matches.sort_by(|a, b| {
+        let len_a = a.end.saturating_sub(a.start);
+        let len_b = b.end.saturating_sub(b.start);
+        len_b
+            .cmp(&len_a)
+            .then_with(|| a.start.cmp(&b.start))
+            .then_with(|| a.target_index.cmp(&b.target_index))
+    });
+
+    let mut accepted: Vec<StreamMatchedSpan> = Vec::with_capacity(matches.len());
+    for cand in matches {
+        let overlaps = accepted.iter().any(|existing| {
+            if cand.start == cand.end && existing.start == existing.end {
+                cand.start == existing.start
+            } else {
+                cand.start < existing.end && existing.start < cand.end
+            }
+        });
+        if !overlaps {
+            accepted.push(cand);
+        }
+    }
+
+    accepted.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.end.cmp(&b.end)));
+    accepted
+}
+
+const fn is_utf8_start_byte(b: u8) -> bool {
+    (b & 0xC0) != 0x80
+}
+
+const fn utf8_expected_len(first: u8) -> usize {
+    match first.leading_ones() {
+        2 => 2,
+        3 => 3,
+        4 => 4,
+        _ => 1,
+    }
+}
+
+fn trim_incomplete_trailing_utf8(buf: &[u8]) -> usize {
+    let len = buf.len();
+    let search_start = len.saturating_sub(4);
+    for idx in (search_start..len).rev() {
+        if is_utf8_start_byte(buf[idx]) {
+            let expected = utf8_expected_len(buf[idx]);
+            if idx + expected > len {
+                return idx;
+            }
+            return len;
+        }
+    }
+    len
+}
+
+fn align_char_boundary_backward(buf: &[u8], min_pos: usize, pos: usize) -> usize {
+    let mut p = pos.min(buf.len());
+    let mut steps = 0usize;
+    while p > min_pos && p < buf.len() && !is_utf8_start_byte(buf[p]) && steps < 3 {
+        p -= 1;
+        steps += 1;
+    }
+    p
+}
+
+fn align_char_boundary_forward(buf: &[u8], pos: usize, max_pos: usize) -> usize {
+    let limit = max_pos.min(buf.len());
+    let mut p = pos.min(limit);
+    let mut steps = 0usize;
+    while p < limit && !is_utf8_start_byte(buf[p]) && steps < 3 {
+        p += 1;
+        steps += 1;
+    }
+    p
+}

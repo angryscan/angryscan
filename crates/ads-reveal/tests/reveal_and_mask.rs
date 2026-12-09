@@ -1,0 +1,1338 @@
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::path::Path;
+
+use ads_mask::MaskConfig;
+use ads_pack::{Detector, ScoringConfig};
+use ads_pattern::{BoundaryRule, BoundarySpec, PatternSpec};
+use ads_reveal::{
+    InMemoryDetectorCatalog, InMemoryKeystoreBackend, KeyLookup, KeyProviderConfig,
+    KeyProviderError, KeyProviderWarning, KeySource, KeyStore, LedgerMasterKey, MaskItem,
+    MaskOptions, MaskOutcome, ObjectRevealOutcome, ObjectRevealRequest, OnDemandReveal,
+    RevealOptions, RevealOutcome, RevealRequest, SpanVerifyStatus, TransactionalMasker,
+    WINDOWS_SID_BUILTIN_ADMINS, WINDOWS_SID_LOCAL_SYSTEM, WindowsAceDescriptor, WindowsAceKind,
+    WindowsDaclDescriptor, evaluate_windows_dacl,
+};
+use ads_types::{
+    DetectorId, Locator, LocatorSegment, NORMALIZER_VERSION_V1, Normalizer, ObjectFlags, Severity,
+    compute_key_id,
+};
+use ads_validate::{CustomValidator, NoopCustomValidator, ValidatorSpec, Verdict};
+use semver::Version;
+use tempfile::tempdir;
+use zeroize::Zeroizing;
+
+fn default_scoring() -> ScoringConfig {
+    ScoringConfig {
+        prior: -2.0,
+        report_threshold: 0.5,
+        pattern_llr: 3.0,
+        field_weights: BTreeMap::new(),
+        context_weights: BTreeMap::new(),
+        left_ctx: 32,
+        right_ctx: 32,
+    }
+}
+
+fn card_detector() -> Detector {
+    Detector {
+        id: DetectorId(0),
+        key: String::from("global.payment.card"),
+        version: Version::new(1, 0, 0),
+        severity: Severity::High,
+        category: String::from("pci"),
+        pattern: PatternSpec::parse(r"\d{4}[- ]\d{4}[- ]\d{4}[- ]\d{4}", &[] as &[&str], None)
+            .expect("valid card Pattern IR"),
+        capabilities_required: Vec::new(),
+        boundary: BoundaryRule::symmetric(BoundarySpec::Digit),
+        normalizer: Normalizer::DigitsOnly,
+        normalizer_version: NORMALIZER_VERSION_V1,
+        validators: vec![ValidatorSpec::NotDegenerate, ValidatorSpec::Luhn],
+        scoring: default_scoring(),
+        mask_default: MaskConfig::preserve_format(4, 4, '*'),
+    }
+}
+
+fn name_detector() -> Detector {
+    Detector {
+        id: DetectorId(1),
+        key: String::from("ru.person.surname"),
+        version: Version::new(1, 0, 0),
+        severity: Severity::Medium,
+        category: String::from("pii"),
+        pattern: PatternSpec::parse(r"\p{Cyrillic}{4,16}", &[] as &[&str], None)
+            .expect("valid Cyrillic Pattern IR"),
+        capabilities_required: Vec::new(),
+        boundary: BoundaryRule::symmetric(BoundarySpec::WordUnicode),
+        normalizer: Normalizer::Raw,
+        normalizer_version: NORMALIZER_VERSION_V1,
+        validators: Vec::new(),
+        scoring: default_scoring(),
+        mask_default: MaskConfig::keep_first(2, '*'),
+    }
+}
+
+fn pcre2_detector() -> Detector {
+    Detector {
+        id: DetectorId(2),
+        key: String::from("custom.pcre2.secret"),
+        version: Version::new(1, 0, 0),
+        severity: Severity::Critical,
+        category: String::from("secret"),
+        pattern: PatternSpec::parse(r"(?<=tok=)[A-Za-z0-9]{8}", &["pcre2"], Some(64))
+            .expect("valid PCRE2 spec"),
+        capabilities_required: vec![String::from("pcre2")],
+        boundary: BoundaryRule::default(),
+        normalizer: Normalizer::Raw,
+        normalizer_version: NORMALIZER_VERSION_V1,
+        validators: Vec::new(),
+        scoring: default_scoring(),
+        mask_default: MaskConfig::redact('*'),
+    }
+}
+
+fn plugin_detector() -> Detector {
+    Detector {
+        id: DetectorId(3),
+        key: String::from("custom.plugin.token"),
+        version: Version::new(1, 0, 0),
+        severity: Severity::High,
+        category: String::from("secret"),
+        pattern: PatternSpec::parse(r"TOK-[A-Z0-9]{6}", &[] as &[&str], None)
+            .expect("valid token Pattern IR"),
+        capabilities_required: Vec::new(),
+        boundary: BoundaryRule::symmetric(BoundarySpec::WordAscii),
+        normalizer: Normalizer::Raw,
+        normalizer_version: NORMALIZER_VERSION_V1,
+        validators: vec![ValidatorSpec::CustomValidator {
+            plugin_id: String::from("external-verifier"),
+        }],
+        scoring: default_scoring(),
+        mask_default: MaskConfig::keep_first(4, '*'),
+    }
+}
+
+fn build_catalog() -> InMemoryDetectorCatalog {
+    let mut catalog = InMemoryDetectorCatalog::new();
+    catalog.insert(card_detector());
+    catalog.insert(name_detector());
+    catalog.insert(pcre2_detector());
+    catalog.insert(plugin_detector());
+    catalog
+}
+
+fn write_file_with_mode(path: &Path, content: &[u8], mode: u32) {
+    let mut f = File::create(path).expect("create file");
+    f.write_all(content).expect("write content");
+    #[cfg(unix)]
+    f.set_permissions(fs::Permissions::from_mode(mode))
+        .expect("set permissions");
+    #[cfg(not(unix))]
+    let _ = mode;
+    f.sync_all().expect("sync file");
+}
+
+#[test]
+fn key_id_matches_ads_types_and_debug_is_redacted() {
+    let raw = [0xABu8; 32];
+    let key = LedgerMasterKey::from_bytes(raw);
+    assert_eq!(key.key_id(), &compute_key_id(&raw));
+
+    let raw_hex = hex::encode(raw);
+    let dbg = format!("{key:?}");
+    assert!(
+        !dbg.contains(&raw_hex),
+        "Debug must never print raw key bytes"
+    );
+    assert!(dbg.contains("REDACTED"));
+
+    let cfg = KeyProviderConfig::ExplicitPassphrase {
+        passphrase: Zeroizing::new(String::from("super-secret-passphrase")),
+        meta_path: Path::new("/tmp/meta.json").to_path_buf(),
+    };
+    let cfg_dbg = format!("{cfg:?}");
+    assert!(!cfg_dbg.contains("super-secret-passphrase"));
+    assert!(cfg_dbg.contains("REDACTED"));
+}
+
+#[test]
+fn explicit_passphrase_creates_meta_restores_key_id_and_rejects_wrong_passphrase() {
+    let dir = tempdir().expect("tempdir");
+    let meta_path = dir.path().join("key_meta.json");
+
+    let cfg_init = KeyProviderConfig::ExplicitPassphrase {
+        passphrase: Zeroizing::new(String::from("correct-horse-battery-staple")),
+        meta_path: meta_path.clone(),
+    };
+    let first = LedgerMasterKey::initialize(&cfg_init, None).expect("init passphrase key");
+    assert_eq!(first.source, KeySource::ExplicitPassphrase);
+    assert_eq!(first.warning, None);
+    assert!(meta_path.exists());
+
+    let meta_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&meta_path).expect("read key_meta.json"))
+            .expect("parse key_meta.json");
+    assert_eq!(meta_json["m_cost_kib"], 65_536);
+    assert_eq!(meta_json["t_cost"], 3);
+    assert_eq!(meta_json["p_cost"], 1);
+    assert_eq!(meta_json["salt_hex"].as_str().map(str::len), Some(32));
+
+    let restored = LedgerMasterKey::initialize(&cfg_init, None).expect("restore passphrase key");
+    assert_eq!(restored.master_key.key_id(), first.master_key.key_id());
+    assert_eq!(restored.master_key, first.master_key);
+
+    let cfg_wrong = KeyProviderConfig::ExplicitPassphrase {
+        passphrase: Zeroizing::new(String::from("wrong-passphrase")),
+        meta_path,
+    };
+    let err =
+        LedgerMasterKey::initialize(&cfg_wrong, None).expect_err("wrong passphrase must fail");
+    assert_eq!(err, KeyProviderError::WrongPassphrase);
+}
+
+#[test]
+fn explicit_key_file_validation_and_strict_no_fallback() {
+    let dir = tempdir().expect("tempdir");
+
+    // Missing explicit key file -> ExplicitKeyUnavailable (no fallback)
+    let missing_path = dir.path().join("missing.key");
+    let err = LedgerMasterKey::initialize(
+        &KeyProviderConfig::ExplicitKeyFile {
+            path: missing_path.clone(),
+        },
+        None,
+    )
+    .expect_err("missing explicit key file must fail");
+    assert_eq!(
+        err,
+        KeyProviderError::ExplicitKeyUnavailable { path: missing_path }
+    );
+
+    // Valid 64-char hex with CRLF and 0600 permissions
+    let key_bytes = [0x42u8; 32];
+    let valid_path = dir.path().join("valid.key");
+    let payload = format!("{}\r\n", hex::encode(key_bytes));
+    write_file_with_mode(&valid_path, payload.as_bytes(), 0o600);
+
+    let res = LedgerMasterKey::initialize(
+        &KeyProviderConfig::ExplicitKeyFile {
+            path: valid_path.clone(),
+        },
+        None,
+    )
+    .expect("valid 0600 CRLF key file");
+    assert_eq!(res.source, KeySource::ExplicitKeyFile);
+    assert_eq!(res.warning, None);
+    assert_eq!(res.master_key.key_id(), &compute_key_id(&key_bytes));
+
+    // Insecure 0644 permissions -> InsecureKeyFilePermissions (no fallback)
+    #[cfg(unix)]
+    {
+        let insecure_path = dir.path().join("insecure.key");
+        write_file_with_mode(&insecure_path, payload.as_bytes(), 0o644);
+        let err = LedgerMasterKey::initialize(
+            &KeyProviderConfig::ExplicitKeyFile {
+                path: insecure_path,
+            },
+            None,
+        )
+        .expect_err("0644 explicit key file must fail");
+        assert!(matches!(
+            err,
+            KeyProviderError::InsecureKeyFilePermissions { .. }
+        ));
+    }
+
+    // Invalid hex / wrong length -> InvalidKeyFile
+    let bad_len_path = dir.path().join("bad_len.key");
+    write_file_with_mode(&bad_len_path, b"deadbeef\n", 0o600);
+    let err = LedgerMasterKey::initialize(
+        &KeyProviderConfig::ExplicitKeyFile { path: bad_len_path },
+        None,
+    )
+    .expect_err("short hex must fail");
+    assert!(matches!(err, KeyProviderError::InvalidKeyFile { .. }));
+
+    let bad_hex_path = dir.path().join("bad_hex.key");
+    write_file_with_mode(&bad_hex_path, &"z".repeat(64).into_bytes(), 0o600);
+    let err = LedgerMasterKey::initialize(
+        &KeyProviderConfig::ExplicitKeyFile { path: bad_hex_path },
+        None,
+    )
+    .expect_err("non-hex must fail");
+    assert!(matches!(err, KeyProviderError::InvalidKeyFile { .. }));
+}
+
+#[test]
+fn auto_mode_runtime_chain_and_insecure_disk_key_hard_error() {
+    let dir = tempdir().expect("tempdir");
+
+    // 1. Auto with available OsKeystoreBackend -> uses keystore without creating disk key
+    let disk_key_path = dir.path().join("auto_keystore.key");
+    let keystore = InMemoryKeystoreBackend::new();
+    let cfg = KeyProviderConfig::auto("ws-1", &disk_key_path);
+    let r1 = LedgerMasterKey::initialize(&cfg, Some(&keystore)).expect("auto via keystore");
+    assert_eq!(r1.source, KeySource::OsKeystore);
+    assert_eq!(r1.warning, None);
+    assert!(!disk_key_path.exists());
+
+    let r2 = LedgerMasterKey::initialize(&cfg, Some(&keystore)).expect("reload via keystore");
+    assert_eq!(r2.master_key.key_id(), r1.master_key.key_id());
+
+    // 2. Auto(true) without available keystore and existing 0644 disk file -> HARD error (no silent ephemeral)
+    let unavailable_ks = InMemoryKeystoreBackend::unavailable();
+    #[cfg(unix)]
+    {
+        let insecure_disk_path = dir.path().join("existing_insecure.key");
+        write_file_with_mode(
+            &insecure_disk_path,
+            format!("{}\n", hex::encode([0x11u8; 32])).as_bytes(),
+            0o644,
+        );
+        let err = LedgerMasterKey::initialize(
+            &KeyProviderConfig::auto("ws-2", &insecure_disk_path),
+            Some(&unavailable_ks),
+        )
+        .expect_err("Auto(true) must hard-fail on existing 0644 disk key");
+        assert!(matches!(
+            err,
+            KeyProviderError::InsecureKeyFilePermissions { .. }
+        ));
+    }
+
+    // 3. Auto(true) without keystore -> creates 0600 local key file and reloads it
+    let local_disk_path = dir.path().join("local_created.key");
+    let created = LedgerMasterKey::initialize(
+        &KeyProviderConfig::auto("ws-3", &local_disk_path),
+        Some(&unavailable_ks),
+    )
+    .expect("Auto(true) creates 0600 local key");
+    assert_eq!(created.source, KeySource::LocalKeyFile);
+    assert_eq!(created.warning, None);
+    #[cfg(unix)]
+    {
+        let mode = fs::metadata(&local_disk_path)
+            .expect("stat local key")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let reloaded = LedgerMasterKey::initialize(
+        &KeyProviderConfig::auto("ws-3", &local_disk_path),
+        Some(&unavailable_ks),
+    )
+    .expect("Auto(true) reloads 0600 local key");
+    assert_eq!(reloaded.source, KeySource::LocalKeyFile);
+    assert_eq!(reloaded.master_key.key_id(), created.master_key.key_id());
+
+    // 4. Auto(true) when disk path cannot be created -> falls back to Ephemeral with warning
+    let blocker_file = dir.path().join("not_a_directory");
+    write_file_with_mode(&blocker_file, b"x", 0o600);
+    let unwritable_path = blocker_file.join("key.hex");
+    let eph_disk_fail = LedgerMasterKey::initialize(
+        &KeyProviderConfig::auto("ws-4", &unwritable_path),
+        Some(&unavailable_ks),
+    )
+    .expect("unwritable disk path falls back to ephemeral");
+    assert_eq!(eph_disk_fail.source, KeySource::Ephemeral);
+    assert_eq!(
+        eph_disk_fail.warning,
+        Some(KeyProviderWarning::EphemeralSessionKey)
+    );
+
+    // 5. Auto(false) without keystore -> ephemeral key with EphemeralSessionKey warning
+    let no_disk_path = dir.path().join("should_not_exist.key");
+    let eph_disabled = LedgerMasterKey::initialize(
+        &KeyProviderConfig::Auto {
+            allow_disk_key_fallback: false,
+            disk_key_path: no_disk_path.clone(),
+            workspace_id: String::from("ws-5"),
+        },
+        None,
+    )
+    .expect("Auto(false) returns ephemeral");
+    assert_eq!(eph_disabled.source, KeySource::Ephemeral);
+    assert_eq!(
+        eph_disabled.warning,
+        Some(KeyProviderWarning::EphemeralSessionKey)
+    );
+    assert!(!no_disk_path.exists());
+}
+
+#[test]
+fn pure_windows_dacl_evaluator_rejects_null_foreign_owner_and_foreign_allow_aces() {
+    let user_sid = "S-1-5-21-1000-2000-3000-1001";
+
+    // NULL DACL rejected
+    assert!(matches!(
+        evaluate_windows_dacl(None, user_sid),
+        Err(KeyProviderError::InsecureKeyFilePermissions { .. })
+    ));
+
+    // Foreign owner rejected
+    let wrong_owner = WindowsDaclDescriptor {
+        owner_sid: String::from("S-1-5-21-1000-2000-3000-9999"),
+        aces: vec![WindowsAceDescriptor {
+            kind: WindowsAceKind::Allow,
+            sid: String::from(user_sid),
+        }],
+    };
+    assert!(matches!(
+        evaluate_windows_dacl(Some(&wrong_owner), user_sid),
+        Err(KeyProviderError::InsecureKeyFilePermissions { .. })
+    ));
+
+    // Foreign ALLOW ACE (Everyone / Users) rejected
+    let foreign_allow = WindowsDaclDescriptor {
+        owner_sid: String::from(user_sid),
+        aces: vec![
+            WindowsAceDescriptor {
+                kind: WindowsAceKind::Allow,
+                sid: String::from(user_sid),
+            },
+            WindowsAceDescriptor {
+                kind: WindowsAceKind::Allow,
+                sid: String::from("S-1-1-0"),
+            },
+        ],
+    };
+    assert!(matches!(
+        evaluate_windows_dacl(Some(&foreign_allow), user_sid),
+        Err(KeyProviderError::InsecureKeyFilePermissions { .. })
+    ));
+
+    // Non-standard / callback / object ACE (WindowsAceKind::Other) must fail closed
+    let other_ace_dacl = WindowsDaclDescriptor {
+        owner_sid: String::from(user_sid),
+        aces: vec![
+            WindowsAceDescriptor {
+                kind: WindowsAceKind::Allow,
+                sid: String::from(user_sid),
+            },
+            WindowsAceDescriptor {
+                kind: WindowsAceKind::Other,
+                sid: String::new(),
+            },
+        ],
+    };
+    assert!(matches!(
+        evaluate_windows_dacl(Some(&other_ace_dacl), user_sid),
+        Err(KeyProviderError::InsecureKeyFilePermissions { .. })
+    ));
+
+    // Current user + LocalSystem + BUILTIN\Administrators accepted
+    let valid_dacl = WindowsDaclDescriptor {
+        owner_sid: String::from(user_sid),
+        aces: vec![
+            WindowsAceDescriptor {
+                kind: WindowsAceKind::Allow,
+                sid: String::from(user_sid),
+            },
+            WindowsAceDescriptor {
+                kind: WindowsAceKind::Allow,
+                sid: String::from(WINDOWS_SID_LOCAL_SYSTEM),
+            },
+            WindowsAceDescriptor {
+                kind: WindowsAceKind::Allow,
+                sid: String::from(WINDOWS_SID_BUILTIN_ADMINS),
+            },
+            WindowsAceDescriptor {
+                kind: WindowsAceKind::Deny,
+                sid: String::from("S-1-1-0"),
+            },
+        ],
+    };
+    evaluate_windows_dacl(Some(&valid_dacl), user_sid).expect("valid restricted DACL");
+}
+
+#[test]
+fn separator_change_reveals_verified_and_masks_preserving_0600_mode() {
+    let dir = tempdir().expect("tempdir");
+    let file_path = dir.path().join("cards.txt");
+    // Original scan saw "4276 3800 1234 5679", then separator was edited in-place to '-'
+    let content = b"card: 4276-3800-1234-5679 end";
+    write_file_with_mode(&file_path, content, 0o600);
+
+    let key = LedgerMasterKey::from_bytes([0x55u8; 32]);
+    let mut keys = KeyStore::new();
+    keys.insert(key.clone());
+
+    let det = card_detector();
+    let expected_hmac = key.compute_value_hmac(
+        &det.key,
+        det.normalizer_version,
+        det.normalizer.normalize("4276 3800 1234 5679").as_bytes(),
+    );
+    let catalog = build_catalog();
+    let start = "card: ".len() as u64;
+    let end = start + "4276-3800-1234-5679".len() as u64;
+    let locator = Locator::file_byte_range("file:///cards.txt", start, end);
+
+    let reveal = OnDemandReveal::reveal(
+        &RevealRequest {
+            file_path: &file_path,
+            locator: &locator,
+            detector_key: &det.key,
+            key_id: *key.key_id(),
+            expected_value_hmac: expected_hmac,
+        },
+        &catalog,
+        &keys,
+        None,
+    );
+    assert_eq!(
+        reveal,
+        RevealOutcome::Revealed {
+            value: Zeroizing::new(String::from("4276-3800-1234-5679")),
+            status: SpanVerifyStatus::Verified,
+        }
+    );
+
+    let mask_res = TransactionalMasker::mask_single(
+        &file_path,
+        &MaskItem::new(locator, &det.key, *key.key_id(), expected_hmac),
+        &catalog,
+        &keys,
+        &MaskOptions::default(),
+    );
+    assert!(matches!(
+        mask_res,
+        MaskOutcome::Masked {
+            replaced_count: 1,
+            used_streaming_pass: false,
+            ..
+        }
+    ));
+
+    let masked_content = fs::read_to_string(&file_path).expect("read masked");
+    assert_eq!(masked_content, "card: 4276-****-****-5679 end");
+    #[cfg(unix)]
+    {
+        let mode = fs::metadata(&file_path)
+            .expect("stat masked")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+}
+
+#[test]
+fn boundary_broken_returns_status_in_reveal_and_aborts_masker_without_touching_file() {
+    let dir = tempdir().expect("tempdir");
+    let file_path = dir.path().join("boundary.txt");
+    // Leading space before card replaced by '9'
+    let content = b"card:94276 3800 1234 5679 end";
+    write_file_with_mode(&file_path, content, 0o600);
+
+    let key = LedgerMasterKey::from_bytes([0x66u8; 32]);
+    let catalog = build_catalog();
+    let det = card_detector();
+    let expected_hmac =
+        key.compute_value_hmac(&det.key, det.normalizer_version, b"4276380012345679");
+
+    let start = "card:9".len() as u64;
+    let end = start + "4276 3800 1234 5679".len() as u64;
+    let locator = Locator::file_byte_range("file:///boundary.txt", start, end);
+
+    let reveal = OnDemandReveal::reveal(
+        &RevealRequest {
+            file_path: &file_path,
+            locator: &locator,
+            detector_key: &det.key,
+            key_id: *key.key_id(),
+            expected_value_hmac: expected_hmac,
+        },
+        &catalog,
+        &key,
+        None,
+    );
+    assert_eq!(
+        reveal,
+        RevealOutcome::Revealed {
+            value: Zeroizing::new(String::from("4276 3800 1234 5679")),
+            status: SpanVerifyStatus::BoundaryBroken,
+        }
+    );
+
+    let mask_res = TransactionalMasker::mask_single(
+        &file_path,
+        &MaskItem::new(locator, &det.key, *key.key_id(), expected_hmac),
+        &catalog,
+        &key,
+        &MaskOptions::default(),
+    );
+    assert_eq!(mask_res, MaskOutcome::AbortedSourceModified);
+    assert_eq!(fs::read(&file_path).expect("read unchanged"), content);
+}
+
+#[test]
+fn batch_utf8_reverse_order_replacement_avoids_offset_shift() {
+    let dir = tempdir().expect("tempdir");
+    let file_path = dir.path().join("names.txt");
+    let text = "первый: Иванов, второй: Иванов!";
+    write_file_with_mode(&file_path, text.as_bytes(), 0o600);
+
+    let key = LedgerMasterKey::from_bytes([0x77u8; 32]);
+    let catalog = build_catalog();
+    let det = name_detector();
+    let expected_hmac =
+        key.compute_value_hmac(&det.key, det.normalizer_version, "Иванов".as_bytes());
+
+    let first_start = text.find("Иванов").expect("first Иванов");
+    let first_end = first_start + "Иванов".len();
+    let second_start = text.rfind("Иванов").expect("second Иванов");
+    let second_end = second_start + "Иванов".len();
+    assert_eq!("Иванов".len(), 12);
+
+    // Deliberately pass items in ascending order to verify internal reverse-offset application.
+    let items = [
+        MaskItem::new(
+            Locator::file_byte_range("file:///names.txt", first_start as u64, first_end as u64),
+            &det.key,
+            *key.key_id(),
+            expected_hmac,
+        ),
+        MaskItem::new(
+            Locator::file_byte_range("file:///names.txt", second_start as u64, second_end as u64),
+            &det.key,
+            *key.key_id(),
+            expected_hmac,
+        ),
+    ];
+
+    let outcome = TransactionalMasker::mask_batch(
+        &file_path,
+        &items,
+        &catalog,
+        &key,
+        &MaskOptions::default(),
+    );
+    assert!(matches!(
+        outcome,
+        MaskOutcome::Masked {
+            replaced_count: 2,
+            used_streaming_pass: false,
+            ..
+        }
+    ));
+
+    let after = fs::read_to_string(&file_path).expect("read masked names");
+    assert_eq!(after, "первый: Ив****, второй: Ив****!");
+    assert_eq!("Ив****".len(), 8);
+}
+
+#[test]
+fn overlapping_locators_aborts_without_modifying_file() {
+    let dir = tempdir().expect("tempdir");
+    let file_path = dir.path().join("overlap.txt");
+    let content = "Иванов Петров".as_bytes();
+    write_file_with_mode(&file_path, content, 0o600);
+
+    let key = LedgerMasterKey::from_bytes([0x88u8; 32]);
+    let catalog = build_catalog();
+    let det = name_detector();
+    let hmac = key.compute_value_hmac(&det.key, det.normalizer_version, "Иванов".as_bytes());
+
+    let items = [
+        MaskItem::new(
+            Locator::file_byte_range("file:///overlap.txt", 0, 12),
+            &det.key,
+            *key.key_id(),
+            hmac,
+        ),
+        MaskItem::new(
+            Locator::file_byte_range("file:///overlap.txt", 8, 18),
+            &det.key,
+            *key.key_id(),
+            hmac,
+        ),
+    ];
+
+    let outcome = TransactionalMasker::mask_batch(
+        &file_path,
+        &items,
+        &catalog,
+        &key,
+        &MaskOptions::default(),
+    );
+    assert_eq!(outcome, MaskOutcome::AbortedOverlappingLocators);
+    assert_eq!(fs::read(&file_path).expect("unchanged"), content);
+}
+
+#[test]
+fn concurrent_edit_between_snapshot_and_commit_aborts_without_overwriting() {
+    let dir = tempdir().expect("tempdir");
+    let file_path = dir.path().join("toctou.txt");
+    let initial = b"card: 4276 3800 1234 5679";
+    write_file_with_mode(&file_path, initial, 0o600);
+
+    let key = LedgerMasterKey::from_bytes([0x99u8; 32]);
+    let catalog = build_catalog();
+    let det = card_detector();
+    let expected_hmac =
+        key.compute_value_hmac(&det.key, det.normalizer_version, b"4276380012345679");
+
+    let start = b"card: ".len() as u64;
+    let end = initial.len() as u64;
+    let item = MaskItem::new(
+        Locator::file_byte_range("file:///toctou.txt", start, end),
+        &det.key,
+        *key.key_id(),
+        expected_hmac,
+    );
+
+    let concurrent_content = b"card: 4276 3800 1234 5679 (concurrent edit)";
+    let hook = |target: &Path| {
+        fs::write(target, concurrent_content).expect("simulate concurrent modification");
+    };
+    let options = MaskOptions {
+        before_commit: Some(&hook),
+        ..MaskOptions::default()
+    };
+
+    let outcome = TransactionalMasker::mask_single(&file_path, &item, &catalog, &key, &options);
+    assert_eq!(outcome, MaskOutcome::AbortedSourceModified);
+    assert_eq!(
+        fs::read(&file_path).expect("read after abort"),
+        concurrent_content
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn multiply_linked_file_aborts_and_symlink_resolves_to_target() {
+    let dir = tempdir().expect("tempdir");
+    let key = LedgerMasterKey::from_bytes([0xAAu8; 32]);
+    let catalog = build_catalog();
+    let det = card_detector();
+    let expected_hmac =
+        key.compute_value_hmac(&det.key, det.normalizer_version, b"4276380012345679");
+
+    // 1. nlink > 1 via hard_link -> AbortedMultiplyLinked
+    let hl_a = dir.path().join("hard_a.txt");
+    let hl_b = dir.path().join("hard_b.txt");
+    let content = b"4276 3800 1234 5679";
+    write_file_with_mode(&hl_a, content, 0o600);
+    fs::hard_link(&hl_a, &hl_b).expect("create hard link");
+    assert_eq!(fs::metadata(&hl_a).expect("stat").nlink(), 2);
+
+    let hl_item = MaskItem::new(
+        Locator::file_byte_range("file:///hard_a.txt", 0, content.len() as u64),
+        &det.key,
+        *key.key_id(),
+        expected_hmac,
+    );
+    let hl_outcome =
+        TransactionalMasker::mask_single(&hl_a, &hl_item, &catalog, &key, &MaskOptions::default());
+    assert_eq!(hl_outcome, MaskOutcome::AbortedMultiplyLinked);
+    assert_eq!(fs::read(&hl_a).expect("hard_a unchanged"), content);
+    assert_eq!(fs::read(&hl_b).expect("hard_b unchanged"), content);
+
+    // 2. symlink to target with nlink == 1 -> resolves and masks target
+    let target_file = dir.path().join("real_target.txt");
+    let link_file = dir.path().join("link_to_target.txt");
+    write_file_with_mode(&target_file, content, 0o600);
+    symlink(&target_file, &link_file).expect("create symlink");
+
+    let link_item = MaskItem::new(
+        Locator::file_byte_range("file:///link_to_target.txt", 0, content.len() as u64),
+        &det.key,
+        *key.key_id(),
+        expected_hmac,
+    );
+    let link_outcome = TransactionalMasker::mask_single(
+        &link_file,
+        &link_item,
+        &catalog,
+        &key,
+        &MaskOptions::default(),
+    );
+    let expected_resolved = fs::canonicalize(&target_file).expect("canonicalize target");
+    assert!(matches!(
+        link_outcome,
+        MaskOutcome::Masked {
+            ref resolved_path,
+            replaced_count: 1,
+            ..
+        } if resolved_path == &expected_resolved
+    ));
+    assert!(
+        fs::symlink_metadata(&link_file)
+            .expect("symlink metadata")
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        fs::read_to_string(&target_file).expect("read target"),
+        "4276 **** **** 5679"
+    );
+}
+
+struct AlwaysPassValidator;
+
+impl CustomValidator for AlwaysPassValidator {
+    fn validate_batch(
+        &self,
+        _plugin_id: &str,
+        _detector_key: &str,
+        _candidates: &[&[u8]],
+        out_verdicts: &mut [Verdict],
+    ) {
+        out_verdicts.fill(Verdict::Pass);
+    }
+}
+
+#[test]
+fn unsupported_locator_and_pcre2_policies() {
+    let dir = tempdir().expect("tempdir");
+    let file_path = dir.path().join("mixed.txt");
+    let content = b"tok=AbCd1234 and TOK-XYZ987";
+    write_file_with_mode(&file_path, content, 0o600);
+
+    let key = LedgerMasterKey::from_bytes([0xBBu8; 32]);
+    let catalog = build_catalog();
+
+    // 1. ArchiveEntry locator -> UnsupportedLocator in both Reveal and Masker
+    let archive_loc = Locator::new(
+        "file:///archive.zip",
+        vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("inner.txt"),
+            },
+            LocatorSegment::FileByteRange { start: 0, end: 10 },
+        ],
+    );
+    let card_hmac = key.compute_value_hmac("global.payment.card", 1, b"4276380012345679");
+    let rev_arch = OnDemandReveal::reveal(
+        &RevealRequest {
+            file_path: &file_path,
+            locator: &archive_loc,
+            detector_key: "global.payment.card",
+            key_id: *key.key_id(),
+            expected_value_hmac: card_hmac,
+        },
+        &catalog,
+        &key,
+        None,
+    );
+    assert_eq!(rev_arch, RevealOutcome::UnsupportedLocator);
+
+    let mask_arch = TransactionalMasker::mask_single(
+        &file_path,
+        &MaskItem::new(archive_loc, "global.payment.card", *key.key_id(), card_hmac),
+        &catalog,
+        &key,
+        &MaskOptions::default(),
+    );
+    assert_eq!(mask_arch, MaskOutcome::UnsupportedLocator);
+
+    // 2. pcre2 detector -> UnsupportedDetector (never reveals bytes, aborts whole batch)
+    let pcre_start = b"tok=".len() as u64;
+    let pcre_end = pcre_start + 8;
+    let pcre_loc = Locator::file_byte_range("file:///mixed.txt", pcre_start, pcre_end);
+    let pcre_hmac = key.compute_value_hmac("custom.pcre2.secret", 1, b"AbCd1234");
+    let rev_pcre = OnDemandReveal::reveal(
+        &RevealRequest {
+            file_path: &file_path,
+            locator: &pcre_loc,
+            detector_key: "custom.pcre2.secret",
+            key_id: *key.key_id(),
+            expected_value_hmac: pcre_hmac,
+        },
+        &catalog,
+        &key,
+        None,
+    );
+    assert_eq!(rev_pcre, RevealOutcome::UnsupportedDetector);
+
+    let mask_pcre = TransactionalMasker::mask_single(
+        &file_path,
+        &MaskItem::new(pcre_loc, "custom.pcre2.secret", *key.key_id(), pcre_hmac),
+        &catalog,
+        &key,
+        &MaskOptions::default(),
+    );
+    assert_eq!(mask_pcre, MaskOutcome::UnsupportedDetector);
+    assert_eq!(fs::read(&file_path).expect("unchanged"), content);
+}
+
+#[test]
+fn unknown_custom_validator_reveals_status_and_aborts_masker() {
+    let dir = tempdir().expect("tempdir");
+    let file_path = dir.path().join("plugin.txt");
+    let content = b"tok=AbCd1234 and TOK-XYZ987";
+    write_file_with_mode(&file_path, content, 0o600);
+
+    let key = LedgerMasterKey::from_bytes([0xBBu8; 32]);
+    let catalog = build_catalog();
+
+    let tok_start = b"tok=AbCd1234 and ".len() as u64;
+    let tok_end = tok_start + b"TOK-XYZ987".len() as u64;
+    let tok_loc = Locator::file_byte_range("file:///plugin.txt", tok_start, tok_end);
+    let tok_hmac = key.compute_value_hmac("custom.plugin.token", 1, b"TOK-XYZ987");
+
+    let rev_unknown = OnDemandReveal::reveal(
+        &RevealRequest {
+            file_path: &file_path,
+            locator: &tok_loc,
+            detector_key: "custom.plugin.token",
+            key_id: *key.key_id(),
+            expected_value_hmac: tok_hmac,
+        },
+        &catalog,
+        &key,
+        Some(&NoopCustomValidator),
+    );
+    assert_eq!(
+        rev_unknown,
+        RevealOutcome::Revealed {
+            value: Zeroizing::new(String::from("TOK-XYZ987")),
+            status: SpanVerifyStatus::UnverifiedPluginError,
+        }
+    );
+
+    let mask_unknown = TransactionalMasker::mask_single(
+        &file_path,
+        &MaskItem::new(
+            tok_loc.clone(),
+            "custom.plugin.token",
+            *key.key_id(),
+            tok_hmac,
+        ),
+        &catalog,
+        &key,
+        &MaskOptions {
+            custom_validator: Some(&NoopCustomValidator),
+            ..MaskOptions::default()
+        },
+    );
+    assert_eq!(mask_unknown, MaskOutcome::AbortedUnverifiedPlugin);
+    assert_eq!(fs::read(&file_path).expect("unchanged"), content);
+
+    let mask_pass = TransactionalMasker::mask_single(
+        &file_path,
+        &MaskItem::new(tok_loc, "custom.plugin.token", *key.key_id(), tok_hmac),
+        &catalog,
+        &key,
+        &MaskOptions {
+            custom_validator: Some(&AlwaysPassValidator),
+            ..MaskOptions::default()
+        },
+    );
+    assert!(matches!(
+        mask_pass,
+        MaskOutcome::Masked {
+            replaced_count: 1,
+            ..
+        }
+    ));
+    assert_eq!(
+        fs::read_to_string(&file_path).expect("masked token"),
+        "tok=AbCd1234 and TOK-******"
+    );
+}
+
+#[test]
+fn deleted_ephemeral_key_returns_key_unavailable_never_value_changed() {
+    let dir = tempdir().expect("tempdir");
+    let file_path = dir.path().join("eph.txt");
+    let content = b"4276 3800 1234 5679";
+    write_file_with_mode(&file_path, content, 0o600);
+
+    let eph = LedgerMasterKey::initialize(
+        &KeyProviderConfig::Auto {
+            allow_disk_key_fallback: false,
+            disk_key_path: dir.path().join("unused.key"),
+            workspace_id: String::from("ws-eph"),
+        },
+        None,
+    )
+    .expect("ephemeral init");
+    let key_id = *eph.master_key.key_id();
+
+    let mut store = KeyStore::new();
+    store.insert(eph.master_key.clone());
+
+    let det = card_detector();
+    let expected_hmac =
+        eph.master_key
+            .compute_value_hmac(&det.key, det.normalizer_version, b"4276380012345679");
+    let catalog = build_catalog();
+    let locator = Locator::file_byte_range("file:///eph.txt", 0, content.len() as u64);
+
+    // Erase the ephemeral key from KeyStore
+    assert!(store.remove(&key_id).is_some());
+    assert!(store.lookup_key(&key_id).is_none());
+
+    let reveal = OnDemandReveal::reveal(
+        &RevealRequest {
+            file_path: &file_path,
+            locator: &locator,
+            detector_key: &det.key,
+            key_id,
+            expected_value_hmac: expected_hmac,
+        },
+        &catalog,
+        &store,
+        None,
+    );
+    assert_eq!(reveal, RevealOutcome::KeyUnavailable);
+
+    let mask_res = TransactionalMasker::mask_single(
+        &file_path,
+        &MaskItem::new(locator, &det.key, key_id, expected_hmac),
+        &catalog,
+        &store,
+        &MaskOptions::default(),
+    );
+    assert_eq!(mask_res, MaskOutcome::AbortedKeyUnavailable);
+    assert_eq!(fs::read(&file_path).expect("unchanged"), content);
+}
+
+#[test]
+fn locators_truncated_streaming_pass_reveals_and_masks_all_matching_occurrences() {
+    let dir = tempdir().expect("tempdir");
+    let file_path = dir.path().join("truncated.txt");
+    // 5 occurrences of the same normalized card (with varied separators) plus a different card
+    // and a boundary-broken occurrence "94276..." that must NOT match.
+    let text = "A: 4276 3800 1234 5679\n\
+                B: 4276-3800-1234-5679\n\
+                C: 94276 3800 1234 5679\n\
+                D: 4276 3800 1234 5679\n\
+                Кириллица padding: проверка границ чанков\n\
+                E: 4276-3800-1234-5679\n\
+                F: 4276 3800 1234 5679";
+    write_file_with_mode(&file_path, text.as_bytes(), 0o600);
+
+    let key = LedgerMasterKey::from_bytes([0xCCu8; 32]);
+    let catalog = build_catalog();
+    let det = card_detector();
+    let target_hmac = key.compute_value_hmac(&det.key, det.normalizer_version, b"4276380012345679");
+
+    // Only 2 locators were retained (simulating max_locators_per_object = 2 + LOCATORS_TRUNCATED)
+    let first_start = text.find("4276 3800 1234 5679").expect("first") as u64;
+    let second_start = text.find("4276-3800-1234-5679").expect("second") as u64;
+    let truncated_locators = vec![
+        Locator::file_byte_range("file:///truncated.txt", first_start, first_start + 19),
+        Locator::file_byte_range("file:///truncated.txt", second_start, second_start + 19),
+    ];
+
+    // Use small chunk size (32 bytes) to exercise multi-chunk boundary overlap & UTF-8 alignment!
+    let reveal = OnDemandReveal::reveal_object(
+        &ObjectRevealRequest {
+            file_path: &file_path,
+            object_flags: ObjectFlags::LOCATORS_TRUNCATED,
+            locators: &truncated_locators,
+            detector_key: &det.key,
+            key_id: *key.key_id(),
+            expected_value_hmac: target_hmac,
+        },
+        &catalog,
+        &key,
+        &RevealOptions {
+            custom_validator: None,
+            streaming_chunk_bytes: Some(32),
+        },
+    );
+
+    match reveal {
+        ObjectRevealOutcome::Revealed {
+            occurrences,
+            used_streaming_pass,
+        } => {
+            assert!(used_streaming_pass);
+            assert_eq!(occurrences.len(), 5, "must find all 5 valid occurrences");
+            assert!(
+                occurrences
+                    .iter()
+                    .all(|o| o.status == SpanVerifyStatus::Verified)
+            );
+        }
+        other => panic!("expected Revealed, got {other:?}"),
+    }
+
+    let truncated_items: Vec<MaskItem> = truncated_locators
+        .into_iter()
+        .map(|loc| MaskItem::new(loc, &det.key, *key.key_id(), target_hmac))
+        .collect();
+
+    let mask_res = TransactionalMasker::mask_batch(
+        &file_path,
+        &truncated_items,
+        &catalog,
+        &key,
+        &MaskOptions {
+            object_flags: ObjectFlags::LOCATORS_TRUNCATED,
+            streaming_chunk_bytes: Some(32),
+            ..MaskOptions::default()
+        },
+    );
+    assert!(matches!(
+        mask_res,
+        MaskOutcome::Masked {
+            replaced_count: 5,
+            used_streaming_pass: true,
+            ..
+        }
+    ));
+
+    let masked_text = fs::read_to_string(&file_path).expect("read masked truncated file");
+    let expected_masked = "A: 4276 **** **** 5679\n\
+                           B: 4276-****-****-5679\n\
+                           C: 94276 3800 1234 5679\n\
+                           D: 4276 **** **** 5679\n\
+                           Кириллица padding: проверка границ чанков\n\
+                           E: 4276-****-****-5679\n\
+                           F: 4276 **** **** 5679";
+    assert_eq!(masked_text, expected_masked);
+}
+
+#[test]
+fn value_changed_and_not_a_match_verification_statuses() {
+    let dir = tempdir().expect("tempdir");
+    let file_path = dir.path().join("changed.txt");
+
+    let key = LedgerMasterKey::from_bytes([0xDDu8; 32]);
+    let catalog = build_catalog();
+    let det = card_detector();
+    let original_hmac =
+        key.compute_value_hmac(&det.key, det.normalizer_version, b"4276380012345679");
+
+    // 1. Different valid Luhn card at the same span -> ValueChanged in Reveal, AbortedSourceModified in Masker
+    let other_valid_card = b"4276 3800 1234 5687";
+    write_file_with_mode(&file_path, other_valid_card, 0o600);
+    let locator = Locator::file_byte_range("file:///changed.txt", 0, other_valid_card.len() as u64);
+
+    let rev_changed = OnDemandReveal::reveal(
+        &RevealRequest {
+            file_path: &file_path,
+            locator: &locator,
+            detector_key: &det.key,
+            key_id: *key.key_id(),
+            expected_value_hmac: original_hmac,
+        },
+        &catalog,
+        &key,
+        None,
+    );
+    assert_eq!(
+        rev_changed,
+        RevealOutcome::Revealed {
+            value: Zeroizing::new(String::from("4276 3800 1234 5687")),
+            status: SpanVerifyStatus::ValueChanged,
+        }
+    );
+    assert_eq!(
+        TransactionalMasker::mask_single(
+            &file_path,
+            &MaskItem::new(locator.clone(), &det.key, *key.key_id(), original_hmac),
+            &catalog,
+            &key,
+            &MaskOptions::default(),
+        ),
+        MaskOutcome::AbortedSourceModified
+    );
+    assert_eq!(fs::read(&file_path).expect("unchanged"), other_valid_card);
+
+    // 2. Broken Luhn check digit -> NotAMatch in Reveal, AbortedSourceModified in Masker
+    let invalid_luhn_card = b"4276 3800 1234 5670";
+    write_file_with_mode(&file_path, invalid_luhn_card, 0o600);
+    let rev_invalid = OnDemandReveal::reveal(
+        &RevealRequest {
+            file_path: &file_path,
+            locator: &locator,
+            detector_key: &det.key,
+            key_id: *key.key_id(),
+            expected_value_hmac: original_hmac,
+        },
+        &catalog,
+        &key,
+        None,
+    );
+    assert_eq!(
+        rev_invalid,
+        RevealOutcome::Revealed {
+            value: Zeroizing::new(String::from("4276 3800 1234 5670")),
+            status: SpanVerifyStatus::NotAMatch,
+        }
+    );
+    assert_eq!(
+        TransactionalMasker::mask_single(
+            &file_path,
+            &MaskItem::new(locator, &det.key, *key.key_id(), original_hmac),
+            &catalog,
+            &key,
+            &MaskOptions::default(),
+        ),
+        MaskOutcome::AbortedSourceModified
+    );
+    assert_eq!(fs::read(&file_path).expect("unchanged"), invalid_luhn_card);
+}
+
+#[test]
+fn mixed_batch_all_or_nothing_aborts_on_pcre2_and_unknown_plugin() {
+    let dir = tempdir().expect("tempdir");
+    let file_path = dir.path().join("mixed_batch.txt");
+    let content = b"card 4276 3800 1234 5679 tok=AbCd1234 TOK-XYZ987";
+    write_file_with_mode(&file_path, content, 0o600);
+
+    let key = LedgerMasterKey::from_bytes([0xEEu8; 32]);
+    let catalog = build_catalog();
+
+    let card_item = MaskItem::new(
+        Locator::file_byte_range("file:///mixed_batch.txt", 5, 24),
+        "global.payment.card",
+        *key.key_id(),
+        key.compute_value_hmac("global.payment.card", 1, b"4276380012345679"),
+    );
+    let pcre_item = MaskItem::new(
+        Locator::file_byte_range("file:///mixed_batch.txt", 29, 37),
+        "custom.pcre2.secret",
+        *key.key_id(),
+        key.compute_value_hmac("custom.pcre2.secret", 1, b"AbCd1234"),
+    );
+    let tok_item = MaskItem::new(
+        Locator::file_byte_range("file:///mixed_batch.txt", 38, 48),
+        "custom.plugin.token",
+        *key.key_id(),
+        key.compute_value_hmac("custom.plugin.token", 1, b"TOK-XYZ987"),
+    );
+
+    // 1 valid + 1 pcre2 -> UnsupportedDetector, entire file untouched
+    let res_pcre = TransactionalMasker::mask_batch(
+        &file_path,
+        &[card_item.clone(), pcre_item],
+        &catalog,
+        &key,
+        &MaskOptions::default(),
+    );
+    assert_eq!(res_pcre, MaskOutcome::UnsupportedDetector);
+    assert_eq!(fs::read(&file_path).expect("unchanged"), content);
+
+    // 1 valid + 1 CustomValidator(Unknown) -> AbortedUnverifiedPlugin, entire file untouched
+    let res_unknown = TransactionalMasker::mask_batch(
+        &file_path,
+        &[card_item, tok_item],
+        &catalog,
+        &key,
+        &MaskOptions {
+            custom_validator: Some(&NoopCustomValidator),
+            ..MaskOptions::default()
+        },
+    );
+    assert_eq!(res_unknown, MaskOutcome::AbortedUnverifiedPlugin);
+    assert_eq!(fs::read(&file_path).expect("unchanged"), content);
+}
+
+#[test]
+fn reveal_object_direct_sorts_occurrences_and_handles_out_of_bounds() {
+    let dir = tempdir().expect("tempdir");
+    let file_path = dir.path().join("direct_sort.txt");
+    let content = b"first: 4276 3800 1234 5679 second: 4276-3800-1234-5679";
+    write_file_with_mode(&file_path, content, 0o600);
+
+    let key = LedgerMasterKey::from_bytes([0xEFu8; 32]);
+    let catalog = build_catalog();
+    let det = card_detector();
+    let hmac = key.compute_value_hmac(&det.key, det.normalizer_version, b"4276380012345679");
+
+    // Deliberately pass locators in reverse order
+    let loc_second = Locator::file_byte_range("file:///direct_sort.txt", 35, 54);
+    let loc_first = Locator::file_byte_range("file:///direct_sort.txt", 7, 26);
+
+    let outcome = OnDemandReveal::reveal_object(
+        &ObjectRevealRequest {
+            file_path: &file_path,
+            object_flags: ObjectFlags::EMPTY,
+            locators: &[loc_second, loc_first],
+            detector_key: &det.key,
+            key_id: *key.key_id(),
+            expected_value_hmac: hmac,
+        },
+        &catalog,
+        &key,
+        &RevealOptions::default(),
+    );
+    match outcome {
+        ObjectRevealOutcome::Revealed {
+            occurrences,
+            used_streaming_pass,
+        } => {
+            assert!(!used_streaming_pass);
+            assert_eq!(occurrences.len(), 2);
+            assert_eq!(occurrences[0].start, 7);
+            assert_eq!(occurrences[1].start, 35);
+            assert_eq!(occurrences[0].status, SpanVerifyStatus::Verified);
+            assert_eq!(occurrences[1].status, SpanVerifyStatus::Verified);
+        }
+        other => panic!("expected Revealed, got {other:?}"),
+    }
+
+    // Oversized / out-of-bounds locator returns NotAMatch cleanly without reading huge slice
+    let oob_loc = Locator::file_byte_range("file:///direct_sort.txt", 0, 10_000_000_000);
+    let rev_oob = OnDemandReveal::reveal(
+        &RevealRequest {
+            file_path: &file_path,
+            locator: &oob_loc,
+            detector_key: &det.key,
+            key_id: *key.key_id(),
+            expected_value_hmac: hmac,
+        },
+        &catalog,
+        &key,
+        None,
+    );
+    assert_eq!(
+        rev_oob,
+        RevealOutcome::Revealed {
+            value: Zeroizing::new(String::new()),
+            status: SpanVerifyStatus::NotAMatch,
+        }
+    );
+}
+
+#[test]
+fn truncated_mask_aborts_on_concurrent_edit_before_commit() {
+    let dir = tempdir().expect("tempdir");
+    let file_path = dir.path().join("trunc_toctou.txt");
+    let content = b"4276 3800 1234 5679 and 4276-3800-1234-5679";
+    write_file_with_mode(&file_path, content, 0o600);
+
+    let key = LedgerMasterKey::from_bytes([0xF1u8; 32]);
+    let catalog = build_catalog();
+    let det = card_detector();
+    let hmac = key.compute_value_hmac(&det.key, det.normalizer_version, b"4276380012345679");
+
+    let item = MaskItem::new(
+        Locator::file_byte_range("file:///trunc_toctou.txt", 0, 19),
+        &det.key,
+        *key.key_id(),
+        hmac,
+    );
+    let concurrent = b"edited concurrently";
+    let hook = |target: &Path| {
+        fs::write(target, concurrent).expect("concurrent edit");
+    };
+    let res = TransactionalMasker::mask_batch(
+        &file_path,
+        &[item],
+        &catalog,
+        &key,
+        &MaskOptions {
+            object_flags: ObjectFlags::LOCATORS_TRUNCATED,
+            before_commit: Some(&hook),
+            ..MaskOptions::default()
+        },
+    );
+    assert_eq!(res, MaskOutcome::AbortedSourceModified);
+    assert_eq!(
+        fs::read(&file_path).expect("concurrent bytes preserved"),
+        concurrent
+    );
+}
