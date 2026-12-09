@@ -92,19 +92,16 @@ pub(super) fn run_l0_test_gate(
         });
     }
 
-    let mut builtin_validators = Vec::new();
-    let mut custom_plugins = Vec::new();
-    for spec in &det.validators {
-        match spec {
-            ValidatorSpec::CustomValidator { plugin_id } => {
-                custom_plugins.push(plugin_id.clone());
-            }
-            other => builtin_validators.push(other.clone()),
-        }
-    }
+    let custom_plugins: Vec<String> = det
+        .validators
+        .iter()
+        .filter_map(|spec| match spec {
+            ValidatorSpec::CustomValidator { plugin_id } => Some(plugin_id.clone()),
+            _ => None,
+        })
+        .collect();
 
-    let has_custom = !custom_plugins.is_empty();
-    if has_custom {
+    if !custom_plugins.is_empty() {
         warnings.push(CompileWarning::CustomValidatorSkipped {
             detector_key: det.key.clone(),
             plugin_ids: custom_plugins,
@@ -112,18 +109,10 @@ pub(super) fn run_l0_test_gate(
     }
 
     match pattern_spec {
-        PatternSpec::Linear(linear) => run_linear_test_gate(
-            det,
-            linear,
-            boundary,
-            &builtin_validators,
-            has_custom,
-            dictionaries,
-            warnings,
-        ),
-        PatternSpec::Pcre2 { .. } => {
-            run_pcre2_test_gate(det, &builtin_validators, dictionaries, warnings)
+        PatternSpec::Linear(linear) => {
+            run_linear_test_gate(det, linear, boundary, dictionaries, warnings)
         }
+        PatternSpec::Pcre2 { .. } => run_pcre2_test_gate(det, dictionaries, warnings),
     }
 }
 
@@ -131,8 +120,6 @@ fn run_linear_test_gate(
     det: &DetectorYaml,
     linear: &LinearPattern,
     boundary: &BoundaryRule,
-    builtin_validators: &[ValidatorSpec],
-    has_custom: bool,
     dictionaries: &InMemoryDictionaryProvider,
     warnings: &mut Vec<CompileWarning>,
 ) -> Result<(), CompileError> {
@@ -153,13 +140,13 @@ fn run_linear_test_gate(
         let passed = boundary_valid.iter().any(|s| {
             let normalized = det.normalizer.normalize(&tp.text[s.start..s.end]);
             let res = validate_chain(
-                builtin_validators,
+                &det.validators,
                 &det.key,
                 normalized.as_bytes(),
                 Some(dictionaries),
                 None,
             );
-            res.verdict == Verdict::Pass
+            matches!(res.verdict, Verdict::Pass | Verdict::Unknown)
         });
         if !passed {
             return Err(CompileError::TestVectorGateFailed {
@@ -180,35 +167,41 @@ fn run_linear_test_gate(
         if boundary_valid.is_empty() {
             continue;
         }
-        if builtin_validators.is_empty() && has_custom {
+        let mut saw_unknown = false;
+        for s in boundary_valid {
+            let normalized = det.normalizer.normalize(&fp.text[s.start..s.end]);
+            let res = validate_chain(
+                &det.validators,
+                &det.key,
+                normalized.as_bytes(),
+                Some(dictionaries),
+                None,
+            );
+            match res.verdict {
+                Verdict::Fail => {}
+                Verdict::Unknown => {
+                    saw_unknown = true;
+                }
+                Verdict::Pass => {
+                    return Err(CompileError::TestVectorGateFailed {
+                        detector_key: det.key.clone(),
+                        kind: "fp",
+                        index: idx,
+                        reason: format!(
+                            "false positive span '{}' unexpectedly passed L0 gate",
+                            &fp.text[s.start..s.end]
+                        ),
+                    });
+                }
+            }
+        }
+        if saw_unknown {
             warnings.push(CompileWarning::TestVectorValidatorSkipped {
                 detector_key: det.key.clone(),
                 kind: "fp",
                 index: idx,
                 reason: String::from("matched span cannot be rejected without CustomValidator"),
             });
-            continue;
-        }
-        for s in boundary_valid {
-            let normalized = det.normalizer.normalize(&fp.text[s.start..s.end]);
-            let res = validate_chain(
-                builtin_validators,
-                &det.key,
-                normalized.as_bytes(),
-                Some(dictionaries),
-                None,
-            );
-            if res.verdict == Verdict::Pass {
-                return Err(CompileError::TestVectorGateFailed {
-                    detector_key: det.key.clone(),
-                    kind: "fp",
-                    index: idx,
-                    reason: format!(
-                        "false positive span '{}' unexpectedly passed L0 gate",
-                        &fp.text[s.start..s.end]
-                    ),
-                });
-            }
         }
     }
 
@@ -217,14 +210,17 @@ fn run_linear_test_gate(
 
 fn run_pcre2_test_gate(
     det: &DetectorYaml,
-    builtin_validators: &[ValidatorSpec],
     dictionaries: &InMemoryDictionaryProvider,
     warnings: &mut Vec<CompileWarning>,
 ) -> Result<(), CompileError> {
     warnings.push(CompileWarning::Pcre2MatchingSkipped {
         detector_key: det.key.clone(),
     });
-    if builtin_validators.is_empty() {
+    let has_builtin = det
+        .validators
+        .iter()
+        .any(|spec| !matches!(spec, ValidatorSpec::CustomValidator { .. }));
+    if !has_builtin {
         warnings.push(CompileWarning::TestVectorValidatorSkipped {
             detector_key: det.key.clone(),
             kind: "tp/fp",
@@ -237,13 +233,13 @@ fn run_pcre2_test_gate(
     for (idx, tp) in det.tests.tp.iter().enumerate() {
         let normalized = det.normalizer.normalize(&tp.text);
         let res = validate_chain(
-            builtin_validators,
+            &det.validators,
             &det.key,
             normalized.as_bytes(),
             Some(dictionaries),
             None,
         );
-        if res.verdict != Verdict::Pass {
+        if !matches!(res.verdict, Verdict::Pass | Verdict::Unknown) {
             return Err(CompileError::TestVectorGateFailed {
                 detector_key: det.key.clone(),
                 kind: "tp",
@@ -256,19 +252,32 @@ fn run_pcre2_test_gate(
     for (idx, fp) in det.tests.fp.iter().enumerate() {
         let normalized = det.normalizer.normalize(&fp.text);
         let res = validate_chain(
-            builtin_validators,
+            &det.validators,
             &det.key,
             normalized.as_bytes(),
             Some(dictionaries),
             None,
         );
-        if res.verdict == Verdict::Pass {
-            return Err(CompileError::TestVectorGateFailed {
-                detector_key: det.key.clone(),
-                kind: "fp",
-                index: idx,
-                reason: String::from("PCRE2 fp vector unexpectedly passed built-in validators"),
-            });
+        match res.verdict {
+            Verdict::Fail => {}
+            Verdict::Unknown => {
+                warnings.push(CompileWarning::TestVectorValidatorSkipped {
+                    detector_key: det.key.clone(),
+                    kind: "fp",
+                    index: idx,
+                    reason: String::from(
+                        "PCRE2 fp vector cannot be rejected without CustomValidator",
+                    ),
+                });
+            }
+            Verdict::Pass => {
+                return Err(CompileError::TestVectorGateFailed {
+                    detector_key: det.key.clone(),
+                    kind: "fp",
+                    index: idx,
+                    reason: String::from("PCRE2 fp vector unexpectedly passed built-in validators"),
+                });
+            }
         }
     }
 

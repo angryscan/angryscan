@@ -502,3 +502,140 @@ tests:
             .contains(b"gamma")
     );
 }
+
+const CUSTOM_LINEAR_COMBO_YAML: &str = r#"key: "custom.linear.combo"
+version: "1.0.0"
+severity: "medium"
+category: "pii"
+pattern: '\d{6}'
+boundary: "Digit"
+normalizer: "DigitsOnly"
+normalizer_version: 1
+validators:
+  - "NotDegenerate"
+  - CustomValidator:
+      plugin_id: "corp.linear"
+scoring:
+  prior: -1.0
+  report_threshold: 0.7
+  pattern_llr: 1.5
+  field_weights: {}
+  context_weights: {}
+  left_ctx: 16
+  right_ctx: 16
+mask_default:
+  strategy: "Redact"
+  keep_first: 0
+  keep_last: 0
+  mask_char: "*"
+tests:
+  tp:
+    - text: "391827"
+  fp:
+    - text: "482910"
+"#;
+
+const CUSTOM_PCRE2_COMBO_YAML: &str = r#"key: "custom.pcre2.combo"
+version: "1.0.0"
+severity: "medium"
+category: "pii"
+pattern: '(?<=id=)\d{6}'
+capabilities_required:
+  - "pcre2"
+max_match_bytes: 16
+boundary: "Digit"
+normalizer: "DigitsOnly"
+normalizer_version: 1
+validators:
+  - "NotDegenerate"
+  - CustomValidator:
+      plugin_id: "corp.pcre2"
+scoring:
+  prior: -1.0
+  report_threshold: 0.7
+  pattern_llr: 1.5
+  field_weights: {}
+  context_weights: {}
+  left_ctx: 16
+  right_ctx: 16
+mask_default:
+  strategy: "Redact"
+  keep_first: 0
+  keep_last: 0
+  mask_char: "*"
+tests:
+  tp:
+    - text: "391827"
+  fp:
+    - text: "482910"
+"#;
+
+#[test]
+fn not_degenerate_plus_custom_validator_allows_fp_passing_builtin_for_linear_and_pcre2() {
+    let dir = tempfile::tempdir().unwrap();
+    let pack_dir = dir.path().join("custom_combo");
+    create_sample_pack_dir(&pack_dir);
+
+    write_file(
+        &pack_dir.join("detectors/custom_linear.yaml"),
+        CUSTOM_LINEAR_COMBO_YAML,
+    );
+    write_file(
+        &pack_dir.join("detectors/custom_pcre2.yaml"),
+        CUSTOM_PCRE2_COMBO_YAML,
+    );
+
+    let validated = validate_pack_dir(&pack_dir).unwrap();
+    assert_eq!(validated.detectors_count, 5);
+    assert!(validated.warnings.iter().any(|w| matches!(
+        w,
+        ads_pack::compiler::CompileWarning::TestVectorValidatorSkipped {
+            detector_key,
+            kind: "fp",
+            index: 0,
+            ..
+        } if detector_key == "custom.linear.combo"
+    )));
+    assert!(validated.warnings.iter().any(|w| matches!(
+        w,
+        ads_pack::compiler::CompileWarning::TestVectorValidatorSkipped {
+            detector_key,
+            kind: "fp",
+            index: 0,
+            ..
+        } if detector_key == "custom.pcre2.combo"
+    )));
+
+    // Built-in NotDegenerate still rejects degenerate tp vectors even when CustomValidator is present
+    let bad_linear_tp_dir = dir.path().join("bad_linear_tp");
+    create_sample_pack_dir(&bad_linear_tp_dir);
+    write_file(
+        &bad_linear_tp_dir.join("detectors/custom_linear.yaml"),
+        &CUSTOM_LINEAR_COMBO_YAML.replace("391827", "111111"),
+    );
+    let err_linear = validate_pack_dir(&bad_linear_tp_dir).unwrap_err();
+    assert!(matches!(
+        err_linear,
+        ads_pack::compiler::CompileError::TestVectorGateFailed {
+            ref detector_key,
+            kind: "tp",
+            ..
+        } if detector_key == "custom.linear.combo"
+    ));
+
+    let bad_pcre2_tp_dir = dir.path().join("bad_pcre2_tp");
+    create_sample_pack_dir(&bad_pcre2_tp_dir);
+    write_file(
+        &bad_pcre2_tp_dir.join("detectors/custom_pcre2.yaml"),
+        &CUSTOM_PCRE2_COMBO_YAML.replace("391827", "111111"),
+    );
+    let err_pcre2 = validate_pack_dir(&bad_pcre2_tp_dir).unwrap_err();
+    assert!(matches!(
+        err_pcre2,
+        ads_pack::compiler::CompileError::TestVectorGateFailed {
+            ref detector_key,
+            kind: "tp",
+            ..
+        } if detector_key == "custom.pcre2.combo"
+    ));
+}

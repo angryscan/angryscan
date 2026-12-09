@@ -86,6 +86,13 @@ impl Pack {
             .verify_strict(&signed_msg, &signature)
             .map_err(|_| PackError::InvalidSignature)?;
 
+        if header.uncompressed_len > limits.max_decompressed_pack_bytes as u64 {
+            return Err(PackError::PackTooLarge {
+                actual: header.uncompressed_len,
+                limit: limits.max_decompressed_pack_bytes,
+            });
+        }
+
         let decompressed = decompress_bounded(
             compressed_payload,
             header.uncompressed_len,

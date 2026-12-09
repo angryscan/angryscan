@@ -825,3 +825,117 @@ fn overlay_prefers_later_in_load_order_for_equal_source_and_semver() {
             .contains(b"111111")
     );
 }
+
+#[test]
+fn overlay_ignores_semver_build_metadata_so_external_beats_builtin() {
+    let sk = signing_key_from_byte(46);
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(sk.verifying_key().as_bytes()).unwrap();
+
+    let mut builtin_dicts = InMemoryDictionaryProvider::new();
+    builtin_dicts.insert_bin_table("origin", BinTable::from_entries(["111111"]));
+    let builtin_pack = Arc::new(
+        Pack::from_bytes(
+            &build_signed_pack_bytes(
+                &sk,
+                "1.0.0",
+                &[pack_cbor_detector(
+                    "same.key",
+                    "1.0.0+z",
+                    "a",
+                    &[],
+                    None,
+                    1,
+                    &[],
+                )],
+                &builtin_dicts,
+                &BTreeMap::new(),
+            ),
+            &trust,
+            &PackLoadLimits::default(),
+        )
+        .unwrap(),
+    );
+
+    let mut ext_dicts = InMemoryDictionaryProvider::new();
+    ext_dicts.insert_bin_table("origin", BinTable::from_entries(["222222"]));
+    let ext_pack = Arc::new(
+        Pack::from_bytes(
+            &build_signed_pack_bytes(
+                &sk,
+                "1.0.0",
+                &[pack_cbor_detector(
+                    "same.key",
+                    "1.0.0+a",
+                    "b",
+                    &[],
+                    None,
+                    1,
+                    &[],
+                )],
+                &ext_dicts,
+                &BTreeMap::new(),
+            ),
+            &trust,
+            &PackLoadLimits::default(),
+        )
+        .unwrap(),
+    );
+
+    let cat = OverlayResolver::resolve(
+        [
+            (PackSourceKind::Builtin, builtin_pack),
+            (PackSourceKind::External, ext_pack),
+        ],
+        &BTreeSet::new(),
+    )
+    .unwrap();
+    let winner = cat.detector(DetectorId(0)).unwrap();
+    assert_eq!(winner.source, PackSourceKind::External);
+    assert_eq!(winner.detector.version, Version::parse("1.0.0+a").unwrap());
+    assert!(
+        winner
+            .dictionaries()
+            .bin_table("origin")
+            .unwrap()
+            .contains(b"222222")
+    );
+}
+
+#[test]
+fn signed_header_uncompressed_len_exceeding_limit_returns_pack_too_large_before_decompression() {
+    let sk = signing_key_from_byte(47);
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(sk.verifying_key().as_bytes()).unwrap();
+
+    let det = pack_cbor_detector("ru.inn", "1.0.0", r"\d{12}", &[], None, 1, &[]);
+    let cbor = build_cbor_payload(
+        "1.0.0",
+        &[det],
+        &InMemoryDictionaryProvider::default(),
+        &BTreeMap::new(),
+    );
+    let compressed = compress_to_vec(cbor.as_slice(), CompressionLevel::Fastest);
+
+    // Declared uncompressed_len exceeds max_decompressed_pack_bytes even though the compressed stream is small.
+    let limits = PackLoadLimits {
+        max_decompressed_pack_bytes: 1024,
+        ..PackLoadLimits::default()
+    };
+    let declared_too_large = 2048u64;
+    let signed_pack = sign_adspack_container(
+        &sk,
+        &[],
+        0,
+        Some(declared_too_large),
+        None,
+        &compressed,
+        cbor.len() as u64,
+    );
+
+    let err = Pack::from_bytes(&signed_pack, &trust, &limits).unwrap_err();
+    assert!(matches!(
+        err,
+        PackError::PackTooLarge { actual, limit } if actual == declared_too_large && limit == 1024
+    ));
+}

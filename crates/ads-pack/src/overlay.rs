@@ -1,5 +1,6 @@
 //! Capability-aware `SemVer` overlay resolution across builtin and external `.adspack` sources.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -110,8 +111,12 @@ struct Candidate<'a> {
 }
 
 impl Candidate<'_> {
-    fn rank(&self) -> (&Version, PackSourceKind, usize) {
-        (&self.detector.version, self.source, self.load_order)
+    fn cmp_rank(&self, other: &Self) -> Ordering {
+        self.detector
+            .version
+            .cmp_precedence(&other.detector.version)
+            .then_with(|| self.source.cmp(&other.source))
+            .then_with(|| self.load_order.cmp(&other.load_order))
     }
 }
 
@@ -167,14 +172,14 @@ impl OverlayResolver {
             let winner = candidates
                 .iter()
                 .filter(|c| c.missing_capabilities.is_empty())
-                .max_by(|a, b| a.rank().cmp(&b.rank()));
+                .max_by(|a, b| a.cmp_rank(b));
 
             for cand in &candidates {
                 if cand.missing_capabilities.is_empty() {
                     continue;
                 }
                 let should_report = match winner {
-                    Some(w) => cand.rank() > w.rank(),
+                    Some(w) => cand.cmp_rank(w) == Ordering::Greater,
                     None => true,
                 };
                 if should_report {
