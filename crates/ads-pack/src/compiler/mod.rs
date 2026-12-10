@@ -36,6 +36,15 @@ pub use gate::{TestMedium, TestPeerField, TestProfile, TestVector};
 
 const DETECTOR_SCHEMA_JSON: &str = include_str!("../../../../spec/schema/detector.schema.json");
 const ZSTD_COMPRESSION_LEVEL: i32 = 3;
+const REQUIRED_LOCALES: [&str; 2] = ["ru", "en"];
+
+/// Options controlling pack validation and compilation in [`crate::compiler`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PackCompileOptions {
+    /// Require both `ru` and `en` `.ftl` locales with non-empty
+    /// `detector-<slug>-name` and `detector-<slug>-description` keys for every detector.
+    pub require_locales: bool,
+}
 
 /// Summary returned by [`validate_pack_dir`].
 #[derive(Debug, Clone)]
@@ -78,6 +87,8 @@ pub struct BuildOptions<'a> {
     pub signing_source: SigningSource,
     /// Optional path where the 64-char lowercase hex Ed25519 public key is written.
     pub pubkey_out: Option<&'a Path>,
+    /// Require complete `ru` and `en` Fluent localization keys for every detector.
+    pub require_locales: bool,
 }
 
 /// Summary returned after building and signing an `.adspack` file.
@@ -188,7 +199,27 @@ pub fn load_pack_source(
     dir: impl AsRef<Path>,
     pack_version_override: Option<&Version>,
 ) -> Result<PackSource, CompileError> {
-    let prepared = prepare_pack(dir.as_ref(), pack_version_override)?;
+    load_pack_source_impl(
+        dir.as_ref(),
+        pack_version_override,
+        PackCompileOptions::default(),
+    )
+}
+
+/// Loads, validates, and returns [`PackSource`] with explicit [`PackCompileOptions`].
+pub fn load_pack_source_with_options(
+    dir: impl AsRef<Path>,
+    options: PackCompileOptions,
+) -> Result<PackSource, CompileError> {
+    load_pack_source_impl(dir.as_ref(), None, options)
+}
+
+fn load_pack_source_impl(
+    dir: &Path,
+    pack_version_override: Option<&Version>,
+    options: PackCompileOptions,
+) -> Result<PackSource, CompileError> {
+    let prepared = prepare_pack(dir, pack_version_override, options)?;
     let mut source_detectors = Vec::with_capacity(prepared.detectors.len());
 
     for (idx, item) in prepared.detectors.into_iter().enumerate() {
@@ -238,7 +269,15 @@ pub fn load_pack_source(
 
 /// Validates a pack source directory (manifest, schema, `Pattern IR`, dictionaries, locales, L0 test gate).
 pub fn validate_pack_dir(dir: impl AsRef<Path>) -> Result<ValidatedPack, CompileError> {
-    let prepared = prepare_pack(dir.as_ref(), None)?;
+    validate_pack_dir_with_options(dir, PackCompileOptions::default())
+}
+
+/// Validates a pack source directory with explicit [`PackCompileOptions`].
+pub fn validate_pack_dir_with_options(
+    dir: impl AsRef<Path>,
+    options: PackCompileOptions,
+) -> Result<ValidatedPack, CompileError> {
+    let prepared = prepare_pack(dir.as_ref(), None, options)?;
     Ok(ValidatedPack {
         pack_id: prepared.pack_id,
         pack_version: prepared.pack_version,
@@ -254,7 +293,31 @@ pub fn compile_pack_to_bytes(
     pack_version_override: Option<&Version>,
     signing_key: &SigningKey,
 ) -> Result<(Vec<u8>, BuildResult), CompileError> {
-    let prepared = prepare_pack(dir.as_ref(), pack_version_override)?;
+    compile_pack_to_bytes_impl(
+        dir.as_ref(),
+        pack_version_override,
+        signing_key,
+        PackCompileOptions::default(),
+    )
+}
+
+/// Compiles and signs a pack source directory into `.adspack` bytes in memory with explicit [`PackCompileOptions`].
+pub fn compile_pack_to_bytes_with_options(
+    dir: impl AsRef<Path>,
+    signing_key: &SigningKey,
+    options: PackCompileOptions,
+) -> Result<Vec<u8>, CompileError> {
+    let (bytes, _) = compile_pack_to_bytes_impl(dir.as_ref(), None, signing_key, options)?;
+    Ok(bytes)
+}
+
+fn compile_pack_to_bytes_impl(
+    dir: &Path,
+    pack_version_override: Option<&Version>,
+    signing_key: &SigningKey,
+    options: PackCompileOptions,
+) -> Result<(Vec<u8>, BuildResult), CompileError> {
+    let prepared = prepare_pack(dir, pack_version_override, options)?;
     let detectors_count = prepared.detectors.len();
     let pack_id = prepared.pack_id.clone();
     let pack_version = prepared.pack_version.clone();
@@ -341,7 +404,14 @@ pub fn build_pack_to_file(
         SigningSource::Key(sk) => sk.as_ref(),
     };
 
-    let (bytes, result) = compile_pack_to_bytes(dir, options.pack_version_override, signing_key)?;
+    let (bytes, result) = compile_pack_to_bytes_impl(
+        dir.as_ref(),
+        options.pack_version_override,
+        signing_key,
+        PackCompileOptions {
+            require_locales: options.require_locales,
+        },
+    )?;
 
     if let Some(parent) = out_path.as_ref().parent()
         && !parent.as_os_str().is_empty()
@@ -468,6 +538,7 @@ fn parse_detector_file(
 fn prepare_pack(
     root: &Path,
     pack_version_override: Option<&Version>,
+    options: PackCompileOptions,
 ) -> Result<PreparedPack, CompileError> {
     let (pack_id, pack_version, min_engine_abi) = load_manifest(root, pack_version_override)?;
 
@@ -502,7 +573,10 @@ fn prepare_pack(
     }
 
     let dictionaries = compile_dictionaries(root, &parsed_detectors)?;
-    let locales = compile_locales(root)?;
+    let (locales, bundles) = compile_locales(root)?;
+    if options.require_locales {
+        validate_required_locales(&bundles, &seen_keys)?;
+    }
 
     let mut warnings = Vec::new();
     let mut prepared_detectors = Vec::with_capacity(parsed_detectors.len());
@@ -548,13 +622,19 @@ fn prepare_pack(
     })
 }
 
-fn compile_locales(root: &Path) -> Result<BTreeMap<String, String>, CompileError> {
+type CompiledLocales = (
+    BTreeMap<String, String>,
+    BTreeMap<String, FluentBundle<FluentResource>>,
+);
+
+fn compile_locales(root: &Path) -> Result<CompiledLocales, CompileError> {
     let locales_dir = root.join("locales");
     if !locales_dir.exists() {
-        return Ok(BTreeMap::new());
+        return Ok((BTreeMap::new(), BTreeMap::new()));
     }
     let ftl_files = collect_files_recursive(&locales_dir, &["ftl"])?;
     let mut locales = BTreeMap::new();
+    let mut bundles = BTreeMap::new();
 
     for file in ftl_files {
         let raw_stem = file.file_stem().and_then(|s| s.to_str()).ok_or_else(|| {
@@ -589,10 +669,55 @@ fn compile_locales(root: &Path) -> Result<BTreeMap<String, String>, CompileError
                 file: file.clone(),
                 details: format!("Fluent bundle error: {errs:?}"),
             })?;
-        locales.insert(canonical_tag, source);
+        locales.insert(canonical_tag.clone(), source);
+        bundles.insert(canonical_tag, bundle);
     }
 
-    Ok(locales)
+    Ok((locales, bundles))
+}
+
+fn detector_ftl_slug(detector_key: &str) -> String {
+    detector_key.replace(['.', '_'], "-")
+}
+
+fn validate_required_locales(
+    bundles: &BTreeMap<String, FluentBundle<FluentResource>>,
+    detector_keys: &BTreeSet<String>,
+) -> Result<(), CompileError> {
+    for locale in REQUIRED_LOCALES {
+        if !bundles.contains_key(locale) {
+            return Err(CompileError::MissingLocaleFile {
+                locale: String::from(locale),
+            });
+        }
+    }
+
+    for detector_key in detector_keys {
+        let slug = detector_ftl_slug(detector_key);
+        for locale in REQUIRED_LOCALES {
+            let bundle = &bundles[locale];
+            for suffix in ["name", "description"] {
+                let message_id = format!("detector-{slug}-{suffix}");
+                let has_non_empty_value = bundle
+                    .get_message(&message_id)
+                    .and_then(|msg| msg.value())
+                    .is_some_and(|pattern| {
+                        let mut errors = Vec::new();
+                        let formatted = bundle.format_pattern(pattern, None, &mut errors);
+                        !formatted.trim().is_empty()
+                    });
+                if !has_non_empty_value {
+                    return Err(CompileError::MissingLocaleKey {
+                        locale: String::from(locale),
+                        detector_key: detector_key.clone(),
+                        message_id,
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn collect_files_recursive(dir: &Path, extensions: &[&str]) -> Result<Vec<PathBuf>, CompileError> {

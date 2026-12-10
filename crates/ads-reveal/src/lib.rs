@@ -14,12 +14,16 @@ pub use key::{
     WINDOWS_SID_BUILTIN_ADMINS, WINDOWS_SID_LOCAL_SYSTEM, WindowsAceDescriptor, WindowsAceKind,
     WindowsDaclDescriptor, evaluate_windows_dacl,
 };
-pub use masker::{MaskItem, MaskOptions, MaskOutcome, TransactionalMasker, TruncatedMaskTarget};
+pub use masker::{
+    MaskItem, MaskOptions, MaskOutcome, STREAMING_MASK_THRESHOLD_BYTES, TransactionalMasker,
+    TruncatedMaskTarget,
+};
 pub use reveal::{
     ObjectRevealOutcome, ObjectRevealRequest, OnDemandReveal, RevealOptions, RevealOutcome,
     RevealRequest, RevealedOccurrence,
 };
 pub use verify::{
     DEFAULT_STREAMING_CHUNK_BYTES, DetectorCatalog, InMemoryDetectorCatalog, SpanVerifyStatus,
-    UnsupportedDetectorError, extract_flat_file_range, verify_live_span,
+    UnsupportedDetectorError, UserSigBoundary, UserSignatureSpec, extract_flat_file_range,
+    verify_live_span,
 };

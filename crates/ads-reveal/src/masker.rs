@@ -6,18 +6,22 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use ads_mask::{MaskConfig, mask_str};
-use ads_pack::Detector;
 use ads_types::{Hmac256, Locator, ObjectFlags, SourceFingerprint};
-use ads_validate::{CustomValidator, DictionaryProvider};
+use ads_validate::CustomValidator;
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
 use crate::key::{KeyLookup, LedgerMasterKey};
 use crate::verify::{
-    DEFAULT_STREAMING_CHUNK_BYTES, DetectorCatalog, SpanVerifyStatus, StreamTarget,
-    extract_flat_file_range, stream_find_matching_spans, verify_live_span,
+    DEFAULT_STREAMING_CHUNK_BYTES, DetectorCatalog, ResolvedCatalogRule, SpanVerifyStatus,
+    StreamTarget, WindowVerifyError, extract_flat_file_range, lookup_catalog_rule,
+    stream_find_matching_spans, verify_file_span_window, verify_live_rule_span,
 };
+
+/// Default file size threshold in bytes above which [`TransactionalMasker::mask_batch`]
+/// switches to bounded-memory streaming verification and commit (`4 MiB`).
+pub const STREAMING_MASK_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Single masking target inside a [`TransactionalMasker`] batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,6 +113,10 @@ pub struct MaskOptions<'a> {
     pub before_commit: Option<&'a dyn Fn(&Path)>,
     /// Optional chunk size override for `LOCATORS_TRUNCATED` streaming passes.
     pub streaming_chunk_bytes: Option<usize>,
+    /// Optional file size threshold override (in bytes) above which [`TransactionalMasker::mask_batch`]
+    /// switches to bounded-memory streaming verification and commit (`None` uses
+    /// [`STREAMING_MASK_THRESHOLD_BYTES`]).
+    pub streaming_mask_threshold_bytes: Option<u64>,
 }
 
 impl fmt::Debug for MaskOptions<'_> {
@@ -118,6 +126,10 @@ impl fmt::Debug for MaskOptions<'_> {
             .field("has_custom_validator", &self.custom_validator.is_some())
             .field("has_before_commit_hook", &self.before_commit.is_some())
             .field("streaming_chunk_bytes", &self.streaming_chunk_bytes)
+            .field(
+                "streaming_mask_threshold_bytes",
+                &self.streaming_mask_threshold_bytes,
+            )
             .finish()
     }
 }
@@ -157,18 +169,16 @@ pub enum MaskOutcome {
 }
 
 struct PreparedItem<'a> {
-    detector: &'a Detector,
-    dictionaries: Option<&'a dyn DictionaryProvider>,
+    rule: ResolvedCatalogRule<'a>,
     master_key: LedgerMasterKey,
     expected_value_hmac: Hmac256,
     mask_config: MaskConfig,
-    start: usize,
-    end: usize,
+    start: u64,
+    end: u64,
 }
 
 struct ResolvedTruncatedTarget<'a> {
-    detector: &'a Detector,
-    dictionaries: Option<&'a dyn DictionaryProvider>,
+    rule: ResolvedCatalogRule<'a>,
     master_key: LedgerMasterKey,
     expected_value_hmac: Hmac256,
     mask_config: MaskConfig,
@@ -269,8 +279,58 @@ impl TransactionalMasker {
             Err(outcome) => return outcome,
         };
 
-        // Step (a): Resolve symlinks, enforce nlink == 1, read bytes and snapshot SourceFingerprint.
-        let mut snapshot = match resolve_and_snapshot_source(file_path) {
+        // Step (a): Resolve symlinks, enforce nlink == 1, inspect metadata before reading.
+        let (resolved_path, meta, file) = match resolve_and_open_source(file_path) {
+            Ok(opened) => opened,
+            Err(outcome) => return outcome,
+        };
+
+        let threshold = options
+            .streaming_mask_threshold_bytes
+            .unwrap_or(STREAMING_MASK_THRESHOLD_BYTES);
+
+        if meta.len() > threshold {
+            let mut snapshot = match snapshot_streaming(resolved_path, meta, file) {
+                Ok(s) => s,
+                Err(outcome) => return outcome,
+            };
+
+            if prepared.is_empty() {
+                drop(snapshot.file);
+                return MaskOutcome::Masked {
+                    resolved_path: snapshot.resolved_path,
+                    replaced_count: 0,
+                    used_streaming_pass: false,
+                    new_fingerprint: snapshot.fingerprint,
+                };
+            }
+
+            // Step (c)-(d): Windowed 4-step verification and replacement planning without read_to_end.
+            let mut replacements = match verify_and_build_streaming_replacements(
+                &mut snapshot.file,
+                snapshot.fingerprint.size_bytes,
+                &prepared,
+                options.custom_validator,
+            ) {
+                Ok(r) => r,
+                Err(outcome) => return outcome,
+            };
+            drop(snapshot.file);
+
+            replacements.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.end.cmp(&b.end)));
+
+            // Step (e): Optional test hook + re-verify SourceFingerprint + atomic streaming commit.
+            return commit_streaming(
+                &snapshot.resolved_path,
+                &snapshot.meta,
+                &snapshot.fingerprint,
+                &replacements,
+                false,
+                options.before_commit,
+            );
+        }
+
+        let mut snapshot = match snapshot_in_memory(resolved_path, meta, file) {
             Ok(s) => s,
             Err(outcome) => return outcome,
         };
@@ -364,11 +424,12 @@ impl TransactionalMasker {
             };
         }
 
-        commit_truncated_streaming(
+        commit_streaming(
             &snapshot.resolved_path,
             &snapshot.meta,
             &snapshot.fingerprint,
             &replacements,
+            true,
             options.before_commit,
         )
     }
@@ -402,26 +463,22 @@ fn prepare_batch_items<'a>(
 ) -> Result<Vec<PreparedItem<'a>>, MaskOutcome> {
     let mut prepared = Vec::with_capacity(items.len());
     for (item, &(raw_start, raw_end)) in items.iter().zip(raw_ranges) {
-        let Some((detector, dictionaries)) = catalog.get_detector(&item.detector_key) else {
+        let Some(rule) = lookup_catalog_rule(catalog, &item.detector_key) else {
             return Err(MaskOutcome::DetectorNotFound);
         };
-        if detector.pattern.is_pcre2() {
+        if rule.is_pcre2() {
             return Err(MaskOutcome::UnsupportedDetector);
         }
         let Some(master_key) = keys.lookup_key(&item.key_id) else {
             return Err(MaskOutcome::AbortedKeyUnavailable);
         };
-        let (Ok(start), Ok(end)) = (usize::try_from(raw_start), usize::try_from(raw_end)) else {
-            return Err(MaskOutcome::AbortedSourceModified);
-        };
         prepared.push(PreparedItem {
-            detector,
-            dictionaries,
+            rule,
             master_key,
             expected_value_hmac: item.expected_value_hmac,
-            mask_config: item.mask_config.unwrap_or(detector.mask_default),
-            start,
-            end,
+            mask_config: item.mask_config.unwrap_or_else(|| rule.mask_default()),
+            start: raw_start,
+            end: raw_end,
         });
     }
     Ok(prepared)
@@ -434,11 +491,13 @@ fn verify_batch_items(
 ) -> Result<(), MaskOutcome> {
     let mut saw_unverified_plugin = false;
     for item in prepared {
-        match verify_live_span(
+        let (Ok(start), Ok(end)) = (usize::try_from(item.start), usize::try_from(item.end)) else {
+            return Err(MaskOutcome::AbortedSourceModified);
+        };
+        match verify_live_rule_span(
             file_bytes,
-            item.start..item.end,
-            item.detector,
-            item.dictionaries,
+            start..end,
+            item.rule,
             custom_validator,
             &item.master_key,
             item.expected_value_hmac,
@@ -467,14 +526,64 @@ fn build_batch_replacements(
 ) -> Result<Vec<PlannedReplacement>, MaskOutcome> {
     let mut replacements = Vec::with_capacity(prepared.len());
     for item in prepared {
-        let Ok(live_str) = std::str::from_utf8(&file_bytes[item.start..item.end]) else {
+        let (Ok(start), Ok(end)) = (usize::try_from(item.start), usize::try_from(item.end)) else {
+            return Err(MaskOutcome::AbortedSourceModified);
+        };
+        let Ok(live_str) = std::str::from_utf8(&file_bytes[start..end]) else {
             return Err(MaskOutcome::AbortedSourceModified);
         };
         replacements.push(PlannedReplacement {
-            start: item.start,
-            end: item.end,
+            start,
+            end,
             replacement: mask_str(live_str, &item.mask_config),
         });
+    }
+    Ok(replacements)
+}
+
+fn verify_and_build_streaming_replacements(
+    file: &mut File,
+    file_len: u64,
+    prepared: &[PreparedItem<'_>],
+    custom_validator: Option<&dyn CustomValidator>,
+) -> Result<Vec<TruncatedReplacement>, MaskOutcome> {
+    let mut saw_unverified_plugin = false;
+    let mut replacements = Vec::with_capacity(prepared.len());
+    for item in prepared {
+        match verify_file_span_window(
+            file,
+            file_len,
+            item.start,
+            item.end,
+            item.rule,
+            custom_validator,
+            &item.master_key,
+            item.expected_value_hmac,
+        ) {
+            Ok((live_str, SpanVerifyStatus::Verified)) => {
+                replacements.push(TruncatedReplacement {
+                    start: item.start,
+                    end: item.end,
+                    replacement: mask_str(&live_str, &item.mask_config),
+                });
+            }
+            Ok((_, SpanVerifyStatus::UnverifiedPluginError)) => {
+                saw_unverified_plugin = true;
+            }
+            Ok((
+                _,
+                SpanVerifyStatus::NotAMatch
+                | SpanVerifyStatus::BoundaryBroken
+                | SpanVerifyStatus::ValueChanged,
+            )) => return Err(MaskOutcome::AbortedSourceModified),
+            Err(WindowVerifyError::UnsupportedDetector) => {
+                return Err(MaskOutcome::UnsupportedDetector);
+            }
+            Err(WindowVerifyError::Io(e)) => return Err(MaskOutcome::IoError(e.to_string())),
+        }
+    }
+    if saw_unverified_plugin {
+        return Err(MaskOutcome::AbortedUnverifiedPlugin);
     }
     Ok(replacements)
 }
@@ -486,21 +595,20 @@ fn resolve_truncated_targets<'a>(
 ) -> Result<Vec<ResolvedTruncatedTarget<'a>>, MaskOutcome> {
     let mut resolved = Vec::with_capacity(targets.len());
     for t in targets {
-        let Some((detector, dictionaries)) = catalog.get_detector(&t.detector_key) else {
+        let Some(rule) = lookup_catalog_rule(catalog, &t.detector_key) else {
             return Err(MaskOutcome::DetectorNotFound);
         };
-        if detector.pattern.is_pcre2() {
+        if rule.is_pcre2() {
             return Err(MaskOutcome::UnsupportedDetector);
         }
         let Some(master_key) = keys.lookup_key(&t.key_id) else {
             return Err(MaskOutcome::AbortedKeyUnavailable);
         };
         resolved.push(ResolvedTruncatedTarget {
-            detector,
-            dictionaries,
+            rule,
             master_key,
             expected_value_hmac: t.expected_value_hmac,
-            mask_config: t.mask_config.unwrap_or(detector.mask_default),
+            mask_config: t.mask_config.unwrap_or_else(|| rule.mask_default()),
         });
     }
     Ok(resolved)
@@ -515,15 +623,11 @@ fn find_truncated_replacements<R: Read>(
     let stream_targets: Vec<StreamTarget<'_>> = resolved_targets
         .iter()
         .enumerate()
-        .filter_map(|(idx, rt)| {
-            rt.detector.pattern.as_linear().map(|linear| StreamTarget {
-                target_index: idx,
-                detector: rt.detector,
-                linear,
-                dictionaries: rt.dictionaries,
-                master_key: &rt.master_key,
-                expected_value_hmac: rt.expected_value_hmac,
-            })
+        .map(|(idx, rt)| StreamTarget {
+            target_index: idx,
+            rule: rt.rule,
+            master_key: &rt.master_key,
+            expected_value_hmac: rt.expected_value_hmac,
         })
         .collect();
 
@@ -643,8 +747,11 @@ fn resolve_and_open_source(file_path: &Path) -> Result<(PathBuf, fs::Metadata, F
     Ok((resolved_path, opened_meta, file))
 }
 
-fn resolve_and_snapshot_source(file_path: &Path) -> Result<SourceSnapshot, MaskOutcome> {
-    let (resolved_path, meta, mut file) = resolve_and_open_source(file_path)?;
+fn snapshot_in_memory(
+    resolved_path: PathBuf,
+    meta: fs::Metadata,
+    mut file: File,
+) -> Result<SourceSnapshot, MaskOutcome> {
     let mut bytes = Zeroizing::new(Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0)));
     file.read_to_end(&mut bytes)
         .map_err(|e| MaskOutcome::IoError(e.to_string()))?;
@@ -659,10 +766,11 @@ fn resolve_and_snapshot_source(file_path: &Path) -> Result<SourceSnapshot, MaskO
     })
 }
 
-fn resolve_and_snapshot_streaming(
-    file_path: &Path,
+fn snapshot_streaming(
+    resolved_path: PathBuf,
+    meta: fs::Metadata,
+    mut file: File,
 ) -> Result<StreamingSourceSnapshot, MaskOutcome> {
-    let (resolved_path, meta, mut file) = resolve_and_open_source(file_path)?;
     let fingerprint = compute_fingerprint_streaming(&meta, &mut file)
         .map_err(|e| MaskOutcome::IoError(e.to_string()))?;
     Ok(StreamingSourceSnapshot {
@@ -671,6 +779,13 @@ fn resolve_and_snapshot_streaming(
         fingerprint,
         file,
     })
+}
+
+fn resolve_and_snapshot_streaming(
+    file_path: &Path,
+) -> Result<StreamingSourceSnapshot, MaskOutcome> {
+    let (resolved_path, meta, file) = resolve_and_open_source(file_path)?;
+    snapshot_streaming(resolved_path, meta, file)
 }
 
 fn verify_current_source_before_commit(
@@ -841,11 +956,12 @@ fn commit_masked_bytes(
     )
 }
 
-fn commit_truncated_streaming(
+fn commit_streaming(
     resolved_path: &Path,
     source_meta: &fs::Metadata,
     snapshot_fp: &SourceFingerprint,
     replacements: &[TruncatedReplacement],
+    used_streaming_pass: bool,
     before_commit: Option<&dyn Fn(&Path)>,
 ) -> MaskOutcome {
     let mut current_file =
@@ -924,7 +1040,7 @@ fn commit_truncated_streaming(
         source_meta,
         CommitSummary {
             replaced_count: replacements.len(),
-            used_streaming_pass: true,
+            used_streaming_pass,
             new_size: out_size,
             new_digest,
         },

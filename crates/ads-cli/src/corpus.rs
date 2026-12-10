@@ -179,6 +179,8 @@ pub struct CorpusReport {
     pub blocking_fp: usize,
     /// Detailed misses for `FN` and blocking `FP`.
     pub misses: Vec<CorpusMiss>,
+    /// Canonical keys of detectors that had at least one `expected` assertion in the corpus.
+    pub expected_detectors: BTreeSet<String>,
 }
 
 impl CorpusReport {
@@ -348,6 +350,7 @@ fn evaluate_case(
         .chain(case.expected.iter().filter(|exp| exp.field_index.is_none()));
 
     for exp in ordered_expected {
+        report.expected_detectors.insert(exp.detector_key.clone());
         let hit_idx = output.findings.iter().enumerate().position(|(j, f)| {
             !matched_findings[j]
                 && f.detector_key == exp.detector_key

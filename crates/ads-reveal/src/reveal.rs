@@ -2,18 +2,17 @@
 
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-use ads_pack::Detector;
 use ads_types::{Hmac256, Locator, ObjectFlags};
-use ads_validate::{CustomValidator, DictionaryProvider};
+use ads_validate::CustomValidator;
 use zeroize::Zeroizing;
 
 use crate::key::{KeyLookup, LedgerMasterKey};
 use crate::verify::{
-    ByteWindowSlice, DEFAULT_STREAMING_CHUNK_BYTES, DetectorCatalog, SpanVerifyStatus,
-    StreamTarget, extract_flat_file_range, stream_find_matching_spans, verify_live_span_window,
+    DEFAULT_STREAMING_CHUNK_BYTES, DetectorCatalog, ResolvedCatalogRule, SpanVerifyStatus,
+    StreamTarget, WindowVerifyError, extract_flat_file_range, lookup_catalog_rule,
+    stream_find_matching_spans, verify_file_span_window,
 };
 
 /// Single-locator request for [`OnDemandReveal::reveal`].
@@ -169,11 +168,11 @@ impl OnDemandReveal {
             return RevealOutcome::UnsupportedLocator;
         };
 
-        let Some((detector, dictionaries)) = catalog.get_detector(request.detector_key) else {
+        let Some(rule) = lookup_catalog_rule(catalog, request.detector_key) else {
             return RevealOutcome::DetectorNotFound;
         };
 
-        if detector.pattern.is_pcre2() {
+        if rule.is_pcre2() {
             return RevealOutcome::UnsupportedDetector;
         }
 
@@ -195,24 +194,19 @@ impl OnDemandReveal {
             Err(e) => return RevealOutcome::IoError(e.to_string()),
         };
 
-        let Some(linear) = detector.pattern.as_linear() else {
-            return RevealOutcome::UnsupportedDetector;
-        };
-
-        match reveal_windowed_span(
+        match verify_file_span_window(
             &mut file,
             file_len,
             raw_start,
             raw_end,
-            linear.max_match_bytes(),
-            detector,
-            dictionaries,
+            rule,
             custom_validator,
             &master_key,
             request.expected_value_hmac,
         ) {
             Ok((value, status)) => RevealOutcome::Revealed { value, status },
-            Err(msg) => RevealOutcome::IoError(msg),
+            Err(WindowVerifyError::UnsupportedDetector) => RevealOutcome::UnsupportedDetector,
+            Err(WindowVerifyError::Io(e)) => RevealOutcome::IoError(e.to_string()),
         }
     }
 
@@ -231,11 +225,11 @@ impl OnDemandReveal {
             }
         }
 
-        let Some((detector, dictionaries)) = catalog.get_detector(request.detector_key) else {
+        let Some(rule) = lookup_catalog_rule(catalog, request.detector_key) else {
             return ObjectRevealOutcome::DetectorNotFound;
         };
 
-        if detector.pattern.is_pcre2() {
+        if rule.is_pcre2() {
             return ObjectRevealOutcome::UnsupportedDetector;
         }
 
@@ -247,30 +241,19 @@ impl OnDemandReveal {
             .object_flags
             .contains(ObjectFlags::LOCATORS_TRUNCATED)
         {
-            return reveal_streaming(request, detector, dictionaries, &master_key, options);
+            return reveal_streaming(request, rule, &master_key, options);
         }
 
-        reveal_direct_locators(
-            request,
-            detector,
-            dictionaries,
-            &master_key,
-            options.custom_validator,
-        )
+        reveal_direct_locators(request, rule, &master_key, options.custom_validator)
     }
 }
 
 fn reveal_streaming(
     request: &ObjectRevealRequest<'_>,
-    detector: &Detector,
-    dictionaries: Option<&dyn DictionaryProvider>,
+    rule: ResolvedCatalogRule<'_>,
     master_key: &LedgerMasterKey,
     options: &RevealOptions<'_>,
 ) -> ObjectRevealOutcome {
-    let Some(linear) = detector.pattern.as_linear() else {
-        return ObjectRevealOutcome::UnsupportedDetector;
-    };
-
     let resolved_path = match fs::canonicalize(request.file_path) {
         Ok(p) => p,
         Err(e) => return ObjectRevealOutcome::IoError(e.to_string()),
@@ -283,9 +266,7 @@ fn reveal_streaming(
 
     let targets = [StreamTarget {
         target_index: 0,
-        detector,
-        linear,
-        dictionaries,
+        rule,
         master_key,
         expected_value_hmac: request.expected_value_hmac,
     }];
@@ -318,15 +299,10 @@ fn reveal_streaming(
 
 fn reveal_direct_locators(
     request: &ObjectRevealRequest<'_>,
-    detector: &Detector,
-    dictionaries: Option<&dyn DictionaryProvider>,
+    rule: ResolvedCatalogRule<'_>,
     master_key: &LedgerMasterKey,
     custom_validator: Option<&dyn CustomValidator>,
 ) -> ObjectRevealOutcome {
-    let Some(linear) = detector.pattern.as_linear() else {
-        return ObjectRevealOutcome::UnsupportedDetector;
-    };
-
     let resolved_path = match fs::canonicalize(request.file_path) {
         Ok(p) => p,
         Err(e) => return ObjectRevealOutcome::IoError(e.to_string()),
@@ -346,14 +322,12 @@ fn reveal_direct_locators(
         let Some((raw_start, raw_end)) = extract_flat_file_range(loc) else {
             return ObjectRevealOutcome::UnsupportedLocator;
         };
-        match reveal_windowed_span(
+        match verify_file_span_window(
             &mut file,
             file_len,
             raw_start,
             raw_end,
-            linear.max_match_bytes(),
-            detector,
-            dictionaries,
+            rule,
             custom_validator,
             master_key,
             request.expected_value_hmac,
@@ -364,7 +338,10 @@ fn reveal_direct_locators(
                 value,
                 status,
             }),
-            Err(msg) => return ObjectRevealOutcome::IoError(msg),
+            Err(WindowVerifyError::UnsupportedDetector) => {
+                return ObjectRevealOutcome::UnsupportedDetector;
+            }
+            Err(WindowVerifyError::Io(e)) => return ObjectRevealOutcome::IoError(e.to_string()),
         }
     }
 
@@ -373,78 +350,5 @@ fn reveal_direct_locators(
     ObjectRevealOutcome::Revealed {
         occurrences,
         used_streaming_pass: false,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn reveal_windowed_span(
-    file: &mut File,
-    file_len: u64,
-    raw_start: u64,
-    raw_end: u64,
-    max_match_bytes: usize,
-    detector: &Detector,
-    dictionaries: Option<&dyn DictionaryProvider>,
-    custom_validator: Option<&dyn CustomValidator>,
-    master_key: &LedgerMasterKey,
-    expected_value_hmac: Hmac256,
-) -> Result<(Zeroizing<String>, SpanVerifyStatus), String> {
-    if raw_start > raw_end || raw_end > file_len {
-        return Ok((Zeroizing::new(String::new()), SpanVerifyStatus::NotAMatch));
-    }
-
-    let span_len = raw_end - raw_start;
-    if span_len > max_match_bytes as u64 {
-        // Beyond max_match_bytes, anchored L0 match is impossible; read at most 0 bytes for span
-        // (avoid allocating multi-GB buffers for bogus locators).
-        return Ok((Zeroizing::new(String::new()), SpanVerifyStatus::NotAMatch));
-    }
-
-    let window_start = raw_start.saturating_sub(4);
-    let window_end = raw_end.saturating_add(4).min(file_len);
-    let window_len = usize::try_from(window_end - window_start).map_err(|e| e.to_string())?;
-
-    file.seek(SeekFrom::Start(window_start))
-        .map_err(|e| e.to_string())?;
-    let mut window_bytes = Zeroizing::new(Vec::with_capacity(window_len));
-    file.by_ref()
-        .take(window_end - window_start)
-        .read_to_end(&mut window_bytes)
-        .map_err(|e| e.to_string())?;
-
-    let span_start = usize::try_from(raw_start - window_start).map_err(|e| e.to_string())?;
-    let span_end = usize::try_from(raw_end - window_start).map_err(|e| e.to_string())?;
-
-    let window = ByteWindowSlice {
-        bytes: &window_bytes,
-        span: span_start..span_end,
-        at_file_start: window_start == 0,
-        at_file_end: window_end == file_len,
-    };
-
-    let status = verify_live_span_window(
-        &window,
-        detector,
-        dictionaries,
-        custom_validator,
-        master_key,
-        expected_value_hmac,
-    )
-    .map_err(|_| String::from("unsupported pcre2 detector"))?;
-
-    Ok((
-        extract_span_string(&window_bytes, span_start, span_end),
-        status,
-    ))
-}
-
-fn extract_span_string(bytes: &[u8], start: usize, end: usize) -> Zeroizing<String> {
-    if start <= end && end <= bytes.len() {
-        match std::str::from_utf8(&bytes[start..end]) {
-            Ok(s) => Zeroizing::new(String::from(s)),
-            Err(_) => Zeroizing::new(String::from_utf8_lossy(&bytes[start..end]).into_owned()),
-        }
-    } else {
-        Zeroizing::new(String::new())
     }
 }

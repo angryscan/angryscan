@@ -115,6 +115,205 @@ fn all_five_normalizer_variants_v1() {
 }
 
 #[test]
+fn new_unicode_normalizer_variants_v1() {
+    assert_eq!(NORMALIZER_VERSION_V1, 1);
+
+    // StripSeparatorsLower: Latin, Cyrillic, ASCII separators, preserved non-separator control chars, multi-char lowercase.
+    assert_eq!(
+        Normalizer::StripSeparatorsLower.normalize("DE89 3704-0044 0532 0130 00"),
+        "de89370400440532013000"
+    );
+    assert_eq!(
+        Normalizer::StripSeparatorsLower.normalize("А 123 ВС-77"),
+        "а123вс77"
+    );
+    assert_eq!(
+        Normalizer::StripSeparatorsLower.normalize(" 42\t76-38_00.12/34(56)79\n"),
+        "4276380012345679\n"
+    );
+    assert_eq!(
+        Normalizer::StripSeparatorsLower.normalize("İSTANBUL-01"),
+        "i\u{307}stanbul01"
+    );
+    assert_eq!(Normalizer::StripSeparatorsLower.normalize(""), "");
+
+    // UnicodeLowerCollapseWs: trims outer whitespace, collapses Unicode whitespace runs to ' ', lowercases Unicode.
+    assert_eq!(
+        Normalizer::UnicodeLowerCollapseWs.normalize("  ИВАНОВ   Иван\tИванович "),
+        "иванов иван иванович"
+    );
+    assert_eq!(
+        Normalizer::UnicodeLowerCollapseWs
+            .normalize("\u{00A0}\t  ИВАНОВ\u{2003}\n  Иван\u{00A0}\u{2003} "),
+        "иванов иван"
+    );
+    assert_eq!(
+        Normalizer::UnicodeLowerCollapseWs.normalize(" İSTANBUL  TEST "),
+        "i\u{307}stanbul test"
+    );
+    assert_eq!(Normalizer::UnicodeLowerCollapseWs.normalize(""), "");
+    assert_eq!(
+        Normalizer::UnicodeLowerCollapseWs.normalize(" \t\n\u{00A0}\u{2003} "),
+        ""
+    );
+}
+
+#[test]
+fn new_normalizers_produce_matching_value_hmac() {
+    let master_key = [0x77u8; 32];
+    let key_id = compute_key_id(&master_key);
+
+    // StripSeparatorsLower
+    let iban_upper = Normalizer::StripSeparatorsLower.normalize("DE89 3704-0044 0532 0130 00");
+    let iban_lower = Normalizer::StripSeparatorsLower.normalize("de89370400440532013000");
+    assert_eq!(
+        compute_value_hmac(
+            &master_key,
+            &key_id,
+            "finance.iban",
+            NORMALIZER_VERSION_V1,
+            iban_upper.as_bytes()
+        ),
+        compute_value_hmac(
+            &master_key,
+            &key_id,
+            "finance.iban",
+            NORMALIZER_VERSION_V1,
+            iban_lower.as_bytes()
+        )
+    );
+
+    // UnicodeLowerCollapseWs
+    let name_padded = Normalizer::UnicodeLowerCollapseWs.normalize("  ИВАНОВ   Иван\tИванович ");
+    let name_clean = Normalizer::UnicodeLowerCollapseWs.normalize("иванов иван иванович");
+    assert_eq!(
+        compute_value_hmac(
+            &master_key,
+            &key_id,
+            "ru.full_name",
+            NORMALIZER_VERSION_V1,
+            name_padded.as_bytes()
+        ),
+        compute_value_hmac(
+            &master_key,
+            &key_id,
+            "ru.full_name",
+            NORMALIZER_VERSION_V1,
+            name_clean.as_bytes()
+        )
+    );
+
+    // UserSignature canonicalization contract:
+    // case_insensitive = true -> UnicodeLowerCollapseWs; case_insensitive = false -> Raw.
+    let insensitive_upper = Normalizer::UnicodeLowerCollapseWs.normalize("СЕКРЕТ");
+    let insensitive_lower = Normalizer::UnicodeLowerCollapseWs.normalize("секрет");
+    assert_eq!(
+        compute_value_hmac(
+            &master_key,
+            &key_id,
+            "user.sig.secret",
+            NORMALIZER_VERSION_V1,
+            insensitive_upper.as_bytes()
+        ),
+        compute_value_hmac(
+            &master_key,
+            &key_id,
+            "user.sig.secret",
+            NORMALIZER_VERSION_V1,
+            insensitive_lower.as_bytes()
+        )
+    );
+    let exact_upper = Normalizer::Raw.normalize("СЕКРЕТ");
+    let exact_lower = Normalizer::Raw.normalize("секрет");
+    assert_ne!(
+        compute_value_hmac(
+            &master_key,
+            &key_id,
+            "user.sig.secret",
+            NORMALIZER_VERSION_V1,
+            exact_upper.as_bytes()
+        ),
+        compute_value_hmac(
+            &master_key,
+            &key_id,
+            "user.sig.secret",
+            NORMALIZER_VERSION_V1,
+            exact_lower.as_bytes()
+        )
+    );
+}
+
+#[test]
+fn new_normalizers_deduplicate_in_aggregator() {
+    let master_key = [0x77u8; 32];
+    let key_id = compute_key_id(&master_key);
+    let mut agg = ValueAggregator::new(master_key, key_id);
+
+    let record_pair = |agg: &mut ValueAggregator,
+                       id: u16,
+                       key: &str,
+                       norm: Normalizer,
+                       first: &str,
+                       second: &str| {
+        let h1 = agg.record(FindingInput {
+            detector_id: DetectorId(id),
+            detector_key: key,
+            severity: Severity::High,
+            normalizer: norm,
+            normalizer_version: NORMALIZER_VERSION_V1,
+            raw_value: first,
+            masked_preview: MaskedPreview::new("***"),
+            locator: Locator::file_byte_range("file:///sample.txt", 0, first.len() as u64),
+            confidence_bp: 9500,
+            flags: FindingFlags::EMPTY,
+        });
+        let h2 = agg.record(FindingInput {
+            detector_id: DetectorId(id),
+            detector_key: key,
+            severity: Severity::High,
+            normalizer: norm,
+            normalizer_version: NORMALIZER_VERSION_V1,
+            raw_value: second,
+            masked_preview: MaskedPreview::new("***"),
+            locator: Locator::file_byte_range("file:///sample.txt", 100, 100 + second.len() as u64),
+            confidence_bp: 9500,
+            flags: FindingFlags::EMPTY,
+        });
+        assert_eq!(h1, h2);
+        h1
+    };
+
+    let h_iban = record_pair(
+        &mut agg,
+        0,
+        "finance.iban",
+        Normalizer::StripSeparatorsLower,
+        "DE89 3704-0044 0532 0130 00",
+        "de89370400440532013000",
+    );
+    let h_ru_reg = record_pair(
+        &mut agg,
+        1,
+        "ru.vehicle_reg",
+        Normalizer::StripSeparatorsLower,
+        "А 123 ВС-77",
+        "а123вс77",
+    );
+    let h_name = record_pair(
+        &mut agg,
+        2,
+        "ru.full_name",
+        Normalizer::UnicodeLowerCollapseWs,
+        "  ИВАНОВ   Иван\tИванович ",
+        "иванов\u{00A0}иван\u{2003}иванович",
+    );
+
+    assert_eq!(agg.distinct_value(&h_iban).unwrap().total_count, 2);
+    assert_eq!(agg.distinct_value(&h_ru_reg).unwrap().total_count, 2);
+    assert_eq!(agg.distinct_value(&h_name).unwrap().total_count, 2);
+}
+
+#[test]
 fn value_hmac_injectivity_and_domain_separation() {
     let master_key = [0x42u8; 32];
     let key_id_a = compute_key_id(&master_key);

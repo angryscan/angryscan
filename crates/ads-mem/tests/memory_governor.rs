@@ -10,9 +10,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ads_mem::{
-    AdmissionError, AntiBombLimits, ContainerAdmissionGate, ContainerQuotaGuard, LeaseOutcome,
-    MemoryGovernor, MemoryPlan, MemoryProfile, PoolCapacities, PoolError, PoolKind, QuotaError,
-    read_cgroup_v2_memory_max,
+    AdmissionError, AntiBombLimits, BALANCED_MAX_BUDGET_BYTES, ContainerAdmissionGate,
+    ContainerQuotaGuard, LeaseOutcome, MemoryGovernor, MemoryPlan, MemoryProfile, PoolCapacities,
+    PoolError, PoolKind, QuotaError, detect_host_ram_bytes, read_cgroup_v2_memory_max,
 };
 use tempfile::TempDir;
 
@@ -627,4 +627,38 @@ fn review_regression_guards_f1_f3_f4_f5_f6() {
     drop(permit);
     let permit2 = gov.admission_gate().admit_root_container().unwrap();
     drop(permit2);
+}
+
+#[test]
+fn detect_host_ram_bytes_returns_nonzero_on_supported_os() {
+    let detected = detect_host_ram_bytes();
+    if cfg!(any(target_os = "linux", windows, target_os = "macos")) {
+        let bytes = detected.expect("detect_host_ram_bytes() should return Some on supported OS");
+        assert!(bytes > 0, "detected host RAM must be > 0, got {bytes}");
+    }
+}
+
+#[test]
+fn memory_governor_from_system_balanced_produces_valid_plan() {
+    let gov = MemoryGovernor::from_system(MemoryProfile::Balanced);
+    let plan = gov.plan();
+
+    assert_eq!(plan.profile, MemoryProfile::Balanced);
+    assert!(plan.host_ram_bytes > 0);
+    if let Some(detected) = detect_host_ram_bytes() {
+        assert_eq!(plan.host_ram_bytes, detected);
+    }
+
+    let expected_ceiling = plan
+        .host_ram_bytes
+        .min(plan.cgroup_v2_max_bytes.unwrap_or(u64::MAX));
+    assert_eq!(plan.effective_ceiling_bytes, expected_ceiling);
+    assert!(plan.effective_ceiling_bytes > 0);
+    assert!(plan.total_budget_bytes > 0);
+    assert!(plan.total_budget_bytes <= plan.effective_ceiling_bytes);
+    assert!(plan.total_budget_bytes <= BALANCED_MAX_BUDGET_BYTES);
+    assert!(plan.pools.compute_scratch > 0);
+    assert!(plan.pools.chunk_slab_arena > 0);
+    assert!(plan.pools.container_state > 0);
+    assert!(plan.pools.findings_stream > 0);
 }

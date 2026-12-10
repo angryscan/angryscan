@@ -40,6 +40,17 @@ pub enum Normalizer {
     TrimWhitespace,
     /// Removes ASCII separators `' '`, `'\t'`, `'-'`, `'_'`, `'.'`, `'/'`, `'('`, `')'`.
     StripSeparators,
+    /// Removes ASCII separators (`' '`, `'\t'`, `'-'`, `'_'`, `'.'`, `'/'`, `'('`, `')'`) and
+    /// converts all remaining characters to lowercase via full Unicode [`char::to_lowercase`].
+    StripSeparatorsLower,
+    /// Trims leading and trailing Unicode whitespace (`char::is_whitespace`), collapses each
+    /// internal run of Unicode whitespace into a single ASCII space `' '`, and converts all
+    /// remaining characters to lowercase via full Unicode [`char::to_lowercase`].
+    UnicodeLowerCollapseWs,
+}
+
+const fn is_ascii_separator(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '-' | '_' | '.' | '/' | '(' | ')')
 }
 
 impl Normalizer {
@@ -53,8 +64,30 @@ impl Normalizer {
             Self::TrimWhitespace => String::from(input.trim()),
             Self::StripSeparators => input
                 .chars()
-                .filter(|&c| !matches!(c, ' ' | '\t' | '-' | '_' | '.' | '/' | '(' | ')'))
+                .filter(|&ch| !is_ascii_separator(ch))
                 .collect(),
+            Self::StripSeparatorsLower => {
+                let mut out = String::with_capacity(input.len());
+                for ch in input.chars() {
+                    if !is_ascii_separator(ch) {
+                        out.extend(ch.to_lowercase());
+                    }
+                }
+                out
+            }
+            Self::UnicodeLowerCollapseWs => {
+                let trimmed = input.trim();
+                let mut out = String::with_capacity(trimmed.len());
+                for word in trimmed.split_whitespace() {
+                    if !out.is_empty() {
+                        out.push(' ');
+                    }
+                    for ch in word.chars() {
+                        out.extend(ch.to_lowercase());
+                    }
+                }
+                out
+            }
         }
     }
 }

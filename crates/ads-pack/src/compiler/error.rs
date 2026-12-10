@@ -74,6 +74,20 @@ pub enum CompileError {
         /// Error details.
         details: String,
     },
+    /// Required Fluent locale file (`locales/<locale>.ftl`) is missing when `require_locales` is enabled.
+    MissingLocaleFile {
+        /// Missing BCP-47 locale tag (`"ru"` or `"en"`).
+        locale: String,
+    },
+    /// Required Fluent detector localization message is missing or has an empty value.
+    MissingLocaleKey {
+        /// Locale tag (`"ru"` or `"en"`).
+        locale: String,
+        /// Canonical detector key.
+        detector_key: String,
+        /// Missing or empty Fluent message identifier.
+        message_id: String,
+    },
     /// Detector failed the L0 test vector gate (`tp` or `fp`).
     TestVectorGateFailed {
         /// Detector key.
@@ -154,6 +168,19 @@ impl fmt::Display for CompileError {
             }
             Self::InvalidLocale { file, details } => {
                 write!(f, "invalid locale file {}: {details}", file.display())
+            }
+            Self::MissingLocaleFile { locale } => {
+                write!(f, "missing required locale file 'locales/{locale}.ftl'")
+            }
+            Self::MissingLocaleKey {
+                locale,
+                detector_key,
+                message_id,
+            } => {
+                write!(
+                    f,
+                    "missing or empty Fluent message '{message_id}' in locale '{locale}' for detector '{detector_key}'"
+                )
             }
             Self::TestVectorGateFailed {
                 detector_key,

@@ -23,9 +23,10 @@ pub use dict::{
     DictionaryProvider, FstSet, FstSetRef, InMemoryDictionaryProvider, NoopDictionaryProvider,
 };
 pub use structural::{
-    validate_calendar_date, validate_calendar_date_range, validate_jwt_header,
-    validate_not_degenerate, validate_numeric_range, validate_pem_block, validate_secret_quality,
-    validate_sequence_quality, validate_shannon_entropy, validate_token_set, validate_token_stats,
+    validate_calendar_date, validate_calendar_date_range, validate_fst_set_member,
+    validate_jwt_header, validate_not_degenerate, validate_numeric_range, validate_pem_block,
+    validate_secret_quality, validate_sequence_quality, validate_shannon_entropy,
+    validate_token_set, validate_token_stats,
 };
 pub use types::{
     Base58Alphabet, Crc16Variant, CustomValidator, DateOrder, MAX_ANY_OF_DEPTH,

@@ -11,11 +11,12 @@ use std::time::{Duration, Instant};
 
 use ads_detect::{DetectionPlan, DetectionScratch, PlanOptions, ScratchBudget, scan_text_striped};
 use ads_pack::compiler::{
-    BuildOptions, SigningSource, build_pack_to_file, load_pack_source, read_signing_key_file,
+    BuildOptions, PackCompileOptions, SigningSource, build_pack_to_file,
+    load_pack_source_with_options, read_signing_key_file,
 };
 use ads_pack::{
     OverlayDiagnostic, Pack, PackLoadLimits, PackSourceKind, RecognizerSpec, TrustStore,
-    compute_pack_key_id, parse_pubkey_hex,
+    compute_pack_key_id, parse_pubkeys_text,
 };
 use ads_pattern::{BoundarySpec, Dialect};
 use ads_types::Severity;
@@ -155,20 +156,23 @@ pub enum PackCommand {
         /// One or more signed `.adspack` files.
         #[arg(long, num_args = 1.., required = true)]
         packs: Vec<PathBuf>,
-        /// Path to the 64-char hex Ed25519 public key file.
-        #[arg(long)]
-        pubkey: PathBuf,
+        /// Path to a 64-char hex Ed25519 public key file or directory of `*.pub` files.
+        #[arg(long, required = true, action = clap::ArgAction::Append)]
+        pubkey: Vec<PathBuf>,
         /// Optional `.jsonl` file or directory containing `*.jsonl` test cases.
         #[arg(long)]
         corpus: Option<PathBuf>,
+        /// Require every active detector in the compiled `DetectionPlan` to have >= 1 `expected` corpus case.
+        #[arg(long, requires = "corpus")]
+        require_full_coverage: bool,
     },
     /// Verify and inspect metadata and detectors of a signed `.adspack`.
     Inspect {
         /// Path to the `.adspack` file.
         pack: PathBuf,
-        /// Path to the 64-char hex Ed25519 public key file.
-        #[arg(long)]
-        pubkey: PathBuf,
+        /// Path to a 64-char hex Ed25519 public key file or directory of `*.pub` files.
+        #[arg(long, required = true, action = clap::ArgAction::Append)]
+        pubkey: Vec<PathBuf>,
         /// Output format (`text` or `json`).
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
@@ -177,9 +181,9 @@ pub enum PackCommand {
     Export {
         /// Path to the `.adspack` file.
         pack: PathBuf,
-        /// Path to the 64-char hex Ed25519 public key file.
-        #[arg(long)]
-        pubkey: PathBuf,
+        /// Path to a 64-char hex Ed25519 public key file or directory of `*.pub` files.
+        #[arg(long, required = true, action = clap::ArgAction::Append)]
+        pubkey: Vec<PathBuf>,
         /// Target regex dialect.
         #[arg(long, value_enum)]
         dialect: ExportDialect,
@@ -192,9 +196,9 @@ pub enum PackCommand {
         /// One or more signed `.adspack` files.
         #[arg(long, num_args = 1.., required = true)]
         packs: Vec<PathBuf>,
-        /// Path to the 64-char hex Ed25519 public key file.
-        #[arg(long)]
-        pubkey: PathBuf,
+        /// Path to a 64-char hex Ed25519 public key file or directory of `*.pub` files.
+        #[arg(long, required = true, action = clap::ArgAction::Append)]
+        pubkey: Vec<PathBuf>,
         /// Input file path to scan.
         #[arg(long)]
         input: PathBuf,
@@ -241,7 +245,8 @@ pub fn execute(cli: Cli) -> Result<(), Box<dyn Error>> {
                 packs,
                 pubkey,
                 corpus,
-            } => cmd_test(&packs, &pubkey, corpus.as_deref()),
+                require_full_coverage,
+            } => cmd_test(&packs, &pubkey, corpus.as_deref(), require_full_coverage),
             PackCommand::Inspect {
                 pack,
                 pubkey,
@@ -294,7 +299,12 @@ fn cmd_validate(dir: &Path) -> Result<(), Box<dyn Error>> {
     let mut total_warnings = 0usize;
 
     for pack_dir in &pack_dirs {
-        let source = load_pack_source(pack_dir, None)?;
+        let source = load_pack_source_with_options(
+            pack_dir,
+            PackCompileOptions {
+                require_locales: true,
+            },
+        )?;
         let l1 = run_l1_gate(&source)?;
 
         for warning in &source.warnings {
@@ -340,7 +350,12 @@ fn cmd_build(
     pack_version: Option<&Version>,
 ) -> Result<(), Box<dyn Error>> {
     // Run mandatory L0 + L1 gates BEFORE signing or writing any output file.
-    let source = load_pack_source(dir, pack_version)?;
+    let source = load_pack_source_with_options(
+        dir,
+        PackCompileOptions {
+            require_locales: true,
+        },
+    )?;
     let l1 = run_l1_gate(&source)?;
 
     let signing_source = if key_opts.ephemeral_dev_key {
@@ -361,6 +376,7 @@ fn cmd_build(
             pack_version_override: pack_version,
             signing_source,
             pubkey_out,
+            require_locales: true,
         },
     )?;
 
@@ -388,8 +404,13 @@ fn cmd_build(
     Ok(())
 }
 
-fn cmd_test(packs: &[PathBuf], pubkey: &Path, corpus: Option<&Path>) -> Result<(), Box<dyn Error>> {
-    let loaded = load_verified_packs(packs, pubkey)?;
+fn cmd_test(
+    packs: &[PathBuf],
+    pubkeys: &[PathBuf],
+    corpus: Option<&Path>,
+    require_full_coverage: bool,
+) -> Result<(), Box<dyn Error>> {
+    let loaded = load_verified_packs(packs, pubkeys)?;
     let sources: Vec<(PackSourceKind, Arc<Pack>)> = loaded
         .iter()
         .cloned()
@@ -440,6 +461,27 @@ fn cmd_test(packs: &[PathBuf], pubkey: &Path, corpus: Option<&Path>) -> Result<(
                 report.summary.fn_count, report.blocking_fp
             ))));
         }
+
+        if require_full_coverage {
+            let mut uncovered: Vec<&str> = plan
+                .detectors()
+                .iter()
+                .map(|d| d.detector.key.as_str())
+                .filter(|key| !report.expected_detectors.contains(*key))
+                .collect();
+            uncovered.sort_unstable();
+            if !uncovered.is_empty() {
+                eprintln!(
+                    "corpus coverage gate failed: {} uncovered active detector(s): {}",
+                    uncovered.len(),
+                    uncovered.join(", ")
+                );
+                return Err(Box::new(SimpleError(format!(
+                    "corpus full coverage gate failed: uncovered active detectors: {}",
+                    uncovered.join(", ")
+                ))));
+            }
+        }
     } else {
         println!(
             "verified {} pack(s), compiled DetectionPlan with {} active detectors:",
@@ -487,10 +529,10 @@ struct InspectPackReport<'a> {
 
 fn cmd_inspect(
     pack_path: &Path,
-    pubkey: &Path,
+    pubkeys: &[PathBuf],
     format: OutputFormat,
 ) -> Result<(), Box<dyn Error>> {
-    let trust = build_trust_store(pubkey)?;
+    let trust = build_trust_store(pubkeys)?;
     let pack = Pack::load_file(pack_path, &trust, &PackLoadLimits::default())?;
     let key_id = hex::encode(pack.key_id());
 
@@ -580,11 +622,11 @@ struct ExportPackReport {
 
 fn cmd_export(
     pack_path: &Path,
-    pubkey: &Path,
+    pubkeys: &[PathBuf],
     dialect: Dialect,
     format: OutputFormat,
 ) -> Result<(), Box<dyn Error>> {
-    let trust = build_trust_store(pubkey)?;
+    let trust = build_trust_store(pubkeys)?;
     let pack = Pack::load_file(pack_path, &trust, &PackLoadLimits::default())?;
 
     let mut entries = Vec::with_capacity(pack.detector_count());
@@ -657,7 +699,7 @@ fn cmd_export(
 
 fn cmd_bench(
     packs: &[PathBuf],
-    pubkey: &Path,
+    pubkeys: &[PathBuf],
     input: &Path,
     iterations: usize,
 ) -> Result<(), Box<dyn Error>> {
@@ -669,7 +711,7 @@ fn cmd_bench(
         ))));
     }
 
-    let loaded = load_verified_packs(packs, pubkey)?;
+    let loaded = load_verified_packs(packs, pubkeys)?;
     let sources: Vec<(PackSourceKind, Arc<Pack>)> = loaded
         .iter()
         .cloned()
@@ -758,17 +800,74 @@ fn read_peak_rss_display() -> String {
     }
 }
 
-fn build_trust_store(pubkey_path: &Path) -> Result<TrustStore, Box<dyn Error>> {
-    let raw = fs::read_to_string(pubkey_path)?;
-    let pk = parse_pubkey_hex(&raw)?;
-    Ok(TrustStore::new(false, &[pk])?)
+fn read_pubkey_file_keys(path: &Path) -> Result<Vec<[u8; 32]>, Box<dyn Error>> {
+    let raw = fs::read_to_string(path).map_err(|err| {
+        SimpleError(format!(
+            "failed to read public key file '{}': {err}",
+            path.display()
+        ))
+    })?;
+    parse_pubkeys_text(&raw).map_err(|err| -> Box<dyn Error> {
+        Box::new(SimpleError(format!(
+            "invalid public key file '{}': {err}",
+            path.display()
+        )))
+    })
+}
+
+fn build_trust_store(pubkey_paths: &[PathBuf]) -> Result<TrustStore, Box<dyn Error>> {
+    if pubkey_paths.is_empty() {
+        return Err(Box::new(SimpleError(String::from(
+            "at least one --pubkey path is required",
+        ))));
+    }
+
+    let mut all_keys = Vec::new();
+    for path in pubkey_paths {
+        if path.is_dir() {
+            let mut pub_files = Vec::new();
+            for entry in fs::read_dir(path).map_err(|err| {
+                SimpleError(format!(
+                    "failed to read public key directory '{}': {err}",
+                    path.display()
+                ))
+            })? {
+                let entry = entry.map_err(|err| {
+                    SimpleError(format!(
+                        "failed to read entry in public key directory '{}': {err}",
+                        path.display()
+                    ))
+                })?;
+                let entry_path = entry.path();
+                if entry_path.is_file()
+                    && entry_path.extension().and_then(|ext| ext.to_str()) == Some("pub")
+                {
+                    pub_files.push(entry_path);
+                }
+            }
+            pub_files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+            if pub_files.is_empty() {
+                return Err(Box::new(SimpleError(format!(
+                    "no *.pub files found in public key directory '{}'",
+                    path.display()
+                ))));
+            }
+            for pub_file in pub_files {
+                all_keys.extend(read_pubkey_file_keys(&pub_file)?);
+            }
+        } else {
+            all_keys.extend(read_pubkey_file_keys(path)?);
+        }
+    }
+
+    Ok(TrustStore::new(false, &all_keys)?)
 }
 
 fn load_verified_packs(
     packs: &[PathBuf],
-    pubkey_path: &Path,
+    pubkey_paths: &[PathBuf],
 ) -> Result<Vec<Arc<Pack>>, Box<dyn Error>> {
-    let trust = build_trust_store(pubkey_path)?;
+    let trust = build_trust_store(pubkey_paths)?;
     let limits = PackLoadLimits::default();
     let mut loaded = Vec::with_capacity(packs.len());
     for path in packs {

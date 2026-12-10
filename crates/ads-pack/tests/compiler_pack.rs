@@ -2,8 +2,10 @@ use std::fs;
 use std::path::Path;
 
 use ads_pack::compiler::{
-    BuildOptions, CompileError, CompileWarning, SigningSource, TestMedium, TestPeerField,
-    TestProfile, build_pack_to_file, load_pack_source, read_signing_key_file, validate_pack_dir,
+    BuildOptions, CompileError, CompileWarning, PackCompileOptions, SigningSource, TestMedium,
+    TestPeerField, TestProfile, build_pack_to_file, compile_pack_to_bytes_with_options,
+    load_pack_source, load_pack_source_with_options, read_signing_key_file, validate_pack_dir,
+    validate_pack_dir_with_options,
 };
 use ads_pack::{Pack, PackLoadLimits, RecognizerSpec, TrustStore, parse_pubkey_hex};
 use ads_types::{DetectorId, Normalizer, Severity};
@@ -142,11 +144,25 @@ fn create_sample_pack_dir(root: &Path) {
 
     write_file(
         &root.join("locales/en.ftl"),
-        "ru-card-pan = Bank Card PAN\nru-inn-12 = Russian INN (12 digits)\n",
+        concat!(
+            "detector-card-pan-name = Bank Card PAN\n",
+            "detector-card-pan-description = Payment card number (PAN)\n",
+            "detector-ru-inn-12-name = Russian INN (12 digits)\n",
+            "detector-ru-inn-12-description = Russian individual taxpayer ID\n",
+            "detector-ru-passport-pcre2-name = Russian Passport (PCRE2)\n",
+            "detector-ru-passport-pcre2-description = Internal Russian passport number\n",
+        ),
     );
     write_file(
         &root.join("locales/ru.ftl"),
-        "ru-card-pan = Номер банковской карты\nru-inn-12 = ИНН (12 цифр)\n",
+        concat!(
+            "detector-card-pan-name = Номер банковской карты\n",
+            "detector-card-pan-description = Номер платёжной карты (PAN)\n",
+            "detector-ru-inn-12-name = ИНН (12 цифр)\n",
+            "detector-ru-inn-12-description = Идентификационный номер налогоплательщика\n",
+            "detector-ru-passport-pcre2-name = Паспорт РФ (PCRE2)\n",
+            "detector-ru-passport-pcre2-description = Серия и номер паспорта РФ\n",
+        ),
     );
 
     write_file(&root.join("detectors/finance/card.yaml"), CARD_YAML);
@@ -183,6 +199,7 @@ fn validate_and_build_ephemeral_dev_key_and_reload_with_pure_rust_loader() {
             pack_version_override: Some(&ver_override),
             signing_source: SigningSource::Ephemeral,
             pubkey_out: Some(&pubkey_out),
+            require_locales: false,
         },
     )
     .unwrap();
@@ -223,12 +240,18 @@ fn validate_and_build_ephemeral_dev_key_and_reload_with_pure_rust_loader() {
             .contains(b"427638")
     );
     assert_eq!(
-        loaded.localize("ru", "ru-card-pan").as_deref(),
+        loaded.localize("ru", "detector-card-pan-name").as_deref(),
         Some("Номер банковской карты")
     );
     assert_eq!(
-        loaded.localize("en", "ru-inn-12").as_deref(),
+        loaded.localize("en", "detector-ru-inn-12-name").as_deref(),
         Some("Russian INN (12 digits)")
+    );
+    assert_eq!(
+        loaded
+            .localize("ru", "detector-ru-passport-pcre2-description")
+            .as_deref(),
+        Some("Серия и номер паспорта РФ")
     );
 }
 
@@ -253,6 +276,7 @@ fn build_with_signing_key_file_with_crlf_and_verify() {
             pack_version_override: None,
             signing_source: SigningSource::Key(Box::new(sk)),
             pubkey_out: Some(&pubkey_out),
+            require_locales: false,
         },
     )
     .unwrap();
@@ -391,7 +415,10 @@ fn signing_source_debug_redacts_key_and_rejects_duplicate_canonical_locales() {
     let dir = tempfile::tempdir().unwrap();
     let pack_dir = dir.path().join("dup_locales");
     create_sample_pack_dir(&pack_dir);
-    write_file(&pack_dir.join("locales/sub/EN.ftl"), "ru-card-pan = Dup\n");
+    write_file(
+        &pack_dir.join("locales/sub/EN.ftl"),
+        "detector-card-pan-name = Dup\n",
+    );
     let err = validate_pack_dir(&pack_dir).unwrap_err();
     assert!(matches!(
         err,
@@ -1596,4 +1623,478 @@ tests:
     assert!(table.contains("СЕКРЕТНОГО".as_bytes()));
     assert!(table.contains("СЕКРЕТНАЯ".as_bytes()));
     assert!(!table.contains("СЕКРЕТНЫЙого".as_bytes()));
+}
+
+#[test]
+fn roundtrip_new_unicode_normalizers_in_adspack() {
+    let dir = tempfile::tempdir().unwrap();
+    let pack_dir = dir.path().join("new_normalizers_pack");
+    write_file(
+        &pack_dir.join("pack.toml"),
+        "pack_id = \"ads.norm.test\"\npack_version = \"1.0.0\"\nmin_engine_abi = 1\n",
+    );
+    write_file(
+        &pack_dir.join("locales/en.ftl"),
+        concat!(
+            "detector-finance-iban-test-name = IBAN\n",
+            "detector-finance-iban-test-description = International Bank Account Number\n",
+            "detector-ru-full-name-test-name = Full Name\n",
+            "detector-ru-full-name-test-description = Russian full name\n",
+        ),
+    );
+    write_file(
+        &pack_dir.join("locales/ru.ftl"),
+        concat!(
+            "detector-finance-iban-test-name = IBAN\n",
+            "detector-finance-iban-test-description = Международный номер банковского счёта\n",
+            "detector-ru-full-name-test-name = ФИО\n",
+            "detector-ru-full-name-test-description = Фамилия, имя и отчество\n",
+        ),
+    );
+
+    write_file(
+        &pack_dir.join("detectors/iban.yaml"),
+        r#"key: "finance.iban.test"
+version: "1.0.0"
+severity: "high"
+category: "finance"
+pattern: '[A-Za-z]{2}\d{2}[A-Za-z0-9 -]{8,30}'
+boundary: "WordAscii"
+normalizer: "StripSeparatorsLower"
+normalizer_version: 1
+scoring:
+  prior: -1.0
+  report_threshold: 0.7
+  pattern_llr: 2.0
+  field_weights: {}
+  context_weights: {}
+  left_ctx: 16
+  right_ctx: 16
+mask_default:
+  strategy: "KeepFirst"
+  keep_first: 4
+  keep_last: 0
+  mask_char: "*"
+tests:
+  tp:
+    - text: "DE89 3704-0044 0532 0130 00"
+  fp:
+    - text: "not an iban"
+"#,
+    );
+
+    write_file(
+        &pack_dir.join("detectors/full_name.yaml"),
+        r#"key: "ru.full_name.test"
+version: "1.0.0"
+severity: "medium"
+category: "pii"
+pattern: '[А-ЯЁа-яё]{2,20}[ \t]{1,4}[А-ЯЁа-яё]{2,20}[ \t]{1,4}[А-ЯЁа-яё]{2,20}'
+boundary: "WordUnicode"
+normalizer: "UnicodeLowerCollapseWs"
+normalizer_version: 1
+scoring:
+  prior: -1.0
+  report_threshold: 0.7
+  pattern_llr: 2.0
+  field_weights: {}
+  context_weights: {}
+  left_ctx: 16
+  right_ctx: 16
+mask_default:
+  strategy: "Redact"
+  keep_first: 0
+  keep_last: 0
+  mask_char: "*"
+tests:
+  tp:
+    - text: "ИВАНОВ   Иван\tИванович"
+  fp:
+    - text: "просто текст"
+"#,
+    );
+
+    let validated = validate_pack_dir(&pack_dir).unwrap();
+    assert_eq!(validated.detectors_count, 2);
+
+    let seed = [0x33u8; 32];
+    let sk = SigningKey::from_bytes(&seed);
+    let (bytes, _) = ads_pack::compiler::compile_pack_to_bytes(&pack_dir, None, &sk).unwrap();
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(sk.verifying_key().as_bytes()).unwrap();
+    let loaded = Pack::from_bytes(&bytes, &trust, &PackLoadLimits::default()).unwrap();
+
+    let iban_id = loaded.find_detector("finance.iban.test").unwrap();
+    let iban = loaded.detector(iban_id).unwrap();
+    assert_eq!(iban.normalizer, Normalizer::StripSeparatorsLower);
+    assert_eq!(iban.normalizer_version, 1);
+
+    let name_id = loaded.find_detector("ru.full_name.test").unwrap();
+    let name = loaded.detector(name_id).unwrap();
+    assert_eq!(name.normalizer, Normalizer::UnicodeLowerCollapseWs);
+    assert_eq!(name.normalizer_version, 1);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn roundtrip_fst_set_member_after_last_in_adspack() {
+    use ads_validate::{SpanSelector, ValidatorSpec, Verdict, validate_chain};
+
+    let dir = tempfile::tempdir().unwrap();
+    let pack_dir = dir.path().join("fst_after_last_pack");
+    write_file(
+        &pack_dir.join("pack.toml"),
+        "pack_id = \"ads.fst.afterlast\"\npack_version = \"1.0.0\"\nmin_engine_abi = 1\n",
+    );
+    write_file(
+        &pack_dir.join("locales/en.ftl"),
+        concat!(
+            "detector-pii-email-tld-name = Email\n",
+            "detector-pii-email-tld-description = Email address\n",
+            "detector-pii-social-handle-name = Social\n",
+            "detector-pii-social-handle-description = Social handle\n",
+        ),
+    );
+    write_file(
+        &pack_dir.join("locales/ru.ftl"),
+        concat!(
+            "detector-pii-email-tld-name = Email\n",
+            "detector-pii-email-tld-description = Адрес электронной почты\n",
+            "detector-pii-social-handle-name = Соцсеть\n",
+            "detector-pii-social-handle-description = Идентификатор в соцсети\n",
+        ),
+    );
+    write_file(
+        &pack_dir.join("dictionaries/email_tlds.txt"),
+        "com\norg\nexample\n",
+    );
+    write_file(
+        &pack_dir.join("dictionaries/social_blocklist.txt"),
+        "@media\n@admin\n",
+    );
+
+    write_file(
+        &pack_dir.join("detectors/email.yaml"),
+        r#"key: "pii.email.tld"
+version: "1.0.0"
+severity: "medium"
+category: "pii"
+pattern: '[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,64}'
+boundary: "None"
+normalizer: "AsciiLower"
+normalizer_version: 1
+validators:
+  - FstSetMember:
+      dict_ref: "email_tlds"
+      selector:
+        mode: "after_last"
+        sep: "."
+scoring:
+  prior: -1.0
+  report_threshold: 0.7
+  pattern_llr: 2.0
+  field_weights: {}
+  context_weights: {}
+  left_ctx: 16
+  right_ctx: 16
+mask_default:
+  strategy: "Redact"
+  keep_first: 0
+  keep_last: 0
+  mask_char: "*"
+tests:
+  tp:
+    - text: "ivan@example.com"
+  fp:
+    - text: "icon@2x.png"
+    - text: "foo@bar.notatld"
+"#,
+    );
+
+    write_file(
+        &pack_dir.join("detectors/social.yaml"),
+        r#"key: "pii.social.handle"
+version: "1.0.0"
+severity: "low"
+category: "pii"
+pattern: '@[A-Za-z0-9_]{3,20}'
+boundary: "WordAscii"
+normalizer: "AsciiLower"
+normalizer_version: 1
+validators:
+  - FstSetMember:
+      dict_ref: "social_blocklist"
+      negate: true
+scoring:
+  prior: -1.0
+  report_threshold: 0.7
+  pattern_llr: 2.0
+  field_weights: {}
+  context_weights: {}
+  left_ctx: 16
+  right_ctx: 16
+mask_default:
+  strategy: "Redact"
+  keep_first: 0
+  keep_last: 0
+  mask_char: "*"
+tests:
+  tp:
+    - text: "@ivan_dev"
+  fp:
+    - text: "@media"
+"#,
+    );
+
+    let validated = validate_pack_dir(&pack_dir).unwrap();
+    assert_eq!(validated.detectors_count, 2);
+
+    let seed = [0x44u8; 32];
+    let sk = SigningKey::from_bytes(&seed);
+    let (bytes, _) = ads_pack::compiler::compile_pack_to_bytes(&pack_dir, None, &sk).unwrap();
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(sk.verifying_key().as_bytes()).unwrap();
+    let loaded = Pack::from_bytes(&bytes, &trust, &PackLoadLimits::default()).unwrap();
+
+    let email_id = loaded.find_detector("pii.email.tld").unwrap();
+    let email = loaded.detector(email_id).unwrap();
+    assert_eq!(
+        email.validators,
+        vec![ValidatorSpec::FstSetMember {
+            dict_ref: "email_tlds".to_owned(),
+            selector: Some(SpanSelector::AfterLast {
+                sep: ".".to_owned()
+            }),
+            negate: false,
+        }]
+    );
+    assert_eq!(
+        validate_chain(
+            &email.validators,
+            "pii.email.tld",
+            b"ivan@example.com",
+            Some(loaded.dictionaries()),
+            None
+        )
+        .verdict,
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_chain(
+            &email.validators,
+            "pii.email.tld",
+            b"nodot",
+            Some(loaded.dictionaries()),
+            None
+        )
+        .verdict,
+        Verdict::Fail
+    );
+
+    let social_id = loaded.find_detector("pii.social.handle").unwrap();
+    let social = loaded.detector(social_id).unwrap();
+    assert_eq!(
+        social.validators,
+        vec![ValidatorSpec::FstSetMember {
+            dict_ref: "social_blocklist".to_owned(),
+            selector: None,
+            negate: true,
+        }]
+    );
+    assert_eq!(
+        validate_chain(
+            &social.validators,
+            "pii.social.handle",
+            b"@ivan_dev",
+            Some(loaded.dictionaries()),
+            None
+        )
+        .verdict,
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_chain(
+            &social.validators,
+            "pii.social.handle",
+            b"@media",
+            Some(loaded.dictionaries()),
+            None
+        )
+        .verdict,
+        Verdict::Fail
+    );
+}
+
+#[test]
+fn require_locales_rejects_missing_locale_file_and_preserves_backwards_compat() {
+    let dir = tempfile::tempdir().unwrap();
+    let pack_dir = dir.path().join("sample");
+    create_sample_pack_dir(&pack_dir);
+
+    let require_opts = PackCompileOptions {
+        require_locales: true,
+    };
+
+    // Valid pack with complete ru/en locales passes all *_with_options entrypoints.
+    let validated = validate_pack_dir_with_options(&pack_dir, require_opts).unwrap();
+    assert_eq!(validated.detectors_count, 3);
+    let source = load_pack_source_with_options(&pack_dir, require_opts).unwrap();
+    assert_eq!(source.detectors.len(), 3);
+    let seed = [0x51u8; 32];
+    let sk = SigningKey::from_bytes(&seed);
+    let bytes = compile_pack_to_bytes_with_options(&pack_dir, &sk, require_opts).unwrap();
+    assert_ne!(bytes.len(), 0);
+
+    // 1. Missing locales/ru.ftl -> CompileError::MissingLocaleFile { locale: "ru" }
+    let missing_ru = dir.path().join("missing_ru");
+    create_sample_pack_dir(&missing_ru);
+    fs::remove_file(missing_ru.join("locales/ru.ftl")).unwrap();
+    assert!(matches!(
+        validate_pack_dir_with_options(&missing_ru, require_opts).unwrap_err(),
+        CompileError::MissingLocaleFile { ref locale } if locale == "ru"
+    ));
+    assert!(matches!(
+        load_pack_source_with_options(&missing_ru, require_opts).unwrap_err(),
+        CompileError::MissingLocaleFile { ref locale } if locale == "ru"
+    ));
+    assert!(matches!(
+        compile_pack_to_bytes_with_options(&missing_ru, &sk, require_opts).unwrap_err(),
+        CompileError::MissingLocaleFile { ref locale } if locale == "ru"
+    ));
+    // Backward compatibility: default options (require_locales = false) still succeed.
+    assert!(validate_pack_dir(&missing_ru).is_ok());
+
+    // 2. Missing locales/en.ftl -> CompileError::MissingLocaleFile { locale: "en" }
+    let missing_en = dir.path().join("missing_en");
+    create_sample_pack_dir(&missing_en);
+    fs::remove_file(missing_en.join("locales/en.ftl")).unwrap();
+    assert!(matches!(
+        validate_pack_dir_with_options(&missing_en, require_opts).unwrap_err(),
+        CompileError::MissingLocaleFile { ref locale } if locale == "en"
+    ));
+    assert!(validate_pack_dir(&missing_en).is_ok());
+}
+
+#[test]
+fn require_locales_rejects_missing_or_empty_detector_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let pack_dir = dir.path().join("sample");
+    create_sample_pack_dir(&pack_dir);
+
+    let require_opts = PackCompileOptions {
+        require_locales: true,
+    };
+
+    // 1. Missing detector-<slug>-name (with '.' and '_' -> '-') -> CompileError::MissingLocaleKey
+    let slug_pack = dir.path().join("slug_missing");
+    create_sample_pack_dir(&slug_pack);
+    write_file(
+        &slug_pack.join("detectors/secret/api_key.yaml"),
+        r#"key: "secret.api_key"
+version: "1.0.0"
+severity: "high"
+category: "secret"
+pattern: 'KEY-[A-Z0-9]{8}'
+boundary: "WordAscii"
+normalizer: "Raw"
+normalizer_version: 1
+scoring: { prior: 0.0, report_threshold: 0.5, pattern_llr: 1.0, field_weights: {}, context_weights: {}, left_ctx: 0, right_ctx: 0 }
+mask_default: { strategy: "Redact", keep_first: 0, keep_last: 0, mask_char: "*" }
+tests: { tp: [{ text: "KEY-ABCD1234" }], fp: [{ text: "VAL-ABCD1234" }] }
+"#,
+    );
+    assert!(matches!(
+        validate_pack_dir_with_options(&slug_pack, require_opts).unwrap_err(),
+        CompileError::MissingLocaleKey {
+            ref locale,
+            ref detector_key,
+            ref message_id,
+        } if locale == "ru"
+            && detector_key == "secret.api_key"
+            && message_id == "detector-secret-api-key-name"
+    ));
+    // Backward compatibility: require_locales = false still accepts it.
+    assert!(validate_pack_dir(&slug_pack).is_ok());
+
+    // 2. Empty value (`{ "   " }`) for detector-<slug>-description -> CompileError::MissingLocaleKey
+    let empty_desc_ru = format!(
+        "{}\ndetector-secret-api-key-name = Ключ API\ndetector-secret-api-key-description = {{ \"   \" }}\n",
+        fs::read_to_string(slug_pack.join("locales/ru.ftl")).unwrap()
+    );
+    write_file(&slug_pack.join("locales/ru.ftl"), &empty_desc_ru);
+    let valid_en = format!(
+        "{}\ndetector-secret-api-key-name = API Key\ndetector-secret-api-key-description = Secret API key\n",
+        fs::read_to_string(slug_pack.join("locales/en.ftl")).unwrap()
+    );
+    write_file(&slug_pack.join("locales/en.ftl"), &valid_en);
+    assert!(matches!(
+        validate_pack_dir_with_options(&slug_pack, require_opts).unwrap_err(),
+        CompileError::MissingLocaleKey {
+            ref locale,
+            ref detector_key,
+            ref message_id,
+        } if locale == "ru"
+            && detector_key == "secret.api_key"
+            && message_id == "detector-secret-api-key-description"
+    ));
+
+    // 3. Attribute-only message (no value) in en.ftl -> CompileError::MissingLocaleKey
+    let valid_ru = empty_desc_ru.replace("{ \"   \" }", "Секретный ключ API");
+    write_file(&slug_pack.join("locales/ru.ftl"), &valid_ru);
+    let attr_only_en = format!(
+        "{}\ndetector-secret-api-key-name =\n    .tooltip = API Key\ndetector-secret-api-key-description = Secret API key\n",
+        fs::read_to_string(pack_dir.join("locales/en.ftl")).unwrap()
+    );
+    write_file(&slug_pack.join("locales/en.ftl"), &attr_only_en);
+    assert!(matches!(
+        validate_pack_dir_with_options(&slug_pack, require_opts).unwrap_err(),
+        CompileError::MissingLocaleKey {
+            ref locale,
+            ref detector_key,
+            ref message_id,
+        } if locale == "en"
+            && detector_key == "secret.api_key"
+            && message_id == "detector-secret-api-key-name"
+    ));
+}
+
+#[test]
+fn build_pack_to_file_enforces_require_locales() {
+    let dir = tempfile::tempdir().unwrap();
+    let pack_dir = dir.path().join("sample");
+    create_sample_pack_dir(&pack_dir);
+
+    let out_file = dir.path().join("valid.adspack");
+    let built = build_pack_to_file(
+        &pack_dir,
+        &out_file,
+        &BuildOptions {
+            pack_version_override: None,
+            signing_source: SigningSource::Ephemeral,
+            pubkey_out: None,
+            require_locales: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(built.detectors_count, 3);
+    assert!(out_file.exists());
+
+    // build_pack_to_file with require_locales = true fails if locales/ru.ftl is removed.
+    fs::remove_file(pack_dir.join("locales/ru.ftl")).unwrap();
+    let out_fail = dir.path().join("fail.adspack");
+    assert!(matches!(
+        build_pack_to_file(
+            &pack_dir,
+            &out_fail,
+            &BuildOptions {
+                pack_version_override: None,
+                signing_source: SigningSource::Ephemeral,
+                pubkey_out: None,
+                require_locales: true,
+            },
+        )
+        .unwrap_err(),
+        CompileError::MissingLocaleFile { ref locale } if locale == "ru"
+    ));
+    assert!(!out_fail.exists());
 }

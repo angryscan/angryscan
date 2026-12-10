@@ -179,12 +179,44 @@ tests:
     - text: "CORP-000000"
 "#;
 
+fn extract_detector_key(detector_yaml: &str) -> String {
+    for line in detector_yaml.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("key:") {
+            return rest.trim().trim_matches('"').trim_matches('\'').to_owned();
+        }
+    }
+    panic!("detector YAML missing key: line");
+}
+
+fn write_complete_locales(dir: &Path, keys: &[&str]) {
+    use std::fmt::Write;
+
+    let mut en = String::new();
+    let mut ru = String::new();
+    for key in keys {
+        let slug = key.replace(['.', '_'], "-");
+        let _ = writeln!(
+            en,
+            "detector-{slug}-name = Test {key}\ndetector-{slug}-description = Test detector {key}"
+        );
+        let _ = writeln!(
+            ru,
+            "detector-{slug}-name = Тест {key}\ndetector-{slug}-description = Тестовый детектор {key}"
+        );
+    }
+    write_file(&dir.join("locales/en.ftl"), &en);
+    write_file(&dir.join("locales/ru.ftl"), &ru);
+}
+
 fn create_valid_pack(dir: &Path, pack_id: &str, detector_yaml: &str) {
     write_file(
         &dir.join("pack.toml"),
         &format!("pack_id = \"{pack_id}\"\npack_version = \"1.2.3\"\nmin_engine_abi = 1\n"),
     );
     write_file(&dir.join("detectors/det.yaml"), detector_yaml);
+    let key = extract_detector_key(detector_yaml);
+    write_complete_locales(dir, &[key.as_str()]);
 }
 
 #[test]
@@ -544,6 +576,7 @@ fn l1_gate_preserves_warning_mode_for_pcre2_and_offline_custom_validator() {
         &pack_dir.join("detectors/custom.yaml"),
         CUSTOM_VALIDATOR_YAML,
     );
+    write_complete_locales(&pack_dir, &["ru.passport.pcre2", "custom.corp_id"]);
 
     let val = run_cli(&["pack", "validate", "--dir", pack_dir.to_str().unwrap()]);
     assert!(
@@ -760,14 +793,51 @@ fn pack_test_with_corpus_reports_metrics_and_enforces_assertions() {
     );
 }
 
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir_recursive(&src_path, &dst_path);
+        } else {
+            fs::copy(&src_path, &dst_path).unwrap();
+        }
+    }
+}
+
 #[test]
 fn pack_validate_accepts_capi_fixture_source() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let fixture_src = manifest_dir.join("../ads-capi-detect/tests/fixtures/src");
-    let out = run_cli(&["pack", "validate", "--dir", fixture_src.to_str().unwrap()]);
+
+    // Legacy M0 fixture locales lack detector-<slug>-name/description, so strict CLI validate rejects it.
+    let legacy_out = run_cli(&["pack", "validate", "--dir", fixture_src.to_str().unwrap()]);
+    assert!(
+        !legacy_out.status.success(),
+        "legacy M0 fixture without detector-*-name/description must fail strict pack validate"
+    );
+
+    // Copying the fixture and adding complete .ftl keys makes strict pack validate succeed.
+    let tmp = TempDir::new().unwrap();
+    let copied = tmp.path().join("capi_fixture_complete");
+    copy_dir_recursive(&fixture_src, &copied);
+    write_complete_locales(
+        &copied,
+        &[
+            "card.pan",
+            "custom.corp_id",
+            "ru.inn.12",
+            "ru.passport.pcre2",
+            "sec.api_token",
+        ],
+    );
+
+    let out = run_cli(&["pack", "validate", "--dir", copied.to_str().unwrap()]);
     assert!(
         out.status.success(),
-        "fixture validate failed: {}",
+        "fixture validate with complete locales failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
 }
@@ -780,6 +850,7 @@ fn build_multi_pack_fixture(tmp: &TempDir) -> (std::path::PathBuf, std::path::Pa
     );
     write_file(&pack_dir.join("detectors/inn.yaml"), INN_YAML);
     write_file(&pack_dir.join("detectors/pcre2.yaml"), PCRE2_YAML);
+    write_complete_locales(&pack_dir, &["ru.inn.12", "ru.passport.pcre2"]);
 
     let adspack = tmp.path().join("multi.adspack");
     let pubkey = tmp.path().join("multi.pub");
@@ -1143,4 +1214,674 @@ tests:
         }
         other => panic!("expected L1Error::FpTriggered, got {other:?}"),
     }
+}
+
+fn build_pack_with_new_key(
+    dir: &Path,
+    pack_id: &str,
+    yaml: &str,
+    key_prefix: &str,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let src_dir = dir.join(format!("src_{key_prefix}"));
+    create_valid_pack(&src_dir, pack_id, yaml);
+
+    let sk_path = dir.join(format!("{key_prefix}.key"));
+    let pk_path = dir.join(format!("{key_prefix}.pub"));
+    assert!(
+        run_cli(&[
+            "pack",
+            "keygen",
+            "--signing-key-out",
+            sk_path.to_str().unwrap(),
+            "--pubkey-out",
+            pk_path.to_str().unwrap(),
+        ])
+        .status
+        .success()
+    );
+
+    let pack_out = dir.join(format!("{key_prefix}.adspack"));
+    assert!(
+        run_cli(&[
+            "pack",
+            "build",
+            "--dir",
+            src_dir.to_str().unwrap(),
+            "--out",
+            pack_out.to_str().unwrap(),
+            "--signing-key",
+            sk_path.to_str().unwrap(),
+        ])
+        .status
+        .success()
+    );
+
+    (pack_out, pk_path)
+}
+
+#[test]
+fn pack_test_multi_key_via_repeated_flags_directory_and_multi_key_file() {
+    let tmp = TempDir::new().unwrap();
+    let (pack1, pk1) = build_pack_with_new_key(tmp.path(), "ads.pii.ru", INN_YAML, "k1");
+    let (pack2, pk2) = build_pack_with_new_key(tmp.path(), "ads.secrets", TOKEN_YAML, "k2");
+    let (pack3_unknown, _pk3) =
+        build_pack_with_new_key(tmp.path(), "ads.unknown", INN_YAML, "k3_unknown");
+
+    // 1. Repeated --pubkey k1.pub --pubkey k2.pub -> PASS
+    let repeated_out = run_cli(&[
+        "pack",
+        "test",
+        "--packs",
+        pack1.to_str().unwrap(),
+        pack2.to_str().unwrap(),
+        "--pubkey",
+        pk1.to_str().unwrap(),
+        "--pubkey",
+        pk2.to_str().unwrap(),
+    ]);
+    assert!(
+        repeated_out.status.success(),
+        "repeated --pubkey failed: {}",
+        String::from_utf8_lossy(&repeated_out.stderr)
+    );
+    let repeated_stdout = String::from_utf8_lossy(&repeated_out.stdout);
+    assert!(repeated_stdout.contains("ru.inn.12"));
+    assert!(repeated_stdout.contains("sec.api_token"));
+
+    // 2. Directory --pubkey keys_dir/ with two *.pub files -> PASS
+    let keys_dir = tmp.path().join("keys_dir");
+    fs::create_dir_all(&keys_dir).unwrap();
+    let pk1_hex = fs::read_to_string(&pk1).unwrap();
+    let pk2_hex = fs::read_to_string(&pk2).unwrap();
+    write_file(&keys_dir.join("01_first.pub"), &pk1_hex);
+    write_file(&keys_dir.join("02_second.pub"), &pk2_hex);
+    write_file(&keys_dir.join("README.txt"), "ignored non-pub file");
+
+    let dir_out = run_cli(&[
+        "pack",
+        "test",
+        "--packs",
+        pack1.to_str().unwrap(),
+        pack2.to_str().unwrap(),
+        "--pubkey",
+        keys_dir.to_str().unwrap(),
+    ]);
+    assert!(
+        dir_out.status.success(),
+        "directory --pubkey failed: {}",
+        String::from_utf8_lossy(&dir_out.stderr)
+    );
+
+    // 3. Single .pub file containing two keys -> PASS
+    let combined_pub = tmp.path().join("combined.pub");
+    write_file(
+        &combined_pub,
+        &format!("# trusted release keys\n{pk1_hex}\n{pk2_hex}\n"),
+    );
+    let combined_out = run_cli(&[
+        "pack",
+        "test",
+        "--packs",
+        pack1.to_str().unwrap(),
+        pack2.to_str().unwrap(),
+        "--pubkey",
+        combined_pub.to_str().unwrap(),
+    ]);
+    assert!(
+        combined_out.status.success(),
+        "multi-key file --pubkey failed: {}",
+        String::from_utf8_lossy(&combined_out.stderr)
+    );
+
+    // 4. Empty directory -> non-zero exit and clear error
+    let empty_dir = tmp.path().join("empty_keys_dir");
+    fs::create_dir_all(&empty_dir).unwrap();
+    let empty_out = run_cli(&[
+        "pack",
+        "test",
+        "--packs",
+        pack1.to_str().unwrap(),
+        "--pubkey",
+        empty_dir.to_str().unwrap(),
+    ]);
+    assert!(!empty_out.status.success(), "empty dir --pubkey must fail");
+    let empty_err = String::from_utf8_lossy(&empty_out.stderr);
+    assert!(
+        empty_err.contains(".pub") || empty_err.contains("empty"),
+        "expected clear error for empty pubkey directory, got: {empty_err}"
+    );
+
+    // 5. Pack signed by unknown key -> non-zero exit (UnknownSigningKey)
+    let unknown_out = run_cli(&[
+        "pack",
+        "test",
+        "--packs",
+        pack1.to_str().unwrap(),
+        pack3_unknown.to_str().unwrap(),
+        "--pubkey",
+        keys_dir.to_str().unwrap(),
+    ]);
+    assert!(
+        !unknown_out.status.success(),
+        "unknown signing key pack must fail"
+    );
+    let unknown_err = String::from_utf8_lossy(&unknown_out.stderr);
+    assert!(
+        unknown_err.contains("unknown signing key"),
+        "expected unknown signing key error, got: {unknown_err}"
+    );
+}
+
+#[test]
+fn pack_inspect_and_export_accept_pubkey_before_positional_pack() {
+    let tmp = TempDir::new().unwrap();
+    let (adspack, pubkey) = build_multi_pack_fixture(&tmp);
+
+    let inspect_before = run_cli(&[
+        "pack",
+        "inspect",
+        "--pubkey",
+        pubkey.to_str().unwrap(),
+        adspack.to_str().unwrap(),
+        "--format",
+        "json",
+    ]);
+    assert!(
+        inspect_before.status.success(),
+        "inspect with --pubkey before positional <PACK> failed: {}",
+        String::from_utf8_lossy(&inspect_before.stderr)
+    );
+    let parsed_inspect: Value = serde_json::from_slice(&inspect_before.stdout).unwrap();
+    assert_eq!(parsed_inspect["pack_id"], "ads.multi");
+
+    let export_before = run_cli(&[
+        "pack",
+        "export",
+        "--pubkey",
+        pubkey.to_str().unwrap(),
+        adspack.to_str().unwrap(),
+        "--dialect",
+        "re2",
+        "--format",
+        "json",
+    ]);
+    assert!(
+        export_before.status.success(),
+        "export with --pubkey before positional <PACK> failed: {}",
+        String::from_utf8_lossy(&export_before.stderr)
+    );
+    let parsed_export: Value = serde_json::from_slice(&export_before.stdout).unwrap();
+    assert_eq!(parsed_export["pack_id"], "ads.multi");
+}
+
+#[test]
+fn pack_validate_and_build_reject_missing_locale_file_and_keys() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Missing locales/ru.ftl -> non-zero exit in both validate and build
+    let missing_ru = tmp.path().join("missing_ru");
+    create_valid_pack(&missing_ru, "ads.missing_ru", TOKEN_YAML);
+    fs::remove_file(missing_ru.join("locales/ru.ftl")).unwrap();
+
+    let val_missing_file = run_cli(&["pack", "validate", "--dir", missing_ru.to_str().unwrap()]);
+    assert!(
+        !val_missing_file.status.success(),
+        "validate must reject missing locales/ru.ftl"
+    );
+    let val_err = String::from_utf8_lossy(&val_missing_file.stderr);
+    assert!(
+        val_err.contains("locales/ru.ftl"),
+        "expected missing locales/ru.ftl in stderr, got: {val_err}"
+    );
+
+    let out_missing_file = tmp.path().join("missing_ru.adspack");
+    let bld_missing_file = run_cli(&[
+        "pack",
+        "build",
+        "--dir",
+        missing_ru.to_str().unwrap(),
+        "--out",
+        out_missing_file.to_str().unwrap(),
+        "--ephemeral-dev-key",
+    ]);
+    assert!(
+        !bld_missing_file.status.success(),
+        "build must reject missing locales/ru.ftl"
+    );
+    assert!(
+        !out_missing_file.exists(),
+        "output pack must not be created when locale file is missing"
+    );
+
+    // 2. Missing detector-<slug>-description (for key with '.' and '_') -> non-zero exit
+    let missing_key = tmp.path().join("missing_key");
+    create_valid_pack(&missing_key, "ads.missing_key", TOKEN_YAML);
+    write_file(
+        &missing_key.join("locales/en.ftl"),
+        "detector-sec-api-token-name = API Token\n",
+    );
+
+    let val_missing_key = run_cli(&["pack", "validate", "--dir", missing_key.to_str().unwrap()]);
+    assert!(
+        !val_missing_key.status.success(),
+        "validate must reject missing detector-sec-api-token-description"
+    );
+    let key_err = String::from_utf8_lossy(&val_missing_key.stderr);
+    assert!(
+        key_err.contains("detector-sec-api-token-description"),
+        "expected missing key in stderr, got: {key_err}"
+    );
+
+    let out_missing_key = tmp.path().join("missing_key.adspack");
+    let bld_missing_key = run_cli(&[
+        "pack",
+        "build",
+        "--dir",
+        missing_key.to_str().unwrap(),
+        "--out",
+        out_missing_key.to_str().unwrap(),
+        "--ephemeral-dev-key",
+    ]);
+    assert!(
+        !bld_missing_key.status.success(),
+        "build must reject missing locale key"
+    );
+    assert!(!out_missing_key.exists());
+}
+
+#[test]
+fn pack_test_require_full_coverage_enforces_corpus_coverage() {
+    let tmp = TempDir::new().unwrap();
+    let (inn_pack, token_pack, pk) = build_test_packs(&tmp);
+
+    // 1. --require-full-coverage without --corpus is rejected by clap
+    let no_corpus = run_cli(&[
+        "pack",
+        "test",
+        "--packs",
+        inn_pack.to_str().unwrap(),
+        token_pack.to_str().unwrap(),
+        "--pubkey",
+        pk.to_str().unwrap(),
+        "--require-full-coverage",
+    ]);
+    assert!(
+        !no_corpus.status.success(),
+        "--require-full-coverage without --corpus must fail clap parsing"
+    );
+    let clap_err = String::from_utf8_lossy(&no_corpus.stderr);
+    assert!(
+        clap_err.contains("--corpus"),
+        "expected clap requires='--corpus' message, got: {clap_err}"
+    );
+
+    // 2. Corpus covering only ru.inn.12 (sec.api_token is uncovered, even if in forbidden_detectors) -> fails and prints sec.api_token
+    let partial_corpus = tmp.path().join("partial_corpus.jsonl");
+    write_file(
+        &partial_corpus,
+        concat!(
+            r#"{"id":"only_inn","medium":"text","text":"ИНН 500100732259","expected":[{"detector_key":"ru.inn.12","value":"500100732259"}],"forbidden_detectors":["sec.api_token"]}"#,
+            "\n"
+        ),
+    );
+    let partial_out = run_cli(&[
+        "pack",
+        "test",
+        "--packs",
+        inn_pack.to_str().unwrap(),
+        token_pack.to_str().unwrap(),
+        "--pubkey",
+        pk.to_str().unwrap(),
+        "--corpus",
+        partial_corpus.to_str().unwrap(),
+        "--require-full-coverage",
+    ]);
+    assert!(
+        !partial_out.status.success(),
+        "partial corpus must fail --require-full-coverage"
+    );
+    let partial_err = String::from_utf8_lossy(&partial_out.stderr);
+    assert!(
+        partial_err.contains("sec.api_token"),
+        "expected uncovered detector 'sec.api_token' in stderr, got: {partial_err}"
+    );
+
+    // 3. Corpus covering all active detectors (ru.inn.12 and sec.api_token) -> passes
+    let full_corpus = tmp.path().join("full_corpus.jsonl");
+    write_file(
+        &full_corpus,
+        concat!(
+            r#"{"id":"both","medium":"text","text":"ИНН 500100732259 и TOK-A1B2C3D4","expected":[{"detector_key":"ru.inn.12","value":"500100732259"},{"detector_key":"sec.api_token","value":"TOK-A1B2C3D4"}]}"#,
+            "\n"
+        ),
+    );
+    let full_out = run_cli(&[
+        "pack",
+        "test",
+        "--packs",
+        inn_pack.to_str().unwrap(),
+        token_pack.to_str().unwrap(),
+        "--pubkey",
+        pk.to_str().unwrap(),
+        "--corpus",
+        full_corpus.to_str().unwrap(),
+        "--require-full-coverage",
+    ]);
+    assert!(
+        full_out.status.success(),
+        "full corpus should pass --require-full-coverage: stdout={} stderr={}",
+        String::from_utf8_lossy(&full_out.stdout),
+        String::from_utf8_lossy(&full_out.stderr)
+    );
+
+    // 4. Skipped capability detector (e.g. pcre2) is NOT active in DetectionPlan, so corpus covering active detectors passes --require-full-coverage.
+    let (multi_pack, multi_pk) = build_multi_pack_fixture(&tmp);
+    let active_only_corpus = tmp.path().join("active_only_corpus.jsonl");
+    write_file(
+        &active_only_corpus,
+        r#"{"id":"active_inn","medium":"text","text":"ИНН 500100732259","expected":[{"detector_key":"ru.inn.12","value":"500100732259"}]}"#,
+    );
+    let active_only_out = run_cli(&[
+        "pack",
+        "test",
+        "--packs",
+        multi_pack.to_str().unwrap(),
+        "--pubkey",
+        multi_pk.to_str().unwrap(),
+        "--corpus",
+        active_only_corpus.to_str().unwrap(),
+        "--require-full-coverage",
+    ]);
+    assert!(
+        active_only_out.status.success(),
+        "corpus covering all active detectors (skipping inactive pcre2) should pass: stdout={} stderr={}",
+        String::from_utf8_lossy(&active_only_out.stdout),
+        String::from_utf8_lossy(&active_only_out.stderr)
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn masked_preview_protects_dsn_pem_and_telegram_bot_token() {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    use ads_detect::{DetectionPlan, DetectionScratch, PlanOptions, ScratchBudget, scan_text};
+    use ads_pack::{MaskStrategy, PackSourceKind, mask_preview};
+
+    let tmp = TempDir::new().unwrap();
+    let pack_dir = tmp.path().join("secrets_pack");
+    write_file(
+        &pack_dir.join("pack.toml"),
+        "pack_id = \"ads.secrets.test\"\npack_version = \"1.0.0\"\nmin_engine_abi = 1\n",
+    );
+    write_file(
+        &pack_dir.join("detectors/dsn_uri.yaml"),
+        r#"key: "secret.dsn_uri"
+version: "1.0.0"
+severity: "critical"
+category: "secret"
+pattern: 'postgres://[^\s"'']{4,128}'
+boundary: "None"
+normalizer: "Raw"
+normalizer_version: 1
+scoring: { prior: -1.0, report_threshold: 0.7, pattern_llr: 2.0, field_weights: {}, context_weights: {}, left_ctx: 16, right_ctx: 16 }
+mask_default: { strategy: "Redact", keep_first: 0, keep_last: 0, mask_char: "*" }
+tests:
+  tp:
+    - text: "postgres://appuser:Sup3rS3cretPass@db.internal:5432/prod"
+  fp:
+    - text: "https://example.com/docs"
+"#,
+    );
+    write_file(
+        &pack_dir.join("detectors/pem_private_key.yaml"),
+        r#"key: "secret.pem_private_key"
+version: "1.0.0"
+severity: "critical"
+category: "secret"
+pattern: '-----BEGIN (?:RSA |EC )?PRIVATE KEY-----[A-Za-z0-9+/=\s]{16,256}-----END (?:RSA |EC )?PRIVATE KEY-----'
+boundary: "None"
+normalizer: "Raw"
+normalizer_version: 1
+scoring: { prior: -1.0, report_threshold: 0.7, pattern_llr: 2.0, field_weights: {}, context_weights: {}, left_ctx: 16, right_ctx: 16 }
+mask_default: { strategy: "Redact", keep_first: 0, keep_last: 0, mask_char: "*" }
+tests:
+  tp:
+    - text: "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEF\n-----END PRIVATE KEY-----"
+  fp:
+    - text: "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEF\n-----END PUBLIC KEY-----"
+"#,
+    );
+    write_file(
+        &pack_dir.join("detectors/telegram_bot_token.yaml"),
+        r#"key: "secret.telegram_bot_token"
+version: "1.0.0"
+severity: "critical"
+category: "secret"
+pattern: '\d{6,10}:[A-Za-z0-9_-]{35}'
+boundary: "WordAscii"
+normalizer: "Raw"
+normalizer_version: 1
+scoring: { prior: -1.0, report_threshold: 0.7, pattern_llr: 2.0, field_weights: {}, context_weights: {}, left_ctx: 16, right_ctx: 16 }
+mask_default: { strategy: "KeepFirst", keep_first: 6, keep_last: 0, mask_char: "*" }
+tests:
+  tp:
+    - text: "123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsawX"
+  fp:
+    - text: "123456789:short"
+"#,
+    );
+    write_complete_locales(
+        &pack_dir,
+        &[
+            "secret.dsn_uri",
+            "secret.pem_private_key",
+            "secret.telegram_bot_token",
+        ],
+    );
+
+    let out_pack = tmp.path().join("secrets.adspack");
+    let pub_path = tmp.path().join("secrets.pub");
+    let build_out = run_cli(&[
+        "pack",
+        "build",
+        "--dir",
+        pack_dir.to_str().unwrap(),
+        "--out",
+        out_pack.to_str().unwrap(),
+        "--ephemeral-dev-key",
+        "--pubkey-out",
+        pub_path.to_str().unwrap(),
+    ]);
+    assert!(
+        build_out.status.success(),
+        "build failed: {}",
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+
+    let pk = parse_pubkey_hex(&fs::read_to_string(&pub_path).unwrap()).unwrap();
+    let trust = TrustStore::new(false, &[pk]).unwrap();
+    let pack = Arc::new(Pack::load_file(&out_pack, &trust, &PackLoadLimits::default()).unwrap());
+    let plan = DetectionPlan::from_sources_with_options(
+        vec![(PackSourceKind::External, Arc::clone(&pack))],
+        &BTreeSet::new(),
+        &PlanOptions::default(),
+    )
+    .unwrap();
+    let mut scratch = DetectionScratch::new(&plan, ScratchBudget::default()).unwrap();
+
+    // 1. secret.dsn_uri -> Redact (0 unmasked chars, password never leaked)
+    let dsn_text = "dsn=postgres://appuser:Sup3rS3cretPass@db.internal:5432/prod";
+    let dsn_out = scan_text(&plan, &mut scratch, dsn_text, None).unwrap();
+    let dsn_finding = dsn_out
+        .findings
+        .iter()
+        .find(|f| f.detector_key == "secret.dsn_uri")
+        .unwrap();
+    let dsn_det = pack
+        .detector(pack.find_detector("secret.dsn_uri").unwrap())
+        .unwrap();
+    assert_eq!(dsn_det.mask_default.strategy, MaskStrategy::Redact);
+    let dsn_preview = mask_preview(
+        &dsn_text[dsn_finding.start..dsn_finding.end],
+        &dsn_det.mask_default,
+    );
+    assert_ne!(dsn_preview.as_str(), "");
+    assert!(dsn_preview.as_str().chars().all(|c| c == '*'));
+    assert!(!dsn_preview.as_str().contains("Sup3rS3cretPass"));
+    assert!(!dsn_preview.as_str().contains("appuser"));
+
+    // 2. secret.pem_private_key -> Redact (0 unmasked chars)
+    let pem_text =
+        "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEF\n-----END PRIVATE KEY-----";
+    let pem_out = scan_text(&plan, &mut scratch, pem_text, None).unwrap();
+    let pem_finding = pem_out
+        .findings
+        .iter()
+        .find(|f| f.detector_key == "secret.pem_private_key")
+        .unwrap();
+    let pem_det = pack
+        .detector(pack.find_detector("secret.pem_private_key").unwrap())
+        .unwrap();
+    assert_eq!(pem_det.mask_default.strategy, MaskStrategy::Redact);
+    let pem_preview = mask_preview(
+        &pem_text[pem_finding.start..pem_finding.end],
+        &pem_det.mask_default,
+    );
+    assert_ne!(pem_preview.as_str(), "");
+    assert!(pem_preview.as_str().chars().all(|c| c == '*'));
+    assert!(!pem_preview.as_str().contains("MIIEvQIBADAN"));
+
+    // 3. secret.telegram_bot_token -> KeepFirst(6), secret after ':' is fully masked
+    let tg_text = "bot_token=123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsawX";
+    let tg_out = scan_text(&plan, &mut scratch, tg_text, None).unwrap();
+    let tg_finding = tg_out
+        .findings
+        .iter()
+        .find(|f| f.detector_key == "secret.telegram_bot_token")
+        .unwrap();
+    let tg_det = pack
+        .detector(pack.find_detector("secret.telegram_bot_token").unwrap())
+        .unwrap();
+    assert_eq!(tg_det.mask_default.strategy, MaskStrategy::KeepFirst);
+    assert_eq!(tg_det.mask_default.keep_first, 6);
+    let tg_preview = mask_preview(
+        &tg_text[tg_finding.start..tg_finding.end],
+        &tg_det.mask_default,
+    );
+    assert!(tg_preview.as_str().starts_with("123456"));
+    assert!(tg_preview.as_str()[6..].chars().all(|c| c == '*'));
+    assert!(!tg_preview.as_str().contains("AAHdqTcv"));
+}
+
+#[test]
+#[ignore = "requires ADS_TEST_PACKS_DIR and ADS_TEST_PUBKEY pointing to official built .adspack bundles"]
+fn masked_preview_official_packs() {
+    use ads_pack::{MaskStrategy, mask_preview, parse_pubkeys_text};
+
+    let packs_dir =
+        std::env::var("ADS_TEST_PACKS_DIR").expect("ADS_TEST_PACKS_DIR env var must be set");
+    let pubkey_path =
+        std::env::var("ADS_TEST_PUBKEY").expect("ADS_TEST_PUBKEY env var must be set");
+
+    let mut keys = Vec::new();
+    let pub_meta = Path::new(&pubkey_path);
+    if pub_meta.is_dir() {
+        for entry in fs::read_dir(pub_meta).unwrap() {
+            let p = entry.unwrap().path();
+            if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("pub") {
+                keys.extend(parse_pubkeys_text(&fs::read_to_string(p).unwrap()).unwrap());
+            }
+        }
+    } else {
+        keys.extend(parse_pubkeys_text(&fs::read_to_string(pub_meta).unwrap()).unwrap());
+    }
+    let trust = TrustStore::new(false, &keys).unwrap();
+    let limits = PackLoadLimits::default();
+
+    let secrets_pack = Pack::load_file(
+        Path::new(&packs_dir).join("ads.secrets.adspack"),
+        &trust,
+        &limits,
+    )
+    .unwrap();
+    let it_pack = Pack::load_file(
+        Path::new(&packs_dir).join("ads.it-assets.adspack"),
+        &trust,
+        &limits,
+    )
+    .unwrap();
+
+    // 1. secret.dsn_uri -> Redact (0 open characters)
+    let dsn_det = secrets_pack
+        .detector(secrets_pack.find_detector("secret.dsn_uri").unwrap())
+        .unwrap();
+    assert_eq!(dsn_det.mask_default.strategy, MaskStrategy::Redact);
+    let dsn_preview = mask_preview(
+        "postgres://admin:S3cr3tP@ss@db.example.com:5432/app",
+        &dsn_det.mask_default,
+    );
+    assert!(
+        dsn_preview
+            .as_str()
+            .chars()
+            .all(|c| c == dsn_det.mask_default.mask_char)
+    );
+
+    // 2. secret.telegram_bot_token -> KeepFirst(6) (prefix up to ':', secret token masked)
+    let tg_det = secrets_pack
+        .detector(
+            secrets_pack
+                .find_detector("secret.telegram_bot_token")
+                .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(tg_det.mask_default.strategy, MaskStrategy::KeepFirst);
+    assert_eq!(tg_det.mask_default.keep_first, 6);
+    let tg_sample = "123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsawX";
+    let tg_preview = mask_preview(tg_sample, &tg_det.mask_default);
+    assert!(tg_preview.as_str().starts_with("123456"));
+    assert!(
+        tg_preview.as_str()[6..]
+            .chars()
+            .all(|c| c == tg_det.mask_default.mask_char)
+    );
+    assert!(!tg_preview.as_str().contains("AAHdqTcv"));
+
+    // 3. secret.pem_private_key -> Redact (0 open characters)
+    let pem_key_det = secrets_pack
+        .detector(
+            secrets_pack
+                .find_detector("secret.pem_private_key")
+                .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(pem_key_det.mask_default.strategy, MaskStrategy::Redact);
+    let pem_key_preview = mask_preview(
+        "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEF\n-----END PRIVATE KEY-----",
+        &pem_key_det.mask_default,
+    );
+    assert!(
+        pem_key_preview
+            .as_str()
+            .chars()
+            .all(|c| c == pem_key_det.mask_default.mask_char)
+    );
+
+    // 4. it.pem_certificate -> Redact (0 open characters)
+    let pem_cert_det = it_pack
+        .detector(it_pack.find_detector("it.pem_certificate").unwrap())
+        .unwrap();
+    assert_eq!(pem_cert_det.mask_default.strategy, MaskStrategy::Redact);
+    let pem_cert_preview = mask_preview(
+        "-----BEGIN CERTIFICATE-----\nMIIDXTCCAkWgAwIBAgIJALa\n-----END CERTIFICATE-----",
+        &pem_cert_det.mask_default,
+    );
+    assert!(
+        pem_cert_preview
+            .as_str()
+            .chars()
+            .all(|c| c == pem_cert_det.mask_default.mask_char)
+    );
 }
