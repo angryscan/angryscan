@@ -12,6 +12,14 @@ pub mod trust;
 #[cfg(feature = "compiler")]
 pub mod compiler;
 
+#[cfg(feature = "compiler")]
+pub use compiler::{
+    PackCompileOptions, compile_pack_to_bytes_with_options, load_pack_source_with_options,
+    validate_pack_dir_with_options,
+};
+
+pub use ads_mask::{MaskConfig, MaskStrategy, mask_preview};
+
 pub use error::{KeyError, PackError};
 pub use format::{
     ADSPACK_FIXED_HEADER_LEN, ADSPACK_MAGIC, ADSPACK_SIGNATURE_LEN,

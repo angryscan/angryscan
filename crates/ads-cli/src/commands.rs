@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use ads_detect::{DetectionPlan, DetectionScratch, PlanOptions, ScratchBudget, scan_text_striped};
 use ads_pack::compiler::{
-    BuildOptions, SigningSource, build_pack_to_file, load_pack_source, read_signing_key_file,
+    BuildOptions, PackCompileOptions, SigningSource, build_pack_to_file,
+    load_pack_source_with_options, read_signing_key_file,
 };
 use ads_pack::{
     OverlayDiagnostic, Pack, PackLoadLimits, PackSourceKind, RecognizerSpec, TrustStore,
@@ -161,6 +162,9 @@ pub enum PackCommand {
         /// Optional `.jsonl` file or directory containing `*.jsonl` test cases.
         #[arg(long)]
         corpus: Option<PathBuf>,
+        /// Require every active detector in the compiled `DetectionPlan` to have >= 1 `expected` corpus case.
+        #[arg(long, requires = "corpus")]
+        require_full_coverage: bool,
     },
     /// Verify and inspect metadata and detectors of a signed `.adspack`.
     Inspect {
@@ -241,7 +245,8 @@ pub fn execute(cli: Cli) -> Result<(), Box<dyn Error>> {
                 packs,
                 pubkey,
                 corpus,
-            } => cmd_test(&packs, &pubkey, corpus.as_deref()),
+                require_full_coverage,
+            } => cmd_test(&packs, &pubkey, corpus.as_deref(), require_full_coverage),
             PackCommand::Inspect {
                 pack,
                 pubkey,
@@ -294,7 +299,12 @@ fn cmd_validate(dir: &Path) -> Result<(), Box<dyn Error>> {
     let mut total_warnings = 0usize;
 
     for pack_dir in &pack_dirs {
-        let source = load_pack_source(pack_dir, None)?;
+        let source = load_pack_source_with_options(
+            pack_dir,
+            PackCompileOptions {
+                require_locales: true,
+            },
+        )?;
         let l1 = run_l1_gate(&source)?;
 
         for warning in &source.warnings {
@@ -340,7 +350,12 @@ fn cmd_build(
     pack_version: Option<&Version>,
 ) -> Result<(), Box<dyn Error>> {
     // Run mandatory L0 + L1 gates BEFORE signing or writing any output file.
-    let source = load_pack_source(dir, pack_version)?;
+    let source = load_pack_source_with_options(
+        dir,
+        PackCompileOptions {
+            require_locales: true,
+        },
+    )?;
     let l1 = run_l1_gate(&source)?;
 
     let signing_source = if key_opts.ephemeral_dev_key {
@@ -361,6 +376,7 @@ fn cmd_build(
             pack_version_override: pack_version,
             signing_source,
             pubkey_out,
+            require_locales: true,
         },
     )?;
 
@@ -392,6 +408,7 @@ fn cmd_test(
     packs: &[PathBuf],
     pubkeys: &[PathBuf],
     corpus: Option<&Path>,
+    require_full_coverage: bool,
 ) -> Result<(), Box<dyn Error>> {
     let loaded = load_verified_packs(packs, pubkeys)?;
     let sources: Vec<(PackSourceKind, Arc<Pack>)> = loaded
@@ -443,6 +460,27 @@ fn cmd_test(
                 "corpus assertions failed (FN={}, blocking_FP={})",
                 report.summary.fn_count, report.blocking_fp
             ))));
+        }
+
+        if require_full_coverage {
+            let mut uncovered: Vec<&str> = plan
+                .detectors()
+                .iter()
+                .map(|d| d.detector.key.as_str())
+                .filter(|key| !report.expected_detectors.contains(*key))
+                .collect();
+            uncovered.sort_unstable();
+            if !uncovered.is_empty() {
+                eprintln!(
+                    "corpus coverage gate failed: {} uncovered active detector(s): {}",
+                    uncovered.len(),
+                    uncovered.join(", ")
+                );
+                return Err(Box::new(SimpleError(format!(
+                    "corpus full coverage gate failed: uncovered active detectors: {}",
+                    uncovered.join(", ")
+                ))));
+            }
         }
     } else {
         println!(
