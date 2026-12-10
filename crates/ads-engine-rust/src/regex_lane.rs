@@ -224,7 +224,11 @@ impl RegexLane {
                     if let Err(err) = res {
                         match err.kind() {
                             MatchErrorKind::GaveUp { offset } => {
+                                let budget_res = scratch.charge_bytes(0);
                                 reset_fresh_cache(hybrid_fwd, scratch.fwd_cache.as_deref_mut());
+                                if budget_res.is_err() {
+                                    self.ensure_budget_after_cache_reset(scratch)?;
+                                }
                                 gave_up_offset = Some(*offset);
                                 break;
                             }
@@ -236,12 +240,16 @@ impl RegexLane {
                         }
                     }
 
+                    let budget_res = scratch.charge_bytes(0);
                     let cache_over = scratch
                         .fwd_cache
                         .as_ref()
                         .is_some_and(|c| cache_total_bytes(c) > scratch.fwd_cache_limit);
-                    if cache_over {
+                    if budget_res.is_err() || cache_over {
                         reset_fresh_cache(hybrid_fwd, scratch.fwd_cache.as_deref_mut());
+                        if budget_res.is_err() {
+                            self.ensure_budget_after_cache_reset(scratch)?;
+                        }
                         gave_up_offset = Some(last_end);
                         break;
                     }
@@ -375,7 +383,11 @@ impl RegexLane {
                     if let Err(err) = res {
                         match err.kind() {
                             MatchErrorKind::GaveUp { .. } => {
+                                let budget_res = scratch.charge_bytes(0);
                                 reset_fresh_cache(rev_hybrid, scratch.rev_cache.as_deref_mut());
+                                if budget_res.is_err() {
+                                    scratch.charge_bytes(0)?;
+                                }
                                 fell_back = true;
                                 break;
                             }
@@ -387,12 +399,16 @@ impl RegexLane {
                         }
                     }
 
+                    let budget_res = scratch.charge_bytes(0);
                     let cache_over = scratch
                         .rev_cache
                         .as_ref()
                         .is_some_and(|c| cache_total_bytes(c) > scratch.rev_cache_limit);
-                    if cache_over {
+                    if budget_res.is_err() || cache_over {
                         reset_fresh_cache(rev_hybrid, scratch.rev_cache.as_deref_mut());
+                        if budget_res.is_err() {
+                            scratch.charge_bytes(0)?;
+                        }
                         fell_back = true;
                         break;
                     }
@@ -414,6 +430,19 @@ impl RegexLane {
                 Ok(())
             }
         }
+    }
+
+    fn ensure_budget_after_cache_reset(
+        &self,
+        scratch: &mut EngineScratch,
+    ) -> Result<(), EngineError> {
+        if scratch.charge_bytes(0).is_ok() {
+            return Ok(());
+        }
+        if let RevEngine::Hybrid(rev_hybrid) = &self.rev {
+            reset_fresh_cache(rev_hybrid, scratch.rev_cache.as_deref_mut());
+        }
+        scratch.charge_bytes(0)
     }
 
     fn scan_all_rules_with_pattern_scratch(
@@ -789,5 +818,90 @@ mod tests {
         };
         scratch.charge_bytes(0).expect("not poisoned");
         lane.scan(&mut scratch, &empty_ctx).expect("empty scan");
+    }
+
+    #[test]
+    fn hybrid_zero_match_and_joint_budget_track_cache_peak_and_fallback() {
+        let pat = LinearPattern::parse(r"[01]{1,18}1[01]{1,18}X").expect("valid");
+        let hir = expr_to_hir(pat.expr());
+        let fwd_nfa = NFA::compiler()
+            .configure(NFA::config().utf8(true).which_captures(WhichCaptures::None))
+            .build_many_from_hir(std::slice::from_ref(&hir))
+            .expect("fwd nfa");
+        let fwd = hybrid_dfa::DFA::builder()
+            .configure(
+                hybrid_dfa::DFA::config()
+                    .match_kind(MatchKind::All)
+                    .cache_capacity(512 * 1024)
+                    .skip_cache_capacity_check(true)
+                    .minimum_cache_clear_count(Some(3))
+                    .minimum_bytes_per_state(Some(10)),
+            )
+            .build_from_nfa(fwd_nfa)
+            .expect("fwd hybrid");
+
+        let fwd_cache = Box::new(fwd.create_cache());
+        let init_fwd = cache_total_bytes(&fwd_cache);
+        let budget = 256 * 1024;
+        let mut scratch = EngineScratch::init(
+            1,
+            budget,
+            EngineTier::HybridDfa,
+            Some(fwd_cache),
+            None,
+            128 * 1024,
+            0,
+        )
+        .expect("scratch");
+        let lane = RegexLane {
+            rules: vec![CompiledRuleMeta::from_linear(
+                0,
+                pat,
+                BoundaryRule::default(),
+            )],
+            fwd: FwdEngine::Hybrid(fwd),
+            rev: RevEngine::None,
+        };
+
+        let mut noise = String::with_capacity(200);
+        let mut rng: u64 = 0x1111_2222_3333_4444;
+        for _ in 0..200 {
+            rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            noise.push(if (rng >> 63) == 1 { '1' } else { '0' });
+        }
+
+        let ctx = ScanWindowContext {
+            text: &noise,
+            core_range: 0..noise.len(),
+            is_bof: true,
+            is_eof: true,
+            is_cell: false,
+        };
+        let fell_back = lane.scan_with_gave_up_flag(&mut scratch, &ctx).expect("scan");
+        assert!(!fell_back);
+        let grown_fwd = cache_total_bytes(scratch.fwd_cache.as_ref().unwrap());
+        assert!(grown_fwd > init_fwd, "expected fwd_cache to grow");
+        assert!(
+            scratch.peak_bytes() >= grown_fwd,
+            "peak_bytes {} must be >= cache_total_bytes {grown_fwd}",
+            scratch.peak_bytes()
+        );
+
+        // Pre-fill candidates so remaining budget < grown_fwd (< fwd_cache_limit):
+        // must detect budget overrun, reset fwd_cache, and fall back to PatternScratch within budget.
+        let fill_count = (budget - init_fwd - 16_384) / size_of::<crate::CandidateSpan>();
+        scratch.candidates.resize(
+            fill_count,
+            crate::CandidateSpan {
+                rule_index: 0,
+                start: 0,
+                end: 1,
+            },
+        );
+        let fell_back_budget = lane
+            .scan_with_gave_up_flag(&mut scratch, &ctx)
+            .expect("joint budget fallback");
+        assert!(fell_back_budget, "expected budget overrun to trigger fallback");
+        assert!(scratch.peak_bytes() <= budget);
     }
 }

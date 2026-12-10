@@ -259,3 +259,60 @@ fn f3_candidate_billing_does_not_double_count_at_4096_budget() {
     assert_eq!(spans.len(), 100);
     assert!(scratch.peak_bytes() <= ADS_SCRATCH_MIN_BYTES);
 }
+
+#[test]
+fn f3_pattern_scratch_limit_exceeded_reports_total_used_or_requested_above_limit() {
+    use ads_engine_rust::{UserSigBoundary, UserSignatureInput};
+
+    // Pattern with > 4096 NFA states (max_match_bytes = 204) requires > 1088 B (~2200 B) in PatternScratch.
+    let branches: Vec<String> = (b'a'..=b'v')
+        .map(|c| format!("{}{{200}}", c as char))
+        .collect();
+    let pat = format!("tok_(?:{})", branches.join("|"));
+    let det = make_det(
+        0,
+        "tok.large_ps",
+        &pat,
+        RecognizerSpec::PrefixAnchored {
+            prefixes: vec![String::from("tok_")],
+            case_insensitive: false,
+        },
+    );
+    let noop = NoopDictionaryProvider;
+    let rules = [RuleInput {
+        detector: &det,
+        dictionaries: &noop,
+    }];
+    let sigs = [UserSignatureInput {
+        literal: "x",
+        boundary_mode: UserSigBoundary::Substring,
+        case_insensitive: false,
+    }];
+    let program = EngineProgram::compile(&rules, &sigs).expect("compile");
+    let mut scratch = EngineScratch::new(&program, ADS_SCRATCH_MIN_BYTES).expect("scratch");
+
+    // 100 user-signature candidates = 2400 B; remaining ps_limit = 1696 B < required (~2200 B).
+    let text = format!("{} tok_{}", "x".repeat(100), "a".repeat(200));
+    let err = program
+        .scan_window(
+            &mut scratch,
+            &ScanWindowContext {
+                text: &text,
+                core_range: 0..text.len(),
+                is_bof: true,
+                is_eof: true,
+                is_cell: false,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EngineError::ScratchLimitExceeded {
+                used_or_requested,
+                limit
+            } if limit == ADS_SCRATCH_MIN_BYTES && used_or_requested > limit
+        ),
+        "expected used_or_requested > {ADS_SCRATCH_MIN_BYTES}, got {err:?}"
+    );
+}

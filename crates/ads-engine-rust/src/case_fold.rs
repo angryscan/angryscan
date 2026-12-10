@@ -54,32 +54,6 @@ pub fn fold_ascii_cyrillic_into(src: &str, dst: &mut Vec<u8>) {
     }
 }
 
-/// Folds `src` into caller-provided `buf`, returning the written slice without heap allocation.
-pub(crate) fn fold_ascii_cyrillic_to_slice<'a>(src: &str, buf: &'a mut [u8]) -> &'a [u8] {
-    let bytes = src.as_bytes();
-    let mut len = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() && len < buf.len() {
-        let b0 = bytes[i];
-        if b0.is_ascii_uppercase() {
-            buf[len] = b0 + 32;
-            len += 1;
-            i += 1;
-        } else if b0 == 0xD0 && i + 1 < bytes.len() && len + 1 < buf.len() {
-            let (f0, f1) = fold_cyrillic_0xd0_pair(bytes[i + 1]);
-            buf[len] = f0;
-            buf[len + 1] = f1;
-            len += 2;
-            i += 2;
-        } else {
-            buf[len] = b0;
-            len += 1;
-            i += 1;
-        }
-    }
-    &buf[..len]
-}
-
 /// Returns `src` folded with strict ASCII + Cyrillic lowercase mapping.
 #[must_use]
 pub fn fold_ascii_cyrillic_str(src: &str) -> String {

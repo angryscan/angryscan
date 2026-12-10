@@ -12,7 +12,6 @@ authors.workspace = true
 [dependencies]
 ads-pack = { version = "0.1.0", path = "../ads-pack", default-features = false }
 ads-pattern = { version = "0.1.0", path = "../ads-pattern" }
-ads-types = { version = "0.1.0", path = "../ads-types" }
 ads-validate = { version = "0.1.0", path = "../ads-validate" }
 aho-corasick = "1.1"
 memchr = "2.8"
@@ -30,6 +29,7 @@ regex-syntax = { version = "0.8", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 ads-mask = { version = "0.1.0", path = "../ads-mask" }
+ads-types = { version = "0.1.0", path = "../ads-types" }
 proptest = "1"
 semver = "1"
 

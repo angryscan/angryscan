@@ -1454,3 +1454,114 @@ fn pack_source_to_runtime_pack_enforces_sort_dense_ids_and_unique_keys() {
         ads_pack::PackError::DuplicateDetectorKey(_)
     ));
 }
+
+#[test]
+fn pack_source_to_runtime_pack_validates_detector_invariants() {
+    use ads_validate::ValidatorSpec;
+
+    let dir = tempfile::tempdir().unwrap();
+    let pack_dir = dir.path().join("src_invariants_full");
+    create_sample_pack_dir(&pack_dir);
+    let base = load_pack_source(&pack_dir, None).unwrap();
+
+    // 1. Empty category
+    let mut s = base.clone();
+    s.detectors[0].detector.category.clear();
+    assert!(matches!(
+        s.to_runtime_pack().unwrap_err(),
+        ads_pack::PackError::CorruptCbor(_)
+    ));
+
+    // 2. Empty jurisdiction
+    let mut s = base.clone();
+    s.detectors[0].detector.jurisdiction.clear();
+    assert!(matches!(
+        s.to_runtime_pack().unwrap_err(),
+        ads_pack::PackError::CorruptCbor(_)
+    ));
+
+    // 3. Invalid normalizer_version
+    let mut s = base.clone();
+    s.detectors[0].detector.normalizer_version = 2;
+    assert!(matches!(
+        s.to_runtime_pack().unwrap_err(),
+        ads_pack::PackError::CorruptCbor(_)
+    ));
+
+    // 4. Invalid scoring config
+    let mut s = base.clone();
+    s.detectors[0].detector.scoring.report_threshold = 1.5;
+    assert!(matches!(
+        s.to_runtime_pack().unwrap_err(),
+        ads_pack::PackError::CorruptCbor(_)
+    ));
+
+    // 5. Excessive AnyOf depth (> MAX_ANY_OF_DEPTH = 4)
+    let mut s = base.clone();
+    let mut deep = ValidatorSpec::NotDegenerate;
+    for _ in 0..5 {
+        deep = ValidatorSpec::AnyOf {
+            validators: vec![deep],
+        };
+    }
+    s.detectors[0].detector.validators = vec![deep];
+    assert!(matches!(
+        s.to_runtime_pack().unwrap_err(),
+        ads_pack::PackError::CorruptCbor(_)
+    ));
+
+    // 6. Invalid RecognizerSpec
+    let mut s = base;
+    s.detectors[0].detector.recognizer = RecognizerSpec::LiteralSet {
+        dict_ref: String::new(),
+        case_insensitive: false,
+        word_stem_ru: false,
+    };
+    assert!(matches!(
+        s.to_runtime_pack().unwrap_err(),
+        ads_pack::PackError::CorruptCbor(_)
+    ));
+}
+
+#[test]
+fn word_stem_ru_case_sensitive_expands_uppercase_endings() {
+    let dir = tempfile::tempdir().unwrap();
+    let pack_dir = dir.path().join("ru_stem_caps");
+    write_file(
+        &pack_dir.join("pack.toml"),
+        "pack_id = \"ads.ru.caps\"\npack_version = \"1.0.0\"\nmin_engine_abi = 1\n",
+    );
+    write_file(&pack_dir.join("dictionaries/ru_caps.txt"), "СЕКРЕТНЫЙ\n");
+    write_file(
+        &pack_dir.join("detectors/ru_caps.yaml"),
+        r#"key: "ru.caps.stem"
+version: "1.0.0"
+severity: "medium"
+category: "pii"
+jurisdiction: "ru"
+pattern: '[А-ЯЁ]{4,32}'
+boundary: "WordUnicode"
+normalizer: "Raw"
+normalizer_version: 1
+recognizer:
+  kind: "literal_set"
+  dict_ref: "ru_caps"
+  case_insensitive: false
+  word_stem_ru: true
+scoring: { prior: 0.0, report_threshold: 0.5, pattern_llr: 1.0, field_weights: {}, context_weights: {}, left_ctx: 0, right_ctx: 0 }
+mask_default: { strategy: "Redact", keep_first: 0, keep_last: 0, mask_char: "*" }
+tests:
+  tp:
+    - text: "СЕКРЕТНОГО"
+  fp:
+    - text: "секретного"
+"#,
+    );
+
+    let source = load_pack_source(&pack_dir, None).unwrap();
+    let table = source.dictionaries.bin_table("ru_caps").unwrap();
+    assert!(table.contains("СЕКРЕТНЫЙ".as_bytes()));
+    assert!(table.contains("СЕКРЕТНОГО".as_bytes()));
+    assert!(table.contains("СЕКРЕТНАЯ".as_bytes()));
+    assert!(!table.contains("СЕКРЕТНЫЙого".as_bytes()));
+}

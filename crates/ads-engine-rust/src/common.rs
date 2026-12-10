@@ -182,11 +182,21 @@ impl EngineScratch {
         Ok(())
     }
 
-    pub(crate) fn remaining_for_pattern_scratch(&self) -> usize {
+    pub(crate) fn prepare_pattern_scratch(
+        &mut self,
+        linear: &LinearPattern,
+    ) -> Result<usize, EngineError> {
         let base_without_ps = self
             .current_used_bytes()
             .saturating_sub(self.pattern_scratch.total_bytes());
-        self.budget_max_bytes.saturating_sub(base_without_ps)
+        let ps_limit = self.budget_max_bytes.saturating_sub(base_without_ps);
+        self.pattern_scratch
+            .prepare_for(linear, ps_limit)
+            .map_err(|e| EngineError::ScratchLimitExceeded {
+                used_or_requested: base_without_ps.saturating_add(e.required_bytes),
+                limit: self.budget_max_bytes,
+            })?;
+        Ok(base_without_ps)
     }
 
     pub(crate) fn push_candidate(&mut self, span: CandidateSpan) -> Result<(), EngineError> {
@@ -205,19 +215,13 @@ impl EngineScratch {
             return Ok(false);
         }
 
-        let ps_limit = self.remaining_for_pattern_scratch();
-        self.pattern_scratch
-            .prepare_for(&rule.linear, ps_limit)
-            .map_err(|e| EngineError::ScratchLimitExceeded {
-                used_or_requested: e.required_bytes,
-                limit: self.budget_max_bytes,
-            })?;
+        let base_without_ps = self.prepare_pattern_scratch(&rule.linear)?;
 
         let matched = rule
             .linear
             .is_anchored_match_with_scratch(&ctx.text[val_start..val_end], &mut self.pattern_scratch)
             .map_err(|e| EngineError::ScratchLimitExceeded {
-                used_or_requested: e.required_bytes,
+                used_or_requested: base_without_ps.saturating_add(e.required_bytes),
                 limit: self.budget_max_bytes,
             })?;
 
@@ -240,13 +244,7 @@ impl EngineScratch {
         ctx: &ScanWindowContext<'_>,
         val_start: usize,
     ) -> Result<(), EngineError> {
-        let ps_limit = self.remaining_for_pattern_scratch();
-        self.pattern_scratch
-            .prepare_for(&rule.linear, ps_limit)
-            .map_err(|e| EngineError::ScratchLimitExceeded {
-                used_or_requested: e.required_bytes,
-                limit: self.budget_max_bytes,
-            })?;
+        let base_without_ps = self.prepare_pattern_scratch(&rule.linear)?;
 
         let base_without_candidates = self
             .current_used_bytes()
@@ -274,7 +272,7 @@ impl EngineScratch {
                 )
             })
             .map_err(|e| EngineError::ScratchLimitExceeded {
-                used_or_requested: e.required_bytes,
+                used_or_requested: base_without_ps.saturating_add(e.required_bytes),
                 limit: budget,
             })?
     }
@@ -291,13 +289,7 @@ impl EngineScratch {
         if region_start >= region_end || region_end > ctx.text.len() {
             return Ok(());
         }
-        let ps_limit = self.remaining_for_pattern_scratch();
-        self.pattern_scratch
-            .prepare_for(&rule.linear, ps_limit)
-            .map_err(|e| EngineError::ScratchLimitExceeded {
-                used_or_requested: e.required_bytes,
-                limit: self.budget_max_bytes,
-            })?;
+        let base_without_ps = self.prepare_pattern_scratch(&rule.linear)?;
 
         let base_without_candidates = self
             .current_used_bytes()
@@ -335,7 +327,7 @@ impl EngineScratch {
                 },
             )
             .map_err(|e| EngineError::ScratchLimitExceeded {
-                used_or_requested: e.required_bytes,
+                used_or_requested: base_without_ps.saturating_add(e.required_bytes),
                 limit: budget,
             })?
     }

@@ -4,7 +4,6 @@
 use ads_pack::{RecognizerSpec, TokenAlphabet, TokenRule};
 use ads_validate::{DictionaryProvider, FstSet};
 
-use crate::case_fold::{fold_ascii_cyrillic_str, fold_ascii_cyrillic_to_slice};
 use crate::common::{CompiledRuleMeta, EngineScratch};
 use crate::{EngineError, ScanWindowContext};
 
@@ -111,10 +110,7 @@ impl TokenLane {
                         compiled_rules.push(CompiledTokenRule::Dict(fst));
                     }
                     TokenRule::SuffixAny { suffixes } => {
-                        let folded = suffixes
-                            .iter()
-                            .map(|s| fold_ascii_cyrillic_str(s))
-                            .collect();
+                        let folded = suffixes.iter().map(|s| s.to_lowercase()).collect();
                         compiled_rules.push(CompiledTokenRule::SuffixAny(folded));
                     }
                     TokenRule::AnyWord => compiled_rules.push(CompiledTokenRule::AnyWord),
@@ -342,7 +338,7 @@ fn evaluate_token_slot(
         };
     }
 
-    let folded = fold_ascii_cyrillic_to_slice(&text[tok.start..tok.end], stack_buf);
+    let folded = fold_token_to_slice(&text[tok.start..tok.end], stack_buf);
 
     let is_stop = spec
         .stop_dict
@@ -389,13 +385,28 @@ fn window_matches_rules(
                 return false;
             }
         } else {
-            let folded = fold_ascii_cyrillic_to_slice(&text[slot.start..slot.end], stack_buf);
+            let folded = fold_token_to_slice(&text[slot.start..slot.end], stack_buf);
             if !spec.token_rules[rule_idx].matches_folded(folded) {
                 return false;
             }
         }
     }
     true
+}
+
+fn fold_token_to_slice<'a>(src: &str, buf: &'a mut [u8]) -> &'a [u8] {
+    let mut len = 0usize;
+    for ch in src.chars() {
+        for lower in ch.to_lowercase() {
+            let needed = lower.len_utf8();
+            if len + needed > buf.len() {
+                return &buf[..len];
+            }
+            lower.encode_utf8(&mut buf[len..]);
+            len += needed;
+        }
+    }
+    &buf[..len]
 }
 
 fn is_valid_separator(gap: &str, prev_is_initial: bool, curr_is_initial: bool) -> bool {

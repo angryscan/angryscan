@@ -364,3 +364,96 @@ fn f6_invalid_token_sequence_returns_compile_error_instead_of_panicking() {
         assert!(matches!(err, EngineError::CompileError(_)));
     }
 }
+
+#[test]
+fn token_lane_latin_title_diacritics_dict_stop_and_suffix() {
+    let mut dicts = InMemoryDictionaryProvider::new();
+    dicts.insert_fst_set("latin_first", FstSet::from_entries(["élodie", "ömer"]));
+    dicts.insert_fst_set("latin_stop", FstSet::from_entries(["müller"]));
+
+    let with_stop = make_token_detector(
+        0,
+        "eu.full_name_stop",
+        r"\p{L}{2,32}(?:[ \t\r\n]{1,16}\p{L}{2,32})",
+        RecognizerSpec::TokenSequence {
+            alphabet: TokenAlphabet::LatinTitle,
+            word_counts: vec![2],
+            min_word_len: 2,
+            max_word_len: 24,
+            token_rules: vec![
+                TokenRule::Dict {
+                    dict_ref: String::from("latin_first"),
+                },
+                TokenRule::SuffixAny {
+                    suffixes: vec![String::from("Üller"), String::from("Änd")],
+                },
+            ],
+            stop_dict_ref: Some(String::from("latin_stop")),
+            allow_all_caps: true,
+            allow_initials: false,
+        },
+    );
+    let without_stop = make_token_detector(
+        1,
+        "eu.full_name_no_stop",
+        r"\p{L}{2,32}(?:[ \t\r\n]{1,16}\p{L}{2,32})",
+        RecognizerSpec::TokenSequence {
+            alphabet: TokenAlphabet::LatinTitle,
+            word_counts: vec![2],
+            min_word_len: 2,
+            max_word_len: 24,
+            token_rules: vec![
+                TokenRule::Dict {
+                    dict_ref: String::from("latin_first"),
+                },
+                TokenRule::SuffixAny {
+                    suffixes: vec![String::from("Üller"), String::from("Änd")],
+                },
+            ],
+            stop_dict_ref: None,
+            allow_all_caps: true,
+            allow_initials: false,
+        },
+    );
+
+    let rules = [
+        RuleInput {
+            detector: &with_stop,
+            dictionaries: &dicts,
+        },
+        RuleInput {
+            detector: &without_stop,
+            dictionaries: &dicts,
+        },
+    ];
+    let program = EngineProgram::compile(&rules, &[]).expect("compile");
+    let mut scratch = EngineScratch::new(&program, ADS_SCRATCH_MIN_BYTES).expect("scratch");
+
+    let text = "Élodie Bränd, Ömer Bränd, Élodie MÜLLER";
+    let spans = program
+        .scan_window(
+            &mut scratch,
+            &ScanWindowContext {
+                text,
+                core_range: 0..text.len(),
+                is_bof: true,
+                is_eof: true,
+                is_cell: false,
+            },
+        )
+        .expect("scan");
+
+    let r0: Vec<&str> = spans
+        .iter()
+        .filter(|s| s.rule_index == 0)
+        .map(|s| &text[s.start..s.end])
+        .collect();
+    let r1: Vec<&str> = spans
+        .iter()
+        .filter(|s| s.rule_index == 1)
+        .map(|s| &text[s.start..s.end])
+        .collect();
+
+    assert_eq!(r0, vec!["Élodie Bränd", "Ömer Bränd"]);
+    assert_eq!(r1, vec!["Élodie Bränd", "Ömer Bränd", "Élodie MÜLLER"]);
+}

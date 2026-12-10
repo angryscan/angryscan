@@ -161,18 +161,11 @@ fn verify_left_linear(
     scratch: &mut EngineScratch,
     slice: &str,
 ) -> Result<bool, EngineError> {
-    let ps_limit = scratch.remaining_for_pattern_scratch();
-    scratch
-        .pattern_scratch
-        .prepare_for(&dp.left_linear, ps_limit)
-        .map_err(|e| EngineError::ScratchLimitExceeded {
-            used_or_requested: e.required_bytes,
-            limit: scratch.budget_max_bytes,
-        })?;
+    let base_without_ps = scratch.prepare_pattern_scratch(&dp.left_linear)?;
     dp.left_linear
         .is_anchored_match_with_scratch(slice, &mut scratch.pattern_scratch)
         .map_err(|e| EngineError::ScratchLimitExceeded {
-            used_or_requested: e.required_bytes,
+            used_or_requested: base_without_ps.saturating_add(e.required_bytes),
             limit: scratch.budget_max_bytes,
         })
 }

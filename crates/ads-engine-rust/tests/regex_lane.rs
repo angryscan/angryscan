@@ -359,3 +359,136 @@ fn f4_intermediate_64kib_budget_never_exceeds_budget_on_hybrid_pattern() {
     assert_ne!(spans, []);
     assert!(scratch.peak_bytes() <= budget_64k);
 }
+
+#[test]
+fn tier1_hybrid_dfa_zero_matches_bills_fwd_cache_growth_into_peak_bytes() {
+    let blowup = make_regex_detector(
+        0,
+        "test.blowup_no_match",
+        r"[01]{1,18}1[01]{1,18}X",
+        BoundaryRule::default(),
+        RecognizerSpec::Regex,
+    );
+    let noop = NoopDictionaryProvider;
+    let rules = [RuleInput {
+        detector: &blowup,
+        dictionaries: &noop,
+    }];
+    let program = EngineProgram::compile(&rules, &[]).expect("compile");
+    assert!(!program.has_dense_dfa());
+
+    let mut scratch = EngineScratch::new(&program, 4 * 1024 * 1024).expect("hybrid scratch");
+    assert_eq!(scratch.tier(), EngineTier::HybridDfa);
+    let initial_peak = scratch.peak_bytes();
+
+    let mut text = String::with_capacity(1024);
+    let mut state: u64 = 0xCAFE_BABE_1234_5678;
+    for _ in 0..1024 {
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        text.push(if (state >> 63) == 1 { '1' } else { '0' });
+    }
+    let spans = program
+        .scan_window(
+            &mut scratch,
+            &ScanWindowContext {
+                text: &text,
+                core_range: 0..text.len(),
+                is_bof: true,
+                is_eof: true,
+                is_cell: false,
+            },
+        )
+        .expect("scan");
+    assert_eq!(spans, []);
+    assert!(
+        scratch.peak_bytes() > initial_peak,
+        "expected peak_bytes ({}) > initial_peak ({initial_peak}) after fwd_cache growth",
+        scratch.peak_bytes()
+    );
+}
+
+#[test]
+fn joint_anchor_candidates_and_hybrid_fwd_cache_respects_budget_limit() {
+    use ads_engine_rust::{UserSigBoundary, UserSignatureInput};
+
+    let blowup = make_regex_detector(
+        0,
+        "test.blowup_joint",
+        r"[01]{1,18}1[01]{1,18}X",
+        BoundaryRule::default(),
+        RecognizerSpec::Regex,
+    );
+    let noop = NoopDictionaryProvider;
+    let rules = [RuleInput {
+        detector: &blowup,
+        dictionaries: &noop,
+    }];
+    let sigs = [UserSignatureInput {
+        literal: "k",
+        boundary_mode: UserSigBoundary::Substring,
+        case_insensitive: false,
+    }];
+    let program = EngineProgram::compile(&rules, &sigs).expect("compile");
+    assert!(!program.has_dense_dfa());
+
+    let budget = 3_500_000;
+    let mut scratch = EngineScratch::new(&program, budget).expect("hybrid scratch");
+    assert_eq!(scratch.tier(), EngineTier::HybridDfa);
+
+    let mut prng: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut noise = String::with_capacity(200);
+    for _ in 0..200 {
+        prng = prng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        noise.push(if (prng >> 63) == 1 { '1' } else { '0' });
+    }
+    noise.push('X');
+
+    // 145_000 candidates * 24 B = 3_480_000 B, leaving ~15 KiB (< fwd_limit 1.16 MiB):
+    // fwd_cache exceeds remaining budget -> resets cache -> falls back to PatternScratch within budget.
+    let mut fallback_text = "k".repeat(145_000);
+    fallback_text.push_str(&noise);
+    let spans = program
+        .scan_window(
+            &mut scratch,
+            &ScanWindowContext {
+                text: &fallback_text,
+                core_range: 0..fallback_text.len(),
+                is_bof: true,
+                is_eof: true,
+                is_cell: false,
+            },
+        )
+        .expect("fallback within budget");
+    assert!(spans.len() > 145_000);
+    assert!(scratch.peak_bytes() <= budget);
+
+    // 145_550 candidates * 24 B = 3_493_200 B, leaving ~2 KiB:
+    // even after resetting fwd_cache, PatternScratch candidates exceed budget -> ScratchLimitExceeded.
+    let mut tight_text = "k".repeat(145_550);
+    tight_text.push_str(&noise);
+    tight_text.push_str(&noise);
+    tight_text.push_str(&noise);
+    let err = program
+        .scan_window(
+            &mut scratch,
+            &ScanWindowContext {
+                text: &tight_text,
+                core_range: 0..tight_text.len(),
+                is_bof: true,
+                is_eof: true,
+                is_cell: false,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EngineError::ScratchLimitExceeded {
+                used_or_requested,
+                limit
+            } if used_or_requested > limit && limit == budget
+        ),
+        "expected ScratchLimitExceeded with used_or_requested > {budget}, got {err:?}"
+    );
+    assert!(scratch.peak_bytes() <= budget);
+}

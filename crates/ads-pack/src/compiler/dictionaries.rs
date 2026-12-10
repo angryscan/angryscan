@@ -213,9 +213,16 @@ fn expand_ru_word(word: &str) -> Vec<String> {
         return forms;
     }
 
+    let all_upper = word.chars().any(char::is_uppercase) && !word.chars().any(char::is_lowercase);
     let mut stem = word;
     for ending in RU_ENDINGS {
-        if let Some(stripped) = word.strip_suffix(ending)
+        let matched_stem = if all_upper {
+            let upper_ending = ending.to_uppercase();
+            word.strip_suffix(upper_ending.as_str())
+        } else {
+            word.strip_suffix(ending)
+        };
+        if let Some(stripped) = matched_stem
             && stripped.chars().count() >= 2
         {
             stem = stripped;
@@ -226,7 +233,11 @@ fn expand_ru_word(word: &str) -> Vec<String> {
     for ending in RU_ENDINGS {
         let mut form = String::with_capacity(stem.len() + ending.len());
         form.push_str(stem);
-        form.push_str(ending);
+        if all_upper {
+            form.push_str(&ending.to_uppercase());
+        } else {
+            form.push_str(ending);
+        }
         forms.push(form);
     }
     forms

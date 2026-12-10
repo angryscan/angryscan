@@ -248,6 +248,7 @@ impl EngineProgram {
 
         scratch.candidates.sort_unstable();
         scratch.candidates.dedup();
+        scratch.charge_bytes(0)?;
         Ok(&scratch.candidates)
     }
 }

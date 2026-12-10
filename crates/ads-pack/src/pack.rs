@@ -8,7 +8,7 @@ use std::path::Path;
 
 use ads_pattern::PatternSpec;
 use ads_types::{DetectorId, MAX_DETECTORS, NORMALIZER_VERSION_V1};
-use ads_validate::InMemoryDictionaryProvider;
+use ads_validate::{InMemoryDictionaryProvider, ValidatorSpec};
 use ed25519_dalek::Signature;
 use fluent_bundle::concurrent::FluentBundle;
 use fluent_bundle::{FluentArgs, FluentResource};
@@ -22,8 +22,8 @@ use crate::format::{
     ADSPACK_FIXED_HEADER_LEN, ADSPACK_MAGIC, ADSPACK_SIGNATURE_LEN, PackLoadLimits,
 };
 use crate::model::{
-    CURRENT_ENGINE_ABI, Detector, DetectorWire, PackPayloadWire, default_engine_abi,
-    validate_any_of_depth, validate_recognizer_spec, validate_scoring_config,
+    CURRENT_ENGINE_ABI, Detector, DetectorWire, PackPayloadWire, RecognizerSpec, ScoringConfig,
+    default_engine_abi, validate_any_of_depth, validate_recognizer_spec, validate_scoring_config,
 };
 use crate::trust::TrustStore;
 
@@ -246,14 +246,16 @@ impl Pack {
         }
         let mut seen_keys = BTreeSet::new();
         for det in &detectors {
-            if det.key.is_empty() {
-                return Err(PackError::CorruptCbor(String::from(
-                    "detector key cannot be empty",
-                )));
-            }
-            if !seen_keys.insert(det.key.as_str()) {
-                return Err(PackError::DuplicateDetectorKey(det.key.clone()));
-            }
+            validate_detector_invariants(
+                &det.key,
+                &det.category,
+                &det.jurisdiction,
+                det.normalizer_version,
+                &det.scoring,
+                &det.validators,
+                &det.recognizer,
+                &mut seen_keys,
+            )?;
         }
         let detectors = sort_and_index_detectors(detectors)?;
         let locales = build_locale_bundles(raw_locales)?;
@@ -406,39 +408,60 @@ fn sort_and_index_detectors(mut detectors: Vec<Detector>) -> Result<Vec<Detector
     Ok(detectors)
 }
 
-fn build_detector_from_wire(
-    raw: DetectorWire,
+#[allow(clippy::too_many_arguments)]
+fn validate_detector_invariants(
+    key: &str,
+    category: &str,
+    jurisdiction: &str,
+    normalizer_version: u16,
+    scoring: &ScoringConfig,
+    validators: &[ValidatorSpec],
+    recognizer: &RecognizerSpec,
     seen_keys: &mut BTreeSet<String>,
-) -> Result<Detector, PackError> {
-    if raw.key.is_empty() {
+) -> Result<(), PackError> {
+    if key.is_empty() {
         return Err(PackError::CorruptCbor(String::from(
             "detector key cannot be empty",
         )));
     }
-    if !seen_keys.insert(raw.key.clone()) {
-        return Err(PackError::DuplicateDetectorKey(raw.key));
+    if !seen_keys.insert(key.to_owned()) {
+        return Err(PackError::DuplicateDetectorKey(key.to_owned()));
     }
-    if raw.category.is_empty() {
+    if category.is_empty() {
         return Err(PackError::CorruptCbor(format!(
-            "detector '{}' category cannot be empty",
-            raw.key
+            "detector '{key}' category cannot be empty"
         )));
     }
-    if raw.jurisdiction.is_empty() {
+    if jurisdiction.is_empty() {
         return Err(PackError::CorruptCbor(format!(
-            "detector '{}' jurisdiction cannot be empty",
-            raw.key
+            "detector '{key}' jurisdiction cannot be empty"
         )));
     }
-    if raw.normalizer_version != NORMALIZER_VERSION_V1 {
+    if normalizer_version != NORMALIZER_VERSION_V1 {
         return Err(PackError::CorruptCbor(format!(
-            "detector '{}' has unsupported normalizer_version {} (expected {NORMALIZER_VERSION_V1})",
-            raw.key, raw.normalizer_version
+            "detector '{key}' has unsupported normalizer_version {normalizer_version} (expected {NORMALIZER_VERSION_V1})"
         )));
     }
-    validate_scoring_config(&raw.key, &raw.scoring).map_err(PackError::CorruptCbor)?;
-    validate_any_of_depth(&raw.key, &raw.validators).map_err(PackError::CorruptCbor)?;
-    validate_recognizer_spec(&raw.key, &raw.recognizer).map_err(PackError::CorruptCbor)?;
+    validate_scoring_config(key, scoring).map_err(PackError::CorruptCbor)?;
+    validate_any_of_depth(key, validators).map_err(PackError::CorruptCbor)?;
+    validate_recognizer_spec(key, recognizer).map_err(PackError::CorruptCbor)?;
+    Ok(())
+}
+
+fn build_detector_from_wire(
+    raw: DetectorWire,
+    seen_keys: &mut BTreeSet<String>,
+) -> Result<Detector, PackError> {
+    validate_detector_invariants(
+        &raw.key,
+        &raw.category,
+        &raw.jurisdiction,
+        raw.normalizer_version,
+        &raw.scoring,
+        &raw.validators,
+        &raw.recognizer,
+        seen_keys,
+    )?;
 
     let pattern = PatternSpec::parse(
         &raw.pattern,
