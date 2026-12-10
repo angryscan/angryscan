@@ -92,12 +92,17 @@ static int load_pubkey_hex_file(const char* path, ads_pubkey_t* out_pk) {
 }
 
 int main(int argc, char** argv) {
-    if (argc != 3) {
-        fprintf(stderr, "usage: %s <fixture.adspack> <fixture.pub>\n", argv[0]);
+    if (argc != 6) {
+        fprintf(stderr,
+                "usage: %s <fixture.adspack> <fixture.pub> <m1.adspack> <m1.pub> <abi_v2.adspack>\n",
+                argv[0]);
         return 2;
     }
     const char* pack_path = argv[1];
     const char* pub_path = argv[2];
+    const char* m1_pack_path = argv[3];
+    const char* m1_pub_path = argv[4];
+    const char* abi_v2_path = argv[5];
 
     CHECK(ads_abi_version() == 1u);
 
@@ -229,6 +234,37 @@ int main(int argc, char** argv) {
     CHECK(key_len == 8 && memcmp(key_buf, "card.pan", 8) == 0);
     CHECK(ads_pack_detector_key(pack, 999u, key_buf, sizeof(key_buf), &key_len) ==
           ADS_ERR_DETECTOR_NOT_FOUND);
+
+    /* Legacy M0 pack_id -> ADS_OK and len == 0 even with (NULL, 0) */
+    size_t m0_id_len = 999;
+    CHECK(ads_pack_id(NULL, NULL, 0, &m0_id_len) == ADS_ERR_INVALID_ARGUMENT);
+    CHECK(ads_pack_id(pack, NULL, 0, NULL) == ADS_ERR_INVALID_ARGUMENT);
+    CHECK(ads_pack_id(pack, NULL, 4, &m0_id_len) == ADS_ERR_INVALID_ARGUMENT);
+    CHECK(ads_pack_id(pack, NULL, 0, &m0_id_len) == ADS_OK);
+    CHECK(m0_id_len == 0);
+
+    /* ads_pack_detector_meta on legacy M0 pack */
+    ads_detector_meta_t dmeta;
+    memset(&dmeta, 0, sizeof(dmeta));
+    CHECK(ads_pack_detector_meta(NULL, card_id, &dmeta) == ADS_ERR_INVALID_ARGUMENT);
+    CHECK(ads_pack_detector_meta(pack, card_id, NULL) == ADS_ERR_INVALID_ARGUMENT);
+    dmeta.struct_size = sizeof(dmeta) - 1;
+    CHECK(ads_pack_detector_meta(pack, card_id, &dmeta) == ADS_ERR_INVALID_STRUCT_SIZE);
+    dmeta.struct_size = sizeof(dmeta);
+    CHECK(ads_pack_detector_meta(pack, 999u, &dmeta) == ADS_ERR_DETECTOR_NOT_FOUND);
+
+    CHECK(ads_pack_detector_meta(pack, card_id, &dmeta) == ADS_OK);
+    CHECK(dmeta.struct_size == sizeof(ads_detector_meta_t));
+    CHECK(dmeta.severity == ADS_SEVERITY_CRITICAL);
+    CHECK(dmeta._reserved == 0);
+    CHECK(dmeta.flags == 0);
+    CHECK(dmeta.category_utf8.len == 7 && memcmp(dmeta.category_utf8.ptr, "finance", 7) == 0);
+    CHECK(dmeta.jurisdiction_utf8.len == 6 &&
+          memcmp(dmeta.jurisdiction_utf8.ptr, "global", 6) == 0);
+
+    CHECK(ads_pack_detector_meta(pack, inn_id, &dmeta) == ADS_OK);
+    CHECK(dmeta.severity == ADS_SEVERITY_HIGH);
+    CHECK((dmeta.flags & ADS_META_REQUIRES_CONTEXT) != 0);
 
     /* Export pattern */
     ads_exported_meta_t meta;
@@ -368,5 +404,67 @@ int main(int argc, char** argv) {
 #endif
 
     ads_pack_free(pack);
+
+    /* M1 pack_id, ADS_META_REQUIRES_CONTEXT on KeyValueAssign, and min_engine_abi=2 -> ADS_ERR_ABI_VERSION */
+    ads_pubkey_t m1_pk;
+    CHECK(load_pubkey_hex_file(m1_pub_path, &m1_pk));
+
+    ads_pack_t* abi_v2_pack = NULL;
+    CHECK(ads_pack_load_file(abi_v2_path, &m1_pk, 1, ADS_TRUST_REPLACE_BUILTIN, &abi_v2_pack) ==
+          ADS_ERR_ABI_VERSION);
+    CHECK(abi_v2_pack == NULL);
+
+    uint8_t* abi_v2_bytes = NULL;
+    size_t abi_v2_len = 0;
+    CHECK(read_entire_file(abi_v2_path, &abi_v2_bytes, &abi_v2_len));
+    CHECK(ads_pack_load_bytes(abi_v2_bytes, abi_v2_len, &m1_pk, 1, ADS_TRUST_REPLACE_BUILTIN,
+                              &abi_v2_pack) == ADS_ERR_ABI_VERSION);
+    free(abi_v2_bytes);
+
+    ads_pack_t* m1_pack = NULL;
+    CHECK(ads_pack_load_file(m1_pack_path, &m1_pk, 1, ADS_TRUST_REPLACE_BUILTIN, &m1_pack) ==
+          ADS_OK);
+    CHECK(m1_pack != NULL);
+
+    size_t m1_id_len = 0;
+    CHECK(ads_pack_id(m1_pack, NULL, 0, &m1_id_len) == ADS_ERR_BUFFER_TOO_SMALL);
+    CHECK(m1_id_len == 11);
+    uint8_t small_id[4] = {0};
+    size_t small_id_len = 0;
+    CHECK(ads_pack_id(m1_pack, small_id, sizeof(small_id), &small_id_len) ==
+          ADS_ERR_BUFFER_TOO_SMALL);
+    CHECK(small_id_len == 11);
+    uint8_t full_id[16] = {0};
+    CHECK(ads_pack_id(m1_pack, full_id, 11, &m1_id_len) == ADS_OK);
+    CHECK(m1_id_len == 11 && memcmp(full_id, "ads.finance", 11) == 0);
+
+    uint16_t m1_card_id = 0xFFFFu;
+    uint16_t m1_kv_id = 0xFFFFu;
+    CHECK(ads_pack_find_detector(m1_pack, (const uint8_t*)"finance.card_test", 17, &m1_card_id) ==
+          ADS_OK);
+    CHECK(ads_pack_find_detector(m1_pack, (const uint8_t*)"ru.secret.kv", 12, &m1_kv_id) ==
+          ADS_OK);
+
+    ads_detector_meta_t m1_meta;
+    memset(&m1_meta, 0, sizeof(m1_meta));
+    m1_meta.struct_size = sizeof(m1_meta);
+    CHECK(ads_pack_detector_meta(m1_pack, m1_card_id, &m1_meta) == ADS_OK);
+    CHECK(m1_meta.flags == 0);
+    CHECK(m1_meta.category_utf8.len == 7 &&
+          memcmp(m1_meta.category_utf8.ptr, "finance", 7) == 0);
+    CHECK(m1_meta.jurisdiction_utf8.len == 6 &&
+          memcmp(m1_meta.jurisdiction_utf8.ptr, "global", 6) == 0);
+
+    memset(&m1_meta, 0, sizeof(m1_meta));
+    m1_meta.struct_size = sizeof(m1_meta);
+    CHECK(ads_pack_detector_meta(m1_pack, m1_kv_id, &m1_meta) == ADS_OK);
+    CHECK(m1_meta.severity == ADS_SEVERITY_HIGH);
+    CHECK((m1_meta.flags & ADS_META_REQUIRES_CONTEXT) != 0);
+    CHECK(m1_meta.category_utf8.len == 6 &&
+          memcmp(m1_meta.category_utf8.ptr, "secret", 6) == 0);
+    CHECK(m1_meta.jurisdiction_utf8.len == 2 &&
+          memcmp(m1_meta.jurisdiction_utf8.ptr, "ru", 2) == 0);
+
+    ads_pack_free(m1_pack);
     return 0;
 }

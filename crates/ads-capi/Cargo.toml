@@ -20,10 +20,16 @@ ffi-test-hooks = ["ads-capi-detect/ffi-test-hooks"]
 [dependencies]
 ads-capi-detect = { version = "0.1.0", path = "../ads-capi-detect" }
 ads-detect = { version = "0.1.0", path = "../ads-detect" }
+ads-mask = { version = "0.1.0", path = "../ads-mask" }
 ads-pack = { version = "0.1.0", path = "../ads-pack", default-features = false }
 ads-types = { version = "0.1.0", path = "../ads-types" }
 
 [dev-dependencies]
+ads-pattern = { version = "0.1.0", path = "../ads-pattern" }
+ads-validate = { version = "0.1.0", path = "../ads-validate" }
+ciborium = "0.2"
+ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "std", "zeroize"] }
+ruzstd = "0.9"
 tempfile = "3"
 
 [lints.rust]

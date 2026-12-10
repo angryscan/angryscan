@@ -1,5 +1,14 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use ads_mask::{MaskConfig, MaskStrategy};
+use ads_pack::{ADSPACK_MAGIC, RecognizerSpec, compute_pack_key_id};
+use ads_pattern::{BoundaryRule, BoundarySpec};
+use ads_validate::InMemoryDictionaryProvider;
+use ciborium::cbor;
+use ed25519_dalek::{Signer, SigningKey};
+use ruzstd::encoding::{CompressionLevel, compress_to_vec};
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -61,6 +70,138 @@ fn ensure_detect_shared_lib(root: &Path, profile_dir: &Path) -> PathBuf {
     lib_path
 }
 
+fn build_signed_cbor_pack(sk: &SigningKey, payload: &ciborium::Value) -> Vec<u8> {
+    let mut cbor_bytes = Vec::new();
+    ciborium::into_writer(payload, &mut cbor_bytes).expect("encode cbor");
+    let compressed = compress_to_vec(cbor_bytes.as_slice(), CompressionLevel::Fastest);
+
+    let vk = sk.verifying_key();
+    let key_id = compute_pack_key_id(vk.as_bytes());
+    let mut header = Vec::with_capacity(64);
+    header.extend_from_slice(ADSPACK_MAGIC);
+    header.extend_from_slice(&64u32.to_le_bytes());
+    header.extend_from_slice(&0u32.to_le_bytes());
+    header.extend_from_slice(&key_id);
+    header.extend_from_slice(&(cbor_bytes.len() as u64).to_le_bytes());
+    header.extend_from_slice(&(compressed.len() as u64).to_le_bytes());
+
+    let mut signed_msg = Vec::with_capacity(header.len() + compressed.len());
+    signed_msg.extend_from_slice(&header);
+    signed_msg.extend_from_slice(&compressed);
+    let sig = sk.sign(&signed_msg);
+
+    let mut container = Vec::with_capacity(header.len() + 64 + compressed.len());
+    container.extend_from_slice(&header);
+    container.extend_from_slice(&sig.to_bytes());
+    container.extend_from_slice(&compressed);
+    container
+}
+
+fn write_m1_test_packs(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let sk = SigningKey::from_bytes(&[77u8; 32]);
+    let mut vk_hex = String::with_capacity(64);
+    for b in sk.verifying_key().as_bytes() {
+        use std::fmt::Write as _;
+        let _ = write!(vk_hex, "{b:02x}");
+    }
+    let pub_path = dir.join("m1.pub");
+    std::fs::write(&pub_path, vk_hex).expect("write pubkey");
+
+    let dicts = ciborium::Value::serialized(&InMemoryDictionaryProvider::default()).unwrap();
+    let locales = ciborium::Value::serialized(&BTreeMap::<String, String>::new()).unwrap();
+    let boundary = ciborium::Value::serialized(&BoundaryRule::symmetric(BoundarySpec::Digit)).unwrap();
+    let mask = ciborium::Value::serialized(&MaskConfig::redact('*')).unwrap();
+    let kv_rec = ciborium::Value::serialized(&RecognizerSpec::KeyValueAssign {
+        keys: vec![String::from("api_key")],
+        operators: vec![String::from("=")],
+        allow_quoted: true,
+        max_gap_bytes: 16,
+        also_cell_only: false,
+    })
+    .unwrap();
+
+    let m1_payload = cbor!({
+        "pack_id" => "ads.finance",
+        "pack_version" => "1.0.0",
+        "min_engine_abi" => 1u64,
+        "detectors" => [
+            {
+                "key" => "finance.card_test",
+                "version" => "1.0.0",
+                "severity" => "critical",
+                "category" => "finance",
+                "jurisdiction" => "global",
+                "pattern" => r"\d{4}",
+                "capabilities_required" => [],
+                "boundary" => boundary.clone(),
+                "normalizer" => "Raw",
+                "normalizer_version" => 1u64,
+                "validators" => [],
+                "scoring" => {
+                    "prior" => -1.0,
+                    "report_threshold" => 0.7,
+                    "pattern_llr" => 2.0,
+                    "field_weights" => {},
+                    "context_weights" => {},
+                    "left_ctx" => 0,
+                    "right_ctx" => 0
+                },
+                "mask_default" => mask.clone()
+            },
+            {
+                "key" => "ru.secret.kv",
+                "version" => "1.0.0",
+                "severity" => "high",
+                "category" => "secret",
+                "jurisdiction" => "ru",
+                "pattern" => r"[A-Z0-9]{6}",
+                "capabilities_required" => [],
+                "boundary" => boundary,
+                "normalizer" => "Raw",
+                "normalizer_version" => 1u64,
+                "validators" => [],
+                "recognizer" => kv_rec,
+                "scoring" => {
+                    "prior" => 5.0,
+                    "report_threshold" => 0.7,
+                    "pattern_llr" => 5.0,
+                    "field_weights" => {},
+                    "context_weights" => {},
+                    "left_ctx" => 0,
+                    "right_ctx" => 0
+                },
+                "mask_default" => ciborium::Value::serialized(&MaskConfig {
+                    strategy: MaskStrategy::Redact,
+                    keep_first: 0,
+                    keep_last: 0,
+                    mask_char: '*',
+                }).unwrap()
+            }
+        ],
+        "dictionaries" => dicts.clone(),
+        "locales" => locales.clone()
+    })
+    .unwrap();
+    let m1_path = dir.join("m1.adspack");
+    std::fs::write(&m1_path, build_signed_cbor_pack(&sk, &m1_payload)).expect("write m1 pack");
+
+    let abi_v2_payload = cbor!({
+        "pack_id" => "ads.future",
+        "pack_version" => "2.0.0",
+        "min_engine_abi" => 2u64,
+        "future_header" => true,
+        "detectors" => [],
+        "dictionaries" => dicts,
+        "locales" => locales
+    })
+    .unwrap();
+    let abi_v2_path = dir.join("abi_v2.adspack");
+    std::fs::write(&abi_v2_path, build_signed_cbor_pack(&sk, &abi_v2_payload))
+        .expect("write abi_v2 pack");
+
+    (m1_path, pub_path, abi_v2_path)
+}
+
 #[test]
 fn c11_detect_integration() {
     let root = repo_root();
@@ -100,10 +241,14 @@ fn c11_detect_integration() {
         String::from_utf8_lossy(&compile_out.stderr)
     );
 
+    let (m1_pack, m1_pub, abi_v2_pack) = write_m1_test_packs(tmp.path());
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let run_out = Command::new(&exe_path)
         .arg(fixtures.join("fixture.adspack"))
         .arg(fixtures.join("fixture.pub"))
+        .arg(&m1_pack)
+        .arg(&m1_pub)
+        .arg(&abi_v2_pack)
         .output()
         .expect("run c11_detect binary");
     assert!(

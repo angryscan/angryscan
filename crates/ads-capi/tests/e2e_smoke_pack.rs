@@ -56,6 +56,29 @@ fn ensure_full_shared_lib(root: &Path, profile_dir: &Path) -> PathBuf {
     lib_path
 }
 
+fn resolve_existing_file(raw: &Path, label: &str, root: &Path) -> PathBuf {
+    let path = if raw.is_relative() && !raw.exists() {
+        let from_root = root.join(raw);
+        if from_root.exists() {
+            from_root
+        } else {
+            raw.to_path_buf()
+        }
+    } else {
+        raw.to_path_buf()
+    };
+    let metadata = std::fs::metadata(&path)
+        .unwrap_or_else(|e| panic!("failed to stat {label} path '{}': {e}", path.display()));
+    assert!(
+        metadata.is_file(),
+        "{label} path '{}' is not a regular file",
+        path.display()
+    );
+    std::fs::read(&path)
+        .unwrap_or_else(|e| panic!("failed to read {label} path '{}': {e}", path.display()));
+    path
+}
+
 fn require_env_file(name: &str, root: &Path) -> PathBuf {
     let raw = std::env::var(name)
         .unwrap_or_else(|_| panic!("{name} environment variable must be set for e2e_smoke_pack"));
@@ -63,34 +86,31 @@ fn require_env_file(name: &str, root: &Path) -> PathBuf {
         !raw.trim().is_empty(),
         "{name} environment variable must not be empty"
     );
-    let candidate = PathBuf::from(&raw);
-    let path = if candidate.is_relative() && !candidate.exists() {
-        let from_root = root.join(&candidate);
-        if from_root.exists() {
-            from_root
-        } else {
-            candidate
-        }
-    } else {
-        candidate
-    };
-    let metadata = std::fs::metadata(&path)
-        .unwrap_or_else(|e| panic!("failed to stat {name} path '{}': {e}", path.display()));
-    assert!(
-        metadata.is_file(),
-        "{name} path '{}' is not a regular file",
-        path.display()
-    );
-    std::fs::read(&path)
-        .unwrap_or_else(|e| panic!("failed to read {name} path '{}': {e}", path.display()));
-    path
+    resolve_existing_file(Path::new(&raw), name, root)
+}
+
+fn require_env_pack_paths(root: &Path) -> Vec<PathBuf> {
+    if let Ok(raw) = std::env::var("ADS_SMOKE_PACKS")
+        && !raw.trim().is_empty()
+    {
+        let paths: Vec<PathBuf> = std::env::split_paths(&raw)
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| resolve_existing_file(&p, "ADS_SMOKE_PACKS", root))
+            .collect();
+        assert!(
+            !paths.is_empty(),
+            "ADS_SMOKE_PACKS must contain at least one pack path"
+        );
+        return paths;
+    }
+    vec![require_env_file("ADS_SMOKE_PACK", root)]
 }
 
 #[test]
-#[ignore = "requires ADS_SMOKE_PACK and ADS_SMOKE_PUBKEY environment variables"]
+#[ignore = "requires ADS_SMOKE_PACKS (or ADS_SMOKE_PACK) and ADS_SMOKE_PUBKEY environment variables"]
 fn e2e_smoke_pack() {
     let root = repo_root();
-    let pack_path = require_env_file("ADS_SMOKE_PACK", &root);
+    let pack_paths = require_env_pack_paths(&root);
     let pub_path = require_env_file("ADS_SMOKE_PUBKEY", &root);
     let profile_dir = target_profile_dir(&root);
     let lib_path = ensure_full_shared_lib(&root, &profile_dir);
@@ -128,11 +148,12 @@ fn e2e_smoke_pack() {
         String::from_utf8_lossy(&compile_out.stderr)
     );
 
-    let run_out = Command::new(&exe_path)
-        .arg(&pack_path)
-        .arg(&pub_path)
-        .output()
-        .expect("run e2e_smoke_full binary");
+    let mut run_cmd = Command::new(&exe_path);
+    run_cmd.arg(&pub_path);
+    for pack_path in &pack_paths {
+        run_cmd.arg(pack_path);
+    }
+    let run_out = run_cmd.output().expect("run e2e_smoke_full binary");
     assert!(
         run_out.status.success(),
         "e2e_smoke_full failed:\nstdout: {}\nstderr: {}",

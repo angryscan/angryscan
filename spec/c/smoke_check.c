@@ -69,6 +69,17 @@ _Static_assert(ADS_SCRATCH_MIN_BYTES == 4096u, "ADS_SCRATCH_MIN_BYTES must be 40
 _Static_assert(ADS_TRUST_REPLACE_BUILTIN == 0, "ADS_TRUST_REPLACE_BUILTIN must be 0");
 _Static_assert(ADS_TRUST_INCLUDE_BUILTIN == 1, "ADS_TRUST_INCLUDE_BUILTIN must be 1");
 
+/* M1 additive profile, pack source, user signature, and metadata constants */
+_Static_assert(ADS_PROFILE_BALANCED == 0, "ADS_PROFILE_BALANCED must be 0");
+_Static_assert(ADS_PROFILE_HIGH_RECALL == 1, "ADS_PROFILE_HIGH_RECALL must be 1");
+_Static_assert(ADS_PACK_SOURCE_BUILTIN == 0, "ADS_PACK_SOURCE_BUILTIN must be 0");
+_Static_assert(ADS_PACK_SOURCE_EXTERNAL == 1, "ADS_PACK_SOURCE_EXTERNAL must be 1");
+_Static_assert(ADS_USER_SIG_BOUNDARY_SUBSTRING == 0, "ADS_USER_SIG_BOUNDARY_SUBSTRING must be 0");
+_Static_assert(ADS_USER_SIG_BOUNDARY_WORD_PREFIX == 1, "ADS_USER_SIG_BOUNDARY_WORD_PREFIX must be 1");
+_Static_assert(ADS_USER_SIG_BOUNDARY_WHOLE_WORD == 2, "ADS_USER_SIG_BOUNDARY_WHOLE_WORD must be 2");
+_Static_assert(ADS_USER_SIG_CASE_INSENSITIVE == (1u << 0), "ADS_USER_SIG_CASE_INSENSITIVE mismatch");
+_Static_assert(ADS_META_REQUIRES_CONTEXT == (1u << 0), "ADS_META_REQUIRES_CONTEXT mismatch");
+
 /* Plugin ABI v1 enums */
 _Static_assert(ADS_ABI_V1 == 1, "ADS_ABI_V1 must be 1");
 _Static_assert(ADS_PLUGIN_KIND_VALIDATOR == 1, "ADS_PLUGIN_KIND_VALIDATOR must be 1");
@@ -83,6 +94,16 @@ _Static_assert(sizeof(ads_slice_t) >= sizeof(const uint8_t*) + sizeof(size_t), "
 _Static_assert(sizeof(ads_pubkey_t) == 32, "ads_pubkey_t must be 32 bytes");
 _Static_assert(ADS_PLUGIN_MIN_V1_STRUCT_SIZE == sizeof(ads_plugin_descriptor_v1_t), "ADS_PLUGIN_MIN_V1_STRUCT_SIZE mismatch");
 _Static_assert(ADS_VALIDATOR_OPS_MIN_V1_STRUCT_SIZE == sizeof(ads_validator_ops_v1_t), "ADS_VALIDATOR_OPS_MIN_V1_STRUCT_SIZE mismatch");
+_Static_assert(offsetof(ads_detector_meta_t, struct_size) == 0, "ads_detector_meta_t.struct_size must be at offset 0");
+_Static_assert(offsetof(ads_detector_meta_t, jurisdiction_utf8) + sizeof(ads_slice_t) == sizeof(ads_detector_meta_t), "ads_detector_meta_t layout mismatch");
+_Static_assert(offsetof(ads_user_signature_t, struct_size) == 0, "ads_user_signature_t.struct_size must be at offset 0");
+_Static_assert(offsetof(ads_user_signature_t, mask_cfg) + sizeof(ads_mask_config_t) == sizeof(ads_user_signature_t), "ads_user_signature_t layout mismatch");
+_Static_assert(offsetof(ads_pack_entry_t, pack) == 0, "ads_pack_entry_t.pack must be at offset 0");
+_Static_assert(offsetof(ads_pack_entry_t, _reserved) + sizeof(uint32_t) == sizeof(ads_pack_entry_t), "ads_pack_entry_t layout mismatch");
+_Static_assert(offsetof(ads_plan_options_t, struct_size) == 0, "ads_plan_options_t.struct_size must be at offset 0");
+_Static_assert(offsetof(ads_plan_options_t, num_user_signatures) + sizeof(size_t) == sizeof(ads_plan_options_t), "ads_plan_options_t layout mismatch");
+_Static_assert(offsetof(ads_scan_options_t, struct_size) == 0, "ads_scan_options_t.struct_size must be at offset 0");
+_Static_assert(offsetof(ads_scan_options_t, flags) + sizeof(uint32_t) == sizeof(ads_scan_options_t), "ads_scan_options_t layout mismatch");
 
 void ads_smoke_check_signatures(void) {
     uint32_t (*fn_abi_version)(void) = &ads_abi_version;
@@ -91,8 +112,10 @@ void ads_smoke_check_signatures(void) {
     ads_status_t (*fn_pack_load_bytes)(const uint8_t*, size_t, const ads_pubkey_t*, size_t, uint32_t, ads_pack_t**) = &ads_pack_load_bytes;
     ads_status_t (*fn_pack_load_file)(const char*, const ads_pubkey_t*, size_t, uint32_t, ads_pack_t**) = &ads_pack_load_file;
     ads_status_t (*fn_pack_count)(const ads_pack_t*, size_t*) = &ads_pack_detector_count;
+    ads_status_t (*fn_pack_id)(const ads_pack_t*, uint8_t*, size_t, size_t*) = &ads_pack_id;
     ads_status_t (*fn_pack_find)(const ads_pack_t*, const uint8_t*, size_t, uint16_t*) = &ads_pack_find_detector;
     ads_status_t (*fn_pack_key)(const ads_pack_t*, uint16_t, uint8_t*, size_t, size_t*) = &ads_pack_detector_key;
+    ads_status_t (*fn_pack_meta)(const ads_pack_t*, uint16_t, ads_detector_meta_t*) = &ads_pack_detector_meta;
     void (*fn_pack_free)(ads_pack_t*) = &ads_pack_free;
 
     ads_status_t (*fn_export_pattern)(const ads_pack_t*, uint16_t, uint32_t, uint8_t*, size_t, size_t*, ads_exported_meta_t*) = &ads_export_pattern;
@@ -103,6 +126,7 @@ void ads_smoke_check_signatures(void) {
     ads_status_t (*fn_mask_detector)(const ads_pack_t*, uint16_t, const uint8_t*, size_t, uint8_t*, size_t, size_t*) = &ads_mask_detector;
 
     ads_status_t (*fn_plan_new)(const ads_pack_t*, ads_plan_t**) = &ads_plan_new;
+    ads_status_t (*fn_plan_new_multi)(const ads_pack_entry_t*, size_t, const ads_plan_options_t*, ads_plan_t**) = &ads_plan_new_multi;
     void (*fn_plan_free)(ads_plan_t*) = &ads_plan_free;
     ads_status_t (*fn_plan_count)(const ads_plan_t*, size_t*) = &ads_plan_detector_count;
     ads_status_t (*fn_plan_find)(const ads_plan_t*, const uint8_t*, size_t, uint16_t*) = &ads_plan_find_detector;
@@ -111,7 +135,9 @@ void ads_smoke_check_signatures(void) {
     ads_status_t (*fn_scratch_new)(const ads_plan_t*, size_t, ads_scratch_t**) = &ads_scratch_new;
     void (*fn_scratch_free)(ads_scratch_t*) = &ads_scratch_free;
     ads_status_t (*fn_scan_text)(const ads_plan_t*, ads_scratch_t*, const uint8_t*, size_t, ads_findings_t**) = &ads_scan_text;
+    ads_status_t (*fn_scan_text_ex)(const ads_plan_t*, ads_scratch_t*, const uint8_t*, size_t, const ads_scan_options_t*, ads_findings_t**) = &ads_scan_text_ex;
     ads_status_t (*fn_scan_record)(const ads_plan_t*, ads_scratch_t*, const ads_field_t*, size_t, ads_findings_t**) = &ads_scan_record;
+    ads_status_t (*fn_scan_record_ex)(const ads_plan_t*, ads_scratch_t*, const ads_field_t*, size_t, const ads_scan_options_t*, ads_findings_t**) = &ads_scan_record_ex;
 
     size_t (*fn_findings_len)(const ads_findings_t*) = &ads_findings_len;
     ads_status_t (*fn_findings_get)(const ads_findings_t*, size_t, ads_finding_view_t*) = &ads_findings_get;
@@ -126,8 +152,10 @@ void ads_smoke_check_signatures(void) {
     (void)fn_pack_load_bytes;
     (void)fn_pack_load_file;
     (void)fn_pack_count;
+    (void)fn_pack_id;
     (void)fn_pack_find;
     (void)fn_pack_key;
+    (void)fn_pack_meta;
     (void)fn_pack_free;
     (void)fn_export_pattern;
     (void)fn_refine_span;
@@ -136,6 +164,7 @@ void ads_smoke_check_signatures(void) {
     (void)fn_mask;
     (void)fn_mask_detector;
     (void)fn_plan_new;
+    (void)fn_plan_new_multi;
     (void)fn_plan_free;
     (void)fn_plan_count;
     (void)fn_plan_find;
@@ -143,7 +172,9 @@ void ads_smoke_check_signatures(void) {
     (void)fn_scratch_new;
     (void)fn_scratch_free;
     (void)fn_scan_text;
+    (void)fn_scan_text_ex;
     (void)fn_scan_record;
+    (void)fn_scan_record_ex;
     (void)fn_findings_len;
     (void)fn_findings_get;
     (void)fn_findings_free;
