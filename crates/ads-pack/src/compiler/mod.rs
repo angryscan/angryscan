@@ -1,16 +1,17 @@
 //! Detector pack compiler (`pack.toml` + YAML + JSON Schema + L0 test gate + `.adspack` encoder).
 
+mod dictionaries;
 pub mod error;
 mod gate;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use ads_pattern::{BoundaryRule, PatternSpec};
-use ads_types::{MAX_DETECTORS, NORMALIZER_VERSION_V1};
-use ads_validate::{BinTable, FstSet, InMemoryDictionaryProvider, ValidatorSpec};
+use ads_types::{DetectorId, MAX_DETECTORS, NORMALIZER_VERSION_V1};
+use ads_validate::InMemoryDictionaryProvider;
 use ed25519_dalek::{Signer, SigningKey};
 use fluent_bundle::FluentResource;
 use fluent_bundle::concurrent::FluentBundle;
@@ -19,12 +20,19 @@ use semver::Version;
 use serde::Deserialize;
 use unic_langid::LanguageIdentifier;
 
+use crate::PackError;
 use crate::format::{ADSPACK_FIXED_HEADER_LEN, ADSPACK_MAGIC};
-use crate::model::{DetectorWire, PackPayloadWire};
+use crate::model::{
+    Detector, DetectorWire, PackPayloadWire, default_engine_abi, validate_any_of_depth,
+    validate_recognizer_spec, validate_scoring_config,
+};
+use crate::pack::Pack;
 use crate::trust::{compute_pack_key_id, parse_seed_hex};
 
+use dictionaries::compile_dictionaries;
 pub use error::{CompileError, CompileWarning};
 use gate::{DetectorYaml, run_l0_test_gate};
+pub use gate::{TestMedium, TestPeerField, TestProfile, TestVector};
 
 const DETECTOR_SCHEMA_JSON: &str = include_str!("../../../../spec/schema/detector.schema.json");
 const ZSTD_COMPRESSION_LEVEL: i32 = 3;
@@ -32,8 +40,12 @@ const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 /// Summary returned by [`validate_pack_dir`].
 #[derive(Debug, Clone)]
 pub struct ValidatedPack {
+    /// Canonical `pack_id` from `pack.toml` (`""` if omitted).
+    pub pack_id: String,
     /// Parsed `pack_version` from `pack.toml`.
     pub pack_version: Version,
+    /// Minimum engine ABI declared in `pack.toml` (`1` by default).
+    pub min_engine_abi: u16,
     /// Number of validated detectors.
     pub detectors_count: usize,
     /// Non-fatal warnings collected during the L0 gate.
@@ -71,8 +83,12 @@ pub struct BuildOptions<'a> {
 /// Summary returned after building and signing an `.adspack` file.
 #[derive(Debug, Clone)]
 pub struct BuildResult {
+    /// Canonical `pack_id` written into the pack.
+    pub pack_id: String,
     /// Effective `pack_version` written into the pack.
     pub pack_version: Version,
+    /// Minimum engine ABI written into the pack.
+    pub min_engine_abi: u16,
     /// Number of detectors compiled.
     pub detectors_count: usize,
     /// `key_id` (`SHA-256(b"ads.v1.pack_key_id" || pubkey)`).
@@ -87,14 +103,73 @@ pub struct BuildResult {
     pub warnings: Vec<CompileWarning>,
 }
 
+/// Parsed, L0-validated detector paired with its `tests.{tp, fp}` vectors for L1 gating.
+#[derive(Debug, Clone)]
+pub struct PackSourceDetector {
+    /// Runtime-ready [`Detector`] sorted by `key` with deterministic `DetectorId(0..N-1)`.
+    pub detector: Detector,
+    /// Positive (`tp`) test vectors declared in YAML.
+    pub tp: Vec<TestVector>,
+    /// Negative (`fp`) test vectors declared in YAML.
+    pub fp: Vec<TestVector>,
+}
+
+/// Validated pack source directory ready for L1 `ads-detect` gating without re-parsing YAML.
+#[derive(Debug, Clone)]
+pub struct PackSource {
+    /// Canonical `pack_id` from `pack.toml` (`""` if omitted).
+    pub pack_id: String,
+    /// Effective `pack_version`.
+    pub pack_version: Version,
+    /// Minimum engine ABI declared in `pack.toml` (`1` by default).
+    pub min_engine_abi: u16,
+    /// Validated detectors sorted lexicographically by `key`.
+    pub detectors: Vec<PackSourceDetector>,
+    /// Compiled pack-local dictionaries (`BinTable` and `FstSet`).
+    pub dictionaries: InMemoryDictionaryProvider,
+    /// Validated Fluent `.ftl` sources keyed by canonical BCP-47 tag.
+    pub locales: BTreeMap<String, String>,
+    /// Non-fatal warnings collected during the L0 gate.
+    pub warnings: Vec<CompileWarning>,
+}
+
+impl PackSource {
+    /// Materializes an in-memory runtime [`Pack`] for L1 corpus gating before signing.
+    pub fn to_runtime_pack(&self) -> Result<Pack, PackError> {
+        let detectors = self.detectors.iter().map(|d| d.detector.clone()).collect();
+        Pack::from_compiled_parts(
+            self.pack_id.clone(),
+            self.pack_version.clone(),
+            self.min_engine_abi,
+            detectors,
+            self.dictionaries.clone(),
+            self.locales.clone(),
+        )
+    }
+}
+
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PackManifestToml {
+    #[serde(default)]
+    pack_id: String,
     pack_version: String,
+    #[serde(default = "default_engine_abi")]
+    min_engine_abi: u16,
+}
+
+struct PreparedDetector {
+    wire: DetectorWire,
+    pattern: PatternSpec,
+    tp: Vec<TestVector>,
+    fp: Vec<TestVector>,
 }
 
 struct PreparedPack {
+    pack_id: String,
     pack_version: Version,
-    detectors: Vec<DetectorWire>,
+    min_engine_abi: u16,
+    detectors: Vec<PreparedDetector>,
     dictionaries: InMemoryDictionaryProvider,
     locales: BTreeMap<String, String>,
     warnings: Vec<CompileWarning>,
@@ -107,11 +182,67 @@ pub fn read_signing_key_file(path: impl AsRef<Path>) -> Result<SigningKey, Compi
     Ok(SigningKey::from_bytes(&seed))
 }
 
+/// Loads, validates (schema, `Pattern IR`, dictionaries, locales, L0 test gate), and returns
+/// the full [`PackSource`] including `tests.{tp, fp}` vectors for downstream L1 gating.
+pub fn load_pack_source(
+    dir: impl AsRef<Path>,
+    pack_version_override: Option<&Version>,
+) -> Result<PackSource, CompileError> {
+    let prepared = prepare_pack(dir.as_ref(), pack_version_override)?;
+    let mut source_detectors = Vec::with_capacity(prepared.detectors.len());
+
+    for (idx, item) in prepared.detectors.into_iter().enumerate() {
+        let raw_id = u16::try_from(idx).map_err(|_| CompileError::TooManyDetectors {
+            count: idx + 1,
+            max: MAX_DETECTORS,
+        })?;
+        let id = DetectorId::new(raw_id).ok_or(CompileError::TooManyDetectors {
+            count: idx + 1,
+            max: MAX_DETECTORS,
+        })?;
+        let w = item.wire;
+        source_detectors.push(PackSourceDetector {
+            detector: Detector {
+                id,
+                key: w.key,
+                version: w.version,
+                severity: w.severity,
+                category: w.category,
+                jurisdiction: w.jurisdiction,
+                tags: w.tags,
+                pattern: item.pattern,
+                capabilities_required: w.capabilities_required,
+                boundary: w.boundary,
+                normalizer: w.normalizer,
+                normalizer_version: w.normalizer_version,
+                validators: w.validators,
+                recognizer: w.recognizer,
+                scoring: w.scoring,
+                mask_default: w.mask_default,
+            },
+            tp: item.tp,
+            fp: item.fp,
+        });
+    }
+
+    Ok(PackSource {
+        pack_id: prepared.pack_id,
+        pack_version: prepared.pack_version,
+        min_engine_abi: prepared.min_engine_abi,
+        detectors: source_detectors,
+        dictionaries: prepared.dictionaries,
+        locales: prepared.locales,
+        warnings: prepared.warnings,
+    })
+}
+
 /// Validates a pack source directory (manifest, schema, `Pattern IR`, dictionaries, locales, L0 test gate).
 pub fn validate_pack_dir(dir: impl AsRef<Path>) -> Result<ValidatedPack, CompileError> {
     let prepared = prepare_pack(dir.as_ref(), None)?;
     Ok(ValidatedPack {
+        pack_id: prepared.pack_id,
         pack_version: prepared.pack_version,
+        min_engine_abi: prepared.min_engine_abi,
         detectors_count: prepared.detectors.len(),
         warnings: prepared.warnings,
     })
@@ -125,12 +256,19 @@ pub fn compile_pack_to_bytes(
 ) -> Result<(Vec<u8>, BuildResult), CompileError> {
     let prepared = prepare_pack(dir.as_ref(), pack_version_override)?;
     let detectors_count = prepared.detectors.len();
+    let pack_id = prepared.pack_id.clone();
     let pack_version = prepared.pack_version.clone();
+    let min_engine_abi = prepared.min_engine_abi;
     let warnings = prepared.warnings;
 
+    let wire_detectors: Vec<DetectorWire> =
+        prepared.detectors.into_iter().map(|d| d.wire).collect();
+
     let payload = PackPayloadWire {
+        pack_id: prepared.pack_id,
         pack_version: prepared.pack_version,
-        detectors: prepared.detectors,
+        min_engine_abi: prepared.min_engine_abi,
+        detectors: wire_detectors,
         dictionaries: prepared.dictionaries,
         locales: prepared.locales,
     };
@@ -171,7 +309,9 @@ pub fn compile_pack_to_bytes(
     out.extend_from_slice(&compressed);
 
     let result = BuildResult {
+        pack_id,
         pack_version,
+        min_engine_abi,
         detectors_count,
         key_id,
         pubkey,
@@ -222,10 +362,10 @@ pub fn build_pack_to_file(
     Ok(result)
 }
 
-fn load_manifest_version(
+fn load_manifest(
     root: &Path,
     pack_version_override: Option<&Version>,
-) -> Result<Version, CompileError> {
+) -> Result<(String, Version, u16), CompileError> {
     let manifest_path = root.join("pack.toml");
     let manifest_str = fs::read_to_string(&manifest_path).map_err(|e| {
         CompileError::InvalidManifest(format!("failed to read {}: {e}", manifest_path.display()))
@@ -238,7 +378,16 @@ fn load_manifest_version(
             manifest.pack_version
         ))
     })?;
-    Ok(pack_version_override.cloned().unwrap_or(manifest_version))
+    if manifest.min_engine_abi == 0 {
+        return Err(CompileError::InvalidManifest(String::from(
+            "min_engine_abi must be >= 1",
+        )));
+    }
+    Ok((
+        manifest.pack_id,
+        pack_version_override.cloned().unwrap_or(manifest_version),
+        manifest.min_engine_abi,
+    ))
 }
 
 fn parse_detector_file(
@@ -282,6 +431,24 @@ fn parse_detector_file(
             ),
         });
     }
+    validate_scoring_config(&det.key, &det.scoring).map_err(|details| {
+        CompileError::InvalidSchema {
+            file: file.to_path_buf(),
+            details,
+        }
+    })?;
+    validate_any_of_depth(&det.key, &det.validators).map_err(|details| {
+        CompileError::InvalidSchema {
+            file: file.to_path_buf(),
+            details,
+        }
+    })?;
+    validate_recognizer_spec(&det.key, &det.recognizer).map_err(|details| {
+        CompileError::InvalidSchema {
+            file: file.to_path_buf(),
+            details,
+        }
+    })?;
 
     let pattern_spec = PatternSpec::parse(
         &det.pattern,
@@ -302,7 +469,7 @@ fn prepare_pack(
     root: &Path,
     pack_version_override: Option<&Version>,
 ) -> Result<PreparedPack, CompileError> {
-    let pack_version = load_manifest_version(root, pack_version_override)?;
+    let (pack_id, pack_version, min_engine_abi) = load_manifest(root, pack_version_override)?;
 
     let schema_json: serde_json::Value =
         serde_json::from_str(DETECTOR_SCHEMA_JSON).map_err(|e| {
@@ -338,128 +505,47 @@ fn prepare_pack(
     let locales = compile_locales(root)?;
 
     let mut warnings = Vec::new();
-    let mut wire_detectors = Vec::with_capacity(parsed_detectors.len());
+    let mut prepared_detectors = Vec::with_capacity(parsed_detectors.len());
 
     for (det, pattern_spec, boundary) in parsed_detectors {
         run_l0_test_gate(&det, &pattern_spec, &boundary, &dictionaries, &mut warnings)?;
 
-        wire_detectors.push(DetectorWire {
-            key: det.key,
-            version: det.version,
-            severity: det.severity,
-            category: det.category,
-            pattern: det.pattern,
-            capabilities_required: det.capabilities_required,
-            max_match_bytes: det.max_match_bytes,
-            boundary,
-            normalizer: det.normalizer,
-            normalizer_version: det.normalizer_version,
-            validators: det.validators,
-            scoring: det.scoring,
-            mask_default: det.mask_default,
+        prepared_detectors.push(PreparedDetector {
+            wire: DetectorWire {
+                key: det.key,
+                version: det.version,
+                severity: det.severity,
+                category: det.category,
+                jurisdiction: det.jurisdiction,
+                tags: det.tags,
+                pattern: det.pattern,
+                capabilities_required: det.capabilities_required,
+                max_match_bytes: det.max_match_bytes,
+                boundary,
+                normalizer: det.normalizer,
+                normalizer_version: det.normalizer_version,
+                validators: det.validators,
+                recognizer: det.recognizer,
+                scoring: det.scoring,
+                mask_default: det.mask_default,
+            },
+            pattern: pattern_spec,
+            tp: det.tests.tp,
+            fp: det.tests.fp,
         });
     }
 
-    wire_detectors.sort_by(|a, b| a.key.cmp(&b.key));
+    prepared_detectors.sort_by(|a, b| a.wire.key.cmp(&b.wire.key));
 
     Ok(PreparedPack {
+        pack_id,
         pack_version,
-        detectors: wire_detectors,
+        min_engine_abi,
+        detectors: prepared_detectors,
         dictionaries,
         locales,
         warnings,
     })
-}
-
-fn compile_dictionaries(
-    root: &Path,
-    detectors: &[(DetectorYaml, PatternSpec, BoundaryRule)],
-) -> Result<InMemoryDictionaryProvider, CompileError> {
-    let dict_dir = root.join("dictionaries");
-    let mut bin_refs = BTreeSet::new();
-    let mut fst_refs = BTreeSet::new();
-
-    for (det, _, _) in detectors {
-        for val in &det.validators {
-            match val {
-                ValidatorSpec::BinTableLookup { dict_ref, .. } => {
-                    validate_dict_ref(&det.key, dict_ref)?;
-                    bin_refs.insert(dict_ref.clone());
-                }
-                ValidatorSpec::FstSetMember { dict_ref } => {
-                    validate_dict_ref(&det.key, dict_ref)?;
-                    fst_refs.insert(dict_ref.clone());
-                }
-                _ => {}
-            }
-        }
-    }
-
-    let mut provider = InMemoryDictionaryProvider::new();
-    let mut parsed_entries: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new();
-
-    for dict_ref in bin_refs.union(&fst_refs) {
-        let path = dict_dir.join(format!("{dict_ref}.txt"));
-        if !path.is_file() {
-            let owner = detectors
-                .iter()
-                .find(|(d, _, _)| {
-                    d.validators.iter().any(|v| match v {
-                        ValidatorSpec::BinTableLookup { dict_ref: r, .. }
-                        | ValidatorSpec::FstSetMember { dict_ref: r } => r == dict_ref,
-                        _ => false,
-                    })
-                })
-                .map_or_else(String::new, |(d, _, _)| d.key.clone());
-            return Err(CompileError::MissingDictionary {
-                detector_key: owner,
-                dict_ref: dict_ref.clone(),
-                path,
-            });
-        }
-        let raw = fs::read_to_string(&path)?;
-        let entries: Vec<Vec<u8>> = raw
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty() && !line.starts_with('#'))
-            .map(|line| line.as_bytes().to_vec())
-            .collect();
-        parsed_entries.insert(dict_ref.clone(), entries);
-    }
-
-    for dict_ref in &bin_refs {
-        if let Some(entries) = parsed_entries.get(dict_ref) {
-            provider.insert_bin_table(dict_ref.clone(), BinTable::from_entries(entries));
-        }
-    }
-    for dict_ref in &fst_refs {
-        if let Some(entries) = parsed_entries.get(dict_ref) {
-            provider.insert_fst_set(dict_ref.clone(), FstSet::from_entries(entries));
-        }
-    }
-
-    Ok(provider)
-}
-
-fn validate_dict_ref(detector_key: &str, dict_ref: &str) -> Result<(), CompileError> {
-    let valid_component = !dict_ref.is_empty()
-        && !dict_ref.contains(['/', '\\', ':', '\0'])
-        && dict_ref != "."
-        && !dict_ref.contains("..")
-        && matches!(
-            Path::new(dict_ref)
-                .components()
-                .collect::<Vec<_>>()
-                .as_slice(),
-            [Component::Normal(_)]
-        );
-    if !valid_component {
-        return Err(CompileError::InvalidDictionaryRef {
-            detector_key: detector_key.to_owned(),
-            dict_ref: dict_ref.to_owned(),
-        });
-    }
-    Ok(())
 }
 
 fn compile_locales(root: &Path) -> Result<BTreeMap<String, String>, CompileError> {

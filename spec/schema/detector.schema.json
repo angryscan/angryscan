@@ -37,6 +37,19 @@
       "type": "string",
       "minLength": 1
     },
+    "jurisdiction": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Regional or regulatory jurisdiction tag (defaults to \"global\")."
+    },
+    "tags": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Optional classification tags."
+    },
     "pattern": {
       "type": "string",
       "minLength": 1,
@@ -78,6 +91,9 @@
       "items": {
         "$ref": "#/$defs/validatorNode"
       }
+    },
+    "recognizer": {
+      "$ref": "#/$defs/recognizerSpec"
     },
     "scoring": {
       "type": "object",
@@ -122,6 +138,26 @@
         "right_ctx": {
           "type": "integer",
           "minimum": 0
+        },
+        "full_cell_llr": {
+          "type": "number"
+        },
+        "field_token_weights": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "number"
+          }
+        },
+        "peer_detector_weights": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "number"
+          }
+        },
+        "high_recall_threshold": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "maximum": 1
         }
       }
     },
@@ -241,6 +277,19 @@
         }
       ]
     },
+    "testPeerField": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "value"],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        }
+      }
+    },
     "testVector": {
       "type": "object",
       "additionalProperties": false,
@@ -254,8 +303,380 @@
         },
         "context": {
           "type": "string"
+        },
+        "medium": {
+          "type": "string",
+          "enum": ["text", "cell"]
+        },
+        "profile": {
+          "type": "string",
+          "enum": ["balanced", "high_recall"]
+        },
+        "peers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/testPeerField"
+          }
         }
       }
+    },
+    "tokenRule": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "dict_ref"],
+          "properties": {
+            "op": {
+              "const": "dict"
+            },
+            "dict_ref": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "suffixes"],
+          "properties": {
+            "op": {
+              "const": "suffix_any"
+            },
+            "suffixes": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op"],
+          "properties": {
+            "op": {
+              "const": "any_word"
+            }
+          }
+        }
+      ]
+    },
+    "anchorGroup": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["literals"],
+      "properties": {
+        "literals": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "case_insensitive": {
+          "type": "boolean"
+        }
+      }
+    },
+    "recognizerSpec": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "const": "regex"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "prefixes"],
+          "properties": {
+            "kind": {
+              "const": "prefix_anchored"
+            },
+            "prefixes": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "case_insensitive": {
+              "type": "boolean"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "dict_ref"],
+          "properties": {
+            "kind": {
+              "const": "literal_set"
+            },
+            "dict_ref": {
+              "type": "string",
+              "minLength": 1
+            },
+            "case_insensitive": {
+              "type": "boolean"
+            },
+            "word_stem_ru": {
+              "type": "boolean"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "alphabet",
+            "word_counts",
+            "min_word_len",
+            "max_word_len",
+            "token_rules"
+          ],
+          "properties": {
+            "kind": {
+              "const": "token_sequence"
+            },
+            "alphabet": {
+              "type": "string",
+              "enum": ["ascii_lower", "latin_title", "cyrillic_title"]
+            },
+            "word_counts": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 24
+              }
+            },
+            "min_word_len": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 255
+            },
+            "max_word_len": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 255
+            },
+            "token_rules": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "$ref": "#/$defs/tokenRule"
+              }
+            },
+            "stop_dict_ref": {
+              "type": ["string", "null"],
+              "minLength": 1
+            },
+            "allow_all_caps": {
+              "type": "boolean"
+            },
+            "allow_initials": {
+              "type": "boolean"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "keys", "operators"],
+          "properties": {
+            "kind": {
+              "const": "key_value_assign"
+            },
+            "keys": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "operators": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "allow_quoted": {
+              "type": "boolean"
+            },
+            "max_gap_bytes": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 128
+            },
+            "also_cell_only": {
+              "type": "boolean"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "left_pattern", "left_boundary", "delimiters"],
+          "properties": {
+            "kind": {
+              "const": "delimited_pair"
+            },
+            "left_pattern": {
+              "type": "string",
+              "minLength": 1
+            },
+            "left_boundary": {
+              "$ref": "#/$defs/boundaryAtom"
+            },
+            "delimiters": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "max_gap_bytes": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 32
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "const": "cell_value_only"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "anchor_groups",
+            "min_distinct_groups",
+            "max_left_bytes",
+            "max_right_bytes"
+          ],
+          "properties": {
+            "kind": {
+              "const": "anchored_window"
+            },
+            "anchor_groups": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "$ref": "#/$defs/anchorGroup"
+              }
+            },
+            "min_distinct_groups": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 255
+            },
+            "max_left_bytes": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 512
+            },
+            "max_right_bytes": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 512
+            }
+          }
+        }
+      ]
+    },
+    "spanSelector": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode"],
+          "properties": {
+            "mode": {
+              "const": "full"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode", "start", "end"],
+          "properties": {
+            "mode": {
+              "const": "slice"
+            },
+            "start": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 65535
+            },
+            "end": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 65535
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode", "sep"],
+          "properties": {
+            "mode": {
+              "const": "split_all"
+            },
+            "sep": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode", "sep", "index"],
+          "properties": {
+            "mode": {
+              "const": "split_index"
+            },
+            "sep": {
+              "type": "string",
+              "minLength": 1
+            },
+            "index": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 255
+            }
+          }
+        }
+      ]
     },
     "validatorNode": {
       "oneOf": [
@@ -274,6 +695,22 @@
             "JwtHeader",
             "PemBlock"
           ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["LuhnMod10"],
+          "properties": {
+            "LuhnMod10": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "prefix": {
+                  "type": ["string", "null"]
+                }
+              }
+            }
+          }
         },
         {
           "type": "object",
@@ -303,6 +740,123 @@
                 "check_digit_index": {
                   "type": "integer",
                   "minimum": 0
+                },
+                "check_len": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 2
+                },
+                "fallback_weights": {
+                  "type": ["array", "null"],
+                  "minItems": 1,
+                  "items": {
+                    "type": "integer"
+                  }
+                },
+                "fallback_trigger": {
+                  "type": ["integer", "null"],
+                  "minimum": 0
+                },
+                "char_map": {
+                  "type": "string",
+                  "enum": ["digits", "iso3779_vin", "base36"]
+                },
+                "check_alphabet": {
+                  "type": ["string", "null"],
+                  "minLength": 1
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["Iso7064Mod97"],
+          "properties": {
+            "Iso7064Mod97": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "rotate_prefix": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 255
+                },
+                "expected_rem": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 96
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["Base58Check"],
+          "properties": {
+            "Base58Check": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "alphabet": {
+                  "type": "string",
+                  "enum": ["bitcoin", "ripple"]
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["CashAddrChecksum"],
+          "properties": {
+            "CashAddrChecksum": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "default_prefix": {
+                  "type": ["string", "null"],
+                  "minLength": 1
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["Bip39Checksum"],
+          "properties": {
+            "Bip39Checksum": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["dict_ref"],
+              "properties": {
+                "dict_ref": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["Crc16Checksum"],
+          "properties": {
+            "Crc16Checksum": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["variant"],
+              "properties": {
+                "variant": {
+                  "type": "string",
+                  "enum": ["xmodem_base64_ton"]
                 }
               }
             }
@@ -323,11 +877,12 @@
                   "minLength": 1
                 },
                 "prefix_lens": {
-                  "type": "array",
+                  "type": ["array", "null"],
                   "minItems": 1,
                   "items": {
                     "type": "integer",
-                    "minimum": 1
+                    "minimum": 1,
+                    "maximum": 255
                   }
                 }
               }
@@ -347,6 +902,210 @@
                 "dict_ref": {
                   "type": "string",
                   "minLength": 1
+                },
+                "negate": {
+                  "type": "boolean"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["NumericRange"],
+          "properties": {
+            "NumericRange": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["selector", "min", "max"],
+              "properties": {
+                "selector": {
+                  "$ref": "#/$defs/spanSelector"
+                },
+                "min": {
+                  "type": "integer"
+                },
+                "max": {
+                  "type": "integer"
+                },
+                "allow_values": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer"
+                  }
+                },
+                "negate": {
+                  "type": "boolean"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["CalendarDateRange"],
+          "properties": {
+            "CalendarDateRange": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["selector", "format", "min_year", "max_year"],
+              "properties": {
+                "selector": {
+                  "$ref": "#/$defs/spanSelector"
+                },
+                "format": {
+                  "type": "string",
+                  "enum": ["ymd", "dmy", "mdy"]
+                },
+                "min_year": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 65535
+                },
+                "max_year": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 65535
+                },
+                "negate": {
+                  "type": "boolean"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["TokenSetCheck"],
+          "properties": {
+            "TokenSetCheck": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["dict_ref", "match_mode"],
+              "properties": {
+                "dict_ref": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "match_mode": {
+                  "type": "string",
+                  "enum": ["all", "any", "none"]
+                },
+                "token_indices": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 255
+                  }
+                },
+                "case_fold": {
+                  "type": "boolean"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["TokenStats"],
+          "properties": {
+            "TokenStats": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["min_tokens", "max_tokens"],
+              "properties": {
+                "min_tokens": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 255
+                },
+                "max_tokens": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 255
+                },
+                "min_unique_tokens": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 255
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["SequenceQuality"],
+          "properties": {
+            "SequenceQuality": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "min_unique_chars": {
+                  "type": ["integer", "null"],
+                  "minimum": 0,
+                  "maximum": 255
+                },
+                "max_same_char_count": {
+                  "type": ["integer", "null"],
+                  "minimum": 0,
+                  "maximum": 255
+                },
+                "max_zero_ratio_bp": {
+                  "type": ["integer", "null"],
+                  "minimum": 0,
+                  "maximum": 10000
+                },
+                "reject_periodic_max_period": {
+                  "type": ["integer", "null"],
+                  "minimum": 0,
+                  "maximum": 255
+                },
+                "reject_palindrome": {
+                  "type": "boolean"
+                },
+                "min_digits": {
+                  "type": ["integer", "null"],
+                  "minimum": 0,
+                  "maximum": 255
+                },
+                "min_letters": {
+                  "type": ["integer", "null"],
+                  "minimum": 0,
+                  "maximum": 255
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["SecretQuality"],
+          "properties": {
+            "SecretQuality": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["min_char_classes"],
+              "properties": {
+                "min_char_classes": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 4
+                },
+                "min_entropy_bp": {
+                  "type": ["integer", "null"],
+                  "minimum": 0,
+                  "maximum": 65535
+                },
+                "reject_placeholders": {
+                  "type": "boolean"
                 }
               }
             }
@@ -365,6 +1124,27 @@
                 "min_bits_per_char": {
                   "type": "number",
                   "minimum": 0
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["AnyOf"],
+          "properties": {
+            "AnyOf": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["validators"],
+              "properties": {
+                "validators": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": {
+                    "$ref": "#/$defs/validatorNode"
+                  }
                 }
               }
             }

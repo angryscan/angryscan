@@ -8,19 +8,23 @@ use std::path::Path;
 
 use ads_pattern::PatternSpec;
 use ads_types::{DetectorId, MAX_DETECTORS, NORMALIZER_VERSION_V1};
-use ads_validate::InMemoryDictionaryProvider;
+use ads_validate::{InMemoryDictionaryProvider, ValidatorSpec};
 use ed25519_dalek::Signature;
 use fluent_bundle::concurrent::FluentBundle;
 use fluent_bundle::{FluentArgs, FluentResource};
 use ruzstd::decoding::StreamingDecoder;
 use semver::Version;
+use serde::Deserialize;
 use unic_langid::LanguageIdentifier;
 
 use crate::error::PackError;
 use crate::format::{
     ADSPACK_FIXED_HEADER_LEN, ADSPACK_MAGIC, ADSPACK_SIGNATURE_LEN, PackLoadLimits,
 };
-use crate::model::{Detector, PackPayloadWire, ScoringConfig};
+use crate::model::{
+    CURRENT_ENGINE_ABI, Detector, DetectorWire, PackPayloadWire, RecognizerSpec, ScoringConfig,
+    default_engine_abi, validate_any_of_depth, validate_recognizer_spec, validate_scoring_config,
+};
 use crate::trust::TrustStore;
 
 struct LocaleBundle {
@@ -36,7 +40,9 @@ impl fmt::Debug for LocaleBundle {
 /// Verified, immutable `.adspack` knowledge container loaded into memory.
 #[derive(Debug)]
 pub struct Pack {
+    id: String,
     version: Version,
+    min_engine_abi: u16,
     key_id: [u8; 32],
     detectors: Vec<Detector>,
     dictionaries: InMemoryDictionaryProvider,
@@ -141,13 +147,47 @@ impl Pack {
     }
 
     fn from_cbor_bytes(cbor_bytes: &[u8], key_id: [u8; 32]) -> Result<Self, PackError> {
+        #[derive(Deserialize)]
+        struct PackAbiProbe {
+            #[serde(default = "default_engine_abi")]
+            min_engine_abi: u16,
+        }
+
         let mut cursor = cbor_bytes;
-        let payload: PackPayloadWire = ciborium::from_reader(&mut cursor)
-            .map_err(|e| PackError::CorruptCbor(format!("CBOR decode error: {e}")))?;
+        let payload: PackPayloadWire = match ciborium::from_reader(&mut cursor) {
+            Ok(payload) => payload,
+            Err(decode_err) => {
+                let mut probe_cursor = cbor_bytes;
+                if let Ok(probe) = ciborium::from_reader::<PackAbiProbe, _>(&mut probe_cursor)
+                    && probe_cursor.is_empty()
+                    && probe.min_engine_abi > CURRENT_ENGINE_ABI
+                {
+                    return Err(PackError::UnsupportedEngineAbi {
+                        required: probe.min_engine_abi,
+                        supported: CURRENT_ENGINE_ABI,
+                    });
+                }
+                return Err(PackError::CorruptCbor(format!(
+                    "CBOR decode error: {decode_err}"
+                )));
+            }
+        };
         if !cursor.is_empty() {
             return Err(PackError::CorruptCbor(String::from(
                 "unexpected trailing bytes after CBOR payload",
             )));
+        }
+
+        if payload.min_engine_abi == 0 {
+            return Err(PackError::CorruptCbor(String::from(
+                "min_engine_abi must be >= 1",
+            )));
+        }
+        if payload.min_engine_abi > CURRENT_ENGINE_ABI {
+            return Err(PackError::UnsupportedEngineAbi {
+                required: payload.min_engine_abi,
+                supported: CURRENT_ENGINE_ABI,
+            });
         }
 
         if payload.detectors.len() > MAX_DETECTORS {
@@ -161,75 +201,85 @@ impl Pack {
         let mut detectors = Vec::with_capacity(payload.detectors.len());
 
         for raw in payload.detectors {
-            if raw.key.is_empty() {
-                return Err(PackError::CorruptCbor(String::from(
-                    "detector key cannot be empty",
-                )));
-            }
-            if !seen_keys.insert(raw.key.clone()) {
-                return Err(PackError::DuplicateDetectorKey(raw.key));
-            }
-            if raw.category.is_empty() {
-                return Err(PackError::CorruptCbor(format!(
-                    "detector '{}' category cannot be empty",
-                    raw.key
-                )));
-            }
-            if raw.normalizer_version != NORMALIZER_VERSION_V1 {
-                return Err(PackError::CorruptCbor(format!(
-                    "detector '{}' has unsupported normalizer_version {} (expected {NORMALIZER_VERSION_V1})",
-                    raw.key, raw.normalizer_version
-                )));
-            }
-            validate_scoring(&raw.key, &raw.scoring)?;
-
-            let pattern = PatternSpec::parse(
-                &raw.pattern,
-                &raw.capabilities_required,
-                raw.max_match_bytes,
-            )
-            .map_err(|e| {
-                PackError::CorruptCbor(format!("detector '{}' invalid pattern: {e}", raw.key))
-            })?;
-
-            detectors.push(Detector {
-                id: DetectorId(0),
-                key: raw.key,
-                version: raw.version,
-                severity: raw.severity,
-                category: raw.category,
-                pattern,
-                capabilities_required: raw.capabilities_required,
-                boundary: raw.boundary,
-                normalizer: raw.normalizer,
-                normalizer_version: raw.normalizer_version,
-                validators: raw.validators,
-                scoring: raw.scoring,
-                mask_default: raw.mask_default,
-            });
+            detectors.push(build_detector_from_wire(raw, &mut seen_keys)?);
         }
 
-        detectors.sort_by(|a, b| a.key.cmp(&b.key));
-        for (idx, det) in detectors.iter_mut().enumerate() {
-            let raw_id = u16::try_from(idx).map_err(|_| PackError::TooManyDetectors {
-                count: idx + 1,
-                max: MAX_DETECTORS,
-            })?;
-            det.id = DetectorId::new(raw_id).ok_or(PackError::TooManyDetectors {
-                count: idx + 1,
-                max: MAX_DETECTORS,
-            })?;
-        }
-
+        let detectors = sort_and_index_detectors(detectors)?;
         let locales = build_locale_bundles(payload.locales)?;
 
         Ok(Self {
+            id: payload.pack_id,
             version: payload.pack_version,
+            min_engine_abi: payload.min_engine_abi,
             key_id,
             detectors,
             dictionaries: payload.dictionaries,
             locales,
         })
+    }
+
+    #[cfg(feature = "compiler")]
+    pub(crate) fn from_compiled_parts(
+        pack_id: String,
+        version: Version,
+        min_engine_abi: u16,
+        detectors: Vec<Detector>,
+        dictionaries: InMemoryDictionaryProvider,
+        raw_locales: BTreeMap<String, String>,
+    ) -> Result<Self, PackError> {
+        if min_engine_abi == 0 {
+            return Err(PackError::CorruptCbor(String::from(
+                "min_engine_abi must be >= 1",
+            )));
+        }
+        if min_engine_abi > CURRENT_ENGINE_ABI {
+            return Err(PackError::UnsupportedEngineAbi {
+                required: min_engine_abi,
+                supported: CURRENT_ENGINE_ABI,
+            });
+        }
+        if detectors.len() > MAX_DETECTORS {
+            return Err(PackError::TooManyDetectors {
+                count: detectors.len(),
+                max: MAX_DETECTORS,
+            });
+        }
+        let mut seen_keys = BTreeSet::new();
+        for det in &detectors {
+            validate_detector_invariants(
+                &det.key,
+                &det.category,
+                &det.jurisdiction,
+                det.normalizer_version,
+                &det.scoring,
+                &det.validators,
+                &det.recognizer,
+                &mut seen_keys,
+            )?;
+        }
+        let detectors = sort_and_index_detectors(detectors)?;
+        let locales = build_locale_bundles(raw_locales)?;
+        Ok(Self {
+            id: pack_id,
+            version,
+            min_engine_abi,
+            key_id: [0u8; 32],
+            detectors,
+            dictionaries,
+            locales,
+        })
+    }
+
+    /// Returns the canonical pack identifier (`""` for legacy M0 packs).
+    #[must_use]
+    pub fn pack_id(&self) -> &str {
+        &self.id
+    }
+
+    /// Returns the minimum engine ABI version declared by this pack (`1` for M0/M1).
+    #[must_use]
+    pub const fn min_engine_abi(&self) -> u16 {
+        self.min_engine_abi
     }
 
     /// Returns the semantic version of this pack.
@@ -343,6 +393,103 @@ impl Pack {
     }
 }
 
+fn sort_and_index_detectors(mut detectors: Vec<Detector>) -> Result<Vec<Detector>, PackError> {
+    detectors.sort_by(|a, b| a.key.cmp(&b.key));
+    for (idx, det) in detectors.iter_mut().enumerate() {
+        let raw_id = u16::try_from(idx).map_err(|_| PackError::TooManyDetectors {
+            count: idx + 1,
+            max: MAX_DETECTORS,
+        })?;
+        det.id = DetectorId::new(raw_id).ok_or(PackError::TooManyDetectors {
+            count: idx + 1,
+            max: MAX_DETECTORS,
+        })?;
+    }
+    Ok(detectors)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_detector_invariants(
+    key: &str,
+    category: &str,
+    jurisdiction: &str,
+    normalizer_version: u16,
+    scoring: &ScoringConfig,
+    validators: &[ValidatorSpec],
+    recognizer: &RecognizerSpec,
+    seen_keys: &mut BTreeSet<String>,
+) -> Result<(), PackError> {
+    if key.is_empty() {
+        return Err(PackError::CorruptCbor(String::from(
+            "detector key cannot be empty",
+        )));
+    }
+    if !seen_keys.insert(key.to_owned()) {
+        return Err(PackError::DuplicateDetectorKey(key.to_owned()));
+    }
+    if category.is_empty() {
+        return Err(PackError::CorruptCbor(format!(
+            "detector '{key}' category cannot be empty"
+        )));
+    }
+    if jurisdiction.is_empty() {
+        return Err(PackError::CorruptCbor(format!(
+            "detector '{key}' jurisdiction cannot be empty"
+        )));
+    }
+    if normalizer_version != NORMALIZER_VERSION_V1 {
+        return Err(PackError::CorruptCbor(format!(
+            "detector '{key}' has unsupported normalizer_version {normalizer_version} (expected {NORMALIZER_VERSION_V1})"
+        )));
+    }
+    validate_scoring_config(key, scoring).map_err(PackError::CorruptCbor)?;
+    validate_any_of_depth(key, validators).map_err(PackError::CorruptCbor)?;
+    validate_recognizer_spec(key, recognizer).map_err(PackError::CorruptCbor)?;
+    Ok(())
+}
+
+fn build_detector_from_wire(
+    raw: DetectorWire,
+    seen_keys: &mut BTreeSet<String>,
+) -> Result<Detector, PackError> {
+    validate_detector_invariants(
+        &raw.key,
+        &raw.category,
+        &raw.jurisdiction,
+        raw.normalizer_version,
+        &raw.scoring,
+        &raw.validators,
+        &raw.recognizer,
+        seen_keys,
+    )?;
+
+    let pattern = PatternSpec::parse(
+        &raw.pattern,
+        &raw.capabilities_required,
+        raw.max_match_bytes,
+    )
+    .map_err(|e| PackError::CorruptCbor(format!("detector '{}' invalid pattern: {e}", raw.key)))?;
+
+    Ok(Detector {
+        id: DetectorId(0),
+        key: raw.key,
+        version: raw.version,
+        severity: raw.severity,
+        category: raw.category,
+        jurisdiction: raw.jurisdiction,
+        tags: raw.tags,
+        pattern,
+        capabilities_required: raw.capabilities_required,
+        boundary: raw.boundary,
+        normalizer: raw.normalizer,
+        normalizer_version: raw.normalizer_version,
+        validators: raw.validators,
+        recognizer: raw.recognizer,
+        scoring: raw.scoring,
+        mask_default: raw.mask_default,
+    })
+}
+
 fn build_locale_bundles(
     raw_locales: BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, LocaleBundle>, PackError> {
@@ -371,26 +518,6 @@ fn build_locale_bundles(
         locales.insert(canonical_tag, LocaleBundle { bundle });
     }
     Ok(locales)
-}
-
-fn validate_scoring(key: &str, scoring: &ScoringConfig) -> Result<(), PackError> {
-    if !scoring.prior.is_finite()
-        || !scoring.pattern_llr.is_finite()
-        || !scoring.report_threshold.is_finite()
-        || !(0.0..=1.0).contains(&scoring.report_threshold)
-    {
-        return Err(PackError::CorruptCbor(format!(
-            "detector '{key}' has invalid scoring numbers"
-        )));
-    }
-    if scoring.field_weights.values().any(|v| !v.is_finite())
-        || scoring.context_weights.values().any(|v| !v.is_finite())
-    {
-        return Err(PackError::CorruptCbor(format!(
-            "detector '{key}' has non-finite scoring weights"
-        )));
-    }
-    Ok(())
 }
 
 fn decompress_bounded(

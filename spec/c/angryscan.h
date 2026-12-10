@@ -120,6 +120,70 @@ enum {
     ADS_TRUST_INCLUDE_BUILTIN = 1
 };
 
+enum {
+    ADS_PROFILE_BALANCED = 0,
+    ADS_PROFILE_HIGH_RECALL = 1
+};
+
+enum {
+    ADS_PACK_SOURCE_BUILTIN = 0,
+    ADS_PACK_SOURCE_EXTERNAL = 1
+};
+
+enum {
+    ADS_USER_SIG_BOUNDARY_SUBSTRING = 0,
+    ADS_USER_SIG_BOUNDARY_WORD_PREFIX = 1,
+    ADS_USER_SIG_BOUNDARY_WHOLE_WORD = 2
+};
+
+#define ADS_USER_SIG_CASE_INSENSITIVE (1u << 0)
+#define ADS_META_REQUIRES_CONTEXT     (1u << 0)
+
+typedef struct ads_detector_meta_t {
+    size_t struct_size;
+    uint16_t severity;
+    uint16_t _reserved;
+    uint32_t flags;                /* bitmask: ADS_META_REQUIRES_CONTEXT */
+    ads_slice_t category_utf8;     /* borrowed from ads_pack_t until ads_pack_free */
+    ads_slice_t jurisdiction_utf8; /* borrowed from ads_pack_t until ads_pack_free */
+} ads_detector_meta_t;
+
+typedef struct ads_user_signature_t {
+    size_t struct_size;
+    ads_slice_t key_utf8;          /* non-empty key; duplicate/collision with pack -> ADS_ERR_INVALID_ARGUMENT */
+    ads_slice_t literal_utf8;      /* non-empty UTF-8 literal */
+    uint16_t severity;             /* ADS_SEVERITY_LOW..CRITICAL */
+    uint16_t boundary_mode;        /* ADS_USER_SIG_BOUNDARY_* */
+    uint32_t flags;                /* ADS_USER_SIG_CASE_INSENSITIVE */
+    ads_mask_config_t mask_cfg;    /* strategy == 0 -> default ADS_MASK_REDACT ('*') */
+} ads_user_signature_t;
+
+typedef struct ads_pack_entry_t {
+    const ads_pack_t* pack;
+    uint32_t source_kind;          /* ADS_PACK_SOURCE_{BUILTIN,EXTERNAL} */
+    uint32_t _reserved;            /* must be 0 */
+} ads_pack_entry_t;
+
+typedef struct ads_plan_options_t {
+    size_t struct_size;
+    const ads_slice_t* include_keys;
+    size_t num_include_keys;
+    const ads_slice_t* exclude_keys;
+    size_t num_exclude_keys;
+    const ads_slice_t* include_categories;
+    size_t num_include_categories;
+    const ads_slice_t* include_jurisdictions;
+    size_t num_include_jurisdictions;
+    const ads_user_signature_t* user_signatures;
+    size_t num_user_signatures;
+} ads_plan_options_t;
+
+typedef struct ads_scan_options_t {
+    size_t struct_size;
+    uint32_t profile;              /* ADS_PROFILE_{BALANCED,HIGH_RECALL} */
+    uint32_t flags;                /* reserved, must be 0 */
+} ads_scan_options_t;
+
 typedef struct ads_finding_view_t {
     uint16_t detector_id;
     uint16_t severity;
@@ -161,6 +225,11 @@ ads_status_t ads_pack_load_file(
     size_t num_trusted_keys,
     uint32_t trust_flags,
     ads_pack_t** out_pack);
+ads_status_t ads_pack_id(
+    const ads_pack_t* pack,
+    uint8_t* out_buf,
+    size_t out_cap,
+    size_t* out_len);
 ads_status_t ads_pack_detector_count(
     const ads_pack_t* pack,
     size_t* out_count);
@@ -175,6 +244,10 @@ ads_status_t ads_pack_detector_key(
     uint8_t* out_buf,
     size_t out_cap,
     size_t* out_len);
+ads_status_t ads_pack_detector_meta(
+    const ads_pack_t* pack,
+    uint16_t detector_id,
+    ads_detector_meta_t* out_meta);
 void ads_pack_free(ads_pack_t* pack);
 
 /* L0 pattern export, refinement, validation, masking */
@@ -226,6 +299,11 @@ ads_status_t ads_mask_detector(
 
 /* Plan, scratch, scanning, and findings (libangryscan) */
 ads_status_t ads_plan_new(const ads_pack_t* pack, ads_plan_t** out_plan);
+ads_status_t ads_plan_new_multi(
+    const ads_pack_entry_t* entries,
+    size_t num_entries,
+    const ads_plan_options_t* options,
+    ads_plan_t** out_plan);
 void ads_plan_free(ads_plan_t* plan);
 ads_status_t ads_plan_detector_count(
     const ads_plan_t* plan,
@@ -254,11 +332,25 @@ ads_status_t ads_scan_text(
     const uint8_t* text,
     size_t text_len,
     ads_findings_t** out_findings);
+ads_status_t ads_scan_text_ex(
+    const ads_plan_t* plan,
+    ads_scratch_t* scratch,
+    const uint8_t* text,
+    size_t text_len,
+    const ads_scan_options_t* options,
+    ads_findings_t** out_findings);
 ads_status_t ads_scan_record(
     const ads_plan_t* plan,
     ads_scratch_t* scratch,
     const ads_field_t* fields,
     size_t num_fields,
+    ads_findings_t** out_findings);
+ads_status_t ads_scan_record_ex(
+    const ads_plan_t* plan,
+    ads_scratch_t* scratch,
+    const ads_field_t* fields,
+    size_t num_fields,
+    const ads_scan_options_t* options,
     ads_findings_t** out_findings);
 
 size_t ads_findings_len(const ads_findings_t* findings);

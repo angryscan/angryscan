@@ -4,12 +4,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ads_types::{FindingFlags, Normalizer};
 use ads_validate::{
-    BinTable, CustomValidator, FstSet, InMemoryDictionaryProvider, NoopCustomValidator,
-    NoopDictionaryProvider, ValidationResult, ValidatorSpec, ValidatorStrength, Verdict,
-    validate_base58check, validate_bech32, validate_calendar_date, validate_chain, validate_damm,
-    validate_der_asn1_key, validate_jwt_header, validate_luhn, validate_mod97, validate_node,
-    validate_not_degenerate, validate_pem_block, validate_shannon_entropy, validate_verhoeff,
-    validate_weighted_mod,
+    Base58Alphabet, BinTable, Crc16Variant, CustomValidator, DateOrder, FstSet,
+    InMemoryDictionaryProvider, MAX_ANY_OF_DEPTH, NoopCustomValidator, NoopDictionaryProvider,
+    SpanSelector, TokenMatchMode, ValidationResult, ValidatorSpec, ValidatorStrength, Verdict,
+    WeightedCharMap, validate_base58check, validate_base58check_with_alphabet, validate_bech32,
+    validate_bip39, validate_calendar_date, validate_calendar_date_range, validate_cashaddr,
+    validate_chain, validate_crc16, validate_damm, validate_der_asn1_key, validate_iso7064_mod97,
+    validate_jwt_header, validate_luhn, validate_luhn_with_prefix, validate_mod97, validate_node,
+    validate_not_degenerate, validate_numeric_range, validate_pem_block, validate_secret_quality,
+    validate_sequence_quality, validate_shannon_entropy, validate_token_set, validate_token_stats,
+    validate_verhoeff, validate_weighted_mod,
 };
 
 struct CountingCustomValidator {
@@ -84,12 +88,22 @@ fn weighted_mod_validates_inn_12() {
         modulus: 11,
         secondary_mod: Some(10),
         check_digit_index: 10,
+        check_len: 1,
+        fallback_weights: None,
+        fallback_trigger: None,
+        char_map: WeightedCharMap::Digits,
+        check_alphabet: None,
     };
     let v12 = ValidatorSpec::WeightedMod {
         weights: vec![3, 7, 2, 4, 10, 3, 5, 9, 4, 6, 8],
         modulus: 11,
         secondary_mod: Some(10),
         check_digit_index: 11,
+        check_len: 1,
+        fallback_weights: None,
+        fallback_trigger: None,
+        char_map: WeightedCharMap::Digits,
+        check_alphabet: None,
     };
     let chain = [v11, v12];
 
@@ -294,6 +308,7 @@ fn bin_table_and_fst_set_lookups() {
 
     let fst_spec = ValidatorSpec::FstSetMember {
         dict_ref: "stop.words".to_owned(),
+        negate: false,
     };
     assert_eq!(
         validate_node(&fst_spec, "tok", b"alphabet", Some(&provider), None),
@@ -545,4 +560,1060 @@ fn validator_spec_serde_matches_detector_schema() {
     let serialized = serde_json::to_string(&specs).expect("serialize");
     let roundtrip: Vec<ValidatorSpec> = serde_json::from_str(&serialized).expect("re-deserialize");
     assert_eq!(specs, roundtrip);
+
+    // Regression F3: multi-entry map must be rejected
+    let multi_entry = r#"{"Base58Check": {"alphabet": "ripple"}, "Luhn": {}}"#;
+    assert!(serde_json::from_str::<ValidatorSpec>(multi_entry).is_err());
+}
+
+#[test]
+fn weighted_mod_snils_validates_two_check_digits_and_special_sums() {
+    // SNILS: check_len == 2, including sums 100, 101, 201, 202 -> "00" and leading zero "05"
+    let snils = ValidatorSpec::WeightedMod {
+        weights: vec![9, 8, 7, 6, 5, 4, 3, 2, 1],
+        modulus: 101,
+        secondary_mod: Some(100),
+        check_digit_index: 9,
+        check_len: 2,
+        fallback_weights: None,
+        fallback_trigger: None,
+        char_map: WeightedCharMap::Digits,
+        check_alphabet: None,
+    };
+    assert_eq!(
+        validate_node(&snils, "ru.snils", b"11223344595", None, None),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_node(&snils, "ru.snils", b"00000001305", None, None),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_node(&snils, "ru.snils", b"92000000300", None, None),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_node(&snils, "ru.snils", b"92000000400", None, None),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_node(&snils, "ru.snils", b"99600020000", None, None),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_node(&snils, "ru.snils", b"99600020100", None, None),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_node(&snils, "ru.snils", b"99600020001", None, None),
+        Verdict::Fail
+    );
+}
+
+#[test]
+fn weighted_mod_okpo_8_and_10_two_pass_fallback() {
+    let okpo8 = ValidatorSpec::WeightedMod {
+        weights: vec![1, 2, 3, 4, 5, 6, 7],
+        modulus: 11,
+        secondary_mod: Some(10),
+        check_digit_index: 7,
+        check_len: 1,
+        fallback_weights: Some(vec![3, 4, 5, 6, 7, 8, 9]),
+        fallback_trigger: Some(10),
+        char_map: WeightedCharMap::Digits,
+        check_alphabet: None,
+    };
+    assert_eq!(
+        validate_node(&okpo8, "ru.okpo.8", b"00000017", None, None),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_node(&okpo8, "ru.okpo.8", b"00010103", None, None),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_node(&okpo8, "ru.okpo.8", b"90000200", None, None),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_node(&okpo8, "ru.okpo.8", b"00010100", None, None),
+        Verdict::Fail
+    );
+
+    let okpo10 = ValidatorSpec::WeightedMod {
+        weights: vec![1, 2, 3, 4, 5, 6, 7, 8, 9],
+        modulus: 11,
+        secondary_mod: Some(10),
+        check_digit_index: 9,
+        check_len: 1,
+        fallback_weights: Some(vec![3, 4, 5, 6, 7, 8, 9, 10, 1]),
+        fallback_trigger: Some(10),
+        char_map: WeightedCharMap::Digits,
+        check_alphabet: None,
+    };
+    assert_eq!(
+        validate_node(&okpo10, "ru.okpo.10", b"0000000019", None, None),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_node(&okpo10, "ru.okpo.10", b"0001010003", None, None),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_node(&okpo10, "ru.okpo.10", b"1000000014", None, None),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_node(&okpo10, "ru.okpo.10", b"1000000015", None, None),
+        Verdict::Fail
+    );
+}
+
+#[test]
+fn weighted_mod_vin_and_cn_rin_char_maps_and_alphabets() {
+    let vin = ValidatorSpec::WeightedMod {
+        weights: vec![8, 7, 6, 5, 4, 3, 2, 10, 0, 9, 8, 7, 6, 5, 4, 3, 2],
+        modulus: 11,
+        secondary_mod: None,
+        check_digit_index: 8,
+        check_len: 1,
+        fallback_weights: None,
+        fallback_trigger: None,
+        char_map: WeightedCharMap::Iso3779Vin,
+        check_alphabet: Some("0123456789X".to_owned()),
+    };
+    assert_eq!(
+        validate_node(&vin, "pii.vin", b"1M8GDM9AXKP042788", None, None),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_node(&vin, "pii.vin", b"1m8gdm9axkp042788", None, None),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_node(&vin, "pii.vin", b"11111111111111111", None, None),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_node(&vin, "pii.vin", b"1M8GDM9A0KP042788", None, None),
+        Verdict::Fail
+    );
+    assert_eq!(
+        validate_node(&vin, "pii.vin", b"1I8GDM9AXKP042788", None, None),
+        Verdict::Fail
+    );
+
+    let cn_rin = ValidatorSpec::WeightedMod {
+        weights: vec![7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2],
+        modulus: 11,
+        secondary_mod: None,
+        check_digit_index: 17,
+        check_len: 1,
+        fallback_weights: None,
+        fallback_trigger: None,
+        char_map: WeightedCharMap::Digits,
+        check_alphabet: Some("10X98765432".to_owned()),
+    };
+    assert_eq!(
+        validate_node(&cn_rin, "cn.rin", b"11010519491231002X", None, None),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_node(&cn_rin, "cn.rin", b"11010519491231002x", None, None),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_node(&cn_rin, "cn.rin", b"110105194912310029", None, None),
+        Verdict::Fail
+    );
+
+    // Base36 mapping (F7)
+    let base36 = ValidatorSpec::WeightedMod {
+        weights: vec![1, 2, 3],
+        modulus: 10,
+        secondary_mod: None,
+        check_digit_index: 3,
+        check_len: 1,
+        fallback_weights: None,
+        fallback_trigger: None,
+        char_map: WeightedCharMap::Base36,
+        check_alphabet: None,
+    };
+    // 1*1 + A(10)*2 + z(35)*3 = 1 + 20 + 105 = 126 -> 6
+    assert_eq!(
+        validate_node(&base36, "b36", b"1Az6", None, None),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_node(&base36, "b36", b"1Az7", None, None),
+        Verdict::Fail
+    );
+}
+
+#[test]
+fn luhn_mod10_and_iso7064_mod97_validate_npi_and_lei() {
+    assert_eq!(
+        validate_luhn_with_prefix(b"1234567893", Some("80840")),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_luhn_with_prefix(b"1234567890", Some("80840")),
+        Verdict::Fail
+    );
+    assert_eq!(
+        validate_luhn_with_prefix(b"4276380012345679", None),
+        Verdict::Pass
+    );
+    assert_eq!(validate_luhn_with_prefix(b"", Some("80840")), Verdict::Fail);
+
+    let npi = ValidatorSpec::LuhnMod10 {
+        prefix: Some("80840".to_owned()),
+    };
+    assert_eq!(
+        validate_node(&npi, "us.npi", b"1234567893", None, None),
+        Verdict::Pass
+    );
+
+    // LEI (rotate_prefix: 0, expected_rem: 1)
+    assert_eq!(
+        validate_iso7064_mod97(b"5493006MHB84DD0ZWV18", 0, 1),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_iso7064_mod97(b"5493006MHB84DD0ZWV19", 0, 1),
+        Verdict::Fail
+    );
+    // IBAN via Iso7064Mod97 (rotate_prefix: 4)
+    assert_eq!(
+        validate_iso7064_mod97(b"DE89370400440532013000", 4, 1),
+        Verdict::Pass
+    );
+    let lei = ValidatorSpec::Iso7064Mod97 {
+        rotate_prefix: 0,
+        expected_rem: 1,
+    };
+    assert_eq!(
+        validate_node(&lei, "finance.lei", b"5493006MHB84DD0ZWV18", None, None),
+        Verdict::Pass
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn crypto_validators_cover_xrp_bch_bip39_and_ton() {
+    // XRP Ripple Base58Check
+    assert_eq!(
+        validate_base58check_with_alphabet(b"rrrrrrrrrrrrrrrrrrrrrhoLvTp", Base58Alphabet::Ripple),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_base58check_with_alphabet(
+            b"rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+            Base58Alphabet::Ripple
+        ),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_base58check_with_alphabet(
+            b"rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTi",
+            Base58Alphabet::Ripple
+        ),
+        Verdict::Fail
+    );
+
+    // Bitcoin Cash CashAddr
+    assert_eq!(
+        validate_cashaddr(
+            b"bitcoincash:qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a",
+            None
+        ),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_cashaddr(
+            b"BITCOINCASH:QPM2QSZNHKS23Z7629MMS6S4CWEF74VCWVY22GDX6A",
+            None
+        ),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_cashaddr(
+            b"qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a",
+            Some("bitcoincash")
+        ),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_cashaddr(b"qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a", None),
+        Verdict::Fail
+    );
+    // Mixed case rejected
+    assert_eq!(
+        validate_cashaddr(
+            b"bitcoincash:Qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a",
+            None
+        ),
+        Verdict::Fail
+    );
+    // Corrupted checksum rejected
+    assert_eq!(
+        validate_cashaddr(
+            b"bitcoincash:qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6p",
+            None
+        ),
+        Verdict::Fail
+    );
+
+    // BIP-39 2048-word sorted BinTable
+    let mut words = Vec::with_capacity(2048);
+    for i in 0..2048usize {
+        let w = match i {
+            0 => "abandon".to_owned(),
+            1 | 2 => format!("abao{i:04}"),
+            3 => "about".to_owned(),
+            4..=101 => format!("ac{i:04}"),
+            102 => "art".to_owned(),
+            _ => format!("b{i:04}"),
+        };
+        words.push(w);
+    }
+    let bip39_table = BinTable::from_entries(&words);
+    assert_eq!(bip39_table.len(), 2048);
+    assert_eq!(bip39_table.index_of(b"abandon"), Some(0));
+    assert_eq!(bip39_table.index_of(b"about"), Some(3));
+    assert_eq!(bip39_table.index_of(b"art"), Some(102));
+    assert_eq!(bip39_table.iter().count(), 2048);
+
+    let phrase12 = b"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+    let phrase12_upper = b"ABANDON abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon ABOUT";
+    let phrase12_bad = b"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon";
+    let phrase24 = b"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
+    let phrase24_bad = b"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+    assert_eq!(validate_bip39(phrase12, &bip39_table), Verdict::Pass);
+    assert_eq!(validate_bip39(phrase12_upper, &bip39_table), Verdict::Pass);
+    assert_eq!(validate_bip39(phrase24, &bip39_table), Verdict::Pass);
+    assert_eq!(validate_bip39(phrase12_bad, &bip39_table), Verdict::Fail);
+    assert_eq!(validate_bip39(phrase24_bad, &bip39_table), Verdict::Fail);
+
+    // TON CRC-16/XMODEM
+    assert_eq!(
+        validate_crc16(
+            b"EQCD39VS5jcptHL8vMjEXrzGaRcCVYto7HUn4bpAOg8xqB2N",
+            Crc16Variant::XmodemBase64Ton
+        ),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_crc16(
+            b"EQCD39VS5jcptHL8vMjEXrzGaRcCVYto7HUn4bpAOg8xqB2M",
+            Crc16Variant::XmodemBase64Ton
+        ),
+        Verdict::Fail
+    );
+    assert_eq!(
+        validate_crc16(
+            b"EQCD39VS5jcptHL8vMjEXrzGaRcCVYto7HUn4bpAOg8xqB2",
+            Crc16Variant::XmodemBase64Ton
+        ),
+        Verdict::Fail
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn numeric_range_supports_all_selectors_and_negate() {
+    assert_eq!(
+        validate_numeric_range(b"42", &SpanSelector::Full, 1, 100, &[], false),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_numeric_range(b"-5", &SpanSelector::Full, -10, 0, &[], false),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_numeric_range(b"999", &SpanSelector::Full, 1, 100, &[999], false),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_numeric_range(b"42", &SpanSelector::Full, 1, 100, &[], true),
+        Verdict::Fail
+    );
+    // Out of bounds / garbage ALWAYS fails even with negate: true
+    assert_eq!(
+        validate_numeric_range(b"abc", &SpanSelector::Full, 1, 100, &[], true),
+        Verdict::Fail
+    );
+    assert_eq!(
+        validate_numeric_range(
+            b"123",
+            &SpanSelector::Slice { start: 0, end: 10 },
+            1,
+            100,
+            &[],
+            true
+        ),
+        Verdict::Fail
+    );
+    assert_eq!(
+        validate_numeric_range(
+            b"xx42yy",
+            &SpanSelector::Slice { start: 2, end: 4 },
+            1,
+            100,
+            &[],
+            false
+        ),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_numeric_range(
+            b"10,20,30",
+            &SpanSelector::SplitAll {
+                sep: ",".to_owned()
+            },
+            1,
+            50,
+            &[],
+            false
+        ),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_numeric_range(
+            b"000-000-000",
+            &SpanSelector::SplitAll {
+                sep: "-".to_owned()
+            },
+            0,
+            0,
+            &[],
+            true
+        ),
+        Verdict::Fail
+    );
+    assert_eq!(
+        validate_numeric_range(
+            b"100-200-300",
+            &SpanSelector::SplitAll {
+                sep: "-".to_owned()
+            },
+            0,
+            0,
+            &[],
+            true
+        ),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_numeric_range(
+            b"10,20",
+            &SpanSelector::SplitAll { sep: String::new() },
+            1,
+            50,
+            &[],
+            true
+        ),
+        Verdict::Fail
+    );
+    assert_eq!(
+        validate_numeric_range(
+            b"77-42-99",
+            &SpanSelector::SplitIndex {
+                sep: "-".to_owned(),
+                index: 1
+            },
+            40,
+            45,
+            &[],
+            false
+        ),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_numeric_range(
+            b"77-42",
+            &SpanSelector::SplitIndex {
+                sep: "-".to_owned(),
+                index: 5
+            },
+            40,
+            45,
+            &[],
+            true
+        ),
+        Verdict::Fail
+    );
+}
+
+#[test]
+fn calendar_date_range_supports_orders_selectors_and_negate() {
+    assert_eq!(
+        validate_calendar_date_range(
+            b"11010519491231002X",
+            &SpanSelector::Slice { start: 6, end: 14 },
+            DateOrder::Ymd,
+            1900,
+            2099,
+            false
+        ),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_calendar_date_range(
+            b"29.02.2024",
+            &SpanSelector::Full,
+            DateOrder::Dmy,
+            2000,
+            2030,
+            false
+        ),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_calendar_date_range(
+            b"02/29/2024",
+            &SpanSelector::Full,
+            DateOrder::Mdy,
+            2000,
+            2030,
+            false
+        ),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_calendar_date_range(
+            b"2024-02-30",
+            &SpanSelector::Full,
+            DateOrder::Ymd,
+            2000,
+            2030,
+            true
+        ),
+        Verdict::Fail
+    );
+    assert_eq!(
+        validate_calendar_date_range(
+            b"1850-05-10",
+            &SpanSelector::Full,
+            DateOrder::Ymd,
+            1900,
+            2030,
+            true
+        ),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_calendar_date_range(
+            b"2024-05-10",
+            &SpanSelector::Full,
+            DateOrder::Ymd,
+            1900,
+            2030,
+            true
+        ),
+        Verdict::Fail
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn token_set_check_and_fst_negate() {
+    let fst = FstSet::from_entries(["иванов", "иван", "иванович", "stop"]);
+    let mut provider = InMemoryDictionaryProvider::new();
+    provider.insert_fst_set("names", fst.clone());
+
+    let fst_neg = ValidatorSpec::FstSetMember {
+        dict_ref: "names".to_owned(),
+        negate: true,
+    };
+    assert_eq!(
+        validate_node(&fst_neg, "name", b"petrov", Some(&provider), None),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_node(&fst_neg, "name", b"stop", Some(&provider), None),
+        Verdict::Fail
+    );
+    assert_eq!(
+        validate_node(
+            &fst_neg,
+            "name",
+            b"petrov",
+            Some(&NoopDictionaryProvider),
+            None
+        ),
+        Verdict::Fail
+    );
+
+    assert_eq!(
+        validate_token_set(
+            "Иванов Иван Иванович".as_bytes(),
+            &fst,
+            TokenMatchMode::All,
+            &[],
+            true
+        ),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_token_set(
+            "Иванов Пётр".as_bytes(),
+            &fst,
+            TokenMatchMode::All,
+            &[],
+            true
+        ),
+        Verdict::Fail
+    );
+    assert_eq!(
+        validate_token_set(
+            "Иванов Пётр".as_bytes(),
+            &fst,
+            TokenMatchMode::Any,
+            &[],
+            true
+        ),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_token_set(
+            "Пётр Сидоров".as_bytes(),
+            &fst,
+            TokenMatchMode::None,
+            &[],
+            true
+        ),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_token_set(
+            "Иванов Иван".as_bytes(),
+            &fst,
+            TokenMatchMode::All,
+            &[],
+            false
+        ),
+        Verdict::Fail
+    );
+    assert_eq!(
+        validate_token_set(
+            "Сидоров Иван".as_bytes(),
+            &fst,
+            TokenMatchMode::All,
+            &[1],
+            true
+        ),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_token_set(
+            "Сидоров Иван".as_bytes(),
+            &fst,
+            TokenMatchMode::All,
+            &[2],
+            true
+        ),
+        Verdict::Fail
+    );
+    let long_tok = "а".repeat(130);
+    assert_eq!(
+        validate_token_set(long_tok.as_bytes(), &fst, TokenMatchMode::All, &[], true),
+        Verdict::Fail
+    );
+    assert_eq!(
+        validate_token_set(b"   ", &fst, TokenMatchMode::All, &[], true),
+        Verdict::Fail
+    );
+
+    // Cyrillic 'Ё' -> 'ё' case folding and missing dictionary (F7)
+    let yo_fst = FstSet::from_entries(["ёлки", "ёж"]);
+    assert_eq!(
+        validate_token_set(
+            "ЁЛКИ Ёж".as_bytes(),
+            &yo_fst,
+            TokenMatchMode::All,
+            &[],
+            true
+        ),
+        Verdict::Pass
+    );
+    let mut yo_provider = InMemoryDictionaryProvider::new();
+    yo_provider.insert_fst_set("yo", yo_fst);
+    let tsc_none = ValidatorSpec::TokenSetCheck {
+        dict_ref: "yo".to_owned(),
+        match_mode: TokenMatchMode::None,
+        token_indices: vec![],
+        case_fold: true,
+    };
+    assert_eq!(
+        validate_node(
+            &tsc_none,
+            "yo",
+            b"test",
+            Some(&NoopDictionaryProvider),
+            None
+        ),
+        Verdict::Fail
+    );
+}
+
+#[test]
+fn token_stats_checks_counts_and_uniqueness() {
+    assert_eq!(
+        validate_token_stats("Иванов Иван Иванович".as_bytes(), 2, 4, 3),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_token_stats("Иван иван Иванов".as_bytes(), 2, 4, 3),
+        Verdict::Fail
+    );
+    assert_eq!(validate_token_stats(b"one", 2, 4, 0), Verdict::Fail);
+    // Rejects early when exceeding max_tokens even on large input (F1)
+    let many_tokens = "a ".repeat(2048);
+    assert_eq!(
+        validate_token_stats(many_tokens.as_bytes(), 1, 4, 2),
+        Verdict::Fail
+    );
+    // Max allowed tokens = 255 boundary
+    let max_255 = (0..255)
+        .map(|i| format!("t{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(
+        validate_token_stats(max_255.as_bytes(), 1, 255, 255),
+        Verdict::Pass
+    );
+}
+
+#[test]
+fn sequence_and_secret_quality_reject_noise_and_placeholders() {
+    assert_eq!(
+        validate_sequence_quality(b"12344321", None, None, None, None, true, None, None),
+        Verdict::Fail
+    );
+    assert_eq!(
+        validate_sequence_quality(b"12121212", None, None, None, Some(4), false, None, None),
+        Verdict::Fail
+    );
+    assert_eq!(
+        validate_sequence_quality(b"00000012", None, None, Some(5000), None, false, None, None),
+        Verdict::Fail
+    );
+    assert_eq!(
+        validate_sequence_quality(b"aaabbb", Some(3), Some(2), None, None, false, None, None),
+        Verdict::Fail
+    );
+    assert_eq!(
+        validate_sequence_quality(
+            b"79165550192",
+            Some(5),
+            Some(4),
+            Some(5000),
+            Some(4),
+            true,
+            Some(11),
+            None
+        ),
+        Verdict::Pass
+    );
+
+    assert_eq!(
+        validate_secret_quality(b"Tr0ub4dor&3!", 3, Some(2500), true),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_secret_quality(b"changeme", 1, None, true),
+        Verdict::Fail
+    );
+    assert_eq!(
+        validate_secret_quality(b"${SECRET_KEY}", 2, None, true),
+        Verdict::Fail
+    );
+    assert_eq!(
+        validate_secret_quality(b"{{API_TOKEN}}", 2, None, true),
+        Verdict::Fail
+    );
+    assert_eq!(
+        validate_secret_quality(b"<YOUR_PASSWORD>", 2, None, true),
+        Verdict::Fail
+    );
+    assert_eq!(
+        validate_secret_quality(b"****", 1, None, true),
+        Verdict::Fail
+    );
+    assert_eq!(
+        validate_secret_quality(b"simplepass", 3, None, true),
+        Verdict::Fail
+    );
+
+    // >384 unique non-ASCII code points in SequenceQuality (F6)
+    let many_non_ascii: String = (0x0400u32..0x0600u32).filter_map(char::from_u32).collect();
+    assert_eq!(
+        validate_sequence_quality(
+            many_non_ascii.as_bytes(),
+            Some(5),
+            Some(2),
+            None,
+            None,
+            false,
+            None,
+            None,
+        ),
+        Verdict::Pass
+    );
+
+    // SecretQuality edge cases: reject_placeholders: false, min_entropy_bp boundary, dummy literals (F7)
+    assert_eq!(
+        validate_secret_quality(b"changeme", 1, None, false),
+        Verdict::Pass
+    );
+    // "aabb" has 1.0 bits/char = 1000 millibits/char
+    assert_eq!(
+        validate_secret_quality(b"aabb", 1, Some(1000), false),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_secret_quality(b"aabb", 1, Some(1001), false),
+        Verdict::Fail
+    );
+    for dummy in [
+        b"null".as_slice(),
+        b"None",
+        b"TRUE",
+        b"false",
+        b"your_api_key",
+    ] {
+        assert_eq!(validate_secret_quality(dummy, 1, None, true), Verdict::Fail);
+    }
+}
+
+#[test]
+fn any_of_respects_depth_precedence_and_passing_branch_strength() {
+    assert_eq!(MAX_ANY_OF_DEPTH, 4);
+
+    // Checksum branch fails, Structural branch passes -> overall Pass with StructuralOrDictionary!
+    let mixed = [ValidatorSpec::AnyOf {
+        validators: vec![ValidatorSpec::Luhn, ValidatorSpec::NotDegenerate],
+    }];
+    let res_struct = validate_chain(&mixed, "test", b"4276380012345670", None, None);
+    assert_eq!(
+        res_struct,
+        ValidationResult {
+            verdict: Verdict::Pass,
+            strength: ValidatorStrength::StructuralOrDictionary,
+            flags: FindingFlags::EMPTY,
+        }
+    );
+
+    // Both pass -> ChecksumOrCrypto
+    let res_crypto = validate_chain(&mixed, "test", b"4276380012345679", None, None);
+    assert_eq!(
+        res_crypto,
+        ValidationResult {
+            verdict: Verdict::Pass,
+            strength: ValidatorStrength::ChecksumOrCrypto,
+            flags: FindingFlags::EMPTY,
+        }
+    );
+
+    // CustomValidator Unknown + Structural Pass -> Pass > Unknown
+    let unknown_and_pass = [ValidatorSpec::AnyOf {
+        validators: vec![
+            ValidatorSpec::CustomValidator {
+                plugin_id: "p".to_owned(),
+            },
+            ValidatorSpec::NotDegenerate,
+        ],
+    }];
+    let res_pass_over_unk = validate_chain(&unknown_and_pass, "test", b"427638", None, None);
+    assert_eq!(
+        res_pass_over_unk,
+        ValidationResult {
+            verdict: Verdict::Pass,
+            strength: ValidatorStrength::StructuralOrDictionary,
+            flags: FindingFlags::EMPTY,
+        }
+    );
+
+    // Unknown + Fail -> Unknown with None strength and UNVERIFIED_PLUGIN_ERROR
+    let unknown_and_fail = [ValidatorSpec::AnyOf {
+        validators: vec![
+            ValidatorSpec::CustomValidator {
+                plugin_id: "p".to_owned(),
+            },
+            ValidatorSpec::Luhn,
+        ],
+    }];
+    let res_unk = validate_chain(&unknown_and_fail, "test", b"4276380012345670", None, None);
+    assert_eq!(
+        res_unk,
+        ValidationResult {
+            verdict: Verdict::Unknown,
+            strength: ValidatorStrength::None,
+            flags: FindingFlags::UNVERIFIED_PLUGIN_ERROR,
+        }
+    );
+
+    // Empty AnyOf -> Fail
+    let empty_any = [ValidatorSpec::AnyOf { validators: vec![] }];
+    assert_eq!(
+        validate_chain(&empty_any, "test", b"427638", None, None).verdict,
+        Verdict::Fail
+    );
+
+    // Depth 4 allowed, depth 5 rejected
+    let d4 = ValidatorSpec::AnyOf {
+        validators: vec![ValidatorSpec::AnyOf {
+            validators: vec![ValidatorSpec::AnyOf {
+                validators: vec![ValidatorSpec::AnyOf {
+                    validators: vec![ValidatorSpec::NotDegenerate],
+                }],
+            }],
+        }],
+    };
+    assert_eq!(d4.any_of_depth(), 4);
+    assert_eq!(
+        validate_node(&d4, "test", b"427638", None, None),
+        Verdict::Pass
+    );
+
+    let d5 = ValidatorSpec::AnyOf {
+        validators: vec![d4.clone()],
+    };
+    assert_eq!(d5.any_of_depth(), 5);
+    assert_eq!(
+        validate_node(&d5, "test", b"427638", None, None),
+        Verdict::Fail
+    );
+
+    // Regression F2: a passing sibling branch must NOT mask an over-depth sibling branch
+    let mixed_over_depth = ValidatorSpec::AnyOf {
+        validators: vec![ValidatorSpec::NotDegenerate, d4],
+    };
+    assert_eq!(mixed_over_depth.any_of_depth(), 5);
+    assert_eq!(
+        validate_node(&mixed_over_depth, "test", b"427638", None, None),
+        Verdict::Fail
+    );
+    assert_eq!(
+        validate_chain(&[mixed_over_depth], "test", b"427638", None, None).verdict,
+        Verdict::Fail
+    );
+}
+
+#[test]
+fn validator_spec_backwards_compat_and_new_variants_serde() {
+    let json = r#"[
+        "Base58Check",
+        {"Base58Check": {}},
+        {"Base58Check": {"alphabet": "bitcoin"}},
+        {"Base58Check": {"alphabet": "ripple"}},
+        {"WeightedMod": {"weights": [7,2,4], "modulus": 11, "check_digit_index": 3}},
+        {"FstSetMember": {"dict_ref": "words"}},
+        {"FstSetMember": {"dict_ref": "words", "negate": true}},
+        {"LuhnMod10": {"prefix": "80840"}},
+        {"Iso7064Mod97": {"rotate_prefix": 0, "expected_rem": 1}},
+        {"CashAddrChecksum": {"default_prefix": "bitcoincash"}},
+        {"Bip39Checksum": {"dict_ref": "bip39_en"}},
+        {"Crc16Checksum": {"variant": "xmodem_base64_ton"}},
+        {"NumericRange": {"selector": {"mode": "slice", "start": 0, "end": 4}, "min": 1900, "max": 2099}},
+        {"CalendarDateRange": {"selector": {"mode": "split_index", "sep": "-", "index": 1}, "format": "ymd", "min_year": 1900, "max_year": 2099}},
+        {"TokenSetCheck": {"dict_ref": "ru_names", "match_mode": "all", "case_fold": true}},
+        {"TokenStats": {"min_tokens": 2, "max_tokens": 3, "min_unique_tokens": 2}},
+        {"SequenceQuality": {"reject_palindrome": true, "max_zero_ratio_bp": 5000}},
+        {"SecretQuality": {"min_char_classes": 3, "min_entropy_bp": 2500}},
+        {"AnyOf": {"validators": ["Luhn", "NotDegenerate"]}}
+    ]"#;
+    let specs: Vec<ValidatorSpec> = serde_json::from_str(json).expect("deserialize new & M0 specs");
+    assert_eq!(specs.len(), 19);
+    assert_eq!(
+        specs[0],
+        ValidatorSpec::Base58Check {
+            alphabet: Base58Alphabet::Bitcoin
+        }
+    );
+    assert_eq!(specs[0], specs[1]);
+    assert_eq!(specs[0], specs[2]);
+    assert_eq!(
+        specs[3],
+        ValidatorSpec::Base58Check {
+            alphabet: Base58Alphabet::Ripple
+        }
+    );
+
+    let serialized = serde_json::to_string(&specs).expect("serialize");
+    let roundtrip: Vec<ValidatorSpec> = serde_json::from_str(&serialized).expect("re-deserialize");
+    assert_eq!(specs, roundtrip);
+
+    // Regression F3: multi-entry map must be rejected
+    let multi_entry = r#"{"Base58Check": {"alphabet": "ripple"}, "Luhn": {}}"#;
+    assert!(serde_json::from_str::<ValidatorSpec>(multi_entry).is_err());
+}
+
+#[test]
+fn token_set_check_long_folded_token_is_exact_and_never_fails_open() {
+    let long_ascii_lower = "a".repeat(200);
+    let long_ascii_upper = "A".repeat(200);
+    let long_cyr_lower = "и".repeat(80); // 160 UTF-8 bytes (> 128)
+    let long_cyr_upper = "И".repeat(80);
+
+    let set = FstSet::from_entries([long_ascii_lower.as_str(), long_cyr_lower.as_str()]);
+
+    assert_eq!(
+        validate_token_set(
+            long_ascii_upper.as_bytes(),
+            &set,
+            TokenMatchMode::None,
+            &[],
+            true
+        ),
+        Verdict::Fail
+    );
+    assert_eq!(
+        validate_token_set(
+            long_ascii_upper.as_bytes(),
+            &set,
+            TokenMatchMode::All,
+            &[],
+            true
+        ),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_token_set(
+            long_cyr_upper.as_bytes(),
+            &set,
+            TokenMatchMode::None,
+            &[],
+            true
+        ),
+        Verdict::Fail
+    );
+    assert_eq!(
+        validate_token_set(
+            long_cyr_upper.as_bytes(),
+            &set,
+            TokenMatchMode::All,
+            &[],
+            true
+        ),
+        Verdict::Pass
+    );
+}
+
+#[test]
+fn bin_table_iter_handles_corrupt_bounds_consistently_and_supports_double_ended() {
+    let table = BinTable::from_entries(["alpha", "beta", "gamma"]);
+    let rev: Vec<&[u8]> = table.iter().rev().collect();
+    assert_eq!(rev, vec![b"gamma".as_slice(), b"beta", b"alpha"]);
+
+    let malformed = ads_validate::BinTableRef::from_parts(b"abc", &[0, 3, 999]);
+    let mut iter = malformed.iter();
+    assert_eq!(iter.len(), 2);
+    assert_eq!(iter.next(), Some(b"abc".as_slice()));
+    assert_eq!(iter.len(), 1);
+    assert_eq!(iter.next(), None);
+    assert_eq!(iter.len(), 0);
+    assert_eq!(iter.size_hint(), (0, Some(0)));
 }

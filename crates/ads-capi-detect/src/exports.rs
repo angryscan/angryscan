@@ -4,11 +4,12 @@
 use std::os::raw::c_char;
 
 use crate::runtime::{
-    ADS_ABI_VERSION_V1, ads_exported_meta_t, ads_mask_config_t, ads_pack_t, ads_pubkey_t,
-    ads_slice_t, ads_status_t, ads_verdict_result_t, export_pattern_impl, ffi_free_box, ffi_guard,
-    last_error_message_impl, mask_detector_impl, mask_impl, pack_builtin_impl,
-    pack_detector_count_impl, pack_detector_key_impl, pack_find_detector_impl,
-    pack_load_bytes_impl, pack_load_file_impl, refine_span_impl, verify_batch_impl, verify_impl,
+    ADS_ABI_VERSION_V1, ads_detector_meta_t, ads_exported_meta_t, ads_mask_config_t, ads_pack_t,
+    ads_pubkey_t, ads_slice_t, ads_status_t, ads_verdict_result_t, export_pattern_impl,
+    ffi_free_box, ffi_guard, last_error_message_impl, mask_detector_impl, mask_impl,
+    pack_builtin_impl, pack_detector_count_impl, pack_detector_key_impl, pack_detector_meta_impl,
+    pack_find_detector_impl, pack_id_impl, pack_load_bytes_impl, pack_load_file_impl,
+    refine_span_impl, verify_batch_impl, verify_impl,
 };
 
 /// Returns the C-ABI version (`1`).
@@ -90,6 +91,21 @@ pub unsafe extern "C" fn ads_pack_load_file(
     })
 }
 
+/// Writes the canonical UTF-8 `pack_id` into `out_buf` (empty for legacy M0 packs).
+#[unsafe(no_mangle)]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn ads_pack_id(
+    pack: *const ads_pack_t,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> ads_status_t {
+    ffi_guard(|| {
+        // SAFETY: Caller upholds C-ABI pointer contracts.
+        unsafe { pack_id_impl(pack, out_buf, out_cap, out_len) }
+    })
+}
+
 /// Returns the number of detectors in `pack`.
 #[unsafe(no_mangle)]
 #[allow(unsafe_code)]
@@ -131,6 +147,20 @@ pub unsafe extern "C" fn ads_pack_detector_key(
     ffi_guard(|| {
         // SAFETY: Caller upholds C-ABI pointer contracts.
         unsafe { pack_detector_key_impl(pack, detector_id, out_buf, out_cap, out_len) }
+    })
+}
+
+/// Populates `out_meta` with detector metadata and borrowed slices valid until `ads_pack_free`.
+#[unsafe(no_mangle)]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn ads_pack_detector_meta(
+    pack: *const ads_pack_t,
+    detector_id: u16,
+    out_meta: *mut ads_detector_meta_t,
+) -> ads_status_t {
+    ffi_guard(|| {
+        // SAFETY: Caller upholds C-ABI pointer contracts.
+        unsafe { pack_detector_meta_impl(pack, detector_id, out_meta) }
     })
 }
 

@@ -66,6 +66,28 @@ pub const ADS_FLAG_UNVERIFIED_PLUGIN_ERROR: u32 = 1 << 0;
 /// Sentinel `field_index` for plain text scans.
 pub const ADS_FIELD_INDEX_NONE: u32 = u32::MAX;
 
+/// Scan sensitivity profile: standard balanced thresholds.
+pub const ADS_PROFILE_BALANCED: u32 = 0;
+/// Scan sensitivity profile: higher recall thresholds.
+pub const ADS_PROFILE_HIGH_RECALL: u32 = 1;
+
+/// Pack source kind: built-in pack (`PackSourceKind::Builtin`).
+pub const ADS_PACK_SOURCE_BUILTIN: u32 = 0;
+/// Pack source kind: external pack (`PackSourceKind::External`).
+pub const ADS_PACK_SOURCE_EXTERNAL: u32 = 1;
+
+/// User signature boundary mode: match anywhere as a substring.
+pub const ADS_USER_SIG_BOUNDARY_SUBSTRING: u32 = 0;
+/// User signature boundary mode: require left `WordUnicode` boundary.
+pub const ADS_USER_SIG_BOUNDARY_WORD_PREFIX: u32 = 1;
+/// User signature boundary mode: require both left and right `WordUnicode` boundaries.
+pub const ADS_USER_SIG_BOUNDARY_WHOLE_WORD: u32 = 2;
+
+/// User signature flag: ASCII + Cyrillic case-insensitive literal matching.
+pub const ADS_USER_SIG_CASE_INSENSITIVE: u32 = 1 << 0;
+/// Detector metadata flag: bare L0 pattern alone requires external context/syntax.
+pub const ADS_META_REQUIRES_CONTEXT: u32 = 1 << 0;
+
 /// Borrowed byte slice (`ads_slice_t`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -138,6 +160,71 @@ pub struct ads_field_t {
     pub name_len: usize,
     pub value: *const u8,
     pub value_len: usize,
+}
+
+/// Detector metadata view populated by `ads_pack_detector_meta`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+#[allow(non_camel_case_types, clippy::pub_underscore_fields)]
+pub struct ads_detector_meta_t {
+    pub struct_size: usize,
+    pub severity: u16,
+    pub _reserved: u16,
+    pub flags: u32,
+    pub category_utf8: ads_slice_t,
+    pub jurisdiction_utf8: ads_slice_t,
+}
+
+/// Dynamic user signature entry passed inside `ads_plan_options_t`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+#[allow(non_camel_case_types)]
+pub struct ads_user_signature_t {
+    pub struct_size: usize,
+    pub key_utf8: ads_slice_t,
+    pub literal_utf8: ads_slice_t,
+    pub severity: u16,
+    pub boundary_mode: u16,
+    pub flags: u32,
+    pub mask_cfg: ads_mask_config_t,
+}
+
+/// Pack source entry passed to `ads_plan_new_multi`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+#[allow(non_camel_case_types, clippy::pub_underscore_fields)]
+pub struct ads_pack_entry_t {
+    pub pack: *const ads_pack_t,
+    pub source_kind: u32,
+    pub _reserved: u32,
+}
+
+/// Filtering and dynamic signature options passed to `ads_plan_new_multi`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+#[allow(non_camel_case_types)]
+pub struct ads_plan_options_t {
+    pub struct_size: usize,
+    pub include_keys: *const ads_slice_t,
+    pub num_include_keys: usize,
+    pub exclude_keys: *const ads_slice_t,
+    pub num_exclude_keys: usize,
+    pub include_categories: *const ads_slice_t,
+    pub num_include_categories: usize,
+    pub include_jurisdictions: *const ads_slice_t,
+    pub num_include_jurisdictions: usize,
+    pub user_signatures: *const ads_user_signature_t,
+    pub num_user_signatures: usize,
+}
+
+/// Per-scan runtime options passed to `ads_scan_text_ex` and `ads_scan_record_ex`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+#[allow(non_camel_case_types)]
+pub struct ads_scan_options_t {
+    pub struct_size: usize,
+    pub profile: u32,
+    pub flags: u32,
 }
 
 /// Opaque verified pack handle (`ads_pack_t`).
@@ -266,6 +353,7 @@ pub fn map_pack_error(err: &PackError) -> FfiError {
         | PackError::DuplicateDetectorKey(_)
         | PackError::TooManyDetectors { .. } => ADS_ERR_PACK_FORMAT,
         PackError::PackTooLarge { .. } => ADS_ERR_PACK_TOO_LARGE,
+        PackError::UnsupportedEngineAbi { .. } => ADS_ERR_ABI_VERSION,
         PackError::InvalidSignature => ADS_ERR_INVALID_SIGNATURE,
         PackError::UnknownSigningKey(_) => ADS_ERR_UNKNOWN_SIGNING_KEY,
         PackError::Io(_) => ADS_ERR_IO,
@@ -639,6 +727,88 @@ pub unsafe fn pack_detector_key_impl(
     })?;
     // SAFETY: Output buffer arguments validated above.
     unsafe { write_bytes_out(det.key.as_bytes(), out_buf, out_cap, out_len) }
+}
+
+/// Writes the canonical UTF-8 `pack_id` into `out_buf` (or `0` bytes for legacy M0 packs).
+///
+/// # Safety
+/// Pointers must satisfy C-ABI output buffer contracts.
+#[allow(unsafe_code)]
+pub unsafe fn pack_id_impl(
+    pack: *const ads_pack_t,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> Result<(), FfiError> {
+    if pack.is_null() || out_len.is_null() || (out_buf.is_null() && out_cap > 0) {
+        return Err(FfiError::invalid_arg("invalid output buffer or null pack"));
+    }
+    // SAFETY: `pack` checked non-null.
+    let pack_ref = unsafe { &*pack };
+    // SAFETY: Output buffer arguments validated above.
+    unsafe {
+        write_bytes_out(
+            pack_ref.inner.pack_id().as_bytes(),
+            out_buf,
+            out_cap,
+            out_len,
+        )
+    }
+}
+
+/// Populates `out_meta` with detector metadata and borrowed slices valid until `ads_pack_free`.
+///
+/// # Safety
+/// `pack` and `out_meta` must be valid pointers if non-null, and `out_meta.struct_size` must be initialized.
+#[allow(unsafe_code)]
+pub unsafe fn pack_detector_meta_impl(
+    pack: *const ads_pack_t,
+    detector_id: u16,
+    out_meta: *mut ads_detector_meta_t,
+) -> Result<(), FfiError> {
+    if pack.is_null() || out_meta.is_null() {
+        return Err(FfiError::invalid_arg("pack or out_meta pointer is null"));
+    }
+    // SAFETY: `out_meta` is non-null and caller must initialize `struct_size`.
+    let caller_size = unsafe { ptr::addr_of!((*out_meta).struct_size).read() };
+    let expected_size = std::mem::size_of::<ads_detector_meta_t>();
+    if caller_size < expected_size {
+        return Err(FfiError::new(
+            ADS_ERR_INVALID_STRUCT_SIZE,
+            format!(
+                "ads_detector_meta_t.struct_size {caller_size} is smaller than required {expected_size}"
+            ),
+        ));
+    }
+
+    // SAFETY: `pack` checked non-null.
+    let pack_ref = unsafe { &*pack };
+    let det = lookup_pack_detector(pack_ref, detector_id)?;
+    let flags = if det.requires_context() {
+        ADS_META_REQUIRES_CONTEXT
+    } else {
+        0
+    };
+
+    let meta = ads_detector_meta_t {
+        struct_size: expected_size,
+        severity: det.severity.as_u16(),
+        _reserved: 0,
+        flags,
+        category_utf8: ads_slice_t {
+            ptr: det.category.as_ptr(),
+            len: det.category.len(),
+        },
+        jurisdiction_utf8: ads_slice_t {
+            ptr: det.jurisdiction.as_ptr(),
+            len: det.jurisdiction.len(),
+        },
+    };
+    // SAFETY: `out_meta` is non-null and `caller_size >= expected_size`.
+    unsafe {
+        ptr::write(out_meta, meta);
+    }
+    Ok(())
 }
 
 fn lookup_pack_detector(

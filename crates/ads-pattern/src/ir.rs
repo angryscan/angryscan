@@ -6,13 +6,15 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::boundary::BoundaryRule;
-use crate::error::{Dialect, MAX_MATCH_BYTES, PatternError};
+use crate::error::{Dialect, MAX_MATCH_BYTES, PatternError, ScratchBudgetExceeded};
 use crate::export::{ExportedPattern, export_linear_expr};
-use crate::matcher::{CompiledNfa, MatchSpan};
+use crate::matcher::{CompiledNfa, MatchSpan, PatternScratch, matches_char_class};
+pub use crate::prefix::LiteralPrefix;
+use crate::prefix::extract_required_literal_prefixes;
 
 /// Built-in shorthand character class with strict ASCII semantics by default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Shorthand {
+pub enum Shorthand {
     /// `\d` -> `[0-9]` (`max_bytes = 1`).
     Digit,
     /// `\D` -> `[^0-9]` (`max_bytes = 4`).
@@ -28,7 +30,15 @@ pub(crate) enum Shorthand {
 }
 
 impl Shorthand {
-    pub(crate) const fn max_bytes(self) -> usize {
+    /// Returns the minimum UTF-8 byte length matched by this shorthand (`1`).
+    #[must_use]
+    pub const fn min_bytes(self) -> usize {
+        1
+    }
+
+    /// Returns the maximum UTF-8 byte length matched by this shorthand (`1` or `4`).
+    #[must_use]
+    pub const fn max_bytes(self) -> usize {
         match self {
             Self::Digit | Self::Word | Self::Space => 1,
             Self::NonDigit | Self::NonWord | Self::NonSpace => 4,
@@ -38,7 +48,7 @@ impl Shorthand {
 
 /// Supported Unicode character property classes in linear `Pattern IR`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum UnicodeProperty {
+pub enum UnicodeProperty {
     /// `\p{Cyrillic}`
     Cyrillic,
     /// `\p{L}`
@@ -48,29 +58,59 @@ pub(crate) enum UnicodeProperty {
 }
 
 impl UnicodeProperty {
-    pub(crate) const fn canonical_name(self) -> &'static str {
+    /// Returns the canonical property name used in regex export.
+    #[must_use]
+    pub const fn canonical_name(self) -> &'static str {
         match self {
             Self::Cyrillic => "Cyrillic",
             Self::Letter => "L",
             Self::Number => "N",
         }
     }
+
+    /// Returns the minimum UTF-8 byte length matched by this property (`2` for `\p{Cyrillic}`, `1` otherwise).
+    #[must_use]
+    pub const fn min_bytes(self, negated: bool) -> usize {
+        match (self, negated) {
+            (Self::Cyrillic, false) => 2,
+            _ => 1,
+        }
+    }
 }
 
 /// Element inside a bracketed character class `[...]` or `[^...]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ClassItem {
+pub enum ClassItem {
+    /// Single literal character.
     Char(char),
+    /// Inclusive character range `start..=end`.
     Range(char, char),
+    /// Built-in ASCII shorthand class.
     Shorthand(Shorthand),
+    /// Unicode character property `\p{...}` or `\P{...}`.
     Unicode {
+        /// Referenced Unicode property.
         property: UnicodeProperty,
+        /// `true` for negated `\P{...}`.
         negated: bool,
     },
 }
 
 impl ClassItem {
-    pub(crate) const fn max_bytes(&self) -> usize {
+    /// Returns the minimum UTF-8 byte length matched by this class item.
+    #[must_use]
+    pub const fn min_bytes(&self) -> usize {
+        match self {
+            Self::Char(ch) => ch.len_utf8(),
+            Self::Range(start, _) => start.len_utf8(),
+            Self::Shorthand(shorthand) => shorthand.min_bytes(),
+            Self::Unicode { property, negated } => property.min_bytes(*negated),
+        }
+    }
+
+    /// Returns the maximum UTF-8 byte length matched by this class item.
+    #[must_use]
+    pub const fn max_bytes(&self) -> usize {
         match self {
             Self::Char(ch) => ch.len_utf8(),
             Self::Range(_, end) => end.len_utf8(),
@@ -82,13 +122,33 @@ impl ClassItem {
 
 /// Bracketed character class `[...]` or `[^...]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CharClass {
-    pub(crate) negated: bool,
-    pub(crate) items: Vec<ClassItem>,
+pub struct CharClass {
+    /// `true` if negated (`[^...]`).
+    pub negated: bool,
+    /// Member items inside the character class.
+    pub items: Vec<ClassItem>,
 }
 
 impl CharClass {
-    pub(crate) fn max_bytes(&self) -> usize {
+    /// Returns the minimum UTF-8 byte length matched by this character class.
+    #[must_use]
+    pub fn min_bytes(&self) -> usize {
+        if self.negated {
+            let matches_ascii = (0u8..=127u8)
+                .map(char::from)
+                .any(|ch| matches_char_class(self, ch, false));
+            return if matches_ascii { 1 } else { 2 };
+        }
+        self.items
+            .iter()
+            .map(ClassItem::min_bytes)
+            .min()
+            .unwrap_or(0)
+    }
+
+    /// Returns the maximum UTF-8 byte length matched by this character class.
+    #[must_use]
+    pub fn max_bytes(&self) -> usize {
         if self.negated {
             return 4;
         }
@@ -102,31 +162,75 @@ impl CharClass {
 
 /// Abstract syntax tree for linear `Pattern IR`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Expr {
+pub enum Expr {
+    /// Empty expression matching zero bytes.
     Empty,
+    /// Exact literal Unicode scalar value.
     Literal(char),
+    /// Any character except `\n`.
     Dot,
+    /// Built-in ASCII shorthand class (`\d`, `\D`, `\w`, `\W`, `\s`, `\S`).
     Shorthand(Shorthand),
+    /// Unicode character property (`\p{...}` or `\P{...}`).
     Unicode {
+        /// Referenced Unicode property.
         property: UnicodeProperty,
+        /// `true` for negated `\P{...}`.
         negated: bool,
     },
+    /// Bracketed character class (`[...]` or `[^...]`).
     CharClass(CharClass),
+    /// Sequential concatenation of subexpressions.
     Concat(Vec<Expr>),
+    /// Alternation (`a|b|...`).
     Alt(Vec<Expr>),
+    /// Non-capturing group `(?:...)` or ASCII case-insensitive group `(?i:...)`.
     Group {
+        /// `true` for `(?i:...)`.
         case_insensitive: bool,
+        /// Inner subexpression.
         inner: Box<Expr>,
     },
+    /// Bounded repetition `atom{min,max}` or `atom?`.
     Repeat {
+        /// Repeated subexpression.
         atom: Box<Expr>,
+        /// Minimum repetition count.
         min: usize,
+        /// Maximum repetition count.
         max: usize,
     },
 }
 
 impl Expr {
-    pub(crate) fn max_bytes(&self) -> usize {
+    /// Returns the statically computed lower bound on UTF-8 bytes matched by this expression.
+    #[must_use]
+    pub fn min_bytes(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Literal(ch) => ch.len_utf8(),
+            Self::Dot => 1,
+            Self::Shorthand(shorthand) => shorthand.min_bytes(),
+            Self::Unicode { property, negated } => property.min_bytes(*negated),
+            Self::CharClass(class) => class.min_bytes(),
+            Self::Concat(items) => items
+                .iter()
+                .fold(0usize, |acc, item| acc.saturating_add(item.min_bytes())),
+            Self::Alt(branches) => branches.iter().map(Self::min_bytes).min().unwrap_or(0),
+            Self::Group { inner, .. } => inner.min_bytes(),
+            Self::Repeat { atom, min, max } => {
+                if *max == 0 {
+                    0
+                } else {
+                    atom.min_bytes().saturating_mul(*min)
+                }
+            }
+        }
+    }
+
+    /// Returns the statically computed upper bound on UTF-8 bytes matched by this expression.
+    #[must_use]
+    pub fn max_bytes(&self) -> usize {
         match self {
             Self::Empty => 0,
             Self::Literal(ch) => ch.len_utf8(),
@@ -148,12 +252,13 @@ impl Expr {
 pub struct LinearPattern {
     raw: String,
     expr: Expr,
+    min_match_bytes: usize,
     max_match_bytes: usize,
     nfa: CompiledNfa,
 }
 
 impl LinearPattern {
-    /// Parses a linear `Pattern IR` expression, computes `max_match_bytes`, and compiles its NFA.
+    /// Parses a linear `Pattern IR` expression, computes byte bounds, and compiles its NFA.
     pub fn parse(pattern: &str) -> Result<Self, PatternError> {
         if pattern.is_empty() {
             return Err(PatternError::SyntaxError {
@@ -171,11 +276,13 @@ impl LinearPattern {
                 limit: MAX_MATCH_BYTES,
             });
         }
+        let min_match_bytes = expr.min_bytes();
 
         let nfa = CompiledNfa::compile(&expr)?;
         Ok(Self {
             raw: String::from(pattern),
             expr,
+            min_match_bytes,
             max_match_bytes: computed,
             nfa,
         })
@@ -187,10 +294,38 @@ impl LinearPattern {
         &self.raw
     }
 
+    /// Returns a read-only reference to the parsed linear `Pattern IR` AST.
+    #[must_use]
+    pub const fn expr(&self) -> &Expr {
+        &self.expr
+    }
+
+    /// Returns the statically computed lower bound on matched bytes (`0..=max_match_bytes`).
+    #[must_use]
+    pub const fn min_match_bytes(&self) -> usize {
+        self.min_match_bytes
+    }
+
     /// Returns the statically computed upper bound on matched bytes (`1..=4096`).
     #[must_use]
     pub const fn max_match_bytes(&self) -> usize {
         self.max_match_bytes
+    }
+
+    /// Returns the number of compiled Thompson NFA states (`1..=MAX_NFA_STATES`).
+    #[must_use]
+    pub fn nfa_state_count(&self) -> usize {
+        self.nfa.state_count()
+    }
+
+    /// Extracts a sorted, deduplicated list of mandatory literal prefixes from the AST.
+    ///
+    /// If non-empty, every match of this pattern is guaranteed to begin with at least one
+    /// returned prefix. Returns an empty `Vec` when no sound non-empty prefix set exists
+    /// or when branch expansion would exceed `64` prefixes.
+    #[must_use]
+    pub fn required_literal_prefixes(&self) -> Vec<LiteralPrefix> {
+        extract_required_literal_prefixes(&self.expr)
     }
 
     /// Returns `true` if the entire `input` from byte `0` to `input.len()` matches this pattern.
@@ -202,16 +337,78 @@ impl LinearPattern {
         self.nfa.is_anchored_match(input)
     }
 
+    /// Evaluates [`Self::is_anchored_match`] using a reusable [`PatternScratch`].
+    pub fn is_anchored_match_with_scratch(
+        &self,
+        input: &str,
+        scratch: &mut PatternScratch,
+    ) -> Result<bool, ScratchBudgetExceeded> {
+        self.nfa
+            .is_anchored_match_with_scratch(input, self.max_match_bytes, scratch)
+    }
+
     /// Returns sorted unique end byte offsets for all matches starting at UTF-8 boundary `start`.
     #[must_use]
     pub fn find_matches_from(&self, input: &str, start: usize) -> Vec<usize> {
         self.nfa.find_matches_from(input, start)
     }
 
+    /// Streams sorted unique end byte offsets for all matches starting at UTF-8 boundary `start`.
+    pub fn for_each_match_from_with_scratch(
+        &self,
+        input: &str,
+        start: usize,
+        scratch: &mut PatternScratch,
+        mut f: impl FnMut(usize),
+    ) -> Result<(), ScratchBudgetExceeded> {
+        let _ = self.try_for_each_match_from_with_scratch(input, start, scratch, |end| {
+            f(end);
+            Ok::<(), core::convert::Infallible>(())
+        })?;
+        Ok(())
+    }
+
+    /// Fallible streaming variant of [`Self::for_each_match_from_with_scratch`].
+    pub fn try_for_each_match_from_with_scratch<E>(
+        &self,
+        input: &str,
+        start: usize,
+        scratch: &mut PatternScratch,
+        f: impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<Result<(), E>, ScratchBudgetExceeded> {
+        self.nfa
+            .try_for_each_match_from_with_scratch(input, start, scratch, f)
+    }
+
     /// Finds all valid matches (including overlapping and adjacent spans) sorted by `(start ASC, end ASC)`.
     #[must_use]
     pub fn find_overlapping_matches(&self, input: &str) -> Vec<MatchSpan> {
         self.nfa.find_overlapping_matches(input)
+    }
+
+    /// Streams all valid matches (including overlapping and adjacent spans) sorted by `(start ASC, end ASC)`.
+    pub fn for_each_overlapping_match_with_scratch(
+        &self,
+        input: &str,
+        scratch: &mut PatternScratch,
+        mut f: impl FnMut(MatchSpan),
+    ) -> Result<(), ScratchBudgetExceeded> {
+        let _ = self.try_for_each_overlapping_match_with_scratch(input, scratch, |span| {
+            f(span);
+            Ok::<(), core::convert::Infallible>(())
+        })?;
+        Ok(())
+    }
+
+    /// Fallible streaming variant of [`Self::for_each_overlapping_match_with_scratch`].
+    pub fn try_for_each_overlapping_match_with_scratch<E>(
+        &self,
+        input: &str,
+        scratch: &mut PatternScratch,
+        f: impl FnMut(MatchSpan) -> Result<(), E>,
+    ) -> Result<Result<(), E>, ScratchBudgetExceeded> {
+        self.nfa
+            .try_for_each_overlapping_match_with_scratch(input, scratch, f)
     }
 
     /// Exports this linear pattern and `boundary` to the target regular-expression `dialect`.

@@ -4,6 +4,7 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
+use core::iter::FusedIterator;
 
 use serde::{Deserialize, Serialize};
 
@@ -156,6 +157,18 @@ impl BinTable {
         self.as_ref().get(idx)
     }
 
+    /// Returns the 0-based index of `key` in the sorted table (zero heap allocations).
+    #[must_use]
+    pub fn index_of(&self, key: &[u8]) -> Option<usize> {
+        self.as_ref().index_of(key)
+    }
+
+    /// Returns an iterator over all entries in sorted order (zero heap allocations).
+    #[must_use]
+    pub fn iter(&self) -> BinTableIter<'_> {
+        self.as_ref().iter()
+    }
+
     /// Returns `true` if `key` is an exact entry in the table (zero heap allocations).
     #[must_use]
     pub fn contains(&self, key: &[u8]) -> bool {
@@ -206,23 +219,37 @@ impl<'a> BinTableRef<'a> {
         self.data.get(start..end)
     }
 
-    /// Returns `true` if `key` is an exact entry in the table (zero heap allocations).
+    /// Returns the 0-based index of `key` in the sorted table (zero heap allocations).
     #[must_use]
-    pub fn contains(&self, key: &[u8]) -> bool {
+    pub fn index_of(&self, key: &[u8]) -> Option<usize> {
         let mut lo = 0usize;
         let mut hi = self.len();
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let Some(entry) = self.get(mid) else {
-                return false;
-            };
+            let entry = self.get(mid)?;
             match entry.cmp(key) {
                 Ordering::Less => lo = mid + 1,
                 Ordering::Greater => hi = mid,
-                Ordering::Equal => return true,
+                Ordering::Equal => return Some(mid),
             }
         }
-        false
+        None
+    }
+
+    /// Returns an iterator over all entries in sorted order (zero heap allocations).
+    #[must_use]
+    pub fn iter(&self) -> BinTableIter<'a> {
+        BinTableIter {
+            table: *self,
+            front: 0,
+            back: self.len(),
+        }
+    }
+
+    /// Returns `true` if `key` is an exact entry in the table (zero heap allocations).
+    #[must_use]
+    pub fn contains(&self, key: &[u8]) -> bool {
+        self.index_of(key).is_some()
     }
 
     /// Returns `true` if any prefix of `value` with length in `prefix_lens` matches an entry.
@@ -261,6 +288,80 @@ impl<'a> BinTableRef<'a> {
 impl DictionaryLookup for BinTableRef<'_> {
     fn contains(&self, key: &[u8]) -> bool {
         BinTableRef::contains(self, key)
+    }
+}
+
+/// Zero-allocation iterator over entries of a [`BinTable`] or [`BinTableRef`].
+#[derive(Debug, Clone)]
+pub struct BinTableIter<'a> {
+    table: BinTableRef<'a>,
+    front: usize,
+    back: usize,
+}
+
+impl<'a> Iterator for BinTableIter<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.front >= self.back {
+            return None;
+        }
+        let Some(item) = self.table.get(self.front) else {
+            self.front = self.back;
+            return None;
+        };
+        self.front += 1;
+        Some(item)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = self.back.saturating_sub(self.front);
+        (remaining, Some(remaining))
+    }
+}
+
+impl DoubleEndedIterator for BinTableIter<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if self.front >= self.back {
+            return None;
+        }
+        let next_back = self.back - 1;
+        let Some(item) = self.table.get(next_back) else {
+            self.front = self.back;
+            return None;
+        };
+        self.back = next_back;
+        Some(item)
+    }
+}
+
+impl ExactSizeIterator for BinTableIter<'_> {}
+impl FusedIterator for BinTableIter<'_> {}
+
+impl<'a> IntoIterator for BinTableRef<'a> {
+    type Item = &'a [u8];
+    type IntoIter = BinTableIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'a> IntoIterator for &BinTableRef<'a> {
+    type Item = &'a [u8];
+    type IntoIter = BinTableIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a BinTable {
+    type Item = &'a [u8];
+    type IntoIter = BinTableIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
     }
 }
 
@@ -389,6 +490,15 @@ impl FstSet {
     pub fn contains(&self, key: &[u8]) -> bool {
         self.as_ref().contains(key)
     }
+
+    /// Returns `true` if the byte stream `bytes` is accepted by the automaton (zero heap allocations).
+    #[must_use]
+    pub fn contains_iter<I>(&self, bytes: I) -> bool
+    where
+        I: IntoIterator<Item = u8>,
+    {
+        self.as_ref().contains_iter(bytes)
+    }
 }
 
 impl DictionaryLookup for FstSet {
@@ -413,11 +523,20 @@ impl FstSetRef<'_> {
     /// Returns `true` if `key` is accepted by the automaton (zero heap allocations).
     #[must_use]
     pub fn contains(&self, key: &[u8]) -> bool {
+        self.contains_iter(key.iter().copied())
+    }
+
+    /// Returns `true` if the byte stream `bytes` is accepted by the automaton (zero heap allocations).
+    #[must_use]
+    pub fn contains_iter<I>(&self, bytes: I) -> bool
+    where
+        I: IntoIterator<Item = u8>,
+    {
         if self.states.is_empty() {
             return false;
         }
         let mut state_idx = 0usize;
-        for &b in key {
+        for b in bytes {
             let Some(&state) = self.states.get(state_idx) else {
                 return false;
             };

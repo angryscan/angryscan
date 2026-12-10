@@ -10,9 +10,11 @@ pub mod error;
 pub mod export;
 pub mod ir;
 pub mod matcher;
+mod prefix;
 
 pub use boundary::{BoundaryRule, BoundarySpec};
-pub use error::{Dialect, MAX_MATCH_BYTES, PatternError};
+pub use error::{Dialect, MAX_MATCH_BYTES, PatternError, ScratchBudgetExceeded};
 pub use export::ExportedPattern;
-pub use ir::{LinearPattern, PatternSpec};
-pub use matcher::MatchSpan;
+pub use ir::{CharClass, ClassItem, Expr, LinearPattern, PatternSpec, Shorthand, UnicodeProperty};
+pub use matcher::{MAX_NFA_STATES, MatchSpan, PatternScratch};
+pub use prefix::LiteralPrefix;

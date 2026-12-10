@@ -76,6 +76,137 @@ fn overlaps_accepted(accepted: &[(usize, usize)], start: usize, end: usize) -> O
     Some(idx)
 }
 
+fn cmp_output_order(a: &Candidate, b: &Candidate) -> Ordering {
+    a.field_index
+        .cmp(&b.field_index)
+        .then_with(|| a.start.cmp(&b.start))
+        .then_with(|| a.end.cmp(&b.end))
+        .then_with(|| a.detector_id.cmp(&b.detector_id))
+}
+
+/// Returns `(comp_end, comp_max_end)` for the maximal overlap-connected component starting at
+/// `start` within a single `field_index` on a slice sorted by `cmp_output_order`.
+///
+/// Zero-length spans (`start == end`) never overlap anything and do not extend `comp_max_end`.
+fn next_component_range(candidates: &[Candidate], start: usize) -> (usize, usize) {
+    let first = &candidates[start];
+    let comp_field = first.field_index;
+    let mut comp_max_end = first.end;
+    let mut comp_end = start + 1;
+
+    while comp_end < candidates.len() {
+        let cand = &candidates[comp_end];
+        if cand.field_index != comp_field || cand.start >= comp_max_end {
+            break;
+        }
+        if cand.start < cand.end && cand.end > comp_max_end {
+            comp_max_end = cand.end;
+        }
+        comp_end += 1;
+    }
+
+    (comp_end, comp_max_end)
+}
+
+fn resolve_component<'a>(
+    component: &mut [Candidate],
+    accepted_spans: &mut Vec<(usize, usize)>,
+    key_lookup: &impl Fn(DetectorId) -> &'a str,
+    winners: &mut Vec<Candidate>,
+) -> usize {
+    if component.len() == 1 {
+        winners.push(component[0]);
+        return 0;
+    }
+
+    component.sort_by(|a, b| cmp_priority(a, b, key_lookup));
+    accepted_spans.clear();
+
+    let winners_start = winners.len();
+    for &cand in component.iter() {
+        if let Some(insert_idx) = overlaps_accepted(accepted_spans, cand.start, cand.end) {
+            if cand.start < cand.end {
+                accepted_spans.insert(insert_idx, (cand.start, cand.end));
+            }
+            winners.push(cand);
+        }
+    }
+    let peak_accepted = accepted_spans.len();
+    accepted_spans.clear();
+
+    winners[winners_start..].sort_by(cmp_output_order);
+    peak_accepted
+}
+
+/// Output and simultaneous working-buffer accounting for a streaming component flush.
+#[derive(Debug)]
+pub(crate) struct FlushedComponents {
+    pub(crate) winners: Vec<Candidate>,
+    pub(crate) drained_count: usize,
+    pub(crate) peak_accepted_spans: usize,
+}
+
+impl FlushedComponents {
+    /// Simultaneous working-buffer bytes held during resolution of the flushed prefix:
+    /// drained candidates (`0..drained_count`), surviving `winners`, and peak `accepted_spans`.
+    #[must_use]
+    pub(crate) fn working_bytes(&self) -> usize {
+        self.drained_count
+            .saturating_add(self.winners.len())
+            .saturating_mul(std::mem::size_of::<Candidate>())
+            .saturating_add(
+                self.peak_accepted_spans
+                    .saturating_mul(std::mem::size_of::<(usize, usize)>()),
+            )
+    }
+}
+
+fn resolve_component_prefix<'a>(
+    candidates: &mut [Candidate],
+    accepted_spans: &mut Vec<(usize, usize)>,
+    flush_cutoff: Option<usize>,
+    key_lookup: &impl Fn(DetectorId) -> &'a str,
+) -> FlushedComponents {
+    accepted_spans.clear();
+    if candidates.is_empty() {
+        return FlushedComponents {
+            winners: Vec::new(),
+            drained_count: 0,
+            peak_accepted_spans: 0,
+        };
+    }
+
+    candidates.sort_by(cmp_output_order);
+
+    let mut flush_end = 0usize;
+    let mut peak_accepted_spans = 0usize;
+    let mut winners = Vec::new();
+    let mut pos = 0usize;
+    while pos < candidates.len() {
+        let (comp_end, comp_max_end) = next_component_range(candidates, pos);
+        if let Some(cutoff) = flush_cutoff
+            && comp_max_end > cutoff
+        {
+            break;
+        }
+        let comp_peak = resolve_component(
+            &mut candidates[pos..comp_end],
+            accepted_spans,
+            key_lookup,
+            &mut winners,
+        );
+        peak_accepted_spans = peak_accepted_spans.max(comp_peak);
+        flush_end = comp_end;
+        pos = comp_end;
+    }
+
+    FlushedComponents {
+        winners,
+        drained_count: flush_end,
+        peak_accepted_spans,
+    }
+}
+
 /// Resolves overlapping span conflicts greedily by:
 /// `(ValidatorStrength DESC, confidence DESC, byte_len DESC, detector_key ASC, start ASC, end ASC)`.
 ///
@@ -85,30 +216,266 @@ pub fn resolve_conflicts<'a>(
     accepted_spans: &mut Vec<(usize, usize)>,
     key_lookup: impl Fn(DetectorId) -> &'a str,
 ) -> Vec<Candidate> {
-    if candidates.is_empty() {
-        return Vec::new();
+    resolve_component_prefix(candidates, accepted_spans, None, &key_lookup).winners
+}
+
+/// Resolves the maximal prefix of closed overlap-connected components with `comp_max_end <= cutoff`
+/// (or all remaining components when `flush_cutoff` is `None`), drains them from `candidates`,
+/// clears `accepted_spans`, and returns [`FlushedComponents`] ordered by
+/// `(field_index ASC, start ASC, end ASC, detector_id ASC)`.
+///
+/// # Precondition
+///
+/// When `flush_cutoff` is `Some(cutoff)`, callers must ensure every candidate currently in
+/// `candidates` has `start < cutoff` and all candidates added in subsequent batches have
+/// `start >= cutoff`. This guarantees closed components form a contiguous prefix and prevents
+/// a `(cutoff, cutoff)` zero-length span from flushing ahead of a lower-`detector_id` span at
+/// the same offset in a later batch.
+pub(crate) fn resolve_closed_components_before<'a>(
+    candidates: &mut Vec<Candidate>,
+    accepted_spans: &mut Vec<(usize, usize)>,
+    flush_cutoff: Option<usize>,
+    key_lookup: impl Fn(DetectorId) -> &'a str,
+) -> FlushedComponents {
+    let flushed = resolve_component_prefix(candidates, accepted_spans, flush_cutoff, &key_lookup);
+    if flushed.drained_count > 0 {
+        candidates.drain(..flushed.drained_count);
     }
-
-    candidates.sort_by(|a, b| cmp_priority(a, b, &key_lookup));
     accepted_spans.clear();
+    flushed
+}
 
-    let mut winners = Vec::new();
-    for &cand in candidates.iter() {
-        if let Some(insert_idx) = overlaps_accepted(accepted_spans, cand.start, cand.end) {
-            if cand.start < cand.end {
-                accepted_spans.insert(insert_idx, (cand.start, cand.end));
-            }
-            winners.push(cand);
+#[cfg(test)]
+mod tests {
+    use ads_types::{DetectorId, FindingFlags, Severity};
+    use ads_validate::ValidatorStrength;
+
+    use super::{
+        Candidate, cmp_output_order, cmp_priority, overlaps_accepted,
+        resolve_closed_components_before, resolve_conflicts,
+    };
+
+    fn cand(
+        det: u16,
+        field_index: Option<u32>,
+        strength: ValidatorStrength,
+        start: usize,
+        end: usize,
+        confidence: f64,
+    ) -> Candidate {
+        Candidate {
+            detector_id: DetectorId(det),
+            severity: Severity::High,
+            field_index,
+            flags: FindingFlags::EMPTY,
+            strength,
+            start,
+            end,
+            confidence,
+            confidence_bp: 5000,
         }
     }
 
-    winners.sort_by(|a, b| {
-        a.field_index
-            .cmp(&b.field_index)
-            .then_with(|| a.start.cmp(&b.start))
-            .then_with(|| a.end.cmp(&b.end))
-            .then_with(|| a.detector_id.cmp(&b.detector_id))
-    });
+    fn naive_resolve_single_field<'a>(
+        candidates: &mut [Candidate],
+        key_lookup: impl Fn(DetectorId) -> &'a str,
+    ) -> Vec<Candidate> {
+        candidates.sort_by(|a, b| cmp_priority(a, b, &key_lookup));
+        let mut accepted = Vec::new();
+        let mut winners = Vec::new();
+        for &c in candidates.iter() {
+            if let Some(idx) = overlaps_accepted(&accepted, c.start, c.end) {
+                if c.start < c.end {
+                    accepted.insert(idx, (c.start, c.end));
+                }
+                winners.push(c);
+            }
+        }
+        winners.sort_by(cmp_output_order);
+        winners
+    }
 
-    winners
+    #[test]
+    fn component_resolve_conflicts_matches_naive_with_zero_length_and_nested_spans() {
+        let keys = ["a", "b", "c", "d", "e"];
+        let lookup = |id: DetectorId| keys[id.as_usize()];
+
+        let input = vec![
+            // Zero-length spans before, inside, at exact boundary, and after non-empty spans
+            cand(2, None, ValidatorStrength::None, 0, 0, 0.4),
+            cand(0, None, ValidatorStrength::None, 0, 0, 0.9),
+            cand(1, None, ValidatorStrength::None, 0, 10, 0.7),
+            cand(
+                3,
+                None,
+                ValidatorStrength::StructuralOrDictionary,
+                2,
+                5,
+                0.8,
+            ),
+            cand(4, None, ValidatorStrength::None, 5, 5, 0.3),
+            cand(2, None, ValidatorStrength::ChecksumOrCrypto, 4, 12, 0.85),
+            cand(0, None, ValidatorStrength::None, 10, 10, 0.5),
+            cand(1, None, ValidatorStrength::None, 10, 15, 0.95),
+            cand(3, None, ValidatorStrength::None, 12, 12, 0.6),
+            cand(4, None, ValidatorStrength::None, 20, 20, 0.5),
+            cand(0, None, ValidatorStrength::None, 20, 25, 0.7),
+            cand(1, None, ValidatorStrength::ChecksumOrCrypto, 22, 24, 0.9),
+        ];
+
+        let mut fast_in = input.clone();
+        let mut accepted = Vec::new();
+        let fast_out = resolve_conflicts(&mut fast_in, &mut accepted, lookup);
+        assert_eq!(accepted.len(), 0);
+
+        let mut naive_in = input;
+        let naive_out = naive_resolve_single_field(&mut naive_in, lookup);
+        assert_eq!(fast_out, naive_out);
+    }
+
+    #[test]
+    fn resolve_closed_components_before_matches_resolve_conflicts_across_cutoffs() {
+        let keys = ["weak", "mid", "strong", "zero", "nested"];
+        let lookup = |id: DetectorId| keys[id.as_usize()];
+
+        // Simulated stripe windows with cutoffs at 10, 20, 30, then None:
+        // Stripe 0 (start < 10):
+        //   [0, 4) independent closed component
+        //   [5, 12) crosses cutoff 10
+        //   [8, 8) zero-length inside [5, 12)
+        // Stripe 1 (10 <= start < 20):
+        //   [11, 22) overlaps [5, 12) and crosses cutoff 20
+        //   [14, 18) nested inside [11, 22)
+        // Stripe 2 (20 <= start < 30):
+        //   [21, 25) overlaps [11, 22) and has highest priority -> suppresses [11, 22), freeing [5, 12) and [14, 18)!
+        //   [26, 26) zero-length at 26
+        //   [26, 29) non-empty starting at 26
+        // Stripe 3 (start >= 30):
+        //   [30, 30) trailing zero-length at EOF
+        let stripes: Vec<(Option<usize>, Vec<Candidate>)> = vec![
+            (
+                Some(10),
+                vec![
+                    cand(0, None, ValidatorStrength::None, 0, 4, 0.6),
+                    cand(0, None, ValidatorStrength::None, 5, 12, 0.7),
+                    cand(3, None, ValidatorStrength::None, 8, 8, 0.5),
+                ],
+            ),
+            (
+                Some(20),
+                vec![
+                    cand(
+                        1,
+                        None,
+                        ValidatorStrength::StructuralOrDictionary,
+                        11,
+                        22,
+                        0.8,
+                    ),
+                    cand(4, None, ValidatorStrength::None, 14, 18, 0.75),
+                ],
+            ),
+            (
+                Some(30),
+                vec![
+                    cand(2, None, ValidatorStrength::ChecksumOrCrypto, 21, 25, 0.95),
+                    cand(3, None, ValidatorStrength::None, 26, 26, 0.4),
+                    cand(0, None, ValidatorStrength::None, 26, 29, 0.8),
+                ],
+            ),
+            (
+                None,
+                vec![cand(3, None, ValidatorStrength::None, 30, 30, 0.5)],
+            ),
+        ];
+
+        let mut all_candidates: Vec<Candidate> = stripes
+            .iter()
+            .flat_map(|(_, batch)| batch.iter().copied())
+            .collect();
+        let mut expected_accepted = Vec::new();
+        let expected = resolve_conflicts(&mut all_candidates, &mut expected_accepted, lookup);
+
+        let mut streaming_buf = Vec::new();
+        let mut streaming_accepted = Vec::new();
+        let mut streamed_winners = Vec::new();
+
+        for (step_idx, (cutoff, batch)) in stripes.into_iter().enumerate() {
+            streaming_buf.extend(batch);
+            let flushed = resolve_closed_components_before(
+                &mut streaming_buf,
+                &mut streaming_accepted,
+                cutoff,
+                lookup,
+            );
+            assert_eq!(streaming_accepted.len(), 0);
+            match step_idx {
+                0 => {
+                    // [0, 4) flushes; [5, 12) + [8, 8) remain open
+                    assert_eq!(flushed.winners.len(), 1);
+                    assert_eq!(flushed.drained_count, 1);
+                    assert_eq!(flushed.peak_accepted_spans, 0);
+                    assert_eq!((flushed.winners[0].start, flushed.winners[0].end), (0, 4));
+                    assert_eq!(streaming_buf.len(), 2);
+                }
+                1 => {
+                    // [5, 12) + [8, 8) + [11, 22) + [14, 18) all form one open component > 20
+                    assert_eq!(flushed.winners.len(), 0);
+                    assert_eq!(flushed.drained_count, 0);
+                    assert_eq!(flushed.peak_accepted_spans, 0);
+                    assert_eq!(streaming_buf.len(), 4);
+                }
+                2 => {
+                    // Component closes <= 30, plus [26, 26) and [26, 29) all flush!
+                    assert_ne!(flushed.winners.len(), 0);
+                    assert_eq!(flushed.drained_count, 7);
+                    assert!(flushed.peak_accepted_spans >= 2);
+                    assert_eq!(streaming_buf.len(), 0);
+                }
+                3 => {
+                    // Trailing zero-length [30, 30) flushes on None
+                    assert_eq!(flushed.winners.len(), 1);
+                    assert_eq!(flushed.drained_count, 1);
+                    assert_eq!(flushed.peak_accepted_spans, 0);
+                    assert_eq!(streaming_buf.len(), 0);
+                }
+                _ => unreachable!(),
+            }
+            streamed_winners.extend(flushed.winners);
+        }
+
+        assert_eq!(streamed_winners, expected);
+    }
+
+    #[test]
+    fn resolve_conflicts_isolates_components_by_field_index() {
+        let keys = ["weak", "strong"];
+        let lookup = |id: DetectorId| keys[id.as_usize()];
+
+        let mut input = vec![
+            // Field Some(1): weak [0, 10) vs strong [2, 8) -> strong wins
+            cand(0, Some(1), ValidatorStrength::None, 0, 10, 0.7),
+            cand(1, Some(1), ValidatorStrength::ChecksumOrCrypto, 2, 8, 0.9),
+            // Field None: weak [0, 10) has no conflict within None even though Some(0)/Some(1) overlap [0, 10)
+            cand(0, None, ValidatorStrength::None, 0, 10, 0.6),
+            // Field Some(0): weak [0, 10) vs strong [5, 15) -> strong wins
+            cand(0, Some(0), ValidatorStrength::None, 0, 10, 0.8),
+            cand(1, Some(0), ValidatorStrength::ChecksumOrCrypto, 5, 15, 0.85),
+        ];
+
+        let mut accepted = Vec::new();
+        let out = resolve_conflicts(&mut input, &mut accepted, lookup);
+        assert_eq!(accepted.len(), 0);
+        assert_eq!(out.len(), 3);
+        assert_eq!(
+            out.iter()
+                .map(|c| (c.field_index, c.start, c.end, c.detector_id))
+                .collect::<Vec<_>>(),
+            vec![
+                (None, 0, 10, DetectorId(0)),
+                (Some(0), 5, 15, DetectorId(1)),
+                (Some(1), 2, 8, DetectorId(1)),
+            ]
+        );
+    }
 }

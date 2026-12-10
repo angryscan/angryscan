@@ -3,16 +3,60 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+pub use ads_engine_rust::UserSigBoundary;
+use ads_mask::MaskConfig;
 use ads_pack::{OverlayDiagnostic, Pack, PackSourceKind};
 use ads_types::{DetectorId, FindingFlags, PluginFaultSummary, Severity};
 use ads_validate::{CustomValidator, ValidatorStrength};
 
 use crate::error::{DetectError, ScratchBudget};
 
+/// Runtime scoring threshold profile switchable per scan call without plan recompilation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ScanProfile {
+    /// Standard precision/recall balance using `scoring.report_threshold`.
+    #[default]
+    Balanced,
+    /// Higher recall profile using `scoring.high_recall_threshold` (or `report_threshold` if `None`).
+    HighRecall,
+}
+
+/// Dynamic user-supplied literal signature compiled into a [`Program`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserSignature {
+    /// Unique canonical key (must be non-empty and not collide with pack or other user keys).
+    pub key: String,
+    /// Non-empty UTF-8 literal to match.
+    pub literal: String,
+    /// Finding severity level.
+    pub severity: Severity,
+    /// Word/substring boundary requirement around matched spans.
+    pub boundary_mode: UserSigBoundary,
+    /// Enables ASCII + Cyrillic case-folding during matching.
+    pub case_insensitive: bool,
+    /// Default masking configuration for findings produced by this signature.
+    pub mask_default: MaskConfig,
+}
+
+/// Filtering and dynamic signature options applied during plan compilation.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PlanOptions {
+    /// If non-empty, only pack detectors whose `key` is in this list are included.
+    pub include_keys: Vec<String>,
+    /// Pack detectors whose `key` is in this list are excluded.
+    pub exclude_keys: Vec<String>,
+    /// If non-empty, only pack detectors whose `category` is in this list are included.
+    pub include_categories: Vec<String>,
+    /// If non-empty, only pack detectors whose `jurisdiction` is in this list are included.
+    pub include_jurisdictions: Vec<String>,
+    /// Dynamic literal signatures appended to the plan.
+    pub user_signatures: Vec<UserSignature>,
+}
+
 /// Named field/column input passed to record-level scanning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecordField<'a> {
-    /// Column or field name (matched ASCII case-insensitively against `field_weights`).
+    /// Column or field name (matched case-insensitively against `field_weights` / `field_token_weights`).
     pub name: &'a str,
     /// UTF-8 field value to scan.
     pub value: &'a str,
@@ -106,6 +150,14 @@ pub trait Engine {
         host_capabilities: &BTreeSet<String>,
     ) -> Result<Self::Program, DetectError>;
 
+    /// Compiles a detection program across `sources` with [`PlanOptions`] filtering and `UserSignature`s.
+    fn compile_sources_with_options(
+        &self,
+        sources: &[(PackSourceKind, Arc<Pack>)],
+        host_capabilities: &BTreeSet<String>,
+        options: &PlanOptions,
+    ) -> Result<Self::Program, DetectError>;
+
     /// Allocates a [`Scratch`] bound to `program` with the given [`ScratchBudget`].
     fn new_scratch(
         &self,
@@ -113,7 +165,7 @@ pub trait Engine {
         budget: ScratchBudget,
     ) -> Result<Self::Scratch, DetectError>;
 
-    /// Scans a contiguous UTF-8 text buffer.
+    /// Scans a contiguous UTF-8 text buffer using [`ScanProfile::Balanced`].
     fn scan_text(
         &self,
         program: &Self::Program,
@@ -122,7 +174,17 @@ pub trait Engine {
         custom_validator: Option<&dyn CustomValidator>,
     ) -> Result<ScanOutput, DetectError>;
 
-    /// Scans a slice of named record fields, resolving span conflicts per field.
+    /// Scans a contiguous UTF-8 text buffer under the given [`ScanProfile`].
+    fn scan_text_with_profile(
+        &self,
+        program: &Self::Program,
+        scratch: &mut Self::Scratch,
+        text: &str,
+        profile: ScanProfile,
+        custom_validator: Option<&dyn CustomValidator>,
+    ) -> Result<ScanOutput, DetectError>;
+
+    /// Scans a slice of named record fields using [`ScanProfile::Balanced`].
     fn scan_record(
         &self,
         program: &Self::Program,
@@ -131,13 +193,34 @@ pub trait Engine {
         custom_validator: Option<&dyn CustomValidator>,
     ) -> Result<ScanOutput, DetectError>;
 
-    /// Scans `text` using overlapping UTF-8 `core_range` stripes with global post-merge resolution.
+    /// Scans a slice of named record fields under the given [`ScanProfile`].
+    fn scan_record_with_profile(
+        &self,
+        program: &Self::Program,
+        scratch: &mut Self::Scratch,
+        fields: &[RecordField<'_>],
+        profile: ScanProfile,
+        custom_validator: Option<&dyn CustomValidator>,
+    ) -> Result<ScanOutput, DetectError>;
+
+    /// Scans `text` using overlapping UTF-8 `core_range` stripes with [`ScanProfile::Balanced`].
     fn scan_text_striped(
         &self,
         program: &Self::Program,
         scratch: &mut Self::Scratch,
         text: &str,
         stripe_size: usize,
+        custom_validator: Option<&dyn CustomValidator>,
+    ) -> Result<ScanOutput, DetectError>;
+
+    /// Scans `text` using overlapping UTF-8 `core_range` stripes under the given [`ScanProfile`].
+    fn scan_text_striped_with_profile(
+        &self,
+        program: &Self::Program,
+        scratch: &mut Self::Scratch,
+        text: &str,
+        stripe_size: usize,
+        profile: ScanProfile,
         custom_validator: Option<&dyn CustomValidator>,
     ) -> Result<ScanOutput, DetectError>;
 }

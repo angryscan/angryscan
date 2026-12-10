@@ -1,8 +1,9 @@
 use ads_pattern::{
-    BoundaryRule, BoundarySpec, Dialect, ExportedPattern, LinearPattern, MAX_MATCH_BYTES,
-    MatchSpan, PatternError, PatternSpec,
+    BoundaryRule, BoundarySpec, CharClass, ClassItem, Dialect, ExportedPattern, Expr,
+    LinearPattern, LiteralPrefix, MAX_MATCH_BYTES, MAX_NFA_STATES, MatchSpan, PatternError,
+    PatternScratch, PatternSpec, ScratchBudgetExceeded, Shorthand, UnicodeProperty,
 };
-use proptest::prelude::{prop_assert, proptest};
+use proptest::prelude::{prop_assert, prop_assert_eq, proptest};
 
 #[test]
 fn constants_and_dialect_discriminants_match_c_header() {
@@ -790,6 +791,590 @@ proptest! {
             prop_assert!(input.is_char_boundary(span.end));
             prop_assert!(span.end - span.start <= pat.max_match_bytes());
             prop_assert!(pat.is_anchored_match(&input[span.start..span.end]));
+        }
+    }
+}
+
+#[test]
+fn ast_inspection_access_and_nfa_state_count() {
+    assert_eq!(MAX_NFA_STATES, 262_144);
+
+    let pat = LinearPattern::parse(r"(?i:a\d[x-z\p{Cyrillic}])").unwrap();
+    let expr: &Expr = pat.expr();
+    match expr {
+        Expr::Group {
+            case_insensitive,
+            inner,
+        } => {
+            assert!(*case_insensitive);
+            match inner.as_ref() {
+                Expr::Concat(items) => {
+                    assert_eq!(items.len(), 3);
+                    assert_eq!(items[0], Expr::Literal('a'));
+                    assert_eq!(items[1], Expr::Shorthand(Shorthand::Digit));
+                    assert_eq!(
+                        items[2],
+                        Expr::CharClass(CharClass {
+                            negated: false,
+                            items: vec![
+                                ClassItem::Range('x', 'z'),
+                                ClassItem::Unicode {
+                                    property: UnicodeProperty::Cyrillic,
+                                    negated: false,
+                                },
+                            ],
+                        })
+                    );
+                }
+                other => panic!("expected Concat, got {other:?}"),
+            }
+        }
+        other => panic!("expected Group, got {other:?}"),
+    }
+
+    assert!(pat.nfa_state_count() > 1);
+    assert!(pat.nfa_state_count() <= MAX_NFA_STATES);
+
+    // Ensure re-export via ads_pattern::ir also works.
+    let _: &ads_pattern::ir::Expr = pat.expr();
+}
+
+#[test]
+fn min_match_bytes_static_calculation_and_fixed_length_patterns() {
+    let fixed_digits = LinearPattern::parse(r"\d{16}").unwrap();
+    assert_eq!(fixed_digits.min_match_bytes(), 16);
+    assert_eq!(fixed_digits.max_match_bytes(), 16);
+
+    let akia = LinearPattern::parse(r"AKIA[0-9A-Z]{16}").unwrap();
+    assert_eq!(akia.min_match_bytes(), 20);
+    assert_eq!(akia.max_match_bytes(), 20);
+
+    let pan = LinearPattern::parse(r"\d{4}[ -]?\d{4}[ -]?\d{4}[ -]?\d{4}").unwrap();
+    assert_eq!(pan.min_match_bytes(), 16);
+    assert_eq!(pan.max_match_bytes(), 19);
+
+    let dot = LinearPattern::parse(".").unwrap();
+    assert_eq!(dot.min_match_bytes(), 1);
+    assert_eq!(dot.max_match_bytes(), 4);
+
+    let shorthands = LinearPattern::parse(r"\d\D\w\W\s\S").unwrap();
+    assert_eq!(shorthands.min_match_bytes(), 6);
+    assert_eq!(shorthands.max_match_bytes(), 15);
+
+    let cyr = LinearPattern::parse(r"\p{Cyrillic}").unwrap();
+    assert_eq!(cyr.min_match_bytes(), 2);
+    assert_eq!(cyr.max_match_bytes(), 4);
+
+    let neg_cyr = LinearPattern::parse(r"\P{Cyrillic}").unwrap();
+    assert_eq!(neg_cyr.min_match_bytes(), 1);
+    assert_eq!(neg_cyr.max_match_bytes(), 4);
+
+    let uni_l = LinearPattern::parse(r"\p{L}").unwrap();
+    assert_eq!(uni_l.min_match_bytes(), 1);
+    let uni_n = LinearPattern::parse(r"\p{N}").unwrap();
+    assert_eq!(uni_n.min_match_bytes(), 1);
+
+    let cyr_range = LinearPattern::parse("[А-Я]").unwrap();
+    assert_eq!(cyr_range.min_match_bytes(), 2);
+    assert_eq!(cyr_range.max_match_bytes(), 2);
+
+    let mixed_class = LinearPattern::parse("[aА-Я]").unwrap();
+    assert_eq!(mixed_class.min_match_bytes(), 1);
+    assert_eq!(mixed_class.max_match_bytes(), 2);
+
+    let emoji = LinearPattern::parse("[😀-🙏]").unwrap();
+    assert_eq!(emoji.min_match_bytes(), 4);
+    assert_eq!(emoji.max_match_bytes(), 4);
+
+    let neg_ascii = LinearPattern::parse("[^a]").unwrap();
+    assert_eq!(neg_ascii.min_match_bytes(), 1);
+    assert_eq!(neg_ascii.max_match_bytes(), 4);
+
+    let neg_all_ascii = LinearPattern::parse(r"[^\x00-\x7F]").unwrap();
+    assert_eq!(neg_all_ascii.min_match_bytes(), 2);
+    assert_eq!(neg_all_ascii.max_match_bytes(), 4);
+
+    let neg_partial_ascii = LinearPattern::parse(r"[^\x00-\x7E]").unwrap();
+    assert_eq!(neg_partial_ascii.min_match_bytes(), 1);
+    assert_eq!(neg_partial_ascii.max_match_bytes(), 4);
+
+    let alt = LinearPattern::parse("(?:а|abc|😀)").unwrap();
+    assert_eq!(alt.min_match_bytes(), 2);
+    assert_eq!(alt.max_match_bytes(), 4);
+
+    let zero_repeat = LinearPattern::parse("a{0}б").unwrap();
+    assert_eq!(zero_repeat.min_match_bytes(), 2);
+    assert_eq!(zero_repeat.max_match_bytes(), 2);
+    assert_eq!(Expr::Empty.min_bytes(), 0);
+
+    let nullable = LinearPattern::parse("a?").unwrap();
+    assert_eq!(nullable.min_match_bytes(), 0);
+    assert_eq!(nullable.max_match_bytes(), 1);
+}
+
+#[test]
+fn required_literal_prefixes_extraction_and_alternation() {
+    let akia = LinearPattern::parse(r"AKIA[0-9A-Z]{16}").unwrap();
+    assert_eq!(
+        akia.required_literal_prefixes(),
+        vec![LiteralPrefix {
+            text: String::from("AKIA"),
+            ascii_case_insensitive: false,
+        }]
+    );
+
+    let pem = LinearPattern::parse(r"-----BEGIN (?:RSA |EC )?PRIVATE KEY-----").unwrap();
+    assert_eq!(
+        pem.required_literal_prefixes(),
+        vec![LiteralPrefix {
+            text: String::from("-----BEGIN "),
+            ascii_case_insensitive: false,
+        }]
+    );
+
+    let alt = LinearPattern::parse(r"(?:ghp_|gho_|ghp_|ghu_)[A-Za-z0-9]{10}").unwrap();
+    assert_eq!(
+        alt.required_literal_prefixes(),
+        vec![
+            LiteralPrefix {
+                text: String::from("gho_"),
+                ascii_case_insensitive: false,
+            },
+            LiteralPrefix {
+                text: String::from("ghp_"),
+                ascii_case_insensitive: false,
+            },
+            LiteralPrefix {
+                text: String::from("ghu_"),
+                ascii_case_insensitive: false,
+            },
+        ]
+    );
+
+    let mixed_alt = LinearPattern::parse(r"(?:abc|\d{3})").unwrap();
+    assert_eq!(
+        mixed_alt.required_literal_prefixes(),
+        [] as [LiteralPrefix; 0]
+    );
+
+    let empty_branch_alt = LinearPattern::parse(r"(?:abc|)def").unwrap();
+    assert_eq!(
+        empty_branch_alt.required_literal_prefixes(),
+        [] as [LiteralPrefix; 0]
+    );
+
+    let many_branches = (0..65)
+        .map(|i| format!("p{i:02}"))
+        .collect::<Vec<_>>()
+        .join("|");
+    let too_many_alt = LinearPattern::parse(&format!("(?:{many_branches})")).unwrap();
+    assert_eq!(
+        too_many_alt.required_literal_prefixes(),
+        [] as [LiteralPrefix; 0]
+    );
+}
+
+#[test]
+fn required_literal_prefixes_case_sensitivity() {
+    let ci_prefix = LinearPattern::parse(r"(?i:bearer )\S{8}").unwrap();
+    assert_eq!(
+        ci_prefix.required_literal_prefixes(),
+        vec![LiteralPrefix {
+            text: String::from("bearer "),
+            ascii_case_insensitive: true,
+        }]
+    );
+
+    let ci_then_cs = LinearPattern::parse(r"(?i:ab)cd").unwrap();
+    assert_eq!(
+        ci_then_cs.required_literal_prefixes(),
+        vec![LiteralPrefix {
+            text: String::from("ab"),
+            ascii_case_insensitive: true,
+        }]
+    );
+
+    let cs_then_ci = LinearPattern::parse(r"ab(?i:cd)").unwrap();
+    assert_eq!(
+        cs_then_ci.required_literal_prefixes(),
+        vec![LiteralPrefix {
+            text: String::from("ab"),
+            ascii_case_insensitive: false,
+        }]
+    );
+
+    let mixed_ci_concat = LinearPattern::parse(r"(?i:ab)(?:12|cd)").unwrap();
+    assert_eq!(
+        mixed_ci_concat.required_literal_prefixes(),
+        vec![LiteralPrefix {
+            text: String::from("ab"),
+            ascii_case_insensitive: true,
+        }]
+    );
+
+    let mixed_ci_repeat = LinearPattern::parse(r"(?:(?i:a)|b){2}").unwrap();
+    assert_eq!(
+        mixed_ci_repeat.required_literal_prefixes(),
+        vec![
+            LiteralPrefix {
+                text: String::from("a"),
+                ascii_case_insensitive: true,
+            },
+            LiteralPrefix {
+                text: String::from("b"),
+                ascii_case_insensitive: false,
+            },
+        ]
+    );
+
+    let no_prefix = LinearPattern::parse(r"\d{4}").unwrap();
+    assert_eq!(
+        no_prefix.required_literal_prefixes(),
+        [] as [LiteralPrefix; 0]
+    );
+}
+
+#[test]
+fn required_literal_prefixes_repeats() {
+    let rep_exact = LinearPattern::parse(r"a{3}b").unwrap();
+    assert_eq!(
+        rep_exact.required_literal_prefixes(),
+        vec![LiteralPrefix {
+            text: String::from("aaab"),
+            ascii_case_insensitive: false,
+        }]
+    );
+
+    let rep_range = LinearPattern::parse(r"a{2,4}b").unwrap();
+    assert_eq!(
+        rep_range.required_literal_prefixes(),
+        vec![LiteralPrefix {
+            text: String::from("aa"),
+            ascii_case_insensitive: false,
+        }]
+    );
+
+    let rep_opt = LinearPattern::parse(r"a{0,3}b").unwrap();
+    assert_eq!(
+        rep_opt.required_literal_prefixes(),
+        [] as [LiteralPrefix; 0]
+    );
+
+    let rep_alt = LinearPattern::parse(r"(?:a|b){2}c").unwrap();
+    assert_eq!(
+        rep_alt.required_literal_prefixes(),
+        vec![
+            LiteralPrefix {
+                text: String::from("aac"),
+                ascii_case_insensitive: false,
+            },
+            LiteralPrefix {
+                text: String::from("abc"),
+                ascii_case_insensitive: false,
+            },
+            LiteralPrefix {
+                text: String::from("bac"),
+                ascii_case_insensitive: false,
+            },
+            LiteralPrefix {
+                text: String::from("bbc"),
+                ascii_case_insensitive: false,
+            },
+        ]
+    );
+
+    let rep_non_exact = LinearPattern::parse(r"(?:ab\d){2}").unwrap();
+    assert_eq!(
+        rep_non_exact.required_literal_prefixes(),
+        vec![LiteralPrefix {
+            text: String::from("ab"),
+            ascii_case_insensitive: false,
+        }]
+    );
+
+    let zero_rep = LinearPattern::parse(r"a{0}xyz\d").unwrap();
+    assert_eq!(
+        zero_rep.required_literal_prefixes(),
+        vec![LiteralPrefix {
+            text: String::from("xyz"),
+            ascii_case_insensitive: false,
+        }]
+    );
+
+    let big_repeat = LinearPattern::parse("a{4096}").unwrap();
+    assert_eq!(
+        big_repeat.required_literal_prefixes(),
+        vec![LiteralPrefix {
+            text: "a".repeat(4096),
+            ascii_case_insensitive: false,
+        }]
+    );
+
+    let capped_product = LinearPattern::parse("(?:a|b){6}(?:c|d){6}").unwrap();
+    let capped_prefixes = capped_product.required_literal_prefixes();
+    assert_eq!(capped_prefixes.len(), 64);
+    assert!(capped_prefixes.iter().all(|p| p.text.len() == 6));
+}
+
+#[test]
+fn pattern_scratch_size_inline_dynamic_and_budget_enforcement() {
+    assert!(core::mem::size_of::<PatternScratch>() <= 1536);
+
+    // Exact inline boundary: Match (1) + 4095 steps = 4096 states.
+    let inline_boundary = LinearPattern::parse("a{4095}").unwrap();
+    assert_eq!(inline_boundary.nfa_state_count(), 4096);
+    assert_eq!(PatternScratch::required_heap_bytes(4096), 0);
+
+    let mut scratch = PatternScratch::new();
+    assert_eq!(scratch.heap_bytes(), 0);
+    assert_eq!(
+        scratch.total_bytes(),
+        core::mem::size_of::<PatternScratch>()
+    );
+
+    let input_4095 = "a".repeat(4095);
+    assert_eq!(
+        inline_boundary.is_anchored_match_with_scratch(&input_4095, &mut scratch),
+        Ok(true)
+    );
+    assert_eq!(scratch.heap_bytes(), 0);
+    assert_eq!(
+        scratch.total_bytes(),
+        core::mem::size_of::<PatternScratch>()
+    );
+
+    // Dynamic boundary: Match (1) + 4096 steps = 4097 states.
+    let dyn_boundary = LinearPattern::parse("a{4096}").unwrap();
+    assert_eq!(dyn_boundary.nfa_state_count(), 4097);
+    let expected_heap_4097 = PatternScratch::required_heap_bytes(4097);
+    assert_eq!(expected_heap_4097, 65 * 2 * core::mem::size_of::<u64>());
+
+    let input_4096 = "a".repeat(4096);
+    assert_eq!(
+        dyn_boundary.is_anchored_match_with_scratch(&input_4096, &mut scratch),
+        Ok(true)
+    );
+    assert_eq!(scratch.heap_bytes(), expected_heap_4097);
+    assert_eq!(
+        scratch.total_bytes(),
+        core::mem::size_of::<PatternScratch>() + expected_heap_4097
+    );
+
+    // Larger dynamic pattern with splits: 1 + 4096 * (4 + 3) = 28_673 states <= 262_144.
+    let dyn_alt = LinearPattern::parse("(?:a|b|c|d){4096}").unwrap();
+    assert_eq!(dyn_alt.nfa_state_count(), 28_673);
+    let alt_input = "abcd".repeat(1024);
+    assert_eq!(
+        dyn_alt.is_anchored_match_with_scratch(&alt_input, &mut scratch),
+        Ok(true)
+    );
+    let dyn_split_overlap = LinearPattern::parse("(?:a?|b?|c?|d?){600}").unwrap();
+    assert!(dyn_split_overlap.nfa_state_count() > 4096);
+    let mut streamed = Vec::new();
+    dyn_split_overlap
+        .for_each_overlapping_match_with_scratch("abxcd", &mut scratch, |span| {
+            streamed.push(span);
+        })
+        .unwrap();
+    assert_eq!(
+        streamed,
+        dyn_split_overlap.find_overlapping_matches("abxcd")
+    );
+
+    // Budget enforcement.
+    let mut tight = PatternScratch::with_max_bytes(2048);
+    assert_eq!(
+        inline_boundary.is_anchored_match_with_scratch(&input_4095, &mut tight),
+        Ok(true)
+    );
+    let err = dyn_boundary
+        .is_anchored_match_with_scratch(&input_4096, &mut tight)
+        .unwrap_err();
+    assert_eq!(
+        err,
+        ScratchBudgetExceeded {
+            required_bytes: core::mem::size_of::<PatternScratch>() + expected_heap_4097,
+            max_bytes: 2048,
+        }
+    );
+    assert_ne!(err.to_string(), "");
+
+    // Reusing dynamic scratch under a tighter prepare_for budget releases excess heap.
+    assert!(scratch.prepare_for(&dyn_boundary, 2048).is_err());
+    scratch.prepare_for(&inline_boundary, 2048).unwrap();
+    assert_eq!(scratch.heap_bytes(), 0);
+    assert!(scratch.total_bytes() <= 2048);
+}
+
+#[test]
+fn streaming_scratch_methods_edge_cases_and_fallible_early_exit() {
+    let mut scratch = PatternScratch::new();
+
+    // Empty-matchable pattern including trailing boundary at input.len().
+    let nullable = LinearPattern::parse(r"(?:ab)?").unwrap();
+    let mut spans = Vec::new();
+    nullable
+        .for_each_overlapping_match_with_scratch("abx", &mut scratch, |s| spans.push(s))
+        .unwrap();
+    assert_eq!(spans, nullable.find_overlapping_matches("abx"));
+
+    // Invalid UTF-8 boundary or out-of-range start in for_each_match_from_with_scratch.
+    let mut ends = Vec::new();
+    nullable
+        .for_each_match_from_with_scratch("аб", 1, &mut scratch, |e| ends.push(e))
+        .unwrap();
+    assert_eq!(ends, [] as [usize; 0]);
+    nullable
+        .for_each_match_from_with_scratch("ab", 99, &mut scratch, |e| ends.push(e))
+        .unwrap();
+    assert_eq!(ends, [] as [usize; 0]);
+
+    // Split chains with deep optional alternations.
+    let deep_opt = LinearPattern::parse(r"(?:a?|b?){100}").unwrap();
+    let deep_input = "ab".repeat(50);
+    assert_eq!(
+        deep_opt.is_anchored_match_with_scratch(&deep_input, &mut scratch),
+        Ok(true)
+    );
+    let mut deep_spans = Vec::new();
+    deep_opt
+        .for_each_overlapping_match_with_scratch("ab", &mut scratch, |s| deep_spans.push(s))
+        .unwrap();
+    assert_eq!(deep_spans, deep_opt.find_overlapping_matches("ab"));
+
+    // Fallible try_for_each_match_from_with_scratch stops on error.
+    let alt_ends = LinearPattern::parse(r"(?:ab|a)").unwrap();
+    let mut seen_ends = Vec::new();
+    let res = alt_ends
+        .try_for_each_match_from_with_scratch("ab", 0, &mut scratch, |end| {
+            seen_ends.push(end);
+            Err("stop_after_first")
+        })
+        .unwrap();
+    assert_eq!(res, Err("stop_after_first"));
+    assert_eq!(seen_ends, vec![1]);
+
+    // Fallible try_for_each_overlapping_match_with_scratch stops on error.
+    let four_digits = LinearPattern::parse(r"\d{4}").unwrap();
+    let mut seen_spans = Vec::new();
+    let res2 = four_digits
+        .try_for_each_overlapping_match_with_scratch("123456", &mut scratch, |span| {
+            seen_spans.push(span);
+            if seen_spans.len() == 2 {
+                Err(42u32)
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+    assert_eq!(res2, Err(42u32));
+    assert_eq!(
+        seen_spans,
+        vec![
+            MatchSpan { start: 0, end: 4 },
+            MatchSpan { start: 1, end: 5 },
+        ]
+    );
+}
+
+fn matches_literal_prefix(s: &str, prefix: &LiteralPrefix) -> bool {
+    if prefix.ascii_case_insensitive {
+        let sb = s.as_bytes();
+        let pb = prefix.text.as_bytes();
+        sb.len() >= pb.len() && sb[..pb.len()].eq_ignore_ascii_case(pb)
+    } else {
+        s.starts_with(&prefix.text)
+    }
+}
+
+proptest! {
+    #[test]
+    fn min_and_max_match_bytes_bound_all_matches_across_utf8(
+        input in "[0-9a-zA-Zа-яА-Я😀🙏\\- \n]{0,36}"
+    ) {
+        let patterns = [
+            r"\d{2}[ -]?\d{2}",
+            r"\p{Cyrillic}{1,3}",
+            r"[^\x00-\x7F]{1,2}",
+            r"(?:ab|аб|😀){1,2}",
+            r"(?i:[^a\W]){2,3}",
+        ];
+        for raw in patterns {
+            let pat = LinearPattern::parse(raw).unwrap();
+            let spans = pat.find_overlapping_matches(&input);
+            for span in spans {
+                let len = span.end - span.start;
+                prop_assert!(
+                    len >= pat.min_match_bytes(),
+                    "pattern `{raw}` matched len {len} < min {}",
+                    pat.min_match_bytes()
+                );
+                prop_assert!(
+                    len <= pat.max_match_bytes(),
+                    "pattern `{raw}` matched len {len} > max {}",
+                    pat.max_match_bytes()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn required_literal_prefixes_are_sound_for_all_matches(
+        input in "[a-zA-Z0-9_\\-:а-яА-Я ]{0,40}"
+    ) {
+        let patterns = [
+            r"AKIA[0-9A-Z]{2,4}",
+            r"(?i:bearer )(?:\w){1,4}",
+            r"(?:ghp_|gho_)[a-z0-9]{2,4}",
+            r"(?:a|b){2}c\d?",
+            r"(?i:ab)cd",
+            r"ab(?i:cd)",
+            r"12(?i:ab)-?\d",
+            r"(?i:ab)(?:12|cd)",
+            r"(?:(?i:a)|b){2}",
+            r"(?:(?i:ab)|12)cd",
+            r"(?:ab\d){2}",
+            r"a{2,4}b",
+        ];
+        for raw in patterns {
+            let pat = LinearPattern::parse(raw).unwrap();
+            let prefixes = pat.required_literal_prefixes();
+            if !prefixes.is_empty() {
+                for span in pat.find_overlapping_matches(&input) {
+                    let slice = &input[span.start..span.end];
+                    prop_assert!(
+                        prefixes.iter().any(|p| matches_literal_prefix(slice, p)),
+                        "pattern `{raw}` matched `{slice}` which does not start with any of {prefixes:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scratch_streaming_matches_reference_oracle_byte_for_byte(
+        input in "[0-9a-zA-Zа-яА-Я\\- \n]{0,36}"
+    ) {
+        let patterns = [
+            r"(?:\d{2}[ -]?){1,3}",
+            r"(?:ab)?(?:c|d)?",
+            r"(?i:secret)_\w{1,3}",
+            r"\p{Cyrillic}{1,2}(?:-\d)?",
+            r"(?:a?|b?){12}",
+        ];
+        let mut scratch = PatternScratch::new();
+        for raw in patterns {
+            let pat = LinearPattern::parse(raw).unwrap();
+            let expected = pat.find_overlapping_matches(&input);
+            let mut actual = Vec::new();
+            pat.for_each_overlapping_match_with_scratch(&input, &mut scratch, |span| {
+                actual.push(span);
+            }).unwrap();
+            prop_assert_eq!(actual, expected);
+            prop_assert_eq!(
+                pat.is_anchored_match_with_scratch(&input, &mut scratch).unwrap(),
+                pat.is_anchored_match(&input)
+            );
         }
     }
 }

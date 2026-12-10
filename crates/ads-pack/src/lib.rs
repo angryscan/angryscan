@@ -1,4 +1,4 @@
-//! `std` crate with an unconditional pure-Rust `.adspack` loader (`CBOR + ruzstd + Ed25519 + Fluent`) and an optional `compiler` feature (YAML, JSON Schema, `zstd` encoder, `ads-pack-dev`).
+//! `std` crate with an unconditional pure-Rust `.adspack` loader (`CBOR + ruzstd + Ed25519 + Fluent`) and an optional `compiler` feature (YAML, JSON Schema, `zstd` encoder).
 
 #![forbid(unsafe_code)]
 
@@ -18,7 +18,10 @@ pub use format::{
     DEFAULT_MAX_COMPRESSED_PACK_BYTES, DEFAULT_MAX_DECOMPRESSED_PACK_BYTES, DEFAULT_MAX_HEADER_LEN,
     PACK_KEY_ID_DOMAIN_V1, PackLoadLimits,
 };
-pub use model::{Detector, ScoringConfig};
+pub use model::{
+    AnchorGroup, CURRENT_ENGINE_ABI, Detector, RecognizerSpec, ScoringConfig, TokenAlphabet,
+    TokenRule,
+};
 pub use overlay::{
     OverlayDiagnostic, OverlayResolver, PackSourceKind, ResolvedCatalog, ResolvedDetector,
 };

@@ -6,7 +6,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::Path;
 
 use ads_mask::MaskConfig;
-use ads_pack::{Detector, ScoringConfig};
+use ads_pack::{Detector, RecognizerSpec, ScoringConfig};
 use ads_pattern::{BoundaryRule, BoundarySpec, PatternSpec};
 use ads_reveal::{
     InMemoryDetectorCatalog, InMemoryKeystoreBackend, KeyLookup, KeyProviderConfig,
@@ -35,6 +35,10 @@ fn default_scoring() -> ScoringConfig {
         context_weights: BTreeMap::new(),
         left_ctx: 32,
         right_ctx: 32,
+        full_cell_llr: 0.0,
+        field_token_weights: BTreeMap::new(),
+        peer_detector_weights: BTreeMap::new(),
+        high_recall_threshold: None,
     }
 }
 
@@ -45,6 +49,8 @@ fn card_detector() -> Detector {
         version: Version::new(1, 0, 0),
         severity: Severity::High,
         category: String::from("pci"),
+        jurisdiction: String::from("global"),
+        tags: Vec::new(),
         pattern: PatternSpec::parse(r"\d{4}[- ]\d{4}[- ]\d{4}[- ]\d{4}", &[] as &[&str], None)
             .expect("valid card Pattern IR"),
         capabilities_required: Vec::new(),
@@ -52,6 +58,7 @@ fn card_detector() -> Detector {
         normalizer: Normalizer::DigitsOnly,
         normalizer_version: NORMALIZER_VERSION_V1,
         validators: vec![ValidatorSpec::NotDegenerate, ValidatorSpec::Luhn],
+        recognizer: RecognizerSpec::Regex,
         scoring: default_scoring(),
         mask_default: MaskConfig::preserve_format(4, 4, '*'),
     }
@@ -64,6 +71,8 @@ fn name_detector() -> Detector {
         version: Version::new(1, 0, 0),
         severity: Severity::Medium,
         category: String::from("pii"),
+        jurisdiction: String::from("ru"),
+        tags: Vec::new(),
         pattern: PatternSpec::parse(r"\p{Cyrillic}{4,16}", &[] as &[&str], None)
             .expect("valid Cyrillic Pattern IR"),
         capabilities_required: Vec::new(),
@@ -71,6 +80,7 @@ fn name_detector() -> Detector {
         normalizer: Normalizer::Raw,
         normalizer_version: NORMALIZER_VERSION_V1,
         validators: Vec::new(),
+        recognizer: RecognizerSpec::Regex,
         scoring: default_scoring(),
         mask_default: MaskConfig::keep_first(2, '*'),
     }
@@ -83,6 +93,8 @@ fn pcre2_detector() -> Detector {
         version: Version::new(1, 0, 0),
         severity: Severity::Critical,
         category: String::from("secret"),
+        jurisdiction: String::from("global"),
+        tags: Vec::new(),
         pattern: PatternSpec::parse(r"(?<=tok=)[A-Za-z0-9]{8}", &["pcre2"], Some(64))
             .expect("valid PCRE2 spec"),
         capabilities_required: vec![String::from("pcre2")],
@@ -90,6 +102,7 @@ fn pcre2_detector() -> Detector {
         normalizer: Normalizer::Raw,
         normalizer_version: NORMALIZER_VERSION_V1,
         validators: Vec::new(),
+        recognizer: RecognizerSpec::Regex,
         scoring: default_scoring(),
         mask_default: MaskConfig::redact('*'),
     }
@@ -102,6 +115,8 @@ fn plugin_detector() -> Detector {
         version: Version::new(1, 0, 0),
         severity: Severity::High,
         category: String::from("secret"),
+        jurisdiction: String::from("global"),
+        tags: Vec::new(),
         pattern: PatternSpec::parse(r"TOK-[A-Z0-9]{6}", &[] as &[&str], None)
             .expect("valid token Pattern IR"),
         capabilities_required: Vec::new(),
@@ -111,6 +126,7 @@ fn plugin_detector() -> Detector {
         validators: vec![ValidatorSpec::CustomValidator {
             plugin_id: String::from("external-verifier"),
         }],
+        recognizer: RecognizerSpec::Regex,
         scoring: default_scoring(),
         mask_default: MaskConfig::keep_first(4, '*'),
     }
@@ -1432,4 +1448,175 @@ fn streaming_mask_truncated_handles_large_multi_chunk_file_and_no_matches() {
             & 0o777;
         assert_eq!(mode, 0o600);
     }
+}
+
+fn build_single_detector_signed_pack(
+    det: &Detector,
+    raw_pattern: &str,
+) -> std::sync::Arc<ads_pack::Pack> {
+    use ads_pack::{ADSPACK_MAGIC, Pack, PackLoadLimits, TrustStore, compute_pack_key_id};
+    use ads_validate::InMemoryDictionaryProvider;
+    use ciborium::cbor;
+    use ed25519_dalek::{Signer, SigningKey};
+    use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+
+    let sk = SigningKey::from_bytes(&[0x5Au8; 32]);
+    let validators_val = ciborium::Value::serialized(&det.validators).unwrap();
+    let boundary_val = ciborium::Value::serialized(&det.boundary).unwrap();
+    let normalizer_val = ciborium::Value::serialized(&det.normalizer).unwrap();
+    let recognizer_val = ciborium::Value::serialized(&det.recognizer).unwrap();
+    let scoring_val = ciborium::Value::serialized(&det.scoring).unwrap();
+    let mask_val = ciborium::Value::serialized(&det.mask_default).unwrap();
+    let det_cbor = cbor!({
+        "key" => det.key.as_str(),
+        "version" => "1.0.0",
+        "severity" => "high",
+        "category" => det.category.as_str(),
+        "jurisdiction" => det.jurisdiction.as_str(),
+        "pattern" => raw_pattern,
+        "capabilities_required" => [],
+        "boundary" => boundary_val,
+        "normalizer" => normalizer_val,
+        "normalizer_version" => 1u64,
+        "validators" => validators_val,
+        "recognizer" => recognizer_val,
+        "scoring" => scoring_val,
+        "mask_default" => mask_val
+    })
+    .unwrap();
+    let dict_val = ciborium::Value::serialized(&InMemoryDictionaryProvider::new()).unwrap();
+    let locales_val = ciborium::Value::serialized(&BTreeMap::<String, String>::new()).unwrap();
+    let payload = cbor!({
+        "pack_id" => "ads.it-assets",
+        "pack_version" => "1.0.0",
+        "min_engine_abi" => 1u64,
+        "detectors" => [det_cbor],
+        "dictionaries" => dict_val,
+        "locales" => locales_val
+    })
+    .unwrap();
+    let mut cbor_bytes = Vec::new();
+    ciborium::into_writer(&payload, &mut cbor_bytes).unwrap();
+    let compressed = compress_to_vec(cbor_bytes.as_slice(), CompressionLevel::Fastest);
+    let vk = sk.verifying_key();
+    let key_id = compute_pack_key_id(vk.as_bytes());
+    let mut header = Vec::with_capacity(64);
+    header.extend_from_slice(ADSPACK_MAGIC);
+    header.extend_from_slice(&64u32.to_le_bytes());
+    header.extend_from_slice(&0u32.to_le_bytes());
+    header.extend_from_slice(&key_id);
+    header.extend_from_slice(&(cbor_bytes.len() as u64).to_le_bytes());
+    header.extend_from_slice(&(compressed.len() as u64).to_le_bytes());
+    let mut signed_msg = Vec::with_capacity(header.len() + compressed.len());
+    signed_msg.extend_from_slice(&header);
+    signed_msg.extend_from_slice(&compressed);
+    let sig = sk.sign(&signed_msg);
+    let mut container = Vec::with_capacity(header.len() + 64 + compressed.len());
+    container.extend_from_slice(&header);
+    container.extend_from_slice(&sig.to_bytes());
+    container.extend_from_slice(&compressed);
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(vk.as_bytes()).unwrap();
+    std::sync::Arc::new(Pack::from_bytes(&container, &trust, &PackLoadLimits::default()).unwrap())
+}
+
+#[test]
+fn key_value_assign_scan_via_rust_engine_reveals_and_masks_strictly_inside_quotes() {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    use ads_detect::{DetectionPlan, DetectionScratch, ScratchBudget, scan_text};
+
+    let dir = tempdir().expect("tempdir");
+    let file_path = dir.path().join("config.json");
+    let json_text = r#"{"password": "MyS3cr3t!"}"#;
+    write_file_with_mode(&file_path, json_text.as_bytes(), 0o600);
+
+    let raw_pattern = r#"[^\s"':;<>]{4,64}"#;
+    let pass_det = Detector {
+        id: DetectorId(0),
+        key: String::from("auth.password"),
+        version: Version::new(1, 0, 0),
+        severity: Severity::High,
+        category: String::from("secret"),
+        jurisdiction: String::from("global"),
+        tags: Vec::new(),
+        pattern: PatternSpec::parse(raw_pattern, &[] as &[&str], None)
+            .expect("valid password L0 Pattern IR"),
+        capabilities_required: Vec::new(),
+        boundary: BoundaryRule::default(),
+        normalizer: Normalizer::Raw,
+        normalizer_version: NORMALIZER_VERSION_V1,
+        validators: Vec::new(),
+        recognizer: RecognizerSpec::KeyValueAssign {
+            keys: vec![String::from("password")],
+            operators: vec![String::from(":")],
+            allow_quoted: true,
+            max_gap_bytes: 16,
+            also_cell_only: false,
+        },
+        scoring: default_scoring(),
+        mask_default: MaskConfig::redact('*'),
+    };
+
+    let pack = build_single_detector_signed_pack(&pass_det, raw_pattern);
+    let plan = DetectionPlan::from_pack(Arc::clone(&pack), &BTreeSet::new()).unwrap();
+    let mut scratch = DetectionScratch::new(&plan, ScratchBudget::default()).unwrap();
+    let scan_out = scan_text(&plan, &mut scratch, json_text, None).unwrap();
+    assert_eq!(scan_out.findings.len(), 1);
+    let finding = &scan_out.findings[0];
+    assert_eq!(&json_text[finding.start..finding.end], "MyS3cr3t!");
+
+    let master_key = LedgerMasterKey::from_bytes([0x44u8; 32]);
+    let mut keys = KeyStore::new();
+    keys.insert(master_key.clone());
+
+    let expected_hmac = master_key.compute_value_hmac(
+        &pass_det.key,
+        pass_det.normalizer_version,
+        &json_text.as_bytes()[finding.start..finding.end],
+    );
+    let locator = Locator::file_byte_range(
+        "file:///config.json",
+        finding.start as u64,
+        finding.end as u64,
+    );
+
+    let reveal = OnDemandReveal::reveal(
+        &RevealRequest {
+            file_path: &file_path,
+            locator: &locator,
+            detector_key: &pass_det.key,
+            key_id: *master_key.key_id(),
+            expected_value_hmac: expected_hmac,
+        },
+        pack.as_ref(),
+        &keys,
+        None,
+    );
+    assert_eq!(
+        reveal,
+        RevealOutcome::Revealed {
+            value: Zeroizing::new(String::from("MyS3cr3t!")),
+            status: SpanVerifyStatus::Verified,
+        }
+    );
+
+    let mask_res = TransactionalMasker::mask_single(
+        &file_path,
+        &MaskItem::new(locator, &pass_det.key, *master_key.key_id(), expected_hmac),
+        pack.as_ref(),
+        &keys,
+        &MaskOptions::default(),
+    );
+    assert!(matches!(
+        mask_res,
+        MaskOutcome::Masked {
+            replaced_count: 1,
+            ..
+        }
+    ));
+
+    let masked = fs::read_to_string(&file_path).expect("read masked json");
+    assert_eq!(masked, r#"{"password": "*********"}"#);
 }

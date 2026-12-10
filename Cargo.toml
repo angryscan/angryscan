@@ -6,6 +6,7 @@ members = [
     "crates/ads-validate",
     "crates/ads-mask",
     "crates/ads-pack",
+    "crates/ads-engine-rust",
     "crates/ads-detect",
     "crates/ads-mem",
     "crates/ads-sink",
@@ -13,6 +14,7 @@ members = [
     "crates/ads-reveal",
     "crates/ads-capi-detect",
     "crates/ads-capi",
+    "crates/ads-cli",
 ]
 
 [workspace.package]

@@ -1,0 +1,37 @@
+[package]
+name = "ads-engine-rust"
+description = "Single-pass pure-Rust detection engine (SIMD Teddy/AC, RE2-style DFA, streaming token lane)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[dependencies]
+ads-pack = { version = "0.1.0", path = "../ads-pack", default-features = false }
+ads-pattern = { version = "0.1.0", path = "../ads-pattern" }
+ads-validate = { version = "0.1.0", path = "../ads-validate" }
+aho-corasick = "1.1"
+memchr = "2.8"
+regex-automata = { version = "0.4", default-features = false, features = [
+    "std",
+    "alloc",
+    "syntax",
+    "nfa-thompson",
+    "hybrid",
+    "dfa-build",
+    "dfa-search",
+    "perf-literal",
+] }
+regex-syntax = { version = "0.8", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+ads-mask = { version = "0.1.0", path = "../ads-mask" }
+ads-types = { version = "0.1.0", path = "../ads-types" }
+proptest = "1"
+semver = "1"
+
+[lints]
+workspace = true

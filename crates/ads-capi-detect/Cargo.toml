@@ -26,6 +26,9 @@ ads-types = { version = "0.1.0", path = "../ads-types" }
 ads-validate = { version = "0.1.0", path = "../ads-validate" }
 
 [dev-dependencies]
+ciborium = "0.2"
+ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "std", "zeroize"] }
+ruzstd = "0.9"
 tempfile = "3"
 
 [lints.rust]

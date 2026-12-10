@@ -34,6 +34,13 @@ pub enum PackError {
     },
     /// Decompression failure, malformed CBOR, invalid SemVer/PatternSpec, bad `normalizer_version`, or invalid FTL.
     CorruptCbor(String),
+    /// Pack declares `min_engine_abi` newer than [`crate::CURRENT_ENGINE_ABI`].
+    UnsupportedEngineAbi {
+        /// Minimum engine ABI required by the pack.
+        required: u16,
+        /// Maximum engine ABI supported by this loader.
+        supported: u16,
+    },
     /// Two detectors inside the same pack share the same canonical `key`.
     DuplicateDetectorKey(String),
     /// Detector count exceeds `ads_types::MAX_DETECTORS` (`65_535`).
@@ -68,6 +75,13 @@ impl fmt::Display for PackError {
                 )
             }
             Self::CorruptCbor(msg) => write!(f, "corrupt pack payload: {msg}"),
+            Self::UnsupportedEngineAbi {
+                required,
+                supported,
+            } => write!(
+                f,
+                "unsupported engine ABI {required}: loader supports <= {supported}"
+            ),
             Self::DuplicateDetectorKey(key) => write!(f, "duplicate detector key: {key}"),
             Self::TooManyDetectors { count, max } => {
                 write!(f, "too many detectors: {count} exceeds maximum {max}")

@@ -1,0 +1,640 @@
+//! Contour A (`AnchorLane`): SIMD Teddy / Aho-Corasick multi-anchor prefilter,
+//! phrase `LiteralSet` DFA, `UserSignature`, `KeyValueAssign`, `DelimitedPair`,
+//! `AnchoredWindow`, and `CellValueOnly`.
+
+mod anchored_window;
+mod delimited_pair;
+mod key_value;
+mod searcher;
+
+use ads_pack::{AnchorGroup, RecognizerSpec};
+use ads_pattern::{BoundaryRule, BoundarySpec, LinearPattern};
+use ads_validate::DictionaryProvider;
+
+use anchored_window::{
+    AnchoredWindowRule, CompiledAnchorGroup, build_compiled_group, process_aw_regions,
+    record_anchored_window_region,
+};
+use delimited_pair::{DelimitedPairRule, build_left_reverse_dfa, handle_delimited_pair};
+use key_value::{KeyValueRule, handle_key_value};
+use searcher::{AnchorSearcher, AnchorTrigger, LiteralSetAutomaton};
+
+use crate::case_fold::{align_utf8_right, fold_ascii_cyrillic_into, fold_ascii_cyrillic_str};
+use crate::common::{CompiledRuleMeta, EngineScratch, contains_match_start};
+use crate::{CandidateSpan, EngineError, ScanWindowContext, UserSigBoundary, UserSignatureInput};
+
+const UTF8_ALIGN_SLACK_BYTES: usize = 6;
+const MAX_FOLD_CHUNK_BYTES: usize = 16 * 1024;
+
+#[derive(Debug, Clone)]
+struct UserSigRule {
+    rule_index: usize,
+    literal_len: usize,
+    boundary: BoundaryRule,
+}
+
+struct AnchorBuildAcc {
+    prefix_rules: Vec<CompiledRuleMeta>,
+    literal_set_rules: Vec<CompiledRuleMeta>,
+    exact_ls_entries: Vec<(usize, Vec<Vec<u8>>)>,
+    ci_ls_entries: Vec<(usize, Vec<Vec<u8>>)>,
+    kv_rules: Vec<KeyValueRule>,
+    dp_rules: Vec<DelimitedPairRule>,
+    aw_rules: Vec<AnchoredWindowRule>,
+    cell_only_rules: Vec<CompiledRuleMeta>,
+    exact_anchor_entries: Vec<(Vec<u8>, AnchorTrigger)>,
+    folded_anchor_entries: Vec<(Vec<u8>, AnchorTrigger)>,
+}
+
+impl AnchorBuildAcc {
+    fn new() -> Self {
+        Self {
+            prefix_rules: Vec::new(),
+            literal_set_rules: Vec::new(),
+            exact_ls_entries: Vec::new(),
+            ci_ls_entries: Vec::new(),
+            kv_rules: Vec::new(),
+            dp_rules: Vec::new(),
+            aw_rules: Vec::new(),
+            cell_only_rules: Vec::new(),
+            exact_anchor_entries: Vec::new(),
+            folded_anchor_entries: Vec::new(),
+        }
+    }
+
+    fn push_detector(
+        &mut self,
+        rule_index: usize,
+        det: &ads_pack::Detector,
+        dicts: &dyn DictionaryProvider,
+    ) -> Result<(), EngineError> {
+        let Some(linear) = det.pattern.as_linear().cloned() else {
+            return Ok(());
+        };
+        let meta = CompiledRuleMeta::from_linear(rule_index, linear.clone(), det.boundary.clone());
+
+        match &det.recognizer {
+            RecognizerSpec::Regex => {
+                let prefixes = linear.required_literal_prefixes();
+                if !prefixes.is_empty() {
+                    let rule_slot = self.prefix_rules.len();
+                    self.prefix_rules.push(meta);
+                    for p in prefixes {
+                        push_prefix_anchor(
+                            &p.text,
+                            p.ascii_case_insensitive,
+                            rule_slot,
+                            &mut self.exact_anchor_entries,
+                            &mut self.folded_anchor_entries,
+                        );
+                    }
+                }
+            }
+            RecognizerSpec::PrefixAnchored {
+                prefixes,
+                case_insensitive,
+            } => {
+                let rule_slot = self.prefix_rules.len();
+                self.prefix_rules.push(meta);
+                for p in prefixes {
+                    push_prefix_anchor(
+                        p,
+                        *case_insensitive,
+                        rule_slot,
+                        &mut self.exact_anchor_entries,
+                        &mut self.folded_anchor_entries,
+                    );
+                }
+            }
+            RecognizerSpec::LiteralSet {
+                dict_ref,
+                case_insensitive,
+                ..
+            } => self.push_literal_set(meta, dicts, dict_ref, *case_insensitive),
+            RecognizerSpec::KeyValueAssign {
+                keys,
+                operators,
+                allow_quoted,
+                max_gap_bytes,
+                also_cell_only,
+            } => {
+                let kv_idx = self.kv_rules.len();
+                self.kv_rules.push(KeyValueRule {
+                    rule: meta,
+                    operators: operators.clone(),
+                    allow_quoted: *allow_quoted,
+                    max_gap_bytes: usize::from(*max_gap_bytes),
+                    also_cell_only: *also_cell_only,
+                });
+                for key in keys {
+                    let folded = fold_ascii_cyrillic_str(key);
+                    let key_len = folded.len();
+                    self.folded_anchor_entries.push((
+                        folded.into_bytes(),
+                        AnchorTrigger::KeyValue { kv_idx, key_len },
+                    ));
+                }
+            }
+            RecognizerSpec::DelimitedPair {
+                left_pattern,
+                left_boundary,
+                delimiters,
+                max_gap_bytes,
+            } => self.push_delimited_pair(
+                &det.key,
+                meta,
+                left_pattern,
+                left_boundary,
+                delimiters,
+                *max_gap_bytes,
+            )?,
+            RecognizerSpec::AnchoredWindow {
+                anchor_groups,
+                min_distinct_groups,
+                max_left_bytes,
+                max_right_bytes,
+            } => self.push_anchored_window(
+                meta,
+                anchor_groups,
+                *min_distinct_groups,
+                *max_left_bytes,
+                *max_right_bytes,
+            ),
+            RecognizerSpec::CellValueOnly => self.cell_only_rules.push(meta),
+            RecognizerSpec::TokenSequence { .. } => {}
+        }
+        Ok(())
+    }
+
+    fn push_delimited_pair(
+        &mut self,
+        det_key: &str,
+        meta: CompiledRuleMeta,
+        left_pattern: &str,
+        left_boundary: &BoundarySpec,
+        delimiters: &[String],
+        max_gap_bytes: u8,
+    ) -> Result<(), EngineError> {
+        let left_linear = LinearPattern::parse(left_pattern).map_err(|e| {
+            EngineError::CompileError(format!("detector '{det_key}' invalid left_pattern: {e}"))
+        })?;
+        let left_max_bytes = left_linear.max_match_bytes();
+        let left_rev_dfa = build_left_reverse_dfa(&left_linear);
+        let dp_idx = self.dp_rules.len();
+        self.dp_rules.push(DelimitedPairRule {
+            rule: meta,
+            left_linear,
+            left_max_bytes,
+            left_boundary: left_boundary.clone(),
+            left_rev_dfa,
+            max_gap_bytes: usize::from(max_gap_bytes),
+        });
+        for delim in delimiters {
+            self.exact_anchor_entries.push((
+                delim.as_bytes().to_vec(),
+                AnchorTrigger::DelimitedPair {
+                    dp_idx,
+                    delim_len: delim.len(),
+                },
+            ));
+        }
+        Ok(())
+    }
+
+    fn push_anchored_window(
+        &mut self,
+        meta: CompiledRuleMeta,
+        anchor_groups: &[AnchorGroup],
+        min_distinct_groups: u8,
+        max_left_bytes: u16,
+        max_right_bytes: u16,
+    ) {
+        let aw_idx = self.aw_rules.len();
+        let compiled_groups: Vec<CompiledAnchorGroup> =
+            anchor_groups.iter().map(build_compiled_group).collect();
+        for g in &compiled_groups {
+            for lit in &g.literals {
+                let lit_len = lit.len();
+                let trig = AnchorTrigger::AnchoredWindow { aw_idx, lit_len };
+                if g.case_insensitive {
+                    self.folded_anchor_entries
+                        .push((lit.as_bytes().to_vec(), trig));
+                } else {
+                    self.exact_anchor_entries
+                        .push((lit.as_bytes().to_vec(), trig));
+                }
+            }
+        }
+        self.aw_rules.push(AnchoredWindowRule {
+            rule: meta,
+            anchor_groups: compiled_groups,
+            min_distinct_groups: usize::from(min_distinct_groups),
+            max_left_bytes: usize::from(max_left_bytes),
+            max_right_bytes: usize::from(max_right_bytes),
+        });
+    }
+
+    fn push_literal_set(
+        &mut self,
+        meta: CompiledRuleMeta,
+        dicts: &dyn DictionaryProvider,
+        dict_ref: &str,
+        case_insensitive: bool,
+    ) {
+        let rule_slot = self.literal_set_rules.len();
+        self.literal_set_rules.push(meta);
+        let Some(table) = dicts.bin_table(dict_ref) else {
+            return;
+        };
+        if case_insensitive {
+            let folded_entries: Vec<Vec<u8>> = table
+                .iter()
+                .filter(|e| !e.is_empty())
+                .map(|e| match std::str::from_utf8(e) {
+                    Ok(s) => fold_ascii_cyrillic_str(s).into_bytes(),
+                    Err(_) => e.to_ascii_lowercase(),
+                })
+                .collect();
+            self.ci_ls_entries.push((rule_slot, folded_entries));
+        } else {
+            let raw_entries: Vec<Vec<u8>> = table
+                .iter()
+                .filter(|e| !e.is_empty())
+                .map(<[u8]>::to_vec)
+                .collect();
+            self.exact_ls_entries.push((rule_slot, raw_entries));
+        }
+    }
+
+    fn push_user_signatures(
+        &mut self,
+        sig_base: usize,
+        user_signatures: &[UserSignatureInput<'_>],
+    ) -> Vec<UserSigRule> {
+        let mut user_sigs = Vec::with_capacity(user_signatures.len());
+        for (offset, sig) in user_signatures.iter().enumerate() {
+            if sig.literal.is_empty() {
+                continue;
+            }
+            let sig_idx = user_sigs.len();
+            let boundary = match sig.boundary_mode {
+                UserSigBoundary::Substring => BoundaryRule::default(),
+                UserSigBoundary::WordPrefix => {
+                    BoundaryRule::new(BoundarySpec::WordUnicode, BoundarySpec::None)
+                }
+                UserSigBoundary::WholeWord => BoundaryRule::symmetric(BoundarySpec::WordUnicode),
+            };
+            user_sigs.push(UserSigRule {
+                rule_index: sig_base + offset,
+                literal_len: sig.literal.len(),
+                boundary,
+            });
+            if sig.case_insensitive {
+                let folded = fold_ascii_cyrillic_str(sig.literal);
+                self.folded_anchor_entries.push((
+                    folded.into_bytes(),
+                    AnchorTrigger::UserSignature { sig_idx },
+                ));
+            } else {
+                self.exact_anchor_entries.push((
+                    sig.literal.as_bytes().to_vec(),
+                    AnchorTrigger::UserSignature { sig_idx },
+                ));
+            }
+        }
+        user_sigs
+    }
+}
+
+fn push_prefix_anchor(
+    prefix: &str,
+    case_insensitive: bool,
+    rule_slot: usize,
+    exact_entries: &mut Vec<(Vec<u8>, AnchorTrigger)>,
+    folded_entries: &mut Vec<(Vec<u8>, AnchorTrigger)>,
+) {
+    if case_insensitive {
+        let folded = fold_ascii_cyrillic_str(prefix);
+        folded_entries.push((folded.into_bytes(), AnchorTrigger::PrefixRule { rule_slot }));
+    } else {
+        exact_entries.push((
+            prefix.as_bytes().to_vec(),
+            AnchorTrigger::PrefixRule { rule_slot },
+        ));
+    }
+}
+
+/// Compiled Contour A state (`Send + Sync`).
+#[derive(Debug)]
+pub(crate) struct AnchorLane {
+    prefix_rules: Vec<CompiledRuleMeta>,
+    literal_set_rules: Vec<CompiledRuleMeta>,
+    exact_literal_set: Option<LiteralSetAutomaton>,
+    ci_literal_set: Option<LiteralSetAutomaton>,
+    user_sigs: Vec<UserSigRule>,
+    kv_rules: Vec<KeyValueRule>,
+    dp_rules: Vec<DelimitedPairRule>,
+    aw_rules: Vec<AnchoredWindowRule>,
+    cell_only_rules: Vec<CompiledRuleMeta>,
+    exact_anchors: Option<AnchorSearcher>,
+    folded_anchors: Option<AnchorSearcher>,
+}
+
+impl AnchorLane {
+    pub(crate) fn build(
+        rules: &[(usize, &ads_pack::Detector, &dyn DictionaryProvider)],
+        user_signatures: &[UserSignatureInput<'_>],
+    ) -> Result<Self, EngineError> {
+        let mut acc = AnchorBuildAcc::new();
+        for &(rule_index, det, dicts) in rules {
+            acc.push_detector(rule_index, det, dicts)?;
+        }
+        let user_sigs = acc.push_user_signatures(rules.len(), user_signatures);
+
+        Ok(Self {
+            prefix_rules: acc.prefix_rules,
+            literal_set_rules: acc.literal_set_rules,
+            exact_literal_set: LiteralSetAutomaton::build(&acc.exact_ls_entries)?,
+            ci_literal_set: LiteralSetAutomaton::build(&acc.ci_ls_entries)?,
+            user_sigs,
+            kv_rules: acc.kv_rules,
+            dp_rules: acc.dp_rules,
+            aw_rules: acc.aw_rules,
+            cell_only_rules: acc.cell_only_rules,
+            exact_anchors: AnchorSearcher::build(acc.exact_anchor_entries)?,
+            folded_anchors: AnchorSearcher::build(acc.folded_anchor_entries)?,
+        })
+    }
+
+    pub(crate) fn scan(
+        &self,
+        scratch: &mut EngineScratch,
+        ctx: &ScanWindowContext<'_>,
+    ) -> Result<(), EngineError> {
+        scratch.aw_regions.clear();
+
+        if let Some(searcher) = &self.exact_anchors {
+            searcher.scan(ctx.text.as_bytes(), ctx.text.len(), |pos, trig| {
+                self.dispatch_trigger(scratch, ctx, pos, trig)
+            })?;
+        }
+
+        if let Some(searcher) = &self.folded_anchors {
+            self.scan_folded_anchors(searcher, scratch, ctx)?;
+        }
+
+        process_aw_regions(&self.aw_rules, scratch, ctx)?;
+
+        if let Some(ls) = &self.exact_literal_set {
+            for mat in ls.ac.find_overlapping_iter(ctx.text.as_bytes()) {
+                for &rule_slot in &ls.pattern_to_rules[mat.pattern().as_usize()] {
+                    let rule = &self.literal_set_rules[rule_slot];
+                    let _ =
+                        scratch.push_validated_detector_span(rule, ctx, mat.start(), mat.end())?;
+                }
+            }
+        }
+
+        if let Some(ls) = &self.ci_literal_set {
+            self.scan_ci_literal_set(ls, scratch, ctx)?;
+        }
+
+        if ctx.is_cell {
+            for rule in &self.cell_only_rules {
+                check_cell_value_rule(rule, scratch, ctx)?;
+            }
+            for kv in &self.kv_rules {
+                if kv.also_cell_only {
+                    check_cell_value_rule(&kv.rule, scratch, ctx)?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn scan_folded_anchors(
+        &self,
+        searcher: &AnchorSearcher,
+        scratch: &mut EngineScratch,
+        ctx: &ScanWindowContext<'_>,
+    ) -> Result<(), EngineError> {
+        let len = ctx.text.len();
+        if len == 0 {
+            return Ok(());
+        }
+        let mut own_start = 0usize;
+        while own_start < len {
+            let (chunk_step, max_fold_cap) =
+                compute_fold_chunk_bounds(scratch, searcher.max_literal_len)?;
+            let own_end = align_utf8_right(ctx.text, own_start.saturating_add(chunk_step).min(len));
+            let fold_end = align_utf8_right(
+                ctx.text,
+                own_end
+                    .saturating_add(searcher.max_literal_len.saturating_sub(1))
+                    .min(len),
+            );
+            let local_buf =
+                prepare_folded_chunk_buf(scratch, &ctx.text[own_start..fold_end], max_fold_cap)?;
+
+            let own_rel_limit = own_end - own_start;
+            let res = searcher.scan(&local_buf, own_rel_limit, |rel_pos, trig| {
+                self.dispatch_trigger(scratch, ctx, own_start + rel_pos, trig)
+            });
+            restore_folded_chunk_buf(scratch, local_buf);
+            res?;
+
+            own_start = own_end;
+        }
+        Ok(())
+    }
+
+    fn scan_ci_literal_set(
+        &self,
+        ls: &LiteralSetAutomaton,
+        scratch: &mut EngineScratch,
+        ctx: &ScanWindowContext<'_>,
+    ) -> Result<(), EngineError> {
+        let len = ctx.text.len();
+        if len == 0 {
+            return Ok(());
+        }
+        let mut own_start = 0usize;
+        while own_start < len {
+            let (chunk_step, max_fold_cap) = compute_fold_chunk_bounds(scratch, ls.max_phrase_len)?;
+            let own_end = align_utf8_right(ctx.text, own_start.saturating_add(chunk_step).min(len));
+            let fold_end = align_utf8_right(
+                ctx.text,
+                own_end
+                    .saturating_add(ls.max_phrase_len.saturating_sub(1))
+                    .min(len),
+            );
+            let local_buf =
+                prepare_folded_chunk_buf(scratch, &ctx.text[own_start..fold_end], max_fold_cap)?;
+
+            let own_rel_limit = own_end - own_start;
+            let mut scan_res = Ok(());
+            for mat in ls.ac.find_overlapping_iter(local_buf.as_slice()) {
+                let rel_start = mat.start();
+                if rel_start >= own_rel_limit {
+                    continue;
+                }
+                let abs_start = own_start + rel_start;
+                let abs_end = own_start + mat.end();
+                for &rule_slot in &ls.pattern_to_rules[mat.pattern().as_usize()] {
+                    let rule = &self.literal_set_rules[rule_slot];
+                    if let Err(e) =
+                        scratch.push_validated_detector_span(rule, ctx, abs_start, abs_end)
+                    {
+                        scan_res = Err(e);
+                        break;
+                    }
+                }
+                if scan_res.is_err() {
+                    break;
+                }
+            }
+            restore_folded_chunk_buf(scratch, local_buf);
+            scan_res?;
+
+            own_start = own_end;
+        }
+        Ok(())
+    }
+
+    fn dispatch_trigger(
+        &self,
+        scratch: &mut EngineScratch,
+        ctx: &ScanWindowContext<'_>,
+        pos: usize,
+        trig: AnchorTrigger,
+    ) -> Result<(), EngineError> {
+        match trig {
+            AnchorTrigger::PrefixRule { rule_slot } => {
+                let rule = &self.prefix_rules[rule_slot];
+                if pos < ctx.core_range.start
+                    || pos >= ctx.core_range.end
+                    || !ctx.text.is_char_boundary(pos)
+                {
+                    return Ok(());
+                }
+                scratch.emit_matches_from_offset(rule, ctx, pos)
+            }
+            AnchorTrigger::UserSignature { sig_idx } => {
+                self.handle_user_signature(sig_idx, scratch, ctx, pos)
+            }
+            AnchorTrigger::KeyValue { kv_idx, key_len } => {
+                handle_key_value(&self.kv_rules[kv_idx], key_len, scratch, ctx, pos)
+            }
+            AnchorTrigger::DelimitedPair { dp_idx, delim_len } => {
+                handle_delimited_pair(&self.dp_rules[dp_idx], delim_len, scratch, ctx, pos)
+            }
+            AnchorTrigger::AnchoredWindow { aw_idx, lit_len } => {
+                record_anchored_window_region(&self.aw_rules, aw_idx, lit_len, scratch, ctx, pos)
+            }
+        }
+    }
+
+    fn handle_user_signature(
+        &self,
+        sig_idx: usize,
+        scratch: &mut EngineScratch,
+        ctx: &ScanWindowContext<'_>,
+        start: usize,
+    ) -> Result<(), EngineError> {
+        let sig = &self.user_sigs[sig_idx];
+        let end = start + sig.literal_len;
+        if end > ctx.text.len()
+            || !ctx.text.is_char_boundary(start)
+            || !ctx.text.is_char_boundary(end)
+        {
+            return Ok(());
+        }
+        if !contains_match_start(ctx, start, end) {
+            return Ok(());
+        }
+        if !sig
+            .boundary
+            .check_boundaries(ctx.text, start, end, ctx.is_bof, ctx.is_eof)
+        {
+            return Ok(());
+        }
+        scratch.push_candidate(CandidateSpan {
+            rule_index: sig.rule_index,
+            start,
+            end,
+        })
+    }
+}
+
+fn check_cell_value_rule(
+    rule: &CompiledRuleMeta,
+    scratch: &mut EngineScratch,
+    ctx: &ScanWindowContext<'_>,
+) -> Result<(), EngineError> {
+    let text = ctx.text;
+    if text.is_empty() {
+        return Ok(());
+    }
+    let _ = scratch.push_validated_detector_span(rule, ctx, 0, text.len())?;
+
+    let trim_start = text.len() - text.trim_start().len();
+    let trim_end = text.trim_end().len();
+    if trim_start < trim_end && (trim_start > 0 || trim_end < text.len()) {
+        let _ = scratch.push_validated_detector_span(rule, ctx, trim_start, trim_end)?;
+    }
+    Ok(())
+}
+
+fn compute_fold_chunk_bounds(
+    scratch: &EngineScratch,
+    max_anchor_len: usize,
+) -> Result<(usize, usize), EngineError> {
+    let folded_tracked = scratch
+        .folded_buf
+        .capacity()
+        .max(scratch.borrowed_folded_bytes);
+    let used_without_fold = scratch.current_used_bytes().saturating_sub(folded_tracked);
+    let remaining = scratch.budget_max_bytes.saturating_sub(used_without_fold);
+    let overlap = max_anchor_len.saturating_sub(1);
+    let min_needed = overlap
+        .saturating_add(UTF8_ALIGN_SLACK_BYTES)
+        .saturating_add(4);
+    if remaining < min_needed {
+        return Err(EngineError::ScratchLimitExceeded {
+            used_or_requested: used_without_fold.saturating_add(min_needed),
+            limit: scratch.budget_max_bytes,
+        });
+    }
+    let max_cap = MAX_FOLD_CHUNK_BYTES.max(min_needed.saturating_mul(2));
+    let max_fold_cap = (remaining / 2).clamp(min_needed, max_cap).min(remaining);
+    let step = max_fold_cap
+        .saturating_sub(overlap)
+        .saturating_sub(UTF8_ALIGN_SLACK_BYTES)
+        .max(1);
+    Ok((step, max_fold_cap))
+}
+
+fn prepare_folded_chunk_buf(
+    scratch: &mut EngineScratch,
+    slice: &str,
+    max_allowed_cap: usize,
+) -> Result<Vec<u8>, EngineError> {
+    if scratch.folded_buf.capacity() < slice.len()
+        || scratch.folded_buf.capacity() > max_allowed_cap
+    {
+        scratch.folded_buf = Vec::with_capacity(slice.len());
+    }
+    scratch.folded_buf.clear();
+    fold_ascii_cyrillic_into(slice, &mut scratch.folded_buf);
+    scratch.charge_bytes(0)?;
+    let buf = std::mem::take(&mut scratch.folded_buf);
+    scratch.borrowed_folded_bytes = buf.capacity();
+    Ok(buf)
+}
+
+fn restore_folded_chunk_buf(scratch: &mut EngineScratch, mut buf: Vec<u8>) {
+    buf.clear();
+    scratch.borrowed_folded_bytes = 0;
+    scratch.folded_buf = buf;
+}
