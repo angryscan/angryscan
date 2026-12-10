@@ -12,9 +12,9 @@ use ads_reveal::{
     InMemoryDetectorCatalog, InMemoryKeystoreBackend, KeyLookup, KeyProviderConfig,
     KeyProviderError, KeyProviderWarning, KeySource, KeyStore, LedgerMasterKey, MaskItem,
     MaskOptions, MaskOutcome, ObjectRevealOutcome, ObjectRevealRequest, OnDemandReveal,
-    RevealOptions, RevealOutcome, RevealRequest, SpanVerifyStatus, TransactionalMasker,
-    WINDOWS_SID_BUILTIN_ADMINS, WINDOWS_SID_LOCAL_SYSTEM, WindowsAceDescriptor, WindowsAceKind,
-    WindowsDaclDescriptor, evaluate_windows_dacl,
+    RevealOptions, RevealOutcome, RevealRequest, STREAMING_MASK_THRESHOLD_BYTES, SpanVerifyStatus,
+    TransactionalMasker, WINDOWS_SID_BUILTIN_ADMINS, WINDOWS_SID_LOCAL_SYSTEM,
+    WindowsAceDescriptor, WindowsAceKind, WindowsDaclDescriptor, evaluate_windows_dacl,
 };
 use ads_types::{
     DetectorId, Locator, LocatorSegment, NORMALIZER_VERSION_V1, Normalizer, ObjectFlags, Severity,
@@ -1619,4 +1619,460 @@ fn key_value_assign_scan_via_rust_engine_reveals_and_masks_strictly_inside_quote
 
     let masked = fs::read_to_string(&file_path).expect("read masked json");
     assert_eq!(masked, r#"{"password": "*********"}"#);
+}
+
+#[test]
+fn streaming_mask_batch_over_threshold_empty_batch_returns_zero() {
+    assert_eq!(STREAMING_MASK_THRESHOLD_BYTES, 4 * 1024 * 1024);
+
+    let dir = tempdir().expect("tempdir");
+    let key = LedgerMasterKey::from_bytes([0xA0u8; 32]);
+    let catalog = build_catalog();
+    let path = dir.path().join("stream_batch_empty.txt");
+    let payload = "filler-line-without-secrets-0123456789abcdef\n".repeat(30);
+    assert!(payload.len() > 1024);
+    write_file_with_mode(&path, payload.as_bytes(), 0o600);
+
+    let empty_res = TransactionalMasker::mask_batch(
+        &path,
+        &[],
+        &catalog,
+        &key,
+        &MaskOptions {
+            streaming_mask_threshold_bytes: Some(1024),
+            ..MaskOptions::default()
+        },
+    );
+    let orig_sha: [u8; 32] = Sha256::digest(payload.as_bytes()).into();
+    match empty_res {
+        MaskOutcome::Masked {
+            replaced_count,
+            used_streaming_pass,
+            new_fingerprint,
+            ..
+        } => {
+            assert_eq!(replaced_count, 0);
+            assert!(!used_streaming_pass);
+            assert_eq!(new_fingerprint.size_bytes, payload.len() as u64);
+            assert_eq!(new_fingerprint.content_sha256, Some(orig_sha));
+        }
+        other => panic!("expected Masked(0), got {other:?}"),
+    }
+}
+
+#[test]
+fn streaming_mask_batch_custom_threshold_unsorted_utf8() {
+    let dir = tempdir().expect("tempdir");
+    let key = LedgerMasterKey::from_bytes([0xA1u8; 32]);
+    let catalog = build_catalog();
+    let card_det = card_detector();
+    let name_det = name_detector();
+    let card_hmac = key.compute_value_hmac(
+        &card_det.key,
+        card_det.normalizer_version,
+        b"4276380012345679",
+    );
+    let name_hmac = key.compute_value_hmac(
+        &name_det.key,
+        name_det.normalizer_version,
+        "Иванов".as_bytes(),
+    );
+
+    let small_path = dir.path().join("stream_batch_custom.txt");
+    let mut payload = String::from("prefix card: 4276-3800-1234-5679\n");
+    let filler = "filler-line-without-secrets-0123456789abcdef\n";
+    while payload.len() < 1200 {
+        payload.push_str(filler);
+    }
+    payload.push_str("tail surname: Иванов!");
+    assert!(payload.len() > 1024);
+    write_file_with_mode(&small_path, payload.as_bytes(), 0o600);
+
+    let card_start = payload.find("4276-3800-1234-5679").expect("card") as u64;
+    let card_end = card_start + "4276-3800-1234-5679".len() as u64;
+    let name_start = payload.find("Иванов").expect("name") as u64;
+    let name_end = name_start + "Иванов".len() as u64;
+
+    // Second item has smaller offset than first; first also changes UTF-8 byte length (12B -> 8B)
+    let unsorted_items = [
+        MaskItem::new(
+            Locator::file_byte_range("file:///stream_batch_custom.txt", name_start, name_end),
+            &name_det.key,
+            *key.key_id(),
+            name_hmac,
+        ),
+        MaskItem::new(
+            Locator::file_byte_range("file:///stream_batch_custom.txt", card_start, card_end),
+            &card_det.key,
+            *key.key_id(),
+            card_hmac,
+        ),
+    ];
+
+    let custom_res = TransactionalMasker::mask_batch(
+        &small_path,
+        &unsorted_items,
+        &catalog,
+        &key,
+        &MaskOptions {
+            streaming_mask_threshold_bytes: Some(1024),
+            ..MaskOptions::default()
+        },
+    );
+    let expected_small = payload
+        .replace("4276-3800-1234-5679", "4276-****-****-5679")
+        .replace("Иванов", "Ив****");
+    let expected_small_sha: [u8; 32] = Sha256::digest(expected_small.as_bytes()).into();
+    match custom_res {
+        MaskOutcome::Masked {
+            replaced_count,
+            used_streaming_pass,
+            new_fingerprint,
+            ..
+        } => {
+            assert_eq!(replaced_count, 2);
+            assert!(!used_streaming_pass);
+            assert_eq!(new_fingerprint.size_bytes, expected_small.len() as u64);
+            assert_eq!(new_fingerprint.content_sha256, Some(expected_small_sha));
+        }
+        other => panic!("expected Masked(2), got {other:?}"),
+    }
+    assert_eq!(
+        fs::read_to_string(&small_path).expect("read masked custom"),
+        expected_small
+    );
+    #[cfg(unix)]
+    {
+        let mode = fs::metadata(&small_path)
+            .expect("stat custom")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+}
+
+#[test]
+fn streaming_mask_batch_default_4mib_threshold_unsorted() {
+    let dir = tempdir().expect("tempdir");
+    let key = LedgerMasterKey::from_bytes([0xA4u8; 32]);
+    let catalog = build_catalog();
+    let card_det = card_detector();
+    let name_det = name_detector();
+    let card_hmac = key.compute_value_hmac(
+        &card_det.key,
+        card_det.normalizer_version,
+        b"4276380012345679",
+    );
+    let name_hmac = key.compute_value_hmac(
+        &name_det.key,
+        name_det.normalizer_version,
+        "Иванов".as_bytes(),
+    );
+
+    let big_path = dir.path().join("stream_batch_over_4mib.txt");
+    let mut big_payload = String::with_capacity(4 * 1024 * 1024 + 64 * 1024);
+    big_payload.push_str("head surname: Иванов\n");
+    let block = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n".repeat(64);
+    while (big_payload.len() as u64) <= STREAMING_MASK_THRESHOLD_BYTES + 1024 {
+        big_payload.push_str(&block);
+    }
+    big_payload.push_str("tail card: 4276 3800 1234 5679\n");
+    assert!(big_payload.len() as u64 > STREAMING_MASK_THRESHOLD_BYTES);
+    write_file_with_mode(&big_path, big_payload.as_bytes(), 0o600);
+
+    let big_name_start = big_payload.find("Иванов").expect("big name") as u64;
+    let big_name_end = big_name_start + "Иванов".len() as u64;
+    let big_card_start = big_payload.rfind("4276 3800 1234 5679").expect("big card") as u64;
+    let big_card_end = big_card_start + "4276 3800 1234 5679".len() as u64;
+
+    // Pass later offset first, earlier offset second
+    let big_items = [
+        MaskItem::new(
+            Locator::file_byte_range(
+                "file:///stream_batch_over_4mib.txt",
+                big_card_start,
+                big_card_end,
+            ),
+            &card_det.key,
+            *key.key_id(),
+            card_hmac,
+        ),
+        MaskItem::new(
+            Locator::file_byte_range(
+                "file:///stream_batch_over_4mib.txt",
+                big_name_start,
+                big_name_end,
+            ),
+            &name_det.key,
+            *key.key_id(),
+            name_hmac,
+        ),
+    ];
+
+    let big_res = TransactionalMasker::mask_batch(
+        &big_path,
+        &big_items,
+        &catalog,
+        &key,
+        &MaskOptions::default(),
+    );
+    let expected_big = big_payload
+        .replace("Иванов", "Ив****")
+        .replace("4276 3800 1234 5679", "4276 **** **** 5679");
+    let expected_big_sha: [u8; 32] = Sha256::digest(expected_big.as_bytes()).into();
+    match big_res {
+        MaskOutcome::Masked {
+            replaced_count,
+            used_streaming_pass,
+            new_fingerprint,
+            ..
+        } => {
+            assert_eq!(replaced_count, 2);
+            assert!(!used_streaming_pass);
+            assert_eq!(new_fingerprint.size_bytes, expected_big.len() as u64);
+            assert_eq!(new_fingerprint.content_sha256, Some(expected_big_sha));
+        }
+        other => panic!("expected Masked(2) for >4MiB, got {other:?}"),
+    }
+    assert_eq!(
+        fs::read_to_string(&big_path).expect("read masked >4MiB"),
+        expected_big
+    );
+    #[cfg(unix)]
+    {
+        let mode = fs::metadata(&big_path)
+            .expect("stat >4MiB")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+}
+
+#[test]
+fn streaming_mask_batch_toctou_before_commit_aborts() {
+    let dir = tempdir().expect("tempdir");
+    let file_path = dir.path().join("stream_toctou.txt");
+    let mut payload = String::from("card: 4276 3800 1234 5679\n");
+    while payload.len() < 1500 {
+        payload.push_str("padding-text-without-cards-0123456789\n");
+    }
+    write_file_with_mode(&file_path, payload.as_bytes(), 0o600);
+
+    let key = LedgerMasterKey::from_bytes([0xA2u8; 32]);
+    let catalog = build_catalog();
+    let det = card_detector();
+    let hmac = key.compute_value_hmac(&det.key, det.normalizer_version, b"4276380012345679");
+
+    let start = "card: ".len() as u64;
+    let end = start + "4276 3800 1234 5679".len() as u64;
+    let item = MaskItem::new(
+        Locator::file_byte_range("file:///stream_toctou.txt", start, end),
+        &det.key,
+        *key.key_id(),
+        hmac,
+    );
+
+    let concurrent = b"concurrently modified file before commit";
+    let hook = |target: &Path| {
+        fs::write(target, concurrent).expect("simulate concurrent modification");
+    };
+    let res = TransactionalMasker::mask_batch(
+        &file_path,
+        &[item],
+        &catalog,
+        &key,
+        &MaskOptions {
+            before_commit: Some(&hook),
+            streaming_mask_threshold_bytes: Some(1024),
+            ..MaskOptions::default()
+        },
+    );
+    assert_eq!(res, MaskOutcome::AbortedSourceModified);
+    assert_eq!(fs::read(&file_path).expect("read after abort"), concurrent);
+}
+
+#[test]
+fn streaming_mask_batch_aborts_on_boundary_value_and_oob() {
+    let dir = tempdir().expect("tempdir");
+    let file_path = dir.path().join("stream_aborts_src.txt");
+    let mut payload = String::from(
+        "ok: 4276 3800 1234 5679; broken:94276 3800 1234 5679; changed: 4276 3800 1234 5687\n",
+    );
+    while payload.len() < 1500 {
+        payload.push_str("padding-text-without-secrets-0123456789\n");
+    }
+    write_file_with_mode(&file_path, payload.as_bytes(), 0o600);
+
+    let key = LedgerMasterKey::from_bytes([0xA3u8; 32]);
+    let catalog = build_catalog();
+    let card_det = card_detector();
+    let card_hmac = key.compute_value_hmac(
+        &card_det.key,
+        card_det.normalizer_version,
+        b"4276380012345679",
+    );
+
+    let ok_start = "ok: ".len() as u64;
+    let ok_end = ok_start + "4276 3800 1234 5679".len() as u64;
+    let ok_item = MaskItem::new(
+        Locator::file_byte_range("file:///stream_aborts_src.txt", ok_start, ok_end),
+        &card_det.key,
+        *key.key_id(),
+        card_hmac,
+    );
+
+    let broken_start = payload.find("broken:9").expect("broken") as u64 + "broken:9".len() as u64;
+    let broken_end = broken_start + "4276 3800 1234 5679".len() as u64;
+    let broken_item = MaskItem::new(
+        Locator::file_byte_range("file:///stream_aborts_src.txt", broken_start, broken_end),
+        &card_det.key,
+        *key.key_id(),
+        card_hmac,
+    );
+
+    let changed_start = payload.find("4276 3800 1234 5687").expect("changed") as u64;
+    let changed_end = changed_start + "4276 3800 1234 5687".len() as u64;
+    let changed_item = MaskItem::new(
+        Locator::file_byte_range("file:///stream_aborts_src.txt", changed_start, changed_end),
+        &card_det.key,
+        *key.key_id(),
+        card_hmac,
+    );
+
+    let opts = MaskOptions {
+        streaming_mask_threshold_bytes: Some(1024),
+        ..MaskOptions::default()
+    };
+
+    assert_eq!(
+        TransactionalMasker::mask_batch(
+            &file_path,
+            &[ok_item.clone(), broken_item],
+            &catalog,
+            &key,
+            &opts,
+        ),
+        MaskOutcome::AbortedSourceModified
+    );
+    assert_eq!(
+        TransactionalMasker::mask_batch(
+            &file_path,
+            &[ok_item, changed_item],
+            &catalog,
+            &key,
+            &opts,
+        ),
+        MaskOutcome::AbortedSourceModified
+    );
+
+    for (start, end) in [
+        (payload.len() as u64 - 5, payload.len() as u64 + 20),
+        (200, 190),
+        (100, 1400),
+    ] {
+        let item = MaskItem::new(
+            Locator::file_byte_range("file:///stream_aborts_src.txt", start, end),
+            &card_det.key,
+            *key.key_id(),
+            card_hmac,
+        );
+        assert_eq!(
+            TransactionalMasker::mask_batch(&file_path, &[item], &catalog, &key, &opts),
+            MaskOutcome::AbortedSourceModified
+        );
+    }
+
+    assert_eq!(
+        fs::read(&file_path).expect("unchanged after source aborts"),
+        payload.as_bytes()
+    );
+}
+
+#[test]
+fn streaming_mask_batch_aborts_on_unknown_plugin_all_or_nothing() {
+    let dir = tempdir().expect("tempdir");
+    let file_path = dir.path().join("stream_aborts_plugin.txt");
+    let mut payload =
+        String::from("ok: 4276 3800 1234 5679; changed: 4276 3800 1234 5687; tok: TOK-XYZ987\n");
+    while payload.len() < 1500 {
+        payload.push_str("padding-text-without-secrets-0123456789\n");
+    }
+    write_file_with_mode(&file_path, payload.as_bytes(), 0o600);
+
+    let key = LedgerMasterKey::from_bytes([0xA5u8; 32]);
+    let catalog = build_catalog();
+    let card_det = card_detector();
+    let tok_det = plugin_detector();
+    let card_hmac = key.compute_value_hmac(
+        &card_det.key,
+        card_det.normalizer_version,
+        b"4276380012345679",
+    );
+    let tok_hmac = key.compute_value_hmac(&tok_det.key, tok_det.normalizer_version, b"TOK-XYZ987");
+
+    let ok_start = "ok: ".len() as u64;
+    let ok_end = ok_start + "4276 3800 1234 5679".len() as u64;
+    let ok_item = MaskItem::new(
+        Locator::file_byte_range("file:///stream_aborts_plugin.txt", ok_start, ok_end),
+        &card_det.key,
+        *key.key_id(),
+        card_hmac,
+    );
+
+    let changed_start = payload.find("4276 3800 1234 5687").expect("changed") as u64;
+    let changed_end = changed_start + "4276 3800 1234 5687".len() as u64;
+    let changed_item = MaskItem::new(
+        Locator::file_byte_range(
+            "file:///stream_aborts_plugin.txt",
+            changed_start,
+            changed_end,
+        ),
+        &card_det.key,
+        *key.key_id(),
+        card_hmac,
+    );
+
+    let tok_start = payload.find("TOK-XYZ987").expect("tok") as u64;
+    let tok_end = tok_start + "TOK-XYZ987".len() as u64;
+    let tok_item = MaskItem::new(
+        Locator::file_byte_range("file:///stream_aborts_plugin.txt", tok_start, tok_end),
+        &tok_det.key,
+        *key.key_id(),
+        tok_hmac,
+    );
+
+    let opts_unknown = MaskOptions {
+        custom_validator: Some(&NoopCustomValidator),
+        streaming_mask_threshold_bytes: Some(1024),
+        ..MaskOptions::default()
+    };
+
+    // Valid + CustomValidator(Unknown) -> AbortedUnverifiedPlugin, file untouched
+    assert_eq!(
+        TransactionalMasker::mask_batch(
+            &file_path,
+            &[ok_item, tok_item.clone()],
+            &catalog,
+            &key,
+            &opts_unknown,
+        ),
+        MaskOutcome::AbortedUnverifiedPlugin
+    );
+    // CustomValidator(Unknown) + ValueChanged -> AbortedSourceModified
+    assert_eq!(
+        TransactionalMasker::mask_batch(
+            &file_path,
+            &[tok_item, changed_item],
+            &catalog,
+            &key,
+            &opts_unknown,
+        ),
+        MaskOutcome::AbortedSourceModified
+    );
+    assert_eq!(
+        fs::read(&file_path).expect("unchanged after plugin aborts"),
+        payload.as_bytes()
+    );
 }

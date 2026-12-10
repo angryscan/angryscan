@@ -1,7 +1,8 @@
 //! Live 4-step span+boundary verification and streaming truncated-locator matcher.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Read};
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
 
 use ads_pack::{Detector, Pack, ResolvedCatalog};
@@ -145,6 +146,93 @@ pub(crate) struct ByteWindowSlice<'a> {
     pub(crate) span: Range<usize>,
     pub(crate) at_file_start: bool,
     pub(crate) at_file_end: bool,
+}
+
+pub(crate) enum WindowVerifyError {
+    UnsupportedDetector,
+    Io(io::Error),
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_file_span_window(
+    file: &mut File,
+    file_len: u64,
+    raw_start: u64,
+    raw_end: u64,
+    detector: &Detector,
+    dictionaries: Option<&dyn DictionaryProvider>,
+    custom_validator: Option<&dyn CustomValidator>,
+    master_key: &LedgerMasterKey,
+    expected_value_hmac: Hmac256,
+) -> Result<(Zeroizing<String>, SpanVerifyStatus), WindowVerifyError> {
+    let Some(linear) = detector.pattern.as_linear() else {
+        return Err(WindowVerifyError::UnsupportedDetector);
+    };
+
+    if raw_start > raw_end || raw_end > file_len {
+        return Ok((Zeroizing::new(String::new()), SpanVerifyStatus::NotAMatch));
+    }
+
+    let span_len = raw_end - raw_start;
+    if span_len > linear.max_match_bytes() as u64 {
+        // Beyond max_match_bytes, anchored L0 match is impossible; avoid allocating large buffers
+        // for bogus or oversized locators.
+        return Ok((Zeroizing::new(String::new()), SpanVerifyStatus::NotAMatch));
+    }
+
+    let window_start = raw_start.saturating_sub(4);
+    let window_end = raw_end.saturating_add(4).min(file_len);
+    let Ok(window_len) = usize::try_from(window_end - window_start) else {
+        return Ok((Zeroizing::new(String::new()), SpanVerifyStatus::NotAMatch));
+    };
+
+    file.seek(SeekFrom::Start(window_start))
+        .map_err(WindowVerifyError::Io)?;
+    let mut window_bytes = Zeroizing::new(Vec::with_capacity(window_len));
+    file.by_ref()
+        .take(window_end - window_start)
+        .read_to_end(&mut window_bytes)
+        .map_err(WindowVerifyError::Io)?;
+
+    let Ok(span_start) = usize::try_from(raw_start - window_start) else {
+        return Ok((Zeroizing::new(String::new()), SpanVerifyStatus::NotAMatch));
+    };
+    let Ok(span_end) = usize::try_from(raw_end - window_start) else {
+        return Ok((Zeroizing::new(String::new()), SpanVerifyStatus::NotAMatch));
+    };
+
+    let window = ByteWindowSlice {
+        bytes: &window_bytes,
+        span: span_start..span_end,
+        at_file_start: window_start == 0,
+        at_file_end: window_end == file_len,
+    };
+
+    let status = verify_live_span_window(
+        &window,
+        detector,
+        dictionaries,
+        custom_validator,
+        master_key,
+        expected_value_hmac,
+    )
+    .map_err(|_| WindowVerifyError::UnsupportedDetector)?;
+
+    Ok((
+        extract_span_string(&window_bytes, span_start, span_end),
+        status,
+    ))
+}
+
+fn extract_span_string(bytes: &[u8], start: usize, end: usize) -> Zeroizing<String> {
+    if start <= end && end <= bytes.len() {
+        match std::str::from_utf8(&bytes[start..end]) {
+            Ok(s) => Zeroizing::new(String::from(s)),
+            Err(_) => Zeroizing::new(String::from_utf8_lossy(&bytes[start..end]).into_owned()),
+        }
+    } else {
+        Zeroizing::new(String::new())
+    }
 }
 
 /// Executes steps 2–4 of live span verification on `file_bytes[span]`
