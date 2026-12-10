@@ -10,14 +10,16 @@ use std::time::{Duration, Instant};
 
 use ads_mem::{MemoryGovernor, MemoryProfile, PoolKind};
 use ads_sink::{
-    ActiveObjectProgress, CountBytes, DiscoveryStats, FindingBatch, FindingRecord,
-    MemoryBackedResultSink, ObjectScanSummary, ObjectStatus, ResultSink, ScanProgressSnapshot,
-    SinkError, StructuralProgress, TelemetryTracker, aggregate_plugin_faults,
+    ActiveObjectHandle, ActiveObjectProgress, AtomicCountBytes, BaselineObjectEntry, CountBytes,
+    DiscoveryStats, ErrorKind, FindingBatch, FindingRecord, GiantFileCheckpoint,
+    IncrementalBaseline, MemoryBackedResultSink, ObjectScanSummary, ObjectStatus, ResultSink,
+    ResumeState, ScanLifecycleState, ScanProgressSnapshot, SinkError, SkipReason,
+    StructuralProgress, StructuralUnit, TelemetryTracker, aggregate_plugin_faults,
     compute_byte_progress_ratio,
 };
 use ads_types::{
-    DetectorId, FindingFlags, Hmac256, Locator, LocatorSegment, MaskedPreview, PluginFaultSummary,
-    Severity,
+    DetectorId, FindingFlags, Hmac256, Locator, LocatorSegment, MaskedPreview, NORMALIZER_VERSION_V1,
+    Normalizer, ObjectFlags, PluginFaultSummary, Severity, SourceFingerprint,
 };
 
 const KIB: u64 = 1024;
@@ -55,6 +57,12 @@ fn sample_finding(object_id: u64, byte_start: u64) -> FindingRecord {
             byte_start,
             byte_start + 19,
         ),
+        confidence_bp: 9_500,
+        detector_key: String::from("card.pan"),
+        normalizer: Normalizer::DigitsOnly,
+        normalizer_version: NORMALIZER_VERSION_V1,
+        raw_value: None,
+        sanitized_context: None,
     }
 }
 
@@ -77,6 +85,7 @@ fn sample_summary(object_id: u64, status: ObjectStatus, occurrences: u64) -> Obj
         distinct_value_count: u64::from(status == ObjectStatus::Affected),
         occurrence_count: occurrences,
         error_message: (status == ObjectStatus::Errored).then(|| String::from("read i/o error")),
+        ..ObjectScanSummary::default()
     }
 }
 
@@ -512,6 +521,12 @@ fn finding_batch_byte_size_non_zero_for_non_empty_and_zero_for_empty() {
                 column: String::from("email"),
             }],
         ),
+        confidence_bp: 8_000,
+        detector_key: String::from("pii.email"),
+        normalizer: Normalizer::AsciiLower,
+        normalizer_version: NORMALIZER_VERSION_V1,
+        raw_value: None,
+        sanitized_context: None,
     };
     let db_batch = FindingBatch::new(vec![db_cell_finding], Vec::new(), Vec::new());
     assert!(db_batch.byte_size() > 0);
@@ -626,4 +641,707 @@ fn multithreaded_workers_and_consumer_deliver_all_batches_without_deadlock() {
     assert_eq!(sink.indexed_findings().len(), 80);
     assert!((summary.byte_progress_ratio - 1.0).abs() < f64::EPSILON);
     assert_eq!(gov.pool_stats(PoolKind::FindingsStream).used_bytes, 0);
+}
+
+#[test]
+fn concurrent_active_object_handle_is_lossless_and_strictly_monotonic_across_finish() {
+    const THREADS: usize = 16;
+    const CHUNKS_PER_THREAD: usize = 1024;
+    let ten_gib = 10 * GIB;
+    let total_chunks = (THREADS * CHUNKS_PER_THREAD) as u64;
+    let chunk_bytes = ten_gib / total_chunks;
+    assert_eq!(chunk_bytes * total_chunks, ten_gib);
+
+    for round in 0..8 {
+        let tracker = Arc::new(TelemetryTracker::new());
+
+        for id in 0..98 {
+            tracker.record_discovered(KIB);
+            tracker.record_selected(KIB);
+            tracker.start_active_object(id, format!("file:///clean/{id}"), KIB);
+            tracker.finish_object(id, ObjectStatus::Clean, KIB);
+        }
+        tracker.record_discovered(KIB);
+        tracker.record_selected(KIB);
+        tracker.start_active_object(98, "file:///err/98", KIB);
+        tracker.finish_object(98, ObjectStatus::Errored, KIB);
+
+        tracker.record_discovered(ten_gib);
+        tracker.record_selected(ten_gib);
+        let handle: ActiveObjectHandle =
+            tracker.start_active_object_handle(99, "file:///huge/99.bin", ten_gib, 1_234);
+        assert_eq!(handle.object_id(), 99);
+        tracker.mark_discovery_finished();
+
+        let stop_reader = Arc::new(AtomicBool::new(false));
+        let stop_reader_c = Arc::clone(&stop_reader);
+        let tracker_reader = Arc::clone(&tracker);
+        let reader = thread::spawn(move || {
+            let mut prev_ratio = 0.0_f64;
+            let mut observations = 0usize;
+            while !stop_reader_c.load(Ordering::Acquire) {
+                let snap = tracker_reader.snapshot();
+                assert!(
+                    snap.byte_progress_ratio >= prev_ratio,
+                    "round {round}: byte_progress_ratio dropped from {prev_ratio} to {}",
+                    snap.byte_progress_ratio
+                );
+                assert!(snap.byte_progress_ratio <= 1.0);
+                if let Some(active) = snap.active_objects.first()
+                    && let Some(sp) = &active.structural_progress
+                {
+                    assert_eq!(sp.unit_label, "pages");
+                    assert_eq!(sp.total, Some(total_chunks));
+                }
+                prev_ratio = snap.byte_progress_ratio;
+                observations += 1;
+            }
+            (prev_ratio, observations)
+        });
+
+        let start_barrier = Arc::new(Barrier::new(THREADS));
+        let mut workers = Vec::with_capacity(THREADS);
+        for tid in 0..THREADS {
+            let h = handle.clone();
+            let bar = Arc::clone(&start_barrier);
+            workers.push(thread::spawn(move || {
+                bar.wait();
+                for step in 0..CHUNKS_PER_THREAD {
+                    h.add_scanned_bytes(chunk_bytes);
+                    h.add_preliminary_hits(1);
+                    let page = ((tid * CHUNKS_PER_THREAD + step) + 1) as u64;
+                    h.set_structural(StructuralUnit::Pages, page, Some(total_chunks));
+                }
+            }));
+        }
+
+        for w in workers {
+            w.join().expect("join stripe worker");
+        }
+
+        assert_eq!(handle.scanned_bytes(), ten_gib);
+        assert_eq!(handle.preliminary_hits(), total_chunks);
+
+        tracker.finish_object(99, ObjectStatus::Affected, ten_gib);
+
+        // Give the reader thread a moment to observe the terminal 1.0 state too.
+        thread::sleep(Duration::from_millis(5));
+        stop_reader.store(true, Ordering::Release);
+        let (last_ratio, observations) = reader.join().expect("join reader");
+        assert!(observations > 0);
+        assert!(last_ratio <= 1.0);
+
+        let final_snap = tracker.snapshot();
+        assert_eq!(final_snap.active_objects, Vec::new());
+        assert!((final_snap.byte_progress_ratio - 1.0).abs() < f64::EPSILON);
+    }
+}
+
+#[test]
+fn active_object_handle_set_scanned_bytes_and_legacy_update_compat() {
+    let tracker = TelemetryTracker::new();
+    tracker.record_selected(2000);
+
+    let handle = tracker.start_active_object_handle(1, "file:///one", 1000, 50);
+    handle.set_scanned_bytes(250);
+    assert_eq!(handle.scanned_bytes(), 250);
+    handle.set_structural(StructuralUnit::Sheets, 2, None);
+
+    // Legacy object started with start_active_object and updated with update_active_object
+    tracker.start_active_object(2, "file:///two", 1000);
+    tracker.update_active_object(
+        2,
+        400,
+        Some(StructuralProgress::new("records", 10, Some(25))),
+        7,
+    );
+
+    let active = tracker.active_objects();
+    assert_eq!(active.len(), 2);
+    assert_eq!(active[0].object_id, 1);
+    assert_eq!(active[0].scanned_bytes, 250);
+    assert_eq!(
+        active[0].structural_progress,
+        Some(StructuralProgress::new("sheets", 2, None))
+    );
+
+    assert_eq!(active[1].object_id, 2);
+    assert_eq!(active[1].scanned_bytes, 400);
+    assert_eq!(active[1].preliminary_hits, 7);
+    assert_eq!(
+        active[1].structural_progress,
+        Some(StructuralProgress::new("records", 10, Some(25)))
+    );
+
+    // Clearing structural progress on legacy object works
+    tracker.update_active_object(2, 600, None, 8);
+    let active2 = tracker.active_objects();
+    assert_eq!(active2[1].structural_progress, None);
+    assert_eq!(active2[1].scanned_bytes, 600);
+}
+
+#[test]
+fn finding_record_debug_redacts_raw_value_and_sanitized_context() {
+    let mut finding = sample_finding(7, 128);
+    finding.raw_value = Some(String::from("4242-SECRET-4242"));
+    finding.sanitized_context = Some(String::from("secret context"));
+
+    let compact = format!("{finding:?}");
+    let pretty = format!("{finding:#?}");
+
+    for formatted in [&compact, &pretty] {
+        assert!(!formatted.contains("4242-SECRET-4242"));
+        assert!(!formatted.contains("secret context"));
+        assert!(formatted.contains("[REDACTED]"));
+    }
+
+    let empty = sample_finding(8, 0);
+    let empty_debug = format!("{empty:?}");
+    assert!(empty_debug.contains("raw_value: None"));
+    assert!(empty_debug.contains("sanitized_context: None"));
+
+    // Byte estimation includes new string fields
+    let base_bytes = FindingBatch::new(vec![empty], Vec::new(), Vec::new()).byte_size();
+    let rich_bytes = FindingBatch::new(vec![finding], Vec::new(), Vec::new()).byte_size();
+    assert!(rich_bytes > base_bytes);
+}
+
+fn assert_serde_contract<T: serde::Serialize + for<'de> serde::Deserialize<'de>>() {}
+
+#[test]
+fn structural_unit_serde_bounds_and_sink_io_error_work() {
+    assert_eq!(StructuralUnit::from_u8(0), StructuralUnit::None);
+    assert_eq!(StructuralUnit::from_u8(1), StructuralUnit::Pages);
+    assert_eq!(StructuralUnit::from_u8(2), StructuralUnit::Rows);
+    assert_eq!(StructuralUnit::from_u8(3), StructuralUnit::Entries);
+    assert_eq!(StructuralUnit::from_u8(4), StructuralUnit::Sheets);
+    assert_eq!(StructuralUnit::from_u8(255), StructuralUnit::None);
+
+    assert_eq!(StructuralUnit::None.as_label(), None);
+    assert_eq!(StructuralUnit::Pages.as_label(), Some("pages"));
+    assert_eq!(StructuralUnit::Rows.as_label(), Some("rows"));
+    assert_eq!(StructuralUnit::Entries.as_label(), Some("entries"));
+    assert_eq!(StructuralUnit::Sheets.as_label(), Some("sheets"));
+
+    assert_serde_contract::<ErrorKind>();
+    assert_serde_contract::<SkipReason>();
+    assert_serde_contract::<StructuralUnit>();
+    assert_serde_contract::<GiantFileCheckpoint>();
+    assert_serde_contract::<ScanLifecycleState>();
+    assert_serde_contract::<ResumeState>();
+    assert_serde_contract::<BaselineObjectEntry>();
+    assert_serde_contract::<IncrementalBaseline>();
+    assert_serde_contract::<ObjectScanSummary>();
+    assert_serde_contract::<FindingRecord>();
+
+    let err = SinkError::Io(String::from("disk full"));
+    assert!(err.to_string().contains("disk full"));
+}
+
+#[test]
+fn canonical_dtos_and_default_result_sink_methods_work() {
+
+    let fp = SourceFingerprint {
+        size_bytes: 4096,
+        mtime_ns: Some(1_700_000_000_000_000_000),
+        etag_or_inode: Some(String::from("1:42")),
+        content_sha256: None,
+    };
+
+    let checkpoint = GiantFileCheckpoint {
+        object_id: 42,
+        source_uri: String::from("file:///big.log"),
+        source_fingerprint: Some(fp.clone()),
+        watermark_byte: 512 * MIB,
+        total_bytes: 2 * GIB,
+        findings_count: 17,
+        epoch: 1,
+    };
+
+    let mut resume = ResumeState {
+        epoch: 1,
+        plan_fingerprint: [0xAB; 32],
+        next_object_id: 100,
+        ..ResumeState::default()
+    };
+    resume
+        .completed_uris
+        .insert(String::from("file:///done.txt"), ObjectStatus::Clean);
+    resume
+        .completed_uris
+        .insert(String::from("file:///err.txt"), ObjectStatus::Errored);
+    resume
+        .giant_checkpoints
+        .insert(checkpoint.source_uri.clone(), checkpoint.clone());
+
+    let mut baseline = IncrementalBaseline {
+        plan_fingerprint: [0xAB; 32],
+        baseline_started_at_ns: 1_700_000_000_000_000_000,
+        ..IncrementalBaseline::default()
+    };
+    baseline.entries.insert(
+        String::from("file:///fast.txt"),
+        BaselineObjectEntry {
+            source_fingerprint: fp.clone(),
+            object_flags: ObjectFlags::FAST_SCANNED,
+            status: ObjectStatus::Clean,
+        },
+    );
+
+    let summary = ObjectScanSummary {
+        object_id: 55,
+        uri: String::from("file:///doc.pdf"),
+        status: ObjectStatus::Skipped,
+        format: Some(String::from("pdf")),
+        source_id: Some(String::from("fs:root")),
+        max_severity: Some(Severity::High),
+        object_flags: ObjectFlags::FAST_SCANNED,
+        source_fingerprint: Some(fp),
+        encoding: Some(String::from("utf-8")),
+        estimated: true,
+        skip_reason: Some(SkipReason::EscalationUnavailable {
+            format: String::from("pdf"),
+            reason: String::from("scanned image PDF"),
+            suggested_plugin: Some(String::from("pdfium")),
+        }),
+        error_kind: Some(ErrorKind::StallTimeout),
+        ..ObjectScanSummary::default()
+    };
+    assert_eq!(summary.object_id, 55);
+    assert_eq!(summary.error_kind, Some(ErrorKind::StallTimeout));
+
+    let gov = make_governor(64 * KIB);
+    let sink = MemoryBackedResultSink::new(gov);
+    assert_eq!(sink.record_giant_file_checkpoint(&checkpoint), Ok(()));
+    assert_eq!(sink.discard_staged_object(42), Ok(()));
+    assert_eq!(
+        sink.record_state_transition(ScanLifecycleState::Paused { epoch: 1 }),
+        Ok(())
+    );
+    assert_eq!(
+        sink.record_state_transition(ScanLifecycleState::Resumed { epoch: 2 }),
+        Ok(())
+    );
+    assert_eq!(
+        sink.record_state_transition(ScanLifecycleState::Completed),
+        Ok(())
+    );
+    assert_eq!(
+        sink.record_state_transition(ScanLifecycleState::Cancelled),
+        Ok(())
+    );
+    assert_eq!(
+        sink.record_state_transition(ScanLifecycleState::Failed),
+        Ok(())
+    );
+}
+
+#[test]
+fn telemetry_handle_reset_and_serde_defaults_work() {
+    use serde::Deserialize;
+    use serde::de::value::{Error as DeError, MapDeserializer};
+
+    assert_eq!(std::mem::align_of::<AtomicCountBytes>(), 64);
+
+    let tracker = TelemetryTracker::new();
+    let h = tracker.start_active_object_handle(1, "file:///x", 100, 10);
+    h.add_scanned_bytes(50);
+    h.add_preliminary_hits(2);
+    h.set_structural(StructuralUnit::Entries, 3, Some(5));
+    h.reset_progress();
+    assert_eq!(h.scanned_bytes(), 0);
+    assert_eq!(h.preliminary_hits(), 0);
+    assert_eq!(tracker.active_objects()[0].structural_progress, None);
+
+    let empty_resume = ResumeState::deserialize(
+        MapDeserializer::<std::iter::Empty<(&str, &str)>, DeError>::new(std::iter::empty()),
+    )
+    .expect("deserialize default ResumeState");
+    assert_eq!(empty_resume, ResumeState::default());
+
+    let empty_baseline = IncrementalBaseline::deserialize(MapDeserializer::<
+        std::iter::Empty<(&str, &str)>,
+        DeError,
+    >::new(std::iter::empty()))
+    .expect("deserialize default IncrementalBaseline");
+    assert_eq!(empty_baseline, IncrementalBaseline::default());
+
+    let from_io = SinkError::from(std::io::Error::new(
+        std::io::ErrorKind::BrokenPipe,
+        "pipe broken",
+    ));
+    assert!(matches!(from_io, SinkError::Io(ref msg) if msg.contains("pipe broken")));
+}
+
+#[test]
+fn set_active_object_replaces_uri_and_total_bytes() {
+    let tracker = TelemetryTracker::new();
+    tracker.record_selected(2000);
+    tracker.start_active_object(10, "file:///unknown", 0);
+    assert!((tracker.snapshot().byte_progress_ratio - 0.0).abs() < f64::EPSILON);
+
+    tracker.set_active_object(ActiveObjectProgress {
+        object_id: 10,
+        uri: String::from("file:///known"),
+        scanned_bytes: 1000,
+        total_bytes: 2000,
+        structural_progress: Some(StructuralProgress::new("lines", 5, Some(10))),
+        preliminary_hits: 2,
+    });
+
+    let active = tracker.active_objects();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].uri, "file:///known");
+    assert_eq!(active[0].total_bytes, 2000);
+    assert_eq!(active[0].scanned_bytes, 1000);
+    assert_eq!(active[0].preliminary_hits, 2);
+    assert!((tracker.snapshot().byte_progress_ratio - 0.5).abs() < f64::EPSILON);
+}
+
+#[test]
+fn update_stats_preserves_concurrent_record_selected() {
+    let tracker = Arc::new(TelemetryTracker::new());
+    let writer_tracker = Arc::clone(&tracker);
+    let barrier = Arc::new(Barrier::new(2));
+    let writer_barrier = Arc::clone(&barrier);
+
+    let writer = thread::spawn(move || {
+        writer_barrier.wait();
+        for _ in 0..5_000 {
+            writer_tracker.record_selected(100);
+        }
+    });
+
+    barrier.wait();
+    for _ in 0..500 {
+        tracker.update_stats(|s| {
+            s.selected_for_scan.add(10);
+        });
+    }
+
+    writer.join().expect("join writer");
+    let stats = tracker.stats();
+    assert_eq!(stats.selected_for_scan.count, 5_500);
+    assert_eq!(stats.selected_for_scan.bytes, 5_000 * 100 + 500 * 10);
+}
+
+#[test]
+fn snapshot_never_dips_across_record_selected_and_mark_discovery_finished() {
+    for round in 0..400 {
+        let tracker = Arc::new(TelemetryTracker::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let reader_tracker = Arc::clone(&tracker);
+        let reader_stop = Arc::clone(&stop);
+        let barrier = Arc::new(Barrier::new(2));
+        let reader_barrier = Arc::clone(&barrier);
+
+        let reader = thread::spawn(move || {
+            let mut prev_ratio = 0.0_f64;
+            reader_barrier.wait();
+            while !reader_stop.load(Ordering::Acquire) {
+                let snap = reader_tracker.snapshot();
+                assert!(
+                    snap.byte_progress_ratio >= prev_ratio,
+                    "round {round}: byte_progress_ratio dipped from {prev_ratio} to {}",
+                    snap.byte_progress_ratio
+                );
+                prev_ratio = snap.byte_progress_ratio;
+            }
+        });
+
+        barrier.wait();
+        tracker.record_selected(1024);
+        tracker.mark_discovery_finished();
+        tracker.start_active_object(1, "file:///obj", 1024);
+        tracker.finish_object(1, ObjectStatus::Clean, 1024);
+        stop.store(true, Ordering::Release);
+        reader.join().expect("join reader");
+    }
+}
+
+#[derive(Clone)]
+enum TestDeVal {
+    U64(u64),
+    U32(u32),
+    U16(u16),
+    U8(u8),
+    Str(String),
+    None,
+    Seq(Vec<TestDeVal>),
+    Map(Vec<(&'static str, TestDeVal)>),
+    UnitEnum(&'static str),
+}
+
+impl serde::de::IntoDeserializer<'_, serde::de::value::Error> for TestDeVal {
+    type Deserializer = Self;
+
+    fn into_deserializer(self) -> Self::Deserializer {
+        self
+    }
+}
+
+struct TestSeq(std::vec::IntoIter<TestDeVal>);
+
+impl<'de> serde::de::SeqAccess<'de> for TestSeq {
+    type Error = serde::de::value::Error;
+
+    fn next_element_seed<T: serde::de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: T,
+    ) -> Result<Option<T::Value>, Self::Error> {
+        self.0
+            .next()
+            .map(|val| seed.deserialize(val))
+            .transpose()
+    }
+}
+
+struct TestMap(std::vec::IntoIter<(&'static str, TestDeVal)>, Option<TestDeVal>);
+
+impl<'de> serde::de::MapAccess<'de> for TestMap {
+    type Error = serde::de::value::Error;
+
+    fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, Self::Error> {
+        if let Some((k, v)) = self.0.next() {
+            self.1 = Some(v);
+            seed.deserialize(serde::de::value::BorrowedStrDeserializer::new(k))
+                .map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> Result<V::Value, Self::Error> {
+        let v = self.1.take().expect("map value");
+        seed.deserialize(v)
+    }
+}
+
+struct TestEnum(&'static str);
+
+impl<'de> serde::de::EnumAccess<'de> for TestEnum {
+    type Error = serde::de::value::Error;
+    type Variant = Self;
+
+    fn variant_seed<V: serde::de::DeserializeSeed<'de>>(
+        self,
+        seed: V,
+    ) -> Result<(V::Value, Self::Variant), Self::Error> {
+        let val = seed.deserialize(serde::de::value::BorrowedStrDeserializer::new(self.0))?;
+        Ok((val, self))
+    }
+}
+
+impl<'de> serde::de::VariantAccess<'de> for TestEnum {
+    type Error = serde::de::value::Error;
+
+    fn unit_variant(self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn newtype_variant_seed<T: serde::de::DeserializeSeed<'de>>(
+        self,
+        _seed: T,
+    ) -> Result<T::Value, Self::Error> {
+        Err(serde::de::Error::custom("unexpected newtype variant"))
+    }
+
+    fn tuple_variant<V: serde::de::Visitor<'de>>(
+        self,
+        _len: usize,
+        _visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        Err(serde::de::Error::custom("unexpected tuple variant"))
+    }
+
+    fn struct_variant<V: serde::de::Visitor<'de>>(
+        self,
+        _fields: &'static [&'static str],
+        _visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        Err(serde::de::Error::custom("unexpected struct variant"))
+    }
+}
+
+struct MapEnum(&'static str, TestDeVal);
+
+impl<'de> serde::de::EnumAccess<'de> for MapEnum {
+    type Error = serde::de::value::Error;
+    type Variant = TestDeVal;
+
+    fn variant_seed<V: serde::de::DeserializeSeed<'de>>(
+        self,
+        seed: V,
+    ) -> Result<(V::Value, Self::Variant), Self::Error> {
+        let k = seed.deserialize(serde::de::value::BorrowedStrDeserializer::new(self.0))?;
+        Ok((k, self.1))
+    }
+}
+
+impl<'de> serde::de::VariantAccess<'de> for TestDeVal {
+    type Error = serde::de::value::Error;
+
+    fn unit_variant(self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn newtype_variant_seed<T: serde::de::DeserializeSeed<'de>>(
+        self,
+        seed: T,
+    ) -> Result<T::Value, Self::Error> {
+        seed.deserialize(self)
+    }
+
+    fn tuple_variant<V: serde::de::Visitor<'de>>(
+        self,
+        _len: usize,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        serde::Deserializer::deserialize_any(self, visitor)
+    }
+
+    fn struct_variant<V: serde::de::Visitor<'de>>(
+        self,
+        _fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        serde::Deserializer::deserialize_any(self, visitor)
+    }
+}
+
+impl<'de> serde::Deserializer<'de> for TestDeVal {
+    type Error = serde::de::value::Error;
+
+    fn deserialize_any<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        match self {
+            Self::U64(v) => visitor.visit_u64(v),
+            Self::U32(v) => visitor.visit_u32(v),
+            Self::U16(v) => visitor.visit_u16(v),
+            Self::U8(v) => visitor.visit_u8(v),
+            Self::Str(s) => visitor.visit_string(s),
+            Self::None => visitor.visit_none(),
+            Self::Seq(s) => visitor.visit_seq(TestSeq(s.into_iter())),
+            Self::Map(m) => visitor.visit_map(TestMap(m.into_iter(), None)),
+            Self::UnitEnum(name) => visitor.visit_enum(TestEnum(name)),
+        }
+    }
+
+    fn deserialize_option<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        match self {
+            Self::None => visitor.visit_none(),
+            other => visitor.visit_some(other),
+        }
+    }
+
+    fn deserialize_enum<V: serde::de::Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        match self {
+            Self::UnitEnum(name) => visitor.visit_enum(TestEnum(name)),
+            Self::Map(mut m) if m.len() == 1 => {
+                let (variant, payload) = m.remove(0);
+                visitor.visit_enum(MapEnum(variant, payload))
+            }
+            other => Err(serde::de::Error::custom(format!(
+                "expected enum, got {:?}",
+                std::mem::discriminant(&other)
+            ))),
+        }
+    }
+
+    fn deserialize_newtype_struct<V: serde::de::Visitor<'de>>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        visitor.visit_newtype_struct(self)
+    }
+
+    fn deserialize_tuple<V: serde::de::Visitor<'de>>(
+        self,
+        _len: usize,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.deserialize_any(visitor)
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf unit unit_struct seq tuple_struct map struct identifier ignored_any
+    }
+}
+
+#[test]
+fn legacy_object_summary_and_finding_record_deserialize_with_serde_defaults() {
+    use serde::Deserialize;
+
+    let legacy_summary = TestDeVal::Map(vec![
+        ("object_id", TestDeVal::U64(7)),
+        ("uri", TestDeVal::Str(String::from("file:///legacy.txt"))),
+        ("status", TestDeVal::UnitEnum("Affected")),
+        ("total_bytes", TestDeVal::U64(512)),
+        ("scanned_bytes", TestDeVal::U64(512)),
+        ("detector_ids", TestDeVal::Seq(vec![TestDeVal::U16(3)])),
+        ("distinct_value_count", TestDeVal::U64(1)),
+        ("occurrence_count", TestDeVal::U64(2)),
+        ("error_message", TestDeVal::None),
+    ]);
+    let summary = ObjectScanSummary::deserialize(legacy_summary)
+        .expect("deserialize legacy ObjectScanSummary");
+    assert_eq!(summary.object_id, 7);
+    assert_eq!(summary.status, ObjectStatus::Affected);
+    assert_eq!(summary.format, None);
+    assert_eq!(summary.source_id, None);
+    assert_eq!(summary.max_severity, None);
+    assert_eq!(summary.object_flags, ObjectFlags::EMPTY);
+    assert_eq!(summary.source_fingerprint, None);
+    assert_eq!(summary.encoding, None);
+    assert!(!summary.estimated);
+    assert_eq!(summary.skip_reason, None);
+    assert_eq!(summary.error_kind, None);
+
+    let legacy_finding = TestDeVal::Map(vec![
+        ("object_id", TestDeVal::U64(7)),
+        ("detector_id", TestDeVal::U16(3)),
+        ("severity", TestDeVal::UnitEnum("high")),
+        ("flags", TestDeVal::U32(0)),
+        ("value_hmac", TestDeVal::Seq(vec![TestDeVal::U8(0x11); 32])),
+        ("masked_preview", TestDeVal::Str(String::from("4242 ****"))),
+        (
+            "locator",
+            TestDeVal::Map(vec![
+                ("source_uri", TestDeVal::Str(String::from("file:///legacy.txt"))),
+                (
+                    "segments",
+                    TestDeVal::Seq(vec![TestDeVal::Map(vec![(
+                        "FileByteRange",
+                        TestDeVal::Map(vec![
+                            ("start", TestDeVal::U64(10)),
+                            ("end", TestDeVal::U64(26)),
+                        ]),
+                    )])]),
+                ),
+            ]),
+        ),
+    ]);
+    let finding = FindingRecord::deserialize(legacy_finding)
+        .expect("deserialize legacy FindingRecord");
+    assert_eq!(finding.object_id, 7);
+    assert_eq!(finding.detector_id, DetectorId(3));
+    assert_eq!(finding.severity, Severity::High);
+    assert_eq!(finding.confidence_bp, 0);
+    assert_eq!(finding.detector_key, "");
+    assert_eq!(finding.normalizer, Normalizer::Raw);
+    assert_eq!(finding.normalizer_version, 0);
+    assert_eq!(finding.raw_value, None);
+    assert_eq!(finding.sanitized_context, None);
 }

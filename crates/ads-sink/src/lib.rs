@@ -6,11 +6,13 @@ pub mod sink;
 pub mod telemetry;
 
 pub use sink::{
-    FindingBatch, FindingRecord, MemoryBackedResultSink, MemoryBackedWorkerWriter, ResultSink,
+    BaselineObjectEntry, FindingBatch, FindingRecord, GiantFileCheckpoint, IncrementalBaseline,
+    MemoryBackedResultSink, MemoryBackedWorkerWriter, ResultSink, ResumeState, ScanLifecycleState,
     SinkError, WorkerResultWriter,
 };
 pub use telemetry::{
-    ActiveObjectProgress, CountBytes, DiscoveryStats, ObjectScanSummary, ObjectStatus,
-    ScanProgressSnapshot, ScanSummary, StructuralProgress, TelemetryTracker,
-    aggregate_plugin_faults, compute_byte_progress_ratio,
+    ActiveObjectAtomics, ActiveObjectHandle, ActiveObjectProgress, AtomicCountBytes, CountBytes,
+    DiscoveryStats, ErrorKind, ObjectScanSummary, ObjectStatus, ScanProgressSnapshot, ScanSummary,
+    SkipReason, StructuralProgress, StructuralUnit, TelemetryTracker, aggregate_plugin_faults,
+    compute_byte_progress_ratio,
 };
