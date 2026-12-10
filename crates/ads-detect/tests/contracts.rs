@@ -5,8 +5,8 @@ use ads_detect::resolver::{Candidate, resolve_conflicts, spans_overlap};
 use ads_detect::scorer::{confidence_to_bp, score_candidate, sigmoid};
 use ads_detect::{
     ADS_SCRATCH_MIN_BYTES, DEFAULT_SCRATCH_MAX_BYTES, DetectError, DetectionPlan, DetectionScratch,
-    Engine, Program, RecordField, ReferenceEngine, Scratch, ScratchBudget, scan_record, scan_text,
-    scan_text_striped,
+    Engine, Program, RecordField, ReferenceEngine, RustEngine, Scratch, ScratchBudget,
+    scan_record, scan_text, scan_text_striped,
 };
 use ads_mask::{MaskConfig, MaskStrategy};
 use ads_pack::{
@@ -237,11 +237,11 @@ fn scratch_budget_and_plan_mismatch_contracts() {
     dicts.insert_bin_table("card_bins", BinTable::from_entries(["427638"]));
     let pack = build_signed_pack(&sk, &[card_detector_cbor(32, 32)], &dicts);
 
-    let engine = ReferenceEngine::new();
+    let engine = RustEngine::new();
     let plan1 = engine
         .compile_pack(Arc::clone(&pack), &BTreeSet::new())
         .unwrap();
-    let plan2 = engine.compile_pack(pack, &BTreeSet::new()).unwrap();
+    let plan2 = engine.compile_pack(Arc::clone(&pack), &BTreeSet::new()).unwrap();
     assert_ne!(plan1.plan_id(), plan2.plan_id());
 
     let mut scratch = engine.new_scratch(&plan1, min_budget).unwrap();
@@ -267,6 +267,16 @@ fn scratch_budget_and_plan_mismatch_contracts() {
     let out = scan_text(&plan1, &mut scratch, &sparse, None).unwrap();
     assert_eq!(out.findings.len(), 1);
     assert_eq!(out.findings[0].detector_key, "card.pan");
+
+    // Also verify ReferenceEngine matches on the sparse text under 4096 B budget
+    let ref_engine = ReferenceEngine::new();
+    let ref_plan = ref_engine.compile_pack(pack, &BTreeSet::new()).unwrap();
+    let mut ref_scratch = ref_engine.new_scratch(&ref_plan, min_budget).unwrap();
+    let ref_out = ref_engine
+        .scan_text(&ref_plan, &mut ref_scratch, &sparse, None)
+        .unwrap();
+    assert_eq!(ref_out.findings.len(), 1);
+    assert_eq!(ref_out.findings[0].detector_key, "card.pan");
 
     // Dense input with >= 256 overlapping candidates under 4096 B scratch budget MUST fail.
     let dense_det = cbor_detector(
@@ -385,14 +395,14 @@ fn calibrated_llr_scorer_inn_field_and_context_weights() {
     assert!((ctx_single_out.findings[0].confidence - expected_single_conf).abs() < 1e-12);
 
     // 4. Mid-UTF-8-char boundaries on left and right sides of context window (outward expansion)
-    // Left: 'x'(0..1) + 'и'(1..3) + 'н'(3..5) + 'н'(5..7) + "123456 "(7..14) -> start=14, 14-12=2 inside 'и' (1..3)
-    let left_mid_utf8 = "xинн123456 500100732259";
+    // Left: '!'(0..1) + 'и'(1..3) + 'н'(3..5) + 'н'(5..7) + "...... "(7..14) -> start=14, 14-12=2 inside 'и' (1..3)
+    let left_mid_utf8 = "!инн...... 500100732259";
     let left_mid_out = scan_text(&plan, &mut scratch, left_mid_utf8, None).unwrap();
     assert_eq!(left_mid_out.findings.len(), 1);
     assert!((left_mid_out.findings[0].confidence - expected_single_conf).abs() < 1e-12);
 
-    // Right: "500100732259"(0..12) + " 123456"(12..19) + 'и'(19..21) + 'н'(21..23) + 'н'(23..25) -> end=12, 12+12=24 inside last 'н' (23..25)
-    let right_mid_utf8 = "500100732259 123456инн";
+    // Right: "500100732259"(0..12) + " ......"(12..19) + 'и'(19..21) + 'н'(21..23) + 'н'(23..25) -> end=12, 12+12=24 inside last 'н' (23..25)
+    let right_mid_utf8 = "500100732259 ......инн";
     let right_mid_out = scan_text(&plan, &mut scratch, right_mid_utf8, None).unwrap();
     assert_eq!(right_mid_out.findings.len(), 1);
     assert!((right_mid_out.findings[0].confidence - expected_single_conf).abs() < 1e-12);

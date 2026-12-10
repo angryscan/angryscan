@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use ads_engine_rust::EngineError;
 use ads_pack::PackError;
 
 /// Minimum allowed non-zero scratch buffer budget in bytes (`4 KiB`).
@@ -76,6 +77,8 @@ pub enum DetectError {
         /// Maximum supported detector count (`65_535`).
         max: usize,
     },
+    /// Invalid plan configuration or argument (e.g. empty or colliding `UserSignature`).
+    InvalidArgument(String),
     /// Error propagated from `.adspack` loading or capability-aware overlay resolution.
     Pack(PackError),
 }
@@ -103,6 +106,7 @@ impl fmt::Display for DetectError {
                     "too many active detectors: {count} exceeds maximum {max}"
                 )
             }
+            Self::InvalidArgument(msg) => write!(f, "invalid argument: {msg}"),
             Self::Pack(err) => write!(f, "pack error: {err}"),
         }
     }
@@ -122,6 +126,28 @@ impl From<PackError> for DetectError {
         match err {
             PackError::TooManyDetectors { count, max } => Self::TooManyDetectors { count, max },
             other => Self::Pack(other),
+        }
+    }
+}
+
+impl From<EngineError> for DetectError {
+    fn from(err: EngineError) -> Self {
+        match err {
+            EngineError::ScratchLimitExceeded {
+                used_or_requested,
+                limit,
+            } => Self::ScratchLimitExceeded {
+                used_or_requested,
+                limit,
+            },
+            EngineError::PlanMismatch {
+                expected_plan_id,
+                actual_plan_id,
+            } => Self::PlanMismatch {
+                expected_plan_id,
+                actual_plan_id,
+            },
+            EngineError::CompileError(msg) => Self::InvalidArgument(msg),
         }
     }
 }

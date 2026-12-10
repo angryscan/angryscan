@@ -224,6 +224,8 @@ impl RegexLane {
                     if let Err(err) = res {
                         match err.kind() {
                             MatchErrorKind::GaveUp { offset } => {
+                                scratch.hybrid_gave_up_count =
+                                    scratch.hybrid_gave_up_count.saturating_add(1);
                                 let budget_res = scratch.charge_bytes(0);
                                 reset_fresh_cache(hybrid_fwd, scratch.fwd_cache.as_deref_mut());
                                 if budget_res.is_err() {
@@ -383,6 +385,8 @@ impl RegexLane {
                     if let Err(err) = res {
                         match err.kind() {
                             MatchErrorKind::GaveUp { .. } => {
+                                scratch.hybrid_gave_up_count =
+                                    scratch.hybrid_gave_up_count.saturating_add(1);
                                 let budget_res = scratch.charge_bytes(0);
                                 reset_fresh_cache(rev_hybrid, scratch.rev_cache.as_deref_mut());
                                 if budget_res.is_err() {

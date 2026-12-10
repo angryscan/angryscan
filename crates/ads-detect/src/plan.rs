@@ -1,0 +1,1002 @@
+//! Production synchronous detection coordinator (`RustEngine`, `DetectionPlan`,
+//! `DetectionScratch`) backed by `ads-engine-rust`.
+
+use std::cell::Cell;
+use std::collections::BTreeSet;
+use std::marker::PhantomData;
+use std::mem::size_of;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use ads_engine_rust::{
+    CandidateSpan, EngineProgram, EngineScratch, RuleInput, ScanWindowContext, UserSignatureInput,
+};
+use ads_pack::{OverlayDiagnostic, Pack, PackSourceKind, ResolvedCatalog, ResolvedDetector};
+use ads_types::{
+    CoreOverlapWindow, DetectorId, FindingFlags, split_utf8_overlap_windows,
+};
+use ads_validate::{CustomValidator, ValidatorStrength, Verdict, validate_chain};
+
+use crate::contracts::{
+    Engine, PlanOptions, Program, RecordField, ScanOutput, ScanProfile, Scratch, UserSignature,
+};
+use crate::error::{DetectError, ScratchBudget};
+use crate::plan_common::{
+    FaultTracker, PhaseCandidate, RecordPhaseBuffers, RecordScanDriver, ResolvedPlanInputs,
+    build_plan_inputs, build_plan_inputs_from_catalog, materialize_findings,
+    run_two_phase_record_scan,
+};
+use crate::resolver::{Candidate, resolve_conflicts};
+use crate::scorer::{
+    ContextScorer, active_threshold, compute_field_llr, compute_full_cell_llr, confidence_to_bp,
+    sigmoid,
+};
+use crate::text::fold_lowercase_into;
+
+static NEXT_PLAN_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug)]
+struct DetectionPlanInner {
+    plan_id: u64,
+    inputs: ResolvedPlanInputs,
+    engine_program: EngineProgram,
+    context_scorer: ContextScorer,
+}
+
+/// Immutable compiled production detection plan (`Send + Sync`) backed by `ads-engine-rust`.
+#[derive(Debug, Clone)]
+pub struct DetectionPlan {
+    inner: Arc<DetectionPlanInner>,
+}
+
+impl DetectionPlan {
+    /// Compiles a [`DetectionPlan`] from a single [`Pack`] against `host_capabilities`.
+    pub fn from_pack(
+        pack: Arc<Pack>,
+        host_capabilities: &BTreeSet<String>,
+    ) -> Result<Self, DetectError> {
+        Self::from_sources([(PackSourceKind::Builtin, pack)], host_capabilities)
+    }
+
+    /// Compiles a [`DetectionPlan`] by resolving `SemVer` overlays across `sources`.
+    pub fn from_sources<I>(
+        sources: I,
+        host_capabilities: &BTreeSet<String>,
+    ) -> Result<Self, DetectError>
+    where
+        I: IntoIterator<Item = (PackSourceKind, Arc<Pack>)>,
+    {
+        let owned: Vec<(PackSourceKind, Arc<Pack>)> = sources.into_iter().collect();
+        Self::from_sources_with_options(owned, host_capabilities, &PlanOptions::default())
+    }
+
+    /// Compiles a [`DetectionPlan`] across `sources` with [`PlanOptions`] filtering and `UserSignature`s.
+    pub fn from_sources_with_options<I>(
+        sources: I,
+        host_capabilities: &BTreeSet<String>,
+        options: &PlanOptions,
+    ) -> Result<Self, DetectError>
+    where
+        I: IntoIterator<Item = (PackSourceKind, Arc<Pack>)>,
+    {
+        let owned: Vec<(PackSourceKind, Arc<Pack>)> = sources.into_iter().collect();
+        let inputs = build_plan_inputs(&owned, host_capabilities, options)?;
+        Self::from_inputs(inputs)
+    }
+
+    /// Wraps a pre-resolved [`Arc<ResolvedCatalog>`] into a [`DetectionPlan`].
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn from_catalog(catalog: Arc<ResolvedCatalog>) -> Result<Self, DetectError> {
+        let inputs = build_plan_inputs_from_catalog(&catalog)?;
+        Self::from_inputs(inputs)
+    }
+
+    fn from_inputs(inputs: ResolvedPlanInputs) -> Result<Self, DetectError> {
+        let rules: Vec<RuleInput<'_>> = inputs
+            .detectors
+            .iter()
+            .map(|r| RuleInput {
+                detector: &r.detector,
+                dictionaries: r.dictionaries(),
+            })
+            .collect();
+        let user_sigs: Vec<UserSignatureInput<'_>> = inputs
+            .user_signatures
+            .iter()
+            .map(|s| UserSignatureInput {
+                literal: &s.literal,
+                boundary_mode: s.boundary_mode,
+                case_insensitive: s.case_insensitive,
+            })
+            .collect();
+
+        let engine_program = EngineProgram::compile(&rules, &user_sigs)?;
+        let context_scorer =
+            ContextScorer::build(&inputs.detectors).map_err(DetectError::InvalidArgument)?;
+        let plan_id = NEXT_PLAN_ID.fetch_add(1, Ordering::Relaxed);
+
+        Ok(Self {
+            inner: Arc::new(DetectionPlanInner {
+                plan_id,
+                inputs,
+                engine_program,
+                context_scorer,
+            }),
+        })
+    }
+
+    /// Returns the unique runtime identifier of this plan.
+    #[must_use]
+    pub fn plan_id(&self) -> u64 {
+        self.inner.plan_id
+    }
+
+    /// Returns the number of active detectors (pack detectors + user signatures) in this plan.
+    #[must_use]
+    pub fn detector_count(&self) -> usize {
+        self.inner.inputs.detector_count()
+    }
+
+    /// Looks up an active detector's dense [`DetectorId`] by canonical `key`.
+    #[must_use]
+    pub fn find_detector(&self, key: &str) -> Option<DetectorId> {
+        self.inner.inputs.find_detector(key)
+    }
+
+    /// Returns the canonical detector key for an active [`DetectorId`].
+    #[must_use]
+    pub fn detector_key(&self, id: DetectorId) -> Option<&str> {
+        self.inner.inputs.detector_key(id)
+    }
+
+    /// Returns the [`ResolvedDetector`] for `id`, if `id` corresponds to a pack detector.
+    #[must_use]
+    pub fn detector(&self, id: DetectorId) -> Option<&ResolvedDetector> {
+        self.inner.inputs.detectors.get(id.as_usize())
+    }
+
+    /// Returns all active pack detectors sorted lexicographically by `detector_key`.
+    #[must_use]
+    pub fn detectors(&self) -> &[ResolvedDetector] {
+        &self.inner.inputs.detectors
+    }
+
+    /// Returns the [`UserSignature`] for `id`, if `id` corresponds to a user signature.
+    #[must_use]
+    pub fn user_signature(&self, id: DetectorId) -> Option<&UserSignature> {
+        let base = self.inner.inputs.detectors.len();
+        id.as_usize()
+            .checked_sub(base)
+            .and_then(|offset| self.inner.inputs.user_signatures.get(offset))
+    }
+
+    /// Returns all dynamic [`UserSignature`]s registered in this plan.
+    #[must_use]
+    pub fn user_signatures(&self) -> &[UserSignature] {
+        &self.inner.inputs.user_signatures
+    }
+
+    /// Returns diagnostics recorded during overlay/capability resolution.
+    #[must_use]
+    pub fn diagnostics(&self) -> &[OverlayDiagnostic] {
+        &self.inner.inputs.diagnostics
+    }
+
+    /// Returns the maximum left context/lookback bytes across active rules in this plan.
+    #[must_use]
+    pub fn max_left_ctx(&self) -> usize {
+        self.inner.inputs.max_left_ctx
+    }
+
+    /// Returns the maximum right context/lookahead bytes across active rules in this plan.
+    #[must_use]
+    pub fn max_right_ctx(&self) -> usize {
+        self.inner.inputs.max_right_ctx
+    }
+
+    /// Returns the maximum match bytes across active detectors and user signatures in this plan.
+    #[must_use]
+    pub fn max_match_bytes(&self) -> usize {
+        self.inner.inputs.max_match_bytes
+    }
+
+    /// Returns `true` if `RegexLane` promoted to an immutable Tier 0 `dense::DFA`.
+    #[must_use]
+    pub fn has_dense_dfa(&self) -> bool {
+        self.inner.engine_program.has_dense_dfa()
+    }
+}
+
+impl Program for DetectionPlan {
+    fn plan_id(&self) -> u64 {
+        self.plan_id()
+    }
+
+    fn detector_count(&self) -> usize {
+        self.detector_count()
+    }
+
+    fn find_detector(&self, key: &str) -> Option<DetectorId> {
+        self.find_detector(key)
+    }
+
+    fn detector_key(&self, id: DetectorId) -> Option<&str> {
+        self.detector_key(id)
+    }
+
+    fn diagnostics(&self) -> &[OverlayDiagnostic] {
+        self.diagnostics()
+    }
+}
+
+/// Per-worker mutable scratch buffers (`!Sync`), bound to a single [`DetectionPlan`].
+#[derive(Debug)]
+pub struct DetectionScratch {
+    plan_id: u64,
+    budget: ScratchBudget,
+    engine_scratch: EngineScratch,
+    ctx_lower_buf: Vec<u8>,
+    candidates: Vec<Candidate>,
+    accepted_spans: Vec<(usize, usize)>,
+    phase_bufs: RecordPhaseBuffers,
+    peak_bytes: usize,
+    _not_sync: PhantomData<Cell<()>>,
+}
+
+impl DetectionScratch {
+    /// Creates a new [`DetectionScratch`] bound to `plan` and validated against `budget`.
+    pub fn new(plan: &DetectionPlan, budget: ScratchBudget) -> Result<Self, DetectError> {
+        let validated = ScratchBudget::new(budget.max_bytes)?;
+        let engine_scratch =
+            EngineScratch::new(&plan.inner.engine_program, validated.max_bytes)?;
+        let peak_bytes = engine_scratch.peak_bytes();
+        Ok(Self {
+            plan_id: plan.plan_id(),
+            budget: validated,
+            engine_scratch,
+            ctx_lower_buf: Vec::new(),
+            candidates: Vec::new(),
+            accepted_spans: Vec::new(),
+            phase_bufs: RecordPhaseBuffers::default(),
+            peak_bytes,
+            _not_sync: PhantomData,
+        })
+    }
+
+    /// Returns the `plan_id` this scratch is bound to.
+    #[must_use]
+    pub const fn plan_id(&self) -> u64 {
+        self.plan_id
+    }
+
+    /// Returns the configured [`ScratchBudget`].
+    #[must_use]
+    pub const fn budget(&self) -> ScratchBudget {
+        self.budget
+    }
+
+    /// Returns the peak working-buffer byte usage observed across scans.
+    #[must_use]
+    pub const fn peak_bytes(&self) -> usize {
+        self.peak_bytes
+    }
+
+    /// Returns how many times `hybrid::dfa::DFA` fell back due to `MatchErrorKind::GaveUp`.
+    #[must_use]
+    pub const fn hybrid_gave_up_count(&self) -> u64 {
+        self.engine_scratch.hybrid_gave_up_count()
+    }
+
+    /// Clears transient candidate and phase buffers while preserving allocated capacity.
+    pub fn reset(&mut self) {
+        self.engine_scratch.reset();
+        self.ctx_lower_buf.clear();
+        self.candidates.clear();
+        self.accepted_spans.clear();
+        self.phase_bufs.clear();
+    }
+
+    fn ensure_plan(&self, plan: &DetectionPlan) -> Result<(), DetectError> {
+        if self.plan_id != plan.plan_id() {
+            return Err(DetectError::PlanMismatch {
+                expected_plan_id: plan.plan_id(),
+                actual_plan_id: self.plan_id,
+            });
+        }
+        Ok(())
+    }
+
+    fn charge_working_bytes(&mut self, extra_bytes: usize) -> Result<(), DetectError> {
+        let used = compute_used_bytes(
+            self.engine_scratch.current_used_bytes(),
+            self.ctx_lower_buf.capacity(),
+            &self.phase_bufs,
+            &self.candidates,
+            &self.accepted_spans,
+            extra_bytes,
+        );
+        bill_bytes(self.budget, &mut self.peak_bytes, used)
+    }
+}
+
+impl Scratch for DetectionScratch {
+    fn plan_id(&self) -> u64 {
+        self.plan_id()
+    }
+
+    fn budget(&self) -> ScratchBudget {
+        self.budget()
+    }
+
+    fn peak_bytes(&self) -> usize {
+        self.peak_bytes()
+    }
+
+    fn reset(&mut self) {
+        self.reset();
+    }
+}
+
+fn compute_used_bytes(
+    engine_peak: usize,
+    ctx_lower_cap: usize,
+    phase_bufs: &RecordPhaseBuffers,
+    candidates: &[Candidate],
+    accepted_spans: &[(usize, usize)],
+    extra_bytes: usize,
+) -> usize {
+    engine_peak
+        .saturating_add(ctx_lower_cap)
+        .saturating_add(phase_bufs.byte_usage())
+        .saturating_add(candidates.len().saturating_mul(size_of::<Candidate>()))
+        .saturating_add(
+            accepted_spans
+                .len()
+                .saturating_mul(size_of::<(usize, usize)>()),
+        )
+        .saturating_add(extra_bytes)
+}
+
+fn bill_bytes(
+    budget: ScratchBudget,
+    peak_bytes: &mut usize,
+    used: usize,
+) -> Result<(), DetectError> {
+    if used > budget.max_bytes {
+        return Err(DetectError::ScratchLimitExceeded {
+            used_or_requested: used,
+            limit: budget.max_bytes,
+        });
+    }
+    if used > *peak_bytes {
+        *peak_bytes = used;
+    }
+    Ok(())
+}
+
+/// Production synchronous L1 detection engine powered by `ads-engine-rust`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RustEngine;
+
+impl RustEngine {
+    /// Creates a new [`RustEngine`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl Engine for RustEngine {
+    type Program = DetectionPlan;
+    type Scratch = DetectionScratch;
+
+    fn compile_pack(
+        &self,
+        pack: Arc<Pack>,
+        host_capabilities: &BTreeSet<String>,
+    ) -> Result<Self::Program, DetectError> {
+        DetectionPlan::from_pack(pack, host_capabilities)
+    }
+
+    fn compile_sources(
+        &self,
+        sources: &[(PackSourceKind, Arc<Pack>)],
+        host_capabilities: &BTreeSet<String>,
+    ) -> Result<Self::Program, DetectError> {
+        DetectionPlan::from_sources(sources.iter().cloned(), host_capabilities)
+    }
+
+    fn compile_sources_with_options(
+        &self,
+        sources: &[(PackSourceKind, Arc<Pack>)],
+        host_capabilities: &BTreeSet<String>,
+        options: &PlanOptions,
+    ) -> Result<Self::Program, DetectError> {
+        DetectionPlan::from_sources_with_options(
+            sources.iter().cloned(),
+            host_capabilities,
+            options,
+        )
+    }
+
+    fn new_scratch(
+        &self,
+        program: &Self::Program,
+        budget: ScratchBudget,
+    ) -> Result<Self::Scratch, DetectError> {
+        DetectionScratch::new(program, budget)
+    }
+
+    fn scan_text(
+        &self,
+        program: &Self::Program,
+        scratch: &mut Self::Scratch,
+        text: &str,
+        custom_validator: Option<&dyn CustomValidator>,
+    ) -> Result<ScanOutput, DetectError> {
+        scan_text(program, scratch, text, custom_validator)
+    }
+
+    fn scan_text_with_profile(
+        &self,
+        program: &Self::Program,
+        scratch: &mut Self::Scratch,
+        text: &str,
+        profile: ScanProfile,
+        custom_validator: Option<&dyn CustomValidator>,
+    ) -> Result<ScanOutput, DetectError> {
+        scan_text_with_profile(program, scratch, text, profile, custom_validator)
+    }
+
+    fn scan_record(
+        &self,
+        program: &Self::Program,
+        scratch: &mut Self::Scratch,
+        fields: &[RecordField<'_>],
+        custom_validator: Option<&dyn CustomValidator>,
+    ) -> Result<ScanOutput, DetectError> {
+        scan_record(program, scratch, fields, custom_validator)
+    }
+
+    fn scan_record_with_profile(
+        &self,
+        program: &Self::Program,
+        scratch: &mut Self::Scratch,
+        fields: &[RecordField<'_>],
+        profile: ScanProfile,
+        custom_validator: Option<&dyn CustomValidator>,
+    ) -> Result<ScanOutput, DetectError> {
+        scan_record_with_profile(program, scratch, fields, profile, custom_validator)
+    }
+
+    fn scan_text_striped(
+        &self,
+        program: &Self::Program,
+        scratch: &mut Self::Scratch,
+        text: &str,
+        stripe_size: usize,
+        custom_validator: Option<&dyn CustomValidator>,
+    ) -> Result<ScanOutput, DetectError> {
+        scan_text_striped(program, scratch, text, stripe_size, custom_validator)
+    }
+
+    fn scan_text_striped_with_profile(
+        &self,
+        program: &Self::Program,
+        scratch: &mut Self::Scratch,
+        text: &str,
+        stripe_size: usize,
+        profile: ScanProfile,
+        custom_validator: Option<&dyn CustomValidator>,
+    ) -> Result<ScanOutput, DetectError> {
+        scan_text_striped_with_profile(program, scratch, text, stripe_size, profile, custom_validator)
+    }
+}
+
+struct WindowEvalCtx<'a> {
+    plan: &'a DetectionPlan,
+    window_text: &'a str,
+    window_offset: usize,
+    field_index: Option<u32>,
+    field_name: Option<&'a str>,
+    is_cell: bool,
+    profile: ScanProfile,
+    tracker: &'a FaultTracker<'a>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn score_candidate_context(
+    eval: &WindowEvalCtx<'_>,
+    raw: CandidateSpan,
+    scoring: &ads_pack::ScoringConfig,
+    engine_peak: usize,
+    ctx_lower_buf: &mut Vec<u8>,
+    budget: ScratchBudget,
+    peak_bytes: &mut usize,
+    base_other_bytes: usize,
+) -> Result<f64, DetectError> {
+    if scoring.context_weights.is_empty() {
+        return Ok(0.0);
+    }
+    let ctx_slice = ContextScorer::context_slice(scoring, eval.window_text, raw.start, raw.end);
+    let needed_cap = ctx_lower_buf.capacity().max(ctx_slice.len());
+    bill_bytes(
+        budget,
+        peak_bytes,
+        engine_peak
+            .saturating_add(needed_cap)
+            .saturating_add(base_other_bytes),
+    )?;
+    ctx_lower_buf.clear();
+    fold_lowercase_into(ctx_slice, ctx_lower_buf);
+    bill_bytes(
+        budget,
+        peak_bytes,
+        engine_peak
+            .saturating_add(ctx_lower_buf.capacity())
+            .saturating_add(base_other_bytes),
+    )?;
+    let folded_ctx = std::str::from_utf8(ctx_lower_buf).unwrap_or_default();
+    Ok(eval
+        .plan
+        .inner
+        .context_scorer
+        .score_folded_window(raw.rule_index, folded_ctx))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_candidate_span(
+    eval: &WindowEvalCtx<'_>,
+    raw: CandidateSpan,
+    engine_peak: usize,
+    ctx_lower_buf: &mut Vec<u8>,
+    budget: ScratchBudget,
+    peak_bytes: &mut usize,
+    base_other_bytes: usize,
+) -> Result<Option<PhaseCandidate>, DetectError> {
+    let inputs = &eval.plan.inner.inputs;
+    let pack_count = inputs.detectors.len();
+    let abs_start = eval.window_offset + raw.start;
+    let abs_end = eval.window_offset + raw.end;
+
+    if raw.rule_index >= pack_count {
+        let sig_idx = raw.rule_index - pack_count;
+        let sig = &inputs.user_signatures[sig_idx];
+        let id = DetectorId(u16::try_from(raw.rule_index).unwrap_or(DetectorId::MAX_ID));
+        return Ok(Some(PhaseCandidate {
+            candidate: Candidate {
+                detector_id: id,
+                severity: sig.severity,
+                field_index: eval.field_index,
+                flags: FindingFlags::EMPTY,
+                strength: ValidatorStrength::None,
+                start: abs_start,
+                end: abs_end,
+                confidence: 1.0,
+                confidence_bp: 10_000,
+            },
+            logit_base: f64::INFINITY,
+            passes_phase1: true,
+        }));
+    }
+
+    let resolved = &inputs.detectors[raw.rule_index];
+    let det = &resolved.detector;
+    let field_llr = compute_field_llr(&det.scoring, eval.field_name);
+    let context_llr = score_candidate_context(
+        eval,
+        raw,
+        &det.scoring,
+        engine_peak,
+        ctx_lower_buf,
+        budget,
+        peak_bytes,
+        base_other_bytes,
+    )?;
+
+    let full_cell_llr = if eval.is_cell {
+        compute_full_cell_llr(&det.scoring, eval.window_text, raw.start, raw.end)
+    } else {
+        0.0
+    };
+
+    let logit_base =
+        det.scoring.prior + det.scoring.pattern_llr + field_llr + context_llr + full_cell_llr;
+    let base_confidence = sigmoid(logit_base);
+    let threshold = active_threshold(&det.scoring, eval.profile);
+    let passes_phase1 = base_confidence >= threshold;
+
+    let has_peers = eval.is_cell && !inputs.peer_entries[raw.rule_index].is_empty();
+    if !passes_phase1 {
+        if !has_peers {
+            return Ok(None);
+        }
+        let max_possible = sigmoid(logit_base + inputs.positive_peer_boost_sum[raw.rule_index]);
+        if max_possible < threshold {
+            return Ok(None);
+        }
+    }
+
+    let normalized = det
+        .normalizer
+        .normalize(&eval.window_text[raw.start..raw.end]);
+    bill_bytes(
+        budget,
+        peak_bytes,
+        engine_peak
+            .saturating_add(ctx_lower_buf.capacity())
+            .saturating_add(base_other_bytes)
+            .saturating_add(normalized.len()),
+    )?;
+
+    let validation = validate_chain(
+        &det.validators,
+        &det.key,
+        normalized.as_bytes(),
+        Some(resolved.dictionaries()),
+        Some(eval.tracker),
+    );
+    if validation.verdict == Verdict::Fail {
+        return Ok(None);
+    }
+
+    Ok(Some(PhaseCandidate {
+        candidate: Candidate {
+            detector_id: resolved.id,
+            severity: det.severity,
+            field_index: eval.field_index,
+            flags: validation.flags,
+            strength: validation.strength,
+            start: abs_start,
+            end: abs_end,
+            confidence: base_confidence,
+            confidence_bp: confidence_to_bp(base_confidence),
+        },
+        logit_base,
+        passes_phase1,
+    }))
+}
+
+#[allow(clippy::too_many_arguments, clippy::similar_names)]
+fn collect_window_text_candidates(
+    plan: &DetectionPlan,
+    scratch: &mut DetectionScratch,
+    window_text: &str,
+    window_offset: usize,
+    core_window: Option<&CoreOverlapWindow>,
+    is_bof: bool,
+    is_eof: bool,
+    profile: ScanProfile,
+    tracker: &FaultTracker<'_>,
+) -> Result<(), DetectError> {
+    let core_range = match core_window {
+        Some(cw) => (cw.core_start - cw.window_start)..(cw.core_end - cw.window_start),
+        None => 0..window_text.len(),
+    };
+    let win_ctx = ScanWindowContext {
+        text: window_text,
+        core_range,
+        is_bof,
+        is_eof,
+        is_cell: false,
+    };
+
+    plan.inner
+        .engine_program
+        .scan_window(&mut scratch.engine_scratch, &win_ctx)?;
+    let engine_window_peak = scratch.engine_scratch.window_peak_bytes();
+    bill_bytes(
+        scratch.budget,
+        &mut scratch.peak_bytes,
+        compute_used_bytes(
+            engine_window_peak,
+            scratch.ctx_lower_buf.capacity(),
+            &scratch.phase_bufs,
+            &scratch.candidates,
+            &scratch.accepted_spans,
+            0,
+        ),
+    )?;
+    let engine_live = scratch.engine_scratch.current_used_bytes();
+
+    let eval = WindowEvalCtx {
+        plan,
+        window_text,
+        window_offset,
+        field_index: None,
+        field_name: None,
+        is_cell: false,
+        profile,
+        tracker,
+    };
+
+    let raw_len = scratch.engine_scratch.candidates().len();
+    for i in 0..raw_len {
+        let raw = scratch.engine_scratch.candidates()[i];
+        let base_other = scratch
+            .candidates
+            .len()
+            .saturating_mul(size_of::<Candidate>())
+            .saturating_add(
+                scratch
+                    .accepted_spans
+                    .len()
+                    .saturating_mul(size_of::<(usize, usize)>()),
+            );
+        if let Some(pc) = eval_candidate_span(
+            &eval,
+            raw,
+            engine_live,
+            &mut scratch.ctx_lower_buf,
+            scratch.budget,
+            &mut scratch.peak_bytes,
+            base_other,
+        )? && pc.passes_phase1
+        {
+            scratch.candidates.push(pc.candidate);
+            scratch.charge_working_bytes(0)?;
+        }
+    }
+    Ok(())
+}
+
+/// Scans a contiguous UTF-8 `text` buffer using [`ScanProfile::Balanced`].
+pub fn scan_text(
+    plan: &DetectionPlan,
+    scratch: &mut DetectionScratch,
+    text: &str,
+    custom_validator: Option<&dyn CustomValidator>,
+) -> Result<ScanOutput, DetectError> {
+    scan_text_with_profile(
+        plan,
+        scratch,
+        text,
+        ScanProfile::Balanced,
+        custom_validator,
+    )
+}
+
+/// Scans a contiguous UTF-8 `text` buffer under the given [`ScanProfile`].
+pub fn scan_text_with_profile(
+    plan: &DetectionPlan,
+    scratch: &mut DetectionScratch,
+    text: &str,
+    profile: ScanProfile,
+    custom_validator: Option<&dyn CustomValidator>,
+) -> Result<ScanOutput, DetectError> {
+    scratch.ensure_plan(plan)?;
+    scratch.reset();
+
+    let tracker = FaultTracker::new(custom_validator);
+    collect_window_text_candidates(plan, scratch, text, 0, None, true, true, profile, &tracker)?;
+
+    let winners = resolve_conflicts(&mut scratch.candidates, &mut scratch.accepted_spans, |id| {
+        plan.detector_key(id).unwrap_or_default()
+    });
+    scratch.charge_working_bytes(winners.len().saturating_mul(size_of::<Candidate>()))?;
+
+    Ok(ScanOutput {
+        findings: materialize_findings(&plan.inner.inputs, winners),
+        plugin_faults: tracker.into_faults(),
+    })
+}
+
+/// Scans a slice of named [`RecordField`] values using [`ScanProfile::Balanced`].
+pub fn scan_record(
+    plan: &DetectionPlan,
+    scratch: &mut DetectionScratch,
+    fields: &[RecordField<'_>],
+    custom_validator: Option<&dyn CustomValidator>,
+) -> Result<ScanOutput, DetectError> {
+    scan_record_with_profile(
+        plan,
+        scratch,
+        fields,
+        ScanProfile::Balanced,
+        custom_validator,
+    )
+}
+
+struct RustRecordDriver<'a> {
+    plan: &'a DetectionPlan,
+    engine_scratch: &'a mut EngineScratch,
+    ctx_lower_buf: &'a mut Vec<u8>,
+    budget: ScratchBudget,
+    peak_bytes: &'a mut usize,
+    profile: ScanProfile,
+    tracker: &'a FaultTracker<'a>,
+}
+
+impl RecordScanDriver for RustRecordDriver<'_> {
+    fn collect_field(
+        &mut self,
+        field_idx: u32,
+        field: RecordField<'_>,
+        phase_candidates: &mut Vec<PhaseCandidate>,
+    ) -> Result<(), DetectError> {
+        let win_ctx = ScanWindowContext {
+            text: field.value,
+            core_range: 0..field.value.len(),
+            is_bof: true,
+            is_eof: true,
+            is_cell: true,
+        };
+        self.plan
+            .inner
+            .engine_program
+            .scan_window(self.engine_scratch, &win_ctx)?;
+        let engine_window_peak = self.engine_scratch.window_peak_bytes();
+        let base_phase = phase_candidates.len().saturating_mul(size_of::<PhaseCandidate>());
+        bill_bytes(
+            self.budget,
+            self.peak_bytes,
+            engine_window_peak
+                .saturating_add(self.ctx_lower_buf.capacity())
+                .saturating_add(base_phase),
+        )?;
+        let engine_live = self.engine_scratch.current_used_bytes();
+
+        let eval = WindowEvalCtx {
+            plan: self.plan,
+            window_text: field.value,
+            window_offset: 0,
+            field_index: Some(field_idx),
+            field_name: Some(field.name),
+            is_cell: true,
+            profile: self.profile,
+            tracker: self.tracker,
+        };
+
+        let raw_len = self.engine_scratch.candidates().len();
+        for i in 0..raw_len {
+            let raw = self.engine_scratch.candidates()[i];
+            let current_phase_bytes =
+                phase_candidates.len().saturating_mul(size_of::<PhaseCandidate>());
+            if let Some(pc) = eval_candidate_span(
+                &eval,
+                raw,
+                engine_live,
+                self.ctx_lower_buf,
+                self.budget,
+                self.peak_bytes,
+                current_phase_bytes,
+            )? {
+                phase_candidates.push(pc);
+                let used = engine_live
+                    .saturating_add(self.ctx_lower_buf.capacity())
+                    .saturating_add(
+                        phase_candidates.len().saturating_mul(size_of::<PhaseCandidate>()),
+                    );
+                bill_bytes(self.budget, self.peak_bytes, used)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn charge_buffers(
+        &mut self,
+        phase_bufs: &RecordPhaseBuffers,
+        candidates_buf: &[Candidate],
+        accepted_spans: &[(usize, usize)],
+        extra_bytes: usize,
+    ) -> Result<(), DetectError> {
+        let used = compute_used_bytes(
+            self.engine_scratch.current_used_bytes(),
+            self.ctx_lower_buf.capacity(),
+            phase_bufs,
+            candidates_buf,
+            accepted_spans,
+            extra_bytes,
+        );
+        bill_bytes(self.budget, self.peak_bytes, used)
+    }
+}
+
+/// Scans a slice of named [`RecordField`] values under the given [`ScanProfile`],
+/// applying `full_cell_llr`, `field_weights`/`field_token_weights`, and two-phase 1-hop
+/// `peer_detector_weights`.
+pub fn scan_record_with_profile(
+    plan: &DetectionPlan,
+    scratch: &mut DetectionScratch,
+    fields: &[RecordField<'_>],
+    profile: ScanProfile,
+    custom_validator: Option<&dyn CustomValidator>,
+) -> Result<ScanOutput, DetectError> {
+    scratch.ensure_plan(plan)?;
+    scratch.reset();
+
+    let tracker = FaultTracker::new(custom_validator);
+    let mut driver = RustRecordDriver {
+        plan,
+        engine_scratch: &mut scratch.engine_scratch,
+        ctx_lower_buf: &mut scratch.ctx_lower_buf,
+        budget: scratch.budget,
+        peak_bytes: &mut scratch.peak_bytes,
+        profile,
+        tracker: &tracker,
+    };
+
+    let findings = run_two_phase_record_scan(
+        &plan.inner.inputs,
+        fields,
+        profile,
+        &mut scratch.phase_bufs,
+        &mut scratch.candidates,
+        &mut scratch.accepted_spans,
+        &mut driver,
+    )?;
+
+    Ok(ScanOutput {
+        findings,
+        plugin_faults: tracker.into_faults(),
+    })
+}
+
+/// Scans `text` in UTF-8-aligned overlapping `core_range` stripes using [`ScanProfile::Balanced`].
+pub fn scan_text_striped(
+    plan: &DetectionPlan,
+    scratch: &mut DetectionScratch,
+    text: &str,
+    stripe_size: usize,
+    custom_validator: Option<&dyn CustomValidator>,
+) -> Result<ScanOutput, DetectError> {
+    scan_text_striped_with_profile(
+        plan,
+        scratch,
+        text,
+        stripe_size,
+        ScanProfile::Balanced,
+        custom_validator,
+    )
+}
+
+/// Scans `text` in UTF-8-aligned overlapping `core_range` stripes under the given [`ScanProfile`].
+pub fn scan_text_striped_with_profile(
+    plan: &DetectionPlan,
+    scratch: &mut DetectionScratch,
+    text: &str,
+    stripe_size: usize,
+    profile: ScanProfile,
+    custom_validator: Option<&dyn CustomValidator>,
+) -> Result<ScanOutput, DetectError> {
+    if text.is_empty() {
+        return scan_text_with_profile(plan, scratch, text, profile, custom_validator);
+    }
+
+    scratch.ensure_plan(plan)?;
+    scratch.reset();
+
+    let tracker = FaultTracker::new(custom_validator);
+    let windows = split_utf8_overlap_windows(
+        text.as_bytes(),
+        stripe_size,
+        plan.max_left_ctx(),
+        plan.max_match_bytes(),
+        plan.max_right_ctx(),
+    );
+
+    for window in &windows {
+        let window_text = &text[window.window_start..window.window_end];
+        collect_window_text_candidates(
+            plan,
+            scratch,
+            window_text,
+            window.window_start,
+            Some(window),
+            window.is_bof,
+            window.is_eof,
+            profile,
+            &tracker,
+        )?;
+    }
+
+    let winners = resolve_conflicts(&mut scratch.candidates, &mut scratch.accepted_spans, |id| {
+        plan.detector_key(id).unwrap_or_default()
+    });
+    scratch.charge_working_bytes(winners.len().saturating_mul(size_of::<Candidate>()))?;
+
+    Ok(ScanOutput {
+        findings: materialize_findings(&plan.inner.inputs, winners),
+        plugin_faults: tracker.into_faults(),
+    })
+}

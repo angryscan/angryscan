@@ -59,6 +59,8 @@ pub struct EngineScratch {
     pub(crate) plan_id: u64,
     pub(crate) budget_max_bytes: usize,
     pub(crate) peak_bytes: usize,
+    pub(crate) window_peak_bytes: usize,
+    pub(crate) hybrid_gave_up_count: u64,
     pub(crate) tier: EngineTier,
     pub(crate) fwd_cache: Option<Box<hybrid::dfa::Cache>>,
     pub(crate) rev_cache: Option<Box<hybrid::dfa::Cache>>,
@@ -86,6 +88,8 @@ impl EngineScratch {
             plan_id,
             budget_max_bytes,
             peak_bytes: 0,
+            window_peak_bytes: 0,
+            hybrid_gave_up_count: 0,
             tier,
             fwd_cache,
             rev_cache,
@@ -114,10 +118,22 @@ impl EngineScratch {
         self.budget_max_bytes
     }
 
-    /// Returns peak observed working-buffer usage in bytes.
+    /// Returns peak observed working-buffer usage in bytes across all scans.
     #[must_use]
     pub const fn peak_bytes(&self) -> usize {
         self.peak_bytes
+    }
+
+    /// Returns peak observed working-buffer usage in bytes during the current/last `scan_window`.
+    #[must_use]
+    pub const fn window_peak_bytes(&self) -> usize {
+        self.window_peak_bytes
+    }
+
+    /// Returns how many times `hybrid::dfa::DFA` fell back due to `MatchErrorKind::GaveUp`.
+    #[must_use]
+    pub const fn hybrid_gave_up_count(&self) -> u64 {
+        self.hybrid_gave_up_count
     }
 
     /// Returns the active [`EngineTier`] for this scratch.
@@ -132,6 +148,7 @@ impl EngineScratch {
         self.aw_regions.clear();
         self.folded_buf.clear();
         self.borrowed_folded_bytes = 0;
+        self.window_peak_bytes = self.current_used_bytes();
     }
 
     /// Returns the candidate spans produced by the last scan call.
@@ -140,7 +157,9 @@ impl EngineScratch {
         &self.candidates
     }
 
-    pub(crate) fn current_used_bytes(&self) -> usize {
+    /// Returns the current live working-buffer usage in bytes.
+    #[must_use]
+    pub fn current_used_bytes(&self) -> usize {
         let fwd_bytes = self
             .fwd_cache
             .as_ref()
@@ -175,6 +194,9 @@ impl EngineScratch {
                 used_or_requested: used,
                 limit: self.budget_max_bytes,
             });
+        }
+        if used > self.window_peak_bytes {
+            self.window_peak_bytes = used;
         }
         if used > self.peak_bytes {
             self.peak_bytes = used;
@@ -252,6 +274,7 @@ impl EngineScratch {
         let budget = self.budget_max_bytes;
         let candidates = &mut self.candidates;
         let peak_bytes = &mut self.peak_bytes;
+        let window_peak_bytes = &mut self.window_peak_bytes;
         let ps = &mut self.pattern_scratch;
 
         rule.linear
@@ -262,6 +285,7 @@ impl EngineScratch {
                 push_and_bill_candidate(
                     candidates,
                     peak_bytes,
+                    window_peak_bytes,
                     base_without_candidates,
                     budget,
                     CandidateSpan {
@@ -297,6 +321,7 @@ impl EngineScratch {
         let budget = self.budget_max_bytes;
         let candidates = &mut self.candidates;
         let peak_bytes = &mut self.peak_bytes;
+        let window_peak_bytes = &mut self.window_peak_bytes;
         let ps = &mut self.pattern_scratch;
 
         let region_slice = &ctx.text[region_start..region_end];
@@ -316,6 +341,7 @@ impl EngineScratch {
                     push_and_bill_candidate(
                         candidates,
                         peak_bytes,
+                        window_peak_bytes,
                         base_without_candidates,
                         budget,
                         CandidateSpan {
@@ -355,6 +381,7 @@ fn passes_span_and_boundary(
 fn push_and_bill_candidate(
     candidates: &mut Vec<CandidateSpan>,
     peak_bytes: &mut usize,
+    window_peak_bytes: &mut usize,
     base_without_candidates: usize,
     budget: usize,
     span: CandidateSpan,
@@ -367,6 +394,9 @@ fn push_and_bill_candidate(
             used_or_requested: used,
             limit: budget,
         });
+    }
+    if used > *window_peak_bytes {
+        *window_peak_bytes = used;
     }
     if used > *peak_bytes {
         *peak_bytes = used;

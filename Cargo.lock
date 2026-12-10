@@ -29,11 +29,13 @@ dependencies = [
 name = "ads-detect"
 version = "0.1.0"
 dependencies = [
+ "ads-engine-rust",
  "ads-mask",
  "ads-pack",
  "ads-pattern",
  "ads-types",
  "ads-validate",
+ "aho-corasick",
  "ciborium",
  "ed25519-dalek",
  "proptest",
@@ -138,14 +140,18 @@ dependencies = [
 name = "ads-reveal"
 version = "0.1.0"
 dependencies = [
+ "ads-detect",
  "ads-mask",
  "ads-pack",
  "ads-pattern",
  "ads-types",
  "ads-validate",
  "argon2",
+ "ciborium",
+ "ed25519-dalek",
  "getrandom 0.4.4",
  "hex",
+ "ruzstd",
  "semver",
  "serde",
  "serde_json",

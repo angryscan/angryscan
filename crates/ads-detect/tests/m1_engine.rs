@@ -1,0 +1,1119 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, OnceLock};
+
+use ads_detect::{
+    ADS_SCRATCH_MIN_BYTES, DetectError, DetectionPlan, DetectionScratch, Engine, PlanOptions,
+    RecordField, ReferenceEngine, RustEngine, ScanProfile, ScratchBudget, UserSigBoundary,
+    UserSignature, scan_record_with_profile, scan_text, scan_text_striped,
+    scan_text_striped_with_profile, scan_text_with_profile,
+};
+use ads_mask::{MaskConfig, MaskStrategy};
+use ads_pack::{
+    ADSPACK_MAGIC, AnchorGroup, Pack, PackLoadLimits, PackSourceKind, RecognizerSpec,
+    ScoringConfig, TokenAlphabet, TokenRule, TrustStore, compute_pack_key_id,
+};
+use ads_pattern::{BoundaryRule, BoundarySpec};
+use ads_types::{Normalizer, Severity};
+use ads_validate::{
+    BinTable, FstSet, InMemoryDictionaryProvider, ValidatorSpec, ValidatorStrength,
+    WeightedCharMap,
+};
+use ciborium::cbor;
+use ed25519_dalek::{Signer, SigningKey};
+use proptest::prelude::*;
+use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+
+fn signing_key(seed: u8) -> SigningKey {
+    SigningKey::from_bytes(&[seed; 32])
+}
+
+struct DetSpec<'a> {
+    key: &'a str,
+    category: &'a str,
+    jurisdiction: &'a str,
+    pattern: &'a str,
+    boundary: BoundaryRule,
+    normalizer: Normalizer,
+    validators: Vec<ValidatorSpec>,
+    recognizer: RecognizerSpec,
+    scoring: ScoringConfig,
+}
+
+fn make_scoring(
+    prior: f64,
+    report_threshold: f64,
+    pattern_llr: f64,
+    left_ctx: usize,
+    right_ctx: usize,
+) -> ScoringConfig {
+    ScoringConfig {
+        prior,
+        report_threshold,
+        pattern_llr,
+        field_weights: BTreeMap::new(),
+        context_weights: BTreeMap::new(),
+        left_ctx,
+        right_ctx,
+        full_cell_llr: 0.0,
+        field_token_weights: BTreeMap::new(),
+        peer_detector_weights: BTreeMap::new(),
+        high_recall_threshold: None,
+    }
+}
+
+fn build_pack(
+    sk: &SigningKey,
+    pack_id: &str,
+    dets: &[DetSpec<'_>],
+    dicts: &InMemoryDictionaryProvider,
+) -> Arc<Pack> {
+    let mut cbor_dets = Vec::with_capacity(dets.len());
+    for d in dets {
+        let validators_val = ciborium::Value::serialized(&d.validators).unwrap();
+        let boundary_val = ciborium::Value::serialized(&d.boundary).unwrap();
+        let normalizer_val = ciborium::Value::serialized(&d.normalizer).unwrap();
+        let recognizer_val = ciborium::Value::serialized(&d.recognizer).unwrap();
+        let scoring_val = ciborium::Value::serialized(&d.scoring).unwrap();
+        let mask_val = ciborium::Value::serialized(&MaskConfig {
+            strategy: MaskStrategy::Redact,
+            keep_first: 0,
+            keep_last: 0,
+            mask_char: '*',
+        })
+        .unwrap();
+        cbor_dets.push(
+            cbor!({
+                "key" => d.key,
+                "version" => "1.0.0",
+                "severity" => "high",
+                "category" => d.category,
+                "jurisdiction" => d.jurisdiction,
+                "pattern" => d.pattern,
+                "capabilities_required" => [],
+                "boundary" => boundary_val,
+                "normalizer" => normalizer_val,
+                "normalizer_version" => 1u64,
+                "validators" => validators_val,
+                "recognizer" => recognizer_val,
+                "scoring" => scoring_val,
+                "mask_default" => mask_val
+            })
+            .unwrap(),
+        );
+    }
+
+    let dict_val = ciborium::Value::serialized(dicts).unwrap();
+    let locales_val = ciborium::Value::serialized(&BTreeMap::<String, String>::new()).unwrap();
+    let payload = cbor!({
+        "pack_id" => pack_id,
+        "pack_version" => "1.0.0",
+        "min_engine_abi" => 1u64,
+        "detectors" => cbor_dets,
+        "dictionaries" => dict_val,
+        "locales" => locales_val
+    })
+    .unwrap();
+
+    let mut cbor_bytes = Vec::new();
+    ciborium::into_writer(&payload, &mut cbor_bytes).unwrap();
+    let compressed = compress_to_vec(cbor_bytes.as_slice(), CompressionLevel::Fastest);
+
+    let vk = sk.verifying_key();
+    let key_id = compute_pack_key_id(vk.as_bytes());
+    let mut header = Vec::with_capacity(64);
+    header.extend_from_slice(ADSPACK_MAGIC);
+    header.extend_from_slice(&64u32.to_le_bytes());
+    header.extend_from_slice(&0u32.to_le_bytes());
+    header.extend_from_slice(&key_id);
+    header.extend_from_slice(&(cbor_bytes.len() as u64).to_le_bytes());
+    header.extend_from_slice(&(compressed.len() as u64).to_le_bytes());
+
+    let mut signed_msg = Vec::with_capacity(header.len() + compressed.len());
+    signed_msg.extend_from_slice(&header);
+    signed_msg.extend_from_slice(&compressed);
+    let sig = sk.sign(&signed_msg);
+
+    let mut container = Vec::with_capacity(header.len() + 64 + compressed.len());
+    container.extend_from_slice(&header);
+    container.extend_from_slice(&sig.to_bytes());
+    container.extend_from_slice(&compressed);
+
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(vk.as_bytes()).unwrap();
+    Arc::new(Pack::from_bytes(&container, &trust, &PackLoadLimits::default()).unwrap())
+}
+
+fn inn12_validators() -> Vec<ValidatorSpec> {
+    vec![
+        ValidatorSpec::NotDegenerate,
+        ValidatorSpec::WeightedMod {
+            weights: vec![7, 2, 4, 10, 3, 5, 9, 4, 6, 8],
+            modulus: 11,
+            secondary_mod: Some(10),
+            check_digit_index: 10,
+            check_len: 1,
+            fallback_weights: None,
+            fallback_trigger: None,
+            char_map: WeightedCharMap::Digits,
+            check_alphabet: None,
+        },
+        ValidatorSpec::WeightedMod {
+            weights: vec![3, 7, 2, 4, 10, 3, 5, 9, 4, 6, 8],
+            modulus: 11,
+            secondary_mod: Some(10),
+            check_digit_index: 11,
+            check_len: 1,
+            fallback_weights: None,
+            fallback_trigger: None,
+            char_map: WeightedCharMap::Digits,
+            check_alphabet: None,
+        },
+    ]
+}
+
+#[test]
+fn scoring_cyrillic_context_short_keyword_boundaries_and_high_recall_profile() {
+    let sk = signing_key(11);
+    let mut scoring = make_scoring(-2.5, 0.70, -0.2, 48, 24);
+    scoring.context_weights.insert("инн".to_owned(), 4.5);
+    scoring.context_weights.insert("pan".to_owned(), 2.0);
+    scoring.context_weights.insert("inn".to_owned(), 4.5);
+    scoring.high_recall_threshold = Some(0.05);
+
+    let det = DetSpec {
+        key: "ru.inn.12",
+        category: "pii",
+        jurisdiction: "ru",
+        pattern: r"\d{12}",
+        boundary: BoundaryRule::symmetric(BoundarySpec::Digit),
+        normalizer: Normalizer::DigitsOnly,
+        validators: inn12_validators(),
+        recognizer: RecognizerSpec::Regex,
+        scoring,
+    };
+    let pack = build_pack(&sk, "ads.pii.ru", &[det], &InMemoryDictionaryProvider::new());
+
+    let rust = RustEngine::new();
+    let reference = ReferenceEngine::new();
+    let rust_plan = rust.compile_pack(Arc::clone(&pack), &BTreeSet::new()).unwrap();
+    let ref_plan = reference.compile_pack(pack, &BTreeSet::new()).unwrap();
+
+    let mut rust_scratch = rust.new_scratch(&rust_plan, ScratchBudget::default()).unwrap();
+    let mut ref_scratch = reference
+        .new_scratch(&ref_plan, ScratchBudget::default())
+        .unwrap();
+
+    // 1. Cyrillic case-folding ("ИНН" and "Инн") + short keyword protection ("company" / "inner")
+    let cases = [
+        ("ИНН: 500100732259", 1),
+        ("Инн клиента 500100732259", 1),
+        ("company inner id 500100732259", 0),
+        ("inn 500100732259", 1),
+    ];
+    for (text, expected_len) in cases {
+        let out_rust = scan_text(&rust_plan, &mut rust_scratch, text, None).unwrap();
+        let out_ref = reference
+            .scan_text(&ref_plan, &mut ref_scratch, text, None)
+            .unwrap();
+        assert_eq!(out_rust, out_ref, "text={text:?}");
+        assert_eq!(out_rust.findings.len(), expected_len, "text={text:?}");
+    }
+
+    // 2. HighRecall profile switch without plan recompilation
+    let bare = "bare value 500100732259 here";
+    let balanced_out =
+        scan_text_with_profile(&rust_plan, &mut rust_scratch, bare, ScanProfile::Balanced, None)
+            .unwrap();
+    assert_eq!(balanced_out.findings.len(), 0);
+    let hr_out = scan_text_with_profile(
+        &rust_plan,
+        &mut rust_scratch,
+        bare,
+        ScanProfile::HighRecall,
+        None,
+    )
+    .unwrap();
+    let hr_ref = reference
+        .scan_text_with_profile(
+            &ref_plan,
+            &mut ref_scratch,
+            bare,
+            ScanProfile::HighRecall,
+            None,
+        )
+        .unwrap();
+    assert_eq!(hr_out, hr_ref);
+    assert_eq!(hr_out.findings.len(), 1);
+}
+
+#[test]
+fn scoring_field_weights_priority_tokenization_and_full_cell_llr() {
+    let sk = signing_key(19);
+    let mut scoring = make_scoring(-2.5, 0.70, -0.2, 48, 24);
+    scoring.field_weights.insert("inn".to_owned(), 4.5);
+    scoring.field_token_weights.insert("inn".to_owned(), 4.5);
+    scoring
+        .field_token_weights
+        .insert("timestamp".to_owned(), -6.0);
+    scoring.full_cell_llr = 3.8;
+
+    let det = DetSpec {
+        key: "ru.inn.12",
+        category: "pii",
+        jurisdiction: "ru",
+        pattern: r"\d{12}",
+        boundary: BoundaryRule::symmetric(BoundarySpec::Digit),
+        normalizer: Normalizer::DigitsOnly,
+        validators: inn12_validators(),
+        recognizer: RecognizerSpec::Regex,
+        scoring,
+    };
+    let pack = build_pack(&sk, "ads.pii.ru", &[det], &InMemoryDictionaryProvider::new());
+
+    let rust = RustEngine::new();
+    let reference = ReferenceEngine::new();
+    let rust_plan = rust.compile_pack(Arc::clone(&pack), &BTreeSet::new()).unwrap();
+    let ref_plan = reference.compile_pack(pack, &BTreeSet::new()).unwrap();
+    let mut rust_scratch = rust.new_scratch(&rust_plan, ScratchBudget::default()).unwrap();
+    let mut ref_scratch = reference
+        .new_scratch(&ref_plan, ScratchBudget::default())
+        .unwrap();
+
+    // full_cell_llr in headerless table, field_weights priority (no double-sum),
+    // camelCase & snake_case tokenization, suppressing negative token weights
+    let fields = [
+        RecordField {
+            name: "",
+            value: " 500100732259 ",
+        },
+        RecordField {
+            name: "inn",
+            value: "500100732259",
+        },
+        RecordField {
+            name: "clientInn",
+            value: "500100732259",
+        },
+        RecordField {
+            name: "order_timestamp",
+            value: "500100732259",
+        },
+        RecordField {
+            name: "orderTimestamp",
+            value: "500100732259",
+        },
+    ];
+    let rec_rust = scan_record_with_profile(
+        &rust_plan,
+        &mut rust_scratch,
+        &fields,
+        ScanProfile::Balanced,
+        None,
+    )
+    .unwrap();
+    let rec_ref = reference
+        .scan_record_with_profile(
+            &ref_plan,
+            &mut ref_scratch,
+            &fields,
+            ScanProfile::Balanced,
+            None,
+        )
+        .unwrap();
+    assert_eq!(rec_rust, rec_ref);
+    assert_eq!(rec_rust.findings.len(), 3);
+    assert_eq!(rec_rust.findings[0].field_index, Some(0));
+    assert_eq!(rec_rust.findings[1].field_index, Some(1));
+    assert_eq!(rec_rust.findings[2].field_index, Some(2));
+    // Exact field_weights("inn") = 4.5 + full_cell_llr = 3.8 (NO double-counting with field_token_weights["inn"])
+    let expected_inn_conf = ads_detect::scorer::sigmoid(-2.5 - 0.2 + 4.5 + 3.8);
+    assert!((rec_rust.findings[1].confidence - expected_inn_conf).abs() < 1e-12);
+    assert!((rec_rust.findings[2].confidence - expected_inn_conf).abs() < 1e-12);
+}
+
+#[test]
+fn two_phase_peer_detector_weights_order_independent_and_text_inert() {
+    let sk = signing_key(12);
+    let mut email_scoring = make_scoring(0.0, 0.5, 2.0, 0, 0);
+    let mut pass_scoring = make_scoring(-3.0, 0.5, 1.0, 0, 0);
+    pass_scoring
+        .peer_detector_weights
+        .insert("pii.email".to_owned(), 4.0);
+    // Mutual cycle test: email also has peer_detector_weights -> auth.password, which shouldn't create 2-hop cycle
+    email_scoring
+        .peer_detector_weights
+        .insert("auth.password".to_owned(), 2.0);
+
+    let email_det = DetSpec {
+        key: "pii.email",
+        category: "pii",
+        jurisdiction: "global",
+        pattern: r"[a-z]{3,12}@[a-z]{3,12}\.[a-z]{2,4}",
+        boundary: BoundaryRule::symmetric(BoundarySpec::WordAscii),
+        normalizer: Normalizer::Raw,
+        validators: vec![],
+        recognizer: RecognizerSpec::Regex,
+        scoring: email_scoring,
+    };
+    let pass_det = DetSpec {
+        key: "auth.password",
+        category: "secret",
+        jurisdiction: "global",
+        pattern: r#"[^\s"':;<>]{4,64}"#,
+        boundary: BoundaryRule::default(),
+        normalizer: Normalizer::Raw,
+        validators: vec![],
+        recognizer: RecognizerSpec::CellValueOnly,
+        scoring: pass_scoring,
+    };
+
+    let pack = build_pack(
+        &sk,
+        "ads.combo",
+        &[email_det, pass_det],
+        &InMemoryDictionaryProvider::new(),
+    );
+    let rust = RustEngine::new();
+    let reference = ReferenceEngine::new();
+    let rust_plan = rust.compile_pack(Arc::clone(&pack), &BTreeSet::new()).unwrap();
+    let ref_plan = reference.compile_pack(pack, &BTreeSet::new()).unwrap();
+    let mut rust_scratch = rust.new_scratch(&rust_plan, ScratchBudget::default()).unwrap();
+    let mut ref_scratch = reference
+        .new_scratch(&ref_plan, ScratchBudget::default())
+        .unwrap();
+
+    // Password in column 0 BEFORE Email in column 1 -> password gets 1-hop boost!
+    let fields_fwd = [
+        RecordField {
+            name: "col0",
+            value: "Tr0ub4dor&3!",
+        },
+        RecordField {
+            name: "col1",
+            value: "user@mail.ru",
+        },
+    ];
+    let out_rust = rust
+        .scan_record(&rust_plan, &mut rust_scratch, &fields_fwd, None)
+        .unwrap();
+    let out_ref = reference
+        .scan_record(&ref_plan, &mut ref_scratch, &fields_fwd, None)
+        .unwrap();
+    assert_eq!(out_rust, out_ref);
+    assert_eq!(out_rust.findings.len(), 2);
+    assert_eq!(out_rust.findings[0].detector_key, "auth.password");
+    assert_eq!(out_rust.findings[1].detector_key, "pii.email");
+    // Email confidence must remain sigmoid(0.0 + 2.0) because password was NOT in Confirmed_1!
+    let expected_email_conf = ads_detect::scorer::sigmoid(2.0);
+    assert!((out_rust.findings[1].confidence - expected_email_conf).abs() < 1e-12);
+
+    // Without email column -> password alone below threshold
+    let solo = [RecordField {
+        name: "col0",
+        value: "Tr0ub4dor&3!",
+    }];
+    let solo_out = rust
+        .scan_record(&rust_plan, &mut rust_scratch, &solo, None)
+        .unwrap();
+    assert_eq!(solo_out.findings.len(), 0);
+
+    // Text scan must not trigger CellValueOnly nor peer_detector_weights
+    let text_out = rust
+        .scan_text(
+            &rust_plan,
+            &mut rust_scratch,
+            "Tr0ub4dor&3! user@mail.ru",
+            None,
+        )
+        .unwrap();
+    assert_eq!(text_out.findings.len(), 1);
+    assert_eq!(text_out.findings[0].detector_key, "pii.email");
+}
+
+fn sample_multi_pack_sources() -> Vec<(PackSourceKind, Arc<Pack>)> {
+    let sk = signing_key(13);
+    let mut dicts = InMemoryDictionaryProvider::new();
+    dicts.insert_bin_table("card_bins", BinTable::from_entries(["427638"]));
+
+    let fin_pack = build_pack(
+        &sk,
+        "ads.finance",
+        &[DetSpec {
+            key: "card.pan",
+            category: "finance",
+            jurisdiction: "global",
+            pattern: r"\d{16}",
+            boundary: BoundaryRule::symmetric(BoundarySpec::Digit),
+            normalizer: Normalizer::DigitsOnly,
+            validators: vec![ValidatorSpec::Luhn],
+            recognizer: RecognizerSpec::Regex,
+            scoring: make_scoring(0.0, 0.5, 2.0, 0, 0),
+        }],
+        &dicts,
+    );
+    let ru_pack = build_pack(
+        &sk,
+        "ads.pii.ru",
+        &[DetSpec {
+            key: "ru.inn.12",
+            category: "pii",
+            jurisdiction: "ru",
+            pattern: r"\d{12}",
+            boundary: BoundaryRule::symmetric(BoundarySpec::Digit),
+            normalizer: Normalizer::DigitsOnly,
+            validators: inn12_validators(),
+            recognizer: RecognizerSpec::Regex,
+            scoring: make_scoring(0.0, 0.5, 2.0, 0, 0),
+        }],
+        &InMemoryDictionaryProvider::new(),
+    );
+    let us_pack = build_pack(
+        &sk,
+        "ads.pii.us",
+        &[DetSpec {
+            key: "us.ssn",
+            category: "pii",
+            jurisdiction: "us",
+            pattern: r"\d{3}-\d{2}-\d{4}",
+            boundary: BoundaryRule::symmetric(BoundarySpec::Digit),
+            normalizer: Normalizer::DigitsOnly,
+            validators: vec![],
+            recognizer: RecognizerSpec::Regex,
+            scoring: make_scoring(0.0, 0.5, 2.0, 0, 0),
+        }],
+        &InMemoryDictionaryProvider::new(),
+    );
+
+    vec![
+        (PackSourceKind::Builtin, fin_pack),
+        (PackSourceKind::Builtin, ru_pack),
+        (PackSourceKind::Builtin, us_pack),
+    ]
+}
+
+#[test]
+fn plan_filtering_validation_errors_and_empty_sources() {
+    let sources = sample_multi_pack_sources();
+
+    // 1. Collision with "card.pan" -> InvalidArgument
+    let bad_opts = PlanOptions {
+        include_jurisdictions: vec!["global".to_owned(), "ru".to_owned()],
+        user_signatures: vec![UserSignature {
+            key: "card.pan".to_owned(),
+            literal: "CUSTOM".to_owned(),
+            severity: Severity::High,
+            boundary_mode: UserSigBoundary::Substring,
+            case_insensitive: false,
+            mask_default: MaskConfig::redact('*'),
+        }],
+        ..PlanOptions::default()
+    };
+    let err = DetectionPlan::from_sources_with_options(
+        sources.clone(),
+        &BTreeSet::new(),
+        &bad_opts,
+    )
+    .unwrap_err();
+    assert!(matches!(err, DetectError::InvalidArgument(_)));
+
+    let ref_err = ReferenceEngine::new()
+        .compile_sources_with_options(&sources, &BTreeSet::new(), &bad_opts)
+        .unwrap_err();
+    assert!(matches!(ref_err, DetectError::InvalidArgument(_)));
+
+    // 2. Empty key or literal, or duplicate user signature key -> InvalidArgument
+    let empty_sig_opts = PlanOptions {
+        user_signatures: vec![UserSignature {
+            key: String::new(),
+            literal: "ABC".to_owned(),
+            severity: Severity::Low,
+            boundary_mode: UserSigBoundary::Substring,
+            case_insensitive: false,
+            mask_default: MaskConfig::redact('*'),
+        }],
+        ..PlanOptions::default()
+    };
+    assert!(matches!(
+        DetectionPlan::from_sources_with_options(Vec::new(), &BTreeSet::new(), &empty_sig_opts),
+        Err(DetectError::InvalidArgument(_))
+    ));
+
+    // 3. Key and category filtering
+    let filtered = DetectionPlan::from_sources_with_options(
+        sources,
+        &BTreeSet::new(),
+        &PlanOptions {
+            include_categories: vec!["pii".to_owned()],
+            exclude_keys: vec!["us.ssn".to_owned()],
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(filtered.detector_count(), 1);
+    assert!(filtered.find_detector("ru.inn.12").is_some());
+    assert_eq!(filtered.find_detector("card.pan"), None);
+    assert_eq!(filtered.find_detector("us.ssn"), None);
+}
+
+#[test]
+fn plan_filtering_user_signatures_boundaries_and_dense_ids() {
+    let sources = sample_multi_pack_sources();
+    let valid_opts = PlanOptions {
+        include_jurisdictions: vec!["global".to_owned(), "ru".to_owned()],
+        user_signatures: vec![
+            UserSignature {
+                key: "user.pin".to_owned(),
+                literal: "PIN".to_owned(),
+                severity: Severity::Medium,
+                boundary_mode: UserSigBoundary::WholeWord,
+                case_insensitive: false,
+                mask_default: MaskConfig::redact('*'),
+            },
+            UserSignature {
+                key: "user.secret_ru".to_owned(),
+                literal: "СЕКРЕТ".to_owned(),
+                severity: Severity::High,
+                boundary_mode: UserSigBoundary::WordPrefix,
+                case_insensitive: true,
+                mask_default: MaskConfig::redact('*'),
+            },
+        ],
+        ..PlanOptions::default()
+    };
+
+    let rust = RustEngine::new();
+    let reference = ReferenceEngine::new();
+    let rust_plan = rust
+        .compile_sources_with_options(&sources, &BTreeSet::new(), &valid_opts)
+        .unwrap();
+    let ref_plan = reference
+        .compile_sources_with_options(&sources, &BTreeSet::new(), &valid_opts)
+        .unwrap();
+
+    assert_eq!(rust_plan.find_detector("us.ssn"), None);
+    assert!(rust_plan.find_detector("card.pan").is_some());
+    assert!(rust_plan.find_detector("ru.inn.12").is_some());
+    let pin_id = rust_plan.find_detector("user.pin").unwrap();
+    let sec_id = rust_plan.find_detector("user.secret_ru").unwrap();
+    assert_eq!(rust_plan.detector_key(pin_id), Some("user.pin"));
+    assert_eq!(rust_plan.detector_key(sec_id), Some("user.secret_ru"));
+    assert_eq!(rust_plan.detector_count(), 4);
+
+    let mut rust_scratch = rust.new_scratch(&rust_plan, ScratchBudget::default()).unwrap();
+    let mut ref_scratch = reference
+        .new_scratch(&ref_plan, ScratchBudget::default())
+        .unwrap();
+
+    let text = "alpine ping PIN: 1234, совершенно секретно, SSN 123-45-6789";
+    let out_rust = rust.scan_text(&rust_plan, &mut rust_scratch, text, None).unwrap();
+    let out_ref = reference
+        .scan_text(&ref_plan, &mut ref_scratch, text, None)
+        .unwrap();
+    assert_eq!(out_rust, out_ref);
+    assert_eq!(out_rust.findings.len(), 2);
+
+    assert_eq!(out_rust.findings[0].detector_id, pin_id);
+    assert_eq!(&text[out_rust.findings[0].start..out_rust.findings[0].end], "PIN");
+    assert_eq!(out_rust.findings[0].confidence, 1.0);
+    assert_eq!(out_rust.findings[0].confidence_bp, 10_000);
+    assert_eq!(
+        out_rust.findings[0].validator_strength,
+        ValidatorStrength::None
+    );
+
+    assert_eq!(out_rust.findings[1].detector_id, sec_id);
+    assert_eq!(
+        &text[out_rust.findings[1].start..out_rust.findings[1].end],
+        "секрет"
+    );
+
+    // UserSignatures with empty sources
+    let empty_src_plan = DetectionPlan::from_sources_with_options(
+        Vec::new(),
+        &BTreeSet::new(),
+        &PlanOptions {
+            user_signatures: valid_opts.user_signatures,
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(empty_src_plan.detector_count(), 2);
+}
+
+#[test]
+fn stress_budget_65_plus_detectors_4mib_and_4096b() {
+    let sk = signing_key(14);
+    let mut dets = Vec::new();
+    let mut owned_keys = Vec::new();
+    let mut owned_pats = Vec::new();
+
+    // 66 rules including complex variable patterns that exceed dense::DFA 256 KiB limit
+    for i in 0..64 {
+        owned_keys.push(format!("stress.rule.{i:02}"));
+        if i == 0 {
+            owned_pats.push(r"[ab]{1,18}a[ab]{1,18}Z".to_owned());
+        } else {
+            owned_pats.push(format!(r"R{i:02}[A-Z]{{4}}[0-9]{{4}}"));
+        }
+    }
+    owned_keys.push("stress.dense.overlap".to_owned());
+    owned_pats.push(r"\d{2,4}".to_owned());
+    owned_keys.push("stress.card".to_owned());
+    owned_pats.push(r"\d{4} \d{4} \d{4} \d{4}".to_owned());
+
+    for i in 0..owned_keys.len() {
+        dets.push(DetSpec {
+            key: &owned_keys[i],
+            category: "stress",
+            jurisdiction: "global",
+            pattern: &owned_pats[i],
+            boundary: if i == 65 {
+                BoundaryRule::symmetric(BoundarySpec::Digit)
+            } else {
+                BoundaryRule::default()
+            },
+            normalizer: Normalizer::Raw,
+            validators: vec![],
+            recognizer: RecognizerSpec::Regex,
+            scoring: make_scoring(0.0, 0.5, 2.0, 0, 0),
+        });
+    }
+
+    let pack = build_pack(&sk, "ads.stress", &dets, &InMemoryDictionaryProvider::new());
+    let rust = RustEngine::new();
+    let reference = ReferenceEngine::new();
+    let plan = rust.compile_pack(Arc::clone(&pack), &BTreeSet::new()).unwrap();
+    let ref_plan = reference.compile_pack(pack, &BTreeSet::new()).unwrap();
+    assert_eq!(plan.detector_count(), 66);
+    assert!(
+        !plan.has_dense_dfa(),
+        "66-rule stress plan must exceed Tier 0 dense::DFA 256 KiB limit and exercise HybridDfa/CompactFallback"
+    );
+
+    // 1. Default 4 MiB budget on sparse + real HybridDfa thrashing input (GaveUp + lossless ReferenceEngine match)
+    let mut scratch_4m = rust.new_scratch(&plan, ScratchBudget::default()).unwrap();
+    let mut ref_scratch = reference
+        .new_scratch(&ref_plan, ScratchBudget::default())
+        .unwrap();
+    let mut sparse = "x".repeat(70 * 1024);
+    sparse.push_str(" 4276 3800 1234 5679 ");
+    sparse.push_str(&"y".repeat(4096));
+    let out_4m = scan_text(&plan, &mut scratch_4m, &sparse, None).unwrap();
+    assert_eq!(out_4m.findings.len(), 1);
+    assert_eq!(out_4m.findings[0].detector_key, "stress.card");
+    assert!(scratch_4m.peak_bytes() <= ScratchBudget::default().max_bytes);
+
+    let mut binary_noise = String::with_capacity(140_000);
+    let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+    for idx in 0..120_000 {
+        rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        binary_noise.push(if (rng >> 63) == 1 { 'a' } else { 'b' });
+        if idx > 0 && idx % 30_000 == 0 {
+            binary_noise.push('Z');
+        }
+    }
+    binary_noise.push('Z');
+    let out_thrash = scan_text(&plan, &mut scratch_4m, &binary_noise, None).unwrap();
+    let ref_thrash = reference
+        .scan_text(&ref_plan, &mut ref_scratch, &binary_noise, None)
+        .unwrap();
+    assert!(
+        scratch_4m.hybrid_gave_up_count() > 0,
+        "expected pathological 120 KiB binary input to trigger HybridDfa GaveUp at 4 MiB"
+    );
+    assert_ne!(out_thrash.findings.len(), 0);
+    assert_eq!(out_thrash, ref_thrash);
+    assert!(scratch_4m.peak_bytes() <= ScratchBudget::default().max_bytes);
+
+    // 2. Minimum 4096 B budget on sparse large text -> MUST succeed with peak_bytes <= 4096
+    let min_budget = ScratchBudget::new(ADS_SCRATCH_MIN_BYTES).unwrap();
+    let mut min_scratch = rust.new_scratch(&plan, min_budget).unwrap();
+    let min_out = scan_text(&plan, &mut min_scratch, &sparse, None).unwrap();
+    assert_eq!(min_out, out_4m);
+    assert!(min_scratch.peak_bytes() <= ADS_SCRATCH_MIN_BYTES);
+
+    // 3. Dense candidate stream (>= 256 overlapping valid candidates) at 4096 B -> ScratchLimitExceeded
+    let dense_input = "7".repeat(140);
+    let err = scan_text(&plan, &mut min_scratch, &dense_input, None).unwrap_err();
+    assert!(matches!(
+        err,
+        DetectError::ScratchLimitExceeded { limit: 4096, .. }
+    ));
+    assert!(min_scratch.peak_bytes() <= ADS_SCRATCH_MIN_BYTES);
+
+    // 4. F1 regression: reusing the same 4096 B scratch after ScratchLimitExceeded MUST succeed
+    let recovery = scan_text(&plan, &mut min_scratch, "12", None).unwrap();
+    assert_eq!(recovery.findings.len(), 1);
+    assert_eq!(recovery.findings[0].detector_key, "stress.dense.overlap");
+    assert!(min_scratch.peak_bytes() <= ADS_SCRATCH_MIN_BYTES);
+}
+
+#[test]
+fn f1_noisy_rejected_candidates_do_not_poison_reused_4096b_scratch() {
+    let sk = signing_key(20);
+    let dets = vec![DetSpec {
+        key: "noisy.luhn",
+        category: "pii",
+        jurisdiction: "global",
+        pattern: r"\d{4}",
+        boundary: BoundaryRule::default(),
+        normalizer: Normalizer::Raw,
+        validators: vec![ValidatorSpec::Luhn],
+        recognizer: RecognizerSpec::Regex,
+        scoring: make_scoring(0.0, 0.5, 2.0, 0, 0),
+    }];
+    let pack = build_pack(&sk, "ads.noisy", &dets, &InMemoryDictionaryProvider::new());
+    let plan = DetectionPlan::from_pack(pack, &BTreeSet::new()).unwrap();
+    let min_budget = ScratchBudget::new(ADS_SCRATCH_MIN_BYTES).unwrap();
+    let mut scratch = DetectionScratch::new(&plan, min_budget).unwrap();
+
+    // 105 invalid Luhn 4-digit spans (~2520 B in EngineScratch + 1088 B PatternScratch = 3608 B <= 4096 B)
+    let noisy_input = "1112 ".repeat(105);
+    let noisy_out = scan_text(&plan, &mut scratch, &noisy_input, None).unwrap();
+    assert_eq!(noisy_out.findings.len(), 0);
+
+    // Next scan has 15 valid Luhn spans (15 * 56 B = 840 B) -> must NOT exceed 4096 B from prior raw peak!
+    let valid_input = "4242 ".repeat(15);
+    let valid_out = scan_text(&plan, &mut scratch, &valid_input, None).unwrap();
+    assert_eq!(valid_out.findings.len(), 15);
+    assert!(scratch.peak_bytes() <= ADS_SCRATCH_MIN_BYTES);
+}
+
+#[test]
+fn f2_context_weights_f64_summation_order_matches_reference_engine() {
+    let sk = signing_key(21);
+    let mut scoring = make_scoring(0.0, 0.5, 0.0, 128, 64);
+    scoring.context_weights.insert("alpha_ctx".to_owned(), 0.3);
+    scoring.context_weights.insert("beta_ctx".to_owned(), 0.2);
+    scoring.context_weights.insert("gamma_ctx".to_owned(), 0.1);
+
+    let det = DetSpec {
+        key: "ctx.float.order",
+        category: "pii",
+        jurisdiction: "global",
+        pattern: r"ID-[0-9]{4}",
+        boundary: BoundaryRule::symmetric(BoundarySpec::WordAscii),
+        normalizer: Normalizer::Raw,
+        validators: vec![],
+        recognizer: RecognizerSpec::Regex,
+        scoring,
+    };
+    let pack = build_pack(&sk, "ads.f2", &[det], &InMemoryDictionaryProvider::new());
+    let rust = RustEngine::new();
+    let reference = ReferenceEngine::new();
+    let rust_plan = rust.compile_pack(Arc::clone(&pack), &BTreeSet::new()).unwrap();
+    let ref_plan = reference.compile_pack(pack, &BTreeSet::new()).unwrap();
+    let mut rust_scratch = rust.new_scratch(&rust_plan, ScratchBudget::default()).unwrap();
+    let mut ref_scratch = reference
+        .new_scratch(&ref_plan, ScratchBudget::default())
+        .unwrap();
+
+    // Reverse alphabetical order in text so AC hit order differs from BTreeMap order
+    let text = "gamma_ctx beta_ctx alpha_ctx ID-1234";
+    let out_rust = rust.scan_text(&rust_plan, &mut rust_scratch, text, None).unwrap();
+    let out_ref = reference
+        .scan_text(&ref_plan, &mut ref_scratch, text, None)
+        .unwrap();
+    assert_eq!(out_rust, out_ref);
+    assert_eq!(out_rust.findings.len(), 1);
+    assert_eq!(
+        out_rust.findings[0].confidence.to_bits(),
+        out_ref.findings[0].confidence.to_bits()
+    );
+}
+
+fn simple_det(
+    key: &'static str,
+    category: &'static str,
+    jurisdiction: &'static str,
+    pattern: &'static str,
+    boundary: BoundaryRule,
+    recognizer: RecognizerSpec,
+    pattern_llr: f64,
+) -> DetSpec<'static> {
+    DetSpec {
+        key,
+        category,
+        jurisdiction,
+        pattern,
+        boundary,
+        normalizer: Normalizer::Raw,
+        validators: vec![],
+        recognizer,
+        scoring: make_scoring(0.0, 0.5, pattern_llr, 0, 0),
+    }
+}
+
+fn build_multi_mechanism_dets() -> Vec<DetSpec<'static>> {
+    let mut dets = build_prefix_kv_pair_dets();
+    dets.extend(build_window_token_regex_dets());
+    dets
+}
+
+fn build_prefix_kv_pair_dets() -> Vec<DetSpec<'static>> {
+    vec![
+        simple_det(
+            "it.pem_cert",
+            "it",
+            "global",
+            r"-----BEGIN CERTIFICATE-----",
+            BoundaryRule::default(),
+            RecognizerSpec::Regex,
+            2.0,
+        ),
+        simple_det(
+            "secret.pem_key",
+            "secret",
+            "global",
+            r"-----BEGIN PRIVATE KEY-----",
+            BoundaryRule::default(),
+            RecognizerSpec::Regex,
+            2.5,
+        ),
+        simple_det(
+            "ru.phrase",
+            "pii",
+            "ru",
+            r"[a-z ]{4,32}",
+            BoundaryRule::symmetric(BoundarySpec::WordUnicode),
+            RecognizerSpec::LiteralSet {
+                dict_ref: "phrases".to_owned(),
+                case_insensitive: true,
+                word_stem_ru: false,
+            },
+            2.0,
+        ),
+        simple_det(
+            "auth.kv_password",
+            "secret",
+            "global",
+            r#"[^\s"':;<>]{4,64}"#,
+            BoundaryRule::default(),
+            RecognizerSpec::KeyValueAssign {
+                keys: vec!["password".to_owned(), "пароль".to_owned()],
+                operators: vec![":".to_owned(), "=".to_owned()],
+                allow_quoted: true,
+                max_gap_bytes: 8,
+                also_cell_only: false,
+            },
+            2.0,
+        ),
+        simple_det(
+            "auth.combo_password",
+            "secret",
+            "global",
+            r"[A-Za-z0-9!@#]{4,16}",
+            BoundaryRule::symmetric(BoundarySpec::WordAscii),
+            RecognizerSpec::DelimitedPair {
+                left_pattern: r"[a-z]{3,10}@[a-z]{3,10}\.[a-z]{2,4}".to_owned(),
+                left_boundary: BoundarySpec::WordAscii,
+                delimiters: vec![":".to_owned()],
+                max_gap_bytes: 0,
+            },
+            2.0,
+        ),
+    ]
+}
+
+fn build_window_token_regex_dets() -> Vec<DetSpec<'static>> {
+    vec![
+        simple_det(
+            "ru.passport_aw",
+            "pii",
+            "ru",
+            r"\d{4} \d{6}",
+            BoundaryRule::symmetric(BoundarySpec::Digit),
+            RecognizerSpec::AnchoredWindow {
+                anchor_groups: vec![AnchorGroup {
+                    literals: vec!["паспорт".to_owned()],
+                    case_insensitive: true,
+                }],
+                min_distinct_groups: 1,
+                max_left_bytes: 32,
+                max_right_bytes: 16,
+            },
+            2.0,
+        ),
+        simple_det(
+            "crypto.bip39",
+            "crypto",
+            "global",
+            r"[a-z ]{12,64}",
+            BoundaryRule::symmetric(BoundarySpec::WordAscii),
+            RecognizerSpec::TokenSequence {
+                alphabet: TokenAlphabet::AsciiLower,
+                word_counts: vec![3],
+                min_word_len: 4,
+                max_word_len: 10,
+                token_rules: vec![TokenRule::Dict {
+                    dict_ref: "bip39".to_owned(),
+                }],
+                stop_dict_ref: None,
+                allow_all_caps: false,
+                allow_initials: false,
+            },
+            2.0,
+        ),
+        simple_det(
+            "secret.ghp",
+            "secret",
+            "global",
+            r"ghp_[A-Za-z0-9]{8}",
+            BoundaryRule::symmetric(BoundarySpec::WordAscii),
+            RecognizerSpec::PrefixAnchored {
+                prefixes: vec!["ghp_".to_owned()],
+                case_insensitive: false,
+            },
+            2.0,
+        ),
+        simple_det(
+            "misc.ci_and_cyr",
+            "pii",
+            "ru",
+            r"(?:(?i:key)[0-9]{3})|(?:\p{Cyrillic}{5})",
+            BoundaryRule::symmetric(BoundarySpec::WordUnicode),
+            RecognizerSpec::Regex,
+            2.0,
+        ),
+    ]
+}
+
+fn multi_mechanism_plans() -> &'static (DetectionPlan, ads_detect::ReferencePlan) {
+    static PLANS: OnceLock<(DetectionPlan, ads_detect::ReferencePlan)> = OnceLock::new();
+    PLANS.get_or_init(|| {
+        let sk = signing_key(15);
+        let mut dicts = InMemoryDictionaryProvider::new();
+        dicts.insert_bin_table(
+            "phrases",
+            BinTable::from_entries(["alpha beta", "beta gamma", "alpha beta gamma"]),
+        );
+        dicts.insert_fst_set("bip39", FstSet::from_entries(["abandon", "ability", "able", "about"]));
+
+        let dets = build_multi_mechanism_dets();
+        let pack = build_pack(&sk, "ads.multi", &dets, &dicts);
+        let opts = PlanOptions {
+            user_signatures: vec![UserSignature {
+                key: "user.sig".to_owned(),
+                literal: "Токен".to_owned(),
+                severity: Severity::Medium,
+                boundary_mode: UserSigBoundary::WholeWord,
+                case_insensitive: true,
+                mask_default: MaskConfig::redact('*'),
+            }],
+            ..PlanOptions::default()
+        };
+        let sources = vec![(PackSourceKind::Builtin, pack)];
+        let rust_plan = RustEngine::new()
+            .compile_sources_with_options(&sources, &BTreeSet::new(), &opts)
+            .unwrap();
+        let ref_plan = ReferenceEngine::new()
+            .compile_sources_with_options(&sources, &BTreeSet::new(), &opts)
+            .unwrap();
+        (rust_plan, ref_plan)
+    })
+}
+
+#[test]
+fn json_key_value_exact_stripe_boundary_s_i_eq_val_start() {
+    let (rust_plan, ref_plan) = multi_mechanism_plans();
+    let mut rust_scratch = DetectionScratch::new(rust_plan, ScratchBudget::default()).unwrap();
+    let mut ref_scratch = ReferenceEngine::new()
+        .new_scratch(ref_plan, ScratchBudget::default())
+        .unwrap();
+
+    // Place `MyS3cr3t!` at exact byte offset 64 (stripe_size = 64 => S_1 == val_start!)
+    let prefix = r#"{"pad": "012345678901234567890123456789012345678", "password": ""#;
+    let prefix_pad = "x".repeat(64usize.saturating_sub(prefix.len()));
+    let json = format!(r#"{prefix_pad}{prefix}MyS3cr3t!"}}"#);
+    let val_start = json.find("MyS3cr3t!").unwrap();
+    assert_eq!(val_start, 64);
+
+    let full_rust = scan_text(rust_plan, &mut rust_scratch, &json, None).unwrap();
+    let striped_rust = scan_text_striped(rust_plan, &mut rust_scratch, &json, 64, None).unwrap();
+    let full_ref = ReferenceEngine::new()
+        .scan_text(ref_plan, &mut ref_scratch, &json, None)
+        .unwrap();
+    let striped_ref = ReferenceEngine::new()
+        .scan_text_striped(ref_plan, &mut ref_scratch, &json, 64, None)
+        .unwrap();
+
+    assert_eq!(full_rust, full_ref);
+    assert_eq!(striped_rust, full_rust);
+    assert_eq!(striped_ref, full_ref);
+    assert_eq!(full_rust.findings.len(), 1);
+    assert_eq!(
+        &json[full_rust.findings[0].start..full_rust.findings[0].end],
+        "MyS3cr3t!"
+    );
+}
+
+#[test]
+fn kelvin_sign_not_matched_by_ascii_case_insensitive_and_literal_set_overlap_chain() {
+    let (rust_plan, ref_plan) = multi_mechanism_plans();
+    let mut rust_scratch = DetectionScratch::new(rust_plan, ScratchBudget::default()).unwrap();
+    let mut ref_scratch = ReferenceEngine::new()
+        .new_scratch(ref_plan, ScratchBudget::default())
+        .unwrap();
+
+    // U+212A Kelvin sign 'K' MUST NOT match `(?i:key)` (strict ASCII semantics)
+    // "alpha beta gammaX" fails outer right boundary on 'X', so inner "alpha beta" must survive!
+    let text = "\u{212A}ey123 KEY123 alpha beta gammaX Токен пароль=S3cr3t! abandon ability able";
+    let out_rust = scan_text(rust_plan, &mut rust_scratch, text, None).unwrap();
+    let out_ref = ReferenceEngine::new()
+        .scan_text(ref_plan, &mut ref_scratch, text, None)
+        .unwrap();
+    assert_eq!(out_rust, out_ref);
+    assert!(out_rust.findings.iter().any(|f| f.detector_key == "ru.phrase" && &text[f.start..f.end] == "alpha beta"));
+    assert!(!out_rust.findings.iter().any(|f| &text[f.start..f.end] == "\u{212A}ey123"));
+    assert!(out_rust.findings.iter().any(|f| &text[f.start..f.end] == "KEY123"));
+}
+
+fn multi_fragment_strategy() -> impl Strategy<Value = String> {
+    let tok = prop_oneof![
+        Just("-----BEGIN CERTIFICATE-----".to_owned()),
+        Just("-----BEGIN PRIVATE KEY-----".to_owned()),
+        Just("alpha beta gammaX".to_owned()),
+        Just("alpha beta gamma".to_owned()),
+        Just("beta gamma".to_owned()),
+        Just(r#""password": "MyS3cr3t!""#.to_owned()),
+        Just("пароль = Abcd1234".to_owned()),
+        Just("user@mail.ru:P4ssw0rd!".to_owned()),
+        Just("паспорт 4500 123456".to_owned()),
+        Just("abandon ability able".to_owned()),
+        Just("ghp_12345678".to_owned()),
+        Just("\u{212A}ey123".to_owned()),
+        Just("KEY123".to_owned()),
+        Just("Привет".to_owned()),
+        Just("токен".to_owned()),
+        Just(" ".to_owned()),
+        Just("x".to_owned()),
+    ];
+    proptest::collection::vec(tok, 0..=80).prop_map(|v| v.concat())
+}
+
+proptest! {
+    #[test]
+    fn proptest_rust_equals_reference_and_striped_across_all_mechanisms(
+        text in multi_fragment_strategy(),
+        stripe_size in prop_oneof![
+            3 => 64usize..=192,
+            2 => 193usize..=1024,
+            1 => 1025usize..=65536,
+        ],
+        high_recall in any::<bool>(),
+    ) {
+        let (rust_plan, ref_plan) = multi_mechanism_plans();
+        let mut rust_scratch = DetectionScratch::new(rust_plan, ScratchBudget::default()).unwrap();
+        let mut ref_scratch = ReferenceEngine::new().new_scratch(ref_plan, ScratchBudget::default()).unwrap();
+        let profile = if high_recall { ScanProfile::HighRecall } else { ScanProfile::Balanced };
+
+        let rust_full = scan_text_with_profile(rust_plan, &mut rust_scratch, &text, profile, None).unwrap();
+        let rust_striped = scan_text_striped_with_profile(rust_plan, &mut rust_scratch, &text, stripe_size, profile, None).unwrap();
+        let ref_full = ReferenceEngine::new().scan_text_with_profile(ref_plan, &mut ref_scratch, &text, profile, None).unwrap();
+        let ref_striped = ReferenceEngine::new().scan_text_striped_with_profile(ref_plan, &mut ref_scratch, &text, stripe_size, profile, None).unwrap();
+
+        prop_assert_eq!(&rust_full, &ref_full);
+        prop_assert_eq!(&rust_striped, &rust_full);
+        prop_assert_eq!(&ref_striped, &ref_full);
+    }
+}

@@ -43,7 +43,9 @@ fn map_detect_error(err: &DetectError) -> FfiError {
         DetectError::ScratchLimitExceeded { .. } => {
             FfiError::new(ADS_ERR_RESOURCE_LIMIT, err.to_string())
         }
-        DetectError::PlanMismatch { .. } => FfiError::invalid_arg(err.to_string()),
+        DetectError::PlanMismatch { .. } | DetectError::InvalidArgument(_) => {
+            FfiError::invalid_arg(err.to_string())
+        }
         DetectError::TooManyDetectors { .. } => FfiError::new(
             angryscan_detect::runtime::ADS_ERR_PACK_FORMAT,
             err.to_string(),
