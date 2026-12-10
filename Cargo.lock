@@ -171,6 +171,7 @@ name = "ads-reveal"
 version = "0.1.0"
 dependencies = [
  "ads-detect",
+ "ads-engine-rust",
  "ads-mask",
  "ads-pack",
  "ads-pattern",

@@ -5,9 +5,15 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
 
+pub use ads_engine_rust::UserSigBoundary;
+use ads_engine_rust::{
+    EngineProgram, EngineScratch, RuleInput, ScanWindowContext, UserSignatureInput,
+    align_utf8_left, eq_folded_ascii_cyrillic, fold_ascii_cyrillic_str,
+};
+use ads_mask::MaskConfig;
 use ads_pack::{Detector, Pack, ResolvedCatalog};
-use ads_pattern::{BoundaryRule, LinearPattern};
-use ads_types::{Hmac256, Locator, LocatorSegment};
+use ads_pattern::{BoundaryRule, BoundarySpec};
+use ads_types::{Hmac256, Locator, LocatorSegment, NORMALIZER_VERSION_V1, Normalizer};
 use ads_validate::{
     CustomValidator, DictionaryProvider, InMemoryDictionaryProvider, Verdict, validate_chain,
 };
@@ -37,13 +43,46 @@ pub enum SpanVerifyStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnsupportedDetectorError;
 
-/// Lookup interface providing [`Detector`] definitions and pack-local [`DictionaryProvider`]s.
+/// Dynamic user-supplied literal signature specification for Reveal and Masker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserSignatureSpec {
+    /// Unique canonical key (must be non-empty).
+    pub key: String,
+    /// Non-empty UTF-8 literal to match.
+    pub literal: String,
+    /// Word/substring boundary requirement around matched spans.
+    pub boundary_mode: UserSigBoundary,
+    /// Enables ASCII + Cyrillic case-folding during matching and `UnicodeLowerCollapseWs` normalization.
+    pub case_insensitive: bool,
+    /// Default masking configuration for findings produced by this signature.
+    pub mask_default: MaskConfig,
+}
+
+impl UserSignatureSpec {
+    /// Returns the canonical [`Normalizer`] used when computing `value_hmac` for this signature.
+    #[must_use]
+    pub const fn normalizer(&self) -> Normalizer {
+        if self.case_insensitive {
+            Normalizer::UnicodeLowerCollapseWs
+        } else {
+            Normalizer::Raw
+        }
+    }
+}
+
+/// Lookup interface providing [`Detector`] definitions, pack-local [`DictionaryProvider`]s,
+/// and dynamic [`UserSignatureSpec`] entries.
 pub trait DetectorCatalog {
     /// Looks up a detector by canonical `detector_key` along with its owning dictionary provider.
     fn get_detector(
         &self,
         detector_key: &str,
     ) -> Option<(&Detector, Option<&dyn DictionaryProvider>)>;
+
+    /// Looks up a dynamic user signature by canonical `detector_key`.
+    fn get_user_signature(&self, _detector_key: &str) -> Option<&UserSignatureSpec> {
+        None
+    }
 }
 
 impl DetectorCatalog for Pack {
@@ -88,10 +127,12 @@ impl DetectorCatalog for Vec<Detector> {
     }
 }
 
-/// Simple in-memory [`DetectorCatalog`] holding [`Detector`] definitions and optional dictionaries.
+/// Simple in-memory [`DetectorCatalog`] holding [`Detector`] definitions,
+/// [`UserSignatureSpec`] entries, and optional dictionaries.
 #[derive(Debug, Clone, Default)]
 pub struct InMemoryDetectorCatalog {
     detectors: BTreeMap<String, Detector>,
+    user_signatures: BTreeMap<String, UserSignatureSpec>,
     dictionaries: InMemoryDictionaryProvider,
 }
 
@@ -114,6 +155,11 @@ impl InMemoryDetectorCatalog {
         self.detectors.insert(detector.key.clone(), detector);
     }
 
+    /// Inserts or replaces a [`UserSignatureSpec`] keyed by `sig.key`.
+    pub fn insert_user_signature(&mut self, sig: UserSignatureSpec) {
+        self.user_signatures.insert(sig.key.clone(), sig);
+    }
+
     /// Returns a mutable reference to the catalog's dictionary provider.
     pub fn dictionaries_mut(&mut self) -> &mut InMemoryDictionaryProvider {
         &mut self.dictionaries
@@ -128,6 +174,66 @@ impl DetectorCatalog for InMemoryDetectorCatalog {
         self.detectors
             .get(detector_key)
             .map(|d| (d, Some(&self.dictionaries as &dyn DictionaryProvider)))
+    }
+
+    fn get_user_signature(&self, detector_key: &str) -> Option<&UserSignatureSpec> {
+        self.user_signatures.get(detector_key)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ResolvedCatalogRule<'a> {
+    Detector {
+        detector: &'a Detector,
+        dictionaries: Option<&'a dyn DictionaryProvider>,
+    },
+    UserSignature(&'a UserSignatureSpec),
+}
+
+impl ResolvedCatalogRule<'_> {
+    #[must_use]
+    pub(crate) const fn is_pcre2(&self) -> bool {
+        match self {
+            Self::Detector { detector, .. } => detector.pattern.is_pcre2(),
+            Self::UserSignature(_) => false,
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn mask_default(&self) -> MaskConfig {
+        match self {
+            Self::Detector { detector, .. } => detector.mask_default,
+            Self::UserSignature(sig) => sig.mask_default,
+        }
+    }
+}
+
+pub(crate) fn lookup_catalog_rule<'a>(
+    catalog: &'a dyn DetectorCatalog,
+    detector_key: &str,
+) -> Option<ResolvedCatalogRule<'a>> {
+    if let Some((detector, dictionaries)) = catalog.get_detector(detector_key) {
+        Some(ResolvedCatalogRule::Detector {
+            detector,
+            dictionaries,
+        })
+    } else {
+        catalog
+            .get_user_signature(detector_key)
+            .map(ResolvedCatalogRule::UserSignature)
+    }
+}
+
+#[must_use]
+pub(crate) const fn user_sig_boundary_rule(mode: UserSigBoundary) -> BoundaryRule {
+    match mode {
+        UserSigBoundary::Substring => BoundaryRule::new(BoundarySpec::None, BoundarySpec::None),
+        UserSigBoundary::WordPrefix => {
+            BoundaryRule::new(BoundarySpec::WordUnicode, BoundarySpec::None)
+        }
+        UserSigBoundary::WholeWord => {
+            BoundaryRule::new(BoundarySpec::WordUnicode, BoundarySpec::WordUnicode)
+        }
     }
 }
 
@@ -159,14 +265,19 @@ pub(crate) fn verify_file_span_window(
     file_len: u64,
     raw_start: u64,
     raw_end: u64,
-    detector: &Detector,
-    dictionaries: Option<&dyn DictionaryProvider>,
+    rule: ResolvedCatalogRule<'_>,
     custom_validator: Option<&dyn CustomValidator>,
     master_key: &LedgerMasterKey,
     expected_value_hmac: Hmac256,
 ) -> Result<(Zeroizing<String>, SpanVerifyStatus), WindowVerifyError> {
-    let Some(linear) = detector.pattern.as_linear() else {
-        return Err(WindowVerifyError::UnsupportedDetector);
+    let max_match_bytes = match rule {
+        ResolvedCatalogRule::Detector { detector, .. } => {
+            let Some(linear) = detector.pattern.as_linear() else {
+                return Err(WindowVerifyError::UnsupportedDetector);
+            };
+            linear.max_match_bytes()
+        }
+        ResolvedCatalogRule::UserSignature(sig) => sig.literal.len(),
     };
 
     if raw_start > raw_end || raw_end > file_len {
@@ -174,9 +285,9 @@ pub(crate) fn verify_file_span_window(
     }
 
     let span_len = raw_end - raw_start;
-    if span_len > linear.max_match_bytes() as u64 {
-        // Beyond max_match_bytes, anchored L0 match is impossible; avoid allocating large buffers
-        // for bogus or oversized locators.
+    if span_len > max_match_bytes as u64 {
+        // Beyond max_match_bytes, anchored L0/signature match is impossible; avoid allocating large
+        // buffers for bogus or oversized locators.
         return Ok((Zeroizing::new(String::new()), SpanVerifyStatus::NotAMatch));
     }
 
@@ -208,10 +319,9 @@ pub(crate) fn verify_file_span_window(
         at_file_end: window_end == file_len,
     };
 
-    let status = verify_live_span_window(
+    let status = verify_live_rule_span_window(
         &window,
-        detector,
-        dictionaries,
+        rule,
         custom_validator,
         master_key,
         expected_value_hmac,
@@ -246,20 +356,114 @@ pub fn verify_live_span(
     master_key: &LedgerMasterKey,
     expected_value_hmac: Hmac256,
 ) -> Result<SpanVerifyStatus, UnsupportedDetectorError> {
+    verify_live_rule_span(
+        file_bytes,
+        span,
+        ResolvedCatalogRule::Detector {
+            detector,
+            dictionaries,
+        },
+        custom_validator,
+        master_key,
+        expected_value_hmac,
+    )
+}
+
+pub(crate) fn verify_live_rule_span(
+    file_bytes: &[u8],
+    span: Range<usize>,
+    rule: ResolvedCatalogRule<'_>,
+    custom_validator: Option<&dyn CustomValidator>,
+    master_key: &LedgerMasterKey,
+    expected_value_hmac: Hmac256,
+) -> Result<SpanVerifyStatus, UnsupportedDetectorError> {
     let window = ByteWindowSlice {
         bytes: file_bytes,
         span,
         at_file_start: true,
         at_file_end: true,
     };
-    verify_live_span_window(
+    verify_live_rule_span_window(
         &window,
-        detector,
-        dictionaries,
+        rule,
         custom_validator,
         master_key,
         expected_value_hmac,
     )
+}
+
+pub(crate) fn verify_live_rule_span_window(
+    window: &ByteWindowSlice<'_>,
+    rule: ResolvedCatalogRule<'_>,
+    custom_validator: Option<&dyn CustomValidator>,
+    master_key: &LedgerMasterKey,
+    expected_value_hmac: Hmac256,
+) -> Result<SpanVerifyStatus, UnsupportedDetectorError> {
+    match rule {
+        ResolvedCatalogRule::Detector {
+            detector,
+            dictionaries,
+        } => verify_live_span_window(
+            window,
+            detector,
+            dictionaries,
+            custom_validator,
+            master_key,
+            expected_value_hmac,
+        ),
+        ResolvedCatalogRule::UserSignature(sig) => Ok(verify_live_user_signature_window(
+            window,
+            sig,
+            master_key,
+            expected_value_hmac,
+        )),
+    }
+}
+
+fn user_signature_matches(sig: &UserSignatureSpec, span_str: &str) -> bool {
+    if sig.literal.is_empty() {
+        return false;
+    }
+    if sig.case_insensitive {
+        let folded = fold_ascii_cyrillic_str(&sig.literal);
+        eq_folded_ascii_cyrillic(span_str.as_bytes(), folded.as_bytes())
+    } else {
+        span_str == sig.literal
+    }
+}
+
+fn verify_live_user_signature_window(
+    window: &ByteWindowSlice<'_>,
+    sig: &UserSignatureSpec,
+    master_key: &LedgerMasterKey,
+    expected_value_hmac: Hmac256,
+) -> SpanVerifyStatus {
+    let (start, end) = (window.span.start, window.span.end);
+    if start > end || end > window.bytes.len() {
+        return SpanVerifyStatus::NotAMatch;
+    }
+
+    let Ok(span_str) = std::str::from_utf8(&window.bytes[start..end]) else {
+        return SpanVerifyStatus::NotAMatch;
+    };
+
+    if !user_signature_matches(sig, span_str) {
+        return SpanVerifyStatus::NotAMatch;
+    }
+
+    let boundary = user_sig_boundary_rule(sig.boundary_mode);
+    if !check_window_boundaries(&boundary, window) {
+        return SpanVerifyStatus::BoundaryBroken;
+    }
+
+    let normalized = sig.normalizer().normalize(span_str);
+    let actual_hmac =
+        master_key.compute_value_hmac(&sig.key, NORMALIZER_VERSION_V1, normalized.as_bytes());
+    if actual_hmac != expected_value_hmac {
+        return SpanVerifyStatus::ValueChanged;
+    }
+
+    SpanVerifyStatus::Verified
 }
 
 pub(crate) fn verify_live_span_window(
@@ -374,9 +578,7 @@ pub(crate) fn check_window_boundaries(
 
 pub(crate) struct StreamTarget<'a> {
     pub(crate) target_index: usize,
-    pub(crate) detector: &'a Detector,
-    pub(crate) linear: &'a LinearPattern,
-    pub(crate) dictionaries: Option<&'a dyn DictionaryProvider>,
+    pub(crate) rule: ResolvedCatalogRule<'a>,
     pub(crate) master_key: &'a LedgerMasterKey,
     pub(crate) expected_value_hmac: Hmac256,
 }
@@ -389,6 +591,18 @@ pub(crate) struct StreamMatchedSpan {
     pub(crate) target_index: usize,
 }
 
+enum CompiledRuleTargets<'a> {
+    Detector {
+        detector: &'a Detector,
+        dictionaries: Option<&'a dyn DictionaryProvider>,
+        target_indices: Vec<usize>,
+    },
+    UserSignature {
+        sig: &'a UserSignatureSpec,
+        target_indices: Vec<usize>,
+    },
+}
+
 struct WindowScanParams {
     buf_file_offset: u64,
     core_start: usize,
@@ -397,8 +611,131 @@ struct WindowScanParams {
     at_file_end: bool,
 }
 
-/// Performs a bounded-memory overlapping streaming scan of `reader` and returns
-/// conflict-resolved non-overlapping spans matching the requested `(detector, value_hmac)` targets.
+struct StreamGeometry {
+    max_match_bytes: usize,
+    left_keep_bytes: usize,
+    max_right_lookahead: usize,
+    right_margin: usize,
+}
+
+struct CompiledStreamPlan<'a> {
+    program: EngineProgram,
+    compiled_targets: Vec<CompiledRuleTargets<'a>>,
+    geometry: StreamGeometry,
+}
+
+fn prepare_stream_program<'a>(targets: &[StreamTarget<'a>]) -> io::Result<CompiledStreamPlan<'a>> {
+    let mut max_match_bytes = 1usize;
+    let mut max_det_left_lookback = 0usize;
+    let mut max_right_lookahead = 0usize;
+
+    let mut det_slots: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut det_entries: Vec<(&Detector, Option<&dyn DictionaryProvider>, Vec<usize>)> = Vec::new();
+    let mut sig_slots: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut sig_entries: Vec<(&UserSignatureSpec, Vec<usize>)> = Vec::new();
+
+    for (idx, t) in targets.iter().enumerate() {
+        match t.rule {
+            ResolvedCatalogRule::Detector {
+                detector,
+                dictionaries,
+            } => {
+                let Some(linear) = detector.pattern.as_linear() else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("detector '{}' requires pcre2", detector.key),
+                    ));
+                };
+                max_match_bytes = max_match_bytes.max(linear.max_match_bytes());
+                max_det_left_lookback =
+                    max_det_left_lookback.max(detector.recognizer.max_left_lookback_bytes());
+                max_right_lookahead =
+                    max_right_lookahead.max(detector.recognizer.max_right_lookahead_bytes());
+
+                if let Some(&slot) = det_slots.get(detector.key.as_str()) {
+                    det_entries[slot].2.push(idx);
+                } else {
+                    let slot = det_entries.len();
+                    det_slots.insert(detector.key.as_str(), slot);
+                    det_entries.push((detector, dictionaries, vec![idx]));
+                }
+            }
+            ResolvedCatalogRule::UserSignature(sig) => {
+                let folded_len = if sig.case_insensitive {
+                    sig.literal.len().max(sig.literal.to_lowercase().len())
+                } else {
+                    sig.literal.len()
+                };
+                max_match_bytes = max_match_bytes.max(folded_len);
+
+                if let Some(&slot) = sig_slots.get(sig.key.as_str()) {
+                    sig_entries[slot].1.push(idx);
+                } else {
+                    let slot = sig_entries.len();
+                    sig_slots.insert(sig.key.as_str(), slot);
+                    sig_entries.push((sig, vec![idx]));
+                }
+            }
+        }
+    }
+
+    let empty_dicts = InMemoryDictionaryProvider::new();
+    let rule_inputs: Vec<RuleInput<'_>> = det_entries
+        .iter()
+        .map(|&(detector, dictionaries, _)| RuleInput {
+            detector,
+            dictionaries: dictionaries.unwrap_or(&empty_dicts),
+        })
+        .collect();
+    let user_sig_inputs: Vec<UserSignatureInput<'_>> = sig_entries
+        .iter()
+        .map(|&(sig, _)| UserSignatureInput {
+            literal: &sig.literal,
+            boundary_mode: sig.boundary_mode,
+            case_insensitive: sig.case_insensitive,
+        })
+        .collect();
+
+    let mut compiled_targets: Vec<CompiledRuleTargets<'_>> =
+        Vec::with_capacity(det_entries.len() + sig_entries.len());
+    for (detector, dictionaries, target_indices) in det_entries {
+        compiled_targets.push(CompiledRuleTargets::Detector {
+            detector,
+            dictionaries,
+            target_indices,
+        });
+    }
+    for (sig, target_indices) in sig_entries {
+        compiled_targets.push(CompiledRuleTargets::UserSignature {
+            sig,
+            target_indices,
+        });
+    }
+
+    let program = EngineProgram::compile(&rule_inputs, &user_sig_inputs)
+        .map_err(|e| io::Error::other(e.to_string()))?;
+
+    let max_left_lookback = max_det_left_lookback.saturating_add(4);
+    let left_keep_bytes = max_left_lookback.max(4);
+    let right_margin = max_match_bytes
+        .saturating_add(max_right_lookahead)
+        .saturating_add(8);
+
+    Ok(CompiledStreamPlan {
+        program,
+        compiled_targets,
+        geometry: StreamGeometry {
+            max_match_bytes,
+            left_keep_bytes,
+            max_right_lookahead,
+            right_margin,
+        },
+    })
+}
+
+/// Performs a bounded-memory overlapping streaming scan of `reader` via `ads-engine-rust`
+/// (`EngineProgram::scan_window` without L1 `Balanced` threshold cutoff) and returns
+/// conflict-resolved non-overlapping spans matching the requested targets.
 pub(crate) fn stream_find_matching_spans<R: Read>(
     reader: &mut R,
     targets: &[StreamTarget<'_>],
@@ -409,17 +746,19 @@ pub(crate) fn stream_find_matching_spans<R: Read>(
         return Ok(Vec::new());
     }
 
-    let max_match_bytes = targets
-        .iter()
-        .map(|t| t.linear.max_match_bytes())
-        .max()
-        .unwrap_or(1)
-        .max(1);
+    let plan = prepare_stream_program(targets)?;
+    let geo = &plan.geometry;
     let core_bytes = chunk_core_bytes.max(16);
-    let left_keep_bytes = 4usize;
-    let right_margin = max_match_bytes + 8;
+    let window_cap = geo
+        .left_keep_bytes
+        .saturating_add(core_bytes)
+        .saturating_add(geo.right_margin);
+    let scratch_budget =
+        ads_engine_rust::DEFAULT_SCRATCH_MAX_BYTES.max(window_cap.saturating_mul(16));
+    let mut scratch = EngineScratch::new(&plan.program, scratch_budget)
+        .map_err(|e| io::Error::other(e.to_string()))?;
 
-    let mut buf: Vec<u8> = Vec::with_capacity(left_keep_bytes + core_bytes + right_margin);
+    let mut buf: Vec<u8> = Vec::with_capacity(window_cap);
     let mut read_scratch = vec![0u8; 32 * 1024];
     let mut buf_file_offset: u64 = 0;
     let mut core_start_in_buf: usize = 0;
@@ -427,7 +766,7 @@ pub(crate) fn stream_find_matching_spans<R: Read>(
     let mut raw_matches: Vec<StreamMatchedSpan> = Vec::new();
 
     loop {
-        let target_fill = core_start_in_buf + core_bytes + right_margin;
+        let target_fill = core_start_in_buf + core_bytes + geo.right_margin;
         while !eof_reached && buf.len() < target_fill {
             let want = (target_fill - buf.len()).min(read_scratch.len());
             match reader.read(&mut read_scratch[..want]) {
@@ -451,8 +790,12 @@ pub(crate) fn stream_find_matching_spans<R: Read>(
         let core_end_in_buf = if eof_reached {
             window_end
         } else {
+            let right_reserve = geo
+                .max_match_bytes
+                .saturating_add(geo.max_right_lookahead)
+                .saturating_add(4);
             let raw_end = (core_start_in_buf + core_bytes)
-                .min(window_end.saturating_sub(max_match_bytes + 4))
+                .min(window_end.saturating_sub(right_reserve))
                 .max(core_start_in_buf + 1)
                 .min(window_end);
             align_char_boundary_backward(&buf, core_start_in_buf, raw_end)
@@ -468,16 +811,19 @@ pub(crate) fn stream_find_matching_spans<R: Read>(
         scan_stream_window(
             &buf[..window_end],
             &params,
+            &plan.program,
+            &mut scratch,
             targets,
+            &plan.compiled_targets,
             custom_validator,
             &mut raw_matches,
-        );
+        )?;
 
         if eof_reached || core_end_in_buf >= window_end {
             break;
         }
 
-        let raw_keep = core_end_in_buf.saturating_sub(left_keep_bytes);
+        let raw_keep = core_end_in_buf.saturating_sub(geo.left_keep_bytes);
         let keep_from = align_char_boundary_forward(&buf, raw_keep, core_end_in_buf);
         buf.drain(..keep_from);
         buf_file_offset += keep_from as u64;
@@ -487,85 +833,173 @@ pub(crate) fn stream_find_matching_spans<R: Read>(
     Ok(resolve_non_overlapping_stream_matches(raw_matches))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_stream_window(
     window_bytes: &[u8],
     params: &WindowScanParams,
+    program: &EngineProgram,
+    scratch: &mut EngineScratch,
     targets: &[StreamTarget<'_>],
+    compiled_targets: &[CompiledRuleTargets<'_>],
     custom_validator: Option<&dyn CustomValidator>,
     out: &mut Vec<StreamMatchedSpan>,
-) {
+) -> io::Result<()> {
     let at_file_start = params.buf_file_offset == 0;
     let mut sub_offset = 0usize;
 
     for chunk in window_bytes.utf8_chunks() {
         let sub_str = chunk.valid();
         if !sub_str.is_empty() {
-            let sub_starts_at_bof = at_file_start && sub_offset == 0;
-            let sub_ends_at_eof =
-                params.at_file_end && (sub_offset + sub_str.len() == params.window_end);
+            let sub_start = sub_offset;
+            let sub_end = sub_start + sub_str.len();
+            let sub_starts_at_bof = at_file_start && sub_start == 0;
+            let sub_ends_at_eof = params.at_file_end && sub_end == params.window_end;
 
-            for target in targets {
-                for span in target.linear.find_overlapping_matches(sub_str) {
-                    let in_buf_start = sub_offset + span.start;
-                    let is_trailing_empty = span.start == span.end
-                        && params.at_file_end
-                        && in_buf_start == params.window_end;
-                    let in_core =
-                        in_buf_start >= params.core_start && in_buf_start < params.core_end;
-                    if !in_core && !is_trailing_empty {
-                        continue;
-                    }
+            let raw_rel_core_start = params
+                .core_start
+                .saturating_sub(sub_start)
+                .min(sub_str.len());
+            let raw_rel_core_end = params.core_end.saturating_sub(sub_start).min(sub_str.len());
+            let rel_core_start = align_utf8_left(sub_str, raw_rel_core_start);
+            let rel_core_end = align_utf8_left(sub_str, raw_rel_core_end);
 
-                    if !target.detector.boundary.check_boundaries(
+            let has_core =
+                rel_core_start < rel_core_end || (sub_ends_at_eof && rel_core_end == sub_str.len());
+            if has_core {
+                let ctx = ScanWindowContext {
+                    text: sub_str,
+                    core_range: rel_core_start..rel_core_end,
+                    is_bof: sub_starts_at_bof,
+                    is_eof: sub_ends_at_eof,
+                    is_cell: false,
+                };
+                let candidates = program
+                    .scan_window(scratch, &ctx)
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+
+                for &cand in candidates {
+                    process_stream_candidate(
                         sub_str,
-                        span.start,
-                        span.end,
+                        sub_start,
+                        params.buf_file_offset,
                         sub_starts_at_bof,
                         sub_ends_at_eof,
-                    ) {
-                        continue;
-                    }
-
-                    let raw_slice = &sub_str[span.start..span.end];
-                    let normalized = target.detector.normalizer.normalize(raw_slice);
-                    let validation = validate_chain(
-                        &target.detector.validators,
-                        &target.detector.key,
-                        normalized.as_bytes(),
-                        target.dictionaries,
+                        cand,
+                        targets,
+                        &compiled_targets[cand.rule_index],
                         custom_validator,
+                        out,
                     );
-                    if validation.verdict == Verdict::Fail {
-                        continue;
-                    }
+                }
+            }
+            sub_offset += sub_str.len();
+        }
+        sub_offset += chunk.invalid().len();
+    }
+    Ok(())
+}
 
-                    let actual_hmac = target.master_key.compute_value_hmac(
-                        &target.detector.key,
-                        target.detector.normalizer_version,
-                        normalized.as_bytes(),
-                    );
-                    if actual_hmac != target.expected_value_hmac {
-                        continue;
-                    }
+#[allow(clippy::too_many_arguments)]
+fn process_stream_candidate(
+    sub_str: &str,
+    sub_start: usize,
+    buf_file_offset: u64,
+    sub_starts_at_bof: bool,
+    sub_ends_at_eof: bool,
+    cand: ads_engine_rust::CandidateSpan,
+    targets: &[StreamTarget<'_>],
+    compiled_rule: &CompiledRuleTargets<'_>,
+    custom_validator: Option<&dyn CustomValidator>,
+    out: &mut Vec<StreamMatchedSpan>,
+) {
+    let raw_slice = &sub_str[cand.start..cand.end];
+    let abs_start = buf_file_offset + (sub_start + cand.start) as u64;
+    let abs_end = buf_file_offset + (sub_start + cand.end) as u64;
 
-                    let status = if validation.verdict == Verdict::Unknown {
-                        SpanVerifyStatus::UnverifiedPluginError
-                    } else {
-                        SpanVerifyStatus::Verified
-                    };
+    match compiled_rule {
+        CompiledRuleTargets::Detector {
+            detector,
+            dictionaries,
+            target_indices,
+        } => {
+            if !detector.boundary.check_boundaries(
+                sub_str,
+                cand.start,
+                cand.end,
+                sub_starts_at_bof,
+                sub_ends_at_eof,
+            ) {
+                return;
+            }
+            let normalized = detector.normalizer.normalize(raw_slice);
+            let validation = validate_chain(
+                &detector.validators,
+                &detector.key,
+                normalized.as_bytes(),
+                *dictionaries,
+                custom_validator,
+            );
+            if validation.verdict == Verdict::Fail {
+                return;
+            }
+            let status = if validation.verdict == Verdict::Unknown {
+                SpanVerifyStatus::UnverifiedPluginError
+            } else {
+                SpanVerifyStatus::Verified
+            };
 
+            for &target_idx in target_indices {
+                let target = &targets[target_idx];
+                let actual_hmac = target.master_key.compute_value_hmac(
+                    &detector.key,
+                    detector.normalizer_version,
+                    normalized.as_bytes(),
+                );
+                if actual_hmac == target.expected_value_hmac {
                     out.push(StreamMatchedSpan {
-                        start: params.buf_file_offset + in_buf_start as u64,
-                        end: params.buf_file_offset + (sub_offset + span.end) as u64,
+                        start: abs_start,
+                        end: abs_end,
                         value: Zeroizing::new(String::from(raw_slice)),
                         status,
                         target_index: target.target_index,
                     });
                 }
             }
-            sub_offset += sub_str.len();
         }
-        sub_offset += chunk.invalid().len();
+        CompiledRuleTargets::UserSignature {
+            sig,
+            target_indices,
+        } => {
+            let boundary = user_sig_boundary_rule(sig.boundary_mode);
+            if !boundary.check_boundaries(
+                sub_str,
+                cand.start,
+                cand.end,
+                sub_starts_at_bof,
+                sub_ends_at_eof,
+            ) {
+                return;
+            }
+            let normalized = sig.normalizer().normalize(raw_slice);
+
+            for &target_idx in target_indices {
+                let target = &targets[target_idx];
+                let actual_hmac = target.master_key.compute_value_hmac(
+                    &sig.key,
+                    NORMALIZER_VERSION_V1,
+                    normalized.as_bytes(),
+                );
+                if actual_hmac == target.expected_value_hmac {
+                    out.push(StreamMatchedSpan {
+                        start: abs_start,
+                        end: abs_end,
+                        value: Zeroizing::new(String::from(raw_slice)),
+                        status: SpanVerifyStatus::Verified,
+                        target_index: target.target_index,
+                    });
+                }
+            }
+        }
     }
 }
 

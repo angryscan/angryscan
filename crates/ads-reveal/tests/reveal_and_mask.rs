@@ -13,8 +13,9 @@ use ads_reveal::{
     KeyProviderError, KeyProviderWarning, KeySource, KeyStore, LedgerMasterKey, MaskItem,
     MaskOptions, MaskOutcome, ObjectRevealOutcome, ObjectRevealRequest, OnDemandReveal,
     RevealOptions, RevealOutcome, RevealRequest, STREAMING_MASK_THRESHOLD_BYTES, SpanVerifyStatus,
-    TransactionalMasker, WINDOWS_SID_BUILTIN_ADMINS, WINDOWS_SID_LOCAL_SYSTEM,
-    WindowsAceDescriptor, WindowsAceKind, WindowsDaclDescriptor, evaluate_windows_dacl,
+    TransactionalMasker, UserSigBoundary, UserSignatureSpec, WINDOWS_SID_BUILTIN_ADMINS,
+    WINDOWS_SID_LOCAL_SYSTEM, WindowsAceDescriptor, WindowsAceKind, WindowsDaclDescriptor,
+    evaluate_windows_dacl,
 };
 use ads_types::{
     DetectorId, Locator, LocatorSegment, NORMALIZER_VERSION_V1, Normalizer, ObjectFlags, Severity,
@@ -2075,4 +2076,452 @@ fn streaming_mask_batch_aborts_on_unknown_plugin_all_or_nothing() {
         fs::read(&file_path).expect("unchanged after plugin aborts"),
         payload.as_bytes()
     );
+}
+
+fn kv_password_detector(report_threshold: f64) -> Detector {
+    let mut scoring = default_scoring();
+    scoring.report_threshold = report_threshold;
+    Detector {
+        id: DetectorId(0),
+        key: String::from("auth.password"),
+        version: Version::new(1, 0, 0),
+        severity: Severity::High,
+        category: String::from("secret"),
+        jurisdiction: String::from("global"),
+        tags: Vec::new(),
+        pattern: PatternSpec::parse(r#"[^\s"':;<>]{4,64}"#, &[] as &[&str], None)
+            .expect("valid password L0 Pattern IR"),
+        capabilities_required: Vec::new(),
+        boundary: BoundaryRule::new(BoundarySpec::WordUnicode, BoundarySpec::None),
+        normalizer: Normalizer::Raw,
+        normalizer_version: NORMALIZER_VERSION_V1,
+        validators: Vec::new(),
+        recognizer: RecognizerSpec::KeyValueAssign {
+            keys: vec![String::from("password")],
+            operators: vec![String::from(":")],
+            allow_quoted: true,
+            max_gap_bytes: 16,
+            also_cell_only: false,
+        },
+        scoring,
+        mask_default: MaskConfig::redact('*'),
+    }
+}
+
+#[test]
+fn truncated_key_value_assign_uses_engine_program_without_balanced_cutoff() {
+    let dir = tempdir().expect("tempdir");
+    let file_path = dir.path().join("kv_truncated.json");
+
+    // Glued `"XMyS3cr3t!"` violates WordUnicode; `"other"` has wrong key; `"password"` spans chunk split.
+    let payload = concat!(
+        r#"{"noise": "XMyS3cr3t!", "#,
+        r#""other": "MyS3cr3t!", "#,
+        r#""password": "MyS3cr3t!"}"#,
+    );
+    write_file_with_mode(&file_path, payload.as_bytes(), 0o600);
+
+    // High threshold (0.999 > sigmoid(1.0) ≈ 0.731) ensures Balanced cutoff is bypassed.
+    let pass_det = kv_password_detector(0.999);
+    let mut catalog = InMemoryDetectorCatalog::new();
+    catalog.insert(pass_det.clone());
+
+    let key = LedgerMasterKey::from_bytes([0x61u8; 32]);
+    let expected_hmac =
+        key.compute_value_hmac(&pass_det.key, pass_det.normalizer_version, b"MyS3cr3t!");
+    let expected_start = payload.rfind("MyS3cr3t!").expect("password value start") as u64;
+    let expected_end = expected_start + "MyS3cr3t!".len() as u64;
+
+    let reveal = OnDemandReveal::reveal_object(
+        &ObjectRevealRequest {
+            file_path: &file_path,
+            object_flags: ObjectFlags::LOCATORS_TRUNCATED,
+            locators: &[],
+            detector_key: &pass_det.key,
+            key_id: *key.key_id(),
+            expected_value_hmac: expected_hmac,
+        },
+        &catalog,
+        &key,
+        &RevealOptions {
+            streaming_chunk_bytes: Some(24),
+            ..RevealOptions::default()
+        },
+    );
+    match reveal {
+        ObjectRevealOutcome::Revealed {
+            occurrences,
+            used_streaming_pass,
+        } => {
+            assert!(used_streaming_pass);
+            assert_eq!(occurrences.len(), 1);
+            assert_eq!(occurrences[0].start, expected_start);
+            assert_eq!(occurrences[0].end, expected_end);
+            assert_eq!(occurrences[0].value.as_str(), "MyS3cr3t!");
+            assert_eq!(occurrences[0].status, SpanVerifyStatus::Verified);
+        }
+        other => panic!("expected Revealed(1), got {other:?}"),
+    }
+
+    let mask_res = TransactionalMasker::mask_batch(
+        &file_path,
+        &[MaskItem::new(
+            Locator::file_byte_range("file:///kv_truncated.json", expected_start, expected_end),
+            &pass_det.key,
+            *key.key_id(),
+            expected_hmac,
+        )],
+        &catalog,
+        &key,
+        &MaskOptions {
+            object_flags: ObjectFlags::LOCATORS_TRUNCATED,
+            streaming_chunk_bytes: Some(24),
+            ..MaskOptions::default()
+        },
+    );
+    assert!(matches!(
+        mask_res,
+        MaskOutcome::Masked {
+            replaced_count: 1,
+            used_streaming_pass: true,
+            ..
+        }
+    ));
+    assert_eq!(
+        fs::read_to_string(&file_path).expect("read masked json"),
+        concat!(
+            r#"{"noise": "XMyS3cr3t!", "#,
+            r#""other": "MyS3cr3t!", "#,
+            r#""password": "*********"}"#,
+        )
+    );
+}
+
+fn secret_ci_user_signature() -> UserSignatureSpec {
+    UserSignatureSpec {
+        key: String::from("user.sig.secret_ci"),
+        literal: String::from("СЕКРЕТ"),
+        boundary_mode: UserSigBoundary::WholeWord,
+        case_insensitive: true,
+        mask_default: MaskConfig::redact('*'),
+    }
+}
+
+#[test]
+fn user_signature_spec_case_insensitive_direct() {
+    let dir = tempdir().expect("tempdir");
+    let direct_path = dir.path().join("sig_direct.txt");
+
+    let sig_ci = secret_ci_user_signature();
+    assert_eq!(sig_ci.normalizer(), Normalizer::UnicodeLowerCollapseWs);
+
+    let mut catalog = InMemoryDetectorCatalog::new();
+    catalog.insert_user_signature(sig_ci.clone());
+
+    let key = LedgerMasterKey::from_bytes([0x71u8; 32]);
+    let expected_hmac = key.compute_value_hmac(
+        &sig_ci.key,
+        NORMALIZER_VERSION_V1,
+        sig_ci.normalizer().normalize(&sig_ci.literal).as_bytes(),
+    );
+
+    let direct_text = "prefix секрет middle Xсекрет end";
+    write_file_with_mode(&direct_path, direct_text.as_bytes(), 0o600);
+
+    let ok_start = direct_text.find("секрет").expect("ok start") as u64;
+    let ok_end = ok_start + "секрет".len() as u64;
+    let ok_loc = Locator::file_byte_range("file:///sig_direct.txt", ok_start, ok_end);
+
+    assert_eq!(
+        OnDemandReveal::reveal(
+            &RevealRequest {
+                file_path: &direct_path,
+                locator: &ok_loc,
+                detector_key: &sig_ci.key,
+                key_id: *key.key_id(),
+                expected_value_hmac: expected_hmac,
+            },
+            &catalog,
+            &key,
+            None,
+        ),
+        RevealOutcome::Revealed {
+            value: Zeroizing::new(String::from("секрет")),
+            status: SpanVerifyStatus::Verified,
+        }
+    );
+
+    let glued_start = direct_text.find("Xсекрет").expect("glued") as u64 + 1;
+    let glued_end = glued_start + "секрет".len() as u64;
+    let glued_loc = Locator::file_byte_range("file:///sig_direct.txt", glued_start, glued_end);
+    assert_eq!(
+        OnDemandReveal::reveal(
+            &RevealRequest {
+                file_path: &direct_path,
+                locator: &glued_loc,
+                detector_key: &sig_ci.key,
+                key_id: *key.key_id(),
+                expected_value_hmac: expected_hmac,
+            },
+            &catalog,
+            &key,
+            None,
+        ),
+        RevealOutcome::Revealed {
+            value: Zeroizing::new(String::from("секрет")),
+            status: SpanVerifyStatus::BoundaryBroken,
+        }
+    );
+
+    let direct_mask = TransactionalMasker::mask_single(
+        &direct_path,
+        &MaskItem::new(ok_loc, &sig_ci.key, *key.key_id(), expected_hmac),
+        &catalog,
+        &key,
+        &MaskOptions::default(),
+    );
+    assert!(matches!(
+        direct_mask,
+        MaskOutcome::Masked {
+            replaced_count: 1,
+            used_streaming_pass: false,
+            ..
+        }
+    ));
+    assert_eq!(
+        fs::read_to_string(&direct_path).expect("read masked direct"),
+        "prefix ****** middle Xсекрет end"
+    );
+}
+
+#[test]
+fn user_signature_spec_case_insensitive_truncated_across_chunks() {
+    let dir = tempdir().expect("tempdir");
+    let trunc_path = dir.path().join("sig_truncated.txt");
+
+    let sig_ci = secret_ci_user_signature();
+    let mut catalog = InMemoryDetectorCatalog::new();
+    catalog.insert_user_signature(sig_ci.clone());
+
+    let key = LedgerMasterKey::from_bytes([0x71u8; 32]);
+    let expected_hmac = key.compute_value_hmac(
+        &sig_ci.key,
+        NORMALIZER_VERSION_V1,
+        sig_ci.normalizer().normalize(&sig_ci.literal).as_bytes(),
+    );
+
+    let trunc_text = "0123456789abc секрет mid Xсекрет 0123456789abcdef СЕКРЕТ tail";
+    write_file_with_mode(&trunc_path, trunc_text.as_bytes(), 0o600);
+
+    let s1 = trunc_text.find("секрет").expect("first секрет") as u64;
+    let e1 = s1 + "секрет".len() as u64;
+    let s2 = trunc_text.rfind("СЕКРЕТ").expect("second СЕКРЕТ") as u64;
+    let e2 = s2 + "СЕКРЕТ".len() as u64;
+
+    let trunc_reveal = OnDemandReveal::reveal_object(
+        &ObjectRevealRequest {
+            file_path: &trunc_path,
+            object_flags: ObjectFlags::LOCATORS_TRUNCATED,
+            locators: &[],
+            detector_key: &sig_ci.key,
+            key_id: *key.key_id(),
+            expected_value_hmac: expected_hmac,
+        },
+        &catalog,
+        &key,
+        &RevealOptions {
+            streaming_chunk_bytes: Some(16),
+            ..RevealOptions::default()
+        },
+    );
+    match trunc_reveal {
+        ObjectRevealOutcome::Revealed {
+            occurrences,
+            used_streaming_pass,
+        } => {
+            assert!(used_streaming_pass);
+            assert_eq!(occurrences.len(), 2);
+            assert_eq!(
+                (
+                    occurrences[0].start,
+                    occurrences[0].end,
+                    occurrences[0].value.as_str()
+                ),
+                (s1, e1, "секрет")
+            );
+            assert_eq!(
+                (
+                    occurrences[1].start,
+                    occurrences[1].end,
+                    occurrences[1].value.as_str()
+                ),
+                (s2, e2, "СЕКРЕТ")
+            );
+        }
+        other => panic!("expected Revealed(2), got {other:?}"),
+    }
+
+    let trunc_mask = TransactionalMasker::mask_batch(
+        &trunc_path,
+        &[MaskItem::new(
+            Locator::file_byte_range("file:///sig_truncated.txt", s1, e1),
+            &sig_ci.key,
+            *key.key_id(),
+            expected_hmac,
+        )],
+        &catalog,
+        &key,
+        &MaskOptions {
+            object_flags: ObjectFlags::LOCATORS_TRUNCATED,
+            streaming_chunk_bytes: Some(16),
+            ..MaskOptions::default()
+        },
+    );
+    assert!(matches!(
+        trunc_mask,
+        MaskOutcome::Masked {
+            replaced_count: 2,
+            used_streaming_pass: true,
+            ..
+        }
+    ));
+    assert_eq!(
+        fs::read_to_string(&trunc_path).expect("read masked truncated"),
+        "0123456789abc ****** mid Xсекрет 0123456789abcdef ****** tail"
+    );
+}
+
+#[test]
+fn user_signature_spec_case_sensitive_raw_rejects_lowercase() {
+    let dir = tempdir().expect("tempdir");
+    let file_path = dir.path().join("sig_cs.txt");
+
+    let sig_cs = UserSignatureSpec {
+        key: String::from("user.sig.secret_cs"),
+        literal: String::from("СЕКРЕТ"),
+        boundary_mode: UserSigBoundary::WholeWord,
+        case_insensitive: false,
+        mask_default: MaskConfig::redact('*'),
+    };
+    assert_eq!(sig_cs.normalizer(), Normalizer::Raw);
+
+    let mut catalog = InMemoryDetectorCatalog::new();
+    catalog.insert_user_signature(sig_cs.clone());
+
+    let key = LedgerMasterKey::from_bytes([0x72u8; 32]);
+    let raw_hmac = key.compute_value_hmac(
+        &sig_cs.key,
+        NORMALIZER_VERSION_V1,
+        sig_cs.normalizer().normalize(&sig_cs.literal).as_bytes(),
+    );
+
+    let text = "lower: секрет; upper: СЕКРЕТ!";
+    write_file_with_mode(&file_path, text.as_bytes(), 0o600);
+
+    let lower_start = text.find("секрет").expect("lower") as u64;
+    let lower_end = lower_start + "секрет".len() as u64;
+    let lower_loc = Locator::file_byte_range("file:///sig_cs.txt", lower_start, lower_end);
+
+    assert_eq!(
+        OnDemandReveal::reveal(
+            &RevealRequest {
+                file_path: &file_path,
+                locator: &lower_loc,
+                detector_key: &sig_cs.key,
+                key_id: *key.key_id(),
+                expected_value_hmac: raw_hmac,
+            },
+            &catalog,
+            &key,
+            None,
+        ),
+        RevealOutcome::Revealed {
+            value: Zeroizing::new(String::from("секрет")),
+            status: SpanVerifyStatus::NotAMatch,
+        }
+    );
+
+    let upper_start = text.find("СЕКРЕТ").expect("upper") as u64;
+    let upper_end = upper_start + "СЕКРЕТ".len() as u64;
+    let trunc_reveal = OnDemandReveal::reveal_object(
+        &ObjectRevealRequest {
+            file_path: &file_path,
+            object_flags: ObjectFlags::LOCATORS_TRUNCATED,
+            locators: &[],
+            detector_key: &sig_cs.key,
+            key_id: *key.key_id(),
+            expected_value_hmac: raw_hmac,
+        },
+        &catalog,
+        &key,
+        &RevealOptions {
+            streaming_chunk_bytes: Some(16),
+            ..RevealOptions::default()
+        },
+    );
+    match trunc_reveal {
+        ObjectRevealOutcome::Revealed {
+            occurrences,
+            used_streaming_pass,
+        } => {
+            assert!(used_streaming_pass);
+            assert_eq!(occurrences.len(), 1);
+            assert_eq!(occurrences[0].start, upper_start);
+            assert_eq!(occurrences[0].end, upper_end);
+            assert_eq!(occurrences[0].value.as_str(), "СЕКРЕТ");
+        }
+        other => panic!("expected Revealed(1), got {other:?}"),
+    }
+}
+
+#[test]
+fn truncated_streaming_handles_non_utf8_bytes_at_chunk_boundaries() {
+    let dir = tempdir().expect("tempdir");
+    let file_path = dir.path().join("binary_mixed.bin");
+
+    let mut payload = Vec::new();
+    payload.extend_from_slice(b"head 4276 3800 1234 5679 ");
+    payload.extend_from_slice(&[0xFF, 0xFE, 0x80, 0xC2]);
+    payload.extend_from_slice(b" 4276-3800-1234-5679 ");
+    payload.extend_from_slice(&[0xE2, 0x82]); // truncated UTF-8 sequence before ASCII
+    payload.extend_from_slice(b" tail");
+    write_file_with_mode(&file_path, &payload, 0o600);
+
+    let key = LedgerMasterKey::from_bytes([0x73u8; 32]);
+    let catalog = build_catalog();
+    let card_det = card_detector();
+    let card_hmac = key.compute_value_hmac(
+        &card_det.key,
+        card_det.normalizer_version,
+        b"4276380012345679",
+    );
+
+    let reveal = OnDemandReveal::reveal_object(
+        &ObjectRevealRequest {
+            file_path: &file_path,
+            object_flags: ObjectFlags::LOCATORS_TRUNCATED,
+            locators: &[],
+            detector_key: &card_det.key,
+            key_id: *key.key_id(),
+            expected_value_hmac: card_hmac,
+        },
+        &catalog,
+        &key,
+        &RevealOptions {
+            streaming_chunk_bytes: Some(16),
+            ..RevealOptions::default()
+        },
+    );
+    match reveal {
+        ObjectRevealOutcome::Revealed {
+            occurrences,
+            used_streaming_pass,
+        } => {
+            assert!(used_streaming_pass);
+            assert_eq!(occurrences.len(), 2);
+            assert_eq!(occurrences[0].value.as_str(), "4276 3800 1234 5679");
+            assert_eq!(occurrences[1].value.as_str(), "4276-3800-1234-5679");
+        }
+        other => panic!("expected Revealed(2), got {other:?}"),
+    }
 }

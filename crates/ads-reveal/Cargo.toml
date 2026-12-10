@@ -10,6 +10,7 @@ homepage.workspace = true
 authors.workspace = true
 
 [dependencies]
+ads-engine-rust = { version = "0.1.0", path = "../ads-engine-rust" }
 ads-mask = { version = "0.1.0", path = "../ads-mask" }
 ads-pack = { version = "0.1.0", path = "../ads-pack", default-features = false }
 ads-pattern = { version = "0.1.0", path = "../ads-pattern" }

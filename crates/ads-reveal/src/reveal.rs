@@ -4,16 +4,15 @@ use std::fmt;
 use std::fs::{self, File};
 use std::path::Path;
 
-use ads_pack::Detector;
 use ads_types::{Hmac256, Locator, ObjectFlags};
-use ads_validate::{CustomValidator, DictionaryProvider};
+use ads_validate::CustomValidator;
 use zeroize::Zeroizing;
 
 use crate::key::{KeyLookup, LedgerMasterKey};
 use crate::verify::{
-    DEFAULT_STREAMING_CHUNK_BYTES, DetectorCatalog, SpanVerifyStatus, StreamTarget,
-    WindowVerifyError, extract_flat_file_range, stream_find_matching_spans,
-    verify_file_span_window,
+    DEFAULT_STREAMING_CHUNK_BYTES, DetectorCatalog, ResolvedCatalogRule, SpanVerifyStatus,
+    StreamTarget, WindowVerifyError, extract_flat_file_range, lookup_catalog_rule,
+    stream_find_matching_spans, verify_file_span_window,
 };
 
 /// Single-locator request for [`OnDemandReveal::reveal`].
@@ -169,11 +168,11 @@ impl OnDemandReveal {
             return RevealOutcome::UnsupportedLocator;
         };
 
-        let Some((detector, dictionaries)) = catalog.get_detector(request.detector_key) else {
+        let Some(rule) = lookup_catalog_rule(catalog, request.detector_key) else {
             return RevealOutcome::DetectorNotFound;
         };
 
-        if detector.pattern.is_pcre2() {
+        if rule.is_pcre2() {
             return RevealOutcome::UnsupportedDetector;
         }
 
@@ -195,17 +194,12 @@ impl OnDemandReveal {
             Err(e) => return RevealOutcome::IoError(e.to_string()),
         };
 
-        if detector.pattern.as_linear().is_none() {
-            return RevealOutcome::UnsupportedDetector;
-        }
-
         match verify_file_span_window(
             &mut file,
             file_len,
             raw_start,
             raw_end,
-            detector,
-            dictionaries,
+            rule,
             custom_validator,
             &master_key,
             request.expected_value_hmac,
@@ -231,11 +225,11 @@ impl OnDemandReveal {
             }
         }
 
-        let Some((detector, dictionaries)) = catalog.get_detector(request.detector_key) else {
+        let Some(rule) = lookup_catalog_rule(catalog, request.detector_key) else {
             return ObjectRevealOutcome::DetectorNotFound;
         };
 
-        if detector.pattern.is_pcre2() {
+        if rule.is_pcre2() {
             return ObjectRevealOutcome::UnsupportedDetector;
         }
 
@@ -247,30 +241,19 @@ impl OnDemandReveal {
             .object_flags
             .contains(ObjectFlags::LOCATORS_TRUNCATED)
         {
-            return reveal_streaming(request, detector, dictionaries, &master_key, options);
+            return reveal_streaming(request, rule, &master_key, options);
         }
 
-        reveal_direct_locators(
-            request,
-            detector,
-            dictionaries,
-            &master_key,
-            options.custom_validator,
-        )
+        reveal_direct_locators(request, rule, &master_key, options.custom_validator)
     }
 }
 
 fn reveal_streaming(
     request: &ObjectRevealRequest<'_>,
-    detector: &Detector,
-    dictionaries: Option<&dyn DictionaryProvider>,
+    rule: ResolvedCatalogRule<'_>,
     master_key: &LedgerMasterKey,
     options: &RevealOptions<'_>,
 ) -> ObjectRevealOutcome {
-    let Some(linear) = detector.pattern.as_linear() else {
-        return ObjectRevealOutcome::UnsupportedDetector;
-    };
-
     let resolved_path = match fs::canonicalize(request.file_path) {
         Ok(p) => p,
         Err(e) => return ObjectRevealOutcome::IoError(e.to_string()),
@@ -283,9 +266,7 @@ fn reveal_streaming(
 
     let targets = [StreamTarget {
         target_index: 0,
-        detector,
-        linear,
-        dictionaries,
+        rule,
         master_key,
         expected_value_hmac: request.expected_value_hmac,
     }];
@@ -318,15 +299,10 @@ fn reveal_streaming(
 
 fn reveal_direct_locators(
     request: &ObjectRevealRequest<'_>,
-    detector: &Detector,
-    dictionaries: Option<&dyn DictionaryProvider>,
+    rule: ResolvedCatalogRule<'_>,
     master_key: &LedgerMasterKey,
     custom_validator: Option<&dyn CustomValidator>,
 ) -> ObjectRevealOutcome {
-    if detector.pattern.as_linear().is_none() {
-        return ObjectRevealOutcome::UnsupportedDetector;
-    }
-
     let resolved_path = match fs::canonicalize(request.file_path) {
         Ok(p) => p,
         Err(e) => return ObjectRevealOutcome::IoError(e.to_string()),
@@ -351,8 +327,7 @@ fn reveal_direct_locators(
             file_len,
             raw_start,
             raw_end,
-            detector,
-            dictionaries,
+            rule,
             custom_validator,
             master_key,
             request.expected_value_hmac,

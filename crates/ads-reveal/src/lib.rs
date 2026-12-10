@@ -24,5 +24,6 @@ pub use reveal::{
 };
 pub use verify::{
     DEFAULT_STREAMING_CHUNK_BYTES, DetectorCatalog, InMemoryDetectorCatalog, SpanVerifyStatus,
-    UnsupportedDetectorError, extract_flat_file_range, verify_live_span,
+    UnsupportedDetectorError, UserSigBoundary, UserSignatureSpec, extract_flat_file_range,
+    verify_live_span,
 };

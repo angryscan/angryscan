@@ -6,18 +6,17 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use ads_mask::{MaskConfig, mask_str};
-use ads_pack::Detector;
 use ads_types::{Hmac256, Locator, ObjectFlags, SourceFingerprint};
-use ads_validate::{CustomValidator, DictionaryProvider};
+use ads_validate::CustomValidator;
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
 use crate::key::{KeyLookup, LedgerMasterKey};
 use crate::verify::{
-    DEFAULT_STREAMING_CHUNK_BYTES, DetectorCatalog, SpanVerifyStatus, StreamTarget,
-    WindowVerifyError, extract_flat_file_range, stream_find_matching_spans,
-    verify_file_span_window, verify_live_span,
+    DEFAULT_STREAMING_CHUNK_BYTES, DetectorCatalog, ResolvedCatalogRule, SpanVerifyStatus,
+    StreamTarget, WindowVerifyError, extract_flat_file_range, lookup_catalog_rule,
+    stream_find_matching_spans, verify_file_span_window, verify_live_rule_span,
 };
 
 /// Default file size threshold in bytes above which [`TransactionalMasker::mask_batch`]
@@ -170,8 +169,7 @@ pub enum MaskOutcome {
 }
 
 struct PreparedItem<'a> {
-    detector: &'a Detector,
-    dictionaries: Option<&'a dyn DictionaryProvider>,
+    rule: ResolvedCatalogRule<'a>,
     master_key: LedgerMasterKey,
     expected_value_hmac: Hmac256,
     mask_config: MaskConfig,
@@ -180,8 +178,7 @@ struct PreparedItem<'a> {
 }
 
 struct ResolvedTruncatedTarget<'a> {
-    detector: &'a Detector,
-    dictionaries: Option<&'a dyn DictionaryProvider>,
+    rule: ResolvedCatalogRule<'a>,
     master_key: LedgerMasterKey,
     expected_value_hmac: Hmac256,
     mask_config: MaskConfig,
@@ -466,21 +463,20 @@ fn prepare_batch_items<'a>(
 ) -> Result<Vec<PreparedItem<'a>>, MaskOutcome> {
     let mut prepared = Vec::with_capacity(items.len());
     for (item, &(raw_start, raw_end)) in items.iter().zip(raw_ranges) {
-        let Some((detector, dictionaries)) = catalog.get_detector(&item.detector_key) else {
+        let Some(rule) = lookup_catalog_rule(catalog, &item.detector_key) else {
             return Err(MaskOutcome::DetectorNotFound);
         };
-        if detector.pattern.is_pcre2() {
+        if rule.is_pcre2() {
             return Err(MaskOutcome::UnsupportedDetector);
         }
         let Some(master_key) = keys.lookup_key(&item.key_id) else {
             return Err(MaskOutcome::AbortedKeyUnavailable);
         };
         prepared.push(PreparedItem {
-            detector,
-            dictionaries,
+            rule,
             master_key,
             expected_value_hmac: item.expected_value_hmac,
-            mask_config: item.mask_config.unwrap_or(detector.mask_default),
+            mask_config: item.mask_config.unwrap_or_else(|| rule.mask_default()),
             start: raw_start,
             end: raw_end,
         });
@@ -498,11 +494,10 @@ fn verify_batch_items(
         let (Ok(start), Ok(end)) = (usize::try_from(item.start), usize::try_from(item.end)) else {
             return Err(MaskOutcome::AbortedSourceModified);
         };
-        match verify_live_span(
+        match verify_live_rule_span(
             file_bytes,
             start..end,
-            item.detector,
-            item.dictionaries,
+            item.rule,
             custom_validator,
             &item.master_key,
             item.expected_value_hmac,
@@ -560,8 +555,7 @@ fn verify_and_build_streaming_replacements(
             file_len,
             item.start,
             item.end,
-            item.detector,
-            item.dictionaries,
+            item.rule,
             custom_validator,
             &item.master_key,
             item.expected_value_hmac,
@@ -601,21 +595,20 @@ fn resolve_truncated_targets<'a>(
 ) -> Result<Vec<ResolvedTruncatedTarget<'a>>, MaskOutcome> {
     let mut resolved = Vec::with_capacity(targets.len());
     for t in targets {
-        let Some((detector, dictionaries)) = catalog.get_detector(&t.detector_key) else {
+        let Some(rule) = lookup_catalog_rule(catalog, &t.detector_key) else {
             return Err(MaskOutcome::DetectorNotFound);
         };
-        if detector.pattern.is_pcre2() {
+        if rule.is_pcre2() {
             return Err(MaskOutcome::UnsupportedDetector);
         }
         let Some(master_key) = keys.lookup_key(&t.key_id) else {
             return Err(MaskOutcome::AbortedKeyUnavailable);
         };
         resolved.push(ResolvedTruncatedTarget {
-            detector,
-            dictionaries,
+            rule,
             master_key,
             expected_value_hmac: t.expected_value_hmac,
-            mask_config: t.mask_config.unwrap_or(detector.mask_default),
+            mask_config: t.mask_config.unwrap_or_else(|| rule.mask_default()),
         });
     }
     Ok(resolved)
@@ -630,15 +623,11 @@ fn find_truncated_replacements<R: Read>(
     let stream_targets: Vec<StreamTarget<'_>> = resolved_targets
         .iter()
         .enumerate()
-        .filter_map(|(idx, rt)| {
-            rt.detector.pattern.as_linear().map(|linear| StreamTarget {
-                target_index: idx,
-                detector: rt.detector,
-                linear,
-                dictionaries: rt.dictionaries,
-                master_key: &rt.master_key,
-                expected_value_hmac: rt.expected_value_hmac,
-            })
+        .map(|(idx, rt)| StreamTarget {
+            target_index: idx,
+            rule: rt.rule,
+            master_key: &rt.master_key,
+            expected_value_hmac: rt.expected_value_hmac,
         })
         .collect();
 
