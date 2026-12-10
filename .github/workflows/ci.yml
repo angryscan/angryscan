@@ -56,11 +56,11 @@ jobs:
       - name: Check dependency tree invariants (L0/L1/C-ABI)
         run: |
           set -euo pipefail
-          if cargo tree -e normal,build -p ads-detect -p ads-capi -p ads-capi-detect | grep -E '(^|[^a-zA-Z0-9_-])(tokio|rayon|wasmtime|rusqlite|zstd-sys) v'; then
-            echo "ERROR: forbidden runtime/C dependency found in ads-detect/ads-capi/ads-capi-detect" >&2
+          if cargo tree -e normal,build -p ads-engine-rust -p ads-detect -p ads-capi -p ads-capi-detect | grep -E '(^|[^a-zA-Z0-9_-])(tokio|rayon|wasmtime|rusqlite|zstd-sys) v'; then
+            echo "ERROR: forbidden runtime/C dependency found in ads-engine-rust/ads-detect/ads-capi/ads-capi-detect" >&2
             exit 1
           fi
-          if cargo tree -e normal,build -p ads-pack --no-default-features | grep -E '(^|[^a-zA-Z0-9_-])(tokio|rayon|wasmtime|rusqlite|zstd-sys|reqwest|hyper|http) v'; then
+          if cargo tree -e normal,build -p ads-pack --no-default-features | grep -E '(^|[^a-zA-Z0-9_-])(tokio|rayon|wasmtime|rusqlite|zstd-sys|reqwest|hyper|http|clap) v'; then
             echo "ERROR: forbidden dependency found in ads-pack --no-default-features" >&2
             exit 1
           fi
@@ -72,6 +72,8 @@ jobs:
         run: cargo clippy -p ads-capi-detect -p ads-capi --all-targets --features ffi-test-hooks -- -D warnings
       - name: Test workspace
         run: cargo test --workspace
+      - name: Test ads-cli
+        run: cargo test -p ads-cli
       - name: Test ads-pack (compiler feature)
         run: cargo test -p ads-pack --features compiler
       - name: Test C-ABI crates with ffi-test-hooks
@@ -98,9 +100,19 @@ jobs:
               echo "$bad" >&2
               exit 1
             fi
-            if ! echo "$syms" | grep -qx "ads_abi_version"; then
-              echo "ERROR: missing ads_abi_version in $lib" >&2
-              exit 1
+            for sym in ads_abi_version ads_pack_id ads_pack_detector_meta; do
+              if ! echo "$syms" | grep -qx "$sym"; then
+                echo "ERROR: missing $sym in $lib" >&2
+                exit 1
+              fi
+            done
+            if [ "$lib" = "target/release/libangryscan.so" ]; then
+              for sym in ads_plan_new_multi ads_scan_text_ex ads_scan_record_ex; do
+                if ! echo "$syms" | grep -qx "$sym"; then
+                  echo "ERROR: missing $sym in $lib" >&2
+                  exit 1
+                fi
+              done
             fi
           done
 

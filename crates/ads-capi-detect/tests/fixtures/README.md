@@ -13,7 +13,7 @@ Committed `.adspack` fixture (`fixture.adspack`) and Ed25519 public key (`fixtur
 ## Rebuilding the Fixture
 
 ```bash
-cargo run --offline -p ads-pack --features compiler --bin ads-pack-dev -- build \
+cargo run --offline -p ads-cli -- pack build \
   --dir crates/ads-capi-detect/tests/fixtures/src \
   --ephemeral-dev-key \
   --pubkey-out crates/ads-capi-detect/tests/fixtures/fixture.pub \
