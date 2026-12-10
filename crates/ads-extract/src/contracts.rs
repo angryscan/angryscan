@@ -457,6 +457,8 @@ pub enum ExtractError {
     Cancelled,
     /// Execution aborted with an explicit [`ErrorKind`] (e.g. `StallTimeout`).
     Aborted(ErrorKind),
+    /// Downstream [`SinkError`] encountered while emitting or rolling back results.
+    Sink(SinkError),
 }
 
 impl ExtractError {
@@ -469,6 +471,13 @@ impl ExtractError {
             Self::Corrupt(_) => Some(ErrorKind::CorruptFormat),
             Self::Cancelled => None,
             Self::Aborted(kind) => Some(*kind),
+            Self::Sink(err) => match err {
+                SinkError::Closed => None,
+                SinkError::Io(_) => Some(ErrorKind::Io),
+                SinkError::BatchExceedsPoolCapacity { .. } | SinkError::BackpressureFull { .. } => {
+                    Some(ErrorKind::QuotaExceeded)
+                }
+            },
         }
     }
 }
@@ -482,6 +491,7 @@ impl fmt::Display for ExtractError {
             Self::Corrupt(msg) => write!(f, "corrupt format: {msg}"),
             Self::Cancelled => f.write_str("extraction cancelled"),
             Self::Aborted(kind) => write!(f, "extraction aborted: {kind}"),
+            Self::Sink(err) => write!(f, "sink error: {err}"),
         }
     }
 }
@@ -491,6 +501,7 @@ impl std::error::Error for ExtractError {
         match self {
             Self::Quota(err) => Some(err),
             Self::Pool(err) => Some(err),
+            Self::Sink(err) => Some(err),
             _ => None,
         }
     }
@@ -520,7 +531,7 @@ impl From<PoolError> for ExtractError {
 
 impl From<SinkError> for ExtractError {
     fn from(err: SinkError) -> Self {
-        Self::Io(err.to_string())
+        Self::Sink(err)
     }
 }
 

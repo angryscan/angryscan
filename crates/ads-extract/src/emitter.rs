@@ -33,6 +33,7 @@ pub struct AttemptEmitter<'a> {
     buffered_scanned_bytes: u64,
     buffered_structural: Option<(StructuralUnit, u64, Option<u64>)>,
     committed_event_count: u64,
+    had_sink_error: bool,
 }
 
 impl<'a> AttemptEmitter<'a> {
@@ -50,6 +51,7 @@ impl<'a> AttemptEmitter<'a> {
             buffered_scanned_bytes: 0,
             buffered_structural: None,
             committed_event_count: 0,
+            had_sink_error: false,
         }
     }
 
@@ -57,6 +59,12 @@ impl<'a> AttemptEmitter<'a> {
     #[must_use]
     pub const fn is_committed(&self) -> bool {
         self.committed
+    }
+
+    /// Returns `true` if the downstream [`ExtractSink`] returned an error during this attempt.
+    #[must_use]
+    pub const fn had_sink_error(&self) -> bool {
+        self.had_sink_error
     }
 
     /// Returns the number of non-progress events currently buffered awaiting commit.
@@ -140,7 +148,10 @@ impl<'a> AttemptEmitter<'a> {
             if let Some(handle) = &self.active_handle {
                 handle.reset_progress();
             }
-            self.sink.on_discard_committed()?;
+            if let Err(err) = self.sink.on_discard_committed() {
+                self.had_sink_error = true;
+                return Err(err);
+            }
         }
         Ok(())
     }
@@ -153,21 +164,29 @@ impl<'a> AttemptEmitter<'a> {
     }
 
     fn dispatch_committed(&mut self, event: ExtractEvent<'_>) -> Result<(), ExtractError> {
-        if let ExtractEvent::Progress {
-            scanned_bytes_delta,
-            structural,
-        } = &event
+        let progress = match &event {
+            ExtractEvent::Progress {
+                scanned_bytes_delta,
+                structural,
+            } => Some((*scanned_bytes_delta, *structural)),
+            _ => None,
+        };
+        if let Err(err) = self.sink.on_event(event) {
+            self.had_sink_error = true;
+            return Err(err);
+        }
+        if let Some((scanned_bytes_delta, structural)) = progress
             && let Some(handle) = &self.active_handle
         {
-            if *scanned_bytes_delta > 0 {
-                handle.add_scanned_bytes(*scanned_bytes_delta);
+            if scanned_bytes_delta > 0 {
+                handle.add_scanned_bytes(scanned_bytes_delta);
             }
-            if let Some((unit, current, total)) = *structural {
+            if let Some((unit, current, total)) = structural {
                 handle.set_structural(unit, current, total);
             }
         }
         self.committed_event_count = self.committed_event_count.saturating_add(1);
-        self.sink.on_event(event)
+        Ok(())
     }
 }
 
@@ -179,6 +198,7 @@ impl fmt::Debug for AttemptEmitter<'_> {
             .field("buffered_scanned_bytes", &self.buffered_scanned_bytes)
             .field("buffered_structural", &self.buffered_structural)
             .field("committed_event_count", &self.committed_event_count)
+            .field("had_sink_error", &self.had_sink_error)
             .field("has_active_handle", &self.active_handle.is_some())
             .finish_non_exhaustive()
     }

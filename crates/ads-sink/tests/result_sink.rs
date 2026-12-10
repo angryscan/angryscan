@@ -1345,3 +1345,98 @@ fn legacy_object_summary_and_finding_record_deserialize_with_serde_defaults() {
     assert_eq!(finding.raw_value, None);
     assert_eq!(finding.sanitized_context, None);
 }
+
+#[test]
+fn discard_staged_object_rolls_back_queued_and_drained_data_and_closed_sink_rejects_lifecycle_calls()
+{
+    let gov = make_governor(2048);
+    let sink = MemoryBackedResultSink::new(Arc::clone(&gov));
+    let mut writer = sink.open_worker_writer(0).expect("open writer");
+
+    // 1. Batch 1 for object 1 is already drained into findings_by_object & indexed_objects.
+    writer
+        .try_emit_batch(
+            FindingBatch::new(
+                vec![sample_finding(1, 0), sample_finding(1, 20)],
+                vec![sample_summary(1, ObjectStatus::Affected, 2)],
+                Vec::new(),
+            )
+            .with_batch_bytes(512),
+        )
+        .expect("emit batch 1");
+    assert_eq!(sink.drain_all(), 1);
+    assert!(sink.indexed_object(1).is_some());
+    assert_eq!(sink.indexed_findings().len(), 2);
+
+    // 2. Batch 2 for object 1 remains queued (holds 512 bytes of quota).
+    writer
+        .try_emit_batch(
+            FindingBatch::new(
+                vec![sample_finding(1, 100)],
+                Vec::new(),
+                Vec::new(),
+            )
+            .with_batch_bytes(512),
+        )
+        .expect("emit batch 2");
+
+    // 3. Batch 3 mixes object 1 and object 2 in queue (holds 512 bytes of quota).
+    writer
+        .try_emit_batch(
+            FindingBatch::new(
+                vec![sample_finding(1, 200), sample_finding(2, 0)],
+                vec![sample_summary(2, ObjectStatus::Affected, 1)],
+                Vec::new(),
+            )
+            .with_batch_bytes(512),
+        )
+        .expect("emit batch 3");
+
+    assert_eq!(sink.queued_batches(), 2);
+    assert_eq!(gov.pool_stats(PoolKind::FindingsStream).used_bytes, 1024);
+
+    // Discard object 1 before Tier-2 re-emission.
+    sink.discard_staged_object(1).expect("discard staged object 1");
+
+    // Emptied batch 2 must be removed and its BufferLease released; mixed batch 3 remains without object 1.
+    assert_eq!(sink.queued_batches(), 1);
+    assert_eq!(gov.pool_stats(PoolKind::FindingsStream).used_bytes, 512);
+    assert!(sink.indexed_object(1).is_none());
+    assert_eq!(sink.indexed_findings(), Vec::<FindingRecord>::new());
+
+    // Tier-2 re-emits object 1 cleanly.
+    writer
+        .try_emit_batch(
+            FindingBatch::new(
+                vec![sample_finding(1, 500)],
+                vec![sample_summary(1, ObjectStatus::Affected, 1)],
+                Vec::new(),
+            )
+            .with_batch_bytes(512),
+        )
+        .expect("emit tier-2 batch");
+
+    let summary = sink.finalize().expect("finalize");
+    assert_eq!(summary.affected_objects, 2);
+    assert_eq!(summary.total_occurrences, 2);
+    assert_eq!(
+        sink.indexed_findings()
+            .into_iter()
+            .filter(|f| f.object_id == 1)
+            .count(),
+        1
+    );
+    assert_eq!(gov.pool_stats(PoolKind::FindingsStream).used_bytes, 0);
+
+    // Lifecycle methods must return SinkError::Closed after close().
+    sink.close();
+    assert_eq!(sink.discard_staged_object(2), Err(SinkError::Closed));
+    assert_eq!(
+        sink.record_giant_file_checkpoint(&GiantFileCheckpoint::default()),
+        Err(SinkError::Closed)
+    );
+    assert_eq!(
+        sink.record_state_transition(ScanLifecycleState::Completed),
+        Err(SinkError::Closed)
+    );
+}

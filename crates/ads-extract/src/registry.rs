@@ -75,7 +75,7 @@ impl AttemptObserver for NoopAttemptObserver {}
 /// [`AttemptObserver`] integrating one or more [`PluginSupervisor`] instances without
 /// penalizing `consecutive_faults` on cooperative [`ExtractOutcome::Escalate`].
 pub struct SupervisorAttemptObserver<'a> {
-    supervisors: Vec<&'a Mutex<PluginSupervisor>>,
+    supervisors: BTreeMap<String, &'a Mutex<PluginSupervisor>>,
 }
 
 impl<'a> SupervisorAttemptObserver<'a> {
@@ -83,7 +83,7 @@ impl<'a> SupervisorAttemptObserver<'a> {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            supervisors: Vec::new(),
+            supervisors: BTreeMap::new(),
         }
     }
 
@@ -99,14 +99,15 @@ impl<'a> SupervisorAttemptObserver<'a> {
 
     /// Registers an additional [`PluginSupervisor`] matched by [`ExtractorCapabilities::id`].
     pub fn add_supervisor(&mut self, supervisor: &'a Mutex<PluginSupervisor>) {
-        self.supervisors.push(supervisor);
+        let plugin_id = {
+            let guard = supervisor.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.plugin_id().to_owned()
+        };
+        self.supervisors.insert(plugin_id, supervisor);
     }
 
     fn find_supervisor(&self, plugin_id: &str) -> Option<&'a Mutex<PluginSupervisor>> {
-        self.supervisors.iter().copied().find(|sup| {
-            let guard = sup.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.plugin_id() == plugin_id
-        })
+        self.supervisors.get(plugin_id).copied()
     }
 }
 
@@ -139,7 +140,9 @@ impl AttemptObserver for SupervisorAttemptObserver<'_> {
     fn on_error(&mut self, caps: &ExtractorCapabilities, error: &ExtractError) {
         if matches!(
             error,
-            ExtractError::Cancelled | ExtractError::Aborted(ErrorKind::PermissionDenied)
+            ExtractError::Cancelled
+                | ExtractError::Aborted(ErrorKind::PermissionDenied)
+                | ExtractError::Sink(_)
         ) {
             return;
         }
@@ -373,7 +376,9 @@ impl ExtractorRegistry {
                     if !emitter.is_committed() {
                         emitter.discard_uncommitted();
                     }
-                    observer.on_error(&candidate.capabilities, &err);
+                    if !emitter.had_sink_error() && !matches!(err, ExtractError::Sink(_)) {
+                        observer.on_error(&candidate.capabilities, &err);
+                    }
                     return Err(err);
                 }
             }

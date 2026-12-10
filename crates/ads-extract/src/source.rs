@@ -45,13 +45,21 @@ where
                 "unexpected EOF during random-access read_exact_at",
             ));
         }
-        let n_u64 = u64::try_from(n).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, "read length overflow")
-        })?;
-        offset = offset.checked_add(n_u64).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "offset overflow")
-        })?;
+        if n > buf.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "read_at returned more bytes than requested buffer length",
+            ));
+        }
         buf = &mut buf[n..];
+        if !buf.is_empty() {
+            let n_u64 = u64::try_from(n).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "read length overflow")
+            })?;
+            offset = offset.checked_add(n_u64).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "offset overflow")
+            })?;
+        }
     }
     Ok(())
 }

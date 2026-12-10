@@ -4,14 +4,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ads_extract::{
-    AttemptEmitter, ChildStreamData, EscalateReason, ExtractContext, ExtractError, ExtractEvent,
-    ExtractInput, ExtractOutcome, ExtractRouteOutcome, ExtractSink, ExtractorCapabilities,
-    ExtractorRegistry, ExtractorTier, FormatExtractor, OwnedRecordField, ProbeInfo, ProbeMatch,
-    RandomAccessSource, SupervisorAttemptObserver,
+    AttemptEmitter, AttemptObserver, ChildStreamData, EscalateReason, ExtractContext, ExtractError,
+    ExtractEvent, ExtractInput, ExtractOutcome, ExtractRouteOutcome, ExtractSink,
+    ExtractorCapabilities, ExtractorRegistry, ExtractorTier, FormatExtractor, OwnedRecordField,
+    ProbeInfo, ProbeMatch, RandomAccessSource, SupervisorAttemptObserver,
 };
 use ads_mem::{MemoryGovernor, MemoryProfile};
 use ads_plugin::{PluginKind, PluginState, PluginSupervisor};
-use ads_sink::{ActiveObjectHandle, ErrorKind, SkipReason, StructuralUnit, TelemetryTracker};
+use ads_sink::{ActiveObjectHandle, ErrorKind, SinkError, SkipReason, StructuralUnit, TelemetryTracker};
 use ads_types::LocatorSegment;
 
 type StructuralSnapshot = (StructuralUnit, u64, Option<u64>);
@@ -954,4 +954,185 @@ fn read_exact_at_retries_on_eintr_and_effective_extension_ignores_dotfiles() {
         ProbeInfo::new(b"").with_file_name("report.pdf").effective_extension(),
         Some("pdf")
     );
+}
+
+struct StreamingCommittedExtractor;
+
+impl FormatExtractor for StreamingCommittedExtractor {
+    fn capabilities(&self) -> ExtractorCapabilities {
+        ExtractorCapabilities::new("plugin.streaming", "custom", ExtractorTier::PluginNative)
+    }
+
+    fn probe(&self, _info: &ProbeInfo<'_>) -> ProbeMatch {
+        ProbeMatch::Magic
+    }
+
+    fn extract(
+        &self,
+        _input: &mut ExtractInput<'_>,
+        _ctx: &ExtractContext<'_>,
+        emitter: &mut AttemptEmitter<'_>,
+    ) -> Result<ExtractOutcome, ExtractError> {
+        emitter.mark_committed()?;
+        emitter.emit(ExtractEvent::TextChunk {
+            text: Cow::Borrowed("streamed-chunk"),
+            locator_segments: vec![],
+            base_offset: Some(0),
+            encoding: None,
+        })?;
+        Ok(ExtractOutcome::Completed {
+            estimated: false,
+            encoding: None,
+        })
+    }
+}
+
+struct SinkErrorInjectingSink {
+    err: SinkError,
+}
+
+impl ExtractSink for SinkErrorInjectingSink {
+    fn on_event(&mut self, _event: ExtractEvent<'_>) -> Result<(), ExtractError> {
+        Err(self.err.clone().into())
+    }
+}
+
+#[test]
+fn streaming_post_commit_sink_errors_do_not_penalize_plugin_supervisor() {
+    let governor = test_governor();
+    let supervisor = Mutex::new(PluginSupervisor::new(
+        "plugin.streaming",
+        PluginKind::Extractor,
+        Arc::clone(&governor),
+        1,
+    ));
+
+    let mut registry = ExtractorRegistry::new();
+    registry.register(Arc::new(StreamingCommittedExtractor));
+
+    let probe = ProbeInfo::new(b"CUST");
+    let ctx = ExtractContext::new(governor);
+
+    let mut closed_sink = SinkErrorInjectingSink {
+        err: SinkError::Closed,
+    };
+    let closed_err = registry
+        .extract_with_supervisor(
+            &probe,
+            &mut ExtractInput::from_slice(b"CUST"),
+            &ctx,
+            &mut closed_sink,
+            Some(&supervisor),
+        )
+        .expect_err("closed sink error propagates");
+    assert_eq!(closed_err, ExtractError::Sink(SinkError::Closed));
+    assert_eq!(closed_err.to_error_kind(), None);
+    assert_eq!(supervisor.lock().expect("lock").consecutive_faults(), 0);
+    assert_eq!(supervisor.lock().expect("lock").state(), PluginState::Active);
+
+    let mut io_sink = SinkErrorInjectingSink {
+        err: SinkError::Io(String::from("disk full")),
+    };
+    let io_err = registry
+        .extract_with_supervisor(
+            &probe,
+            &mut ExtractInput::from_slice(b"CUST"),
+            &ctx,
+            &mut io_sink,
+            Some(&supervisor),
+        )
+        .expect_err("io sink error propagates");
+    assert_eq!(
+        io_err,
+        ExtractError::Sink(SinkError::Io(String::from("disk full")))
+    );
+    assert_eq!(io_err.to_error_kind(), Some(ErrorKind::Io));
+    assert_eq!(supervisor.lock().expect("lock").consecutive_faults(), 0);
+    assert_eq!(supervisor.lock().expect("lock").state(), PluginState::Active);
+
+    // Direct SupervisorAttemptObserver::on_error must also ignore ExtractError::Sink(_),
+    // and add_supervisor caches plugin_id so non-matching supervisors are never touched.
+    let unrelated_sup = Mutex::new(PluginSupervisor::new(
+        "plugin.unrelated",
+        PluginKind::Extractor,
+        Arc::clone(&ctx.governor),
+        1,
+    ));
+    let mut observer = SupervisorAttemptObserver::new();
+    observer.add_supervisor(&supervisor);
+    observer.add_supervisor(&unrelated_sup);
+    let caps = ExtractorCapabilities::new("plugin.streaming", "custom", ExtractorTier::PluginNative);
+    observer.on_error(&caps, &ExtractError::Sink(SinkError::Closed));
+    observer.on_error(&caps, &ExtractError::Sink(SinkError::Io(String::from("disk full"))));
+    assert_eq!(supervisor.lock().expect("lock").consecutive_faults(), 0);
+    assert_eq!(unrelated_sup.lock().expect("lock").consecutive_faults(), 0);
+}
+
+#[test]
+fn dispatch_committed_updates_progress_and_count_only_after_sink_accepts_event() {
+    let (_tracker, active_handle) = test_active_handle(10_000);
+    let mut failing_sink = FailingSink;
+    let mut emitter = AttemptEmitter::new(&mut failing_sink, Some(active_handle.clone()));
+
+    assert!(!emitter.had_sink_error());
+    emitter.mark_committed().expect("empty mark_committed");
+    let err = emitter
+        .emit(ExtractEvent::Progress {
+            scanned_bytes_delta: 500,
+            structural: Some((StructuralUnit::Pages, 3, Some(10))),
+        })
+        .expect_err("sink error must propagate");
+    assert_eq!(err, ExtractError::Io(String::from("sink closed")));
+    assert!(emitter.had_sink_error());
+    assert_eq!(active_handle.scanned_bytes(), 0);
+    assert_eq!(
+        active_handle.atomics().to_progress().structural_progress,
+        None
+    );
+    assert_eq!(emitter.committed_event_count(), 0);
+}
+
+struct OversizedReadSource;
+
+impl RandomAccessSource for OversizedReadSource {
+    fn len(&self) -> u64 {
+        4
+    }
+
+    fn read_at(&self, _offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        Ok(buf.len() + 1)
+    }
+}
+
+struct BoundaryReadSource;
+
+impl RandomAccessSource for BoundaryReadSource {
+    fn len(&self) -> u64 {
+        u64::MAX
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        assert_eq!(offset, u64::MAX - 3);
+        let bytes = b"abcd";
+        let count = buf.len().min(bytes.len());
+        buf[..count].copy_from_slice(&bytes[..count]);
+        Ok(count)
+    }
+}
+
+#[test]
+fn read_exact_at_rejects_oversized_read_and_handles_u64_max_boundary() {
+    let oversized: Arc<dyn RandomAccessSource> = Arc::new(OversizedReadSource);
+    let mut buf = [0u8; 4];
+    let err = oversized
+        .read_exact_at(0, &mut buf)
+        .expect_err("n > buf.len() must return InvalidData");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+    let boundary: Arc<dyn RandomAccessSource> = Arc::new(BoundaryReadSource);
+    let mut tail = [0u8; 4];
+    boundary
+        .read_exact_at(u64::MAX - 3, &mut tail)
+        .expect("final read ending at u64::MAX + 1 boundary must succeed");
+    assert_eq!(&tail, b"abcd");
 }

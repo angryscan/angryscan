@@ -806,6 +806,54 @@ impl ResultSink for MemoryBackedResultSink {
         self.core.governor.close_pool(PoolKind::FindingsStream);
         drop(dropped);
     }
+
+    fn record_giant_file_checkpoint(
+        &self,
+        _checkpoint: &GiantFileCheckpoint,
+    ) -> Result<(), SinkError> {
+        if self.is_closed() {
+            return Err(SinkError::Closed);
+        }
+        Ok(())
+    }
+
+    fn discard_staged_object(&self, object_id: u64) -> Result<(), SinkError> {
+        let dropped: Vec<(FindingBatch, BufferLease)> = {
+            let mut state = self
+                .core
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if state.closed {
+                return Err(SinkError::Closed);
+            }
+            state.findings_by_object.remove(&object_id);
+            state.indexed_objects.remove(&object_id);
+
+            let mut dropped = Vec::new();
+            let mut remaining = VecDeque::with_capacity(state.queue.len());
+            while let Some((mut batch, lease)) = state.queue.pop_front() {
+                batch.findings.retain(|f| f.object_id != object_id);
+                batch.object_summaries.retain(|s| s.object_id != object_id);
+                if batch.is_empty() {
+                    dropped.push((batch, lease));
+                } else {
+                    remaining.push_back((batch, lease));
+                }
+            }
+            state.queue = remaining;
+            dropped
+        };
+        drop(dropped);
+        Ok(())
+    }
+
+    fn record_state_transition(&self, _state: ScanLifecycleState) -> Result<(), SinkError> {
+        if self.is_closed() {
+            return Err(SinkError::Closed);
+        }
+        Ok(())
+    }
 }
 
 /// Worker writer handle bound to [`MemoryBackedResultSink`].
