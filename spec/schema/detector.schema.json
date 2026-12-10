@@ -79,7 +79,9 @@
         "DigitsOnly",
         "AsciiLower",
         "TrimWhitespace",
-        "StripSeparators"
+        "StripSeparators",
+        "StripSeparatorsLower",
+        "UnicodeLowerCollapseWs"
       ]
     },
     "normalizer_version": {

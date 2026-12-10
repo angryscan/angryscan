@@ -1597,3 +1597,103 @@ tests:
     assert!(table.contains("СЕКРЕТНАЯ".as_bytes()));
     assert!(!table.contains("СЕКРЕТНЫЙого".as_bytes()));
 }
+
+#[test]
+fn roundtrip_new_unicode_normalizers_in_adspack() {
+    let dir = tempfile::tempdir().unwrap();
+    let pack_dir = dir.path().join("new_normalizers_pack");
+    write_file(
+        &pack_dir.join("pack.toml"),
+        "pack_id = \"ads.norm.test\"\npack_version = \"1.0.0\"\nmin_engine_abi = 1\n",
+    );
+    write_file(
+        &pack_dir.join("locales/en.ftl"),
+        "finance-iban-test = IBAN\nru-full-name-test = Full Name\n",
+    );
+    write_file(
+        &pack_dir.join("locales/ru.ftl"),
+        "finance-iban-test = IBAN\nru-full-name-test = ФИО\n",
+    );
+
+    write_file(
+        &pack_dir.join("detectors/iban.yaml"),
+        r#"key: "finance.iban.test"
+version: "1.0.0"
+severity: "high"
+category: "finance"
+pattern: '[A-Za-z]{2}\d{2}[A-Za-z0-9 -]{8,30}'
+boundary: "WordAscii"
+normalizer: "StripSeparatorsLower"
+normalizer_version: 1
+scoring:
+  prior: -1.0
+  report_threshold: 0.7
+  pattern_llr: 2.0
+  field_weights: {}
+  context_weights: {}
+  left_ctx: 16
+  right_ctx: 16
+mask_default:
+  strategy: "KeepFirst"
+  keep_first: 4
+  keep_last: 0
+  mask_char: "*"
+tests:
+  tp:
+    - text: "DE89 3704-0044 0532 0130 00"
+  fp:
+    - text: "not an iban"
+"#,
+    );
+
+    write_file(
+        &pack_dir.join("detectors/full_name.yaml"),
+        r#"key: "ru.full_name.test"
+version: "1.0.0"
+severity: "medium"
+category: "pii"
+pattern: '[А-ЯЁа-яё]{2,20}[ \t]{1,4}[А-ЯЁа-яё]{2,20}[ \t]{1,4}[А-ЯЁа-яё]{2,20}'
+boundary: "WordUnicode"
+normalizer: "UnicodeLowerCollapseWs"
+normalizer_version: 1
+scoring:
+  prior: -1.0
+  report_threshold: 0.7
+  pattern_llr: 2.0
+  field_weights: {}
+  context_weights: {}
+  left_ctx: 16
+  right_ctx: 16
+mask_default:
+  strategy: "Redact"
+  keep_first: 0
+  keep_last: 0
+  mask_char: "*"
+tests:
+  tp:
+    - text: "ИВАНОВ   Иван\tИванович"
+  fp:
+    - text: "просто текст"
+"#,
+    );
+
+    let validated = validate_pack_dir(&pack_dir).unwrap();
+    assert_eq!(validated.detectors_count, 2);
+
+    let seed = [0x33u8; 32];
+    let sk = SigningKey::from_bytes(&seed);
+    let (bytes, _) = ads_pack::compiler::compile_pack_to_bytes(&pack_dir, None, &sk).unwrap();
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(sk.verifying_key().as_bytes()).unwrap();
+    let loaded = Pack::from_bytes(&bytes, &trust, &PackLoadLimits::default()).unwrap();
+
+    let iban_id = loaded.find_detector("finance.iban.test").unwrap();
+    let iban = loaded.detector(iban_id).unwrap();
+    assert_eq!(iban.normalizer, Normalizer::StripSeparatorsLower);
+    assert_eq!(iban.normalizer_version, 1);
+
+    let name_id = loaded.find_detector("ru.full_name.test").unwrap();
+    let name = loaded.detector(name_id).unwrap();
+    assert_eq!(name.normalizer, Normalizer::UnicodeLowerCollapseWs);
+    assert_eq!(name.normalizer_version, 1);
+}
