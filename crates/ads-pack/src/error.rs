@@ -115,6 +115,8 @@ pub enum KeyError {
     InvalidHex,
     /// 32-byte value is not a valid Ed25519 public verifying key.
     InvalidEd25519Key,
+    /// Input contained no Ed25519 public keys (empty or comments only).
+    EmptyKeyList,
 }
 
 impl fmt::Display for KeyError {
@@ -125,6 +127,7 @@ impl fmt::Display for KeyError {
             }
             Self::InvalidHex => f.write_str("key contains invalid hexadecimal characters"),
             Self::InvalidEd25519Key => f.write_str("bytes do not form a valid Ed25519 public key"),
+            Self::EmptyKeyList => f.write_str("no Ed25519 public keys found in input"),
         }
     }
 }

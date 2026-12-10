@@ -15,7 +15,7 @@ use ads_pack::compiler::{
 };
 use ads_pack::{
     OverlayDiagnostic, Pack, PackLoadLimits, PackSourceKind, RecognizerSpec, TrustStore,
-    compute_pack_key_id, parse_pubkey_hex,
+    compute_pack_key_id, parse_pubkeys_text,
 };
 use ads_pattern::{BoundarySpec, Dialect};
 use ads_types::Severity;
@@ -155,9 +155,9 @@ pub enum PackCommand {
         /// One or more signed `.adspack` files.
         #[arg(long, num_args = 1.., required = true)]
         packs: Vec<PathBuf>,
-        /// Path to the 64-char hex Ed25519 public key file.
-        #[arg(long)]
-        pubkey: PathBuf,
+        /// Path to a 64-char hex Ed25519 public key file or directory of `*.pub` files.
+        #[arg(long, required = true, action = clap::ArgAction::Append)]
+        pubkey: Vec<PathBuf>,
         /// Optional `.jsonl` file or directory containing `*.jsonl` test cases.
         #[arg(long)]
         corpus: Option<PathBuf>,
@@ -166,9 +166,9 @@ pub enum PackCommand {
     Inspect {
         /// Path to the `.adspack` file.
         pack: PathBuf,
-        /// Path to the 64-char hex Ed25519 public key file.
-        #[arg(long)]
-        pubkey: PathBuf,
+        /// Path to a 64-char hex Ed25519 public key file or directory of `*.pub` files.
+        #[arg(long, required = true, action = clap::ArgAction::Append)]
+        pubkey: Vec<PathBuf>,
         /// Output format (`text` or `json`).
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
@@ -177,9 +177,9 @@ pub enum PackCommand {
     Export {
         /// Path to the `.adspack` file.
         pack: PathBuf,
-        /// Path to the 64-char hex Ed25519 public key file.
-        #[arg(long)]
-        pubkey: PathBuf,
+        /// Path to a 64-char hex Ed25519 public key file or directory of `*.pub` files.
+        #[arg(long, required = true, action = clap::ArgAction::Append)]
+        pubkey: Vec<PathBuf>,
         /// Target regex dialect.
         #[arg(long, value_enum)]
         dialect: ExportDialect,
@@ -192,9 +192,9 @@ pub enum PackCommand {
         /// One or more signed `.adspack` files.
         #[arg(long, num_args = 1.., required = true)]
         packs: Vec<PathBuf>,
-        /// Path to the 64-char hex Ed25519 public key file.
-        #[arg(long)]
-        pubkey: PathBuf,
+        /// Path to a 64-char hex Ed25519 public key file or directory of `*.pub` files.
+        #[arg(long, required = true, action = clap::ArgAction::Append)]
+        pubkey: Vec<PathBuf>,
         /// Input file path to scan.
         #[arg(long)]
         input: PathBuf,
@@ -388,8 +388,12 @@ fn cmd_build(
     Ok(())
 }
 
-fn cmd_test(packs: &[PathBuf], pubkey: &Path, corpus: Option<&Path>) -> Result<(), Box<dyn Error>> {
-    let loaded = load_verified_packs(packs, pubkey)?;
+fn cmd_test(
+    packs: &[PathBuf],
+    pubkeys: &[PathBuf],
+    corpus: Option<&Path>,
+) -> Result<(), Box<dyn Error>> {
+    let loaded = load_verified_packs(packs, pubkeys)?;
     let sources: Vec<(PackSourceKind, Arc<Pack>)> = loaded
         .iter()
         .cloned()
@@ -487,10 +491,10 @@ struct InspectPackReport<'a> {
 
 fn cmd_inspect(
     pack_path: &Path,
-    pubkey: &Path,
+    pubkeys: &[PathBuf],
     format: OutputFormat,
 ) -> Result<(), Box<dyn Error>> {
-    let trust = build_trust_store(pubkey)?;
+    let trust = build_trust_store(pubkeys)?;
     let pack = Pack::load_file(pack_path, &trust, &PackLoadLimits::default())?;
     let key_id = hex::encode(pack.key_id());
 
@@ -580,11 +584,11 @@ struct ExportPackReport {
 
 fn cmd_export(
     pack_path: &Path,
-    pubkey: &Path,
+    pubkeys: &[PathBuf],
     dialect: Dialect,
     format: OutputFormat,
 ) -> Result<(), Box<dyn Error>> {
-    let trust = build_trust_store(pubkey)?;
+    let trust = build_trust_store(pubkeys)?;
     let pack = Pack::load_file(pack_path, &trust, &PackLoadLimits::default())?;
 
     let mut entries = Vec::with_capacity(pack.detector_count());
@@ -657,7 +661,7 @@ fn cmd_export(
 
 fn cmd_bench(
     packs: &[PathBuf],
-    pubkey: &Path,
+    pubkeys: &[PathBuf],
     input: &Path,
     iterations: usize,
 ) -> Result<(), Box<dyn Error>> {
@@ -669,7 +673,7 @@ fn cmd_bench(
         ))));
     }
 
-    let loaded = load_verified_packs(packs, pubkey)?;
+    let loaded = load_verified_packs(packs, pubkeys)?;
     let sources: Vec<(PackSourceKind, Arc<Pack>)> = loaded
         .iter()
         .cloned()
@@ -758,17 +762,74 @@ fn read_peak_rss_display() -> String {
     }
 }
 
-fn build_trust_store(pubkey_path: &Path) -> Result<TrustStore, Box<dyn Error>> {
-    let raw = fs::read_to_string(pubkey_path)?;
-    let pk = parse_pubkey_hex(&raw)?;
-    Ok(TrustStore::new(false, &[pk])?)
+fn read_pubkey_file_keys(path: &Path) -> Result<Vec<[u8; 32]>, Box<dyn Error>> {
+    let raw = fs::read_to_string(path).map_err(|err| {
+        SimpleError(format!(
+            "failed to read public key file '{}': {err}",
+            path.display()
+        ))
+    })?;
+    parse_pubkeys_text(&raw).map_err(|err| -> Box<dyn Error> {
+        Box::new(SimpleError(format!(
+            "invalid public key file '{}': {err}",
+            path.display()
+        )))
+    })
+}
+
+fn build_trust_store(pubkey_paths: &[PathBuf]) -> Result<TrustStore, Box<dyn Error>> {
+    if pubkey_paths.is_empty() {
+        return Err(Box::new(SimpleError(String::from(
+            "at least one --pubkey path is required",
+        ))));
+    }
+
+    let mut all_keys = Vec::new();
+    for path in pubkey_paths {
+        if path.is_dir() {
+            let mut pub_files = Vec::new();
+            for entry in fs::read_dir(path).map_err(|err| {
+                SimpleError(format!(
+                    "failed to read public key directory '{}': {err}",
+                    path.display()
+                ))
+            })? {
+                let entry = entry.map_err(|err| {
+                    SimpleError(format!(
+                        "failed to read entry in public key directory '{}': {err}",
+                        path.display()
+                    ))
+                })?;
+                let entry_path = entry.path();
+                if entry_path.is_file()
+                    && entry_path.extension().and_then(|ext| ext.to_str()) == Some("pub")
+                {
+                    pub_files.push(entry_path);
+                }
+            }
+            pub_files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+            if pub_files.is_empty() {
+                return Err(Box::new(SimpleError(format!(
+                    "no *.pub files found in public key directory '{}'",
+                    path.display()
+                ))));
+            }
+            for pub_file in pub_files {
+                all_keys.extend(read_pubkey_file_keys(&pub_file)?);
+            }
+        } else {
+            all_keys.extend(read_pubkey_file_keys(path)?);
+        }
+    }
+
+    Ok(TrustStore::new(false, &all_keys)?)
 }
 
 fn load_verified_packs(
     packs: &[PathBuf],
-    pubkey_path: &Path,
+    pubkey_paths: &[PathBuf],
 ) -> Result<Vec<Arc<Pack>>, Box<dyn Error>> {
-    let trust = build_trust_store(pubkey_path)?;
+    let trust = build_trust_store(pubkey_paths)?;
     let limits = PackLoadLimits::default();
     let mut loaded = Vec::with_capacity(packs.len());
     for path in packs {

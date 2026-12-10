@@ -27,5 +27,6 @@ pub use overlay::{
 };
 pub use pack::Pack;
 pub use trust::{
-    TrustStore, builtin_pubkey, compute_pack_key_id, parse_pubkey_hex, parse_seed_hex,
+    TrustStore, builtin_pubkey, builtin_pubkeys, compute_pack_key_id, parse_pubkey_hex,
+    parse_pubkeys_text, parse_seed_hex,
 };

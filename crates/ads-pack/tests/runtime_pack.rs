@@ -3,9 +3,10 @@ use std::sync::Arc;
 
 use ads_mask::{MaskConfig, MaskStrategy};
 use ads_pack::{
-    ADSPACK_MAGIC, AnchorGroup, CURRENT_ENGINE_ABI, OverlayDiagnostic, OverlayResolver, Pack,
-    PackError, PackLoadLimits, PackSourceKind, RecognizerSpec, ScoringConfig, TokenAlphabet,
-    TokenRule, TrustStore, compute_pack_key_id, parse_pubkey_hex,
+    ADSPACK_MAGIC, AnchorGroup, CURRENT_ENGINE_ABI, KeyError, OverlayDiagnostic, OverlayResolver,
+    Pack, PackError, PackLoadLimits, PackSourceKind, RecognizerSpec, ScoringConfig, TokenAlphabet,
+    TokenRule, TrustStore, builtin_pubkey, builtin_pubkeys, compute_pack_key_id, parse_pubkey_hex,
+    parse_pubkeys_text,
 };
 use ads_pattern::{BoundaryRule, BoundarySpec};
 use ads_types::{DetectorId, MAX_DETECTORS, Normalizer, Severity};
@@ -676,6 +677,110 @@ fn parse_pubkey_hex_accepts_optional_crlf_and_rejects_invalid() {
     assert!(parse_pubkey_hex(&format!("{raw}\r\n")).is_ok());
     assert!(parse_pubkey_hex(&format!("{raw}\n\n")).is_err());
     assert!(parse_pubkey_hex("abcd").is_err());
+}
+
+#[test]
+fn parse_pubkeys_text_supports_multi_key_delimiters_comments_dedup_and_rejects_empty_or_invalid() {
+    let sk1 = signing_key_from_byte(61);
+    let sk2 = signing_key_from_byte(62);
+    let sk3 = signing_key_from_byte(63);
+    let pk1 = *sk1.verifying_key().as_bytes();
+    let pk2 = *sk2.verifying_key().as_bytes();
+    let pk3 = *sk3.verifying_key().as_bytes();
+    let hex1 = hex::encode(pk1);
+    let hex2 = hex::encode(pk2);
+    let hex3 = hex::encode(pk3);
+
+    // Single key with trailing newline
+    assert_eq!(parse_pubkeys_text(&format!("{hex1}\n")).unwrap(), vec![pk1]);
+
+    // Multiple keys separated by \n, \r\n, comma, semicolon, spaces, tabs, with # comments and duplicates
+    let multi = format!(
+        "# trusted keys\r\n   # indented comment\n{hex1} # primary key\n{hex2}, {hex3}; {hex1}\t{hex2}\r\n\n"
+    );
+    assert_eq!(parse_pubkeys_text(&multi).unwrap(), vec![pk1, pk2, pk3]);
+
+    // Empty or comments/whitespace-only input must fail explicitly
+    assert!(matches!(
+        parse_pubkeys_text(""),
+        Err(KeyError::EmptyKeyList)
+    ));
+    assert!(matches!(
+        parse_pubkeys_text("   \n\t\r\n"),
+        Err(KeyError::EmptyKeyList)
+    ));
+    assert!(matches!(
+        parse_pubkeys_text("# just a comment\n   # another comment\n"),
+        Err(KeyError::EmptyKeyList)
+    ));
+
+    // Invalid token length, invalid hex, and invalid Ed25519 point must fail
+    assert!(matches!(
+        parse_pubkeys_text(&format!("{hex1}\nabcd\n")),
+        Err(KeyError::InvalidLength(4))
+    ));
+    assert!(matches!(
+        parse_pubkeys_text(&format!("{hex1}, {}", "z".repeat(64))),
+        Err(KeyError::InvalidHex)
+    ));
+    let invalid_point = (0u8..=255)
+        .map(|b| [b; 32])
+        .find(|cand| ed25519_dalek::VerifyingKey::from_bytes(cand).is_err())
+        .expect("expected at least one non-curve 32-byte pattern");
+    assert!(matches!(
+        parse_pubkeys_text(&hex::encode(invalid_point)),
+        Err(KeyError::InvalidEd25519Key)
+    ));
+}
+
+#[test]
+fn trust_store_multi_key_verifies_different_signers_and_rejects_unknown_key() {
+    let sk1 = signing_key_from_byte(71);
+    let sk2 = signing_key_from_byte(72);
+    let sk3_unknown = signing_key_from_byte(73);
+
+    let pk1 = *sk1.verifying_key().as_bytes();
+    let pk2 = *sk2.verifying_key().as_bytes();
+    let trust = TrustStore::new(false, &[pk1, pk2]).unwrap();
+    assert_eq!(trust.len(), 2);
+
+    let det1 = pack_cbor_detector("pack.one", "1.0.0", r"\d{6}", &[], None, 1, &[]);
+    let det2 = pack_cbor_detector("pack.two", "1.0.0", r"\d{8}", &[], None, 1, &[]);
+    let det3 = pack_cbor_detector("pack.three", "1.0.0", r"\d{10}", &[], None, 1, &[]);
+
+    let pack1_bytes = build_signed_pack_bytes(
+        &sk1,
+        "1.0.0",
+        &[det1],
+        &InMemoryDictionaryProvider::default(),
+        &BTreeMap::new(),
+    );
+    let pack2_bytes = build_signed_pack_bytes(
+        &sk2,
+        "1.0.0",
+        &[det2],
+        &InMemoryDictionaryProvider::default(),
+        &BTreeMap::new(),
+    );
+    let pack3_bytes = build_signed_pack_bytes(
+        &sk3_unknown,
+        "1.0.0",
+        &[det3],
+        &InMemoryDictionaryProvider::default(),
+        &BTreeMap::new(),
+    );
+
+    let loaded1 = Pack::from_bytes(&pack1_bytes, &trust, &PackLoadLimits::default()).unwrap();
+    let loaded2 = Pack::from_bytes(&pack2_bytes, &trust, &PackLoadLimits::default()).unwrap();
+    assert_eq!(loaded1.detector_count(), 1);
+    assert_eq!(loaded2.detector_count(), 1);
+
+    let err = Pack::from_bytes(&pack3_bytes, &trust, &PackLoadLimits::default()).unwrap_err();
+    assert!(matches!(err, PackError::UnknownSigningKey(_)));
+
+    // Compatibility check: builtin_pubkey() matches first entry of builtin_pubkeys()
+    assert_eq!(builtin_pubkey(), builtin_pubkeys().into_iter().next());
+    assert_eq!(TrustStore::builtin().len(), builtin_pubkeys().len());
 }
 
 #[test]

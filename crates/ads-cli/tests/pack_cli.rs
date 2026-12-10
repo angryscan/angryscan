@@ -1144,3 +1144,201 @@ tests:
         other => panic!("expected L1Error::FpTriggered, got {other:?}"),
     }
 }
+
+fn build_pack_with_new_key(
+    dir: &Path,
+    pack_id: &str,
+    yaml: &str,
+    key_prefix: &str,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let src_dir = dir.join(format!("src_{key_prefix}"));
+    create_valid_pack(&src_dir, pack_id, yaml);
+
+    let sk_path = dir.join(format!("{key_prefix}.key"));
+    let pk_path = dir.join(format!("{key_prefix}.pub"));
+    assert!(
+        run_cli(&[
+            "pack",
+            "keygen",
+            "--signing-key-out",
+            sk_path.to_str().unwrap(),
+            "--pubkey-out",
+            pk_path.to_str().unwrap(),
+        ])
+        .status
+        .success()
+    );
+
+    let pack_out = dir.join(format!("{key_prefix}.adspack"));
+    assert!(
+        run_cli(&[
+            "pack",
+            "build",
+            "--dir",
+            src_dir.to_str().unwrap(),
+            "--out",
+            pack_out.to_str().unwrap(),
+            "--signing-key",
+            sk_path.to_str().unwrap(),
+        ])
+        .status
+        .success()
+    );
+
+    (pack_out, pk_path)
+}
+
+#[test]
+fn pack_test_multi_key_via_repeated_flags_directory_and_multi_key_file() {
+    let tmp = TempDir::new().unwrap();
+    let (pack1, pk1) = build_pack_with_new_key(tmp.path(), "ads.pii.ru", INN_YAML, "k1");
+    let (pack2, pk2) = build_pack_with_new_key(tmp.path(), "ads.secrets", TOKEN_YAML, "k2");
+    let (pack3_unknown, _pk3) =
+        build_pack_with_new_key(tmp.path(), "ads.unknown", INN_YAML, "k3_unknown");
+
+    // 1. Repeated --pubkey k1.pub --pubkey k2.pub -> PASS
+    let repeated_out = run_cli(&[
+        "pack",
+        "test",
+        "--packs",
+        pack1.to_str().unwrap(),
+        pack2.to_str().unwrap(),
+        "--pubkey",
+        pk1.to_str().unwrap(),
+        "--pubkey",
+        pk2.to_str().unwrap(),
+    ]);
+    assert!(
+        repeated_out.status.success(),
+        "repeated --pubkey failed: {}",
+        String::from_utf8_lossy(&repeated_out.stderr)
+    );
+    let repeated_stdout = String::from_utf8_lossy(&repeated_out.stdout);
+    assert!(repeated_stdout.contains("ru.inn.12"));
+    assert!(repeated_stdout.contains("sec.api_token"));
+
+    // 2. Directory --pubkey keys_dir/ with two *.pub files -> PASS
+    let keys_dir = tmp.path().join("keys_dir");
+    fs::create_dir_all(&keys_dir).unwrap();
+    let pk1_hex = fs::read_to_string(&pk1).unwrap();
+    let pk2_hex = fs::read_to_string(&pk2).unwrap();
+    write_file(&keys_dir.join("01_first.pub"), &pk1_hex);
+    write_file(&keys_dir.join("02_second.pub"), &pk2_hex);
+    write_file(&keys_dir.join("README.txt"), "ignored non-pub file");
+
+    let dir_out = run_cli(&[
+        "pack",
+        "test",
+        "--packs",
+        pack1.to_str().unwrap(),
+        pack2.to_str().unwrap(),
+        "--pubkey",
+        keys_dir.to_str().unwrap(),
+    ]);
+    assert!(
+        dir_out.status.success(),
+        "directory --pubkey failed: {}",
+        String::from_utf8_lossy(&dir_out.stderr)
+    );
+
+    // 3. Single .pub file containing two keys -> PASS
+    let combined_pub = tmp.path().join("combined.pub");
+    write_file(
+        &combined_pub,
+        &format!("# trusted release keys\n{pk1_hex}\n{pk2_hex}\n"),
+    );
+    let combined_out = run_cli(&[
+        "pack",
+        "test",
+        "--packs",
+        pack1.to_str().unwrap(),
+        pack2.to_str().unwrap(),
+        "--pubkey",
+        combined_pub.to_str().unwrap(),
+    ]);
+    assert!(
+        combined_out.status.success(),
+        "multi-key file --pubkey failed: {}",
+        String::from_utf8_lossy(&combined_out.stderr)
+    );
+
+    // 4. Empty directory -> non-zero exit and clear error
+    let empty_dir = tmp.path().join("empty_keys_dir");
+    fs::create_dir_all(&empty_dir).unwrap();
+    let empty_out = run_cli(&[
+        "pack",
+        "test",
+        "--packs",
+        pack1.to_str().unwrap(),
+        "--pubkey",
+        empty_dir.to_str().unwrap(),
+    ]);
+    assert!(!empty_out.status.success(), "empty dir --pubkey must fail");
+    let empty_err = String::from_utf8_lossy(&empty_out.stderr);
+    assert!(
+        empty_err.contains(".pub") || empty_err.contains("empty"),
+        "expected clear error for empty pubkey directory, got: {empty_err}"
+    );
+
+    // 5. Pack signed by unknown key -> non-zero exit (UnknownSigningKey)
+    let unknown_out = run_cli(&[
+        "pack",
+        "test",
+        "--packs",
+        pack1.to_str().unwrap(),
+        pack3_unknown.to_str().unwrap(),
+        "--pubkey",
+        keys_dir.to_str().unwrap(),
+    ]);
+    assert!(
+        !unknown_out.status.success(),
+        "unknown signing key pack must fail"
+    );
+    let unknown_err = String::from_utf8_lossy(&unknown_out.stderr);
+    assert!(
+        unknown_err.contains("unknown signing key"),
+        "expected unknown signing key error, got: {unknown_err}"
+    );
+}
+
+#[test]
+fn pack_inspect_and_export_accept_pubkey_before_positional_pack() {
+    let tmp = TempDir::new().unwrap();
+    let (adspack, pubkey) = build_multi_pack_fixture(&tmp);
+
+    let inspect_before = run_cli(&[
+        "pack",
+        "inspect",
+        "--pubkey",
+        pubkey.to_str().unwrap(),
+        adspack.to_str().unwrap(),
+        "--format",
+        "json",
+    ]);
+    assert!(
+        inspect_before.status.success(),
+        "inspect with --pubkey before positional <PACK> failed: {}",
+        String::from_utf8_lossy(&inspect_before.stderr)
+    );
+    let parsed_inspect: Value = serde_json::from_slice(&inspect_before.stdout).unwrap();
+    assert_eq!(parsed_inspect["pack_id"], "ads.multi");
+
+    let export_before = run_cli(&[
+        "pack",
+        "export",
+        "--pubkey",
+        pubkey.to_str().unwrap(),
+        adspack.to_str().unwrap(),
+        "--dialect",
+        "re2",
+        "--format",
+        "json",
+    ]);
+    assert!(
+        export_before.status.success(),
+        "export with --pubkey before positional <PACK> failed: {}",
+        String::from_utf8_lossy(&export_before.stderr)
+    );
+    let parsed_export: Value = serde_json::from_slice(&export_before.stdout).unwrap();
+    assert_eq!(parsed_export["pack_id"], "ads.multi");
+}

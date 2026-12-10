@@ -1,6 +1,6 @@
 //! Ed25519 trust anchors, `key_id` derivation, and 64-hex key parsing.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ed25519_dalek::VerifyingKey;
 use sha2::{Digest, Sha256};
@@ -44,14 +44,71 @@ pub fn parse_seed_hex(input: &str) -> Result<[u8; 32], KeyError> {
     parse_hex_32(input)
 }
 
-/// Returns the compile-time built-in Ed25519 public key configured via `ADS_BUILTIN_PUBKEY_HEX`, if any.
+fn is_key_delimiter(ch: char) -> bool {
+    ch.is_whitespace() || ch == ',' || ch == ';'
+}
+
+fn push_unique_key(keys: &mut Vec<[u8; 32]>, seen_ids: &mut BTreeSet<[u8; 32]>, pk: [u8; 32]) {
+    let key_id = compute_pack_key_id(&pk);
+    if seen_ids.insert(key_id) {
+        keys.push(pk);
+    }
+}
+
+/// Parses one or more 64-character hex Ed25519 public keys from text.
+///
+/// Keys may be separated by newlines, spaces, tabs, `,`, or `;`. Empty lines and
+/// `#` comments (full-line or trailing inline) are skipped, and duplicate keys are
+/// deduplicated by `key_id` preserving first-appearance order.
+pub fn parse_pubkeys_text(input: &str) -> Result<Vec<[u8; 32]>, KeyError> {
+    let mut keys = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+
+    for line in input.lines() {
+        let content = line.split('#').next().unwrap_or("");
+        for token in content.split(is_key_delimiter) {
+            if token.is_empty() {
+                continue;
+            }
+            let pk = parse_pubkey_hex(token)?;
+            push_unique_key(&mut keys, &mut seen_ids, pk);
+        }
+    }
+
+    if keys.is_empty() {
+        return Err(KeyError::EmptyKeyList);
+    }
+    Ok(keys)
+}
+
+fn parse_builtin_pubkeys_env(raw: &str) -> Vec<[u8; 32]> {
+    let mut keys = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+
+    for token in raw.split(is_key_delimiter) {
+        if token.is_empty() {
+            continue;
+        }
+        if let Ok(pk) = parse_pubkey_hex(token) {
+            push_unique_key(&mut keys, &mut seen_ids, pk);
+        }
+    }
+
+    keys
+}
+
+/// Returns all compile-time built-in Ed25519 public keys configured via `ADS_BUILTIN_PUBKEY_HEX`.
+#[must_use]
+pub fn builtin_pubkeys() -> Vec<[u8; 32]> {
+    option_env!("ADS_BUILTIN_PUBKEY_HEX")
+        .map(parse_builtin_pubkeys_env)
+        .unwrap_or_default()
+}
+
+/// Returns the first compile-time built-in Ed25519 public key configured via `ADS_BUILTIN_PUBKEY_HEX`, if any.
 #[must_use]
 pub fn builtin_pubkey() -> Option<[u8; 32]> {
-    let raw = option_env!("ADS_BUILTIN_PUBKEY_HEX")?;
-    if raw.trim().is_empty() {
-        return None;
-    }
-    parse_pubkey_hex(raw).ok()
+    builtin_pubkeys().into_iter().next()
 }
 
 /// Set of trusted Ed25519 verifying keys indexed by their `key_id`.
@@ -69,11 +126,11 @@ impl TrustStore {
         }
     }
 
-    /// Creates a [`TrustStore`] containing only the compile-time built-in key (if configured).
+    /// Creates a [`TrustStore`] containing all compile-time built-in keys (if configured).
     #[must_use]
     pub fn builtin() -> Self {
         let mut store = Self::empty();
-        if let Some(pk) = builtin_pubkey() {
+        for pk in builtin_pubkeys() {
             let _ = store.add_pubkey(&pk);
         }
         store
@@ -122,5 +179,54 @@ impl TrustStore {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ed25519_dalek::SigningKey;
+
+    use super::*;
+
+    #[test]
+    fn parse_builtin_pubkeys_env_parses_multiple_delimiters_and_deduplicates() {
+        let pk1 = *SigningKey::from_bytes(&[1u8; 32])
+            .verifying_key()
+            .as_bytes();
+        let pk2 = *SigningKey::from_bytes(&[2u8; 32])
+            .verifying_key()
+            .as_bytes();
+        let pk3 = *SigningKey::from_bytes(&[3u8; 32])
+            .verifying_key()
+            .as_bytes();
+
+        let h1 = hex::encode(pk1);
+        let h2 = hex::encode(pk2);
+        let h3 = hex::encode(pk3);
+
+        assert_eq!(parse_builtin_pubkeys_env(""), Vec::<[u8; 32]>::new());
+        assert_eq!(
+            parse_builtin_pubkeys_env("  , ; \n\t "),
+            Vec::<[u8; 32]>::new()
+        );
+        assert_eq!(parse_builtin_pubkeys_env(&h1), vec![pk1]);
+
+        let raw = format!("{h1},{h2}; {h1}\n{h3}\t{h2}");
+        assert_eq!(parse_builtin_pubkeys_env(&raw), vec![pk1, pk2, pk3]);
+    }
+
+    #[test]
+    fn builtin_pubkeys_matches_compile_time_env() {
+        let keys = builtin_pubkeys();
+        let store = TrustStore::builtin();
+        assert_eq!(store.len(), keys.len());
+        assert_eq!(builtin_pubkey(), keys.first().copied());
+        if let Some(raw) = option_env!("ADS_BUILTIN_PUBKEY_HEX") {
+            let expected = parse_builtin_pubkeys_env(raw);
+            assert_eq!(keys, expected);
+            for pk in &keys {
+                assert!(store.contains_key_id(&compute_pack_key_id(pk)));
+            }
+        }
     }
 }
