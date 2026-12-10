@@ -188,7 +188,8 @@ impl RecognizerSpec {
                 max_gap_bytes,
                 ..
             } => {
-                let left_max = LinearPattern::parse(left_pattern).map_or(0, |p| p.max_match_bytes());
+                let left_max =
+                    LinearPattern::parse(left_pattern).map_or(0, |p| p.max_match_bytes());
                 let max_delim = delimiters.iter().map(String::len).max().unwrap_or(0);
                 left_max
                     .saturating_add(max_delim)
@@ -208,9 +209,7 @@ impl RecognizerSpec {
     #[must_use]
     pub const fn max_right_lookahead_bytes(&self) -> usize {
         match self {
-            Self::KeyValueAssign { allow_quoted, .. } => {
-                (if *allow_quoted { 1 } else { 0 }) + 4
-            }
+            Self::KeyValueAssign { allow_quoted, .. } => (if *allow_quoted { 1 } else { 0 }) + 4,
             Self::DelimitedPair { .. } => 4,
             Self::AnchoredWindow {
                 max_right_bytes, ..

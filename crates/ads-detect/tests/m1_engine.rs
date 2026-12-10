@@ -15,8 +15,7 @@ use ads_pack::{
 use ads_pattern::{BoundaryRule, BoundarySpec};
 use ads_types::{Normalizer, Severity};
 use ads_validate::{
-    BinTable, FstSet, InMemoryDictionaryProvider, ValidatorSpec, ValidatorStrength,
-    WeightedCharMap,
+    BinTable, FstSet, InMemoryDictionaryProvider, ValidatorSpec, ValidatorStrength, WeightedCharMap,
 };
 use ciborium::cbor;
 use ed25519_dalek::{Signer, SigningKey};
@@ -191,14 +190,23 @@ fn scoring_cyrillic_context_short_keyword_boundaries_and_high_recall_profile() {
         recognizer: RecognizerSpec::Regex,
         scoring,
     };
-    let pack = build_pack(&sk, "ads.pii.ru", &[det], &InMemoryDictionaryProvider::new());
+    let pack = build_pack(
+        &sk,
+        "ads.pii.ru",
+        &[det],
+        &InMemoryDictionaryProvider::new(),
+    );
 
     let rust = RustEngine::new();
     let reference = ReferenceEngine::new();
-    let rust_plan = rust.compile_pack(Arc::clone(&pack), &BTreeSet::new()).unwrap();
+    let rust_plan = rust
+        .compile_pack(Arc::clone(&pack), &BTreeSet::new())
+        .unwrap();
     let ref_plan = reference.compile_pack(pack, &BTreeSet::new()).unwrap();
 
-    let mut rust_scratch = rust.new_scratch(&rust_plan, ScratchBudget::default()).unwrap();
+    let mut rust_scratch = rust
+        .new_scratch(&rust_plan, ScratchBudget::default())
+        .unwrap();
     let mut ref_scratch = reference
         .new_scratch(&ref_plan, ScratchBudget::default())
         .unwrap();
@@ -221,9 +229,14 @@ fn scoring_cyrillic_context_short_keyword_boundaries_and_high_recall_profile() {
 
     // 2. HighRecall profile switch without plan recompilation
     let bare = "bare value 500100732259 here";
-    let balanced_out =
-        scan_text_with_profile(&rust_plan, &mut rust_scratch, bare, ScanProfile::Balanced, None)
-            .unwrap();
+    let balanced_out = scan_text_with_profile(
+        &rust_plan,
+        &mut rust_scratch,
+        bare,
+        ScanProfile::Balanced,
+        None,
+    )
+    .unwrap();
     assert_eq!(balanced_out.findings.len(), 0);
     let hr_out = scan_text_with_profile(
         &rust_plan,
@@ -268,13 +281,22 @@ fn scoring_field_weights_priority_tokenization_and_full_cell_llr() {
         recognizer: RecognizerSpec::Regex,
         scoring,
     };
-    let pack = build_pack(&sk, "ads.pii.ru", &[det], &InMemoryDictionaryProvider::new());
+    let pack = build_pack(
+        &sk,
+        "ads.pii.ru",
+        &[det],
+        &InMemoryDictionaryProvider::new(),
+    );
 
     let rust = RustEngine::new();
     let reference = ReferenceEngine::new();
-    let rust_plan = rust.compile_pack(Arc::clone(&pack), &BTreeSet::new()).unwrap();
+    let rust_plan = rust
+        .compile_pack(Arc::clone(&pack), &BTreeSet::new())
+        .unwrap();
     let ref_plan = reference.compile_pack(pack, &BTreeSet::new()).unwrap();
-    let mut rust_scratch = rust.new_scratch(&rust_plan, ScratchBudget::default()).unwrap();
+    let mut rust_scratch = rust
+        .new_scratch(&rust_plan, ScratchBudget::default())
+        .unwrap();
     let mut ref_scratch = reference
         .new_scratch(&ref_plan, ScratchBudget::default())
         .unwrap();
@@ -375,9 +397,13 @@ fn two_phase_peer_detector_weights_order_independent_and_text_inert() {
     );
     let rust = RustEngine::new();
     let reference = ReferenceEngine::new();
-    let rust_plan = rust.compile_pack(Arc::clone(&pack), &BTreeSet::new()).unwrap();
+    let rust_plan = rust
+        .compile_pack(Arc::clone(&pack), &BTreeSet::new())
+        .unwrap();
     let ref_plan = reference.compile_pack(pack, &BTreeSet::new()).unwrap();
-    let mut rust_scratch = rust.new_scratch(&rust_plan, ScratchBudget::default()).unwrap();
+    let mut rust_scratch = rust
+        .new_scratch(&rust_plan, ScratchBudget::default())
+        .unwrap();
     let mut ref_scratch = reference
         .new_scratch(&ref_plan, ScratchBudget::default())
         .unwrap();
@@ -508,12 +534,9 @@ fn plan_filtering_validation_errors_and_empty_sources() {
         }],
         ..PlanOptions::default()
     };
-    let err = DetectionPlan::from_sources_with_options(
-        sources.clone(),
-        &BTreeSet::new(),
-        &bad_opts,
-    )
-    .unwrap_err();
+    let err =
+        DetectionPlan::from_sources_with_options(sources.clone(), &BTreeSet::new(), &bad_opts)
+            .unwrap_err();
     assert!(matches!(err, DetectError::InvalidArgument(_)));
 
     let ref_err = ReferenceEngine::new()
@@ -599,13 +622,17 @@ fn plan_filtering_user_signatures_boundaries_and_dense_ids() {
     assert_eq!(rust_plan.detector_key(sec_id), Some("user.secret_ru"));
     assert_eq!(rust_plan.detector_count(), 4);
 
-    let mut rust_scratch = rust.new_scratch(&rust_plan, ScratchBudget::default()).unwrap();
+    let mut rust_scratch = rust
+        .new_scratch(&rust_plan, ScratchBudget::default())
+        .unwrap();
     let mut ref_scratch = reference
         .new_scratch(&ref_plan, ScratchBudget::default())
         .unwrap();
 
     let text = "alpine ping PIN: 1234, совершенно секретно, SSN 123-45-6789";
-    let out_rust = rust.scan_text(&rust_plan, &mut rust_scratch, text, None).unwrap();
+    let out_rust = rust
+        .scan_text(&rust_plan, &mut rust_scratch, text, None)
+        .unwrap();
     let out_ref = reference
         .scan_text(&ref_plan, &mut ref_scratch, text, None)
         .unwrap();
@@ -613,7 +640,10 @@ fn plan_filtering_user_signatures_boundaries_and_dense_ids() {
     assert_eq!(out_rust.findings.len(), 2);
 
     assert_eq!(out_rust.findings[0].detector_id, pin_id);
-    assert_eq!(&text[out_rust.findings[0].start..out_rust.findings[0].end], "PIN");
+    assert_eq!(
+        &text[out_rust.findings[0].start..out_rust.findings[0].end],
+        "PIN"
+    );
     assert_eq!(out_rust.findings[0].confidence, 1.0);
     assert_eq!(out_rust.findings[0].confidence_bp, 10_000);
     assert_eq!(
@@ -682,7 +712,9 @@ fn stress_budget_65_plus_detectors_4mib_and_4096b() {
     let pack = build_pack(&sk, "ads.stress", &dets, &InMemoryDictionaryProvider::new());
     let rust = RustEngine::new();
     let reference = ReferenceEngine::new();
-    let plan = rust.compile_pack(Arc::clone(&pack), &BTreeSet::new()).unwrap();
+    let plan = rust
+        .compile_pack(Arc::clone(&pack), &BTreeSet::new())
+        .unwrap();
     let ref_plan = reference.compile_pack(pack, &BTreeSet::new()).unwrap();
     assert_eq!(plan.detector_count(), 66);
     assert!(
@@ -801,16 +833,22 @@ fn f2_context_weights_f64_summation_order_matches_reference_engine() {
     let pack = build_pack(&sk, "ads.f2", &[det], &InMemoryDictionaryProvider::new());
     let rust = RustEngine::new();
     let reference = ReferenceEngine::new();
-    let rust_plan = rust.compile_pack(Arc::clone(&pack), &BTreeSet::new()).unwrap();
+    let rust_plan = rust
+        .compile_pack(Arc::clone(&pack), &BTreeSet::new())
+        .unwrap();
     let ref_plan = reference.compile_pack(pack, &BTreeSet::new()).unwrap();
-    let mut rust_scratch = rust.new_scratch(&rust_plan, ScratchBudget::default()).unwrap();
+    let mut rust_scratch = rust
+        .new_scratch(&rust_plan, ScratchBudget::default())
+        .unwrap();
     let mut ref_scratch = reference
         .new_scratch(&ref_plan, ScratchBudget::default())
         .unwrap();
 
     // Reverse alphabetical order in text so AC hit order differs from BTreeMap order
     let text = "gamma_ctx beta_ctx alpha_ctx ID-1234";
-    let out_rust = rust.scan_text(&rust_plan, &mut rust_scratch, text, None).unwrap();
+    let out_rust = rust
+        .scan_text(&rust_plan, &mut rust_scratch, text, None)
+        .unwrap();
     let out_ref = reference
         .scan_text(&ref_plan, &mut ref_scratch, text, None)
         .unwrap();
@@ -987,7 +1025,10 @@ fn multi_mechanism_plans() -> &'static (DetectionPlan, ads_detect::ReferencePlan
             "phrases",
             BinTable::from_entries(["alpha beta", "beta gamma", "alpha beta gamma"]),
         );
-        dicts.insert_fst_set("bip39", FstSet::from_entries(["abandon", "ability", "able", "about"]));
+        dicts.insert_fst_set(
+            "bip39",
+            FstSet::from_entries(["abandon", "ability", "able", "about"]),
+        );
 
         let dets = build_multi_mechanism_dets();
         let pack = build_pack(&sk, "ads.multi", &dets, &dicts);
@@ -1063,9 +1104,24 @@ fn kelvin_sign_not_matched_by_ascii_case_insensitive_and_literal_set_overlap_cha
         .scan_text(ref_plan, &mut ref_scratch, text, None)
         .unwrap();
     assert_eq!(out_rust, out_ref);
-    assert!(out_rust.findings.iter().any(|f| f.detector_key == "ru.phrase" && &text[f.start..f.end] == "alpha beta"));
-    assert!(!out_rust.findings.iter().any(|f| &text[f.start..f.end] == "\u{212A}ey123"));
-    assert!(out_rust.findings.iter().any(|f| &text[f.start..f.end] == "KEY123"));
+    assert!(
+        out_rust
+            .findings
+            .iter()
+            .any(|f| f.detector_key == "ru.phrase" && &text[f.start..f.end] == "alpha beta")
+    );
+    assert!(
+        !out_rust
+            .findings
+            .iter()
+            .any(|f| &text[f.start..f.end] == "\u{212A}ey123")
+    );
+    assert!(
+        out_rust
+            .findings
+            .iter()
+            .any(|f| &text[f.start..f.end] == "KEY123")
+    );
 }
 
 fn multi_fragment_strategy() -> impl Strategy<Value = String> {
@@ -1135,7 +1191,12 @@ fn f1_score_candidate_context_unicode_expansion_does_not_poison_reused_4096b_scr
         recognizer: RecognizerSpec::Regex,
         scoring,
     };
-    let pack = build_pack(&sk, "ads.f1.ctx", &[det], &InMemoryDictionaryProvider::new());
+    let pack = build_pack(
+        &sk,
+        "ads.f1.ctx",
+        &[det],
+        &InMemoryDictionaryProvider::new(),
+    );
     let plan = DetectionPlan::from_pack(pack, &BTreeSet::new()).unwrap();
     let min_budget = ScratchBudget::new(ADS_SCRATCH_MIN_BYTES).unwrap();
     let mut scratch = DetectionScratch::new(&plan, min_budget).unwrap();
@@ -1321,7 +1382,9 @@ fn f2_two_phase_record_scan_accounts_phase_bufs_in_collect_field() {
     let pack = build_f2_peer_pack(32, 4.0, r"AA[0-9]{2,1200}");
     let rust = RustEngine::new();
     let reference = ReferenceEngine::new();
-    let rust_plan = rust.compile_pack(Arc::clone(&pack), &BTreeSet::new()).unwrap();
+    let rust_plan = rust
+        .compile_pack(Arc::clone(&pack), &BTreeSet::new())
+        .unwrap();
     let ref_plan = reference.compile_pack(pack, &BTreeSet::new()).unwrap();
     let min_budget = ScratchBudget::new(ADS_SCRATCH_MIN_BYTES).unwrap();
 
@@ -1446,7 +1509,9 @@ fn f2_two_phase_record_scan_clears_column_buffers_between_fields() {
     );
     let rust = RustEngine::new();
     let reference = ReferenceEngine::new();
-    let neg_rust_plan = rust.compile_pack(Arc::clone(&neg_pack), &BTreeSet::new()).unwrap();
+    let neg_rust_plan = rust
+        .compile_pack(Arc::clone(&neg_pack), &BTreeSet::new())
+        .unwrap();
     let neg_ref_plan = reference.compile_pack(neg_pack, &BTreeSet::new()).unwrap();
     let min_budget = ScratchBudget::new(ADS_SCRATCH_MIN_BYTES).unwrap();
 

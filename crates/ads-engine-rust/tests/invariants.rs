@@ -77,12 +77,7 @@ fn l0_invariant_striped_parity_and_dedup() {
             case_insensitive: false,
         },
     );
-    let digits = make_det(
-        2,
-        "num.id",
-        r"\d{5,8}",
-        RecognizerSpec::Regex,
-    );
+    let digits = make_det(2, "num.id", r"\d{5,8}", RecognizerSpec::Regex);
     let noop = NoopDictionaryProvider;
     let rules = [
         RuleInput {
@@ -201,7 +196,10 @@ fn budget_below_min_and_plan_mismatch_return_errors() {
     let program2 = EngineProgram::compile(&[], &[]).expect("p2");
 
     let err_budget = EngineScratch::new(&program1, ADS_SCRATCH_MIN_BYTES - 1).unwrap_err();
-    assert!(matches!(err_budget, EngineError::ScratchLimitExceeded { .. }));
+    assert!(matches!(
+        err_budget,
+        EngineError::ScratchLimitExceeded { .. }
+    ));
 
     let mut scratch1 = EngineScratch::new(&program1, ADS_SCRATCH_MIN_BYTES).expect("s1");
     let err_mismatch = program2

@@ -41,7 +41,9 @@ pub(super) fn collect_token_sequence_spans(
     let rule_dicts: Vec<Option<FstSet>> = token_rules
         .iter()
         .map(|tr| match tr {
-            TokenRule::Dict { dict_ref } => Some(dicts.fst_set(dict_ref).cloned().unwrap_or_default()),
+            TokenRule::Dict { dict_ref } => {
+                Some(dicts.fst_set(dict_ref).cloned().unwrap_or_default())
+            }
             _ => None,
         })
         .collect();
@@ -249,7 +251,9 @@ fn is_valid_token_sep(gap: &str, prev_is_initial: bool, curr_is_initial: bool) -
     }
     !bytes.is_empty()
         && bytes.len() <= 16
-        && bytes.iter().all(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        && bytes
+            .iter()
+            .all(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
 }
 
 fn skip_ws(bytes: &[u8], mut pos: usize) -> usize {

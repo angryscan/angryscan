@@ -14,9 +14,9 @@ pub mod types;
 pub use chain::{validate_chain, validate_node};
 pub use checksum::{
     validate_base58check, validate_base58check_with_alphabet, validate_bech32, validate_bip39,
-    validate_cashaddr, validate_crc16, validate_damm, validate_der_asn1_key, validate_iso7064_mod97,
-    validate_luhn, validate_luhn_with_prefix, validate_mod97, validate_verhoeff,
-    validate_weighted_mod, validate_weighted_mod_ext,
+    validate_cashaddr, validate_crc16, validate_damm, validate_der_asn1_key,
+    validate_iso7064_mod97, validate_luhn, validate_luhn_with_prefix, validate_mod97,
+    validate_verhoeff, validate_weighted_mod, validate_weighted_mod_ext,
 };
 pub use dict::{
     BinTable, BinTableIter, BinTableRef, DEFAULT_BIN_PREFIX_LENS, DictionaryLookup,

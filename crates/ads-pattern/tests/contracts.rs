@@ -1127,7 +1127,10 @@ fn pattern_scratch_size_inline_dynamic_and_budget_enforcement() {
 
     let mut scratch = PatternScratch::new();
     assert_eq!(scratch.heap_bytes(), 0);
-    assert_eq!(scratch.total_bytes(), core::mem::size_of::<PatternScratch>());
+    assert_eq!(
+        scratch.total_bytes(),
+        core::mem::size_of::<PatternScratch>()
+    );
 
     let input_4095 = "a".repeat(4095);
     assert_eq!(
@@ -1135,7 +1138,10 @@ fn pattern_scratch_size_inline_dynamic_and_budget_enforcement() {
         Ok(true)
     );
     assert_eq!(scratch.heap_bytes(), 0);
-    assert_eq!(scratch.total_bytes(), core::mem::size_of::<PatternScratch>());
+    assert_eq!(
+        scratch.total_bytes(),
+        core::mem::size_of::<PatternScratch>()
+    );
 
     // Dynamic boundary: Match (1) + 4096 steps = 4097 states.
     let dyn_boundary = LinearPattern::parse("a{4096}").unwrap();

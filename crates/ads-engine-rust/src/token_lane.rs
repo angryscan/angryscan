@@ -121,7 +121,8 @@ impl TokenLane {
                 .as_deref()
                 .map(|r| dicts.fst_set(r).cloned().unwrap_or_default());
 
-            let mut sorted_counts: Vec<usize> = word_counts.iter().map(|&c| usize::from(c)).collect();
+            let mut sorted_counts: Vec<usize> =
+                word_counts.iter().map(|&c| usize::from(c)).collect();
             sorted_counts.sort_unstable();
             sorted_counts.dedup();
 
@@ -178,7 +179,11 @@ fn scan_token_sequence_rule(
         if chain_len > 0 {
             let prev_idx = (ring_head + MAX_TOKEN_WINDOW - 1) % MAX_TOKEN_WINDOW;
             let prev = ring[prev_idx];
-            if !is_valid_separator(&text[prev.end..token.start], prev.is_initial, token.is_initial) {
+            if !is_valid_separator(
+                &text[prev.end..token.start],
+                prev.is_initial,
+                token.is_initial,
+            ) {
                 chain_len = 0;
             }
         }
@@ -196,12 +201,8 @@ fn scan_token_sequence_rule(
                 let first_idx = (ring_head + MAX_TOKEN_WINDOW - wc) % MAX_TOKEN_WINDOW;
                 let span_start = ring[first_idx].start;
                 let span_end = slot.end;
-                let _ = scratch.push_validated_detector_span(
-                    &spec.rule,
-                    ctx,
-                    span_start,
-                    span_end,
-                )?;
+                let _ =
+                    scratch.push_validated_detector_span(&spec.rule, ctx, span_start, span_end)?;
             }
         }
 
@@ -422,7 +423,9 @@ fn is_valid_separator(gap: &str, prev_is_initial: bool, curr_is_initial: bool) -
     }
     !bytes.is_empty()
         && bytes.len() <= MAX_WORD_SEP_BYTES
-        && bytes.iter().all(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        && bytes
+            .iter()
+            .all(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
 }
 
 fn scan_ws_run(bytes: &[u8], mut pos: usize) -> usize {

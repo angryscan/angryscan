@@ -209,9 +209,12 @@ pub fn collect_corpus_files(path: &Path) -> Result<Vec<PathBuf>, String> {
             let entry =
                 entry.map_err(|e| format!("failed to read entry in {}: {e}", dir.display()))?;
             let p = entry.path();
-            if p.is_dir() {
+            let ft = entry
+                .file_type()
+                .map_err(|e| format!("failed to inspect entry {}: {e}", p.display()))?;
+            if ft.is_dir() {
                 stack.push(p);
-            } else if p.is_file()
+            } else if (ft.is_file() || (ft.is_symlink() && p.is_file()))
                 && p.extension()
                     .and_then(|e| e.to_str())
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
@@ -338,7 +341,13 @@ fn evaluate_case(
         .collect();
     let mut matched_findings = vec![false; output.findings.len()];
 
-    for exp in &case.expected {
+    let ordered_expected = case
+        .expected
+        .iter()
+        .filter(|exp| exp.field_index.is_some())
+        .chain(case.expected.iter().filter(|exp| exp.field_index.is_none()));
+
+    for exp in ordered_expected {
         let hit_idx = output.findings.iter().enumerate().position(|(j, f)| {
             !matched_findings[j]
                 && f.detector_key == exp.detector_key

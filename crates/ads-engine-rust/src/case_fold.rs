@@ -77,7 +77,8 @@ pub fn contains_ascii_cyrillic_ci(haystack: &str, folded_needle: &str) -> bool {
     let limit = hb.len() - nb.len();
     let mut i = 0usize;
     while i <= limit {
-        if (hb[i] & 0b1100_0000) != 0b1000_0000 && eq_folded_ascii_cyrillic(&hb[i..i + nb.len()], nb)
+        if (hb[i] & 0b1100_0000) != 0b1000_0000
+            && eq_folded_ascii_cyrillic(&hb[i..i + nb.len()], nb)
         {
             return true;
         }

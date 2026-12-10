@@ -13,12 +13,7 @@ use ads_types::{DetectorId, NORMALIZER_VERSION_V1, Normalizer, Severity};
 use ads_validate::{FstSet, InMemoryDictionaryProvider};
 use semver::Version;
 
-fn make_token_detector(
-    id: u16,
-    key: &str,
-    pattern: &str,
-    recognizer: RecognizerSpec,
-) -> Detector {
+fn make_token_detector(id: u16, key: &str, pattern: &str, recognizer: RecognizerSpec) -> Detector {
     Detector {
         id: DetectorId(id),
         key: key.to_owned(),
@@ -59,9 +54,9 @@ fn make_token_detector(
 #[test]
 fn token_lane_bip39_12_and_24_words() {
     let words = [
-        "abandon", "ability", "able", "about", "above", "absent", "absorb", "abstract",
-        "absurd", "abuse", "access", "accident", "account", "accuse", "achieve", "acid",
-        "acoustic", "acquire", "across", "act", "action", "actor", "actress", "actual",
+        "abandon", "ability", "able", "about", "above", "absent", "absorb", "abstract", "absurd",
+        "abuse", "access", "accident", "account", "accuse", "achieve", "acid", "acoustic",
+        "acquire", "across", "act", "action", "actor", "actress", "actual",
     ];
     let mut dicts = InMemoryDictionaryProvider::new();
     dicts.insert_fst_set("bip39_en", FstSet::from_entries(words));
@@ -104,7 +99,10 @@ fn token_lane_bip39_12_and_24_words() {
         )
         .expect("scan 12");
     assert_eq!(spans12.len(), 1);
-    assert_eq!(&text12[spans12[0].start..spans12[0].end], words[..12].join(" "));
+    assert_eq!(
+        &text12[spans12[0].start..spans12[0].end],
+        words[..12].join(" ")
+    );
 
     let text24 = words.join("  \n");
     let spans24 = program
@@ -285,9 +283,13 @@ fn token_lane_fio_us() {
             word_counts: vec![2, 3],
             min_word_len: 2,
             max_word_len: 24,
-            token_rules: vec![TokenRule::Dict {
-                dict_ref: String::from("us_first"),
-            }, TokenRule::AnyWord, TokenRule::AnyWord],
+            token_rules: vec![
+                TokenRule::Dict {
+                    dict_ref: String::from("us_first"),
+                },
+                TokenRule::AnyWord,
+                TokenRule::AnyWord,
+            ],
             stop_dict_ref: None,
             allow_all_caps: true,
             allow_initials: true,

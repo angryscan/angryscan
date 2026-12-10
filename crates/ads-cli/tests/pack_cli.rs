@@ -940,3 +940,207 @@ fn pack_bench_reports_throughput_and_compile_time() {
         "bench stdout: {bench_stdout}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn pack_keygen_overwrites_existing_0644_file_with_0600_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let sk_path = tmp.path().join("keys/existing.key");
+    let pk_path = tmp.path().join("keys/existing.pub");
+
+    write_file(&sk_path, &"x".repeat(128));
+    fs::set_permissions(&sk_path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        fs::metadata(&sk_path).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+
+    let out = run_cli(&[
+        "pack",
+        "keygen",
+        "--signing-key-out",
+        sk_path.to_str().unwrap(),
+        "--pubkey-out",
+        pk_path.to_str().unwrap(),
+    ]);
+    assert!(
+        out.status.success(),
+        "keygen overwrite failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let mode = fs::metadata(&sk_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "overwritten signing key must have mode 0600");
+
+    let sk_hex = fs::read_to_string(&sk_path).unwrap();
+    assert_eq!(sk_hex.len(), 64);
+    assert_eq!(sk_hex, sk_hex.to_ascii_lowercase());
+    parse_seed_hex(&sk_hex).expect("overwritten signing key must be valid hex seed");
+}
+
+#[test]
+fn corpus_prioritizes_field_index_assertions_over_wildcard() {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    use ads_cli::corpus::run_corpus;
+    use ads_detect::{DetectionPlan, DetectionScratch, PlanOptions, ScratchBudget};
+    use ads_pack::PackSourceKind;
+
+    let tmp = TempDir::new().unwrap();
+    let (inn_pack, _token_pack, pk_path) = build_test_packs(&tmp);
+    let pk = parse_pubkey_hex(&fs::read_to_string(&pk_path).unwrap()).unwrap();
+    let trust = TrustStore::new(false, &[pk]).unwrap();
+    let pack = Arc::new(Pack::load_file(&inn_pack, &trust, &PackLoadLimits::default()).unwrap());
+    let plan = DetectionPlan::from_sources_with_options(
+        vec![(PackSourceKind::External, pack)],
+        &BTreeSet::new(),
+        &PlanOptions::default(),
+    )
+    .unwrap();
+    let mut scratch = DetectionScratch::new(&plan, ScratchBudget::default()).unwrap();
+
+    let corpus_file = tmp.path().join("priority.jsonl");
+    write_file(
+        &corpus_file,
+        concat!(
+            r#"{"id":"dup_fields","medium":"record","fields":[{"name":"inn","value":"500100732259"},{"name":"backup_inn","value":"500100732259"}],"expected":[{"detector_key":"ru.inn.12","value":"500100732259"},{"detector_key":"ru.inn.12","value":"500100732259","field_index":0}]}"#,
+            "\n"
+        ),
+    );
+
+    let report = run_corpus(&plan, &mut scratch, &corpus_file).unwrap();
+    assert_eq!(
+        report.summary.tp, 2,
+        "expected 2 TPs, misses={:?}",
+        report.misses
+    );
+    assert_eq!(
+        report.summary.fn_count, 0,
+        "expected FN == 0, misses={:?}",
+        report.misses
+    );
+    assert_eq!(
+        report.summary.fp, 0,
+        "expected FP == 0, misses={:?}",
+        report.misses
+    );
+    assert!(report.is_pass());
+}
+
+#[cfg(unix)]
+#[test]
+fn collect_corpus_files_skips_symlink_directory_loops() {
+    use std::os::unix::fs::symlink;
+
+    use ads_cli::corpus::collect_corpus_files;
+
+    let tmp = TempDir::new().unwrap();
+    let corpus_dir = tmp.path().join("corpus");
+    let sub_dir = corpus_dir.join("nested");
+    let valid_file = sub_dir.join("cases.jsonl");
+    write_file(&valid_file, "");
+
+    let external_file = tmp.path().join("external.jsonl");
+    write_file(&external_file, "");
+
+    // Cyclic directory symlink pointing back to ancestor and valid file symlink.
+    symlink(&corpus_dir, sub_dir.join("loop_parent")).unwrap();
+    symlink(&external_file, corpus_dir.join("linked.jsonl")).unwrap();
+
+    let collected = collect_corpus_files(&corpus_dir).unwrap();
+    assert_eq!(collected, vec![corpus_dir.join("linked.jsonl"), valid_file]);
+}
+
+#[test]
+fn pack_bench_handles_text_larger_than_64kib_striped() {
+    let tmp = TempDir::new().unwrap();
+    let (adspack, pubkey) = build_multi_pack_fixture(&tmp);
+
+    let bench_input = tmp.path().join("bench_large.txt");
+    // Repeat invalid 12-digit numbers (~2.6 MiB > 64 KiB) to exceed single-window 4 MiB candidate budget
+    // in unstriped `scan_text`, while succeeding under 64 KiB `scan_text_striped`, plus one valid INN.
+    let mut sample = "500100732250 ".repeat(200_000);
+    sample.push_str("ИНН клиента 500100732259.");
+    assert!(sample.len() > 64 * 1024);
+    write_file(&bench_input, &sample);
+
+    let bench_out = run_cli(&[
+        "pack",
+        "bench",
+        "--packs",
+        adspack.to_str().unwrap(),
+        "--pubkey",
+        pubkey.to_str().unwrap(),
+        "--input",
+        bench_input.to_str().unwrap(),
+        "--iterations",
+        "1",
+    ]);
+    assert!(
+        bench_out.status.success(),
+        "bench on >64 KiB text failed: {}",
+        String::from_utf8_lossy(&bench_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&bench_out.stdout);
+    assert!(stdout.contains("findings=1"), "stdout: {stdout}");
+    assert!(stdout.contains("MB/s"), "stdout: {stdout}");
+}
+
+#[test]
+fn l1_gate_fp_reports_confirmed_finding_instead_of_unverified_custom_plugin() {
+    use ads_cli::l1_gate::{L1Error, run_l1_gate};
+    use ads_pack::compiler::load_pack_source;
+
+    let tmp = TempDir::new().unwrap();
+    let pack_dir = tmp.path().join("mixed_custom_luhn");
+    let yaml = r#"key: "custom.mixed_luhn"
+version: "1.0.0"
+severity: "high"
+category: "pii"
+pattern: '\d{16}'
+boundary: "Digit"
+normalizer: "DigitsOnly"
+normalizer_version: 1
+validators:
+  - AnyOf:
+      validators:
+        - CustomValidator:
+            plugin_id: "corp.id.validator"
+        - "Luhn"
+scoring:
+  prior: -1.0
+  report_threshold: 0.7
+  pattern_llr: 2.0
+  field_weights: {}
+  context_weights: {}
+  left_ctx: 16
+  right_ctx: 16
+mask_default:
+  strategy: "KeepLast"
+  keep_first: 0
+  keep_last: 4
+  mask_char: "*"
+tests:
+  tp:
+    - text: "4276380012345679"
+  fp:
+    - text: "4276380012345670 4276380012345679"
+      field: "order_timestamp"
+"#;
+    create_valid_pack(&pack_dir, "ads.mixed_custom", yaml);
+
+    let source = load_pack_source(&pack_dir, None).unwrap();
+    let err = run_l1_gate(&source).expect_err("fp with confirmed Luhn hit must fail L1");
+    match err {
+        L1Error::FpTriggered { matched_value, .. } => {
+            assert_eq!(
+                matched_value, "4276380012345679",
+                "expected confirmed finding value rather than unverified plugin hit"
+            );
+        }
+        other => panic!("expected L1Error::FpTriggered, got {other:?}"),
+    }
+}

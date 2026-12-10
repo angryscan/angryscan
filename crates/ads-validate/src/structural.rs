@@ -933,7 +933,9 @@ fn parse_date_by_order(part: &[u8], format: DateOrder) -> Option<(u32, u32, u32)
         let (seg0, seg1, seg2) = parse_separated_date_parts(part)?;
         match format {
             DateOrder::Ymd => {
-                if seg0.len() != 4 || !(1..=2).contains(&seg1.len()) || !(1..=2).contains(&seg2.len())
+                if seg0.len() != 4
+                    || !(1..=2).contains(&seg1.len())
+                    || !(1..=2).contains(&seg2.len())
                 {
                     return None;
                 }
@@ -944,7 +946,9 @@ fn parse_date_by_order(part: &[u8], format: DateOrder) -> Option<(u32, u32, u32)
                 )
             }
             DateOrder::Dmy => {
-                if !(1..=2).contains(&seg0.len()) || !(1..=2).contains(&seg1.len()) || seg2.len() != 4
+                if !(1..=2).contains(&seg0.len())
+                    || !(1..=2).contains(&seg1.len())
+                    || seg2.len() != 4
                 {
                     return None;
                 }
@@ -955,7 +959,9 @@ fn parse_date_by_order(part: &[u8], format: DateOrder) -> Option<(u32, u32, u32)
                 )
             }
             DateOrder::Mdy => {
-                if !(1..=2).contains(&seg0.len()) || !(1..=2).contains(&seg1.len()) || seg2.len() != 4
+                if !(1..=2).contains(&seg0.len())
+                    || !(1..=2).contains(&seg1.len())
+                    || seg2.len() != 4
                 {
                     return None;
                 }
@@ -1250,8 +1256,7 @@ fn has_periodic_repetition(input: &[u8], total_chars: usize, max_period: u8) -> 
         }
     } else {
         for p in 1..=max_p {
-            if total_chars >= 2 * p && input.iter().skip(p).zip(input.iter()).all(|(a, b)| a == b)
-            {
+            if total_chars >= 2 * p && input.iter().skip(p).zip(input.iter()).all(|(a, b)| a == b) {
                 return true;
             }
         }
@@ -1418,12 +1423,18 @@ fn is_placeholder_secret(input: &[u8]) -> bool {
 
     // Masked dummy strings such as "****", "xxxx", "????", "••••".
     if let Ok(s) = core::str::from_utf8(input) {
-        if s.chars()
-            .all(|ch| matches!(ch, '*' | 'x' | 'X' | '?' | '\u{2022}' | '\u{25cf}' | '\u{00b7}'))
-        {
+        if s.chars().all(|ch| {
+            matches!(
+                ch,
+                '*' | 'x' | 'X' | '?' | '\u{2022}' | '\u{25cf}' | '\u{00b7}'
+            )
+        }) {
             return true;
         }
-    } else if input.iter().all(|&b| matches!(b, b'*' | b'x' | b'X' | b'?')) {
+    } else if input
+        .iter()
+        .all(|&b| matches!(b, b'*' | b'x' | b'X' | b'?'))
+    {
         return true;
     }
 
@@ -1505,10 +1516,8 @@ pub fn validate_secret_quality(
         }
     }
 
-    let classes = u8::from(has_lower)
-        + u8::from(has_upper)
-        + u8::from(has_digit)
-        + u8::from(has_symbol);
+    let classes =
+        u8::from(has_lower) + u8::from(has_upper) + u8::from(has_digit) + u8::from(has_symbol);
     if classes < min_char_classes {
         return Verdict::Fail;
     }

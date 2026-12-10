@@ -468,9 +468,7 @@ fn build_detector_from_wire(
         &raw.capabilities_required,
         raw.max_match_bytes,
     )
-    .map_err(|e| {
-        PackError::CorruptCbor(format!("detector '{}' invalid pattern: {e}", raw.key))
-    })?;
+    .map_err(|e| PackError::CorruptCbor(format!("detector '{}' invalid pattern: {e}", raw.key)))?;
 
     Ok(Detector {
         id: DetectorId(0),

@@ -241,7 +241,10 @@ impl EngineScratch {
 
         let matched = rule
             .linear
-            .is_anchored_match_with_scratch(&ctx.text[val_start..val_end], &mut self.pattern_scratch)
+            .is_anchored_match_with_scratch(
+                &ctx.text[val_start..val_end],
+                &mut self.pattern_scratch,
+            )
             .map_err(|e| EngineError::ScratchLimitExceeded {
                 used_or_requested: base_without_ps.saturating_add(e.required_bytes),
                 limit: self.budget_max_bytes,
@@ -268,9 +271,11 @@ impl EngineScratch {
     ) -> Result<(), EngineError> {
         let base_without_ps = self.prepare_pattern_scratch(&rule.linear)?;
 
-        let base_without_candidates = self
-            .current_used_bytes()
-            .saturating_sub(self.candidates.len().saturating_mul(size_of::<CandidateSpan>()));
+        let base_without_candidates = self.current_used_bytes().saturating_sub(
+            self.candidates
+                .len()
+                .saturating_mul(size_of::<CandidateSpan>()),
+        );
         let budget = self.budget_max_bytes;
         let candidates = &mut self.candidates;
         let peak_bytes = &mut self.peak_bytes;
@@ -315,9 +320,11 @@ impl EngineScratch {
         }
         let base_without_ps = self.prepare_pattern_scratch(&rule.linear)?;
 
-        let base_without_candidates = self
-            .current_used_bytes()
-            .saturating_sub(self.candidates.len().saturating_mul(size_of::<CandidateSpan>()));
+        let base_without_candidates = self.current_used_bytes().saturating_sub(
+            self.candidates
+                .len()
+                .saturating_mul(size_of::<CandidateSpan>()),
+        );
         let budget = self.budget_max_bytes;
         let candidates = &mut self.candidates;
         let peak_bytes = &mut self.peak_bytes;
@@ -326,32 +333,28 @@ impl EngineScratch {
 
         let region_slice = &ctx.text[region_start..region_end];
         rule.linear
-            .try_for_each_overlapping_match_with_scratch(
-                region_slice,
-                ps,
-                |span: MatchSpan| {
-                    let val_start = region_start + span.start;
-                    let val_end = region_start + span.end;
-                    if !passes_span_and_boundary(rule, ctx, val_start, val_end) {
-                        return Ok(());
-                    }
-                    if !predicate(val_start, val_end) {
-                        return Ok(());
-                    }
-                    push_and_bill_candidate(
-                        candidates,
-                        peak_bytes,
-                        window_peak_bytes,
-                        base_without_candidates,
-                        budget,
-                        CandidateSpan {
-                            rule_index: rule.rule_index,
-                            start: val_start,
-                            end: val_end,
-                        },
-                    )
-                },
-            )
+            .try_for_each_overlapping_match_with_scratch(region_slice, ps, |span: MatchSpan| {
+                let val_start = region_start + span.start;
+                let val_end = region_start + span.end;
+                if !passes_span_and_boundary(rule, ctx, val_start, val_end) {
+                    return Ok(());
+                }
+                if !predicate(val_start, val_end) {
+                    return Ok(());
+                }
+                push_and_bill_candidate(
+                    candidates,
+                    peak_bytes,
+                    window_peak_bytes,
+                    base_without_candidates,
+                    budget,
+                    CandidateSpan {
+                        rule_index: rule.rule_index,
+                        start: val_start,
+                        end: val_end,
+                    },
+                )
+            })
             .map_err(|e| EngineError::ScratchLimitExceeded {
                 used_or_requested: base_without_ps.saturating_add(e.required_bytes),
                 limit: budget,

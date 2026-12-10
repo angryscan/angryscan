@@ -611,8 +611,8 @@ fn not_degenerate_plus_custom_validator_allows_fp_passing_builtin_for_linear_and
 
 #[test]
 fn validates_existing_m0_capi_fixture_sources() {
-    let fixture_src = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../ads-capi-detect/tests/fixtures/src");
+    let fixture_src =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../ads-capi-detect/tests/fixtures/src");
     let validated = validate_pack_dir(&fixture_src).unwrap();
     assert_eq!(validated.detectors_count, 5);
     assert_eq!(validated.pack_id, "");
@@ -621,16 +621,21 @@ fn validates_existing_m0_capi_fixture_sources() {
 
 #[allow(clippy::too_many_lines)]
 fn write_m1_test_pack(pack_dir: &Path) {
-
     write_file(
         &pack_dir.join("pack.toml"),
         "pack_id = \"ads.m1.test\"\npack_version = \"1.0.0\"\nmin_engine_abi = 1\n",
     );
     write_file(&pack_dir.join("dictionaries/bins.txt"), "427638\n");
     write_file(&pack_dir.join("dictionaries/words.txt"), "Alpha\nИван\n");
-    write_file(&pack_dir.join("dictionaries/words_raw.txt"), "Alpha\nИван\n");
+    write_file(
+        &pack_dir.join("dictionaries/words_raw.txt"),
+        "Alpha\nИван\n",
+    );
     write_file(&pack_dir.join("dictionaries/stop.txt"), "STOP\n");
-    write_file(&pack_dir.join("dictionaries/ru_ranks.txt"), "Секретный\nГенерал\n");
+    write_file(
+        &pack_dir.join("dictionaries/ru_ranks.txt"),
+        "Секретный\nГенерал\n",
+    );
 
     let mut bip39_words = Vec::with_capacity(2048);
     for i in 0..2048usize {
@@ -1088,10 +1093,34 @@ fn compiles_all_new_m1_validators_recognizers_scoring_and_load_pack_source() {
     assert!(ranks.contains("генералом".as_bytes()));
 
     // Check FstSet normalization: stop_dict_ref lowercased, bip39_en in BOTH BinTable and FstSet, words folded
-    assert!(source.dictionaries.fst_set("stop").unwrap().contains(b"stop"));
-    assert!(source.dictionaries.fst_set("words").unwrap().contains("иван".as_bytes()));
-    assert!(source.dictionaries.fst_set("bip39_en").unwrap().contains(b"abandon"));
-    assert!(source.dictionaries.bin_table("bip39_en").unwrap().contains(b"abandon"));
+    assert!(
+        source
+            .dictionaries
+            .fst_set("stop")
+            .unwrap()
+            .contains(b"stop")
+    );
+    assert!(
+        source
+            .dictionaries
+            .fst_set("words")
+            .unwrap()
+            .contains("иван".as_bytes())
+    );
+    assert!(
+        source
+            .dictionaries
+            .fst_set("bip39_en")
+            .unwrap()
+            .contains(b"abandon")
+    );
+    assert!(
+        source
+            .dictionaries
+            .bin_table("bip39_en")
+            .unwrap()
+            .contains(b"abandon")
+    );
 
     // Check deferred L1 warnings for contextual/non-Regex fp vectors
     let deferred_keys: Vec<&str> = source
@@ -1138,14 +1167,18 @@ fn compiles_all_new_m1_validators_recognizers_scoring_and_load_pack_source() {
 
     let seed = [0x31u8; 32];
     let sk = SigningKey::from_bytes(&seed);
-    let (bytes, build_res) = ads_pack::compiler::compile_pack_to_bytes(&pack_dir, None, &sk).unwrap();
+    let (bytes, build_res) =
+        ads_pack::compiler::compile_pack_to_bytes(&pack_dir, None, &sk).unwrap();
     assert_eq!(build_res.pack_id, "ads.m1.test");
     let mut trust = TrustStore::empty();
     trust.add_pubkey(sk.verifying_key().as_bytes()).unwrap();
     let loaded = Pack::from_bytes(&bytes, &trust, &PackLoadLimits::default()).unwrap();
     assert_eq!(loaded.pack_id(), "ads.m1.test");
     assert!(matches!(
-        loaded.detector(loaded.find_detector("auth.pair.test").unwrap()).unwrap().recognizer,
+        loaded
+            .detector(loaded.find_detector("auth.pair.test").unwrap())
+            .unwrap()
+            .recognizer,
         RecognizerSpec::DelimitedPair { .. }
     ));
 }
@@ -1290,7 +1323,6 @@ tests: { tp: [{ text: "123456" }], fp: [{ text: "000000" }] }
 #[allow(clippy::too_many_lines)]
 #[test]
 fn handles_anyof_custom_validators_and_rejects_invalid_m1_metadata() {
-
     // 4. F3: CustomValidator inside AnyOf emits CustomValidatorSkipped and skips PCRE2 when no builtin exists
     {
         let dir = tempfile::tempdir().unwrap();

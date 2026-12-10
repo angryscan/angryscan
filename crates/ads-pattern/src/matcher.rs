@@ -326,24 +326,21 @@ impl CompiledNfa {
         scratch.prepare_for_nfa(self)?;
         let (curr, next) = scratch.active_slices(self.states.len());
         for (start, _) in input.char_indices() {
-            if let Err(err) = self.try_collect_matches_from_bitset(
-                input,
-                start,
-                curr,
-                next,
-                |end| f(MatchSpan { start, end }),
-            ) {
+            if let Err(err) =
+                self.try_collect_matches_from_bitset(input, start, curr, next, |end| {
+                    f(MatchSpan { start, end })
+                })
+            {
                 return Ok(Err(err));
             }
         }
         let end_pos = input.len();
-        if let Err(err) = self.try_collect_matches_from_bitset(
-            input,
-            end_pos,
-            curr,
-            next,
-            |end| f(MatchSpan { start: end_pos, end }),
-        ) {
+        if let Err(err) = self.try_collect_matches_from_bitset(input, end_pos, curr, next, |end| {
+            f(MatchSpan {
+                start: end_pos,
+                end,
+            })
+        }) {
             return Ok(Err(err));
         }
         Ok(Ok(()))

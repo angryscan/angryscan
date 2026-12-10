@@ -5,13 +5,13 @@ use std::alloc::System;
 use ads_validate::{
     Base58Alphabet, BinTable, Crc16Variant, DateOrder, DictionaryProvider, FstSet,
     InMemoryDictionaryProvider, NoopCustomValidator, SpanSelector, TokenMatchMode, ValidatorSpec,
-    Verdict, WeightedCharMap, validate_base58check, validate_base58check_with_alphabet, validate_bech32, validate_bip39,
-    validate_calendar_date, validate_calendar_date_range, validate_cashaddr, validate_chain,
-    validate_crc16, validate_damm, validate_der_asn1_key, validate_iso7064_mod97,
-    validate_jwt_header, validate_luhn, validate_luhn_with_prefix, validate_mod97,
-    validate_not_degenerate, validate_numeric_range, validate_pem_block, validate_secret_quality,
-    validate_sequence_quality, validate_shannon_entropy, validate_token_set, validate_token_stats,
-    validate_verhoeff, validate_weighted_mod,
+    Verdict, WeightedCharMap, validate_base58check, validate_base58check_with_alphabet,
+    validate_bech32, validate_bip39, validate_calendar_date, validate_calendar_date_range,
+    validate_cashaddr, validate_chain, validate_crc16, validate_damm, validate_der_asn1_key,
+    validate_iso7064_mod97, validate_jwt_header, validate_luhn, validate_luhn_with_prefix,
+    validate_mod97, validate_not_degenerate, validate_numeric_range, validate_pem_block,
+    validate_secret_quality, validate_sequence_quality, validate_shannon_entropy,
+    validate_token_set, validate_token_stats, validate_verhoeff, validate_weighted_mod,
 };
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 
@@ -421,7 +421,14 @@ fn all_builtin_validators_perform_zero_heap_allocations() {
         Verdict::Pass
     );
     assert_eq!(
-        validate_chain(&fx.calendar_date_range_spec, "date", b"29.02.2024", None, None).verdict,
+        validate_chain(
+            &fx.calendar_date_range_spec,
+            "date",
+            b"29.02.2024",
+            None,
+            None
+        )
+        .verdict,
         Verdict::Pass
     );
     assert_eq!(
@@ -466,7 +473,14 @@ fn all_builtin_validators_perform_zero_heap_allocations() {
         Verdict::Pass
     );
     assert_eq!(
-        validate_chain(&fx.fst_neg_spec, "tok", b"not-in-set", Some(&fx.dicts), None).verdict,
+        validate_chain(
+            &fx.fst_neg_spec,
+            "tok",
+            b"not-in-set",
+            Some(&fx.dicts),
+            None
+        )
+        .verdict,
         Verdict::Pass
     );
     let r4 = validate_chain(

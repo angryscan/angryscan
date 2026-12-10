@@ -183,10 +183,7 @@ fn push_ascii_folded_range(cls: &mut ClassUnicode, start: char, end: char) {
     let upper_lo = s.max('A' as u32);
     let upper_hi = e.min('Z' as u32);
     if upper_lo <= upper_hi
-        && let (Some(lo), Some(hi)) = (
-            char::from_u32(upper_lo + 32),
-            char::from_u32(upper_hi + 32),
-        )
+        && let (Some(lo), Some(hi)) = (char::from_u32(upper_lo + 32), char::from_u32(upper_hi + 32))
     {
         cls.push(ClassUnicodeRange::new(lo, hi));
     }
@@ -194,10 +191,7 @@ fn push_ascii_folded_range(cls: &mut ClassUnicode, start: char, end: char) {
     let lower_lo = s.max('a' as u32);
     let lower_hi = e.min('z' as u32);
     if lower_lo <= lower_hi
-        && let (Some(lo), Some(hi)) = (
-            char::from_u32(lower_lo - 32),
-            char::from_u32(lower_hi - 32),
-        )
+        && let (Some(lo), Some(hi)) = (char::from_u32(lower_lo - 32), char::from_u32(lower_hi - 32))
     {
         cls.push(ClassUnicodeRange::new(lo, hi));
     }

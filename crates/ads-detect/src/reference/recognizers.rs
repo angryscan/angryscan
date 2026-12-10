@@ -289,14 +289,7 @@ fn collect_key_value_spans(
                             .iter()
                             .position(|&b| b == quote)
                         {
-                            push_if_valid_span(
-                                out,
-                                linear,
-                                det,
-                                win,
-                                val_start,
-                                val_start + rel_q,
-                            );
+                            push_if_valid_span(out, linear, det, win, val_start, val_start + rel_q);
                         }
                     }
                 } else if win.text.is_char_boundary(rhs_start) {
@@ -453,7 +446,10 @@ fn check_anchored_window(
     max_right_bytes: usize,
 ) -> bool {
     let win_start = align_utf8_left(text, val_start.saturating_sub(max_left_bytes));
-    let win_end = align_utf8_right(text, val_end.saturating_add(max_right_bytes).min(text.len()));
+    let win_end = align_utf8_right(
+        text,
+        val_end.saturating_add(max_right_bytes).min(text.len()),
+    );
     let win = &text[win_start..win_end];
     let mut hits = 0usize;
     for group in anchor_groups {

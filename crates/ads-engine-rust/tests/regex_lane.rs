@@ -232,7 +232,9 @@ fn hybrid_dfa_gave_up_transparently_falls_back_without_missing_matches() {
     let mut text = String::with_capacity(4096);
     let mut state: u64 = 0x1234_5678_9abc_def0;
     for _ in 0..256 {
-        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
         text.push(if (state >> 63) == 1 { '1' } else { '0' });
     }
     let expected: Vec<(usize, usize)> = blowup
@@ -384,7 +386,9 @@ fn tier1_hybrid_dfa_zero_matches_bills_fwd_cache_growth_into_peak_bytes() {
     let mut text = String::with_capacity(1024);
     let mut state: u64 = 0xCAFE_BABE_1234_5678;
     for _ in 0..1024 {
-        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
         text.push(if (state >> 63) == 1 { '1' } else { '0' });
     }
     let spans = program

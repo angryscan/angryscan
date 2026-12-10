@@ -172,17 +172,16 @@ fn eval_node(
         ValidatorSpec::BinTableLookup {
             dict_ref,
             prefix_lens,
-        } => dictionaries.and_then(|d| d.bin_table(dict_ref)).map_or(
-            Verdict::Fail,
-            |table| {
+        } => dictionaries
+            .and_then(|d| d.bin_table(dict_ref))
+            .map_or(Verdict::Fail, |table| {
                 let lens = prefix_lens.as_deref().unwrap_or(DEFAULT_BIN_PREFIX_LENS);
                 if table.contains_any_prefix(candidate, lens) {
                     Verdict::Pass
                 } else {
                     Verdict::Fail
                 }
-            },
-        ),
+            }),
         ValidatorSpec::FstSetMember { dict_ref, negate } => dictionaries
             .and_then(|d| d.fst_set(dict_ref))
             .map_or(Verdict::Fail, |set| {
@@ -205,7 +204,9 @@ fn eval_node(
             min_year,
             max_year,
             negate,
-        } => validate_calendar_date_range(candidate, selector, *format, *min_year, *max_year, *negate),
+        } => validate_calendar_date_range(
+            candidate, selector, *format, *min_year, *max_year, *negate,
+        ),
         ValidatorSpec::TokenSetCheck {
             dict_ref,
             match_mode,

@@ -41,9 +41,11 @@ const DAMM_TABLE: [[u8; 10]; 10] = [
     [2, 5, 8, 1, 4, 3, 6, 7, 9, 0],
 ];
 
-const BASE58_BITCOIN_LUT: [u8; 128] = build_base58_lut(b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz");
+const BASE58_BITCOIN_LUT: [u8; 128] =
+    build_base58_lut(b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz");
 
-const BASE58_RIPPLE_LUT: [u8; 128] = build_base58_lut(b"rpshnaf39wBUDNEGHJKLM4PQRST7VWXYZ2bcdeCg65jkm8oFqi1tuvAxyz");
+const BASE58_RIPPLE_LUT: [u8; 128] =
+    build_base58_lut(b"rpshnaf39wBUDNEGHJKLM4PQRST7VWXYZ2bcdeCg65jkm8oFqi1tuvAxyz");
 
 const fn build_base58_lut(alphabet: &[u8; 58]) -> [u8; 128] {
     let mut lut = [u8::MAX; 128];
@@ -104,7 +106,12 @@ pub fn validate_luhn_with_prefix(input: &[u8], prefix: Option<&str>) -> Verdict 
     }
 
     let mut sum = 0u32;
-    for (idx, &b) in input.iter().rev().chain(pfx.as_bytes().iter().rev()).enumerate() {
+    for (idx, &b) in input
+        .iter()
+        .rev()
+        .chain(pfx.as_bytes().iter().rev())
+        .enumerate()
+    {
         let mut digit = b - b'0';
         if idx % 2 == 1 {
             digit *= 2;
@@ -548,7 +555,10 @@ pub fn validate_bip39(input: &[u8], wordlist: &BinTable) -> Verdict {
     let mut word_count = 0usize;
     let mut bit_pos = 0usize;
 
-    for word in input.split(u8::is_ascii_whitespace).filter(|w| !w.is_empty()) {
+    for word in input
+        .split(u8::is_ascii_whitespace)
+        .filter(|w| !w.is_empty())
+    {
         if word_count >= 24 || word.len() > word_buf.len() || !word.is_ascii() {
             return Verdict::Fail;
         }

@@ -545,7 +545,8 @@ pub(crate) fn run_two_phase_record_scan<D: RecordScanDriver>(
                     }
                 }
                 let conf = sigmoid(logit);
-                let threshold = active_threshold(&inputs.detectors[det_idx].detector.scoring, profile);
+                let threshold =
+                    active_threshold(&inputs.detectors[det_idx].detector.scoring, profile);
                 if conf < threshold {
                     continue;
                 }

@@ -1,7 +1,7 @@
 //! Detector pack compiler (`pack.toml` + YAML + JSON Schema + L0 test gate + `.adspack` encoder).
 
-pub mod error;
 mod dictionaries;
+pub mod error;
 mod gate;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -261,7 +261,8 @@ pub fn compile_pack_to_bytes(
     let min_engine_abi = prepared.min_engine_abi;
     let warnings = prepared.warnings;
 
-    let wire_detectors: Vec<DetectorWire> = prepared.detectors.into_iter().map(|d| d.wire).collect();
+    let wire_detectors: Vec<DetectorWire> =
+        prepared.detectors.into_iter().map(|d| d.wire).collect();
 
     let payload = PackPayloadWire {
         pack_id: prepared.pack_id,

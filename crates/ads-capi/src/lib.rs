@@ -54,9 +54,7 @@ fn map_detect_error(err: &DetectError) -> FfiError {
         DetectError::PlanMismatch { .. } | DetectError::InvalidArgument(_) => {
             FfiError::invalid_arg(err.to_string())
         }
-        DetectError::TooManyDetectors { .. } => {
-            FfiError::new(ADS_ERR_PACK_FORMAT, err.to_string())
-        }
+        DetectError::TooManyDetectors { .. } => FfiError::new(ADS_ERR_PACK_FORMAT, err.to_string()),
         DetectError::Pack(pack_err) => map_pack_error(pack_err),
     }
 }
@@ -306,7 +304,8 @@ unsafe fn parse_plan_options(options: *const ads_plan_options_t) -> Result<PlanO
         )?
     };
     // SAFETY: Array pointer and count validated inside helper.
-    let user_signatures = unsafe { read_user_signatures(raw.user_signatures, raw.num_user_signatures)? };
+    let user_signatures =
+        unsafe { read_user_signatures(raw.user_signatures, raw.num_user_signatures)? };
 
     Ok(PlanOptions {
         include_keys,
@@ -560,8 +559,14 @@ unsafe fn scan_text_impl(
     let plan_ref = unsafe { &*plan };
     // SAFETY: `scratch` checked non-null and not aliased.
     let scratch_ref = unsafe { &mut *scratch };
-    let output = scan_text_with_profile(&plan_ref.inner, &mut scratch_ref.inner, text_str, profile, None)
-        .map_err(|e| map_detect_error(&e))?;
+    let output = scan_text_with_profile(
+        &plan_ref.inner,
+        &mut scratch_ref.inner,
+        text_str,
+        profile,
+        None,
+    )
+    .map_err(|e| map_detect_error(&e))?;
     let views = materialize_views(&output.findings);
     let boxed = Box::new(ads_findings_t { views });
     // SAFETY: `out_findings` checked non-null.
@@ -582,7 +587,16 @@ pub unsafe extern "C" fn ads_scan_text(
 ) -> ads_status_t {
     ffi_guard(|| {
         // SAFETY: Caller upholds C-ABI pointer contracts.
-        unsafe { scan_text_impl(plan, scratch, text, text_len, std::ptr::null(), out_findings) }
+        unsafe {
+            scan_text_impl(
+                plan,
+                scratch,
+                text,
+                text_len,
+                std::ptr::null(),
+                out_findings,
+            )
+        }
     })
 }
 
@@ -637,9 +651,8 @@ unsafe fn scan_record_impl(
     let mut rec_fields = Vec::with_capacity(field_slice.len());
     for (idx, field) in field_slice.iter().enumerate() {
         // SAFETY: Caller guarantees each field's `name`/`value` slices are valid.
-        let name = unsafe {
-            read_input_utf8(field.name, field.name_len, &format!("fields[{idx}].name"))?
-        };
+        let name =
+            unsafe { read_input_utf8(field.name, field.name_len, &format!("fields[{idx}].name"))? };
         // SAFETY: Caller guarantees each field's `value` slice is valid.
         let value = unsafe {
             read_input_utf8(

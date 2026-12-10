@@ -954,7 +954,9 @@ fn loads_m0_fixture_adspack_with_default_m1_metadata() {
     assert_eq!(pack.min_engine_abi(), 1);
     assert_eq!(pack.detector_count(), 5);
 
-    let card = pack.detector(pack.find_detector("card.pan").unwrap()).unwrap();
+    let card = pack
+        .detector(pack.find_detector("card.pan").unwrap())
+        .unwrap();
     assert_eq!(card.jurisdiction, "global");
     assert_eq!(card.tags, Vec::<String>::new());
     assert_eq!(card.recognizer, RecognizerSpec::Regex);
@@ -965,7 +967,9 @@ fn loads_m0_fixture_adspack_with_default_m1_metadata() {
     // card.pan: prior=-1.0, pattern_llr=2.0 -> sigmoid(1.0) = 0.731 > 0.7 -> requires_context == false
     assert!(!card.requires_context());
 
-    let inn = pack.detector(pack.find_detector("ru.inn.12").unwrap()).unwrap();
+    let inn = pack
+        .detector(pack.find_detector("ru.inn.12").unwrap())
+        .unwrap();
     // ru.inn.12: prior=-3.0, pattern_llr=-0.5 -> sigmoid(-3.5) < 0.7 -> requires_context == true
     assert!(inn.requires_context());
 }

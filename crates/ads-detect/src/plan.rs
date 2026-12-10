@@ -12,9 +12,7 @@ use ads_engine_rust::{
     CandidateSpan, EngineProgram, EngineScratch, RuleInput, ScanWindowContext, UserSignatureInput,
 };
 use ads_pack::{OverlayDiagnostic, Pack, PackSourceKind, ResolvedCatalog, ResolvedDetector};
-use ads_types::{
-    CoreOverlapWindow, DetectorId, FindingFlags, split_utf8_overlap_windows,
-};
+use ads_types::{CoreOverlapWindow, DetectorId, FindingFlags, split_utf8_overlap_windows};
 use ads_validate::{CustomValidator, ValidatorStrength, Verdict, validate_chain};
 
 use crate::contracts::{
@@ -247,8 +245,7 @@ impl DetectionScratch {
     /// Creates a new [`DetectionScratch`] bound to `plan` and validated against `budget`.
     pub fn new(plan: &DetectionPlan, budget: ScratchBudget) -> Result<Self, DetectError> {
         let validated = ScratchBudget::new(budget.max_bytes)?;
-        let engine_scratch =
-            EngineScratch::new(&plan.inner.engine_program, validated.max_bytes)?;
+        let engine_scratch = EngineScratch::new(&plan.inner.engine_program, validated.max_bytes)?;
         let peak_bytes = engine_scratch.peak_bytes();
         Ok(Self {
             plan_id: plan.plan_id(),
@@ -313,14 +310,15 @@ impl DetectionScratch {
     }
 
     fn charge_working_bytes(&mut self, extra_bytes: usize) -> Result<(), DetectError> {
-        let used_without_ctx = self.engine_scratch.current_used_bytes().saturating_add(
-            compute_shared_buffer_bytes(
-                &self.phase_bufs,
-                &self.candidates,
-                &self.accepted_spans,
-                extra_bytes,
-            ),
-        );
+        let used_without_ctx =
+            self.engine_scratch
+                .current_used_bytes()
+                .saturating_add(compute_shared_buffer_bytes(
+                    &self.phase_bufs,
+                    &self.candidates,
+                    &self.accepted_spans,
+                    extra_bytes,
+                ));
         bill_with_idle_ctx_buf(
             self.budget,
             &mut self.peak_bytes,
@@ -489,7 +487,14 @@ impl Engine for RustEngine {
         profile: ScanProfile,
         custom_validator: Option<&dyn CustomValidator>,
     ) -> Result<ScanOutput, DetectError> {
-        scan_text_striped_with_profile(program, scratch, text, stripe_size, profile, custom_validator)
+        scan_text_striped_with_profile(
+            program,
+            scratch,
+            text,
+            stripe_size,
+            profile,
+            custom_validator,
+        )
     }
 }
 
@@ -753,13 +758,7 @@ pub fn scan_text(
     text: &str,
     custom_validator: Option<&dyn CustomValidator>,
 ) -> Result<ScanOutput, DetectError> {
-    scan_text_with_profile(
-        plan,
-        scratch,
-        text,
-        ScanProfile::Balanced,
-        custom_validator,
-    )
+    scan_text_with_profile(plan, scratch, text, ScanProfile::Balanced, custom_validator)
 }
 
 /// Scans a contiguous UTF-8 `text` buffer under the given [`ScanProfile`].
@@ -885,9 +884,15 @@ impl RecordScanDriver for RustRecordDriver<'_> {
         accepted_spans: &[(usize, usize)],
         extra_bytes: usize,
     ) -> Result<(), DetectError> {
-        let used_without_ctx = self.engine_scratch.current_used_bytes().saturating_add(
-            compute_shared_buffer_bytes(phase_bufs, candidates_buf, accepted_spans, extra_bytes),
-        );
+        let used_without_ctx =
+            self.engine_scratch
+                .current_used_bytes()
+                .saturating_add(compute_shared_buffer_bytes(
+                    phase_bufs,
+                    candidates_buf,
+                    accepted_spans,
+                    extra_bytes,
+                ));
         bill_with_idle_ctx_buf(
             self.budget,
             self.peak_bytes,

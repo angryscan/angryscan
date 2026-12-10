@@ -303,10 +303,7 @@ fn user_signature_boundaries_and_cyrillic_case_folding() {
         .iter()
         .map(|s| (s.rule_index, &text[s.start..s.end]))
         .collect();
-    assert_eq!(
-        collected,
-        vec![(0, "PIN"), (1, "секрет"), (2, "ABC")]
-    );
+    assert_eq!(collected, vec![(0, "PIN"), (1, "секрет"), (2, "ABC")]);
 }
 
 #[test]
@@ -362,7 +359,14 @@ fn key_value_assign_json_env_quotes_word_boundary_and_cell_only() {
             },
         )
         .expect("scan cell");
-    assert_eq!(cell_spans, &[CandidateSpan { rule_index: 0, start: 2, end: 13 }]);
+    assert_eq!(
+        cell_spans,
+        &[CandidateSpan {
+            rule_index: 0,
+            start: 2,
+            end: 13
+        }]
+    );
 }
 
 #[test]
@@ -373,7 +377,9 @@ fn delimited_pair_matches_email_password_and_respects_boundaries() {
         r"[^\s:]{6,32}",
         BoundaryRule::new(BoundarySpec::None, BoundarySpec::WordUnicode),
         RecognizerSpec::DelimitedPair {
-            left_pattern: String::from(r"[A-Za-z0-9._%+-]{1,32}@[A-Za-z0-9.-]{1,32}\.[A-Za-z]{2,8}"),
+            left_pattern: String::from(
+                r"[A-Za-z0-9._%+-]{1,32}@[A-Za-z0-9.-]{1,32}\.[A-Za-z]{2,8}",
+            ),
             left_boundary: BoundarySpec::WordUnicode,
             delimiters: vec![String::from(":"), String::from(";")],
             max_gap_bytes: 1,

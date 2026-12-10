@@ -5,8 +5,8 @@ use ads_detect::resolver::{Candidate, resolve_conflicts, spans_overlap};
 use ads_detect::scorer::{confidence_to_bp, score_candidate, sigmoid};
 use ads_detect::{
     ADS_SCRATCH_MIN_BYTES, DEFAULT_SCRATCH_MAX_BYTES, DetectError, DetectionPlan, DetectionScratch,
-    Engine, Program, RecordField, ReferenceEngine, RustEngine, Scratch, ScratchBudget,
-    scan_record, scan_text, scan_text_striped,
+    Engine, Program, RecordField, ReferenceEngine, RustEngine, Scratch, ScratchBudget, scan_record,
+    scan_text, scan_text_striped,
 };
 use ads_mask::{MaskConfig, MaskStrategy};
 use ads_pack::{
@@ -241,7 +241,9 @@ fn scratch_budget_and_plan_mismatch_contracts() {
     let plan1 = engine
         .compile_pack(Arc::clone(&pack), &BTreeSet::new())
         .unwrap();
-    let plan2 = engine.compile_pack(Arc::clone(&pack), &BTreeSet::new()).unwrap();
+    let plan2 = engine
+        .compile_pack(Arc::clone(&pack), &BTreeSet::new())
+        .unwrap();
     assert_ne!(plan1.plan_id(), plan2.plan_id());
 
     let mut scratch = engine.new_scratch(&plan1, min_budget).unwrap();

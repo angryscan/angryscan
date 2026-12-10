@@ -1450,7 +1450,10 @@ fn streaming_mask_truncated_handles_large_multi_chunk_file_and_no_matches() {
     }
 }
 
-fn build_single_detector_signed_pack(det: &Detector, raw_pattern: &str) -> std::sync::Arc<ads_pack::Pack> {
+fn build_single_detector_signed_pack(
+    det: &Detector,
+    raw_pattern: &str,
+) -> std::sync::Arc<ads_pack::Pack> {
     use ads_pack::{ADSPACK_MAGIC, Pack, PackLoadLimits, TrustStore, compute_pack_key_id};
     use ads_validate::InMemoryDictionaryProvider;
     use ciborium::cbor;

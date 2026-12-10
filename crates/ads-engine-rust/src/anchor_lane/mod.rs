@@ -19,9 +19,7 @@ use delimited_pair::{DelimitedPairRule, build_left_reverse_dfa, handle_delimited
 use key_value::{KeyValueRule, handle_key_value};
 use searcher::{AnchorSearcher, AnchorTrigger, LiteralSetAutomaton};
 
-use crate::case_fold::{
-    align_utf8_right, fold_ascii_cyrillic_into, fold_ascii_cyrillic_str,
-};
+use crate::case_fold::{align_utf8_right, fold_ascii_cyrillic_into, fold_ascii_cyrillic_str};
 use crate::common::{CompiledRuleMeta, EngineScratch, contains_match_start};
 use crate::{CandidateSpan, EngineError, ScanWindowContext, UserSigBoundary, UserSignatureInput};
 
@@ -131,8 +129,10 @@ impl AnchorBuildAcc {
                 for key in keys {
                     let folded = fold_ascii_cyrillic_str(key);
                     let key_len = folded.len();
-                    self.folded_anchor_entries
-                        .push((folded.into_bytes(), AnchorTrigger::KeyValue { kv_idx, key_len }));
+                    self.folded_anchor_entries.push((
+                        folded.into_bytes(),
+                        AnchorTrigger::KeyValue { kv_idx, key_len },
+                    ));
                 }
             }
             RecognizerSpec::DelimitedPair {
@@ -291,8 +291,10 @@ impl AnchorBuildAcc {
             });
             if sig.case_insensitive {
                 let folded = fold_ascii_cyrillic_str(sig.literal);
-                self.folded_anchor_entries
-                    .push((folded.into_bytes(), AnchorTrigger::UserSignature { sig_idx }));
+                self.folded_anchor_entries.push((
+                    folded.into_bytes(),
+                    AnchorTrigger::UserSignature { sig_idx },
+                ));
             } else {
                 self.exact_anchor_entries.push((
                     sig.literal.as_bytes().to_vec(),
@@ -313,10 +315,7 @@ fn push_prefix_anchor(
 ) {
     if case_insensitive {
         let folded = fold_ascii_cyrillic_str(prefix);
-        folded_entries.push((
-            folded.into_bytes(),
-            AnchorTrigger::PrefixRule { rule_slot },
-        ));
+        folded_entries.push((folded.into_bytes(), AnchorTrigger::PrefixRule { rule_slot }));
     } else {
         exact_entries.push((
             prefix.as_bytes().to_vec(),
@@ -462,8 +461,7 @@ impl AnchorLane {
         }
         let mut own_start = 0usize;
         while own_start < len {
-            let (chunk_step, max_fold_cap) =
-                compute_fold_chunk_bounds(scratch, ls.max_phrase_len)?;
+            let (chunk_step, max_fold_cap) = compute_fold_chunk_bounds(scratch, ls.max_phrase_len)?;
             let own_end = align_utf8_right(ctx.text, own_start.saturating_add(chunk_step).min(len));
             let fold_end = align_utf8_right(
                 ctx.text,
@@ -531,14 +529,9 @@ impl AnchorLane {
             AnchorTrigger::DelimitedPair { dp_idx, delim_len } => {
                 handle_delimited_pair(&self.dp_rules[dp_idx], delim_len, scratch, ctx, pos)
             }
-            AnchorTrigger::AnchoredWindow { aw_idx, lit_len } => record_anchored_window_region(
-                &self.aw_rules,
-                aw_idx,
-                lit_len,
-                scratch,
-                ctx,
-                pos,
-            ),
+            AnchorTrigger::AnchoredWindow { aw_idx, lit_len } => {
+                record_anchored_window_region(&self.aw_rules, aw_idx, lit_len, scratch, ctx, pos)
+            }
         }
     }
 
@@ -604,7 +597,9 @@ fn compute_fold_chunk_bounds(
     let used_without_fold = scratch.current_used_bytes().saturating_sub(folded_tracked);
     let remaining = scratch.budget_max_bytes.saturating_sub(used_without_fold);
     let overlap = max_anchor_len.saturating_sub(1);
-    let min_needed = overlap.saturating_add(UTF8_ALIGN_SLACK_BYTES).saturating_add(4);
+    let min_needed = overlap
+        .saturating_add(UTF8_ALIGN_SLACK_BYTES)
+        .saturating_add(4);
     if remaining < min_needed {
         return Err(EngineError::ScratchLimitExceeded {
             used_or_requested: used_without_fold.saturating_add(min_needed),

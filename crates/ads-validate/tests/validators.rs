@@ -764,10 +764,7 @@ fn luhn_mod10_and_iso7064_mod97_validate_npi_and_lei() {
         validate_luhn_with_prefix(b"4276380012345679", None),
         Verdict::Pass
     );
-    assert_eq!(
-        validate_luhn_with_prefix(b"", Some("80840")),
-        Verdict::Fail
-    );
+    assert_eq!(validate_luhn_with_prefix(b"", Some("80840")), Verdict::Fail);
 
     let npi = ValidatorSpec::LuhnMod10 {
         prefix: Some("80840".to_owned()),
@@ -802,6 +799,7 @@ fn luhn_mod10_and_iso7064_mod97_validate_npi_and_lei() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn crypto_validators_cover_xrp_bch_bip39_and_ton() {
     // XRP Ripple Base58Check
     assert_eq!(
@@ -809,11 +807,17 @@ fn crypto_validators_cover_xrp_bch_bip39_and_ton() {
         Verdict::Pass
     );
     assert_eq!(
-        validate_base58check_with_alphabet(b"rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", Base58Alphabet::Ripple),
+        validate_base58check_with_alphabet(
+            b"rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+            Base58Alphabet::Ripple
+        ),
         Verdict::Pass
     );
     assert_eq!(
-        validate_base58check_with_alphabet(b"rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTi", Base58Alphabet::Ripple),
+        validate_base58check_with_alphabet(
+            b"rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTi",
+            Base58Alphabet::Ripple
+        ),
         Verdict::Fail
     );
 
@@ -1132,7 +1136,13 @@ fn token_set_check_and_fst_negate() {
         Verdict::Fail
     );
     assert_eq!(
-        validate_node(&fst_neg, "name", b"petrov", Some(&NoopDictionaryProvider), None),
+        validate_node(
+            &fst_neg,
+            "name",
+            b"petrov",
+            Some(&NoopDictionaryProvider),
+            None
+        ),
         Verdict::Fail
     );
 
@@ -1219,7 +1229,13 @@ fn token_set_check_and_fst_negate() {
     // Cyrillic 'Ё' -> 'ё' case folding and missing dictionary (F7)
     let yo_fst = FstSet::from_entries(["ёлки", "ёж"]);
     assert_eq!(
-        validate_token_set("ЁЛКИ Ёж".as_bytes(), &yo_fst, TokenMatchMode::All, &[], true),
+        validate_token_set(
+            "ЁЛКИ Ёж".as_bytes(),
+            &yo_fst,
+            TokenMatchMode::All,
+            &[],
+            true
+        ),
         Verdict::Pass
     );
     let mut yo_provider = InMemoryDictionaryProvider::new();
@@ -1231,7 +1247,13 @@ fn token_set_check_and_fst_negate() {
         case_fold: true,
     };
     assert_eq!(
-        validate_node(&tsc_none, "yo", b"test", Some(&NoopDictionaryProvider), None),
+        validate_node(
+            &tsc_none,
+            "yo",
+            b"test",
+            Some(&NoopDictionaryProvider),
+            None
+        ),
         Verdict::Fail
     );
 }
@@ -1326,9 +1348,7 @@ fn sequence_and_secret_quality_reject_noise_and_placeholders() {
     );
 
     // >384 unique non-ASCII code points in SequenceQuality (F6)
-    let many_non_ascii: String = (0x0400u32..0x0600u32)
-        .filter_map(char::from_u32)
-        .collect();
+    let many_non_ascii: String = (0x0400u32..0x0600u32).filter_map(char::from_u32).collect();
     assert_eq!(
         validate_sequence_quality(
             many_non_ascii.as_bytes(),
@@ -1364,10 +1384,7 @@ fn sequence_and_secret_quality_reject_noise_and_placeholders() {
         b"false",
         b"your_api_key",
     ] {
-        assert_eq!(
-            validate_secret_quality(dummy, 1, None, true),
-            Verdict::Fail
-        );
+        assert_eq!(validate_secret_quality(dummy, 1, None, true), Verdict::Fail);
     }
 }
 
@@ -1377,10 +1394,7 @@ fn any_of_respects_depth_precedence_and_passing_branch_strength() {
 
     // Checksum branch fails, Structural branch passes -> overall Pass with StructuralOrDictionary!
     let mixed = [ValidatorSpec::AnyOf {
-        validators: vec![
-            ValidatorSpec::Luhn,
-            ValidatorSpec::NotDegenerate,
-        ],
+        validators: vec![ValidatorSpec::Luhn, ValidatorSpec::NotDegenerate],
     }];
     let res_struct = validate_chain(&mixed, "test", b"4276380012345670", None, None);
     assert_eq!(
@@ -1442,9 +1456,7 @@ fn any_of_respects_depth_precedence_and_passing_branch_strength() {
     );
 
     // Empty AnyOf -> Fail
-    let empty_any = [ValidatorSpec::AnyOf {
-        validators: vec![],
-    }];
+    let empty_any = [ValidatorSpec::AnyOf { validators: vec![] }];
     assert_eq!(
         validate_chain(&empty_any, "test", b"427638", None, None).verdict,
         Verdict::Fail

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ads_detect::{DetectionPlan, DetectionScratch, PlanOptions, ScratchBudget, scan_text};
+use ads_detect::{DetectionPlan, DetectionScratch, PlanOptions, ScratchBudget, scan_text_striped};
 use ads_pack::compiler::{
     BuildOptions, SigningSource, build_pack_to_file, load_pack_source, read_signing_key_file,
 };
@@ -17,7 +17,7 @@ use ads_pack::{
     OverlayDiagnostic, Pack, PackLoadLimits, PackSourceKind, RecognizerSpec, TrustStore,
     compute_pack_key_id, parse_pubkey_hex,
 };
-use ads_pattern::{BoundarySpec, Dialect, PatternSpec};
+use ads_pattern::{BoundarySpec, Dialect};
 use ads_types::Severity;
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use ed25519_dalek::SigningKey;
@@ -187,7 +187,7 @@ pub enum PackCommand {
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
     },
-    /// Benchmark multi-pack `DetectionPlan` compilation and `scan_text` throughput on an input file.
+    /// Benchmark multi-pack `DetectionPlan` compilation and `scan_text_striped` throughput on an input file.
     Bench {
         /// One or more signed `.adspack` files.
         #[arg(long, num_args = 1.., required = true)]
@@ -267,14 +267,17 @@ fn cmd_keygen(signing_key_out: &Path, pubkey_out: &Path) -> Result<(), Box<dyn E
     let mut seed = [0u8; 32];
     rand::rng().fill_bytes(&mut seed);
     let signing_key = SigningKey::from_bytes(&seed);
-    let sk_hex = hex::encode(seed);
+    let mut sk_hex = hex::encode(seed).into_bytes();
     seed.fill(0);
 
     let pubkey = signing_key.verifying_key().to_bytes();
     let pk_hex = hex::encode(pubkey);
     let key_id = hex::encode(compute_pack_key_id(&pubkey));
 
-    write_secret_hex_file(signing_key_out, &sk_hex)?;
+    let write_res = write_secret_hex_file(signing_key_out, &sk_hex);
+    sk_hex.fill(0);
+    std::hint::black_box(&sk_hex);
+    write_res?;
     write_public_file(pubkey_out, &pk_hex)?;
 
     println!(
@@ -590,59 +593,27 @@ fn cmd_export(
         let right_boundary = boundary_name(&det.boundary.right);
         let requires_context = det.requires_context();
 
-        let entry = match &det.pattern {
-            PatternSpec::Linear(linear) => match linear.export(dialect, det.boundary.clone()) {
-                Ok(exported) => ExportDetectorReport {
-                    key: det.key.clone(),
-                    status: "ok",
-                    pattern: Some(exported.core_pattern),
-                    max_match_bytes: exported.max_match_bytes,
-                    left_boundary,
-                    right_boundary,
-                    requires_context,
-                    diagnostic: None,
-                },
-                Err(err) => ExportDetectorReport {
-                    key: det.key.clone(),
-                    status: "unsupported",
-                    pattern: None,
-                    max_match_bytes: linear.max_match_bytes(),
-                    left_boundary,
-                    right_boundary,
-                    requires_context,
-                    diagnostic: Some(err.to_string()),
-                },
+        let entry = match det.pattern.export(dialect, det.boundary.clone()) {
+            Ok(exported) => ExportDetectorReport {
+                key: det.key.clone(),
+                status: "ok",
+                pattern: Some(exported.core_pattern),
+                max_match_bytes: exported.max_match_bytes,
+                left_boundary,
+                right_boundary,
+                requires_context,
+                diagnostic: None,
             },
-            PatternSpec::Pcre2 {
-                raw_pattern,
-                max_match_bytes,
-            } => {
-                if dialect == Dialect::PCRE2 {
-                    ExportDetectorReport {
-                        key: det.key.clone(),
-                        status: "ok",
-                        pattern: Some(raw_pattern.clone()),
-                        max_match_bytes: *max_match_bytes,
-                        left_boundary,
-                        right_boundary,
-                        requires_context,
-                        diagnostic: None,
-                    }
-                } else {
-                    ExportDetectorReport {
-                        key: det.key.clone(),
-                        status: "unsupported",
-                        pattern: None,
-                        max_match_bytes: *max_match_bytes,
-                        left_boundary,
-                        right_boundary,
-                        requires_context,
-                        diagnostic: Some(format!(
-                            "detector requires 'pcre2' capability and cannot export to linear dialect {dialect}"
-                        )),
-                    }
-                }
-            }
+            Err(err) => ExportDetectorReport {
+                key: det.key.clone(),
+                status: "unsupported",
+                pattern: None,
+                max_match_bytes: det.pattern.max_match_bytes(),
+                left_boundary,
+                right_boundary,
+                requires_context,
+                diagnostic: Some(err.to_string()),
+            },
         };
         entries.push(entry);
     }
@@ -690,6 +661,8 @@ fn cmd_bench(
     input: &Path,
     iterations: usize,
 ) -> Result<(), Box<dyn Error>> {
+    const BENCH_STRIPE_BYTES: usize = 64 * 1024;
+
     if iterations < 1 {
         return Err(Box::new(SimpleError(String::from(
             "--iterations must be >= 1",
@@ -718,13 +691,13 @@ fn cmd_bench(
     let input_bytes = text.len();
 
     // Warmup iteration
-    let warmup = scan_text(&plan, &mut scratch, text, None)?;
+    let warmup = scan_text_striped(&plan, &mut scratch, text, BENCH_STRIPE_BYTES, None)?;
     let findings_count = warmup.findings.len();
 
     let mut durations = Vec::with_capacity(iterations);
     for _ in 0..iterations {
         let start = Instant::now();
-        let out = scan_text(&plan, &mut scratch, text, None)?;
+        let out = scan_text_striped(&plan, &mut scratch, text, BENCH_STRIPE_BYTES, None)?;
         std::hint::black_box(out.findings.len());
         durations.push(start.elapsed());
     }
@@ -876,7 +849,7 @@ fn write_public_file(path: &Path, content: &str) -> Result<(), io::Error> {
 }
 
 #[cfg(unix)]
-fn write_secret_hex_file(path: &Path, content: &str) -> Result<(), io::Error> {
+fn write_secret_hex_file(path: &Path, content: &[u8]) -> Result<(), io::Error> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
@@ -888,17 +861,23 @@ fn write_secret_hex_file(path: &Path, content: &str) -> Result<(), io::Error> {
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create(true)
-        .truncate(true)
+        .truncate(false)
         .mode(0o600)
         .open(path)?;
-    file.write_all(content.as_bytes())?;
     file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    file.set_len(0)?;
+    file.write_all(content)?;
     Ok(())
 }
 
 #[cfg(not(unix))]
-fn write_secret_hex_file(path: &Path, content: &str) -> Result<(), io::Error> {
-    write_public_file(path, content)
+fn write_secret_hex_file(path: &Path, content: &[u8]) -> Result<(), io::Error> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, content)
 }
 
 const fn severity_name(severity: Severity) -> &'static str {

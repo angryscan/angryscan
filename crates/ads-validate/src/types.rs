@@ -446,11 +446,7 @@ impl ValidatorSpec {
     pub fn any_of_depth(&self) -> usize {
         match self {
             Self::AnyOf { validators } => {
-                1 + validators
-                    .iter()
-                    .map(Self::any_of_depth)
-                    .max()
-                    .unwrap_or(0)
+                1 + validators.iter().map(Self::any_of_depth).max().unwrap_or(0)
             }
             _ => 0,
         }
@@ -458,7 +454,11 @@ impl ValidatorSpec {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(remote = "ValidatorSpec", rename = "ValidatorSpec", deny_unknown_fields)]
+#[serde(
+    remote = "ValidatorSpec",
+    rename = "ValidatorSpec",
+    deny_unknown_fields
+)]
 enum ValidatorSpecDef {
     NotDegenerate,
     Luhn,

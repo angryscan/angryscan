@@ -7,9 +7,9 @@ use crate::runtime::{
     ADS_ABI_VERSION_V1, ads_detector_meta_t, ads_exported_meta_t, ads_mask_config_t, ads_pack_t,
     ads_pubkey_t, ads_slice_t, ads_status_t, ads_verdict_result_t, export_pattern_impl,
     ffi_free_box, ffi_guard, last_error_message_impl, mask_detector_impl, mask_impl,
-    pack_builtin_impl, pack_detector_count_impl, pack_detector_key_impl,
-    pack_detector_meta_impl, pack_find_detector_impl, pack_id_impl, pack_load_bytes_impl,
-    pack_load_file_impl, refine_span_impl, verify_batch_impl, verify_impl,
+    pack_builtin_impl, pack_detector_count_impl, pack_detector_key_impl, pack_detector_meta_impl,
+    pack_find_detector_impl, pack_id_impl, pack_load_bytes_impl, pack_load_file_impl,
+    refine_span_impl, verify_batch_impl, verify_impl,
 };
 
 /// Returns the C-ABI version (`1`).

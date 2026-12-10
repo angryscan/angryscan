@@ -130,8 +130,14 @@ fn shorthands_and_dot_match_strict_ascii_semantics() {
 #[test]
 fn unicode_properties_match_ads_pattern_across_all_scalars() {
     let specs = [
-        (r"\p{Cyrillic}", LinearPattern::parse(r"\p{Cyrillic}").unwrap()),
-        (r"\P{Cyrillic}", LinearPattern::parse(r"\P{Cyrillic}").unwrap()),
+        (
+            r"\p{Cyrillic}",
+            LinearPattern::parse(r"\p{Cyrillic}").unwrap(),
+        ),
+        (
+            r"\P{Cyrillic}",
+            LinearPattern::parse(r"\P{Cyrillic}").unwrap(),
+        ),
         (r"\p{L}", LinearPattern::parse(r"\p{L}").unwrap()),
         (r"\P{L}", LinearPattern::parse(r"\P{L}").unwrap()),
         (r"\p{N}", LinearPattern::parse(r"\p{N}").unwrap()),
@@ -177,13 +183,7 @@ fn negated_char_class_with_shorthands_and_unicode_matches_linear_pattern() {
         r"[\p{Cyrillic}\d]{2,5}",
         r"[^\n\r\p{N}]{1,3}",
     ];
-    let inputs = [
-        "12345",
-        "ab_12",
-        "XYZ\u{212A}xy",
-        "Привет123мир",
-        "a\nb123",
-    ];
+    let inputs = ["12345", "ab_12", "XYZ\u{212A}xy", "Привет123мир", "a\nb123"];
     for raw in patterns {
         let pat = LinearPattern::parse(raw).expect("valid pattern");
         for inp in inputs {

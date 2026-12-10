@@ -542,7 +542,9 @@ fn build_fwd_engine(
                     .minimum_bytes_per_state(Some(10)),
             )
             .build_from_nfa(fwd_nfa)
-            .map_err(|e| EngineError::CompileError(format!("RegexLane fwd hybrid DFA error: {e}")))?;
+            .map_err(|e| {
+                EngineError::CompileError(format!("RegexLane fwd hybrid DFA error: {e}"))
+            })?;
         Ok(FwdEngine::Hybrid(hybrid))
     }
 }
@@ -585,7 +587,9 @@ fn build_rev_engine(
                     .minimum_bytes_per_state(Some(10)),
             )
             .build_from_nfa(rev_nfa)
-            .map_err(|e| EngineError::CompileError(format!("RegexLane rev hybrid DFA error: {e}")))?;
+            .map_err(|e| {
+                EngineError::CompileError(format!("RegexLane rev hybrid DFA error: {e}"))
+            })?;
         Ok(RevEngine::Hybrid(hybrid))
     }
 }
@@ -698,11 +702,19 @@ mod tests {
             is_eof: true,
             is_cell: false,
         };
-        let gave_up = lane.scan_with_gave_up_flag(&mut scratch, &ctx).expect("scan");
-        assert!(gave_up, "expected hybrid DFA cache thrashing to trigger GaveUp");
+        let gave_up = lane
+            .scan_with_gave_up_flag(&mut scratch, &ctx)
+            .expect("scan");
+        assert!(
+            gave_up,
+            "expected hybrid DFA cache thrashing to trigger GaveUp"
+        );
 
-        let mut actual: Vec<(usize, usize)> =
-            scratch.candidates.iter().map(|c| (c.start, c.end)).collect();
+        let mut actual: Vec<(usize, usize)> = scratch
+            .candidates
+            .iter()
+            .map(|c| (c.start, c.end))
+            .collect();
         actual.sort_unstable();
         actual.dedup();
 
@@ -715,6 +727,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn hybrid_cache_over_resets_before_resolution_and_does_not_poison_next_scan() {
         let pat = LinearPattern::parse(r"[01]{1,12}1[01]{1,12}").expect("valid");
         let hir = expr_to_hir(pat.expr());
@@ -797,11 +810,16 @@ mod tests {
             is_eof: true,
             is_cell: false,
         };
-        let fell_back = lane.scan_with_gave_up_flag(&mut scratch, &ctx).expect("scan 1");
+        let fell_back = lane
+            .scan_with_gave_up_flag(&mut scratch, &ctx)
+            .expect("scan 1");
         assert!(fell_back, "expected cache_over fallback");
 
-        let mut actual: Vec<(usize, usize)> =
-            scratch.candidates.iter().map(|c| (c.start, c.end)).collect();
+        let mut actual: Vec<(usize, usize)> = scratch
+            .candidates
+            .iter()
+            .map(|c| (c.start, c.end))
+            .collect();
         actual.sort_unstable();
         actual.dedup();
         let expected: Vec<(usize, usize)> = pat
@@ -881,7 +899,9 @@ mod tests {
             is_eof: true,
             is_cell: false,
         };
-        let fell_back = lane.scan_with_gave_up_flag(&mut scratch, &ctx).expect("scan");
+        let fell_back = lane
+            .scan_with_gave_up_flag(&mut scratch, &ctx)
+            .expect("scan");
         assert!(!fell_back);
         let grown_fwd = cache_total_bytes(scratch.fwd_cache.as_ref().unwrap());
         assert!(grown_fwd > init_fwd, "expected fwd_cache to grow");
@@ -905,7 +925,10 @@ mod tests {
         let fell_back_budget = lane
             .scan_with_gave_up_flag(&mut scratch, &ctx)
             .expect("joint budget fallback");
-        assert!(fell_back_budget, "expected budget overrun to trigger fallback");
+        assert!(
+            fell_back_budget,
+            "expected budget overrun to trigger fallback"
+        );
         assert!(scratch.peak_bytes() <= budget);
     }
 }

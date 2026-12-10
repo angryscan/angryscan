@@ -109,7 +109,8 @@ fn write_m1_test_packs(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
 
     let dicts = ciborium::Value::serialized(&InMemoryDictionaryProvider::default()).unwrap();
     let locales = ciborium::Value::serialized(&BTreeMap::<String, String>::new()).unwrap();
-    let boundary = ciborium::Value::serialized(&BoundaryRule::symmetric(BoundarySpec::Digit)).unwrap();
+    let boundary =
+        ciborium::Value::serialized(&BoundaryRule::symmetric(BoundarySpec::Digit)).unwrap();
     let mask = ciborium::Value::serialized(&MaskConfig::redact('*')).unwrap();
     let kv_rec = ciborium::Value::serialized(&RecognizerSpec::KeyValueAssign {
         keys: vec![String::from("api_key")],

@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
+use ads_detect::scorer::sigmoid;
 use ads_detect::{
     DetectError, DetectionPlan, DetectionScratch, RecordField, ScanProfile, ScratchBudget,
     scan_record_with_profile, scan_text_with_profile,
@@ -221,11 +222,19 @@ pub fn run_l1_gate(source: &PackSource) -> Result<L1Report, L1Error> {
                         ),
                     });
                 } else {
+                    let offending = if has_custom {
+                        matched
+                            .iter()
+                            .find(|m| !m.flags.contains(FindingFlags::UNVERIFIED_PLUGIN_ERROR))
+                            .unwrap_or(&matched[0])
+                    } else {
+                        &matched[0]
+                    };
                     return Err(L1Error::FpTriggered {
                         detector_key: det.key.clone(),
                         index: idx,
                         mode,
-                        matched_value: matched[0].value.clone(),
+                        matched_value: offending.value.clone(),
                     });
                 }
             }
@@ -405,17 +414,4 @@ fn fold_lowercase(src: &str) -> String {
         }
     }
     String::from_utf8(dst).expect("Unicode lowercase folding preserves valid UTF-8")
-}
-
-fn sigmoid(x: f64) -> f64 {
-    if x.is_nan() {
-        return 0.0;
-    }
-    if x > 500.0 {
-        1.0
-    } else if x < -500.0 {
-        0.0
-    } else {
-        1.0 / (1.0 + (-x).exp())
-    }
 }

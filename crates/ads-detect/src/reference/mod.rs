@@ -570,13 +570,7 @@ impl Engine for ReferenceEngine {
         custom_validator: Option<&dyn CustomValidator>,
     ) -> Result<ScanOutput, DetectError> {
         if text.is_empty() {
-            return self.scan_text_with_profile(
-                program,
-                scratch,
-                text,
-                profile,
-                custom_validator,
-            );
+            return self.scan_text_with_profile(program, scratch, text, profile, custom_validator);
         }
 
         scratch.ensure_plan(program)?;
@@ -651,15 +645,7 @@ where
             match_recognizer_spans(det, linear, resolved.dictionaries(), win)
         {
             if let Some(pc) = score_and_validate_ref(
-                inputs,
-                rule_idx,
-                resolved,
-                det,
-                win,
-                span_start,
-                span_end,
-                profile,
-                tracker,
+                inputs, rule_idx, resolved, det, win, span_start, span_end, profile, tracker,
             ) {
                 on_candidate(pc)?;
             }

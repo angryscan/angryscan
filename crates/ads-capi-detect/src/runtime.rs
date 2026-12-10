@@ -746,7 +746,14 @@ pub unsafe fn pack_id_impl(
     // SAFETY: `pack` checked non-null.
     let pack_ref = unsafe { &*pack };
     // SAFETY: Output buffer arguments validated above.
-    unsafe { write_bytes_out(pack_ref.inner.pack_id().as_bytes(), out_buf, out_cap, out_len) }
+    unsafe {
+        write_bytes_out(
+            pack_ref.inner.pack_id().as_bytes(),
+            out_buf,
+            out_cap,
+            out_len,
+        )
+    }
 }
 
 /// Populates `out_meta` with detector metadata and borrowed slices valid until `ads_pack_free`.
