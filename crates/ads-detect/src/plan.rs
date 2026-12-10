@@ -5,6 +5,7 @@ use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::marker::PhantomData;
 use std::mem::size_of;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -12,11 +13,12 @@ use ads_engine_rust::{
     CandidateSpan, EngineProgram, EngineScratch, RuleInput, ScanWindowContext, UserSignatureInput,
 };
 use ads_pack::{OverlayDiagnostic, Pack, PackSourceKind, ResolvedCatalog, ResolvedDetector};
-use ads_types::{CoreOverlapWindow, DetectorId, FindingFlags, split_utf8_overlap_windows};
+use ads_types::{DetectorId, FindingFlags, split_utf8_overlap_windows};
 use ads_validate::{CustomValidator, ValidatorStrength, Verdict, validate_chain};
 
 use crate::contracts::{
     Engine, PlanOptions, Program, RecordField, ScanOutput, ScanProfile, Scratch, UserSignature,
+    WindowScanOutput, WindowSlice,
 };
 use crate::error::{DetectError, ScratchBudget};
 use crate::plan_common::{
@@ -24,7 +26,9 @@ use crate::plan_common::{
     bill_bytes, build_plan_inputs, build_plan_inputs_from_catalog, compute_shared_buffer_bytes,
     materialize_findings, run_two_phase_record_scan,
 };
-use crate::resolver::{Candidate, resolve_closed_components_before, resolve_conflicts};
+use crate::resolver::{
+    Candidate, StreamCandidate, resolve_closed_components_before, resolve_conflicts,
+};
 use crate::scorer::{
     ContextScorer, active_threshold, compute_field_llr, compute_full_cell_llr, confidence_to_bp,
     sigmoid,
@@ -678,16 +682,12 @@ fn collect_window_text_candidates(
     scratch: &mut DetectionScratch,
     window_text: &str,
     window_offset: usize,
-    core_window: Option<&CoreOverlapWindow>,
+    core_range: Range<usize>,
     is_bof: bool,
     is_eof: bool,
     profile: ScanProfile,
     tracker: &FaultTracker<'_>,
 ) -> Result<(), DetectError> {
-    let core_range = match core_window {
-        Some(cw) => (cw.core_start - cw.window_start)..(cw.core_end - cw.window_start),
-        None => 0..window_text.len(),
-    };
     let win_ctx = ScanWindowContext {
         text: window_text,
         core_range,
@@ -773,7 +773,17 @@ pub fn scan_text_with_profile(
     scratch.reset();
 
     let tracker = FaultTracker::new(custom_validator);
-    collect_window_text_candidates(plan, scratch, text, 0, None, true, true, profile, &tracker)?;
+    collect_window_text_candidates(
+        plan,
+        scratch,
+        text,
+        0,
+        0..text.len(),
+        true,
+        true,
+        profile,
+        &tracker,
+    )?;
 
     let winners = resolve_conflicts(&mut scratch.candidates, &mut scratch.accepted_spans, |id| {
         plan.detector_key(id).unwrap_or_default()
@@ -989,12 +999,13 @@ pub fn scan_text_striped_with_profile(
     let window_count = windows.len();
     for (idx, window) in windows.iter().enumerate() {
         let window_text = &text[window.window_start..window.window_end];
+        let core_range = (window.core_start - window.window_start)..(window.core_end - window.window_start);
         collect_window_text_candidates(
             plan,
             scratch,
             window_text,
             window.window_start,
-            Some(window),
+            core_range,
             window.is_bof,
             window.is_eof,
             profile,
@@ -1013,6 +1024,127 @@ pub fn scan_text_striped_with_profile(
 
     Ok(ScanOutput {
         findings,
+        plugin_faults: tracker.into_faults(),
+    })
+}
+
+fn validate_window_slice(window: &WindowSlice<'_>) -> Result<Range<usize>, DetectError> {
+    let meta = window.window;
+    if meta.window_start > meta.window_end {
+        return Err(DetectError::InvalidArgument(format!(
+            "invalid window range: window_start ({}) > window_end ({})",
+            meta.window_start, meta.window_end
+        )));
+    }
+    let expected_len = meta.window_end - meta.window_start;
+    let actual_len = u64::try_from(window.bytes.len()).map_err(|_| {
+        DetectError::InvalidArgument(String::from("window slice length does not fit in u64"))
+    })?;
+    if actual_len != expected_len {
+        return Err(DetectError::InvalidArgument(format!(
+            "window slice length mismatch: bytes.len() ({actual_len}) != window_len() ({expected_len})"
+        )));
+    }
+    if meta.core_start < meta.window_start {
+        return Err(DetectError::InvalidArgument(format!(
+            "invalid core range: core_start ({}) < window_start ({})",
+            meta.core_start, meta.window_start
+        )));
+    }
+    if meta.core_end > meta.window_end {
+        return Err(DetectError::InvalidArgument(format!(
+            "invalid core range: core_end ({}) > window_end ({})",
+            meta.core_end, meta.window_end
+        )));
+    }
+    if meta.core_start > meta.core_end {
+        return Err(DetectError::InvalidArgument(format!(
+            "invalid core range: core_start ({}) > core_end ({})",
+            meta.core_start, meta.core_end
+        )));
+    }
+
+    let core_start_rel = usize::try_from(meta.core_start - meta.window_start).map_err(|_| {
+        DetectError::InvalidArgument(String::from("core_start offset does not fit in usize"))
+    })?;
+    let core_end_rel = usize::try_from(meta.core_end - meta.window_start).map_err(|_| {
+        DetectError::InvalidArgument(String::from("core_end offset does not fit in usize"))
+    })?;
+
+    if !window.bytes.is_char_boundary(core_start_rel)
+        || !window.bytes.is_char_boundary(core_end_rel)
+    {
+        return Err(DetectError::InvalidArgument(String::from(
+            "core_start/core_end must lie on UTF-8 character boundaries",
+        )));
+    }
+
+    Ok(core_start_rel..core_end_rel)
+}
+
+/// Scans a single UTF-8 [`WindowSlice`] independently using [`DetectionScratch`] without
+/// performing cross-window conflict resolution, returning owned `u64`-offset [`StreamCandidate`]s.
+pub fn scan_window_candidates(
+    plan: &DetectionPlan,
+    scratch: &mut DetectionScratch,
+    window: WindowSlice<'_>,
+    profile: ScanProfile,
+    custom_validator: Option<&dyn CustomValidator>,
+) -> Result<WindowScanOutput, DetectError> {
+    scratch.ensure_plan(plan)?;
+    let core_range = validate_window_slice(&window)?;
+    scratch.reset();
+
+    let tracker = FaultTracker::new(custom_validator);
+    collect_window_text_candidates(
+        plan,
+        scratch,
+        window.bytes,
+        0,
+        core_range,
+        window.window.is_bof,
+        window.window.is_eof,
+        profile,
+        &tracker,
+    )?;
+
+    let window_start = window.window.window_start;
+    let mut candidates = Vec::with_capacity(scratch.candidates.len());
+    for cand in scratch.candidates.drain(..) {
+        let local_start = u64::try_from(cand.start).map_err(|_| {
+            DetectError::InvalidArgument(String::from("candidate start does not fit in u64"))
+        })?;
+        let local_end = u64::try_from(cand.end).map_err(|_| {
+            DetectError::InvalidArgument(String::from("candidate end does not fit in u64"))
+        })?;
+        let abs_start = window_start.checked_add(local_start).ok_or_else(|| {
+            DetectError::InvalidArgument(String::from("candidate start overflows u64"))
+        })?;
+        let abs_end = window_start.checked_add(local_end).ok_or_else(|| {
+            DetectError::InvalidArgument(String::from("candidate end overflows u64"))
+        })?;
+        let is_eof_empty = cand.start == cand.end
+            && cand.start == window.bytes.len()
+            && window.window.is_eof
+            && window.window.core_end == window.window.window_end;
+        if !window.window.contains_match_start(abs_start) && !is_eof_empty {
+            continue;
+        }
+        candidates.push(StreamCandidate {
+            detector_id: cand.detector_id,
+            severity: cand.severity,
+            field_index: cand.field_index,
+            flags: cand.flags,
+            validator_strength: cand.strength,
+            start: abs_start,
+            end: abs_end,
+            confidence: cand.confidence,
+            confidence_bp: cand.confidence_bp,
+        });
+    }
+
+    Ok(WindowScanOutput {
+        candidates,
         plugin_faults: tracker.into_faults(),
     })
 }
