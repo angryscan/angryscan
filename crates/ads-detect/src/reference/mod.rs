@@ -28,8 +28,8 @@ use crate::contracts::{
 use crate::error::{DetectError, ScratchBudget};
 use crate::plan_common::{
     FaultTracker, PhaseCandidate, RecordPhaseBuffers, RecordScanDriver, ResolvedPlanInputs,
-    build_plan_inputs, build_plan_inputs_from_catalog, materialize_findings,
-    run_two_phase_record_scan,
+    bill_bytes, build_plan_inputs, build_plan_inputs_from_catalog, compute_shared_buffer_bytes,
+    materialize_findings, run_two_phase_record_scan,
 };
 use crate::resolver::{Candidate, resolve_conflicts};
 use crate::scorer::{
@@ -299,13 +299,13 @@ impl ReferenceScratch {
     }
 
     fn charge_working_bytes(&mut self, extra_working_bytes: usize) -> Result<(), DetectError> {
-        let used = compute_ref_used_bytes(
+        let used = compute_shared_buffer_bytes(
             &self.phase_bufs,
             &self.candidates,
             &self.accepted_spans,
             extra_working_bytes,
         );
-        bill_ref_bytes(self.budget, &mut self.peak_bytes, used)
+        bill_bytes(self.budget, &mut self.peak_bytes, used)
     }
 }
 
@@ -327,40 +327,6 @@ impl Scratch for ReferenceScratch {
     }
 }
 
-fn compute_ref_used_bytes(
-    phase_bufs: &RecordPhaseBuffers,
-    candidates: &[Candidate],
-    accepted_spans: &[(usize, usize)],
-    extra_bytes: usize,
-) -> usize {
-    phase_bufs
-        .byte_usage()
-        .saturating_add(candidates.len().saturating_mul(size_of::<Candidate>()))
-        .saturating_add(
-            accepted_spans
-                .len()
-                .saturating_mul(size_of::<(usize, usize)>()),
-        )
-        .saturating_add(extra_bytes)
-}
-
-fn bill_ref_bytes(
-    budget: ScratchBudget,
-    peak_bytes: &mut usize,
-    used: usize,
-) -> Result<(), DetectError> {
-    if used > budget.max_bytes {
-        return Err(DetectError::ScratchLimitExceeded {
-            used_or_requested: used,
-            limit: budget.max_bytes,
-        });
-    }
-    if used > *peak_bytes {
-        *peak_bytes = used;
-    }
-    Ok(())
-}
-
 struct RefRecordDriver<'a> {
     program: &'a ReferencePlan,
     budget: ScratchBudget,
@@ -374,7 +340,7 @@ impl RecordScanDriver for RefRecordDriver<'_> {
         &mut self,
         field_idx: u32,
         field: RecordField<'_>,
-        phase_candidates: &mut Vec<PhaseCandidate>,
+        phase_bufs: &mut RecordPhaseBuffers,
     ) -> Result<(), DetectError> {
         let budget = self.budget;
         let peak_bytes = &mut *self.peak_bytes;
@@ -389,11 +355,9 @@ impl RecordScanDriver for RefRecordDriver<'_> {
             field_name: Some(field.name),
         };
         collect_window_candidates(self.program, &win, self.profile, self.tracker, |pc| {
-            phase_candidates.push(pc);
-            let used = phase_candidates
-                .len()
-                .saturating_mul(size_of::<PhaseCandidate>());
-            bill_ref_bytes(budget, peak_bytes, used)
+            phase_bufs.phase_candidates.push(pc);
+            let used = compute_shared_buffer_bytes(phase_bufs, &[], &[], 0);
+            bill_bytes(budget, peak_bytes, used)
         })
     }
 
@@ -404,8 +368,9 @@ impl RecordScanDriver for RefRecordDriver<'_> {
         accepted_spans: &[(usize, usize)],
         extra_bytes: usize,
     ) -> Result<(), DetectError> {
-        let used = compute_ref_used_bytes(phase_bufs, candidates_buf, accepted_spans, extra_bytes);
-        bill_ref_bytes(self.budget, self.peak_bytes, used)
+        let used =
+            compute_shared_buffer_bytes(phase_bufs, candidates_buf, accepted_spans, extra_bytes);
+        bill_bytes(self.budget, self.peak_bytes, used)
     }
 }
 
@@ -508,7 +473,7 @@ impl Engine for ReferenceEngine {
                 collected.push(pc.candidate);
             }
             let used = collected.len().saturating_mul(size_of::<Candidate>());
-            bill_ref_bytes(budget, peak_bytes, used)
+            bill_bytes(budget, peak_bytes, used)
         })?;
         scratch.candidates = collected;
         scratch.charge_working_bytes(0)?;
@@ -645,7 +610,7 @@ impl Engine for ReferenceEngine {
                     collected.push(pc.candidate);
                 }
                 let used = collected.len().saturating_mul(size_of::<Candidate>());
-                bill_ref_bytes(budget, peak_bytes, used)
+                bill_bytes(budget, peak_bytes, used)
             })?;
         }
         scratch.candidates = collected;

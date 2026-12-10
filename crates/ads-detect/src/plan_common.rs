@@ -3,6 +3,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::mem::size_of;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -13,7 +14,7 @@ use ads_types::{DetectorId, MAX_DETECTORS, PluginFaultSummary};
 use ads_validate::{CustomValidator, Verdict};
 
 use crate::contracts::{Finding, PlanOptions, RecordField, ScanProfile, UserSignature};
-use crate::error::DetectError;
+use crate::error::{DetectError, ScratchBudget};
 use crate::resolver::{Candidate, resolve_conflicts};
 use crate::scorer::{active_threshold, confidence_to_bp, sigmoid};
 
@@ -402,12 +403,46 @@ pub(crate) fn materialize_findings(
         .collect()
 }
 
+pub(crate) fn compute_shared_buffer_bytes(
+    phase_bufs: &RecordPhaseBuffers,
+    candidates: &[Candidate],
+    accepted_spans: &[(usize, usize)],
+    extra_bytes: usize,
+) -> usize {
+    phase_bufs
+        .byte_usage()
+        .saturating_add(candidates.len().saturating_mul(size_of::<Candidate>()))
+        .saturating_add(
+            accepted_spans
+                .len()
+                .saturating_mul(size_of::<(usize, usize)>()),
+        )
+        .saturating_add(extra_bytes)
+}
+
+pub(crate) fn bill_bytes(
+    budget: ScratchBudget,
+    peak_bytes: &mut usize,
+    used: usize,
+) -> Result<(), DetectError> {
+    if used > budget.max_bytes {
+        return Err(DetectError::ScratchLimitExceeded {
+            used_or_requested: used,
+            limit: budget.max_bytes,
+        });
+    }
+    if used > *peak_bytes {
+        *peak_bytes = used;
+    }
+    Ok(())
+}
+
 pub(crate) trait RecordScanDriver {
     fn collect_field(
         &mut self,
         field_idx: u32,
         field: RecordField<'_>,
-        phase_candidates: &mut Vec<PhaseCandidate>,
+        phase_bufs: &mut RecordPhaseBuffers,
     ) -> Result<(), DetectError>;
 
     fn charge_buffers(
@@ -436,7 +471,7 @@ pub(crate) fn run_two_phase_record_scan<D: RecordScanDriver>(
         for (idx, &field) in fields.iter().enumerate() {
             let field_idx = u32::try_from(idx).unwrap_or(u32::MAX);
             phase_bufs.phase_candidates.clear();
-            driver.collect_field(field_idx, field, &mut phase_bufs.phase_candidates)?;
+            driver.collect_field(field_idx, field, phase_bufs)?;
 
             candidates_buf.clear();
             for pc in phase_bufs.phase_candidates.drain(..) {
@@ -453,9 +488,11 @@ pub(crate) fn run_two_phase_record_scan<D: RecordScanDriver>(
                 phase_bufs,
                 candidates_buf,
                 accepted_spans,
-                winners.len().saturating_mul(std::mem::size_of::<Candidate>()),
+                winners.len().saturating_mul(size_of::<Candidate>()),
             )?;
             all_findings.extend(materialize_findings(inputs, winners));
+            candidates_buf.clear();
+            accepted_spans.clear();
         }
         return Ok(all_findings);
     }
@@ -464,7 +501,7 @@ pub(crate) fn run_two_phase_record_scan<D: RecordScanDriver>(
     for (idx, &field) in fields.iter().enumerate() {
         let field_idx = u32::try_from(idx).unwrap_or(u32::MAX);
         let range_start = phase_bufs.phase_candidates.len();
-        driver.collect_field(field_idx, field, &mut phase_bufs.phase_candidates)?;
+        driver.collect_field(field_idx, field, phase_bufs)?;
         let range_end = phase_bufs.phase_candidates.len();
         phase_bufs.field_ranges.push(range_start..range_end);
 
@@ -485,6 +522,8 @@ pub(crate) fn run_two_phase_record_scan<D: RecordScanDriver>(
                 .push((field_idx, winner.detector_id));
         }
         driver.charge_buffers(phase_bufs, candidates_buf, accepted_spans, 0)?;
+        candidates_buf.clear();
+        accepted_spans.clear();
     }
 
     phase_bufs.finalize_confirmed_counts();
@@ -526,9 +565,11 @@ pub(crate) fn run_two_phase_record_scan<D: RecordScanDriver>(
             phase_bufs,
             candidates_buf,
             accepted_spans,
-            winners.len().saturating_mul(std::mem::size_of::<Candidate>()),
+            winners.len().saturating_mul(size_of::<Candidate>()),
         )?;
         all_findings.extend(materialize_findings(inputs, winners));
+        candidates_buf.clear();
+        accepted_spans.clear();
     }
 
     Ok(all_findings)

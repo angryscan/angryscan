@@ -4,7 +4,7 @@ use std::sync::{Arc, OnceLock};
 use ads_detect::{
     ADS_SCRATCH_MIN_BYTES, DetectError, DetectionPlan, DetectionScratch, Engine, PlanOptions,
     RecordField, ReferenceEngine, RustEngine, ScanProfile, ScratchBudget, UserSigBoundary,
-    UserSignature, scan_record_with_profile, scan_text, scan_text_striped,
+    UserSignature, scan_record, scan_record_with_profile, scan_text, scan_text_striped,
     scan_text_striped_with_profile, scan_text_with_profile,
 };
 use ads_mask::{MaskConfig, MaskStrategy};
@@ -1116,4 +1116,371 @@ proptest! {
         prop_assert_eq!(&rust_striped, &rust_full);
         prop_assert_eq!(&ref_striped, &ref_full);
     }
+}
+
+#[test]
+fn f1_score_candidate_context_unicode_expansion_does_not_poison_reused_4096b_scratch() {
+    let sk = signing_key(31);
+    let mut scoring = make_scoring(-2.0, 0.5, 0.0, 3000, 0);
+    scoring.context_weights.insert("ctx_kw".to_owned(), 4.0);
+
+    let det = DetSpec {
+        key: "ctx.unicode.expand",
+        category: "pii",
+        jurisdiction: "global",
+        pattern: r"ID-[0-9]{4}",
+        boundary: BoundaryRule::symmetric(BoundarySpec::WordAscii),
+        normalizer: Normalizer::Raw,
+        validators: vec![],
+        recognizer: RecognizerSpec::Regex,
+        scoring,
+    };
+    let pack = build_pack(&sk, "ads.f1.ctx", &[det], &InMemoryDictionaryProvider::new());
+    let plan = DetectionPlan::from_pack(pack, &BTreeSet::new()).unwrap();
+    let min_budget = ScratchBudget::new(ADS_SCRATCH_MIN_BYTES).unwrap();
+    let mut scratch = DetectionScratch::new(&plan, min_budget).unwrap();
+
+    // U+0130 ('İ') is 2 UTF-8 bytes, lowercases to 'i' + U+0307 (3 UTF-8 bytes).
+    // 1300 * 2 + 8 = 2608 B passes the first bill_bytes check inside score_candidate_context,
+    // then fold_lowercase_into expands to 3908 B and doubles Vec capacity past 4096 B,
+    // triggering ScratchLimitExceeded on the second bill_bytes.
+    let unicode_ctx = format!("{} ID-1234", "\u{0130}".repeat(1300));
+    let err = scan_text(&plan, &mut scratch, &unicode_ctx, None).unwrap_err();
+    assert!(matches!(
+        err,
+        DetectError::ScratchLimitExceeded { limit: 4096, .. }
+    ));
+    assert!(scratch.peak_bytes() <= ADS_SCRATCH_MIN_BYTES);
+
+    // Reusing the same 4096 B scratch on empty string and valid text/record MUST succeed.
+    let empty_out = scan_text(&plan, &mut scratch, "", None).unwrap();
+    assert_eq!(empty_out.findings.len(), 0);
+
+    let valid_out = scan_text(&plan, &mut scratch, "ctx_kw ID-1234", None).unwrap();
+    assert_eq!(valid_out.findings.len(), 1);
+
+    let rec_err = scan_record(
+        &plan,
+        &mut scratch,
+        &[RecordField {
+            name: "f",
+            value: &unicode_ctx,
+        }],
+        None,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        rec_err,
+        DetectError::ScratchLimitExceeded { limit: 4096, .. }
+    ));
+
+    let rec_empty = scan_record(
+        &plan,
+        &mut scratch,
+        &[RecordField {
+            name: "f",
+            value: "",
+        }],
+        None,
+    )
+    .unwrap();
+    assert_eq!(rec_empty.findings.len(), 0);
+
+    let rec_valid = scan_record(
+        &plan,
+        &mut scratch,
+        &[RecordField {
+            name: "f",
+            value: "ctx_kw ID-1234",
+        }],
+        None,
+    )
+    .unwrap();
+    assert_eq!(rec_valid.findings.len(), 1);
+    assert!(scratch.peak_bytes() <= ADS_SCRATCH_MIN_BYTES);
+
+    // Boundary capacity check: grow ctx_lower_buf to ~1608 B, then evaluate a ~2415 B context
+    // without parasitic doubling (1608 * 2 = 3216 + engine_live = 4328 > 4096 B,
+    // whereas exact Vec::with_capacity(2415) fits within 4096 B).
+    let mut fresh_scratch = DetectionScratch::new(&plan, min_budget).unwrap();
+    let mid_ctx = format!("{} ID-1234", "a".repeat(1600));
+    let _ = scan_text(&plan, &mut fresh_scratch, &mid_ctx, None).unwrap();
+    let boundary_ctx = format!("ctx_kw {} ID-1234", "a".repeat(2400));
+    let boundary_out = scan_text(&plan, &mut fresh_scratch, &boundary_ctx, None).unwrap();
+    assert_eq!(boundary_out.findings.len(), 1);
+    assert!(fresh_scratch.peak_bytes() <= ADS_SCRATCH_MIN_BYTES);
+}
+
+#[test]
+fn f1_idle_ctx_lower_buf_capacity_does_not_poison_subsequent_scans() {
+    let sk = signing_key(34);
+    let mut scoring = make_scoring(-2.0, 0.5, 0.0, 3000, 0);
+    scoring.context_weights.insert("ctx_kw".to_owned(), 4.0);
+
+    let det = DetSpec {
+        key: "ctx.idle.cap",
+        category: "pii",
+        jurisdiction: "global",
+        pattern: r"ID-[0-9]{4}",
+        boundary: BoundaryRule::symmetric(BoundarySpec::WordAscii),
+        normalizer: Normalizer::Raw,
+        validators: vec![],
+        recognizer: RecognizerSpec::Regex,
+        scoring,
+    };
+    let mut peer_scoring = make_scoring(-3.0, 0.5, 1.0, 0, 0);
+    peer_scoring
+        .peer_detector_weights
+        .insert("ctx.idle.cap".to_owned(), 4.0);
+    let peer_det = DetSpec {
+        key: "ctx.idle.peer",
+        category: "pii",
+        jurisdiction: "global",
+        pattern: r"PEER[0-9]{2}",
+        boundary: BoundaryRule::symmetric(BoundarySpec::WordAscii),
+        normalizer: Normalizer::Raw,
+        validators: vec![],
+        recognizer: RecognizerSpec::CellValueOnly,
+        scoring: peer_scoring,
+    };
+    let pack = build_pack(
+        &sk,
+        "ads.f1.idle",
+        &[det, peer_det],
+        &InMemoryDictionaryProvider::new(),
+    );
+    let plan = DetectionPlan::from_pack(pack, &BTreeSet::new()).unwrap();
+    let min_budget = ScratchBudget::new(ADS_SCRATCH_MIN_BYTES).unwrap();
+    let mut scratch = DetectionScratch::new(&plan, min_budget).unwrap();
+
+    // Scan 1 leaves idle ctx_lower_buf.capacity() == 2765 B (<= 4096 B with engine buffers).
+    let large_ctx = format!("ctx_kw {} ID-1234", "a".repeat(2750));
+    let first = scan_text(&plan, &mut scratch, &large_ctx, None).unwrap();
+    assert_eq!(first.findings.len(), 1);
+    assert!(scratch.peak_bytes() <= ADS_SCRATCH_MIN_BYTES);
+
+    // Scan 2 has short context (30 B) and 3 matches; idle 2765 B capacity must be released
+    // rather than causing ScratchLimitExceeded at charge_working_bytes(winners).
+    let multi = scan_text(&plan, &mut scratch, "ctx_kw ID-1234 ID-5678 ID-9012", None).unwrap();
+    assert_eq!(multi.findings.len(), 3);
+    assert!(scratch.peak_bytes() <= ADS_SCRATCH_MIN_BYTES);
+
+    // Re-seed idle 2765 B capacity, then run a 16-column empty record so charge_buffers
+    // (field_ranges = 256 B) also releases idle ctx_lower_buf instead of overflowing 4096 B.
+    let _ = scan_text(&plan, &mut scratch, &large_ctx, None).unwrap();
+    let empty_fields: Vec<RecordField<'_>> = (0..16)
+        .map(|_| RecordField {
+            name: "empty",
+            value: "",
+        })
+        .collect();
+    let rec_out = scan_record(&plan, &mut scratch, &empty_fields, None).unwrap();
+    assert_eq!(rec_out.findings.len(), 0);
+    assert!(scratch.peak_bytes() <= ADS_SCRATCH_MIN_BYTES);
+}
+
+fn build_f2_peer_pack(seed: u8, peer_weight: f64, det_a_pattern: &str) -> Arc<Pack> {
+    let sk = signing_key(seed);
+    let mut peer_scoring = make_scoring(-3.0, 0.5, 1.0, 0, 0);
+    peer_scoring
+        .peer_detector_weights
+        .insert("det.a".to_owned(), peer_weight);
+
+    let det_a = DetSpec {
+        key: "det.a",
+        category: "pii",
+        jurisdiction: "global",
+        pattern: det_a_pattern,
+        boundary: BoundaryRule::symmetric(BoundarySpec::WordAscii),
+        normalizer: Normalizer::Raw,
+        validators: vec![],
+        recognizer: RecognizerSpec::Regex,
+        scoring: make_scoring(0.0, 0.5, 2.0, 0, 0),
+    };
+    let det_b = DetSpec {
+        key: "det.b",
+        category: "pii",
+        jurisdiction: "global",
+        pattern: r"BB[0-9]{2}",
+        boundary: BoundaryRule::symmetric(BoundarySpec::WordAscii),
+        normalizer: Normalizer::Raw,
+        validators: vec![],
+        recognizer: RecognizerSpec::CellValueOnly,
+        scoring: peer_scoring,
+    };
+    build_pack(
+        &sk,
+        "ads.f2.record",
+        &[det_a, det_b],
+        &InMemoryDictionaryProvider::new(),
+    )
+}
+
+#[test]
+fn f2_two_phase_record_scan_accounts_phase_bufs_in_collect_field() {
+    let pack = build_f2_peer_pack(32, 4.0, r"AA[0-9]{2,1200}");
+    let rust = RustEngine::new();
+    let reference = ReferenceEngine::new();
+    let rust_plan = rust.compile_pack(Arc::clone(&pack), &BTreeSet::new()).unwrap();
+    let ref_plan = reference.compile_pack(pack, &BTreeSet::new()).unwrap();
+    let min_budget = ScratchBudget::new(ADS_SCRATCH_MIN_BYTES).unwrap();
+
+    // Part A: In Phase 1 collect_field, normalized.len() (1202 B) + engine_live (~1088 B)
+    // + field_ranges (140 * 16 = 2240 B) exceeds 4096 B, even though phase_candidates is 0 B.
+    let mut fields_overflow: Vec<RecordField<'_>> = (0..140)
+        .map(|_| RecordField {
+            name: "empty",
+            value: "",
+        })
+        .collect();
+    let long_match = format!("AA{}", "1".repeat(1200));
+    fields_overflow.push(RecordField {
+        name: "late",
+        value: &long_match,
+    });
+
+    let mut rust_scratch = rust.new_scratch(&rust_plan, min_budget).unwrap();
+    let err = rust
+        .scan_record(&rust_plan, &mut rust_scratch, &fields_overflow, None)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        DetectError::ScratchLimitExceeded { limit: 4096, .. }
+    ));
+
+    // Also verify RefRecordDriver::collect_field bills field_ranges + phase_candidates together.
+    let mut ref_overflow: Vec<RecordField<'_>> = (0..250)
+        .map(|_| RecordField {
+            name: "empty",
+            value: "",
+        })
+        .collect();
+    ref_overflow.push(RecordField {
+        name: "late",
+        value: "AA11 AA22",
+    });
+    let mut ref_scratch_ov = reference.new_scratch(&ref_plan, min_budget).unwrap();
+    let ref_err = reference
+        .scan_record(&ref_plan, &mut ref_scratch_ov, &ref_overflow, None)
+        .unwrap_err();
+    assert!(matches!(
+        ref_err,
+        DetectError::ScratchLimitExceeded { limit: 4096, .. }
+    ));
+    assert!(
+        ref_scratch_ov.peak_bytes() > 250 * std::mem::size_of::<std::ops::Range<usize>>(),
+        "RefRecordDriver::collect_field must bill field_ranges + phase_candidates before charge_buffers"
+    );
+
+    // Part B: Column 0 has 10 matches, followed by 70 empty columns.
+    // Fits within 4096 B in both Phase 1 and Phase 2 for both RustEngine and ReferenceEngine,
+    // and ReferenceEngine's peak_bytes() must account for phase_bufs (field_ranges + confirmed_pairs).
+    let col0_val = "AA11 ".repeat(10);
+    let mut fields_clear: Vec<RecordField<'_>> = Vec::with_capacity(71);
+    fields_clear.push(RecordField {
+        name: "col0",
+        value: &col0_val,
+    });
+    for _ in 0..70 {
+        fields_clear.push(RecordField {
+            name: "empty",
+            value: "",
+        });
+    }
+
+    let mut rust_scratch_clear = rust.new_scratch(&rust_plan, min_budget).unwrap();
+    let mut ref_scratch_clear = reference.new_scratch(&ref_plan, min_budget).unwrap();
+    let rust_out = rust
+        .scan_record(&rust_plan, &mut rust_scratch_clear, &fields_clear, None)
+        .unwrap();
+    let ref_out = reference
+        .scan_record(&ref_plan, &mut ref_scratch_clear, &fields_clear, None)
+        .unwrap();
+    assert_eq!(rust_out, ref_out);
+    assert_eq!(rust_out.findings.len(), 10);
+    assert!(rust_scratch_clear.peak_bytes() <= ADS_SCRATCH_MIN_BYTES);
+    assert!(ref_scratch_clear.peak_bytes() <= ADS_SCRATCH_MIN_BYTES);
+    let expected_min_ref_peak = 71 * std::mem::size_of::<std::ops::Range<usize>>() + 10 * 8;
+    assert!(
+        ref_scratch_clear.peak_bytes() >= expected_min_ref_peak,
+        "ref peak {} should include phase_bufs (>= {})",
+        ref_scratch_clear.peak_bytes(),
+        expected_min_ref_peak
+    );
+}
+
+#[test]
+fn f2_two_phase_record_scan_clears_column_buffers_between_fields() {
+    let sk = signing_key(33);
+    let mut neg_peer_scoring = make_scoring(0.0, 0.5, 2.0, 0, 0);
+    neg_peer_scoring
+        .peer_detector_weights
+        .insert("det.b".to_owned(), -5.0);
+    let neg_det_a = DetSpec {
+        key: "det.a",
+        category: "pii",
+        jurisdiction: "global",
+        pattern: r"AA[0-9]{2}",
+        boundary: BoundaryRule::symmetric(BoundarySpec::WordAscii),
+        normalizer: Normalizer::Raw,
+        validators: vec![],
+        recognizer: RecognizerSpec::Regex,
+        scoring: neg_peer_scoring,
+    };
+    let strong_det_b = DetSpec {
+        key: "det.b",
+        category: "pii",
+        jurisdiction: "global",
+        pattern: r"BB[0-9]{2}",
+        boundary: BoundaryRule::symmetric(BoundarySpec::WordAscii),
+        normalizer: Normalizer::Raw,
+        validators: vec![],
+        recognizer: RecognizerSpec::CellValueOnly,
+        scoring: make_scoring(0.0, 0.5, 2.0, 0, 0),
+    };
+    let neg_pack = build_pack(
+        &sk,
+        "ads.f2.neg",
+        &[neg_det_a, strong_det_b],
+        &InMemoryDictionaryProvider::new(),
+    );
+    let rust = RustEngine::new();
+    let reference = ReferenceEngine::new();
+    let neg_rust_plan = rust.compile_pack(Arc::clone(&neg_pack), &BTreeSet::new()).unwrap();
+    let neg_ref_plan = reference.compile_pack(neg_pack, &BTreeSet::new()).unwrap();
+    let min_budget = ScratchBudget::new(ADS_SCRATCH_MIN_BYTES).unwrap();
+
+    // Negative peer boost suppresses det.a in Phase 2, isolating Phase 1 peak.
+    // Col 0 confirms det.b; Col 1 has 17 det.a matches (accepted_spans = 272 B); Col 2..101 are empty.
+    // With per-column clearing total is ~4032 B <= 4096 B; without clearing accepted_spans
+    // would stay alive across Col 2..101 and push Phase 1 past 4096 B (~4304 B).
+    let col1_val = "AA11 ".repeat(17);
+    let mut fields_neg: Vec<RecordField<'_>> = Vec::with_capacity(102);
+    fields_neg.push(RecordField {
+        name: "col0",
+        value: "BB11",
+    });
+    fields_neg.push(RecordField {
+        name: "col1",
+        value: &col1_val,
+    });
+    for _ in 0..100 {
+        fields_neg.push(RecordField {
+            name: "empty",
+            value: "",
+        });
+    }
+    let mut neg_rust_scratch = rust.new_scratch(&neg_rust_plan, min_budget).unwrap();
+    let mut neg_ref_scratch = reference.new_scratch(&neg_ref_plan, min_budget).unwrap();
+    let neg_rust_out = rust
+        .scan_record(&neg_rust_plan, &mut neg_rust_scratch, &fields_neg, None)
+        .unwrap();
+    let neg_ref_out = reference
+        .scan_record(&neg_ref_plan, &mut neg_ref_scratch, &fields_neg, None)
+        .unwrap();
+    assert_eq!(neg_rust_out, neg_ref_out);
+    assert_eq!(neg_rust_out.findings.len(), 1);
+    assert_eq!(neg_rust_out.findings[0].detector_key, "det.b");
+    assert!(neg_rust_scratch.peak_bytes() <= ADS_SCRATCH_MIN_BYTES);
+    assert!(neg_ref_scratch.peak_bytes() <= ADS_SCRATCH_MIN_BYTES);
 }

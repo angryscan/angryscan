@@ -23,8 +23,8 @@ use crate::contracts::{
 use crate::error::{DetectError, ScratchBudget};
 use crate::plan_common::{
     FaultTracker, PhaseCandidate, RecordPhaseBuffers, RecordScanDriver, ResolvedPlanInputs,
-    build_plan_inputs, build_plan_inputs_from_catalog, materialize_findings,
-    run_two_phase_record_scan,
+    bill_bytes, build_plan_inputs, build_plan_inputs_from_catalog, compute_shared_buffer_bytes,
+    materialize_findings, run_two_phase_record_scan,
 };
 use crate::resolver::{Candidate, resolve_conflicts};
 use crate::scorer::{
@@ -287,10 +287,16 @@ impl DetectionScratch {
         self.engine_scratch.hybrid_gave_up_count()
     }
 
-    /// Clears transient candidate and phase buffers while preserving allocated capacity.
+    /// Clears transient candidate and phase buffers while preserving allocated capacity
+    /// that fits within the configured scratch budget.
     pub fn reset(&mut self) {
         self.engine_scratch.reset();
         self.ctx_lower_buf.clear();
+        release_ctx_buf_if_over_budget(
+            &mut self.ctx_lower_buf,
+            self.engine_scratch.current_used_bytes(),
+            self.budget,
+        );
         self.candidates.clear();
         self.accepted_spans.clear();
         self.phase_bufs.clear();
@@ -307,15 +313,20 @@ impl DetectionScratch {
     }
 
     fn charge_working_bytes(&mut self, extra_bytes: usize) -> Result<(), DetectError> {
-        let used = compute_used_bytes(
-            self.engine_scratch.current_used_bytes(),
-            self.ctx_lower_buf.capacity(),
-            &self.phase_bufs,
-            &self.candidates,
-            &self.accepted_spans,
-            extra_bytes,
+        let used_without_ctx = self.engine_scratch.current_used_bytes().saturating_add(
+            compute_shared_buffer_bytes(
+                &self.phase_bufs,
+                &self.candidates,
+                &self.accepted_spans,
+                extra_bytes,
+            ),
         );
-        bill_bytes(self.budget, &mut self.peak_bytes, used)
+        bill_with_idle_ctx_buf(
+            self.budget,
+            &mut self.peak_bytes,
+            &mut self.ctx_lower_buf,
+            used_without_ctx,
+        )
     }
 }
 
@@ -337,41 +348,30 @@ impl Scratch for DetectionScratch {
     }
 }
 
-fn compute_used_bytes(
-    engine_peak: usize,
-    ctx_lower_cap: usize,
-    phase_bufs: &RecordPhaseBuffers,
-    candidates: &[Candidate],
-    accepted_spans: &[(usize, usize)],
-    extra_bytes: usize,
-) -> usize {
-    engine_peak
-        .saturating_add(ctx_lower_cap)
-        .saturating_add(phase_bufs.byte_usage())
-        .saturating_add(candidates.len().saturating_mul(size_of::<Candidate>()))
-        .saturating_add(
-            accepted_spans
-                .len()
-                .saturating_mul(size_of::<(usize, usize)>()),
-        )
-        .saturating_add(extra_bytes)
+fn release_ctx_buf_if_over_budget(
+    ctx_lower_buf: &mut Vec<u8>,
+    used_without_ctx: usize,
+    budget: ScratchBudget,
+) {
+    if ctx_lower_buf.capacity() > 0
+        && used_without_ctx.saturating_add(ctx_lower_buf.capacity()) > budget.max_bytes
+    {
+        *ctx_lower_buf = Vec::new();
+    }
 }
 
-fn bill_bytes(
+fn bill_with_idle_ctx_buf(
     budget: ScratchBudget,
     peak_bytes: &mut usize,
-    used: usize,
+    ctx_lower_buf: &mut Vec<u8>,
+    used_without_ctx: usize,
 ) -> Result<(), DetectError> {
-    if used > budget.max_bytes {
-        return Err(DetectError::ScratchLimitExceeded {
-            used_or_requested: used,
-            limit: budget.max_bytes,
-        });
-    }
-    if used > *peak_bytes {
-        *peak_bytes = used;
-    }
-    Ok(())
+    release_ctx_buf_if_over_budget(ctx_lower_buf, used_without_ctx, budget);
+    bill_bytes(
+        budget,
+        peak_bytes,
+        used_without_ctx.saturating_add(ctx_lower_buf.capacity()),
+    )
 }
 
 /// Production synchronous L1 detection engine powered by `ads-engine-rust`.
@@ -519,6 +519,13 @@ fn score_candidate_context(
         return Ok(0.0);
     }
     let ctx_slice = ContextScorer::context_slice(scoring, eval.window_text, raw.start, raw.end);
+    if ctx_lower_buf.capacity() > ctx_slice.len() {
+        release_ctx_buf_if_over_budget(
+            ctx_lower_buf,
+            engine_peak.saturating_add(base_other_bytes),
+            budget,
+        );
+    }
     let needed_cap = ctx_lower_buf.capacity().max(ctx_slice.len());
     bill_bytes(
         budget,
@@ -527,15 +534,22 @@ fn score_candidate_context(
             .saturating_add(needed_cap)
             .saturating_add(base_other_bytes),
     )?;
-    ctx_lower_buf.clear();
+    if ctx_lower_buf.capacity() < ctx_slice.len() {
+        *ctx_lower_buf = Vec::with_capacity(ctx_slice.len());
+    } else {
+        ctx_lower_buf.clear();
+    }
     fold_lowercase_into(ctx_slice, ctx_lower_buf);
-    bill_bytes(
+    if let Err(err) = bill_bytes(
         budget,
         peak_bytes,
         engine_peak
             .saturating_add(ctx_lower_buf.capacity())
             .saturating_add(base_other_bytes),
-    )?;
+    ) {
+        *ctx_lower_buf = Vec::new();
+        return Err(err);
+    }
     let folded_ctx = std::str::from_utf8(ctx_lower_buf).unwrap_or_default();
     Ok(eval
         .plan
@@ -620,14 +634,10 @@ fn eval_candidate_span(
     let normalized = det
         .normalizer
         .normalize(&eval.window_text[raw.start..raw.end]);
-    bill_bytes(
-        budget,
-        peak_bytes,
-        engine_peak
-            .saturating_add(ctx_lower_buf.capacity())
-            .saturating_add(base_other_bytes)
-            .saturating_add(normalized.len()),
-    )?;
+    let used_without_ctx = engine_peak
+        .saturating_add(base_other_bytes)
+        .saturating_add(normalized.len());
+    bill_with_idle_ctx_buf(budget, peak_bytes, ctx_lower_buf, used_without_ctx)?;
 
     let validation = validate_chain(
         &det.validators,
@@ -685,17 +695,17 @@ fn collect_window_text_candidates(
         .engine_program
         .scan_window(&mut scratch.engine_scratch, &win_ctx)?;
     let engine_window_peak = scratch.engine_scratch.window_peak_bytes();
-    bill_bytes(
+    let used_without_ctx = engine_window_peak.saturating_add(compute_shared_buffer_bytes(
+        &scratch.phase_bufs,
+        &scratch.candidates,
+        &scratch.accepted_spans,
+        0,
+    ));
+    bill_with_idle_ctx_buf(
         scratch.budget,
         &mut scratch.peak_bytes,
-        compute_used_bytes(
-            engine_window_peak,
-            scratch.ctx_lower_buf.capacity(),
-            &scratch.phase_bufs,
-            &scratch.candidates,
-            &scratch.accepted_spans,
-            0,
-        ),
+        &mut scratch.ctx_lower_buf,
+        used_without_ctx,
     )?;
     let engine_live = scratch.engine_scratch.current_used_bytes();
 
@@ -713,16 +723,12 @@ fn collect_window_text_candidates(
     let raw_len = scratch.engine_scratch.candidates().len();
     for i in 0..raw_len {
         let raw = scratch.engine_scratch.candidates()[i];
-        let base_other = scratch
-            .candidates
-            .len()
-            .saturating_mul(size_of::<Candidate>())
-            .saturating_add(
-                scratch
-                    .accepted_spans
-                    .len()
-                    .saturating_mul(size_of::<(usize, usize)>()),
-            );
+        let base_other = compute_shared_buffer_bytes(
+            &scratch.phase_bufs,
+            &scratch.candidates,
+            &scratch.accepted_spans,
+            0,
+        );
         if let Some(pc) = eval_candidate_span(
             &eval,
             raw,
@@ -812,7 +818,7 @@ impl RecordScanDriver for RustRecordDriver<'_> {
         &mut self,
         field_idx: u32,
         field: RecordField<'_>,
-        phase_candidates: &mut Vec<PhaseCandidate>,
+        phase_bufs: &mut RecordPhaseBuffers,
     ) -> Result<(), DetectError> {
         let win_ctx = ScanWindowContext {
             text: field.value,
@@ -826,13 +832,12 @@ impl RecordScanDriver for RustRecordDriver<'_> {
             .engine_program
             .scan_window(self.engine_scratch, &win_ctx)?;
         let engine_window_peak = self.engine_scratch.window_peak_bytes();
-        let base_phase = phase_candidates.len().saturating_mul(size_of::<PhaseCandidate>());
-        bill_bytes(
+        let used_without_ctx = engine_window_peak.saturating_add(phase_bufs.byte_usage());
+        bill_with_idle_ctx_buf(
             self.budget,
             self.peak_bytes,
-            engine_window_peak
-                .saturating_add(self.ctx_lower_buf.capacity())
-                .saturating_add(base_phase),
+            self.ctx_lower_buf,
+            used_without_ctx,
         )?;
         let engine_live = self.engine_scratch.current_used_bytes();
 
@@ -850,8 +855,7 @@ impl RecordScanDriver for RustRecordDriver<'_> {
         let raw_len = self.engine_scratch.candidates().len();
         for i in 0..raw_len {
             let raw = self.engine_scratch.candidates()[i];
-            let current_phase_bytes =
-                phase_candidates.len().saturating_mul(size_of::<PhaseCandidate>());
+            let base_phase = phase_bufs.byte_usage();
             if let Some(pc) = eval_candidate_span(
                 &eval,
                 raw,
@@ -859,15 +863,16 @@ impl RecordScanDriver for RustRecordDriver<'_> {
                 self.ctx_lower_buf,
                 self.budget,
                 self.peak_bytes,
-                current_phase_bytes,
+                base_phase,
             )? {
-                phase_candidates.push(pc);
-                let used = engine_live
-                    .saturating_add(self.ctx_lower_buf.capacity())
-                    .saturating_add(
-                        phase_candidates.len().saturating_mul(size_of::<PhaseCandidate>()),
-                    );
-                bill_bytes(self.budget, self.peak_bytes, used)?;
+                phase_bufs.phase_candidates.push(pc);
+                let used_without_ctx = engine_live.saturating_add(phase_bufs.byte_usage());
+                bill_with_idle_ctx_buf(
+                    self.budget,
+                    self.peak_bytes,
+                    self.ctx_lower_buf,
+                    used_without_ctx,
+                )?;
             }
         }
         Ok(())
@@ -880,15 +885,15 @@ impl RecordScanDriver for RustRecordDriver<'_> {
         accepted_spans: &[(usize, usize)],
         extra_bytes: usize,
     ) -> Result<(), DetectError> {
-        let used = compute_used_bytes(
-            self.engine_scratch.current_used_bytes(),
-            self.ctx_lower_buf.capacity(),
-            phase_bufs,
-            candidates_buf,
-            accepted_spans,
-            extra_bytes,
+        let used_without_ctx = self.engine_scratch.current_used_bytes().saturating_add(
+            compute_shared_buffer_bytes(phase_bufs, candidates_buf, accepted_spans, extra_bytes),
         );
-        bill_bytes(self.budget, self.peak_bytes, used)
+        bill_with_idle_ctx_buf(
+            self.budget,
+            self.peak_bytes,
+            self.ctx_lower_buf,
+            used_without_ctx,
+        )
     }
 }
 
