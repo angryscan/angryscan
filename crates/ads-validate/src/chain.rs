@@ -9,13 +9,14 @@ use crate::checksum::{
 };
 use crate::dict::DEFAULT_BIN_PREFIX_LENS;
 use crate::structural::{
-    validate_calendar_date, validate_calendar_date_range, validate_jwt_header,
-    validate_not_degenerate, validate_numeric_range, validate_pem_block, validate_secret_quality,
-    validate_sequence_quality, validate_shannon_entropy, validate_token_set, validate_token_stats,
+    validate_calendar_date, validate_calendar_date_range, validate_fst_set_member,
+    validate_jwt_header, validate_not_degenerate, validate_numeric_range, validate_pem_block,
+    validate_secret_quality, validate_sequence_quality, validate_shannon_entropy,
+    validate_token_set, validate_token_stats,
 };
 use crate::{
-    CustomValidator, DictionaryProvider, MAX_ANY_OF_DEPTH, ValidationResult, ValidatorSpec,
-    ValidatorStrength, Verdict,
+    CustomValidator, DictionaryProvider, MAX_ANY_OF_DEPTH, SpanSelector, ValidationResult,
+    ValidatorSpec, ValidatorStrength, Verdict,
 };
 
 /// Evaluates a single [`ValidatorSpec`] node on `candidate`.
@@ -182,14 +183,15 @@ fn eval_node(
                     Verdict::Fail
                 }
             }),
-        ValidatorSpec::FstSetMember { dict_ref, negate } => dictionaries
+        ValidatorSpec::FstSetMember {
+            dict_ref,
+            selector,
+            negate,
+        } => dictionaries
             .and_then(|d| d.fst_set(dict_ref))
             .map_or(Verdict::Fail, |set| {
-                if set.contains(candidate) ^ *negate {
-                    Verdict::Pass
-                } else {
-                    Verdict::Fail
-                }
+                let sel = selector.as_ref().unwrap_or(&SpanSelector::Full);
+                validate_fst_set_member(candidate, set, sel, *negate)
             }),
         ValidatorSpec::NumericRange {
             selector,

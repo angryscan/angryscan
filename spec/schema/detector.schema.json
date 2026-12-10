@@ -677,6 +677,20 @@
               "maximum": 255
             }
           }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode", "sep"],
+          "properties": {
+            "mode": {
+              "const": "after_last"
+            },
+            "sep": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
         }
       ]
     },
@@ -904,6 +918,12 @@
                 "dict_ref": {
                   "type": "string",
                   "minLength": 1
+                },
+                "selector": {
+                  "oneOf": [
+                    { "$ref": "#/$defs/spanSelector" },
+                    { "type": "null" }
+                  ]
                 },
                 "negate": {
                   "type": "boolean"

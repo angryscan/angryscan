@@ -308,6 +308,7 @@ fn bin_table_and_fst_set_lookups() {
 
     let fst_spec = ValidatorSpec::FstSetMember {
         dict_ref: "stop.words".to_owned(),
+        selector: None,
         negate: false,
     };
     assert_eq!(
@@ -1125,6 +1126,7 @@ fn token_set_check_and_fst_negate() {
 
     let fst_neg = ValidatorSpec::FstSetMember {
         dict_ref: "names".to_owned(),
+        selector: None,
         negate: true,
     };
     assert_eq!(
@@ -1511,13 +1513,17 @@ fn validator_spec_backwards_compat_and_new_variants_serde() {
         {"Base58Check": {"alphabet": "ripple"}},
         {"WeightedMod": {"weights": [7,2,4], "modulus": 11, "check_digit_index": 3}},
         {"FstSetMember": {"dict_ref": "words"}},
+        {"FstSetMember": {"dict_ref": "words", "selector": null}},
         {"FstSetMember": {"dict_ref": "words", "negate": true}},
+        {"FstSetMember": {"dict_ref": "tlds", "selector": {"mode": "after_last", "sep": "."}}},
+        {"FstSetMember": {"dict_ref": "tlds", "selector": {"mode": "after_last", "sep": "."}, "negate": true}},
         {"LuhnMod10": {"prefix": "80840"}},
         {"Iso7064Mod97": {"rotate_prefix": 0, "expected_rem": 1}},
         {"CashAddrChecksum": {"default_prefix": "bitcoincash"}},
         {"Bip39Checksum": {"dict_ref": "bip39_en"}},
         {"Crc16Checksum": {"variant": "xmodem_base64_ton"}},
         {"NumericRange": {"selector": {"mode": "slice", "start": 0, "end": 4}, "min": 1900, "max": 2099}},
+        {"NumericRange": {"selector": {"mode": "after_last", "sep": "-"}, "min": 1, "max": 100}},
         {"CalendarDateRange": {"selector": {"mode": "split_index", "sep": "-", "index": 1}, "format": "ymd", "min_year": 1900, "max_year": 2099}},
         {"TokenSetCheck": {"dict_ref": "ru_names", "match_mode": "all", "case_fold": true}},
         {"TokenStats": {"min_tokens": 2, "max_tokens": 3, "min_unique_tokens": 2}},
@@ -1526,7 +1532,29 @@ fn validator_spec_backwards_compat_and_new_variants_serde() {
         {"AnyOf": {"validators": ["Luhn", "NotDegenerate"]}}
     ]"#;
     let specs: Vec<ValidatorSpec> = serde_json::from_str(json).expect("deserialize new & M0 specs");
-    assert_eq!(specs.len(), 19);
+    assert_eq!(specs.len(), 23);
+    assert_eq!(
+        specs[5],
+        ValidatorSpec::FstSetMember {
+            dict_ref: "words".to_owned(),
+            selector: None,
+            negate: false,
+        }
+    );
+    assert_eq!(specs[5], specs[6]);
+    let omitted_fst_json =
+        serde_json::to_string(&specs[5]).expect("serialize omitted FstSetMember");
+    assert_eq!(omitted_fst_json, r#"{"FstSetMember":{"dict_ref":"words"}}"#);
+    assert_eq!(
+        specs[8],
+        ValidatorSpec::FstSetMember {
+            dict_ref: "tlds".to_owned(),
+            selector: Some(SpanSelector::AfterLast {
+                sep: ".".to_owned(),
+            }),
+            negate: false,
+        }
+    );
     assert_eq!(
         specs[0],
         ValidatorSpec::Base58Check {
@@ -1616,4 +1644,248 @@ fn bin_table_iter_handles_corrupt_bounds_consistently_and_supports_double_ended(
     assert_eq!(iter.next(), None);
     assert_eq!(iter.len(), 0);
     assert_eq!(iter.size_hint(), (0, Some(0)));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn fst_set_member_after_last_and_blocklist_negate() {
+    let mut provider = InMemoryDictionaryProvider::new();
+    provider.insert_fst_set("tlds", FstSet::from_entries(["com", "org", "example"]));
+    provider.insert_fst_set(
+        "social_blocklist",
+        FstSet::from_entries(["@media", "@admin", "@channel"]),
+    );
+
+    let tld_spec = ValidatorSpec::FstSetMember {
+        dict_ref: "tlds".to_owned(),
+        selector: Some(SpanSelector::AfterLast {
+            sep: ".".to_owned(),
+        }),
+        negate: false,
+    };
+    assert_eq!(
+        validate_node(
+            &tld_spec,
+            "pii.email",
+            b"ivan@example.com",
+            Some(&provider),
+            None
+        ),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_node(
+            &tld_spec,
+            "pii.email",
+            b"icon@2x.png",
+            Some(&provider),
+            None
+        ),
+        Verdict::Fail
+    );
+    assert_eq!(
+        validate_node(
+            &tld_spec,
+            "pii.email",
+            b"foo@bar.notatld",
+            Some(&provider),
+            None
+        ),
+        Verdict::Fail
+    );
+    assert_eq!(
+        validate_node(&tld_spec, "pii.email", b"nodot", Some(&provider), None),
+        Verdict::Fail
+    );
+    assert_eq!(
+        validate_node(
+            &tld_spec,
+            "pii.email",
+            &[0xff, b'.', b'c', b'o', b'm'],
+            Some(&provider),
+            None
+        ),
+        Verdict::Pass
+    );
+
+    let tld_neg_spec = ValidatorSpec::FstSetMember {
+        dict_ref: "tlds".to_owned(),
+        selector: Some(SpanSelector::AfterLast {
+            sep: ".".to_owned(),
+        }),
+        negate: true,
+    };
+    assert_eq!(
+        validate_node(&tld_neg_spec, "pii.email", b"nodot", Some(&provider), None),
+        Verdict::Fail
+    );
+    assert_eq!(
+        validate_node(
+            &tld_neg_spec,
+            "pii.email",
+            b"foo@bar.com",
+            Some(&provider),
+            None
+        ),
+        Verdict::Fail
+    );
+    assert_eq!(
+        validate_node(
+            &tld_neg_spec,
+            "pii.email",
+            b"foo@bar.xyz",
+            Some(&provider),
+            None
+        ),
+        Verdict::Pass
+    );
+
+    let empty_sep_neg_spec = ValidatorSpec::FstSetMember {
+        dict_ref: "tlds".to_owned(),
+        selector: Some(SpanSelector::AfterLast { sep: String::new() }),
+        negate: true,
+    };
+    assert_eq!(
+        validate_node(
+            &empty_sep_neg_spec,
+            "pii.email",
+            b"foo@bar.xyz",
+            Some(&provider),
+            None
+        ),
+        Verdict::Fail
+    );
+
+    let blocklist_spec = ValidatorSpec::FstSetMember {
+        dict_ref: "social_blocklist".to_owned(),
+        selector: None,
+        negate: true,
+    };
+    assert_eq!(
+        validate_node(
+            &blocklist_spec,
+            "pii.social",
+            b"@media",
+            Some(&provider),
+            None
+        ),
+        Verdict::Fail
+    );
+    assert_eq!(
+        validate_node(
+            &blocklist_spec,
+            "pii.social",
+            b"@admin",
+            Some(&provider),
+            None
+        ),
+        Verdict::Fail
+    );
+    assert_eq!(
+        validate_node(
+            &blocklist_spec,
+            "pii.social",
+            b"@ivan_dev",
+            Some(&provider),
+            None
+        ),
+        Verdict::Pass
+    );
+}
+
+#[test]
+fn after_last_selector_numeric_calendar_and_bytes() {
+    let dash_sel = SpanSelector::AfterLast {
+        sep: "-".to_owned(),
+    };
+    assert_eq!(
+        validate_numeric_range(b"ID-42", &dash_sel, 40, 45, &[], false),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_numeric_range(b"ID-01-42", &dash_sel, 40, 45, &[], false),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_numeric_range(b"ID-42-99", &dash_sel, 40, 45, &[], false),
+        Verdict::Fail
+    );
+    assert_eq!(
+        validate_numeric_range(b"nodash", &dash_sel, 40, 45, &[], false),
+        Verdict::Fail
+    );
+    assert_eq!(
+        validate_numeric_range(b"nodash", &dash_sel, 40, 45, &[], true),
+        Verdict::Fail
+    );
+    assert_eq!(
+        validate_numeric_range(
+            b"ID-42",
+            &SpanSelector::AfterLast { sep: String::new() },
+            40,
+            45,
+            &[],
+            true
+        ),
+        Verdict::Fail
+    );
+    assert_eq!(
+        validate_numeric_range(
+            b"a::b::42",
+            &SpanSelector::AfterLast {
+                sep: "::".to_owned()
+            },
+            40,
+            45,
+            &[],
+            false
+        ),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_numeric_range(&[0xff, b'-', b'4', b'2'], &dash_sel, 40, 45, &[], false),
+        Verdict::Pass
+    );
+
+    assert_eq!(
+        validate_calendar_date_range(
+            b"dob-29.02.2024",
+            &dash_sel,
+            DateOrder::Dmy,
+            2000,
+            2030,
+            false
+        ),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_calendar_date_range(
+            b"x::y::15.05.2024",
+            &SpanSelector::AfterLast {
+                sep: "::".to_owned()
+            },
+            DateOrder::Dmy,
+            2000,
+            2030,
+            false
+        ),
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_calendar_date_range(b"nodash", &dash_sel, DateOrder::Dmy, 2000, 2030, true),
+        Verdict::Fail
+    );
+    assert_eq!(
+        validate_calendar_date_range(
+            b"dob::1850-05-10",
+            &SpanSelector::AfterLast {
+                sep: "::".to_owned()
+            },
+            DateOrder::Ymd,
+            1900,
+            2030,
+            true
+        ),
+        Verdict::Pass
+    );
 }

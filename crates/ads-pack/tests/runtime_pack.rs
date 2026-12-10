@@ -1386,3 +1386,85 @@ fn runtime_loader_rejects_invalid_recognizers() {
         );
     }
 }
+
+#[test]
+fn fst_set_member_cbor_backwards_compat_and_after_last_roundtrip() {
+    use ads_validate::{FstSet, SpanSelector};
+
+    let sk = signing_key_from_byte(0x5a);
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(sk.verifying_key().as_bytes()).unwrap();
+
+    let mut dicts = InMemoryDictionaryProvider::new();
+    dicts.insert_fst_set("tlds", FstSet::from_entries(["com", "org"]));
+
+    // Legacy CBOR encoding of FstSetMember without selector field
+    let mut legacy_det = pack_cbor_detector(
+        "legacy.fst",
+        "1.0.0",
+        r"[a-z]{1,16}\.[a-z]{1,16}",
+        &[],
+        None,
+        1,
+        &[],
+    );
+    let legacy_validators = cbor!([{
+        "FstSetMember" => {
+            "dict_ref" => "tlds"
+        }
+    }])
+    .unwrap();
+    let map = legacy_det.as_map_mut().unwrap();
+    let idx = map
+        .iter()
+        .position(|(k, _)| k.as_text() == Some("validators"))
+        .unwrap();
+    map[idx].1 = legacy_validators;
+
+    let new_det = pack_cbor_detector(
+        "after.last.fst",
+        "1.0.0",
+        r"[a-z]{1,16}\.[a-z]{1,16}",
+        &[],
+        None,
+        1,
+        &[ValidatorSpec::FstSetMember {
+            dict_ref: "tlds".to_owned(),
+            selector: Some(SpanSelector::AfterLast {
+                sep: ".".to_owned(),
+            }),
+            negate: false,
+        }],
+    );
+
+    let bytes = build_signed_pack_bytes(
+        &sk,
+        "1.0.0",
+        &[legacy_det, new_det],
+        &dicts,
+        &BTreeMap::new(),
+    );
+    let loaded = Pack::from_bytes(&bytes, &trust, &PackLoadLimits::default()).unwrap();
+
+    let legacy_id = loaded.find_detector("legacy.fst").unwrap();
+    assert_eq!(
+        loaded.detector(legacy_id).unwrap().validators,
+        vec![ValidatorSpec::FstSetMember {
+            dict_ref: "tlds".to_owned(),
+            selector: None,
+            negate: false,
+        }]
+    );
+
+    let new_id = loaded.find_detector("after.last.fst").unwrap();
+    assert_eq!(
+        loaded.detector(new_id).unwrap().validators,
+        vec![ValidatorSpec::FstSetMember {
+            dict_ref: "tlds".to_owned(),
+            selector: Some(SpanSelector::AfterLast {
+                sep: ".".to_owned(),
+            }),
+            negate: false,
+        }]
+    );
+}

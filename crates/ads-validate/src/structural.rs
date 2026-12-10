@@ -844,7 +844,34 @@ where
                 Verdict::Pass
             }
         }
+        SpanSelector::AfterLast { sep } => {
+            if sep.is_empty() {
+                return Verdict::Fail;
+            }
+            let sep_bytes = sep.as_bytes();
+            let Some(pos) = input.windows(sep_bytes.len()).rposition(|w| w == sep_bytes) else {
+                return Verdict::Fail;
+            };
+            match predicate(&input[pos + sep_bytes.len()..]) {
+                Some(ok) if ok ^ negate => Verdict::Pass,
+                _ => Verdict::Fail,
+            }
+        }
     }
+}
+
+/// Validates membership of spans selected by `selector` in an [`FstSet`] dictionary.
+///
+/// Missing-delimiter or out-of-bounds selectors always yield `Verdict::Fail` regardless of `negate`.
+/// For `SplitAll`, `negate = false` requires all parts in the set; `negate = true` requires no part in the set.
+#[must_use]
+pub fn validate_fst_set_member(
+    input: &[u8],
+    set: &FstSet,
+    selector: &SpanSelector,
+    negate: bool,
+) -> Verdict {
+    eval_span_selector(input, selector, negate, |part| Some(set.contains(part)))
 }
 
 fn parse_ascii_i64(slice: &[u8]) -> Option<i64> {

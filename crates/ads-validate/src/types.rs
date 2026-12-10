@@ -142,7 +142,7 @@ pub enum Crc16Variant {
     XmodemBase64Ton,
 }
 
-/// Sub-span selector for [`ValidatorSpec::NumericRange`] and [`ValidatorSpec::CalendarDateRange`].
+/// Sub-span selector for [`ValidatorSpec::FstSetMember`], [`ValidatorSpec::NumericRange`], and [`ValidatorSpec::CalendarDateRange`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SpanSelector {
@@ -166,6 +166,11 @@ pub enum SpanSelector {
         sep: String,
         /// Zero-based part index.
         index: u8,
+    },
+    /// Selects the sub-slice strictly after the last occurrence of `sep` (empty or missing `sep` yields `Verdict::Fail`).
+    AfterLast {
+        /// Non-empty delimiter string.
+        sep: String,
     },
 }
 
@@ -308,7 +313,9 @@ pub enum ValidatorSpec {
     FstSetMember {
         /// Dictionary identifier inside the pack.
         dict_ref: String,
-        /// When `true`, passes only when the candidate is absent from the dictionary.
+        /// Optional sub-span selector applied before probing the `FstSet` (`None` equals `Full`).
+        selector: Option<SpanSelector>,
+        /// When `true`, passes only when the selected span is absent from the dictionary.
         negate: bool,
     },
     /// Integer range validation over spans selected by [`SpanSelector`].
@@ -518,6 +525,8 @@ enum ValidatorSpecDef {
     },
     FstSetMember {
         dict_ref: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selector: Option<SpanSelector>,
         #[serde(default, skip_serializing_if = "is_false")]
         negate: bool,
     },

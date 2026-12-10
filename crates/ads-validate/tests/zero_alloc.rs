@@ -37,6 +37,9 @@ struct TestFixtures {
     seq_quality_spec: Vec<ValidatorSpec>,
     secret_quality_spec: Vec<ValidatorSpec>,
     fst_neg_spec: Vec<ValidatorSpec>,
+    fst_after_last_spec: Vec<ValidatorSpec>,
+    fst_after_last_neg_spec: Vec<ValidatorSpec>,
+    numeric_after_last_spec: Vec<ValidatorSpec>,
     split_all_selector: SpanSelector,
     entropy_spec: Vec<ValidatorSpec>,
     custom_spec: Vec<ValidatorSpec>,
@@ -138,6 +141,7 @@ fn build_test_fixtures() -> TestFixtures {
         }],
         fst_spec: vec![ValidatorSpec::FstSetMember {
             dict_ref: "tokens".to_owned(),
+            selector: None,
             negate: false,
         }],
         token_set_spec: vec![
@@ -208,7 +212,31 @@ fn build_test_fixtures() -> TestFixtures {
         }],
         fst_neg_spec: vec![ValidatorSpec::FstSetMember {
             dict_ref: "tokens".to_owned(),
+            selector: None,
             negate: true,
+        }],
+        fst_after_last_spec: vec![ValidatorSpec::FstSetMember {
+            dict_ref: "tokens".to_owned(),
+            selector: Some(SpanSelector::AfterLast {
+                sep: ".".to_owned(),
+            }),
+            negate: false,
+        }],
+        fst_after_last_neg_spec: vec![ValidatorSpec::FstSetMember {
+            dict_ref: "tokens".to_owned(),
+            selector: Some(SpanSelector::AfterLast {
+                sep: ".".to_owned(),
+            }),
+            negate: true,
+        }],
+        numeric_after_last_spec: vec![ValidatorSpec::NumericRange {
+            selector: SpanSelector::AfterLast {
+                sep: "-".to_owned(),
+            },
+            min: 1,
+            max: 50,
+            allow_values: vec![],
+            negate: false,
         }],
         split_all_selector: SpanSelector::SplitAll {
             sep: ",".to_owned(),
@@ -481,6 +509,43 @@ fn all_builtin_validators_perform_zero_heap_allocations() {
             None
         )
         .verdict,
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_chain(
+            &fx.fst_after_last_spec,
+            "tok",
+            b"user.alpha",
+            Some(&fx.dicts),
+            None
+        )
+        .verdict,
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_chain(
+            &fx.fst_after_last_neg_spec,
+            "tok",
+            b"user.omega",
+            Some(&fx.dicts),
+            None
+        )
+        .verdict,
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_chain(
+            &fx.fst_after_last_neg_spec,
+            "tok",
+            b"nodot",
+            Some(&fx.dicts),
+            None
+        )
+        .verdict,
+        Verdict::Fail
+    );
+    assert_eq!(
+        validate_chain(&fx.numeric_after_last_spec, "num", b"ID-01-42", None, None).verdict,
         Verdict::Pass
     );
     let r4 = validate_chain(

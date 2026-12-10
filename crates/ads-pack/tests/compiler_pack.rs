@@ -1697,3 +1697,183 @@ tests:
     assert_eq!(name.normalizer, Normalizer::UnicodeLowerCollapseWs);
     assert_eq!(name.normalizer_version, 1);
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn roundtrip_fst_set_member_after_last_in_adspack() {
+    use ads_validate::{SpanSelector, ValidatorSpec, Verdict, validate_chain};
+
+    let dir = tempfile::tempdir().unwrap();
+    let pack_dir = dir.path().join("fst_after_last_pack");
+    write_file(
+        &pack_dir.join("pack.toml"),
+        "pack_id = \"ads.fst.afterlast\"\npack_version = \"1.0.0\"\nmin_engine_abi = 1\n",
+    );
+    write_file(
+        &pack_dir.join("locales/en.ftl"),
+        "pii-email-tld = Email\npii-social-handle = Social\n",
+    );
+    write_file(
+        &pack_dir.join("locales/ru.ftl"),
+        "pii-email-tld = Email\npii-social-handle = Соцсеть\n",
+    );
+    write_file(
+        &pack_dir.join("dictionaries/email_tlds.txt"),
+        "com\norg\nexample\n",
+    );
+    write_file(
+        &pack_dir.join("dictionaries/social_blocklist.txt"),
+        "@media\n@admin\n",
+    );
+
+    write_file(
+        &pack_dir.join("detectors/email.yaml"),
+        r#"key: "pii.email.tld"
+version: "1.0.0"
+severity: "medium"
+category: "pii"
+pattern: '[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,64}'
+boundary: "None"
+normalizer: "AsciiLower"
+normalizer_version: 1
+validators:
+  - FstSetMember:
+      dict_ref: "email_tlds"
+      selector:
+        mode: "after_last"
+        sep: "."
+scoring:
+  prior: -1.0
+  report_threshold: 0.7
+  pattern_llr: 2.0
+  field_weights: {}
+  context_weights: {}
+  left_ctx: 16
+  right_ctx: 16
+mask_default:
+  strategy: "Redact"
+  keep_first: 0
+  keep_last: 0
+  mask_char: "*"
+tests:
+  tp:
+    - text: "ivan@example.com"
+  fp:
+    - text: "icon@2x.png"
+    - text: "foo@bar.notatld"
+"#,
+    );
+
+    write_file(
+        &pack_dir.join("detectors/social.yaml"),
+        r#"key: "pii.social.handle"
+version: "1.0.0"
+severity: "low"
+category: "pii"
+pattern: '@[A-Za-z0-9_]{3,20}'
+boundary: "WordAscii"
+normalizer: "AsciiLower"
+normalizer_version: 1
+validators:
+  - FstSetMember:
+      dict_ref: "social_blocklist"
+      negate: true
+scoring:
+  prior: -1.0
+  report_threshold: 0.7
+  pattern_llr: 2.0
+  field_weights: {}
+  context_weights: {}
+  left_ctx: 16
+  right_ctx: 16
+mask_default:
+  strategy: "Redact"
+  keep_first: 0
+  keep_last: 0
+  mask_char: "*"
+tests:
+  tp:
+    - text: "@ivan_dev"
+  fp:
+    - text: "@media"
+"#,
+    );
+
+    let validated = validate_pack_dir(&pack_dir).unwrap();
+    assert_eq!(validated.detectors_count, 2);
+
+    let seed = [0x44u8; 32];
+    let sk = SigningKey::from_bytes(&seed);
+    let (bytes, _) = ads_pack::compiler::compile_pack_to_bytes(&pack_dir, None, &sk).unwrap();
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(sk.verifying_key().as_bytes()).unwrap();
+    let loaded = Pack::from_bytes(&bytes, &trust, &PackLoadLimits::default()).unwrap();
+
+    let email_id = loaded.find_detector("pii.email.tld").unwrap();
+    let email = loaded.detector(email_id).unwrap();
+    assert_eq!(
+        email.validators,
+        vec![ValidatorSpec::FstSetMember {
+            dict_ref: "email_tlds".to_owned(),
+            selector: Some(SpanSelector::AfterLast {
+                sep: ".".to_owned()
+            }),
+            negate: false,
+        }]
+    );
+    assert_eq!(
+        validate_chain(
+            &email.validators,
+            "pii.email.tld",
+            b"ivan@example.com",
+            Some(loaded.dictionaries()),
+            None
+        )
+        .verdict,
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_chain(
+            &email.validators,
+            "pii.email.tld",
+            b"nodot",
+            Some(loaded.dictionaries()),
+            None
+        )
+        .verdict,
+        Verdict::Fail
+    );
+
+    let social_id = loaded.find_detector("pii.social.handle").unwrap();
+    let social = loaded.detector(social_id).unwrap();
+    assert_eq!(
+        social.validators,
+        vec![ValidatorSpec::FstSetMember {
+            dict_ref: "social_blocklist".to_owned(),
+            selector: None,
+            negate: true,
+        }]
+    );
+    assert_eq!(
+        validate_chain(
+            &social.validators,
+            "pii.social.handle",
+            b"@ivan_dev",
+            Some(loaded.dictionaries()),
+            None
+        )
+        .verdict,
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_chain(
+            &social.validators,
+            "pii.social.handle",
+            b"@media",
+            Some(loaded.dictionaries()),
+            None
+        )
+        .verdict,
+        Verdict::Fail
+    );
+}
