@@ -369,11 +369,6 @@ impl SlabBuffer {
         self.dirty_all = false;
     }
 
-    /// Alias for [`Self::mark_written`].
-    pub fn set_dirty_len(&mut self, len: usize) {
-        self.mark_written(len);
-    }
-
     /// Returns the number of leading bytes that will be zeroed on [`Drop`].
     #[must_use]
     pub const fn dirty_len(&self) -> usize {
@@ -416,11 +411,7 @@ impl Drop for SlabBuffer {
     fn drop(&mut self) {
         let zero_len = self.dirty_len();
         if let Some(mut raw) = self.raw.take() {
-            if zero_len > 0 {
-                let clear_end = zero_len.min(raw.len());
-                raw.as_mut_slice()[..clear_end].fill(0);
-                std::hint::black_box(raw.as_ptr());
-            }
+            raw.zeroize_prefix(zero_len);
 
             if raw.len() == 0
                 || self.pool.max_idle_bytes == 0

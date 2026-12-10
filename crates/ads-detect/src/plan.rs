@@ -1095,6 +1095,12 @@ pub fn scan_window_candidates(
     let core_range = validate_window_slice(&window)?;
     scratch.reset();
 
+    if core_range.is_empty()
+        && !(window.bytes.is_empty() && window.window.is_bof && window.window.is_eof)
+    {
+        return Ok(WindowScanOutput::default());
+    }
+
     let tracker = FaultTracker::new(custom_validator);
     collect_window_text_candidates(
         plan,
@@ -1126,7 +1132,9 @@ pub fn scan_window_candidates(
         let is_eof_empty = cand.start == cand.end
             && cand.start == window.bytes.len()
             && window.window.is_eof
-            && window.window.core_end == window.window.window_end;
+            && window.window.core_end == window.window.window_end
+            && (window.window.core_start < window.window.core_end
+                || (window.bytes.is_empty() && window.window.is_bof));
         if !window.window.contains_match_start(abs_start) && !is_eof_empty {
             continue;
         }

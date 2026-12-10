@@ -492,6 +492,31 @@ impl CustomValidator for AlwaysUnknownValidator {
     }
 }
 
+struct CountingUnknownValidator(std::sync::atomic::AtomicUsize);
+
+impl CountingUnknownValidator {
+    const fn new() -> Self {
+        Self(std::sync::atomic::AtomicUsize::new(0))
+    }
+
+    fn calls(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl CustomValidator for CountingUnknownValidator {
+    fn validate_batch(
+        &self,
+        _plugin_id: &str,
+        _detector_key: &str,
+        _candidates: &[&[u8]],
+        out_verdicts: &mut [Verdict],
+    ) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        out_verdicts.fill(Verdict::Unknown);
+    }
+}
+
 fn plugin_and_nullable_plan() -> DetectionPlan {
     let sk = SigningKey::from_bytes(&[41; 32]);
     let plugin_det = DetSpec {
@@ -648,6 +673,104 @@ fn scan_window_candidates_preserves_nullable_eof_across_stripes() {
         .map(|f| (f.detector_id, f.start as u64, f.end as u64))
         .collect();
     assert_eq!(actual_null_spans, expected_null_spans);
+}
+
+#[test]
+fn scan_window_candidates_skips_collapsed_eof_stripe_from_fixed_boundaries() {
+    let plugin_plan = plugin_and_nullable_plan();
+    let mut scratch = DetectionScratch::new(&plugin_plan, ScratchBudget::default()).unwrap();
+    let base = u64::from(u32::MAX) + 10_000;
+
+    // 4093 ASCII bytes (containing a plugin-validated match) + 4-byte '😀' = 4097 bytes total.
+    // Fixed raw stripe step 4096 cuts inside the trailing '😀' (bytes 4093..4097).
+    let stripe_size = 4096u64;
+    let mut text = String::from("ID-4242 ");
+    text.push_str(&"b".repeat(4093 - text.len()));
+    text.push('😀');
+    assert_eq!(text.len(), 4097);
+    let total_len = text.len() as u64;
+
+    let ref_validator = CountingUnknownValidator::new();
+    let expected = scan_text_with_profile(
+        &plugin_plan,
+        &mut scratch,
+        &text,
+        ScanProfile::Balanced,
+        Some(&ref_validator),
+    )
+    .unwrap();
+
+    let stream_validator = CountingUnknownValidator::new();
+    let mut candidates = Vec::new();
+    let mut plugin_fault_counts: BTreeMap<String, u64> = BTreeMap::new();
+
+    for k in 0..2u64 {
+        let raw_start = k * stripe_size;
+        let raw_end = ((k + 1) * stripe_size).min(total_len);
+        let w = align_stream_stripe_window(
+            text.as_bytes(),
+            0,
+            total_len,
+            raw_start,
+            raw_end,
+            plugin_plan.max_left_ctx(),
+            plugin_plan.max_match_bytes(),
+            plugin_plan.max_right_ctx(),
+        );
+        if k == 1 {
+            assert_eq!((w.core_start, w.core_end), (total_len, total_len));
+            assert!(w.is_eof && w.window_end > w.window_start);
+        }
+
+        let local_start = usize::try_from(w.window_start).unwrap();
+        let local_end = usize::try_from(w.window_end).unwrap();
+        let out = scan_window_candidates(
+            &plugin_plan,
+            &mut scratch,
+            WindowSlice {
+                bytes: &text[local_start..local_end],
+                window: StreamOverlapWindow {
+                    core_start: base + w.core_start,
+                    core_end: base + w.core_end,
+                    window_start: base + w.window_start,
+                    window_end: base + w.window_end,
+                    is_bof: w.is_bof,
+                    is_eof: w.is_eof,
+                },
+            },
+            ScanProfile::Balanced,
+            Some(&stream_validator),
+        )
+        .unwrap();
+        candidates.extend(out.candidates);
+        for fault in out.plugin_faults {
+            *plugin_fault_counts.entry(fault.plugin_id).or_default() += fault.fault_count;
+        }
+    }
+
+    let flushed = resolve_closed_stream_components_before(&mut candidates, None, |id| {
+        plugin_plan.detector_key(id)
+    });
+    assert_eq!(candidates.len(), 0);
+
+    let actual_norm: Vec<_> = flushed
+        .findings
+        .iter()
+        .map(|f| (f.detector_id, f.start - base, f.end - base, f.confidence_bp, f.flags, f.severity, f.detector_key.as_str()))
+        .collect();
+    let expected_norm: Vec<_> = expected
+        .findings
+        .iter()
+        .map(|f| (f.detector_id, f.start as u64, f.end as u64, f.confidence_bp, f.flags, f.severity, f.detector_key.as_str()))
+        .collect();
+    assert_eq!(actual_norm, expected_norm);
+    assert_eq!(stream_validator.calls(), ref_validator.calls());
+    let expected_fault_counts: BTreeMap<String, u64> = expected
+        .plugin_faults
+        .into_iter()
+        .map(|f| (f.plugin_id, f.fault_count))
+        .collect();
+    assert_eq!(plugin_fault_counts, expected_fault_counts);
 }
 
 #[test]

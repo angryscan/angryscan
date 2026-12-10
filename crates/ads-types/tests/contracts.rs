@@ -1285,7 +1285,6 @@ proptest! {
         let padded = format!("{left_prefix}{text}{right_suffix}");
         let bytes = padded.as_bytes();
         let prefix_len = left_prefix.len();
-        let body_end_rel = prefix_len + text.len();
         let total_len = high_offset + u64::try_from(bytes.len()).unwrap();
 
         let prev_core_start_rel = if high_offset == 0 { 0 } else { prefix_len };
@@ -1295,7 +1294,6 @@ proptest! {
         } else {
             prefix_len + raw_a.max(raw_b)
         };
-        let _ = body_end_rel;
 
         for ctx in [left_ctx, 0] {
             let left_pad = ctx.max(1) + 3;

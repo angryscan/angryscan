@@ -406,6 +406,32 @@ impl RawAlignedBlock {
     pub(crate) const fn as_mut_ptr(&mut self) -> *mut u8 {
         self.ptr.as_ptr()
     }
+
+    /// Volatily zeroes the leading `min(len, self.len())` bytes and inserts a compiler fence
+    /// so dead-store elimination cannot elide PII clearing before deallocation.
+    pub(crate) fn zeroize_prefix(&mut self, len: usize) {
+        let clear_len = len.min(self.len());
+        if clear_len == 0 {
+            return;
+        }
+        let base = self.ptr.as_ptr();
+        let word_bytes = core::mem::size_of::<u64>();
+        let word_count = clear_len / word_bytes;
+        let tail_start = word_count * word_bytes;
+        #[allow(unsafe_code, clippy::cast_ptr_alignment)]
+        // SAFETY: `clear_len <= self.len()`, `self.ptr` is an exclusive allocation of `self.len()`
+        // bytes, and `validate_alignment` guarantees `self.align() >= 8 >= align_of::<u64>()`.
+        unsafe {
+            let word_ptr = base.cast::<u64>();
+            for i in 0..word_count {
+                core::ptr::write_volatile(word_ptr.add(i), 0);
+            }
+            for i in tail_start..clear_len {
+                core::ptr::write_volatile(base.add(i), 0);
+            }
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl Drop for RawAlignedBlock {
@@ -744,5 +770,31 @@ impl MemoryGovernor {
             PoolKind::ContainerState => &self.container_state,
             PoolKind::FindingsStream => &self.findings_stream,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RawAlignedBlock;
+
+    #[test]
+    fn raw_aligned_block_zeroize_prefix_clears_words_and_tail_bytes() {
+        let mut block = RawAlignedBlock::alloc_zeroed(23, 8, 64).unwrap();
+        block.as_mut_slice().fill(0xAB);
+
+        block.zeroize_prefix(0);
+        assert!(block.as_slice().iter().all(|&b| b == 0xAB));
+
+        // 13 = 1 * u64 + 5 tail bytes; bytes 13..23 must remain untouched.
+        block.zeroize_prefix(13);
+        assert!(block.as_slice()[..13].iter().all(|&b| b == 0));
+        assert!(block.as_slice()[13..].iter().all(|&b| b == 0xAB));
+
+        // Length > block.len() clamps safely.
+        block.zeroize_prefix(100);
+        assert!(block.as_slice().iter().all(|&b| b == 0));
+
+        let mut empty = RawAlignedBlock::alloc_zeroed(0, 8, 64).unwrap();
+        empty.zeroize_prefix(8);
     }
 }
