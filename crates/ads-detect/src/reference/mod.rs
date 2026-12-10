@@ -31,7 +31,7 @@ use crate::plan_common::{
     bill_bytes, build_plan_inputs, build_plan_inputs_from_catalog, compute_shared_buffer_bytes,
     materialize_findings, run_two_phase_record_scan,
 };
-use crate::resolver::{Candidate, resolve_conflicts};
+use crate::resolver::{Candidate, resolve_closed_components_before, resolve_conflicts};
 use crate::scorer::{
     active_threshold, compute_context_llr, compute_field_llr, compute_full_cell_llr,
     confidence_to_bp, sigmoid,
@@ -577,8 +577,6 @@ impl Engine for ReferenceEngine {
         scratch.reset();
 
         let tracker = FaultTracker::new(custom_validator);
-        let budget = scratch.budget;
-        let peak_bytes = &mut scratch.peak_bytes;
         let windows = split_utf8_overlap_windows(
             text.as_bytes(),
             stripe_size,
@@ -587,8 +585,9 @@ impl Engine for ReferenceEngine {
             program.max_right_ctx(),
         );
 
-        let mut collected = Vec::new();
-        for window in &windows {
+        let mut findings = Vec::new();
+        let window_count = windows.len();
+        for (idx, window) in windows.iter().enumerate() {
             let win = RefWindow {
                 text: &text[window.window_start..window.window_end],
                 offset: window.window_start,
@@ -599,25 +598,32 @@ impl Engine for ReferenceEngine {
                 field_index: None,
                 field_name: None,
             };
+            let budget = scratch.budget;
+            let peak_bytes = &mut scratch.peak_bytes;
+            let candidates = &mut scratch.candidates;
+            let accepted_spans = &mut scratch.accepted_spans;
+            let phase_bufs = &mut scratch.phase_bufs;
             collect_window_candidates(program, &win, profile, &tracker, |pc| {
                 if pc.passes_phase1 {
-                    collected.push(pc.candidate);
+                    candidates.push(pc.candidate);
                 }
-                let used = collected.len().saturating_mul(size_of::<Candidate>());
+                let used = compute_shared_buffer_bytes(phase_bufs, candidates, accepted_spans, 0);
                 bill_bytes(budget, peak_bytes, used)
             })?;
-        }
-        scratch.candidates = collected;
-        scratch.charge_working_bytes(0)?;
 
-        let winners =
-            resolve_conflicts(&mut scratch.candidates, &mut scratch.accepted_spans, |id| {
-                program.detector_key(id).unwrap_or_default()
-            });
-        scratch.charge_working_bytes(winners.len().saturating_mul(size_of::<Candidate>()))?;
+            let flush_cutoff = (idx + 1 < window_count).then_some(window.core_end);
+            let flushed = resolve_closed_components_before(
+                &mut scratch.candidates,
+                &mut scratch.accepted_spans,
+                flush_cutoff,
+                |id| program.detector_key(id).unwrap_or_default(),
+            );
+            scratch.charge_working_bytes(flushed.working_bytes())?;
+            findings.extend(materialize_findings(&program.inner.inputs, flushed.winners));
+        }
 
         Ok(ScanOutput {
-            findings: materialize_findings(&program.inner.inputs, winners),
+            findings,
             plugin_faults: tracker.into_faults(),
         })
     }

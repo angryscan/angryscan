@@ -905,3 +905,265 @@ proptest! {
         prop_assert_eq!(full, striped);
     }
 }
+
+#[test]
+fn striped_dense_60k_matches_fits_default_4mib_scratch_budget() {
+    let sk = signing_key_from_byte(11);
+    let email_det = cbor_detector(
+        "pii.email",
+        "1.0.0",
+        r"[a-zA-Z0-9._-]{1,20}@[a-zA-Z0-9.-]{1,20}\.[a-zA-Z]{2,8}",
+        &[],
+        Some(64),
+        &BoundaryRule::symmetric(BoundarySpec::None),
+        Normalizer::Raw,
+        &[],
+        0.0,
+        0.5,
+        2.0,
+        &[],
+        &[],
+        0,
+        0,
+    );
+    let pack = build_signed_pack(&sk, &[email_det], &InMemoryDictionaryProvider::new());
+
+    let rust = RustEngine::new();
+    let reference = ReferenceEngine::new();
+    let rust_plan = rust
+        .compile_pack(Arc::clone(&pack), &BTreeSet::new())
+        .unwrap();
+    let ref_plan = reference.compile_pack(pack, &BTreeSet::new()).unwrap();
+
+    let count = 60_500usize;
+    let corpus = "sample@mail.ru\n".repeat(count);
+    assert!(corpus.len() > 850_000);
+
+    let mut rust_scratch = rust
+        .new_scratch(&rust_plan, ScratchBudget::default())
+        .unwrap();
+    let rust_out = rust
+        .scan_text_striped(&rust_plan, &mut rust_scratch, &corpus, 64 * 1024, None)
+        .unwrap();
+    assert_eq!(rust_out.findings.len(), count);
+    assert!(
+        rust_scratch.peak_bytes() <= ScratchBudget::default().max_bytes,
+        "rust peak {} exceeded 4 MiB",
+        rust_scratch.peak_bytes()
+    );
+
+    let mut ref_scratch = reference
+        .new_scratch(&ref_plan, ScratchBudget::default())
+        .unwrap();
+    let ref_out = reference
+        .scan_text_striped(&ref_plan, &mut ref_scratch, &corpus, 64 * 1024, None)
+        .unwrap();
+    assert_eq!(ref_out.findings.len(), count);
+    assert_eq!(rust_out, ref_out);
+    assert!(
+        ref_scratch.peak_bytes() <= ScratchBudget::default().max_bytes,
+        "ref peak {} exceeded 4 MiB",
+        ref_scratch.peak_bytes()
+    );
+
+    // Single-stripe candidate overflow under 4096 B must still return ScratchLimitExceeded.
+    let min_budget = ScratchBudget::new(ADS_SCRATCH_MIN_BYTES).unwrap();
+    let mut min_scratch = rust.new_scratch(&rust_plan, min_budget).unwrap();
+    let dense_small = "sample@mail.ru\n".repeat(120);
+    let err = rust
+        .scan_text_striped(&rust_plan, &mut min_scratch, &dense_small, 64 * 1024, None)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        DetectError::ScratchLimitExceeded { limit: 4096, .. }
+    ));
+}
+
+#[test]
+fn striped_resolution_4096b_budget_accounts_candidates_and_winners() {
+    let sk = signing_key_from_byte(13);
+    let single_match_det = cbor_detector(
+        "pii.id",
+        "1.0.0",
+        r"ID-[0-9]{4}",
+        &[],
+        Some(7),
+        &BoundaryRule::symmetric(BoundarySpec::WordAscii),
+        Normalizer::Raw,
+        &[],
+        0.0,
+        0.5,
+        2.0,
+        &[],
+        &[],
+        0,
+        0,
+    );
+    let boundary_pack =
+        build_signed_pack(&sk, &[single_match_det], &InMemoryDictionaryProvider::new());
+    let rust = RustEngine::new();
+    let reference = ReferenceEngine::new();
+    let rust_boundary_plan = rust
+        .compile_pack(Arc::clone(&boundary_pack), &BTreeSet::new())
+        .unwrap();
+    let ref_boundary_plan = reference
+        .compile_pack(boundary_pack, &BTreeSet::new())
+        .unwrap();
+    let min_budget = ScratchBudget::new(ADS_SCRATCH_MIN_BYTES).unwrap();
+
+    // `candidates` alone fits within 4096 B during collection, while simultaneous
+    // `candidates + winners` during resolution exceeds 4096 B.
+    let rust_boundary_text = "ID-1234 ".repeat(37);
+    let mut rust_boundary_scratch = rust.new_scratch(&rust_boundary_plan, min_budget).unwrap();
+    let rust_full_err = rust
+        .scan_text(
+            &rust_boundary_plan,
+            &mut rust_boundary_scratch,
+            &rust_boundary_text,
+            None,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        rust_full_err,
+        DetectError::ScratchLimitExceeded { limit: 4096, .. }
+    ));
+    let rust_striped_err = rust
+        .scan_text_striped(
+            &rust_boundary_plan,
+            &mut rust_boundary_scratch,
+            &rust_boundary_text,
+            64 * 1024,
+            None,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        rust_striped_err,
+        DetectError::ScratchLimitExceeded { limit: 4096, .. }
+    ));
+
+    let ref_boundary_text = "ID-1234 ".repeat(60);
+    let mut ref_boundary_scratch = reference
+        .new_scratch(&ref_boundary_plan, min_budget)
+        .unwrap();
+    let ref_full_err = reference
+        .scan_text(
+            &ref_boundary_plan,
+            &mut ref_boundary_scratch,
+            &ref_boundary_text,
+            None,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        ref_full_err,
+        DetectError::ScratchLimitExceeded { limit: 4096, .. }
+    ));
+    let ref_striped_err = reference
+        .scan_text_striped(
+            &ref_boundary_plan,
+            &mut ref_boundary_scratch,
+            &ref_boundary_text,
+            64 * 1024,
+            None,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        ref_striped_err,
+        DetectError::ScratchLimitExceeded { limit: 4096, .. }
+    ));
+}
+
+fn simple_chain_detector(
+    key: &str,
+    pattern: &str,
+    max_match_bytes: u64,
+    pattern_llr: f64,
+) -> ciborium::Value {
+    cbor_detector(
+        key,
+        "1.0.0",
+        pattern,
+        &[],
+        Some(max_match_bytes),
+        &BoundaryRule::symmetric(BoundarySpec::None),
+        Normalizer::Raw,
+        &[],
+        0.0,
+        0.5,
+        pattern_llr,
+        &[],
+        &[],
+        0,
+        0,
+    )
+}
+
+#[test]
+fn striped_multi_stripe_overlap_chain_matches_unstriped_and_reference() {
+    let sk = signing_key_from_byte(12);
+    let pack = build_signed_pack(
+        &sk,
+        &[
+            simple_chain_detector("chain.weak", r"A\d{30}B", 32, 1.0),
+            simple_chain_detector("chain.mid", r"B\d{57}C", 59, 3.0),
+            simple_chain_detector("chain.strong", r"C\d{70}D", 72, 6.0),
+        ],
+        &InMemoryDictionaryProvider::new(),
+    );
+
+    let rust = RustEngine::new();
+    let reference = ReferenceEngine::new();
+    let rust_plan = rust
+        .compile_pack(Arc::clone(&pack), &BTreeSet::new())
+        .unwrap();
+    let ref_plan = reference.compile_pack(pack, &BTreeSet::new()).unwrap();
+
+    // Layout with stripe_size = 64 (boundaries at 64, 128, 192):
+    // - weak   [40, 72)   crosses S_1 = 64
+    // - mid    [71, 130)  overlaps weak at [71, 72), crosses S_2 = 128
+    // - strong [129, 201) overlaps mid at [129, 130), crosses S_3 = 192
+    // strong suppresses mid, freeing weak to survive alongside strong!
+    let mut text = "x".repeat(40);
+    text.push('A');
+    text.push_str(&"1".repeat(30));
+    text.push('B');
+    text.push_str(&"2".repeat(57));
+    text.push('C');
+    text.push_str(&"3".repeat(70));
+    text.push('D');
+    text.push_str(&"y".repeat(32));
+
+    let mut rust_scratch = rust
+        .new_scratch(&rust_plan, ScratchBudget::default())
+        .unwrap();
+    let mut ref_scratch = reference
+        .new_scratch(&ref_plan, ScratchBudget::default())
+        .unwrap();
+
+    let rust_full = rust
+        .scan_text(&rust_plan, &mut rust_scratch, &text, None)
+        .unwrap();
+    let ref_full = reference
+        .scan_text(&ref_plan, &mut ref_scratch, &text, None)
+        .unwrap();
+    assert_eq!(rust_full, ref_full);
+    assert_eq!(rust_full.findings.len(), 2);
+    assert_eq!(rust_full.findings[0].detector_key, "chain.weak");
+    assert_eq!(rust_full.findings[1].detector_key, "chain.strong");
+
+    for stripe_size in [16, 32, 64, 96, 128] {
+        let rust_striped = rust
+            .scan_text_striped(&rust_plan, &mut rust_scratch, &text, stripe_size, None)
+            .unwrap();
+        let ref_striped = reference
+            .scan_text_striped(&ref_plan, &mut ref_scratch, &text, stripe_size, None)
+            .unwrap();
+        assert_eq!(
+            rust_striped, rust_full,
+            "rust striped mismatch at stripe_size={stripe_size}"
+        );
+        assert_eq!(
+            ref_striped, ref_full,
+            "ref striped mismatch at stripe_size={stripe_size}"
+        );
+    }
+}

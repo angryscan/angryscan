@@ -24,7 +24,7 @@ use crate::plan_common::{
     bill_bytes, build_plan_inputs, build_plan_inputs_from_catalog, compute_shared_buffer_bytes,
     materialize_findings, run_two_phase_record_scan,
 };
-use crate::resolver::{Candidate, resolve_conflicts};
+use crate::resolver::{Candidate, resolve_closed_components_before, resolve_conflicts};
 use crate::scorer::{
     ContextScorer, active_threshold, compute_field_llr, compute_full_cell_llr, confidence_to_bp,
     sigmoid,
@@ -985,7 +985,9 @@ pub fn scan_text_striped_with_profile(
         plan.max_right_ctx(),
     );
 
-    for window in &windows {
+    let mut findings = Vec::new();
+    let window_count = windows.len();
+    for (idx, window) in windows.iter().enumerate() {
         let window_text = &text[window.window_start..window.window_end];
         collect_window_text_candidates(
             plan,
@@ -998,15 +1000,19 @@ pub fn scan_text_striped_with_profile(
             profile,
             &tracker,
         )?;
+        let flush_cutoff = (idx + 1 < window_count).then_some(window.core_end);
+        let flushed = resolve_closed_components_before(
+            &mut scratch.candidates,
+            &mut scratch.accepted_spans,
+            flush_cutoff,
+            |id| plan.detector_key(id).unwrap_or_default(),
+        );
+        scratch.charge_working_bytes(flushed.working_bytes())?;
+        findings.extend(materialize_findings(&plan.inner.inputs, flushed.winners));
     }
 
-    let winners = resolve_conflicts(&mut scratch.candidates, &mut scratch.accepted_spans, |id| {
-        plan.detector_key(id).unwrap_or_default()
-    });
-    scratch.charge_working_bytes(winners.len().saturating_mul(size_of::<Candidate>()))?;
-
     Ok(ScanOutput {
-        findings: materialize_findings(&plan.inner.inputs, winners),
+        findings,
         plugin_faults: tracker.into_faults(),
     })
 }
