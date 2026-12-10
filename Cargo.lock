@@ -102,7 +102,9 @@ dependencies = [
 name = "ads-mem"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "tempfile",
+ "windows-sys",
 ]
 
 [[package]]

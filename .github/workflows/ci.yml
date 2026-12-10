@@ -117,14 +117,27 @@ jobs:
           done
 
   windows-latest:
-    name: Windows (ads-reveal & workspace check)
+    name: Windows (ads-mem, ads-reveal & workspace check)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Check and test ads-reveal and workspace on Windows
+      - name: Check and test ads-mem, ads-reveal, and workspace on Windows
         run: |
           cargo check -p ads-reveal
+          cargo test -p ads-mem
           cargo test -p ads-reveal
           cargo check --workspace
+
+  macos-latest:
+    name: macOS (ads-mem)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check and test ads-mem on macOS
+        run: |
+          cargo check -p ads-mem
+          cargo test -p ads-mem
