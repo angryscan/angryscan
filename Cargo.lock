@@ -89,6 +89,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ads-extract"
+version = "0.1.0"
+dependencies = [
+ "ads-detect",
+ "ads-mem",
+ "ads-plugin",
+ "ads-sink",
+ "ads-types",
+]
+
+[[package]]
 name = "ads-mask"
 version = "0.1.0"
 dependencies = [

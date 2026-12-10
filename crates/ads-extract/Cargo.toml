@@ -1,0 +1,20 @@
+[package]
+name = "ads-extract"
+description = "Extensible pure-Rust format extractor registry, streaming event contracts, and zero-double-count tiered escalation."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[dependencies]
+ads-detect = { version = "0.1.0", path = "../ads-detect" }
+ads-mem = { version = "0.1.0", path = "../ads-mem" }
+ads-plugin = { version = "0.1.0", path = "../ads-plugin" }
+ads-sink = { version = "0.1.0", path = "../ads-sink" }
+ads-types = { version = "0.1.0", path = "../ads-types" }
+
+[lints]
+workspace = true

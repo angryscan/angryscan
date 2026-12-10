@@ -1,0 +1,185 @@
+//! Zero-double-count transactional emitter for tiered extractor escalation.
+
+use std::fmt;
+
+use ads_sink::{ActiveObjectHandle, StructuralUnit};
+
+use crate::contracts::{ExtractError, ExtractEvent};
+
+/// Downstream consumer receiving committed [`ExtractEvent`] items and post-commit rollback signals.
+pub trait ExtractSink {
+    /// Processes a single committed [`ExtractEvent`].
+    fn on_event(&mut self, event: ExtractEvent<'_>) -> Result<(), ExtractError>;
+
+    /// Rolls back staged findings/state for the current object when an escalation occurs
+    /// after [`AttemptEmitter::mark_committed`] was already called.
+    fn on_discard_committed(&mut self) -> Result<(), ExtractError> {
+        Ok(())
+    }
+}
+
+/// Transactional event emitter guarding downstream sinks and live progress against double counting.
+///
+/// Until [`AttemptEmitter::mark_committed`] is called, all emitted events and progress deltas
+/// are buffered locally. If the extractor returns [`crate::ExtractOutcome::Escalate`], the
+/// buffered state is dropped without touching [`ExtractSink`] or [`ActiveObjectHandle`].
+/// If escalation occurs *after* `mark_committed()`, [`AttemptEmitter::discard`] invokes
+/// [`ExtractSink::on_discard_committed`] and resets [`ActiveObjectHandle`] back to zero.
+pub struct AttemptEmitter<'a> {
+    sink: &'a mut dyn ExtractSink,
+    active_handle: Option<ActiveObjectHandle>,
+    committed: bool,
+    buffered_events: Vec<ExtractEvent<'static>>,
+    buffered_scanned_bytes: u64,
+    buffered_structural: Option<(StructuralUnit, u64, Option<u64>)>,
+    committed_event_count: u64,
+}
+
+impl<'a> AttemptEmitter<'a> {
+    /// Creates a fresh uncommitted [`AttemptEmitter`] bound to `sink` and an optional `active_handle`.
+    #[must_use]
+    pub fn new(
+        sink: &'a mut dyn ExtractSink,
+        active_handle: Option<ActiveObjectHandle>,
+    ) -> Self {
+        Self {
+            sink,
+            active_handle,
+            committed: false,
+            buffered_events: Vec::new(),
+            buffered_scanned_bytes: 0,
+            buffered_structural: None,
+            committed_event_count: 0,
+        }
+    }
+
+    /// Returns `true` if [`AttemptEmitter::mark_committed`] has been called for the active attempt.
+    #[must_use]
+    pub const fn is_committed(&self) -> bool {
+        self.committed
+    }
+
+    /// Returns the number of non-progress events currently buffered awaiting commit.
+    #[must_use]
+    pub fn buffered_event_count(&self) -> usize {
+        self.buffered_events.len()
+    }
+
+    /// Returns the byte progress delta currently buffered awaiting commit.
+    #[must_use]
+    pub const fn buffered_scanned_bytes(&self) -> u64 {
+        self.buffered_scanned_bytes
+    }
+
+    /// Returns the number of events delivered to the downstream [`ExtractSink`] so far.
+    #[must_use]
+    pub const fn committed_event_count(&self) -> u64 {
+        self.committed_event_count
+    }
+
+    /// Emits an [`ExtractEvent`], buffering locally before commit or streaming directly after commit.
+    pub fn emit(&mut self, event: ExtractEvent<'_>) -> Result<(), ExtractError> {
+        if !self.committed {
+            match event {
+                ExtractEvent::Progress {
+                    scanned_bytes_delta,
+                    structural,
+                } => {
+                    self.buffered_scanned_bytes = self
+                        .buffered_scanned_bytes
+                        .saturating_add(scanned_bytes_delta);
+                    if let Some(s) = structural {
+                        self.buffered_structural = Some(s);
+                    }
+                }
+                other => {
+                    self.buffered_events.push(other.into_owned());
+                }
+            }
+            return Ok(());
+        }
+
+        self.dispatch_committed(event)
+    }
+
+    /// Commits the active extraction attempt, flushing buffered progress and events downstream.
+    ///
+    /// Idempotent if already committed.
+    pub fn mark_committed(&mut self) -> Result<(), ExtractError> {
+        if self.committed {
+            return Ok(());
+        }
+        self.committed = true;
+
+        let scanned_bytes_delta = self.buffered_scanned_bytes;
+        let structural = self.buffered_structural.take();
+        self.buffered_scanned_bytes = 0;
+
+        if scanned_bytes_delta > 0 || structural.is_some() {
+            self.dispatch_committed(ExtractEvent::Progress {
+                scanned_bytes_delta,
+                structural,
+            })?;
+        }
+
+        let buffered = std::mem::take(&mut self.buffered_events);
+        for event in buffered {
+            self.dispatch_committed(event)?;
+        }
+
+        Ok(())
+    }
+
+    /// Discards the active attempt's buffered events and, if already committed, triggers
+    /// downstream staged rollback and resets [`ActiveObjectHandle`] progress to zero.
+    pub fn discard(&mut self) -> Result<(), ExtractError> {
+        self.discard_uncommitted();
+        if self.committed {
+            self.committed = false;
+            self.committed_event_count = 0;
+            if let Some(handle) = &self.active_handle {
+                handle.reset_progress();
+            }
+            self.sink.on_discard_committed()?;
+        }
+        Ok(())
+    }
+
+    /// Drops only uncommitted local buffers without notifying the downstream sink.
+    pub fn discard_uncommitted(&mut self) {
+        self.buffered_events.clear();
+        self.buffered_scanned_bytes = 0;
+        self.buffered_structural = None;
+    }
+
+    fn dispatch_committed(&mut self, event: ExtractEvent<'_>) -> Result<(), ExtractError> {
+        if let ExtractEvent::Progress {
+            scanned_bytes_delta,
+            structural,
+        } = &event
+            && let Some(handle) = &self.active_handle
+        {
+            if *scanned_bytes_delta > 0 {
+                handle.add_scanned_bytes(*scanned_bytes_delta);
+            }
+            if let Some((unit, current, total)) = *structural {
+                handle.set_structural(unit, current, total);
+            }
+        }
+        self.committed_event_count = self.committed_event_count.saturating_add(1);
+        self.sink.on_event(event)
+    }
+}
+
+impl fmt::Debug for AttemptEmitter<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AttemptEmitter")
+            .field("committed", &self.committed)
+            .field("buffered_events", &self.buffered_events.len())
+            .field("buffered_scanned_bytes", &self.buffered_scanned_bytes)
+            .field("buffered_structural", &self.buffered_structural)
+            .field("committed_event_count", &self.committed_event_count)
+            .field("has_active_handle", &self.active_handle.is_some())
+            .finish_non_exhaustive()
+    }
+}

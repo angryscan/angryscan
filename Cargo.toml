@@ -10,6 +10,7 @@ members = [
     "crates/ads-detect",
     "crates/ads-mem",
     "crates/ads-sink",
+    "crates/ads-extract",
     "crates/ads-plugin",
     "crates/ads-reveal",
     "crates/ads-capi-detect",
