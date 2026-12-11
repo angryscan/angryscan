@@ -14,6 +14,7 @@ pub mod odf;
 mod office;
 pub mod ole2;
 pub mod ooxml;
+pub mod pdf;
 pub mod registry;
 pub mod source;
 mod structured;
@@ -42,6 +43,7 @@ pub use json::JsonExtractor;
 pub use odf::{OdpExtractor, OdsExtractor, OdtExtractor};
 pub use ole2::Ole2Extractor;
 pub use ooxml::{DocxExtractor, PptxExtractor, SharedStringTable, XlsxExtractor};
+pub use pdf::PdfFastExtractor;
 pub use registry::{
     AttemptObserver, CandidateMatch, ExtractorRegistry, NoopAttemptObserver,
     SupervisorAttemptObserver,

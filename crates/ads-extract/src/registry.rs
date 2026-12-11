@@ -213,6 +213,7 @@ impl ExtractorRegistry {
         self.register(Arc::new(crate::odf::OdsExtractor::new()));
         self.register(Arc::new(crate::odf::OdtExtractor::new()));
         self.register(Arc::new(crate::odf::OdpExtractor::new()));
+        self.register(Arc::new(crate::pdf::PdfFastExtractor::new()));
     }
 
     /// Registers (or replaces by `capabilities().id`) a [`FormatExtractor`].

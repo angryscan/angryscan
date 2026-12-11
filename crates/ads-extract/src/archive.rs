@@ -492,7 +492,7 @@ where
     )?))
 }
 
-fn materialize_bounded_stream<R: Read, F>(
+pub(crate) fn materialize_bounded_stream<R: Read, F>(
     reader: &mut R,
     known_len: Option<u64>,
     ctx: &ExtractContext<'_>,
