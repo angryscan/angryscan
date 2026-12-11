@@ -1,0 +1,646 @@
+//! `ScanStore` (`ResultSink` implementation, `open_for_resume`, and state exports).
+
+use std::fs;
+use std::path::{Component, Path};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use ads_mem::{MemoryGovernor, MemoryProfile, PoolKind};
+use ads_sink::{
+    DiscoveryStats, FindingRecord, GiantFileCheckpoint, IncrementalBaseline, ObjectScanSummary,
+    ObjectStatus, ResultSink, ResumeState, ScanLifecycleState, ScanProgressSnapshot, ScanSummary,
+    SinkError, TelemetryTracker, WorkerResultWriter,
+};
+use ads_types::{PluginFaultSummary, SourceFingerprint};
+
+use crate::meta::{SCAN_META_SCHEMA_VERSION, ScanMeta, ScanStoreConfig, now_unix_ns};
+use crate::occ::{
+    OccFrameRef, OccSegmentReader, OccSegmentWriter, build_decoder_dictionary,
+    build_encoder_dictionary,
+};
+use crate::state::{PendingGiantEntry, RuntimeState, StoreInner, merge_plugin_fault};
+use crate::wal::{
+    RemediationEvent, WalRecord, WalWriter, replay_wal_and_truncate, replay_wal_readonly,
+};
+
+pub use crate::worker::StoreWorkerWriter;
+
+const READONLY_GOVERNOR_RAM_BYTES: u64 = 64 * 1024 * 1024;
+const SUBDIRS: [&str; 5] = ["ledger", "occ", "runs", "distinct", "index"];
+
+fn validate_scan_ulid(scan_ulid: &str) -> Result<(), SinkError> {
+    if scan_ulid.is_empty() || scan_ulid.len() > 128 {
+        return Err(SinkError::Io(String::from(
+            "scan_ulid must be 1..=128 characters",
+        )));
+    }
+    if !scan_ulid
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(SinkError::Io(format!(
+            "scan_ulid '{scan_ulid}' contains invalid characters; expected [A-Za-z0-9_-]"
+        )));
+    }
+    let mut components = Path::new(scan_ulid).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => Err(SinkError::Io(format!(
+            "scan_ulid '{scan_ulid}' must be a single normal path component"
+        ))),
+    }
+}
+
+/// Lock-free native scan store implementing [`ResultSink`].
+#[derive(Debug, Clone)]
+pub struct ScanStore {
+    inner: Arc<StoreInner>,
+}
+
+impl ScanStore {
+    /// Creates a new scan store under `<root_dir>/scans/<scan_ulid>/` at `epoch = 0`.
+    pub fn create(
+        root_dir: impl AsRef<Path>,
+        config: ScanStoreConfig,
+        governor: Arc<MemoryGovernor>,
+    ) -> Result<Self, SinkError> {
+        Self::create_with_telemetry(root_dir, config, governor, Arc::new(TelemetryTracker::new()))
+    }
+
+    /// Creates a new scan store sharing an existing [`TelemetryTracker`].
+    pub fn create_with_telemetry(
+        root_dir: impl AsRef<Path>,
+        config: ScanStoreConfig,
+        governor: Arc<MemoryGovernor>,
+        telemetry: Arc<TelemetryTracker>,
+    ) -> Result<Self, SinkError> {
+        let scan_ulid = config
+            .scan_ulid
+            .unwrap_or_else(crate::meta::generate_scan_ulid);
+        validate_scan_ulid(&scan_ulid)?;
+
+        let scans_root = root_dir.as_ref().join("scans");
+        fs::create_dir_all(&scans_root)?;
+        let scan_dir = scans_root.join(&scan_ulid);
+        fs::create_dir(&scan_dir)?;
+        for sub in SUBDIRS {
+            fs::create_dir_all(scan_dir.join(sub))?;
+        }
+
+        let meta = ScanMeta {
+            schema_version: SCAN_META_SCHEMA_VERSION,
+            scan_ulid,
+            started_at_ns: config.started_at_ns,
+            finished_at_ns: None,
+            status: ScanLifecycleState::Running,
+            epoch: 0,
+            key_id: config.key_id,
+            plan_fingerprint: config.plan_fingerprint,
+            read_plan: config.read_plan,
+            scan_profile: config.scan_profile,
+            include_raw_values: config.include_raw_values,
+            detector_manifest: config.detector_manifest,
+        };
+        ScanMeta::write_atomic(&scan_dir, &meta)?;
+
+        let wal_path = scan_dir.join("ledger").join("wal.seg");
+        let mut wal = WalWriter::create(&wal_path)?;
+        wal.append(&WalRecord::StateTransition {
+            state: ScanLifecycleState::Running,
+            timestamp_ns: meta.started_at_ns,
+        })?;
+        wal.sync()?;
+
+        let occ_dir = scan_dir.join("occ");
+        let decoder_dict = build_decoder_dictionary();
+        let occ_reader = OccSegmentReader::with_dictionary(&occ_dir, decoder_dict);
+
+        Ok(Self {
+            inner: Arc::new(StoreInner {
+                scan_dir,
+                occ_dir,
+                wal_path,
+                readonly: false,
+                closed: AtomicBool::new(false),
+                discard_seq: AtomicU64::new(0),
+                wal_truncated_bytes: 0,
+                governor,
+                telemetry,
+                encoder_dict: build_encoder_dictionary(),
+                occ_reader,
+                meta: Mutex::new(meta),
+                runtime: Mutex::new(RuntimeState::default()),
+                wal: Some(Mutex::new(wal)),
+            }),
+        })
+    }
+
+    /// Opens an existing scan directory in read-only mode (replays valid WAL prefix without truncating).
+    pub fn open_readonly(scan_dir: impl AsRef<Path>) -> Result<Self, SinkError> {
+        let scan_dir = scan_dir.as_ref().to_path_buf();
+        let meta = ScanMeta::read(&scan_dir)?;
+        let wal_path = scan_dir.join("ledger").join("wal.seg");
+        let replay = replay_wal_readonly(&wal_path)?;
+        let runtime = RuntimeState::from_wal_records(replay.records);
+
+        let occ_dir = scan_dir.join("occ");
+        let decoder_dict = build_decoder_dictionary();
+        let occ_reader = OccSegmentReader::with_dictionary(&occ_dir, decoder_dict);
+        let governor = Arc::new(MemoryGovernor::new(
+            MemoryProfile::EmbeddedUdf {
+                explicit_budget_bytes: Some(READONLY_GOVERNOR_RAM_BYTES),
+            },
+            READONLY_GOVERNOR_RAM_BYTES,
+            None,
+            1,
+        ));
+
+        Ok(Self {
+            inner: Arc::new(StoreInner {
+                scan_dir,
+                occ_dir,
+                wal_path,
+                readonly: true,
+                closed: AtomicBool::new(false),
+                discard_seq: AtomicU64::new(0),
+                wal_truncated_bytes: replay.truncated_bytes,
+                governor,
+                telemetry: Arc::new(TelemetryTracker::new()),
+                encoder_dict: build_encoder_dictionary(),
+                occ_reader,
+                meta: Mutex::new(meta),
+                runtime: Mutex::new(runtime),
+                wal: None,
+            }),
+        })
+    }
+
+    /// Opens an existing scan directory for resume: truncates corrupt WAL tail, increments `epoch`,
+    /// writes `meta.json` + `StateTransition(Resumed { epoch })`, and restores staged `occ_refs`
+    /// for cleanly paused giant files.
+    pub fn open_for_resume(
+        scan_dir: impl AsRef<Path>,
+        governor: Arc<MemoryGovernor>,
+    ) -> Result<Self, SinkError> {
+        Self::open_for_resume_with_telemetry(
+            scan_dir,
+            governor,
+            Arc::new(TelemetryTracker::new()),
+        )
+    }
+
+    /// Opens an existing scan directory for resume, sharing an existing [`TelemetryTracker`].
+    pub fn open_for_resume_with_telemetry(
+        scan_dir: impl AsRef<Path>,
+        governor: Arc<MemoryGovernor>,
+        telemetry: Arc<TelemetryTracker>,
+    ) -> Result<Self, SinkError> {
+        let scan_dir = scan_dir.as_ref().to_path_buf();
+        for sub in SUBDIRS {
+            fs::create_dir_all(scan_dir.join(sub))?;
+        }
+
+        let mut meta = ScanMeta::read(&scan_dir)?;
+        let wal_path = scan_dir.join("ledger").join("wal.seg");
+        let replay = replay_wal_and_truncate(&wal_path)?;
+        let runtime = RuntimeState::from_wal_records(replay.records);
+
+        let new_epoch = meta
+            .epoch
+            .checked_add(1)
+            .ok_or_else(|| SinkError::Io(String::from("store epoch overflow")))?;
+        let resumed_state = ScanLifecycleState::Resumed { epoch: new_epoch };
+        meta.epoch = new_epoch;
+        meta.status = resumed_state;
+        meta.finished_at_ns = None;
+        ScanMeta::write_atomic(&scan_dir, &meta)?;
+
+        let mut wal = WalWriter::open_append(&wal_path)?;
+        wal.append(&WalRecord::StateTransition {
+            state: resumed_state,
+            timestamp_ns: now_unix_ns(),
+        })?;
+        wal.sync()?;
+
+        let occ_dir = scan_dir.join("occ");
+        let decoder_dict = build_decoder_dictionary();
+        let occ_reader = OccSegmentReader::with_dictionary(&occ_dir, decoder_dict);
+
+        Ok(Self {
+            inner: Arc::new(StoreInner {
+                scan_dir,
+                occ_dir,
+                wal_path,
+                readonly: false,
+                closed: AtomicBool::new(false),
+                discard_seq: AtomicU64::new(0),
+                wal_truncated_bytes: replay.truncated_bytes,
+                governor,
+                telemetry,
+                encoder_dict: build_encoder_dictionary(),
+                occ_reader,
+                meta: Mutex::new(meta),
+                runtime: Mutex::new(runtime),
+                wal: Some(Mutex::new(wal)),
+            }),
+        })
+    }
+
+    /// Returns the path to `scans/<scan_ulid>/`.
+    #[must_use]
+    pub fn scan_dir(&self) -> &Path {
+        &self.inner.scan_dir
+    }
+
+    /// Returns a snapshot of `ScanMeta`.
+    #[must_use]
+    pub fn meta(&self) -> ScanMeta {
+        self.inner
+            .meta
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Returns the current store epoch.
+    #[must_use]
+    pub fn epoch(&self) -> u32 {
+        self.inner
+            .meta
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .epoch
+    }
+
+    /// Returns the shared [`TelemetryTracker`].
+    #[must_use]
+    pub fn telemetry(&self) -> &Arc<TelemetryTracker> {
+        &self.inner.telemetry
+    }
+
+    /// Returns the backing [`MemoryGovernor`].
+    #[must_use]
+    pub fn governor(&self) -> &Arc<MemoryGovernor> {
+        &self.inner.governor
+    }
+
+    /// Returns the number of corrupt/incomplete WAL trailing bytes detected on open.
+    #[must_use]
+    pub fn wal_truncated_bytes(&self) -> u64 {
+        self.inner.wal_truncated_bytes
+    }
+
+    /// Reads all valid WAL records from `ledger/wal.seg`.
+    pub fn wal_records(&self) -> Result<Vec<WalRecord>, SinkError> {
+        Ok(replay_wal_readonly(&self.inner.wal_path)?.records)
+    }
+
+    /// Appends a [`WalRecord::RemediationEvent`] to `ledger/wal.seg`.
+    pub fn record_remediation_event(
+        &self,
+        object_id: u64,
+        source_uri: impl Into<String>,
+        new_fingerprint: SourceFingerprint,
+        replaced_count: u64,
+        timestamp_ns: u64,
+    ) -> Result<(), SinkError> {
+        let wal_mutex = self.inner.ensure_writable()?;
+        let source_uri = source_uri.into();
+        let event = RemediationEvent {
+            object_id,
+            source_uri: source_uri.clone(),
+            new_fingerprint: new_fingerprint.clone(),
+            replaced_count,
+            timestamp_ns,
+        };
+        let wal_record = WalRecord::RemediationEvent {
+            object_id,
+            source_uri,
+            new_fingerprint,
+            replaced_count,
+            timestamp_ns,
+        };
+
+        let mut runtime = self
+            .inner
+            .runtime
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut wal = wal_mutex.lock().unwrap_or_else(PoisonError::into_inner);
+        wal.append(&wal_record)?;
+        wal.sync()?;
+        runtime.remediation_events.push(event);
+        Ok(())
+    }
+
+    /// Returns all replayed/recorded remediation events.
+    #[must_use]
+    pub fn remediation_events(&self) -> Vec<RemediationEvent> {
+        self.inner
+            .runtime
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remediation_events
+            .clone()
+    }
+
+    /// Appends a [`WalRecord::DiscoveryCheckpoint`] to `ledger/wal.seg`.
+    pub fn record_discovery_checkpoint(&self, stats: DiscoveryStats) -> Result<(), SinkError> {
+        let wal_mutex = self.inner.ensure_writable()?;
+        let mut runtime = self
+            .inner
+            .runtime
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut wal = wal_mutex.lock().unwrap_or_else(PoisonError::into_inner);
+        wal.append(&WalRecord::DiscoveryCheckpoint { stats })?;
+        runtime.discovery_stats = Some(stats);
+        Ok(())
+    }
+
+    /// Reads all persisted findings for `object_id` across all epochs via `pread`/`seek_read`.
+    pub fn read_object_findings(&self, object_id: u64) -> Result<Vec<FindingRecord>, SinkError> {
+        let refs = self.object_occ_refs(object_id);
+        self.read_findings_from_refs(object_id, &refs)
+    }
+
+    /// Reads findings for `object_id` from explicit `OccFrameRef`s across all epochs.
+    pub fn read_findings_from_refs(
+        &self,
+        object_id: u64,
+        refs: &[OccFrameRef],
+    ) -> Result<Vec<FindingRecord>, SinkError> {
+        self.inner.occ_reader.read_object_findings(object_id, refs)
+    }
+
+    /// Returns the `OccFrameRef` list recorded (or currently staged) for `object_id`.
+    #[must_use]
+    pub fn object_occ_refs(&self, object_id: u64) -> Vec<OccFrameRef> {
+        let runtime = self
+            .inner
+            .runtime
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(committed) = runtime.object_occ_refs.get(&object_id) {
+            return committed.clone();
+        }
+        runtime
+            .staged_occ_refs
+            .get(&object_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Returns the committed [`ObjectScanSummary`] for `object_id`, if present.
+    #[must_use]
+    pub fn object_summary(&self, object_id: u64) -> Option<ObjectScanSummary> {
+        self.inner
+            .runtime
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .completed_objects
+            .get(&object_id)
+            .cloned()
+    }
+
+    /// Exports crash-safe [`ResumeState`] for `ads-flow`.
+    #[must_use]
+    pub fn export_resume_state(&self) -> ResumeState {
+        let meta = self.meta();
+        let runtime = self
+            .inner
+            .runtime
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        runtime.build_resume_state(&meta)
+    }
+
+    /// Exports [`IncrementalBaseline`] from completed object checkpoints.
+    #[must_use]
+    pub fn export_incremental_baseline(&self) -> IncrementalBaseline {
+        let meta = self.meta();
+        let runtime = self
+            .inner
+            .runtime
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        runtime.build_incremental_baseline(&meta)
+    }
+
+    /// Records a scan lifecycle state transition with an explicit nanosecond timestamp.
+    pub fn record_state_transition_at(
+        &self,
+        state: ScanLifecycleState,
+        timestamp_ns: u64,
+    ) -> Result<(), SinkError> {
+        let wal_mutex = self.inner.ensure_writable()?;
+
+        {
+            let mut runtime = self
+                .inner
+                .runtime
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut wal = wal_mutex.lock().unwrap_or_else(PoisonError::into_inner);
+            wal.append(&WalRecord::StateTransition {
+                state,
+                timestamp_ns,
+            })?;
+            wal.sync()?;
+
+            if let ScanLifecycleState::Paused { epoch: paused_epoch } = state {
+                runtime.promote_paused_giant(paused_epoch);
+            }
+        }
+
+        let should_write_meta = matches!(
+            state,
+            ScanLifecycleState::Paused { .. }
+                | ScanLifecycleState::Completed
+                | ScanLifecycleState::Cancelled
+                | ScanLifecycleState::Failed
+        );
+        let mut meta = self
+            .inner
+            .meta
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        meta.status = state;
+        match state {
+            ScanLifecycleState::Completed
+            | ScanLifecycleState::Cancelled
+            | ScanLifecycleState::Failed => {
+                meta.finished_at_ns = Some(timestamp_ns);
+            }
+            ScanLifecycleState::Running
+            | ScanLifecycleState::Paused { .. }
+            | ScanLifecycleState::Resumed { .. } => {
+                meta.finished_at_ns = None;
+            }
+        }
+        if should_write_meta {
+            ScanMeta::write_atomic(&self.inner.scan_dir, &meta)?;
+        }
+
+        Ok(())
+    }
+}
+
+impl ResultSink for ScanStore {
+    fn open_worker_writer(
+        &self,
+        worker_id: usize,
+    ) -> Result<Box<dyn WorkerResultWriter>, SinkError> {
+        let _ = self.inner.ensure_writable()?;
+        let worker_id_u16 = u16::try_from(worker_id).map_err(|_| {
+            SinkError::Io(format!("worker_id {worker_id} exceeds u16::MAX"))
+        })?;
+        let epoch = self.epoch();
+        let segment = OccSegmentWriter::new(
+            &self.inner.occ_dir,
+            epoch,
+            worker_id_u16,
+            &self.inner.encoder_dict,
+        )?;
+        Ok(Box::new(StoreWorkerWriter {
+            inner: Arc::clone(&self.inner),
+            segment,
+            staged: Vec::new(),
+            staged_bytes: 0,
+        }))
+    }
+
+    fn report_plugin_fault(&self, fault: PluginFaultSummary) -> Result<(), SinkError> {
+        let wal_mutex = self.inner.ensure_writable()?;
+        let mut runtime = self
+            .inner
+            .runtime
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut wal = wal_mutex.lock().unwrap_or_else(PoisonError::into_inner);
+        wal.append(&WalRecord::PluginFault {
+            fault: fault.clone(),
+        })?;
+        merge_plugin_fault(&mut runtime.plugin_faults, &fault);
+        Ok(())
+    }
+
+    fn progress_snapshot(&self) -> ScanProgressSnapshot {
+        self.inner.telemetry.snapshot()
+    }
+
+    fn finalize(&self) -> Result<ScanSummary, SinkError> {
+        let wal_mutex = self.inner.ensure_writable()?;
+        {
+            let wal = wal_mutex.lock().unwrap_or_else(PoisonError::into_inner);
+            wal.sync()?;
+        }
+
+        let current_status = self.meta().status;
+        if matches!(
+            current_status,
+            ScanLifecycleState::Running | ScanLifecycleState::Resumed { .. }
+        ) {
+            self.record_state_transition(ScanLifecycleState::Completed)?;
+        }
+
+        let snapshot = self.inner.telemetry.snapshot();
+        let runtime = self
+            .inner
+            .runtime
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+
+        let mut affected_objects = 0u64;
+        let mut clean_objects = 0u64;
+        let mut skipped_objects = 0u64;
+        let mut errored_objects = 0u64;
+        let mut total_occurrences = 0u64;
+
+        for object_id in runtime.completed_uri_to_id.values() {
+            if let Some(summary) = runtime.completed_objects.get(object_id) {
+                match summary.status {
+                    ObjectStatus::Affected => affected_objects = affected_objects.saturating_add(1),
+                    ObjectStatus::Clean => clean_objects = clean_objects.saturating_add(1),
+                    ObjectStatus::Skipped => skipped_objects = skipped_objects.saturating_add(1),
+                    ObjectStatus::Errored => errored_objects = errored_objects.saturating_add(1),
+                }
+                total_occurrences = total_occurrences.saturating_add(summary.occurrence_count);
+            }
+        }
+
+        Ok(ScanSummary {
+            stats: snapshot.stats,
+            affected_objects,
+            clean_objects,
+            skipped_objects,
+            errored_objects,
+            total_occurrences,
+            plugin_faults: runtime.plugin_faults.values().cloned().collect(),
+            byte_progress_ratio: snapshot.byte_progress_ratio,
+        })
+    }
+
+    fn close(&self) {
+        self.inner.closed.store(true, Ordering::Release);
+        if let Some(wal_mutex) = &self.inner.wal {
+            let wal = wal_mutex.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = wal.sync();
+        }
+        self.inner.governor.close_pool(PoolKind::FindingsStream);
+    }
+
+    fn record_giant_file_checkpoint(
+        &self,
+        checkpoint: &GiantFileCheckpoint,
+    ) -> Result<(), SinkError> {
+        let wal_mutex = self.inner.ensure_writable()?;
+        let recorded_epoch = self.epoch();
+        let mut runtime = self
+            .inner
+            .runtime
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let occ_refs = runtime
+            .staged_occ_refs
+            .get(&checkpoint.object_id)
+            .cloned()
+            .unwrap_or_default();
+        let mut wal = wal_mutex.lock().unwrap_or_else(PoisonError::into_inner);
+        wal.append(&WalRecord::GiantFileCheckpoint {
+            checkpoint: checkpoint.clone(),
+            occ_refs: occ_refs.clone(),
+        })?;
+        wal.sync()?;
+        runtime.pending_giant.insert(
+            checkpoint.source_uri.clone(),
+            PendingGiantEntry {
+                recorded_epoch,
+                checkpoint: checkpoint.clone(),
+                occ_refs,
+            },
+        );
+        runtime.next_object_id = runtime
+            .next_object_id
+            .max(checkpoint.object_id.saturating_add(1));
+        Ok(())
+    }
+
+    fn discard_staged_object(&self, object_id: u64) -> Result<(), SinkError> {
+        let _ = self.inner.ensure_writable()?;
+        let mut runtime = self
+            .inner
+            .runtime
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        runtime.staged_occ_refs.remove(&object_id);
+        let next_gen = runtime.discard_generation(object_id).saturating_add(1);
+        runtime.discard_generations.insert(object_id, next_gen);
+        self.inner.discard_seq.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    fn record_state_transition(&self, state: ScanLifecycleState) -> Result<(), SinkError> {
+        self.record_state_transition_at(state, now_unix_ns())
+    }
+}

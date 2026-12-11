@@ -233,6 +233,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ads-store"
+version = "0.1.0"
+dependencies = [
+ "ads-mem",
+ "ads-sink",
+ "ads-types",
+ "ciborium",
+ "crc32c",
+ "getrandom 0.4.4",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "zstd",
+]
+
+[[package]]
 name = "ads-types"
 version = "0.1.0"
 dependencies = [
