@@ -183,6 +183,20 @@ impl ExtractorRegistry {
         }
     }
 
+    /// Creates an [`ExtractorRegistry`] pre-populated with all built-in pure-Rust extractors.
+    #[must_use]
+    pub fn with_builtin_extractors() -> Self {
+        let mut registry = Self::new();
+        registry.register_builtin_extractors();
+        registry
+    }
+
+    /// Registers all built-in pure-Rust extractors (`builtin.text`, `builtin.csv`, ...).
+    pub fn register_builtin_extractors(&mut self) {
+        self.register(Arc::new(crate::text::TextExtractor::new()));
+        self.register(Arc::new(crate::csv::CsvExtractor::new()));
+    }
+
     /// Registers (or replaces by `capabilities().id`) a [`FormatExtractor`].
     pub fn register(&mut self, extractor: Arc<dyn FormatExtractor>) {
         let capabilities = extractor.capabilities();

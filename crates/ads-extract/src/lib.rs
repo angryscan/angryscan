@@ -5,15 +5,21 @@
 
 pub mod context;
 pub mod contracts;
+pub mod csv;
 pub mod emitter;
 pub mod registry;
 pub mod source;
+pub mod text;
 
 pub use context::{CancelToken, ExtractContext};
 pub use contracts::{
     ChildStreamData, EscalateReason, ExtractError, ExtractEvent, ExtractOutcome,
     ExtractRouteOutcome, ExtractorCapabilities, ExtractorTier, FormatExtractor, OwnedRecordField,
     ProbeMatch,
+};
+pub use csv::{
+    CsvExtractor, MAX_QUOTED_FIELD_BYTES, ParsedCsvRow, SPECULATIVE_STRIPE_THRESHOLD, STRIPE_SIZE,
+    SpeculativeStripeScan, StripeQuoteState,
 };
 pub use emitter::{AttemptEmitter, ExtractSink};
 pub use registry::{
@@ -23,4 +29,9 @@ pub use registry::{
 pub use source::{
     DEFAULT_SEQUENTIAL_REPLAY_CAP, ExtractInput, PROBE_HEAD_MAX_BYTES, ProbeInfo,
     RandomAccessSource,
+};
+pub use text::{
+    DecodedTextChunk, DetectedSample, OffsetMap, TEXT_CHUNK_BYTES, TextEncoding, TextExtractor,
+    UTF8_BAD_BYTE_MARKER, decode_chunk_with_map, decode_slice_with_map, detect_text_encoding,
+    is_binary_sample, sanitize_utf8_with_sub,
 };

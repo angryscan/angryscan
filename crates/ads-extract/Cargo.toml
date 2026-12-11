@@ -15,6 +15,10 @@ ads-mem = { version = "0.1.0", path = "../ads-mem" }
 ads-plugin = { version = "0.1.0", path = "../ads-plugin" }
 ads-sink = { version = "0.1.0", path = "../ads-sink" }
 ads-types = { version = "0.1.0", path = "../ads-types" }
+chardetng = "0.1"
+encoding_rs = "0.8"
+memchr = "2"
+simdutf8 = "0.1"
 
 [lints]
 workspace = true

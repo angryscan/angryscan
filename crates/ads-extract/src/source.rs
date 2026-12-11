@@ -4,6 +4,11 @@ use std::fmt;
 use std::io;
 use std::sync::Arc;
 
+use ads_types::ReadPlan;
+
+use crate::context::ExtractContext;
+use crate::contracts::ExtractError;
+
 /// Maximum number of leading bytes inspected during format magic probing (`8 KiB`).
 pub const PROBE_HEAD_MAX_BYTES: usize = 8 * 1024;
 
@@ -488,5 +493,57 @@ impl<'a> ProbeInfo<'a> {
         let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
         let (stem, ext) = base.rsplit_once('.')?;
         (!stem.is_empty() && !ext.is_empty()).then_some(ext)
+    }
+}
+
+pub(crate) fn fast_scan_byte_cap(read_plan: ReadPlan) -> Result<Option<u64>, ExtractError> {
+    match read_plan {
+        ReadPlan::Full => Ok(None),
+        ReadPlan::FastScan {
+            num_windows,
+            window_size,
+            ..
+        } => {
+            if num_windows == 0 || window_size == 0 {
+                return Err(ExtractError::Corrupt(String::from(
+                    "FastScan requires both num_windows > 0 and window_size > 0",
+                )));
+            }
+            Ok(Some(
+                u64::try_from(num_windows)
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(window_size),
+            ))
+        }
+    }
+}
+
+pub(crate) fn read_up_to(
+    reader: &mut dyn io::Read,
+    limit: usize,
+    out: &mut Vec<u8>,
+    ctx: &ExtractContext<'_>,
+) -> Result<bool, ExtractError> {
+    let mut buf = [0u8; 4096];
+    while out.len() < limit {
+        ctx.check_cancelled()?;
+        let to_read = (limit - out.len()).min(buf.len());
+        match reader.read(&mut buf[..to_read]) {
+            Ok(0) => return Ok(true),
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn read_chunk(reader: &mut dyn io::Read, buf: &mut [u8]) -> Result<usize, ExtractError> {
+    loop {
+        match reader.read(buf) {
+            Ok(n) => return Ok(n),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err.into()),
+        }
     }
 }
