@@ -374,6 +374,10 @@ impl ScanStore {
         &self.inner.scan_dir
     }
 
+    pub(crate) fn distinct_dir(&self) -> &Path {
+        &self.inner.distinct_dir
+    }
+
     /// Returns a snapshot of `ScanMeta`.
     #[must_use]
     pub fn meta(&self) -> ScanMeta {

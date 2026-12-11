@@ -28,8 +28,8 @@ pub(crate) use runs::{
     write_run_file,
 };
 pub(crate) use segment::{
-    iter_distinct_values_in_dir, lookup_distinct_value_in_dir, read_distinct_index,
-    read_distinct_partition_in_dir, verify_distinct_store_intact,
+    DistinctPartitionStream, iter_distinct_values_in_dir, lookup_distinct_value_in_dir,
+    read_distinct_index, read_distinct_partition_in_dir, verify_distinct_store_intact,
 };
 
 /// Number of hash partitions for external `DistinctValue` spill-merge (`0..64`).

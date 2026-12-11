@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod analytics;
 pub mod distinct;
 pub mod index;
 pub mod meta;
@@ -10,6 +11,14 @@ mod state;
 pub mod store;
 pub mod wal;
 mod worker;
+
+pub use analytics::{
+    CooccurrenceMatrix, CooccurrencePair, DEFAULT_INTERSECTION_SAMPLE_LIMIT,
+    DetectorFormatHeatmap, DiffOptions, FacetCounts, HeatmapCell, IntersectionResult, ObjectFilter,
+    ObjectPageRequest, ObjectPageResponse, ObjectRow, ObjectSort, PathDiff, PathDiffItem,
+    PersistingLeakEntry, PersistingPathDiff, ScanDiff, TreemapNode, TreemapResult, ValueDiff,
+    ValueDiffStatus, ValueLeakEntry, diff_scans, diff_scans_with_options,
+};
 
 pub use distinct::{
     DISTINCT_PARTITIONS, DistinctIndexSummary, DistinctPartitionMeta, StoredDistinctValue,

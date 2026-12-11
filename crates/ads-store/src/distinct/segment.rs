@@ -542,3 +542,50 @@ pub(crate) fn iter_distinct_values_in_dir(
     }
     Ok(out)
 }
+
+/// Streaming forward reader over a single sorted `distinct/p{partition:02}.seg` partition.
+pub(crate) struct DistinctPartitionStream {
+    reader: BufReader<File>,
+    remaining_entries: u64,
+    remaining_data: u64,
+}
+
+impl DistinctPartitionStream {
+    pub(crate) fn open(distinct_dir: &Path, partition: usize) -> Result<Self, SinkError> {
+        if partition >= DISTINCT_PARTITIONS {
+            return Err(SinkError::Io(format!(
+                "distinct partition {partition} out of range 0..{DISTINCT_PARTITIONS}"
+            )));
+        }
+        let path = distinct_dir.join(format!("p{partition:02}.seg"));
+        let mut file = File::open(&path)?;
+        let header = read_segment_header(&mut file, partition)?;
+        file.seek(SeekFrom::Start(DISTINCT_SEG_HEADER_BYTES))?;
+        let remaining_data = header.index_offset - DISTINCT_SEG_HEADER_BYTES;
+        Ok(Self {
+            reader: BufReader::new(file),
+            remaining_entries: header.entry_count,
+            remaining_data,
+        })
+    }
+
+    pub(crate) fn next_entry(&mut self) -> Result<Option<StoredDistinctValue>, SinkError> {
+        if self.remaining_entries == 0 {
+            if self.remaining_data != 0 {
+                return Err(SinkError::Io(String::from(
+                    "distinct segment has trailing unparsed bytes in data section",
+                )));
+            }
+            return Ok(None);
+        }
+        let (entry, consumed) = read_segment_entry_at(&mut self.reader, self.remaining_data)?;
+        self.remaining_data = self.remaining_data.saturating_sub(consumed);
+        self.remaining_entries -= 1;
+        if self.remaining_entries == 0 && self.remaining_data != 0 {
+            return Err(SinkError::Io(String::from(
+                "distinct segment has trailing unparsed bytes in data section",
+            )));
+        }
+        Ok(Some(entry))
+    }
+}
