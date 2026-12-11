@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
 use ads_mem::{BufferLease, LeaseOutcome};
@@ -641,16 +641,21 @@ impl FormatExtractor for XlsxExtractor {
             )?;
             estimated |= parallel_truncated;
         } else {
+            let abort = AtomicBool::new(false);
             for (idx, sheet) in selected_sheets.iter().enumerate() {
-                let truncated = extract_single_xlsx_sheet(
+                let SheetExtractOutcome::Done { truncated } = extract_single_xlsx_sheet(
                     archive,
                     sheet,
                     &sst,
                     quota,
                     ctx,
                     per_sheet_cap,
+                    &abort,
                     &mut |batch| emitter.emit(ExtractEvent::RecordBatch { fields: batch }),
-                )?;
+                )?
+                else {
+                    return Err(ExtractError::Cancelled);
+                };
                 estimated |= truncated;
                 emitter.emit(ExtractEvent::Progress {
                     scanned_bytes_delta: sheet.compressed_size,
@@ -738,6 +743,7 @@ fn resolve_xlsx_sheets(
         xml.config_mut().check_end_names = true;
         let mut buf = Vec::with_capacity(2048);
         let mut sheet_ordinal = 0usize;
+        let mut xml_depth = 0usize;
 
         loop {
             ctx.check_cancelled()?;
@@ -745,37 +751,36 @@ fn resolve_xlsx_sheets(
             buf.clear();
             match xml.read_event_into(&mut buf) {
                 Ok(Event::Eof) => break,
-                Ok(Event::Start(ref s) | Event::Empty(ref s))
-                    if s.local_name().as_ref() == b"sheet" =>
-                {
-                    sheet_ordinal += 1;
-                    let dec = xml.decoder();
-                    let mut name = None;
-                    let mut rid = None;
-                    for attr_res in s.attributes().with_checks(false) {
-                        let attr = attr_res.map_err(|e| ExtractError::Corrupt(e.to_string()))?;
-                        let key_local = attr.key.local_name();
-                        if key_local.as_ref() == b"name" {
-                            name = Some(decode_attr_value(&attr.value, dec)?);
-                        } else if key_local.as_ref() == b"id" {
-                            rid = Some(decode_attr_value(&attr.value, dec)?);
-                        }
+                Ok(Event::Start(ref s)) => {
+                    xml_depth += 1;
+                    if xml_depth > MAX_XML_DEPTH {
+                        return Err(ExtractError::Corrupt(String::from(
+                            "XLSX workbook.xml nesting depth exceeds limit",
+                        )));
                     }
-                    let sheet_name = name.unwrap_or_else(|| format!("Sheet{sheet_ordinal}"));
-                    let candidate_path = rid
-                        .as_deref()
-                        .and_then(|id| rels_map.get(id).cloned())
-                        .unwrap_or_else(|| format!("xl/worksheets/sheet{sheet_ordinal}.xml"));
-
-                    if let Some(entry) = find_zip_entry(archive, &candidate_path)
-                        && is_supported_zip_entry(entry)
-                    {
-                        targets.push(SheetTarget {
-                            sheet_name,
-                            zip_path: entry.name.clone(),
-                            compressed_size: entry.compressed_size,
-                        });
+                    if s.local_name().as_ref() == b"sheet" {
+                        push_xlsx_sheet_target(
+                            s,
+                            xml.decoder(),
+                            archive,
+                            &rels_map,
+                            &mut sheet_ordinal,
+                            &mut targets,
+                        )?;
                     }
+                }
+                Ok(Event::Empty(ref s)) if s.local_name().as_ref() == b"sheet" => {
+                    push_xlsx_sheet_target(
+                        s,
+                        xml.decoder(),
+                        archive,
+                        &rels_map,
+                        &mut sheet_ordinal,
+                        &mut targets,
+                    )?;
+                }
+                Ok(Event::End(_)) => {
+                    xml_depth = xml_depth.saturating_sub(1);
                 }
                 Ok(_) => {}
                 Err(err) => {
@@ -835,6 +840,7 @@ fn parse_workbook_rels(
     let mut xml = Reader::from_reader(BufReader::with_capacity(16 * 1024, reader));
     xml.config_mut().check_end_names = true;
     let mut buf = Vec::with_capacity(1024);
+    let mut xml_depth = 0usize;
 
     loop {
         ctx.check_cancelled()?;
@@ -842,23 +848,22 @@ fn parse_workbook_rels(
         buf.clear();
         match xml.read_event_into(&mut buf) {
             Ok(Event::Eof) => break,
-            Ok(Event::Start(ref s) | Event::Empty(ref s))
-                if s.local_name().as_ref() == b"Relationship" =>
-            {
-                let dec = xml.decoder();
-                let mut id = None;
-                let mut target = None;
-                for attr_res in s.attributes().with_checks(false) {
-                    let attr = attr_res.map_err(|e| ExtractError::Corrupt(e.to_string()))?;
-                    match attr.key.local_name().as_ref() {
-                        b"Id" => id = Some(decode_attr_value(&attr.value, dec)?),
-                        b"Target" => target = Some(decode_attr_value(&attr.value, dec)?),
-                        _ => {}
-                    }
+            Ok(Event::Start(ref s)) => {
+                xml_depth += 1;
+                if xml_depth > MAX_XML_DEPTH {
+                    return Err(ExtractError::Corrupt(String::from(
+                        "XLSX workbook.xml.rels nesting depth exceeds limit",
+                    )));
                 }
-                if let (Some(rel_id), Some(raw_target)) = (id, target) {
-                    map.insert(rel_id, normalize_xl_target(&raw_target));
+                if s.local_name().as_ref() == b"Relationship" {
+                    insert_workbook_rel(s, xml.decoder(), &mut map)?;
                 }
+            }
+            Ok(Event::Empty(ref s)) if s.local_name().as_ref() == b"Relationship" => {
+                insert_workbook_rel(s, xml.decoder(), &mut map)?;
+            }
+            Ok(Event::End(_)) => {
+                xml_depth = xml_depth.saturating_sub(1);
             }
             Ok(_) => {}
             Err(err) => {
@@ -870,6 +875,65 @@ fn parse_workbook_rels(
     }
 
     Ok(map)
+}
+
+fn push_xlsx_sheet_target(
+    tag: &BytesStart<'_>,
+    dec: quick_xml::encoding::Decoder,
+    archive: &ZipArchive,
+    rels_map: &HashMap<String, String>,
+    sheet_ordinal: &mut usize,
+    targets: &mut Vec<SheetTarget>,
+) -> Result<(), ExtractError> {
+    *sheet_ordinal += 1;
+    let mut name = None;
+    let mut rid = None;
+    for attr_res in tag.attributes().with_checks(false) {
+        let attr = attr_res.map_err(|e| ExtractError::Corrupt(e.to_string()))?;
+        let key_local = attr.key.local_name();
+        if key_local.as_ref() == b"name" {
+            name = Some(decode_attr_value(&attr.value, dec)?);
+        } else if key_local.as_ref() == b"id" {
+            rid = Some(decode_attr_value(&attr.value, dec)?);
+        }
+    }
+    let sheet_name = name.unwrap_or_else(|| format!("Sheet{sheet_ordinal}"));
+    let candidate_path = rid
+        .as_deref()
+        .and_then(|id| rels_map.get(id).cloned())
+        .unwrap_or_else(|| format!("xl/worksheets/sheet{sheet_ordinal}.xml"));
+
+    if let Some(entry) = find_zip_entry(archive, &candidate_path)
+        && is_supported_zip_entry(entry)
+    {
+        targets.push(SheetTarget {
+            sheet_name,
+            zip_path: entry.name.clone(),
+            compressed_size: entry.compressed_size,
+        });
+    }
+    Ok(())
+}
+
+fn insert_workbook_rel(
+    tag: &BytesStart<'_>,
+    dec: quick_xml::encoding::Decoder,
+    map: &mut HashMap<String, String>,
+) -> Result<(), ExtractError> {
+    let mut id = None;
+    let mut target = None;
+    for attr_res in tag.attributes().with_checks(false) {
+        let attr = attr_res.map_err(|e| ExtractError::Corrupt(e.to_string()))?;
+        match attr.key.local_name().as_ref() {
+            b"Id" => id = Some(decode_attr_value(&attr.value, dec)?),
+            b"Target" => target = Some(decode_attr_value(&attr.value, dec)?),
+            _ => {}
+        }
+    }
+    if let (Some(rel_id), Some(raw_target)) = (id, target) {
+        map.insert(rel_id, normalize_xl_target(&raw_target));
+    }
+    Ok(())
 }
 
 fn normalize_xl_target(raw: &str) -> String {
@@ -891,6 +955,11 @@ enum ParallelSheetMsg {
     SheetDone { compressed_size: u64, truncated: bool },
 }
 
+enum SheetExtractOutcome {
+    Done { truncated: bool },
+    Aborted,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn extract_xlsx_sheets_parallel(
     archive: &ZipArchive,
@@ -904,6 +973,7 @@ fn extract_xlsx_sheets_parallel(
 ) -> Result<bool, ExtractError> {
     let worker_count = sheets.len().min(cpu_threads).min(MAX_PARALLEL_XLSX_WORKERS);
     let next_idx = AtomicUsize::new(0);
+    let abort = AtomicBool::new(false);
     let total_u64 = u64::try_from(sheets.len()).unwrap_or(u64::MAX);
     let (tx, rx) = mpsc::sync_channel::<Result<ParallelSheetMsg, ExtractError>>(32);
 
@@ -915,8 +985,12 @@ fn extract_xlsx_sheets_parallel(
         for _ in 0..worker_count {
             let tx_w = tx.clone();
             let next_ref = &next_idx;
+            let abort_ref = &abort;
             scope.spawn(move || {
                 loop {
+                    if abort_ref.load(Ordering::Relaxed) {
+                        break;
+                    }
                     let idx = next_ref.fetch_add(1, Ordering::Relaxed);
                     let Some(sheet) = sheets.get(idx) else {
                         break;
@@ -928,13 +1002,14 @@ fn extract_xlsx_sheets_parallel(
                         quota,
                         ctx,
                         per_sheet_cap,
+                        abort_ref,
                         &mut |batch| {
                             tx_w.send(Ok(ParallelSheetMsg::Batch(batch)))
                                 .map_err(|_| ExtractError::Cancelled)
                         },
                     );
                     match res {
-                        Ok(truncated) => {
+                        Ok(SheetExtractOutcome::Done { truncated }) => {
                             if tx_w
                                 .send(Ok(ParallelSheetMsg::SheetDone {
                                     compressed_size: sheet.compressed_size,
@@ -945,7 +1020,9 @@ fn extract_xlsx_sheets_parallel(
                                 break;
                             }
                         }
+                        Ok(SheetExtractOutcome::Aborted) => break,
                         Err(err) => {
+                            abort_ref.store(true, Ordering::Relaxed);
                             let _ = tx_w.send(Err(err));
                             break;
                         }
@@ -960,6 +1037,7 @@ fn extract_xlsx_sheets_parallel(
                 Ok(ParallelSheetMsg::Batch(fields)) => {
                     if let Err(err) = emitter.emit(ExtractEvent::RecordBatch { fields }) {
                         first_err.get_or_insert(err);
+                        abort.store(true, Ordering::Relaxed);
                         break;
                     }
                 }
@@ -974,11 +1052,13 @@ fn extract_xlsx_sheets_parallel(
                         structural: Some((StructuralUnit::Sheets, done_sheets, Some(total_u64))),
                     }) {
                         first_err.get_or_insert(err);
+                        abort.store(true, Ordering::Relaxed);
                         break;
                     }
                 }
                 Err(err) => {
                     first_err.get_or_insert(err);
+                    abort.store(true, Ordering::Relaxed);
                     break;
                 }
             }
@@ -1006,6 +1086,7 @@ enum CellCapturePhase {
     InlineStrText,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_single_xlsx_sheet<F>(
     archive: &ZipArchive,
     sheet: &SheetTarget,
@@ -1013,16 +1094,20 @@ fn extract_single_xlsx_sheet<F>(
     quota: &ContainerQuotaState,
     ctx: &ExtractContext<'_>,
     byte_cap: Option<u64>,
+    abort: &AtomicBool,
     emit_batch: &mut F,
-) -> Result<bool, ExtractError>
+) -> Result<SheetExtractOutcome, ExtractError>
 where
     F: FnMut(Vec<OwnedRecordField>) -> Result<(), ExtractError>,
 {
     ctx.check_cancelled()?;
+    if abort.load(Ordering::Relaxed) {
+        return Ok(SheetExtractOutcome::Aborted);
+    }
     quota.tripwire.check()?;
 
     let Some(entry) = find_zip_entry(archive, &sheet.zip_path) else {
-        return Ok(false);
+        return Ok(SheetExtractOutcome::Done { truncated: false });
     };
     if !is_supported_zip_entry(entry) {
         return Err(ExtractError::Corrupt(format!(
@@ -1049,6 +1134,9 @@ where
 
     loop {
         ctx.check_cancelled()?;
+        if abort.load(Ordering::Relaxed) {
+            return Ok(SheetExtractOutcome::Aborted);
+        }
         quota.tripwire.check()?;
         buf.clear();
 
@@ -1079,7 +1167,7 @@ where
         }
     }
 
-    Ok(truncated)
+    Ok(SheetExtractOutcome::Done { truncated })
 }
 
 struct XlsxSheetState<'a> {

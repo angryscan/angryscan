@@ -2,12 +2,12 @@
 //! identifying encrypted OOXML (`EncryptedPackage`) without C/C++ dependencies.
 
 use std::collections::HashSet;
+use std::io::{self, Read};
 
 use ads_sink::SkipReason;
 
 use crate::archive::{
     CONTAINER_PROBE_PRIORITY, ContainerQuotaState, acquire_root_admission_if_needed,
-    materialize_zip_source,
 };
 use crate::context::ExtractContext;
 use crate::contracts::{
@@ -16,7 +16,7 @@ use crate::contracts::{
 };
 use crate::emitter::AttemptEmitter;
 use crate::office::is_ole2_magic;
-use crate::source::{ExtractInput, ProbeInfo, RandomAccessSource};
+use crate::source::{DEFAULT_SEQUENTIAL_REPLAY_CAP, ExtractInput, ProbeInfo};
 
 const OLE2_HEADER_MIN_LEN: usize = 512;
 const MAXREGSECT: u32 = 0xFFFF_FFFA;
@@ -68,8 +68,7 @@ impl FormatExtractor for Ole2Extractor {
         ctx.check_cancelled()?;
         let _admission_permit = acquire_root_admission_if_needed(ctx)?;
         let _quota = ContainerQuotaState::from_context(ctx)?;
-        let source = materialize_zip_source(input, ctx)?;
-        if ole2_has_encrypted_package(source.as_ref(), ctx)? {
+        if ole2_has_encrypted_package(input, ctx)? {
             return Ok(ExtractOutcome::Skipped(SkipReason::Encrypted));
         }
         Ok(ExtractOutcome::Escalate(EscalateReason::FormatSpecific {
@@ -79,18 +78,144 @@ impl FormatExtractor for Ole2Extractor {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadRangeOutcome {
+    Complete,
+    Eof(usize),
+    CapExceeded,
+}
+
+enum Ole2ByteSource<'a, 'b> {
+    RandomAccess {
+        input: &'a ExtractInput<'b>,
+        file_len: u64,
+    },
+    Sequential {
+        input: &'a mut ExtractInput<'b>,
+        buf: Vec<u8>,
+        eof: bool,
+        cap: usize,
+    },
+}
+
+impl<'a, 'b> Ole2ByteSource<'a, 'b> {
+    fn from_input(input: &'a mut ExtractInput<'b>) -> Self {
+        if input.is_random_access() {
+            let file_len = input.known_len().unwrap_or(0);
+            Self::RandomAccess { input, file_len }
+        } else {
+            Self::Sequential {
+                input,
+                buf: Vec::new(),
+                eof: false,
+                cap: DEFAULT_SEQUENTIAL_REPLAY_CAP,
+            }
+        }
+    }
+
+    fn known_file_len(&self) -> Option<u64> {
+        match self {
+            Self::RandomAccess { file_len, .. } => Some(*file_len),
+            Self::Sequential {
+                input, buf, eof, ..
+            } => {
+                if *eof {
+                    Some(u64::try_from(buf.len()).unwrap_or(u64::MAX))
+                } else {
+                    input.known_len()
+                }
+            }
+        }
+    }
+
+    fn read_into(
+        &mut self,
+        offset: u64,
+        dst: &mut [u8],
+        ctx: &ExtractContext<'_>,
+    ) -> Result<ReadRangeOutcome, ExtractError> {
+        if dst.is_empty() {
+            return Ok(ReadRangeOutcome::Complete);
+        }
+        match self {
+            Self::RandomAccess { input, file_len } => {
+                if offset >= *file_len {
+                    return Ok(ReadRangeOutcome::Eof(0));
+                }
+                let avail = usize::try_from(*file_len - offset)
+                    .unwrap_or(dst.len())
+                    .min(dst.len());
+                input.read_exact_at(offset, &mut dst[..avail])?;
+                if avail < dst.len() {
+                    Ok(ReadRangeOutcome::Eof(avail))
+                } else {
+                    Ok(ReadRangeOutcome::Complete)
+                }
+            }
+            Self::Sequential {
+                input,
+                buf,
+                eof,
+                cap,
+            } => {
+                let Some(end_u64) = offset.checked_add(u64::try_from(dst.len()).unwrap_or(u64::MAX))
+                else {
+                    return Ok(ReadRangeOutcome::CapExceeded);
+                };
+                let Ok(end) = usize::try_from(end_u64) else {
+                    return Ok(ReadRangeOutcome::CapExceeded);
+                };
+                if end > *cap && !*eof {
+                    return Ok(ReadRangeOutcome::CapExceeded);
+                }
+
+                let target_end = end.min(*cap);
+                let mut tmp = [0u8; 8192];
+                while buf.len() < target_end && !*eof {
+                    ctx.check_cancelled()?;
+                    let to_read = (target_end - buf.len()).min(tmp.len());
+                    match input.read(&mut tmp[..to_read]) {
+                        Ok(0) => *eof = true,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+
+                let start = usize::try_from(offset).unwrap_or(usize::MAX);
+                if start >= buf.len() {
+                    return Ok(ReadRangeOutcome::Eof(0));
+                }
+                let avail = (buf.len() - start).min(dst.len());
+                dst[..avail].copy_from_slice(&buf[start..start + avail]);
+                if avail < dst.len() {
+                    Ok(ReadRangeOutcome::Eof(avail))
+                } else {
+                    Ok(ReadRangeOutcome::Complete)
+                }
+            }
+        }
+    }
+}
+
 fn ole2_has_encrypted_package(
-    source: &dyn RandomAccessSource,
+    input: &mut ExtractInput<'_>,
     ctx: &ExtractContext<'_>,
 ) -> Result<bool, ExtractError> {
-    let file_len = source.len();
-    if file_len < OLE2_HEADER_MIN_LEN as u64 {
+    let mut source = Ole2ByteSource::from_input(input);
+    if let Some(file_len) = source.known_file_len()
+        && file_len < OLE2_HEADER_MIN_LEN as u64
+    {
         return Err(ExtractError::Corrupt(String::from(
             "OLE2 file is smaller than 512-byte header",
         )));
     }
     let mut header = [0u8; OLE2_HEADER_MIN_LEN];
-    source.read_exact_at(0, &mut header)?;
+    if source.read_into(0, &mut header, ctx)? != ReadRangeOutcome::Complete {
+        return Err(ExtractError::Corrupt(String::from(
+            "OLE2 file is smaller than 512-byte header",
+        )));
+    }
     if !is_ole2_magic(&header) {
         return Err(ExtractError::Corrupt(String::from(
             "invalid OLE2 Compound Binary File signature",
@@ -124,13 +249,11 @@ fn ole2_has_encrypted_package(
         let Some(offset) = sector_byte_offset(dir_sector, sector_size) else {
             break;
         };
-        if offset >= file_len {
-            break;
-        }
-        let avail = usize::try_from(file_len - offset)
-            .unwrap_or(sector_size)
-            .min(sector_size);
-        source.read_exact_at(offset, &mut sector_buf[..avail])?;
+        let avail = match source.read_into(offset, &mut sector_buf, ctx)? {
+            ReadRangeOutcome::Complete => sector_size,
+            ReadRangeOutcome::Eof(0) | ReadRangeOutcome::CapExceeded => break,
+            ReadRangeOutcome::Eof(n) => n,
+        };
 
         for entry in sector_buf[..avail].chunks_exact(128) {
             let object_type = entry[66];
@@ -144,13 +267,13 @@ fn ole2_has_encrypted_package(
         }
 
         let Some(next) = read_next_fat_sector(
-            source,
-            file_len,
+            &mut source,
             &header,
             first_difat_sector,
             num_difat_sectors,
             sector_size,
             dir_sector,
+            ctx,
         )?
         else {
             break;
@@ -191,13 +314,13 @@ fn matches_utf16le_name(name_bytes: &[u8], expected_ascii: &[u8]) -> bool {
 }
 
 fn read_next_fat_sector(
-    source: &dyn RandomAccessSource,
-    file_len: u64,
+    source: &mut Ole2ByteSource<'_, '_>,
     header: &[u8; OLE2_HEADER_MIN_LEN],
     first_difat_sector: u32,
     num_difat_sectors: u32,
     sector_size: usize,
     sector_id: u32,
+    ctx: &ExtractContext<'_>,
 ) -> Result<Option<u32>, ExtractError> {
     let entries_per_fat = u32::try_from(sector_size / 4).unwrap_or(128);
     let fat_index = sector_id / entries_per_fat;
@@ -205,12 +328,12 @@ fn read_next_fat_sector(
 
     let Some(fat_sector_id) = resolve_fat_sector_id(
         source,
-        file_len,
         header,
         first_difat_sector,
         num_difat_sectors,
         sector_size,
         fat_index,
+        ctx,
     )?
     else {
         return Ok(None);
@@ -222,22 +345,21 @@ fn read_next_fat_sector(
         return Ok(None);
     };
     let entry_off = fat_base.saturating_add(u64::try_from(entry_index * 4).unwrap_or(u64::MAX));
-    if entry_off.saturating_add(4) > file_len {
+    let mut raw = [0u8; 4];
+    if source.read_into(entry_off, &mut raw, ctx)? != ReadRangeOutcome::Complete {
         return Ok(None);
     }
-    let mut raw = [0u8; 4];
-    source.read_exact_at(entry_off, &mut raw)?;
     Ok(Some(u32::from_le_bytes(raw)))
 }
 
 fn resolve_fat_sector_id(
-    source: &dyn RandomAccessSource,
-    file_len: u64,
+    source: &mut Ole2ByteSource<'_, '_>,
     header: &[u8; OLE2_HEADER_MIN_LEN],
     first_difat_sector: u32,
     num_difat_sectors: u32,
     sector_size: usize,
     fat_index: u32,
+    ctx: &ExtractContext<'_>,
 ) -> Result<Option<u32>, ExtractError> {
     if fat_index < 109 {
         let off = 76 + usize::try_from(fat_index).unwrap_or(0) * 4;
@@ -261,25 +383,32 @@ fn resolve_fat_sector_id(
     let mut visited = HashSet::new();
 
     for _ in 0..max_hops {
+        ctx.check_cancelled()?;
         if difat_sec > MAXREGSECT || !visited.insert(difat_sec) {
             return Ok(None);
         }
         let Some(base) = sector_byte_offset(difat_sec, sector_size) else {
             return Ok(None);
         };
-        if base.saturating_add(u64::try_from(sector_size).unwrap_or(u64::MAX)) > file_len {
+        if let Some(file_len) = source.known_file_len()
+            && base.saturating_add(u64::try_from(sector_size).unwrap_or(u64::MAX)) > file_len
+        {
             return Ok(None);
         }
         if remaining < difat_slots_per_sector {
             let slot_off = base.saturating_add(u64::from(remaining) * 4);
             let mut raw = [0u8; 4];
-            source.read_exact_at(slot_off, &mut raw)?;
+            if source.read_into(slot_off, &mut raw, ctx)? != ReadRangeOutcome::Complete {
+                return Ok(None);
+            }
             return Ok(Some(u32::from_le_bytes(raw)));
         }
         remaining -= difat_slots_per_sector;
         let next_off = base.saturating_add(u64::try_from(sector_size - 4).unwrap_or(0));
         let mut raw = [0u8; 4];
-        source.read_exact_at(next_off, &mut raw)?;
+        if source.read_into(next_off, &mut raw, ctx)? != ReadRangeOutcome::Complete {
+            return Ok(None);
+        }
         difat_sec = u32::from_le_bytes(raw);
     }
 

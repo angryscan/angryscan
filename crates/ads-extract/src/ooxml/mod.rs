@@ -8,16 +8,10 @@ mod xlsx;
 use crate::archive::QuotaLimitedReader;
 use crate::context::ExtractContext;
 use crate::contracts::ExtractError;
-use crate::office::map_xml_error;
+use crate::office::{has_xml_ext, map_xml_error};
 
 pub use text_parts::{DocxExtractor, PptxExtractor};
 pub use xlsx::{SharedStringTable, XlsxExtractor};
-
-pub(crate) fn has_xml_ext(name: &str) -> bool {
-    std::path::Path::new(name)
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("xml"))
-}
 
 pub(crate) fn classify_quota_xml_error<R: std::io::Read>(
     err: quick_xml::Error,

@@ -74,6 +74,7 @@ const MARKER_WORD: u8 = 1 << 1;
 const MARKER_PPT: u8 = 1 << 2;
 const MARKER_CONTENT_XML: u8 = 1 << 3;
 const MARKER_SAW_EOCD: u8 = 1 << 4;
+const MARKER_CONTENT_TYPES: u8 = 1 << 5;
 
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct ZipProbeMarkers {
@@ -90,12 +91,6 @@ impl ZipProbeMarkers {
     #[inline]
     fn set_flag(&mut self, mask: u8) {
         self.flags |= mask;
-    }
-
-    #[must_use]
-    pub(crate) fn has_any_specialized_marker(self) -> bool {
-        self.has_flag(MARKER_XL | MARKER_WORD | MARKER_PPT | MARKER_CONTENT_XML)
-            || self.odf_mime.is_some()
     }
 }
 
@@ -196,13 +191,42 @@ fn parse_valid_zip_name(bytes: &[u8]) -> Option<&str> {
     std::str::from_utf8(bytes).ok()
 }
 
+pub(crate) fn has_xml_ext(name: &str) -> bool {
+    std::path::Path::new(name)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("xml"))
+}
+
+fn matches_ooxml_prefix_xml(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .is_some_and(|rest| !rest.contains('/') && has_xml_ext(name))
+}
+
 fn record_entry_name_marker(name: &str, markers: &mut ZipProbeMarkers) {
-    if name == "xl/workbook.xml" || name.starts_with("xl/") {
+    if matches!(
+        name,
+        "xl/workbook.xml" | "xl/sharedStrings.xml" | "xl/styles.xml"
+    ) || matches_ooxml_prefix_xml(name, "xl/worksheets/")
+    {
         markers.set_flag(MARKER_XL);
-    } else if name == "word/document.xml" || name.starts_with("word/") {
+    } else if matches!(
+        name,
+        "word/document.xml"
+            | "word/styles.xml"
+            | "word/comments.xml"
+            | "word/footnotes.xml"
+            | "word/endnotes.xml"
+    ) || matches_ooxml_prefix_xml(name, "word/header")
+        || matches_ooxml_prefix_xml(name, "word/footer")
+    {
         markers.set_flag(MARKER_WORD);
-    } else if name == "ppt/presentation.xml" || name.starts_with("ppt/") {
+    } else if name == "ppt/presentation.xml"
+        || matches_ooxml_prefix_xml(name, "ppt/slides/slide")
+        || matches_ooxml_prefix_xml(name, "ppt/notesSlides/notesSlide")
+    {
         markers.set_flag(MARKER_PPT);
+    } else if name == "[Content_Types].xml" {
+        markers.set_flag(MARKER_CONTENT_TYPES);
     } else if name == "content.xml" {
         markers.set_flag(MARKER_CONTENT_XML);
     }
@@ -273,10 +297,25 @@ pub(crate) fn probe_ooxml_kind(
             return ProbeMatch::None;
         }
         if !conflicting && ext_or_mime {
-            let truncated = info.tail.is_none()
-                && !markers.has_flag(MARKER_SAW_EOCD)
-                && info.head.len() >= PROBE_HEAD_MAX_BYTES;
-            if truncated || !markers.has_any_specialized_marker() {
+            let head_len = u64::try_from(info.head.len()).unwrap_or(u64::MAX);
+            let has_uninspected = match info.tail {
+                None => {
+                    !markers.has_flag(MARKER_SAW_EOCD)
+                        && info
+                            .total_len
+                            .map_or(info.head.len() >= PROBE_HEAD_MAX_BYTES, |total| {
+                                total > head_len
+                            })
+                }
+                Some(tail) => info.total_len.map_or(
+                    info.head.len() >= PROBE_HEAD_MAX_BYTES,
+                    |total| {
+                        let tail_len = u64::try_from(tail.len()).unwrap_or(u64::MAX);
+                        total > head_len.saturating_add(tail_len)
+                    },
+                ),
+            };
+            if has_uninspected || markers.has_flag(MARKER_CONTENT_TYPES) {
                 return ProbeMatch::ContainerSpecialized;
             }
         }

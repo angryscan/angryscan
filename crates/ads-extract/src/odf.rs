@@ -88,9 +88,7 @@ impl FormatExtractor for OdsExtractor {
         let archive = &opened.archive;
         let quota = &opened.quota;
 
-        if let Some(content) = find_zip_entry(archive, "content.xml")
-            && content.is_encrypted
-        {
+        if odf_archive_is_encrypted(archive, quota, ctx)? {
             return Ok(ExtractOutcome::Skipped(SkipReason::Encrypted));
         }
 
@@ -221,9 +219,7 @@ fn extract_odf_document(
     let archive = &opened.archive;
     let quota = &opened.quota;
 
-    if let Some(content) = find_zip_entry(archive, "content.xml")
-        && content.is_encrypted
-    {
+    if odf_archive_is_encrypted(archive, quota, ctx)? {
         return Ok(ExtractOutcome::Skipped(SkipReason::Encrypted));
     }
 
@@ -284,6 +280,83 @@ fn extract_odf_document(
         estimated,
         encoding: Some(String::from("UTF-8")),
     })
+}
+
+fn odf_archive_is_encrypted(
+    archive: &ZipArchive,
+    quota: &ContainerQuotaState,
+    ctx: &ExtractContext<'_>,
+) -> Result<bool, ExtractError> {
+    if let Some(content) = find_zip_entry(archive, "content.xml")
+        && content.is_encrypted
+    {
+        return Ok(true);
+    }
+
+    let Some(manifest) = find_zip_entry(archive, "META-INF/manifest.xml") else {
+        return Ok(false);
+    };
+    if manifest.is_encrypted {
+        return Ok(true);
+    }
+    if !is_supported_zip_entry(manifest) {
+        return Ok(false);
+    }
+
+    let quota_reader = archive.open_quota_entry_reader(
+        manifest,
+        ctx.depth,
+        Arc::clone(&quota.session),
+        quota.local_session(),
+        Arc::clone(&quota.tripwire),
+        ctx.cancel,
+    )?;
+    let mut xml = Reader::from_reader(BufReader::with_capacity(16 * 1024, quota_reader));
+    xml.config_mut().check_end_names = true;
+
+    let mut buf = Vec::with_capacity(1024);
+    let mut xml_depth = 0usize;
+
+    loop {
+        ctx.check_cancelled()?;
+        quota.tripwire.check()?;
+        buf.clear();
+
+        match xml.read_event_into(&mut buf) {
+            Ok(Event::Eof) => break,
+            Ok(Event::Start(ref s)) => {
+                xml_depth += 1;
+                if xml_depth > MAX_XML_DEPTH {
+                    return Err(ExtractError::Corrupt(String::from(
+                        "ODF manifest.xml nesting depth exceeds limit",
+                    )));
+                }
+                if s.local_name().as_ref() == b"encryption-data" {
+                    return Ok(true);
+                }
+            }
+            Ok(Event::Empty(ref s)) => {
+                if s.local_name().as_ref() == b"encryption-data" {
+                    return Ok(true);
+                }
+            }
+            Ok(Event::End(_)) => {
+                xml_depth = xml_depth.saturating_sub(1);
+            }
+            Ok(_) => {}
+            Err(err) => {
+                ctx.check_cancelled()?;
+                quota.tripwire.check()?;
+                let inner = xml.get_ref().get_ref();
+                if let quick_xml::Error::Io(ref io_err) = err {
+                    return Err(inner.classify_error(io_err));
+                }
+                return Err(map_xml_error(err));
+            }
+        }
+    }
+
+    Ok(false)
 }
 
 fn is_odf_paragraph_tag(prefix: Option<&[u8]>, local: &[u8]) -> bool {
@@ -437,7 +510,8 @@ impl OdfTextParser {
             )));
         }
         let name = start.name();
-        let prefix = name.prefix().map(|p| p.as_ref().to_owned());
+        let prefix = name.prefix();
+        let prefix_bytes = prefix.as_ref().map(AsRef::as_ref);
         let local = name.local_name();
 
         if local.as_ref() == b"binary-data" {
@@ -445,7 +519,7 @@ impl OdfTextParser {
             return Ok(false);
         }
         if self.headers_footers_only
-            && is_odf_header_footer_container(prefix.as_deref(), local.as_ref())
+            && is_odf_header_footer_container(prefix_bytes, local.as_ref())
         {
             self.hf_depth += 1;
         }
@@ -453,12 +527,12 @@ impl OdfTextParser {
             return Ok(false);
         }
 
-        if is_odf_paragraph_tag(prefix.as_deref(), local.as_ref()) {
+        if is_odf_paragraph_tag(prefix_bytes, local.as_ref()) {
             if byte_cap.is_some_and(|cap| !stream.in_paragraph() && pos >= cap) {
                 return Ok(true);
             }
             stream.push_paragraph();
-        } else if stream.in_paragraph() && matches!(prefix.as_deref(), Some(b"text") | None) {
+        } else if stream.in_paragraph() && matches!(prefix_bytes, Some(b"text") | None) {
             handle_odf_inline_tag(local.as_ref(), Some(start), decoder, stream)?;
         }
         Ok(false)
@@ -471,7 +545,8 @@ impl OdfTextParser {
     ) -> Result<(), ExtractError> {
         self.xml_depth = self.xml_depth.saturating_sub(1);
         let name = end.name();
-        let prefix = name.prefix().map(|p| p.as_ref().to_owned());
+        let prefix = name.prefix();
+        let prefix_bytes = prefix.as_ref().map(AsRef::as_ref);
         let local = name.local_name();
 
         if local.as_ref() == b"binary-data" {
@@ -479,7 +554,7 @@ impl OdfTextParser {
             return Ok(());
         }
         if self.headers_footers_only
-            && is_odf_header_footer_container(prefix.as_deref(), local.as_ref())
+            && is_odf_header_footer_container(prefix_bytes, local.as_ref())
         {
             self.hf_depth = self.hf_depth.saturating_sub(1);
             return Ok(());
@@ -487,7 +562,7 @@ impl OdfTextParser {
         if self.hf_depth == 0 || self.binary_depth > 0 {
             return Ok(());
         }
-        if is_odf_paragraph_tag(prefix.as_deref(), local.as_ref()) {
+        if is_odf_paragraph_tag(prefix_bytes, local.as_ref()) {
             stream.pop_paragraph()?;
         }
         Ok(())

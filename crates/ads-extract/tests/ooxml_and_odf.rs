@@ -4,18 +4,20 @@
     clippy::too_many_lines
 )]
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::io::Write;
+use std::io::{Cursor, Read, Write};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Instant;
 
 use ads_extract::{
-    DocxExtractor, ExtractContext, ExtractError, ExtractEvent, ExtractInput, ExtractRouteOutcome,
-    ExtractSink, ExtractorRegistry, FormatExtractor, OdpExtractor, OdsExtractor, OdtExtractor,
-    Ole2Extractor, OwnedRecordField, PptxExtractor, ProbeInfo, ProbeMatch, SharedStringTable,
-    XlsxExtractor, ZipArchive,
+    AttemptEmitter, DEFAULT_SEQUENTIAL_REPLAY_CAP, DocxExtractor, ExtractContext, ExtractError,
+    ExtractEvent, ExtractInput, ExtractOutcome, ExtractRouteOutcome, ExtractSink,
+    ExtractorCapabilities, ExtractorRegistry, ExtractorTier, FormatExtractor, OdpExtractor,
+    OdsExtractor, OdtExtractor, Ole2Extractor, OwnedRecordField, PptxExtractor, ProbeInfo,
+    ProbeMatch, SharedStringTable, XlsxExtractor, ZipArchive,
 };
 use ads_mem::{AntiBombLimits, MemoryGovernor, MemoryPlan, MemoryProfile, PoolCapacities};
 use ads_sink::{SkipReason, StructuralUnit};
@@ -69,7 +71,11 @@ impl ExtractSink for CapturingSink {
     }
 }
 
-fn governor_with_container_budget(container_state_bytes: u64, limits: AntiBombLimits) -> Arc<MemoryGovernor> {
+fn governor_with_container_budget_and_threads(
+    container_state_bytes: u64,
+    limits: AntiBombLimits,
+    cpu_threads: usize,
+) -> Arc<MemoryGovernor> {
     let plan = MemoryPlan {
         profile: MemoryProfile::Balanced,
         host_ram_bytes: 64 * 1024 * 1024,
@@ -83,10 +89,14 @@ fn governor_with_container_budget(container_state_bytes: u64, limits: AntiBombLi
             findings_stream: 2 * 1024 * 1024,
         },
         io_threads: 1,
-        cpu_threads: 1,
+        cpu_threads,
         container_admission_slots: 4,
     };
     Arc::new(MemoryGovernor::from_plan(plan).with_anti_bomb_limits(limits))
+}
+
+fn governor_with_container_budget(container_state_bytes: u64, limits: AntiBombLimits) -> Arc<MemoryGovernor> {
+    governor_with_container_budget_and_threads(container_state_bytes, limits, 1)
 }
 
 fn default_governor() -> Arc<MemoryGovernor> {
@@ -1558,4 +1568,466 @@ fn review_regressions_f1_f2_f3_f4_f5_f6_f7_f8_f9() {
             col: 1,
         }
     );
+}
+
+#[test]
+fn gate6_f1_plain_zip_with_office_prefix_or_renamed_xlsx_routes_to_zip_and_extracts_pii() {
+    let registry = ExtractorRegistry::with_builtin_extractors();
+    let ctx = ExtractContext::new(default_governor());
+
+    // 1. Ordinary .zip containing word/notes.txt and xl/export.csv with PII -> must route to builtin.zip
+    let zip_with_office_dirs = build_zip(&[
+        ZipEntrySpec {
+            name: "word/notes.txt",
+            data: b"customer_email=alice.zip@example.com\n",
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "xl/export.csv",
+            data: b"name,email\nBob,bob.zip@example.com\n",
+            method: 8,
+        },
+    ]);
+    let probe1 = ProbeInfo::new(&zip_with_office_dirs[..zip_with_office_dirs.len().min(8192)])
+        .with_file_name("archive.zip")
+        .with_total_len(zip_with_office_dirs.len() as u64);
+    let chain1 = registry.escalation_chain(&probe1);
+    assert_eq!(chain1[0].capabilities.id, "builtin.zip");
+
+    let mut sink1 = CapturingSink::default();
+    let mut input1 = ExtractInput::from_slice(&zip_with_office_dirs);
+    let out1 = registry
+        .extract_recursive(&probe1, &mut input1, &ctx, &mut sink1)
+        .unwrap();
+    assert!(matches!(
+        out1,
+        ExtractRouteOutcome::Completed {
+            ref extractor_id,
+            ..
+        } if extractor_id == "builtin.zip"
+    ));
+    let chunks1: String = sink1.chunks.iter().map(|(t, ..)| t.as_str()).collect();
+    assert!(
+        chunks1.contains("alice.zip@example.com"),
+        "expected PII from word/notes.txt, got chunks={chunks1:?}"
+    );
+    let fields1: Vec<&str> = sink1
+        .records
+        .iter()
+        .flatten()
+        .map(|f| f.value.as_str())
+        .collect();
+    assert!(
+        fields1.contains(&"bob.zip@example.com"),
+        "expected PII from xl/export.csv, got fields={fields1:?}"
+    );
+
+    // 2. Ordinary .zip with secret.txt renamed to .xlsx fitting inside 8 KiB -> routes to builtin.zip
+    let renamed_zip = build_zip(&[ZipEntrySpec {
+        name: "secret.txt",
+        data: b"secret_ssn=123-45-6789 email=renamed@example.org\n",
+        method: 8,
+    }]);
+    assert!(renamed_zip.len() < 8192);
+    let probe2 = ProbeInfo::new(&renamed_zip)
+        .with_file_name("misnamed.xlsx")
+        .with_total_len(renamed_zip.len() as u64);
+    let chain2 = registry.escalation_chain(&probe2);
+    assert_eq!(chain2[0].capabilities.id, "builtin.zip");
+
+    let mut sink2 = CapturingSink::default();
+    let mut input2 = ExtractInput::from_slice(&renamed_zip);
+    let out2 = registry
+        .extract_recursive(&probe2, &mut input2, &ctx, &mut sink2)
+        .unwrap();
+    assert!(matches!(
+        out2,
+        ExtractRouteOutcome::Completed {
+            ref extractor_id,
+            ..
+        } if extractor_id == "builtin.zip"
+    ));
+    let chunks2: String = sink2.chunks.iter().map(|(t, ..)| t.as_str()).collect();
+    assert!(
+        chunks2.contains("renamed@example.org"),
+        "expected PII from secret.txt inside misnamed.xlsx, got chunks={chunks2:?}"
+    );
+
+    // 3. F3 (review): 8192-byte ZIP with trailing byte (no EOCD at exact end), tail=None,
+    // total_len=Some(8192), renamed to .xlsx -> entire file is in head, must NOT claim ContainerSpecialized.
+    let mut padded_8k_zip = renamed_zip;
+    padded_8k_zip.resize(8192, 0);
+    let probe3 = ProbeInfo::new(&padded_8k_zip)
+        .with_file_name("exact_8k.xlsx")
+        .with_total_len(8192);
+    assert_eq!(XlsxExtractor::new().probe(&probe3), ProbeMatch::None);
+    assert_eq!(registry.escalation_chain(&probe3)[0].capabilities.id, "builtin.zip");
+}
+
+#[test]
+fn gate6_f2_odf_manifest_encryption_data_returns_skipped_encrypted() {
+    let registry = ExtractorRegistry::with_builtin_extractors();
+    let ctx = ExtractContext::new(default_governor());
+    let manifest_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.2">
+  <manifest:file-entry manifest:full-path="/" manifest:media-type="application/vnd.oasis.opendocument.text"/>
+  <manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml" manifest:size="128">
+    <manifest:encryption-data manifest:checksum-type="SHA256/1K" manifest:checksum="abc=">
+      <manifest:algorithm manifest:algorithm-name="http://www.w3.org/2001/04/xmlenc#aes256-cbc" manifest:initialisation-vector="xyz="/>
+      <manifest:key-derivation manifest:key-derivation-name="PBKDF2" manifest:salt="salt=" manifest:iteration-count="100000"/>
+    </manifest:encryption-data>
+  </manifest:file-entry>
+</manifest:manifest>"#;
+    let garbage_ciphertext = b"\x00\x01\x02<not-valid-xml\xff\xfe\xfd";
+
+    for (mime, ext) in [
+        (b"application/vnd.oasis.opendocument.text".as_slice(), "odt"),
+        (b"application/vnd.oasis.opendocument.spreadsheet".as_slice(), "ods"),
+    ] {
+        let odf = build_zip(&[
+            ZipEntrySpec {
+                name: "mimetype",
+                data: mime,
+                method: 0,
+            },
+            ZipEntrySpec {
+                name: "META-INF/manifest.xml",
+                data: manifest_xml,
+                method: 8,
+            },
+            ZipEntrySpec {
+                name: "content.xml",
+                data: garbage_ciphertext,
+                method: 8,
+            },
+        ]);
+        let probe = ProbeInfo::new(&odf).with_file_name(if ext == "odt" {
+            "locked.odt"
+        } else {
+            "locked.ods"
+        });
+        let mut sink = CapturingSink::default();
+        let mut input = ExtractInput::from_slice(&odf);
+        let outcome = registry
+            .extract_with_escalation(&probe, &mut input, &ctx, &mut sink)
+            .expect("manifest-encrypted ODF must not error");
+        assert_eq!(
+            outcome,
+            ExtractRouteOutcome::Skipped(SkipReason::Encrypted),
+            "ext={ext} with manifest:encryption-data must return Skipped(Encrypted)"
+        );
+    }
+}
+
+#[test]
+fn gate6_f4_ole2_sequential_beyond_replay_cap_escalates_and_rewinds_to_tier2() {
+    struct Tier2LegacyOfficePlugin {
+        expected_len: usize,
+    }
+
+    impl FormatExtractor for Tier2LegacyOfficePlugin {
+        fn capabilities(&self) -> ExtractorCapabilities {
+            ExtractorCapabilities::new("plugin.legacy_office", "legacy_office", ExtractorTier::PluginNative)
+                .with_extensions(["doc", "xls", "ppt"])
+        }
+
+        fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
+            if info.head.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1") {
+                ProbeMatch::Magic
+            } else {
+                ProbeMatch::None
+            }
+        }
+
+        fn extract(
+            &self,
+            input: &mut ExtractInput<'_>,
+            _ctx: &ExtractContext<'_>,
+            emitter: &mut AttemptEmitter<'_>,
+        ) -> Result<ExtractOutcome, ExtractError> {
+            let mut full = Vec::new();
+            input.read_to_end(&mut full)?;
+            assert_eq!(full.len(), self.expected_len);
+            assert!(full.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1"));
+            emitter.mark_committed()?;
+            emitter.emit(ExtractEvent::TextChunk {
+                text: Cow::Borrowed("tier2-legacy-doc"),
+                locator_segments: vec![LocatorSegment::FileByteRange { start: 0, end: 16 }],
+                base_offset: Some(0),
+                encoding: Some(String::from("UTF-8")),
+            })?;
+            Ok(ExtractOutcome::Completed {
+                estimated: false,
+                encoding: Some(String::from("UTF-8")),
+            })
+        }
+    }
+
+    // Build an OLE2 > 256 KiB (DEFAULT_SEQUENTIAL_REPLAY_CAP) where first_dir_sector is at ~266 KiB
+    let sector_size = 512usize;
+    let dir_sector: u32 = (DEFAULT_SEQUENTIAL_REPLAY_CAP / sector_size) as u32 + 10;
+    let total_sectors = dir_sector as usize + 2;
+    let mut ole2 = vec![0u8; total_sectors * sector_size];
+    ole2[0..8].copy_from_slice(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1");
+    ole2[30..32].copy_from_slice(&9u16.to_le_bytes()); // sector_shift = 9 (512B)
+    ole2[48..52].copy_from_slice(&dir_sector.to_le_bytes()); // first_dir_sector > 256 KiB
+    ole2[68..72].copy_from_slice(&0xFFFF_FFFEu32.to_le_bytes()); // ENDOFCHAIN
+    // Place EncryptedPackage entry at dir_sector (beyond 256 KiB):
+    let dir_off = (dir_sector as usize + 1) * sector_size;
+    let utf16: Vec<u16> = "EncryptedPackage".encode_utf16().collect();
+    for (j, ch) in utf16.iter().enumerate() {
+        ole2[dir_off + j * 2..dir_off + j * 2 + 2].copy_from_slice(&ch.to_le_bytes());
+    }
+    ole2[dir_off + 64..dir_off + 66].copy_from_slice(&(((utf16.len() + 1) * 2) as u16).to_le_bytes());
+    ole2[dir_off + 66] = 2;
+
+    // 1. Random-access input inspects dir_sector directly via read_exact_at -> Skipped(Encrypted)
+    let mut ra_registry = ExtractorRegistry::with_builtin_extractors();
+    ra_registry.register(Arc::new(Tier2LegacyOfficePlugin {
+        expected_len: ole2.len(),
+    }));
+    let ctx = ExtractContext::new(default_governor());
+    let probe = ProbeInfo::new(&ole2[..8192])
+        .with_file_name("big.doc")
+        .with_total_len(ole2.len() as u64);
+    let mut ra_sink = CapturingSink::default();
+    let mut ra_input = ExtractInput::from_slice(&ole2);
+    let ra_out = ra_registry
+        .extract_with_escalation(&probe, &mut ra_input, &ctx, &mut ra_sink)
+        .unwrap();
+    assert_eq!(ra_out, ExtractRouteOutcome::Skipped(SkipReason::Encrypted));
+
+    // 2. Sequential input stops before overflowing DEFAULT_SEQUENTIAL_REPLAY_CAP, escalates,
+    // and input.rewind() succeeds so Tier-2 receives the full stream from offset 0.
+    let mut cursor = Cursor::new(ole2.as_slice());
+    let mut seq_input = ExtractInput::from_sequential(&mut cursor, Some(ole2.len() as u64));
+    let mut seq_sink = CapturingSink::default();
+    let seq_out = ra_registry
+        .extract_with_escalation(&probe, &mut seq_input, &ctx, &mut seq_sink)
+        .unwrap();
+    assert!(
+        matches!(
+            seq_out,
+            ExtractRouteOutcome::Completed {
+                ref extractor_id,
+                ..
+            } if extractor_id == "plugin.legacy_office"
+        ),
+        "expected Tier-2 plugin completion after rewind, got {seq_out:?}"
+    );
+    assert_eq!(seq_sink.chunks[0].0, "tier2-legacy-doc");
+
+    // 3. Unencrypted legacy OLE2 > 256 KiB (first_dir_sector = 1) on sequential stream also
+    // escalates and rewinds cleanly without reading the entire stream in preflight.
+    let mut big_legacy = build_synthetic_ole2(&["Root Entry", "WordDocument", "1Table"]);
+    big_legacy.resize(DEFAULT_SEQUENTIAL_REPLAY_CAP + 64 * 1024, 0);
+    let mut big_reg = ExtractorRegistry::with_builtin_extractors();
+    big_reg.register(Arc::new(Tier2LegacyOfficePlugin {
+        expected_len: big_legacy.len(),
+    }));
+    let big_probe = ProbeInfo::new(&big_legacy[..8192])
+        .with_file_name("legacy_big.doc")
+        .with_total_len(big_legacy.len() as u64);
+    let mut big_cursor = Cursor::new(big_legacy.as_slice());
+    let mut big_input =
+        ExtractInput::from_sequential(&mut big_cursor, Some(big_legacy.len() as u64));
+    let mut big_sink = CapturingSink::default();
+    let big_out = big_reg
+        .extract_with_escalation(&big_probe, &mut big_input, &ctx, &mut big_sink)
+        .unwrap();
+    assert!(
+        matches!(
+            big_out,
+            ExtractRouteOutcome::Completed {
+                ref extractor_id,
+                ..
+            } if extractor_id == "plugin.legacy_office"
+        ),
+        "expected Tier-2 plugin completion for unencrypted >256KiB sequential OLE2, got {big_out:?}"
+    );
+}
+
+#[test]
+fn gate6_f5_nested_alternate_content_and_multiple_choices_avoid_duplicates() {
+    let registry = ExtractorRegistry::with_builtin_extractors();
+    let ctx = ExtractContext::new(default_governor());
+
+    let doc_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">
+  <w:body>
+    <mc:AlternateContent>
+      <mc:Choice Requires="w14">
+        <mc:AlternateContent>
+          <mc:Choice Requires="wps">
+            <w:p><w:r><w:t>NestedChoiceText</w:t></w:r></w:p>
+          </mc:Choice>
+          <mc:Fallback>
+            <w:p><w:r><w:t>NestedFallbackDup</w:t></w:r></w:p>
+          </mc:Fallback>
+        </mc:AlternateContent>
+      </mc:Choice>
+      <mc:Fallback>
+        <w:p><w:r><w:t>OuterFallbackDup</w:t></w:r></w:p>
+      </mc:Fallback>
+    </mc:AlternateContent>
+    <mc:AlternateContent>
+      <mc:Choice Requires="w15">
+        <w:p><w:r><w:t>FirstChoiceText</w:t></w:r></w:p>
+      </mc:Choice>
+      <mc:Choice Requires="w14">
+        <w:p><w:r><w:t>SecondChoiceDup</w:t></w:r></w:p>
+      </mc:Choice>
+      <mc:Fallback>
+        <w:p><w:r><w:t>ThirdFallbackDup</w:t></w:r></w:p>
+        <custom:Fallback><w:p><w:r><w:t>NestedCustomFallbackDup</w:t></w:r></w:p></custom:Fallback>
+      </mc:Fallback>
+    </mc:AlternateContent>
+    <w:p><w:r><w:t>AfterAltContent</w:t></w:r></w:p>
+  </w:body>
+</w:document>"#;
+
+    let docx = build_zip(&[ZipEntrySpec {
+        name: "word/document.xml",
+        data: doc_xml,
+        method: 8,
+    }]);
+    let mut sink = CapturingSink::default();
+    let mut input = ExtractInput::from_slice(&docx);
+    let out = registry
+        .extract_with_escalation(&ProbeInfo::new(&docx), &mut input, &ctx, &mut sink)
+        .unwrap();
+    assert!(out.is_completed());
+    let text: String = sink.chunks.iter().map(|(t, ..)| t.as_str()).collect();
+    assert_eq!(text, "NestedChoiceText\nFirstChoiceText\nAfterAltContent");
+}
+
+#[test]
+fn gate6_f6_xlsx_parallel_cpu_threads_spilled_sst_and_error_abort() {
+    let registry = ExtractorRegistry::with_builtin_extractors();
+    let parallel_gov =
+        governor_with_container_budget_and_threads(16 * 1024, AntiBombLimits::default(), 4);
+    let parallel_ctx = ExtractContext::new(parallel_gov);
+
+    // 1. Multi-sheet XLSX with spilled SharedStringTable under cpu_threads == 4
+    let xlsx = build_test_xlsx_bytes(4000, true);
+    let probe = ProbeInfo::new(&xlsx[..xlsx.len().min(8192)])
+        .with_tail(&xlsx[xlsx.len().saturating_sub(8192)..])
+        .with_file_name("parallel_spilled.xlsx");
+    let mut sink = CapturingSink::default();
+    let mut input = ExtractInput::from_slice(&xlsx);
+    let out = registry
+        .extract_with_escalation(&probe, &mut input, &parallel_ctx, &mut sink)
+        .unwrap();
+    assert!(out.is_completed());
+    let all_values: Vec<&str> = sink
+        .records
+        .iter()
+        .flatten()
+        .map(|f| f.value.as_str())
+        .collect();
+    assert!(all_values.contains(&"alice@example.com"));
+    assert!(all_values.contains(&"Bob Smith"));
+    assert!(all_values.contains(&"root@audit.local"));
+
+    // 2. Parallel worker error on one sheet aborts cleanly without returning synthetic Cancelled
+    let mut big_ok_sheet = String::from(
+        r#"<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>k</t></is></c></row>"#,
+    );
+    for r in 2..=300u32 {
+        let _ = write!(
+            big_ok_sheet,
+            r#"<row r="{r}"><c r="A{r}" t="inlineStr"><is><t>v{r}</t></is></c></row>"#
+        );
+    }
+    big_ok_sheet.push_str("</sheetData></worksheet>");
+    let bad_xlsx = build_zip(&[
+        ZipEntrySpec {
+            name: "xl/workbook.xml",
+            data: br#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S1" sheetId="1" r:id="rId1"/><sheet name="S2" sheetId="2" r:id="rId2"/><sheet name="S3" sheetId="3" r:id="rId3"/><sheet name="S4" sheetId="4" r:id="rId4"/></sheets></workbook>"#,
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "xl/_rels/workbook.xml.rels",
+            data: br#"<?xml version="1.0" encoding="UTF-8"?><Relationships><Relationship Id="rId1" Type="w" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="w" Target="worksheets/sheet2.xml"/><Relationship Id="rId3" Type="w" Target="worksheets/sheet3.xml"/><Relationship Id="rId4" Type="w" Target="worksheets/sheet4.xml"/></Relationships>"#,
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "xl/worksheets/sheet1.xml",
+            data: big_ok_sheet.as_bytes(),
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "xl/worksheets/sheet2.xml",
+            data: b"<worksheet><sheetData><row><c></worksheet>",
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "xl/worksheets/sheet3.xml",
+            data: big_ok_sheet.as_bytes(),
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "xl/worksheets/sheet4.xml",
+            data: big_ok_sheet.as_bytes(),
+            method: 8,
+        },
+    ]);
+    for _ in 0..10 {
+        let mut err_sink = CapturingSink::default();
+        let mut err_input = ExtractInput::from_slice(&bad_xlsx);
+        let err_res = registry.extract_with_escalation(
+            &ProbeInfo::new(&bad_xlsx).with_file_name("bad_parallel.xlsx"),
+            &mut err_input,
+            &parallel_ctx,
+            &mut err_sink,
+        );
+        assert!(matches!(err_res, Err(ExtractError::Corrupt(_))), "got {err_res:?}");
+    }
+}
+
+#[test]
+fn gate6_f7_xlsx_workbook_and_rels_excessive_xml_depth_returns_corrupt() {
+    let registry = ExtractorRegistry::with_builtin_extractors();
+    let ctx = ExtractContext::new(default_governor());
+
+    let deep_open: String = "<a>".repeat(300);
+    let deep_close: String = "</a>".repeat(300);
+    let deep_xml = format!("<?xml version=\"1.0\"?><root>{deep_open}{deep_close}</root>");
+
+    let deep_wb = build_zip(&[ZipEntrySpec {
+        name: "xl/workbook.xml",
+        data: deep_xml.as_bytes(),
+        method: 8,
+    }]);
+    let mut sink1 = CapturingSink::default();
+    let mut input1 = ExtractInput::from_slice(&deep_wb);
+    let res1 = registry.extract_with_escalation(
+        &ProbeInfo::new(&deep_wb).with_file_name("deep_wb.xlsx"),
+        &mut input1,
+        &ctx,
+        &mut sink1,
+    );
+    assert!(matches!(res1, Err(ExtractError::Corrupt(_))), "got {res1:?}");
+
+    let deep_rels = build_zip(&[
+        ZipEntrySpec {
+            name: "xl/workbook.xml",
+            data: b"<workbook/>",
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "xl/_rels/workbook.xml.rels",
+            data: deep_xml.as_bytes(),
+            method: 8,
+        },
+    ]);
+    let mut sink2 = CapturingSink::default();
+    let mut input2 = ExtractInput::from_slice(&deep_rels);
+    let res2 = registry.extract_with_escalation(
+        &ProbeInfo::new(&deep_rels).with_file_name("deep_rels.xlsx"),
+        &mut input2,
+        &ctx,
+        &mut sink2,
+    );
+    assert!(matches!(res2, Err(ExtractError::Corrupt(_))), "got {res2:?}");
 }

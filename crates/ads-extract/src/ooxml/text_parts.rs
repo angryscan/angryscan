@@ -326,6 +326,7 @@ enum OoxmlPartDialect {
 struct AltContentState {
     in_choice: bool,
     choice_had_text: bool,
+    skipped_branches: usize,
 }
 
 fn is_paragraph_tag(prefix: Option<&[u8]>, local: &[u8], dialect: OoxmlPartDialect) -> bool {
@@ -471,11 +472,12 @@ impl OoxmlTextState {
                     && stream.in_paragraph()
                     && let Some(piece) = resolve_xml_text_event(ev, decoder)?
                 {
-                    if !piece.is_empty()
-                        && let Some(top) = self.alt_stack.last_mut()
-                        && top.in_choice
-                    {
-                        top.choice_had_text = true;
+                    if !piece.is_empty() {
+                        for frame in &mut self.alt_stack {
+                            if frame.in_choice {
+                                frame.choice_had_text = true;
+                            }
+                        }
                     }
                     stream.push_str(&piece)?;
                 }
@@ -499,7 +501,8 @@ impl OoxmlTextState {
             )));
         }
         let name = start.name();
-        let prefix = name.prefix().map(|p| p.as_ref().to_owned());
+        let prefix = name.prefix();
+        let prefix_bytes = prefix.as_ref().map(AsRef::as_ref);
         let local = name.local_name();
 
         if local.as_ref() == b"AlternateContent" {
@@ -510,6 +513,10 @@ impl OoxmlTextState {
             && let Some(top) = self.alt_stack.last_mut()
         {
             top.in_choice = true;
+            if top.choice_had_text {
+                self.fallback_skip_depth += 1;
+                top.skipped_branches += 1;
+            }
             return Ok(false);
         }
         if local.as_ref() == b"Fallback"
@@ -517,6 +524,7 @@ impl OoxmlTextState {
         {
             if top.choice_had_text {
                 self.fallback_skip_depth += 1;
+                top.skipped_branches += 1;
             }
             return Ok(false);
         }
@@ -532,12 +540,12 @@ impl OoxmlTextState {
             return Ok(false);
         }
 
-        if is_paragraph_tag(prefix.as_deref(), local.as_ref(), self.dialect) {
+        if is_paragraph_tag(prefix_bytes, local.as_ref(), self.dialect) {
             if byte_cap.is_some_and(|cap| !stream.in_paragraph() && pos >= cap) {
                 return Ok(true);
             }
             stream.push_paragraph();
-        } else if is_text_run_tag(prefix.as_deref(), local.as_ref(), self.dialect)
+        } else if is_text_run_tag(prefix_bytes, local.as_ref(), self.dialect)
             && stream.in_paragraph()
         {
             self.in_text_depth += 1;
@@ -556,7 +564,8 @@ impl OoxmlTextState {
     ) -> Result<(), ExtractError> {
         self.xml_depth = self.xml_depth.saturating_sub(1);
         let name = end.name();
-        let prefix = name.prefix().map(|p| p.as_ref().to_owned());
+        let prefix = name.prefix();
+        let prefix_bytes = prefix.as_ref().map(AsRef::as_ref);
         let local = name.local_name();
 
         if local.as_ref() == b"AlternateContent" {
@@ -567,12 +576,17 @@ impl OoxmlTextState {
             && let Some(top) = self.alt_stack.last_mut()
         {
             top.in_choice = false;
+            if top.skipped_branches > 0 {
+                top.skipped_branches -= 1;
+                self.fallback_skip_depth = self.fallback_skip_depth.saturating_sub(1);
+            }
             return Ok(());
         }
         if local.as_ref() == b"Fallback"
             && let Some(top) = self.alt_stack.last_mut()
         {
-            if top.choice_had_text {
+            if top.skipped_branches > 0 {
+                top.skipped_branches -= 1;
                 self.fallback_skip_depth = self.fallback_skip_depth.saturating_sub(1);
             }
             return Ok(());
@@ -589,9 +603,9 @@ impl OoxmlTextState {
             return Ok(());
         }
 
-        if is_text_run_tag(prefix.as_deref(), local.as_ref(), self.dialect) {
+        if is_text_run_tag(prefix_bytes, local.as_ref(), self.dialect) {
             self.in_text_depth = self.in_text_depth.saturating_sub(1);
-        } else if is_paragraph_tag(prefix.as_deref(), local.as_ref(), self.dialect) {
+        } else if is_paragraph_tag(prefix_bytes, local.as_ref(), self.dialect) {
             stream.pop_paragraph()?;
         }
         Ok(())
