@@ -1335,3 +1335,217 @@ fn csv_fast_scan_skips_leading_blank_lines_for_headers() {
     assert!(matches!(err, ExtractError::Corrupt(_)));
     assert!(!err_emitter.is_committed());
 }
+
+fn verify_iso2022jp_continuous_variant(
+    registry: &ExtractorRegistry,
+    ctx: &ExtractContext<'_>,
+    variant_idx: usize,
+    raw: &[u8],
+    ends_on_escape: bool,
+) {
+    let (expected_cow, had_decode_err) = ISO_2022_JP.decode_without_bom_handling(raw);
+    assert!(!had_decode_err);
+    let expected_text = expected_cow.into_owned();
+    let expected_total = u64::try_from(raw.len()).unwrap();
+    let head = &raw[..raw.len().min(8192)];
+
+    for mode in 0..3 {
+        let info = if mode == 0 {
+            ProbeInfo::new(head).with_extension("txt")
+        } else {
+            ProbeInfo::new(head)
+                .with_extension("txt")
+                .with_total_len(expected_total)
+        };
+        let mut cursor_data;
+        let mut input = match mode {
+            0 => {
+                cursor_data = Cursor::new(raw.to_vec());
+                ExtractInput::from_sequential(&mut cursor_data, None)
+            }
+            1 => ExtractInput::from_random_access(Arc::new(SharedBytesSource(raw.to_vec()))),
+            _ => ExtractInput::from_slice(raw),
+        };
+        let mut sink = CapturingSink::default();
+        let outcome = registry
+            .extract_with_escalation(&info, &mut input, ctx, &mut sink)
+            .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                ExtractRouteOutcome::Completed {
+                    ref encoding,
+                    ..
+                } if encoding.as_deref() == Some("ISO-2022-JP")
+            ),
+            "variant {variant_idx} mode {mode}: unexpected outcome {outcome:?}"
+        );
+        assert!(
+            sink.chunks.len() >= 3,
+            "variant {variant_idx} mode {mode}: expected >= 3 chunks, got {}",
+            sink.chunks.len()
+        );
+
+        let scanned_bytes: u64 = sink.progress.iter().map(|(d, _)| *d).sum();
+        assert_eq!(
+            scanned_bytes, expected_total,
+            "variant {variant_idx} mode {mode}: scanned_bytes mismatch"
+        );
+
+        let mut expected_next_start = 0u64;
+        for (chunk_idx, (_text, locators, ..)) in sink.chunks.iter().enumerate() {
+            assert_eq!(
+                locators.len(),
+                1,
+                "variant {variant_idx} mode {mode} chunk {chunk_idx}: expected single FileByteRange"
+            );
+            let LocatorSegment::FileByteRange { start, end } = locators[0] else {
+                panic!("expected FileByteRange");
+            };
+            assert_eq!(
+                start, expected_next_start,
+                "variant {variant_idx} mode {mode} chunk {chunk_idx}: non-contiguous FileByteRange"
+            );
+            assert!(end > start);
+            expected_next_start = end;
+        }
+        let expected_chunk_end = if mode == 0 && ends_on_escape {
+            expected_total - 3
+        } else {
+            expected_total
+        };
+        assert_eq!(
+            expected_next_start, expected_chunk_end,
+            "variant {variant_idx} mode {mode}: FileByteRange must cover up to expected_chunk_end"
+        );
+
+        let combined: String = sink.chunks.iter().map(|(t, ..)| t.as_str()).collect();
+        assert_eq!(
+            combined, expected_text,
+            "variant {variant_idx} mode {mode}: decoded text diverged from ISO_2022_JP full decode"
+        );
+    }
+}
+
+#[test]
+fn iso2022jp_continuous_block_across_multiple_256kib_chunks_matches_full_decode() {
+    // Build a continuous JIS X 0208 block `ESC $ B ... ESC ( B` > 2 * TEXT_CHUNK_BYTES (~540 KiB)
+    // with no intermediate ASCII shifts.
+    let (encoded_unit, _, err) = ISO_2022_JP.encode("日本語テスト");
+    assert!(!err);
+    assert!(encoded_unit.starts_with(b"\x1B$B"));
+    assert!(encoded_unit.ends_with(b"\x1B(B"));
+    let jis_unit = &encoded_unit[3..encoded_unit.len() - 3];
+    assert_eq!(jis_unit.len() % 2, 0);
+
+    let target_body_bytes = 2 * ads_extract::TEXT_CHUNK_BYTES + 16_384;
+    let mut continuous_jis = Vec::with_capacity(target_body_bytes + 64);
+    while continuous_jis.len() < target_body_bytes {
+        continuous_jis.extend_from_slice(jis_unit);
+    }
+
+    // Variant 0: `ESC $ B` starts at offset 0 -> offset 262144 falls inside a 2-byte JIS char
+    //   (`(262144 - 3) % 2 == 1`). Ends directly on `ESC ( B`.
+    let mut variant_mid_char = Vec::with_capacity(3 + continuous_jis.len() + 3);
+    variant_mid_char.extend_from_slice(b"\x1B$B");
+    variant_mid_char.extend_from_slice(&continuous_jis);
+    variant_mid_char.extend_from_slice(b"\x1B(B");
+    assert_eq!((ads_extract::TEXT_CHUNK_BYTES - 3) % 2, 1);
+
+    // Variant 1: 1-byte ASCII prefix `"A"` before `ESC $ B` -> offset 262144 falls between two
+    //   2-byte JIS chars (`(262144 - 4) % 2 == 0`). Ends directly on `ESC ( B`.
+    let mut variant_between_chars = Vec::with_capacity(4 + continuous_jis.len() + 3);
+    variant_between_chars.extend_from_slice(b"A\x1B$B");
+    variant_between_chars.extend_from_slice(&continuous_jis);
+    variant_between_chars.extend_from_slice(b"\x1B(B");
+    assert_eq!((ads_extract::TEXT_CHUNK_BYTES - 4) % 2, 0);
+
+    // Variant 2: ends with `ESC ( B` followed by ASCII `"END"` so all 3 modes end on text output.
+    let mut variant_ascii_tail = variant_mid_char.clone();
+    variant_ascii_tail.extend_from_slice(b"END");
+
+    let registry = ExtractorRegistry::with_builtin_extractors();
+    let ctx = ExtractContext::new(test_governor());
+
+    for (variant_idx, (raw, ends_on_escape)) in [
+        (&variant_mid_char, true),
+        (&variant_between_chars, true),
+        (&variant_ascii_tail, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        verify_iso2022jp_continuous_variant(&registry, &ctx, variant_idx, raw, ends_on_escape);
+    }
+}
+
+#[test]
+fn csv_probe_skips_source_code_and_config_extensions_preserving_first_line() {
+    let registry = ExtractorRegistry::with_builtin_extractors();
+    let ctx = ExtractContext::new(test_governor());
+
+    let cases: &[(&str, &[u8], &str)] = &[
+        (
+            "main.rs",
+            b"use std::io; // a\nuse std::fs; // b\nuse std::fmt; // c\n",
+            "use std::io; // a",
+        ),
+        (
+            "mod.py",
+            b"from pkg import a, b\nfrom mod import c, d\nfrom lib import e, f\n",
+            "from pkg import a, b",
+        ),
+        (
+            "app.ts",
+            b"import { a, b } from 'x';\nimport { c, d } from 'y';\nimport { e, f } from 'z';\n",
+            "import { a, b } from 'x';",
+        ),
+        (
+            "config.toml",
+            b"a = 1, 2\nb = 3, 4\nc = 5, 6\n",
+            "a = 1, 2",
+        ),
+        (
+            "main.go",
+            b"var a, b = 1, 2\nvar c, d = 3, 4\nvar e, f = 5, 6\n",
+            "var a, b = 1, 2",
+        ),
+        (
+            "run.sh",
+            b"echo a, b\necho c, d\necho e, f\n",
+            "echo a, b",
+        ),
+    ];
+
+    for &(file_name, content, first_line) in cases {
+        let info = ProbeInfo::new(content)
+            .with_file_name(file_name)
+            .with_total_len(content.len() as u64);
+        assert_eq!(
+            CsvExtractor::new().probe(&info),
+            ProbeMatch::None,
+            "CsvExtractor must return ProbeMatch::None for {file_name}"
+        );
+
+        let mut sink = CapturingSink::default();
+        let mut input = ExtractInput::from_slice(content);
+        let outcome = registry
+            .extract_with_escalation(&info, &mut input, &ctx, &mut sink)
+            .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                ExtractRouteOutcome::Completed {
+                    ref extractor_id,
+                    ..
+                } if extractor_id == "builtin.text"
+            ),
+            "expected builtin.text for {file_name}, got {outcome:?}"
+        );
+        let combined: String = sink.chunks.iter().map(|(t, ..)| t.as_str()).collect();
+        assert!(
+            combined.contains(first_line),
+            "first line {first_line:?} missing in {file_name}: {combined:?}"
+        );
+    }
+}
