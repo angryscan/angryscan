@@ -11,7 +11,7 @@ use ads_mem::{
     BufferLease, MemoryGovernor, MemoryProfile, PoolError, PoolKind, SlabBuffer,
     apply_quiet_worker_thread_hint,
 };
-use ads_sink::ErrorKind;
+use ads_sink::{ErrorKind, GiantFileCheckpoint};
 use ads_types::SourceFingerprint;
 use crossbeam_channel::{RecvTimeoutError, SendTimeoutError, TryRecvError};
 
@@ -34,7 +34,8 @@ const DEFAULT_SMALL_FILE_SLAB_MAX_BYTES: usize = 256 * 1024;
 pub(crate) enum DiscoveredItem {
     Object {
         object_id: u64,
-        object: DiscoveredObject,
+        object: Box<DiscoveredObject>,
+        resume_giant: Option<GiantFileCheckpoint>,
     },
     DiscoveryError {
         object_id: u64,
@@ -90,6 +91,7 @@ pub(crate) struct PendingStripedObject {
     total_len: u64,
     bom_len: u64,
     tokens: usize,
+    resume_checkpoint: Option<GiantFileCheckpoint>,
 }
 
 pub(crate) enum PreparedTaskBatch {
@@ -206,10 +208,15 @@ fn io_worker_inner(
                 error_kind,
                 message,
             })),
-            DiscoveredItem::Object { object_id, object } => {
+            DiscoveredItem::Object {
+                object_id,
+                object,
+                resume_giant,
+            } => {
                 match prepare_object(
                     object_id,
-                    object,
+                    *object,
+                    resume_giant,
                     source,
                     shared,
                     allow_striping,
@@ -242,6 +249,8 @@ fn io_worker_inner(
                     shared.config.stripe_size_bytes,
                     Arc::clone(&shared.telemetry),
                     slot_guard,
+                    pending.resume_checkpoint.as_ref(),
+                    shared.make_object_watchdog(),
                 );
                 shared.active_stripes.register(Arc::clone(&state));
                 for _ in 0..pending.tokens {
@@ -289,7 +298,7 @@ fn run_cpu_task(
 ) -> Result<(), PipelineError> {
     match task {
         CpuTask::Stripe(state) => {
-            if let Some(stripe_idx) = state.claim_next_stripe() {
+            if let Some(stripe_idx) = state.claim_next_stripe(Some(shared)) {
                 let (objs, finds) = process_stripe(&state, stripe_idx, shared, scratch, writer)?;
                 *objects_processed = objects_processed.saturating_add(objs);
                 *findings_emitted = findings_emitted.saturating_add(finds);
@@ -339,7 +348,8 @@ fn cpu_worker_inner(
                     did_work = true;
                     if was_non_stripe
                         && !shared.is_stopping()
-                        && let Some((state, stripe_idx)) = shared.active_stripes.claim_next_stripe()
+                        && let Some((state, stripe_idx)) =
+                            shared.active_stripes.claim_next_stripe(shared)
                     {
                         let (objs, finds) = process_stripe(
                             &state,
@@ -364,7 +374,7 @@ fn cpu_worker_inner(
         }
 
         if !did_work {
-            if let Some((state, stripe_idx)) = shared.active_stripes.claim_next_stripe() {
+            if let Some((state, stripe_idx)) = shared.active_stripes.claim_next_stripe(shared) {
                 let (objs, finds) = process_stripe(
                     &state,
                     stripe_idx,
@@ -398,7 +408,7 @@ fn cpu_worker_inner(
         }
     }
 
-    if !shared.is_stopping() {
+    if !shared.is_cancelling() {
         writer.flush()?;
     }
 
@@ -433,6 +443,7 @@ pub(crate) fn open_worker_scratch(
 pub(crate) fn prepare_object(
     object_id: u64,
     object: DiscoveredObject,
+    resume_giant: Option<GiantFileCheckpoint>,
     source: &dyn DataSource,
     shared: &PipelineShared<'_>,
     allow_striping: bool,
@@ -442,12 +453,20 @@ pub(crate) fn prepare_object(
         return Ok(None);
     }
 
+    let effective_id = |resumed: bool| {
+        if resumed || resume_giant.is_none() {
+            object_id
+        } else {
+            shared.alloc_object_id()
+        }
+    };
+
     let opened = match source.open(&object) {
         Ok(opened) => opened,
         Err(DataSourceError::Cancelled) => return Err(PipelineError::Cancelled),
         Err(err) => {
             return Ok(Some(PreparedTaskBatch::Single(Box::new(CpuTask::Errored {
-                object_id,
+                object_id: effective_id(false),
                 uri: object.uri,
                 source_id: object.source_id,
                 total_bytes: object.total_bytes,
@@ -462,20 +481,22 @@ pub(crate) fn prepare_object(
         OpenedObject::RandomAccess(ra) => prepare_random_access(
             object_id,
             object,
+            resume_giant,
             ra,
             shared,
             allow_striping,
             cpu_threads,
         ),
         OpenedObject::Sequential(seq_reader) => {
+            let id = effective_id(false);
             match ReplaySequentialReader::probe(seq_reader, PROBE_HEAD_MAX_BYTES) {
                 Ok(replay) => Ok(Some(PreparedTaskBatch::Single(Box::new(CpuTask::Scan {
-                    object_id,
+                    object_id: id,
                     object,
                     input: PreparedInput::Sequential { reader: replay },
                 })))),
                 Err(err) => Ok(Some(PreparedTaskBatch::Single(Box::new(CpuTask::Errored {
-                    object_id,
+                    object_id: id,
                     uri: object.uri,
                     source_id: object.source_id,
                     total_bytes: object.total_bytes,
@@ -487,7 +508,7 @@ pub(crate) fn prepare_object(
         }
         OpenedObject::RecordStream(reader) => {
             Ok(Some(PreparedTaskBatch::Single(Box::new(CpuTask::Scan {
-                object_id,
+                object_id: effective_id(false),
                 object,
                 input: PreparedInput::RecordStream { reader },
             }))))
@@ -606,17 +627,26 @@ fn try_buffer_small_slab(
 fn prepare_random_access(
     object_id: u64,
     object: DiscoveredObject,
+    resume_giant: Option<GiantFileCheckpoint>,
     ra: Arc<dyn RandomAccessSource>,
     shared: &PipelineShared<'_>,
     allow_striping: bool,
     cpu_threads: usize,
 ) -> Result<Option<PreparedTaskBatch>, PipelineError> {
     let total_len = ra.len();
+    let had_resume_giant = resume_giant.is_some();
+    let non_striped_id = || {
+        if had_resume_giant {
+            shared.alloc_object_id()
+        } else {
+            object_id
+        }
+    };
     let (head, tail) = match read_probe_head_and_tail(ra.as_ref(), total_len) {
         Ok(pair) => pair,
         Err(err) => {
             return Ok(Some(PreparedTaskBatch::Single(Box::new(CpuTask::Errored {
-                object_id,
+                object_id: non_striped_id(),
                 uri: object.uri,
                 source_id: object.source_id,
                 total_bytes: object.total_bytes,
@@ -628,28 +658,57 @@ fn prepare_random_access(
     };
 
     let probe = object.probe_info(&head, tail.as_deref());
-    if let Some(bom_len) =
-        should_stripe_random_access(total_len, &head, &probe, shared, allow_striping)
-    {
+    let allow_single_thread = had_resume_giant && cpu_threads >= 1;
+    if let Some(bom_len) = should_stripe_random_access(
+        total_len,
+        &head,
+        &probe,
+        shared,
+        allow_striping || allow_single_thread,
+        allow_single_thread,
+    ) {
         let content_len = total_len.saturating_sub(bom_len);
         let stripe_step = shared.config.stripe_size_bytes.max(1);
         let total_stripes = content_len.div_ceil(stripe_step).max(1);
-        let tokens = usize::try_from(
-            total_stripes.min(u64::try_from(cpu_threads.max(1)).unwrap_or(u64::MAX)),
-        )
-        .unwrap_or(cpu_threads.max(1));
-        return Ok(Some(PreparedTaskBatch::Striped(Box::new(
-            PendingStripedObject {
-                object_id,
-                object,
-                source: ra,
-                total_len,
-                bom_len,
-                tokens,
-            },
-        ))));
+        let validated_resume = resume_giant.and_then(|cp| {
+            let rel_wm = cp.watermark_byte.checked_sub(bom_len)?;
+            if rel_wm == 0 {
+                return None;
+            }
+            let stripe_idx = rel_wm / stripe_step;
+            let shift = rel_wm % stripe_step;
+            (stripe_idx >= 1 && stripe_idx < total_stripes && shift <= 3).then_some(cp)
+        });
+        if validated_resume.is_some() || allow_striping {
+            let effective_id = if had_resume_giant && validated_resume.is_none() {
+                shared.alloc_object_id()
+            } else {
+                object_id
+            };
+            let start_stripe = validated_resume
+                .as_ref()
+                .map_or(0, |cp| cp.watermark_byte.saturating_sub(bom_len) / stripe_step)
+                .min(total_stripes.saturating_sub(1));
+            let stripes_remaining = total_stripes.saturating_sub(start_stripe).max(1);
+            let tokens = usize::try_from(
+                stripes_remaining.min(u64::try_from(cpu_threads.max(1)).unwrap_or(u64::MAX)),
+            )
+            .unwrap_or(cpu_threads.max(1));
+            return Ok(Some(PreparedTaskBatch::Striped(Box::new(
+                PendingStripedObject {
+                    object_id: effective_id,
+                    object,
+                    source: ra,
+                    total_len,
+                    bom_len,
+                    tokens,
+                    resume_checkpoint: validated_resume,
+                },
+            ))));
+        }
     }
 
+    let fallback_id = non_striped_id();
     let is_container = shared
         .registry
         .escalation_chain(&probe)
@@ -659,7 +718,7 @@ fn prepare_random_access(
     // Only buffer small flat (non-container) files into Pool B when non-blocking quota and
     // stripe-headroom reservation allow it, avoiding any Pool B cycle between I/O and CPU workers.
     if let Some(task) = try_buffer_small_slab(
-        object_id,
+        fallback_id,
         &object,
         ra.as_ref(),
         &head,
@@ -671,7 +730,7 @@ fn prepare_random_access(
     }
 
     Ok(Some(PreparedTaskBatch::Single(Box::new(CpuTask::Scan {
-        object_id,
+        object_id: fallback_id,
         object,
         input: PreparedInput::RandomAccess {
             source: ra,

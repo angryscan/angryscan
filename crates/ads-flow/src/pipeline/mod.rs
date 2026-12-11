@@ -12,8 +12,11 @@ use std::sync::atomic::AtomicBool;
 use ads_detect::{DetectionPlan, DetectionScratch};
 use ads_extract::ExtractorRegistry;
 use ads_mem::{MemoryGovernor, MemoryProfile};
-use ads_sink::{ErrorKind, ResultSink, TelemetryTracker, WorkerResultWriter};
-use ads_types::ReadPlan;
+use ads_sink::{
+    ErrorKind, GiantFileCheckpoint, IncrementalBaseline, ObjectStatus, ResultSink,
+    ScanLifecycleState, TelemetryTracker, WorkerResultWriter,
+};
+use ads_types::{ObjectFlags, ReadPlan};
 use crossbeam_channel::bounded;
 
 pub use config::{
@@ -23,12 +26,16 @@ pub use config::{
 };
 use config::PipelineShared;
 use extract_sink::process_cpu_task;
+use striping::finalize_paused_from_drain;
 use workers::{
     CpuTask, DiscoveredItem, PreparedTaskBatch, cpu_worker_loop, io_worker_loop,
     open_worker_scratch, prepare_object, send_with_stop,
 };
 
-use crate::source::{DataSource, DiscoveryEvent};
+use crate::source::{DataSource, DataSourceError, DiscoveredObject, DiscoveryEvent};
+use crate::stdin::{STDIN_SOURCE_ID, STDIN_SOURCE_URI};
+
+const RACY_CLEAN_WINDOW_NS: u64 = 2_000_000_000;
 
 /// Two-pool streaming scan executor (`Discovery + I/O` -> bounded channel -> fixed `CPU` workers).
 #[derive(Debug, Clone)]
@@ -67,6 +74,11 @@ impl ScanPipeline {
             return Err(PipelineError::Cancelled);
         }
 
+        let is_synchronous = matches!(
+            self.config.memory_profile,
+            MemoryProfile::EmbeddedUdf { .. }
+        ) || self.config.cpu_threads == 0;
+
         let shared = PipelineShared::new(
             &self.config,
             plan,
@@ -75,12 +87,8 @@ impl ScanPipeline {
             sink,
             telemetry,
             cancel,
+            is_synchronous,
         );
-
-        let is_synchronous = matches!(
-            self.config.memory_profile,
-            MemoryProfile::EmbeddedUdf { .. }
-        ) || self.config.cpu_threads == 0;
 
         if is_synchronous {
             run_synchronous(source, &shared)
@@ -107,6 +115,141 @@ impl ScanPipeline {
             )));
         }
         Ok(())
+    }
+}
+
+enum DiscoveryDisposition {
+    SkipPreScan,
+    Scan {
+        object_id: u64,
+        resume_giant: Option<GiantFileCheckpoint>,
+    },
+}
+
+fn giant_checkpoint_matches(cp: &GiantFileCheckpoint, object: &DiscoveredObject) -> bool {
+    if cp.watermark_byte == 0
+        || cp.total_bytes != object.total_bytes
+        || cp.watermark_byte >= object.total_bytes
+    {
+        return false;
+    }
+    match (&cp.source_fingerprint, &object.source_fingerprint) {
+        (Some(a), Some(b)) => a == b,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn should_skip_incremental(
+    object: &DiscoveredObject,
+    config: &PipelineConfig,
+    baseline: &IncrementalBaseline,
+) -> bool {
+    if baseline.plan_fingerprint != config.plan_fingerprint {
+        return false;
+    }
+    let Some(entry) = baseline.entries.get(&object.uri) else {
+        return false;
+    };
+    if entry.status == ObjectStatus::Errored {
+        return false;
+    }
+    let Some(current_fp) = &object.source_fingerprint else {
+        return false;
+    };
+    let fp_matches = current_fp.size_bytes == entry.source_fingerprint.size_bytes
+        && current_fp.mtime_ns == entry.source_fingerprint.mtime_ns
+        && current_fp.etag_or_inode == entry.source_fingerprint.etag_or_inode
+        && match (
+            &current_fp.content_sha256,
+            &entry.source_fingerprint.content_sha256,
+        ) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        };
+    if !fp_matches {
+        return false;
+    }
+    let Some(mtime_ns) = current_fp.mtime_ns else {
+        return false;
+    };
+    if mtime_ns == 0 {
+        return false;
+    }
+    let cutoff_ns = baseline
+        .baseline_started_at_ns
+        .saturating_sub(RACY_CLEAN_WINDOW_NS);
+    if i128::from(mtime_ns) >= i128::from(cutoff_ns) {
+        return false;
+    }
+    if matches!(config.read_plan, ReadPlan::Full)
+        && entry.object_flags.contains(ObjectFlags::FAST_SCANNED)
+    {
+        return false;
+    }
+    true
+}
+
+fn classify_discovered_object(
+    object: &DiscoveredObject,
+    shared: &PipelineShared<'_>,
+) -> DiscoveryDisposition {
+    if object.source_id == STDIN_SOURCE_ID || object.uri == STDIN_SOURCE_URI {
+        return DiscoveryDisposition::Scan {
+            object_id: shared.alloc_object_id(),
+            resume_giant: None,
+        };
+    }
+
+    if let Some(rs) = &shared.config.resume_state {
+        match rs.completed_uris.get(&object.uri) {
+            Some(ObjectStatus::Clean | ObjectStatus::Affected | ObjectStatus::Skipped) => {
+                return DiscoveryDisposition::SkipPreScan;
+            }
+            Some(ObjectStatus::Errored) => {
+                if shared.config.retry_errors {
+                    return DiscoveryDisposition::Scan {
+                        object_id: shared.alloc_object_id(),
+                        resume_giant: None,
+                    };
+                }
+                return DiscoveryDisposition::SkipPreScan;
+            }
+            None => {}
+        }
+        if let Some(cp) = rs.giant_checkpoints.get(&object.uri)
+            && giant_checkpoint_matches(cp, object)
+        {
+            return DiscoveryDisposition::Scan {
+                object_id: cp.object_id,
+                resume_giant: Some(cp.clone()),
+            };
+        }
+    }
+
+    if let Some(baseline) = &shared.config.incremental_baseline
+        && should_skip_incremental(object, shared.config, baseline)
+    {
+        return DiscoveryDisposition::SkipPreScan;
+    }
+
+    DiscoveryDisposition::Scan {
+        object_id: shared.alloc_object_id(),
+        resume_giant: None,
+    }
+}
+
+fn should_skip_discovery_error(uri: &str, source_id: &str, shared: &PipelineShared<'_>) -> bool {
+    if source_id == STDIN_SOURCE_ID || uri == STDIN_SOURCE_URI {
+        return false;
+    }
+    let Some(rs) = &shared.config.resume_state else {
+        return false;
+    };
+    match rs.completed_uris.get(uri) {
+        Some(ObjectStatus::Clean | ObjectStatus::Affected | ObjectStatus::Skipped) => true,
+        Some(ObjectStatus::Errored) => !shared.config.retry_errors,
+        None => false,
     }
 }
 
@@ -153,6 +296,89 @@ fn run_sync_task(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn handle_sync_discovery_event(
+    event: DiscoveryEvent,
+    source: &dyn DataSource,
+    shared: &PipelineShared<'_>,
+    scratch: &mut DetectionScratch,
+    writer: &mut dyn WorkerResultWriter,
+    objects_processed: &mut u64,
+    findings_emitted: &mut u64,
+) -> bool {
+    if shared.is_stopping() {
+        return false;
+    }
+    match event {
+        DiscoveryEvent::SkippedPreScan { bytes, .. } => {
+            shared.telemetry.record_discovered(bytes);
+            shared.telemetry.record_skipped_pre_scan(bytes);
+            true
+        }
+        DiscoveryEvent::Error {
+            uri,
+            source_id,
+            bytes,
+            error_kind,
+            message,
+        } => {
+            if should_skip_discovery_error(&uri, &source_id, shared) {
+                shared.telemetry.record_discovered(bytes);
+                shared.telemetry.record_skipped_pre_scan(bytes);
+                return true;
+            }
+            let task = discovery_error_task(uri, source_id, bytes, error_kind, message, shared);
+            run_sync_task(
+                task,
+                shared,
+                scratch,
+                writer,
+                objects_processed,
+                findings_emitted,
+            )
+        }
+        DiscoveryEvent::Object(object) => {
+            shared.telemetry.record_discovered(object.total_bytes);
+            let (object_id, resume_giant) = match classify_discovered_object(&object, shared) {
+                DiscoveryDisposition::SkipPreScan => {
+                    shared.telemetry.record_skipped_pre_scan(object.total_bytes);
+                    return true;
+                }
+                DiscoveryDisposition::Scan {
+                    object_id,
+                    resume_giant,
+                } => (object_id, resume_giant),
+            };
+            shared.telemetry.record_selected(object.total_bytes);
+            let task = match prepare_object(
+                object_id,
+                object,
+                resume_giant,
+                source,
+                shared,
+                false,
+                0,
+            ) {
+                Ok(Some(PreparedTaskBatch::Single(task))) => *task,
+                Ok(Some(PreparedTaskBatch::Striped { .. })) => unreachable!(),
+                Ok(None) => return false,
+                Err(err) => {
+                    shared.record_fatal_error(err);
+                    return false;
+                }
+            };
+            run_sync_task(
+                task,
+                shared,
+                scratch,
+                writer,
+                objects_processed,
+                findings_emitted,
+            )
+        }
+    }
+}
+
 fn run_synchronous(
     source: &dyn DataSource,
     shared: &PipelineShared<'_>,
@@ -165,73 +391,41 @@ fn run_synchronous(
 
     let cancel_cb = || shared.is_stopping();
     let discover_res = source.discover(&cancel_cb, &mut |event| {
-        if shared.is_stopping() {
-            return false;
-        }
-        match event {
-            DiscoveryEvent::SkippedPreScan { bytes, .. } => {
-                shared.telemetry.record_discovered(bytes);
-                shared.telemetry.record_skipped_pre_scan(bytes);
-                true
-            }
-            DiscoveryEvent::Error {
-                uri,
-                source_id,
-                bytes,
-                error_kind,
-                message,
-            } => {
-                let task = discovery_error_task(uri, source_id, bytes, error_kind, message, shared);
-                run_sync_task(
-                    task,
-                    shared,
-                    &mut scratch,
-                    writer.as_mut(),
-                    &mut objects_processed,
-                    &mut findings_emitted,
-                )
-            }
-            DiscoveryEvent::Object(object) => {
-                shared.telemetry.record_discovered(object.total_bytes);
-                shared.telemetry.record_selected(object.total_bytes);
-                let object_id = shared.alloc_object_id();
-                let task = match prepare_object(
-                    object_id,
-                    object,
-                    source,
-                    shared,
-                    false,
-                    0,
-                ) {
-                    Ok(Some(PreparedTaskBatch::Single(task))) => *task,
-                    Ok(Some(PreparedTaskBatch::Striped { .. })) => unreachable!(),
-                    Ok(None) => return false,
-                    Err(err) => {
-                        shared.record_fatal_error(err);
-                        return false;
-                    }
-                };
-                run_sync_task(
-                    task,
-                    shared,
-                    &mut scratch,
-                    writer.as_mut(),
-                    &mut objects_processed,
-                    &mut findings_emitted,
-                )
-            }
-        }
+        handle_sync_discovery_event(
+            event,
+            source,
+            shared,
+            &mut scratch,
+            writer.as_mut(),
+            &mut objects_processed,
+            &mut findings_emitted,
+        )
     });
 
     if let Some(fatal) = shared.take_fatal_error() {
         return Err(fatal);
     }
-    if shared.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+    if shared.is_cancelling() {
         return Err(PipelineError::Cancelled);
     }
-    discover_res?;
+    let paused = shared.is_pausing();
+    match discover_res {
+        Ok(()) => {}
+        Err(DataSourceError::Cancelled) if paused => {}
+        Err(err) => return Err(err.into()),
+    }
     writer.flush()?;
-    shared.telemetry.mark_discovery_finished();
+
+    let lifecycle_state = if paused {
+        let state = ScanLifecycleState::Paused {
+            epoch: shared.active_epoch,
+        };
+        shared.sink.record_state_transition(state)?;
+        state
+    } else {
+        shared.telemetry.mark_discovery_finished();
+        ScanLifecycleState::Completed
+    };
 
     Ok(PipelineRunReport {
         worker_threads_spawned: 0,
@@ -239,6 +433,7 @@ fn run_synchronous(
         cpu_threads_spawned: 0,
         objects_processed,
         findings_emitted,
+        lifecycle_state,
     })
 }
 
@@ -264,6 +459,10 @@ fn dispatch_multithreaded_discovery(
             message,
         } => {
             shared.telemetry.record_discovered(bytes);
+            if should_skip_discovery_error(&uri, &source_id, shared) {
+                shared.telemetry.record_skipped_pre_scan(bytes);
+                return true;
+            }
             shared.telemetry.record_selected(bytes);
             let object_id = shared.alloc_object_id();
             send_with_stop(
@@ -281,9 +480,26 @@ fn dispatch_multithreaded_discovery(
         }
         DiscoveryEvent::Object(object) => {
             shared.telemetry.record_discovered(object.total_bytes);
+            let (object_id, resume_giant) = match classify_discovered_object(&object, shared) {
+                DiscoveryDisposition::SkipPreScan => {
+                    shared.telemetry.record_skipped_pre_scan(object.total_bytes);
+                    return true;
+                }
+                DiscoveryDisposition::Scan {
+                    object_id,
+                    resume_giant,
+                } => (object_id, resume_giant),
+            };
             shared.telemetry.record_selected(object.total_bytes);
-            let object_id = shared.alloc_object_id();
-            send_with_stop(disc_tx, DiscoveredItem::Object { object_id, object }, shared)
+            send_with_stop(
+                disc_tx,
+                DiscoveredItem::Object {
+                    object_id,
+                    object: Box::new(object),
+                    resume_giant,
+                },
+                shared,
+            )
         }
     }
 }
@@ -331,6 +547,7 @@ fn run_multithreaded(
                 shared.telemetry.mark_discovery_finished();
             }
             Ok(()) => {}
+            Err(DataSourceError::Cancelled) if shared.is_pausing() && !shared.is_cancelling() => {}
             Err(err) => {
                 shared.record_fatal_error(err.clone().into());
             }
@@ -365,10 +582,21 @@ fn run_multithreaded(
     if let Some(fatal) = shared.take_fatal_error() {
         return Err(fatal);
     }
-    if shared.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+    if shared.is_cancelling() {
         return Err(PipelineError::Cancelled);
     }
-    discover_res?;
+    let paused = shared.is_pausing();
+    match discover_res {
+        Ok(()) => {}
+        Err(DataSourceError::Cancelled) if paused => {}
+        Err(err) => return Err(err.into()),
+    }
+
+    let lifecycle_state = if paused {
+        finalize_paused_multithreaded(shared, &mut total_objects, &mut total_findings)?
+    } else {
+        ScanLifecycleState::Completed
+    };
 
     Ok(PipelineRunReport {
         worker_threads_spawned: io_threads.saturating_add(cpu_threads),
@@ -376,5 +604,29 @@ fn run_multithreaded(
         cpu_threads_spawned: cpu_threads,
         objects_processed: total_objects,
         findings_emitted: total_findings,
+        lifecycle_state,
     })
+}
+
+fn finalize_paused_multithreaded(
+    shared: &PipelineShared<'_>,
+    total_objects: &mut u64,
+    total_findings: &mut u64,
+) -> Result<ScanLifecycleState, PipelineError> {
+    let unfinished = shared.active_stripes.drain_unfinished();
+    if !unfinished.is_empty() {
+        let mut drain_writer = shared.sink.open_worker_writer(0)?;
+        for state in unfinished {
+            let (objs, finds) =
+                finalize_paused_from_drain(&state, shared, drain_writer.as_mut())?;
+            *total_objects = total_objects.saturating_add(objs);
+            *total_findings = total_findings.saturating_add(finds);
+        }
+        drain_writer.flush()?;
+    }
+    let lifecycle_state = ScanLifecycleState::Paused {
+        epoch: shared.active_epoch,
+    };
+    shared.sink.record_state_transition(lifecycle_state)?;
+    Ok(lifecycle_state)
 }

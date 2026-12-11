@@ -19,11 +19,12 @@ use ads_sink::{
 };
 use ads_types::{
     DetectorId, FindingFlags, IncludeRawValues, Locator, LocatorSegment, NORMALIZER_VERSION_V1,
-    Normalizer, ObjectFlags, PluginFaultSummary, Severity, compute_value_hmac,
+    Normalizer, ObjectFlags, PluginFaultSummary, ReadPlan, Severity, compute_value_hmac,
 };
 
 use crate::distinct::BoundedDistinctCounter;
 use crate::source::{DataSourceError, DiscoveredObject, RecordBatchReader, SequentialReader};
+use crate::watchdog::ObjectStallWatchdog;
 
 use super::config::{PipelineError, PipelineShared};
 use super::emitter::{BatchEmitter, max_batch_target};
@@ -120,6 +121,7 @@ fn run_and_finalize_extract(
     let guard = ActiveObjectFinishGuard::new(&shared.telemetry, object_id, object.total_bytes);
     let probe = object.probe_info(head, tail);
     let active_handle = register_active_if_needed(&object, object_id, &probe, shared);
+    let watchdog = shared.make_object_watchdog();
 
     let (route_res, mut state) = run_extract_phase(
         object_id,
@@ -127,6 +129,7 @@ fn run_and_finalize_extract(
         &probe,
         extract_input,
         active_handle,
+        watchdog.as_ref(),
         shared,
         scratch,
         writer,
@@ -139,6 +142,8 @@ fn run_and_finalize_extract(
         object,
         route_res,
         &mut state,
+        watchdog.as_ref(),
+        shared,
         writer,
         max_batch,
         guard,
@@ -168,6 +173,7 @@ fn process_scan_object(
             });
             let probe = object.probe_info(head, tail);
             let active_handle = register_active_if_needed(&object, object_id, &probe, shared);
+            let watchdog = shared.make_object_watchdog();
             let mut extract_input = ExtractInput::from_slice(bytes);
             let guard =
                 ActiveObjectFinishGuard::new(&shared.telemetry, object_id, object.total_bytes);
@@ -178,6 +184,7 @@ fn process_scan_object(
                 &probe,
                 &mut extract_input,
                 active_handle,
+                watchdog.as_ref(),
                 shared,
                 scratch,
                 writer,
@@ -194,6 +201,8 @@ fn process_scan_object(
                 object,
                 route_res,
                 &mut state,
+                watchdog.as_ref(),
+                shared,
                 writer,
                 max_batch,
                 guard,
@@ -270,13 +279,14 @@ fn run_extract_phase(
     probe: &ProbeInfo<'_>,
     extract_input: &mut ExtractInput<'_>,
     active_handle: Option<ActiveObjectHandle>,
+    watchdog: Option<&ObjectStallWatchdog>,
     shared: &PipelineShared<'_>,
     scratch: &mut DetectionScratch,
     writer: &mut dyn WorkerResultWriter,
     max_batch: u64,
     allow_midstream_flush: bool,
 ) -> (Result<ExtractRouteOutcome, ExtractError>, ObjectExtractState) {
-    let stop_cb = || shared.is_stopping();
+    let stop_cb = || shared.is_cancelling() || watchdog.is_some_and(ObjectStallWatchdog::is_stalled);
     let mut ctx = ExtractContext::new(Arc::clone(&shared.governor))
         .with_read_plan(shared.config.read_plan)
         .with_container_limits(shared.config.anti_bomb_limits)
@@ -291,6 +301,7 @@ fn run_extract_phase(
         shared,
         scratch,
         active_handle,
+        watchdog,
         emitter: BatchEmitter::new(writer, max_batch),
         allow_midstream_flush,
         stats: ObjectScanAccum::default(),
@@ -383,11 +394,14 @@ fn emit_errored_object(
     Ok(sent_count)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finalize_extract_object(
     object_id: u64,
     object: DiscoveredObject,
     route_res: Result<ExtractRouteOutcome, ExtractError>,
     state: &mut ObjectExtractState,
+    watchdog: Option<&ObjectStallWatchdog>,
+    shared: &PipelineShared<'_>,
     writer: &mut dyn WorkerResultWriter,
     max_batch: u64,
     guard: ActiveObjectFinishGuard<'_>,
@@ -435,6 +449,11 @@ fn finalize_extract_object(
             let sent_count = emitter.emit_summary(summary)?;
             guard.finish(ObjectStatus::Skipped);
             Ok(sent_count)
+        }
+        Err(ExtractError::Cancelled)
+            if !shared.is_cancelling() && watchdog.is_some_and(ObjectStallWatchdog::is_stalled) =>
+        {
+            emit_stall_errored_object(object_id, object, &state.stats, emitter, guard)
         }
         Err(ExtractError::Cancelled) => Err(PipelineError::Cancelled),
         Err(ExtractError::Sink(sink_err)) => Err(PipelineError::Sink(sink_err)),
@@ -510,6 +529,40 @@ impl RecordStreamState<'_, '_> {
     }
 }
 
+fn emit_stall_errored_object(
+    object_id: u64,
+    object: DiscoveredObject,
+    accum: &ObjectScanAccum,
+    emitter: BatchEmitter<'_>,
+    guard: ActiveObjectFinishGuard<'_>,
+) -> Result<u64, PipelineError> {
+    let msg = format!("object {} stalled without progress", object.uri);
+    emit_errored_object(
+        object_id,
+        object,
+        accum,
+        ErrorKind::StallTimeout,
+        msg,
+        emitter,
+        guard,
+    )
+}
+
+fn fast_scan_byte_cap(read_plan: ReadPlan) -> Option<u64> {
+    match read_plan {
+        ReadPlan::Full => None,
+        ReadPlan::FastScan {
+            num_windows,
+            window_size,
+            ..
+        } => Some(
+            u64::try_from(num_windows)
+                .unwrap_or(u64::MAX)
+                .saturating_mul(window_size),
+        ),
+    }
+}
+
 fn process_record_stream_object(
     object_id: u64,
     object: DiscoveredObject,
@@ -527,6 +580,8 @@ fn process_record_stream_object(
                 .telemetry
                 .start_active_object_handle(object_id, &object.uri, object.total_bytes, 0)
         });
+    let watchdog = shared.make_object_watchdog();
+    let fast_scan_cap = fast_scan_byte_cap(shared.config.read_plan);
 
     let mut state = RecordStreamState {
         object_id,
@@ -537,12 +592,23 @@ fn process_record_stream_object(
         accum: ObjectScanAccum::default(),
     };
     let mut row_count = 0u64;
+    let mut estimated = false;
 
     loop {
-        if shared.is_stopping() {
+        if shared.is_cancelling() {
             return Err(PipelineError::Cancelled);
         }
+        if watchdog.as_ref().is_some_and(ObjectStallWatchdog::is_stalled) {
+            return emit_stall_errored_object(
+                object_id,
+                object,
+                &state.accum,
+                state.emitter,
+                guard,
+            );
+        }
 
+        let at_cap = fast_scan_cap.is_some_and(|cap| state.accum.scanned_bytes >= cap);
         let batch = match reader.next_batch() {
             Ok(Some(batch)) => batch,
             Ok(None) => break,
@@ -561,8 +627,25 @@ fn process_record_stream_object(
             }
         };
 
+        if watchdog.as_ref().is_some_and(ObjectStallWatchdog::is_stalled) {
+            return emit_stall_errored_object(
+                object_id,
+                object,
+                &state.accum,
+                state.emitter,
+                guard,
+            );
+        }
+
         if batch.is_empty() {
             continue;
+        }
+        if at_cap {
+            estimated = true;
+            break;
+        }
+        if let Some(wd) = &watchdog {
+            wd.touch();
         }
         row_count = row_count.saturating_add(1);
         if let Err(err_res) = state.scan_batch(&object.uri, &batch, row_count) {
@@ -579,6 +662,9 @@ fn process_record_stream_object(
                 Err(fatal) => Err(fatal),
             };
         }
+        if let Some(wd) = &watchdog {
+            wd.touch();
+        }
     }
 
     let (final_status, summary) = build_completed_summary(
@@ -586,7 +672,7 @@ fn process_record_stream_object(
         object,
         &state.accum,
         String::from("record_stream"),
-        false,
+        estimated,
         None,
     );
     let sent_count = state.emitter.emit_summary(summary)?;
@@ -628,6 +714,7 @@ struct PipelineExtractSink<'a, 'b> {
     shared: &'a PipelineShared<'a>,
     scratch: &'a mut DetectionScratch,
     active_handle: Option<ActiveObjectHandle>,
+    watchdog: Option<&'a ObjectStallWatchdog>,
     emitter: BatchEmitter<'b>,
     allow_midstream_flush: bool,
     stats: ObjectScanAccum,
@@ -635,17 +722,116 @@ struct PipelineExtractSink<'a, 'b> {
     fatal_detect_error: Option<DetectError>,
 }
 
+impl PipelineExtractSink<'_, '_> {
+    fn handle_text_chunk(
+        &mut self,
+        text: &str,
+        locator_segments: &[LocatorSegment],
+        base_offset: Option<u64>,
+    ) -> Result<(), ExtractError> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        if let Some(wd) = self.watchdog {
+            wd.touch();
+        }
+        let output = match scan_text_with_profile(
+            &self.shared.plan,
+            self.scratch,
+            text,
+            self.shared.config.scan_profile,
+            None,
+        ) {
+            Ok(out) => out,
+            Err(err @ DetectError::PlanMismatch { .. }) => {
+                self.fatal_detect_error = Some(err);
+                return Err(ExtractError::Aborted(ErrorKind::PluginError));
+            }
+            Err(_err) => {
+                return Err(ExtractError::Aborted(ErrorKind::QuotaExceeded));
+            }
+        };
+        if let Err(err) = record_scan_output_for_text(
+            self.object_id,
+            self.source_uri,
+            text,
+            locator_segments,
+            base_offset,
+            output,
+            self.shared,
+            self.active_handle.as_ref(),
+            &mut self.stats,
+            &mut self.emitter,
+            self.allow_midstream_flush,
+        ) {
+            self.fatal_sink_error = Some(err.clone());
+            return Err(ExtractError::Sink(err));
+        }
+        Ok(())
+    }
+
+    fn handle_record_batch(&mut self, fields: &[OwnedRecordField]) -> Result<(), ExtractError> {
+        if fields.is_empty() {
+            return Ok(());
+        }
+        if let Some(wd) = self.watchdog {
+            wd.touch();
+        }
+        let detect_fields: Vec<RecordField<'_>> =
+            fields.iter().map(OwnedRecordField::as_detect_field).collect();
+        let output = match scan_record_with_profile(
+            &self.shared.plan,
+            self.scratch,
+            &detect_fields,
+            self.shared.config.scan_profile,
+            None,
+        ) {
+            Ok(out) => out,
+            Err(err @ DetectError::PlanMismatch { .. }) => {
+                self.fatal_detect_error = Some(err);
+                return Err(ExtractError::Aborted(ErrorKind::PluginError));
+            }
+            Err(_) => {
+                return Err(ExtractError::Aborted(ErrorKind::QuotaExceeded));
+            }
+        };
+        if let Err(err) = record_scan_output_for_fields(
+            self.object_id,
+            self.source_uri,
+            fields,
+            output,
+            self.shared,
+            self.active_handle.as_ref(),
+            &mut self.stats,
+            &mut self.emitter,
+            self.allow_midstream_flush,
+        ) {
+            self.fatal_sink_error = Some(err.clone());
+            return Err(ExtractError::Sink(err));
+        }
+        Ok(())
+    }
+}
+
 impl ExtractSink for PipelineExtractSink<'_, '_> {
     fn on_event(&mut self, event: ExtractEvent<'_>) -> Result<(), ExtractError> {
+        if self.watchdog.is_some_and(ObjectStallWatchdog::is_stalled) {
+            return Err(ExtractError::Aborted(ErrorKind::StallTimeout));
+        }
         match event {
             ExtractEvent::Progress {
                 scanned_bytes_delta,
-                ..
+                structural,
             } => {
                 self.stats.scanned_bytes = self
                     .stats
                     .scanned_bytes
                     .saturating_add(scanned_bytes_delta);
+                if (scanned_bytes_delta > 0 || structural.is_some())
+                    && let Some(wd) = self.watchdog
+                {
+                    wd.touch();
+                }
                 Ok(())
             }
             ExtractEvent::TextChunk {
@@ -653,82 +839,8 @@ impl ExtractSink for PipelineExtractSink<'_, '_> {
                 locator_segments,
                 base_offset,
                 ..
-            } => {
-                if text.is_empty() {
-                    return Ok(());
-                }
-                let output = match scan_text_with_profile(
-                    &self.shared.plan,
-                    self.scratch,
-                    text.as_ref(),
-                    self.shared.config.scan_profile,
-                    None,
-                ) {
-                    Ok(out) => out,
-                    Err(err @ DetectError::PlanMismatch { .. }) => {
-                        self.fatal_detect_error = Some(err);
-                        return Err(ExtractError::Aborted(ErrorKind::PluginError));
-                    }
-                    Err(_err) => {
-                        return Err(ExtractError::Aborted(ErrorKind::QuotaExceeded));
-                    }
-                };
-                if let Err(err) = record_scan_output_for_text(
-                    self.object_id,
-                    self.source_uri,
-                    text.as_ref(),
-                    &locator_segments,
-                    base_offset,
-                    output,
-                    self.shared,
-                    self.active_handle.as_ref(),
-                    &mut self.stats,
-                    &mut self.emitter,
-                    self.allow_midstream_flush,
-                ) {
-                    self.fatal_sink_error = Some(err.clone());
-                    return Err(ExtractError::Sink(err));
-                }
-                Ok(())
-            }
-            ExtractEvent::RecordBatch { fields } => {
-                if fields.is_empty() {
-                    return Ok(());
-                }
-                let detect_fields: Vec<RecordField<'_>> =
-                    fields.iter().map(OwnedRecordField::as_detect_field).collect();
-                let output = match scan_record_with_profile(
-                    &self.shared.plan,
-                    self.scratch,
-                    &detect_fields,
-                    self.shared.config.scan_profile,
-                    None,
-                ) {
-                    Ok(out) => out,
-                    Err(err @ DetectError::PlanMismatch { .. }) => {
-                        self.fatal_detect_error = Some(err);
-                        return Err(ExtractError::Aborted(ErrorKind::PluginError));
-                    }
-                    Err(_) => {
-                        return Err(ExtractError::Aborted(ErrorKind::QuotaExceeded));
-                    }
-                };
-                if let Err(err) = record_scan_output_for_fields(
-                    self.object_id,
-                    self.source_uri,
-                    &fields,
-                    output,
-                    self.shared,
-                    self.active_handle.as_ref(),
-                    &mut self.stats,
-                    &mut self.emitter,
-                    self.allow_midstream_flush,
-                ) {
-                    self.fatal_sink_error = Some(err.clone());
-                    return Err(ExtractError::Sink(err));
-                }
-                Ok(())
-            }
+            } => self.handle_text_chunk(text.as_ref(), &locator_segments, base_offset),
+            ExtractEvent::RecordBatch { fields } => self.handle_record_batch(&fields),
             ExtractEvent::ChildStream { .. } => Ok(()),
         }
     }

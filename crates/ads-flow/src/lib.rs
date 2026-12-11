@@ -7,6 +7,7 @@ pub mod fs;
 pub mod pipeline;
 pub mod source;
 pub mod stdin;
+pub mod watchdog;
 
 pub use distinct::BoundedDistinctCounter;
 
@@ -28,3 +29,4 @@ pub use stdin::{
     PrefixLimitedReader, ReplaySequentialReader, STDIN_SOURCE_ID, STDIN_SOURCE_URI,
     StdinDataSource, StdinSequentialReader,
 };
+pub use watchdog::{CoarseClock, ObjectStallWatchdog};

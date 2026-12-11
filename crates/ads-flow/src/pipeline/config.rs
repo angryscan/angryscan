@@ -8,8 +8,12 @@ use std::time::Duration;
 use ads_detect::{DetectError, DetectionPlan, ScanProfile};
 use ads_extract::ExtractorRegistry;
 use ads_mem::{AntiBombLimits, ChunkSlabPool, MemoryGovernor, MemoryProfile, PoolError};
-use ads_sink::{ResultSink, SinkError, TelemetryTracker};
+use ads_sink::{
+    IncrementalBaseline, ResultSink, ResumeState, ScanLifecycleState, SinkError, TelemetryTracker,
+};
 use ads_types::{IncludeRawValues, ReadPlan, compute_key_id};
+
+use crate::watchdog::{CoarseClock, ObjectStallWatchdog};
 
 use super::striping::{ActiveStripeRegistry, striping_slab_size_if_available};
 
@@ -32,7 +36,7 @@ pub const DEFAULT_STRIPE_SIZE_BYTES: u64 = 512 * 1024;
 pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Configuration for [`crate::ScanPipeline`].
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct PipelineConfig {
     /// Number of I/O worker threads (`0` in `EmbeddedUdf`, otherwise clamped to `>= 1`).
     pub io_threads: usize,
@@ -58,6 +62,24 @@ pub struct PipelineConfig {
     pub stripe_split_threshold_bytes: u64,
     /// Core stripe size in bytes for adaptive parallel striping.
     pub stripe_size_bytes: u64,
+    /// Optional cooperative per-object stall timeout (`None` disables stall watchdog and background ticker).
+    pub object_stall_timeout: Option<Duration>,
+    /// Optional injected [`CoarseClock`] (primarily for deterministic stall tests without `sleep`).
+    pub clock: Option<Arc<CoarseClock>>,
+    /// Optional cooperative graceful-pause signal.
+    pub pause_signal: Option<Arc<AtomicBool>>,
+    /// Active store epoch (`0` by default, or overridden by `resume_state.epoch` when larger).
+    pub epoch: u32,
+    /// Optional periodic diagnostic checkpoint interval in bytes for striped giant files.
+    pub giant_checkpoint_interval_bytes: Option<u64>,
+    /// Optional crash-safe resume state exported from a prior scan epoch.
+    pub resume_state: Option<ResumeState>,
+    /// Whether previously `Errored` URIs in `resume_state` should be retried (`false` skips them).
+    pub retry_errors: bool,
+    /// Deterministic 32-byte fingerprint of the active detection plan and profile.
+    pub plan_fingerprint: [u8; 32],
+    /// Optional incremental scan baseline for skipping unchanged files pre-scan.
+    pub incremental_baseline: Option<IncrementalBaseline>,
 }
 
 impl Default for PipelineConfig {
@@ -75,9 +97,56 @@ impl Default for PipelineConfig {
             active_telemetry_threshold_bytes: DEFAULT_ACTIVE_TELEMETRY_THRESHOLD_BYTES,
             stripe_split_threshold_bytes: DEFAULT_STRIPE_SPLIT_THRESHOLD_BYTES,
             stripe_size_bytes: DEFAULT_STRIPE_SIZE_BYTES,
+            object_stall_timeout: None,
+            clock: None,
+            pause_signal: None,
+            epoch: 0,
+            giant_checkpoint_interval_bytes: None,
+            resume_state: None,
+            retry_errors: false,
+            plan_fingerprint: [0u8; 32],
+            incremental_baseline: None,
         }
     }
 }
+
+impl PartialEq for PipelineConfig {
+    fn eq(&self, other: &Self) -> bool {
+        let clock_eq = match (&self.clock, &other.clock) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        let pause_eq = match (&self.pause_signal, &other.pause_signal) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        self.io_threads == other.io_threads
+            && self.cpu_threads == other.cpu_threads
+            && self.memory_profile == other.memory_profile
+            && self.scan_profile == other.scan_profile
+            && self.read_plan == other.read_plan
+            && self.include_raw_values == other.include_raw_values
+            && self.master_key == other.master_key
+            && self.anti_bomb_limits == other.anti_bomb_limits
+            && self.queue_capacity == other.queue_capacity
+            && self.active_telemetry_threshold_bytes == other.active_telemetry_threshold_bytes
+            && self.stripe_split_threshold_bytes == other.stripe_split_threshold_bytes
+            && self.stripe_size_bytes == other.stripe_size_bytes
+            && self.object_stall_timeout == other.object_stall_timeout
+            && clock_eq
+            && pause_eq
+            && self.epoch == other.epoch
+            && self.giant_checkpoint_interval_bytes == other.giant_checkpoint_interval_bytes
+            && self.resume_state == other.resume_state
+            && self.retry_errors == other.retry_errors
+            && self.plan_fingerprint == other.plan_fingerprint
+            && self.incremental_baseline == other.incremental_baseline
+    }
+}
+
+impl Eq for PipelineConfig {}
 
 impl fmt::Debug for PipelineConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -100,12 +169,27 @@ impl fmt::Debug for PipelineConfig {
                 &self.stripe_split_threshold_bytes,
             )
             .field("stripe_size_bytes", &self.stripe_size_bytes)
+            .field("object_stall_timeout", &self.object_stall_timeout)
+            .field("has_clock", &self.clock.is_some())
+            .field("has_pause_signal", &self.pause_signal.is_some())
+            .field("epoch", &self.epoch)
+            .field(
+                "giant_checkpoint_interval_bytes",
+                &self.giant_checkpoint_interval_bytes,
+            )
+            .field("has_resume_state", &self.resume_state.is_some())
+            .field("retry_errors", &self.retry_errors)
+            .field("plan_fingerprint", &self.plan_fingerprint)
+            .field(
+                "has_incremental_baseline",
+                &self.incremental_baseline.is_some(),
+            )
             .finish()
     }
 }
 
 /// Summary counters returned by [`crate::ScanPipeline::run`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PipelineRunReport {
     /// Total background OS worker threads spawned (`0` in `EmbeddedUdf` or `cpu_threads == 0`).
     pub worker_threads_spawned: usize,
@@ -117,6 +201,21 @@ pub struct PipelineRunReport {
     pub objects_processed: u64,
     /// Total [`ads_sink::FindingRecord`] items emitted to [`ResultSink`].
     pub findings_emitted: u64,
+    /// Terminal lifecycle state reached by the pipeline run (`Completed` or `Paused`).
+    pub lifecycle_state: ScanLifecycleState,
+}
+
+impl Default for PipelineRunReport {
+    fn default() -> Self {
+        Self {
+            worker_threads_spawned: 0,
+            io_threads_spawned: 0,
+            cpu_threads_spawned: 0,
+            objects_processed: 0,
+            findings_emitted: 0,
+            lifecycle_state: ScanLifecycleState::Completed,
+        }
+    }
 }
 
 /// Fatal execution error returned by [`crate::ScanPipeline::run`].
@@ -205,6 +304,7 @@ impl Drop for IoSlabLease {
 pub(crate) struct PipelineShared<'a> {
     pub(crate) config: &'a PipelineConfig,
     pub(crate) key_id: [u8; 32],
+    pub(crate) active_epoch: u32,
     pub(crate) plan: Arc<DetectionPlan>,
     pub(crate) registry: Arc<ExtractorRegistry>,
     pub(crate) governor: Arc<MemoryGovernor>,
@@ -212,6 +312,7 @@ pub(crate) struct PipelineShared<'a> {
     pub(crate) sink: Arc<dyn ResultSink>,
     pub(crate) telemetry: Arc<TelemetryTracker>,
     pub(crate) cancel: Arc<AtomicBool>,
+    pub(crate) clock: Option<Arc<CoarseClock>>,
     pub(crate) active_stripes: ActiveStripeRegistry,
     io_slab_inflight_bytes: Arc<AtomicU64>,
     next_object_id: AtomicU64,
@@ -220,6 +321,7 @@ pub(crate) struct PipelineShared<'a> {
 }
 
 impl<'a> PipelineShared<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         config: &'a PipelineConfig,
         plan: Arc<DetectionPlan>,
@@ -228,11 +330,39 @@ impl<'a> PipelineShared<'a> {
         sink: Arc<dyn ResultSink>,
         telemetry: Arc<TelemetryTracker>,
         cancel: Arc<AtomicBool>,
+        is_synchronous: bool,
     ) -> Self {
         let slab_pool = Arc::new(ChunkSlabPool::new(Arc::clone(&governor)));
+        let clock = if let Some(timeout) = config.object_stall_timeout {
+            if let Some(injected) = &config.clock {
+                Some(Arc::clone(injected))
+            } else if is_synchronous {
+                Some(Arc::new(CoarseClock::instant_fallback()))
+            } else {
+                let tick_interval =
+                    (timeout / 4).clamp(Duration::from_millis(5), Duration::from_millis(50));
+                Some(Arc::new(CoarseClock::spawn_ticker(tick_interval)))
+            }
+        } else {
+            config.clock.clone()
+        };
+        let active_epoch = config
+            .resume_state
+            .as_ref()
+            .map_or(config.epoch, |rs| config.epoch.max(rs.epoch));
+        let initial_object_id = config.resume_state.as_ref().map_or(1, |rs| {
+            let max_cp = rs
+                .giant_checkpoints
+                .values()
+                .map(|cp| cp.object_id.saturating_add(1))
+                .max()
+                .unwrap_or(1);
+            rs.next_object_id.max(max_cp).max(1)
+        });
         Self {
             config,
             key_id: compute_key_id(&config.master_key),
+            active_epoch,
             plan,
             registry,
             governor,
@@ -240,9 +370,10 @@ impl<'a> PipelineShared<'a> {
             sink,
             telemetry,
             cancel,
+            clock,
             active_stripes: ActiveStripeRegistry::new(config.cpu_threads.max(2)),
             io_slab_inflight_bytes: Arc::new(AtomicU64::new(0)),
-            next_object_id: AtomicU64::new(1),
+            next_object_id: AtomicU64::new(initial_object_id),
             fatal_abort: AtomicBool::new(false),
             first_fatal_error: Mutex::new(None),
         }
@@ -276,8 +407,25 @@ impl<'a> PipelineShared<'a> {
         }
     }
 
-    pub(crate) fn is_stopping(&self) -> bool {
+    pub(crate) fn is_cancelling(&self) -> bool {
         self.cancel.load(Ordering::Relaxed) || self.fatal_abort.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn is_pausing(&self) -> bool {
+        self.config
+            .pause_signal
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.is_cancelling() || self.is_pausing()
+    }
+
+    pub(crate) fn make_object_watchdog(&self) -> Option<ObjectStallWatchdog> {
+        let timeout = self.config.object_stall_timeout?;
+        let clock = self.clock.as_ref()?;
+        Some(ObjectStallWatchdog::new(Arc::clone(clock), timeout))
     }
 
     pub(crate) fn alloc_object_id(&self) -> u64 {
