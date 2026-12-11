@@ -453,3 +453,84 @@ fn fs_discovery_cancellation_stops_early() {
     assert_eq!(res, Err(DataSourceError::Cancelled));
     assert_eq!(count, 1);
 }
+
+#[cfg(unix)]
+#[test]
+fn unix_non_utf8_filename_discovers_and_opens_losslessly() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = TempDir::new().expect("tempdir");
+    let raw_name = OsStr::from_bytes(b"bad_\xff_\xfe_file.txt");
+    let file_path = dir.path().join(raw_name);
+    fs::write(&file_path, b"non-utf8-payload").unwrap();
+
+    let source = FsDataSource::new(FsDiscoveryConfig::new(vec![dir.path().to_path_buf()])).unwrap();
+    let (objects, _skipped, errors) = collect_discovery(&source).unwrap();
+    assert_eq!(errors, []);
+    assert_eq!(objects.len(), 1);
+    assert!(
+        objects[0].opaque_key.starts_with("\0unix-hex:"),
+        "expected NUL-prefixed unix-hex opaque_key, got {:?}",
+        objects[0].opaque_key
+    );
+
+    let OpenedObject::RandomAccess(reader) = source
+        .open(&objects[0])
+        .expect("FsDataSource::open must decode non-UTF-8 path losslessly")
+    else {
+        panic!("expected RandomAccess");
+    };
+    let mut buf = vec![0u8; usize::try_from(reader.len()).unwrap()];
+    reader.read_exact_at(0, &mut buf).unwrap();
+    assert_eq!(buf, b"non-utf8-payload");
+}
+
+#[cfg(unix)]
+#[test]
+fn fs_discovery_one_file_system_skips_cross_device_file_symlink() {
+    use std::os::unix::fs::{MetadataExt, symlink};
+
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+    let root_dev = fs::metadata(root).unwrap().dev();
+
+    // Find an existing regular file on a different filesystem device (e.g., `/proc/version` on procfs).
+    let cross_dev_target = ["/proc/version", "/etc/hosts", "/bin/sh"]
+        .into_iter()
+        .map(Path::new)
+        .find(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.dev() != root_dev));
+
+    let Some(target) = cross_dev_target else {
+        // Environment has all probed paths on a single device; cannot exercise cross-device boundary.
+        return;
+    };
+
+    let local_file = root.join("local.txt");
+    fs::write(&local_file, b"local").unwrap();
+    let cross_link = root.join("cross_file_link.txt");
+    symlink(target, &cross_link).unwrap();
+
+    // With one_file_system = true and follow_symlinks = true, cross-device file symlink must be skipped.
+    let cfg_one_fs = FsDiscoveryConfig::new(vec![root.to_path_buf()])
+        .with_follow_symlinks(true)
+        .with_one_file_system(true);
+    let src_one_fs = FsDataSource::new(cfg_one_fs).unwrap();
+    let (objs, skipped, errors) = collect_discovery(&src_one_fs).unwrap();
+    assert_eq!(errors, []);
+    assert_eq!(objs.len(), 1, "expected only local.txt, got {objs:?}");
+    assert_eq!(objs[0].file_name.as_deref(), Some("local.txt"));
+    assert!(
+        !skipped.is_empty(),
+        "expected cross-device file symlink to emit SkippedPreScan"
+    );
+
+    // With one_file_system = false and follow_symlinks = true, both files are discovered.
+    let cfg_multi_fs = FsDiscoveryConfig::new(vec![root.to_path_buf()])
+        .with_follow_symlinks(true)
+        .with_one_file_system(false);
+    let src_multi_fs = FsDataSource::new(cfg_multi_fs).unwrap();
+    let (objs_multi, _, errors_multi) = collect_discovery(&src_multi_fs).unwrap();
+    assert_eq!(errors_multi, []);
+    assert_eq!(objs_multi.len(), 2, "expected both files when one_file_system=false");
+}

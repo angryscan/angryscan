@@ -145,7 +145,6 @@ impl<'a> BatchEmitter<'a> {
         self.flush_pending_batches()?;
         let batch = FindingBatch::new(Vec::new(), vec![summary], Vec::new());
         self.writer.emit_batch(batch)?;
-        self.writer.flush()?;
         Ok(self.findings_emitted)
     }
 }

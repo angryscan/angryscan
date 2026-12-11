@@ -2,10 +2,13 @@
 
 #![forbid(unsafe_code)]
 
+pub mod distinct;
 pub mod fs;
 pub mod pipeline;
 pub mod source;
 pub mod stdin;
+
+pub use distinct::BoundedDistinctCounter;
 
 pub use fs::{
     FS_SOURCE_ID, FsDataSource, FsDiscoveryConfig, FsFileReader, MAX_DIR_DEPTH,

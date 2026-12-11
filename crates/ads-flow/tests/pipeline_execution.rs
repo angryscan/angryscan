@@ -1848,3 +1848,391 @@ fn tiny_compute_scratch_below_min_per_worker_is_rejected() {
 
     assert!(matches!(err, PipelineError::Detect(_)));
 }
+
+#[test]
+fn writer_flush_is_called_once_per_worker_not_per_object() {
+    struct CountingFlushSink {
+        inner: Arc<MemoryBackedResultSink>,
+        flush_count: Arc<AtomicUsize>,
+    }
+
+    impl ResultSink for CountingFlushSink {
+        fn open_worker_writer(
+            &self,
+            worker_id: usize,
+        ) -> Result<Box<dyn WorkerResultWriter>, SinkError> {
+            let w = self.inner.open_worker_writer(worker_id)?;
+            Ok(Box::new(CountingFlushWriter {
+                inner: w,
+                flush_count: Arc::clone(&self.flush_count),
+            }))
+        }
+
+        fn report_plugin_fault(&self, fault: PluginFaultSummary) -> Result<(), SinkError> {
+            self.inner.report_plugin_fault(fault)
+        }
+
+        fn progress_snapshot(&self) -> ScanProgressSnapshot {
+            self.inner.progress_snapshot()
+        }
+
+        fn finalize(&self) -> Result<ScanSummary, SinkError> {
+            self.inner.finalize()
+        }
+
+        fn close(&self) {
+            self.inner.close();
+        }
+    }
+
+    struct CountingFlushWriter {
+        inner: Box<dyn WorkerResultWriter>,
+        flush_count: Arc<AtomicUsize>,
+    }
+
+    impl WorkerResultWriter for CountingFlushWriter {
+        fn try_emit_batch(&mut self, batch: FindingBatch) -> Result<(), SinkError> {
+            self.inner.try_emit_batch(batch)
+        }
+
+        fn emit_batch(&mut self, batch: FindingBatch) -> Result<(), SinkError> {
+            self.inner.emit_batch(batch)
+        }
+
+        fn flush(&mut self) -> Result<(), SinkError> {
+            self.flush_count.fetch_add(1, Ordering::Relaxed);
+            self.inner.flush()
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let num_files = 10usize;
+    for i in 0..num_files {
+        let body = if i % 2 == 0 {
+            format!("contact=u{i}@example.com\n")
+        } else {
+            String::from("clean file content\n")
+        };
+        fs::write(dir.path().join(format!("f{i}.txt")), body).unwrap();
+    }
+    let source = FsDataSource::new(FsDiscoveryConfig::new(vec![dir.path().to_path_buf()])).unwrap();
+
+    for (cpu_threads, expected_flushes) in [(0usize, 1usize), (1, 1), (2, 2)] {
+        let flush_count = Arc::new(AtomicUsize::new(0));
+        let governor = Arc::new(MemoryGovernor::new(
+            MemoryProfile::Balanced,
+            64 * 1024 * 1024,
+            None,
+            cpu_threads.max(1),
+        ));
+        let telemetry = Arc::new(ads_sink::TelemetryTracker::new());
+        let mem_sink = Arc::new(MemoryBackedResultSink::with_telemetry(
+            Arc::clone(&governor),
+            Arc::clone(&telemetry),
+        ));
+        let sink: Arc<dyn ResultSink> = Arc::new(CountingFlushSink {
+            inner: Arc::clone(&mem_sink),
+            flush_count: Arc::clone(&flush_count),
+        });
+
+        ScanPipeline::new(PipelineConfig {
+            io_threads: 1,
+            cpu_threads,
+            ..PipelineConfig::default()
+        })
+        .run(
+            &source,
+            email_plan(),
+            Arc::new(ExtractorRegistry::with_builtin_extractors()),
+            governor,
+            sink,
+            telemetry,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+
+        assert_eq!(
+            flush_count.load(Ordering::Relaxed),
+            expected_flushes,
+            "cpu_threads={cpu_threads}: flush() must be called once per worker, not {num_files} times"
+        );
+        let summary = mem_sink.finalize().unwrap();
+        assert_eq!(summary.affected_objects + summary.clean_objects, 10);
+    }
+}
+
+#[test]
+fn io_worker_panic_aborts_slow_discovery_and_sibling_workers_immediately() {
+    struct PanicFirstSlowDiscoverySource {
+        discovered: Arc<AtomicUsize>,
+    }
+
+    impl DataSource for PanicFirstSlowDiscoverySource {
+        fn source_id(&self) -> &'static str {
+            "panic-slow-disc"
+        }
+
+        fn discover(
+            &self,
+            cancel: &dyn Fn() -> bool,
+            emit: &mut dyn FnMut(DiscoveryEvent) -> bool,
+        ) -> Result<(), DataSourceError> {
+            for i in 0..100 {
+                if cancel() {
+                    return Err(DataSourceError::Cancelled);
+                }
+                self.discovered.fetch_add(1, Ordering::Relaxed);
+                let ok = emit(DiscoveryEvent::Object(DiscoveredObject {
+                    uri: format!("pslow://{i}.txt"),
+                    source_id: String::from("panic-slow-disc"),
+                    file_name: Some(format!("{i}.txt")),
+                    extension: Some(String::from("txt")),
+                    mime_hint: None,
+                    total_bytes: 16,
+                    source_fingerprint: None,
+                    opaque_key: format!("{i}.txt"),
+                }));
+                if !ok {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        }
+
+        fn open(&self, object: &DiscoveredObject) -> Result<OpenedObject, DataSourceError> {
+            assert!(
+                object.opaque_key != "0.txt",
+                "simulated I/O worker panic with siblings"
+            );
+            Ok(OpenedObject::RandomAccess(Arc::new(
+                b"ok@example.com  ".to_vec(),
+            )))
+        }
+    }
+
+    let discovered = Arc::new(AtomicUsize::new(0));
+    let source = PanicFirstSlowDiscoverySource {
+        discovered: Arc::clone(&discovered),
+    };
+    let governor = Arc::new(MemoryGovernor::new(
+        MemoryProfile::Balanced,
+        64 * 1024 * 1024,
+        None,
+        4,
+    ));
+    let telemetry = Arc::new(ads_sink::TelemetryTracker::new());
+    let sink = Arc::new(MemoryBackedResultSink::with_telemetry(
+        Arc::clone(&governor),
+        Arc::clone(&telemetry),
+    ));
+
+    let err = ScanPipeline::new(PipelineConfig {
+        io_threads: 2,
+        cpu_threads: 2,
+        ..PipelineConfig::default()
+    })
+    .run(
+        &source,
+        email_plan(),
+        Arc::new(ExtractorRegistry::with_builtin_extractors()),
+        governor,
+        sink,
+        telemetry,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap_err();
+
+    assert!(
+        matches!(err, PipelineError::WorkerPanicked(_)),
+        "expected WorkerPanicked, got {err:?}"
+    );
+    assert!(
+        discovered.load(Ordering::Relaxed) < 100,
+        "discovery should abort promptly when an I/O worker panics, got {}",
+        discovered.load(Ordering::Relaxed)
+    );
+}
+
+#[test]
+fn cpu_worker_panic_aborts_slow_discovery_immediately() {
+    struct PanickingSummarySink {
+        inner: Arc<MemoryBackedResultSink>,
+    }
+
+    impl ResultSink for PanickingSummarySink {
+        fn open_worker_writer(
+            &self,
+            worker_id: usize,
+        ) -> Result<Box<dyn WorkerResultWriter>, SinkError> {
+            let w = self.inner.open_worker_writer(worker_id)?;
+            Ok(Box::new(PanickingWriter {
+                inner: w,
+                should_panic: worker_id == 0,
+            }))
+        }
+
+        fn report_plugin_fault(&self, fault: PluginFaultSummary) -> Result<(), SinkError> {
+            self.inner.report_plugin_fault(fault)
+        }
+
+        fn progress_snapshot(&self) -> ScanProgressSnapshot {
+            self.inner.progress_snapshot()
+        }
+
+        fn finalize(&self) -> Result<ScanSummary, SinkError> {
+            self.inner.finalize()
+        }
+
+        fn close(&self) {
+            self.inner.close();
+        }
+    }
+
+    struct PanickingWriter {
+        inner: Box<dyn WorkerResultWriter>,
+        should_panic: bool,
+    }
+
+    impl WorkerResultWriter for PanickingWriter {
+        fn try_emit_batch(&mut self, batch: FindingBatch) -> Result<(), SinkError> {
+            self.inner.try_emit_batch(batch)
+        }
+
+        fn emit_batch(&mut self, batch: FindingBatch) -> Result<(), SinkError> {
+            assert!(!self.should_panic, "simulated CPU worker panic");
+            self.inner.emit_batch(batch)
+        }
+
+        fn flush(&mut self) -> Result<(), SinkError> {
+            self.inner.flush()
+        }
+    }
+
+    let discovered_count = Arc::new(AtomicUsize::new(0));
+    let source = SlowDiscoverySource {
+        discovered_count: Arc::clone(&discovered_count),
+    };
+    let governor = Arc::new(MemoryGovernor::new(
+        MemoryProfile::Balanced,
+        64 * 1024 * 1024,
+        None,
+        4,
+    ));
+    let telemetry = Arc::new(ads_sink::TelemetryTracker::new());
+    let mem_sink = Arc::new(MemoryBackedResultSink::with_telemetry(
+        Arc::clone(&governor),
+        Arc::clone(&telemetry),
+    ));
+    let sink: Arc<dyn ResultSink> = Arc::new(PanickingSummarySink { inner: mem_sink });
+
+    let err = ScanPipeline::new(PipelineConfig {
+        io_threads: 2,
+        cpu_threads: 2,
+        ..PipelineConfig::default()
+    })
+    .run(
+        &source,
+        email_plan(),
+        Arc::new(ExtractorRegistry::with_builtin_extractors()),
+        governor,
+        sink,
+        telemetry,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap_err();
+
+    assert!(
+        matches!(err, PipelineError::WorkerPanicked(_)),
+        "expected WorkerPanicked, got {err:?}"
+    );
+    assert!(
+        discovered_count.load(Ordering::Relaxed) < 100,
+        "discovery should abort promptly when a CPU worker panics, got {}",
+        discovered_count.load(Ordering::Relaxed)
+    );
+}
+
+#[test]
+fn fatal_discovery_error_aborts_queued_workers_immediately() {
+    struct FailDiscoveryWithSlowOpenSource {
+        opened_count: Arc<AtomicUsize>,
+    }
+
+    impl DataSource for FailDiscoveryWithSlowOpenSource {
+        fn source_id(&self) -> &'static str {
+            "fail-disc-slow-open"
+        }
+
+        fn discover(
+            &self,
+            _cancel: &dyn Fn() -> bool,
+            emit: &mut dyn FnMut(DiscoveryEvent) -> bool,
+        ) -> Result<(), DataSourceError> {
+            for i in 0..20 {
+                let _ = emit(DiscoveryEvent::Object(DiscoveredObject {
+                    uri: format!("fdisc://{i}.txt"),
+                    source_id: String::from("fail-disc-slow-open"),
+                    file_name: Some(format!("{i}.txt")),
+                    extension: Some(String::from("txt")),
+                    mime_hint: None,
+                    total_bytes: 16,
+                    source_fingerprint: None,
+                    opaque_key: format!("{i}.txt"),
+                }));
+            }
+            Err(DataSourceError::Io(String::from("fatal discovery failure")))
+        }
+
+        fn open(&self, _object: &DiscoveredObject) -> Result<OpenedObject, DataSourceError> {
+            self.opened_count.fetch_add(1, Ordering::Relaxed);
+            thread::sleep(Duration::from_millis(10));
+            Ok(OpenedObject::RandomAccess(Arc::new(
+                b"ok@example.com  ".to_vec(),
+            )))
+        }
+    }
+
+    let opened_count = Arc::new(AtomicUsize::new(0));
+    let source = FailDiscoveryWithSlowOpenSource {
+        opened_count: Arc::clone(&opened_count),
+    };
+    let governor = Arc::new(MemoryGovernor::new(
+        MemoryProfile::Balanced,
+        64 * 1024 * 1024,
+        None,
+        4,
+    ));
+    let telemetry = Arc::new(ads_sink::TelemetryTracker::new());
+    let sink = Arc::new(MemoryBackedResultSink::with_telemetry(
+        Arc::clone(&governor),
+        Arc::clone(&telemetry),
+    ));
+
+    let err = ScanPipeline::new(PipelineConfig {
+        io_threads: 1,
+        cpu_threads: 1,
+        queue_capacity: 32,
+        ..PipelineConfig::default()
+    })
+    .run(
+        &source,
+        email_plan(),
+        Arc::new(ExtractorRegistry::with_builtin_extractors()),
+        governor,
+        sink,
+        telemetry,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap_err();
+
+    assert!(
+        matches!(err, PipelineError::Source(DataSourceError::Io(_))),
+        "expected Source(Io), got {err:?}"
+    );
+    assert!(
+        opened_count.load(Ordering::Relaxed) < 20,
+        "workers should abort promptly instead of draining all 20 queued objects, opened {}",
+        opened_count.load(Ordering::Relaxed)
+    );
+}

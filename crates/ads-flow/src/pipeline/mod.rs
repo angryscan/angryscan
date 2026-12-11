@@ -216,6 +216,7 @@ fn run_synchronous(
         return Err(PipelineError::Cancelled);
     }
     discover_res?;
+    writer.flush()?;
     shared.telemetry.mark_discovery_finished();
 
     Ok(PipelineRunReport {
@@ -311,8 +312,14 @@ fn run_multithreaded(
             dispatch_multithreaded_discovery(event, &disc_tx, shared)
         });
 
-        if disc_result.is_ok() && !shared.is_stopping() {
-            shared.telemetry.mark_discovery_finished();
+        match &disc_result {
+            Ok(()) if !shared.is_stopping() => {
+                shared.telemetry.mark_discovery_finished();
+            }
+            Ok(()) => {}
+            Err(err) => {
+                shared.record_fatal_error(err.clone().into());
+            }
         }
         drop(disc_tx);
 

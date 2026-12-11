@@ -14,13 +14,13 @@ ads-detect = { version = "0.1.0", path = "../ads-detect" }
 ads-extract = { version = "0.1.0", path = "../ads-extract" }
 ads-mask = { version = "0.1.0", path = "../ads-mask" }
 ads-mem = { version = "0.1.0", path = "../ads-mem" }
-ads-pack = { version = "0.1.0", path = "../ads-pack", default-features = false }
 ads-sink = { version = "0.1.0", path = "../ads-sink" }
 ads-types = { version = "0.1.0", path = "../ads-types" }
 crossbeam-channel = "0.5"
 globset = "0.4"
 
 [dev-dependencies]
+ads-pack = { version = "0.1.0", path = "../ads-pack", default-features = false }
 ads-pattern = { version = "0.1.0", path = "../ads-pattern" }
 ads-validate = { version = "0.1.0", path = "../ads-validate" }
 ciborium = "0.2"

@@ -1,7 +1,7 @@
 //! Extraction-to-detection bridge (`PipelineExtractSink`), `RecordStream` scanner, and `FindingRecord` builder.
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use ads_detect::{
@@ -18,10 +18,11 @@ use ads_sink::{
     TelemetryTracker, WorkerResultWriter,
 };
 use ads_types::{
-    DetectorId, Hmac256, IncludeRawValues, Locator, LocatorSegment, NORMALIZER_VERSION_V1,
-    Normalizer, ObjectFlags, PluginFaultSummary, Severity, compute_value_hmac,
+    DetectorId, IncludeRawValues, Locator, LocatorSegment, NORMALIZER_VERSION_V1, Normalizer,
+    ObjectFlags, PluginFaultSummary, Severity, compute_value_hmac,
 };
 
+use crate::distinct::BoundedDistinctCounter;
 use crate::source::{DataSourceError, DiscoveredObject, RecordBatchReader, SequentialReader};
 
 use super::config::{PipelineError, PipelineShared};
@@ -114,7 +115,7 @@ fn run_and_finalize_extract(
 ) -> Result<u64, PipelineError> {
     let guard = ActiveObjectFinishGuard::new(&shared.telemetry, object_id, object.total_bytes);
     let probe = object.probe_info(head, tail);
-    let active_handle = register_active_if_needed(&object, object_id, &probe, false, shared);
+    let active_handle = register_active_if_needed(&object, object_id, &probe, shared);
 
     let (route_res, mut state) = run_extract_phase(
         object_id,
@@ -158,8 +159,7 @@ fn process_scan_object(
                 &bytes[start..]
             });
             let probe = object.probe_info(head, tail);
-            let active_handle =
-                register_active_if_needed(&object, object_id, &probe, false, shared);
+            let active_handle = register_active_if_needed(&object, object_id, &probe, shared);
             let mut extract_input = ExtractInput::from_slice(bytes);
             let guard =
                 ActiveObjectFinishGuard::new(&shared.telemetry, object_id, object.total_bytes);
@@ -232,15 +232,13 @@ fn register_active_if_needed(
     object: &DiscoveredObject,
     object_id: u64,
     probe: &ProbeInfo<'_>,
-    force: bool,
     shared: &PipelineShared<'_>,
 ) -> Option<ActiveObjectHandle> {
-    let is_container = force
-        || shared
-            .registry
-            .escalation_chain(probe)
-            .first()
-            .is_some_and(|c| c.capabilities.is_container);
+    let is_container = shared
+        .registry
+        .escalation_chain(probe)
+        .first()
+        .is_some_and(|c| c.capabilities.is_container);
 
     if object.total_bytes == 0
         || object.total_bytes >= shared.config.active_telemetry_threshold_bytes
@@ -318,7 +316,7 @@ fn build_errored_summary(
     summary.total_bytes = object.total_bytes;
     summary.scanned_bytes = accum.scanned_bytes;
     summary.detector_ids = accum.detector_ids.iter().copied().collect();
-    summary.distinct_value_count = u64::try_from(accum.distinct_hmacs.len()).unwrap_or(u64::MAX);
+    summary.distinct_value_count = accum.distinct_hmacs.count();
     summary.occurrence_count = accum.occurrence_count;
     summary.source_id = Some(object.source_id);
     summary.max_severity = accum.max_severity;
@@ -345,7 +343,7 @@ fn build_completed_summary(
     summary.total_bytes = object.total_bytes;
     summary.scanned_bytes = accum.scanned_bytes;
     summary.detector_ids = accum.detector_ids.iter().copied().collect();
-    summary.distinct_value_count = u64::try_from(accum.distinct_hmacs.len()).unwrap_or(u64::MAX);
+    summary.distinct_value_count = accum.distinct_hmacs.count();
     summary.occurrence_count = accum.occurrence_count;
     summary.format = Some(format);
     summary.source_id = Some(object.source_id);
@@ -592,7 +590,7 @@ struct ObjectScanAccum {
     scanned_bytes: u64,
     occurrence_count: u64,
     detector_ids: BTreeSet<DetectorId>,
-    distinct_hmacs: HashSet<Hmac256>,
+    distinct_hmacs: BoundedDistinctCounter,
     max_severity: Option<Severity>,
 }
 

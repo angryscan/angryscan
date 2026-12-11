@@ -28,6 +28,9 @@ pub const MAX_DIR_DEPTH: usize = 256;
 /// Windows legacy `MAX_PATH` safety threshold (`248` chars for directories/paths before `\\?\`).
 pub const WINDOWS_MAX_PATH_THRESHOLD: usize = 248;
 
+#[cfg(unix)]
+const UNIX_HEX_OPAQUE_PREFIX: &str = "\0unix-hex:";
+
 /// Discovery configuration for [`FsDataSource`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FsDiscoveryConfig {
@@ -157,6 +160,11 @@ impl FsDataSource {
         }
         self.include_globs.matches(rel, full, name, false)
     }
+
+    fn is_cross_device(&self, root_dev: Option<u64>, meta: &Metadata) -> bool {
+        self.config.one_file_system
+            && matches!((root_dev, unix_device_id(meta)), (Some(r), Some(d)) if r != d)
+    }
 }
 
 impl DataSource for FsDataSource {
@@ -248,8 +256,8 @@ impl DataSource for FsDataSource {
     }
 
     fn open(&self, object: &DiscoveredObject) -> Result<OpenedObject, DataSourceError> {
-        let raw_path = Path::new(&object.opaque_key);
-        let open_path = os_open_path(raw_path);
+        let raw_path = decode_opaque_key(&object.opaque_key)?;
+        let open_path = os_open_path(&raw_path);
 
         let sym_meta = fs::symlink_metadata(open_path.as_ref())?;
         if sym_meta.file_type().is_symlink() {
@@ -376,6 +384,9 @@ impl FsDataSource {
         }
 
         if meta.is_file() {
+            if self.is_cross_device(root_dev, &meta) {
+                return emit_skipped_pre_scan(meta.len(), cancel, emit);
+            }
             return self.handle_file(&child_abs, child_open.as_ref(), rel, &meta, cancel, emit);
         }
 
@@ -397,8 +408,7 @@ impl FsDataSource {
         cancel: &dyn Fn() -> bool,
         emit: &mut dyn FnMut(DiscoveryEvent) -> bool,
     ) -> Result<bool, DataSourceError> {
-        let cross_device = self.config.one_file_system
-            && matches!((root_dev, unix_device_id(meta)), (Some(r), Some(d)) if r != d);
+        let cross_device = self.is_cross_device(root_dev, meta);
 
         if self.is_dir_excluded(rel, child_abs, name) || cross_device || depth >= MAX_DIR_DEPTH {
             return emit_skipped_pre_scan(0, cancel, emit);
@@ -473,7 +483,7 @@ impl FsDataSource {
             mime_hint: None,
             total_bytes: size,
             source_fingerprint: Some(build_source_fingerprint(meta)),
-            opaque_key: open_path.to_string_lossy().into_owned(),
+            opaque_key: encode_opaque_key(open_path),
         };
 
         emit_or_cancel(cancel, emit, DiscoveryEvent::Object(object))
@@ -572,6 +582,62 @@ fn os_open_path(path: &Path) -> Cow<'_, Path> {
     #[cfg(not(windows))]
     {
         Cow::Borrowed(path)
+    }
+}
+
+fn encode_opaque_key(open_path: &Path) -> String {
+    if let Some(s) = open_path.to_str() {
+        return s.to_owned();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let bytes = open_path.as_os_str().as_bytes();
+        let mut out = String::with_capacity(UNIX_HEX_OPAQUE_PREFIX.len() + bytes.len() * 2);
+        out.push_str(UNIX_HEX_OPAQUE_PREFIX);
+        for &b in bytes {
+            out.push(char::from(HEX[usize::from(b >> 4)]));
+            out.push(char::from(HEX[usize::from(b & 0x0F)]));
+        }
+        out
+    }
+    #[cfg(not(unix))]
+    {
+        open_path.to_string_lossy().into_owned()
+    }
+}
+
+fn decode_opaque_key(opaque_key: &str) -> Result<PathBuf, DataSourceError> {
+    #[cfg(unix)]
+    if let Some(hex) = opaque_key.strip_prefix(UNIX_HEX_OPAQUE_PREFIX) {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        if hex.len() % 2 != 0 {
+            return Err(DataSourceError::CorruptFormat(String::from(
+                "invalid odd-length unix-hex opaque_key",
+            )));
+        }
+        let mut bytes = Vec::with_capacity(hex.len() / 2);
+        for pair in hex.as_bytes().chunks_exact(2) {
+            let hi = decode_hex_nibble(pair[0])?;
+            let lo = decode_hex_nibble(pair[1])?;
+            bytes.push((hi << 4) | lo);
+        }
+        return Ok(PathBuf::from(OsStr::from_bytes(&bytes)));
+    }
+    Ok(PathBuf::from(opaque_key))
+}
+
+#[cfg(unix)]
+fn decode_hex_nibble(b: u8) -> Result<u8, DataSourceError> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(DataSourceError::CorruptFormat(String::from(
+            "invalid hex digit in unix-hex opaque_key",
+        ))),
     }
 }
 

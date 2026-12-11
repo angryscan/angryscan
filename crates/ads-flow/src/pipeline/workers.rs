@@ -99,6 +99,38 @@ pub(crate) fn send_with_stop<T>(
     }
 }
 
+struct WorkerPanicGuard<'a> {
+    shared: &'a PipelineShared<'a>,
+    worker_kind: &'static str,
+    completed: bool,
+}
+
+impl<'a> WorkerPanicGuard<'a> {
+    const fn new(shared: &'a PipelineShared<'a>, worker_kind: &'static str) -> Self {
+        Self {
+            shared,
+            worker_kind,
+            completed: false,
+        }
+    }
+
+    fn disarm(mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for WorkerPanicGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.shared
+                .record_fatal_error(PipelineError::WorkerPanicked(format!(
+                    "{} worker thread panicked",
+                    self.worker_kind
+                )));
+        }
+    }
+}
+
 pub(crate) fn io_worker_loop(
     rx: crossbeam_channel::Receiver<DiscoveredItem>,
     tx: crossbeam_channel::Sender<CpuTask>,
@@ -106,6 +138,7 @@ pub(crate) fn io_worker_loop(
     slab_pool: &ChunkSlabPool,
     shared: &PipelineShared<'_>,
 ) {
+    let panic_guard = WorkerPanicGuard::new(shared, "I/O");
     if matches!(shared.config.memory_profile, MemoryProfile::Quiet) {
         let _ = apply_quiet_worker_thread_hint();
     }
@@ -115,6 +148,7 @@ pub(crate) fn io_worker_loop(
     }
     drop(rx);
     drop(tx);
+    panic_guard.disarm();
 }
 
 fn io_worker_inner(
@@ -175,19 +209,22 @@ pub(crate) fn cpu_worker_loop(
     shared: &PipelineShared<'_>,
     cpu_threads: usize,
 ) -> (u64, u64) {
+    let panic_guard = WorkerPanicGuard::new(shared, "CPU");
     if matches!(shared.config.memory_profile, MemoryProfile::Quiet) {
         let _ = apply_quiet_worker_thread_hint();
     }
 
     let res = cpu_worker_inner(tid, &rx, shared, cpu_threads);
     drop(rx);
-    match res {
+    let counts = match res {
         Ok(counts) => counts,
         Err(err) => {
             shared.record_fatal_error(err);
             (0, 0)
         }
-    }
+    };
+    panic_guard.disarm();
+    counts
 }
 
 fn cpu_worker_inner(
@@ -219,6 +256,10 @@ fn cpu_worker_inner(
         let sent_count = process_cpu_task(task, shared, &mut scratch, writer.as_mut())?;
         objects_processed = objects_processed.saturating_add(1);
         findings_emitted = findings_emitted.saturating_add(sent_count);
+    }
+
+    if !shared.is_stopping() {
+        writer.flush()?;
     }
 
     Ok((objects_processed, findings_emitted))
