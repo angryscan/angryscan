@@ -159,6 +159,8 @@ impl ObjectFlags {
     pub const NONE: Self = Self(0);
     /// Stored `Occurrence` locators for this object reached `max_locators_per_object` and were capped.
     pub const LOCATORS_TRUNCATED: Self = Self(1 << 0);
+    /// Object was scanned in `FastScan` sampling mode (`estimated = true`).
+    pub const FAST_SCANNED: Self = Self(1 << 1);
 
     /// Constructs flags from a raw `u32` bitmask, preserving all bits.
     #[must_use]
@@ -169,7 +171,8 @@ impl ObjectFlags {
     /// Constructs flags from a raw `u32` bitmask if only known flags are set.
     #[must_use]
     pub const fn from_bits(bits: u32) -> Option<Self> {
-        if bits & !Self::LOCATORS_TRUNCATED.0 == 0 {
+        let known = Self::LOCATORS_TRUNCATED.0 | Self::FAST_SCANNED.0;
+        if bits & !known == 0 {
             Some(Self(bits))
         } else {
             None

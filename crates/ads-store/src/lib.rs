@@ -1,0 +1,41 @@
+//! Zero-SQLite lock-free native scan store (`scans/<scan_ulid>/`, CRC32C WAL, epochal `zstd` segments).
+
+#![forbid(unsafe_code)]
+
+pub mod analytics;
+pub mod distinct;
+pub mod index;
+pub mod meta;
+pub mod occ;
+mod state;
+pub mod store;
+pub mod wal;
+mod worker;
+
+pub use analytics::{
+    CooccurrenceMatrix, CooccurrencePair, DEFAULT_INTERSECTION_SAMPLE_LIMIT,
+    DetectorFormatHeatmap, DiffOptions, FacetCounts, HeatmapCell, IntersectionResult, ObjectFilter,
+    ObjectPageRequest, ObjectPageResponse, ObjectRow, ObjectSort, PathDiff, PathDiffItem,
+    PersistingLeakEntry, PersistingPathDiff, ScanDiff, TreemapNode, TreemapResult, ValueDiff,
+    ValueDiffStatus, ValueLeakEntry, diff_scans, diff_scans_with_options,
+};
+
+pub use distinct::{
+    DISTINCT_PARTITIONS, DistinctIndexSummary, DistinctPartitionMeta, StoredDistinctValue,
+    distinct_partition,
+};
+pub use index::{
+    DirCounters, DirNode, DirRegistry, FrozenSegment, INDEX_MANIFEST_SCHEMA_VERSION,
+    IndexManifest, IndexSnapshot, IndexedRowRef, LIVE_PUBLISH_INTERVAL, SEGMENT_CAPACITY,
+    StringDict, UNSET_DICT_ID,
+};
+pub use meta::{
+    DEFAULT_DISTINCT_SPILL_THRESHOLD_BYTES, DetectorManifestEntry, SCAN_META_SCHEMA_VERSION,
+    ScanMeta, ScanStoreConfig, generate_scan_ulid,
+};
+pub use occ::{OCC_TARGET_FRAME_BYTES, OccFrameRef, OccSegmentReader, OccSegmentWriter};
+pub use store::{ScanStore, StoreWorkerWriter};
+pub use wal::{
+    MAX_WAL_FRAME_BYTES, RemediationEvent, WAL_MAGIC, WalReader, WalRecord, WalReplay, WalWriter,
+    replay_wal_and_truncate, replay_wal_readonly,
+};

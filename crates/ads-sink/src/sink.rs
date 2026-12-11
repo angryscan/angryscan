@@ -7,15 +7,106 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use ads_mem::{BufferLease, MemoryGovernor, PoolError, PoolKind};
 use ads_types::{
-    DetectorId, FindingFlags, Hmac256, Locator, LocatorSegment, MaskedPreview, PluginFaultSummary,
-    Severity,
+    DetectorId, FindingFlags, Hmac256, Locator, LocatorSegment, MaskedPreview, Normalizer,
+    ObjectFlags, PluginFaultSummary, Severity, SourceFingerprint,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::telemetry::{
-    ObjectScanSummary, ObjectStatus, ScanProgressSnapshot, ScanSummary, TelemetryTracker,
-    merge_plugin_fault,
+    ObjectScanSummary, ObjectStatus, ScanProgressSnapshot, ScanSummary, SkipReason,
+    TelemetryTracker, merge_plugin_fault,
 };
+
+/// Checkpoint for a giant file paused cleanly or periodically tracked during striped scanning.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct GiantFileCheckpoint {
+    /// Dense runtime identifier of the giant object.
+    pub object_id: u64,
+    /// Canonical URI of the giant object.
+    pub source_uri: String,
+    /// Source fingerprint observed when the giant file was opened.
+    #[serde(default)]
+    pub source_fingerprint: Option<SourceFingerprint>,
+    /// Contiguous byte offset up to which all preceding stripes have been flushed.
+    pub watermark_byte: u64,
+    /// Total expected byte size of the object.
+    pub total_bytes: u64,
+    /// Cumulative findings count recorded up to `watermark_byte`.
+    #[serde(default)]
+    pub findings_count: u64,
+    /// Store epoch in which this checkpoint was written.
+    #[serde(default)]
+    pub epoch: u32,
+}
+
+/// Lifecycle state transitions persisted or emitted across a scan run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ScanLifecycleState {
+    /// Scan is actively running.
+    Running,
+    /// Scan was cleanly paused at the end of `epoch`.
+    Paused {
+        /// Epoch that reached a clean pause boundary.
+        epoch: u32,
+    },
+    /// Scan resumed under a newly incremented `epoch`.
+    Resumed {
+        /// Newly opened resume epoch.
+        epoch: u32,
+    },
+    /// Scan completed normally.
+    Completed,
+    /// Scan was cancelled before completion.
+    Cancelled,
+    /// Scan terminated due to an unrecoverable failure.
+    Failed,
+}
+
+/// Crash-safe resume state handed from a store to `ads-flow` without coupling crates.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ResumeState {
+    /// Current active epoch for the resumed run.
+    #[serde(default)]
+    pub epoch: u32,
+    /// Fingerprint of the detection plan and scan profile.
+    #[serde(default)]
+    pub plan_fingerprint: [u8; 32],
+    /// Terminal statuses for URIs already processed in prior epochs.
+    #[serde(default)]
+    pub completed_uris: BTreeMap<String, ObjectStatus>,
+    /// Cleanly paused giant-file checkpoints keyed by `source_uri`.
+    #[serde(default)]
+    pub giant_checkpoints: BTreeMap<String, GiantFileCheckpoint>,
+    /// Next unused `object_id` to avoid collisions across epochs.
+    #[serde(default)]
+    pub next_object_id: u64,
+}
+
+/// Baseline metadata for a single object from a previous completed scan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BaselineObjectEntry {
+    /// Source fingerprint captured during the baseline scan.
+    pub source_fingerprint: SourceFingerprint,
+    /// Object flags from the baseline scan (e.g. [`ObjectFlags::FAST_SCANNED`]).
+    #[serde(default)]
+    pub object_flags: ObjectFlags,
+    /// Terminal disposition recorded in the baseline scan.
+    pub status: ObjectStatus,
+}
+
+/// Incremental baseline snapshot passed to `ads-flow` for unchanged-file skipping.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct IncrementalBaseline {
+    /// Fingerprint of the detection plan and scan profile used by the baseline.
+    #[serde(default)]
+    pub plan_fingerprint: [u8; 32],
+    /// Baseline scan start timestamp in nanoseconds (used for 2-second racy-clean checks).
+    #[serde(default)]
+    pub baseline_started_at_ns: u64,
+    /// Known baseline object entries keyed by `source_uri`.
+    #[serde(default)]
+    pub entries: BTreeMap<String, BaselineObjectEntry>,
+}
 
 /// Errors returned by [`ResultSink`] and [`WorkerResultWriter`] operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +127,8 @@ pub enum SinkError {
     },
     /// The sink or its `FindingsStream` pool has been closed.
     Closed,
+    /// Underlying I/O error encountered while persisting results or checkpoints.
+    Io(String),
 }
 
 impl fmt::Display for SinkError {
@@ -56,14 +149,21 @@ impl fmt::Display for SinkError {
                 "FindingsStream backpressure full: batch requires {batch_bytes} bytes, {available_bytes} available"
             ),
             Self::Closed => f.write_str("result sink is closed"),
+            Self::Io(msg) => write!(f, "sink I/O error: {msg}"),
         }
     }
 }
 
 impl std::error::Error for SinkError {}
 
+impl From<std::io::Error> for SinkError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err.to_string())
+    }
+}
+
 /// Individual normalized finding record emitted by a scan worker.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FindingRecord {
     /// Dense runtime identifier of the scanned object.
     pub object_id: u64,
@@ -79,6 +179,46 @@ pub struct FindingRecord {
     pub masked_preview: MaskedPreview,
     /// Compact `Locator` path pointing to the finding.
     pub locator: Locator,
+    /// Calibrated confidence score in basis points (`0..=10_000`).
+    #[serde(default)]
+    pub confidence_bp: u16,
+    /// Canonical detector key string.
+    #[serde(default)]
+    pub detector_key: String,
+    /// Normalizer applied before computing `value_hmac`.
+    #[serde(default)]
+    pub normalizer: Normalizer,
+    /// Normalizer schema version.
+    #[serde(default)]
+    pub normalizer_version: u16,
+    /// Optional raw matched value (redacted in `Debug` output).
+    #[serde(default)]
+    pub raw_value: Option<String>,
+    /// Optional sanitized surrounding context (redacted in `Debug` output).
+    #[serde(default)]
+    pub sanitized_context: Option<String>,
+}
+
+impl fmt::Debug for FindingRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let raw_value = self.raw_value.as_ref().map(|_| "[REDACTED]");
+        let sanitized_context = self.sanitized_context.as_ref().map(|_| "[REDACTED]");
+        f.debug_struct("FindingRecord")
+            .field("object_id", &self.object_id)
+            .field("detector_id", &self.detector_id)
+            .field("severity", &self.severity)
+            .field("flags", &self.flags)
+            .field("value_hmac", &self.value_hmac)
+            .field("masked_preview", &self.masked_preview)
+            .field("locator", &self.locator)
+            .field("confidence_bp", &self.confidence_bp)
+            .field("detector_key", &self.detector_key)
+            .field("normalizer", &self.normalizer)
+            .field("normalizer_version", &self.normalizer_version)
+            .field("raw_value", &raw_value)
+            .field("sanitized_context", &sanitized_context)
+            .finish()
+    }
 }
 
 impl FindingRecord {
@@ -93,6 +233,9 @@ impl FindingRecord {
             .saturating_add(self.masked_preview.as_str().len() as u64)
             .saturating_add(self.locator.source_uri.len() as u64)
             .saturating_add(segment_bytes)
+            .saturating_add(self.detector_key.len() as u64)
+            .saturating_add(self.raw_value.as_ref().map_or(0, |s| s.len() as u64))
+            .saturating_add(self.sanitized_context.as_ref().map_or(0, |s| s.len() as u64))
     }
 }
 
@@ -111,11 +254,38 @@ fn locator_segment_bytes(segment: &LocatorSegment) -> u64 {
     base.saturating_add(extra)
 }
 
+fn skip_reason_bytes(reason: &SkipReason) -> u64 {
+    match reason {
+        SkipReason::EscalationUnavailable {
+            format,
+            reason,
+            suggested_plugin,
+        } => (format.len() as u64)
+            .saturating_add(reason.len() as u64)
+            .saturating_add(suggested_plugin.as_ref().map_or(0, |s| s.len() as u64)),
+        SkipReason::Encrypted
+        | SkipReason::BinaryUnsupported
+        | SkipReason::PreScanFiltered
+        | SkipReason::UnchangedIncremental => 0,
+    }
+}
+
 fn object_summary_bytes(summary: &ObjectScanSummary) -> u64 {
     (size_of::<ObjectScanSummary>() as u64)
         .saturating_add(summary.uri.len() as u64)
         .saturating_add((summary.detector_ids.len() * size_of::<DetectorId>()) as u64)
         .saturating_add(summary.error_message.as_ref().map_or(0, |s| s.len() as u64))
+        .saturating_add(summary.format.as_ref().map_or(0, |s| s.len() as u64))
+        .saturating_add(summary.source_id.as_ref().map_or(0, |s| s.len() as u64))
+        .saturating_add(
+            summary
+                .source_fingerprint
+                .as_ref()
+                .and_then(|fp| fp.etag_or_inode.as_ref())
+                .map_or(0, |s| s.len() as u64),
+        )
+        .saturating_add(summary.encoding.as_ref().map_or(0, |s| s.len() as u64))
+        .saturating_add(summary.skip_reason.as_ref().map_or(0, skip_reason_bytes))
 }
 
 fn plugin_fault_bytes(fault: &PluginFaultSummary) -> u64 {
@@ -221,6 +391,24 @@ pub trait ResultSink: Send + Sync {
 
     /// Closes the sink, waking blocked writers with [`SinkError::Closed`] and releasing resources.
     fn close(&self);
+
+    /// Persists a checkpoint for a giant file paused cleanly or tracked during striped scanning.
+    fn record_giant_file_checkpoint(
+        &self,
+        _checkpoint: &GiantFileCheckpoint,
+    ) -> Result<(), SinkError> {
+        Ok(())
+    }
+
+    /// Discards uncommitted staged data for `object_id` (e.g. upon mid-stream escalation).
+    fn discard_staged_object(&self, _object_id: u64) -> Result<(), SinkError> {
+        Ok(())
+    }
+
+    /// Records a scan lifecycle state transition (e.g. `Paused`, `Resumed`, `Completed`).
+    fn record_state_transition(&self, _state: ScanLifecycleState) -> Result<(), SinkError> {
+        Ok(())
+    }
 }
 
 /// Per-worker batch writer handle obtained from [`ResultSink::open_worker_writer`].
@@ -617,6 +805,54 @@ impl ResultSink for MemoryBackedResultSink {
         // wake with `PoolError::Closed` rather than re-acquiring freed quota.
         self.core.governor.close_pool(PoolKind::FindingsStream);
         drop(dropped);
+    }
+
+    fn record_giant_file_checkpoint(
+        &self,
+        _checkpoint: &GiantFileCheckpoint,
+    ) -> Result<(), SinkError> {
+        if self.is_closed() {
+            return Err(SinkError::Closed);
+        }
+        Ok(())
+    }
+
+    fn discard_staged_object(&self, object_id: u64) -> Result<(), SinkError> {
+        let dropped: Vec<(FindingBatch, BufferLease)> = {
+            let mut state = self
+                .core
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if state.closed {
+                return Err(SinkError::Closed);
+            }
+            state.findings_by_object.remove(&object_id);
+            state.indexed_objects.remove(&object_id);
+
+            let mut dropped = Vec::new();
+            let mut remaining = VecDeque::with_capacity(state.queue.len());
+            while let Some((mut batch, lease)) = state.queue.pop_front() {
+                batch.findings.retain(|f| f.object_id != object_id);
+                batch.object_summaries.retain(|s| s.object_id != object_id);
+                if batch.is_empty() {
+                    dropped.push((batch, lease));
+                } else {
+                    remaining.push_back((batch, lease));
+                }
+            }
+            state.queue = remaining;
+            dropped
+        };
+        drop(dropped);
+        Ok(())
+    }
+
+    fn record_state_transition(&self, _state: ScanLifecycleState) -> Result<(), SinkError> {
+        if self.is_closed() {
+            return Err(SinkError::Closed);
+        }
+        Ok(())
     }
 }
 

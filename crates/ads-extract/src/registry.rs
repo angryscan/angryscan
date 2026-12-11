@@ -1,0 +1,461 @@
+//! Deterministic format extractor registry, candidate ranking, and tiered escalation runner.
+
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::io;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use ads_plugin::{PluginState, PluginSupervisor};
+use ads_sink::{ErrorKind, SkipReason};
+
+use crate::context::ExtractContext;
+use crate::contracts::{
+    EscalateReason, ExtractError, ExtractOutcome, ExtractRouteOutcome, ExtractorCapabilities,
+    FormatExtractor, ProbeMatch,
+};
+use crate::emitter::{AttemptEmitter, ExtractSink};
+use crate::source::{ExtractInput, ProbeInfo};
+
+/// Matched candidate returned by [`ExtractorRegistry::route_candidates`] or [`ExtractorRegistry::escalation_chain`].
+#[derive(Clone)]
+pub struct CandidateMatch {
+    /// Static capabilities of the matched extractor.
+    pub capabilities: ExtractorCapabilities,
+    /// Strength of the probe match for the current [`ProbeInfo`].
+    pub probe_match: ProbeMatch,
+    extractor: Arc<dyn FormatExtractor>,
+}
+
+impl CandidateMatch {
+    /// Returns a reference to the underlying [`FormatExtractor`].
+    #[must_use]
+    pub fn extractor(&self) -> &Arc<dyn FormatExtractor> {
+        &self.extractor
+    }
+}
+
+impl fmt::Debug for CandidateMatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CandidateMatch")
+            .field("capabilities", &self.capabilities)
+            .field("probe_match", &self.probe_match)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Lifecycle hook observing individual extractor attempts during tiered escalation.
+pub trait AttemptObserver {
+    /// Called before running an attempt. Returning `false` skips the candidate.
+    fn before_attempt(&mut self, _caps: &ExtractorCapabilities) -> bool {
+        true
+    }
+
+    /// Called when an attempt finishes with [`ExtractOutcome::Completed`].
+    fn on_completed(&mut self, _caps: &ExtractorCapabilities) {}
+
+    /// Called when an attempt finishes with [`ExtractOutcome::Skipped`].
+    fn on_skipped(&mut self, _caps: &ExtractorCapabilities, _reason: &SkipReason) {}
+
+    /// Called when an attempt finishes with [`ExtractOutcome::Escalate`].
+    ///
+    /// Cooperative escalation MUST NOT be counted as a fault in [`PluginSupervisor`].
+    fn on_escalate(&mut self, _caps: &ExtractorCapabilities, _reason: &EscalateReason) {}
+
+    /// Called when an attempt fails with a hard [`ExtractError`].
+    fn on_error(&mut self, _caps: &ExtractorCapabilities, _error: &ExtractError) {}
+}
+
+/// Default no-op [`AttemptObserver`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopAttemptObserver;
+
+impl AttemptObserver for NoopAttemptObserver {}
+
+/// [`AttemptObserver`] integrating one or more [`PluginSupervisor`] instances without
+/// penalizing `consecutive_faults` on cooperative [`ExtractOutcome::Escalate`].
+pub struct SupervisorAttemptObserver<'a> {
+    supervisors: BTreeMap<String, &'a Mutex<PluginSupervisor>>,
+}
+
+impl<'a> SupervisorAttemptObserver<'a> {
+    /// Creates an empty [`SupervisorAttemptObserver`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            supervisors: BTreeMap::new(),
+        }
+    }
+
+    /// Creates a [`SupervisorAttemptObserver`] observing a single optional [`PluginSupervisor`].
+    #[must_use]
+    pub fn from_option(supervisor: Option<&'a Mutex<PluginSupervisor>>) -> Self {
+        let mut observer = Self::new();
+        if let Some(sup) = supervisor {
+            observer.add_supervisor(sup);
+        }
+        observer
+    }
+
+    /// Registers an additional [`PluginSupervisor`] matched by [`ExtractorCapabilities::id`].
+    pub fn add_supervisor(&mut self, supervisor: &'a Mutex<PluginSupervisor>) {
+        let plugin_id = {
+            let guard = supervisor.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.plugin_id().to_owned()
+        };
+        self.supervisors.insert(plugin_id, supervisor);
+    }
+
+    fn find_supervisor(&self, plugin_id: &str) -> Option<&'a Mutex<PluginSupervisor>> {
+        self.supervisors.get(plugin_id).copied()
+    }
+}
+
+impl Default for SupervisorAttemptObserver<'_> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AttemptObserver for SupervisorAttemptObserver<'_> {
+    fn before_attempt(&mut self, caps: &ExtractorCapabilities) -> bool {
+        let Some(sup) = self.find_supervisor(&caps.id) else {
+            return true;
+        };
+        let guard = sup.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.state() != PluginState::DisabledFaulted
+    }
+
+    fn on_completed(&mut self, caps: &ExtractorCapabilities) {
+        if let Some(sup) = self.find_supervisor(&caps.id) {
+            let mut guard = sup.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.record_success();
+        }
+    }
+
+    fn on_escalate(&mut self, _caps: &ExtractorCapabilities, _reason: &EscalateReason) {
+        // Deliberate no-op: cooperative escalation never increments `consecutive_faults`.
+    }
+
+    fn on_error(&mut self, caps: &ExtractorCapabilities, error: &ExtractError) {
+        if matches!(
+            error,
+            ExtractError::Cancelled
+                | ExtractError::Aborted(ErrorKind::PermissionDenied)
+                | ExtractError::Sink(_)
+        ) {
+            return;
+        }
+        if let Some(sup) = self.find_supervisor(&caps.id) {
+            let mut guard = sup.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.record_fault(error.to_string());
+        }
+    }
+}
+
+impl fmt::Debug for SupervisorAttemptObserver<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SupervisorAttemptObserver")
+            .field("supervisor_count", &self.supervisors.len())
+            .finish()
+    }
+}
+
+#[derive(Clone)]
+struct RegisteredExtractor {
+    capabilities: ExtractorCapabilities,
+    extractor: Arc<dyn FormatExtractor>,
+}
+
+/// Extensible registry of [`FormatExtractor`] implementations with deterministic routing
+/// and zero-double-count tiered escalation.
+#[derive(Default, Clone)]
+pub struct ExtractorRegistry {
+    extractors: BTreeMap<String, RegisteredExtractor>,
+}
+
+impl ExtractorRegistry {
+    /// Creates an empty [`ExtractorRegistry`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            extractors: BTreeMap::new(),
+        }
+    }
+
+    /// Creates an [`ExtractorRegistry`] pre-populated with all built-in pure-Rust extractors.
+    #[must_use]
+    pub fn with_builtin_extractors() -> Self {
+        let mut registry = Self::new();
+        registry.register_builtin_extractors();
+        registry
+    }
+
+    /// Registers all built-in pure-Rust extractors (`builtin.text`, `builtin.csv`,
+    /// `builtin.json`, `builtin.yaml`, `builtin.xml`, `builtin.html`, `builtin.zip`,
+    /// `builtin.tar`, `builtin.gzip`, `builtin.zstd`, `builtin.bzip2`, ...).
+    pub fn register_builtin_extractors(&mut self) {
+        self.register(Arc::new(crate::text::TextExtractor::new()));
+        self.register(Arc::new(crate::csv::CsvExtractor::new()));
+        self.register(Arc::new(crate::json::JsonExtractor::new()));
+        self.register(Arc::new(crate::yaml::YamlExtractor::new()));
+        self.register(Arc::new(crate::xml::XmlExtractor::new()));
+        self.register(Arc::new(crate::html::HtmlExtractor::new()));
+        self.register(Arc::new(crate::archive::ZipExtractor::new()));
+        self.register(Arc::new(crate::archive::TarExtractor::new()));
+        self.register(Arc::new(crate::archive::GzipExtractor::new()));
+        self.register(Arc::new(crate::archive::ZstdExtractor::new()));
+        self.register(Arc::new(crate::archive::Bzip2Extractor::new()));
+        self.register(Arc::new(crate::ole2::Ole2Extractor::new()));
+        self.register(Arc::new(crate::ooxml::XlsxExtractor::new()));
+        self.register(Arc::new(crate::ooxml::DocxExtractor::new()));
+        self.register(Arc::new(crate::ooxml::PptxExtractor::new()));
+        self.register(Arc::new(crate::odf::OdsExtractor::new()));
+        self.register(Arc::new(crate::odf::OdtExtractor::new()));
+        self.register(Arc::new(crate::odf::OdpExtractor::new()));
+        self.register(Arc::new(crate::pdf::PdfFastExtractor::new()));
+    }
+
+    /// Registers (or replaces by `capabilities().id`) a [`FormatExtractor`].
+    pub fn register(&mut self, extractor: Arc<dyn FormatExtractor>) {
+        let capabilities = extractor.capabilities();
+        self.extractors.insert(
+            capabilities.id.clone(),
+            RegisteredExtractor {
+                capabilities,
+                extractor,
+            },
+        );
+    }
+
+    /// Returns the number of registered extractors.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.extractors.len()
+    }
+
+    /// Returns `true` if no extractors have been registered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.extractors.is_empty()
+    }
+
+    /// Returns all matching extractors ordered by:
+    /// `ProbeMatch` descending (`ContainerSpecialized > Magic > ExtensionOnly`),
+    /// then `(tier, priority, id)` ascending.
+    #[must_use]
+    pub fn route_candidates(&self, info: &ProbeInfo<'_>) -> Vec<CandidateMatch> {
+        let mut matched: Vec<CandidateMatch> = self
+            .extractors
+            .values()
+            .filter_map(|entry| {
+                let probe_match = entry.extractor.probe(info);
+                probe_match.is_match().then(|| CandidateMatch {
+                    capabilities: entry.capabilities.clone(),
+                    probe_match,
+                    extractor: Arc::clone(&entry.extractor),
+                })
+            })
+            .collect();
+
+        matched.sort_by(|a, b| {
+            (
+                Reverse(a.probe_match),
+                a.capabilities.tier,
+                a.capabilities.priority,
+                &a.capabilities.id,
+            )
+                .cmp(&(
+                    Reverse(b.probe_match),
+                    b.capabilities.tier,
+                    b.capabilities.priority,
+                    &b.capabilities.id,
+                ))
+        });
+
+        matched
+    }
+
+    /// Returns the deterministic tiered escalation chain for the highest-ranked matched format,
+    /// ordered strictly by `(tier, priority, id)` ascending.
+    #[must_use]
+    pub fn escalation_chain(&self, info: &ProbeInfo<'_>) -> Vec<CandidateMatch> {
+        let all = self.route_candidates(info);
+        let Some(winner) = all.first() else {
+            return Vec::new();
+        };
+        let winning_format = winner.capabilities.format_name.clone();
+
+        let mut chain: Vec<CandidateMatch> = all
+            .into_iter()
+            .filter(|candidate| candidate.capabilities.format_name == winning_format)
+            .collect();
+
+        chain.sort_by(|a, b| {
+            (
+                a.capabilities.tier,
+                a.capabilities.priority,
+                &a.capabilities.id,
+            )
+                .cmp(&(
+                    b.capabilities.tier,
+                    b.capabilities.priority,
+                    &b.capabilities.id,
+                ))
+        });
+
+        chain
+    }
+
+    /// Routes and executes extraction recursively across nested containers,
+    /// incrementing `depth + 1` and accumulating `LocatorSegment::ArchiveEntry` prefixes.
+    pub fn extract_recursive(
+        &self,
+        info: &ProbeInfo<'_>,
+        input: &mut ExtractInput<'_>,
+        ctx: &ExtractContext<'_>,
+        sink: &mut dyn ExtractSink,
+    ) -> Result<ExtractRouteOutcome, ExtractError> {
+        crate::archive::extract_recursive(self, info, input, ctx, sink)
+    }
+
+    /// Routes and executes extraction with zero-double-count tiered escalation.
+    pub fn extract_with_escalation(
+        &self,
+        info: &ProbeInfo<'_>,
+        input: &mut ExtractInput<'_>,
+        ctx: &ExtractContext<'_>,
+        sink: &mut dyn ExtractSink,
+    ) -> Result<ExtractRouteOutcome, ExtractError> {
+        let mut observer = NoopAttemptObserver;
+        self.extract_with_escalation_observed(info, input, ctx, sink, &mut observer)
+    }
+
+    /// Convenience wrapper over [`ExtractorRegistry::extract_with_escalation_observed`] integrating
+    /// an optional [`PluginSupervisor`].
+    pub fn extract_with_supervisor(
+        &self,
+        info: &ProbeInfo<'_>,
+        input: &mut ExtractInput<'_>,
+        ctx: &ExtractContext<'_>,
+        sink: &mut dyn ExtractSink,
+        supervisor: Option<&Mutex<PluginSupervisor>>,
+    ) -> Result<ExtractRouteOutcome, ExtractError> {
+        let mut observer = SupervisorAttemptObserver::from_option(supervisor);
+        self.extract_with_escalation_observed(info, input, ctx, sink, &mut observer)
+    }
+
+    /// Routes and executes extraction with tiered escalation and an [`AttemptObserver`].
+    pub fn extract_with_escalation_observed(
+        &self,
+        info: &ProbeInfo<'_>,
+        input: &mut ExtractInput<'_>,
+        ctx: &ExtractContext<'_>,
+        sink: &mut dyn ExtractSink,
+        observer: &mut dyn AttemptObserver,
+    ) -> Result<ExtractRouteOutcome, ExtractError> {
+        ctx.check_cancelled()?;
+
+        let chain = self.escalation_chain(info);
+        if chain.is_empty() {
+            return Ok(ExtractRouteOutcome::Skipped(SkipReason::BinaryUnsupported));
+        }
+
+        let winning_format = chain[0].capabilities.format_name.clone();
+        let mut last_escalation: Option<EscalateReason> = None;
+        let mut attempted_any = false;
+
+        let root_active_handle = if ctx.depth == 0 {
+            ctx.active_handle.clone()
+        } else {
+            None
+        };
+
+        for candidate in &chain {
+            ctx.check_cancelled()?;
+
+            if !observer.before_attempt(&candidate.capabilities) {
+                continue;
+            }
+
+            if attempted_any
+                && let Err(err) = input.rewind()
+            {
+                if err.kind() == io::ErrorKind::Unsupported && last_escalation.is_some() {
+                    break;
+                }
+                return Err(err.into());
+            }
+            attempted_any = true;
+
+            let mut emitter = AttemptEmitter::new(sink, root_active_handle.clone());
+            let result = candidate.extractor.extract(input, ctx, &mut emitter);
+
+            match result {
+                Ok(ExtractOutcome::Completed {
+                    estimated,
+                    encoding,
+                }) => {
+                    emitter.mark_committed()?;
+                    input.commit_stream();
+                    observer.on_completed(&candidate.capabilities);
+                    return Ok(ExtractRouteOutcome::Completed {
+                        extractor_id: candidate.capabilities.id.clone(),
+                        format: candidate.capabilities.format_name.clone(),
+                        tier: candidate.capabilities.tier,
+                        estimated,
+                        encoding,
+                    });
+                }
+                Ok(ExtractOutcome::Skipped(reason)) => {
+                    emitter.discard()?;
+                    observer.on_skipped(&candidate.capabilities, &reason);
+                    return Ok(ExtractRouteOutcome::Skipped(reason));
+                }
+                Ok(ExtractOutcome::Escalate(reason)) => {
+                    emitter.discard()?;
+                    observer.on_escalate(&candidate.capabilities, &reason);
+                    last_escalation = Some(reason);
+                }
+                Err(err) => {
+                    if !emitter.is_committed() {
+                        emitter.discard_uncommitted();
+                    }
+                    if !emitter.had_sink_error() && !matches!(err, ExtractError::Sink(_)) {
+                        observer.on_error(&candidate.capabilities, &err);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        if let Some(reason) = last_escalation {
+            let suggested_plugin = reason.suggested_plugin(&winning_format);
+            return Ok(ExtractRouteOutcome::Skipped(
+                SkipReason::EscalationUnavailable {
+                    format: winning_format,
+                    reason: reason.reason_label(),
+                    suggested_plugin,
+                },
+            ));
+        }
+
+        // All candidates were skipped by observer (e.g. every matched plugin was DisabledFaulted).
+        Ok(ExtractRouteOutcome::Skipped(
+            SkipReason::EscalationUnavailable {
+                format: winning_format,
+                reason: String::from("all_extractors_disabled"),
+                suggested_plugin: None,
+            },
+        ))
+    }
+}
+
+impl fmt::Debug for ExtractorRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ids: Vec<&str> = self.extractors.keys().map(String::as_str).collect();
+        f.debug_struct("ExtractorRegistry")
+            .field("extractors", &ids)
+            .finish()
+    }
+}

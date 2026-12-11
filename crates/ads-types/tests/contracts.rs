@@ -2,8 +2,8 @@ use ads_types::{
     ByteWindow, CoreRange, DetectorId, FindingFlags, FindingInput, Hmac256, IncludeRawValues,
     Locator, LocatorSegment, MAX_DETECTORS, MaskedPreview, NORMALIZER_VERSION_V1, Normalizer,
     ObjectFlags, PluginFaultSummary, ReadPlan, ReadPlanError, Severity, SourceFingerprint,
-    ValueAggregator, compute_core_overlap_window, compute_key_id, compute_value_hmac,
-    split_utf8_core_ranges, split_utf8_overlap_windows,
+    StreamOverlapWindow, ValueAggregator, align_stream_stripe_window, compute_core_overlap_window,
+    compute_key_id, compute_value_hmac, split_utf8_core_ranges, split_utf8_overlap_windows,
 };
 use proptest::prelude::{Just, Strategy, prop_assert, prop_assert_eq, prop_oneof, proptest};
 
@@ -31,6 +31,18 @@ fn domain_types_and_flags_contracts() {
     let o = ObjectFlags::EMPTY | ObjectFlags::LOCATORS_TRUNCATED;
     assert_eq!(o.bits(), 1 << 0);
     assert!(o.contains(ObjectFlags::LOCATORS_TRUNCATED));
+    assert!(!o.contains(ObjectFlags::FAST_SCANNED));
+
+    assert_eq!(ObjectFlags::FAST_SCANNED.bits(), 1 << 1);
+    assert_eq!(
+        ObjectFlags::from_bits(ObjectFlags::FAST_SCANNED.bits()),
+        Some(ObjectFlags::FAST_SCANNED)
+    );
+    let combined = ObjectFlags::LOCATORS_TRUNCATED | ObjectFlags::FAST_SCANNED;
+    assert_eq!(ObjectFlags::from_bits(combined.bits()), Some(combined));
+    assert!(combined.contains(ObjectFlags::LOCATORS_TRUNCATED));
+    assert!(combined.contains(ObjectFlags::FAST_SCANNED));
+    assert_eq!(ObjectFlags::from_bits(1 << 2), None);
 
     let h1 = Hmac256([0xAB; 32]);
     let h2 = Hmac256([0xAB; 32]);
@@ -858,6 +870,233 @@ fn utf8_overlap_window_preserves_boundaries_and_non_empty_left_ctx() {
     }
 }
 
+#[test]
+fn stream_overlap_window_high_u64_offsets_and_adjacent_stripes() {
+    let text = "НачалоПропуска_Привет😀€№4276 3800 1234 5679мир🚀🦀🧪_ХвостПропуска";
+    let full = text.as_bytes();
+    let base_offset = u64::from(u32::MAX) + 1_000;
+    let total_len = base_offset + u64::try_from(full.len()).unwrap() + 500;
+
+    let prev_core_start_rel = "НачалоПропуска_".len();
+    let next_core_end_rel = text.find("_ХвостПропуска").unwrap();
+
+    // Cut points inside 2-byte Cyrillic ('р'), 4-byte emoji ('😀'), and 3-byte symbols ('€').
+    let cyr_cut = text.find("Привет").unwrap() + 3; // inside 'р'
+    let emoji_cut = text.find('😀').unwrap() + 2; // inside 4-byte '😀'
+    let euro_cut = text.find('€').unwrap() + 1; // inside 3-byte '€'
+
+    let left_ctx = 4usize;
+    let max_match_bytes = 16usize;
+    let right_ctx = 2usize;
+
+    for &cut_rel in &[cyr_cut, emoji_cut, euro_cut] {
+        let cut_abs = base_offset + u64::try_from(cut_rel).unwrap();
+
+        // Previous stripe covers [prev_core_start_rel, cut_rel) with an independent local buffer.
+        let prev_buf_start_rel = 0usize;
+        let prev_buf_end_rel = (cut_rel + max_match_bytes + right_ctx + 6).min(full.len());
+        let prev_buf_start = base_offset + u64::try_from(prev_buf_start_rel).unwrap();
+        let prev_buf = &full[prev_buf_start_rel..prev_buf_end_rel];
+        let prev = align_stream_stripe_window(
+            prev_buf,
+            prev_buf_start,
+            total_len,
+            base_offset + u64::try_from(prev_core_start_rel).unwrap(),
+            cut_abs,
+            left_ctx,
+            max_match_bytes,
+            right_ctx,
+        );
+
+        // Next stripe starts at cut_abs, with an independent shifted local buffer.
+        let next_buf_start_rel = cut_rel.saturating_sub(left_ctx.max(1) + 3);
+        let next_buf_end_rel = (next_core_end_rel + max_match_bytes + right_ctx + 6).min(full.len());
+        let next_buf_start = base_offset + u64::try_from(next_buf_start_rel).unwrap();
+        let next_buf = &full[next_buf_start_rel..next_buf_end_rel];
+        let next = align_stream_stripe_window(
+            next_buf,
+            next_buf_start,
+            total_len,
+            cut_abs,
+            base_offset + u64::try_from(next_core_end_rel).unwrap(),
+            left_ctx,
+            max_match_bytes,
+            right_ctx,
+        );
+
+        assert_eq!(prev.core_end, next.core_start);
+        assert!(prev.core_end > cut_abs);
+        assert!(text.is_char_boundary(usize::try_from(prev.core_end - base_offset).unwrap()));
+
+        for (win, buf, buf_start) in [(prev, prev_buf, prev_buf_start), (next, next_buf, next_buf_start)] {
+            assert!(win.window_start <= win.core_start);
+            assert!(win.core_start <= win.core_end);
+            assert!(win.core_end <= win.window_end);
+            assert_eq!(win.window_len(), win.window_end - win.window_start);
+            assert!(!win.is_bof);
+            assert!(!win.is_eof);
+
+            let win_start_rel = usize::try_from(win.window_start - buf_start).unwrap();
+            let win_end_rel = usize::try_from(win.window_end - buf_start).unwrap();
+            let win_slice = &buf[win_start_rel..win_end_rel];
+            assert!(core::str::from_utf8(win_slice).is_ok());
+
+            let (rel_core_start, rel_core_end) = win.core_range_in_window();
+            assert_eq!(
+                u64::try_from(rel_core_start).unwrap(),
+                win.core_start - win.window_start
+            );
+            assert_eq!(
+                u64::try_from(rel_core_end).unwrap(),
+                win.core_end - win.window_start
+            );
+            let core_start_in_full = usize::try_from(win.core_start - base_offset).unwrap();
+            let core_end_in_full = usize::try_from(win.core_end - base_offset).unwrap();
+            assert_eq!(
+                &win_slice[rel_core_start..rel_core_end],
+                &full[core_start_in_full..core_end_in_full]
+            );
+            assert!(win.contains_match_start(win.core_start));
+            assert!(!win.contains_match_start(win.core_end));
+            assert!(!win.contains_match_start(win.core_start - 1));
+        }
+    }
+}
+
+#[test]
+fn stream_overlap_window_edge_cases() {
+    let text = "Привет😀4276 3800 1234 5679мир🚀";
+    let bytes = text.as_bytes();
+    let total_len = u64::try_from(bytes.len()).unwrap();
+
+    // Empty object
+    let empty = align_stream_stripe_window(&[], 0, 0, 0, 0, 0, 16, 4);
+    assert_eq!(
+        empty,
+        StreamOverlapWindow {
+            core_start: 0,
+            core_end: 0,
+            window_start: 0,
+            window_end: 0,
+            is_bof: true,
+            is_eof: true,
+        }
+    );
+    assert_eq!(empty.window_len(), 0);
+    assert_eq!(empty.core_range_in_window(), (0, 0));
+    assert!(!empty.contains_match_start(0));
+
+    // Single-stripe full object
+    let full_win = align_stream_stripe_window(bytes, 0, total_len, 0, total_len, 0, 16, 4);
+    assert_eq!(full_win.core_start, 0);
+    assert_eq!(full_win.core_end, total_len);
+    assert_eq!(full_win.window_start, 0);
+    assert_eq!(full_win.window_end, total_len);
+    assert!(full_win.is_bof);
+    assert!(full_win.is_eof);
+    assert_eq!(full_win.window_len(), total_len);
+
+    // left_ctx == 0 with core_start > 0 must guarantee >= 1 byte left overlap and expand across '😀'
+    let card_start = u64::try_from(text.find("4276").unwrap()).unwrap();
+    let card_end = card_start + u64::try_from("4276 3800 1234 5679".len()).unwrap();
+    let mid_win = align_stream_stripe_window(bytes, 0, total_len, card_start, card_end, 0, 4, 0);
+    assert!(mid_win.window_start < mid_win.core_start);
+    assert!(!mid_win.is_bof);
+    assert!(!mid_win.is_eof);
+    let emoji_start = u64::try_from(text.find('😀').unwrap()).unwrap();
+    assert_eq!(mid_win.window_start, emoji_start);
+    let ws = usize::try_from(mid_win.window_start).unwrap();
+    let we = usize::try_from(mid_win.window_end).unwrap();
+    assert!(core::str::from_utf8(&bytes[ws..we]).is_ok());
+
+    // First stripe (raw_core_start == 0)
+    let cut = u64::try_from(text.find('😀').unwrap() + 1).unwrap();
+    let first = align_stream_stripe_window(bytes, 0, total_len, 0, cut, 8, 4, 0);
+    assert_eq!(first.core_start, 0);
+    assert_eq!(first.window_start, 0);
+    assert!(first.is_bof);
+    assert!(!first.is_eof);
+
+    // Last stripe (raw_core_end == total_len)
+    let last = align_stream_stripe_window(bytes, 0, total_len, cut, total_len, 4, 16, 8);
+    assert_eq!(last.core_start, first.core_end);
+    assert_eq!(last.core_end, total_len);
+    assert_eq!(last.window_end, total_len);
+    assert!(!last.is_bof);
+    assert!(last.is_eof);
+}
+
+#[test]
+fn stream_overlap_window_clamps_to_short_buffer_bounds() {
+    let text = "Привет😀4276 3800мир🚀";
+    let bytes = text.as_bytes();
+    let total_len = u64::try_from(bytes.len()).unwrap();
+    let emoji_start = text.find('😀').unwrap();
+    let card_start = text.find("4276").unwrap();
+    let card_end = card_start + "4276 3800".len();
+    let rocket_start = text.find('🚀').unwrap();
+
+    // Short left buffer starting on a char boundary (`raw_win_start < buf_start`).
+    let left_boundary_buf_start = u64::try_from(emoji_start).unwrap();
+    let left_boundary_win = align_stream_stripe_window(
+        &bytes[emoji_start..],
+        left_boundary_buf_start,
+        total_len,
+        u64::try_from(card_start).unwrap(),
+        total_len,
+        16,
+        4,
+        0,
+    );
+    assert_eq!(left_boundary_win.window_start, left_boundary_buf_start);
+    assert!(!left_boundary_win.is_bof);
+    assert!(left_boundary_win.is_eof);
+    let ws = usize::try_from(left_boundary_win.window_start - left_boundary_buf_start).unwrap();
+    let we = usize::try_from(left_boundary_win.window_end - left_boundary_buf_start).unwrap();
+    assert!(core::str::from_utf8(&bytes[emoji_start..][ws..we]).is_ok());
+
+    // Short left buffer starting mid-4-byte emoji (`buf[0]` is a continuation byte).
+    let mid_emoji_rel = emoji_start + 1;
+    let mid_emoji_buf_start = u64::try_from(mid_emoji_rel).unwrap();
+    let short_left_win = align_stream_stripe_window(
+        &bytes[mid_emoji_rel..],
+        mid_emoji_buf_start,
+        total_len,
+        u64::try_from(card_start).unwrap(),
+        total_len,
+        16,
+        4,
+        0,
+    );
+    assert!(short_left_win.window_start >= mid_emoji_buf_start);
+    assert!(short_left_win.window_start <= short_left_win.core_start);
+    assert_eq!(short_left_win.window_start, u64::try_from(card_start).unwrap());
+    assert!(!short_left_win.is_bof);
+    let ws = usize::try_from(short_left_win.window_start - mid_emoji_buf_start).unwrap();
+    let we = usize::try_from(short_left_win.window_end - mid_emoji_buf_start).unwrap();
+    assert!(core::str::from_utf8(&bytes[mid_emoji_rel..][ws..we]).is_ok());
+
+    // Short right buffer truncated mid-4-byte rocket (`raw_win_end > buf_end` and `buf_end < total_len`).
+    let short_end_rel = rocket_start + 2;
+    let short_end_u64 = u64::try_from(short_end_rel).unwrap();
+    let short_right_win = align_stream_stripe_window(
+        &bytes[..short_end_rel],
+        0,
+        total_len,
+        0,
+        u64::try_from(card_end).unwrap(),
+        0,
+        64,
+        16,
+    );
+    assert!(short_right_win.window_end <= short_end_u64);
+    assert!(short_right_win.window_end >= short_right_win.core_end);
+    assert!(!short_right_win.is_eof);
+    assert_eq!(short_right_win.window_end, u64::try_from(rocket_start).unwrap());
+    let we = usize::try_from(short_right_win.window_end).unwrap();
+    assert!(core::str::from_utf8(&bytes[..short_end_rel][..we]).is_ok());
+}
+
 fn utf8_multibyte_string() -> impl Strategy<Value = String> {
     let ascii = prop_oneof![
         proptest::char::range('a', 'z'),
@@ -1028,6 +1267,102 @@ proptest! {
                 prop_assert_eq!(
                     &win.window_slice(bytes)[rel_start..rel_end],
                     &bytes[win.core_start..win.core_end]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn proptest_align_stream_stripe_window_adjacent_and_utf8_invariants(
+        (text, raw_a, raw_b, left_ctx, max_match_bytes, right_ctx) in overlap_window_case(),
+        high_offset in prop_oneof![Just(0u64), Just(u64::from(u32::MAX) + 1_024)],
+        trim_to_eof in proptest::bool::ANY,
+    ) {
+        // Prepend/append valid UTF-8 padding so both `prev` (when `high_offset > 0`) and `next`
+        // have sufficient left/right context inside `padded` to verify every window unconditionally.
+        let left_prefix = "Привет😀€№_Привет😀€№_Привет😀€№_Привет😀€№_Привет😀€№_Привет😀€№_";
+        let right_suffix = "_мир🚀🦀🧪€_мир🚀🦀🧪€_мир🚀🦀🧪€_мир🚀🦀🧪€_мир🚀🦀🧪€_мир🚀🦀🧪€_мир🚀🦀🧪€_мир🚀🦀🧪€_мир🚀🦀🧪€";
+        let padded = format!("{left_prefix}{text}{right_suffix}");
+        let bytes = padded.as_bytes();
+        let prefix_len = left_prefix.len();
+        let total_len = high_offset + u64::try_from(bytes.len()).unwrap();
+
+        let prev_core_start_rel = if high_offset == 0 { 0 } else { prefix_len };
+        let cut_rel = prefix_len + raw_a.min(raw_b);
+        let next_end_rel = if trim_to_eof {
+            bytes.len()
+        } else {
+            prefix_len + raw_a.max(raw_b)
+        };
+
+        for ctx in [left_ctx, 0] {
+            let left_pad = ctx.max(1) + 3;
+            let right_pad = max_match_bytes + right_ctx + 6;
+
+            let prev_buf_start_rel = prev_core_start_rel.saturating_sub(left_pad);
+            let prev_buf_end_rel = (cut_rel + right_pad).min(bytes.len());
+            let prev_buf_start = high_offset + u64::try_from(prev_buf_start_rel).unwrap();
+            let prev_buf = &bytes[prev_buf_start_rel..prev_buf_end_rel];
+            let prev = align_stream_stripe_window(
+                prev_buf,
+                prev_buf_start,
+                total_len,
+                high_offset + u64::try_from(prev_core_start_rel).unwrap(),
+                high_offset + u64::try_from(cut_rel).unwrap(),
+                ctx,
+                max_match_bytes,
+                right_ctx,
+            );
+
+            let next_buf_start_rel = cut_rel.saturating_sub(left_pad);
+            let next_buf_end_rel = (next_end_rel + right_pad).min(bytes.len());
+            let next_buf_start = high_offset + u64::try_from(next_buf_start_rel).unwrap();
+            let next_buf = &bytes[next_buf_start_rel..next_buf_end_rel];
+            let next = align_stream_stripe_window(
+                next_buf,
+                next_buf_start,
+                total_len,
+                high_offset + u64::try_from(cut_rel).unwrap(),
+                high_offset + u64::try_from(next_end_rel).unwrap(),
+                ctx,
+                max_match_bytes,
+                right_ctx,
+            );
+
+            prop_assert_eq!(prev.core_end, next.core_start);
+            let aligned_cut_rel = usize::try_from(prev.core_end - high_offset).unwrap();
+            prop_assert!(padded.is_char_boundary(aligned_cut_rel));
+
+            for (win, buf, buf_start) in [
+                (prev, prev_buf, prev_buf_start),
+                (next, next_buf, next_buf_start),
+            ] {
+                let buf_end = buf_start + u64::try_from(buf.len()).unwrap();
+                prop_assert!(buf_start <= win.window_start);
+                prop_assert!(win.window_start <= win.core_start);
+                prop_assert!(win.core_start <= win.core_end);
+                prop_assert!(win.core_end <= win.window_end);
+                prop_assert!(win.window_end <= buf_end);
+                prop_assert!(win.window_end <= total_len);
+                prop_assert_eq!(win.is_bof, win.window_start == 0);
+                prop_assert_eq!(win.is_eof, win.window_end == total_len);
+
+                if win.core_start > 0 {
+                    prop_assert!(win.window_start < win.core_start);
+                }
+
+                let win_start_rel = usize::try_from(win.window_start - buf_start).unwrap();
+                let win_end_rel = usize::try_from(win.window_end - buf_start).unwrap();
+                prop_assert!(core::str::from_utf8(&buf[win_start_rel..win_end_rel]).is_ok());
+
+                let (rel_start, rel_end) = win.core_range_in_window();
+                prop_assert_eq!(
+                    u64::try_from(rel_start).unwrap(),
+                    win.core_start - win.window_start
+                );
+                prop_assert_eq!(
+                    u64::try_from(rel_end).unwrap(),
+                    win.core_end - win.window_start
                 );
             }
         }

@@ -1,0 +1,1138 @@
+use std::borrow::Cow;
+use std::io::{self, Read};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use ads_extract::{
+    AttemptEmitter, AttemptObserver, ChildStreamData, EscalateReason, ExtractContext, ExtractError,
+    ExtractEvent, ExtractInput, ExtractOutcome, ExtractRouteOutcome, ExtractSink,
+    ExtractorCapabilities, ExtractorRegistry, ExtractorTier, FormatExtractor, OwnedRecordField,
+    ProbeInfo, ProbeMatch, RandomAccessSource, SupervisorAttemptObserver,
+};
+use ads_mem::{MemoryGovernor, MemoryProfile};
+use ads_plugin::{PluginKind, PluginState, PluginSupervisor};
+use ads_sink::{ActiveObjectHandle, ErrorKind, SinkError, SkipReason, StructuralUnit, TelemetryTracker};
+use ads_types::LocatorSegment;
+
+type StructuralSnapshot = (StructuralUnit, u64, Option<u64>);
+
+#[derive(Default)]
+struct RecordingSink {
+    committed_chunks: Vec<String>,
+    committed_records: Vec<Vec<String>>,
+    committed_children: Vec<String>,
+    progress_events: Vec<(u64, Option<StructuralSnapshot>)>,
+    discard_committed_calls: usize,
+}
+
+impl ExtractSink for RecordingSink {
+    fn on_event(&mut self, event: ExtractEvent<'_>) -> Result<(), ExtractError> {
+        match event {
+            ExtractEvent::TextChunk { text, .. } => {
+                self.committed_chunks.push(text.into_owned());
+            }
+            ExtractEvent::RecordBatch { fields } => {
+                let names = fields
+                    .into_iter()
+                    .map(|f| format!("{}={}", f.name, f.value))
+                    .collect();
+                self.committed_records.push(names);
+            }
+            ExtractEvent::ChildStream { entry_path, .. } => {
+                self.committed_children.push(entry_path);
+            }
+            ExtractEvent::Progress {
+                scanned_bytes_delta,
+                structural,
+            } => {
+                self.progress_events.push((scanned_bytes_delta, structural));
+            }
+        }
+        Ok(())
+    }
+
+    fn on_discard_committed(&mut self) -> Result<(), ExtractError> {
+        self.discard_committed_calls += 1;
+        self.committed_chunks.clear();
+        self.committed_records.clear();
+        self.committed_children.clear();
+        self.progress_events.clear();
+        Ok(())
+    }
+}
+
+fn test_governor() -> Arc<MemoryGovernor> {
+    Arc::new(MemoryGovernor::new(
+        MemoryProfile::Balanced,
+        64 * 1024 * 1024,
+        None,
+        2,
+    ))
+}
+
+fn test_active_handle(total_bytes: u64) -> (TelemetryTracker, ActiveObjectHandle) {
+    let tracker = TelemetryTracker::new();
+    let handle = tracker.start_active_object_handle(1, "file:///doc.pdf", total_bytes, 0);
+    (tracker, handle)
+}
+
+struct MockPdfTier1PreCommitEscalate {
+    calls: AtomicUsize,
+}
+
+impl MockPdfTier1PreCommitEscalate {
+    fn new() -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl FormatExtractor for MockPdfTier1PreCommitEscalate {
+    fn capabilities(&self) -> ExtractorCapabilities {
+        ExtractorCapabilities::new("builtin.pdf.fast", "pdf", ExtractorTier::BuiltinFast)
+            .with_priority(10)
+            .with_extensions(["pdf"])
+            .with_mime_types(["application/pdf"])
+    }
+
+    fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
+        if info.head.starts_with(b"%PDF-") {
+            ProbeMatch::Magic
+        } else if info.effective_extension() == Some("pdf") {
+            ProbeMatch::ExtensionOnly
+        } else {
+            ProbeMatch::None
+        }
+    }
+
+    fn extract(
+        &self,
+        input: &mut ExtractInput<'_>,
+        _ctx: &ExtractContext<'_>,
+        emitter: &mut AttemptEmitter<'_>,
+    ) -> Result<ExtractOutcome, ExtractError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let mut prefix = [0u8; 5];
+        input.read_exact(&mut prefix)?;
+
+        // Buffer speculative chunk and progress WITHOUT calling mark_committed().
+        emitter.emit(ExtractEvent::Progress {
+            scanned_bytes_delta: 4096,
+            structural: Some((StructuralUnit::Pages, 1, Some(10))),
+        })?;
+        emitter.emit(ExtractEvent::TextChunk {
+            text: Cow::Borrowed("tier1-speculative-never-leaked"),
+            locator_segments: vec![LocatorSegment::DocumentPage { page: 1 }],
+            base_offset: Some(0),
+            encoding: Some(String::from("utf-8")),
+        })?;
+        assert!(!emitter.is_committed());
+        assert_eq!(emitter.buffered_event_count(), 1);
+        assert_eq!(emitter.buffered_scanned_bytes(), 4096);
+
+        Ok(ExtractOutcome::Escalate(EscalateReason::Encrypted))
+    }
+}
+
+struct MockPdfTier2Native {
+    calls: AtomicUsize,
+    expected_prefix: Vec<u8>,
+}
+
+impl MockPdfTier2Native {
+    fn new(expected_prefix: &[u8]) -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+            expected_prefix: expected_prefix.to_vec(),
+        }
+    }
+}
+
+impl FormatExtractor for MockPdfTier2Native {
+    fn capabilities(&self) -> ExtractorCapabilities {
+        ExtractorCapabilities::new("ads-extractor-pdfium", "pdf", ExtractorTier::PluginNative)
+            .with_priority(10)
+            .with_extensions(["pdf"])
+            .with_mime_types(["application/pdf"])
+    }
+
+    fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
+        if info.head.starts_with(b"%PDF-") {
+            ProbeMatch::Magic
+        } else {
+            ProbeMatch::None
+        }
+    }
+
+    fn extract(
+        &self,
+        input: &mut ExtractInput<'_>,
+        _ctx: &ExtractContext<'_>,
+        emitter: &mut AttemptEmitter<'_>,
+    ) -> Result<ExtractOutcome, ExtractError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let mut all = Vec::new();
+        input.read_to_end(&mut all)?;
+        assert!(
+            all.starts_with(&self.expected_prefix),
+            "Tier-2 must observe input rewound to offset 0"
+        );
+
+        emitter.mark_committed()?;
+        emitter.emit(ExtractEvent::Progress {
+            scanned_bytes_delta: u64::try_from(all.len()).unwrap_or(0),
+            structural: Some((StructuralUnit::Pages, 2, Some(2))),
+        })?;
+        emitter.emit(ExtractEvent::TextChunk {
+            text: Cow::Borrowed("tier2-pdfium-clean-text"),
+            locator_segments: vec![LocatorSegment::DocumentPage { page: 1 }],
+            base_offset: Some(0),
+            encoding: Some(String::from("utf-8")),
+        })?;
+
+        Ok(ExtractOutcome::Completed {
+            estimated: false,
+            encoding: Some(String::from("utf-8")),
+        })
+    }
+}
+
+#[test]
+fn precommit_escalation_with_tier2_has_zero_duplicates_and_zero_supervisor_faults() {
+    let payload = b"%PDF-1.7\nencrypted-body";
+    let probe = ProbeInfo::new(payload)
+        .with_file_name("secret.pdf")
+        .with_total_len(u64::try_from(payload.len()).unwrap());
+
+    let tier1 = Arc::new(MockPdfTier1PreCommitEscalate::new());
+    let tier2 = Arc::new(MockPdfTier2Native::new(b"%PDF-1.7"));
+
+    let mut registry = ExtractorRegistry::new();
+    // Register Tier-2 first to verify routing sorts by tier regardless of registration order.
+    registry.register(Arc::clone(&tier2) as Arc<dyn FormatExtractor>);
+    registry.register(Arc::clone(&tier1) as Arc<dyn FormatExtractor>);
+
+    let governor = test_governor();
+    let supervisor = Mutex::new(PluginSupervisor::with_default_threshold(
+        "builtin.pdf.fast",
+        PluginKind::Extractor,
+        Arc::clone(&governor),
+    ));
+
+    let (_tracker, active_handle) = test_active_handle(u64::try_from(payload.len()).unwrap());
+    let ctx = ExtractContext::new(governor).with_active_handle(active_handle.clone());
+    let mut input = ExtractInput::from_slice(payload);
+    let mut sink = RecordingSink::default();
+
+    let outcome = registry
+        .extract_with_supervisor(&probe, &mut input, &ctx, &mut sink, Some(&supervisor))
+        .expect("tiered escalation succeeds");
+
+    assert_eq!(
+        outcome,
+        ExtractRouteOutcome::Completed {
+            extractor_id: String::from("ads-extractor-pdfium"),
+            format: String::from("pdf"),
+            tier: ExtractorTier::PluginNative,
+            estimated: false,
+            encoding: Some(String::from("utf-8")),
+        }
+    );
+    assert_eq!(tier1.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(tier2.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(sink.committed_chunks, vec!["tier2-pdfium-clean-text"]);
+    assert_eq!(sink.discard_committed_calls, 0);
+    assert_eq!(
+        active_handle.scanned_bytes(),
+        u64::try_from(payload.len()).unwrap()
+    );
+    assert_eq!(
+        supervisor.lock().expect("lock").consecutive_faults(),
+        0,
+        "Escalate must never penalize PluginSupervisor::consecutive_faults"
+    );
+}
+
+#[test]
+fn precommit_escalation_without_tier2_returns_skipped_escalation_unavailable_and_zero_leaks() {
+    let payload = b"%PDF-1.7\nencrypted-body";
+    let probe = ProbeInfo::new(payload)
+        .with_file_name("secret.pdf")
+        .with_total_len(u64::try_from(payload.len()).unwrap());
+
+    let tier1 = Arc::new(MockPdfTier1PreCommitEscalate::new());
+    let mut registry = ExtractorRegistry::new();
+    registry.register(tier1);
+
+    let governor = test_governor();
+    let (_tracker, active_handle) = test_active_handle(u64::try_from(payload.len()).unwrap());
+    let ctx = ExtractContext::new(governor).with_active_handle(active_handle.clone());
+    let mut input = ExtractInput::from_slice(payload);
+    let mut sink = RecordingSink::default();
+
+    let outcome = registry
+        .extract_with_escalation(&probe, &mut input, &ctx, &mut sink)
+        .expect("slim fallback returns Skipped");
+
+    assert_eq!(
+        outcome,
+        ExtractRouteOutcome::Skipped(SkipReason::EscalationUnavailable {
+            format: String::from("pdf"),
+            reason: String::from("encrypted"),
+            suggested_plugin: Some(String::from("ads-extractor-pdfium")),
+        })
+    );
+    assert!(!outcome.is_completed());
+    assert_eq!(sink.committed_chunks, Vec::<String>::new());
+    assert_eq!(sink.progress_events, Vec::new());
+    assert_eq!(active_handle.scanned_bytes(), 0);
+}
+
+struct MockPdfTier1PostCommitEscalate;
+
+impl FormatExtractor for MockPdfTier1PostCommitEscalate {
+    fn capabilities(&self) -> ExtractorCapabilities {
+        ExtractorCapabilities::new("builtin.pdf.fast", "pdf", ExtractorTier::BuiltinFast)
+            .with_priority(10)
+    }
+
+    fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
+        if info.head.starts_with(b"%PDF-") {
+            ProbeMatch::Magic
+        } else {
+            ProbeMatch::None
+        }
+    }
+
+    fn extract(
+        &self,
+        _input: &mut ExtractInput<'_>,
+        _ctx: &ExtractContext<'_>,
+        emitter: &mut AttemptEmitter<'_>,
+    ) -> Result<ExtractOutcome, ExtractError> {
+        emitter.mark_committed()?;
+        emitter.emit(ExtractEvent::Progress {
+            scanned_bytes_delta: 1234,
+            structural: Some((StructuralUnit::Pages, 1, Some(5))),
+        })?;
+        emitter.emit(ExtractEvent::TextChunk {
+            text: Cow::Borrowed("partial-committed-before-corruption"),
+            locator_segments: vec![LocatorSegment::DocumentPage { page: 1 }],
+            base_offset: Some(0),
+            encoding: None,
+        })?;
+
+        Ok(ExtractOutcome::Escalate(EscalateReason::CorruptStructure(
+            String::from("bad_xref_midstream"),
+        )))
+    }
+}
+
+#[test]
+fn post_commit_escalation_discards_staged_events_and_resets_progress_before_tier2() {
+    let payload = b"%PDF-1.7\nbad-xref-stream";
+    let probe = ProbeInfo::new(payload).with_file_name("corrupt.pdf");
+
+    let mut registry = ExtractorRegistry::new();
+    registry.register(Arc::new(MockPdfTier1PostCommitEscalate));
+    registry.register(Arc::new(MockPdfTier2Native::new(b"%PDF-1.7")));
+
+    let governor = test_governor();
+    let (_tracker, active_handle) = test_active_handle(u64::try_from(payload.len()).unwrap());
+    let ctx = ExtractContext::new(governor).with_active_handle(active_handle.clone());
+    let mut input = ExtractInput::from_slice(payload);
+    let mut sink = RecordingSink::default();
+
+    let outcome = registry
+        .extract_with_escalation(&probe, &mut input, &ctx, &mut sink)
+        .expect("post-commit escalation recovers via Tier-2");
+
+    assert!(outcome.is_completed());
+    assert_eq!(sink.discard_committed_calls, 1);
+    assert_eq!(sink.committed_chunks, vec!["tier2-pdfium-clean-text"]);
+    assert_eq!(
+        active_handle.scanned_bytes(),
+        u64::try_from(payload.len()).unwrap()
+    );
+}
+
+struct StubExtractor {
+    caps: ExtractorCapabilities,
+    probe_result: ProbeMatch,
+    outcome: StubOutcome,
+}
+
+#[derive(Clone)]
+enum StubOutcome {
+    Complete(&'static str),
+    Skip(SkipReason),
+    Escalate(EscalateReason),
+    Fail(ExtractError),
+}
+
+impl FormatExtractor for StubExtractor {
+    fn capabilities(&self) -> ExtractorCapabilities {
+        self.caps.clone()
+    }
+
+    fn probe(&self, _info: &ProbeInfo<'_>) -> ProbeMatch {
+        self.probe_result
+    }
+
+    fn extract(
+        &self,
+        _input: &mut ExtractInput<'_>,
+        _ctx: &ExtractContext<'_>,
+        emitter: &mut AttemptEmitter<'_>,
+    ) -> Result<ExtractOutcome, ExtractError> {
+        match &self.outcome {
+            StubOutcome::Complete(msg) => {
+                emitter.emit(ExtractEvent::TextChunk {
+                    text: Cow::Borrowed(msg),
+                    locator_segments: vec![],
+                    base_offset: Some(0),
+                    encoding: None,
+                })?;
+                Ok(ExtractOutcome::Completed {
+                    estimated: false,
+                    encoding: None,
+                })
+            }
+            StubOutcome::Skip(reason) => Ok(ExtractOutcome::Skipped(reason.clone())),
+            StubOutcome::Escalate(reason) => Ok(ExtractOutcome::Escalate(reason.clone())),
+            StubOutcome::Fail(err) => Err(err.clone()),
+        }
+    }
+}
+
+#[test]
+fn deterministic_routing_prefers_container_specialized_over_magic_over_extension_and_orders_tiers()
+{
+    let mut registry = ExtractorRegistry::new();
+
+    // Register out of order across formats and tiers.
+    registry.register(Arc::new(StubExtractor {
+        caps: ExtractorCapabilities::new("ext.fallback", "text", ExtractorTier::BuiltinStandard)
+            .with_priority(1),
+        probe_result: ProbeMatch::ExtensionOnly,
+        outcome: StubOutcome::Complete("text"),
+    }));
+    registry.register(Arc::new(StubExtractor {
+        caps: ExtractorCapabilities::new("zip.magic", "zip", ExtractorTier::BuiltinStandard)
+            .with_priority(1)
+            .with_container(true),
+        probe_result: ProbeMatch::Magic,
+        outcome: StubOutcome::Complete("zip"),
+    }));
+    registry.register(Arc::new(StubExtractor {
+        caps: ExtractorCapabilities::new("xlsx.native", "xlsx", ExtractorTier::PluginNative)
+            .with_priority(5),
+        probe_result: ProbeMatch::ContainerSpecialized,
+        outcome: StubOutcome::Complete("xlsx-native"),
+    }));
+    registry.register(Arc::new(StubExtractor {
+        caps: ExtractorCapabilities::new("xlsx.wasm", "xlsx", ExtractorTier::PluginWasm)
+            .with_priority(20),
+        probe_result: ProbeMatch::ContainerSpecialized,
+        outcome: StubOutcome::Complete("xlsx-wasm"),
+    }));
+    registry.register(Arc::new(StubExtractor {
+        caps: ExtractorCapabilities::new("xlsx.std.p20", "xlsx", ExtractorTier::BuiltinStandard)
+            .with_priority(20),
+        probe_result: ProbeMatch::ContainerSpecialized,
+        outcome: StubOutcome::Complete("xlsx-std-20"),
+    }));
+    registry.register(Arc::new(StubExtractor {
+        caps: ExtractorCapabilities::new("xlsx.std.p10", "xlsx", ExtractorTier::BuiltinStandard)
+            .with_priority(10),
+        probe_result: ProbeMatch::ContainerSpecialized,
+        outcome: StubOutcome::Complete("xlsx-std-10"),
+    }));
+    registry.register(Arc::new(StubExtractor {
+        caps: ExtractorCapabilities::new("xlsx.fast", "xlsx", ExtractorTier::BuiltinFast)
+            .with_priority(99),
+        probe_result: ProbeMatch::ContainerSpecialized,
+        outcome: StubOutcome::Complete("xlsx-fast"),
+    }));
+
+    let probe = ProbeInfo::new(b"PK\x03\x04").with_file_name("report.xlsx");
+
+    let all_candidates: Vec<String> = registry
+        .route_candidates(&probe)
+        .into_iter()
+        .map(|c| c.capabilities.id)
+        .collect();
+    assert_eq!(
+        all_candidates,
+        vec![
+            "xlsx.fast",
+            "xlsx.std.p10",
+            "xlsx.std.p20",
+            "xlsx.wasm",
+            "xlsx.native",
+            "zip.magic",
+            "ext.fallback",
+        ]
+    );
+
+    let chain: Vec<String> = registry
+        .escalation_chain(&probe)
+        .into_iter()
+        .map(|c| c.capabilities.id)
+        .collect();
+    assert_eq!(
+        chain,
+        vec![
+            "xlsx.fast",
+            "xlsx.std.p10",
+            "xlsx.std.p20",
+            "xlsx.wasm",
+            "xlsx.native",
+        ]
+    );
+}
+
+#[test]
+fn skipped_outcome_stops_escalation_chain_immediately() {
+    let mut registry = ExtractorRegistry::new();
+    registry.register(Arc::new(StubExtractor {
+        caps: ExtractorCapabilities::new("docx.fast", "docx", ExtractorTier::BuiltinFast),
+        probe_result: ProbeMatch::ContainerSpecialized,
+        outcome: StubOutcome::Skip(SkipReason::Encrypted),
+    }));
+    registry.register(Arc::new(StubExtractor {
+        caps: ExtractorCapabilities::new("docx.native", "docx", ExtractorTier::PluginNative),
+        probe_result: ProbeMatch::ContainerSpecialized,
+        outcome: StubOutcome::Complete("should-not-run"),
+    }));
+
+    let governor = test_governor();
+    let ctx = ExtractContext::new(governor);
+    let mut input = ExtractInput::from_slice(b"\xD0\xCF\x11\xE0");
+    let probe = ProbeInfo::new(b"\xD0\xCF\x11\xE0").with_file_name("locked.docx");
+    let mut sink = RecordingSink::default();
+
+    let outcome = registry
+        .extract_with_escalation(&probe, &mut input, &ctx, &mut sink)
+        .expect("skipped returns Ok(Skipped)");
+
+    assert_eq!(outcome, ExtractRouteOutcome::Skipped(SkipReason::Encrypted));
+    assert_eq!(sink.committed_chunks, Vec::<String>::new());
+}
+
+#[test]
+fn multi_tier_escalation_runs_through_wasm_to_native_and_preserves_plugin_supervisor_health() {
+    let governor = test_governor();
+    let wasm_supervisor = Mutex::new(PluginSupervisor::with_default_threshold(
+        "doc.wasm",
+        PluginKind::Extractor,
+        Arc::clone(&governor),
+    ));
+
+    let mut registry = ExtractorRegistry::new();
+    registry.register(Arc::new(StubExtractor {
+        caps: ExtractorCapabilities::new("doc.fast", "doc", ExtractorTier::BuiltinFast),
+        probe_result: ProbeMatch::Magic,
+        outcome: StubOutcome::Escalate(EscalateReason::XfaForm),
+    }));
+    registry.register(Arc::new(StubExtractor {
+        caps: ExtractorCapabilities::new("doc.wasm", "doc", ExtractorTier::PluginWasm),
+        probe_result: ProbeMatch::Magic,
+        outcome: StubOutcome::Escalate(EscalateReason::UnsupportedFilter(String::from("JBIG2"))),
+    }));
+    registry.register(Arc::new(StubExtractor {
+        caps: ExtractorCapabilities::new("doc.native", "doc", ExtractorTier::PluginNative),
+        probe_result: ProbeMatch::Magic,
+        outcome: StubOutcome::Complete("native-ok"),
+    }));
+
+    let ctx = ExtractContext::new(governor);
+    let probe = ProbeInfo::new(b"%PDF-1.7");
+    let mut input = ExtractInput::from_slice(b"%PDF-1.7");
+    let mut sink = RecordingSink::default();
+
+    let outcome = registry
+        .extract_with_supervisor(&probe, &mut input, &ctx, &mut sink, Some(&wasm_supervisor))
+        .expect("escalation across tiers succeeds");
+
+    assert_eq!(
+        outcome,
+        ExtractRouteOutcome::Completed {
+            extractor_id: String::from("doc.native"),
+            format: String::from("doc"),
+            tier: ExtractorTier::PluginNative,
+            estimated: false,
+            encoding: None,
+        }
+    );
+    assert_eq!(sink.committed_chunks, vec!["native-ok"]);
+    assert_eq!(wasm_supervisor.lock().expect("lock").consecutive_faults(), 0);
+    assert_eq!(wasm_supervisor.lock().expect("lock").fault_count(), 0);
+}
+
+#[test]
+fn real_extract_error_increments_plugin_supervisor_faults_and_disables_at_threshold() {
+    let governor = test_governor();
+    let supervisor = Mutex::new(PluginSupervisor::new(
+        "plugin.bad",
+        PluginKind::Extractor,
+        Arc::clone(&governor),
+        2,
+    ));
+
+    let mut registry = ExtractorRegistry::new();
+    registry.register(Arc::new(StubExtractor {
+        caps: ExtractorCapabilities::new("plugin.bad", "custom", ExtractorTier::PluginNative),
+        probe_result: ProbeMatch::Magic,
+        outcome: StubOutcome::Fail(ExtractError::Corrupt(String::from("bad header"))),
+    }));
+
+    let probe = ProbeInfo::new(b"CUST");
+    let ctx = ExtractContext::new(governor);
+
+    // First failure -> consecutive_faults == 1 (Active)
+    let mut input1 = ExtractInput::from_slice(b"CUST1");
+    let mut sink1 = RecordingSink::default();
+    let err1 = registry
+        .extract_with_supervisor(&probe, &mut input1, &ctx, &mut sink1, Some(&supervisor))
+        .expect_err("first failure returns ExtractError");
+    assert_eq!(err1, ExtractError::Corrupt(String::from("bad header")));
+    assert_eq!(supervisor.lock().expect("lock").consecutive_faults(), 1);
+    assert_eq!(supervisor.lock().expect("lock").state(), PluginState::Active);
+
+    // Second failure -> consecutive_faults == 2 (DisabledFaulted)
+    let mut input2 = ExtractInput::from_slice(b"CUST2");
+    let mut sink2 = RecordingSink::default();
+    let _ = registry
+        .extract_with_supervisor(&probe, &mut input2, &ctx, &mut sink2, Some(&supervisor))
+        .expect_err("second failure returns ExtractError");
+    assert_eq!(supervisor.lock().expect("lock").consecutive_faults(), 2);
+    assert_eq!(
+        supervisor.lock().expect("lock").state(),
+        PluginState::DisabledFaulted
+    );
+
+    // Third attempt -> bypassed by SupervisorAttemptObserver without invoking extractor
+    let mut input3 = ExtractInput::from_slice(b"CUST3");
+    let mut sink3 = RecordingSink::default();
+    let mut observer = SupervisorAttemptObserver::from_option(Some(&supervisor));
+    let bypassed = registry
+        .extract_with_escalation_observed(&probe, &mut input3, &ctx, &mut sink3, &mut observer)
+        .expect("bypassed faulted plugin returns EscalationUnavailable");
+    assert!(matches!(
+        bypassed,
+        ExtractRouteOutcome::Skipped(SkipReason::EscalationUnavailable { .. })
+    ));
+}
+
+#[test]
+fn sequential_input_replays_across_precommit_escalation_and_random_access_works() {
+    let payload = b"%PDF-1.7\nsequential-content";
+    let mut cursor = io::Cursor::new(payload.as_slice());
+
+    let tier1 = Arc::new(MockPdfTier1PreCommitEscalate::new());
+    let tier2 = Arc::new(MockPdfTier2Native::new(b"%PDF-1.7\nsequential-content"));
+
+    let mut registry = ExtractorRegistry::new();
+    registry.register(tier1);
+    registry.register(tier2);
+
+    let governor = test_governor();
+    let ctx = ExtractContext::new(governor);
+    let probe = ProbeInfo::new(payload).with_file_name("stdin.pdf");
+    let mut input = ExtractInput::from_sequential(&mut cursor, Some(payload.len() as u64));
+    assert!(!input.is_random_access());
+    assert_eq!(
+        input
+            .read_at(0, &mut [0u8; 4])
+            .expect_err("sequential does not support read_at")
+            .kind(),
+        io::ErrorKind::Unsupported
+    );
+
+    let mut sink = RecordingSink::default();
+    let outcome = registry
+        .extract_with_escalation(&probe, &mut input, &ctx, &mut sink)
+        .expect("sequential replay succeeds");
+    assert!(outcome.is_completed());
+    assert_eq!(sink.committed_chunks, vec!["tier2-pdfium-clean-text"]);
+
+    // Verify Arc<dyn RandomAccessSource> read_at & read_exact_at
+    let ra_source: Arc<dyn RandomAccessSource> = Arc::new(b"0123456789".to_vec());
+    let ra_input = ExtractInput::from_random_access(ra_source);
+    assert!(ra_input.is_random_access());
+    assert_eq!(ra_input.known_len(), Some(10));
+    let mut slice = [0u8; 4];
+    ra_input.read_exact_at(6, &mut slice).expect("read_exact_at");
+    assert_eq!(&slice, b"6789");
+}
+
+#[test]
+fn context_cancellation_and_event_helpers_work() {
+    let governor = test_governor();
+    let flag = AtomicBool::new(false);
+    let ctx = ExtractContext::new(governor).with_cancel_flag(&flag);
+    assert!(!ctx.is_cancelled());
+    ctx.check_cancelled().expect("not cancelled");
+
+    let child = ctx.child_context(1);
+    assert_eq!(child.depth, 1);
+    flag.store(true, Ordering::Relaxed);
+    assert!(child.is_cancelled());
+    assert_eq!(child.check_cancelled(), Err(ExtractError::Cancelled));
+
+    let field = OwnedRecordField::new(
+        "email",
+        "alice@example.com",
+        vec![LocatorSegment::JsonPath {
+            path: String::from("$.email"),
+        }],
+    );
+    let detect_field = field.as_detect_field();
+    assert_eq!(detect_field.name, "email");
+    assert_eq!(detect_field.value, "alice@example.com");
+
+    let child_data = ChildStreamData::Bytes(vec![1, 2, 3]);
+    assert!(format!("{child_data:?}").contains("Bytes(3)"));
+
+    assert_eq!(
+        EscalateReason::UnsupportedFilter(String::from("JBIG2Decode")).reason_label(),
+        "unsupported_filter:JBIG2Decode"
+    );
+    assert_eq!(
+        EscalateReason::Encrypted.suggested_plugin("PDF").as_deref(),
+        Some("ads-extractor-pdfium")
+    );
+    assert_eq!(
+        EscalateReason::Encrypted.suggested_plugin("rar").as_deref(),
+        Some("ads-extractor-libarchive")
+    );
+    assert_eq!(EscalateReason::XfaForm.suggested_plugin("unknown"), None);
+}
+
+#[test]
+fn child_context_extraction_and_post_commit_escalation_do_not_mutate_root_active_handle() {
+    let governor = test_governor();
+    let (_tracker, root_handle) = test_active_handle(10_000);
+    root_handle.add_scanned_bytes(500);
+    root_handle.add_preliminary_hits(3);
+    root_handle.set_structural(StructuralUnit::Entries, 2, Some(10));
+
+    let root_ctx = ExtractContext::new(governor).with_active_handle(root_handle.clone());
+    let child_ctx = root_ctx.child_context(1);
+    assert_eq!(child_ctx.depth, 1);
+    assert!(child_ctx.active_handle.is_none());
+
+    // Also verify that even if a caller constructs depth >= 1 with active_handle directly,
+    // ExtractorRegistry still shields the parent ActiveObjectHandle.
+    let manually_attached_child_ctx = child_ctx.clone().with_active_handle(root_handle.clone());
+
+    let payload = b"%PDF-1.7\nchild-stream";
+    let probe = ProbeInfo::new(payload).with_file_name("nested.pdf");
+    let mut registry = ExtractorRegistry::new();
+    registry.register(Arc::new(MockPdfTier1PostCommitEscalate));
+    registry.register(Arc::new(MockPdfTier2Native::new(b"%PDF-1.7")));
+
+    let mut input = ExtractInput::from_slice(payload);
+    let mut sink = RecordingSink::default();
+    let outcome = registry
+        .extract_with_escalation(&probe, &mut input, &manually_attached_child_ctx, &mut sink)
+        .expect("child escalation completes");
+    assert!(outcome.is_completed());
+    assert_eq!(sink.committed_chunks, vec!["tier2-pdfium-clean-text"]);
+
+    // Root ActiveObjectHandle must be completely untouched.
+    assert_eq!(root_handle.scanned_bytes(), 500);
+    assert_eq!(root_handle.preliminary_hits(), 3);
+    let progress = root_handle.atomics().to_progress();
+    let structural = progress.structural_progress.expect("root structural intact");
+    assert_eq!(structural.unit_label, "entries");
+    assert_eq!(structural.current, 2);
+    assert_eq!(structural.total, Some(10));
+}
+
+struct FailingSink;
+
+impl ExtractSink for FailingSink {
+    fn on_event(&mut self, _event: ExtractEvent<'_>) -> Result<(), ExtractError> {
+        Err(ExtractError::Io(String::from("sink closed")))
+    }
+}
+
+#[test]
+fn non_plugin_errors_and_sink_commit_failures_do_not_penalize_plugin_supervisor() {
+    let governor = test_governor();
+    let supervisor = Mutex::new(PluginSupervisor::new(
+        "plugin.healthy",
+        PluginKind::Extractor,
+        Arc::clone(&governor),
+        1,
+    ));
+    let probe = ProbeInfo::new(b"CUST");
+    let ctx = ExtractContext::new(governor);
+
+    // 1. Cancelled -> does not increment consecutive_faults
+    let mut cancel_reg = ExtractorRegistry::new();
+    cancel_reg.register(Arc::new(StubExtractor {
+        caps: ExtractorCapabilities::new("plugin.healthy", "custom", ExtractorTier::PluginNative),
+        probe_result: ProbeMatch::Magic,
+        outcome: StubOutcome::Fail(ExtractError::Cancelled),
+    }));
+    let mut sink = RecordingSink::default();
+    let err = cancel_reg
+        .extract_with_supervisor(
+            &probe,
+            &mut ExtractInput::from_slice(b"CUST"),
+            &ctx,
+            &mut sink,
+            Some(&supervisor),
+        )
+        .expect_err("cancelled");
+    assert_eq!(err, ExtractError::Cancelled);
+    assert_eq!(supervisor.lock().expect("lock").consecutive_faults(), 0);
+    assert_eq!(supervisor.lock().expect("lock").state(), PluginState::Active);
+
+    // 2. PermissionDenied -> does not increment consecutive_faults
+    let mut perm_reg = ExtractorRegistry::new();
+    perm_reg.register(Arc::new(StubExtractor {
+        caps: ExtractorCapabilities::new("plugin.healthy", "custom", ExtractorTier::PluginNative),
+        probe_result: ProbeMatch::Magic,
+        outcome: StubOutcome::Fail(ExtractError::Aborted(ErrorKind::PermissionDenied)),
+    }));
+    let err = perm_reg
+        .extract_with_supervisor(
+            &probe,
+            &mut ExtractInput::from_slice(b"CUST"),
+            &ctx,
+            &mut sink,
+            Some(&supervisor),
+        )
+        .expect_err("permission denied");
+    assert_eq!(err, ExtractError::Aborted(ErrorKind::PermissionDenied));
+    assert_eq!(supervisor.lock().expect("lock").consecutive_faults(), 0);
+    assert_eq!(supervisor.lock().expect("lock").state(), PluginState::Active);
+
+    // 3. Downstream ExtractSink failure on mark_committed() after Ok(Completed) -> does not fault plugin
+    let mut ok_reg = ExtractorRegistry::new();
+    ok_reg.register(Arc::new(StubExtractor {
+        caps: ExtractorCapabilities::new("plugin.healthy", "custom", ExtractorTier::PluginNative),
+        probe_result: ProbeMatch::Magic,
+        outcome: StubOutcome::Complete("ok-chunk"),
+    }));
+    let mut failing_sink = FailingSink;
+    let err = ok_reg
+        .extract_with_supervisor(
+            &probe,
+            &mut ExtractInput::from_slice(b"CUST"),
+            &ctx,
+            &mut failing_sink,
+            Some(&supervisor),
+        )
+        .expect_err("sink failure");
+    assert_eq!(err, ExtractError::Io(String::from("sink closed")));
+    assert_eq!(supervisor.lock().expect("lock").consecutive_faults(), 0);
+    assert_eq!(supervisor.lock().expect("lock").state(), PluginState::Active);
+}
+
+struct OverflowingTier1;
+
+impl FormatExtractor for OverflowingTier1 {
+    fn capabilities(&self) -> ExtractorCapabilities {
+        ExtractorCapabilities::new("builtin.pdf.fast", "pdf", ExtractorTier::BuiltinFast)
+            .with_priority(10)
+    }
+
+    fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
+        if info.head.starts_with(b"%PDF-") {
+            ProbeMatch::Magic
+        } else {
+            ProbeMatch::None
+        }
+    }
+
+    fn extract(
+        &self,
+        input: &mut ExtractInput<'_>,
+        _ctx: &ExtractContext<'_>,
+        _emitter: &mut AttemptEmitter<'_>,
+    ) -> Result<ExtractOutcome, ExtractError> {
+        let mut buf = [0u8; 64];
+        let _ = input.read(&mut buf)?;
+        Ok(ExtractOutcome::Escalate(EscalateReason::Encrypted))
+    }
+}
+
+#[test]
+fn sequential_replay_overflow_upon_escalation_falls_back_to_escalation_unavailable() {
+    let payload = b"%PDF-1.7\n0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let mut cursor = io::Cursor::new(payload.as_slice());
+
+    let mut registry = ExtractorRegistry::new();
+    registry.register(Arc::new(OverflowingTier1));
+    registry.register(Arc::new(MockPdfTier2Native::new(b"%PDF-1.7")));
+
+    let governor = test_governor();
+    let ctx = ExtractContext::new(governor);
+    let probe = ProbeInfo::new(payload).with_file_name("stdin.pdf");
+    // Cap smaller than the read performed by Tier-1 so rewind() returns ErrorKind::Unsupported.
+    let mut input =
+        ExtractInput::from_sequential(&mut cursor, None).with_sequential_replay_cap(16);
+    let mut sink = RecordingSink::default();
+
+    let outcome = registry
+        .extract_with_escalation(&probe, &mut input, &ctx, &mut sink)
+        .expect("non-rewindable stream escalation returns Skipped(EscalationUnavailable)");
+
+    assert_eq!(
+        outcome,
+        ExtractRouteOutcome::Skipped(SkipReason::EscalationUnavailable {
+            format: String::from("pdf"),
+            reason: String::from("encrypted"),
+            suggested_plugin: Some(String::from("ads-extractor-pdfium")),
+        })
+    );
+    assert_eq!(sink.committed_chunks, Vec::<String>::new());
+}
+
+struct InterruptedRandomAccess {
+    data: Vec<u8>,
+    interrupt_calls: AtomicUsize,
+}
+
+impl RandomAccessSource for InterruptedRandomAccess {
+    fn len(&self) -> u64 {
+        u64::try_from(self.data.len()).unwrap_or(u64::MAX)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        if self.interrupt_calls.fetch_add(1, Ordering::SeqCst) < 2 {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "EINTR"));
+        }
+        let start = usize::try_from(offset).unwrap_or(self.data.len());
+        if start >= self.data.len() {
+            return Ok(0);
+        }
+        let count = (self.data.len() - start).min(buf.len()).min(2);
+        buf[..count].copy_from_slice(&self.data[start..start + count]);
+        Ok(count)
+    }
+}
+
+#[test]
+fn read_exact_at_retries_on_eintr_and_effective_extension_ignores_dotfiles() {
+    let source = Arc::new(InterruptedRandomAccess {
+        data: b"abcdefgh".to_vec(),
+        interrupt_calls: AtomicUsize::new(0),
+    });
+    let ra_trait: Arc<dyn RandomAccessSource> = source;
+    let mut buf = [0u8; 6];
+    ra_trait.read_exact_at(2, &mut buf).expect("retries EINTR");
+    assert_eq!(&buf, b"cdefgh");
+
+    let input = ExtractInput::from_random_access(Arc::new(InterruptedRandomAccess {
+        data: b"0123456789".to_vec(),
+        interrupt_calls: AtomicUsize::new(0),
+    }));
+    let mut buf2 = [0u8; 5];
+    input.read_exact_at(3, &mut buf2).expect("retries EINTR");
+    assert_eq!(&buf2, b"34567");
+
+    assert_eq!(
+        ProbeInfo::new(b"").with_file_name(".env").effective_extension(),
+        None
+    );
+    assert_eq!(
+        ProbeInfo::new(b"").with_file_name("dir/.pdf").effective_extension(),
+        None
+    );
+    assert_eq!(
+        ProbeInfo::new(b"").with_file_name(".hidden.pdf").effective_extension(),
+        Some("pdf")
+    );
+    assert_eq!(
+        ProbeInfo::new(b"").with_file_name("report.pdf").effective_extension(),
+        Some("pdf")
+    );
+}
+
+struct StreamingCommittedExtractor;
+
+impl FormatExtractor for StreamingCommittedExtractor {
+    fn capabilities(&self) -> ExtractorCapabilities {
+        ExtractorCapabilities::new("plugin.streaming", "custom", ExtractorTier::PluginNative)
+    }
+
+    fn probe(&self, _info: &ProbeInfo<'_>) -> ProbeMatch {
+        ProbeMatch::Magic
+    }
+
+    fn extract(
+        &self,
+        _input: &mut ExtractInput<'_>,
+        _ctx: &ExtractContext<'_>,
+        emitter: &mut AttemptEmitter<'_>,
+    ) -> Result<ExtractOutcome, ExtractError> {
+        emitter.mark_committed()?;
+        emitter.emit(ExtractEvent::TextChunk {
+            text: Cow::Borrowed("streamed-chunk"),
+            locator_segments: vec![],
+            base_offset: Some(0),
+            encoding: None,
+        })?;
+        Ok(ExtractOutcome::Completed {
+            estimated: false,
+            encoding: None,
+        })
+    }
+}
+
+struct SinkErrorInjectingSink {
+    err: SinkError,
+}
+
+impl ExtractSink for SinkErrorInjectingSink {
+    fn on_event(&mut self, _event: ExtractEvent<'_>) -> Result<(), ExtractError> {
+        Err(self.err.clone().into())
+    }
+}
+
+#[test]
+fn streaming_post_commit_sink_errors_do_not_penalize_plugin_supervisor() {
+    let governor = test_governor();
+    let supervisor = Mutex::new(PluginSupervisor::new(
+        "plugin.streaming",
+        PluginKind::Extractor,
+        Arc::clone(&governor),
+        1,
+    ));
+
+    let mut registry = ExtractorRegistry::new();
+    registry.register(Arc::new(StreamingCommittedExtractor));
+
+    let probe = ProbeInfo::new(b"CUST");
+    let ctx = ExtractContext::new(governor);
+
+    let mut closed_sink = SinkErrorInjectingSink {
+        err: SinkError::Closed,
+    };
+    let closed_err = registry
+        .extract_with_supervisor(
+            &probe,
+            &mut ExtractInput::from_slice(b"CUST"),
+            &ctx,
+            &mut closed_sink,
+            Some(&supervisor),
+        )
+        .expect_err("closed sink error propagates");
+    assert_eq!(closed_err, ExtractError::Sink(SinkError::Closed));
+    assert_eq!(closed_err.to_error_kind(), None);
+    assert_eq!(supervisor.lock().expect("lock").consecutive_faults(), 0);
+    assert_eq!(supervisor.lock().expect("lock").state(), PluginState::Active);
+
+    let mut io_sink = SinkErrorInjectingSink {
+        err: SinkError::Io(String::from("disk full")),
+    };
+    let io_err = registry
+        .extract_with_supervisor(
+            &probe,
+            &mut ExtractInput::from_slice(b"CUST"),
+            &ctx,
+            &mut io_sink,
+            Some(&supervisor),
+        )
+        .expect_err("io sink error propagates");
+    assert_eq!(
+        io_err,
+        ExtractError::Sink(SinkError::Io(String::from("disk full")))
+    );
+    assert_eq!(io_err.to_error_kind(), Some(ErrorKind::Io));
+    assert_eq!(supervisor.lock().expect("lock").consecutive_faults(), 0);
+    assert_eq!(supervisor.lock().expect("lock").state(), PluginState::Active);
+
+    // Direct SupervisorAttemptObserver::on_error must also ignore ExtractError::Sink(_),
+    // and add_supervisor caches plugin_id so non-matching supervisors are never touched.
+    let unrelated_sup = Mutex::new(PluginSupervisor::new(
+        "plugin.unrelated",
+        PluginKind::Extractor,
+        Arc::clone(&ctx.governor),
+        1,
+    ));
+    let mut observer = SupervisorAttemptObserver::new();
+    observer.add_supervisor(&supervisor);
+    observer.add_supervisor(&unrelated_sup);
+    let caps = ExtractorCapabilities::new("plugin.streaming", "custom", ExtractorTier::PluginNative);
+    observer.on_error(&caps, &ExtractError::Sink(SinkError::Closed));
+    observer.on_error(&caps, &ExtractError::Sink(SinkError::Io(String::from("disk full"))));
+    assert_eq!(supervisor.lock().expect("lock").consecutive_faults(), 0);
+    assert_eq!(unrelated_sup.lock().expect("lock").consecutive_faults(), 0);
+}
+
+#[test]
+fn dispatch_committed_updates_progress_and_count_only_after_sink_accepts_event() {
+    let (_tracker, active_handle) = test_active_handle(10_000);
+    let mut failing_sink = FailingSink;
+    let mut emitter = AttemptEmitter::new(&mut failing_sink, Some(active_handle.clone()));
+
+    assert!(!emitter.had_sink_error());
+    emitter.mark_committed().expect("empty mark_committed");
+    let err = emitter
+        .emit(ExtractEvent::Progress {
+            scanned_bytes_delta: 500,
+            structural: Some((StructuralUnit::Pages, 3, Some(10))),
+        })
+        .expect_err("sink error must propagate");
+    assert_eq!(err, ExtractError::Io(String::from("sink closed")));
+    assert!(emitter.had_sink_error());
+    assert_eq!(active_handle.scanned_bytes(), 0);
+    assert_eq!(
+        active_handle.atomics().to_progress().structural_progress,
+        None
+    );
+    assert_eq!(emitter.committed_event_count(), 0);
+}
+
+struct OversizedReadSource;
+
+impl RandomAccessSource for OversizedReadSource {
+    fn len(&self) -> u64 {
+        4
+    }
+
+    fn read_at(&self, _offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        Ok(buf.len() + 1)
+    }
+}
+
+struct BoundaryReadSource;
+
+impl RandomAccessSource for BoundaryReadSource {
+    fn len(&self) -> u64 {
+        u64::MAX
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        assert_eq!(offset, u64::MAX - 3);
+        let bytes = b"abcd";
+        let count = buf.len().min(bytes.len());
+        buf[..count].copy_from_slice(&bytes[..count]);
+        Ok(count)
+    }
+}
+
+#[test]
+fn read_exact_at_rejects_oversized_read_and_handles_u64_max_boundary() {
+    let oversized: Arc<dyn RandomAccessSource> = Arc::new(OversizedReadSource);
+    let mut buf = [0u8; 4];
+    let err = oversized
+        .read_exact_at(0, &mut buf)
+        .expect_err("n > buf.len() must return InvalidData");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+    let boundary: Arc<dyn RandomAccessSource> = Arc::new(BoundaryReadSource);
+    let mut tail = [0u8; 4];
+    boundary
+        .read_exact_at(u64::MAX - 3, &mut tail)
+        .expect("final read ending at u64::MAX + 1 boundary must succeed");
+    assert_eq!(&tail, b"abcd");
+}

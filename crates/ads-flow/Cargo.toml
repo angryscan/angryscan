@@ -1,0 +1,34 @@
+[package]
+name = "ads-flow"
+description = "Streaming data source contracts, safe filesystem discovery, and stdin reader for Angry Data Scanner."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[dependencies]
+ads-detect = { version = "0.1.0", path = "../ads-detect" }
+ads-extract = { version = "0.1.0", path = "../ads-extract" }
+ads-mask = { version = "0.1.0", path = "../ads-mask" }
+ads-mem = { version = "0.1.0", path = "../ads-mem" }
+ads-sink = { version = "0.1.0", path = "../ads-sink" }
+ads-types = { version = "0.1.0", path = "../ads-types" }
+crossbeam-channel = "0.5"
+globset = "0.4"
+
+[dev-dependencies]
+ads-pack = { version = "0.1.0", path = "../ads-pack", default-features = false }
+ads-pattern = { version = "0.1.0", path = "../ads-pattern" }
+ads-store = { version = "0.1.0", path = "../ads-store" }
+ads-validate = { version = "0.1.0", path = "../ads-validate" }
+ciborium = "0.2"
+ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "std", "zeroize"] }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+ruzstd = "0.9"
+tempfile = "3"
+
+[lints]
+workspace = true

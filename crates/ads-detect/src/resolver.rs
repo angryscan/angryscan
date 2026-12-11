@@ -5,6 +5,8 @@ use std::cmp::Ordering;
 use ads_types::{DetectorId, FindingFlags, Severity};
 use ads_validate::ValidatorStrength;
 
+use crate::contracts::{FlushedStreamComponents, StreamFinding};
+
 /// Scored and validated candidate span awaiting conflict resolution.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Candidate {
@@ -36,71 +38,183 @@ impl Candidate {
     }
 }
 
+/// Scored and validated `u64`-offset candidate span awaiting incremental conflict resolution.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StreamCandidate {
+    /// Active detector identifier inside the compiled plan.
+    pub detector_id: DetectorId,
+    /// Finding severity.
+    pub severity: Severity,
+    /// Optional record field index.
+    pub field_index: Option<u32>,
+    /// Per-finding flags (e.g. `UNVERIFIED_PLUGIN_ERROR`).
+    pub flags: FindingFlags,
+    /// Maximum confirmed validator strength.
+    pub validator_strength: ValidatorStrength,
+    /// Inclusive UTF-8 start byte offset in the source stream.
+    pub start: u64,
+    /// Exclusive UTF-8 end byte offset in the source stream.
+    pub end: u64,
+    /// Calibrated confidence score in `0.0..=1.0`.
+    pub confidence: f64,
+    /// Confidence in basis points `0..=10_000`.
+    pub confidence_bp: u16,
+}
+
+impl StreamCandidate {
+    /// Returns the byte length `end - start` of this candidate span.
+    #[must_use]
+    pub const fn byte_len(&self) -> u64 {
+        self.end.saturating_sub(self.start)
+    }
+}
+
+trait ResolvableCandidate: Copy {
+    type Offset: Ord + Copy;
+
+    fn detector_id(&self) -> DetectorId;
+    fn field_index(&self) -> Option<u32>;
+    fn validator_strength(&self) -> ValidatorStrength;
+    fn start(&self) -> Self::Offset;
+    fn end(&self) -> Self::Offset;
+    fn confidence(&self) -> f64;
+    fn byte_len(&self) -> Self::Offset;
+}
+
+impl ResolvableCandidate for Candidate {
+    type Offset = usize;
+
+    fn detector_id(&self) -> DetectorId {
+        self.detector_id
+    }
+
+    fn field_index(&self) -> Option<u32> {
+        self.field_index
+    }
+
+    fn validator_strength(&self) -> ValidatorStrength {
+        self.strength
+    }
+
+    fn start(&self) -> usize {
+        self.start
+    }
+
+    fn end(&self) -> usize {
+        self.end
+    }
+
+    fn confidence(&self) -> f64 {
+        self.confidence
+    }
+
+    fn byte_len(&self) -> usize {
+        self.byte_len()
+    }
+}
+
+impl ResolvableCandidate for StreamCandidate {
+    type Offset = u64;
+
+    fn detector_id(&self) -> DetectorId {
+        self.detector_id
+    }
+
+    fn field_index(&self) -> Option<u32> {
+        self.field_index
+    }
+
+    fn validator_strength(&self) -> ValidatorStrength {
+        self.validator_strength
+    }
+
+    fn start(&self) -> u64 {
+        self.start
+    }
+
+    fn end(&self) -> u64 {
+        self.end
+    }
+
+    fn confidence(&self) -> f64 {
+        self.confidence
+    }
+
+    fn byte_len(&self) -> u64 {
+        self.byte_len()
+    }
+}
+
+#[inline]
+fn spans_overlap_ord<O: Ord + Copy>(a_start: O, a_end: O, b_start: O, b_end: O) -> bool {
+    a_start < a_end && b_start < b_end && a_start < b_end && b_start < a_end
+}
+
 /// Returns `true` if non-empty half-open byte ranges `[a_start, a_end)` and `[b_start, b_end)` overlap.
 #[must_use]
 pub const fn spans_overlap(a_start: usize, a_end: usize, b_start: usize, b_end: usize) -> bool {
     a_start < a_end && b_start < b_end && a_start < b_end && b_start < a_end
 }
 
-fn cmp_priority<'a>(
-    a: &Candidate,
-    b: &Candidate,
+fn cmp_priority<'a, C: ResolvableCandidate>(
+    a: &C,
+    b: &C,
     key_lookup: &impl Fn(DetectorId) -> &'a str,
 ) -> Ordering {
-    b.strength
-        .cmp(&a.strength)
-        .then_with(|| b.confidence.total_cmp(&a.confidence))
+    b.validator_strength()
+        .cmp(&a.validator_strength())
+        .then_with(|| b.confidence().total_cmp(&a.confidence()))
         .then_with(|| b.byte_len().cmp(&a.byte_len()))
-        .then_with(|| key_lookup(a.detector_id).cmp(key_lookup(b.detector_id)))
-        .then_with(|| a.start.cmp(&b.start))
-        .then_with(|| a.end.cmp(&b.end))
+        .then_with(|| key_lookup(a.detector_id()).cmp(key_lookup(b.detector_id())))
+        .then_with(|| a.start().cmp(&b.start()))
+        .then_with(|| a.end().cmp(&b.end()))
 }
 
-fn overlaps_accepted(accepted: &[(usize, usize)], start: usize, end: usize) -> Option<usize> {
+fn overlaps_accepted<O: Ord + Copy>(accepted: &[(O, O)], start: O, end: O) -> Option<usize> {
     if start >= end {
         return Some(accepted.partition_point(|&(s, _)| s <= start));
     }
     let idx = accepted.partition_point(|&(s, _)| s <= start);
     if idx > 0 {
         let (prev_start, prev_end) = accepted[idx - 1];
-        if spans_overlap(start, end, prev_start, prev_end) {
+        if spans_overlap_ord(start, end, prev_start, prev_end) {
             return None;
         }
     }
     if idx < accepted.len() {
         let (next_start, next_end) = accepted[idx];
-        if spans_overlap(start, end, next_start, next_end) {
+        if spans_overlap_ord(start, end, next_start, next_end) {
             return None;
         }
     }
     Some(idx)
 }
 
-fn cmp_output_order(a: &Candidate, b: &Candidate) -> Ordering {
-    a.field_index
-        .cmp(&b.field_index)
-        .then_with(|| a.start.cmp(&b.start))
-        .then_with(|| a.end.cmp(&b.end))
-        .then_with(|| a.detector_id.cmp(&b.detector_id))
+fn cmp_output_order<C: ResolvableCandidate>(a: &C, b: &C) -> Ordering {
+    a.field_index()
+        .cmp(&b.field_index())
+        .then_with(|| a.start().cmp(&b.start()))
+        .then_with(|| a.end().cmp(&b.end()))
+        .then_with(|| a.detector_id().cmp(&b.detector_id()))
 }
 
 /// Returns `(comp_end, comp_max_end)` for the maximal overlap-connected component starting at
 /// `start` within a single `field_index` on a slice sorted by `cmp_output_order`.
 ///
 /// Zero-length spans (`start == end`) never overlap anything and do not extend `comp_max_end`.
-fn next_component_range(candidates: &[Candidate], start: usize) -> (usize, usize) {
+fn next_component_range<C: ResolvableCandidate>(candidates: &[C], start: usize) -> (usize, C::Offset) {
     let first = &candidates[start];
-    let comp_field = first.field_index;
-    let mut comp_max_end = first.end;
+    let comp_field = first.field_index();
+    let mut comp_max_end = first.end();
     let mut comp_end = start + 1;
 
     while comp_end < candidates.len() {
         let cand = &candidates[comp_end];
-        if cand.field_index != comp_field || cand.start >= comp_max_end {
+        if cand.field_index() != comp_field || cand.start() >= comp_max_end {
             break;
         }
-        if cand.start < cand.end && cand.end > comp_max_end {
-            comp_max_end = cand.end;
+        if cand.start() < cand.end() && cand.end() > comp_max_end {
+            comp_max_end = cand.end();
         }
         comp_end += 1;
     }
@@ -108,11 +222,11 @@ fn next_component_range(candidates: &[Candidate], start: usize) -> (usize, usize
     (comp_end, comp_max_end)
 }
 
-fn resolve_component<'a>(
-    component: &mut [Candidate],
-    accepted_spans: &mut Vec<(usize, usize)>,
+fn resolve_component<'a, C: ResolvableCandidate>(
+    component: &mut [C],
+    accepted_spans: &mut Vec<(C::Offset, C::Offset)>,
     key_lookup: &impl Fn(DetectorId) -> &'a str,
-    winners: &mut Vec<Candidate>,
+    winners: &mut Vec<C>,
 ) -> usize {
     if component.len() == 1 {
         winners.push(component[0]);
@@ -124,9 +238,11 @@ fn resolve_component<'a>(
 
     let winners_start = winners.len();
     for &cand in component.iter() {
-        if let Some(insert_idx) = overlaps_accepted(accepted_spans, cand.start, cand.end) {
-            if cand.start < cand.end {
-                accepted_spans.insert(insert_idx, (cand.start, cand.end));
+        let start = cand.start();
+        let end = cand.end();
+        if let Some(insert_idx) = overlaps_accepted(accepted_spans, start, end) {
+            if start < end {
+                accepted_spans.insert(insert_idx, (start, end));
             }
             winners.push(cand);
         }
@@ -136,6 +252,12 @@ fn resolve_component<'a>(
 
     winners[winners_start..].sort_by(cmp_output_order);
     peak_accepted
+}
+
+struct FlushedGeneric<C> {
+    winners: Vec<C>,
+    drained_count: usize,
+    peak_accepted_spans: usize,
 }
 
 /// Output and simultaneous working-buffer accounting for a streaming component flush.
@@ -161,15 +283,15 @@ impl FlushedComponents {
     }
 }
 
-fn resolve_component_prefix<'a>(
-    candidates: &mut [Candidate],
-    accepted_spans: &mut Vec<(usize, usize)>,
-    flush_cutoff: Option<usize>,
+fn resolve_component_prefix<'a, C: ResolvableCandidate>(
+    candidates: &mut [C],
+    accepted_spans: &mut Vec<(C::Offset, C::Offset)>,
+    flush_cutoff: Option<C::Offset>,
     key_lookup: &impl Fn(DetectorId) -> &'a str,
-) -> FlushedComponents {
+) -> FlushedGeneric<C> {
     accepted_spans.clear();
     if candidates.is_empty() {
-        return FlushedComponents {
+        return FlushedGeneric {
             winners: Vec::new(),
             drained_count: 0,
             peak_accepted_spans: 0,
@@ -185,7 +307,7 @@ fn resolve_component_prefix<'a>(
     while pos < candidates.len() {
         let (comp_end, comp_max_end) = next_component_range(candidates, pos);
         if let Some(cutoff) = flush_cutoff
-            && comp_max_end > cutoff
+            && (comp_max_end > cutoff || candidates[pos].start() >= cutoff)
         {
             break;
         }
@@ -200,7 +322,7 @@ fn resolve_component_prefix<'a>(
         pos = comp_end;
     }
 
-    FlushedComponents {
+    FlushedGeneric {
         winners,
         drained_count: flush_end,
         peak_accepted_spans,
@@ -242,7 +364,62 @@ pub(crate) fn resolve_closed_components_before<'a>(
         candidates.drain(..flushed.drained_count);
     }
     accepted_spans.clear();
-    flushed
+    FlushedComponents {
+        winners: flushed.winners,
+        drained_count: flushed.drained_count,
+        peak_accepted_spans: flushed.peak_accepted_spans,
+    }
+}
+
+/// Resolves all closed overlap-connected components before `cutoff` (or all remaining components
+/// when `cutoff` is `None`), removes them from `candidates`, and returns their resolved
+/// [`StreamFinding`]s in deterministic `(field_index ASC, start ASC, end ASC, detector_id ASC)` order.
+///
+/// # Precondition
+///
+/// When `cutoff` is `Some(limit)`, callers must ensure that every candidate with `start < limit`
+/// across the stream has already been inserted into `candidates` (any candidates added in later
+/// batches must have `start >= limit`). Unlike [`resolve_closed_components_before`], `candidates`
+/// may already contain out-of-order candidates with `start >= limit`; components with
+/// `start >= limit` or `comp_max_end > limit` remain in `candidates`.
+///
+/// When using multiple `field_index` values, flushing stops at the first open component in
+/// `(field_index ASC, start ASC, end ASC, detector_id ASC)` order so findings emitted across
+/// monotonic `cutoff` calls preserve global output order; callers must not introduce an earlier
+/// `field_index` after a later `field_index` has already flushed.
+#[must_use]
+pub fn resolve_closed_stream_components_before<'a, F>(
+    candidates: &mut Vec<StreamCandidate>,
+    cutoff: Option<u64>,
+    key_lookup: F,
+) -> FlushedStreamComponents
+where
+    F: Fn(DetectorId) -> Option<&'a str>,
+{
+    let mut accepted_spans = Vec::new();
+    let lookup = |id: DetectorId| key_lookup(id).unwrap_or_default();
+    let flushed =
+        resolve_component_prefix(candidates, &mut accepted_spans, cutoff, &lookup);
+    if flushed.drained_count > 0 {
+        candidates.drain(..flushed.drained_count);
+    }
+    let findings = flushed
+        .winners
+        .into_iter()
+        .map(|cand| StreamFinding {
+            detector_id: cand.detector_id,
+            detector_key: lookup(cand.detector_id).to_owned(),
+            severity: cand.severity,
+            field_index: cand.field_index,
+            flags: cand.flags,
+            validator_strength: cand.validator_strength,
+            start: cand.start,
+            end: cand.end,
+            confidence: cand.confidence,
+            confidence_bp: cand.confidence_bp,
+        })
+        .collect();
+    FlushedStreamComponents { findings }
 }
 
 #[cfg(test)]
@@ -251,8 +428,9 @@ mod tests {
     use ads_validate::ValidatorStrength;
 
     use super::{
-        Candidate, cmp_output_order, cmp_priority, overlaps_accepted,
-        resolve_closed_components_before, resolve_conflicts,
+        Candidate, StreamCandidate, cmp_output_order, cmp_priority, overlaps_accepted,
+        resolve_closed_components_before, resolve_closed_stream_components_before,
+        resolve_conflicts,
     };
 
     fn cand(
@@ -475,6 +653,184 @@ mod tests {
                 (None, 0, 10, DetectorId(0)),
                 (Some(0), 5, 15, DetectorId(1)),
                 (Some(1), 2, 8, DetectorId(1)),
+            ]
+        );
+    }
+
+    fn sc(
+        det: u16,
+        field_index: Option<u32>,
+        strength: ValidatorStrength,
+        start: u64,
+        end: u64,
+        confidence: f64,
+    ) -> StreamCandidate {
+        StreamCandidate {
+            detector_id: DetectorId(det),
+            severity: Severity::High,
+            field_index,
+            flags: FindingFlags::EMPTY,
+            validator_strength: strength,
+            start,
+            end,
+            confidence,
+            confidence_bp: 5000,
+        }
+    }
+
+    #[test]
+    fn stream_open_component_crossing_cutoff_stays_and_resolves_with_next_batch_or_none() {
+        let keys = ["weak", "mid", "strong"];
+        let lookup = |id: DetectorId| keys.get(id.as_usize()).copied();
+
+        let base = u64::from(u32::MAX) + 10_000;
+        let cutoff1 = base + 10;
+        let cutoff2 = base + 20;
+
+        // Batch 0 (< cutoff1): [base+0, base+4) is closed; [base+5, base+12) crosses cutoff1.
+        let mut buf = vec![
+            sc(0, None, ValidatorStrength::None, base, base + 4, 0.6),
+            sc(0, None, ValidatorStrength::None, base + 5, base + 12, 0.7),
+        ];
+
+        let flushed1 = resolve_closed_stream_components_before(&mut buf, Some(cutoff1), lookup);
+        assert_eq!(flushed1.findings.len(), 1);
+        assert_eq!(flushed1.findings[0].start, base);
+        assert_eq!(flushed1.findings[0].end, base + 4);
+        assert_eq!(flushed1.findings[0].detector_key, "weak");
+        // [base+5, base+12) remains in buf because comp_max_end > cutoff1.
+        assert_eq!(buf.len(), 1);
+        assert_eq!(buf[0].start, base + 5);
+
+        // Batch 1 (< cutoff2): [base+11, base+22) bridges across cutoff2 and overlaps [base+5, base+12).
+        buf.push(sc(
+            1,
+            None,
+            ValidatorStrength::StructuralOrDictionary,
+            base + 11,
+            base + 22,
+            0.8,
+        ));
+        let flushed2 = resolve_closed_stream_components_before(&mut buf, Some(cutoff2), lookup);
+        assert_eq!(flushed2.findings.len(), 0);
+        assert_eq!(buf.len(), 2);
+
+        // Batch 2: strong [base+21, base+25) suppresses [base+11, base+22), allowing [base+5, base+12) to win.
+        buf.push(sc(
+            2,
+            None,
+            ValidatorStrength::ChecksumOrCrypto,
+            base + 21,
+            base + 25,
+            0.95,
+        ));
+        // Still crossing cutoff = base + 24 -> stays open.
+        let flushed3 = resolve_closed_stream_components_before(&mut buf, Some(base + 24), lookup);
+        assert_eq!(flushed3.findings.len(), 0);
+        assert_eq!(buf.len(), 3);
+
+        // Final flush (cutoff = None): drains all remaining components.
+        let flushed_final = resolve_closed_stream_components_before(&mut buf, None, lookup);
+        assert_eq!(buf.len(), 0);
+        assert_eq!(flushed_final.findings.len(), 2);
+        assert_eq!(
+            (
+                flushed_final.findings[0].detector_key.as_str(),
+                flushed_final.findings[0].start,
+                flushed_final.findings[0].end,
+            ),
+            ("weak", base + 5, base + 12)
+        );
+        assert_eq!(
+            (
+                flushed_final.findings[1].detector_key.as_str(),
+                flushed_final.findings[1].start,
+                flushed_final.findings[1].end,
+            ),
+            ("strong", base + 21, base + 25)
+        );
+    }
+
+    #[test]
+    fn stream_resolver_matches_usize_resolver_tie_breaks_and_out_of_order_buffer() {
+        let keys = ["alpha", "beta"];
+        let lookup_str = |id: DetectorId| keys[id.as_usize()];
+        let lookup_opt = |id: DetectorId| keys.get(id.as_usize()).copied();
+
+        let base = u64::from(u32::MAX) + 50_000;
+        // Equal strength & confidence & length -> tie-break by detector_key ASC ("alpha" beats "beta"),
+        // plus out-of-order candidate beyond cutoff that stays open until None.
+        let mut usize_cands = vec![
+            cand(1, Some(0), ValidatorStrength::None, 2, 8, 0.8),
+            cand(0, Some(0), ValidatorStrength::None, 2, 8, 0.8),
+            cand(1, Some(1), ValidatorStrength::None, 15, 20, 0.7),
+        ];
+        let mut accepted = Vec::new();
+        let expected = resolve_conflicts(&mut usize_cands, &mut accepted, lookup_str);
+
+        let mut stream_cands = vec![
+            sc(1, Some(1), ValidatorStrength::None, base + 15, base + 20, 0.7),
+            sc(1, Some(0), ValidatorStrength::None, base + 2, base + 8, 0.8),
+            sc(0, Some(0), ValidatorStrength::None, base + 2, base + 8, 0.8),
+        ];
+        let flushed1 =
+            resolve_closed_stream_components_before(&mut stream_cands, Some(base + 10), lookup_opt);
+        assert_eq!(flushed1.findings.len(), 1);
+        assert_eq!(stream_cands.len(), 1);
+
+        let flushed2 = resolve_closed_stream_components_before(&mut stream_cands, None, lookup_opt);
+        assert_eq!(stream_cands.len(), 0);
+
+        let mut combined = flushed1.findings;
+        combined.extend(flushed2.findings);
+        assert_eq!(combined.len(), expected.len());
+        for (sf, c) in combined.iter().zip(expected.iter()) {
+            assert_eq!(sf.detector_id, c.detector_id);
+            assert_eq!(sf.detector_key, lookup_str(c.detector_id));
+            assert_eq!(sf.field_index, c.field_index);
+            assert_eq!(sf.start - base, c.start as u64);
+            assert_eq!(sf.end - base, c.end as u64);
+        }
+    }
+
+    #[test]
+    fn stream_zero_length_at_cutoff_waits_for_watermark_past_cutoff() {
+        let keys = ["det_zero", "det_one"];
+        let lookup = |id: DetectorId| keys.get(id.as_usize()).copied();
+
+        let base = u64::from(u32::MAX) + 10_000;
+        let cutoff = base + 10;
+
+        // Out-of-order later stripe pushed (det=1, cutoff, cutoff) while earlier stripe < cutoff finished,
+        // and another batch with start >= cutoff has not yet arrived to push (det=0, cutoff, cutoff).
+        let mut buf = vec![
+            sc(0, None, ValidatorStrength::None, base + 2, base + 6, 0.7),
+            sc(1, None, ValidatorStrength::None, cutoff, cutoff, 0.5),
+        ];
+
+        let flushed1 = resolve_closed_stream_components_before(&mut buf, Some(cutoff), lookup);
+        assert_eq!(flushed1.findings.len(), 1);
+        assert_eq!(flushed1.findings[0].start, base + 2);
+        assert_eq!(flushed1.findings[0].end, base + 6);
+        // (det=1, cutoff, cutoff) must remain in buf because start >= cutoff.
+        assert_eq!(buf.len(), 1);
+        assert_eq!(buf[0].detector_id, DetectorId(1));
+
+        // Later batch adds (det=0, cutoff, cutoff).
+        buf.push(sc(0, None, ValidatorStrength::None, cutoff, cutoff, 0.5));
+        let flushed2 =
+            resolve_closed_stream_components_before(&mut buf, Some(cutoff + 1), lookup);
+        assert_eq!(buf.len(), 0);
+        assert_eq!(flushed2.findings.len(), 2);
+        assert_eq!(
+            flushed2
+                .findings
+                .iter()
+                .map(|f| (f.detector_id, f.start, f.end))
+                .collect::<Vec<_>>(),
+            vec![
+                (DetectorId(0), cutoff, cutoff),
+                (DetectorId(1), cutoff, cutoff),
             ]
         );
     }
