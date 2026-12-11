@@ -83,12 +83,18 @@ pub(crate) enum CpuTask {
     Stripe(Arc<StripedObjectState>),
 }
 
+pub(crate) struct PendingStripedObject {
+    object_id: u64,
+    object: DiscoveredObject,
+    source: Arc<dyn RandomAccessSource>,
+    total_len: u64,
+    bom_len: u64,
+    tokens: usize,
+}
+
 pub(crate) enum PreparedTaskBatch {
     Single(Box<CpuTask>),
-    Striped {
-        state: Arc<StripedObjectState>,
-        tokens: usize,
-    },
+    Striped(Box<PendingStripedObject>),
 }
 
 pub(crate) fn send_with_stop<T>(
@@ -221,9 +227,24 @@ fn io_worker_inner(
                     break;
                 }
             }
-            PreparedTaskBatch::Striped { state, tokens } => {
+            PreparedTaskBatch::Striped(pending) => {
+                // Acquire the active-giant slot strictly BEFORE creating StripedObjectState or
+                // registering it, and strictly BEFORE holding any Pool B or Pool D resources.
+                let Some(slot_guard) = shared.active_stripes.acquire_slot(shared) else {
+                    break;
+                };
+                let state = StripedObjectState::new(
+                    pending.object_id,
+                    pending.object,
+                    pending.source,
+                    pending.total_len,
+                    pending.bom_len,
+                    shared.config.stripe_size_bytes,
+                    Arc::clone(&shared.telemetry),
+                    slot_guard,
+                );
                 shared.active_stripes.register(Arc::clone(&state));
-                for _ in 0..tokens {
+                for _ in 0..pending.tokens {
                     if !send_with_stop(tx, CpuTask::Stripe(Arc::clone(&state)), shared) {
                         return Ok(());
                     }
@@ -610,22 +631,23 @@ fn prepare_random_access(
     if let Some(bom_len) =
         should_stripe_random_access(total_len, &head, &probe, shared, allow_striping)
     {
-        let state = StripedObjectState::new(
-            object_id,
-            object,
-            ra,
-            total_len,
-            bom_len,
-            shared.config.stripe_size_bytes,
-            &shared.telemetry,
-        );
+        let content_len = total_len.saturating_sub(bom_len);
+        let stripe_step = shared.config.stripe_size_bytes.max(1);
+        let total_stripes = content_len.div_ceil(stripe_step).max(1);
         let tokens = usize::try_from(
-            state
-                .total_stripes
-                .min(u64::try_from(cpu_threads.max(1)).unwrap_or(u64::MAX)),
+            total_stripes.min(u64::try_from(cpu_threads.max(1)).unwrap_or(u64::MAX)),
         )
         .unwrap_or(cpu_threads.max(1));
-        return Ok(Some(PreparedTaskBatch::Striped { state, tokens }));
+        return Ok(Some(PreparedTaskBatch::Striped(Box::new(
+            PendingStripedObject {
+                object_id,
+                object,
+                source: ra,
+                total_len,
+                bom_len,
+                tokens,
+            },
+        ))));
     }
 
     let is_container = shared

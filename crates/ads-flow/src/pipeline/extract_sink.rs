@@ -325,7 +325,7 @@ pub(crate) fn build_errored_summary(
     summary.total_bytes = object.total_bytes;
     summary.scanned_bytes = accum.scanned_bytes;
     summary.detector_ids = accum.detector_ids.iter().copied().collect();
-    summary.distinct_value_count = accum.distinct_hmacs.count();
+    summary.distinct_value_count = accum.distinct_hmacs.count().min(accum.occurrence_count);
     summary.occurrence_count = accum.occurrence_count;
     summary.source_id = Some(object.source_id);
     summary.max_severity = accum.max_severity;
@@ -352,7 +352,7 @@ pub(crate) fn build_completed_summary(
     summary.total_bytes = object.total_bytes;
     summary.scanned_bytes = accum.scanned_bytes;
     summary.detector_ids = accum.detector_ids.iter().copied().collect();
-    summary.distinct_value_count = accum.distinct_hmacs.count();
+    summary.distinct_value_count = accum.distinct_hmacs.count().min(accum.occurrence_count);
     summary.occurrence_count = accum.occurrence_count;
     summary.format = Some(format);
     summary.source_id = Some(object.source_id);
@@ -941,5 +941,64 @@ pub(crate) fn build_finding_record(
         normalizer_version,
         raw_value,
         sanitized_context: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ads_types::Hmac256;
+
+    use super::*;
+
+    fn synth_hmac(i: u64) -> Hmac256 {
+        let mut out = [0u8; 32];
+        let mut x = i.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        for chunk in out.chunks_exact_mut(8) {
+            x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            x ^= x >> 31;
+            chunk.copy_from_slice(&x.to_le_bytes());
+            x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        }
+        Hmac256(out)
+    }
+
+    #[test]
+    fn summaries_clamp_distinct_value_count_to_occurrence_count() {
+        let mut accum = ObjectScanAccum {
+            occurrence_count: 9_000,
+            ..Default::default()
+        };
+        for i in 0..12_000u64 {
+            accum.distinct_hmacs.insert(synth_hmac(i));
+        }
+        assert!(accum.distinct_hmacs.count() > accum.occurrence_count);
+
+        let obj1 = DiscoveredObject {
+            uri: String::from("mem://test.txt"),
+            source_id: String::from("mem"),
+            file_name: Some(String::from("test.txt")),
+            extension: Some(String::from("txt")),
+            mime_hint: None,
+            total_bytes: 1024,
+            source_fingerprint: None,
+            opaque_key: String::from("k1"),
+        };
+        let obj2 = obj1.clone();
+
+        let err_sum = build_errored_summary(
+            1,
+            obj1,
+            &accum,
+            ErrorKind::Io,
+            String::from("simulated"),
+        );
+        assert_eq!(err_sum.distinct_value_count, 9_000);
+        assert!(err_sum.distinct_value_count <= err_sum.occurrence_count);
+
+        let (_, ok_sum) =
+            build_completed_summary(2, obj2, &accum, String::from("text"), false, None);
+        assert_eq!(ok_sum.distinct_value_count, 9_000);
+        assert!(ok_sum.distinct_value_count <= ok_sum.occurrence_count);
     }
 }

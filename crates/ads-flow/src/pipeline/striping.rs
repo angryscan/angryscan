@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use ads_detect::{
     DetectError, DetectionScratch, StreamCandidate, StreamFinding, WindowSlice,
@@ -12,7 +12,7 @@ use ads_extract::{
     DetectedSample, ProbeInfo, RandomAccessSource, TextEncoding, detect_text_encoding,
     sanitize_utf8_with_sub,
 };
-use ads_mem::{MemoryProfile, PoolError, SlabBuffer};
+use ads_mem::{MemoryProfile, PoolError, PoolKind, SlabBuffer};
 use ads_sink::{
     ActiveObjectHandle, ErrorKind, FindingRecord, ObjectStatus, TelemetryTracker,
     WorkerResultWriter,
@@ -23,7 +23,7 @@ use ads_types::{
 
 use crate::source::{DiscoveredObject, classify_io_error_kind};
 
-use super::config::{POLL_INTERVAL, PipelineError, PipelineShared};
+use super::config::{POLL_INTERVAL, PipelineConfig, PipelineError, PipelineShared};
 use super::emitter::{BatchEmitter, max_batch_target};
 use super::extract_sink::{
     ObjectScanAccum, build_completed_summary, build_errored_summary, build_finding_record,
@@ -63,16 +63,78 @@ pub(crate) fn stripe_slab_size_for(stripe_size_bytes: u64, plan: &ads_detect::De
     raw.checked_next_multiple_of(align).unwrap_or(raw)
 }
 
+struct ActiveStripeSlots {
+    max_active: usize,
+    active: Mutex<usize>,
+    cvar: Condvar,
+}
+
+impl ActiveStripeSlots {
+    fn new(max_active: usize) -> Self {
+        Self {
+            max_active: max_active.max(2),
+            active: Mutex::new(0),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn release(&self) {
+        let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        *active = active.saturating_sub(1);
+        self.cvar.notify_one();
+    }
+}
+
+/// RAII slot permit bounding simultaneously active giant files in [`ActiveStripeRegistry`].
+pub(crate) struct ActiveStripeSlotGuard {
+    slots: Arc<ActiveStripeSlots>,
+}
+
+impl Drop for ActiveStripeSlotGuard {
+    fn drop(&mut self) {
+        self.slots.release();
+    }
+}
+
 /// Shared fair round-robin registry of active [`StripedObjectState`] giant files.
-#[derive(Default)]
 pub(crate) struct ActiveStripeRegistry {
     count: AtomicUsize,
     queue: Mutex<VecDeque<Arc<StripedObjectState>>>,
+    slots: Arc<ActiveStripeSlots>,
 }
 
 impl ActiveStripeRegistry {
-    pub(crate) fn new() -> Self {
-        Self::default()
+    pub(crate) fn new(cpu_threads: usize) -> Self {
+        Self {
+            count: AtomicUsize::new(0),
+            queue: Mutex::new(VecDeque::new()),
+            slots: Arc::new(ActiveStripeSlots::new(cpu_threads.max(2))),
+        }
+    }
+
+    pub(crate) fn acquire_slot(&self, shared: &PipelineShared<'_>) -> Option<ActiveStripeSlotGuard> {
+        let mut active = self
+            .slots
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if shared.is_stopping() {
+                return None;
+            }
+            if *active < self.slots.max_active {
+                *active += 1;
+                return Some(ActiveStripeSlotGuard {
+                    slots: Arc::clone(&self.slots),
+                });
+            }
+            let (next_guard, _) = self
+                .slots
+                .cvar
+                .wait_timeout(active, POLL_INTERVAL)
+                .unwrap_or_else(PoisonError::into_inner);
+            active = next_guard;
+        }
     }
 
     pub(crate) fn register(&self, state: Arc<StripedObjectState>) {
@@ -100,6 +162,23 @@ impl ActiveStripeRegistry {
     }
 }
 
+/// Returns `Some(slab_size)` when adaptive parallel striping is enabled by config and a single
+/// stripe slab fits within Pool B's `arena_cap`.
+pub(crate) fn striping_slab_size_if_available(
+    config: &PipelineConfig,
+    plan: &ads_detect::DetectionPlan,
+    arena_cap: u64,
+) -> Option<u64> {
+    if config.cpu_threads <= 1
+        || matches!(config.memory_profile, MemoryProfile::EmbeddedUdf { .. })
+        || !matches!(config.read_plan, ReadPlan::Full)
+    {
+        return None;
+    }
+    let slab_size = stripe_slab_size_for(config.stripe_size_bytes, plan);
+    (slab_size <= arena_cap).then_some(slab_size)
+}
+
 /// Checks whether a `RandomAccess` object qualifies for adaptive parallel striping and returns
 /// `Some(bom_len)` if activated.
 pub(crate) fn should_stripe_random_access(
@@ -109,16 +188,16 @@ pub(crate) fn should_stripe_random_access(
     shared: &PipelineShared<'_>,
     allow_striping: bool,
 ) -> Option<u64> {
-    if !allow_striping
-        || shared.config.cpu_threads <= 1
-        || matches!(
-            shared.config.memory_profile,
-            MemoryProfile::EmbeddedUdf { .. }
-        )
-        || !matches!(shared.config.read_plan, ReadPlan::Full)
-    {
+    if !allow_striping {
         return None;
     }
+
+    let arena_cap = shared
+        .slab_pool
+        .governor()
+        .pool_stats(PoolKind::ChunkSlabArena)
+        .capacity_bytes;
+    striping_slab_size_if_available(shared.config, &shared.plan, arena_cap)?;
 
     if ra_len == 0 || ra_len < shared.config.stripe_split_threshold_bytes {
         return None;
@@ -227,11 +306,21 @@ pub(crate) struct StripedObjectState {
     abort_state: AtomicU8,
     watermark_byte: AtomicU64,
     finished_telemetry: AtomicBool,
+    telemetry: Arc<TelemetryTracker>,
     pub(crate) active_handle: ActiveObjectHandle,
     boundary_merge: Mutex<BoundaryMergeState>,
+    // Declared after `source` so the underlying file handle closes before releasing the slot.
+    _slot_guard: ActiveStripeSlotGuard,
+}
+
+impl Drop for StripedObjectState {
+    fn drop(&mut self) {
+        self.finish_telemetry_once(&self.telemetry, ObjectStatus::Errored);
+    }
 }
 
 impl StripedObjectState {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         object_id: u64,
         object: DiscoveredObject,
@@ -239,7 +328,8 @@ impl StripedObjectState {
         total_len: u64,
         bom_len: u64,
         stripe_size: u64,
-        telemetry: &TelemetryTracker,
+        telemetry: Arc<TelemetryTracker>,
+        slot_guard: ActiveStripeSlotGuard,
     ) -> Arc<Self> {
         let content_len = total_len.saturating_sub(bom_len);
         let stripe_step = stripe_size.max(1);
@@ -263,8 +353,10 @@ impl StripedObjectState {
             abort_state: AtomicU8::new(ABORT_NONE),
             watermark_byte: AtomicU64::new(bom_len),
             finished_telemetry: AtomicBool::new(false),
+            telemetry,
             active_handle,
             boundary_merge: Mutex::new(BoundaryMergeState::new(bom_len)),
+            _slot_guard: slot_guard,
         })
     }
 
@@ -313,38 +405,11 @@ impl StripedObjectState {
     }
 }
 
-enum StripeBuffer {
-    Slab(SlabBuffer),
-    Vec(Vec<u8>),
-}
-
-impl StripeBuffer {
-    fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Slab(buf) => buf.as_slice(),
-            Self::Vec(buf) => buf.as_slice(),
-        }
-    }
-
-    fn as_mut_slice(&mut self) -> &mut [u8] {
-        match self {
-            Self::Slab(buf) => buf.as_mut_slice(),
-            Self::Vec(buf) => buf.as_mut_slice(),
-        }
-    }
-
-    fn mark_written(&mut self, len: usize) {
-        if let Self::Slab(buf) = self {
-            buf.mark_written(len);
-        }
-    }
-}
-
 fn acquire_stripe_buffer(
     read_len: usize,
     state: &StripedObjectState,
     shared: &PipelineShared<'_>,
-) -> Result<Option<StripeBuffer>, PipelineError> {
+) -> Result<Option<SlabBuffer>, PipelineError> {
     let slab_size = read_len
         .max(1)
         .checked_next_multiple_of(STRIPE_SLAB_ALIGN_BYTES)
@@ -354,11 +419,8 @@ fn acquire_stripe_buffer(
             return Ok(None);
         }
         match shared.slab_pool.acquire_timeout(slab_size, 8, POLL_INTERVAL) {
-            Ok(buf) => return Ok(Some(StripeBuffer::Slab(buf))),
+            Ok(buf) => return Ok(Some(buf)),
             Err(PoolError::TimedOut { .. }) => {}
-            Err(PoolError::ExceedsPoolCapacity { .. }) => {
-                return Ok(Some(StripeBuffer::Vec(vec![0u8; read_len])));
-            }
             Err(PoolError::Closed) => return Err(PipelineError::Pool(PoolError::Closed)),
             Err(err) => return Err(PipelineError::Pool(err)),
         }
@@ -501,7 +563,7 @@ enum StripeScanStep {
 
 enum BufferLoad {
     Loaded {
-        buffer: StripeBuffer,
+        buffer: SlabBuffer,
         read_len: usize,
         read_start_rel: u64,
         raw_core_start_rel: u64,
@@ -915,4 +977,69 @@ fn finalize_striped_object(
 
     state.finish_telemetry_once(&shared.telemetry, final_status);
     Ok((1, total_emitted))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::*;
+
+    struct DummyRaSource(u64);
+
+    impl RandomAccessSource for DummyRaSource {
+        fn len(&self) -> u64 {
+            self.0
+        }
+
+        fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn striped_object_state_drop_finishes_active_telemetry_and_releases_slot() {
+        let telemetry = Arc::new(TelemetryTracker::new());
+        telemetry.record_discovered(2 * 1024 * 1024);
+        telemetry.record_selected(2 * 1024 * 1024);
+
+        let slots = Arc::new(ActiveStripeSlots::new(2));
+        {
+            let mut active = slots.active.lock().unwrap_or_else(PoisonError::into_inner);
+            *active += 1;
+        }
+        let guard = ActiveStripeSlotGuard {
+            slots: Arc::clone(&slots),
+        };
+
+        let obj = DiscoveredObject {
+            uri: String::from("mem://giant.txt"),
+            source_id: String::from("mem"),
+            file_name: Some(String::from("giant.txt")),
+            extension: Some(String::from("txt")),
+            mime_hint: None,
+            total_bytes: 2 * 1024 * 1024,
+            source_fingerprint: None,
+            opaque_key: String::from("k1"),
+        };
+
+        let state = StripedObjectState::new(
+            1,
+            obj,
+            Arc::new(DummyRaSource(2 * 1024 * 1024)),
+            2 * 1024 * 1024,
+            0,
+            512 * 1024,
+            Arc::clone(&telemetry),
+            guard,
+        );
+        assert_eq!(telemetry.snapshot().active_objects.len(), 1);
+        assert_eq!(*slots.active.lock().unwrap_or_else(PoisonError::into_inner), 1);
+
+        drop(state);
+        let snap = telemetry.snapshot();
+        assert_eq!(snap.active_objects, Vec::new());
+        assert_eq!(snap.stats.errored_during_scan.count, 1);
+        assert_eq!(*slots.active.lock().unwrap_or_else(PoisonError::into_inner), 0);
+    }
 }

@@ -47,11 +47,11 @@ impl BoundedDistinctCounter {
     pub fn insert(&mut self, hmac: Hmac256) {
         match &mut self.state {
             DistinctState::Exact(set) => {
-                if set.contains(&hmac) {
-                    return;
-                }
                 if set.len() < EXACT_THRESHOLD {
                     set.insert(hmac);
+                    return;
+                }
+                if set.contains(&hmac) {
                     return;
                 }
                 let mut regs = Box::new([0u8; HLL_REGISTERS]);

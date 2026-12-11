@@ -11,7 +11,7 @@ use ads_mem::{AntiBombLimits, ChunkSlabPool, MemoryGovernor, MemoryProfile, Pool
 use ads_sink::{ResultSink, SinkError, TelemetryTracker};
 use ads_types::{IncludeRawValues, ReadPlan, compute_key_id};
 
-use super::striping::{ActiveStripeRegistry, stripe_slab_size_for};
+use super::striping::{ActiveStripeRegistry, striping_slab_size_if_available};
 
 /// Default number of I/O threads for multi-threaded pipeline runs.
 pub const DEFAULT_IO_THREADS: usize = 2;
@@ -240,7 +240,7 @@ impl<'a> PipelineShared<'a> {
             sink,
             telemetry,
             cancel,
-            active_stripes: ActiveStripeRegistry::new(),
+            active_stripes: ActiveStripeRegistry::new(config.cpu_threads.max(2)),
             io_slab_inflight_bytes: Arc::new(AtomicU64::new(0)),
             next_object_id: AtomicU64::new(1),
             fatal_abort: AtomicBool::new(false),
@@ -249,14 +249,8 @@ impl<'a> PipelineShared<'a> {
     }
 
     pub(crate) fn try_reserve_io_slab(&self, slab_bytes: u64, arena_cap: u64) -> Option<IoSlabLease> {
-        let stripe_reserve = if self.config.cpu_threads > 1
-            && !matches!(self.config.memory_profile, MemoryProfile::EmbeddedUdf { .. })
-            && matches!(self.config.read_plan, ReadPlan::Full)
-        {
-            stripe_slab_size_for(self.config.stripe_size_bytes, &self.plan).min(arena_cap)
-        } else {
-            0
-        };
+        let stripe_reserve =
+            striping_slab_size_if_available(self.config, &self.plan, arena_cap).unwrap_or(0);
         let budget = arena_cap.saturating_sub(stripe_reserve);
 
         let mut cur = self.io_slab_inflight_bytes.load(Ordering::Acquire);

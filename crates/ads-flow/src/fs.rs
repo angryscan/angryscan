@@ -608,6 +608,7 @@ fn encode_opaque_key(open_path: &Path) -> String {
     }
 }
 
+#[cfg_attr(not(unix), allow(clippy::unnecessary_wraps))]
 fn decode_opaque_key(opaque_key: &str) -> Result<PathBuf, DataSourceError> {
     #[cfg(unix)]
     if let Some(hex) = opaque_key.strip_prefix(UNIX_HEX_OPAQUE_PREFIX) {

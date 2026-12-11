@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::Duration;
@@ -21,7 +21,7 @@ use ads_flow::{
     PipelineConfig, PipelineError, RandomAccessSource, ScanPipeline,
 };
 use ads_mask::{MaskConfig, MaskStrategy};
-use ads_mem::{MemoryGovernor, MemoryPlan, MemoryProfile, PoolCapacities};
+use ads_mem::{MemoryGovernor, MemoryPlan, MemoryProfile, PoolCapacities, PoolKind};
 use ads_pack::{
     ADSPACK_MAGIC, Pack, PackLoadLimits, RecognizerSpec, ScoringConfig, TrustStore,
     compute_pack_key_id,
@@ -1115,6 +1115,7 @@ fn striped_giant_file_midstream_io_error_emits_single_errored_summary() {
         data: Vec<u8>,
         fail_start: u64,
         fail_end: u64,
+        stripe0_read: AtomicBool,
     }
 
     impl RandomAccessSource for FailingMiddleSource {
@@ -1124,8 +1125,15 @@ fn striped_giant_file_midstream_io_error_emits_single_errored_summary() {
 
         fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
             let end = offset.saturating_add(buf.len() as u64);
-            // Fail only in the middle range so 8 KiB head and tail probes succeed and striping activates.
+            // Fail only in the middle range so 8 KiB head and tail probes succeed and striping activates,
+            // and wait for stripe 0's full read so `scanned_bytes > 0` is 100% deterministic.
             if offset < self.fail_end && end > self.fail_start {
+                for _ in 0..5000 {
+                    if self.stripe0_read.load(Ordering::Acquire) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     "simulated mid-file permission denied",
@@ -1135,6 +1143,9 @@ fn striped_giant_file_midstream_io_error_emits_single_errored_summary() {
             let avail = &self.data[start..];
             let n = avail.len().min(buf.len());
             buf[..n].copy_from_slice(&avail[..n]);
+            if offset == 0 && buf.len() > 8192 {
+                self.stripe0_read.store(true, Ordering::Release);
+            }
             Ok(n)
         }
     }
@@ -1183,6 +1194,7 @@ fn striped_giant_file_midstream_io_error_emits_single_errored_summary() {
             data,
             fail_start: (2 * STRIPE_SIZE) as u64,
             fail_end: (4 * STRIPE_SIZE) as u64,
+            stripe0_read: AtomicBool::new(false),
         }),
     };
 
@@ -1576,5 +1588,350 @@ fn zero_total_bytes_random_access_preserves_monotonic_progress() {
     }
     let sum = inst_sink.finalize().unwrap();
     assert_eq!(sum.byte_progress_ratio, 1.0);
+}
+
+#[test]
+fn active_stripe_registry_bounds_simultaneously_open_giant_files() {
+    struct TrackedRaSource {
+        data: Arc<Vec<u8>>,
+        open_count: Arc<AtomicUsize>,
+    }
+
+    impl TrackedRaSource {
+        fn new(
+            data: Arc<Vec<u8>>,
+            open_count: Arc<AtomicUsize>,
+            peak_open: &AtomicUsize,
+        ) -> Self {
+            let cur = open_count.fetch_add(1, Ordering::AcqRel) + 1;
+            peak_open.fetch_max(cur, Ordering::AcqRel);
+            Self { data, open_count }
+        }
+    }
+
+    impl Drop for TrackedRaSource {
+        fn drop(&mut self) {
+            self.open_count.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    impl RandomAccessSource for TrackedRaSource {
+        fn len(&self) -> u64 {
+            Vec::len(&self.data) as u64
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            // Delay full stripe reads slightly so I/O workers race ahead and hit the active-file cap.
+            if buf.len() > 8192 {
+                thread::sleep(Duration::from_millis(3));
+            }
+            let start = usize::try_from(offset).unwrap_or(Vec::len(&self.data));
+            let avail = &self.data[start..];
+            let n = avail.len().min(buf.len());
+            buf[..n].copy_from_slice(&avail[..n]);
+            Ok(n)
+        }
+    }
+
+    struct ManyGiantDataSource {
+        files: Vec<Arc<Vec<u8>>>,
+        open_count: Arc<AtomicUsize>,
+        peak_open: Arc<AtomicUsize>,
+    }
+
+    impl DataSource for ManyGiantDataSource {
+        fn source_id(&self) -> &'static str {
+            "many_giant"
+        }
+
+        fn discover(
+            &self,
+            cancel: &dyn Fn() -> bool,
+            emit: &mut dyn FnMut(DiscoveryEvent) -> bool,
+        ) -> Result<(), DataSourceError> {
+            for (idx, file) in self.files.iter().enumerate() {
+                if cancel() {
+                    break;
+                }
+                if !emit(DiscoveryEvent::Object(DiscoveredObject {
+                    uri: format!("many://giant_{idx:02}.txt"),
+                    source_id: String::from("many_giant"),
+                    file_name: Some(format!("giant_{idx:02}.txt")),
+                    extension: Some(String::from("txt")),
+                    mime_hint: Some(String::from("text/plain")),
+                    total_bytes: Vec::len(file) as u64,
+                    source_fingerprint: None,
+                    opaque_key: idx.to_string(),
+                })) {
+                    break;
+                }
+            }
+            Ok(())
+        }
+
+        fn open(&self, object: &DiscoveredObject) -> Result<OpenedObject, DataSourceError> {
+            let idx: usize = object.opaque_key.parse().unwrap();
+            let ra = TrackedRaSource::new(
+                Arc::clone(&self.files[idx]),
+                Arc::clone(&self.open_count),
+                &self.peak_open,
+            );
+            Ok(OpenedObject::RandomAccess(Arc::new(ra)))
+        }
+    }
+
+    let file_count = 16usize;
+    let stripes_per_file = 4usize; // 2 MiB >= DEFAULT_STRIPE_SPLIT_THRESHOLD_BYTES
+    let mut files = Vec::with_capacity(file_count);
+    for idx in 0..file_count {
+        let mut raw = Vec::with_capacity(stripes_per_file * STRIPE_SIZE);
+        for s in 0..stripes_per_file {
+            let entry = format!(" g{idx:02}_s{s}@example.com ");
+            raw.extend_from_slice(entry.as_bytes());
+            pad_to_exact_bytes(&mut raw, (s + 1) * STRIPE_SIZE);
+        }
+        files.push(Arc::new(raw));
+    }
+
+    let open_count = Arc::new(AtomicUsize::new(0));
+    let peak_open = Arc::new(AtomicUsize::new(0));
+    let src = ManyGiantDataSource {
+        files,
+        open_count: Arc::clone(&open_count),
+        peak_open: Arc::clone(&peak_open),
+    };
+
+    let cpu_threads = 2usize;
+    let io_threads = 2usize;
+    let max_active_striped = cpu_threads.max(2);
+
+    let gov = Arc::new(MemoryGovernor::new(
+        MemoryProfile::Quiet,
+        128 * 1024 * 1024,
+        None,
+        cpu_threads,
+    ));
+    let tel = Arc::new(TelemetryTracker::new());
+    let mem_sink = Arc::new(MemoryBackedResultSink::with_telemetry(
+        Arc::clone(&gov),
+        Arc::clone(&tel),
+    ));
+
+    let rep = ScanPipeline::new(PipelineConfig {
+        io_threads,
+        cpu_threads,
+        memory_profile: MemoryProfile::Quiet,
+        queue_capacity: 64,
+        ..PipelineConfig::default()
+    })
+    .run(
+        &src,
+        multi_detector_plan(),
+        Arc::new(ExtractorRegistry::with_builtin_extractors()),
+        gov,
+        Arc::clone(&mem_sink) as Arc<dyn ResultSink>,
+        tel,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+
+    let sum = mem_sink.finalize().unwrap();
+    assert_eq!(rep.objects_processed, file_count as u64);
+    assert_eq!(sum.affected_objects, file_count as u64);
+    assert_eq!(mem_sink.indexed_findings().len(), file_count * stripes_per_file);
+    assert_eq!(open_count.load(Ordering::Acquire), 0);
+
+    let observed_peak = peak_open.load(Ordering::Acquire);
+    assert!(
+        observed_peak <= max_active_striped + io_threads,
+        "peak simultaneously open giant RandomAccessSources {observed_peak} exceeded bound {}",
+        max_active_striped + io_threads
+    );
+}
+
+#[test]
+fn giant_file_falls_back_to_streaming_when_chunk_slab_arena_smaller_than_stripe() {
+    struct InspectingRaSource {
+        data: Vec<u8>,
+        max_read_len: Arc<AtomicUsize>,
+        gov: Arc<MemoryGovernor>,
+        saw_pool_b_used: Arc<AtomicBool>,
+    }
+
+    impl RandomAccessSource for InspectingRaSource {
+        fn len(&self) -> u64 {
+            self.data.len() as u64
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.max_read_len.fetch_max(buf.len(), Ordering::AcqRel);
+            if self.gov.pool_stats(PoolKind::ChunkSlabArena).used_bytes > 0 {
+                self.saw_pool_b_used.store(true, Ordering::Release);
+            }
+            let start = usize::try_from(offset).unwrap_or(self.data.len());
+            let avail = &self.data[start..];
+            let n = avail.len().min(buf.len());
+            buf[..n].copy_from_slice(&avail[..n]);
+            Ok(n)
+        }
+    }
+
+    struct InspectingDataSource {
+        giant_data: Vec<u8>,
+        small_data: Vec<u8>,
+        giant_max_read_len: Arc<AtomicUsize>,
+        small_saw_pool_b_used: Arc<AtomicBool>,
+        gov: Arc<MemoryGovernor>,
+    }
+
+    impl DataSource for InspectingDataSource {
+        fn source_id(&self) -> &'static str {
+            "inspect"
+        }
+
+        fn discover(
+            &self,
+            _cancel: &dyn Fn() -> bool,
+            emit: &mut dyn FnMut(DiscoveryEvent) -> bool,
+        ) -> Result<(), DataSourceError> {
+            let _ = emit(DiscoveryEvent::Object(DiscoveredObject {
+                uri: String::from("inspect://giant_fallback.txt"),
+                source_id: String::from("inspect"),
+                file_name: Some(String::from("giant_fallback.txt")),
+                extension: Some(String::from("txt")),
+                mime_hint: Some(String::from("text/plain")),
+                total_bytes: self.giant_data.len() as u64,
+                source_fingerprint: None,
+                opaque_key: String::from("giant"),
+            }));
+            let _ = emit(DiscoveryEvent::Object(DiscoveredObject {
+                uri: String::from("inspect://small_50k.txt"),
+                source_id: String::from("inspect"),
+                file_name: Some(String::from("small_50k.txt")),
+                extension: Some(String::from("txt")),
+                mime_hint: Some(String::from("text/plain")),
+                total_bytes: self.small_data.len() as u64,
+                source_fingerprint: None,
+                opaque_key: String::from("small"),
+            }));
+            Ok(())
+        }
+
+        fn open(&self, object: &DiscoveredObject) -> Result<OpenedObject, DataSourceError> {
+            if object.opaque_key == "giant" {
+                Ok(OpenedObject::RandomAccess(Arc::new(InspectingRaSource {
+                    data: self.giant_data.clone(),
+                    max_read_len: Arc::clone(&self.giant_max_read_len),
+                    gov: Arc::clone(&self.gov),
+                    saw_pool_b_used: Arc::new(AtomicBool::new(false)),
+                })))
+            } else {
+                Ok(OpenedObject::RandomAccess(Arc::new(InspectingRaSource {
+                    data: self.small_data.clone(),
+                    max_read_len: Arc::new(AtomicUsize::new(0)),
+                    gov: Arc::clone(&self.gov),
+                    saw_pool_b_used: Arc::clone(&self.small_saw_pool_b_used),
+                })))
+            }
+        }
+    }
+
+    let total_len = 5 * STRIPE_SIZE; // 2.5 MiB >= 2 MiB threshold
+    let mut raw = Vec::with_capacity(total_len);
+    for s in 0..5usize {
+        let entry = format!(" fallback_s{s}@example.com ");
+        raw.extend_from_slice(entry.as_bytes());
+        pad_to_exact_bytes(&mut raw, (s + 1) * STRIPE_SIZE);
+    }
+    let full_text = std::str::from_utf8(&raw).unwrap().to_owned();
+
+    let mut small_raw = b"small_50k@example.com ".to_vec();
+    pad_to_exact_bytes(&mut small_raw, 50 * 1024);
+
+    // ChunkSlabArena = 256 KiB < stripe_slab_size (576 KiB for default 512 KiB stripe):
+    // giant file must fall back to streaming RandomAccess without bypassing MemoryGovernor,
+    // while small_50k still buffers into a 64 KiB Pool B slab.
+    let mem_plan = MemoryPlan {
+        profile: MemoryProfile::Quiet,
+        host_ram_bytes: 64 * 1024 * 1024,
+        cgroup_v2_max_bytes: None,
+        effective_ceiling_bytes: 64 * 1024 * 1024,
+        total_budget_bytes: 20 * 1024 * 1024,
+        pools: PoolCapacities {
+            compute_scratch: 16 * 1024 * 1024,
+            chunk_slab_arena: 256 * 1024,
+            container_state: 1024 * 1024,
+            findings_stream: 1024 * 1024,
+        },
+        container_admission_slots: 2,
+        cpu_threads: 4,
+        io_threads: 1,
+    };
+    let gov = Arc::new(MemoryGovernor::from_plan(mem_plan));
+    let tel = Arc::new(TelemetryTracker::new());
+    let mem_sink = Arc::new(MemoryBackedResultSink::with_telemetry(
+        Arc::clone(&gov),
+        Arc::clone(&tel),
+    ));
+
+    let giant_max_read_len = Arc::new(AtomicUsize::new(0));
+    let small_saw_pool_b_used = Arc::new(AtomicBool::new(false));
+    let src = InspectingDataSource {
+        giant_data: raw,
+        small_data: small_raw,
+        giant_max_read_len: Arc::clone(&giant_max_read_len),
+        small_saw_pool_b_used: Arc::clone(&small_saw_pool_b_used),
+        gov: Arc::clone(&gov),
+    };
+
+    let plan = multi_detector_plan();
+    let master_key = [31u8; 32];
+    let rep = ScanPipeline::new(PipelineConfig {
+        io_threads: 1,
+        cpu_threads: 4,
+        memory_profile: MemoryProfile::Quiet,
+        master_key,
+        ..PipelineConfig::default()
+    })
+    .run(
+        &src,
+        Arc::clone(&plan),
+        Arc::new(ExtractorRegistry::with_builtin_extractors()),
+        Arc::clone(&gov),
+        Arc::clone(&mem_sink) as Arc<dyn ResultSink>,
+        tel,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+
+    let sum = mem_sink.finalize().unwrap();
+    assert_eq!(rep.objects_processed, 2);
+    assert_eq!(sum.affected_objects, 2);
+    assert_eq!(gov.pool_stats(PoolKind::ChunkSlabArena).used_bytes, 0);
+
+    let max_giant_read = giant_max_read_len.load(Ordering::Acquire);
+    assert!(
+        max_giant_read <= 256 * 1024,
+        "expected streaming TextExtractor fallback (reads <= 256 KiB), but observed stripe read of {max_giant_read} bytes"
+    );
+    assert!(
+        small_saw_pool_b_used.load(Ordering::Acquire),
+        "expected small_50k to buffer into Pool B without being starved by stripe_reserve"
+    );
+
+    let objs = mem_sink.indexed_objects();
+    let giant_obj = objs
+        .iter()
+        .find(|o| o.uri == "inspect://giant_fallback.txt")
+        .unwrap();
+    let all_findings = mem_sink.indexed_findings();
+    let giant_findings: Vec<FindingRecord> = all_findings
+        .iter()
+        .filter(|f| f.object_id == giant_obj.object_id)
+        .cloned()
+        .collect();
+    let expected = oracle_findings(&plan, &full_text, 0, &giant_obj.uri, &master_key);
+    assert_eq!(normalize_records(giant_findings), expected);
+    assert_eq!(all_findings.len(), expected.len() + 1);
 }
 
