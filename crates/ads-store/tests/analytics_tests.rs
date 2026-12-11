@@ -669,6 +669,175 @@ fn treemap_heatmap_cooccurrence_and_hmac_lookup_work_including_readonly() {
     assert_eq!(missing_rows.len(), 0);
 }
 
+fn build_run_compressed_bitmap_bytes(inclusive_max: u32) -> Vec<u8> {
+    const SERIAL_COOKIE: u32 = 12_347;
+    let total_elems = u64::from(inclusive_max) + 1;
+    let num_containers = usize::try_from(total_elems.div_ceil(65_536)).expect("containers");
+    assert!((4..=65_536).contains(&num_containers));
+
+    let header_cookie = SERIAL_COOKIE | (u32::try_from(num_containers - 1).expect("u16") << 16);
+    let bitset_len = num_containers.div_ceil(8);
+    let mut bitset = vec![0xFFu8; bitset_len];
+    let rem_bits = num_containers % 8;
+    if rem_bits != 0 {
+        bitset[bitset_len - 1] = (1u8 << rem_bits) - 1;
+    }
+
+    let data_start = 4 + bitset_len + num_containers * 4 + num_containers * 4;
+    let mut out = Vec::with_capacity(data_start + num_containers * 6);
+    out.extend_from_slice(&header_cookie.to_le_bytes());
+    out.extend_from_slice(&bitset);
+
+    let mut cards = Vec::with_capacity(num_containers);
+    for key in 0..num_containers {
+        let remaining = total_elems - (key as u64) * 65_536;
+        let card_minus_1 = u16::try_from(remaining.min(65_536) - 1).expect("card_minus_1");
+        cards.push(card_minus_1);
+        out.extend_from_slice(&(u16::try_from(key).expect("key")).to_le_bytes());
+        out.extend_from_slice(&card_minus_1.to_le_bytes());
+    }
+    for i in 0..num_containers {
+        let offset = u32::try_from(data_start + i * 6).expect("offset");
+        out.extend_from_slice(&offset.to_le_bytes());
+    }
+    for card_minus_1 in cards {
+        out.extend_from_slice(&1u16.to_le_bytes()); // num_runs = 1
+        out.extend_from_slice(&0u16.to_le_bytes()); // run start = 0
+        out.extend_from_slice(&card_minus_1.to_le_bytes()); // run length - 1
+    }
+    out
+}
+
+fn write_crafted_distinct_segment(
+    distinct_dir: &std::path::Path,
+    value_hmac: &Hmac256,
+    entries: &[(u16, u64, &[u8])],
+) {
+    use std::io::Write as _;
+
+    let partition = ads_store::distinct_partition(value_hmac);
+    let seg_path = distinct_dir.join(format!("p{partition:02}.seg"));
+    let mut data = Vec::new();
+    let mut offsets = Vec::with_capacity(entries.len());
+
+    for &(det_id, cardinality, bmp_bytes) in entries {
+        offsets.push(28u64 + data.len() as u64);
+        let det_key = b"card.pan";
+        let preview = b"****aa";
+
+        data.extend_from_slice(&value_hmac.0);
+        data.extend_from_slice(&det_id.to_le_bytes());
+        data.extend_from_slice(&Severity::Critical.as_u16().to_le_bytes());
+        data.extend_from_slice(&cardinality.to_le_bytes());
+        data.extend_from_slice(&cardinality.to_le_bytes());
+        data.extend_from_slice(&u32::try_from(det_key.len()).expect("u32").to_le_bytes());
+        data.extend_from_slice(&u32::try_from(preview.len()).expect("u32").to_le_bytes());
+        data.extend_from_slice(&u32::try_from(bmp_bytes.len()).expect("u32").to_le_bytes());
+        data.extend_from_slice(det_key);
+        data.extend_from_slice(preview);
+        data.extend_from_slice(bmp_bytes);
+    }
+
+    let index_offset = 28u64 + data.len() as u64;
+    let entry_count = entries.len() as u64;
+    let mut file = std::fs::File::create(&seg_path).expect("create crafted distinct seg");
+    let mut header = [0u8; 28];
+    header[0..8].copy_from_slice(b"ADSDSP01");
+    header[8] = u8::try_from(partition).expect("partition u8");
+    header[12..20].copy_from_slice(&entry_count.to_le_bytes());
+    header[20..28].copy_from_slice(&index_offset.to_le_bytes());
+    file.write_all(&header).expect("write header");
+    file.write_all(&data).expect("write data");
+    for off in offsets {
+        file.write_all(&off.to_le_bytes()).expect("write offset");
+    }
+    file.sync_all().expect("sync crafted seg");
+}
+
+#[test]
+fn lookup_objects_by_value_hmac_bounds_capacity_and_iteration_to_snapshot_total_rows() {
+    let root = TempDir::new().expect("tempdir");
+    let store = ScanStore::create(
+        root.path(),
+        make_config(0x42, make_detectors()),
+        make_governor(64),
+    )
+    .expect("create store");
+    let scan_dir = store.scan_dir().to_path_buf();
+
+    let specs: Vec<ObjectSpec<'_>> = (0..5u64)
+        .map(|i| ObjectSpec {
+            object_id: i + 1,
+            uri: match i {
+                0 => "file:///small/obj_0.txt",
+                1 => "file:///small/obj_1.txt",
+                2 => "file:///small/obj_2.txt",
+                3 => "file:///small/obj_3.txt",
+                _ => "file:///small/obj_4.txt",
+            },
+            status: ObjectStatus::Affected,
+            size: 128,
+            format: Some("txt"),
+            source: Some("fs"),
+            detectors: &[(0, Severity::Critical, 0xAA, 1)],
+            error_kind: None,
+            skip_reason: None,
+        })
+        .collect();
+    emit_objects(&store, &specs);
+    store.finalize().expect("finalize");
+    store.close();
+    drop(store);
+
+    let huge_bmp_bytes = build_run_compressed_bitmap_bytes(10_000_000);
+    assert!(huge_bmp_bytes.len() < 4096);
+    let parsed_bmp =
+        roaring::RoaringBitmap::deserialize_from(huge_bmp_bytes.as_slice()).expect("valid roaring");
+    assert_eq!(parsed_bmp.len(), 10_000_001);
+
+    let distinct_dir = scan_dir.join("distinct");
+    let hmac_single = Hmac256([0xAA; 32]);
+    write_crafted_distinct_segment(
+        &distinct_dir,
+        &hmac_single,
+        &[(0, 10_000_001, &huge_bmp_bytes)],
+    );
+
+    // Also exercise the multi-entry union branch (`distinct_entries.len() > 1`) in another partition.
+    let mut hmac_multi_bytes = [0xAB; 32];
+    hmac_multi_bytes[0] = (hmac_single.0[0] & 0x3F) ^ 1;
+    let hmac_multi = Hmac256(hmac_multi_bytes);
+    write_crafted_distinct_segment(
+        &distinct_dir,
+        &hmac_multi,
+        &[
+            (0, 10_000_001, &huge_bmp_bytes),
+            (1, 10_000_001, &huge_bmp_bytes),
+        ],
+    );
+
+    let ro = ScanStore::open_readonly(&scan_dir).expect("open_readonly");
+    let total_rows = ro.live_index_snapshot().total_rows;
+    assert_eq!(total_rows, 5);
+
+    for hmac in [&hmac_single, &hmac_multi] {
+        let start = Instant::now();
+        let rows = ro
+            .lookup_objects_by_value_hmac(hmac)
+            .expect("lookup bounded by snapshot.total_rows");
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "lookup took {elapsed:?}, expected bounded fast completion without full bitmap scan"
+        );
+        assert_eq!(rows.len(), 5);
+        assert!(rows.iter().all(|r| r.row_id < total_rows));
+        let row_ids: Vec<u32> = rows.iter().map(|r| r.row_id).collect();
+        assert_eq!(row_ids, vec![0, 1, 2, 3, 4]);
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 #[test]
 fn diff_scans_computes_path_and_value_diff_for_matching_key_and_rejects_key_mismatch() {

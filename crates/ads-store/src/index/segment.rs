@@ -38,7 +38,7 @@ impl StringDict {
 
     /// Reconstructs a [`StringDict`] from persisted dictionary strings.
     pub fn from_vec(strings: Vec<String>) -> Result<Self, SinkError> {
-        if strings.len() >= usize::from(UNSET_DICT_ID) {
+        if strings.len() > usize::from(UNSET_DICT_ID) {
             return Err(SinkError::Io(String::from(
                 "StringDict exceeds maximum 65535 entries",
             )));

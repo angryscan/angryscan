@@ -862,9 +862,19 @@ fn duplicate_object_id_clean_then_affected_keeps_row_id_invariant() {
 
 #[test]
 fn binary_validation_rejects_truncated_facets_cycles_and_invalid_utf8_boundaries() {
-    use ads_store::{FrozenSegment, StringDict};
+    use ads_store::{FrozenSegment, StringDict, UNSET_DICT_ID};
 
     assert!(StringDict::from_vec(vec![String::from("csv"), String::from("csv")]).is_err());
+
+    let max_entries: Vec<String> = (0..usize::from(UNSET_DICT_ID))
+        .map(|i| format!("entry_{i}"))
+        .collect();
+    let full_dict = StringDict::from_vec(max_entries.clone())
+        .expect("StringDict::from_vec must accept exactly 65535 entries");
+    assert_eq!(full_dict.len(), usize::from(UNSET_DICT_ID));
+    let mut overflow_entries = max_entries;
+    overflow_entries.push(String::from("entry_overflow"));
+    assert!(StringDict::from_vec(overflow_entries).is_err());
 
     let tmp = TempDir::new().expect("tempdir");
 
@@ -1069,6 +1079,15 @@ fn format_dict_overflow_fails_before_wal_append_and_preserves_resume() {
     let resumed = ScanStore::open_for_resume(&scan_dir, make_governor(16 * MIB)).expect("resume");
     let summary = resumed.finalize().expect("finalize");
     assert_eq!(summary.skipped_objects, MAX_DICT as u64);
+    resumed.close();
+    drop(resumed);
+
+    let ro_full = ScanStore::open_readonly(&scan_dir).expect("open_readonly after finalize");
+    assert!(
+        ro_full.loaded_index_from_disk(),
+        "persisted index with 65535-entry StringDict must load directly from disk"
+    );
+    assert_eq!(ro_full.live_index_snapshot().format_dict.len(), MAX_DICT);
 }
 
 #[test]

@@ -9,6 +9,7 @@ use ads_sink::SinkError;
 use ads_types::{DetectorId, Hmac256};
 use roaring::RoaringBitmap;
 
+use crate::index::IndexSnapshot;
 use crate::store::ScanStore;
 
 pub use diff::{diff_scans, diff_scans_with_options};
@@ -122,26 +123,29 @@ impl ScanStore {
         }
         let snapshot = self.live_index_snapshot();
         if distinct_entries.len() == 1 {
-            let bitmap = &distinct_entries[0].object_row_ids;
-            let mut rows = Vec::with_capacity(usize::try_from(bitmap.len()).unwrap_or(0));
-            for row_id in bitmap {
-                if let Some(row_ref) = snapshot.get_row(row_id) {
-                    rows.push(query::materialize_row(&row_ref, &snapshot));
-                }
-            }
-            return Ok(rows);
+            return Ok(materialize_bitmap_rows(
+                &distinct_entries[0].object_row_ids,
+                &snapshot,
+            ));
         }
 
         let mut combined = RoaringBitmap::new();
         for entry in &distinct_entries {
             combined |= &entry.object_row_ids;
         }
-        let mut rows = Vec::with_capacity(usize::try_from(combined.len()).unwrap_or(0));
-        for row_id in &combined {
-            if let Some(row_ref) = snapshot.get_row(row_id) {
-                rows.push(query::materialize_row(&row_ref, &snapshot));
-            }
-        }
-        Ok(rows)
+        Ok(materialize_bitmap_rows(&combined, &snapshot))
     }
+}
+
+fn materialize_bitmap_rows(bitmap: &RoaringBitmap, snapshot: &IndexSnapshot) -> Vec<ObjectRow> {
+    let cap = usize::try_from(bitmap.len())
+        .unwrap_or(usize::MAX)
+        .min(snapshot.total_rows as usize);
+    let mut rows = Vec::with_capacity(cap);
+    for row_id in bitmap.iter().take_while(|&row_id| row_id < snapshot.total_rows) {
+        if let Some(row_ref) = snapshot.get_row(row_id) {
+            rows.push(query::materialize_row(&row_ref, snapshot));
+        }
+    }
+    rows
 }
