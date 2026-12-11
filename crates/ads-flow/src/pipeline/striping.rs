@@ -828,33 +828,41 @@ struct ResolvedStripeParts {
     boundary_raws: Vec<((u64, u64), String)>,
 }
 
+#[derive(Clone, Copy)]
+enum RawSliceSource<'a> {
+    Window(&'a str),
+    Map(&'a BTreeMap<(u64, u64), String>),
+}
+
 fn lookup_candidate_raw(
     start: u64,
     end: u64,
     abs_win: StreamOverlapWindow,
-    window_text: &str,
-    extra_raw_slices: Option<&BTreeMap<(u64, u64), String>>,
+    raw_source: RawSliceSource<'_>,
 ) -> String {
-    if let Some(extra) = extra_raw_slices
-        && let Some(raw) = extra.get(&(start, end))
-    {
-        return raw.clone();
+    match raw_source {
+        RawSliceSource::Map(extra) => extra.get(&(start, end)).cloned().unwrap_or_default(),
+        RawSliceSource::Window(window_text) => {
+            if start >= abs_win.window_start && end <= abs_win.window_end {
+                let rel_s = usize::try_from(start - abs_win.window_start).unwrap_or(0);
+                let rel_e = usize::try_from(end - abs_win.window_start).unwrap_or(rel_s);
+                window_text
+                    .get(rel_s..rel_e)
+                    .map(String::from)
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            }
+        }
     }
-    if start >= abs_win.window_start && end <= abs_win.window_end {
-        let rel_s = usize::try_from(start - abs_win.window_start).unwrap_or(0);
-        let rel_e = usize::try_from(end - abs_win.window_start).unwrap_or(rel_s);
-        return String::from(&window_text[rel_s..rel_e]);
-    }
-    String::new()
 }
 
 fn resolve_interior_and_collect_boundary(
     state: &StripedObjectState,
     stripe_idx: u64,
     abs_win: StreamOverlapWindow,
-    window_text: &str,
+    raw_source: RawSliceSource<'_>,
     candidates: Vec<StreamCandidate>,
-    extra_raw_slices: Option<&BTreeMap<(u64, u64), String>>,
     shared: &PipelineShared<'_>,
 ) -> ResolvedStripeParts {
     let max_match_u64 = u64::try_from(shared.plan.max_match_bytes()).unwrap_or(u64::MAX);
@@ -873,14 +881,13 @@ fn resolve_interior_and_collect_boundary(
 
     let mut records = Vec::with_capacity(flushed_interior.findings.len());
     for f in &flushed_interior.findings {
-        let matched_raw =
-            lookup_candidate_raw(f.start, f.end, abs_win, window_text, extra_raw_slices);
+        let matched_raw = lookup_candidate_raw(f.start, f.end, abs_win, raw_source);
         records.push(build_record_from_stream_finding(state, f, &matched_raw, shared));
     }
 
     let mut boundary_raws = Vec::with_capacity(boundary.len());
     for c in &boundary {
-        let raw = lookup_candidate_raw(c.start, c.end, abs_win, window_text, extra_raw_slices);
+        let raw = lookup_candidate_raw(c.start, c.end, abs_win, raw_source);
         boundary_raws.push(((c.start, c.end), raw));
     }
 
@@ -1080,6 +1087,7 @@ fn extend_resumed_prefix_candidates(
     // Step size `<= stripe_size` ensures every prefix read fits within `stripe_slab_size_for`.
     let step_bytes = max_match_u64.max(4).min(state.stripe_size.max(1));
     let mut cur_core_end_rel = resume_wm_abs.saturating_sub(state.bom_len);
+    let min_direct_start_rel = cur_core_end_rel.saturating_sub(max_match_u64);
 
     while cur_core_end_rel > 0 {
         let raw_start_rel = cur_core_end_rel.saturating_sub(step_bytes);
@@ -1104,14 +1112,16 @@ fn extend_resumed_prefix_candidates(
         plugin_faults.extend(prefix_faults);
 
         let next_end_rel = prefix_win.core_start.saturating_sub(state.bom_len);
+        let direct_window_covered = raw_start_rel <= min_direct_start_rel;
         if next_end_rel == 0
             || next_end_rel >= cur_core_end_rel
-            || !needs_left_prefix_extension(
-                candidates,
-                resume_wm_abs,
-                prefix_win.core_start,
-                max_match_u64,
-            )
+            || (direct_window_covered
+                && !needs_left_prefix_extension(
+                    candidates,
+                    resume_wm_abs,
+                    prefix_win.core_start,
+                    max_match_u64,
+                ))
         {
             break;
         }
@@ -1166,9 +1176,8 @@ fn read_and_scan_resumed_first_stripe(
         state,
         stripe_idx,
         abs_core_win,
-        "",
+        RawSliceSource::Map(&raw_slices),
         candidates,
-        Some(&raw_slices),
         shared,
     );
     if state.is_stalled() {
@@ -1268,9 +1277,8 @@ fn read_and_scan_stripe(
         state,
         stripe_idx,
         abs_win,
-        window_text,
+        RawSliceSource::Window(window_text),
         window_out.candidates,
-        None,
         shared,
     );
 
@@ -2293,6 +2301,7 @@ mod tests {
         raw: &[u8],
         stripe_size: u64,
         exact_slab_cap: u64,
+        pause_after_stripe: u64,
     ) -> GiantFileCheckpoint {
         let total_len = u64::try_from(raw.len()).unwrap();
         let gov0 = make_exact_slab_gov(exact_slab_cap);
@@ -2306,11 +2315,12 @@ mod tests {
             checkpoints: Arc::clone(&checkpoints),
             summaries: Arc::clone(&summaries0),
         });
+        let pause_flag = Arc::new(AtomicBool::new(false));
         let cfg0 = PipelineConfig {
             cpu_threads: 2,
             io_threads: 1,
             stripe_size_bytes: stripe_size,
-            pause_signal: Some(Arc::new(AtomicBool::new(true))),
+            pause_signal: Some(Arc::clone(&pause_flag)),
             ..PipelineConfig::default()
         };
         let shared0 = PipelineShared::new(
@@ -2326,11 +2336,16 @@ mod tests {
         let state0 = make_chain_test_state(raw.to_vec(), stripe_size, &tel0, None);
         shared0.active_stripes.register(Arc::clone(&state0));
 
-        assert_eq!(state0.claim_next_stripe(None), Some(0));
         let mut scratch0 =
             DetectionScratch::new(plan, ScratchBudget::new(1024 * 1024).unwrap()).unwrap();
         let mut writer0 = sink0.open_worker_writer(0).unwrap();
-        process_stripe(&state0, 0, &shared0, &mut scratch0, writer0.as_mut()).unwrap();
+        for idx in 0..=pause_after_stripe {
+            assert_eq!(state0.claim_next_stripe(None), Some(idx));
+            if idx == pause_after_stripe {
+                pause_flag.store(true, Ordering::Release);
+            }
+            process_stripe(&state0, idx, &shared0, &mut scratch0, writer0.as_mut()).unwrap();
+        }
         writer0.flush().unwrap();
         drop(writer0);
         let sum0 = sink0.finalize().unwrap();
@@ -2339,6 +2354,69 @@ mod tests {
         let recorded_cps = checkpoints.lock().unwrap_or_else(PoisonError::into_inner).clone();
         assert_eq!(recorded_cps.len(), 1);
         recorded_cps[0].clone()
+    }
+
+    fn run_chain_resume_epoch1(
+        plan: &Arc<DetectionPlan>,
+        raw: Vec<u8>,
+        stripe_size: u64,
+        exact_slab_cap: u64,
+        cp: &GiantFileCheckpoint,
+        expected_first_stripe: u64,
+    ) -> Vec<(String, u64, u64)> {
+        let total_len = u64::try_from(raw.len()).unwrap();
+        let gov1 = make_exact_slab_gov(exact_slab_cap);
+        let tel1 = Arc::new(TelemetryTracker::new());
+        tel1.record_discovered(total_len);
+        tel1.record_selected(total_len);
+        let mem1 = Arc::new(MemoryBackedResultSink::with_telemetry(
+            Arc::clone(&gov1),
+            Arc::clone(&tel1),
+        ));
+        let sink1: Arc<dyn ResultSink> = Arc::clone(&mem1) as Arc<dyn ResultSink>;
+        let cfg1 = PipelineConfig {
+            cpu_threads: 1,
+            io_threads: 1,
+            stripe_size_bytes: stripe_size,
+            ..PipelineConfig::default()
+        };
+        let shared1 = PipelineShared::new(
+            &cfg1,
+            Arc::clone(plan),
+            Arc::new(ExtractorRegistry::with_builtin_extractors()),
+            Arc::clone(&gov1),
+            Arc::clone(&sink1),
+            Arc::clone(&tel1),
+            Arc::new(AtomicBool::new(false)),
+            false,
+        );
+        let state1 = make_chain_test_state(raw, stripe_size, &tel1, Some(cp));
+        assert!(state1.is_resumed_first_stripe(expected_first_stripe));
+        shared1.active_stripes.register(Arc::clone(&state1));
+
+        let mut scratch1 =
+            DetectionScratch::new(plan, ScratchBudget::new(1024 * 1024).unwrap()).unwrap();
+        let mut writer1 = sink1.open_worker_writer(0).unwrap();
+        while let Some(idx) = state1.claim_next_stripe(None) {
+            process_stripe(&state1, idx, &shared1, &mut scratch1, writer1.as_mut()).unwrap();
+        }
+        writer1.flush().unwrap();
+        drop(writer1);
+        sink1.finalize().unwrap();
+
+        let mut actual: Vec<(String, u64, u64)> = mem1
+            .indexed_findings()
+            .into_iter()
+            .map(|r| {
+                let [LocatorSegment::FileByteRange { start, end }] = r.locator.segments.as_slice()
+                else {
+                    panic!("expected FileByteRange");
+                };
+                (r.detector_key, *start, *end)
+            })
+            .collect();
+        actual.sort();
+        actual
     }
 
     #[test]
@@ -2363,62 +2441,11 @@ mod tests {
         raw[chain_start..chain_start + chain.len()].copy_from_slice(chain.as_bytes());
         let full_text = std::str::from_utf8(&raw).expect("valid UTF-8").to_owned();
 
-        let cp = run_chain_pause_epoch0(&plan, &raw, stripe_size, exact_slab_cap);
+        let cp = run_chain_pause_epoch0(&plan, &raw, stripe_size, exact_slab_cap, 0);
         assert_eq!(cp.watermark_byte, stripe_size + 1, "UTF-8 boundary shift must match wm");
 
         // Epoch 1: resume under exact single-slab Pool B capacity (`arena_cap == stripe_slab_size_for`).
-        let gov1 = make_exact_slab_gov(exact_slab_cap);
-        let tel1 = Arc::new(TelemetryTracker::new());
-        tel1.record_discovered(total_len);
-        tel1.record_selected(total_len);
-        let mem1 = Arc::new(MemoryBackedResultSink::with_telemetry(
-            Arc::clone(&gov1),
-            Arc::clone(&tel1),
-        ));
-        let sink1: Arc<dyn ResultSink> = Arc::clone(&mem1) as Arc<dyn ResultSink>;
-        let cfg1 = PipelineConfig {
-            cpu_threads: 1,
-            io_threads: 1,
-            stripe_size_bytes: stripe_size,
-            ..PipelineConfig::default()
-        };
-        let shared1 = PipelineShared::new(
-            &cfg1,
-            Arc::clone(&plan),
-            Arc::new(ExtractorRegistry::with_builtin_extractors()),
-            Arc::clone(&gov1),
-            Arc::clone(&sink1),
-            Arc::clone(&tel1),
-            Arc::new(AtomicBool::new(false)),
-            false,
-        );
-        let state1 = make_chain_test_state(raw, stripe_size, &tel1, Some(&cp));
-        assert!(state1.is_resumed_first_stripe(1));
-        shared1.active_stripes.register(Arc::clone(&state1));
-
-        assert_eq!(state1.claim_next_stripe(None), Some(1));
-        let mut scratch1 =
-            DetectionScratch::new(&plan, ScratchBudget::new(1024 * 1024).unwrap()).unwrap();
-        let mut writer1 = sink1.open_worker_writer(0).unwrap();
-        let (objs1, _) =
-            process_stripe(&state1, 1, &shared1, &mut scratch1, writer1.as_mut()).unwrap();
-        assert_eq!(objs1, 1);
-        writer1.flush().unwrap();
-        drop(writer1);
-        sink1.finalize().unwrap();
-
-        let mut actual_epoch1: Vec<(String, u64, u64)> = mem1
-            .indexed_findings()
-            .into_iter()
-            .map(|r| {
-                let [LocatorSegment::FileByteRange { start, end }] = r.locator.segments.as_slice()
-                else {
-                    panic!("expected FileByteRange");
-                };
-                (r.detector_key, *start, *end)
-            })
-            .collect();
-        actual_epoch1.sort();
+        let actual_epoch1 = run_chain_resume_epoch1(&plan, raw, stripe_size, exact_slab_cap, &cp, 1);
 
         let mut oracle_scratch = DetectionScratch::new(&plan, ScratchBudget::default()).unwrap();
         let oracle_out =
@@ -2441,5 +2468,56 @@ mod tests {
         assert_eq!(actual_epoch1, oracle_after_closed);
         assert_eq!(actual_epoch1[0].0, "test.chain_b");
         assert_eq!(actual_epoch1[1].0, "test.chain_d");
+    }
+
+    #[test]
+    fn pause_and_resume_preserves_single_finding_longer_than_stripe_crossing_watermark() {
+        use ads_detect::{ScanProfile, scan_text_with_profile};
+
+        let plan = build_chain_pause_test_plan();
+        assert_eq!(plan.max_match_bytes(), 14);
+
+        // `stripe_size < max_match_bytes` so a single match can start before `resume_wm_abs - stripe_size`
+        // and still cross `resume_wm_abs`.
+        let stripe_size = 8u64;
+        let total_len = 64u64;
+        let slab_cap = stripe_slab_size_for(stripe_size, &plan);
+
+        let mut raw = vec![b' '; usize::try_from(total_len).unwrap()];
+        raw[1..10].copy_from_slice(b"AAAA-9999");
+        raw[20..34].copy_from_slice(b"1234-BBBB-5678");
+        raw[48..57].copy_from_slice(b"AAAA-7777");
+        let full_text = std::str::from_utf8(&raw).expect("valid UTF-8").to_owned();
+
+        let cp = run_chain_pause_epoch0(&plan, &raw, stripe_size, slab_cap, 3);
+        assert_eq!(cp.watermark_byte, 32);
+
+        let actual_epoch1 = run_chain_resume_epoch1(&plan, raw, stripe_size, slab_cap, &cp, 4);
+
+        let mut oracle_scratch = DetectionScratch::new(&plan, ScratchBudget::default()).unwrap();
+        let oracle_out =
+            scan_text_with_profile(&plan, &mut oracle_scratch, &full_text, ScanProfile::Balanced, None)
+                .unwrap();
+        let mut oracle_after_epoch0: Vec<(String, u64, u64)> = oracle_out
+            .findings
+            .into_iter()
+            .filter(|f| u64::try_from(f.start).unwrap() >= 10)
+            .map(|f| {
+                (
+                    f.detector_key,
+                    u64::try_from(f.start).unwrap(),
+                    u64::try_from(f.end).unwrap(),
+                )
+            })
+            .collect();
+        oracle_after_epoch0.sort();
+        assert_eq!(actual_epoch1, oracle_after_epoch0);
+        assert_eq!(actual_epoch1.len(), 2);
+        assert_eq!(actual_epoch1[0], (String::from("test.chain_a"), 48, 57));
+        assert_eq!(
+            actual_epoch1[1],
+            (String::from("test.chain_b"), 20, 34),
+            "crossing finding must neither be lost nor duplicated"
+        );
     }
 }

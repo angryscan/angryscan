@@ -1986,8 +1986,8 @@ fn single_thread_giant_resume_with_tight_pool_b_and_trailing_small_files_avoids_
         "mem://blocker.txt",
         blocker_data,
         None,
-        Some(Arc::new(move |offset, _len| {
-            if offset > 0 {
+        Some(Arc::new(move |offset, len| {
+            if offset > 0 && len > 8 * 1024 {
                 let start = std::time::Instant::now();
                 while !blocker_wait.load(Ordering::Acquire)
                     && start.elapsed() < Duration::from_millis(400)

@@ -638,11 +638,11 @@ fn validate_giant_resume_checkpoint(
     if rel_wm == 0 {
         return None;
     }
-    let stripe_idx = rel_wm / stripe_step;
-    let shift = rel_wm % stripe_step;
-    if shift >= stripe_step {
+    if stripe_step <= 3 {
         return None;
     }
+    let stripe_idx = rel_wm / stripe_step;
+    let shift = rel_wm % stripe_step;
     (stripe_idx >= 1 && stripe_idx < total_stripes && shift <= 3).then_some(cp)
 }
 
@@ -754,4 +754,25 @@ fn prepare_random_access(
             tail,
         },
     }))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_giant_resume_checkpoint;
+    use ads_sink::GiantFileCheckpoint;
+
+    #[test]
+    fn validate_giant_resume_checkpoint_rejects_stripe_step_le_3() {
+        let cp = GiantFileCheckpoint {
+            object_id: 1,
+            source_uri: String::from("mem://tiny_stripe.txt"),
+            source_fingerprint: None,
+            watermark_byte: 4,
+            total_bytes: 12,
+            findings_count: 0,
+            epoch: 0,
+        };
+        assert!(validate_giant_resume_checkpoint(cp.clone(), 12, 0, 3, 4).is_none());
+        assert!(validate_giant_resume_checkpoint(cp, 12, 0, 4, 3).is_some());
+    }
 }
