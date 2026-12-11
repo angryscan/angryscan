@@ -1,0 +1,240 @@
+//! Configuration, run report, error types, and shared state for [`crate::ScanPipeline`].
+
+use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use ads_detect::{DetectError, DetectionPlan, ScanProfile};
+use ads_extract::ExtractorRegistry;
+use ads_mem::{AntiBombLimits, MemoryGovernor, MemoryProfile, PoolError};
+use ads_sink::{ResultSink, SinkError, TelemetryTracker};
+use ads_types::{IncludeRawValues, ReadPlan, compute_key_id};
+
+/// Default number of I/O threads for multi-threaded pipeline runs.
+pub const DEFAULT_IO_THREADS: usize = 2;
+
+/// Default bounded queue capacity between discovery, I/O, and CPU worker pools.
+pub const DEFAULT_QUEUE_CAPACITY: usize = 64;
+
+/// Default byte-size threshold (`1 MiB`) for registering an object in [`TelemetryTracker`] active tracking.
+pub const DEFAULT_ACTIVE_TELEMETRY_THRESHOLD_BYTES: u64 = 1024 * 1024;
+
+/// Polling interval used on bounded channels and timed slab acquisitions to honor cancellation promptly.
+pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Configuration for [`crate::ScanPipeline`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct PipelineConfig {
+    /// Number of I/O worker threads (`0` in `EmbeddedUdf`, otherwise clamped to `>= 1`).
+    pub io_threads: usize,
+    /// Number of fixed OS CPU worker threads (`0` runs synchronously on the caller thread).
+    pub cpu_threads: usize,
+    /// Memory and scheduling profile (`Quiet` applies per-worker thread hints; `EmbeddedUdf` runs 0-threaded).
+    pub memory_profile: MemoryProfile,
+    /// Detection scoring profile (`Balanced` or `HighRecall`).
+    pub scan_profile: ScanProfile,
+    /// Stream sampling strategy (`Full` or `FastScan`).
+    pub read_plan: ReadPlan,
+    /// Whether raw matched PII/secret text may be attached to emitted [`ads_sink::FindingRecord`]s.
+    pub include_raw_values: IncludeRawValues,
+    /// 32-byte keyed HMAC master key used to compute `value_hmac`.
+    pub master_key: [u8; 32],
+    /// Anti-bomb limits enforced across nested containers.
+    pub anti_bomb_limits: AntiBombLimits,
+    /// Capacity of bounded channels connecting discovery, I/O, and CPU workers.
+    pub queue_capacity: usize,
+    /// Byte-size threshold (`>=` registers [`ads_sink::ActiveObjectHandle`]; containers and `total_bytes == 0` always register).
+    pub active_telemetry_threshold_bytes: u64,
+}
+
+impl Default for PipelineConfig {
+    fn default() -> Self {
+        Self {
+            io_threads: DEFAULT_IO_THREADS,
+            cpu_threads: ads_mem::detect_cpu_cores().max(1),
+            memory_profile: MemoryProfile::default(),
+            scan_profile: ScanProfile::default(),
+            read_plan: ReadPlan::Full,
+            include_raw_values: IncludeRawValues::default(),
+            master_key: [0u8; 32],
+            anti_bomb_limits: AntiBombLimits::default(),
+            queue_capacity: DEFAULT_QUEUE_CAPACITY,
+            active_telemetry_threshold_bytes: DEFAULT_ACTIVE_TELEMETRY_THRESHOLD_BYTES,
+        }
+    }
+}
+
+impl fmt::Debug for PipelineConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PipelineConfig")
+            .field("io_threads", &self.io_threads)
+            .field("cpu_threads", &self.cpu_threads)
+            .field("memory_profile", &self.memory_profile)
+            .field("scan_profile", &self.scan_profile)
+            .field("read_plan", &self.read_plan)
+            .field("include_raw_values", &self.include_raw_values)
+            .field("master_key", &"[REDACTED]")
+            .field("anti_bomb_limits", &self.anti_bomb_limits)
+            .field("queue_capacity", &self.queue_capacity)
+            .field(
+                "active_telemetry_threshold_bytes",
+                &self.active_telemetry_threshold_bytes,
+            )
+            .finish()
+    }
+}
+
+/// Summary counters returned by [`crate::ScanPipeline::run`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PipelineRunReport {
+    /// Total background OS worker threads spawned (`0` in `EmbeddedUdf` or `cpu_threads == 0`).
+    pub worker_threads_spawned: usize,
+    /// Number of I/O threads spawned.
+    pub io_threads_spawned: usize,
+    /// Number of CPU worker threads spawned.
+    pub cpu_threads_spawned: usize,
+    /// Total objects (including discovery errors) finalized by CPU workers.
+    pub objects_processed: u64,
+    /// Total [`ads_sink::FindingRecord`] items emitted to [`ResultSink`].
+    pub findings_emitted: u64,
+}
+
+/// Fatal execution error returned by [`crate::ScanPipeline::run`].
+#[derive(Debug)]
+pub enum PipelineError {
+    /// Cooperative cancellation was triggered via the scan's `cancel` flag.
+    Cancelled,
+    /// Fatal downstream [`ResultSink`] failure (e.g. [`SinkError::Closed`]).
+    Sink(SinkError),
+    /// Detection plan or scratch initialization/execution error.
+    Detect(DetectError),
+    /// Memory pool failure (e.g. [`PoolError::Closed`]).
+    Pool(PoolError),
+    /// Fatal [`crate::DataSource`] failure during discovery.
+    Source(crate::source::DataSourceError),
+    /// Invalid [`PipelineConfig`] parameter (e.g. zero-sized `FastScan` windows).
+    InvalidConfig(String),
+    /// One of the spawned I/O or CPU worker threads panicked.
+    WorkerPanicked(String),
+}
+
+impl fmt::Display for PipelineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("scan pipeline cancelled"),
+            Self::Sink(err) => write!(f, "pipeline sink error: {err}"),
+            Self::Detect(err) => write!(f, "pipeline detection error: {err}"),
+            Self::Pool(err) => write!(f, "pipeline memory pool error: {err}"),
+            Self::Source(err) => write!(f, "pipeline data source error: {err}"),
+            Self::InvalidConfig(msg) => write!(f, "invalid pipeline configuration: {msg}"),
+            Self::WorkerPanicked(msg) => write!(f, "pipeline worker panicked: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for PipelineError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Sink(err) => Some(err),
+            Self::Detect(err) => Some(err),
+            Self::Pool(err) => Some(err),
+            Self::Source(err) => Some(err),
+            Self::Cancelled | Self::InvalidConfig(_) | Self::WorkerPanicked(_) => None,
+        }
+    }
+}
+
+impl From<SinkError> for PipelineError {
+    fn from(err: SinkError) -> Self {
+        Self::Sink(err)
+    }
+}
+
+impl From<DetectError> for PipelineError {
+    fn from(err: DetectError) -> Self {
+        Self::Detect(err)
+    }
+}
+
+impl From<PoolError> for PipelineError {
+    fn from(err: PoolError) -> Self {
+        Self::Pool(err)
+    }
+}
+
+impl From<crate::source::DataSourceError> for PipelineError {
+    fn from(err: crate::source::DataSourceError) -> Self {
+        match err {
+            crate::source::DataSourceError::Cancelled => Self::Cancelled,
+            other => Self::Source(other),
+        }
+    }
+}
+
+pub(crate) struct PipelineShared<'a> {
+    pub(crate) config: &'a PipelineConfig,
+    pub(crate) key_id: [u8; 32],
+    pub(crate) plan: Arc<DetectionPlan>,
+    pub(crate) registry: Arc<ExtractorRegistry>,
+    pub(crate) governor: Arc<MemoryGovernor>,
+    pub(crate) sink: Arc<dyn ResultSink>,
+    pub(crate) telemetry: Arc<TelemetryTracker>,
+    pub(crate) cancel: Arc<AtomicBool>,
+    next_object_id: AtomicU64,
+    fatal_abort: AtomicBool,
+    first_fatal_error: Mutex<Option<PipelineError>>,
+}
+
+impl<'a> PipelineShared<'a> {
+    pub(crate) fn new(
+        config: &'a PipelineConfig,
+        plan: Arc<DetectionPlan>,
+        registry: Arc<ExtractorRegistry>,
+        governor: Arc<MemoryGovernor>,
+        sink: Arc<dyn ResultSink>,
+        telemetry: Arc<TelemetryTracker>,
+        cancel: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            config,
+            key_id: compute_key_id(&config.master_key),
+            plan,
+            registry,
+            governor,
+            sink,
+            telemetry,
+            cancel,
+            next_object_id: AtomicU64::new(1),
+            fatal_abort: AtomicBool::new(false),
+            first_fatal_error: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed) || self.fatal_abort.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn alloc_object_id(&self) -> u64 {
+        self.next_object_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(crate) fn record_fatal_error(&self, err: PipelineError) {
+        let mut guard = self
+            .first_fatal_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.is_none() {
+            *guard = Some(err);
+        }
+        drop(guard);
+        self.fatal_abort.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn take_fatal_error(&self) -> Option<PipelineError> {
+        self.first_fatal_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+}

@@ -3,12 +3,17 @@
 #![forbid(unsafe_code)]
 
 pub mod fs;
+pub mod pipeline;
 pub mod source;
 pub mod stdin;
 
 pub use fs::{
     FS_SOURCE_ID, FsDataSource, FsDiscoveryConfig, FsFileReader, MAX_DIR_DEPTH,
     WINDOWS_MAX_PATH_THRESHOLD, normalize_windows_long_path,
+};
+pub use pipeline::{
+    DEFAULT_ACTIVE_TELEMETRY_THRESHOLD_BYTES, DEFAULT_IO_THREADS, DEFAULT_QUEUE_CAPACITY,
+    PipelineConfig, PipelineError, PipelineRunReport, ScanPipeline,
 };
 pub use source::{
     DataSource, DataSourceError, DiscoveredObject, DiscoveryEvent, OpenedObject,

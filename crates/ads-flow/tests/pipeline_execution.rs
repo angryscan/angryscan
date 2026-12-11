@@ -1,0 +1,1850 @@
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::similar_names,
+    clippy::too_many_lines
+)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::fs;
+use std::io::{Cursor, Write};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use ads_detect::{DetectionPlan, ScanProfile};
+use ads_extract::{
+    AttemptEmitter, EscalateReason, ExtractContext, ExtractError, ExtractEvent, ExtractInput,
+    ExtractOutcome, ExtractorCapabilities, ExtractorRegistry, ExtractorTier, FormatExtractor,
+    OwnedRecordField, ProbeInfo, ProbeMatch,
+};
+use ads_flow::{
+    DataSource, DataSourceError, DiscoveredObject, DiscoveryEvent, FsDataSource,
+    FsDiscoveryConfig, OpenedObject, PipelineConfig, PipelineError, RecordBatchReader, ScanPipeline,
+    StdinDataSource,
+};
+use ads_mask::{MaskConfig, MaskStrategy, mask_preview};
+use ads_mem::{
+    AntiBombLimits, MemoryGovernor, MemoryPlan, MemoryProfile, PoolCapacities,
+};
+use ads_pack::{
+    ADSPACK_MAGIC, Pack, PackLoadLimits, RecognizerSpec, ScoringConfig, TrustStore,
+    compute_pack_key_id,
+};
+use ads_pattern::{BoundaryRule, BoundarySpec};
+use ads_sink::{
+    ErrorKind, FindingBatch, MemoryBackedResultSink, ObjectScanSummary, ObjectStatus, ResultSink,
+    ScanProgressSnapshot, ScanSummary, SinkError, SkipReason, WorkerResultWriter,
+};
+use ads_types::{
+    IncludeRawValues, LocatorSegment, Normalizer, ObjectFlags, PluginFaultSummary, ReadPlan,
+    compute_key_id, compute_value_hmac,
+};
+use ads_validate::{InMemoryDictionaryProvider, ValidatorSpec};
+use ciborium::cbor;
+use ed25519_dalek::{Signer, SigningKey};
+use flate2::Compression;
+use flate2::write::DeflateEncoder;
+use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+use tempfile::TempDir;
+
+fn build_signed_pack_bytes(detectors: &[ciborium::Value]) -> Vec<u8> {
+    let sk = SigningKey::from_bytes(&[42u8; 32]);
+    let dicts = InMemoryDictionaryProvider::new();
+    let payload = cbor!({
+        "pack_id" => "ads.test.flow",
+        "pack_version" => "1.0.0",
+        "min_engine_abi" => 1u64,
+        "detectors" => detectors,
+        "dictionaries" => ciborium::Value::serialized(&dicts).unwrap(),
+        "locales" => ciborium::Value::serialized(&BTreeMap::<String, String>::new()).unwrap()
+    })
+    .unwrap();
+
+    let mut cbor_bytes = Vec::new();
+    ciborium::into_writer(&payload, &mut cbor_bytes).unwrap();
+    let compressed = compress_to_vec(cbor_bytes.as_slice(), CompressionLevel::Fastest);
+
+    let vk = sk.verifying_key();
+    let key_id = compute_pack_key_id(vk.as_bytes());
+    let mut header = Vec::with_capacity(64);
+    header.extend_from_slice(ADSPACK_MAGIC);
+    header.extend_from_slice(&64u32.to_le_bytes());
+    header.extend_from_slice(&0u32.to_le_bytes());
+    header.extend_from_slice(&key_id);
+    header.extend_from_slice(&(cbor_bytes.len() as u64).to_le_bytes());
+    header.extend_from_slice(&(compressed.len() as u64).to_le_bytes());
+    assert_eq!(header.len(), 64);
+
+    let mut sign_input = Vec::with_capacity(header.len() + compressed.len());
+    sign_input.extend_from_slice(&header);
+    sign_input.extend_from_slice(&compressed);
+    let sig = sk.sign(&sign_input);
+
+    let mut pack_bytes = Vec::with_capacity(sign_input.len() + 64);
+    pack_bytes.extend_from_slice(&header);
+    pack_bytes.extend_from_slice(&sig.to_bytes());
+    pack_bytes.extend_from_slice(&compressed);
+    pack_bytes
+}
+
+fn load_pack(pack_bytes: &[u8]) -> Arc<Pack> {
+    let sk = SigningKey::from_bytes(&[42u8; 32]);
+    let vk = sk.verifying_key();
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(vk.as_bytes()).unwrap();
+    Arc::new(Pack::from_bytes(pack_bytes, &trust, &PackLoadLimits::default()).unwrap())
+}
+
+fn email_plan() -> Arc<DetectionPlan> {
+    static PLAN: OnceLock<Arc<DetectionPlan>> = OnceLock::new();
+    Arc::clone(PLAN.get_or_init(|| {
+        let scoring = ScoringConfig {
+            prior: -3.0,
+            report_threshold: 0.5,
+            pattern_llr: 4.5,
+            field_weights: BTreeMap::new(),
+            context_weights: BTreeMap::new(),
+            left_ctx: 0,
+            right_ctx: 0,
+            full_cell_llr: 0.0,
+            field_token_weights: BTreeMap::new(),
+            peer_detector_weights: BTreeMap::new(),
+            high_recall_threshold: None,
+        };
+        let boundary = BoundaryRule::symmetric(BoundarySpec::WordAscii);
+        let normalizer = Normalizer::AsciiLower;
+        let validators: Vec<ValidatorSpec> = Vec::new();
+        let recognizer = RecognizerSpec::Regex;
+        let mask_val = ciborium::Value::serialized(&MaskConfig {
+            strategy: MaskStrategy::KeepFirst,
+            keep_first: 3,
+            keep_last: 0,
+            mask_char: '*',
+        })
+        .unwrap();
+
+        let det = cbor!({
+            "key" => "pii.email",
+            "version" => "1.0.0",
+            "severity" => "high",
+            "category" => "pii",
+            "jurisdiction" => "global",
+            "pattern" => r"[a-zA-Z0-9._%+-]{2,20}@[a-zA-Z0-9.-]{2,20}\.[a-zA-Z]{2,6}",
+            "capabilities_required" => [],
+            "boundary" => ciborium::Value::serialized(&boundary).unwrap(),
+            "normalizer" => ciborium::Value::serialized(&normalizer).unwrap(),
+            "normalizer_version" => 1u64,
+            "validators" => ciborium::Value::serialized(&validators).unwrap(),
+            "recognizer" => ciborium::Value::serialized(&recognizer).unwrap(),
+            "scoring" => ciborium::Value::serialized(&scoring).unwrap(),
+            "mask_default" => mask_val
+        })
+        .unwrap();
+
+        let bytes = build_signed_pack_bytes(&[det]);
+        let pack = load_pack(&bytes);
+        Arc::new(DetectionPlan::from_pack(pack, &BTreeSet::new()).unwrap())
+    }))
+}
+
+fn field_weighted_email_plan() -> Arc<DetectionPlan> {
+    let mut field_weights = BTreeMap::new();
+    field_weights.insert(String::from("email"), 2.0);
+    let scoring = ScoringConfig {
+        prior: -3.0,
+        report_threshold: 0.5,
+        pattern_llr: 2.5, // sigmoid(-0.5) = 0.377 < 0.5 without field weight; sigmoid(+1.5) = 0.817 >= 0.5 with "email"
+        field_weights,
+        context_weights: BTreeMap::new(),
+        left_ctx: 0,
+        right_ctx: 0,
+        full_cell_llr: 0.0,
+        field_token_weights: BTreeMap::new(),
+        peer_detector_weights: BTreeMap::new(),
+        high_recall_threshold: None,
+    };
+    let boundary = BoundaryRule::symmetric(BoundarySpec::WordAscii);
+    let normalizer = Normalizer::AsciiLower;
+    let validators: Vec<ValidatorSpec> = Vec::new();
+    let recognizer = RecognizerSpec::Regex;
+    let mask_val = ciborium::Value::serialized(&MaskConfig::redact('*')).unwrap();
+
+    let det = cbor!({
+        "key" => "pii.weighted_email",
+        "version" => "1.0.0",
+        "severity" => "medium",
+        "category" => "pii",
+        "jurisdiction" => "global",
+        "pattern" => r"[a-zA-Z0-9._%+-]{2,20}@[a-zA-Z0-9.-]{2,20}\.[a-zA-Z]{2,6}",
+        "capabilities_required" => [],
+        "boundary" => ciborium::Value::serialized(&boundary).unwrap(),
+        "normalizer" => ciborium::Value::serialized(&normalizer).unwrap(),
+        "normalizer_version" => 1u64,
+        "validators" => ciborium::Value::serialized(&validators).unwrap(),
+        "recognizer" => ciborium::Value::serialized(&recognizer).unwrap(),
+        "scoring" => ciborium::Value::serialized(&scoring).unwrap(),
+        "mask_default" => mask_val
+    })
+    .unwrap();
+
+    let bytes = build_signed_pack_bytes(&[det]);
+    let pack = load_pack(&bytes);
+    Arc::new(DetectionPlan::from_pack(pack, &BTreeSet::new()).unwrap())
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn build_zip(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut cd = Vec::new();
+
+    for &(name, data, deflate) in entries {
+        let lfh_offset = out.len() as u32;
+        let (method, compressed): (u16, Vec<u8>) = if deflate {
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
+            enc.write_all(data).unwrap();
+            (8, enc.finish().unwrap())
+        } else {
+            (0, data.to_vec())
+        };
+        let crc = crc32(data);
+        let name_bytes = name.as_bytes();
+
+        // Local file header
+        out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(&compressed);
+
+        // Central directory header
+        cd.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&method.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&crc.to_le_bytes());
+        cd.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+        cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&lfh_offset.to_le_bytes());
+        cd.extend_from_slice(name_bytes);
+    }
+
+    let cd_offset = out.len() as u32;
+    let cd_size = cd.len() as u32;
+    out.extend_from_slice(&cd);
+
+    // EOCD
+    let count = entries.len() as u16;
+    out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+fn tight_backpressure_governor() -> Arc<MemoryGovernor> {
+    let plan = MemoryPlan {
+        profile: MemoryProfile::Balanced,
+        host_ram_bytes: 64 * 1024 * 1024,
+        cgroup_v2_max_bytes: None,
+        effective_ceiling_bytes: 64 * 1024 * 1024,
+        total_budget_bytes: 4 * 1024 * 1024,
+        pools: PoolCapacities {
+            compute_scratch: 1024 * 1024,
+            chunk_slab_arena: 64 * 1024, // Very tight Pool B!
+            container_state: 512 * 1024,
+            findings_stream: 4 * 1024, // Very tight Pool D!
+        },
+        container_admission_slots: 2,
+        cpu_threads: 4,
+        io_threads: 2,
+    };
+    Arc::new(MemoryGovernor::from_plan(plan))
+}
+
+struct SlowDrainingSink {
+    inner: Arc<MemoryBackedResultSink>,
+    drain_delay: Duration,
+}
+
+impl ResultSink for SlowDrainingSink {
+    fn open_worker_writer(
+        &self,
+        worker_id: usize,
+    ) -> Result<Box<dyn WorkerResultWriter>, SinkError> {
+        let writer = self.inner.open_worker_writer(worker_id)?;
+        Ok(Box::new(SlowWorkerWriter {
+            inner: writer,
+            sink: Arc::clone(&self.inner),
+            delay: self.drain_delay,
+        }))
+    }
+
+    fn report_plugin_fault(&self, fault: PluginFaultSummary) -> Result<(), SinkError> {
+        self.inner.report_plugin_fault(fault)
+    }
+
+    fn progress_snapshot(&self) -> ScanProgressSnapshot {
+        self.inner.progress_snapshot()
+    }
+
+    fn finalize(&self) -> Result<ScanSummary, SinkError> {
+        self.inner.finalize()
+    }
+
+    fn close(&self) {
+        self.inner.close();
+    }
+
+    fn discard_staged_object(&self, object_id: u64) -> Result<(), SinkError> {
+        self.inner.discard_staged_object(object_id)
+    }
+}
+
+struct SlowWorkerWriter {
+    inner: Box<dyn WorkerResultWriter>,
+    sink: Arc<MemoryBackedResultSink>,
+    delay: Duration,
+}
+
+impl WorkerResultWriter for SlowWorkerWriter {
+    fn try_emit_batch(&mut self, batch: FindingBatch) -> Result<(), SinkError> {
+        self.inner.try_emit_batch(batch)
+    }
+
+    fn emit_batch(&mut self, batch: FindingBatch) -> Result<(), SinkError> {
+        self.inner.emit_batch(batch)
+    }
+
+    fn flush(&mut self) -> Result<(), SinkError> {
+        // Simulates slow sink persistence before releasing FindingsStream quota.
+        thread::sleep(self.delay);
+        self.inner.flush()?;
+        let _ = self.sink.drain_all();
+        Ok(())
+    }
+}
+
+#[test]
+fn no_deadlock_under_tight_findings_stream_backpressure_and_nested_archives() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    // Multiple small + medium text/JSON/CSV files + nested ZIP archives
+    let mut expected_emails = BTreeSet::new();
+
+    for i in 0..8 {
+        let email = format!("plain{i}@example.com");
+        expected_emails.insert(email.clone());
+        let mut content = format!("header line {i}\ncontact={email}\n");
+        content.push_str(&"x".repeat(20 * 1024)); // 20 KiB each -> forces Pool B contention on 64 KiB arena
+        fs::write(root.join(format!("notes_{i}.txt")), content).unwrap();
+    }
+
+    let json_email = "json.user@corp.org";
+    expected_emails.insert(json_email.to_owned());
+    fs::write(
+        root.join("users.json"),
+        format!(r#"[{{"id":1,"email":"{json_email}"}},{{"id":2,"note":"clean"}}]"#),
+    )
+    .unwrap();
+
+    let csv_email = "csv.owner@corp.org";
+    expected_emails.insert(csv_email.to_owned());
+    fs::write(
+        root.join("contacts.csv"),
+        format!("name,email\nAlice,{csv_email}\nBob,none\n"),
+    )
+    .unwrap();
+
+    // Large text file exceeding ChunkSlabArena (64 KiB) -> forces RandomAccess path
+    let large_email = "large.file@corp.org";
+    expected_emails.insert(large_email.to_owned());
+    let mut large_txt = format!("top={large_email}\n");
+    large_txt.push_str(&"z".repeat(120 * 1024));
+    fs::write(root.join("large.txt"), large_txt).unwrap();
+
+    // Nested ZIP: outer.zip -> inner.zip -> nested_secret.txt + outer.csv
+    let inner_email = "nested.zip@secret.io";
+    let outer_csv_email = "outer.zip.csv@secret.io";
+    expected_emails.insert(inner_email.to_owned());
+    expected_emails.insert(outer_csv_email.to_owned());
+
+    let inner_zip = build_zip(&[(
+        "nested_secret.txt",
+        format!("secret={inner_email}").as_bytes(),
+        true,
+    )]);
+    let outer_zip = build_zip(&[
+        ("inner.zip", &inner_zip, false),
+        (
+            "outer.csv",
+            format!("user,mail\nadmin,{outer_csv_email}\n").as_bytes(),
+            true,
+        ),
+    ]);
+    fs::write(root.join("bundle.zip"), outer_zip).unwrap();
+
+    let governor = tight_backpressure_governor();
+    let telemetry = Arc::new(ads_sink::TelemetryTracker::new());
+    let mem_sink = Arc::new(MemoryBackedResultSink::with_telemetry(
+        Arc::clone(&governor),
+        Arc::clone(&telemetry),
+    ));
+
+    // Background drainer simulating slow consumer draining FindingsStream
+    let drainer_stop = Arc::new(AtomicBool::new(false));
+    let drainer_sink = Arc::clone(&mem_sink);
+    let drainer_flag = Arc::clone(&drainer_stop);
+    let drainer = thread::spawn(move || {
+        while !drainer_flag.load(Ordering::Relaxed) {
+            let _ = drainer_sink.drain_one();
+            thread::sleep(Duration::from_millis(2));
+        }
+        let _ = drainer_sink.drain_all();
+    });
+
+    let slow_sink: Arc<dyn ResultSink> = Arc::new(SlowDrainingSink {
+        inner: Arc::clone(&mem_sink),
+        drain_delay: Duration::from_millis(3),
+    });
+
+    let source = FsDataSource::new(FsDiscoveryConfig::new(vec![root.to_path_buf()])).unwrap();
+    let plan = email_plan();
+    let registry = Arc::new(ExtractorRegistry::with_builtin_extractors());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let master_key = [0x5Au8; 32];
+
+    let config = PipelineConfig {
+        io_threads: 2,
+        cpu_threads: 4,
+        memory_profile: MemoryProfile::Balanced,
+        scan_profile: ScanProfile::Balanced,
+        read_plan: ReadPlan::Full,
+        include_raw_values: IncludeRawValues::Enabled,
+        master_key,
+        anti_bomb_limits: AntiBombLimits::default(),
+        queue_capacity: 4,
+        active_telemetry_threshold_bytes: 1024 * 1024,
+    };
+    let pipeline = ScanPipeline::new(config);
+
+    let started = Instant::now();
+    let report = pipeline
+        .run(
+            &source,
+            Arc::clone(&plan),
+            registry,
+            Arc::clone(&governor),
+            slow_sink,
+            Arc::clone(&telemetry),
+            cancel,
+        )
+        .expect("pipeline must complete without deadlock");
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "pipeline took suspiciously long: {:?}",
+        started.elapsed()
+    );
+
+    drainer_stop.store(true, Ordering::Relaxed);
+    drainer.join().unwrap();
+
+    assert_eq!(report.io_threads_spawned, 2);
+    assert_eq!(report.cpu_threads_spawned, 4);
+    assert_eq!(report.worker_threads_spawned, 6);
+
+    let summary = mem_sink.finalize().unwrap();
+    assert_eq!(summary.affected_objects, 12);
+    assert_eq!(summary.errored_objects, 0);
+    assert!((summary.byte_progress_ratio - 1.0).abs() < 1e-9);
+
+    let findings = mem_sink.indexed_findings();
+    let actual_raw: BTreeSet<String> = findings
+        .iter()
+        .filter_map(|f| f.raw_value.clone())
+        .collect();
+    assert_eq!(actual_raw, expected_emails);
+
+    // Verify nested archive locator chain (`bundle.zip` -> `inner.zip` -> `nested_secret.txt`)
+    let nested_finding = findings
+        .iter()
+        .find(|f| f.raw_value.as_deref() == Some(inner_email))
+        .expect("nested zip finding");
+    assert!(matches!(
+        nested_finding.locator.segments.as_slice(),
+        [
+            LocatorSegment::ArchiveEntry { path: p1 },
+            LocatorSegment::ArchiveEntry { path: p2 },
+            LocatorSegment::FileByteRange { .. }
+        ] if p1 == "inner.zip" && p2 == "nested_secret.txt"
+    ));
+
+    // Verify Pool B & Pool D completely returned to 0 used bytes
+    let stats = governor.all_pool_stats();
+    assert_eq!(stats.chunk_slab_arena.used_bytes, 0);
+    assert_eq!(stats.findings_stream.used_bytes, 0);
+}
+
+#[test]
+fn embedded_udf_runs_synchronously_with_zero_background_threads() {
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("sample.txt"),
+        "Contact Alice@Example.COM for details.",
+    )
+    .unwrap();
+
+    let governor = Arc::new(MemoryGovernor::new(
+        MemoryProfile::EmbeddedUdf {
+            explicit_budget_bytes: Some(8 * 1024 * 1024),
+        },
+        64 * 1024 * 1024,
+        None,
+        4,
+    ));
+    let telemetry = Arc::new(ads_sink::TelemetryTracker::new());
+    let sink = Arc::new(MemoryBackedResultSink::with_telemetry(
+        Arc::clone(&governor),
+        Arc::clone(&telemetry),
+    ));
+
+    let source = FsDataSource::new(FsDiscoveryConfig::new(vec![dir.path().to_path_buf()])).unwrap();
+    let plan = email_plan();
+    let registry = Arc::new(ExtractorRegistry::with_builtin_extractors());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let master_key = [0x11u8; 32];
+
+    let config = PipelineConfig {
+        io_threads: 4, // Must be ignored in EmbeddedUdf!
+        cpu_threads: 8, // Must be ignored in EmbeddedUdf!
+        memory_profile: MemoryProfile::EmbeddedUdf {
+            explicit_budget_bytes: Some(8 * 1024 * 1024),
+        },
+        include_raw_values: IncludeRawValues::Disabled,
+        master_key,
+        ..PipelineConfig::default()
+    };
+
+    let report = ScanPipeline::new(config)
+        .run(
+            &source,
+            plan,
+            registry,
+            governor,
+            sink.clone(),
+            telemetry,
+            cancel,
+        )
+        .unwrap();
+
+    assert_eq!(report.worker_threads_spawned, 0);
+    assert_eq!(report.io_threads_spawned, 0);
+    assert_eq!(report.cpu_threads_spawned, 0);
+
+    let summary = sink.finalize().unwrap();
+    assert_eq!(summary.affected_objects, 1);
+    assert_eq!(summary.total_occurrences, 1);
+
+    let findings = sink.indexed_findings();
+    assert_eq!(findings.len(), 1);
+    let f = &findings[0];
+    assert_eq!(f.detector_key, "pii.email");
+    assert_eq!(f.raw_value, None);
+    assert_eq!(
+        f.masked_preview,
+        mask_preview("Alice@Example.COM", &MaskConfig::keep_first(3, '*'))
+    );
+    let expected_hmac = compute_value_hmac(
+        &master_key,
+        &compute_key_id(&master_key),
+        "pii.email",
+        1,
+        b"alice@example.com",
+    );
+    assert_eq!(f.value_hmac, expected_hmac);
+}
+
+fn build_large_json_payload(records: usize) -> Vec<u8> {
+    let mut s = String::from("[");
+    for i in 0..records {
+        if i > 0 {
+            s.push(',');
+        }
+        let _ = write!(
+            s,
+            r#"{{"id":{i},"email":"user{i}@example.com","note":"record payload {i:04}"}}"#
+        );
+    }
+    s.push(']');
+    s.into_bytes()
+}
+
+#[test]
+fn stdin_data_source_full_and_fast_scan_through_pipeline() {
+    let payload = build_large_json_payload(400);
+    assert!(payload.len() > 24 * 1024);
+
+    // 1. Full scan
+    let governor_full = Arc::new(MemoryGovernor::new(
+        MemoryProfile::Balanced,
+        128 * 1024 * 1024,
+        None,
+        2,
+    ));
+    let telemetry_full = Arc::new(ads_sink::TelemetryTracker::new());
+    let sink_full = Arc::new(MemoryBackedResultSink::with_telemetry(
+        Arc::clone(&governor_full),
+        Arc::clone(&telemetry_full),
+    ));
+    let source_full = StdinDataSource::from_reader(Cursor::new(payload.clone()));
+    let pipeline_full = ScanPipeline::new(PipelineConfig {
+        io_threads: 1,
+        cpu_threads: 2,
+        read_plan: ReadPlan::Full,
+        ..PipelineConfig::default()
+    });
+
+    pipeline_full
+        .run(
+            &source_full,
+            email_plan(),
+            Arc::new(ExtractorRegistry::with_builtin_extractors()),
+            governor_full,
+            sink_full.clone(),
+            telemetry_full,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+
+    let summary_full = sink_full.finalize().unwrap();
+    assert_eq!(summary_full.affected_objects, 1);
+    assert_eq!(summary_full.total_occurrences, 400);
+    let obj_full = &sink_full.indexed_objects()[0];
+    assert_eq!(obj_full.uri, "stdin://-");
+    assert_eq!(obj_full.total_bytes, 0);
+    assert!(!obj_full.estimated);
+    assert!(!obj_full.object_flags.contains(ObjectFlags::FAST_SCANNED));
+    assert_eq!(obj_full.format.as_deref(), Some("json"));
+
+    // 2. FastScan
+    let governor_fast = Arc::new(MemoryGovernor::new(
+        MemoryProfile::Balanced,
+        128 * 1024 * 1024,
+        None,
+        2,
+    ));
+    let telemetry_fast = Arc::new(ads_sink::TelemetryTracker::new());
+    let sink_fast = Arc::new(MemoryBackedResultSink::with_telemetry(
+        Arc::clone(&governor_fast),
+        Arc::clone(&telemetry_fast),
+    ));
+    let source_fast = StdinDataSource::from_reader(Cursor::new(payload));
+    let pipeline_fast = ScanPipeline::new(PipelineConfig {
+        io_threads: 1,
+        cpu_threads: 2,
+        read_plan: ReadPlan::FastScan {
+            seed: 7,
+            num_windows: 2,
+            window_size: 8192,
+        },
+        ..PipelineConfig::default()
+    });
+
+    pipeline_fast
+        .run(
+            &source_fast,
+            email_plan(),
+            Arc::new(ExtractorRegistry::with_builtin_extractors()),
+            governor_fast,
+            sink_fast.clone(),
+            telemetry_fast,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+
+    let summary_fast = sink_fast.finalize().unwrap();
+    assert_eq!(summary_fast.affected_objects, 1);
+    assert!(summary_fast.total_occurrences > 0);
+    assert!(summary_fast.total_occurrences < 400);
+    let obj_fast = &sink_fast.indexed_objects()[0];
+    assert_eq!(obj_fast.uri, "stdin://-");
+    assert_eq!(obj_fast.total_bytes, 0);
+    assert!(obj_fast.estimated);
+    assert!(obj_fast.object_flags.contains(ObjectFlags::FAST_SCANNED));
+}
+
+#[cfg(target_os = "linux")]
+fn read_current_thread_stat_nice_and_policy() -> Option<String> {
+    // `/proc/thread-self/stat` contains `(comm) state ppid ... priority nice ...` without requiring `unsafe`.
+    let content = fs::read_to_string("/proc/thread-self/stat").ok()?;
+    let rparen = content.rfind(')')?;
+    let fields: Vec<&str> = content[rparen + 2..].split_whitespace().collect();
+    // field[16] is nice (0-indexed after state at index 0), field[38] is policy
+    let nice = fields.get(16).copied().unwrap_or("");
+    let policy = fields.get(38).copied().unwrap_or("");
+    Some(format!("{nice}:{policy}"))
+}
+
+#[test]
+fn quiet_profile_preserves_caller_priority_and_delivers_all_findings() {
+    let dir = TempDir::new().unwrap();
+    for i in 0..6 {
+        fs::write(
+            dir.path().join(format!("q{i}.txt")),
+            format!("quiet{i}@example.com"),
+        )
+        .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    let caller_before = read_current_thread_stat_nice_and_policy();
+
+    let governor = Arc::new(MemoryGovernor::new(
+        MemoryProfile::Quiet,
+        128 * 1024 * 1024,
+        None,
+        4,
+    ));
+    let telemetry = Arc::new(ads_sink::TelemetryTracker::new());
+    let sink = Arc::new(MemoryBackedResultSink::with_telemetry(
+        Arc::clone(&governor),
+        Arc::clone(&telemetry),
+    ));
+
+    let source = FsDataSource::new(FsDiscoveryConfig::new(vec![dir.path().to_path_buf()])).unwrap();
+    let pipeline = ScanPipeline::new(PipelineConfig {
+        io_threads: 2,
+        cpu_threads: 2,
+        memory_profile: MemoryProfile::Quiet,
+        include_raw_values: IncludeRawValues::Enabled,
+        ..PipelineConfig::default()
+    });
+
+    let report = pipeline
+        .run(
+            &source,
+            email_plan(),
+            Arc::new(ExtractorRegistry::with_builtin_extractors()),
+            governor,
+            sink.clone(),
+            telemetry,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        caller_before,
+        read_current_thread_stat_nice_and_policy(),
+        "caller thread scheduling/nice must never change under Quiet"
+    );
+
+    assert_eq!(report.worker_threads_spawned, 4);
+    let summary = sink.finalize().unwrap();
+    assert_eq!(summary.affected_objects, 6);
+    assert_eq!(summary.total_occurrences, 6);
+}
+
+struct MockRecordStreamSource {
+    batches: Vec<Vec<OwnedRecordField>>,
+}
+
+struct MockBatchReader {
+    batches: std::vec::IntoIter<Vec<OwnedRecordField>>,
+}
+
+impl RecordBatchReader for MockBatchReader {
+    fn next_batch(&mut self) -> Result<Option<Vec<OwnedRecordField>>, DataSourceError> {
+        Ok(self.batches.next())
+    }
+}
+
+impl DataSource for MockRecordStreamSource {
+    fn source_id(&self) -> &'static str {
+        "mock-db"
+    }
+
+    fn discover(
+        &self,
+        cancel: &dyn Fn() -> bool,
+        emit: &mut dyn FnMut(DiscoveryEvent) -> bool,
+    ) -> Result<(), DataSourceError> {
+        if cancel() {
+            return Err(DataSourceError::Cancelled);
+        }
+        let obj = DiscoveredObject {
+            uri: String::from("db://users/public.accounts"),
+            source_id: String::from("mock-db"),
+            file_name: None,
+            extension: None,
+            mime_hint: None,
+            total_bytes: 0,
+            source_fingerprint: None,
+            opaque_key: String::from("accounts"),
+        };
+        let _ = emit(DiscoveryEvent::Object(obj));
+        Ok(())
+    }
+
+    fn open(&self, _object: &DiscoveredObject) -> Result<OpenedObject, DataSourceError> {
+        Ok(OpenedObject::RecordStream(Box::new(MockBatchReader {
+            batches: self.batches.clone().into_iter(),
+        })))
+    }
+}
+
+#[test]
+fn record_stream_source_scans_batches_and_activates_field_weights() {
+    let source = MockRecordStreamSource {
+        batches: vec![
+            vec![
+                OwnedRecordField::new(
+                    "comment",
+                    "ignore@example.com",
+                    vec![LocatorSegment::DbCell {
+                        table: String::from("accounts"),
+                        pk_hash: [1u8; 16],
+                        column: String::from("comment"),
+                    }],
+                ),
+                OwnedRecordField::new(
+                    "email",
+                    "hit1@example.com",
+                    vec![LocatorSegment::DbCell {
+                        table: String::from("accounts"),
+                        pk_hash: [1u8; 16],
+                        column: String::from("email"),
+                    }],
+                ),
+            ],
+            vec![OwnedRecordField::new(
+                "email",
+                "hit2@example.com",
+                vec![LocatorSegment::DbCell {
+                    table: String::from("accounts"),
+                    pk_hash: [2u8; 16],
+                    column: String::from("email"),
+                }],
+            )],
+        ],
+    };
+
+    let plan = field_weighted_email_plan();
+    let governor = Arc::new(MemoryGovernor::new(
+        MemoryProfile::Balanced,
+        64 * 1024 * 1024,
+        None,
+        2,
+    ));
+    let telemetry = Arc::new(ads_sink::TelemetryTracker::new());
+    let sink = Arc::new(MemoryBackedResultSink::with_telemetry(
+        Arc::clone(&governor),
+        Arc::clone(&telemetry),
+    ));
+
+    let pipeline = ScanPipeline::new(PipelineConfig {
+        io_threads: 1,
+        cpu_threads: 2,
+        include_raw_values: IncludeRawValues::Enabled,
+        ..PipelineConfig::default()
+    });
+
+    pipeline
+        .run(
+            &source,
+            plan,
+            Arc::new(ExtractorRegistry::with_builtin_extractors()),
+            governor,
+            sink.clone(),
+            telemetry,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+
+    let summary = sink.finalize().unwrap();
+    assert_eq!(summary.affected_objects, 1);
+    assert_eq!(summary.total_occurrences, 2);
+
+    let findings = sink.indexed_findings();
+    let found_raw: BTreeSet<String> = findings
+        .iter()
+        .filter_map(|f| f.raw_value.clone())
+        .collect();
+    assert_eq!(
+        found_raw,
+        BTreeSet::from([
+            String::from("hit1@example.com"),
+            String::from("hit2@example.com")
+        ])
+    );
+}
+
+struct PostCommitEscalatingExtractor;
+
+impl FormatExtractor for PostCommitEscalatingExtractor {
+    fn capabilities(&self) -> ExtractorCapabilities {
+        ExtractorCapabilities::new("test.tier1.postcommit", "customfmt", ExtractorTier::BuiltinFast)
+            .with_extensions(["cfmt"])
+    }
+
+    fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
+        if info.effective_extension() == Some("cfmt") {
+            ProbeMatch::ExtensionOnly
+        } else {
+            ProbeMatch::None
+        }
+    }
+
+    fn extract(
+        &self,
+        _input: &mut ExtractInput<'_>,
+        _ctx: &ExtractContext<'_>,
+        emitter: &mut AttemptEmitter<'_>,
+    ) -> Result<ExtractOutcome, ExtractError> {
+        emitter.mark_committed()?;
+        // Emit enough findings to trigger mid-stream `emit_batch` under a 4 KiB FindingsStream.
+        for i in 0..24 {
+            emitter.emit(ExtractEvent::TextChunk {
+                text: format!("stale{i}@example.com").into(),
+                locator_segments: vec![LocatorSegment::FileByteRange { start: 0, end: 18 }],
+                base_offset: Some(0),
+                encoding: Some(String::from("UTF-8")),
+            })?;
+        }
+        Ok(ExtractOutcome::Escalate(EscalateReason::CorruptStructure(
+            String::from("mid_stream_corrupt"),
+        )))
+    }
+}
+
+struct Tier2Extractor;
+
+impl FormatExtractor for Tier2Extractor {
+    fn capabilities(&self) -> ExtractorCapabilities {
+        ExtractorCapabilities::new("test.tier2.ok", "customfmt", ExtractorTier::BuiltinStandard)
+            .with_extensions(["cfmt"])
+    }
+
+    fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
+        if info.effective_extension() == Some("cfmt") {
+            ProbeMatch::ExtensionOnly
+        } else {
+            ProbeMatch::None
+        }
+    }
+
+    fn extract(
+        &self,
+        _input: &mut ExtractInput<'_>,
+        _ctx: &ExtractContext<'_>,
+        emitter: &mut AttemptEmitter<'_>,
+    ) -> Result<ExtractOutcome, ExtractError> {
+        emitter.mark_committed()?;
+        emitter.emit(ExtractEvent::TextChunk {
+            text: "clean_tier2@example.com".into(),
+            locator_segments: vec![LocatorSegment::FileByteRange { start: 0, end: 23 }],
+            base_offset: Some(0),
+            encoding: Some(String::from("UTF-8")),
+        })?;
+        Ok(ExtractOutcome::Completed {
+            estimated: false,
+            encoding: Some(String::from("UTF-8")),
+        })
+    }
+}
+
+#[test]
+fn post_commit_escalation_discards_staged_findings_and_completes_on_tier2() {
+    let dir = TempDir::new().unwrap();
+    // Large enough (> 256 KiB) to ensure RandomAccess path flushes mid-stream under tight FindingsStream
+    let mut payload = b"header\n".to_vec();
+    payload.resize(300 * 1024, b' ');
+    fs::write(dir.path().join("doc.cfmt"), payload).unwrap();
+
+    let mut registry = ExtractorRegistry::new();
+    registry.register(Arc::new(PostCommitEscalatingExtractor));
+    registry.register(Arc::new(Tier2Extractor));
+
+    let governor = tight_backpressure_governor();
+    let telemetry = Arc::new(ads_sink::TelemetryTracker::new());
+    let mem_sink = Arc::new(MemoryBackedResultSink::with_telemetry(
+        Arc::clone(&governor),
+        Arc::clone(&telemetry),
+    ));
+
+    // Drain in the background so mid-stream Tier-1 batches actually hit the sink before discard.
+    let stop_drain = Arc::new(AtomicBool::new(false));
+    let drain_sink = Arc::clone(&mem_sink);
+    let drain_flag = Arc::clone(&stop_drain);
+    let drainer = thread::spawn(move || {
+        while !drain_flag.load(Ordering::Relaxed) {
+            let _ = drain_sink.drain_one();
+            thread::sleep(Duration::from_millis(1));
+        }
+        let _ = drain_sink.drain_all();
+    });
+
+    let source = FsDataSource::new(FsDiscoveryConfig::new(vec![dir.path().to_path_buf()])).unwrap();
+
+    let report = ScanPipeline::new(PipelineConfig {
+        io_threads: 1,
+        cpu_threads: 1,
+        include_raw_values: IncludeRawValues::Enabled,
+        ..PipelineConfig::default()
+    })
+    .run(
+        &source,
+        email_plan(),
+        Arc::new(registry),
+        governor,
+        mem_sink.clone(),
+        telemetry,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+
+    stop_drain.store(true, Ordering::Relaxed);
+    drainer.join().unwrap();
+
+    assert_eq!(
+        report.findings_emitted, 1,
+        "discarded Tier-1 findings must not remain in PipelineRunReport::findings_emitted"
+    );
+
+    let summary = mem_sink.finalize().unwrap();
+    assert_eq!(summary.affected_objects, 1);
+    assert_eq!(summary.total_occurrences, 1);
+    let findings = mem_sink.indexed_findings();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(
+        findings[0].raw_value.as_deref(),
+        Some("clean_tier2@example.com")
+    );
+}
+
+struct DiscoveryErrorAndValidSource {
+    good_bytes: Vec<u8>,
+}
+
+impl DataSource for DiscoveryErrorAndValidSource {
+    fn source_id(&self) -> &'static str {
+        "mixed"
+    }
+
+    fn discover(
+        &self,
+        _cancel: &dyn Fn() -> bool,
+        emit: &mut dyn FnMut(DiscoveryEvent) -> bool,
+    ) -> Result<(), DataSourceError> {
+        let _ = emit(DiscoveryEvent::Error {
+            uri: String::from("mixed://forbidden"),
+            source_id: String::from("mixed"),
+            bytes: 128,
+            error_kind: ErrorKind::PermissionDenied,
+            message: String::from("access denied"),
+        });
+        let _ = emit(DiscoveryEvent::SkippedPreScan {
+            bytes: 64,
+            reason: SkipReason::PreScanFiltered,
+        });
+        let _ = emit(DiscoveryEvent::Object(DiscoveredObject {
+            uri: String::from("mixed://good.txt"),
+            source_id: String::from("mixed"),
+            file_name: Some(String::from("good.txt")),
+            extension: Some(String::from("txt")),
+            mime_hint: None,
+            total_bytes: self.good_bytes.len() as u64,
+            source_fingerprint: None,
+            opaque_key: String::from("good.txt"),
+        }));
+        Ok(())
+    }
+
+    fn open(&self, object: &DiscoveredObject) -> Result<OpenedObject, DataSourceError> {
+        if object.opaque_key == "good.txt" {
+            Ok(OpenedObject::RandomAccess(Arc::new(self.good_bytes.clone())))
+        } else {
+            Err(DataSourceError::Io(String::from("missing")))
+        }
+    }
+}
+
+#[test]
+fn discovery_error_emits_errored_summary_without_aborting_scan() {
+    let source = DiscoveryErrorAndValidSource {
+        good_bytes: b"ok@example.com".to_vec(),
+    };
+    let governor = Arc::new(MemoryGovernor::new(
+        MemoryProfile::Balanced,
+        64 * 1024 * 1024,
+        None,
+        2,
+    ));
+    let telemetry = Arc::new(ads_sink::TelemetryTracker::new());
+    let sink = Arc::new(MemoryBackedResultSink::with_telemetry(
+        Arc::clone(&governor),
+        Arc::clone(&telemetry),
+    ));
+
+    ScanPipeline::new(PipelineConfig {
+        io_threads: 1,
+        cpu_threads: 2,
+        ..PipelineConfig::default()
+    })
+    .run(
+        &source,
+        email_plan(),
+        Arc::new(ExtractorRegistry::with_builtin_extractors()),
+        governor,
+        sink.clone(),
+        telemetry,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+
+    let summary = sink.finalize().unwrap();
+    assert_eq!(summary.affected_objects, 1);
+    assert_eq!(summary.errored_objects, 1);
+    assert_eq!(summary.stats.skipped_pre_scan.count, 1);
+    assert_eq!(summary.stats.skipped_pre_scan.bytes, 64);
+    assert!((summary.byte_progress_ratio - 1.0).abs() < 1e-9);
+
+    let indexed = sink.indexed_objects();
+    let errored: &ObjectScanSummary = indexed
+        .iter()
+        .find(|o| o.uri == "mixed://forbidden")
+        .expect("errored summary must be emitted");
+    assert_eq!(errored.status, ObjectStatus::Errored);
+    assert_eq!(errored.error_kind, Some(ErrorKind::PermissionDenied));
+}
+
+#[test]
+fn closed_sink_and_cancellation_terminate_cleanly_without_hang() {
+    let dir = TempDir::new().unwrap();
+    for i in 0..10 {
+        fs::write(
+            dir.path().join(format!("c{i}.txt")),
+            format!("cancel{i}@example.com"),
+        )
+        .unwrap();
+    }
+    let source = FsDataSource::new(FsDiscoveryConfig::new(vec![dir.path().to_path_buf()])).unwrap();
+
+    // 1. Pre-cancelled
+    let governor1 = Arc::new(MemoryGovernor::new(
+        MemoryProfile::Balanced,
+        64 * 1024 * 1024,
+        None,
+        2,
+    ));
+    let telemetry1 = Arc::new(ads_sink::TelemetryTracker::new());
+    let sink1 = Arc::new(MemoryBackedResultSink::with_telemetry(
+        Arc::clone(&governor1),
+        Arc::clone(&telemetry1),
+    ));
+    let cancel1 = Arc::new(AtomicBool::new(true));
+    let err1 = ScanPipeline::new(PipelineConfig {
+        io_threads: 2,
+        cpu_threads: 2,
+        ..PipelineConfig::default()
+    })
+    .run(
+        &source,
+        email_plan(),
+        Arc::new(ExtractorRegistry::with_builtin_extractors()),
+        governor1,
+        sink1,
+        telemetry1,
+        cancel1,
+    )
+    .unwrap_err();
+    assert!(matches!(err1, PipelineError::Cancelled));
+
+    // 2. Sink closed
+    let governor2 = Arc::new(MemoryGovernor::new(
+        MemoryProfile::Balanced,
+        64 * 1024 * 1024,
+        None,
+        2,
+    ));
+    let telemetry2 = Arc::new(ads_sink::TelemetryTracker::new());
+    let sink2 = Arc::new(MemoryBackedResultSink::with_telemetry(
+        Arc::clone(&governor2),
+        Arc::clone(&telemetry2),
+    ));
+    sink2.close();
+    let err2 = ScanPipeline::new(PipelineConfig {
+        io_threads: 2,
+        cpu_threads: 2,
+        ..PipelineConfig::default()
+    })
+    .run(
+        &source,
+        email_plan(),
+        Arc::new(ExtractorRegistry::with_builtin_extractors()),
+        governor2,
+        sink2,
+        telemetry2,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap_err();
+    assert!(matches!(err2, PipelineError::Sink(SinkError::Closed)));
+}
+
+#[test]
+fn cancellation_during_slow_sink_backpressure_terminates_cleanly() {
+    let dir = TempDir::new().unwrap();
+    for i in 0..8 {
+        fs::write(
+            dir.path().join(format!("b{i}.txt")),
+            format!("backpressure{i}@example.com"),
+        )
+        .unwrap();
+    }
+    let source = FsDataSource::new(FsDiscoveryConfig::new(vec![dir.path().to_path_buf()])).unwrap();
+
+    let governor = tight_backpressure_governor();
+    let telemetry = Arc::new(ads_sink::TelemetryTracker::new());
+    let mem_sink = Arc::new(MemoryBackedResultSink::with_telemetry(
+        Arc::clone(&governor),
+        Arc::clone(&telemetry),
+    ));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_trigger = Arc::clone(&cancel);
+    let sink_closer = Arc::clone(&mem_sink);
+
+    let trigger = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(20));
+        cancel_trigger.store(true, Ordering::Relaxed);
+        sink_closer.close();
+    });
+
+    let res = ScanPipeline::new(PipelineConfig {
+        io_threads: 2,
+        cpu_threads: 2,
+        queue_capacity: 2,
+        ..PipelineConfig::default()
+    })
+    .run(
+        &source,
+        email_plan(),
+        Arc::new(ExtractorRegistry::with_builtin_extractors()),
+        governor,
+        mem_sink,
+        telemetry,
+        cancel,
+    );
+    trigger.join().unwrap();
+    assert!(matches!(
+        res,
+        Err(PipelineError::Cancelled | PipelineError::Sink(SinkError::Closed))
+    ));
+}
+
+struct ObservingSink {
+    inner: Arc<MemoryBackedResultSink>,
+    telemetry: Arc<ads_sink::TelemetryTracker>,
+    active_seen: Arc<AtomicUsize>,
+}
+
+impl ResultSink for ObservingSink {
+    fn open_worker_writer(
+        &self,
+        worker_id: usize,
+    ) -> Result<Box<dyn WorkerResultWriter>, SinkError> {
+        let w = self.inner.open_worker_writer(worker_id)?;
+        Ok(Box::new(ObservingWriter {
+            inner: w,
+            telemetry: Arc::clone(&self.telemetry),
+            active_seen: Arc::clone(&self.active_seen),
+        }))
+    }
+
+    fn report_plugin_fault(&self, fault: PluginFaultSummary) -> Result<(), SinkError> {
+        self.inner.report_plugin_fault(fault)
+    }
+
+    fn progress_snapshot(&self) -> ScanProgressSnapshot {
+        self.inner.progress_snapshot()
+    }
+
+    fn finalize(&self) -> Result<ScanSummary, SinkError> {
+        self.inner.finalize()
+    }
+
+    fn close(&self) {
+        self.inner.close();
+    }
+}
+
+struct ObservingWriter {
+    inner: Box<dyn WorkerResultWriter>,
+    telemetry: Arc<ads_sink::TelemetryTracker>,
+    active_seen: Arc<AtomicUsize>,
+}
+
+impl WorkerResultWriter for ObservingWriter {
+    fn try_emit_batch(&mut self, batch: FindingBatch) -> Result<(), SinkError> {
+        if !self.telemetry.active_objects().is_empty() {
+            self.active_seen.fetch_add(1, Ordering::Relaxed);
+        }
+        self.inner.try_emit_batch(batch)
+    }
+
+    fn emit_batch(&mut self, batch: FindingBatch) -> Result<(), SinkError> {
+        if !self.telemetry.active_objects().is_empty() {
+            self.active_seen.fetch_add(1, Ordering::Relaxed);
+        }
+        self.inner.emit_batch(batch)
+    }
+
+    fn flush(&mut self) -> Result<(), SinkError> {
+        self.inner.flush()
+    }
+}
+
+#[test]
+fn active_object_threshold_registers_large_files_and_cleans_up_on_finish() {
+    let dir = TempDir::new().unwrap();
+    let active_checked = Arc::new(AtomicUsize::new(0));
+    let mut big = String::from("big@example.com\n");
+    big.push_str(&"a".repeat(256 * 1024));
+    fs::write(dir.path().join("big.txt"), big).unwrap();
+
+    let governor = Arc::new(MemoryGovernor::new(
+        MemoryProfile::Balanced,
+        64 * 1024 * 1024,
+        None,
+        2,
+    ));
+    let telemetry = Arc::new(ads_sink::TelemetryTracker::new());
+    let mem_sink = Arc::new(MemoryBackedResultSink::with_telemetry(
+        Arc::clone(&governor),
+        Arc::clone(&telemetry),
+    ));
+
+    let obs_sink: Arc<dyn ResultSink> = Arc::new(ObservingSink {
+        inner: Arc::clone(&mem_sink),
+        telemetry: Arc::clone(&telemetry),
+        active_seen: Arc::clone(&active_checked),
+    });
+
+    let source = FsDataSource::new(FsDiscoveryConfig::new(vec![dir.path().to_path_buf()])).unwrap();
+    ScanPipeline::new(PipelineConfig {
+        io_threads: 1,
+        cpu_threads: 1,
+        active_telemetry_threshold_bytes: 64 * 1024,
+        ..PipelineConfig::default()
+    })
+    .run(
+        &source,
+        email_plan(),
+        Arc::new(ExtractorRegistry::with_builtin_extractors()),
+        governor,
+        obs_sink,
+        Arc::clone(&telemetry),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+
+    assert!(active_checked.load(Ordering::Relaxed) > 0);
+    assert_eq!(telemetry.active_objects(), []);
+    let summary = mem_sink.finalize().unwrap();
+    assert_eq!(summary.affected_objects, 1);
+}
+
+struct PanickingOpenSource;
+
+impl DataSource for PanickingOpenSource {
+    fn source_id(&self) -> &'static str {
+        "panic-open"
+    }
+
+    fn discover(
+        &self,
+        _cancel: &dyn Fn() -> bool,
+        emit: &mut dyn FnMut(DiscoveryEvent) -> bool,
+    ) -> Result<(), DataSourceError> {
+        let _ = emit(DiscoveryEvent::Object(DiscoveredObject {
+            uri: String::from("panic://item"),
+            source_id: String::from("panic-open"),
+            file_name: Some(String::from("item.txt")),
+            extension: Some(String::from("txt")),
+            mime_hint: None,
+            total_bytes: 10,
+            source_fingerprint: None,
+            opaque_key: String::from("item"),
+        }));
+        Ok(())
+    }
+
+    fn open(&self, _object: &DiscoveredObject) -> Result<OpenedObject, DataSourceError> {
+        panic!("simulated I/O worker panic");
+    }
+}
+
+#[test]
+fn io_worker_panic_is_reported_as_worker_panicked() {
+    let governor = Arc::new(MemoryGovernor::new(
+        MemoryProfile::Balanced,
+        64 * 1024 * 1024,
+        None,
+        2,
+    ));
+    let telemetry = Arc::new(ads_sink::TelemetryTracker::new());
+    let sink = Arc::new(MemoryBackedResultSink::with_telemetry(
+        Arc::clone(&governor),
+        Arc::clone(&telemetry),
+    ));
+
+    let err = ScanPipeline::new(PipelineConfig {
+        io_threads: 1,
+        cpu_threads: 1,
+        ..PipelineConfig::default()
+    })
+    .run(
+        &PanickingOpenSource,
+        email_plan(),
+        Arc::new(ExtractorRegistry::with_builtin_extractors()),
+        governor,
+        sink,
+        telemetry,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap_err();
+
+    assert!(
+        matches!(err, PipelineError::WorkerPanicked(_)),
+        "expected WorkerPanicked, got {err:?}"
+    );
+}
+
+struct SlowDiscoverySource {
+    discovered_count: Arc<AtomicUsize>,
+}
+
+impl DataSource for SlowDiscoverySource {
+    fn source_id(&self) -> &'static str {
+        "slow-disc"
+    }
+
+    fn discover(
+        &self,
+        cancel: &dyn Fn() -> bool,
+        emit: &mut dyn FnMut(DiscoveryEvent) -> bool,
+    ) -> Result<(), DataSourceError> {
+        for i in 0..100 {
+            if cancel() {
+                return Err(DataSourceError::Cancelled);
+            }
+            self.discovered_count.fetch_add(1, Ordering::Relaxed);
+            let ok = emit(DiscoveryEvent::Object(DiscoveredObject {
+                uri: format!("slow://{i}.txt"),
+                source_id: String::from("slow-disc"),
+                file_name: Some(format!("{i}.txt")),
+                extension: Some(String::from("txt")),
+                mime_hint: None,
+                total_bytes: 16,
+                source_fingerprint: None,
+                opaque_key: format!("{i}.txt"),
+            }));
+            if !ok {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
+
+    fn open(&self, _object: &DiscoveredObject) -> Result<OpenedObject, DataSourceError> {
+        Ok(OpenedObject::RandomAccess(Arc::new(b"a@example.com   ".to_vec())))
+    }
+}
+
+#[test]
+fn fatal_worker_error_aborts_slow_discovery_immediately() {
+    struct FailOnSecondBatchSink {
+        inner: Arc<MemoryBackedResultSink>,
+        emits: Arc<AtomicUsize>,
+    }
+
+    impl ResultSink for FailOnSecondBatchSink {
+        fn open_worker_writer(
+            &self,
+            worker_id: usize,
+        ) -> Result<Box<dyn WorkerResultWriter>, SinkError> {
+            let w = self.inner.open_worker_writer(worker_id)?;
+            Ok(Box::new(FailWriter {
+                inner: w,
+                emits: Arc::clone(&self.emits),
+            }))
+        }
+
+        fn report_plugin_fault(&self, fault: PluginFaultSummary) -> Result<(), SinkError> {
+            self.inner.report_plugin_fault(fault)
+        }
+
+        fn progress_snapshot(&self) -> ScanProgressSnapshot {
+            self.inner.progress_snapshot()
+        }
+
+        fn finalize(&self) -> Result<ScanSummary, SinkError> {
+            self.inner.finalize()
+        }
+
+        fn close(&self) {
+            self.inner.close();
+        }
+    }
+
+    struct FailWriter {
+        inner: Box<dyn WorkerResultWriter>,
+        emits: Arc<AtomicUsize>,
+    }
+
+    impl WorkerResultWriter for FailWriter {
+        fn try_emit_batch(&mut self, batch: FindingBatch) -> Result<(), SinkError> {
+            self.inner.try_emit_batch(batch)
+        }
+
+        fn emit_batch(&mut self, batch: FindingBatch) -> Result<(), SinkError> {
+            if self.emits.fetch_add(1, Ordering::Relaxed) >= 1 {
+                return Err(SinkError::Closed);
+            }
+            self.inner.emit_batch(batch)
+        }
+
+        fn flush(&mut self) -> Result<(), SinkError> {
+            self.inner.flush()
+        }
+    }
+
+    let discovered_count = Arc::new(AtomicUsize::new(0));
+    let source = SlowDiscoverySource {
+        discovered_count: Arc::clone(&discovered_count),
+    };
+    let governor = Arc::new(MemoryGovernor::new(
+        MemoryProfile::Balanced,
+        64 * 1024 * 1024,
+        None,
+        2,
+    ));
+    let telemetry = Arc::new(ads_sink::TelemetryTracker::new());
+    let mem_sink = Arc::new(MemoryBackedResultSink::with_telemetry(
+        Arc::clone(&governor),
+        Arc::clone(&telemetry),
+    ));
+    let sink: Arc<dyn ResultSink> = Arc::new(FailOnSecondBatchSink {
+        inner: mem_sink,
+        emits: Arc::new(AtomicUsize::new(0)),
+    });
+
+    let err = ScanPipeline::new(PipelineConfig {
+        io_threads: 1,
+        cpu_threads: 1,
+        ..PipelineConfig::default()
+    })
+    .run(
+        &source,
+        email_plan(),
+        Arc::new(ExtractorRegistry::with_builtin_extractors()),
+        governor,
+        sink,
+        telemetry,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap_err();
+
+    assert!(matches!(err, PipelineError::Sink(SinkError::Closed)));
+    assert!(
+        discovered_count.load(Ordering::Relaxed) < 100,
+        "discovery should abort promptly on worker fatal error, got {}",
+        discovered_count.load(Ordering::Relaxed)
+    );
+}
+
+#[test]
+fn discovery_finished_is_marked_before_cpu_workers_complete() {
+    struct CheckDiscoveryFinishedSink {
+        inner: Arc<MemoryBackedResultSink>,
+        telemetry: Arc<ads_sink::TelemetryTracker>,
+        saw_discovery_finished_in_worker: Arc<AtomicBool>,
+    }
+
+    impl ResultSink for CheckDiscoveryFinishedSink {
+        fn open_worker_writer(
+            &self,
+            worker_id: usize,
+        ) -> Result<Box<dyn WorkerResultWriter>, SinkError> {
+            let w = self.inner.open_worker_writer(worker_id)?;
+            Ok(Box::new(CheckWriter {
+                inner: w,
+                telemetry: Arc::clone(&self.telemetry),
+                saw_flag: Arc::clone(&self.saw_discovery_finished_in_worker),
+            }))
+        }
+
+        fn report_plugin_fault(&self, fault: PluginFaultSummary) -> Result<(), SinkError> {
+            self.inner.report_plugin_fault(fault)
+        }
+
+        fn progress_snapshot(&self) -> ScanProgressSnapshot {
+            self.inner.progress_snapshot()
+        }
+
+        fn finalize(&self) -> Result<ScanSummary, SinkError> {
+            self.inner.finalize()
+        }
+
+        fn close(&self) {
+            self.inner.close();
+        }
+    }
+
+    struct CheckWriter {
+        inner: Box<dyn WorkerResultWriter>,
+        telemetry: Arc<ads_sink::TelemetryTracker>,
+        saw_flag: Arc<AtomicBool>,
+    }
+
+    impl WorkerResultWriter for CheckWriter {
+        fn try_emit_batch(&mut self, batch: FindingBatch) -> Result<(), SinkError> {
+            self.inner.try_emit_batch(batch)
+        }
+
+        fn emit_batch(&mut self, batch: FindingBatch) -> Result<(), SinkError> {
+            // Delay CPU worker long enough for fast discovery to finish first.
+            thread::sleep(Duration::from_millis(30));
+            if self.telemetry.snapshot().stats.discovery_finished {
+                self.saw_flag.store(true, Ordering::Relaxed);
+            }
+            self.inner.emit_batch(batch)
+        }
+
+        fn flush(&mut self) -> Result<(), SinkError> {
+            self.inner.flush()
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("only.txt"), "one@example.com").unwrap();
+
+    let governor = Arc::new(MemoryGovernor::new(
+        MemoryProfile::Balanced,
+        64 * 1024 * 1024,
+        None,
+        2,
+    ));
+    let telemetry = Arc::new(ads_sink::TelemetryTracker::new());
+    let mem_sink = Arc::new(MemoryBackedResultSink::with_telemetry(
+        Arc::clone(&governor),
+        Arc::clone(&telemetry),
+    ));
+    let saw_flag = Arc::new(AtomicBool::new(false));
+    let sink: Arc<dyn ResultSink> = Arc::new(CheckDiscoveryFinishedSink {
+        inner: Arc::clone(&mem_sink),
+        telemetry: Arc::clone(&telemetry),
+        saw_discovery_finished_in_worker: Arc::clone(&saw_flag),
+    });
+
+    let source = FsDataSource::new(FsDiscoveryConfig::new(vec![dir.path().to_path_buf()])).unwrap();
+    ScanPipeline::new(PipelineConfig {
+        io_threads: 1,
+        cpu_threads: 1,
+        ..PipelineConfig::default()
+    })
+    .run(
+        &source,
+        email_plan(),
+        Arc::new(ExtractorRegistry::with_builtin_extractors()),
+        governor,
+        sink,
+        telemetry,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+
+    assert!(
+        saw_flag.load(Ordering::Relaxed),
+        "discovery_finished must become true before CPU workers finish"
+    );
+}
+
+#[test]
+fn emit_summary_failure_cleans_up_active_object_handle() {
+    struct FailSummarySink {
+        inner: Arc<MemoryBackedResultSink>,
+    }
+
+    impl ResultSink for FailSummarySink {
+        fn open_worker_writer(
+            &self,
+            worker_id: usize,
+        ) -> Result<Box<dyn WorkerResultWriter>, SinkError> {
+            let w = self.inner.open_worker_writer(worker_id)?;
+            Ok(Box::new(FailSummaryWriter { inner: w }))
+        }
+
+        fn report_plugin_fault(&self, fault: PluginFaultSummary) -> Result<(), SinkError> {
+            self.inner.report_plugin_fault(fault)
+        }
+
+        fn progress_snapshot(&self) -> ScanProgressSnapshot {
+            self.inner.progress_snapshot()
+        }
+
+        fn finalize(&self) -> Result<ScanSummary, SinkError> {
+            self.inner.finalize()
+        }
+
+        fn close(&self) {
+            self.inner.close();
+        }
+    }
+
+    struct FailSummaryWriter {
+        inner: Box<dyn WorkerResultWriter>,
+    }
+
+    impl WorkerResultWriter for FailSummaryWriter {
+        fn try_emit_batch(&mut self, batch: FindingBatch) -> Result<(), SinkError> {
+            self.inner.try_emit_batch(batch)
+        }
+
+        fn emit_batch(&mut self, batch: FindingBatch) -> Result<(), SinkError> {
+            if !batch.object_summaries.is_empty() {
+                return Err(SinkError::Io(String::from("disk full on summary")));
+            }
+            self.inner.emit_batch(batch)
+        }
+
+        fn flush(&mut self) -> Result<(), SinkError> {
+            self.inner.flush()
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let mut payload = b"active@example.com\n".to_vec();
+    payload.resize(128 * 1024, b' ');
+    fs::write(dir.path().join("big.txt"), payload).unwrap();
+
+    let governor = Arc::new(MemoryGovernor::new(
+        MemoryProfile::Balanced,
+        64 * 1024 * 1024,
+        None,
+        2,
+    ));
+    let telemetry = Arc::new(ads_sink::TelemetryTracker::new());
+    let mem_sink = Arc::new(MemoryBackedResultSink::with_telemetry(
+        Arc::clone(&governor),
+        Arc::clone(&telemetry),
+    ));
+    let sink: Arc<dyn ResultSink> = Arc::new(FailSummarySink { inner: mem_sink });
+    let source = FsDataSource::new(FsDiscoveryConfig::new(vec![dir.path().to_path_buf()])).unwrap();
+
+    let err = ScanPipeline::new(PipelineConfig {
+        io_threads: 1,
+        cpu_threads: 1,
+        active_telemetry_threshold_bytes: 64 * 1024,
+        ..PipelineConfig::default()
+    })
+    .run(
+        &source,
+        email_plan(),
+        Arc::new(ExtractorRegistry::with_builtin_extractors()),
+        governor,
+        sink,
+        Arc::clone(&telemetry),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap_err();
+
+    assert!(matches!(err, PipelineError::Sink(SinkError::Io(_))));
+    assert_eq!(
+        telemetry.active_objects(),
+        [],
+        "ActiveObjectHandle must be cleaned up even when emit_summary fails"
+    );
+}
+
+#[test]
+fn tiny_compute_scratch_below_min_per_worker_is_rejected() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("a.txt"), "a@example.com").unwrap();
+    let source = FsDataSource::new(FsDiscoveryConfig::new(vec![dir.path().to_path_buf()])).unwrap();
+
+    let plan = MemoryPlan {
+        profile: MemoryProfile::Balanced,
+        host_ram_bytes: 64 * 1024 * 1024,
+        cgroup_v2_max_bytes: None,
+        effective_ceiling_bytes: 64 * 1024 * 1024,
+        total_budget_bytes: 1024 * 1024,
+        pools: PoolCapacities {
+            compute_scratch: 4096, // 4096 / 2 workers = 2048 < ADS_SCRATCH_MIN_BYTES (4096)
+            chunk_slab_arena: 256 * 1024,
+            container_state: 256 * 1024,
+            findings_stream: 64 * 1024,
+        },
+        container_admission_slots: 2,
+        cpu_threads: 2,
+        io_threads: 1,
+    };
+    let governor = Arc::new(MemoryGovernor::from_plan(plan));
+    let telemetry = Arc::new(ads_sink::TelemetryTracker::new());
+    let sink = Arc::new(MemoryBackedResultSink::with_telemetry(
+        Arc::clone(&governor),
+        Arc::clone(&telemetry),
+    ));
+
+    let err = ScanPipeline::new(PipelineConfig {
+        io_threads: 1,
+        cpu_threads: 2,
+        ..PipelineConfig::default()
+    })
+    .run(
+        &source,
+        email_plan(),
+        Arc::new(ExtractorRegistry::with_builtin_extractors()),
+        governor,
+        sink,
+        telemetry,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap_err();
+
+    assert!(matches!(err, PipelineError::Detect(_)));
+}
