@@ -464,6 +464,10 @@ impl StripedObjectState {
         })
     }
 
+    pub(crate) fn is_resumed_first_stripe(&self, stripe_idx: u64) -> bool {
+        stripe_idx == self.start_stripe && self.start_stripe > 0
+    }
+
     pub(crate) fn is_aborted(&self) -> bool {
         self.abort_state.load(Ordering::Acquire) != ABORT_NONE
     }
@@ -578,16 +582,12 @@ fn acquire_stripe_buffer(
     }
 }
 
-fn partition_interior_and_boundary(
-    mut candidates: Vec<StreamCandidate>,
-    core_start_abs: u64,
-    core_end_abs: u64,
-    max_match_bytes: u64,
-    is_first_stripe: bool,
-    is_last_stripe: bool,
-) -> (Vec<StreamCandidate>, Vec<StreamCandidate>) {
+fn for_each_candidate_component(
+    candidates: &mut [StreamCandidate],
+    mut on_component: impl FnMut(&[StreamCandidate], u64, u64),
+) {
     if candidates.is_empty() {
-        return (Vec::new(), Vec::new());
+        return;
     }
     candidates.sort_by(|a, b| {
         a.field_index
@@ -597,8 +597,6 @@ fn partition_interior_and_boundary(
             .then_with(|| a.detector_id.cmp(&b.detector_id))
     });
 
-    let mut interior = Vec::new();
-    let mut boundary = Vec::new();
     let mut pos = 0usize;
     while pos < candidates.len() {
         let first = &candidates[pos];
@@ -618,18 +616,31 @@ fn partition_interior_and_boundary(
             comp_end += 1;
         }
 
+        on_component(&candidates[pos..comp_end], comp_min_start, comp_max_end);
+        pos = comp_end;
+    }
+}
+
+fn partition_interior_and_boundary(
+    mut candidates: Vec<StreamCandidate>,
+    core_start_abs: u64,
+    core_end_abs: u64,
+    max_match_bytes: u64,
+    is_first_stripe: bool,
+    is_last_stripe: bool,
+) -> (Vec<StreamCandidate>, Vec<StreamCandidate>) {
+    let mut interior = Vec::new();
+    let mut boundary = Vec::new();
+    for_each_candidate_component(&mut candidates, |comp, comp_min_start, comp_max_end| {
         let left_closed =
             is_first_stripe || comp_min_start >= core_start_abs.saturating_add(max_match_bytes);
         let right_closed = is_last_stripe || comp_max_end <= core_end_abs;
         if left_closed && right_closed {
-            interior.extend_from_slice(&candidates[pos..comp_end]);
+            interior.extend_from_slice(comp);
         } else {
-            boundary.extend_from_slice(&candidates[pos..comp_end]);
+            boundary.extend_from_slice(comp);
         }
-
-        pos = comp_end;
-    }
-
+    });
     (interior, boundary)
 }
 
@@ -738,17 +749,13 @@ enum BufferLoad {
     Aborted(Option<(ErrorKind, String)>),
 }
 
-fn load_stripe_buffer(
+fn load_window_buffer(
     state: &StripedObjectState,
-    stripe_idx: u64,
+    raw_core_start_rel: u64,
+    raw_core_end_rel: u64,
     shared: &PipelineShared<'_>,
 ) -> Result<BufferLoad, PipelineError> {
     let content_len = state.total_len.saturating_sub(state.bom_len);
-    let raw_core_start_rel = stripe_idx.saturating_mul(state.stripe_size);
-    let raw_core_end_rel = raw_core_start_rel
-        .saturating_add(state.stripe_size)
-        .min(content_len);
-
     let left_pad = u64::try_from(
         shared
             .plan
@@ -802,10 +809,43 @@ fn load_stripe_buffer(
     })
 }
 
+fn load_stripe_buffer(
+    state: &StripedObjectState,
+    stripe_idx: u64,
+    shared: &PipelineShared<'_>,
+) -> Result<BufferLoad, PipelineError> {
+    let content_len = state.total_len.saturating_sub(state.bom_len);
+    let raw_core_start_rel = stripe_idx.saturating_mul(state.stripe_size);
+    let raw_core_end_rel = raw_core_start_rel
+        .saturating_add(state.stripe_size)
+        .min(content_len);
+    load_window_buffer(state, raw_core_start_rel, raw_core_end_rel, shared)
+}
+
 struct ResolvedStripeParts {
     records: Vec<FindingRecord>,
     boundary: Vec<StreamCandidate>,
     boundary_raws: Vec<((u64, u64), String)>,
+}
+
+fn lookup_candidate_raw(
+    start: u64,
+    end: u64,
+    abs_win: StreamOverlapWindow,
+    window_text: &str,
+    extra_raw_slices: Option<&BTreeMap<(u64, u64), String>>,
+) -> String {
+    if let Some(extra) = extra_raw_slices
+        && let Some(raw) = extra.get(&(start, end))
+    {
+        return raw.clone();
+    }
+    if start >= abs_win.window_start && end <= abs_win.window_end {
+        let rel_s = usize::try_from(start - abs_win.window_start).unwrap_or(0);
+        let rel_e = usize::try_from(end - abs_win.window_start).unwrap_or(rel_s);
+        return String::from(&window_text[rel_s..rel_e]);
+    }
+    String::new()
 }
 
 fn resolve_interior_and_collect_boundary(
@@ -814,6 +854,7 @@ fn resolve_interior_and_collect_boundary(
     abs_win: StreamOverlapWindow,
     window_text: &str,
     candidates: Vec<StreamCandidate>,
+    extra_raw_slices: Option<&BTreeMap<(u64, u64), String>>,
     shared: &PipelineShared<'_>,
 ) -> ResolvedStripeParts {
     let max_match_u64 = u64::try_from(shared.plan.max_match_bytes()).unwrap_or(u64::MAX);
@@ -822,7 +863,7 @@ fn resolve_interior_and_collect_boundary(
         abs_win.core_start,
         abs_win.core_end,
         max_match_u64,
-        stripe_idx == 0,
+        stripe_idx == 0 || state.is_resumed_first_stripe(stripe_idx),
         stripe_idx.saturating_add(1) == state.total_stripes,
     );
 
@@ -832,17 +873,15 @@ fn resolve_interior_and_collect_boundary(
 
     let mut records = Vec::with_capacity(flushed_interior.findings.len());
     for f in &flushed_interior.findings {
-        let rel_s = usize::try_from(f.start - abs_win.window_start).unwrap_or(0);
-        let rel_e = usize::try_from(f.end - abs_win.window_start).unwrap_or(rel_s);
-        let matched_raw = &window_text[rel_s..rel_e];
-        records.push(build_record_from_stream_finding(state, f, matched_raw, shared));
+        let matched_raw =
+            lookup_candidate_raw(f.start, f.end, abs_win, window_text, extra_raw_slices);
+        records.push(build_record_from_stream_finding(state, f, &matched_raw, shared));
     }
 
     let mut boundary_raws = Vec::with_capacity(boundary.len());
     for c in &boundary {
-        let rel_s = usize::try_from(c.start - abs_win.window_start).unwrap_or(0);
-        let rel_e = usize::try_from(c.end - abs_win.window_start).unwrap_or(rel_s);
-        boundary_raws.push(((c.start, c.end), String::from(&window_text[rel_s..rel_e])));
+        let raw = lookup_candidate_raw(c.start, c.end, abs_win, window_text, extra_raw_slices);
+        boundary_raws.push(((c.start, c.end), raw));
     }
 
     ResolvedStripeParts {
@@ -852,12 +891,310 @@ fn resolve_interior_and_collect_boundary(
     }
 }
 
+fn retain_candidates_crossing_or_after(candidates: &mut Vec<StreamCandidate>, boundary_abs: u64) {
+    let mut kept = Vec::with_capacity(candidates.len());
+    for_each_candidate_component(candidates, |comp, comp_min_start, comp_max_end| {
+        if comp_min_start >= boundary_abs || comp_max_end > boundary_abs {
+            kept.extend_from_slice(comp);
+        }
+    });
+    *candidates = kept;
+}
+
+fn needs_left_prefix_extension(
+    candidates: &mut [StreamCandidate],
+    resume_wm_abs: u64,
+    prefix_core_start_abs: u64,
+    max_match_bytes: u64,
+) -> bool {
+    let cutoff = prefix_core_start_abs.saturating_add(max_match_bytes);
+    let mut needs_more = false;
+    for_each_candidate_component(candidates, |_, comp_min_start, comp_max_end| {
+        if comp_max_end > resume_wm_abs && comp_min_start < cutoff {
+            needs_more = true;
+        }
+    });
+    needs_more
+}
+
+fn align_abs_stripe_window(
+    sanitized_bytes: &[u8],
+    bom_len: u64,
+    read_start_rel: u64,
+    content_len: u64,
+    raw_core_start_rel: u64,
+    raw_core_end_rel: u64,
+    plan: &ads_detect::DetectionPlan,
+) -> StreamOverlapWindow {
+    let local_win = align_stream_stripe_window(
+        sanitized_bytes,
+        read_start_rel,
+        content_len,
+        raw_core_start_rel,
+        raw_core_end_rel,
+        plan.max_left_ctx(),
+        plan.max_match_bytes(),
+        plan.max_right_ctx(),
+    );
+    StreamOverlapWindow {
+        core_start: bom_len + local_win.core_start,
+        core_end: bom_len + local_win.core_end,
+        window_start: bom_len + local_win.window_start,
+        window_end: bom_len + local_win.window_end,
+        is_bof: local_win.is_bof,
+        is_eof: local_win.is_eof,
+    }
+}
+
+fn record_candidate_raw_slices(
+    candidates: &[StreamCandidate],
+    abs_win: StreamOverlapWindow,
+    window_text: &str,
+    raw_slices: &mut BTreeMap<(u64, u64), String>,
+) {
+    for c in candidates {
+        raw_slices.entry((c.start, c.end)).or_insert_with(|| {
+            let rel_s = usize::try_from(c.start - abs_win.window_start).unwrap_or(0);
+            let rel_e = usize::try_from(c.end - abs_win.window_start).unwrap_or(rel_s);
+            String::from(&window_text[rel_s..rel_e])
+        });
+    }
+}
+
+enum WindowScanOutcome {
+    Ok {
+        abs_win: StreamOverlapWindow,
+        candidates: Vec<StreamCandidate>,
+        plugin_faults: Vec<PluginFaultSummary>,
+    },
+    Aborted(Option<(ErrorKind, String)>),
+}
+
+fn scan_window_from_range(
+    state: &Arc<StripedObjectState>,
+    raw_core_start_rel: u64,
+    raw_core_end_rel: u64,
+    shared: &PipelineShared<'_>,
+    scratch: &mut DetectionScratch,
+    raw_slices: &mut BTreeMap<(u64, u64), String>,
+) -> Result<WindowScanOutcome, PipelineError> {
+    let (buffer, read_len, read_start_rel, raw_core_start_rel, raw_core_end_rel) =
+        match load_window_buffer(state, raw_core_start_rel, raw_core_end_rel, shared)? {
+            BufferLoad::Loaded {
+                buffer,
+                read_len,
+                read_start_rel,
+                raw_core_start_rel,
+                raw_core_end_rel,
+            } => (
+                buffer,
+                read_len,
+                read_start_rel,
+                raw_core_start_rel,
+                raw_core_end_rel,
+            ),
+            BufferLoad::Aborted(err) => return Ok(WindowScanOutcome::Aborted(err)),
+        };
+
+    let content_len = state.total_len.saturating_sub(state.bom_len);
+    let sanitized = sanitize_utf8_with_sub(&buffer.as_slice()[..read_len]);
+    let abs_win = align_abs_stripe_window(
+        sanitized.as_bytes(),
+        state.bom_len,
+        read_start_rel,
+        content_len,
+        raw_core_start_rel,
+        raw_core_end_rel,
+        &shared.plan,
+    );
+    let base_rel = state.bom_len + read_start_rel;
+    let win_rel_start = usize::try_from(abs_win.window_start.saturating_sub(base_rel)).unwrap_or(0);
+    let win_rel_end = usize::try_from(abs_win.window_end.saturating_sub(base_rel)).unwrap_or(0);
+    let window_text = &sanitized[win_rel_start..win_rel_end];
+
+    if state.is_stalled() {
+        drop(sanitized);
+        drop(buffer);
+        return Ok(WindowScanOutcome::Aborted(Some(state.stall_error())));
+    }
+
+    let window_out = match scan_window_candidates(
+        &shared.plan,
+        scratch,
+        WindowSlice {
+            bytes: window_text,
+            window: abs_win,
+        },
+        shared.config.scan_profile,
+        None,
+    ) {
+        Ok(out) => out,
+        Err(err @ DetectError::PlanMismatch { .. }) => {
+            drop(sanitized);
+            drop(buffer);
+            let _ = state.abort_and_drain_unclaimed(ABORT_ERROR, None);
+            shared.active_stripes.unregister(state);
+            state.finish_telemetry_once(&shared.telemetry, ObjectStatus::Errored);
+            return Err(PipelineError::Detect(err));
+        }
+        Err(err) => {
+            drop(sanitized);
+            drop(buffer);
+            return Ok(WindowScanOutcome::Aborted(Some((
+                ErrorKind::QuotaExceeded,
+                err.to_string(),
+            ))));
+        }
+    };
+
+    record_candidate_raw_slices(&window_out.candidates, abs_win, window_text, raw_slices);
+    drop(sanitized);
+    drop(buffer);
+
+    Ok(WindowScanOutcome::Ok {
+        abs_win,
+        candidates: window_out.candidates,
+        plugin_faults: window_out.plugin_faults,
+    })
+}
+
+enum PrefixExtendOutcome {
+    Complete,
+    Aborted(Option<(ErrorKind, String)>),
+}
+
+fn extend_resumed_prefix_candidates(
+    state: &Arc<StripedObjectState>,
+    resume_wm_abs: u64,
+    shared: &PipelineShared<'_>,
+    scratch: &mut DetectionScratch,
+    candidates: &mut Vec<StreamCandidate>,
+    plugin_faults: &mut Vec<PluginFaultSummary>,
+    raw_slices: &mut BTreeMap<(u64, u64), String>,
+) -> Result<PrefixExtendOutcome, PipelineError> {
+    let max_match_bytes = shared.plan.max_match_bytes();
+    if max_match_bytes == 0 {
+        return Ok(PrefixExtendOutcome::Complete);
+    }
+    let max_match_u64 = u64::try_from(max_match_bytes).unwrap_or(u64::MAX);
+    // Step size `<= stripe_size` ensures every prefix read fits within `stripe_slab_size_for`.
+    let step_bytes = max_match_u64.max(4).min(state.stripe_size.max(1));
+    let mut cur_core_end_rel = resume_wm_abs.saturating_sub(state.bom_len);
+
+    while cur_core_end_rel > 0 {
+        let raw_start_rel = cur_core_end_rel.saturating_sub(step_bytes);
+        let outcome = scan_window_from_range(
+            state,
+            raw_start_rel,
+            cur_core_end_rel,
+            shared,
+            scratch,
+            raw_slices,
+        )?;
+        let (prefix_win, prefix_cands, prefix_faults) = match outcome {
+            WindowScanOutcome::Ok {
+                abs_win,
+                candidates,
+                plugin_faults,
+            } => (abs_win, candidates, plugin_faults),
+            WindowScanOutcome::Aborted(err) => return Ok(PrefixExtendOutcome::Aborted(err)),
+        };
+
+        candidates.extend(prefix_cands);
+        plugin_faults.extend(prefix_faults);
+
+        let next_end_rel = prefix_win.core_start.saturating_sub(state.bom_len);
+        if next_end_rel == 0
+            || next_end_rel >= cur_core_end_rel
+            || !needs_left_prefix_extension(
+                candidates,
+                resume_wm_abs,
+                prefix_win.core_start,
+                max_match_u64,
+            )
+        {
+            break;
+        }
+        cur_core_end_rel = next_end_rel;
+    }
+
+    Ok(PrefixExtendOutcome::Complete)
+}
+
+fn read_and_scan_resumed_first_stripe(
+    state: &Arc<StripedObjectState>,
+    stripe_idx: u64,
+    shared: &PipelineShared<'_>,
+    scratch: &mut DetectionScratch,
+) -> Result<StripeScanStep, PipelineError> {
+    let content_len = state.total_len.saturating_sub(state.bom_len);
+    let raw_core_start_rel = stripe_idx.saturating_mul(state.stripe_size);
+    let raw_core_end_rel = raw_core_start_rel
+        .saturating_add(state.stripe_size)
+        .min(content_len);
+    let mut raw_slices = BTreeMap::new();
+    let (abs_core_win, mut candidates, mut plugin_faults) = match scan_window_from_range(
+        state,
+        raw_core_start_rel,
+        raw_core_end_rel,
+        shared,
+        scratch,
+        &mut raw_slices,
+    )? {
+        WindowScanOutcome::Ok {
+            abs_win,
+            candidates,
+            plugin_faults,
+        } => (abs_win, candidates, plugin_faults),
+        WindowScanOutcome::Aborted(err) => return Ok(StripeScanStep::Aborted(err)),
+    };
+
+    if let PrefixExtendOutcome::Aborted(abort_err) = extend_resumed_prefix_candidates(
+        state,
+        abs_core_win.core_start,
+        shared,
+        scratch,
+        &mut candidates,
+        &mut plugin_faults,
+        &mut raw_slices,
+    )? {
+        return Ok(StripeScanStep::Aborted(abort_err));
+    }
+
+    retain_candidates_crossing_or_after(&mut candidates, abs_core_win.core_start);
+    let parts = resolve_interior_and_collect_boundary(
+        state,
+        stripe_idx,
+        abs_core_win,
+        "",
+        candidates,
+        Some(&raw_slices),
+        shared,
+    );
+    if state.is_stalled() {
+        return Ok(StripeScanStep::Aborted(Some(state.stall_error())));
+    }
+    state.touch_watchdog();
+    Ok(StripeScanStep::Scanned(ScannedStripe {
+        records: parts.records,
+        boundary: parts.boundary,
+        boundary_raws: parts.boundary_raws,
+        plugin_faults,
+        core_len: abs_core_win.core_end.saturating_sub(abs_core_win.core_start),
+        core_end_abs: abs_core_win.core_end,
+    }))
+}
+
 fn read_and_scan_stripe(
     state: &Arc<StripedObjectState>,
     stripe_idx: u64,
     shared: &PipelineShared<'_>,
     scratch: &mut DetectionScratch,
 ) -> Result<StripeScanStep, PipelineError> {
+    if state.is_resumed_first_stripe(stripe_idx) {
+        return read_and_scan_resumed_first_stripe(state, stripe_idx, shared, scratch);
+    }
+
     let (buffer, read_len, read_start_rel, raw_core_start_rel, raw_core_end_rel) =
         match load_stripe_buffer(state, stripe_idx, shared)? {
             BufferLoad::Loaded {
@@ -878,28 +1215,18 @@ fn read_and_scan_stripe(
 
     let content_len = state.total_len.saturating_sub(state.bom_len);
     let sanitized = sanitize_utf8_with_sub(&buffer.as_slice()[..read_len]);
-    let local_win = align_stream_stripe_window(
+    let abs_win = align_abs_stripe_window(
         sanitized.as_bytes(),
+        state.bom_len,
         read_start_rel,
         content_len,
         raw_core_start_rel,
         raw_core_end_rel,
-        shared.plan.max_left_ctx(),
-        shared.plan.max_match_bytes(),
-        shared.plan.max_right_ctx(),
+        &shared.plan,
     );
-
-    let abs_win = StreamOverlapWindow {
-        core_start: state.bom_len + local_win.core_start,
-        core_end: state.bom_len + local_win.core_end,
-        window_start: state.bom_len + local_win.window_start,
-        window_end: state.bom_len + local_win.window_end,
-        is_bof: local_win.is_bof,
-        is_eof: local_win.is_eof,
-    };
-
-    let win_rel_start = usize::try_from(local_win.window_start - read_start_rel).unwrap_or(0);
-    let win_rel_end = usize::try_from(local_win.window_end - read_start_rel).unwrap_or(0);
+    let base_rel = state.bom_len + read_start_rel;
+    let win_rel_start = usize::try_from(abs_win.window_start.saturating_sub(base_rel)).unwrap_or(0);
+    let win_rel_end = usize::try_from(abs_win.window_end.saturating_sub(base_rel)).unwrap_or(0);
     let window_text = &sanitized[win_rel_start..win_rel_end];
 
     if state.is_stalled() {
@@ -943,6 +1270,7 @@ fn read_and_scan_stripe(
         abs_win,
         window_text,
         window_out.candidates,
+        None,
         shared,
     );
 
@@ -1179,7 +1507,7 @@ fn finalize_paused_striped_object(
             merge.boundary_candidates.retain(|c| c.start < wm);
             let resolved = resolve_closed_stream_components_before(
                 &mut merge.boundary_candidates,
-                None,
+                Some(wm),
                 |id| shared.plan.detector_key(id),
             );
             let pairs = merge.take_raw_for_findings(&resolved.findings);
@@ -1803,5 +2131,315 @@ mod tests {
                 .unwrap_or_else(PoisonError::into_inner),
             0
         );
+    }
+
+    fn build_chain_pause_test_plan() -> Arc<DetectionPlan> {
+        use ads_detect::DetectionPlan;
+        use ads_mask::MaskConfig;
+        use ads_pack::{
+            ADSPACK_MAGIC, Pack, PackLoadLimits, RecognizerSpec, ScoringConfig, TrustStore,
+            compute_pack_key_id,
+        };
+        use ads_pattern::{BoundaryRule, BoundarySpec};
+        use ads_types::Normalizer;
+        use ads_validate::{InMemoryDictionaryProvider, ValidatorSpec};
+        use ciborium::cbor;
+        use ed25519_dalek::{Signer, SigningKey};
+        use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+
+        let make_det = |key: &str, pat: &str, llr: f64| {
+            let scoring = ScoringConfig {
+                prior: -1.0,
+                report_threshold: 0.5,
+                pattern_llr: llr,
+                field_weights: BTreeMap::new(),
+                context_weights: BTreeMap::new(),
+                left_ctx: 0,
+                right_ctx: 0,
+                full_cell_llr: 0.0,
+                field_token_weights: BTreeMap::new(),
+                peer_detector_weights: BTreeMap::new(),
+                high_recall_threshold: None,
+            };
+            cbor!({
+                "key" => key,
+                "version" => "1.0.0",
+                "severity" => "medium",
+                "category" => "pii",
+                "jurisdiction" => "global",
+                "pattern" => pat,
+                "capabilities_required" => [],
+                "boundary" => ciborium::Value::serialized(&BoundaryRule::symmetric(BoundarySpec::None)).unwrap(),
+                "normalizer" => ciborium::Value::serialized(&Normalizer::Raw).unwrap(),
+                "normalizer_version" => 1u64,
+                "validators" => ciborium::Value::serialized(&Vec::<ValidatorSpec>::new()).unwrap(),
+                "recognizer" => ciborium::Value::serialized(&RecognizerSpec::Regex).unwrap(),
+                "scoring" => ciborium::Value::serialized(&scoring).unwrap(),
+                "mask_default" => ciborium::Value::serialized(&MaskConfig::redact('*')).unwrap()
+            })
+            .unwrap()
+        };
+
+        let dets = [
+            make_det("test.chain_a", r"AAAA-[0-9]{4}", 2.0),
+            make_det("test.chain_b", r"[0-9]{4}-BBBB-[0-9]{4}", 3.0),
+            make_det("test.chain_c", r"[0-9]{4}-Я-[0-9]{4}", 4.0),
+            make_det("test.chain_d", r"[0-9]{4}-DDDD", 5.0),
+        ];
+
+        let sk = SigningKey::from_bytes(&[55u8; 32]);
+        let dicts = InMemoryDictionaryProvider::new();
+        let payload = cbor!({
+            "pack_id" => "ads.test.striping.unit",
+            "pack_version" => "1.0.0",
+            "min_engine_abi" => 1u64,
+            "detectors" => dets,
+            "dictionaries" => ciborium::Value::serialized(&dicts).unwrap(),
+            "locales" => ciborium::Value::serialized(&BTreeMap::<String, String>::new()).unwrap()
+        })
+        .unwrap();
+        let mut cbor_bytes = Vec::new();
+        ciborium::into_writer(&payload, &mut cbor_bytes).unwrap();
+        let compressed = compress_to_vec(cbor_bytes.as_slice(), CompressionLevel::Fastest);
+
+        let vk = sk.verifying_key();
+        let key_id = compute_pack_key_id(vk.as_bytes());
+        let mut header = Vec::with_capacity(64);
+        header.extend_from_slice(ADSPACK_MAGIC);
+        header.extend_from_slice(&64u32.to_le_bytes());
+        header.extend_from_slice(&0u32.to_le_bytes());
+        header.extend_from_slice(&key_id);
+        header.extend_from_slice(&u64::try_from(cbor_bytes.len()).unwrap().to_le_bytes());
+        header.extend_from_slice(&u64::try_from(compressed.len()).unwrap().to_le_bytes());
+
+        let mut sign_input = Vec::with_capacity(header.len() + compressed.len());
+        sign_input.extend_from_slice(&header);
+        sign_input.extend_from_slice(&compressed);
+        let sig = sk.sign(&sign_input);
+
+        let mut pack_bytes = Vec::with_capacity(sign_input.len() + 64);
+        pack_bytes.extend_from_slice(&header);
+        pack_bytes.extend_from_slice(&sig.to_bytes());
+        pack_bytes.extend_from_slice(&compressed);
+
+        let mut trust = TrustStore::empty();
+        trust.add_pubkey(vk.as_bytes()).unwrap();
+        let pack = Arc::new(Pack::from_bytes(&pack_bytes, &trust, &PackLoadLimits::default()).unwrap());
+        Arc::new(DetectionPlan::from_pack(pack, &BTreeSet::new()).unwrap())
+    }
+
+    fn make_exact_slab_gov(exact_slab_cap: u64) -> Arc<MemoryGovernor> {
+        let caps = PoolCapacities {
+            compute_scratch: 8 * 1024 * 1024,
+            chunk_slab_arena: exact_slab_cap,
+            container_state: 1024 * 1024,
+            findings_stream: 4 * 1024 * 1024,
+        };
+        let total = caps.compute_scratch
+            + caps.chunk_slab_arena
+            + caps.container_state
+            + caps.findings_stream;
+        Arc::new(MemoryGovernor::from_plan(MemoryPlan {
+            profile: MemoryProfile::Balanced,
+            host_ram_bytes: 64 * 1024 * 1024,
+            cgroup_v2_max_bytes: None,
+            effective_ceiling_bytes: 64 * 1024 * 1024,
+            total_budget_bytes: total,
+            pools: caps,
+            container_admission_slots: 2,
+            cpu_threads: 2,
+            io_threads: 1,
+        }))
+    }
+
+    fn make_chain_test_state(
+        raw: Vec<u8>,
+        stripe_size: u64,
+        tel: &Arc<TelemetryTracker>,
+        cp: Option<&GiantFileCheckpoint>,
+    ) -> Arc<StripedObjectState> {
+        let total_len = u64::try_from(raw.len()).unwrap();
+        let obj = DiscoveredObject {
+            uri: String::from("mem://chain_pause.txt"),
+            source_id: String::from("mem"),
+            file_name: Some(String::from("chain_pause.txt")),
+            extension: Some(String::from("txt")),
+            mime_hint: None,
+            total_bytes: total_len,
+            source_fingerprint: None,
+            opaque_key: String::from("chain_pause"),
+        };
+        let slots = Arc::new(ActiveStripeSlots::new(2));
+        {
+            let mut active = slots.active.lock().unwrap_or_else(PoisonError::into_inner);
+            *active += 1;
+        }
+        StripedObjectState::new(
+            1,
+            obj,
+            Arc::new(FilledRaSource(raw)),
+            total_len,
+            0,
+            stripe_size,
+            Arc::clone(tel),
+            ActiveStripeSlotGuard { slots },
+            cp,
+            None,
+        )
+    }
+
+    fn run_chain_pause_epoch0(
+        plan: &Arc<DetectionPlan>,
+        raw: &[u8],
+        stripe_size: u64,
+        exact_slab_cap: u64,
+    ) -> GiantFileCheckpoint {
+        let total_len = u64::try_from(raw.len()).unwrap();
+        let gov0 = make_exact_slab_gov(exact_slab_cap);
+        let tel0 = Arc::new(TelemetryTracker::new());
+        tel0.record_discovered(total_len);
+        tel0.record_selected(total_len);
+        let checkpoints = Arc::new(Mutex::new(Vec::new()));
+        let summaries0 = Arc::new(Mutex::new(Vec::new()));
+        let sink0: Arc<dyn ResultSink> = Arc::new(CaptureSinkShared {
+            inner: MemoryBackedResultSink::with_telemetry(Arc::clone(&gov0), Arc::clone(&tel0)),
+            checkpoints: Arc::clone(&checkpoints),
+            summaries: Arc::clone(&summaries0),
+        });
+        let cfg0 = PipelineConfig {
+            cpu_threads: 2,
+            io_threads: 1,
+            stripe_size_bytes: stripe_size,
+            pause_signal: Some(Arc::new(AtomicBool::new(true))),
+            ..PipelineConfig::default()
+        };
+        let shared0 = PipelineShared::new(
+            &cfg0,
+            Arc::clone(plan),
+            Arc::new(ExtractorRegistry::with_builtin_extractors()),
+            Arc::clone(&gov0),
+            Arc::clone(&sink0),
+            Arc::clone(&tel0),
+            Arc::new(AtomicBool::new(false)),
+            false,
+        );
+        let state0 = make_chain_test_state(raw.to_vec(), stripe_size, &tel0, None);
+        shared0.active_stripes.register(Arc::clone(&state0));
+
+        assert_eq!(state0.claim_next_stripe(None), Some(0));
+        let mut scratch0 =
+            DetectionScratch::new(plan, ScratchBudget::new(1024 * 1024).unwrap()).unwrap();
+        let mut writer0 = sink0.open_worker_writer(0).unwrap();
+        process_stripe(&state0, 0, &shared0, &mut scratch0, writer0.as_mut()).unwrap();
+        writer0.flush().unwrap();
+        drop(writer0);
+        let sum0 = sink0.finalize().unwrap();
+        assert_eq!(sum0.total_occurrences, 1, "epoch 0 must emit only the closed finding");
+
+        let recorded_cps = checkpoints.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        assert_eq!(recorded_cps.len(), 1);
+        recorded_cps[0].clone()
+    }
+
+    #[test]
+    fn pause_and_resume_resolves_long_left_chain_and_utf8_shifted_watermark_under_exact_slab_cap() {
+        use ads_detect::{ScanProfile, scan_text_with_profile};
+
+        let plan = build_chain_pause_test_plan();
+        assert_eq!(plan.max_match_bytes(), 14);
+
+        let stripe_size = 512 * 1024u64;
+        let total_len = 2 * stripe_size;
+        let exact_slab_cap = stripe_slab_size_for(stripe_size, &plan);
+        assert_eq!(exact_slab_cap, 576 * 1024);
+
+        let mut raw = vec![b' '; usize::try_from(total_len).unwrap()];
+        let closed_pos = usize::try_from(stripe_size - 60).unwrap();
+        raw[closed_pos..closed_pos + 9].copy_from_slice(b"AAAA-9999");
+
+        // `Я` is at offset 20..22 within `chain`; straddles `stripe_size - 1 .. stripe_size + 1` -> `wm = stripe_size + 1`.
+        let chain = "AAAA-1111-BBBB-2222-Я-3333-DDDD";
+        let chain_start = usize::try_from(stripe_size - 21).unwrap();
+        raw[chain_start..chain_start + chain.len()].copy_from_slice(chain.as_bytes());
+        let full_text = std::str::from_utf8(&raw).expect("valid UTF-8").to_owned();
+
+        let cp = run_chain_pause_epoch0(&plan, &raw, stripe_size, exact_slab_cap);
+        assert_eq!(cp.watermark_byte, stripe_size + 1, "UTF-8 boundary shift must match wm");
+
+        // Epoch 1: resume under exact single-slab Pool B capacity (`arena_cap == stripe_slab_size_for`).
+        let gov1 = make_exact_slab_gov(exact_slab_cap);
+        let tel1 = Arc::new(TelemetryTracker::new());
+        tel1.record_discovered(total_len);
+        tel1.record_selected(total_len);
+        let mem1 = Arc::new(MemoryBackedResultSink::with_telemetry(
+            Arc::clone(&gov1),
+            Arc::clone(&tel1),
+        ));
+        let sink1: Arc<dyn ResultSink> = Arc::clone(&mem1) as Arc<dyn ResultSink>;
+        let cfg1 = PipelineConfig {
+            cpu_threads: 1,
+            io_threads: 1,
+            stripe_size_bytes: stripe_size,
+            ..PipelineConfig::default()
+        };
+        let shared1 = PipelineShared::new(
+            &cfg1,
+            Arc::clone(&plan),
+            Arc::new(ExtractorRegistry::with_builtin_extractors()),
+            Arc::clone(&gov1),
+            Arc::clone(&sink1),
+            Arc::clone(&tel1),
+            Arc::new(AtomicBool::new(false)),
+            false,
+        );
+        let state1 = make_chain_test_state(raw, stripe_size, &tel1, Some(&cp));
+        assert!(state1.is_resumed_first_stripe(1));
+        shared1.active_stripes.register(Arc::clone(&state1));
+
+        assert_eq!(state1.claim_next_stripe(None), Some(1));
+        let mut scratch1 =
+            DetectionScratch::new(&plan, ScratchBudget::new(1024 * 1024).unwrap()).unwrap();
+        let mut writer1 = sink1.open_worker_writer(0).unwrap();
+        let (objs1, _) =
+            process_stripe(&state1, 1, &shared1, &mut scratch1, writer1.as_mut()).unwrap();
+        assert_eq!(objs1, 1);
+        writer1.flush().unwrap();
+        drop(writer1);
+        sink1.finalize().unwrap();
+
+        let mut actual_epoch1: Vec<(String, u64, u64)> = mem1
+            .indexed_findings()
+            .into_iter()
+            .map(|r| {
+                let [LocatorSegment::FileByteRange { start, end }] = r.locator.segments.as_slice()
+                else {
+                    panic!("expected FileByteRange");
+                };
+                (r.detector_key, *start, *end)
+            })
+            .collect();
+        actual_epoch1.sort();
+
+        let mut oracle_scratch = DetectionScratch::new(&plan, ScratchBudget::default()).unwrap();
+        let oracle_out =
+            scan_text_with_profile(&plan, &mut oracle_scratch, &full_text, ScanProfile::Balanced, None)
+                .unwrap();
+        let closed_end = u64::try_from(closed_pos + 9).unwrap();
+        let mut oracle_after_closed: Vec<(String, u64, u64)> = oracle_out
+            .findings
+            .into_iter()
+            .filter(|f| u64::try_from(f.start).unwrap() >= closed_end)
+            .map(|f| {
+                (
+                    f.detector_key,
+                    u64::try_from(f.start).unwrap(),
+                    u64::try_from(f.end).unwrap(),
+                )
+            })
+            .collect();
+        oracle_after_closed.sort();
+        assert_eq!(actual_epoch1, oracle_after_closed);
+        assert_eq!(actual_epoch1[0].0, "test.chain_b");
+        assert_eq!(actual_epoch1[1].0, "test.chain_d");
     }
 }
