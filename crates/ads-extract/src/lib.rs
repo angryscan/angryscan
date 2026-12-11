@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod archive;
 pub mod context;
 pub mod contracts;
 pub mod csv;
@@ -15,7 +16,12 @@ mod structured;
 pub mod text;
 pub mod xml;
 pub mod yaml;
+pub mod zip;
 
+pub use archive::{
+    Bzip2Extractor, GzipExtractor, QuotaLimitedReader, QuotaTripwire, TarExtractor, ZipExtractor,
+    ZstdExtractor, extract_recursive,
+};
 pub use context::{CancelToken, ExtractContext};
 pub use contracts::{
     ChildStreamData, EscalateReason, ExtractError, ExtractEvent, ExtractOutcome,
@@ -44,3 +50,4 @@ pub use text::{
 };
 pub use xml::XmlExtractor;
 pub use yaml::YamlExtractor;
+pub use zip::{ZIP_METHOD_DEFLATE, ZIP_METHOD_STORE, ZipArchive, ZipEntryMeta, ZipEntryReader};

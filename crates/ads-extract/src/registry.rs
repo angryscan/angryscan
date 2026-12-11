@@ -192,7 +192,8 @@ impl ExtractorRegistry {
     }
 
     /// Registers all built-in pure-Rust extractors (`builtin.text`, `builtin.csv`,
-    /// `builtin.json`, `builtin.yaml`, `builtin.xml`, `builtin.html`, ...).
+    /// `builtin.json`, `builtin.yaml`, `builtin.xml`, `builtin.html`, `builtin.zip`,
+    /// `builtin.tar`, `builtin.gzip`, `builtin.zstd`, `builtin.bzip2`, ...).
     pub fn register_builtin_extractors(&mut self) {
         self.register(Arc::new(crate::text::TextExtractor::new()));
         self.register(Arc::new(crate::csv::CsvExtractor::new()));
@@ -200,6 +201,11 @@ impl ExtractorRegistry {
         self.register(Arc::new(crate::yaml::YamlExtractor::new()));
         self.register(Arc::new(crate::xml::XmlExtractor::new()));
         self.register(Arc::new(crate::html::HtmlExtractor::new()));
+        self.register(Arc::new(crate::archive::ZipExtractor::new()));
+        self.register(Arc::new(crate::archive::TarExtractor::new()));
+        self.register(Arc::new(crate::archive::GzipExtractor::new()));
+        self.register(Arc::new(crate::archive::ZstdExtractor::new()));
+        self.register(Arc::new(crate::archive::Bzip2Extractor::new()));
     }
 
     /// Registers (or replaces by `capabilities().id`) a [`FormatExtractor`].
@@ -291,6 +297,18 @@ impl ExtractorRegistry {
         });
 
         chain
+    }
+
+    /// Routes and executes extraction recursively across nested containers,
+    /// incrementing `depth + 1` and accumulating `LocatorSegment::ArchiveEntry` prefixes.
+    pub fn extract_recursive(
+        &self,
+        info: &ProbeInfo<'_>,
+        input: &mut ExtractInput<'_>,
+        ctx: &ExtractContext<'_>,
+        sink: &mut dyn ExtractSink,
+    ) -> Result<ExtractRouteOutcome, ExtractError> {
+        crate::archive::extract_recursive(self, info, input, ctx, sink)
     }
 
     /// Routes and executes extraction with zero-double-count tiered escalation.
