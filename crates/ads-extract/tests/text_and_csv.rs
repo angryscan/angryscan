@@ -12,7 +12,7 @@ use ads_extract::{
 use ads_mem::{MemoryGovernor, MemoryProfile};
 use ads_sink::{SkipReason, StructuralUnit};
 use ads_types::{LocatorSegment, ReadPlan};
-use encoding_rs::{KOI8_R, SHIFT_JIS, WINDOWS_1251, WINDOWS_1252};
+use encoding_rs::{EUC_JP, GB18030, ISO_2022_JP, KOI8_R, SHIFT_JIS, WINDOWS_1251, WINDOWS_1252};
 
 type CapturedTextChunk = (String, Vec<LocatorSegment>, Option<u64>, Option<String>);
 type StructuralSnapshot = (StructuralUnit, u64, Option<u64>);
@@ -995,4 +995,343 @@ fn utf16_without_bom_rejects_binary_control_units_and_generic_decode_carries_inc
         .unwrap();
     let scanned_total: u64 = bom_sink.progress.iter().map(|(d, _)| *d).sum();
     assert_eq!(scanned_total, 3);
+}
+
+#[test]
+fn csv_probe_does_not_hijack_rust_source_or_plain_text_with_occasional_commas() {
+    let registry = ExtractorRegistry::with_builtin_extractors();
+    let ctx = ExtractContext::new(test_governor());
+
+    // 1. Rust source code ending lines with `;` (empty trailing column if split by `;`)
+    let rust_code = b"use std::io;\nuse std::fs;\nfn main() {}\n";
+    let rust_info_no_ext = ProbeInfo::new(rust_code);
+    assert_eq!(CsvExtractor::new().probe(&rust_info_no_ext), ProbeMatch::None);
+    let rust_info_rs_ext = ProbeInfo::new(rust_code).with_file_name("main.rs");
+    assert_eq!(CsvExtractor::new().probe(&rust_info_rs_ext), ProbeMatch::None);
+
+    let mut rust_sink = CapturingSink::default();
+    let mut rust_input = ExtractInput::from_slice(rust_code);
+    let rust_out = registry
+        .extract_with_escalation(&rust_info_no_ext, &mut rust_input, &ctx, &mut rust_sink)
+        .unwrap();
+    assert!(matches!(
+        rust_out,
+        ExtractRouteOutcome::Completed {
+            ref extractor_id,
+            ..
+        } if extractor_id == "builtin.text"
+    ));
+
+    // Also Rust code where all lines end with `;`
+    let rust_all_semi = b"use std::io;\nuse std::fs;\nuse std::path::Path;\n";
+    assert_eq!(
+        CsvExtractor::new().probe(&ProbeInfo::new(rust_all_semi)),
+        ProbeMatch::None
+    );
+
+    // 2. Plain text without extension with commas on lines 1 and 3, with PII on line 1.
+    let plain_text = "Иванов И.И., карта 4111222233334444\nОбычная строка без запятых\nПетров П.П., телефон +79991234567\n".as_bytes();
+    let plain_info = ProbeInfo::new(plain_text);
+    assert_eq!(CsvExtractor::new().probe(&plain_info), ProbeMatch::None);
+
+    let mut plain_sink = CapturingSink::default();
+    let mut plain_input = ExtractInput::from_slice(plain_text);
+    let plain_out = registry
+        .extract_with_escalation(&plain_info, &mut plain_input, &ctx, &mut plain_sink)
+        .unwrap();
+    assert!(matches!(
+        plain_out,
+        ExtractRouteOutcome::Completed {
+            ref extractor_id,
+            ..
+        } if extractor_id == "builtin.text"
+    ));
+    let combined: String = plain_sink.chunks.iter().map(|(t, ..)| t.as_str()).collect();
+    assert!(
+        combined.contains("4111222233334444"),
+        "PII on line 1 must not be lost: {combined:?}"
+    );
+    assert!(combined.contains("Иванов"));
+}
+
+#[test]
+fn cp1251_csv_decodes_cyrillic_headers_and_values_without_0x1a_and_skips_utf16_in_csv_probe() {
+    let registry = ExtractorRegistry::with_builtin_extractors();
+    let ctx = ExtractContext::new(test_governor());
+
+    let csv_text = "ФИО;Карта\r\nИванов;4111222233334444\r\n";
+    let (cp1251_bytes, _, had_err) = WINDOWS_1251.encode(csv_text);
+    assert!(!had_err);
+
+    for mode in 0..3 {
+        let mut sink = CapturingSink::default();
+        let info = ProbeInfo::new(cp1251_bytes.as_ref())
+            .with_file_name("clients.csv")
+            .with_total_len(cp1251_bytes.len() as u64);
+        let mut cursor_data;
+        let mut input = match mode {
+            0 => ExtractInput::from_slice(cp1251_bytes.as_ref()),
+            1 => ExtractInput::from_random_access(Arc::new(SharedBytesSource(cp1251_bytes.to_vec()))),
+            _ => {
+                cursor_data = Cursor::new(cp1251_bytes.to_vec());
+                ExtractInput::from_sequential(&mut cursor_data, Some(cp1251_bytes.len() as u64))
+            }
+        };
+
+        let outcome = registry
+            .extract_with_escalation(&info, &mut input, &ctx, &mut sink)
+            .unwrap();
+        assert_eq!(
+            outcome,
+            ExtractRouteOutcome::Completed {
+                extractor_id: String::from("builtin.csv"),
+                format: String::from("csv"),
+                tier: ExtractorTier::BuiltinStandard,
+                estimated: false,
+                encoding: Some(String::from("windows-1251")),
+            }
+        );
+        assert_eq!(sink.records.len(), 1);
+        assert_eq!(sink.records[0][0].name, "ФИО");
+        assert_eq!(sink.records[0][0].value, "Иванов");
+        assert_eq!(sink.records[0][1].name, "Карта");
+        assert_eq!(sink.records[0][1].value, "4111222233334444");
+        for field in &sink.records[0] {
+            assert!(
+                !field.name.contains('\u{001A}') && !field.value.contains('\u{001A}'),
+                "unexpected 0x1A in CP1251 CSV field: {field:?}"
+            );
+        }
+    }
+
+    // UTF-16LE `.csv` must return ProbeMatch::None from CsvExtractor so TextExtractor handles it.
+    let utf16_csv = encode_utf16("ФИО;Карта\r\nИванов;4111222233334444\r\n", false, true);
+    let utf16_info = ProbeInfo::new(&utf16_csv).with_extension("csv");
+    assert_eq!(CsvExtractor::new().probe(&utf16_info), ProbeMatch::None);
+    let mut utf16_sink = CapturingSink::default();
+    let mut utf16_input = ExtractInput::from_slice(&utf16_csv);
+    let utf16_out = registry
+        .extract_with_escalation(&utf16_info, &mut utf16_input, &ctx, &mut utf16_sink)
+        .unwrap();
+    assert!(matches!(
+        utf16_out,
+        ExtractRouteOutcome::Completed {
+            ref extractor_id,
+            ..
+        } if extractor_id == "builtin.text"
+    ));
+    let full_utf16: String = utf16_sink.chunks.iter().map(|(t, ..)| t.as_str()).collect();
+    assert!(full_utf16.contains("Иванов"));
+    assert!(full_utf16.contains("4111222233334444"));
+}
+
+#[test]
+fn shift_jis_slice_crossing_256kib_chunk_boundary_has_no_replacement_char() {
+    let mut raw = Vec::new();
+    // Make `chardetng` detect Shift_JIS unambiguously right in the 8 KiB head,
+    // then pad to place a 2-byte Shift_JIS char across `TEXT_CHUNK_BYTES`.
+    let sjis_prefix = "日本語テストデータ ";
+    let (encoded_prefix, _, err1) = SHIFT_JIS.encode(sjis_prefix);
+    assert!(!err1);
+    while raw.len() < 4096 {
+        raw.extend_from_slice(encoded_prefix.as_ref());
+    }
+    raw.resize(ads_extract::TEXT_CHUNK_BYTES - 1, b'a');
+    let (boundary_char, _, err2) = SHIFT_JIS.encode("あ");
+    assert!(!err2);
+    assert_eq!(boundary_char.len(), 2);
+    raw.extend_from_slice(boundary_char.as_ref());
+    raw.extend_from_slice(b" 4111222233334444\n");
+
+    let registry = ExtractorRegistry::with_builtin_extractors();
+    let ctx = ExtractContext::new(test_governor());
+    let info = ProbeInfo::new(&raw[..8192])
+        .with_extension("txt")
+        .with_total_len(raw.len() as u64);
+    let mut sink = CapturingSink::default();
+    let mut input = ExtractInput::from_slice(&raw);
+    let outcome = registry
+        .extract_with_escalation(&info, &mut input, &ctx, &mut sink)
+        .unwrap();
+
+    assert!(matches!(
+        outcome,
+        ExtractRouteOutcome::Completed {
+            ref encoding,
+            ..
+        } if encoding.as_deref() == Some("Shift_JIS")
+    ));
+    assert!(sink.chunks.len() >= 2);
+    let full_text: String = sink.chunks.iter().map(|(t, ..)| t.as_str()).collect();
+    assert!(
+        !full_text.contains('\u{FFFD}'),
+        "unexpected U+FFFD replacement at Shift_JIS chunk boundary"
+    );
+    assert!(full_text.contains("あ 4111222233334444"));
+}
+
+#[test]
+fn euc_jp_gb18030_broken_sequences_preserve_tail_and_iso2022jp_sequential_makes_progress() {
+    // 1. EUC-JP broken sequence `0x8F 0xA1 0xFF` followed by card number
+    let euc_raw = b"a\x8F\xA1\xFF4111222233334444";
+    let euc_decoded = decode_slice_with_map(euc_raw, 0, TextEncoding::Other(EUC_JP));
+    assert!(
+        euc_decoded.text.contains("4111222233334444"),
+        "EUC-JP tail lost: {:?}",
+        euc_decoded.text
+    );
+    let card_u_start = euc_decoded.text.find("4111222233334444").unwrap();
+    let card_u_end = card_u_start + 16;
+    assert_eq!(
+        euc_decoded.map_utf8_span_to_raw(card_u_start, card_u_end),
+        (4, 20)
+    );
+
+    // 2. GB18030 broken sequence `0x81 0x30 0x81 0xFF` followed by card number
+    let gb_raw = b"a\x81\x30\x81\xFF4111222233334444";
+    let gb_decoded = decode_slice_with_map(gb_raw, 0, TextEncoding::Other(GB18030));
+    assert!(
+        gb_decoded.text.contains("4111222233334444"),
+        "GB18030 tail lost: {:?}",
+        gb_decoded.text
+    );
+    let gb_start = gb_decoded.text.find("4111222233334444").unwrap();
+    assert_eq!(
+        gb_decoded.map_utf8_span_to_raw(gb_start, gb_start + 16),
+        (5, 21)
+    );
+
+    // 3. ISO-2022-JP sequential, random-access, and slice extraction (> 2 * TEXT_CHUNK_BYTES)
+    //    detects ISO-2022-JP across all modes and preserves a unique tail after > 512 KiB.
+    let mut iso_raw = Vec::new();
+    let (iso_head, _, err) = ISO_2022_JP.encode("日本語テスト 4111222233334444\n");
+    assert!(!err);
+    while iso_raw.len() < 8192 {
+        iso_raw.extend_from_slice(iso_head.as_ref());
+    }
+    let body_start = iso_raw.len();
+    let (iso_mid, _, mid_err) = ISO_2022_JP.encode("中間行 0000111122223333\n");
+    assert!(!mid_err);
+    while iso_raw.len() < body_start + 2 * ads_extract::TEXT_CHUNK_BYTES + 4096 {
+        iso_raw.extend_from_slice(iso_mid.as_ref());
+    }
+    let (iso_tail, _, tail_err) = ISO_2022_JP.encode("末尾テスト 5555666677778888\n");
+    assert!(!tail_err);
+    iso_raw.extend_from_slice(iso_tail.as_ref());
+
+    let registry = ExtractorRegistry::with_builtin_extractors();
+    let ctx = ExtractContext::new(test_governor());
+    let iso_head_slice = iso_raw[..8192].to_vec();
+    let expected_total = iso_raw.len() as u64;
+
+    for mode in 0..3 {
+        let info = if mode == 0 {
+            ProbeInfo::new(&iso_head_slice).with_extension("txt")
+        } else {
+            ProbeInfo::new(&iso_head_slice)
+                .with_extension("txt")
+                .with_total_len(expected_total)
+        };
+        let mut cursor_data;
+        let mut input = match mode {
+            0 => {
+                cursor_data = Cursor::new(iso_raw.clone());
+                ExtractInput::from_sequential(&mut cursor_data, None)
+            }
+            1 => ExtractInput::from_random_access(Arc::new(SharedBytesSource(iso_raw.clone()))),
+            _ => ExtractInput::from_slice(&iso_raw),
+        };
+        let mut sink = CapturingSink::default();
+        let outcome = registry
+            .extract_with_escalation(&info, &mut input, &ctx, &mut sink)
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            ExtractRouteOutcome::Completed {
+                ref encoding,
+                ..
+            } if encoding.as_deref() == Some("ISO-2022-JP")
+        ));
+        assert!(
+            sink.chunks.len() >= 3,
+            "mode {mode}: expected >= 3 chunks across > 2 * TEXT_CHUNK_BYTES, got {}",
+            sink.chunks.len()
+        );
+        let scanned_bytes: u64 = sink.progress.iter().map(|(d, _)| *d).sum();
+        assert_eq!(scanned_bytes, expected_total);
+
+        let combined: String = sink.chunks.iter().map(|(t, ..)| t.as_str()).collect();
+        assert!(combined.contains("日本語テスト"));
+        assert!(combined.contains("4111222233334444"));
+        assert!(
+            combined.contains("末尾テスト"),
+            "mode {mode}: missing unique ISO-2022-JP tail"
+        );
+        assert!(
+            combined.contains("5555666677778888"),
+            "mode {mode}: missing unique tail card"
+        );
+    }
+}
+
+#[test]
+fn csv_probe_ignores_truncated_last_line_when_head_has_more_bytes() {
+    let mut wide_csv = Vec::from(&b"id,payload,card\n"[..]);
+    let pad = "x".repeat(2800);
+    for i in 1..=5 {
+        wide_csv.extend_from_slice(format!("{i},{pad},4111222233334444\n").as_bytes());
+    }
+    assert!(wide_csv.len() > 8192);
+    // 8 KiB head contains header + 2 full rows + truncated 3rd data row (only 2 cols before 8192 cut).
+    let head = &wide_csv[..8192];
+    let info = ProbeInfo::new(head).with_total_len(wide_csv.len() as u64);
+    assert_eq!(CsvExtractor::new().probe(&info), ProbeMatch::Magic);
+}
+
+#[test]
+fn csv_fast_scan_skips_leading_blank_lines_for_headers() {
+    let registry = ExtractorRegistry::with_builtin_extractors();
+    let mut csv = Vec::from(&b"\n\r\nuser,card\n"[..]);
+    for i in 0..5000 {
+        csv.extend_from_slice(format!("user_{i:04},4111222233334444\n").as_bytes());
+    }
+    let ctx = ExtractContext::new(test_governor()).with_read_plan(ReadPlan::FastScan {
+        seed: 7,
+        num_windows: 2,
+        window_size: 512,
+    });
+    let csv_head = csv[..8192].to_vec();
+    let info = ProbeInfo::new(&csv_head)
+        .with_extension("csv")
+        .with_total_len(csv.len() as u64);
+    let mut sink = CapturingSink::default();
+    let mut input = ExtractInput::from_random_access(Arc::new(SharedBytesSource(csv)));
+    let outcome = registry
+        .extract_with_escalation(&info, &mut input, &ctx, &mut sink)
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        ExtractRouteOutcome::Completed {
+            estimated: true,
+            ..
+        }
+    ));
+    assert_ne!(sink.records.len(), 0);
+    assert_eq!(sink.records[0][0].name, "user");
+    assert_eq!(sink.records[0][1].name, "card");
+
+    // F8: Invalid ReadPlan fails before emitter.mark_committed() on CsvExtractor::extract_random_access
+    let invalid_ctx = ExtractContext::new(test_governor()).with_read_plan(ReadPlan::FastScan {
+        seed: 1,
+        num_windows: 0,
+        window_size: 512,
+    });
+    let mut err_sink = CapturingSink::default();
+    let mut err_input = ExtractInput::from_slice(b"a,b\n1,2\n");
+    let mut err_emitter = AttemptEmitter::new(&mut err_sink, None);
+    let err = CsvExtractor::new()
+        .extract(&mut err_input, &invalid_ctx, &mut err_emitter)
+        .unwrap_err();
+    assert!(matches!(err, ExtractError::Corrupt(_)));
+    assert!(!err_emitter.is_committed());
 }

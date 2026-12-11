@@ -498,7 +498,7 @@ fn decode_generic_with_map(
     let mut raw_pos = raw_base_offset;
     let mut pos = 0usize;
     let mut pending_start = 0usize;
-    let mut scratch = [0u8; 8];
+    let mut scratch = [0u8; 32];
     let allow_ascii_fast = enc != encoding_rs::ISO_2022_JP;
 
     while pos < raw.len() {
@@ -515,22 +515,36 @@ fn decode_generic_with_map(
             }
         }
 
-        let (_result, read, written, _had_errors) =
-            decoder.decode_to_utf8(&raw[pos..=pos], &mut scratch, false);
-        pos += read;
-        if written > 0 {
-            let decoded_slice = std::str::from_utf8(&scratch[..written]).unwrap_or("");
-            text.push_str(decoded_slice);
-            let total_raw = pos.saturating_sub(pending_start);
-            record_generic_step(
-                &mut runs,
-                &mut utf8_pos,
-                &mut raw_pos,
-                decoded_slice,
-                total_raw,
-            );
-            pending_start = pos;
-        } else if read == 0 {
+        let byte_in = &raw[pos..=pos];
+        let mut byte_consumed = 0usize;
+        loop {
+            let (result, read, written, _had_errors) =
+                decoder.decode_to_utf8(&byte_in[byte_consumed..], &mut scratch, false);
+            byte_consumed += read;
+            pos += read;
+            if written > 0 {
+                let decoded_slice = std::str::from_utf8(&scratch[..written]).unwrap_or("");
+                text.push_str(decoded_slice);
+                let total_raw = pos.saturating_sub(pending_start);
+                record_generic_step(
+                    &mut runs,
+                    &mut utf8_pos,
+                    &mut raw_pos,
+                    decoded_slice,
+                    total_raw,
+                );
+                pending_start = pos;
+            }
+            match result {
+                encoding_rs::CoderResult::InputEmpty => break,
+                encoding_rs::CoderResult::OutputFull => {
+                    if read == 0 && written == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        if byte_consumed == 0 {
             break;
         }
     }
@@ -552,11 +566,13 @@ fn decode_generic_with_map(
                 );
                 pending_start = pos;
             }
-            if matches!(result, encoding_rs::CoderResult::InputEmpty) && written == 0 {
-                break;
-            }
-            if written == 0 {
-                break;
+            match result {
+                encoding_rs::CoderResult::InputEmpty => break,
+                encoding_rs::CoderResult::OutputFull => {
+                    if written == 0 {
+                        break;
+                    }
+                }
             }
         }
     }
@@ -620,7 +636,11 @@ fn record_generic_step(
     if char_count == 1 {
         let ch = decoded_slice.chars().next().unwrap_or(char::REPLACEMENT_CHARACTER);
         let ulen = u8::try_from(ch.len_utf8()).unwrap_or(1);
-        let rlen = u8::try_from(total_raw.clamp(1, usize::from(u8::MAX))).unwrap_or(1);
+        let rlen = if total_raw == 0 {
+            0
+        } else {
+            u8::try_from(total_raw.clamp(1, usize::from(u8::MAX))).unwrap_or(1)
+        };
         push_run(runs, utf8_pos, raw_pos, rlen, ulen);
         return;
     }
@@ -631,9 +651,14 @@ fn record_generic_step(
     for (idx, ch) in decoded_slice.chars().enumerate() {
         let ulen = u8::try_from(ch.len_utf8()).unwrap_or(1);
         let rlen_usize = if idx + 1 == char_count {
-            remaining_raw.max(1)
+            remaining_raw
         } else {
-            let take = remaining_raw.saturating_sub(char_count - 1 - idx).max(1);
+            let rest_chars = char_count - 1 - idx;
+            let take = if remaining_raw > rest_chars {
+                remaining_raw - rest_chars
+            } else {
+                remaining_raw.min(1)
+            };
             remaining_raw = remaining_raw.saturating_sub(take);
             take
         };
@@ -745,6 +770,17 @@ pub fn detect_text_encoding(sample: &[u8], has_more_bytes: bool) -> DetectedSamp
     };
 
     if simdutf8::basic::from_utf8(utf8_check_slice).is_ok() {
+        if memchr::memchr(0x1B, utf8_check_slice).is_some() {
+            let mut detector = EncodingDetector::new();
+            detector.feed(sample, !has_more_bytes);
+            let (guessed, _assessed) = detector.guess_assess(None, true);
+            if guessed == encoding_rs::ISO_2022_JP {
+                return DetectedSample::Text {
+                    encoding: TextEncoding::Other(encoding_rs::ISO_2022_JP),
+                    bom_len: 0,
+                };
+            }
+        }
         return DetectedSample::Text {
             encoding: TextEncoding::Utf8,
             bom_len: 0,
@@ -1112,6 +1148,8 @@ fn extract_random_access(
     })
 }
 
+type DecodeChunkFn = fn(&[u8], u64, TextEncoding, bool) -> (DecodedTextChunk, usize);
+
 #[allow(clippy::too_many_arguments)]
 fn emit_random_access_window(
     input: &ExtractInput<'_>,
@@ -1122,6 +1160,31 @@ fn emit_random_access_window(
     total_len: u64,
     encoding: TextEncoding,
     enc_name: &str,
+) -> Result<(), ExtractError> {
+    emit_random_access_window_with(
+        input,
+        ctx,
+        emitter,
+        window,
+        bom_len,
+        total_len,
+        encoding,
+        enc_name,
+        decode_chunk_with_map,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_random_access_window_with(
+    input: &ExtractInput<'_>,
+    ctx: &ExtractContext<'_>,
+    emitter: &mut AttemptEmitter<'_>,
+    window: ByteWindow,
+    bom_len: u64,
+    total_len: u64,
+    encoding: TextEncoding,
+    enc_name: &str,
+    decode_fn: DecodeChunkFn,
 ) -> Result<(), ExtractError> {
     let mut start = window.start.max(bom_len);
     let mut end = window.end.min(total_len);
@@ -1142,7 +1205,7 @@ fn emit_random_access_window(
     }
 
     if let Some(full_slice) = input.as_slice() {
-        return emit_slice_window(
+        return emit_slice_window_with(
             full_slice,
             start,
             end,
@@ -1152,6 +1215,7 @@ fn emit_random_access_window(
             enc_name,
             ctx,
             emitter,
+            decode_fn,
         );
     }
 
@@ -1190,7 +1254,7 @@ fn emit_random_access_window(
             continue;
         }
 
-        let (decoded, consumed) = decode_chunk_with_map(
+        let (decoded, consumed) = decode_fn(
             active_raw,
             active_base,
             encoding,
@@ -1199,16 +1263,23 @@ fn emit_random_access_window(
         if consumed > 0 {
             let raw_end = active_base.saturating_add(u64::try_from(consumed).unwrap_or(u64::MAX));
             emit_decoded_chunk(emitter, decoded.text, active_base, raw_end, enc_name)?;
-        }
-
-        let leftover = &active_raw[consumed..];
-        if leftover.is_empty() {
+            let leftover = &active_raw[consumed..];
+            if leftover.is_empty() {
+                carry.clear();
+            } else {
+                carry_offset = raw_end;
+                carry = leftover.to_vec();
+            }
+        } else if active_raw.len() >= TEXT_CHUNK_BYTES || (is_window_eof && is_true_eof) {
+            let forced = decode_slice_with_map(active_raw, active_base, encoding);
+            let raw_end =
+                active_base.saturating_add(u64::try_from(active_raw.len()).unwrap_or(u64::MAX));
+            emit_decoded_chunk(emitter, forced.text, active_base, raw_end, enc_name)?;
             carry.clear();
+            carry_offset = raw_end;
         } else {
-            let new_carry_offset = active_base.saturating_add(u64::try_from(consumed).unwrap_or(u64::MAX));
-            let leftover_owned = leftover.to_vec();
-            carry = leftover_owned;
-            carry_offset = new_carry_offset;
+            carry_offset = active_base;
+            carry = active_raw.to_vec();
         }
 
         pos += u64::try_from(remaining).unwrap_or(u64::MAX);
@@ -1224,7 +1295,7 @@ fn emit_random_access_window(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn emit_slice_window(
+fn emit_slice_window_with(
     full_slice: &[u8],
     start: u64,
     end: u64,
@@ -1234,6 +1305,7 @@ fn emit_slice_window(
     enc_name: &str,
     ctx: &ExtractContext<'_>,
     emitter: &mut AttemptEmitter<'_>,
+    decode_fn: DecodeChunkFn,
 ) -> Result<(), ExtractError> {
     let mut start_idx = usize::try_from(start).unwrap_or(full_slice.len());
     let mut end_idx = usize::try_from(end).unwrap_or(full_slice.len()).min(full_slice.len());
@@ -1256,6 +1328,26 @@ fn emit_slice_window(
         ctx.check_cancelled()?;
         let mut chunk_end = (pos + TEXT_CHUNK_BYTES).min(end_idx);
         let is_final = chunk_end == end_idx;
+
+        if matches!(encoding, TextEncoding::Other(_)) {
+            let slice = &full_slice[pos..chunk_end];
+            let raw_start = u64::try_from(pos).unwrap_or(u64::MAX);
+            let (decoded, consumed) =
+                decode_fn(slice, raw_start, encoding, is_final && is_true_eof);
+            if consumed > 0 {
+                let raw_end = raw_start.saturating_add(u64::try_from(consumed).unwrap_or(u64::MAX));
+                emit_decoded_chunk(emitter, decoded.text, raw_start, raw_end, enc_name)?;
+                pos += consumed;
+            } else if is_final && !is_true_eof {
+                break;
+            } else {
+                let forced = decode_slice_with_map(slice, raw_start, encoding);
+                let raw_end = u64::try_from(chunk_end).unwrap_or(u64::MAX);
+                emit_decoded_chunk(emitter, forced.text, raw_start, raw_end, enc_name)?;
+                pos = chunk_end;
+            }
+            continue;
+        }
 
         if !is_final {
             chunk_end = trim_incomplete_tail(full_slice, pos, chunk_end, encoding);
@@ -1352,6 +1444,15 @@ fn extract_sequential(
     ctx: &ExtractContext<'_>,
     emitter: &mut AttemptEmitter<'_>,
 ) -> Result<ExtractOutcome, ExtractError> {
+    extract_sequential_with(input, ctx, emitter, decode_chunk_with_map)
+}
+
+fn extract_sequential_with(
+    input: &mut ExtractInput<'_>,
+    ctx: &ExtractContext<'_>,
+    emitter: &mut AttemptEmitter<'_>,
+    decode_fn: DecodeChunkFn,
+) -> Result<ExtractOutcome, ExtractError> {
     let known_len = input.known_len();
     let max_bytes = fast_scan_byte_cap(ctx.read_plan)?;
 
@@ -1395,6 +1496,7 @@ fn extract_sequential(
 
     loop {
         ctx.check_cancelled()?;
+        let prev_len = carry.len();
         if !stream_eof && !hit_cap && carry.len() < TEXT_CHUNK_BYTES {
             fill_sequential_buffer(
                 input,
@@ -1415,23 +1517,25 @@ fn extract_sequential(
         }
 
         let at_end = stream_eof || hit_cap;
-        let (decoded, consumed) = decode_chunk_with_map(&carry, carry_offset, encoding, at_end);
+        let (decoded, consumed) = decode_fn(&carry, carry_offset, encoding, at_end);
         if consumed > 0 {
             let raw_end = carry_offset.saturating_add(u64::try_from(consumed).unwrap_or(u64::MAX));
             emit_decoded_chunk(emitter, decoded.text, carry_offset, raw_end, enc_name)?;
             carry_offset = raw_end;
             carry.drain(..consumed);
-        }
-
-        if at_end && carry.is_empty() {
-            break;
-        }
-        if at_end && consumed == 0 {
+        } else if at_end || carry.len() >= TEXT_CHUNK_BYTES || carry.len() == prev_len {
             let decoded = decode_slice_with_map(&carry, carry_offset, encoding);
             let raw_end =
                 carry_offset.saturating_add(u64::try_from(carry.len()).unwrap_or(u64::MAX));
             emit_decoded_chunk(emitter, decoded.text, carry_offset, raw_end, enc_name)?;
+            carry_offset = raw_end;
             carry.clear();
+            if at_end {
+                break;
+            }
+        }
+
+        if at_end && carry.is_empty() {
             break;
         }
     }
@@ -1474,4 +1578,196 @@ fn fill_sequential_buffer(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    use ads_mem::{MemoryGovernor, MemoryProfile};
+
+    use super::*;
+    use crate::emitter::ExtractSink;
+    use crate::source::RandomAccessSource;
+
+    #[derive(Default)]
+    struct TestSink {
+        text: String,
+        chunk_ranges: Vec<(u64, u64)>,
+        scanned_bytes: u64,
+    }
+
+    impl ExtractSink for TestSink {
+        fn on_event(&mut self, event: ExtractEvent<'_>) -> Result<(), ExtractError> {
+            match event {
+                ExtractEvent::TextChunk {
+                    text,
+                    locator_segments,
+                    ..
+                } => {
+                    self.text.push_str(&text);
+                    if let Some(LocatorSegment::FileByteRange { start, end }) =
+                        locator_segments.first()
+                    {
+                        self.chunk_ranges.push((*start, *end));
+                    }
+                }
+                ExtractEvent::Progress {
+                    scanned_bytes_delta,
+                    ..
+                } => {
+                    self.scanned_bytes += scanned_bytes_delta;
+                }
+                ExtractEvent::RecordBatch { .. } | ExtractEvent::ChildStream { .. } => {}
+            }
+            Ok(())
+        }
+    }
+
+    struct VecSource(Vec<u8>);
+
+    impl RandomAccessSource for VecSource {
+        fn len(&self) -> u64 {
+            u64::try_from(self.0.len()).unwrap_or(u64::MAX)
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            let Ok(start) = usize::try_from(offset) else {
+                return Ok(0);
+            };
+            if start >= self.0.len() || buf.is_empty() {
+                return Ok(0);
+            }
+            let avail = &self.0[start..];
+            let n = avail.len().min(buf.len());
+            buf[..n].copy_from_slice(&avail[..n]);
+            Ok(n)
+        }
+    }
+
+    fn stalling_decoder(
+        raw: &[u8],
+        raw_base_offset: u64,
+        encoding: TextEncoding,
+        is_eof: bool,
+    ) -> (DecodedTextChunk, usize) {
+        if !is_eof {
+            return (
+                DecodedTextChunk {
+                    text: String::new(),
+                    encoding,
+                    offset_map: OffsetMap::Identity {
+                        raw_start: raw_base_offset,
+                        len: 0,
+                    },
+                },
+                0,
+            );
+        }
+        decode_chunk_with_map(raw, raw_base_offset, encoding, true)
+    }
+
+    #[test]
+    fn record_generic_step_preserves_total_raw_when_chars_exceed_raw_bytes() {
+        let mut runs = Vec::new();
+        let mut utf8_pos = 0usize;
+        let mut raw_pos = 10u64;
+        record_generic_step(&mut runs, &mut utf8_pos, &mut raw_pos, "ab", 1);
+        assert_eq!(raw_pos, 11);
+
+        let mut runs3 = Vec::new();
+        let mut utf8_pos3 = 0usize;
+        let mut raw_pos3 = 0u64;
+        record_generic_step(&mut runs3, &mut utf8_pos3, &mut raw_pos3, "\u{FFFD}a", 3);
+        assert_eq!(raw_pos3, 3);
+    }
+
+    #[test]
+    fn forward_progress_guards_recover_when_decoder_returns_zero_consumed() {
+        let gov = Arc::new(MemoryGovernor::new(
+            MemoryProfile::Balanced,
+            64 * 1024 * 1024,
+            None,
+            2,
+        ));
+        let ctx = ExtractContext::new(gov);
+        let (iso_prefix, _, err1) = encoding_rs::ISO_2022_JP.encode("日本語テスト ");
+        assert!(!err1);
+        let (iso_tail, _, err2) = encoding_rs::ISO_2022_JP.encode("末尾 5555666677778888\n");
+        assert!(!err2);
+
+        let mut raw = Vec::new();
+        raw.extend_from_slice(iso_prefix.as_ref());
+        while raw.len() < 2 * TEXT_CHUNK_BYTES + 32_768 {
+            raw.extend_from_slice(b"aaaa");
+        }
+        raw.extend_from_slice(iso_tail.as_ref());
+        let expected_len = u64::try_from(raw.len()).unwrap_or(u64::MAX);
+        let enc = TextEncoding::Other(encoding_rs::ISO_2022_JP);
+
+        // 1. Sequential forward-progress guard (`carry.len() >= TEXT_CHUNK_BYTES` when `consumed == 0`)
+        let mut seq_sink = TestSink::default();
+        let mut cursor = Cursor::new(raw.clone());
+        let mut seq_input = ExtractInput::from_sequential(&mut cursor, Some(expected_len));
+        let mut seq_emitter = AttemptEmitter::new(&mut seq_sink, None);
+        let seq_out =
+            extract_sequential_with(&mut seq_input, &ctx, &mut seq_emitter, stalling_decoder)
+                .unwrap();
+        assert!(matches!(seq_out, ExtractOutcome::Completed { .. }));
+        assert_eq!(seq_sink.scanned_bytes, expected_len);
+        assert!(seq_sink.chunk_ranges.len() >= 3);
+        assert_eq!(seq_sink.chunk_ranges.first().map(|r| r.0), Some(0));
+        assert_eq!(seq_sink.chunk_ranges.last().map(|r| r.1), Some(expected_len));
+        assert!(seq_sink.text.contains("日本語テスト"));
+        assert!(seq_sink.text.contains("末尾 5555666677778888"));
+
+        // 2. RandomAccessSource forward-progress guard (`active_raw.len() >= TEXT_CHUNK_BYTES`)
+        let mut ra_sink = TestSink::default();
+        let ra_input = ExtractInput::from_random_access(Arc::new(VecSource(raw.clone())));
+        let mut ra_emitter = AttemptEmitter::new(&mut ra_sink, None);
+        ra_emitter.mark_committed().unwrap();
+        emit_random_access_window_with(
+            &ra_input,
+            &ctx,
+            &mut ra_emitter,
+            ByteWindow {
+                start: 0,
+                end: expected_len,
+            },
+            0,
+            expected_len,
+            enc,
+            "ISO-2022-JP",
+            stalling_decoder,
+        )
+        .unwrap();
+        assert_eq!(ra_sink.scanned_bytes, expected_len);
+        assert!(ra_sink.chunk_ranges.len() >= 3);
+        assert!(ra_sink.text.contains("末尾 5555666677778888"));
+
+        // 3. Slice window forward-progress guard (`emit_slice_window_with` `consumed == 0` fallback)
+        let mut slice_sink = TestSink::default();
+        let slice_input = ExtractInput::from_slice(&raw);
+        let mut slice_emitter = AttemptEmitter::new(&mut slice_sink, None);
+        slice_emitter.mark_committed().unwrap();
+        emit_random_access_window_with(
+            &slice_input,
+            &ctx,
+            &mut slice_emitter,
+            ByteWindow {
+                start: 0,
+                end: expected_len,
+            },
+            0,
+            expected_len,
+            enc,
+            "ISO-2022-JP",
+            stalling_decoder,
+        )
+        .unwrap();
+        assert_eq!(slice_sink.scanned_bytes, expected_len);
+        assert!(slice_sink.chunk_ranges.len() >= 3);
+        assert!(slice_sink.text.contains("末尾 5555666677778888"));
+    }
 }
