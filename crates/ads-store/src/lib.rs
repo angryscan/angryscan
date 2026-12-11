@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod distinct;
 pub mod meta;
 pub mod occ;
 mod state;
@@ -9,9 +10,13 @@ pub mod store;
 pub mod wal;
 mod worker;
 
+pub use distinct::{
+    DISTINCT_PARTITIONS, DistinctIndexSummary, DistinctPartitionMeta, StoredDistinctValue,
+    distinct_partition,
+};
 pub use meta::{
-    DetectorManifestEntry, SCAN_META_SCHEMA_VERSION, ScanMeta, ScanStoreConfig,
-    generate_scan_ulid,
+    DEFAULT_DISTINCT_SPILL_THRESHOLD_BYTES, DetectorManifestEntry, SCAN_META_SCHEMA_VERSION,
+    ScanMeta, ScanStoreConfig, generate_scan_ulid,
 };
 pub use occ::{OCC_TARGET_FRAME_BYTES, OccFrameRef, OccSegmentReader, OccSegmentWriter};
 pub use store::{ScanStore, StoreWorkerWriter};

@@ -1,8 +1,9 @@
 //! `ScanStore` (`ResultSink` implementation, `open_for_resume`, and state exports).
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ads_mem::{MemoryGovernor, MemoryProfile, PoolKind};
@@ -11,9 +12,17 @@ use ads_sink::{
     ObjectStatus, ResultSink, ResumeState, ScanLifecycleState, ScanProgressSnapshot, ScanSummary,
     SinkError, TelemetryTracker, WorkerResultWriter,
 };
-use ads_types::{PluginFaultSummary, SourceFingerprint};
+use ads_types::{Hmac256, PluginFaultSummary, SourceFingerprint};
 
-use crate::meta::{SCAN_META_SCHEMA_VERSION, ScanMeta, ScanStoreConfig, now_unix_ns};
+use crate::distinct::{
+    DistinctIndexSummary, StoredDistinctValue, WorkerDistinctState, has_any_run_files,
+    iter_distinct_values_in_dir, lookup_distinct_value_in_dir, merge_runs_to_distinct,
+    read_distinct_index, read_distinct_partition_in_dir, recover_runs_for_previous_epoch,
+};
+use crate::meta::{
+    SCAN_META_SCHEMA_VERSION, ScanMeta, ScanStoreConfig, normalize_distinct_spill_threshold,
+    now_unix_ns,
+};
 use crate::occ::{
     OccFrameRef, OccSegmentReader, OccSegmentWriter, build_decoder_dictionary,
     build_encoder_dictionary,
@@ -87,6 +96,9 @@ impl ScanStore {
             fs::create_dir_all(scan_dir.join(sub))?;
         }
 
+        let distinct_spill_threshold_bytes =
+            normalize_distinct_spill_threshold(config.distinct_spill_threshold_bytes);
+
         let meta = ScanMeta {
             schema_version: SCAN_META_SCHEMA_VERSION,
             scan_ulid,
@@ -100,6 +112,7 @@ impl ScanStore {
             scan_profile: config.scan_profile,
             include_raw_values: config.include_raw_values,
             detector_manifest: config.detector_manifest,
+            distinct_spill_threshold_bytes,
         };
         ScanMeta::write_atomic(&scan_dir, &meta)?;
 
@@ -112,6 +125,8 @@ impl ScanStore {
         wal.sync()?;
 
         let occ_dir = scan_dir.join("occ");
+        let runs_dir = scan_dir.join("runs");
+        let distinct_dir = scan_dir.join("distinct");
         let decoder_dict = build_decoder_dictionary();
         let occ_reader = OccSegmentReader::with_dictionary(&occ_dir, decoder_dict);
 
@@ -119,10 +134,14 @@ impl ScanStore {
             inner: Arc::new(StoreInner {
                 scan_dir,
                 occ_dir,
+                runs_dir,
+                distinct_dir,
                 wal_path,
                 readonly: false,
                 closed: AtomicBool::new(false),
                 discard_seq: AtomicU64::new(0),
+                run_seq: AtomicU64::new(0),
+                distinct_spill_threshold_bytes,
                 wal_truncated_bytes: 0,
                 governor,
                 telemetry,
@@ -131,6 +150,8 @@ impl ScanStore {
                 meta: Mutex::new(meta),
                 runtime: Mutex::new(RuntimeState::default()),
                 wal: Some(Mutex::new(wal)),
+                active_distinct_buffers: Mutex::new(Vec::new()),
+                blocking_acquire_waiters: AtomicUsize::new(0),
             }),
         })
     }
@@ -144,6 +165,11 @@ impl ScanStore {
         let runtime = RuntimeState::from_wal_records(replay.records);
 
         let occ_dir = scan_dir.join("occ");
+        let runs_dir = scan_dir.join("runs");
+        let distinct_dir = scan_dir.join("distinct");
+        let distinct_spill_threshold_bytes =
+            normalize_distinct_spill_threshold(meta.distinct_spill_threshold_bytes);
+        let restored_discard_seq = runtime.restored_discard_seq();
         let decoder_dict = build_decoder_dictionary();
         let occ_reader = OccSegmentReader::with_dictionary(&occ_dir, decoder_dict);
         let governor = Arc::new(MemoryGovernor::new(
@@ -159,10 +185,14 @@ impl ScanStore {
             inner: Arc::new(StoreInner {
                 scan_dir,
                 occ_dir,
+                runs_dir,
+                distinct_dir,
                 wal_path,
                 readonly: true,
                 closed: AtomicBool::new(false),
-                discard_seq: AtomicU64::new(0),
+                discard_seq: AtomicU64::new(restored_discard_seq),
+                run_seq: AtomicU64::new(0),
+                distinct_spill_threshold_bytes,
                 wal_truncated_bytes: replay.truncated_bytes,
                 governor,
                 telemetry: Arc::new(TelemetryTracker::new()),
@@ -171,6 +201,8 @@ impl ScanStore {
                 meta: Mutex::new(meta),
                 runtime: Mutex::new(runtime),
                 wal: None,
+                active_distinct_buffers: Mutex::new(Vec::new()),
+                blocking_acquire_waiters: AtomicUsize::new(0),
             }),
         })
     }
@@ -201,12 +233,26 @@ impl ScanStore {
         }
 
         let mut meta = ScanMeta::read(&scan_dir)?;
+        let prev_epoch = meta.epoch;
         let wal_path = scan_dir.join("ledger").join("wal.seg");
         let replay = replay_wal_and_truncate(&wal_path)?;
-        let runtime = RuntimeState::from_wal_records(replay.records);
 
-        let new_epoch = meta
-            .epoch
+        let occ_dir = scan_dir.join("occ");
+        let runs_dir = scan_dir.join("runs");
+        let distinct_dir = scan_dir.join("distinct");
+        let decoder_dict = build_decoder_dictionary();
+        let occ_reader = OccSegmentReader::with_dictionary(&occ_dir, decoder_dict);
+
+        let runtime = RuntimeState::from_wal_records(replay.records.clone());
+        recover_runs_for_previous_epoch(
+            prev_epoch,
+            &runs_dir,
+            &occ_reader,
+            &replay.records,
+            &runtime,
+        )?;
+
+        let new_epoch = prev_epoch
             .checked_add(1)
             .ok_or_else(|| SinkError::Io(String::from("store epoch overflow")))?;
         let resumed_state = ScanLifecycleState::Resumed { epoch: new_epoch };
@@ -222,18 +268,22 @@ impl ScanStore {
         })?;
         wal.sync()?;
 
-        let occ_dir = scan_dir.join("occ");
-        let decoder_dict = build_decoder_dictionary();
-        let occ_reader = OccSegmentReader::with_dictionary(&occ_dir, decoder_dict);
+        let distinct_spill_threshold_bytes =
+            normalize_distinct_spill_threshold(meta.distinct_spill_threshold_bytes);
+        let restored_discard_seq = runtime.restored_discard_seq();
 
         Ok(Self {
             inner: Arc::new(StoreInner {
                 scan_dir,
                 occ_dir,
+                runs_dir,
+                distinct_dir,
                 wal_path,
                 readonly: false,
                 closed: AtomicBool::new(false),
-                discard_seq: AtomicU64::new(0),
+                discard_seq: AtomicU64::new(restored_discard_seq),
+                run_seq: AtomicU64::new(0),
+                distinct_spill_threshold_bytes,
                 wal_truncated_bytes: replay.truncated_bytes,
                 governor,
                 telemetry,
@@ -242,6 +292,8 @@ impl ScanStore {
                 meta: Mutex::new(meta),
                 runtime: Mutex::new(runtime),
                 wal: Some(Mutex::new(wal)),
+                active_distinct_buffers: Mutex::new(Vec::new()),
+                blocking_acquire_waiters: AtomicUsize::new(0),
             }),
         })
     }
@@ -427,6 +479,75 @@ impl ScanStore {
         runtime.build_incremental_baseline(&meta)
     }
 
+    /// Flushes all active workers' in-memory distinct-value buffers to `runs/`.
+    pub fn flush_all_distinct_runs(&self) -> Result<(), SinkError> {
+        self.inner.flush_all_distinct_runs()
+    }
+
+    /// Returns the dense `RowId` (`u32`) assigned to an indexed `object_id`, or `None` for `Clean`/absent objects.
+    #[must_use]
+    pub fn object_row_id(&self, object_id: u64) -> Option<u32> {
+        self.inner
+            .runtime
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .object_row_ids
+            .get(&object_id)
+            .copied()
+    }
+
+    /// Returns the `object_id` corresponding to a dense `RowId` (`u32`), if present.
+    #[must_use]
+    pub fn row_id_to_object_id(&self, row_id: u32) -> Option<u64> {
+        let idx = usize::try_from(row_id).ok()?;
+        self.inner
+            .runtime
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .row_id_to_object_id
+            .get(idx)
+            .copied()
+    }
+
+    /// Returns the number of indexed objects (`Affected | Skipped | Errored`) assigned dense `RowId`s.
+    #[must_use]
+    pub fn indexed_object_count(&self) -> u32 {
+        let len = self
+            .inner
+            .runtime
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .row_id_to_object_id
+            .len();
+        u32::try_from(len).unwrap_or(u32::MAX)
+    }
+
+    /// Looks up all [`StoredDistinctValue`] entries for `value_hmac` by reading only its target partition.
+    pub fn lookup_distinct_value(
+        &self,
+        value_hmac: &Hmac256,
+    ) -> Result<Vec<StoredDistinctValue>, SinkError> {
+        lookup_distinct_value_in_dir(&self.inner.distinct_dir, value_hmac)
+    }
+
+    /// Reads all [`StoredDistinctValue`] entries from a single partition `0..64`.
+    pub fn read_distinct_partition(
+        &self,
+        partition: usize,
+    ) -> Result<Vec<StoredDistinctValue>, SinkError> {
+        read_distinct_partition_in_dir(&self.inner.distinct_dir, partition)
+    }
+
+    /// Iterates all [`StoredDistinctValue`] entries across all 64 `distinct/p{00..63}.seg` partitions.
+    pub fn iter_distinct_values(&self) -> Result<Vec<StoredDistinctValue>, SinkError> {
+        iter_distinct_values_in_dir(&self.inner.distinct_dir)
+    }
+
+    /// Reads summary metadata from `distinct/index.bin`.
+    pub fn distinct_stats(&self) -> Result<DistinctIndexSummary, SinkError> {
+        read_distinct_index(&self.inner.distinct_dir)
+    }
+
     /// Records a scan lifecycle state transition with an explicit nanosecond timestamp.
     pub fn record_state_transition_at(
         &self,
@@ -434,6 +555,10 @@ impl ScanStore {
         timestamp_ns: u64,
     ) -> Result<(), SinkError> {
         let wal_mutex = self.inner.ensure_writable()?;
+
+        if matches!(state, ScanLifecycleState::Paused { .. }) {
+            self.flush_all_distinct_runs()?;
+        }
 
         {
             let mut runtime = self
@@ -502,11 +627,14 @@ impl ResultSink for ScanStore {
             worker_id_u16,
             &self.inner.encoder_dict,
         )?;
+        let distinct = Arc::new(Mutex::new(WorkerDistinctState::new(epoch, worker_id_u16)));
+        self.inner.register_distinct_buffer(&distinct);
         Ok(Box::new(StoreWorkerWriter {
             inner: Arc::clone(&self.inner),
             segment,
             staged: Vec::new(),
             staged_bytes: 0,
+            distinct,
         }))
     }
 
@@ -531,9 +659,34 @@ impl ResultSink for ScanStore {
 
     fn finalize(&self) -> Result<ScanSummary, SinkError> {
         let wal_mutex = self.inner.ensure_writable()?;
+        self.flush_all_distinct_runs()?;
         {
             let wal = wal_mutex.lock().unwrap_or_else(PoisonError::into_inner);
             wal.sync()?;
+        }
+
+        let needs_distinct_merge = has_any_run_files(&self.inner.runs_dir)?
+            || !self.inner.distinct_dir.join("index.bin").is_file();
+        if needs_distinct_merge {
+            let object_lookup: HashMap<u64, (u32, u64)> = {
+                let runtime = self
+                    .inner
+                    .runtime
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                runtime
+                    .object_row_ids
+                    .iter()
+                    .map(|(&object_id, &row_id)| {
+                        (object_id, (row_id, runtime.committed_generation(object_id)))
+                    })
+                    .collect()
+            };
+            let _ = merge_runs_to_distinct(
+                &self.inner.runs_dir,
+                &self.inner.distinct_dir,
+                &object_lookup,
+            )?;
         }
 
         let current_status = self.meta().status;
@@ -627,14 +780,19 @@ impl ResultSink for ScanStore {
     }
 
     fn discard_staged_object(&self, object_id: u64) -> Result<(), SinkError> {
-        let _ = self.inner.ensure_writable()?;
+        let wal_mutex = self.inner.ensure_writable()?;
         let mut runtime = self
             .inner
             .runtime
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        runtime.staged_occ_refs.remove(&object_id);
         let next_gen = runtime.discard_generation(object_id).saturating_add(1);
+        let mut wal = wal_mutex.lock().unwrap_or_else(PoisonError::into_inner);
+        wal.append(&WalRecord::ObjectDiscarded {
+            object_id,
+            generation: next_gen,
+        })?;
+        runtime.staged_occ_refs.remove(&object_id);
         runtime.discard_generations.insert(object_id, next_gen);
         self.inner.discard_seq.fetch_add(1, Ordering::AcqRel);
         Ok(())

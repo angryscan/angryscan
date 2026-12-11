@@ -10,8 +10,9 @@ use ads_sink::{
     ResultSink, ScanLifecycleState, SinkError, SkipReason,
 };
 use ads_store::{
-    DetectorManifestEntry, OCC_TARGET_FRAME_BYTES, OccFrameRef, SCAN_META_SCHEMA_VERSION,
-    ScanMeta, ScanStore, ScanStoreConfig, WalRecord, generate_scan_ulid,
+    DEFAULT_DISTINCT_SPILL_THRESHOLD_BYTES, DetectorManifestEntry, OCC_TARGET_FRAME_BYTES,
+    OccFrameRef, SCAN_META_SCHEMA_VERSION, ScanMeta, ScanStore, ScanStoreConfig, WalRecord,
+    generate_scan_ulid,
 };
 use ads_types::{
     DetectorId, FindingFlags, Hmac256, Locator, LocatorSegment, MaskedPreview, Normalizer,
@@ -44,6 +45,7 @@ fn make_config(plan_fingerprint: [u8; 32], started_at_ns: u64) -> ScanStoreConfi
         read_plan: ReadPlan::Full,
         scan_profile: String::from("default"),
         include_raw_values: false,
+        distinct_spill_threshold_bytes: DEFAULT_DISTINCT_SPILL_THRESHOLD_BYTES,
         detector_manifest: vec![
             DetectorManifestEntry {
                 detector_id: DetectorId(0),

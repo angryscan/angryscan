@@ -1,12 +1,13 @@
 //! Per-worker writer handle (`StoreWorkerWriter`) buffering `occ` frames and committing WAL checkpoints.
 
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, PoisonError};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
-use ads_mem::{BufferLease, PoolKind};
+use ads_mem::{BufferLease, PoolError, PoolKind};
 use ads_sink::{FindingBatch, FindingRecord, SinkError, WorkerResultWriter};
 
+use crate::distinct::WorkerDistinctState;
 use crate::occ::{OCC_TARGET_FRAME_BYTES, OccSegmentWriter, estimate_record_uncompressed_bytes};
 use crate::state::{StoreInner, map_pool_error, merge_plugin_fault};
 use crate::wal::WalRecord;
@@ -18,23 +19,78 @@ pub struct StoreWorkerWriter {
     pub(crate) segment: OccSegmentWriter,
     pub(crate) staged: Vec<(FindingRecord, u64)>,
     pub(crate) staged_bytes: usize,
+    pub(crate) distinct: Arc<Mutex<WorkerDistinctState>>,
+}
+
+struct BlockingWaiterGuard<'a> {
+    counter: &'a AtomicUsize,
+}
+
+impl<'a> BlockingWaiterGuard<'a> {
+    fn acquire(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self { counter }
+    }
+}
+
+impl Drop for BlockingWaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl StoreWorkerWriter {
-    fn acquire_lease(&self, bytes: u64, blocking: bool) -> Result<BufferLease, SinkError> {
+    fn acquire_lease(&mut self, bytes: u64, blocking: bool) -> Result<BufferLease, SinkError> {
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(SinkError::Closed);
         }
-        let result = if blocking {
-            self.inner
-                .governor
-                .acquire_lease(PoolKind::FindingsStream, bytes)
-        } else {
-            self.inner
+        match self
+            .inner
+            .governor
+            .try_acquire_lease(PoolKind::FindingsStream, bytes)
+        {
+            Ok(lease) => return Ok(lease),
+            Err(PoolError::PoolExhausted { .. }) => {}
+            Err(err) => return Err(map_pool_error(&err)),
+        }
+
+        if !blocking {
+            self.flush_distinct_buffer()?;
+            match self
+                .inner
                 .governor
                 .try_acquire_lease(PoolKind::FindingsStream, bytes)
-        };
-        result.map_err(|err| map_pool_error(&err))
+            {
+                Ok(lease) => return Ok(lease),
+                Err(PoolError::PoolExhausted { .. }) => {}
+                Err(err) => return Err(map_pool_error(&err)),
+            }
+
+            self.inner.flush_all_distinct_runs()?;
+            return self
+                .inner
+                .governor
+                .try_acquire_lease(PoolKind::FindingsStream, bytes)
+                .map_err(|err| map_pool_error(&err));
+        }
+
+        // Register waiter BEFORE flushing so concurrent workers in `account_or_spill`
+        // spill immediately instead of re-acquiring FindingsStream distinct leases.
+        let _waiter = BlockingWaiterGuard::acquire(&self.inner.blocking_acquire_waiters);
+        self.inner.flush_all_distinct_runs()?;
+        match self
+            .inner
+            .governor
+            .try_acquire_lease(PoolKind::FindingsStream, bytes)
+        {
+            Ok(lease) => Ok(lease),
+            Err(PoolError::PoolExhausted { .. }) => self
+                .inner
+                .governor
+                .acquire_lease(PoolKind::FindingsStream, bytes)
+                .map_err(|err| map_pool_error(&err)),
+            Err(err) => Err(map_pool_error(&err)),
+        }
     }
 
     fn flush_occ_buffer(&mut self) -> Result<(), SinkError> {
@@ -86,10 +142,19 @@ impl StoreWorkerWriter {
         Ok(())
     }
 
+    fn flush_distinct_buffer(&mut self) -> Result<(), SinkError> {
+        let mut distinct = self
+            .distinct
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        distinct.spill_all(&self.inner)
+    }
+
     fn apply_batch(&mut self, batch: FindingBatch, lease: BufferLease) -> Result<(), SinkError> {
         let _ = self.inner.ensure_writable()?;
+        let has_findings = !batch.findings.is_empty();
 
-        if !batch.findings.is_empty() {
+        if has_findings {
             let generations: Option<HashMap<u64, u64>> =
                 if self.inner.discard_seq.load(Ordering::Acquire) == 0 {
                     None
@@ -114,6 +179,23 @@ impl StoreWorkerWriter {
                     )
                 };
 
+            let threshold = self.inner.distinct_spill_threshold_bytes.max(1);
+            {
+                let mut distinct = self
+                    .distinct
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                for rec in &batch.findings {
+                    let seen_gen = generations
+                        .as_ref()
+                        .and_then(|map| map.get(&rec.object_id).copied())
+                        .unwrap_or(0);
+                    distinct.record(rec, seen_gen);
+                    if distinct.estimated_bytes() >= threshold {
+                        distinct.spill_all(&self.inner)?;
+                    }
+                }
+            }
             for rec in batch.findings {
                 let approx = estimate_record_uncompressed_bytes(&rec);
                 let seen_gen = generations
@@ -164,6 +246,13 @@ impl StoreWorkerWriter {
         }
 
         drop(lease);
+        if has_findings {
+            let mut distinct = self
+                .distinct
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            distinct.account_or_spill(&self.inner)?;
+        }
         Ok(())
     }
 }
@@ -184,6 +273,7 @@ impl WorkerResultWriter for StoreWorkerWriter {
     fn flush(&mut self) -> Result<(), SinkError> {
         let _ = self.inner.ensure_writable()?;
         self.flush_occ_buffer()?;
+        self.flush_distinct_buffer()?;
         self.segment.sync()?;
         let wal_mutex = self.inner.ensure_writable()?;
         let wal = wal_mutex.lock().unwrap_or_else(PoisonError::into_inner);

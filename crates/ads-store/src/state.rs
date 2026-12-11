@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ads_mem::{MemoryGovernor, PoolError};
@@ -13,6 +13,7 @@ use ads_sink::{
 use ads_types::PluginFaultSummary;
 use zstd::dict::EncoderDictionary;
 
+use crate::distinct::WorkerDistinctState;
 use crate::meta::ScanMeta;
 use crate::occ::{OccFrameRef, OccSegmentReader};
 use crate::wal::{RemediationEvent, WalRecord, WalWriter};
@@ -33,6 +34,9 @@ pub(crate) struct RuntimeState {
     pub(crate) pending_giant: BTreeMap<String, PendingGiantEntry>,
     pub(crate) staged_occ_refs: HashMap<u64, Vec<OccFrameRef>>,
     pub(crate) discard_generations: HashMap<u64, u64>,
+    pub(crate) committed_generations: HashMap<u64, u64>,
+    pub(crate) object_row_ids: BTreeMap<u64, u32>,
+    pub(crate) row_id_to_object_id: Vec<u64>,
     pub(crate) plugin_faults: BTreeMap<String, PluginFaultSummary>,
     pub(crate) remediation_events: Vec<RemediationEvent>,
     pub(crate) discovery_stats: Option<DiscoveryStats>,
@@ -52,6 +56,9 @@ impl RuntimeState {
                     state.next_object_id = state
                         .next_object_id
                         .max(summary.object_id.saturating_add(1));
+                    state.assign_row_id(&summary);
+                    let valid_gen = state.discard_generation(summary.object_id);
+                    state.committed_generations.insert(summary.object_id, valid_gen);
                     state
                         .completed_uri_to_id
                         .insert(summary.uri.clone(), summary.object_id);
@@ -107,6 +114,13 @@ impl RuntimeState {
                         timestamp_ns,
                     });
                 }
+                WalRecord::ObjectDiscarded {
+                    object_id,
+                    generation,
+                } => {
+                    let entry = state.discard_generations.entry(object_id).or_insert(0);
+                    *entry = (*entry).max(generation);
+                }
             }
         }
 
@@ -140,6 +154,30 @@ impl RuntimeState {
             .unwrap_or(0)
     }
 
+    pub(crate) fn committed_generation(&self, object_id: u64) -> u64 {
+        self.committed_generations
+            .get(&object_id)
+            .copied()
+            .unwrap_or_else(|| self.discard_generation(object_id))
+    }
+
+    pub(crate) fn restored_discard_seq(&self) -> u64 {
+        self.discard_generations
+            .values()
+            .copied()
+            .fold(0u64, u64::saturating_add)
+    }
+
+    pub(crate) fn assign_row_id(&mut self, summary: &ObjectScanSummary) {
+        if summary.status.is_indexed()
+            && !self.object_row_ids.contains_key(&summary.object_id)
+            && let Ok(row_id) = u32::try_from(self.row_id_to_object_id.len())
+        {
+            self.object_row_ids.insert(summary.object_id, row_id);
+            self.row_id_to_object_id.push(summary.object_id);
+        }
+    }
+
     pub(crate) fn register_frame_checked(
         &mut self,
         frame_ref: OccFrameRef,
@@ -166,6 +204,10 @@ impl RuntimeState {
         self.next_object_id = self
             .next_object_id
             .max(summary.object_id.saturating_add(1));
+        self.assign_row_id(&summary);
+        let valid_gen = self.discard_generation(summary.object_id);
+        self.committed_generations
+            .insert(summary.object_id, valid_gen);
         self.completed_uri_to_id
             .insert(summary.uri.clone(), summary.object_id);
         self.object_occ_refs.insert(summary.object_id, occ_refs);
@@ -267,10 +309,14 @@ pub(crate) fn map_pool_error(err: &PoolError) -> SinkError {
 pub(crate) struct StoreInner {
     pub(crate) scan_dir: PathBuf,
     pub(crate) occ_dir: PathBuf,
+    pub(crate) runs_dir: PathBuf,
+    pub(crate) distinct_dir: PathBuf,
     pub(crate) wal_path: PathBuf,
     pub(crate) readonly: bool,
     pub(crate) closed: AtomicBool,
     pub(crate) discard_seq: AtomicU64,
+    pub(crate) run_seq: AtomicU64,
+    pub(crate) distinct_spill_threshold_bytes: usize,
     pub(crate) wal_truncated_bytes: u64,
     pub(crate) governor: Arc<MemoryGovernor>,
     pub(crate) telemetry: Arc<TelemetryTracker>,
@@ -279,6 +325,8 @@ pub(crate) struct StoreInner {
     pub(crate) meta: Mutex<ScanMeta>,
     pub(crate) runtime: Mutex<RuntimeState>,
     pub(crate) wal: Option<Mutex<WalWriter>>,
+    pub(crate) active_distinct_buffers: Mutex<Vec<Arc<Mutex<WorkerDistinctState>>>>,
+    pub(crate) blocking_acquire_waiters: AtomicUsize,
 }
 
 impl std::fmt::Debug for StoreInner {
@@ -300,5 +348,53 @@ impl StoreInner {
         self.wal
             .as_ref()
             .ok_or_else(|| SinkError::Io(String::from("store opened in read-only mode")))
+    }
+
+    pub(crate) fn next_run_seq(&self) -> u64 {
+        self.run_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(crate) fn register_distinct_buffer(&self, buf: &Arc<Mutex<WorkerDistinctState>>) {
+        let mut guard = self
+            .active_distinct_buffers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|arc| {
+            Arc::strong_count(arc) > 1
+                || !arc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_empty()
+        });
+        guard.push(Arc::clone(buf));
+    }
+
+    pub(crate) fn flush_all_distinct_runs(&self) -> Result<(), SinkError> {
+        let _ = self.ensure_writable()?;
+        let active: Vec<Arc<Mutex<WorkerDistinctState>>> = {
+            let guard = self
+                .active_distinct_buffers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.clone()
+        };
+        for buf_arc in active {
+            let mut buf = buf_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            buf.spill_all(self)?;
+        }
+        let mut guard = self
+            .active_distinct_buffers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|arc| {
+            Arc::strong_count(arc) > 1
+                || !arc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_empty()
+        });
+        Ok(())
     }
 }

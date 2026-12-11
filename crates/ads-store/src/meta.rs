@@ -14,6 +14,22 @@ use tempfile::NamedTempFile;
 /// Current schema version for `meta.json`.
 pub const SCAN_META_SCHEMA_VERSION: u32 = 1;
 
+/// Default per-worker in-memory distinct-value buffer threshold (`1 MiB`) before spilling to `runs/`.
+pub const DEFAULT_DISTINCT_SPILL_THRESHOLD_BYTES: usize = 1024 * 1024;
+
+const fn default_distinct_spill_threshold_bytes() -> usize {
+    DEFAULT_DISTINCT_SPILL_THRESHOLD_BYTES
+}
+
+#[must_use]
+pub(crate) const fn normalize_distinct_spill_threshold(bytes: usize) -> usize {
+    if bytes == 0 {
+        DEFAULT_DISTINCT_SPILL_THRESHOLD_BYTES
+    } else {
+        bytes
+    }
+}
+
 const CROCKFORD_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 static ULID_FALLBACK_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -68,6 +84,9 @@ pub struct ScanMeta {
     /// Snapshot of active detectors for self-contained reporting and Stage A analytics.
     #[serde(default)]
     pub detector_manifest: Vec<DetectorManifestEntry>,
+    /// Per-worker memory threshold in bytes before spilling distinct-value buffers to `runs/`.
+    #[serde(default = "default_distinct_spill_threshold_bytes")]
+    pub distinct_spill_threshold_bytes: usize,
 }
 
 /// Configuration for creating a new [`crate::ScanStore`].
@@ -87,6 +106,8 @@ pub struct ScanStoreConfig {
     pub scan_profile: String,
     /// Whether raw matched values are persisted.
     pub include_raw_values: bool,
+    /// Per-worker memory threshold in bytes before spilling distinct-value buffers to `runs/`.
+    pub distinct_spill_threshold_bytes: usize,
     /// Detector manifest snapshot for the scan.
     pub detector_manifest: Vec<DetectorManifestEntry>,
 }

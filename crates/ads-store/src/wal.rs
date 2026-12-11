@@ -79,6 +79,13 @@ pub enum WalRecord {
         /// Event timestamp in nanoseconds since Unix epoch.
         timestamp_ns: u64,
     },
+    /// Staged object findings discarded prior to commit (e.g. mid-stream tier escalation).
+    ObjectDiscarded {
+        /// Runtime `object_id` whose staged data was discarded.
+        object_id: u64,
+        /// New discard generation for `object_id`.
+        generation: u64,
+    },
 }
 
 /// Result of replaying `ledger/wal.seg`.
