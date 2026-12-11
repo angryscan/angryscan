@@ -10,6 +10,10 @@ pub mod csv;
 pub mod emitter;
 pub mod html;
 pub mod json;
+pub mod odf;
+mod office;
+pub mod ole2;
+pub mod ooxml;
 pub mod registry;
 pub mod source;
 mod structured;
@@ -35,6 +39,9 @@ pub use csv::{
 pub use emitter::{AttemptEmitter, ExtractSink};
 pub use html::HtmlExtractor;
 pub use json::JsonExtractor;
+pub use odf::{OdpExtractor, OdsExtractor, OdtExtractor};
+pub use ole2::Ole2Extractor;
+pub use ooxml::{DocxExtractor, PptxExtractor, SharedStringTable, XlsxExtractor};
 pub use registry::{
     AttemptObserver, CandidateMatch, ExtractorRegistry, NoopAttemptObserver,
     SupervisorAttemptObserver,

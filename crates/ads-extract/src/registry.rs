@@ -206,6 +206,13 @@ impl ExtractorRegistry {
         self.register(Arc::new(crate::archive::GzipExtractor::new()));
         self.register(Arc::new(crate::archive::ZstdExtractor::new()));
         self.register(Arc::new(crate::archive::Bzip2Extractor::new()));
+        self.register(Arc::new(crate::ole2::Ole2Extractor::new()));
+        self.register(Arc::new(crate::ooxml::XlsxExtractor::new()));
+        self.register(Arc::new(crate::ooxml::DocxExtractor::new()));
+        self.register(Arc::new(crate::ooxml::PptxExtractor::new()));
+        self.register(Arc::new(crate::odf::OdsExtractor::new()));
+        self.register(Arc::new(crate::odf::OdtExtractor::new()));
+        self.register(Arc::new(crate::odf::OdpExtractor::new()));
     }
 
     /// Registers (or replaces by `capabilities().id`) a [`FormatExtractor`].

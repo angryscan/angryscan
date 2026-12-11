@@ -30,7 +30,7 @@ use crate::source::{ExtractInput, PROBE_HEAD_MAX_BYTES, ProbeInfo, RandomAccessS
 use crate::structured::{ext_matches, mime_matches};
 use crate::zip::{ZIP_METHOD_DEFLATE, ZIP_METHOD_STORE, ZipArchive};
 
-const CONTAINER_PROBE_PRIORITY: u16 = 20;
+pub(crate) const CONTAINER_PROBE_PRIORITY: u16 = 20;
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const INITIAL_CHILD_LEASE_BYTES: u64 = 64 * 1024;
 const MAX_IN_MEMORY_CHILD_BYTES: u64 = 4 * 1024 * 1024;
@@ -104,15 +104,15 @@ impl QuotaTripwire {
 }
 
 /// Shared anti-bomb quota state for a container extraction level.
-struct ContainerQuotaState {
-    limits: AntiBombLimits,
-    session: Arc<Mutex<ArchiveQuotaSession>>,
+pub(crate) struct ContainerQuotaState {
+    pub(crate) limits: AntiBombLimits,
+    pub(crate) session: Arc<Mutex<ArchiveQuotaSession>>,
     local_session: Option<Arc<Mutex<ArchiveQuotaSession>>>,
-    tripwire: Arc<QuotaTripwire>,
+    pub(crate) tripwire: Arc<QuotaTripwire>,
 }
 
 impl ContainerQuotaState {
-    fn from_context(ctx: &ExtractContext<'_>) -> Result<Self, ExtractError> {
+    pub(crate) fn from_context(ctx: &ExtractContext<'_>) -> Result<Self, ExtractError> {
         let limits = effective_limits(ctx);
         let (session, local_session) = if let Some(existing) = &ctx.quota_session {
             let local = (ctx.depth > 0)
@@ -139,7 +139,7 @@ impl ContainerQuotaState {
         })
     }
 
-    fn local_session(&self) -> Option<Arc<Mutex<ArchiveQuotaSession>>> {
+    pub(crate) fn local_session(&self) -> Option<Arc<Mutex<ArchiveQuotaSession>>> {
         self.local_session.as_ref().map(Arc::clone)
     }
 }
@@ -430,7 +430,7 @@ impl fmt::Debug for LeasedBytesSource {
 /// Acquires a [`ContainerAdmissionPermit`] strictly on `depth == 0`.
 ///
 /// Nested containers (`depth >= 1`) NEVER wait on `ContainerAdmissionGate`, preventing deadlock.
-fn acquire_root_admission_if_needed(
+pub(crate) fn acquire_root_admission_if_needed(
     ctx: &ExtractContext<'_>,
 ) -> Result<Option<ContainerAdmissionPermit>, ExtractError> {
     if ctx.depth > 0 {
@@ -599,7 +599,7 @@ where
     }
 }
 
-fn materialize_child_stream<R: Read>(
+pub(crate) fn materialize_child_stream<R: Read>(
     reader: &mut QuotaLimitedReader<'_, R>,
     known_len: Option<u64>,
     ctx: &ExtractContext<'_>,
@@ -607,7 +607,7 @@ fn materialize_child_stream<R: Read>(
     materialize_bounded_stream(reader, known_len, ctx, QuotaLimitedReader::classify_error)
 }
 
-fn materialize_zip_source(
+pub(crate) fn materialize_zip_source(
     input: &mut ExtractInput<'_>,
     ctx: &ExtractContext<'_>,
 ) -> Result<Arc<dyn RandomAccessSource>, ExtractError> {
