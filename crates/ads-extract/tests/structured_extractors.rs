@@ -1400,3 +1400,414 @@ fn mid_stream_cancellation_aborts_all_structured_extractors() {
     );
     assert_eq!(res, Err(ExtractError::Cancelled));
 }
+
+#[test]
+fn gate4_f1_iso2022jp_stateful_across_16k_boundary_and_escape_stream_forward_progress() {
+    let ctx = ExtractContext::new(tight_governor());
+    // 10_000 JIS X 0208 'あ' (0x24 0x22) chars = 20_000 bytes inside a single ESC $ B ... ESC ( B block
+    // crossing the 16 KiB TRANSCODE_CHUNK_BYTES boundary without resetting shift state.
+    let mut jis_block = Vec::with_capacity(20_010);
+    jis_block.extend_from_slice(b"\x1b$B");
+    for _ in 0..10_000 {
+        jis_block.extend_from_slice(b"\x24\x22");
+    }
+    jis_block.extend_from_slice(b"\x1b(B");
+    let expected_kanas: String = std::iter::repeat_n('あ', 10_000).collect();
+
+    // YAML > 16 KiB ISO-2022-JP
+    let mut yaml_bytes = Vec::from(b"---\nnote: ".as_slice());
+    yaml_bytes.extend_from_slice(&jis_block);
+    yaml_bytes.extend_from_slice(b"\nemail: alice@example.com\n");
+    let mut sink = CapturingSink::default();
+    let mut input = ExtractInput::from_slice(&yaml_bytes);
+    let outcome = YamlExtractor::new()
+        .extract(&mut input, &ctx, &mut ads_extract::AttemptEmitter::new(&mut sink, None))
+        .unwrap();
+    assert!(matches!(outcome, ExtractOutcome::Completed { .. }));
+    assert!(
+        sink.records
+            .iter()
+            .flatten()
+            .any(|f| f.name == "note" && f.value == expected_kanas),
+        "expected full 10,000 'あ' characters across 16 KiB boundary in YAML"
+    );
+    assert!(
+        sink.records
+            .iter()
+            .flatten()
+            .any(|f| f.name == "email" && f.value == "alice@example.com")
+    );
+
+    // HTML > 16 KiB ISO-2022-JP
+    let mut html_bytes = Vec::from(b"<!DOCTYPE html><html><body><p>".as_slice());
+    html_bytes.extend_from_slice(&jis_block);
+    html_bytes.extend_from_slice(b"</p><p>alice@example.com</p></body></html>");
+    let mut sink = CapturingSink::default();
+    let mut input = ExtractInput::from_slice(&html_bytes);
+    let outcome = HtmlExtractor::new()
+        .extract(&mut input, &ctx, &mut ads_extract::AttemptEmitter::new(&mut sink, None))
+        .unwrap();
+    assert!(matches!(outcome, ExtractOutcome::Completed { .. }));
+    let combined: String = sink.chunks.iter().map(|c| c.0.as_str()).collect();
+    assert!(
+        combined.contains(&expected_kanas),
+        "expected full 10,000 'あ' characters across 16 KiB boundary in HTML"
+    );
+    assert!(combined.contains("alice@example.com"));
+
+    // >= 16 KiB of ISO-2022-JP escape-only sequences (`\x1b(B`) with zero character output
+    // must advance forward without hanging in an infinite loop.
+    let mut esc_only = Vec::with_capacity(20_000);
+    for _ in 0..6_000 {
+        esc_only.extend_from_slice(b"\x1b(B");
+    }
+    let mut esc_yaml = Vec::from(b"---\nnote: \x1b$B\x24\x22".as_slice());
+    esc_yaml.extend_from_slice(&esc_only);
+    esc_yaml.extend_from_slice(b"\nemail: alice@example.com\n");
+    let mut sink = CapturingSink::default();
+    let mut input = ExtractInput::from_slice(&esc_yaml);
+    YamlExtractor::new()
+        .extract(&mut input, &ctx, &mut ads_extract::AttemptEmitter::new(&mut sink, None))
+        .unwrap();
+    assert!(
+        sink.records
+            .iter()
+            .flatten()
+            .any(|f| f.name == "email" && f.value == "alice@example.com")
+    );
+
+    let mut esc_html = Vec::from(b"<!DOCTYPE html><html><body><p>\x1b$B\x24\x22".as_slice());
+    esc_html.extend_from_slice(&esc_only);
+    esc_html.extend_from_slice(b"</p><p>alice@example.com</p></body></html>");
+    let mut sink = CapturingSink::default();
+    let mut input = ExtractInput::from_slice(&esc_html);
+    HtmlExtractor::new()
+        .extract(&mut input, &ctx, &mut ads_extract::AttemptEmitter::new(&mut sink, None))
+        .unwrap();
+    assert!(sink.chunks.iter().any(|c| c.0.contains("alice@example.com")));
+}
+
+#[test]
+fn gate4_f2_json_with_over_8k_leading_whitespace_extracts_all_fields() {
+    let ctx = ExtractContext::new(tight_governor());
+    let mut data = vec![b' '; 9000];
+    data.extend_from_slice(br#"{"email":"alice@example.com","password":"S3cr3tPass!"}"#);
+
+    // RandomAccess
+    let mut sink = CapturingSink::default();
+    let mut input = ExtractInput::from_slice(&data);
+    let outcome = JsonExtractor::new()
+        .extract(&mut input, &ctx, &mut ads_extract::AttemptEmitter::new(&mut sink, None))
+        .unwrap();
+    assert!(matches!(outcome, ExtractOutcome::Completed { estimated: false, .. }));
+    let (emails, passes, _, _) = scan_records_for_email_and_password(&sink.records);
+    assert_eq!((emails, passes), (1, 1), "RandomAccess missed fields after 9000 spaces");
+
+    // Sequential
+    let mut cursor = io::Cursor::new(data.as_slice());
+    let mut input = ExtractInput::from_sequential(&mut cursor, None);
+    let mut sink = CapturingSink::default();
+    let outcome = JsonExtractor::new()
+        .extract(&mut input, &ctx, &mut ads_extract::AttemptEmitter::new(&mut sink, None))
+        .unwrap();
+    assert!(matches!(outcome, ExtractOutcome::Completed { estimated: false, .. }));
+    let (emails, passes, _, _) = scan_records_for_email_and_password(&sink.records);
+    assert_eq!((emails, passes), (1, 1), "Sequential missed fields after 9000 spaces");
+}
+
+#[test]
+fn gate4_f3_utf16le_xml_via_registry_succeeds_without_corrupt() {
+    let registry = ExtractorRegistry::with_builtin_extractors();
+    let ctx = ExtractContext::new(tight_governor());
+    let xml_str = "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n<users><user><email>alice@example.com</email><password>S3cr3tPass!</password></user><row email=\"bob@example.org\" password=\"Hunter2Pass!\"/></users>";
+    let mut utf16le = vec![0xFF, 0xFE];
+    for unit in xml_str.encode_utf16() {
+        utf16le.extend_from_slice(&unit.to_le_bytes());
+    }
+
+    let mut sink = CapturingSink::default();
+    let mut input = ExtractInput::from_slice(&utf16le);
+    let head = &utf16le[..utf16le.len().min(8192)];
+    let outcome = registry
+        .extract_with_escalation(
+            &ProbeInfo::new(head).with_file_name("users.xml"),
+            &mut input,
+            &ctx,
+            &mut sink,
+        )
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        ExtractRouteOutcome::Completed {
+            encoding: Some(ref enc),
+            ..
+        } if enc.eq_ignore_ascii_case("UTF-16LE")
+    ));
+    let has_alice = sink.records.iter().flatten().any(|f| f.value == "alice@example.com")
+        || sink.chunks.iter().any(|c| c.0.contains("alice@example.com"));
+    let has_bob = sink.records.iter().flatten().any(|f| f.value == "bob@example.org")
+        || sink.chunks.iter().any(|c| c.0.contains("bob@example.org"));
+    assert!(has_alice, "missing alice@example.com from UTF-16LE XML");
+    assert!(has_bob, "missing bob@example.org from UTF-16LE XML");
+}
+
+#[test]
+fn gate4_f4_json_fast_scan_truncation_flushes_preceding_fields_and_limits_depth() {
+    let pad = "z".repeat(4096);
+    let json = format!(
+        "{{\"email\":\"alice@example.com\",\"password\":\"Secret!\",\"pad\":\"{pad}\"}}"
+    );
+    let fast_ctx = ExtractContext::new(tight_governor()).with_read_plan(ReadPlan::FastScan {
+        seed: 1,
+        num_windows: 1,
+        window_size: 128,
+    });
+    let mut sink = CapturingSink::default();
+    let mut input = ExtractInput::from_slice(json.as_bytes());
+    let outcome = JsonExtractor::new()
+        .extract(
+            &mut input,
+            &fast_ctx,
+            &mut ads_extract::AttemptEmitter::new(&mut sink, None),
+        )
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        ExtractOutcome::Completed {
+            estimated: true,
+            ..
+        }
+    ));
+    let (emails, passes, _, _) = scan_records_for_email_and_password(&sink.records);
+    assert_eq!(
+        (emails, passes),
+        (1, 1),
+        "expected buffered email and password fields to flush on FastScan truncation"
+    );
+
+    // Excessive nesting depth must fail cleanly with Corrupt rather than overflowing the stack.
+    let mut deep_json = "[".repeat(300);
+    deep_json.push('1');
+    deep_json.push_str(&"]".repeat(300));
+    let ctx = ExtractContext::new(tight_governor());
+    let mut sink = CapturingSink::default();
+    let mut input = ExtractInput::from_slice(deep_json.as_bytes());
+    let res = JsonExtractor::new().extract(
+        &mut input,
+        &ctx,
+        &mut ads_extract::AttemptEmitter::new(&mut sink, None),
+    );
+    assert!(matches!(res, Err(ExtractError::Corrupt(_))));
+}
+
+#[test]
+fn gate4_f5_fast_scan_estimated_reflects_actual_truncation_across_all_formats() {
+    let budget_ctx = ExtractContext::new(tight_governor()).with_read_plan(ReadPlan::FastScan {
+        seed: 1,
+        num_windows: 2,
+        window_size: 2048,
+    });
+
+    // Small inputs well under the 4096-byte budget must report estimated == false.
+    let small_cases: &[(&str, &[u8])] = &[
+        ("small.json", br#"{"email":"a@b.com","password":"Secret!"}"#),
+        (
+            "small.jsonl",
+            b"{\"email\":\"a@b.com\"}\n{\"email\":\"c@d.com\"}\n",
+        ),
+        ("small.yaml", b"---\nemail: a@b.com\npassword: Secret!\n"),
+        (
+            "small.xml",
+            b"<users><user><email>a@b.com</email></user></users>",
+        ),
+        (
+            "small.html",
+            b"<!DOCTYPE html><html><body><p>a@b.com</p></body></html>",
+        ),
+    ];
+
+    let registry = ExtractorRegistry::with_builtin_extractors();
+    for (name, bytes) in small_cases {
+        // RandomAccess
+        let mut sink = CapturingSink::default();
+        let mut input = ExtractInput::from_slice(bytes);
+        let outcome = registry
+            .extract_with_escalation(
+                &ProbeInfo::new(bytes).with_file_name(name),
+                &mut input,
+                &budget_ctx,
+                &mut sink,
+            )
+            .unwrap();
+        assert!(
+            matches!(outcome, ExtractRouteOutcome::Completed { estimated: false, .. }),
+            "expected estimated: false for small RandomAccess {name}, got {outcome:?}"
+        );
+
+        // Sequential
+        let mut cursor = io::Cursor::new(*bytes);
+        let mut input = ExtractInput::from_sequential(&mut cursor, None);
+        let mut sink = CapturingSink::default();
+        let outcome = registry
+            .extract_with_escalation(
+                &ProbeInfo::new(bytes).with_file_name(name),
+                &mut input,
+                &budget_ctx,
+                &mut sink,
+            )
+            .unwrap();
+        assert!(
+            matches!(outcome, ExtractRouteOutcome::Completed { estimated: false, .. }),
+            "expected estimated: false for small Sequential {name}, got {outcome:?}"
+        );
+    }
+
+    // Exact-budget inputs (length == cap == 128) must also report estimated == false.
+    let exact_ctx = ExtractContext::new(tight_governor()).with_read_plan(ReadPlan::FastScan {
+        seed: 1,
+        num_windows: 1,
+        window_size: 128,
+    });
+    let mut exact_html = b"<!DOCTYPE html><html><body><p>".to_vec();
+    exact_html.resize(128 - b"</p></body></html>".len(), b'a');
+    exact_html.extend_from_slice(b"</p></body></html>");
+    assert_eq!(exact_html.len(), 128);
+    let mut sink = CapturingSink::default();
+    let mut input = ExtractInput::from_slice(&exact_html);
+    let outcome = HtmlExtractor::new()
+        .extract(
+            &mut input,
+            &exact_ctx,
+            &mut ads_extract::AttemptEmitter::new(&mut sink, None),
+        )
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        ExtractOutcome::Completed {
+            estimated: false,
+            ..
+        }
+    ));
+
+    // Large inputs (> 256-byte budget) must report estimated == true.
+}
+
+#[test]
+fn gate4_f5_fast_scan_estimated_is_true_when_inputs_exceed_budget() {
+    let registry = ExtractorRegistry::with_builtin_extractors();
+    let tiny_budget_ctx = ExtractContext::new(tight_governor()).with_read_plan(ReadPlan::FastScan {
+        seed: 1,
+        num_windows: 1,
+        window_size: 256,
+    });
+    let big_json = format!("{{\"items\":[{}]}}", vec!["\"x\""; 400].join(","));
+    let big_jsonl = "{\"email\":\"a@b.com\"}\n".repeat(400);
+    let big_yaml = format!("---\nitems:\n{}", "  - a: b\n".repeat(400));
+    let big_xml = format!("<root>{}</root>", "<a>b</a>".repeat(400));
+    let big_html = format!("<!DOCTYPE html><body>{}</body>", "<p>hello</p>".repeat(400));
+    for (name, bytes) in [
+        ("big.json", big_json.as_bytes()),
+        ("big.jsonl", big_jsonl.as_bytes()),
+        ("big.yaml", big_yaml.as_bytes()),
+        ("big.xml", big_xml.as_bytes()),
+        ("big.html", big_html.as_bytes()),
+    ] {
+        let mut cursor = io::Cursor::new(bytes);
+        let mut input = ExtractInput::from_sequential(&mut cursor, None);
+        let mut sink = CapturingSink::default();
+        let outcome = registry
+            .extract_with_escalation(
+                &ProbeInfo::new(&bytes[..bytes.len().min(8192)]).with_file_name(name),
+                &mut input,
+                &tiny_budget_ctx,
+                &mut sink,
+            )
+            .unwrap();
+        assert!(
+            matches!(outcome, ExtractRouteOutcome::Completed { estimated: true, .. }),
+            "expected estimated: true for oversized Sequential {name}, got {outcome:?}"
+        );
+    }
+}
+
+#[test]
+fn gate4_minors_f6_f7_f9_f10_regressions() {
+    let ctx = ExtractContext::new(tight_governor());
+    let registry = ExtractorRegistry::with_builtin_extractors();
+
+    // F6: Giant XML text node (> 64 KiB) emits base_offset: None and valid pending FileByteRange
+    let mut big_xml = String::from("<root><bio>");
+    let first_part = "a".repeat(60 * 1024);
+    let second_part = "b".repeat(10 * 1024);
+    big_xml.push_str(&first_part);
+    big_xml.push_str("&amp;");
+    big_xml.push_str(&second_part);
+    big_xml.push_str("</bio></root>");
+    let mut sink = CapturingSink::default();
+    let mut input = ExtractInput::from_slice(big_xml.as_bytes());
+    XmlExtractor::new()
+        .extract(&mut input, &ctx, &mut ads_extract::AttemptEmitter::new(&mut sink, None))
+        .unwrap();
+    assert!(sink.chunks.len() >= 2, "expected spilled giant XML text chunks");
+    assert!(sink.chunks.iter().all(|c| c.2.is_none()), "expected base_offset: None");
+    assert!(
+        sink.chunks[0].1.iter().any(|seg| matches!(
+            seg,
+            LocatorSegment::FileByteRange { start, end } if *start < 64 && *end > *start
+        )),
+        "expected pending chunk FileByteRange to start at text start, got {:?}",
+        sink.chunks[0].1
+    );
+
+    // F7: Sequential JSONL with UTF-8 BOM accounts for 3-byte BOM in FileByteRange and Progress
+    let bom_jsonl = b"\xEF\xBB\xBF{\"email\":\"alice@example.com\"}\n{\"email\":\"bob@example.org\"}\n";
+    let mut cursor = io::Cursor::new(bom_jsonl.as_slice());
+    let mut input = ExtractInput::from_sequential(&mut cursor, None);
+    let mut sink = CapturingSink::default();
+    JsonExtractor::new()
+        .extract(&mut input, &ctx, &mut ads_extract::AttemptEmitter::new(&mut sink, None))
+        .unwrap();
+    assert!(sink.records[0][0].locator_segments.contains(&LocatorSegment::FileByteRange {
+        start: 3,
+        end: 32,
+    }));
+    let total_progress: u64 = sink.progress.iter().sum();
+    assert_eq!(total_progress, bom_jsonl.len() as u64);
+
+    // F9: Markdown / text/plain starting with <table> must NOT be hijacked by HtmlExtractor
+    let md_table = b"<table><tr><th>Name</th></tr></table>\n# README\n";
+    assert_eq!(
+        HtmlExtractor::new().probe(&ProbeInfo::new(md_table).with_file_name("README.md")),
+        ProbeMatch::None
+    );
+    assert_eq!(
+        HtmlExtractor::new().probe(&ProbeInfo::new(md_table).with_mime_hint("text/plain")),
+        ProbeMatch::None
+    );
+    assert_eq!(
+        HtmlExtractor::new().probe(&ProbeInfo::new(md_table).with_mime_hint("text/markdown")),
+        ProbeMatch::None
+    );
+    assert_eq!(
+        registry.escalation_chain(&ProbeInfo::new(md_table).with_file_name("README.md"))[0]
+            .capabilities
+            .id,
+        "builtin.text"
+    );
+
+    // F10: Unclosed <textarea> in HTML flushes in finish()
+    let unclosed_textarea = b"<!DOCTYPE html><html><body><form><textarea name=\"password\">Hunter2Pass!";
+    let mut sink = CapturingSink::default();
+    let mut input = ExtractInput::from_slice(unclosed_textarea);
+    HtmlExtractor::new()
+        .extract(&mut input, &ctx, &mut ads_extract::AttemptEmitter::new(&mut sink, None))
+        .unwrap();
+    assert!(
+        sink.records
+            .iter()
+            .flatten()
+            .any(|f| f.name == "password" && f.value == "Hunter2Pass!"),
+        "expected unclosed <textarea> value to flush in finish()"
+    );
+}
+

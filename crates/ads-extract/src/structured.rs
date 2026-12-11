@@ -14,8 +14,8 @@ use crate::contracts::{ExtractError, ExtractEvent, OwnedRecordField};
 use crate::emitter::AttemptEmitter;
 use crate::source::{ExtractInput, PROBE_HEAD_MAX_BYTES, read_chunk};
 use crate::text::{
-    DetectedSample, TextEncoding, decode_chunk_with_map, decode_slice_with_map,
-    detect_text_encoding, incomplete_utf8_tail_len,
+    DetectedSample, TextEncoding, detect_text_encoding, incomplete_utf8_tail_len,
+    sanitize_utf8_with_sub,
 };
 
 /// Maximum number of scalar fields buffered in a single `RecordBatch` before flushing.
@@ -30,13 +30,22 @@ pub(crate) const MAX_INLINE_SCALAR_BYTES: usize = 64 * 1024;
 /// Minimum byte delta between incremental `ExtractEvent::Progress` updates.
 pub(crate) const PROGRESS_BYTE_INTERVAL: u64 = 64 * 1024;
 
-/// Shared extension list for non-structured text/code files that structured `Magic` probes
-/// (XML, YAML) must not hijack.
-pub(crate) const NON_STRUCTURED_TEXT_AND_CODE_EXTENSIONS: &[&str] = &[
+/// Shared base list of plain-text and source-code extensions that structured `Magic` probes
+/// (CSV, HTML, XML, YAML) must not hijack.
+pub(crate) const PLAIN_TEXT_AND_CODE_EXTENSIONS: &[&str] = &[
     "txt", "log", "md", "markdown", "text", "conf", "cfg", "ini", "env", "sql", "rst", "adoc",
     "rs", "c", "h", "cc", "cpp", "hpp", "java", "js", "jsx", "ts", "tsx", "py", "go", "rb",
-    "php", "cs", "kt", "swift", "sh", "bash", "zsh", "toml", "css", "scss", "csv", "tsv",
+    "php", "cs", "kt", "swift", "sh", "bash", "zsh", "toml", "css", "scss",
 ];
+
+const CSV_AND_TSV_EXTENSIONS: &[&str] = &["csv", "tsv"];
+
+/// Returns `true` if `ext` is a plain-text, code, or CSV/TSV extension that structured
+/// markup/config `Magic` probes (HTML, XML, YAML) must not hijack.
+#[inline]
+pub(crate) fn is_non_structured_text_and_code_ext(ext: Option<&str>) -> bool {
+    ext_matches(ext, PLAIN_TEXT_AND_CODE_EXTENSIONS) || ext_matches(ext, CSV_AND_TSV_EXTENSIONS)
+}
 
 const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
 const TRANSCODE_CHUNK_BYTES: usize = 16 * 1024;
@@ -97,8 +106,14 @@ pub(crate) fn decode_probe_text(
         };
         std::str::from_utf8(slice).ok().map(Cow::Borrowed)
     } else {
-        let chunk = decode_slice_with_map(body, 0, encoding);
-        Some(Cow::Owned(chunk.text))
+        let mut decoder = encoding.encoding_rs().new_decoder_without_bom_handling();
+        let mut out = String::with_capacity(body.len());
+        let cap = decoder
+            .max_utf8_buffer_length(body.len())
+            .unwrap_or_else(|| body.len().saturating_mul(4).saturating_add(16));
+        out.reserve(cap);
+        let _ = decoder.decode_to_string(body, &mut out, !has_more);
+        Some(Cow::Owned(out))
     }
 }
 
@@ -294,10 +309,12 @@ pub(crate) struct InputReadAdapter<'a, 'ctx, 'c, R: Read> {
     inner: &'a mut R,
     ctx: &'ctx ExtractContext<'c>,
     bytes_read: u64,
+    bom_bytes_skipped: u64,
     byte_cap: Option<u64>,
     bom_state: BomState,
     cancelled: bool,
     hit_byte_cap: bool,
+    inner_eof: bool,
     last_io_error: Option<(io::ErrorKind, String)>,
     pending: [u8; 3],
     pending_start: usize,
@@ -315,6 +332,7 @@ impl<'a, 'ctx, 'c, R: Read> InputReadAdapter<'a, 'ctx, 'c, R> {
             inner,
             ctx,
             bytes_read: 0,
+            bom_bytes_skipped: 0,
             byte_cap,
             bom_state: if skip_bom {
                 BomState::CheckUtf8
@@ -323,6 +341,7 @@ impl<'a, 'ctx, 'c, R: Read> InputReadAdapter<'a, 'ctx, 'c, R> {
             },
             cancelled: false,
             hit_byte_cap: false,
+            inner_eof: false,
             last_io_error: None,
             pending: [0; 3],
             pending_start: 0,
@@ -332,6 +351,10 @@ impl<'a, 'ctx, 'c, R: Read> InputReadAdapter<'a, 'ctx, 'c, R> {
 
     pub(crate) const fn bytes_read(&self) -> u64 {
         self.bytes_read
+    }
+
+    pub(crate) const fn bom_bytes_skipped(&self) -> u64 {
+        self.bom_bytes_skipped
     }
 
     pub(crate) const fn was_cancelled(&self) -> bool {
@@ -357,7 +380,10 @@ impl<'a, 'ctx, 'c, R: Read> InputReadAdapter<'a, 'ctx, 'c, R> {
         let mut filled = 0usize;
         while filled < UTF8_BOM.len() {
             match self.inner.read(&mut self.pending[filled..]) {
-                Ok(0) => break,
+                Ok(0) => {
+                    self.inner_eof = true;
+                    break;
+                }
                 Ok(n) => filled += n,
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => {
                     if self.ctx.is_cancelled() {
@@ -375,6 +401,7 @@ impl<'a, 'ctx, 'c, R: Read> InputReadAdapter<'a, 'ctx, 'c, R> {
             return Ok(());
         }
         if filled == UTF8_BOM.len() && self.pending == UTF8_BOM {
+            self.bom_bytes_skipped = 3;
             self.bytes_read = self.bytes_read.saturating_add(3);
             return Ok(());
         }
@@ -400,7 +427,33 @@ impl<R: Read> Read for InputReadAdapter<'_, '_, '_, R> {
         if let Some(cap) = self.byte_cap
             && self.bytes_read >= cap
         {
-            self.hit_byte_cap = true;
+            if self.pending_start < self.pending_end {
+                self.hit_byte_cap = true;
+            } else if !self.inner_eof && !self.hit_byte_cap {
+                let mut probe = [0u8; 1];
+                loop {
+                    match self.inner.read(&mut probe) {
+                        Ok(0) => {
+                            self.inner_eof = true;
+                            break;
+                        }
+                        Ok(_) => {
+                            self.hit_byte_cap = true;
+                            break;
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                            if self.ctx.is_cancelled() {
+                                self.cancelled = true;
+                                return Err(io::Error::other("extraction cancelled"));
+                            }
+                        }
+                        Err(err) => {
+                            self.last_io_error = Some((err.kind(), err.to_string()));
+                            return Err(err);
+                        }
+                    }
+                }
+            }
             return Ok(0);
         }
 
@@ -428,6 +481,10 @@ impl<R: Read> Read for InputReadAdapter<'_, '_, '_, R> {
 
         loop {
             match self.inner.read(&mut buf[..max_allowed]) {
+                Ok(0) => {
+                    self.inner_eof = true;
+                    return Ok(0);
+                }
                 Ok(n) => {
                     self.bytes_read = self
                         .bytes_read
@@ -472,6 +529,8 @@ pub(crate) struct TranscodingStreamRead<'a, 'input, 'ctx, 'c> {
     input: &'a mut ExtractInput<'input>,
     ctx: &'ctx ExtractContext<'c>,
     encoding: TextEncoding,
+    decoder: Option<encoding_rs::Decoder>,
+    decoder_finished: bool,
     raw_buf: Vec<u8>,
     utf8_buf: String,
     utf8_pos: usize,
@@ -498,16 +557,21 @@ impl<'a, 'input, 'ctx, 'c> TranscodingStreamRead<'a, 'input, 'ctx, 'c> {
         if let Some(cap) = byte_cap {
             let bom_u64 = u64::try_from(bom_len).unwrap_or(0);
             let allowed_after_bom = usize::try_from(cap.saturating_sub(bom_u64)).unwrap_or(usize::MAX);
-            if raw_buf.len() >= allowed_after_bom {
+            if raw_buf.len() > allowed_after_bom {
                 raw_buf.truncate(allowed_after_bom);
                 shared.borrow_mut().hit_byte_cap = true;
                 eof = true;
             }
         }
+        let decoder = (!encoding.is_utf8())
+            .then(|| encoding.encoding_rs().new_decoder_without_bom_handling());
+        let decoder_finished = decoder.is_none();
         Self {
             input,
             ctx,
             encoding,
+            decoder,
+            decoder_finished,
             raw_buf,
             utf8_buf: String::new(),
             utf8_pos: 0,
@@ -515,6 +579,61 @@ impl<'a, 'input, 'ctx, 'c> TranscodingStreamRead<'a, 'input, 'ctx, 'c> {
             byte_cap,
             shared,
         }
+    }
+
+    fn fill_raw_buf(&mut self) -> io::Result<()> {
+        if self.eof {
+            return Ok(());
+        }
+        let accounted = self
+            .shared
+            .borrow()
+            .bytes_read
+            .saturating_add(u64::try_from(self.raw_buf.len()).unwrap_or(u64::MAX));
+        if let Some(cap) = self.byte_cap
+            && accounted >= cap
+        {
+            if let Some(known_len) = self.input.known_len() {
+                if known_len > cap {
+                    self.shared.borrow_mut().hit_byte_cap = true;
+                }
+                self.eof = true;
+            } else {
+                let mut probe = [0u8; 1];
+                match read_chunk(self.input, &mut probe) {
+                    Ok(0) => self.eof = true,
+                    Ok(_) => {
+                        self.shared.borrow_mut().hit_byte_cap = true;
+                        self.eof = true;
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        self.shared.borrow_mut().error = Some(err);
+                        return Err(io::Error::other(msg));
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if self.raw_buf.len() < TRANSCODE_CHUNK_BYTES {
+            let mut tmp = [0u8; TRANSCODE_CHUNK_BYTES];
+            let allowed = if let Some(cap) = self.byte_cap {
+                let rem = cap.saturating_sub(accounted);
+                usize::try_from(rem).unwrap_or(usize::MAX).min(tmp.len())
+            } else {
+                tmp.len()
+            };
+            match read_chunk(self.input, &mut tmp[..allowed]) {
+                Ok(0) => self.eof = true,
+                Ok(n) => self.raw_buf.extend_from_slice(&tmp[..n]),
+                Err(err) => {
+                    let msg = err.to_string();
+                    self.shared.borrow_mut().error = Some(err);
+                    return Err(io::Error::other(msg));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn refill(&mut self) -> io::Result<bool> {
@@ -527,64 +646,69 @@ impl<'a, 'input, 'ctx, 'c> TranscodingStreamRead<'a, 'input, 'ctx, 'c> {
                 return Err(io::Error::other("extraction cancelled"));
             }
 
-            if !self.eof {
-                let accounted = self
-                    .shared
-                    .borrow()
-                    .bytes_read
-                    .saturating_add(u64::try_from(self.raw_buf.len()).unwrap_or(u64::MAX));
-                if let Some(cap) = self.byte_cap
-                    && accounted >= cap
-                {
-                    self.shared.borrow_mut().hit_byte_cap = true;
-                    self.eof = true;
-                } else if self.raw_buf.len() < TRANSCODE_CHUNK_BYTES {
-                    let mut tmp = [0u8; TRANSCODE_CHUNK_BYTES];
-                    let allowed = if let Some(cap) = self.byte_cap {
-                        let rem = cap.saturating_sub(accounted);
-                        usize::try_from(rem).unwrap_or(usize::MAX).min(tmp.len())
-                    } else {
-                        tmp.len()
-                    };
-                    if allowed == 0 {
-                        self.shared.borrow_mut().hit_byte_cap = true;
-                        self.eof = true;
-                    } else {
-                        match read_chunk(self.input, &mut tmp[..allowed]) {
-                            Ok(0) => self.eof = true,
-                            Ok(n) => self.raw_buf.extend_from_slice(&tmp[..n]),
-                            Err(err) => {
-                                let msg = err.to_string();
-                                self.shared.borrow_mut().error = Some(err);
-                                return Err(io::Error::other(msg));
-                            }
-                        }
-                    }
-                }
-            }
+            self.fill_raw_buf()?;
 
             if self.raw_buf.is_empty() && self.eof {
+                if let Some(decoder) = self.decoder.as_mut()
+                    && !self.decoder_finished
+                {
+                    decode_raw_buf_with_decoder(
+                        decoder,
+                        &mut self.raw_buf,
+                        &mut self.utf8_buf,
+                        true,
+                        &mut self.decoder_finished,
+                        &self.shared,
+                    );
+                    if !self.utf8_buf.is_empty() {
+                        return Ok(true);
+                    }
+                }
                 return Ok(false);
             }
 
-            let raw_offset = self.shared.borrow().bytes_read;
-            let (chunk, consumed) =
-                decode_chunk_with_map(&self.raw_buf, raw_offset, self.encoding, self.eof);
-            if consumed == 0 && !self.eof {
-                continue;
+            if self.encoding.is_utf8() {
+                let raw_offset = self.shared.borrow().bytes_read;
+                let consume_len = if self.eof {
+                    self.raw_buf.len()
+                } else {
+                    self.raw_buf
+                        .len()
+                        .saturating_sub(incomplete_utf8_tail_len(&self.raw_buf))
+                };
+                if consume_len == 0 && !self.eof {
+                    continue;
+                }
+                let text = sanitize_utf8_with_sub(&self.raw_buf[..consume_len]);
+                self.utf8_buf.push_str(&text);
+                self.raw_buf.drain(..consume_len);
+                self.shared.borrow_mut().bytes_read = raw_offset
+                    .saturating_add(u64::try_from(consume_len).unwrap_or(u64::MAX));
+            } else if let Some(decoder) = self.decoder.as_mut() {
+                decode_raw_buf_with_decoder(
+                    decoder,
+                    &mut self.raw_buf,
+                    &mut self.utf8_buf,
+                    self.eof,
+                    &mut self.decoder_finished,
+                    &self.shared,
+                );
             }
-            let drain_len = if consumed == 0 && self.eof {
-                self.raw_buf.len()
-            } else {
-                consumed
-            };
-            self.raw_buf.drain(..drain_len);
-            self.shared.borrow_mut().bytes_read = raw_offset
-                .saturating_add(u64::try_from(drain_len).unwrap_or(u64::MAX));
-            self.utf8_buf = chunk.text;
         }
 
         Ok(true)
+    }
+
+    pub(crate) fn take_error(&mut self) -> Option<ExtractError> {
+        self.shared.borrow_mut().error.take()
+    }
+
+    pub(crate) fn hit_byte_cap(&self) -> bool {
+        self.shared.borrow().hit_byte_cap
+    }
+
+    pub(crate) fn bytes_read(&self) -> u64 {
+        self.shared.borrow().bytes_read
     }
 
     pub(crate) fn next_utf8_chunk(&mut self) -> Result<Option<&str>, ExtractError> {
@@ -600,6 +724,48 @@ impl<'a, 'input, 'ctx, 'c> TranscodingStreamRead<'a, 'input, 'ctx, 'c> {
         let s = &self.utf8_buf[self.utf8_pos..];
         self.utf8_pos = self.utf8_buf.len();
         Ok(Some(s))
+    }
+}
+
+fn decode_raw_buf_with_decoder(
+    decoder: &mut encoding_rs::Decoder,
+    raw_buf: &mut Vec<u8>,
+    utf8_buf: &mut String,
+    eof: bool,
+    decoder_finished: &mut bool,
+    shared: &Rc<RefCell<TranscodingStreamShared>>,
+) {
+    if *decoder_finished {
+        raw_buf.clear();
+        return;
+    }
+    loop {
+        let min_needed = decoder
+            .max_utf8_buffer_length(raw_buf.len())
+            .unwrap_or_else(|| raw_buf.len().saturating_mul(4).saturating_add(16))
+            .max(64);
+        if utf8_buf.capacity() - utf8_buf.len() < min_needed {
+            utf8_buf.reserve(min_needed);
+        }
+        let (result, read, _) = decoder.decode_to_string(raw_buf, utf8_buf, eof);
+        if read > 0 {
+            raw_buf.drain(..read);
+            let mut s = shared.borrow_mut();
+            s.bytes_read = s
+                .bytes_read
+                .saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+        }
+        match result {
+            encoding_rs::CoderResult::InputEmpty => {
+                if eof {
+                    *decoder_finished = true;
+                }
+                break;
+            }
+            encoding_rs::CoderResult::OutputFull => {
+                utf8_buf.reserve(utf8_buf.capacity().max(1024));
+            }
+        }
     }
 }
 

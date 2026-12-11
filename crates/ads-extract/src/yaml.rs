@@ -15,9 +15,9 @@ use crate::contracts::{
 use crate::emitter::AttemptEmitter;
 use crate::source::{ExtractInput, ProbeInfo, fast_scan_byte_cap};
 use crate::structured::{
-    JsonPathBuilder, MAX_INLINE_SCALAR_BYTES, NON_STRUCTURED_TEXT_AND_CODE_EXTENSIONS,
-    ProgressTracker, TranscodingStreamRead, TranscodingStreamShared, decode_probe_text,
-    ext_matches, flush_record_batch, mime_matches, probe_has_more, push_record_field,
+    JsonPathBuilder, MAX_INLINE_SCALAR_BYTES, ProgressTracker, TranscodingStreamRead,
+    TranscodingStreamShared, decode_probe_text, ext_matches, flush_record_batch,
+    is_non_structured_text_and_code_ext, mime_matches, probe_has_more, push_record_field,
     read_initial_head_and_encoding,
 };
 use crate::text::{DetectedSample, detect_text_encoding};
@@ -67,7 +67,7 @@ impl FormatExtractor for YamlExtractor {
         }
 
         let ext = info.effective_extension();
-        if ext_matches(ext, NON_STRUCTURED_TEXT_AND_CODE_EXTENSIONS)
+        if is_non_structured_text_and_code_ext(ext)
             || ext_matches(ext, OTHER_STRUCTURED_EXTENSIONS)
             || mime_matches(
                 info.mime_hint,
@@ -123,7 +123,7 @@ impl FormatExtractor for YamlExtractor {
         ctx.check_cancelled()?;
 
         let byte_cap = fast_scan_byte_cap(ctx.read_plan)?;
-        let estimated = byte_cap.is_some();
+        let allow_truncated = byte_cap.is_some();
 
         let (initial_head, encoding, bom_len) = read_initial_head_and_encoding(input, ctx)?;
         emitter.mark_committed()?;
@@ -171,7 +171,7 @@ impl FormatExtractor for YamlExtractor {
                     if ctx.is_cancelled() {
                         return Err(ExtractError::Cancelled);
                     }
-                    if estimated && shared.borrow().hit_byte_cap {
+                    if allow_truncated && shared.borrow().hit_byte_cap {
                         break;
                     }
                     return Err(map_yaml_scan_error(&err));
@@ -184,6 +184,7 @@ impl FormatExtractor for YamlExtractor {
         }
         state.flush_all()?;
         let final_bytes = shared.borrow().bytes_read;
+        let estimated = allow_truncated && shared.borrow().hit_byte_cap;
         progress.flush(final_bytes, None, state.emitter)?;
 
         Ok(ExtractOutcome::Completed {

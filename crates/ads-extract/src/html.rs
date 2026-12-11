@@ -18,15 +18,20 @@ use crate::source::{ExtractInput, ProbeInfo, fast_scan_byte_cap};
 use crate::structured::{
     MAX_INLINE_SCALAR_BYTES, MAX_RECORD_BATCH_BYTES, MAX_RECORD_BATCH_FIELDS, ProgressTracker,
     TranscodingStreamRead, TranscodingStreamShared, decode_probe_text, ext_matches,
-    flush_record_batch, mime_matches, probe_has_more, push_record_field,
-    read_initial_head_and_encoding,
+    flush_record_batch, is_non_structured_text_and_code_ext, mime_matches, probe_has_more,
+    push_record_field, read_initial_head_and_encoding,
 };
 use crate::text::{DetectedSample, TextEncoding, detect_text_encoding};
 
 const HTML_EXTENSIONS: &[&str] = &["html", "htm", "xhtml"];
 const HTML_MIMES: &[&str] = &["text/html", "application/xhtml+xml"];
 const XML_ONLY_EXTENSIONS: &[&str] = &["xml", "xsd", "wsdl", "svg"];
-const XML_ONLY_MIMES: &[&str] = &["image/svg+xml", "application/wsdl+xml"];
+const NON_HTML_MIMES: &[&str] = &[
+    "image/svg+xml",
+    "application/wsdl+xml",
+    "text/plain",
+    "text/markdown",
+];
 
 const HTML_TEXT_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_HTML_TABLE_DEPTH: usize = 32;
@@ -66,7 +71,10 @@ impl FormatExtractor for HtmlExtractor {
         }
 
         let ext = info.effective_extension();
-        if ext_matches(ext, XML_ONLY_EXTENSIONS) || mime_matches(info.mime_hint, XML_ONLY_MIMES) {
+        if is_non_structured_text_and_code_ext(ext)
+            || ext_matches(ext, XML_ONLY_EXTENSIONS)
+            || mime_matches(info.mime_hint, NON_HTML_MIMES)
+        {
             return ProbeMatch::None;
         }
 
@@ -104,7 +112,7 @@ impl FormatExtractor for HtmlExtractor {
         ctx.check_cancelled()?;
 
         let byte_cap = fast_scan_byte_cap(ctx.read_plan)?;
-        let estimated = byte_cap.is_some();
+        let allow_truncated = byte_cap.is_some();
 
         let (initial_head, encoding, bom_len) = read_initial_head_and_encoding(input, ctx)?;
         emitter.mark_committed()?;
@@ -156,7 +164,7 @@ impl FormatExtractor for HtmlExtractor {
                     if ctx.is_cancelled() {
                         return Err(ExtractError::Cancelled);
                     }
-                    if estimated && shared.borrow().hit_byte_cap {
+                    if allow_truncated && shared.borrow().hit_byte_cap {
                         break;
                     }
                     return Err(ExtractError::from(io_err));
@@ -169,6 +177,7 @@ impl FormatExtractor for HtmlExtractor {
         }
         extractor_state.finish()?;
         let final_bytes = shared.borrow().bytes_read;
+        let estimated = allow_truncated && shared.borrow().hit_byte_cap;
         progress.flush(
             final_bytes,
             (extractor_state.total_table_rows > 0)
@@ -288,6 +297,7 @@ struct HtmlExtractState<'a, 'b> {
     in_textarea: bool,
     textarea_name: String,
     textarea_start: u64,
+    textarea_end: u64,
     textarea_buf: String,
     in_form: bool,
     form_fields: Vec<OwnedRecordField>,
@@ -310,6 +320,7 @@ impl<'a, 'b> HtmlExtractState<'a, 'b> {
             in_textarea: false,
             textarea_name: String::new(),
             textarea_start: 0,
+            textarea_end: 0,
             textarea_buf: String::new(),
             in_form: false,
             form_fields: Vec::new(),
@@ -374,6 +385,7 @@ impl<'a, 'b> HtmlExtractState<'a, 'b> {
                 self.in_textarea = true;
                 self.textarea_name = attr_name_or_id(&tag.attributes, "textarea");
                 self.textarea_start = start;
+                self.textarea_end = end;
                 self.textarea_buf.clear();
             }
             "table" => {
@@ -420,16 +432,7 @@ impl<'a, 'b> HtmlExtractState<'a, 'b> {
         }
 
         match name.as_str() {
-            "textarea" => {
-                if self.in_textarea {
-                    self.in_textarea = false;
-                    let val = std::mem::take(&mut self.textarea_buf);
-                    let fname = std::mem::take(&mut self.textarea_name);
-                    if !val.trim().is_empty() {
-                        self.push_form_field(fname, val, self.textarea_start, end)?;
-                    }
-                }
-            }
+            "textarea" => self.flush_textarea(end)?,
             "form" => {
                 self.flush_form()?;
                 self.in_form = false;
@@ -458,6 +461,7 @@ impl<'a, 'b> HtmlExtractState<'a, 'b> {
         }
 
         if self.in_textarea {
+            self.textarea_end = end;
             if self.textarea_buf.len() < MAX_INLINE_SCALAR_BYTES {
                 let rem = MAX_INLINE_SCALAR_BYTES - self.textarea_buf.len();
                 push_truncated_str(&mut self.textarea_buf, &text, rem);
@@ -557,6 +561,18 @@ impl<'a, 'b> HtmlExtractState<'a, 'b> {
                 fields: vec![OwnedRecordField::new(name, value, loc)],
             })
         }
+    }
+
+    fn flush_textarea(&mut self, end: u64) -> Result<(), ExtractError> {
+        if self.in_textarea {
+            self.in_textarea = false;
+            let val = std::mem::take(&mut self.textarea_buf);
+            let fname = std::mem::take(&mut self.textarea_name);
+            if !val.trim().is_empty() {
+                self.push_form_field(fname, val, self.textarea_start, end)?;
+            }
+        }
+        Ok(())
     }
 
     fn flush_form(&mut self) -> Result<(), ExtractError> {
@@ -921,6 +937,8 @@ impl<'a, 'b> HtmlExtractState<'a, 'b> {
             let end = self.visible_end;
             self.finish_table(end)?;
         }
+        let textarea_end = self.textarea_end.max(self.textarea_start);
+        self.flush_textarea(textarea_end)?;
         self.flush_form()?;
         self.flush_visible_text()?;
         Ok(())

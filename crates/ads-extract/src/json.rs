@@ -37,6 +37,7 @@ const JSON_MIMES: &[&str] = &[
 const MAX_JSONL_LINE_BYTES: usize = 4 * 1024 * 1024;
 const JSONL_PROGRESS_ROW_INTERVAL: u64 = 256;
 const MAX_TOTAL_BUFFERED_BATCH_BYTES: usize = 256 * 1024;
+const MAX_JSON_DEPTH: usize = 256;
 
 /// Pure-Rust zero-DOM streaming extractor for `JSON` and `JSONL`/`NDJSON` (`builtin.json`).
 #[derive(Debug, Default, Clone, Copy)]
@@ -101,25 +102,30 @@ impl FormatExtractor for JsonExtractor {
         // loading the whole stream into memory.
         let mut head = Vec::new();
         let mut replay_prefix = Vec::new();
+        let confirmed_eof;
         if input.is_random_access() {
             let total_len = input.known_len().unwrap_or(0);
             head = read_probe_head_at_zero(input, total_len)?;
+            confirmed_eof = total_len <= u64::try_from(head.len()).unwrap_or(u64::MAX);
         } else {
             let mut buf = [0u8; PROBE_HEAD_MAX_BYTES];
+            let mut saw_eof = false;
             while head.len() < PROBE_HEAD_MAX_BYTES {
                 ctx.check_cancelled()?;
                 let n = read_chunk(input, &mut buf[..PROBE_HEAD_MAX_BYTES - head.len()])?;
                 if n == 0 {
+                    saw_eof = true;
                     break;
                 }
                 head.extend_from_slice(&buf[..n]);
             }
+            confirmed_eof = saw_eof;
             replay_prefix.clone_from(&head);
         }
 
         let (_bom_len, body) = strip_utf8_bom(&head);
         let trimmed = trim_ascii_leading_ws(body);
-        if trimmed.is_empty() {
+        if trimmed.is_empty() && confirmed_eof {
             emitter.mark_committed()?;
             if !head.is_empty() {
                 emitter.emit(ExtractEvent::Progress {
@@ -204,34 +210,45 @@ fn probe_object_prefix<R: Read>(reader: &mut JsonStreamReader<R>, has_more: bool
 }
 
 fn probe_array_prefix<R: Read>(reader: &mut JsonStreamReader<R>, has_more: bool) -> bool {
-    if reader.begin_array().is_err() {
-        return false;
+    for _ in 0..MAX_JSON_DEPTH {
+        if reader.begin_array().is_err() {
+            return false;
+        }
+        match reader.has_next() {
+            Ok(false) => return reader.end_array().is_ok(),
+            Ok(true) => match reader.peek() {
+                Ok(ValueType::Object) => return probe_object_prefix(reader, has_more),
+                Ok(ValueType::Array) => {}
+                Ok(ValueType::String) => {
+                    return match reader.next_str() {
+                        Ok(_) => true,
+                        Err(ref err) => is_truncated_eof_error(err, has_more),
+                    };
+                }
+                Ok(ValueType::Number) => {
+                    return match reader.next_number_as_str() {
+                        Ok(_) => true,
+                        Err(ref err) => is_truncated_eof_error(err, has_more),
+                    };
+                }
+                Ok(ValueType::Boolean) => {
+                    return match reader.next_bool() {
+                        Ok(_) => true,
+                        Err(ref err) => is_truncated_eof_error(err, has_more),
+                    };
+                }
+                Ok(ValueType::Null) => {
+                    return match reader.next_null() {
+                        Ok(()) => true,
+                        Err(ref err) => is_truncated_eof_error(err, has_more),
+                    };
+                }
+                Err(ref err) => return is_truncated_eof_error(err, has_more),
+            },
+            Err(ref err) => return is_truncated_eof_error(err, has_more),
+        }
     }
-    match reader.has_next() {
-        Ok(false) => reader.end_array().is_ok(),
-        Ok(true) => match reader.peek() {
-            Ok(ValueType::Object) => probe_object_prefix(reader, has_more),
-            Ok(ValueType::Array) => probe_array_prefix(reader, has_more),
-            Ok(ValueType::String) => match reader.next_str() {
-                Ok(_) => true,
-                Err(ref err) => is_truncated_eof_error(err, has_more),
-            },
-            Ok(ValueType::Number) => match reader.next_number_as_str() {
-                Ok(_) => true,
-                Err(ref err) => is_truncated_eof_error(err, has_more),
-            },
-            Ok(ValueType::Boolean) => match reader.next_bool() {
-                Ok(_) => true,
-                Err(ref err) => is_truncated_eof_error(err, has_more),
-            },
-            Ok(ValueType::Null) => match reader.next_null() {
-                Ok(()) => true,
-                Err(ref err) => is_truncated_eof_error(err, has_more),
-            },
-            Err(ref err) => is_truncated_eof_error(err, has_more),
-        },
-        Err(ref err) => is_truncated_eof_error(err, has_more),
-    }
+    false
 }
 
 fn looks_like_jsonl(body: &[u8]) -> bool {
@@ -265,13 +282,22 @@ fn extract_json_from_reader<R: Read>(
     emitter: &mut AttemptEmitter<'_>,
 ) -> Result<ExtractOutcome, ExtractError> {
     let byte_cap = fast_scan_byte_cap(ctx.read_plan)?;
-    let estimated = byte_cap.is_some();
+    let allow_truncated = byte_cap.is_some();
     let mut adapter = InputReadAdapter::new(reader, ctx, byte_cap, true);
     emitter.mark_committed()?;
 
     let mut progress = ProgressTracker::new();
-    stream_json_reader(&mut adapter, ctx, emitter, &mut progress, None, estimated, true)?;
+    stream_json_reader(
+        &mut adapter,
+        ctx,
+        emitter,
+        &mut progress,
+        None,
+        allow_truncated,
+        true,
+    )?;
     progress.flush(adapter.bytes_read(), None, emitter)?;
+    let estimated = allow_truncated && adapter.hit_byte_cap();
     Ok(ExtractOutcome::Completed {
         estimated,
         encoding: Some(String::from("UTF-8")),
@@ -319,13 +345,146 @@ impl From<ExtractError> for JsonVisitErr {
     }
 }
 
+enum JsonFrame {
+    Object {
+        pushed_path: bool,
+        fields: Vec<OwnedRecordField>,
+        batch_bytes: usize,
+    },
+    Array {
+        pushed_path: bool,
+        parent_key: Option<String>,
+        next_index: u64,
+        fields: Vec<OwnedRecordField>,
+        batch_bytes: usize,
+    },
+}
+
 struct JsonVisitState<'a, 'b, 'c> {
     ctx: &'a ExtractContext<'c>,
     emitter: &'a mut AttemptEmitter<'b>,
     progress: &'a mut ProgressTracker,
     path: JsonPathBuilder,
+    frames: Vec<JsonFrame>,
     total_buffered_bytes: usize,
     extra_locator: Option<LocatorSegment>,
+}
+
+impl<'a, 'b, 'c> JsonVisitState<'a, 'b, 'c> {
+    fn new(
+        ctx: &'a ExtractContext<'c>,
+        emitter: &'a mut AttemptEmitter<'b>,
+        progress: &'a mut ProgressTracker,
+        path: JsonPathBuilder,
+        extra_locator: Option<LocatorSegment>,
+    ) -> Self {
+        Self {
+            ctx,
+            emitter,
+            progress,
+            path,
+            frames: Vec::with_capacity(16),
+            total_buffered_bytes: 0,
+            extra_locator,
+        }
+    }
+
+    fn check_depth(&self) -> Result<(), ExtractError> {
+        if self.frames.len() >= MAX_JSON_DEPTH {
+            Err(ExtractError::Corrupt(String::from(
+                "JSON nesting depth exceeds maximum limit",
+            )))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn flush_top_batch(&mut self) -> Result<(), ExtractError> {
+        let total_buffered = &mut self.total_buffered_bytes;
+        let emitter = &mut *self.emitter;
+        if let Some(
+            JsonFrame::Object {
+                fields,
+                batch_bytes,
+                ..
+            }
+            | JsonFrame::Array {
+                fields,
+                batch_bytes,
+                ..
+            },
+        ) = self.frames.last_mut()
+        {
+            flush_record_batch(fields, batch_bytes, total_buffered, emitter)?;
+        }
+        Ok(())
+    }
+
+    fn maybe_flush_budget(&mut self) -> Result<(), ExtractError> {
+        if self.total_buffered_bytes >= MAX_TOTAL_BUFFERED_BATCH_BYTES {
+            self.flush_top_batch()?;
+        }
+        Ok(())
+    }
+
+    fn push_to_top_batch(
+        &mut self,
+        name: String,
+        value: String,
+        loc: Vec<LocatorSegment>,
+    ) -> Result<(), ExtractError> {
+        let total_buffered = &mut self.total_buffered_bytes;
+        let emitter = &mut *self.emitter;
+        if let Some(
+            JsonFrame::Object {
+                fields,
+                batch_bytes,
+                ..
+            }
+            | JsonFrame::Array {
+                fields,
+                batch_bytes,
+                ..
+            },
+        ) = self.frames.last_mut()
+        {
+            push_record_field(fields, batch_bytes, total_buffered, name, value, loc, emitter)?;
+        }
+        Ok(())
+    }
+
+    fn flush_and_pop_frame(&mut self, frame: JsonFrame) -> Result<(), ExtractError> {
+        let (pushed_path, mut fields, mut batch_bytes) = match frame {
+            JsonFrame::Object {
+                pushed_path,
+                fields,
+                batch_bytes,
+            }
+            | JsonFrame::Array {
+                pushed_path,
+                fields,
+                batch_bytes,
+                ..
+            } => (pushed_path, fields, batch_bytes),
+        };
+        flush_record_batch(
+            &mut fields,
+            &mut batch_bytes,
+            &mut self.total_buffered_bytes,
+            self.emitter,
+        )?;
+        if pushed_path {
+            self.path.pop();
+        }
+        Ok(())
+    }
+
+    fn flush_all(&mut self) -> Result<(), ExtractError> {
+        while let Some(frame) = self.frames.pop() {
+            self.flush_and_pop_frame(frame)?;
+        }
+        Ok(())
+    }
 }
 
 fn stream_json_reader<R: Read>(
@@ -343,18 +502,18 @@ fn stream_json_reader<R: Read>(
         ..Default::default()
     };
     let mut reader = JsonStreamReader::new_custom(adapter, settings);
-    let mut state = JsonVisitState {
+    let mut state = JsonVisitState::new(
         ctx,
         emitter,
         progress,
-        path: JsonPathBuilder::new(),
-        total_buffered_bytes: 0,
+        JsonPathBuilder::new(),
         extra_locator,
-    };
+    );
 
     let visit_res = visit_stream_values(&mut reader, &mut state, allow_multi);
     match visit_res {
         Ok(()) => {
+            state.flush_all()?;
             if !allow_truncated
                 && let Err(err) = reader.consume_trailing_whitespace()
             {
@@ -368,7 +527,8 @@ fn stream_json_reader<R: Read>(
         Err(JsonVisitErr::Extract(e)) => Err(e),
         Err(JsonVisitErr::Reader(err)) => {
             let adapter_ref = reader.reader_mut();
-            map_struson_err(err, adapter_ref, ctx, allow_truncated)
+            map_struson_err(err, adapter_ref, ctx, allow_truncated)?;
+            state.flush_all()
         }
         Err(JsonVisitErr::StringIo(err)) => {
             let adapter_ref = reader.reader_mut();
@@ -379,6 +539,7 @@ fn stream_json_reader<R: Read>(
                 return Err(io_err);
             }
             if allow_truncated && adapter_ref.hit_byte_cap() {
+                state.flush_all()?;
                 return Ok(());
             }
             Err(ExtractError::Corrupt(err.to_string()))
@@ -420,27 +581,214 @@ fn visit_top_value<R: Read>(
 ) -> Result<(), JsonVisitErr> {
     state.ctx.check_cancelled()?;
     match reader.peek()? {
-        ValueType::Object => visit_object(reader, state),
-        ValueType::Array => visit_array(reader, None, state),
+        ValueType::Object => {
+            reader.begin_object()?;
+            state.frames.push(JsonFrame::Object {
+                pushed_path: false,
+                fields: Vec::new(),
+                batch_bytes: 0,
+            });
+        }
+        ValueType::Array => {
+            reader.begin_array()?;
+            state.frames.push(JsonFrame::Array {
+                pushed_path: false,
+                parent_key: None,
+                next_index: 0,
+                fields: Vec::new(),
+                batch_bytes: 0,
+            });
+        }
         ValueType::String => {
             let loc = build_locators(state.extra_locator.as_ref(), state.path.current());
-            emit_json_string(reader, None, loc, state, None, &mut 0)
+            return emit_json_string(reader, None, loc, state);
         }
         ValueType::Number => {
             let val = reader.next_number_as_string()?;
             emit_root_scalar(val, state)?;
-            Ok(())
+            return Ok(());
         }
         ValueType::Boolean => {
             let b = reader.next_bool()?;
             emit_root_scalar(if b { "true" } else { "false" }.to_owned(), state)?;
-            Ok(())
+            return Ok(());
         }
         ValueType::Null => {
             reader.next_null()?;
-            Ok(())
+            return Ok(());
         }
     }
+
+    while !state.frames.is_empty() {
+        state.ctx.check_cancelled()?;
+        let bytes_read = reader.reader_mut().bytes_read();
+        state.progress.maybe_emit(bytes_read, None, state.emitter)?;
+
+        if !reader.has_next()? {
+            let is_obj = matches!(state.frames.last(), Some(JsonFrame::Object { .. }));
+            if is_obj {
+                reader.end_object()?;
+            } else {
+                reader.end_array()?;
+            }
+            if let Some(frame) = state.frames.pop() {
+                state.flush_and_pop_frame(frame)?;
+            }
+            continue;
+        }
+
+        let is_obj = matches!(state.frames.last(), Some(JsonFrame::Object { .. }));
+        if is_obj {
+            visit_object_member_step(reader, state)?;
+        } else {
+            visit_array_item_step(reader, state)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn visit_object_member_step<R: Read>(
+    reader: &mut JsonStreamReader<&mut InputReadAdapter<'_, '_, '_, R>>,
+    state: &mut JsonVisitState<'_, '_, '_>,
+) -> Result<(), JsonVisitErr> {
+    let key = reader.next_name_owned()?;
+    match reader.peek()? {
+        ValueType::Object => {
+            state.check_depth()?;
+            state.maybe_flush_budget()?;
+            reader.begin_object()?;
+            state.path.push_member(&key);
+            state.frames.push(JsonFrame::Object {
+                pushed_path: true,
+                fields: Vec::new(),
+                batch_bytes: 0,
+            });
+        }
+        ValueType::Array => {
+            state.check_depth()?;
+            state.maybe_flush_budget()?;
+            reader.begin_array()?;
+            state.path.push_member(&key);
+            state.frames.push(JsonFrame::Array {
+                pushed_path: true,
+                parent_key: Some(key),
+                next_index: 0,
+                fields: Vec::new(),
+                batch_bytes: 0,
+            });
+        }
+        ValueType::String => {
+            let loc = build_locators(
+                state.extra_locator.as_ref(),
+                state.path.format_with_member(&key),
+            );
+            emit_json_string(reader, Some(&key), loc, state)?;
+        }
+        ValueType::Number => {
+            let val = reader.next_number_as_string()?;
+            let loc = build_locators(
+                state.extra_locator.as_ref(),
+                state.path.format_with_member(&key),
+            );
+            state.push_to_top_batch(key, val, loc)?;
+        }
+        ValueType::Boolean => {
+            let b = reader.next_bool()?;
+            let loc = build_locators(
+                state.extra_locator.as_ref(),
+                state.path.format_with_member(&key),
+            );
+            state.push_to_top_batch(
+                key,
+                if b { String::from("true") } else { String::from("false") },
+                loc,
+            )?;
+        }
+        ValueType::Null => {
+            reader.next_null()?;
+        }
+    }
+    Ok(())
+}
+
+fn visit_array_item_step<R: Read>(
+    reader: &mut JsonStreamReader<&mut InputReadAdapter<'_, '_, '_, R>>,
+    state: &mut JsonVisitState<'_, '_, '_>,
+) -> Result<(), JsonVisitErr> {
+    let (idx, parent_key) = match state.frames.last_mut() {
+        Some(JsonFrame::Array {
+            next_index,
+            parent_key,
+            ..
+        }) => {
+            let idx = *next_index;
+            *next_index = next_index.saturating_add(1);
+            (idx, parent_key.clone())
+        }
+        _ => return Ok(()),
+    };
+
+    match reader.peek()? {
+        ValueType::Object => {
+            state.check_depth()?;
+            state.maybe_flush_budget()?;
+            reader.begin_object()?;
+            state.path.push_index(idx);
+            state.frames.push(JsonFrame::Object {
+                pushed_path: true,
+                fields: Vec::new(),
+                batch_bytes: 0,
+            });
+        }
+        ValueType::Array => {
+            state.check_depth()?;
+            state.maybe_flush_budget()?;
+            reader.begin_array()?;
+            state.path.push_index(idx);
+            state.frames.push(JsonFrame::Array {
+                pushed_path: true,
+                parent_key,
+                next_index: 0,
+                fields: Vec::new(),
+                batch_bytes: 0,
+            });
+        }
+        ValueType::String => {
+            let loc = build_locators(
+                state.extra_locator.as_ref(),
+                state.path.format_with_index(idx),
+            );
+            emit_json_string(reader, parent_key.as_deref(), loc, state)?;
+        }
+        ValueType::Number | ValueType::Boolean => {
+            let val = if reader.peek()? == ValueType::Number {
+                reader.next_number_as_string()?
+            } else if reader.next_bool()? {
+                String::from("true")
+            } else {
+                String::from("false")
+            };
+            let loc = build_locators(
+                state.extra_locator.as_ref(),
+                state.path.format_with_index(idx),
+            );
+            if let Some(pkey) = parent_key {
+                state.push_to_top_batch(pkey, val, loc)?;
+            } else {
+                state.emitter.emit(ExtractEvent::TextChunk {
+                    text: Cow::Owned(val),
+                    locator_segments: loc,
+                    base_offset: None,
+                    encoding: Some(String::from("UTF-8")),
+                })?;
+            }
+        }
+        ValueType::Null => {
+            reader.next_null()?;
+        }
+    }
+    Ok(())
 }
 
 fn emit_root_scalar(val: String, state: &mut JsonVisitState<'_, '_, '_>) -> Result<(), ExtractError> {
@@ -456,239 +804,11 @@ fn emit_root_scalar(val: String, state: &mut JsonVisitState<'_, '_, '_>) -> Resu
     })
 }
 
-fn visit_object<R: Read>(
-    reader: &mut JsonStreamReader<&mut InputReadAdapter<'_, '_, '_, R>>,
-    state: &mut JsonVisitState<'_, '_, '_>,
-) -> Result<(), JsonVisitErr> {
-    reader.begin_object()?;
-    let mut fields: Vec<OwnedRecordField> = Vec::new();
-    let mut batch_bytes: usize = 0;
-
-    while reader.has_next()? {
-        state.ctx.check_cancelled()?;
-        let bytes_read = reader.reader_mut().bytes_read();
-        state.progress.maybe_emit(bytes_read, None, state.emitter)?;
-        visit_object_member(reader, state, &mut fields, &mut batch_bytes)?;
-    }
-
-    reader.end_object()?;
-    flush_record_batch(
-        &mut fields,
-        &mut batch_bytes,
-        &mut state.total_buffered_bytes,
-        state.emitter,
-    )?;
-    Ok(())
-}
-
-fn visit_object_member<R: Read>(
-    reader: &mut JsonStreamReader<&mut InputReadAdapter<'_, '_, '_, R>>,
-    state: &mut JsonVisitState<'_, '_, '_>,
-    fields: &mut Vec<OwnedRecordField>,
-    batch_bytes: &mut usize,
-) -> Result<(), JsonVisitErr> {
-    let key = reader.next_name_owned()?;
-    match reader.peek()? {
-        ValueType::String => {
-            let loc = build_locators(
-                state.extra_locator.as_ref(),
-                state.path.format_with_member(&key),
-            );
-            emit_json_string(reader, Some(&key), loc, state, Some(fields), batch_bytes)
-        }
-        ValueType::Number => {
-            let val = reader.next_number_as_string()?;
-            let loc = build_locators(
-                state.extra_locator.as_ref(),
-                state.path.format_with_member(&key),
-            );
-            push_record_field(
-                fields,
-                batch_bytes,
-                &mut state.total_buffered_bytes,
-                key,
-                val,
-                loc,
-                state.emitter,
-            )?;
-            Ok(())
-        }
-        ValueType::Boolean => {
-            let b = reader.next_bool()?;
-            let loc = build_locators(
-                state.extra_locator.as_ref(),
-                state.path.format_with_member(&key),
-            );
-            push_record_field(
-                fields,
-                batch_bytes,
-                &mut state.total_buffered_bytes,
-                key,
-                if b { String::from("true") } else { String::from("false") },
-                loc,
-                state.emitter,
-            )?;
-            Ok(())
-        }
-        ValueType::Null => {
-            reader.next_null()?;
-            Ok(())
-        }
-        ValueType::Object => {
-            if state.total_buffered_bytes >= MAX_TOTAL_BUFFERED_BATCH_BYTES {
-                flush_record_batch(
-                    fields,
-                    batch_bytes,
-                    &mut state.total_buffered_bytes,
-                    state.emitter,
-                )?;
-            }
-            state.path.push_member(&key);
-            let res = visit_object(reader, state);
-            state.path.pop();
-            res
-        }
-        ValueType::Array => {
-            if state.total_buffered_bytes >= MAX_TOTAL_BUFFERED_BATCH_BYTES {
-                flush_record_batch(
-                    fields,
-                    batch_bytes,
-                    &mut state.total_buffered_bytes,
-                    state.emitter,
-                )?;
-            }
-            state.path.push_member(&key);
-            let res = visit_array(reader, Some(&key), state);
-            state.path.pop();
-            res
-        }
-    }
-}
-
-fn visit_array<R: Read>(
-    reader: &mut JsonStreamReader<&mut InputReadAdapter<'_, '_, '_, R>>,
-    parent_key: Option<&str>,
-    state: &mut JsonVisitState<'_, '_, '_>,
-) -> Result<(), JsonVisitErr> {
-    reader.begin_array()?;
-    let mut idx = 0u64;
-    let mut scalar_fields: Vec<OwnedRecordField> = Vec::new();
-    let mut batch_bytes: usize = 0;
-
-    while reader.has_next()? {
-        state.ctx.check_cancelled()?;
-        let bytes_read = reader.reader_mut().bytes_read();
-        state.progress.maybe_emit(bytes_read, None, state.emitter)?;
-        visit_array_item(
-            reader,
-            idx,
-            parent_key,
-            state,
-            &mut scalar_fields,
-            &mut batch_bytes,
-        )?;
-        idx = idx.saturating_add(1);
-    }
-
-    reader.end_array()?;
-    flush_record_batch(
-        &mut scalar_fields,
-        &mut batch_bytes,
-        &mut state.total_buffered_bytes,
-        state.emitter,
-    )?;
-    Ok(())
-}
-
-fn visit_array_item<R: Read>(
-    reader: &mut JsonStreamReader<&mut InputReadAdapter<'_, '_, '_, R>>,
-    idx: u64,
-    parent_key: Option<&str>,
-    state: &mut JsonVisitState<'_, '_, '_>,
-    scalar_fields: &mut Vec<OwnedRecordField>,
-    batch_bytes: &mut usize,
-) -> Result<(), JsonVisitErr> {
-    match reader.peek()? {
-        ValueType::Object => {
-            state.path.push_index(idx);
-            let res = visit_object(reader, state);
-            state.path.pop();
-            res
-        }
-        ValueType::Array => {
-            state.path.push_index(idx);
-            let res = visit_array(reader, parent_key, state);
-            state.path.pop();
-            res
-        }
-        ValueType::String => {
-            let loc = build_locators(
-                state.extra_locator.as_ref(),
-                state.path.format_with_index(idx),
-            );
-            if let Some(pkey) = parent_key {
-                emit_json_string(reader, Some(pkey), loc, state, Some(scalar_fields), batch_bytes)
-            } else {
-                emit_json_string(reader, None, loc, state, None, &mut 0)
-            }
-        }
-        ValueType::Number | ValueType::Boolean => {
-            let val = if reader.peek()? == ValueType::Number {
-                reader.next_number_as_string()?
-            } else if reader.next_bool()? {
-                String::from("true")
-            } else {
-                String::from("false")
-            };
-            let loc = build_locators(
-                state.extra_locator.as_ref(),
-                state.path.format_with_index(idx),
-            );
-            emit_array_scalar(parent_key, val, loc, state, scalar_fields, batch_bytes)?;
-            Ok(())
-        }
-        ValueType::Null => {
-            reader.next_null()?;
-            Ok(())
-        }
-    }
-}
-
-fn emit_array_scalar(
-    parent_key: Option<&str>,
-    val: String,
-    loc: Vec<LocatorSegment>,
-    state: &mut JsonVisitState<'_, '_, '_>,
-    scalar_fields: &mut Vec<OwnedRecordField>,
-    batch_bytes: &mut usize,
-) -> Result<(), ExtractError> {
-    if let Some(pkey) = parent_key {
-        push_record_field(
-            scalar_fields,
-            batch_bytes,
-            &mut state.total_buffered_bytes,
-            pkey.to_owned(),
-            val,
-            loc,
-            state.emitter,
-        )
-    } else {
-        state.emitter.emit(ExtractEvent::TextChunk {
-            text: Cow::Owned(val),
-            locator_segments: loc,
-            base_offset: None,
-            encoding: Some(String::from("UTF-8")),
-        })
-    }
-}
-
 fn emit_json_string<R: Read>(
     reader: &mut JsonStreamReader<&mut InputReadAdapter<'_, '_, '_, R>>,
     field_name: Option<&str>,
     locator: Vec<LocatorSegment>,
     state: &mut JsonVisitState<'_, '_, '_>,
-    mut target_batch: Option<&mut Vec<OwnedRecordField>>,
-    batch_bytes: &mut usize,
 ) -> Result<(), JsonVisitErr> {
     let mut str_reader = reader.next_string_reader()?;
     let mut buf = Vec::with_capacity(512);
@@ -703,13 +823,8 @@ fn emit_json_string<R: Read>(
                 if buf.len() > MAX_INLINE_SCALAR_BYTES {
                     if !streamed_giant {
                         streamed_giant = true;
-                        if let Some(fields) = target_batch.as_deref_mut() {
-                            flush_record_batch(
-                                fields,
-                                batch_bytes,
-                                &mut state.total_buffered_bytes,
-                                state.emitter,
-                            )?;
+                        if field_name.is_some() {
+                            state.flush_top_batch()?;
                         }
                     }
                     let tail = incomplete_utf8_tail_len(&buf);
@@ -749,16 +864,8 @@ fn emit_json_string<R: Read>(
 
     let text = String::from_utf8(buf).map_err(|e| ExtractError::Corrupt(e.to_string()))?;
 
-    if let (Some(name), Some(fields)) = (field_name, target_batch) {
-        push_record_field(
-            fields,
-            batch_bytes,
-            &mut state.total_buffered_bytes,
-            name.to_owned(),
-            text,
-            locator,
-            state.emitter,
-        )?;
+    if let Some(name) = field_name {
+        state.push_to_top_batch(name.to_owned(), text, locator)?;
     } else if !text.is_empty() {
         state.emitter.emit(ExtractEvent::TextChunk {
             text: Cow::Owned(text),
@@ -984,7 +1091,7 @@ struct OversizedLineSpec {
     already_terminated: bool,
     file_offset: u64,
     record_idx: u64,
-    estimated: bool,
+    allow_truncated: bool,
 }
 
 fn stream_oversized_jsonl_line<R: Read>(
@@ -1013,14 +1120,7 @@ fn stream_oversized_jsonl_line<R: Read>(
         ..Default::default()
     };
     let mut json_reader = JsonStreamReader::new_custom(&mut adapter, settings);
-    let mut state = JsonVisitState {
-        ctx,
-        emitter,
-        progress,
-        path,
-        total_buffered_bytes: 0,
-        extra_locator,
-    };
+    let mut state = JsonVisitState::new(ctx, emitter, progress, path, extra_locator);
 
     let visit_res = visit_top_value_optional(&mut json_reader, &mut state);
     let outcome = match visit_res {
@@ -1060,8 +1160,14 @@ fn stream_oversized_jsonl_line<R: Read>(
     let inner_hit_cap = buf_reader.get_ref().hit_byte_cap();
 
     match outcome {
-        Ok(()) => Ok((consumed, inner_hit_cap)),
-        Err(_) if spec.estimated && inner_hit_cap => Ok((consumed, true)),
+        Ok(()) => {
+            state.flush_all()?;
+            Ok((consumed, inner_hit_cap))
+        }
+        Err(_) if spec.allow_truncated && inner_hit_cap => {
+            state.flush_all()?;
+            Ok((consumed, true))
+        }
         Err(msg) => {
             if ctx.is_cancelled() {
                 Err(ExtractError::Cancelled)
@@ -1089,7 +1195,7 @@ fn extract_jsonl_from_reader<R: Read>(
     emitter: &mut AttemptEmitter<'_>,
 ) -> Result<ExtractOutcome, ExtractError> {
     let byte_cap = fast_scan_byte_cap(ctx.read_plan)?;
-    let estimated = byte_cap.is_some();
+    let allow_truncated = byte_cap.is_some();
     emitter.mark_committed()?;
 
     let adapter = InputReadAdapter::new(reader, ctx, byte_cap, true);
@@ -1097,12 +1203,19 @@ fn extract_jsonl_from_reader<R: Read>(
     let mut progress = ProgressTracker::new();
     let mut line_buf = Vec::with_capacity(1024);
     let mut file_offset = 0u64;
+    let mut bom_accounted = false;
     let mut record_idx = 0u64;
 
     loop {
         ctx.check_cancelled()?;
 
-        let hit_eof = match read_jsonl_line(&mut buf_reader, &mut line_buf, ctx)? {
+        let line_read = read_jsonl_line(&mut buf_reader, &mut line_buf, ctx)?;
+        if !bom_accounted {
+            bom_accounted = true;
+            file_offset = buf_reader.get_ref().bom_bytes_skipped();
+        }
+
+        let hit_eof = match line_read {
             JsonlLineRead::Oversized { already_terminated } => {
                 let prefix = std::mem::take(&mut line_buf);
                 let (consumed, hit_cap) = stream_oversized_jsonl_line(
@@ -1111,7 +1224,7 @@ fn extract_jsonl_from_reader<R: Read>(
                         already_terminated,
                         file_offset,
                         record_idx,
-                        estimated,
+                        allow_truncated,
                     },
                     &mut buf_reader,
                     ctx,
@@ -1150,7 +1263,7 @@ fn extract_jsonl_from_reader<R: Read>(
             match res {
                 Ok(()) => {}
                 Err(ExtractError::Corrupt(_))
-                    if estimated && hit_eof && buf_reader.get_ref().hit_byte_cap() => {}
+                    if allow_truncated && hit_eof && buf_reader.get_ref().hit_byte_cap() => {}
                 Err(err) => return Err(err),
             }
             record_idx = record_idx.saturating_add(1);
@@ -1178,6 +1291,7 @@ fn extract_jsonl_from_reader<R: Read>(
         emitter,
     )?;
 
+    let estimated = allow_truncated && buf_reader.get_ref().hit_byte_cap();
     Ok(ExtractOutcome::Completed {
         estimated,
         encoding: Some(String::from("UTF-8")),
@@ -1204,17 +1318,11 @@ fn parse_jsonl_line(
     let mut reader = JsonStreamReader::new_custom(&mut adapter, settings);
     let mut path = JsonPathBuilder::new();
     path.push_index(record_idx);
-    let mut state = JsonVisitState {
-        ctx,
-        emitter,
-        progress,
-        path,
-        total_buffered_bytes: 0,
-        extra_locator,
-    };
+    let mut state = JsonVisitState::new(ctx, emitter, progress, path, extra_locator);
 
     match visit_top_value_optional(&mut reader, &mut state) {
         Ok(()) => {
+            state.flush_all()?;
             if let Err(err) = reader.consume_trailing_whitespace() {
                 if ctx.is_cancelled() {
                     return Err(ExtractError::Cancelled);

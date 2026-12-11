@@ -2,7 +2,8 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::io::BufReader;
+use std::io::{BufReader, Cursor, Read};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use ads_types::LocatorSegment;
@@ -18,11 +19,12 @@ use crate::contracts::{
 use crate::emitter::AttemptEmitter;
 use crate::source::{ExtractInput, ProbeInfo, fast_scan_byte_cap};
 use crate::structured::{
-    InputReadAdapter, JsonPathBuilder, MAX_INLINE_SCALAR_BYTES,
-    NON_STRUCTURED_TEXT_AND_CODE_EXTENSIONS, ProgressTracker, decode_probe_text, ext_matches,
-    flush_record_batch, mime_matches, probe_has_more, push_record_field,
+    InputReadAdapter, JsonPathBuilder, MAX_INLINE_SCALAR_BYTES, ProgressTracker,
+    TranscodingStreamRead, TranscodingStreamShared, decode_probe_text, ext_matches,
+    flush_record_batch, is_non_structured_text_and_code_ext, mime_matches, probe_has_more,
+    push_record_field, read_initial_head_and_encoding,
 };
-use crate::text::{DetectedSample, detect_text_encoding};
+use crate::text::{DetectedSample, TextEncoding, detect_text_encoding};
 
 const XML_EXTENSIONS: &[&str] = &["xml", "xsd", "wsdl", "svg"];
 const XML_MIMES: &[&str] = &[
@@ -77,7 +79,7 @@ impl FormatExtractor for XmlExtractor {
         }
 
         let ext = info.effective_extension();
-        if ext_matches(ext, NON_STRUCTURED_TEXT_AND_CODE_EXTENSIONS)
+        if is_non_structured_text_and_code_ext(ext)
             || ext_matches(ext, OTHER_NON_XML_EXTENSIONS)
             || mime_matches(info.mime_hint, NON_XML_MIMES)
         {
@@ -121,61 +123,163 @@ impl FormatExtractor for XmlExtractor {
         ctx.check_cancelled()?;
 
         let byte_cap = fast_scan_byte_cap(ctx.read_plan)?;
-        let estimated = byte_cap.is_some();
+        let allow_truncated = byte_cap.is_some();
 
-        let adapter = InputReadAdapter::new(input, ctx, byte_cap, false);
-        let buf_reader = BufReader::with_capacity(64 * 1024, adapter);
-        let mut xml_reader = Reader::from_reader(buf_reader);
-        xml_reader.config_mut().check_end_names = true;
-
+        let (initial_head, encoding, bom_len) = read_initial_head_and_encoding(input, ctx)?;
         emitter.mark_committed()?;
 
-        let mut buf = Vec::with_capacity(4096);
-        let mut state = XmlVisitState::new(emitter);
-        let mut progress = ProgressTracker::new();
-
-        loop {
-            ctx.check_cancelled()?;
-            buf.clear();
-
-            let event_start_pos = xml_reader.buffer_position();
-            let ev_res = xml_reader.read_event_into(&mut buf);
-            let event_end_pos = xml_reader.buffer_position();
-
-            progress.maybe_emit(event_end_pos, None, state.emitter)?;
-
-            match ev_res {
-                Ok(Event::Eof) => break,
-                Ok(ev) => {
-                    let decoder = xml_reader.decoder();
-                    state.handle_event(ev, decoder, event_start_pos, event_end_pos)?;
-                }
-                Err(err) => {
-                    let inner = xml_reader.get_mut().get_mut();
-                    if inner.was_cancelled() || ctx.is_cancelled() {
-                        return Err(ExtractError::Cancelled);
-                    }
-                    if let Some(io_err) = inner.take_io_error() {
-                        return Err(io_err);
-                    }
-                    if estimated && inner.hit_byte_cap() {
-                        break;
-                    }
-                    return Err(map_xml_error(err));
-                }
-            }
+        if initial_head.is_empty() {
+            return Ok(ExtractOutcome::Completed {
+                estimated: false,
+                encoding: Some(encoding.name().to_owned()),
+            });
         }
 
-        state.flush_all()?;
-        let final_pos = xml_reader.buffer_position();
-        let encoding_name = xml_reader.decoder().encoding().name().to_owned();
-        progress.flush(final_pos, None, state.emitter)?;
-
-        Ok(ExtractOutcome::Completed {
-            estimated,
-            encoding: Some(encoding_name),
-        })
+        if is_ascii_compatible_xml_encoding(encoding) {
+            let mut chained = Cursor::new(initial_head).chain(input);
+            let adapter = InputReadAdapter::new(&mut chained, ctx, byte_cap, false);
+            drive_xml_reader(adapter, ctx, emitter, allow_truncated, true, None)
+        } else {
+            let shared = TranscodingStreamShared::new(bom_len);
+            let stream = TranscodingStreamRead::new(
+                input,
+                ctx,
+                encoding,
+                initial_head,
+                bom_len,
+                byte_cap,
+                Rc::clone(&shared),
+            );
+            drive_xml_reader(
+                stream,
+                ctx,
+                emitter,
+                allow_truncated,
+                false,
+                Some(encoding.name()),
+            )
+        }
     }
+}
+
+fn is_ascii_compatible_xml_encoding(encoding: TextEncoding) -> bool {
+    !matches!(encoding, TextEncoding::Utf16Le | TextEncoding::Utf16Be)
+        && !matches!(
+            encoding,
+            TextEncoding::Other(enc) if enc == encoding_rs::ISO_2022_JP
+        )
+}
+
+trait XmlInnerStream: Read {
+    fn take_stream_error(&mut self, ctx: &ExtractContext<'_>) -> Option<ExtractError>;
+    fn hit_byte_cap(&self) -> bool;
+    fn bytes_read_override(&self) -> Option<u64>;
+}
+
+impl<R: Read> XmlInnerStream for InputReadAdapter<'_, '_, '_, R> {
+    fn take_stream_error(&mut self, ctx: &ExtractContext<'_>) -> Option<ExtractError> {
+        if self.was_cancelled() || ctx.is_cancelled() {
+            return Some(ExtractError::Cancelled);
+        }
+        self.take_io_error()
+    }
+
+    fn hit_byte_cap(&self) -> bool {
+        self.hit_byte_cap()
+    }
+
+    fn bytes_read_override(&self) -> Option<u64> {
+        None
+    }
+}
+
+impl XmlInnerStream for TranscodingStreamRead<'_, '_, '_, '_> {
+    fn take_stream_error(&mut self, ctx: &ExtractContext<'_>) -> Option<ExtractError> {
+        if let Some(err) = self.take_error() {
+            return Some(err);
+        }
+        if ctx.is_cancelled() {
+            return Some(ExtractError::Cancelled);
+        }
+        None
+    }
+
+    fn hit_byte_cap(&self) -> bool {
+        self.hit_byte_cap()
+    }
+
+    fn bytes_read_override(&self) -> Option<u64> {
+        Some(self.bytes_read())
+    }
+}
+
+fn drive_xml_reader<R: XmlInnerStream>(
+    stream: R,
+    ctx: &ExtractContext<'_>,
+    emitter: &mut AttemptEmitter<'_>,
+    allow_truncated: bool,
+    emit_file_ranges: bool,
+    forced_encoding_name: Option<&'static str>,
+) -> Result<ExtractOutcome, ExtractError> {
+    let buf_reader = BufReader::with_capacity(64 * 1024, stream);
+    let mut xml_reader = Reader::from_reader(buf_reader);
+    xml_reader.config_mut().check_end_names = true;
+
+    let mut buf = Vec::with_capacity(4096);
+    let mut state = XmlVisitState::new(emitter, emit_file_ranges);
+    let mut progress = ProgressTracker::new();
+
+    loop {
+        ctx.check_cancelled()?;
+        buf.clear();
+
+        let event_start_pos = xml_reader.buffer_position();
+        let ev_res = xml_reader.read_event_into(&mut buf);
+        let event_end_pos = xml_reader.buffer_position();
+
+        let progress_pos = xml_reader
+            .get_ref()
+            .get_ref()
+            .bytes_read_override()
+            .unwrap_or(event_end_pos);
+        progress.maybe_emit(progress_pos, None, state.emitter)?;
+
+        match ev_res {
+            Ok(Event::Eof) => break,
+            Ok(ev) => {
+                let raw_decoder = emit_file_ranges.then(|| xml_reader.decoder());
+                state.handle_event(ev, raw_decoder, event_start_pos, event_end_pos)?;
+            }
+            Err(err) => {
+                let inner = xml_reader.get_mut().get_mut();
+                if let Some(stream_err) = inner.take_stream_error(ctx) {
+                    return Err(stream_err);
+                }
+                if allow_truncated && inner.hit_byte_cap() {
+                    break;
+                }
+                return Err(map_xml_error(err));
+            }
+        }
+    }
+
+    state.flush_all()?;
+    let final_pos = xml_reader
+        .get_ref()
+        .get_ref()
+        .bytes_read_override()
+        .unwrap_or_else(|| xml_reader.buffer_position());
+    let estimated = allow_truncated && xml_reader.get_ref().get_ref().hit_byte_cap();
+    let encoding_name = forced_encoding_name.map_or_else(
+        || xml_reader.decoder().encoding().name().to_owned(),
+        str::to_owned,
+    );
+    progress.flush(final_pos, None, state.emitter)?;
+
+    Ok(ExtractOutcome::Completed {
+        estimated,
+        encoding: Some(encoding_name),
+    })
 }
 
 fn is_container_or_pdf_magic(head: &[u8]) -> bool {
@@ -288,6 +392,7 @@ struct XmlFrame {
     has_child_elements: bool,
     pushed_index: bool,
     text_buf: String,
+    text_start_offset: Option<u64>,
     text_streamed_giant: bool,
     fields: Vec<OwnedRecordField>,
     batch_bytes: usize,
@@ -299,22 +404,38 @@ struct XmlVisitState<'a, 'b> {
     stack: Vec<XmlFrame>,
     path: JsonPathBuilder,
     total_buffered_bytes: usize,
+    emit_file_ranges: bool,
 }
 
 impl<'a, 'b> XmlVisitState<'a, 'b> {
-    fn new(emitter: &'a mut AttemptEmitter<'b>) -> Self {
+    fn new(emitter: &'a mut AttemptEmitter<'b>, emit_file_ranges: bool) -> Self {
         Self {
             emitter,
             stack: Vec::with_capacity(16),
             path: JsonPathBuilder::new(),
             total_buffered_bytes: 0,
+            emit_file_ranges,
+        }
+    }
+
+    fn build_locators(&self, path: String, start: u64, end: u64) -> Vec<LocatorSegment> {
+        if self.emit_file_ranges {
+            vec![
+                LocatorSegment::JsonPath { path },
+                LocatorSegment::FileByteRange {
+                    start,
+                    end: end.max(start),
+                },
+            ]
+        } else {
+            vec![LocatorSegment::JsonPath { path }]
         }
     }
 
     fn handle_event(
         &mut self,
         event: Event<'_>,
-        decoder: quick_xml::encoding::Decoder,
+        decoder: Option<quick_xml::encoding::Decoder>,
         start_pos: u64,
         end_pos: u64,
     ) -> Result<(), ExtractError> {
@@ -323,15 +444,11 @@ impl<'a, 'b> XmlVisitState<'a, 'b> {
             Event::Empty(empty) => self.on_empty(&empty, decoder, start_pos, end_pos),
             Event::End(_) => self.on_end(end_pos),
             Event::Text(text) => {
-                let text_str = text
-                    .decode()
-                    .map_err(|e| ExtractError::Corrupt(e.to_string()))?;
+                let text_str = decode_xml_bytes(text.as_ref(), decoder)?;
                 self.append_text(&text_str, start_pos, end_pos)
             }
             Event::CData(cdata) => {
-                let cdata_str = cdata
-                    .decode()
-                    .map_err(|e| ExtractError::Corrupt(e.to_string()))?;
+                let cdata_str = decode_xml_bytes(cdata.as_ref(), decoder)?;
                 self.append_text(&cdata_str, start_pos, end_pos)
             }
             Event::GeneralRef(gref) => {
@@ -344,9 +461,7 @@ impl<'a, 'b> XmlVisitState<'a, 'b> {
                         .unwrap_or('\u{FFFD}');
                     Cow::Owned(ch.to_string())
                 } else {
-                    let entity_name = gref
-                        .decode()
-                        .map_err(|e| ExtractError::Corrupt(e.to_string()))?;
+                    let entity_name = decode_xml_bytes(gref.as_ref(), decoder)?;
                     if let Some(predef) = resolve_predefined_entity(&entity_name) {
                         Cow::Borrowed(predef)
                     } else {
@@ -364,7 +479,7 @@ impl<'a, 'b> XmlVisitState<'a, 'b> {
     fn on_start(
         &mut self,
         start: &BytesStart<'_>,
-        decoder: quick_xml::encoding::Decoder,
+        decoder: Option<quick_xml::encoding::Decoder>,
         start_pos: u64,
         end_pos: u64,
     ) -> Result<(), ExtractError> {
@@ -400,8 +515,7 @@ impl<'a, 'b> XmlVisitState<'a, 'b> {
             start,
             decoder,
             &self.path,
-            start_pos,
-            end_pos,
+            self.emit_file_ranges.then_some((start_pos, end_pos)),
             &mut fields,
             &mut batch_bytes,
             &mut self.total_buffered_bytes,
@@ -414,6 +528,7 @@ impl<'a, 'b> XmlVisitState<'a, 'b> {
             has_child_elements: false,
             pushed_index,
             text_buf: String::new(),
+            text_start_offset: None,
             text_streamed_giant: false,
             fields,
             batch_bytes,
@@ -425,7 +540,7 @@ impl<'a, 'b> XmlVisitState<'a, 'b> {
     fn on_empty(
         &mut self,
         empty: &BytesStart<'_>,
-        decoder: quick_xml::encoding::Decoder,
+        decoder: Option<quick_xml::encoding::Decoder>,
         start_pos: u64,
         end_pos: u64,
     ) -> Result<(), ExtractError> {
@@ -447,8 +562,7 @@ impl<'a, 'b> XmlVisitState<'a, 'b> {
             empty,
             decoder,
             &self.path,
-            start_pos,
-            end_pos,
+            self.emit_file_ranges.then_some((start_pos, end_pos)),
             &mut fields,
             &mut batch_bytes,
             &mut self.total_buffered_bytes,
@@ -484,15 +598,11 @@ impl<'a, 'b> XmlVisitState<'a, 'b> {
 
         if !frame.has_child_elements && frame.fields.is_empty() && !frame.text_streamed_giant {
             if has_text {
-                let loc = vec![
-                    LocatorSegment::JsonPath {
-                        path: self.path.format_with_member(&frame.local_name),
-                    },
-                    LocatorSegment::FileByteRange {
-                        start: frame.start_offset,
-                        end: end_pos,
-                    },
-                ];
+                let loc = self.build_locators(
+                    self.path.format_with_member(&frame.local_name),
+                    frame.start_offset,
+                    end_pos,
+                );
                 let val = trimmed.to_owned();
                 if let Some(parent) = self.stack.last_mut() {
                     push_record_field(
@@ -526,13 +636,7 @@ impl<'a, 'b> XmlVisitState<'a, 'b> {
         }
 
         if has_text {
-            let loc = vec![
-                LocatorSegment::JsonPath { path: elem_path },
-                LocatorSegment::FileByteRange {
-                    start: frame.start_offset,
-                    end: end_pos,
-                },
-            ];
+            let loc = self.build_locators(elem_path, frame.start_offset, end_pos);
             push_record_field(
                 &mut frame.fields,
                 &mut frame.batch_bytes,
@@ -554,11 +658,14 @@ impl<'a, 'b> XmlVisitState<'a, 'b> {
     }
 
     fn append_text(&mut self, piece: &str, start_pos: u64, end_pos: u64) -> Result<(), ExtractError> {
+        if piece.is_empty() {
+            return Ok(());
+        }
         let Some(top) = self.stack.last_mut() else {
             return Ok(());
         };
-        if piece.is_empty() {
-            return Ok(());
+        if top.text_start_offset.is_none() {
+            top.text_start_offset = Some(start_pos);
         }
         if !top.text_streamed_giant
             && top.text_buf.len().saturating_add(piece.len()) <= MAX_INLINE_SCALAR_BYTES
@@ -568,34 +675,29 @@ impl<'a, 'b> XmlVisitState<'a, 'b> {
         }
 
         top.text_streamed_giant = true;
+        let pending_start = top.text_start_offset.unwrap_or(start_pos);
         flush_record_batch(
             &mut top.fields,
             &mut top.batch_bytes,
             &mut self.total_buffered_bytes,
             self.emitter,
         )?;
-        let loc = vec![
-            LocatorSegment::JsonPath {
-                path: self.path.current(),
-            },
-            LocatorSegment::FileByteRange {
-                start: start_pos,
-                end: end_pos,
-            },
-        ];
+        let current_path = self.path.current();
         if !top.text_buf.is_empty() {
             let pending = std::mem::take(&mut top.text_buf);
+            let pending_loc = self.build_locators(current_path.clone(), pending_start, start_pos);
             self.emitter.emit(ExtractEvent::TextChunk {
                 text: Cow::Owned(pending),
-                locator_segments: loc.clone(),
-                base_offset: Some(start_pos),
+                locator_segments: pending_loc,
+                base_offset: None,
                 encoding: Some(String::from("UTF-8")),
             })?;
         }
+        let piece_loc = self.build_locators(current_path, start_pos, end_pos);
         self.emitter.emit(ExtractEvent::TextChunk {
             text: Cow::Borrowed(piece),
-            locator_segments: loc,
-            base_offset: Some(start_pos),
+            locator_segments: piece_loc,
+            base_offset: None,
             encoding: Some(String::from("UTF-8")),
         })
     }
@@ -630,23 +732,33 @@ fn next_child_index(counts: &mut HashMap<String, u64>, key: &str) -> u64 {
     }
 }
 
+fn decode_xml_bytes(
+    raw: &[u8],
+    decoder: Option<quick_xml::encoding::Decoder>,
+) -> Result<Cow<'_, str>, ExtractError> {
+    match decoder {
+        Some(dec) => dec
+            .decode(raw)
+            .map_err(|e| ExtractError::Corrupt(e.to_string())),
+        None => std::str::from_utf8(raw)
+            .map(Cow::Borrowed)
+            .map_err(|e| ExtractError::Corrupt(e.to_string())),
+    }
+}
+
 fn decode_local_name(
     raw: &[u8],
-    decoder: quick_xml::encoding::Decoder,
+    decoder: Option<quick_xml::encoding::Decoder>,
 ) -> Result<String, ExtractError> {
-    let cow = decoder
-        .decode(raw)
-        .map_err(|e| ExtractError::Corrupt(e.to_string()))?;
-    Ok(cow.into_owned())
+    Ok(decode_xml_bytes(raw, decoder)?.into_owned())
 }
 
 #[allow(clippy::too_many_arguments)]
 fn collect_attributes(
     tag: &BytesStart<'_>,
-    decoder: quick_xml::encoding::Decoder,
+    decoder: Option<quick_xml::encoding::Decoder>,
     path: &JsonPathBuilder,
-    start_pos: u64,
-    end_pos: u64,
+    byte_range: Option<(u64, u64)>,
     fields: &mut Vec<OwnedRecordField>,
     batch_bytes: &mut usize,
     total_buffered_bytes: &mut usize,
@@ -655,22 +767,17 @@ fn collect_attributes(
     for attr_res in tag.attributes().with_checks(false) {
         let attr = attr_res.map_err(|e| ExtractError::Corrupt(e.to_string()))?;
         let key = decode_local_name(attr.key.local_name().as_ref(), decoder)?;
-        let raw_str = decoder
-            .decode(&attr.value)
-            .map_err(|e| ExtractError::Corrupt(e.to_string()))?;
+        let raw_str = decode_xml_bytes(&attr.value, decoder)?;
         let val_str = normalize_and_unescape_attr(&raw_str)?;
         if val_str.is_empty() {
             continue;
         }
-        let loc = vec![
-            LocatorSegment::JsonPath {
-                path: path.format_with_member(&key),
-            },
-            LocatorSegment::FileByteRange {
-                start: start_pos,
-                end: end_pos,
-            },
-        ];
+        let mut loc = vec![LocatorSegment::JsonPath {
+            path: path.format_with_member(&key),
+        }];
+        if let Some((start, end)) = byte_range {
+            loc.push(LocatorSegment::FileByteRange { start, end });
+        }
         push_record_field(
             fields,
             batch_bytes,

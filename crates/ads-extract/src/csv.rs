@@ -13,6 +13,7 @@ use crate::emitter::AttemptEmitter;
 use crate::source::{
     ExtractInput, PROBE_HEAD_MAX_BYTES, ProbeInfo, fast_scan_byte_cap, read_chunk, read_up_to,
 };
+use crate::structured::{PLAIN_TEXT_AND_CODE_EXTENSIONS, ext_matches};
 use crate::text::{DetectedSample, TextEncoding, detect_text_encoding, sanitize_utf8_with_sub};
 
 /// Maximum byte length allowed inside an unclosed quoted CSV field (`1 MiB`) before recovery.
@@ -29,11 +30,8 @@ const SEQUENTIAL_CHUNK_BYTES: usize = 512 * 1024;
 
 const DELIMITERS: &[u8; 4] = b",;\t|";
 
-const NON_CSV_TEXT_EXTENSIONS: &[&str] = &[
-    "txt", "log", "md", "markdown", "text", "json", "jsonl", "ndjson", "yaml", "yml", "xml",
-    "xsd", "wsdl", "svg", "html", "htm", "xhtml", "conf", "cfg", "ini", "env", "sql", "rst",
-    "adoc", "rs", "c", "h", "cc", "cpp", "hpp", "java", "js", "jsx", "ts", "tsx", "py", "go",
-    "rb", "php", "cs", "kt", "swift", "sh", "bash", "zsh", "toml", "css", "scss",
+const STRUCTURED_NON_CSV_EXTENSIONS: &[&str] = &[
+    "json", "jsonl", "ndjson", "yaml", "yml", "xml", "xsd", "wsdl", "svg", "html", "htm", "xhtml",
 ];
 
 /// Quote state at the end of a striped CSV chunk.
@@ -282,9 +280,8 @@ fn is_csv_mime(mime: &str) -> bool {
 }
 
 fn is_non_csv_text_ext(ext: &str) -> bool {
-    NON_CSV_TEXT_EXTENSIONS
-        .iter()
-        .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+    ext_matches(Some(ext), PLAIN_TEXT_AND_CODE_EXTENSIONS)
+        || ext_matches(Some(ext), STRUCTURED_NON_CSV_EXTENSIONS)
 }
 
 const fn is_csv_supported_encoding(encoding: TextEncoding) -> bool {
