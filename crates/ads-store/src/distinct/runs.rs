@@ -11,7 +11,7 @@ use tempfile::NamedTempFile;
 
 use super::{
     DISTINCT_PARTITIONS, DistinctAccum, DistinctKey, MAX_DISTINCT_STRING_BYTES, insert_accum,
-    persist_temp_file,
+    persist_temp_file, sync_dir,
 };
 use crate::occ::OccSegmentReader;
 use crate::state::RuntimeState;
@@ -23,7 +23,11 @@ const RUN_TRAILER_BYTES: u64 = 4;
 const RUN_ENTRY_FIXED_BYTES: u64 = 68;
 const RECOVERY_SPILL_THRESHOLD_BYTES: usize = 32 * 1024 * 1024;
 
-fn write_and_crc<W: Write>(writer: &mut W, crc: &mut u32, bytes: &[u8]) -> Result<(), SinkError> {
+pub(crate) fn write_and_crc<W: Write>(
+    writer: &mut W,
+    crc: &mut u32,
+    bytes: &[u8],
+) -> Result<(), SinkError> {
     writer.write_all(bytes)?;
     *crc = crc32c::crc32c_append(*crc, bytes);
     Ok(())
@@ -75,7 +79,11 @@ pub(crate) fn write_run_file(
     persist_temp_file(tmp, &runs_dir.join(filename))
 }
 
-fn read_and_crc<R: Read>(reader: &mut R, crc: &mut u32, buf: &mut [u8]) -> Result<(), SinkError> {
+pub(crate) fn read_and_crc<R: Read>(
+    reader: &mut R,
+    crc: &mut u32,
+    buf: &mut [u8],
+) -> Result<(), SinkError> {
     reader.read_exact(buf)?;
     *crc = crc32c::crc32c_append(*crc, buf);
     Ok(())
@@ -277,21 +285,6 @@ pub(crate) fn parse_run_filename(name: &str) -> Option<(usize, u32)> {
     Some((partition, epoch))
 }
 
-pub(crate) fn has_any_run_files(runs_dir: &Path) -> Result<bool, SinkError> {
-    if !runs_dir.is_dir() {
-        return Ok(false);
-    }
-    for entry in fs::read_dir(runs_dir)? {
-        let entry = entry?;
-        if let Some(name) = entry.file_name().to_str()
-            && parse_run_filename(name).is_some()
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 pub(crate) fn cleanup_runs_dir(runs_dir: &Path) -> Result<(), SinkError> {
     if !runs_dir.is_dir() {
         return Ok(());
@@ -303,6 +296,68 @@ pub(crate) fn cleanup_runs_dir(runs_dir: &Path) -> Result<(), SinkError> {
             fs::remove_file(path)?;
         }
     }
+    Ok(())
+}
+
+/// Reconciles `distinct/` and `runs/` during `open_for_resume`.
+pub(crate) fn reconcile_distinct_and_runs_on_resume(
+    prev_epoch: u32,
+    runs_dir: &Path,
+    distinct_dir: &Path,
+    occ_reader: &OccSegmentReader,
+    wal_records: &[WalRecord],
+    runtime: &RuntimeState,
+) -> Result<(), SinkError> {
+    if distinct_dir.join("index.bin").exists() || runtime.saw_completed_in_wal {
+        // Keep distinct/index.bin on disk until finalize() atomically replaces distinct/,
+        // and clean any stale/partial runs/ so finalize() skips merge when distinct/ is valid
+        // or rebuilds all epochs cleanly when distinct/ is stale/damaged.
+        cleanup_runs_dir(runs_dir)?;
+        return Ok(());
+    }
+
+    recover_runs_for_previous_epoch(prev_epoch, runs_dir, occ_reader, wal_records, runtime)
+}
+
+/// Rebuilds `.run` files in `runs_dir` across all committed indexed objects from all epochs (`0..=epoch`).
+pub(crate) fn rebuild_all_runs_from_runtime(
+    epoch: u32,
+    runs_dir: &Path,
+    occ_reader: &OccSegmentReader,
+    runtime: &RuntimeState,
+) -> Result<(), SinkError> {
+    cleanup_runs_dir(runs_dir)?;
+
+    let mut partitions: Vec<HashMap<DistinctKey, DistinctAccum>> = (0..DISTINCT_PARTITIONS)
+        .map(|_| HashMap::new())
+        .collect();
+    let mut approx_bytes = 0usize;
+    let mut spill_seq = 0u64;
+
+    for (&object_id, summary) in &runtime.completed_objects {
+        if !summary.status.is_indexed() {
+            continue;
+        }
+        let Some(refs) = runtime.object_occ_refs.get(&object_id) else {
+            continue;
+        };
+        if refs.is_empty() {
+            continue;
+        }
+        let valid_gen = runtime.committed_generation(object_id);
+        let findings = occ_reader.read_object_findings(object_id, refs)?;
+        for f in &findings {
+            let delta = insert_accum(&mut partitions, f, valid_gen);
+            approx_bytes = approx_bytes.saturating_add(delta);
+        }
+        if approx_bytes >= RECOVERY_SPILL_THRESHOLD_BYTES {
+            flush_recovery_partitions(runs_dir, epoch, &mut partitions, &mut spill_seq)?;
+            approx_bytes = 0;
+        }
+    }
+
+    flush_recovery_partitions(runs_dir, epoch, &mut partitions, &mut spill_seq)?;
+    sync_dir(runs_dir);
     Ok(())
 }
 
@@ -338,7 +393,7 @@ pub(crate) fn recover_runs_for_previous_epoch(
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            let is_temp = name.starts_with(".tmp");
+            let is_temp = name.starts_with(".tmp") || name.starts_with(".merge_");
             let is_prev_epoch_run =
                 parse_run_filename(&name).is_some_and(|(_, ep)| ep == prev_epoch);
             if is_temp || is_prev_epoch_run {
@@ -390,6 +445,7 @@ pub(crate) fn recover_runs_for_previous_epoch(
     }
 
     flush_recovery_partitions(runs_dir, prev_epoch, &mut partitions, &mut spill_seq)?;
+    sync_dir(runs_dir);
     Ok(())
 }
 

@@ -15,9 +15,10 @@ use ads_sink::{
 use ads_types::{Hmac256, PluginFaultSummary, SourceFingerprint};
 
 use crate::distinct::{
-    DistinctIndexSummary, StoredDistinctValue, WorkerDistinctState, has_any_run_files,
+    DistinctIndexSummary, StoredDistinctValue, WorkerDistinctState, cleanup_runs_dir,
     iter_distinct_values_in_dir, lookup_distinct_value_in_dir, merge_runs_to_distinct,
-    read_distinct_index, read_distinct_partition_in_dir, recover_runs_for_previous_epoch,
+    read_distinct_index, read_distinct_partition_in_dir, rebuild_all_runs_from_runtime,
+    reconcile_distinct_and_runs_on_resume, sync_dir, verify_distinct_store_intact,
 };
 use crate::meta::{
     SCAN_META_SCHEMA_VERSION, ScanMeta, ScanStoreConfig, normalize_distinct_spill_threshold,
@@ -244,9 +245,10 @@ impl ScanStore {
         let occ_reader = OccSegmentReader::with_dictionary(&occ_dir, decoder_dict);
 
         let runtime = RuntimeState::from_wal_records(replay.records.clone());
-        recover_runs_for_previous_epoch(
+        reconcile_distinct_and_runs_on_resume(
             prev_epoch,
             &runs_dir,
+            &distinct_dir,
             &occ_reader,
             &replay.records,
             &runtime,
@@ -558,6 +560,7 @@ impl ScanStore {
 
         if matches!(state, ScanLifecycleState::Paused { .. }) {
             self.flush_all_distinct_runs()?;
+            sync_dir(&self.inner.runs_dir);
         }
 
         {
@@ -575,6 +578,8 @@ impl ScanStore {
 
             if let ScanLifecycleState::Paused { epoch: paused_epoch } = state {
                 runtime.promote_paused_giant(paused_epoch);
+            } else if matches!(state, ScanLifecycleState::Completed) {
+                runtime.saw_completed_in_wal = true;
             }
         }
 
@@ -665,15 +670,37 @@ impl ResultSink for ScanStore {
             wal.sync()?;
         }
 
-        let needs_distinct_merge = has_any_run_files(&self.inner.runs_dir)?
-            || !self.inner.distinct_dir.join("index.bin").is_file();
-        if needs_distinct_merge {
+        let (committed_object_count, saw_completed) = {
+            let runtime = self
+                .inner
+                .runtime
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            (runtime.object_checkpoint_count, runtime.saw_completed_in_wal)
+        };
+
+        let intact = verify_distinct_store_intact(&self.inner.distinct_dir);
+        if let Some((_summary, distinct_committed_count)) = intact
+            && distinct_committed_count == committed_object_count
+        {
+            cleanup_runs_dir(&self.inner.runs_dir)?;
+        } else {
+            let index_exists = self.inner.distinct_dir.join("index.bin").exists();
+            let current_epoch = self.epoch();
             let object_lookup: HashMap<u64, (u32, u64)> = {
                 let runtime = self
                     .inner
                     .runtime
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
+                if index_exists || saw_completed {
+                    rebuild_all_runs_from_runtime(
+                        current_epoch,
+                        &self.inner.runs_dir,
+                        &self.inner.occ_reader,
+                        &runtime,
+                    )?;
+                }
                 runtime
                     .object_row_ids
                     .iter()
@@ -686,6 +713,7 @@ impl ResultSink for ScanStore {
                 &self.inner.runs_dir,
                 &self.inner.distinct_dir,
                 &object_lookup,
+                committed_object_count,
             )?;
         }
 

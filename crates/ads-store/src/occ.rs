@@ -18,6 +18,9 @@ pub const OCC_TARGET_FRAME_BYTES: usize = 64 * 1024;
 /// Safety cap for decompressing a single `occ` frame (64 MiB).
 const MAX_OCC_FRAME_UNCOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 
+/// Safety cap for compressed `occ` frame size before buffer allocation (65 MiB).
+pub const MAX_OCC_FRAME_COMPRESSED_BYTES: u32 = 65 * 1024 * 1024;
+
 /// Default zstd compression level for `occ` frames.
 const OCC_ZSTD_LEVEL: i32 = 3;
 
@@ -261,7 +264,24 @@ impl OccSegmentReader {
             if !seen.insert(frame_ref) {
                 continue;
             }
+            if frame_ref.compressed_len > MAX_OCC_FRAME_COMPRESSED_BYTES {
+                return Err(SinkError::Io(format!(
+                    "occ frame compressed_len {} exceeds MAX_OCC_FRAME_COMPRESSED_BYTES ({MAX_OCC_FRAME_COMPRESSED_BYTES})",
+                    frame_ref.compressed_len
+                )));
+            }
             let file = self.get_or_open(frame_ref.epoch, frame_ref.worker_id)?;
+            let file_len = file.metadata()?.len();
+            let end_offset = frame_ref
+                .offset
+                .checked_add(u64::from(frame_ref.compressed_len))
+                .ok_or_else(|| SinkError::Io(String::from("occ frame offset overflow")))?;
+            if end_offset > file_len {
+                return Err(SinkError::Io(format!(
+                    "occ frame range {}..{end_offset} exceeds segment length {file_len}",
+                    frame_ref.offset
+                )));
+            }
             let len = usize::try_from(frame_ref.compressed_len)
                 .map_err(|_| SinkError::Io(String::from("frame length exceeds usize")))?;
             compressed.resize(len, 0);

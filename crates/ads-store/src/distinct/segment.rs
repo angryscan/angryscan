@@ -1,7 +1,5 @@
-//! K-way merge into `distinct/p{00..63}.seg` + `distinct/index.bin` and bounds-checked segment reader.
+//! Segment codec (`distinct/p{00..63}.seg`, `distinct/index.bin`) and bounds-checked segment reader.
 
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -9,12 +7,12 @@ use std::path::{Path, PathBuf};
 use ads_sink::SinkError;
 use ads_types::{DetectorId, Hmac256, MaskedPreview, Severity};
 use roaring::RoaringBitmap;
+use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
 use super::{
-    DISTINCT_PARTITIONS, DistinctAccum, DistinctIndexSummary, DistinctKey, DistinctPartitionMeta,
-    MAX_DISTINCT_STRING_BYTES, RunReader, StoredDistinctValue, cleanup_runs_dir,
-    distinct_partition, parse_run_filename, persist_temp_file,
+    DISTINCT_PARTITIONS, DistinctIndexSummary, DistinctPartitionMeta, MAX_DISTINCT_STRING_BYTES,
+    StoredDistinctValue, distinct_partition, persist_temp_file, read_and_crc, write_and_crc,
 };
 
 const DISTINCT_SEG_MAGIC: &[u8; 8] = b"ADSDSP01";
@@ -24,36 +22,73 @@ const DISTINCT_SEG_HEADER_BYTES: u64 = 28;
 const DISTINCT_ENTRY_FIXED_BYTES: u64 = 64;
 const MAX_DISTINCT_BITMAP_BYTES: u32 = 64 * 1024 * 1024;
 
-#[derive(Debug, Clone)]
-struct MergeHeapItem {
-    key: DistinctKey,
-    accum: DistinctAccum,
-    reader_idx: usize,
-}
-
-impl PartialEq for MergeHeapItem {
-    fn eq(&self, other: &Self) -> bool {
-        self.key == other.key && self.reader_idx == other.reader_idx
+fn write_all_opt_crc<W: Write>(
+    writer: &mut W,
+    crc: Option<&mut u32>,
+    bytes: &[u8],
+) -> Result<(), SinkError> {
+    if let Some(c) = crc {
+        write_and_crc(writer, c, bytes)
+    } else {
+        writer.write_all(bytes)?;
+        Ok(())
     }
 }
 
-impl Eq for MergeHeapItem {}
+pub(super) fn write_stored_distinct_fields<W: Write>(
+    writer: &mut W,
+    mut crc: Option<&mut u32>,
+    value: &StoredDistinctValue,
+    bitmap_scratch: &mut Vec<u8>,
+) -> Result<u64, SinkError> {
+    bitmap_scratch.clear();
+    value.object_row_ids.serialize_into(&mut *bitmap_scratch)?;
 
-impl Ord for MergeHeapItem {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.key
-            .cmp(&other.key)
-            .then_with(|| self.reader_idx.cmp(&other.reader_idx))
-    }
+    let det_bytes = value.detector_key.as_bytes();
+    let det_len = u32::try_from(det_bytes.len())
+        .map_err(|_| SinkError::Io(String::from("detector_key exceeds u32")))?;
+    let prev_bytes = value.masked_preview.as_str().as_bytes();
+    let prev_len = u32::try_from(prev_bytes.len())
+        .map_err(|_| SinkError::Io(String::from("masked_preview exceeds u32")))?;
+    let bmp_len = u32::try_from(bitmap_scratch.len())
+        .map_err(|_| SinkError::Io(String::from("RoaringBitmap exceeds u32")))?;
+
+    write_all_opt_crc(writer, crc.as_deref_mut(), &value.value_hmac.0)?;
+    write_all_opt_crc(
+        writer,
+        crc.as_deref_mut(),
+        &value.detector_id.0.to_le_bytes(),
+    )?;
+    write_all_opt_crc(
+        writer,
+        crc.as_deref_mut(),
+        &value.severity.as_u16().to_le_bytes(),
+    )?;
+    write_all_opt_crc(
+        writer,
+        crc.as_deref_mut(),
+        &value.total_count.to_le_bytes(),
+    )?;
+    write_all_opt_crc(
+        writer,
+        crc.as_deref_mut(),
+        &value.affected_object_count.to_le_bytes(),
+    )?;
+    write_all_opt_crc(writer, crc.as_deref_mut(), &det_len.to_le_bytes())?;
+    write_all_opt_crc(writer, crc.as_deref_mut(), &prev_len.to_le_bytes())?;
+    write_all_opt_crc(writer, crc.as_deref_mut(), &bmp_len.to_le_bytes())?;
+    write_all_opt_crc(writer, crc.as_deref_mut(), det_bytes)?;
+    write_all_opt_crc(writer, crc.as_deref_mut(), prev_bytes)?;
+    write_all_opt_crc(writer, crc, bitmap_scratch)?;
+
+    let entry_len = DISTINCT_ENTRY_FIXED_BYTES
+        .saturating_add(det_bytes.len() as u64)
+        .saturating_add(prev_bytes.len() as u64)
+        .saturating_add(bitmap_scratch.len() as u64);
+    Ok(entry_len)
 }
 
-impl PartialOrd for MergeHeapItem {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-struct DistinctSegmentWriter {
+pub(super) struct DistinctSegmentWriter {
     dest_path: PathBuf,
     partition: u8,
     writer: BufWriter<NamedTempFile>,
@@ -64,7 +99,7 @@ struct DistinctSegmentWriter {
 }
 
 impl DistinctSegmentWriter {
-    fn create(distinct_dir: &Path, partition: usize) -> Result<Self, SinkError> {
+    pub(super) fn create(distinct_dir: &Path, partition: usize) -> Result<Self, SinkError> {
         let part_u8 = u8::try_from(partition)
             .map_err(|_| SinkError::Io(format!("invalid distinct partition {partition}")))?;
         let dest_path = distinct_dir.join(format!("p{partition:02}.seg"));
@@ -82,40 +117,14 @@ impl DistinctSegmentWriter {
         })
     }
 
-    fn write_entry(&mut self, value: &StoredDistinctValue) -> Result<(), SinkError> {
+    pub(super) fn write_entry(&mut self, value: &StoredDistinctValue) -> Result<(), SinkError> {
         self.entry_offsets.push(self.current_offset);
-        self.bitmap_scratch.clear();
-        value
-            .object_row_ids
-            .serialize_into(&mut self.bitmap_scratch)?;
-
-        let det_bytes = value.detector_key.as_bytes();
-        let det_len = u32::try_from(det_bytes.len())
-            .map_err(|_| SinkError::Io(String::from("detector_key exceeds u32")))?;
-        let prev_bytes = value.masked_preview.as_str().as_bytes();
-        let prev_len = u32::try_from(prev_bytes.len())
-            .map_err(|_| SinkError::Io(String::from("masked_preview exceeds u32")))?;
-        let bmp_len = u32::try_from(self.bitmap_scratch.len())
-            .map_err(|_| SinkError::Io(String::from("RoaringBitmap exceeds u32")))?;
-
-        self.writer.write_all(&value.value_hmac.0)?;
-        self.writer.write_all(&value.detector_id.0.to_le_bytes())?;
-        self.writer
-            .write_all(&value.severity.as_u16().to_le_bytes())?;
-        self.writer.write_all(&value.total_count.to_le_bytes())?;
-        self.writer
-            .write_all(&value.affected_object_count.to_le_bytes())?;
-        self.writer.write_all(&det_len.to_le_bytes())?;
-        self.writer.write_all(&prev_len.to_le_bytes())?;
-        self.writer.write_all(&bmp_len.to_le_bytes())?;
-        self.writer.write_all(det_bytes)?;
-        self.writer.write_all(prev_bytes)?;
-        self.writer.write_all(&self.bitmap_scratch)?;
-
-        let entry_len = DISTINCT_ENTRY_FIXED_BYTES
-            .saturating_add(det_bytes.len() as u64)
-            .saturating_add(prev_bytes.len() as u64)
-            .saturating_add(self.bitmap_scratch.len() as u64);
+        let entry_len = write_stored_distinct_fields(
+            &mut self.writer,
+            None,
+            value,
+            &mut self.bitmap_scratch,
+        )?;
         self.current_offset = self
             .current_offset
             .checked_add(entry_len)
@@ -124,7 +133,7 @@ impl DistinctSegmentWriter {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<DistinctPartitionMeta, SinkError> {
+    pub(super) fn finish(mut self) -> Result<DistinctPartitionMeta, SinkError> {
         let index_offset = self.current_offset;
         let entry_count = u64::try_from(self.entry_offsets.len())
             .map_err(|_| SinkError::Io(String::from("entry_count exceeds u64")))?;
@@ -163,150 +172,23 @@ impl DistinctSegmentWriter {
     }
 }
 
-/// Performs streaming O(K)-memory k-way merge across all `runs/p{00..63}_*.run`
-/// into `distinct/p{00..63}.seg` + `distinct/index.bin` and deletes temporary `runs/` files.
-pub(crate) fn merge_runs_to_distinct(
-    runs_dir: &Path,
-    distinct_dir: &Path,
-    object_lookup: &HashMap<u64, (u32, u64)>,
-) -> Result<DistinctIndexSummary, SinkError> {
-    fs::create_dir_all(distinct_dir)?;
-
-    let mut runs_by_partition: Vec<Vec<PathBuf>> = (0..DISTINCT_PARTITIONS).map(|_| Vec::new()).collect();
-    if runs_dir.is_dir() {
-        for entry in fs::read_dir(runs_dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            if let Some(name) = entry.file_name().to_str()
-                && let Some((part, _epoch)) = parse_run_filename(name)
-            {
-                runs_by_partition[part].push(path);
-            }
-        }
-    }
-
-    for list in &mut runs_by_partition {
-        list.sort();
-    }
-
-    let mut partitions_meta = Vec::with_capacity(DISTINCT_PARTITIONS);
-    let mut total_distinct_values = 0u64;
-    let mut total_occurrences = 0u64;
-
-    for (part_idx, run_paths) in runs_by_partition.iter().enumerate() {
-        let mut seg_writer = DistinctSegmentWriter::create(distinct_dir, part_idx)?;
-        merge_single_partition(part_idx, run_paths, object_lookup, &mut seg_writer)?;
-        let meta = seg_writer.finish()?;
-        total_distinct_values = total_distinct_values.saturating_add(meta.distinct_count);
-        total_occurrences = total_occurrences.saturating_add(meta.total_occurrences);
-        partitions_meta.push(meta);
-    }
-
-    let summary = DistinctIndexSummary {
-        total_distinct_values,
-        total_occurrences,
-        partitions: partitions_meta,
-    };
-    write_distinct_index(distinct_dir, &summary)?;
-    cleanup_runs_dir(runs_dir)?;
-    Ok(summary)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DistinctIndexFile {
+    committed_object_count: u64,
+    summary: DistinctIndexSummary,
 }
 
-fn merge_single_partition(
-    partition: usize,
-    run_paths: &[PathBuf],
-    object_lookup: &HashMap<u64, (u32, u64)>,
-    seg_writer: &mut DistinctSegmentWriter,
-) -> Result<(), SinkError> {
-    if run_paths.is_empty() {
-        return Ok(());
-    }
-
-    let mut readers = Vec::with_capacity(run_paths.len());
-    let mut heap = BinaryHeap::new();
-    for (idx, path) in run_paths.iter().enumerate() {
-        let mut reader = RunReader::open(path, partition)?;
-        if let Some((key, accum)) = reader.next_entry()? {
-            heap.push(Reverse(MergeHeapItem {
-                key,
-                accum,
-                reader_idx: idx,
-            }));
-        }
-        readers.push(reader);
-    }
-
-    let mut current: Option<StoredDistinctValue> = None;
-
-    while let Some(Reverse(item)) = heap.pop() {
-        if let Some((next_key, next_accum)) = readers[item.reader_idx].next_entry()? {
-            heap.push(Reverse(MergeHeapItem {
-                key: next_key,
-                accum: next_accum,
-                reader_idx: item.reader_idx,
-            }));
-        }
-
-        let Some(&(row_id, valid_gen)) = object_lookup.get(&item.key.object_id) else {
-            continue;
-        };
-        if item.key.generation != valid_gen {
-            continue;
-        }
-
-        match &mut current {
-            Some(acc)
-                if acc.value_hmac == item.key.value_hmac
-                    && acc.detector_id == item.key.detector_id =>
-            {
-                acc.total_count = acc.total_count.saturating_add(item.accum.count);
-                acc.object_row_ids.insert(row_id);
-                acc.affected_object_count = acc.object_row_ids.len();
-                if item.accum.severity > acc.severity {
-                    acc.severity = item.accum.severity;
-                }
-                if acc.masked_preview.as_str().is_empty()
-                    && !item.accum.masked_preview.as_str().is_empty()
-                {
-                    acc.masked_preview = item.accum.masked_preview;
-                }
-            }
-            prev_slot => {
-                if let Some(finished) = prev_slot.take() {
-                    seg_writer.write_entry(&finished)?;
-                }
-                let mut bitmap = RoaringBitmap::new();
-                bitmap.insert(row_id);
-                *prev_slot = Some(StoredDistinctValue {
-                    value_hmac: item.key.value_hmac,
-                    detector_id: item.key.detector_id,
-                    detector_key: item.accum.detector_key,
-                    severity: item.accum.severity,
-                    masked_preview: item.accum.masked_preview,
-                    total_count: item.accum.count,
-                    affected_object_count: 1,
-                    object_row_ids: bitmap,
-                });
-            }
-        }
-    }
-
-    if let Some(finished) = current {
-        seg_writer.write_entry(&finished)?;
-    }
-
-    Ok(())
-}
-
-fn write_distinct_index(
+pub(super) fn write_distinct_index(
     distinct_dir: &Path,
     summary: &DistinctIndexSummary,
+    committed_object_count: u64,
 ) -> Result<(), SinkError> {
+    let record = DistinctIndexFile {
+        committed_object_count,
+        summary: summary.clone(),
+    };
     let mut payload = Vec::with_capacity(4096);
-    ciborium::into_writer(summary, &mut payload).map_err(|err| SinkError::Io(err.to_string()))?;
+    ciborium::into_writer(&record, &mut payload).map_err(|err| SinkError::Io(err.to_string()))?;
     let crc = crc32c::crc32c(&payload);
 
     let tmp = NamedTempFile::new_in(distinct_dir)?;
@@ -321,7 +203,9 @@ fn write_distinct_index(
     persist_temp_file(tmp, &distinct_dir.join("index.bin"))
 }
 
-pub(crate) fn read_distinct_index(distinct_dir: &Path) -> Result<DistinctIndexSummary, SinkError> {
+pub(crate) fn read_distinct_index_with_meta(
+    distinct_dir: &Path,
+) -> Result<(DistinctIndexSummary, u64), SinkError> {
     let path = distinct_dir.join("index.bin");
     let bytes = fs::read(&path)?;
     if bytes.len() < 12 {
@@ -344,9 +228,49 @@ pub(crate) fn read_distinct_index(distinct_dir: &Path) -> Result<DistinctIndexSu
             path.display()
         )));
     }
-    let summary: DistinctIndexSummary =
+    let file: DistinctIndexFile =
         ciborium::from_reader(payload).map_err(|err| SinkError::Io(err.to_string()))?;
+    Ok((file.summary, file.committed_object_count))
+}
+
+pub(crate) fn read_distinct_index(distinct_dir: &Path) -> Result<DistinctIndexSummary, SinkError> {
+    let (summary, _) = read_distinct_index_with_meta(distinct_dir)?;
     Ok(summary)
+}
+
+/// Validates `distinct/index.bin` (magic + CRC32C) and all 64 `distinct/p{00..63}.seg` headers/lengths.
+/// Returns `Some((summary, committed_object_count))` when intact, `None` when absent or corrupt.
+pub(crate) fn verify_distinct_store_intact(
+    distinct_dir: &Path,
+) -> Option<(DistinctIndexSummary, u64)> {
+    if !distinct_dir.join("index.bin").is_file() {
+        return None;
+    }
+    let Ok((summary, committed_object_count)) = read_distinct_index_with_meta(distinct_dir) else {
+        return None;
+    };
+    if summary.partitions.len() != DISTINCT_PARTITIONS {
+        return None;
+    }
+    for (p, meta) in summary.partitions.iter().enumerate() {
+        if usize::from(meta.partition) != p {
+            return None;
+        }
+        let seg_path = distinct_dir.join(format!("p{p:02}.seg"));
+        let Ok(mut file) = File::open(&seg_path) else {
+            return None;
+        };
+        let Ok(header) = read_segment_header(&mut file, p) else {
+            return None;
+        };
+        let Ok(file_meta) = file.metadata() else {
+            return None;
+        };
+        if header.entry_count != meta.distinct_count || file_meta.len() != meta.segment_bytes {
+            return None;
+        }
+    }
+    Some((summary, committed_object_count))
 }
 
 struct SegmentHeader {
@@ -393,13 +317,27 @@ fn read_segment_header(file: &mut File, expected_partition: usize) -> Result<Seg
     })
 }
 
+fn read_exact_opt_crc<R: Read>(
+    reader: &mut R,
+    crc: Option<&mut u32>,
+    buf: &mut [u8],
+) -> Result<(), SinkError> {
+    if let Some(c) = crc {
+        read_and_crc(reader, c, buf)
+    } else {
+        reader.read_exact(buf)?;
+        Ok(())
+    }
+}
+
 fn read_len_prefixed_string<R: Read>(
     reader: &mut R,
+    crc: Option<&mut u32>,
     len: usize,
     field_name: &str,
 ) -> Result<String, SinkError> {
     let mut buf = vec![0u8; len];
-    reader.read_exact(&mut buf)?;
+    read_exact_opt_crc(reader, crc, &mut buf)?;
     String::from_utf8(buf)
         .map_err(|err| SinkError::Io(format!("invalid UTF-8 in {field_name}: {err}")))
 }
@@ -408,6 +346,14 @@ fn read_segment_entry_at<R: Read>(
     reader: &mut R,
     remaining_data: u64,
 ) -> Result<(StoredDistinctValue, u64), SinkError> {
+    read_segment_entry_at_opt_crc(reader, remaining_data, None)
+}
+
+pub(super) fn read_segment_entry_at_opt_crc<R: Read>(
+    reader: &mut R,
+    remaining_data: u64,
+    mut crc: Option<&mut u32>,
+) -> Result<(StoredDistinctValue, u64), SinkError> {
     if remaining_data < DISTINCT_ENTRY_FIXED_BYTES {
         return Err(SinkError::Io(String::from(
             "truncated distinct segment entry header",
@@ -415,7 +361,7 @@ fn read_segment_entry_at<R: Read>(
     }
 
     let mut fixed = [0u8; 64];
-    reader.read_exact(&mut fixed)?;
+    read_exact_opt_crc(reader, crc.as_deref_mut(), &mut fixed)?;
 
     let mut hmac = [0u8; 32];
     hmac.copy_from_slice(&fixed[0..32]);
@@ -455,11 +401,13 @@ fn read_segment_entry_at<R: Read>(
     let bmp_len = usize::try_from(bmp_len_u32)
         .map_err(|_| SinkError::Io(String::from("bitmap length exceeds usize")))?;
 
-    let detector_key = read_len_prefixed_string(reader, det_len, "detector_key")?;
-    let masked_preview_str = read_len_prefixed_string(reader, prev_len, "masked_preview")?;
+    let detector_key =
+        read_len_prefixed_string(reader, crc.as_deref_mut(), det_len, "detector_key")?;
+    let masked_preview_str =
+        read_len_prefixed_string(reader, crc.as_deref_mut(), prev_len, "masked_preview")?;
 
     let mut bmp_buf = vec![0u8; bmp_len];
-    reader.read_exact(&mut bmp_buf)?;
+    read_exact_opt_crc(reader, crc, &mut bmp_buf)?;
     let object_row_ids = RoaringBitmap::deserialize_from(bmp_buf.as_slice())?;
 
     let consumed = DISTINCT_ENTRY_FIXED_BYTES.saturating_add(var_bytes);

@@ -1,6 +1,7 @@
 //! Bounded 64-partition external spill-merge for `DistinctValue` (`HMAC-256`)
 //! and `RoaringBitmap` `RowId` segment storage (`runs/` -> `distinct/p{00..63}.seg`).
 
+mod merge;
 mod runs;
 mod segment;
 
@@ -19,13 +20,16 @@ use tempfile::NamedTempFile;
 
 use crate::state::{StoreInner, map_pool_error};
 
+pub use merge::MAX_MERGE_FAN_IN;
+pub(crate) use merge::merge_runs_to_distinct;
 pub(crate) use runs::{
-    RunReader, cleanup_runs_dir, has_any_run_files, parse_run_filename,
-    recover_runs_for_previous_epoch, write_run_file,
+    RunReader, cleanup_runs_dir, parse_run_filename, read_and_crc,
+    rebuild_all_runs_from_runtime, reconcile_distinct_and_runs_on_resume, write_and_crc,
+    write_run_file,
 };
 pub(crate) use segment::{
-    iter_distinct_values_in_dir, lookup_distinct_value_in_dir, merge_runs_to_distinct,
-    read_distinct_index, read_distinct_partition_in_dir,
+    iter_distinct_values_in_dir, lookup_distinct_value_in_dir, read_distinct_index,
+    read_distinct_partition_in_dir, verify_distinct_store_intact,
 };
 
 /// Number of hash partitions for external `DistinctValue` spill-merge (`0..64`).
@@ -153,13 +157,18 @@ pub(crate) fn persist_temp_file(tmp: NamedTempFile, dest: &Path) -> Result<(), S
     tmp.as_file().sync_all()?;
     tmp.persist(dest)
         .map_err(|err| SinkError::Io(err.error.to_string()))?;
+    Ok(())
+}
+
+pub(crate) fn sync_dir(dir_path: &Path) {
     #[cfg(unix)]
-    if let Some(parent) = dest.parent()
-        && let Ok(dir) = File::open(parent)
+    if dir_path.is_dir()
+        && let Ok(dir) = File::open(dir_path)
     {
         let _ = dir.sync_all();
     }
-    Ok(())
+    #[cfg(not(unix))]
+    let _ = dir_path;
 }
 
 /// Per-worker 64-partition in-memory buffer accounted under `PoolKind::FindingsStream`.

@@ -41,6 +41,8 @@ pub(crate) struct RuntimeState {
     pub(crate) remediation_events: Vec<RemediationEvent>,
     pub(crate) discovery_stats: Option<DiscoveryStats>,
     pub(crate) next_object_id: u64,
+    pub(crate) object_checkpoint_count: u64,
+    pub(crate) saw_completed_in_wal: bool,
 }
 
 impl RuntimeState {
@@ -64,6 +66,7 @@ impl RuntimeState {
                         .insert(summary.uri.clone(), summary.object_id);
                     state.object_occ_refs.insert(summary.object_id, occ_refs);
                     state.completed_objects.insert(summary.object_id, summary);
+                    state.object_checkpoint_count = state.object_checkpoint_count.saturating_add(1);
                 }
                 WalRecord::GiantFileCheckpoint {
                     checkpoint,
@@ -94,8 +97,10 @@ impl RuntimeState {
                         state.pending_giant.clear();
                         current_epoch = new_epoch;
                     }
+                    ScanLifecycleState::Completed => {
+                        state.saw_completed_in_wal = true;
+                    }
                     ScanLifecycleState::Running
-                    | ScanLifecycleState::Completed
                     | ScanLifecycleState::Cancelled
                     | ScanLifecycleState::Failed => {}
                 },
@@ -212,6 +217,7 @@ impl RuntimeState {
             .insert(summary.uri.clone(), summary.object_id);
         self.object_occ_refs.insert(summary.object_id, occ_refs);
         self.completed_objects.insert(summary.object_id, summary);
+        self.object_checkpoint_count = self.object_checkpoint_count.saturating_add(1);
     }
 
     pub(crate) fn build_resume_state(&self, meta: &ScanMeta) -> ResumeState {

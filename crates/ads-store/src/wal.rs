@@ -103,6 +103,7 @@ pub struct WalReplay {
 #[derive(Debug)]
 pub struct WalWriter {
     file: File,
+    current_offset: u64,
     frame_buf: Vec<u8>,
 }
 
@@ -119,6 +120,7 @@ impl WalWriter {
         file.sync_all()?;
         Ok(Self {
             file,
+            current_offset: WAL_MAGIC.len() as u64,
             frame_buf: Vec::with_capacity(4096),
         })
     }
@@ -135,9 +137,10 @@ impl WalWriter {
         if &magic != WAL_MAGIC {
             return Err(SinkError::Io(String::from("invalid WAL magic header")));
         }
-        file.seek(SeekFrom::End(0))?;
+        let end_offset = file.seek(SeekFrom::End(0))?;
         Ok(Self {
             file,
+            current_offset: end_offset,
             frame_buf: Vec::with_capacity(4096),
         })
     }
@@ -152,11 +155,27 @@ impl WalWriter {
         let payload_len = self.frame_buf.len() - 8;
         let payload_len_u32 = u32::try_from(payload_len)
             .map_err(|_| SinkError::Io(String::from("WAL record exceeds u32 payload limit")))?;
+        if payload_len_u32 > MAX_WAL_FRAME_BYTES {
+            self.frame_buf.clear();
+            self.frame_buf.shrink_to(4096);
+            return Err(SinkError::Io(format!(
+                "WAL record payload ({payload_len_u32} bytes) exceeds MAX_WAL_FRAME_BYTES ({MAX_WAL_FRAME_BYTES})"
+            )));
+        }
         let crc = crc32c::crc32c(&self.frame_buf[8..]);
 
         self.frame_buf[0..4].copy_from_slice(&payload_len_u32.to_le_bytes());
         self.frame_buf[4..8].copy_from_slice(&crc.to_le_bytes());
-        self.file.write_all(&self.frame_buf)?;
+
+        let offset = self.current_offset;
+        if let Err(err) = self.file.write_all(&self.frame_buf) {
+            let _ = self.file.set_len(offset);
+            let _ = self.file.seek(SeekFrom::Start(offset));
+            return Err(SinkError::from(err));
+        }
+        self.current_offset = offset
+            .checked_add(u64::try_from(self.frame_buf.len()).unwrap_or(u64::MAX))
+            .ok_or_else(|| SinkError::Io(String::from("WAL offset overflow")))?;
         Ok(())
     }
 

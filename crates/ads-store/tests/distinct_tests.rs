@@ -1012,3 +1012,332 @@ fn concurrent_workers_small_findings_stream_pool_never_deadlock() {
     assert_eq!(store.distinct_stats().unwrap().total_distinct_values, 2560);
     assert_eq!(store.distinct_stats().unwrap().total_occurrences, 2560);
 }
+
+#[test]
+fn multi_pass_merge_exceeding_max_fan_in_preserves_counts_and_bitmaps() {
+    let tmp = TempDir::new().expect("tempdir");
+    // Spill threshold = 1 byte forces every emit_batch with findings to write a new .run file.
+    let store = ScanStore::create(tmp.path(), make_config(1), make_governor(4 * MIB))
+        .expect("create store");
+    let scan_dir = store.scan_dir().to_path_buf();
+
+    // All values land in partition 0 (`hmac[0] == 0`).
+    let h_shared = make_hmac(0);
+    let h_pair = make_hmac(64);
+    let mut expected_unique = Vec::new();
+    let mut expected_shared_objs = BTreeSet::new();
+    let mut expected_pair_objs = BTreeSet::new();
+
+    {
+        let mut w = store.open_worker_writer(0).expect("open w0");
+        for i in 0..80u32 {
+            let obj_id = u64::from(i) + 1;
+            let h_unique = make_hmac((i + 2) * 64);
+            expected_unique.push((obj_id, h_unique));
+
+            let mut findings = vec![
+                make_finding_hmac(obj_id, 0, 0, h_shared, 0),
+                make_finding_hmac(obj_id, 0, 16, h_unique, i + 2),
+            ];
+            expected_shared_objs.insert(obj_id);
+            if i % 2 == 0 {
+                findings.push(make_finding_hmac(obj_id, 0, 32, h_pair, 64));
+                findings.push(make_finding_hmac(obj_id, 0, 48, h_pair, 64));
+                expected_pair_objs.insert(obj_id);
+            }
+
+            let mut summary =
+                ObjectScanSummary::new(obj_id, format!("file:///fan_{i}.txt"), ObjectStatus::Affected);
+            summary.occurrence_count = findings.len() as u64;
+            w.emit_batch(FindingBatch::new(findings, vec![summary], Vec::new()))
+                .expect("emit batch");
+        }
+        w.flush().expect("flush");
+    }
+
+    let p0_runs: Vec<String> = list_files(&scan_dir.join("runs"))
+        .into_iter()
+        .filter(|n| n.starts_with("p00_") && has_run_extension(n))
+        .collect();
+    assert!(
+        p0_runs.len() > ads_store::distinct::MAX_MERGE_FAN_IN,
+        "expected > MAX_MERGE_FAN_IN ({}) runs in partition 0, got {}",
+        ads_store::distinct::MAX_MERGE_FAN_IN,
+        p0_runs.len()
+    );
+
+    store.finalize().expect("finalize");
+    assert_eq!(list_files(&scan_dir.join("runs")), Vec::<String>::new());
+
+    let shared_vals = store.lookup_distinct_value(&h_shared).expect("lookup shared");
+    assert_eq!(shared_vals.len(), 1);
+    assert_eq!(shared_vals[0].total_count, 80);
+    assert_eq!(shared_vals[0].affected_object_count, 80);
+    let mut expected_shared_bmp = RoaringBitmap::new();
+    for obj_id in expected_shared_objs {
+        expected_shared_bmp.insert(store.object_row_id(obj_id).expect("row_id"));
+    }
+    assert_eq!(shared_vals[0].object_row_ids, expected_shared_bmp);
+
+    let pair_vals = store.lookup_distinct_value(&h_pair).expect("lookup pair");
+    assert_eq!(pair_vals.len(), 1);
+    assert_eq!(pair_vals[0].total_count, 80);
+    assert_eq!(pair_vals[0].affected_object_count, 40);
+    let mut expected_pair_bmp = RoaringBitmap::new();
+    for obj_id in expected_pair_objs {
+        expected_pair_bmp.insert(store.object_row_id(obj_id).expect("row_id"));
+    }
+    assert_eq!(pair_vals[0].object_row_ids, expected_pair_bmp);
+
+    for (obj_id, h_unique) in expected_unique {
+        let vals = store.lookup_distinct_value(&h_unique).expect("lookup unique");
+        assert_eq!(vals.len(), 1);
+        assert_eq!(vals[0].total_count, 1);
+        assert_eq!(vals[0].affected_object_count, 1);
+        assert!(vals[0].object_row_ids.contains(store.object_row_id(obj_id).unwrap()));
+    }
+}
+
+#[test]
+fn crash_inside_cleanup_runs_dir_preserves_all_epochs_on_resume_and_finalize() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = ScanStore::create(tmp.path(), make_config(4 * 1024 * 1024), make_governor(4 * MIB))
+        .expect("create store");
+    let scan_dir = store.scan_dir().to_path_buf();
+
+    let h_ep0_p0 = make_hmac(0); // partition 0
+    let h_ep0_p1 = make_hmac(1); // partition 1
+    let h_ep1_p2 = make_hmac(2); // partition 2
+
+    // Epoch 0: two objects across partitions 0 and 1, then Paused { epoch: 0 }
+    {
+        let mut w0 = store.open_worker_writer(0).expect("open w0");
+        let mut s1 = ObjectScanSummary::new(1, "file:///ep0_p0.txt", ObjectStatus::Affected);
+        s1.occurrence_count = 1;
+        let mut s2 = ObjectScanSummary::new(2, "file:///ep0_p1.txt", ObjectStatus::Affected);
+        s2.occurrence_count = 2;
+        w0.emit_batch(FindingBatch::new(
+            vec![
+                make_finding_hmac(1, 0, 0, h_ep0_p0, 0),
+                make_finding_hmac(2, 0, 0, h_ep0_p1, 1),
+                make_finding_hmac(2, 0, 16, h_ep0_p1, 1),
+            ],
+            vec![s1, s2],
+            Vec::new(),
+        ))
+        .expect("emit epoch 0");
+        store
+            .record_state_transition(ScanLifecycleState::Paused { epoch: 0 })
+            .expect("pause epoch 0");
+    }
+    drop(store);
+
+    // Epoch 1: emit object 3 in partition 2, flush, snapshot pre-Completed WAL & meta + one e0 run
+    let ep1 = ScanStore::open_for_resume(&scan_dir, make_governor(4 * MIB)).expect("resume 1");
+    {
+        let mut w1 = ep1.open_worker_writer(0).expect("open w1");
+        let mut s3 = ObjectScanSummary::new(3, "file:///ep1_p2.txt", ObjectStatus::Affected);
+        s3.occurrence_count = 1;
+        w1.emit_batch(FindingBatch::new(
+            vec![make_finding_hmac(3, 0, 0, h_ep1_p2, 2)],
+            vec![s3],
+            Vec::new(),
+        ))
+        .expect("emit epoch 1");
+        w1.flush().expect("flush epoch 1");
+    }
+
+    let wal_path = scan_dir.join("ledger").join("wal.seg");
+    let pre_completed_wal = fs::read(&wal_path).expect("read pre-completed wal");
+    let meta_path = scan_dir.join("meta.json");
+    let pre_completed_meta = fs::read(&meta_path).expect("read pre-completed meta");
+
+    let e0_p1_run_name = list_files(&scan_dir.join("runs"))
+        .into_iter()
+        .find(|n| n.starts_with("p01_e0_"))
+        .expect("expected p01_e0_*.run");
+    let saved_e0_p1_run =
+        fs::read(scan_dir.join("runs").join(&e0_p1_run_name)).expect("read p01_e0 run");
+
+    ep1.finalize().expect("finalize epoch 1");
+    drop(ep1);
+
+    // Simulate crash right in the middle of cleanup_runs_dir:
+    // - distinct/p{00..63}.seg + distinct/index.bin are already committed
+    // - p00_e0_*.run and p02_e1_*.run were deleted, p01_e0_*.run still remains
+    // - WAL has no StateTransition(Completed) yet, meta.json still Resumed { epoch: 1 }
+    fs::write(&wal_path, &pre_completed_wal).expect("restore pre-completed wal");
+    fs::write(&meta_path, &pre_completed_meta).expect("restore pre-completed meta");
+    fs::write(scan_dir.join("runs").join(&e0_p1_run_name), &saved_e0_p1_run)
+        .expect("restore leftover p01_e0 run");
+
+    let ep2 = ScanStore::open_for_resume(&scan_dir, make_governor(4 * MIB)).expect("resume 2");
+    ep2.finalize().expect("finalize ep2");
+
+    assert_eq!(list_files(&scan_dir.join("runs")), Vec::<String>::new());
+    let stats = ep2.distinct_stats().expect("distinct stats");
+    assert_eq!(stats.total_distinct_values, 3);
+    assert_eq!(stats.total_occurrences, 4);
+
+    assert_eq!(ep2.lookup_distinct_value(&h_ep0_p0).unwrap()[0].total_count, 1);
+    assert_eq!(ep2.lookup_distinct_value(&h_ep0_p1).unwrap()[0].total_count, 2);
+    assert_eq!(ep2.lookup_distinct_value(&h_ep1_p2).unwrap()[0].total_count, 1);
+}
+
+#[test]
+fn resume_and_finalize_after_completed_multi_epoch_preserves_all_epochs() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = ScanStore::create(tmp.path(), make_config(4 * 1024 * 1024), make_governor(4 * MIB))
+        .expect("create store");
+    let scan_dir = store.scan_dir().to_path_buf();
+
+    let h_ep0 = make_hmac(10);
+    let h_ep1 = make_hmac(11);
+    let h_ep2 = make_hmac(12);
+
+    {
+        let mut w0 = store.open_worker_writer(0).expect("open w0");
+        let mut s1 = ObjectScanSummary::new(1, "file:///ep0.txt", ObjectStatus::Affected);
+        s1.occurrence_count = 1;
+        w0.emit_batch(FindingBatch::new(
+            vec![make_finding_hmac(1, 0, 0, h_ep0, 10)],
+            vec![s1],
+            Vec::new(),
+        ))
+        .expect("emit ep0");
+        store
+            .record_state_transition(ScanLifecycleState::Paused { epoch: 0 })
+            .expect("pause ep0");
+    }
+    drop(store);
+
+    let ep1 = ScanStore::open_for_resume(&scan_dir, make_governor(4 * MIB)).expect("resume 1");
+    {
+        let mut w1 = ep1.open_worker_writer(0).expect("open w1");
+        let mut s2 = ObjectScanSummary::new(2, "file:///ep1.txt", ObjectStatus::Affected);
+        s2.occurrence_count = 2;
+        w1.emit_batch(FindingBatch::new(
+            vec![
+                make_finding_hmac(2, 0, 0, h_ep1, 11),
+                make_finding_hmac(2, 0, 16, h_ep1, 11),
+            ],
+            vec![s2],
+            Vec::new(),
+        ))
+        .expect("emit ep1");
+        w1.flush().expect("flush ep1");
+    }
+    ep1.finalize().expect("finalize ep1");
+    drop(ep1);
+
+    // Reopen completed 2-epoch scan without new object commits and finalize again.
+    let ep2 = ScanStore::open_for_resume(&scan_dir, make_governor(4 * MIB)).expect("resume 2");
+    ep2.finalize().expect("finalize ep2");
+
+    assert_eq!(ep2.distinct_stats().unwrap().total_distinct_values, 2);
+    assert_eq!(ep2.lookup_distinct_value(&h_ep0).unwrap()[0].total_count, 1);
+    assert_eq!(ep2.lookup_distinct_value(&h_ep1).unwrap()[0].total_count, 2);
+    drop(ep2);
+
+    // Also verify: if a new epoch AFTER finalize() DOES commit new objects, finalize() rebuilds all epochs!
+    let ep3 = ScanStore::open_for_resume(&scan_dir, make_governor(4 * MIB)).expect("resume 3");
+    {
+        let mut w3 = ep3.open_worker_writer(0).expect("open w3");
+        let mut s3 = ObjectScanSummary::new(3, "file:///ep2.txt", ObjectStatus::Affected);
+        s3.occurrence_count = 3;
+        w3.emit_batch(FindingBatch::new(
+            vec![
+                make_finding_hmac(3, 0, 0, h_ep2, 12),
+                make_finding_hmac(3, 0, 16, h_ep2, 12),
+                make_finding_hmac(3, 0, 32, h_ep2, 12),
+            ],
+            vec![s3],
+            Vec::new(),
+        ))
+        .expect("emit ep3");
+        w3.flush().expect("flush ep3");
+    }
+    ep3.finalize().expect("finalize ep3");
+
+    assert_eq!(ep3.distinct_stats().unwrap().total_distinct_values, 3);
+    assert_eq!(ep3.distinct_stats().unwrap().total_occurrences, 6);
+    assert_eq!(ep3.lookup_distinct_value(&h_ep0).unwrap()[0].total_count, 1);
+    assert_eq!(ep3.lookup_distinct_value(&h_ep1).unwrap()[0].total_count, 2);
+    assert_eq!(ep3.lookup_distinct_value(&h_ep2).unwrap()[0].total_count, 3);
+}
+
+#[test]
+fn crash_in_cleanup_with_damaged_segment_and_interrupted_resume_preserves_epoch0() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = ScanStore::create(tmp.path(), make_config(4 * 1024 * 1024), make_governor(4 * MIB))
+        .expect("create store");
+    let scan_dir = store.scan_dir().to_path_buf();
+
+    let h_ep0 = make_hmac(64); // partition 0
+    let h_ep1 = make_hmac(1); // partition 1
+
+    {
+        let mut w0 = store.open_worker_writer(0).expect("open w0");
+        let mut s1 = ObjectScanSummary::new(1, "file:///ep0.txt", ObjectStatus::Affected);
+        s1.occurrence_count = 1;
+        w0.emit_batch(FindingBatch::new(
+            vec![make_finding_hmac(1, 0, 0, h_ep0, 64)],
+            vec![s1],
+            Vec::new(),
+        ))
+        .expect("emit ep0");
+        store
+            .record_state_transition(ScanLifecycleState::Paused { epoch: 0 })
+            .expect("pause ep0");
+    }
+    drop(store);
+
+    let ep1 = ScanStore::open_for_resume(&scan_dir, make_governor(4 * MIB)).expect("resume 1");
+    {
+        let mut w1 = ep1.open_worker_writer(0).expect("open w1");
+        let mut s2 = ObjectScanSummary::new(2, "file:///ep1.txt", ObjectStatus::Affected);
+        s2.occurrence_count = 2;
+        w1.emit_batch(FindingBatch::new(
+            vec![
+                make_finding_hmac(2, 0, 0, h_ep1, 1),
+                make_finding_hmac(2, 0, 16, h_ep1, 1),
+            ],
+            vec![s2],
+            Vec::new(),
+        ))
+        .expect("emit ep1");
+        ep1.record_state_transition(ScanLifecycleState::Paused { epoch: 1 })
+            .expect("pause ep1");
+    }
+
+    let wal_path = scan_dir.join("ledger").join("wal.seg");
+    let pre_completed_wal = fs::read(&wal_path).expect("read pre-completed wal");
+    let meta_path = scan_dir.join("meta.json");
+    let pre_completed_meta = fs::read(&meta_path).expect("read pre-completed meta");
+
+    ep1.finalize().expect("finalize ep1");
+    drop(ep1);
+
+    // Simulate crash in cleanup_runs_dir before Completed + damaged distinct/p00.seg
+    fs::write(&wal_path, &pre_completed_wal).expect("restore pre-completed wal");
+    fs::write(&meta_path, &pre_completed_meta).expect("restore pre-completed meta");
+    fs::write(scan_dir.join("distinct").join("p00.seg"), b"CORRUPT").expect("corrupt p00.seg");
+
+    // Simulate transient I/O interruption during first open_for_resume (occ_e1_w0 temporarily unavailable)
+    let occ_e1 = scan_dir.join("occ").join("occ_e1_w0.seg");
+    let occ_e1_bak = scan_dir.join("occ").join("occ_e1_w0.seg.bak");
+    fs::rename(&occ_e1, &occ_e1_bak).expect("hide occ_e1");
+    let _ = ScanStore::open_for_resume(&scan_dir, make_governor(4 * MIB));
+    fs::rename(&occ_e1_bak, &occ_e1).expect("restore occ_e1");
+
+    // Second open_for_resume + finalize must still rebuild BOTH epoch 0 and epoch 1 without loss.
+    let ep_retry =
+        ScanStore::open_for_resume(&scan_dir, make_governor(4 * MIB)).expect("retry resume");
+    ep_retry.finalize().expect("finalize retry");
+
+    let stats = ep_retry.distinct_stats().expect("distinct stats");
+    assert_eq!(stats.total_distinct_values, 2);
+    assert_eq!(stats.total_occurrences, 3);
+    assert_eq!(ep_retry.lookup_distinct_value(&h_ep0).unwrap()[0].total_count, 1);
+    assert_eq!(ep_retry.lookup_distinct_value(&h_ep1).unwrap()[0].total_count, 2);
+}

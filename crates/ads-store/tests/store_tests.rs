@@ -782,3 +782,103 @@ fn mismatched_paused_epoch_does_not_commit_giant_checkpoint() {
     let resumed = ScanStore::open_for_resume(&scan_dir, make_governor(4 * MIB)).expect("resume");
     assert!(resumed.export_resume_state().giant_checkpoints.is_empty());
 }
+
+#[test]
+fn occ_reader_rejects_oversized_or_out_of_bounds_frame_ref_before_allocation() {
+    use ads_store::{OccFrameRef, OccSegmentReader, OccSegmentWriter, occ};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let occ_dir = tmp.path().join("occ");
+    fs::create_dir_all(&occ_dir).expect("mkdir occ");
+
+    let dict = zstd::dict::EncoderDictionary::copy(b"object_id", 3);
+    let mut writer = OccSegmentWriter::new(&occ_dir, 0, 0, &dict).expect("occ writer");
+    let (valid_ref, _) = writer
+        .write_frame(&[make_finding(1, 0, 0, 0x11)])
+        .expect("write frame")
+        .expect("non-empty");
+    writer.sync().expect("sync");
+
+    let reader = OccSegmentReader::new(&occ_dir);
+
+    let err_cap = reader
+        .read_object_findings(
+            1,
+            &[OccFrameRef {
+                compressed_len: occ::MAX_OCC_FRAME_COMPRESSED_BYTES + 1,
+                ..valid_ref
+            }],
+        )
+        .expect_err("compressed_len above MAX_OCC_FRAME_COMPRESSED_BYTES must fail before resize");
+    assert!(
+        matches!(err_cap, SinkError::Io(ref msg) if msg.contains("exceeds MAX_OCC_FRAME_COMPRESSED_BYTES")),
+        "expected cap error, got: {err_cap:?}"
+    );
+
+    let err_eof = reader
+        .read_object_findings(
+            1,
+            &[OccFrameRef {
+                compressed_len: 1_000_000,
+                ..valid_ref
+            }],
+        )
+        .expect_err("out-of-bounds compressed_len must fail before resize");
+    assert!(
+        matches!(err_eof, SinkError::Io(ref msg) if msg.contains("exceeds segment length")),
+        "expected segment length error, got: {err_eof:?}"
+    );
+
+    let err_overflow = reader
+        .read_object_findings(
+            1,
+            &[OccFrameRef {
+                offset: u64::MAX - 4,
+                compressed_len: 16,
+                ..valid_ref
+            }],
+        )
+        .expect_err("offset overflow must fail before resize");
+    assert!(matches!(err_overflow, SinkError::Io(_)));
+}
+
+#[test]
+fn wal_writer_rejects_frame_exceeding_max_wal_frame_bytes() {
+    use ads_store::{MAX_WAL_FRAME_BYTES, WalReader, WalWriter};
+    use ads_types::PluginFaultSummary;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let wal_path = tmp.path().join("wal.seg");
+    let mut writer = WalWriter::create(&wal_path).expect("create wal");
+
+    let oversized_len = usize::try_from(MAX_WAL_FRAME_BYTES).expect("fits usize") + 1024;
+    let oversized_record = WalRecord::PluginFault {
+        fault: PluginFaultSummary {
+            plugin_id: String::from("test-plugin"),
+            fault_count: 1,
+            disabled_faulted: false,
+            last_error: Some("x".repeat(oversized_len)),
+        },
+    };
+    let err = writer
+        .append(&oversized_record)
+        .expect_err("WAL frame exceeding MAX_WAL_FRAME_BYTES must fail");
+    assert!(matches!(err, SinkError::Io(_)));
+    assert_eq!(
+        fs::metadata(&wal_path).expect("wal metadata").len(),
+        ads_store::WAL_MAGIC.len() as u64,
+        "rejected oversized WAL append must not write partial bytes"
+    );
+
+    writer
+        .append(&WalRecord::StateTransition {
+            state: ScanLifecycleState::Completed,
+            timestamp_ns: 42,
+        })
+        .expect("subsequent valid append must succeed");
+    writer.sync().expect("sync wal");
+
+    let replay = WalReader::replay_readonly(&wal_path).expect("replay wal");
+    assert_eq!(replay.records.len(), 1);
+    assert_eq!(replay.truncated_bytes, 0);
+}
