@@ -563,6 +563,26 @@ fn fast_scan_byte_cap(read_plan: ReadPlan) -> Option<u64> {
     }
 }
 
+fn finalize_record_stream_completed(
+    object_id: u64,
+    object: DiscoveredObject,
+    state: RecordStreamState<'_, '_>,
+    estimated: bool,
+    guard: ActiveObjectFinishGuard<'_>,
+) -> Result<u64, PipelineError> {
+    let (final_status, summary) = build_completed_summary(
+        object_id,
+        object,
+        &state.accum,
+        String::from("record_stream"),
+        estimated,
+        None,
+    );
+    let sent_count = state.emitter.emit_summary(summary)?;
+    guard.finish(final_status);
+    Ok(sent_count)
+}
+
 fn process_record_stream_object(
     object_id: u64,
     object: DiscoveredObject,
@@ -663,21 +683,20 @@ fn process_record_stream_object(
             };
         }
         if let Some(wd) = &watchdog {
+            if wd.is_stalled() {
+                return emit_stall_errored_object(
+                    object_id,
+                    object,
+                    &state.accum,
+                    state.emitter,
+                    guard,
+                );
+            }
             wd.touch();
         }
     }
 
-    let (final_status, summary) = build_completed_summary(
-        object_id,
-        object,
-        &state.accum,
-        String::from("record_stream"),
-        estimated,
-        None,
-    );
-    let sent_count = state.emitter.emit_summary(summary)?;
-    guard.finish(final_status);
-    Ok(sent_count)
+    finalize_record_stream_completed(object_id, object, state, estimated, guard)
 }
 
 #[derive(Default)]

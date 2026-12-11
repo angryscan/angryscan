@@ -624,6 +624,28 @@ fn try_buffer_small_slab(
     }
 }
 
+fn validate_giant_resume_checkpoint(
+    cp: GiantFileCheckpoint,
+    total_len: u64,
+    bom_len: u64,
+    stripe_step: u64,
+    total_stripes: u64,
+) -> Option<GiantFileCheckpoint> {
+    if total_len != cp.total_bytes {
+        return None;
+    }
+    let rel_wm = cp.watermark_byte.checked_sub(bom_len)?;
+    if rel_wm == 0 {
+        return None;
+    }
+    let stripe_idx = rel_wm / stripe_step;
+    let shift = rel_wm % stripe_step;
+    if shift >= stripe_step {
+        return None;
+    }
+    (stripe_idx >= 1 && stripe_idx < total_stripes && shift <= 3).then_some(cp)
+}
+
 fn prepare_random_access(
     object_id: u64,
     object: DiscoveredObject,
@@ -671,13 +693,7 @@ fn prepare_random_access(
         let stripe_step = shared.config.stripe_size_bytes.max(1);
         let total_stripes = content_len.div_ceil(stripe_step).max(1);
         let validated_resume = resume_giant.and_then(|cp| {
-            let rel_wm = cp.watermark_byte.checked_sub(bom_len)?;
-            if rel_wm == 0 {
-                return None;
-            }
-            let stripe_idx = rel_wm / stripe_step;
-            let shift = rel_wm % stripe_step;
-            (stripe_idx >= 1 && stripe_idx < total_stripes && shift <= 3).then_some(cp)
+            validate_giant_resume_checkpoint(cp, total_len, bom_len, stripe_step, total_stripes)
         });
         if validated_resume.is_some() || allow_striping {
             let effective_id = if had_resume_giant && validated_resume.is_none() {

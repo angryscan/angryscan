@@ -1858,3 +1858,580 @@ fn resume_skips_prior_discovery_errors_unless_retry_errors_enabled() {
     assert_eq!(sum2.stats.skipped_pre_scan.count, 0);
     assert_eq!(sum2.errored_objects, 1);
 }
+
+#[test]
+fn graceful_pause_race_between_stripe_finish_and_abort_pause_never_finalizes_clean_or_affected() {
+    let stripe_size = 512 * 1024usize;
+    let total_bytes = 8 * stripe_size;
+    let giant_data = make_giant_text_with_emails(total_bytes, stripe_size);
+
+    for _ in 0..25 {
+        let pause_signal = Arc::new(AtomicBool::new(false));
+        let pause_cb = Arc::clone(&pause_signal);
+        let mut source = MemoryDataSource::default();
+        source.add_text_file(
+            "mem://race_giant.txt",
+            giant_data.clone(),
+            None,
+            Some(Arc::new(move |offset, len| {
+                // Trigger pause right as stripe 1 begins body read while stripe 0 is finishing.
+                if len > 16 * 1024 && offset >= stripe_size as u64 / 2 {
+                    pause_cb.store(true, Ordering::Release);
+                }
+            })),
+        );
+
+        let governor = make_governor(MemoryProfile::Balanced);
+        let telemetry = Arc::new(TelemetryTracker::new());
+        let sink = Arc::new(RecordingSink::new(
+            Arc::clone(&governor),
+            Arc::clone(&telemetry),
+        ));
+
+        let report = ScanPipeline::new(PipelineConfig {
+            cpu_threads: 2,
+            io_threads: 1,
+            stripe_split_threshold_bytes: 2 * 1024 * 1024,
+            stripe_size_bytes: stripe_size as u64,
+            pause_signal: Some(Arc::clone(&pause_signal)),
+            epoch: 0,
+            ..PipelineConfig::default()
+        })
+        .run(
+            &source,
+            email_plan(),
+            Arc::new(ExtractorRegistry::with_builtin_extractors()),
+            governor,
+            sink.clone(),
+            telemetry,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+
+        assert_eq!(report.lifecycle_state, ScanLifecycleState::Paused { epoch: 0 });
+        let summaries = sink.emitted_summaries();
+        assert!(
+            summaries.is_empty(),
+            "paused giant file must not emit terminal summary, got {summaries:?}"
+        );
+        let checkpoints = sink.checkpoints();
+        assert_eq!(
+            checkpoints.len(),
+            1,
+            "expected GiantFileCheckpoint on pause, got {checkpoints:?}"
+        );
+        assert!(checkpoints[0].watermark_byte < total_bytes as u64);
+    }
+}
+
+struct OpenSignalSource {
+    inner: MemoryDataSource,
+    signal_uri: String,
+    signal_flag: Arc<AtomicBool>,
+}
+
+impl DataSource for OpenSignalSource {
+    fn source_id(&self) -> &str {
+        self.inner.source_id()
+    }
+
+    fn discover(
+        &self,
+        cancel: &dyn Fn() -> bool,
+        emit: &mut dyn FnMut(DiscoveryEvent) -> bool,
+    ) -> Result<(), DataSourceError> {
+        self.inner.discover(cancel, emit)
+    }
+
+    fn open(&self, object: &DiscoveredObject) -> Result<OpenedObject, DataSourceError> {
+        let res = self.inner.open(object)?;
+        if object.uri == self.signal_uri {
+            self.signal_flag.store(true, Ordering::Release);
+        }
+        Ok(res)
+    }
+}
+
+#[test]
+fn single_thread_giant_resume_with_tight_pool_b_and_trailing_small_files_avoids_deadlock() {
+    // 1 MiB ChunkSlabArena: a single 576 KiB stripe slab fits, and 3x 256 KiB small slabs = 768 KiB
+    // would starve the stripe if Pool B reservation ignores `cpu_threads == 1` + `resume_giant`.
+    let caps = PoolCapacities {
+        compute_scratch: 8 * 1024 * 1024,
+        chunk_slab_arena: 1024 * 1024,
+        container_state: 1024 * 1024,
+        findings_stream: 4 * 1024 * 1024,
+    };
+    let governor = make_governor_with_caps(MemoryProfile::Balanced, caps);
+
+    let stripe_size = 512 * 1024usize;
+    let total_bytes = 4 * stripe_size;
+    let giant_data = make_giant_text_with_emails(total_bytes, stripe_size);
+    let giant_fp = SourceFingerprint {
+        size_bytes: total_bytes as u64,
+        mtime_ns: Some(1_700_000_000_000_000_000),
+        etag_or_inode: Some(String::from("dev1:single_resume")),
+        content_sha256: None,
+    };
+
+    let small_files_queued = Arc::new(AtomicBool::new(false));
+    let blocker_wait = Arc::clone(&small_files_queued);
+    let blocker_data = vec![b' '; 300 * 1024]; // > 256 KiB so RandomAccess, does not use Pool B
+
+    let mut small_data = vec![b' '; 200 * 1024]; // 256 KiB slab class
+    small_data[..17].copy_from_slice(b"sml@example.com  ");
+
+    let mut inner_source = MemoryDataSource::default();
+    inner_source.add_text_file(
+        "mem://blocker.txt",
+        blocker_data,
+        None,
+        Some(Arc::new(move |offset, _len| {
+            if offset > 0 {
+                let start = std::time::Instant::now();
+                while !blocker_wait.load(Ordering::Acquire)
+                    && start.elapsed() < Duration::from_millis(400)
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        })),
+    );
+    inner_source.add_text_file(
+        "mem://giant.txt",
+        giant_data,
+        Some(giant_fp.clone()),
+        None,
+    );
+    inner_source.add_text_file("mem://small_1.txt", small_data.clone(), None, None);
+    inner_source.add_text_file("mem://small_2.txt", small_data.clone(), None, None);
+    inner_source.add_text_file("mem://small_3.txt", small_data, None, None);
+    inner_source.add_text_file("mem://after_small.txt", b"tail".to_vec(), None, None);
+
+    let source = OpenSignalSource {
+        inner: inner_source,
+        signal_uri: String::from("mem://after_small.txt"),
+        signal_flag: Arc::clone(&small_files_queued),
+    };
+
+    let mut giant_checkpoints = BTreeMap::new();
+    giant_checkpoints.insert(
+        String::from("mem://giant.txt"),
+        GiantFileCheckpoint {
+            object_id: 42,
+            source_uri: String::from("mem://giant.txt"),
+            source_fingerprint: Some(giant_fp),
+            watermark_byte: stripe_size as u64,
+            total_bytes: total_bytes as u64,
+            findings_count: 1,
+            epoch: 0,
+        },
+    );
+
+    let telemetry = Arc::new(TelemetryTracker::new());
+    let sink = Arc::new(RecordingSink::new(
+        Arc::clone(&governor),
+        Arc::clone(&telemetry),
+    ));
+
+    let report = ScanPipeline::new(PipelineConfig {
+        cpu_threads: 1,
+        io_threads: 1,
+        stripe_split_threshold_bytes: 2 * 1024 * 1024,
+        stripe_size_bytes: stripe_size as u64,
+        object_stall_timeout: Some(Duration::from_millis(500)),
+        resume_state: Some(ResumeState {
+            epoch: 1,
+            giant_checkpoints,
+            next_object_id: 100,
+            ..ResumeState::default()
+        }),
+        ..PipelineConfig::default()
+    })
+    .run(
+        &source,
+        email_plan(),
+        Arc::new(ExtractorRegistry::with_builtin_extractors()),
+        governor,
+        sink.clone(),
+        telemetry,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+
+    assert_eq!(report.lifecycle_state, ScanLifecycleState::Completed);
+    let final_sum = sink.finalize().unwrap();
+    assert_eq!(final_sum.errored_objects, 0);
+    assert_eq!(final_sum.affected_objects, 4);
+    let giant_sum = sink
+        .emitted_summaries()
+        .into_iter()
+        .find(|s| s.uri == "mem://giant.txt")
+        .expect("resumed giant summary");
+    assert_eq!(giant_sum.object_id, 42);
+    assert_eq!(giant_sum.occurrence_count, 4);
+}
+
+#[derive(Clone)]
+struct MonotonicCheckpointProbeSink {
+    inner: RecordingSink,
+    first_watermark: u64,
+    second_entered: Arc<AtomicBool>,
+    recorded_order: Arc<Mutex<Vec<u64>>>,
+}
+
+impl ResultSink for MonotonicCheckpointProbeSink {
+    fn open_worker_writer(
+        &self,
+        worker_id: usize,
+    ) -> Result<Box<dyn WorkerResultWriter>, SinkError> {
+        self.inner.open_worker_writer(worker_id)
+    }
+
+    fn report_plugin_fault(&self, fault: PluginFaultSummary) -> Result<(), SinkError> {
+        self.inner.report_plugin_fault(fault)
+    }
+
+    fn progress_snapshot(&self) -> ScanProgressSnapshot {
+        self.inner.progress_snapshot()
+    }
+
+    fn finalize(&self) -> Result<ScanSummary, SinkError> {
+        self.inner.finalize()
+    }
+
+    fn close(&self) {
+        self.inner.close();
+    }
+
+    fn record_giant_file_checkpoint(
+        &self,
+        checkpoint: &GiantFileCheckpoint,
+    ) -> Result<(), SinkError> {
+        if checkpoint.watermark_byte == self.first_watermark {
+            let start = std::time::Instant::now();
+            while !self.second_entered.load(Ordering::Acquire)
+                && start.elapsed() < Duration::from_millis(60)
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        } else {
+            self.second_entered.store(true, Ordering::Release);
+        }
+        self.recorded_order
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(checkpoint.watermark_byte);
+        self.inner.record_giant_file_checkpoint(checkpoint)
+    }
+
+    fn discard_staged_object(&self, object_id: u64) -> Result<(), SinkError> {
+        self.inner.discard_staged_object(object_id)
+    }
+
+    fn record_state_transition(&self, state: ScanLifecycleState) -> Result<(), SinkError> {
+        self.inner.record_state_transition(state)
+    }
+}
+
+#[test]
+fn periodic_giant_checkpoint_writes_stay_strictly_monotonic_under_parallel_workers() {
+    let stripe_size = 512 * 1024usize;
+    let total_bytes = 6 * stripe_size;
+    let data = make_giant_text_with_emails(total_bytes, stripe_size);
+
+    let mut source = MemoryDataSource::default();
+    source.add_text_file("mem://monotonic_ckpt.txt", data, None, None);
+
+    let gov = make_governor(MemoryProfile::Balanced);
+    let tel = Arc::new(TelemetryTracker::new());
+    let base_sink = RecordingSink::new(Arc::clone(&gov), Arc::clone(&tel));
+    let recorded_order = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::new(MonotonicCheckpointProbeSink {
+        inner: base_sink,
+        first_watermark: stripe_size as u64,
+        second_entered: Arc::new(AtomicBool::new(false)),
+        recorded_order: Arc::clone(&recorded_order),
+    });
+
+    let report = ScanPipeline::new(PipelineConfig {
+        cpu_threads: 2,
+        io_threads: 1,
+        stripe_split_threshold_bytes: 2 * 1024 * 1024,
+        stripe_size_bytes: stripe_size as u64,
+        giant_checkpoint_interval_bytes: Some(stripe_size as u64),
+        ..PipelineConfig::default()
+    })
+    .run(
+        &source,
+        email_plan(),
+        Arc::new(ExtractorRegistry::with_builtin_extractors()),
+        gov,
+        sink,
+        tel,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+
+    assert_eq!(report.lifecycle_state, ScanLifecycleState::Completed);
+    let watermarks = recorded_order
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    assert!(
+        watermarks.len() >= 2,
+        "expected at least 2 periodic checkpoints, got {watermarks:?}"
+    );
+    for pair in watermarks.windows(2) {
+        assert!(
+            pair[1] > pair[0],
+            "periodic checkpoints must be strictly monotonic, got {watermarks:?}"
+        );
+    }
+}
+
+#[derive(Clone)]
+struct StallingOnEmitSink {
+    inner: RecordingSink,
+    clock: Arc<CoarseClock>,
+    advance_ms: u64,
+}
+
+struct StallingOnEmitWriter {
+    inner: Box<dyn WorkerResultWriter>,
+    clock: Arc<CoarseClock>,
+    advance_ms: u64,
+}
+
+impl WorkerResultWriter for StallingOnEmitWriter {
+    fn try_emit_batch(&mut self, batch: FindingBatch) -> Result<(), SinkError> {
+        if !batch.findings.is_empty() {
+            self.clock.advance_ms(self.advance_ms);
+        }
+        self.inner.try_emit_batch(batch)
+    }
+
+    fn emit_batch(&mut self, batch: FindingBatch) -> Result<(), SinkError> {
+        if !batch.findings.is_empty() {
+            self.clock.advance_ms(self.advance_ms);
+        }
+        self.inner.emit_batch(batch)
+    }
+
+    fn flush(&mut self) -> Result<(), SinkError> {
+        self.inner.flush()
+    }
+}
+
+impl ResultSink for StallingOnEmitSink {
+    fn open_worker_writer(
+        &self,
+        worker_id: usize,
+    ) -> Result<Box<dyn WorkerResultWriter>, SinkError> {
+        Ok(Box::new(StallingOnEmitWriter {
+            inner: self.inner.open_worker_writer(worker_id)?,
+            clock: Arc::clone(&self.clock),
+            advance_ms: self.advance_ms,
+        }))
+    }
+
+    fn report_plugin_fault(&self, fault: PluginFaultSummary) -> Result<(), SinkError> {
+        self.inner.report_plugin_fault(fault)
+    }
+
+    fn progress_snapshot(&self) -> ScanProgressSnapshot {
+        self.inner.progress_snapshot()
+    }
+
+    fn finalize(&self) -> Result<ScanSummary, SinkError> {
+        self.inner.finalize()
+    }
+
+    fn close(&self) {
+        self.inner.close();
+    }
+
+    fn record_giant_file_checkpoint(
+        &self,
+        checkpoint: &GiantFileCheckpoint,
+    ) -> Result<(), SinkError> {
+        self.inner.record_giant_file_checkpoint(checkpoint)
+    }
+
+    fn discard_staged_object(&self, object_id: u64) -> Result<(), SinkError> {
+        self.inner.discard_staged_object(object_id)
+    }
+
+    fn record_state_transition(&self, state: ScanLifecycleState) -> Result<(), SinkError> {
+        self.inner.record_state_transition(state)
+    }
+}
+
+#[test]
+fn record_stream_stall_during_scan_batch_is_detected_without_touch_masking() {
+    let fields: Vec<OwnedRecordField> = (0..160)
+        .map(|i| OwnedRecordField::new("col", format!("user{i:03}@example.com"), vec![]))
+        .collect();
+    let rec_source = MockRecordStreamSource {
+        batches: vec![fields],
+    };
+    let clock = Arc::new(CoarseClock::manual(0));
+    let caps = PoolCapacities {
+        compute_scratch: 8 * 1024 * 1024,
+        chunk_slab_arena: 4 * 1024 * 1024,
+        container_state: 1024 * 1024,
+        findings_stream: 64 * 1024,
+    };
+    let gov = make_governor_with_caps(MemoryProfile::Balanced, caps);
+    let tel = Arc::new(TelemetryTracker::new());
+    let base_sink = RecordingSink::new(Arc::clone(&gov), Arc::clone(&tel));
+    let sink = Arc::new(StallingOnEmitSink {
+        inner: base_sink.clone(),
+        clock: Arc::clone(&clock),
+        advance_ms: 200,
+    });
+
+    ScanPipeline::new(PipelineConfig {
+        cpu_threads: 1,
+        io_threads: 1,
+        object_stall_timeout: Some(Duration::from_millis(100)),
+        clock: Some(clock),
+        ..PipelineConfig::default()
+    })
+    .run(
+        &rec_source,
+        email_plan(),
+        Arc::new(ExtractorRegistry::with_builtin_extractors()),
+        gov,
+        sink,
+        tel,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+
+    let sums = base_sink.emitted_summaries();
+    assert_eq!(sums.len(), 1);
+    assert_eq!(sums[0].status, ObjectStatus::Errored);
+    assert_eq!(sums[0].error_kind, Some(ErrorKind::StallTimeout));
+}
+
+struct ToctouSizeGrowSource {
+    uri: String,
+    discovered_bytes: u64,
+    fingerprint: SourceFingerprint,
+    actual_data: Arc<Vec<u8>>,
+    read_offsets: Arc<Mutex<Vec<u64>>>,
+}
+
+impl DataSource for ToctouSizeGrowSource {
+    fn source_id(&self) -> &'static str {
+        "toctou"
+    }
+
+    fn discover(
+        &self,
+        _cancel: &dyn Fn() -> bool,
+        emit: &mut dyn FnMut(DiscoveryEvent) -> bool,
+    ) -> Result<(), DataSourceError> {
+        let _ = emit(DiscoveryEvent::Object(DiscoveredObject {
+            uri: self.uri.clone(),
+            source_id: String::from("toctou"),
+            file_name: Some(String::from("toctou.txt")),
+            extension: Some(String::from("txt")),
+            mime_hint: Some(String::from("text/plain")),
+            total_bytes: self.discovered_bytes,
+            source_fingerprint: Some(self.fingerprint.clone()),
+            opaque_key: self.uri.clone(),
+        }));
+        Ok(())
+    }
+
+    fn open(&self, _object: &DiscoveredObject) -> Result<OpenedObject, DataSourceError> {
+        Ok(OpenedObject::RandomAccess(Arc::new(TrackingRaReader {
+            data: Arc::clone(&self.actual_data),
+            on_read: None,
+            read_offsets: Arc::clone(&self.read_offsets),
+        })))
+    }
+}
+
+#[test]
+fn resume_rejects_giant_checkpoint_when_opened_len_differs_from_checkpoint_total_bytes() {
+    let stripe_size = 512 * 1024usize;
+    let discovered_bytes = (4 * stripe_size) as u64;
+    let actual_bytes = 5 * stripe_size;
+    let actual_data = make_giant_text_with_emails(actual_bytes, stripe_size);
+    let fp = SourceFingerprint {
+        size_bytes: discovered_bytes,
+        mtime_ns: Some(1_700_000_000_000_000_000),
+        etag_or_inode: Some(String::from("dev1:toctou")),
+        content_sha256: None,
+    };
+
+    let read_offsets = Arc::new(Mutex::new(Vec::new()));
+    let source = ToctouSizeGrowSource {
+        uri: String::from("mem://toctou.txt"),
+        discovered_bytes,
+        fingerprint: fp.clone(),
+        actual_data: Arc::new(actual_data),
+        read_offsets: Arc::clone(&read_offsets),
+    };
+
+    let mut giant_checkpoints = BTreeMap::new();
+    giant_checkpoints.insert(
+        String::from("mem://toctou.txt"),
+        GiantFileCheckpoint {
+            object_id: 42,
+            source_uri: String::from("mem://toctou.txt"),
+            source_fingerprint: Some(fp),
+            watermark_byte: (2 * stripe_size) as u64,
+            total_bytes: discovered_bytes,
+            findings_count: 2,
+            epoch: 0,
+        },
+    );
+
+    let gov = make_governor(MemoryProfile::Balanced);
+    let tel = Arc::new(TelemetryTracker::new());
+    let sink = Arc::new(RecordingSink::new(Arc::clone(&gov), Arc::clone(&tel)));
+
+    ScanPipeline::new(PipelineConfig {
+        cpu_threads: 2,
+        io_threads: 1,
+        stripe_split_threshold_bytes: 2 * 1024 * 1024,
+        stripe_size_bytes: stripe_size as u64,
+        resume_state: Some(ResumeState {
+            epoch: 1,
+            giant_checkpoints,
+            next_object_id: 100,
+            ..ResumeState::default()
+        }),
+        ..PipelineConfig::default()
+    })
+    .run(
+        &source,
+        email_plan(),
+        Arc::new(ExtractorRegistry::with_builtin_extractors()),
+        gov,
+        sink.clone(),
+        tel,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+
+    let _ = sink.finalize().unwrap();
+    let sums = sink.emitted_summaries();
+    assert_eq!(sums.len(), 1);
+    assert!(
+        sums[0].object_id >= 100,
+        "TOCTOU size mismatch must allocate fresh object_id, got {}",
+        sums[0].object_id
+    );
+    assert_eq!(sums[0].occurrence_count, 5);
+    assert_eq!(sink.inner.indexed_findings().len(), 5);
+    let offs = read_offsets
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    assert!(offs.contains(&0));
+}

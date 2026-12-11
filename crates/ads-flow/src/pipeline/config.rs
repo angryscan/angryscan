@@ -15,7 +15,7 @@ use ads_types::{IncludeRawValues, ReadPlan, compute_key_id};
 
 use crate::watchdog::{CoarseClock, ObjectStallWatchdog};
 
-use super::striping::{ActiveStripeRegistry, striping_slab_size_if_available};
+use super::striping::{ActiveStripeRegistry, striping_slab_size_for_mode};
 
 /// Default number of I/O threads for multi-threaded pipeline runs.
 pub const DEFAULT_IO_THREADS: usize = 2;
@@ -380,8 +380,14 @@ impl<'a> PipelineShared<'a> {
     }
 
     pub(crate) fn try_reserve_io_slab(&self, slab_bytes: u64, arena_cap: u64) -> Option<IoSlabLease> {
+        let allow_single_thread = self
+            .config
+            .resume_state
+            .as_ref()
+            .is_some_and(|rs| !rs.giant_checkpoints.is_empty());
         let stripe_reserve =
-            striping_slab_size_if_available(self.config, &self.plan, arena_cap).unwrap_or(0);
+            striping_slab_size_for_mode(self.config, &self.plan, arena_cap, allow_single_thread)
+                .unwrap_or(0);
         let budget = arena_cap.saturating_sub(stripe_reserve);
 
         let mut cur = self.io_slab_inflight_bytes.load(Ordering::Acquire);

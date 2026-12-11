@@ -212,14 +212,6 @@ impl ActiveStripeRegistry {
 
 /// Returns `Some(slab_size)` when adaptive parallel striping is enabled by config and a single
 /// stripe slab fits within Pool B's `arena_cap`.
-pub(crate) fn striping_slab_size_if_available(
-    config: &PipelineConfig,
-    plan: &ads_detect::DetectionPlan,
-    arena_cap: u64,
-) -> Option<u64> {
-    striping_slab_size_for_mode(config, plan, arena_cap, false)
-}
-
 pub(crate) fn striping_slab_size_for_mode(
     config: &PipelineConfig,
     plan: &ads_detect::DetectionPlan,
@@ -396,7 +388,7 @@ pub(crate) struct StripedObjectState {
     remaining_stripes: AtomicU64,
     abort_state: AtomicU8,
     watermark_byte: AtomicU64,
-    last_checkpoint_watermark: AtomicU64,
+    last_checkpoint_watermark: Mutex<u64>,
     finished_telemetry: AtomicBool,
     telemetry: Arc<TelemetryTracker>,
     pub(crate) active_handle: ActiveObjectHandle,
@@ -458,7 +450,7 @@ impl StripedObjectState {
             remaining_stripes: AtomicU64::new(stripes_remaining),
             abort_state: AtomicU8::new(ABORT_NONE),
             watermark_byte: AtomicU64::new(start_watermark),
-            last_checkpoint_watermark: AtomicU64::new(start_watermark),
+            last_checkpoint_watermark: Mutex::new(start_watermark),
             finished_telemetry: AtomicBool::new(false),
             telemetry,
             active_handle,
@@ -1056,20 +1048,11 @@ fn maybe_record_periodic_checkpoint(
     if flushed_watermark >= state.total_len {
         return Ok(());
     }
-    let prev_ckpt = state.last_checkpoint_watermark.load(Ordering::Acquire);
-    if flushed_watermark / interval <= prev_ckpt / interval {
-        return Ok(());
-    }
-    if state
+    let mut prev_ckpt = state
         .last_checkpoint_watermark
-        .compare_exchange(
-            prev_ckpt,
-            flushed_watermark,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        )
-        .is_err()
-    {
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if flushed_watermark <= *prev_ckpt || flushed_watermark / interval <= *prev_ckpt / interval {
         return Ok(());
     }
     shared.sink.record_giant_file_checkpoint(&GiantFileCheckpoint {
@@ -1081,6 +1064,7 @@ fn maybe_record_periodic_checkpoint(
         findings_count: flushed_findings,
         epoch: shared.active_epoch,
     })?;
+    *prev_ckpt = flushed_watermark;
     Ok(())
 }
 
@@ -1150,7 +1134,11 @@ pub(crate) fn process_stripe(
     }
 
     if state.remaining_stripes.fetch_sub(1, Ordering::AcqRel) == 1 {
-        finalize_striped_object(state, shared, writer, sent_count)
+        if state.abort_code() == ABORT_PAUSE {
+            finalize_paused_striped_object(state, shared, writer, sent_count)
+        } else {
+            finalize_striped_object(state, shared, writer, sent_count)
+        }
     } else {
         Ok((0, sent_count))
     }
@@ -1368,7 +1356,16 @@ fn finalize_striped_object(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::io;
+
+    use ads_detect::{DetectionPlan, DetectionScratch, ScratchBudget};
+    use ads_extract::ExtractorRegistry;
+    use ads_mem::{MemoryGovernor, MemoryPlan, MemoryProfile, PoolCapacities};
+    use ads_sink::{
+        FindingBatch, MemoryBackedResultSink, ObjectScanSummary, ResultSink, ScanLifecycleState,
+        ScanProgressSnapshot, ScanSummary, SinkError, WorkerResultWriter,
+    };
 
     use super::*;
 
@@ -1382,6 +1379,299 @@ mod tests {
         fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> io::Result<usize> {
             Ok(0)
         }
+    }
+
+    struct FilledRaSource(Vec<u8>);
+
+    impl RandomAccessSource for FilledRaSource {
+        fn len(&self) -> u64 {
+            u64::try_from(self.0.len()).unwrap_or(u64::MAX)
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+            let Ok(start) = usize::try_from(offset) else {
+                return Ok(0);
+            };
+            if start >= self.0.len() || buf.is_empty() {
+                return Ok(0);
+            }
+            let n = (self.0.len() - start).min(buf.len());
+            buf[..n].copy_from_slice(&self.0[start..start + n]);
+            Ok(n)
+        }
+    }
+
+    struct CaptureWriter {
+        inner: Box<dyn WorkerResultWriter>,
+        summaries: Arc<Mutex<Vec<ObjectScanSummary>>>,
+    }
+
+    impl WorkerResultWriter for CaptureWriter {
+        fn try_emit_batch(&mut self, batch: FindingBatch) -> Result<(), SinkError> {
+            if !batch.object_summaries.is_empty() {
+                self.summaries
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .extend(batch.object_summaries.iter().cloned());
+            }
+            self.inner.try_emit_batch(batch)
+        }
+
+        fn emit_batch(&mut self, batch: FindingBatch) -> Result<(), SinkError> {
+            if !batch.object_summaries.is_empty() {
+                self.summaries
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .extend(batch.object_summaries.iter().cloned());
+            }
+            self.inner.emit_batch(batch)
+        }
+
+        fn flush(&mut self) -> Result<(), SinkError> {
+            self.inner.flush()
+        }
+    }
+
+    struct CaptureSinkShared {
+        inner: MemoryBackedResultSink,
+        checkpoints: Arc<Mutex<Vec<GiantFileCheckpoint>>>,
+        summaries: Arc<Mutex<Vec<ObjectScanSummary>>>,
+    }
+
+    impl ResultSink for CaptureSinkShared {
+        fn open_worker_writer(
+            &self,
+            worker_id: usize,
+        ) -> Result<Box<dyn WorkerResultWriter>, SinkError> {
+            Ok(Box::new(CaptureWriter {
+                inner: self.inner.open_worker_writer(worker_id)?,
+                summaries: Arc::clone(&self.summaries),
+            }))
+        }
+
+        fn report_plugin_fault(&self, fault: PluginFaultSummary) -> Result<(), SinkError> {
+            self.inner.report_plugin_fault(fault)
+        }
+
+        fn progress_snapshot(&self) -> ScanProgressSnapshot {
+            self.inner.progress_snapshot()
+        }
+
+        fn finalize(&self) -> Result<ScanSummary, SinkError> {
+            self.inner.finalize()
+        }
+
+        fn close(&self) {
+            self.inner.close();
+        }
+
+        fn record_giant_file_checkpoint(
+            &self,
+            checkpoint: &GiantFileCheckpoint,
+        ) -> Result<(), SinkError> {
+            self.checkpoints
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(checkpoint.clone());
+            self.inner.record_giant_file_checkpoint(checkpoint)
+        }
+
+        fn discard_staged_object(&self, object_id: u64) -> Result<(), SinkError> {
+            self.inner.discard_staged_object(object_id)
+        }
+
+        fn record_state_transition(&self, state: ScanLifecycleState) -> Result<(), SinkError> {
+            self.inner.record_state_transition(state)
+        }
+    }
+
+    struct PauseRaceTestEnv {
+        governor: Arc<MemoryGovernor>,
+        telemetry: Arc<TelemetryTracker>,
+        checkpoints: Arc<Mutex<Vec<GiantFileCheckpoint>>>,
+        summaries: Arc<Mutex<Vec<ObjectScanSummary>>>,
+        sink: Arc<dyn ResultSink>,
+        plan: Arc<DetectionPlan>,
+        registry: Arc<ExtractorRegistry>,
+        state: Arc<StripedObjectState>,
+    }
+
+    fn make_pause_race_test_env(total_len: u64, stripe_size: u64) -> PauseRaceTestEnv {
+        let caps = PoolCapacities {
+            compute_scratch: 8 * 1024 * 1024,
+            chunk_slab_arena: 8 * 1024 * 1024,
+            container_state: 4 * 1024 * 1024,
+            findings_stream: 4 * 1024 * 1024,
+        };
+        let total = caps.compute_scratch
+            + caps.chunk_slab_arena
+            + caps.container_state
+            + caps.findings_stream;
+        let governor = Arc::new(MemoryGovernor::from_plan(MemoryPlan {
+            profile: MemoryProfile::Balanced,
+            host_ram_bytes: 64 * 1024 * 1024,
+            cgroup_v2_max_bytes: None,
+            effective_ceiling_bytes: 64 * 1024 * 1024,
+            total_budget_bytes: total,
+            pools: caps,
+            container_admission_slots: 2,
+            cpu_threads: 2,
+            io_threads: 1,
+        }));
+        let telemetry = Arc::new(TelemetryTracker::new());
+        let checkpoints = Arc::new(Mutex::new(Vec::new()));
+        let summaries = Arc::new(Mutex::new(Vec::new()));
+        let sink: Arc<dyn ResultSink> = Arc::new(CaptureSinkShared {
+            inner: MemoryBackedResultSink::with_telemetry(
+                Arc::clone(&governor),
+                Arc::clone(&telemetry),
+            ),
+            checkpoints: Arc::clone(&checkpoints),
+            summaries: Arc::clone(&summaries),
+        });
+        let plan = Arc::new(
+            DetectionPlan::from_sources(std::iter::empty(), &BTreeSet::new()).expect("empty plan"),
+        );
+        let registry = Arc::new(ExtractorRegistry::with_builtin_extractors());
+
+        let data = vec![b' '; usize::try_from(total_len).unwrap()];
+        let obj = DiscoveredObject {
+            uri: String::from("mem://pause_race.txt"),
+            source_id: String::from("mem"),
+            file_name: Some(String::from("pause_race.txt")),
+            extension: Some(String::from("txt")),
+            mime_hint: None,
+            total_bytes: total_len,
+            source_fingerprint: None,
+            opaque_key: String::from("pause_race"),
+        };
+        telemetry.record_discovered(total_len);
+        telemetry.record_selected(total_len);
+
+        let slots = Arc::new(ActiveStripeSlots::new(2));
+        {
+            let mut active = slots.active.lock().unwrap_or_else(PoisonError::into_inner);
+            *active += 1;
+        }
+        let guard = ActiveStripeSlotGuard {
+            slots: Arc::clone(&slots),
+        };
+        let state = StripedObjectState::new(
+            1,
+            obj,
+            Arc::new(FilledRaSource(data)),
+            total_len,
+            0,
+            stripe_size,
+            Arc::clone(&telemetry),
+            guard,
+            None,
+            None,
+        );
+
+        PauseRaceTestEnv {
+            governor,
+            telemetry,
+            checkpoints,
+            summaries,
+            sink,
+            plan,
+            registry,
+            state,
+        }
+    }
+
+    #[test]
+    fn process_stripe_last_stripe_under_abort_pause_records_checkpoint_instead_of_terminal_summary()
+    {
+        let stripe_size = 512 * 1024u64;
+        let total_len = 6 * stripe_size;
+        let env = make_pause_race_test_env(total_len, stripe_size);
+
+        let cfg_pausing = PipelineConfig {
+            cpu_threads: 2,
+            io_threads: 1,
+            stripe_size_bytes: stripe_size,
+            pause_signal: Some(Arc::new(AtomicBool::new(true))),
+            ..PipelineConfig::default()
+        };
+        let shared_pausing = PipelineShared::new(
+            &cfg_pausing,
+            Arc::clone(&env.plan),
+            Arc::clone(&env.registry),
+            Arc::clone(&env.governor),
+            Arc::clone(&env.sink),
+            Arc::clone(&env.telemetry),
+            Arc::new(AtomicBool::new(false)),
+            false,
+        );
+        shared_pausing
+            .active_stripes
+            .register(Arc::clone(&env.state));
+
+        let cfg_not_pausing = PipelineConfig {
+            cpu_threads: 2,
+            io_threads: 1,
+            stripe_size_bytes: stripe_size,
+            pause_signal: Some(Arc::new(AtomicBool::new(false))),
+            ..PipelineConfig::default()
+        };
+        let shared_not_pausing = PipelineShared::new(
+            &cfg_not_pausing,
+            Arc::clone(&env.plan),
+            Arc::clone(&env.registry),
+            Arc::clone(&env.governor),
+            Arc::clone(&env.sink),
+            Arc::clone(&env.telemetry),
+            Arc::new(AtomicBool::new(false)),
+            false,
+        );
+
+        assert_eq!(env.state.claim_next_stripe(None), Some(0));
+        assert_eq!(env.state.claim_next_stripe(None), Some(1));
+
+        let mut scratch_b = DetectionScratch::new(&env.plan, ScratchBudget::new(1024 * 1024).unwrap())
+            .expect("scratch b");
+        let mut writer_b = env.sink.open_worker_writer(1).expect("writer b");
+        let (objs_b, _) = process_stripe(
+            &env.state,
+            1,
+            &shared_pausing,
+            &mut scratch_b,
+            writer_b.as_mut(),
+        )
+        .expect("worker b");
+        assert_eq!(objs_b, 0);
+
+        let mut scratch_a = DetectionScratch::new(&env.plan, ScratchBudget::new(1024 * 1024).unwrap())
+            .expect("scratch a");
+        let mut writer_a = env.sink.open_worker_writer(0).expect("writer a");
+        let (objs_a, _) = process_stripe(
+            &env.state,
+            0,
+            &shared_not_pausing,
+            &mut scratch_a,
+            writer_a.as_mut(),
+        )
+        .expect("worker a");
+        assert_eq!(objs_a, 0);
+
+        let emitted = env
+            .summaries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert!(
+            emitted.is_empty(),
+            "raced paused giant file must NOT emit terminal ObjectScanSummary, got {emitted:?}"
+        );
+        let recorded = env
+            .checkpoints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert_eq!(recorded.len(), 1, "expected GiantFileCheckpoint, got {recorded:?}");
+        assert!(recorded[0].watermark_byte > 0 && recorded[0].watermark_byte < total_len);
     }
 
     #[test]
