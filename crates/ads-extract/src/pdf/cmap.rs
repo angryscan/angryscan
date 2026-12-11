@@ -19,6 +19,7 @@ const MAX_CMAP_TOKENS: usize = 524_288;
 const MAX_CMAP_STEPS: usize = 1_048_576;
 const MAX_CMAP_DST_BYTES: usize = 512;
 const MAX_CMAP_STRING_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CODESPACE_RANGES: usize = 256;
 
 /// Decodes raw PDF string character codes into UTF-8 text.
 #[derive(Debug, Clone)]
@@ -391,7 +392,8 @@ fn parse_tounicode_cmap(
         code_lengths.sort_by_key(|&len| if len == 2 { 0 } else { len });
     }
 
-    codespace_ranges.sort_by_key(|&(len, _, _)| len);
+    codespace_ranges.sort_unstable();
+    codespace_ranges.dedup();
 
     Ok(ToUnicodeMap {
         codespace_ranges,
@@ -421,6 +423,9 @@ fn parse_codespacerange_section(
         let len_usize = lo_b.len();
         let len = u8::try_from(len_usize).map_err(|_| CmapError::Invalid)?;
         if (0..len_usize).all(|k| lo_b[k] <= hi_b[k]) {
+            if out.len() >= MAX_CODESPACE_RANGES {
+                return Err(CmapError::Invalid);
+            }
             let mut lo = [0u8; 4];
             let mut hi = [0u8; 4];
             lo[..len_usize].copy_from_slice(&lo_b);

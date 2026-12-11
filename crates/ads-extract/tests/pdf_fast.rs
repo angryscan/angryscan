@@ -2822,3 +2822,66 @@ fn gate7_review_f3_cmap_oversized_bfrange_dst_escalates_without_oom() {
         ExtractOutcome::Escalate(EscalateReason::UnmappableFont(_))
     ));
 }
+
+#[test]
+fn gate7b_f1_cmap_excess_codespace_ranges_escalate_and_duplicates_dedup() {
+    let ext = PdfFastExtractor::new();
+    let ctx = ExtractContext::new(test_governor());
+
+    let build_pdf_with_codespace = |ranges: &str| -> Vec<u8> {
+        let cmap = format!(
+            "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n\
+             begincodespacerange\n{ranges}endcodespacerange\n\
+             1 beginbfchar\n<0001> <0041>\nendbfchar\nendcmap\n"
+        );
+        let mut pdf = PdfBuilder::new();
+        let root = pdf.alloc();
+        let pages = pdf.alloc();
+        let tu = pdf.add(make_stream_obj(cmap.as_bytes(), false));
+        let font = pdf.add(format!(
+            "<< /Type /Font /Subtype /Type0 /BaseFont /CodespaceTest /Encoding /Identity-H /ToUnicode {tu} 0 R >>"
+        ));
+        let cid = pdf.add(make_stream_obj(b"BT /F1 12 Tf <0001> Tj ET", false));
+        let pid = pdf.add(format!(
+            "<< /Type /Page /Parent {pages} 0 R /Resources << /Font << /F1 {font} 0 R >> >> /Contents {cid} 0 R >>"
+        ));
+        pdf.set(pages, format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"));
+        pdf.set(root, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
+        pdf.build_classic(root, None)
+    };
+
+    // 1. > 256 codespace ranges (300 entries + valid bfchar) must escalate UnmappableFont before commit
+    {
+        let ranges = "<FFFF> <FFFF>\n".repeat(300);
+        let bytes = build_pdf_with_codespace(&ranges);
+        let mut sink = CapturingSink::default();
+        let mut emitter = AttemptEmitter::new(&mut sink, None);
+        let out = ext
+            .extract(&mut ExtractInput::from_slice(&bytes), &ctx, &mut emitter)
+            .expect("excess codespace ranges escalate");
+        assert!(
+            matches!(out, ExtractOutcome::Escalate(EscalateReason::UnmappableFont(_))),
+            "expected Escalate(UnmappableFont), got {out:?}"
+        );
+        assert!(!emitter.is_committed());
+        assert_eq!(sink.total_events, 0);
+    }
+
+    // 2. <= 256 duplicate codespace ranges deduplicate and decode text cleanly
+    {
+        let mut ranges = "<FFFF> <FFFF>\n".repeat(200);
+        ranges.push_str(&"<0000> <FFFF>\n".repeat(56));
+        let bytes = build_pdf_with_codespace(&ranges);
+        let mut sink = CapturingSink::default();
+        let mut emitter = AttemptEmitter::new(&mut sink, None);
+        let out = ext
+            .extract(&mut ExtractInput::from_slice(&bytes), &ctx, &mut emitter)
+            .expect("<= 256 duplicate codespace ranges succeed");
+        assert!(matches!(out, ExtractOutcome::Completed { .. }));
+        assert!(
+            sink.chunks.iter().any(|c| c.0 == "A"),
+            "expected decoded 'A', got {:?}",
+            sink.chunks
+        );
+    }
+}
