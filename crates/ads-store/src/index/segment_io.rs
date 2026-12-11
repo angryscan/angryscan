@@ -23,6 +23,14 @@ const MAX_SKIP_REASON_CBOR_BYTES: u32 = 16 * 1024 * 1024;
 impl FrozenSegment {
     /// Atomically serializes this segment to `path` with CRC32C verification, returning the payload CRC32C.
     pub fn serialize_to_file(&self, path: &Path) -> Result<u32, SinkError> {
+        self.serialize_to_file_impl(path, true)
+    }
+
+    pub(crate) fn serialize_to_file_no_dir_sync(&self, path: &Path) -> Result<u32, SinkError> {
+        self.serialize_to_file_impl(path, false)
+    }
+
+    fn serialize_to_file_impl(&self, path: &Path, sync_parent: bool) -> Result<u32, SinkError> {
         let parent = path
             .parent()
             .ok_or_else(|| SinkError::Io(String::from("segment path has no parent")))?;
@@ -49,7 +57,9 @@ impl FrozenSegment {
         tmp.as_file_mut().seek(SeekFrom::Start(0))?;
         tmp.as_file_mut().write_all(&header)?;
         persist_temp_file(tmp, path)?;
-        sync_dir(parent);
+        if sync_parent {
+            sync_dir(parent);
+        }
         Ok(crc)
     }
 

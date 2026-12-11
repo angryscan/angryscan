@@ -18,6 +18,7 @@ const DIR_REGISTRY_VERSION: u32 = 1;
 const DIR_REGISTRY_HEADER_LEN: usize = 16;
 const MAX_DIR_STRING_BYTES: u32 = 1024 * 1024;
 const MAX_DIR_NODES: u32 = 16 * 1024 * 1024;
+const MIN_DIR_NODE_ENCODED_BYTES: usize = 140;
 
 /// Aggregated object/byte/finding counters for a directory (direct or subtree).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -162,7 +163,12 @@ impl DirRegistry {
         let mut cur_id = 0u32;
 
         for (name, full_path) in segments {
-            if let Some(&existing) = self.child_lookup.get(&(cur_id, name.clone())) {
+            let lookup_key = if cur_id == 0 {
+                full_path.clone()
+            } else {
+                name.clone()
+            };
+            if let Some(&existing) = self.child_lookup.get(&(cur_id, lookup_key.clone())) {
                 cur_id = existing;
                 continue;
             }
@@ -174,7 +180,7 @@ impl DirRegistry {
             let node = DirNode {
                 dir_id: new_id,
                 parent_id: Some(cur_id),
-                name: name.clone(),
+                name,
                 full_path: full_path.clone(),
                 children: Vec::new(),
                 euler_in: 0,
@@ -191,7 +197,7 @@ impl DirRegistry {
 
             self.nodes.push(node);
             self.nodes[cur_id as usize].children.push(new_id);
-            self.child_lookup.insert((cur_id, name), new_id);
+            self.child_lookup.insert((cur_id, lookup_key), new_id);
             self.path_lookup.entry(full_path).or_insert(new_id);
             self.euler_dirty = true;
             cur_id = new_id;
@@ -309,6 +315,19 @@ impl DirRegistry {
 
     /// Atomically serializes `DirRegistry` to `path` with CRC32C verification, returning the payload CRC32C.
     pub fn serialize_to_file(&self, path: &Path) -> Result<u32, SinkError> {
+        self.serialize_to_file_impl(path, true)
+    }
+
+    pub(crate) fn serialize_to_file_no_dir_sync(&self, path: &Path) -> Result<u32, SinkError> {
+        self.serialize_to_file_impl(path, false)
+    }
+
+    fn serialize_to_file_impl(&self, path: &Path, sync_parent: bool) -> Result<u32, SinkError> {
+        if self.euler_dirty {
+            return Err(SinkError::Io(String::from(
+                "cannot serialize DirRegistry while Euler intervals are dirty",
+            )));
+        }
         let parent = path
             .parent()
             .ok_or_else(|| SinkError::Io(String::from("dir_registry path has no parent")))?;
@@ -367,7 +386,9 @@ impl DirRegistry {
         tmp.as_file_mut().seek(SeekFrom::Start(0))?;
         tmp.as_file_mut().write_all(&header)?;
         persist_temp_file(tmp, path)?;
-        sync_dir(parent);
+        if sync_parent {
+            sync_dir(parent);
+        }
         Ok(crc)
     }
 
@@ -406,7 +427,10 @@ impl DirRegistry {
 
         let mut cursor = PayloadCursor::new(&payload);
         let node_count = cursor.read_u32()?;
-        if node_count == 0 || node_count > MAX_DIR_NODES {
+        if node_count == 0
+            || node_count > MAX_DIR_NODES
+            || (node_count as usize) > cursor.remaining() / MIN_DIR_NODE_ENCODED_BYTES
+        {
             return Err(SinkError::Io(format!(
                 "invalid dir_registry node_count {node_count}"
             )));
@@ -429,7 +453,12 @@ impl DirRegistry {
         let mut path_lookup = HashMap::with_capacity(nodes.len());
         for node in &nodes {
             if let Some(pid) = node.parent_id {
-                child_lookup.insert((pid, node.name.clone()), node.dir_id);
+                let lookup_key = if pid == 0 {
+                    node.full_path.clone()
+                } else {
+                    node.name.clone()
+                };
+                child_lookup.insert((pid, lookup_key), node.dir_id);
             }
             path_lookup.entry(node.full_path.clone()).or_insert(node.dir_id);
         }
@@ -538,6 +567,48 @@ fn validate_dir_tree(nodes: &[DirNode]) -> Result<(), SinkError> {
         return Err(SinkError::Io(String::from(
             "orphan node missing from parent children in dir_registry.bin",
         )));
+    }
+    if nodes.is_empty() {
+        return Err(SinkError::Io(String::from(
+            "empty node list in dir_registry.bin",
+        )));
+    }
+
+    let mut timer = 0u32;
+    let mut stack: Vec<(u32, usize)> = Vec::with_capacity(64);
+    if nodes[0].euler_in != timer {
+        return Err(SinkError::Io(format!(
+            "invalid euler_in {} for root dir_id 0 (expected {timer})",
+            nodes[0].euler_in
+        )));
+    }
+    timer = timer.saturating_add(1);
+    stack.push((0, 0));
+
+    while let Some((node_id, child_idx)) = stack.last_mut() {
+        let nid = *node_id as usize;
+        if *child_idx < nodes[nid].children.len() {
+            let child_id = nodes[nid].children[*child_idx];
+            *child_idx += 1;
+            let cid = child_id as usize;
+            if nodes[cid].euler_in != timer {
+                return Err(SinkError::Io(format!(
+                    "invalid euler_in {} for dir_id {child_id} (expected {timer})",
+                    nodes[cid].euler_in
+                )));
+            }
+            timer = timer.saturating_add(1);
+            stack.push((child_id, 0));
+        } else {
+            let expected_out = timer.saturating_sub(1);
+            if nodes[nid].euler_out != expected_out {
+                return Err(SinkError::Io(format!(
+                    "invalid euler_out {} for dir_id {node_id} (expected {expected_out})",
+                    nodes[nid].euler_out
+                )));
+            }
+            stack.pop();
+        }
     }
     Ok(())
 }

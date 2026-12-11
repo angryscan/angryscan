@@ -167,6 +167,7 @@ impl StoreWorkerWriter {
 
             let mut should_publish = false;
             for summary in object_summaries {
+                runtime.validate_commit_object(&summary)?;
                 let occ_refs = runtime
                     .staged_occ_refs
                     .get(&summary.object_id)

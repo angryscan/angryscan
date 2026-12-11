@@ -1,6 +1,6 @@
 //! `ScanStore` (`ResultSink` implementation, `open_for_resume`, and state exports).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -40,6 +40,20 @@ pub use crate::worker::StoreWorkerWriter;
 
 const READONLY_GOVERNOR_RAM_BYTES: u64 = 64 * 1024 * 1024;
 const SUBDIRS: [&str; 5] = ["ledger", "occ", "runs", "distinct", "index"];
+
+fn count_indexed_rows(records: &[WalRecord]) -> usize {
+    let mut seen_objects = HashSet::new();
+    let mut count = 0usize;
+    for record in records {
+        if let WalRecord::ObjectCheckpoint { summary, .. } = record
+            && seen_objects.insert(summary.object_id)
+            && summary.status.is_indexed()
+        {
+            count = count.saturating_add(1);
+        }
+    }
+    count
+}
 
 fn validate_scan_ulid(scan_ulid: &str) -> Result<(), SinkError> {
     if scan_ulid.is_empty() || scan_ulid.len() > 128 {
@@ -163,6 +177,7 @@ impl ScanStore {
                 meta: Mutex::new(meta),
                 runtime: Mutex::new(runtime),
                 wal: Some(Mutex::new(wal)),
+                index_io_lock: Mutex::new(()),
                 active_distinct_buffers: Mutex::new(Vec::new()),
                 blocking_acquire_waiters: AtomicUsize::new(0),
             }),
@@ -178,28 +193,19 @@ impl ScanStore {
         let replay = replay_wal_readonly(&wal_path)?;
 
         let preloaded = try_load_index_from_dir(&index_dir, replay.valid_len);
-        let (runtime, live_index_snap, loaded_index_from_disk) = if let Some(snap) = preloaded {
-            let runtime = RuntimeState::from_wal_records(replay.records);
-            if snap.total_rows as usize == runtime.row_id_to_object_id.len() {
-                (runtime, snap, true)
-            } else {
-                let fresh_replay = replay_wal_readonly(&wal_path)?;
+        let (live_index_snap, loaded_index_from_disk) = match preloaded {
+            Some(snap) if snap.total_rows as usize == count_indexed_rows(&replay.records) => {
+                (snap, true)
+            }
+            _ => {
                 let mut builder = LiveIndexBuilder::rebuild_from_wal_records(
-                    &fresh_replay.records,
+                    &replay.records,
                     &meta.detector_manifest,
                 )?;
-                let rebuilt = builder.build_snapshot();
-                (runtime, rebuilt, false)
+                (builder.build_snapshot(), false)
             }
-        } else {
-            let mut builder = LiveIndexBuilder::rebuild_from_wal_records(
-                &replay.records,
-                &meta.detector_manifest,
-            )?;
-            let rebuilt = builder.build_snapshot();
-            let runtime = RuntimeState::from_wal_records(replay.records);
-            (runtime, rebuilt, false)
         };
+        let runtime = RuntimeState::from_wal_records(replay.records);
 
         let occ_dir = scan_dir.join("occ");
         let runs_dir = scan_dir.join("runs");
@@ -241,6 +247,7 @@ impl ScanStore {
                 meta: Mutex::new(meta),
                 runtime: Mutex::new(runtime),
                 wal: None,
+                index_io_lock: Mutex::new(()),
                 active_distinct_buffers: Mutex::new(Vec::new()),
                 blocking_acquire_waiters: AtomicUsize::new(0),
             }),
@@ -354,6 +361,7 @@ impl ScanStore {
                 meta: Mutex::new(meta),
                 runtime: Mutex::new(runtime),
                 wal: Some(Mutex::new(wal)),
+                index_io_lock: Mutex::new(()),
                 active_distinct_buffers: Mutex::new(Vec::new()),
                 blocking_acquire_waiters: AtomicUsize::new(0),
             }),

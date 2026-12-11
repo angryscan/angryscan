@@ -56,7 +56,7 @@ pub(crate) fn save_index_to_dir(
 
     for (seg_idx, seg) in snapshot.iter_segments() {
         let seg_path = index_dir.join(format!("seg_{seg_idx:04}.bin"));
-        let crc = seg.serialize_to_file(&seg_path)?;
+        let crc = seg.serialize_to_file_no_dir_sync(&seg_path)?;
         segment_crcs.push(crc);
         segment_rows.push(seg.len);
     }
@@ -75,7 +75,9 @@ pub(crate) fn save_index_to_dir(
     }
 
     let dir_path = index_dir.join("dir_registry.bin");
-    let dir_registry_crc32c = snapshot.dir_registry.serialize_to_file(&dir_path)?;
+    let dir_registry_crc32c = snapshot
+        .dir_registry
+        .serialize_to_file_no_dir_sync(&dir_path)?;
 
     let manifest = IndexManifest {
         schema_version: INDEX_MANIFEST_SCHEMA_VERSION,

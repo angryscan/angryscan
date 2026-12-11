@@ -182,11 +182,32 @@ impl LiveIndexBuilder {
         Ok(builder)
     }
 
+    /// Validates that `summary` can be pushed without exceeding dictionary or segment limits.
+    pub(crate) fn validate_push_object(&self, summary: &ObjectScanSummary) -> Result<(), SinkError> {
+        if !summary.status.is_indexed() {
+            return Ok(());
+        }
+        if let Some(fmt) = summary.format.as_deref() {
+            self.format_dict.ensure_can_intern(fmt)?;
+        }
+        if let Some(src) = summary.source_id.as_deref() {
+            self.source_dict.ensure_can_intern(src)?;
+        }
+        self.tail.validate_push_row(summary)?;
+        if self.tail.len() + 1 >= SEGMENT_CAPACITY {
+            u32::try_from(self.frozen_segments.len() + 1)
+                .map_err(|_| SinkError::Io(String::from("segment count exceeds u32")))?;
+        }
+        Ok(())
+    }
+
     /// Records a newly committed [`ObjectScanSummary`].
     ///
     /// Returns `Ok(true)` if a new `IndexSnapshot` should be published now (either because
     /// a `65 536`-row segment just froze or because [`LIVE_PUBLISH_INTERVAL`] elapsed).
     pub(crate) fn push_object(&mut self, summary: &ObjectScanSummary) -> Result<bool, SinkError> {
+        self.validate_push_object(summary)?;
+
         let dir_id = self.dir_registry.record_object(
             &summary.uri,
             summary.status,
@@ -271,4 +292,49 @@ fn build_detector_meta(
         map.insert(entry.detector_id, (cat_id, entry.severity));
     }
     Ok(map)
+}
+
+#[cfg(test)]
+mod tests {
+    use ads_sink::{ObjectScanSummary, ObjectStatus};
+
+    use super::*;
+
+    #[test]
+    fn push_object_validates_before_mutating_dir_registry_dicts_or_dirty() {
+        let mut builder = LiveIndexBuilder::new(&[]).expect("builder");
+        for i in 0..u16::MAX as usize {
+            builder
+                .source_dict
+                .intern(&format!("src_{i}"))
+                .expect("intern source");
+        }
+        assert!(!builder.is_dirty());
+        let initial_nodes = builder.dir_registry.len();
+        let initial_objects = builder.dir_registry.root().total_objects;
+        let initial_formats = builder.format_dict.len();
+        let initial_sources = builder.source_dict.len();
+
+        let mut summary =
+            ObjectScanSummary::new(1, "file:///atomic/fail/a.txt", ObjectStatus::Affected);
+        summary.format = Some(String::from("new_format_must_not_intern"));
+        summary.source_id = Some(String::from("src_overflow"));
+
+        assert!(builder.validate_push_object(&summary).is_err());
+        assert!(builder.push_object(&summary).is_err());
+
+        assert!(!builder.is_dirty());
+        assert_eq!(builder.dir_registry.len(), initial_nodes);
+        assert_eq!(builder.dir_registry.root().total_objects, initial_objects);
+        assert_eq!(builder.format_dict.len(), initial_formats);
+        assert_eq!(builder.source_dict.len(), initial_sources);
+        assert_eq!(builder.total_rows, 0);
+
+        // Existing source_id still validates and succeeds.
+        summary.source_id = Some(String::from("src_0"));
+        assert!(builder.validate_push_object(&summary).is_ok());
+        assert!(builder.push_object(&summary).is_ok());
+        assert!(builder.is_dirty());
+        assert_eq!(builder.total_rows, 1);
+    }
 }

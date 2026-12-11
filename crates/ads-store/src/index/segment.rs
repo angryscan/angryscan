@@ -56,18 +56,23 @@ impl StringDict {
         Ok(Self { strings, lookup })
     }
 
+    /// Checks whether `value` can be interned without exceeding `StringDict` capacity.
+    pub(crate) fn ensure_can_intern(&self, value: &str) -> Result<(), SinkError> {
+        if !self.lookup.contains_key(value) && self.strings.len() >= usize::from(UNSET_DICT_ID) {
+            return Err(SinkError::Io(String::from(
+                "StringDict capacity exceeded (max 65535 distinct values)",
+            )));
+        }
+        Ok(())
+    }
+
     /// Interns `value`, returning its dense `u16` identifier.
     pub fn intern(&mut self, value: &str) -> Result<u16, SinkError> {
         if let Some(&id) = self.lookup.get(value) {
             return Ok(id);
         }
-        let idx = self.strings.len();
-        if idx >= usize::from(UNSET_DICT_ID) {
-            return Err(SinkError::Io(String::from(
-                "StringDict capacity exceeded (max 65535 distinct values)",
-            )));
-        }
-        let id = u16::try_from(idx)
+        self.ensure_can_intern(value)?;
+        let id = u16::try_from(self.strings.len())
             .map_err(|_| SinkError::Io(String::from("StringDict index exceeds u16")))?;
         let owned = String::from(value);
         self.strings.push(owned.clone());
@@ -327,12 +332,41 @@ impl SegmentBuilder {
         }
     }
 
+    pub(crate) const fn len(&self) -> usize {
+        self.inner.len as usize
+    }
+
     pub(crate) const fn is_empty(&self) -> bool {
         self.inner.len == 0
     }
 
     pub(crate) const fn is_full(&self) -> bool {
         self.inner.len as usize >= SEGMENT_CAPACITY
+    }
+
+    pub(crate) fn validate_push_row(&self, summary: &ObjectScanSummary) -> Result<(), SinkError> {
+        self.checked_row_ends(summary).map(|_| ())
+    }
+
+    fn checked_row_ends(&self, summary: &ObjectScanSummary) -> Result<(u32, u32), SinkError> {
+        if self.inner.len as usize >= SEGMENT_CAPACITY {
+            return Err(SinkError::Io(String::from("SegmentBuilder is already full")));
+        }
+        let uri_end = self
+            .inner
+            .uri_bytes
+            .len()
+            .checked_add(summary.uri.len())
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| SinkError::Io(String::from("segment uri_bytes exceeded u32::MAX")))?;
+        let det_end = self
+            .inner
+            .detector_ids
+            .len()
+            .checked_add(summary.detector_ids.len())
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| SinkError::Io(String::from("segment detector_ids exceeded u32::MAX")))?;
+        Ok((uri_end, det_end))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -345,20 +379,8 @@ impl SegmentBuilder {
         detector_meta: &HashMap<DetectorId, (u16, Severity)>,
     ) -> Result<u32, SinkError> {
         let local_row = self.inner.len;
-        if local_row as usize >= SEGMENT_CAPACITY {
-            return Err(SinkError::Io(String::from("SegmentBuilder is already full")));
-        }
-
+        let (new_uri_end, new_det_end) = self.checked_row_ends(summary)?;
         let uri_bytes = summary.uri.as_bytes();
-        let new_uri_end = u32::try_from(self.inner.uri_bytes.len().saturating_add(uri_bytes.len()))
-            .map_err(|_| SinkError::Io(String::from("segment uri_bytes exceeded u32::MAX")))?;
-        let new_det_end = u32::try_from(
-            self.inner
-                .detector_ids
-                .len()
-                .saturating_add(summary.detector_ids.len()),
-        )
-        .map_err(|_| SinkError::Io(String::from("segment detector_ids exceeded u32::MAX")))?;
 
         self.inner.object_ids.push(summary.object_id);
         self.inner.uri_bytes.extend_from_slice(uri_bytes);

@@ -937,3 +937,298 @@ fn binary_validation_rejects_truncated_facets_cycles_and_invalid_utf8_boundaries
     fs::write(&bad_utf8_path, &bad_utf8).expect("write bad utf8 seg");
     assert!(FrozenSegment::deserialize_from_file(&bad_utf8_path).is_err());
 }
+
+#[test]
+fn dir_registry_rejects_oversized_node_count_without_oom_and_rebuilds_from_wal() {
+    let tmp = TempDir::new().expect("tempdir");
+    let bad_path = tmp.path().join("oversized_dir_registry.bin");
+
+    // 20-byte file with valid CRC32C and node_count = 16_777_216 (would OOM ~3.5 GiB without guard).
+    let payload = 16_777_216u32.to_le_bytes();
+    let crc = crc32c::crc32c(&payload);
+    let mut bytes = Vec::with_capacity(20);
+    bytes.extend_from_slice(b"ADSIDIR1");
+    bytes.extend_from_slice(&1u32.to_le_bytes());
+    bytes.extend_from_slice(&crc.to_le_bytes());
+    bytes.extend_from_slice(&payload);
+    fs::write(&bad_path, &bytes).expect("write oversized dir_registry");
+
+    let err = DirRegistry::deserialize_from_file(&bad_path)
+        .expect_err("oversized node_count must fail before allocation");
+    assert!(
+        err.to_string().contains("invalid dir_registry node_count"),
+        "unexpected error: {err}"
+    );
+
+    // Verify try_load_index_from_dir falls back to WAL rebuild even if manifest CRC matches crafted file.
+    let store = ScanStore::create(
+        tmp.path(),
+        make_config_with_detectors(make_detector_manifest()),
+        make_governor(16 * MIB),
+    )
+    .expect("create store");
+    let scan_dir = store.scan_dir().to_path_buf();
+    let mut writer = store.open_worker_writer(0).expect("worker");
+    let mut s1 = ObjectScanSummary::new(1, "file:///oom/a.txt", ObjectStatus::Affected);
+    s1.detector_ids = vec![DetectorId(0)];
+    s1.max_severity = Some(Severity::High);
+    s1.occurrence_count = 1;
+    writer
+        .emit_batch(FindingBatch::new(
+            vec![make_finding(1, 0, 0x11)],
+            vec![s1],
+            Vec::new(),
+        ))
+        .expect("emit");
+    writer.flush().expect("flush");
+    drop(writer);
+    store.finalize().expect("finalize");
+    store.close();
+    drop(store);
+
+    fs::write(scan_dir.join("index").join("dir_registry.bin"), &bytes).expect("overwrite dir_registry");
+    let manifest_path = scan_dir.join("index").join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest_path).expect("read manifest")).expect("json");
+    manifest["dir_registry_crc32c"] = serde_json::json!(crc);
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).expect("serialize manifest"),
+    )
+    .expect("write manifest");
+
+    let reopened = ScanStore::open_readonly(&scan_dir).expect("open_readonly");
+    assert!(!reopened.loaded_index_from_disk());
+    assert_eq!(reopened.live_index_snapshot().total_rows, 1);
+    assert_eq!(
+        reopened
+            .live_index_snapshot()
+            .dir_registry
+            .find_by_path("/oom"),
+        Some(1)
+    );
+}
+
+#[test]
+fn format_dict_overflow_fails_before_wal_append_and_preserves_resume() {
+    const MAX_DICT: usize = u16::MAX as usize;
+    const MAX_DICT_U32: u32 = u16::MAX as u32;
+    const BATCH: usize = 1024;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let store = ScanStore::create(
+        tmp.path(),
+        make_config_with_detectors(make_detector_manifest()),
+        make_governor(16 * MIB),
+    )
+    .expect("create store");
+    let scan_dir = store.scan_dir().to_path_buf();
+    let mut writer = store.open_worker_writer(0).expect("worker");
+
+    for start in (0..MAX_DICT).step_by(BATCH) {
+        let end = (start + BATCH).min(MAX_DICT);
+        let mut summaries = Vec::with_capacity(end - start);
+        for i in start..end {
+            let mut s = ObjectScanSummary::new(
+                i as u64 + 1,
+                format!("file:///dict/obj_{i}.dat"),
+                ObjectStatus::Skipped,
+            );
+            s.skip_reason = Some(SkipReason::BinaryUnsupported);
+            s.format = Some(format!("fmt_{i}"));
+            summaries.push(s);
+        }
+        writer
+            .emit_batch(FindingBatch::new(Vec::new(), summaries, Vec::new()))
+            .expect("emit within StringDict capacity");
+    }
+
+    let mut overflow = ObjectScanSummary::new(
+        MAX_DICT as u64 + 1,
+        "file:///dict/overflow.dat",
+        ObjectStatus::Skipped,
+    );
+    overflow.skip_reason = Some(SkipReason::BinaryUnsupported);
+    overflow.format = Some(String::from("fmt_overflow"));
+    let err = writer
+        .emit_batch(FindingBatch::new(Vec::new(), vec![overflow], Vec::new()))
+        .expect_err("65536th distinct format must fail");
+    assert!(err.to_string().contains("StringDict"));
+
+    writer.flush().expect("flush");
+    drop(writer);
+    store.close();
+    drop(store);
+
+    let ro = ScanStore::open_readonly(&scan_dir).expect("open_readonly");
+    assert_eq!(ro.indexed_object_count(), MAX_DICT_U32);
+    assert_eq!(ro.live_index_snapshot().total_rows, MAX_DICT_U32);
+    assert_eq!(ro.object_summary(MAX_DICT as u64 + 1), None);
+    drop(ro);
+
+    let resumed = ScanStore::open_for_resume(&scan_dir, make_governor(16 * MIB)).expect("resume");
+    let summary = resumed.finalize().expect("finalize");
+    assert_eq!(summary.skipped_objects, MAX_DICT as u64);
+}
+
+#[test]
+fn dir_registry_serialize_rejects_dirty_euler_and_deserialize_validates_euler() {
+    let tmp = TempDir::new().expect("tempdir");
+    let mut reg = DirRegistry::new();
+    let _ = reg.record_object("file:///euler/a/b.txt", ObjectStatus::Affected, 100, 1);
+    let dirty_path = tmp.path().join("dirty_dir.bin");
+    assert!(
+        reg.serialize_to_file(&dirty_path).is_err(),
+        "serialize_to_file must reject euler_dirty == true"
+    );
+
+    reg.recompute_euler();
+    let valid_path = tmp.path().join("valid_dir.bin");
+    reg.serialize_to_file(&valid_path).expect("serialize clean euler");
+
+    // Corrupt root's euler_out (header=16, node_count=4, dir_id=4, parent_id=4, euler_in=4 => offset 32..36).
+    let mut bytes = fs::read(&valid_path).expect("read valid");
+    bytes[32..36].copy_from_slice(&0u32.to_le_bytes());
+    let crc = crc32c::crc32c(&bytes[16..]);
+    bytes[12..16].copy_from_slice(&crc.to_le_bytes());
+    let bad_euler_path = tmp.path().join("bad_euler_dir.bin");
+    fs::write(&bad_euler_path, &bytes).expect("write bad euler");
+    assert!(
+        DirRegistry::deserialize_from_file(&bad_euler_path).is_err(),
+        "deserialize_from_file must reject invalid Euler intervals even with valid CRC32C"
+    );
+}
+
+#[test]
+fn dir_registry_distinguishes_posix_unc_and_relative_roots() {
+    let tmp = TempDir::new().expect("tempdir");
+    let mut reg = DirRegistry::new();
+
+    let posix_dir = reg.record_object("file:///filesrv/a.txt", ObjectStatus::Affected, 100, 1);
+    let unc_dir = reg.record_object(r"\\filesrv\share\b.txt", ObjectStatus::Affected, 200, 2);
+    let rel_dir = reg.record_object("filesrv/c.txt", ObjectStatus::Affected, 300, 3);
+    reg.recompute_euler();
+
+    let posix_id = reg.find_by_path("/filesrv").expect("/filesrv");
+    let unc_root_id = reg.find_by_path("//filesrv").expect("//filesrv");
+    let unc_share_id = reg
+        .find_by_path("//filesrv/share")
+        .expect("//filesrv/share");
+    let rel_id = reg.find_by_path("filesrv").expect("filesrv");
+
+    assert_eq!(posix_dir, posix_id);
+    assert_eq!(unc_dir, unc_share_id);
+    assert_eq!(rel_dir, rel_id);
+
+    assert_ne!(posix_id, unc_root_id);
+    assert_ne!(posix_id, rel_id);
+    assert_ne!(unc_root_id, rel_id);
+    assert_eq!(reg.root().children.len(), 3);
+
+    assert_eq!(reg.get(posix_id).unwrap().total_objects, 1);
+    assert_eq!(reg.get(unc_root_id).unwrap().total_objects, 1);
+    assert_eq!(reg.get(rel_id).unwrap().total_objects, 1);
+
+    assert!(reg.is_ancestor(unc_root_id, unc_share_id));
+    assert!(!reg.is_ancestor(posix_id, unc_share_id));
+    assert!(!reg.is_ancestor(rel_id, unc_share_id));
+
+    // Roundtrip through binary serialization and ensure subsequent inserts still resolve separately.
+    let bin_path = tmp.path().join("roots_dir_registry.bin");
+    reg.serialize_to_file(&bin_path).expect("serialize");
+    let (mut loaded, _) = DirRegistry::deserialize_from_file(&bin_path).expect("deserialize");
+    assert_eq!(
+        loaded.record_object("file:///filesrv/a2.txt", ObjectStatus::Clean, 10, 0),
+        posix_id
+    );
+    assert_eq!(
+        loaded.record_object(r"\\filesrv\share\b2.txt", ObjectStatus::Clean, 20, 0),
+        unc_share_id
+    );
+    assert_eq!(
+        loaded.record_object("filesrv/c2.txt", ObjectStatus::Clean, 30, 0),
+        rel_id
+    );
+    assert_eq!(loaded.get(posix_id).unwrap().total_objects, 2);
+    assert_eq!(loaded.get(unc_root_id).unwrap().total_objects, 2);
+    assert_eq!(loaded.get(rel_id).unwrap().total_objects, 2);
+}
+
+#[test]
+fn open_readonly_rebuilds_from_wal_on_row_count_mismatch() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = ScanStore::create(
+        tmp.path(),
+        make_config_with_detectors(make_detector_manifest()),
+        make_governor(16 * MIB),
+    )
+    .expect("create store");
+    let scan_dir = store.scan_dir().to_path_buf();
+
+    let mut w = store.open_worker_writer(0).expect("worker");
+    let mut s1 = ObjectScanSummary::new(1, "file:///mismatch/a.txt", ObjectStatus::Affected);
+    s1.detector_ids = vec![DetectorId(0)];
+    s1.max_severity = Some(Severity::High);
+    s1.occurrence_count = 1;
+    w.emit_batch(FindingBatch::new(
+        vec![make_finding(1, 0, 0x11)],
+        vec![s1],
+        Vec::new(),
+    ))
+    .expect("emit 1");
+    w.flush().expect("flush 1");
+    drop(w);
+
+    store
+        .record_state_transition(ScanLifecycleState::Paused { epoch: 0 })
+        .expect("pause");
+
+    // Snapshot index/ files from the 1-row paused state.
+    let stale_index_dir = tmp.path().join("stale_index");
+    fs::create_dir_all(&stale_index_dir).expect("mkdir stale");
+    for entry in fs::read_dir(scan_dir.join("index")).expect("read index") {
+        let entry = entry.expect("entry");
+        fs::copy(entry.path(), stale_index_dir.join(entry.file_name())).expect("copy");
+    }
+
+    // Emit a second object and close without updating index/.
+    let mut w2 = store.open_worker_writer(0).expect("worker 2");
+    let mut s2 = ObjectScanSummary::new(2, "file:///mismatch/b.txt", ObjectStatus::Affected);
+    s2.detector_ids = vec![DetectorId(0)];
+    s2.max_severity = Some(Severity::High);
+    s2.occurrence_count = 1;
+    w2.emit_batch(FindingBatch::new(
+        vec![make_finding(2, 0, 0x22)],
+        vec![s2],
+        Vec::new(),
+    ))
+    .expect("emit 2");
+    w2.flush().expect("flush 2");
+    drop(w2);
+    store.close();
+    drop(store);
+
+    // Restore 1-row index files and patch manifest wal_valid_len to match WAL length so
+    // try_load_index_from_dir succeeds with total_rows=1 while WAL has 2 indexed rows.
+    let wal_len = fs::metadata(scan_dir.join("ledger").join("wal.seg"))
+        .expect("wal meta")
+        .len();
+    for entry in fs::read_dir(&stale_index_dir).expect("read stale") {
+        let entry = entry.expect("entry");
+        fs::copy(entry.path(), scan_dir.join("index").join(entry.file_name())).expect("restore");
+    }
+    let manifest_path = scan_dir.join("index").join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest_path).expect("read manifest")).expect("json");
+    manifest["wal_valid_len"] = serde_json::json!(wal_len);
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).expect("json"),
+    )
+    .expect("write manifest");
+
+    let ro = ScanStore::open_readonly(&scan_dir).expect("open_readonly");
+    assert!(!ro.loaded_index_from_disk());
+    assert_eq!(ro.live_index_snapshot().total_rows, 2);
+    assert_eq!(ro.indexed_object_count(), 2);
+}

@@ -204,6 +204,18 @@ impl RuntimeState {
         }
     }
 
+    pub(crate) fn validate_commit_object(
+        &self,
+        summary: &ObjectScanSummary,
+    ) -> Result<(), SinkError> {
+        if !self.completed_objects.contains_key(&summary.object_id)
+            && let Some(builder) = self.live_index.as_ref()
+        {
+            builder.validate_push_object(summary)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn commit_object_with_refs(
         &mut self,
         summary: ObjectScanSummary,
@@ -353,6 +365,7 @@ pub(crate) struct StoreInner {
     pub(crate) meta: Mutex<ScanMeta>,
     pub(crate) runtime: Mutex<RuntimeState>,
     pub(crate) wal: Option<Mutex<WalWriter>>,
+    pub(crate) index_io_lock: Mutex<()>,
     pub(crate) active_distinct_buffers: Mutex<Vec<Arc<Mutex<WorkerDistinctState>>>>,
     pub(crate) blocking_acquire_waiters: AtomicUsize,
 }
@@ -446,25 +459,32 @@ impl StoreInner {
 
     pub(crate) fn publish_and_persist_index(&self) -> Result<(), SinkError> {
         let wal_mutex = self.ensure_writable()?;
-        let mut runtime = self
-            .runtime
+        let _io_guard = self
+            .index_io_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let wal = wal_mutex
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let wal_valid_len = wal.valid_len();
+        let (snap, wal_valid_len, prev) = {
+            let mut runtime = self
+                .runtime
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let wal = wal_mutex
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let wal_valid_len = wal.valid_len();
 
-        let (snap, prev) = if let Some(builder) = runtime.live_index.as_mut() {
-            if builder.is_dirty() || self.live_index.load().generation == 0 {
-                let s = Arc::new(builder.build_snapshot());
-                let old = self.live_index.swap(Arc::clone(&s));
-                (s, Some(old))
+            let (snap, prev) = if let Some(builder) = runtime.live_index.as_mut() {
+                if builder.is_dirty() || self.live_index.load().generation == 0 {
+                    let s = Arc::new(builder.build_snapshot());
+                    let old = self.live_index.swap(Arc::clone(&s));
+                    (s, Some(old))
+                } else {
+                    (self.live_index.load_full(), None)
+                }
             } else {
                 (self.live_index.load_full(), None)
-            }
-        } else {
-            (self.live_index.load_full(), None)
+            };
+            (snap, wal_valid_len, prev)
         };
         drop(prev);
 
