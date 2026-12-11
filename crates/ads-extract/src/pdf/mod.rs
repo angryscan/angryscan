@@ -27,10 +27,11 @@ use crate::contracts::{
 use crate::emitter::AttemptEmitter;
 use crate::office::{FastScanConfig, select_fast_scan_indices};
 use crate::source::{ExtractInput, ProbeInfo};
-use crate::structured::{ext_matches, mime_matches};
+use crate::structured::{ext_matches, mime_matches, strip_utf8_bom, trim_ascii_leading_ws};
+use crate::text::is_binary_sample;
 
 use cmap::{FontDecoder, build_font_decoder};
-use content::{FormXObject, MAX_XOBJECT_DEPTH, PageResources, extract_content_stream_text};
+use content::{ContentInterpreter, FormXObject, MAX_XOBJECT_DEPTH, PageResources};
 use parser::{
     PdfDocument, PdfFail, PdfObj, PdfSliceReader, PdfSource, decode_pdf_text_string, dict_get,
 };
@@ -47,6 +48,54 @@ fn starts_with_container_magic(head: &[u8]) -> bool {
         || head.starts_with(b"PK\x07\x08")
         || head.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1")
         || (head.len() >= 262 && &head[257..262] == b"ustar")
+        || head.starts_with(&[0x1F, 0x8B])
+        || head.starts_with(&[0x28, 0xB5, 0x2F, 0xFD])
+        || (head.len() >= 4 && head.starts_with(b"BZh") && (b'1'..=b'9').contains(&head[3]))
+}
+
+fn is_valid_pdf_version_at(head: &[u8], offset: usize) -> bool {
+    let Some(&major) = head.get(offset + PDF_MAGIC.len()) else {
+        return false;
+    };
+    let Some(&dot) = head.get(offset + PDF_MAGIC.len() + 1) else {
+        return false;
+    };
+    let Some(&minor) = head.get(offset + PDF_MAGIC.len() + 2) else {
+        return false;
+    };
+    if !major.is_ascii_digit() || dot != b'.' || !minor.is_ascii_digit() {
+        return false;
+    }
+    head.get(offset + PDF_MAGIC.len() + 3)
+        .is_none_or(|&b| parser::is_pdf_ws(b) || b == b'%')
+}
+
+fn find_valid_pdf_header_offset(head: &[u8]) -> Option<usize> {
+    let limit = head.len().min(PDF_MAGIC_SCAN_LIMIT);
+    let mut pos = 0usize;
+    while pos + PDF_MAGIC.len() <= limit {
+        let Some(rel) = head[pos..limit]
+            .windows(PDF_MAGIC.len())
+            .position(|w| w == PDF_MAGIC)
+        else {
+            break;
+        };
+        let offset = pos + rel;
+        if is_valid_pdf_version_at(head, offset) {
+            return Some(offset);
+        }
+        pos = offset + 1;
+    }
+    None
+}
+
+fn has_textual_or_markup_prefix(prefix: &[u8]) -> bool {
+    let (_, without_bom) = strip_utf8_bom(prefix);
+    let trimmed = trim_ascii_leading_ws(without_bom);
+    if trimmed.starts_with(b"<") || trimmed.starts_with(b"{") || trimmed.starts_with(b"[") {
+        return true;
+    }
+    !is_binary_sample(prefix)
 }
 const MAX_NAME_TREE_DEPTH: usize = 32;
 const MAX_PAGES: usize = 250_000;
@@ -77,16 +126,27 @@ impl FormatExtractor for PdfFastExtractor {
         if starts_with_container_magic(info.head) {
             return ProbeMatch::None;
         }
-        let head_limit = info.head.len().min(PDF_MAGIC_SCAN_LIMIT);
-        if info.head[..head_limit]
-            .windows(PDF_MAGIC.len())
-            .any(|w| w == PDF_MAGIC)
-        {
-            return ProbeMatch::Magic;
+        let ext = info.effective_extension();
+        let is_pdf_ext = ext_matches(ext, PDF_EXTENSIONS);
+        let is_pdf_mime = mime_matches(info.mime_hint, PDF_MIMES);
+
+        if let Some(offset) = find_valid_pdf_header_offset(info.head) {
+            let prefix = &info.head[..offset];
+            let leading_ws_only = prefix.iter().all(u8::is_ascii_whitespace);
+            if offset == 0 || leading_ws_only {
+                return ProbeMatch::Magic;
+            }
+            let has_conflicting_ext = ext.is_some() && !is_pdf_ext;
+            let has_conflicting_mime = info.mime_hint.is_some()
+                && !is_pdf_mime
+                && !mime_matches(info.mime_hint, &["application/octet-stream"]);
+            let has_text_or_markup_prefix =
+                !is_pdf_ext && !is_pdf_mime && has_textual_or_markup_prefix(prefix);
+            if !has_conflicting_ext && !has_conflicting_mime && !has_text_or_markup_prefix {
+                return ProbeMatch::Magic;
+            }
         }
-        if ext_matches(info.effective_extension(), PDF_EXTENSIONS)
-            || mime_matches(info.mime_hint, PDF_MIMES)
-        {
+        if is_pdf_ext || is_pdf_mime {
             return ProbeMatch::ExtensionOnly;
         }
         ProbeMatch::None
@@ -224,15 +284,17 @@ fn run_pdf_extract(
         ((0..total_pages).collect(), false)
     };
 
-    // Preflight passed! Commit the attempt and start emitting events.
-    emitter.mark_committed()?;
-
     let (total_non_ws_chars, emitted_any_text) =
         extract_selected_pages(&mut doc, &pages, &selected_indices, quota, ctx, emitter)?;
 
     // Secondary scan-PDF check: document had /Image XObjects and extracted 0 non-whitespace chars.
     if total_non_ws_chars == 0 && cache.has_any_image {
         return Err(PdfFail::Escalate(EscalateReason::ScannedImageOnly));
+    }
+
+    // Commit if no non-empty TextChunk already triggered commit (e.g. textless PDF or EmbeddedFiles-only).
+    if !emitter.is_committed() {
+        emitter.mark_committed()?;
     }
 
     // Emit /EmbeddedFiles as ChildStream events under ContainerState & ArchiveQuotaSession.
@@ -267,22 +329,19 @@ fn extract_selected_pages(
         let mut page_text = String::new();
         let mut page_raw_bytes = 0u64;
 
+        let mut interpreter = ContentInterpreter::new();
         for content in &page.contents {
             ctx.check_cancelled()?;
             page_raw_bytes = page_raw_bytes
                 .saturating_add(doc.stream_byte_len(&content.dict, quota, ctx).unwrap_or(0));
             let decoded =
                 doc.decode_stream_bytes(&content.dict, content.data_offset, quota, ctx)?;
-            if !page_text.is_empty() && !page_text.ends_with('\n') {
-                page_text.push('\n');
-            }
-            extract_content_stream_text(
+            interpreter.feed_stream(
                 &decoded,
                 &page.resources,
                 doc,
                 quota,
                 ctx,
-                0,
                 &mut page_text,
             )?;
         }
@@ -291,6 +350,9 @@ fn extract_selected_pages(
         total_non_ws_chars = total_non_ws_chars.saturating_add(non_ws);
 
         if non_ws > 0 {
+            if !emitter.is_committed() {
+                emitter.mark_committed()?;
+            }
             emitted_any_text = true;
             emitter.emit(ExtractEvent::TextChunk {
                 text: page_text.into(),
@@ -491,6 +553,7 @@ fn collect_page_contents(
         PdfObj::Null => Ok(Vec::new()),
         PdfObj::Stream { dict, data_offset } => {
             doc.validate_stream_filter(&dict, quota, ctx)?;
+            doc.validate_stream_range(&dict, data_offset, quota, ctx)?;
             Ok(vec![ContentStreamRef { dict, data_offset }])
         }
         PdfObj::Array(items) => {
@@ -500,6 +563,7 @@ fn collect_page_contents(
                 match r {
                     PdfObj::Stream { dict, data_offset } => {
                         doc.validate_stream_filter(&dict, quota, ctx)?;
+                        doc.validate_stream_range(&dict, data_offset, quota, ctx)?;
                         out.push(ContentStreamRef { dict, data_offset });
                     }
                     PdfObj::Null => {}
@@ -640,6 +704,7 @@ fn preflight_xobjects(
             }
             Some(b"Form") => {
                 doc.validate_stream_filter(&dict, quota, ctx)?;
+                doc.validate_stream_range(&dict, data_offset, quota, ctx)?;
                 if xobj_depth >= MAX_XOBJECT_DEPTH {
                     return Err(PdfFail::Escalate(EscalateReason::CorruptStructure(
                         String::from("Form XObject depth exceeded"),
@@ -822,8 +887,8 @@ fn parse_filespec(
         )));
     }
     let is_compressed = !specs.is_empty();
-    // Ensure /Length is valid during preflight
-    let _ = doc.stream_byte_len(&dict, quota, ctx)?;
+    // Ensure /Length is valid and within source bounds during preflight
+    let _ = doc.validate_stream_range(&dict, data_offset, quota, ctx)?;
 
     Ok(Some(EmbeddedFileSpec {
         filename,

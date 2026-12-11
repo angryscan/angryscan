@@ -6,15 +6,19 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::archive::ContainerQuotaState;
 use crate::context::ExtractContext;
-use crate::contracts::EscalateReason;
+use crate::contracts::{EscalateReason, ExtractError};
 use crate::pdf::parser::{
-    PdfDocument, PdfFail, PdfObj, dict_get, hex_val, is_pdf_delim, is_pdf_ws, parse_hex_string,
-    parse_name, skip_ws_and_comments,
+    PdfDocument, PdfFail, PdfObj, dict_get, is_pdf_delim, is_pdf_ws, parse_hex_string,
+    parse_literal_string, parse_name, skip_ws_and_comments,
 };
 
 const MAX_BFRANGE_SPAN: u32 = 65_536;
 const MAX_CMAP_MAPPINGS: usize = 65_536;
 const MAX_CMAP_OPS: usize = 131_072;
+const MAX_CMAP_TOKENS: usize = 524_288;
+const MAX_CMAP_STEPS: usize = 1_048_576;
+const MAX_CMAP_DST_BYTES: usize = 512;
+const MAX_CMAP_STRING_BYTES: usize = 4 * 1024 * 1024;
 
 /// Decodes raw PDF string character codes into UTF-8 text.
 #[derive(Debug, Clone)]
@@ -70,8 +74,10 @@ pub(crate) fn build_font_decoder(
             return Err(PdfFail::Escalate(EscalateReason::UnmappableFont(base_font)));
         };
         let raw = doc.decode_stream_bytes(&dict, data_offset, quota, ctx)?;
-        let map = parse_tounicode_cmap(&raw, is_composite)
-            .map_err(|()| PdfFail::Escalate(EscalateReason::UnmappableFont(base_font)))?;
+        let map = parse_tounicode_cmap(&raw, is_composite, ctx).map_err(|err| match err {
+            CmapError::Invalid => PdfFail::Escalate(EscalateReason::UnmappableFont(base_font)),
+            CmapError::Hard(e) => PdfFail::Hard(e),
+        })?;
         return Ok(FontDecoder::ToUnicode(map));
     }
 
@@ -167,7 +173,7 @@ fn apply_differences(
 
 #[derive(Debug, Clone)]
 pub(crate) struct ToUnicodeMap {
-    codespace_ranges: Vec<(u8, u32, u32)>,
+    codespace_ranges: Vec<(u8, [u8; 4], [u8; 4])>,
     mappings: HashMap<(u8, u32), String>,
     code_lengths: Vec<u8>,
 }
@@ -180,12 +186,12 @@ impl ToUnicodeMap {
             if !self.codespace_ranges.is_empty() {
                 for &(len, lo, hi) in &self.codespace_ranges {
                     let len_usize = usize::from(len);
-                    if pos + len_usize <= raw.len() {
+                    if pos + len_usize <= raw.len()
+                        && (0..len_usize).all(|k| lo[k] <= raw[pos + k] && raw[pos + k] <= hi[k])
+                    {
                         let code = read_be_u32(&raw[pos..pos + len_usize]);
-                        if code >= lo && code <= hi {
-                            matched_len = Some((len, code));
-                            break;
-                        }
+                        matched_len = Some((len, code));
+                        break;
                     }
                 }
             }
@@ -208,52 +214,174 @@ impl ToUnicodeMap {
                 }
                 pos += usize::from(len);
             } else {
-                let step = self
-                    .code_lengths
+                let min_len = self
+                    .codespace_ranges
                     .first()
-                    .copied()
-                    .map_or(1, usize::from)
-                    .min(raw.len() - pos);
+                    .map(|&(len, _, _)| len)
+                    .or_else(|| self.code_lengths.iter().copied().min())
+                    .unwrap_or(1);
+                let step = usize::from(min_len).min(raw.len() - pos);
                 pos += step.max(1);
             }
         }
     }
 }
 
-#[derive(Debug, Clone)]
-enum CmapToken {
+enum CmapError {
+    Invalid,
+    Hard(ExtractError),
+}
+
+impl From<ExtractError> for CmapError {
+    fn from(err: ExtractError) -> Self {
+        Self::Hard(err)
+    }
+}
+
+enum CmapToken<'a> {
     Hex(Vec<u8>),
     Name(Vec<u8>),
-    Word(Vec<u8>),
+    Word(&'a [u8]),
     ArrayStart,
     ArrayEnd,
 }
 
-pub(crate) fn parse_tounicode_cmap(data: &[u8], is_composite: bool) -> Result<ToUnicodeMap, ()> {
-    let tokens = tokenize_cmap(data)?;
-    let mut codespace_ranges: Vec<(u8, u32, u32)> = Vec::new();
+struct CmapCursor<'a> {
+    data: &'a [u8],
+    pos: usize,
+    tokens_emitted: usize,
+    steps: usize,
+}
+
+impl<'a> CmapCursor<'a> {
+    const fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            pos: 0,
+            tokens_emitted: 0,
+            steps: 0,
+        }
+    }
+
+    fn next_token(&mut self, ctx: &ExtractContext<'_>) -> Result<Option<CmapToken<'a>>, CmapError> {
+        loop {
+            if self.steps % 1024 == 0 {
+                ctx.check_cancelled()?;
+            }
+            self.steps += 1;
+            if self.steps > MAX_CMAP_STEPS {
+                return Err(CmapError::Invalid);
+            }
+            skip_ws_and_comments(self.data, &mut self.pos);
+            if self.pos >= self.data.len() {
+                return Ok(None);
+            }
+            let tok = match self.data[self.pos] {
+                b'<' => {
+                    if self.data.get(self.pos + 1) == Some(&b'<') {
+                        self.pos += 2;
+                        continue;
+                    }
+                    let bytes =
+                        parse_hex_string(self.data, &mut self.pos).map_err(|_| CmapError::Invalid)?;
+                    CmapToken::Hex(bytes)
+                }
+                b'>' => {
+                    if self.data.get(self.pos + 1) == Some(&b'>') {
+                        self.pos += 2;
+                    } else {
+                        self.pos += 1;
+                    }
+                    continue;
+                }
+                b'[' => {
+                    self.pos += 1;
+                    CmapToken::ArrayStart
+                }
+                b']' => {
+                    self.pos += 1;
+                    CmapToken::ArrayEnd
+                }
+                b'/' => {
+                    let name =
+                        parse_name(self.data, &mut self.pos).map_err(|_| CmapError::Invalid)?;
+                    CmapToken::Name(name)
+                }
+                b'(' => {
+                    // Skip literal strings in CMap metadata cleanly
+                    let _ = parse_literal_string(self.data, &mut self.pos)
+                        .map_err(|_| CmapError::Invalid)?;
+                    continue;
+                }
+                b')' | b'{' | b'}' => {
+                    self.pos += 1;
+                    continue;
+                }
+                _ => {
+                    let start = self.pos;
+                    while self.pos < self.data.len()
+                        && !is_pdf_ws(self.data[self.pos])
+                        && !is_pdf_delim(self.data[self.pos])
+                    {
+                        self.pos += 1;
+                    }
+                    if self.pos > start {
+                        CmapToken::Word(&self.data[start..self.pos])
+                    } else {
+                        self.pos += 1;
+                        continue;
+                    }
+                }
+            };
+            self.tokens_emitted += 1;
+            if self.tokens_emitted > MAX_CMAP_TOKENS {
+                return Err(CmapError::Invalid);
+            }
+            return Ok(Some(tok));
+        }
+    }
+}
+
+fn parse_tounicode_cmap(
+    data: &[u8],
+    is_composite: bool,
+    ctx: &ExtractContext<'_>,
+) -> Result<ToUnicodeMap, CmapError> {
+    let mut cursor = CmapCursor::new(data);
+    let mut codespace_ranges: Vec<(u8, [u8; 4], [u8; 4])> = Vec::new();
     let mut mappings: HashMap<(u8, u32), String> = HashMap::new();
     let mut total_ops = 0usize;
+    let mut total_string_bytes = 0usize;
 
-    let mut i = 0usize;
-    while i < tokens.len() {
-        match &tokens[i] {
+    while let Some(tok) = cursor.next_token(ctx)? {
+        match tok {
             CmapToken::Word(w) if w == b"begincodespacerange" => {
-                i = parse_codespacerange_section(&tokens, i + 1, &mut codespace_ranges)?;
+                parse_codespacerange_section(&mut cursor, ctx, &mut codespace_ranges)?;
             }
             CmapToken::Word(w) if w == b"beginbfchar" => {
-                i = parse_bfchar_section(&tokens, i + 1, &mut mappings, &mut total_ops)?;
+                parse_bfchar_section(
+                    &mut cursor,
+                    ctx,
+                    &mut mappings,
+                    &mut total_ops,
+                    &mut total_string_bytes,
+                )?;
             }
             CmapToken::Word(w) if w == b"beginbfrange" => {
-                i = parse_bfrange_section(&tokens, i + 1, &mut mappings, &mut total_ops)?;
+                parse_bfrange_section(
+                    &mut cursor,
+                    ctx,
+                    &mut mappings,
+                    &mut total_ops,
+                    &mut total_string_bytes,
+                )?;
             }
             _ => {}
         }
-        i += 1;
     }
 
     if mappings.is_empty() {
-        return Err(());
+        return Err(CmapError::Invalid);
     }
 
     let mut code_lengths: Vec<u8> = mappings.keys().map(|(len, _)| *len).collect();
@@ -273,222 +401,203 @@ pub(crate) fn parse_tounicode_cmap(data: &[u8], is_composite: bool) -> Result<To
 }
 
 fn parse_codespacerange_section(
-    tokens: &[CmapToken],
-    mut i: usize,
-    out: &mut Vec<(u8, u32, u32)>,
-) -> Result<usize, ()> {
-    while i < tokens.len() {
-        if matches!(&tokens[i], CmapToken::Word(w) if w == b"endcodespacerange") {
-            return Ok(i);
+    cursor: &mut CmapCursor<'_>,
+    ctx: &ExtractContext<'_>,
+    out: &mut Vec<(u8, [u8; 4], [u8; 4])>,
+) -> Result<(), CmapError> {
+    while let Some(tok) = cursor.next_token(ctx)? {
+        if matches!(tok, CmapToken::Word(w) if w == b"endcodespacerange") {
+            return Ok(());
         }
-        let CmapToken::Hex(lo_b) = tokens.get(i).ok_or(())? else {
-            return Err(());
+        let CmapToken::Hex(lo_b) = tok else {
+            return Err(CmapError::Invalid);
         };
-        let CmapToken::Hex(hi_b) = tokens.get(i + 1).ok_or(())? else {
-            return Err(());
+        let Some(CmapToken::Hex(hi_b)) = cursor.next_token(ctx)? else {
+            return Err(CmapError::Invalid);
         };
         if lo_b.is_empty() || lo_b.len() > 4 || lo_b.len() != hi_b.len() {
-            return Err(());
+            return Err(CmapError::Invalid);
         }
-        let len = u8::try_from(lo_b.len()).map_err(|_| ())?;
-        let lo = read_be_u32(lo_b);
-        let hi = read_be_u32(hi_b);
-        if lo <= hi {
+        let len_usize = lo_b.len();
+        let len = u8::try_from(len_usize).map_err(|_| CmapError::Invalid)?;
+        if (0..len_usize).all(|k| lo_b[k] <= hi_b[k]) {
+            let mut lo = [0u8; 4];
+            let mut hi = [0u8; 4];
+            lo[..len_usize].copy_from_slice(&lo_b);
+            hi[..len_usize].copy_from_slice(&hi_b);
             out.push((len, lo, hi));
         }
-        i += 2;
     }
-    Err(())
+    Err(CmapError::Invalid)
+}
+
+fn insert_cmap_mapping(
+    mappings: &mut HashMap<(u8, u32), String>,
+    total_ops: &mut usize,
+    total_string_bytes: &mut usize,
+    key: (u8, u32),
+    dst_str: String,
+) -> Result<(), CmapError> {
+    *total_ops = total_ops.saturating_add(1);
+    *total_string_bytes = total_string_bytes.saturating_add(dst_str.len());
+    if *total_ops > MAX_CMAP_OPS
+        || mappings.len() >= MAX_CMAP_MAPPINGS
+        || *total_string_bytes > MAX_CMAP_STRING_BYTES
+    {
+        return Err(CmapError::Invalid);
+    }
+    mappings.insert(key, dst_str);
+    Ok(())
 }
 
 fn parse_bfchar_section(
-    tokens: &[CmapToken],
-    mut i: usize,
+    cursor: &mut CmapCursor<'_>,
+    ctx: &ExtractContext<'_>,
     mappings: &mut HashMap<(u8, u32), String>,
     total_ops: &mut usize,
-) -> Result<usize, ()> {
-    while i < tokens.len() {
-        if matches!(&tokens[i], CmapToken::Word(w) if w == b"endbfchar") {
-            return Ok(i);
+    total_string_bytes: &mut usize,
+) -> Result<(), CmapError> {
+    while let Some(tok) = cursor.next_token(ctx)? {
+        if matches!(tok, CmapToken::Word(w) if w == b"endbfchar") {
+            return Ok(());
         }
-        let CmapToken::Hex(src_b) = tokens.get(i).ok_or(())? else {
-            return Err(());
+        let CmapToken::Hex(src_b) = tok else {
+            return Err(CmapError::Invalid);
         };
         if src_b.is_empty() || src_b.len() > 4 {
-            return Err(());
+            return Err(CmapError::Invalid);
         }
-        let src_len = u8::try_from(src_b.len()).map_err(|_| ())?;
-        let src_code = read_be_u32(src_b);
-        let dst_str = match tokens.get(i + 1).ok_or(())? {
-            CmapToken::Hex(dst_b) => decode_cmap_dst_utf16be(dst_b)?,
-            CmapToken::Name(name_b) => {
-                let s = std::str::from_utf8(name_b).map_err(|_| ())?;
-                glyph_name_to_unicode(s).ok_or(())?
+        let src_len = u8::try_from(src_b.len()).map_err(|_| CmapError::Invalid)?;
+        let src_code = read_be_u32(&src_b);
+        let dst_str = match cursor.next_token(ctx)?.ok_or(CmapError::Invalid)? {
+            CmapToken::Hex(dst_b) => {
+                decode_cmap_dst_utf16be(&dst_b).map_err(|()| CmapError::Invalid)?
             }
-            _ => return Err(()),
+            CmapToken::Name(name_b) => {
+                let s = std::str::from_utf8(&name_b).map_err(|_| CmapError::Invalid)?;
+                glyph_name_to_unicode(s).ok_or(CmapError::Invalid)?
+            }
+            _ => return Err(CmapError::Invalid),
         };
-        *total_ops = total_ops.saturating_add(1);
-        if *total_ops > MAX_CMAP_OPS || mappings.len() >= MAX_CMAP_MAPPINGS {
-            return Err(());
-        }
-        mappings.insert((src_len, src_code), dst_str);
-        i += 2;
+        insert_cmap_mapping(
+            mappings,
+            total_ops,
+            total_string_bytes,
+            (src_len, src_code),
+            dst_str,
+        )?;
     }
-    Err(())
+    Err(CmapError::Invalid)
 }
 
 fn parse_bfrange_section(
-    tokens: &[CmapToken],
-    mut i: usize,
+    cursor: &mut CmapCursor<'_>,
+    ctx: &ExtractContext<'_>,
     mappings: &mut HashMap<(u8, u32), String>,
     total_ops: &mut usize,
-) -> Result<usize, ()> {
-    while i < tokens.len() {
-        if matches!(&tokens[i], CmapToken::Word(w) if w == b"endbfrange") {
-            return Ok(i);
+    total_string_bytes: &mut usize,
+) -> Result<(), CmapError> {
+    while let Some(tok) = cursor.next_token(ctx)? {
+        if matches!(tok, CmapToken::Word(w) if w == b"endbfrange") {
+            return Ok(());
         }
-        let CmapToken::Hex(lo_b) = tokens.get(i).ok_or(())? else {
-            return Err(());
+        let CmapToken::Hex(lo_b) = tok else {
+            return Err(CmapError::Invalid);
         };
-        let CmapToken::Hex(hi_b) = tokens.get(i + 1).ok_or(())? else {
-            return Err(());
+        let Some(CmapToken::Hex(hi_b)) = cursor.next_token(ctx)? else {
+            return Err(CmapError::Invalid);
         };
         if lo_b.is_empty() || lo_b.len() > 4 || lo_b.len() != hi_b.len() {
-            return Err(());
+            return Err(CmapError::Invalid);
         }
-        let src_len = u8::try_from(lo_b.len()).map_err(|_| ())?;
-        let lo = read_be_u32(lo_b);
-        let hi = read_be_u32(hi_b);
+        let src_len = u8::try_from(lo_b.len()).map_err(|_| CmapError::Invalid)?;
+        let lo = read_be_u32(&lo_b);
+        let hi = read_be_u32(&hi_b);
         if lo > hi || hi - lo > MAX_BFRANGE_SPAN {
-            return Err(());
+            return Err(CmapError::Invalid);
         }
-        i += 2;
 
-        match tokens.get(i).ok_or(())? {
-            CmapToken::Hex(dst_start_b) => {
-                let mut dst_bytes = dst_start_b.clone();
+        match cursor.next_token(ctx)?.ok_or(CmapError::Invalid)? {
+            CmapToken::Hex(mut dst_bytes) => {
+                if dst_bytes.len() > MAX_CMAP_DST_BYTES {
+                    return Err(CmapError::Invalid);
+                }
                 let span = hi - lo;
-                let span_usize = usize::try_from(span).map_err(|_| ())?;
+                let span_usize = usize::try_from(span).map_err(|_| CmapError::Invalid)?;
                 let count = span_usize.saturating_add(1);
-                *total_ops = total_ops.saturating_add(count);
-                if *total_ops > MAX_CMAP_OPS
+                if total_ops.saturating_add(count) > MAX_CMAP_OPS
                     || mappings.len().saturating_add(count) > MAX_CMAP_MAPPINGS
                 {
-                    return Err(());
+                    return Err(CmapError::Invalid);
                 }
                 for offset in 0..=span {
-                    let dst_str = decode_cmap_dst_utf16be(&dst_bytes)?;
-                    mappings.insert((src_len, lo + offset), dst_str);
+                    if offset % 1024 == 0 {
+                        ctx.check_cancelled()?;
+                    }
+                    let dst_str =
+                        decode_cmap_dst_utf16be(&dst_bytes).map_err(|()| CmapError::Invalid)?;
+                    insert_cmap_mapping(
+                        mappings,
+                        total_ops,
+                        total_string_bytes,
+                        (src_len, lo + offset),
+                        dst_str,
+                    )?;
                     if offset < span {
-                        increment_be_bytes(&mut dst_bytes)?;
+                        increment_be_bytes(&mut dst_bytes).map_err(|()| CmapError::Invalid)?;
                     }
                 }
-                i += 1;
             }
             CmapToken::ArrayStart => {
-                i += 1;
                 let mut code = lo;
-                while i < tokens.len() {
-                    match &tokens[i] {
-                        CmapToken::ArrayEnd => {
-                            i += 1;
-                            break;
-                        }
+                loop {
+                    let elem = cursor.next_token(ctx)?.ok_or(CmapError::Invalid)?;
+                    match elem {
+                        CmapToken::ArrayEnd => break,
                         CmapToken::Hex(dst_b) => {
                             if code <= hi {
-                                *total_ops = total_ops.saturating_add(1);
-                                if *total_ops > MAX_CMAP_OPS || mappings.len() >= MAX_CMAP_MAPPINGS
-                                {
-                                    return Err(());
-                                }
-                                let dst_str = decode_cmap_dst_utf16be(dst_b)?;
-                                mappings.insert((src_len, code), dst_str);
+                                let dst_str = decode_cmap_dst_utf16be(&dst_b)
+                                    .map_err(|()| CmapError::Invalid)?;
+                                insert_cmap_mapping(
+                                    mappings,
+                                    total_ops,
+                                    total_string_bytes,
+                                    (src_len, code),
+                                    dst_str,
+                                )?;
                                 code = code.saturating_add(1);
                             }
-                            i += 1;
                         }
                         CmapToken::Name(name_b) => {
                             if code <= hi {
-                                *total_ops = total_ops.saturating_add(1);
-                                if *total_ops > MAX_CMAP_OPS || mappings.len() >= MAX_CMAP_MAPPINGS
-                                {
-                                    return Err(());
-                                }
-                                let s = std::str::from_utf8(name_b).map_err(|_| ())?;
-                                let dst_str = glyph_name_to_unicode(s).ok_or(())?;
-                                mappings.insert((src_len, code), dst_str);
+                                let s =
+                                    std::str::from_utf8(&name_b).map_err(|_| CmapError::Invalid)?;
+                                let dst_str =
+                                    glyph_name_to_unicode(s).ok_or(CmapError::Invalid)?;
+                                insert_cmap_mapping(
+                                    mappings,
+                                    total_ops,
+                                    total_string_bytes,
+                                    (src_len, code),
+                                    dst_str,
+                                )?;
                                 code = code.saturating_add(1);
                             }
-                            i += 1;
                         }
-                        _ => return Err(()),
+                        _ => return Err(CmapError::Invalid),
                     }
                 }
             }
-            _ => return Err(()),
+            _ => return Err(CmapError::Invalid),
         }
     }
-    Err(())
-}
-
-fn tokenize_cmap(data: &[u8]) -> Result<Vec<CmapToken>, ()> {
-    let mut tokens = Vec::new();
-    let mut pos = 0usize;
-    while pos < data.len() {
-        skip_ws_and_comments(data, &mut pos);
-        if pos >= data.len() {
-            break;
-        }
-        match data[pos] {
-            b'<' => {
-                if data.get(pos + 1) == Some(&b'<') {
-                    pos += 2;
-                } else {
-                    let bytes = parse_hex_string(data, &mut pos).map_err(|_| ())?;
-                    tokens.push(CmapToken::Hex(bytes));
-                }
-            }
-            b'>' => {
-                if data.get(pos + 1) == Some(&b'>') {
-                    pos += 2;
-                } else {
-                    pos += 1;
-                }
-            }
-            b'[' => {
-                tokens.push(CmapToken::ArrayStart);
-                pos += 1;
-            }
-            b']' => {
-                tokens.push(CmapToken::ArrayEnd);
-                pos += 1;
-            }
-            b'/' => {
-                let name = parse_name(data, &mut pos).map_err(|_| ())?;
-                tokens.push(CmapToken::Name(name));
-            }
-            b'(' => {
-                // Skip literal strings in CMap metadata cleanly
-                let _ = crate::pdf::parser::parse_literal_string(data, &mut pos).map_err(|_| ())?;
-            }
-            b'{' | b'}' => {
-                pos += 1;
-            }
-            _ => {
-                let start = pos;
-                while pos < data.len() && !is_pdf_ws(data[pos]) && !is_pdf_delim(data[pos]) {
-                    pos += 1;
-                }
-                if pos > start {
-                    tokens.push(CmapToken::Word(data[start..pos].to_vec()));
-                }
-            }
-        }
-    }
-    Ok(tokens)
+    Err(CmapError::Invalid)
 }
 
 fn decode_cmap_dst_utf16be(bytes: &[u8]) -> Result<String, ()> {
+    if bytes.len() > MAX_CMAP_DST_BYTES {
+        return Err(());
+    }
     if bytes.is_empty() {
         return Ok(String::new());
     }
@@ -563,7 +672,7 @@ pub(crate) fn glyph_name_to_unicode(name: &str) -> Option<String> {
     if let Some(rest) = base.strip_prefix("uni")
         && !rest.is_empty()
         && rest.len() % 4 == 0
-        && rest.bytes().all(|b| hex_val(b).is_some())
+        && rest.bytes().all(is_upper_hex_digit)
     {
         let mut units = Vec::with_capacity(rest.len() / 4);
         for chunk in rest.as_bytes().chunks_exact(4) {
@@ -574,16 +683,21 @@ pub(crate) fn glyph_name_to_unicode(name: &str) -> Option<String> {
         return String::from_utf16(&units).ok();
     }
 
-    // `uXXXX`..`uXXXXXX`
+    // `uXXXX`..`uXXXXXX` (uppercase hex digits)
     if let Some(rest) = base.strip_prefix('u')
         && (4..=6).contains(&rest.len())
-        && rest.bytes().all(|b| hex_val(b).is_some())
+        && rest.bytes().all(is_upper_hex_digit)
     {
         let code = u32::from_str_radix(rest, 16).ok()?;
         return char::from_u32(code).map(|c| c.to_string());
     }
 
     None
+}
+
+#[inline]
+const fn is_upper_hex_digit(b: u8) -> bool {
+    b.is_ascii_digit() || matches!(b, b'A'..=b'F')
 }
 
 fn agl_ligature(name: &str) -> Option<&'static str> {

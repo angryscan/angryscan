@@ -195,6 +195,21 @@ impl<'a> ExtractInput<'a> {
         self
     }
 
+    /// Returns the configured replay buffer cap for sequential inputs, or `None` for random-access inputs.
+    #[must_use]
+    pub(crate) const fn sequential_replay_cap(&self) -> Option<usize> {
+        match self.inner {
+            InputInner::Sequential { replay_cap, .. } => Some(replay_cap),
+            InputInner::Slice { .. } | InputInner::RandomAccess { .. } => None,
+        }
+    }
+
+    /// Promotes a sequential input to a random-access source after bounded stream materialization
+    /// so subsequent tier escalations can rewind cleanly beyond `DEFAULT_SEQUENTIAL_REPLAY_CAP`.
+    pub(crate) fn promote_to_random_access(&mut self, source: Arc<dyn RandomAccessSource>) {
+        self.inner = InputInner::RandomAccess { source, cursor: 0 };
+    }
+
     /// Returns `true` if this input supports lock-free random-access `read_at`.
     #[must_use]
     pub const fn is_random_access(&self) -> bool {

@@ -26,6 +26,7 @@ const MAX_PARSE_DEPTH: usize = 64;
 const DECOMPRESS_CHUNK_BYTES: usize = 32 * 1024;
 const MAX_XREF_ROWS: usize = 4_000_000;
 const MAX_OBJSTM_ENTRIES: usize = 500_000;
+const MAX_OBJSTM_NESTING: usize = 8;
 const MAX_FILTER_CHAIN_LEN: usize = 8;
 
 /// Internal error distinguishing cooperative Tier-2 escalation from hard extraction errors.
@@ -65,15 +66,18 @@ impl<'a> PdfSource<'a> {
             return Ok(Self::RandomAccess(Arc::clone(ra)));
         }
         let known_len = input.known_len();
-        match materialize_bounded_stream(input, known_len, ctx, |_, err| {
-            ExtractError::from(io::Error::new(err.kind(), err.to_string()))
-        })? {
-            ChildStreamData::RandomAccess(ra) => Ok(Self::RandomAccess(ra)),
-            ChildStreamData::Bytes(bytes) => Ok(Self::RandomAccess(Arc::new(bytes))),
-            ChildStreamData::Reader(_) => {
-                unreachable!("materialize_bounded_stream never produces Reader")
-            }
-        }
+        let ra: Arc<dyn RandomAccessSource> =
+            match materialize_bounded_stream(input, known_len, ctx, |_, err| {
+                ExtractError::from(io::Error::new(err.kind(), err.to_string()))
+            })? {
+                ChildStreamData::RandomAccess(ra) => ra,
+                ChildStreamData::Bytes(bytes) => Arc::new(bytes),
+                ChildStreamData::Reader(_) => {
+                    unreachable!("materialize_bounded_stream never produces Reader")
+                }
+            };
+        input.promote_to_random_access(Arc::clone(&ra));
+        Ok(Self::RandomAccess(ra))
     }
 
     pub(crate) fn len(&self) -> u64 {
@@ -264,10 +268,16 @@ pub(crate) struct PdfDocument<'src, 'a> {
     xref: HashMap<u32, XrefEntry>,
     trailer: BTreeMap<Vec<u8>, PdfObj>,
     objstm_cache: HashMap<u32, HashMap<u32, PdfObj>>,
+    loading_objstms: HashSet<u32>,
 }
 
 struct ClassicXrefParsed {
     trailer: BTreeMap<Vec<u8>, PdfObj>,
+    entries: Vec<(u32, XrefEntry)>,
+}
+
+struct XrefStreamParsed {
+    dict: BTreeMap<Vec<u8>, PdfObj>,
     entries: Vec<(u32, XrefEntry)>,
 }
 
@@ -297,6 +307,7 @@ impl<'src, 'a> PdfDocument<'src, 'a> {
             xref: HashMap::new(),
             trailer: BTreeMap::new(),
             objstm_cache: HashMap::new(),
+            loading_objstms: HashSet::new(),
         };
 
         doc.load_xref_chain(startxref, quota, ctx)?;
@@ -350,35 +361,20 @@ impl<'src, 'a> PdfDocument<'src, 'a> {
                     .get(idx + 4)
                     .is_none_or(|b| is_pdf_ws(*b) || *b == b'%')
             {
-                let parsed = self.parse_classic_xref_table(offset)?;
-                if dict_get(&parsed.trailer, b"Encrypt").is_some() {
-                    return Err(PdfFail::Escalate(EscalateReason::Encrypted));
-                }
-                if let Some(xref_stm_off) =
-                    dict_get(&parsed.trailer, b"XRefStm").and_then(PdfObj::as_int)
+                if let Some(prev_u64) =
+                    self.load_classic_or_hybrid_xref(offset, &mut visited, quota, ctx)?
                 {
-                    let stm_off = u64::try_from(xref_stm_off).map_err(|_| {
-                        PdfFail::Escalate(EscalateReason::CorruptStructure(String::from(
-                            "negative /XRefStm offset",
-                        )))
-                    })?;
-                    if stm_off >= self.source.len() {
-                        return Err(PdfFail::Escalate(EscalateReason::CorruptStructure(
-                            String::from("/XRefStm offset beyond EOF"),
-                        )));
-                    }
-                    if visited.insert(stm_off) {
-                        let stm_dict = self.parse_xref_stream(stm_off, quota, ctx)?;
-                        if dict_get(&stm_dict, b"Encrypt").is_some() {
-                            return Err(PdfFail::Escalate(EscalateReason::Encrypted));
-                        }
-                        merge_trailer_into(&mut self.trailer, stm_dict);
-                    }
+                    queue.push(prev_u64);
+                }
+            } else {
+                let parsed = self.parse_xref_stream(offset, quota, ctx)?;
+                if dict_get(&parsed.dict, b"Encrypt").is_some() {
+                    return Err(PdfFail::Escalate(EscalateReason::Encrypted));
                 }
                 for (id, entry) in parsed.entries {
                     self.xref.entry(id).or_insert(entry);
                 }
-                if let Some(prev_off) = dict_get(&parsed.trailer, b"Prev").and_then(PdfObj::as_int) {
+                if let Some(prev_off) = dict_get(&parsed.dict, b"Prev").and_then(PdfObj::as_int) {
                     let prev_u64 = u64::try_from(prev_off).map_err(|_| {
                         PdfFail::Escalate(EscalateReason::CorruptStructure(String::from(
                             "negative /Prev offset",
@@ -386,21 +382,7 @@ impl<'src, 'a> PdfDocument<'src, 'a> {
                     })?;
                     queue.push(prev_u64);
                 }
-                merge_trailer_into(&mut self.trailer, parsed.trailer);
-            } else {
-                let xref_dict = self.parse_xref_stream(offset, quota, ctx)?;
-                if dict_get(&xref_dict, b"Encrypt").is_some() {
-                    return Err(PdfFail::Escalate(EscalateReason::Encrypted));
-                }
-                if let Some(prev_off) = dict_get(&xref_dict, b"Prev").and_then(PdfObj::as_int) {
-                    let prev_u64 = u64::try_from(prev_off).map_err(|_| {
-                        PdfFail::Escalate(EscalateReason::CorruptStructure(String::from(
-                            "negative /Prev offset",
-                        )))
-                    })?;
-                    queue.push(prev_u64);
-                }
-                merge_trailer_into(&mut self.trailer, xref_dict);
+                merge_trailer_into(&mut self.trailer, parsed.dict);
             }
         }
 
@@ -411,6 +393,61 @@ impl<'src, 'a> PdfDocument<'src, 'a> {
         }
 
         Ok(())
+    }
+
+    fn load_classic_or_hybrid_xref(
+        &mut self,
+        offset: u64,
+        visited: &mut HashSet<u64>,
+        quota: &ContainerQuotaState,
+        ctx: &ExtractContext<'_>,
+    ) -> Result<Option<u64>, PdfFail> {
+        let parsed = self.parse_classic_xref_table(offset)?;
+        if dict_get(&parsed.trailer, b"Encrypt").is_some() {
+            return Err(PdfFail::Escalate(EscalateReason::Encrypted));
+        }
+        let mut rev_map: HashMap<u32, XrefEntry> = HashMap::with_capacity(parsed.entries.len());
+        for (id, entry) in parsed.entries {
+            rev_map.insert(id, entry);
+        }
+        if let Some(xref_stm_off) = dict_get(&parsed.trailer, b"XRefStm").and_then(PdfObj::as_int)
+        {
+            let stm_off = u64::try_from(xref_stm_off).map_err(|_| {
+                PdfFail::Escalate(EscalateReason::CorruptStructure(String::from(
+                    "negative /XRefStm offset",
+                )))
+            })?;
+            if stm_off >= self.source.len() {
+                return Err(PdfFail::Escalate(EscalateReason::CorruptStructure(
+                    String::from("/XRefStm offset beyond EOF"),
+                )));
+            }
+            if visited.insert(stm_off) {
+                let stm = self.parse_xref_stream(stm_off, quota, ctx)?;
+                if dict_get(&stm.dict, b"Encrypt").is_some() {
+                    return Err(PdfFail::Escalate(EscalateReason::Encrypted));
+                }
+                for (id, entry) in stm.entries {
+                    if !matches!(entry, XrefEntry::Free) {
+                        rev_map.insert(id, entry);
+                    }
+                }
+                merge_trailer_into(&mut self.trailer, stm.dict);
+            }
+        }
+        for (id, entry) in rev_map {
+            self.xref.entry(id).or_insert(entry);
+        }
+        let prev = match dict_get(&parsed.trailer, b"Prev").and_then(PdfObj::as_int) {
+            Some(prev_off) => Some(u64::try_from(prev_off).map_err(|_| {
+                PdfFail::Escalate(EscalateReason::CorruptStructure(String::from(
+                    "negative /Prev offset",
+                )))
+            })?),
+            None => None,
+        };
+        merge_trailer_into(&mut self.trailer, parsed.trailer);
+        Ok(prev)
     }
 
     fn parse_classic_xref_table(&self, offset: u64) -> Result<ClassicXrefParsed, PdfFail> {
@@ -440,7 +477,7 @@ impl<'src, 'a> PdfDocument<'src, 'a> {
         offset: u64,
         quota: &ContainerQuotaState,
         ctx: &ExtractContext<'_>,
-    ) -> Result<BTreeMap<Vec<u8>, PdfObj>, PdfFail> {
+    ) -> Result<XrefStreamParsed, PdfFail> {
         let (_, obj) = self.parse_indirect_object_at(offset)?;
         let PdfObj::Stream { dict, data_offset } = obj else {
             return Err(PdfFail::Escalate(EscalateReason::CorruptStructure(
@@ -468,6 +505,7 @@ impl<'src, 'a> PdfDocument<'src, 'a> {
         let row_len = widths[0] + widths[1] + widths[2];
 
         let raw = self.decode_stream_bytes(&dict, data_offset, quota, ctx)?;
+        let mut entries = Vec::new();
         let mut cursor = 0usize;
         let mut total_rows = 0usize;
         for (start_id, count) in index_pairs {
@@ -523,11 +561,11 @@ impl<'src, 'a> PdfDocument<'src, 'a> {
                     }
                     _ => continue,
                 };
-                self.xref.entry(obj_id).or_insert(entry);
+                entries.push((obj_id, entry));
             }
         }
 
-        Ok(dict)
+        Ok(XrefStreamParsed { dict, entries })
     }
 
     pub(crate) fn resolve(
@@ -586,6 +624,28 @@ impl<'src, 'a> PdfDocument<'src, 'a> {
     }
 
     fn load_objstm(
+        &mut self,
+        obj_stm_num: u32,
+        quota: &ContainerQuotaState,
+        ctx: &ExtractContext<'_>,
+    ) -> Result<(), PdfFail> {
+        if self.loading_objstms.contains(&obj_stm_num) {
+            return Err(PdfFail::Escalate(EscalateReason::CorruptStructure(
+                String::from("cycle in /ObjStm loading"),
+            )));
+        }
+        if self.loading_objstms.len() >= MAX_OBJSTM_NESTING {
+            return Err(PdfFail::Escalate(EscalateReason::CorruptStructure(
+                String::from("/ObjStm nesting depth exceeded"),
+            )));
+        }
+        self.loading_objstms.insert(obj_stm_num);
+        let res = self.load_objstm_inner(obj_stm_num, quota, ctx);
+        self.loading_objstms.remove(&obj_stm_num);
+        res
+    }
+
+    fn load_objstm_inner(
         &mut self,
         obj_stm_num: u32,
         quota: &ContainerQuotaState,
@@ -821,6 +881,27 @@ impl<'src, 'a> PdfDocument<'src, 'a> {
                 "negative stream /Length",
             )))
         })
+    }
+
+    pub(crate) fn validate_stream_range(
+        &mut self,
+        dict: &BTreeMap<Vec<u8>, PdfObj>,
+        data_offset: u64,
+        quota: &ContainerQuotaState,
+        ctx: &ExtractContext<'_>,
+    ) -> Result<u64, PdfFail> {
+        let len = self.stream_byte_len(dict, quota, ctx)?;
+        let end = data_offset.checked_add(len).ok_or_else(|| {
+            PdfFail::Escalate(EscalateReason::CorruptStructure(String::from(
+                "stream range overflow",
+            )))
+        })?;
+        if end > self.source.len() {
+            return Err(PdfFail::Escalate(EscalateReason::CorruptStructure(
+                String::from("stream exceeds file length"),
+            )));
+        }
+        Ok(len)
     }
 
     /// Decompresses and un-predicts a PDF stream strictly under `ContainerQuotaState`.

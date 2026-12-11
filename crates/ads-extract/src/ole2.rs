@@ -16,7 +16,7 @@ use crate::contracts::{
 };
 use crate::emitter::AttemptEmitter;
 use crate::office::is_ole2_magic;
-use crate::source::{DEFAULT_SEQUENTIAL_REPLAY_CAP, ExtractInput, ProbeInfo};
+use crate::source::{ExtractInput, ProbeInfo};
 
 const OLE2_HEADER_MIN_LEN: usize = 512;
 const MAXREGSECT: u32 = 0xFFFF_FFFA;
@@ -100,16 +100,16 @@ enum Ole2ByteSource<'a, 'b> {
 
 impl<'a, 'b> Ole2ByteSource<'a, 'b> {
     fn from_input(input: &'a mut ExtractInput<'b>) -> Self {
-        if input.is_random_access() {
-            let file_len = input.known_len().unwrap_or(0);
-            Self::RandomAccess { input, file_len }
-        } else {
+        if let Some(cap) = input.sequential_replay_cap() {
             Self::Sequential {
                 input,
                 buf: Vec::new(),
                 eof: false,
-                cap: DEFAULT_SEQUENTIAL_REPLAY_CAP,
+                cap,
             }
+        } else {
+            let file_len = input.known_len().unwrap_or(0);
+            Self::RandomAccess { input, file_len }
         }
     }
 
@@ -211,10 +211,14 @@ fn ole2_has_encrypted_package(
         )));
     }
     let mut header = [0u8; OLE2_HEADER_MIN_LEN];
-    if source.read_into(0, &mut header, ctx)? != ReadRangeOutcome::Complete {
-        return Err(ExtractError::Corrupt(String::from(
-            "OLE2 file is smaller than 512-byte header",
-        )));
+    match source.read_into(0, &mut header, ctx)? {
+        ReadRangeOutcome::Complete => {}
+        ReadRangeOutcome::CapExceeded => return Ok(false),
+        ReadRangeOutcome::Eof(_) => {
+            return Err(ExtractError::Corrupt(String::from(
+                "OLE2 file is smaller than 512-byte header",
+            )));
+        }
     }
     if !is_ole2_magic(&header) {
         return Err(ExtractError::Corrupt(String::from(

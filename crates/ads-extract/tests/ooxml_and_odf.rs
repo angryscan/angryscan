@@ -2031,3 +2031,81 @@ fn gate6_f7_xlsx_workbook_and_rels_excessive_xml_depth_returns_corrupt() {
     );
     assert!(matches!(res2, Err(ExtractError::Corrupt(_))), "got {res2:?}");
 }
+
+#[test]
+fn gate7_f9_ole2_respects_custom_sequential_replay_cap_and_distinguishes_eof() {
+    struct MockLegacyTier2 {
+        expected: Vec<u8>,
+        matched: std::sync::atomic::AtomicBool,
+    }
+    impl FormatExtractor for MockLegacyTier2 {
+        fn capabilities(&self) -> ExtractorCapabilities {
+            ExtractorCapabilities::new("plugin.legacy", "legacy_office", ExtractorTier::PluginNative)
+                .with_priority(10)
+        }
+        fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
+            if info.head.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1") {
+                ProbeMatch::Magic
+            } else {
+                ProbeMatch::None
+            }
+        }
+        fn extract(
+            &self,
+            input: &mut ExtractInput<'_>,
+            _ctx: &ExtractContext<'_>,
+            emitter: &mut AttemptEmitter<'_>,
+        ) -> Result<ExtractOutcome, ExtractError> {
+            use std::io::Read as _;
+            let mut got = Vec::new();
+            input.read_to_end(&mut got)?;
+            self.matched
+                .store(got == self.expected, std::sync::atomic::Ordering::SeqCst);
+            emitter.mark_committed()?;
+            emitter.emit(ExtractEvent::TextChunk {
+                text: std::borrow::Cow::Borrowed("legacy-ok"),
+                locator_segments: Vec::new(),
+                base_offset: None,
+                encoding: Some(String::from("utf-8")),
+            })?;
+            Ok(ExtractOutcome::Completed {
+                estimated: false,
+                encoding: Some(String::from("utf-8")),
+            })
+        }
+    }
+
+    let ole2 = build_synthetic_ole2(&["Root Entry", "WordDocument"]);
+    let tier2 = Arc::new(MockLegacyTier2 {
+        expected: ole2.clone(),
+        matched: std::sync::atomic::AtomicBool::new(false),
+    });
+    let mut registry = ExtractorRegistry::with_builtin_extractors();
+    registry.register(Arc::clone(&tier2) as Arc<dyn FormatExtractor>);
+
+    let ctx = ExtractContext::new(default_governor());
+    let mut cursor = std::io::Cursor::new(ole2.clone());
+    // Cap < 512 bytes: Ole2Extractor must stop at cap (CapExceeded -> Ok(false) -> Escalate)
+    // without overflowing replay buffer, so rewind() delivers full document to Tier-2!
+    let mut input = ExtractInput::from_sequential(&mut cursor, None).with_sequential_replay_cap(256);
+    let mut sink = CapturingSink::default();
+    let res = registry
+        .extract_with_escalation(&ProbeInfo::new(&ole2), &mut input, &ctx, &mut sink)
+        .expect("ole2 with small replay cap escalates and rewinds");
+    assert!(
+        matches!(&res, ExtractRouteOutcome::Completed { extractor_id, .. } if extractor_id == "plugin.legacy"),
+        "got {res:?}"
+    );
+    assert!(tier2.matched.load(std::sync::atomic::Ordering::SeqCst));
+
+    // Truly truncated OLE2 (< 512 bytes) with cap >= 512 still returns Corrupt (Eof vs CapExceeded)
+    let short_ole2 = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1short";
+    let mut short_cursor = std::io::Cursor::new(short_ole2.as_slice());
+    let mut short_input =
+        ExtractInput::from_sequential(&mut short_cursor, None).with_sequential_replay_cap(1024);
+    let mut short_sink = CapturingSink::default();
+    let err = registry
+        .extract_with_escalation(&ProbeInfo::new(short_ole2), &mut short_input, &ctx, &mut short_sink)
+        .expect_err("truncated ole2 returns Corrupt");
+    assert!(matches!(err, ExtractError::Corrupt(_)), "got {err:?}");
+}
