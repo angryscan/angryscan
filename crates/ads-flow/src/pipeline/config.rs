@@ -7,9 +7,11 @@ use std::time::Duration;
 
 use ads_detect::{DetectError, DetectionPlan, ScanProfile};
 use ads_extract::ExtractorRegistry;
-use ads_mem::{AntiBombLimits, MemoryGovernor, MemoryProfile, PoolError};
+use ads_mem::{AntiBombLimits, ChunkSlabPool, MemoryGovernor, MemoryProfile, PoolError};
 use ads_sink::{ResultSink, SinkError, TelemetryTracker};
 use ads_types::{IncludeRawValues, ReadPlan, compute_key_id};
+
+use super::striping::{ActiveStripeRegistry, stripe_slab_size_for};
 
 /// Default number of I/O threads for multi-threaded pipeline runs.
 pub const DEFAULT_IO_THREADS: usize = 2;
@@ -19,6 +21,12 @@ pub const DEFAULT_QUEUE_CAPACITY: usize = 64;
 
 /// Default byte-size threshold (`1 MiB`) for registering an object in [`TelemetryTracker`] active tracking.
 pub const DEFAULT_ACTIVE_TELEMETRY_THRESHOLD_BYTES: u64 = 1024 * 1024;
+
+/// Default byte-size threshold (`2 MiB`) for adaptive parallel striping of large UTF-8 text files.
+pub const DEFAULT_STRIPE_SPLIT_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Default stripe core size (`512 KiB`) for adaptive parallel striping.
+pub const DEFAULT_STRIPE_SIZE_BYTES: u64 = 512 * 1024;
 
 /// Polling interval used on bounded channels and timed slab acquisitions to honor cancellation promptly.
 pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -46,6 +54,10 @@ pub struct PipelineConfig {
     pub queue_capacity: usize,
     /// Byte-size threshold (`>=` registers [`ads_sink::ActiveObjectHandle`]; containers and `total_bytes == 0` always register).
     pub active_telemetry_threshold_bytes: u64,
+    /// Byte-size threshold (`>=`) for adaptive parallel striping of large UTF-8 `RandomAccess` text files.
+    pub stripe_split_threshold_bytes: u64,
+    /// Core stripe size in bytes for adaptive parallel striping.
+    pub stripe_size_bytes: u64,
 }
 
 impl Default for PipelineConfig {
@@ -61,6 +73,8 @@ impl Default for PipelineConfig {
             anti_bomb_limits: AntiBombLimits::default(),
             queue_capacity: DEFAULT_QUEUE_CAPACITY,
             active_telemetry_threshold_bytes: DEFAULT_ACTIVE_TELEMETRY_THRESHOLD_BYTES,
+            stripe_split_threshold_bytes: DEFAULT_STRIPE_SPLIT_THRESHOLD_BYTES,
+            stripe_size_bytes: DEFAULT_STRIPE_SIZE_BYTES,
         }
     }
 }
@@ -81,6 +95,11 @@ impl fmt::Debug for PipelineConfig {
                 "active_telemetry_threshold_bytes",
                 &self.active_telemetry_threshold_bytes,
             )
+            .field(
+                "stripe_split_threshold_bytes",
+                &self.stripe_split_threshold_bytes,
+            )
+            .field("stripe_size_bytes", &self.stripe_size_bytes)
             .finish()
     }
 }
@@ -172,15 +191,29 @@ impl From<crate::source::DataSourceError> for PipelineError {
     }
 }
 
+pub(crate) struct IoSlabLease {
+    inflight: Arc<AtomicU64>,
+    bytes: u64,
+}
+
+impl Drop for IoSlabLease {
+    fn drop(&mut self) {
+        self.inflight.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
 pub(crate) struct PipelineShared<'a> {
     pub(crate) config: &'a PipelineConfig,
     pub(crate) key_id: [u8; 32],
     pub(crate) plan: Arc<DetectionPlan>,
     pub(crate) registry: Arc<ExtractorRegistry>,
     pub(crate) governor: Arc<MemoryGovernor>,
+    pub(crate) slab_pool: Arc<ChunkSlabPool>,
     pub(crate) sink: Arc<dyn ResultSink>,
     pub(crate) telemetry: Arc<TelemetryTracker>,
     pub(crate) cancel: Arc<AtomicBool>,
+    pub(crate) active_stripes: ActiveStripeRegistry,
+    io_slab_inflight_bytes: Arc<AtomicU64>,
     next_object_id: AtomicU64,
     fatal_abort: AtomicBool,
     first_fatal_error: Mutex<Option<PipelineError>>,
@@ -196,18 +229,56 @@ impl<'a> PipelineShared<'a> {
         telemetry: Arc<TelemetryTracker>,
         cancel: Arc<AtomicBool>,
     ) -> Self {
+        let slab_pool = Arc::new(ChunkSlabPool::new(Arc::clone(&governor)));
         Self {
             config,
             key_id: compute_key_id(&config.master_key),
             plan,
             registry,
             governor,
+            slab_pool,
             sink,
             telemetry,
             cancel,
+            active_stripes: ActiveStripeRegistry::new(),
+            io_slab_inflight_bytes: Arc::new(AtomicU64::new(0)),
             next_object_id: AtomicU64::new(1),
             fatal_abort: AtomicBool::new(false),
             first_fatal_error: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn try_reserve_io_slab(&self, slab_bytes: u64, arena_cap: u64) -> Option<IoSlabLease> {
+        let stripe_reserve = if self.config.cpu_threads > 1
+            && !matches!(self.config.memory_profile, MemoryProfile::EmbeddedUdf { .. })
+            && matches!(self.config.read_plan, ReadPlan::Full)
+        {
+            stripe_slab_size_for(self.config.stripe_size_bytes, &self.plan).min(arena_cap)
+        } else {
+            0
+        };
+        let budget = arena_cap.saturating_sub(stripe_reserve);
+
+        let mut cur = self.io_slab_inflight_bytes.load(Ordering::Acquire);
+        loop {
+            let next = cur.checked_add(slab_bytes)?;
+            if next > budget {
+                return None;
+            }
+            match self.io_slab_inflight_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(IoSlabLease {
+                        inflight: Arc::clone(&self.io_slab_inflight_bytes),
+                        bytes: slab_bytes,
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
         }
     }
 

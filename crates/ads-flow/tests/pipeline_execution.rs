@@ -459,6 +459,7 @@ fn no_deadlock_under_tight_findings_stream_backpressure_and_nested_archives() {
         anti_bomb_limits: AntiBombLimits::default(),
         queue_capacity: 4,
         active_telemetry_threshold_bytes: 1024 * 1024,
+        ..PipelineConfig::default()
     };
     let pipeline = ScanPipeline::new(config);
 

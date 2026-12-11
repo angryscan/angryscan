@@ -16,7 +16,8 @@ pub use fs::{
 };
 pub use pipeline::{
     DEFAULT_ACTIVE_TELEMETRY_THRESHOLD_BYTES, DEFAULT_IO_THREADS, DEFAULT_QUEUE_CAPACITY,
-    PipelineConfig, PipelineError, PipelineRunReport, ScanPipeline,
+    DEFAULT_STRIPE_SIZE_BYTES, DEFAULT_STRIPE_SPLIT_THRESHOLD_BYTES, PipelineConfig,
+    PipelineError, PipelineRunReport, ScanPipeline,
 };
 pub use source::{
     DataSource, DataSourceError, DiscoveredObject, DiscoveryEvent, OpenedObject,

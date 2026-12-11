@@ -18,8 +18,8 @@ use ads_sink::{
     TelemetryTracker, WorkerResultWriter,
 };
 use ads_types::{
-    DetectorId, IncludeRawValues, Locator, LocatorSegment, NORMALIZER_VERSION_V1, Normalizer,
-    ObjectFlags, PluginFaultSummary, Severity, compute_value_hmac,
+    DetectorId, FindingFlags, IncludeRawValues, Locator, LocatorSegment, NORMALIZER_VERSION_V1,
+    Normalizer, ObjectFlags, PluginFaultSummary, Severity, compute_value_hmac,
 };
 
 use crate::distinct::BoundedDistinctCounter;
@@ -64,6 +64,10 @@ pub(crate) fn process_cpu_task(
             object,
             input,
         } => process_scan_object(object_id, object, input, shared, scratch, writer),
+        CpuTask::Stripe(_) => {
+            debug_assert!(false, "CpuTask::Stripe must be dispatched by run_cpu_task");
+            Ok(0)
+        }
     }
 }
 
@@ -151,7 +155,11 @@ fn process_scan_object(
 ) -> Result<u64, PipelineError> {
     let max_batch = max_batch_target(&shared.governor);
     match input {
-        PreparedInput::Slab { buffer, len } => {
+        PreparedInput::Slab {
+            buffer,
+            len,
+            io_lease,
+        } => {
             let bytes = &buffer.as_slice()[..len];
             let head = &bytes[..bytes.len().min(PROBE_HEAD_MAX_BYTES)];
             let tail = (bytes.len() > PROBE_HEAD_MAX_BYTES).then(|| {
@@ -179,6 +187,7 @@ fn process_scan_object(
 
             // CRITICAL DEADLOCK RULE: drop Pool B SlabBuffer BEFORE any Pool D emit_batch!
             drop(buffer);
+            drop(io_lease);
 
             finalize_extract_object(
                 object_id,
@@ -305,7 +314,7 @@ fn run_extract_phase(
     (route_res, state)
 }
 
-fn build_errored_summary(
+pub(crate) fn build_errored_summary(
     object_id: u64,
     object: DiscoveredObject,
     accum: &ObjectScanAccum,
@@ -326,7 +335,7 @@ fn build_errored_summary(
     summary
 }
 
-fn build_completed_summary(
+pub(crate) fn build_completed_summary(
     object_id: u64,
     object: DiscoveredObject,
     accum: &ObjectScanAccum,
@@ -586,12 +595,12 @@ fn process_record_stream_object(
 }
 
 #[derive(Default)]
-struct ObjectScanAccum {
-    scanned_bytes: u64,
-    occurrence_count: u64,
-    detector_ids: BTreeSet<DetectorId>,
-    distinct_hmacs: BoundedDistinctCounter,
-    max_severity: Option<Severity>,
+pub(crate) struct ObjectScanAccum {
+    pub(crate) scanned_bytes: u64,
+    pub(crate) occurrence_count: u64,
+    pub(crate) detector_ids: BTreeSet<DetectorId>,
+    pub(crate) distinct_hmacs: BoundedDistinctCounter,
+    pub(crate) max_severity: Option<Severity>,
 }
 
 impl ObjectScanAccum {
@@ -766,7 +775,11 @@ fn record_scan_output_for_text(
             source_uri,
             segments,
             matched_raw,
-            &finding,
+            finding.detector_id,
+            &finding.detector_key,
+            finding.severity,
+            finding.flags,
+            finding.confidence_bp,
             shared,
         );
         update_accum(stats, &record);
@@ -807,7 +820,11 @@ fn record_scan_output_for_fields(
             source_uri,
             segments,
             matched_raw,
-            &finding,
+            finding.detector_id,
+            &finding.detector_key,
+            finding.severity,
+            finding.flags,
+            finding.confidence_bp,
             shared,
         );
         update_accum(stats, &record);
@@ -816,7 +833,7 @@ fn record_scan_output_for_fields(
     Ok(())
 }
 
-fn update_accum(stats: &mut ObjectScanAccum, record: &FindingRecord) {
+pub(crate) fn update_accum(stats: &mut ObjectScanAccum, record: &FindingRecord) {
     stats.occurrence_count = stats.occurrence_count.saturating_add(1);
     stats.detector_ids.insert(record.detector_id);
     stats.distinct_hmacs.insert(record.value_hmac);
@@ -862,22 +879,27 @@ fn build_field_finding_segments(field: &OwnedRecordField, finding: &Finding) -> 
     segs
 }
 
-fn build_finding_record(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_finding_record(
     object_id: u64,
     source_uri: &str,
     segments: Vec<LocatorSegment>,
     matched_raw: &str,
-    finding: &Finding,
+    detector_id: DetectorId,
+    detector_key: &str,
+    severity: Severity,
+    flags: FindingFlags,
+    confidence_bp: u16,
     shared: &PipelineShared<'_>,
 ) -> FindingRecord {
     let (normalizer, normalizer_version, mask_cfg): (Normalizer, u16, Cow<'_, MaskConfig>) =
-        if let Some(resolved) = shared.plan.detector(finding.detector_id) {
+        if let Some(resolved) = shared.plan.detector(detector_id) {
             (
                 resolved.detector.normalizer,
                 resolved.detector.normalizer_version,
                 Cow::Borrowed(&resolved.detector.mask_default),
             )
-        } else if let Some(sig) = shared.plan.user_signature(finding.detector_id) {
+        } else if let Some(sig) = shared.plan.user_signature(detector_id) {
             (
                 Normalizer::Raw,
                 NORMALIZER_VERSION_V1,
@@ -895,7 +917,7 @@ fn build_finding_record(
     let value_hmac = compute_value_hmac(
         &shared.config.master_key,
         &shared.key_id,
-        &finding.detector_key,
+        detector_key,
         normalizer_version,
         norm_val.as_bytes(),
     );
@@ -907,14 +929,14 @@ fn build_finding_record(
 
     FindingRecord {
         object_id,
-        detector_id: finding.detector_id,
-        severity: finding.severity,
-        flags: finding.flags,
+        detector_id,
+        severity,
+        flags,
         value_hmac,
         masked_preview,
         locator: Locator::new(source_uri, segments),
-        confidence_bp: finding.confidence_bp,
-        detector_key: finding.detector_key.clone(),
+        confidence_bp,
+        detector_key: String::from(detector_key),
         normalizer,
         normalizer_version,
         raw_value,

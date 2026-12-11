@@ -3,6 +3,7 @@
 pub mod config;
 pub mod emitter;
 pub mod extract_sink;
+pub mod striping;
 pub mod workers;
 
 use std::sync::Arc;
@@ -10,20 +11,21 @@ use std::sync::atomic::AtomicBool;
 
 use ads_detect::{DetectionPlan, DetectionScratch};
 use ads_extract::ExtractorRegistry;
-use ads_mem::{ChunkSlabPool, MemoryGovernor, MemoryProfile};
+use ads_mem::{MemoryGovernor, MemoryProfile};
 use ads_sink::{ErrorKind, ResultSink, TelemetryTracker, WorkerResultWriter};
 use ads_types::ReadPlan;
 use crossbeam_channel::bounded;
 
 pub use config::{
     DEFAULT_ACTIVE_TELEMETRY_THRESHOLD_BYTES, DEFAULT_IO_THREADS, DEFAULT_QUEUE_CAPACITY,
-    PipelineConfig, PipelineError, PipelineRunReport,
+    DEFAULT_STRIPE_SIZE_BYTES, DEFAULT_STRIPE_SPLIT_THRESHOLD_BYTES, PipelineConfig, PipelineError,
+    PipelineRunReport,
 };
 use config::PipelineShared;
 use extract_sink::process_cpu_task;
 use workers::{
-    CpuTask, DiscoveredItem, cpu_worker_loop, io_worker_loop, open_worker_scratch, prepare_object,
-    send_with_stop,
+    CpuTask, DiscoveredItem, PreparedTaskBatch, cpu_worker_loop, io_worker_loop,
+    open_worker_scratch, prepare_object, send_with_stop,
 };
 
 use crate::source::{DataSource, DiscoveryEvent};
@@ -88,6 +90,11 @@ impl ScanPipeline {
     }
 
     fn validate_config(&self) -> Result<(), PipelineError> {
+        if self.config.stripe_size_bytes == 0 {
+            return Err(PipelineError::InvalidConfig(String::from(
+                "stripe_size_bytes must be > 0",
+            )));
+        }
         if let ReadPlan::FastScan {
             num_windows,
             window_size,
@@ -150,7 +157,6 @@ fn run_synchronous(
     source: &dyn DataSource,
     shared: &PipelineShared<'_>,
 ) -> Result<PipelineRunReport, PipelineError> {
-    let slab_pool = ChunkSlabPool::new(Arc::clone(&shared.governor));
     let (mut scratch, _scratch_lease) = open_worker_scratch(&shared.plan, &shared.governor, 1)?;
     let mut writer = shared.sink.open_worker_writer(0)?;
 
@@ -189,8 +195,16 @@ fn run_synchronous(
                 shared.telemetry.record_discovered(object.total_bytes);
                 shared.telemetry.record_selected(object.total_bytes);
                 let object_id = shared.alloc_object_id();
-                let task = match prepare_object(object_id, object, source, &slab_pool, shared) {
-                    Ok(Some(task)) => task,
+                let task = match prepare_object(
+                    object_id,
+                    object,
+                    source,
+                    shared,
+                    false,
+                    0,
+                ) {
+                    Ok(Some(PreparedTaskBatch::Single(task))) => *task,
+                    Ok(Some(PreparedTaskBatch::Striped { .. })) => unreachable!(),
                     Ok(None) => return false,
                     Err(err) => {
                         shared.record_fatal_error(err);
@@ -282,7 +296,6 @@ fn run_multithreaded(
     let cpu_threads = shared.config.cpu_threads.max(1);
     let queue_cap = shared.config.queue_capacity.max(1);
 
-    let slab_pool = Arc::new(ChunkSlabPool::new(Arc::clone(&shared.governor)));
     let (disc_tx, disc_rx) = bounded::<DiscoveredItem>(queue_cap);
     let (cpu_tx, cpu_rx) = bounded::<CpuTask>(queue_cap);
 
@@ -301,8 +314,9 @@ fn run_multithreaded(
         for _ in 0..io_threads {
             let rx = disc_rx.clone();
             let tx = cpu_tx.clone();
-            let pool = Arc::clone(&slab_pool);
-            io_handles.push(scope.spawn(move || io_worker_loop(rx, tx, source, &pool, shared)));
+            io_handles.push(scope.spawn(move || {
+                io_worker_loop(rx, tx, source, shared, cpu_threads);
+            }));
         }
         drop(disc_rx);
         drop(cpu_tx);

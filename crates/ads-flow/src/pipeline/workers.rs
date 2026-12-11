@@ -8,12 +8,12 @@ use ads_detect::{
 };
 use ads_extract::{PROBE_HEAD_MAX_BYTES, RandomAccessSource};
 use ads_mem::{
-    BufferLease, ChunkSlabPool, MemoryGovernor, MemoryProfile, PoolError, PoolKind, SlabBuffer,
+    BufferLease, MemoryGovernor, MemoryProfile, PoolError, PoolKind, SlabBuffer,
     apply_quiet_worker_thread_hint,
 };
 use ads_sink::ErrorKind;
 use ads_types::SourceFingerprint;
-use crossbeam_channel::{RecvTimeoutError, SendTimeoutError};
+use crossbeam_channel::{RecvTimeoutError, SendTimeoutError, TryRecvError};
 
 use crate::source::{
     DataSource, DataSourceError, DiscoveredObject, OpenedObject, RecordBatchReader,
@@ -21,8 +21,9 @@ use crate::source::{
 };
 use crate::stdin::ReplaySequentialReader;
 
-use super::config::{POLL_INTERVAL, PipelineError, PipelineShared};
+use super::config::{IoSlabLease, POLL_INTERVAL, PipelineError, PipelineShared};
 use super::extract_sink::process_cpu_task;
+use super::striping::{StripedObjectState, process_stripe, should_stripe_random_access};
 
 /// Fixed slab size classes (`4 KiB`, `16 KiB`, `64 KiB`, `256 KiB`) ensuring high `ChunkSlabPool` cache reuse.
 const SLAB_BUCKET_CLASSES: [usize; 4] = [4 * 1024, 16 * 1024, 64 * 1024, 256 * 1024];
@@ -49,6 +50,7 @@ pub(crate) enum PreparedInput {
     Slab {
         buffer: SlabBuffer,
         len: usize,
+        io_lease: IoSlabLease,
     },
     RandomAccess {
         source: Arc<dyn RandomAccessSource>,
@@ -77,6 +79,15 @@ pub(crate) enum CpuTask {
         source_fingerprint: Option<SourceFingerprint>,
         error_kind: ErrorKind,
         message: String,
+    },
+    Stripe(Arc<StripedObjectState>),
+}
+
+pub(crate) enum PreparedTaskBatch {
+    Single(Box<CpuTask>),
+    Striped {
+        state: Arc<StripedObjectState>,
+        tokens: usize,
     },
 }
 
@@ -135,15 +146,15 @@ pub(crate) fn io_worker_loop(
     rx: crossbeam_channel::Receiver<DiscoveredItem>,
     tx: crossbeam_channel::Sender<CpuTask>,
     source: &dyn DataSource,
-    slab_pool: &ChunkSlabPool,
     shared: &PipelineShared<'_>,
+    cpu_threads: usize,
 ) {
     let panic_guard = WorkerPanicGuard::new(shared, "I/O");
     if matches!(shared.config.memory_profile, MemoryProfile::Quiet) {
         let _ = apply_quiet_worker_thread_hint();
     }
 
-    if let Err(err) = io_worker_inner(&rx, &tx, source, slab_pool, shared) {
+    if let Err(err) = io_worker_inner(&rx, &tx, source, shared, cpu_threads) {
         shared.record_fatal_error(err);
     }
     drop(rx);
@@ -155,9 +166,10 @@ fn io_worker_inner(
     rx: &crossbeam_channel::Receiver<DiscoveredItem>,
     tx: &crossbeam_channel::Sender<CpuTask>,
     source: &dyn DataSource,
-    slab_pool: &ChunkSlabPool,
     shared: &PipelineShared<'_>,
+    cpu_threads: usize,
 ) -> Result<(), PipelineError> {
+    let allow_striping = cpu_threads > 1;
     loop {
         if shared.is_stopping() {
             break;
@@ -171,7 +183,7 @@ fn io_worker_inner(
             break;
         }
 
-        let task = match item {
+        let prepared = match item {
             DiscoveredItem::DiscoveryError {
                 object_id,
                 uri,
@@ -179,7 +191,7 @@ fn io_worker_inner(
                 bytes,
                 error_kind,
                 message,
-            } => CpuTask::Errored {
+            } => PreparedTaskBatch::Single(Box::new(CpuTask::Errored {
                 object_id,
                 uri,
                 source_id,
@@ -187,17 +199,36 @@ fn io_worker_inner(
                 source_fingerprint: None,
                 error_kind,
                 message,
-            },
+            })),
             DiscoveredItem::Object { object_id, object } => {
-                match prepare_object(object_id, object, source, slab_pool, shared)? {
-                    Some(task) => task,
+                match prepare_object(
+                    object_id,
+                    object,
+                    source,
+                    shared,
+                    allow_striping,
+                    cpu_threads,
+                )? {
+                    Some(batch) => batch,
                     None => break,
                 }
             }
         };
 
-        if !send_with_stop(tx, task, shared) {
-            break;
+        match prepared {
+            PreparedTaskBatch::Single(task) => {
+                if !send_with_stop(tx, *task, shared) {
+                    break;
+                }
+            }
+            PreparedTaskBatch::Striped { state, tokens } => {
+                shared.active_stripes.register(Arc::clone(&state));
+                for _ in 0..tokens {
+                    if !send_with_stop(tx, CpuTask::Stripe(Arc::clone(&state)), shared) {
+                        return Ok(());
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -227,6 +258,31 @@ pub(crate) fn cpu_worker_loop(
     counts
 }
 
+fn run_cpu_task(
+    task: CpuTask,
+    shared: &PipelineShared<'_>,
+    scratch: &mut DetectionScratch,
+    writer: &mut dyn ads_sink::WorkerResultWriter,
+    objects_processed: &mut u64,
+    findings_emitted: &mut u64,
+) -> Result<(), PipelineError> {
+    match task {
+        CpuTask::Stripe(state) => {
+            if let Some(stripe_idx) = state.claim_next_stripe() {
+                let (objs, finds) = process_stripe(&state, stripe_idx, shared, scratch, writer)?;
+                *objects_processed = objects_processed.saturating_add(objs);
+                *findings_emitted = findings_emitted.saturating_add(finds);
+            }
+        }
+        other => {
+            let sent_count = process_cpu_task(other, shared, scratch, writer)?;
+            *objects_processed = objects_processed.saturating_add(1);
+            *findings_emitted = findings_emitted.saturating_add(sent_count);
+        }
+    }
+    Ok(())
+}
+
 fn cpu_worker_inner(
     tid: usize,
     rx: &crossbeam_channel::Receiver<CpuTask>,
@@ -239,23 +295,86 @@ fn cpu_worker_inner(
 
     let mut objects_processed = 0u64;
     let mut findings_emitted = 0u64;
+    let mut rx_disconnected = false;
 
     loop {
         if shared.is_stopping() {
             break;
         }
-        let task = match rx.recv_timeout(POLL_INTERVAL) {
-            Ok(task) => task,
-            Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => break,
-        };
+
+        let mut did_work = false;
+        if !rx_disconnected {
+            match rx.try_recv() {
+                Ok(task) => {
+                    let was_non_stripe = !matches!(task, CpuTask::Stripe(_));
+                    run_cpu_task(
+                        task,
+                        shared,
+                        &mut scratch,
+                        writer.as_mut(),
+                        &mut objects_processed,
+                        &mut findings_emitted,
+                    )?;
+                    did_work = true;
+                    if was_non_stripe
+                        && !shared.is_stopping()
+                        && let Some((state, stripe_idx)) = shared.active_stripes.claim_next_stripe()
+                    {
+                        let (objs, finds) = process_stripe(
+                            &state,
+                            stripe_idx,
+                            shared,
+                            &mut scratch,
+                            writer.as_mut(),
+                        )?;
+                        objects_processed = objects_processed.saturating_add(objs);
+                        findings_emitted = findings_emitted.saturating_add(finds);
+                    }
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    rx_disconnected = true;
+                }
+            }
+        }
+
         if shared.is_stopping() {
             break;
         }
 
-        let sent_count = process_cpu_task(task, shared, &mut scratch, writer.as_mut())?;
-        objects_processed = objects_processed.saturating_add(1);
-        findings_emitted = findings_emitted.saturating_add(sent_count);
+        if !did_work {
+            if let Some((state, stripe_idx)) = shared.active_stripes.claim_next_stripe() {
+                let (objs, finds) = process_stripe(
+                    &state,
+                    stripe_idx,
+                    shared,
+                    &mut scratch,
+                    writer.as_mut(),
+                )?;
+                objects_processed = objects_processed.saturating_add(objs);
+                findings_emitted = findings_emitted.saturating_add(finds);
+                continue;
+            }
+            if rx_disconnected {
+                break;
+            }
+            match rx.recv_timeout(POLL_INTERVAL) {
+                Ok(task) => {
+                    run_cpu_task(
+                        task,
+                        shared,
+                        &mut scratch,
+                        writer.as_mut(),
+                        &mut objects_processed,
+                        &mut findings_emitted,
+                    )?;
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    rx_disconnected = true;
+                }
+            }
+        }
     }
 
     if !shared.is_stopping() {
@@ -294,9 +413,10 @@ pub(crate) fn prepare_object(
     object_id: u64,
     object: DiscoveredObject,
     source: &dyn DataSource,
-    slab_pool: &ChunkSlabPool,
     shared: &PipelineShared<'_>,
-) -> Result<Option<CpuTask>, PipelineError> {
+    allow_striping: bool,
+    cpu_threads: usize,
+) -> Result<Option<PreparedTaskBatch>, PipelineError> {
     if shared.is_stopping() {
         return Ok(None);
     }
@@ -305,7 +425,7 @@ pub(crate) fn prepare_object(
         Ok(opened) => opened,
         Err(DataSourceError::Cancelled) => return Err(PipelineError::Cancelled),
         Err(err) => {
-            return Ok(Some(CpuTask::Errored {
+            return Ok(Some(PreparedTaskBatch::Single(Box::new(CpuTask::Errored {
                 object_id,
                 uri: object.uri,
                 source_id: object.source_id,
@@ -313,22 +433,27 @@ pub(crate) fn prepare_object(
                 source_fingerprint: object.source_fingerprint,
                 error_kind: err.to_error_kind().unwrap_or(ErrorKind::Io),
                 message: err.to_string(),
-            }));
+            }))));
         }
     };
 
     match opened {
-        OpenedObject::RandomAccess(ra) => {
-            prepare_random_access(object_id, object, ra, slab_pool, shared)
-        }
+        OpenedObject::RandomAccess(ra) => prepare_random_access(
+            object_id,
+            object,
+            ra,
+            shared,
+            allow_striping,
+            cpu_threads,
+        ),
         OpenedObject::Sequential(seq_reader) => {
             match ReplaySequentialReader::probe(seq_reader, PROBE_HEAD_MAX_BYTES) {
-                Ok(replay) => Ok(Some(CpuTask::Scan {
+                Ok(replay) => Ok(Some(PreparedTaskBatch::Single(Box::new(CpuTask::Scan {
                     object_id,
                     object,
                     input: PreparedInput::Sequential { reader: replay },
-                })),
-                Err(err) => Ok(Some(CpuTask::Errored {
+                })))),
+                Err(err) => Ok(Some(PreparedTaskBatch::Single(Box::new(CpuTask::Errored {
                     object_id,
                     uri: object.uri,
                     source_id: object.source_id,
@@ -336,14 +461,16 @@ pub(crate) fn prepare_object(
                     source_fingerprint: object.source_fingerprint,
                     error_kind: classify_io_error_kind(&err),
                     message: err.to_string(),
-                })),
+                })))),
             }
         }
-        OpenedObject::RecordStream(reader) => Ok(Some(CpuTask::Scan {
-            object_id,
-            object,
-            input: PreparedInput::RecordStream { reader },
-        })),
+        OpenedObject::RecordStream(reader) => {
+            Ok(Some(PreparedTaskBatch::Single(Box::new(CpuTask::Scan {
+                object_id,
+                object,
+                input: PreparedInput::RecordStream { reader },
+            }))))
+        }
     }
 }
 
@@ -354,40 +481,120 @@ fn slab_class_for(len: usize, small_cap: u64) -> Option<usize> {
         .find(|&class| class >= len && u64::try_from(class).unwrap_or(u64::MAX) <= small_cap)
 }
 
+fn read_probe_head_and_tail(
+    ra: &dyn RandomAccessSource,
+    total_len: u64,
+) -> Result<(Vec<u8>, Option<Vec<u8>>), std::io::Error> {
+    let probe_max_u64 = u64::try_from(PROBE_HEAD_MAX_BYTES).unwrap_or(u64::MAX);
+    let head_len = usize::try_from(total_len.min(probe_max_u64)).unwrap_or(PROBE_HEAD_MAX_BYTES);
+    let mut head = vec![0u8; head_len];
+    if head_len > 0 {
+        ra.read_exact_at(0, &mut head)?;
+    }
+
+    let tail = if total_len > probe_max_u64 {
+        let tail_start = total_len.saturating_sub(probe_max_u64);
+        let tail_len = usize::try_from(total_len - tail_start).unwrap_or(PROBE_HEAD_MAX_BYTES);
+        let mut tail_buf = vec![0u8; tail_len];
+        ra.read_exact_at(tail_start, &mut tail_buf)?;
+        Some(tail_buf)
+    } else {
+        None
+    };
+
+    Ok((head, tail))
+}
+
+fn try_buffer_small_slab(
+    object_id: u64,
+    object: &DiscoveredObject,
+    ra: &dyn RandomAccessSource,
+    head: &[u8],
+    total_len: u64,
+    is_container: bool,
+    shared: &PipelineShared<'_>,
+) -> Result<Option<CpuTask>, PipelineError> {
+    if is_container {
+        return Ok(None);
+    }
+    let Ok(len) = usize::try_from(total_len) else {
+        return Ok(None);
+    };
+    if len == 0 {
+        return Ok(None);
+    }
+    let arena_cap = shared
+        .slab_pool
+        .governor()
+        .pool_stats(PoolKind::ChunkSlabArena)
+        .capacity_bytes;
+    let small_cap =
+        arena_cap.min(u64::try_from(DEFAULT_SMALL_FILE_SLAB_MAX_BYTES).unwrap_or(u64::MAX));
+    let Some(slab_size) = slab_class_for(len, small_cap) else {
+        return Ok(None);
+    };
+    let Some(io_lease) =
+        shared.try_reserve_io_slab(u64::try_from(slab_size).unwrap_or(u64::MAX), arena_cap)
+    else {
+        return Ok(None);
+    };
+
+    match shared.slab_pool.try_acquire(slab_size, 8) {
+        Ok(mut buffer) => {
+            if len <= head.len() {
+                buffer.as_mut_slice()[..len].copy_from_slice(&head[..len]);
+            } else if let Err(err) = ra.read_exact_at(0, &mut buffer.as_mut_slice()[..len]) {
+                drop(buffer);
+                drop(io_lease);
+                return Ok(Some(CpuTask::Errored {
+                    object_id,
+                    uri: object.uri.clone(),
+                    source_id: object.source_id.clone(),
+                    total_bytes: object.total_bytes,
+                    source_fingerprint: object.source_fingerprint.clone(),
+                    error_kind: classify_io_error_kind(&err),
+                    message: err.to_string(),
+                }));
+            }
+            buffer.mark_written(len);
+            Ok(Some(CpuTask::Scan {
+                object_id,
+                object: object.clone(),
+                input: PreparedInput::Slab {
+                    buffer,
+                    len,
+                    io_lease,
+                },
+            }))
+        }
+        Err(PoolError::PoolExhausted { .. } | PoolError::ExceedsPoolCapacity { .. }) => {
+            drop(io_lease);
+            Ok(None)
+        }
+        Err(PoolError::Closed) => {
+            drop(io_lease);
+            Err(PipelineError::Pool(PoolError::Closed))
+        }
+        Err(err) => {
+            drop(io_lease);
+            Err(PipelineError::Pool(err))
+        }
+    }
+}
+
 fn prepare_random_access(
     object_id: u64,
     object: DiscoveredObject,
     ra: Arc<dyn RandomAccessSource>,
-    slab_pool: &ChunkSlabPool,
     shared: &PipelineShared<'_>,
-) -> Result<Option<CpuTask>, PipelineError> {
+    allow_striping: bool,
+    cpu_threads: usize,
+) -> Result<Option<PreparedTaskBatch>, PipelineError> {
     let total_len = ra.len();
-    let head_len = usize::try_from(
-        total_len.min(u64::try_from(PROBE_HEAD_MAX_BYTES).unwrap_or(u64::MAX)),
-    )
-    .unwrap_or(PROBE_HEAD_MAX_BYTES);
-    let mut head = vec![0u8; head_len];
-    if head_len > 0
-        && let Err(err) = ra.read_exact_at(0, &mut head)
-    {
-        return Ok(Some(CpuTask::Errored {
-            object_id,
-            uri: object.uri,
-            source_id: object.source_id,
-            total_bytes: object.total_bytes,
-            source_fingerprint: object.source_fingerprint,
-            error_kind: classify_io_error_kind(&err),
-            message: err.to_string(),
-        }));
-    }
-
-    let tail = if total_len > u64::try_from(PROBE_HEAD_MAX_BYTES).unwrap_or(u64::MAX) {
-        let tail_start =
-            total_len.saturating_sub(u64::try_from(PROBE_HEAD_MAX_BYTES).unwrap_or(u64::MAX));
-        let tail_len = usize::try_from(total_len - tail_start).unwrap_or(PROBE_HEAD_MAX_BYTES);
-        let mut tail_buf = vec![0u8; tail_len];
-        if let Err(err) = ra.read_exact_at(tail_start, &mut tail_buf) {
-            return Ok(Some(CpuTask::Errored {
+    let (head, tail) = match read_probe_head_and_tail(ra.as_ref(), total_len) {
+        Ok(pair) => pair,
+        Err(err) => {
+            return Ok(Some(PreparedTaskBatch::Single(Box::new(CpuTask::Errored {
                 object_id,
                 uri: object.uri,
                 source_id: object.source_id,
@@ -395,63 +602,53 @@ fn prepare_random_access(
                 source_fingerprint: object.source_fingerprint,
                 error_kind: classify_io_error_kind(&err),
                 message: err.to_string(),
-            }));
+            }))));
         }
-        Some(tail_buf)
-    } else {
-        None
     };
 
     let probe = object.probe_info(&head, tail.as_deref());
+    if let Some(bom_len) =
+        should_stripe_random_access(total_len, &head, &probe, shared, allow_striping)
+    {
+        let state = StripedObjectState::new(
+            object_id,
+            object,
+            ra,
+            total_len,
+            bom_len,
+            shared.config.stripe_size_bytes,
+            &shared.telemetry,
+        );
+        let tokens = usize::try_from(
+            state
+                .total_stripes
+                .min(u64::try_from(cpu_threads.max(1)).unwrap_or(u64::MAX)),
+        )
+        .unwrap_or(cpu_threads.max(1));
+        return Ok(Some(PreparedTaskBatch::Striped { state, tokens }));
+    }
+
     let is_container = shared
         .registry
         .escalation_chain(&probe)
         .first()
         .is_some_and(|c| c.capabilities.is_container);
 
-    let arena_cap = slab_pool
-        .governor()
-        .pool_stats(PoolKind::ChunkSlabArena)
-        .capacity_bytes;
-    let small_cap =
-        arena_cap.min(u64::try_from(DEFAULT_SMALL_FILE_SLAB_MAX_BYTES).unwrap_or(u64::MAX));
-
-    // Only buffer small flat (non-container) files into Pool B so compressed archives stream
-    // with `allow_midstream_flush = true` under Pool D backpressure.
-    if !is_container
-        && let Ok(len) = usize::try_from(total_len)
-        && len > 0
-        && let Some(slab_size) = slab_class_for(len, small_cap)
-    {
-        match acquire_slab_cancellable(slab_pool, slab_size, shared)? {
-            SlabAcquireOutcome::Acquired(mut buffer) => {
-                if len <= head.len() {
-                    buffer.as_mut_slice()[..len].copy_from_slice(&head[..len]);
-                } else if let Err(err) = ra.read_exact_at(0, &mut buffer.as_mut_slice()[..len]) {
-                    drop(buffer);
-                    return Ok(Some(CpuTask::Errored {
-                        object_id,
-                        uri: object.uri,
-                        source_id: object.source_id,
-                        total_bytes: object.total_bytes,
-                        source_fingerprint: object.source_fingerprint,
-                        error_kind: classify_io_error_kind(&err),
-                        message: err.to_string(),
-                    }));
-                }
-                buffer.mark_written(len);
-                return Ok(Some(CpuTask::Scan {
-                    object_id,
-                    object,
-                    input: PreparedInput::Slab { buffer, len },
-                }));
-            }
-            SlabAcquireOutcome::Stopped => return Ok(None),
-            SlabAcquireOutcome::FallbackRandomAccess => {}
-        }
+    // Only buffer small flat (non-container) files into Pool B when non-blocking quota and
+    // stripe-headroom reservation allow it, avoiding any Pool B cycle between I/O and CPU workers.
+    if let Some(task) = try_buffer_small_slab(
+        object_id,
+        &object,
+        ra.as_ref(),
+        &head,
+        total_len,
+        is_container,
+        shared,
+    )? {
+        return Ok(Some(PreparedTaskBatch::Single(Box::new(task))));
     }
 
-    Ok(Some(CpuTask::Scan {
+    Ok(Some(PreparedTaskBatch::Single(Box::new(CpuTask::Scan {
         object_id,
         object,
         input: PreparedInput::RandomAccess {
@@ -459,32 +656,5 @@ fn prepare_random_access(
             head,
             tail,
         },
-    }))
-}
-
-enum SlabAcquireOutcome {
-    Acquired(SlabBuffer),
-    FallbackRandomAccess,
-    Stopped,
-}
-
-fn acquire_slab_cancellable(
-    slab_pool: &ChunkSlabPool,
-    size: usize,
-    shared: &PipelineShared<'_>,
-) -> Result<SlabAcquireOutcome, PipelineError> {
-    loop {
-        if shared.is_stopping() {
-            return Ok(SlabAcquireOutcome::Stopped);
-        }
-        match slab_pool.acquire_timeout(size, 8, POLL_INTERVAL) {
-            Ok(buf) => return Ok(SlabAcquireOutcome::Acquired(buf)),
-            Err(PoolError::TimedOut { .. }) => {}
-            Err(PoolError::ExceedsPoolCapacity { .. }) => {
-                return Ok(SlabAcquireOutcome::FallbackRandomAccess);
-            }
-            Err(PoolError::Closed) => return Err(PipelineError::Pool(PoolError::Closed)),
-            Err(err) => return Err(PipelineError::Pool(err)),
-        }
-    }
+    }))))
 }
