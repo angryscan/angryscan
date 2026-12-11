@@ -1,0 +1,21 @@
+//! Streaming data source contracts, safe filesystem discovery, and stdin reader (`ads-flow`).
+
+#![forbid(unsafe_code)]
+
+pub mod fs;
+pub mod source;
+pub mod stdin;
+
+pub use fs::{
+    FS_SOURCE_ID, FsDataSource, FsDiscoveryConfig, FsFileReader, MAX_DIR_DEPTH,
+    WINDOWS_MAX_PATH_THRESHOLD, normalize_windows_long_path,
+};
+pub use source::{
+    DataSource, DataSourceError, DiscoveredObject, DiscoveryEvent, OpenedObject,
+    RandomAccessReader, RandomAccessSource, RecordBatchReader, SequentialReader,
+    classify_io_error_kind,
+};
+pub use stdin::{
+    PrefixLimitedReader, ReplaySequentialReader, STDIN_SOURCE_ID, STDIN_SOURCE_URI,
+    StdinDataSource, StdinSequentialReader,
+};

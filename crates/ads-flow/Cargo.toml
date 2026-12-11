@@ -1,0 +1,24 @@
+[package]
+name = "ads-flow"
+description = "Streaming data source contracts, safe filesystem discovery, and stdin reader for Angry Data Scanner."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[dependencies]
+ads-detect = { version = "0.1.0", path = "../ads-detect" }
+ads-extract = { version = "0.1.0", path = "../ads-extract" }
+ads-mem = { version = "0.1.0", path = "../ads-mem" }
+ads-sink = { version = "0.1.0", path = "../ads-sink" }
+ads-types = { version = "0.1.0", path = "../ads-types" }
+globset = "0.4"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true
