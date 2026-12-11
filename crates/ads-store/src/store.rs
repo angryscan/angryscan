@@ -13,6 +13,7 @@ use ads_sink::{
     SinkError, TelemetryTracker, WorkerResultWriter,
 };
 use ads_types::{Hmac256, PluginFaultSummary, SourceFingerprint};
+use arc_swap::ArcSwap;
 
 use crate::distinct::{
     DistinctIndexSummary, StoredDistinctValue, WorkerDistinctState, cleanup_runs_dir,
@@ -20,6 +21,8 @@ use crate::distinct::{
     read_distinct_index, read_distinct_partition_in_dir, rebuild_all_runs_from_runtime,
     reconcile_distinct_and_runs_on_resume, sync_dir, verify_distinct_store_intact,
 };
+use crate::index::persist::try_load_index_from_dir;
+use crate::index::{IndexSnapshot, LiveIndexBuilder};
 use crate::meta::{
     SCAN_META_SCHEMA_VERSION, ScanMeta, ScanStoreConfig, normalize_distinct_spill_threshold,
     now_unix_ns,
@@ -128,8 +131,14 @@ impl ScanStore {
         let occ_dir = scan_dir.join("occ");
         let runs_dir = scan_dir.join("runs");
         let distinct_dir = scan_dir.join("distinct");
+        let index_dir = scan_dir.join("index");
         let decoder_dict = build_decoder_dictionary();
         let occ_reader = OccSegmentReader::with_dictionary(&occ_dir, decoder_dict);
+
+        let runtime = RuntimeState {
+            live_index: Some(LiveIndexBuilder::new(&meta.detector_manifest)?),
+            ..RuntimeState::default()
+        };
 
         Ok(Self {
             inner: Arc::new(StoreInner {
@@ -137,8 +146,10 @@ impl ScanStore {
                 occ_dir,
                 runs_dir,
                 distinct_dir,
+                index_dir,
                 wal_path,
                 readonly: false,
+                loaded_index_from_disk: false,
                 closed: AtomicBool::new(false),
                 discard_seq: AtomicU64::new(0),
                 run_seq: AtomicU64::new(0),
@@ -148,8 +159,9 @@ impl ScanStore {
                 telemetry,
                 encoder_dict: build_encoder_dictionary(),
                 occ_reader,
+                live_index: ArcSwap::from_pointee(IndexSnapshot::empty()),
                 meta: Mutex::new(meta),
-                runtime: Mutex::new(RuntimeState::default()),
+                runtime: Mutex::new(runtime),
                 wal: Some(Mutex::new(wal)),
                 active_distinct_buffers: Mutex::new(Vec::new()),
                 blocking_acquire_waiters: AtomicUsize::new(0),
@@ -162,8 +174,32 @@ impl ScanStore {
         let scan_dir = scan_dir.as_ref().to_path_buf();
         let meta = ScanMeta::read(&scan_dir)?;
         let wal_path = scan_dir.join("ledger").join("wal.seg");
+        let index_dir = scan_dir.join("index");
         let replay = replay_wal_readonly(&wal_path)?;
-        let runtime = RuntimeState::from_wal_records(replay.records);
+
+        let preloaded = try_load_index_from_dir(&index_dir, replay.valid_len);
+        let (runtime, live_index_snap, loaded_index_from_disk) = if let Some(snap) = preloaded {
+            let runtime = RuntimeState::from_wal_records(replay.records);
+            if snap.total_rows as usize == runtime.row_id_to_object_id.len() {
+                (runtime, snap, true)
+            } else {
+                let fresh_replay = replay_wal_readonly(&wal_path)?;
+                let mut builder = LiveIndexBuilder::rebuild_from_wal_records(
+                    &fresh_replay.records,
+                    &meta.detector_manifest,
+                )?;
+                let rebuilt = builder.build_snapshot();
+                (runtime, rebuilt, false)
+            }
+        } else {
+            let mut builder = LiveIndexBuilder::rebuild_from_wal_records(
+                &replay.records,
+                &meta.detector_manifest,
+            )?;
+            let rebuilt = builder.build_snapshot();
+            let runtime = RuntimeState::from_wal_records(replay.records);
+            (runtime, rebuilt, false)
+        };
 
         let occ_dir = scan_dir.join("occ");
         let runs_dir = scan_dir.join("runs");
@@ -188,8 +224,10 @@ impl ScanStore {
                 occ_dir,
                 runs_dir,
                 distinct_dir,
+                index_dir,
                 wal_path,
                 readonly: true,
+                loaded_index_from_disk,
                 closed: AtomicBool::new(false),
                 discard_seq: AtomicU64::new(restored_discard_seq),
                 run_seq: AtomicU64::new(0),
@@ -199,6 +237,7 @@ impl ScanStore {
                 telemetry: Arc::new(TelemetryTracker::new()),
                 encoder_dict: build_encoder_dictionary(),
                 occ_reader,
+                live_index: ArcSwap::from_pointee(live_index_snap),
                 meta: Mutex::new(meta),
                 runtime: Mutex::new(runtime),
                 wal: None,
@@ -241,10 +280,28 @@ impl ScanStore {
         let occ_dir = scan_dir.join("occ");
         let runs_dir = scan_dir.join("runs");
         let distinct_dir = scan_dir.join("distinct");
+        let index_dir = scan_dir.join("index");
         let decoder_dict = build_decoder_dictionary();
         let occ_reader = OccSegmentReader::with_dictionary(&occ_dir, decoder_dict);
 
-        let runtime = RuntimeState::from_wal_records(replay.records.clone());
+        let preloaded = try_load_index_from_dir(&index_dir, replay.valid_len);
+        let mut runtime = RuntimeState::from_wal_records(replay.records.clone());
+        let (live_index_snap, builder, loaded_index_from_disk) = match preloaded {
+            Some(snap) if snap.total_rows as usize == runtime.row_id_to_object_id.len() => {
+                let b = LiveIndexBuilder::from_snapshot(&snap, &meta.detector_manifest)?;
+                (snap, b, true)
+            }
+            _ => {
+                let mut b = LiveIndexBuilder::rebuild_from_wal_records(
+                    &replay.records,
+                    &meta.detector_manifest,
+                )?;
+                let snap = b.build_snapshot();
+                (snap, b, false)
+            }
+        };
+        runtime.live_index = Some(builder);
+
         reconcile_distinct_and_runs_on_resume(
             prev_epoch,
             &runs_dir,
@@ -280,8 +337,10 @@ impl ScanStore {
                 occ_dir,
                 runs_dir,
                 distinct_dir,
+                index_dir,
                 wal_path,
                 readonly: false,
+                loaded_index_from_disk,
                 closed: AtomicBool::new(false),
                 discard_seq: AtomicU64::new(restored_discard_seq),
                 run_seq: AtomicU64::new(0),
@@ -291,6 +350,7 @@ impl ScanStore {
                 telemetry,
                 encoder_dict: build_encoder_dictionary(),
                 occ_reader,
+                live_index: ArcSwap::from_pointee(live_index_snap),
                 meta: Mutex::new(meta),
                 runtime: Mutex::new(runtime),
                 wal: Some(Mutex::new(wal)),
@@ -524,6 +584,23 @@ impl ScanStore {
         u32::try_from(len).unwrap_or(u32::MAX)
     }
 
+    /// Returns a lock-free point-in-time snapshot of the live segmented index ([`IndexSnapshot`]) via `ArcSwap`.
+    #[must_use]
+    pub fn live_index_snapshot(&self) -> arc_swap::Guard<Arc<IndexSnapshot>> {
+        self.inner.live_index.load()
+    }
+
+    /// Publishes any pending buffered tail / `DirRegistry` updates to `ArcSwap` immediately.
+    pub fn publish_live_snapshot(&self) {
+        self.inner.publish_live_snapshot(false);
+    }
+
+    /// Returns `true` if `index/` was validated and loaded directly from disk on open without WAL rebuild.
+    #[must_use]
+    pub fn loaded_index_from_disk(&self) -> bool {
+        self.inner.loaded_index_from_disk
+    }
+
     /// Looks up all [`StoredDistinctValue`] entries for `value_hmac` by reading only its target partition.
     pub fn lookup_distinct_value(
         &self,
@@ -610,6 +687,11 @@ impl ScanStore {
         }
         if should_write_meta {
             ScanMeta::write_atomic(&self.inner.scan_dir, &meta)?;
+        }
+        drop(meta);
+
+        if matches!(state, ScanLifecycleState::Paused { .. }) {
+            self.inner.publish_and_persist_index()?;
         }
 
         Ok(())
@@ -724,6 +806,7 @@ impl ResultSink for ScanStore {
         ) {
             self.record_state_transition(ScanLifecycleState::Completed)?;
         }
+        self.inner.publish_and_persist_index()?;
 
         let snapshot = self.inner.telemetry.snapshot();
         let runtime = self

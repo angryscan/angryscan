@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod distinct;
+pub mod index;
 pub mod meta;
 pub mod occ;
 mod state;
@@ -13,6 +14,11 @@ mod worker;
 pub use distinct::{
     DISTINCT_PARTITIONS, DistinctIndexSummary, DistinctPartitionMeta, StoredDistinctValue,
     distinct_partition,
+};
+pub use index::{
+    DirCounters, DirNode, DirRegistry, FrozenSegment, INDEX_MANIFEST_SCHEMA_VERSION,
+    IndexManifest, IndexSnapshot, IndexedRowRef, LIVE_PUBLISH_INTERVAL, SEGMENT_CAPACITY,
+    StringDict, UNSET_DICT_ID,
 };
 pub use meta::{
     DEFAULT_DISTINCT_SPILL_THRESHOLD_BYTES, DetectorManifestEntry, SCAN_META_SCHEMA_VERSION,

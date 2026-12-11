@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ads_mem::{BufferLease, PoolError, PoolKind};
-use ads_sink::{FindingBatch, FindingRecord, SinkError, WorkerResultWriter};
+use ads_sink::{FindingBatch, FindingRecord, ObjectScanSummary, SinkError, WorkerResultWriter};
+use ads_types::PluginFaultSummary;
 
 use crate::distinct::WorkerDistinctState;
 use crate::occ::{OCC_TARGET_FRAME_BYTES, OccSegmentWriter, estimate_record_uncompressed_bytes};
@@ -150,6 +151,55 @@ impl StoreWorkerWriter {
         distinct.spill_all(&self.inner)
     }
 
+    fn commit_summaries_and_faults(
+        &self,
+        object_summaries: Vec<ObjectScanSummary>,
+        plugin_faults: Vec<PluginFaultSummary>,
+    ) -> Result<(), SinkError> {
+        let prev_snapshot = {
+            let wal_mutex = self.inner.ensure_writable()?;
+            let mut runtime = self
+                .inner
+                .runtime
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut wal = wal_mutex.lock().unwrap_or_else(PoisonError::into_inner);
+
+            let mut should_publish = false;
+            for summary in object_summaries {
+                let occ_refs = runtime
+                    .staged_occ_refs
+                    .get(&summary.object_id)
+                    .cloned()
+                    .unwrap_or_default();
+                wal.append(&WalRecord::ObjectCheckpoint {
+                    summary: summary.clone(),
+                    occ_refs: occ_refs.clone(),
+                })?;
+                should_publish |= runtime.commit_object_with_refs(summary, occ_refs)?;
+            }
+
+            for fault in plugin_faults {
+                wal.append(&WalRecord::PluginFault {
+                    fault: fault.clone(),
+                })?;
+                merge_plugin_fault(&mut runtime.plugin_faults, &fault);
+            }
+
+            if should_publish {
+                runtime
+                    .live_index
+                    .as_mut()
+                    .map(|builder| self.inner.live_index.swap(Arc::new(builder.build_snapshot())))
+            } else {
+                None
+            }
+        };
+
+        drop(prev_snapshot);
+        Ok(())
+    }
+
     fn apply_batch(&mut self, batch: FindingBatch, lease: BufferLease) -> Result<(), SinkError> {
         let _ = self.inner.ensure_writable()?;
         let has_findings = !batch.findings.is_empty();
@@ -216,33 +266,7 @@ impl StoreWorkerWriter {
         }
 
         if has_summaries || !batch.plugin_faults.is_empty() {
-            let wal_mutex = self.inner.ensure_writable()?;
-            let mut runtime = self
-                .inner
-                .runtime
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let mut wal = wal_mutex.lock().unwrap_or_else(PoisonError::into_inner);
-
-            for summary in batch.object_summaries {
-                let occ_refs = runtime
-                    .staged_occ_refs
-                    .get(&summary.object_id)
-                    .cloned()
-                    .unwrap_or_default();
-                wal.append(&WalRecord::ObjectCheckpoint {
-                    summary: summary.clone(),
-                    occ_refs: occ_refs.clone(),
-                })?;
-                runtime.commit_object_with_refs(summary, occ_refs);
-            }
-
-            for fault in batch.plugin_faults {
-                wal.append(&WalRecord::PluginFault {
-                    fault: fault.clone(),
-                })?;
-                merge_plugin_fault(&mut runtime.plugin_faults, &fault);
-            }
+            self.commit_summaries_and_faults(batch.object_summaries, batch.plugin_faults)?;
         }
 
         drop(lease);

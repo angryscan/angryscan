@@ -184,6 +184,12 @@ impl WalWriter {
         self.file.sync_all()?;
         Ok(())
     }
+
+    /// Returns the current valid byte length written to `ledger/wal.seg`.
+    #[must_use]
+    pub const fn valid_len(&self) -> u64 {
+        self.current_offset
+    }
 }
 
 /// Streaming CRC32C WAL reader.

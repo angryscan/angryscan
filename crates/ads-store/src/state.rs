@@ -11,9 +11,12 @@ use ads_sink::{
     ObjectScanSummary, ResumeState, ScanLifecycleState, SinkError, TelemetryTracker,
 };
 use ads_types::PluginFaultSummary;
+use arc_swap::ArcSwap;
 use zstd::dict::EncoderDictionary;
 
 use crate::distinct::WorkerDistinctState;
+use crate::index::persist::save_index_to_dir;
+use crate::index::{IndexSnapshot, LiveIndexBuilder};
 use crate::meta::ScanMeta;
 use crate::occ::{OccFrameRef, OccSegmentReader};
 use crate::wal::{RemediationEvent, WalRecord, WalWriter};
@@ -43,6 +46,7 @@ pub(crate) struct RuntimeState {
     pub(crate) next_object_id: u64,
     pub(crate) object_checkpoint_count: u64,
     pub(crate) saw_completed_in_wal: bool,
+    pub(crate) live_index: Option<LiveIndexBuilder>,
 }
 
 impl RuntimeState {
@@ -58,7 +62,9 @@ impl RuntimeState {
                     state.next_object_id = state
                         .next_object_id
                         .max(summary.object_id.saturating_add(1));
-                    state.assign_row_id(&summary);
+                    if !state.completed_objects.contains_key(&summary.object_id) {
+                        state.assign_row_id(&summary);
+                    }
                     let valid_gen = state.discard_generation(summary.object_id);
                     state.committed_generations.insert(summary.object_id, valid_gen);
                     state
@@ -202,14 +208,26 @@ impl RuntimeState {
         &mut self,
         summary: ObjectScanSummary,
         occ_refs: Vec<OccFrameRef>,
-    ) {
+    ) -> Result<bool, SinkError> {
+        let is_new_object = !self.completed_objects.contains_key(&summary.object_id);
+        let should_publish = if is_new_object {
+            if let Some(builder) = self.live_index.as_mut() {
+                builder.push_object(&summary)?
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if is_new_object {
+            self.assign_row_id(&summary);
+        }
         self.staged_occ_refs.remove(&summary.object_id);
         self.committed_giant.remove(&summary.uri);
         self.pending_giant.remove(&summary.uri);
         self.next_object_id = self
             .next_object_id
             .max(summary.object_id.saturating_add(1));
-        self.assign_row_id(&summary);
         let valid_gen = self.discard_generation(summary.object_id);
         self.committed_generations
             .insert(summary.object_id, valid_gen);
@@ -218,6 +236,7 @@ impl RuntimeState {
         self.object_occ_refs.insert(summary.object_id, occ_refs);
         self.completed_objects.insert(summary.object_id, summary);
         self.object_checkpoint_count = self.object_checkpoint_count.saturating_add(1);
+        Ok(should_publish)
     }
 
     pub(crate) fn build_resume_state(&self, meta: &ScanMeta) -> ResumeState {
@@ -317,8 +336,10 @@ pub(crate) struct StoreInner {
     pub(crate) occ_dir: PathBuf,
     pub(crate) runs_dir: PathBuf,
     pub(crate) distinct_dir: PathBuf,
+    pub(crate) index_dir: PathBuf,
     pub(crate) wal_path: PathBuf,
     pub(crate) readonly: bool,
+    pub(crate) loaded_index_from_disk: bool,
     pub(crate) closed: AtomicBool,
     pub(crate) discard_seq: AtomicU64,
     pub(crate) run_seq: AtomicU64,
@@ -328,6 +349,7 @@ pub(crate) struct StoreInner {
     pub(crate) telemetry: Arc<TelemetryTracker>,
     pub(crate) encoder_dict: Arc<EncoderDictionary<'static>>,
     pub(crate) occ_reader: OccSegmentReader,
+    pub(crate) live_index: ArcSwap<IndexSnapshot>,
     pub(crate) meta: Mutex<ScanMeta>,
     pub(crate) runtime: Mutex<RuntimeState>,
     pub(crate) wal: Option<Mutex<WalWriter>>,
@@ -402,5 +424,50 @@ impl StoreInner {
                     .is_empty()
         });
         Ok(())
+    }
+
+    pub(crate) fn publish_live_snapshot(&self, force: bool) {
+        let prev = {
+            let mut runtime = self
+                .runtime
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(builder) = runtime.live_index.as_mut()
+                && (force || builder.is_dirty())
+            {
+                let snap = Arc::new(builder.build_snapshot());
+                Some(self.live_index.swap(snap))
+            } else {
+                None
+            }
+        };
+        drop(prev);
+    }
+
+    pub(crate) fn publish_and_persist_index(&self) -> Result<(), SinkError> {
+        let wal_mutex = self.ensure_writable()?;
+        let mut runtime = self
+            .runtime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let wal = wal_mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let wal_valid_len = wal.valid_len();
+
+        let (snap, prev) = if let Some(builder) = runtime.live_index.as_mut() {
+            if builder.is_dirty() || self.live_index.load().generation == 0 {
+                let s = Arc::new(builder.build_snapshot());
+                let old = self.live_index.swap(Arc::clone(&s));
+                (s, Some(old))
+            } else {
+                (self.live_index.load_full(), None)
+            }
+        } else {
+            (self.live_index.load_full(), None)
+        };
+        drop(prev);
+
+        save_index_to_dir(&self.index_dir, &snap, wal_valid_len)
     }
 }

@@ -1,0 +1,939 @@
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use ads_mem::{MemoryGovernor, MemoryProfile};
+use ads_sink::{
+    ErrorKind, FindingBatch, FindingRecord, ObjectScanSummary, ObjectStatus, ResultSink,
+    ScanLifecycleState, SkipReason,
+};
+use ads_store::{
+    DEFAULT_DISTINCT_SPILL_THRESHOLD_BYTES, DetectorManifestEntry, DirRegistry, SEGMENT_CAPACITY,
+    ScanStore, ScanStoreConfig,
+};
+use ads_types::{
+    DetectorId, FindingFlags, Hmac256, Locator, MaskedPreview, Normalizer, ObjectFlags, ReadPlan,
+    Severity, compute_key_id,
+};
+use tempfile::TempDir;
+
+const MIB: u64 = 1024 * 1024;
+
+fn make_governor(findings_stream_cap: u64) -> Arc<MemoryGovernor> {
+    let explicit_budget = findings_stream_cap.saturating_mul(20);
+    Arc::new(MemoryGovernor::new(
+        MemoryProfile::EmbeddedUdf {
+            explicit_budget_bytes: Some(explicit_budget),
+        },
+        explicit_budget.max(1024 * MIB),
+        None,
+        4,
+    ))
+}
+
+fn make_config_with_detectors(detector_manifest: Vec<DetectorManifestEntry>) -> ScanStoreConfig {
+    ScanStoreConfig {
+        scan_ulid: None,
+        started_at_ns: 1_700_000_000_000,
+        key_id: compute_key_id(&[0x42; 32]),
+        plan_fingerprint: [0x11; 32],
+        read_plan: ReadPlan::Full,
+        scan_profile: String::from("default"),
+        include_raw_values: false,
+        distinct_spill_threshold_bytes: DEFAULT_DISTINCT_SPILL_THRESHOLD_BYTES,
+        detector_manifest,
+    }
+}
+
+fn make_detector_manifest() -> Vec<DetectorManifestEntry> {
+    vec![
+        DetectorManifestEntry {
+            detector_id: DetectorId(0),
+            key: String::from("ru.inn.12"),
+            category: String::from("pii"),
+            severity: Severity::High,
+            jurisdiction: Some(String::from("ru")),
+            normalizer: Normalizer::DigitsOnly,
+            normalizer_version: 1,
+        },
+        DetectorManifestEntry {
+            detector_id: DetectorId(1),
+            key: String::from("card.pan"),
+            category: String::from("financial"),
+            severity: Severity::Critical,
+            jurisdiction: Some(String::from("global")),
+            normalizer: Normalizer::DigitsOnly,
+            normalizer_version: 1,
+        },
+        DetectorManifestEntry {
+            detector_id: DetectorId(65_000),
+            key: String::from("custom.high_id"),
+            category: String::from("secret"),
+            severity: Severity::Medium,
+            jurisdiction: None,
+            normalizer: Normalizer::AsciiLower,
+            normalizer_version: 1,
+        },
+    ]
+}
+
+fn make_finding(object_id: u64, detector_id: u16, tag: u8) -> FindingRecord {
+    FindingRecord {
+        object_id,
+        detector_id: DetectorId(detector_id),
+        severity: if detector_id == 1 {
+            Severity::Critical
+        } else if detector_id == 65_000 {
+            Severity::Medium
+        } else {
+            Severity::High
+        },
+        flags: FindingFlags::EMPTY,
+        value_hmac: Hmac256([tag; 32]),
+        masked_preview: MaskedPreview::new(format!("****{tag:02x}")),
+        locator: Locator::file_byte_range(format!("file:///obj_{object_id}.txt"), 0, 10),
+        confidence_bp: 9500,
+        detector_key: match detector_id {
+            1 => String::from("card.pan"),
+            65_000 => String::from("custom.high_id"),
+            _ => String::from("ru.inn.12"),
+        },
+        normalizer: Normalizer::DigitsOnly,
+        normalizer_version: 1,
+        raw_value: None,
+        sanitized_context: None,
+    }
+}
+
+fn assert_dir_registry_crc_roundtrip(reg: &DirRegistry, expected_unix_id: u32) {
+    let tmp = TempDir::new().expect("tempdir");
+    let bin_path = tmp.path().join("dir_registry.bin");
+    let crc = reg.serialize_to_file(&bin_path).expect("serialize");
+    let (loaded, loaded_crc) = DirRegistry::deserialize_from_file(&bin_path).expect("deserialize");
+    assert_eq!(crc, loaded_crc);
+    assert_eq!(loaded.len(), reg.len());
+    assert_eq!(loaded.root().total_objects, reg.root().total_objects);
+    assert_eq!(loaded.root().clean_objects, reg.root().clean_objects);
+    assert_eq!(
+        loaded.find_by_path("/var/log/app"),
+        Some(expected_unix_id)
+    );
+
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&bin_path)
+        .expect("open bin");
+    let len = file.metadata().expect("meta").len();
+    file.seek(SeekFrom::Start(len - 1)).expect("seek");
+    let mut byte = [0u8; 1];
+    file.read_exact(&mut byte).expect("read");
+    byte[0] ^= 0xFF;
+    file.seek(SeekFrom::Start(len - 1)).expect("seek");
+    file.write_all(&byte).expect("write");
+    file.sync_all().expect("sync");
+    assert!(DirRegistry::deserialize_from_file(&bin_path).is_err());
+}
+
+#[test]
+fn dir_registry_normalizes_paths_computes_iterative_euler_and_roundtrips_crc() {
+    let mut reg = DirRegistry::new();
+
+    let d_unix = reg.record_object(
+        "file:///var/log/app/service.log",
+        ObjectStatus::Affected,
+        1024,
+        3,
+    );
+    let d_clean = reg.record_object(
+        "file:///var/log/clean/empty.log",
+        ObjectStatus::Clean,
+        512,
+        0,
+    );
+    let d_win = reg.record_object(
+        r"C:\Users\Alice\docs\secret.txt",
+        ObjectStatus::Skipped,
+        2048,
+        0,
+    );
+    let d_win_uri = reg.record_object(
+        "file:///C:/Users/Alice/docs/other.txt",
+        ObjectStatus::Errored,
+        256,
+        1,
+    );
+    let d_stdin = reg.record_object("stdin://-", ObjectStatus::Affected, 64, 2);
+    let d_win_ext = reg.record_object(r"\\?\C:\Users\Alice\docs\long.txt", ObjectStatus::Affected, 128, 1);
+    let d_unc_ext = reg.record_object(r"\\?\UNC\filesrv\share\sub\doc.txt", ObjectStatus::Affected, 128, 1);
+    let d_localhost = reg.record_object("file://localhost/var/log/app/host.log", ObjectStatus::Affected, 64, 0);
+    let d_localhost_backup = reg.record_object("file://localhost_backup/data/item.txt", ObjectStatus::Affected, 64, 0);
+
+    assert_eq!(d_win, d_win_uri);
+    assert_eq!(d_win, d_win_ext);
+    assert_eq!(d_unix, d_localhost);
+    assert_eq!(
+        reg.get(d_unc_ext).expect("unc").full_path,
+        "//filesrv/share/sub"
+    );
+    assert_eq!(
+        reg.get(d_localhost_backup).expect("localhost_backup").full_path,
+        "localhost_backup/data"
+    );
+
+    reg.recompute_euler();
+
+    let var_log_id = reg.find_by_path("/var/log").expect("/var/log exists");
+    let var_log = reg.get(var_log_id).expect("var/log node");
+    let unix_node = reg.get(d_unix).expect("unix leaf");
+    let clean_node = reg.get(d_clean).expect("clean leaf");
+    let win_node = reg.get(d_win).expect("win leaf");
+    let stdin_node = reg.get(d_stdin).expect("stdin node");
+
+    assert_eq!(unix_node.full_path, "/var/log/app");
+    assert_eq!(clean_node.full_path, "/var/log/clean");
+    assert_eq!(win_node.full_path, "C:/Users/Alice/docs");
+    assert_eq!(stdin_node.full_path, "stdin://");
+
+    assert!(var_log.contains_subtree(unix_node));
+    assert!(var_log.contains_subtree(clean_node));
+    assert!(!var_log.contains_subtree(win_node));
+    assert!(!var_log.contains_subtree(stdin_node));
+    assert!(reg.root().contains_subtree(win_node));
+    assert!(reg.root().contains_subtree(stdin_node));
+
+    assert_eq!(var_log.total_objects, 3);
+    assert_eq!(var_log.affected_objects, 2);
+    assert_eq!(var_log.clean_objects, 1);
+    assert_eq!(var_log.total_bytes, 1600);
+    assert_eq!(var_log.total_findings, 3);
+
+    assert_eq!(win_node.total_objects, 3);
+    assert_eq!(win_node.affected_objects, 1);
+    assert_eq!(win_node.skipped_objects, 1);
+    assert_eq!(win_node.errored_objects, 1);
+    assert_eq!(win_node.total_bytes, 2432);
+    assert_eq!(win_node.total_findings, 2);
+
+    // Deep path check (depth 2_500) to guarantee iterative DFS does not overflow the stack.
+    let mut deep_uri = String::from("file://");
+    for i in 0..2_500 {
+        let _ = write!(deep_uri, "/d{i}");
+    }
+    deep_uri.push_str("/leaf.txt");
+    let d_deep = reg.record_object(&deep_uri, ObjectStatus::Affected, 10, 1);
+    reg.recompute_euler();
+    let deep_node = reg.get(d_deep).expect("deep node");
+    let d0_id = reg.find_by_path("/d0").expect("/d0");
+    assert!(reg.is_ancestor(d0_id, d_deep));
+    assert!(reg.root().contains_subtree(deep_node));
+
+    assert_dir_registry_crc_roundtrip(&reg, d_unix);
+}
+
+#[test]
+fn clean_objects_excluded_from_live_index_but_counted_in_dir_registry() {
+    let tmp = TempDir::new().expect("tempdir");
+    let gov = make_governor(16 * MIB);
+    let store = ScanStore::create(
+        tmp.path(),
+        make_config_with_detectors(make_detector_manifest()),
+        gov,
+    )
+    .expect("create store");
+
+    let mut writer = store.open_worker_writer(0).expect("worker");
+
+    let mut clean_1 = ObjectScanSummary::new(1, "file:///data/clean/a.txt", ObjectStatus::Clean);
+    clean_1.total_bytes = 1000;
+    clean_1.scanned_bytes = 1000;
+
+    let mut clean_2 = ObjectScanSummary::new(2, "file:///data/clean/b.txt", ObjectStatus::Clean);
+    clean_2.total_bytes = 2500;
+    clean_2.scanned_bytes = 2500;
+
+    let mut affected = ObjectScanSummary::new(3, "file:///data/dirty/c.txt", ObjectStatus::Affected);
+    affected.total_bytes = 500;
+    affected.scanned_bytes = 500;
+    affected.detector_ids = vec![DetectorId(0)];
+    affected.max_severity = Some(Severity::High);
+    affected.occurrence_count = 2;
+    affected.distinct_value_count = 1;
+    affected.format = Some(String::from("text"));
+    affected.source_id = Some(String::from("fs"));
+
+    let mut skipped = ObjectScanSummary::new(4, "file:///data/dirty/d.pdf", ObjectStatus::Skipped);
+    skipped.total_bytes = 700;
+    skipped.skip_reason = Some(SkipReason::Encrypted);
+
+    let mut errored = ObjectScanSummary::new(5, "file:///data/dirty/sub/e.csv", ObjectStatus::Errored);
+    errored.total_bytes = 900;
+    errored.error_kind = Some(ErrorKind::StallTimeout);
+
+    writer
+        .emit_batch(FindingBatch::new(
+            vec![make_finding(3, 0, 0xAA)],
+            vec![clean_1, clean_2, affected, skipped, errored],
+            Vec::new(),
+        ))
+        .expect("emit");
+    writer.flush().expect("flush");
+    drop(writer);
+
+    store.publish_live_snapshot();
+    let snap = store.live_index_snapshot();
+    assert_eq!(snap.total_rows, 3);
+    assert_eq!(store.indexed_object_count(), 3);
+    assert_eq!(store.object_row_id(1), None);
+    assert_eq!(store.object_row_id(2), None);
+    assert_eq!(store.object_row_id(3), Some(0));
+    assert_eq!(store.object_row_id(4), Some(1));
+    assert_eq!(store.object_row_id(5), Some(2));
+
+    let dir_reg = &snap.dir_registry;
+    let data_id = dir_reg.find_by_path("/data").expect("/data");
+    let clean_dir_id = dir_reg.find_by_path("/data/clean").expect("/data/clean");
+    let dirty_dir_id = dir_reg.find_by_path("/data/dirty").expect("/data/dirty");
+    let sub_dir_id = dir_reg
+        .find_by_path("/data/dirty/sub")
+        .expect("/data/dirty/sub");
+
+    let data_node = dir_reg.get(data_id).unwrap();
+    let clean_node = dir_reg.get(clean_dir_id).unwrap();
+    let dirty_node = dir_reg.get(dirty_dir_id).unwrap();
+    let sub_node = dir_reg.get(sub_dir_id).unwrap();
+
+    assert_eq!(clean_node.clean_objects, 2);
+    assert_eq!(clean_node.total_objects, 2);
+    assert_eq!(clean_node.total_bytes, 3500);
+    assert_eq!(data_node.clean_objects, 2);
+    assert_eq!(data_node.affected_objects, 1);
+    assert_eq!(data_node.skipped_objects, 1);
+    assert_eq!(data_node.errored_objects, 1);
+    assert_eq!(data_node.total_objects, 5);
+    assert_eq!(data_node.total_bytes, 5600);
+    assert_eq!(data_node.total_findings, 2);
+
+    assert!(dirty_node.euler_in <= sub_node.euler_in && sub_node.euler_in <= dirty_node.euler_out);
+    assert!(!(clean_node.euler_in <= sub_node.euler_in && sub_node.euler_in <= clean_node.euler_out));
+
+    let summary = store.finalize().expect("finalize");
+    assert_eq!(summary.clean_objects, 2);
+    assert_eq!(summary.affected_objects, 1);
+    assert_eq!(summary.skipped_objects, 1);
+    assert_eq!(summary.errored_objects, 1);
+}
+
+fn spawn_live_reader(
+    store: ScanStore,
+    stop: Arc<AtomicBool>,
+) -> thread::JoinHandle<usize> {
+    thread::spawn(move || {
+        let mut prev_rows = 0u32;
+        let mut prev_gen = 0u64;
+        let mut observed_snapshots = 0usize;
+        let mut seg0_ptr: Option<*const ads_store::FrozenSegment> = None;
+        let mut seg1_ptr: Option<*const ads_store::FrozenSegment> = None;
+
+        while !stop.load(Ordering::Acquire) {
+            let snap = store.live_index_snapshot();
+            assert!(snap.total_rows >= prev_rows);
+            assert!(snap.generation >= prev_gen);
+            prev_rows = snap.total_rows;
+            prev_gen = snap.generation;
+
+            let sum_seg_rows: usize = snap.iter_segments().map(|(_, s)| s.len()).sum();
+            assert_eq!(sum_seg_rows, snap.total_rows as usize);
+
+            if !snap.frozen_segments.is_empty() {
+                let p0 = Arc::as_ptr(&snap.frozen_segments[0]);
+                if let Some(expected) = seg0_ptr {
+                    assert_eq!(p0, expected, "frozen segment 0 must never be reallocated");
+                } else {
+                    seg0_ptr = Some(p0);
+                }
+            }
+            if snap.frozen_segments.len() >= 2 {
+                let p1 = Arc::as_ptr(&snap.frozen_segments[1]);
+                if let Some(expected) = seg1_ptr {
+                    assert_eq!(p1, expected, "frozen segment 1 must never be reallocated");
+                } else {
+                    seg1_ptr = Some(p1);
+                }
+            }
+
+            observed_snapshots += 1;
+            thread::sleep(Duration::from_millis(5));
+        }
+        observed_snapshots
+    })
+}
+
+fn emit_135k_objects(store: &ScanStore, total_objects: usize, batch_size: usize) -> BTreeSet<u32> {
+    let mut writer = store.open_worker_writer(0).expect("worker");
+    let mut expected_det_65000_rows = BTreeSet::new();
+
+    for chunk_start in (0..total_objects).step_by(batch_size) {
+        let chunk_end = (chunk_start + batch_size).min(total_objects);
+        let mut summaries = Vec::with_capacity(chunk_end - chunk_start);
+        let mut findings = Vec::new();
+
+        for i in chunk_start..chunk_end {
+            let object_id = i as u64 + 1;
+            let row_id = u32::try_from(i).unwrap();
+            let dir_bucket = i % 32;
+            let has_65000 = i % 97 == 0;
+            if has_65000 {
+                expected_det_65000_rows.insert(row_id);
+                findings.push(make_finding(object_id, 65_000, 0x77));
+            } else if i % 2 == 0 {
+                findings.push(make_finding(object_id, 0, 0x11));
+            }
+
+            let mut summary = ObjectScanSummary::new(
+                object_id,
+                format!("file:///corp/dept_{dir_bucket:02}/doc_{i}.txt"),
+                ObjectStatus::Affected,
+            );
+            summary.total_bytes = 128 + (i as u64 % 256);
+            summary.scanned_bytes = summary.total_bytes;
+            summary.detector_ids = if has_65000 {
+                vec![DetectorId(0), DetectorId(65_000)]
+            } else if i % 2 == 0 {
+                vec![DetectorId(0)]
+            } else {
+                vec![DetectorId(1)]
+            };
+            summary.max_severity = Some(if has_65000 || i % 2 == 0 {
+                Severity::High
+            } else {
+                Severity::Critical
+            });
+            summary.occurrence_count = 1;
+            summary.distinct_value_count = 1;
+            summary.format = Some(if i % 3 == 0 {
+                String::from("csv")
+            } else {
+                String::from("txt")
+            });
+            summary.source_id = Some(String::from("fs"));
+            summary.object_flags = if i % 10 == 0 {
+                ObjectFlags::FAST_SCANNED
+            } else {
+                ObjectFlags::EMPTY
+            };
+            summaries.push(summary);
+        }
+
+        writer
+            .emit_batch(FindingBatch::new(findings, summaries, Vec::new()))
+            .expect("emit batch");
+    }
+
+    writer.flush().expect("flush");
+    expected_det_65000_rows
+}
+
+fn emit_single_extra_object(store: &ScanStore, object_id: u64, uri: String) {
+    let mut summary = ObjectScanSummary::new(object_id, uri, ObjectStatus::Affected);
+    summary.total_bytes = 256;
+    summary.scanned_bytes = 256;
+    summary.detector_ids = vec![DetectorId(0)];
+    summary.max_severity = Some(Severity::High);
+    summary.occurrence_count = 1;
+    let mut writer = store.open_worker_writer(1).expect("extra worker");
+    writer
+        .emit_batch(FindingBatch::new(
+            vec![make_finding(object_id, 0, 0x22)],
+            vec![summary],
+            Vec::new(),
+        ))
+        .expect("emit extra");
+    writer.flush().expect("flush extra");
+}
+
+#[test]
+fn live_segmented_index_135k_objects_arcswap_detector_65000_and_fast_reload() {
+    const TOTAL_OBJECTS: usize = 135_000;
+    const TOTAL_OBJECTS_U32: u32 = 135_000;
+    const BATCH_SIZE: usize = 500;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let gov = make_governor(64 * MIB);
+    let store = ScanStore::create(
+        tmp.path(),
+        make_config_with_detectors(make_detector_manifest()),
+        gov,
+    )
+    .expect("create store");
+    let scan_dir = store.scan_dir().to_path_buf();
+
+    let stop_reader = Arc::new(AtomicBool::new(false));
+    let reader_handle = spawn_live_reader(store.clone(), Arc::clone(&stop_reader));
+
+    let expected_det_65000_rows = emit_135k_objects(&store, TOTAL_OBJECTS, BATCH_SIZE);
+
+    stop_reader.store(true, Ordering::Release);
+    let observed = reader_handle.join().expect("reader thread");
+    assert!(observed >= 1);
+
+    store.publish_live_snapshot();
+    let live_snap = store.live_index_snapshot();
+    assert_eq!(live_snap.total_rows, TOTAL_OBJECTS_U32);
+    assert_eq!(live_snap.frozen_segments.len(), 2);
+    assert_eq!(live_snap.frozen_segments[0].len(), SEGMENT_CAPACITY);
+    assert_eq!(live_snap.frozen_segments[1].len(), SEGMENT_CAPACITY);
+    assert_eq!(
+        live_snap.active_tail.as_ref().expect("active tail").len(),
+        TOTAL_OBJECTS - 2 * SEGMENT_CAPACITY
+    );
+
+    // Check Arc::ptr_eq across a real generation bump after emitting an extra object into segment 2.
+    let gen_before = live_snap.generation;
+    let seg0_before = Arc::clone(&live_snap.frozen_segments[0]);
+    let seg1_before = Arc::clone(&live_snap.frozen_segments[1]);
+    drop(live_snap);
+
+    emit_single_extra_object(
+        &store,
+        TOTAL_OBJECTS as u64 + 1,
+        format!("file:///corp/dept_00/doc_{TOTAL_OBJECTS}.txt"),
+    );
+
+    store.publish_live_snapshot();
+    let live_snap2 = store.live_index_snapshot();
+    assert!(live_snap2.generation > gen_before);
+    assert_eq!(live_snap2.total_rows, TOTAL_OBJECTS_U32 + 1);
+    assert!(Arc::ptr_eq(&seg0_before, &live_snap2.frozen_segments[0]));
+    assert!(Arc::ptr_eq(&seg1_before, &live_snap2.frozen_segments[1]));
+
+    // Verify DetectorId(65_000) filtering across all 3 segments and 1:1 row_id with distinct/
+    let mut indexed_det_65000_rows = BTreeSet::new();
+    for (seg_idx, seg) in live_snap2.iter_segments() {
+        if let Some(bm) = seg.by_detector.get(&DetectorId(65_000)) {
+            for local_row in bm {
+                let global_row = u32::try_from(seg_idx * SEGMENT_CAPACITY).unwrap() + local_row;
+                indexed_det_65000_rows.insert(global_row);
+            }
+        }
+    }
+    assert_eq!(indexed_det_65000_rows, expected_det_65000_rows);
+
+    drop(live_snap2);
+    let _summary = store.finalize().expect("finalize");
+
+    let distinct_vals = store
+        .lookup_distinct_value(&Hmac256([0x77; 32]))
+        .expect("lookup distinct");
+    assert_eq!(distinct_vals.len(), 1);
+    let distinct_rows: BTreeSet<u32> = distinct_vals[0].object_row_ids.iter().collect();
+    assert_eq!(distinct_rows, expected_det_65000_rows);
+
+    let orig_snap = Arc::clone(&store.live_index_snapshot());
+    store.close();
+    drop(store);
+
+    let reopened = ScanStore::open_readonly(&scan_dir).expect("open_readonly");
+    assert!(
+        reopened.loaded_index_from_disk(),
+        "must load persisted index/ directly without WAL rebuild"
+    );
+
+    let loaded_snap = reopened.live_index_snapshot();
+    assert_eq!(loaded_snap.total_rows, TOTAL_OBJECTS_U32 + 1);
+    assert_eq!(loaded_snap.frozen_segments.len(), 2);
+    assert_eq!(
+        loaded_snap.active_tail.as_ref().map(|t| t.len()),
+        Some(TOTAL_OBJECTS + 1 - 2 * SEGMENT_CAPACITY)
+    );
+    assert_eq!(
+        loaded_snap.dir_registry.root().total_objects,
+        orig_snap.dir_registry.root().total_objects
+    );
+    assert_eq!(
+        loaded_snap.dir_registry.root().total_bytes,
+        orig_snap.dir_registry.root().total_bytes
+    );
+    assert_eq!(
+        loaded_snap.dir_registry.len(),
+        orig_snap.dir_registry.len()
+    );
+
+    for check_row in [0u32, 97, 65_535, 65_536, 131_071, 131_072, 134_999] {
+        let orig_row = orig_snap.get_row(check_row).expect("orig row");
+        let load_row = loaded_snap.get_row(check_row).expect("loaded row");
+        assert_eq!(orig_row.object_id, load_row.object_id);
+        assert_eq!(orig_row.uri, load_row.uri);
+        assert_eq!(orig_row.dir_id, load_row.dir_id);
+        assert_eq!(orig_row.size, load_row.size);
+        assert_eq!(orig_row.detector_ids, load_row.detector_ids);
+        assert_eq!(orig_row.status, load_row.status);
+    }
+}
+
+fn assert_rebuilt_index_matches(
+    scan_dir: &std::path::Path,
+    expected_snap: &ads_store::IndexSnapshot,
+    expected_rows: u32,
+) {
+    let reopened = ScanStore::open_readonly(scan_dir).expect("open_readonly");
+    assert!(!reopened.loaded_index_from_disk());
+    let snap = reopened.live_index_snapshot();
+    assert_eq!(snap.total_rows, expected_rows);
+    assert_eq!(
+        snap.dir_registry.root().total_objects,
+        expected_snap.dir_registry.root().total_objects
+    );
+    assert_eq!(
+        snap.dir_registry.root().clean_objects,
+        expected_snap.dir_registry.root().clean_objects
+    );
+    for row_id in 0..expected_rows {
+        let a = expected_snap.get_row(row_id).unwrap();
+        let b = snap.get_row(row_id).unwrap();
+        assert_eq!(a.object_id, b.object_id);
+        assert_eq!(a.uri, b.uri);
+        assert_eq!(a.dir_id, b.dir_id);
+        assert_eq!(a.status, b.status);
+        assert_eq!(a.detector_ids, b.detector_ids);
+    }
+}
+
+#[test]
+fn missing_or_corrupt_index_triggers_automatic_wal_rebuild_preserving_row_ids() {
+    let tmp = TempDir::new().expect("tempdir");
+    let gov = make_governor(16 * MIB);
+    let store = ScanStore::create(
+        tmp.path(),
+        make_config_with_detectors(make_detector_manifest()),
+        gov,
+    )
+    .expect("create store");
+    let scan_dir = store.scan_dir().to_path_buf();
+
+    let mut writer = store.open_worker_writer(0).expect("worker");
+    let mut summaries = Vec::new();
+    let mut findings = Vec::new();
+    for i in 0..100u64 {
+        let object_id = i + 1;
+        let status = match i % 4 {
+            0 => ObjectStatus::Affected,
+            1 => ObjectStatus::Clean,
+            2 => ObjectStatus::Skipped,
+            _ => ObjectStatus::Errored,
+        };
+        if status == ObjectStatus::Affected {
+            findings.push(make_finding(object_id, 65_000, (i % 7) as u8));
+        }
+        let mut s = ObjectScanSummary::new(
+            object_id,
+            format!("file:///tree/branch_{}/item_{i}.dat", i % 5),
+            status,
+        );
+        s.total_bytes = 500 + i;
+        s.scanned_bytes = s.total_bytes;
+        if status == ObjectStatus::Affected {
+            s.detector_ids = vec![DetectorId(65_000)];
+            s.max_severity = Some(Severity::Medium);
+            s.occurrence_count = 1;
+            s.distinct_value_count = 1;
+        } else if status == ObjectStatus::Skipped {
+            s.skip_reason = Some(SkipReason::BinaryUnsupported);
+        } else if status == ObjectStatus::Errored {
+            s.error_kind = Some(ErrorKind::Io);
+        }
+        summaries.push(s);
+    }
+
+    writer
+        .emit_batch(FindingBatch::new(findings, summaries, Vec::new()))
+        .expect("emit");
+    writer.flush().expect("flush");
+    drop(writer);
+    let _ = store.finalize().expect("finalize");
+    let expected_snap = Arc::clone(&store.live_index_snapshot());
+    store.close();
+    drop(store);
+
+    // 1. Corrupt 1 byte in index/seg_0000.bin -> must rebuild from WAL
+    let seg0_path = scan_dir.join("index").join("seg_0000.bin");
+    {
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&seg0_path)
+            .expect("open seg0");
+        let len = f.metadata().unwrap().len();
+        f.seek(SeekFrom::Start(len / 2)).unwrap();
+        let mut b = [0u8; 1];
+        f.read_exact(&mut b).unwrap();
+        b[0] ^= 0x5A;
+        f.seek(SeekFrom::Start(len / 2)).unwrap();
+        f.write_all(&b).unwrap();
+        f.sync_all().unwrap();
+    }
+    assert_rebuilt_index_matches(&scan_dir, &expected_snap, 75);
+
+    // 2. Delete index/ completely -> must rebuild from WAL
+    fs::remove_dir_all(scan_dir.join("index")).expect("remove index dir");
+    assert_rebuilt_index_matches(&scan_dir, &expected_snap, 75);
+}
+
+#[test]
+fn paused_persists_index_and_open_for_resume_loads_from_disk() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = ScanStore::create(
+        tmp.path(),
+        make_config_with_detectors(make_detector_manifest()),
+        make_governor(16 * MIB),
+    )
+    .expect("create store");
+    let scan_dir = store.scan_dir().to_path_buf();
+
+    let mut w1 = store.open_worker_writer(0).expect("w1");
+    let mut s1 = ObjectScanSummary::new(10, "file:///paused/a.txt", ObjectStatus::Affected);
+    s1.total_bytes = 400;
+    s1.detector_ids = vec![DetectorId(1)];
+    s1.max_severity = Some(Severity::Critical);
+    s1.occurrence_count = 1;
+    w1.emit_batch(FindingBatch::new(
+        vec![make_finding(10, 1, 0x33)],
+        vec![s1],
+        Vec::new(),
+    ))
+    .expect("emit s1");
+    w1.flush().expect("flush");
+    drop(w1);
+    store
+        .record_state_transition(ScanLifecycleState::Paused { epoch: 0 })
+        .expect("pause");
+    store.close();
+    drop(store);
+
+    let resumed = ScanStore::open_for_resume(&scan_dir, make_governor(16 * MIB)).expect("resume");
+    assert!(
+        resumed.loaded_index_from_disk(),
+        "cleanly paused scan should load persisted index/ on resume"
+    );
+    assert_eq!(resumed.live_index_snapshot().total_rows, 1);
+
+    let mut w2 = resumed.open_worker_writer(0).expect("w2");
+    let mut s2 = ObjectScanSummary::new(11, "file:///paused/b.txt", ObjectStatus::Affected);
+    s2.total_bytes = 600;
+    s2.detector_ids = vec![DetectorId(65_000)];
+    s2.max_severity = Some(Severity::Medium);
+    s2.occurrence_count = 1;
+    w2.emit_batch(FindingBatch::new(
+        vec![make_finding(11, 65_000, 0x44)],
+        vec![s2],
+        Vec::new(),
+    ))
+    .expect("emit s2");
+    w2.flush().expect("flush");
+    drop(w2);
+
+    resumed.finalize().expect("finalize resumed");
+    assert_eq!(resumed.live_index_snapshot().total_rows, 2);
+    assert_eq!(resumed.object_row_id(10), Some(0));
+    assert_eq!(resumed.object_row_id(11), Some(1));
+}
+
+#[test]
+fn concurrent_multi_worker_publish_and_finalize_preserves_monotonic_snapshots() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = ScanStore::create(
+        tmp.path(),
+        make_config_with_detectors(make_detector_manifest()),
+        make_governor(64 * MIB),
+    )
+    .expect("create store");
+    let scan_dir = store.scan_dir().to_path_buf();
+
+    let stop_reader = Arc::new(AtomicBool::new(false));
+    let reader = spawn_live_reader(store.clone(), Arc::clone(&stop_reader));
+
+    let workers: Vec<_> = (0..4usize)
+        .map(|tid| {
+            let s = store.clone();
+            thread::spawn(move || {
+                let mut writer = s.open_worker_writer(tid).expect("worker");
+                for batch_idx in 0..25u64 {
+                    let mut summaries = Vec::new();
+                    let mut findings = Vec::new();
+                    for j in 0..10u64 {
+                        let object_id = (tid as u64) * 1000 + batch_idx * 10 + j + 1;
+                        let is_clean = (object_id + batch_idx) % 3 == 0;
+                        let status = if is_clean {
+                            ObjectStatus::Clean
+                        } else {
+                            ObjectStatus::Affected
+                        };
+                        let mut summary = ObjectScanSummary::new(
+                            object_id,
+                            format!("file:///mw/worker_{tid}/obj_{object_id}.txt"),
+                            status,
+                        );
+                        summary.total_bytes = 100;
+                        if !is_clean {
+                            summary.detector_ids = vec![DetectorId(0)];
+                            summary.max_severity = Some(Severity::High);
+                            summary.occurrence_count = 1;
+                            findings.push(make_finding(object_id, 0, (object_id % 13) as u8));
+                        }
+                        summaries.push(summary);
+                    }
+                    writer
+                        .emit_batch(FindingBatch::new(findings, summaries, Vec::new()))
+                        .expect("emit");
+                    if batch_idx % 5 == 0 {
+                        s.publish_live_snapshot();
+                    }
+                }
+                writer.flush().expect("flush");
+            })
+        })
+        .collect();
+
+    for w in workers {
+        w.join().expect("worker join");
+    }
+    stop_reader.store(true, Ordering::Release);
+    let _ = reader.join().expect("reader join");
+
+    let summary = store.finalize().expect("finalize");
+    let expected_total = summary.affected_objects + summary.skipped_objects + summary.errored_objects;
+    let snap = Arc::clone(&store.live_index_snapshot());
+    assert_eq!(u64::from(snap.total_rows), expected_total);
+    assert_eq!(snap.dir_registry.root().total_objects, 1000);
+    store.close();
+    drop(store);
+
+    let reopened = ScanStore::open_readonly(&scan_dir).expect("open_readonly");
+    assert!(reopened.loaded_index_from_disk());
+    let loaded = reopened.live_index_snapshot();
+    assert_eq!(loaded.total_rows, snap.total_rows);
+    assert_eq!(loaded.dir_registry.root().total_objects, 1000);
+    assert_eq!(
+        loaded.dir_registry.root().clean_objects,
+        snap.dir_registry.root().clean_objects
+    );
+}
+
+#[test]
+fn duplicate_object_id_clean_then_affected_keeps_row_id_invariant() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = ScanStore::create(
+        tmp.path(),
+        make_config_with_detectors(make_detector_manifest()),
+        make_governor(16 * MIB),
+    )
+    .expect("create store");
+    let mut writer = store.open_worker_writer(0).expect("worker");
+
+    let clean = ObjectScanSummary::new(42, "file:///dup/a.txt", ObjectStatus::Clean);
+    let mut affected = ObjectScanSummary::new(42, "file:///dup/a.txt", ObjectStatus::Affected);
+    affected.detector_ids = vec![DetectorId(0)];
+    affected.max_severity = Some(Severity::High);
+    affected.occurrence_count = 1;
+
+    writer
+        .emit_batch(FindingBatch::new(Vec::new(), vec![clean], Vec::new()))
+        .expect("emit clean");
+    writer
+        .emit_batch(FindingBatch::new(
+            vec![make_finding(42, 0, 0x11)],
+            vec![affected],
+            Vec::new(),
+        ))
+        .expect("emit duplicate affected");
+    writer.flush().expect("flush");
+    drop(writer);
+
+    store.finalize().expect("finalize");
+    assert_eq!(store.object_row_id(42), None);
+    assert_eq!(store.indexed_object_count(), 0);
+    assert_eq!(store.live_index_snapshot().total_rows, 0);
+}
+
+#[test]
+fn binary_validation_rejects_truncated_facets_cycles_and_invalid_utf8_boundaries() {
+    use ads_store::{FrozenSegment, StringDict};
+
+    assert!(StringDict::from_vec(vec![String::from("csv"), String::from("csv")]).is_err());
+
+    let tmp = TempDir::new().expect("tempdir");
+
+    // 1. Corrupt dir_registry.bin with a valid CRC32C but a parent cycle on root (dir_id = 0, parent = 1).
+    let mut reg = DirRegistry::new();
+    let _ = reg.record_object("file:///a/b/c.txt", ObjectStatus::Affected, 10, 1);
+    reg.recompute_euler();
+    let dir_path = tmp.path().join("dir_registry.bin");
+    reg.serialize_to_file(&dir_path).expect("serialize dir");
+    {
+        let mut bytes = fs::read(&dir_path).expect("read dir");
+        bytes[24..28].copy_from_slice(&1u32.to_le_bytes());
+        let crc = crc32c::crc32c(&bytes[16..]);
+        bytes[12..16].copy_from_slice(&crc.to_le_bytes());
+        fs::write(&dir_path, &bytes).expect("write cyclic dir");
+    }
+    assert!(DirRegistry::deserialize_from_file(&dir_path).is_err());
+
+    // 2. Build a 2-row segment with multi-byte UTF-8 URI in the same dir.
+    let store = ScanStore::create(
+        tmp.path(),
+        make_config_with_detectors(make_detector_manifest()),
+        make_governor(16 * MIB),
+    )
+    .expect("create store");
+    let mut writer = store.open_worker_writer(0).expect("worker");
+    let mut s1 = ObjectScanSummary::new(1, "file:///utf8/тест.txt", ObjectStatus::Affected);
+    s1.detector_ids = vec![DetectorId(0)];
+    s1.max_severity = Some(Severity::High);
+    s1.occurrence_count = 1;
+    let mut s2 = ObjectScanSummary::new(2, "file:///utf8/b.txt", ObjectStatus::Affected);
+    s2.detector_ids = vec![DetectorId(0)];
+    s2.max_severity = Some(Severity::High);
+    s2.occurrence_count = 1;
+    writer
+        .emit_batch(FindingBatch::new(
+            vec![make_finding(1, 0, 0x22), make_finding(2, 0, 0x23)],
+            vec![s1, s2],
+            Vec::new(),
+        ))
+        .expect("emit");
+    writer.flush().expect("flush");
+    drop(writer);
+    store.finalize().expect("finalize");
+
+    let seg_path = store.scan_dir().join("index").join("seg_0000.bin");
+    let orig_bytes = fs::read(&seg_path).expect("read seg");
+
+    // Truncated `by_dir` count with valid CRC32C must fail instead of returning empty `by_dir`.
+    let mut single_dir_bm = roaring::RoaringBitmap::new();
+    single_dir_bm.insert(0);
+    single_dir_bm.insert(1);
+    let tail_bytes = 4 + 4 + 4 + single_dir_bm.serialized_size();
+    let mut truncated = orig_bytes[..orig_bytes.len() - tail_bytes + 4].to_vec();
+    let tlen = truncated.len();
+    truncated[tlen - 4..tlen].copy_from_slice(&50u32.to_le_bytes());
+    let seg_crc = crc32c::crc32c(&truncated[24..]);
+    truncated[20..24].copy_from_slice(&seg_crc.to_le_bytes());
+    let bad_seg_path = tmp.path().join("bad_seg.bin");
+    fs::write(&bad_seg_path, &truncated).expect("write bad seg");
+    assert!(FrozenSegment::deserialize_from_file(&bad_seg_path).is_err());
+
+    // Split multi-byte UTF-8 char in `uri_offsets[1]` with valid CRC32C must fail.
+    // 2 rows: header (24) + object_ids (16) + uri_offsets[0] (4) -> offset 44..48 is uri_offsets[1].
+    let mut bad_utf8 = orig_bytes;
+    bad_utf8[44..48].copy_from_slice(&14u32.to_le_bytes());
+    let bad_utf8_crc = crc32c::crc32c(&bad_utf8[24..]);
+    bad_utf8[20..24].copy_from_slice(&bad_utf8_crc.to_le_bytes());
+    let bad_utf8_path = tmp.path().join("bad_utf8_seg.bin");
+    fs::write(&bad_utf8_path, &bad_utf8).expect("write bad utf8 seg");
+    assert!(FrozenSegment::deserialize_from_file(&bad_utf8_path).is_err());
+}
