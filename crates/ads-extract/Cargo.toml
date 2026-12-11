@@ -17,8 +17,21 @@ ads-sink = { version = "0.1.0", path = "../ads-sink" }
 ads-types = { version = "0.1.0", path = "../ads-types" }
 chardetng = "0.1"
 encoding_rs = "0.8"
+html5gum = "0.9"
 memchr = "2"
+quick-xml = { version = "0.41", features = ["encoding"] }
+saphyr-parser = "0.4"
 simdutf8 = "0.1"
+struson = "0.7"
+
+[dev-dependencies]
+ads-mask = { version = "0.1.0", path = "../ads-mask" }
+ads-pack = { version = "0.1.0", path = "../ads-pack", default-features = false }
+ads-pattern = { version = "0.1.0", path = "../ads-pattern" }
+ads-validate = { version = "0.1.0", path = "../ads-validate" }
+ciborium = "0.2"
+ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "std", "zeroize"] }
+ruzstd = "0.9"
 
 [lints]
 workspace = true

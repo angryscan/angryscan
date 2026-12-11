@@ -7,9 +7,14 @@ pub mod context;
 pub mod contracts;
 pub mod csv;
 pub mod emitter;
+pub mod html;
+pub mod json;
 pub mod registry;
 pub mod source;
+mod structured;
 pub mod text;
+pub mod xml;
+pub mod yaml;
 
 pub use context::{CancelToken, ExtractContext};
 pub use contracts::{
@@ -22,6 +27,8 @@ pub use csv::{
     SpeculativeStripeScan, StripeQuoteState,
 };
 pub use emitter::{AttemptEmitter, ExtractSink};
+pub use html::HtmlExtractor;
+pub use json::JsonExtractor;
 pub use registry::{
     AttemptObserver, CandidateMatch, ExtractorRegistry, NoopAttemptObserver,
     SupervisorAttemptObserver,
@@ -35,3 +42,5 @@ pub use text::{
     UTF8_BAD_BYTE_MARKER, decode_chunk_with_map, decode_slice_with_map, detect_text_encoding,
     is_binary_sample, sanitize_utf8_with_sub,
 };
+pub use xml::XmlExtractor;
+pub use yaml::YamlExtractor;

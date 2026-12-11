@@ -191,10 +191,15 @@ impl ExtractorRegistry {
         registry
     }
 
-    /// Registers all built-in pure-Rust extractors (`builtin.text`, `builtin.csv`, ...).
+    /// Registers all built-in pure-Rust extractors (`builtin.text`, `builtin.csv`,
+    /// `builtin.json`, `builtin.yaml`, `builtin.xml`, `builtin.html`, ...).
     pub fn register_builtin_extractors(&mut self) {
         self.register(Arc::new(crate::text::TextExtractor::new()));
         self.register(Arc::new(crate::csv::CsvExtractor::new()));
+        self.register(Arc::new(crate::json::JsonExtractor::new()));
+        self.register(Arc::new(crate::yaml::YamlExtractor::new()));
+        self.register(Arc::new(crate::xml::XmlExtractor::new()));
+        self.register(Arc::new(crate::html::HtmlExtractor::new()));
     }
 
     /// Registers (or replaces by `capabilities().id`) a [`FormatExtractor`].

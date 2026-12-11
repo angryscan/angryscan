@@ -1078,7 +1078,7 @@ const fn is_utf8_continuation(byte: u8) -> bool {
     (byte & 0b1100_0000) == 0b1000_0000
 }
 
-fn incomplete_utf8_tail_len(buf: &[u8]) -> usize {
+pub(crate) fn incomplete_utf8_tail_len(buf: &[u8]) -> usize {
     let len = buf.len();
     if len == 0 {
         return 0;

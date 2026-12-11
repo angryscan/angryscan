@@ -31,9 +31,9 @@ const DELIMITERS: &[u8; 4] = b",;\t|";
 
 const NON_CSV_TEXT_EXTENSIONS: &[&str] = &[
     "txt", "log", "md", "markdown", "text", "json", "jsonl", "ndjson", "yaml", "yml", "xml",
-    "html", "htm", "conf", "cfg", "ini", "env", "sql", "rst", "adoc", "rs", "c", "h", "cc",
-    "cpp", "hpp", "java", "js", "jsx", "ts", "tsx", "py", "go", "rb", "php", "cs", "kt",
-    "swift", "sh", "bash", "zsh", "toml", "css", "scss",
+    "xsd", "wsdl", "svg", "html", "htm", "xhtml", "conf", "cfg", "ini", "env", "sql", "rst",
+    "adoc", "rs", "c", "h", "cc", "cpp", "hpp", "java", "js", "jsx", "ts", "tsx", "py", "go",
+    "rb", "php", "cs", "kt", "swift", "sh", "bash", "zsh", "toml", "css", "scss",
 ];
 
 /// Quote state at the end of a striped CSV chunk.
