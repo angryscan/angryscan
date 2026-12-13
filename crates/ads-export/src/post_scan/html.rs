@@ -37,6 +37,29 @@ fn escape_html(input: &str) -> String {
     out
 }
 
+fn write_escaped_html<W: Write>(out: &mut W, input: &str) -> std::io::Result<()> {
+    let mut start = 0;
+    for (idx, ch) in input.char_indices() {
+        let escaped = match ch {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' => "&quot;",
+            '\'' => "&#x27;",
+            _ => continue,
+        };
+        if idx > start {
+            out.write_all(&input.as_bytes()[start..idx])?;
+        }
+        out.write_all(escaped.as_bytes())?;
+        start = idx + ch.len_utf8();
+    }
+    if start < input.len() {
+        out.write_all(&input.as_bytes()[start..])?;
+    }
+    Ok(())
+}
+
 fn html_lang_attr(localizer: &Localizer) -> &'static str {
     if is_ru_locale(localizer) { "ru" } else { "en" }
 }
@@ -488,12 +511,13 @@ fn write_html_findings_table<W: Write>(
             let (raw_val, reveal_status) =
                 resolve_finding_raw_value(meta, encoding, detector_key, finding, options);
             let reveal_str = reveal_status.map_or_else(String::new, |s| s.to_string());
-            write!(
-                out,
-                "<td><code>{}</code></td><td>{}</td>",
-                escape_html(raw_val.as_deref().map_or("", String::as_str)),
-                escape_html(&reveal_str),
-            )?;
+            out.write_all(b"<td><code>")?;
+            if let Some(raw) = raw_val.as_deref() {
+                write_escaped_html(out, raw)?;
+            }
+            out.write_all(b"</code></td><td>")?;
+            write_escaped_html(out, &reveal_str)?;
+            out.write_all(b"</td>")?;
         }
         out.write_all(b"</tr>")?;
         Ok(())
@@ -501,4 +525,24 @@ fn write_html_findings_table<W: Write>(
 
     out.write_all(b"</tbody></table>")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{escape_html, write_escaped_html};
+
+    #[test]
+    fn write_escaped_html_matches_escape_html_without_allocating() {
+        for input in [
+            "",
+            "4276-3800-1234-5679",
+            "<script>alert(\"x\" & 'y')</script>",
+            "секрет & <тег> \"кавычка\" 'апостроф' конец",
+        ] {
+            let mut streamed = Vec::new();
+            write_escaped_html(&mut streamed, input).unwrap();
+            let streamed_str = String::from_utf8(streamed).unwrap();
+            assert_eq!(streamed_str, escape_html(input));
+        }
+    }
 }
