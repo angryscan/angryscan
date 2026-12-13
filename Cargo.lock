@@ -54,6 +54,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ads-config"
+version = "0.1.0"
+dependencies = [
+ "ads-detect",
+ "ads-mem",
+ "ads-pack",
+ "ads-reveal",
+ "ads-sink",
+ "ads-types",
+ "fs4",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
 name = "ads-detect"
 version = "0.1.0"
 dependencies = [

@@ -15,6 +15,7 @@ members = [
     "crates/ads-flow",
     "crates/ads-plugin",
     "crates/ads-reveal",
+    "crates/ads-config",
     "crates/ads-capi-detect",
     "crates/ads-capi",
     "crates/ads-cli",

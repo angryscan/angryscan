@@ -1,0 +1,399 @@
+//! `scans/index.json` registry with cross-process `fs4` locking, auto-rebuild, and orphan cleanup.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::ErrorKind;
+use std::path::Path;
+
+use ads_sink::ScanLifecycleState;
+use ads_types::ReadPlan;
+use fs4::fs_std::FileExt;
+use serde::{Deserialize, Serialize};
+
+use crate::atomic::write_json_atomic;
+use crate::error::ConfigError;
+use crate::paths::{WorkspacePaths, validate_safe_id};
+
+/// Current schema version for `scans/index.json`.
+pub const SCAN_INDEX_SCHEMA_VERSION: u32 = 1;
+
+/// Supported schema version for `scans/<ulid>/meta.json`.
+pub const SCAN_META_SCHEMA_VERSION: u32 = 1;
+
+/// Entry stored in `scans/index.json`, mirroring `scans/<scan_ulid>/meta.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScanIndexEntry {
+    /// Unique scan ULID identifier.
+    pub scan_ulid: String,
+    /// Scan start timestamp in nanoseconds since Unix epoch.
+    pub started_at_ns: u64,
+    /// Terminal scan completion timestamp in nanoseconds since Unix epoch, if finished.
+    #[serde(default)]
+    pub finished_at_ns: Option<u64>,
+    /// Current lifecycle status of the scan.
+    pub status: ScanLifecycleState,
+    /// Active store epoch (`0` on creation, incremented on resume).
+    pub epoch: u32,
+    /// Scan profile identifier.
+    pub scan_profile: String,
+    /// Read strategy (`Full` or `FastScan`).
+    pub read_plan: ReadPlan,
+    /// Whether untrusted packs were explicitly allowed for this scan.
+    #[serde(default)]
+    pub untrusted_packs_allowed: bool,
+    /// Identifiers of untrusted packs loaded during this scan.
+    #[serde(default)]
+    pub untrusted_pack_ids: Vec<String>,
+    /// Whether raw matched values were retained.
+    pub include_raw_values: bool,
+    /// Optional target paths/URIs recorded for this scan.
+    #[serde(default)]
+    pub targets: Vec<String>,
+}
+
+/// Top-level scan registry persisted atomically in `scans/index.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScanIndex {
+    /// Index schema version (`SCAN_INDEX_SCHEMA_VERSION = 1`).
+    pub schema_version: u32,
+    /// Deterministic list of scan entries (newest first).
+    #[serde(default)]
+    pub entries: Vec<ScanIndexEntry>,
+}
+
+impl Default for ScanIndex {
+    fn default() -> Self {
+        Self {
+            schema_version: SCAN_INDEX_SCHEMA_VERSION,
+            entries: Vec::new(),
+        }
+    }
+}
+
+/// Summary of files removed by [`crate::WorkspaceStore::cleanup_orphaned_temp_files`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CleanupReport {
+    /// Count of orphaned `.tmp*` files deleted across config/packs/profiles/jobs/scans directories.
+    pub removed_temp_files: usize,
+    /// Count of orphaned spill/merge files deleted inside `Completed` scan `runs/` directories.
+    pub removed_run_files: usize,
+}
+
+/// Minimal view of `ads-store`'s `scans/<ulid>/meta.json` (parsed without depending on `ads-store`).
+#[derive(Debug, Deserialize)]
+struct ScanMetaSnapshot {
+    schema_version: u32,
+    scan_ulid: String,
+    started_at_ns: u64,
+    #[serde(default)]
+    finished_at_ns: Option<u64>,
+    status: ScanLifecycleState,
+    epoch: u32,
+    scan_profile: String,
+    read_plan: ReadPlan,
+    #[serde(default)]
+    untrusted_packs_allowed: bool,
+    #[serde(default)]
+    untrusted_pack_ids: Vec<String>,
+    include_raw_values: bool,
+    #[serde(default)]
+    targets: Vec<String>,
+}
+
+impl ScanIndexEntry {
+    /// Parses a [`ScanIndexEntry`] directly from a `scans/<ulid>/meta.json` file.
+    pub fn from_meta_file(meta_path: &Path) -> Result<Self, ConfigError> {
+        let bytes = fs::read(meta_path).map_err(|err| ConfigError::io(meta_path, err))?;
+        let meta: ScanMetaSnapshot =
+            serde_json::from_slice(&bytes).map_err(|err| ConfigError::JsonParse {
+                path: Some(meta_path.to_path_buf()),
+                message: err.to_string(),
+            })?;
+        if meta.schema_version != SCAN_META_SCHEMA_VERSION {
+            return Err(ConfigError::UnsupportedSchemaVersion {
+                path: Some(meta_path.to_path_buf()),
+                expected: SCAN_META_SCHEMA_VERSION,
+                actual: meta.schema_version,
+            });
+        }
+        validate_safe_id(&meta.scan_ulid)?;
+        Ok(Self {
+            scan_ulid: meta.scan_ulid,
+            started_at_ns: meta.started_at_ns,
+            finished_at_ns: meta.finished_at_ns,
+            status: meta.status,
+            epoch: meta.epoch,
+            scan_profile: meta.scan_profile,
+            read_plan: meta.read_plan,
+            untrusted_packs_allowed: meta.untrusted_packs_allowed,
+            untrusted_pack_ids: meta.untrusted_pack_ids,
+            include_raw_values: meta.include_raw_values,
+            targets: meta.targets,
+        })
+    }
+}
+
+struct FileLockGuard {
+    file: File,
+}
+
+impl FileLockGuard {
+    fn open_lock_file(lock_path: &Path) -> Result<File, ConfigError> {
+        if let Some(parent) = lock_path.parent() {
+            fs::create_dir_all(parent).map_err(|err| ConfigError::io(parent, err))?;
+        }
+        OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(lock_path)
+            .map_err(|err| ConfigError::io(lock_path, err))
+    }
+
+    fn acquire_shared(lock_path: &Path) -> Result<Self, ConfigError> {
+        let file = Self::open_lock_file(lock_path)?;
+        FileExt::lock_shared(&file).map_err(|err| ConfigError::io(lock_path, err))?;
+        Ok(Self { file })
+    }
+
+    fn acquire_exclusive(lock_path: &Path) -> Result<Self, ConfigError> {
+        let file = Self::open_lock_file(lock_path)?;
+        FileExt::lock_exclusive(&file).map_err(|err| ConfigError::io(lock_path, err))?;
+        Ok(Self { file })
+    }
+}
+
+impl Drop for FileLockGuard {
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&self.file);
+    }
+}
+
+pub(crate) fn load_or_rebuild_index(paths: &WorkspacePaths) -> Result<ScanIndex, ConfigError> {
+    let lock_path = paths.scan_index_lock_file();
+    let index_path = paths.scan_index_file();
+
+    {
+        let _shared = FileLockGuard::acquire_shared(&lock_path)?;
+        if let Some(index) = read_valid_index(&index_path) {
+            return Ok(index);
+        }
+    }
+
+    // Release shared lock before acquiring exclusive lock to prevent cross-platform upgrade deadlocks.
+    let _exclusive = FileLockGuard::acquire_exclusive(&lock_path)?;
+    if let Some(index) = read_valid_index(&index_path) {
+        return Ok(index);
+    }
+    rebuild_index_unlocked(paths)
+}
+
+pub(crate) fn upsert_scan_entry(
+    paths: &WorkspacePaths,
+    entry: ScanIndexEntry,
+) -> Result<(), ConfigError> {
+    validate_safe_id(&entry.scan_ulid)?;
+    let lock_path = paths.scan_index_lock_file();
+    let index_path = paths.scan_index_file();
+    let _exclusive = FileLockGuard::acquire_exclusive(&lock_path)?;
+
+    let mut index = match read_valid_index(&index_path) {
+        Some(existing) => existing,
+        None => collect_index_from_meta(paths)?,
+    };
+
+    if let Some(slot) = index
+        .entries
+        .iter_mut()
+        .find(|existing| existing.scan_ulid == entry.scan_ulid)
+    {
+        *slot = entry;
+    } else {
+        index.entries.push(entry);
+    }
+    sort_entries(&mut index.entries);
+    write_json_atomic(&index_path, &index)
+}
+
+pub(crate) fn remove_scan_entry(
+    paths: &WorkspacePaths,
+    scan_ulid: &str,
+) -> Result<bool, ConfigError> {
+    validate_safe_id(scan_ulid)?;
+    let lock_path = paths.scan_index_lock_file();
+    let index_path = paths.scan_index_file();
+    let _exclusive = FileLockGuard::acquire_exclusive(&lock_path)?;
+
+    let mut index = match read_valid_index(&index_path) {
+        Some(existing) => existing,
+        None => collect_index_from_meta(paths)?,
+    };
+
+    let before = index.entries.len();
+    index.entries.retain(|entry| entry.scan_ulid != scan_ulid);
+    let removed = index.entries.len() < before;
+    if removed || !index_path.is_file() {
+        write_json_atomic(&index_path, &index)?;
+    }
+    Ok(removed)
+}
+
+pub(crate) fn rebuild_scan_index(paths: &WorkspacePaths) -> Result<ScanIndex, ConfigError> {
+    let lock_path = paths.scan_index_lock_file();
+    let _exclusive = FileLockGuard::acquire_exclusive(&lock_path)?;
+    rebuild_index_unlocked(paths)
+}
+
+pub(crate) fn cleanup_orphaned_temp_files(
+    paths: &WorkspacePaths,
+) -> Result<CleanupReport, ConfigError> {
+    let mut report = CleanupReport::default();
+
+    for dir in [
+        paths.config_dir().to_path_buf(),
+        paths.packs_dir(),
+        paths.profiles_dir(),
+        paths.jobs_dir(),
+    ] {
+        report.removed_temp_files += remove_temp_files_in_dir(&dir)?;
+    }
+
+    let scans_dir = paths.scans_dir();
+    if is_real_dir(&scans_dir) {
+        let _exclusive = FileLockGuard::acquire_exclusive(&paths.scan_index_lock_file())?;
+        report.removed_temp_files += remove_temp_files_in_dir(&scans_dir)?;
+
+        for entry in fs::read_dir(&scans_dir).map_err(|err| ConfigError::io(&scans_dir, err))? {
+            let entry = entry.map_err(|err| ConfigError::io(&scans_dir, err))?;
+            if !entry.file_type().is_ok_and(|ft| ft.is_dir()) || is_hidden_entry(&entry.file_name())
+            {
+                continue;
+            }
+            let entry_dir = entry.path();
+            let meta_path = entry_dir.join("meta.json");
+            let Ok(meta) = ScanIndexEntry::from_meta_file(&meta_path) else {
+                continue;
+            };
+            if matches!(meta.status, ScanLifecycleState::Completed) {
+                report.removed_temp_files += remove_temp_files_in_dir(&entry_dir)?;
+                report.removed_run_files += cleanup_completed_runs_dir(&entry_dir.join("runs"))?;
+            }
+        }
+    }
+
+    Ok(report)
+}
+
+fn read_valid_index(index_path: &Path) -> Option<ScanIndex> {
+    let bytes = fs::read(index_path).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut index: ScanIndex = serde_json::from_slice(&bytes).ok()?;
+    if index.schema_version != SCAN_INDEX_SCHEMA_VERSION {
+        return None;
+    }
+    sort_entries(&mut index.entries);
+    Some(index)
+}
+
+fn collect_index_from_meta(paths: &WorkspacePaths) -> Result<ScanIndex, ConfigError> {
+    let scans_dir = paths.scans_dir();
+    let mut by_ulid = BTreeMap::new();
+
+    if is_real_dir(&scans_dir) {
+        for entry in fs::read_dir(&scans_dir).map_err(|err| ConfigError::io(&scans_dir, err))? {
+            let entry = entry.map_err(|err| ConfigError::io(&scans_dir, err))?;
+            if !entry.file_type().is_ok_and(|ft| ft.is_dir()) || is_hidden_entry(&entry.file_name())
+            {
+                continue;
+            }
+            let meta_path = entry.path().join("meta.json");
+            if let Ok(parsed) = ScanIndexEntry::from_meta_file(&meta_path) {
+                by_ulid.insert(parsed.scan_ulid.clone(), parsed);
+            }
+        }
+    }
+
+    let mut entries: Vec<ScanIndexEntry> = by_ulid.into_values().collect();
+    sort_entries(&mut entries);
+    Ok(ScanIndex {
+        schema_version: SCAN_INDEX_SCHEMA_VERSION,
+        entries,
+    })
+}
+
+fn rebuild_index_unlocked(paths: &WorkspacePaths) -> Result<ScanIndex, ConfigError> {
+    let index = collect_index_from_meta(paths)?;
+    write_json_atomic(&paths.scan_index_file(), &index)?;
+    Ok(index)
+}
+
+fn sort_entries(entries: &mut [ScanIndexEntry]) {
+    entries.sort_by(|a, b| {
+        b.started_at_ns
+            .cmp(&a.started_at_ns)
+            .then_with(|| b.scan_ulid.cmp(&a.scan_ulid))
+    });
+}
+
+fn is_hidden_entry(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|s| s.starts_with('.'))
+}
+
+fn is_orphan_temp_filename(name: &str) -> bool {
+    name != ".index.lock"
+        && name != ".wal.lock"
+        && (name.starts_with(".tmp")
+            || Path::new(name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp")))
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir())
+}
+
+fn remove_temp_files_in_dir(dir: &Path) -> Result<usize, ConfigError> {
+    remove_matching_files_in_dir(dir, is_orphan_temp_filename)
+}
+
+fn cleanup_completed_runs_dir(runs_dir: &Path) -> Result<usize, ConfigError> {
+    remove_matching_files_in_dir(runs_dir, |_| true)
+}
+
+fn remove_matching_files_in_dir<F>(dir: &Path, should_remove: F) -> Result<usize, ConfigError>
+where
+    F: Fn(&str) -> bool,
+{
+    if !is_real_dir(dir) {
+        return Ok(0);
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(ConfigError::io(dir, err)),
+    };
+    let mut removed = 0usize;
+    for entry in entries {
+        let entry = entry.map_err(|err| ConfigError::io(dir, err))?;
+        if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if should_remove(&name) {
+            let path = entry.path();
+            match fs::remove_file(&path) {
+                Ok(()) => removed += 1,
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => return Err(ConfigError::io(&path, err)),
+            }
+        }
+    }
+    Ok(removed)
+}

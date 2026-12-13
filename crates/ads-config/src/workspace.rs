@@ -1,0 +1,243 @@
+//! High-level workspace store API for configs, trust anchors, profiles, jobs, and scan index.
+
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use crate::atomic::{read_toml_file, write_toml_atomic};
+use crate::error::ConfigError;
+use crate::index::{
+    CleanupReport, ScanIndex, ScanIndexEntry, cleanup_orphaned_temp_files, load_or_rebuild_index,
+    rebuild_scan_index, remove_scan_entry, upsert_scan_entry,
+};
+use crate::model::{
+    JobConfig, ScanProfileConfig, TrustConfig, WorkspaceConfig, validate_config,
+    validate_job_config, validate_profile_config, validate_trust_config,
+};
+use crate::paths::{WorkspaceMode, WorkspacePaths, resolve_id_or_path, validate_safe_id};
+
+/// Database-free workspace manager for configs, trust, profiles, jobs, and `scans/index.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceStore {
+    paths: WorkspacePaths,
+}
+
+impl WorkspaceStore {
+    /// Creates a [`WorkspaceStore`] from resolved [`WorkspacePaths`].
+    #[must_use]
+    pub const fn new(paths: WorkspacePaths) -> Self {
+        Self { paths }
+    }
+
+    /// Creates a [`WorkspaceStore`] from a [`WorkspaceMode`].
+    #[must_use]
+    pub const fn from_mode(mode: WorkspaceMode) -> Self {
+        Self::new(WorkspacePaths::new(mode))
+    }
+
+    /// Creates a `Portable` [`WorkspaceStore`] rooted at `root`.
+    #[must_use]
+    pub fn portable(root: impl Into<PathBuf>) -> Self {
+        Self::new(WorkspacePaths::portable(root))
+    }
+
+    /// Returns the resolved [`WorkspacePaths`].
+    #[must_use]
+    pub const fn paths(&self) -> &WorkspacePaths {
+        &self.paths
+    }
+
+    /// Creates workspace directories (`keys/`, `packs/`, `profiles/`, `jobs/`, `scans/`).
+    pub fn init_dirs(&self) -> Result<(), ConfigError> {
+        self.paths.init_dirs()
+    }
+
+    /// Loads `config.toml` or returns [`WorkspaceConfig::default`] when `config.toml` does not exist.
+    pub fn load_or_default_config(&self) -> Result<WorkspaceConfig, ConfigError> {
+        let path = self.paths.config_file();
+        match read_toml_file::<WorkspaceConfig>(&path) {
+            Ok(config) => {
+                validate_config(&config).map_err(|err| attach_path(err, &path))?;
+                Ok(config)
+            }
+            Err(ConfigError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
+                Ok(WorkspaceConfig::default())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Validates and atomically persists `config.toml`.
+    pub fn save_config(&self, config: &WorkspaceConfig) -> Result<(), ConfigError> {
+        validate_config(config)?;
+        write_toml_atomic(&self.paths.config_file(), config)
+    }
+
+    /// Validates a [`WorkspaceConfig`] instance.
+    pub fn validate_config(&self, config: &WorkspaceConfig) -> Result<(), ConfigError> {
+        validate_config(config)
+    }
+
+    /// Loads `packs/trust.toml` or returns [`TrustConfig::default`] when `packs/trust.toml` does not exist.
+    pub fn load_or_default_trust(&self) -> Result<TrustConfig, ConfigError> {
+        let path = self.paths.trust_file();
+        match read_toml_file::<TrustConfig>(&path) {
+            Ok(trust) => {
+                validate_trust_config(&trust).map_err(|err| attach_path(err, &path))?;
+                Ok(trust)
+            }
+            Err(ConfigError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
+                Ok(TrustConfig::default())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Validates and atomically persists `packs/trust.toml`.
+    pub fn save_trust(&self, trust: &TrustConfig) -> Result<(), ConfigError> {
+        validate_trust_config(trust)?;
+        write_toml_atomic(&self.paths.trust_file(), trust)
+    }
+
+    /// Loads a [`ScanProfileConfig`] by safe `<id>` (`<workspace>/profiles/<id>.toml`) or explicit file path.
+    pub fn load_profile(&self, id_or_path: &str) -> Result<ScanProfileConfig, ConfigError> {
+        let path = resolve_id_or_path(&self.paths.profiles_dir(), id_or_path)?;
+        let profile: ScanProfileConfig = read_toml_file(&path)?;
+        validate_profile_config(&profile, false).map_err(|err| attach_path(err, &path))?;
+        Ok(profile)
+    }
+
+    /// Validates and atomically persists `profiles/<profile.id>.toml`.
+    pub fn save_profile(&self, profile: &ScanProfileConfig) -> Result<(), ConfigError> {
+        validate_profile_config(profile, true)?;
+        let path = self
+            .paths
+            .profiles_dir()
+            .join(format!("{}.toml", profile.id));
+        write_toml_atomic(&path, profile)
+    }
+
+    /// Lists all valid profiles in `<workspace>/profiles/*.toml`, sorted by `id`.
+    pub fn list_profiles(&self) -> Result<Vec<ScanProfileConfig>, ConfigError> {
+        let dir = self.paths.profiles_dir();
+        let mut profiles = Vec::new();
+        for path in list_toml_files(&dir)? {
+            let profile: ScanProfileConfig = read_toml_file(&path)?;
+            validate_profile_config(&profile, false).map_err(|err| attach_path(err, &path))?;
+            profiles.push(profile);
+        }
+        profiles.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(profiles)
+    }
+
+    /// Loads a [`JobConfig`] by safe `<id>` (`<workspace>/jobs/<id>.toml`) or explicit file path.
+    pub fn load_job(&self, id_or_path: &str) -> Result<JobConfig, ConfigError> {
+        let path = resolve_id_or_path(&self.paths.jobs_dir(), id_or_path)?;
+        let job: JobConfig = read_toml_file(&path)?;
+        validate_job_config(&job, false).map_err(|err| attach_path(err, &path))?;
+        Ok(job)
+    }
+
+    /// Validates and atomically persists `jobs/<job.id>.toml`.
+    pub fn save_job(&self, job: &JobConfig) -> Result<(), ConfigError> {
+        validate_job_config(job, true)?;
+        let path = self.paths.jobs_dir().join(format!("{}.toml", job.id));
+        write_toml_atomic(&path, job)
+    }
+
+    /// Lists all valid jobs in `<workspace>/jobs/*.toml`, sorted by `id`.
+    pub fn list_jobs(&self) -> Result<Vec<JobConfig>, ConfigError> {
+        let dir = self.paths.jobs_dir();
+        let mut jobs = Vec::new();
+        for path in list_toml_files(&dir)? {
+            let job: JobConfig = read_toml_file(&path)?;
+            validate_job_config(&job, false).map_err(|err| attach_path(err, &path))?;
+            jobs.push(job);
+        }
+        jobs.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(jobs)
+    }
+
+    /// Lists all scans from `scans/index.json`, auto-rebuilding from `scans/*/meta.json` if missing or corrupt.
+    pub fn list_scans(&self) -> Result<Vec<ScanIndexEntry>, ConfigError> {
+        Ok(load_or_rebuild_index(&self.paths)?.entries)
+    }
+
+    /// Looks up a single scan by `scan_ulid` from `scans/index.json` (auto-rebuilding if needed).
+    pub fn get_scan(&self, scan_ulid: &str) -> Result<Option<ScanIndexEntry>, ConfigError> {
+        validate_safe_id(scan_ulid)?;
+        let index = load_or_rebuild_index(&self.paths)?;
+        Ok(index
+            .entries
+            .into_iter()
+            .find(|entry| entry.scan_ulid == scan_ulid))
+    }
+
+    /// Registers a new scan entry in `scans/index.json` under an exclusive `fs4` file lock.
+    pub fn register_scan(&self, entry: ScanIndexEntry) -> Result<(), ConfigError> {
+        upsert_scan_entry(&self.paths, entry)
+    }
+
+    /// Inserts or updates a scan entry in `scans/index.json` under an exclusive `fs4` file lock.
+    pub fn upsert_scan(&self, entry: ScanIndexEntry) -> Result<(), ConfigError> {
+        upsert_scan_entry(&self.paths, entry)
+    }
+
+    /// Removes `scan_ulid` from `scans/index.json` under an exclusive `fs4` file lock.
+    pub fn remove_scan(&self, scan_ulid: &str) -> Result<bool, ConfigError> {
+        remove_scan_entry(&self.paths, scan_ulid)
+    }
+
+    /// Rebuilds `scans/index.json` from `scans/*/meta.json` under an exclusive `fs4` file lock.
+    pub fn rebuild_scan_index(&self) -> Result<ScanIndex, ConfigError> {
+        rebuild_scan_index(&self.paths)
+    }
+
+    /// Removes orphaned `.tmp*` files and `runs/` spill files inside `Completed` scans.
+    pub fn cleanup_orphaned_temp_files(&self) -> Result<CleanupReport, ConfigError> {
+        cleanup_orphaned_temp_files(&self.paths)
+    }
+}
+
+fn attach_path(err: ConfigError, path: &Path) -> ConfigError {
+    match err {
+        ConfigError::UnsupportedSchemaVersion {
+            path: None,
+            expected,
+            actual,
+        } => ConfigError::UnsupportedSchemaVersion {
+            path: Some(path.to_path_buf()),
+            expected,
+            actual,
+        },
+        other => other,
+    }
+}
+
+fn list_toml_files(dir: &Path) -> Result<Vec<PathBuf>, ConfigError> {
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|err| ConfigError::io(dir, err))? {
+        let entry = entry.map_err(|err| ConfigError::io(dir, err))?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        if Path::new(&name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
+        {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    Ok(paths)
+}

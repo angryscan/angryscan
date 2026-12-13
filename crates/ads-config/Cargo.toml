@@ -1,0 +1,26 @@
+[package]
+name = "ads-config"
+description = "Database-free atomic workspace configuration (Portable/Installed), profile/job loading, and fs4-locked scan index."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[dependencies]
+ads-detect = { version = "0.1.0", path = "../ads-detect" }
+ads-mem = { version = "0.1.0", path = "../ads-mem" }
+ads-pack = { version = "0.1.0", path = "../ads-pack", default-features = false }
+ads-reveal = { version = "0.1.0", path = "../ads-reveal" }
+ads-sink = { version = "0.1.0", path = "../ads-sink" }
+ads-types = { version = "0.1.0", path = "../ads-types" }
+fs4 = "0.13"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3"
+toml = "1.1"
+
+[lints]
+workspace = true
