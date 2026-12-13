@@ -21,7 +21,7 @@ use crate::structured::strip_utf8_bom;
 use crate::text::{DetectedSample, TextEncoding, detect_text_encoding, incomplete_utf8_tail_len};
 
 use super::verify_util::{
-    CatalogRule, MAX_CONTEXT_RADIUS_CHARS, build_context_window, parse_encoding_label,
+    CatalogRule, MAX_CONTEXT_RADIUS_CHARS, build_context_window, head_chars, parse_encoding_label,
     search_and_verify_in_text,
 };
 
@@ -115,8 +115,14 @@ impl<'a> SourceUtf8Transcoder<'a> {
                 let rem = self.total_len - self.pos;
                 let want = usize::try_from(rem).unwrap_or(usize::MAX).min(tmp.len());
                 let n = self.source.read_at(self.pos, &mut tmp[..want])?;
-                self.pos = self.pos.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
-                self.raw_buf.extend_from_slice(&tmp[..n]);
+                if n == 0 {
+                    // Treat premature source EOF as end-of-stream so buffered bytes flush
+                    // cleanly instead of spinning in an infinite loop.
+                    self.total_len = self.pos;
+                } else {
+                    self.pos = self.pos.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+                    self.raw_buf.extend_from_slice(&tmp[..n]);
+                }
             }
             let eof = self.pos >= self.total_len;
             if self.raw_buf.is_empty() && eof {
@@ -307,7 +313,8 @@ impl BestCandidate {
         let (win, range) = if span.start < span.end || !matched.is_empty() {
             build_context_window(text, span, radius)
         } else {
-            (Zeroizing::new(String::from(text)), 0..0)
+            let truncated = head_chars(text, radius.saturating_mul(2).max(128));
+            (Zeroizing::new(String::from(truncated)), 0..0)
         };
         if Self::rank(status) > Self::rank(self.status) || self.context_window.is_empty() {
             self.matched_value = matched;
@@ -338,5 +345,121 @@ impl BestCandidate {
             match_range_in_window: self.match_range_in_window,
             metadata: meta,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use ads_mask::MaskConfig;
+    use ads_reveal::{UserSigBoundary, UserSignatureSpec};
+    use ads_types::{Hmac256, Locator};
+    use encoding_rs::WINDOWS_1251;
+
+    use super::*;
+
+    struct TruncatedSource {
+        data: Vec<u8>,
+        reported_len: u64,
+        zero_reads: AtomicUsize,
+    }
+
+    impl TruncatedSource {
+        fn new(data: Vec<u8>, reported_len: u64) -> Self {
+            Self {
+                data,
+                reported_len,
+                zero_reads: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl RandomAccessSource for TruncatedSource {
+        fn len(&self) -> u64 {
+            self.reported_len
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+            let off = usize::try_from(offset).unwrap_or(usize::MAX);
+            if off >= self.data.len() {
+                if self.zero_reads.fetch_add(1, Ordering::SeqCst) >= 8 {
+                    return Err(io::Error::other("premature EOF loop detected"));
+                }
+                return Ok(0);
+            }
+            let avail = &self.data[off..];
+            let n = avail.len().min(buf.len());
+            buf[..n].copy_from_slice(&avail[..n]);
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn f1_transcoder_terminates_on_premature_eof_utf8_and_cp1251() {
+        let utf8_src = TruncatedSource::new(b"hello".to_vec(), 64);
+        let mut utf8_reader = SourceUtf8Transcoder::new(&utf8_src, TextEncoding::Utf8, 0);
+        let mut utf8_out = String::new();
+        utf8_reader.read_to_string(&mut utf8_out).unwrap();
+        assert_eq!(utf8_out, "hello");
+        assert!(utf8_src.zero_reads.load(Ordering::SeqCst) <= 1);
+
+        // Truncated multi-byte UTF-8 sequence at premature EOF must flush lossily without looping.
+        let mut split_utf8 = b"ok".to_vec();
+        split_utf8.push(0xD0);
+        let utf8_split_src = TruncatedSource::new(split_utf8, 64);
+        let mut utf8_split_reader =
+            SourceUtf8Transcoder::new(&utf8_split_src, TextEncoding::Utf8, 0);
+        let mut utf8_split_out = String::new();
+        utf8_split_reader
+            .read_to_string(&mut utf8_split_out)
+            .unwrap();
+        assert_eq!(utf8_split_out, "ok\u{FFFD}");
+        assert!(utf8_split_src.zero_reads.load(Ordering::SeqCst) <= 1);
+
+        let (cp_bytes, _, _) = WINDOWS_1251.encode("Привет");
+        let cp_src = TruncatedSource::new(cp_bytes.into_owned(), 64);
+        let mut cp_reader = SourceUtf8Transcoder::new(&cp_src, TextEncoding::Windows1251, 0);
+        let mut cp_out = String::new();
+        cp_reader.read_to_string(&mut cp_out).unwrap();
+        assert_eq!(cp_out, "Привет");
+        assert!(cp_src.zero_reads.load(Ordering::SeqCst) <= 1);
+    }
+
+    #[test]
+    fn f6_best_candidate_truncates_context_window_on_not_a_match() {
+        let mut best = BestCandidate::empty();
+        let loc = Locator::file_byte_range("file:///a.json", 0, 1);
+        let master_key = LedgerMasterKey::from_bytes([0x11u8; 32]);
+        let mut req = ResolveLocatorRequest::new(
+            Path::new("a.json"),
+            &loc,
+            "user.sig.secret",
+            *master_key.key_id(),
+            Hmac256([0u8; 32]),
+        );
+        req.context_radius_chars = 64;
+        let sig = UserSignatureSpec {
+            key: String::from("user.sig.secret"),
+            literal: String::from("NeverFoundLiteral"),
+            boundary_mode: UserSigBoundary::WholeWord,
+            case_insensitive: false,
+            mask_default: MaskConfig::redact('*'),
+        };
+        let long_text = "а".repeat(2000);
+        let matched = best
+            .update_from_text(
+                &long_text,
+                true,
+                &req,
+                CatalogRule::UserSignature(&sig),
+                &master_key,
+            )
+            .unwrap();
+        assert!(!matched);
+        assert_eq!(best.status, SpanVerifyStatus::NotAMatch);
+        assert_eq!(best.match_range_in_window, 0..0);
+        assert_eq!(best.context_window.chars().count(), 128);
     }
 }

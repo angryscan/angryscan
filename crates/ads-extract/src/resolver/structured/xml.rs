@@ -9,7 +9,7 @@ use quick_xml::events::{BytesStart, Event};
 use quick_xml::reader::Reader as XmlReader;
 
 use crate::source::RandomAccessSource;
-use crate::structured::JsonPathBuilder;
+use crate::structured::{JsonPathBuilder, MAX_INLINE_SCALAR_BYTES};
 use crate::xml::{is_ascii_compatible_xml_encoding, normalize_and_unescape_attr};
 
 use super::super::verify_util::CatalogRule;
@@ -106,21 +106,29 @@ fn append_xml_general_ref(
     gref: &quick_xml::events::BytesRef<'_>,
     dec: Option<quick_xml::encoding::Decoder>,
     buf: &mut String,
+    max_text: usize,
 ) -> Result<(), Box<ResolveOutcome>> {
     if gref.is_char_ref() {
         let ch = gref
             .resolve_char_ref()
             .map_err(|e| Box::new(ResolveOutcome::IoError(e.to_string())))?
             .unwrap_or('\u{FFFD}');
-        buf.push(ch);
+        if buf.len().saturating_add(ch.len_utf8()) <= max_text {
+            buf.push(ch);
+        }
     } else {
         let entity_name = decode_xml_str(gref.as_ref(), dec)?;
         if let Some(predef) = resolve_predefined_entity(&entity_name) {
-            buf.push_str(predef);
+            if buf.len().saturating_add(predef.len()) <= max_text {
+                buf.push_str(predef);
+            }
         } else {
-            buf.push('&');
-            buf.push_str(&entity_name);
-            buf.push(';');
+            let piece_len = entity_name.len().saturating_add(2);
+            if buf.len().saturating_add(piece_len) <= max_text {
+                buf.push('&');
+                buf.push_str(&entity_name);
+                buf.push(';');
+            }
         }
     }
     Ok(())
@@ -196,12 +204,14 @@ fn scan_xml_reader_for_path<R: std::io::BufRead>(
                 path.pop();
                 let trimmed = frame.text_buf.trim();
                 if !trimmed.is_empty() {
-                    let actual_path = if !frame.has_child_elements && !frame.has_attrs {
-                        path.format_with_member(&frame.local_name)
+                    let path_matches = if !frame.has_child_elements && !frame.has_attrs {
+                        path.format_with_member(&frame.local_name) == target_path
+                            || (frame.text_buf.len() > MAX_INLINE_SCALAR_BYTES
+                                && elem_path == target_path)
                     } else {
-                        elem_path
+                        elem_path == target_path
                     };
-                    if actual_path == target_path
+                    if path_matches
                         && best.update_from_text(trimmed, true, req, rule, master_key)?
                     {
                         return Ok(());
@@ -226,7 +236,7 @@ fn scan_xml_reader_for_path<R: std::io::BufRead>(
             }
             Event::GeneralRef(gref) => {
                 if let Some(top) = stack.last_mut() {
-                    append_xml_general_ref(&gref, dec, &mut top.text_buf)?;
+                    append_xml_general_ref(&gref, dec, &mut top.text_buf, max_text)?;
                 }
             }
             Event::Comment(_) | Event::Decl(_) | Event::PI(_) | Event::DocType(_) | Event::Eof => {}
@@ -292,4 +302,38 @@ fn check_xml_attrs(
         }
     }
     Ok((has_non_empty, false))
+}
+
+#[cfg(test)]
+mod tests {
+    use quick_xml::events::BytesRef;
+
+    use super::*;
+
+    #[test]
+    fn f3_append_xml_general_ref_respects_max_text() {
+        let mut buf = String::from("abcd");
+        let max_text = 6;
+
+        // Predefined entity "&amp;" -> "&" (1 byte): 4 + 1 <= 6 -> allowed.
+        append_xml_general_ref(&BytesRef::new("amp"), None, &mut buf, max_text).unwrap();
+        assert_eq!(buf, "abcd&");
+
+        // Multi-byte char ref "&#x1F600;" (4 bytes): 5 + 4 > 6 -> must be skipped.
+        append_xml_general_ref(&BytesRef::new("#x1F600"), None, &mut buf, max_text).unwrap();
+        assert_eq!(buf, "abcd&");
+
+        // Unknown entity "&foo;" (5 bytes): 5 + 5 > 6 -> must be skipped.
+        append_xml_general_ref(&BytesRef::new("foo"), None, &mut buf, max_text).unwrap();
+        assert_eq!(buf, "abcd&");
+
+        // Single-byte char ref "&#65;" ('A', 1 byte): 5 + 1 <= 6 -> allowed.
+        append_xml_general_ref(&BytesRef::new("#65"), None, &mut buf, max_text).unwrap();
+        assert_eq!(buf, "abcd&A");
+
+        // One more predefined entity "&lt;" (1 byte): 6 + 1 > 6 -> must be skipped.
+        append_xml_general_ref(&BytesRef::new("lt"), None, &mut buf, max_text).unwrap();
+        assert_eq!(buf, "abcd&A");
+        assert!(buf.len() <= max_text);
+    }
 }

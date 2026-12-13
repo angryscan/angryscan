@@ -108,6 +108,24 @@ impl CanonicalTextSink for BoundedRangeSink {
     }
 }
 
+fn preflight_canonical_range(
+    raw_start: u64,
+    raw_end: u64,
+    rule: CatalogRule<'_>,
+    meta: &ResolvedContextMeta,
+) -> Option<ResolveOutcome> {
+    if raw_start > raw_end || (raw_end - raw_start) > rule.max_match_bytes() as u64 {
+        return Some(ResolveOutcome::Resolved(ResolvedLocatorSpan {
+            matched_value: Zeroizing::new(String::new()),
+            status: SpanVerifyStatus::NotAMatch,
+            context_window: Zeroizing::new(String::new()),
+            match_range_in_window: 0..0,
+            metadata: meta.clone(),
+        }));
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn verify_canonical_range(
     sink: &BoundedRangeSink,
@@ -226,6 +244,9 @@ pub(crate) fn resolve_ooxml_text_part(
     if !is_supported_zip_entry(entry) {
         return ResolveOutcome::IoError(format!("unsupported or encrypted OOXML part: {part_path}"));
     }
+    if let Some(outcome) = preflight_canonical_range(raw_start, raw_end, rule, &meta) {
+        return outcome;
+    }
 
     let radius = req.context_radius_chars.min(MAX_CONTEXT_RADIUS_CHARS);
     let pad = (radius as u64).saturating_mul(4).saturating_add(256);
@@ -269,6 +290,9 @@ pub(crate) fn resolve_xlsx_aux_part(
         return ResolveOutcome::IoError(format!(
             "unsupported or encrypted XLSX aux part: {part_path}"
         ));
+    }
+    if let Some(outcome) = preflight_canonical_range(raw_start, raw_end, rule, &meta) {
+        return outcome;
     }
 
     let radius = req.context_radius_chars.min(MAX_CONTEXT_RADIUS_CHARS);
@@ -746,6 +770,9 @@ pub(crate) fn resolve_odf_part_range(
     };
     if !is_supported_zip_entry(entry) {
         return ResolveOutcome::IoError(format!("unsupported or encrypted ODF part: {part_path}"));
+    }
+    if let Some(outcome) = preflight_canonical_range(raw_start, raw_end, rule, &meta) {
+        return outcome;
     }
 
     let radius = req.context_radius_chars.min(MAX_CONTEXT_RADIUS_CHARS);

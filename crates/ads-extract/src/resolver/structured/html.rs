@@ -1,7 +1,8 @@
 //! Read-only format-aware resolvers for `HTML`.
 
 use ads_reveal::{
-    LedgerMasterKey, ResolveLocatorRequest, ResolveOutcome, ResolvedContextMeta, SpanVerifyStatus,
+    LedgerMasterKey, ResolveLocatorRequest, ResolveOutcome, ResolvedContextMeta,
+    ResolvedLocatorSpan, SpanVerifyStatus,
 };
 use html5gum::{DefaultEmitter, IoReader, Token, Tokenizer};
 use zeroize::Zeroizing;
@@ -10,7 +11,9 @@ use crate::html::{attr_name_or_id, get_attr_ci, is_block_separator_tag, normaliz
 use crate::source::RandomAccessSource;
 
 use super::super::verify_util::{
-    CatalogRule, resolve_flat_range_from_source, resolve_text_from_cell_or_node,
+    CatalogRule, MAX_CONTEXT_RADIUS_CHARS, build_context_window, resolve_flat_range_from_source,
+    resolve_text_from_cell_or_node, search_and_verify_in_text, skip_leading_utf8_continuations,
+    trim_trailing_incomplete_utf8, verify_utf8_span_window,
 };
 use super::{BestCandidate, SourceUtf8Transcoder, last_member_from_json_path, read_head_and_detect};
 
@@ -622,56 +625,114 @@ pub(crate) fn resolve_html_file_range_from_source(
     if len > 0 && source.read_exact_at(raw_start, &mut slice).is_err() {
         return direct;
     }
-    let Ok((extracted, from_input_attr)) = extract_html_chunk_text(&slice) else {
+    let Ok((extracted, is_form_control)) = extract_html_chunk_text(&slice) else {
         return direct;
     };
     if extracted.is_empty() {
         return direct;
     }
-    if !from_input_attr {
-        let mut padded = Zeroizing::new(String::with_capacity(extracted.len() + 8));
-        if raw_start > 0
-            && let Some(prev_ch) = read_adjacent_char_left(source, raw_start)
-            && prev_ch != '>'
-            && prev_ch != '<'
-        {
-            padded.push(prev_ch);
-        }
-        let inner_offset = padded.len();
-        padded.push_str(&extracted);
-        if raw_end < total_len
-            && let Some(next_ch) = read_adjacent_char_right(source, raw_end, total_len)
-            && next_ch != '<'
-            && next_ch != '>'
-        {
-            padded.push(next_ch);
-        }
-        let outcome =
-            resolve_text_from_cell_or_node(&padded, false, req, rule, master_key, meta);
-        if inner_offset > 0 || padded.len() > inner_offset + extracted.len() {
-            // Re-run on unpadded `extracted` only to keep `context_window` trimmed to the HTML chunk
-            // if the match wasn't right at the padded edge (otherwise preserve `BoundaryBroken`!).
-            if let ResolveOutcome::Resolved(ref span) = outcome
-                && span.status == SpanVerifyStatus::Verified
-            {
-                return resolve_text_from_cell_or_node(
-                    &extracted,
-                    false,
-                    req,
-                    rule,
-                    master_key,
-                    span.metadata.clone(),
-                );
-            }
-        }
-        return outcome;
+    if !is_form_control {
+        return resolve_padded_html_chunk(
+            source,
+            (raw_start, raw_end, total_len),
+            &extracted,
+            req,
+            rule,
+            master_key,
+            meta,
+        );
     }
     resolve_text_from_cell_or_node(&extracted, true, req, rule, master_key, meta)
 }
 
+fn resolve_padded_html_chunk(
+    source: &dyn RandomAccessSource,
+    (raw_start, raw_end, total_len): (u64, u64, u64),
+    extracted: &str,
+    req: &ResolveLocatorRequest<'_>,
+    rule: CatalogRule<'_>,
+    master_key: &LedgerMasterKey,
+    meta: ResolvedContextMeta,
+) -> ResolveOutcome {
+    let mut padded = Zeroizing::new(String::with_capacity(extracted.len() + 8));
+    if raw_start > 0
+        && let Some(prev_ch) = read_adjacent_char_left(source, raw_start)
+        && prev_ch != '>'
+        && prev_ch != '<'
+    {
+        padded.push(prev_ch);
+    }
+    let inner_offset = padded.len();
+    padded.push_str(extracted);
+    if raw_end < total_len
+        && let Some(next_ch) = read_adjacent_char_right(source, raw_end, total_len)
+        && next_ch != '<'
+        && next_ch != '>'
+    {
+        padded.push(next_ch);
+    }
+    let outcome = resolve_text_from_cell_or_node(&padded, false, req, rule, master_key, meta);
+    if inner_offset == 0 && padded.len() == inner_offset + extracted.len() {
+        return outcome;
+    }
+
+    if let ResolveOutcome::Resolved(ref span) = outcome {
+        // Re-run on unpadded `extracted` to keep `context_window` trimmed to the HTML chunk
+        // when the match wasn't broken at the padded edge.
+        if span.status == SpanVerifyStatus::Verified {
+            return resolve_text_from_cell_or_node(
+                extracted,
+                false,
+                req,
+                rule,
+                master_key,
+                span.metadata.clone(),
+            );
+        }
+        if span.status == SpanVerifyStatus::NotAMatch
+            && let Ok((unpadded_span, unpadded_matched, _)) = search_and_verify_in_text(
+                extracted,
+                false,
+                rule,
+                req.custom_validator,
+                master_key,
+                req.expected_value_hmac,
+            )
+            && (unpadded_span.start < unpadded_span.end || !unpadded_matched.is_empty())
+        {
+            let padded_span =
+                (inner_offset + unpadded_span.start)..(inner_offset + unpadded_span.end);
+            let status = match verify_utf8_span_window(
+                &padded,
+                padded_span.clone(),
+                inner_offset > 0 || raw_start == 0,
+                padded.len() > inner_offset + extracted.len() || raw_end >= total_len,
+                rule,
+                req.custom_validator,
+                master_key,
+                req.expected_value_hmac,
+            ) {
+                Ok(st) => st,
+                Err(err) => return *err,
+            };
+            let radius = req.context_radius_chars.min(MAX_CONTEXT_RADIUS_CHARS);
+            let (context_window, match_range_in_window) =
+                build_context_window(&padded, padded_span, radius);
+            return ResolveOutcome::Resolved(ResolvedLocatorSpan {
+                matched_value: unpadded_matched,
+                status,
+                context_window,
+                match_range_in_window,
+                metadata: span.metadata.clone(),
+            });
+        }
+    }
+    outcome
+}
+
 fn extract_html_chunk_text(slice: &[u8]) -> Result<(Zeroizing<String>, bool), ()> {
     let mut extracted = Zeroizing::new(String::new());
-    let mut from_input_attr = false;
+    let mut is_form_control = false;
     let mut skip_region: Option<HtmlSkipRegion> = None;
     let mut em = DefaultEmitter::<usize>::new_with_span();
     em.naively_switch_states(true);
@@ -694,8 +755,11 @@ fn extract_html_chunk_text(slice: &[u8]) -> Result<(Zeroizing<String>, bool), ()
                                 extracted.push('\n');
                             }
                             extracted.push_str(&val);
-                            from_input_attr = true;
+                            is_form_control = true;
                         }
+                    }
+                    "textarea" => {
+                        is_form_control = true;
                     }
                     _ if is_block_separator_tag(&name)
                         && !extracted.is_empty()
@@ -733,7 +797,7 @@ fn extract_html_chunk_text(slice: &[u8]) -> Result<(Zeroizing<String>, bool), ()
             Err(_) => return Err(()),
         }
     }
-    Ok((extracted, from_input_attr))
+    Ok((extracted, is_form_control))
 }
 
 fn read_adjacent_char_left(source: &dyn RandomAccessSource, raw_start: u64) -> Option<char> {
@@ -741,7 +805,7 @@ fn read_adjacent_char_left(source: &dyn RandomAccessSource, raw_start: u64) -> O
     let len = usize::try_from(raw_start - read_start).ok()?;
     let mut buf = [0u8; 4];
     source.read_exact_at(read_start, &mut buf[..len]).ok()?;
-    std::str::from_utf8(&buf[..len])
+    std::str::from_utf8(skip_leading_utf8_continuations(&buf[..len]))
         .ok()
         .and_then(|s| s.chars().next_back())
 }
@@ -757,7 +821,7 @@ fn read_adjacent_char_right(
     }
     let mut buf = [0u8; 4];
     source.read_exact_at(raw_end, &mut buf[..len]).ok()?;
-    std::str::from_utf8(&buf[..len])
+    std::str::from_utf8(trim_trailing_incomplete_utf8(&buf[..len]))
         .ok()
         .and_then(|s| s.chars().next())
 }

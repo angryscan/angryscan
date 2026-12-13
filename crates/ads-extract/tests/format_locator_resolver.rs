@@ -1858,3 +1858,221 @@ fn review_f8_supports_rejects_double_jsonpath_and_zip_cp1251_txt_decodes_without
     );
 }
 
+#[test]
+fn gate6_f2_html_cyrillic_boundary_and_textarea() {
+    let dir = tempdir().unwrap();
+    let plan = build_test_plan();
+    let key = LedgerMasterKey::from_bytes([0x52u8; 32]);
+    let service = make_service(&plan);
+    let card_hmac =
+        key.compute_value_hmac("global.payment.card", NORMALIZER_VERSION_V1, b"4276380012345679");
+
+    // (a) Multi-byte Cyrillic around an entity-encoded span -> read_adjacent_char_left / right
+    // must trim partial UTF-8 bytes and catch adjacent '1' digits as BoundaryBroken.
+    let entity_span = "4276&#45;3800-1234-5679";
+    for (name, html) in [
+        (
+            "left_and_right.html",
+            format!("<html><body><p>аб1{entity_span}1ая</p></body></html>"),
+        ),
+        (
+            "left_only.html",
+            format!("<html><body><p>аб1{entity_span}</p></body></html>"),
+        ),
+        (
+            "right_only.html",
+            format!("<html><body><p>{entity_span}1ая</p></body></html>"),
+        ),
+    ] {
+        let path = dir.path().join(name);
+        fs::write(&path, html.as_bytes()).unwrap();
+        let start = html.find(entity_span).unwrap() as u64;
+        let end = start + entity_span.len() as u64;
+        let loc = Locator::file_byte_range(format!("file:///{name}"), start, end);
+        let mut req = RevealContextRequest::new(
+            &path,
+            &loc,
+            "global.payment.card",
+            *key.key_id(),
+            card_hmac,
+        );
+        req.encoding = Some(String::from("UTF-8"));
+        match service.reveal_context(&req, &key) {
+            RevealContextOutcome::Revealed { status, .. } => {
+                assert_eq!(
+                    status,
+                    SpanVerifyStatus::BoundaryBroken,
+                    "expected BoundaryBroken for {name}"
+                );
+            }
+            other => panic!("expected Revealed(BoundaryBroken) for {name}, got {other:?}"),
+        }
+    }
+
+    // (b) 1<textarea>4276-3800-1234-5679</textarea>2 -> Verified (not BoundaryBroken/NotAMatch).
+    let ta_html = b"1<textarea>4276-3800-1234-5679</textarea>2";
+    let ta_path = dir.path().join("textarea_adj.html");
+    fs::write(&ta_path, ta_html).unwrap();
+    let ta_findings = scan_bytes_to_findings(&plan, &key, "textarea_adj.html", ta_html);
+    let ta_card = ta_findings
+        .iter()
+        .find(|f| f.detector_key == "global.payment.card")
+        .expect("textarea card finding");
+    let (_, raw_ta, _) =
+        assert_context_verified(&service, &key, &ta_path, ta_card, ContextDisplayMode::Raw);
+    assert_eq!(raw_ta.as_deref(), Some("4276-3800-1234-5679"));
+}
+
+#[test]
+fn gate6_f4_office_preflight_rejects_oversized_range_before_decompression() {
+    let dir = tempdir().unwrap();
+    let plan = build_test_plan();
+    let key = LedgerMasterKey::from_bytes([0x54u8; 32]);
+    let catalog = ads_reveal::DetectionPlanCatalog::new(plan);
+    let limits = AntiBombLimits {
+        max_expanded_bytes: 512,
+        ..AntiBombLimits::default()
+    };
+    let resolver = FormatLocatorResolver::with_limits(limits);
+    let card_hmac =
+        key.compute_value_hmac("global.payment.card", NORMALIZER_VERSION_V1, b"4276380012345679");
+
+    let big_pad = "X".repeat(8 * 1024);
+
+    // 1. DOCX word/document.xml
+    let docx_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>{big_pad}</w:t></w:r></w:p></w:body></w:document>"#
+    );
+    let docx_bytes = build_zip(&[("word/document.xml", docx_xml.as_bytes(), 8)]);
+    let docx_path = dir.path().join("preflight.docx");
+    fs::write(&docx_path, &docx_bytes).unwrap();
+    let docx_loc = Locator::new(
+        "file:///preflight.docx",
+        vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("word/document.xml"),
+            },
+            LocatorSegment::FileByteRange {
+                start: 0,
+                end: u64::MAX,
+            },
+        ],
+    );
+    let docx_req = ads_reveal::ResolveLocatorRequest::new(
+        &docx_path,
+        &docx_loc,
+        "global.payment.card",
+        *key.key_id(),
+        card_hmac,
+    );
+    match resolver.resolve(&docx_req, &catalog, &key) {
+        ResolveOutcome::Resolved(span) => assert_eq!(span.status, SpanVerifyStatus::NotAMatch),
+        other => panic!("DOCX 0..u64::MAX must short-circuit to NotAMatch, got {other:?}"),
+    }
+
+    // 2. XLSX aux part (xl/comments1.xml)
+    let wb_xml = br#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>"#;
+    let comments_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><commentList><comment ref="A1"><text><t>{big_pad}</t></text></comment></commentList></comments>"#
+    );
+    let xlsx_bytes = build_zip(&[
+        ("xl/workbook.xml", wb_xml, 8),
+        ("xl/comments1.xml", comments_xml.as_bytes(), 8),
+    ]);
+    let xlsx_path = dir.path().join("preflight.xlsx");
+    fs::write(&xlsx_path, &xlsx_bytes).unwrap();
+    let xlsx_loc = Locator::new(
+        "file:///preflight.xlsx",
+        vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("xl/comments1.xml"),
+            },
+            LocatorSegment::FileByteRange {
+                start: 0,
+                end: u64::MAX,
+            },
+        ],
+    );
+    let xlsx_req = ads_reveal::ResolveLocatorRequest::new(
+        &xlsx_path,
+        &xlsx_loc,
+        "global.payment.card",
+        *key.key_id(),
+        card_hmac,
+    );
+    match resolver.resolve(&xlsx_req, &catalog, &key) {
+        ResolveOutcome::Resolved(span) => assert_eq!(span.status, SpanVerifyStatus::NotAMatch),
+        other => panic!("XLSX aux 0..u64::MAX must short-circuit to NotAMatch, got {other:?}"),
+    }
+
+    // 3. ODS content.xml
+    let ods_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:spreadsheet><text:p>{big_pad}</text:p></office:spreadsheet></office:body></office:document-content>"#
+    );
+    let ods_bytes = build_zip(&[
+        ("mimetype", b"application/vnd.oasis.opendocument.spreadsheet", 0),
+        ("content.xml", ods_xml.as_bytes(), 8),
+    ]);
+    let ods_path = dir.path().join("preflight.ods");
+    fs::write(&ods_path, &ods_bytes).unwrap();
+    let ods_loc = Locator::new(
+        "file:///preflight.ods",
+        vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("content.xml"),
+            },
+            LocatorSegment::FileByteRange {
+                start: 0,
+                end: u64::MAX,
+            },
+        ],
+    );
+    let ods_req = ads_reveal::ResolveLocatorRequest::new(
+        &ods_path,
+        &ods_loc,
+        "global.payment.card",
+        *key.key_id(),
+        card_hmac,
+    );
+    match resolver.resolve(&ods_req, &catalog, &key) {
+        ResolveOutcome::Resolved(span) => assert_eq!(span.status, SpanVerifyStatus::NotAMatch),
+        other => panic!("ODS 0..u64::MAX must short-circuit to NotAMatch, got {other:?}"),
+    }
+}
+
+#[test]
+fn gate6_f5_xml_element_exceeding_max_inline_scalar_bytes_resolves() {
+    let dir = tempdir().unwrap();
+    let plan = build_test_plan();
+    let key = LedgerMasterKey::from_bytes([0x55u8; 32]);
+    let service = make_service(&plan);
+
+    let padding = "A".repeat(70 * 1024);
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><root><note>{padding} 4276-3800-1234-5679</note></root>"#
+    );
+    let xml_path = dir.path().join("giant_note.xml");
+    fs::write(&xml_path, xml.as_bytes()).unwrap();
+
+    let findings = scan_bytes_to_findings(&plan, &key, "giant_note.xml", xml.as_bytes());
+    let card = findings
+        .iter()
+        .find(|f| f.detector_key == "global.payment.card")
+        .expect("card in >64 KiB XML element");
+    assert!(
+        matches!(
+            card.locator.segments.first(),
+            Some(LocatorSegment::JsonPath { path }) if path == "$.root.note[0]"
+        ),
+        "expected $.root.note[0] for >64 KiB XML element, got {:?}",
+        card.locator
+    );
+
+    let (snip, raw, meta) =
+        assert_context_verified(&service, &key, &xml_path, card, ContextDisplayMode::Raw);
+    assert_eq!(raw.as_deref(), Some("4276-3800-1234-5679"));
+    assert_eq!(meta.format.as_deref(), Some("xml"));
+    assert_eq!(meta.column_name.as_deref(), Some("note"));
+    assert!(snip.contains("4276-3800-1234-5679"));
+}
+
