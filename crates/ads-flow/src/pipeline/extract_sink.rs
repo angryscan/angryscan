@@ -1,6 +1,5 @@
 //! Extraction-to-detection bridge (`PipelineExtractSink`), `RecordStream` scanner, and `FindingRecord` builder.
 
-use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -12,7 +11,7 @@ use ads_extract::{
     ExtractContext, ExtractError, ExtractEvent, ExtractInput, ExtractRouteOutcome, ExtractSink,
     OffsetMap, OwnedRecordField, PROBE_HEAD_MAX_BYTES, ProbeInfo,
 };
-use ads_mask::{MaskConfig, mask_preview};
+use ads_mask::mask_preview;
 use ads_sink::{
     ActiveObjectHandle, ErrorKind, FindingRecord, ObjectScanSummary, ObjectStatus, SinkError,
     TelemetryTracker, WorkerResultWriter,
@@ -26,7 +25,11 @@ use crate::distinct::BoundedDistinctCounter;
 use crate::source::{DataSourceError, DiscoveredObject, RecordBatchReader, SequentialReader};
 use crate::watchdog::ObjectStallWatchdog;
 
-use super::config::{PipelineError, PipelineShared};
+use super::config::{ContextStorePolicy, PipelineError, PipelineShared};
+use super::context::{
+    ContextSpan, ContextSpanIndex, FieldsContextBuffer, build_sanitized_context_with_index,
+    mask_config_for_detector,
+};
 use super::emitter::{BatchEmitter, max_batch_target};
 use super::workers::{CpuTask, PreparedInput};
 
@@ -930,8 +933,37 @@ fn record_scan_output_for_text(
         handle.add_preliminary_hits(hits);
     }
 
+    let span_index = match shared.config.context_store_policy {
+        ContextStorePolicy::Off => None,
+        ContextStorePolicy::SanitizedAllFindings { .. } => Some(ContextSpanIndex::new(
+            output
+                .findings
+                .iter()
+                .map(|f| ContextSpan {
+                    start: f.start,
+                    end: f.end,
+                    detector_id: f.detector_id,
+                })
+                .collect(),
+        )),
+    };
+
     for finding in output.findings {
         let matched_raw = &text[finding.start..finding.end];
+        let sanitized_context = match (shared.config.context_store_policy, &span_index) {
+            (ContextStorePolicy::SanitizedAllFindings { radius_chars }, Some(index)) => {
+                Some(build_sanitized_context_with_index(
+                    text,
+                    finding.start,
+                    finding.end,
+                    finding.detector_id,
+                    index,
+                    radius_chars,
+                    &shared.plan,
+                ))
+            }
+            _ => None,
+        };
         let segments = build_text_finding_segments(
             text.len(),
             base_segments,
@@ -949,6 +981,7 @@ fn record_scan_output_for_text(
             finding.severity,
             finding.flags,
             finding.confidence_bp,
+            sanitized_context,
             shared,
         );
         update_accum(stats, &record);
@@ -977,12 +1010,25 @@ fn record_scan_output_for_fields(
         handle.add_preliminary_hits(hits);
     }
 
+    let fields_ctx = match shared.config.context_store_policy {
+        ContextStorePolicy::SanitizedAllFindings { .. } if !output.findings.is_empty() => {
+            Some(FieldsContextBuffer::new(fields, &output.findings))
+        }
+        ContextStorePolicy::Off | ContextStorePolicy::SanitizedAllFindings { .. } => None,
+    };
+
     for finding in output.findings {
         let field_idx = usize::try_from(finding.field_index.unwrap_or(0)).unwrap_or(0);
         let Some(field) = fields.get(field_idx) else {
             continue;
         };
         let matched_raw = &field.value[finding.start..finding.end];
+        let sanitized_context = match (shared.config.context_store_policy, &fields_ctx) {
+            (ContextStorePolicy::SanitizedAllFindings { radius_chars }, Some(ctx)) => {
+                Some(ctx.sanitize_for_finding(&finding, field_idx, radius_chars, &shared.plan))
+            }
+            _ => None,
+        };
         let segments = build_field_finding_segments(field, &finding);
         let record = build_finding_record(
             object_id,
@@ -994,6 +1040,7 @@ fn record_scan_output_for_fields(
             finding.severity,
             finding.flags,
             finding.confidence_bp,
+            sanitized_context,
             shared,
         );
         update_accum(stats, &record);
@@ -1090,14 +1137,14 @@ pub(crate) fn build_finding_record(
     severity: Severity,
     flags: FindingFlags,
     confidence_bp: u16,
+    sanitized_context: Option<String>,
     shared: &PipelineShared<'_>,
 ) -> FindingRecord {
-    let (normalizer, normalizer_version, mask_cfg): (Normalizer, u16, Cow<'_, MaskConfig>) =
+    let (normalizer, normalizer_version): (Normalizer, u16) =
         if let Some(resolved) = shared.plan.detector(detector_id) {
             (
                 resolved.detector.normalizer,
                 resolved.detector.normalizer_version,
-                Cow::Borrowed(&resolved.detector.mask_default),
             )
         } else if let Some(sig) = shared.plan.user_signature(detector_id) {
             let normalizer = if sig.case_insensitive {
@@ -1105,18 +1152,11 @@ pub(crate) fn build_finding_record(
             } else {
                 Normalizer::Raw
             };
-            (
-                normalizer,
-                NORMALIZER_VERSION_V1,
-                Cow::Borrowed(&sig.mask_default),
-            )
+            (normalizer, NORMALIZER_VERSION_V1)
         } else {
-            (
-                Normalizer::Raw,
-                NORMALIZER_VERSION_V1,
-                Cow::Owned(MaskConfig::default()),
-            )
+            (Normalizer::Raw, NORMALIZER_VERSION_V1)
         };
+    let mask_cfg = mask_config_for_detector(&shared.plan, detector_id);
 
     let norm_val = normalizer.normalize(matched_raw);
     let value_hmac = compute_value_hmac(
@@ -1145,7 +1185,7 @@ pub(crate) fn build_finding_record(
         normalizer,
         normalizer_version,
         raw_value,
-        sanitized_context: None,
+        sanitized_context,
     }
 }
 

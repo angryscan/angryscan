@@ -1,6 +1,7 @@
 //! Two-pool deadlock-free streaming execution pipeline (`io_threads` + fixed CPU workers).
 
 pub mod config;
+pub mod context;
 pub mod emitter;
 pub mod extract_sink;
 pub mod striping;
@@ -21,9 +22,9 @@ use crossbeam_channel::bounded;
 
 use config::PipelineShared;
 pub use config::{
-    DEFAULT_ACTIVE_TELEMETRY_THRESHOLD_BYTES, DEFAULT_IO_THREADS, DEFAULT_QUEUE_CAPACITY,
-    DEFAULT_STRIPE_SIZE_BYTES, DEFAULT_STRIPE_SPLIT_THRESHOLD_BYTES, PipelineConfig, PipelineError,
-    PipelineRunReport,
+    ContextStorePolicy, DEFAULT_ACTIVE_TELEMETRY_THRESHOLD_BYTES, DEFAULT_IO_THREADS,
+    DEFAULT_QUEUE_CAPACITY, DEFAULT_STRIPE_SIZE_BYTES, DEFAULT_STRIPE_SPLIT_THRESHOLD_BYTES,
+    MAX_STORED_CONTEXT_BYTES, PipelineConfig, PipelineError, PipelineRunReport,
 };
 use extract_sink::process_cpu_task;
 use striping::finalize_paused_from_drain;
@@ -608,9 +609,17 @@ fn finalize_paused_multithreaded(
 ) -> Result<ScanLifecycleState, PipelineError> {
     let unfinished = shared.active_stripes.drain_unfinished();
     if !unfinished.is_empty() {
+        let mut drain_scratch = match shared.config.context_store_policy {
+            ContextStorePolicy::Off => None,
+            ContextStorePolicy::SanitizedAllFindings { .. } => {
+                Some(open_worker_scratch(&shared.plan, &shared.governor, 1)?)
+            }
+        };
         let mut drain_writer = shared.sink.open_worker_writer(0)?;
         for state in unfinished {
-            let (objs, finds) = finalize_paused_from_drain(&state, shared, drain_writer.as_mut())?;
+            let scratch_opt = drain_scratch.as_mut().map(|(sc, _)| sc);
+            let (objs, finds) =
+                finalize_paused_from_drain(&state, shared, scratch_opt, drain_writer.as_mut())?;
             *total_objects = total_objects.saturating_add(objs);
             *total_findings = total_findings.saturating_add(finds);
         }
