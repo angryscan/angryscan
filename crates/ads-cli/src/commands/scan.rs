@@ -1,0 +1,495 @@
+//! `angryscan scan` command definition and execution over `ads_app::start_scan` / `resume_scan`.
+
+use std::error::Error;
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::str::FromStr;
+use std::time::{Duration, Instant};
+
+use ads_app::{
+    ExportFormat, FsDiscoveryConfig, IncrementalMode, JobConfig, Localizer, ReadPlan,
+    ResumeScanOptions, ScanOutputTarget, ScanRunOutcome, ScanSource, Severity, StartScanOptions,
+    StreamExportFormat, Workspace, resume_scan, start_scan,
+};
+use ads_store::ScanStore;
+use clap::Args;
+use serde::Serialize;
+
+use crate::commands::common::{
+    CmdResult, GlobalArgs, MemoryProfileArg, PackOverrideArgs, SeverityArg, SimpleError,
+    format_lifecycle_status, localize_and_emit_app_hint, localize_config_error,
+    open_workspace, open_workspace_store, print_json, resolve_localizer,
+};
+
+/// Arguments for `angryscan scan`.
+#[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct ScanArgs {
+    /// Filesystem paths to scan, or `-` for standard input.
+    #[arg(value_name = "PATHS")]
+    pub paths: Vec<PathBuf>,
+
+    /// Read input stream from stdin (`ScanSource::Stdin`).
+    #[arg(long, conflicts_with = "resume")]
+    pub stdin: bool,
+
+    /// Load reusable job template by `<id>` or `.toml` file path.
+    #[arg(long, value_name = "ID_OR_PATH", conflicts_with = "resume")]
+    pub job: Option<String>,
+
+    /// Load scan profile by `<id>` or `.toml` file path.
+    #[arg(long, value_name = "ID_OR_PATH")]
+    pub profile: Option<String>,
+
+    /// Stream findings in O(1) RAM directly during scan (`jsonl`, `csv`, `sarif`).
+    #[arg(long, value_name = "FORMAT", conflicts_with = "resume")]
+    pub stream_out: Option<String>,
+
+    /// Output file path for `--stream-out` (defaults to stdout when omitted).
+    #[arg(short = 'o', long, value_name = "PATH", requires = "stream_out")]
+    pub out: Option<PathBuf>,
+
+    /// Prepend UTF-8 BOM when streaming CSV output.
+    #[arg(long)]
+    pub excel_bom: bool,
+
+    /// Persist scan store alongside `--stream-out` (`ScanOutputTarget::StoreAndStreaming`).
+    #[arg(long, requires = "stream_out", conflicts_with = "no_store")]
+    pub save_store: bool,
+
+    /// Skip persisting `ScanStore` results to `<workspace>/scans/`.
+    #[arg(long, conflicts_with_all = ["save_store", "resume"])]
+    pub no_store: bool,
+
+    /// Use stratified `FastScan` sampling read plan.
+    #[arg(long, conflicts_with = "resume")]
+    pub fast_scan: bool,
+
+    /// Resume a paused or interrupted scan by its ULID.
+    #[arg(long, value_name = "SCAN_ULID")]
+    pub resume: Option<String>,
+
+    /// Retry previously errored objects when resuming (`--resume`).
+    #[arg(long, requires = "resume")]
+    pub retry_errors: bool,
+
+    /// Skip unchanged objects against the latest matching completed scan.
+    #[arg(long, conflicts_with_all = ["resume", "incremental_from"])]
+    pub incremental: bool,
+
+    /// Skip unchanged objects against a specific baseline `<SCAN_ULID>`.
+    #[arg(long, value_name = "SCAN_ULID", conflicts_with_all = ["resume", "incremental"])]
+    pub incremental_from: Option<String>,
+
+    /// Per-object progress stall watchdog timeout in seconds (`0` disables).
+    #[arg(long, value_name = "SECONDS")]
+    pub stall_timeout: Option<u64>,
+
+    /// Persist sanitized context windows of radius `N` chars alongside findings.
+    #[arg(long, value_name = "RADIUS_CHARS")]
+    pub store_context: Option<usize>,
+
+    /// Persist raw matched values in `ScanStore` (`IncludeRawValues::Enabled`).
+    #[arg(long, conflicts_with = "resume")]
+    pub include_raw_values: bool,
+
+    /// Override workspace memory profile (`quiet`, `balanced`, `fast`).
+    #[arg(long, value_enum, value_name = "quiet|balanced|fast")]
+    pub memory_profile: Option<MemoryProfileArg>,
+
+    /// Override CPU worker thread count (`0` = automatic).
+    #[arg(long, value_name = "N")]
+    pub threads: Option<usize>,
+
+    /// Return exit code `2` if any finding reaches or exceeds `<SEVERITY>`.
+    #[arg(long, value_enum, value_name = "low|medium|high|critical")]
+    pub fail_on: Option<SeverityArg>,
+
+    /// Return exit code `3` if any object errored (when `--fail-on` did not trigger).
+    #[arg(long)]
+    pub strict_errors: bool,
+
+    /// Pack and public key overrides.
+    #[command(flatten)]
+    pub pack_opts: PackOverrideArgs,
+}
+
+#[derive(Debug, Serialize)]
+struct ScanSummaryJson<'a> {
+    scan_ulid: Option<&'a str>,
+    status: String,
+    affected_objects: u64,
+    clean_objects: u64,
+    skipped_objects: u64,
+    errored_objects: u64,
+    total_occurrences: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    distinct_values: Option<u64>,
+    discovered_objects: u64,
+    discovered_bytes: u64,
+    skipped_pre_scan: u64,
+    max_severity: Option<Severity>,
+    duration_ms: u128,
+    untrusted_packs_allowed: bool,
+    untrusted_pack_ids: &'a [String],
+}
+
+/// Executes `angryscan scan`.
+pub fn execute_scan(global: &GlobalArgs, args: &ScanArgs) -> CmdResult {
+    let store = open_workspace_store(global)?;
+    let pre_localizer = resolve_localizer(global, Some(&store));
+
+    let job: Option<JobConfig> = match &args.job {
+        Some(selector) => Some(
+            store
+                .load_job(selector)
+                .map_err(|err| localize_config_error(err, &pre_localizer))?,
+        ),
+        None => None,
+    };
+
+    let effective_profile = args
+        .profile
+        .clone()
+        .or_else(|| job.as_ref().and_then(|j| j.profile.clone()));
+
+    let stream_format = parse_stream_format(args.stream_out.as_deref(), &pre_localizer)?;
+    let streaming_to_stdout = stream_format.is_some() && args.out.is_none();
+
+    let init_dirs = args.resume.is_none() && (!args.no_store && (args.stream_out.is_none() || args.save_store));
+    let workspace = open_workspace(global, &args.pack_opts, effective_profile, init_dirs)?;
+    let localizer = workspace.localizer();
+
+    let started = Instant::now();
+    let outcome = if let Some(scan_ulid) = &args.resume {
+        run_resume(&workspace, args, scan_ulid)?
+    } else {
+        if workspace.plan().detector_count() == 0 {
+            return Err(Box::new(SimpleError(
+                localizer.t("cli-error-no-packs-found"),
+            )));
+        }
+        run_new_scan(&workspace, args, job.as_ref(), stream_format)?
+    };
+    let elapsed = started.elapsed();
+
+    if !streaming_to_stdout {
+        print_scan_outcome(&workspace, &outcome, elapsed, global.json)?;
+    }
+
+    let effective_fail_on: Option<Severity> = args
+        .fail_on
+        .map(Into::into)
+        .or_else(|| job.as_ref().and_then(|j| j.fail_on));
+    let effective_strict_errors = args.strict_errors || job.as_ref().is_some_and(|j| j.strict_errors);
+
+    Ok(compute_scan_exit_code(
+        &outcome,
+        effective_fail_on,
+        effective_strict_errors,
+    ))
+}
+
+fn parse_stream_format(
+    raw: Option<&str>,
+    localizer: &Localizer,
+) -> Result<Option<StreamExportFormat>, Box<dyn Error>> {
+    let Some(fmt_str) = raw else {
+        return Ok(None);
+    };
+    let export_fmt = ExportFormat::from_str(fmt_str)
+        .map_err(|err| Box::new(SimpleError(err.to_string())) as Box<dyn Error>)?;
+    let stream_fmt = StreamExportFormat::try_from_with_localizer(export_fmt, localizer)
+        .map_err(|err| {
+            let msg = err.to_string();
+            if let Some(hint) = err.localized_hint(localizer)
+                && !msg.contains(&hint)
+            {
+                eprintln!("{hint}");
+            }
+            Box::new(SimpleError(msg)) as Box<dyn Error>
+        })?;
+    Ok(Some(stream_fmt))
+}
+
+fn run_resume(
+    workspace: &Workspace,
+    args: &ScanArgs,
+    scan_ulid: &str,
+) -> Result<ScanRunOutcome, Box<dyn Error>> {
+    let options = ResumeScanOptions {
+        retry_errors: args.retry_errors,
+        targets_override: (!args.paths.is_empty()).then(|| args.paths.clone()),
+        memory_profile: args.memory_profile.map(Into::into),
+        object_stall_timeout: map_stall_timeout(args.stall_timeout),
+        store_context_radius: args.store_context,
+        cpu_threads: map_threads(args.threads),
+        ..ResumeScanOptions::default()
+    };
+    let session = resume_scan(workspace, scan_ulid, options)
+        .map_err(|err| localize_and_emit_app_hint(err, workspace.localizer()))?;
+    session
+        .wait()
+        .map_err(|err| localize_and_emit_app_hint(err, workspace.localizer()))
+}
+
+fn run_new_scan(
+    workspace: &Workspace,
+    args: &ScanArgs,
+    job: Option<&JobConfig>,
+    stream_format: Option<StreamExportFormat>,
+) -> Result<ScanRunOutcome, Box<dyn Error>> {
+    let source = build_scan_source(args, job)?;
+    let output = build_output_target(args, stream_format)?;
+
+    let incremental = if let Some(from_ulid) = &args.incremental_from {
+        IncrementalMode::FromScan(from_ulid.clone())
+    } else if args.incremental || job.is_some_and(|j| j.incremental) {
+        IncrementalMode::LatestCompleted
+    } else {
+        IncrementalMode::Off
+    };
+
+    let read_plan = if args.fast_scan {
+        let profile = workspace.active_profile();
+        let window_size = profile
+            .fast_scan_sample_bytes
+            .map_or(65_536, |total| (total / 8).max(4096));
+        Some(ReadPlan::FastScan {
+            seed: 1,
+            num_windows: 8,
+            window_size,
+        })
+    } else {
+        None
+    };
+
+    let options = StartScanOptions {
+        output,
+        read_plan,
+        memory_profile: args.memory_profile.map(Into::into),
+        include_raw_values: args.include_raw_values.then_some(true),
+        store_context_radius: args.store_context,
+        object_stall_timeout: map_stall_timeout(args.stall_timeout),
+        incremental,
+        cpu_threads: map_threads(args.threads),
+        ..StartScanOptions::default()
+    };
+
+    let session = start_scan(workspace, source, options)
+        .map_err(|err| localize_and_emit_app_hint(err, workspace.localizer()))?;
+    session
+        .wait()
+        .map_err(|err| localize_and_emit_app_hint(err, workspace.localizer()))
+}
+
+fn build_scan_source(
+    args: &ScanArgs,
+    job: Option<&JobConfig>,
+) -> Result<ScanSource, Box<dyn Error>> {
+    let dash_present = args.paths.iter().any(|p| p == Path::new("-"));
+    if args.stdin {
+        if !args.paths.is_empty() {
+            return Err(Box::new(SimpleError(String::from(
+                "cannot combine --stdin with filesystem path arguments",
+            ))));
+        }
+        return Ok(ScanSource::Stdin);
+    }
+    if dash_present {
+        if args.paths.len() > 1 {
+            return Err(Box::new(SimpleError(String::from(
+                "cannot combine '-' stdin marker with other filesystem paths",
+            ))));
+        }
+        return Ok(ScanSource::Stdin);
+    }
+
+    let roots = if !args.paths.is_empty() {
+        args.paths.clone()
+    } else if let Some(j) = job {
+        j.targets.clone()
+    } else {
+        Vec::new()
+    };
+
+    if roots.is_empty() {
+        return Err(Box::new(SimpleError(String::from(
+            "no scan targets specified; pass PATHS, --stdin, '-', or --job with targets",
+        ))));
+    }
+
+    let mut fs_cfg = FsDiscoveryConfig::new(roots);
+    if let Some(j) = job {
+        fs_cfg = fs_cfg
+            .with_include_globs(j.include_globs.clone())
+            .with_exclude_globs(j.exclude_globs.clone())
+            .with_max_file_size(j.max_file_size_bytes)
+            .with_follow_symlinks(j.follow_symlinks);
+    }
+    Ok(ScanSource::Fs(fs_cfg))
+}
+
+fn build_output_target(
+    args: &ScanArgs,
+    stream_format: Option<StreamExportFormat>,
+) -> Result<ScanOutputTarget, Box<dyn Error>> {
+    if let Some(format) = stream_format {
+        let writer: Box<dyn Write + Send> = match &args.out {
+            Some(out_path) => {
+                if let Some(parent) = out_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent)?;
+                }
+                Box::new(BufWriter::new(File::create(out_path)?))
+            }
+            None => Box::new(BufWriter::new(io::stdout())),
+        };
+        let tool_version = Some(String::from(env!("CARGO_PKG_VERSION")));
+        if args.save_store {
+            return Ok(ScanOutputTarget::StoreAndStreaming {
+                format,
+                writer,
+                excel_bom: args.excel_bom,
+                tool_version,
+            });
+        }
+        return Ok(ScanOutputTarget::Streaming {
+            format,
+            writer,
+            excel_bom: args.excel_bom,
+            tool_version,
+        });
+    }
+
+    if args.no_store {
+        return Ok(ScanOutputTarget::Streaming {
+            format: StreamExportFormat::Jsonl,
+            writer: Box::new(io::sink()),
+            excel_bom: false,
+            tool_version: None,
+        });
+    }
+
+    Ok(ScanOutputTarget::Store)
+}
+
+fn map_stall_timeout(seconds: Option<u64>) -> Option<Duration> {
+    match seconds {
+        Some(0) | None => None,
+        Some(n) => Some(Duration::from_secs(n)),
+    }
+}
+
+fn map_threads(threads: Option<usize>) -> Option<usize> {
+    threads.and_then(|n| (n > 0).then_some(n))
+}
+
+fn compute_scan_exit_code(
+    outcome: &ScanRunOutcome,
+    fail_on: Option<Severity>,
+    strict_errors: bool,
+) -> ExitCode {
+    if let Some(threshold) = fail_on
+        && outcome.max_severity.is_some_and(|sev| sev >= threshold)
+    {
+        return ExitCode::from(2);
+    }
+    if strict_errors && outcome.errored_objects > 0 {
+        return ExitCode::from(3);
+    }
+    ExitCode::SUCCESS
+}
+
+fn print_scan_outcome(
+    workspace: &Workspace,
+    outcome: &ScanRunOutcome,
+    elapsed: Duration,
+    json: bool,
+) -> Result<(), Box<dyn Error>> {
+    let localizer = workspace.localizer();
+    let plan_state = workspace.plan_state();
+    let distinct_values = outcome.scan_dir.as_deref().and_then(|dir| {
+        ScanStore::open_readonly(dir)
+            .ok()
+            .and_then(|s| s.distinct_stats().ok().map(|d| d.total_distinct_values))
+    });
+
+    if json {
+        let payload = ScanSummaryJson {
+            scan_ulid: outcome.scan_ulid.as_deref(),
+            status: format!("{:?}", outcome.final_state),
+            affected_objects: outcome.summary.affected_objects,
+            clean_objects: outcome.summary.clean_objects,
+            skipped_objects: outcome.summary.skipped_objects,
+            errored_objects: outcome.errored_objects,
+            total_occurrences: outcome.summary.total_occurrences,
+            distinct_values,
+            discovered_objects: outcome.discovery_stats.discovered_total.count,
+            discovered_bytes: outcome.discovery_stats.discovered_total.bytes,
+            skipped_pre_scan: outcome.discovery_stats.skipped_pre_scan.count,
+            max_severity: outcome.max_severity,
+            duration_ms: elapsed.as_millis(),
+            untrusted_packs_allowed: plan_state.untrusted_packs_allowed,
+            untrusted_pack_ids: &plan_state.untrusted_pack_ids,
+        };
+        return print_json(&payload);
+    }
+
+    println!("{}", localizer.t("cli-summary-title"));
+    if let Some(ulid) = &outcome.scan_ulid {
+        println!("{}: {ulid}", localizer.t("cli-summary-scan-id"));
+    }
+    println!(
+        "{}: {}",
+        localizer.t("cli-summary-status"),
+        format_lifecycle_status(outcome.final_state, localizer)
+    );
+    let total_objects = outcome
+        .summary
+        .affected_objects
+        .saturating_add(outcome.summary.clean_objects)
+        .saturating_add(outcome.summary.skipped_objects)
+        .saturating_add(outcome.summary.errored_objects);
+    println!(
+        "{}: {total_objects}",
+        localizer.t("cli-summary-objects-total")
+    );
+    println!(
+        "{}: {}",
+        localizer.t("cli-summary-objects-affected"),
+        outcome.summary.affected_objects
+    );
+    println!(
+        "{}: {}",
+        localizer.t("cli-summary-objects-clean"),
+        outcome.summary.clean_objects
+    );
+    println!(
+        "{}: {}",
+        localizer.t("cli-summary-objects-skipped"),
+        outcome.summary.skipped_objects
+    );
+    println!(
+        "{}: {}",
+        localizer.t("cli-summary-objects-errored"),
+        outcome.errored_objects
+    );
+    println!(
+        "{}: {}",
+        localizer.t("cli-summary-findings-total"),
+        outcome.summary.total_occurrences
+    );
+    if let Some(distinct) = distinct_values {
+        println!("{}: {distinct}", localizer.t("cli-summary-distinct-values"));
+    }
+    println!(
+        "{}: {:.3}s",
+        localizer.t("cli-summary-duration"),
+        elapsed.as_secs_f64()
+    );
+    Ok(())
+}

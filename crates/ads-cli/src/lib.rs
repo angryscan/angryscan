@@ -1,4 +1,4 @@
-//! Angry Data Scanner CLI library modules (`pack` subcommands, L1 gate, and JSONL corpus runner).
+//! Angry Data Scanner CLI library modules (`scan`, `scans`, `export`, `reveal`, `mask`, `config`, `profile`, `job`, and `pack`).
 
 #![forbid(unsafe_code)]
 

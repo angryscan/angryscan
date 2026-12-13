@@ -70,9 +70,14 @@ dependencies = [
 name = "ads-cli"
 version = "0.1.0"
 dependencies = [
+ "ads-app",
+ "ads-config",
  "ads-detect",
+ "ads-extract",
  "ads-pack",
  "ads-pattern",
+ "ads-reveal",
+ "ads-store",
  "ads-types",
  "ads-validate",
  "clap",
@@ -83,6 +88,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "zeroize",
 ]
 
 [[package]]

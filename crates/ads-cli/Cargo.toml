@@ -1,6 +1,6 @@
 [package]
 name = "ads-cli"
-description = "Command-line interface for Angry Data Scanner detector pack management, validation, testing, and benchmarking."
+description = "Headless CLI for Angry Data Scanner: workspace config, scanning, inspection, reveal, surgical masking, export, and pack management."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,9 +14,13 @@ name = "angryscan"
 path = "src/main.rs"
 
 [dependencies]
+ads-app = { version = "0.1.0", path = "../ads-app" }
+ads-config = { version = "0.1.0", path = "../ads-config" }
 ads-detect = { version = "0.1.0", path = "../ads-detect" }
 ads-pack = { version = "0.1.0", path = "../ads-pack", features = ["compiler"] }
 ads-pattern = { version = "0.1.0", path = "../ads-pattern" }
+ads-reveal = { version = "0.1.0", path = "../ads-reveal" }
+ads-store = { version = "0.1.0", path = "../ads-store" }
 ads-types = { version = "0.1.0", path = "../ads-types" }
 ads-validate = { version = "0.1.0", path = "../ads-validate" }
 clap = { version = "4.6", features = ["derive"] }
@@ -26,8 +30,10 @@ rand = "0.10"
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+zeroize = "1.9"
 
 [dev-dependencies]
+ads-extract = { version = "0.1.0", path = "../ads-extract" }
 tempfile = "3"
 
 [lints]

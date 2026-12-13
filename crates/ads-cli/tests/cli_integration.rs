@@ -1,0 +1,1643 @@
+#![allow(clippy::too_many_lines)]
+
+use std::fs;
+use std::io::{Cursor, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use ads_app::{
+    MemoryProfile, ScanLifecycleState, ScanOutputTarget, ScanSource, StartScanOptions,
+    TrustConfig, Workspace, WorkspaceOpenOptions, WorkspaceStore, start_scan,
+};
+use ads_cli::commands::Cli;
+use ads_extract::ZipWriter;
+use ads_pack::{compute_pack_key_id, parse_pubkey_hex};
+use ads_store::{ScanStore, WalRecord, replay_wal_readonly};
+use clap::{CommandFactory, Parser};
+use serde_json::Value;
+use tempfile::TempDir;
+
+fn angryscan_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_angryscan")
+}
+
+fn run_cli(args: &[&str]) -> Output {
+    Command::new(angryscan_bin())
+        .args(args)
+        .output()
+        .expect("failed to execute angryscan binary")
+}
+
+fn run_cli_with_env(args: &[&str], envs: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new(angryscan_bin());
+    cmd.args(args);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("failed to execute angryscan binary")
+}
+
+fn run_cli_with_stdin(args: &[&str], stdin_bytes: &[u8]) -> Output {
+    let mut child = Command::new(angryscan_bin())
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn angryscan binary");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(stdin_bytes)
+        .expect("write stdin");
+    child.wait_with_output().expect("wait child")
+}
+
+fn write_file(path: &Path, content: &[u8]) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, content).unwrap();
+}
+
+const INN_YAML: &str = r#"key: "ru.inn.12"
+version: "1.0.0"
+severity: "high"
+category: "pii"
+jurisdiction: "ru"
+tags: ["tax", "id"]
+pattern: '\d{12}'
+boundary: "Digit"
+normalizer: "DigitsOnly"
+normalizer_version: 1
+validators:
+  - "NotDegenerate"
+  - WeightedMod:
+      weights: [7, 2, 4, 10, 3, 5, 9, 4, 6, 8, 0, 0]
+      modulus: 11
+      secondary_mod: 10
+      check_digit_index: 10
+  - WeightedMod:
+      weights: [3, 7, 2, 4, 10, 3, 5, 9, 4, 6, 8, 0]
+      modulus: 11
+      secondary_mod: 10
+      check_digit_index: 11
+scoring:
+  prior: -1.5
+  report_threshold: 0.70
+  high_recall_threshold: 0.35
+  pattern_llr: 1.0
+  full_cell_llr: 3.8
+  field_weights:
+    inn: 4.5
+  field_token_weights:
+    inn: 4.5
+    timestamp: -6.0
+  context_weights:
+    инн: 4.5
+  left_ctx: 48
+  right_ctx: 48
+mask_default:
+  strategy: "KeepLast"
+  keep_first: 0
+  keep_last: 4
+  mask_char: "*"
+tests:
+  tp:
+    - text: "500100732259"
+      field: "inn"
+    - text: "инн 500100732259"
+  fp:
+    - text: "500100732250"
+    - text: "500100732259"
+      field: "order_timestamp"
+"#;
+
+const TOKEN_YAML: &str = r#"key: "sec.api_token"
+version: "1.0.0"
+severity: "critical"
+category: "secret"
+jurisdiction: "global"
+tags: ["token"]
+pattern: 'TOK-[A-Z0-9]{8}'
+boundary: "WordAscii"
+normalizer: "Raw"
+normalizer_version: 1
+validators:
+  - ShannonEntropy:
+      min_bits_per_char: 2.5
+scoring:
+  prior: -1.0
+  report_threshold: 0.7
+  pattern_llr: 2.0
+  field_weights: {}
+  context_weights: {}
+  left_ctx: 16
+  right_ctx: 16
+mask_default:
+  strategy: "PreserveFormat"
+  keep_first: 4
+  keep_last: 2
+  mask_char: "*"
+tests:
+  tp:
+    - text: "TOK-A1B2C3D4"
+  fp:
+    - text: "TOK-11111111"
+"#;
+
+fn create_pack_src(dir: &Path, pack_id: &str, detector_yaml: &str, det_key: &str) {
+    write_file(
+        &dir.join("pack.toml"),
+        format!("pack_id = \"{pack_id}\"\npack_version = \"1.0.0\"\nmin_engine_abi = 1\n")
+            .as_bytes(),
+    );
+    write_file(&dir.join("detectors/det.yaml"), detector_yaml.as_bytes());
+    let slug = det_key.replace(['.', '_'], "-");
+    let en = format!(
+        "detector-{slug}-name = Test {det_key}\ndetector-{slug}-description = Test detector {det_key}\n"
+    );
+    let ru = format!(
+        "detector-{slug}-name = Тест {det_key}\ndetector-{slug}-description = Тестовый детектор {det_key}\n"
+    );
+    write_file(&dir.join("locales/en.ftl"), en.as_bytes());
+    write_file(&dir.join("locales/ru.ftl"), ru.as_bytes());
+}
+
+struct PackFixture {
+    pack_path: PathBuf,
+    pubkey_path: PathBuf,
+    pubkey_hex: String,
+    key_id_hex: String,
+}
+
+fn build_pack_fixture(tmp: &Path, name: &str, pack_id: &str, yaml: &str, key: &str) -> PackFixture {
+    let src_dir = tmp.join(format!("src_{name}"));
+    create_pack_src(&src_dir, pack_id, yaml, key);
+
+    let sk_path = tmp.join(format!("{name}.key"));
+    let pk_path = tmp.join(format!("{name}.pub"));
+    let keygen = run_cli(&[
+        "pack",
+        "keygen",
+        "--signing-key-out",
+        sk_path.to_str().unwrap(),
+        "--pubkey-out",
+        pk_path.to_str().unwrap(),
+    ]);
+    assert!(
+        keygen.status.success(),
+        "keygen failed: {}",
+        String::from_utf8_lossy(&keygen.stderr)
+    );
+
+    let pack_path = tmp.join(format!("{name}.adspack"));
+    let build = run_cli(&[
+        "pack",
+        "build",
+        "--dir",
+        src_dir.to_str().unwrap(),
+        "--out",
+        pack_path.to_str().unwrap(),
+        "--signing-key",
+        sk_path.to_str().unwrap(),
+    ]);
+    assert!(
+        build.status.success(),
+        "pack build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let pubkey_hex = fs::read_to_string(&pk_path).unwrap().trim().to_owned();
+    let pk = parse_pubkey_hex(&pubkey_hex).unwrap();
+    let key_id_hex = hex::encode(compute_pack_key_id(&pk));
+
+    PackFixture {
+        pack_path,
+        pubkey_path: pk_path,
+        pubkey_hex,
+        key_id_hex,
+    }
+}
+
+fn setup_workspace_with_packs(tmp: &Path, fixtures: &[(&str, &PackFixture)]) -> PathBuf {
+    let ws = tmp.join("ws");
+    let init = run_cli(&["--workspace", ws.to_str().unwrap(), "config", "init"]);
+    assert!(
+        init.status.success(),
+        "config init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    let mut trusted_pubkeys = Vec::new();
+    for (filename, fix) in fixtures {
+        fs::copy(&fix.pack_path, ws.join("packs").join(filename)).unwrap();
+        if !trusted_pubkeys.contains(&fix.pubkey_hex) {
+            trusted_pubkeys.push(fix.pubkey_hex.clone());
+        }
+    }
+
+    let store = WorkspaceStore::portable(&ws);
+    store
+        .save_trust(&TrustConfig {
+            schema_version: 1,
+            use_builtin_keys: false,
+            trusted_pubkeys,
+        })
+        .unwrap();
+
+    ws
+}
+
+fn build_signed_docx_bytes(inn_text: &str) -> Vec<u8> {
+    let content_types = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+  <Override PartName="/_xmlsignatures/sig1.xml" ContentType="application/vnd.openxmlformats-package.digital-signature-xmlsignature+xml"/>
+</Types>"#;
+
+    let root_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/2006/relationships/digital-signature/origin" Target="_xmlsignatures/origin.sigs"/>
+</Relationships>"#;
+
+    let doc_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>{inn_text}</w:t></w:r></w:p>
+  </w:body>
+</w:document>"#
+    );
+
+    let sig_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Signature xmlns="http://www.w3.org/2000/09/xmldsig#"/>"#;
+    let origin_sigs = "";
+
+    let entries: Vec<(&str, &[u8])> = vec![
+        ("[Content_Types].xml", content_types.as_bytes()),
+        ("_rels/.rels", root_rels.as_bytes()),
+        ("word/document.xml", doc_xml.as_bytes()),
+        ("_xmlsignatures/origin.sigs", origin_sigs.as_bytes()),
+        ("_xmlsignatures/sig1.xml", sig_xml.as_bytes()),
+    ];
+
+    let cursor = Cursor::new(Vec::new());
+    let mut writer = ZipWriter::new(cursor);
+    for (name, bytes) in entries {
+        writer
+            .write_deflated_entry(name, None, &mut Cursor::new(bytes))
+            .unwrap();
+    }
+    writer.finish().unwrap().into_inner()
+}
+
+#[test]
+fn clap_command_tree_debug_assert_and_mask_constraints() {
+    Cli::command().debug_assert();
+
+    // `mask` without mode (--dry-run | --out | --in-place) must fail clap parsing
+    let no_mode = Cli::try_parse_from(["angryscan", "mask", "--scan", "01J00000000000000000000000"]);
+    assert!(no_mode.is_err(), "mask without mode must fail clap parsing");
+
+    // `mask` with multiple modes must fail clap parsing
+    let two_modes = Cli::try_parse_from([
+        "angryscan",
+        "mask",
+        "--scan",
+        "01J00000000000000000000000",
+        "--dry-run",
+        "--in-place",
+    ]);
+    assert!(two_modes.is_err(), "mask with two modes must fail clap");
+
+    // `--backup-ext` with `--dry-run` or `--out` must fail clap parsing
+    let bak_dry = Cli::try_parse_from([
+        "angryscan",
+        "mask",
+        "--scan",
+        "01J00000000000000000000000",
+        "--dry-run",
+        "--backup-ext",
+        ".bak",
+    ]);
+    assert!(
+        bak_dry.is_err(),
+        "--backup-ext with --dry-run must be rejected by clap"
+    );
+
+    let bak_out = Cli::try_parse_from([
+        "angryscan",
+        "mask",
+        "--scan",
+        "01J00000000000000000000000",
+        "--out",
+        "/tmp/out",
+        "--backup-ext",
+        ".bak",
+    ]);
+    assert!(
+        bak_out.is_err(),
+        "--backup-ext with --out must be rejected by clap"
+    );
+
+    let bak_inplace = Cli::try_parse_from([
+        "angryscan",
+        "mask",
+        "--scan",
+        "01J00000000000000000000000",
+        "--in-place",
+        "--backup-ext",
+        ".bak",
+    ]);
+    assert!(
+        bak_inplace.is_ok(),
+        "--backup-ext with --in-place must parse: {bak_inplace:?}"
+    );
+}
+
+#[test]
+fn config_profile_and_job_commands_work_by_id_and_external_path() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws_cfg");
+
+    // config init --portable
+    let init = run_cli(&["config", "init", "--portable", ws.to_str().unwrap(), "--json"]);
+    assert!(
+        init.status.success(),
+        "config init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let init_json: Value = serde_json::from_slice(&init.stdout).unwrap();
+    assert_eq!(init_json["initialized"], true);
+    assert!(ws.join("config.toml").is_file());
+    assert!(ws.join("packs/trust.toml").is_file());
+
+    // config show & validate (via ADS_WORKSPACE env var)
+    let show = run_cli_with_env(&["config", "show", "--json"], &[("ADS_WORKSPACE", ws.to_str().unwrap())]);
+    assert!(show.status.success());
+    let show_json: Value = serde_json::from_slice(&show.stdout).unwrap();
+    assert_eq!(show_json["config"]["schema_version"], 1);
+
+    let validate = run_cli(&["--workspace", ws.to_str().unwrap(), "config", "validate", "--json"]);
+    assert!(validate.status.success());
+    let val_json: Value = serde_json::from_slice(&validate.stdout).unwrap();
+    assert_eq!(val_json["valid"], true);
+
+    // profile create / list / show (by ID and by arbitrary .toml path)
+    let p_create = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "profile",
+        "create",
+        "strict_pii",
+        "--scan-profile",
+        "high-recall",
+        "--read-plan",
+        "fast-scan",
+        "--enable",
+        "ru.inn.12",
+        "--disable",
+        "sec.api_token",
+        "--min-severity",
+        "high",
+        "--json",
+    ]);
+    assert!(
+        p_create.status.success(),
+        "profile create failed: {}",
+        String::from_utf8_lossy(&p_create.stderr)
+    );
+
+    let p_list = run_cli(&["--workspace", ws.to_str().unwrap(), "profile", "list", "--json"]);
+    assert!(p_list.status.success());
+    let p_list_json: Value = serde_json::from_slice(&p_list.stdout).unwrap();
+    assert_eq!(p_list_json.as_array().unwrap().len(), 1);
+    assert_eq!(p_list_json[0]["id"], "strict_pii");
+
+    let p_show_id = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "profile",
+        "show",
+        "strict_pii",
+        "--json",
+    ]);
+    assert!(p_show_id.status.success());
+    let p_show_json: Value = serde_json::from_slice(&p_show_id.stdout).unwrap();
+    assert_eq!(p_show_json["scan_profile"], "high_recall");
+    assert_eq!(p_show_json["read_plan"], "fast_scan");
+
+    let ext_profile_path = tmp.path().join("external-profile.toml");
+    fs::copy(ws.join("profiles/strict_pii.toml"), &ext_profile_path).unwrap();
+    let p_show_path = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "profile",
+        "show",
+        ext_profile_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(p_show_path.status.success());
+
+    // job create / list / show (by ID and by arbitrary .toml path)
+    let data_dir = tmp.path().join("scan_data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let j_create = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "job",
+        "create",
+        "nightly",
+        "--path",
+        data_dir.to_str().unwrap(),
+        "--profile",
+        "strict_pii",
+        "--memory-profile",
+        "quiet",
+        "--json",
+    ]);
+    assert!(
+        j_create.status.success(),
+        "job create failed: {}",
+        String::from_utf8_lossy(&j_create.stderr)
+    );
+
+    let j_list = run_cli(&["--workspace", ws.to_str().unwrap(), "job", "list", "--json"]);
+    assert!(j_list.status.success());
+    let j_list_json: Value = serde_json::from_slice(&j_list.stdout).unwrap();
+    assert_eq!(j_list_json.as_array().unwrap().len(), 1);
+    assert_eq!(j_list_json[0]["id"], "nightly");
+
+    let j_show_id = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "job",
+        "show",
+        "nightly",
+        "--json",
+    ]);
+    assert!(j_show_id.status.success());
+
+    let ext_job_path = tmp.path().join("custom-job.toml");
+    fs::copy(ws.join("jobs/nightly.toml"), &ext_job_path).unwrap();
+    let j_show_path = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "job",
+        "show",
+        ext_job_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(j_show_path.status.success());
+
+    // config validate rejects invalid TOML
+    write_file(&ws.join("config.toml"), b"schema_version = 1\nunknown_field = 42\n");
+    let bad_val = run_cli(&["--workspace", ws.to_str().unwrap(), "config", "validate"]);
+    assert!(!bad_val.status.success());
+}
+
+#[test]
+fn scan_modes_jobs_profiles_streaming_untrusted_and_incremental() {
+    let tmp = TempDir::new().unwrap();
+    let inn_fix = build_pack_fixture(tmp.path(), "inn", "ads.inn", INN_YAML, "ru.inn.12");
+    let tok_fix = build_pack_fixture(tmp.path(), "tok", "ads.tok", TOKEN_YAML, "sec.api_token");
+    let ws = setup_workspace_with_packs(
+        tmp.path(),
+        &[("inn.adspack", &inn_fix), ("tok.adspack", &tok_fix)],
+    );
+
+    let corpus = tmp.path().join("docs");
+    write_file(&corpus.join("a.txt"), "ИНН 500100732259\n".as_bytes());
+    write_file(&corpus.join("b.txt"), "secret TOK-A1B2C3D4\n".as_bytes());
+    let past = std::time::SystemTime::now() - std::time::Duration::from_secs(5);
+    for p in [corpus.join("a.txt"), corpus.join("b.txt")] {
+        fs::File::options().write(true).open(&p).unwrap().set_modified(past).unwrap();
+    }
+
+    // 1. Directory scan with --store-context 24 + --json
+    let scan1 = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "scan",
+        corpus.to_str().unwrap(),
+        "--store-context",
+        "24",
+    ]);
+    assert!(
+        scan1.status.success(),
+        "scan failed: {}",
+        String::from_utf8_lossy(&scan1.stderr)
+    );
+    let scan1_stdout = String::from_utf8_lossy(&scan1.stdout);
+    assert!(!scan1_stdout.contains("value_hmac"));
+    let scan1_json: Value = serde_json::from_str(&scan1_stdout).unwrap();
+    let ulid1 = scan1_json["scan_ulid"].as_str().unwrap().to_owned();
+    assert_eq!(scan1_json["affected_objects"], 2);
+    assert_eq!(scan1_json["total_occurrences"], 2);
+
+    // 2. External --job /tmp/.../custom-job.toml + --profile
+    let prof_path = tmp.path().join("only_inn_prof.toml");
+    write_file(
+        &prof_path,
+        b"schema_version = 1\nid = \"only_inn\"\nenabled_detectors = [\"ru.inn.12\"]\n",
+    );
+    let job_path = tmp.path().join("custom-job.toml");
+    write_file(
+        &job_path,
+        format!(
+            "schema_version = 1\nid = \"ext_job\"\ntargets = [\"{}\"]\nprofile = \"{}\"\n",
+            corpus.display(),
+            prof_path.display()
+        )
+        .as_bytes(),
+    );
+    let scan_job = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "scan",
+        "--job",
+        job_path.to_str().unwrap(),
+    ]);
+    assert!(
+        scan_job.status.success(),
+        "scan --job failed: {}",
+        String::from_utf8_lossy(&scan_job.stderr)
+    );
+    let scan_job_json: Value = serde_json::from_slice(&scan_job.stdout).unwrap();
+    assert_eq!(scan_job_json["affected_objects"], 1);
+    assert_eq!(scan_job_json["total_occurrences"], 1);
+
+    // 3. --stream-out jsonl | csv | sarif (no store pollution) + reject html/xlsx
+    let stream_jsonl = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "scan",
+        corpus.to_str().unwrap(),
+        "--stream-out",
+        "jsonl",
+    ]);
+    assert!(stream_jsonl.status.success());
+    let jsonl_str = String::from_utf8_lossy(&stream_jsonl.stdout);
+    assert!(jsonl_str.contains("ru.inn.12"));
+    assert!(!jsonl_str.contains("value_hmac"));
+
+    let stream_csv_path = tmp.path().join("stream.csv");
+    let stream_csv = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "scan",
+        corpus.to_str().unwrap(),
+        "--stream-out",
+        "csv",
+        "--excel-bom",
+        "--out",
+        stream_csv_path.to_str().unwrap(),
+    ]);
+    assert!(stream_csv.status.success());
+    let csv_bytes = fs::read(&stream_csv_path).unwrap();
+    assert!(csv_bytes.starts_with(b"\xEF\xBB\xBF"), "missing UTF-8 BOM");
+
+    let stream_sarif = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "scan",
+        corpus.to_str().unwrap(),
+        "--stream-out",
+        "sarif",
+    ]);
+    assert!(stream_sarif.status.success());
+    let sarif_json: Value = serde_json::from_slice(&stream_sarif.stdout).unwrap();
+    assert_eq!(sarif_json["version"], "2.1.0");
+
+    for bad_fmt in ["html", "xlsx"] {
+        let bad = run_cli(&[
+            "--workspace",
+            ws.to_str().unwrap(),
+            "--lang",
+            "en",
+            "scan",
+            corpus.to_str().unwrap(),
+            "--stream-out",
+            bad_fmt,
+        ]);
+        assert!(!bad.status.success(), "--stream-out {bad_fmt} must fail");
+        let stderr = String::from_utf8_lossy(&bad.stderr);
+        assert!(
+            stderr.contains("angryscan export"),
+            "expected post-scan export hint for {bad_fmt}, got: {stderr}"
+        );
+    }
+
+    // 4. --fast-scan + --stall-timeout + --threads + --memory-profile
+    let fast = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "scan",
+        corpus.to_str().unwrap(),
+        "--fast-scan",
+        "--stall-timeout",
+        "0",
+        "--threads",
+        "1",
+        "--memory-profile",
+        "quiet",
+    ]);
+    assert!(
+        fast.status.success(),
+        "fast scan failed: {}",
+        String::from_utf8_lossy(&fast.stderr)
+    );
+
+    // 5. --incremental and --incremental-from skip unchanged objects from baseline
+    let inc_latest = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "scan",
+        corpus.to_str().unwrap(),
+        "--incremental",
+    ]);
+    assert!(
+        inc_latest.status.success(),
+        "incremental (--incremental) scan failed: {}",
+        String::from_utf8_lossy(&inc_latest.stderr)
+    );
+    let inc_latest_json: Value = serde_json::from_slice(&inc_latest.stdout).unwrap();
+    assert_eq!(inc_latest_json["skipped_pre_scan"], 2);
+    assert_eq!(inc_latest_json["affected_objects"], 0);
+
+    let inc = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "scan",
+        corpus.to_str().unwrap(),
+        "--incremental-from",
+        &ulid1,
+    ]);
+    assert!(
+        inc.status.success(),
+        "incremental scan failed: {}",
+        String::from_utf8_lossy(&inc.stderr)
+    );
+    let inc_json: Value = serde_json::from_slice(&inc.stdout).unwrap();
+    assert_eq!(inc_json["skipped_pre_scan"], 2);
+    assert_eq!(inc_json["affected_objects"], 0);
+
+    // 6. --allow-untrusted-packs: rejected without flag, warns to stderr + writes meta.json with flag
+    let untrusted_ws = tmp.path().join("ws_untrusted");
+    let untrusted_init = run_cli(&["--workspace", untrusted_ws.to_str().unwrap(), "config", "init"]);
+    assert!(untrusted_init.status.success());
+    let empty_trust = WorkspaceStore::portable(&untrusted_ws);
+    empty_trust
+        .save_trust(&TrustConfig {
+            schema_version: 1,
+            use_builtin_keys: false,
+            trusted_pubkeys: Vec::new(),
+        })
+        .unwrap();
+
+    let rejected = run_cli(&[
+        "--workspace",
+        untrusted_ws.to_str().unwrap(),
+        "--lang",
+        "en",
+        "scan",
+        corpus.to_str().unwrap(),
+        "--packs",
+        inn_fix.pack_path.to_str().unwrap(),
+    ]);
+    assert!(!rejected.status.success());
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr).contains("--allow-untrusted-packs"),
+        "stderr: {}",
+        String::from_utf8_lossy(&rejected.stderr)
+    );
+
+    let allowed = run_cli(&[
+        "--workspace",
+        untrusted_ws.to_str().unwrap(),
+        "--lang",
+        "en",
+        "--allow-untrusted-packs",
+        "--json",
+        "scan",
+        corpus.to_str().unwrap(),
+        "--packs",
+        inn_fix.pack_path.to_str().unwrap(),
+    ]);
+    assert!(
+        allowed.status.success(),
+        "scan --allow-untrusted-packs failed: {}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+
+    // Explicit --packs + --pubkey override passes without --allow-untrusted-packs
+    let trusted_override = run_cli(&[
+        "--workspace",
+        untrusted_ws.to_str().unwrap(),
+        "--json",
+        "scan",
+        corpus.to_str().unwrap(),
+        "--packs",
+        inn_fix.pack_path.to_str().unwrap(),
+        "--pubkey",
+        inn_fix.pubkey_path.to_str().unwrap(),
+    ]);
+    assert!(
+        trusted_override.status.success(),
+        "scan with explicit --packs + --pubkey failed: {}",
+        String::from_utf8_lossy(&trusted_override.stderr)
+    );
+    let allowed_stderr = String::from_utf8_lossy(&allowed.stderr);
+    assert!(
+        allowed_stderr.contains(&inn_fix.key_id_hex) && allowed_stderr.contains("untrusted"),
+        "expected cli-warning-untrusted-pack in stderr, got: {allowed_stderr}"
+    );
+    let allowed_json: Value = serde_json::from_slice(&allowed.stdout).unwrap();
+    let untrusted_ulid = allowed_json["scan_ulid"].as_str().unwrap();
+    let meta_str = fs::read_to_string(
+        untrusted_ws
+            .join("scans")
+            .join(untrusted_ulid)
+            .join("meta.json"),
+    )
+    .unwrap();
+    let meta_json: Value = serde_json::from_str(&meta_str).unwrap();
+    assert_eq!(meta_json["untrusted_packs_allowed"], true);
+    assert_eq!(meta_json["untrusted_pack_ids"][0], "ads.inn");
+
+    // 7. --stdin scan
+    let stdin_scan = run_cli_with_stdin(
+        &[
+            "--workspace",
+            ws.to_str().unwrap(),
+            "--json",
+            "scan",
+            "--stdin",
+        ],
+        "ИНН 500100732259\n".as_bytes(),
+    );
+    assert!(
+        stdin_scan.status.success(),
+        "stdin scan failed: {}",
+        String::from_utf8_lossy(&stdin_scan.stderr)
+    );
+    let stdin_json: Value = serde_json::from_slice(&stdin_scan.stdout).unwrap();
+    assert_eq!(stdin_json["total_occurrences"], 1);
+}
+
+#[test]
+fn scan_ci_exit_codes_fail_on_and_strict_errors() {
+    let tmp = TempDir::new().unwrap();
+    let inn_fix = build_pack_fixture(tmp.path(), "inn", "ads.inn", INN_YAML, "ru.inn.12");
+    let ws = setup_workspace_with_packs(tmp.path(), &[("inn.adspack", &inn_fix)]);
+
+    let dir = tmp.path().join("ci_data");
+    let hit_file = dir.join("hit.txt");
+    write_file(&hit_file, "ИНН 500100732259\n".as_bytes());
+
+    // --fail-on high triggers exit code 2
+    let code2 = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--quiet",
+        "--json",
+        "scan",
+        dir.to_str().unwrap(),
+        "--fail-on",
+        "high",
+    ]);
+    assert_eq!(code2.status.code(), Some(2));
+
+    // --fail-on critical with only high finding returns 0
+    let code0 = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--quiet",
+        "scan",
+        dir.to_str().unwrap(),
+        "--fail-on",
+        "critical",
+    ]);
+    assert_eq!(code0.status.code(), Some(0));
+
+    // Unreadable file (chmod 000 on unix when non-root) for --strict-errors test
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let only_err_dir = tmp.path().join("only_err");
+        let unreadable = only_err_dir.join("locked.txt");
+        write_file(&unreadable, b"secret");
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let is_readable_anyway = fs::read(&unreadable).is_ok();
+        if !is_readable_anyway {
+            let strict_3 = run_cli(&[
+                "--workspace",
+                ws.to_str().unwrap(),
+                "--quiet",
+                "scan",
+                only_err_dir.to_str().unwrap(),
+                "--strict-errors",
+            ]);
+            assert_eq!(strict_3.status.code(), Some(3));
+
+            let no_strict_0 = run_cli(&[
+                "--workspace",
+                ws.to_str().unwrap(),
+                "--quiet",
+                "scan",
+                only_err_dir.to_str().unwrap(),
+            ]);
+            assert_eq!(no_strict_0.status.code(), Some(0));
+
+            // Precedence 2 > 3 when both finding >= fail-on and errored file exist
+            write_file(&only_err_dir.join("hit.txt"), "ИНН 500100732259\n".as_bytes());
+            let both_2 = run_cli(&[
+                "--workspace",
+                ws.to_str().unwrap(),
+                "--quiet",
+                "--json",
+                "scan",
+                only_err_dir.to_str().unwrap(),
+                "--fail-on",
+                "high",
+                "--strict-errors",
+            ]);
+            assert_eq!(both_2.status.code(), Some(2));
+        }
+
+        let _ = fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o644));
+    }
+}
+
+#[test]
+fn scans_list_show_diff_delete_never_serialize_value_hmac() {
+    let tmp = TempDir::new().unwrap();
+    let inn_fix = build_pack_fixture(tmp.path(), "inn", "ads.inn", INN_YAML, "ru.inn.12");
+    let tok_fix = build_pack_fixture(tmp.path(), "tok", "ads.tok", TOKEN_YAML, "sec.api_token");
+    let ws = setup_workspace_with_packs(
+        tmp.path(),
+        &[("inn.adspack", &inn_fix), ("tok.adspack", &tok_fix)],
+    );
+
+    let data = tmp.path().join("diff_data");
+    write_file(&data.join("f1.txt"), "ИНН 500100732259\n".as_bytes());
+
+    let s1 = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "scan",
+        data.to_str().unwrap(),
+    ]);
+    assert!(s1.status.success());
+    let u1 = serde_json::from_slice::<Value>(&s1.stdout).unwrap()["scan_ulid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    write_file(&data.join("f2.txt"), "TOK-A1B2C3D4\n".as_bytes());
+    let s2 = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "scan",
+        data.to_str().unwrap(),
+    ]);
+    assert!(s2.status.success());
+    let u2 = serde_json::from_slice::<Value>(&s2.stdout).unwrap()["scan_ulid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // list (text & json)
+    let list_txt = run_cli(&["--workspace", ws.to_str().unwrap(), "scans", "list"]);
+    assert!(list_txt.status.success());
+    assert!(String::from_utf8_lossy(&list_txt.stdout).contains(&u1));
+    assert!(String::from_utf8_lossy(&list_txt.stdout).contains(&u2));
+
+    let list_json = run_cli(&["--workspace", ws.to_str().unwrap(), "scans", "list", "--json"]);
+    assert!(list_json.status.success());
+    let list_str = String::from_utf8_lossy(&list_json.stdout);
+    assert!(!list_str.contains("value_hmac"));
+
+    // show (text & json)
+    let show_txt = run_cli(&["--workspace", ws.to_str().unwrap(), "scans", "show", &u2]);
+    assert!(show_txt.status.success());
+    let show_json = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "scans",
+        "show",
+        &u2,
+        "--json",
+    ]);
+    assert!(show_json.status.success());
+    let show_str = String::from_utf8_lossy(&show_json.stdout);
+    assert!(!show_str.contains("value_hmac"));
+    let show_val: Value = serde_json::from_str(&show_str).unwrap();
+    assert_eq!(show_val["summary"]["affected_objects"], 2);
+
+    // diff (text & json)
+    let diff_txt = run_cli(&["--workspace", ws.to_str().unwrap(), "scans", "diff", &u1, &u2]);
+    assert!(diff_txt.status.success());
+    let diff_json = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "scans",
+        "diff",
+        &u1,
+        &u2,
+        "--json",
+    ]);
+    assert!(diff_json.status.success());
+    let diff_str = String::from_utf8_lossy(&diff_json.stdout);
+    assert!(
+        !diff_str.contains("value_hmac"),
+        "scans diff JSON must NEVER serialize value_hmac: {diff_str}"
+    );
+    let diff_val: Value = serde_json::from_str(&diff_str).unwrap();
+    assert_eq!(diff_val["path_diff"]["added_paths"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        diff_val["value_diff"]["new_leaks"].as_array().unwrap().len(),
+        1
+    );
+
+    // delete
+    let del = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "scans",
+        "delete",
+        &u1,
+        "--json",
+    ]);
+    assert!(del.status.success());
+    let show_deleted = run_cli(&["--workspace", ws.to_str().unwrap(), "scans", "show", &u1]);
+    assert!(!show_deleted.status.success());
+}
+
+#[test]
+fn export_all_five_formats_group_by_reveal_and_paused_hint() {
+    let tmp = TempDir::new().unwrap();
+    let inn_fix = build_pack_fixture(tmp.path(), "inn", "ads.inn", INN_YAML, "ru.inn.12");
+    let ws = setup_workspace_with_packs(tmp.path(), &[("inn.adspack", &inn_fix)]);
+
+    let data = tmp.path().join("exp_data");
+    write_file(&data.join("doc.csv"), "inn,name\n500100732259,Alice\n".as_bytes());
+
+    let scan = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "scan",
+        data.to_str().unwrap(),
+    ]);
+    assert!(scan.status.success());
+    let ulid = serde_json::from_slice::<Value>(&scan.stdout).unwrap()["scan_ulid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 1. jsonl (stdout & --group-by value)
+    let jsonl = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "export",
+        &ulid,
+        "--format",
+        "jsonl",
+        "--group-by",
+        "value",
+    ]);
+    assert!(
+        jsonl.status.success(),
+        "jsonl export failed: {}",
+        String::from_utf8_lossy(&jsonl.stderr)
+    );
+    let jsonl_str = String::from_utf8_lossy(&jsonl.stdout);
+    assert!(!jsonl_str.contains("500100732259"));
+    assert!(!jsonl_str.contains("value_hmac"));
+
+    // 2. csv --excel-bom
+    let csv_out = tmp.path().join("report.csv");
+    let csv = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "export",
+        &ulid,
+        "-f",
+        "csv",
+        "--excel-bom",
+        "-o",
+        csv_out.to_str().unwrap(),
+    ]);
+    assert!(csv.status.success());
+    assert!(fs::read(&csv_out).unwrap().starts_with(b"\xEF\xBB\xBF"));
+
+    // 3. sarif
+    let sarif = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "export",
+        &ulid,
+        "-f",
+        "sarif",
+    ]);
+    assert!(sarif.status.success());
+    let sarif_val: Value = serde_json::from_slice(&sarif.stdout).unwrap();
+    assert_eq!(sarif_val["version"], "2.1.0");
+
+    // 4. html
+    let html_out = tmp.path().join("report.html");
+    let html = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "export",
+        &ulid,
+        "-f",
+        "html",
+        "-o",
+        html_out.to_str().unwrap(),
+    ]);
+    assert!(html.status.success());
+    let html_str = fs::read_to_string(&html_out).unwrap();
+    assert!(html_str.contains("<html"));
+
+    // 5. xlsx (requires --out; succeeds with --out)
+    let xlsx_no_out = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "export",
+        &ulid,
+        "-f",
+        "xlsx",
+    ]);
+    assert!(!xlsx_no_out.status.success());
+
+    let xlsx_out = tmp.path().join("report.xlsx");
+    let xlsx = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "export",
+        &ulid,
+        "-f",
+        "xlsx",
+        "-o",
+        xlsx_out.to_str().unwrap(),
+    ]);
+    assert!(xlsx.status.success());
+    assert!(fs::read(&xlsx_out).unwrap().starts_with(b"PK\x03\x04"));
+
+    // 6. --include-raw-values without --reveal-on-export fails with localized hint
+    let raw_fail = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--lang",
+        "en",
+        "export",
+        &ulid,
+        "-f",
+        "jsonl",
+        "--include-raw-values",
+    ]);
+    assert!(!raw_fail.status.success());
+    assert!(
+        String::from_utf8_lossy(&raw_fail.stderr).contains("--reveal-on-export"),
+        "stderr: {}",
+        String::from_utf8_lossy(&raw_fail.stderr)
+    );
+
+    // 7. --include-raw-values --reveal-on-export succeeds and outputs raw value
+    let raw_ok = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "export",
+        &ulid,
+        "-f",
+        "jsonl",
+        "--include-raw-values",
+        "--reveal-on-export",
+    ]);
+    assert!(
+        raw_ok.status.success(),
+        "reveal-on-export failed: {}",
+        String::from_utf8_lossy(&raw_ok.stderr)
+    );
+    let raw_ok_stdout = String::from_utf8_lossy(&raw_ok.stdout);
+    assert!(
+        raw_ok_stdout.contains("500100732259"),
+        "expected raw value in stdout, got: {raw_ok_stdout} (stderr: {})",
+        String::from_utf8_lossy(&raw_ok.stderr)
+    );
+
+    // 8. Paused scan export --group-by value fails with cli-hint-resume-scan
+    let ws_opts = WorkspaceOpenOptions::portable(&ws);
+    let facade_ws = Workspace::open(ws_opts).unwrap();
+    let big_file = data.join("big.txt");
+    write_file(&big_file, &"ИНН 500100732259\n".repeat(4096).into_bytes());
+    let session = start_scan(
+        &facade_ws,
+        ScanSource::fs_paths(vec![big_file]),
+        StartScanOptions {
+            output: ScanOutputTarget::Store,
+            memory_profile: Some(MemoryProfile::Quiet),
+            ..StartScanOptions::default()
+        },
+    )
+    .unwrap();
+    session.pause();
+    let paused_out = session.wait().unwrap();
+    let paused_ulid = paused_out.scan_ulid.unwrap();
+    // Ensure it's marked Paused for deterministic test even if fast machine completed it
+    if !matches!(paused_out.final_state, ScanLifecycleState::Paused { .. }) {
+        let paused_dir = ws.join("scans").join(&paused_ulid);
+        let mut meta = ads_store::ScanMeta::read(&paused_dir).unwrap();
+        meta.status = ScanLifecycleState::Paused { epoch: 0 };
+        ads_store::ScanMeta::write_atomic(&paused_dir, &meta).unwrap();
+        let _ = fs::remove_file(paused_dir.join("distinct/index.bin"));
+        for idx in 0..64 {
+            let _ = fs::remove_file(paused_dir.join(format!("distinct/p{idx:02}.seg")));
+        }
+    }
+    let paused_export = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--lang",
+        "en",
+        "export",
+        &paused_ulid,
+        "-f",
+        "jsonl",
+        "--group-by",
+        "value",
+    ]);
+    assert!(!paused_export.status.success());
+    assert!(
+        String::from_utf8_lossy(&paused_export.stderr).contains("--resume"),
+        "expected cli-hint-resume-scan, got: {}",
+        String::from_utf8_lossy(&paused_export.stderr)
+    );
+}
+
+#[test]
+fn reveal_masks_neighboring_pii_by_default_and_supports_raw_mode() {
+    let tmp = TempDir::new().unwrap();
+    let inn_fix = build_pack_fixture(tmp.path(), "inn", "ads.inn", INN_YAML, "ru.inn.12");
+    let tok_fix = build_pack_fixture(tmp.path(), "tok", "ads.tok", TOKEN_YAML, "sec.api_token");
+    let ws = setup_workspace_with_packs(
+        tmp.path(),
+        &[("inn.adspack", &inn_fix), ("tok.adspack", &tok_fix)],
+    );
+
+    let data = tmp.path().join("rev_data");
+    write_file(
+        &data.join("pair.txt"),
+        "Клиент ИНН 500100732259 ключ TOK-A1B2C3D4 конец.\n".as_bytes(),
+    );
+
+    let scan = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "scan",
+        data.to_str().unwrap(),
+    ]);
+    assert!(scan.status.success());
+    let ulid = serde_json::from_slice::<Value>(&scan.stdout).unwrap()["scan_ulid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Default --context uses MaskAllFindings -> hides neighboring PII too!
+    let ctx_safe = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "reveal",
+        "--scan",
+        &ulid,
+        "--object",
+        "1",
+        "--finding",
+        "0",
+        "--context",
+        "--radius",
+        "64",
+    ]);
+    assert!(
+        ctx_safe.status.success(),
+        "reveal --context failed: {}",
+        String::from_utf8_lossy(&ctx_safe.stderr)
+    );
+    let safe_str = String::from_utf8_lossy(&ctx_safe.stdout);
+    assert!(!safe_str.contains("value_hmac"));
+    assert!(
+        !safe_str.contains("500100732259"),
+        "safe context leaked target INN: {safe_str}"
+    );
+    assert!(
+        !safe_str.contains("TOK-A1B2C3D4"),
+        "safe context leaked neighboring token: {safe_str}"
+    );
+    let safe_json: Value = serde_json::from_str(&safe_str).unwrap();
+    assert_eq!(safe_json["findings"][0]["mode"], "mask-all");
+    assert!(safe_json["findings"][0]["matched_value"].is_null());
+
+    // --context --context-mode raw reveals raw target and context
+    let ctx_raw = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "reveal",
+        "--scan",
+        &ulid,
+        "--object",
+        "1",
+        "--finding",
+        "0",
+        "--context",
+        "--context-mode",
+        "raw",
+    ]);
+    assert!(ctx_raw.status.success());
+    let raw_str = String::from_utf8_lossy(&ctx_raw.stdout);
+    assert!(!raw_str.contains("value_hmac"));
+    let raw_json: Value = serde_json::from_str(&raw_str).unwrap();
+    assert_eq!(raw_json["findings"][0]["mode"], "raw");
+    assert!(
+        raw_json["findings"][0]["matched_value"]
+            .as_str()
+            .is_some()
+    );
+
+    // reveal without --context defaults to Raw value reveal (radius=0)
+    let val_only = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "reveal",
+        "--scan",
+        &ulid,
+        "--object",
+        "1",
+    ]);
+    assert!(val_only.status.success());
+    let val_json: Value = serde_json::from_slice(&val_only.stdout).unwrap();
+    assert_eq!(val_json["findings"].as_array().unwrap().len(), 2);
+
+    // Regression (F1): --radius without --context or --context-mode must still default to MaskAllFindings
+    let radius_only = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "reveal",
+        "--scan",
+        &ulid,
+        "--object",
+        "1",
+        "--finding",
+        "0",
+        "--radius",
+        "32",
+    ]);
+    assert!(radius_only.status.success());
+    let radius_only_str = String::from_utf8_lossy(&radius_only.stdout);
+    assert!(!radius_only_str.contains("500100732259"));
+    assert!(!radius_only_str.contains("TOK-A1B2C3D4"));
+    let radius_only_json: Value = serde_json::from_str(&radius_only_str).unwrap();
+    assert_eq!(radius_only_json["findings"][0]["mode"], "mask-all");
+    assert!(radius_only_json["findings"][0]["matched_value"].is_null());
+
+    // Regression (F1): --context-mode raw --radius 32 in text mode must print context line
+    let raw_text_radius = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "reveal",
+        "--scan",
+        &ulid,
+        "--object",
+        "1",
+        "--finding",
+        "0",
+        "--context-mode",
+        "raw",
+        "--radius",
+        "32",
+    ]);
+    assert!(raw_text_radius.status.success());
+    let raw_text_stdout = String::from_utf8_lossy(&raw_text_radius.stdout);
+    assert!(
+        raw_text_stdout.contains("  context: "),
+        "expected context line in text output, got: {raw_text_stdout}"
+    );
+    assert!(raw_text_stdout.contains("500100732259"));
+}
+
+#[test]
+fn mask_dry_run_single_out_multi_root_out_signed_docx_and_in_place_wal() {
+    let tmp = TempDir::new().unwrap();
+    let inn_fix = build_pack_fixture(tmp.path(), "inn", "ads.inn", INN_YAML, "ru.inn.12");
+    let ws = setup_workspace_with_packs(tmp.path(), &[("inn.adspack", &inn_fix)]);
+
+    let root_a = tmp.path().join("root_a");
+    let root_b = tmp.path().join("root_b");
+    let file_a = root_a.join("shared.csv");
+    let file_b = root_b.join("shared.csv");
+    let orig_a = b"inn,name\n500100732259,Alice\n";
+    let orig_b = b"inn,name\n500100732259,Bob\n";
+    write_file(&file_a, orig_a);
+    write_file(&file_b, orig_b);
+
+    let scan = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "scan",
+        root_a.to_str().unwrap(),
+        root_b.to_str().unwrap(),
+    ]);
+    assert!(scan.status.success());
+    let scan_ulid = serde_json::from_slice::<Value>(&scan.stdout).unwrap()["scan_ulid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 1. --dry-run does not modify a single byte or write RemediationEvent
+    let dry = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "mask",
+        "--scan",
+        &scan_ulid,
+        "--dry-run",
+    ]);
+    assert!(dry.status.success());
+    let dry_json: Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(dry_json["masked_objects"], 2);
+    assert_eq!(dry_json["remediation_events_recorded"], 0);
+    assert_eq!(fs::read(&file_a).unwrap(), orig_a);
+    assert_eq!(fs::read(&file_b).unwrap(), orig_b);
+
+    let wal_path = ws.join("scans").join(&scan_ulid).join("ledger/wal.seg");
+    let count_remediations = |wal: &Path| -> usize {
+        replay_wal_readonly(wal)
+            .unwrap()
+            .records
+            .iter()
+            .filter(|rec| matches!(rec, WalRecord::RemediationEvent { .. }))
+            .count()
+    };
+    assert_eq!(count_remediations(&wal_path), 0);
+
+    // 2. Single-object --out /tmp/.../cleaned.csv writes exact file; --out /tmp/.../dir/ writes inside dir
+    let exact_csv = tmp.path().join("cleaned.csv");
+    let single_exact = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "mask",
+        "--scan",
+        &scan_ulid,
+        "--object",
+        "1",
+        "--out",
+        exact_csv.to_str().unwrap(),
+    ]);
+    assert!(
+        single_exact.status.success(),
+        "single exact --out failed: {}",
+        String::from_utf8_lossy(&single_exact.stderr)
+    );
+    assert!(exact_csv.is_file());
+    assert!(!fs::read_to_string(&exact_csv).unwrap().contains("500100732259"));
+
+    let dir_slash = format!("{}/", tmp.path().join("single_dir").display());
+    let single_dir = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "mask",
+        "--scan",
+        &scan_ulid,
+        "--object",
+        "1",
+        "--out",
+        &dir_slash,
+    ]);
+    assert!(single_dir.status.success());
+    assert!(tmp.path().join("single_dir/shared.csv").is_file());
+
+    // 3. Multi-root batch --out <dir> prevents collisions; repeat without --force fails; with --force succeeds
+    let batch_dir = tmp.path().join("batch_out");
+    let batch_1 = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "mask",
+        "--scan",
+        &scan_ulid,
+        "--out",
+        batch_dir.to_str().unwrap(),
+    ]);
+    assert!(
+        batch_1.status.success(),
+        "batch --out failed: {}",
+        String::from_utf8_lossy(&batch_1.stderr)
+    );
+    let batch_1_json: Value = serde_json::from_slice(&batch_1.stdout).unwrap();
+    assert_eq!(batch_1_json["masked_objects"], 2);
+    assert_eq!(batch_1_json["remediation_events_recorded"], 0);
+    let out_0 = PathBuf::from(batch_1_json["objects"][0]["output_path"].as_str().unwrap());
+    let out_1 = PathBuf::from(batch_1_json["objects"][1]["output_path"].as_str().unwrap());
+    assert_ne!(out_0, out_1);
+    assert!(out_0.is_file() && out_1.is_file());
+
+    let batch_noclobber = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "mask",
+        "--scan",
+        &scan_ulid,
+        "--out",
+        batch_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(batch_noclobber.status.code(), Some(1));
+    let noclobber_json: Value = serde_json::from_slice(&batch_noclobber.stdout).unwrap();
+    assert_eq!(noclobber_json["aborted_objects"], 2);
+
+    let batch_force = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "mask",
+        "--scan",
+        &scan_ulid,
+        "--out",
+        batch_dir.to_str().unwrap(),
+        "--force",
+    ]);
+    assert!(batch_force.status.success());
+
+    // 4. Signed DOCX rejected even with --force (without --allow-break-signatures),
+    //    and masked + signature stripped + stderr warning with --allow-break-signatures
+    let docx_path = tmp.path().join("signed.docx");
+    write_file(&docx_path, &build_signed_docx_bytes("ИНН 500100732259"));
+    let docx_scan = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "scan",
+        docx_path.to_str().unwrap(),
+    ]);
+    assert!(docx_scan.status.success());
+    let docx_ulid = serde_json::from_slice::<Value>(&docx_scan.stdout).unwrap()["scan_ulid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let docx_out = tmp.path().join("signed_masked.docx");
+    let docx_rejected = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--lang",
+        "en",
+        "--json",
+        "mask",
+        "--scan",
+        &docx_ulid,
+        "--object",
+        "1",
+        "--out",
+        docx_out.to_str().unwrap(),
+        "--force",
+    ]);
+    assert_eq!(docx_rejected.status.code(), Some(1));
+    assert!(!docx_out.exists());
+    let rej_json: Value = serde_json::from_slice(&docx_rejected.stdout).unwrap();
+    assert_eq!(rej_json["objects"][0]["status"], "aborted_digitally_signed");
+    assert!(
+        String::from_utf8_lossy(&docx_rejected.stderr).contains("--allow-break-signatures"),
+        "expected cli-hint-allow-break-signatures, got: {}",
+        String::from_utf8_lossy(&docx_rejected.stderr)
+    );
+
+    let docx_allowed = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "mask",
+        "--scan",
+        &docx_ulid,
+        "--object",
+        "1",
+        "--out",
+        docx_out.to_str().unwrap(),
+        "--force",
+        "--allow-break-signatures",
+    ]);
+    assert!(
+        docx_allowed.status.success(),
+        "signed docx mask failed: {}",
+        String::from_utf8_lossy(&docx_allowed.stderr)
+    );
+    assert!(docx_out.is_file());
+    assert!(
+        String::from_utf8_lossy(&docx_allowed.stderr).contains("DigitalSignatureStripped"),
+        "stderr: {}",
+        String::from_utf8_lossy(&docx_allowed.stderr)
+    );
+
+    // 5. --in-place --backup-ext .bak masks file, creates .bak, warns about PII in backup, and appends RemediationEvent
+    let inplace = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "mask",
+        "--scan",
+        &scan_ulid,
+        "--object",
+        "1",
+        "--in-place",
+        "--backup-ext",
+        ".bak",
+    ]);
+    assert!(
+        inplace.status.success(),
+        "in-place mask failed: {}",
+        String::from_utf8_lossy(&inplace.stderr)
+    );
+    let inplace_stderr = String::from_utf8_lossy(&inplace.stderr);
+    assert!(inplace_stderr.contains("PII"), "stderr: {inplace_stderr}");
+    let inplace_json: Value = serde_json::from_slice(&inplace.stdout).unwrap();
+    assert_eq!(inplace_json["masked_objects"], 1);
+    assert_eq!(inplace_json["remediation_events_recorded"], 1);
+
+    let bak_path = root_a.join("shared.csv.bak");
+    assert_eq!(fs::read(&bak_path).unwrap(), orig_a);
+    assert!(!fs::read_to_string(&file_a).unwrap().contains("500100732259"));
+    assert_eq!(count_remediations(&wal_path), 1);
+    // ScanStore::open_readonly still succeeds with intact Stage A index
+    let store_ro = ScanStore::open_readonly(ws.join("scans").join(&scan_ulid)).unwrap();
+    assert_eq!(store_ro.scan_summary().affected_objects, 2);
+}
+
+#[test]
+fn facade_resume_and_cli_resume_completes_paused_scan() {
+    let tmp = TempDir::new().unwrap();
+    let inn_fix = build_pack_fixture(tmp.path(), "inn", "ads.inn", INN_YAML, "ru.inn.12");
+    let ws = setup_workspace_with_packs(tmp.path(), &[("inn.adspack", &inn_fix)]);
+
+    let data = tmp.path().join("resume_data");
+    write_file(&data.join("a.txt"), "ИНН 500100732259\n".as_bytes());
+
+    let facade_ws = Workspace::open(WorkspaceOpenOptions::portable(&ws)).unwrap();
+    let big_file = data.join("big.txt");
+    write_file(&big_file, &"ИНН 500100732259\n".repeat(4096).into_bytes());
+    let session = start_scan(
+        &facade_ws,
+        ScanSource::fs_paths(vec![big_file]),
+        StartScanOptions {
+            output: ScanOutputTarget::Store,
+            memory_profile: Some(MemoryProfile::Quiet),
+            ..StartScanOptions::default()
+        },
+    )
+    .unwrap();
+    session.pause();
+    let paused = session.wait().unwrap();
+    let ulid = paused.scan_ulid.unwrap();
+    let scan_dir = ws.join("scans").join(&ulid);
+    if !matches!(paused.final_state, ScanLifecycleState::Paused { .. }) {
+        let mut meta = ads_store::ScanMeta::read(&scan_dir).unwrap();
+        meta.status = ScanLifecycleState::Paused { epoch: 0 };
+        ads_store::ScanMeta::write_atomic(&scan_dir, &meta).unwrap();
+    }
+
+    let resumed = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "scan",
+        "--resume",
+        &ulid,
+        "--retry-errors",
+    ]);
+    assert!(
+        resumed.status.success(),
+        "resume failed: {}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    let resumed_json: Value = serde_json::from_slice(&resumed.stdout).unwrap();
+    assert_eq!(resumed_json["scan_ulid"], ulid);
+    assert_eq!(resumed_json["status"], "Completed");
+}
