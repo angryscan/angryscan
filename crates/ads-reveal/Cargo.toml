@@ -17,6 +17,7 @@ ads-pattern = { version = "0.1.0", path = "../ads-pattern" }
 ads-types = { version = "0.1.0", path = "../ads-types" }
 ads-validate = { version = "0.1.0", path = "../ads-validate" }
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
+encoding_rs = "0.8"
 getrandom = "0.4"
 hex = "0.4"
 keyring = { version = "3", default-features = false, features = [

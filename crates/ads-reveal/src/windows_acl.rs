@@ -16,9 +16,9 @@ use windows_sys::Win32::Security::Authorization::{
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACCESS_DENIED_ACE, ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION,
     AclSizeInformation, AddAccessAllowedAceEx, DACL_SECURITY_INFORMATION, GetAce,
-    GetAclInformation, GetLengthSid, GetTokenInformation, InitializeAcl,
-    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-    TOKEN_QUERY, TOKEN_USER, TokenUser,
+    GetAclInformation, GetLengthSid, GetSecurityDescriptorControl, GetTokenInformation,
+    InitializeAcl, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ALL_ACCESS, GetFileInformationByHandle,
@@ -367,12 +367,20 @@ pub(crate) fn copy_file_dacl(src: &Path, dst: &Path) -> io::Result<()> {
         return Ok(());
     }
 
+    let mut control: u16 = 0;
+    let mut revision: u32 = 0;
+    let ctrl_ok = unsafe { GetSecurityDescriptorControl(sd, &raw mut control, &raw mut revision) };
+    if ctrl_ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let security_info = crate::masker::select_dacl_security_info(control);
+
     let dst_wide = to_wide_null(dst);
     let set_status = unsafe {
         SetNamedSecurityInfoW(
             dst_wide.as_ptr(),
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            security_info,
             ptr::null_mut(),
             ptr::null_mut(),
             dacl,

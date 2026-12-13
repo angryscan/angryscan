@@ -1,9 +1,11 @@
 //! Transactional single and batch file masker with TOCTOU fingerprint guard and atomic commit.
 
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use ads_mask::{MaskConfig, mask_str};
 use ads_types::{Hmac256, Locator, ObjectFlags, SourceFingerprint};
@@ -15,13 +17,31 @@ use zeroize::Zeroizing;
 use crate::key::{KeyLookup, LedgerMasterKey};
 use crate::verify::{
     DEFAULT_STREAMING_CHUNK_BYTES, DetectorCatalog, ResolvedCatalogRule, SpanVerifyStatus,
-    StreamTarget, WindowVerifyError, extract_flat_file_range, lookup_catalog_rule,
-    stream_find_matching_spans, verify_file_span_window, verify_live_rule_span,
+    StreamTarget, TextCodec, WindowVerifyError, extract_flat_file_range, lookup_catalog_rule,
+    resolve_bytes_codec, resolve_file_codec, stream_find_matching_spans_with_codec,
+    verify_bytes_span_window, verify_file_span_window,
 };
 
 /// Default file size threshold in bytes above which [`TransactionalMasker::mask_batch`]
 /// switches to bounded-memory streaming verification and commit (`4 MiB`).
 pub const STREAMING_MASK_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Backoff delays (in milliseconds) for the 3 Windows `persist()` retries upon
+/// `ERROR_SHARING_VIOLATION (32)` or `ERROR_ACCESS_DENIED (5)`.
+pub const WINDOWS_PERSIST_RETRY_DELAYS_MS: [u64; 3] = [25, 75, 150];
+
+/// Windows `SE_DACL_PROTECTED` control flag (`0x1000`).
+pub const WINDOWS_SE_DACL_PROTECTED: u16 = 0x1000;
+/// Windows `DACL_SECURITY_INFORMATION` flag (`0x0000_0004`).
+pub const WINDOWS_DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+/// Windows `PROTECTED_DACL_SECURITY_INFORMATION` flag (`0x8000_0000`).
+pub const WINDOWS_PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+/// Windows `UNPROTECTED_DACL_SECURITY_INFORMATION` flag (`0x2000_0000`).
+pub const WINDOWS_UNPROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x2000_0000;
+
+const WINDOWS_FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001;
+const WINDOWS_ERROR_ACCESS_DENIED: i32 = 5;
+const WINDOWS_ERROR_SHARING_VIOLATION: i32 = 32;
 
 /// Single masking target inside a [`TransactionalMasker`] batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +122,44 @@ impl TruncatedMaskTarget {
     }
 }
 
+/// Non-fatal warning emitted alongside [`MaskOutcome::Masked`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MaskWarning {
+    /// `--backup-ext` created a backup file that still contains unmasked raw PII.
+    BackupContainsRawPii {
+        /// Path to the created backup file.
+        backup_path: PathBuf,
+    },
+    /// In XLSX masking, the shared string slot remained referenced by other cells and was kept intact.
+    SharedStringStillReferenced {
+        /// Zero-based index in `xl/sharedStrings.xml`.
+        shared_string_index: usize,
+        /// Number of remaining references to that shared string.
+        remaining_refs: usize,
+    },
+    /// In XLSX masking, a pivot cache part was modified in place (`refreshOnLoad="1"`).
+    PivotCacheModified {
+        /// Archive entry path of the modified pivot cache part.
+        part_path: String,
+    },
+    /// In DOCX/XLSX masking, tracked changes or revisions were modified in place.
+    TrackedChangesModified {
+        /// Archive entry path of the modified revision/tracked-changes part.
+        part_path: String,
+    },
+    /// Existing OOXML digital signatures were stripped because `strip_digital_signatures` was enabled.
+    DigitalSignatureStripped,
+    /// In DOCX masking, a shared hyperlink relationship was cloned and rewritten with a new `rId`.
+    SharedHyperlinkRewritten {
+        /// Archive entry path of the `.rels` part.
+        part_path: String,
+        /// Original relationship ID.
+        old_rel_id: String,
+        /// Newly allocated relationship ID.
+        new_rel_id: String,
+    },
+}
+
 /// Execution options for [`TransactionalMasker`].
 #[derive(Default)]
 pub struct MaskOptions<'a> {
@@ -117,6 +175,16 @@ pub struct MaskOptions<'a> {
     /// switches to bounded-memory streaming verification and commit (`None` uses
     /// [`STREAMING_MASK_THRESHOLD_BYTES`]).
     pub streaming_mask_threshold_bytes: Option<u64>,
+    /// Optional explicit text encoding label (`None` auto-detects BOM or defaults to UTF-8).
+    pub encoding: Option<String>,
+    /// Optional destination path (`--out <dst>`): writes masked output without modifying source.
+    pub output_path: Option<PathBuf>,
+    /// Optional backup extension (`--backup-ext <ext>`), valid only in `--in-place` mode (`output_path.is_none()`).
+    pub backup_ext: Option<OsString>,
+    /// Explicit opt-in allowing OOXML rewriters to strip digital signatures (`false` by default).
+    pub strip_digital_signatures: bool,
+    /// Allows overwriting an existing `output_path` in `--out` mode (`false` uses `persist_noclobber`).
+    pub overwrite_output: bool,
 }
 
 impl fmt::Debug for MaskOptions<'_> {
@@ -130,6 +198,11 @@ impl fmt::Debug for MaskOptions<'_> {
                 "streaming_mask_threshold_bytes",
                 &self.streaming_mask_threshold_bytes,
             )
+            .field("encoding", &self.encoding)
+            .field("output_path", &self.output_path)
+            .field("backup_ext", &self.backup_ext)
+            .field("strip_digital_signatures", &self.strip_digital_signatures)
+            .field("overwrite_output", &self.overwrite_output)
             .finish()
     }
 }
@@ -147,6 +220,8 @@ pub enum MaskOutcome {
         used_streaming_pass: bool,
         /// Snapshot fingerprint of the newly committed masked file.
         new_fingerprint: SourceFingerprint,
+        /// Non-fatal warnings generated during masking (e.g. backup contains raw PII).
+        warnings: Vec<MaskWarning>,
     },
     /// At least one locator is not a flat `[FileByteRange]`.
     UnsupportedLocator,
@@ -164,8 +239,87 @@ pub enum MaskOutcome {
     AbortedSourceModified,
     /// A `CustomValidator` returned `Verdict::Unknown`; destructive masking aborted safely.
     AbortedUnverifiedPlugin,
+    /// Source file has `FILE_ATTRIBUTE_READONLY` set on Windows in `--in-place` mode.
+    AbortedReadOnly,
+    /// Target file remained locked across all `persist()` retries on Windows.
+    AbortedFileLocked,
+    /// Masked text contains a character unrepresentable in the target single-byte encoding.
+    AbortedEncodingUnmappable {
+        /// Canonical target encoding name.
+        encoding: String,
+        /// Unmappable mask character from [`MaskConfig`].
+        mask_char: char,
+    },
+    /// Backup path constructed via `--backup-ext` already exists; aborted without overwriting.
+    AbortedBackupExists {
+        /// Existing backup file path.
+        backup_path: PathBuf,
+    },
+    /// Output path in `--out` mode already exists and `overwrite_output` is `false`.
+    AbortedOutputExists {
+        /// Existing output file path.
+        output_path: PathBuf,
+    },
+    /// Invalid combination or value of [`MaskOptions`].
+    AbortedInvalidOptions(String),
+    /// Masking an unquoted CSV cell would inject a delimiter, quote, or newline.
+    AbortedCsvDelimiterInjection,
+    /// OOXML container is digitally signed and `strip_digital_signatures` is `false`.
+    AbortedDigitallySigned,
+    /// OOXML cached data (e.g. pivot cache) could not be safely rewritten.
+    AbortedUnsupportedCachedData(String),
+    /// Tracked changes or revisions could not be safely rewritten.
+    AbortedTrackedChanges(String),
+    /// `<mc:AlternateContent>` fallback could not be safely rewritten.
+    AbortedUnsupportedAlternateContent(String),
+    /// Container is encrypted (e.g. OLE2 `EncryptedPackage`).
+    UnsupportedEncryptedContainer,
+    /// Target spreadsheet cell contains a formula (`<f>`).
+    UnsupportedFormulaCell,
     /// Filesystem I/O failure.
     IoError(String),
+}
+
+/// Compact internal error type for helper functions (keeps `Result<_, MaskAbort>` small
+/// and guarantees internal helpers never return `MaskOutcome::Masked` as an error).
+enum MaskAbort {
+    UnsupportedDetector,
+    DetectorNotFound,
+    AbortedKeyUnavailable,
+    AbortedMultiplyLinked,
+    AbortedSourceModified,
+    AbortedUnverifiedPlugin,
+    AbortedReadOnly,
+    AbortedEncodingUnmappable { encoding: String, mask_char: char },
+    AbortedBackupExists { backup_path: PathBuf },
+    AbortedInvalidOptions(String),
+    IoError(String),
+}
+
+impl From<MaskAbort> for MaskOutcome {
+    fn from(abort: MaskAbort) -> Self {
+        match abort {
+            MaskAbort::UnsupportedDetector => Self::UnsupportedDetector,
+            MaskAbort::DetectorNotFound => Self::DetectorNotFound,
+            MaskAbort::AbortedKeyUnavailable => Self::AbortedKeyUnavailable,
+            MaskAbort::AbortedMultiplyLinked => Self::AbortedMultiplyLinked,
+            MaskAbort::AbortedSourceModified => Self::AbortedSourceModified,
+            MaskAbort::AbortedUnverifiedPlugin => Self::AbortedUnverifiedPlugin,
+            MaskAbort::AbortedReadOnly => Self::AbortedReadOnly,
+            MaskAbort::AbortedEncodingUnmappable {
+                encoding,
+                mask_char,
+            } => Self::AbortedEncodingUnmappable {
+                encoding,
+                mask_char,
+            },
+            MaskAbort::AbortedBackupExists { backup_path } => {
+                Self::AbortedBackupExists { backup_path }
+            }
+            MaskAbort::AbortedInvalidOptions(msg) => Self::AbortedInvalidOptions(msg),
+            MaskAbort::IoError(msg) => Self::IoError(msg),
+        }
+    }
 }
 
 struct PreparedItem<'a> {
@@ -187,13 +341,13 @@ struct ResolvedTruncatedTarget<'a> {
 struct PlannedReplacement {
     start: usize,
     end: usize,
-    replacement: String,
+    replacement: Vec<u8>,
 }
 
 struct TruncatedReplacement {
     start: u64,
     end: u64,
-    replacement: String,
+    replacement: Vec<u8>,
 }
 
 struct SourceSnapshot {
@@ -254,6 +408,11 @@ impl TransactionalMasker {
         keys: &dyn KeyLookup,
         options: &MaskOptions<'_>,
     ) -> MaskOutcome {
+        let explicit_codec = match validate_mask_options(options) {
+            Ok(c) => c,
+            Err(abort) => return abort.into(),
+        };
+
         let mut raw_ranges = Vec::with_capacity(items.len());
         for item in items {
             let Some(range) = extract_flat_file_range(&item.locator) else {
@@ -276,13 +435,15 @@ impl TransactionalMasker {
 
         let prepared = match prepare_batch_items(items, &raw_ranges, catalog, keys) {
             Ok(p) => p,
-            Err(outcome) => return outcome,
+            Err(abort) => return abort.into(),
         };
 
-        // Step (a): Resolve symlinks, enforce nlink == 1, inspect metadata before reading.
-        let (resolved_path, meta, file) = match resolve_and_open_source(file_path) {
+        let is_in_place = options.output_path.is_none();
+
+        // Step (a): Resolve symlinks, enforce in-place guards (nlink == 1, Windows READONLY), inspect metadata.
+        let (resolved_path, meta, file) = match resolve_and_open_source(file_path, is_in_place) {
             Ok(opened) => opened,
-            Err(outcome) => return outcome,
+            Err(abort) => return abort.into(),
         };
 
         let threshold = options
@@ -290,84 +451,24 @@ impl TransactionalMasker {
             .unwrap_or(STREAMING_MASK_THRESHOLD_BYTES);
 
         if meta.len() > threshold {
-            let mut snapshot = match snapshot_streaming(resolved_path, meta, file) {
-                Ok(s) => s,
-                Err(outcome) => return outcome,
-            };
-
-            if prepared.is_empty() {
-                drop(snapshot.file);
-                return MaskOutcome::Masked {
-                    resolved_path: snapshot.resolved_path,
-                    replaced_count: 0,
-                    used_streaming_pass: false,
-                    new_fingerprint: snapshot.fingerprint,
-                };
-            }
-
-            // Step (c)-(d): Windowed 4-step verification and replacement planning without read_to_end.
-            let mut replacements = match verify_and_build_streaming_replacements(
-                &mut snapshot.file,
-                snapshot.fingerprint.size_bytes,
+            mask_batch_streaming(
+                resolved_path,
+                meta,
+                file,
+                explicit_codec,
                 &prepared,
-                options.custom_validator,
-            ) {
-                Ok(r) => r,
-                Err(outcome) => return outcome,
-            };
-            drop(snapshot.file);
-
-            replacements.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.end.cmp(&b.end)));
-
-            // Step (e): Optional test hook + re-verify SourceFingerprint + atomic streaming commit.
-            return commit_streaming(
-                &snapshot.resolved_path,
-                &snapshot.meta,
-                &snapshot.fingerprint,
-                &replacements,
-                false,
-                options.before_commit,
-            );
+                options,
+            )
+        } else {
+            mask_batch_in_memory(
+                resolved_path,
+                meta,
+                file,
+                explicit_codec,
+                &prepared,
+                options,
+            )
         }
-
-        let mut snapshot = match snapshot_in_memory(resolved_path, meta, file) {
-            Ok(s) => s,
-            Err(outcome) => return outcome,
-        };
-
-        if prepared.is_empty() {
-            return MaskOutcome::Masked {
-                resolved_path: snapshot.resolved_path,
-                replaced_count: 0,
-                used_streaming_pass: false,
-                new_fingerprint: snapshot.fingerprint,
-            };
-        }
-
-        // Step (c): Live 4-step verification on all items (all-or-nothing).
-        if let Err(outcome) =
-            verify_batch_items(&snapshot.bytes, &prepared, options.custom_validator)
-        {
-            return outcome;
-        }
-
-        // Step (d): Build masked replacements from live bytes and apply in reverse byte offset order.
-        let mut replacements = match build_batch_replacements(&snapshot.bytes, &prepared) {
-            Ok(r) => r,
-            Err(outcome) => return outcome,
-        };
-        apply_replacements_reverse(&mut snapshot.bytes, &mut replacements);
-
-        // Step (e): Optional test hook + re-verify SourceFingerprint + atomic temp-file commit.
-        commit_masked_bytes(
-            &snapshot.resolved_path,
-            &snapshot.meta,
-            &snapshot.fingerprint,
-            &snapshot.bytes,
-            replacements.len(),
-            false,
-            options.before_commit,
-        )
     }
 
     /// Masks all occurrences matching `targets` in `file_path` via a targeted streaming pass
@@ -380,25 +481,51 @@ impl TransactionalMasker {
         keys: &dyn KeyLookup,
         options: &MaskOptions<'_>,
     ) -> MaskOutcome {
-        let resolved_targets = match resolve_truncated_targets(targets, catalog, keys) {
-            Ok(t) => t,
-            Err(outcome) => return outcome,
+        let explicit_codec = match validate_mask_options(options) {
+            Ok(c) => c,
+            Err(abort) => return abort.into(),
         };
 
-        let mut snapshot = match resolve_and_snapshot_streaming(file_path) {
+        let resolved_targets = match resolve_truncated_targets(targets, catalog, keys) {
+            Ok(t) => t,
+            Err(abort) => return abort.into(),
+        };
+
+        let is_in_place = options.output_path.is_none();
+        let mut snapshot = match resolve_and_snapshot_streaming(file_path, is_in_place) {
             Ok(s) => s,
-            Err(outcome) => return outcome,
+            Err(abort) => return abort.into(),
         };
 
         if resolved_targets.is_empty() {
             drop(snapshot.file);
-            return MaskOutcome::Masked {
-                resolved_path: snapshot.resolved_path,
-                replaced_count: 0,
-                used_streaming_pass: true,
-                new_fingerprint: snapshot.fingerprint,
-            };
+            if is_in_place {
+                return MaskOutcome::Masked {
+                    resolved_path: snapshot.resolved_path,
+                    replaced_count: 0,
+                    used_streaming_pass: true,
+                    new_fingerprint: snapshot.fingerprint,
+                    warnings: Vec::new(),
+                };
+            }
+            return commit_streaming(
+                &snapshot.resolved_path,
+                &snapshot.meta,
+                &snapshot.fingerprint,
+                &[],
+                true,
+                options,
+            );
         }
+
+        let codec = match explicit_codec {
+            Some(c) => c,
+            None => match resolve_file_codec(None, &mut snapshot.file) {
+                Ok(Ok(c)) => c,
+                Ok(Err(msg)) => return MaskOutcome::AbortedInvalidOptions(msg),
+                Err(e) => return MaskOutcome::IoError(e.to_string()),
+            },
+        };
 
         if let Err(e) = snapshot.file.seek(SeekFrom::Start(0)) {
             return MaskOutcome::IoError(e.to_string());
@@ -407,20 +534,22 @@ impl TransactionalMasker {
         let replacements = match find_truncated_replacements(
             &mut snapshot.file,
             snapshot.fingerprint.size_bytes,
+            codec,
             &resolved_targets,
             options,
         ) {
             Ok(r) => r,
-            Err(outcome) => return outcome,
+            Err(abort) => return abort.into(),
         };
         drop(snapshot.file);
 
-        if replacements.is_empty() {
+        if replacements.is_empty() && is_in_place {
             return MaskOutcome::Masked {
                 resolved_path: snapshot.resolved_path,
                 replaced_count: 0,
                 used_streaming_pass: true,
                 new_fingerprint: snapshot.fingerprint,
+                warnings: Vec::new(),
             };
         }
 
@@ -430,9 +559,146 @@ impl TransactionalMasker {
             &snapshot.fingerprint,
             &replacements,
             true,
-            options.before_commit,
+            options,
         )
     }
+}
+
+fn mask_batch_streaming(
+    resolved_path: PathBuf,
+    meta: fs::Metadata,
+    file: File,
+    explicit_codec: Option<TextCodec>,
+    prepared: &[PreparedItem<'_>],
+    options: &MaskOptions<'_>,
+) -> MaskOutcome {
+    let is_in_place = options.output_path.is_none();
+    let mut snapshot = match snapshot_streaming(resolved_path, meta, file) {
+        Ok(s) => s,
+        Err(abort) => return abort.into(),
+    };
+
+    if prepared.is_empty() {
+        drop(snapshot.file);
+        if is_in_place {
+            return MaskOutcome::Masked {
+                resolved_path: snapshot.resolved_path,
+                replaced_count: 0,
+                used_streaming_pass: false,
+                new_fingerprint: snapshot.fingerprint,
+                warnings: Vec::new(),
+            };
+        }
+        return commit_streaming(
+            &snapshot.resolved_path,
+            &snapshot.meta,
+            &snapshot.fingerprint,
+            &[],
+            false,
+            options,
+        );
+    }
+
+    let codec = match explicit_codec {
+        Some(c) => c,
+        None => match resolve_file_codec(None, &mut snapshot.file) {
+            Ok(Ok(c)) => c,
+            Ok(Err(msg)) => return MaskOutcome::AbortedInvalidOptions(msg),
+            Err(e) => return MaskOutcome::IoError(e.to_string()),
+        },
+    };
+
+    // Step (c)-(d): Windowed 4-step verification and replacement planning without read_to_end.
+    let mut replacements = match verify_and_build_streaming_replacements(
+        &mut snapshot.file,
+        snapshot.fingerprint.size_bytes,
+        codec,
+        prepared,
+        options.custom_validator,
+    ) {
+        Ok(r) => r,
+        Err(abort) => return abort.into(),
+    };
+    drop(snapshot.file);
+
+    replacements.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.end.cmp(&b.end)));
+
+    // Step (e): Optional test hook + re-verify SourceFingerprint + atomic streaming commit.
+    commit_streaming(
+        &snapshot.resolved_path,
+        &snapshot.meta,
+        &snapshot.fingerprint,
+        &replacements,
+        false,
+        options,
+    )
+}
+
+fn mask_batch_in_memory(
+    resolved_path: PathBuf,
+    meta: fs::Metadata,
+    file: File,
+    explicit_codec: Option<TextCodec>,
+    prepared: &[PreparedItem<'_>],
+    options: &MaskOptions<'_>,
+) -> MaskOutcome {
+    let is_in_place = options.output_path.is_none();
+    let mut snapshot = match snapshot_in_memory(resolved_path, meta, file) {
+        Ok(s) => s,
+        Err(abort) => return abort.into(),
+    };
+
+    if prepared.is_empty() {
+        if is_in_place {
+            return MaskOutcome::Masked {
+                resolved_path: snapshot.resolved_path,
+                replaced_count: 0,
+                used_streaming_pass: false,
+                new_fingerprint: snapshot.fingerprint,
+                warnings: Vec::new(),
+            };
+        }
+        return commit_masked_bytes(
+            &snapshot.resolved_path,
+            &snapshot.meta,
+            &snapshot.fingerprint,
+            &snapshot.bytes,
+            0,
+            false,
+            options,
+        );
+    }
+
+    let codec = match explicit_codec {
+        Some(c) => c,
+        None => match resolve_bytes_codec(None, &snapshot.bytes) {
+            Ok(c) => c,
+            Err(msg) => return MaskOutcome::AbortedInvalidOptions(msg),
+        },
+    };
+
+    // Step (c)-(d): Live 4-step verification and encoding-safe replacement planning (all-or-nothing).
+    let mut replacements = match verify_and_build_in_memory_replacements(
+        &snapshot.bytes,
+        codec,
+        prepared,
+        options.custom_validator,
+    ) {
+        Ok(r) => r,
+        Err(abort) => return abort.into(),
+    };
+    apply_replacements_reverse(&mut snapshot.bytes, &mut replacements);
+
+    // Step (e): Optional test hook + re-verify SourceFingerprint + atomic temp-file commit.
+    commit_masked_bytes(
+        &snapshot.resolved_path,
+        &snapshot.meta,
+        &snapshot.fingerprint,
+        &snapshot.bytes,
+        replacements.len(),
+        false,
+        options,
+    )
 }
 
 fn collect_unique_truncated_targets(items: &[MaskItem]) -> Vec<TruncatedMaskTarget> {
@@ -460,17 +726,17 @@ fn prepare_batch_items<'a>(
     raw_ranges: &[(u64, u64)],
     catalog: &'a dyn DetectorCatalog,
     keys: &dyn KeyLookup,
-) -> Result<Vec<PreparedItem<'a>>, MaskOutcome> {
+) -> Result<Vec<PreparedItem<'a>>, MaskAbort> {
     let mut prepared = Vec::with_capacity(items.len());
     for (item, &(raw_start, raw_end)) in items.iter().zip(raw_ranges) {
         let Some(rule) = lookup_catalog_rule(catalog, &item.detector_key) else {
-            return Err(MaskOutcome::DetectorNotFound);
+            return Err(MaskAbort::DetectorNotFound);
         };
         if rule.is_pcre2() {
-            return Err(MaskOutcome::UnsupportedDetector);
+            return Err(MaskAbort::UnsupportedDetector);
         }
         let Some(master_key) = keys.lookup_key(&item.key_id) else {
-            return Err(MaskOutcome::AbortedKeyUnavailable);
+            return Err(MaskAbort::AbortedKeyUnavailable);
         };
         prepared.push(PreparedItem {
             rule,
@@ -484,88 +750,145 @@ fn prepare_batch_items<'a>(
     Ok(prepared)
 }
 
-fn verify_batch_items(
-    file_bytes: &[u8],
-    prepared: &[PreparedItem<'_>],
-    custom_validator: Option<&dyn CustomValidator>,
-) -> Result<(), MaskOutcome> {
-    let mut saw_unverified_plugin = false;
-    for item in prepared {
-        let (Ok(start), Ok(end)) = (usize::try_from(item.start), usize::try_from(item.end)) else {
-            return Err(MaskOutcome::AbortedSourceModified);
-        };
-        match verify_live_rule_span(
-            file_bytes,
-            start..end,
-            item.rule,
-            custom_validator,
-            &item.master_key,
-            item.expected_value_hmac,
-        ) {
-            Ok(SpanVerifyStatus::Verified) => {}
-            Ok(SpanVerifyStatus::UnverifiedPluginError) => {
-                saw_unverified_plugin = true;
+/// Returns `true` if `err` from Unix parent-directory `fsync` (`sync_all`) is benign on
+/// virtual/network/read-only filesystems (`EINVAL`, `ENOSYS`, `EOPNOTSUPP`, `EROFS`).
+#[must_use]
+pub fn is_ignorable_dir_sync_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported | io::ErrorKind::ReadOnlyFilesystem
+    )
+}
+
+/// Returns `true` if `raw_os_error` matches Windows `ERROR_ACCESS_DENIED (5)` or
+/// `ERROR_SHARING_VIOLATION (32)`.
+#[must_use]
+pub const fn is_windows_file_locked_os_error(raw_os_error: Option<i32>) -> bool {
+    matches!(
+        raw_os_error,
+        Some(WINDOWS_ERROR_ACCESS_DENIED | WINDOWS_ERROR_SHARING_VIOLATION)
+    )
+}
+
+/// Selects the Windows `OBJECT_SECURITY_INFORMATION` bitmask for `SetNamedSecurityInfoW`
+/// preserving whether `SE_DACL_PROTECTED` is set on the source security descriptor.
+#[must_use]
+pub const fn windows_dacl_security_info(dacl_protected: bool) -> u32 {
+    if dacl_protected {
+        WINDOWS_DACL_SECURITY_INFORMATION | WINDOWS_PROTECTED_DACL_SECURITY_INFORMATION
+    } else {
+        WINDOWS_DACL_SECURITY_INFORMATION | WINDOWS_UNPROTECTED_DACL_SECURITY_INFORMATION
+    }
+}
+
+/// Extracts `SE_DACL_PROTECTED` from a Win32 `SECURITY_DESCRIPTOR_CONTROL` bitmask and
+/// selects the matching `OBJECT_SECURITY_INFORMATION` bitmask.
+#[must_use]
+pub const fn select_dacl_security_info(sd_control: u16) -> u32 {
+    windows_dacl_security_info((sd_control & WINDOWS_SE_DACL_PROTECTED) != 0)
+}
+
+/// Returns `true` if Win32 `file_attributes` has `FILE_ATTRIBUTE_READONLY` (`0x1`) set.
+#[must_use]
+pub const fn has_windows_readonly_attribute(file_attributes: u32) -> bool {
+    (file_attributes & WINDOWS_FILE_ATTRIBUTE_READONLY) != 0
+}
+
+/// Retries a consuming `persist`-like operation up to 3 times (`25ms`, `75ms`, `150ms`)
+/// when `is_retryable(&err)` returns `true`.
+pub fn persist_with_retry<T, E, F, IsRetryable, Sleep>(
+    mut item: T,
+    mut attempt: F,
+    is_retryable: IsRetryable,
+    mut sleep: Sleep,
+) -> Result<(), (T, E)>
+where
+    F: FnMut(T) -> Result<(), (T, E)>,
+    IsRetryable: Fn(&E) -> bool,
+    Sleep: FnMut(Duration),
+{
+    let mut delays = WINDOWS_PERSIST_RETRY_DELAYS_MS.iter().copied();
+    loop {
+        match attempt(item) {
+            Ok(()) => return Ok(()),
+            Err((returned_item, err)) => {
+                if is_retryable(&err)
+                    && let Some(delay_ms) = delays.next()
+                {
+                    sleep(Duration::from_millis(delay_ms));
+                    item = returned_item;
+                    continue;
+                }
+                return Err((returned_item, err));
             }
-            Ok(
-                SpanVerifyStatus::NotAMatch
-                | SpanVerifyStatus::BoundaryBroken
-                | SpanVerifyStatus::ValueChanged,
-            ) => return Err(MaskOutcome::AbortedSourceModified),
-            Err(_) => return Err(MaskOutcome::UnsupportedDetector),
         }
     }
-    if saw_unverified_plugin {
-        return Err(MaskOutcome::AbortedUnverifiedPlugin);
-    }
-    Ok(())
 }
 
-fn build_batch_replacements(
+fn validate_mask_options(options: &MaskOptions<'_>) -> Result<Option<TextCodec>, MaskAbort> {
+    if options.backup_ext.is_some() && options.output_path.is_some() {
+        return Err(MaskAbort::AbortedInvalidOptions(String::from(
+            "backup_ext cannot be used together with output_path",
+        )));
+    }
+    if let Some(ext) = &options.backup_ext {
+        if ext.is_empty() {
+            return Err(MaskAbort::AbortedInvalidOptions(String::from(
+                "backup_ext must not be empty",
+            )));
+        }
+        if ext
+            .as_encoded_bytes()
+            .iter()
+            .any(|&b| b == b'/' || b == b'\\' || b == 0)
+        {
+            return Err(MaskAbort::AbortedInvalidOptions(String::from(
+                "backup_ext must not contain path separators or NUL",
+            )));
+        }
+    }
+    if let Some(label) = &options.encoding {
+        let codec = TextCodec::from_label(label)
+            .ok_or_else(|| MaskAbort::AbortedInvalidOptions(format!("unsupported encoding: {label}")))?;
+        Ok(Some(codec))
+    } else {
+        Ok(None)
+    }
+}
+
+fn encode_masked_replacement(
+    live_str: &str,
+    mask_config: &MaskConfig,
+    codec: TextCodec,
+) -> Result<Vec<u8>, MaskAbort> {
+    let masked = Zeroizing::new(mask_str(live_str, mask_config));
+    codec.encode_str(&masked).ok_or_else(|| MaskAbort::AbortedEncodingUnmappable {
+        encoding: codec.canonical_name().to_string(),
+        mask_char: mask_config.mask_char,
+    })
+}
+
+fn verify_and_build_in_memory_replacements(
     file_bytes: &[u8],
-    prepared: &[PreparedItem<'_>],
-) -> Result<Vec<PlannedReplacement>, MaskOutcome> {
-    let mut replacements = Vec::with_capacity(prepared.len());
-    for item in prepared {
-        let (Ok(start), Ok(end)) = (usize::try_from(item.start), usize::try_from(item.end)) else {
-            return Err(MaskOutcome::AbortedSourceModified);
-        };
-        let Ok(live_str) = std::str::from_utf8(&file_bytes[start..end]) else {
-            return Err(MaskOutcome::AbortedSourceModified);
-        };
-        replacements.push(PlannedReplacement {
-            start,
-            end,
-            replacement: mask_str(live_str, &item.mask_config),
-        });
-    }
-    Ok(replacements)
-}
-
-fn verify_and_build_streaming_replacements(
-    file: &mut File,
-    file_len: u64,
+    codec: TextCodec,
     prepared: &[PreparedItem<'_>],
     custom_validator: Option<&dyn CustomValidator>,
-) -> Result<Vec<TruncatedReplacement>, MaskOutcome> {
+) -> Result<Vec<PlannedReplacement>, MaskAbort> {
     let mut saw_unverified_plugin = false;
-    let mut replacements = Vec::with_capacity(prepared.len());
+    let mut live_values = Vec::with_capacity(prepared.len());
     for item in prepared {
-        match verify_file_span_window(
-            file,
-            file_len,
+        match verify_bytes_span_window(
+            file_bytes,
             item.start,
             item.end,
+            codec,
             item.rule,
             custom_validator,
             &item.master_key,
             item.expected_value_hmac,
         ) {
             Ok((live_str, SpanVerifyStatus::Verified)) => {
-                replacements.push(TruncatedReplacement {
-                    start: item.start,
-                    end: item.end,
-                    replacement: mask_str(&live_str, &item.mask_config),
-                });
+                live_values.push(live_str);
             }
             Ok((_, SpanVerifyStatus::UnverifiedPluginError)) => {
                 saw_unverified_plugin = true;
@@ -575,15 +898,83 @@ fn verify_and_build_streaming_replacements(
                 SpanVerifyStatus::NotAMatch
                 | SpanVerifyStatus::BoundaryBroken
                 | SpanVerifyStatus::ValueChanged,
-            )) => return Err(MaskOutcome::AbortedSourceModified),
+            )) => return Err(MaskAbort::AbortedSourceModified),
             Err(WindowVerifyError::UnsupportedDetector) => {
-                return Err(MaskOutcome::UnsupportedDetector);
+                return Err(MaskAbort::UnsupportedDetector);
             }
-            Err(WindowVerifyError::Io(e)) => return Err(MaskOutcome::IoError(e.to_string())),
+            Err(WindowVerifyError::Io(e)) => return Err(MaskAbort::IoError(e.to_string())),
         }
     }
     if saw_unverified_plugin {
-        return Err(MaskOutcome::AbortedUnverifiedPlugin);
+        return Err(MaskAbort::AbortedUnverifiedPlugin);
+    }
+
+    let mut replacements = Vec::with_capacity(prepared.len());
+    for (item, live_str) in prepared.iter().zip(live_values) {
+        let (Ok(start), Ok(end)) = (usize::try_from(item.start), usize::try_from(item.end)) else {
+            return Err(MaskAbort::AbortedSourceModified);
+        };
+        let encoded = encode_masked_replacement(&live_str, &item.mask_config, codec)?;
+        replacements.push(PlannedReplacement {
+            start,
+            end,
+            replacement: encoded,
+        });
+    }
+    Ok(replacements)
+}
+
+fn verify_and_build_streaming_replacements(
+    file: &mut File,
+    file_len: u64,
+    codec: TextCodec,
+    prepared: &[PreparedItem<'_>],
+    custom_validator: Option<&dyn CustomValidator>,
+) -> Result<Vec<TruncatedReplacement>, MaskAbort> {
+    let mut saw_unverified_plugin = false;
+    let mut live_values = Vec::with_capacity(prepared.len());
+    for item in prepared {
+        match verify_file_span_window(
+            file,
+            file_len,
+            item.start,
+            item.end,
+            codec,
+            item.rule,
+            custom_validator,
+            &item.master_key,
+            item.expected_value_hmac,
+        ) {
+            Ok((live_str, SpanVerifyStatus::Verified)) => {
+                live_values.push(live_str);
+            }
+            Ok((_, SpanVerifyStatus::UnverifiedPluginError)) => {
+                saw_unverified_plugin = true;
+            }
+            Ok((
+                _,
+                SpanVerifyStatus::NotAMatch
+                | SpanVerifyStatus::BoundaryBroken
+                | SpanVerifyStatus::ValueChanged,
+            )) => return Err(MaskAbort::AbortedSourceModified),
+            Err(WindowVerifyError::UnsupportedDetector) => {
+                return Err(MaskAbort::UnsupportedDetector);
+            }
+            Err(WindowVerifyError::Io(e)) => return Err(MaskAbort::IoError(e.to_string())),
+        }
+    }
+    if saw_unverified_plugin {
+        return Err(MaskAbort::AbortedUnverifiedPlugin);
+    }
+
+    let mut replacements = Vec::with_capacity(prepared.len());
+    for (item, live_str) in prepared.iter().zip(live_values) {
+        let encoded = encode_masked_replacement(&live_str, &item.mask_config, codec)?;
+        replacements.push(TruncatedReplacement {
+            start: item.start,
+            end: item.end,
+            replacement: encoded,
+        });
     }
     Ok(replacements)
 }
@@ -592,17 +983,17 @@ fn resolve_truncated_targets<'a>(
     targets: &[TruncatedMaskTarget],
     catalog: &'a dyn DetectorCatalog,
     keys: &dyn KeyLookup,
-) -> Result<Vec<ResolvedTruncatedTarget<'a>>, MaskOutcome> {
+) -> Result<Vec<ResolvedTruncatedTarget<'a>>, MaskAbort> {
     let mut resolved = Vec::with_capacity(targets.len());
     for t in targets {
         let Some(rule) = lookup_catalog_rule(catalog, &t.detector_key) else {
-            return Err(MaskOutcome::DetectorNotFound);
+            return Err(MaskAbort::DetectorNotFound);
         };
         if rule.is_pcre2() {
-            return Err(MaskOutcome::UnsupportedDetector);
+            return Err(MaskAbort::UnsupportedDetector);
         }
         let Some(master_key) = keys.lookup_key(&t.key_id) else {
-            return Err(MaskOutcome::AbortedKeyUnavailable);
+            return Err(MaskAbort::AbortedKeyUnavailable);
         };
         resolved.push(ResolvedTruncatedTarget {
             rule,
@@ -617,9 +1008,10 @@ fn resolve_truncated_targets<'a>(
 fn find_truncated_replacements<R: Read>(
     reader: &mut R,
     file_size: u64,
+    codec: TextCodec,
     resolved_targets: &[ResolvedTruncatedTarget<'_>],
     options: &MaskOptions<'_>,
-) -> Result<Vec<TruncatedReplacement>, MaskOutcome> {
+) -> Result<Vec<TruncatedReplacement>, MaskAbort> {
     let stream_targets: Vec<StreamTarget<'_>> = resolved_targets
         .iter()
         .enumerate()
@@ -634,31 +1026,33 @@ fn find_truncated_replacements<R: Read>(
     let chunk_bytes = options
         .streaming_chunk_bytes
         .unwrap_or(DEFAULT_STREAMING_CHUNK_BYTES);
-    let matched = stream_find_matching_spans(
+    let matched = stream_find_matching_spans_with_codec(
         reader,
+        codec,
         &stream_targets,
         options.custom_validator,
         chunk_bytes,
     )
-    .map_err(|e| MaskOutcome::IoError(e.to_string()))?;
+    .map_err(|e| MaskAbort::IoError(e.to_string()))?;
 
     if matched
         .iter()
         .any(|m| m.status == SpanVerifyStatus::UnverifiedPluginError)
     {
-        return Err(MaskOutcome::AbortedUnverifiedPlugin);
+        return Err(MaskAbort::AbortedUnverifiedPlugin);
     }
 
     let mut replacements = Vec::with_capacity(matched.len());
     for m in matched {
         if m.start > m.end || m.end > file_size {
-            return Err(MaskOutcome::AbortedSourceModified);
+            return Err(MaskAbort::AbortedSourceModified);
         }
         let mask_cfg = resolved_targets[m.target_index].mask_config;
+        let encoded = encode_masked_replacement(&m.value, &mask_cfg, codec)?;
         replacements.push(TruncatedReplacement {
             start: m.start,
             end: m.end,
-            replacement: mask_str(&m.value, &mask_cfg),
+            replacement: encoded,
         });
     }
 
@@ -696,37 +1090,45 @@ fn apply_replacements_reverse(
     let mut cursor = 0usize;
     for rep in replacements.iter() {
         out.extend_from_slice(&file_bytes[cursor..rep.start]);
-        out.extend_from_slice(rep.replacement.as_bytes());
+        out.extend_from_slice(&rep.replacement);
         cursor = rep.end;
     }
     out.extend_from_slice(&file_bytes[cursor..]);
     *file_bytes = out;
 }
 
-fn resolve_and_open_source(file_path: &Path) -> Result<(PathBuf, fs::Metadata, File), MaskOutcome> {
+fn resolve_and_open_source(
+    file_path: &Path,
+    is_in_place: bool,
+) -> Result<(PathBuf, fs::Metadata, File), MaskAbort> {
     let resolved_path =
-        fs::canonicalize(file_path).map_err(|e| MaskOutcome::IoError(e.to_string()))?;
+        fs::canonicalize(file_path).map_err(|e| MaskAbort::IoError(e.to_string()))?;
 
     let meta =
-        fs::symlink_metadata(&resolved_path).map_err(|e| MaskOutcome::IoError(e.to_string()))?;
+        fs::symlink_metadata(&resolved_path).map_err(|e| MaskAbort::IoError(e.to_string()))?;
 
     if !meta.is_file() {
-        return Err(MaskOutcome::IoError(format!(
+        return Err(MaskAbort::IoError(format!(
             "target path {} is not a regular file",
             resolved_path.display()
         )));
     }
 
-    if is_multiply_linked_meta(&meta) {
-        return Err(MaskOutcome::AbortedMultiplyLinked);
+    if is_in_place {
+        if is_multiply_linked_meta(&meta) {
+            return Err(MaskAbort::AbortedMultiplyLinked);
+        }
+        if is_windows_readonly_meta(&meta) {
+            return Err(MaskAbort::AbortedReadOnly);
+        }
     }
 
-    let file = File::open(&resolved_path).map_err(|e| MaskOutcome::IoError(e.to_string()))?;
+    let file = File::open(&resolved_path).map_err(|e| MaskAbort::IoError(e.to_string()))?;
     let opened_meta = file
         .metadata()
-        .map_err(|e| MaskOutcome::IoError(e.to_string()))?;
+        .map_err(|e| MaskAbort::IoError(e.to_string()))?;
     if !opened_meta.is_file() {
-        return Err(MaskOutcome::IoError(format!(
+        return Err(MaskAbort::IoError(format!(
             "target path {} is not a regular file",
             resolved_path.display()
         )));
@@ -735,13 +1137,18 @@ fn resolve_and_open_source(file_path: &Path) -> Result<(PathBuf, fs::Metadata, F
     {
         use std::os::unix::fs::MetadataExt;
         if (opened_meta.dev(), opened_meta.ino()) != (meta.dev(), meta.ino()) {
-            return Err(MaskOutcome::AbortedSourceModified);
+            return Err(MaskAbort::AbortedSourceModified);
         }
     }
-    match is_multiply_linked_file(&opened_meta, &file) {
-        Ok(true) => return Err(MaskOutcome::AbortedMultiplyLinked),
-        Ok(false) => {}
-        Err(e) => return Err(MaskOutcome::IoError(e.to_string())),
+    if is_in_place {
+        match is_multiply_linked_file(&opened_meta, &file) {
+            Ok(true) => return Err(MaskAbort::AbortedMultiplyLinked),
+            Ok(false) => {}
+            Err(e) => return Err(MaskAbort::IoError(e.to_string())),
+        }
+        if is_windows_readonly_meta(&opened_meta) {
+            return Err(MaskAbort::AbortedReadOnly);
+        }
     }
 
     Ok((resolved_path, opened_meta, file))
@@ -751,10 +1158,10 @@ fn snapshot_in_memory(
     resolved_path: PathBuf,
     meta: fs::Metadata,
     mut file: File,
-) -> Result<SourceSnapshot, MaskOutcome> {
+) -> Result<SourceSnapshot, MaskAbort> {
     let mut bytes = Zeroizing::new(Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0)));
     file.read_to_end(&mut bytes)
-        .map_err(|e| MaskOutcome::IoError(e.to_string()))?;
+        .map_err(|e| MaskAbort::IoError(e.to_string()))?;
 
     let fingerprint = compute_fingerprint_bytes(&meta, Some(&file), &bytes);
     drop(file);
@@ -770,9 +1177,9 @@ fn snapshot_streaming(
     resolved_path: PathBuf,
     meta: fs::Metadata,
     mut file: File,
-) -> Result<StreamingSourceSnapshot, MaskOutcome> {
+) -> Result<StreamingSourceSnapshot, MaskAbort> {
     let fingerprint = compute_fingerprint_streaming(&meta, &mut file)
-        .map_err(|e| MaskOutcome::IoError(e.to_string()))?;
+        .map_err(|e| MaskAbort::IoError(e.to_string()))?;
     Ok(StreamingSourceSnapshot {
         resolved_path,
         meta,
@@ -783,16 +1190,18 @@ fn snapshot_streaming(
 
 fn resolve_and_snapshot_streaming(
     file_path: &Path,
-) -> Result<StreamingSourceSnapshot, MaskOutcome> {
-    let (resolved_path, meta, file) = resolve_and_open_source(file_path)?;
+    is_in_place: bool,
+) -> Result<StreamingSourceSnapshot, MaskAbort> {
+    let (resolved_path, meta, file) = resolve_and_open_source(file_path, is_in_place)?;
     snapshot_streaming(resolved_path, meta, file)
 }
 
 fn verify_current_source_before_commit(
     resolved_path: &Path,
     snapshot_fp: &SourceFingerprint,
+    is_in_place: bool,
     before_commit: Option<&dyn Fn(&Path)>,
-) -> Result<File, MaskOutcome> {
+) -> Result<File, MaskAbort> {
     if let Some(hook) = before_commit {
         hook(resolved_path);
     }
@@ -800,104 +1209,259 @@ fn verify_current_source_before_commit(
     let current_meta = match fs::symlink_metadata(resolved_path) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Err(MaskOutcome::AbortedSourceModified);
+            return Err(MaskAbort::AbortedSourceModified);
         }
-        Err(e) => return Err(MaskOutcome::IoError(e.to_string())),
+        Err(e) => return Err(MaskAbort::IoError(e.to_string())),
     };
     if !current_meta.is_file() {
-        return Err(MaskOutcome::AbortedSourceModified);
+        return Err(MaskAbort::AbortedSourceModified);
     }
-    if is_multiply_linked_meta(&current_meta) {
-        return Err(MaskOutcome::AbortedMultiplyLinked);
+    if is_in_place {
+        if is_multiply_linked_meta(&current_meta) {
+            return Err(MaskAbort::AbortedMultiplyLinked);
+        }
+        if is_windows_readonly_meta(&current_meta) {
+            return Err(MaskAbort::AbortedReadOnly);
+        }
     }
 
     let mut current_file = match File::open(resolved_path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Err(MaskOutcome::AbortedSourceModified);
+            return Err(MaskAbort::AbortedSourceModified);
         }
-        Err(e) => return Err(MaskOutcome::IoError(e.to_string())),
+        Err(e) => return Err(MaskAbort::IoError(e.to_string())),
     };
     let opened_meta = current_file
         .metadata()
-        .map_err(|e| MaskOutcome::IoError(e.to_string()))?;
+        .map_err(|e| MaskAbort::IoError(e.to_string()))?;
     if !opened_meta.is_file() {
-        return Err(MaskOutcome::AbortedSourceModified);
+        return Err(MaskAbort::AbortedSourceModified);
     }
-    match is_multiply_linked_file(&opened_meta, &current_file) {
-        Ok(true) => return Err(MaskOutcome::AbortedMultiplyLinked),
-        Ok(false) => {}
-        Err(e) => return Err(MaskOutcome::IoError(e.to_string())),
+    if is_in_place {
+        match is_multiply_linked_file(&opened_meta, &current_file) {
+            Ok(true) => return Err(MaskAbort::AbortedMultiplyLinked),
+            Ok(false) => {}
+            Err(e) => return Err(MaskAbort::IoError(e.to_string())),
+        }
+        if is_windows_readonly_meta(&opened_meta) {
+            return Err(MaskAbort::AbortedReadOnly);
+        }
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         if (opened_meta.dev(), opened_meta.ino()) != (current_meta.dev(), current_meta.ino()) {
-            return Err(MaskOutcome::AbortedSourceModified);
+            return Err(MaskAbort::AbortedSourceModified);
         }
     }
 
     let current_fp = compute_fingerprint_streaming(&opened_meta, &mut current_file)
-        .map_err(|e| MaskOutcome::IoError(e.to_string()))?;
+        .map_err(|e| MaskAbort::IoError(e.to_string()))?;
     if current_fp != *snapshot_fp {
-        return Err(MaskOutcome::AbortedSourceModified);
+        return Err(MaskAbort::AbortedSourceModified);
     }
 
     Ok(current_file)
 }
 
-fn create_prepared_temp_file(resolved_path: &Path) -> Result<(&Path, NamedTempFile), MaskOutcome> {
-    let Some(parent_dir) = resolved_path.parent() else {
-        return Err(MaskOutcome::IoError(format!(
-            "resolved path {} has no parent directory",
-            resolved_path.display()
-        )));
-    };
+fn target_dest_and_parent<'a>(
+    resolved_source: &'a Path,
+    output_path: Option<&'a Path>,
+) -> Result<(&'a Path, &'a Path), MaskAbort> {
+    if let Some(out_path) = output_path {
+        let parent = match out_path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        Ok((out_path, parent))
+    } else {
+        let Some(parent) = resolved_source.parent() else {
+            return Err(MaskAbort::IoError(format!(
+                "resolved path {} has no parent directory",
+                resolved_source.display()
+            )));
+        };
+        Ok((resolved_source, parent))
+    }
+}
 
-    let temp =
-        NamedTempFile::new_in(parent_dir).map_err(|e| MaskOutcome::IoError(e.to_string()))?;
+fn create_prepared_temp_file(
+    resolved_source: &Path,
+    target_parent_dir: &Path,
+    copy_dacl: bool,
+) -> Result<NamedTempFile, MaskAbort> {
+    let temp = NamedTempFile::new_in(target_parent_dir)
+        .map_err(|e| MaskAbort::IoError(e.to_string()))?;
 
     #[cfg(windows)]
-    if let Err(e) = crate::windows_acl::copy_file_dacl(resolved_path, temp.path()) {
-        return Err(MaskOutcome::IoError(e.to_string()));
+    if copy_dacl && let Err(e) = crate::windows_acl::copy_file_dacl(resolved_source, temp.path()) {
+        return Err(MaskAbort::IoError(e.to_string()));
+    }
+    #[cfg(not(windows))]
+    let _ = (resolved_source, copy_dacl);
+
+    Ok(temp)
+}
+
+fn build_backup_path(resolved_path: &Path, ext: &OsStr) -> PathBuf {
+    let mut os = resolved_path.as_os_str().to_os_string();
+    os.push(ext);
+    PathBuf::from(os)
+}
+
+fn is_hard_link_unsupported_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::Unsupported
+            | io::ErrorKind::CrossesDevices
+            | io::ErrorKind::PermissionDenied
+            | io::ErrorKind::InvalidInput
+    )
+}
+
+fn create_backup_file(
+    resolved_source: &Path,
+    parent_dir: &Path,
+    source_meta: &fs::Metadata,
+    backup_ext: &OsStr,
+) -> Result<PathBuf, MaskAbort> {
+    let backup_path = build_backup_path(resolved_source, backup_ext);
+    match fs::hard_link(resolved_source, &backup_path) {
+        Ok(()) => return Ok(backup_path),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            return Err(MaskAbort::AbortedBackupExists { backup_path });
+        }
+        Err(e) if is_hard_link_unsupported_error(&e) => {}
+        Err(e) => return Err(MaskAbort::IoError(e.to_string())),
     }
 
-    Ok((parent_dir, temp))
+    let mut src_file = File::open(resolved_source).map_err(|e| MaskAbort::IoError(e.to_string()))?;
+    let mut bak_temp =
+        create_prepared_temp_file(resolved_source, parent_dir, true)?;
+    io::copy(&mut src_file, bak_temp.as_file_mut())
+        .map_err(|e| MaskAbort::IoError(e.to_string()))?;
+    bak_temp
+        .as_file()
+        .sync_all()
+        .map_err(|e| MaskAbort::IoError(e.to_string()))?;
+    bak_temp
+        .as_file()
+        .set_permissions(source_meta.permissions())
+        .map_err(|e| MaskAbort::IoError(e.to_string()))?;
+
+    match bak_temp.persist_noclobber(&backup_path) {
+        Ok(_) => Ok(backup_path),
+        Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
+            Err(MaskAbort::AbortedBackupExists { backup_path })
+        }
+        Err(e) => Err(MaskAbort::IoError(e.error.to_string())),
+    }
+}
+
+fn is_retryable_persist_error(err: &io::Error) -> bool {
+    cfg!(windows) && is_windows_file_locked_os_error(err.raw_os_error())
+}
+
+fn persist_temp_file(
+    temp: NamedTempFile,
+    dest_path: &Path,
+    noclobber: bool,
+) -> Result<(), (NamedTempFile, io::Error)> {
+    if noclobber {
+        temp.persist_noclobber(dest_path)
+            .map(|_| ())
+            .map_err(|e| (e.file, e.error))
+    } else {
+        temp.persist(dest_path)
+            .map(|_| ())
+            .map_err(|e| (e.file, e.error))
+    }
+}
+
+fn apply_output_permissions(
+    temp: &NamedTempFile,
+    source_meta: &fs::Metadata,
+    is_in_place: bool,
+) -> Result<(), MaskAbort> {
+    let perms = source_meta.permissions();
+    #[cfg(windows)]
+    if !is_in_place && perms.readonly() {
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    let _ = is_in_place;
+    temp.as_file()
+        .set_permissions(perms)
+        .map_err(|e| MaskAbort::IoError(e.to_string()))
 }
 
 fn finalize_temp_commit(
     temp: NamedTempFile,
     parent_dir: &Path,
-    resolved_path: &Path,
+    resolved_source: &Path,
+    dest_path: &Path,
     source_meta: &fs::Metadata,
+    options: &MaskOptions<'_>,
     summary: CommitSummary,
 ) -> MaskOutcome {
+    let is_in_place = options.output_path.is_none();
+    let noclobber = !is_in_place && !options.overwrite_output;
+
     if let Err(e) = temp.as_file().sync_all() {
         return MaskOutcome::IoError(e.to_string());
     }
 
-    if let Err(e) = temp.as_file().set_permissions(source_meta.permissions()) {
-        return MaskOutcome::IoError(e.to_string());
+    if let Err(abort) = apply_output_permissions(&temp, source_meta, is_in_place) {
+        return abort.into();
     }
 
-    if let Err(e) = temp.persist(resolved_path) {
-        return MaskOutcome::IoError(e.error.to_string());
+    let created_backup = if is_in_place && let Some(ext) = options.backup_ext.as_deref() {
+        match create_backup_file(resolved_source, parent_dir, source_meta, ext) {
+            Ok(bak) => Some(bak),
+            Err(abort) => return abort.into(),
+        }
+    } else {
+        None
+    };
+
+    if let Err((returned_temp, err)) = persist_with_retry(
+        temp,
+        |t| persist_temp_file(t, dest_path, noclobber),
+        is_retryable_persist_error,
+        std::thread::sleep,
+    ) {
+        drop(returned_temp);
+        if let Some(bak) = created_backup.as_deref() {
+            let _ = fs::remove_file(bak);
+        }
+        if noclobber && err.kind() == io::ErrorKind::AlreadyExists {
+            return MaskOutcome::AbortedOutputExists {
+                output_path: dest_path.to_path_buf(),
+            };
+        }
+        if is_retryable_persist_error(&err) {
+            return MaskOutcome::AbortedFileLocked;
+        }
+        return MaskOutcome::IoError(err.to_string());
     }
 
     #[cfg(unix)]
-    if let Err(e) = File::open(parent_dir).and_then(|dir| dir.sync_all()) {
+    if let Err(e) = File::open(parent_dir).and_then(|dir| dir.sync_all())
+        && !is_ignorable_dir_sync_error(&e)
+    {
         return MaskOutcome::IoError(e.to_string());
     }
     #[cfg(not(unix))]
     let _ = parent_dir;
 
-    let new_meta = match fs::symlink_metadata(resolved_path) {
+    let new_meta = match fs::symlink_metadata(dest_path) {
         Ok(m) => m,
         Err(e) => return MaskOutcome::IoError(e.to_string()),
     };
 
     #[cfg(windows)]
-    let opened_new = File::open(resolved_path).ok();
+    let opened_new = File::open(dest_path).ok();
     #[cfg(not(windows))]
     let opened_new: Option<File> = None;
 
@@ -908,33 +1472,60 @@ fn finalize_temp_commit(
         summary.new_digest,
     );
 
+    let out_resolved_path = if is_in_place {
+        dest_path.to_path_buf()
+    } else {
+        fs::canonicalize(dest_path).unwrap_or_else(|_| dest_path.to_path_buf())
+    };
+    let mut warnings = Vec::new();
+    if let Some(backup_path) = created_backup {
+        warnings.push(MaskWarning::BackupContainsRawPii { backup_path });
+    }
+
     MaskOutcome::Masked {
-        resolved_path: resolved_path.to_path_buf(),
+        resolved_path: out_resolved_path,
         replaced_count: summary.replaced_count,
         used_streaming_pass: summary.used_streaming_pass,
         new_fingerprint,
+        warnings,
     }
 }
 
 fn commit_masked_bytes(
-    resolved_path: &Path,
+    resolved_source: &Path,
     source_meta: &fs::Metadata,
     snapshot_fp: &SourceFingerprint,
     masked_bytes: &[u8],
     replaced_count: usize,
     used_streaming_pass: bool,
-    before_commit: Option<&dyn Fn(&Path)>,
+    options: &MaskOptions<'_>,
 ) -> MaskOutcome {
-    let current_file =
-        match verify_current_source_before_commit(resolved_path, snapshot_fp, before_commit) {
-            Ok(f) => f,
-            Err(outcome) => return outcome,
-        };
+    let is_in_place = options.output_path.is_none();
+    let current_file = match verify_current_source_before_commit(
+        resolved_source,
+        snapshot_fp,
+        is_in_place,
+        options.before_commit,
+    ) {
+        Ok(f) => f,
+        Err(abort) => return abort.into(),
+    };
     drop(current_file);
 
-    let (parent_dir, mut temp) = match create_prepared_temp_file(resolved_path) {
-        Ok(pair) => pair,
-        Err(outcome) => return outcome,
+    let (dest_path, parent_dir) =
+        match target_dest_and_parent(resolved_source, options.output_path.as_deref()) {
+            Ok(pair) => pair,
+            Err(abort) => return abort.into(),
+        };
+    if !is_in_place && !options.overwrite_output && fs::symlink_metadata(dest_path).is_ok() {
+        return MaskOutcome::AbortedOutputExists {
+            output_path: dest_path.to_path_buf(),
+        };
+    }
+
+    let mut temp = match create_prepared_temp_file(resolved_source, parent_dir, is_in_place) {
+        Ok(t) => t,
+        Err(abort) => return abort.into(),
     };
 
     if let Err(e) = temp.as_file_mut().write_all(masked_bytes) {
@@ -945,8 +1536,10 @@ fn commit_masked_bytes(
     finalize_temp_commit(
         temp,
         parent_dir,
-        resolved_path,
+        resolved_source,
+        dest_path,
         source_meta,
+        options,
         CommitSummary {
             replaced_count,
             used_streaming_pass,
@@ -957,25 +1550,41 @@ fn commit_masked_bytes(
 }
 
 fn commit_streaming(
-    resolved_path: &Path,
+    resolved_source: &Path,
     source_meta: &fs::Metadata,
     snapshot_fp: &SourceFingerprint,
     replacements: &[TruncatedReplacement],
     used_streaming_pass: bool,
-    before_commit: Option<&dyn Fn(&Path)>,
+    options: &MaskOptions<'_>,
 ) -> MaskOutcome {
-    let mut current_file =
-        match verify_current_source_before_commit(resolved_path, snapshot_fp, before_commit) {
-            Ok(f) => f,
-            Err(outcome) => return outcome,
-        };
+    let is_in_place = options.output_path.is_none();
+    let mut current_file = match verify_current_source_before_commit(
+        resolved_source,
+        snapshot_fp,
+        is_in_place,
+        options.before_commit,
+    ) {
+        Ok(f) => f,
+        Err(abort) => return abort.into(),
+    };
     if let Err(e) = current_file.seek(SeekFrom::Start(0)) {
         return MaskOutcome::IoError(e.to_string());
     }
 
-    let (parent_dir, mut temp) = match create_prepared_temp_file(resolved_path) {
-        Ok(pair) => pair,
-        Err(outcome) => return outcome,
+    let (dest_path, parent_dir) =
+        match target_dest_and_parent(resolved_source, options.output_path.as_deref()) {
+            Ok(pair) => pair,
+            Err(abort) => return abort.into(),
+        };
+    if !is_in_place && !options.overwrite_output && fs::symlink_metadata(dest_path).is_ok() {
+        return MaskOutcome::AbortedOutputExists {
+            output_path: dest_path.to_path_buf(),
+        };
+    }
+
+    let mut temp = match create_prepared_temp_file(resolved_source, parent_dir, is_in_place) {
+        Ok(t) => t,
+        Err(abort) => return abort.into(),
     };
 
     let mut out_hasher = Sha256::new();
@@ -990,7 +1599,7 @@ fn commit_streaming(
         }
         let gap = rep.start - cursor;
         if gap > 0
-            && let Err(outcome) = copy_exact_streaming(
+            && let Err(abort) = copy_exact_streaming(
                 &mut current_file,
                 temp.as_file_mut(),
                 &mut out_hasher,
@@ -999,10 +1608,10 @@ fn commit_streaming(
                 &mut out_size,
             )
         {
-            return outcome;
+            return abort.into();
         }
 
-        let rep_bytes = rep.replacement.as_bytes();
+        let rep_bytes = &rep.replacement;
         if let Err(e) = temp.as_file_mut().write_all(rep_bytes) {
             return MaskOutcome::IoError(e.to_string());
         }
@@ -1018,7 +1627,7 @@ fn commit_streaming(
     }
 
     if cursor < source_size
-        && let Err(outcome) = copy_exact_streaming(
+        && let Err(abort) = copy_exact_streaming(
             &mut current_file,
             temp.as_file_mut(),
             &mut out_hasher,
@@ -1027,7 +1636,7 @@ fn commit_streaming(
             &mut out_size,
         )
     {
-        return outcome;
+        return abort.into();
     }
 
     drop(current_file);
@@ -1036,8 +1645,10 @@ fn commit_streaming(
     finalize_temp_commit(
         temp,
         parent_dir,
-        resolved_path,
+        resolved_source,
+        dest_path,
         source_meta,
+        options,
         CommitSummary {
             replaced_count: replacements.len(),
             used_streaming_pass,
@@ -1054,24 +1665,24 @@ fn copy_exact_streaming<R: Read, W: Write>(
     buf: &mut [u8],
     mut remaining: u64,
     out_bytes_written: &mut u64,
-) -> Result<(), MaskOutcome> {
+) -> Result<(), MaskAbort> {
     while remaining > 0 {
         let want = usize::try_from(remaining)
             .unwrap_or(buf.len())
             .min(buf.len());
         match reader.read(&mut buf[..want]) {
-            Ok(0) => return Err(MaskOutcome::AbortedSourceModified),
+            Ok(0) => return Err(MaskAbort::AbortedSourceModified),
             Ok(n) => {
                 writer
                     .write_all(&buf[..n])
-                    .map_err(|e| MaskOutcome::IoError(e.to_string()))?;
+                    .map_err(|e| MaskAbort::IoError(e.to_string()))?;
                 hasher.update(&buf[..n]);
                 let n_u64 = n as u64;
                 remaining -= n_u64;
                 *out_bytes_written = out_bytes_written.saturating_add(n_u64);
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(MaskOutcome::IoError(e.to_string())),
+            Err(e) => return Err(MaskAbort::IoError(e.to_string())),
         }
     }
     Ok(())
@@ -1177,4 +1788,15 @@ fn is_multiply_linked_file(_meta: &fs::Metadata, file: &File) -> io::Result<bool
 #[cfg(not(any(unix, windows)))]
 fn is_multiply_linked_file(_meta: &fs::Metadata, _file: &File) -> io::Result<bool> {
     Ok(false)
+}
+
+#[cfg(windows)]
+fn is_windows_readonly_meta(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    has_windows_readonly_attribute(meta.file_attributes())
+}
+
+#[cfg(not(windows))]
+const fn is_windows_readonly_meta(_meta: &fs::Metadata) -> bool {
+    false
 }

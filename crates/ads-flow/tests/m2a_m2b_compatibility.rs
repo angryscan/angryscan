@@ -541,6 +541,7 @@ fn cp1251_koi8r_win1252_text_exact_file_byte_range_and_reveal() {
                 detector_key: &finding.detector_key,
                 key_id,
                 expected_value_hmac: finding.value_hmac,
+                encoding: obj_summary.encoding.clone(),
             },
             &catalog,
             &keys,
@@ -637,6 +638,7 @@ fn cp1251_koi8r_csv_exact_file_byte_range_reveal_and_escaped_quotes_preserved() 
                         detector_key: &finding.detector_key,
                         key_id,
                         expected_value_hmac: finding.value_hmac,
+                        encoding: obj_summary.encoding.clone(),
                     },
                     &catalog,
                     &keys,
@@ -685,22 +687,28 @@ fn utf16le_and_utf16be_with_bom_produce_exact_file_byte_range() {
 
     let le_text = "Клиент: Иванов Пётр, почта utf16le.user@example.com, карта 4532015112830366 конец.\n";
     let le_raw = encode_utf16(le_text, false, true);
-    fs::write(corpus.join("le_bom.txt"), &le_raw).unwrap();
+    let le_path = corpus.join("le_bom.txt");
+    fs::write(&le_path, &le_raw).unwrap();
 
     let be_text = "Запись: Сидорова Анна, почта utf16be.user@example.org конец.\n";
     let be_raw = encode_utf16(be_text, true, true);
-    fs::write(corpus.join("be_bom.txt"), &be_raw).unwrap();
+    let be_path = corpus.join("be_bom.txt");
+    fs::write(&be_path, &be_raw).unwrap();
 
     let master_key = [0x44u8; 32];
     let plan = build_plan(Vec::new());
-    let (_ro, findings) = run_scan_and_collect(&corpus, &store_root, plan, master_key);
+    let (catalog, keys) = build_catalog_and_keys(&plan, master_key);
+    let key_id = compute_key_id(&master_key);
+    let (ro, findings) = run_scan_and_collect(&corpus, &store_root, plan, master_key);
     assert_eq!(findings.len(), 3, "expected 2 UTF-16LE + 1 UTF-16BE findings, got {findings:?}");
 
     for finding in &findings {
+        let obj_summary = ro.object_summary(finding.object_id).unwrap();
         let [LocatorSegment::FileByteRange { start, end }] = finding.locator.segments.as_slice() else {
             panic!("expected single FileByteRange, got {:?}", finding.locator.segments);
         };
         if finding.locator.source_uri.ends_with("le_bom.txt") {
+            assert_eq!(obj_summary.encoding.as_deref(), Some("UTF-16LE"));
             let slice = &le_raw[*start as usize..*end as usize];
             let expected = match finding.detector_key.as_str() {
                 "pii.email" => "utf16le.user@example.com",
@@ -711,13 +719,76 @@ fn utf16le_and_utf16be_with_bom_produce_exact_file_byte_range() {
             assert_eq!(decode_utf16(slice, false), expected);
             let char_offset = le_text[..le_text.find(expected).unwrap()].chars().count();
             assert_eq!(*start as usize, 2 + char_offset * 2);
+
+            let reveal_explicit = OnDemandReveal::reveal(
+                &RevealRequest {
+                    file_path: &le_path,
+                    locator: &finding.locator,
+                    detector_key: &finding.detector_key,
+                    key_id,
+                    expected_value_hmac: finding.value_hmac,
+                    encoding: obj_summary.encoding.clone(),
+                },
+                &catalog,
+                &keys,
+                None,
+            );
+            match reveal_explicit {
+                RevealOutcome::Revealed { value, status } => {
+                    assert_eq!(value.as_str(), expected);
+                    assert_eq!(status, SpanVerifyStatus::Verified);
+                }
+                other => panic!("expected Verified UTF-16LE reveal, got {other:?}"),
+            }
+            let reveal_bom = OnDemandReveal::reveal(
+                &RevealRequest {
+                    file_path: &le_path,
+                    locator: &finding.locator,
+                    detector_key: &finding.detector_key,
+                    key_id,
+                    expected_value_hmac: finding.value_hmac,
+                    encoding: None,
+                },
+                &catalog,
+                &keys,
+                None,
+            );
+            match reveal_bom {
+                RevealOutcome::Revealed { value, status } => {
+                    assert_eq!(value.as_str(), expected);
+                    assert_eq!(status, SpanVerifyStatus::Verified);
+                }
+                other => panic!("expected Verified BOM-autodetected UTF-16LE reveal, got {other:?}"),
+            }
         } else {
+            assert_eq!(obj_summary.encoding.as_deref(), Some("UTF-16BE"));
             let slice = &be_raw[*start as usize..*end as usize];
             let expected = "utf16be.user@example.org";
             assert_eq!(slice.len(), expected.len() * 2);
             assert_eq!(decode_utf16(slice, true), expected);
             let char_offset = be_text[..be_text.find(expected).unwrap()].chars().count();
             assert_eq!(*start as usize, 2 + char_offset * 2);
+
+            let reveal_be = OnDemandReveal::reveal(
+                &RevealRequest {
+                    file_path: &be_path,
+                    locator: &finding.locator,
+                    detector_key: &finding.detector_key,
+                    key_id,
+                    expected_value_hmac: finding.value_hmac,
+                    encoding: obj_summary.encoding.clone(),
+                },
+                &catalog,
+                &keys,
+                None,
+            );
+            match reveal_be {
+                RevealOutcome::Revealed { value, status } => {
+                    assert_eq!(value.as_str(), expected);
+                    assert_eq!(status, SpanVerifyStatus::Verified);
+                }
+                other => panic!("expected Verified UTF-16BE reveal, got {other:?}"),
+            }
         }
     }
 }
@@ -769,6 +840,7 @@ fn case_insensitive_user_signature_deduplicates_and_reveals_verified() {
                 detector_key: &finding.detector_key,
                 key_id,
                 expected_value_hmac: finding.value_hmac,
+                encoding: None,
             },
             &catalog,
             &keys,
