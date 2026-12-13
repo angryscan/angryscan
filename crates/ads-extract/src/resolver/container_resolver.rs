@@ -97,7 +97,7 @@ fn ext_lower(name: Option<&str>) -> Option<String> {
     }
 }
 
-fn is_docx_text_part(path: &str) -> bool {
+pub(crate) fn is_docx_text_part(path: &str) -> bool {
     path.eq_ignore_ascii_case("word/document.xml")
         || (path.starts_with("word/header") && has_xml_ext(path))
         || (path.starts_with("word/footer") && has_xml_ext(path))

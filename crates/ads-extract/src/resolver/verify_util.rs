@@ -56,6 +56,13 @@ impl CatalogRule<'_> {
             }
         }
     }
+
+    pub(crate) const fn mask_default(self) -> ads_reveal::MaskConfig {
+        match self {
+            Self::Detector { detector, .. } => detector.mask_default,
+            Self::UserSignature(sig) => sig.mask_default,
+        }
+    }
 }
 
 pub(crate) fn lookup_rule<'a>(

@@ -22,11 +22,12 @@ pub use key::{
     WINDOWS_SID_LOCAL_SYSTEM, WindowsAceDescriptor, WindowsAceKind, WindowsDaclDescriptor,
     evaluate_windows_dacl,
 };
+pub use ads_mask::MaskConfig;
 pub use masker::{
     MaskItem, MaskOptions, MaskOutcome, MaskWarning, STREAMING_MASK_THRESHOLD_BYTES,
     TransactionalMasker, TruncatedMaskTarget, WINDOWS_DACL_SECURITY_INFORMATION,
     WINDOWS_PERSIST_RETRY_DELAYS_MS, WINDOWS_PROTECTED_DACL_SECURITY_INFORMATION,
-    WINDOWS_SE_DACL_PROTECTED, WINDOWS_UNPROTECTED_DACL_SECURITY_INFORMATION,
+    WINDOWS_SE_DACL_PROTECTED, WINDOWS_UNPROTECTED_DACL_SECURITY_INFORMATION, apply_mask,
     has_windows_readonly_attribute, is_ignorable_dir_sync_error, is_windows_file_locked_os_error,
     persist_with_retry, select_dacl_security_info, windows_dacl_security_info,
 };

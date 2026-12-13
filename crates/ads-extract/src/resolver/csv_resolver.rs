@@ -514,7 +514,7 @@ fn resolve_csv_escaped_cell(
     })
 }
 
-fn resolve_csv_encoding(
+pub(crate) fn resolve_csv_encoding(
     explicit: Option<&str>,
     head: &[u8],
     has_more: bool,

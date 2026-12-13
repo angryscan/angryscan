@@ -368,12 +368,18 @@ struct StreamingSourceSnapshot {
     file: File,
 }
 
-#[derive(Clone, Copy)]
 struct CommitSummary {
     replaced_count: usize,
     used_streaming_pass: bool,
     new_size: u64,
     new_digest: [u8; 32],
+    warnings: Vec<MaskWarning>,
+}
+
+/// Applies `mask_config` to `value`, returning a zeroized masked UTF-8 string.
+#[must_use]
+pub fn apply_mask(value: &str, mask_config: &MaskConfig) -> Zeroizing<String> {
+    Zeroizing::new(mask_str(value, mask_config))
 }
 
 /// Atomic single and batch transactional file masker.
@@ -577,6 +583,133 @@ impl TransactionalMasker {
             &replacements,
             true,
             options,
+        )
+    }
+
+    /// Executes a format-aware rewrite closure inside [`TransactionalMasker`]'s full
+    /// cross-platform transactional guard (options validation, `nlink == 1`, Windows `READONLY`,
+    /// pre/post `SourceFingerprint` TOCTOU verification, `before_commit` hook, `NamedTempFile`
+    /// and Windows DACL, `--backup-ext` hard-link/copy, `--out` noclobber/overwrite, 3x retry on
+    /// Windows lock, parent directory `fsync`).
+    ///
+    /// In `--out` mode, `rewrite_fn` must write the complete output to `temp_file` even when
+    /// `replaced_count == 0`. In `--in-place` mode, returning `Ok((0, vec![]))` skips overwriting
+    /// the source file while still validating TOCTOU.
+    pub fn run_transactional_rewrite<F>(
+        file_path: &Path,
+        options: &MaskOptions<'_>,
+        rewrite_fn: F,
+    ) -> MaskOutcome
+    where
+        F: FnOnce(&Path, &mut File) -> Result<(usize, Vec<MaskWarning>), Box<MaskOutcome>>,
+    {
+        if let Err(abort) = validate_mask_options(options) {
+            return abort.into();
+        }
+
+        let is_in_place = options.output_path.is_none();
+        let (resolved_path, meta, file) = match resolve_and_open_source(file_path, is_in_place) {
+            Ok(opened) => opened,
+            Err(abort) => return abort.into(),
+        };
+        if let Err(abort) =
+            check_overwrite_output_not_same_as_source(&resolved_path, &meta, &file, options)
+        {
+            return abort.into();
+        }
+
+        let snapshot = match snapshot_streaming(resolved_path, meta, file) {
+            Ok(s) => s,
+            Err(abort) => return abort.into(),
+        };
+
+        let (dest_path, parent_dir) = match preflight_commit_paths(
+            &snapshot.resolved_path,
+            &snapshot.meta,
+            &snapshot.file,
+            options,
+        ) {
+            Ok(pair) => pair,
+            Err(abort) => return abort.into(),
+        };
+        drop(snapshot.file);
+
+        let mut temp = match create_prepared_temp_file(
+            &snapshot.resolved_path,
+            parent_dir,
+            is_in_place,
+        ) {
+            Ok(t) => t,
+            Err(abort) => return abort.into(),
+        };
+
+        let (replaced_count, warnings) =
+            match rewrite_fn(&snapshot.resolved_path, temp.as_file_mut()) {
+                Ok(res) => res,
+                Err(outcome) => return *outcome,
+            };
+
+        let used_streaming_pass = options
+            .object_flags
+            .contains(ObjectFlags::LOCATORS_TRUNCATED);
+
+        if is_in_place && replaced_count == 0 && warnings.is_empty() {
+            drop(temp);
+            if let Err(abort) = verify_current_source_before_commit(
+                &snapshot.resolved_path,
+                &snapshot.fingerprint,
+                is_in_place,
+                options.before_commit,
+            ) {
+                return abort.into();
+            }
+            return MaskOutcome::Masked {
+                resolved_path: snapshot.resolved_path,
+                replaced_count: 0,
+                used_streaming_pass,
+                new_fingerprint: snapshot.fingerprint,
+                warnings: Vec::new(),
+            };
+        }
+
+        let (new_size, new_digest) = match hash_written_temp_file(temp.as_file_mut()) {
+            Ok(v) => v,
+            Err(e) => return MaskOutcome::IoError(e.to_string()),
+        };
+
+        let current_file = match verify_current_source_before_commit(
+            &snapshot.resolved_path,
+            &snapshot.fingerprint,
+            is_in_place,
+            options.before_commit,
+        ) {
+            Ok(f) => f,
+            Err(abort) => return abort.into(),
+        };
+        if let Err(abort) = preflight_commit_paths(
+            &snapshot.resolved_path,
+            &snapshot.meta,
+            &current_file,
+            options,
+        ) {
+            return abort.into();
+        }
+        drop(current_file);
+
+        finalize_temp_commit(
+            temp,
+            parent_dir,
+            &snapshot.resolved_path,
+            dest_path,
+            &snapshot.meta,
+            options,
+            CommitSummary {
+                replaced_count,
+                used_streaming_pass,
+                new_size,
+                new_digest,
+                warnings,
+            },
         )
     }
 }
@@ -1602,7 +1735,7 @@ fn finalize_temp_commit(
     } else {
         fs::canonicalize(dest_path).unwrap_or_else(|_| dest_path.to_path_buf())
     };
-    let mut warnings = Vec::new();
+    let mut warnings = summary.warnings;
     if let Some(backup_path) = created_backup {
         warnings.push(MaskWarning::BackupContainsRawPii { backup_path });
     }
@@ -1664,6 +1797,7 @@ fn commit_masked_bytes(
             used_streaming_pass,
             new_size: masked_bytes.len() as u64,
             new_digest,
+            warnings: Vec::new(),
         },
     )
 }
@@ -1768,6 +1902,7 @@ fn commit_streaming(
             used_streaming_pass,
             new_size: out_size,
             new_digest,
+            warnings: Vec::new(),
         },
     )
 }
@@ -1800,6 +1935,26 @@ fn copy_exact_streaming<R: Read, W: Write>(
         }
     }
     Ok(())
+}
+
+fn hash_written_temp_file(file: &mut File) -> io::Result<(u64, [u8; 32])> {
+    file.flush()?;
+    file.seek(SeekFrom::Start(0))?;
+    let mut hasher = Sha256::new();
+    let mut buf = Zeroizing::new(vec![0u8; DEFAULT_STREAMING_CHUNK_BYTES]);
+    let mut total = 0u64;
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                total = total.saturating_add(n as u64);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((total, hasher.finalize().into()))
 }
 
 fn compute_fingerprint_bytes(

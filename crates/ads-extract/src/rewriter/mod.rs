@@ -1,0 +1,493 @@
+//! Format-aware transactional rewriters (`CSV`, `XLSX`, `DOCX`) implementing
+//! [`ads_reveal::FormatRewriter`] atop `TransactionalMasker::run_transactional_rewrite`
+//! and the pure-Rust ZIP64 writer in [`crate::zip`].
+
+pub mod csv;
+pub mod docx;
+mod ooxml_util;
+pub mod xlsx;
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use ads_engine_rust::{
+    DEFAULT_SCRATCH_MAX_BYTES, EngineProgram, EngineScratch, RuleInput, ScanWindowContext,
+    UserSignatureInput,
+};
+use ads_pack::Detector;
+use ads_reveal::{
+    DetectorCatalog, FormatRewriter, KeyLookup, LedgerMasterKey, MaskConfig, MaskDispatcher,
+    MaskItem, MaskOptions, MaskOutcome, SpanVerifyStatus, UserSignatureSpec, apply_mask,
+};
+use ads_types::Hmac256;
+use ads_validate::{CustomValidator, DictionaryProvider, InMemoryDictionaryProvider};
+use zeroize::Zeroizing;
+
+use crate::resolver::{CatalogRule, lookup_rule, verify_utf8_span_window};
+
+pub use csv::CsvFormatRewriter;
+pub use docx::DocxFormatRewriter;
+pub use xlsx::XlsxFormatRewriter;
+
+const NON_GOAL_EXTENSIONS: &[&str] = &[
+    "html", "htm", "xhtml", "pdf", "ods", "odt", "odp", "json", "jsonl", "ndjson", "yaml", "yml",
+    "xml", "zip", "tar", "gz", "bz2", "zst", "tgz", "tbz2", "tzst",
+];
+
+#[derive(Debug, Clone, Copy, Default)]
+struct NonGoalExtensionRewriter;
+
+fn has_non_goal_extension(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+        NON_GOAL_EXTENSIONS
+            .iter()
+            .any(|cand| ext.eq_ignore_ascii_case(cand))
+    })
+}
+
+impl FormatRewriter for NonGoalExtensionRewriter {
+    fn rewriter_name(&self) -> &'static str {
+        "non-goal-guard"
+    }
+
+    fn supports(&self, file_path: &Path, _items: &[MaskItem], _options: &MaskOptions<'_>) -> bool {
+        has_non_goal_extension(file_path)
+    }
+
+    fn mask_batch(
+        &self,
+        _file_path: &Path,
+        _items: &[MaskItem],
+        _catalog: &dyn DetectorCatalog,
+        _keys: &dyn KeyLookup,
+        _options: &MaskOptions<'_>,
+    ) -> MaskOutcome {
+        MaskOutcome::UnsupportedLocator
+    }
+}
+
+/// Registers [`CsvFormatRewriter`], [`XlsxFormatRewriter`], and [`DocxFormatRewriter`]
+/// (plus the M2b non-goal guard before [`ads_reveal::FlatFileRewriter`]) on `dispatcher`.
+pub fn register_format_rewriters(dispatcher: &mut MaskDispatcher) {
+    dispatcher.prepend_rewriter(Box::new(NonGoalExtensionRewriter));
+    dispatcher.prepend_rewriter(Box::new(DocxFormatRewriter::new()));
+    dispatcher.prepend_rewriter(Box::new(XlsxFormatRewriter::new()));
+    dispatcher.prepend_rewriter(Box::new(CsvFormatRewriter::new()));
+}
+
+/// Builds a [`MaskDispatcher`] pre-configured with [`CsvFormatRewriter`],
+/// [`XlsxFormatRewriter`], [`DocxFormatRewriter`], and [`ads_reveal::FlatFileRewriter`].
+#[must_use]
+pub fn default_mask_dispatcher() -> MaskDispatcher {
+    let mut dispatcher = MaskDispatcher::new();
+    register_format_rewriters(&mut dispatcher);
+    dispatcher
+}
+
+pub(crate) type RewriteResult<T> = Result<T, Box<MaskOutcome>>;
+
+#[inline]
+pub(crate) fn abort_rewrite<T>(outcome: MaskOutcome) -> RewriteResult<T> {
+    Err(Box::new(outcome))
+}
+
+pub(crate) struct PreparedTarget<'a> {
+    pub(crate) rule: CatalogRule<'a>,
+    pub(crate) master_key: LedgerMasterKey,
+    pub(crate) expected_value_hmac: Hmac256,
+    pub(crate) mask_config: MaskConfig,
+}
+
+pub(crate) fn prepare_targets<'a>(
+    items: &[MaskItem],
+    catalog: &'a dyn DetectorCatalog,
+    keys: &dyn KeyLookup,
+) -> RewriteResult<Vec<PreparedTarget<'a>>> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let rule = lookup_rule(catalog, &item.detector_key).map_err(|err| match *err {
+            ads_reveal::ResolveOutcome::UnsupportedDetector => Box::new(MaskOutcome::UnsupportedDetector),
+            ads_reveal::ResolveOutcome::DetectorNotFound => Box::new(MaskOutcome::DetectorNotFound),
+            other => Box::new(MaskOutcome::IoError(format!("unexpected rule lookup error: {other:?}"))),
+        })?;
+        let Some(master_key) = keys.lookup_key(&item.key_id) else {
+            return abort_rewrite(MaskOutcome::AbortedKeyUnavailable);
+        };
+        let mask_config = item.mask_config.unwrap_or_else(|| rule.mask_default());
+        out.push(PreparedTarget {
+            rule,
+            master_key,
+            expected_value_hmac: item.expected_value_hmac,
+            mask_config,
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) fn has_overlapping_u64_ranges<I>(ranges: I) -> bool
+where
+    I: Iterator<Item = (u64, u64)>,
+{
+    let mut sorted: Vec<(u64, u64)> = ranges.collect();
+    if sorted.len() < 2 {
+        return false;
+    }
+    sorted.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for pair in sorted.windows(2) {
+        let (s1, e1) = pair[0];
+        let (s2, e2) = pair[1];
+        if (s1 == e1 && s2 == e2 && s1 == s2) || (s1 < e2 && s2 < e1) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn verify_utf8_span_for_mask(
+    text: &str,
+    span: std::ops::Range<usize>,
+    is_at_start: bool,
+    is_at_end: bool,
+    target: &PreparedTarget<'_>,
+    custom_validator: Option<&dyn CustomValidator>,
+) -> RewriteResult<Zeroizing<String>> {
+    if span.start > span.end
+        || span.end > text.len()
+        || !text.is_char_boundary(span.start)
+        || !text.is_char_boundary(span.end)
+    {
+        return abort_rewrite(MaskOutcome::AbortedSourceModified);
+    }
+
+    let status = verify_utf8_span_window(
+        text,
+        span.clone(),
+        is_at_start,
+        is_at_end,
+        target.rule,
+        custom_validator,
+        &target.master_key,
+        target.expected_value_hmac,
+    )
+    .map_err(|err| match *err {
+        ads_reveal::ResolveOutcome::UnsupportedDetector => Box::new(MaskOutcome::UnsupportedDetector),
+        ads_reveal::ResolveOutcome::DetectorNotFound => Box::new(MaskOutcome::DetectorNotFound),
+        ads_reveal::ResolveOutcome::KeyUnavailable => Box::new(MaskOutcome::AbortedKeyUnavailable),
+        ads_reveal::ResolveOutcome::IoError(msg) => Box::new(MaskOutcome::IoError(msg)),
+        _ => Box::new(MaskOutcome::AbortedSourceModified),
+    })?;
+
+    match status {
+        SpanVerifyStatus::Verified => Ok(Zeroizing::new(String::from(&text[span]))),
+        SpanVerifyStatus::UnverifiedPluginError => abort_rewrite(MaskOutcome::AbortedUnverifiedPlugin),
+        SpanVerifyStatus::NotAMatch
+        | SpanVerifyStatus::BoundaryBroken
+        | SpanVerifyStatus::ValueChanged => abort_rewrite(MaskOutcome::AbortedSourceModified),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct VerifiedTextMatch {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) masked_value: Zeroizing<String>,
+    pub(crate) target_index: usize,
+}
+
+struct CompiledTextMatcher<'a> {
+    program: EngineProgram,
+    rule_to_target_slots: Vec<Vec<usize>>,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+
+fn compile_text_matcher<'a>(
+    targets: &[&PreparedTarget<'a>],
+) -> RewriteResult<CompiledTextMatcher<'a>> {
+    let mut det_slots: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut det_entries: Vec<(&Detector, Option<&dyn DictionaryProvider>, Vec<usize>)> = Vec::new();
+    let mut sig_slots: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut sig_entries: Vec<(&UserSignatureSpec, Vec<usize>)> = Vec::new();
+
+    for (slot_idx, target) in targets.iter().enumerate() {
+        match target.rule {
+            CatalogRule::Detector {
+                detector,
+                dictionaries,
+            } => {
+                if let Some(&idx) = det_slots.get(detector.key.as_str()) {
+                    det_entries[idx].2.push(slot_idx);
+                } else {
+                    let idx = det_entries.len();
+                    det_slots.insert(detector.key.as_str(), idx);
+                    det_entries.push((detector, dictionaries, vec![slot_idx]));
+                }
+            }
+            CatalogRule::UserSignature(sig) => {
+                if let Some(&idx) = sig_slots.get(sig.key.as_str()) {
+                    sig_entries[idx].1.push(slot_idx);
+                } else {
+                    let idx = sig_entries.len();
+                    sig_slots.insert(sig.key.as_str(), idx);
+                    sig_entries.push((sig, vec![slot_idx]));
+                }
+            }
+        }
+    }
+
+    let empty_dicts = InMemoryDictionaryProvider::new();
+    let rule_inputs: Vec<RuleInput<'_>> = det_entries
+        .iter()
+        .map(|&(detector, dictionaries, _)| RuleInput {
+            detector,
+            dictionaries: dictionaries.unwrap_or(&empty_dicts),
+        })
+        .collect();
+    let sig_inputs: Vec<UserSignatureInput<'_>> = sig_entries
+        .iter()
+        .map(|&(sig, _)| UserSignatureInput {
+            literal: &sig.literal,
+            boundary_mode: sig.boundary_mode,
+            case_insensitive: sig.case_insensitive,
+        })
+        .collect();
+
+    let mut rule_to_target_slots = Vec::with_capacity(det_entries.len() + sig_entries.len());
+    for (_, _, slots) in det_entries {
+        rule_to_target_slots.push(slots);
+    }
+    for (_, slots) in sig_entries {
+        rule_to_target_slots.push(slots);
+    }
+
+    let program = EngineProgram::compile(&rule_inputs, &sig_inputs)
+        .map_err(|e| Box::new(MaskOutcome::IoError(e.to_string())))?;
+
+    Ok(CompiledTextMatcher {
+        program,
+        rule_to_target_slots,
+        _phantom: std::marker::PhantomData,
+    })
+}
+
+fn scan_verified_candidates(
+    text: &str,
+    is_cell: bool,
+    targets: &[&PreparedTarget<'_>],
+    custom_validator: Option<&dyn CustomValidator>,
+) -> RewriteResult<(Vec<VerifiedTextMatch>, bool)> {
+    if text.is_empty() || targets.is_empty() {
+        return Ok((Vec::new(), false));
+    }
+
+    let matcher = compile_text_matcher(targets)?;
+    let mut scratch = EngineScratch::new(&matcher.program, DEFAULT_SCRATCH_MAX_BYTES)
+        .map_err(|e| Box::new(MaskOutcome::IoError(e.to_string())))?;
+    let ctx = ScanWindowContext {
+        text,
+        core_range: 0..text.len(),
+        is_bof: true,
+        is_eof: true,
+        is_cell,
+    };
+    let candidates = matcher
+        .program
+        .scan_window(&mut scratch, &ctx)
+        .map_err(|e| Box::new(MaskOutcome::IoError(e.to_string())))?;
+
+    let mut found = Vec::new();
+    let mut saw_unverified_plugin = false;
+
+    for &cand in candidates {
+        let Some(slots) = matcher.rule_to_target_slots.get(cand.rule_index) else {
+            continue;
+        };
+        for &slot_idx in slots {
+            let target = targets[slot_idx];
+            match verify_utf8_span_for_mask(
+                text,
+                cand.start..cand.end,
+                true,
+                true,
+                target,
+                custom_validator,
+            ) {
+                Ok(live_value) => {
+                    let masked_value = apply_mask(&live_value, &target.mask_config);
+                    found.push(VerifiedTextMatch {
+                        start: cand.start,
+                        end: cand.end,
+                        masked_value,
+                        target_index: slot_idx,
+                    });
+                }
+                Err(err) if matches!(*err, MaskOutcome::AbortedUnverifiedPlugin) => {
+                    saw_unverified_plugin = true;
+                }
+                Err(err) if matches!(*err, MaskOutcome::AbortedSourceModified) => {}
+                Err(other) => return Err(other),
+            }
+        }
+    }
+
+    Ok((found, saw_unverified_plugin))
+}
+
+fn spans_overlap(a_start: usize, a_end: usize, b_start: usize, b_end: usize) -> bool {
+    if a_start == a_end && b_start == b_end {
+        a_start == b_start
+    } else {
+        a_start < b_end && b_start < a_end
+    }
+}
+
+/// Finds all non-overlapping verified matches of `targets` in `text` (for opportunistic scans
+/// such as `pivotCache`, `<w:delText>`, `<mc:Fallback>`, comments, and revisions).
+pub(crate) fn find_all_verified_matches_in_text(
+    text: &str,
+    is_cell: bool,
+    targets: &[&PreparedTarget<'_>],
+    custom_validator: Option<&dyn CustomValidator>,
+) -> RewriteResult<(Vec<VerifiedTextMatch>, bool)> {
+    let (mut raw, saw_unverified) =
+        scan_verified_candidates(text, is_cell, targets, custom_validator)?;
+    raw.sort_by(|a, b| {
+        let la = a.end.saturating_sub(a.start);
+        let lb = b.end.saturating_sub(b.start);
+        lb.cmp(&la)
+            .then_with(|| a.start.cmp(&b.start))
+            .then_with(|| a.target_index.cmp(&b.target_index))
+    });
+
+    let mut accepted: Vec<VerifiedTextMatch> = Vec::new();
+    for cand in raw {
+        if !accepted
+            .iter()
+            .any(|ex| spans_overlap(cand.start, cand.end, ex.start, ex.end))
+        {
+            accepted.push(cand);
+        }
+    }
+    accepted.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.end.cmp(&b.end)));
+    Ok((accepted, saw_unverified))
+}
+
+/// Assigns every explicit target in `targets` to a distinct non-overlapping verified occurrence in
+/// `text`, returning `AbortedSourceModified`, `AbortedUnverifiedPlugin`, or
+/// `AbortedOverlappingLocators` if any target cannot be satisfied.
+pub(crate) fn assign_explicit_targets_in_text(
+    text: &str,
+    is_cell: bool,
+    targets: &[&PreparedTarget<'_>],
+    custom_validator: Option<&dyn CustomValidator>,
+) -> RewriteResult<Vec<VerifiedTextMatch>> {
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (candidates, saw_unverified) =
+        scan_verified_candidates(text, is_cell, targets, custom_validator)?;
+
+    let mut per_target: Vec<Vec<VerifiedTextMatch>> = vec![Vec::new(); targets.len()];
+    for m in candidates {
+        per_target[m.target_index].push(m);
+    }
+    for list in &mut per_target {
+        list.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.end.cmp(&b.end)));
+    }
+
+    if per_target.iter().any(Vec::is_empty) {
+        return abort_rewrite(if saw_unverified {
+            MaskOutcome::AbortedUnverifiedPlugin
+        } else {
+            MaskOutcome::AbortedSourceModified
+        });
+    }
+
+    // Assign targets with the fewest candidate occurrences first (MRV).
+    let mut order: Vec<usize> = (0..targets.len()).collect();
+    order.sort_by_key(|&idx| per_target[idx].len());
+
+    let mut assigned: Vec<VerifiedTextMatch> = Vec::with_capacity(targets.len());
+    for t_idx in order {
+        let mut chosen: Option<VerifiedTextMatch> = None;
+        for cand in &per_target[t_idx] {
+            if !assigned
+                .iter()
+                .any(|ex| spans_overlap(cand.start, cand.end, ex.start, ex.end))
+            {
+                chosen = Some(cand.clone());
+                break;
+            }
+        }
+        let Some(m) = chosen else {
+            // Distinguish identical-only single occurrence (missing occurrence) from partial overlap.
+            let only_exact_same = per_target[t_idx].len() == 1
+                && assigned.iter().any(|ex| {
+                    ex.start == per_target[t_idx][0].start && ex.end == per_target[t_idx][0].end
+                });
+            return abort_rewrite(if only_exact_same {
+                MaskOutcome::AbortedSourceModified
+            } else {
+                MaskOutcome::AbortedOverlappingLocators
+            });
+        };
+        assigned.push(m);
+    }
+
+    assigned.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.end.cmp(&b.end)));
+    Ok(assigned)
+}
+
+pub(crate) fn apply_text_edits(text: &str, edits: &[VerifiedTextMatch]) -> Zeroizing<String> {
+    if edits.is_empty() {
+        return Zeroizing::new(text.to_owned());
+    }
+    let mut out = Zeroizing::new(String::with_capacity(text.len()));
+    let mut cursor = 0usize;
+    for edit in edits {
+        if edit.start > cursor {
+            out.push_str(&text[cursor..edit.start]);
+        }
+        out.push_str(&edit.masked_value);
+        cursor = edit.end;
+    }
+    if cursor < text.len() {
+        out.push_str(&text[cursor..]);
+    }
+    out
+}
+
+pub(crate) fn dedup_targets<'a>(prepared: &'a [PreparedTarget<'a>]) -> Vec<&'a PreparedTarget<'a>> {
+    let refs: Vec<&'a PreparedTarget<'a>> = prepared.iter().collect();
+    dedup_target_refs(&refs)
+}
+
+pub(crate) fn dedup_target_refs<'a>(list: &[&'a PreparedTarget<'a>]) -> Vec<&'a PreparedTarget<'a>> {
+    let mut out: Vec<&'a PreparedTarget<'a>> = Vec::with_capacity(list.len());
+    for &t in list {
+        let exists = out.iter().any(|u| {
+            u.expected_value_hmac == t.expected_value_hmac
+                && u.master_key.key_id() == t.master_key.key_id()
+        });
+        if !exists {
+            out.push(t);
+        }
+    }
+    out
+}
+
+pub(crate) fn apply_local_string_edits(orig: &str, edits: &mut [(usize, usize, String)]) -> String {
+    edits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut out = String::with_capacity(orig.len());
+    let mut cursor = 0usize;
+    for (s, e, rep) in edits.iter() {
+        if *s > cursor {
+            out.push_str(&orig[cursor..*s]);
+        }
+        out.push_str(rep);
+        cursor = *e;
+    }
+    if cursor < orig.len() {
+        out.push_str(&orig[cursor..]);
+    }
+    out
+}

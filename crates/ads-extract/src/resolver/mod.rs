@@ -28,7 +28,12 @@ use crate::context::ExtractContext;
 use crate::source::RandomAccessSource;
 
 use container_resolver::resolve_segments_recursive;
-use verify_util::preflight_rule_and_key;
+pub(crate) use container_resolver::is_docx_text_part;
+pub(crate) use csv_resolver::resolve_csv_encoding;
+pub(crate) use verify_util::{
+    CatalogRule, decode_without_bom, lookup_rule, verify_raw_slice_in_window,
+    verify_utf8_span_window,
+};
 
 /// Read-only format-aware [`LocatorResolver`] supporting all M2a formats (`CSV`/`TSV`, `JSONL`,
 /// `JSON`, `YAML`, `XML`, `HTML`, `XLSX`, `ODS`, `DOCX`, `ODT`, `PPTX`, `ODP`, `PDF`, and
@@ -100,7 +105,7 @@ impl FormatLocatorResolver {
         if !supports_segments(&req.locator.segments, Some(req.file_path)) {
             return ResolveOutcome::UnsupportedLocator;
         }
-        let (rule, master_key) = match preflight_rule_and_key(req, catalog, keys) {
+        let (rule, master_key) = match verify_util::preflight_rule_and_key(req, catalog, keys) {
             Ok(v) => v,
             Err(outcome) => return *outcome,
         };
@@ -137,7 +142,7 @@ impl LocatorResolver for FormatLocatorResolver {
         if !supports_segments(&req.locator.segments, Some(req.file_path)) {
             return ResolveOutcome::UnsupportedLocator;
         }
-        let (rule, master_key) = match preflight_rule_and_key(req, catalog, keys) {
+        let (rule, master_key) = match verify_util::preflight_rule_and_key(req, catalog, keys) {
             Ok(v) => v,
             Err(outcome) => return *outcome,
         };
@@ -237,7 +242,7 @@ fn is_top_level_byte_range_format(path: &Path) -> bool {
 }
 
 #[derive(Debug)]
-struct FileRandomAccessSource {
+pub(crate) struct FileRandomAccessSource {
     #[cfg(unix)]
     file: File,
     #[cfg(not(unix))]
@@ -246,7 +251,7 @@ struct FileRandomAccessSource {
 }
 
 impl FileRandomAccessSource {
-    fn open(path: &Path) -> io::Result<Self> {
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
         let canonical = fs::canonicalize(path)?;
         let file = File::open(&canonical)?;
         let len = file.metadata()?.len();

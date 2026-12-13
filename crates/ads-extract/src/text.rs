@@ -104,6 +104,37 @@ impl TextEncoding {
     pub const fn is_utf16(self) -> bool {
         matches!(self, Self::Utf16Le | Self::Utf16Be)
     }
+
+    /// Encodes a UTF-8 string into this encoding without BOM, returning `None` if any character
+    /// cannot be represented losslessly.
+    #[must_use]
+    pub(crate) fn encode_str(self, s: &str) -> Option<Vec<u8>> {
+        match self {
+            Self::Utf8 => Some(s.as_bytes().to_vec()),
+            Self::Utf16Le => {
+                let mut out = Vec::with_capacity(s.len().saturating_mul(2));
+                for unit in s.encode_utf16() {
+                    out.extend_from_slice(&unit.to_le_bytes());
+                }
+                Some(out)
+            }
+            Self::Utf16Be => {
+                let mut out = Vec::with_capacity(s.len().saturating_mul(2));
+                for unit in s.encode_utf16() {
+                    out.extend_from_slice(&unit.to_be_bytes());
+                }
+                Some(out)
+            }
+            Self::Windows1251 | Self::Koi8R | Self::Windows1252 | Self::Other(_) => {
+                let (cow, _, had_errors) = self.encoding_rs().encode(s);
+                if had_errors {
+                    None
+                } else {
+                    Some(cow.into_owned())
+                }
+            }
+        }
+    }
 }
 
 /// Outcome of inspecting a leading byte sample for text vs binary and character encoding.
