@@ -5,8 +5,11 @@ use std::fmt::Write as _;
 use std::io::{self, Write};
 
 use ads_config::Localizer;
+use ads_sink::{ObjectStatus, ScanLifecycleState};
 use ads_types::{Locator, LocatorSegment, Severity};
 use serde::{Deserialize, Serialize};
+
+use crate::dto::RevealExportStatus;
 
 /// SARIF 2.1.0 `artifactLocation` DTO.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -16,7 +19,7 @@ pub struct SarifArtifactLocation {
     pub uri: String,
 }
 
-/// SARIF 2.1.0 `region` DTO (byte-offset only in streaming mode).
+/// SARIF 2.1.0 `region` DTO.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SarifRegion {
@@ -24,6 +27,12 @@ pub struct SarifRegion {
     pub byte_offset: u64,
     /// Length of the region in bytes.
     pub byte_length: u64,
+    /// Optional 1-based start line (computed lazily in post-scan SARIF for flat files).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<u64>,
+    /// Optional 1-based start column (computed lazily in post-scan SARIF for flat files).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_column: Option<u64>,
 }
 
 /// SARIF 2.1.0 `physicalLocation` DTO.
@@ -67,6 +76,19 @@ fn is_valid_uri_scheme(scheme: &str) -> bool {
         && bytes
             .iter()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+fn push_percent_encoded_authority(out: &mut String, authority: &str) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for &b in authority.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b':' | b'@') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[usize::from(b >> 4)] as char);
+            out.push(HEX[usize::from(b & 0x0F)] as char);
+        }
+    }
 }
 
 fn push_percent_encoded_path(out: &mut String, path: &str) {
@@ -120,7 +142,14 @@ pub fn percent_encode_sarif_uri(uri: &str) -> String {
         if is_valid_uri_scheme(scheme) {
             out.push_str(scheme);
             out.push_str("://");
-            encode_uri_rest_preserving_drive_colon(&mut out, &uri[pos + 3..]);
+            let after_scheme = &uri[pos + 3..];
+            if let Some(slash_pos) = after_scheme.find('/') {
+                let (authority, path) = after_scheme.split_at(slash_pos);
+                push_percent_encoded_authority(&mut out, authority);
+                push_percent_encoded_path(&mut out, path);
+            } else {
+                push_percent_encoded_authority(&mut out, after_scheme);
+            }
         } else {
             push_percent_encoded_path(&mut out, uri);
         }
@@ -190,6 +219,135 @@ pub fn localized_severity(localizer: &Localizer, severity: Severity) -> String {
     localizer.t(key)
 }
 
+#[must_use]
+pub(crate) fn is_ru_locale(localizer: &Localizer) -> bool {
+    localizer.locale().split('-').next() == Some("ru")
+}
+
+#[must_use]
+pub(crate) fn csv_context_header(localizer: &Localizer) -> &'static str {
+    if is_ru_locale(localizer) {
+        "Контекст"
+    } else {
+        "Context"
+    }
+}
+
+#[must_use]
+pub(crate) fn localized_scan_status(localizer: &Localizer, status: ScanLifecycleState) -> String {
+    let key = match status {
+        ScanLifecycleState::Running | ScanLifecycleState::Resumed { .. } => "scan-status-running",
+        ScanLifecycleState::Paused { .. } => "scan-status-paused",
+        ScanLifecycleState::Completed => "scan-status-completed",
+        ScanLifecycleState::Cancelled => "scan-status-cancelled",
+        ScanLifecycleState::Failed => "scan-status-failed",
+    };
+    localizer.t(key)
+}
+
+#[must_use]
+pub(crate) fn localized_object_status(localizer: &Localizer, status: ObjectStatus) -> String {
+    let key = match status {
+        ObjectStatus::Affected => "object-status-affected",
+        ObjectStatus::Clean => "object-status-clean",
+        ObjectStatus::Skipped => "object-status-skipped",
+        ObjectStatus::Errored => "object-status-errored",
+    };
+    localizer.t(key)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SarifMessage<'a> {
+    pub(crate) text: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SarifDefaultConfiguration {
+    pub(crate) level: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SarifRuleProperties<'a> {
+    pub(crate) category: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) jurisdiction: Option<&'a str>,
+    pub(crate) severity: Severity,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SarifRule<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) name: &'a str,
+    pub(crate) short_description: SarifMessage<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) full_description: Option<SarifMessage<'a>>,
+    pub(crate) default_configuration: SarifDefaultConfiguration,
+    pub(crate) properties: SarifRuleProperties<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SarifDriver<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) version: &'a str,
+    pub(crate) rules: Vec<SarifRule<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SarifResultProperties<'a> {
+    pub(crate) object_id: u64,
+    pub(crate) category: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) jurisdiction: Option<&'a str>,
+    pub(crate) confidence_bp: u16,
+    pub(crate) masked_preview: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) sanitized_context: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) raw_value: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) reveal_status: Option<RevealExportStatus>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SarifResult<'a> {
+    pub(crate) rule_id: &'a str,
+    pub(crate) level: &'static str,
+    pub(crate) message: SarifMessage<'a>,
+    pub(crate) locations: [SarifLocation; 1],
+    pub(crate) properties: SarifResultProperties<'a>,
+}
+
+pub(crate) const SARIF_SCHEMA_URL: &str = "https://json.schemastore.org/sarif-2.1.0.json";
+pub(crate) const SARIF_VERSION: &str = "2.1.0";
+pub(crate) const SARIF_TOOL_NAME: &str = "Angry Data Scanner";
+
+pub(crate) fn write_sarif_stream_prefix<W: Write>(
+    writer: &mut W,
+    tool_version: &str,
+    rules: Vec<SarifRule<'_>>,
+) -> Result<(), crate::error::ExportError> {
+    let driver = SarifDriver {
+        name: SARIF_TOOL_NAME,
+        version: tool_version,
+        rules,
+    };
+
+    write!(
+        writer,
+        "{{\"$schema\":\"{SARIF_SCHEMA_URL}\",\"version\":\"{SARIF_VERSION}\",\"runs\":[{{\"tool\":{{\"driver\":"
+    )?;
+    serde_json::to_writer(&mut *writer, &driver)?;
+    writer.write_all(b"},\"results\":[")?;
+    Ok(())
+}
+
 fn format_segment(segment: &LocatorSegment) -> String {
     match segment {
         LocatorSegment::FileByteRange { start, end } => format!("bytes {start}..{end}"),
@@ -234,6 +392,8 @@ pub fn locator_to_sarif_location(locator: &Locator) -> SarifLocation {
         LocatorSegment::FileByteRange { start, end } => Some(SarifRegion {
             byte_offset: *start,
             byte_length: end.saturating_sub(*start),
+            start_line: None,
+            start_column: None,
         }),
         _ => None,
     });

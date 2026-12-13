@@ -163,6 +163,25 @@ pub enum ExportError {
     Sink(SinkError),
     /// Distinct value streaming is unavailable because the scan is paused / not finalized.
     PausedDistinctUnavailable(DistinctStreamError),
+    /// XLSX workbook generation error.
+    Xlsx(rust_xlsxwriter::XlsxError),
+}
+
+impl ExportError {
+    /// Returns an optional localized CLI hint associated with this error.
+    #[must_use]
+    pub fn localized_hint(&self, localizer: &Localizer) -> Option<String> {
+        match self {
+            Self::UnsupportedStreamFormat { .. } => {
+                Some(localizer.t("cli-hint-stream-export-post-scan"))
+            }
+            Self::RawValuesNotPersisted(_) => Some(localizer.t("cli-hint-reveal-on-export")),
+            Self::PausedDistinctUnavailable(DistinctStreamError::NotFinalized) => {
+                Some(localizer.t("cli-hint-resume-scan"))
+            }
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for ExportError {
@@ -178,6 +197,7 @@ impl fmt::Display for ExportError {
             Self::Serialize(err) => write!(f, "export serialization error: {err}"),
             Self::Sink(err) => write!(f, "export sink error: {err}"),
             Self::PausedDistinctUnavailable(err) => write!(f, "distinct values unavailable: {err}"),
+            Self::Xlsx(err) => write!(f, "export XLSX error: {err}"),
         }
     }
 }
@@ -189,6 +209,7 @@ impl std::error::Error for ExportError {
             Self::Serialize(err) => Some(err),
             Self::Sink(err) => Some(err),
             Self::PausedDistinctUnavailable(err) => Some(err),
+            Self::Xlsx(err) => Some(err),
             Self::UnsupportedStreamFormat { .. }
             | Self::InvalidFormat(_)
             | Self::RawValuesNotPersisted(_)
@@ -221,5 +242,11 @@ impl From<DistinctStreamError> for ExportError {
             DistinctStreamError::NotFinalized => Self::PausedDistinctUnavailable(err),
             DistinctStreamError::Sink(sink_err) => Self::Sink(sink_err),
         }
+    }
+}
+
+impl From<rust_xlsxwriter::XlsxError> for ExportError {
+    fn from(err: rust_xlsxwriter::XlsxError) -> Self {
+        Self::Xlsx(err)
     }
 }

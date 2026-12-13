@@ -7,6 +7,7 @@
 pub mod dto;
 pub mod error;
 pub mod format_util;
+pub mod post_scan;
 pub mod streaming;
 
 pub use dto::{ExportDistinctValueDto, ExportFindingDto, RevealExportStatus};
@@ -15,5 +16,9 @@ pub use format_util::{
     SarifArtifactLocation, SarifLocation, SarifLogicalLocation, SarifPhysicalLocation, SarifRegion,
     escape_csv_formula, format_locator, format_locator_segments, localized_severity,
     locator_to_sarif_location, percent_encode_sarif_uri, severity_to_sarif_level, write_csv_row,
+};
+pub use post_scan::{
+    ExportGroupBy, PostScanExportOptions, RevealOnExportContext, XLSX_MAX_ROWS_PER_SHEET,
+    export_scan_to_path, export_scan_to_writer,
 };
 pub use streaming::{StreamingExportConfig, StreamingExportSink};

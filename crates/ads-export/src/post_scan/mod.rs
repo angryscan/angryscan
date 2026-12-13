@@ -1,0 +1,708 @@
+//! Post-scan streaming exporters (`JSONL`, `CSV`, `SARIF`, `HTML`, `XLSX`) reading from [`ScanStore`].
+
+pub mod csv;
+pub mod html;
+pub mod jsonl;
+pub mod sarif;
+pub mod xlsx;
+
+use std::collections::HashMap;
+use std::fmt;
+use std::fs;
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use ads_config::Localizer;
+use ads_pack::Pack;
+use ads_reveal::{
+    DetectorCatalog, KeyLookup, LocatorResolver, ResolveLocatorRequest, ResolveOutcome,
+    SpanVerifyStatus, extract_flat_file_range,
+};
+use ads_sink::{FindingRecord, ObjectScanSummary, ObjectStatus, ScanLifecycleState};
+use ads_store::{
+    DistinctStreamError, ObjectFilter, ObjectPageRequest, ObjectRow, ObjectSort, ScanMeta,
+    ScanStore, StoredDistinctValue,
+};
+use ads_types::{DetectorId, Locator, Severity};
+use ads_validate::CustomValidator;
+use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
+
+use crate::dto::{ExportDistinctValueDto, ExportFindingDto, RevealExportStatus};
+use crate::error::{ExportError, ExportFormat};
+use crate::format_util::{
+    SarifDefaultConfiguration, SarifMessage, SarifRule, SarifRuleProperties, format_locator,
+    severity_to_sarif_level,
+};
+
+/// Excel's hard limit on total rows per worksheet (including the header row).
+pub const XLSX_MAX_ROWS_PER_SHEET: u32 = 1_048_576;
+
+const OBJECT_PAGE_SIZE: usize = 512;
+const MAX_DISTINCT_REVEAL_ATTEMPTS: usize = 8;
+
+/// Grouping mode for post-scan exports (`JSONL` and `CSV`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExportGroupBy {
+    /// Emit one record per finding occurrence (default).
+    #[default]
+    Occurrence,
+    /// Emit one aggregated record per distinct normalized value (`--group-by value`).
+    Value,
+}
+
+impl ExportGroupBy {
+    /// Returns the canonical lowercase string identifier for this grouping mode.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Occurrence => "occurrence",
+            Self::Value => "value",
+        }
+    }
+}
+
+impl fmt::Display for ExportGroupBy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ExportGroupBy {
+    type Err = ExportError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let trimmed = s.trim();
+        if trimmed.eq_ignore_ascii_case("occurrence") {
+            Ok(Self::Occurrence)
+        } else if trimmed.eq_ignore_ascii_case("value") {
+            Ok(Self::Value)
+        } else {
+            Err(ExportError::InvalidFormat(format!("group-by '{trimmed}'")))
+        }
+    }
+}
+
+/// On-demand reveal dependencies passed when `--reveal-on-export` is enabled.
+#[derive(Clone, Copy)]
+pub struct RevealOnExportContext<'a> {
+    /// Active detector and user-signature catalog.
+    pub catalog: &'a dyn DetectorCatalog,
+    /// Master key lookup backend used to verify `value_hmac`.
+    pub keys: &'a dyn KeyLookup,
+    /// Format-aware locator resolver (e.g. `FormatLocatorResolver` or `FlatFileLocatorResolver`).
+    pub resolver: &'a dyn LocatorResolver,
+    /// Optional external plugin validator host.
+    pub custom_validator: Option<&'a dyn CustomValidator>,
+}
+
+impl fmt::Debug for RevealOnExportContext<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RevealOnExportContext")
+            .field("resolver", &self.resolver.resolver_name())
+            .field("has_custom_validator", &self.custom_validator.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Configuration for post-scan exports (`export_scan_to_writer` / `export_scan_to_path`).
+#[derive(Clone)]
+pub struct PostScanExportOptions<'a> {
+    /// Target export format (`jsonl`, `csv`, `sarif`, `html`, `xlsx`).
+    pub format: ExportFormat,
+    /// Grouping mode (`Occurrence` or `Value` for `--group-by value`).
+    pub group_by: ExportGroupBy,
+    /// Project Fluent localizer (`en` / `ru`).
+    pub localizer: Localizer,
+    /// Loaded packs used to localize detector names and descriptions.
+    pub packs: &'a [Pack],
+    /// Prepend UTF-8 BOM `\u{FEFF}` to `CSV` output (for Excel compatibility).
+    pub excel_bom: bool,
+    /// Emit raw matched values (`false` by default — `0` raw PII and `0` `value_hmac`).
+    pub include_raw_values: bool,
+    /// Optional live reveal context when `--reveal-on-export` is enabled.
+    pub reveal_on_export: Option<RevealOnExportContext<'a>>,
+    /// Maximum **total** rows per `XLSX` `Findings` worksheet, **including the 1 header row**.
+    ///
+    /// Clamped to `2..=XLSX_MAX_ROWS_PER_SHEET` (`1_048_576`). When reached, remaining findings
+    /// continue automatically on `Findings (2)`, `Findings (3)`, ... with repeated headers.
+    pub xlsx_max_rows_per_sheet: u32,
+    /// Tool version string emitted in `SARIF` `tool.driver.version`.
+    pub tool_version: String,
+}
+
+impl Default for PostScanExportOptions<'_> {
+    fn default() -> Self {
+        Self {
+            format: ExportFormat::Jsonl,
+            group_by: ExportGroupBy::Occurrence,
+            localizer: Localizer::default(),
+            packs: &[],
+            excel_bom: false,
+            include_raw_values: false,
+            reveal_on_export: None,
+            xlsx_max_rows_per_sheet: XLSX_MAX_ROWS_PER_SHEET,
+            tool_version: String::from(env!("CARGO_PKG_VERSION")),
+        }
+    }
+}
+
+impl fmt::Debug for PostScanExportOptions<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PostScanExportOptions")
+            .field("format", &self.format)
+            .field("group_by", &self.group_by)
+            .field("localizer", &self.localizer)
+            .field("packs_len", &self.packs.len())
+            .field("excel_bom", &self.excel_bom)
+            .field("include_raw_values", &self.include_raw_values)
+            .field("reveal_on_export", &self.reveal_on_export)
+            .field("xlsx_max_rows_per_sheet", &self.xlsx_max_rows_per_sheet)
+            .field("tool_version", &self.tool_version)
+            .finish()
+    }
+}
+
+/// Exports a persisted scan from [`ScanStore`] to any `Write + Send` sink.
+pub fn export_scan_to_writer<W: Write + Send>(
+    store: &ScanStore,
+    writer: W,
+    options: &PostScanExportOptions<'_>,
+) -> Result<(), ExportError> {
+    let meta = validate_export_preconditions(store, options)?;
+    match options.format {
+        ExportFormat::Jsonl => jsonl::write_post_scan_jsonl(store, &meta, writer, options),
+        ExportFormat::Csv => csv::write_post_scan_csv(store, &meta, writer, options),
+        ExportFormat::Sarif => sarif::write_post_scan_sarif(store, &meta, writer, options),
+        ExportFormat::Html => html::write_post_scan_html(store, &meta, writer, options),
+        ExportFormat::Xlsx => xlsx::write_post_scan_xlsx(store, &meta, writer, options),
+    }
+}
+
+/// Atomically exports a persisted scan from [`ScanStore`] to `path`.
+pub fn export_scan_to_path(
+    store: &ScanStore,
+    path: &Path,
+    options: &PostScanExportOptions<'_>,
+) -> Result<(), ExportError> {
+    let _ = validate_export_preconditions(store, options)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !parent.exists() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let tmp = NamedTempFile::new_in(parent)?;
+    {
+        let mut buf_writer = BufWriter::new(tmp.reopen()?);
+        export_scan_to_writer(store, &mut buf_writer, options)?;
+        buf_writer.flush()?;
+    }
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)
+        .map_err(|err| ExportError::Io(err.error))?;
+    Ok(())
+}
+
+fn validate_export_preconditions(
+    store: &ScanStore,
+    options: &PostScanExportOptions<'_>,
+) -> Result<ScanMeta, ExportError> {
+    let meta = store.meta();
+    if options.include_raw_values {
+        if !meta.include_raw_values && options.reveal_on_export.is_none() {
+            return Err(ExportError::RawValuesNotPersisted(
+                options.localizer.t("cli-hint-reveal-on-export"),
+            ));
+        }
+        if let Some(ctx) = &options.reveal_on_export
+            && ctx.keys.lookup_key(&meta.key_id).is_none()
+        {
+            return Err(ExportError::KeyUnavailable(hex_encode(&meta.key_id)));
+        }
+    }
+
+    if matches!(options.format, ExportFormat::Jsonl | ExportFormat::Csv)
+        && options.group_by == ExportGroupBy::Value
+        && meta.status != ScanLifecycleState::Completed
+    {
+        return Err(ExportError::PausedDistinctUnavailable(
+            DistinctStreamError::NotFinalized,
+        ));
+    }
+
+    Ok(meta)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[usize::from(b >> 4)] as char);
+        out.push(HEX[usize::from(b & 0x0F)] as char);
+    }
+    out
+}
+
+/// Converts a canonical `file://` URI produced by `ads-flow` into a local [`PathBuf`]
+/// **without** URL-unescaping.
+#[must_use]
+pub(crate) fn parse_file_uri_to_path(uri: &str) -> Option<PathBuf> {
+    if let Some(mut rest) = uri.strip_prefix("file://") {
+        if rest.starts_with("localhost/") {
+            rest = &rest["localhost".len()..];
+        }
+        if rest.is_empty() {
+            return None;
+        }
+        let bytes = rest.as_bytes();
+        if bytes[0] == b'/' {
+            if bytes.len() >= 3
+                && bytes[1].is_ascii_alphabetic()
+                && bytes[2] == b':'
+                && (bytes.len() == 3 || bytes[3] == b'/')
+            {
+                let drive_path = &rest[1..];
+                #[cfg(windows)]
+                return Some(PathBuf::from(drive_path.replace('/', r"\")));
+                #[cfg(not(windows))]
+                return Some(PathBuf::from(drive_path));
+            }
+            return Some(PathBuf::from(rest));
+        }
+        if bytes.len() >= 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes.len() == 2 || bytes[2] == b'/')
+        {
+            #[cfg(windows)]
+            return Some(PathBuf::from(rest.replace('/', r"\")));
+            #[cfg(not(windows))]
+            return Some(PathBuf::from(rest));
+        }
+        #[cfg(windows)]
+        return Some(PathBuf::from(format!(r"\\{}", rest.replace('/', r"\"))));
+        #[cfg(not(windows))]
+        return Some(PathBuf::from(format!("//{rest}")));
+    }
+
+    if uri.is_empty() || uri.contains("://") {
+        return None;
+    }
+
+    Some(PathBuf::from(uri))
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ManifestDetectorMeta {
+    pub(crate) key: String,
+    pub(crate) name: String,
+    pub(crate) description: Option<String>,
+    pub(crate) category: String,
+    pub(crate) jurisdiction: Option<String>,
+    pub(crate) severity: Severity,
+}
+
+#[derive(Debug)]
+pub(crate) struct ManifestMetaTable {
+    entries: Vec<ManifestDetectorMeta>,
+    by_id: HashMap<DetectorId, usize>,
+    by_key: HashMap<String, usize>,
+}
+
+pub(crate) struct ResolvedDetectorMeta<'a> {
+    pub(crate) key: &'a str,
+    pub(crate) name: String,
+    pub(crate) category: &'a str,
+    pub(crate) jurisdiction: Option<&'a str>,
+}
+
+impl ManifestMetaTable {
+    pub(crate) fn build(meta: &ScanMeta, packs: &[Pack], localizer: &Localizer) -> Self {
+        let total = meta.detector_manifest.len();
+        let mut entries = Vec::with_capacity(total);
+        let mut by_id = HashMap::with_capacity(total);
+        let mut by_key = HashMap::with_capacity(total);
+
+        for det in &meta.detector_manifest {
+            let idx = entries.len();
+            let name = localizer.detector_name(packs, &det.key);
+            let description = localizer.detector_description(packs, &det.key);
+            by_id.insert(det.detector_id, idx);
+            by_key.insert(det.key.clone(), idx);
+            entries.push(ManifestDetectorMeta {
+                key: det.key.clone(),
+                name,
+                description,
+                category: det.category.clone(),
+                jurisdiction: det.jurisdiction.clone(),
+                severity: det.severity,
+            });
+        }
+
+        Self {
+            entries,
+            by_id,
+            by_key,
+        }
+    }
+
+    pub(crate) fn sarif_rules(&self) -> Vec<SarifRule<'_>> {
+        self.entries
+            .iter()
+            .map(|det| SarifRule {
+                id: &det.key,
+                name: &det.name,
+                short_description: SarifMessage { text: &det.name },
+                full_description: det.description.as_deref().map(|text| SarifMessage { text }),
+                default_configuration: SarifDefaultConfiguration {
+                    level: severity_to_sarif_level(det.severity),
+                },
+                properties: SarifRuleProperties {
+                    category: &det.category,
+                    jurisdiction: det.jurisdiction.as_deref(),
+                    severity: det.severity,
+                },
+            })
+            .collect()
+    }
+
+    pub(crate) fn resolve<'a>(
+        &'a self,
+        detector_id: DetectorId,
+        detector_key: &'a str,
+        packs: &[Pack],
+        localizer: &Localizer,
+    ) -> ResolvedDetectorMeta<'a> {
+        if !detector_key.is_empty()
+            && let Some(&idx) = self.by_key.get(detector_key)
+        {
+            let entry = &self.entries[idx];
+            return ResolvedDetectorMeta {
+                key: &entry.key,
+                name: entry.name.clone(),
+                category: &entry.category,
+                jurisdiction: entry.jurisdiction.as_deref(),
+            };
+        }
+        if let Some(&idx) = self.by_id.get(&detector_id) {
+            let entry = &self.entries[idx];
+            if detector_key.is_empty() || entry.key == detector_key {
+                return ResolvedDetectorMeta {
+                    key: &entry.key,
+                    name: entry.name.clone(),
+                    category: &entry.category,
+                    jurisdiction: entry.jurisdiction.as_deref(),
+                };
+            }
+        }
+        ResolvedDetectorMeta {
+            key: detector_key,
+            name: localizer.detector_name(packs, detector_key),
+            category: "",
+            jurisdiction: None,
+        }
+    }
+}
+
+pub(crate) fn for_each_affected_object<F>(store: &ScanStore, mut f: F) -> Result<(), ExportError>
+where
+    F: FnMut(&ObjectRow, Option<&ObjectScanSummary>) -> Result<(), ExportError>,
+{
+    let filter = ObjectFilter {
+        statuses: vec![ObjectStatus::Affected],
+        ..ObjectFilter::default()
+    };
+    let mut offset = 0usize;
+    loop {
+        let resp = store.query_objects(&ObjectPageRequest {
+            filter: filter.clone(),
+            sort: ObjectSort::ObjectIdAsc,
+            offset,
+            limit: OBJECT_PAGE_SIZE,
+            anchor_object_id: None,
+            include_facets: false,
+        });
+        if resp.rows.is_empty() {
+            break;
+        }
+        for row in &resp.rows {
+            let summary = store.object_summary(row.object_id);
+            f(row, summary.as_ref())?;
+        }
+        offset = offset.saturating_add(resp.rows.len());
+        if u64::try_from(offset).unwrap_or(u64::MAX) >= resp.total_matches {
+            break;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn for_each_affected_finding<F>(store: &ScanStore, mut f: F) -> Result<(), ExportError>
+where
+    F: FnMut(&ObjectRow, Option<&ObjectScanSummary>, &FindingRecord) -> Result<(), ExportError>,
+{
+    for_each_affected_object(store, |row, summary| {
+        let findings = store.read_object_findings(row.object_id)?;
+        for finding in &findings {
+            f(row, summary, finding)?;
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn completed_distinct_count(store: &ScanStore, meta: &ScanMeta) -> Option<u64> {
+    if meta.status != ScanLifecycleState::Completed {
+        return None;
+    }
+    store.distinct_stats().ok().map(|d| d.total_distinct_values)
+}
+
+pub(crate) fn resolve_finding_raw_value(
+    meta: &ScanMeta,
+    obj_encoding: Option<&str>,
+    detector_key: &str,
+    finding: &FindingRecord,
+    options: &PostScanExportOptions<'_>,
+) -> (Option<String>, Option<RevealExportStatus>) {
+    if !options.include_raw_values {
+        return (None, None);
+    }
+
+    if meta.include_raw_values
+        && let Some(raw) = &finding.raw_value
+    {
+        let status = options
+            .reveal_on_export
+            .as_ref()
+            .map(|_| RevealExportStatus::Revealed);
+        return (Some(raw.clone()), status);
+    }
+
+    let Some(ctx) = &options.reveal_on_export else {
+        return (None, None);
+    };
+
+    let Some(path) = parse_file_uri_to_path(&finding.locator.source_uri) else {
+        return (None, Some(RevealExportStatus::UnsupportedLocator));
+    };
+
+    let mut req = ResolveLocatorRequest::new(
+        &path,
+        &finding.locator,
+        detector_key,
+        meta.key_id,
+        finding.value_hmac,
+    );
+    req.encoding = obj_encoding.map(str::to_owned);
+    req.context_radius_chars = 0;
+    req.custom_validator = ctx.custom_validator;
+
+    let outcome = ctx.resolver.resolve(&req, ctx.catalog, ctx.keys);
+    let (raw, status) = map_resolve_outcome(outcome, &path, &finding.locator);
+    (raw, Some(status))
+}
+
+fn map_resolve_outcome(
+    outcome: ResolveOutcome,
+    path: &Path,
+    locator: &Locator,
+) -> (Option<String>, RevealExportStatus) {
+    match outcome {
+        ResolveOutcome::Resolved(span) => match span.status {
+            SpanVerifyStatus::Verified => (
+                Some(span.matched_value.to_string()),
+                RevealExportStatus::Revealed,
+            ),
+            SpanVerifyStatus::ValueChanged => (None, RevealExportStatus::ValueChanged),
+            SpanVerifyStatus::BoundaryBroken => (None, RevealExportStatus::BoundaryBroken),
+            SpanVerifyStatus::NotAMatch => {
+                if let Some((start, end)) = extract_flat_file_range(locator)
+                    && let Ok(meta) = fs::metadata(path)
+                    && (start > end || end > meta.len())
+                {
+                    return (None, RevealExportStatus::OutOfBounds);
+                }
+                (None, RevealExportStatus::ValueChanged)
+            }
+            SpanVerifyStatus::UnverifiedPluginError => {
+                (None, RevealExportStatus::UnsupportedDetector)
+            }
+        },
+        ResolveOutcome::UnsupportedLocator => (None, RevealExportStatus::UnsupportedLocator),
+        ResolveOutcome::UnsupportedDetector | ResolveOutcome::DetectorNotFound => {
+            (None, RevealExportStatus::UnsupportedDetector)
+        }
+        ResolveOutcome::KeyUnavailable => (None, RevealExportStatus::KeyUnavailable),
+        ResolveOutcome::IoError(_) => match fs::metadata(path) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                (None, RevealExportStatus::SourceMissing)
+            }
+            _ => (None, RevealExportStatus::IoError),
+        },
+    }
+}
+
+pub(crate) fn resolve_distinct_raw_value(
+    store: &ScanStore,
+    meta: &ScanMeta,
+    distinct: &StoredDistinctValue,
+    table: &ManifestMetaTable,
+    options: &PostScanExportOptions<'_>,
+) -> Result<(Option<String>, Option<RevealExportStatus>), ExportError> {
+    if !options.include_raw_values {
+        return Ok((None, None));
+    }
+
+    let mut fallback_status = None;
+    let mut attempts = 0usize;
+    for row_id in &distinct.object_row_ids {
+        if attempts >= MAX_DISTINCT_REVEAL_ATTEMPTS {
+            break;
+        }
+        let Some(object_id) = store.row_id_to_object_id(row_id) else {
+            continue;
+        };
+        let findings = store.read_object_findings(object_id)?;
+        let encoding = store
+            .object_summary(object_id)
+            .and_then(|summary| summary.encoding);
+
+        let exact_matches = findings.iter().filter(|f| {
+            f.value_hmac == distinct.value_hmac && f.detector_id == distinct.detector_id
+        });
+        let any_hmac_matches = findings
+            .iter()
+            .filter(|f| f.value_hmac == distinct.value_hmac);
+        let candidates: Vec<&FindingRecord> = {
+            let v: Vec<&FindingRecord> = exact_matches.collect();
+            if v.is_empty() {
+                any_hmac_matches.collect()
+            } else {
+                v
+            }
+        };
+
+        for finding in candidates {
+            if attempts >= MAX_DISTINCT_REVEAL_ATTEMPTS {
+                break;
+            }
+            attempts += 1;
+            let resolved = table.resolve(
+                finding.detector_id,
+                &finding.detector_key,
+                options.packs,
+                &options.localizer,
+            );
+            let detector_key = if finding.detector_key.is_empty() {
+                resolved.key
+            } else {
+                finding.detector_key.as_str()
+            };
+            let (raw, status) = resolve_finding_raw_value(
+                meta,
+                encoding.as_deref(),
+                detector_key,
+                finding,
+                options,
+            );
+            if raw.is_some() {
+                return Ok((raw, status));
+            }
+            if fallback_status.is_none() {
+                fallback_status = status;
+            }
+            if options.reveal_on_export.is_none() {
+                return Ok((None, None));
+            }
+        }
+    }
+
+    if options.reveal_on_export.is_some() {
+        Ok((
+            None,
+            Some(fallback_status.unwrap_or(RevealExportStatus::SourceMissing)),
+        ))
+    } else {
+        Ok((None, None))
+    }
+}
+
+pub(crate) fn build_export_finding_dto(
+    meta: &ScanMeta,
+    row: &ObjectRow,
+    summary: Option<&ObjectScanSummary>,
+    finding: &FindingRecord,
+    table: &ManifestMetaTable,
+    options: &PostScanExportOptions<'_>,
+) -> ExportFindingDto {
+    let resolved = table.resolve(
+        finding.detector_id,
+        &finding.detector_key,
+        options.packs,
+        &options.localizer,
+    );
+    let detector_key = if finding.detector_key.is_empty() {
+        resolved.key
+    } else {
+        finding.detector_key.as_str()
+    };
+    let encoding = summary.and_then(|s| s.encoding.as_deref());
+    let (raw_value, reveal_status) =
+        resolve_finding_raw_value(meta, encoding, detector_key, finding, options);
+
+    ExportFindingDto {
+        object_id: finding.object_id,
+        source_uri: finding.locator.source_uri.clone(),
+        format: row.format.clone(),
+        detector_key: String::from(detector_key),
+        detector_name: resolved.name,
+        category: String::from(resolved.category),
+        jurisdiction: resolved.jurisdiction.map(String::from),
+        severity: finding.severity,
+        confidence_bp: finding.confidence_bp,
+        masked_preview: finding.masked_preview.as_str().to_owned(),
+        locator: format_locator(&finding.locator),
+        sanitized_context: finding.sanitized_context.clone(),
+        raw_value,
+        reveal_status,
+    }
+}
+
+pub(crate) fn build_export_distinct_dto(
+    store: &ScanStore,
+    meta: &ScanMeta,
+    distinct: &StoredDistinctValue,
+    table: &ManifestMetaTable,
+    options: &PostScanExportOptions<'_>,
+) -> Result<ExportDistinctValueDto, ExportError> {
+    let resolved = table.resolve(
+        distinct.detector_id,
+        &distinct.detector_key,
+        options.packs,
+        &options.localizer,
+    );
+    let detector_key = if distinct.detector_key.is_empty() {
+        resolved.key
+    } else {
+        distinct.detector_key.as_str()
+    };
+    let (raw_value, reveal_status) =
+        resolve_distinct_raw_value(store, meta, distinct, table, options)?;
+
+    Ok(ExportDistinctValueDto {
+        detector_key: String::from(detector_key),
+        detector_name: resolved.name,
+        category: String::from(resolved.category),
+        severity: distinct.severity,
+        masked_preview: distinct.masked_preview.as_str().to_owned(),
+        total_count: distinct.total_count,
+        affected_object_count: distinct.affected_object_count,
+        raw_value,
+        reveal_status,
+    })
+}

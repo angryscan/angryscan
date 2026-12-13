@@ -241,9 +241,15 @@ fn sample_card_finding(object_id: u64, uri: &str, segments: Vec<LocatorSegment>)
 
 #[test]
 fn format_parsing_and_stream_rejection_for_html_and_xlsx() {
-    assert_eq!("jsonl".parse::<ExportFormat>().unwrap(), ExportFormat::Jsonl);
+    assert_eq!(
+        "jsonl".parse::<ExportFormat>().unwrap(),
+        ExportFormat::Jsonl
+    );
     assert_eq!("CSV".parse::<ExportFormat>().unwrap(), ExportFormat::Csv);
-    assert_eq!("sarif".parse::<ExportFormat>().unwrap(), ExportFormat::Sarif);
+    assert_eq!(
+        "sarif".parse::<ExportFormat>().unwrap(),
+        ExportFormat::Sarif
+    );
     assert_eq!("html".parse::<ExportFormat>().unwrap(), ExportFormat::Html);
     assert_eq!("XLSX".parse::<ExportFormat>().unwrap(), ExportFormat::Xlsx);
 
@@ -394,7 +400,8 @@ fn streaming_jsonl_excludes_value_hmac_and_respects_include_raw_values() {
             "file:///tmp/cards.txt",
             vec![LocatorSegment::FileByteRange { start: 10, end: 29 }],
         );
-        let mut summary = ObjectScanSummary::new(1, "file:///tmp/cards.txt", ObjectStatus::Affected);
+        let mut summary =
+            ObjectScanSummary::new(1, "file:///tmp/cards.txt", ObjectStatus::Affected);
         summary.occurrence_count = 1;
         summary.format = Some(String::from("text"));
         w.emit_batch(FindingBatch::new(vec![finding], vec![summary], vec![]))
@@ -459,10 +466,9 @@ fn streaming_csv_localizes_headers_adds_bom_and_escapes_formulas() {
     let (_, hmac_hex) = sample_hmac();
     let raw_pan = "4276-3800-1234-5679";
 
-    for (locale, expected_detector_col, expected_severity) in [
-        ("en", "Detector", "High"),
-        ("ru", "Детектор", "Высокий"),
-    ] {
+    for (locale, expected_detector_col, expected_severity) in
+        [("en", "Detector", "High"), ("ru", "Детектор", "Высокий")]
+    {
         let localizer = Localizer::new(locale);
         let (writer, buf) = SharedBufferWriter::new();
         let config = StreamingExportConfig {
@@ -525,9 +531,8 @@ fn streaming_sarif_is_valid_with_rules_encoded_uri_byte_region_and_logical_locat
         excel_bom: false,
         tool_version: String::from("0.1.0-test"),
     };
-    let sink =
-        StreamingExportSink::new(Box::new(writer), &plan, &packs, Arc::clone(&gov), config)
-            .unwrap();
+    let sink = StreamingExportSink::new(Box::new(writer), &plan, &packs, Arc::clone(&gov), config)
+        .unwrap();
 
     let mut w = sink.open_worker_writer(0).unwrap();
     let f1 = sample_card_finding(
@@ -803,4 +808,188 @@ fn multithreaded_streaming_export_with_plugin_faults_and_empty_sarif() {
     sink.close();
     assert!(sink.open_worker_writer(0).is_err());
     assert!(sink.finalize().is_err());
+}
+
+fn build_pack_with_card_labels(name_en: &str, name_ru: &str, desc_en: &str, desc_ru: &str) -> Pack {
+    let sk = SigningKey::from_bytes(&[9u8; 32]);
+    let dicts = InMemoryDictionaryProvider::new();
+
+    let scoring = ScoringConfig {
+        prior: -2.0,
+        report_threshold: 0.5,
+        pattern_llr: 4.5,
+        field_weights: BTreeMap::new(),
+        context_weights: BTreeMap::new(),
+        left_ctx: 0,
+        right_ctx: 0,
+        full_cell_llr: 0.0,
+        field_token_weights: BTreeMap::new(),
+        peer_detector_weights: BTreeMap::new(),
+        high_recall_threshold: None,
+    };
+    let boundary = BoundaryRule::symmetric(BoundarySpec::Digit);
+    let normalizer = Normalizer::DigitsOnly;
+    let validators: Vec<ValidatorSpec> = Vec::new();
+    let recognizer = RecognizerSpec::Regex;
+    let mask_val = ciborium::Value::serialized(&MaskConfig {
+        strategy: MaskStrategy::PreserveFormat,
+        keep_first: 4,
+        keep_last: 4,
+        mask_char: '*',
+    })
+    .unwrap();
+
+    let card_det = cbor!({
+        "key" => "payment.card",
+        "version" => "1.0.0",
+        "severity" => "high",
+        "category" => "financial",
+        "jurisdiction" => "global",
+        "pattern" => r"(?:\d[ -]?){16}",
+        "capabilities_required" => [],
+        "boundary" => ciborium::Value::serialized(&boundary).unwrap(),
+        "normalizer" => ciborium::Value::serialized(&normalizer).unwrap(),
+        "normalizer_version" => 1u64,
+        "validators" => ciborium::Value::serialized(&validators).unwrap(),
+        "recognizer" => ciborium::Value::serialized(&recognizer).unwrap(),
+        "scoring" => ciborium::Value::serialized(&scoring).unwrap(),
+        "mask_default" => mask_val
+    })
+    .unwrap();
+
+    let mut locales = BTreeMap::new();
+    locales.insert(
+        "en",
+        format!("detector-payment-card-name = {name_en}\ndetector-payment-card-description = {desc_en}\n"),
+    );
+    locales.insert(
+        "ru",
+        format!("detector-payment-card-name = {name_ru}\ndetector-payment-card-description = {desc_ru}\n"),
+    );
+
+    let payload = cbor!({
+        "pack_id" => "ads.test.override",
+        "pack_version" => "1.0.0",
+        "min_engine_abi" => 1u64,
+        "detectors" => [card_det],
+        "dictionaries" => ciborium::Value::serialized(&dicts).unwrap(),
+        "locales" => locales
+    })
+    .unwrap();
+
+    let mut cbor_bytes = Vec::new();
+    ciborium::into_writer(&payload, &mut cbor_bytes).unwrap();
+    let compressed = compress_to_vec(cbor_bytes.as_slice(), CompressionLevel::Fastest);
+
+    let vk = sk.verifying_key();
+    let key_id = compute_pack_key_id(vk.as_bytes());
+    let mut header = Vec::with_capacity(64);
+    header.extend_from_slice(ADSPACK_MAGIC);
+    header.extend_from_slice(&64u32.to_le_bytes());
+    header.extend_from_slice(&0u32.to_le_bytes());
+    header.extend_from_slice(&key_id);
+    header.extend_from_slice(&(cbor_bytes.len() as u64).to_le_bytes());
+    header.extend_from_slice(&(compressed.len() as u64).to_le_bytes());
+
+    let mut sign_input = Vec::with_capacity(header.len() + compressed.len());
+    sign_input.extend_from_slice(&header);
+    sign_input.extend_from_slice(&compressed);
+    let sig = sk.sign(&sign_input);
+
+    let mut pack_bytes = Vec::with_capacity(sign_input.len() + 64);
+    pack_bytes.extend_from_slice(&header);
+    pack_bytes.extend_from_slice(&sig.to_bytes());
+    pack_bytes.extend_from_slice(&compressed);
+
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(vk.as_bytes()).unwrap();
+    Pack::from_bytes(&pack_bytes, &trust, &PackLoadLimits::default()).unwrap()
+}
+
+#[test]
+fn f1_source_pack_localization_takes_precedence_over_fallback_packs() {
+    let source_pack = Arc::new(load_test_pack());
+    let fallback_pack = build_pack_with_card_labels(
+        "Fallback Card",
+        "Резервная карта",
+        "Fallback desc",
+        "Резервное описание",
+    );
+    let plan = DetectionPlan::from_sources_with_options(
+        [(ads_pack::PackSourceKind::Builtin, source_pack)],
+        &BTreeSet::new(),
+        &PlanOptions::default(),
+    )
+    .unwrap();
+    let gov = test_governor();
+    let (writer, buf) = SharedBufferWriter::new();
+    let sink = StreamingExportSink::new(
+        Box::new(writer),
+        &plan,
+        &[fallback_pack],
+        gov,
+        StreamingExportConfig {
+            format: StreamExportFormat::Sarif,
+            localizer: Localizer::new("ru"),
+            ..StreamingExportConfig::default()
+        },
+    )
+    .unwrap();
+    sink.finalize().unwrap();
+    let sarif: serde_json::Value = serde_json::from_slice(&buf.lock().unwrap()).unwrap();
+    let rule = &sarif["runs"][0]["tool"]["driver"]["rules"][0];
+    assert_eq!(rule["shortDescription"]["text"], "Банковская карта");
+    assert_eq!(
+        rule["fullDescription"]["text"],
+        "Выявляет 16-значные номера банковских карт."
+    );
+}
+
+#[test]
+fn f2_csv_context_header_matches_russian_subtag_only() {
+    let (plan, packs) = build_test_plan();
+    let gov = test_governor();
+
+    for (locale, expected_ctx) in [
+        ("run", "Context"),
+        ("ru-RU", "Контекст"),
+        ("ru", "Контекст"),
+    ] {
+        let (writer, buf) = SharedBufferWriter::new();
+        let sink = StreamingExportSink::new(
+            Box::new(writer),
+            &plan,
+            &packs,
+            Arc::clone(&gov),
+            StreamingExportConfig {
+                format: StreamExportFormat::Csv,
+                localizer: Localizer::new(locale),
+                ..StreamingExportConfig::default()
+            },
+        )
+        .unwrap();
+        sink.finalize().unwrap();
+        let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        let header = text.lines().next().unwrap();
+        assert!(
+            header.ends_with(&format!(",{expected_ctx}")),
+            "locale={locale} produced unexpected header: {header}"
+        );
+    }
+}
+
+#[test]
+fn f3_percent_encode_sarif_uri_preserves_authority_colon_and_at() {
+    assert_eq!(
+        percent_encode_sarif_uri("https://user@example.com:8443/my folder/file #1.txt"),
+        "https://user@example.com:8443/my%20folder/file%20%231.txt"
+    );
+    assert_eq!(
+        percent_encode_sarif_uri("s3://bucket-name/folder with spaces/a:b.csv"),
+        "s3://bucket-name/folder%20with%20spaces/a%3Ab.csv"
+    );
+    assert_eq!(
+        percent_encode_sarif_uri("http://localhost:8080"),
+        "http://localhost:8080"
+    );
 }

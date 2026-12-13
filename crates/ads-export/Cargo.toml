@@ -18,8 +18,11 @@ ads-reveal = { version = "0.1.0", path = "../ads-reveal" }
 ads-sink = { version = "0.1.0", path = "../ads-sink" }
 ads-store = { version = "0.1.0", path = "../ads-store" }
 ads-types = { version = "0.1.0", path = "../ads-types" }
+ads-validate = { version = "0.1.0", path = "../ads-validate" }
+rust_xlsxwriter = { version = "0.96", features = ["constant_memory"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+tempfile = "3"
 zeroize = "1.9"
 
 [dev-dependencies]
@@ -27,11 +30,9 @@ ads-extract = { version = "0.1.0", path = "../ads-extract" }
 ads-flow = { version = "0.1.0", path = "../ads-flow" }
 ads-mask = { version = "0.1.0", path = "../ads-mask" }
 ads-pattern = { version = "0.1.0", path = "../ads-pattern" }
-ads-validate = { version = "0.1.0", path = "../ads-validate" }
 ciborium = "0.2"
 ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "std", "zeroize"] }
 ruzstd = "0.9"
-tempfile = "3"
 
 [lints]
 workspace = true

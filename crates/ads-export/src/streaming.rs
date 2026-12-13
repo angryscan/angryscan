@@ -15,18 +15,14 @@ use ads_sink::{
     aggregate_plugin_faults,
 };
 use ads_types::{DetectorId, PluginFaultSummary, Severity};
-use serde::Serialize;
 
 use crate::dto::ExportFindingDto;
 use crate::error::{ExportError, ExportFormat, StreamExportFormat};
 use crate::format_util::{
-    SarifLocation, format_locator, localized_severity, locator_to_sarif_location,
-    severity_to_sarif_level, write_csv_row,
+    SarifDefaultConfiguration, SarifMessage, SarifResult, SarifResultProperties, SarifRule,
+    SarifRuleProperties, csv_context_header, format_locator, localized_severity,
+    locator_to_sarif_location, severity_to_sarif_level, write_csv_row, write_sarif_stream_prefix,
 };
-
-const SARIF_SCHEMA_URL: &str = "https://json.schemastore.org/sarif-2.1.0.json";
-const SARIF_VERSION: &str = "2.1.0";
-const SARIF_TOOL_NAME: &str = "Angry Data Scanner";
 
 /// Configuration for [`StreamingExportSink`].
 #[derive(Debug, Clone)]
@@ -81,22 +77,22 @@ impl DetectorMetaTable {
 
         for resolved in pack_detectors {
             let key = resolved.detector.key.clone();
-            let name = packs
-                .iter()
-                .find_map(|pack| pack.detector_name(localizer.locale(), &key))
+            let name = resolved
+                .source_pack
+                .detector_name(localizer.locale(), &key)
                 .or_else(|| {
-                    resolved
-                        .source_pack
-                        .detector_name(localizer.locale(), &key)
+                    packs
+                        .iter()
+                        .find_map(|pack| pack.detector_name(localizer.locale(), &key))
                 })
                 .unwrap_or_else(|| key.clone());
-            let description = packs
-                .iter()
-                .find_map(|pack| pack.detector_description(localizer.locale(), &key))
+            let description = resolved
+                .source_pack
+                .detector_description(localizer.locale(), &key)
                 .or_else(|| {
-                    resolved
-                        .source_pack
-                        .detector_description(localizer.locale(), &key)
+                    packs
+                        .iter()
+                        .find_map(|pack| pack.detector_description(localizer.locale(), &key))
                 });
             let jurisdiction = if resolved.detector.jurisdiction.is_empty() {
                 None
@@ -169,72 +165,6 @@ struct ResolvedMeta<'a> {
     jurisdiction: Option<&'a str>,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SarifMessage<'a> {
-    text: &'a str,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SarifDefaultConfiguration {
-    level: &'static str,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SarifRuleProperties<'a> {
-    category: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    jurisdiction: Option<&'a str>,
-    severity: Severity,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SarifRule<'a> {
-    id: &'a str,
-    name: &'a str,
-    short_description: SarifMessage<'a>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    full_description: Option<SarifMessage<'a>>,
-    default_configuration: SarifDefaultConfiguration,
-    properties: SarifRuleProperties<'a>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SarifDriver<'a> {
-    name: &'a str,
-    version: &'a str,
-    rules: Vec<SarifRule<'a>>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SarifResultProperties<'a> {
-    object_id: u64,
-    category: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    jurisdiction: Option<&'a str>,
-    confidence_bp: u16,
-    masked_preview: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    sanitized_context: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    raw_value: Option<&'a str>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SarifResult<'a> {
-    rule_id: &'a str,
-    level: &'static str,
-    message: SarifMessage<'a>,
-    locations: [SarifLocation; 1],
-    properties: SarifResultProperties<'a>,
-}
-
 struct SinkState {
     writer: BufWriter<Box<dyn Write + Send>>,
     closed: bool,
@@ -305,14 +235,6 @@ fn map_pool_error(err: &PoolError) -> SinkError {
     }
 }
 
-fn csv_context_header(localizer: &Localizer) -> &'static str {
-    if localizer.locale().starts_with("ru") {
-        "Контекст"
-    } else {
-        "Context"
-    }
-}
-
 fn write_csv_header<W: Write>(
     writer: &mut W,
     config: &StreamingExportConfig,
@@ -352,10 +274,7 @@ fn write_sarif_prefix<W: Write>(
             id: &det.key,
             name: &det.name,
             short_description: SarifMessage { text: &det.name },
-            full_description: det
-                .description
-                .as_deref()
-                .map(|text| SarifMessage { text }),
+            full_description: det.description.as_deref().map(|text| SarifMessage { text }),
             default_configuration: SarifDefaultConfiguration {
                 level: severity_to_sarif_level(det.severity),
             },
@@ -367,19 +286,7 @@ fn write_sarif_prefix<W: Write>(
         })
         .collect();
 
-    let driver = SarifDriver {
-        name: SARIF_TOOL_NAME,
-        version: &config.tool_version,
-        rules,
-    };
-
-    write!(
-        writer,
-        "{{\"$schema\":\"{SARIF_SCHEMA_URL}\",\"version\":\"{SARIF_VERSION}\",\"runs\":[{{\"tool\":{{\"driver\":"
-    )?;
-    serde_json::to_writer(&mut *writer, &driver)?;
-    writer.write_all(b"},\"results\":[")?;
-    Ok(())
+    write_sarif_stream_prefix(writer, &config.tool_version, rules)
 }
 
 fn merge_fault_into(map: &mut BTreeMap<String, PluginFaultSummary>, fault: &PluginFaultSummary) {
@@ -408,7 +315,9 @@ impl SinkCore {
         finding: &FindingRecord,
         format: Option<String>,
     ) -> Result<(), SinkError> {
-        let resolved = self.meta.resolve(finding.detector_id, &finding.detector_key);
+        let resolved = self
+            .meta
+            .resolve(finding.detector_id, &finding.detector_key);
         let detector_key = if finding.detector_key.is_empty() {
             resolved.key
         } else {
@@ -487,6 +396,7 @@ impl SinkCore {
                         masked_preview: finding.masked_preview.as_str(),
                         sanitized_context: finding.sanitized_context.as_deref(),
                         raw_value,
+                        reveal_status: None,
                     },
                 };
                 serde_json::to_writer(&mut state.writer, &sarif_result)
@@ -676,8 +586,7 @@ impl StreamingExportSink {
         format: ExportFormat,
         mut config: StreamingExportConfig,
     ) -> Result<Self, ExportError> {
-        let stream_format =
-            StreamExportFormat::try_from_with_localizer(format, &config.localizer)?;
+        let stream_format = StreamExportFormat::try_from_with_localizer(format, &config.localizer)?;
         config.format = stream_format;
         Self::with_telemetry(writer, plan, packs, governor, telemetry, config)
     }
