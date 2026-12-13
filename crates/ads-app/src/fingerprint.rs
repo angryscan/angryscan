@@ -1,0 +1,382 @@
+//! Deterministic canonical `plan_fingerprint` calculation and `DetectionPlan` manifest helpers.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use ads_config::{ScanProfileConfig, UserSignatureConfig};
+use ads_detect::{DetectionPlan, PlanOptions, ScanProfile, UserSigBoundary, UserSignature};
+use ads_pack::{MaskConfig, OverlayResolver, Pack, PackSourceKind, ResolvedDetector};
+use ads_store::DetectorManifestEntry;
+use ads_types::{DetectorId, NORMALIZER_VERSION_V1, Normalizer};
+use sha2::{Digest, Sha256};
+
+use crate::error::AppError;
+
+const PLAN_FINGERPRINT_DOMAIN: &[u8] = b"ads.v1.plan_fingerprint\0";
+
+/// Converts a [`ScanProfileConfig`] into [`PlanOptions`] for [`DetectionPlan`] compilation,
+/// filtering `user_signatures` by `disabled_categories` (`"user_signature"`) and `min_severity`.
+///
+/// Note: pack detector exclusions for `disabled_categories` and `min_severity` require inspecting
+/// the loaded packs via [`plan_options_for_sources`].
+#[must_use]
+pub fn plan_options_from_profile(profile: &ScanProfileConfig) -> PlanOptions {
+    let user_sigs_disabled = profile
+        .disabled_categories
+        .iter()
+        .any(|c| c == "user_signature");
+    let user_signatures = if user_sigs_disabled {
+        Vec::new()
+    } else {
+        profile
+            .user_signatures
+            .iter()
+            .filter(|sig| {
+                profile
+                    .min_severity
+                    .is_none_or(|min| sig.severity >= min)
+            })
+            .map(UserSignatureConfig::to_user_signature)
+            .collect()
+    };
+    PlanOptions {
+        include_keys: profile.enabled_detectors.clone(),
+        exclude_keys: profile.disabled_detectors.clone(),
+        include_categories: profile.enabled_categories.clone(),
+        include_jurisdictions: profile.enabled_jurisdictions.clone(),
+        user_signatures,
+    }
+}
+
+/// Resolves [`PlanOptions`] from `profile` against `sources`, expanding `profile.disabled_categories`
+/// and `profile.min_severity` into `PlanOptions.exclude_keys` for winning pack detectors.
+pub fn plan_options_for_sources(
+    profile: &ScanProfileConfig,
+    sources: &[(PackSourceKind, Arc<Pack>)],
+    host_capabilities: &BTreeSet<String>,
+) -> Result<PlanOptions, AppError> {
+    let mut options = plan_options_from_profile(profile);
+    if profile.disabled_categories.is_empty() && profile.min_severity.is_none() {
+        return Ok(options);
+    }
+
+    let catalog = OverlayResolver::resolve(sources.iter().cloned(), host_capabilities)
+        .map_err(ads_detect::DetectError::from)?;
+    let mut excluded: BTreeSet<String> = options.exclude_keys.into_iter().collect();
+    for resolved in catalog.detectors() {
+        let det = &resolved.detector;
+        let cat_disabled = profile
+            .disabled_categories
+            .iter()
+            .any(|c| c == &det.category);
+        let below_min = profile.min_severity.is_some_and(|min| det.severity < min);
+        if cat_disabled || below_min {
+            excluded.insert(det.key.clone());
+        }
+    }
+    options.exclude_keys = excluded.into_iter().collect();
+    Ok(options)
+}
+
+/// Builds the [`DetectorManifestEntry`] snapshot persisted in `ScanMeta` for a compiled [`DetectionPlan`].
+#[must_use]
+pub fn detector_manifest_from_plan(plan: &DetectionPlan) -> Vec<DetectorManifestEntry> {
+    let mut entries =
+        Vec::with_capacity(plan.detectors().len() + plan.user_signatures().len());
+
+    for resolved in plan.detectors() {
+        let det = &resolved.detector;
+        entries.push(DetectorManifestEntry {
+            detector_id: resolved.id,
+            key: det.key.clone(),
+            category: det.category.clone(),
+            severity: det.severity,
+            jurisdiction: (!det.jurisdiction.is_empty()).then(|| det.jurisdiction.clone()),
+            normalizer: det.normalizer,
+            normalizer_version: det.normalizer_version,
+        });
+    }
+
+    for sig in plan.user_signatures() {
+        let Some(detector_id) = plan.find_detector(&sig.key) else {
+            continue;
+        };
+        let normalizer = if sig.case_insensitive {
+            Normalizer::UnicodeLowerCollapseWs
+        } else {
+            Normalizer::Raw
+        };
+        entries.push(DetectorManifestEntry {
+            detector_id,
+            key: sig.key.clone(),
+            category: String::from("user_signature"),
+            severity: sig.severity,
+            jurisdiction: None,
+            normalizer,
+            normalizer_version: NORMALIZER_VERSION_V1,
+        });
+    }
+
+    entries
+}
+
+/// Computes a deterministic 32-byte SHA-256 fingerprint over the canonical representation of:
+/// - `scan_profile` (`Balanced` vs `HighRecall`)
+/// - sorted active packs (`pack_id`, `version`, `key_id`, `is_untrusted`)
+/// - active detectors (rules, patterns, boundaries, normalizers, validators, scoring weights, masks)
+/// - canonicalized `PlanOptions` (`include_keys`, `exclude_keys`, `include_categories`, `include_jurisdictions`)
+/// - sorted canonical `user_signatures`
+#[must_use]
+pub fn compute_plan_fingerprint(
+    plan: &DetectionPlan,
+    options: &PlanOptions,
+    scan_profile: ScanProfile,
+) -> [u8; 32] {
+    compute_plan_fingerprint_internal(plan, options, scan_profile, &[], None)
+}
+
+/// Computes a deterministic 32-byte SHA-256 fingerprint incorporating `profile.disabled_categories`
+/// and `profile.min_severity` in addition to [`compute_plan_fingerprint`].
+#[must_use]
+pub fn compute_profile_plan_fingerprint(
+    plan: &DetectionPlan,
+    options: &PlanOptions,
+    profile: &ScanProfileConfig,
+) -> [u8; 32] {
+    compute_plan_fingerprint_internal(
+        plan,
+        options,
+        profile.scan_profile.into(),
+        &profile.disabled_categories,
+        profile.min_severity,
+    )
+}
+
+fn compute_plan_fingerprint_internal(
+    plan: &DetectionPlan,
+    options: &PlanOptions,
+    scan_profile: ScanProfile,
+    disabled_categories: &[String],
+    min_severity: Option<ads_types::Severity>,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(PLAN_FINGERPRINT_DOMAIN);
+
+    // 1. ScanProfile
+    hash_u8(
+        &mut hasher,
+        match scan_profile {
+            ScanProfile::Balanced => 0,
+            ScanProfile::HighRecall => 1,
+        },
+    );
+
+    // 2. Sorted unique active packs
+    let mut active_packs: Vec<(&str, String, &[u8; 32], bool)> = Vec::new();
+    let mut seen_pack_ptrs = BTreeSet::new();
+    for resolved in plan.detectors() {
+        let ptr = Arc::as_ptr(&resolved.source_pack) as usize;
+        if seen_pack_ptrs.insert(ptr) {
+            let p: &Pack = &resolved.source_pack;
+            active_packs.push((
+                p.pack_id(),
+                p.pack_version().to_string(),
+                p.key_id(),
+                p.is_untrusted(),
+            ));
+        }
+    }
+    active_packs.sort_by(|a, b| {
+        a.0.cmp(b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(b.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    active_packs.dedup();
+    hash_usize(&mut hasher, active_packs.len());
+    for (pack_id, version, key_id, is_untrusted) in active_packs {
+        hash_str(&mut hasher, pack_id);
+        hash_str(&mut hasher, &version);
+        hasher.update(key_id);
+        hash_bool(&mut hasher, is_untrusted);
+    }
+
+    // 3. Sorted active detectors
+    let mut detectors: Vec<&ResolvedDetector> = plan.detectors().iter().collect();
+    detectors.sort_by(|a, b| a.detector.key.cmp(&b.detector.key));
+    hash_usize(&mut hasher, detectors.len());
+    for resolved in detectors {
+        hash_resolved_detector(&mut hasher, resolved);
+    }
+
+    // 4. Canonical PlanOptions filters + profile category/severity bounds
+    hash_sorted_strings(&mut hasher, &options.include_keys);
+    hash_sorted_strings(&mut hasher, &options.exclude_keys);
+    hash_sorted_strings(&mut hasher, &options.include_categories);
+    hash_sorted_strings(&mut hasher, &options.include_jurisdictions);
+    hash_sorted_strings(&mut hasher, disabled_categories);
+    match min_severity {
+        Some(sev) => {
+            hash_u8(&mut hasher, 1);
+            hash_u16(&mut hasher, sev.as_u16());
+        }
+        None => hash_u8(&mut hasher, 0),
+    }
+
+    // 5. Canonical sorted user signatures (both from plan and options to remain invariant-safe)
+    let mut plan_sigs: Vec<&UserSignature> = plan.user_signatures().iter().collect();
+    plan_sigs.sort_by(|a, b| a.key.cmp(&b.key));
+    hash_usize(&mut hasher, plan_sigs.len());
+    for sig in plan_sigs {
+        hash_user_signature(&mut hasher, sig);
+    }
+
+    let mut opt_sigs: Vec<&UserSignature> = options.user_signatures.iter().collect();
+    opt_sigs.sort_by(|a, b| a.key.cmp(&b.key));
+    hash_usize(&mut hasher, opt_sigs.len());
+    for sig in opt_sigs {
+        hash_user_signature(&mut hasher, sig);
+    }
+
+    hasher.finalize().into()
+}
+
+fn hash_resolved_detector(hasher: &mut Sha256, resolved: &ResolvedDetector) {
+    let det = &resolved.detector;
+    hash_str(hasher, &det.key);
+    hash_str(hasher, &det.version.to_string());
+    hash_u16(hasher, det.severity.as_u16());
+    hash_str(hasher, &det.category);
+    hash_str(hasher, &det.jurisdiction);
+    hash_sorted_strings(hasher, &det.tags);
+
+    hash_bool(hasher, det.pattern.is_pcre2());
+    hash_str(hasher, det.pattern.raw_pattern());
+    hash_usize(hasher, det.pattern.max_match_bytes());
+    hash_sorted_strings(hasher, &det.capabilities_required);
+
+    hash_json(hasher, &det.boundary);
+    hash_json(hasher, &det.normalizer);
+    hash_u16(hasher, det.normalizer_version);
+    hash_json(hasher, &det.validators);
+    hash_json(hasher, &det.recognizer);
+    hash_scoring(hasher, &det.scoring);
+    hash_mask_config(hasher, &det.mask_default);
+
+    // Owning pack identity
+    hash_str(hasher, resolved.source_pack.pack_id());
+    hash_str(hasher, &resolved.source_pack.pack_version().to_string());
+    hasher.update(resolved.source_pack.key_id());
+    hash_bool(hasher, resolved.source_pack.is_untrusted());
+}
+
+fn hash_scoring(hasher: &mut Sha256, scoring: &ads_pack::ScoringConfig) {
+    hash_f64(hasher, scoring.prior);
+    hash_f64(hasher, scoring.report_threshold);
+    hash_f64(hasher, scoring.pattern_llr);
+    hash_weight_map(hasher, &scoring.field_weights);
+    hash_weight_map(hasher, &scoring.context_weights);
+    hash_usize(hasher, scoring.left_ctx);
+    hash_usize(hasher, scoring.right_ctx);
+    hash_f64(hasher, scoring.full_cell_llr);
+    hash_weight_map(hasher, &scoring.field_token_weights);
+    hash_weight_map(hasher, &scoring.peer_detector_weights);
+    match scoring.high_recall_threshold {
+        Some(v) => {
+            hash_u8(hasher, 1);
+            hash_f64(hasher, v);
+        }
+        None => hash_u8(hasher, 0),
+    }
+}
+
+fn hash_weight_map(hasher: &mut Sha256, map: &BTreeMap<String, f64>) {
+    hash_usize(hasher, map.len());
+    for (k, &v) in map {
+        hash_str(hasher, k);
+        hash_f64(hasher, v);
+    }
+}
+
+fn hash_user_signature(hasher: &mut Sha256, sig: &UserSignature) {
+    hash_str(hasher, &sig.key);
+    hash_str(hasher, &sig.literal);
+    hash_u16(hasher, sig.severity.as_u16());
+    hash_u8(
+        hasher,
+        match sig.boundary_mode {
+            UserSigBoundary::Substring => 0,
+            UserSigBoundary::WordPrefix => 1,
+            UserSigBoundary::WholeWord => 2,
+        },
+    );
+    hash_bool(hasher, sig.case_insensitive);
+    hash_mask_config(hasher, &sig.mask_default);
+}
+
+fn hash_mask_config(hasher: &mut Sha256, mask: &MaskConfig) {
+    hash_json(hasher, mask);
+}
+
+fn hash_sorted_strings(hasher: &mut Sha256, items: &[String]) {
+    let mut sorted: Vec<&str> = items.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    hash_usize(hasher, sorted.len());
+    for s in sorted {
+        hash_str(hasher, s);
+    }
+}
+
+fn hash_json<T: serde::Serialize>(hasher: &mut Sha256, value: &T) {
+    let bytes = serde_json::to_vec(value).unwrap_or_default();
+    hash_usize(hasher, bytes.len());
+    hasher.update(&bytes);
+}
+
+fn hash_str(hasher: &mut Sha256, s: &str) {
+    hash_usize(hasher, s.len());
+    hasher.update(s.as_bytes());
+}
+
+fn hash_usize(hasher: &mut Sha256, v: usize) {
+    hash_u64(hasher, u64::try_from(v).unwrap_or(u64::MAX));
+}
+
+fn hash_u64(hasher: &mut Sha256, v: u64) {
+    hasher.update(v.to_le_bytes());
+}
+
+fn hash_u16(hasher: &mut Sha256, v: u16) {
+    hasher.update(v.to_le_bytes());
+}
+
+fn hash_u8(hasher: &mut Sha256, v: u8) {
+    hasher.update([v]);
+}
+
+fn hash_bool(hasher: &mut Sha256, v: bool) {
+    hash_u8(hasher, u8::from(v));
+}
+
+fn hash_f64(hasher: &mut Sha256, v: f64) {
+    let canonical = if v == 0.0 { 0.0f64.to_bits() } else { v.to_bits() };
+    hash_u64(hasher, canonical);
+}
+
+/// Helper resolving `detector_key` from a `FindingRecord` with manifest and plan fallbacks.
+#[must_use]
+pub(crate) fn resolve_detector_key<'a>(
+    finding_key: &'a str,
+    detector_id: DetectorId,
+    manifest: &'a [DetectorManifestEntry],
+    plan: &'a DetectionPlan,
+) -> &'a str {
+    if !finding_key.is_empty() {
+        return finding_key;
+    }
+    if let Some(entry) = manifest.iter().find(|e| e.detector_id == detector_id) {
+        return entry.key.as_str();
+    }
+    plan.detector_key(detector_id).unwrap_or("")
+}

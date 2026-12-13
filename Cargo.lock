@@ -3,6 +3,38 @@
 version = 4
 
 [[package]]
+name = "ads-app"
+version = "0.1.0"
+dependencies = [
+ "ads-config",
+ "ads-detect",
+ "ads-export",
+ "ads-extract",
+ "ads-flow",
+ "ads-mask",
+ "ads-mem",
+ "ads-pack",
+ "ads-reveal",
+ "ads-sink",
+ "ads-store",
+ "ads-types",
+ "ads-validate",
+ "arc-swap",
+ "ciborium",
+ "crossbeam-channel",
+ "ed25519-dalek",
+ "encoding_rs",
+ "hex",
+ "ruzstd",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "zeroize",
+]
+
+[[package]]
 name = "ads-capi"
 version = "0.1.0"
 dependencies = [

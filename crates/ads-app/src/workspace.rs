@@ -1,0 +1,575 @@
+//! Workspace initialization, `KeyStore`, `Localizer`, and hot-reloadable `ArcSwap<DetectionPlan>`.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::io::ErrorKind;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+
+use ads_config::{
+    ConfigError, DEFAULT_PORTABLE_DIR, DEFAULT_SCAN_PROFILE_ID, Localizer, LoadedPacks,
+    PackDiscoveryOptions, PackDiscoveryOrigin, PackLoadWarning, ScanProfileConfig,
+    WorkspaceConfig, WorkspaceMode, WorkspacePaths, WorkspaceStore,
+};
+use ads_detect::{DetectionPlan, PlanOptions, ScanProfile};
+use ads_pack::{Pack, PackSourceKind};
+use ads_reveal::{
+    KeyLookup, KeyProviderResult, KeyProviderWarning, KeySource, KeyStore, LedgerMasterKey,
+    OsKeystoreBackend,
+};
+use arc_swap::ArcSwap;
+use zeroize::Zeroizing;
+
+use crate::error::AppError;
+use crate::fingerprint::{compute_profile_plan_fingerprint, plan_options_for_sources};
+
+/// Thread-safe [`KeyLookup`] registry backed by [`ads_reveal::KeyStore`].
+#[derive(Debug, Clone)]
+pub struct WorkspaceKeyRegistry {
+    inner: Arc<RwLock<KeyStore>>,
+}
+
+impl WorkspaceKeyRegistry {
+    /// Creates an empty [`WorkspaceKeyRegistry`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(KeyStore::new())),
+        }
+    }
+
+    /// Inserts or replaces a [`LedgerMasterKey`] under its `key_id`.
+    pub fn insert(&self, key: LedgerMasterKey) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.insert(key);
+    }
+
+    /// Returns `true` if `key_id` is registered.
+    #[must_use]
+    pub fn contains(&self, key_id: &[u8; 32]) -> bool {
+        let guard = self.inner.read().unwrap_or_else(PoisonError::into_inner);
+        guard.contains(key_id)
+    }
+}
+
+impl Default for WorkspaceKeyRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KeyLookup for WorkspaceKeyRegistry {
+    fn lookup_key(&self, key_id: &[u8; 32]) -> Option<LedgerMasterKey> {
+        let guard = self.inner.read().unwrap_or_else(PoisonError::into_inner);
+        guard.lookup_key(key_id)
+    }
+}
+
+/// Options for opening a [`Workspace`].
+pub struct WorkspaceOpenOptions {
+    /// Workspace storage mode (`Portable` or `Installed`).
+    pub mode: WorkspaceMode,
+    /// Optional locale override (`"auto"`, `"ru"`, `"en"`, or BCP-47 tag); overrides `config.locale`.
+    pub locale_override: Option<String>,
+    /// Optional runtime passphrase when `config.key_provider` is `Passphrase`.
+    pub passphrase: Option<Zeroizing<String>>,
+    /// Optional `.adspack` discovery options.
+    pub pack_discovery: PackDiscoveryOptions,
+    /// Optional scan profile ID or path to a `.toml` profile file (defaults to `config.default_scan_profile`).
+    pub profile_selector: Option<String>,
+    /// Host capabilities passed to [`DetectionPlan`] overlay resolution.
+    pub host_capabilities: BTreeSet<String>,
+    /// Optional injected OS keystore backend (defaults to [`ads_reveal::SystemKeystoreBackend`]).
+    pub keystore_backend: Option<Box<dyn OsKeystoreBackend>>,
+    /// Whether to ensure workspace directories exist on open.
+    pub init_dirs: bool,
+}
+
+impl Default for WorkspaceOpenOptions {
+    fn default() -> Self {
+        Self {
+            mode: WorkspaceMode::Portable {
+                root: PathBuf::from(DEFAULT_PORTABLE_DIR),
+            },
+            locale_override: None,
+            passphrase: None,
+            pack_discovery: PackDiscoveryOptions::default(),
+            profile_selector: None,
+            host_capabilities: BTreeSet::new(),
+            keystore_backend: None,
+            init_dirs: false,
+        }
+    }
+}
+
+impl fmt::Debug for WorkspaceOpenOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkspaceOpenOptions")
+            .field("mode", &self.mode)
+            .field("locale_override", &self.locale_override)
+            .field("has_passphrase", &self.passphrase.is_some())
+            .field("pack_discovery", &self.pack_discovery)
+            .field("profile_selector", &self.profile_selector)
+            .field("host_capabilities", &self.host_capabilities)
+            .field("has_custom_keystore", &self.keystore_backend.is_some())
+            .field("init_dirs", &self.init_dirs)
+            .finish()
+    }
+}
+
+impl WorkspaceOpenOptions {
+    /// Creates default open options for a `Portable` workspace rooted at `root`.
+    #[must_use]
+    pub fn portable(root: impl Into<PathBuf>) -> Self {
+        Self {
+            mode: WorkspaceMode::Portable { root: root.into() },
+            ..Self::default()
+        }
+    }
+
+    /// Creates default open options from an explicit [`WorkspaceMode`].
+    #[must_use]
+    pub fn with_mode(mode: WorkspaceMode) -> Self {
+        Self {
+            mode,
+            ..Self::default()
+        }
+    }
+}
+
+/// Immutable snapshot of the compiled [`DetectionPlan`], loaded `.adspack` metadata,
+/// active profile, and `plan_fingerprint` published atomically as a single unit.
+#[derive(Debug)]
+pub struct LoadedPlanState {
+    /// Compiled immutable [`DetectionPlan`] matching `packs`, `profile`, and `plan_fingerprint`.
+    pub plan: Arc<DetectionPlan>,
+    /// Export-ready owned [`Pack`] instances matching the active compiled [`DetectionPlan`].
+    pub packs: Arc<Vec<Pack>>,
+    /// Filesystem paths from which `packs` were loaded.
+    pub source_paths: Vec<PathBuf>,
+    /// Discovery origin tier that supplied `packs`.
+    pub origin: PackDiscoveryOrigin,
+    /// Whether untrusted packs were permitted during discovery.
+    pub untrusted_packs_allowed: bool,
+    /// Sorted, deduplicated IDs of loaded untrusted packs (`pack.is_untrusted()`).
+    pub untrusted_pack_ids: Vec<String>,
+    /// Non-fatal warnings emitted during pack loading.
+    pub warnings: Vec<PackLoadWarning>,
+    /// Active [`ScanProfileConfig`].
+    pub profile: ScanProfileConfig,
+    /// Compiled [`PlanOptions`] used to build the active [`DetectionPlan`].
+    pub plan_options: PlanOptions,
+    /// Effective [`ScanProfile`] (`Balanced` or `HighRecall`).
+    pub scan_profile: ScanProfile,
+    /// Deterministic 32-byte SHA-256 fingerprint of the active plan, options, and profile.
+    pub plan_fingerprint: [u8; 32],
+}
+
+/// Central L2 workspace facade holding configuration, localization, keys, and a hot-reloadable
+/// `Arc<ArcSwap<DetectionPlan>>`.
+pub struct Workspace {
+    store: WorkspaceStore,
+    config: WorkspaceConfig,
+    localizer: Localizer,
+    keys: WorkspaceKeyRegistry,
+    active_key: LedgerMasterKey,
+    key_source: KeySource,
+    key_warning: Option<KeyProviderWarning>,
+    host_capabilities: BTreeSet<String>,
+    pack_discovery: RwLock<PackDiscoveryOptions>,
+    plan_swap: Arc<ArcSwap<DetectionPlan>>,
+    state_swap: Arc<ArcSwap<LoadedPlanState>>,
+    reload_lock: Mutex<()>,
+}
+
+impl fmt::Debug for Workspace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let state = self.state_swap.load();
+        f.debug_struct("Workspace")
+            .field("paths", self.store.paths())
+            .field("locale", &self.localizer.locale())
+            .field("key_source", &self.key_source)
+            .field("key_warning", &self.key_warning)
+            .field("packs_count", &state.packs.len())
+            .field("untrusted_packs_allowed", &state.untrusted_packs_allowed)
+            .field("untrusted_pack_ids", &state.untrusted_pack_ids)
+            .field("profile_id", &state.profile.id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Workspace {
+    /// Opens a `Portable` workspace rooted at `root` with default options.
+    pub fn open_portable(root: impl Into<PathBuf>) -> Result<Self, AppError> {
+        Self::open(WorkspaceOpenOptions::portable(root))
+    }
+
+    /// Opens a workspace with explicit [`WorkspaceOpenOptions`] and an injected [`OsKeystoreBackend`].
+    pub fn open_with_keystore(
+        mut options: WorkspaceOpenOptions,
+        keystore: Box<dyn OsKeystoreBackend>,
+    ) -> Result<Self, AppError> {
+        options.keystore_backend = Some(keystore);
+        Self::open(options)
+    }
+
+    /// Opens a workspace, loading config, localization, master key, scan profile, `.adspack`s,
+    /// and compiling the initial [`DetectionPlan`].
+    pub fn open(options: WorkspaceOpenOptions) -> Result<Self, AppError> {
+        let store = WorkspaceStore::from_mode(options.mode);
+        if options.init_dirs {
+            store.init_dirs()?;
+        }
+
+        let config = store.load_or_default_config()?;
+        let effective_locale = options
+            .locale_override
+            .as_deref()
+            .unwrap_or(&config.locale);
+        let localizer = Localizer::new(effective_locale);
+
+        let kp_config = config
+            .key_provider
+            .to_key_provider_config(store.paths(), options.passphrase.as_deref().map(String::as_str))?;
+        let KeyProviderResult {
+            master_key,
+            source: key_source,
+            warning: key_warning,
+        } = match options.keystore_backend.as_deref() {
+            Some(backend) => LedgerMasterKey::initialize(&kp_config, Some(backend))?,
+            None => LedgerMasterKey::initialize_with_system_keystore(&kp_config)?,
+        };
+
+        let keys = WorkspaceKeyRegistry::new();
+        keys.insert(master_key.clone());
+
+        let profile = load_effective_profile(
+            &store,
+            options.profile_selector.as_deref(),
+            &config.default_scan_profile,
+        )?;
+
+        let state = compile_plan_and_state(
+            &store,
+            &options.pack_discovery,
+            &options.host_capabilities,
+            profile,
+        )?;
+        let plan_swap = Arc::new(ArcSwap::from(Arc::clone(&state.plan)));
+
+        Ok(Self {
+            store,
+            config,
+            localizer,
+            keys,
+            active_key: master_key,
+            key_source,
+            key_warning,
+            host_capabilities: options.host_capabilities,
+            pack_discovery: RwLock::new(options.pack_discovery),
+            plan_swap,
+            state_swap: Arc::new(ArcSwap::from_pointee(state)),
+            reload_lock: Mutex::new(()),
+        })
+    }
+
+    /// Returns the underlying [`WorkspaceStore`].
+    #[must_use]
+    pub const fn store(&self) -> &WorkspaceStore {
+        &self.store
+    }
+
+    /// Returns the resolved [`WorkspacePaths`].
+    #[must_use]
+    pub const fn paths(&self) -> &WorkspacePaths {
+        self.store.paths()
+    }
+
+    /// Returns the loaded [`WorkspaceConfig`].
+    #[must_use]
+    pub const fn config(&self) -> &WorkspaceConfig {
+        &self.config
+    }
+
+    /// Returns the active [`Localizer`].
+    #[must_use]
+    pub const fn localizer(&self) -> &Localizer {
+        &self.localizer
+    }
+
+    /// Returns the thread-safe [`WorkspaceKeyRegistry`] (`impl KeyLookup`).
+    #[must_use]
+    pub const fn key_registry(&self) -> &WorkspaceKeyRegistry {
+        &self.keys
+    }
+
+    /// Inserts an additional [`LedgerMasterKey`] (for example from a historical scan) into the key registry.
+    pub fn register_key(&self, key: LedgerMasterKey) {
+        self.keys.insert(key);
+    }
+
+    /// Returns the active [`LedgerMasterKey`] for new scans.
+    #[must_use]
+    pub const fn active_key(&self) -> &LedgerMasterKey {
+        &self.active_key
+    }
+
+    /// Returns the 32-byte `key_id` of the active master key.
+    #[must_use]
+    pub const fn active_key_id(&self) -> &[u8; 32] {
+        self.active_key.key_id()
+    }
+
+    /// Returns the [`KeySource`] that supplied the active master key.
+    #[must_use]
+    pub const fn key_source(&self) -> KeySource {
+        self.key_source
+    }
+
+    /// Returns the optional [`KeyProviderWarning`] emitted on key initialization.
+    #[must_use]
+    pub const fn key_warning(&self) -> Option<KeyProviderWarning> {
+        self.key_warning
+    }
+
+    /// Returns the shared [`Arc<ArcSwap<DetectionPlan>>`] handle for lock-free hot-reload access.
+    #[must_use]
+    pub const fn plan_swap(&self) -> &Arc<ArcSwap<DetectionPlan>> {
+        &self.plan_swap
+    }
+
+    /// Returns an `Arc` clone of the currently active [`DetectionPlan`].
+    #[must_use]
+    pub fn plan(&self) -> Arc<DetectionPlan> {
+        Arc::clone(&self.state_swap.load().plan)
+    }
+
+    /// Returns an `Arc` clone of the currently active [`LoadedPlanState`].
+    #[must_use]
+    pub fn plan_state(&self) -> Arc<LoadedPlanState> {
+        self.state_swap.load_full()
+    }
+
+    /// Returns the currently loaded `.adspack` containers for localized reporting/export.
+    #[must_use]
+    pub fn packs(&self) -> Arc<Vec<Pack>> {
+        Arc::clone(&self.state_swap.load().packs)
+    }
+
+    /// Returns the active [`ScanProfileConfig`].
+    #[must_use]
+    pub fn active_profile(&self) -> ScanProfileConfig {
+        self.state_swap.load().profile.clone()
+    }
+
+    /// Returns the deterministic 32-byte SHA-256 `plan_fingerprint` of the active plan.
+    #[must_use]
+    pub fn plan_fingerprint(&self) -> [u8; 32] {
+        self.state_swap.load().plan_fingerprint
+    }
+
+    /// Returns warnings produced during the last `.adspack` discovery/load.
+    #[must_use]
+    pub fn pack_warnings(&self) -> Vec<PackLoadWarning> {
+        self.state_swap.load().warnings.clone()
+    }
+
+    /// Hot-reloads `.adspack` files using the workspace's current [`PackDiscoveryOptions`] and active
+    /// [`ScanProfileConfig`], atomically swapping the active [`DetectionPlan`] without restarting.
+    pub fn reload_packs(&self) -> Result<Arc<LoadedPlanState>, AppError> {
+        let _guard = self
+            .reload_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let discovery = self
+            .pack_discovery
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let profile = self.state_swap.load().profile.clone();
+        self.reload_inner(&discovery, profile)
+    }
+
+    /// Hot-reloads `.adspack` files with updated [`PackDiscoveryOptions`] and/or [`ScanProfileConfig`].
+    pub fn reload_plan(
+        &self,
+        pack_discovery: Option<PackDiscoveryOptions>,
+        profile_override: Option<ScanProfileConfig>,
+    ) -> Result<Arc<LoadedPlanState>, AppError> {
+        let _guard = self
+            .reload_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let discovery = match &pack_discovery {
+            Some(next) => next.clone(),
+            None => self
+                .pack_discovery
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+        };
+        let profile = match profile_override {
+            Some(p) => p,
+            None => self.state_swap.load().profile.clone(),
+        };
+        let next_state = self.reload_inner(&discovery, profile)?;
+        if let Some(next) = pack_discovery {
+            *self
+                .pack_discovery
+                .write()
+                .unwrap_or_else(PoisonError::into_inner) = next;
+        }
+        Ok(next_state)
+    }
+
+    /// Hot-reloads using a profile selector (`<id>` or `.toml` path).
+    pub fn reload_profile(&self, profile_selector: &str) -> Result<Arc<LoadedPlanState>, AppError> {
+        let profile = self.store.load_profile(profile_selector)?;
+        self.reload_plan(None, Some(profile))
+    }
+
+    fn reload_inner(
+        &self,
+        discovery: &PackDiscoveryOptions,
+        profile: ScanProfileConfig,
+    ) -> Result<Arc<LoadedPlanState>, AppError> {
+        let state =
+            compile_plan_and_state(&self.store, discovery, &self.host_capabilities, profile)?;
+        let next_state = Arc::new(state);
+        let next_plan = Arc::clone(&next_state.plan);
+        self.state_swap.store(Arc::clone(&next_state));
+        self.plan_swap.store(next_plan);
+        Ok(next_state)
+    }
+
+    /// Returns a [`crate::ScanView`] bound to this workspace.
+    #[must_use]
+    pub fn scan_view(&self) -> crate::ScanView<'_> {
+        crate::ScanView::new(self)
+    }
+
+    /// Returns a [`crate::RevealContextService`] bound to this workspace (tracking hot-reloaded plans).
+    #[must_use]
+    pub fn reveal_service(&self) -> crate::RevealContextService<'_> {
+        crate::RevealContextService::new(self)
+    }
+
+    /// Returns a [`crate::MaskService`] bound to this workspace (tracking hot-reloaded plans).
+    #[must_use]
+    pub fn mask_service(&self) -> crate::MaskService<'_> {
+        crate::MaskService::new(self)
+    }
+
+    /// Returns a [`crate::ExportService`] bound to this workspace.
+    #[must_use]
+    pub fn export_service(&self) -> crate::ExportService<'_> {
+        crate::ExportService::new(self)
+    }
+
+    pub(crate) fn scan_dir(&self, scan_ulid: &str) -> Result<PathBuf, AppError> {
+        let dir = self.store.paths().scan_dir(scan_ulid)?;
+        if !dir.join("meta.json").is_file() {
+            return Err(AppError::ScanNotFound {
+                scan_ulid: scan_ulid.to_owned(),
+            });
+        }
+        Ok(dir)
+    }
+}
+
+fn load_effective_profile(
+    store: &WorkspaceStore,
+    explicit_selector: Option<&str>,
+    default_profile_id: &str,
+) -> Result<ScanProfileConfig, AppError> {
+    if let Some(selector) = explicit_selector {
+        return Ok(store.load_profile(selector)?);
+    }
+
+    match store.load_profile(default_profile_id) {
+        Ok(profile) => Ok(profile),
+        Err(ConfigError::Io { source, .. })
+            if source.kind() == ErrorKind::NotFound
+                && default_profile_id == DEFAULT_SCAN_PROFILE_ID =>
+        {
+            Ok(ScanProfileConfig::default())
+        }
+        Err(err) => Err(AppError::Config(err)),
+    }
+}
+
+fn compile_plan_and_state(
+    store: &WorkspaceStore,
+    discovery: &PackDiscoveryOptions,
+    host_capabilities: &BTreeSet<String>,
+    profile: ScanProfileConfig,
+) -> Result<LoadedPlanState, AppError> {
+    let loaded = store.load_packs(discovery)?;
+    let export_packs = if loaded.source_paths.is_empty() {
+        Vec::new()
+    } else {
+        load_packs_for_export(store, discovery, &loaded.source_paths)?
+    };
+
+    let LoadedPacks {
+        packs,
+        source_paths,
+        origin,
+        untrusted_packs_allowed,
+        untrusted_pack_ids,
+        warnings,
+    } = loaded;
+
+    let sources: Vec<(PackSourceKind, Arc<Pack>)> = packs
+        .into_iter()
+        .map(|pack| (PackSourceKind::External, Arc::new(pack)))
+        .collect();
+
+    let plan_options = plan_options_for_sources(&profile, &sources, host_capabilities)?;
+    let scan_profile: ScanProfile = profile.scan_profile.into();
+    let plan = Arc::new(DetectionPlan::from_sources_with_options(
+        sources,
+        host_capabilities,
+        &plan_options,
+    )?);
+    let plan_fingerprint = compute_profile_plan_fingerprint(&plan, &plan_options, &profile);
+
+    Ok(LoadedPlanState {
+        plan,
+        packs: Arc::new(export_packs),
+        source_paths,
+        origin,
+        untrusted_packs_allowed,
+        untrusted_pack_ids,
+        warnings,
+        profile,
+        plan_options,
+        scan_profile,
+        plan_fingerprint,
+    })
+}
+
+fn load_packs_for_export(
+    store: &WorkspaceStore,
+    discovery: &PackDiscoveryOptions,
+    source_paths: &[PathBuf],
+) -> Result<Vec<Pack>, AppError> {
+    let trust_store = store.build_trust_store(&discovery.explicit_pubkeys)?;
+    let mut out = Vec::with_capacity(source_paths.len());
+    for path in source_paths {
+        let pack = if discovery.allow_untrusted_packs {
+            Pack::load_file_allow_untrusted(path, &trust_store, &discovery.limits)
+        } else {
+            Pack::load_file(path, &trust_store, &discovery.limits)
+        }
+        .map_err(|err| ConfigError::Pack {
+            path: Some(path.clone()),
+            source: err,
+        })?;
+        out.push(pack);
+    }
+    Ok(out)
+}
