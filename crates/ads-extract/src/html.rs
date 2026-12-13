@@ -644,6 +644,7 @@ impl<'a, 'b> HtmlExtractState<'a, 'b> {
                     locator_segments: loc,
                     base_offset: None,
                     encoding: Some(String::from("UTF-8")),
+                    offset_map: None,
                 })?;
             }
             table.set_headers(pending_headers);
@@ -840,6 +841,7 @@ impl<'a, 'b> HtmlExtractState<'a, 'b> {
                 locator_segments: loc,
                 base_offset: None,
                 encoding: Some(String::from("UTF-8")),
+                offset_map: None,
             })?;
         }
         if !fields_to_emit.is_empty() {
@@ -931,6 +933,7 @@ impl<'a, 'b> HtmlExtractState<'a, 'b> {
             locator_segments: loc,
             base_offset: None,
             encoding: Some(String::from("UTF-8")),
+            offset_map: None,
         })
     }
 
@@ -978,7 +981,7 @@ fn build_table_row_fields(
     fields
 }
 
-fn get_attr_ci(
+pub(crate) fn get_attr_ci(
     attrs: &BTreeMap<HtmlString, Spanned<HtmlString, usize>>,
     target_lower: &[u8],
 ) -> Option<String> {
@@ -990,7 +993,7 @@ fn get_attr_ci(
     None
 }
 
-fn attr_name_or_id(
+pub(crate) fn attr_name_or_id(
     attrs: &BTreeMap<HtmlString, Spanned<HtmlString, usize>>,
     fallback: &str,
 ) -> String {
@@ -1007,7 +1010,7 @@ fn attr_name_or_id(
     fallback.to_owned()
 }
 
-fn is_block_separator_tag(tag_lower: &str) -> bool {
+pub(crate) fn is_block_separator_tag(tag_lower: &str) -> bool {
     matches!(
         tag_lower,
         "p" | "div"
@@ -1034,7 +1037,7 @@ fn is_block_separator_tag(tag_lower: &str) -> bool {
     )
 }
 
-fn normalize_ws(input: &str) -> String {
+pub(crate) fn normalize_ws(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut prev_ws = true;
     for ch in input.chars() {

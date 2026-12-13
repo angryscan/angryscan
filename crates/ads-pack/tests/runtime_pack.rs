@@ -5,8 +5,8 @@ use ads_mask::{MaskConfig, MaskStrategy};
 use ads_pack::{
     ADSPACK_MAGIC, AnchorGroup, CURRENT_ENGINE_ABI, KeyError, OverlayDiagnostic, OverlayResolver,
     Pack, PackError, PackLoadLimits, PackSourceKind, RecognizerSpec, ScoringConfig, TokenAlphabet,
-    TokenRule, TrustStore, builtin_pubkey, builtin_pubkeys, compute_pack_key_id, parse_pubkey_hex,
-    parse_pubkeys_text,
+    TokenRule, TrustStore, builtin_pubkey, builtin_pubkeys, compute_pack_key_id, detector_ftl_slug,
+    parse_pubkey_hex, parse_pubkeys_text,
 };
 use ads_pattern::{BoundaryRule, BoundarySpec};
 use ads_types::{DetectorId, MAX_DETECTORS, Normalizer, Severity};
@@ -1572,4 +1572,355 @@ fn fst_set_member_cbor_backwards_compat_and_after_last_roundtrip() {
             negate: false,
         }]
     );
+}
+
+#[test]
+fn allow_untrusted_loads_unknown_key_and_marks_untrusted_while_strict_rejects() {
+    let sk1 = signing_key_from_byte(81);
+    let sk2_unknown = signing_key_from_byte(82);
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(sk1.verifying_key().as_bytes()).unwrap();
+
+    let det = pack_cbor_detector("ru.inn_12", "1.0.0", r"\d{12}", &[], None, 1, &[]);
+    let mut locales = BTreeMap::new();
+    locales.insert(
+        "ru",
+        "detector-ru-inn-12-name = ИНН (12 цифр)\ndetector-ru-inn-12-description = Индивидуальный номер налогоплательщика\n",
+    );
+    locales.insert(
+        "en",
+        "detector-ru-inn-12-name = Russian INN (12 digits)\ndetector-ru-inn-12-description = Russian taxpayer identification number\n",
+    );
+
+    let unknown_bytes = build_signed_pack_bytes(
+        &sk2_unknown,
+        "1.0.0",
+        &[det],
+        &InMemoryDictionaryProvider::default(),
+        &locales,
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let unknown_path = dir.path().join("unknown.adspack");
+    std::fs::write(&unknown_path, &unknown_bytes).unwrap();
+
+    assert!(matches!(
+        Pack::from_bytes(&unknown_bytes, &trust, &PackLoadLimits::default()).unwrap_err(),
+        PackError::UnknownSigningKey(_)
+    ));
+    assert!(matches!(
+        Pack::load_file(&unknown_path, &trust, &PackLoadLimits::default()).unwrap_err(),
+        PackError::UnknownSigningKey(_)
+    ));
+
+    let pack_bytes =
+        Pack::from_bytes_allow_untrusted(&unknown_bytes, &trust, &PackLoadLimits::default())
+            .unwrap();
+    assert!(pack_bytes.is_untrusted());
+    assert_eq!(
+        pack_bytes.detector_name("ru", "ru.inn_12").as_deref(),
+        Some("ИНН (12 цифр)")
+    );
+    assert_eq!(
+        pack_bytes
+            .detector_description("en", "ru.inn_12")
+            .as_deref(),
+        Some("Russian taxpayer identification number")
+    );
+
+    let pack_file =
+        Pack::load_file_allow_untrusted(&unknown_path, &trust, &PackLoadLimits::default()).unwrap();
+    assert!(pack_file.is_untrusted());
+    assert_eq!(
+        pack_file.detector_name("en", "ru.inn_12").as_deref(),
+        Some("Russian INN (12 digits)")
+    );
+}
+
+#[test]
+fn allow_untrusted_verifies_known_key_strictly_and_marks_trusted() {
+    let sk1 = signing_key_from_byte(83);
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(sk1.verifying_key().as_bytes()).unwrap();
+
+    let det = pack_cbor_detector("ru.snils", "1.0.0", r"\d{11}", &[], None, 1, &[]);
+    let valid_k1 = build_signed_pack_bytes(
+        &sk1,
+        "1.0.0",
+        &[det],
+        &InMemoryDictionaryProvider::default(),
+        &BTreeMap::new(),
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let valid_path = dir.path().join("k1.adspack");
+    std::fs::write(&valid_path, &valid_k1).unwrap();
+
+    let strict_pack = Pack::from_bytes(&valid_k1, &trust, &PackLoadLimits::default()).unwrap();
+    assert!(!strict_pack.is_untrusted());
+
+    let allow_bytes_pack =
+        Pack::from_bytes_allow_untrusted(&valid_k1, &trust, &PackLoadLimits::default()).unwrap();
+    assert!(!allow_bytes_pack.is_untrusted());
+
+    let allow_file_pack =
+        Pack::load_file_allow_untrusted(&valid_path, &trust, &PackLoadLimits::default()).unwrap();
+    assert!(!allow_file_pack.is_untrusted());
+
+    // Tampered payload signed with known key K1 must still fail with InvalidSignature!
+    let mut tampered = valid_k1;
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0xFF;
+    let tampered_path = dir.path().join("k1_tampered.adspack");
+    std::fs::write(&tampered_path, &tampered).unwrap();
+
+    assert!(matches!(
+        Pack::from_bytes_allow_untrusted(&tampered, &trust, &PackLoadLimits::default())
+            .unwrap_err(),
+        PackError::InvalidSignature
+    ));
+    assert!(matches!(
+        Pack::load_file_allow_untrusted(&tampered_path, &trust, &PackLoadLimits::default())
+            .unwrap_err(),
+        PackError::InvalidSignature
+    ));
+}
+
+#[test]
+fn allow_untrusted_enforces_limits_and_abi_for_unknown_key() {
+    let sk1 = signing_key_from_byte(84);
+    let sk2_unknown = signing_key_from_byte(85);
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(sk1.verifying_key().as_bytes()).unwrap();
+
+    let det = pack_cbor_detector("ru.inn", "1.0.0", r"\d{12}", &[], None, 1, &[]);
+    let valid_k2 = build_signed_pack_bytes(
+        &sk2_unknown,
+        "1.0.0",
+        std::slice::from_ref(&det),
+        &InMemoryDictionaryProvider::default(),
+        &BTreeMap::new(),
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let valid_k2_path = dir.path().join("k2.adspack");
+    std::fs::write(&valid_k2_path, &valid_k2).unwrap();
+
+    // compressed_len > max_compressed_pack_bytes -> PackTooLarge
+    let small_compressed_limits = PackLoadLimits {
+        max_compressed_pack_bytes: 16,
+        ..PackLoadLimits::default()
+    };
+    assert!(matches!(
+        Pack::from_bytes_allow_untrusted(&valid_k2, &trust, &small_compressed_limits).unwrap_err(),
+        PackError::PackTooLarge { .. }
+    ));
+    assert!(matches!(
+        Pack::load_file_allow_untrusted(&valid_k2_path, &trust, &small_compressed_limits)
+            .unwrap_err(),
+        PackError::PackTooLarge { .. }
+    ));
+
+    // min_engine_abi = 2 -> UnsupportedEngineAbi
+    let dicts = ciborium::Value::serialized(&InMemoryDictionaryProvider::default()).unwrap();
+    let locales = ciborium::Value::serialized(&BTreeMap::<&str, &str>::new()).unwrap();
+    let future_payload = cbor!({
+        "pack_id" => "untrusted.future",
+        "pack_version" => "2.0.0",
+        "min_engine_abi" => 2,
+        "detectors" => [det],
+        "dictionaries" => dicts,
+        "locales" => locales
+    })
+    .unwrap();
+    let mut future_cbor = Vec::new();
+    ciborium::into_writer(&future_payload, &mut future_cbor).unwrap();
+    let future_compressed = compress_to_vec(future_cbor.as_slice(), CompressionLevel::Fastest);
+    let future_k2 = sign_adspack_container(
+        &sk2_unknown,
+        &[],
+        0,
+        None,
+        None,
+        &future_compressed,
+        future_cbor.len() as u64,
+    );
+    let future_k2_path = dir.path().join("k2_abi2.adspack");
+    std::fs::write(&future_k2_path, &future_k2).unwrap();
+
+    assert!(matches!(
+        Pack::from_bytes_allow_untrusted(&future_k2, &trust, &PackLoadLimits::default())
+            .unwrap_err(),
+        PackError::UnsupportedEngineAbi {
+            required: 2,
+            supported: 1
+        }
+    ));
+    assert!(matches!(
+        Pack::load_file_allow_untrusted(&future_k2_path, &trust, &PackLoadLimits::default())
+            .unwrap_err(),
+        PackError::UnsupportedEngineAbi {
+            required: 2,
+            supported: 1
+        }
+    ));
+}
+
+#[test]
+fn allow_untrusted_enforces_framing_and_decompression_for_unknown_key() {
+    let sk1 = signing_key_from_byte(84);
+    let sk2_unknown = signing_key_from_byte(85);
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(sk1.verifying_key().as_bytes()).unwrap();
+
+    let det = pack_cbor_detector("ru.inn", "1.0.0", r"\d{12}", &[], None, 1, &[]);
+    let cbor = build_cbor_payload(
+        "1.0.0",
+        &[det],
+        &InMemoryDictionaryProvider::default(),
+        &BTreeMap::new(),
+    );
+    let compressed = compress_to_vec(cbor.as_slice(), CompressionLevel::Fastest);
+    let valid_k2 = sign_adspack_container(
+        &sk2_unknown,
+        &[],
+        0,
+        None,
+        None,
+        &compressed,
+        cbor.len() as u64,
+    );
+    let dir = tempfile::tempdir().unwrap();
+
+    assert!(matches!(
+        Pack::from_bytes_allow_untrusted(
+            &valid_k2[..valid_k2.len() - 1],
+            &trust,
+            &PackLoadLimits::default()
+        )
+        .unwrap_err(),
+        PackError::Truncated
+    ));
+
+    let mut trailing = valid_k2.clone();
+    trailing.push(0x00);
+    let trailing_path = dir.path().join("k2_trailing.adspack");
+    std::fs::write(&trailing_path, &trailing).unwrap();
+    assert!(matches!(
+        Pack::from_bytes_allow_untrusted(&trailing, &trust, &PackLoadLimits::default())
+            .unwrap_err(),
+        PackError::TrailingBytes
+    ));
+    assert!(matches!(
+        Pack::load_file_allow_untrusted(&trailing_path, &trust, &PackLoadLimits::default())
+            .unwrap_err(),
+        PackError::TrailingBytes
+    ));
+
+    let mut bad_flags = valid_k2;
+    bad_flags[12..16].copy_from_slice(&1u32.to_le_bytes());
+    assert!(matches!(
+        Pack::from_bytes_allow_untrusted(&bad_flags, &trust, &PackLoadLimits::default())
+            .unwrap_err(),
+        PackError::UnsupportedFlags(1)
+    ));
+
+    let wrong_uncompressed_len = sign_adspack_container(
+        &sk2_unknown,
+        &[],
+        0,
+        Some(cbor.len() as u64 + 1),
+        None,
+        &compressed,
+        0,
+    );
+    assert!(matches!(
+        Pack::from_bytes_allow_untrusted(
+            &wrong_uncompressed_len,
+            &trust,
+            &PackLoadLimits::default()
+        )
+        .unwrap_err(),
+        PackError::LengthMismatch { .. }
+    ));
+
+    let tiny_decomp_limits = PackLoadLimits {
+        max_decompressed_pack_bytes: 16,
+        ..PackLoadLimits::default()
+    };
+    let valid_k2_bomb =
+        sign_adspack_container(&sk2_unknown, &[], 0, Some(10), None, &compressed, 10);
+    assert!(matches!(
+        Pack::from_bytes_allow_untrusted(&valid_k2_bomb, &trust, &tiny_decomp_limits).unwrap_err(),
+        PackError::PackTooLarge { .. }
+    ));
+}
+
+#[test]
+fn detector_ftl_slug_and_runtime_detector_localization_without_compiler() {
+    assert_eq!(detector_ftl_slug("ru.inn_12"), "ru-inn-12");
+    assert_eq!(detector_ftl_slug("card.pan"), "card-pan");
+    assert_eq!(detector_ftl_slug("simple"), "simple");
+
+    let sk = signing_key_from_byte(86);
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(sk.verifying_key().as_bytes()).unwrap();
+
+    let det_inn = pack_cbor_detector("ru.inn_12", "1.0.0", r"\d{12}", &[], None, 1, &[]);
+    let det_card = pack_cbor_detector("card.pan", "1.0.0", r"\d{16}", &[], None, 1, &[]);
+
+    let mut locales = BTreeMap::new();
+    locales.insert(
+        "ru",
+        "detector-ru-inn-12-name = ИНН (12)\ndetector-ru-inn-12-description = Описание ИНН\n",
+    );
+    locales.insert(
+        "en",
+        "detector-ru-inn-12-name = INN (12)\ndetector-ru-inn-12-description = INN description\ndetector-card-pan-name = Card PAN\ndetector-card-pan-description = Bank card number\n",
+    );
+
+    let bytes = build_signed_pack_bytes(
+        &sk,
+        "1.0.0",
+        &[det_inn, det_card],
+        &InMemoryDictionaryProvider::default(),
+        &locales,
+    );
+    let pack = Pack::from_bytes(&bytes, &trust, &PackLoadLimits::default()).unwrap();
+
+    assert_eq!(
+        pack.detector_name("ru", "ru.inn_12").as_deref(),
+        Some("ИНН (12)")
+    );
+    assert_eq!(
+        pack.detector_description("ru", "ru.inn_12").as_deref(),
+        Some("Описание ИНН")
+    );
+    assert_eq!(
+        pack.detector_name("en", "ru.inn_12").as_deref(),
+        Some("INN (12)")
+    );
+    assert_eq!(
+        pack.detector_description("en", "ru.inn_12").as_deref(),
+        Some("INN description")
+    );
+
+    // BCP-47 fallback: ru-RU -> ru
+    assert_eq!(
+        pack.detector_name("ru-RU", "ru.inn_12").as_deref(),
+        Some("ИНН (12)")
+    );
+    // Missing key in "ru" falls back to "en"
+    assert_eq!(
+        pack.detector_name("ru", "card.pan").as_deref(),
+        Some("Card PAN")
+    );
+    // Unknown locale "de" falls back to "en"
+    assert_eq!(
+        pack.detector_description("de", "card.pan").as_deref(),
+        Some("Bank card number")
+    );
+    // Missing detector key returns None
+    assert_eq!(pack.detector_name("en", "nonexistent.key"), None);
+    assert_eq!(pack.detector_description("ru", "nonexistent.key"), None);
 }

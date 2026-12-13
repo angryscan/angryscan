@@ -92,13 +92,42 @@ pub(crate) fn save_index_to_dir(
         category_dict: snapshot.category_dict.as_slice().to_vec(),
     };
 
-    let json =
-        serde_json::to_vec_pretty(&manifest).map_err(|err| SinkError::Io(err.to_string()))?;
+    write_manifest_atomic(index_dir, &manifest)
+}
+
+fn write_manifest_atomic(index_dir: &Path, manifest: &IndexManifest) -> Result<(), SinkError> {
+    let json = serde_json::to_vec_pretty(manifest).map_err(|err| SinkError::Io(err.to_string()))?;
     let mut tmp = NamedTempFile::new_in(index_dir)?;
     tmp.write_all(&json)?;
     persist_temp_file(tmp, &index_dir.join("manifest.json"))?;
     sync_dir(index_dir);
     Ok(())
+}
+
+/// Updates `index/manifest.json` with `new_wal_valid_len` strictly when it exists, is valid,
+/// matches `INDEX_MANIFEST_SCHEMA_VERSION`, and its current `wal_valid_len == prev_wal_valid_len`.
+pub(crate) fn try_update_manifest_wal_valid_len(
+    index_dir: &Path,
+    prev_wal_valid_len: u64,
+    new_wal_valid_len: u64,
+) -> Result<(), SinkError> {
+    let manifest_path = index_dir.join("manifest.json");
+    if !manifest_path.is_file() {
+        return Ok(());
+    }
+    let Ok(bytes) = fs::read(&manifest_path) else {
+        return Ok(());
+    };
+    let Ok(mut manifest) = serde_json::from_slice::<IndexManifest>(&bytes) else {
+        return Ok(());
+    };
+    if manifest.schema_version != INDEX_MANIFEST_SCHEMA_VERSION
+        || manifest.wal_valid_len != prev_wal_valid_len
+    {
+        return Ok(());
+    }
+    manifest.wal_valid_len = new_wal_valid_len;
+    write_manifest_atomic(index_dir, &manifest)
 }
 
 /// Attempts to load and CRC32C-verify `index/` without WAL replay.

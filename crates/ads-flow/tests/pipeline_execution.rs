@@ -945,6 +945,7 @@ impl FormatExtractor for PostCommitEscalatingExtractor {
                 locator_segments: vec![LocatorSegment::FileByteRange { start: 0, end: 18 }],
                 base_offset: Some(0),
                 encoding: Some(String::from("UTF-8")),
+                offset_map: None,
             })?;
         }
         Ok(ExtractOutcome::Escalate(EscalateReason::CorruptStructure(
@@ -981,6 +982,7 @@ impl FormatExtractor for Tier2Extractor {
             locator_segments: vec![LocatorSegment::FileByteRange { start: 0, end: 23 }],
             base_offset: Some(0),
             encoding: Some(String::from("UTF-8")),
+            offset_map: None,
         })?;
         Ok(ExtractOutcome::Completed {
             estimated: false,

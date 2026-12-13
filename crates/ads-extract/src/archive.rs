@@ -156,7 +156,7 @@ fn effective_limits(ctx: &ExtractContext<'_>) -> AntiBombLimits {
 
 /// Wrapper around an underlying compressed input stream that counts compressed bytes read,
 /// aborts promptly on [`CancelToken`] or [`QuotaTripwire`], and preserves underlying I/O errors.
-struct CompressedCountingReader<'a, R> {
+pub(crate) struct CompressedCountingReader<'a, R> {
     inner: R,
     counter: Arc<AtomicU64>,
     tripwire: Arc<QuotaTripwire>,
@@ -165,7 +165,11 @@ struct CompressedCountingReader<'a, R> {
 }
 
 impl<'a, R> CompressedCountingReader<'a, R> {
-    fn new(inner: R, tripwire: Arc<QuotaTripwire>, cancel: Option<CancelToken<'a>>) -> Self {
+    pub(crate) fn new(
+        inner: R,
+        tripwire: Arc<QuotaTripwire>,
+        cancel: Option<CancelToken<'a>>,
+    ) -> Self {
         Self {
             inner,
             counter: Arc::new(AtomicU64::new(0)),
@@ -175,11 +179,11 @@ impl<'a, R> CompressedCountingReader<'a, R> {
         }
     }
 
-    fn counter(&self) -> Arc<AtomicU64> {
+    pub(crate) fn counter(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.counter)
     }
 
-    fn io_error(&self) -> Arc<Mutex<Option<ExtractError>>> {
+    pub(crate) fn io_error(&self) -> Arc<Mutex<Option<ExtractError>>> {
         Arc::clone(&self.io_error)
     }
 }
@@ -1168,12 +1172,12 @@ impl<R: Read> Read for PeekByteReader<R> {
     }
 }
 
-struct MultiFrameZstdReader<R: Read> {
+pub(crate) struct MultiFrameZstdReader<R: Read> {
     decoder: Option<ZstdStreamingDecoder<PeekByteReader<R>, FrameDecoder>>,
 }
 
 impl<R: Read> MultiFrameZstdReader<R> {
-    fn new(reader: R) -> io::Result<Self> {
+    pub(crate) fn new(reader: R) -> io::Result<Self> {
         let peek = PeekByteReader::new(reader);
         let dec = ZstdStreamingDecoder::new(peek).map_err(io::Error::other)?;
         Ok(Self { decoder: Some(dec) })
@@ -1205,7 +1209,7 @@ impl<R: Read> Read for MultiFrameZstdReader<R> {
     }
 }
 
-fn classify_container_io_error(
+pub(crate) fn classify_container_io_error(
     err: &io::Error,
     ctx: &ExtractContext<'_>,
     tripwire: &QuotaTripwire,
@@ -1281,6 +1285,7 @@ impl ExtractSink for RecursiveSink<'_, '_> {
                 locator_segments,
                 base_offset,
                 encoding,
+                offset_map,
             } => {
                 let prefixed = prepend_prefix(self.prefix, locator_segments);
                 self.outer_sink.on_event(ExtractEvent::TextChunk {
@@ -1288,6 +1293,7 @@ impl ExtractSink for RecursiveSink<'_, '_> {
                     locator_segments: prefixed,
                     base_offset,
                     encoding,
+                    offset_map,
                 })
             }
             ExtractEvent::RecordBatch { mut fields } => {

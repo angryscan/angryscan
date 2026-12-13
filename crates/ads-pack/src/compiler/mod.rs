@@ -26,7 +26,7 @@ use crate::model::{
     Detector, DetectorWire, PackPayloadWire, default_engine_abi, validate_any_of_depth,
     validate_recognizer_spec, validate_scoring_config,
 };
-use crate::pack::Pack;
+use crate::pack::{Pack, detector_ftl_slug};
 use crate::trust::{compute_pack_key_id, parse_seed_hex};
 
 use dictionaries::compile_dictionaries;
@@ -674,10 +674,6 @@ fn compile_locales(root: &Path) -> Result<CompiledLocales, CompileError> {
     }
 
     Ok((locales, bundles))
-}
-
-fn detector_ftl_slug(detector_key: &str) -> String {
-    detector_key.replace(['.', '_'], "-")
 }
 
 fn validate_required_locales(

@@ -66,6 +66,8 @@ fn make_config(plan_fingerprint: [u8; 32], started_at_ns: u64) -> ScanStoreConfi
                 normalizer_version: 1,
             },
         ],
+        untrusted_packs_allowed: false,
+        untrusted_pack_ids: Vec::new(),
     }
 }
 

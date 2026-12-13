@@ -14,7 +14,10 @@ use crate::source::{
     ExtractInput, PROBE_HEAD_MAX_BYTES, ProbeInfo, fast_scan_byte_cap, read_chunk, read_up_to,
 };
 use crate::structured::{PLAIN_TEXT_AND_CODE_EXTENSIONS, ext_matches};
-use crate::text::{DetectedSample, TextEncoding, detect_text_encoding, sanitize_utf8_with_sub};
+use crate::text::{
+    DetectedSample, TextEncoding, decode_slice_with_map, detect_text_encoding,
+    sanitize_utf8_with_sub,
+};
 
 /// Maximum byte length allowed inside an unclosed quoted CSV field (`1 MiB`) before recovery.
 pub const MAX_QUOTED_FIELD_BYTES: usize = 1024 * 1024;
@@ -293,7 +296,7 @@ const fn is_csv_supported_encoding(encoding: TextEncoding) -> bool {
     )
 }
 
-fn decode_csv_cell(bytes: &[u8], encoding: TextEncoding) -> String {
+pub(crate) fn decode_csv_cell(bytes: &[u8], encoding: TextEncoding) -> String {
     match encoding {
         TextEncoding::Windows1251 | TextEncoding::Koi8R | TextEncoding::Windows1252 => {
             let (cow, _) = encoding.encoding_rs().decode_without_bom_handling(bytes);
@@ -523,13 +526,13 @@ fn read_head_random_access(
 }
 
 #[derive(Debug)]
-struct RowOutput {
-    fields: Vec<OwnedRecordField>,
-    is_blank: bool,
+pub(crate) struct RowOutput {
+    pub(crate) fields: Vec<OwnedRecordField>,
+    pub(crate) is_blank: bool,
 }
 
 #[derive(Debug)]
-enum ParseRowOutcome {
+pub(crate) enum ParseRowOutcome {
     Complete { next_pos: usize, row: RowOutput },
     Incomplete { end_state: StripeQuoteState },
 }
@@ -575,6 +578,27 @@ struct QuotedFieldSpan {
     has_escaped_quotes: bool,
 }
 
+fn build_mapped_csv_field(
+    col_name: String,
+    raw_bytes: &[u8],
+    raw_start: u64,
+    raw_end: u64,
+    encoding: TextEncoding,
+) -> OwnedRecordField {
+    let locator = vec![LocatorSegment::FileByteRange {
+        start: raw_start,
+        end: raw_end,
+    }];
+    if encoding.is_utf8() {
+        let text = decode_csv_cell(raw_bytes, encoding);
+        OwnedRecordField::new(col_name, text, locator)
+    } else {
+        let decoded = decode_slice_with_map(raw_bytes, raw_start, encoding);
+        OwnedRecordField::new(col_name, decoded.text, locator)
+            .with_offset_map(Some(decoded.offset_map))
+    }
+}
+
 fn build_quoted_record_field(
     col_name: String,
     content: &[u8],
@@ -605,21 +629,13 @@ fn build_quoted_record_field(
             ],
         )
     } else {
-        let text = decode_csv_cell(content, encoding);
         let c_s = span
             .base_offset
             .saturating_add(u64::try_from(span.content_start).unwrap_or(u64::MAX));
         let c_e = span
             .base_offset
             .saturating_add(u64::try_from(span.content_end).unwrap_or(u64::MAX));
-        OwnedRecordField::new(
-            col_name,
-            text,
-            vec![LocatorSegment::FileByteRange {
-                start: c_s,
-                end: c_e,
-            }],
-        )
+        build_mapped_csv_field(col_name, content, c_s, c_e, encoding)
     }
 }
 
@@ -913,13 +929,14 @@ fn push_unquoted_field(
     fields: &mut Vec<OwnedRecordField>,
     encoding: TextEncoding,
 ) {
-    let text = decode_csv_cell(&buf[start..end], encoding);
     let s = base_offset.saturating_add(u64::try_from(start).unwrap_or(u64::MAX));
     let e = base_offset.saturating_add(u64::try_from(end).unwrap_or(u64::MAX));
-    fields.push(OwnedRecordField::new(
+    fields.push(build_mapped_csv_field(
         col_name,
-        text,
-        vec![LocatorSegment::FileByteRange { start: s, end: e }],
+        &buf[start..end],
+        s,
+        e,
+        encoding,
     ));
 }
 
@@ -927,7 +944,7 @@ fn push_unquoted_field(
 ///
 /// Enforces [`MAX_QUOTED_FIELD_BYTES`] recovery without unbounded memory growth.
 #[allow(clippy::too_many_arguments)]
-fn parse_single_row(
+pub(crate) fn parse_single_row(
     buf: &[u8],
     row_start: usize,
     base_offset: u64,

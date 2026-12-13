@@ -10,6 +10,7 @@ homepage.workspace = true
 authors.workspace = true
 
 [dependencies]
+ads-detect = { version = "0.1.0", path = "../ads-detect" }
 ads-engine-rust = { version = "0.1.0", path = "../ads-engine-rust" }
 ads-mask = { version = "0.1.0", path = "../ads-mask" }
 ads-pack = { version = "0.1.0", path = "../ads-pack", default-features = false }
@@ -17,8 +18,16 @@ ads-pattern = { version = "0.1.0", path = "../ads-pattern" }
 ads-types = { version = "0.1.0", path = "../ads-types" }
 ads-validate = { version = "0.1.0", path = "../ads-validate" }
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
+encoding_rs = "0.8"
 getrandom = "0.4"
 hex = "0.4"
+keyring = { version = "3", default-features = false, features = [
+    "apple-native",
+    "windows-native",
+    "async-secret-service",
+    "async-io",
+    "crypto-rust",
+] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
@@ -37,7 +46,6 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
-ads-detect = { version = "0.1.0", path = "../ads-detect" }
 ciborium = "0.2"
 ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "std", "zeroize"] }
 ruzstd = "0.9"

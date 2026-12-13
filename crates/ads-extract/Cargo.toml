@@ -11,10 +11,15 @@ authors.workspace = true
 
 [dependencies]
 ads-detect = { version = "0.1.0", path = "../ads-detect" }
+ads-engine-rust = { version = "0.1.0", path = "../ads-engine-rust" }
 ads-mem = { version = "0.1.0", path = "../ads-mem" }
+ads-pack = { version = "0.1.0", path = "../ads-pack", default-features = false }
+ads-pattern = { version = "0.1.0", path = "../ads-pattern" }
 ads-plugin = { version = "0.1.0", path = "../ads-plugin" }
+ads-reveal = { version = "0.1.0", path = "../ads-reveal" }
 ads-sink = { version = "0.1.0", path = "../ads-sink" }
 ads-types = { version = "0.1.0", path = "../ads-types" }
+ads-validate = { version = "0.1.0", path = "../ads-validate" }
 bzip2-rs = "0.1"
 chardetng = "0.1"
 encoding_rs = "0.8"
@@ -28,12 +33,10 @@ simdutf8 = "0.1"
 struson = "0.7"
 tar = "0.4"
 tempfile = "3"
+zeroize = "1.9"
 
 [dev-dependencies]
 ads-mask = { version = "0.1.0", path = "../ads-mask" }
-ads-pack = { version = "0.1.0", path = "../ads-pack", default-features = false }
-ads-pattern = { version = "0.1.0", path = "../ads-pattern" }
-ads-validate = { version = "0.1.0", path = "../ads-validate" }
 ciborium = "0.2"
 ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "std", "zeroize"] }
 

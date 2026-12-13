@@ -1,0 +1,224 @@
+//! Post-scan and streaming export facade (`ExportService`) over `ads-export`.
+
+use std::fmt;
+use std::io::Write;
+use std::path::Path;
+use std::sync::Arc;
+
+use ads_export::{
+    ExportFormat, ExportGroupBy, PostScanExportOptions, RevealOnExportContext, StreamExportFormat,
+    StreamingExportConfig, StreamingExportSink, XLSX_MAX_ROWS_PER_SHEET, export_scan_to_path,
+    export_scan_to_writer,
+};
+use ads_extract::FormatLocatorResolver;
+use ads_mem::MemoryGovernor;
+use ads_reveal::DetectionPlanCatalog;
+use ads_sink::TelemetryTracker;
+use ads_store::ScanStore;
+use ads_validate::CustomValidator;
+
+use crate::error::AppError;
+use crate::workspace::Workspace;
+
+/// Options for post-scan export via [`ExportService`].
+#[derive(Clone)]
+pub struct ExportScanOptions<'a> {
+    /// Target export format (`jsonl`, `csv`, `sarif`, `html`, `xlsx`).
+    pub format: ExportFormat,
+    /// Grouping mode (`Occurrence` or `Value`).
+    pub group_by: ExportGroupBy,
+    /// Prepend UTF-8 BOM `\u{FEFF}` to `CSV` output.
+    pub excel_bom: bool,
+    /// Emit raw matched values (`false` by default).
+    pub include_raw_values: bool,
+    /// Resolve and verify live raw values from source files using `Workspace` keys + `FormatLocatorResolver`.
+    pub reveal_on_export: bool,
+    /// Maximum rows per `XLSX` `Findings` sheet (clamped by `ads-export` to `2..=1_048_576`).
+    pub xlsx_max_rows_per_sheet: u32,
+    /// Tool version emitted in `SARIF` reports.
+    pub tool_version: String,
+    /// Optional external plugin validator host used when `reveal_on_export` is `true`.
+    pub custom_validator: Option<&'a dyn CustomValidator>,
+}
+
+impl Default for ExportScanOptions<'_> {
+    fn default() -> Self {
+        Self {
+            format: ExportFormat::Jsonl,
+            group_by: ExportGroupBy::Occurrence,
+            excel_bom: false,
+            include_raw_values: false,
+            reveal_on_export: false,
+            xlsx_max_rows_per_sheet: XLSX_MAX_ROWS_PER_SHEET,
+            tool_version: String::from(env!("CARGO_PKG_VERSION")),
+            custom_validator: None,
+        }
+    }
+}
+
+impl fmt::Debug for ExportScanOptions<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExportScanOptions")
+            .field("format", &self.format)
+            .field("group_by", &self.group_by)
+            .field("excel_bom", &self.excel_bom)
+            .field("include_raw_values", &self.include_raw_values)
+            .field("reveal_on_export", &self.reveal_on_export)
+            .field("xlsx_max_rows_per_sheet", &self.xlsx_max_rows_per_sheet)
+            .field("tool_version", &self.tool_version)
+            .field("has_custom_validator", &self.custom_validator.is_some())
+            .finish()
+    }
+}
+
+/// Options for constructing a [`StreamingExportSink`] via [`ExportService::create_streaming_sink`].
+#[derive(Debug, Clone)]
+pub struct StreamingSinkOptions {
+    /// Target streaming export format (`jsonl`, `csv`, `sarif`).
+    pub format: StreamExportFormat,
+    /// Whether raw matched values may be emitted (default `false`).
+    pub include_raw_values: bool,
+    /// Prepend UTF-8 BOM `\u{FEFF}` to `CSV` output.
+    pub excel_bom: bool,
+    /// Tool version string emitted in `SARIF` reports.
+    pub tool_version: String,
+}
+
+impl Default for StreamingSinkOptions {
+    fn default() -> Self {
+        Self {
+            format: StreamExportFormat::Jsonl,
+            include_raw_values: false,
+            excel_bom: false,
+            tool_version: String::from(env!("CARGO_PKG_VERSION")),
+        }
+    }
+}
+
+/// L2 export facade binding `Workspace` localization, packs, keys, and `FormatLocatorResolver`
+/// to `ads-export`.
+#[derive(Debug, Clone, Copy)]
+pub struct ExportService<'a> {
+    workspace: &'a Workspace,
+}
+
+impl<'a> ExportService<'a> {
+    /// Creates an [`ExportService`] bound to `workspace`.
+    #[must_use]
+    pub const fn new(workspace: &'a Workspace) -> Self {
+        Self { workspace }
+    }
+
+    /// Exports `scan_ulid` atomically to `out_path`.
+    pub fn export_scan_to_path(
+        &self,
+        scan_ulid: &str,
+        out_path: &Path,
+        options: &ExportScanOptions<'_>,
+    ) -> Result<(), AppError> {
+        self.with_post_scan_options(scan_ulid, options, |store, post_opts| {
+            export_scan_to_path(store, out_path, post_opts)?;
+            Ok(())
+        })
+    }
+
+    /// Exports `scan_ulid` to an arbitrary `Write + Send` sink.
+    pub fn export_scan_to_writer<W: Write + Send>(
+        &self,
+        scan_ulid: &str,
+        writer: W,
+        options: &ExportScanOptions<'_>,
+    ) -> Result<(), AppError> {
+        self.with_post_scan_options(scan_ulid, options, |store, post_opts| {
+            export_scan_to_writer(store, writer, post_opts)?;
+            Ok(())
+        })
+    }
+
+    fn with_post_scan_options<F>(
+        self,
+        scan_ulid: &str,
+        options: &ExportScanOptions<'_>,
+        run: F,
+    ) -> Result<(), AppError>
+    where
+        F: FnOnce(&ScanStore, &PostScanExportOptions<'_>) -> Result<(), AppError>,
+    {
+        let scan_dir = self.workspace.scan_dir(scan_ulid)?;
+        let store = ScanStore::open_readonly(&scan_dir)?;
+        let plan_state = self.workspace.plan_state();
+        let catalog = DetectionPlanCatalog::new(Arc::clone(&plan_state.plan));
+        let resolver = FormatLocatorResolver::new();
+
+        let reveal_ctx = options.reveal_on_export.then(|| RevealOnExportContext {
+            catalog: &catalog,
+            keys: self.workspace.key_registry(),
+            resolver: &resolver,
+            custom_validator: options.custom_validator,
+        });
+
+        let post_opts = PostScanExportOptions {
+            format: options.format,
+            group_by: options.group_by,
+            localizer: self.workspace.localizer().clone(),
+            packs: &[],
+            shared_packs: plan_state.packs.as_slice(),
+            excel_bom: options.excel_bom,
+            include_raw_values: options.include_raw_values,
+            reveal_on_export: reveal_ctx,
+            xlsx_max_rows_per_sheet: options.xlsx_max_rows_per_sheet,
+            tool_version: options.tool_version.clone(),
+        };
+
+        run(&store, &post_opts)
+    }
+
+    /// Creates an O(1)-RAM [`StreamingExportSink`] using the active `DetectionPlan`, loaded packs,
+    /// and workspace [`Localizer`].
+    pub fn create_streaming_sink(
+        &self,
+        writer: Box<dyn Write + Send>,
+        governor: Arc<MemoryGovernor>,
+        telemetry: Arc<TelemetryTracker>,
+        options: &StreamingSinkOptions,
+    ) -> Result<StreamingExportSink, AppError> {
+        let plan_state = self.workspace.plan_state();
+        let config = StreamingExportConfig {
+            format: options.format,
+            localizer: self.workspace.localizer().clone(),
+            include_raw_values: options.include_raw_values,
+            excel_bom: options.excel_bom,
+            tool_version: options.tool_version.clone(),
+        };
+        Ok(StreamingExportSink::with_telemetry_packs(
+            writer,
+            &plan_state.plan,
+            plan_state.packs.as_slice(),
+            governor,
+            telemetry,
+            config,
+        )?)
+    }
+
+    /// Validates an [`ExportFormat`] for streaming use with localized hint on `html` / `xlsx`
+    /// and creates a [`StreamingExportSink`].
+    pub fn create_streaming_sink_for_format(
+        &self,
+        format: ExportFormat,
+        writer: Box<dyn Write + Send>,
+        governor: Arc<MemoryGovernor>,
+        telemetry: Arc<TelemetryTracker>,
+        include_raw_values: bool,
+        excel_bom: bool,
+    ) -> Result<StreamingExportSink, AppError> {
+        let stream_format =
+            StreamExportFormat::try_from_with_localizer(format, self.workspace.localizer())?;
+        let opts = StreamingSinkOptions {
+            format: stream_format,
+            include_raw_values,
+            excel_bom,
+            ..StreamingSinkOptions::default()
+        };
+        self.create_streaming_sink(writer, governor, telemetry, &opts)
+    }
+}

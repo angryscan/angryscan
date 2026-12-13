@@ -23,9 +23,10 @@ use crate::contracts::{
 };
 use crate::emitter::AttemptEmitter;
 use crate::office::{
-    ByteCountingReader, FastScanConfig, MAX_XML_DEPTH, OoxmlKind, decode_attr_value,
-    emit_zip_embeddings, find_zip_entry, is_supported_zip_entry, map_xml_error, natural_entry_cmp,
-    open_office_zip, probe_ooxml_kind, resolve_xml_text_event, select_fast_scan_indices,
+    ByteCountingReader, CanonicalTextSink, CanonicalTextStreamEmitter, FastScanConfig,
+    MAX_XML_DEPTH, OoxmlKind, decode_attr_value, emit_zip_embeddings, find_zip_entry,
+    is_supported_zip_entry, map_xml_error, natural_entry_cmp, open_office_zip, probe_ooxml_kind,
+    resolve_xml_text_event, select_fast_scan_indices,
 };
 use crate::source::{ExtractInput, ProbeInfo};
 use crate::zip::{ZipArchive, ZipEntryMeta};
@@ -669,6 +670,7 @@ impl FormatExtractor for XlsxExtractor {
         }
 
         if !estimated {
+            extract_xlsx_aux_parts(archive, quota, ctx, emitter)?;
             emit_zip_embeddings(archive, "xl/embeddings/", quota, ctx, emitter, None)?;
         }
 
@@ -677,6 +679,419 @@ impl FormatExtractor for XlsxExtractor {
             encoding: None,
         })
     }
+}
+
+/// Auxiliary XML part categories scanned in `XLSX` containers alongside worksheets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum XlsxAuxPartKind {
+    RevisionLog,
+    Comments,
+    ThreadedComments,
+    PivotCacheDefinition,
+    PivotCacheRecords,
+}
+
+impl XlsxAuxPartKind {
+    const fn sort_rank(self) -> u8 {
+        match self {
+            Self::RevisionLog => 0,
+            Self::Comments => 1,
+            Self::ThreadedComments => 2,
+            Self::PivotCacheDefinition => 3,
+            Self::PivotCacheRecords => 4,
+        }
+    }
+}
+
+fn matches_single_level_prefix_xml(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .is_some_and(|rest| !rest.contains('/'))
+        && has_xml_ext(name)
+}
+
+pub(crate) fn classify_xlsx_aux_part(name: &str) -> Option<XlsxAuxPartKind> {
+    if matches_single_level_prefix_xml(name, "xl/revisions/revisionLog") {
+        Some(XlsxAuxPartKind::RevisionLog)
+    } else if matches_single_level_prefix_xml(name, "xl/comments") {
+        Some(XlsxAuxPartKind::Comments)
+    } else if matches_single_level_prefix_xml(name, "xl/threadedComments/threadedComment") {
+        Some(XlsxAuxPartKind::ThreadedComments)
+    } else if matches_single_level_prefix_xml(name, "xl/pivotCache/pivotCacheDefinition") {
+        Some(XlsxAuxPartKind::PivotCacheDefinition)
+    } else if matches_single_level_prefix_xml(name, "xl/pivotCache/pivotCacheRecords") {
+        Some(XlsxAuxPartKind::PivotCacheRecords)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn collect_xlsx_aux_parts(
+    archive: &ZipArchive,
+) -> Vec<(&ZipEntryMeta, XlsxAuxPartKind)> {
+    let mut parts: Vec<(&ZipEntryMeta, XlsxAuxPartKind)> = archive
+        .entries()
+        .iter()
+        .filter(|entry| is_supported_zip_entry(entry))
+        .filter_map(|entry| classify_xlsx_aux_part(&entry.name).map(|kind| (entry, kind)))
+        .collect();
+    parts.sort_by(|(a, ka), (b, kb)| {
+        ka.sort_rank()
+            .cmp(&kb.sort_rank())
+            .then_with(|| natural_entry_cmp(&a.name, &b.name))
+    });
+    parts
+}
+
+fn extract_xlsx_aux_parts(
+    archive: &ZipArchive,
+    quota: &ContainerQuotaState,
+    ctx: &ExtractContext<'_>,
+    emitter: &mut AttemptEmitter<'_>,
+) -> Result<(), ExtractError> {
+    let parts = collect_xlsx_aux_parts(archive);
+    for (entry, kind) in parts {
+        ctx.check_cancelled()?;
+        quota.tripwire.check()?;
+        extract_xlsx_aux_part_to_sink(archive, entry, kind, quota, ctx, emitter)?;
+        emitter.emit(ExtractEvent::Progress {
+            scanned_bytes_delta: entry.compressed_size,
+            structural: None,
+        })?;
+    }
+    Ok(())
+}
+
+pub(crate) fn extract_xlsx_aux_part_to_sink<S: CanonicalTextSink + ?Sized>(
+    archive: &ZipArchive,
+    entry: &ZipEntryMeta,
+    kind: XlsxAuxPartKind,
+    quota: &ContainerQuotaState,
+    ctx: &ExtractContext<'_>,
+    sink: &mut S,
+) -> Result<(), ExtractError> {
+    let quota_reader = archive.open_quota_entry_reader(
+        entry,
+        ctx.depth,
+        Arc::clone(&quota.session),
+        quota.local_session(),
+        Arc::clone(&quota.tripwire),
+        ctx.cancel,
+    )?;
+    let mut xml = Reader::from_reader(BufReader::with_capacity(64 * 1024, quota_reader));
+    xml.config_mut().check_end_names = true;
+
+    let mut stream_emitter = CanonicalTextStreamEmitter::new(entry.name.clone(), sink);
+    let mut parser = XlsxAuxXmlParser::new(kind);
+    let mut buf = Vec::with_capacity(4096);
+
+    loop {
+        ctx.check_cancelled()?;
+        quota.tripwire.check()?;
+        buf.clear();
+
+        match xml.read_event_into(&mut buf) {
+            Ok(Event::Eof) => break,
+            Ok(ev) => parser.handle_event(&ev, xml.decoder(), &mut stream_emitter)?,
+            Err(err) => {
+                ctx.check_cancelled()?;
+                quota.tripwire.check()?;
+                let inner = xml.get_ref().get_ref();
+                return Err(classify_quota_xml_error(err, inner, ctx));
+            }
+        }
+    }
+
+    stream_emitter.finish()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommentParseStage {
+    Outside,
+    CommentList,
+    Comment,
+    Text,
+    TextRun,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThreadedCommentStage {
+    Outside,
+    ThreadedComment,
+    Text,
+}
+
+enum XlsxAuxModeState {
+    RevisionLog { in_is: bool, in_v: bool, in_t: bool },
+    Comments(CommentParseStage),
+    ThreadedComments(ThreadedCommentStage),
+    PivotCacheDefinition { shared_items_depth: usize },
+    PivotCacheRecords { record_depth: usize },
+}
+
+pub(crate) struct XlsxAuxXmlParser {
+    xml_depth: usize,
+    phonetic_depth: usize,
+    mode: XlsxAuxModeState,
+}
+
+impl XlsxAuxXmlParser {
+    pub(crate) const fn new(kind: XlsxAuxPartKind) -> Self {
+        let mode = match kind {
+            XlsxAuxPartKind::RevisionLog => XlsxAuxModeState::RevisionLog {
+                in_is: false,
+                in_v: false,
+                in_t: false,
+            },
+            XlsxAuxPartKind::Comments => XlsxAuxModeState::Comments(CommentParseStage::Outside),
+            XlsxAuxPartKind::ThreadedComments => {
+                XlsxAuxModeState::ThreadedComments(ThreadedCommentStage::Outside)
+            }
+            XlsxAuxPartKind::PivotCacheDefinition => XlsxAuxModeState::PivotCacheDefinition {
+                shared_items_depth: 0,
+            },
+            XlsxAuxPartKind::PivotCacheRecords => {
+                XlsxAuxModeState::PivotCacheRecords { record_depth: 0 }
+            }
+        };
+        Self {
+            xml_depth: 0,
+            phonetic_depth: 0,
+            mode,
+        }
+    }
+
+    pub(crate) fn handle_event<S: CanonicalTextSink + ?Sized>(
+        &mut self,
+        event: &Event<'_>,
+        decoder: quick_xml::encoding::Decoder,
+        stream: &mut CanonicalTextStreamEmitter<'_, S>,
+    ) -> Result<(), ExtractError> {
+        match event {
+            Event::Start(start) => self.on_start(start, decoder, stream),
+            Event::Empty(empty) => self.on_empty(empty, decoder, stream),
+            Event::End(end) => self.on_end(end, stream),
+            ev @ (Event::Text(_) | Event::CData(_) | Event::GeneralRef(_)) => {
+                self.on_text(ev, decoder, stream)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn on_start<S: CanonicalTextSink + ?Sized>(
+        &mut self,
+        start: &BytesStart<'_>,
+        decoder: quick_xml::encoding::Decoder,
+        stream: &mut CanonicalTextStreamEmitter<'_, S>,
+    ) -> Result<(), ExtractError> {
+        self.xml_depth += 1;
+        if self.xml_depth > MAX_XML_DEPTH {
+            return Err(ExtractError::Corrupt(String::from(
+                "XLSX auxiliary XML nesting depth exceeds limit",
+            )));
+        }
+        let local = start.local_name();
+        match &mut self.mode {
+            XlsxAuxModeState::RevisionLog { in_is, in_v, in_t } => match local.as_ref() {
+                b"is" if !*in_is => {
+                    *in_is = true;
+                    stream.push_paragraph();
+                }
+                b"v" if !*in_is && !*in_v => {
+                    *in_v = true;
+                    stream.push_paragraph();
+                }
+                b"rPh" => self.phonetic_depth += 1,
+                b"t" if self.phonetic_depth == 0 && !*in_t => {
+                    *in_t = true;
+                    if !*in_is {
+                        stream.push_paragraph();
+                    }
+                }
+                b"rsnm" => emit_named_attrs(start, &[b"oldName", b"newName"], decoder, stream)?,
+                _ => {}
+            },
+            XlsxAuxModeState::Comments(stage) => match local.as_ref() {
+                b"commentList" => *stage = CommentParseStage::CommentList,
+                b"comment" if *stage == CommentParseStage::CommentList => {
+                    *stage = CommentParseStage::Comment;
+                }
+                b"text" if *stage == CommentParseStage::Comment => {
+                    *stage = CommentParseStage::Text;
+                    stream.push_paragraph();
+                }
+                b"rPh" if matches!(stage, CommentParseStage::Text | CommentParseStage::TextRun) => {
+                    self.phonetic_depth += 1;
+                }
+                b"t" if *stage == CommentParseStage::Text && self.phonetic_depth == 0 => {
+                    *stage = CommentParseStage::TextRun;
+                }
+                _ => {}
+            },
+            XlsxAuxModeState::ThreadedComments(stage) => match local.as_ref() {
+                b"threadedComment" => *stage = ThreadedCommentStage::ThreadedComment,
+                b"text" if *stage == ThreadedCommentStage::ThreadedComment => {
+                    *stage = ThreadedCommentStage::Text;
+                    stream.push_paragraph();
+                }
+                _ => {}
+            },
+            XlsxAuxModeState::PivotCacheDefinition { shared_items_depth } => match local.as_ref() {
+                b"cacheField" => emit_named_attrs(start, &[b"name"], decoder, stream)?,
+                b"sharedItems" | b"groupItems" => *shared_items_depth += 1,
+                b"s" if *shared_items_depth > 0 => {
+                    emit_named_attrs(start, &[b"v"], decoder, stream)?;
+                }
+                _ => {}
+            },
+            XlsxAuxModeState::PivotCacheRecords { record_depth } => match local.as_ref() {
+                b"r" => *record_depth += 1,
+                b"s" if *record_depth > 0 => {
+                    emit_named_attrs(start, &[b"v"], decoder, stream)?;
+                }
+                _ => {}
+            },
+        }
+        Ok(())
+    }
+
+    fn on_empty<S: CanonicalTextSink + ?Sized>(
+        &mut self,
+        empty: &BytesStart<'_>,
+        decoder: quick_xml::encoding::Decoder,
+        stream: &mut CanonicalTextStreamEmitter<'_, S>,
+    ) -> Result<(), ExtractError> {
+        let local = empty.local_name();
+        match &self.mode {
+            XlsxAuxModeState::RevisionLog { .. } if local.as_ref() == b"rsnm" => {
+                emit_named_attrs(empty, &[b"oldName", b"newName"], decoder, stream)?;
+            }
+            XlsxAuxModeState::PivotCacheDefinition { shared_items_depth } => match local.as_ref() {
+                b"cacheField" => emit_named_attrs(empty, &[b"name"], decoder, stream)?,
+                b"s" if *shared_items_depth > 0 => {
+                    emit_named_attrs(empty, &[b"v"], decoder, stream)?;
+                }
+                _ => {}
+            },
+            XlsxAuxModeState::PivotCacheRecords { record_depth }
+                if local.as_ref() == b"s" && *record_depth > 0 =>
+            {
+                emit_named_attrs(empty, &[b"v"], decoder, stream)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn on_end<S: CanonicalTextSink + ?Sized>(
+        &mut self,
+        end: &quick_xml::events::BytesEnd<'_>,
+        stream: &mut CanonicalTextStreamEmitter<'_, S>,
+    ) -> Result<(), ExtractError> {
+        self.xml_depth = self.xml_depth.saturating_sub(1);
+        let local = end.local_name();
+        match &mut self.mode {
+            XlsxAuxModeState::RevisionLog { in_is, in_v, in_t } => match local.as_ref() {
+                b"is" if *in_is => {
+                    *in_is = false;
+                    *in_t = false;
+                    stream.pop_paragraph()?;
+                }
+                b"v" if *in_v => {
+                    *in_v = false;
+                    stream.pop_paragraph()?;
+                }
+                b"rPh" => self.phonetic_depth = self.phonetic_depth.saturating_sub(1),
+                b"t" if *in_t && self.phonetic_depth == 0 => {
+                    *in_t = false;
+                    if !*in_is {
+                        stream.pop_paragraph()?;
+                    }
+                }
+                _ => {}
+            },
+            XlsxAuxModeState::Comments(stage) => match local.as_ref() {
+                b"commentList" => *stage = CommentParseStage::Outside,
+                b"comment" if *stage == CommentParseStage::Comment => {
+                    *stage = CommentParseStage::CommentList;
+                }
+                b"text"
+                    if matches!(stage, CommentParseStage::Text | CommentParseStage::TextRun) =>
+                {
+                    *stage = CommentParseStage::Comment;
+                    self.phonetic_depth = 0;
+                    stream.pop_paragraph()?;
+                }
+                b"rPh" if matches!(stage, CommentParseStage::Text | CommentParseStage::TextRun) => {
+                    self.phonetic_depth = self.phonetic_depth.saturating_sub(1);
+                }
+                b"t" if *stage == CommentParseStage::TextRun && self.phonetic_depth == 0 => {
+                    *stage = CommentParseStage::Text;
+                }
+                _ => {}
+            },
+            XlsxAuxModeState::ThreadedComments(stage) => match local.as_ref() {
+                b"threadedComment" => *stage = ThreadedCommentStage::Outside,
+                b"text" if *stage == ThreadedCommentStage::Text => {
+                    *stage = ThreadedCommentStage::ThreadedComment;
+                    stream.pop_paragraph()?;
+                }
+                _ => {}
+            },
+            XlsxAuxModeState::PivotCacheDefinition { shared_items_depth } => {
+                if matches!(local.as_ref(), b"sharedItems" | b"groupItems") {
+                    *shared_items_depth = shared_items_depth.saturating_sub(1);
+                }
+            }
+            XlsxAuxModeState::PivotCacheRecords { record_depth } => {
+                if local.as_ref() == b"r" {
+                    *record_depth = record_depth.saturating_sub(1);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn on_text<S: CanonicalTextSink + ?Sized>(
+        &mut self,
+        event: &Event<'_>,
+        decoder: quick_xml::encoding::Decoder,
+        stream: &mut CanonicalTextStreamEmitter<'_, S>,
+    ) -> Result<(), ExtractError> {
+        let capture = match &self.mode {
+            XlsxAuxModeState::RevisionLog { in_v, in_t, .. } => {
+                *in_v || (*in_t && self.phonetic_depth == 0)
+            }
+            XlsxAuxModeState::Comments(stage) => {
+                *stage == CommentParseStage::TextRun && self.phonetic_depth == 0
+            }
+            XlsxAuxModeState::ThreadedComments(stage) => *stage == ThreadedCommentStage::Text,
+            XlsxAuxModeState::PivotCacheDefinition { .. }
+            | XlsxAuxModeState::PivotCacheRecords { .. } => false,
+        };
+        if capture && let Some(piece) = resolve_xml_text_event(event, decoder)? {
+            stream.push_str(&piece)?;
+        }
+        Ok(())
+    }
+}
+
+fn emit_named_attrs<S: CanonicalTextSink + ?Sized>(
+    tag: &BytesStart<'_>,
+    attr_names: &[&[u8]],
+    decoder: quick_xml::encoding::Decoder,
+    stream: &mut CanonicalTextStreamEmitter<'_, S>,
+) -> Result<(), ExtractError> {
+    for attr_res in tag.attributes().with_checks(false) {
+        let attr = attr_res.map_err(|e| ExtractError::Corrupt(e.to_string()))?;
+        let local = attr.key.local_name();
+        if attr_names.iter().any(|&wanted| local.as_ref() == wanted) {
+            let val = decode_attr_value(&attr.value, decoder)?;
+            if !val.is_empty() {
+                stream.emit_standalone_segment(&val)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -1075,7 +1490,7 @@ fn extract_xlsx_sheets_parallel(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum XlsxCellType {
+pub(crate) enum XlsxCellType {
     SharedString,
     InlineStr,
     StringOrNumber,
@@ -1439,7 +1854,7 @@ fn resolve_xlsx_cell_value(
     }
 }
 
-fn parse_row_attr(
+pub(crate) fn parse_row_attr(
     tag: &BytesStart<'_>,
     decoder: quick_xml::encoding::Decoder,
 ) -> Result<Option<u32>, ExtractError> {
@@ -1453,7 +1868,7 @@ fn parse_row_attr(
     Ok(None)
 }
 
-fn parse_cell_attrs(
+pub(crate) fn parse_cell_attrs(
     tag: &BytesStart<'_>,
     decoder: quick_xml::encoding::Decoder,
 ) -> Result<(Option<u32>, Option<u32>, XlsxCellType), ExtractError> {

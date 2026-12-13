@@ -89,6 +89,12 @@ pub struct ScanMeta {
     /// Per-worker memory threshold in bytes before spilling distinct-value buffers to `runs/`.
     #[serde(default = "default_distinct_spill_threshold_bytes")]
     pub distinct_spill_threshold_bytes: usize,
+    /// Whether untrusted packs were explicitly allowed for this scan.
+    #[serde(default)]
+    pub untrusted_packs_allowed: bool,
+    /// Identifiers of untrusted packs loaded during this scan.
+    #[serde(default)]
+    pub untrusted_pack_ids: Vec<String>,
 }
 
 /// Configuration for creating a new [`crate::ScanStore`].
@@ -112,6 +118,10 @@ pub struct ScanStoreConfig {
     pub distinct_spill_threshold_bytes: usize,
     /// Detector manifest snapshot for the scan.
     pub detector_manifest: Vec<DetectorManifestEntry>,
+    /// Whether untrusted packs were explicitly allowed for this scan.
+    pub untrusted_packs_allowed: bool,
+    /// Identifiers of untrusted packs loaded during this scan.
+    pub untrusted_pack_ids: Vec<String>,
 }
 
 impl ScanMeta {

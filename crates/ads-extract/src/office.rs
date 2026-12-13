@@ -533,6 +533,62 @@ fn trim_leading_zeros(mut slice: &[u8]) -> &[u8] {
     slice
 }
 
+/// Sink receiving canonical UTF-8 chunks and their exact logical `[start, end)` byte ranges.
+pub(crate) trait CanonicalTextSink {
+    fn on_text_chunk(
+        &mut self,
+        part_path: &str,
+        text: String,
+        start: u64,
+        end: u64,
+    ) -> Result<(), ExtractError>;
+}
+
+impl CanonicalTextSink for AttemptEmitter<'_> {
+    fn on_text_chunk(
+        &mut self,
+        part_path: &str,
+        text: String,
+        start: u64,
+        end: u64,
+    ) -> Result<(), ExtractError> {
+        self.emit(ExtractEvent::TextChunk {
+            text: Cow::Owned(text),
+            locator_segments: vec![
+                LocatorSegment::ArchiveEntry {
+                    path: part_path.to_owned(),
+                },
+                LocatorSegment::FileByteRange { start, end },
+            ],
+            base_offset: Some(start),
+            encoding: Some(String::from("UTF-8")),
+            offset_map: None,
+        })
+    }
+}
+
+/// In-memory [`CanonicalTextSink`] collecting the canonical UTF-8 stream for read-only resolution.
+#[derive(Debug, Default)]
+#[allow(dead_code)]
+pub(crate) struct CanonicalTextBuffer {
+    pub(crate) text: String,
+}
+
+impl CanonicalTextSink for CanonicalTextBuffer {
+    fn on_text_chunk(
+        &mut self,
+        _part_path: &str,
+        text: String,
+        start: u64,
+        end: u64,
+    ) -> Result<(), ExtractError> {
+        debug_assert_eq!(start, u64::try_from(self.text.len()).unwrap_or(u64::MAX));
+        debug_assert_eq!(end - start, u64::try_from(text.len()).unwrap_or(u64::MAX));
+        self.text.push_str(&text);
+        Ok(())
+    }
+}
+
 /// Paragraph buffer on the [`CanonicalTextStreamEmitter`] stack.
 #[derive(Debug)]
 struct ParagraphState {
@@ -540,12 +596,10 @@ struct ParagraphState {
     buf: String,
 }
 
-/// Builds a deterministic logical UTF-8 text stream per XML part with a `Vec<ParagraphState>`
-/// stack (for nested textboxes/tables) and emits `ExtractEvent::TextChunk` with exact
-/// `[ArchiveEntry { path }, FileByteRange { start, end }]` byte ranges.
-pub(crate) struct CanonicalTextStreamEmitter<'a, 'b> {
+/// State for building a deterministic logical UTF-8 text stream per XML part without holding
+/// a sink borrow across events.
+pub(crate) struct CanonicalTextState {
     part_path: String,
-    emitter: &'a mut AttemptEmitter<'b>,
     stack: Vec<ParagraphState>,
     out_buf: String,
     logical_offset: u64,
@@ -553,11 +607,10 @@ pub(crate) struct CanonicalTextStreamEmitter<'a, 'b> {
     last_emitted_para_id: Option<u64>,
 }
 
-impl<'a, 'b> CanonicalTextStreamEmitter<'a, 'b> {
-    pub(crate) fn new(part_path: String, emitter: &'a mut AttemptEmitter<'b>) -> Self {
+impl CanonicalTextState {
+    pub(crate) fn new(part_path: String) -> Self {
         Self {
             part_path,
-            emitter,
             stack: Vec::with_capacity(4),
             out_buf: String::with_capacity(4096),
             logical_offset: 0,
@@ -580,15 +633,23 @@ impl<'a, 'b> CanonicalTextStreamEmitter<'a, 'b> {
         !self.stack.is_empty()
     }
 
-    pub(crate) fn push_char(&mut self, ch: char) -> Result<(), ExtractError> {
+    pub(crate) fn push_char<S: CanonicalTextSink + ?Sized>(
+        &mut self,
+        ch: char,
+        sink: &mut S,
+    ) -> Result<(), ExtractError> {
         let Some(top) = self.stack.last_mut() else {
             return Ok(());
         };
         top.buf.push(ch);
-        self.maybe_flush_giant_paragraph()
+        self.maybe_flush_giant_paragraph(sink)
     }
 
-    pub(crate) fn push_str(&mut self, text: &str) -> Result<(), ExtractError> {
+    pub(crate) fn push_str<S: CanonicalTextSink + ?Sized>(
+        &mut self,
+        text: &str,
+        sink: &mut S,
+    ) -> Result<(), ExtractError> {
         if text.is_empty() {
             return Ok(());
         }
@@ -596,10 +657,43 @@ impl<'a, 'b> CanonicalTextStreamEmitter<'a, 'b> {
             return Ok(());
         };
         top.buf.push_str(text);
-        self.maybe_flush_giant_paragraph()
+        self.maybe_flush_giant_paragraph(sink)
     }
 
-    fn maybe_flush_giant_paragraph(&mut self) -> Result<(), ExtractError> {
+    pub(crate) fn alloc_segment_id(&mut self) -> u64 {
+        let id = self.next_para_id;
+        self.next_para_id = self.next_para_id.saturating_add(1);
+        id
+    }
+
+    pub(crate) fn emit_standalone_segment<S: CanonicalTextSink + ?Sized>(
+        &mut self,
+        text: &str,
+        sink: &mut S,
+    ) -> Result<(), ExtractError> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let seg_id = self.alloc_segment_id();
+        self.emit_paragraph_piece(seg_id, text, sink)
+    }
+
+    pub(crate) fn emit_segment_piece<S: CanonicalTextSink + ?Sized>(
+        &mut self,
+        seg_id: u64,
+        text: &str,
+        sink: &mut S,
+    ) -> Result<(), ExtractError> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        self.emit_paragraph_piece(seg_id, text, sink)
+    }
+
+    fn maybe_flush_giant_paragraph<S: CanonicalTextSink + ?Sized>(
+        &mut self,
+        sink: &mut S,
+    ) -> Result<(), ExtractError> {
         let Some(top) = self.stack.last_mut() else {
             return Ok(());
         };
@@ -608,42 +702,54 @@ impl<'a, 'b> CanonicalTextStreamEmitter<'a, 'b> {
         }
         let para_id = top.id;
         let para_buf = std::mem::take(&mut top.buf);
-        self.emit_paragraph_piece(para_id, &para_buf)
+        self.emit_paragraph_piece(para_id, &para_buf, sink)
     }
 
-    pub(crate) fn pop_paragraph(&mut self) -> Result<(), ExtractError> {
+    pub(crate) fn pop_paragraph<S: CanonicalTextSink + ?Sized>(
+        &mut self,
+        sink: &mut S,
+    ) -> Result<(), ExtractError> {
         let Some(para) = self.stack.pop() else {
             return Ok(());
         };
         if para.buf.is_empty() {
             return Ok(());
         }
-        self.emit_paragraph_piece(para.id, &para.buf)
+        self.emit_paragraph_piece(para.id, &para.buf, sink)
     }
 
-    fn emit_paragraph_piece(&mut self, para_id: u64, text: &str) -> Result<(), ExtractError> {
+    fn emit_paragraph_piece<S: CanonicalTextSink + ?Sized>(
+        &mut self,
+        para_id: u64,
+        text: &str,
+        sink: &mut S,
+    ) -> Result<(), ExtractError> {
         if self
             .last_emitted_para_id
             .is_some_and(|prev| prev != para_id)
         {
-            self.append_output_str("\n")?;
+            self.append_output_str("\n", sink)?;
         }
         self.last_emitted_para_id = Some(para_id);
-        self.append_output_str(text)
+        self.append_output_str(text, sink)
     }
 
-    fn append_output_str(&mut self, s: &str) -> Result<(), ExtractError> {
+    fn append_output_str<S: CanonicalTextSink + ?Sized>(
+        &mut self,
+        s: &str,
+        sink: &mut S,
+    ) -> Result<(), ExtractError> {
         let mut rest = s;
         while !rest.is_empty() {
             let room = TEXT_CHUNK_TARGET_BYTES.saturating_sub(self.out_buf.len());
             if room == 0 {
-                self.flush_out_buf()?;
+                self.flush_out_buf(sink)?;
                 continue;
             }
             if rest.len() <= room {
                 self.out_buf.push_str(rest);
                 if self.out_buf.len() >= TEXT_CHUNK_TARGET_BYTES {
-                    self.flush_out_buf()?;
+                    self.flush_out_buf(sink)?;
                 }
                 break;
             }
@@ -653,19 +759,22 @@ impl<'a, 'b> CanonicalTextStreamEmitter<'a, 'b> {
             }
             if split == 0 {
                 if !self.out_buf.is_empty() {
-                    self.flush_out_buf()?;
+                    self.flush_out_buf(sink)?;
                     continue;
                 }
                 split = rest.chars().next().map_or(rest.len(), char::len_utf8);
             }
             self.out_buf.push_str(&rest[..split]);
             rest = &rest[split..];
-            self.flush_out_buf()?;
+            self.flush_out_buf(sink)?;
         }
         Ok(())
     }
 
-    fn flush_out_buf(&mut self) -> Result<(), ExtractError> {
+    fn flush_out_buf<S: CanonicalTextSink + ?Sized>(
+        &mut self,
+        sink: &mut S,
+    ) -> Result<(), ExtractError> {
         if self.out_buf.is_empty() {
             return Ok(());
         }
@@ -675,24 +784,79 @@ impl<'a, 'b> CanonicalTextStreamEmitter<'a, 'b> {
         let end = start.saturating_add(len);
         self.logical_offset = end;
 
-        self.emitter.emit(ExtractEvent::TextChunk {
-            text: Cow::Owned(chunk),
-            locator_segments: vec![
-                LocatorSegment::ArchiveEntry {
-                    path: self.part_path.clone(),
-                },
-                LocatorSegment::FileByteRange { start, end },
-            ],
-            base_offset: Some(start),
-            encoding: Some(String::from("UTF-8")),
-        })
+        sink.on_text_chunk(&self.part_path, chunk, start, end)
+    }
+
+    pub(crate) fn finish<S: CanonicalTextSink + ?Sized>(
+        &mut self,
+        sink: &mut S,
+    ) -> Result<(), ExtractError> {
+        while !self.stack.is_empty() {
+            self.pop_paragraph(sink)?;
+        }
+        self.flush_out_buf(sink)
+    }
+}
+
+/// Builds a deterministic logical UTF-8 text stream per XML part with a `Vec<ParagraphState>`
+/// stack (for nested textboxes/tables) and emits chunks with exact
+/// `[ArchiveEntry { path }, FileByteRange { start, end }]` byte ranges.
+pub(crate) struct CanonicalTextStreamEmitter<'a, S: CanonicalTextSink + ?Sized> {
+    state: CanonicalTextState,
+    sink: &'a mut S,
+}
+
+impl<'a, S: CanonicalTextSink + ?Sized> CanonicalTextStreamEmitter<'a, S> {
+    pub(crate) fn new(part_path: String, sink: &'a mut S) -> Self {
+        Self {
+            state: CanonicalTextState::new(part_path),
+            sink,
+        }
+    }
+
+    pub(crate) fn push_paragraph(&mut self) {
+        self.state.push_paragraph();
+    }
+
+    #[must_use]
+    pub(crate) fn in_paragraph(&self) -> bool {
+        self.state.in_paragraph()
+    }
+
+    pub(crate) fn push_char(&mut self, ch: char) -> Result<(), ExtractError> {
+        self.state.push_char(ch, self.sink)
+    }
+
+    pub(crate) fn push_str(&mut self, text: &str) -> Result<(), ExtractError> {
+        self.state.push_str(text, self.sink)
+    }
+
+    pub(crate) fn alloc_segment_id(&mut self) -> u64 {
+        self.state.alloc_segment_id()
+    }
+
+    pub(crate) fn emit_standalone_segment(&mut self, text: &str) -> Result<(), ExtractError> {
+        self.state.emit_standalone_segment(text, self.sink)
+    }
+
+    pub(crate) fn emit_segment_piece(
+        &mut self,
+        seg_id: u64,
+        text: &str,
+    ) -> Result<(), ExtractError> {
+        self.state.emit_segment_piece(seg_id, text, self.sink)
+    }
+
+    pub(crate) fn parts_mut(&mut self) -> (&mut CanonicalTextState, &mut S) {
+        (&mut self.state, self.sink)
+    }
+
+    pub(crate) fn pop_paragraph(&mut self) -> Result<(), ExtractError> {
+        self.state.pop_paragraph(self.sink)
     }
 
     pub(crate) fn finish(&mut self) -> Result<(), ExtractError> {
-        while !self.stack.is_empty() {
-            self.pop_paragraph()?;
-        }
-        self.flush_out_buf()
+        self.state.finish(self.sink)
     }
 }
 

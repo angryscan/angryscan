@@ -17,9 +17,10 @@ use crate::contracts::{
 };
 use crate::emitter::AttemptEmitter;
 use crate::office::{
-    ByteCountingReader, CanonicalTextStreamEmitter, FastScanConfig, MAX_XML_DEPTH, OoxmlKind,
-    emit_zip_embeddings, find_zip_entry, is_supported_zip_entry, natural_entry_cmp,
-    open_office_zip, probe_ooxml_kind, resolve_xml_text_event, select_fast_scan_indices,
+    ByteCountingReader, CanonicalTextSink, CanonicalTextStreamEmitter, FastScanConfig,
+    MAX_PARAGRAPH_BUFFER_BYTES, MAX_XML_DEPTH, OoxmlKind, emit_zip_embeddings, find_zip_entry,
+    is_supported_zip_entry, natural_entry_cmp, open_office_zip, probe_ooxml_kind,
+    resolve_xml_text_event, select_fast_scan_indices,
 };
 use crate::source::{ExtractInput, ProbeInfo};
 use crate::zip::{ZipArchive, ZipEntryMeta};
@@ -259,7 +260,7 @@ impl FormatExtractor for PptxExtractor {
     }
 }
 
-fn collect_docx_xml_parts(archive: &ZipArchive) -> Vec<&ZipEntryMeta> {
+pub(crate) fn collect_docx_xml_parts(archive: &ZipArchive) -> Vec<&ZipEntryMeta> {
     let mut main_doc = Vec::new();
     let mut headers = Vec::new();
     let mut footers = Vec::new();
@@ -296,7 +297,7 @@ fn collect_docx_xml_parts(archive: &ZipArchive) -> Vec<&ZipEntryMeta> {
     out
 }
 
-fn collect_pptx_xml_parts(archive: &ZipArchive) -> Vec<&ZipEntryMeta> {
+pub(crate) fn collect_pptx_xml_parts(archive: &ZipArchive) -> Vec<&ZipEntryMeta> {
     let mut slides = Vec::new();
     let mut notes = Vec::new();
     for entry in archive.entries() {
@@ -317,7 +318,7 @@ fn collect_pptx_xml_parts(archive: &ZipArchive) -> Vec<&ZipEntryMeta> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OoxmlPartDialect {
+pub(crate) enum OoxmlPartDialect {
     Docx,
     Pptx,
 }
@@ -327,6 +328,49 @@ struct AltContentState {
     in_choice: bool,
     choice_had_text: bool,
     skipped_branches: usize,
+}
+
+#[derive(Debug, Default)]
+struct DelFrame {
+    buf: String,
+    in_del_text_depth: usize,
+    streamed_seg_id: Option<u64>,
+}
+
+#[derive(Debug, Default)]
+struct PendingDeletions {
+    items: Vec<String>,
+    bytes: usize,
+}
+
+impl PendingDeletions {
+    fn push_or_flush<S: CanonicalTextSink + ?Sized>(
+        &mut self,
+        text: String,
+        stream: &mut CanonicalTextStreamEmitter<'_, S>,
+    ) -> Result<(), ExtractError> {
+        if self.bytes.saturating_add(text.len()) > MAX_PARAGRAPH_BUFFER_BYTES {
+            self.flush_to(stream)?;
+        }
+        if text.len() > MAX_PARAGRAPH_BUFFER_BYTES {
+            stream.emit_standalone_segment(&text)?;
+        } else {
+            self.bytes = self.bytes.saturating_add(text.len());
+            self.items.push(text);
+        }
+        Ok(())
+    }
+
+    fn flush_to<S: CanonicalTextSink + ?Sized>(
+        &mut self,
+        stream: &mut CanonicalTextStreamEmitter<'_, S>,
+    ) -> Result<(), ExtractError> {
+        for del_text in self.items.drain(..) {
+            stream.emit_standalone_segment(&del_text)?;
+        }
+        self.bytes = 0;
+        Ok(())
+    }
 }
 
 fn is_paragraph_tag(prefix: Option<&[u8]>, local: &[u8], dialect: OoxmlPartDialect) -> bool {
@@ -349,6 +393,18 @@ fn is_text_run_tag(prefix: Option<&[u8]>, local: &[u8], dialect: OoxmlPartDialec
     }
 }
 
+fn is_deletion_container_tag(
+    prefix: Option<&[u8]>,
+    local: &[u8],
+    dialect: OoxmlPartDialect,
+) -> bool {
+    dialect == OoxmlPartDialect::Docx && local == b"del" && matches!(prefix, Some(b"w") | None)
+}
+
+fn is_deleted_text_tag(prefix: Option<&[u8]>, local: &[u8], dialect: OoxmlPartDialect) -> bool {
+    dialect == OoxmlPartDialect::Docx && local == b"delText" && matches!(prefix, Some(b"w") | None)
+}
+
 fn is_property_container_tag(local: &[u8]) -> bool {
     matches!(
         local,
@@ -365,6 +421,18 @@ fn extract_ooxml_text_part(
     dialect: OoxmlPartDialect,
     emitter: &mut AttemptEmitter<'_>,
 ) -> Result<(u64, bool), ExtractError> {
+    extract_ooxml_text_part_to_sink(archive, entry, quota, ctx, byte_cap, dialect, emitter)
+}
+
+pub(crate) fn extract_ooxml_text_part_to_sink<S: CanonicalTextSink + ?Sized>(
+    archive: &ZipArchive,
+    entry: &ZipEntryMeta,
+    quota: &ContainerQuotaState,
+    ctx: &ExtractContext<'_>,
+    byte_cap: Option<u64>,
+    dialect: OoxmlPartDialect,
+    sink: &mut S,
+) -> Result<(u64, bool), ExtractError> {
     let quota_reader = archive.open_quota_entry_reader(
         entry,
         ctx.depth,
@@ -377,7 +445,7 @@ fn extract_ooxml_text_part(
     let mut xml = Reader::from_reader(BufReader::with_capacity(64 * 1024, counting));
     xml.config_mut().check_end_names = true;
 
-    let mut stream_emitter = CanonicalTextStreamEmitter::new(entry.name.clone(), emitter);
+    let mut stream_emitter = CanonicalTextStreamEmitter::new(entry.name.clone(), sink);
     let mut buf = Vec::with_capacity(4096);
     let mut state = OoxmlTextState::new(dialect);
     let mut truncated = false;
@@ -414,22 +482,24 @@ fn extract_ooxml_text_part(
         }
     }
 
-    stream_emitter.finish()?;
+    state.finish(&mut stream_emitter)?;
     let bytes_read = xml.buffer_position();
     Ok((bytes_read, truncated))
 }
 
-struct OoxmlTextState {
+pub(crate) struct OoxmlTextState {
     dialect: OoxmlPartDialect,
     xml_depth: usize,
     in_text_depth: usize,
     prop_depth: usize,
     alt_stack: Vec<AltContentState>,
     fallback_skip_depth: usize,
+    del_stack: Vec<DelFrame>,
+    para_deletions: Vec<PendingDeletions>,
 }
 
 impl OoxmlTextState {
-    const fn new(dialect: OoxmlPartDialect) -> Self {
+    pub(crate) const fn new(dialect: OoxmlPartDialect) -> Self {
         Self {
             dialect,
             xml_depth: 0,
@@ -437,26 +507,36 @@ impl OoxmlTextState {
             prop_depth: 0,
             alt_stack: Vec::new(),
             fallback_skip_depth: 0,
+            del_stack: Vec::new(),
+            para_deletions: Vec::new(),
         }
     }
 
-    fn handle_event(
+    pub(crate) fn handle_event<S: CanonicalTextSink + ?Sized>(
         &mut self,
         event: &Event<'_>,
         decoder: quick_xml::encoding::Decoder,
         pos: u64,
         byte_cap: Option<u64>,
-        stream: &mut CanonicalTextStreamEmitter<'_, '_>,
+        stream: &mut CanonicalTextStreamEmitter<'_, S>,
     ) -> Result<bool, ExtractError> {
         match event {
             Event::Start(start) => self.on_start(start, pos, byte_cap, stream),
             Event::Empty(empty) => {
-                if self.fallback_skip_depth == 0 && self.prop_depth == 0 && stream.in_paragraph() {
+                if self.fallback_skip_depth == 0 && self.prop_depth == 0 {
                     let local = empty.local_name();
-                    if local.as_ref() == b"tab" {
-                        stream.push_char('\t')?;
-                    } else if matches!(local.as_ref(), b"br" | b"cr") {
-                        stream.push_char('\n')?;
+                    if let Some(del) = self.del_stack.last_mut() {
+                        if local.as_ref() == b"tab" {
+                            Self::push_del_char(del, '\t', stream)?;
+                        } else if matches!(local.as_ref(), b"br" | b"cr") {
+                            Self::push_del_char(del, '\n', stream)?;
+                        }
+                    } else if stream.in_paragraph() {
+                        if local.as_ref() == b"tab" {
+                            stream.push_char('\t')?;
+                        } else if matches!(local.as_ref(), b"br" | b"cr") {
+                            stream.push_char('\n')?;
+                        }
                     }
                 }
                 Ok(false)
@@ -466,20 +546,33 @@ impl OoxmlTextState {
                 Ok(false)
             }
             ev @ (Event::Text(_) | Event::CData(_) | Event::GeneralRef(_)) => {
-                if self.fallback_skip_depth == 0
-                    && self.prop_depth == 0
-                    && self.in_text_depth > 0
-                    && stream.in_paragraph()
-                    && let Some(piece) = resolve_xml_text_event(ev, decoder)?
-                {
-                    if !piece.is_empty() {
-                        for frame in &mut self.alt_stack {
-                            if frame.in_choice {
-                                frame.choice_had_text = true;
+                if self.fallback_skip_depth == 0 && self.prop_depth == 0 {
+                    if let Some(del) = self.del_stack.last_mut() {
+                        if del.in_del_text_depth > 0
+                            && let Some(piece) = resolve_xml_text_event(ev, decoder)?
+                        {
+                            if !piece.is_empty() {
+                                for frame in &mut self.alt_stack {
+                                    if frame.in_choice {
+                                        frame.choice_had_text = true;
+                                    }
+                                }
+                            }
+                            Self::push_del_str(del, &piece, stream)?;
+                        }
+                    } else if self.in_text_depth > 0
+                        && stream.in_paragraph()
+                        && let Some(piece) = resolve_xml_text_event(ev, decoder)?
+                    {
+                        if !piece.is_empty() {
+                            for frame in &mut self.alt_stack {
+                                if frame.in_choice {
+                                    frame.choice_had_text = true;
+                                }
                             }
                         }
+                        stream.push_str(&piece)?;
                     }
-                    stream.push_str(&piece)?;
                 }
                 Ok(false)
             }
@@ -487,12 +580,93 @@ impl OoxmlTextState {
         }
     }
 
-    fn on_start(
+    fn flush_giant_del<S: CanonicalTextSink + ?Sized>(
+        del: &mut DelFrame,
+        stream: &mut CanonicalTextStreamEmitter<'_, S>,
+    ) -> Result<(), ExtractError> {
+        if del.buf.len() >= MAX_PARAGRAPH_BUFFER_BYTES {
+            let seg_id = *del
+                .streamed_seg_id
+                .get_or_insert_with(|| stream.alloc_segment_id());
+            let chunk = std::mem::take(&mut del.buf);
+            stream.emit_segment_piece(seg_id, &chunk)?;
+        }
+        Ok(())
+    }
+
+    fn push_del_char<S: CanonicalTextSink + ?Sized>(
+        del: &mut DelFrame,
+        ch: char,
+        stream: &mut CanonicalTextStreamEmitter<'_, S>,
+    ) -> Result<(), ExtractError> {
+        del.buf.push(ch);
+        Self::flush_giant_del(del, stream)
+    }
+
+    fn push_del_str<S: CanonicalTextSink + ?Sized>(
+        del: &mut DelFrame,
+        piece: &str,
+        stream: &mut CanonicalTextStreamEmitter<'_, S>,
+    ) -> Result<(), ExtractError> {
+        if piece.is_empty() {
+            return Ok(());
+        }
+        del.buf.push_str(piece);
+        Self::flush_giant_del(del, stream)
+    }
+
+    fn finalize_del_frame<S: CanonicalTextSink + ?Sized>(
+        &mut self,
+        del: DelFrame,
+        stream: &mut CanonicalTextStreamEmitter<'_, S>,
+    ) -> Result<(), ExtractError> {
+        if let Some(seg_id) = del.streamed_seg_id {
+            if !del.buf.is_empty() {
+                stream.emit_segment_piece(seg_id, &del.buf)?;
+            }
+            return Ok(());
+        }
+        if del.buf.is_empty() {
+            return Ok(());
+        }
+        if let Some(parent) = self.del_stack.last_mut() {
+            if !parent.buf.is_empty() || parent.streamed_seg_id.is_some() {
+                Self::push_del_char(parent, '\n', stream)?;
+            }
+            Self::push_del_str(parent, &del.buf, stream)?;
+        } else if let Some(pending) = self.para_deletions.last_mut() {
+            pending.push_or_flush(del.buf, stream)?;
+        } else {
+            stream.emit_standalone_segment(&del.buf)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish<S: CanonicalTextSink + ?Sized>(
+        &mut self,
+        stream: &mut CanonicalTextStreamEmitter<'_, S>,
+    ) -> Result<(), ExtractError> {
+        while let Some(del) = self.del_stack.pop() {
+            self.finalize_del_frame(del, stream)?;
+        }
+        while stream.in_paragraph() {
+            stream.pop_paragraph()?;
+            if let Some(mut deletions) = self.para_deletions.pop() {
+                deletions.flush_to(stream)?;
+            }
+        }
+        for mut deletions in self.para_deletions.drain(..) {
+            deletions.flush_to(stream)?;
+        }
+        stream.finish()
+    }
+
+    fn on_start<S: CanonicalTextSink + ?Sized>(
         &mut self,
         start: &BytesStart<'_>,
         pos: u64,
         byte_cap: Option<u64>,
-        stream: &mut CanonicalTextStreamEmitter<'_, '_>,
+        stream: &mut CanonicalTextStreamEmitter<'_, S>,
     ) -> Result<bool, ExtractError> {
         self.xml_depth += 1;
         if self.xml_depth > MAX_XML_DEPTH {
@@ -540,11 +714,34 @@ impl OoxmlTextState {
             return Ok(false);
         }
 
+        if is_deletion_container_tag(prefix_bytes, local.as_ref(), self.dialect) {
+            self.del_stack.push(DelFrame::default());
+            return Ok(false);
+        }
+
+        if let Some(del) = self.del_stack.last_mut() {
+            if is_deleted_text_tag(prefix_bytes, local.as_ref(), self.dialect)
+                || is_text_run_tag(prefix_bytes, local.as_ref(), self.dialect)
+            {
+                del.in_del_text_depth += 1;
+            } else if is_paragraph_tag(prefix_bytes, local.as_ref(), self.dialect) {
+                if !del.buf.is_empty() || del.streamed_seg_id.is_some() {
+                    Self::push_del_char(del, '\n', stream)?;
+                }
+            } else if local.as_ref() == b"tab" {
+                Self::push_del_char(del, '\t', stream)?;
+            } else if matches!(local.as_ref(), b"br" | b"cr") {
+                Self::push_del_char(del, '\n', stream)?;
+            }
+            return Ok(false);
+        }
+
         if is_paragraph_tag(prefix_bytes, local.as_ref(), self.dialect) {
             if byte_cap.is_some_and(|cap| !stream.in_paragraph() && pos >= cap) {
                 return Ok(true);
             }
             stream.push_paragraph();
+            self.para_deletions.push(PendingDeletions::default());
         } else if is_text_run_tag(prefix_bytes, local.as_ref(), self.dialect)
             && stream.in_paragraph()
         {
@@ -557,10 +754,10 @@ impl OoxmlTextState {
         Ok(false)
     }
 
-    fn on_end(
+    fn on_end<S: CanonicalTextSink + ?Sized>(
         &mut self,
         end: &quick_xml::events::BytesEnd<'_>,
-        stream: &mut CanonicalTextStreamEmitter<'_, '_>,
+        stream: &mut CanonicalTextStreamEmitter<'_, S>,
     ) -> Result<(), ExtractError> {
         self.xml_depth = self.xml_depth.saturating_sub(1);
         let name = end.name();
@@ -603,10 +800,29 @@ impl OoxmlTextState {
             return Ok(());
         }
 
+        if is_deletion_container_tag(prefix_bytes, local.as_ref(), self.dialect) {
+            if let Some(del) = self.del_stack.pop() {
+                self.finalize_del_frame(del, stream)?;
+            }
+            return Ok(());
+        }
+
+        if let Some(del) = self.del_stack.last_mut() {
+            if is_deleted_text_tag(prefix_bytes, local.as_ref(), self.dialect)
+                || is_text_run_tag(prefix_bytes, local.as_ref(), self.dialect)
+            {
+                del.in_del_text_depth = del.in_del_text_depth.saturating_sub(1);
+            }
+            return Ok(());
+        }
+
         if is_text_run_tag(prefix_bytes, local.as_ref(), self.dialect) {
             self.in_text_depth = self.in_text_depth.saturating_sub(1);
         } else if is_paragraph_tag(prefix_bytes, local.as_ref(), self.dialect) {
             stream.pop_paragraph()?;
+            if let Some(mut deletions) = self.para_deletions.pop() {
+                deletions.flush_to(stream)?;
+            }
         }
         Ok(())
     }

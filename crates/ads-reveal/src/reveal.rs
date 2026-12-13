@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::fs::{self, File};
+use std::io::{Seek, SeekFrom};
 use std::path::Path;
 
 use ads_types::{Hmac256, Locator, ObjectFlags};
@@ -12,7 +13,7 @@ use crate::key::{KeyLookup, LedgerMasterKey};
 use crate::verify::{
     DEFAULT_STREAMING_CHUNK_BYTES, DetectorCatalog, ResolvedCatalogRule, SpanVerifyStatus,
     StreamTarget, WindowVerifyError, extract_flat_file_range, lookup_catalog_rule,
-    stream_find_matching_spans, verify_file_span_window,
+    resolve_file_codec, stream_find_matching_spans_with_codec, verify_file_span_window,
 };
 
 /// Single-locator request for [`OnDemandReveal::reveal`].
@@ -28,6 +29,9 @@ pub struct RevealRequest<'a> {
     pub key_id: [u8; 32],
     /// Expected injective `value_hmac` recorded at scan time.
     pub expected_value_hmac: Hmac256,
+    /// Optional explicit text encoding label (e.g. `"windows-1251"`, `"KOI8-R"`, `"UTF-16LE"`).
+    /// When `None`, BOM auto-detection (`UTF-8` / `UTF-16LE` / `UTF-16BE`) is used, defaulting to UTF-8.
+    pub encoding: Option<String>,
 }
 
 /// Object-level request for [`OnDemandReveal::reveal_object`] supporting `LOCATORS_TRUNCATED`.
@@ -45,6 +49,8 @@ pub struct ObjectRevealRequest<'a> {
     pub key_id: [u8; 32],
     /// Expected injective `value_hmac` recorded at scan time.
     pub expected_value_hmac: Hmac256,
+    /// Optional explicit text encoding label (`None` auto-detects BOM or defaults to UTF-8).
+    pub encoding: Option<String>,
 }
 
 /// Execution options for [`OnDemandReveal`].
@@ -193,12 +199,18 @@ impl OnDemandReveal {
             Ok(m) => m.len(),
             Err(e) => return RevealOutcome::IoError(e.to_string()),
         };
+        let codec = match resolve_file_codec(request.encoding.as_deref(), &mut file) {
+            Ok(Ok(c)) => c,
+            Ok(Err(msg)) => return RevealOutcome::IoError(msg),
+            Err(e) => return RevealOutcome::IoError(e.to_string()),
+        };
 
         match verify_file_span_window(
             &mut file,
             file_len,
             raw_start,
             raw_end,
+            codec,
             rule,
             custom_validator,
             &master_key,
@@ -263,6 +275,14 @@ fn reveal_streaming(
         Ok(f) => f,
         Err(e) => return ObjectRevealOutcome::IoError(e.to_string()),
     };
+    let codec = match resolve_file_codec(request.encoding.as_deref(), &mut file) {
+        Ok(Ok(c)) => c,
+        Ok(Err(msg)) => return ObjectRevealOutcome::IoError(msg),
+        Err(e) => return ObjectRevealOutcome::IoError(e.to_string()),
+    };
+    if let Err(e) = file.seek(SeekFrom::Start(0)) {
+        return ObjectRevealOutcome::IoError(e.to_string());
+    }
 
     let targets = [StreamTarget {
         target_index: 0,
@@ -273,8 +293,9 @@ fn reveal_streaming(
     let chunk_bytes = options
         .streaming_chunk_bytes
         .unwrap_or(DEFAULT_STREAMING_CHUNK_BYTES);
-    let matched = match stream_find_matching_spans(
+    let matched = match stream_find_matching_spans_with_codec(
         &mut file,
+        codec,
         &targets,
         options.custom_validator,
         chunk_bytes,
@@ -316,6 +337,11 @@ fn reveal_direct_locators(
         Ok(m) => m.len(),
         Err(e) => return ObjectRevealOutcome::IoError(e.to_string()),
     };
+    let codec = match resolve_file_codec(request.encoding.as_deref(), &mut file) {
+        Ok(Ok(c)) => c,
+        Ok(Err(msg)) => return ObjectRevealOutcome::IoError(msg),
+        Err(e) => return ObjectRevealOutcome::IoError(e.to_string()),
+    };
 
     let mut occurrences = Vec::with_capacity(request.locators.len());
     for loc in request.locators {
@@ -327,6 +353,7 @@ fn reveal_direct_locators(
             file_len,
             raw_start,
             raw_end,
+            codec,
             rule,
             custom_validator,
             master_key,

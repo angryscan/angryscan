@@ -128,6 +128,7 @@ impl FormatExtractor for MockPdfTier1PreCommitEscalate {
             locator_segments: vec![LocatorSegment::DocumentPage { page: 1 }],
             base_offset: Some(0),
             encoding: Some(String::from("utf-8")),
+            offset_map: None,
         })?;
         assert!(!emitter.is_committed());
         assert_eq!(emitter.buffered_event_count(), 1);
@@ -191,6 +192,7 @@ impl FormatExtractor for MockPdfTier2Native {
             locator_segments: vec![LocatorSegment::DocumentPage { page: 1 }],
             base_offset: Some(0),
             encoding: Some(String::from("utf-8")),
+            offset_map: None,
         })?;
 
         Ok(ExtractOutcome::Completed {
@@ -323,6 +325,7 @@ impl FormatExtractor for MockPdfTier1PostCommitEscalate {
             locator_segments: vec![LocatorSegment::DocumentPage { page: 1 }],
             base_offset: Some(0),
             encoding: None,
+            offset_map: None,
         })?;
 
         Ok(ExtractOutcome::Escalate(EscalateReason::CorruptStructure(
@@ -395,6 +398,7 @@ impl FormatExtractor for StubExtractor {
                     locator_segments: vec![],
                     base_offset: Some(0),
                     encoding: None,
+                    offset_map: None,
                 })?;
                 Ok(ExtractOutcome::Completed {
                     estimated: false,
@@ -1007,6 +1011,7 @@ impl FormatExtractor for StreamingCommittedExtractor {
             locator_segments: vec![],
             base_offset: Some(0),
             encoding: None,
+            offset_map: None,
         })?;
         Ok(ExtractOutcome::Completed {
             estimated: false,

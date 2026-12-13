@@ -1,0 +1,59 @@
+//! Unified reactive L2 application facade (`ads-app`) shared across `ads-cli`,
+//! future interactive TUI, and M4 Desktop without `clap`, GUI frameworks, `tokio`, or SQLite.
+
+#![forbid(unsafe_code)]
+
+pub mod error;
+pub mod export;
+pub mod fingerprint;
+pub mod mask;
+pub mod reveal;
+pub mod session;
+pub mod uri;
+pub mod view;
+pub mod workspace;
+
+pub use error::AppError;
+pub use export::{ExportScanOptions, ExportService, StreamingSinkOptions};
+pub use fingerprint::{
+    compute_plan_fingerprint, compute_profile_plan_fingerprint, detector_manifest_from_plan,
+    plan_options_for_sources, plan_options_from_profile,
+};
+pub use mask::{
+    MaskMode, MaskObjectDisposition, MaskObjectResult, MaskRequestOptions, MaskScanReport,
+    MaskService, plan_batch_output_paths, resolve_single_out_path,
+};
+pub use reveal::{RevealContextOptions, RevealContextService};
+pub use session::{
+    IncrementalMode, ResumeScanOptions, ScanEvent, ScanOutputTarget, ScanRunOutcome, ScanSession,
+    ScanSource, StartScanOptions, resume_scan, start_scan,
+};
+pub use uri::parse_file_uri_to_path;
+pub use view::{ScanOverview, ScanView};
+pub use workspace::{LoadedPlanState, Workspace, WorkspaceKeyRegistry, WorkspaceOpenOptions};
+
+// Re-export commonly used L2 domain contracts so callers (CLI/TUI/Desktop) need minimal boilerplate.
+pub use ads_config::{
+    ConfigError, JobConfig, Localizer, PackDiscoveryOptions, PackDiscoveryOrigin, PackLoadWarning,
+    ScanIndexEntry, ScanProfileConfig, TrustConfig, WorkspaceConfig, WorkspaceMode, WorkspacePaths,
+    WorkspaceStore,
+};
+pub use ads_detect::{DetectionPlan, PlanOptions, ScanProfile, UserSignature};
+pub use ads_export::{ExportFormat, ExportGroupBy, StreamExportFormat, StreamingExportSink};
+pub use ads_flow::{FsDiscoveryConfig, STDIN_SOURCE_URI};
+pub use ads_mask::{MaskConfig, MaskStrategy};
+pub use ads_mem::{AntiBombLimits, MemoryProfile};
+pub use ads_reveal::{
+    ContextDisplayMode, InMemoryKeystoreBackend, KeyLookup, KeyProviderConfig, KeyProviderError,
+    KeyProviderWarning, KeySource, KeyStore, LedgerMasterKey, MaskOutcome, MaskWarning,
+    OsKeystoreBackend, RevealContextOutcome, SpanVerifyStatus,
+};
+pub use ads_sink::{
+    DiscoveryStats, FindingRecord, ObjectScanSummary, ObjectStatus, ScanLifecycleState,
+    ScanProgressSnapshot, ScanSummary,
+};
+pub use ads_store::{
+    DiffOptions, FacetCounts, ObjectFilter, ObjectPageRequest, ObjectPageResponse, ObjectRow,
+    ObjectSort, ScanDiff, ScanMeta,
+};
+pub use ads_types::{IncludeRawValues, Locator, PluginFaultSummary, ReadPlan, Severity};

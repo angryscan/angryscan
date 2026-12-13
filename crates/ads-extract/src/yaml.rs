@@ -734,6 +734,7 @@ fn emit_text_bounded(
             locator_segments: loc,
             base_offset: None,
             encoding: Some(String::from("UTF-8")),
+            offset_map: None,
         });
     }
     let mut start = 0usize;
@@ -750,6 +751,7 @@ fn emit_text_bounded(
             locator_segments: loc.clone(),
             base_offset: None,
             encoding: Some(String::from("UTF-8")),
+            offset_map: None,
         })?;
         start = end;
     }

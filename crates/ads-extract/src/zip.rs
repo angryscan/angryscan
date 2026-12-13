@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use ads_mem::{AntiBombLimits, ArchiveQuotaSession, ContainerQuotaGuard, QuotaError};
 use flate2::read::DeflateDecoder;
+use flate2::write::DeflateEncoder;
+use flate2::{Compression, Crc};
 
 use crate::archive::{QuotaLimitedReader, QuotaTripwire};
 use crate::context::CancelToken;
@@ -35,8 +37,14 @@ const CD_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const INITIAL_ENTRIES_CAP: usize = 4096;
 
 const ZIP64_EXTRA_TAG: u16 = 0x0001;
+const ZIP_EXTRA_PADDING_TAG: u16 = 0xFFFF;
 const ZIP_FLAG_ENCRYPTED: u16 = 0x0001;
+const ZIP_FLAG_DATA_DESCRIPTOR: u16 = 0x0008;
 const ZIP_FLAG_UTF8: u16 = 0x0800;
+const ZIP_VERSION_DEFAULT: u16 = 20;
+const ZIP_VERSION_ZIP64: u16 = 45;
+const ZIP_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+const ZIP64_EOCD_RECORD_SIZE: u64 = 44;
 
 /// Parsed Central Directory and Local File Header metadata for a single ZIP entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +55,14 @@ pub struct ZipEntryMeta {
     pub compression_method: u16,
     /// General purpose bit flag.
     pub flags: u16,
+    /// Version made by field from Central Directory.
+    pub version_made_by: u16,
+    /// MS-DOS last modification time from Central Directory.
+    pub last_mod_time: u16,
+    /// MS-DOS last modification date from Central Directory.
+    pub last_mod_date: u16,
+    /// External file attributes from Central Directory.
+    pub external_attr: u32,
     /// Declared CRC-32 checksum.
     pub crc32: u32,
     /// Compressed payload size in bytes.
@@ -574,96 +590,9 @@ fn parse_central_directory_streaming(
         if cancel.is_some_and(CancelToken::is_cancelled) {
             return Err(ExtractError::Cancelled);
         }
-
-        let header = cd.read_slice(CD_ENTRY_FIXED_LEN, "truncated ZIP Central Directory entry")?;
-        if read_u32_le(header, 0)? != CD_ENTRY_SIG {
-            return Err(ExtractError::Corrupt(String::from(
-                "invalid ZIP Central Directory entry signature",
-            )));
-        }
-
-        let flags = read_u16_le(header, 8)?;
-        let compression_method = read_u16_le(header, 10)?;
-        let crc32 = read_u32_le(header, 16)?;
-        let comp_32 = read_u32_le(header, 20)?;
-        let uncomp_32 = read_u32_le(header, 24)?;
-        let name_len = usize::from(read_u16_le(header, 28)?);
-        let extra_len = usize::from(read_u16_le(header, 30)?);
-        let comment_len = usize::from(read_u16_le(header, 32)?);
-        let disk_start_16 = read_u16_le(header, 34)?;
-        let lfh_offset_32 = read_u32_le(header, 42)?;
-
-        let var_len = name_len + extra_len + comment_len;
-        let var_bytes =
-            cd.read_slice(var_len, "truncated ZIP Central Directory variable fields")?;
-        let name_bytes = &var_bytes[..name_len];
-        let extra_bytes = &var_bytes[name_len..name_len + extra_len];
-
-        let (uncompressed_size, compressed_size, local_header_offset, disk_start) =
-            resolve_cd_zip64_extra(
-                extra_bytes,
-                uncomp_32,
-                comp_32,
-                lfh_offset_32,
-                disk_start_16,
-            )?;
-
-        if disk_start != 0 {
-            return Err(ExtractError::Corrupt(String::from(
-                "multi-disk ZIP entries are not supported",
-            )));
-        }
-
-        let name = decode_zip_entry_name(name_bytes, flags);
-        let is_dir = name.ends_with('/');
-        let is_encrypted = (flags & ZIP_FLAG_ENCRYPTED) != 0;
-
-        if compression_method == ZIP_METHOD_STORE
-            && !is_encrypted
-            && !is_dir
-            && compressed_size != uncompressed_size
-        {
-            return Err(ExtractError::Corrupt(format!(
-                "ZIP Store entry '{name}' has mismatched compressed/uncompressed sizes"
-            )));
-        }
-
-        let data_start = read_local_header_data_start(
-            source,
-            local_header_offset,
-            cd_offset,
-            file_len,
-            uncompressed_size,
-            limits,
-        )?;
-        let data_end = data_start.checked_add(compressed_size).ok_or_else(|| {
-            ExtractError::Corrupt(String::from("ZIP entry compressed data end overflow"))
-        })?;
-        if data_end > file_len {
-            return Err(ExtractError::Corrupt(format!(
-                "ZIP entry '{name}' extends past EOF"
-            )));
-        }
-        if data_end > cd_offset {
-            return Err(ExtractError::Quota(QuotaError::ArchiveBombSuspected {
-                expanded_bytes: uncompressed_size.max(data_end - cd_offset),
-                compressed_bytes: cd_offset.max(1),
-                max_expansion_ratio: limits.max_expansion_ratio,
-            }));
-        }
-
-        entries.push(ZipEntryMeta {
-            name,
-            compression_method,
-            flags,
-            crc32,
-            compressed_size,
-            uncompressed_size,
-            local_header_offset,
-            data_start,
-            is_dir,
-            is_encrypted,
-        });
+        entries.push(parse_single_cd_entry(
+            source, &mut cd, cd_offset, file_len, limits,
+        )?);
     }
 
     if !cd.is_exhausted() {
@@ -673,6 +602,111 @@ fn parse_central_directory_streaming(
     }
 
     Ok(entries)
+}
+
+fn parse_single_cd_entry(
+    source: &dyn RandomAccessSource,
+    cd: &mut CdWindowReader<'_>,
+    cd_offset: u64,
+    file_len: u64,
+    limits: AntiBombLimits,
+) -> Result<ZipEntryMeta, ExtractError> {
+    let header = cd.read_slice(CD_ENTRY_FIXED_LEN, "truncated ZIP Central Directory entry")?;
+    if read_u32_le(header, 0)? != CD_ENTRY_SIG {
+        return Err(ExtractError::Corrupt(String::from(
+            "invalid ZIP Central Directory entry signature",
+        )));
+    }
+
+    let version_made_by = read_u16_le(header, 4)?;
+    let flags = read_u16_le(header, 8)?;
+    let compression_method = read_u16_le(header, 10)?;
+    let last_mod_time = read_u16_le(header, 12)?;
+    let last_mod_date = read_u16_le(header, 14)?;
+    let crc32 = read_u32_le(header, 16)?;
+    let comp_32 = read_u32_le(header, 20)?;
+    let uncomp_32 = read_u32_le(header, 24)?;
+    let name_len = usize::from(read_u16_le(header, 28)?);
+    let extra_len = usize::from(read_u16_le(header, 30)?);
+    let comment_len = usize::from(read_u16_le(header, 32)?);
+    let disk_start_16 = read_u16_le(header, 34)?;
+    let external_attr = read_u32_le(header, 38)?;
+    let lfh_offset_32 = read_u32_le(header, 42)?;
+
+    let var_len = name_len + extra_len + comment_len;
+    let var_bytes = cd.read_slice(var_len, "truncated ZIP Central Directory variable fields")?;
+    let name_bytes = &var_bytes[..name_len];
+    let extra_bytes = &var_bytes[name_len..name_len + extra_len];
+
+    let (uncompressed_size, compressed_size, local_header_offset, disk_start) =
+        resolve_cd_zip64_extra(
+            extra_bytes,
+            uncomp_32,
+            comp_32,
+            lfh_offset_32,
+            disk_start_16,
+        )?;
+
+    if disk_start != 0 {
+        return Err(ExtractError::Corrupt(String::from(
+            "multi-disk ZIP entries are not supported",
+        )));
+    }
+
+    let name = decode_zip_entry_name(name_bytes, flags);
+    let is_dir = name.ends_with('/');
+    let is_encrypted = (flags & ZIP_FLAG_ENCRYPTED) != 0;
+
+    if compression_method == ZIP_METHOD_STORE
+        && !is_encrypted
+        && !is_dir
+        && compressed_size != uncompressed_size
+    {
+        return Err(ExtractError::Corrupt(format!(
+            "ZIP Store entry '{name}' has mismatched compressed/uncompressed sizes"
+        )));
+    }
+
+    let data_start = read_local_header_data_start(
+        source,
+        local_header_offset,
+        cd_offset,
+        file_len,
+        uncompressed_size,
+        limits,
+    )?;
+    let data_end = data_start.checked_add(compressed_size).ok_or_else(|| {
+        ExtractError::Corrupt(String::from("ZIP entry compressed data end overflow"))
+    })?;
+    if data_end > file_len {
+        return Err(ExtractError::Corrupt(format!(
+            "ZIP entry '{name}' extends past EOF"
+        )));
+    }
+    if data_end > cd_offset {
+        return Err(ExtractError::Quota(QuotaError::ArchiveBombSuspected {
+            expanded_bytes: uncompressed_size.max(data_end - cd_offset),
+            compressed_bytes: cd_offset.max(1),
+            max_expansion_ratio: limits.max_expansion_ratio,
+        }));
+    }
+
+    Ok(ZipEntryMeta {
+        name,
+        compression_method,
+        flags,
+        version_made_by,
+        last_mod_time,
+        last_mod_date,
+        external_attr,
+        crc32,
+        compressed_size,
+        uncompressed_size,
+        local_header_offset,
+        data_start,
+        is_dir,
+        is_encrypted,
+    })
 }
 
 fn resolve_cd_zip64_extra(
@@ -919,4 +953,626 @@ fn read_u64_le(buf: &[u8], off: usize) -> Result<u64, ExtractError> {
     Ok(u64::from_le_bytes([
         slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
     ]))
+}
+
+#[derive(Debug, Clone)]
+struct WrittenZipEntry {
+    name: String,
+    version_made_by: u16,
+    version_needed: u16,
+    flags: u16,
+    compression_method: u16,
+    last_mod_time: u16,
+    last_mod_date: u16,
+    crc32: u32,
+    compressed_size: u64,
+    uncompressed_size: u64,
+    external_attr: u32,
+    local_header_offset: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct EntryHeaderTemplate {
+    version_made_by: u16,
+    flags: u16,
+    last_mod_time: u16,
+    last_mod_date: u16,
+    external_attr: u32,
+}
+
+impl EntryHeaderTemplate {
+    fn from_meta(meta: Option<&ZipEntryMeta>) -> Self {
+        match meta {
+            Some(m) => Self {
+                version_made_by: m.version_made_by,
+                flags: ZIP_FLAG_UTF8,
+                last_mod_time: m.last_mod_time,
+                last_mod_date: m.last_mod_date,
+                external_attr: m.external_attr,
+            },
+            None => Self {
+                version_made_by: ZIP_VERSION_DEFAULT,
+                flags: ZIP_FLAG_UTF8,
+                last_mod_time: 0,
+                last_mod_date: 0,
+                external_attr: 0,
+            },
+        }
+    }
+}
+
+struct CountingWriter<W> {
+    inner: W,
+    bytes_written: u64,
+}
+
+impl<W> CountingWriter<W> {
+    const fn new(inner: W) -> Self {
+        Self {
+            inner,
+            bytes_written: 0,
+        }
+    }
+}
+
+impl<W: io::Write> io::Write for CountingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.bytes_written = self
+            .bytes_written
+            .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Pure-Rust streaming ZIP / ZIP64 archive writer with zero-recompression entry raw copy
+/// and seek-patched Local File Headers without Data Descriptors.
+pub struct ZipWriter<W: io::Write + io::Seek> {
+    writer: W,
+    entries: Vec<WrittenZipEntry>,
+    force_zip64: bool,
+}
+
+impl<W: io::Write + io::Seek> fmt::Debug for ZipWriter<W> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ZipWriter")
+            .field("entry_count", &self.entries.len())
+            .field("force_zip64", &self.force_zip64)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<W: io::Write + io::Seek> ZipWriter<W> {
+    /// Creates a new [`ZipWriter`] writing to `writer`.
+    #[must_use]
+    pub fn new(writer: W) -> Self {
+        Self {
+            writer,
+            entries: Vec::new(),
+            force_zip64: false,
+        }
+    }
+
+    /// Forces ZIP64 Local File Header extra fields, Central Directory extra fields, and
+    /// ZIP64 EOCD / Locator records even for small archives (primarily for testing).
+    #[must_use]
+    pub const fn with_force_zip64(mut self, force: bool) -> Self {
+        self.force_zip64 = force;
+        self
+    }
+
+    /// Streams an existing entry verbatim from `source` without decompression or recompression,
+    /// clearing the Data Descriptor bit (`0x0008`) and preserving Central Directory metadata.
+    pub fn raw_copy_entry(
+        &mut self,
+        source: &dyn RandomAccessSource,
+        entry: &ZipEntryMeta,
+    ) -> Result<(), ExtractError> {
+        if entry.is_encrypted {
+            return Err(ExtractError::Corrupt(format!(
+                "cannot raw-copy encrypted ZIP entry '{}'",
+                entry.name
+            )));
+        }
+        let _ = validate_entry_name_len(&entry.name)?;
+        let flags = (entry.flags & !ZIP_FLAG_DATA_DESCRIPTOR) | ZIP_FLAG_UTF8;
+        let needs_zip64 = self.force_zip64
+            || entry.compressed_size >= u64::from(u32::MAX)
+            || entry.uncompressed_size >= u64::from(u32::MAX);
+        let version_needed = if needs_zip64 {
+            ZIP_VERSION_ZIP64
+        } else {
+            ZIP_VERSION_DEFAULT
+        };
+
+        let lfh_offset = self.writer.stream_position()?;
+        let extra = build_lfh_extra_bytes(
+            needs_zip64,
+            false,
+            entry.uncompressed_size,
+            entry.compressed_size,
+        );
+        write_local_file_header(
+            &mut self.writer,
+            version_needed,
+            flags,
+            entry.compression_method,
+            entry.last_mod_time,
+            entry.last_mod_date,
+            entry.crc32,
+            entry.compressed_size,
+            entry.uncompressed_size,
+            entry.name.as_bytes(),
+            &extra,
+            needs_zip64,
+        )?;
+
+        let mut buf = vec![0u8; ZIP_STREAM_CHUNK_BYTES];
+        let mut copied = 0u64;
+        while copied < entry.compressed_size {
+            let remaining = entry.compressed_size - copied;
+            let to_read = usize::try_from(remaining)
+                .unwrap_or(usize::MAX)
+                .min(buf.len());
+            let src_off = entry.data_start.checked_add(copied).ok_or_else(|| {
+                ExtractError::Corrupt(String::from("ZIP raw copy offset overflow"))
+            })?;
+            source.read_exact_at(src_off, &mut buf[..to_read])?;
+            self.writer.write_all(&buf[..to_read])?;
+            copied = copied.saturating_add(u64::try_from(to_read).unwrap_or(u64::MAX));
+        }
+
+        self.entries.push(WrittenZipEntry {
+            name: entry.name.clone(),
+            version_made_by: entry.version_made_by,
+            version_needed,
+            flags,
+            compression_method: entry.compression_method,
+            last_mod_time: entry.last_mod_time,
+            last_mod_date: entry.last_mod_date,
+            crc32: entry.crc32,
+            compressed_size: entry.compressed_size,
+            uncompressed_size: entry.uncompressed_size,
+            external_attr: entry.external_attr,
+            local_header_offset: lfh_offset,
+        });
+        Ok(())
+    }
+
+    /// Compresses `reader` with Deflate (`method = 8`), computes CRC-32 on the fly, and patches
+    /// the Local File Header via `seek` without emitting a Data Descriptor.
+    pub fn write_deflated_entry(
+        &mut self,
+        name: &str,
+        meta: Option<&ZipEntryMeta>,
+        reader: &mut dyn io::Read,
+    ) -> Result<(), ExtractError> {
+        self.write_streaming_entry(name, meta, ZIP_METHOD_DEFLATE, true, reader)
+    }
+
+    /// Compresses `data` with Deflate (`method = 8`) and writes it as a ZIP entry.
+    pub fn write_deflated_bytes(
+        &mut self,
+        name: &str,
+        meta: Option<&ZipEntryMeta>,
+        data: &[u8],
+    ) -> Result<(), ExtractError> {
+        let reserve_zip64 = self.force_zip64 || data.len() >= 0xFF00_0000;
+        let mut cursor = io::Cursor::new(data);
+        self.write_streaming_entry(name, meta, ZIP_METHOD_DEFLATE, reserve_zip64, &mut cursor)
+    }
+
+    /// Streams `reader` uncompressed (`method = 0`), computes CRC-32 on the fly, and patches
+    /// the Local File Header via `seek`.
+    pub fn write_stored_entry(
+        &mut self,
+        name: &str,
+        meta: Option<&ZipEntryMeta>,
+        reader: &mut dyn io::Read,
+    ) -> Result<(), ExtractError> {
+        self.write_streaming_entry(name, meta, ZIP_METHOD_STORE, true, reader)
+    }
+
+    /// Writes `data` uncompressed (`method = 0`) as a ZIP entry.
+    pub fn write_stored_bytes(
+        &mut self,
+        name: &str,
+        meta: Option<&ZipEntryMeta>,
+        data: &[u8],
+    ) -> Result<(), ExtractError> {
+        let reserve_zip64 = self.force_zip64 || data.len() >= u32::MAX as usize;
+        let mut cursor = io::Cursor::new(data);
+        self.write_streaming_entry(name, meta, ZIP_METHOD_STORE, reserve_zip64, &mut cursor)
+    }
+
+    fn write_streaming_entry(
+        &mut self,
+        name: &str,
+        meta: Option<&ZipEntryMeta>,
+        method: u16,
+        reserve_zip64_slot: bool,
+        reader: &mut dyn io::Read,
+    ) -> Result<(), ExtractError> {
+        let _ = validate_entry_name_len(name)?;
+        let tmpl = EntryHeaderTemplate::from_meta(meta);
+        let lfh_offset = self.writer.stream_position()?;
+
+        let initial_extra = build_lfh_extra_bytes(false, reserve_zip64_slot, 0, 0);
+        write_local_file_header(
+            &mut self.writer,
+            ZIP_VERSION_DEFAULT,
+            tmpl.flags,
+            method,
+            tmpl.last_mod_time,
+            tmpl.last_mod_date,
+            0,
+            0,
+            0,
+            name.as_bytes(),
+            &initial_extra,
+            false,
+        )?;
+
+        let (compressed_size, uncompressed_size, crc32) =
+            stream_entry_payload(&mut self.writer, method, reader)?;
+        let end_pos = self.writer.stream_position()?;
+
+        let needs_zip64 = self.force_zip64
+            || compressed_size >= u64::from(u32::MAX)
+            || uncompressed_size >= u64::from(u32::MAX);
+        if needs_zip64 && !reserve_zip64_slot {
+            return Err(ExtractError::Corrupt(String::from(
+                "ZIP64 entry size exceeded without reserved LFH slot",
+            )));
+        }
+        let version_needed = if needs_zip64 {
+            ZIP_VERSION_ZIP64
+        } else {
+            ZIP_VERSION_DEFAULT
+        };
+
+        self.writer.seek(io::SeekFrom::Start(lfh_offset))?;
+        let patched_extra = build_lfh_extra_bytes(
+            needs_zip64,
+            reserve_zip64_slot,
+            uncompressed_size,
+            compressed_size,
+        );
+        write_local_file_header(
+            &mut self.writer,
+            version_needed,
+            tmpl.flags,
+            method,
+            tmpl.last_mod_time,
+            tmpl.last_mod_date,
+            crc32,
+            compressed_size,
+            uncompressed_size,
+            name.as_bytes(),
+            &patched_extra,
+            needs_zip64,
+        )?;
+        self.writer.seek(io::SeekFrom::Start(end_pos))?;
+
+        self.entries.push(WrittenZipEntry {
+            name: name.to_owned(),
+            version_made_by: tmpl.version_made_by,
+            version_needed,
+            flags: tmpl.flags,
+            compression_method: method,
+            last_mod_time: tmpl.last_mod_time,
+            last_mod_date: tmpl.last_mod_date,
+            crc32,
+            compressed_size,
+            uncompressed_size,
+            external_attr: tmpl.external_attr,
+            local_header_offset: lfh_offset,
+        });
+        Ok(())
+    }
+
+    /// Finalizes the archive by writing the Central Directory, optional ZIP64 EOCD/Locator,
+    /// and standard EOCD record, returning the inner writer.
+    pub fn finish(mut self) -> Result<W, ExtractError> {
+        let cd_offset = self.writer.stream_position()?;
+        let mut cd_size = 0u64;
+        for entry in &self.entries {
+            cd_size =
+                cd_size.saturating_add(write_cd_entry(&mut self.writer, entry, self.force_zip64)?);
+        }
+
+        let total_entries = u64::try_from(self.entries.len()).unwrap_or(u64::MAX);
+        let needs_zip64_eocd = self.force_zip64
+            || total_entries >= u64::from(u16::MAX)
+            || cd_size >= u64::from(u32::MAX)
+            || cd_offset >= u64::from(u32::MAX);
+        if needs_zip64_eocd {
+            write_zip64_eocd_and_locator(&mut self.writer, total_entries, cd_size, cd_offset)?;
+        }
+
+        write_standard_eocd(
+            &mut self.writer,
+            total_entries,
+            cd_size,
+            cd_offset,
+            self.force_zip64,
+        )?;
+        self.writer.flush()?;
+        Ok(self.writer)
+    }
+}
+
+fn stream_entry_payload<W: io::Write>(
+    writer: &mut W,
+    method: u16,
+    reader: &mut dyn io::Read,
+) -> Result<(u64, u64, u32), ExtractError> {
+    let mut crc = Crc::new();
+    let mut uncompressed_size = 0u64;
+    let mut buf = vec![0u8; ZIP_STREAM_CHUNK_BYTES];
+
+    let compressed_size = match method {
+        ZIP_METHOD_DEFLATE => {
+            let mut encoder =
+                DeflateEncoder::new(CountingWriter::new(writer), Compression::default());
+            copy_with_crc(
+                reader,
+                &mut encoder,
+                &mut crc,
+                &mut uncompressed_size,
+                &mut buf,
+            )?;
+            encoder.finish()?.bytes_written
+        }
+        ZIP_METHOD_STORE => {
+            copy_with_crc(reader, writer, &mut crc, &mut uncompressed_size, &mut buf)?;
+            uncompressed_size
+        }
+        other => {
+            return Err(ExtractError::Corrupt(format!(
+                "unsupported ZIP write compression method {other}"
+            )));
+        }
+    };
+
+    Ok((compressed_size, uncompressed_size, crc.sum()))
+}
+
+fn copy_with_crc<W: io::Write>(
+    reader: &mut dyn io::Read,
+    writer: &mut W,
+    crc: &mut Crc,
+    uncompressed_size: &mut u64,
+    buf: &mut [u8],
+) -> Result<(), ExtractError> {
+    loop {
+        match reader.read(buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => {
+                crc.update(&buf[..n]);
+                *uncompressed_size =
+                    uncompressed_size.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+                writer.write_all(&buf[..n])?;
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
+fn write_cd_entry<W: io::Write>(
+    writer: &mut W,
+    entry: &WrittenZipEntry,
+    force_zip64: bool,
+) -> Result<u64, ExtractError> {
+    let need_uncomp = force_zip64 || entry.uncompressed_size >= u64::from(u32::MAX);
+    let need_comp = force_zip64 || entry.compressed_size >= u64::from(u32::MAX);
+    let need_offset = force_zip64 || entry.local_header_offset >= u64::from(u32::MAX);
+
+    let mut extra = Vec::new();
+    if need_uncomp || need_comp || need_offset {
+        let payload_len =
+            (usize::from(need_uncomp) + usize::from(need_comp) + usize::from(need_offset)) * 8;
+        extra.extend_from_slice(&ZIP64_EXTRA_TAG.to_le_bytes());
+        extra.extend_from_slice(&u16::try_from(payload_len).unwrap_or(u16::MAX).to_le_bytes());
+        if need_uncomp {
+            extra.extend_from_slice(&entry.uncompressed_size.to_le_bytes());
+        }
+        if need_comp {
+            extra.extend_from_slice(&entry.compressed_size.to_le_bytes());
+        }
+        if need_offset {
+            extra.extend_from_slice(&entry.local_header_offset.to_le_bytes());
+        }
+    }
+
+    let version_needed = if need_uncomp || need_comp || need_offset {
+        entry.version_needed.max(ZIP_VERSION_ZIP64)
+    } else {
+        entry.version_needed
+    };
+    let name_bytes = entry.name.as_bytes();
+    let name_len = u16::try_from(name_bytes.len())
+        .map_err(|_| ExtractError::Corrupt(String::from("ZIP entry name exceeds u16::MAX")))?;
+    let extra_len = u16::try_from(extra.len())
+        .map_err(|_| ExtractError::Corrupt(String::from("ZIP extra field exceeds u16::MAX")))?;
+    let comp_32 = if need_comp {
+        u32::MAX
+    } else {
+        u32::try_from(entry.compressed_size).unwrap_or(u32::MAX)
+    };
+    let uncomp_32 = if need_uncomp {
+        u32::MAX
+    } else {
+        u32::try_from(entry.uncompressed_size).unwrap_or(u32::MAX)
+    };
+    let offset_32 = if need_offset {
+        u32::MAX
+    } else {
+        u32::try_from(entry.local_header_offset).unwrap_or(u32::MAX)
+    };
+
+    let mut cd_fixed = [0u8; CD_ENTRY_FIXED_LEN];
+    cd_fixed[0..4].copy_from_slice(&CD_ENTRY_SIG.to_le_bytes());
+    cd_fixed[4..6].copy_from_slice(&entry.version_made_by.to_le_bytes());
+    cd_fixed[6..8].copy_from_slice(&version_needed.to_le_bytes());
+    cd_fixed[8..10].copy_from_slice(&entry.flags.to_le_bytes());
+    cd_fixed[10..12].copy_from_slice(&entry.compression_method.to_le_bytes());
+    cd_fixed[12..14].copy_from_slice(&entry.last_mod_time.to_le_bytes());
+    cd_fixed[14..16].copy_from_slice(&entry.last_mod_date.to_le_bytes());
+    cd_fixed[16..20].copy_from_slice(&entry.crc32.to_le_bytes());
+    cd_fixed[20..24].copy_from_slice(&comp_32.to_le_bytes());
+    cd_fixed[24..28].copy_from_slice(&uncomp_32.to_le_bytes());
+    cd_fixed[28..30].copy_from_slice(&name_len.to_le_bytes());
+    cd_fixed[30..32].copy_from_slice(&extra_len.to_le_bytes());
+    cd_fixed[38..42].copy_from_slice(&entry.external_attr.to_le_bytes());
+    cd_fixed[42..46].copy_from_slice(&offset_32.to_le_bytes());
+
+    writer.write_all(&cd_fixed)?;
+    writer.write_all(name_bytes)?;
+    writer.write_all(&extra)?;
+
+    Ok((CD_ENTRY_FIXED_LEN + name_bytes.len() + extra.len()) as u64)
+}
+
+fn write_zip64_eocd_and_locator<W: io::Write>(
+    writer: &mut W,
+    total_entries: u64,
+    cd_size: u64,
+    cd_offset: u64,
+) -> Result<(), ExtractError> {
+    let zip64_eocd_offset = cd_offset
+        .checked_add(cd_size)
+        .ok_or_else(|| ExtractError::Corrupt(String::from("ZIP64 EOCD offset overflow")))?;
+    let mut z64_eocd = [0u8; 56];
+    z64_eocd[0..4].copy_from_slice(&ZIP64_EOCD_SIG.to_le_bytes());
+    z64_eocd[4..12].copy_from_slice(&ZIP64_EOCD_RECORD_SIZE.to_le_bytes());
+    z64_eocd[12..14].copy_from_slice(&ZIP_VERSION_ZIP64.to_le_bytes());
+    z64_eocd[14..16].copy_from_slice(&ZIP_VERSION_ZIP64.to_le_bytes());
+    z64_eocd[24..32].copy_from_slice(&total_entries.to_le_bytes());
+    z64_eocd[32..40].copy_from_slice(&total_entries.to_le_bytes());
+    z64_eocd[40..48].copy_from_slice(&cd_size.to_le_bytes());
+    z64_eocd[48..56].copy_from_slice(&cd_offset.to_le_bytes());
+    writer.write_all(&z64_eocd)?;
+
+    let mut locator = [0u8; 20];
+    locator[0..4].copy_from_slice(&ZIP64_EOCD_LOCATOR_SIG.to_le_bytes());
+    locator[8..16].copy_from_slice(&zip64_eocd_offset.to_le_bytes());
+    locator[16..20].copy_from_slice(&1u32.to_le_bytes());
+    writer.write_all(&locator)?;
+    Ok(())
+}
+
+fn write_standard_eocd<W: io::Write>(
+    writer: &mut W,
+    total_entries: u64,
+    cd_size: u64,
+    cd_offset: u64,
+    force_zip64: bool,
+) -> Result<(), ExtractError> {
+    let eocd_entries = if force_zip64 || total_entries >= u64::from(u16::MAX) {
+        u16::MAX
+    } else {
+        u16::try_from(total_entries).unwrap_or(u16::MAX)
+    };
+    let eocd_cd_size = if force_zip64 || cd_size >= u64::from(u32::MAX) {
+        u32::MAX
+    } else {
+        u32::try_from(cd_size).unwrap_or(u32::MAX)
+    };
+    let eocd_cd_offset = if force_zip64 || cd_offset >= u64::from(u32::MAX) {
+        u32::MAX
+    } else {
+        u32::try_from(cd_offset).unwrap_or(u32::MAX)
+    };
+
+    let mut eocd = [0u8; EOCD_MIN_LEN];
+    eocd[0..4].copy_from_slice(&EOCD_SIG.to_le_bytes());
+    eocd[8..10].copy_from_slice(&eocd_entries.to_le_bytes());
+    eocd[10..12].copy_from_slice(&eocd_entries.to_le_bytes());
+    eocd[12..16].copy_from_slice(&eocd_cd_size.to_le_bytes());
+    eocd[16..20].copy_from_slice(&eocd_cd_offset.to_le_bytes());
+    writer.write_all(&eocd)?;
+    Ok(())
+}
+
+fn validate_entry_name_len(name: &str) -> Result<u16, ExtractError> {
+    u16::try_from(name.len())
+        .map_err(|_| ExtractError::Corrupt(String::from("ZIP entry name exceeds 65535 bytes")))
+}
+
+fn build_lfh_extra_bytes(
+    write_zip64: bool,
+    reserve_slot: bool,
+    uncompressed_size: u64,
+    compressed_size: u64,
+) -> Vec<u8> {
+    if write_zip64 {
+        let mut extra = Vec::with_capacity(20);
+        extra.extend_from_slice(&ZIP64_EXTRA_TAG.to_le_bytes());
+        extra.extend_from_slice(&16u16.to_le_bytes());
+        extra.extend_from_slice(&uncompressed_size.to_le_bytes());
+        extra.extend_from_slice(&compressed_size.to_le_bytes());
+        extra
+    } else if reserve_slot {
+        let mut extra = vec![0u8; 20];
+        extra[0..2].copy_from_slice(&ZIP_EXTRA_PADDING_TAG.to_le_bytes());
+        extra[2..4].copy_from_slice(&16u16.to_le_bytes());
+        extra
+    } else {
+        Vec::new()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_local_file_header<W: io::Write>(
+    writer: &mut W,
+    version_needed: u16,
+    flags: u16,
+    compression_method: u16,
+    last_mod_time: u16,
+    last_mod_date: u16,
+    crc32: u32,
+    compressed_size: u64,
+    uncompressed_size: u64,
+    name_bytes: &[u8],
+    extra: &[u8],
+    sentinel_sizes: bool,
+) -> Result<(), ExtractError> {
+    let comp_32 = if sentinel_sizes {
+        u32::MAX
+    } else {
+        u32::try_from(compressed_size).unwrap_or(u32::MAX)
+    };
+    let uncomp_32 = if sentinel_sizes {
+        u32::MAX
+    } else {
+        u32::try_from(uncompressed_size).unwrap_or(u32::MAX)
+    };
+    let name_len = u16::try_from(name_bytes.len())
+        .map_err(|_| ExtractError::Corrupt(String::from("ZIP entry name exceeds u16::MAX")))?;
+    let extra_len = u16::try_from(extra.len())
+        .map_err(|_| ExtractError::Corrupt(String::from("ZIP extra field exceeds u16::MAX")))?;
+
+    let mut lfh = [0u8; LFH_FIXED_LEN];
+    lfh[0..4].copy_from_slice(&LFH_SIG.to_le_bytes());
+    lfh[4..6].copy_from_slice(&version_needed.to_le_bytes());
+    lfh[6..8].copy_from_slice(&flags.to_le_bytes());
+    lfh[8..10].copy_from_slice(&compression_method.to_le_bytes());
+    lfh[10..12].copy_from_slice(&last_mod_time.to_le_bytes());
+    lfh[12..14].copy_from_slice(&last_mod_date.to_le_bytes());
+    lfh[14..18].copy_from_slice(&crc32.to_le_bytes());
+    lfh[18..22].copy_from_slice(&comp_32.to_le_bytes());
+    lfh[22..26].copy_from_slice(&uncomp_32.to_le_bytes());
+    lfh[26..28].copy_from_slice(&name_len.to_le_bytes());
+    lfh[28..30].copy_from_slice(&extra_len.to_le_bytes());
+
+    writer.write_all(&lfh)?;
+    writer.write_all(name_bytes)?;
+    writer.write_all(extra)?;
+    Ok(())
 }

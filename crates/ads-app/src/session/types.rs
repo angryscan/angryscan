@@ -1,0 +1,333 @@
+//! Public option, target, event, and outcome types for [`super::ScanSession`].
+
+use std::fmt;
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use ads_export::StreamExportFormat;
+use ads_flow::{DataSource, FsDiscoveryConfig, PipelineRunReport};
+use ads_mem::{AntiBombLimits, MemoryProfile};
+use ads_sink::{
+    DiscoveryStats, IncrementalBaseline, ScanLifecycleState, ScanProgressSnapshot, ScanSummary,
+};
+use ads_types::{ReadPlan, Severity};
+
+pub(super) const DEFAULT_EVENT_TICK_INTERVAL: Duration = Duration::from_millis(150);
+
+/// Input data source specification for starting a new scan.
+pub enum ScanSource {
+    /// Local filesystem discovery via [`FsDataSource`](ads_flow::FsDataSource).
+    Fs(FsDiscoveryConfig),
+    /// Standard input stream via [`StdinDataSource::from_stdin`](ads_flow::StdinDataSource::from_stdin).
+    Stdin,
+    /// Arbitrary [`std::io::Read + Send`] stream via [`StdinDataSource::from_boxed_reader`](ads_flow::StdinDataSource::from_boxed_reader).
+    Reader(Box<dyn std::io::Read + Send>),
+    /// Custom [`DataSource`] implementation with explicit target labels for `scans/index.json`.
+    Custom {
+        /// Custom data source.
+        source: Box<dyn DataSource + Send>,
+        /// Target labels recorded in `scans/index.json`.
+        targets: Vec<String>,
+    },
+}
+
+impl fmt::Debug for ScanSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Fs(cfg) => f.debug_tuple("Fs").field(cfg).finish(),
+            Self::Stdin => f.write_str("Stdin"),
+            Self::Reader(_) => f.write_str("Reader(..)"),
+            Self::Custom { targets, .. } => f
+                .debug_struct("Custom")
+                .field("targets", targets)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+impl ScanSource {
+    /// Creates a filesystem [`ScanSource`] from root paths with default discovery options.
+    #[must_use]
+    pub fn fs_paths(roots: Vec<PathBuf>) -> Self {
+        Self::Fs(FsDiscoveryConfig::new(roots))
+    }
+}
+
+/// Output target mode for a scan run.
+pub enum ScanOutputTarget {
+    /// Persist results into `<workspace>/scans/<scan_ulid>/` (`ScanStore`) and `scans/index.json`.
+    Store,
+    /// Stream findings directly to `writer` via [`StreamingExportSink`](ads_export::StreamingExportSink)
+    /// without creating a `ScanStore`.
+    Streaming {
+        /// Streaming export format (`jsonl`, `csv`, `sarif`).
+        format: StreamExportFormat,
+        /// Output writer.
+        writer: Box<dyn Write + Send>,
+        /// Prepend UTF-8 BOM for CSV output.
+        excel_bom: bool,
+        /// Tool version string for SARIF output.
+        tool_version: Option<String>,
+    },
+    /// Persist into `ScanStore` AND simultaneously stream findings via [`StreamingExportSink`](ads_export::StreamingExportSink).
+    StoreAndStreaming {
+        /// Streaming export format (`jsonl`, `csv`, `sarif`).
+        format: StreamExportFormat,
+        /// Output writer.
+        writer: Box<dyn Write + Send>,
+        /// Prepend UTF-8 BOM for CSV output.
+        excel_bom: bool,
+        /// Tool version string for SARIF output.
+        tool_version: Option<String>,
+    },
+}
+
+impl fmt::Debug for ScanOutputTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Store => f.write_str("Store"),
+            Self::Streaming {
+                format,
+                excel_bom,
+                tool_version,
+                ..
+            } => f
+                .debug_struct("Streaming")
+                .field("format", format)
+                .field("excel_bom", excel_bom)
+                .field("tool_version", tool_version)
+                .finish_non_exhaustive(),
+            Self::StoreAndStreaming {
+                format,
+                excel_bom,
+                tool_version,
+                ..
+            } => f
+                .debug_struct("StoreAndStreaming")
+                .field("format", format)
+                .field("excel_bom", excel_bom)
+                .field("tool_version", tool_version)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+/// Incremental baseline selection for [`StartScanOptions`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum IncrementalMode {
+    /// Full scan without incremental skipping.
+    #[default]
+    Off,
+    /// Automatically reuse the newest `Completed` scan matching `plan_fingerprint` and `key_id`.
+    LatestCompleted,
+    /// Reuse the specified `scan_ulid` as the incremental baseline.
+    FromScan(String),
+    /// Reuse an explicit pre-exported [`IncrementalBaseline`].
+    Baseline(IncrementalBaseline),
+}
+
+/// Options for starting a new scan via [`super::start_scan`].
+pub struct StartScanOptions {
+    /// Optional explicit scan ULID (generated automatically when `None`).
+    pub scan_ulid: Option<String>,
+    /// Output destination (`Store`, `Streaming`, or `StoreAndStreaming`).
+    pub output: ScanOutputTarget,
+    /// Optional `ReadPlan` override (`None` uses the active `ScanProfileConfig`).
+    pub read_plan: Option<ReadPlan>,
+    /// Optional `MemoryProfile` override (`None` uses `WorkspaceConfig.memory_profile`).
+    pub memory_profile: Option<MemoryProfile>,
+    /// Optional override for retaining raw matched values (`None` uses profile setting).
+    pub include_raw_values: Option<bool>,
+    /// Optional override for sanitized context storage radius (`None` uses profile setting).
+    pub store_context_radius: Option<usize>,
+    /// Optional per-object stall watchdog timeout (`None` uses profile setting).
+    pub object_stall_timeout: Option<Duration>,
+    /// Incremental baseline strategy (`Off` by default).
+    pub incremental: IncrementalMode,
+    /// Optional I/O worker thread count override (`None` uses `MemoryGovernor` plan).
+    pub io_threads: Option<usize>,
+    /// Optional CPU worker thread count override (`None` uses `MemoryGovernor` plan).
+    pub cpu_threads: Option<usize>,
+    /// Optional per-worker distinct-value spill threshold in bytes (`0` = store default `1 MiB`).
+    pub distinct_spill_threshold_bytes: usize,
+    /// Optional container anti-bomb limits override.
+    pub anti_bomb_limits: Option<AntiBombLimits>,
+    /// Observer wake interval for `ProgressTick` / `IndexUpdated` push events (default `150 ms`).
+    pub event_tick_interval: Duration,
+}
+
+impl Default for StartScanOptions {
+    fn default() -> Self {
+        Self {
+            scan_ulid: None,
+            output: ScanOutputTarget::Store,
+            read_plan: None,
+            memory_profile: None,
+            include_raw_values: None,
+            store_context_radius: None,
+            object_stall_timeout: None,
+            incremental: IncrementalMode::Off,
+            io_threads: None,
+            cpu_threads: None,
+            distinct_spill_threshold_bytes: 0,
+            anti_bomb_limits: None,
+            event_tick_interval: DEFAULT_EVENT_TICK_INTERVAL,
+        }
+    }
+}
+
+impl fmt::Debug for StartScanOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StartScanOptions")
+            .field("scan_ulid", &self.scan_ulid)
+            .field("output", &self.output)
+            .field("read_plan", &self.read_plan)
+            .field("memory_profile", &self.memory_profile)
+            .field("include_raw_values", &self.include_raw_values)
+            .field("store_context_radius", &self.store_context_radius)
+            .field("object_stall_timeout", &self.object_stall_timeout)
+            .field("incremental", &self.incremental)
+            .field("io_threads", &self.io_threads)
+            .field("cpu_threads", &self.cpu_threads)
+            .field(
+                "distinct_spill_threshold_bytes",
+                &self.distinct_spill_threshold_bytes,
+            )
+            .field("anti_bomb_limits", &self.anti_bomb_limits)
+            .field("event_tick_interval", &self.event_tick_interval)
+            .finish()
+    }
+}
+
+/// Options for resuming an existing `Paused` / interrupted scan via [`super::resume_scan`].
+pub struct ResumeScanOptions {
+    /// Whether previously `Errored` URIs should be retried (`false` skips them).
+    pub retry_errors: bool,
+    /// Optional explicit filesystem roots overriding `ScanIndexEntry.targets`.
+    pub targets_override: Option<Vec<PathBuf>>,
+    /// Optional full [`FsDiscoveryConfig`] overriding `targets_override` and `ScanIndexEntry.targets`.
+    pub fs_discovery_override: Option<FsDiscoveryConfig>,
+    /// Optional custom [`DataSource`] override.
+    pub custom_source: Option<Box<dyn DataSource + Send>>,
+    /// Optional `MemoryProfile` override (`None` uses `WorkspaceConfig.memory_profile`).
+    pub memory_profile: Option<MemoryProfile>,
+    /// Optional per-object stall watchdog timeout (`None` uses profile setting).
+    pub object_stall_timeout: Option<Duration>,
+    /// Optional sanitized context radius override (`None` uses profile setting).
+    pub store_context_radius: Option<usize>,
+    /// Optional I/O worker thread count override (`None` uses `MemoryGovernor` plan).
+    pub io_threads: Option<usize>,
+    /// Optional CPU worker thread count override (`None` uses `MemoryGovernor` plan).
+    pub cpu_threads: Option<usize>,
+    /// Optional container anti-bomb limits override.
+    pub anti_bomb_limits: Option<AntiBombLimits>,
+    /// Observer wake interval for `ProgressTick` / `IndexUpdated` push events (default `150 ms`).
+    pub event_tick_interval: Duration,
+}
+
+impl Default for ResumeScanOptions {
+    fn default() -> Self {
+        Self {
+            retry_errors: false,
+            targets_override: None,
+            fs_discovery_override: None,
+            custom_source: None,
+            memory_profile: None,
+            object_stall_timeout: None,
+            store_context_radius: None,
+            io_threads: None,
+            cpu_threads: None,
+            anti_bomb_limits: None,
+            event_tick_interval: DEFAULT_EVENT_TICK_INTERVAL,
+        }
+    }
+}
+
+impl fmt::Debug for ResumeScanOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResumeScanOptions")
+            .field("retry_errors", &self.retry_errors)
+            .field("targets_override", &self.targets_override)
+            .field("fs_discovery_override", &self.fs_discovery_override)
+            .field("has_custom_source", &self.custom_source.is_some())
+            .field("memory_profile", &self.memory_profile)
+            .field("object_stall_timeout", &self.object_stall_timeout)
+            .field("store_context_radius", &self.store_context_radius)
+            .field("io_threads", &self.io_threads)
+            .field("cpu_threads", &self.cpu_threads)
+            .field("anti_bomb_limits", &self.anti_bomb_limits)
+            .field("event_tick_interval", &self.event_tick_interval)
+            .finish()
+    }
+}
+
+/// Push telemetry events emitted by [`super::ScanSession::subscribe_events`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScanEvent {
+    /// Scan session coordinator started.
+    Started {
+        /// Scan ULID when backed by `ScanStore`, or `None` for streaming-only scans.
+        scan_ulid: Option<String>,
+        /// Active store epoch (`0` on initial scan, incremented on resume).
+        epoch: u32,
+    },
+    /// Periodic live telemetry tick emitted without busy-looping.
+    ProgressTick(ScanProgressSnapshot),
+    /// Emitted when `ScanStore::live_index_snapshot().generation` advances.
+    IndexUpdated {
+        /// New snapshot generation.
+        generation: u64,
+        /// Total indexed rows (`Affected | Skipped | Errored`).
+        objects_indexed: u64,
+        /// Total finding occurrences observed so far.
+        findings_indexed: u64,
+    },
+    /// Scan cleanly reached a cooperative pause checkpoint and synced WAL.
+    Paused {
+        /// Scan ULID.
+        scan_ulid: Option<String>,
+        /// Paused store epoch.
+        epoch: u32,
+    },
+    /// Scan completed normally.
+    Completed {
+        /// Scan ULID when backed by `ScanStore`.
+        scan_ulid: Option<String>,
+        /// Final scan summary.
+        summary: ScanSummary,
+    },
+    /// Scan was cancelled cooperatively via [`super::ScanSession::cancel`].
+    Cancelled {
+        /// Scan ULID when backed by `ScanStore`.
+        scan_ulid: Option<String>,
+    },
+    /// Scan terminated with a fatal error.
+    Failed {
+        /// Scan ULID when backed by `ScanStore`.
+        scan_ulid: Option<String>,
+        /// Error message.
+        error: String,
+    },
+}
+
+/// Final result returned by [`super::ScanSession::wait`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScanRunOutcome {
+    /// Scan ULID when persisted in `ScanStore`.
+    pub scan_ulid: Option<String>,
+    /// Path to `scans/<scan_ulid>/` when persisted in `ScanStore`.
+    pub scan_dir: Option<PathBuf>,
+    /// Pipeline execution counters and terminal lifecycle state.
+    pub report: PipelineRunReport,
+    /// Final scan summary.
+    pub summary: ScanSummary,
+    /// Final discovery and lifecycle counters.
+    pub discovery_stats: DiscoveryStats,
+    /// Terminal lifecycle state (`Completed` or `Paused { epoch }`).
+    pub final_state: ScanLifecycleState,
+    /// Maximum finding severity observed across all scanned objects, if any.
+    pub max_severity: Option<Severity>,
+    /// Total count of `Errored` objects observed during the scan.
+    pub errored_objects: u64,
+}

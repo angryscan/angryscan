@@ -47,6 +47,8 @@ fn make_config_with_detectors(detector_manifest: Vec<DetectorManifestEntry>) -> 
         include_raw_values: false,
         distinct_spill_threshold_bytes: DEFAULT_DISTINCT_SPILL_THRESHOLD_BYTES,
         detector_manifest,
+        untrusted_packs_allowed: false,
+        untrusted_pack_ids: Vec::new(),
     }
 }
 

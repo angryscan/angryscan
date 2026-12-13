@@ -1,0 +1,1879 @@
+#![allow(clippy::too_many_lines)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ads_app::{
+    AppError, ContextDisplayMode, DiffOptions, ExportFormat, ExportGroupBy, ExportScanOptions,
+    InMemoryKeystoreBackend, MaskConfig, MaskMode, MaskObjectDisposition, MaskOutcome,
+    MaskRequestOptions, MaskWarning, MemoryProfile, ObjectPageRequest, ObjectSort, PlanOptions,
+    ResumeScanOptions, RevealContextOptions, RevealContextOutcome, ScanEvent, ScanLifecycleState,
+    ScanOutputTarget, ScanProfile, ScanProfileConfig, ScanSource, Severity, SpanVerifyStatus,
+    StartScanOptions, StreamExportFormat, StreamingSinkOptions, TrustConfig, UserSignature,
+    Workspace, WorkspaceOpenOptions, WorkspaceStore, compute_plan_fingerprint,
+    compute_profile_plan_fingerprint, parse_file_uri_to_path, plan_batch_output_paths,
+    plan_options_for_sources, resolve_single_out_path, resume_scan, start_scan,
+};
+use ads_config::{UserSigBoundarySetting, UserSignatureConfig};
+use ads_extract::ZipWriter;
+use ads_flow::{DataSource, DataSourceError, DiscoveredObject, DiscoveryEvent, OpenedObject};
+use ads_pack::{
+    ADSPACK_MAGIC, Pack, PackLoadLimits, PackSourceKind, TrustStore, compute_pack_key_id,
+};
+use ads_sink::ResultSink;
+use ads_store::{ScanStore, WalRecord};
+use ads_types::SourceFingerprint;
+use ciborium::cbor;
+use ed25519_dalek::{Signer, SigningKey};
+use encoding_rs::WINDOWS_1251;
+use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+use tempfile::TempDir;
+
+fn signing_key(seed: u8) -> SigningKey {
+    SigningKey::from_bytes(&[seed; 32])
+}
+
+fn cbor_detector(
+    key: &str,
+    version: &str,
+    pattern: &str,
+    boundary_left: &str,
+    boundary_right: &str,
+    severity: &str,
+    normalizer: &str,
+) -> ciborium::Value {
+    cbor!({
+        "key" => key,
+        "version" => version,
+        "severity" => severity,
+        "category" => "pii",
+        "pattern" => pattern,
+        "capabilities_required" => [],
+        "max_match_bytes" => null,
+        "boundary" => { "left" => boundary_left, "right" => boundary_right },
+        "normalizer" => normalizer,
+        "normalizer_version" => 1,
+        "validators" => [],
+        "scoring" => {
+            "prior" => -2.0,
+            "report_threshold" => 0.5,
+            "high_recall_threshold" => 0.35,
+            "pattern_llr" => 3.5,
+            "field_weights" => {},
+            "context_weights" => {},
+            "left_ctx" => 32,
+            "right_ctx" => 32
+        },
+        "mask_default" => {
+            "strategy" => "PreserveFormat",
+            "keep_first" => 2,
+            "keep_last" => 2,
+            "mask_char" => '*'
+        }
+    })
+    .expect("detector cbor")
+}
+
+fn build_signed_pack_bytes(
+    sk: &SigningKey,
+    pack_id: &str,
+    pack_version: &str,
+    detectors: &[ciborium::Value],
+    locales: &BTreeMap<&str, &str>,
+) -> Vec<u8> {
+    let payload = cbor!({
+        "pack_id" => pack_id,
+        "pack_version" => pack_version,
+        "min_engine_abi" => 1,
+        "detectors" => detectors,
+        "dictionaries" => {
+            "bin_tables" => {},
+            "fst_sets" => {}
+        },
+        "locales" => locales
+    })
+    .expect("payload cbor");
+
+    let mut cbor_bytes = Vec::new();
+    ciborium::into_writer(&payload, &mut cbor_bytes).expect("encode cbor");
+    let compressed = compress_to_vec(cbor_bytes.as_slice(), CompressionLevel::Fastest);
+
+    let key_id = compute_pack_key_id(sk.verifying_key().as_bytes());
+    let mut header = Vec::with_capacity(64);
+    header.extend_from_slice(ADSPACK_MAGIC);
+    header.extend_from_slice(&64u32.to_le_bytes());
+    header.extend_from_slice(&0u32.to_le_bytes());
+    header.extend_from_slice(&key_id);
+    header.extend_from_slice(&(cbor_bytes.len() as u64).to_le_bytes());
+    header.extend_from_slice(&(compressed.len() as u64).to_le_bytes());
+
+    let mut signed_msg = Vec::with_capacity(header.len() + compressed.len());
+    signed_msg.extend_from_slice(&header);
+    signed_msg.extend_from_slice(&compressed);
+    let sig = sk.sign(&signed_msg);
+
+    let mut out = Vec::with_capacity(header.len() + 64 + compressed.len());
+    out.extend_from_slice(&header);
+    out.extend_from_slice(&sig.to_bytes());
+    out.extend_from_slice(&compressed);
+    out
+}
+
+fn setup_workspace_with_pack(
+    ws_dir: &Path,
+    sk: &SigningKey,
+    pack_filename: &str,
+    pack_id: &str,
+    detectors: &[ciborium::Value],
+) -> Workspace {
+    let store = WorkspaceStore::portable(ws_dir);
+    store.init_dirs().expect("init workspace dirs");
+    store
+        .save_trust(&TrustConfig {
+            schema_version: 1,
+            use_builtin_keys: false,
+            trusted_pubkeys: vec![hex::encode(sk.verifying_key().as_bytes())],
+        })
+        .expect("save trust");
+
+    let mut locales = BTreeMap::new();
+    locales.insert(
+        "en",
+        "detector-test-inn-name = Test INN\ndetector-global-payment-card-name = Card\n",
+    );
+    locales.insert(
+        "ru",
+        "detector-test-inn-name = Тестовый ИНН\ndetector-global-payment-card-name = Карта\n",
+    );
+
+    let pack_bytes = build_signed_pack_bytes(sk, pack_id, "1.0.0", detectors, &locales);
+    fs::write(store.paths().packs_dir().join(pack_filename), pack_bytes).expect("write pack");
+
+    let mut opts = WorkspaceOpenOptions::portable(ws_dir);
+    opts.pack_discovery.env_packs_dir_override = Some(None);
+    opts.pack_discovery.binary_packs_dir_override = Some(None);
+    Workspace::open_with_keystore(opts, Box::new(InMemoryKeystoreBackend::new()))
+        .expect("open workspace")
+}
+
+fn build_zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let cursor = Cursor::new(Vec::new());
+    let mut writer = ZipWriter::new(cursor);
+    for (name, data) in entries {
+        writer
+            .write_deflated_entry(name, None, &mut Cursor::new(*data))
+            .expect("write zip entry");
+    }
+    writer.finish().expect("finish zip").into_inner()
+}
+
+fn make_card_detector() -> ciborium::Value {
+    cbor_detector(
+        "global.payment.card",
+        "1.0.0",
+        r"\d{4}-\d{4}-\d{4}-\d{4}",
+        "Digit",
+        "Digit",
+        "high",
+        "DigitsOnly",
+    )
+}
+
+fn make_inn_detector() -> ciborium::Value {
+    cbor_detector(
+        "test.inn",
+        "1.0.0",
+        r"\d{12}",
+        "Digit",
+        "Digit",
+        "high",
+        "DigitsOnly",
+    )
+}
+
+#[test]
+fn parse_file_uri_preserves_percent_literals_and_rejects_non_file_uris() {
+    let unix_uri = "file:///tmp/dir with spaces/a%20b%25file.txt";
+    assert_eq!(
+        parse_file_uri_to_path(unix_uri).expect("unix file uri"),
+        PathBuf::from("/tmp/dir with spaces/a%20b%25file.txt")
+    );
+
+    let localhost_uri = "file://localhost/var/log/a%20b.log";
+    assert_eq!(
+        parse_file_uri_to_path(localhost_uri).expect("localhost uri"),
+        PathBuf::from("/var/log/a%20b.log")
+    );
+
+    assert!(parse_file_uri_to_path("stdin://-").is_err());
+    assert!(parse_file_uri_to_path("https://example.com/a.txt").is_err());
+    assert!(parse_file_uri_to_path("file://").is_err());
+    assert!(parse_file_uri_to_path("file://localhost").is_err());
+    assert!(parse_file_uri_to_path("relative/path.txt").is_err());
+}
+
+#[test]
+fn plan_fingerprint_is_deterministic_and_sensitive_to_all_inputs() {
+    let sk = signing_key(1);
+    let mut pk = [0u8; 32];
+    pk.copy_from_slice(sk.verifying_key().as_bytes());
+    let trust = TrustStore::new(false, &[pk]).expect("trust store");
+    let limits = PackLoadLimits::default();
+
+    let locales = BTreeMap::new();
+    let pack1_bytes = build_signed_pack_bytes(
+        &sk,
+        "pack.alpha",
+        "1.0.0",
+        &[make_inn_detector(), make_card_detector()],
+        &locales,
+    );
+    let pack1_v2_bytes = build_signed_pack_bytes(
+        &sk,
+        "pack.alpha",
+        "1.0.1",
+        &[make_inn_detector(), make_card_detector()],
+        &locales,
+    );
+
+    let pack1 = Arc::new(Pack::from_bytes(&pack1_bytes, &trust, &limits).expect("pack1"));
+    let pack1_v2 = Arc::new(Pack::from_bytes(&pack1_v2_bytes, &trust, &limits).expect("pack1_v2"));
+    let caps = BTreeSet::new();
+
+    let opts_a = PlanOptions {
+        include_keys: vec![
+            String::from("test.inn"),
+            String::from("global.payment.card"),
+        ],
+        ..PlanOptions::default()
+    };
+    let opts_a_reordered = PlanOptions {
+        include_keys: vec![
+            String::from("global.payment.card"),
+            String::from("test.inn"),
+        ],
+        ..PlanOptions::default()
+    };
+
+    let plan1 = ads_detect::DetectionPlan::from_sources_with_options(
+        [(PackSourceKind::External, Arc::clone(&pack1))],
+        &caps,
+        &opts_a,
+    )
+    .expect("plan1");
+    let plan1_reordered = ads_detect::DetectionPlan::from_sources_with_options(
+        [(PackSourceKind::External, Arc::clone(&pack1))],
+        &caps,
+        &opts_a_reordered,
+    )
+    .expect("plan1_reordered");
+
+    let fp_base = compute_plan_fingerprint(&plan1, &opts_a, ScanProfile::Balanced);
+    let fp_reordered =
+        compute_plan_fingerprint(&plan1_reordered, &opts_a_reordered, ScanProfile::Balanced);
+    assert_eq!(
+        fp_base, fp_reordered,
+        "order of include_keys must normalize"
+    );
+
+    // 1. ScanProfile change changes fingerprint
+    let fp_high_recall = compute_plan_fingerprint(&plan1, &opts_a, ScanProfile::HighRecall);
+    assert_ne!(fp_base, fp_high_recall);
+
+    // 2. Pack version change changes fingerprint
+    let plan_v2 = ads_detect::DetectionPlan::from_sources_with_options(
+        [(PackSourceKind::External, pack1_v2)],
+        &caps,
+        &opts_a,
+    )
+    .expect("plan_v2");
+    let fp_v2 = compute_plan_fingerprint(&plan_v2, &opts_a, ScanProfile::Balanced);
+    assert_ne!(fp_base, fp_v2);
+
+    // 3. Detector exclusion changes fingerprint
+    let opts_excluded = PlanOptions {
+        exclude_keys: vec![String::from("global.payment.card")],
+        ..PlanOptions::default()
+    };
+    let plan_excluded = ads_detect::DetectionPlan::from_sources_with_options(
+        [(PackSourceKind::External, Arc::clone(&pack1))],
+        &caps,
+        &opts_excluded,
+    )
+    .expect("plan_excluded");
+    let fp_excluded =
+        compute_plan_fingerprint(&plan_excluded, &opts_excluded, ScanProfile::Balanced);
+    assert_ne!(fp_base, fp_excluded);
+
+    // 4. UserSignature change changes fingerprint
+    let opts_sig = PlanOptions {
+        user_signatures: vec![UserSignature {
+            key: String::from("user.secret"),
+            literal: String::from("TOP_SECRET_42"),
+            severity: Severity::Critical,
+            boundary_mode: ads_detect::UserSigBoundary::WholeWord,
+            case_insensitive: false,
+            mask_default: MaskConfig::redact('*'),
+        }],
+        ..opts_a.clone()
+    };
+    let plan_sig = ads_detect::DetectionPlan::from_sources_with_options(
+        [(PackSourceKind::External, pack1)],
+        &caps,
+        &opts_sig,
+    )
+    .expect("plan_sig");
+    let fp_sig = compute_plan_fingerprint(&plan_sig, &opts_sig, ScanProfile::Balanced);
+    assert_ne!(fp_base, fp_sig);
+}
+
+#[test]
+fn workspace_hot_reload_swaps_detection_plan_for_new_scans_and_reveal() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("ws");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+
+    let target_file = data_dir.join("sample.txt");
+    fs::write(&target_file, "inn=770708389312 card=4276-3800-1234-5679\n").expect("write sample");
+
+    let sk = signing_key(2);
+    let ws = setup_workspace_with_pack(
+        &ws_dir,
+        &sk,
+        "01_inn.adspack",
+        "pack.inn",
+        &[make_inn_detector()],
+    );
+
+    let shared_swap = Arc::clone(ws.plan_swap());
+    assert!(shared_swap.load().find_detector("test.inn").is_some());
+    assert!(
+        shared_swap
+            .load()
+            .find_detector("global.payment.card")
+            .is_none()
+    );
+
+    let out1 = start_scan(
+        &ws,
+        ScanSource::fs_paths(vec![data_dir.clone()]),
+        StartScanOptions::default(),
+    )
+    .expect("start scan 1")
+    .wait()
+    .expect("wait scan 1");
+    assert_eq!(out1.summary.total_occurrences, 1);
+
+    // Hot-add a second .adspack with card detector and reload without recreating Workspace.
+    let card_pack = build_signed_pack_bytes(
+        &sk,
+        "pack.card",
+        "1.0.0",
+        &[make_card_detector()],
+        &BTreeMap::new(),
+    );
+    fs::write(ws.paths().packs_dir().join("02_card.adspack"), card_pack).expect("write card pack");
+
+    let fp_before = ws.plan_fingerprint();
+    let new_state = ws.reload_packs().expect("reload packs");
+    assert_eq!(new_state.packs.len(), 2);
+    assert_ne!(fp_before, new_state.plan_fingerprint);
+    assert!(
+        shared_swap
+            .load()
+            .find_detector("global.payment.card")
+            .is_some()
+    );
+
+    let out2 = start_scan(
+        &ws,
+        ScanSource::fs_paths(vec![data_dir]),
+        StartScanOptions::default(),
+    )
+    .expect("start scan 2")
+    .wait()
+    .expect("wait scan 2");
+    assert_eq!(out2.summary.total_occurrences, 2);
+
+    // RevealContextService on the same Workspace immediately resolves the newly added detector.
+    let ulid2 = out2.scan_ulid.as_deref().expect("scan_ulid");
+    let view = ws.scan_view();
+    let page = view
+        .query_objects(
+            ulid2,
+            &ObjectPageRequest {
+                limit: 100,
+                ..ObjectPageRequest::default()
+            },
+        )
+        .expect("query objects");
+    assert_eq!(page.rows.len(), 1);
+    let obj_id = page.rows[0].object_id;
+    let findings = view.object_findings(ulid2, obj_id).expect("findings");
+    let card_finding = findings
+        .iter()
+        .find(|f| f.detector_key == "global.payment.card")
+        .expect("card finding");
+    let revealed = ws
+        .reveal_service()
+        .reveal_finding_in_scan(
+            ulid2,
+            obj_id,
+            card_finding,
+            &RevealContextOptions {
+                mode: ContextDisplayMode::Raw,
+                ..RevealContextOptions::default()
+            },
+        )
+        .expect("reveal card");
+    match revealed {
+        RevealContextOutcome::Revealed {
+            matched_value,
+            status,
+            ..
+        } => {
+            assert_eq!(status, SpanVerifyStatus::Verified);
+            assert_eq!(
+                matched_value.as_deref().map(String::as_str),
+                Some("4276-3800-1234-5679")
+            );
+        }
+        other => panic!("expected Revealed, got {other:?}"),
+    }
+}
+
+/// Deterministic slow `DataSource` emitting files with pauses so `ProgressTick` and
+/// `IndexUpdated` fire reliably without any busy-loop, and `pause()` triggers cleanly.
+struct PacingMemorySource {
+    files: Vec<(PathBuf, Vec<u8>)>,
+    delay_per_file: Duration,
+    pausing_after_n: Option<(usize, Arc<dyn Fn() + Send + Sync>)>,
+    emitted: AtomicUsize,
+}
+
+impl DataSource for PacingMemorySource {
+    fn source_id(&self) -> &'static str {
+        "fs"
+    }
+
+    fn discover(
+        &self,
+        cancel: &dyn Fn() -> bool,
+        emit: &mut dyn FnMut(DiscoveryEvent) -> bool,
+    ) -> Result<(), DataSourceError> {
+        for (path, bytes) in &self.files {
+            if cancel() {
+                return Err(DataSourceError::Cancelled);
+            }
+            let uri = format!("file://{}", path.to_string_lossy());
+            let obj = DiscoveredObject {
+                uri: uri.clone(),
+                source_id: String::from("fs"),
+                file_name: path.file_name().map(|n| n.to_string_lossy().into_owned()),
+                extension: path.extension().map(|e| e.to_string_lossy().into_owned()),
+                mime_hint: None,
+                total_bytes: bytes.len() as u64,
+                source_fingerprint: Some(SourceFingerprint {
+                    size_bytes: bytes.len() as u64,
+                    mtime_ns: Some(1_700_000_000_000_000_000),
+                    etag_or_inode: None,
+                    content_sha256: None,
+                }),
+                opaque_key: path.to_string_lossy().into_owned(),
+            };
+            if !emit(DiscoveryEvent::Object(obj)) {
+                return Ok(());
+            }
+            let idx = self.emitted.fetch_add(1, Ordering::Relaxed) + 1;
+            if let Some((n, ref trigger)) = self.pausing_after_n
+                && idx == n
+            {
+                trigger();
+            }
+            std::thread::sleep(self.delay_per_file);
+        }
+        Ok(())
+    }
+
+    fn open(&self, object: &DiscoveredObject) -> Result<OpenedObject, DataSourceError> {
+        let path = PathBuf::from(&object.opaque_key);
+        let bytes = self
+            .files
+            .iter()
+            .find(|(p, _)| p == &path)
+            .map(|(_, b)| b.clone())
+            .ok_or_else(|| DataSourceError::Io(String::from("missing file")))?;
+        Ok(OpenedObject::RandomAccess(Arc::new(bytes)))
+    }
+}
+
+#[test]
+fn scan_session_events_pause_resume_and_discovery_checkpoint() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("ws");
+    let scan_root = tmp.path().join("corpus");
+    fs::create_dir_all(&scan_root).expect("mkdir corpus");
+
+    let mut files = Vec::new();
+    for i in 0..4 {
+        let p = scan_root.join(format!("doc_{i}.txt"));
+        let content = format!("doc {i} inn 77070838931{i}\n");
+        fs::write(&p, content.as_bytes()).expect("write doc");
+        files.push((p, content.into_bytes()));
+    }
+
+    let sk = signing_key(3);
+    let ws = setup_workspace_with_pack(
+        &ws_dir,
+        &sk,
+        "inn.adspack",
+        "pack.inn",
+        &[make_inn_detector()],
+    );
+
+    // 1. Verify push events (`Started`, `ProgressTick`, `IndexUpdated`, `Completed`)
+    let slow_source = PacingMemorySource {
+        files: files.clone(),
+        delay_per_file: Duration::from_millis(45),
+        pausing_after_n: None,
+        emitted: AtomicUsize::new(0),
+    };
+    let session = start_scan(
+        &ws,
+        ScanSource::Custom {
+            source: Box::new(slow_source),
+            targets: vec![scan_root.to_string_lossy().into_owned()],
+        },
+        StartScanOptions {
+            memory_profile: Some(MemoryProfile::Balanced),
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            event_tick_interval: Duration::from_millis(25),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start slow scan");
+    let rx = session.subscribe_events();
+    let _pull = session.progress_snapshot();
+    let outcome = session.wait().expect("wait scan");
+    assert_eq!(outcome.final_state, ScanLifecycleState::Completed);
+    assert_eq!(outcome.summary.affected_objects, 4);
+    assert!(outcome.discovery_stats.discovery_finished);
+
+    let events: Vec<ScanEvent> = rx.try_iter().collect();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, ScanEvent::Started { .. }))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, ScanEvent::ProgressTick(_))),
+        "expected ProgressTick events, got {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, ScanEvent::IndexUpdated { .. })),
+        "expected IndexUpdated events, got {events:?}"
+    );
+    assert!(matches!(events.last(), Some(ScanEvent::Completed { .. })));
+
+    // 2. Verify pause() -> Paused -> resume_scan() -> Completed + DiscoveryCheckpoint
+    let (pause_req_tx, pause_req_rx) = crossbeam_channel::bounded::<()>(1);
+    let (pause_done_tx, pause_done_rx) = crossbeam_channel::bounded::<()>(1);
+    let pausing_source = PacingMemorySource {
+        files,
+        delay_per_file: Duration::from_millis(30),
+        pausing_after_n: Some((
+            1,
+            Arc::new(move || {
+                let _ = pause_req_tx.send(());
+                let _ = pause_done_rx.recv();
+            }),
+        )),
+        emitted: AtomicUsize::new(0),
+    };
+    let session_p = start_scan(
+        &ws,
+        ScanSource::Custom {
+            source: Box::new(pausing_source),
+            targets: vec![scan_root.to_string_lossy().into_owned()],
+        },
+        StartScanOptions {
+            memory_profile: Some(MemoryProfile::Balanced),
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            event_tick_interval: Duration::from_millis(25),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start pausing scan");
+    let rx_p = session_p.subscribe_events();
+    pause_req_rx.recv().expect("wait for first file");
+    session_p.pause();
+    pause_done_tx
+        .send(())
+        .expect("allow discovery to see pause");
+    let paused_out = session_p.wait().expect("wait paused");
+    assert_eq!(
+        paused_out.final_state,
+        ScanLifecycleState::Paused { epoch: 0 }
+    );
+    let paused_ulid = paused_out.scan_ulid.clone().expect("paused ulid");
+    let paused_events: Vec<ScanEvent> = rx_p.try_iter().collect();
+    assert!(matches!(
+        paused_events.last(),
+        Some(ScanEvent::Paused { epoch: 0, .. })
+    ));
+
+    // Verify DiscoveryCheckpoint & Stage A validity even in Paused state.
+    let paused_overview = ws.scan_view().show_scan(&paused_ulid).expect("show paused");
+    assert!(paused_overview.discovery_stats.is_some());
+    let ro_paused =
+        ScanStore::open_readonly(paused_out.scan_dir.as_ref().unwrap()).expect("ro paused");
+    assert!(ro_paused.loaded_index_from_disk());
+    drop(ro_paused);
+
+    // Resume to Completed using recorded targets from scans/index.json.
+    let resumed_out = resume_scan(
+        &ws,
+        &paused_ulid,
+        ResumeScanOptions {
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            ..ResumeScanOptions::default()
+        },
+    )
+    .expect("resume scan")
+    .wait()
+    .expect("wait resumed");
+
+    assert_eq!(resumed_out.final_state, ScanLifecycleState::Completed);
+    assert_eq!(resumed_out.summary.affected_objects, 4);
+    let final_overview = ws
+        .scan_view()
+        .show_scan(&paused_ulid)
+        .expect("show completed");
+    assert_eq!(final_overview.meta.epoch, 1);
+    assert!(final_overview.discovery_stats.is_some());
+    assert!(final_overview.discovery_stats.unwrap().discovery_finished);
+
+    // Verify ScanView list / diff / delete
+    let scans = ws.scan_view().list_scans().expect("list scans");
+    assert_eq!(scans.len(), 2);
+    let diff = ws
+        .scan_view()
+        .diff_scans(
+            &scans[0].scan_ulid,
+            &scans[1].scan_ulid,
+            DiffOptions::default(),
+        )
+        .expect("diff scans");
+    assert_eq!(diff.path_diff.added_paths.len(), 0);
+    assert!(
+        ws.scan_view()
+            .delete_scan(&paused_ulid)
+            .expect("delete scan")
+    );
+    assert_eq!(
+        ws.scan_view()
+            .list_scans()
+            .expect("list after delete")
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn reveal_context_service_handles_cp1251_csv_and_literal_percent20_paths() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("ws");
+    let special_dir = tmp.path().join("folder with spaces").join("sub%20dir");
+    fs::create_dir_all(&special_dir).expect("mkdir special");
+
+    // 1. CP1251 text file inside path containing spaces AND literal "%20"
+    let cp1251_path = special_dir.join("клиент%20данные.txt");
+    let utf8_text = "Имя: Иван ИНН: 770708389312 карта 4276-3800-1234-5679 конец";
+    let (cp1251_bytes, _, had_unmappable) = WINDOWS_1251.encode(utf8_text);
+    assert!(!had_unmappable);
+    fs::write(&cp1251_path, cp1251_bytes.as_ref()).expect("write cp1251");
+
+    // 2. CSV composite format
+    let csv_path = special_dir.join("records.csv");
+    fs::write(
+        &csv_path,
+        "id,inn,card\n1,770708389312,4276-3800-1234-5679\n",
+    )
+    .expect("write csv");
+
+    let sk = signing_key(4);
+    let ws = setup_workspace_with_pack(
+        &ws_dir,
+        &sk,
+        "both.adspack",
+        "pack.both",
+        &[make_inn_detector(), make_card_detector()],
+    );
+
+    let out = start_scan(
+        &ws,
+        ScanSource::fs_paths(vec![special_dir]),
+        StartScanOptions::default(),
+    )
+    .expect("start scan")
+    .wait()
+    .expect("wait scan");
+    let scan_ulid = out.scan_ulid.expect("scan_ulid");
+    let view = ws.scan_view();
+    let page = view
+        .query_objects(
+            &scan_ulid,
+            &ObjectPageRequest {
+                sort: ObjectSort::UriAsc,
+                limit: 100,
+                ..ObjectPageRequest::default()
+            },
+        )
+        .expect("query objects");
+    assert_eq!(page.total_matches, 2);
+    assert_eq!(page.rows.len(), 2);
+
+    let reveal = ws.reveal_service();
+    for row in &page.rows {
+        let summary = view
+            .object_summary(&scan_ulid, row.object_id)
+            .expect("summary")
+            .expect("some summary");
+        let findings = view
+            .object_findings(&scan_ulid, row.object_id)
+            .expect("findings");
+        let inn_finding = findings
+            .iter()
+            .find(|f| f.detector_key == "test.inn")
+            .expect("inn finding");
+
+        // MaskAllFindings: target AND neighboring card must be masked!
+        let masked_all = reveal
+            .reveal_finding_in_scan(
+                &scan_ulid,
+                row.object_id,
+                inn_finding,
+                &RevealContextOptions {
+                    mode: ContextDisplayMode::MaskAllFindings,
+                    context_radius_chars: 64,
+                    custom_validator: None,
+                },
+            )
+            .expect("reveal MaskAllFindings");
+        match masked_all {
+            RevealContextOutcome::Revealed {
+                snippet,
+                matched_value,
+                status,
+                ..
+            } => {
+                assert_eq!(status, SpanVerifyStatus::Verified);
+                assert!(matched_value.is_none());
+                assert!(!snippet.contains("770708389312"));
+                assert!(!snippet.contains("4276-3800-1234-5679"));
+            }
+            other => panic!("expected MaskAllFindings Revealed, got {other:?}"),
+        }
+
+        // MaskTargetOnly: target masked, neighboring card visible
+        let masked_target = reveal
+            .reveal_finding_in_scan(
+                &scan_ulid,
+                row.object_id,
+                inn_finding,
+                &RevealContextOptions {
+                    mode: ContextDisplayMode::MaskTargetOnly,
+                    context_radius_chars: 64,
+                    custom_validator: None,
+                },
+            )
+            .expect("reveal MaskTargetOnly");
+        match masked_target {
+            RevealContextOutcome::Revealed {
+                snippet,
+                matched_value,
+                status,
+                ..
+            } => {
+                assert_eq!(status, SpanVerifyStatus::Verified);
+                assert!(matched_value.is_none());
+                assert!(!snippet.contains("770708389312"));
+                assert!(snippet.contains("4276-3800-1234-5679"));
+            }
+            other => panic!("expected MaskTargetOnly Revealed, got {other:?}"),
+        }
+
+        // Raw: exact matched value returned
+        let raw = reveal
+            .reveal_finding_in_scan(
+                &scan_ulid,
+                row.object_id,
+                inn_finding,
+                &RevealContextOptions {
+                    mode: ContextDisplayMode::Raw,
+                    context_radius_chars: 64,
+                    custom_validator: None,
+                },
+            )
+            .expect("reveal Raw");
+        match raw {
+            RevealContextOutcome::Revealed {
+                matched_value,
+                status,
+                ..
+            } => {
+                assert_eq!(status, SpanVerifyStatus::Verified);
+                assert_eq!(
+                    matched_value.as_deref().map(String::as_str),
+                    Some("770708389312")
+                );
+            }
+            other => panic!("expected Raw Revealed, got {other:?}"),
+        }
+
+        if std::path::Path::new(&row.uri)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
+        {
+            assert_eq!(summary.encoding.as_deref(), Some("windows-1251"));
+        }
+    }
+}
+
+#[test]
+fn mask_service_dry_run_out_multi_root_collision_inplace_and_signed_docx() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("ws");
+    let root_a = tmp.path().join("root_a");
+    let root_b = tmp.path().join("root_b");
+    fs::create_dir_all(&root_a).expect("mkdir a");
+    fs::create_dir_all(&root_b).expect("mkdir b");
+
+    let file_a = root_a.join("shared.txt");
+    let file_b = root_b.join("shared.txt");
+    let orig_a = "A inn 770708389312\n";
+    let orig_b = "B inn 500100732259\n";
+    fs::write(&file_a, orig_a).expect("write a");
+    fs::write(&file_b, orig_b).expect("write b");
+
+    let sk = signing_key(5);
+    let ws = setup_workspace_with_pack(
+        &ws_dir,
+        &sk,
+        "both.adspack",
+        "pack.both",
+        &[make_inn_detector(), make_card_detector()],
+    );
+
+    let scan_out = start_scan(
+        &ws,
+        ScanSource::fs_paths(vec![root_a.clone(), root_b.clone()]),
+        StartScanOptions::default(),
+    )
+    .expect("start scan")
+    .wait()
+    .expect("wait scan");
+    let scan_ulid = scan_out.scan_ulid.expect("scan_ulid");
+    let scan_dir = scan_out.scan_dir.expect("scan_dir");
+    let mask_svc = ws.mask_service();
+
+    // 1. DryRun: untouched files + zero RemediationEvent in WAL + real canonical resolved_path (no /tmp preview)
+    let dry_report = mask_svc
+        .mask_scan(&scan_ulid, &MaskRequestOptions::new(MaskMode::DryRun))
+        .expect("dry run");
+    assert_eq!(dry_report.masked_objects, 2);
+    assert_eq!(dry_report.remediation_events_recorded, 0);
+    for obj in &dry_report.objects {
+        assert!(obj.output_path.is_none());
+        let expected_canon = fs::canonicalize(&obj.source_path).unwrap();
+        match &obj.disposition {
+            ads_app::MaskObjectDisposition::Processed(MaskOutcome::Masked {
+                resolved_path,
+                replaced_count,
+                ..
+            }) => {
+                assert_eq!(resolved_path, &expected_canon);
+                assert_eq!(*replaced_count, 1);
+            }
+            other => panic!("expected Masked dry run outcome, got {other:?}"),
+        }
+    }
+    assert_eq!(fs::read_to_string(&file_a).unwrap(), orig_a);
+    assert_eq!(fs::read_to_string(&file_b).unwrap(), orig_b);
+    let store_ro = ScanStore::open_readonly(&scan_dir).expect("ro");
+    assert_eq!(store_ro.remediation_events().len(), 0);
+    drop(store_ro);
+
+    // 2. Single-file --out resolution (file vs dir with trailing slash)
+    let exact_out = tmp.path().join("exact_masked.txt");
+    assert_eq!(
+        resolve_single_out_path(&file_a, &exact_out).unwrap(),
+        exact_out
+    );
+    let dir_out_slash = tmp.path().join("single_dir/");
+    assert_eq!(
+        resolve_single_out_path(&file_a, &dir_out_slash).unwrap(),
+        dir_out_slash.join("shared.txt")
+    );
+    let page = ws
+        .scan_view()
+        .query_objects(
+            &scan_ulid,
+            &ObjectPageRequest {
+                sort: ObjectSort::UriAsc,
+                limit: 100,
+                ..ObjectPageRequest::default()
+            },
+        )
+        .expect("query");
+    assert_eq!(page.rows.len(), 2);
+    let obj_a_id = page
+        .rows
+        .iter()
+        .find(|r| r.uri.contains("root_a"))
+        .unwrap()
+        .object_id;
+    let single_out_res = mask_svc
+        .mask_object_in_scan(
+            &scan_ulid,
+            obj_a_id,
+            &MaskRequestOptions::new(MaskMode::Out {
+                path: exact_out.clone(),
+                force: false,
+            }),
+        )
+        .expect("single out");
+    assert!(!single_out_res.remediation_recorded);
+    assert!(exact_out.is_file());
+    assert!(
+        !fs::read_to_string(&exact_out)
+            .unwrap()
+            .contains("770708389312")
+    );
+    assert_eq!(fs::read_to_string(&file_a).unwrap(), orig_a);
+
+    // 3. Multi-root batch --out <dir> + noclobber + force + case-insensitive preflight
+    let batch_dir = tmp.path().join("batch_out");
+    let out_report = mask_svc
+        .mask_scan(
+            &scan_ulid,
+            &MaskRequestOptions::new(MaskMode::Out {
+                path: batch_dir.clone(),
+                force: false,
+            }),
+        )
+        .expect("batch out");
+    assert_eq!(out_report.masked_objects, 2);
+    assert_eq!(out_report.remediation_events_recorded, 0);
+    assert!(batch_dir.join("0_root_a").join("shared.txt").is_file());
+    assert!(batch_dir.join("1_root_b").join("shared.txt").is_file());
+    assert_eq!(fs::read_to_string(&file_a).unwrap(), orig_a);
+    assert_eq!(fs::read_to_string(&file_b).unwrap(), orig_b);
+    assert_eq!(
+        ScanStore::open_readonly(&scan_dir)
+            .unwrap()
+            .remediation_events()
+            .len(),
+        0
+    );
+
+    // Repeat without force -> AbortedOutputExists
+    let repeat_noclobber = mask_svc
+        .mask_scan(
+            &scan_ulid,
+            &MaskRequestOptions::new(MaskMode::Out {
+                path: batch_dir.clone(),
+                force: false,
+            }),
+        )
+        .expect("repeat noclobber");
+    assert_eq!(repeat_noclobber.aborted_objects, 2);
+    assert!(repeat_noclobber.objects.iter().all(|o| matches!(
+        &o.disposition,
+        MaskObjectDisposition::Processed(MaskOutcome::AbortedOutputExists { .. })
+    )));
+
+    // Repeat with force -> Masked
+    let repeat_force = mask_svc
+        .mask_scan(
+            &scan_ulid,
+            &MaskRequestOptions::new(MaskMode::Out {
+                path: batch_dir,
+                force: true,
+            }),
+        )
+        .expect("repeat force");
+    assert_eq!(repeat_force.masked_objects, 2);
+    assert_eq!(repeat_force.remediation_events_recorded, 0);
+
+    // Case-insensitive preflight collision check
+    let collision_dir = tmp.path().join("preflight_collision");
+    let collision_err = plan_batch_output_paths(
+        &collision_dir,
+        std::slice::from_ref(&root_a),
+        &[
+            (1, root_a.join("Report.txt")),
+            (2, root_a.join("report.txt")),
+        ],
+    )
+    .expect_err("case-insensitive collision must fail preflight");
+    assert!(matches!(
+        collision_err,
+        AppError::MaskOutputCollision { .. }
+    ));
+    assert!(!collision_dir.exists());
+
+    // 4. InPlace with backup_ext -> masks file, appends RemediationEvent, keeps index valid!
+    let inplace_res = mask_svc
+        .mask_object_in_scan(
+            &scan_ulid,
+            obj_a_id,
+            &MaskRequestOptions::new(MaskMode::InPlace {
+                backup_ext: Some(String::from(".bak")),
+            }),
+        )
+        .expect("inplace");
+    assert!(inplace_res.remediation_recorded);
+    match &inplace_res.disposition {
+        MaskObjectDisposition::Processed(MaskOutcome::Masked {
+            replaced_count,
+            warnings,
+            ..
+        }) => {
+            assert_eq!(*replaced_count, 1);
+            assert!(
+                warnings
+                    .iter()
+                    .any(|w| matches!(w, MaskWarning::BackupContainsRawPii { .. }))
+            );
+        }
+        other => panic!("expected Masked, got {other:?}"),
+    }
+    assert!(
+        !fs::read_to_string(&file_a)
+            .unwrap()
+            .contains("770708389312")
+    );
+    assert_eq!(
+        fs::read_to_string(root_a.join("shared.txt.bak")).unwrap(),
+        orig_a
+    );
+
+    let ro_after_rem = ScanStore::open_readonly(&scan_dir).expect("ro after remediation");
+    assert!(
+        ro_after_rem.loaded_index_from_disk(),
+        "RemediationEvent must keep Stage A index/manifest.json valid"
+    );
+    let rems = ro_after_rem.remediation_events();
+    assert_eq!(rems.len(), 1);
+    assert_eq!(rems[0].object_id, obj_a_id);
+    assert_eq!(rems[0].replaced_count, 1);
+    assert!(rems[0].new_fingerprint.content_sha256.is_some());
+    assert!(
+        ro_after_rem
+            .wal_records()
+            .unwrap()
+            .iter()
+            .any(|r| matches!(r, WalRecord::RemediationEvent { .. }))
+    );
+
+    // 5. Signed DOCX rejected when force: true without strip_digital_signatures: true
+    let card = "4276-3800-1234-5679";
+    let doc_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>{card}</w:t></w:r></w:p></w:body></w:document>"#
+    );
+    let root_rels = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/digital-signature/origin" Target="_xmlsignatures/origin.sigs"/>
+</Relationships>"#;
+    let content_types = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/_xmlsignatures/sig1.xml" ContentType="application/vnd.openxmlformats-package.digital-signature-xmlsignature+xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>"#;
+    let signed_docx_bytes = build_zip_bytes(&[
+        ("word/document.xml", doc_xml.as_bytes()),
+        ("_rels/.rels", root_rels),
+        ("[Content_Types].xml", content_types),
+        ("_xmlsignatures/sig1.xml", b"<Signature/>"),
+    ]);
+
+    let docx_dir = tmp.path().join("docx_dir");
+    fs::create_dir_all(&docx_dir).expect("mkdir docx");
+    let signed_docx_path = docx_dir.join("signed.docx");
+    fs::write(&signed_docx_path, &signed_docx_bytes).expect("write signed docx");
+
+    let docx_scan = start_scan(
+        &ws,
+        ScanSource::fs_paths(vec![docx_dir]),
+        StartScanOptions::default(),
+    )
+    .expect("scan docx")
+    .wait()
+    .expect("wait docx");
+    let docx_ulid = docx_scan.scan_ulid.expect("docx ulid");
+
+    // force: true WITHOUT strip_digital_signatures -> AbortedDigitallySigned
+    let docx_out_path = tmp.path().join("signed_out.docx");
+    let rejected = mask_svc
+        .mask_object_in_scan(
+            &docx_ulid,
+            1,
+            &MaskRequestOptions::new(MaskMode::Out {
+                path: docx_out_path.clone(),
+                force: true,
+            }),
+        )
+        .expect("mask signed docx without allow");
+    assert!(!rejected.remediation_recorded);
+    assert_eq!(
+        rejected.disposition,
+        MaskObjectDisposition::Processed(MaskOutcome::AbortedDigitallySigned)
+    );
+    assert!(!docx_out_path.exists());
+    assert_eq!(fs::read(&signed_docx_path).unwrap(), signed_docx_bytes);
+
+    // Explicit strip_digital_signatures: true -> Masked + DigitalSignatureStripped
+    let mut allow_opts = MaskRequestOptions::new(MaskMode::Out {
+        path: docx_out_path.clone(),
+        force: true,
+    });
+    allow_opts.strip_digital_signatures = true;
+    let allowed = mask_svc
+        .mask_object_in_scan(&docx_ulid, 1, &allow_opts)
+        .expect("mask signed docx with allow");
+    assert!(!allowed.remediation_recorded);
+    match allowed.disposition {
+        MaskObjectDisposition::Processed(MaskOutcome::Masked { warnings, .. }) => {
+            assert!(warnings.contains(&MaskWarning::DigitalSignatureStripped));
+        }
+        other => panic!("expected Masked with DigitalSignatureStripped, got {other:?}"),
+    }
+    assert!(docx_out_path.is_file());
+    assert_eq!(fs::read(&signed_docx_path).unwrap(), signed_docx_bytes);
+}
+
+struct SharedBufWriter(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for SharedBufWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn export_service_post_scan_with_reveal_and_streaming_sink() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("ws");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+
+    // Composite CSV + XLSX files
+    let csv_path = data_dir.join("export_test.csv");
+    fs::write(&csv_path, "name,inn\nAlice,770708389312\n").expect("write csv");
+
+    let xlsx_bytes = build_zip_bytes(&[
+        (
+            "[Content_Types].xml",
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>"#,
+        ),
+        (
+            "_rels/.rels",
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#,
+        ),
+        (
+            "xl/workbook.xml",
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets>
+</workbook>"#,
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#,
+        ),
+        (
+            "xl/worksheets/sheet1.xml",
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="A1" t="inlineStr"><is><t>inn</t></is></c></row>
+    <row r="2"><c r="A2" t="inlineStr"><is><t>500100732259</t></is></c></row>
+  </sheetData>
+</worksheet>"#,
+        ),
+    ]);
+    fs::write(data_dir.join("export_test.xlsx"), xlsx_bytes).expect("write xlsx");
+
+    let sk = signing_key(6);
+    let ws = setup_workspace_with_pack(
+        &ws_dir,
+        &sk,
+        "inn.adspack",
+        "pack.inn",
+        &[make_inn_detector()],
+    );
+
+    // 1. Post-scan scan + reveal_on_export
+    let scan_out = start_scan(
+        &ws,
+        ScanSource::fs_paths(vec![data_dir.clone()]),
+        StartScanOptions::default(),
+    )
+    .expect("start scan")
+    .wait()
+    .expect("wait scan");
+    let scan_ulid = scan_out.scan_ulid.expect("scan_ulid");
+
+    let export_svc = ws.export_service();
+    let jsonl_path = tmp.path().join("report.jsonl");
+    export_svc
+        .export_scan_to_path(
+            &scan_ulid,
+            &jsonl_path,
+            &ExportScanOptions {
+                format: ExportFormat::Jsonl,
+                group_by: ExportGroupBy::Occurrence,
+                include_raw_values: true,
+                reveal_on_export: true,
+                ..ExportScanOptions::default()
+            },
+        )
+        .expect("export jsonl with reveal");
+
+    let jsonl_body = fs::read_to_string(&jsonl_path).expect("read jsonl");
+    assert!(jsonl_body.contains("770708389312"));
+    assert!(jsonl_body.contains("500100732259"));
+    assert!(!jsonl_body.contains("value_hmac"));
+
+    let mut xlsx_buf = Vec::new();
+    export_svc
+        .export_scan_to_writer(
+            &scan_ulid,
+            &mut xlsx_buf,
+            &ExportScanOptions {
+                format: ExportFormat::Xlsx,
+                ..ExportScanOptions::default()
+            },
+        )
+        .expect("export xlsx");
+    assert!(xlsx_buf.starts_with(b"PK"));
+
+    // 2. StreamingExportSink via ExportService factory and ScanOutputTarget::Streaming
+    let shared_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+
+    let stream_out = start_scan(
+        &ws,
+        ScanSource::fs_paths(vec![data_dir]),
+        StartScanOptions {
+            output: ScanOutputTarget::Streaming {
+                format: StreamExportFormat::Jsonl,
+                writer: Box::new(SharedBufWriter(Arc::clone(&shared_buf))),
+                excel_bom: false,
+                tool_version: None,
+            },
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start streaming scan")
+    .wait()
+    .expect("wait streaming scan");
+    assert!(stream_out.scan_ulid.is_none());
+    assert_eq!(stream_out.max_severity, Some(Severity::High));
+    let streamed = String::from_utf8(shared_buf.lock().unwrap().clone()).expect("utf8");
+    assert!(streamed.contains("test.inn"));
+    assert!(!streamed.contains("770708389312"));
+
+    // Direct factory method rejects html/xlsx in streaming mode with localized hint
+    let gov = Arc::new(ads_mem::MemoryGovernor::from_system(
+        MemoryProfile::Balanced,
+    ));
+    let tel = Arc::new(ads_sink::TelemetryTracker::new());
+    let err = export_svc
+        .create_streaming_sink_for_format(
+            ExportFormat::Html,
+            Box::new(std::io::sink()),
+            gov.clone(),
+            tel.clone(),
+            false,
+            false,
+        )
+        .expect_err("html must be rejected for streaming");
+    assert!(matches!(
+        err,
+        AppError::Export(ads_export::ExportError::UnsupportedStreamFormat { .. })
+    ));
+
+    let sink = export_svc
+        .create_streaming_sink(
+            Box::new(std::io::sink()),
+            gov,
+            tel,
+            &StreamingSinkOptions {
+                format: StreamExportFormat::Sarif,
+                ..StreamingSinkOptions::default()
+            },
+        )
+        .expect("sarif streaming sink");
+    assert_eq!(sink.progress_snapshot().stats.discovered_total.count, 0);
+}
+
+#[test]
+fn profile_user_signatures_affect_fingerprint_and_hot_reload() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("ws");
+    let sk = signing_key(7);
+    let ws = setup_workspace_with_pack(
+        &ws_dir,
+        &sk,
+        "inn.adspack",
+        "pack.inn",
+        &[make_inn_detector()],
+    );
+    let fp1 = ws.plan_fingerprint();
+
+    let custom_profile = ScanProfileConfig {
+        id: String::from("custom"),
+        user_signatures: vec![UserSignatureConfig {
+            key: String::from("user.token"),
+            literal: String::from("INTERNAL_KEY_999"),
+            severity: Severity::Critical,
+            boundary_mode: UserSigBoundarySetting::WholeWord,
+            case_insensitive: false,
+            mask_default: MaskConfig::redact('*'),
+        }],
+        ..ScanProfileConfig::default()
+    };
+    ws.store()
+        .save_profile(&custom_profile)
+        .expect("save profile");
+    let state2 = ws.reload_profile("custom").expect("reload profile");
+    assert_ne!(fp1, state2.plan_fingerprint);
+    assert!(ws.plan().find_detector("user.token").is_some());
+}
+
+#[test]
+fn resume_scan_preflight_blocks_errors_without_mutating_paused_state() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("ws");
+    let scan_root = tmp.path().join("data");
+    fs::create_dir_all(&scan_root).expect("mkdir data");
+
+    let mut files = Vec::new();
+    for i in 0..3 {
+        let p = scan_root.join(format!("doc_{i}.txt"));
+        let content = format!("doc {i} inn 77070838931{i}\n");
+        fs::write(&p, content.as_bytes()).expect("write doc");
+        files.push((p, content.into_bytes()));
+    }
+
+    let sk = signing_key(11);
+    let ws = setup_workspace_with_pack(
+        &ws_dir,
+        &sk,
+        "inn.adspack",
+        "pack.inn",
+        &[make_inn_detector()],
+    );
+
+    let (pause_req_tx, pause_req_rx) = crossbeam_channel::bounded::<()>(1);
+    let (pause_done_tx, pause_done_rx) = crossbeam_channel::bounded::<()>(1);
+    let pausing_source = PacingMemorySource {
+        files,
+        delay_per_file: Duration::from_millis(20),
+        pausing_after_n: Some((
+            1,
+            Arc::new(move || {
+                let _ = pause_req_tx.send(());
+                let _ = pause_done_rx.recv();
+            }),
+        )),
+        emitted: AtomicUsize::new(0),
+    };
+    let session = start_scan(
+        &ws,
+        ScanSource::Custom {
+            source: Box::new(pausing_source),
+            targets: vec![scan_root.to_string_lossy().into_owned()],
+        },
+        StartScanOptions {
+            memory_profile: Some(MemoryProfile::Balanced),
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start pausing scan");
+    pause_req_rx.recv().expect("wait first file");
+    session.pause();
+    pause_done_tx.send(()).expect("release source");
+    let paused = session.wait().expect("wait paused");
+    assert_eq!(paused.final_state, ScanLifecycleState::Paused { epoch: 0 });
+    let scan_ulid = paused.scan_ulid.expect("scan_ulid");
+    let scan_dir = paused.scan_dir.expect("scan_dir");
+
+    // 1. Invalid glob in fs_discovery_override fails resolve_resume_source BEFORE open_for_resume mutates epoch.
+    let target_err = resume_scan(
+        &ws,
+        &scan_ulid,
+        ResumeScanOptions {
+            fs_discovery_override: Some(ads_app::FsDiscoveryConfig {
+                exclude_globs: vec![String::from("[unclosed_glob")],
+                ..ads_app::FsDiscoveryConfig::new(vec![scan_root])
+            }),
+            ..ResumeScanOptions::default()
+        },
+    );
+    assert!(target_err.is_err());
+    let meta_after_target = ads_store::ScanMeta::read(&scan_dir).expect("read meta");
+    assert_eq!(meta_after_target.epoch, 0);
+    assert_eq!(
+        meta_after_target.status,
+        ScanLifecycleState::Paused { epoch: 0 }
+    );
+
+    // 2. Plan fingerprint mismatch after profile change must fail BEFORE mutating meta/WAL.
+    let other_profile = ScanProfileConfig {
+        id: String::from("other"),
+        disabled_detectors: vec![String::from("test.inn")],
+        ..ScanProfileConfig::default()
+    };
+    ws.store()
+        .save_profile(&other_profile)
+        .expect("save profile");
+    ws.reload_profile("other").expect("reload other");
+    let fp_err = resume_scan(&ws, &scan_ulid, ResumeScanOptions::default());
+    assert!(matches!(fp_err, Err(AppError::InvalidInput(_))));
+    let meta_after_fp = ads_store::ScanMeta::read(&scan_dir).expect("read meta");
+    assert_eq!(meta_after_fp.epoch, 0);
+    assert_eq!(
+        meta_after_fp.status,
+        ScanLifecycleState::Paused { epoch: 0 }
+    );
+
+    // Restore original profile, open workspace with empty keyring -> missing key check before mutation.
+    ws.store()
+        .save_profile(&ScanProfileConfig::default())
+        .expect("save default profile");
+    ws.reload_profile(&ScanProfileConfig::default().id)
+        .expect("restore profile");
+    let mut no_key_opts = WorkspaceOpenOptions::portable(&ws_dir);
+    no_key_opts.pack_discovery.env_packs_dir_override = Some(None);
+    no_key_opts.pack_discovery.binary_packs_dir_override = Some(None);
+    let ws_no_key =
+        Workspace::open_with_keystore(no_key_opts, Box::new(InMemoryKeystoreBackend::new()))
+            .expect("open without paused scan key");
+    let key_err = resume_scan(&ws_no_key, &scan_ulid, ResumeScanOptions::default());
+    assert!(matches!(key_err, Err(AppError::InvalidInput(_))));
+    let meta_after_key = ads_store::ScanMeta::read(&scan_dir).expect("read meta");
+    assert_eq!(meta_after_key.epoch, 0);
+    assert_eq!(
+        meta_after_key.status,
+        ScanLifecycleState::Paused { epoch: 0 }
+    );
+}
+
+#[test]
+fn profile_disabled_categories_and_min_severity_filter_plan_and_fingerprint() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("ws");
+    let sk = signing_key(12);
+    let low_fin_det = cbor!({
+        "key" => "test.low_fin",
+        "version" => "1.0.0",
+        "severity" => "low",
+        "category" => "financial",
+        "pattern" => r"FIN-\d{6}",
+        "capabilities_required" => [],
+        "max_match_bytes" => null,
+        "boundary" => { "left" => "None", "right" => "None" },
+        "normalizer" => "Raw",
+        "normalizer_version" => 1,
+        "validators" => [],
+        "scoring" => {
+            "prior" => -2.0,
+            "report_threshold" => 0.5,
+            "high_recall_threshold" => 0.35,
+            "pattern_llr" => 3.5,
+            "field_weights" => {},
+            "context_weights" => {},
+            "left_ctx" => 32,
+            "right_ctx" => 32
+        },
+        "mask_default" => { "strategy" => "Redact", "keep_first" => 0, "keep_last" => 0, "mask_char" => '*' }
+    })
+    .expect("low financial detector");
+    let high_pii_det = make_inn_detector(); // category: "pii", severity: "high"
+
+    let ws = setup_workspace_with_pack(
+        &ws_dir,
+        &sk,
+        "multi.adspack",
+        "pack.multi",
+        &[high_pii_det, low_fin_det],
+    );
+    let fp_all = ws.plan_fingerprint();
+    assert!(ws.plan().find_detector("test.inn").is_some());
+    assert!(ws.plan().find_detector("test.low_fin").is_some());
+
+    // Disable category "financial" + add Critical user signature
+    let no_fin_profile = ScanProfileConfig {
+        id: String::from("no_fin"),
+        disabled_categories: vec![String::from("financial")],
+        user_signatures: vec![
+            UserSignatureConfig {
+                key: String::from("user.low"),
+                literal: String::from("LOW_SIG_123"),
+                severity: Severity::Low,
+                boundary_mode: UserSigBoundarySetting::WholeWord,
+                case_insensitive: false,
+                mask_default: MaskConfig::redact('*'),
+            },
+            UserSignatureConfig {
+                key: String::from("user.crit"),
+                literal: String::from("CRIT_SIG_999"),
+                severity: Severity::Critical,
+                boundary_mode: UserSigBoundarySetting::WholeWord,
+                case_insensitive: false,
+                mask_default: MaskConfig::redact('*'),
+            },
+        ],
+        ..ScanProfileConfig::default()
+    };
+    ws.store()
+        .save_profile(&no_fin_profile)
+        .expect("save no_fin");
+    let state_no_fin = ws.reload_profile("no_fin").expect("reload no_fin");
+    assert_ne!(fp_all, state_no_fin.plan_fingerprint);
+    assert!(state_no_fin.plan.find_detector("test.inn").is_some());
+    assert!(state_no_fin.plan.find_detector("test.low_fin").is_none());
+    assert!(state_no_fin.plan.find_detector("user.low").is_some());
+    assert!(state_no_fin.plan.find_detector("user.crit").is_some());
+
+    // Now set min_severity = High -> filters out low pack detector and user.low
+    let high_only_profile = ScanProfileConfig {
+        id: String::from("high_only"),
+        min_severity: Some(Severity::High),
+        user_signatures: no_fin_profile.user_signatures,
+        ..ScanProfileConfig::default()
+    };
+    ws.store()
+        .save_profile(&high_only_profile)
+        .expect("save high_only");
+    let state_high = ws.reload_profile("high_only").expect("reload high_only");
+    assert_ne!(state_no_fin.plan_fingerprint, state_high.plan_fingerprint);
+    assert!(state_high.plan.find_detector("test.inn").is_some());
+    assert!(state_high.plan.find_detector("test.low_fin").is_none());
+    assert!(state_high.plan.find_detector("user.low").is_none());
+    assert!(state_high.plan.find_detector("user.crit").is_some());
+
+    let sources: Vec<(PackSourceKind, Arc<Pack>)> = state_high
+        .packs
+        .iter()
+        .map(|p| (PackSourceKind::External, Arc::clone(p)))
+        .collect();
+    let recomputed_opts = plan_options_for_sources(&state_high.profile, &sources, &BTreeSet::new())
+        .expect("plan_options_for_sources");
+    assert_eq!(
+        compute_profile_plan_fingerprint(&state_high.plan, &recomputed_opts, &state_high.profile),
+        state_high.plan_fingerprint
+    );
+}
+
+#[test]
+fn failed_reload_plan_preserves_previous_pack_discovery_and_state() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("ws");
+    let sk = signing_key(13);
+    let ws = setup_workspace_with_pack(
+        &ws_dir,
+        &sk,
+        "inn.adspack",
+        "pack.inn",
+        &[make_inn_detector()],
+    );
+    let initial_fp = ws.plan_fingerprint();
+    let missing_pack = tmp.path().join("does_not_exist.adspack");
+
+    let bad_discovery = ads_config::PackDiscoveryOptions {
+        explicit_packs: vec![missing_pack],
+        ..ads_config::PackDiscoveryOptions::default()
+    };
+    let err = ws.reload_plan(Some(bad_discovery), None);
+    assert!(err.is_err(), "expected missing explicit pack to fail");
+    assert_eq!(ws.plan_fingerprint(), initial_fp);
+
+    // Subsequent reload_packs must still succeed using intact previous PackDiscoveryOptions.
+    let reloaded = ws.reload_packs().expect("reload_packs must remain intact");
+    assert_eq!(reloaded.plan_fingerprint, initial_fp);
+}
+
+#[test]
+fn paused_streaming_sarif_scan_finalizes_valid_sarif_and_summary() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("ws");
+    let scan_root = tmp.path().join("stream_pause_data");
+    fs::create_dir_all(&scan_root).expect("mkdir");
+    let mut files = Vec::new();
+    for i in 0..4 {
+        let p = scan_root.join(format!("s_{i}.txt"));
+        let content = format!("stream {i} inn 77070838931{i}\n");
+        fs::write(&p, content.as_bytes()).expect("write");
+        files.push((p, content.into_bytes()));
+    }
+
+    let sk = signing_key(14);
+    let ws = setup_workspace_with_pack(
+        &ws_dir,
+        &sk,
+        "inn.adspack",
+        "pack.inn",
+        &[make_inn_detector()],
+    );
+    let (pause_req_tx, pause_req_rx) = crossbeam_channel::bounded::<()>(1);
+    let (pause_done_tx, pause_done_rx) = crossbeam_channel::bounded::<()>(1);
+    let pausing_source = PacingMemorySource {
+        files,
+        delay_per_file: Duration::from_millis(20),
+        pausing_after_n: Some((
+            2,
+            Arc::new(move || {
+                let _ = pause_req_tx.send(());
+                let _ = pause_done_rx.recv();
+            }),
+        )),
+        emitted: AtomicUsize::new(0),
+    };
+
+    let shared_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let session = start_scan(
+        &ws,
+        ScanSource::Custom {
+            source: Box::new(pausing_source),
+            targets: vec![scan_root.to_string_lossy().into_owned()],
+        },
+        StartScanOptions {
+            output: ScanOutputTarget::Streaming {
+                format: StreamExportFormat::Sarif,
+                writer: Box::new(SharedBufWriter(Arc::clone(&shared_buf))),
+                excel_bom: false,
+                tool_version: None,
+            },
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start streaming sarif scan");
+    pause_req_rx
+        .recv()
+        .expect("wait second file discovery pause hook");
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while session.progress_snapshot().stats.completed_scanned.count == 0
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    session.pause();
+    pause_done_tx.send(()).expect("release source");
+    let paused = session.wait().expect("wait paused");
+    assert_eq!(paused.final_state, ScanLifecycleState::Paused { epoch: 0 });
+    assert!(paused.summary.affected_objects >= 1);
+
+    let sarif_bytes = shared_buf.lock().unwrap().clone();
+    let sarif_json: serde_json::Value =
+        serde_json::from_slice(&sarif_bytes).expect("paused streaming SARIF must be valid JSON");
+    assert_eq!(sarif_json["version"], "2.1.0");
+}
+
+#[test]
+fn latest_completed_incremental_skips_mismatched_plan_fingerprint() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("ws");
+    let scan_root = tmp.path().join("inc_data");
+    fs::create_dir_all(&scan_root).expect("mkdir");
+    fs::write(scan_root.join("doc.txt"), "inn 770708389312\n").expect("write");
+
+    let sk = signing_key(15);
+    let ws = setup_workspace_with_pack(
+        &ws_dir,
+        &sk,
+        "both.adspack",
+        "pack.both",
+        &[make_inn_detector(), make_card_detector()],
+    );
+
+    let first = start_scan(
+        &ws,
+        ScanSource::fs_paths(vec![scan_root.clone()]),
+        StartScanOptions::default(),
+    )
+    .expect("first")
+    .wait()
+    .expect("wait first");
+    assert_eq!(first.summary.affected_objects, 1);
+
+    // Change profile so plan_fingerprint changes
+    let new_profile = ScanProfileConfig {
+        id: String::from("only_inn"),
+        disabled_detectors: vec![String::from("global.payment.card")],
+        ..ScanProfileConfig::default()
+    };
+    ws.store().save_profile(&new_profile).expect("save profile");
+    ws.reload_profile("only_inn").expect("reload");
+
+    // Same unchanged file under LatestCompleted must still be rescanned (affected_objects == 1, not skipped)
+    let second = start_scan(
+        &ws,
+        ScanSource::fs_paths(vec![scan_root]),
+        StartScanOptions {
+            incremental: ads_app::IncrementalMode::LatestCompleted,
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("second")
+    .wait()
+    .expect("wait second");
+    assert_eq!(second.summary.affected_objects, 1);
+    assert_eq!(second.summary.stats.skipped_pre_scan.count, 0);
+}
+
+#[test]
+fn workspace_shares_single_arc_pack_and_reload_profile_avoids_disk_reread() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("ws");
+    let sk = signing_key(16);
+    let ws = setup_workspace_with_pack(
+        &ws_dir,
+        &sk,
+        "both.adspack",
+        "pack.both",
+        &[make_inn_detector(), make_card_detector()],
+    );
+
+    let packs_before = ws.packs();
+    let plan_before = ws.plan();
+    assert_eq!(packs_before.len(), 1);
+    assert!(!plan_before.detectors().is_empty());
+    assert!(Arc::ptr_eq(
+        &packs_before[0],
+        &plan_before.detectors()[0].source_pack
+    ));
+
+    // Delete the .adspack file from disk after Workspace::open; reload_profile must still
+    // recompile the DetectionPlan from the already-loaded Arc<Pack> without reading disk.
+    fs::remove_file(ws.paths().packs_dir().join("both.adspack")).expect("remove pack file");
+    let new_profile = ScanProfileConfig {
+        id: String::from("only_inn"),
+        disabled_detectors: vec![String::from("global.payment.card")],
+        ..ScanProfileConfig::default()
+    };
+    ws.store().save_profile(&new_profile).expect("save profile");
+    let reloaded = ws
+        .reload_profile("only_inn")
+        .expect("reload profile without disk pack");
+    assert!(reloaded.plan.find_detector("test.inn").is_some());
+    assert!(reloaded.plan.find_detector("global.payment.card").is_none());
+    assert!(Arc::ptr_eq(&packs_before[0], &reloaded.packs[0]));
+    assert!(Arc::ptr_eq(
+        &reloaded.packs[0],
+        &reloaded.plan.detectors()[0].source_pack
+    ));
+}
+
+#[test]
+fn mask_scan_out_preflight_filters_no_matches_without_buffering_all_items() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("ws");
+    let scan_root = tmp.path().join("data");
+    fs::create_dir_all(&scan_root).expect("mkdir");
+
+    let inn_file = scan_root.join("inn_only.txt");
+    let card_file = scan_root.join("card_only.txt");
+    fs::write(&inn_file, "inn 770708389312\n").expect("write inn");
+    fs::write(&card_file, "card 4276-3800-1234-5679\n").expect("write card");
+
+    let sk = signing_key(17);
+    let ws = setup_workspace_with_pack(
+        &ws_dir,
+        &sk,
+        "both.adspack",
+        "pack.both",
+        &[make_inn_detector(), make_card_detector()],
+    );
+
+    let out = start_scan(
+        &ws,
+        ScanSource::fs_paths(vec![scan_root]),
+        StartScanOptions::default(),
+    )
+    .expect("start")
+    .wait()
+    .expect("wait");
+    let scan_ulid = out.scan_ulid.expect("scan_ulid");
+
+    let out_dir = tmp.path().join("filtered_out");
+    let mut opts = MaskRequestOptions::new(MaskMode::Out {
+        path: out_dir.clone(),
+        force: false,
+    });
+    opts.detector_keys = vec![String::from("test.inn")];
+
+    let report = ws
+        .mask_service()
+        .mask_scan(&scan_ulid, &opts)
+        .expect("mask_scan");
+    assert_eq!(report.masked_objects, 1);
+    assert_eq!(report.no_match_objects, 1);
+    assert_eq!(report.objects.len(), 2);
+
+    let inn_res = report
+        .objects
+        .iter()
+        .find(|r| r.source_path == inn_file)
+        .expect("inn result");
+    let card_res = report
+        .objects
+        .iter()
+        .find(|r| r.source_path == card_file)
+        .expect("card result");
+    assert!(inn_res.output_path.as_ref().is_some_and(|p| p.is_file()));
+    assert!(card_res.output_path.is_none());
+    assert_eq!(
+        card_res.disposition,
+        ads_app::MaskObjectDisposition::NoMatches
+    );
+}

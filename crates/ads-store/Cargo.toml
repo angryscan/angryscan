@@ -16,6 +16,7 @@ ads-types = { version = "0.1.0", path = "../ads-types" }
 arc-swap = "1"
 ciborium = "0.2"
 crc32c = "0.6"
+fs4 = "0.13"
 getrandom = "0.4"
 roaring = "0.10"
 serde = { version = "1.0", features = ["derive"] }

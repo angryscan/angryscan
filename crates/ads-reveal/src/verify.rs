@@ -17,6 +17,7 @@ use ads_types::{Hmac256, Locator, LocatorSegment, NORMALIZER_VERSION_V1, Normali
 use ads_validate::{
     CustomValidator, DictionaryProvider, InMemoryDictionaryProvider, Verdict, validate_chain,
 };
+use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE};
 use zeroize::Zeroizing;
 
 use crate::key::LedgerMasterKey;
@@ -247,6 +248,160 @@ pub fn extract_flat_file_range(locator: &Locator) -> Option<(u64, u64)> {
     }
 }
 
+const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
+const UTF16LE_BOM: [u8; 2] = [0xFF, 0xFE];
+const UTF16BE_BOM: [u8; 2] = [0xFE, 0xFF];
+
+/// Reversible text encoding supported by Reveal and Masker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TextCodec {
+    Utf8,
+    Utf16Le,
+    Utf16Be,
+    SingleByte(&'static Encoding),
+}
+
+impl TextCodec {
+    #[must_use]
+    pub(crate) fn from_label(label: &str) -> Option<Self> {
+        let trimmed = label.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let normalized = match trimmed.to_ascii_lowercase().as_str() {
+            "cp-1251" | "cp_1251" => "cp1251",
+            "cp-1252" | "cp_1252" => "cp1252",
+            "koi8r" | "koi8_r" => "koi8-r",
+            "utf16le" | "utf-16-le" | "utf_16le" | "utf_16_le" => "utf-16le",
+            "utf16be" | "utf-16-be" | "utf_16be" | "utf_16_be" => "utf-16be",
+            "utf8" | "utf_8" => "utf-8",
+            _ => trimmed,
+        };
+        let enc = Encoding::for_label(normalized.as_bytes())?;
+        if enc == UTF_8 {
+            Some(Self::Utf8)
+        } else if enc == UTF_16LE {
+            Some(Self::Utf16Le)
+        } else if enc == UTF_16BE {
+            Some(Self::Utf16Be)
+        } else if enc.is_single_byte() {
+            Some(Self::SingleByte(enc))
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn detect_from_bom(head: &[u8]) -> Self {
+        if head.starts_with(&UTF8_BOM) {
+            Self::Utf8
+        } else if head.starts_with(&UTF16LE_BOM) {
+            Self::Utf16Le
+        } else if head.starts_with(&UTF16BE_BOM) {
+            Self::Utf16Be
+        } else {
+            Self::Utf8
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn is_utf16(self) -> bool {
+        matches!(self, Self::Utf16Le | Self::Utf16Be)
+    }
+
+    #[must_use]
+    pub(crate) const fn bom(self) -> &'static [u8] {
+        match self {
+            Self::Utf8 => &UTF8_BOM,
+            Self::Utf16Le => &UTF16LE_BOM,
+            Self::Utf16Be => &UTF16BE_BOM,
+            Self::SingleByte(_) => &[],
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn canonical_name(self) -> &'static str {
+        match self {
+            Self::Utf8 => UTF_8.name(),
+            Self::Utf16Le => UTF_16LE.name(),
+            Self::Utf16Be => UTF_16BE.name(),
+            Self::SingleByte(enc) => enc.name(),
+        }
+    }
+
+    pub(crate) fn decode_without_bom(self, bytes: &[u8]) -> String {
+        match self {
+            Self::Utf8 => String::from_utf8_lossy(bytes).into_owned(),
+            Self::Utf16Le => UTF_16LE.decode_without_bom_handling(bytes).0.into_owned(),
+            Self::Utf16Be => UTF_16BE.decode_without_bom_handling(bytes).0.into_owned(),
+            Self::SingleByte(enc) => enc.decode_without_bom_handling(bytes).0.into_owned(),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn encode_str(self, s: &str) -> Option<Vec<u8>> {
+        match self {
+            Self::Utf8 => Some(s.as_bytes().to_vec()),
+            Self::Utf16Le => {
+                let mut out = Vec::with_capacity(s.len().saturating_mul(2));
+                for unit in s.encode_utf16() {
+                    out.extend_from_slice(&unit.to_le_bytes());
+                }
+                Some(out)
+            }
+            Self::Utf16Be => {
+                let mut out = Vec::with_capacity(s.len().saturating_mul(2));
+                for unit in s.encode_utf16() {
+                    out.extend_from_slice(&unit.to_be_bytes());
+                }
+                Some(out)
+            }
+            Self::SingleByte(enc) => {
+                let (cow, _, had_errors) = enc.encode(s);
+                if had_errors {
+                    None
+                } else {
+                    Some(cow.into_owned())
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn resolve_file_codec(
+    encoding: Option<&str>,
+    file: &mut File,
+) -> io::Result<Result<TextCodec, String>> {
+    if let Some(label) = encoding {
+        return Ok(
+            TextCodec::from_label(label).ok_or_else(|| format!("unsupported encoding: {label}"))
+        );
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let mut head = [0u8; 3];
+    let mut read_len = 0usize;
+    while read_len < head.len() {
+        match file.read(&mut head[read_len..]) {
+            Ok(0) => break,
+            Ok(n) => read_len += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Ok(TextCodec::detect_from_bom(&head[..read_len])))
+}
+
+pub(crate) fn resolve_bytes_codec(
+    encoding: Option<&str>,
+    bytes: &[u8],
+) -> Result<TextCodec, String> {
+    if let Some(label) = encoding {
+        TextCodec::from_label(label).ok_or_else(|| format!("unsupported encoding: {label}"))
+    } else {
+        Ok(TextCodec::detect_from_bom(bytes))
+    }
+}
+
 pub(crate) struct ByteWindowSlice<'a> {
     pub(crate) bytes: &'a [u8],
     pub(crate) span: Range<usize>,
@@ -259,25 +414,158 @@ pub(crate) enum WindowVerifyError {
     Io(io::Error),
 }
 
+pub(crate) fn rule_max_match_bytes(
+    rule: ResolvedCatalogRule<'_>,
+) -> Result<usize, WindowVerifyError> {
+    match rule {
+        ResolvedCatalogRule::Detector { detector, .. } => {
+            let Some(linear) = detector.pattern.as_linear() else {
+                return Err(WindowVerifyError::UnsupportedDetector);
+            };
+            Ok(linear.max_match_bytes())
+        }
+        ResolvedCatalogRule::UserSignature(sig) => Ok(sig.literal.len()),
+    }
+}
+
+fn compute_window_bounds(
+    file_len: u64,
+    raw_start: u64,
+    raw_end: u64,
+    codec: TextCodec,
+) -> (u64, u64) {
+    if codec.is_utf16() {
+        let window_start = raw_start.saturating_sub(4) & !1;
+        let raw_win_end = raw_end.saturating_add(4);
+        let window_end = if raw_win_end >= file_len {
+            file_len
+        } else {
+            raw_win_end & !1
+        };
+        (window_start, window_end)
+    } else {
+        let window_start = raw_start.saturating_sub(4);
+        let window_end = raw_end.saturating_add(4).min(file_len);
+        (window_start, window_end)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_decoded_window_slice(
+    window_bytes: &[u8],
+    window_start: u64,
+    window_end: u64,
+    file_len: u64,
+    raw_start: u64,
+    raw_end: u64,
+    codec: TextCodec,
+    rule: ResolvedCatalogRule<'_>,
+    custom_validator: Option<&dyn CustomValidator>,
+    master_key: &LedgerMasterKey,
+    expected_value_hmac: Hmac256,
+) -> Result<(Zeroizing<String>, SpanVerifyStatus), WindowVerifyError> {
+    let Ok(rel_start) = usize::try_from(raw_start - window_start) else {
+        return Ok((Zeroizing::new(String::new()), SpanVerifyStatus::NotAMatch));
+    };
+    let Ok(rel_end) = usize::try_from(raw_end - window_start) else {
+        return Ok((Zeroizing::new(String::new()), SpanVerifyStatus::NotAMatch));
+    };
+    if rel_start > rel_end || rel_end > window_bytes.len() {
+        return Ok((Zeroizing::new(String::new()), SpanVerifyStatus::NotAMatch));
+    }
+
+    if codec == TextCodec::Utf8 {
+        let bom_skip = if window_start == 0
+            && rel_start >= UTF8_BOM.len()
+            && window_bytes.starts_with(&UTF8_BOM)
+        {
+            UTF8_BOM.len()
+        } else {
+            0
+        };
+        let slice_bytes = &window_bytes[bom_skip..];
+        let span_start = rel_start - bom_skip;
+        let span_end = rel_end - bom_skip;
+        let window = ByteWindowSlice {
+            bytes: slice_bytes,
+            span: span_start..span_end,
+            at_file_start: window_start == 0,
+            at_file_end: window_end == file_len,
+        };
+        let status = verify_live_rule_span_window(
+            &window,
+            rule,
+            custom_validator,
+            master_key,
+            expected_value_hmac,
+        )
+        .map_err(|_| WindowVerifyError::UnsupportedDetector)?;
+        return Ok((
+            extract_span_string(slice_bytes, span_start, span_end),
+            status,
+        ));
+    }
+
+    let mut prefix_bytes = &window_bytes[..rel_start];
+    let bom = codec.bom();
+    if window_start == 0
+        && !bom.is_empty()
+        && prefix_bytes.len() >= bom.len()
+        && prefix_bytes.starts_with(bom)
+    {
+        prefix_bytes = &prefix_bytes[bom.len()..];
+    }
+    let span_bytes = &window_bytes[rel_start..rel_end];
+    let suffix_bytes = &window_bytes[rel_end..];
+
+    let prefix_str = Zeroizing::new(codec.decode_without_bom(prefix_bytes));
+    let span_str = Zeroizing::new(codec.decode_without_bom(span_bytes));
+    let suffix_str = Zeroizing::new(codec.decode_without_bom(suffix_bytes));
+
+    let mut decoded = Zeroizing::new(String::with_capacity(
+        prefix_str.len() + span_str.len() + suffix_str.len(),
+    ));
+    decoded.push_str(&prefix_str);
+    let utf8_span_start = decoded.len();
+    decoded.push_str(&span_str);
+    let utf8_span_end = decoded.len();
+    decoded.push_str(&suffix_str);
+
+    let window = ByteWindowSlice {
+        bytes: decoded.as_bytes(),
+        span: utf8_span_start..utf8_span_end,
+        at_file_start: window_start == 0,
+        at_file_end: window_end == file_len,
+    };
+    let status = verify_live_rule_span_window(
+        &window,
+        rule,
+        custom_validator,
+        master_key,
+        expected_value_hmac,
+    )
+    .map_err(|_| WindowVerifyError::UnsupportedDetector)?;
+
+    Ok((span_str, status))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_file_span_window(
     file: &mut File,
     file_len: u64,
     raw_start: u64,
     raw_end: u64,
+    codec: TextCodec,
     rule: ResolvedCatalogRule<'_>,
     custom_validator: Option<&dyn CustomValidator>,
     master_key: &LedgerMasterKey,
     expected_value_hmac: Hmac256,
 ) -> Result<(Zeroizing<String>, SpanVerifyStatus), WindowVerifyError> {
-    let max_match_bytes = match rule {
-        ResolvedCatalogRule::Detector { detector, .. } => {
-            let Some(linear) = detector.pattern.as_linear() else {
-                return Err(WindowVerifyError::UnsupportedDetector);
-            };
-            linear.max_match_bytes()
-        }
-        ResolvedCatalogRule::UserSignature(sig) => sig.literal.len(),
+    let max_match_bytes = rule_max_match_bytes(rule)?;
+    let max_raw_span_bytes = if codec.is_utf16() {
+        max_match_bytes.saturating_mul(2)
+    } else {
+        max_match_bytes
     };
 
     if raw_start > raw_end || raw_end > file_len {
@@ -285,14 +573,13 @@ pub(crate) fn verify_file_span_window(
     }
 
     let span_len = raw_end - raw_start;
-    if span_len > max_match_bytes as u64 {
+    if span_len > max_raw_span_bytes as u64 {
         // Beyond max_match_bytes, anchored L0/signature match is impossible; avoid allocating large
         // buffers for bogus or oversized locators.
         return Ok((Zeroizing::new(String::new()), SpanVerifyStatus::NotAMatch));
     }
 
-    let window_start = raw_start.saturating_sub(4);
-    let window_end = raw_end.saturating_add(4).min(file_len);
+    let (window_start, window_end) = compute_window_bounds(file_len, raw_start, raw_end, codec);
     let Ok(window_len) = usize::try_from(window_end - window_start) else {
         return Ok((Zeroizing::new(String::new()), SpanVerifyStatus::NotAMatch));
     };
@@ -305,33 +592,68 @@ pub(crate) fn verify_file_span_window(
         .read_to_end(&mut window_bytes)
         .map_err(WindowVerifyError::Io)?;
 
-    let Ok(span_start) = usize::try_from(raw_start - window_start) else {
-        return Ok((Zeroizing::new(String::new()), SpanVerifyStatus::NotAMatch));
-    };
-    let Ok(span_end) = usize::try_from(raw_end - window_start) else {
-        return Ok((Zeroizing::new(String::new()), SpanVerifyStatus::NotAMatch));
-    };
-
-    let window = ByteWindowSlice {
-        bytes: &window_bytes,
-        span: span_start..span_end,
-        at_file_start: window_start == 0,
-        at_file_end: window_end == file_len,
-    };
-
-    let status = verify_live_rule_span_window(
-        &window,
+    verify_decoded_window_slice(
+        &window_bytes,
+        window_start,
+        window_end,
+        file_len,
+        raw_start,
+        raw_end,
+        codec,
         rule,
         custom_validator,
         master_key,
         expected_value_hmac,
     )
-    .map_err(|_| WindowVerifyError::UnsupportedDetector)?;
+}
 
-    Ok((
-        extract_span_string(&window_bytes, span_start, span_end),
-        status,
-    ))
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_bytes_span_window(
+    file_bytes: &[u8],
+    raw_start: u64,
+    raw_end: u64,
+    codec: TextCodec,
+    rule: ResolvedCatalogRule<'_>,
+    custom_validator: Option<&dyn CustomValidator>,
+    master_key: &LedgerMasterKey,
+    expected_value_hmac: Hmac256,
+) -> Result<(Zeroizing<String>, SpanVerifyStatus), WindowVerifyError> {
+    let file_len = file_bytes.len() as u64;
+    let max_match_bytes = rule_max_match_bytes(rule)?;
+    let max_raw_span_bytes = if codec.is_utf16() {
+        max_match_bytes.saturating_mul(2)
+    } else {
+        max_match_bytes
+    };
+
+    if raw_start > raw_end || raw_end > file_len {
+        return Ok((Zeroizing::new(String::new()), SpanVerifyStatus::NotAMatch));
+    }
+    if (raw_end - raw_start) > max_raw_span_bytes as u64 {
+        return Ok((Zeroizing::new(String::new()), SpanVerifyStatus::NotAMatch));
+    }
+
+    let (window_start, window_end) = compute_window_bounds(file_len, raw_start, raw_end, codec);
+    let Ok(ws) = usize::try_from(window_start) else {
+        return Ok((Zeroizing::new(String::new()), SpanVerifyStatus::NotAMatch));
+    };
+    let Ok(we) = usize::try_from(window_end) else {
+        return Ok((Zeroizing::new(String::new()), SpanVerifyStatus::NotAMatch));
+    };
+
+    verify_decoded_window_slice(
+        &file_bytes[ws..we],
+        window_start,
+        window_end,
+        file_len,
+        raw_start,
+        raw_end,
+        codec,
+        rule,
+        custom_validator,
+        master_key,
+        expected_value_hmac,
+    )
 }
 
 fn extract_span_string(bytes: &[u8], start: usize, end: usize) -> Zeroizing<String> {
@@ -736,7 +1058,290 @@ fn prepare_stream_program<'a>(targets: &[StreamTarget<'a>]) -> io::Result<Compil
 /// Performs a bounded-memory overlapping streaming scan of `reader` via `ads-engine-rust`
 /// (`EngineProgram::scan_window` without L1 `Balanced` threshold cutoff) and returns
 /// conflict-resolved non-overlapping spans matching the requested targets.
-pub(crate) fn stream_find_matching_spans<R: Read>(
+pub(crate) fn stream_find_matching_spans_with_codec<R: Read>(
+    reader: &mut R,
+    codec: TextCodec,
+    targets: &[StreamTarget<'_>],
+    custom_validator: Option<&dyn CustomValidator>,
+    chunk_core_bytes: usize,
+) -> io::Result<Vec<StreamMatchedSpan>> {
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    if codec == TextCodec::Utf8 {
+        return stream_find_matching_spans_utf8(
+            reader,
+            targets,
+            custom_validator,
+            chunk_core_bytes,
+        );
+    }
+
+    stream_find_matching_spans_transcoded(
+        reader,
+        codec,
+        targets,
+        custom_validator,
+        chunk_core_bytes,
+    )
+}
+
+fn read_leading_utf16_bom<R: Read>(
+    reader: &mut R,
+    codec: TextCodec,
+    buf: &mut Vec<u8>,
+    read_scratch: &mut [u8],
+    eof_reached: &mut bool,
+) -> io::Result<u64> {
+    if !codec.is_utf16() {
+        return Ok(0);
+    }
+    while !*eof_reached && buf.len() < 2 {
+        match reader.read(&mut read_scratch[..2 - buf.len()]) {
+            Ok(0) => *eof_reached = true,
+            Ok(n) => buf.extend_from_slice(&read_scratch[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let bom = codec.bom();
+    if buf.len() >= bom.len() && buf.starts_with(bom) {
+        buf.drain(..bom.len());
+        Ok(bom.len() as u64)
+    } else {
+        Ok(0)
+    }
+}
+
+fn fill_stream_buffer<R: Read>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    read_scratch: &mut [u8],
+    target_fill: usize,
+    eof_reached: &mut bool,
+) -> io::Result<()> {
+    while !*eof_reached && buf.len() < target_fill {
+        let want = (target_fill - buf.len()).min(read_scratch.len());
+        match reader.read(&mut read_scratch[..want]) {
+            Ok(0) => *eof_reached = true,
+            Ok(n) => buf.extend_from_slice(&read_scratch[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_transcoded_window(
+    window_bytes: &[u8],
+    codec: TextCodec,
+    buf_file_offset: u64,
+    initial_data_offset: u64,
+    core_start_in_buf: usize,
+    core_end_in_buf: usize,
+    eof_reached: bool,
+    plan: &CompiledStreamPlan<'_>,
+    scratch: &mut EngineScratch,
+    targets: &[StreamTarget<'_>],
+    custom_validator: Option<&dyn CustomValidator>,
+    decoded_buf: &mut String,
+    runs: &mut Vec<DecodedRun>,
+    raw_matches: &mut Vec<StreamMatchedSpan>,
+) -> io::Result<()> {
+    decode_window_with_runs(window_bytes, codec, decoded_buf, runs);
+    let utf8_core_start = align_utf8_left(decoded_buf, raw_to_utf8(runs, core_start_in_buf));
+    let utf8_core_end = align_utf8_left(decoded_buf, raw_to_utf8(runs, core_end_in_buf));
+    let starts_at_bof = buf_file_offset == initial_data_offset;
+    let ends_at_eof = eof_reached;
+
+    let has_core =
+        utf8_core_start < utf8_core_end || (ends_at_eof && utf8_core_end == decoded_buf.len());
+    if !has_core || decoded_buf.is_empty() {
+        return Ok(());
+    }
+
+    let ctx = ScanWindowContext {
+        text: decoded_buf,
+        core_range: utf8_core_start..utf8_core_end,
+        is_bof: starts_at_bof,
+        is_eof: ends_at_eof,
+        is_cell: false,
+    };
+    let candidates = plan
+        .program
+        .scan_window(scratch, &ctx)
+        .map_err(|e| io::Error::other(e.to_string()))?;
+
+    for &cand in candidates {
+        let abs_start = buf_file_offset + utf8_to_raw(runs, cand.start) as u64;
+        let abs_end = buf_file_offset + utf8_to_raw(runs, cand.end) as u64;
+        process_stream_candidate_at(
+            decoded_buf,
+            abs_start,
+            abs_end,
+            starts_at_bof,
+            ends_at_eof,
+            cand,
+            targets,
+            &plan.compiled_targets[cand.rule_index],
+            custom_validator,
+            raw_matches,
+        );
+    }
+    Ok(())
+}
+
+fn transcoded_core_end(
+    buf: &[u8],
+    codec: TextCodec,
+    core_start_in_buf: usize,
+    core_bytes: usize,
+    right_reserve: usize,
+    window_end: usize,
+    eof_reached: bool,
+) -> usize {
+    if eof_reached {
+        return window_end;
+    }
+    let unit_scale = if codec.is_utf16() { 2usize } else { 1usize };
+    let raw_end = (core_start_in_buf + core_bytes)
+        .min(window_end.saturating_sub(right_reserve))
+        .max(core_start_in_buf + unit_scale)
+        .min(window_end);
+    if codec.is_utf16() {
+        align_utf16_boundary_backward(
+            buf,
+            core_start_in_buf,
+            raw_end,
+            window_end,
+            codec == TextCodec::Utf16Be,
+        )
+    } else {
+        raw_end
+    }
+}
+
+fn transcoded_keep_from(
+    buf: &[u8],
+    codec: TextCodec,
+    core_end_in_buf: usize,
+    left_keep_bytes: usize,
+) -> usize {
+    let raw_keep = core_end_in_buf.saturating_sub(left_keep_bytes);
+    if codec.is_utf16() {
+        align_utf16_boundary_forward(buf, raw_keep, core_end_in_buf, codec == TextCodec::Utf16Be)
+    } else {
+        raw_keep
+    }
+}
+
+fn stream_find_matching_spans_transcoded<R: Read>(
+    reader: &mut R,
+    codec: TextCodec,
+    targets: &[StreamTarget<'_>],
+    custom_validator: Option<&dyn CustomValidator>,
+    chunk_core_bytes: usize,
+) -> io::Result<Vec<StreamMatchedSpan>> {
+    let plan = prepare_stream_program(targets)?;
+    let geo = &plan.geometry;
+    let is_utf16 = codec.is_utf16();
+    let unit_scale = if is_utf16 { 2usize } else { 1usize };
+    let core_bytes = chunk_core_bytes.max(16).saturating_mul(unit_scale);
+    let left_keep_bytes = geo.left_keep_bytes.saturating_mul(unit_scale);
+    let right_margin = geo.right_margin.saturating_mul(unit_scale);
+    let right_reserve = geo
+        .max_match_bytes
+        .saturating_add(geo.max_right_lookahead)
+        .saturating_add(4)
+        .saturating_mul(unit_scale);
+
+    let window_cap = left_keep_bytes
+        .saturating_add(core_bytes)
+        .saturating_add(right_margin);
+    let scratch_budget =
+        ads_engine_rust::DEFAULT_SCRATCH_MAX_BYTES.max(window_cap.saturating_mul(16));
+    let mut scratch = EngineScratch::new(&plan.program, scratch_budget)
+        .map_err(|e| io::Error::other(e.to_string()))?;
+
+    let mut buf: Vec<u8> = Vec::with_capacity(window_cap);
+    let mut read_scratch = vec![0u8; 32 * 1024];
+    let mut core_start_in_buf: usize = 0;
+    let mut eof_reached = false;
+    let mut raw_matches: Vec<StreamMatchedSpan> = Vec::new();
+    let mut decoded_buf = String::with_capacity(window_cap);
+    let mut runs: Vec<DecodedRun> = Vec::with_capacity(16);
+
+    let initial_data_offset =
+        read_leading_utf16_bom(reader, codec, &mut buf, &mut read_scratch, &mut eof_reached)?;
+    let mut buf_file_offset = initial_data_offset;
+
+    loop {
+        let target_fill = core_start_in_buf + core_bytes + right_margin;
+        fill_stream_buffer(
+            reader,
+            &mut buf,
+            &mut read_scratch,
+            target_fill,
+            &mut eof_reached,
+        )?;
+        if buf.is_empty() {
+            break;
+        }
+
+        let window_end = if eof_reached || !is_utf16 {
+            buf.len()
+        } else {
+            trim_incomplete_trailing_utf16(&buf, codec == TextCodec::Utf16Be)
+        };
+        if window_end == 0 {
+            if eof_reached {
+                break;
+            }
+            continue;
+        }
+
+        let core_end_in_buf = transcoded_core_end(
+            &buf,
+            codec,
+            core_start_in_buf,
+            core_bytes,
+            right_reserve,
+            window_end,
+            eof_reached,
+        );
+
+        scan_transcoded_window(
+            &buf[..window_end],
+            codec,
+            buf_file_offset,
+            initial_data_offset,
+            core_start_in_buf,
+            core_end_in_buf,
+            eof_reached,
+            &plan,
+            &mut scratch,
+            targets,
+            custom_validator,
+            &mut decoded_buf,
+            &mut runs,
+            &mut raw_matches,
+        )?;
+
+        if eof_reached || core_end_in_buf >= window_end {
+            break;
+        }
+
+        let keep_from = transcoded_keep_from(&buf, codec, core_end_in_buf, left_keep_bytes);
+        buf.drain(..keep_from);
+        buf_file_offset += keep_from as u64;
+        core_start_in_buf = core_end_in_buf - keep_from;
+    }
+
+    Ok(resolve_non_overlapping_stream_matches(raw_matches))
+}
+
+fn stream_find_matching_spans_utf8<R: Read>(
     reader: &mut R,
     targets: &[StreamTarget<'_>],
     custom_validator: Option<&dyn CustomValidator>,
@@ -878,10 +1483,12 @@ fn scan_stream_window(
                     .map_err(|e| io::Error::other(e.to_string()))?;
 
                 for &cand in candidates {
-                    process_stream_candidate(
+                    let abs_start = params.buf_file_offset + (sub_start + cand.start) as u64;
+                    let abs_end = params.buf_file_offset + (sub_start + cand.end) as u64;
+                    process_stream_candidate_at(
                         sub_str,
-                        sub_start,
-                        params.buf_file_offset,
+                        abs_start,
+                        abs_end,
                         sub_starts_at_bof,
                         sub_ends_at_eof,
                         cand,
@@ -900,10 +1507,10 @@ fn scan_stream_window(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn process_stream_candidate(
+fn process_stream_candidate_at(
     sub_str: &str,
-    sub_start: usize,
-    buf_file_offset: u64,
+    abs_start: u64,
+    abs_end: u64,
     sub_starts_at_bof: bool,
     sub_ends_at_eof: bool,
     cand: ads_engine_rust::CandidateSpan,
@@ -913,8 +1520,6 @@ fn process_stream_candidate(
     out: &mut Vec<StreamMatchedSpan>,
 ) {
     let raw_slice = &sub_str[cand.start..cand.end];
-    let abs_start = buf_file_offset + (sub_start + cand.start) as u64;
-    let abs_end = buf_file_offset + (sub_start + cand.end) as u64;
 
     match compiled_rule {
         CompiledRuleTargets::Detector {
@@ -1104,6 +1709,188 @@ fn align_char_boundary_forward(buf: &[u8], pos: usize, max_pos: usize) -> usize 
         steps += 1;
     }
     p
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DecodedRun {
+    utf8_start: usize,
+    utf8_end: usize,
+    raw_start: usize,
+    raw_end: usize,
+    raw_unit: u8,
+    utf8_unit: u8,
+}
+
+fn push_decoded_run(
+    runs: &mut Vec<DecodedRun>,
+    utf8_pos: &mut usize,
+    raw_pos: &mut usize,
+    raw_unit: u8,
+    utf8_unit: u8,
+) {
+    let raw_inc = usize::from(raw_unit);
+    let utf8_inc = usize::from(utf8_unit);
+    if let Some(last) = runs.last_mut()
+        && last.raw_unit == raw_unit
+        && last.utf8_unit == utf8_unit
+    {
+        last.raw_end += raw_inc;
+        last.utf8_end += utf8_inc;
+    } else {
+        runs.push(DecodedRun {
+            utf8_start: *utf8_pos,
+            utf8_end: *utf8_pos + utf8_inc,
+            raw_start: *raw_pos,
+            raw_end: *raw_pos + raw_inc,
+            raw_unit,
+            utf8_unit,
+        });
+    }
+    *raw_pos += raw_inc;
+    *utf8_pos += utf8_inc;
+}
+
+fn read_utf16_unit(bytes: &[u8], offset: usize, big_endian: bool) -> u16 {
+    if big_endian {
+        u16::from_be_bytes([bytes[offset], bytes[offset + 1]])
+    } else {
+        u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
+    }
+}
+
+const fn is_high_surrogate(u: u16) -> bool {
+    matches!(u, 0xD800..=0xDBFF)
+}
+
+const fn is_low_surrogate(u: u16) -> bool {
+    matches!(u, 0xDC00..=0xDFFF)
+}
+
+fn trim_incomplete_trailing_utf16(buf: &[u8], big_endian: bool) -> usize {
+    let even_len = buf.len() & !1;
+    if even_len >= 2 && is_high_surrogate(read_utf16_unit(buf, even_len - 2, big_endian)) {
+        even_len - 2
+    } else {
+        even_len
+    }
+}
+
+fn align_utf16_boundary_backward(
+    buf: &[u8],
+    min_pos: usize,
+    pos: usize,
+    max_pos: usize,
+    big_endian: bool,
+) -> usize {
+    let mut p = (pos.min(max_pos) & !1).max(min_pos);
+    if p >= min_pos + 2 && p >= 2 && is_high_surrogate(read_utf16_unit(buf, p - 2, big_endian)) {
+        if p - 2 > min_pos {
+            p -= 2;
+        } else if p + 2 <= max_pos {
+            p += 2;
+        }
+    }
+    p
+}
+
+fn align_utf16_boundary_forward(buf: &[u8], pos: usize, max_pos: usize, big_endian: bool) -> usize {
+    let limit = max_pos.min(buf.len()) & !1;
+    let mut p = pos.saturating_add(1) & !1;
+    if p > limit {
+        p = limit;
+    }
+    if p + 2 <= limit && is_low_surrogate(read_utf16_unit(buf, p, big_endian)) {
+        p += 2;
+    }
+    p
+}
+
+fn decode_window_with_runs(
+    raw: &[u8],
+    codec: TextCodec,
+    decoded: &mut String,
+    runs: &mut Vec<DecodedRun>,
+) {
+    decoded.clear();
+    runs.clear();
+    let mut utf8_pos = 0usize;
+    let mut raw_pos = 0usize;
+
+    match codec {
+        TextCodec::Utf8 => {
+            *decoded = String::from_utf8_lossy(raw).into_owned();
+        }
+        TextCodec::SingleByte(enc) => {
+            let mut enc_decoder = enc.new_decoder_without_bom_handling();
+            let max_len = enc_decoder
+                .max_utf8_buffer_length(raw.len())
+                .unwrap_or(raw.len().saturating_mul(3).saturating_add(4));
+            decoded.reserve(max_len);
+            let _ = enc_decoder.decode_to_string(raw, decoded, true);
+            for ch in decoded.chars() {
+                let ulen = u8::try_from(ch.len_utf8()).unwrap_or(1);
+                push_decoded_run(runs, &mut utf8_pos, &mut raw_pos, 1, ulen);
+            }
+        }
+        TextCodec::Utf16Le | TextCodec::Utf16Be => {
+            let big_endian = codec == TextCodec::Utf16Be;
+            let pairs_end = raw.len() & !1;
+            let mut i = 0usize;
+            while i < pairs_end {
+                let unit = read_utf16_unit(raw, i, big_endian);
+                if is_high_surrogate(unit)
+                    && i + 4 <= pairs_end
+                    && is_low_surrogate(read_utf16_unit(raw, i + 2, big_endian))
+                {
+                    let lo = read_utf16_unit(raw, i + 2, big_endian);
+                    let cp = 0x1_0000 + ((u32::from(unit - 0xD800) << 10) | u32::from(lo - 0xDC00));
+                    let ch = char::from_u32(cp).unwrap_or(char::REPLACEMENT_CHARACTER);
+                    decoded.push(ch);
+                    let ulen = u8::try_from(ch.len_utf8()).unwrap_or(4);
+                    push_decoded_run(runs, &mut utf8_pos, &mut raw_pos, 4, ulen);
+                    i += 4;
+                } else if is_high_surrogate(unit) || is_low_surrogate(unit) {
+                    decoded.push(char::REPLACEMENT_CHARACTER);
+                    push_decoded_run(runs, &mut utf8_pos, &mut raw_pos, 2, 3);
+                    i += 2;
+                } else {
+                    let ch = char::from_u32(u32::from(unit)).unwrap_or(char::REPLACEMENT_CHARACTER);
+                    decoded.push(ch);
+                    let ulen = u8::try_from(ch.len_utf8()).unwrap_or(3);
+                    push_decoded_run(runs, &mut utf8_pos, &mut raw_pos, 2, ulen);
+                    i += 2;
+                }
+            }
+            if raw.len() % 2 != 0 {
+                decoded.push(char::REPLACEMENT_CHARACTER);
+                push_decoded_run(runs, &mut utf8_pos, &mut raw_pos, 1, 3);
+            }
+        }
+    }
+}
+
+fn raw_to_utf8(runs: &[DecodedRun], raw_offset: usize) -> usize {
+    if raw_offset == 0 {
+        return 0;
+    }
+    let idx = runs.partition_point(|r| r.raw_end <= raw_offset);
+    let Some(run) = runs.get(idx) else {
+        return runs.last().map_or(0, |r| r.utf8_end);
+    };
+    let delta = raw_offset.saturating_sub(run.raw_start);
+    run.utf8_start + (delta / usize::from(run.raw_unit)) * usize::from(run.utf8_unit)
+}
+
+fn utf8_to_raw(runs: &[DecodedRun], utf8_offset: usize) -> usize {
+    if utf8_offset == 0 {
+        return 0;
+    }
+    let idx = runs.partition_point(|r| r.utf8_end <= utf8_offset);
+    let Some(run) = runs.get(idx) else {
+        return runs.last().map_or(0, |r| r.raw_end);
+    };
+    let delta = utf8_offset.saturating_sub(run.utf8_start);
+    run.raw_start + (delta / usize::from(run.utf8_unit)) * usize::from(run.raw_unit)
 }
 
 #[cfg(test)]

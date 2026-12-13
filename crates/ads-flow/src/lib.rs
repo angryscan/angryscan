@@ -16,9 +16,9 @@ pub use fs::{
     WINDOWS_MAX_PATH_THRESHOLD, normalize_windows_long_path,
 };
 pub use pipeline::{
-    DEFAULT_ACTIVE_TELEMETRY_THRESHOLD_BYTES, DEFAULT_IO_THREADS, DEFAULT_QUEUE_CAPACITY,
-    DEFAULT_STRIPE_SIZE_BYTES, DEFAULT_STRIPE_SPLIT_THRESHOLD_BYTES, PipelineConfig, PipelineError,
-    PipelineRunReport, ScanPipeline,
+    ContextStorePolicy, DEFAULT_ACTIVE_TELEMETRY_THRESHOLD_BYTES, DEFAULT_IO_THREADS,
+    DEFAULT_QUEUE_CAPACITY, DEFAULT_STRIPE_SIZE_BYTES, DEFAULT_STRIPE_SPLIT_THRESHOLD_BYTES,
+    MAX_STORED_CONTEXT_BYTES, PipelineConfig, PipelineError, PipelineRunReport, ScanPipeline,
 };
 pub use source::{
     DataSource, DataSourceError, DiscoveredObject, DiscoveryEvent, OpenedObject,

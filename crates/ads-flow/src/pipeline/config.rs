@@ -32,6 +32,23 @@ pub const DEFAULT_STRIPE_SPLIT_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024;
 /// Default stripe core size (`512 KiB`) for adaptive parallel striping.
 pub const DEFAULT_STRIPE_SIZE_BYTES: u64 = 512 * 1024;
 
+/// Maximum byte length of a sanitized context snippet stored in [`ads_sink::FindingRecord::sanitized_context`].
+pub const MAX_STORED_CONTEXT_BYTES: usize = 256;
+
+/// Policy controlling whether sanitized surrounding context is persisted in [`ads_sink::FindingRecord::sanitized_context`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ContextStorePolicy {
+    /// Default: 0 bytes of textual context persisted in `FindingRecord.sanitized_context`.
+    #[default]
+    Off,
+    /// Persist sanitized context (`±radius_chars` Unicode characters) with ALL overlapping
+    /// findings masked in the window, truncated to `<= MAX_STORED_CONTEXT_BYTES` (256 bytes).
+    SanitizedAllFindings {
+        /// Number of Unicode scalar values (`char`) included to the left and right of the target finding.
+        radius_chars: usize,
+    },
+}
+
 /// Polling interval used on bounded channels and timed slab acquisitions to honor cancellation promptly.
 pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(25);
 
@@ -50,6 +67,8 @@ pub struct PipelineConfig {
     pub read_plan: ReadPlan,
     /// Whether raw matched PII/secret text may be attached to emitted [`ads_sink::FindingRecord`]s.
     pub include_raw_values: IncludeRawValues,
+    /// Policy controlling whether sanitized surrounding context is attached to emitted [`ads_sink::FindingRecord`]s.
+    pub context_store_policy: ContextStorePolicy,
     /// 32-byte keyed HMAC master key used to compute `value_hmac`.
     pub master_key: [u8; 32],
     /// Anti-bomb limits enforced across nested containers.
@@ -91,6 +110,7 @@ impl Default for PipelineConfig {
             scan_profile: ScanProfile::default(),
             read_plan: ReadPlan::Full,
             include_raw_values: IncludeRawValues::default(),
+            context_store_policy: ContextStorePolicy::default(),
             master_key: [0u8; 32],
             anti_bomb_limits: AntiBombLimits::default(),
             queue_capacity: DEFAULT_QUEUE_CAPACITY,
@@ -128,6 +148,7 @@ impl PartialEq for PipelineConfig {
             && self.scan_profile == other.scan_profile
             && self.read_plan == other.read_plan
             && self.include_raw_values == other.include_raw_values
+            && self.context_store_policy == other.context_store_policy
             && self.master_key == other.master_key
             && self.anti_bomb_limits == other.anti_bomb_limits
             && self.queue_capacity == other.queue_capacity
@@ -157,6 +178,7 @@ impl fmt::Debug for PipelineConfig {
             .field("scan_profile", &self.scan_profile)
             .field("read_plan", &self.read_plan)
             .field("include_raw_values", &self.include_raw_values)
+            .field("context_store_policy", &self.context_store_policy)
             .field("master_key", &"[REDACTED]")
             .field("anti_bomb_limits", &self.anti_bomb_limits)
             .field("queue_capacity", &self.queue_capacity)

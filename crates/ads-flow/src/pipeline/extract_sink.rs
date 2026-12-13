@@ -1,6 +1,5 @@
 //! Extraction-to-detection bridge (`PipelineExtractSink`), `RecordStream` scanner, and `FindingRecord` builder.
 
-use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -10,9 +9,9 @@ use ads_detect::{
 };
 use ads_extract::{
     ExtractContext, ExtractError, ExtractEvent, ExtractInput, ExtractRouteOutcome, ExtractSink,
-    OwnedRecordField, PROBE_HEAD_MAX_BYTES, ProbeInfo,
+    OffsetMap, OwnedRecordField, PROBE_HEAD_MAX_BYTES, ProbeInfo,
 };
-use ads_mask::{MaskConfig, mask_preview};
+use ads_mask::mask_preview;
 use ads_sink::{
     ActiveObjectHandle, ErrorKind, FindingRecord, ObjectScanSummary, ObjectStatus, SinkError,
     TelemetryTracker, WorkerResultWriter,
@@ -26,7 +25,11 @@ use crate::distinct::BoundedDistinctCounter;
 use crate::source::{DataSourceError, DiscoveredObject, RecordBatchReader, SequentialReader};
 use crate::watchdog::ObjectStallWatchdog;
 
-use super::config::{PipelineError, PipelineShared};
+use super::config::{ContextStorePolicy, PipelineError, PipelineShared};
+use super::context::{
+    ContextSpan, ContextSpanIndex, FieldsContextBuffer, build_sanitized_context_with_index,
+    mask_config_for_detector,
+};
 use super::emitter::{BatchEmitter, max_batch_target};
 use super::workers::{CpuTask, PreparedInput};
 
@@ -770,6 +773,7 @@ impl PipelineExtractSink<'_, '_> {
         text: &str,
         locator_segments: &[LocatorSegment],
         base_offset: Option<u64>,
+        offset_map: Option<&OffsetMap>,
     ) -> Result<(), ExtractError> {
         if text.is_empty() {
             return Ok(());
@@ -799,6 +803,7 @@ impl PipelineExtractSink<'_, '_> {
             text,
             locator_segments,
             base_offset,
+            offset_map,
             output,
             self.shared,
             self.active_handle.as_ref(),
@@ -880,8 +885,14 @@ impl ExtractSink for PipelineExtractSink<'_, '_> {
                 text,
                 locator_segments,
                 base_offset,
+                offset_map,
                 ..
-            } => self.handle_text_chunk(text.as_ref(), &locator_segments, base_offset),
+            } => self.handle_text_chunk(
+                text.as_ref(),
+                &locator_segments,
+                base_offset,
+                offset_map.as_ref(),
+            ),
             ExtractEvent::RecordBatch { fields } => self.handle_record_batch(&fields),
             ExtractEvent::ChildStream { .. } => Ok(()),
         }
@@ -906,6 +917,7 @@ fn record_scan_output_for_text(
     text: &str,
     base_segments: &[LocatorSegment],
     base_offset: Option<u64>,
+    offset_map: Option<&OffsetMap>,
     output: ScanOutput,
     shared: &PipelineShared<'_>,
     active_handle: Option<&ActiveObjectHandle>,
@@ -921,10 +933,44 @@ fn record_scan_output_for_text(
         handle.add_preliminary_hits(hits);
     }
 
+    let span_index = match shared.config.context_store_policy {
+        ContextStorePolicy::Off => None,
+        ContextStorePolicy::SanitizedAllFindings { .. } => Some(ContextSpanIndex::new(
+            output
+                .findings
+                .iter()
+                .map(|f| ContextSpan {
+                    start: f.start,
+                    end: f.end,
+                    detector_id: f.detector_id,
+                })
+                .collect(),
+        )),
+    };
+
     for finding in output.findings {
         let matched_raw = &text[finding.start..finding.end];
-        let segments =
-            build_text_finding_segments(text.len(), base_segments, base_offset, &finding);
+        let sanitized_context = match (shared.config.context_store_policy, &span_index) {
+            (ContextStorePolicy::SanitizedAllFindings { radius_chars }, Some(index)) => {
+                Some(build_sanitized_context_with_index(
+                    text,
+                    finding.start,
+                    finding.end,
+                    finding.detector_id,
+                    index,
+                    radius_chars,
+                    &shared.plan,
+                ))
+            }
+            _ => None,
+        };
+        let segments = build_text_finding_segments(
+            text.len(),
+            base_segments,
+            base_offset,
+            offset_map,
+            &finding,
+        );
         let record = build_finding_record(
             object_id,
             source_uri,
@@ -935,6 +981,7 @@ fn record_scan_output_for_text(
             finding.severity,
             finding.flags,
             finding.confidence_bp,
+            sanitized_context,
             shared,
         );
         update_accum(stats, &record);
@@ -963,12 +1010,25 @@ fn record_scan_output_for_fields(
         handle.add_preliminary_hits(hits);
     }
 
+    let fields_ctx = match shared.config.context_store_policy {
+        ContextStorePolicy::SanitizedAllFindings { .. } if !output.findings.is_empty() => {
+            Some(FieldsContextBuffer::new(fields, &output.findings))
+        }
+        ContextStorePolicy::Off | ContextStorePolicy::SanitizedAllFindings { .. } => None,
+    };
+
     for finding in output.findings {
         let field_idx = usize::try_from(finding.field_index.unwrap_or(0)).unwrap_or(0);
         let Some(field) = fields.get(field_idx) else {
             continue;
         };
         let matched_raw = &field.value[finding.start..finding.end];
+        let sanitized_context = match (shared.config.context_store_policy, &fields_ctx) {
+            (ContextStorePolicy::SanitizedAllFindings { radius_chars }, Some(ctx)) => {
+                Some(ctx.sanitize_for_finding(&finding, field_idx, radius_chars, &shared.plan))
+            }
+            _ => None,
+        };
         let segments = build_field_finding_segments(field, &finding);
         let record = build_finding_record(
             object_id,
@@ -980,6 +1040,7 @@ fn record_scan_output_for_fields(
             finding.severity,
             finding.flags,
             finding.confidence_bp,
+            sanitized_context,
             shared,
         );
         update_accum(stats, &record);
@@ -999,23 +1060,50 @@ pub(crate) fn update_accum(stats: &mut ObjectScanAccum, record: &FindingRecord) 
     );
 }
 
+fn is_csv_escaped_cell_locator(segs: &[LocatorSegment]) -> bool {
+    matches!(
+        segs.iter().rev().nth(1),
+        Some(LocatorSegment::SpreadsheetCell { sheet, .. }) if sheet == "csv"
+    )
+}
+
+fn narrow_trailing_file_byte_range(
+    segs: &mut [LocatorSegment],
+    utf8_len: usize,
+    base_offset: Option<u64>,
+    offset_map: Option<&OffsetMap>,
+    finding: &Finding,
+) {
+    let Some(LocatorSegment::FileByteRange { start, end }) = segs.last_mut() else {
+        return;
+    };
+    if let Some(map) = offset_map {
+        if let Some((raw_start, raw_end)) = map.try_map_utf8_span_to_raw(finding.start, finding.end)
+        {
+            *start = raw_start;
+            *end = raw_end;
+        }
+        return;
+    }
+    let utf8_len_u64 = u64::try_from(utf8_len).unwrap_or(u64::MAX);
+    if end.saturating_sub(*start) == utf8_len_u64 {
+        let abs_base = base_offset.unwrap_or(*start);
+        let f_start = u64::try_from(finding.start).unwrap_or(u64::MAX);
+        let f_end = u64::try_from(finding.end).unwrap_or(u64::MAX);
+        *start = abs_base.saturating_add(f_start);
+        *end = abs_base.saturating_add(f_end);
+    }
+}
+
 fn build_text_finding_segments(
     chunk_len: usize,
     base_segments: &[LocatorSegment],
     base_offset: Option<u64>,
+    offset_map: Option<&OffsetMap>,
     finding: &Finding,
 ) -> Vec<LocatorSegment> {
     let mut segs = base_segments.to_vec();
-    if let Some(LocatorSegment::FileByteRange { start, end }) = segs.last_mut() {
-        let chunk_len_u64 = u64::try_from(chunk_len).unwrap_or(u64::MAX);
-        if end.saturating_sub(*start) == chunk_len_u64 {
-            let abs_base = base_offset.unwrap_or(*start);
-            let f_start = u64::try_from(finding.start).unwrap_or(u64::MAX);
-            let f_end = u64::try_from(finding.end).unwrap_or(u64::MAX);
-            *start = abs_base.saturating_add(f_start);
-            *end = abs_base.saturating_add(f_end);
-        }
-    }
+    narrow_trailing_file_byte_range(&mut segs, chunk_len, base_offset, offset_map, finding);
     segs
 }
 
@@ -1024,16 +1112,16 @@ fn build_field_finding_segments(
     finding: &Finding,
 ) -> Vec<LocatorSegment> {
     let mut segs = field.locator_segments.clone();
-    if let Some(LocatorSegment::FileByteRange { start, end }) = segs.last_mut() {
-        let field_len_u64 = u64::try_from(field.value.len()).unwrap_or(u64::MAX);
-        if end.saturating_sub(*start) == field_len_u64 {
-            let f_start = u64::try_from(finding.start).unwrap_or(u64::MAX);
-            let f_end = u64::try_from(finding.end).unwrap_or(u64::MAX);
-            let base = *start;
-            *start = base.saturating_add(f_start);
-            *end = base.saturating_add(f_end);
-        }
+    if is_csv_escaped_cell_locator(&segs) {
+        return segs;
     }
+    narrow_trailing_file_byte_range(
+        &mut segs,
+        field.value.len(),
+        None,
+        field.offset_map.as_ref(),
+        finding,
+    );
     segs
 }
 
@@ -1048,28 +1136,26 @@ pub(crate) fn build_finding_record(
     severity: Severity,
     flags: FindingFlags,
     confidence_bp: u16,
+    sanitized_context: Option<String>,
     shared: &PipelineShared<'_>,
 ) -> FindingRecord {
-    let (normalizer, normalizer_version, mask_cfg): (Normalizer, u16, Cow<'_, MaskConfig>) =
+    let (normalizer, normalizer_version): (Normalizer, u16) =
         if let Some(resolved) = shared.plan.detector(detector_id) {
             (
                 resolved.detector.normalizer,
                 resolved.detector.normalizer_version,
-                Cow::Borrowed(&resolved.detector.mask_default),
             )
         } else if let Some(sig) = shared.plan.user_signature(detector_id) {
-            (
-                Normalizer::Raw,
-                NORMALIZER_VERSION_V1,
-                Cow::Borrowed(&sig.mask_default),
-            )
+            let normalizer = if sig.case_insensitive {
+                Normalizer::UnicodeLowerCollapseWs
+            } else {
+                Normalizer::Raw
+            };
+            (normalizer, NORMALIZER_VERSION_V1)
         } else {
-            (
-                Normalizer::Raw,
-                NORMALIZER_VERSION_V1,
-                Cow::Owned(MaskConfig::default()),
-            )
+            (Normalizer::Raw, NORMALIZER_VERSION_V1)
         };
+    let mask_cfg = mask_config_for_detector(&shared.plan, detector_id);
 
     let norm_val = normalizer.normalize(matched_raw);
     let value_hmac = compute_value_hmac(
@@ -1098,7 +1184,7 @@ pub(crate) fn build_finding_record(
         normalizer,
         normalizer_version,
         raw_value,
-        sanitized_context: None,
+        sanitized_context,
     }
 }
 

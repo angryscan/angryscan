@@ -64,6 +64,10 @@ jobs:
             echo "ERROR: forbidden dependency found in ads-pack --no-default-features" >&2
             exit 1
           fi
+          if cargo tree -e normal,build -p ads-reveal | grep -E '(^|[^a-zA-Z0-9_-])(libdbus-sys|openssl-sys|tokio) v'; then
+            echo "ERROR: forbidden dependency found in ads-reveal" >&2
+            exit 1
+          fi
       - name: Clippy (workspace)
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Clippy (ads-pack compiler)
@@ -131,13 +135,15 @@ jobs:
           cargo check --workspace
 
   macos-latest:
-    name: macOS (ads-mem)
+    name: macOS (ads-mem & ads-reveal)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Check and test ads-mem on macOS
+      - name: Check and test ads-mem and ads-reveal on macOS
         run: |
           cargo check -p ads-mem
           cargo test -p ads-mem
+          cargo check -p ads-reveal
+          cargo test -p ads-reveal

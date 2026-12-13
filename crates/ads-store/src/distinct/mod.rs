@@ -7,9 +7,11 @@ mod segment;
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::fmt;
 #[cfg(unix)]
 use std::fs::File;
-use std::path::Path;
+use std::iter::FusedIterator;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use ads_mem::{BufferLease, PoolError, PoolKind};
@@ -34,6 +36,109 @@ pub(crate) use segment::{
 
 /// Number of hash partitions for external `DistinctValue` spill-merge (`0..64`).
 pub const DISTINCT_PARTITIONS: usize = 64;
+
+/// Error returned when opening a streaming distinct-value iterator on [`crate::ScanStore`].
+#[derive(Debug)]
+pub enum DistinctStreamError {
+    /// The scan is not finalized (e.g. `Running`/`Paused` or missing `distinct/p{00..63}.seg`).
+    NotFinalized,
+    /// Underlying sink or store I/O error.
+    Sink(SinkError),
+}
+
+impl fmt::Display for DistinctStreamError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFinalized => {
+                f.write_str("distinct values are not finalized (scan is not completed)")
+            }
+            Self::Sink(err) => err.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for DistinctStreamError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::NotFinalized => None,
+            Self::Sink(err) => Some(err),
+        }
+    }
+}
+
+impl From<SinkError> for DistinctStreamError {
+    fn from(err: SinkError) -> Self {
+        Self::Sink(err)
+    }
+}
+
+/// Streaming O(1)-RAM iterator across all 64 `distinct/p{00..63}.seg` partitions in order.
+#[derive(Debug)]
+pub struct DistinctValueStream {
+    distinct_dir: PathBuf,
+    next_partition: usize,
+    current_stream: Option<DistinctPartitionStream>,
+    finished: bool,
+}
+
+impl DistinctValueStream {
+    pub(crate) fn open(distinct_dir: &Path) -> Result<Self, DistinctStreamError> {
+        for partition in 0..DISTINCT_PARTITIONS {
+            let path = distinct_dir.join(format!("p{partition:02}.seg"));
+            if !path.is_file() {
+                return Err(DistinctStreamError::NotFinalized);
+            }
+        }
+        Ok(Self {
+            distinct_dir: distinct_dir.to_path_buf(),
+            next_partition: 0,
+            current_stream: None,
+            finished: false,
+        })
+    }
+}
+
+impl Iterator for DistinctValueStream {
+    type Item = Result<StoredDistinctValue, SinkError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.finished {
+            return None;
+        }
+        loop {
+            if let Some(stream) = self.current_stream.as_mut() {
+                match stream.next_entry() {
+                    Ok(Some(value)) => return Some(Ok(value)),
+                    Ok(None) => {
+                        self.current_stream = None;
+                    }
+                    Err(err) => {
+                        self.current_stream = None;
+                        self.finished = true;
+                        return Some(Err(err));
+                    }
+                }
+            }
+            if self.next_partition >= DISTINCT_PARTITIONS {
+                self.finished = true;
+                return None;
+            }
+            let partition = self.next_partition;
+            self.next_partition += 1;
+            match DistinctPartitionStream::open(&self.distinct_dir, partition) {
+                Ok(stream) => {
+                    self.current_stream = Some(stream);
+                }
+                Err(err) => {
+                    self.finished = true;
+                    return Some(Err(err));
+                }
+            }
+        }
+    }
+}
+
+impl FusedIterator for DistinctValueStream {}
 
 /// Maximum permitted string field length (`detector_key` / `masked_preview`) in distinct binary files (`1 MiB`).
 pub(crate) const MAX_DISTINCT_STRING_BYTES: u32 = 1024 * 1024;

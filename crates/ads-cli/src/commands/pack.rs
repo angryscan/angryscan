@@ -2,10 +2,10 @@
 
 use std::collections::BTreeSet;
 use std::error::Error;
-use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,30 +20,15 @@ use ads_pack::{
 };
 use ads_pattern::{BoundarySpec, Dialect};
 use ads_types::Severity;
-use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
+use clap::{ArgGroup, Args, Subcommand, ValueEnum};
 use ed25519_dalek::SigningKey;
 use rand::Rng;
 use semver::Version;
 use serde::Serialize;
 
+use crate::commands::common::{CmdResult, SimpleError};
 use crate::corpus::{DetectorMetrics, run_corpus};
 use crate::l1_gate::run_l1_gate;
-
-/// Top-level `angryscan` CLI parser.
-#[derive(Debug, Parser)]
-#[command(name = "angryscan", version, about = "Angry Data Scanner CLI")]
-pub struct Cli {
-    /// Top-level command.
-    #[command(subcommand)]
-    pub command: TopCommand,
-}
-
-/// Top-level command namespaces.
-#[derive(Debug, Subcommand)]
-pub enum TopCommand {
-    /// Manage, validate, build, test, inspect, export, and benchmark `.adspack` bundles.
-    Pack(PackArgs),
-}
 
 /// `angryscan pack` subcommand container.
 #[derive(Debug, Args)]
@@ -208,64 +193,52 @@ pub enum PackCommand {
     },
 }
 
-#[derive(Debug)]
-struct SimpleError(String);
-
-impl fmt::Display for SimpleError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+/// Executes `angryscan pack <subcommand>`.
+pub fn execute_pack(pack_args: PackArgs) -> CmdResult {
+    match pack_args.command {
+        PackCommand::Keygen {
+            signing_key_out,
+            pubkey_out,
+        } => cmd_keygen(&signing_key_out, &pubkey_out)?,
+        PackCommand::Validate { dir } => cmd_validate(&dir)?,
+        PackCommand::Build {
+            dir,
+            out,
+            key_opts,
+            pubkey_out,
+            pack_version,
+        } => cmd_build(
+            &dir,
+            &out,
+            key_opts,
+            pubkey_out.as_deref(),
+            pack_version.as_ref(),
+        )?,
+        PackCommand::Test {
+            packs,
+            pubkey,
+            corpus,
+            require_full_coverage,
+        } => cmd_test(&packs, &pubkey, corpus.as_deref(), require_full_coverage)?,
+        PackCommand::Inspect {
+            pack,
+            pubkey,
+            format,
+        } => cmd_inspect(&pack, &pubkey, format)?,
+        PackCommand::Export {
+            pack,
+            pubkey,
+            dialect,
+            format,
+        } => cmd_export(&pack, &pubkey, dialect.into(), format)?,
+        PackCommand::Bench {
+            packs,
+            pubkey,
+            input,
+            iterations,
+        } => cmd_bench(&packs, &pubkey, &input, iterations)?,
     }
-}
-
-impl Error for SimpleError {}
-
-/// Executes the parsed CLI command.
-pub fn execute(cli: Cli) -> Result<(), Box<dyn Error>> {
-    match cli.command {
-        TopCommand::Pack(pack_args) => match pack_args.command {
-            PackCommand::Keygen {
-                signing_key_out,
-                pubkey_out,
-            } => cmd_keygen(&signing_key_out, &pubkey_out),
-            PackCommand::Validate { dir } => cmd_validate(&dir),
-            PackCommand::Build {
-                dir,
-                out,
-                key_opts,
-                pubkey_out,
-                pack_version,
-            } => cmd_build(
-                &dir,
-                &out,
-                key_opts,
-                pubkey_out.as_deref(),
-                pack_version.as_ref(),
-            ),
-            PackCommand::Test {
-                packs,
-                pubkey,
-                corpus,
-                require_full_coverage,
-            } => cmd_test(&packs, &pubkey, corpus.as_deref(), require_full_coverage),
-            PackCommand::Inspect {
-                pack,
-                pubkey,
-                format,
-            } => cmd_inspect(&pack, &pubkey, format),
-            PackCommand::Export {
-                pack,
-                pubkey,
-                dialect,
-                format,
-            } => cmd_export(&pack, &pubkey, dialect.into(), format),
-            PackCommand::Bench {
-                packs,
-                pubkey,
-                input,
-                iterations,
-            } => cmd_bench(&packs, &pubkey, &input, iterations),
-        },
-    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn cmd_keygen(signing_key_out: &Path, pubkey_out: &Path) -> Result<(), Box<dyn Error>> {

@@ -162,7 +162,7 @@ impl FormatExtractor for XmlExtractor {
     }
 }
 
-fn is_ascii_compatible_xml_encoding(encoding: TextEncoding) -> bool {
+pub(crate) fn is_ascii_compatible_xml_encoding(encoding: TextEncoding) -> bool {
     !matches!(encoding, TextEncoding::Utf16Le | TextEncoding::Utf16Be)
         && !matches!(
             encoding,
@@ -696,6 +696,7 @@ impl<'a, 'b> XmlVisitState<'a, 'b> {
                 locator_segments: pending_loc,
                 base_offset: None,
                 encoding: Some(String::from("UTF-8")),
+                offset_map: None,
             })?;
         }
         let piece_loc = self.build_locators(current_path, start_pos, end_pos);
@@ -704,6 +705,7 @@ impl<'a, 'b> XmlVisitState<'a, 'b> {
             locator_segments: piece_loc,
             base_offset: None,
             encoding: Some(String::from("UTF-8")),
+            offset_map: None,
         })
     }
 
@@ -798,7 +800,7 @@ fn collect_attributes(
 
 /// Normalizes XML attribute whitespace and resolves only numeric char refs and the 5 predefined
 /// XML entities (`lt`, `gt`, `amp`, `apos`, `quot`), preserving custom DTD entity names intact.
-fn normalize_and_unescape_attr(raw: &str) -> Result<String, ExtractError> {
+pub(crate) fn normalize_and_unescape_attr(raw: &str) -> Result<String, ExtractError> {
     let mut out = String::with_capacity(raw.len());
     let bytes = raw.as_bytes();
     let mut i = 0usize;

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use ads_detect::{
     DetectError, DetectionScratch, StreamCandidate, StreamFinding, WindowSlice,
-    resolve_closed_stream_components_before, scan_window_candidates,
+    resolve_closed_stream_components_before, scan_text_with_profile, scan_window_candidates,
 };
 use ads_extract::{
     DetectedSample, ProbeInfo, RandomAccessSource, TextEncoding, detect_text_encoding,
@@ -25,7 +25,14 @@ use ads_types::{
 use crate::source::{DiscoveredObject, classify_io_error_kind};
 use crate::watchdog::ObjectStallWatchdog;
 
-use super::config::{POLL_INTERVAL, PipelineConfig, PipelineError, PipelineShared};
+use super::config::{
+    ContextStorePolicy, MAX_STORED_CONTEXT_BYTES, POLL_INTERVAL, PipelineConfig, PipelineError,
+    PipelineShared,
+};
+use super::context::{
+    ContextSpan, ContextSpanIndex, build_sanitized_context, build_sanitized_context_with_index,
+    compute_char_window,
+};
 use super::emitter::{BatchEmitter, max_batch_target};
 use super::extract_sink::{
     ObjectScanAccum, build_completed_summary, build_errored_summary, build_finding_record,
@@ -662,6 +669,7 @@ fn build_record_from_stream_finding(
     state: &StripedObjectState,
     finding: &StreamFinding,
     matched_raw: &str,
+    sanitized_context: Option<String>,
     shared: &PipelineShared<'_>,
 ) -> FindingRecord {
     build_finding_record(
@@ -677,8 +685,147 @@ fn build_record_from_stream_finding(
         finding.severity,
         finding.flags,
         finding.confidence_bp,
+        sanitized_context,
         shared,
     )
+}
+
+fn mask_target_only(
+    matched_raw: &str,
+    detector_id: ads_types::DetectorId,
+    plan: &ads_detect::DetectionPlan,
+) -> String {
+    build_sanitized_context(matched_raw, 0, matched_raw.len(), detector_id, &[], 0, plan)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_sanitized_context_from_source(
+    state: &StripedObjectState,
+    finding_start: u64,
+    finding_end: u64,
+    detector_id: ads_types::DetectorId,
+    matched_raw: &str,
+    radius_chars: usize,
+    shared: &PipelineShared<'_>,
+    scratch: &mut DetectionScratch,
+) -> String {
+    let bounded_radius = radius_chars.min(MAX_STORED_CONTEXT_BYTES);
+    let left_ctx_bytes = u64::try_from(bounded_radius.saturating_mul(4)).unwrap_or(u64::MAX);
+    let detect_left_pad = u64::try_from(
+        shared
+            .plan
+            .max_match_bytes()
+            .saturating_add(shared.plan.max_left_ctx())
+            .saturating_add(LEFT_READ_PAD_EXTRA),
+    )
+    .unwrap_or(u64::MAX);
+    let detect_right_pad = u64::try_from(
+        shared
+            .plan
+            .max_match_bytes()
+            .saturating_add(shared.plan.max_right_ctx())
+            .saturating_add(RIGHT_READ_PAD_EXTRA),
+    )
+    .unwrap_or(u64::MAX);
+
+    let read_start = finding_start
+        .saturating_sub(left_ctx_bytes.saturating_add(detect_left_pad))
+        .max(state.bom_len);
+    let read_end = finding_end
+        .saturating_add(left_ctx_bytes.saturating_add(detect_right_pad))
+        .min(state.total_len);
+
+    let Ok(read_len) = usize::try_from(read_end.saturating_sub(read_start)) else {
+        return mask_target_only(matched_raw, detector_id, &shared.plan);
+    };
+    if read_len == 0 || finding_start < read_start || finding_end > read_end {
+        return mask_target_only(matched_raw, detector_id, &shared.plan);
+    }
+
+    let mut buf = vec![0u8; read_len];
+    if state.source.read_exact_at(read_start, &mut buf).is_err() {
+        return mask_target_only(matched_raw, detector_id, &shared.plan);
+    }
+
+    let sanitized = sanitize_utf8_with_sub(&buf);
+    let Ok(target_start) = usize::try_from(finding_start - read_start) else {
+        return mask_target_only(matched_raw, detector_id, &shared.plan);
+    };
+    let Ok(target_end) = usize::try_from(finding_end - read_start) else {
+        return mask_target_only(matched_raw, detector_id, &shared.plan);
+    };
+
+    let Ok(out) = scan_text_with_profile(
+        &shared.plan,
+        scratch,
+        sanitized.as_ref(),
+        shared.config.scan_profile,
+        None,
+    ) else {
+        return mask_target_only(matched_raw, detector_id, &shared.plan);
+    };
+
+    let spans: Vec<ContextSpan> = out
+        .findings
+        .into_iter()
+        .filter(|other| {
+            !(other.start == target_start
+                && other.end == target_end
+                && other.detector_id == detector_id)
+        })
+        .map(|other| ContextSpan {
+            start: other.start,
+            end: other.end,
+            detector_id: other.detector_id,
+        })
+        .collect();
+
+    build_sanitized_context(
+        sanitized.as_ref(),
+        target_start,
+        target_end,
+        detector_id,
+        &spans,
+        radius_chars,
+        &shared.plan,
+    )
+}
+
+fn build_records_for_resolved_findings(
+    state: &StripedObjectState,
+    pairs: &[(StreamFinding, String)],
+    shared: &PipelineShared<'_>,
+    mut scratch: Option<&mut DetectionScratch>,
+) -> Vec<FindingRecord> {
+    let mut records = Vec::with_capacity(pairs.len());
+    for (f, matched_raw) in pairs {
+        let sanitized_context = match (shared.config.context_store_policy, scratch.as_deref_mut()) {
+            (ContextStorePolicy::SanitizedAllFindings { radius_chars }, Some(sc)) => {
+                Some(build_sanitized_context_from_source(
+                    state,
+                    f.start,
+                    f.end,
+                    f.detector_id,
+                    matched_raw,
+                    radius_chars,
+                    shared,
+                    sc,
+                ))
+            }
+            (ContextStorePolicy::SanitizedAllFindings { .. }, None) => {
+                Some(mask_target_only(matched_raw, f.detector_id, &shared.plan))
+            }
+            (ContextStorePolicy::Off, _) => None,
+        };
+        records.push(build_record_from_stream_finding(
+            state,
+            f,
+            matched_raw,
+            sanitized_context,
+            shared,
+        ));
+    }
+    records
 }
 
 fn emit_and_flush_stripe_batches(
@@ -707,6 +854,7 @@ fn abort_stripe_and_maybe_finalize(
     state: &Arc<StripedObjectState>,
     error: Option<(ErrorKind, String)>,
     shared: &PipelineShared<'_>,
+    scratch: &mut DetectionScratch,
     writer: &mut dyn WorkerResultWriter,
 ) -> Result<(u64, u64), PipelineError> {
     let code = match &error {
@@ -717,7 +865,7 @@ fn abort_stripe_and_maybe_finalize(
     let skipped = state.abort_and_drain_unclaimed(code, error);
     let dec = skipped.saturating_add(1);
     if state.remaining_stripes.fetch_sub(dec, Ordering::AcqRel) == dec {
-        finalize_striped_object(state, shared, writer, 0)
+        finalize_striped_object(state, shared, Some(scratch), writer, 0)
     } else {
         Ok((0, 0))
     }
@@ -726,13 +874,14 @@ fn abort_stripe_and_maybe_finalize(
 fn abort_stripe_and_maybe_finalize_paused(
     state: &Arc<StripedObjectState>,
     shared: &PipelineShared<'_>,
+    scratch: &mut DetectionScratch,
     writer: &mut dyn WorkerResultWriter,
     already_emitted: u64,
 ) -> Result<(u64, u64), PipelineError> {
     let skipped = state.abort_and_drain_unclaimed(ABORT_PAUSE, None);
     let dec = skipped.saturating_add(1);
     if state.remaining_stripes.fetch_sub(dec, Ordering::AcqRel) == dec {
-        finalize_paused_striped_object(state, shared, writer, already_emitted)
+        finalize_paused_striped_object(state, shared, Some(scratch), writer, already_emitted)
     } else {
         Ok((0, already_emitted))
     }
@@ -872,6 +1021,101 @@ fn lookup_candidate_raw(
     }
 }
 
+fn collect_window_context_spans(
+    abs_win: StreamOverlapWindow,
+    window_text: &str,
+    interior_findings: &[StreamFinding],
+    boundary: &[StreamCandidate],
+) -> ContextSpanIndex {
+    let mut spans = Vec::with_capacity(interior_findings.len() + boundary.len());
+    let mut push_span = |start: u64, end: u64, detector_id| {
+        if start >= abs_win.window_start && end <= abs_win.window_end {
+            let s = usize::try_from(start - abs_win.window_start).unwrap_or(0);
+            let e = usize::try_from(end - abs_win.window_start).unwrap_or(s);
+            if s < e && e <= window_text.len() {
+                spans.push(ContextSpan {
+                    start: s,
+                    end: e,
+                    detector_id,
+                });
+            }
+        }
+    };
+    for f in interior_findings {
+        push_span(f.start, f.end, f.detector_id);
+    }
+    for c in boundary {
+        push_span(c.start, c.end, c.detector_id);
+    }
+    ContextSpanIndex::new(spans)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_interior_sanitized_context(
+    state: &StripedObjectState,
+    finding: &StreamFinding,
+    matched_raw: &str,
+    abs_win: StreamOverlapWindow,
+    raw_source: RawSliceSource<'_>,
+    window_spans: &ContextSpanIndex,
+    is_first_stripe: bool,
+    is_last_stripe: bool,
+    max_match_u64: u64,
+    shared: &PipelineShared<'_>,
+    scratch: &mut DetectionScratch,
+) -> Option<String> {
+    let ContextStorePolicy::SanitizedAllFindings { radius_chars } =
+        shared.config.context_store_policy
+    else {
+        return None;
+    };
+
+    if let RawSliceSource::Window(window_text) = raw_source
+        && finding.start >= abs_win.window_start
+        && finding.end <= abs_win.window_end
+    {
+        let rel_s = usize::try_from(finding.start - abs_win.window_start).unwrap_or(0);
+        let rel_e = usize::try_from(finding.end - abs_win.window_start).unwrap_or(rel_s);
+        let (win_rel_s, win_rel_e) = compute_char_window(window_text, rel_s, rel_e, radius_chars);
+        let win_abs_s = abs_win
+            .window_start
+            .saturating_add(u64::try_from(win_rel_s).unwrap_or(u64::MAX));
+        let win_abs_e = abs_win
+            .window_start
+            .saturating_add(u64::try_from(win_rel_e).unwrap_or(u64::MAX));
+
+        let left_safe = (is_first_stripe && abs_win.is_bof)
+            || (win_abs_s > abs_win.window_start
+                && win_abs_s >= abs_win.core_start.saturating_add(max_match_u64));
+        let right_safe = (is_last_stripe && abs_win.is_eof)
+            || (win_abs_e < abs_win.window_end && win_abs_e <= abs_win.core_end);
+
+        if left_safe && right_safe {
+            return Some(build_sanitized_context_with_index(
+                window_text,
+                rel_s,
+                rel_e,
+                finding.detector_id,
+                window_spans,
+                radius_chars,
+                &shared.plan,
+            ));
+        }
+    }
+
+    Some(build_sanitized_context_from_source(
+        state,
+        finding.start,
+        finding.end,
+        finding.detector_id,
+        matched_raw,
+        radius_chars,
+        shared,
+        scratch,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn resolve_interior_and_collect_boundary(
     state: &StripedObjectState,
     stripe_idx: u64,
@@ -879,28 +1123,57 @@ fn resolve_interior_and_collect_boundary(
     raw_source: RawSliceSource<'_>,
     candidates: Vec<StreamCandidate>,
     shared: &PipelineShared<'_>,
+    scratch: &mut DetectionScratch,
 ) -> ResolvedStripeParts {
     let max_match_u64 = u64::try_from(shared.plan.max_match_bytes()).unwrap_or(u64::MAX);
+    let is_first_stripe = stripe_idx == 0 || state.is_resumed_first_stripe(stripe_idx);
+    let is_last_stripe = stripe_idx.saturating_add(1) == state.total_stripes;
     let (mut interior, boundary) = partition_interior_and_boundary(
         candidates,
         abs_win.core_start,
         abs_win.core_end,
         max_match_u64,
-        stripe_idx == 0 || state.is_resumed_first_stripe(stripe_idx),
-        stripe_idx.saturating_add(1) == state.total_stripes,
+        is_first_stripe,
+        is_last_stripe,
     );
 
     let flushed_interior = resolve_closed_stream_components_before(&mut interior, None, |id| {
         shared.plan.detector_key(id)
     });
 
+    let window_spans = match (shared.config.context_store_policy, raw_source) {
+        (ContextStorePolicy::SanitizedAllFindings { .. }, RawSliceSource::Window(window_text)) => {
+            collect_window_context_spans(
+                abs_win,
+                window_text,
+                &flushed_interior.findings,
+                &boundary,
+            )
+        }
+        _ => ContextSpanIndex::default(),
+    };
+
     let mut records = Vec::with_capacity(flushed_interior.findings.len());
     for f in &flushed_interior.findings {
         let matched_raw = lookup_candidate_raw(f.start, f.end, abs_win, raw_source);
+        let sanitized_context = build_interior_sanitized_context(
+            state,
+            f,
+            &matched_raw,
+            abs_win,
+            raw_source,
+            &window_spans,
+            is_first_stripe,
+            is_last_stripe,
+            max_match_u64,
+            shared,
+            scratch,
+        );
         records.push(build_record_from_stream_finding(
             state,
             f,
             &matched_raw,
+            sanitized_context,
             shared,
         ));
     }
@@ -1199,6 +1472,7 @@ fn read_and_scan_resumed_first_stripe(
         RawSliceSource::Map(&raw_slices),
         candidates,
         shared,
+        scratch,
     );
     if state.is_stalled() {
         return Ok(StripeScanStep::Aborted(Some(state.stall_error())));
@@ -1302,6 +1576,7 @@ fn read_and_scan_stripe(
         RawSliceSource::Window(window_text),
         window_out.candidates,
         shared,
+        scratch,
     );
 
     // CRITICAL DEADLOCK RULE: drop Pool B `SlabBuffer` BEFORE acquiring Pool D (`emit_batch`).
@@ -1328,6 +1603,7 @@ fn merge_scanned_stripe(
     stripe_idx: u64,
     scanned: ScannedStripe,
     shared: &PipelineShared<'_>,
+    scratch: &mut DetectionScratch,
 ) -> (Vec<FindingRecord>, Vec<PluginFaultSummary>, u64, u64) {
     let mut records = scanned.records;
     let (flushed_boundary_pairs, new_watermark) = {
@@ -1361,15 +1637,12 @@ fn merge_scanned_stripe(
         .fetch_max(new_watermark, Ordering::Release);
 
     if !flushed_boundary_pairs.is_empty() {
-        let mut boundary_records = Vec::with_capacity(flushed_boundary_pairs.len());
-        for (f, matched_raw) in &flushed_boundary_pairs {
-            boundary_records.push(build_record_from_stream_finding(
-                state,
-                f,
-                matched_raw,
-                shared,
-            ));
-        }
+        let boundary_records = build_records_for_resolved_findings(
+            state,
+            &flushed_boundary_pairs,
+            shared,
+            Some(scratch),
+        );
         {
             let mut merge = state
                 .boundary_merge
@@ -1442,21 +1715,27 @@ pub(crate) fn process_stripe(
         return Err(PipelineError::Cancelled);
     }
     if state.is_stalled() {
-        return abort_stripe_and_maybe_finalize(state, Some(state.stall_error()), shared, writer);
+        return abort_stripe_and_maybe_finalize(
+            state,
+            Some(state.stall_error()),
+            shared,
+            scratch,
+            writer,
+        );
     }
     if matches!(state.abort_code(), ABORT_ERROR | ABORT_STALL) {
-        return abort_stripe_and_maybe_finalize(state, None, shared, writer);
+        return abort_stripe_and_maybe_finalize(state, None, shared, scratch, writer);
     }
 
     let scanned = match read_and_scan_stripe(state, stripe_idx, shared, scratch)? {
         StripeScanStep::Scanned(scanned) => scanned,
         StripeScanStep::Aborted(err) => {
-            return abort_stripe_and_maybe_finalize(state, err, shared, writer);
+            return abort_stripe_and_maybe_finalize(state, err, shared, scratch, writer);
         }
     };
 
     let (records, plugin_faults, core_len, core_end_abs) =
-        merge_scanned_stripe(state, stripe_idx, scanned, shared);
+        merge_scanned_stripe(state, stripe_idx, scanned, shared, scratch);
 
     state.active_handle.add_scanned_bytes(core_len);
     let hits = u64::try_from(records.len()).unwrap_or(u64::MAX);
@@ -1491,14 +1770,14 @@ pub(crate) fn process_stripe(
     maybe_record_periodic_checkpoint(state, flushed_watermark, flushed_findings, shared)?;
 
     if shared.is_pausing() && !shared.is_cancelling() {
-        return abort_stripe_and_maybe_finalize_paused(state, shared, writer, sent_count);
+        return abort_stripe_and_maybe_finalize_paused(state, shared, scratch, writer, sent_count);
     }
 
     if state.remaining_stripes.fetch_sub(1, Ordering::AcqRel) == 1 {
         if state.abort_code() == ABORT_PAUSE {
-            finalize_paused_striped_object(state, shared, writer, sent_count)
+            finalize_paused_striped_object(state, shared, Some(scratch), writer, sent_count)
         } else {
-            finalize_striped_object(state, shared, writer, sent_count)
+            finalize_striped_object(state, shared, Some(scratch), writer, sent_count)
         }
     } else {
         Ok((0, sent_count))
@@ -1508,9 +1787,9 @@ pub(crate) fn process_stripe(
 enum PauseFinalizePlan {
     DelegateToTerminal,
     Checkpoint {
-        final_records: Vec<FindingRecord>,
+        pairs: Vec<(StreamFinding, String)>,
         watermark_byte: u64,
-        findings_count: u64,
+        prior_flushed_findings: u64,
         has_completed_stripes: bool,
     },
 }
@@ -1518,6 +1797,7 @@ enum PauseFinalizePlan {
 fn finalize_paused_striped_object(
     state: &Arc<StripedObjectState>,
     shared: &PipelineShared<'_>,
+    scratch: Option<&mut DetectionScratch>,
     writer: &mut dyn WorkerResultWriter,
     already_emitted: u64,
 ) -> Result<(u64, u64), PipelineError> {
@@ -1544,40 +1824,47 @@ fn finalize_paused_striped_object(
                 |id| shared.plan.detector_key(id),
             );
             let pairs = merge.take_raw_for_findings(&resolved.findings);
-            let mut final_recs = Vec::with_capacity(pairs.len());
-            for (f, matched_raw) in &pairs {
-                let rec = build_record_from_stream_finding(state, f, matched_raw, shared);
-                update_accum(&mut merge.accum, &rec);
-                final_recs.push(rec);
-            }
-            let total_flushed_findings = merge
-                .flushed_findings_count
-                .saturating_add(u64::try_from(final_recs.len()).unwrap_or(u64::MAX));
             PauseFinalizePlan::Checkpoint {
-                final_records: final_recs,
+                pairs,
                 watermark_byte: wm,
-                findings_count: total_flushed_findings,
+                prior_flushed_findings: merge.flushed_findings_count,
                 has_completed_stripes: merge.flushed_watermark_idx > state.start_stripe,
             }
         }
     };
 
-    let (final_records, watermark_byte, findings_count, has_completed_stripes) = match plan {
+    let (pairs, watermark_byte, prior_flushed_findings, has_completed_stripes) = match plan {
         PauseFinalizePlan::DelegateToTerminal => {
-            return finalize_striped_object(state, shared, writer, already_emitted);
+            return finalize_striped_object(state, shared, scratch, writer, already_emitted);
         }
         PauseFinalizePlan::Checkpoint {
-            final_records,
+            pairs,
             watermark_byte,
-            findings_count,
+            prior_flushed_findings,
             has_completed_stripes,
         } => (
-            final_records,
+            pairs,
             watermark_byte,
-            findings_count,
+            prior_flushed_findings,
             has_completed_stripes,
         ),
     };
+
+    let final_records = if pairs.is_empty() {
+        Vec::new()
+    } else {
+        let recs = build_records_for_resolved_findings(state, &pairs, shared, scratch);
+        let mut merge = state
+            .boundary_merge
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for rec in &recs {
+            update_accum(&mut merge.accum, rec);
+        }
+        recs
+    };
+    let findings_count = prior_flushed_findings
+        .saturating_add(u64::try_from(final_records.len()).unwrap_or(u64::MAX));
 
     if final_records.is_empty() {
         writer.flush()?;
@@ -1616,11 +1903,12 @@ fn finalize_paused_striped_object(
 pub(crate) fn finalize_paused_from_drain(
     state: &Arc<StripedObjectState>,
     shared: &PipelineShared<'_>,
+    scratch: Option<&mut DetectionScratch>,
     writer: &mut dyn WorkerResultWriter,
 ) -> Result<(u64, u64), PipelineError> {
     let skipped = state.abort_and_drain_unclaimed(ABORT_PAUSE, None);
     if skipped > 0 && state.remaining_stripes.fetch_sub(skipped, Ordering::AcqRel) == skipped {
-        finalize_paused_striped_object(state, shared, writer, 0)
+        finalize_paused_striped_object(state, shared, scratch, writer, 0)
     } else {
         Ok((0, 0))
     }
@@ -1629,6 +1917,7 @@ pub(crate) fn finalize_paused_from_drain(
 fn finalize_striped_object(
     state: &Arc<StripedObjectState>,
     shared: &PipelineShared<'_>,
+    scratch: Option<&mut DetectionScratch>,
     writer: &mut dyn WorkerResultWriter,
     already_emitted: u64,
 ) -> Result<(u64, u64), PipelineError> {
@@ -1636,7 +1925,7 @@ fn finalize_striped_object(
     let max_batch = max_batch_target(&shared.governor);
     let mut total_emitted = already_emitted;
 
-    let (final_records, pending_error) = {
+    let (pairs, pending_error) = {
         let mut merge = state
             .boundary_merge
             .lock()
@@ -1650,15 +1939,23 @@ fn finalize_striped_object(
                 |id| shared.plan.detector_key(id),
             );
             let pairs = merge.take_raw_for_findings(&resolved.findings);
-            let mut final_recs = Vec::with_capacity(pairs.len());
-            for (f, matched_raw) in &pairs {
-                let rec = build_record_from_stream_finding(state, f, matched_raw, shared);
-                update_accum(&mut merge.accum, &rec);
-                final_recs.push(rec);
-            }
             merge.watermark_byte = state.total_len;
-            (final_recs, None)
+            (pairs, None)
         }
+    };
+
+    let final_records = if pairs.is_empty() {
+        Vec::new()
+    } else {
+        let recs = build_records_for_resolved_findings(state, &pairs, shared, scratch);
+        let mut merge = state
+            .boundary_merge
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for rec in &recs {
+            update_accum(&mut merge.accum, rec);
+        }
+        recs
     };
 
     if !final_records.is_empty() {
@@ -2580,5 +2877,231 @@ mod tests {
             (String::from("test.chain_b"), 20, 34),
             "crossing finding must neither be lost nor duplicated"
         );
+    }
+
+    #[test]
+    fn build_sanitized_context_from_source_fails_closed_on_scan_error() {
+        let plan = build_chain_pause_test_plan();
+        let det_a = plan.find_detector("test.chain_a").unwrap();
+
+        // Data contains a target and an adjacent secret within ±64 chars.
+        let payload = b"prefix AAAA-1111 middle AAAA-2222 suffix".to_vec();
+        let target_start = payload.windows(9).position(|w| w == b"AAAA-1111").unwrap() as u64;
+        let target_end = target_start + 9;
+
+        let tel = Arc::new(TelemetryTracker::new());
+        let state = make_chain_test_state(payload, 512 * 1024, &tel, None);
+        let cfg = PipelineConfig {
+            context_store_policy: ContextStorePolicy::SanitizedAllFindings { radius_chars: 64 },
+            ..PipelineConfig::default()
+        };
+        let gov = make_exact_slab_gov(4 * 1024 * 1024);
+        let sink: Arc<dyn ResultSink> = Arc::new(MemoryBackedResultSink::with_telemetry(
+            Arc::clone(&gov),
+            Arc::clone(&tel),
+        ));
+        let shared = PipelineShared::new(
+            &cfg,
+            Arc::clone(&plan),
+            Arc::new(ExtractorRegistry::with_builtin_extractors()),
+            gov,
+            sink,
+            tel,
+            Arc::new(AtomicBool::new(false)),
+            false,
+        );
+
+        // Bind scratch to a *different* plan so scan_text_with_profile returns DetectError::PlanMismatch.
+        let other_plan = Arc::new(
+            DetectionPlan::from_sources(std::iter::empty(), &BTreeSet::new()).expect("empty plan"),
+        );
+        let mut wrong_scratch =
+            DetectionScratch::new(&other_plan, ScratchBudget::new(1024 * 1024).unwrap()).unwrap();
+
+        let out = build_sanitized_context_from_source(
+            &state,
+            target_start,
+            target_end,
+            det_a,
+            "AAAA-1111",
+            64,
+            &shared,
+            &mut wrong_scratch,
+        );
+        assert_eq!(out, "*********");
+        assert!(!out.contains("AAAA-2222"));
+        assert!(!out.contains("middle"));
+    }
+
+    #[test]
+    fn build_sanitized_context_from_source_masks_wider_overlapping_match() {
+        let plan = build_chain_pause_test_plan();
+        // Suppose resolved target was only [start+5 .. end] with det_d, while local scan
+        // finds the wider 14-byte match "1234-BBBB-5678" starting 5 bytes earlier.
+        let det_b = plan.find_detector("test.chain_b").unwrap();
+        let det_d = plan.find_detector("test.chain_d").unwrap();
+
+        let payload = b"ok 1234-BBBB-5678 end".to_vec();
+        let full_start = payload
+            .windows(14)
+            .position(|w| w == b"1234-BBBB-5678")
+            .unwrap() as u64;
+        // Narrower sub-span inside "1234-BBBB-5678"
+        let sub_start = full_start + 5;
+        let sub_end = full_start + 14;
+
+        let tel = Arc::new(TelemetryTracker::new());
+        let state = make_chain_test_state(payload, 512 * 1024, &tel, None);
+        let cfg = PipelineConfig {
+            context_store_policy: ContextStorePolicy::SanitizedAllFindings { radius_chars: 16 },
+            ..PipelineConfig::default()
+        };
+        let gov = make_exact_slab_gov(4 * 1024 * 1024);
+        let sink: Arc<dyn ResultSink> = Arc::new(MemoryBackedResultSink::with_telemetry(
+            Arc::clone(&gov),
+            Arc::clone(&tel),
+        ));
+        let shared = PipelineShared::new(
+            &cfg,
+            Arc::clone(&plan),
+            Arc::new(ExtractorRegistry::with_builtin_extractors()),
+            gov,
+            sink,
+            tel,
+            Arc::new(AtomicBool::new(false)),
+            false,
+        );
+        let mut scratch =
+            DetectionScratch::new(&plan, ScratchBudget::new(1024 * 1024).unwrap()).unwrap();
+
+        let out = build_sanitized_context_from_source(
+            &state,
+            sub_start,
+            sub_end,
+            det_d,
+            "BBBB-5678",
+            16,
+            &shared,
+            &mut scratch,
+        );
+        assert_ne!(det_b, det_d);
+        assert_eq!(out, "ok ************** end");
+        assert!(!out.contains("1234"));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn resolve_interior_fast_path_masks_boundary_candidate_without_source_reread() {
+        let plan = build_chain_pause_test_plan();
+        let det_a = plan.find_detector("test.chain_a").unwrap();
+        let det_b = plan.find_detector("test.chain_b").unwrap();
+
+        // Construct stripe 0 window [0..114) with core [0..100).
+        // Interior finding "AAAA-1111" at [70..79), boundary candidate "1234-BBBB-5678" at [92..106)
+        // crossing core_end = 100. With radius_chars = 16, right edge is 79 + 16 = 95 <= 100,
+        // so left_safe && right_safe is true and DummyRaSource (which returns 0 bytes) is never called!
+        let mut buf = vec![b'x'; 114];
+        buf[70..79].copy_from_slice(b"AAAA-1111");
+        buf[92..106].copy_from_slice(b"1234-BBBB-5678");
+        let window_text = std::str::from_utf8(&buf).unwrap();
+
+        let tel = Arc::new(TelemetryTracker::new());
+        let slots = Arc::new(ActiveStripeSlots::new(2));
+        {
+            let mut active = slots.active.lock().unwrap_or_else(PoisonError::into_inner);
+            *active += 1;
+        }
+        let obj = DiscoveredObject {
+            uri: String::from("mem://dummy_fast_path.txt"),
+            source_id: String::from("mem"),
+            file_name: Some(String::from("dummy_fast_path.txt")),
+            extension: Some(String::from("txt")),
+            mime_hint: None,
+            total_bytes: 200,
+            source_fingerprint: None,
+            opaque_key: String::from("dummy_fast"),
+        };
+        let state = StripedObjectState::new(
+            1,
+            obj,
+            Arc::new(DummyRaSource(200)),
+            200,
+            0,
+            100,
+            Arc::clone(&tel),
+            ActiveStripeSlotGuard { slots },
+            None,
+            None,
+        );
+        let cfg = PipelineConfig {
+            context_store_policy: ContextStorePolicy::SanitizedAllFindings { radius_chars: 16 },
+            ..PipelineConfig::default()
+        };
+        let gov = make_exact_slab_gov(4 * 1024 * 1024);
+        let sink: Arc<dyn ResultSink> = Arc::new(MemoryBackedResultSink::with_telemetry(
+            Arc::clone(&gov),
+            Arc::clone(&tel),
+        ));
+        let shared = PipelineShared::new(
+            &cfg,
+            Arc::clone(&plan),
+            Arc::new(ExtractorRegistry::with_builtin_extractors()),
+            gov,
+            sink,
+            tel,
+            Arc::new(AtomicBool::new(false)),
+            false,
+        );
+        let mut scratch =
+            DetectionScratch::new(&plan, ScratchBudget::new(1024 * 1024).unwrap()).unwrap();
+
+        let abs_win = StreamOverlapWindow {
+            core_start: 0,
+            core_end: 100,
+            window_start: 0,
+            window_end: 114,
+            is_bof: true,
+            is_eof: false,
+        };
+        let candidates = vec![
+            StreamCandidate {
+                detector_id: det_a,
+                severity: ads_types::Severity::Medium,
+                field_index: None,
+                flags: ads_types::FindingFlags::EMPTY,
+                validator_strength: ads_validate::ValidatorStrength::None,
+                start: 70,
+                end: 79,
+                confidence: 1.0,
+                confidence_bp: 10_000,
+            },
+            StreamCandidate {
+                detector_id: det_b,
+                severity: ads_types::Severity::Medium,
+                field_index: None,
+                flags: ads_types::FindingFlags::EMPTY,
+                validator_strength: ads_validate::ValidatorStrength::None,
+                start: 92,
+                end: 106,
+                confidence: 1.0,
+                confidence_bp: 10_000,
+            },
+        ];
+
+        let parts = resolve_interior_and_collect_boundary(
+            &state,
+            0,
+            abs_win,
+            RawSliceSource::Window(window_text),
+            candidates,
+            &shared,
+            &mut scratch,
+        );
+        assert_eq!(parts.records.len(), 1);
+        assert_eq!(parts.boundary.len(), 1);
+        let ctx = parts.records[0].sanitized_context.as_deref().unwrap();
+        assert_eq!(ctx, "xxxxxxxxxxxxxxxx*********xxxxxxxxxxxxx***");
+        assert!(!ctx.contains("1234"));
+        assert!(!ctx.contains("AAAA"));
     }
 }

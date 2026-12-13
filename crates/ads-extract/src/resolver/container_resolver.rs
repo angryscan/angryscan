@@ -1,0 +1,1002 @@
+//! Recursive container/archive unwrapping and leaf format dispatch for [`super::FormatLocatorResolver`].
+
+use std::io::{self, Read};
+use std::sync::Arc;
+
+use ads_reveal::{LedgerMasterKey, ResolveLocatorRequest, ResolveOutcome, ResolvedContextMeta};
+use ads_types::LocatorSegment;
+use bzip2_rs::DecoderReader as Bzip2DecoderReader;
+use flate2::read::MultiGzDecoder;
+
+use crate::archive::{
+    CompressedCountingReader, ContainerQuotaState, MultiFrameZstdReader, QuotaLimitedReader,
+    acquire_root_admission_if_needed, classify_container_io_error, materialize_child_stream,
+};
+use crate::context::ExtractContext;
+use crate::contracts::{ChildStreamData, ExtractError, FormatExtractor, ProbeMatch};
+use crate::csv::CsvExtractor;
+use crate::html::HtmlExtractor;
+use crate::json::JsonExtractor;
+use crate::office::{find_zip_entry, has_xml_ext, is_supported_zip_entry, is_zip_magic};
+use crate::ooxml::{OoxmlPartDialect, classify_xlsx_aux_part};
+use crate::pdf::{PdfFail, extract_pdf_embedded_file};
+use crate::source::{ExtractInput, PROBE_HEAD_MAX_BYTES, ProbeInfo, RandomAccessSource};
+use crate::xml::XmlExtractor;
+use crate::yaml::YamlExtractor;
+use crate::zip::ZipArchive;
+
+use super::csv_resolver::{CsvTarget, resolve_csv_from_source};
+use super::office_pdf_resolver::{
+    resolve_odf_part_range, resolve_ods_cell, resolve_ooxml_text_part,
+    resolve_pdf_page_from_source, resolve_xlsx_aux_part, resolve_xlsx_cell,
+};
+use super::structured::{
+    SourceReader, resolve_html_file_range_from_source, resolve_html_structured_from_source,
+    resolve_json_from_source, resolve_jsonl_from_source, resolve_xml_from_source,
+    resolve_yaml_from_source,
+};
+use super::verify_util::{CatalogRule, resolve_flat_range_from_source};
+
+pub(crate) fn validate_archive_entry_path(path: &str) -> Result<(), Box<ResolveOutcome>> {
+    if path.is_empty() || path.contains('\0') {
+        return Err(Box::new(ResolveOutcome::IoError(String::from(
+            "invalid empty or NUL archive entry path",
+        ))));
+    }
+    if path.starts_with('/') || path.starts_with('\\') {
+        return Err(Box::new(ResolveOutcome::IoError(format!(
+            "unsafe absolute archive entry path rejected: {path}"
+        ))));
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(Box::new(ResolveOutcome::IoError(format!(
+            "unsafe drive-prefixed archive entry path rejected: {path}"
+        ))));
+    }
+    for part in path.split(['/', '\\']) {
+        if part == ".." {
+            return Err(Box::new(ResolveOutcome::IoError(format!(
+                "unsafe path traversal archive entry rejected: {path}"
+            ))));
+        }
+    }
+    Ok(())
+}
+
+fn read_probe_head_tail(
+    source: &dyn RandomAccessSource,
+) -> io::Result<(Vec<u8>, Option<Vec<u8>>, u64)> {
+    let total_len = source.len();
+    let head_len =
+        usize::try_from(total_len.min(PROBE_HEAD_MAX_BYTES as u64)).unwrap_or(PROBE_HEAD_MAX_BYTES);
+    let mut head = vec![0u8; head_len];
+    if head_len > 0 {
+        source.read_exact_at(0, &mut head)?;
+    }
+    let tail = if total_len > PROBE_HEAD_MAX_BYTES as u64 {
+        let tail_start = total_len.saturating_sub(PROBE_HEAD_MAX_BYTES as u64);
+        let tail_len = usize::try_from(total_len - tail_start).unwrap_or(PROBE_HEAD_MAX_BYTES);
+        let mut t = vec![0u8; tail_len];
+        source.read_exact_at(tail_start, &mut t)?;
+        Some(t)
+    } else {
+        None
+    };
+    Ok((head, tail, total_len))
+}
+
+fn ext_lower(name: Option<&str>) -> Option<String> {
+    let n = name?;
+    let base = n.rsplit(['/', '\\']).next().unwrap_or(n);
+    let (stem, ext) = base.rsplit_once('.')?;
+    if stem.is_empty() || ext.is_empty() {
+        None
+    } else {
+        Some(ext.to_ascii_lowercase())
+    }
+}
+
+pub(crate) fn is_docx_text_part(path: &str) -> bool {
+    path.eq_ignore_ascii_case("word/document.xml")
+        || (path.starts_with("word/header") && has_xml_ext(path))
+        || (path.starts_with("word/footer") && has_xml_ext(path))
+        || matches!(
+            path,
+            "word/comments.xml" | "word/footnotes.xml" | "word/endnotes.xml"
+        )
+}
+
+fn is_pptx_text_part(path: &str) -> bool {
+    (path.starts_with("ppt/slides/slide") && has_xml_ext(path))
+        || (path.starts_with("ppt/notesSlides/notesSlide") && has_xml_ext(path))
+}
+
+fn detect_odf_format(
+    archive: &ZipArchive,
+    name_hint: Option<&str>,
+    quota: &ContainerQuotaState,
+    ctx: &ExtractContext<'_>,
+) -> Option<&'static str> {
+    if let Some(mime_entry) = find_zip_entry(archive, "mimetype")
+        && is_supported_zip_entry(mime_entry)
+        && mime_entry.uncompressed_size <= 256
+        && let Ok(mut reader) = archive.open_quota_entry_reader(
+            mime_entry,
+            ctx.depth,
+            Arc::clone(&quota.session),
+            quota.local_session(),
+            Arc::clone(&quota.tripwire),
+            ctx.cancel,
+        )
+    {
+        let mut buf = Vec::with_capacity(128);
+        if reader.by_ref().take(256).read_to_end(&mut buf).is_ok()
+            && let Ok(s) = std::str::from_utf8(&buf)
+        {
+            let trimmed = s.trim();
+            if trimmed.starts_with("application/vnd.oasis.opendocument.spreadsheet") {
+                return Some("ods");
+            }
+            if trimmed.starts_with("application/vnd.oasis.opendocument.text") {
+                return Some("odt");
+            }
+            if trimmed.starts_with("application/vnd.oasis.opendocument.presentation") {
+                return Some("odp");
+            }
+        }
+    }
+
+    match ext_lower(name_hint).as_deref() {
+        Some("ods" | "ots") => Some("ods"),
+        Some("odt" | "ott") => Some("odt"),
+        Some("odp" | "otp") => Some("odp"),
+        _ => None,
+    }
+}
+
+fn child_data_to_source(data: ChildStreamData) -> Arc<dyn RandomAccessSource> {
+    match data {
+        ChildStreamData::RandomAccess(ra) => ra,
+        ChildStreamData::Bytes(b) => Arc::new(b),
+        ChildStreamData::Reader(_) => {
+            unreachable!("materialize_child_stream never emits ChildStreamData::Reader")
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_segments_recursive(
+    source: Arc<dyn RandomAccessSource>,
+    name_hint: Option<&str>,
+    segments: &[LocatorSegment],
+    archive_chain: Vec<String>,
+    ctx: &ExtractContext<'_>,
+    req: &ResolveLocatorRequest<'_>,
+    rule: CatalogRule<'_>,
+    master_key: &LedgerMasterKey,
+) -> ResolveOutcome {
+    if let Some(LocatorSegment::ArchiveEntry { path }) = segments.first() {
+        if let Err(err) = validate_archive_entry_path(path) {
+            return *err;
+        }
+        return resolve_archive_entry_step(
+            source,
+            name_hint,
+            path,
+            segments,
+            archive_chain,
+            ctx,
+            req,
+            rule,
+            master_key,
+        );
+    }
+
+    resolve_leaf_segments(
+        source,
+        name_hint,
+        segments,
+        (!archive_chain.is_empty()).then(|| archive_chain.join("/")),
+        ctx,
+        req,
+        rule,
+        master_key,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_archive_entry_step(
+    source: Arc<dyn RandomAccessSource>,
+    name_hint: Option<&str>,
+    entry_path: &str,
+    segments: &[LocatorSegment],
+    archive_chain: Vec<String>,
+    ctx: &ExtractContext<'_>,
+    req: &ResolveLocatorRequest<'_>,
+    rule: CatalogRule<'_>,
+    master_key: &LedgerMasterKey,
+) -> ResolveOutcome {
+    let (head, _, _) = match read_probe_head_tail(&*source) {
+        Ok(res) => res,
+        Err(e) => return ResolveOutcome::IoError(e.to_string()),
+    };
+
+    let child_source = if head.starts_with(b"%PDF-") {
+        let mut input = ExtractInput::from_random_access(Arc::clone(&source));
+        // `extract_pdf_embedded_file` acquires root admission (when `ctx.depth == 0`) and initializes
+        // `ContainerQuotaState::from_context(ctx)` itself, so dispatch before root admission here to
+        // avoid double admission permits or artificially inflating `ctx.depth`.
+        match extract_pdf_embedded_file(&mut input, ctx, entry_path) {
+            Ok(Some(data)) => Ok(child_data_to_source(data)),
+            Ok(None) => Err(ExtractError::Corrupt(format!(
+                "PDF embedded file not found: {entry_path}"
+            ))),
+            Err(PdfFail::Escalate(r)) => Err(ExtractError::Corrupt(format!("PDF error: {r:?}"))),
+            Err(PdfFail::Hard(e)) => Err(e),
+        }
+    } else {
+        let _admission_permit = match acquire_root_admission_if_needed(ctx) {
+            Ok(p) => p,
+            Err(e) => return ResolveOutcome::IoError(e.to_string()),
+        };
+        let quota = match ContainerQuotaState::from_context(ctx) {
+            Ok(q) => q,
+            Err(e) => return ResolveOutcome::IoError(e.to_string()),
+        };
+
+        if is_zip_magic(&head) {
+            return resolve_zip_or_office_step(
+                source,
+                name_hint,
+                entry_path,
+                segments,
+                archive_chain,
+                &quota,
+                ctx,
+                req,
+                rule,
+                master_key,
+            );
+        }
+
+        if head.starts_with(&[0x1F, 0x8B]) {
+            extract_gzip_child(&*source, entry_path, &quota, ctx)
+        } else if head.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
+            extract_zstd_child(&*source, entry_path, &quota, ctx)
+        } else if head.len() >= 4 && head.starts_with(b"BZh") && (b'1'..=b'9').contains(&head[3]) {
+            extract_bzip2_child(&*source, entry_path, &quota, ctx)
+        } else if (head.len() >= 262 && &head[257..262] == b"ustar")
+            || ext_lower(name_hint).as_deref() == Some("tar")
+        {
+            extract_tar_child(&*source, entry_path, &quota, ctx)
+        } else {
+            return ResolveOutcome::UnsupportedLocator;
+        }
+    };
+
+    let child = match child_source {
+        Ok(src) => src,
+        Err(e) => return ResolveOutcome::IoError(e.to_string()),
+    };
+
+    let mut next_chain = archive_chain;
+    next_chain.push(entry_path.to_owned());
+    let child_ctx = ctx.child_context(ctx.depth.saturating_add(1));
+    resolve_segments_recursive(
+        child,
+        Some(entry_path),
+        &segments[1..],
+        next_chain,
+        &child_ctx,
+        req,
+        rule,
+        master_key,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_resolve_ooxml_zip_leaf(
+    archive: &ZipArchive,
+    ext: Option<&str>,
+    segments: &[LocatorSegment],
+    archive_path: Option<&str>,
+    quota: &ContainerQuotaState,
+    ctx: &ExtractContext<'_>,
+    req: &ResolveLocatorRequest<'_>,
+    rule: CatalogRule<'_>,
+    master_key: &LedgerMasterKey,
+) -> Option<ResolveOutcome> {
+    let arch_owned = || archive_path.map(str::to_owned);
+
+    let is_docx = find_zip_entry(archive, "word/document.xml").is_some()
+        || matches!(ext, Some("docx" | "docm" | "dotx" | "dotm"));
+    if is_docx
+        && let [
+            LocatorSegment::ArchiveEntry { path },
+            LocatorSegment::FileByteRange { start, end },
+        ] = segments
+        && is_docx_text_part(path)
+    {
+        return Some(resolve_ooxml_text_part(
+            archive,
+            path,
+            OoxmlPartDialect::Docx,
+            *start,
+            *end,
+            arch_owned(),
+            quota,
+            ctx,
+            req,
+            rule,
+            master_key,
+        ));
+    }
+
+    let is_pptx = find_zip_entry(archive, "ppt/presentation.xml").is_some()
+        || matches!(ext, Some("pptx" | "pptm" | "potx" | "potm"));
+    if is_pptx
+        && let [
+            LocatorSegment::ArchiveEntry { path },
+            LocatorSegment::FileByteRange { start, end },
+        ] = segments
+        && is_pptx_text_part(path)
+    {
+        return Some(resolve_ooxml_text_part(
+            archive,
+            path,
+            OoxmlPartDialect::Pptx,
+            *start,
+            *end,
+            arch_owned(),
+            quota,
+            ctx,
+            req,
+            rule,
+            master_key,
+        ));
+    }
+
+    let is_xlsx = find_zip_entry(archive, "xl/workbook.xml").is_some()
+        || matches!(ext, Some("xlsx" | "xlsm" | "xltx" | "xltm"));
+    if is_xlsx {
+        match segments {
+            [
+                LocatorSegment::ArchiveEntry { path },
+                LocatorSegment::SpreadsheetCell { sheet, row, col },
+            ] => {
+                return Some(resolve_xlsx_cell(
+                    archive,
+                    path,
+                    sheet,
+                    *row,
+                    *col,
+                    arch_owned(),
+                    quota,
+                    ctx,
+                    req,
+                    rule,
+                    master_key,
+                ));
+            }
+            [
+                LocatorSegment::ArchiveEntry { path },
+                LocatorSegment::FileByteRange { start, end },
+            ] if classify_xlsx_aux_part(path).is_some() => {
+                let kind = classify_xlsx_aux_part(path).expect("checked above");
+                return Some(resolve_xlsx_aux_part(
+                    archive,
+                    path,
+                    kind,
+                    *start,
+                    *end,
+                    arch_owned(),
+                    quota,
+                    ctx,
+                    req,
+                    rule,
+                    master_key,
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    let _ = (is_docx, is_pptx, is_xlsx);
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_resolve_odf_zip_leaf(
+    archive: &ZipArchive,
+    name_hint: Option<&str>,
+    segments: &[LocatorSegment],
+    archive_path: Option<&str>,
+    quota: &ContainerQuotaState,
+    ctx: &ExtractContext<'_>,
+    req: &ResolveLocatorRequest<'_>,
+    rule: CatalogRule<'_>,
+    master_key: &LedgerMasterKey,
+) -> Option<ResolveOutcome> {
+    let odf_fmt = detect_odf_format(archive, name_hint, quota, ctx)?;
+    let arch_owned = archive_path.map(str::to_owned);
+    match segments {
+        [
+            LocatorSegment::ArchiveEntry { path },
+            LocatorSegment::SpreadsheetCell { sheet, row, col },
+        ] if odf_fmt == "ods" && path.eq_ignore_ascii_case("content.xml") => {
+            Some(resolve_ods_cell(
+                archive, path, sheet, *row, *col, arch_owned, quota, ctx, req, rule, master_key,
+            ))
+        }
+        [
+            LocatorSegment::ArchiveEntry { path },
+            LocatorSegment::FileByteRange { start, end },
+        ] if path.eq_ignore_ascii_case("content.xml")
+            || path.eq_ignore_ascii_case("styles.xml") =>
+        {
+            let is_ods_aux = odf_fmt == "ods" && path.eq_ignore_ascii_case("content.xml");
+            Some(resolve_odf_part_range(
+                archive, odf_fmt, path, is_ods_aux, *start, *end, arch_owned, quota, ctx, req,
+                rule, master_key,
+            ))
+        }
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_zip_or_office_step(
+    source: Arc<dyn RandomAccessSource>,
+    name_hint: Option<&str>,
+    entry_path: &str,
+    segments: &[LocatorSegment],
+    archive_chain: Vec<String>,
+    quota: &ContainerQuotaState,
+    ctx: &ExtractContext<'_>,
+    req: &ResolveLocatorRequest<'_>,
+    rule: CatalogRule<'_>,
+    master_key: &LedgerMasterKey,
+) -> ResolveOutcome {
+    let archive = match ZipArchive::open_with_cancel(source, quota.limits, ctx.cancel) {
+        Ok(a) => a,
+        Err(e) => return ResolveOutcome::IoError(e.to_string()),
+    };
+
+    let archive_path = (!archive_chain.is_empty()).then(|| archive_chain.join("/"));
+    let ext = ext_lower(name_hint);
+
+    if let Some(outcome) = try_resolve_ooxml_zip_leaf(
+        &archive,
+        ext.as_deref(),
+        segments,
+        archive_path.as_deref(),
+        quota,
+        ctx,
+        req,
+        rule,
+        master_key,
+    ) {
+        return outcome;
+    }
+
+    if let Some(outcome) = try_resolve_odf_zip_leaf(
+        &archive,
+        name_hint,
+        segments,
+        archive_path.as_deref(),
+        quota,
+        ctx,
+        req,
+        rule,
+        master_key,
+    ) {
+        return outcome;
+    }
+
+    unwrap_zip_entry_and_recurse(
+        &archive,
+        entry_path,
+        segments,
+        archive_chain,
+        quota,
+        ctx,
+        req,
+        rule,
+        master_key,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn unwrap_zip_entry_and_recurse(
+    archive: &ZipArchive,
+    entry_path: &str,
+    segments: &[LocatorSegment],
+    archive_chain: Vec<String>,
+    quota: &ContainerQuotaState,
+    ctx: &ExtractContext<'_>,
+    req: &ResolveLocatorRequest<'_>,
+    rule: CatalogRule<'_>,
+    master_key: &LedgerMasterKey,
+) -> ResolveOutcome {
+    if segments.len() < 2 {
+        return ResolveOutcome::UnsupportedLocator;
+    }
+    let Some(entry) = find_zip_entry(archive, entry_path) else {
+        return ResolveOutcome::IoError(format!("ZIP archive entry not found: {entry_path}"));
+    };
+    if !is_supported_zip_entry(entry) {
+        return ResolveOutcome::IoError(format!(
+            "unsupported or encrypted ZIP archive entry: {entry_path}"
+        ));
+    }
+
+    let entry_reader = match archive.open_entry_reader(entry) {
+        Ok(r) => r,
+        Err(e) => return ResolveOutcome::IoError(e.to_string()),
+    };
+    let counter = entry_reader.compressed_counter();
+    let io_error = entry_reader.io_error();
+    let mut guarded = QuotaLimitedReader::new(
+        entry_reader,
+        counter,
+        0,
+        ctx.depth,
+        Arc::clone(&quota.session),
+        quota.local_session(),
+        Arc::clone(&quota.tripwire),
+        ctx.cancel,
+        Some(io_error),
+    );
+    let child_data =
+        match materialize_child_stream(&mut guarded, Some(entry.uncompressed_size), ctx) {
+            Ok(d) => d,
+            Err(e) => return ResolveOutcome::IoError(e.to_string()),
+        };
+
+    let mut next_chain = archive_chain;
+    next_chain.push(entry_path.to_owned());
+    let child_ctx = ctx.child_context(ctx.depth.saturating_add(1));
+    resolve_segments_recursive(
+        child_data_to_source(child_data),
+        Some(entry_path),
+        &segments[1..],
+        next_chain,
+        &child_ctx,
+        req,
+        rule,
+        master_key,
+    )
+}
+
+fn extract_gzip_child(
+    source: &dyn RandomAccessSource,
+    entry_path: &str,
+    quota: &ContainerQuotaState,
+    ctx: &ExtractContext<'_>,
+) -> Result<Arc<dyn RandomAccessSource>, ExtractError> {
+    let counting = CompressedCountingReader::new(
+        SourceReader::new(source),
+        Arc::clone(&quota.tripwire),
+        ctx.cancel,
+    );
+    let counter = counting.counter();
+    let io_error = counting.io_error();
+    let decoder = MultiGzDecoder::new(counting);
+    let actual_name = decoder
+        .header()
+        .and_then(|h| h.filename())
+        .filter(|n| !n.is_empty())
+        .map_or_else(
+            || String::from("gzip"),
+            |n| String::from_utf8_lossy(n).into_owned(),
+        );
+    if actual_name != entry_path && entry_path != "gzip" {
+        return Err(ExtractError::Corrupt(format!(
+            "GZIP entry '{actual_name}' does not match requested '{entry_path}'"
+        )));
+    }
+    let mut guarded = QuotaLimitedReader::new(
+        decoder,
+        counter,
+        0,
+        ctx.depth,
+        Arc::clone(&quota.session),
+        quota.local_session(),
+        Arc::clone(&quota.tripwire),
+        ctx.cancel,
+        Some(io_error),
+    );
+    let child_data = materialize_child_stream(&mut guarded, None, ctx)?;
+    Ok(child_data_to_source(child_data))
+}
+
+fn extract_zstd_child(
+    source: &dyn RandomAccessSource,
+    entry_path: &str,
+    quota: &ContainerQuotaState,
+    ctx: &ExtractContext<'_>,
+) -> Result<Arc<dyn RandomAccessSource>, ExtractError> {
+    if entry_path != "zstd" {
+        return Err(ExtractError::Corrupt(format!(
+            "ZSTD entry must be 'zstd', got '{entry_path}'"
+        )));
+    }
+    let counting = CompressedCountingReader::new(
+        SourceReader::new(source),
+        Arc::clone(&quota.tripwire),
+        ctx.cancel,
+    );
+    let counter = counting.counter();
+    let io_error = counting.io_error();
+    let decoder = MultiFrameZstdReader::new(counting)
+        .map_err(|err| classify_container_io_error(&err, ctx, &quota.tripwire, &io_error))?;
+    let mut guarded = QuotaLimitedReader::new(
+        decoder,
+        counter,
+        0,
+        ctx.depth,
+        Arc::clone(&quota.session),
+        quota.local_session(),
+        Arc::clone(&quota.tripwire),
+        ctx.cancel,
+        Some(io_error),
+    );
+    let child_data = materialize_child_stream(&mut guarded, None, ctx)?;
+    Ok(child_data_to_source(child_data))
+}
+
+fn extract_bzip2_child(
+    source: &dyn RandomAccessSource,
+    entry_path: &str,
+    quota: &ContainerQuotaState,
+    ctx: &ExtractContext<'_>,
+) -> Result<Arc<dyn RandomAccessSource>, ExtractError> {
+    if entry_path != "bzip2" {
+        return Err(ExtractError::Corrupt(format!(
+            "BZIP2 entry must be 'bzip2', got '{entry_path}'"
+        )));
+    }
+    let counting = CompressedCountingReader::new(
+        SourceReader::new(source),
+        Arc::clone(&quota.tripwire),
+        ctx.cancel,
+    );
+    let counter = counting.counter();
+    let io_error = counting.io_error();
+    let decoder = Bzip2DecoderReader::new(counting);
+    let mut guarded = QuotaLimitedReader::new(
+        decoder,
+        counter,
+        0,
+        ctx.depth,
+        Arc::clone(&quota.session),
+        quota.local_session(),
+        Arc::clone(&quota.tripwire),
+        ctx.cancel,
+        Some(io_error),
+    );
+    let child_data = materialize_child_stream(&mut guarded, None, ctx)?;
+    Ok(child_data_to_source(child_data))
+}
+
+fn extract_tar_child(
+    source: &dyn RandomAccessSource,
+    target_path: &str,
+    quota: &ContainerQuotaState,
+    ctx: &ExtractContext<'_>,
+) -> Result<Arc<dyn RandomAccessSource>, ExtractError> {
+    let counting = CompressedCountingReader::new(
+        SourceReader::new(source),
+        Arc::clone(&quota.tripwire),
+        ctx.cancel,
+    );
+    let counter = counting.counter();
+    let io_error = counting.io_error();
+    let mut archive = tar::Archive::new(counting);
+    let entries = archive
+        .entries()
+        .map_err(|err| classify_container_io_error(&err, ctx, &quota.tripwire, &io_error))?;
+
+    for entry_res in entries {
+        ctx.check_cancelled()?;
+        quota.tripwire.check()?;
+        let entry = entry_res
+            .map_err(|err| classify_container_io_error(&err, ctx, &quota.tripwire, &io_error))?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let path_str = entry
+            .path()
+            .map(|p| p.to_string_lossy().into_owned())
+            .map_err(|err| classify_container_io_error(&err, ctx, &quota.tripwire, &io_error))?;
+        if path_str != target_path {
+            continue;
+        }
+        let entry_size = entry
+            .header()
+            .size()
+            .map_err(|err| classify_container_io_error(&err, ctx, &quota.tripwire, &io_error))?;
+        let initial_compressed = counter.load(std::sync::atomic::Ordering::Relaxed);
+        let mut guarded = QuotaLimitedReader::new(
+            entry,
+            Arc::clone(&counter),
+            initial_compressed,
+            ctx.depth,
+            Arc::clone(&quota.session),
+            quota.local_session(),
+            Arc::clone(&quota.tripwire),
+            ctx.cancel,
+            Some(Arc::clone(&io_error)),
+        );
+        let child_data = materialize_child_stream(&mut guarded, Some(entry_size), ctx)?;
+        return Ok(child_data_to_source(child_data));
+    }
+
+    Err(ExtractError::Corrupt(format!(
+        "TAR archive entry not found: {target_path}"
+    )))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_leaf_segments(
+    source: Arc<dyn RandomAccessSource>,
+    name_hint: Option<&str>,
+    segments: &[LocatorSegment],
+    archive_path: Option<String>,
+    ctx: &ExtractContext<'_>,
+    req: &ResolveLocatorRequest<'_>,
+    rule: CatalogRule<'_>,
+    master_key: &LedgerMasterKey,
+) -> ResolveOutcome {
+    let ext = ext_lower(name_hint);
+    match segments {
+        [LocatorSegment::DocumentPage { page }] => resolve_pdf_page_from_source(
+            source,
+            *page,
+            None,
+            archive_path,
+            ctx,
+            req,
+            rule,
+            master_key,
+        ),
+        [
+            LocatorSegment::DocumentPage { page },
+            LocatorSegment::FileByteRange { start, end },
+        ] => resolve_pdf_page_from_source(
+            source,
+            *page,
+            Some((*start, *end)),
+            archive_path,
+            ctx,
+            req,
+            rule,
+            master_key,
+        ),
+        [
+            LocatorSegment::SpreadsheetCell { sheet, row, col },
+            LocatorSegment::FileByteRange { start, end },
+        ] if sheet == "csv" => resolve_csv_from_source(
+            &*source,
+            CsvTarget {
+                cell: Some((*row, *col)),
+                raw_start: *start,
+                raw_end: *end,
+            },
+            name_hint,
+            archive_path,
+            req,
+            rule,
+            master_key,
+        ),
+        [
+            LocatorSegment::FileByteRange { start, end },
+            LocatorSegment::JsonPath { path },
+        ] => resolve_jsonl_from_source(
+            &*source,
+            *start..*end,
+            path,
+            archive_path,
+            req,
+            rule,
+            master_key,
+        ),
+        [
+            LocatorSegment::JsonPath { path },
+            LocatorSegment::FileByteRange { .. },
+        ] => resolve_xml_from_source(&*source, path, archive_path, req, rule, master_key),
+        [LocatorSegment::JsonPath { path }] => resolve_json_path_leaf(
+            &*source,
+            name_hint,
+            ext.as_deref(),
+            path,
+            archive_path,
+            req,
+            rule,
+            master_key,
+        ),
+        [LocatorSegment::SpreadsheetCell { sheet, row, col }] => {
+            resolve_html_structured_from_source(
+                &*source,
+                Some((sheet, *row, *col)),
+                None,
+                archive_path,
+                req,
+                rule,
+                master_key,
+            )
+        }
+        [LocatorSegment::FileByteRange { start, end }] => resolve_leaf_file_byte_range(
+            &*source,
+            name_hint,
+            ext.as_deref(),
+            *start,
+            *end,
+            archive_path,
+            ctx,
+            req,
+            rule,
+            master_key,
+        ),
+        _ => ResolveOutcome::UnsupportedLocator,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_leaf_file_byte_range(
+    source: &dyn RandomAccessSource,
+    name_hint: Option<&str>,
+    ext: Option<&str>,
+    start: u64,
+    end: u64,
+    archive_path: Option<String>,
+    ctx: &ExtractContext<'_>,
+    req: &ResolveLocatorRequest<'_>,
+    rule: CatalogRule<'_>,
+    master_key: &LedgerMasterKey,
+) -> ResolveOutcome {
+    if matches!(ext, Some("csv" | "tsv")) {
+        return resolve_csv_from_source(
+            source,
+            CsvTarget {
+                cell: None,
+                raw_start: start,
+                raw_end: end,
+            },
+            name_hint,
+            archive_path,
+            req,
+            rule,
+            master_key,
+        );
+    }
+    if matches!(ext, Some("html" | "htm" | "xhtml")) {
+        return resolve_html_file_range_from_source(
+            source,
+            start,
+            end,
+            archive_path.as_deref(),
+            req,
+            rule,
+            master_key,
+        );
+    }
+    if ctx.depth > 0 {
+        let (head, tail, total_len) = match read_probe_head_tail(source) {
+            Ok(res) => res,
+            Err(e) => return ResolveOutcome::IoError(e.to_string()),
+        };
+        let mut probe = ProbeInfo::new(&head).with_total_len(total_len);
+        if let Some(n) = name_hint {
+            probe = probe.with_file_name(n);
+        }
+        if let Some(t) = tail.as_deref() {
+            probe = probe.with_tail(t);
+        }
+        if CsvExtractor::new().probe(&probe) != ProbeMatch::None {
+            return resolve_csv_from_source(
+                source,
+                CsvTarget {
+                    cell: None,
+                    raw_start: start,
+                    raw_end: end,
+                },
+                name_hint,
+                archive_path,
+                req,
+                rule,
+                master_key,
+            );
+        }
+        if HtmlExtractor::new().probe(&probe) != ProbeMatch::None {
+            return resolve_html_file_range_from_source(
+                source,
+                start,
+                end,
+                archive_path.as_deref(),
+                req,
+                rule,
+                master_key,
+            );
+        }
+        return resolve_flat_range_from_source(
+            source,
+            start,
+            end,
+            req,
+            rule,
+            master_key,
+            ResolvedContextMeta {
+                archive_path,
+                ..ResolvedContextMeta::default()
+            },
+        );
+    }
+    ResolveOutcome::UnsupportedLocator
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_json_path_leaf(
+    source: &dyn RandomAccessSource,
+    name_hint: Option<&str>,
+    ext: Option<&str>,
+    path: &str,
+    archive_path: Option<String>,
+    req: &ResolveLocatorRequest<'_>,
+    rule: CatalogRule<'_>,
+    master_key: &LedgerMasterKey,
+) -> ResolveOutcome {
+    if matches!(ext, Some("html" | "htm" | "xhtml")) && path.starts_with("$.form.") {
+        return resolve_html_structured_from_source(
+            source,
+            None,
+            Some(path),
+            archive_path,
+            req,
+            rule,
+            master_key,
+        );
+    }
+    if ext == Some("json") {
+        return resolve_json_from_source(source, path, archive_path, req, rule, master_key);
+    }
+    if matches!(ext, Some("yaml" | "yml")) {
+        return resolve_yaml_from_source(source, path, archive_path, req, rule, master_key);
+    }
+    if matches!(ext, Some("xml" | "xsd" | "wsdl" | "svg")) {
+        return resolve_xml_from_source(source, path, archive_path, req, rule, master_key);
+    }
+
+    let (head, tail, total_len) = match read_probe_head_tail(source) {
+        Ok(res) => res,
+        Err(e) => return ResolveOutcome::IoError(e.to_string()),
+    };
+    let mut probe = ProbeInfo::new(&head).with_total_len(total_len);
+    if let Some(n) = name_hint {
+        probe = probe.with_file_name(n);
+    }
+    if let Some(t) = tail.as_deref() {
+        probe = probe.with_tail(t);
+    }
+
+    if path.starts_with("$.form.") && HtmlExtractor::new().probe(&probe) != ProbeMatch::None {
+        resolve_html_structured_from_source(
+            source,
+            None,
+            Some(path),
+            archive_path,
+            req,
+            rule,
+            master_key,
+        )
+    } else if JsonExtractor::new().probe(&probe) == ProbeMatch::Magic {
+        resolve_json_from_source(source, path, archive_path, req, rule, master_key)
+    } else if XmlExtractor::new().probe(&probe) == ProbeMatch::Magic {
+        resolve_xml_from_source(source, path, archive_path, req, rule, master_key)
+    } else if YamlExtractor::new().probe(&probe) != ProbeMatch::None {
+        resolve_yaml_from_source(source, path, archive_path, req, rule, master_key)
+    } else {
+        resolve_json_from_source(source, path, archive_path, req, rule, master_key)
+    }
+}

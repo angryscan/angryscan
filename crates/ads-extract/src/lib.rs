@@ -16,6 +16,8 @@ pub mod ole2;
 pub mod ooxml;
 pub mod pdf;
 pub mod registry;
+pub mod resolver;
+pub mod rewriter;
 pub mod source;
 mod structured;
 pub mod text;
@@ -48,6 +50,11 @@ pub use registry::{
     AttemptObserver, CandidateMatch, ExtractorRegistry, NoopAttemptObserver,
     SupervisorAttemptObserver,
 };
+pub use resolver::FormatLocatorResolver;
+pub use rewriter::{
+    CsvFormatRewriter, DocxFormatRewriter, XlsxFormatRewriter, default_mask_dispatcher,
+    register_format_rewriters,
+};
 pub use source::{
     DEFAULT_SEQUENTIAL_REPLAY_CAP, ExtractInput, PROBE_HEAD_MAX_BYTES, ProbeInfo,
     RandomAccessSource,
@@ -59,4 +66,6 @@ pub use text::{
 };
 pub use xml::XmlExtractor;
 pub use yaml::YamlExtractor;
-pub use zip::{ZIP_METHOD_DEFLATE, ZIP_METHOD_STORE, ZipArchive, ZipEntryMeta, ZipEntryReader};
+pub use zip::{
+    ZIP_METHOD_DEFLATE, ZIP_METHOD_STORE, ZipArchive, ZipEntryMeta, ZipEntryReader, ZipWriter,
+};
