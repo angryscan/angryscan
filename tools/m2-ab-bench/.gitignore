@@ -1,0 +1,6 @@
+corpus/
+.gradle-home/
+*.manifest.json
+__pycache__/
+*.pyc
+
