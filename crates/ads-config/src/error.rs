@@ -4,6 +4,8 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use ads_pack::PackError;
+
 /// Errors produced by `ads-config` operations.
 #[derive(Debug)]
 pub enum ConfigError {
@@ -66,6 +68,13 @@ pub enum ConfigError {
     },
     /// Passphrase key provider mode was configured without supplying a runtime passphrase.
     MissingPassphrase,
+    /// `.adspack` loading or Ed25519 trust verification failed.
+    Pack {
+        /// Associated `.adspack` file path, if applicable.
+        path: Option<PathBuf>,
+        /// Underlying pack loader error.
+        source: PackError,
+    },
 }
 
 impl ConfigError {
@@ -73,6 +82,28 @@ impl ConfigError {
         Self::Io {
             path: Some(path.as_ref().to_path_buf()),
             source,
+        }
+    }
+
+    pub(crate) fn pack(path: impl AsRef<Path>, source: PackError) -> Self {
+        Self::Pack {
+            path: Some(path.as_ref().to_path_buf()),
+            source,
+        }
+    }
+
+    pub(crate) fn with_path(self, path: &Path) -> Self {
+        match self {
+            Self::UnsupportedSchemaVersion {
+                path: None,
+                expected,
+                actual,
+            } => Self::UnsupportedSchemaVersion {
+                path: Some(path.to_path_buf()),
+                expected,
+                actual,
+            },
+            other => other,
         }
     }
 }
@@ -128,6 +159,11 @@ impl fmt::Display for ConfigError {
             Self::MissingPassphrase => {
                 f.write_str("passphrase key provider requires a runtime passphrase")
             }
+            Self::Pack {
+                path: Some(path),
+                source,
+            } => write!(f, "failed to load pack {}: {source}", path.display()),
+            Self::Pack { path: None, source } => write!(f, "pack error: {source}"),
         }
     }
 }
@@ -136,6 +172,7 @@ impl std::error::Error for ConfigError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io { source, .. } => Some(source),
+            Self::Pack { source, .. } => Some(source),
             _ => None,
         }
     }

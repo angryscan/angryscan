@@ -63,11 +63,17 @@ dependencies = [
  "ads-reveal",
  "ads-sink",
  "ads-types",
+ "ciborium",
+ "ed25519-dalek",
+ "fluent-bundle",
  "fs4",
+ "hex",
+ "ruzstd",
  "serde",
  "serde_json",
  "tempfile",
  "toml",
+ "unic-langid",
 ]
 
 [[package]]

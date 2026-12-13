@@ -296,6 +296,13 @@ fn read_valid_index(index_path: &Path) -> Option<ScanIndex> {
     if index.schema_version != SCAN_INDEX_SCHEMA_VERSION {
         return None;
     }
+    if !index
+        .entries
+        .iter()
+        .all(|e| validate_safe_id(&e.scan_ulid).is_ok())
+    {
+        return None;
+    }
     sort_entries(&mut index.entries);
     Some(index)
 }
@@ -313,6 +320,9 @@ fn collect_index_from_meta(paths: &WorkspacePaths) -> Result<ScanIndex, ConfigEr
             }
             let meta_path = entry.path().join("meta.json");
             if let Ok(parsed) = ScanIndexEntry::from_meta_file(&meta_path) {
+                if entry.file_name().to_str() != Some(parsed.scan_ulid.as_str()) {
+                    continue;
+                }
                 by_ulid.insert(parsed.scan_ulid.clone(), parsed);
             }
         }

@@ -1041,3 +1041,89 @@ fn cleanup_orphaned_temp_files_does_not_follow_symlinks() {
     assert!(outside_file.is_file());
     assert!(outside_tmp.is_file());
 }
+
+#[test]
+fn scan_index_rebuilds_when_entry_contains_unsafe_scan_ulid() {
+    let temp = TempDir::new().expect("temp dir");
+    let store = WorkspaceStore::portable(temp.path());
+    store.init_dirs().expect("init dirs");
+
+    let valid = sample_entry(
+        "01ARZ3NDEKTSV4RRFFQ69G5F1V",
+        100,
+        ScanLifecycleState::Completed,
+    );
+    write_scan_meta_json(
+        &store.paths().scans_dir().join(&valid.scan_ulid),
+        &valid,
+        true,
+    );
+
+    // Inject a syntactically valid index.json with schema_version = 1 but an unsafe scan_ulid.
+    let poisoned = serde_json::json!({
+        "schema_version": 1,
+        "entries": [
+            {
+                "scan_ulid": "../escape",
+                "started_at_ns": 999,
+                "finished_at_ns": 1000,
+                "status": "Completed",
+                "epoch": 0,
+                "scan_profile": "default",
+                "read_plan": "Full",
+                "untrusted_packs_allowed": false,
+                "untrusted_pack_ids": [],
+                "include_raw_values": false,
+                "targets": []
+            }
+        ]
+    });
+    fs::write(
+        store.paths().scan_index_file(),
+        serde_json::to_vec_pretty(&poisoned).expect("serialize poisoned"),
+    )
+    .expect("write poisoned index");
+
+    let scans = store
+        .list_scans()
+        .expect("list_scans should rebuild over unsafe scan_ulid");
+    assert_eq!(scans.len(), 1);
+    assert_eq!(scans[0].scan_ulid, valid.scan_ulid);
+}
+
+#[test]
+fn rebuild_scan_index_ignores_renamed_or_backup_scan_directories() {
+    let temp = TempDir::new().expect("temp dir");
+    let store = WorkspaceStore::portable(temp.path());
+    store.init_dirs().expect("init dirs");
+
+    let ulid = "01ARZ3NDEKTSV4RRFFQ69G5F2V";
+    let actual = sample_entry(ulid, 200, ScanLifecycleState::Completed);
+    write_scan_meta_json(&store.paths().scans_dir().join(ulid), &actual, true);
+
+    // A backup/renamed directory containing an older meta.json with the same scan_ulid
+    // must NOT overwrite the canonical scans/<scan_ulid>/meta.json entry.
+    let stale_backup = sample_entry(ulid, 50, ScanLifecycleState::Running);
+    write_scan_meta_json(
+        &store.paths().scans_dir().join("zzz_backup_copy"),
+        &stale_backup,
+        true,
+    );
+    // Also a renamed directory with a distinct scan_ulid whose dir name doesn't match.
+    let orphan = sample_entry(
+        "01ARZ3NDEKTSV4RRFFQ69G5ORP",
+        300,
+        ScanLifecycleState::Completed,
+    );
+    write_scan_meta_json(
+        &store.paths().scans_dir().join("renamed_scan_dir"),
+        &orphan,
+        true,
+    );
+
+    let rebuilt = store.rebuild_scan_index().expect("rebuild scan index");
+    assert_eq!(rebuilt.entries.len(), 1);
+    assert_eq!(rebuilt.entries[0].scan_ulid, ulid);
+    assert_eq!(rebuilt.entries[0].status, ScanLifecycleState::Completed);
+    assert_eq!(rebuilt.entries[0].started_at_ns, 200);
+}

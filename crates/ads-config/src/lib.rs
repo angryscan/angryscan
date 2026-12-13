@@ -6,7 +6,9 @@
 mod atomic;
 pub mod error;
 pub mod index;
+pub mod l10n;
 pub mod model;
+pub mod packs;
 pub mod paths;
 pub mod workspace;
 
@@ -16,11 +18,16 @@ pub use error::ConfigError;
 pub use index::{
     CleanupReport, SCAN_INDEX_SCHEMA_VERSION, SCAN_META_SCHEMA_VERSION, ScanIndex, ScanIndexEntry,
 };
+pub use l10n::{EN_FTL, FluentArgs, Localizer, RU_FTL, resolve_locale};
 pub use model::{
     CONFIG_SCHEMA_VERSION, DEFAULT_SCAN_PROFILE_ID, JobConfig, KeyProviderSetting,
     MemoryProfileSetting, ReadPlanSetting, ScanProfileConfig, ScanProfileSetting, TrustConfig,
     UserSigBoundarySetting, UserSignatureConfig, WorkspaceConfig, validate_config,
     validate_trust_config,
+};
+pub use packs::{
+    LoadedPacks, PackDiscoveryOptions, PackDiscoveryOrigin, PackLoadWarning, build_trust_store,
+    discover_and_load_packs,
 };
 pub use paths::{
     APP_DIR_NAME, DEFAULT_PORTABLE_DIR, TargetPlatform, WorkspaceMode, WorkspacePaths,

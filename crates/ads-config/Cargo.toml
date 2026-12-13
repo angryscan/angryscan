@@ -16,11 +16,19 @@ ads-pack = { version = "0.1.0", path = "../ads-pack", default-features = false }
 ads-reveal = { version = "0.1.0", path = "../ads-reveal" }
 ads-sink = { version = "0.1.0", path = "../ads-sink" }
 ads-types = { version = "0.1.0", path = "../ads-types" }
+fluent-bundle = "0.16"
 fs4 = "0.13"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tempfile = "3"
 toml = "1.1"
+unic-langid = "0.9"
+
+[dev-dependencies]
+ciborium = "0.2"
+ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "std", "zeroize"] }
+hex = "0.4"
+ruzstd = "0.9"
 
 [lints]
 workspace = true

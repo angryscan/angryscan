@@ -4,6 +4,8 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use ads_pack::TrustStore;
+
 use crate::atomic::{read_toml_file, write_toml_atomic};
 use crate::error::ConfigError;
 use crate::index::{
@@ -13,6 +15,10 @@ use crate::index::{
 use crate::model::{
     JobConfig, ScanProfileConfig, TrustConfig, WorkspaceConfig, validate_config,
     validate_job_config, validate_profile_config, validate_trust_config,
+};
+use crate::packs::{
+    LoadedPacks, PackDiscoveryOptions, build_trust_store, discover_and_load_packs,
+    load_trust_config_or_default,
 };
 use crate::paths::{WorkspaceMode, WorkspacePaths, resolve_id_or_path, validate_safe_id};
 
@@ -57,7 +63,7 @@ impl WorkspaceStore {
         let path = self.paths.config_file();
         match read_toml_file::<WorkspaceConfig>(&path) {
             Ok(config) => {
-                validate_config(&config).map_err(|err| attach_path(err, &path))?;
+                validate_config(&config).map_err(|err| err.with_path(&path))?;
                 Ok(config)
             }
             Err(ConfigError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
@@ -80,17 +86,7 @@ impl WorkspaceStore {
 
     /// Loads `packs/trust.toml` or returns [`TrustConfig::default`] when `packs/trust.toml` does not exist.
     pub fn load_or_default_trust(&self) -> Result<TrustConfig, ConfigError> {
-        let path = self.paths.trust_file();
-        match read_toml_file::<TrustConfig>(&path) {
-            Ok(trust) => {
-                validate_trust_config(&trust).map_err(|err| attach_path(err, &path))?;
-                Ok(trust)
-            }
-            Err(ConfigError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
-                Ok(TrustConfig::default())
-            }
-            Err(err) => Err(err),
-        }
+        load_trust_config_or_default(&self.paths)
     }
 
     /// Validates and atomically persists `packs/trust.toml`.
@@ -99,11 +95,22 @@ impl WorkspaceStore {
         write_toml_atomic(&self.paths.trust_file(), trust)
     }
 
+    /// Builds a [`TrustStore`] from `packs/trust.toml` (or default) and explicit `--pubkey` entries.
+    pub fn build_trust_store(&self, explicit_pubkeys: &[String]) -> Result<TrustStore, ConfigError> {
+        let trust = self.load_or_default_trust()?;
+        build_trust_store(&trust, explicit_pubkeys)
+    }
+
+    /// Discovers `.adspack` files using the workspace priority chain and verifies them against `trust.toml` + `--pubkey`.
+    pub fn load_packs(&self, options: &PackDiscoveryOptions) -> Result<LoadedPacks, ConfigError> {
+        discover_and_load_packs(&self.paths, options)
+    }
+
     /// Loads a [`ScanProfileConfig`] by safe `<id>` (`<workspace>/profiles/<id>.toml`) or explicit file path.
     pub fn load_profile(&self, id_or_path: &str) -> Result<ScanProfileConfig, ConfigError> {
         let path = resolve_id_or_path(&self.paths.profiles_dir(), id_or_path)?;
         let profile: ScanProfileConfig = read_toml_file(&path)?;
-        validate_profile_config(&profile, false).map_err(|err| attach_path(err, &path))?;
+        validate_profile_config(&profile, false).map_err(|err| err.with_path(&path))?;
         Ok(profile)
     }
 
@@ -123,7 +130,7 @@ impl WorkspaceStore {
         let mut profiles = Vec::new();
         for path in list_toml_files(&dir)? {
             let profile: ScanProfileConfig = read_toml_file(&path)?;
-            validate_profile_config(&profile, false).map_err(|err| attach_path(err, &path))?;
+            validate_profile_config(&profile, false).map_err(|err| err.with_path(&path))?;
             profiles.push(profile);
         }
         profiles.sort_by(|a, b| a.id.cmp(&b.id));
@@ -134,7 +141,7 @@ impl WorkspaceStore {
     pub fn load_job(&self, id_or_path: &str) -> Result<JobConfig, ConfigError> {
         let path = resolve_id_or_path(&self.paths.jobs_dir(), id_or_path)?;
         let job: JobConfig = read_toml_file(&path)?;
-        validate_job_config(&job, false).map_err(|err| attach_path(err, &path))?;
+        validate_job_config(&job, false).map_err(|err| err.with_path(&path))?;
         Ok(job)
     }
 
@@ -151,7 +158,7 @@ impl WorkspaceStore {
         let mut jobs = Vec::new();
         for path in list_toml_files(&dir)? {
             let job: JobConfig = read_toml_file(&path)?;
-            validate_job_config(&job, false).map_err(|err| attach_path(err, &path))?;
+            validate_job_config(&job, false).map_err(|err| err.with_path(&path))?;
             jobs.push(job);
         }
         jobs.sort_by(|a, b| a.id.cmp(&b.id));
@@ -196,21 +203,6 @@ impl WorkspaceStore {
     /// Removes orphaned `.tmp*` files and `runs/` spill files inside `Completed` scans.
     pub fn cleanup_orphaned_temp_files(&self) -> Result<CleanupReport, ConfigError> {
         cleanup_orphaned_temp_files(&self.paths)
-    }
-}
-
-fn attach_path(err: ConfigError, path: &Path) -> ConfigError {
-    match err {
-        ConfigError::UnsupportedSchemaVersion {
-            path: None,
-            expected,
-            actual,
-        } => ConfigError::UnsupportedSchemaVersion {
-            path: Some(path.to_path_buf()),
-            expected,
-            actual,
-        },
-        other => other,
     }
 }
 
