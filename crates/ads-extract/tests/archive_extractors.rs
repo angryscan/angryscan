@@ -1250,6 +1250,7 @@ fn child_budget_exhaustion_spills_large_entries_to_disk() {
 
 struct TrackingSink {
     inner: CapturingSink,
+    gov: Arc<MemoryGovernor>,
     active_roots: Arc<AtomicUsize>,
     max_concurrent_roots: Arc<AtomicUsize>,
     entered: bool,
@@ -1259,9 +1260,15 @@ impl ExtractSink for TrackingSink {
     fn on_event(&mut self, event: ExtractEvent<'_>) -> Result<(), ExtractError> {
         if !self.entered {
             self.entered = true;
+            // Measure concurrency strictly while the root admission slot is held;
+            // decrementing after `extract_recursive` returns races with another
+            // thread acquiring the freshly released slot.
+            assert_eq!(self.gov.admission_stats().active, 1);
             let now = self.active_roots.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_concurrent_roots.fetch_max(now, Ordering::SeqCst);
             thread::sleep(Duration::from_millis(20));
+            assert_eq!(self.gov.admission_stats().active, 1);
+            self.active_roots.fetch_sub(1, Ordering::SeqCst);
         }
         self.inner.on_event(event)
     }
@@ -1305,9 +1312,10 @@ fn container_admission_gate_limits_root_concurrency_without_deadlocking_nested_a
             let active_c = Arc::clone(&active_roots);
             let max_c = Arc::clone(&max_concurrent_roots);
             s.spawn(move || {
-                let ctx = ExtractContext::new(gov_c);
+                let ctx = ExtractContext::new(Arc::clone(&gov_c));
                 let mut sink = TrackingSink {
                     inner: CapturingSink::default(),
+                    gov: gov_c,
                     active_roots: Arc::clone(&active_c),
                     max_concurrent_roots: max_c,
                     entered: false,
@@ -1321,9 +1329,7 @@ fn container_admission_gate_limits_root_concurrency_without_deadlocking_nested_a
                         &mut sink,
                     )
                     .unwrap();
-                if sink.entered {
-                    active_c.fetch_sub(1, Ordering::SeqCst);
-                }
+                assert!(sink.entered);
                 assert!(matches!(res, ExtractRouteOutcome::Completed { .. }));
                 assert_eq!(scan_chunks_for_emails(&sink.inner.chunks).len(), 1);
             });
