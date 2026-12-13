@@ -501,6 +501,11 @@ fn project_aux_edits(
             abort_aux(format!("unresolvable span in {part_path}"))?;
         }
         touching.sort_by_key(|p| p.canonical_start);
+        if edit.start < touching[0].canonical_start
+            || edit.end > touching.last().unwrap().canonical_end
+        {
+            abort_aux(format!("span crosses structural boundary in {part_path}"))?;
+        }
 
         if touching.len() == 1
             && let AuxTextOrigin::Attr {
@@ -634,4 +639,52 @@ fn serialize_aux_edits(
         i += 1;
     }
     Ok(writer.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zeroize::Zeroizing;
+
+    #[test]
+    fn project_aux_edits_aborts_on_out_of_piece_bounds_without_panic() {
+        let pieces_attr = vec![CanonicalAuxPiece {
+            canonical_start: 5,
+            canonical_end: 20,
+            origin: AuxTextOrigin::Attr {
+                event_idx: 1,
+                attr_name: String::from("v"),
+            },
+        }];
+
+        let edit_before = VerifiedTextMatch {
+            start: 4,
+            end: 20,
+            masked_value: Zeroizing::new(String::from("****")),
+            target_index: 0,
+        };
+        let err_before = project_aux_edits(
+            "xl/comments1.xml",
+            XlsxAuxPartKind::Comments,
+            &pieces_attr,
+            &[edit_before],
+        )
+        .unwrap_err();
+        assert!(matches!(*err_before, MaskOutcome::AbortedSourceModified));
+
+        let edit_after = VerifiedTextMatch {
+            start: 5,
+            end: 21,
+            masked_value: Zeroizing::new(String::from("****")),
+            target_index: 0,
+        };
+        let err_after = project_aux_edits(
+            "xl/revisions/revisionLog1.xml",
+            XlsxAuxPartKind::RevisionLog,
+            &pieces_attr,
+            &[edit_after],
+        )
+        .unwrap_err();
+        assert!(matches!(*err_after, MaskOutcome::AbortedTrackedChanges(_)));
+    }
 }

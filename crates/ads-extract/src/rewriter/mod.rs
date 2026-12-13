@@ -31,7 +31,8 @@ pub use xlsx::XlsxFormatRewriter;
 
 const NON_GOAL_EXTENSIONS: &[&str] = &[
     "html", "htm", "xhtml", "pdf", "ods", "odt", "odp", "json", "jsonl", "ndjson", "yaml", "yml",
-    "xml", "zip", "tar", "gz", "bz2", "zst", "tgz", "tbz2", "tzst",
+    "xml", "zip", "tar", "gz", "bz2", "zst", "tgz", "tbz2", "tzst", "pptx", "pptm", "potx",
+    "potm", "xlsx", "xlsm", "xltx", "xltm", "docx", "docm", "dotx", "dotm", "csv", "tsv",
 ];
 
 #[derive(Debug, Clone, Copy, Default)]

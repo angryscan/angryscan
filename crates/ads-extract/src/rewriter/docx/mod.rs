@@ -231,7 +231,7 @@ struct DocxEditCollection<'a> {
     elem_edits: HashMap<usize, Vec<(usize, usize, String)>>,
     modified_tracked_changes: bool,
     choice_masked_by_alt: HashMap<usize, Vec<&'a PreparedTarget<'a>>>,
-    choice_hyperlink_alt: HashMap<usize, usize>,
+    choice_hyperlink_alt: HashMap<usize, BTreeSet<usize>>,
     masked_hyperlink_occs: BTreeSet<usize>,
     masked_targets_by_hyperlink: HashMap<usize, Vec<&'a PreparedTarget<'a>>>,
     explicit_replaced_count: usize,
@@ -320,6 +320,105 @@ fn collect_explicit_and_del_edits<'a>(
     Ok(all_edits)
 }
 
+fn project_docx_edit<'a>(
+    part_path: &str,
+    parsed: &ParsedDocxPart,
+    edit: &VerifiedTextMatch,
+    target: &'a PreparedTarget<'a>,
+    collected: &mut DocxEditCollection<'a>,
+) -> RewriteResult<()> {
+    let mut touching: Vec<&DocxCanonicalPiece> = parsed
+        .pieces
+        .iter()
+        .filter(|p| p.canonical_start < edit.end && edit.start < p.canonical_end)
+        .collect();
+    if touching.is_empty() {
+        return abort_rewrite(MaskOutcome::AbortedSourceModified);
+    }
+    touching.sort_by_key(|p| p.canonical_start);
+
+    let touches_deleted = touching.iter().any(|p| {
+        matches!(
+            p.origin,
+            PieceOrigin::TextElement {
+                is_deleted: true,
+                ..
+            }
+        )
+    });
+    let has_gap_or_synth = touching
+        .iter()
+        .any(|p| matches!(p.origin, PieceOrigin::Synthetic))
+        || touching
+            .windows(2)
+            .any(|w| w[0].canonical_end != w[1].canonical_start);
+    if has_gap_or_synth {
+        if touches_deleted {
+            return abort_rewrite(MaskOutcome::AbortedTrackedChanges(format!(
+                "unresolvable break in tracked-change span in {part_path}"
+            )));
+        }
+        return abort_rewrite(MaskOutcome::AbortedSourceModified);
+    }
+    if touches_deleted {
+        collected.modified_tracked_changes = true;
+    }
+
+    let mut edit_alt_ids = BTreeSet::new();
+    let mut edit_hyperlink_occs = BTreeSet::new();
+    for (pos_idx, piece) in touching.iter().enumerate() {
+        let PieceOrigin::TextElement { elem_idx, .. } = piece.origin else {
+            unreachable!();
+        };
+        let elem = &parsed.text_elems[elem_idx];
+        for &alt_id in &elem.choice_alt_ids {
+            edit_alt_ids.insert(alt_id);
+        }
+        if let Some(h_occ) = elem.hyperlink_occ {
+            edit_hyperlink_occs.insert(h_occ);
+            if !elem.choice_alt_ids.is_empty() {
+                collected
+                    .choice_hyperlink_alt
+                    .entry(h_occ)
+                    .or_default()
+                    .extend(elem.choice_alt_ids.iter().copied());
+            }
+        }
+        let local_s = edit.start.saturating_sub(piece.canonical_start);
+        let local_e = edit
+            .end
+            .min(piece.canonical_end)
+            .saturating_sub(piece.canonical_start);
+        let rep = if pos_idx == 0 {
+            edit.masked_value.to_string()
+        } else {
+            String::new()
+        };
+        collected
+            .elem_edits
+            .entry(elem_idx)
+            .or_default()
+            .push((local_s, local_e, rep));
+    }
+
+    for alt_id in edit_alt_ids {
+        collected
+            .choice_masked_by_alt
+            .entry(alt_id)
+            .or_default()
+            .push(target);
+    }
+    for h_occ in edit_hyperlink_occs {
+        collected.masked_hyperlink_occs.insert(h_occ);
+        collected
+            .masked_targets_by_hyperlink
+            .entry(h_occ)
+            .or_default()
+            .push(target);
+    }
+    Ok(())
+}
+
 fn collect_all_docx_edits<'a>(
     part_path: &str,
     parsed: &ParsedDocxPart,
@@ -345,91 +444,7 @@ fn collect_all_docx_edits<'a>(
         if is_explicit {
             collected.explicit_replaced_count += 1;
         }
-        let mut touching: Vec<&DocxCanonicalPiece> = parsed
-            .pieces
-            .iter()
-            .filter(|p| p.canonical_start < edit.end && edit.start < p.canonical_end)
-            .collect();
-        if touching.is_empty() {
-            return abort_rewrite(MaskOutcome::AbortedSourceModified);
-        }
-        touching.sort_by_key(|p| p.canonical_start);
-
-        let touches_deleted = touching.iter().any(|p| {
-            matches!(
-                p.origin,
-                PieceOrigin::TextElement {
-                    is_deleted: true,
-                    ..
-                }
-            )
-        });
-        let has_gap_or_synth = touching
-            .iter()
-            .any(|p| matches!(p.origin, PieceOrigin::Synthetic))
-            || touching
-                .windows(2)
-                .any(|w| w[0].canonical_end != w[1].canonical_start);
-        if has_gap_or_synth {
-            if touches_deleted {
-                return abort_rewrite(MaskOutcome::AbortedTrackedChanges(format!(
-                    "unresolvable break in tracked-change span in {part_path}"
-                )));
-            }
-            return abort_rewrite(MaskOutcome::AbortedSourceModified);
-        }
-        if touches_deleted {
-            collected.modified_tracked_changes = true;
-        }
-
-        let mut edit_alt_ids = BTreeSet::new();
-        let mut edit_hyperlink_occs = BTreeSet::new();
-        for (pos_idx, piece) in touching.iter().enumerate() {
-            let PieceOrigin::TextElement { elem_idx, .. } = piece.origin else {
-                unreachable!();
-            };
-            let elem = &parsed.text_elems[elem_idx];
-            if let Some(alt_id) = elem.choice_alt_id {
-                edit_alt_ids.insert(alt_id);
-            }
-            if let Some(h_occ) = elem.hyperlink_occ {
-                edit_hyperlink_occs.insert(h_occ);
-                if let Some(alt_id) = elem.choice_alt_id {
-                    collected.choice_hyperlink_alt.entry(h_occ).or_insert(alt_id);
-                }
-            }
-            let local_s = edit.start.saturating_sub(piece.canonical_start);
-            let local_e = edit
-                .end
-                .min(piece.canonical_end)
-                .saturating_sub(piece.canonical_start);
-            let rep = if pos_idx == 0 {
-                edit.masked_value.to_string()
-            } else {
-                String::new()
-            };
-            collected
-                .elem_edits
-                .entry(elem_idx)
-                .or_default()
-                .push((local_s, local_e, rep));
-        }
-
-        for alt_id in edit_alt_ids {
-            collected
-                .choice_masked_by_alt
-                .entry(alt_id)
-                .or_default()
-                .push(target);
-        }
-        for h_occ in edit_hyperlink_occs {
-            collected.masked_hyperlink_occs.insert(h_occ);
-            collected
-                .masked_targets_by_hyperlink
-                .entry(h_occ)
-                .or_default()
-                .push(target);
-        }
+        project_docx_edit(part_path, parsed, edit, target, &mut collected)?;
     }
 
     Ok(collected)

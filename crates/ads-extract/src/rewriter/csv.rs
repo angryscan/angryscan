@@ -10,7 +10,7 @@ use ads_reveal::{
     SpanVerifyStatus, TransactionalMasker, apply_mask,
 };
 use ads_types::{LocatorSegment, ObjectFlags};
-use memchr::{memchr, memchr3};
+use memchr::{memchr, memchr2, memchr3};
 use zeroize::Zeroizing;
 
 use crate::csv::{MAX_QUOTED_FIELD_BYTES, detect_delimiter};
@@ -479,10 +479,10 @@ fn rewrite_single_truncated_field(
         unique_targets,
         options.custom_validator,
     )?;
+    if saw_unverified {
+        return abort_rewrite(MaskOutcome::AbortedUnverifiedPlugin);
+    }
     if edits.is_empty() {
-        if saw_unverified {
-            return abort_rewrite(MaskOutcome::AbortedUnverifiedPlugin);
-        }
         return Ok(None);
     }
 
@@ -640,19 +640,18 @@ fn try_scan_quoted_span(raw: &[u8], quote_open: usize, delimiter: u8) -> Option<
     }
     let c_idx = close_idx?;
     let after = c_idx + 1;
-    let (next_pos, term_pos) = if let Some(rel) = memchr(delimiter, &raw[after..])
-        .filter(|&d| memchr(b'\n', &raw[after..after + d]).is_none())
-    {
+    let (next_pos, term_pos) = if let Some(rel) = memchr2(delimiter, b'\n', &raw[after..]) {
         let t = after + rel;
-        (t + 1, t)
-    } else if let Some(nl_rel) = memchr(b'\n', &raw[after..]) {
-        let nl = after + nl_rel;
-        let end = if nl > after && raw[nl - 1] == b'\r' {
-            nl - 1
+        if raw[t] == delimiter {
+            (t + 1, t)
         } else {
-            nl
-        };
-        (nl + 1, end)
+            let end = if t > after && raw[t - 1] == b'\r' {
+                t - 1
+            } else {
+                t
+            };
+            (t + 1, end)
+        }
     } else {
         (raw.len(), raw.len())
     };

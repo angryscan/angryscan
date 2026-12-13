@@ -54,7 +54,7 @@ pub(super) struct DocxTextElement {
     pub(super) start_event_idx: usize,
     pub(super) end_event_idx: usize,
     pub(super) raw_text: String,
-    pub(super) choice_alt_id: Option<usize>,
+    pub(super) choice_alt_ids: Vec<usize>,
     pub(super) hyperlink_occ: Option<usize>,
 }
 
@@ -62,7 +62,7 @@ pub(super) struct DocxTextElement {
 struct OpenTextElement {
     start_event_idx: usize,
     text_buf: String,
-    choice_alt_id: Option<usize>,
+    choice_alt_ids: Vec<usize>,
     hyperlink_occ: Option<usize>,
 }
 
@@ -85,6 +85,16 @@ pub(super) struct FallbackSubtree {
     pub(super) start_event_idx: usize,
     pub(super) end_event_idx: usize,
     pub(super) in_paragraph: bool,
+    pub(super) in_deletion: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OpenAltBranch {
+    alt_id: usize,
+    start_event_idx: usize,
+    in_paragraph: bool,
+    in_deletion: bool,
+    is_choice: bool,
 }
 
 pub(super) struct CanonicalDocxParse {
@@ -131,7 +141,7 @@ struct DocxEventParser {
     alt_stack: Vec<AltFrame>,
     next_alt_id: usize,
     fallback_skip_depth: usize,
-    open_fallback: Vec<(usize, usize, bool)>,
+    open_fallback: Option<OpenAltBranch>,
     prop_depth: usize,
     in_text_depth: usize,
     hyperlink_stack: Vec<usize>,
@@ -139,7 +149,11 @@ struct DocxEventParser {
 }
 
 impl DocxEventParser {
-    fn new(ignore_alt_content: bool, seed_root_paragraph: bool) -> Self {
+    fn new(
+        ignore_alt_content: bool,
+        seed_root_paragraph: bool,
+        seed_root_deletion: bool,
+    ) -> Self {
         let mut para_stack = Vec::new();
         let mut para_deletions = Vec::new();
         let mut next_para_id = 0u64;
@@ -150,6 +164,10 @@ impl DocxEventParser {
             });
             para_deletions.push(Vec::new());
             next_para_id = 1;
+        }
+        let mut del_stack = Vec::new();
+        if seed_root_deletion {
+            del_stack.push(DelPieces::default());
         }
         Self {
             ignore_alt_content,
@@ -162,11 +180,11 @@ impl DocxEventParser {
             last_emitted_para_id: None,
             para_stack,
             para_deletions,
-            del_stack: Vec::new(),
+            del_stack,
             alt_stack: Vec::new(),
             next_alt_id: 0,
             fallback_skip_depth: 0,
-            open_fallback: Vec::new(),
+            open_fallback: None,
             prop_depth: 0,
             in_text_depth: 0,
             hyperlink_stack: Vec::new(),
@@ -202,12 +220,12 @@ impl DocxEventParser {
         }
     }
 
-    fn current_choice_alt_id(&self) -> Option<usize> {
+    fn current_choice_alt_ids(&self) -> Vec<usize> {
         self.alt_stack
             .iter()
-            .rev()
-            .find(|f| f.in_choice)
+            .filter(|f| f.in_choice)
             .map(|f| f.alt_id)
+            .collect()
     }
 
     fn record_hyperlink_start(
@@ -234,6 +252,37 @@ impl DocxEventParser {
         Ok(())
     }
 
+    fn open_skipped_alt_branch(&mut self, ev_idx: usize, alt_id: usize, is_choice: bool) {
+        if self.fallback_skip_depth == 0 {
+            self.open_fallback = Some(OpenAltBranch {
+                alt_id,
+                start_event_idx: ev_idx,
+                in_paragraph: !self.para_stack.is_empty(),
+                in_deletion: !self.del_stack.is_empty(),
+                is_choice,
+            });
+        }
+        self.fallback_skip_depth += 1;
+    }
+
+    fn close_skipped_alt_branch(&mut self, ev_idx: usize, alt_id: usize, is_choice: bool) {
+        if self.fallback_skip_depth == 1
+            && self
+                .open_fallback
+                .is_some_and(|fb| fb.alt_id == alt_id && fb.is_choice == is_choice)
+            && let Some(fb) = self.open_fallback.take()
+        {
+            self.fallbacks.push(FallbackSubtree {
+                alt_id: fb.alt_id,
+                start_event_idx: fb.start_event_idx,
+                end_event_idx: ev_idx,
+                in_paragraph: fb.in_paragraph,
+                in_deletion: fb.in_deletion,
+            });
+        }
+        self.fallback_skip_depth = self.fallback_skip_depth.saturating_sub(1);
+    }
+
     fn handle_start_alt(&mut self, ev_idx: usize, local: &[u8]) -> bool {
         if self.ignore_alt_content {
             return false;
@@ -253,19 +302,19 @@ impl DocxEventParser {
         {
             top.in_choice = true;
             if top.choice_had_text {
-                self.fallback_skip_depth += 1;
+                let alt_id = top.alt_id;
                 top.skipped_branches += 1;
+                self.open_skipped_alt_branch(ev_idx, alt_id, true);
             }
             return true;
         }
         if local == b"Fallback"
             && let Some(top) = self.alt_stack.last_mut()
         {
-            self.open_fallback
-                .push((top.alt_id, ev_idx, !self.para_stack.is_empty()));
             if top.choice_had_text {
-                self.fallback_skip_depth += 1;
+                let alt_id = top.alt_id;
                 top.skipped_branches += 1;
+                self.open_skipped_alt_branch(ev_idx, alt_id, false);
             }
             return true;
         }
@@ -297,7 +346,7 @@ impl DocxEventParser {
             return Ok(());
         }
 
-        let alt_id = self.current_choice_alt_id();
+        let alt_ids = self.current_choice_alt_ids();
         let h_occ = self.hyperlink_stack.last().copied();
         if let Some(del) = self.del_stack.last_mut() {
             if is_deleted_text_tag(prefix_bytes, local_bytes)
@@ -308,7 +357,7 @@ impl DocxEventParser {
                     self.open_text_elem = Some(OpenTextElement {
                         start_event_idx: ev_idx,
                         text_buf: String::new(),
-                        choice_alt_id: alt_id,
+                        choice_alt_ids: alt_ids,
                         hyperlink_occ: h_occ,
                     });
                 }
@@ -336,7 +385,7 @@ impl DocxEventParser {
                 self.open_text_elem = Some(OpenTextElement {
                     start_event_idx: ev_idx,
                     text_buf: String::new(),
-                    choice_alt_id: alt_id,
+                    choice_alt_ids: alt_ids,
                     hyperlink_occ: h_occ,
                 });
             }
@@ -384,25 +433,19 @@ impl DocxEventParser {
         {
             top.in_choice = false;
             if top.skipped_branches > 0 {
+                let alt_id = top.alt_id;
                 top.skipped_branches -= 1;
-                self.fallback_skip_depth = self.fallback_skip_depth.saturating_sub(1);
+                self.close_skipped_alt_branch(ev_idx, alt_id, true);
             }
             return true;
         }
         if local == b"Fallback"
             && let Some(top) = self.alt_stack.last_mut()
         {
-            if let Some((alt_id, start_idx, in_paragraph)) = self.open_fallback.pop() {
-                self.fallbacks.push(FallbackSubtree {
-                    alt_id,
-                    start_event_idx: start_idx,
-                    end_event_idx: ev_idx,
-                    in_paragraph,
-                });
-            }
             if top.skipped_branches > 0 {
+                let alt_id = top.alt_id;
                 top.skipped_branches -= 1;
-                self.fallback_skip_depth = self.fallback_skip_depth.saturating_sub(1);
+                self.close_skipped_alt_branch(ev_idx, alt_id, false);
             }
             return true;
         }
@@ -418,7 +461,7 @@ impl DocxEventParser {
             start_event_idx: open.start_event_idx,
             end_event_idx: ev_idx,
             raw_text: open.text_buf.clone(),
-            choice_alt_id: open.choice_alt_id,
+            choice_alt_ids: open.choice_alt_ids,
             hyperlink_occ: open.hyperlink_occ,
         });
         let piece = (PieceOrigin::TextElement { elem_idx, is_deleted }, open.text_buf);
@@ -557,8 +600,10 @@ pub(super) fn parse_docx_events_canonical(
     events_in: &[Event<'static>],
     ignore_alt_content: bool,
     seed_root_paragraph: bool,
+    seed_root_deletion: bool,
 ) -> RewriteResult<CanonicalDocxParse> {
-    let mut parser = DocxEventParser::new(ignore_alt_content, seed_root_paragraph);
+    let mut parser =
+        DocxEventParser::new(ignore_alt_content, seed_root_paragraph, seed_root_deletion);
     let dec = Reader::from_str("").decoder();
 
     for (ev_idx, ev) in events_in.iter().enumerate() {
@@ -589,7 +634,7 @@ pub(super) fn parse_docx_xml_part(xml_bytes: &[u8]) -> RewriteResult<ParsedDocxP
             Err(e) => return Err(io_err(e)),
         }
     }
-    let parsed = parse_docx_events_canonical(&events, false, false)?;
+    let parsed = parse_docx_events_canonical(&events, false, false, false)?;
     Ok(ParsedDocxPart {
         canonical: parsed.canonical,
         events,

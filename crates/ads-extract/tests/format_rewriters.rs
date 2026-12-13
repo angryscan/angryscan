@@ -5,6 +5,7 @@
 )]
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{Cursor, Read};
 use std::path::Path;
@@ -24,8 +25,8 @@ use ads_reveal::{
     DetectorCatalog, FormatRewriter, KeyLookup, LedgerMasterKey, MaskDispatcher, MaskItem,
     MaskOptions, MaskOutcome, MaskWarning,
 };
-use ads_types::{Hmac256, Locator, LocatorSegment, Normalizer};
-use ads_validate::{InMemoryDictionaryProvider, ValidatorSpec};
+use ads_types::{Hmac256, Locator, LocatorSegment, Normalizer, ObjectFlags};
+use ads_validate::{InMemoryDictionaryProvider, NoopCustomValidator, ValidatorSpec};
 use ciborium::cbor;
 use ed25519_dalek::{Signer, SigningKey};
 use encoding_rs::WINDOWS_1251;
@@ -2145,4 +2146,828 @@ fn review_regressions_docx_inline_fallback_hyperlinks_and_split_alt() {
         "expected AbortedUnsupportedAlternateContent when split Choice run masks 1 of 2 cards, got {out_split_dup:?}"
     );
     assert_eq!(fs::read(&p_split_dup).unwrap(), raw_split_dup);
+}
+
+#[test]
+fn gate7_f1_docx_cyrillic_relationship_target_does_not_panic() {
+    let dir = tempdir().unwrap();
+    let catalog = build_catalog();
+    let keys = SingleKeyStore::new();
+    let dispatcher = default_mask_dispatcher();
+
+    let card = "4276-3800-1234-5679";
+    let h_card = value_hmac(&keys.key, &catalog, "global.payment.card", card);
+    let doc = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <w:body><w:p><w:r><w:t>{card}</w:t></w:r><w:hyperlink r:id="rId10"><w:r><w:t>doc</w:t></w:r></w:hyperlink></w:p></w:body>
+</w:document>"#
+    );
+    let rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId10" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="файл.docx" TargetMode="External"/>
+  <Relationship Id="rId11" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="отчёт.xlsx" TargetMode="External"/>
+</Relationships>"#;
+
+    let p = dir.path().join("cyrillic_rel.docx");
+    fs::write(
+        &p,
+        build_zip_bytes(&[
+            ("word/document.xml", doc.as_bytes()),
+            ("word/_rels/document.xml.rels", rels.as_bytes()),
+        ]),
+    )
+    .unwrap();
+
+    let item = MaskItem::new(
+        loc(vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("word/document.xml"),
+            },
+            LocatorSegment::FileByteRange {
+                start: 0,
+                end: card.len() as u64,
+            },
+        ]),
+        "global.payment.card",
+        keys.key_id,
+        h_card,
+    );
+    let out = dispatcher.mask_single(&p, &item, &catalog, &keys, &MaskOptions::default());
+    assert!(
+        matches!(out, MaskOutcome::Masked { replaced_count: 1, .. }),
+        "expected Masked, got {out:?}"
+    );
+    assert_zero_raw_bytes_in_all_zip_xml_parts(&p, &[card.as_bytes()]);
+    let rels_after = read_zip_entry_string(&p, "word/_rels/document.xml.rels");
+    assert!(rels_after.contains("Target=\"файл.docx\""));
+    assert!(rels_after.contains("Target=\"отчёт.xlsx\""));
+}
+
+#[test]
+fn gate7_f2_docx_multiple_choices_and_nested_alt_content() {
+    let dir = tempdir().unwrap();
+    let catalog = build_catalog();
+    let keys = SingleKeyStore::new();
+    let dispatcher = default_mask_dispatcher();
+
+    let card = "4276-3800-1234-5679";
+    let email = "secret@corp.ru";
+    let h_card = value_hmac(&keys.key, &catalog, "global.payment.card", card);
+    let h_email = value_hmac(&keys.key, &catalog, "global.contact.email", email);
+
+    // (a) <mc:AlternateContent> with TWO <mc:Choice> branches and <mc:Fallback>
+    let doc_multi_choice = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">
+  <w:body><w:p>
+    <mc:AlternateContent>
+      <mc:Choice Requires="wpg"><w:r><w:t>{card}</w:t></w:r></mc:Choice>
+      <mc:Choice Requires="wps"><w:r><w:t>{card}</w:t></w:r></mc:Choice>
+      <mc:Fallback><w:r><w:t>{card}</w:t></w:r></mc:Fallback>
+    </mc:AlternateContent>
+  </w:p></w:body>
+</w:document>"#
+    );
+    let p_multi = dir.path().join("multi_choice.docx");
+    fs::write(
+        &p_multi,
+        build_zip_bytes(&[("word/document.xml", doc_multi_choice.as_bytes())]),
+    )
+    .unwrap();
+    let item_card = MaskItem::new(
+        loc(vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("word/document.xml"),
+            },
+            LocatorSegment::FileByteRange {
+                start: 0,
+                end: card.len() as u64,
+            },
+        ]),
+        "global.payment.card",
+        keys.key_id,
+        h_card,
+    );
+    let out_multi = dispatcher.mask_single(&p_multi, &item_card, &catalog, &keys, &MaskOptions::default());
+    assert!(
+        matches!(out_multi, MaskOutcome::Masked { replaced_count: 1, .. }),
+        "expected Masked for multi-Choice, got {out_multi:?}"
+    );
+    assert_zero_raw_bytes_in_all_zip_xml_parts(&p_multi, &[card.as_bytes()]);
+
+    // (b) Nested <mc:AlternateContent> inside <mc:Choice> -> both inner and outer <mc:Fallback> masked
+    let doc_nested = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <w:body>
+    <w:p><w:hyperlink r:id="rId5"><w:r><w:t>outer link</w:t></w:r></w:hyperlink></w:p>
+    <w:p>
+      <mc:AlternateContent>
+        <mc:Choice Requires="wpg">
+          <mc:AlternateContent>
+            <mc:Choice Requires="wps"><w:r><w:t>{card} </w:t></w:r><w:hyperlink r:id="rId5"><w:r><w:t>{email}</w:t></w:r></w:hyperlink></mc:Choice>
+            <mc:Fallback><w:r><w:t>{card} </w:t></w:r><w:hyperlink r:id="rId5"><w:r><w:t>{email}</w:t></w:r></w:hyperlink></mc:Fallback>
+          </mc:AlternateContent>
+        </mc:Choice>
+        <mc:Fallback><w:r><w:t>{card} </w:t></w:r><w:hyperlink r:id="rId5"><w:r><w:t>{email}</w:t></w:r></w:hyperlink></mc:Fallback>
+      </mc:AlternateContent>
+    </w:p>
+  </w:body>
+</w:document>"#
+    );
+    let rels_nested = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="mailto:{email}" TargetMode="External"/>
+</Relationships>"#
+    );
+    let p_nested = dir.path().join("nested_alt.docx");
+    fs::write(
+        &p_nested,
+        build_zip_bytes(&[
+            ("word/document.xml", doc_nested.as_bytes()),
+            ("word/_rels/document.xml.rels", rels_nested.as_bytes()),
+        ]),
+    )
+    .unwrap();
+    let chunks_nested = extract_docx_chunks(&p_nested);
+    let card_pos = chunks_nested[0].0.find(card).unwrap() as u64;
+    let email_pos = chunks_nested[0].0.find(email).unwrap() as u64;
+    let item_nested_card = MaskItem::new(
+        loc(vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("word/document.xml"),
+            },
+            LocatorSegment::FileByteRange {
+                start: card_pos,
+                end: card_pos + card.len() as u64,
+            },
+        ]),
+        "global.payment.card",
+        keys.key_id,
+        h_card,
+    );
+    let item_nested_email = MaskItem::new(
+        loc(vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("word/document.xml"),
+            },
+            LocatorSegment::FileByteRange {
+                start: email_pos,
+                end: email_pos + email.len() as u64,
+            },
+        ]),
+        "global.contact.email",
+        keys.key_id,
+        h_email,
+    );
+    let out_nested = dispatcher.mask_batch(
+        &p_nested,
+        &[item_nested_card, item_nested_email],
+        &catalog,
+        &keys,
+        &MaskOptions::default(),
+    );
+    assert!(
+        matches!(out_nested, MaskOutcome::Masked { replaced_count: 2, .. }),
+        "expected Masked for nested AlternateContent, got {out_nested:?}"
+    );
+    let doc_nested_after = read_zip_entry_string(&p_nested, "word/document.xml");
+    assert!(
+        !doc_nested_after.contains(card) && !doc_nested_after.contains(email),
+        "raw PII leaked in word/document.xml: {doc_nested_after}"
+    );
+    assert_eq!(
+        doc_nested_after.matches("r:id=\"rId6\"").count(),
+        3,
+        "expected inner Choice, inner Fallback, and outer Fallback hyperlinks updated to rId6: {doc_nested_after}"
+    );
+    assert_eq!(
+        doc_nested_after.matches("r:id=\"rId5\"").count(),
+        1,
+        "expected only outer unmasked hyperlink to keep rId5: {doc_nested_after}"
+    );
+    let rels_nested_after = read_zip_entry_string(&p_nested, "word/_rels/document.xml.rels");
+    assert!(rels_nested_after.contains("Id=\"rId6\""));
+    assert!(!rels_nested_after.contains(&format!("Id=\"rId6\" Target=\"mailto:{email}\"")));
+
+    // (c) Nested <mc:AlternateContent> inside <mc:Choice> without shared outer hyperlink -> 0 raw bytes in entire ZIP
+    let doc_nested_clean = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">
+  <w:body><w:p>
+    <mc:AlternateContent>
+      <mc:Choice Requires="wpg">
+        <mc:AlternateContent>
+          <mc:Choice Requires="wps"><w:r><w:t>{card}</w:t></w:r></mc:Choice>
+          <mc:Fallback><w:r><w:t>{card}</w:t></w:r></mc:Fallback>
+        </mc:AlternateContent>
+      </mc:Choice>
+      <mc:Fallback><w:r><w:t>{card}</w:t></w:r></mc:Fallback>
+    </mc:AlternateContent>
+  </w:p></w:body>
+</w:document>"#
+    );
+    let p_nested_clean = dir.path().join("nested_alt_clean.docx");
+    fs::write(
+        &p_nested_clean,
+        build_zip_bytes(&[("word/document.xml", doc_nested_clean.as_bytes())]),
+    )
+    .unwrap();
+    let out_nested_clean = dispatcher.mask_single(
+        &p_nested_clean,
+        &item_card,
+        &catalog,
+        &keys,
+        &MaskOptions::default(),
+    );
+    assert!(
+        matches!(out_nested_clean, MaskOutcome::Masked { replaced_count: 1, .. }),
+        "expected Masked for clean nested AlternateContent, got {out_nested_clean:?}"
+    );
+    assert_zero_raw_bytes_in_all_zip_xml_parts(&p_nested_clean, &[card.as_bytes()]);
+}
+
+#[test]
+fn gate7_f3_csv_truncated_cell_valid_plus_unverified_plugin_aborts() {
+    let dir = tempdir().unwrap();
+    let card_det = cbor_detector(
+        "global.payment.card",
+        r"\d{4}[- ]\d{4}[- ]\d{4}[- ]\d{4}",
+        &BoundaryRule::symmetric(BoundarySpec::Digit),
+        Normalizer::DigitsOnly,
+        &[ValidatorSpec::NotDegenerate, ValidatorSpec::Luhn],
+        MaskConfig::preserve_format(4, 4, '*'),
+    );
+    let custom_det = cbor_detector(
+        "custom.emp_id",
+        r"EMP-\d{4}",
+        &BoundaryRule::symmetric(BoundarySpec::Alnum),
+        Normalizer::Raw,
+        &[ValidatorSpec::CustomValidator {
+            plugin_id: String::from("corp.test"),
+        }],
+        MaskConfig::keep_first(4, '*'),
+    );
+    let catalog = build_signed_pack(&[card_det, custom_det]);
+    let keys = SingleKeyStore::new();
+    let dispatcher = default_mask_dispatcher();
+
+    let card = "4276-3800-1234-5679";
+    let emp = "EMP-9021";
+    let csv_raw = format!("id,note\n1,\"{card} and {emp}\"\n");
+    let p_csv = dir.path().join("trunc_unverified.csv");
+    fs::write(&p_csv, csv_raw.as_bytes()).unwrap();
+
+    let cell_start = csv_raw.find('"').unwrap() as u64 + 1;
+    let cell_end = csv_raw.rfind('"').unwrap() as u64;
+    let item_card = MaskItem::new(
+        loc(vec![
+            LocatorSegment::SpreadsheetCell {
+                sheet: String::from("csv"),
+                row: 1,
+                col: 1,
+            },
+            LocatorSegment::FileByteRange {
+                start: cell_start,
+                end: cell_end,
+            },
+        ]),
+        "global.payment.card",
+        keys.key_id,
+        value_hmac(&keys.key, &catalog, "global.payment.card", card),
+    );
+    let item_emp = MaskItem::new(
+        loc(vec![
+            LocatorSegment::SpreadsheetCell {
+                sheet: String::from("csv"),
+                row: 1,
+                col: 1,
+            },
+            LocatorSegment::FileByteRange {
+                start: cell_start,
+                end: cell_end,
+            },
+        ]),
+        "custom.emp_id",
+        keys.key_id,
+        value_hmac(&keys.key, &catalog, "custom.emp_id", emp),
+    );
+
+    let opts = MaskOptions {
+        object_flags: ObjectFlags::LOCATORS_TRUNCATED,
+        custom_validator: Some(&NoopCustomValidator),
+        ..MaskOptions::default()
+    };
+    let out = dispatcher.mask_batch(&p_csv, &[item_card, item_emp], &catalog, &keys, &opts);
+    assert_eq!(
+        out,
+        MaskOutcome::AbortedUnverifiedPlugin,
+        "expected AbortedUnverifiedPlugin when truncated CSV cell contains Unknown custom validator match alongside valid match"
+    );
+    assert_eq!(fs::read_to_string(&p_csv).unwrap(), csv_raw);
+}
+
+#[test]
+fn gate7_f4_csv_quoted_single_column_many_rows_masks_cleanly() {
+    let dir = tempdir().unwrap();
+    let catalog = build_catalog();
+    let keys = SingleKeyStore::new();
+    let dispatcher = default_mask_dispatcher();
+
+    let card = "4276-3800-1234-5679";
+    let mut csv_buf = String::from("\"note\"\n");
+    for idx in 0..10_000 {
+        let _ = writeln!(csv_buf, "\"row_{idx}\"");
+    }
+    let card_offset = csv_buf.len() as u64 + 1;
+    let _ = write!(csv_buf, "\"{card}\"\r\n\"tail\"");
+
+    let p_csv = dir.path().join("many_quoted.csv");
+    fs::write(&p_csv, csv_buf.as_bytes()).unwrap();
+    let item = MaskItem::new(
+        loc(vec![LocatorSegment::FileByteRange {
+            start: card_offset,
+            end: card_offset + card.len() as u64,
+        }]),
+        "global.payment.card",
+        keys.key_id,
+        value_hmac(&keys.key, &catalog, "global.payment.card", card),
+    );
+    let out = dispatcher.mask_single(&p_csv, &item, &catalog, &keys, &MaskOptions::default());
+    assert!(
+        matches!(out, MaskOutcome::Masked { replaced_count: 1, .. }),
+        "expected Masked, got {out:?}"
+    );
+    let after = fs::read_to_string(&p_csv).unwrap();
+    assert!(!after.contains(card));
+    assert!(after.contains("\"4276-****-****-5679\"\r\n\"tail\""));
+}
+
+#[test]
+fn gate7_f5_non_goal_guard_rejects_flat_locators_on_office_and_csv() {
+    let dir = tempdir().unwrap();
+    let catalog = build_catalog();
+    let keys = SingleKeyStore::new();
+    let dispatcher = default_mask_dispatcher();
+
+    let card = "4276-3800-1234-5679";
+    let h_card = value_hmac(&keys.key, &catalog, "global.payment.card", card);
+    let flat_item = MaskItem::new(
+        loc(vec![LocatorSegment::FileByteRange {
+            start: 0,
+            end: card.len() as u64,
+        }]),
+        "global.payment.card",
+        keys.key_id,
+        h_card,
+    );
+
+    for ext in ["xlsx", "xlsm", "docx", "docm", "pptx", "pptm", "potx"] {
+        let p = dir.path().join(format!("bad_flat.{ext}"));
+        let raw = card.as_bytes();
+        fs::write(&p, raw).unwrap();
+        let out = dispatcher.mask_single(&p, &flat_item, &catalog, &keys, &MaskOptions::default());
+        assert_eq!(
+            out,
+            MaskOutcome::UnsupportedLocator,
+            "expected UnsupportedLocator for .{ext} with flat FileByteRange"
+        );
+        assert_eq!(fs::read(&p).unwrap(), raw);
+    }
+
+    // CSV/TSV with a non-CSV locator (e.g. ArchiveEntry) must also return UnsupportedLocator
+    let archive_item = MaskItem::new(
+        loc(vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("a.txt"),
+            },
+            LocatorSegment::FileByteRange { start: 0, end: 19 },
+        ]),
+        "global.payment.card",
+        keys.key_id,
+        h_card,
+    );
+    for ext in ["csv", "tsv"] {
+        let p = dir.path().join(format!("bad_loc.{ext}"));
+        let raw = card.as_bytes();
+        fs::write(&p, raw).unwrap();
+        let out =
+            dispatcher.mask_single(&p, &archive_item, &catalog, &keys, &MaskOptions::default());
+        assert_eq!(
+            out,
+            MaskOutcome::UnsupportedLocator,
+            "expected UnsupportedLocator for .{ext} with ArchiveEntry locator"
+        );
+        assert_eq!(fs::read(&p).unwrap(), raw);
+    }
+}
+
+#[test]
+fn gate7_f6_xlsx_pivot_cache_case_insensitive_part_name() {
+    let dir = tempdir().unwrap();
+    let catalog = build_catalog();
+    let keys = SingleKeyStore::new();
+    let dispatcher = default_mask_dispatcher();
+
+    let card = "4276-3800-1234-5679";
+    let h_card = value_hmac(&keys.key, &catalog, "global.payment.card", card);
+    let pc_def_pii = format!(
+        r#"<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cacheFields count="1"><cacheField name="Card"><sharedItems><s v="{card}"/></sharedItems></cacheField></cacheFields></pivotCacheDefinition>"#
+    );
+    let pc_rec_pii = format!(
+        r#"<pivotCacheRecords xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><r><s v="{card}"/></r></pivotCacheRecords>"#
+    );
+    let p = dir.path().join("pivot_case.xlsx");
+    fs::write(
+        &p,
+        build_zip_bytes(&[
+            ("xl/workbook.xml", br#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets><sheet name="Data" sheetId="1"/></sheets></workbook>"#),
+            ("xl/worksheets/sheet1.xml", br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>ok</t></is></c></row></sheetData></worksheet>"#),
+            ("xl/pivotCache/pivotCacheDefinition1.XML", pc_def_pii.as_bytes()),
+            ("xl/pivotCache/pivotCacheRecords1.XML", pc_rec_pii.as_bytes()),
+        ]),
+    )
+    .unwrap();
+
+    // Locators use lowercase ".xml" while ZIP entries use ".XML"
+    let (_records, chunks) = extract_xlsx_records_and_chunks(&p);
+    let chunk_offset = |target_part: &str| -> u64 {
+        let (chunk_text, _) = chunks
+            .iter()
+            .find(|(_, segs)| {
+                segs.iter().any(|s| {
+                    matches!(
+                        s,
+                        LocatorSegment::ArchiveEntry { path }
+                            if path.eq_ignore_ascii_case(target_part)
+                    )
+                })
+            })
+            .expect("pivotCache chunk");
+        chunk_text.find(card).unwrap() as u64
+    };
+    let pos_def = chunk_offset("xl/pivotCache/pivotCacheDefinition1.xml");
+    let pos_rec = chunk_offset("xl/pivotCache/pivotCacheRecords1.xml");
+    let item_def = MaskItem::new(
+        loc(vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("xl/pivotCache/pivotCacheDefinition1.xml"),
+            },
+            LocatorSegment::FileByteRange {
+                start: pos_def,
+                end: pos_def + card.len() as u64,
+            },
+        ]),
+        "global.payment.card",
+        keys.key_id,
+        h_card,
+    );
+    let item_rec = MaskItem::new(
+        loc(vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("xl/pivotCache/pivotCacheRecords1.xml"),
+            },
+            LocatorSegment::FileByteRange {
+                start: pos_rec,
+                end: pos_rec + card.len() as u64,
+            },
+        ]),
+        "global.payment.card",
+        keys.key_id,
+        h_card,
+    );
+    let out = dispatcher.mask_batch(&p, &[item_def, item_rec], &catalog, &keys, &MaskOptions::default());
+    assert!(
+        matches!(out, MaskOutcome::Masked { replaced_count: 2, .. }),
+        "expected Masked with replaced_count=2 for case-differing pivotCache parts, got {out:?}"
+    );
+    assert_zero_raw_bytes_in_all_zip_xml_parts(&p, &[card.as_bytes()]);
+}
+
+#[test]
+fn gate7_f8_docx_del_wrapping_alternate_content_deltext() {
+    let dir = tempdir().unwrap();
+    let catalog = build_catalog();
+    let keys = SingleKeyStore::new();
+    let dispatcher = default_mask_dispatcher();
+
+    let card = "4276-3800-1234-5679";
+    let h_card = value_hmac(&keys.key, &catalog, "global.payment.card", card);
+    let doc = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">
+  <w:body>
+    <w:p>
+      <w:del w:id="1" w:author="Bob">
+        <mc:AlternateContent>
+          <mc:Choice Requires="wps"><w:r><w:delText>{card}</w:delText></w:r></mc:Choice>
+          <mc:Fallback><w:r><w:delText>{card}</w:delText></w:r></mc:Fallback>
+        </mc:AlternateContent>
+      </w:del>
+    </w:p>
+  </w:body>
+</w:document>"#
+    );
+    let p = dir.path().join("del_alt.docx");
+    fs::write(&p, build_zip_bytes(&[("word/document.xml", doc.as_bytes())])).unwrap();
+
+    let chunks = extract_docx_chunks(&p);
+    let pos = chunks[0].0.find(card).unwrap() as u64;
+    let item = MaskItem::new(
+        loc(vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("word/document.xml"),
+            },
+            LocatorSegment::FileByteRange {
+                start: pos,
+                end: pos + card.len() as u64,
+            },
+        ]),
+        "global.payment.card",
+        keys.key_id,
+        h_card,
+    );
+    let out = dispatcher.mask_single(&p, &item, &catalog, &keys, &MaskOptions::default());
+    match out {
+        MaskOutcome::Masked {
+            replaced_count: 1,
+            warnings,
+            ..
+        } => {
+            assert!(warnings.contains(&MaskWarning::TrackedChangesModified {
+                part_path: String::from("word/document.xml"),
+            }));
+        }
+        other => panic!("expected Masked for <w:del><mc:AlternateContent>, got {other:?}"),
+    }
+    assert_zero_raw_bytes_in_all_zip_xml_parts(&p, &[card.as_bytes()]);
+}
+
+#[test]
+fn gate7_review_f1_nested_same_name_fallback_and_choice_without_intermediate_alt() {
+    let dir = tempdir().unwrap();
+    let catalog = build_catalog();
+    let keys = SingleKeyStore::new();
+    let dispatcher = default_mask_dispatcher();
+
+    let card = "4276-3800-1234-5679";
+    let h_card = value_hmac(&keys.key, &catalog, "global.payment.card", card);
+    let item = MaskItem::new(
+        loc(vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("word/document.xml"),
+            },
+            LocatorSegment::FileByteRange {
+                start: 0,
+                end: card.len() as u64,
+            },
+        ]),
+        "global.payment.card",
+        keys.key_id,
+        h_card,
+    );
+
+    // (a) Nested <mc:Fallback> inside <mc:Fallback> without intermediate <mc:AlternateContent>
+    let doc_nested_fb = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">
+  <w:body><w:p>
+    <mc:AlternateContent>
+      <mc:Choice Requires="wps"><w:r><w:t>{card}</w:t></w:r></mc:Choice>
+      <mc:Fallback><mc:Fallback><w:r><w:t>ok</w:t></w:r></mc:Fallback><w:r><w:t>{card}</w:t></w:r></mc:Fallback>
+    </mc:AlternateContent>
+  </w:p></w:body>
+</w:document>"#
+    );
+    let p_fb = dir.path().join("nested_same_fb.docx");
+    fs::write(&p_fb, build_zip_bytes(&[("word/document.xml", doc_nested_fb.as_bytes())])).unwrap();
+    let out_fb = dispatcher.mask_single(&p_fb, &item, &catalog, &keys, &MaskOptions::default());
+    assert!(
+        matches!(out_fb, MaskOutcome::Masked { replaced_count: 1, .. }),
+        "expected Masked for nested <mc:Fallback>, got {out_fb:?}"
+    );
+    assert_zero_raw_bytes_in_all_zip_xml_parts(&p_fb, &[card.as_bytes()]);
+
+    // (b) Nested <mc:Choice> inside skipped secondary <mc:Choice> without intermediate <mc:AlternateContent>
+    let doc_nested_ch = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">
+  <w:body><w:p>
+    <mc:AlternateContent>
+      <mc:Choice Requires="wpg"><w:r><w:t>{card}</w:t></w:r></mc:Choice>
+      <mc:Choice Requires="wps"><mc:Choice Requires="a14"><w:r><w:t>ok</w:t></w:r></mc:Choice><w:r><w:t>{card}</w:t></w:r></mc:Choice>
+      <mc:Fallback><w:r><w:t>{card}</w:t></w:r></mc:Fallback>
+    </mc:AlternateContent>
+  </w:p></w:body>
+</w:document>"#
+    );
+    let p_ch = dir.path().join("nested_same_ch.docx");
+    fs::write(&p_ch, build_zip_bytes(&[("word/document.xml", doc_nested_ch.as_bytes())])).unwrap();
+    let out_ch = dispatcher.mask_single(&p_ch, &item, &catalog, &keys, &MaskOptions::default());
+    assert!(
+        matches!(out_ch, MaskOutcome::Masked { replaced_count: 1, .. }),
+        "expected Masked for nested <mc:Choice>, got {out_ch:?}"
+    );
+    assert_zero_raw_bytes_in_all_zip_xml_parts(&p_ch, &[card.as_bytes()]);
+}
+
+#[test]
+fn gate7_review_f2_xlsx_pivot_cache_merges_mixed_case_batch_locators() {
+    let dir = tempdir().unwrap();
+    let catalog = build_catalog();
+    let keys = SingleKeyStore::new();
+    let dispatcher = default_mask_dispatcher();
+
+    let card1 = "4276-3800-1234-5679";
+    let card2 = "4111-1111-1111-1111";
+    let h1 = value_hmac(&keys.key, &catalog, "global.payment.card", card1);
+    let h2 = value_hmac(&keys.key, &catalog, "global.payment.card", card2);
+
+    let pc_def = format!(
+        r#"<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cacheFields count="1"><cacheField name="Card"><sharedItems><s v="{card1}"/><s v="{card2}"/></sharedItems></cacheField></cacheFields></pivotCacheDefinition>"#
+    );
+    let p = dir.path().join("pivot_mixed_case_batch.xlsx");
+    fs::write(
+        &p,
+        build_zip_bytes(&[
+            ("xl/workbook.xml", br#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets><sheet name="Data" sheetId="1"/></sheets></workbook>"#),
+            ("xl/worksheets/sheet1.xml", br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>ok</t></is></c></row></sheetData></worksheet>"#),
+            ("xl/pivotCache/pivotCacheDefinition1.XML", pc_def.as_bytes()),
+        ]),
+    )
+    .unwrap();
+
+    let (_records, chunks) = extract_xlsx_records_and_chunks(&p);
+    let (chunk_text, _) = chunks
+        .iter()
+        .find(|(_, segs)| {
+            segs.iter().any(|s| {
+                matches!(
+                    s,
+                    LocatorSegment::ArchiveEntry { path }
+                        if path.eq_ignore_ascii_case("xl/pivotCache/pivotCacheDefinition1.xml")
+                )
+            })
+        })
+        .expect("pivotCache chunk");
+    let pos1 = chunk_text.find(card1).unwrap() as u64;
+    let pos2 = chunk_text.find(card2).unwrap() as u64;
+
+    // Two items in the same batch pointing to the same part with different casing
+    let item1 = MaskItem::new(
+        loc(vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("xl/pivotCache/pivotCacheDefinition1.xml"),
+            },
+            LocatorSegment::FileByteRange {
+                start: pos1,
+                end: pos1 + card1.len() as u64,
+            },
+        ]),
+        "global.payment.card",
+        keys.key_id,
+        h1,
+    );
+    let item2 = MaskItem::new(
+        loc(vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("xl/pivotCache/pivotCacheDefinition1.XML"),
+            },
+            LocatorSegment::FileByteRange {
+                start: pos2,
+                end: pos2 + card2.len() as u64,
+            },
+        ]),
+        "global.payment.card",
+        keys.key_id,
+        h2,
+    );
+
+    let out = dispatcher.mask_batch(&p, &[item1, item2], &catalog, &keys, &MaskOptions::default());
+    assert!(
+        matches!(out, MaskOutcome::Masked { replaced_count: 2, .. }),
+        "expected Masked with replaced_count=2 when batch mixes casing for same pivotCache part, got {out:?}"
+    );
+    assert_zero_raw_bytes_in_all_zip_xml_parts(&p, &[card1.as_bytes(), card2.as_bytes()]);
+}
+
+#[test]
+fn gate7_review_f3_xlsx_overlapping_mixed_case_aux_locators_aborts() {
+    let dir = tempdir().unwrap();
+    let card_det = cbor_detector(
+        "global.payment.card",
+        r"\d{4}[- ]\d{4}[- ]\d{4}[- ]\d{4}",
+        &BoundaryRule::symmetric(BoundarySpec::Digit),
+        Normalizer::DigitsOnly,
+        &[ValidatorSpec::NotDegenerate, ValidatorSpec::Luhn],
+        MaskConfig::preserve_format(4, 4, '*'),
+    );
+    let inner_det = cbor_detector(
+        "custom.mid_digits",
+        r"3800",
+        &BoundaryRule::symmetric(BoundarySpec::Digit),
+        Normalizer::Raw,
+        &[],
+        MaskConfig::keep_first(1, 'X'),
+    );
+    let catalog = build_signed_pack(&[card_det, inner_det]);
+    let keys = SingleKeyStore::new();
+    let dispatcher = default_mask_dispatcher();
+
+    let card = "4276-3800-1234-5679";
+    let h_card = value_hmac(&keys.key, &catalog, "global.payment.card", card);
+    let h_mid = value_hmac(&keys.key, &catalog, "custom.mid_digits", "3800");
+
+    let pc_def = format!(
+        r#"<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cacheFields count="1"><cacheField name="Card"><sharedItems><s v="{card}"/></sharedItems></cacheField></cacheFields></pivotCacheDefinition>"#
+    );
+    let raw_zip = build_zip_bytes(&[
+        ("xl/workbook.xml", br#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets><sheet name="Data" sheetId="1"/></sheets></workbook>"#),
+        ("xl/worksheets/sheet1.xml", br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>ok</t></is></c></row></sheetData></worksheet>"#),
+        ("xl/pivotCache/pivotCacheDefinition1.XML", pc_def.as_bytes()),
+    ]);
+    let p = dir.path().join("pivot_overlap_mixed_case.xlsx");
+    fs::write(&p, &raw_zip).unwrap();
+
+    let (_records, chunks) = extract_xlsx_records_and_chunks(&p);
+    let (chunk_text, _) = chunks
+        .iter()
+        .find(|(_, segs)| {
+            segs.iter().any(|s| {
+                matches!(
+                    s,
+                    LocatorSegment::ArchiveEntry { path }
+                        if path.eq_ignore_ascii_case("xl/pivotCache/pivotCacheDefinition1.xml")
+                )
+            })
+        })
+        .expect("pivotCache chunk");
+    let card_pos = chunk_text.find(card).unwrap() as u64;
+    let mid_pos = chunk_text.find("3800").unwrap() as u64;
+
+    // 1. Identical overlapping spans with different path casing -> AbortedOverlappingLocators
+    let dup_lower = MaskItem::new(
+        loc(vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("xl/pivotCache/pivotCacheDefinition1.xml"),
+            },
+            LocatorSegment::FileByteRange {
+                start: card_pos,
+                end: card_pos + card.len() as u64,
+            },
+        ]),
+        "global.payment.card",
+        keys.key_id,
+        h_card,
+    );
+    let dup_upper = MaskItem::new(
+        loc(vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("xl/pivotCache/pivotCacheDefinition1.XML"),
+            },
+            LocatorSegment::FileByteRange {
+                start: card_pos,
+                end: card_pos + card.len() as u64,
+            },
+        ]),
+        "global.payment.card",
+        keys.key_id,
+        h_card,
+    );
+    let out_dup = dispatcher.mask_batch(
+        &p,
+        &[dup_lower.clone(), dup_upper],
+        &catalog,
+        &keys,
+        &MaskOptions::default(),
+    );
+    assert_eq!(out_dup, MaskOutcome::AbortedOverlappingLocators);
+    assert_eq!(fs::read(&p).unwrap(), raw_zip);
+
+    // 2. Nested overlapping spans (card 0..19 on .xml, mid-digits 5..9 on .XML) -> AbortedOverlappingLocators
+    let nested_upper = MaskItem::new(
+        loc(vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("xl/pivotCache/pivotCacheDefinition1.XML"),
+            },
+            LocatorSegment::FileByteRange {
+                start: mid_pos,
+                end: mid_pos + 4,
+            },
+        ]),
+        "custom.mid_digits",
+        keys.key_id,
+        h_mid,
+    );
+    let out_nested = dispatcher.mask_batch(
+        &p,
+        &[dup_lower, nested_upper],
+        &catalog,
+        &keys,
+        &MaskOptions::default(),
+    );
+    assert_eq!(out_nested, MaskOutcome::AbortedOverlappingLocators);
+    assert_eq!(fs::read(&p).unwrap(), raw_zip);
 }

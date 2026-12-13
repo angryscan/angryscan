@@ -53,11 +53,15 @@ pub(super) fn process_pivot_cache_parts(
         def_data.push((def_entry, def_bytes, is_olap));
     }
 
+    let aux_by_lower = super::merge_aux_targets_by_lower(aux_targets)?;
+
     let mut replaced_count = 0usize;
     let mut modified_record_defs_lower: BTreeSet<String> = BTreeSet::new();
 
     for rec_entry in &rec_entries {
-        let explicit = aux_targets.get(&rec_entry.name).map_or(&[][..], Vec::as_slice);
+        let explicit = aux_by_lower
+            .get(&rec_entry.name.to_ascii_lowercase())
+            .map_or(&[][..], Vec::as_slice);
         let paired_def_lower = pair_definition_for_records(&rec_entry.name)
             .map(|p| p.to_ascii_lowercase());
         let is_olap_external = paired_def_lower
@@ -89,7 +93,9 @@ pub(super) fn process_pivot_cache_parts(
     }
 
     for (def_entry, def_bytes, is_olap_external) in &def_data {
-        let explicit = aux_targets.get(&def_entry.name).map_or(&[][..], Vec::as_slice);
+        let explicit = aux_by_lower
+            .get(&def_entry.name.to_ascii_lowercase())
+            .map_or(&[][..], Vec::as_slice);
         let force_refresh_on_load =
             modified_record_defs_lower.contains(&def_entry.name.to_ascii_lowercase());
         let (maybe_new, rep_cnt) = rewrite_pivot_cache_definition(

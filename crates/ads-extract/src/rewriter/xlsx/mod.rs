@@ -35,7 +35,27 @@ use worksheet::{
 const XLSX_REWRITER_EXTENSIONS: &[&str] = &["xlsx", "xlsm", "xltx", "xltm"];
 
 pub(super) type CellTargetsMap = BTreeMap<String, BTreeMap<(u32, u32), Vec<usize>>>;
-pub(super) type AuxTargetsMap = BTreeMap<String, Vec<(usize, u64, u64)>>;
+pub(super) type AuxSpanList = Vec<(usize, u64, u64)>;
+pub(super) type AuxTargetsMap = BTreeMap<String, AuxSpanList>;
+pub(super) type AuxTargetsLowerMap = HashMap<String, AuxSpanList>;
+
+pub(super) fn merge_aux_targets_by_lower(
+    aux_targets: &AuxTargetsMap,
+) -> RewriteResult<AuxTargetsLowerMap> {
+    let mut aux_by_lower: AuxTargetsLowerMap = HashMap::with_capacity(aux_targets.len());
+    for (k, v) in aux_targets {
+        aux_by_lower
+            .entry(k.to_ascii_lowercase())
+            .or_default()
+            .extend_from_slice(v);
+    }
+    for ranges in aux_by_lower.values() {
+        if has_overlapping_u64_ranges(ranges.iter().map(|&(_, s, e)| (s, e))) {
+            return abort_rewrite(MaskOutcome::AbortedOverlappingLocators);
+        }
+    }
+    Ok(aux_by_lower)
+}
 
 /// Surgical streaming transactional rewriter for `XLSX` packages (`xl/`).
 ///
@@ -177,10 +197,8 @@ impl FormatRewriter for XlsxFormatRewriter {
             }
         }
 
-        for ranges in aux_targets.values() {
-            if has_overlapping_u64_ranges(ranges.iter().map(|&(_, s, e)| (s, e))) {
-                return MaskOutcome::AbortedOverlappingLocators;
-            }
+        if let Err(outcome) = merge_aux_targets_by_lower(&aux_targets) {
+            return *outcome;
         }
 
         TransactionalMasker::run_transactional_rewrite(
@@ -344,10 +362,7 @@ fn rewrite_comments_and_revisions_parts(
     modified_parts: &mut BTreeMap<String, Vec<u8>>,
     warnings: &mut Vec<MaskWarning>,
 ) -> RewriteResult<usize> {
-    let aux_by_lower: HashMap<String, &[(usize, u64, u64)]> = aux_targets
-        .iter()
-        .map(|(k, v)| (k.to_ascii_lowercase(), v.as_slice()))
-        .collect();
+    let aux_by_lower = merge_aux_targets_by_lower(aux_targets)?;
 
     let mut replaced_count = 0usize;
     for entry in archive.entries() {
@@ -367,8 +382,7 @@ fn rewrite_comments_and_revisions_parts(
         }
         let explicit = aux_by_lower
             .get(&entry.name.to_ascii_lowercase())
-            .copied()
-            .unwrap_or(&[]);
+            .map_or(&[][..], Vec::as_slice);
         let xml_bytes = read_zip_entry_bytes(archive, entry)?;
         let (maybe_rewritten, aux_replaced) = rewrite_xlsx_comments_or_revisions(
             &entry.name,

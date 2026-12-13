@@ -101,6 +101,7 @@ fn verify_no_raw_pii_in_fallback(
     part_path: &str,
     sub_events: &[Event<'static>],
     in_paragraph: bool,
+    in_deletion: bool,
     targets: &[&PreparedTarget<'_>],
     options: &MaskOptions<'_>,
 ) -> RewriteResult<()> {
@@ -152,7 +153,7 @@ fn verify_no_raw_pii_in_fallback(
         }
     }
 
-    let post_parsed = parse_docx_events_canonical(sub_events, true, in_paragraph)?;
+    let post_parsed = parse_docx_events_canonical(sub_events, true, in_paragraph, in_deletion)?;
     let (rem, saw_unverified) = find_all_verified_matches_in_text(
         &post_parsed.canonical,
         false,
@@ -174,11 +175,12 @@ fn rewrite_single_fallback(
     part_path: &str,
     sub_events: &[Event<'static>],
     in_paragraph: bool,
+    in_deletion: bool,
     choice_hmac_counts: &HashMap<[u8; 32], usize>,
     unique_choice_targets: &[&PreparedTarget<'_>],
     options: &MaskOptions<'_>,
 ) -> RewriteResult<FallbackSliceOutput> {
-    let fb_parsed = parse_docx_events_canonical(sub_events, true, in_paragraph)?;
+    let fb_parsed = parse_docx_events_canonical(sub_events, true, in_paragraph, in_deletion)?;
     let (fb_matches, saw_unverified) = find_all_verified_matches_in_text(
         &fb_parsed.canonical,
         false,
@@ -266,6 +268,7 @@ fn rewrite_single_fallback(
         part_path,
         &rewritten_sub,
         in_paragraph,
+        in_deletion,
         unique_choice_targets,
         options,
     )?;
@@ -294,6 +297,7 @@ pub(super) fn rewrite_alt_fallbacks(
                 part_path,
                 sub_events,
                 fb.in_paragraph,
+                fb.in_deletion,
                 &choice_hmac_counts,
                 &unique_choice_targets,
                 options,
@@ -315,7 +319,7 @@ pub(super) fn rewrite_alt_fallbacks(
 pub(super) fn propagate_fallback_hyperlink_rids(
     part_path: &str,
     hyperlinks: &[HyperlinkNodeInfo],
-    choice_hyperlink_alt: &HashMap<usize, usize>,
+    choice_hyperlink_alt: &HashMap<usize, BTreeSet<usize>>,
     hyperlink_rid_updates: &HashMap<usize, String>,
     fallback_rewrites: &mut HashMap<usize, FallbackRewriteResult>,
 ) -> RewriteResult<()> {
@@ -325,16 +329,18 @@ pub(super) fn propagate_fallback_hyperlink_rids(
 
     let mut remaps_by_alt: HashMap<usize, HashMap<String, String>> = HashMap::new();
     for (&h_occ, new_rid) in hyperlink_rid_updates {
-        if let Some(&alt_id) = choice_hyperlink_alt.get(&h_occ)
+        if let Some(alt_ids) = choice_hyperlink_alt.get(&h_occ)
             && let Some(h_info) = hyperlinks.get(h_occ)
         {
-            let map = remaps_by_alt.entry(alt_id).or_default();
-            if let Some(prev) = map.insert(h_info.r_id.clone(), new_rid.clone())
-                && prev != *new_rid
-            {
-                return abort_rewrite(MaskOutcome::AbortedUnsupportedAlternateContent(format!(
-                    "conflicting shared hyperlink rId remaps in mc:AlternateContent of {part_path}"
-                )));
+            for &alt_id in alt_ids {
+                let map = remaps_by_alt.entry(alt_id).or_default();
+                if let Some(prev) = map.insert(h_info.r_id.clone(), new_rid.clone())
+                    && prev != *new_rid
+                {
+                    return abort_rewrite(MaskOutcome::AbortedUnsupportedAlternateContent(format!(
+                        "conflicting shared hyperlink rId remaps in mc:AlternateContent of {part_path}"
+                    )));
+                }
             }
         }
     }

@@ -203,8 +203,10 @@ pub(super) fn process_docx_hyperlinks_rels(
                 let is_empty = matches!(ev, Event::Empty(_));
                 let (rel_id, target_val) = extract_rel_id_and_target(s, dec)?;
                 if let (Some(id), Some(target)) = (rel_id, target_val)
-                    && target.len() >= 7
-                    && target[..7].eq_ignore_ascii_case("mailto:")
+                    && target
+                        .as_bytes()
+                        .get(..7)
+                        .is_some_and(|p| p.eq_ignore_ascii_case(b"mailto:"))
                 {
                     let all_occs = all_occs_by_rid.get(id.as_str()).map_or(&[][..], Vec::as_slice);
                     let masked_occs = masked_occs_by_rid
