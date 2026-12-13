@@ -1,27 +1,30 @@
 //! `ScanStore` (`ResultSink` implementation, `open_for_resume`, and state exports).
 
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ads_mem::{MemoryGovernor, MemoryProfile, PoolKind};
 use ads_sink::{
-    DiscoveryStats, FindingRecord, GiantFileCheckpoint, IncrementalBaseline, ObjectScanSummary,
-    ObjectStatus, ResultSink, ResumeState, ScanLifecycleState, ScanProgressSnapshot, ScanSummary,
-    SinkError, TelemetryTracker, WorkerResultWriter,
+    CountBytes, DiscoveryStats, FindingRecord, GiantFileCheckpoint, IncrementalBaseline,
+    ObjectScanSummary, ObjectStatus, ResultSink, ResumeState, ScanLifecycleState,
+    ScanProgressSnapshot, ScanSummary, SinkError, TelemetryTracker, WorkerResultWriter,
+    compute_byte_progress_ratio,
 };
 use ads_types::{Hmac256, PluginFaultSummary, SourceFingerprint};
 use arc_swap::ArcSwap;
+use fs4::fs_std::FileExt;
 
 use crate::distinct::{
-    DistinctIndexSummary, StoredDistinctValue, WorkerDistinctState, cleanup_runs_dir,
-    iter_distinct_values_in_dir, lookup_distinct_value_in_dir, merge_runs_to_distinct,
-    read_distinct_index, read_distinct_partition_in_dir, rebuild_all_runs_from_runtime,
+    DistinctIndexSummary, DistinctStreamError, DistinctValueStream, StoredDistinctValue,
+    WorkerDistinctState, cleanup_runs_dir, iter_distinct_values_in_dir,
+    lookup_distinct_value_in_dir, merge_runs_to_distinct, read_distinct_index,
+    read_distinct_partition_in_dir, rebuild_all_runs_from_runtime,
     reconcile_distinct_and_runs_on_resume, sync_dir, verify_distinct_store_intact,
 };
-use crate::index::persist::try_load_index_from_dir;
+use crate::index::persist::{try_load_index_from_dir, try_update_manifest_wal_valid_len};
 use crate::index::{IndexSnapshot, LiveIndexBuilder};
 use crate::meta::{
     SCAN_META_SCHEMA_VERSION, ScanMeta, ScanStoreConfig, normalize_distinct_spill_threshold,
@@ -53,6 +56,58 @@ fn count_indexed_rows(records: &[WalRecord]) -> usize {
         }
     }
     count
+}
+
+struct ObjectAggregateCounts {
+    affected_objects: u64,
+    clean_objects: u64,
+    skipped_objects: u64,
+    errored_objects: u64,
+    total_occurrences: u64,
+    completed_scanned: CountBytes,
+    skipped_during_scan: CountBytes,
+    errored_during_scan: CountBytes,
+}
+
+fn collect_object_counts(runtime: &RuntimeState) -> ObjectAggregateCounts {
+    let mut counts = ObjectAggregateCounts {
+        affected_objects: 0,
+        clean_objects: 0,
+        skipped_objects: 0,
+        errored_objects: 0,
+        total_occurrences: 0,
+        completed_scanned: CountBytes::ZERO,
+        skipped_during_scan: CountBytes::ZERO,
+        errored_during_scan: CountBytes::ZERO,
+    };
+
+    for object_id in runtime.completed_uri_to_id.values() {
+        if let Some(summary) = runtime.completed_objects.get(object_id) {
+            match summary.status {
+                ObjectStatus::Affected => {
+                    counts.affected_objects = counts.affected_objects.saturating_add(1);
+                    counts.completed_scanned.add(summary.total_bytes);
+                }
+                ObjectStatus::Clean => {
+                    counts.clean_objects = counts.clean_objects.saturating_add(1);
+                    counts.completed_scanned.add(summary.total_bytes);
+                }
+                ObjectStatus::Skipped => {
+                    counts.skipped_objects = counts.skipped_objects.saturating_add(1);
+                    counts.skipped_during_scan.add(summary.total_bytes);
+                }
+                ObjectStatus::Errored => {
+                    counts.errored_objects = counts.errored_objects.saturating_add(1);
+                    counts.errored_during_scan.add(summary.total_bytes);
+                }
+            }
+            counts.total_occurrences = counts
+                .total_occurrences
+                .saturating_add(summary.occurrence_count);
+        }
+    }
+
+    counts
 }
 
 fn validate_scan_ulid(scan_ulid: &str) -> Result<(), SinkError> {
@@ -136,6 +191,8 @@ impl ScanStore {
             include_raw_values: config.include_raw_values,
             detector_manifest: config.detector_manifest,
             distinct_spill_threshold_bytes,
+            untrusted_packs_allowed: config.untrusted_packs_allowed,
+            untrusted_pack_ids: config.untrusted_pack_ids,
         };
         ScanMeta::write_atomic(&scan_dir, &meta)?;
 
@@ -460,6 +517,69 @@ impl ScanStore {
         Ok(())
     }
 
+    /// Appends a [`WalRecord::RemediationEvent`] to `ledger/wal.seg` under a cross-process
+    /// `fs4` file lock without modifying `meta.json`, updating `index/manifest.json` only
+    /// when its `wal_valid_len` matches the pre-append valid WAL prefix.
+    pub fn append_remediation_event(
+        scan_dir: impl AsRef<Path>,
+        event: RemediationEvent,
+    ) -> Result<(), SinkError> {
+        let scan_dir = scan_dir.as_ref();
+        let ledger_dir = scan_dir.join("ledger");
+        if !ledger_dir.is_dir() {
+            return Err(SinkError::Io(format!(
+                "scan ledger directory does not exist: {}",
+                ledger_dir.display()
+            )));
+        }
+        let meta_path = scan_dir.join("meta.json");
+        if !meta_path.is_file() {
+            return Err(SinkError::Io(format!(
+                "scan meta.json does not exist: {}",
+                meta_path.display()
+            )));
+        }
+
+        let lock_path = ledger_dir.join(".wal.lock");
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        FileExt::lock_exclusive(&lock_file)?;
+
+        let result = (|| -> Result<(), SinkError> {
+            let wal_path = ledger_dir.join("wal.seg");
+            let replay = replay_wal_and_truncate(&wal_path)?;
+            let prev_wal_valid_len = replay.valid_len;
+
+            let new_wal_valid_len = {
+                let mut wal = WalWriter::open_append(&wal_path)?;
+                wal.append(&WalRecord::RemediationEvent {
+                    object_id: event.object_id,
+                    source_uri: event.source_uri,
+                    new_fingerprint: event.new_fingerprint,
+                    replaced_count: event.replaced_count,
+                    timestamp_ns: event.timestamp_ns,
+                })?;
+                wal.sync()?;
+                wal.valid_len()
+            };
+
+            try_update_manifest_wal_valid_len(
+                &scan_dir.join("index"),
+                prev_wal_valid_len,
+                new_wal_valid_len,
+            )?;
+            Ok(())
+        })();
+
+        let _ = FileExt::unlock(&lock_file);
+        drop(lock_file);
+        result
+    }
+
     /// Returns all replayed/recorded remediation events.
     #[must_use]
     pub fn remediation_events(&self) -> Vec<RemediationEvent> {
@@ -469,6 +589,89 @@ impl ScanStore {
             .unwrap_or_else(PoisonError::into_inner)
             .remediation_events
             .clone()
+    }
+
+    /// Returns a complete [`ScanSummary`] for both live and `open_readonly` stores.
+    #[must_use]
+    pub fn scan_summary(&self) -> ScanSummary {
+        let lifecycle_status = self.meta().status;
+        let snapshot = self.inner.telemetry.snapshot();
+        let runtime = self
+            .inner
+            .runtime
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let counts = collect_object_counts(&runtime);
+        let plugin_faults: Vec<PluginFaultSummary> =
+            runtime.plugin_faults.values().cloned().collect();
+
+        let (stats, byte_progress_ratio) =
+            if !self.inner.readonly && snapshot.stats != DiscoveryStats::default() {
+                (snapshot.stats, snapshot.byte_progress_ratio)
+            } else {
+                let mut restored = runtime.discovery_stats.unwrap_or_else(|| DiscoveryStats {
+                    discovery_finished: matches!(lifecycle_status, ScanLifecycleState::Completed),
+                    ..DiscoveryStats::default()
+                });
+                if restored.completed_scanned.count < counts.completed_scanned.count {
+                    restored.completed_scanned = counts.completed_scanned;
+                }
+                if restored.skipped_during_scan.count < counts.skipped_during_scan.count {
+                    restored.skipped_during_scan = counts.skipped_during_scan;
+                }
+                if restored.errored_during_scan.count < counts.errored_during_scan.count {
+                    restored.errored_during_scan = counts.errored_during_scan;
+                }
+                let terminal = restored
+                    .completed_scanned
+                    .saturating_add(restored.skipped_during_scan)
+                    .saturating_add(restored.errored_during_scan);
+                if restored.selected_for_scan.count < terminal.count {
+                    restored.selected_for_scan = terminal;
+                }
+                let min_discovered = restored
+                    .selected_for_scan
+                    .saturating_add(restored.skipped_pre_scan);
+                if restored.discovered_total.count < min_discovered.count {
+                    restored.discovered_total = min_discovered;
+                }
+                let ratio = compute_byte_progress_ratio(&restored, &[]);
+                (restored, ratio)
+            };
+
+        ScanSummary {
+            stats,
+            affected_objects: counts.affected_objects,
+            clean_objects: counts.clean_objects,
+            skipped_objects: counts.skipped_objects,
+            errored_objects: counts.errored_objects,
+            total_occurrences: counts.total_occurrences,
+            plugin_faults,
+            byte_progress_ratio,
+        }
+    }
+
+    /// Returns the persisted [`DiscoveryStats`] snapshot from `WalRecord::DiscoveryCheckpoint`, if any.
+    #[must_use]
+    pub fn discovery_stats(&self) -> Option<DiscoveryStats> {
+        self.inner
+            .runtime
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .discovery_stats
+    }
+
+    /// Returns deterministically aggregated [`PluginFaultSummary`] entries sorted by `plugin_id`.
+    #[must_use]
+    pub fn plugin_faults(&self) -> Vec<PluginFaultSummary> {
+        self.inner
+            .runtime
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .plugin_faults
+            .values()
+            .cloned()
+            .collect()
     }
 
     /// Appends a [`WalRecord::DiscoveryCheckpoint`] to `ledger/wal.seg`.
@@ -633,6 +836,18 @@ impl ScanStore {
     /// Iterates all [`StoredDistinctValue`] entries across all 64 `distinct/p{00..63}.seg` partitions.
     pub fn iter_distinct_values(&self) -> Result<Vec<StoredDistinctValue>, SinkError> {
         iter_distinct_values_in_dir(&self.inner.distinct_dir)
+    }
+
+    /// Streams [`StoredDistinctValue`] entries across all 64 `distinct/p{00..63}.seg` partitions
+    /// in O(1) RAM, returning [`DistinctStreamError::NotFinalized`] when the scan is not completed
+    /// or any partition file is absent.
+    pub fn iter_distinct_values_streaming(
+        &self,
+    ) -> Result<DistinctValueStream, DistinctStreamError> {
+        if self.meta().status != ScanLifecycleState::Completed {
+            return Err(DistinctStreamError::NotFinalized);
+        }
+        DistinctValueStream::open(&self.inner.distinct_dir)
     }
 
     /// Reads summary metadata from `distinct/index.bin`.
@@ -832,32 +1047,15 @@ impl ResultSink for ScanStore {
             .runtime
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-
-        let mut affected_objects = 0u64;
-        let mut clean_objects = 0u64;
-        let mut skipped_objects = 0u64;
-        let mut errored_objects = 0u64;
-        let mut total_occurrences = 0u64;
-
-        for object_id in runtime.completed_uri_to_id.values() {
-            if let Some(summary) = runtime.completed_objects.get(object_id) {
-                match summary.status {
-                    ObjectStatus::Affected => affected_objects = affected_objects.saturating_add(1),
-                    ObjectStatus::Clean => clean_objects = clean_objects.saturating_add(1),
-                    ObjectStatus::Skipped => skipped_objects = skipped_objects.saturating_add(1),
-                    ObjectStatus::Errored => errored_objects = errored_objects.saturating_add(1),
-                }
-                total_occurrences = total_occurrences.saturating_add(summary.occurrence_count);
-            }
-        }
+        let counts = collect_object_counts(&runtime);
 
         Ok(ScanSummary {
             stats: snapshot.stats,
-            affected_objects,
-            clean_objects,
-            skipped_objects,
-            errored_objects,
-            total_occurrences,
+            affected_objects: counts.affected_objects,
+            clean_objects: counts.clean_objects,
+            skipped_objects: counts.skipped_objects,
+            errored_objects: counts.errored_objects,
+            total_occurrences: counts.total_occurrences,
             plugin_faults: runtime.plugin_faults.values().cloned().collect(),
             byte_progress_ratio: snapshot.byte_progress_ratio,
         })

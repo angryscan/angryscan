@@ -258,6 +258,8 @@ fn run_scan_and_collect(
         include_raw_values: false,
         distinct_spill_threshold_bytes: 64 * 1024,
         detector_manifest: manifest,
+        untrusted_packs_allowed: false,
+        untrusted_pack_ids: Vec::new(),
     };
 
     let governor = make_balanced_governor();

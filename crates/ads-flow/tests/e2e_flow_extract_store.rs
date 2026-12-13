@@ -285,6 +285,8 @@ fn make_store_config(
         include_raw_values: false,
         distinct_spill_threshold_bytes,
         detector_manifest: manifest_from_plan(plan),
+        untrusted_packs_allowed: false,
+        untrusted_pack_ids: Vec::new(),
     }
 }
 

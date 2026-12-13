@@ -21,8 +21,8 @@ pub use analytics::{
 };
 
 pub use distinct::{
-    DISTINCT_PARTITIONS, DistinctIndexSummary, DistinctPartitionMeta, StoredDistinctValue,
-    distinct_partition,
+    DISTINCT_PARTITIONS, DistinctIndexSummary, DistinctPartitionMeta, DistinctStreamError,
+    DistinctValueStream, StoredDistinctValue, distinct_partition,
 };
 pub use index::{
     DirCounters, DirNode, DirRegistry, FrozenSegment, INDEX_MANIFEST_SCHEMA_VERSION, IndexManifest,

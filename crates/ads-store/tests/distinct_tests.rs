@@ -68,6 +68,8 @@ fn make_config(spill_threshold_bytes: usize) -> ScanStoreConfig {
                 normalizer_version: 1,
             },
         ],
+        untrusted_packs_allowed: false,
+        untrusted_pack_ids: Vec::new(),
     }
 }
 

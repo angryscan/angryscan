@@ -541,6 +541,7 @@ pub(crate) fn iter_distinct_values_in_dir(
 }
 
 /// Streaming forward reader over a single sorted `distinct/p{partition:02}.seg` partition.
+#[derive(Debug)]
 pub(crate) struct DistinctPartitionStream {
     reader: BufReader<File>,
     remaining_entries: u64,
