@@ -66,9 +66,12 @@ pub enum TopCommand {
 
 /// Executes the parsed CLI command and returns a typed [`std::process::ExitCode`].
 pub fn execute(cli: Cli) -> CmdResult {
+    let policy = crate::terminal::TerminalPolicy::detect(cli.global.quiet);
+    crate::signals::SignalController::global().configure_terminal(policy);
+
     let global = &cli.global;
     match cli.command {
-        TopCommand::Scan(args) => execute_scan(global, &args),
+        TopCommand::Scan(args) => execute_scan(global, &args, policy),
         TopCommand::Scans(args) => execute_scans(global, args),
         TopCommand::Export(args) => execute_export(global, &args),
         TopCommand::Reveal(args) => execute_reveal(global, &args),

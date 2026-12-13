@@ -5,3 +5,5 @@
 pub mod commands;
 pub mod corpus;
 pub mod l1_gate;
+pub mod signals;
+pub mod terminal;

@@ -6,12 +6,14 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use ads_app::{
     ExportFormat, FsDiscoveryConfig, IncrementalMode, JobConfig, Localizer, ReadPlan,
-    ResumeScanOptions, ScanOutputTarget, ScanRunOutcome, ScanSource, Severity, StartScanOptions,
-    StreamExportFormat, Workspace, resume_scan, start_scan,
+    ResumeScanOptions, ScanLifecycleState, ScanOutputTarget, ScanRunOutcome, ScanSession,
+    ScanSource, Severity, StartScanOptions, StreamExportFormat, Workspace, resume_scan, start_scan,
 };
 use ads_store::ScanStore;
 use clap::Args;
@@ -22,6 +24,19 @@ use crate::commands::common::{
     format_lifecycle_status, localize_and_emit_app_hint, localize_config_error,
     open_workspace, open_workspace_store, print_json, resolve_localizer,
 };
+use crate::signals::{SignalController, StartingScanGuard};
+use crate::terminal::{TerminalPolicy, consume_scan_events};
+
+/// Clean scan completion (no findings `>= --fail-on`, no strict-mode errors).
+pub const EXIT_OK: u8 = 0;
+/// Fatal configuration, key, runtime, or finalization error.
+pub const EXIT_ERROR: u8 = 1;
+/// Findings reached or exceeded `--fail-on`.
+pub const EXIT_FINDINGS: u8 = 2;
+/// `--strict-errors` enabled and at least one object errored without `--fail-on` triggering.
+pub const EXIT_STRICT_ERRORS: u8 = 3;
+/// Interrupted by `SIGINT` or `SIGTERM`.
+pub const EXIT_INTERRUPTED: u8 = 130;
 
 /// Arguments for `angryscan scan`.
 #[derive(Debug, Args)]
@@ -137,7 +152,7 @@ struct ScanSummaryJson<'a> {
 }
 
 /// Executes `angryscan scan`.
-pub fn execute_scan(global: &GlobalArgs, args: &ScanArgs) -> CmdResult {
+pub fn execute_scan(global: &GlobalArgs, args: &ScanArgs, policy: TerminalPolicy) -> CmdResult {
     let store = open_workspace_store(global)?;
     let pre_localizer = resolve_localizer(global, Some(&store));
 
@@ -162,18 +177,33 @@ pub fn execute_scan(global: &GlobalArgs, args: &ScanArgs) -> CmdResult {
     let workspace = open_workspace(global, &args.pack_opts, effective_profile, init_dirs)?;
     let localizer = workspace.localizer();
 
+    let signals = SignalController::global();
+    if signals.was_interrupted() {
+        return Ok(ExitCode::from(EXIT_INTERRUPTED));
+    }
+
     let started = Instant::now();
-    let outcome = if let Some(scan_ulid) = &args.resume {
-        run_resume(&workspace, args, scan_ulid)?
+    let outcome_res = if let Some(scan_ulid) = &args.resume {
+        run_resume(&workspace, args, scan_ulid, policy, signals)
     } else {
         if workspace.plan().detector_count() == 0 {
             return Err(Box::new(SimpleError(
                 localizer.t("cli-error-no-packs-found"),
             )));
         }
-        run_new_scan(&workspace, args, job.as_ref(), stream_format)?
+        run_new_scan(&workspace, args, job.as_ref(), stream_format, policy, signals)
     };
     let elapsed = started.elapsed();
+
+    let outcome = match outcome_res {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            if signals.was_interrupted() {
+                return Ok(ExitCode::from(EXIT_INTERRUPTED));
+            }
+            return Err(err);
+        }
+    };
 
     if !streaming_to_stdout {
         print_scan_outcome(&workspace, &outcome, elapsed, global.json)?;
@@ -185,11 +215,15 @@ pub fn execute_scan(global: &GlobalArgs, args: &ScanArgs) -> CmdResult {
         .or_else(|| job.as_ref().and_then(|j| j.fail_on));
     let effective_strict_errors = args.strict_errors || job.as_ref().is_some_and(|j| j.strict_errors);
 
-    Ok(compute_scan_exit_code(
-        &outcome,
+    let code = resolve_scan_exit_code(
+        signals.was_interrupted(),
+        matches!(outcome.final_state, ScanLifecycleState::Failed),
+        outcome.max_severity,
         effective_fail_on,
         effective_strict_errors,
-    ))
+        outcome.errored_objects,
+    );
+    Ok(ExitCode::from(code))
 }
 
 fn parse_stream_format(
@@ -218,6 +252,8 @@ fn run_resume(
     workspace: &Workspace,
     args: &ScanArgs,
     scan_ulid: &str,
+    policy: TerminalPolicy,
+    signals: &SignalController,
 ) -> Result<ScanRunOutcome, Box<dyn Error>> {
     let options = ResumeScanOptions {
         retry_errors: args.retry_errors,
@@ -228,11 +264,10 @@ fn run_resume(
         cpu_threads: map_threads(args.threads),
         ..ResumeScanOptions::default()
     };
+    let starting_guard = signals.begin_starting_scan();
     let session = resume_scan(workspace, scan_ulid, options)
         .map_err(|err| localize_and_emit_app_hint(err, workspace.localizer()))?;
-    session
-        .wait()
-        .map_err(|err| localize_and_emit_app_hint(err, workspace.localizer()))
+    await_session_with_ux(session, workspace, policy, signals, starting_guard)
 }
 
 fn run_new_scan(
@@ -240,6 +275,8 @@ fn run_new_scan(
     args: &ScanArgs,
     job: Option<&JobConfig>,
     stream_format: Option<StreamExportFormat>,
+    policy: TerminalPolicy,
+    signals: &SignalController,
 ) -> Result<ScanRunOutcome, Box<dyn Error>> {
     let source = build_scan_source(args, job)?;
     let output = build_output_target(args, stream_format)?;
@@ -278,9 +315,41 @@ fn run_new_scan(
         ..StartScanOptions::default()
     };
 
+    let starting_guard = signals.begin_starting_scan();
     let session = start_scan(workspace, source, options)
         .map_err(|err| localize_and_emit_app_hint(err, workspace.localizer()))?;
-    session
+    await_session_with_ux(session, workspace, policy, signals, starting_guard)
+}
+
+fn await_session_with_ux(
+    session: ScanSession,
+    workspace: &Workspace,
+    policy: TerminalPolicy,
+    signals: &SignalController,
+    starting_guard: StartingScanGuard<'_>,
+) -> Result<ScanRunOutcome, Box<dyn Error>> {
+    let rx = session.subscribe_events();
+    let session = Arc::new(session);
+    let weak_session = Arc::downgrade(&session);
+    let pause_requested = Arc::new(AtomicBool::new(false));
+    let scan_guard = starting_guard.promote(pause_requested, move || {
+        if let Some(active) = weak_session.upgrade() {
+            active.pause();
+        }
+    });
+    if signals.was_interrupted() {
+        session.pause();
+    }
+
+    consume_scan_events(rx, policy);
+    drop(scan_guard);
+
+    let owned_session = Arc::try_unwrap(session).map_err(|_| {
+        Box::new(SimpleError(String::from(
+            "internal error: active scan session handle still referenced",
+        ))) as Box<dyn Error>
+    })?;
+    owned_session
         .wait()
         .map_err(|err| localize_and_emit_app_hint(err, workspace.localizer()))
 }
@@ -388,20 +457,31 @@ fn map_threads(threads: Option<usize>) -> Option<usize> {
     threads.and_then(|n| (n > 0).then_some(n))
 }
 
-fn compute_scan_exit_code(
-    outcome: &ScanRunOutcome,
+/// Resolves the CI exit code following strict priority `130 > 1 > 2 > 3 > 0`.
+#[must_use]
+pub fn resolve_scan_exit_code(
+    interrupted: bool,
+    fatal_error: bool,
+    max_severity: Option<Severity>,
     fail_on: Option<Severity>,
     strict_errors: bool,
-) -> ExitCode {
+    errored_objects: u64,
+) -> u8 {
+    if interrupted {
+        return EXIT_INTERRUPTED;
+    }
+    if fatal_error {
+        return EXIT_ERROR;
+    }
     if let Some(threshold) = fail_on
-        && outcome.max_severity.is_some_and(|sev| sev >= threshold)
+        && max_severity.is_some_and(|sev| sev >= threshold)
     {
-        return ExitCode::from(2);
+        return EXIT_FINDINGS;
     }
-    if strict_errors && outcome.errored_objects > 0 {
-        return ExitCode::from(3);
+    if strict_errors && errored_objects > 0 {
+        return EXIT_STRICT_ERRORS;
     }
-    ExitCode::SUCCESS
+    EXIT_OK
 }
 
 fn print_scan_outcome(
@@ -492,4 +572,108 @@ fn print_scan_outcome(
         elapsed.as_secs_f64()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_scan_exit_code_enforces_strict_precedence_130_1_2_3_0() {
+        // 130 overrides fatal error, findings, strict_errors, and ok
+        assert_eq!(
+            resolve_scan_exit_code(
+                true,
+                true,
+                Some(Severity::Critical),
+                Some(Severity::Low),
+                true,
+                5
+            ),
+            EXIT_INTERRUPTED
+        );
+        assert_eq!(
+            resolve_scan_exit_code(true, false, None, None, false, 0),
+            EXIT_INTERRUPTED
+        );
+
+        // 1 overrides findings, strict_errors, and ok
+        assert_eq!(
+            resolve_scan_exit_code(
+                false,
+                true,
+                Some(Severity::Critical),
+                Some(Severity::Low),
+                true,
+                5
+            ),
+            EXIT_ERROR
+        );
+        assert_eq!(
+            resolve_scan_exit_code(false, true, None, None, false, 0),
+            EXIT_ERROR
+        );
+
+        // 2 overrides strict_errors and ok
+        assert_eq!(
+            resolve_scan_exit_code(
+                false,
+                false,
+                Some(Severity::High),
+                Some(Severity::High),
+                true,
+                3
+            ),
+            EXIT_FINDINGS
+        );
+        assert_eq!(
+            resolve_scan_exit_code(
+                false,
+                false,
+                Some(Severity::Critical),
+                Some(Severity::High),
+                false,
+                0
+            ),
+            EXIT_FINDINGS
+        );
+
+        // 3 when strict_errors && errored_objects > 0 and fail_on did not trigger
+        assert_eq!(
+            resolve_scan_exit_code(
+                false,
+                false,
+                Some(Severity::Medium),
+                Some(Severity::High),
+                true,
+                1
+            ),
+            EXIT_STRICT_ERRORS
+        );
+        assert_eq!(
+            resolve_scan_exit_code(false, false, None, None, true, 2),
+            EXIT_STRICT_ERRORS
+        );
+
+        // 0 in all other cases (including errored_objects > 0 without --strict-errors)
+        assert_eq!(
+            resolve_scan_exit_code(false, false, None, None, false, 4),
+            EXIT_OK
+        );
+        assert_eq!(
+            resolve_scan_exit_code(
+                false,
+                false,
+                Some(Severity::Low),
+                Some(Severity::High),
+                false,
+                0
+            ),
+            EXIT_OK
+        );
+        assert_eq!(
+            resolve_scan_exit_code(false, false, None, Some(Severity::Low), true, 0),
+            EXIT_OK
+        );
+    }
 }
