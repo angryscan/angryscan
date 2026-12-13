@@ -286,8 +286,11 @@ fn emit_rewritten_target_cell(
         XlsxCellType::InlineStr | XlsxCellType::StringOrNumber => cell.raw_text,
     });
 
-    let targets: Vec<&PreparedTarget<'_>> =
-        cell.item_indices.iter().map(|&idx| &prepared[idx]).collect();
+    let targets: Vec<&PreparedTarget<'_>> = cell
+        .item_indices
+        .iter()
+        .map(|&idx| &prepared[idx])
+        .collect();
     let edits =
         assign_explicit_targets_in_text(&cell_text, true, &targets, options.custom_validator)?;
     let masked = apply_text_edits(&cell_text, &edits);

@@ -684,11 +684,11 @@ where
     };
     drop(snapshot.file);
 
-    let mut temp =
-        match create_prepared_temp_file(&snapshot.resolved_path, parent_dir, is_in_place) {
-            Ok(t) => t,
-            Err(abort) => return abort.into(),
-        };
+    let mut temp = match create_prepared_temp_file(&snapshot.resolved_path, parent_dir, is_in_place)
+    {
+        Ok(t) => t,
+        Err(abort) => return abort.into(),
+    };
 
     let (replaced_count, warnings) =
         match rewrite_fn(&snapshot.resolved_path, Some(temp.as_file_mut())) {
@@ -965,7 +965,9 @@ fn prepare_batch_items<'a>(
 pub fn is_ignorable_dir_sync_error(err: &io::Error) -> bool {
     matches!(
         err.kind(),
-        io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported | io::ErrorKind::ReadOnlyFilesystem
+        io::ErrorKind::InvalidInput
+            | io::ErrorKind::Unsupported
+            | io::ErrorKind::ReadOnlyFilesystem
     )
 }
 
@@ -1062,8 +1064,9 @@ fn validate_mask_options(options: &MaskOptions<'_>) -> Result<Option<TextCodec>,
         }
     }
     if let Some(label) = &options.encoding {
-        let codec = TextCodec::from_label(label)
-            .ok_or_else(|| MaskAbort::AbortedInvalidOptions(format!("unsupported encoding: {label}")))?;
+        let codec = TextCodec::from_label(label).ok_or_else(|| {
+            MaskAbort::AbortedInvalidOptions(format!("unsupported encoding: {label}"))
+        })?;
         Ok(Some(codec))
     } else {
         Ok(None)
@@ -1076,10 +1079,12 @@ fn encode_masked_replacement(
     codec: TextCodec,
 ) -> Result<Vec<u8>, MaskAbort> {
     let masked = Zeroizing::new(mask_str(live_str, mask_config));
-    codec.encode_str(&masked).ok_or_else(|| MaskAbort::AbortedEncodingUnmappable {
-        encoding: codec.canonical_name().to_string(),
-        mask_char: mask_config.mask_char,
-    })
+    codec
+        .encode_str(&masked)
+        .ok_or_else(|| MaskAbort::AbortedEncodingUnmappable {
+            encoding: codec.canonical_name().to_string(),
+            mask_char: mask_config.mask_char,
+        })
 }
 
 fn verify_and_build_in_memory_replacements(
@@ -1419,9 +1424,12 @@ fn finish_dry_run(
     warnings: Vec<MaskWarning>,
     before_commit: Option<&dyn Fn(&Path)>,
 ) -> MaskOutcome {
-    if let Err(abort) =
-        verify_current_source_before_commit(&resolved_path, &fingerprint, is_in_place, before_commit)
-    {
+    if let Err(abort) = verify_current_source_before_commit(
+        &resolved_path,
+        &fingerprint,
+        is_in_place,
+        before_commit,
+    ) {
         return abort.into();
     }
     MaskOutcome::Masked {
@@ -1636,8 +1644,8 @@ fn create_prepared_temp_file(
     target_parent_dir: &Path,
     copy_dacl: bool,
 ) -> Result<NamedTempFile, MaskAbort> {
-    let temp = NamedTempFile::new_in(target_parent_dir)
-        .map_err(|e| MaskAbort::IoError(e.to_string()))?;
+    let temp =
+        NamedTempFile::new_in(target_parent_dir).map_err(|e| MaskAbort::IoError(e.to_string()))?;
 
     #[cfg(windows)]
     if copy_dacl && let Err(e) = crate::windows_acl::copy_file_dacl(resolved_source, temp.path()) {
@@ -1681,9 +1689,9 @@ fn create_backup_file(
         Err(e) => return Err(MaskAbort::IoError(e.to_string())),
     }
 
-    let mut src_file = File::open(resolved_source).map_err(|e| MaskAbort::IoError(e.to_string()))?;
-    let mut bak_temp =
-        create_prepared_temp_file(resolved_source, parent_dir, true)?;
+    let mut src_file =
+        File::open(resolved_source).map_err(|e| MaskAbort::IoError(e.to_string()))?;
+    let mut bak_temp = create_prepared_temp_file(resolved_source, parent_dir, true)?;
     io::copy(&mut src_file, bak_temp.as_file_mut())
         .map_err(|e| MaskAbort::IoError(e.to_string()))?;
     bak_temp

@@ -13,12 +13,12 @@ use crate::office::decode_attr_value;
 use crate::ooxml::{XlsxAuxPartKind, classify_xlsx_aux_part};
 use crate::zip::{ZipArchive, ZipEntryMeta};
 
-use super::AuxTargetsMap;
 use super::super::ooxml_util::{clone_start_with_attrs, read_zip_entry_bytes};
 use super::super::{
     PreparedTarget, RewriteResult, VerifiedTextMatch, abort_rewrite, apply_text_edits,
     find_all_verified_matches_in_text, verify_utf8_span_for_mask,
 };
+use super::AuxTargetsMap;
 use super::aux_parts::{AuxTextOrigin, parse_xlsx_aux_canonical_stream};
 
 pub(super) fn process_pivot_cache_parts(
@@ -62,8 +62,8 @@ pub(super) fn process_pivot_cache_parts(
         let explicit = aux_by_lower
             .get(&rec_entry.name.to_ascii_lowercase())
             .map_or(&[][..], Vec::as_slice);
-        let paired_def_lower = pair_definition_for_records(&rec_entry.name)
-            .map(|p| p.to_ascii_lowercase());
+        let paired_def_lower =
+            pair_definition_for_records(&rec_entry.name).map(|p| p.to_ascii_lowercase());
         let is_olap_external = paired_def_lower
             .as_deref()
             .and_then(|k| olap_by_def_lower.get(k))
@@ -141,8 +141,10 @@ fn verify_explicit_pivot_locators(
     let (canonical, _, _, pieces) = parse_xlsx_aux_canonical_stream(kind, xml_bytes)?;
 
     for &(item_idx, raw_start, raw_end) in explicit {
-        let s = usize::try_from(raw_start).map_err(|_| Box::new(MaskOutcome::AbortedSourceModified))?;
-        let e = usize::try_from(raw_end).map_err(|_| Box::new(MaskOutcome::AbortedSourceModified))?;
+        let s =
+            usize::try_from(raw_start).map_err(|_| Box::new(MaskOutcome::AbortedSourceModified))?;
+        let e =
+            usize::try_from(raw_end).map_err(|_| Box::new(MaskOutcome::AbortedSourceModified))?;
         let target = &prepared[item_idx];
         let live_value = verify_utf8_span_for_mask(
             &canonical,
@@ -325,7 +327,13 @@ fn process_pivot_def_events(
                 if local.as_ref() == b"pivotCacheDefinition" && root_open_idx.is_none() {
                     root_open_idx = Some(written_events.len());
                 }
-                check_pivot_tag_for_olap_or_numeric(s, dec, is_olap_external, unique_targets, options)?;
+                check_pivot_tag_for_olap_or_numeric(
+                    s,
+                    dec,
+                    is_olap_external,
+                    unique_targets,
+                    options,
+                )?;
                 if !is_empty && matches!(local.as_ref(), b"sharedItems" | b"groupItems") {
                     shared_items_stack.push(Vec::new());
                 }
@@ -473,12 +481,8 @@ fn rewrite_pivot_s_or_field_tag(
     };
 
     let explicit_edits = explicit_map.get(&(cur_ev_idx, attr_name.to_owned()));
-    let (opp_matches, saw_unverified) = find_all_verified_matches_in_text(
-        &val,
-        true,
-        unique_targets,
-        options.custom_validator,
-    )?;
+    let (opp_matches, saw_unverified) =
+        find_all_verified_matches_in_text(&val, true, unique_targets, options.custom_validator)?;
 
     if saw_unverified {
         return abort_rewrite(MaskOutcome::AbortedUnverifiedPlugin);
@@ -486,7 +490,10 @@ fn rewrite_pivot_s_or_field_tag(
 
     let mut combined: Vec<VerifiedTextMatch> = explicit_edits.cloned().unwrap_or_default();
     for m in opp_matches {
-        if !combined.iter().any(|ex| m.start < ex.end && ex.start < m.end) {
+        if !combined
+            .iter()
+            .any(|ex| m.start < ex.end && ex.start < m.end)
+        {
             combined.push(m);
         }
     }
@@ -595,7 +602,13 @@ fn rewrite_pivot_cache_records(
                 if !is_empty && s.local_name().as_ref() == b"r" {
                     record_depth += 1;
                 }
-                check_pivot_tag_for_olap_or_numeric(s, dec, is_olap_external, unique_targets, options)?;
+                check_pivot_tag_for_olap_or_numeric(
+                    s,
+                    dec,
+                    is_olap_external,
+                    unique_targets,
+                    options,
+                )?;
                 let (new_ev, modified, rep_cnt) = rewrite_pivot_s_or_field_tag(
                     s,
                     is_empty,

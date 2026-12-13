@@ -175,10 +175,7 @@ fn cmd_show(global: &GlobalArgs) -> CmdResult {
         println!("default_scan_profile: {}", config.default_scan_profile);
         println!("key_provider: {:?}", config.key_provider);
         println!("trust.use_builtin_keys: {}", trust.use_builtin_keys);
-        println!(
-            "trust.trusted_pubkeys: {}",
-            trust.trusted_pubkeys.len()
-        );
+        println!("trust.trusted_pubkeys: {}", trust.trusted_pubkeys.len());
     }
 
     Ok(ExitCode::SUCCESS)

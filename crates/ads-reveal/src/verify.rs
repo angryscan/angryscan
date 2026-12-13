@@ -373,8 +373,9 @@ pub(crate) fn resolve_file_codec(
     file: &mut File,
 ) -> io::Result<Result<TextCodec, String>> {
     if let Some(label) = encoding {
-        return Ok(TextCodec::from_label(label)
-            .ok_or_else(|| format!("unsupported encoding: {label}")));
+        return Ok(
+            TextCodec::from_label(label).ok_or_else(|| format!("unsupported encoding: {label}"))
+        );
     }
     file.seek(SeekFrom::Start(0))?;
     let mut head = [0u8; 3];
@@ -413,7 +414,9 @@ pub(crate) enum WindowVerifyError {
     Io(io::Error),
 }
 
-pub(crate) fn rule_max_match_bytes(rule: ResolvedCatalogRule<'_>) -> Result<usize, WindowVerifyError> {
+pub(crate) fn rule_max_match_bytes(
+    rule: ResolvedCatalogRule<'_>,
+) -> Result<usize, WindowVerifyError> {
     match rule {
         ResolvedCatalogRule::Detector { detector, .. } => {
             let Some(linear) = detector.pattern.as_linear() else {
@@ -497,7 +500,10 @@ fn verify_decoded_window_slice(
             expected_value_hmac,
         )
         .map_err(|_| WindowVerifyError::UnsupportedDetector)?;
-        return Ok((extract_span_string(slice_bytes, span_start, span_end), status));
+        return Ok((
+            extract_span_string(slice_bytes, span_start, span_end),
+            status,
+        ));
     }
 
     let mut prefix_bytes = &window_bytes[..rel_start];
@@ -1063,10 +1069,21 @@ pub(crate) fn stream_find_matching_spans_with_codec<R: Read>(
         return Ok(Vec::new());
     }
     if codec == TextCodec::Utf8 {
-        return stream_find_matching_spans_utf8(reader, targets, custom_validator, chunk_core_bytes);
+        return stream_find_matching_spans_utf8(
+            reader,
+            targets,
+            custom_validator,
+            chunk_core_bytes,
+        );
     }
 
-    stream_find_matching_spans_transcoded(reader, codec, targets, custom_validator, chunk_core_bytes)
+    stream_find_matching_spans_transcoded(
+        reader,
+        codec,
+        targets,
+        custom_validator,
+        chunk_core_bytes,
+    )
 }
 
 fn read_leading_utf16_bom<R: Read>(
@@ -1175,6 +1192,50 @@ fn scan_transcoded_window(
     Ok(())
 }
 
+fn transcoded_core_end(
+    buf: &[u8],
+    codec: TextCodec,
+    core_start_in_buf: usize,
+    core_bytes: usize,
+    right_reserve: usize,
+    window_end: usize,
+    eof_reached: bool,
+) -> usize {
+    if eof_reached {
+        return window_end;
+    }
+    let unit_scale = if codec.is_utf16() { 2usize } else { 1usize };
+    let raw_end = (core_start_in_buf + core_bytes)
+        .min(window_end.saturating_sub(right_reserve))
+        .max(core_start_in_buf + unit_scale)
+        .min(window_end);
+    if codec.is_utf16() {
+        align_utf16_boundary_backward(
+            buf,
+            core_start_in_buf,
+            raw_end,
+            window_end,
+            codec == TextCodec::Utf16Be,
+        )
+    } else {
+        raw_end
+    }
+}
+
+fn transcoded_keep_from(
+    buf: &[u8],
+    codec: TextCodec,
+    core_end_in_buf: usize,
+    left_keep_bytes: usize,
+) -> usize {
+    let raw_keep = core_end_in_buf.saturating_sub(left_keep_bytes);
+    if codec.is_utf16() {
+        align_utf16_boundary_forward(buf, raw_keep, core_end_in_buf, codec == TextCodec::Utf16Be)
+    } else {
+        raw_keep
+    }
+}
+
 fn stream_find_matching_spans_transcoded<R: Read>(
     reader: &mut R,
     codec: TextCodec,
@@ -1217,7 +1278,13 @@ fn stream_find_matching_spans_transcoded<R: Read>(
 
     loop {
         let target_fill = core_start_in_buf + core_bytes + right_margin;
-        fill_stream_buffer(reader, &mut buf, &mut read_scratch, target_fill, &mut eof_reached)?;
+        fill_stream_buffer(
+            reader,
+            &mut buf,
+            &mut read_scratch,
+            target_fill,
+            &mut eof_reached,
+        )?;
         if buf.is_empty() {
             break;
         }
@@ -1234,25 +1301,15 @@ fn stream_find_matching_spans_transcoded<R: Read>(
             continue;
         }
 
-        let core_end_in_buf = if eof_reached {
-            window_end
-        } else {
-            let raw_end = (core_start_in_buf + core_bytes)
-                .min(window_end.saturating_sub(right_reserve))
-                .max(core_start_in_buf + unit_scale)
-                .min(window_end);
-            if is_utf16 {
-                align_utf16_boundary_backward(
-                    &buf,
-                    core_start_in_buf,
-                    raw_end,
-                    window_end,
-                    codec == TextCodec::Utf16Be,
-                )
-            } else {
-                raw_end
-            }
-        };
+        let core_end_in_buf = transcoded_core_end(
+            &buf,
+            codec,
+            core_start_in_buf,
+            core_bytes,
+            right_reserve,
+            window_end,
+            eof_reached,
+        );
 
         scan_transcoded_window(
             &buf[..window_end],
@@ -1275,17 +1332,7 @@ fn stream_find_matching_spans_transcoded<R: Read>(
             break;
         }
 
-        let raw_keep = core_end_in_buf.saturating_sub(left_keep_bytes);
-        let keep_from = if is_utf16 {
-            align_utf16_boundary_forward(
-                &buf,
-                raw_keep,
-                core_end_in_buf,
-                codec == TextCodec::Utf16Be,
-            )
-        } else {
-            raw_keep
-        };
+        let keep_from = transcoded_keep_from(&buf, codec, core_end_in_buf, left_keep_bytes);
         buf.drain(..keep_from);
         buf_file_offset += keep_from as u64;
         core_start_in_buf = core_end_in_buf - keep_from;
@@ -1746,12 +1793,7 @@ fn align_utf16_boundary_backward(
     p
 }
 
-fn align_utf16_boundary_forward(
-    buf: &[u8],
-    pos: usize,
-    max_pos: usize,
-    big_endian: bool,
-) -> usize {
+fn align_utf16_boundary_forward(buf: &[u8], pos: usize, max_pos: usize, big_endian: bool) -> usize {
     let limit = max_pos.min(buf.len()) & !1;
     let mut p = pos.saturating_add(1) & !1;
     if p > limit {
@@ -1801,8 +1843,7 @@ fn decode_window_with_runs(
                     && is_low_surrogate(read_utf16_unit(raw, i + 2, big_endian))
                 {
                     let lo = read_utf16_unit(raw, i + 2, big_endian);
-                    let cp = 0x1_0000
-                        + ((u32::from(unit - 0xD800) << 10) | u32::from(lo - 0xDC00));
+                    let cp = 0x1_0000 + ((u32::from(unit - 0xD800) << 10) | u32::from(lo - 0xDC00));
                     let ch = char::from_u32(cp).unwrap_or(char::REPLACEMENT_CHARACTER);
                     decoded.push(ch);
                     let ulen = u8::try_from(ch.len_utf8()).unwrap_or(4);

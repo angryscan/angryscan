@@ -1078,8 +1078,7 @@ fn narrow_trailing_file_byte_range(
         return;
     };
     if let Some(map) = offset_map {
-        if let Some((raw_start, raw_end)) =
-            map.try_map_utf8_span_to_raw(finding.start, finding.end)
+        if let Some((raw_start, raw_end)) = map.try_map_utf8_span_to_raw(finding.start, finding.end)
         {
             *start = raw_start;
             *end = raw_end;

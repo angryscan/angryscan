@@ -222,16 +222,20 @@ pub fn localize_config_error(err: ConfigError, localizer: &Localizer) -> Box<dyn
             path,
             source: PackError::UnknownSigningKey(_),
         } => {
-            let path_str = path.map_or_else(|| String::from("<unknown>"), |p| p.display().to_string());
+            let path_str =
+                path.map_or_else(|| String::from("<unknown>"), |p| p.display().to_string());
             let mut args = FluentArgs::new();
             args.set("path", path_str);
-            Box::new(SimpleError(localizer.t_args("cli-error-pack-untrusted", &args)))
+            Box::new(SimpleError(
+                localizer.t_args("cli-error-pack-untrusted", &args),
+            ))
         }
         ConfigError::Pack {
             path,
             source: PackError::InvalidSignature,
         } => {
-            let path_str = path.map_or_else(|| String::from("<unknown>"), |p| p.display().to_string());
+            let path_str =
+                path.map_or_else(|| String::from("<unknown>"), |p| p.display().to_string());
             let mut args = FluentArgs::new();
             args.set("path", path_str);
             Box::new(SimpleError(
@@ -247,7 +251,9 @@ pub fn localize_config_error(err: ConfigError, localizer: &Localizer) -> Box<dyn
         | ConfigError::InvalidId { .. } => {
             let mut args = FluentArgs::new();
             args.set("reason", err.to_string());
-            Box::new(SimpleError(localizer.t_args("cli-error-config-invalid", &args)))
+            Box::new(SimpleError(
+                localizer.t_args("cli-error-config-invalid", &args),
+            ))
         }
         other => Box::new(SimpleError(other.to_string())),
     }

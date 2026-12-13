@@ -19,9 +19,7 @@ use crate::resolver::{
     DEFAULT_CONTEXT_RADIUS_CHARS, FlatFileLocatorResolver, LocatorResolver, ResolveLocatorRequest,
     ResolveOutcome, ResolvedContextMeta, head_chars, tail_chars,
 };
-use crate::verify::{
-    DetectorCatalog, SpanVerifyStatus, UserSignatureSpec, lookup_catalog_rule,
-};
+use crate::verify::{DetectorCatalog, SpanVerifyStatus, UserSignatureSpec, lookup_catalog_rule};
 
 /// Extra characters requested around the display radius so neighboring PII near window edges
 /// is still recognized before final snippet slicing in [`ContextDisplayMode::MaskAllFindings`].

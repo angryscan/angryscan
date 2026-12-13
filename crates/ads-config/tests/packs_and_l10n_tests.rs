@@ -126,6 +126,53 @@ fn setup_trust_store_for_key(ws_dir: &Path, sk: &SigningKey) -> WorkspaceStore {
     store
 }
 
+fn assert_env_and_explicit_pack_discovery(
+    store: &WorkspaceStore,
+    env_dir: &Path,
+    explicit_dir: &Path,
+    bin_packs_dir: &Path,
+) {
+    // 3. ADS_PACKS_DIR overrides <workspace>/packs/ and <exe_dir>/packs/.
+    let loaded_env = store
+        .load_packs(&PackDiscoveryOptions {
+            env_packs_dir_override: Some(Some(env_dir.to_path_buf())),
+            binary_packs_dir_override: Some(Some(bin_packs_dir.to_path_buf())),
+            ..Default::default()
+        })
+        .expect("load from ADS_PACKS_DIR");
+    assert_eq!(loaded_env.origin, PackDiscoveryOrigin::EnvVar);
+    assert_eq!(loaded_env.packs[0].pack_id(), "env.pack");
+
+    let loaded_env_file = store
+        .load_packs(&PackDiscoveryOptions {
+            env_packs_dir_override: Some(Some(env_dir.join("env.adspack"))),
+            binary_packs_dir_override: Some(Some(bin_packs_dir.to_path_buf())),
+            ..Default::default()
+        })
+        .expect("load single file from ADS_PACKS_DIR");
+    assert_eq!(loaded_env_file.origin, PackDiscoveryOrigin::EnvVar);
+    assert_eq!(loaded_env_file.packs.len(), 1);
+
+    // 4. --packs overrides ADS_PACKS_DIR, <workspace>/packs/, and <exe_dir>/packs/.
+    let loaded_explicit = discover_and_load_packs(
+        store.paths(),
+        &PackDiscoveryOptions {
+            explicit_packs: vec![explicit_dir.to_path_buf()],
+            env_packs_dir_override: Some(Some(env_dir.to_path_buf())),
+            binary_packs_dir_override: Some(Some(bin_packs_dir.to_path_buf())),
+            ..Default::default()
+        },
+    )
+    .expect("load from explicit --packs");
+    assert_eq!(loaded_explicit.origin, PackDiscoveryOrigin::Explicit);
+    let exp_ids: Vec<&str> = loaded_explicit
+        .packs
+        .iter()
+        .map(ads_pack::Pack::pack_id)
+        .collect();
+    assert_eq!(exp_ids, vec!["explicit.one", "explicit.two"]);
+}
+
 #[test]
 fn pack_discovery_chain_respects_strict_priority_and_deterministic_sorting() {
     let temp = TempDir::new().expect("temp dir");
@@ -137,8 +184,16 @@ fn pack_discovery_chain_respects_strict_priority_and_deterministic_sorting() {
     let bin_packs_dir = temp.path().join("bin").join("packs");
 
     for (path, id, det) in [
-        (explicit_dir.join("02_explicit.adspack"), "explicit.two", "exp.two"),
-        (explicit_dir.join("01_explicit.adspack"), "explicit.one", "exp.one"),
+        (
+            explicit_dir.join("02_explicit.adspack"),
+            "explicit.two",
+            "exp.two",
+        ),
+        (
+            explicit_dir.join("01_explicit.adspack"),
+            "explicit.one",
+            "exp.one",
+        ),
         (env_dir.join("env.adspack"), "env.pack", "env.det"),
         (bin_packs_dir.join("bin.adspack"), "bin.pack", "bin.det"),
     ] {
@@ -158,8 +213,20 @@ fn pack_discovery_chain_respects_strict_priority_and_deterministic_sorting() {
     assert_eq!(loaded_bin.packs[0].pack_id(), "bin.pack");
 
     // 2. Populate <workspace>/packs/ -> overrides <exe_dir>/packs/.
-    write_test_pack(&store.paths().packs_dir().join("b_ws.adspack"), &sk, "ws.b", "ws.b", &BTreeMap::new());
-    write_test_pack(&store.paths().packs_dir().join("a_ws.adspack"), &sk, "ws.a", "ws.a", &BTreeMap::new());
+    write_test_pack(
+        &store.paths().packs_dir().join("b_ws.adspack"),
+        &sk,
+        "ws.b",
+        "ws.b",
+        &BTreeMap::new(),
+    );
+    write_test_pack(
+        &store.paths().packs_dir().join("a_ws.adspack"),
+        &sk,
+        "ws.a",
+        "ws.a",
+        &BTreeMap::new(),
+    );
     let loaded_ws = store
         .load_packs(&PackDiscoveryOptions {
             env_packs_dir_override: Some(None),
@@ -168,44 +235,14 @@ fn pack_discovery_chain_respects_strict_priority_and_deterministic_sorting() {
         })
         .expect("load from workspace packs");
     assert_eq!(loaded_ws.origin, PackDiscoveryOrigin::Workspace);
-    let ws_ids: Vec<&str> = loaded_ws.packs.iter().map(ads_pack::Pack::pack_id).collect();
+    let ws_ids: Vec<&str> = loaded_ws
+        .packs
+        .iter()
+        .map(ads_pack::Pack::pack_id)
+        .collect();
     assert_eq!(ws_ids, vec!["ws.a", "ws.b"]);
 
-    // 3. ADS_PACKS_DIR overrides <workspace>/packs/ and <exe_dir>/packs/.
-    let loaded_env = store
-        .load_packs(&PackDiscoveryOptions {
-            env_packs_dir_override: Some(Some(env_dir.clone())),
-            binary_packs_dir_override: Some(Some(bin_packs_dir.clone())),
-            ..Default::default()
-        })
-        .expect("load from ADS_PACKS_DIR");
-    assert_eq!(loaded_env.origin, PackDiscoveryOrigin::EnvVar);
-    assert_eq!(loaded_env.packs[0].pack_id(), "env.pack");
-
-    let loaded_env_file = store
-        .load_packs(&PackDiscoveryOptions {
-            env_packs_dir_override: Some(Some(env_dir.join("env.adspack"))),
-            binary_packs_dir_override: Some(Some(bin_packs_dir.clone())),
-            ..Default::default()
-        })
-        .expect("load single file from ADS_PACKS_DIR");
-    assert_eq!(loaded_env_file.origin, PackDiscoveryOrigin::EnvVar);
-    assert_eq!(loaded_env_file.packs.len(), 1);
-
-    // 4. --packs overrides ADS_PACKS_DIR, <workspace>/packs/, and <exe_dir>/packs/.
-    let loaded_explicit = discover_and_load_packs(
-        store.paths(),
-        &PackDiscoveryOptions {
-            explicit_packs: vec![explicit_dir],
-            env_packs_dir_override: Some(Some(env_dir)),
-            binary_packs_dir_override: Some(Some(bin_packs_dir)),
-            ..Default::default()
-        },
-    )
-    .expect("load from explicit --packs");
-    assert_eq!(loaded_explicit.origin, PackDiscoveryOrigin::Explicit);
-    let exp_ids: Vec<&str> = loaded_explicit.packs.iter().map(ads_pack::Pack::pack_id).collect();
-    assert_eq!(exp_ids, vec!["explicit.one", "explicit.two"]);
+    assert_env_and_explicit_pack_discovery(&store, &env_dir, &explicit_dir, &bin_packs_dir);
 
     // 5. No packs anywhere -> PackDiscoveryOrigin::None.
     let empty_ws = WorkspaceStore::portable(temp.path().join("empty_ws"));
@@ -222,6 +259,67 @@ fn pack_discovery_chain_respects_strict_priority_and_deterministic_sorting() {
     assert_eq!(loaded_none.source_paths.len(), 0);
 }
 
+fn assert_untrusted_warnings_and_tamper_check(
+    store: &WorkspaceStore,
+    pubkey_file: &Path,
+    trusted_path: &Path,
+    sk_unknown: &SigningKey,
+    warnings: &[PackLoadWarning],
+) {
+    let (loc_ru, loc_en) = (Localizer::new("ru"), Localizer::new("en"));
+    for warning in warnings {
+        assert!(matches!(
+            warning,
+            PackLoadWarning::UntrustedPackLoaded { .. }
+        ));
+        assert_ne!(warning.format_localized(&loc_ru), "");
+        assert_ne!(warning.format_localized(&loc_en), "");
+        assert_ne!(
+            warning.format_localized(&loc_ru),
+            warning.format_localized(&loc_en)
+        );
+    }
+
+    // 3. Passing sk_unknown via --pubkey hex string makes all packs trusted (zero warnings).
+    let all_trusted = store
+        .load_packs(&PackDiscoveryOptions {
+            explicit_pubkeys: vec![
+                pubkey_file.display().to_string(),
+                hex::encode(sk_unknown.verifying_key().as_bytes()),
+            ],
+            allow_untrusted_packs: true,
+            env_packs_dir_override: Some(None),
+            binary_packs_dir_override: Some(None),
+            ..Default::default()
+        })
+        .expect("explicit --pubkey trusts unknown key");
+    assert_eq!(all_trusted.untrusted_pack_ids.len(), 0);
+    assert_eq!(all_trusted.warnings.len(), 0);
+    assert!(all_trusted.packs.iter().all(|p| !p.is_untrusted()));
+
+    // 4. Tampered pack signed by a KNOWN key MUST still fail with InvalidSignature even with allow_untrusted_packs.
+    let mut tampered = fs::read(trusted_path).expect("read trusted pack");
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0xFF;
+    fs::write(trusted_path, tampered).expect("overwrite tampered pack");
+    let tampered_err = store
+        .load_packs(&PackDiscoveryOptions {
+            explicit_pubkeys: vec![pubkey_file.display().to_string()],
+            allow_untrusted_packs: true,
+            env_packs_dir_override: Some(None),
+            binary_packs_dir_override: Some(None),
+            ..Default::default()
+        })
+        .expect_err("tampered pack of known key must fail even with allow_untrusted_packs");
+    assert!(matches!(
+        tampered_err,
+        ConfigError::Pack {
+            source: PackError::InvalidSignature,
+            ..
+        }
+    ));
+}
+
 #[test]
 fn strict_ed25519_vs_allow_untrusted_packs_and_pubkey_file_support() {
     let temp = TempDir::new().expect("temp dir");
@@ -233,15 +331,42 @@ fn strict_ed25519_vs_allow_untrusted_packs_and_pubkey_file_support() {
     let pubkey_file = temp.path().join("extra.pub");
     fs::write(
         &pubkey_file,
-        format!("# extra CLI key\n{}\n", hex::encode(sk_cli_file.verifying_key().as_bytes())),
+        format!(
+            "# extra CLI key\n{}\n",
+            hex::encode(sk_cli_file.verifying_key().as_bytes())
+        ),
     )
     .expect("write pubkey file");
 
     let trusted_path = store.paths().packs_dir().join("01_trusted.adspack");
-    write_test_pack(&trusted_path, &sk_trusted, "trusted.pack", "t.det", &BTreeMap::new());
-    write_test_pack(&store.paths().packs_dir().join("02_cli_trusted.adspack"), &sk_cli_file, "cli.trusted.pack", "c.det", &BTreeMap::new());
-    write_test_pack(&store.paths().packs_dir().join("03_unknown.adspack"), &sk_unknown, "untrusted.pack", "u.det", &BTreeMap::new());
-    write_test_pack(&store.paths().packs_dir().join("04_legacy_unknown.adspack"), &sk_unknown, "", "l.det", &BTreeMap::new());
+    write_test_pack(
+        &trusted_path,
+        &sk_trusted,
+        "trusted.pack",
+        "t.det",
+        &BTreeMap::new(),
+    );
+    write_test_pack(
+        &store.paths().packs_dir().join("02_cli_trusted.adspack"),
+        &sk_cli_file,
+        "cli.trusted.pack",
+        "c.det",
+        &BTreeMap::new(),
+    );
+    write_test_pack(
+        &store.paths().packs_dir().join("03_unknown.adspack"),
+        &sk_unknown,
+        "untrusted.pack",
+        "u.det",
+        &BTreeMap::new(),
+    );
+    write_test_pack(
+        &store.paths().packs_dir().join("04_legacy_unknown.adspack"),
+        &sk_unknown,
+        "",
+        "l.det",
+        &BTreeMap::new(),
+    );
 
     // 1. Default strict verification rejects unknown key with UnknownSigningKey.
     let strict_err = store
@@ -252,7 +377,13 @@ fn strict_ed25519_vs_allow_untrusted_packs_and_pubkey_file_support() {
             ..Default::default()
         })
         .expect_err("unknown key must fail when allow_untrusted_packs is false");
-    assert!(matches!(strict_err, ConfigError::Pack { source: PackError::UnknownSigningKey(_), .. }));
+    assert!(matches!(
+        strict_err,
+        ConfigError::Pack {
+            source: PackError::UnknownSigningKey(_),
+            ..
+        }
+    ));
 
     // 2. With allow_untrusted_packs: true -> trusted packs remain !is_untrusted(), unknown packs load with warnings.
     let loaded = store
@@ -268,46 +399,19 @@ fn strict_ed25519_vs_allow_untrusted_packs_and_pubkey_file_support() {
     assert!(loaded.untrusted_packs_allowed);
     assert!(!loaded.packs[0].is_untrusted() && !loaded.packs[1].is_untrusted());
     assert!(loaded.packs[2].is_untrusted() && loaded.packs[3].is_untrusted());
-    assert_eq!(loaded.untrusted_pack_ids, vec!["04_legacy_unknown.adspack", "untrusted.pack"]);
+    assert_eq!(
+        loaded.untrusted_pack_ids,
+        vec!["04_legacy_unknown.adspack", "untrusted.pack"]
+    );
     assert_eq!(loaded.warnings.len(), 2);
 
-    let (loc_ru, loc_en) = (Localizer::new("ru"), Localizer::new("en"));
-    for warning in &loaded.warnings {
-        assert!(matches!(warning, PackLoadWarning::UntrustedPackLoaded { .. }));
-        assert_ne!(warning.format_localized(&loc_ru), "");
-        assert_ne!(warning.format_localized(&loc_en), "");
-        assert_ne!(warning.format_localized(&loc_ru), warning.format_localized(&loc_en));
-    }
-
-    // 3. Passing sk_unknown via --pubkey hex string makes all packs trusted (zero warnings).
-    let all_trusted = store
-        .load_packs(&PackDiscoveryOptions {
-            explicit_pubkeys: vec![pubkey_file.display().to_string(), hex::encode(sk_unknown.verifying_key().as_bytes())],
-            allow_untrusted_packs: true,
-            env_packs_dir_override: Some(None),
-            binary_packs_dir_override: Some(None),
-            ..Default::default()
-        })
-        .expect("explicit --pubkey trusts unknown key");
-    assert_eq!(all_trusted.untrusted_pack_ids.len(), 0);
-    assert_eq!(all_trusted.warnings.len(), 0);
-    assert!(all_trusted.packs.iter().all(|p| !p.is_untrusted()));
-
-    // 4. Tampered pack signed by a KNOWN key MUST still fail with InvalidSignature even with allow_untrusted_packs.
-    let mut tampered = fs::read(&trusted_path).expect("read trusted pack");
-    let last = tampered.len() - 1;
-    tampered[last] ^= 0xFF;
-    fs::write(&trusted_path, tampered).expect("overwrite tampered pack");
-    let tampered_err = store
-        .load_packs(&PackDiscoveryOptions {
-            explicit_pubkeys: vec![pubkey_file.display().to_string()],
-            allow_untrusted_packs: true,
-            env_packs_dir_override: Some(None),
-            binary_packs_dir_override: Some(None),
-            ..Default::default()
-        })
-        .expect_err("tampered pack of known key must fail even with allow_untrusted_packs");
-    assert!(matches!(tampered_err, ConfigError::Pack { source: PackError::InvalidSignature, .. }));
+    assert_untrusted_warnings_and_tamper_check(
+        &store,
+        &pubkey_file,
+        &trusted_path,
+        &sk_unknown,
+        &loaded.warnings,
+    );
 }
 
 #[test]
@@ -316,7 +420,10 @@ fn fluent_localization_resolution_and_bcp47_fallback() {
     assert_eq!(resolve_locale("en", None), "en");
     assert_eq!(resolve_locale("ru-RU", None), "ru-RU");
     assert_eq!(resolve_locale("auto", Some("ru_RU.UTF-8")), "ru-RU");
-    assert_eq!(resolve_locale("auto", Some("ru_RU.UTF-8@cyrillic")), "ru-RU");
+    assert_eq!(
+        resolve_locale("auto", Some("ru_RU.UTF-8@cyrillic")),
+        "ru-RU"
+    );
     assert_eq!(resolve_locale("auto", Some("C")), "en");
     assert_eq!(resolve_locale("auto", Some("POSIX")), "en");
     assert_eq!(resolve_locale("auto", Some("")), "en");
@@ -333,9 +440,18 @@ fn fluent_localization_resolution_and_bcp47_fallback() {
     assert_eq!(loc_en.locale(), "en");
     assert_eq!(loc_de.locale(), "de-DE");
 
-    assert_ne!(loc_ru.t("report-sheet-findings"), loc_en.t("report-sheet-findings"));
-    assert_eq!(loc_ru_region.t("report-sheet-findings"), loc_ru.t("report-sheet-findings"));
-    assert_eq!(loc_de.t("report-sheet-findings"), loc_en.t("report-sheet-findings"));
+    assert_ne!(
+        loc_ru.t("report-sheet-findings"),
+        loc_en.t("report-sheet-findings")
+    );
+    assert_eq!(
+        loc_ru_region.t("report-sheet-findings"),
+        loc_ru.t("report-sheet-findings")
+    );
+    assert_eq!(
+        loc_de.t("report-sheet-findings"),
+        loc_en.t("report-sheet-findings")
+    );
     assert_eq!(loc_en.t("nonexistent-key-xyz"), "nonexistent-key-xyz");
 
     let mut args = FluentArgs::new();
@@ -363,7 +479,13 @@ fn fluent_detector_localization_uses_runtime_pack_api() {
         "en",
         "detector-ru-inn-12-name = Russian INN (12 digits)\ndetector-ru-inn-12-description = Russian individual taxpayer ID\n",
     );
-    write_test_pack(&store.paths().packs_dir().join("ru_pii.adspack"), &sk, "ru.pii", "ru.inn_12", &locales);
+    write_test_pack(
+        &store.paths().packs_dir().join("ru_pii.adspack"),
+        &sk,
+        "ru.pii",
+        "ru.inn_12",
+        &locales,
+    );
 
     let loaded = store
         .load_packs(&PackDiscoveryOptions {
@@ -379,22 +501,47 @@ fn fluent_detector_localization_uses_runtime_pack_api() {
         Localizer::from_lang_arg("en"),
         Localizer::new("de-DE"),
     );
-    assert_eq!(loc_ru.detector_name(&loaded.packs, "ru.inn_12"), "ИНН (12 цифр)");
-    assert_eq!(loc_ru_region.detector_name(&loaded.packs, "ru.inn_12"), "ИНН (12 цифр)");
     assert_eq!(
-        loc_ru.detector_description(&loaded.packs, "ru.inn_12").as_deref(),
+        loc_ru.detector_name(&loaded.packs, "ru.inn_12"),
+        "ИНН (12 цифр)"
+    );
+    assert_eq!(
+        loc_ru_region.detector_name(&loaded.packs, "ru.inn_12"),
+        "ИНН (12 цифр)"
+    );
+    assert_eq!(
+        loc_ru
+            .detector_description(&loaded.packs, "ru.inn_12")
+            .as_deref(),
         Some("Российский ИНН физлица")
     );
-    assert_eq!(loc_en.detector_name(&loaded.packs, "ru.inn_12"), "Russian INN (12 digits)");
-    assert_eq!(loc_de.detector_name(&loaded.packs, "ru.inn_12"), "Russian INN (12 digits)");
-    assert_eq!(loc_en.detector_name(&loaded.packs, "missing.detector"), "missing.detector");
-    assert_eq!(loc_en.detector_description(&loaded.packs, "missing.detector"), None);
+    assert_eq!(
+        loc_en.detector_name(&loaded.packs, "ru.inn_12"),
+        "Russian INN (12 digits)"
+    );
+    assert_eq!(
+        loc_de.detector_name(&loaded.packs, "ru.inn_12"),
+        "Russian INN (12 digits)"
+    );
+    assert_eq!(
+        loc_en.detector_name(&loaded.packs, "missing.detector"),
+        "missing.detector"
+    );
+    assert_eq!(
+        loc_en.detector_description(&loaded.packs, "missing.detector"),
+        None
+    );
 
     let shared_packs: Vec<std::sync::Arc<ads_pack::Pack>> =
         loaded.packs.into_iter().map(std::sync::Arc::new).collect();
-    assert_eq!(loc_ru.detector_name(&shared_packs, "ru.inn_12"), "ИНН (12 цифр)");
     assert_eq!(
-        loc_ru.detector_description(&shared_packs, "ru.inn_12").as_deref(),
+        loc_ru.detector_name(&shared_packs, "ru.inn_12"),
+        "ИНН (12 цифр)"
+    );
+    assert_eq!(
+        loc_ru
+            .detector_description(&shared_packs, "ru.inn_12")
+            .as_deref(),
         Some("Российский ИНН физлица")
     );
 }
@@ -406,16 +553,14 @@ fn embedded_en_and_ru_ftl_have_zero_syntax_errors_and_100_percent_key_parity() {
     let ru_res = FluentResource::try_new(RU_FTL.to_owned())
         .unwrap_or_else(|(_, errs)| panic!("ru.ftl syntax errors: {errs:?}"));
 
-    let mut en_bundle = FluentBundle::new_concurrent(vec![
-        "en".parse::<LanguageIdentifier>().expect("en langid"),
-    ]);
+    let mut en_bundle =
+        FluentBundle::new_concurrent(vec!["en".parse::<LanguageIdentifier>().expect("en langid")]);
     en_bundle
         .add_resource(en_res)
         .unwrap_or_else(|errs| panic!("en.ftl duplicate keys: {errs:?}"));
 
-    let mut ru_bundle = FluentBundle::new_concurrent(vec![
-        "ru".parse::<LanguageIdentifier>().expect("ru langid"),
-    ]);
+    let mut ru_bundle =
+        FluentBundle::new_concurrent(vec!["ru".parse::<LanguageIdentifier>().expect("ru langid")]);
     ru_bundle
         .add_resource(ru_res)
         .unwrap_or_else(|errs| panic!("ru.ftl duplicate keys: {errs:?}"));

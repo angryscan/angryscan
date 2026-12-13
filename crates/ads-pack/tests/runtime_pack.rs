@@ -5,8 +5,8 @@ use ads_mask::{MaskConfig, MaskStrategy};
 use ads_pack::{
     ADSPACK_MAGIC, AnchorGroup, CURRENT_ENGINE_ABI, KeyError, OverlayDiagnostic, OverlayResolver,
     Pack, PackError, PackLoadLimits, PackSourceKind, RecognizerSpec, ScoringConfig, TokenAlphabet,
-    TokenRule, TrustStore, builtin_pubkey, builtin_pubkeys, compute_pack_key_id,
-    detector_ftl_slug, parse_pubkey_hex, parse_pubkeys_text,
+    TokenRule, TrustStore, builtin_pubkey, builtin_pubkeys, compute_pack_key_id, detector_ftl_slug,
+    parse_pubkey_hex, parse_pubkeys_text,
 };
 use ads_pattern::{BoundaryRule, BoundarySpec};
 use ads_types::{DetectorId, MAX_DETECTORS, Normalizer, Severity};
@@ -1848,15 +1848,8 @@ fn allow_untrusted_enforces_framing_and_decompression_for_unknown_key() {
         max_decompressed_pack_bytes: 16,
         ..PackLoadLimits::default()
     };
-    let valid_k2_bomb = sign_adspack_container(
-        &sk2_unknown,
-        &[],
-        0,
-        Some(10),
-        None,
-        &compressed,
-        10,
-    );
+    let valid_k2_bomb =
+        sign_adspack_container(&sk2_unknown, &[], 0, Some(10), None, &compressed, 10);
     assert!(matches!(
         Pack::from_bytes_allow_untrusted(&valid_k2_bomb, &trust, &tiny_decomp_limits).unwrap_err(),
         PackError::PackTooLarge { .. }

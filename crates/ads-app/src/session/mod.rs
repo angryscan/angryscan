@@ -17,7 +17,7 @@ use ads_export::StreamingExportSink;
 use ads_extract::ExtractorRegistry;
 use ads_flow::{
     ContextStorePolicy, DataSource, FsDataSource, FsDiscoveryConfig, PipelineConfig, PipelineError,
-    ScanPipeline, StdinDataSource, STDIN_SOURCE_URI,
+    STDIN_SOURCE_URI, ScanPipeline, StdinDataSource,
 };
 use ads_mem::{AntiBombLimits, MemoryGovernor, MemoryProfile};
 use ads_reveal::KeyLookup;
@@ -76,7 +76,10 @@ impl fmt::Debug for ScanSession {
         f.debug_struct("ScanSession")
             .field("scan_ulid", &self.scan_ulid)
             .field("scan_dir", &self.scan_dir)
-            .field("cancel_requested", &self.cancel_flag.load(Ordering::Relaxed))
+            .field(
+                "cancel_requested",
+                &self.cancel_flag.load(Ordering::Relaxed),
+            )
             .field("pause_requested", &self.pause_flag.load(Ordering::Relaxed))
             .finish_non_exhaustive()
     }
@@ -107,10 +110,7 @@ impl ScanSession {
     #[must_use]
     pub fn subscribe_events(&self) -> Receiver<ScanEvent> {
         let (tx, rx) = bounded(EVENT_CHANNEL_CAPACITY);
-        let mut guard = self
-            .events
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.events.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(started) = &guard.started_event {
             let _ = tx.try_send(started.clone());
         }
@@ -1124,7 +1124,9 @@ mod tests {
             .expect("start scan");
             let scan_ulid = session.scan_ulid().expect("scan_ulid").to_owned();
             let rx = session.subscribe_events();
-            started_rx.recv_timeout(Duration::from_secs(2)).expect("started");
+            started_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("started");
 
             let t0 = Instant::now();
             drop(session);
@@ -1134,7 +1136,9 @@ mod tests {
                 "Drop took too long ({elapsed:?}), observer or coordinator leaked"
             );
 
-            let terminal = rx.recv_timeout(Duration::from_secs(2)).expect("terminal event");
+            let terminal = rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("terminal event");
             let events: Vec<ScanEvent> = std::iter::once(terminal).chain(rx.try_iter()).collect();
             assert!(
                 events
@@ -1173,7 +1177,9 @@ mod tests {
             )
             .expect("start detached scan");
             let rx = session.subscribe_events();
-            started_rx.recv_timeout(Duration::from_secs(2)).expect("started");
+            started_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("started");
 
             session.detach();
             release_tx.send(()).expect("release background scan");
@@ -1188,7 +1194,10 @@ mod tests {
                     break;
                 }
             }
-            assert!(saw_completed, "detached ScanSession must complete in background");
+            assert!(
+                saw_completed,
+                "detached ScanSession must complete in background"
+            );
         }
     }
 }

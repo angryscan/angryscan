@@ -138,7 +138,9 @@ pub(crate) fn read_zip_entry_bytes(
             entry.name, entry.uncompressed_size, MAX_OOXML_PART_BYTES
         )));
     }
-    let session = Arc::new(Mutex::new(ContainerQuotaGuard::new(archive.limits()).session()));
+    let session = Arc::new(Mutex::new(
+        ContainerQuotaGuard::new(archive.limits()).session(),
+    ));
     let tripwire = Arc::new(QuotaTripwire::default());
     let reader = archive
         .open_quota_entry_reader(entry, 0, session, None, tripwire, None)
@@ -256,7 +258,10 @@ fn is_digital_sig_rel(
         if attr.key.local_name().as_ref() == b"Type" {
             let val = decode_attr_value(&attr.value, dec)
                 .map_err(|e| Box::new(MaskOutcome::IoError(e.to_string())))?;
-            if val.to_ascii_lowercase().contains("digital-signature/origin") {
+            if val
+                .to_ascii_lowercase()
+                .contains("digital-signature/origin")
+            {
                 return Ok(true);
             }
         }

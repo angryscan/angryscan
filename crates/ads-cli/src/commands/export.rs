@@ -121,7 +121,11 @@ pub fn execute_export(global: &GlobalArgs, args: &ExportArgs) -> CmdResult {
             .export_scan_to_path(&args.scan_ulid, out_path, &options)
             .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
         if !global.quiet && !global.json {
-            eprintln!("exported {} ({format}) -> {}", args.scan_ulid, out_path.display());
+            eprintln!(
+                "exported {} ({format}) -> {}",
+                args.scan_ulid,
+                out_path.display()
+            );
         }
     } else {
         let writer = BufWriter::new(io::stdout());

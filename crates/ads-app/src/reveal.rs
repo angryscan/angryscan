@@ -118,12 +118,8 @@ impl<'a> RevealContextService<'a> {
         options: &RevealContextOptions<'_>,
     ) -> Result<RevealContextOutcome, AppError> {
         let plan = self.workspace.plan();
-        let detector_key = resolve_detector_key(
-            &finding.detector_key,
-            finding.detector_id,
-            &[],
-            &plan,
-        );
+        let detector_key =
+            resolve_detector_key(&finding.detector_key, finding.detector_id, &[], &plan);
         if detector_key.is_empty() {
             return Ok(RevealContextOutcome::DetectorNotFound);
         }

@@ -2618,7 +2618,9 @@ fn ods_scans_tracked_changes_and_annotations_without_corrupting_cells_or_bomb_gu
     );
 
     let by_part = reassemble_canonical_streams(&sink);
-    let content_stream = by_part.get("content.xml").expect("content.xml canonical stream");
+    let content_stream = by_part
+        .get("content.xml")
+        .expect("content.xml canonical stream");
     assert_eq!(
         content_stream,
         "Auditor\n4276-3800-7777-8888\nAlice\nAnnotation card 5536-9137-1111-2222"

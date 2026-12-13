@@ -45,27 +45,30 @@ fn read_csv_header_info(
     explicit_encoding: Option<&str>,
 ) -> Result<CsvHeaderInfo, Box<ResolveOutcome>> {
     // Read #1: bounded prefix from offset 0 for encoding, delimiter, and header row.
-    let head_len = usize::try_from(total_len.min(CSV_HEAD_READ_BYTES as u64))
-        .unwrap_or(CSV_HEAD_READ_BYTES);
+    let head_len =
+        usize::try_from(total_len.min(CSV_HEAD_READ_BYTES as u64)).unwrap_or(CSV_HEAD_READ_BYTES);
     let mut head = vec![0u8; head_len];
     if let Err(e) = source.read_exact_at(0, &mut head) {
         return Err(Box::new(ResolveOutcome::IoError(e.to_string())));
     }
 
     let has_more = total_len > head_len as u64;
-    let (encoding, bom_len) =
-        resolve_csv_encoding(explicit_encoding, &head, has_more)
-            .map_err(|msg| Box::new(ResolveOutcome::IoError(msg)))?;
+    let (encoding, bom_len) = resolve_csv_encoding(explicit_encoding, &head, has_more)
+        .map_err(|msg| Box::new(ResolveOutcome::IoError(msg)))?;
     let bom_u64 = u64::try_from(bom_len).unwrap_or(0);
-    let prefer_tsv =
-        file_name_hint.is_some_and(|n| n.to_ascii_lowercase().ends_with(".tsv"));
+    let prefer_tsv = file_name_hint.is_some_and(|n| n.to_ascii_lowercase().ends_with(".tsv"));
     let body_head = &head[bom_len.min(head.len())..];
     let (delimiter, headers, header_line) = if encoding.is_utf16() {
         let even_len = body_head.len() & !1;
         let head_utf8 = Zeroizing::new(decode_without_bom(encoding, &body_head[..even_len]));
         let delim = detect_delimiter(head_utf8.as_bytes(), prefer_tsv);
-        let (hdrs, h_line) =
-            parse_header_row(head_utf8.as_bytes(), 0, delim, !has_more, TextEncoding::Utf8);
+        let (hdrs, h_line) = parse_header_row(
+            head_utf8.as_bytes(),
+            0,
+            delim,
+            !has_more,
+            TextEncoding::Utf8,
+        );
         (delim, hdrs, h_line)
     } else {
         let delim = detect_delimiter(body_head, prefer_tsv);
@@ -214,7 +217,11 @@ fn read_csv_row_window(
     } else {
         1
     };
-    let pad = CSV_WINDOW_PAD_BYTES.max((radius as u64).saturating_mul(bytes_per_char).saturating_add(64));
+    let pad = CSV_WINDOW_PAD_BYTES.max(
+        (radius as u64)
+            .saturating_mul(bytes_per_char)
+            .saturating_add(64),
+    );
     let (win_start, win_end) = if encoding.is_utf16() {
         let s_rel = raw_start.saturating_sub(bom_u64).saturating_sub(pad) & !1;
         let s = bom_u64.saturating_add(s_rel).min(raw_start);
@@ -323,13 +330,12 @@ fn find_line_bounds(
     let line_start_rel = memrchr(b'\n', &win_bytes[..rel_start]).map_or(0, |p| p + 1);
     let line_end_with_nl =
         memchr(b'\n', &win_bytes[rel_end..]).map_or(win_bytes.len(), |p| rel_end + p + 1);
-    let mut line_end_no_nl = if line_end_with_nl > line_start_rel
-        && win_bytes[line_end_with_nl - 1] == b'\n'
-    {
-        line_end_with_nl - 1
-    } else {
-        line_end_with_nl
-    };
+    let mut line_end_no_nl =
+        if line_end_with_nl > line_start_rel && win_bytes[line_end_with_nl - 1] == b'\n' {
+            line_end_with_nl - 1
+        } else {
+            line_end_with_nl
+        };
     if line_end_no_nl > line_start_rel && win_bytes[line_end_no_nl - 1] == b'\r' {
         line_end_no_nl -= 1;
     }
@@ -471,31 +477,31 @@ fn resolve_csv_escaped_cell(
     let row_prefix_str = Zeroizing::new(decode_without_bom(hdr.encoding, row_prefix_bytes));
     let row_suffix_str = Zeroizing::new(decode_without_bom(hdr.encoding, row_suffix_bytes));
 
-    let (context_window, match_range_in_window) = if span_in_cell.start < span_in_cell.end
-        || !matched_value.is_empty()
-    {
-        let mut full_prefix =
-            Zeroizing::new(String::with_capacity(row_prefix_str.len() + span_in_cell.start));
-        full_prefix.push_str(&row_prefix_str);
-        full_prefix.push_str(&cell_text[..span_in_cell.start]);
+    let (context_window, match_range_in_window) =
+        if span_in_cell.start < span_in_cell.end || !matched_value.is_empty() {
+            let mut full_prefix = Zeroizing::new(String::with_capacity(
+                row_prefix_str.len() + span_in_cell.start,
+            ));
+            full_prefix.push_str(&row_prefix_str);
+            full_prefix.push_str(&cell_text[..span_in_cell.start]);
 
-        let mut full_suffix = Zeroizing::new(String::with_capacity(
-            cell_text.len().saturating_sub(span_in_cell.end) + row_suffix_str.len(),
-        ));
-        full_suffix.push_str(&cell_text[span_in_cell.end..]);
-        full_suffix.push_str(&row_suffix_str);
+            let mut full_suffix = Zeroizing::new(String::with_capacity(
+                cell_text.len().saturating_sub(span_in_cell.end) + row_suffix_str.len(),
+            ));
+            full_suffix.push_str(&cell_text[span_in_cell.end..]);
+            full_suffix.push_str(&row_suffix_str);
 
-        build_prefixed_context_window(&full_prefix, &matched_value, &full_suffix, radius)
-    } else {
-        let mut row_full = Zeroizing::new(String::with_capacity(
-            row_prefix_str.len() + cell_text.len() + row_suffix_str.len(),
-        ));
-        row_full.push_str(&row_prefix_str);
-        row_full.push_str(&cell_text);
-        row_full.push_str(&row_suffix_str);
-        let trunc = head_chars(&row_full, radius.saturating_mul(2).max(128));
-        (Zeroizing::new(String::from(trunc)), 0..0)
-    };
+            build_prefixed_context_window(&full_prefix, &matched_value, &full_suffix, radius)
+        } else {
+            let mut row_full = Zeroizing::new(String::with_capacity(
+                row_prefix_str.len() + cell_text.len() + row_suffix_str.len(),
+            ));
+            row_full.push_str(&row_prefix_str);
+            row_full.push_str(&cell_text);
+            row_full.push_str(&row_suffix_str);
+            let trunc = head_chars(&row_full, radius.saturating_mul(2).max(128));
+            (Zeroizing::new(String::from(trunc)), 0..0)
+        };
 
     ResolveOutcome::Resolved(ResolvedLocatorSpan {
         matched_value,
@@ -526,7 +532,10 @@ pub(crate) fn resolve_csv_encoding(
     }
     match detect_text_encoding(head, has_more) {
         DetectedSample::Text { encoding, bom_len } => Ok((encoding, bom_len)),
-        DetectedSample::Binary => Ok((TextEncoding::Utf8, bom_len_for_encoding(TextEncoding::Utf8, head))),
+        DetectedSample::Binary => Ok((
+            TextEncoding::Utf8,
+            bom_len_for_encoding(TextEncoding::Utf8, head),
+        )),
     }
 }
 
@@ -579,11 +588,12 @@ fn determine_csv_col_index(
     raw_start: u64,
     raw_end: u64,
 ) -> u32 {
-    if let ParseRowOutcome::Complete { row, .. } =
-        parse_single_row(line_bytes, 0, line_base, delimiter, headers, 1, true, encoding)
-    {
+    if let ParseRowOutcome::Complete { row, .. } = parse_single_row(
+        line_bytes, 0, line_base, delimiter, headers, 1, true, encoding,
+    ) {
         for (idx, field) in row.fields.iter().enumerate() {
-            if let Some(LocatorSegment::FileByteRange { start, end }) = field.locator_segments.last()
+            if let Some(LocatorSegment::FileByteRange { start, end }) =
+                field.locator_segments.last()
                 && *start <= raw_start
                 && raw_end <= *end
             {

@@ -7,9 +7,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use ads_config::{
-    ConfigError, DEFAULT_PORTABLE_DIR, DEFAULT_SCAN_PROFILE_ID, Localizer, LoadedPacks,
-    PackDiscoveryOptions, PackDiscoveryOrigin, PackLoadWarning, ScanProfileConfig,
-    WorkspaceConfig, WorkspaceMode, WorkspacePaths, WorkspaceStore,
+    ConfigError, DEFAULT_PORTABLE_DIR, DEFAULT_SCAN_PROFILE_ID, LoadedPacks, Localizer,
+    PackDiscoveryOptions, PackDiscoveryOrigin, PackLoadWarning, ScanProfileConfig, WorkspaceConfig,
+    WorkspaceMode, WorkspacePaths, WorkspaceStore,
 };
 use ads_detect::{DetectionPlan, PlanOptions, ScanProfile};
 use ads_pack::{Pack, PackSourceKind};
@@ -40,10 +40,7 @@ impl WorkspaceKeyRegistry {
 
     /// Inserts or replaces a [`LedgerMasterKey`] under its `key_id`.
     pub fn insert(&self, key: LedgerMasterKey) {
-        let mut guard = self
-            .inner
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
         guard.insert(key);
     }
 
@@ -225,15 +222,13 @@ impl Workspace {
         }
 
         let config = store.load_or_default_config()?;
-        let effective_locale = options
-            .locale_override
-            .as_deref()
-            .unwrap_or(&config.locale);
+        let effective_locale = options.locale_override.as_deref().unwrap_or(&config.locale);
         let localizer = Localizer::new(effective_locale);
 
-        let kp_config = config
-            .key_provider
-            .to_key_provider_config(store.paths(), options.passphrase.as_deref().map(String::as_str))?;
+        let kp_config = config.key_provider.to_key_provider_config(
+            store.paths(),
+            options.passphrase.as_deref().map(String::as_str),
+        )?;
         let KeyProviderResult {
             master_key,
             source: key_source,
@@ -536,8 +531,7 @@ fn compile_plan_and_state(
         warnings,
     } = store.load_packs(discovery)?;
 
-    let shared_packs: Arc<Vec<Arc<Pack>>> =
-        Arc::new(packs.into_iter().map(Arc::new).collect());
+    let shared_packs: Arc<Vec<Arc<Pack>>> = Arc::new(packs.into_iter().map(Arc::new).collect());
 
     build_plan_from_shared_packs(
         shared_packs,

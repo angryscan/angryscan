@@ -15,7 +15,9 @@ use super::super::verify_util::{
     resolve_text_from_cell_or_node, search_and_verify_in_text, skip_leading_utf8_continuations,
     trim_trailing_incomplete_utf8, verify_utf8_span_window,
 };
-use super::{BestCandidate, SourceUtf8Transcoder, last_member_from_json_path, read_head_and_detect};
+use super::{
+    BestCandidate, SourceUtf8Transcoder, last_member_from_json_path, read_head_and_detect,
+};
 
 const MAX_HTML_TABLE_DEPTH: usize = 32;
 const MAX_HTML_HEADERS: usize = 1024;
@@ -115,10 +117,7 @@ impl HtmlResolveState {
         Ok(false)
     }
 
-    fn close_table(
-        &mut self,
-        target_sheet_cell: Option<(&str, u32, u32)>,
-    ) -> bool {
+    fn close_table(&mut self, target_sheet_cell: Option<(&str, u32, u32)>) -> bool {
         let Some(mut t) = self.tables.pop() else {
             return false;
         };
@@ -261,7 +260,9 @@ impl HtmlResolveState {
             return Ok(false);
         }
         match name.as_str() {
-            "textarea" => return self.flush_textarea(target_form_path, best, req, rule, master_key),
+            "textarea" => {
+                return self.flush_textarea(target_form_path, best, req, rule, master_key);
+            }
             "th" | "td" => finish_html_cell(&mut self.tables),
             "tr" => {
                 if let Some(t) = self.tables.last_mut() {
@@ -532,8 +533,7 @@ fn finish_html_row(
     }
 
     let td_vals: Vec<String> = cells.into_iter().map(|(_, s)| s).collect();
-    if table.headers.is_empty() && table.pending_first_td_row.is_none() && table.data_row_idx == 0
-    {
+    if table.headers.is_empty() && table.pending_first_td_row.is_none() && table.data_row_idx == 0 {
         table.pending_first_td_row = Some(td_vals);
         return;
     }

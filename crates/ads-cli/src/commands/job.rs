@@ -86,13 +86,13 @@ pub fn execute_job(global: &GlobalArgs, args: JobArgs) -> CmdResult {
             } else if jobs.is_empty() {
                 println!("no jobs found");
             } else {
-                println!("{:<20} {:<16} {:<12} TARGETS", "ID", "PROFILE", "INCREMENTAL");
+                println!(
+                    "{:<20} {:<16} {:<12} TARGETS",
+                    "ID", "PROFILE", "INCREMENTAL"
+                );
                 for j in &jobs {
-                    let targets: Vec<String> = j
-                        .targets
-                        .iter()
-                        .map(|p| p.display().to_string())
-                        .collect();
+                    let targets: Vec<String> =
+                        j.targets.iter().map(|p| p.display().to_string()).collect();
                     println!(
                         "{:<20} {:<16} {:<12} {}",
                         j.id,

@@ -27,8 +27,8 @@ use ads_pack::{ADSPACK_MAGIC, Pack, PackLoadLimits, TrustStore, compute_pack_key
 use ads_pattern::{BoundaryRule, BoundarySpec};
 use ads_reveal::{
     ContextDisplayMode, LedgerMasterKey, LocatorResolver, OnDemandReveal, ResolveOutcome,
-    RevealContextOutcome, RevealContextRequest, RevealContextService, RevealOutcome,
-    RevealRequest, SpanVerifyStatus, UserSigBoundary,
+    RevealContextOutcome, RevealContextRequest, RevealContextService, RevealOutcome, RevealRequest,
+    SpanVerifyStatus, UserSigBoundary,
 };
 use ads_types::{Locator, LocatorSegment, NORMALIZER_VERSION_V1, Normalizer, Severity};
 use ads_validate::{InMemoryDictionaryProvider, ValidatorSpec};
@@ -351,8 +351,7 @@ fn scan_bytes_to_findings(
                 f.end,
             );
             let matched = &text[f.start..f.end];
-            let hmac =
-                compute_hmac_for_finding(plan, key, f.detector_id, &f.detector_key, matched);
+            let hmac = compute_hmac_for_finding(plan, key, f.detector_id, &f.detector_key, matched);
             out.push(ScannedFinding {
                 detector_key: f.detector_key,
                 value_hmac: hmac,
@@ -364,7 +363,10 @@ fn scan_bytes_to_findings(
     }
 
     for batch in sink.record_batches {
-        let detect_fields: Vec<_> = batch.iter().map(OwnedRecordField::as_detect_field).collect();
+        let detect_fields: Vec<_> = batch
+            .iter()
+            .map(OwnedRecordField::as_detect_field)
+            .collect();
         let res = scan_record_with_profile(
             plan,
             &mut scratch,
@@ -392,8 +394,7 @@ fn scan_bytes_to_findings(
                 );
             }
             let matched = &field.value[f.start..f.end];
-            let hmac =
-                compute_hmac_for_finding(plan, key, f.detector_id, &f.detector_key, matched);
+            let hmac = compute_hmac_for_finding(plan, key, f.detector_id, &f.detector_key, matched);
             out.push(ScannedFinding {
                 detector_key: f.detector_key,
                 value_hmac: hmac,
@@ -514,8 +515,11 @@ fn csv_32mib_o1_two_seek_header_and_mask_all_findings() {
 
     let plan = build_test_plan();
     let key = LedgerMasterKey::from_bytes([0x21u8; 32]);
-    let card_hmac =
-        key.compute_value_hmac("global.payment.card", NORMALIZER_VERSION_V1, b"4276380012345679");
+    let card_hmac = key.compute_value_hmac(
+        "global.payment.card",
+        NORMALIZER_VERSION_V1,
+        b"4276380012345679",
+    );
 
     let finding = ScannedFinding {
         detector_key: String::from("global.payment.card"),
@@ -537,7 +541,8 @@ fn csv_32mib_o1_two_seek_header_and_mask_all_findings() {
         finding.value_hmac,
     );
     resolve_req.encoding = Some(String::from("UTF-8"));
-    let res = resolver.resolve_with_source(Arc::clone(&counting) as _, &resolve_req, &catalog, &key);
+    let res =
+        resolver.resolve_with_source(Arc::clone(&counting) as _, &resolve_req, &catalog, &key);
     assert_eq!(
         counting.read_count(),
         2,
@@ -598,7 +603,8 @@ fn csv_escaped_quotes_and_cp1251_mask_all_findings() {
 
     // Escaped quotes CSV ("" -> ") + neighboring PII in same row.
     let csv_path = dir.path().join("escaped.csv");
-    let csv_text = "owner,note,snils\nAlice,\"He said \"\"4276-3800-1234-5679\"\" ok\",112-233-445 95\n";
+    let csv_text =
+        "owner,note,snils\nAlice,\"He said \"\"4276-3800-1234-5679\"\" ok\",112-233-445 95\n";
     fs::write(&csv_path, csv_text.as_bytes()).unwrap();
     let findings = scan_bytes_to_findings(&plan, &key, "escaped.csv", csv_text.as_bytes());
     let card_f = findings
@@ -636,7 +642,8 @@ fn csv_escaped_quotes_and_cp1251_mask_all_findings() {
 
     // CP1251 CSV with Cyrillic header and UserSignature ("СекретПроекта") + card.
     let cp_path = dir.path().join("cp1251.csv");
-    let cp_utf8 = "Имя,Карта,Заметка\nИван,4276-3800-1234-5679,\"Тест \"\"СекретПроекта\"\" тут\"\n";
+    let cp_utf8 =
+        "Имя,Карта,Заметка\nИван,4276-3800-1234-5679,\"Тест \"\"СекретПроекта\"\" тут\"\n";
     let (cp_bytes, _, _) = WINDOWS_1251.encode(cp_utf8);
     fs::write(&cp_path, cp_bytes.as_ref()).unwrap();
     let cp_findings = scan_bytes_to_findings(&plan, &key, "cp1251.csv", cp_bytes.as_ref());
@@ -660,13 +667,8 @@ fn csv_escaped_quotes_and_cp1251_mask_all_findings() {
     assert!(card_snip.contains("4276-****-****-5679"));
     assert!(!card_snip.contains("СекретПроекта"));
 
-    let (sig_snip, sig_raw, sig_meta) = assert_context_verified(
-        &service,
-        &key,
-        &cp_path,
-        cp_sig,
-        ContextDisplayMode::Raw,
-    );
+    let (sig_snip, sig_raw, sig_meta) =
+        assert_context_verified(&service, &key, &cp_path, cp_sig, ContextDisplayMode::Raw);
     assert_eq!(sig_meta.column_name.as_deref(), Some("Заметка"));
     assert_eq!(sig_meta.row, Some(1));
     assert_eq!(sig_meta.col, Some(2));
@@ -693,7 +695,10 @@ fn structured_formats_jsonl_json_yaml_xml_html_resolve_and_verify() {
         .expect("jsonl card");
     assert!(matches!(
         jl_card.locator.segments.as_slice(),
-        [LocatorSegment::FileByteRange { .. }, LocatorSegment::JsonPath { .. }]
+        [
+            LocatorSegment::FileByteRange { .. },
+            LocatorSegment::JsonPath { .. }
+        ]
     ));
     let (jl_snip, _, jl_meta) = assert_context_verified(
         &service,
@@ -707,7 +712,8 @@ fn structured_formats_jsonl_json_yaml_xml_html_resolve_and_verify() {
 
     // 2. JSON: [JsonPath]
     let json_path = dir.path().join("doc.json");
-    let json_bytes = br#"{"users":[{"name":"Alice","email":"alice@example.com","card":"4276-3800-1234-5679"}]}"#;
+    let json_bytes =
+        br#"{"users":[{"name":"Alice","email":"alice@example.com","card":"4276-3800-1234-5679"}]}"#;
     fs::write(&json_path, json_bytes).unwrap();
     let json_findings = scan_bytes_to_findings(&plan, &key, "doc.json", json_bytes);
     let j_email = json_findings
@@ -730,7 +736,8 @@ fn structured_formats_jsonl_json_yaml_xml_html_resolve_and_verify() {
 
     // 3. YAML: [JsonPath]
     let yaml_path = dir.path().join("config.yaml");
-    let yaml_bytes = b"service:\n  contact: ops@corp.example\n  backup_card: \"4276-3800-1234-5679\"\n";
+    let yaml_bytes =
+        b"service:\n  contact: ops@corp.example\n  backup_card: \"4276-3800-1234-5679\"\n";
     fs::write(&yaml_path, yaml_bytes).unwrap();
     let yaml_findings = scan_bytes_to_findings(&plan, &key, "config.yaml", yaml_bytes);
     let y_card = yaml_findings
@@ -794,11 +801,7 @@ fn structured_formats_jsonl_json_yaml_xml_html_resolve_and_verify() {
         .expect("html text email");
     assert!(matches!(
         h_card.locator.segments.as_slice(),
-        [LocatorSegment::SpreadsheetCell {
-            row: 0,
-            col: 1,
-            ..
-        }]
+        [LocatorSegment::SpreadsheetCell { row: 0, col: 1, .. }]
     ));
     let (hc_snip, _, hc_meta) = assert_context_verified(
         &service,
@@ -900,7 +903,11 @@ fn xlsx_and_ods_cells_shared_strings_revisions_comments_and_pivot_caches() {
     assert_eq!(xc_meta.col, Some(1));
     assert_eq!(xc_meta.column_name.as_deref(), Some("CardCol"));
 
-    for expected_email in ["comment@example.com", "rev@example.com", "pivot@example.com"] {
+    for expected_email in [
+        "comment@example.com",
+        "rev@example.com",
+        "pivot@example.com",
+    ] {
         let f = xlsx_findings
             .iter()
             .find(|f| f.matched_text == expected_email)
@@ -1118,7 +1125,10 @@ fn docx_odt_pptx_and_nested_embedding_resolve_and_verify() {
         ContextDisplayMode::MaskAllFindings,
     );
     assert_eq!(pptx_meta.format.as_deref(), Some("pptx"));
-    assert_eq!(pptx_meta.part_path.as_deref(), Some("ppt/slides/slide1.xml"));
+    assert_eq!(
+        pptx_meta.part_path.as_deref(),
+        Some("ppt/slides/slide1.xml")
+    );
 }
 
 fn build_minimal_pdf_with_text(line: &str) -> Vec<u8> {
@@ -1198,8 +1208,13 @@ fn pdf_resolves_via_pdf_fast_extractor_and_explicit_range() {
         encoding: None,
         matched_text: p_card.matched_text.clone(),
     };
-    let (exp_snip, exp_raw, _) =
-        assert_context_verified(&service, &key, &pdf_path, &explicit, ContextDisplayMode::Raw);
+    let (exp_snip, exp_raw, _) = assert_context_verified(
+        &service,
+        &key,
+        &pdf_path,
+        &explicit,
+        ContextDisplayMode::Raw,
+    );
     assert_eq!(exp_raw.as_deref(), Some("4276-3800-1234-5679"));
     assert!(exp_snip.contains("4276-3800-1234-5679"));
 }
@@ -1358,8 +1373,11 @@ fn flat_on_demand_reveal_still_rejects_composite_and_txt_delegates_to_flat_resol
     let txt_path = dir.path().join("plain.txt");
     fs::write(&txt_path, b"card=4276-3800-1234-5679").unwrap();
     let flat_loc = Locator::file_byte_range("file:///plain.txt", 5, 24);
-    let card_hmac =
-        key.compute_value_hmac("global.payment.card", NORMALIZER_VERSION_V1, b"4276380012345679");
+    let card_hmac = key.compute_value_hmac(
+        "global.payment.card",
+        NORMALIZER_VERSION_V1,
+        b"4276380012345679",
+    );
 
     // FormatLocatorResolver MUST NOT hijack flat .txt [FileByteRange]; RevealContextService delegates to FlatFileLocatorResolver.
     let resolver = FormatLocatorResolver::new();
@@ -1436,11 +1454,7 @@ fn docx_many_deletions_in_single_paragraph_flush_without_exceeding_buffer_limit(
     let res = extract_recursive(&registry, &probe, &mut input2, &ctx, &mut sink2).unwrap();
     assert!(matches!(res, ExtractRouteOutcome::Completed { .. }));
 
-    let full_stream: String = sink2
-        .text_chunks
-        .iter()
-        .map(|(t, ..)| t.as_str())
-        .collect();
+    let full_stream: String = sink2.text_chunks.iter().map(|(t, ..)| t.as_str()).collect();
     assert!(
         full_stream.contains("LiveStart-LiveEnd"),
         "live paragraph text must remain contiguous"
@@ -1549,7 +1563,9 @@ fn review_f2_html_file_byte_range_preserves_boundary_broken_and_value_changed_co
     let changed_html = b"<html><body><p>4276-3800-1234-5661</p></body></html>";
     fs::write(&html_path, changed_html).unwrap();
     match service.reveal_context(&req_broken, &key) {
-        RevealContextOutcome::Revealed { status, snippet, .. } => {
+        RevealContextOutcome::Revealed {
+            status, snippet, ..
+        } => {
             assert_eq!(status, SpanVerifyStatus::ValueChanged);
             assert!(
                 snippet.contains("<p>") && snippet.contains("</p>"),
@@ -1591,7 +1607,11 @@ fn review_f3_ods_cell_after_large_tracked_changes_does_not_panic() {
     );
 
     let ods = build_zip(&[
-        ("mimetype", b"application/vnd.oasis.opendocument.spreadsheet", 0),
+        (
+            "mimetype",
+            b"application/vnd.oasis.opendocument.spreadsheet",
+            0,
+        ),
         ("content.xml", content.as_bytes(), 8),
     ]);
     let ods_path = dir.path().join("tracked.ods");
@@ -1612,8 +1632,13 @@ fn review_f3_ods_cell_after_large_tracked_changes_does_not_panic() {
         })
         .expect("ods cell card");
 
-    let (snip, raw, meta) =
-        assert_context_verified(&service, &key, &ods_path, cell_card, ContextDisplayMode::Raw);
+    let (snip, raw, meta) = assert_context_verified(
+        &service,
+        &key,
+        &ods_path,
+        cell_card,
+        ContextDisplayMode::Raw,
+    );
     assert_eq!(raw.as_deref(), Some("4276-3800-1234-5679"));
     assert_eq!(meta.column_name.as_deref(), Some("CardCol"));
     assert!(snip.contains("4276-3800-1234-5679"));
@@ -1682,7 +1707,8 @@ fn review_f5_utf16_xml_with_encoding_declaration_resolves_without_double_decode(
     let key = LedgerMasterKey::from_bytes([0x45u8; 32]);
     let service = make_service(&plan);
 
-    let xml_str = r#"<?xml version="1.0" encoding="UTF-16"?><root><card>4276-3800-1234-5679</card></root>"#;
+    let xml_str =
+        r#"<?xml version="1.0" encoding="UTF-16"?><root><card>4276-3800-1234-5679</card></root>"#;
     let mut xml_u16 = vec![0xFF, 0xFE];
     for u in xml_str.encode_utf16() {
         xml_u16.extend_from_slice(&u.to_le_bytes());
@@ -1742,8 +1768,12 @@ fn review_f6_yaml_io_error_propagates_instead_of_not_a_match() {
         *key.key_id(),
         ads_types::Hmac256([0u8; 32]),
     );
-    let outcome =
-        resolver.resolve_with_source(Arc::new(FailingYamlSource(AtomicUsize::new(0))), &req, &catalog, &key);
+    let outcome = resolver.resolve_with_source(
+        Arc::new(FailingYamlSource(AtomicUsize::new(0))),
+        &req,
+        &catalog,
+        &key,
+    );
     assert!(
         matches!(outcome, ResolveOutcome::IoError(_)),
         "YAML read I/O failure must return IoError, got {outcome:?}"
@@ -1762,12 +1792,16 @@ fn review_f7_html_unclosed_table_and_textarea_at_eof_resolve() {
         b"<html><body><table><tr><th>Card</th></tr><tr><td>4276-3800-1234-5679";
     let t_path = dir.path().join("unclosed_table.html");
     fs::write(&t_path, html_unclosed_table).unwrap();
-    let mut table_findings = scan_bytes_to_findings(&plan, &key, "unclosed_table.html", html_unclosed_table);
+    let mut table_findings =
+        scan_bytes_to_findings(&plan, &key, "unclosed_table.html", html_unclosed_table);
     let card_cell = table_findings
         .iter()
         .find(|f| {
             f.detector_key == "global.payment.card"
-                && matches!(f.locator.segments.as_slice(), [LocatorSegment::SpreadsheetCell { .. }])
+                && matches!(
+                    f.locator.segments.as_slice(),
+                    [LocatorSegment::SpreadsheetCell { .. }]
+                )
         })
         .expect("unclosed table cell finding");
     let (_, raw_t, _) =
@@ -1785,7 +1819,10 @@ fn review_f7_html_unclosed_table_and_textarea_at_eof_resolve() {
         .iter()
         .find(|f| {
             f.detector_key == "global.payment.card"
-                && matches!(f.locator.segments.as_slice(), [LocatorSegment::JsonPath { .. }])
+                && matches!(
+                    f.locator.segments.as_slice(),
+                    [LocatorSegment::JsonPath { .. }]
+                )
         })
         .expect("unclosed cp1251 textarea JsonPath finding");
     let (_, raw_ta, _) =
@@ -1836,7 +1873,8 @@ fn review_f8_supports_rejects_double_jsonpath_and_zip_cp1251_txt_decodes_without
     );
 
     // ZIP -> CP1251 notes.txt with encoding = None on RevealContextRequest
-    let (cp_bytes, _, _) = WINDOWS_1251.encode("Клиент Иван карта: 4276-3800-1234-5679 подтверждено.\n");
+    let (cp_bytes, _, _) =
+        WINDOWS_1251.encode("Клиент Иван карта: 4276-3800-1234-5679 подтверждено.\n");
     let zip_bytes = build_zip(&[("notes.txt", cp_bytes.as_ref(), 8)]);
     let zip_path = dir.path().join("cp1251_text.zip");
     fs::write(&zip_path, &zip_bytes).unwrap();
@@ -1864,8 +1902,11 @@ fn gate6_f2_html_cyrillic_boundary_and_textarea() {
     let plan = build_test_plan();
     let key = LedgerMasterKey::from_bytes([0x52u8; 32]);
     let service = make_service(&plan);
-    let card_hmac =
-        key.compute_value_hmac("global.payment.card", NORMALIZER_VERSION_V1, b"4276380012345679");
+    let card_hmac = key.compute_value_hmac(
+        "global.payment.card",
+        NORMALIZER_VERSION_V1,
+        b"4276380012345679",
+    );
 
     // (a) Multi-byte Cyrillic around an entity-encoded span -> read_adjacent_char_left / right
     // must trim partial UTF-8 bytes and catch adjacent '1' digits as BoundaryBroken.
@@ -1889,13 +1930,8 @@ fn gate6_f2_html_cyrillic_boundary_and_textarea() {
         let start = html.find(entity_span).unwrap() as u64;
         let end = start + entity_span.len() as u64;
         let loc = Locator::file_byte_range(format!("file:///{name}"), start, end);
-        let mut req = RevealContextRequest::new(
-            &path,
-            &loc,
-            "global.payment.card",
-            *key.key_id(),
-            card_hmac,
-        );
+        let mut req =
+            RevealContextRequest::new(&path, &loc, "global.payment.card", *key.key_id(), card_hmac);
         req.encoding = Some(String::from("UTF-8"));
         match service.reveal_context(&req, &key) {
             RevealContextOutcome::Revealed { status, .. } => {
@@ -1934,8 +1970,11 @@ fn gate6_f4_office_preflight_rejects_oversized_range_before_decompression() {
         ..AntiBombLimits::default()
     };
     let resolver = FormatLocatorResolver::with_limits(limits);
-    let card_hmac =
-        key.compute_value_hmac("global.payment.card", NORMALIZER_VERSION_V1, b"4276380012345679");
+    let card_hmac = key.compute_value_hmac(
+        "global.payment.card",
+        NORMALIZER_VERSION_V1,
+        b"4276380012345679",
+    );
 
     let big_pad = "X".repeat(8 * 1024);
 
@@ -2010,7 +2049,11 @@ fn gate6_f4_office_preflight_rejects_oversized_range_before_decompression() {
         r#"<?xml version="1.0" encoding="UTF-8"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:spreadsheet><text:p>{big_pad}</text:p></office:spreadsheet></office:body></office:document-content>"#
     );
     let ods_bytes = build_zip(&[
-        ("mimetype", b"application/vnd.oasis.opendocument.spreadsheet", 0),
+        (
+            "mimetype",
+            b"application/vnd.oasis.opendocument.spreadsheet",
+            0,
+        ),
         ("content.xml", ods_xml.as_bytes(), 8),
     ]);
     let ods_path = dir.path().join("preflight.ods");
@@ -2075,4 +2118,3 @@ fn gate6_f5_xml_element_exceeding_max_inline_scalar_bytes_resolves() {
     assert_eq!(meta.column_name.as_deref(), Some("note"));
     assert!(snip.contains("4276-3800-1234-5679"));
 }
-

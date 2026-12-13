@@ -262,7 +262,9 @@ impl AuxStreamBuilder {
                 b"s" if self.pc_shared_depth > 0 => self.emit_attrs(e, ev_idx, &[b"v"], dec)?,
                 _ => {}
             },
-            XlsxAuxPartKind::PivotCacheRecords if local.as_ref() == b"s" && self.pc_rec_depth > 0 => {
+            XlsxAuxPartKind::PivotCacheRecords
+                if local.as_ref() == b"s" && self.pc_rec_depth > 0 =>
+            {
                 self.emit_attrs(e, ev_idx, &[b"v"], dec)?;
             }
             _ => {}
@@ -433,8 +435,10 @@ fn collect_aux_edits(
     let mut covered_ranges: Vec<(usize, usize)> = Vec::new();
 
     for &(item_idx, raw_start, raw_end) in explicit {
-        let s = usize::try_from(raw_start).map_err(|_| Box::new(MaskOutcome::AbortedSourceModified))?;
-        let e = usize::try_from(raw_end).map_err(|_| Box::new(MaskOutcome::AbortedSourceModified))?;
+        let s =
+            usize::try_from(raw_start).map_err(|_| Box::new(MaskOutcome::AbortedSourceModified))?;
+        let e =
+            usize::try_from(raw_end).map_err(|_| Box::new(MaskOutcome::AbortedSourceModified))?;
         let target = &prepared[item_idx];
         let live_value = verify_utf8_span_for_mask(
             canonical,
@@ -618,8 +622,10 @@ fn serialize_aux_edits(
                     updates.push((attr_name.clone(), rewritten_val));
                 }
             }
-            let pairs: Vec<(&str, &str)> =
-                updates.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            let pairs: Vec<(&str, &str)> = updates
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
             let rebuilt = clone_start_with_attrs(s, &[], &pairs)?;
             let ev = if is_empty {
                 Event::Empty(rebuilt)

@@ -31,19 +31,21 @@ pub use xlsx::XlsxFormatRewriter;
 
 const NON_GOAL_EXTENSIONS: &[&str] = &[
     "html", "htm", "xhtml", "pdf", "ods", "odt", "odp", "json", "jsonl", "ndjson", "yaml", "yml",
-    "xml", "zip", "tar", "gz", "bz2", "zst", "tgz", "tbz2", "tzst", "pptx", "pptm", "potx",
-    "potm", "xlsx", "xlsm", "xltx", "xltm", "docx", "docm", "dotx", "dotm", "csv", "tsv",
+    "xml", "zip", "tar", "gz", "bz2", "zst", "tgz", "tbz2", "tzst", "pptx", "pptm", "potx", "potm",
+    "xlsx", "xlsm", "xltx", "xltm", "docx", "docm", "dotx", "dotm", "csv", "tsv",
 ];
 
 #[derive(Debug, Clone, Copy, Default)]
 struct NonGoalExtensionRewriter;
 
 fn has_non_goal_extension(path: &Path) -> bool {
-    path.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
-        NON_GOAL_EXTENSIONS
-            .iter()
-            .any(|cand| ext.eq_ignore_ascii_case(cand))
-    })
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            NON_GOAL_EXTENSIONS
+                .iter()
+                .any(|cand| ext.eq_ignore_ascii_case(cand))
+        })
 }
 
 impl FormatRewriter for NonGoalExtensionRewriter {
@@ -107,9 +109,13 @@ pub(crate) fn prepare_targets<'a>(
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         let rule = lookup_rule(catalog, &item.detector_key).map_err(|err| match *err {
-            ads_reveal::ResolveOutcome::UnsupportedDetector => Box::new(MaskOutcome::UnsupportedDetector),
+            ads_reveal::ResolveOutcome::UnsupportedDetector => {
+                Box::new(MaskOutcome::UnsupportedDetector)
+            }
             ads_reveal::ResolveOutcome::DetectorNotFound => Box::new(MaskOutcome::DetectorNotFound),
-            other => Box::new(MaskOutcome::IoError(format!("unexpected rule lookup error: {other:?}"))),
+            other => Box::new(MaskOutcome::IoError(format!(
+                "unexpected rule lookup error: {other:?}"
+            ))),
         })?;
         let Some(master_key) = keys.lookup_key(&item.key_id) else {
             return abort_rewrite(MaskOutcome::AbortedKeyUnavailable);
@@ -171,7 +177,9 @@ pub(crate) fn verify_utf8_span_for_mask(
         target.expected_value_hmac,
     )
     .map_err(|err| match *err {
-        ads_reveal::ResolveOutcome::UnsupportedDetector => Box::new(MaskOutcome::UnsupportedDetector),
+        ads_reveal::ResolveOutcome::UnsupportedDetector => {
+            Box::new(MaskOutcome::UnsupportedDetector)
+        }
         ads_reveal::ResolveOutcome::DetectorNotFound => Box::new(MaskOutcome::DetectorNotFound),
         ads_reveal::ResolveOutcome::KeyUnavailable => Box::new(MaskOutcome::AbortedKeyUnavailable),
         ads_reveal::ResolveOutcome::IoError(msg) => Box::new(MaskOutcome::IoError(msg)),
@@ -180,7 +188,9 @@ pub(crate) fn verify_utf8_span_for_mask(
 
     match status {
         SpanVerifyStatus::Verified => Ok(Zeroizing::new(String::from(&text[span]))),
-        SpanVerifyStatus::UnverifiedPluginError => abort_rewrite(MaskOutcome::AbortedUnverifiedPlugin),
+        SpanVerifyStatus::UnverifiedPluginError => {
+            abort_rewrite(MaskOutcome::AbortedUnverifiedPlugin)
+        }
         SpanVerifyStatus::NotAMatch
         | SpanVerifyStatus::BoundaryBroken
         | SpanVerifyStatus::ValueChanged => abort_rewrite(MaskOutcome::AbortedSourceModified),
@@ -462,7 +472,9 @@ pub(crate) fn dedup_targets<'a>(prepared: &'a [PreparedTarget<'a>]) -> Vec<&'a P
     dedup_target_refs(&refs)
 }
 
-pub(crate) fn dedup_target_refs<'a>(list: &[&'a PreparedTarget<'a>]) -> Vec<&'a PreparedTarget<'a>> {
+pub(crate) fn dedup_target_refs<'a>(
+    list: &[&'a PreparedTarget<'a>],
+) -> Vec<&'a PreparedTarget<'a>> {
     let mut out: Vec<&'a PreparedTarget<'a>> = Vec::with_capacity(list.len());
     for &t in list {
         let exists = out.iter().any(|u| {

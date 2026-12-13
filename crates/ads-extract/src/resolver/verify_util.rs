@@ -239,7 +239,11 @@ pub(crate) fn search_and_verify_in_text(
     expected_value_hmac: Hmac256,
 ) -> Result<(Range<usize>, Zeroizing<String>, SpanVerifyStatus), Box<ResolveOutcome>> {
     if text.is_empty() {
-        return Ok((0..0, Zeroizing::new(String::new()), SpanVerifyStatus::NotAMatch));
+        return Ok((
+            0..0,
+            Zeroizing::new(String::new()),
+            SpanVerifyStatus::NotAMatch,
+        ));
     }
 
     let empty_dicts = InMemoryDictionaryProvider::new();
@@ -312,7 +316,11 @@ pub(crate) fn search_and_verify_in_text(
         let matched = Zeroizing::new(String::from(&text[span.clone()]));
         Ok((span, matched, status))
     } else {
-        Ok((0..0, Zeroizing::new(String::new()), SpanVerifyStatus::NotAMatch))
+        Ok((
+            0..0,
+            Zeroizing::new(String::new()),
+            SpanVerifyStatus::NotAMatch,
+        ))
     }
 }
 
@@ -337,13 +345,13 @@ pub(crate) fn resolve_text_from_cell_or_node(
     };
 
     let radius = req.context_radius_chars.min(MAX_CONTEXT_RADIUS_CHARS);
-    let (context_window, match_range_in_window) = if span.start < span.end || !matched_value.is_empty()
-    {
-        build_context_window(text, span, radius)
-    } else {
-        let truncated = head_chars(text, radius.saturating_mul(2).max(128));
-        (Zeroizing::new(String::from(truncated)), 0..0)
-    };
+    let (context_window, match_range_in_window) =
+        if span.start < span.end || !matched_value.is_empty() {
+            build_context_window(text, span, radius)
+        } else {
+            let truncated = head_chars(text, radius.saturating_mul(2).max(128));
+            (Zeroizing::new(String::from(truncated)), 0..0)
+        };
 
     ResolveOutcome::Resolved(ResolvedLocatorSpan {
         matched_value,
@@ -631,14 +639,14 @@ fn detect_source_encoding(
         {
             return Err(Box::new(ResolveOutcome::IoError(e.to_string())));
         }
-        let encoding = parse_encoding_label(label)
-            .map_err(|msg| Box::new(ResolveOutcome::IoError(msg)))?;
+        let encoding =
+            parse_encoding_label(label).map_err(|msg| Box::new(ResolveOutcome::IoError(msg)))?;
         let bom_len = bom_len_for_encoding(encoding, &head[..head_len]);
         return Ok((encoding, bom_len));
     }
 
-    let head_len = usize::try_from(total_len.min(PROBE_HEAD_MAX_BYTES as u64))
-        .unwrap_or(PROBE_HEAD_MAX_BYTES);
+    let head_len =
+        usize::try_from(total_len.min(PROBE_HEAD_MAX_BYTES as u64)).unwrap_or(PROBE_HEAD_MAX_BYTES);
     let mut head = vec![0u8; head_len];
     if head_len > 0
         && let Err(e) = source.read_exact_at(0, &mut head)

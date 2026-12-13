@@ -7,9 +7,9 @@ pub mod job;
 pub mod mask;
 pub mod pack;
 pub mod profile;
+pub mod reveal;
 pub mod scan;
 pub mod scans;
-pub mod reveal;
 
 use clap::{Parser, Subcommand};
 

@@ -114,9 +114,7 @@ impl ContextSpanIndex {
         win_end: usize,
         on_overlap: &mut impl FnMut(ContextSpan),
     ) {
-        if node_l > max_block
-            || node_l >= self.num_blocks
-            || self.block_max_tree[node] <= win_start
+        if node_l > max_block || node_l >= self.num_blocks || self.block_max_tree[node] <= win_start
         {
             return;
         }
@@ -308,7 +306,8 @@ fn truncate_masked_chars_to_budget(
         .iter()
         .map(|c| c.len_utf8())
         .sum();
-    let left_alloc = (surrounding_budget / 2).max(surrounding_budget.saturating_sub(right_total_bytes));
+    let left_alloc =
+        (surrounding_budget / 2).max(surrounding_budget.saturating_sub(right_total_bytes));
 
     let mut start_idx = target_char_start;
     let mut left_bytes = 0usize;
@@ -687,15 +686,8 @@ mod tests {
             },
         ];
 
-        let out = build_sanitized_context(
-            text,
-            target_start,
-            target_end,
-            det_redact,
-            &spans,
-            6,
-            &plan,
-        );
+        let out =
+            build_sanitized_context(text, target_start, target_end, det_redact, &spans, 6, &plan);
         assert_eq!(out, "****__******__****");
     }
 

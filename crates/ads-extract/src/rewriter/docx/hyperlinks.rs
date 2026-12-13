@@ -133,12 +133,8 @@ fn rewrite_mailto_relationship_tag(
     } else {
         dedup_target_refs(&targets_to_check)
     };
-    let (found, saw_unverified) = find_all_verified_matches_in_text(
-        target,
-        true,
-        &check_list,
-        ctx.options.custom_validator,
-    )?;
+    let (found, saw_unverified) =
+        find_all_verified_matches_in_text(target, true, &check_list, ctx.options.custom_validator)?;
     if saw_unverified {
         return abort_rewrite(MaskOutcome::AbortedUnverifiedPlugin);
     }
@@ -208,7 +204,9 @@ pub(super) fn process_docx_hyperlinks_rels(
                         .get(..7)
                         .is_some_and(|p| p.eq_ignore_ascii_case(b"mailto:"))
                 {
-                    let all_occs = all_occs_by_rid.get(id.as_str()).map_or(&[][..], Vec::as_slice);
+                    let all_occs = all_occs_by_rid
+                        .get(id.as_str())
+                        .map_or(&[][..], Vec::as_slice);
                     let masked_occs = masked_occs_by_rid
                         .get(id.as_str())
                         .map_or(&[][..], Vec::as_slice);

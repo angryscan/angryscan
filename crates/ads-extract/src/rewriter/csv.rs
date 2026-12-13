@@ -130,18 +130,22 @@ impl FormatRewriter for CsvFormatRewriter {
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("tsv"));
 
-        TransactionalMasker::run_transactional_rewrite(file_path, options, |resolved_source, temp_file| {
-            rewrite_csv_file(
-                resolved_source,
-                temp_file,
-                prefer_tsv,
-                &prepared,
-                &flat_items,
-                &escaped_groups,
-                truncated,
-                options,
-            )
-        })
+        TransactionalMasker::run_transactional_rewrite(
+            file_path,
+            options,
+            |resolved_source, temp_file| {
+                rewrite_csv_file(
+                    resolved_source,
+                    temp_file,
+                    prefer_tsv,
+                    &prepared,
+                    &flat_items,
+                    &escaped_groups,
+                    truncated,
+                    options,
+                )
+            },
+        )
     }
 }
 
@@ -188,9 +192,8 @@ fn rewrite_csv_file(
         return Ok((0, Vec::new()));
     }
 
-    let (encoding, bom_len) =
-        resolve_csv_encoding(options.encoding.as_deref(), &raw_bytes, false)
-            .map_err(|msg| Box::new(MaskOutcome::AbortedInvalidOptions(msg)))?;
+    let (encoding, bom_len) = resolve_csv_encoding(options.encoding.as_deref(), &raw_bytes, false)
+        .map_err(|msg| Box::new(MaskOutcome::AbortedInvalidOptions(msg)))?;
 
     let body = &raw_bytes[bom_len.min(raw_bytes.len())..];
     let delimiter = if encoding.is_utf16() {
@@ -263,7 +266,8 @@ fn plan_flat_csv_replacement(
     if start < bom_len as u64 || start > end || end > total_len {
         return abort_rewrite(MaskOutcome::AbortedSourceModified);
     }
-    let s_usize = usize::try_from(start).map_err(|_| Box::new(MaskOutcome::AbortedSourceModified))?;
+    let s_usize =
+        usize::try_from(start).map_err(|_| Box::new(MaskOutcome::AbortedSourceModified))?;
     let e_usize = usize::try_from(end).map_err(|_| Box::new(MaskOutcome::AbortedSourceModified))?;
 
     let field = find_enclosing_field(fields, s_usize, e_usize)
@@ -289,7 +293,9 @@ fn plan_flat_csv_replacement(
         target.expected_value_hmac,
     )
     .map_err(|err| match *err {
-        ads_reveal::ResolveOutcome::UnsupportedDetector => Box::new(MaskOutcome::UnsupportedDetector),
+        ads_reveal::ResolveOutcome::UnsupportedDetector => {
+            Box::new(MaskOutcome::UnsupportedDetector)
+        }
         ads_reveal::ResolveOutcome::DetectorNotFound => Box::new(MaskOutcome::DetectorNotFound),
         ads_reveal::ResolveOutcome::KeyUnavailable => Box::new(MaskOutcome::AbortedKeyUnavailable),
         ads_reveal::ResolveOutcome::IoError(msg) => Box::new(MaskOutcome::IoError(msg)),
@@ -369,8 +375,12 @@ fn plan_escaped_csv_replacement(
 
     let group_targets: Vec<&PreparedTarget<'_>> =
         item_indices.iter().map(|&idx| &prepared[idx]).collect();
-    let edits =
-        assign_explicit_targets_in_text(&cell_text, true, &group_targets, options.custom_validator)?;
+    let edits = assign_explicit_targets_in_text(
+        &cell_text,
+        true,
+        &group_targets,
+        options.custom_validator,
+    )?;
 
     for edit in &edits {
         let t = group_targets[edit.target_index];
@@ -383,15 +393,16 @@ fn plan_escaped_csv_replacement(
     }
 
     let masked_cell = apply_text_edits(&cell_text, &edits);
-    let encoded = encode_quoted_csv_cell(&masked_cell, &trailing_ws, encoding).ok_or_else(|| {
-        let mask_char = edits
-            .first()
-            .map_or('*', |e| group_targets[e.target_index].mask_config.mask_char);
-        Box::new(MaskOutcome::AbortedEncodingUnmappable {
-            encoding: encoding.name().to_string(),
-            mask_char,
-        })
-    })?;
+    let encoded =
+        encode_quoted_csv_cell(&masked_cell, &trailing_ws, encoding).ok_or_else(|| {
+            let mask_char = edits
+                .first()
+                .map_or('*', |e| group_targets[e.target_index].mask_config.mask_char);
+            Box::new(MaskOutcome::AbortedEncodingUnmappable {
+                encoding: encoding.name().to_string(),
+                mask_char,
+            })
+        })?;
 
     Ok((
         ByteReplacement {
@@ -409,8 +420,9 @@ fn encode_quoted_csv_cell(
     encoding: TextEncoding,
 ) -> Option<Vec<u8>> {
     let escaped_inner = Zeroizing::new(masked_cell.replace('"', "\"\""));
-    let mut wrapped =
-        Zeroizing::new(String::with_capacity(escaped_inner.len() + 2 + trailing_ws.len()));
+    let mut wrapped = Zeroizing::new(String::with_capacity(
+        escaped_inner.len() + 2 + trailing_ws.len(),
+    ));
     wrapped.push('"');
     wrapped.push_str(&escaped_inner);
     wrapped.push('"');
@@ -549,7 +561,11 @@ fn write_byte_replacements(
     Ok(())
 }
 
-fn find_enclosing_field(fields: &[CsvFieldSpan], start: usize, end: usize) -> Option<&CsvFieldSpan> {
+fn find_enclosing_field(
+    fields: &[CsvFieldSpan],
+    start: usize,
+    end: usize,
+) -> Option<&CsvFieldSpan> {
     let idx = fields.partition_point(|f| f.raw_start <= start);
     if idx == 0 {
         return None;
@@ -627,7 +643,11 @@ fn scan_csv_field_spans(
     fields
 }
 
-fn try_scan_quoted_span(raw: &[u8], quote_open: usize, delimiter: u8) -> Option<(CsvFieldSpan, usize)> {
+fn try_scan_quoted_span(
+    raw: &[u8],
+    quote_open: usize,
+    delimiter: u8,
+) -> Option<(CsvFieldSpan, usize)> {
     let mut scan = quote_open + 1;
     let mut close_idx = None;
     while scan < raw.len() {

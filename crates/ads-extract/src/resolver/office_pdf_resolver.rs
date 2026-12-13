@@ -242,7 +242,9 @@ pub(crate) fn resolve_ooxml_text_part(
         return ResolveOutcome::IoError(format!("OOXML part not found: {part_path}"));
     };
     if !is_supported_zip_entry(entry) {
-        return ResolveOutcome::IoError(format!("unsupported or encrypted OOXML part: {part_path}"));
+        return ResolveOutcome::IoError(format!(
+            "unsupported or encrypted OOXML part: {part_path}"
+        ));
     }
     if let Some(outcome) = preflight_canonical_range(raw_start, raw_end, rule, &meta) {
         return outcome;
@@ -299,9 +301,7 @@ pub(crate) fn resolve_xlsx_aux_part(
     let pad = (radius as u64).saturating_mul(4).saturating_add(256);
     let mut sink = BoundedRangeSink::new(raw_start, raw_end, pad);
 
-    if let Err(e) =
-        extract_xlsx_aux_part_to_sink(archive, entry, kind, quota, ctx, &mut sink)
-    {
+    if let Err(e) = extract_xlsx_aux_part_to_sink(archive, entry, kind, quota, ctx, &mut sink) {
         return ResolveOutcome::IoError(e.to_string());
     }
 
@@ -332,17 +332,11 @@ pub(crate) fn resolve_xlsx_cell(
         ));
     }
 
-    let (header_raw, target_cell_raw) = match scan_xlsx_sheet_for_cell(
-        archive,
-        entry,
-        target_row,
-        target_col,
-        quota,
-        ctx,
-    ) {
-        Ok(res) => res,
-        Err(e) => return ResolveOutcome::IoError(e.to_string()),
-    };
+    let (header_raw, target_cell_raw) =
+        match scan_xlsx_sheet_for_cell(archive, entry, target_row, target_col, quota, ctx) {
+            Ok(res) => res,
+            Err(e) => return ResolveOutcome::IoError(e.to_string()),
+        };
 
     let mut needed_sst = Vec::new();
     if let Some((XlsxCellType::SharedString, ref raw)) = header_raw
@@ -824,13 +818,7 @@ pub(crate) fn resolve_ods_cell(
     }
 
     let (header_opt, cell_opt) = match scan_ods_content_for_cell(
-        archive,
-        entry,
-        sheet_name,
-        target_row,
-        target_col,
-        quota,
-        ctx,
+        archive, entry, sheet_name, target_row, target_col, quota, ctx,
     ) {
         Ok(res) => res,
         Err(e) => return ResolveOutcome::IoError(e.to_string()),
@@ -966,8 +954,11 @@ impl<'a> OdsCellScanState<'a> {
                 let repeat = parse_repeat_attr(empty, b"number-columns-repeated", dec)?;
                 let fallback = parse_ods_cell_fallback_value(empty, dec)?;
                 if !fallback.is_empty() {
-                    self.row_cells
-                        .push((self.col_idx, repeat.min(MAX_NON_EMPTY_COL_REPEAT), fallback));
+                    self.row_cells.push((
+                        self.col_idx,
+                        repeat.min(MAX_NON_EMPTY_COL_REPEAT),
+                        fallback,
+                    ));
                 }
                 self.col_idx = self.col_idx.saturating_add(repeat);
             }
@@ -1167,7 +1158,9 @@ pub(crate) fn resolve_pdf_page_from_source(
             });
         }
         Err(PdfFail::Escalate(reason)) => {
-            return ResolveOutcome::IoError(format!("PDF unsupported in fast resolver: {reason:?}"));
+            return ResolveOutcome::IoError(format!(
+                "PDF unsupported in fast resolver: {reason:?}"
+            ));
         }
         Err(PdfFail::Hard(err)) => return ResolveOutcome::IoError(err.to_string()),
     };

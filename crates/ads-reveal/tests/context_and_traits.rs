@@ -207,8 +207,7 @@ fn reveal_context_modes_protect_neighboring_pii_and_support_raw_with_key_check()
     let mut scratch =
         ads_detect::DetectionScratch::new(&plan, ads_detect::ScratchBudget::default()).unwrap();
     let balanced_out =
-        scan_text_with_profile(&plan, &mut scratch, csv_line, ScanProfile::Balanced, None)
-            .unwrap();
+        scan_text_with_profile(&plan, &mut scratch, csv_line, ScanProfile::Balanced, None).unwrap();
     assert!(
         !balanced_out
             .findings
@@ -228,8 +227,11 @@ fn reveal_context_modes_protect_neighboring_pii_and_support_raw_with_key_check()
     let card_start = csv_line.find("4276-3800-1234-5679").unwrap() as u64;
     let card_end = card_start + "4276-3800-1234-5679".len() as u64;
     let card_loc = Locator::file_byte_range("file:///row.csv", card_start, card_end);
-    let card_hmac =
-        key.compute_value_hmac("global.payment.card", NORMALIZER_VERSION_V1, b"4276380012345679");
+    let card_hmac = key.compute_value_hmac(
+        "global.payment.card",
+        NORMALIZER_VERSION_V1,
+        b"4276380012345679",
+    );
 
     let service = RevealContextService::new(Arc::clone(&plan));
     let default_req = RevealContextRequest::new(
@@ -354,17 +356,15 @@ fn mask_all_findings_edge_protection_masks_partial_neighbor_at_radius_boundary()
     let card_start = content.find("4276-3800-1234-5679").unwrap() as u64;
     let card_end = card_start + "4276-3800-1234-5679".len() as u64;
     let loc = Locator::file_byte_range("file:///edge.txt", card_start, card_end);
-    let card_hmac =
-        key.compute_value_hmac("global.payment.card", NORMALIZER_VERSION_V1, b"4276380012345679");
+    let card_hmac = key.compute_value_hmac(
+        "global.payment.card",
+        NORMALIZER_VERSION_V1,
+        b"4276380012345679",
+    );
 
     let service = RevealContextService::new(plan);
-    let mut req = RevealContextRequest::new(
-        &path,
-        &loc,
-        "global.payment.card",
-        *key.key_id(),
-        card_hmac,
-    );
+    let mut req =
+        RevealContextRequest::new(&path, &loc, "global.payment.card", *key.key_id(), card_hmac);
     req.context_radius_chars = 12;
 
     match service.reveal_context(&req, &key) {
@@ -377,7 +377,10 @@ fn mask_all_findings_edge_protection_masks_partial_neighbor_at_radius_boundary()
             assert_eq!(status, SpanVerifyStatus::Verified);
             assert_eq!(matched_value, None);
             // Both partial edge PIIs must be completely masked in the sliced snippet:
-            assert!(!snippet.contains("Иванович"), "left edge leaked: {snippet:?}");
+            assert!(
+                !snippet.contains("Иванович"),
+                "left edge leaked: {snippet:?}"
+            );
             assert!(!snippet.contains("Иван"), "left edge leaked: {snippet:?}");
             assert!(!snippet.contains("112"), "right edge leaked: {snippet:?}");
             assert!(!snippet.contains("23"), "right edge leaked: {snippet:?}");
@@ -394,8 +397,11 @@ fn flat_resolver_and_context_service_support_cp1251_and_utf16le_bom() {
     let dir = tempdir().expect("tempdir");
     let plan = build_test_plan();
     let key = LedgerMasterKey::from_bytes([0x13u8; 32]);
-    let card_hmac =
-        key.compute_value_hmac("global.payment.card", NORMALIZER_VERSION_V1, b"4276380012345679");
+    let card_hmac = key.compute_value_hmac(
+        "global.payment.card",
+        NORMALIZER_VERSION_V1,
+        b"4276380012345679",
+    );
 
     let text = "Иванов Иван Иванович; 4276-3800-1234-5679; 112-233-445 95";
     let service = RevealContextService::new(Arc::clone(&plan));
@@ -621,8 +627,11 @@ fn custom_resolver_and_rewriter_respect_priority_and_preserve_flat_on_demand_rev
 
     let plan = build_test_plan();
     let key = LedgerMasterKey::from_bytes([0x14u8; 32]);
-    let card_hmac =
-        key.compute_value_hmac("global.payment.card", NORMALIZER_VERSION_V1, b"4276380012345679");
+    let card_hmac = key.compute_value_hmac(
+        "global.payment.card",
+        NORMALIZER_VERSION_V1,
+        b"4276380012345679",
+    );
 
     let composite_loc = Locator::new(
         "file:///bundle.zip",
@@ -668,8 +677,8 @@ fn custom_resolver_and_rewriter_respect_priority_and_preserve_flat_on_demand_rev
     );
 
     // 2. Registering mock archive resolver allows RevealContextService to resolve + MaskAllFindings.
-    let service = RevealContextService::new(Arc::clone(&plan))
-        .with_resolver(Box::new(MockArchiveResolver {
+    let service =
+        RevealContextService::new(Arc::clone(&plan)).with_resolver(Box::new(MockArchiveResolver {
             hits: AtomicUsize::new(0),
         }));
     assert_eq!(service.resolver_names(), vec!["mock-archive", "flat-file"]);
@@ -690,10 +699,11 @@ fn custom_resolver_and_rewriter_respect_priority_and_preserve_flat_on_demand_rev
     }
 
     // 3. Priority order: prepended resolver handling flat locators runs before FlatFileLocatorResolver.
-    let prioritized = RevealContextService::new(Arc::clone(&plan))
-        .with_resolver(Box::new(MockPriorityFlatResolver {
+    let prioritized = RevealContextService::new(Arc::clone(&plan)).with_resolver(Box::new(
+        MockPriorityFlatResolver {
             hits: AtomicUsize::new(0),
-        }));
+        },
+    ));
     assert_eq!(
         prioritized.resolver_names(),
         vec!["mock-priority-flat", "flat-file"]
@@ -722,8 +732,11 @@ fn mask_dispatcher_prioritizes_custom_rewriter_and_delegates_flat_and_truncated(
     let plan = build_test_plan();
     let catalog = ads_reveal::DetectionPlanCatalog::new(plan);
     let key = LedgerMasterKey::from_bytes([0x15u8; 32]);
-    let card_hmac =
-        key.compute_value_hmac("global.payment.card", NORMALIZER_VERSION_V1, b"4276380012345679");
+    let card_hmac = key.compute_value_hmac(
+        "global.payment.card",
+        NORMALIZER_VERSION_V1,
+        b"4276380012345679",
+    );
 
     let composite_loc = Locator::new(
         "file:///bundle.zip",

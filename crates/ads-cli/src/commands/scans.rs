@@ -5,8 +5,8 @@ use std::error::Error;
 use std::process::ExitCode;
 
 use ads_app::{
-    AppError, DiffOptions, DiscoveryStats, FacetCounts, ObjectStatus, PluginFaultSummary,
-    ReadPlan, ScanDiff, ScanIndexEntry, ScanLifecycleState, ScanOverview, ScanSummary, Severity,
+    AppError, DiffOptions, DiscoveryStats, FacetCounts, ObjectStatus, PluginFaultSummary, ReadPlan,
+    ScanDiff, ScanIndexEntry, ScanLifecycleState, ScanOverview, ScanSummary, Severity,
 };
 use ads_store::ValueDiffStatus;
 use clap::{Args, Subcommand};
@@ -379,10 +379,7 @@ fn format_status_facets(
         .join(", ")
 }
 
-fn format_severity_facets(
-    map: &BTreeMap<Severity, u64>,
-    localizer: &ads_app::Localizer,
-) -> String {
+fn format_severity_facets(map: &BTreeMap<Severity, u64>, localizer: &ads_app::Localizer) -> String {
     map.iter()
         .map(|(k, v)| format!("{}={v}", format_severity(*k, localizer)))
         .collect::<Vec<_>>()
@@ -402,10 +399,7 @@ fn print_scan_diff(diff: &ScanDiff, json: bool) -> Result<(), Box<dyn Error>> {
         return print_json(&payload);
     }
 
-    println!(
-        "diff {} -> {}",
-        diff.base_scan_ulid, diff.target_scan_ulid
-    );
+    println!("diff {} -> {}", diff.base_scan_ulid, diff.target_scan_ulid);
     print_path_diff(&diff.path_diff);
     print_value_diff(&value_diff_json);
 

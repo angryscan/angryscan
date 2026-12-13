@@ -301,9 +301,7 @@ fn format_warning(warning: &MaskWarning) -> String {
             part_path,
             old_rel_id,
             new_rel_id,
-        } => format!(
-            "shared hyperlink {old_rel_id} -> {new_rel_id} rewritten in '{part_path}'"
-        ),
+        } => format!("shared hyperlink {old_rel_id} -> {new_rel_id} rewritten in '{part_path}'"),
     }
 }
 

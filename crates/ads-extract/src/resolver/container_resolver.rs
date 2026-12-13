@@ -27,8 +27,8 @@ use crate::zip::ZipArchive;
 
 use super::csv_resolver::{CsvTarget, resolve_csv_from_source};
 use super::office_pdf_resolver::{
-    resolve_odf_part_range, resolve_ods_cell, resolve_ooxml_text_part, resolve_pdf_page_from_source,
-    resolve_xlsx_aux_part, resolve_xlsx_cell,
+    resolve_odf_part_range, resolve_ods_cell, resolve_ooxml_text_part,
+    resolve_pdf_page_from_source, resolve_xlsx_aux_part, resolve_xlsx_cell,
 };
 use super::structured::{
     SourceReader, resolve_html_file_range_from_source, resolve_html_structured_from_source,
@@ -68,8 +68,8 @@ fn read_probe_head_tail(
     source: &dyn RandomAccessSource,
 ) -> io::Result<(Vec<u8>, Option<Vec<u8>>, u64)> {
     let total_len = source.len();
-    let head_len = usize::try_from(total_len.min(PROBE_HEAD_MAX_BYTES as u64))
-        .unwrap_or(PROBE_HEAD_MAX_BYTES);
+    let head_len =
+        usize::try_from(total_len.min(PROBE_HEAD_MAX_BYTES as u64)).unwrap_or(PROBE_HEAD_MAX_BYTES);
     let mut head = vec![0u8; head_len];
     if head_len > 0 {
         source.read_exact_at(0, &mut head)?;
@@ -426,17 +426,7 @@ fn try_resolve_odf_zip_leaf(
             LocatorSegment::SpreadsheetCell { sheet, row, col },
         ] if odf_fmt == "ods" && path.eq_ignore_ascii_case("content.xml") => {
             Some(resolve_ods_cell(
-                archive,
-                path,
-                sheet,
-                *row,
-                *col,
-                arch_owned,
-                quota,
-                ctx,
-                req,
-                rule,
-                master_key,
+                archive, path, sheet, *row, *col, arch_owned, quota, ctx, req, rule, master_key,
             ))
         }
         [
@@ -447,18 +437,8 @@ fn try_resolve_odf_zip_leaf(
         {
             let is_ods_aux = odf_fmt == "ods" && path.eq_ignore_ascii_case("content.xml");
             Some(resolve_odf_part_range(
-                archive,
-                odf_fmt,
-                path,
-                is_ods_aux,
-                *start,
-                *end,
-                arch_owned,
-                quota,
-                ctx,
-                req,
-                rule,
-                master_key,
+                archive, odf_fmt, path, is_ods_aux, *start, *end, arch_owned, quota, ctx, req,
+                rule, master_key,
             ))
         }
         _ => None,
@@ -568,11 +548,11 @@ fn unwrap_zip_entry_and_recurse(
         ctx.cancel,
         Some(io_error),
     );
-    let child_data = match materialize_child_stream(&mut guarded, Some(entry.uncompressed_size), ctx)
-    {
-        Ok(d) => d,
-        Err(e) => return ResolveOutcome::IoError(e.to_string()),
-    };
+    let child_data =
+        match materialize_child_stream(&mut guarded, Some(entry.uncompressed_size), ctx) {
+            Ok(d) => d,
+            Err(e) => return ResolveOutcome::IoError(e.to_string()),
+        };
 
     let mut next_chain = archive_chain;
     next_chain.push(entry_path.to_owned());

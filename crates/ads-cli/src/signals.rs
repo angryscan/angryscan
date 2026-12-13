@@ -46,7 +46,8 @@ impl<'a> StartingScanGuard<'a> {
         pause_fn: impl Fn() + Send + Sync + 'static,
     ) -> ActiveScanGuard<'a> {
         self.armed = false;
-        self.controller.register_active_scan(pause_requested, pause_fn)
+        self.controller
+            .register_active_scan(pause_requested, pause_fn)
     }
 }
 

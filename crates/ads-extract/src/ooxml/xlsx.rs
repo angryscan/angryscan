@@ -821,19 +821,11 @@ enum ThreadedCommentStage {
 }
 
 enum XlsxAuxModeState {
-    RevisionLog {
-        in_is: bool,
-        in_v: bool,
-        in_t: bool,
-    },
+    RevisionLog { in_is: bool, in_v: bool, in_t: bool },
     Comments(CommentParseStage),
     ThreadedComments(ThreadedCommentStage),
-    PivotCacheDefinition {
-        shared_items_depth: usize,
-    },
-    PivotCacheRecords {
-        record_depth: usize,
-    },
+    PivotCacheDefinition { shared_items_depth: usize },
+    PivotCacheRecords { record_depth: usize },
 }
 
 pub(crate) struct XlsxAuxXmlParser {
@@ -854,9 +846,9 @@ impl XlsxAuxXmlParser {
             XlsxAuxPartKind::ThreadedComments => {
                 XlsxAuxModeState::ThreadedComments(ThreadedCommentStage::Outside)
             }
-            XlsxAuxPartKind::PivotCacheDefinition => {
-                XlsxAuxModeState::PivotCacheDefinition { shared_items_depth: 0 }
-            }
+            XlsxAuxPartKind::PivotCacheDefinition => XlsxAuxModeState::PivotCacheDefinition {
+                shared_items_depth: 0,
+            },
             XlsxAuxPartKind::PivotCacheRecords => {
                 XlsxAuxModeState::PivotCacheRecords { record_depth: 0 }
             }
@@ -943,16 +935,14 @@ impl XlsxAuxXmlParser {
                 }
                 _ => {}
             },
-            XlsxAuxModeState::PivotCacheDefinition { shared_items_depth } => {
-                match local.as_ref() {
-                    b"cacheField" => emit_named_attrs(start, &[b"name"], decoder, stream)?,
-                    b"sharedItems" | b"groupItems" => *shared_items_depth += 1,
-                    b"s" if *shared_items_depth > 0 => {
-                        emit_named_attrs(start, &[b"v"], decoder, stream)?;
-                    }
-                    _ => {}
+            XlsxAuxModeState::PivotCacheDefinition { shared_items_depth } => match local.as_ref() {
+                b"cacheField" => emit_named_attrs(start, &[b"name"], decoder, stream)?,
+                b"sharedItems" | b"groupItems" => *shared_items_depth += 1,
+                b"s" if *shared_items_depth > 0 => {
+                    emit_named_attrs(start, &[b"v"], decoder, stream)?;
                 }
-            }
+                _ => {}
+            },
             XlsxAuxModeState::PivotCacheRecords { record_depth } => match local.as_ref() {
                 b"r" => *record_depth += 1,
                 b"s" if *record_depth > 0 => {
@@ -975,15 +965,13 @@ impl XlsxAuxXmlParser {
             XlsxAuxModeState::RevisionLog { .. } if local.as_ref() == b"rsnm" => {
                 emit_named_attrs(empty, &[b"oldName", b"newName"], decoder, stream)?;
             }
-            XlsxAuxModeState::PivotCacheDefinition { shared_items_depth } => {
-                match local.as_ref() {
-                    b"cacheField" => emit_named_attrs(empty, &[b"name"], decoder, stream)?,
-                    b"s" if *shared_items_depth > 0 => {
-                        emit_named_attrs(empty, &[b"v"], decoder, stream)?;
-                    }
-                    _ => {}
+            XlsxAuxModeState::PivotCacheDefinition { shared_items_depth } => match local.as_ref() {
+                b"cacheField" => emit_named_attrs(empty, &[b"name"], decoder, stream)?,
+                b"s" if *shared_items_depth > 0 => {
+                    emit_named_attrs(empty, &[b"v"], decoder, stream)?;
                 }
-            }
+                _ => {}
+            },
             XlsxAuxModeState::PivotCacheRecords { record_depth }
                 if local.as_ref() == b"s" && *record_depth > 0 =>
             {

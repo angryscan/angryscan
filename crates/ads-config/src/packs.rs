@@ -296,11 +296,7 @@ fn resolve_env_packs_dir(options: &PackDiscoveryOptions) -> Option<PathBuf> {
         None => PathBuf::from(std::env::var_os("ADS_PACKS_DIR")?),
     };
     let s = raw.to_string_lossy();
-    if s.trim().is_empty() {
-        None
-    } else {
-        Some(raw)
-    }
+    if s.trim().is_empty() { None } else { Some(raw) }
 }
 
 fn resolve_binary_packs_dir(options: &PackDiscoveryOptions) -> Option<PathBuf> {

@@ -12,9 +12,7 @@ use crate::source::RandomAccessSource;
 use crate::structured::{JsonPathBuilder, strip_utf8_bom};
 
 use super::super::verify_util::{CatalogRule, MAX_CONTEXT_RADIUS_CHARS, build_context_window};
-use super::{
-    BestCandidate, MAX_STRUCTURED_LINE_BYTES, SourceReader, last_member_from_json_path,
-};
+use super::{BestCandidate, MAX_STRUCTURED_LINE_BYTES, SourceReader, last_member_from_json_path};
 
 const MAX_JSON_DEPTH: usize = 256;
 
@@ -120,7 +118,8 @@ pub(crate) fn resolve_jsonl_from_source(
             && line_str[first + needle.len()..].find(needle).is_none()
         {
             let radius = req.context_radius_chars.min(MAX_CONTEXT_RADIUS_CHARS);
-            let (win, range) = build_context_window(line_str, first..(first + needle.len()), radius);
+            let (win, range) =
+                build_context_window(line_str, first..(first + needle.len()), radius);
             best.context_window = win;
             best.match_range_in_window = range;
         }

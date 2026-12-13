@@ -31,11 +31,7 @@ pub fn plan_options_from_profile(profile: &ScanProfileConfig) -> PlanOptions {
         profile
             .user_signatures
             .iter()
-            .filter(|sig| {
-                profile
-                    .min_severity
-                    .is_none_or(|min| sig.severity >= min)
-            })
+            .filter(|sig| profile.min_severity.is_none_or(|min| sig.severity >= min))
             .map(UserSignatureConfig::to_user_signature)
             .collect()
     };
@@ -81,8 +77,7 @@ pub fn plan_options_for_sources(
 /// Builds the [`DetectorManifestEntry`] snapshot persisted in `ScanMeta` for a compiled [`DetectionPlan`].
 #[must_use]
 pub fn detector_manifest_from_plan(plan: &DetectionPlan) -> Vec<DetectorManifestEntry> {
-    let mut entries =
-        Vec::with_capacity(plan.detectors().len() + plan.user_signatures().len());
+    let mut entries = Vec::with_capacity(plan.detectors().len() + plan.user_signatures().len());
 
     for resolved in plan.detectors() {
         let det = &resolved.detector;
@@ -367,7 +362,11 @@ fn hash_bool(hasher: &mut Sha256, v: bool) {
 }
 
 fn hash_f64(hasher: &mut Sha256, v: f64) {
-    let canonical = if v == 0.0 { 0.0f64.to_bits() } else { v.to_bits() };
+    let canonical = if v == 0.0 {
+        0.0f64.to_bits()
+    } else {
+        v.to_bits()
+    };
     hash_u64(hasher, canonical);
 }
 

@@ -241,7 +241,10 @@ struct CoordinatedWorkerWriter {
 
 impl WorkerResultWriter for CoordinatedWorkerWriter {
     fn try_emit_batch(&mut self, batch: FindingBatch) -> Result<(), SinkError> {
-        let local_stats = self.stream_stats.as_ref().map(|_| compute_batch_stats(&batch));
+        let local_stats = self
+            .stream_stats
+            .as_ref()
+            .map(|_| compute_batch_stats(&batch));
         let res = (|| {
             if let Some(w) = &mut self.store_writer {
                 if self.stream_writer.is_some() {
@@ -259,7 +262,10 @@ impl WorkerResultWriter for CoordinatedWorkerWriter {
     }
 
     fn emit_batch(&mut self, batch: FindingBatch) -> Result<(), SinkError> {
-        let local_stats = self.stream_stats.as_ref().map(|_| compute_batch_stats(&batch));
+        let local_stats = self
+            .stream_stats
+            .as_ref()
+            .map(|_| compute_batch_stats(&batch));
         let res = (|| {
             if let Some(w) = &mut self.store_writer {
                 if self.stream_writer.is_some() {

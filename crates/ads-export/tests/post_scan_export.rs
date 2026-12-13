@@ -1479,11 +1479,7 @@ fn setup_1500_affected_objects_store(tmp: &TempDir, total_affected: u64) -> std:
     scan_dir
 }
 
-fn export_format_bytes(
-    ro: &ScanStore,
-    format: ExportFormat,
-    packs: &[Pack],
-) -> Vec<u8> {
+fn export_format_bytes(ro: &ScanStore, format: ExportFormat, packs: &[Pack]) -> Vec<u8> {
     let mut buf = Vec::new();
     export_scan_to_writer(
         ro,
@@ -1514,7 +1510,11 @@ fn gate8_f1_exports_1500_affected_objects_in_object_id_asc_order_across_all_form
     let jsonl_ids: Vec<u64> = String::from_utf8(jsonl_buf)
         .unwrap()
         .lines()
-        .map(|l| serde_json::from_str::<ExportFindingDto>(l).unwrap().object_id)
+        .map(|l| {
+            serde_json::from_str::<ExportFindingDto>(l)
+                .unwrap()
+                .object_id
+        })
         .collect();
     assert_eq!(jsonl_ids, expected_ids);
 

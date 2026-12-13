@@ -323,7 +323,9 @@ fn read_flat_context_window(
     let win_len = usize::try_from(ctx_end - ctx_start).unwrap_or(0);
     file.seek(SeekFrom::Start(ctx_start))?;
     let mut win_bytes = Zeroizing::new(Vec::with_capacity(win_len));
-    file.by_ref().take(ctx_end - ctx_start).read_to_end(&mut win_bytes)?;
+    file.by_ref()
+        .take(ctx_end - ctx_start)
+        .read_to_end(&mut win_bytes)?;
 
     let rel_start = usize::try_from(raw_start - ctx_start)
         .unwrap_or(0)

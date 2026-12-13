@@ -202,7 +202,12 @@ fn build_catalog() -> Pack {
     build_signed_pack(&[card_det, numeric_card_det, email_det, surname_det])
 }
 
-fn value_hmac(key: &LedgerMasterKey, catalog: &dyn DetectorCatalog, det_key: &str, raw: &str) -> Hmac256 {
+fn value_hmac(
+    key: &LedgerMasterKey,
+    catalog: &dyn DetectorCatalog,
+    det_key: &str,
+    raw: &str,
+) -> Hmac256 {
     let (det, _) = catalog.get_detector(det_key).expect("detector in catalog");
     let norm = det.normalizer.normalize(raw);
     key.compute_value_hmac(&det.key, det.normalizer_version, norm.as_bytes())
@@ -304,7 +309,10 @@ fn extract_docx_chunks(path: &Path) -> Vec<(String, Vec<LocatorSegment>)> {
     sink.chunks
 }
 
-type XlsxExtractTuple = (Vec<Vec<OwnedRecordField>>, Vec<(String, Vec<LocatorSegment>)>);
+type XlsxExtractTuple = (
+    Vec<Vec<OwnedRecordField>>,
+    Vec<(String, Vec<LocatorSegment>)>,
+);
 
 fn extract_xlsx_records_and_chunks(path: &Path) -> XlsxExtractTuple {
     let bytes = fs::read(path).expect("read xlsx");
@@ -412,7 +420,13 @@ fn dispatcher_returns_unsupported_locator_for_non_goals_and_routes_csv_xlsx_docx
         card_hmac,
     );
     assert_eq!(
-        dispatcher.mask_single(&zip_path, &zip_item, &catalog, &keys, &MaskOptions::default()),
+        dispatcher.mask_single(
+            &zip_path,
+            &zip_item,
+            &catalog,
+            &keys,
+            &MaskOptions::default()
+        ),
         MaskOutcome::UnsupportedLocator
     );
 
@@ -512,7 +526,13 @@ fn dispatcher_returns_unsupported_locator_for_non_goals_and_routes_csv_xlsx_docx
         card_hmac,
     );
     assert_eq!(
-        dispatcher.mask_single(&xlsx_embed, &embed_item, &catalog, &keys, &MaskOptions::default()),
+        dispatcher.mask_single(
+            &xlsx_embed,
+            &embed_item,
+            &catalog,
+            &keys,
+            &MaskOptions::default()
+        ),
         MaskOutcome::UnsupportedLocator
     );
 
@@ -525,9 +545,24 @@ fn dispatcher_returns_unsupported_locator_for_non_goals_and_routes_csv_xlsx_docx
         keys.key_id,
         card_hmac,
     );
-    let txt_out = dispatcher.mask_single(&txt_path, &txt_item, &catalog, &keys, &MaskOptions::default());
-    assert!(matches!(txt_out, MaskOutcome::Masked { replaced_count: 1, .. }));
-    assert_eq!(fs::read_to_string(&txt_path).unwrap(), "card=4276-****-****-5679\n");
+    let txt_out = dispatcher.mask_single(
+        &txt_path,
+        &txt_item,
+        &catalog,
+        &keys,
+        &MaskOptions::default(),
+    );
+    assert!(matches!(
+        txt_out,
+        MaskOutcome::Masked {
+            replaced_count: 1,
+            ..
+        }
+    ));
+    assert_eq!(
+        fs::read_to_string(&txt_path).unwrap(),
+        "card=4276-****-****-5679\n"
+    );
 }
 
 #[test]
@@ -543,7 +578,11 @@ fn csv_unquoted_delimiter_injection_aborts_without_modifying_source() {
     for (fname, content, bad_char) in [
         ("a.csv", format!("name,card,note\nalice,{card},ok\n"), ','),
         ("b.csv", format!("name;card;note\nalice;{card};ok\n"), ';'),
-        ("c.tsv", format!("name\tcard\tnote\nalice\t{card}\tok\n"), '\t'),
+        (
+            "c.tsv",
+            format!("name\tcard\tnote\nalice\t{card}\tok\n"),
+            '\t',
+        ),
         ("d.csv", format!("name,card,note\nalice,{card},ok\n"), '"'),
         ("e.csv", format!("name,card,note\nalice,{card},ok\n"), '\n'),
         ("f.csv", format!("name,card,note\nalice,{card},ok\n"), '\r'),
@@ -595,8 +634,18 @@ fn csv_quoted_without_double_quotes_allows_delimiter_and_escapes_quotes() {
     )
     .with_mask_config(MaskConfig::preserve_format(4, 4, ','));
 
-    let outcome = dispatcher.mask_single(&csv_path, &item, &catalog, &keys, &MaskOptions::default());
-    assert!(matches!(outcome, MaskOutcome::Masked { replaced_count: 1, .. }), "got {outcome:?}");
+    let outcome =
+        dispatcher.mask_single(&csv_path, &item, &catalog, &keys, &MaskOptions::default());
+    assert!(
+        matches!(
+            outcome,
+            MaskOutcome::Masked {
+                replaced_count: 1,
+                ..
+            }
+        ),
+        "got {outcome:?}"
+    );
     let after = fs::read_to_string(&csv_path).unwrap();
     assert_eq!(after, "name,card,note\nalice,\"4276-,,,,-,,,,-5679\",ok\n");
 
@@ -610,9 +659,20 @@ fn csv_quoted_without_double_quotes_allows_delimiter_and_escapes_quotes() {
         card_hmac,
     )
     .with_mask_config(MaskConfig::preserve_format(4, 4, '"'));
-    let out_q =
-        dispatcher.mask_single(&csv_quote_path, &item_q, &catalog, &keys, &MaskOptions::default());
-    assert!(matches!(out_q, MaskOutcome::Masked { replaced_count: 1, .. }));
+    let out_q = dispatcher.mask_single(
+        &csv_quote_path,
+        &item_q,
+        &catalog,
+        &keys,
+        &MaskOptions::default(),
+    );
+    assert!(matches!(
+        out_q,
+        MaskOutcome::Masked {
+            replaced_count: 1,
+            ..
+        }
+    ));
     let reextracted = extract_csv_records(&csv_quote_path);
     assert_eq!(reextracted[0][1].value, "4276-\"\"\"\"-\"\"\"\"-5679");
 }
@@ -658,9 +718,16 @@ fn csv_double_quoted_cell_and_mixed_batch_reextracts_cleanly() {
         MaskItem::new(contact_loc, "global.contact.email", keys.key_id, he),
     ];
 
-    let outcome = dispatcher.mask_batch(&csv_path, &items, &catalog, &keys, &MaskOptions::default());
+    let outcome =
+        dispatcher.mask_batch(&csv_path, &items, &catalog, &keys, &MaskOptions::default());
     assert!(
-        matches!(outcome, MaskOutcome::Masked { replaced_count: 3, .. }),
+        matches!(
+            outcome,
+            MaskOutcome::Masked {
+                replaced_count: 3,
+                ..
+            }
+        ),
         "got {outcome:?}"
     );
 
@@ -696,8 +763,13 @@ fn csv_cp1251_and_unmappable_mask_char() {
     let note_loc = loc(records[0][1].locator_segments.clone());
 
     // Unmappable mask_char '●' -> AbortedEncodingUnmappable without touching file
-    let bad_item = MaskItem::new(surname_loc.clone(), "ru.person.surname", keys.key_id, h_surname)
-        .with_mask_config(MaskConfig::keep_first(2, '●'));
+    let bad_item = MaskItem::new(
+        surname_loc.clone(),
+        "ru.person.surname",
+        keys.key_id,
+        h_surname,
+    )
+    .with_mask_config(MaskConfig::keep_first(2, '●'));
     let opts = MaskOptions {
         encoding: Some(String::from("windows-1251")),
         ..MaskOptions::default()
@@ -719,7 +791,13 @@ fn csv_cp1251_and_unmappable_mask_char() {
     ];
     let ok_out = rewriter.mask_batch(&csv_path, &items, &catalog, &keys, &opts);
     assert!(
-        matches!(ok_out, MaskOutcome::Masked { replaced_count: 2, .. }),
+        matches!(
+            ok_out,
+            MaskOutcome::Masked {
+                replaced_count: 2,
+                ..
+            }
+        ),
         "got {ok_out:?}"
     );
     let reextracted = extract_csv_records(&csv_path);
@@ -824,17 +902,20 @@ fn xlsx_shared_strings_both_masked_and_partial_mask() {
     // 2. Mask ONLY 1 of 2 references to si[1]
     let path_one = dir.path().join("one.xlsx");
     fs::write(&path_one, build_xlsx_with_shared_strings(&[])).unwrap();
-    let out_one = dispatcher.mask_single(&path_one, &item1, &catalog, &keys, &MaskOptions::default());
+    let out_one =
+        dispatcher.mask_single(&path_one, &item1, &catalog, &keys, &MaskOptions::default());
     match out_one {
         MaskOutcome::Masked {
             replaced_count: 1,
             warnings,
             ..
         } => {
-            assert!(warnings.contains(&MaskWarning::SharedStringStillReferenced {
-                shared_string_index: 1,
-                remaining_refs: 1,
-            }));
+            assert!(
+                warnings.contains(&MaskWarning::SharedStringStillReferenced {
+                    shared_string_index: 1,
+                    remaining_refs: 1,
+                })
+            );
         }
         other => panic!("expected Masked with SharedStringStillReferenced, got {other:?}"),
     }
@@ -895,7 +976,13 @@ fn xlsx_pivot_cache_three_levels() {
         ]),
     )
     .unwrap();
-    let out1 = dispatcher.mask_batch(&p1, &[item1.clone(), item2.clone()], &catalog, &keys, &MaskOptions::default());
+    let out1 = dispatcher.mask_batch(
+        &p1,
+        &[item1.clone(), item2.clone()],
+        &catalog,
+        &keys,
+        &MaskOptions::default(),
+    );
     assert!(
         matches!(out1, MaskOutcome::Masked { replaced_count: 2, ref warnings, .. } if warnings.is_empty()),
         "got {out1:?}"
@@ -917,13 +1004,25 @@ fn xlsx_pivot_cache_three_levels() {
     fs::write(
         &p2,
         build_xlsx_with_shared_strings(&[
-            ("xl/pivotCache/pivotCacheDefinition1.xml", pc_def_pii.as_bytes()),
-            ("xl/pivotCache/pivotCacheRecords1.xml", pc_rec_pii.as_bytes()),
+            (
+                "xl/pivotCache/pivotCacheDefinition1.xml",
+                pc_def_pii.as_bytes(),
+            ),
+            (
+                "xl/pivotCache/pivotCacheRecords1.xml",
+                pc_rec_pii.as_bytes(),
+            ),
             ("xl/pivotTables/pivotTable1.xml", pivot_table),
         ]),
     )
     .unwrap();
-    let out2 = dispatcher.mask_batch(&p2, &[item1.clone(), item2.clone()], &catalog, &keys, &MaskOptions::default());
+    let out2 = dispatcher.mask_batch(
+        &p2,
+        &[item1.clone(), item2.clone()],
+        &catalog,
+        &keys,
+        &MaskOptions::default(),
+    );
     match out2 {
         MaskOutcome::Masked { warnings, .. } => {
             assert!(warnings.contains(&MaskWarning::PivotCacheModified {
@@ -937,7 +1036,10 @@ fn xlsx_pivot_cache_three_levels() {
     }
     assert_zero_raw_bytes_in_all_zip_xml_parts(&p2, &[card1.as_bytes()]);
     let def_after = read_zip_entry_string(&p2, "xl/pivotCache/pivotCacheDefinition1.xml");
-    assert!(def_after.contains(r#"refreshOnLoad="1""#), "got {def_after}");
+    assert!(
+        def_after.contains(r#"refreshOnLoad="1""#),
+        "got {def_after}"
+    );
     assert!(def_after.contains(r#"v="4276-****-****-5679""#));
     let pt_after = read_zip_entry_string(&p2, "xl/pivotTables/pivotTable1.xml");
     assert_eq!(pt_after.as_bytes(), pivot_table);
@@ -1032,7 +1134,13 @@ fn xlsx_pivot_cache_three_levels() {
         pc_def_olap.as_bytes(),
     )]);
     fs::write(&p3c, &raw_p3c).unwrap();
-    let out3c = dispatcher.mask_batch(&p3c, &[item1.clone(), item2], &catalog, &keys, &MaskOptions::default());
+    let out3c = dispatcher.mask_batch(
+        &p3c,
+        &[item1.clone(), item2],
+        &catalog,
+        &keys,
+        &MaskOptions::default(),
+    );
     assert!(
         matches!(out3c, MaskOutcome::AbortedUnsupportedCachedData(_)),
         "expected AbortedUnsupportedCachedData on OLAP cache, got {out3c:?}"
@@ -1046,8 +1154,14 @@ fn xlsx_pivot_cache_three_levels() {
         r#"<pivotCacheRecords xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><r><s v="{card1}"/></r></pivotCacheRecords>"#
     );
     let raw_p3d = build_xlsx_with_shared_strings(&[
-        ("xl/pivotCache/pivotCacheDefinition1.xml", pc_def_olap_clean.as_bytes()),
-        ("xl/pivotCache/pivotCacheRecords1.xml", pc_rec_olap_pii.as_bytes()),
+        (
+            "xl/pivotCache/pivotCacheDefinition1.xml",
+            pc_def_olap_clean.as_bytes(),
+        ),
+        (
+            "xl/pivotCache/pivotCacheRecords1.xml",
+            pc_rec_olap_pii.as_bytes(),
+        ),
     ]);
     fs::write(&p3d, &raw_p3d).unwrap();
     let out3d = dispatcher.mask_single(&p3d, &item1, &catalog, &keys, &MaskOptions::default());
@@ -1082,7 +1196,10 @@ fn xlsx_comments_threaded_comments_and_revisions_masked() {
         &xlsx_path,
         build_xlsx_with_shared_strings(&[
             ("xl/comments1.xml", comments.as_bytes()),
-            ("xl/threadedComments/threadedComment1.xml", threaded.as_bytes()),
+            (
+                "xl/threadedComments/threadedComment1.xml",
+                threaded.as_bytes(),
+            ),
             ("xl/revisions/revisionLog1.xml", revisions.as_bytes()),
         ]),
     )
@@ -1125,7 +1242,8 @@ fn xlsx_comments_threaded_comments_and_revisions_masked() {
     }
     assert!(items.len() >= 5);
 
-    let outcome = dispatcher.mask_batch(&xlsx_path, &items, &catalog, &keys, &MaskOptions::default());
+    let outcome =
+        dispatcher.mask_batch(&xlsx_path, &items, &catalog, &keys, &MaskOptions::default());
     match outcome {
         MaskOutcome::Masked { warnings, .. } => {
             assert!(warnings.contains(&MaskWarning::TrackedChangesModified {
@@ -1179,7 +1297,8 @@ fn xlsx_formula_ole2_and_digital_signatures() {
     assert_eq!(fs::read(&p_formula).unwrap(), formula_xlsx);
 
     // 2. OLE2 EncryptedPackage -> UnsupportedEncryptedContainer
-    let ole2_bytes = build_synthetic_ole2_encrypted(&["Root Entry", "EncryptionInfo", "EncryptedPackage"]);
+    let ole2_bytes =
+        build_synthetic_ole2_encrypted(&["Root Entry", "EncryptionInfo", "EncryptedPackage"]);
     let p_ole2 = dir.path().join("encrypted.xlsx");
     fs::write(&p_ole2, &ole2_bytes).unwrap();
     assert_eq!(
@@ -1270,7 +1389,12 @@ fn xlsx_formula_ole2_and_digital_signatures() {
 
     let out_bytes = fs::read(&p_signed).unwrap();
     let out_zip = ZipArchive::open(Arc::new(out_bytes)).unwrap();
-    assert!(!out_zip.entries().iter().any(|e| e.name.starts_with("_xmlsignatures/")));
+    assert!(
+        !out_zip
+            .entries()
+            .iter()
+            .any(|e| e.name.starts_with("_xmlsignatures/"))
+    );
     let rels_after = read_zip_entry_string(&p_signed, "_rels/.rels");
     assert!(!rels_after.contains("digital-signature/origin"));
     assert!(rels_after.contains("officeDocument"));
@@ -1323,7 +1447,11 @@ fn docx_split_runs_deltext_alternate_content_and_hyperlinks() {
 </w:document>"#;
 
     let p_docx = dir.path().join("complex.docx");
-    fs::write(&p_docx, build_zip_bytes(&[("word/document.xml", doc_split.as_bytes())])).unwrap();
+    fs::write(
+        &p_docx,
+        build_zip_bytes(&[("word/document.xml", doc_split.as_bytes())]),
+    )
+    .unwrap();
     let chunks = extract_docx_chunks(&p_docx);
     let full_text = &chunks[0].0;
 
@@ -1368,7 +1496,11 @@ fn docx_split_runs_deltext_alternate_content_and_hyperlinks() {
     assert!(doc_after.contains("unrelated deleted note"));
     let re_chunks = extract_docx_chunks(&p_docx);
     assert!(re_chunks[0].0.contains("Card: 4276-****-****-5679"));
-    assert!(re_chunks[0].0.contains("Old card 4276-****-****-5679 removed"));
+    assert!(
+        re_chunks[0]
+            .0
+            .contains("Old card 4276-****-****-5679 removed")
+    );
     assert!(re_chunks[0].0.contains("Box 4276-****-****-5679"));
 
     // 2. <mc:Fallback> with unrewritable VML v:textpath/@string -> AbortedUnsupportedAlternateContent
@@ -1397,7 +1529,8 @@ fn docx_split_runs_deltext_alternate_content_and_hyperlinks() {
         keys.key_id,
         h_card,
     );
-    let vml_out = dispatcher.mask_single(&p_vml, &vml_item, &catalog, &keys, &MaskOptions::default());
+    let vml_out =
+        dispatcher.mask_single(&p_vml, &vml_item, &catalog, &keys, &MaskOptions::default());
     assert!(
         matches!(vml_out, MaskOutcome::AbortedUnsupportedAlternateContent(_)),
         "expected AbortedUnsupportedAlternateContent, got {vml_out:?}"
@@ -1440,8 +1573,13 @@ fn docx_split_runs_deltext_alternate_content_and_hyperlinks() {
         keys.key_id,
         h_email,
     );
-    let out_lu =
-        dispatcher.mask_single(&p_link_u, &item_email_1, &catalog, &keys, &MaskOptions::default());
+    let out_lu = dispatcher.mask_single(
+        &p_link_u,
+        &item_email_1,
+        &catalog,
+        &keys,
+        &MaskOptions::default(),
+    );
     assert!(
         matches!(out_lu, MaskOutcome::Masked { replaced_count: 1, ref warnings, .. } if warnings.is_empty()),
         "got {out_lu:?}"
@@ -1470,8 +1608,13 @@ fn docx_split_runs_deltext_alternate_content_and_hyperlinks() {
         ]),
     )
     .unwrap();
-    let out_ls =
-        dispatcher.mask_single(&p_link_s, &item_email_1, &catalog, &keys, &MaskOptions::default());
+    let out_ls = dispatcher.mask_single(
+        &p_link_s,
+        &item_email_1,
+        &catalog,
+        &keys,
+        &MaskOptions::default(),
+    );
     match out_ls {
         MaskOutcome::Masked {
             replaced_count: 1,
@@ -1490,8 +1633,12 @@ fn docx_split_runs_deltext_alternate_content_and_hyperlinks() {
     assert!(doc_s_after.contains(r#"r:id="rId6""#));
     assert!(doc_s_after.contains(r#"r:id="rId5""#));
     let rels_s_after = read_zip_entry_string(&p_link_s, "word/_rels/document.xml.rels");
-    assert!(rels_s_after.contains(r#"Id="rId5""#) && rels_s_after.contains(&format!("mailto:{email}")));
-    assert!(rels_s_after.contains(r#"Id="rId6""#) && rels_s_after.contains("mailto:se****@**rp.ru"));
+    assert!(
+        rels_s_after.contains(r#"Id="rId5""#) && rels_s_after.contains(&format!("mailto:{email}"))
+    );
+    assert!(
+        rels_s_after.contains(r#"Id="rId6""#) && rels_s_after.contains("mailto:se****@**rp.ru")
+    );
 }
 
 #[test]
@@ -1516,7 +1663,8 @@ fn docx_signatures_ole2_and_out_backup_ext_modes() {
     );
 
     // 1. OLE2 EncryptedPackage .docx -> UnsupportedEncryptedContainer
-    let ole2_bytes = build_synthetic_ole2_encrypted(&["Root Entry", "EncryptionInfo", "EncryptedPackage"]);
+    let ole2_bytes =
+        build_synthetic_ole2_encrypted(&["Root Entry", "EncryptionInfo", "EncryptedPackage"]);
     let p_ole2 = dir.path().join("locked.docx");
     fs::write(&p_ole2, &ole2_bytes).unwrap();
     assert_eq!(
@@ -1575,10 +1723,19 @@ fn docx_signatures_ole2_and_out_backup_ext_modes() {
         }
         other => panic!("expected Masked in --out mode, got {other:?}"),
     }
-    assert_eq!(fs::read(&p_signed).unwrap(), signed_docx, "source untouched in --out");
+    assert_eq!(
+        fs::read(&p_signed).unwrap(),
+        signed_docx,
+        "source untouched in --out"
+    );
     assert_zero_raw_bytes_in_all_zip_xml_parts(&p_out, &[card.as_bytes()]);
     let out_zip = ZipArchive::open(Arc::new(fs::read(&p_out).unwrap())).unwrap();
-    assert!(!out_zip.entries().iter().any(|e| e.name.starts_with("_xmlsignatures/")));
+    assert!(
+        !out_zip
+            .entries()
+            .iter()
+            .any(|e| e.name.starts_with("_xmlsignatures/"))
+    );
 
     // --backup-ext mode on XLSX/DOCX
     let p_bak_src = dir.path().join("bak_test.docx");
@@ -1654,9 +1811,16 @@ fn csv_utf16le_xlsx_out_backup_toctou_and_docx_header_and_fallback_dup_guard() {
             h_card,
         ),
     ];
-    let out_u16 = dispatcher.mask_batch(&p_u16, &u16_items, &catalog, &keys, &MaskOptions::default());
+    let out_u16 =
+        dispatcher.mask_batch(&p_u16, &u16_items, &catalog, &keys, &MaskOptions::default());
     assert!(
-        matches!(out_u16, MaskOutcome::Masked { replaced_count: 2, .. }),
+        matches!(
+            out_u16,
+            MaskOutcome::Masked {
+                replaced_count: 2,
+                ..
+            }
+        ),
         "got {out_u16:?}"
     );
     let after_u16 = fs::read(&p_u16).unwrap();
@@ -1675,7 +1839,8 @@ fn csv_utf16le_xlsx_out_backup_toctou_and_docx_header_and_fallback_dup_guard() {
     let revisions = format!(
         r#"<revisions xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><rcc r="A2"><nc r="A2" t="inlineStr"><is><t>Old {card}</t></is></nc></rcc></revisions>"#
     );
-    let xlsx_bytes = build_xlsx_with_shared_strings(&[("xl/revisions/revisionLog1.xml", revisions.as_bytes())]);
+    let xlsx_bytes =
+        build_xlsx_with_shared_strings(&[("xl/revisions/revisionLog1.xml", revisions.as_bytes())]);
     let p_xlsx = dir.path().join("toctou.xlsx");
     fs::write(&p_xlsx, &xlsx_bytes).unwrap();
     let sheet_items = vec![
@@ -1807,7 +1972,8 @@ fn csv_utf16le_xlsx_out_backup_toctou_and_docx_header_and_fallback_dup_guard() {
         keys.key_id,
         h_card,
     );
-    let dup_out = dispatcher.mask_single(&p_dup, &dup_item, &catalog, &keys, &MaskOptions::default());
+    let dup_out =
+        dispatcher.mask_single(&p_dup, &dup_item, &catalog, &keys, &MaskOptions::default());
     assert!(
         matches!(dup_out, MaskOutcome::AbortedUnsupportedAlternateContent(_)),
         "expected AbortedUnsupportedAlternateContent on partial dup in Fallback, got {dup_out:?}"
@@ -1862,7 +2028,13 @@ fn review_regressions_docx_inline_fallback_hyperlinks_and_split_alt() {
         keys.key_id,
         h_card,
     );
-    let out_in = dispatcher.mask_single(&p_inline, &item_in, &catalog, &keys, &MaskOptions::default());
+    let out_in = dispatcher.mask_single(
+        &p_inline,
+        &item_in,
+        &catalog,
+        &keys,
+        &MaskOptions::default(),
+    );
     assert!(matches!(
         out_in,
         MaskOutcome::Masked {
@@ -2088,7 +2260,8 @@ fn review_regressions_docx_inline_fallback_hyperlinks_and_split_alt() {
         "raw PII remained in word/document.xml: {doc_ent_after}"
     );
     assert!(
-        !doc_ent_after.contains("<w:t r:id=") && !doc_ent_after.contains("<w:t xml:space=\"preserve\" r:id="),
+        !doc_ent_after.contains("<w:t r:id=")
+            && !doc_ent_after.contains("<w:t xml:space=\"preserve\" r:id="),
         "event-index shift corrupted <w:t> with r:id attribute: {doc_ent_after}"
     );
     assert_eq!(
@@ -2142,7 +2315,10 @@ fn review_regressions_docx_inline_fallback_hyperlinks_and_split_alt() {
         &MaskOptions::default(),
     );
     assert!(
-        matches!(out_split_dup, MaskOutcome::AbortedUnsupportedAlternateContent(_)),
+        matches!(
+            out_split_dup,
+            MaskOutcome::AbortedUnsupportedAlternateContent(_)
+        ),
         "expected AbortedUnsupportedAlternateContent when split Choice run masks 1 of 2 cards, got {out_split_dup:?}"
     );
     assert_eq!(fs::read(&p_split_dup).unwrap(), raw_split_dup);
@@ -2195,7 +2371,13 @@ fn gate7_f1_docx_cyrillic_relationship_target_does_not_panic() {
     );
     let out = dispatcher.mask_single(&p, &item, &catalog, &keys, &MaskOptions::default());
     assert!(
-        matches!(out, MaskOutcome::Masked { replaced_count: 1, .. }),
+        matches!(
+            out,
+            MaskOutcome::Masked {
+                replaced_count: 1,
+                ..
+            }
+        ),
         "expected Masked, got {out:?}"
     );
     assert_zero_raw_bytes_in_all_zip_xml_parts(&p, &[card.as_bytes()]);
@@ -2249,9 +2431,21 @@ fn gate7_f2_docx_multiple_choices_and_nested_alt_content() {
         keys.key_id,
         h_card,
     );
-    let out_multi = dispatcher.mask_single(&p_multi, &item_card, &catalog, &keys, &MaskOptions::default());
+    let out_multi = dispatcher.mask_single(
+        &p_multi,
+        &item_card,
+        &catalog,
+        &keys,
+        &MaskOptions::default(),
+    );
     assert!(
-        matches!(out_multi, MaskOutcome::Masked { replaced_count: 1, .. }),
+        matches!(
+            out_multi,
+            MaskOutcome::Masked {
+                replaced_count: 1,
+                ..
+            }
+        ),
         "expected Masked for multi-Choice, got {out_multi:?}"
     );
     assert_zero_raw_bytes_in_all_zip_xml_parts(&p_multi, &[card.as_bytes()]);
@@ -2330,7 +2524,13 @@ fn gate7_f2_docx_multiple_choices_and_nested_alt_content() {
         &MaskOptions::default(),
     );
     assert!(
-        matches!(out_nested, MaskOutcome::Masked { replaced_count: 2, .. }),
+        matches!(
+            out_nested,
+            MaskOutcome::Masked {
+                replaced_count: 2,
+                ..
+            }
+        ),
         "expected Masked for nested AlternateContent, got {out_nested:?}"
     );
     let doc_nested_after = read_zip_entry_string(&p_nested, "word/document.xml");
@@ -2383,7 +2583,13 @@ fn gate7_f2_docx_multiple_choices_and_nested_alt_content() {
         &MaskOptions::default(),
     );
     assert!(
-        matches!(out_nested_clean, MaskOutcome::Masked { replaced_count: 1, .. }),
+        matches!(
+            out_nested_clean,
+            MaskOutcome::Masked {
+                replaced_count: 1,
+                ..
+            }
+        ),
         "expected Masked for clean nested AlternateContent, got {out_nested_clean:?}"
     );
     assert_zero_raw_bytes_in_all_zip_xml_parts(&p_nested_clean, &[card.as_bytes()]);
@@ -2497,7 +2703,13 @@ fn gate7_f4_csv_quoted_single_column_many_rows_masks_cleanly() {
     );
     let out = dispatcher.mask_single(&p_csv, &item, &catalog, &keys, &MaskOptions::default());
     assert!(
-        matches!(out, MaskOutcome::Masked { replaced_count: 1, .. }),
+        matches!(
+            out,
+            MaskOutcome::Masked {
+                replaced_count: 1,
+                ..
+            }
+        ),
         "expected Masked, got {out:?}"
     );
     let after = fs::read_to_string(&p_csv).unwrap();
@@ -2638,9 +2850,21 @@ fn gate7_f6_xlsx_pivot_cache_case_insensitive_part_name() {
         keys.key_id,
         h_card,
     );
-    let out = dispatcher.mask_batch(&p, &[item_def, item_rec], &catalog, &keys, &MaskOptions::default());
+    let out = dispatcher.mask_batch(
+        &p,
+        &[item_def, item_rec],
+        &catalog,
+        &keys,
+        &MaskOptions::default(),
+    );
     assert!(
-        matches!(out, MaskOutcome::Masked { replaced_count: 2, .. }),
+        matches!(
+            out,
+            MaskOutcome::Masked {
+                replaced_count: 2,
+                ..
+            }
+        ),
         "expected Masked with replaced_count=2 for case-differing pivotCache parts, got {out:?}"
     );
     assert_zero_raw_bytes_in_all_zip_xml_parts(&p, &[card.as_bytes()]);
@@ -2671,7 +2895,11 @@ fn gate7_f8_docx_del_wrapping_alternate_content_deltext() {
 </w:document>"#
     );
     let p = dir.path().join("del_alt.docx");
-    fs::write(&p, build_zip_bytes(&[("word/document.xml", doc.as_bytes())])).unwrap();
+    fs::write(
+        &p,
+        build_zip_bytes(&[("word/document.xml", doc.as_bytes())]),
+    )
+    .unwrap();
 
     let chunks = extract_docx_chunks(&p);
     let pos = chunks[0].0.find(card).unwrap() as u64;
@@ -2742,10 +2970,20 @@ fn gate7_review_f1_nested_same_name_fallback_and_choice_without_intermediate_alt
 </w:document>"#
     );
     let p_fb = dir.path().join("nested_same_fb.docx");
-    fs::write(&p_fb, build_zip_bytes(&[("word/document.xml", doc_nested_fb.as_bytes())])).unwrap();
+    fs::write(
+        &p_fb,
+        build_zip_bytes(&[("word/document.xml", doc_nested_fb.as_bytes())]),
+    )
+    .unwrap();
     let out_fb = dispatcher.mask_single(&p_fb, &item, &catalog, &keys, &MaskOptions::default());
     assert!(
-        matches!(out_fb, MaskOutcome::Masked { replaced_count: 1, .. }),
+        matches!(
+            out_fb,
+            MaskOutcome::Masked {
+                replaced_count: 1,
+                ..
+            }
+        ),
         "expected Masked for nested <mc:Fallback>, got {out_fb:?}"
     );
     assert_zero_raw_bytes_in_all_zip_xml_parts(&p_fb, &[card.as_bytes()]);
@@ -2764,10 +3002,20 @@ fn gate7_review_f1_nested_same_name_fallback_and_choice_without_intermediate_alt
 </w:document>"#
     );
     let p_ch = dir.path().join("nested_same_ch.docx");
-    fs::write(&p_ch, build_zip_bytes(&[("word/document.xml", doc_nested_ch.as_bytes())])).unwrap();
+    fs::write(
+        &p_ch,
+        build_zip_bytes(&[("word/document.xml", doc_nested_ch.as_bytes())]),
+    )
+    .unwrap();
     let out_ch = dispatcher.mask_single(&p_ch, &item, &catalog, &keys, &MaskOptions::default());
     assert!(
-        matches!(out_ch, MaskOutcome::Masked { replaced_count: 1, .. }),
+        matches!(
+            out_ch,
+            MaskOutcome::Masked {
+                replaced_count: 1,
+                ..
+            }
+        ),
         "expected Masked for nested <mc:Choice>, got {out_ch:?}"
     );
     assert_zero_raw_bytes_in_all_zip_xml_parts(&p_ch, &[card.as_bytes()]);
@@ -2845,9 +3093,21 @@ fn gate7_review_f2_xlsx_pivot_cache_merges_mixed_case_batch_locators() {
         h2,
     );
 
-    let out = dispatcher.mask_batch(&p, &[item1, item2], &catalog, &keys, &MaskOptions::default());
+    let out = dispatcher.mask_batch(
+        &p,
+        &[item1, item2],
+        &catalog,
+        &keys,
+        &MaskOptions::default(),
+    );
     assert!(
-        matches!(out, MaskOutcome::Masked { replaced_count: 2, .. }),
+        matches!(
+            out,
+            MaskOutcome::Masked {
+                replaced_count: 2,
+                ..
+            }
+        ),
         "expected Masked with replaced_count=2 when batch mixes casing for same pivotCache part, got {out:?}"
     );
     assert_zero_raw_bytes_in_all_zip_xml_parts(&p, &[card1.as_bytes(), card2.as_bytes()]);
@@ -3011,7 +3271,9 @@ fn dry_run_csv_xlsx_docx_verifies_warnings_and_aborts_without_disk_writes() {
     );
     let csv_inj = dispatcher.mask_single(
         &csv_path,
-        &csv_item.clone().with_mask_config(MaskConfig::preserve_format(4, 4, ',')),
+        &csv_item
+            .clone()
+            .with_mask_config(MaskConfig::preserve_format(4, 4, ',')),
         &catalog,
         &keys,
         &MaskOptions {
@@ -3080,10 +3342,12 @@ fn dry_run_csv_xlsx_docx_verifies_warnings_and_aborts_without_disk_writes() {
         } => {
             assert_eq!(resolved_path, fs::canonicalize(&xlsx_path).unwrap());
             assert_eq!(replaced_count, 1);
-            assert!(warnings.contains(&MaskWarning::SharedStringStillReferenced {
-                shared_string_index: 1,
-                remaining_refs: 1,
-            }));
+            assert!(
+                warnings.contains(&MaskWarning::SharedStringStillReferenced {
+                    shared_string_index: 1,
+                    remaining_refs: 1,
+                })
+            );
         }
         other => panic!("expected Masked for XLSX dry_run, got {other:?}"),
     }

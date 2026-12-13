@@ -33,10 +33,7 @@ fn make_governor() -> Arc<MemoryGovernor> {
     ))
 }
 
-fn make_config(
-    untrusted_packs_allowed: bool,
-    untrusted_pack_ids: Vec<String>,
-) -> ScanStoreConfig {
+fn make_config(untrusted_packs_allowed: bool, untrusted_pack_ids: Vec<String>) -> ScanStoreConfig {
     ScanStoreConfig {
         scan_ulid: None,
         started_at_ns: 1_750_000_000_000,
@@ -106,7 +103,10 @@ fn scan_meta_untrusted_packs_roundtrip_and_legacy_defaults() {
     let tmp = TempDir::new().expect("tempdir");
     let store = ScanStore::create(
         tmp.path(),
-        make_config(true, vec![String::from("dev.pack"), String::from("local.pack")]),
+        make_config(
+            true,
+            vec![String::from("dev.pack"), String::from("local.pack")],
+        ),
         make_governor(),
     )
     .expect("create store");
@@ -198,8 +198,7 @@ fn append_remediation_event_concurrent_preserves_meta_and_updates_valid_manifest
                     replaced_count: tag,
                     timestamp_ns: 2_000_000_000 + tag,
                 };
-                ScanStore::append_remediation_event(&dir, event)
-                    .expect("append_remediation_event");
+                ScanStore::append_remediation_event(&dir, event).expect("append_remediation_event");
             }
         }));
     }
@@ -231,7 +230,10 @@ fn append_remediation_event_concurrent_preserves_meta_and_updates_valid_manifest
         let idx = u64::try_from(i).expect("fits u64") % 3;
         let expected_tag = tid * 10 + idx + 1;
         assert_eq!(ev.object_id, expected_tag);
-        assert_eq!(ev.source_uri, format!("file:///remediated_{expected_tag}.txt"));
+        assert_eq!(
+            ev.source_uri,
+            format!("file:///remediated_{expected_tag}.txt")
+        );
         assert_eq!(ev.new_fingerprint, make_fp(expected_tag));
         assert_eq!(ev.replaced_count, expected_tag);
         assert_eq!(ev.timestamp_ns, 2_000_000_000 + expected_tag);
@@ -264,7 +266,10 @@ fn append_remediation_event_truncates_corrupt_tail_with_valid_manifest() {
 
     let wal_path = scan_dir.join("ledger").join("wal.seg");
     {
-        let mut wal_file = OpenOptions::new().append(true).open(&wal_path).expect("open wal");
+        let mut wal_file = OpenOptions::new()
+            .append(true)
+            .open(&wal_path)
+            .expect("open wal");
         wal_file.write_all(&[0xDE; 17]).expect("write corrupt tail");
         wal_file.sync_all().expect("sync corrupt tail");
     }
@@ -509,11 +514,23 @@ fn readonly_accessors_scan_summary_discovery_stats_plugin_faults() {
     );
 
     let ro_summary = ro.scan_summary();
-    assert_eq!(ro_summary.affected_objects, finalized_summary.affected_objects);
+    assert_eq!(
+        ro_summary.affected_objects,
+        finalized_summary.affected_objects
+    );
     assert_eq!(ro_summary.clean_objects, finalized_summary.clean_objects);
-    assert_eq!(ro_summary.skipped_objects, finalized_summary.skipped_objects);
-    assert_eq!(ro_summary.errored_objects, finalized_summary.errored_objects);
-    assert_eq!(ro_summary.total_occurrences, finalized_summary.total_occurrences);
+    assert_eq!(
+        ro_summary.skipped_objects,
+        finalized_summary.skipped_objects
+    );
+    assert_eq!(
+        ro_summary.errored_objects,
+        finalized_summary.errored_objects
+    );
+    assert_eq!(
+        ro_summary.total_occurrences,
+        finalized_summary.total_occurrences
+    );
     assert_eq!(ro_summary.plugin_faults, finalized_summary.plugin_faults);
     assert_eq!(ro_summary.stats, expected_stats);
     assert!((ro_summary.byte_progress_ratio - 1.0).abs() < 1e-9);
@@ -522,9 +539,12 @@ fn readonly_accessors_scan_summary_discovery_stats_plugin_faults() {
 #[test]
 fn readonly_scan_summary_without_discovery_checkpoint_synthesizes_stats() {
     let tmp_no_cp = TempDir::new().expect("tempdir no_cp");
-    let no_cp_store =
-        ScanStore::create(tmp_no_cp.path(), make_config(false, Vec::new()), make_governor())
-            .expect("create no_cp");
+    let no_cp_store = ScanStore::create(
+        tmp_no_cp.path(),
+        make_config(false, Vec::new()),
+        make_governor(),
+    )
+    .expect("create no_cp");
     let no_cp_dir = no_cp_store.scan_dir().to_path_buf();
     {
         let mut w = no_cp_store.open_worker_writer(0).expect("open worker");
@@ -553,13 +573,57 @@ fn readonly_scan_summary_without_discovery_checkpoint_synthesizes_stats() {
     assert!((no_cp_sum.byte_progress_ratio - 1.0).abs() < 1e-9);
 }
 
+fn assert_streaming_rejects_non_finalized_scan() {
+    let tmp_paused = TempDir::new().expect("tempdir paused");
+    let paused_store = ScanStore::create(
+        tmp_paused.path(),
+        make_config(false, Vec::new()),
+        make_governor(),
+    )
+    .expect("create paused");
+    let paused_dir = paused_store.scan_dir().to_path_buf();
+    {
+        let mut w = paused_store.open_worker_writer(0).expect("open worker");
+        let mut s = ObjectScanSummary::new(1, "file:///p.txt", ObjectStatus::Affected);
+        s.occurrence_count = 1;
+        w.emit_batch(FindingBatch::new(
+            vec![make_finding(1, 0, 1)],
+            vec![s],
+            Vec::new(),
+        ))
+        .expect("emit batch");
+    }
+    let err_running = paused_store
+        .iter_distinct_values_streaming()
+        .expect_err("running scan must return NotFinalized");
+    assert!(matches!(err_running, DistinctStreamError::NotFinalized));
+
+    paused_store
+        .record_state_transition(ScanLifecycleState::Paused { epoch: 0 })
+        .expect("pause");
+    let err_paused_live = paused_store
+        .iter_distinct_values_streaming()
+        .expect_err("paused live scan must return NotFinalized");
+    assert!(matches!(err_paused_live, DistinctStreamError::NotFinalized));
+    drop(paused_store);
+
+    let ro_paused = ScanStore::open_readonly(&paused_dir).expect("open_readonly paused");
+    let err_paused_ro = ro_paused
+        .iter_distinct_values_streaming()
+        .expect_err("paused ro scan must return NotFinalized");
+    assert!(matches!(err_paused_ro, DistinctStreamError::NotFinalized));
+}
+
 #[test]
 fn iter_distinct_values_streaming_matches_eager_and_rejects_paused() {
     // 1) Completed scan with 0 findings returns Ok empty stream.
     let tmp_empty = TempDir::new().expect("tempdir empty");
-    let empty_store =
-        ScanStore::create(tmp_empty.path(), make_config(false, Vec::new()), make_governor())
-            .expect("create empty");
+    let empty_store = ScanStore::create(
+        tmp_empty.path(),
+        make_config(false, Vec::new()),
+        make_governor(),
+    )
+    .expect("create empty");
     let empty_dir = empty_store.scan_dir().to_path_buf();
     empty_store.finalize().expect("finalize empty");
     drop(empty_store);
@@ -574,9 +638,12 @@ fn iter_distinct_values_streaming_matches_eager_and_rejects_paused() {
 
     // 2) Completed scan with values across all 64 partitions matches iter_distinct_values() 1-for-1.
     let tmp_full = TempDir::new().expect("tempdir full");
-    let full_store =
-        ScanStore::create(tmp_full.path(), make_config(false, Vec::new()), make_governor())
-            .expect("create full");
+    let full_store = ScanStore::create(
+        tmp_full.path(),
+        make_config(false, Vec::new()),
+        make_governor(),
+    )
+    .expect("create full");
     let full_dir = full_store.scan_dir().to_path_buf();
     {
         let mut w = full_store.open_worker_writer(0).expect("open worker");
@@ -588,7 +655,8 @@ fn iter_distinct_values_streaming_matches_eager_and_rejects_paused() {
                 let tag = u32::from(p) * 10 + copy;
                 findings.push(make_finding(obj_id, p, tag));
             }
-            let mut s = ObjectScanSummary::new(obj_id, format!("file:///p{p}.txt"), ObjectStatus::Affected);
+            let mut s =
+                ObjectScanSummary::new(obj_id, format!("file:///p{p}.txt"), ObjectStatus::Affected);
             s.occurrence_count = 3;
             s.distinct_value_count = 3;
             summaries.push(s);
@@ -626,39 +694,5 @@ fn iter_distinct_values_streaming_matches_eager_and_rejects_paused() {
     assert!(matches!(err_missing_seg, DistinctStreamError::NotFinalized));
 
     // 3) Paused scan returns DistinctStreamError::NotFinalized.
-    let tmp_paused = TempDir::new().expect("tempdir paused");
-    let paused_store =
-        ScanStore::create(tmp_paused.path(), make_config(false, Vec::new()), make_governor())
-            .expect("create paused");
-    let paused_dir = paused_store.scan_dir().to_path_buf();
-    {
-        let mut w = paused_store.open_worker_writer(0).expect("open worker");
-        let mut s = ObjectScanSummary::new(1, "file:///p.txt", ObjectStatus::Affected);
-        s.occurrence_count = 1;
-        w.emit_batch(FindingBatch::new(
-            vec![make_finding(1, 0, 1)],
-            vec![s],
-            Vec::new(),
-        ))
-        .expect("emit batch");
-    }
-    let err_running = paused_store
-        .iter_distinct_values_streaming()
-        .expect_err("running scan must return NotFinalized");
-    assert!(matches!(err_running, DistinctStreamError::NotFinalized));
-
-    paused_store
-        .record_state_transition(ScanLifecycleState::Paused { epoch: 0 })
-        .expect("pause");
-    let err_paused_live = paused_store
-        .iter_distinct_values_streaming()
-        .expect_err("paused live scan must return NotFinalized");
-    assert!(matches!(err_paused_live, DistinctStreamError::NotFinalized));
-    drop(paused_store);
-
-    let ro_paused = ScanStore::open_readonly(&paused_dir).expect("open_readonly paused");
-    let err_paused_ro = ro_paused
-        .iter_distinct_values_streaming()
-        .expect_err("paused ro scan must return NotFinalized");
-    assert!(matches!(err_paused_ro, DistinctStreamError::NotFinalized));
+    assert_streaming_rejects_non_finalized_scan();
 }

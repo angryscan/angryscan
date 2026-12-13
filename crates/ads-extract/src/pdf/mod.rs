@@ -34,9 +34,7 @@ use cmap::{FontDecoder, build_font_decoder};
 use content::{ContentInterpreter, FormXObject, MAX_XOBJECT_DEPTH, PageResources};
 #[allow(unused_imports)]
 pub(crate) use parser::PdfFail;
-use parser::{
-    PdfDocument, PdfObj, PdfSliceReader, PdfSource, decode_pdf_text_string, dict_get,
-};
+use parser::{PdfDocument, PdfObj, PdfSliceReader, PdfSource, decode_pdf_text_string, dict_get};
 
 const PDF_EXTENSIONS: &[&str] = &["pdf"];
 const PDF_MIMES: &[&str] = &["application/pdf"];
@@ -337,12 +335,13 @@ pub(crate) fn extract_pdf_embedded_file(
     let mut preflight = open_preflighted_pdf(&source, &quota, ctx)?;
     let embedded_files =
         collect_embedded_files(&mut preflight.doc, &preflight.catalog_dict, &quota, ctx)?;
-    let Some(ef) = embedded_files.into_iter().find(|f| f.filename == target_name) else {
+    let Some(ef) = embedded_files
+        .into_iter()
+        .find(|f| f.filename == target_name)
+    else {
         return Ok(None);
     };
-    let raw_len = preflight
-        .doc
-        .stream_byte_len(&ef.dict, &quota, ctx)?;
+    let raw_len = preflight.doc.stream_byte_len(&ef.dict, &quota, ctx)?;
     let slice_reader = PdfSliceReader::new(&source, ef.data_offset, raw_len)?;
     let counter = slice_reader.counter();
     let io_error = slice_reader.io_error();

@@ -46,8 +46,10 @@ pub(crate) fn resolve_xml_from_source(
 
     let mut best = BestCandidate::empty();
     let res = if is_ascii_compatible_xml_encoding(encoding) {
-        let mut reader =
-            XmlReader::from_reader(BufReader::with_capacity(64 * 1024, SourceReader::new(source)));
+        let mut reader = XmlReader::from_reader(BufReader::with_capacity(
+            64 * 1024,
+            SourceReader::new(source),
+        ));
         scan_xml_reader_for_path(
             &mut reader,
             true,

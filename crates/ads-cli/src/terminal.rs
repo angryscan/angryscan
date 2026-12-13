@@ -133,7 +133,9 @@ pub fn format_progress_line(snapshot: &ScanProgressSnapshot, findings_indexed: u
     let done = snapshot.stats.terminal_selected_count();
     let total = snapshot.stats.selected_for_scan.count;
     let errors = snapshot.stats.errored_during_scan.count;
-    format!("[scan] {pct:5.1}% | objects {done}/{total} | findings {findings_indexed} | errors {errors}")
+    format!(
+        "[scan] {pct:5.1}% | objects {done}/{total} | findings {findings_indexed} | errors {errors}"
+    )
 }
 
 /// Consumes push [`ScanEvent`] updates from `events` until a terminal event or channel close,

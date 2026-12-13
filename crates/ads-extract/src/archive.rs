@@ -165,7 +165,11 @@ pub(crate) struct CompressedCountingReader<'a, R> {
 }
 
 impl<'a, R> CompressedCountingReader<'a, R> {
-    pub(crate) fn new(inner: R, tripwire: Arc<QuotaTripwire>, cancel: Option<CancelToken<'a>>) -> Self {
+    pub(crate) fn new(
+        inner: R,
+        tripwire: Arc<QuotaTripwire>,
+        cancel: Option<CancelToken<'a>>,
+    ) -> Self {
         Self {
             inner,
             counter: Arc::new(AtomicU64::new(0)),

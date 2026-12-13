@@ -96,8 +96,7 @@ pub(crate) fn save_index_to_dir(
 }
 
 fn write_manifest_atomic(index_dir: &Path, manifest: &IndexManifest) -> Result<(), SinkError> {
-    let json =
-        serde_json::to_vec_pretty(manifest).map_err(|err| SinkError::Io(err.to_string()))?;
+    let json = serde_json::to_vec_pretty(manifest).map_err(|err| SinkError::Io(err.to_string()))?;
     let mut tmp = NamedTempFile::new_in(index_dir)?;
     tmp.write_all(&json)?;
     persist_temp_file(tmp, &index_dir.join("manifest.json"))?;

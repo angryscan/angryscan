@@ -178,9 +178,10 @@ impl Localizer {
         packs: &[P],
         detector_key: &str,
     ) -> Option<String> {
-        packs
-            .iter()
-            .find_map(|pack| pack.borrow().detector_description(&self.locale, detector_key))
+        packs.iter().find_map(|pack| {
+            pack.borrow()
+                .detector_description(&self.locale, detector_key)
+        })
     }
 
     fn format_message(&self, message_id: &str, args: Option<&FluentArgs<'_>>) -> String {
@@ -261,10 +262,7 @@ mod tests {
             ]),
             "ru-RU"
         );
-        assert_eq!(
-            pick(&[("LANG", "en_US.UTF-8")]),
-            "en-US"
-        );
+        assert_eq!(pick(&[("LANG", "en_US.UTF-8")]), "en-US");
         assert_eq!(pick(&[("LC_ALL", "C.UTF-8")]), "en");
         assert_eq!(pick(&[]), "en");
     }

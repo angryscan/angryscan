@@ -1251,8 +1251,9 @@ mod tests {
             KeyProviderError::KeystoreUnavailable(ref msg) if msg.contains("keyring locked")
         ));
 
-        let bad_encoding_err =
-            map_keyring_error(keyring::Error::BadEncoding(b"SECRET_KEY_BYTES\xff".to_vec()));
+        let bad_encoding_err = map_keyring_error(keyring::Error::BadEncoding(
+            b"SECRET_KEY_BYTES\xff".to_vec(),
+        ));
         match &bad_encoding_err {
             KeyProviderError::KeystoreFailure(msg) => {
                 assert!(!msg.contains("SECRET_KEY_BYTES"));

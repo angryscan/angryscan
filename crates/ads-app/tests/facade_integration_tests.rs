@@ -13,15 +13,18 @@ use ads_app::{
     InMemoryKeystoreBackend, MaskConfig, MaskMode, MaskObjectDisposition, MaskOutcome,
     MaskRequestOptions, MaskWarning, MemoryProfile, ObjectPageRequest, ObjectSort, PlanOptions,
     ResumeScanOptions, RevealContextOptions, RevealContextOutcome, ScanEvent, ScanLifecycleState,
-    ScanOutputTarget, ScanProfile, ScanProfileConfig, ScanSource, Severity, SpanVerifyStatus, StartScanOptions, StreamExportFormat, StreamingSinkOptions, TrustConfig,
-    UserSignature, Workspace, WorkspaceOpenOptions, WorkspaceStore, compute_plan_fingerprint,
+    ScanOutputTarget, ScanProfile, ScanProfileConfig, ScanSource, Severity, SpanVerifyStatus,
+    StartScanOptions, StreamExportFormat, StreamingSinkOptions, TrustConfig, UserSignature,
+    Workspace, WorkspaceOpenOptions, WorkspaceStore, compute_plan_fingerprint,
     compute_profile_plan_fingerprint, parse_file_uri_to_path, plan_batch_output_paths,
     plan_options_for_sources, resolve_single_out_path, resume_scan, start_scan,
 };
 use ads_config::{UserSigBoundarySetting, UserSignatureConfig};
 use ads_extract::ZipWriter;
 use ads_flow::{DataSource, DataSourceError, DiscoveredObject, DiscoveryEvent, OpenedObject};
-use ads_pack::{ADSPACK_MAGIC, Pack, PackLoadLimits, PackSourceKind, TrustStore, compute_pack_key_id};
+use ads_pack::{
+    ADSPACK_MAGIC, Pack, PackLoadLimits, PackSourceKind, TrustStore, compute_pack_key_id,
+};
 use ads_sink::ResultSink;
 use ads_store::{ScanStore, WalRecord};
 use ads_types::SourceFingerprint;
@@ -139,8 +142,14 @@ fn setup_workspace_with_pack(
         .expect("save trust");
 
     let mut locales = BTreeMap::new();
-    locales.insert("en", "detector-test-inn-name = Test INN\ndetector-global-payment-card-name = Card\n");
-    locales.insert("ru", "detector-test-inn-name = Тестовый ИНН\ndetector-global-payment-card-name = Карта\n");
+    locales.insert(
+        "en",
+        "detector-test-inn-name = Test INN\ndetector-global-payment-card-name = Card\n",
+    );
+    locales.insert(
+        "ru",
+        "detector-test-inn-name = Тестовый ИНН\ndetector-global-payment-card-name = Карта\n",
+    );
 
     let pack_bytes = build_signed_pack_bytes(sk, pack_id, "1.0.0", detectors, &locales);
     fs::write(store.paths().packs_dir().join(pack_filename), pack_bytes).expect("write pack");
@@ -237,11 +246,17 @@ fn plan_fingerprint_is_deterministic_and_sensitive_to_all_inputs() {
     let caps = BTreeSet::new();
 
     let opts_a = PlanOptions {
-        include_keys: vec![String::from("test.inn"), String::from("global.payment.card")],
+        include_keys: vec![
+            String::from("test.inn"),
+            String::from("global.payment.card"),
+        ],
         ..PlanOptions::default()
     };
     let opts_a_reordered = PlanOptions {
-        include_keys: vec![String::from("global.payment.card"), String::from("test.inn")],
+        include_keys: vec![
+            String::from("global.payment.card"),
+            String::from("test.inn"),
+        ],
         ..PlanOptions::default()
     };
 
@@ -261,7 +276,10 @@ fn plan_fingerprint_is_deterministic_and_sensitive_to_all_inputs() {
     let fp_base = compute_plan_fingerprint(&plan1, &opts_a, ScanProfile::Balanced);
     let fp_reordered =
         compute_plan_fingerprint(&plan1_reordered, &opts_a_reordered, ScanProfile::Balanced);
-    assert_eq!(fp_base, fp_reordered, "order of include_keys must normalize");
+    assert_eq!(
+        fp_base, fp_reordered,
+        "order of include_keys must normalize"
+    );
 
     // 1. ScanProfile change changes fingerprint
     let fp_high_recall = compute_plan_fingerprint(&plan1, &opts_a, ScanProfile::HighRecall);
@@ -288,7 +306,8 @@ fn plan_fingerprint_is_deterministic_and_sensitive_to_all_inputs() {
         &opts_excluded,
     )
     .expect("plan_excluded");
-    let fp_excluded = compute_plan_fingerprint(&plan_excluded, &opts_excluded, ScanProfile::Balanced);
+    let fp_excluded =
+        compute_plan_fingerprint(&plan_excluded, &opts_excluded, ScanProfile::Balanced);
     assert_ne!(fp_base, fp_excluded);
 
     // 4. UserSignature change changes fingerprint
@@ -321,11 +340,7 @@ fn workspace_hot_reload_swaps_detection_plan_for_new_scans_and_reveal() {
     fs::create_dir_all(&data_dir).expect("mkdir data");
 
     let target_file = data_dir.join("sample.txt");
-    fs::write(
-        &target_file,
-        "inn=770708389312 card=4276-3800-1234-5679\n",
-    )
-    .expect("write sample");
+    fs::write(&target_file, "inn=770708389312 card=4276-3800-1234-5679\n").expect("write sample");
 
     let sk = signing_key(2);
     let ws = setup_workspace_with_pack(
@@ -338,7 +353,12 @@ fn workspace_hot_reload_swaps_detection_plan_for_new_scans_and_reveal() {
 
     let shared_swap = Arc::clone(ws.plan_swap());
     assert!(shared_swap.load().find_detector("test.inn").is_some());
-    assert!(shared_swap.load().find_detector("global.payment.card").is_none());
+    assert!(
+        shared_swap
+            .load()
+            .find_detector("global.payment.card")
+            .is_none()
+    );
 
     let out1 = start_scan(
         &ws,
@@ -364,7 +384,12 @@ fn workspace_hot_reload_swaps_detection_plan_for_new_scans_and_reveal() {
     let new_state = ws.reload_packs().expect("reload packs");
     assert_eq!(new_state.packs.len(), 2);
     assert_ne!(fp_before, new_state.plan_fingerprint);
-    assert!(shared_swap.load().find_detector("global.payment.card").is_some());
+    assert!(
+        shared_swap
+            .load()
+            .find_detector("global.payment.card")
+            .is_some()
+    );
 
     let out2 = start_scan(
         &ws,
@@ -504,7 +529,13 @@ fn scan_session_events_pause_resume_and_discovery_checkpoint() {
     }
 
     let sk = signing_key(3);
-    let ws = setup_workspace_with_pack(&ws_dir, &sk, "inn.adspack", "pack.inn", &[make_inn_detector()]);
+    let ws = setup_workspace_with_pack(
+        &ws_dir,
+        &sk,
+        "inn.adspack",
+        "pack.inn",
+        &[make_inn_detector()],
+    );
 
     // 1. Verify push events (`Started`, `ProgressTick`, `IndexUpdated`, `Completed`)
     let slow_source = PacingMemorySource {
@@ -536,7 +567,11 @@ fn scan_session_events_pause_resume_and_discovery_checkpoint() {
     assert!(outcome.discovery_stats.discovery_finished);
 
     let events: Vec<ScanEvent> = rx.try_iter().collect();
-    assert!(events.iter().any(|e| matches!(e, ScanEvent::Started { .. })));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, ScanEvent::Started { .. }))
+    );
     assert!(
         events
             .iter()
@@ -549,10 +584,7 @@ fn scan_session_events_pause_resume_and_discovery_checkpoint() {
             .any(|e| matches!(e, ScanEvent::IndexUpdated { .. })),
         "expected IndexUpdated events, got {events:?}"
     );
-    assert!(matches!(
-        events.last(),
-        Some(ScanEvent::Completed { .. })
-    ));
+    assert!(matches!(events.last(), Some(ScanEvent::Completed { .. })));
 
     // 2. Verify pause() -> Paused -> resume_scan() -> Completed + DiscoveryCheckpoint
     let (pause_req_tx, pause_req_rx) = crossbeam_channel::bounded::<()>(1);
@@ -587,7 +619,9 @@ fn scan_session_events_pause_resume_and_discovery_checkpoint() {
     let rx_p = session_p.subscribe_events();
     pause_req_rx.recv().expect("wait for first file");
     session_p.pause();
-    pause_done_tx.send(()).expect("allow discovery to see pause");
+    pause_done_tx
+        .send(())
+        .expect("allow discovery to see pause");
     let paused_out = session_p.wait().expect("wait paused");
     assert_eq!(
         paused_out.final_state,
@@ -624,7 +658,10 @@ fn scan_session_events_pause_resume_and_discovery_checkpoint() {
 
     assert_eq!(resumed_out.final_state, ScanLifecycleState::Completed);
     assert_eq!(resumed_out.summary.affected_objects, 4);
-    let final_overview = ws.scan_view().show_scan(&paused_ulid).expect("show completed");
+    let final_overview = ws
+        .scan_view()
+        .show_scan(&paused_ulid)
+        .expect("show completed");
     assert_eq!(final_overview.meta.epoch, 1);
     assert!(final_overview.discovery_stats.is_some());
     assert!(final_overview.discovery_stats.unwrap().discovery_finished);
@@ -634,11 +671,25 @@ fn scan_session_events_pause_resume_and_discovery_checkpoint() {
     assert_eq!(scans.len(), 2);
     let diff = ws
         .scan_view()
-        .diff_scans(&scans[0].scan_ulid, &scans[1].scan_ulid, DiffOptions::default())
+        .diff_scans(
+            &scans[0].scan_ulid,
+            &scans[1].scan_ulid,
+            DiffOptions::default(),
+        )
         .expect("diff scans");
     assert_eq!(diff.path_diff.added_paths.len(), 0);
-    assert!(ws.scan_view().delete_scan(&paused_ulid).expect("delete scan"));
-    assert_eq!(ws.scan_view().list_scans().expect("list after delete").len(), 1);
+    assert!(
+        ws.scan_view()
+            .delete_scan(&paused_ulid)
+            .expect("delete scan")
+    );
+    assert_eq!(
+        ws.scan_view()
+            .list_scans()
+            .expect("list after delete")
+            .len(),
+        1
+    );
 }
 
 #[test]
@@ -907,7 +958,11 @@ fn mask_service_dry_run_out_multi_root_collision_inplace_and_signed_docx() {
         .expect("single out");
     assert!(!single_out_res.remediation_recorded);
     assert!(exact_out.is_file());
-    assert!(!fs::read_to_string(&exact_out).unwrap().contains("770708389312"));
+    assert!(
+        !fs::read_to_string(&exact_out)
+            .unwrap()
+            .contains("770708389312")
+    );
     assert_eq!(fs::read_to_string(&file_a).unwrap(), orig_a);
 
     // 3. Multi-root batch --out <dir> + noclobber + force + case-insensitive preflight
@@ -975,7 +1030,10 @@ fn mask_service_dry_run_out_multi_root_collision_inplace_and_signed_docx() {
         ],
     )
     .expect_err("case-insensitive collision must fail preflight");
-    assert!(matches!(collision_err, AppError::MaskOutputCollision { .. }));
+    assert!(matches!(
+        collision_err,
+        AppError::MaskOutputCollision { .. }
+    ));
     assert!(!collision_dir.exists());
 
     // 4. InPlace with backup_ext -> masks file, appends RemediationEvent, keeps index valid!
@@ -996,11 +1054,19 @@ fn mask_service_dry_run_out_multi_root_collision_inplace_and_signed_docx() {
             ..
         }) => {
             assert_eq!(*replaced_count, 1);
-            assert!(warnings.iter().any(|w| matches!(w, MaskWarning::BackupContainsRawPii { .. })));
+            assert!(
+                warnings
+                    .iter()
+                    .any(|w| matches!(w, MaskWarning::BackupContainsRawPii { .. }))
+            );
         }
         other => panic!("expected Masked, got {other:?}"),
     }
-    assert!(!fs::read_to_string(&file_a).unwrap().contains("770708389312"));
+    assert!(
+        !fs::read_to_string(&file_a)
+            .unwrap()
+            .contains("770708389312")
+    );
     assert_eq!(
         fs::read_to_string(root_a.join("shared.txt.bak")).unwrap(),
         orig_a
@@ -1016,11 +1082,13 @@ fn mask_service_dry_run_out_multi_root_collision_inplace_and_signed_docx() {
     assert_eq!(rems[0].object_id, obj_a_id);
     assert_eq!(rems[0].replaced_count, 1);
     assert!(rems[0].new_fingerprint.content_sha256.is_some());
-    assert!(ro_after_rem
-        .wal_records()
-        .unwrap()
-        .iter()
-        .any(|r| matches!(r, WalRecord::RemediationEvent { .. })));
+    assert!(
+        ro_after_rem
+            .wal_records()
+            .unwrap()
+            .iter()
+            .any(|r| matches!(r, WalRecord::RemediationEvent { .. }))
+    );
 
     // 5. Signed DOCX rejected when force: true without strip_digital_signatures: true
     let card = "4276-3800-1234-5679";
@@ -1171,7 +1239,13 @@ fn export_service_post_scan_with_reveal_and_streaming_sink() {
     fs::write(data_dir.join("export_test.xlsx"), xlsx_bytes).expect("write xlsx");
 
     let sk = signing_key(6);
-    let ws = setup_workspace_with_pack(&ws_dir, &sk, "inn.adspack", "pack.inn", &[make_inn_detector()]);
+    let ws = setup_workspace_with_pack(
+        &ws_dir,
+        &sk,
+        "inn.adspack",
+        "pack.inn",
+        &[make_inn_detector()],
+    );
 
     // 1. Post-scan scan + reveal_on_export
     let scan_out = start_scan(
@@ -1244,7 +1318,9 @@ fn export_service_post_scan_with_reveal_and_streaming_sink() {
     assert!(!streamed.contains("770708389312"));
 
     // Direct factory method rejects html/xlsx in streaming mode with localized hint
-    let gov = Arc::new(ads_mem::MemoryGovernor::from_system(MemoryProfile::Balanced));
+    let gov = Arc::new(ads_mem::MemoryGovernor::from_system(
+        MemoryProfile::Balanced,
+    ));
     let tel = Arc::new(ads_sink::TelemetryTracker::new());
     let err = export_svc
         .create_streaming_sink_for_format(
@@ -1280,7 +1356,13 @@ fn profile_user_signatures_affect_fingerprint_and_hot_reload() {
     let tmp = TempDir::new().expect("tempdir");
     let ws_dir = tmp.path().join("ws");
     let sk = signing_key(7);
-    let ws = setup_workspace_with_pack(&ws_dir, &sk, "inn.adspack", "pack.inn", &[make_inn_detector()]);
+    let ws = setup_workspace_with_pack(
+        &ws_dir,
+        &sk,
+        "inn.adspack",
+        "pack.inn",
+        &[make_inn_detector()],
+    );
     let fp1 = ws.plan_fingerprint();
 
     let custom_profile = ScanProfileConfig {
@@ -1295,7 +1377,9 @@ fn profile_user_signatures_affect_fingerprint_and_hot_reload() {
         }],
         ..ScanProfileConfig::default()
     };
-    ws.store().save_profile(&custom_profile).expect("save profile");
+    ws.store()
+        .save_profile(&custom_profile)
+        .expect("save profile");
     let state2 = ws.reload_profile("custom").expect("reload profile");
     assert_ne!(fp1, state2.plan_fingerprint);
     assert!(ws.plan().find_detector("user.token").is_some());
@@ -1317,7 +1401,13 @@ fn resume_scan_preflight_blocks_errors_without_mutating_paused_state() {
     }
 
     let sk = signing_key(11);
-    let ws = setup_workspace_with_pack(&ws_dir, &sk, "inn.adspack", "pack.inn", &[make_inn_detector()]);
+    let ws = setup_workspace_with_pack(
+        &ws_dir,
+        &sk,
+        "inn.adspack",
+        "pack.inn",
+        &[make_inn_detector()],
+    );
 
     let (pause_req_tx, pause_req_rx) = crossbeam_channel::bounded::<()>(1);
     let (pause_done_tx, pause_done_rx) = crossbeam_channel::bounded::<()>(1);
@@ -1370,7 +1460,10 @@ fn resume_scan_preflight_blocks_errors_without_mutating_paused_state() {
     assert!(target_err.is_err());
     let meta_after_target = ads_store::ScanMeta::read(&scan_dir).expect("read meta");
     assert_eq!(meta_after_target.epoch, 0);
-    assert_eq!(meta_after_target.status, ScanLifecycleState::Paused { epoch: 0 });
+    assert_eq!(
+        meta_after_target.status,
+        ScanLifecycleState::Paused { epoch: 0 }
+    );
 
     // 2. Plan fingerprint mismatch after profile change must fail BEFORE mutating meta/WAL.
     let other_profile = ScanProfileConfig {
@@ -1378,17 +1471,25 @@ fn resume_scan_preflight_blocks_errors_without_mutating_paused_state() {
         disabled_detectors: vec![String::from("test.inn")],
         ..ScanProfileConfig::default()
     };
-    ws.store().save_profile(&other_profile).expect("save profile");
+    ws.store()
+        .save_profile(&other_profile)
+        .expect("save profile");
     ws.reload_profile("other").expect("reload other");
     let fp_err = resume_scan(&ws, &scan_ulid, ResumeScanOptions::default());
     assert!(matches!(fp_err, Err(AppError::InvalidInput(_))));
     let meta_after_fp = ads_store::ScanMeta::read(&scan_dir).expect("read meta");
     assert_eq!(meta_after_fp.epoch, 0);
-    assert_eq!(meta_after_fp.status, ScanLifecycleState::Paused { epoch: 0 });
+    assert_eq!(
+        meta_after_fp.status,
+        ScanLifecycleState::Paused { epoch: 0 }
+    );
 
     // Restore original profile, open workspace with empty keyring -> missing key check before mutation.
-    ws.store().save_profile(&ScanProfileConfig::default()).expect("save default profile");
-    ws.reload_profile(&ScanProfileConfig::default().id).expect("restore profile");
+    ws.store()
+        .save_profile(&ScanProfileConfig::default())
+        .expect("save default profile");
+    ws.reload_profile(&ScanProfileConfig::default().id)
+        .expect("restore profile");
     let mut no_key_opts = WorkspaceOpenOptions::portable(&ws_dir);
     no_key_opts.pack_discovery.env_packs_dir_override = Some(None);
     no_key_opts.pack_discovery.binary_packs_dir_override = Some(None);
@@ -1399,7 +1500,10 @@ fn resume_scan_preflight_blocks_errors_without_mutating_paused_state() {
     assert!(matches!(key_err, Err(AppError::InvalidInput(_))));
     let meta_after_key = ads_store::ScanMeta::read(&scan_dir).expect("read meta");
     assert_eq!(meta_after_key.epoch, 0);
-    assert_eq!(meta_after_key.status, ScanLifecycleState::Paused { epoch: 0 });
+    assert_eq!(
+        meta_after_key.status,
+        ScanLifecycleState::Paused { epoch: 0 }
+    );
 }
 
 #[test]
@@ -1469,7 +1573,9 @@ fn profile_disabled_categories_and_min_severity_filter_plan_and_fingerprint() {
         ],
         ..ScanProfileConfig::default()
     };
-    ws.store().save_profile(&no_fin_profile).expect("save no_fin");
+    ws.store()
+        .save_profile(&no_fin_profile)
+        .expect("save no_fin");
     let state_no_fin = ws.reload_profile("no_fin").expect("reload no_fin");
     assert_ne!(fp_all, state_no_fin.plan_fingerprint);
     assert!(state_no_fin.plan.find_detector("test.inn").is_some());
@@ -1484,7 +1590,9 @@ fn profile_disabled_categories_and_min_severity_filter_plan_and_fingerprint() {
         user_signatures: no_fin_profile.user_signatures,
         ..ScanProfileConfig::default()
     };
-    ws.store().save_profile(&high_only_profile).expect("save high_only");
+    ws.store()
+        .save_profile(&high_only_profile)
+        .expect("save high_only");
     let state_high = ws.reload_profile("high_only").expect("reload high_only");
     assert_ne!(state_no_fin.plan_fingerprint, state_high.plan_fingerprint);
     assert!(state_high.plan.find_detector("test.inn").is_some());
@@ -1497,9 +1605,8 @@ fn profile_disabled_categories_and_min_severity_filter_plan_and_fingerprint() {
         .iter()
         .map(|p| (PackSourceKind::External, Arc::clone(p)))
         .collect();
-    let recomputed_opts =
-        plan_options_for_sources(&state_high.profile, &sources, &BTreeSet::new())
-            .expect("plan_options_for_sources");
+    let recomputed_opts = plan_options_for_sources(&state_high.profile, &sources, &BTreeSet::new())
+        .expect("plan_options_for_sources");
     assert_eq!(
         compute_profile_plan_fingerprint(&state_high.plan, &recomputed_opts, &state_high.profile),
         state_high.plan_fingerprint
@@ -1511,7 +1618,13 @@ fn failed_reload_plan_preserves_previous_pack_discovery_and_state() {
     let tmp = TempDir::new().expect("tempdir");
     let ws_dir = tmp.path().join("ws");
     let sk = signing_key(13);
-    let ws = setup_workspace_with_pack(&ws_dir, &sk, "inn.adspack", "pack.inn", &[make_inn_detector()]);
+    let ws = setup_workspace_with_pack(
+        &ws_dir,
+        &sk,
+        "inn.adspack",
+        "pack.inn",
+        &[make_inn_detector()],
+    );
     let initial_fp = ws.plan_fingerprint();
     let missing_pack = tmp.path().join("does_not_exist.adspack");
 
@@ -1543,7 +1656,13 @@ fn paused_streaming_sarif_scan_finalizes_valid_sarif_and_summary() {
     }
 
     let sk = signing_key(14);
-    let ws = setup_workspace_with_pack(&ws_dir, &sk, "inn.adspack", "pack.inn", &[make_inn_detector()]);
+    let ws = setup_workspace_with_pack(
+        &ws_dir,
+        &sk,
+        "inn.adspack",
+        "pack.inn",
+        &[make_inn_detector()],
+    );
     let (pause_req_tx, pause_req_rx) = crossbeam_channel::bounded::<()>(1);
     let (pause_done_tx, pause_done_rx) = crossbeam_channel::bounded::<()>(1);
     let pausing_source = PacingMemorySource {
@@ -1579,7 +1698,9 @@ fn paused_streaming_sarif_scan_finalizes_valid_sarif_and_summary() {
         },
     )
     .expect("start streaming sarif scan");
-    pause_req_rx.recv().expect("wait second file discovery pause hook");
+    pause_req_rx
+        .recv()
+        .expect("wait second file discovery pause hook");
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     while session.progress_snapshot().stats.completed_scanned.count == 0
         && std::time::Instant::now() < deadline
@@ -1681,7 +1802,9 @@ fn workspace_shares_single_arc_pack_and_reload_profile_avoids_disk_reread() {
         ..ScanProfileConfig::default()
     };
     ws.store().save_profile(&new_profile).expect("save profile");
-    let reloaded = ws.reload_profile("only_inn").expect("reload profile without disk pack");
+    let reloaded = ws
+        .reload_profile("only_inn")
+        .expect("reload profile without disk pack");
     assert!(reloaded.plan.find_detector("test.inn").is_some());
     assert!(reloaded.plan.find_detector("global.payment.card").is_none());
     assert!(Arc::ptr_eq(&packs_before[0], &reloaded.packs[0]));
@@ -1729,7 +1852,10 @@ fn mask_scan_out_preflight_filters_no_matches_without_buffering_all_items() {
     });
     opts.detector_keys = vec![String::from("test.inn")];
 
-    let report = ws.mask_service().mask_scan(&scan_ulid, &opts).expect("mask_scan");
+    let report = ws
+        .mask_service()
+        .mask_scan(&scan_ulid, &opts)
+        .expect("mask_scan");
     assert_eq!(report.masked_objects, 1);
     assert_eq!(report.no_match_objects, 1);
     assert_eq!(report.objects.len(), 2);
@@ -1746,5 +1872,8 @@ fn mask_scan_out_preflight_filters_no_matches_without_buffering_all_items() {
         .expect("card result");
     assert!(inn_res.output_path.as_ref().is_some_and(|p| p.is_file()));
     assert!(card_res.output_path.is_none());
-    assert_eq!(card_res.disposition, ads_app::MaskObjectDisposition::NoMatches);
+    assert_eq!(
+        card_res.disposition,
+        ads_app::MaskObjectDisposition::NoMatches
+    );
 }

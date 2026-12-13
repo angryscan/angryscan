@@ -21,8 +21,8 @@ use serde::Serialize;
 
 use crate::commands::common::{
     CmdResult, GlobalArgs, MemoryProfileArg, PackOverrideArgs, SeverityArg, SimpleError,
-    format_lifecycle_status, localize_and_emit_app_hint, localize_config_error,
-    open_workspace, open_workspace_store, print_json, resolve_localizer,
+    format_lifecycle_status, localize_and_emit_app_hint, localize_config_error, open_workspace,
+    open_workspace_store, print_json, resolve_localizer,
 };
 use crate::signals::{SignalController, StartingScanGuard};
 use crate::terminal::{TerminalPolicy, consume_scan_events};
@@ -173,7 +173,8 @@ pub fn execute_scan(global: &GlobalArgs, args: &ScanArgs, policy: TerminalPolicy
     let stream_format = parse_stream_format(args.stream_out.as_deref(), &pre_localizer)?;
     let streaming_to_stdout = stream_format.is_some() && args.out.is_none();
 
-    let init_dirs = args.resume.is_none() && (!args.no_store && (args.stream_out.is_none() || args.save_store));
+    let init_dirs =
+        args.resume.is_none() && (!args.no_store && (args.stream_out.is_none() || args.save_store));
     let workspace = open_workspace(global, &args.pack_opts, effective_profile, init_dirs)?;
     let localizer = workspace.localizer();
 
@@ -191,7 +192,14 @@ pub fn execute_scan(global: &GlobalArgs, args: &ScanArgs, policy: TerminalPolicy
                 localizer.t("cli-error-no-packs-found"),
             )));
         }
-        run_new_scan(&workspace, args, job.as_ref(), stream_format, policy, signals)
+        run_new_scan(
+            &workspace,
+            args,
+            job.as_ref(),
+            stream_format,
+            policy,
+            signals,
+        )
     };
     let elapsed = started.elapsed();
 
@@ -213,7 +221,8 @@ pub fn execute_scan(global: &GlobalArgs, args: &ScanArgs, policy: TerminalPolicy
         .fail_on
         .map(Into::into)
         .or_else(|| job.as_ref().and_then(|j| j.fail_on));
-    let effective_strict_errors = args.strict_errors || job.as_ref().is_some_and(|j| j.strict_errors);
+    let effective_strict_errors =
+        args.strict_errors || job.as_ref().is_some_and(|j| j.strict_errors);
 
     let code = resolve_scan_exit_code(
         signals.was_interrupted(),
@@ -235,8 +244,8 @@ fn parse_stream_format(
     };
     let export_fmt = ExportFormat::from_str(fmt_str)
         .map_err(|err| Box::new(SimpleError(err.to_string())) as Box<dyn Error>)?;
-    let stream_fmt = StreamExportFormat::try_from_with_localizer(export_fmt, localizer)
-        .map_err(|err| {
+    let stream_fmt =
+        StreamExportFormat::try_from_with_localizer(export_fmt, localizer).map_err(|err| {
             let msg = err.to_string();
             if let Some(hint) = err.localized_hint(localizer)
                 && !msg.contains(&hint)

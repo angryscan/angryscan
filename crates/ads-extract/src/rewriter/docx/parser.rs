@@ -149,11 +149,7 @@ struct DocxEventParser {
 }
 
 impl DocxEventParser {
-    fn new(
-        ignore_alt_content: bool,
-        seed_root_paragraph: bool,
-        seed_root_deletion: bool,
-    ) -> Self {
+    fn new(ignore_alt_content: bool, seed_root_paragraph: bool, seed_root_deletion: bool) -> Self {
         let mut para_stack = Vec::new();
         let mut para_deletions = Vec::new();
         let mut next_para_id = 0u64;
@@ -321,7 +317,12 @@ impl DocxEventParser {
         self.fallback_skip_depth > 0
     }
 
-    fn handle_start(&mut self, ev_idx: usize, start: &BytesStart<'_>, dec: Decoder) -> RewriteResult<()> {
+    fn handle_start(
+        &mut self,
+        ev_idx: usize,
+        start: &BytesStart<'_>,
+        dec: Decoder,
+    ) -> RewriteResult<()> {
         let name = start.name();
         let prefix = name.prefix();
         let prefix_bytes = prefix.as_ref().map(AsRef::as_ref);
@@ -464,7 +465,13 @@ impl DocxEventParser {
             choice_alt_ids: open.choice_alt_ids,
             hyperlink_occ: open.hyperlink_occ,
         });
-        let piece = (PieceOrigin::TextElement { elem_idx, is_deleted }, open.text_buf);
+        let piece = (
+            PieceOrigin::TextElement {
+                elem_idx,
+                is_deleted,
+            },
+            open.text_buf,
+        );
         if is_deleted {
             if let Some(del) = self.del_stack.last_mut() {
                 del.items.push(piece);
@@ -501,7 +508,9 @@ impl DocxEventParser {
             {
                 if let Some(parent) = self.del_stack.last_mut() {
                     if !parent.items.is_empty() {
-                        parent.items.push((PieceOrigin::Synthetic, String::from("\n")));
+                        parent
+                            .items
+                            .push((PieceOrigin::Synthetic, String::from("\n")));
                     }
                     parent.items.extend(del.items);
                 } else if let Some(pending) = self.para_deletions.last_mut() {

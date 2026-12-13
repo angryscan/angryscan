@@ -96,7 +96,10 @@ impl WorkspaceStore {
     }
 
     /// Builds a [`TrustStore`] from `packs/trust.toml` (or default) and explicit `--pubkey` entries.
-    pub fn build_trust_store(&self, explicit_pubkeys: &[String]) -> Result<TrustStore, ConfigError> {
+    pub fn build_trust_store(
+        &self,
+        explicit_pubkeys: &[String],
+    ) -> Result<TrustStore, ConfigError> {
         let trust = self.load_or_default_trust()?;
         build_trust_store(&trust, explicit_pubkeys)
     }

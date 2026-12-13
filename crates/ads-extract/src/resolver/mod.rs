@@ -27,8 +27,8 @@ use ads_types::{Locator, LocatorSegment};
 use crate::context::ExtractContext;
 use crate::source::RandomAccessSource;
 
-use container_resolver::resolve_segments_recursive;
 pub(crate) use container_resolver::is_docx_text_part;
+use container_resolver::resolve_segments_recursive;
 pub(crate) use csv_resolver::resolve_csv_encoding;
 pub(crate) use verify_util::{
     CatalogRule, decode_without_bom, lookup_rule, verify_raw_slice_in_window,
@@ -219,14 +219,13 @@ fn supports_segments(segments: &[LocatorSegment], file_path: Option<&Path>) -> b
                 [
                     LocatorSegment::FileByteRange { .. },
                     LocatorSegment::JsonPath { .. },
-                ] | [
-                    LocatorSegment::JsonPath { .. }
+                ] | [LocatorSegment::JsonPath { .. }
                     | LocatorSegment::SpreadsheetCell { .. }
-                    | LocatorSegment::DocumentPage { .. },
-                ] | [
-                    LocatorSegment::JsonPath { .. } | LocatorSegment::DocumentPage { .. },
-                    LocatorSegment::FileByteRange { .. },
-                ]
+                    | LocatorSegment::DocumentPage { .. },]
+                    | [
+                        LocatorSegment::JsonPath { .. } | LocatorSegment::DocumentPage { .. },
+                        LocatorSegment::FileByteRange { .. },
+                    ]
             )
     }
 }

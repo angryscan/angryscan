@@ -66,7 +66,9 @@ impl Read for SourceReader<'_> {
         let rem = self.total_len - self.pos;
         let want = usize::try_from(rem).unwrap_or(usize::MAX).min(buf.len());
         let n = self.source.read_at(self.pos, &mut buf[..want])?;
-        self.pos = self.pos.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        self.pos = self
+            .pos
+            .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
         Ok(n)
     }
 }
@@ -120,7 +122,9 @@ impl<'a> SourceUtf8Transcoder<'a> {
                     // cleanly instead of spinning in an infinite loop.
                     self.total_len = self.pos;
                 } else {
-                    self.pos = self.pos.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+                    self.pos = self
+                        .pos
+                        .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
                     self.raw_buf.extend_from_slice(&tmp[..n]);
                 }
             }
@@ -238,8 +242,8 @@ pub(super) fn read_head_and_detect(
     explicit_encoding: Option<&str>,
 ) -> io::Result<(TextEncoding, usize)> {
     let total_len = source.len();
-    let head_len = usize::try_from(total_len.min(PROBE_HEAD_MAX_BYTES as u64))
-        .unwrap_or(PROBE_HEAD_MAX_BYTES);
+    let head_len =
+        usize::try_from(total_len.min(PROBE_HEAD_MAX_BYTES as u64)).unwrap_or(PROBE_HEAD_MAX_BYTES);
     let mut head = vec![0u8; head_len];
     if head_len > 0 {
         source.read_exact_at(0, &mut head)?;

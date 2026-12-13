@@ -10,6 +10,7 @@ pub mod verify;
 #[cfg(windows)]
 mod windows_acl;
 
+pub use ads_mask::MaskConfig;
 pub use context::{
     ContextDisplayMode, DEFAULT_SCAN_MARGIN_CHARS, DetectionPlanCatalog, RevealContextOutcome,
     RevealContextRequest, RevealContextService,
@@ -18,11 +19,9 @@ pub use key::{
     ARGON2_SALT_LEN, ARGON2ID_M_COST_KIB, ARGON2ID_P_COST, ARGON2ID_T_COST,
     DEFAULT_KEYSTORE_SERVICE, InMemoryKeystoreBackend, KeyLookup, KeyProviderConfig,
     KeyProviderError, KeyProviderResult, KeyProviderWarning, KeySource, KeyStore, LedgerMasterKey,
-    OsKeystoreBackend, SystemKeystoreBackend, WINDOWS_SID_BUILTIN_ADMINS,
-    WINDOWS_SID_LOCAL_SYSTEM, WindowsAceDescriptor, WindowsAceKind, WindowsDaclDescriptor,
-    evaluate_windows_dacl,
+    OsKeystoreBackend, SystemKeystoreBackend, WINDOWS_SID_BUILTIN_ADMINS, WINDOWS_SID_LOCAL_SYSTEM,
+    WindowsAceDescriptor, WindowsAceKind, WindowsDaclDescriptor, evaluate_windows_dacl,
 };
-pub use ads_mask::MaskConfig;
 pub use masker::{
     MaskItem, MaskOptions, MaskOutcome, MaskWarning, STREAMING_MASK_THRESHOLD_BYTES,
     TransactionalMasker, TruncatedMaskTarget, WINDOWS_DACL_SECURITY_INFORMATION,

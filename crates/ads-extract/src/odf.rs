@@ -982,9 +982,7 @@ impl OdsAuxTextParser {
             return Ok(());
         }
 
-        if self.in_change_track_cell
-            && is_ods_change_track_cell_tag(prefix_bytes, local.as_ref())
-        {
+        if self.in_change_track_cell && is_ods_change_track_cell_tag(prefix_bytes, local.as_ref()) {
             self.in_change_track_cell = false;
             if !self.change_track_cell_had_para && !self.change_track_cell_fallback.is_empty() {
                 stream.emit_standalone_segment(&self.change_track_cell_fallback, sink)?;

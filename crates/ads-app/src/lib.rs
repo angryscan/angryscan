@@ -30,9 +30,7 @@ pub use session::{
 };
 pub use uri::parse_file_uri_to_path;
 pub use view::{ScanOverview, ScanView};
-pub use workspace::{
-    LoadedPlanState, Workspace, WorkspaceKeyRegistry, WorkspaceOpenOptions,
-};
+pub use workspace::{LoadedPlanState, Workspace, WorkspaceKeyRegistry, WorkspaceOpenOptions};
 
 // Re-export commonly used L2 domain contracts so callers (CLI/TUI/Desktop) need minimal boilerplate.
 pub use ads_config::{

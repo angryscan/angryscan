@@ -351,8 +351,8 @@ impl<'a> MaskService<'a> {
         let affected_ids = collect_affected_object_ids(&store, options);
         let detector_key_filter: Option<HashSet<&str>> = (!options.detector_keys.is_empty())
             .then(|| options.detector_keys.iter().map(String::as_str).collect());
-        let severity_filter: Option<HashSet<Severity>> = (!options.severities.is_empty())
-            .then(|| options.severities.iter().copied().collect());
+        let severity_filter: Option<HashSet<Severity>> =
+            (!options.severities.is_empty()).then(|| options.severities.iter().copied().collect());
 
         let planned_out_map: HashMap<u64, PathBuf> = match &options.mode {
             MaskMode::Out { path, .. } => self.plan_scan_out_map(
@@ -505,22 +505,17 @@ impl<'a> MaskService<'a> {
         let has_finding_filters = detector_key_filter.is_some() || severity_filter.is_some();
         let mut out_sources: Vec<(u64, PathBuf)> = Vec::new();
         for &object_id in affected_ids {
-            let summary = store
-                .object_summary(object_id)
-                .ok_or_else(|| AppError::ObjectNotFound {
-                    scan_ulid: scan_ulid.to_owned(),
-                    object_id,
-                })?;
+            let summary =
+                store
+                    .object_summary(object_id)
+                    .ok_or_else(|| AppError::ObjectNotFound {
+                        scan_ulid: scan_ulid.to_owned(),
+                        object_id,
+                    })?;
             let source_path = parse_file_uri_to_path(&summary.uri)?;
             let has_matches = if has_finding_filters {
                 let findings = store.read_object_findings(object_id)?;
-                has_matching_finding(
-                    &findings,
-                    meta,
-                    plan,
-                    detector_key_filter,
-                    severity_filter,
-                )
+                has_matching_finding(&findings, meta, plan, detector_key_filter, severity_filter)
             } else {
                 summary.occurrence_count > 0 || !store.read_object_findings(object_id)?.is_empty()
             };
@@ -678,14 +673,11 @@ fn execute_mask_batch(
     Ok(outcome)
 }
 
-fn collect_affected_object_ids(
-    store: &ScanStore,
-    options: &MaskRequestOptions<'_>,
-) -> Vec<u64> {
-    let id_filter: Option<HashSet<u64>> = (!options.object_ids.is_empty())
-        .then(|| options.object_ids.iter().copied().collect());
-    let uri_filter: Option<HashSet<&str>> = (!options.uris.is_empty())
-        .then(|| options.uris.iter().map(String::as_str).collect());
+fn collect_affected_object_ids(store: &ScanStore, options: &MaskRequestOptions<'_>) -> Vec<u64> {
+    let id_filter: Option<HashSet<u64>> =
+        (!options.object_ids.is_empty()).then(|| options.object_ids.iter().copied().collect());
+    let uri_filter: Option<HashSet<&str>> =
+        (!options.uris.is_empty()).then(|| options.uris.iter().map(String::as_str).collect());
 
     let snapshot = store.live_index_snapshot();
     let mut affected: Vec<(u64, u32)> = Vec::new();
@@ -718,7 +710,10 @@ fn collect_affected_object_ids(
         }
     }
     affected.sort_unstable();
-    affected.into_iter().map(|(object_id, _)| object_id).collect()
+    affected
+        .into_iter()
+        .map(|(object_id, _)| object_id)
+        .collect()
 }
 
 fn matching_detector_key<'a>(
@@ -767,8 +762,8 @@ fn build_mask_items(
 ) -> Vec<MaskItem> {
     let detector_key_filter: Option<HashSet<&str>> = (!options.detector_keys.is_empty())
         .then(|| options.detector_keys.iter().map(String::as_str).collect());
-    let severity_filter: Option<HashSet<Severity>> = (!options.severities.is_empty())
-        .then(|| options.severities.iter().copied().collect());
+    let severity_filter: Option<HashSet<Severity>> =
+        (!options.severities.is_empty()).then(|| options.severities.iter().copied().collect());
     build_mask_items_with_filters(
         findings,
         meta,
@@ -789,13 +784,9 @@ fn build_mask_items_with_filters(
 ) -> Vec<MaskItem> {
     let mut items = Vec::with_capacity(findings.len());
     for finding in findings {
-        let Some(detector_key) = matching_detector_key(
-            finding,
-            meta,
-            plan,
-            detector_key_filter,
-            severity_filter,
-        ) else {
+        let Some(detector_key) =
+            matching_detector_key(finding, meta, plan, detector_key_filter, severity_filter)
+        else {
             continue;
         };
         let mut item = MaskItem::new(
@@ -839,10 +830,7 @@ fn build_root_entries(targets: &[PathBuf]) -> Vec<RootEntry> {
     entries
 }
 
-fn build_relative_output_path(
-    abs_src: &Path,
-    roots: &[RootEntry],
-) -> Result<PathBuf, AppError> {
+fn build_relative_output_path(abs_src: &Path, roots: &[RootEntry]) -> Result<PathBuf, AppError> {
     let best_match = roots
         .iter()
         .enumerate()
@@ -905,10 +893,15 @@ fn ensure_safe_relative_path(rel: &Path) -> Result<(), AppError> {
                 }
                 has_normal = true;
             }
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) | Component::CurDir => {
+            Component::ParentDir
+            | Component::RootDir
+            | Component::Prefix(_)
+            | Component::CurDir => {
                 return Err(AppError::MaskPathTraversal {
                     path: rel.to_path_buf(),
-                    reason: String::from("relative output path must contain only normal components"),
+                    reason: String::from(
+                        "relative output path must contain only normal components",
+                    ),
                 });
             }
         }
@@ -985,11 +978,11 @@ fn now_unix_ns() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
     use ads_mem::{MemoryGovernor, MemoryProfile};
     use ads_sink::{FindingBatch, ObjectScanSummary, ResultSink, ScanLifecycleState};
     use ads_store::ScanStoreConfig;
     use ads_types::ReadPlan;
+    use std::sync::Arc;
     use tempfile::TempDir;
 
     #[test]

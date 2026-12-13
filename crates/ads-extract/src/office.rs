@@ -839,7 +839,11 @@ impl<'a, S: CanonicalTextSink + ?Sized> CanonicalTextStreamEmitter<'a, S> {
         self.state.emit_standalone_segment(text, self.sink)
     }
 
-    pub(crate) fn emit_segment_piece(&mut self, seg_id: u64, text: &str) -> Result<(), ExtractError> {
+    pub(crate) fn emit_segment_piece(
+        &mut self,
+        seg_id: u64,
+        text: &str,
+    ) -> Result<(), ExtractError> {
         self.state.emit_segment_piece(seg_id, text, self.sink)
     }
 

@@ -115,11 +115,13 @@ fn classify_xlsx_locator(item: &MaskItem) -> Option<XlsxLocatorKind<'_>> {
 }
 
 fn has_xlsx_extension(path: &Path) -> bool {
-    path.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
-        XLSX_REWRITER_EXTENSIONS
-            .iter()
-            .any(|cand| ext.eq_ignore_ascii_case(cand))
-    })
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            XLSX_REWRITER_EXTENSIONS
+                .iter()
+                .any(|cand| ext.eq_ignore_ascii_case(cand))
+        })
 }
 
 impl FormatRewriter for XlsxFormatRewriter {
@@ -240,8 +242,11 @@ fn rewrite_xlsx_file(
         return Ok((0, Vec::new()));
     }
 
-    let (source, archive, mut modified_parts, mut warnings, strip_sigs) =
-        open_ooxml_for_rewrite(resolved_source, "xl/workbook.xml", options.strip_digital_signatures)?;
+    let (source, archive, mut modified_parts, mut warnings, strip_sigs) = open_ooxml_for_rewrite(
+        resolved_source,
+        "xl/workbook.xml",
+        options.strip_digital_signatures,
+    )?;
 
     for path in cell_targets.keys().chain(aux_targets.keys()) {
         if find_zip_entry(&archive, path).is_none() {
@@ -283,7 +288,13 @@ fn rewrite_xlsx_file(
     )?;
 
     if let Some(out_file) = temp_file {
-        write_rewritten_zip(source.as_ref(), &archive, out_file, &modified_parts, strip_sigs)?;
+        write_rewritten_zip(
+            source.as_ref(),
+            &archive,
+            out_file,
+            &modified_parts,
+            strip_sigs,
+        )?;
     }
     Ok((replaced_count, warnings))
 }

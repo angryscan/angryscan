@@ -695,15 +695,7 @@ fn mask_target_only(
     detector_id: ads_types::DetectorId,
     plan: &ads_detect::DetectionPlan,
 ) -> String {
-    build_sanitized_context(
-        matched_raw,
-        0,
-        matched_raw.len(),
-        detector_id,
-        &[],
-        0,
-        plan,
-    )
+    build_sanitized_context(matched_raw, 0, matched_raw.len(), detector_id, &[], 0, plan)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1778,13 +1770,7 @@ pub(crate) fn process_stripe(
     maybe_record_periodic_checkpoint(state, flushed_watermark, flushed_findings, shared)?;
 
     if shared.is_pausing() && !shared.is_cancelling() {
-        return abort_stripe_and_maybe_finalize_paused(
-            state,
-            shared,
-            scratch,
-            writer,
-            sent_count,
-        );
+        return abort_stripe_and_maybe_finalize_paused(state, shared, scratch, writer, sent_count);
     }
 
     if state.remaining_stripes.fetch_sub(1, Ordering::AcqRel) == 1 {

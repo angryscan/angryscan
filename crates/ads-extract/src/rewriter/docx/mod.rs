@@ -71,11 +71,13 @@ fn classify_docx_locator(item: &MaskItem) -> Option<(&str, u64, u64)> {
 }
 
 fn has_docx_extension(path: &Path) -> bool {
-    path.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
-        DOCX_REWRITER_EXTENSIONS
-            .iter()
-            .any(|cand| ext.eq_ignore_ascii_case(cand))
-    })
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            DOCX_REWRITER_EXTENSIONS
+                .iter()
+                .any(|cand| ext.eq_ignore_ascii_case(cand))
+        })
 }
 
 impl FormatRewriter for DocxFormatRewriter {
@@ -134,7 +136,13 @@ impl FormatRewriter for DocxFormatRewriter {
             file_path,
             options,
             |resolved_source, temp_file| {
-                rewrite_docx_file(resolved_source, temp_file, &prepared, &part_targets, options)
+                rewrite_docx_file(
+                    resolved_source,
+                    temp_file,
+                    &prepared,
+                    &part_targets,
+                    options,
+                )
             },
         )
     }
@@ -244,7 +252,13 @@ struct DocxEditCollection<'a> {
 fn collect_deleted_segment_ranges(pieces: &[DocxCanonicalPiece]) -> Vec<(usize, usize)> {
     let mut del_ranges: Vec<(usize, usize)> = Vec::new();
     for piece in pieces {
-        if matches!(piece.origin, PieceOrigin::TextElement { is_deleted: true, .. }) {
+        if matches!(
+            piece.origin,
+            PieceOrigin::TextElement {
+                is_deleted: true,
+                ..
+            }
+        ) {
             if let Some(last) = del_ranges.last_mut()
                 && last.1 == piece.canonical_start
             {
@@ -269,8 +283,8 @@ fn collect_explicit_and_del_edits<'a>(
     let mut covered_ranges: Vec<(usize, usize)> = Vec::with_capacity(explicit.len());
 
     for &(item_idx, raw_start, raw_end) in explicit {
-        let s = usize::try_from(raw_start)
-            .map_err(|_| Box::new(MaskOutcome::AbortedSourceModified))?;
+        let s =
+            usize::try_from(raw_start).map_err(|_| Box::new(MaskOutcome::AbortedSourceModified))?;
         let e =
             usize::try_from(raw_end).map_err(|_| Box::new(MaskOutcome::AbortedSourceModified))?;
         let target = &prepared[item_idx];
@@ -320,7 +334,11 @@ fn collect_explicit_and_del_edits<'a>(
         }
     }
 
-    all_edits.sort_by(|a, b| a.0.start.cmp(&b.0.start).then_with(|| a.0.end.cmp(&b.0.end)));
+    all_edits.sort_by(|a, b| {
+        a.0.start
+            .cmp(&b.0.start)
+            .then_with(|| a.0.end.cmp(&b.0.end))
+    });
     Ok(all_edits)
 }
 
@@ -489,10 +507,7 @@ fn build_final_docx_events(
             idx = *end_idx + 1;
             continue;
         }
-        if let Some(h_info) = parsed
-            .hyperlinks
-            .iter()
-            .find(|h| h.start_event_idx == idx)
+        if let Some(h_info) = parsed.hyperlinks.iter().find(|h| h.start_event_idx == idx)
             && let Some(new_rid) = hyperlink_rid_updates.get(&h_info.occ_idx)
             && let Event::Start(ref s) = parsed.events[idx]
         {
@@ -555,12 +570,8 @@ fn rewrite_docx_xml_part(
         options,
     )?;
 
-    let mut fallback_rewrites = rewrite_alt_fallbacks(
-        part_path,
-        &parsed,
-        &collected.choice_masked_by_alt,
-        options,
-    )?;
+    let mut fallback_rewrites =
+        rewrite_alt_fallbacks(part_path, &parsed, &collected.choice_masked_by_alt, options)?;
 
     let mut hyperlink_rid_updates: HashMap<usize, String> = HashMap::new();
     let rewritten_rels = if let Some((rels_path, rels_bytes)) = rels_data {
@@ -615,7 +626,9 @@ fn rewrite_docx_xml_part(
 pub(super) fn find_id_attr_key(tag: &BytesStart<'_>) -> Option<String> {
     for attr in tag.attributes().with_checks(false).flatten() {
         if attr.key.local_name().as_ref() == b"id" {
-            return std::str::from_utf8(attr.key.as_ref()).ok().map(str::to_owned);
+            return std::str::from_utf8(attr.key.as_ref())
+                .ok()
+                .map(str::to_owned);
         }
     }
     None

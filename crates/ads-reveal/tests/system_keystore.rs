@@ -211,8 +211,7 @@ mod linux_headless {
 
     #[test]
     fn system_keystore_headless_child() {
-        if std::env::var_os("ADS_TEST_HEADLESS_CHILD").as_deref()
-            != Some(std::ffi::OsStr::new("1"))
+        if std::env::var_os("ADS_TEST_HEADLESS_CHILD").as_deref() != Some(std::ffi::OsStr::new("1"))
         {
             return;
         }

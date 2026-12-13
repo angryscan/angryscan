@@ -20,9 +20,7 @@ use ads_reveal::{
     is_ignorable_dir_sync_error, is_windows_file_locked_os_error, persist_with_retry,
     select_dacl_security_info, windows_dacl_security_info,
 };
-use ads_types::{
-    DetectorId, Locator, NORMALIZER_VERSION_V1, Normalizer, ObjectFlags, Severity,
-};
+use ads_types::{DetectorId, Locator, NORMALIZER_VERSION_V1, Normalizer, ObjectFlags, Severity};
 use ads_validate::ValidatorSpec;
 use semver::Version;
 use tempfile::tempdir;
@@ -240,7 +238,11 @@ fn decode_windows1252(bytes: &[u8]) -> String {
 fn encode_utf16(s: &str, big_endian: bool, with_bom: bool) -> Vec<u8> {
     let mut out = Vec::new();
     if with_bom {
-        out.extend_from_slice(if big_endian { &[0xFE, 0xFF] } else { &[0xFF, 0xFE] });
+        out.extend_from_slice(if big_endian {
+            &[0xFE, 0xFF]
+        } else {
+            &[0xFF, 0xFE]
+        });
     }
     for unit in s.encode_utf16() {
         out.extend_from_slice(&if big_endian {
@@ -253,7 +255,11 @@ fn encode_utf16(s: &str, big_endian: bool, with_bom: bool) -> Vec<u8> {
 }
 
 fn decode_utf16_with_bom(bytes: &[u8], big_endian: bool) -> String {
-    let expected_bom: &[u8] = if big_endian { &[0xFE, 0xFF] } else { &[0xFF, 0xFE] };
+    let expected_bom: &[u8] = if big_endian {
+        &[0xFE, 0xFF]
+    } else {
+        &[0xFF, 0xFE]
+    };
     assert!(bytes.starts_with(expected_bom), "BOM must be preserved");
     let body = &bytes[2..];
     assert_eq!(body.len() % 2, 0);
@@ -278,10 +284,16 @@ fn cp1251_reveal_and_mask_preserve_encoding_and_crlf() {
     let card_det = card_detector();
     let name_det = surname_detector();
 
-    let card_hmac =
-        key.compute_value_hmac(&card_det.key, card_det.normalizer_version, b"4276380012345679");
-    let ivanov_hmac =
-        key.compute_value_hmac(&name_det.key, name_det.normalizer_version, "Иванов".as_bytes());
+    let card_hmac = key.compute_value_hmac(
+        &card_det.key,
+        card_det.normalizer_version,
+        b"4276380012345679",
+    );
+    let ivanov_hmac = key.compute_value_hmac(
+        &name_det.key,
+        name_det.normalizer_version,
+        "Иванов".as_bytes(),
+    );
 
     let cp1251_text = "Клиент: Иванов\r\nКарта: 4276 3800 1234 5679\r\n";
     let cp1251_raw = encode_cp1251(cp1251_text);
@@ -352,10 +364,16 @@ fn koi8r_reveal_and_mask_preserve_encoding_and_crlf() {
     let card_det = card_detector();
     let name_det = surname_detector();
 
-    let card_hmac =
-        key.compute_value_hmac(&card_det.key, card_det.normalizer_version, b"4276380012345679");
-    let ivanov_hmac =
-        key.compute_value_hmac(&name_det.key, name_det.normalizer_version, "Иванов".as_bytes());
+    let card_hmac = key.compute_value_hmac(
+        &card_det.key,
+        card_det.normalizer_version,
+        b"4276380012345679",
+    );
+    let ivanov_hmac = key.compute_value_hmac(
+        &name_det.key,
+        name_det.normalizer_version,
+        "Иванов".as_bytes(),
+    );
 
     let koi8_text = "Сотрудник: Иванов\r\nКарта: 4276-3800-1234-5679\r\n";
     let koi8_raw = encode_koi8r(koi8_text);
@@ -411,8 +429,11 @@ fn win1252_reveal_and_mask_preserve_encoding_and_crlf() {
     let catalog = build_catalog();
     let euro_det = euro_name_detector();
 
-    let muller_hmac =
-        key.compute_value_hmac(&euro_det.key, euro_det.normalizer_version, "Müller".as_bytes());
+    let muller_hmac = key.compute_value_hmac(
+        &euro_det.key,
+        euro_det.normalizer_version,
+        "Müller".as_bytes(),
+    );
 
     let win1252_text = "Client: Müller, price €100\r\n";
     let win1252_raw = encode_windows1252(win1252_text);
@@ -466,6 +487,43 @@ fn win1252_reveal_and_mask_preserve_encoding_and_crlf() {
     );
 }
 
+fn assert_utf16le_truncated_reveal(
+    le_path: &Path,
+    catalog: &InMemoryDetectorCatalog,
+    key: &LedgerMasterKey,
+    sig_hmac: ads_types::Hmac256,
+) {
+    let trunc_reveal = OnDemandReveal::reveal_object(
+        &ObjectRevealRequest {
+            file_path: le_path,
+            object_flags: ObjectFlags::LOCATORS_TRUNCATED,
+            locators: &[],
+            detector_key: "user.sig.secret_ci",
+            key_id: *key.key_id(),
+            expected_value_hmac: sig_hmac,
+            encoding: None,
+        },
+        catalog,
+        key,
+        &RevealOptions {
+            streaming_chunk_bytes: Some(20),
+            ..RevealOptions::default()
+        },
+    );
+    match trunc_reveal {
+        ObjectRevealOutcome::Revealed {
+            occurrences,
+            used_streaming_pass,
+        } => {
+            assert!(used_streaming_pass);
+            assert_eq!(occurrences.len(), 2);
+            assert_eq!(occurrences[0].value.as_str(), "секрет");
+            assert_eq!(occurrences[1].value.as_str(), "СЕКРЕТ");
+        }
+        other => panic!("expected Revealed(2) for UTF-16LE truncated, got {other:?}"),
+    }
+}
+
 #[test]
 fn utf16le_bom_autodetect_reveal_truncated_and_mask() {
     let dir = tempdir().expect("tempdir");
@@ -474,12 +532,21 @@ fn utf16le_bom_autodetect_reveal_truncated_and_mask() {
     let card_det = card_detector();
     let name_det = surname_detector();
 
-    let card_hmac =
-        key.compute_value_hmac(&card_det.key, card_det.normalizer_version, b"4276380012345679");
-    let ivanov_hmac =
-        key.compute_value_hmac(&name_det.key, name_det.normalizer_version, "Иванов".as_bytes());
-    let sig_hmac =
-        key.compute_value_hmac("user.sig.secret_ci", NORMALIZER_VERSION_V1, "секрет".as_bytes());
+    let card_hmac = key.compute_value_hmac(
+        &card_det.key,
+        card_det.normalizer_version,
+        b"4276380012345679",
+    );
+    let ivanov_hmac = key.compute_value_hmac(
+        &name_det.key,
+        name_det.normalizer_version,
+        "Иванов".as_bytes(),
+    );
+    let sig_hmac = key.compute_value_hmac(
+        "user.sig.secret_ci",
+        NORMALIZER_VERSION_V1,
+        "секрет".as_bytes(),
+    );
 
     let le_text = "Иванов: 4276 3800 1234 5679\r\nметка секрет и СЕКРЕТ\r\n";
     let le_raw = encode_utf16(le_text, false, true);
@@ -491,8 +558,9 @@ fn utf16le_bom_autodetect_reveal_truncated_and_mask() {
     let le_name_end = le_name_start + name_char_len * 2;
     let le_name_loc = Locator::file_byte_range("file:///utf16le.txt", le_name_start, le_name_end);
 
-    let card_char_start =
-        le_text[..le_text.find("4276 3800 1234 5679").unwrap()].chars().count() as u64;
+    let card_char_start = le_text[..le_text.find("4276 3800 1234 5679").unwrap()]
+        .chars()
+        .count() as u64;
     let le_card_start = 2 + card_char_start * 2;
     let le_card_end = le_card_start + 19 * 2;
     let le_card_loc = Locator::file_byte_range("file:///utf16le.txt", le_card_start, le_card_end);
@@ -517,35 +585,7 @@ fn utf16le_bom_autodetect_reveal_truncated_and_mask() {
         }
     );
 
-    let trunc_reveal = OnDemandReveal::reveal_object(
-        &ObjectRevealRequest {
-            file_path: &le_path,
-            object_flags: ObjectFlags::LOCATORS_TRUNCATED,
-            locators: &[],
-            detector_key: "user.sig.secret_ci",
-            key_id: *key.key_id(),
-            expected_value_hmac: sig_hmac,
-            encoding: None,
-        },
-        &catalog,
-        &key,
-        &RevealOptions {
-            streaming_chunk_bytes: Some(20),
-            ..RevealOptions::default()
-        },
-    );
-    match trunc_reveal {
-        ObjectRevealOutcome::Revealed {
-            occurrences,
-            used_streaming_pass,
-        } => {
-            assert!(used_streaming_pass);
-            assert_eq!(occurrences.len(), 2);
-            assert_eq!(occurrences[0].value.as_str(), "секрет");
-            assert_eq!(occurrences[1].value.as_str(), "СЕКРЕТ");
-        }
-        other => panic!("expected Revealed(2) for UTF-16LE truncated, got {other:?}"),
-    }
+    assert_utf16le_truncated_reveal(&le_path, &catalog, &key, sig_hmac);
 
     let le_mask = TransactionalMasker::mask_batch(
         &le_path,
@@ -575,8 +615,11 @@ fn utf16be_bom_explicit_encoding_truncated_mask() {
     let dir = tempdir().expect("tempdir");
     let key = LedgerMasterKey::from_bytes([0x23u8; 32]);
     let catalog = build_catalog();
-    let sig_hmac =
-        key.compute_value_hmac("user.sig.secret_ci", NORMALIZER_VERSION_V1, "секрет".as_bytes());
+    let sig_hmac = key.compute_value_hmac(
+        "user.sig.secret_ci",
+        NORMALIZER_VERSION_V1,
+        "секрет".as_bytes(),
+    );
 
     let be_text = "Код секрет и ещё СЕКРЕТ!\r\n";
     let be_raw = encode_utf16(be_text, true, true);
@@ -620,7 +663,11 @@ fn unmappable_mask_char_in_cp1251_aborts_without_modifying_file() {
     let key = LedgerMasterKey::from_bytes([0x33u8; 32]);
     let catalog = build_catalog();
     let name_det = surname_detector();
-    let ivanov_hmac = key.compute_value_hmac(&name_det.key, name_det.normalizer_version, "Иванов".as_bytes());
+    let ivanov_hmac = key.compute_value_hmac(
+        &name_det.key,
+        name_det.normalizer_version,
+        "Иванов".as_bytes(),
+    );
 
     let raw = encode_cp1251("Клиент: Иванов!");
     let file_path = dir.path().join("unmappable_cp1251.txt");
@@ -679,7 +726,10 @@ fn unmappable_mask_char_in_cp1251_aborts_without_modifying_file() {
             mask_char: '●',
         }
     );
-    assert_eq!(fs::read(&file_path).expect("source unchanged after truncated"), raw);
+    assert_eq!(
+        fs::read(&file_path).expect("source unchanged after truncated"),
+        raw
+    );
 }
 
 #[test]
@@ -699,7 +749,11 @@ fn out_mode_allows_multiply_linked_source_and_enforces_noclobber() {
     let key = LedgerMasterKey::from_bytes([0x44u8; 32]);
     let catalog = build_catalog();
     let card_det = card_detector();
-    let hmac = key.compute_value_hmac(&card_det.key, card_det.normalizer_version, b"4276380012345679");
+    let hmac = key.compute_value_hmac(
+        &card_det.key,
+        card_det.normalizer_version,
+        b"4276380012345679",
+    );
     let start = b"card: ".len() as u64;
     let end = content.len() as u64;
     let item = MaskItem::new(
@@ -798,8 +852,11 @@ fn backup_ext_appends_extension_warns_and_refuses_clobber() {
     let key = LedgerMasterKey::from_bytes([0x55u8; 32]);
     let catalog = build_catalog();
     let card_det = card_detector();
-    let hmac =
-        key.compute_value_hmac(&card_det.key, card_det.normalizer_version, b"4276380012345679");
+    let hmac = key.compute_value_hmac(
+        &card_det.key,
+        card_det.normalizer_version,
+        b"4276380012345679",
+    );
     let item = MaskItem::new(
         Locator::file_byte_range("file:///report.tar.gz", 0, original.len() as u64),
         &card_det.key,
@@ -891,8 +948,11 @@ fn backup_ext_rejects_out_combo_and_invalid_extensions() {
     let key = LedgerMasterKey::from_bytes([0x56u8; 32]);
     let catalog = build_catalog();
     let card_det = card_detector();
-    let hmac =
-        key.compute_value_hmac(&card_det.key, card_det.normalizer_version, b"4276380012345679");
+    let hmac = key.compute_value_hmac(
+        &card_det.key,
+        card_det.normalizer_version,
+        b"4276380012345679",
+    );
     let item = MaskItem::new(
         Locator::file_byte_range("file:///invalid_opts.txt", 0, original.len() as u64),
         &card_det.key,
@@ -911,9 +971,19 @@ fn backup_ext_rejects_out_combo_and_invalid_extensions() {
             ..MaskOptions::default()
         },
     );
-    assert!(matches!(invalid_combo, MaskOutcome::AbortedInvalidOptions(_)));
+    assert!(matches!(
+        invalid_combo,
+        MaskOutcome::AbortedInvalidOptions(_)
+    ));
 
-    for bad_ext in ["", ".bak/evil", r".bak\evil", ".bak\0", ".bak:ads", ":stream"] {
+    for bad_ext in [
+        "",
+        ".bak/evil",
+        r".bak\evil",
+        ".bak\0",
+        ".bak:ads",
+        ":stream",
+    ] {
         let res = TransactionalMasker::mask_single(
             &src_path,
             &item,
@@ -990,11 +1060,7 @@ fn windows_retry_dacl_and_readonly_helpers_work_cross_platform() {
         "temp-handle",
         |h| {
             attempts += 1;
-            if attempts < 3 {
-                Err((h, 32))
-            } else {
-                Ok(())
-            }
+            if attempts < 3 { Err((h, 32)) } else { Ok(()) }
         },
         |&code| is_windows_file_locked_os_error(Some(code)),
         |d| recorded_sleeps.push(d),
@@ -1078,7 +1144,11 @@ fn windows_readonly_file_aborts_before_temp_and_locked_file_retries() {
     let key = LedgerMasterKey::from_bytes([0x66u8; 32]);
     let catalog = build_catalog();
     let card_det = card_detector();
-    let hmac = key.compute_value_hmac(&card_det.key, card_det.normalizer_version, b"4276380012345679");
+    let hmac = key.compute_value_hmac(
+        &card_det.key,
+        card_det.normalizer_version,
+        b"4276380012345679",
+    );
 
     // 1. FILE_ATTRIBUTE_READONLY -> AbortedReadOnly
     let ro_path = dir.path().join("readonly.txt");
@@ -1094,7 +1164,8 @@ fn windows_readonly_file_aborts_before_temp_and_locked_file_retries() {
         *key.key_id(),
         hmac,
     );
-    let ro_res = TransactionalMasker::mask_single(&ro_path, &item, &catalog, &key, &MaskOptions::default());
+    let ro_res =
+        TransactionalMasker::mask_single(&ro_path, &item, &catalog, &key, &MaskOptions::default());
     assert_eq!(ro_res, MaskOutcome::AbortedReadOnly);
 
     // --out on READONLY source succeeds!
@@ -1109,7 +1180,13 @@ fn windows_readonly_file_aborts_before_temp_and_locked_file_retries() {
             ..MaskOptions::default()
         },
     );
-    assert!(matches!(out_res, MaskOutcome::Masked { replaced_count: 1, .. }));
+    assert!(matches!(
+        out_res,
+        MaskOutcome::Masked {
+            replaced_count: 1,
+            ..
+        }
+    ));
     assert_eq!(
         fs::read_to_string(&out_path).expect("read from_ro.txt"),
         "4276 **** **** 5679"
@@ -1157,8 +1234,11 @@ fn out_mode_overwrite_rejects_same_file_as_source() {
     let key = LedgerMasterKey::from_bytes([0x71u8; 32]);
     let catalog = build_catalog();
     let card_det = card_detector();
-    let hmac =
-        key.compute_value_hmac(&card_det.key, card_det.normalizer_version, b"4276380012345679");
+    let hmac = key.compute_value_hmac(
+        &card_det.key,
+        card_det.normalizer_version,
+        b"4276380012345679",
+    );
     let item = MaskItem::new(
         Locator::file_byte_range("file:///source.txt", 0, original.len() as u64),
         &card_det.key,
@@ -1265,8 +1345,11 @@ fn streaming_backup_exists_aborts_cleanly_without_modifying_source() {
     let key = LedgerMasterKey::from_bytes([0x72u8; 32]);
     let catalog = build_catalog();
     let card_det = card_detector();
-    let hmac =
-        key.compute_value_hmac(&card_det.key, card_det.normalizer_version, b"4276380012345679");
+    let hmac = key.compute_value_hmac(
+        &card_det.key,
+        card_det.normalizer_version,
+        b"4276380012345679",
+    );
     let item = MaskItem::new(
         Locator::file_byte_range("file:///stream_bak.txt", 0, original.len() as u64),
         &card_det.key,
@@ -1317,8 +1400,11 @@ fn backup_exists_precheck_runs_before_temp_file_creation() {
     let key = LedgerMasterKey::from_bytes([0x73u8; 32]);
     let catalog = build_catalog();
     let card_det = card_detector();
-    let hmac =
-        key.compute_value_hmac(&card_det.key, card_det.normalizer_version, b"4276380012345679");
+    let hmac = key.compute_value_hmac(
+        &card_det.key,
+        card_det.normalizer_version,
+        b"4276380012345679",
+    );
     let item = MaskItem::new(
         Locator::file_byte_range("file:///readonly_dir_bak.txt", 0, original.len() as u64),
         &card_det.key,
@@ -1374,8 +1460,11 @@ fn dry_run_verifies_without_creating_temp_files_and_validates_options() {
     let key = LedgerMasterKey::from_bytes([0x74u8; 32]);
     let catalog = build_catalog();
     let card_det = card_detector();
-    let hmac =
-        key.compute_value_hmac(&card_det.key, card_det.normalizer_version, b"4276380012345679");
+    let hmac = key.compute_value_hmac(
+        &card_det.key,
+        card_det.normalizer_version,
+        b"4276380012345679",
+    );
     let item = MaskItem::new(
         Locator::file_byte_range("file:///dry_run_flat.txt", 5, 24),
         &card_det.key,

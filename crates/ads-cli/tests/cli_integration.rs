@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use ads_app::{
-    MemoryProfile, ScanLifecycleState, ScanOutputTarget, ScanSource, StartScanOptions,
-    TrustConfig, Workspace, WorkspaceOpenOptions, WorkspaceStore, start_scan,
+    MemoryProfile, ScanLifecycleState, ScanOutputTarget, ScanSource, StartScanOptions, TrustConfig,
+    Workspace, WorkspaceOpenOptions, WorkspaceStore, start_scan,
 };
 use ads_cli::commands::Cli;
 use ads_extract::ZipWriter;
@@ -300,7 +300,8 @@ fn clap_command_tree_debug_assert_and_mask_constraints() {
     Cli::command().debug_assert();
 
     // `mask` without mode (--dry-run | --out | --in-place) must fail clap parsing
-    let no_mode = Cli::try_parse_from(["angryscan", "mask", "--scan", "01J00000000000000000000000"]);
+    let no_mode =
+        Cli::try_parse_from(["angryscan", "mask", "--scan", "01J00000000000000000000000"]);
     assert!(no_mode.is_err(), "mask without mode must fail clap parsing");
 
     // `mask` with multiple modes must fail clap parsing
@@ -365,7 +366,13 @@ fn config_profile_and_job_commands_work_by_id_and_external_path() {
     let ws = tmp.path().join("ws_cfg");
 
     // config init --portable
-    let init = run_cli(&["config", "init", "--portable", ws.to_str().unwrap(), "--json"]);
+    let init = run_cli(&[
+        "config",
+        "init",
+        "--portable",
+        ws.to_str().unwrap(),
+        "--json",
+    ]);
     assert!(
         init.status.success(),
         "config init failed: {}",
@@ -377,12 +384,21 @@ fn config_profile_and_job_commands_work_by_id_and_external_path() {
     assert!(ws.join("packs/trust.toml").is_file());
 
     // config show & validate (via ADS_WORKSPACE env var)
-    let show = run_cli_with_env(&["config", "show", "--json"], &[("ADS_WORKSPACE", ws.to_str().unwrap())]);
+    let show = run_cli_with_env(
+        &["config", "show", "--json"],
+        &[("ADS_WORKSPACE", ws.to_str().unwrap())],
+    );
     assert!(show.status.success());
     let show_json: Value = serde_json::from_slice(&show.stdout).unwrap();
     assert_eq!(show_json["config"]["schema_version"], 1);
 
-    let validate = run_cli(&["--workspace", ws.to_str().unwrap(), "config", "validate", "--json"]);
+    let validate = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "config",
+        "validate",
+        "--json",
+    ]);
     assert!(validate.status.success());
     let val_json: Value = serde_json::from_slice(&validate.stdout).unwrap();
     assert_eq!(val_json["valid"], true);
@@ -412,7 +428,13 @@ fn config_profile_and_job_commands_work_by_id_and_external_path() {
         String::from_utf8_lossy(&p_create.stderr)
     );
 
-    let p_list = run_cli(&["--workspace", ws.to_str().unwrap(), "profile", "list", "--json"]);
+    let p_list = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "profile",
+        "list",
+        "--json",
+    ]);
     assert!(p_list.status.success());
     let p_list_json: Value = serde_json::from_slice(&p_list.stdout).unwrap();
     assert_eq!(p_list_json.as_array().unwrap().len(), 1);
@@ -495,7 +517,10 @@ fn config_profile_and_job_commands_work_by_id_and_external_path() {
     assert!(j_show_path.status.success());
 
     // config validate rejects invalid TOML
-    write_file(&ws.join("config.toml"), b"schema_version = 1\nunknown_field = 42\n");
+    write_file(
+        &ws.join("config.toml"),
+        b"schema_version = 1\nunknown_field = 42\n",
+    );
     let bad_val = run_cli(&["--workspace", ws.to_str().unwrap(), "config", "validate"]);
     assert!(!bad_val.status.success());
 }
@@ -515,7 +540,12 @@ fn scan_modes_jobs_profiles_streaming_untrusted_and_incremental() {
     write_file(&corpus.join("b.txt"), "secret TOK-A1B2C3D4\n".as_bytes());
     let past = std::time::SystemTime::now() - std::time::Duration::from_secs(5);
     for p in [corpus.join("a.txt"), corpus.join("b.txt")] {
-        fs::File::options().write(true).open(&p).unwrap().set_modified(past).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
     }
 
     // 1. Directory scan with --store-context 24 + --json
@@ -693,7 +723,12 @@ fn scan_modes_jobs_profiles_streaming_untrusted_and_incremental() {
 
     // 6. --allow-untrusted-packs: rejected without flag, warns to stderr + writes meta.json with flag
     let untrusted_ws = tmp.path().join("ws_untrusted");
-    let untrusted_init = run_cli(&["--workspace", untrusted_ws.to_str().unwrap(), "config", "init"]);
+    let untrusted_init = run_cli(&[
+        "--workspace",
+        untrusted_ws.to_str().unwrap(),
+        "config",
+        "init",
+    ]);
     assert!(untrusted_init.status.success());
     let empty_trust = WorkspaceStore::portable(&untrusted_ws);
     empty_trust
@@ -860,7 +895,10 @@ fn scan_ci_exit_codes_fail_on_and_strict_errors() {
             assert_eq!(no_strict_0.status.code(), Some(0));
 
             // Precedence 2 > 3 when both finding >= fail-on and errored file exist
-            write_file(&only_err_dir.join("hit.txt"), "ИНН 500100732259\n".as_bytes());
+            write_file(
+                &only_err_dir.join("hit.txt"),
+                "ИНН 500100732259\n".as_bytes(),
+            );
             let both_2 = run_cli(&[
                 "--workspace",
                 ws.to_str().unwrap(),
@@ -925,7 +963,13 @@ fn scans_list_show_diff_delete_never_serialize_value_hmac() {
     assert!(String::from_utf8_lossy(&list_txt.stdout).contains(&u1));
     assert!(String::from_utf8_lossy(&list_txt.stdout).contains(&u2));
 
-    let list_json = run_cli(&["--workspace", ws.to_str().unwrap(), "scans", "list", "--json"]);
+    let list_json = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "scans",
+        "list",
+        "--json",
+    ]);
     assert!(list_json.status.success());
     let list_str = String::from_utf8_lossy(&list_json.stdout);
     assert!(!list_str.contains("value_hmac"));
@@ -948,7 +992,14 @@ fn scans_list_show_diff_delete_never_serialize_value_hmac() {
     assert_eq!(show_val["summary"]["affected_objects"], 2);
 
     // diff (text & json)
-    let diff_txt = run_cli(&["--workspace", ws.to_str().unwrap(), "scans", "diff", &u1, &u2]);
+    let diff_txt = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "scans",
+        "diff",
+        &u1,
+        &u2,
+    ]);
     assert!(diff_txt.status.success());
     let diff_json = run_cli(&[
         "--workspace",
@@ -966,9 +1017,18 @@ fn scans_list_show_diff_delete_never_serialize_value_hmac() {
         "scans diff JSON must NEVER serialize value_hmac: {diff_str}"
     );
     let diff_val: Value = serde_json::from_str(&diff_str).unwrap();
-    assert_eq!(diff_val["path_diff"]["added_paths"].as_array().unwrap().len(), 1);
     assert_eq!(
-        diff_val["value_diff"]["new_leaks"].as_array().unwrap().len(),
+        diff_val["path_diff"]["added_paths"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        diff_val["value_diff"]["new_leaks"]
+            .as_array()
+            .unwrap()
+            .len(),
         1
     );
 
@@ -993,7 +1053,10 @@ fn export_all_five_formats_group_by_reveal_and_paused_hint() {
     let ws = setup_workspace_with_packs(tmp.path(), &[("inn.adspack", &inn_fix)]);
 
     let data = tmp.path().join("exp_data");
-    write_file(&data.join("doc.csv"), "inn,name\n500100732259,Alice\n".as_bytes());
+    write_file(
+        &data.join("doc.csv"),
+        "inn,name\n500100732259,Alice\n".as_bytes(),
+    );
 
     let scan = run_cli(&[
         "--workspace",
@@ -1274,11 +1337,7 @@ fn reveal_masks_neighboring_pii_by_default_and_supports_raw_mode() {
     assert!(!raw_str.contains("value_hmac"));
     let raw_json: Value = serde_json::from_str(&raw_str).unwrap();
     assert_eq!(raw_json["findings"][0]["mode"], "raw");
-    assert!(
-        raw_json["findings"][0]["matched_value"]
-            .as_str()
-            .is_some()
-    );
+    assert!(raw_json["findings"][0]["matched_value"].as_str().is_some());
 
     // reveal without --context defaults to Raw value reveal (radius=0)
     let val_only = run_cli(&[
@@ -1419,7 +1478,11 @@ fn mask_dry_run_single_out_multi_root_out_signed_docx_and_in_place_wal() {
         String::from_utf8_lossy(&single_exact.stderr)
     );
     assert!(exact_csv.is_file());
-    assert!(!fs::read_to_string(&exact_csv).unwrap().contains("500100732259"));
+    assert!(
+        !fs::read_to_string(&exact_csv)
+            .unwrap()
+            .contains("500100732259")
+    );
 
     let dir_slash = format!("{}/", tmp.path().join("single_dir").display());
     let single_dir = run_cli(&[
@@ -1584,7 +1647,11 @@ fn mask_dry_run_single_out_multi_root_out_signed_docx_and_in_place_wal() {
 
     let bak_path = root_a.join("shared.csv.bak");
     assert_eq!(fs::read(&bak_path).unwrap(), orig_a);
-    assert!(!fs::read_to_string(&file_a).unwrap().contains("500100732259"));
+    assert!(
+        !fs::read_to_string(&file_a)
+            .unwrap()
+            .contains("500100732259")
+    );
     assert_eq!(count_remediations(&wal_path), 1);
     // ScanStore::open_readonly still succeeds with intact Stage A index
     let store_ro = ScanStore::open_readonly(ws.join("scans").join(&scan_ulid)).unwrap();

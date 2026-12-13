@@ -9,9 +9,7 @@ use std::sync::atomic::AtomicBool;
 
 use ads_detect::{DetectionPlan, PlanOptions, UserSigBoundary, UserSignature};
 use ads_extract::ExtractorRegistry;
-use ads_flow::{
-    FsDataSource, FsDiscoveryConfig, PipelineConfig, ScanPipeline,
-};
+use ads_flow::{FsDataSource, FsDiscoveryConfig, PipelineConfig, ScanPipeline};
 use ads_mask::{MaskConfig, MaskStrategy};
 use ads_mem::{MemoryGovernor, MemoryPlan, MemoryProfile, PoolCapacities};
 use ads_pack::{
@@ -163,7 +161,10 @@ fn build_plan(user_signatures: Vec<UserSignature>) -> Arc<DetectionPlan> {
     )
 }
 
-fn build_catalog_and_keys(plan: &DetectionPlan, master_key: [u8; 32]) -> (InMemoryDetectorCatalog, KeyStore) {
+fn build_catalog_and_keys(
+    plan: &DetectionPlan,
+    master_key: [u8; 32],
+) -> (InMemoryDetectorCatalog, KeyStore) {
     let mut catalog = InMemoryDetectorCatalog::new();
     for resolved in plan.detectors() {
         catalog.insert(resolved.detector.clone());
@@ -371,7 +372,11 @@ fn encode_windows1252(s: &str) -> Vec<u8> {
 fn encode_utf16(s: &str, big_endian: bool, with_bom: bool) -> Vec<u8> {
     let mut out = Vec::new();
     if with_bom {
-        out.extend_from_slice(if big_endian { &[0xFE, 0xFF] } else { &[0xFF, 0xFE] });
+        out.extend_from_slice(if big_endian {
+            &[0xFE, 0xFF]
+        } else {
+            &[0xFF, 0xFE]
+        });
     }
     for unit in s.encode_utf16() {
         out.extend_from_slice(&if big_endian {
@@ -505,7 +510,11 @@ fn cp1251_koi8r_win1252_text_exact_file_byte_range_and_reveal() {
     let key_id = compute_key_id(&master_key);
     let (ro, findings) = run_scan_and_collect(&corpus, &store_root, plan, master_key);
 
-    assert_eq!(findings.len(), 5, "expected 2 CP1251 + 2 KOI8-R + 1 Win1252 findings, got {findings:?}");
+    assert_eq!(
+        findings.len(),
+        5,
+        "expected 2 CP1251 + 2 KOI8-R + 1 Win1252 findings, got {findings:?}"
+    );
 
     for finding in &findings {
         let (path, raw_bytes, expected_enc): (&Path, &[u8], &str) =
@@ -521,8 +530,12 @@ fn cp1251_koi8r_win1252_text_exact_file_byte_range_and_reveal() {
         let obj_summary = ro.object_summary(finding.object_id).unwrap();
         assert_eq!(obj_summary.encoding.as_deref(), Some(expected_enc));
 
-        let [LocatorSegment::FileByteRange { start, end }] = finding.locator.segments.as_slice() else {
-            panic!("expected single FileByteRange, got {:?}", finding.locator.segments);
+        let [LocatorSegment::FileByteRange { start, end }] = finding.locator.segments.as_slice()
+        else {
+            panic!(
+                "expected single FileByteRange, got {:?}",
+                finding.locator.segments
+            );
         };
         let slice = &raw_bytes[*start as usize..*end as usize];
         let expected = match finding.detector_key.as_str() {
@@ -532,7 +545,10 @@ fn cp1251_koi8r_win1252_text_exact_file_byte_range_and_reveal() {
             "pii.email" => b"jose.muller@example.net".as_slice(),
             other => panic!("unexpected detector_key {other}"),
         };
-        assert_eq!(slice, expected, "raw FileByteRange must cover only the finding bytes");
+        assert_eq!(
+            slice, expected,
+            "raw FileByteRange must cover only the finding bytes"
+        );
 
         let reveal = OnDemandReveal::reveal(
             &RevealRequest {
@@ -592,7 +608,11 @@ fn cp1251_koi8r_csv_exact_file_byte_range_reveal_and_escaped_quotes_preserved() 
     let key_id = compute_key_id(&master_key);
     let (ro, findings) = run_scan_and_collect(&corpus, &store_root, plan, master_key);
 
-    assert_eq!(findings.len(), 6, "expected 4 CP1251 CSV + 1 KOI8-R CSV + 1 Win1252 CSV findings, got {findings:?}");
+    assert_eq!(
+        findings.len(),
+        6,
+        "expected 4 CP1251 CSV + 1 KOI8-R CSV + 1 Win1252 CSV findings, got {findings:?}"
+    );
 
     let mut escaped_cells_checked = 0usize;
     let mut cp1251_revealed_count = 0usize;
@@ -600,18 +620,34 @@ fn cp1251_koi8r_csv_exact_file_byte_range_reveal_and_escaped_quotes_preserved() 
         let obj_summary = ro.object_summary(finding.object_id).unwrap();
         if finding.locator.source_uri.ends_with("clients_koi8r.csv") {
             assert_eq!(obj_summary.encoding.as_deref(), Some("KOI8-R"));
-            let [LocatorSegment::FileByteRange { start, end }] = finding.locator.segments.as_slice() else {
-                panic!("expected single FileByteRange for unquoted KOI8-R CSV cell, got {:?}", finding.locator.segments);
+            let [LocatorSegment::FileByteRange { start, end }] =
+                finding.locator.segments.as_slice()
+            else {
+                panic!(
+                    "expected single FileByteRange for unquoted KOI8-R CSV cell, got {:?}",
+                    finding.locator.segments
+                );
             };
-            assert_eq!(&koi8r_raw[*start as usize..*end as usize], b"koi8.csv@example.org");
+            assert_eq!(
+                &koi8r_raw[*start as usize..*end as usize],
+                b"koi8.csv@example.org"
+            );
             continue;
         }
         if finding.locator.source_uri.ends_with("clients_win1252.csv") {
             assert_eq!(obj_summary.encoding.as_deref(), Some("windows-1252"));
-            let [LocatorSegment::FileByteRange { start, end }] = finding.locator.segments.as_slice() else {
-                panic!("expected single FileByteRange for unquoted Win1252 CSV cell, got {:?}", finding.locator.segments);
+            let [LocatorSegment::FileByteRange { start, end }] =
+                finding.locator.segments.as_slice()
+            else {
+                panic!(
+                    "expected single FileByteRange for unquoted Win1252 CSV cell, got {:?}",
+                    finding.locator.segments
+                );
             };
-            assert_eq!(&win1252_raw[*start as usize..*end as usize], b"win1252.csv@example.net");
+            assert_eq!(
+                &win1252_raw[*start as usize..*end as usize],
+                b"win1252.csv@example.net"
+            );
             continue;
         }
         assert!(
@@ -654,27 +690,45 @@ fn cp1251_koi8r_csv_exact_file_byte_range_reveal_and_escaped_quotes_preserved() 
                 cp1251_revealed_count += 1;
             }
             [
-                LocatorSegment::SpreadsheetCell { sheet, row: 3, col: 1 },
+                LocatorSegment::SpreadsheetCell {
+                    sheet,
+                    row: 3,
+                    col: 1,
+                },
                 LocatorSegment::FileByteRange { start, end },
             ] if sheet == "csv" => {
-                let expected_cell = encode_cp1251("\"Запись \"\"тест\"\" и 4532015112830366 внутри\"");
-                assert_eq!(&cp1251_raw[*start as usize..*end as usize], expected_cell.as_slice());
+                let expected_cell =
+                    encode_cp1251("\"Запись \"\"тест\"\" и 4532015112830366 внутри\"");
+                assert_eq!(
+                    &cp1251_raw[*start as usize..*end as usize],
+                    expected_cell.as_slice()
+                );
                 escaped_cells_checked += 1;
             }
             [
-                LocatorSegment::SpreadsheetCell { sheet, row: 4, col: 1 },
+                LocatorSegment::SpreadsheetCell {
+                    sheet,
+                    row: 4,
+                    col: 1,
+                },
                 LocatorSegment::FileByteRange { start, end },
             ] if sheet == "csv" => {
                 let expected_cell = encode_cp1251("\"ООО\"\"4532015112830366\"");
                 assert_eq!(expected_cell.len(), "ООО\"4532015112830366".len());
-                assert_eq!(&cp1251_raw[*start as usize..*end as usize], expected_cell.as_slice());
+                assert_eq!(
+                    &cp1251_raw[*start as usize..*end as usize],
+                    expected_cell.as_slice()
+                );
                 escaped_cells_checked += 1;
             }
             other => panic!("unexpected CSV locator segments: {other:?}"),
         }
     }
     assert_eq!(cp1251_revealed_count, 2);
-    assert_eq!(escaped_cells_checked, 2, "escaped \"\" cells must preserve full [SpreadsheetCell(\"csv\"), FileByteRange]");
+    assert_eq!(
+        escaped_cells_checked, 2,
+        "escaped \"\" cells must preserve full [SpreadsheetCell(\"csv\"), FileByteRange]"
+    );
 }
 
 #[test]
@@ -685,7 +739,8 @@ fn utf16le_and_utf16be_with_bom_produce_exact_file_byte_range() {
     fs::create_dir_all(&corpus).unwrap();
     fs::create_dir_all(&store_root).unwrap();
 
-    let le_text = "Клиент: Иванов Пётр, почта utf16le.user@example.com, карта 4532015112830366 конец.\n";
+    let le_text =
+        "Клиент: Иванов Пётр, почта utf16le.user@example.com, карта 4532015112830366 конец.\n";
     let le_raw = encode_utf16(le_text, false, true);
     let le_path = corpus.join("le_bom.txt");
     fs::write(&le_path, &le_raw).unwrap();
@@ -700,12 +755,20 @@ fn utf16le_and_utf16be_with_bom_produce_exact_file_byte_range() {
     let (catalog, keys) = build_catalog_and_keys(&plan, master_key);
     let key_id = compute_key_id(&master_key);
     let (ro, findings) = run_scan_and_collect(&corpus, &store_root, plan, master_key);
-    assert_eq!(findings.len(), 3, "expected 2 UTF-16LE + 1 UTF-16BE findings, got {findings:?}");
+    assert_eq!(
+        findings.len(),
+        3,
+        "expected 2 UTF-16LE + 1 UTF-16BE findings, got {findings:?}"
+    );
 
     for finding in &findings {
         let obj_summary = ro.object_summary(finding.object_id).unwrap();
-        let [LocatorSegment::FileByteRange { start, end }] = finding.locator.segments.as_slice() else {
-            panic!("expected single FileByteRange, got {:?}", finding.locator.segments);
+        let [LocatorSegment::FileByteRange { start, end }] = finding.locator.segments.as_slice()
+        else {
+            panic!(
+                "expected single FileByteRange, got {:?}",
+                finding.locator.segments
+            );
         };
         if finding.locator.source_uri.ends_with("le_bom.txt") {
             assert_eq!(obj_summary.encoding.as_deref(), Some("UTF-16LE"));
@@ -758,7 +821,9 @@ fn utf16le_and_utf16be_with_bom_produce_exact_file_byte_range() {
                     assert_eq!(value.as_str(), expected);
                     assert_eq!(status, SpanVerifyStatus::Verified);
                 }
-                other => panic!("expected Verified BOM-autodetected UTF-16LE reveal, got {other:?}"),
+                other => {
+                    panic!("expected Verified BOM-autodetected UTF-16LE reveal, got {other:?}")
+                }
             }
         } else {
             assert_eq!(obj_summary.encoding.as_deref(), Some("UTF-16BE"));
@@ -875,7 +940,11 @@ fn zip_with_cp1251_text_propagates_offset_map_through_recursive_sink() {
     let master_key = [0x46u8; 32];
     let plan = build_plan(Vec::new());
     let (_ro, findings) = run_scan_and_collect(&corpus, &store_root, plan, master_key);
-    assert_eq!(findings.len(), 2, "expected 2 findings inside ZIP CP1251 entry, got {findings:?}");
+    assert_eq!(
+        findings.len(),
+        2,
+        "expected 2 findings inside ZIP CP1251 entry, got {findings:?}"
+    );
 
     for finding in &findings {
         let [
@@ -883,7 +952,10 @@ fn zip_with_cp1251_text_propagates_offset_map_through_recursive_sink() {
             LocatorSegment::FileByteRange { start, end },
         ] = finding.locator.segments.as_slice()
         else {
-            panic!("expected [ArchiveEntry, FileByteRange], got {:?}", finding.locator.segments);
+            panic!(
+                "expected [ArchiveEntry, FileByteRange], got {:?}",
+                finding.locator.segments
+            );
         };
         assert_eq!(path, "nested/cp1251.txt");
         let slice = &inner_raw[*start as usize..*end as usize];
@@ -892,6 +964,9 @@ fn zip_with_cp1251_text_propagates_offset_map_through_recursive_sink() {
             "pii.email" => b"zip.cp1251@example.ru".as_slice(),
             other => panic!("unexpected detector {other}"),
         };
-        assert_eq!(slice, expected, "ArchiveEntry FileByteRange must map precisely via OffsetMap");
+        assert_eq!(
+            slice, expected,
+            "ArchiveEntry FileByteRange must map precisely via OffsetMap"
+        );
     }
 }

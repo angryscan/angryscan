@@ -144,7 +144,9 @@ fn verify_no_raw_pii_in_fallback(
                     }
                     if !found.is_empty() {
                         return abort_rewrite(MaskOutcome::AbortedUnsupportedAlternateContent(
-                            format!("unrewritable raw text PII remained in mc:Fallback of {part_path}"),
+                            format!(
+                                "unrewritable raw text PII remained in mc:Fallback of {part_path}"
+                            ),
                         ));
                     }
                 }
@@ -337,9 +339,11 @@ pub(super) fn propagate_fallback_hyperlink_rids(
                 if let Some(prev) = map.insert(h_info.r_id.clone(), new_rid.clone())
                     && prev != *new_rid
                 {
-                    return abort_rewrite(MaskOutcome::AbortedUnsupportedAlternateContent(format!(
-                        "conflicting shared hyperlink rId remaps in mc:AlternateContent of {part_path}"
-                    )));
+                    return abort_rewrite(MaskOutcome::AbortedUnsupportedAlternateContent(
+                        format!(
+                            "conflicting shared hyperlink rId remaps in mc:AlternateContent of {part_path}"
+                        ),
+                    ));
                 }
             }
         }

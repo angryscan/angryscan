@@ -161,7 +161,11 @@ fn zip_writer_deflated_stored_and_raw_copy_roundtrip_clears_data_descriptor() {
 
     let out_mime = out_zip.find_entry("mimetype").unwrap();
     assert_eq!(out_mime.compression_method, ZIP_METHOD_STORE);
-    assert_eq!(out_mime.flags & 0x0008, 0, "Data Descriptor flag must be cleared");
+    assert_eq!(
+        out_mime.flags & 0x0008,
+        0,
+        "Data Descriptor flag must be cleared"
+    );
     assert_eq!(out_mime.crc32, mime_meta.crc32);
     assert_eq!(out_mime.version_made_by, mime_meta.version_made_by);
     assert_eq!(out_mime.last_mod_time, mime_meta.last_mod_time);
@@ -204,7 +208,10 @@ fn zip_writer_deflated_stored_and_raw_copy_roundtrip_clears_data_descriptor() {
         .unwrap();
     let dirty_bytes = dirty_writer.finish().unwrap().into_inner();
     let dirty_zip = ZipArchive::open(Arc::new(dirty_bytes)).unwrap();
-    assert_eq!(dirty_zip.find_entry("recompressed.xml").unwrap().flags, 0x0800);
+    assert_eq!(
+        dirty_zip.find_entry("recompressed.xml").unwrap().flags,
+        0x0800
+    );
     assert_eq!(dirty_zip.find_entry("stored.xml").unwrap().flags, 0x0800);
 
     assert_eq!(read_all_entry(&out_zip, "mimetype"), raw_stored_payload);
@@ -225,14 +232,20 @@ fn zip_writer_force_zip64_and_over_65535_entries_roundtrip() {
         .write_deflated_bytes("a.txt", None, b"hello zip64")
         .unwrap();
     let mut stream = Cursor::new(b"stream zip64".as_slice());
-    writer.write_deflated_entry("b.txt", None, &mut stream).unwrap();
+    writer
+        .write_deflated_entry("b.txt", None, &mut stream)
+        .unwrap();
     let z64_bytes = writer.finish().unwrap().into_inner();
     assert!(
-        z64_bytes.windows(4).any(|w| w == 0x0606_4B50u32.to_le_bytes()),
+        z64_bytes
+            .windows(4)
+            .any(|w| w == 0x0606_4B50u32.to_le_bytes()),
         "ZIP64 EOCD signature must be present"
     );
     assert!(
-        z64_bytes.windows(4).any(|w| w == 0x0706_4B50u32.to_le_bytes()),
+        z64_bytes
+            .windows(4)
+            .any(|w| w == 0x0706_4B50u32.to_le_bytes()),
         "ZIP64 EOCD Locator signature must be present"
     );
     let z64_zip = ZipArchive::open(Arc::new(z64_bytes)).expect("open force_zip64 archive");

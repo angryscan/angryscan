@@ -183,9 +183,18 @@ fn non_interactive_exit_code_precedence_and_zero_leak_audit() {
     assert_eq!(out1.status.code(), Some(2), "2 > 3 precedence violated");
     let stdout1 = String::from_utf8_lossy(&out1.stdout);
     let stderr1 = String::from_utf8_lossy(&out1.stderr);
-    assert!(!stdout1.contains("\x1b["), "stdout contained ANSI: {stdout1}");
-    assert!(!stderr1.contains("\x1b["), "stderr contained ANSI: {stderr1}");
-    assert!(!stderr1.contains('\r'), "stderr contained CR in non-TTY/--quiet");
+    assert!(
+        !stdout1.contains("\x1b["),
+        "stdout contained ANSI: {stdout1}"
+    );
+    assert!(
+        !stderr1.contains("\x1b["),
+        "stderr contained ANSI: {stderr1}"
+    );
+    assert!(
+        !stderr1.contains('\r'),
+        "stderr contained CR in non-TTY/--quiet"
+    );
     assert!(!stdout1.contains("value_hmac"), "stdout leaked value_hmac");
     assert!(!stderr1.contains("value_hmac"), "stderr leaked value_hmac");
     assert!(!stdout1.contains(raw_inn), "stdout leaked raw PII");
@@ -269,7 +278,8 @@ fn external_job_with_no_color_emits_zero_ansi() {
 
 #[cfg(unix)]
 fn build_slow_corpus(dir: &Path, file_count: usize, filler_repeats: usize) {
-    let filler = "normal non-sensitive corporate log line without identifiers 12345\n".repeat(filler_repeats);
+    let filler = "normal non-sensitive corporate log line without identifiers 12345\n"
+        .repeat(filler_repeats);
     for idx in 0..file_count {
         let content = format!("ИНН 500100732259\n{filler}");
         write_file(&dir.join(format!("doc_{idx:03}.txt")), content.as_bytes());

@@ -110,10 +110,7 @@ fn make_detector(
     .unwrap()
 }
 
-fn build_plan(
-    card_mask: MaskConfig,
-    user_signatures: Vec<UserSignature>,
-) -> Arc<DetectionPlan> {
+fn build_plan(card_mask: MaskConfig, user_signatures: Vec<UserSignature>) -> Arc<DetectionPlan> {
     let fio_det = make_detector(
         "ru.fio",
         "medium",
@@ -371,9 +368,9 @@ impl DataSource for InMemoryRaSource {
     }
 
     fn open(&self, _object: &DiscoveredObject) -> Result<OpenedObject, ads_flow::DataSourceError> {
-        Ok(OpenedObject::RandomAccess(Arc::new(VecRaReader(Arc::clone(
-            &self.data,
-        )))))
+        Ok(OpenedObject::RandomAccess(Arc::new(VecRaReader(
+            Arc::clone(&self.data),
+        ))))
     }
 }
 
@@ -453,10 +450,7 @@ fn text_chunk_sanitized_all_findings_masks_full_and_edge_clipped_neighbors() {
     );
     fs::write(corpus.join("text.txt"), content).unwrap();
 
-    let plan = build_plan(
-        MaskConfig::keep_first(4, '*'),
-        Vec::new(),
-    );
+    let plan = build_plan(MaskConfig::keep_first(4, '*'), Vec::new());
     let source = FsDataSource::new(FsDiscoveryConfig::new(vec![corpus])).unwrap();
     let (_scan_dir, findings) = run_scan_with_source(
         &source,
@@ -534,7 +528,10 @@ fn csv_record_batch_sanitized_all_findings_masks_adjacent_columns() {
 
     assert!(ctx.len() <= MAX_STORED_CONTEXT_BYTES);
     // Must include sanitized adjacent columns
-    assert!(ctx.contains(','), "expected CSV column separators in `{ctx}`");
+    assert!(
+        ctx.contains(','),
+        "expected CSV column separators in `{ctx}`"
+    );
     assert!(ctx.contains('*'));
     // 0 unmasked bytes of FIO, card, or SNILS
     for raw in [
@@ -596,7 +593,10 @@ fn large_radius_chars_on_cyrillic_clamps_to_256_bytes_valid_utf8() {
         "len {} > 256",
         ctx.len()
     );
-    assert!(ctx.contains("*******************"), "target must remain in `{ctx}`");
+    assert!(
+        ctx.contains("*******************"),
+        "target must remain in `{ctx}`"
+    );
     assert!(!ctx.contains("4276-3800-1234-5679"));
 }
 
@@ -779,10 +779,7 @@ fn striped_giant_file_fast_path_interior_masks_boundary_candidate() {
         .expect("interior snils");
     let snils_ctx = snils_rec.sanitized_context.as_deref().unwrap();
     // Left 16 'x' + 14 '*' (SNILS) + 14 'x' + 2 '*' (clipped boundary card "42")
-    assert_eq!(
-        snils_ctx,
-        "xxxxxxxxxxxxxxxx**************xxxxxxxxxxxxxx**"
-    );
+    assert_eq!(snils_ctx, "xxxxxxxxxxxxxxxx**************xxxxxxxxxxxxxx**");
     assert!(!snils_ctx.contains("42"));
     assert!(!snils_ctx.contains("112"));
 }

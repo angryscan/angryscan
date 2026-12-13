@@ -368,10 +368,21 @@ fn read_all_zip_entries(xlsx_bytes: Vec<u8>) -> BTreeMap<String, Vec<u8>> {
     map
 }
 
-fn assert_xlsx_clean(xlsx_bytes: Vec<u8>, hmacs: &[Hmac256], context: &str) -> BTreeMap<String, String> {
-    assert_bytes_clean(&xlsx_bytes, hmacs, &format!("{context} (raw zip container)"));
+fn assert_xlsx_clean(
+    xlsx_bytes: Vec<u8>,
+    hmacs: &[Hmac256],
+    context: &str,
+) -> BTreeMap<String, String> {
+    assert_bytes_clean(
+        &xlsx_bytes,
+        hmacs,
+        &format!("{context} (raw zip container)"),
+    );
     let entries = read_all_zip_entries(xlsx_bytes);
-    assert!(entries.contains_key("xl/workbook.xml"), "{context}: missing xl/workbook.xml");
+    assert!(
+        entries.contains_key("xl/workbook.xml"),
+        "{context}: missing xl/workbook.xml"
+    );
     assert!(
         entries.keys().any(|k| k.starts_with("xl/worksheets/")),
         "{context}: missing xl/worksheets/*"
@@ -428,12 +439,17 @@ fn run_corpus_store_scan(
 ) -> PathBuf {
     let store_bool = include_raw_in_store == IncludeRawValues::Enabled;
     let store = Arc::new(
-        ScanStore::create(scans_root, make_store_config(plan, store_bool), Arc::clone(gov))
-            .unwrap(),
+        ScanStore::create(
+            scans_root,
+            make_store_config(plan, store_bool),
+            Arc::clone(gov),
+        )
+        .unwrap(),
     );
     let scan_dir = store.scan_dir().to_path_buf();
 
-    let source = FsDataSource::new(FsDiscoveryConfig::new(vec![scan_input_dir.to_path_buf()])).unwrap();
+    let source =
+        FsDataSource::new(FsDiscoveryConfig::new(vec![scan_input_dir.to_path_buf()])).unwrap();
     let registry = Arc::new(ExtractorRegistry::with_builtin_extractors());
     let telemetry = Arc::new(TelemetryTracker::new());
     let cancel = Arc::new(AtomicBool::new(false));
@@ -578,11 +594,23 @@ fn audit_post_scan_rich_formats(
     assert_bytes_clean(&html_buf, hmacs, &format!("HTML ({tag})"));
     let html = String::from_utf8(html_buf).unwrap();
     let html_lower = html.to_ascii_lowercase();
-    assert!(!html_lower.contains("http://"), "HTML must have 0 http:// links");
-    assert!(!html_lower.contains("https://"), "HTML must have 0 https:// links");
+    assert!(
+        !html_lower.contains("http://"),
+        "HTML must have 0 http:// links"
+    );
+    assert!(
+        !html_lower.contains("https://"),
+        "HTML must have 0 https:// links"
+    );
     assert!(html.contains("<svg"), "HTML must contain inline SVG charts");
-    assert!(html.contains("class=\"kpis\""), "HTML must contain KPI section");
-    assert!(html.contains("class=\"card\""), "HTML must contain KPI cards");
+    assert!(
+        html.contains("class=\"kpis\""),
+        "HTML must contain KPI section"
+    );
+    assert!(
+        html.contains("class=\"card\""),
+        "HTML must contain KPI cards"
+    );
     assert!(html.contains(MASKED_CARD));
     assert!(html.contains(MASKED_TOKEN));
 
@@ -724,8 +752,13 @@ fn cross_exporter_privacy_audit_excludes_hmac_and_raw_by_default() {
         } else {
             "scans_raw_disabled"
         });
-        let scan_dir =
-            run_corpus_store_scan(&scan_input_dir, &scans_root, &plan, &gov, include_raw_in_store);
+        let scan_dir = run_corpus_store_scan(
+            &scan_input_dir,
+            &scans_root,
+            &plan,
+            &gov,
+            include_raw_in_store,
+        );
         let ro = ScanStore::open_readonly(&scan_dir).unwrap();
         let hmacs = collect_store_hmacs(&ro);
         assert!(hmacs.contains(&expected_card_hmac));
@@ -811,7 +844,9 @@ fn parse_rfc4180_csv(input: &str) -> Result<Vec<Vec<String>>, String> {
         }
 
         if field_started_quoted {
-            return Err(format!("unexpected char {ch:?} after closing quote at byte {i}"));
+            return Err(format!(
+                "unexpected char {ch:?} after closing quote at byte {i}"
+            ));
         }
         field.push(ch);
         at_field_start = false;
@@ -976,7 +1011,11 @@ fn assert_formula_occurrence_rows(rows: &[Vec<String>], tag: &str) {
             format!("'{trigger}")
         };
         assert_eq!(row[1], expected_path, "{tag} path escaping idx={idx}");
-        assert_eq!(row[3], format!("'{trigger}"), "{tag} detector name escaping idx={idx}");
+        assert_eq!(
+            row[3],
+            format!("'{trigger}"),
+            "{tag} detector name escaping idx={idx}"
+        );
         assert_eq!(row[7], expected_preview, "{tag} preview escaping idx={idx}");
         assert_eq!(row[9], expected_context, "{tag} context escaping idx={idx}");
     }
@@ -1007,8 +1046,12 @@ fn assert_streaming_formula_csv(
         )
         .unwrap();
         let mut w = sink.open_worker_writer(0).unwrap();
-        w.emit_batch(FindingBatch::new(records.to_vec(), summaries.to_vec(), vec![]))
-            .unwrap();
+        w.emit_batch(FindingBatch::new(
+            records.to_vec(),
+            summaries.to_vec(),
+            vec![],
+        ))
+        .unwrap();
         w.flush().unwrap();
         sink.finalize().unwrap();
 
@@ -1044,8 +1087,12 @@ fn csv_formula_injection_all_prefixes_bom_and_rfc4180_roundtrip() {
     let (records, summaries, hmacs) = build_formula_records();
     assert_streaming_formula_csv(&plan, &packs, &gov, &records, &summaries, &hmacs);
 
-    let store =
-        ScanStore::create(tmp.path().join("scans"), make_store_config(&plan, false), gov).unwrap();
+    let store = ScanStore::create(
+        tmp.path().join("scans"),
+        make_store_config(&plan, false),
+        gov,
+    )
+    .unwrap();
     let scan_dir = store.scan_dir().to_path_buf();
     let mut w = store.open_worker_writer(0).unwrap();
     w.emit_batch(FindingBatch::new(records, summaries, vec![]))
@@ -1125,14 +1172,14 @@ fn count_worksheet_rows(sheet_xml: &str) -> usize {
     sheet_xml.matches("<row ").count()
 }
 
-fn setup_ten_findings_store(
-    tmp: &TempDir,
-    plan: &DetectionPlan,
-    card_hmac: Hmac256,
-) -> PathBuf {
+fn setup_ten_findings_store(tmp: &TempDir, plan: &DetectionPlan, card_hmac: Hmac256) -> PathBuf {
     let gov = test_governor();
-    let store =
-        ScanStore::create(tmp.path().join("scans"), make_store_config(plan, false), gov).unwrap();
+    let store = ScanStore::create(
+        tmp.path().join("scans"),
+        make_store_config(plan, false),
+        gov,
+    )
+    .unwrap();
     let scan_dir = store.scan_dir().to_path_buf();
     let mut w = store.open_worker_writer(0).unwrap();
 
@@ -1234,7 +1281,8 @@ fn xlsx_overflow_creates_numbered_sheets_with_headers_and_zero_lost_rows() {
         .unwrap();
 
         let xml = assert_xlsx_clean(xlsx_buf, &[card_hmac], &format!("XLSX overflow {locale}"));
-        let sheet_names = extract_sheet_names_from_workbook_xml(xml.get("xl/workbook.xml").unwrap());
+        let sheet_names =
+            extract_sheet_names_from_workbook_xml(xml.get("xl/workbook.xml").unwrap());
         assert_eq!(sheet_names, expected_names);
         for name in &sheet_names {
             assert!(
@@ -1249,7 +1297,11 @@ fn xlsx_overflow_creates_numbered_sheets_with_headers_and_zero_lost_rows() {
             let key = format!("xl/worksheets/sheet{sheet_idx}.xml");
             let sheet_xml = xml.get(&key).unwrap();
             let row_count = count_worksheet_rows(sheet_xml);
-            assert_eq!(row_count, expected_data_rows + 1, "row count mismatch on {key} ({locale})");
+            assert_eq!(
+                row_count,
+                expected_data_rows + 1,
+                "row count mismatch on {key} ({locale})"
+            );
             assert!(sheet_xml.contains(&localizer.t("report-col-object-id")));
             assert!(sheet_xml.contains(&localizer.t("report-col-path")));
             assert!(sheet_xml.contains(&localizer.t("report-col-locator")));
@@ -1263,14 +1315,14 @@ fn xlsx_overflow_creates_numbered_sheets_with_headers_and_zero_lost_rows() {
     }
 }
 
-fn setup_paused_scan_store(
-    tmp: &TempDir,
-    plan: &DetectionPlan,
-    card_hmac: Hmac256,
-) -> PathBuf {
+fn setup_paused_scan_store(tmp: &TempDir, plan: &DetectionPlan, card_hmac: Hmac256) -> PathBuf {
     let gov = test_governor();
-    let store =
-        ScanStore::create(tmp.path().join("scans"), make_store_config(plan, false), gov).unwrap();
+    let store = ScanStore::create(
+        tmp.path().join("scans"),
+        make_store_config(plan, false),
+        gov,
+    )
+    .unwrap();
     let scan_dir = store.scan_dir().to_path_buf();
     let mut w = store.open_worker_writer(0).unwrap();
     let f = FindingRecord {
@@ -1370,7 +1422,8 @@ fn paused_scan_distinct_error_and_xlsx_localized_note_both_locales() {
         )
         .unwrap();
         let xml = assert_xlsx_clean(xlsx_buf, &[card_hmac], &format!("Paused XLSX {locale}"));
-        let sheet_names = extract_sheet_names_from_workbook_xml(xml.get("xl/workbook.xml").unwrap());
+        let sheet_names =
+            extract_sheet_names_from_workbook_xml(xml.get("xl/workbook.xml").unwrap());
         assert_eq!(sheet_names, expected_sheets);
 
         let summary_xml = xml.get("xl/worksheets/sheet1.xml").unwrap();
@@ -1455,7 +1508,7 @@ fn setup_reveal_three_files_scan(
     (scan_dir, plan, packs, [card_hmac])
 }
 
-fn assert_reveal_jsonl_and_csv(
+fn assert_reveal_jsonl(
     ro: &ScanStore,
     packs: &[Pack],
     ctx: RevealOnExportContext<'_>,
@@ -1481,18 +1534,33 @@ fn assert_reveal_jsonl_and_csv(
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert_eq!(dtos.len(), 3);
-    let intact = dtos.iter().find(|d| d.source_uri.ends_with("01_intact.txt")).unwrap();
+    let intact = dtos
+        .iter()
+        .find(|d| d.source_uri.ends_with("01_intact.txt"))
+        .unwrap();
     assert_eq!(intact.raw_value.as_deref(), Some(RAW_CARD));
     assert_eq!(intact.masked_preview, MASKED_CARD);
     assert_eq!(intact.reveal_status, Some(RevealExportStatus::Revealed));
-    let modified = dtos.iter().find(|d| d.source_uri.ends_with("02_modified.txt")).unwrap();
+    let modified = dtos
+        .iter()
+        .find(|d| d.source_uri.ends_with("02_modified.txt"))
+        .unwrap();
     assert_eq!(modified.raw_value, None);
     assert_eq!(modified.masked_preview, MASKED_CARD);
-    assert_eq!(modified.reveal_status, Some(RevealExportStatus::ValueChanged));
-    let deleted = dtos.iter().find(|d| d.source_uri.ends_with("03_deleted.txt")).unwrap();
+    assert_eq!(
+        modified.reveal_status,
+        Some(RevealExportStatus::ValueChanged)
+    );
+    let deleted = dtos
+        .iter()
+        .find(|d| d.source_uri.ends_with("03_deleted.txt"))
+        .unwrap();
     assert_eq!(deleted.raw_value, None);
     assert_eq!(deleted.masked_preview, MASKED_CARD);
-    assert_eq!(deleted.reveal_status, Some(RevealExportStatus::SourceMissing));
+    assert_eq!(
+        deleted.reveal_status,
+        Some(RevealExportStatus::SourceMissing)
+    );
     assert!(!String::from_utf8(jsonl_buf).unwrap().contains("value_hmac"));
 
     let mut distinct_jsonl = Vec::new();
@@ -1513,8 +1581,18 @@ fn assert_reveal_jsonl_and_csv(
     let distinct_dto: ExportDistinctValueDto =
         serde_json::from_str(std::str::from_utf8(&distinct_jsonl).unwrap().trim()).unwrap();
     assert_eq!(distinct_dto.raw_value.as_deref(), Some(RAW_CARD));
-    assert_eq!(distinct_dto.reveal_status, Some(RevealExportStatus::Revealed));
+    assert_eq!(
+        distinct_dto.reveal_status,
+        Some(RevealExportStatus::Revealed)
+    );
+}
 
+fn assert_reveal_csv(
+    ro: &ScanStore,
+    packs: &[Pack],
+    ctx: RevealOnExportContext<'_>,
+    l: &Localizer,
+) {
     let mut csv_buf = Vec::new();
     export_scan_to_writer(
         ro,
@@ -1533,24 +1611,42 @@ fn assert_reveal_jsonl_and_csv(
     assert_eq!(csv_rows.len(), 4);
     assert_eq!(csv_rows[0][10], l.t("report-col-value"));
     assert_eq!(csv_rows[0][11], l.t("report-col-reveal-status"));
-    let intact_row = csv_rows.iter().find(|r| r[1].ends_with("01_intact.txt")).unwrap();
+    let intact_row = csv_rows
+        .iter()
+        .find(|r| r[1].ends_with("01_intact.txt"))
+        .unwrap();
     assert_eq!(intact_row[7], MASKED_CARD);
     assert_eq!(intact_row[10], RAW_CARD);
     assert_eq!(intact_row[11], "revealed");
-    let mod_row = csv_rows.iter().find(|r| r[1].ends_with("02_modified.txt")).unwrap();
+    let mod_row = csv_rows
+        .iter()
+        .find(|r| r[1].ends_with("02_modified.txt"))
+        .unwrap();
     assert_eq!(mod_row[7], MASKED_CARD);
     assert_eq!(mod_row[10], "");
     assert_eq!(mod_row[11], "value_changed");
-    let del_row = csv_rows.iter().find(|r| r[1].ends_with("03_deleted.txt")).unwrap();
+    let del_row = csv_rows
+        .iter()
+        .find(|r| r[1].ends_with("03_deleted.txt"))
+        .unwrap();
     assert_eq!(del_row[7], MASKED_CARD);
     assert_eq!(del_row[10], "");
     assert_eq!(del_row[11], "source_missing");
 }
 
-fn assert_reveal_sarif_html_xlsx(
+fn assert_reveal_jsonl_and_csv(
     ro: &ScanStore,
     packs: &[Pack],
-    hmacs: &[Hmac256],
+    ctx: RevealOnExportContext<'_>,
+    l: &Localizer,
+) {
+    assert_reveal_jsonl(ro, packs, ctx, l);
+    assert_reveal_csv(ro, packs, ctx, l);
+}
+
+fn assert_reveal_sarif_and_html(
+    ro: &ScanStore,
+    packs: &[Pack],
     ctx: RevealOnExportContext<'_>,
     l: &Localizer,
 ) {
@@ -1615,6 +1711,16 @@ fn assert_reveal_sarif_html_xlsx(
     assert!(html.contains("revealed"));
     assert!(html.contains("value_changed"));
     assert!(html.contains("source_missing"));
+}
+
+fn assert_reveal_sarif_html_xlsx(
+    ro: &ScanStore,
+    packs: &[Pack],
+    hmacs: &[Hmac256],
+    ctx: RevealOnExportContext<'_>,
+    l: &Localizer,
+) {
+    assert_reveal_sarif_and_html(ro, packs, ctx, l);
 
     let mut xlsx_buf = Vec::new();
     export_scan_to_writer(
@@ -1637,7 +1743,11 @@ fn assert_reveal_sarif_html_xlsx(
         );
         for h in hmacs {
             assert!(!raw_entry.windows(32).any(|w| w == h.0));
-            assert!(!raw_entry.windows(64).any(|w| w == hmac_hex_lower(h).as_bytes()));
+            assert!(
+                !raw_entry
+                    .windows(64)
+                    .any(|w| w == hmac_hex_lower(h).as_bytes())
+            );
         }
         if entry_name == "xl/worksheets/sheet3.xml" {
             let text = std::str::from_utf8(&raw_entry).unwrap();
@@ -1744,8 +1854,12 @@ fn html_raw_value_with_special_chars_is_escaped_via_streaming_writer() {
         raw_payload.as_bytes(),
     );
 
-    let store = ScanStore::create(tmp.path().join("scans"), make_store_config(&plan, true), gov)
-        .unwrap();
+    let store = ScanStore::create(
+        tmp.path().join("scans"),
+        make_store_config(&plan, true),
+        gov,
+    )
+    .unwrap();
     let scan_dir = store.scan_dir().to_path_buf();
     let mut w = store.open_worker_writer(0).unwrap();
     let f = FindingRecord {

@@ -591,11 +591,7 @@ fn parse_central_directory_streaming(
             return Err(ExtractError::Cancelled);
         }
         entries.push(parse_single_cd_entry(
-            source,
-            &mut cd,
-            cd_offset,
-            file_len,
-            limits,
+            source, &mut cd, cd_offset, file_len, limits,
         )?);
     }
 
@@ -1285,11 +1281,8 @@ impl<W: io::Write + io::Seek> ZipWriter<W> {
         let cd_offset = self.writer.stream_position()?;
         let mut cd_size = 0u64;
         for entry in &self.entries {
-            cd_size = cd_size.saturating_add(write_cd_entry(
-                &mut self.writer,
-                entry,
-                self.force_zip64,
-            )?);
+            cd_size =
+                cd_size.saturating_add(write_cd_entry(&mut self.writer, entry, self.force_zip64)?);
         }
 
         let total_entries = u64::try_from(self.entries.len()).unwrap_or(u64::MAX);
@@ -1326,7 +1319,13 @@ fn stream_entry_payload<W: io::Write>(
         ZIP_METHOD_DEFLATE => {
             let mut encoder =
                 DeflateEncoder::new(CountingWriter::new(writer), Compression::default());
-            copy_with_crc(reader, &mut encoder, &mut crc, &mut uncompressed_size, &mut buf)?;
+            copy_with_crc(
+                reader,
+                &mut encoder,
+                &mut crc,
+                &mut uncompressed_size,
+                &mut buf,
+            )?;
             encoder.finish()?.bytes_written
         }
         ZIP_METHOD_STORE => {
