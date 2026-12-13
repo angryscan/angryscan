@@ -637,7 +637,7 @@ fn handle_odf_inline_tag<S: CanonicalTextSink + ?Sized>(
     handle_odf_inline_tag_state(local, tag, decoder, state, sink)
 }
 
-fn parse_odf_space_count(
+pub(crate) fn parse_odf_space_count(
     tag: &BytesStart<'_>,
     decoder: quick_xml::encoding::Decoder,
 ) -> Result<usize, ExtractError> {
@@ -1381,7 +1381,7 @@ fn emit_ods_row(
     Ok(())
 }
 
-fn parse_ods_table_name(
+pub(crate) fn parse_ods_table_name(
     tag: &BytesStart<'_>,
     decoder: quick_xml::encoding::Decoder,
 ) -> Result<Option<String>, ExtractError> {
@@ -1397,7 +1397,7 @@ fn parse_ods_table_name(
     Ok(None)
 }
 
-fn parse_repeat_attr(
+pub(crate) fn parse_repeat_attr(
     tag: &BytesStart<'_>,
     attr_local: &[u8],
     decoder: quick_xml::encoding::Decoder,
@@ -1413,7 +1413,7 @@ fn parse_repeat_attr(
     Ok(1)
 }
 
-fn parse_ods_cell_fallback_value(
+pub(crate) fn parse_ods_cell_fallback_value(
     tag: &BytesStart<'_>,
     decoder: quick_xml::encoding::Decoder,
 ) -> Result<String, ExtractError> {

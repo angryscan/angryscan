@@ -296,7 +296,7 @@ const fn is_csv_supported_encoding(encoding: TextEncoding) -> bool {
     )
 }
 
-fn decode_csv_cell(bytes: &[u8], encoding: TextEncoding) -> String {
+pub(crate) fn decode_csv_cell(bytes: &[u8], encoding: TextEncoding) -> String {
     match encoding {
         TextEncoding::Windows1251 | TextEncoding::Koi8R | TextEncoding::Windows1252 => {
             let (cow, _) = encoding.encoding_rs().decode_without_bom_handling(bytes);
@@ -526,13 +526,13 @@ fn read_head_random_access(
 }
 
 #[derive(Debug)]
-struct RowOutput {
-    fields: Vec<OwnedRecordField>,
-    is_blank: bool,
+pub(crate) struct RowOutput {
+    pub(crate) fields: Vec<OwnedRecordField>,
+    pub(crate) is_blank: bool,
 }
 
 #[derive(Debug)]
-enum ParseRowOutcome {
+pub(crate) enum ParseRowOutcome {
     Complete { next_pos: usize, row: RowOutput },
     Incomplete { end_state: StripeQuoteState },
 }
@@ -944,7 +944,7 @@ fn push_unquoted_field(
 ///
 /// Enforces [`MAX_QUOTED_FIELD_BYTES`] recovery without unbounded memory growth.
 #[allow(clippy::too_many_arguments)]
-fn parse_single_row(
+pub(crate) fn parse_single_row(
     buf: &[u8],
     row_start: usize,
     base_offset: u64,

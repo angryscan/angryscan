@@ -19,8 +19,8 @@ pub(crate) use text_parts::{
 pub use xlsx::{SharedStringTable, XlsxExtractor};
 #[allow(unused_imports)]
 pub(crate) use xlsx::{
-    XlsxAuxPartKind, XlsxAuxXmlParser, classify_xlsx_aux_part, collect_xlsx_aux_parts,
-    extract_xlsx_aux_part_to_sink,
+    XlsxAuxPartKind, XlsxAuxXmlParser, XlsxCellType, classify_xlsx_aux_part,
+    collect_xlsx_aux_parts, extract_xlsx_aux_part_to_sink, parse_cell_attrs, parse_row_attr,
 };
 
 pub(crate) fn classify_quota_xml_error<R: std::io::Read>(

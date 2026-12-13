@@ -21,8 +21,8 @@ use crate::archive::{
 };
 use crate::context::ExtractContext;
 use crate::contracts::{
-    EscalateReason, ExtractError, ExtractEvent, ExtractOutcome, ExtractorCapabilities,
-    ExtractorTier, FormatExtractor, ProbeMatch,
+    ChildStreamData, EscalateReason, ExtractError, ExtractEvent, ExtractOutcome,
+    ExtractorCapabilities, ExtractorTier, FormatExtractor, ProbeMatch,
 };
 use crate::emitter::AttemptEmitter;
 use crate::office::{FastScanConfig, select_fast_scan_indices};
@@ -323,6 +323,58 @@ pub(crate) fn extract_pdf_page_text(
     };
     let (text, _) = decode_pdf_page_text(&mut preflight.doc, page, &quota, ctx)?;
     Ok(Some(text))
+}
+
+pub(crate) fn extract_pdf_embedded_file(
+    input: &mut ExtractInput<'_>,
+    ctx: &ExtractContext<'_>,
+    target_name: &str,
+) -> Result<Option<ChildStreamData>, PdfFail> {
+    ctx.check_cancelled()?;
+    let _admission_permit = acquire_root_admission_if_needed(ctx)?;
+    let quota = ContainerQuotaState::from_context(ctx)?;
+    let source = PdfSource::from_input(input, ctx)?;
+    let mut preflight = open_preflighted_pdf(&source, &quota, ctx)?;
+    let embedded_files =
+        collect_embedded_files(&mut preflight.doc, &preflight.catalog_dict, &quota, ctx)?;
+    let Some(ef) = embedded_files.into_iter().find(|f| f.filename == target_name) else {
+        return Ok(None);
+    };
+    let raw_len = preflight
+        .doc
+        .stream_byte_len(&ef.dict, &quota, ctx)?;
+    let slice_reader = PdfSliceReader::new(&source, ef.data_offset, raw_len)?;
+    let counter = slice_reader.counter();
+    let io_error = slice_reader.io_error();
+    let child_data = if ef.is_compressed {
+        let decoder = ZlibDecoder::new(slice_reader);
+        let mut limited = QuotaLimitedReader::new(
+            decoder,
+            counter,
+            0,
+            ctx.depth,
+            Arc::clone(&quota.session),
+            quota.local_session(),
+            Arc::clone(&quota.tripwire),
+            ctx.cancel,
+            Some(io_error),
+        );
+        materialize_child_stream(&mut limited, None, ctx)?
+    } else {
+        let mut limited = QuotaLimitedReader::new(
+            slice_reader,
+            counter,
+            0,
+            ctx.depth,
+            Arc::clone(&quota.session),
+            quota.local_session(),
+            Arc::clone(&quota.tripwire),
+            ctx.cancel,
+            Some(io_error),
+        );
+        materialize_child_stream(&mut limited, Some(raw_len), ctx)?
+    };
+    Ok(Some(child_data))
 }
 
 fn run_pdf_extract(

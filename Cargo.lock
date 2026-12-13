@@ -116,11 +116,13 @@ name = "ads-extract"
 version = "0.1.0"
 dependencies = [
  "ads-detect",
+ "ads-engine-rust",
  "ads-mask",
  "ads-mem",
  "ads-pack",
  "ads-pattern",
  "ads-plugin",
+ "ads-reveal",
  "ads-sink",
  "ads-types",
  "ads-validate",
@@ -139,6 +141,7 @@ dependencies = [
  "struson",
  "tar",
  "tempfile",
+ "zeroize",
 ]
 
 [[package]]

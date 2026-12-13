@@ -1502,7 +1502,7 @@ fn extract_xlsx_sheets_parallel(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum XlsxCellType {
+pub(crate) enum XlsxCellType {
     SharedString,
     InlineStr,
     StringOrNumber,
@@ -1866,7 +1866,7 @@ fn resolve_xlsx_cell_value(
     }
 }
 
-fn parse_row_attr(
+pub(crate) fn parse_row_attr(
     tag: &BytesStart<'_>,
     decoder: quick_xml::encoding::Decoder,
 ) -> Result<Option<u32>, ExtractError> {
@@ -1880,7 +1880,7 @@ fn parse_row_attr(
     Ok(None)
 }
 
-fn parse_cell_attrs(
+pub(crate) fn parse_cell_attrs(
     tag: &BytesStart<'_>,
     decoder: quick_xml::encoding::Decoder,
 ) -> Result<(Option<u32>, Option<u32>, XlsxCellType), ExtractError> {

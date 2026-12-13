@@ -337,6 +337,42 @@ struct DelFrame {
     streamed_seg_id: Option<u64>,
 }
 
+#[derive(Debug, Default)]
+struct PendingDeletions {
+    items: Vec<String>,
+    bytes: usize,
+}
+
+impl PendingDeletions {
+    fn push_or_flush<S: CanonicalTextSink + ?Sized>(
+        &mut self,
+        text: String,
+        stream: &mut CanonicalTextStreamEmitter<'_, S>,
+    ) -> Result<(), ExtractError> {
+        if self.bytes.saturating_add(text.len()) > MAX_PARAGRAPH_BUFFER_BYTES {
+            self.flush_to(stream)?;
+        }
+        if text.len() > MAX_PARAGRAPH_BUFFER_BYTES {
+            stream.emit_standalone_segment(&text)?;
+        } else {
+            self.bytes = self.bytes.saturating_add(text.len());
+            self.items.push(text);
+        }
+        Ok(())
+    }
+
+    fn flush_to<S: CanonicalTextSink + ?Sized>(
+        &mut self,
+        stream: &mut CanonicalTextStreamEmitter<'_, S>,
+    ) -> Result<(), ExtractError> {
+        for del_text in self.items.drain(..) {
+            stream.emit_standalone_segment(&del_text)?;
+        }
+        self.bytes = 0;
+        Ok(())
+    }
+}
+
 fn is_paragraph_tag(prefix: Option<&[u8]>, local: &[u8], dialect: OoxmlPartDialect) -> bool {
     if local != b"p" {
         return false;
@@ -459,7 +495,7 @@ pub(crate) struct OoxmlTextState {
     alt_stack: Vec<AltContentState>,
     fallback_skip_depth: usize,
     del_stack: Vec<DelFrame>,
-    para_deletions: Vec<Vec<String>>,
+    para_deletions: Vec<PendingDeletions>,
 }
 
 impl OoxmlTextState {
@@ -599,7 +635,7 @@ impl OoxmlTextState {
             }
             Self::push_del_str(parent, &del.buf, stream)?;
         } else if let Some(pending) = self.para_deletions.last_mut() {
-            pending.push(del.buf);
+            pending.push_or_flush(del.buf, stream)?;
         } else {
             stream.emit_standalone_segment(&del.buf)?;
         }
@@ -615,16 +651,12 @@ impl OoxmlTextState {
         }
         while stream.in_paragraph() {
             stream.pop_paragraph()?;
-            if let Some(deletions) = self.para_deletions.pop() {
-                for del_text in deletions {
-                    stream.emit_standalone_segment(&del_text)?;
-                }
+            if let Some(mut deletions) = self.para_deletions.pop() {
+                deletions.flush_to(stream)?;
             }
         }
-        for deletions in self.para_deletions.drain(..) {
-            for del_text in deletions {
-                stream.emit_standalone_segment(&del_text)?;
-            }
+        for mut deletions in self.para_deletions.drain(..) {
+            deletions.flush_to(stream)?;
         }
         stream.finish()
     }
@@ -693,7 +725,7 @@ impl OoxmlTextState {
             {
                 del.in_del_text_depth += 1;
             } else if is_paragraph_tag(prefix_bytes, local.as_ref(), self.dialect) {
-                if !del.buf.is_empty() {
+                if !del.buf.is_empty() || del.streamed_seg_id.is_some() {
                     Self::push_del_char(del, '\n', stream)?;
                 }
             } else if local.as_ref() == b"tab" {
@@ -709,7 +741,7 @@ impl OoxmlTextState {
                 return Ok(true);
             }
             stream.push_paragraph();
-            self.para_deletions.push(Vec::new());
+            self.para_deletions.push(PendingDeletions::default());
         } else if is_text_run_tag(prefix_bytes, local.as_ref(), self.dialect)
             && stream.in_paragraph()
         {
@@ -788,10 +820,8 @@ impl OoxmlTextState {
             self.in_text_depth = self.in_text_depth.saturating_sub(1);
         } else if is_paragraph_tag(prefix_bytes, local.as_ref(), self.dialect) {
             stream.pop_paragraph()?;
-            if let Some(deletions) = self.para_deletions.pop() {
-                for del_text in deletions {
-                    stream.emit_standalone_segment(&del_text)?;
-                }
+            if let Some(mut deletions) = self.para_deletions.pop() {
+                deletions.flush_to(stream)?;
             }
         }
         Ok(())

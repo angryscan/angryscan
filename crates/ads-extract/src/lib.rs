@@ -16,6 +16,7 @@ pub mod ole2;
 pub mod ooxml;
 pub mod pdf;
 pub mod registry;
+pub mod resolver;
 pub mod source;
 mod structured;
 pub mod text;
@@ -48,6 +49,7 @@ pub use registry::{
     AttemptObserver, CandidateMatch, ExtractorRegistry, NoopAttemptObserver,
     SupervisorAttemptObserver,
 };
+pub use resolver::FormatLocatorResolver;
 pub use source::{
     DEFAULT_SEQUENTIAL_REPLAY_CAP, ExtractInput, PROBE_HEAD_MAX_BYTES, ProbeInfo,
     RandomAccessSource,

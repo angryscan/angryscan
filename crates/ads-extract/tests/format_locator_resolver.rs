@@ -1,0 +1,1860 @@
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::similar_names,
+    clippy::too_many_lines
+)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+use ads_detect::{
+    DetectionPlan, DetectionScratch, PlanOptions, ScanProfile, ScratchBudget, UserSignature,
+    scan_record_with_profile, scan_text_with_profile,
+};
+use ads_extract::{
+    ExtractContext, ExtractError, ExtractEvent, ExtractInput, ExtractRouteOutcome, ExtractSink,
+    ExtractorRegistry, FormatLocatorResolver, OffsetMap, OwnedRecordField, ProbeInfo,
+    RandomAccessSource, ZipWriter, extract_recursive,
+};
+use ads_mask::MaskConfig;
+use ads_mem::{AntiBombLimits, MemoryGovernor, MemoryPlan, MemoryProfile, PoolCapacities};
+use ads_pack::{ADSPACK_MAGIC, Pack, PackLoadLimits, TrustStore, compute_pack_key_id};
+use ads_pattern::{BoundaryRule, BoundarySpec};
+use ads_reveal::{
+    ContextDisplayMode, LedgerMasterKey, LocatorResolver, OnDemandReveal, ResolveOutcome,
+    RevealContextOutcome, RevealContextRequest, RevealContextService, RevealOutcome,
+    RevealRequest, SpanVerifyStatus, UserSigBoundary,
+};
+use ads_types::{Locator, LocatorSegment, NORMALIZER_VERSION_V1, Normalizer, Severity};
+use ads_validate::{InMemoryDictionaryProvider, ValidatorSpec};
+use ciborium::cbor;
+use ed25519_dalek::{Signer, SigningKey};
+use encoding_rs::WINDOWS_1251;
+use flate2::Compression;
+use flate2::write::GzEncoder;
+use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+use tempfile::tempdir;
+
+#[allow(clippy::too_many_arguments)]
+fn cbor_detector(
+    key: &str,
+    pattern: &str,
+    boundary: &BoundaryRule,
+    normalizer: Normalizer,
+    validators: &[ValidatorSpec],
+    prior: f64,
+    report_threshold: f64,
+    high_recall_threshold: Option<f64>,
+    pattern_llr: f64,
+    mask_default: MaskConfig,
+) -> ciborium::Value {
+    let validators_val = ciborium::Value::serialized(&validators.to_vec()).unwrap();
+    let boundary_val = ciborium::Value::serialized(boundary).unwrap();
+    let normalizer_val = ciborium::Value::serialized(&normalizer).unwrap();
+    let mask_val = ciborium::Value::serialized(&mask_default).unwrap();
+    let hr_val = match high_recall_threshold {
+        Some(t) => ciborium::Value::Float(t),
+        None => ciborium::Value::Null,
+    };
+
+    cbor!({
+        "key" => key,
+        "version" => "1.0.0",
+        "severity" => "high",
+        "category" => "pii",
+        "pattern" => pattern,
+        "capabilities_required" => Vec::<String>::new(),
+        "max_match_bytes" => ciborium::Value::Null,
+        "boundary" => boundary_val,
+        "normalizer" => normalizer_val,
+        "normalizer_version" => 1u64,
+        "validators" => validators_val,
+        "scoring" => {
+            "prior" => prior,
+            "report_threshold" => report_threshold,
+            "high_recall_threshold" => hr_val,
+            "pattern_llr" => pattern_llr,
+            "field_weights" => BTreeMap::<String, f64>::new(),
+            "context_weights" => BTreeMap::<String, f64>::new(),
+            "left_ctx" => 32u64,
+            "right_ctx" => 32u64
+        },
+        "mask_default" => mask_val
+    })
+    .unwrap()
+}
+
+fn build_signed_pack(detectors: &[ciborium::Value]) -> Arc<Pack> {
+    let sk = SigningKey::from_bytes(&[0x42u8; 32]);
+    let dict_val = ciborium::Value::serialized(&InMemoryDictionaryProvider::new()).unwrap();
+    let locales_val = ciborium::Value::serialized(&BTreeMap::<String, String>::new()).unwrap();
+    let payload = cbor!({
+        "pack_version" => "1.0.0",
+        "detectors" => detectors,
+        "dictionaries" => dict_val,
+        "locales" => locales_val
+    })
+    .unwrap();
+    let mut cbor_bytes = Vec::new();
+    ciborium::into_writer(&payload, &mut cbor_bytes).unwrap();
+    let compressed = compress_to_vec(cbor_bytes.as_slice(), CompressionLevel::Fastest);
+
+    let vk = sk.verifying_key();
+    let key_id = compute_pack_key_id(vk.as_bytes());
+    let header_len: u32 = 64;
+    let uncompressed_len = cbor_bytes.len() as u64;
+    let compressed_len = compressed.len() as u64;
+
+    let mut header = Vec::with_capacity(64);
+    header.extend_from_slice(ADSPACK_MAGIC);
+    header.extend_from_slice(&header_len.to_le_bytes());
+    header.extend_from_slice(&0u32.to_le_bytes());
+    header.extend_from_slice(&key_id);
+    header.extend_from_slice(&uncompressed_len.to_le_bytes());
+    header.extend_from_slice(&compressed_len.to_le_bytes());
+
+    let mut signed_msg = Vec::with_capacity(header.len() + compressed.len());
+    signed_msg.extend_from_slice(&header);
+    signed_msg.extend_from_slice(&compressed);
+    let sig = sk.sign(&signed_msg);
+
+    let mut container = Vec::with_capacity(header.len() + 64 + compressed.len());
+    container.extend_from_slice(&header);
+    container.extend_from_slice(&sig.to_bytes());
+    container.extend_from_slice(&compressed);
+
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(vk.as_bytes()).unwrap();
+    Arc::new(Pack::from_bytes(&container, &trust, &PackLoadLimits::default()).unwrap())
+}
+
+fn build_test_plan() -> Arc<DetectionPlan> {
+    let card_det = cbor_detector(
+        "global.payment.card",
+        r"\d{4}[- ]\d{4}[- ]\d{4}[- ]\d{4}",
+        &BoundaryRule::symmetric(BoundarySpec::Digit),
+        Normalizer::DigitsOnly,
+        &[ValidatorSpec::NotDegenerate, ValidatorSpec::Luhn],
+        -2.0,
+        0.5,
+        None,
+        3.0,
+        MaskConfig::preserve_format(4, 4, '*'),
+    );
+    let snils_det = cbor_detector(
+        "ru.gov.snils",
+        r"\d{3}-\d{3}-\d{3}[ -]\d{2}",
+        &BoundaryRule::symmetric(BoundarySpec::Digit),
+        Normalizer::DigitsOnly,
+        &[],
+        -2.0,
+        0.5,
+        Some(0.3),
+        3.0,
+        MaskConfig::preserve_format(3, 2, '*'),
+    );
+    let email_det = cbor_detector(
+        "global.contact.email",
+        r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,64}\.[A-Za-z]{2,10}",
+        &BoundaryRule::symmetric(BoundarySpec::Alnum),
+        Normalizer::AsciiLower,
+        &[],
+        -2.0,
+        0.5,
+        None,
+        3.0,
+        MaskConfig::preserve_format(2, 4, '*'),
+    );
+    let pack = build_signed_pack(&[card_det, snils_det, email_det]);
+    let mut opts = PlanOptions::default();
+    opts.user_signatures.push(UserSignature {
+        key: String::from("user.sig.secret"),
+        literal: String::from("СекретПроекта"),
+        severity: Severity::High,
+        boundary_mode: UserSigBoundary::WholeWord,
+        case_insensitive: true,
+        mask_default: MaskConfig::redact('*'),
+    });
+    Arc::new(
+        DetectionPlan::from_sources_with_options(
+            [(ads_pack::PackSourceKind::Builtin, pack)],
+            &BTreeSet::new(),
+            &opts,
+        )
+        .unwrap(),
+    )
+}
+
+fn test_governor() -> Arc<MemoryGovernor> {
+    let plan = MemoryPlan {
+        profile: MemoryProfile::Balanced,
+        host_ram_bytes: 64 * 1024 * 1024,
+        cgroup_v2_max_bytes: None,
+        effective_ceiling_bytes: 64 * 1024 * 1024,
+        total_budget_bytes: 16 * 1024 * 1024,
+        pools: PoolCapacities {
+            compute_scratch: 2 * 1024 * 1024,
+            chunk_slab_arena: 4 * 1024 * 1024,
+            container_state: 8 * 1024 * 1024,
+            findings_stream: 2 * 1024 * 1024,
+        },
+        io_threads: 1,
+        cpu_threads: 1,
+        container_admission_slots: 4,
+    };
+    Arc::new(MemoryGovernor::from_plan(plan))
+}
+
+fn make_service(plan: &Arc<DetectionPlan>) -> RevealContextService {
+    RevealContextService::new(Arc::clone(plan))
+        .with_resolver(Box::new(FormatLocatorResolver::new()))
+}
+
+#[derive(Clone)]
+struct ScannedFinding {
+    detector_key: String,
+    value_hmac: ads_types::Hmac256,
+    locator: Locator,
+    encoding: Option<String>,
+    matched_text: String,
+}
+
+type TextChunkTuple = (String, Vec<LocatorSegment>, Option<u64>, Option<OffsetMap>);
+
+#[derive(Default)]
+struct CollectEventsSink {
+    text_chunks: Vec<TextChunkTuple>,
+    record_batches: Vec<Vec<OwnedRecordField>>,
+}
+
+impl ExtractSink for CollectEventsSink {
+    fn on_event(&mut self, event: ExtractEvent<'_>) -> Result<(), ExtractError> {
+        match event {
+            ExtractEvent::TextChunk {
+                text,
+                locator_segments,
+                base_offset,
+                offset_map,
+                ..
+            } => {
+                self.text_chunks.push((
+                    text.into_owned(),
+                    locator_segments,
+                    base_offset,
+                    offset_map,
+                ));
+            }
+            ExtractEvent::RecordBatch { fields } => {
+                self.record_batches.push(fields);
+            }
+            ExtractEvent::Progress { .. } | ExtractEvent::ChildStream { .. } => {}
+        }
+        Ok(())
+    }
+}
+
+fn narrow_trailing_range(
+    segs: &mut [LocatorSegment],
+    utf8_len: usize,
+    base_offset: Option<u64>,
+    offset_map: Option<&OffsetMap>,
+    start: usize,
+    end: usize,
+) {
+    let Some(LocatorSegment::FileByteRange { start: s, end: e }) = segs.last_mut() else {
+        return;
+    };
+    if let Some(map) = offset_map {
+        if let Some((rs, re)) = map.try_map_utf8_span_to_raw(start, end) {
+            *s = rs;
+            *e = re;
+        }
+        return;
+    }
+    if e.saturating_sub(*s) == utf8_len as u64 {
+        let base = base_offset.unwrap_or(*s);
+        *s = base + start as u64;
+        *e = base + end as u64;
+    }
+}
+
+fn compute_hmac_for_finding(
+    plan: &DetectionPlan,
+    key: &LedgerMasterKey,
+    detector_id: ads_types::DetectorId,
+    detector_key: &str,
+    matched_raw: &str,
+) -> ads_types::Hmac256 {
+    let (normalizer, version) = if let Some(det) = plan.detector(detector_id) {
+        (det.detector.normalizer, det.detector.normalizer_version)
+    } else if let Some(sig) = plan.user_signature(detector_id) {
+        let norm = if sig.case_insensitive {
+            Normalizer::UnicodeLowerCollapseWs
+        } else {
+            Normalizer::Raw
+        };
+        (norm, NORMALIZER_VERSION_V1)
+    } else {
+        (Normalizer::Raw, NORMALIZER_VERSION_V1)
+    };
+    let normalized = normalizer.normalize(matched_raw);
+    key.compute_value_hmac(detector_key, version, normalized.as_bytes())
+}
+
+fn scan_bytes_to_findings(
+    plan: &DetectionPlan,
+    key: &LedgerMasterKey,
+    file_name: &str,
+    bytes: &[u8],
+) -> Vec<ScannedFinding> {
+    let registry = ExtractorRegistry::with_builtin_extractors();
+    let head = &bytes[..bytes.len().min(8192)];
+    let mut probe = ProbeInfo::new(head)
+        .with_file_name(file_name)
+        .with_total_len(bytes.len() as u64);
+    let tail_slice;
+    if bytes.len() > 8192 {
+        tail_slice = &bytes[bytes.len().saturating_sub(8192)..];
+        probe = probe.with_tail(tail_slice);
+    }
+    let mut input = ExtractInput::from_slice(bytes);
+    let ctx = ExtractContext::new(test_governor());
+    let mut sink = CollectEventsSink::default();
+    let outcome = extract_recursive(&registry, &probe, &mut input, &ctx, &mut sink).unwrap();
+    let encoding = match outcome {
+        ExtractRouteOutcome::Completed { encoding, .. } => encoding,
+        other @ ExtractRouteOutcome::Skipped(_) => {
+            panic!("expected Completed, got {other:?}")
+        }
+    };
+
+    let mut scratch = DetectionScratch::new(plan, ScratchBudget::default()).unwrap();
+    let mut out = Vec::new();
+    let uri = format!("file:///{file_name}");
+
+    for (text, base_segs, base_offset, offset_map) in sink.text_chunks {
+        let res =
+            scan_text_with_profile(plan, &mut scratch, &text, ScanProfile::Balanced, None).unwrap();
+        for f in res.findings {
+            let mut segs = base_segs.clone();
+            narrow_trailing_range(
+                &mut segs,
+                text.len(),
+                base_offset,
+                offset_map.as_ref(),
+                f.start,
+                f.end,
+            );
+            let matched = &text[f.start..f.end];
+            let hmac =
+                compute_hmac_for_finding(plan, key, f.detector_id, &f.detector_key, matched);
+            out.push(ScannedFinding {
+                detector_key: f.detector_key,
+                value_hmac: hmac,
+                locator: Locator::new(uri.clone(), segs),
+                encoding: encoding.clone(),
+                matched_text: matched.to_owned(),
+            });
+        }
+    }
+
+    for batch in sink.record_batches {
+        let detect_fields: Vec<_> = batch.iter().map(OwnedRecordField::as_detect_field).collect();
+        let res = scan_record_with_profile(
+            plan,
+            &mut scratch,
+            &detect_fields,
+            ScanProfile::Balanced,
+            None,
+        )
+        .unwrap();
+        for f in res.findings {
+            let idx = usize::try_from(f.field_index.unwrap_or(0)).unwrap();
+            let field = &batch[idx];
+            let mut segs = field.locator_segments.clone();
+            let is_csv_escaped = matches!(
+                segs.iter().rev().nth(1),
+                Some(LocatorSegment::SpreadsheetCell { sheet, .. }) if sheet == "csv"
+            );
+            if !is_csv_escaped {
+                narrow_trailing_range(
+                    &mut segs,
+                    field.value.len(),
+                    None,
+                    field.offset_map.as_ref(),
+                    f.start,
+                    f.end,
+                );
+            }
+            let matched = &field.value[f.start..f.end];
+            let hmac =
+                compute_hmac_for_finding(plan, key, f.detector_id, &f.detector_key, matched);
+            out.push(ScannedFinding {
+                detector_key: f.detector_key,
+                value_hmac: hmac,
+                locator: Locator::new(uri.clone(), segs),
+                encoding: encoding.clone(),
+                matched_text: matched.to_owned(),
+            });
+        }
+    }
+
+    out
+}
+
+fn build_zip(entries: &[(&str, &[u8], u16)]) -> Vec<u8> {
+    let mut writer = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for &(name, data, method) in entries {
+        if method == 0 {
+            writer.write_stored_bytes(name, None, data).unwrap();
+        } else {
+            writer.write_deflated_bytes(name, None, data).unwrap();
+        }
+    }
+    writer.finish().unwrap().into_inner()
+}
+
+struct CountingSource {
+    inner: Arc<dyn RandomAccessSource>,
+    reads: AtomicUsize,
+}
+
+impl CountingSource {
+    fn new(inner: Arc<dyn RandomAccessSource>) -> Self {
+        Self {
+            inner,
+            reads: AtomicUsize::new(0),
+        }
+    }
+
+    fn read_count(&self) -> usize {
+        self.reads.load(Ordering::SeqCst)
+    }
+}
+
+impl RandomAccessSource for CountingSource {
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.read_at(offset, buf)
+    }
+}
+
+fn assert_context_verified(
+    service: &RevealContextService,
+    key: &LedgerMasterKey,
+    path: &Path,
+    finding: &ScannedFinding,
+    mode: ContextDisplayMode,
+) -> (String, Option<String>, ads_reveal::ResolvedContextMeta) {
+    let mut req = RevealContextRequest::new(
+        path,
+        &finding.locator,
+        &finding.detector_key,
+        *key.key_id(),
+        finding.value_hmac,
+    );
+    req.encoding.clone_from(&finding.encoding);
+    req.mode = mode;
+    match service.reveal_context(&req, key) {
+        RevealContextOutcome::Revealed {
+            snippet,
+            matched_value,
+            status,
+            metadata,
+            ..
+        } => {
+            assert_eq!(
+                status,
+                SpanVerifyStatus::Verified,
+                "expected Verified for {:?} ({})",
+                finding.locator,
+                finding.detector_key
+            );
+            (
+                snippet.as_str().to_owned(),
+                matched_value.map(|v| v.as_str().to_owned()),
+                metadata,
+            )
+        }
+        other => panic!(
+            "expected Revealed for {:?} ({}), got {other:?}",
+            finding.locator, finding.detector_key
+        ),
+    }
+}
+
+#[test]
+fn csv_32mib_o1_two_seek_header_and_mask_all_findings() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("giant.csv");
+
+    let mut csv_bytes = Vec::with_capacity(33 * 1024 * 1024);
+    csv_bytes.extend_from_slice(b"customer_name,card_pan,snils_num\n");
+    let filler_row = b"Regular User,not-a-card,no-snils\n";
+    while csv_bytes.len() < 32 * 1024 * 1024 {
+        csv_bytes.extend_from_slice(filler_row);
+    }
+    let target_row_start = csv_bytes.len();
+    csv_bytes.extend_from_slice(b"Alice,4276-3800-1234-5679,112-233-445 95\n");
+    csv_bytes.extend_from_slice(b"Bob,none,none\n");
+
+    fs::write(&path, &csv_bytes).unwrap();
+
+    let card_offset = target_row_start + "Alice,".len();
+    let card_end = card_offset + "4276-3800-1234-5679".len();
+
+    let plan = build_test_plan();
+    let key = LedgerMasterKey::from_bytes([0x21u8; 32]);
+    let card_hmac =
+        key.compute_value_hmac("global.payment.card", NORMALIZER_VERSION_V1, b"4276380012345679");
+
+    let finding = ScannedFinding {
+        detector_key: String::from("global.payment.card"),
+        value_hmac: card_hmac,
+        locator: Locator::file_byte_range("file:///giant.csv", card_offset as u64, card_end as u64),
+        encoding: Some(String::from("UTF-8")),
+        matched_text: String::from("4276-3800-1234-5679"),
+    };
+
+    // 1. Verify exact 2-read O(1) via CountingSource.
+    let resolver = FormatLocatorResolver::new();
+    let counting = Arc::new(CountingSource::new(Arc::new(csv_bytes)));
+    let catalog = ads_reveal::DetectionPlanCatalog::new(Arc::clone(&plan));
+    let mut resolve_req = ads_reveal::ResolveLocatorRequest::new(
+        &path,
+        &finding.locator,
+        &finding.detector_key,
+        *key.key_id(),
+        finding.value_hmac,
+    );
+    resolve_req.encoding = Some(String::from("UTF-8"));
+    let res = resolver.resolve_with_source(Arc::clone(&counting) as _, &resolve_req, &catalog, &key);
+    assert_eq!(
+        counting.read_count(),
+        2,
+        "CSV resolver MUST perform exactly 2 reads (header + window)"
+    );
+    match res {
+        ResolveOutcome::Resolved(span) => {
+            assert_eq!(span.status, SpanVerifyStatus::Verified);
+            assert_eq!(span.matched_value.as_str(), "4276-3800-1234-5679");
+            assert_eq!(span.metadata.format.as_deref(), Some("csv"));
+            assert_eq!(span.metadata.column_name.as_deref(), Some("card_pan"));
+            assert_eq!(span.metadata.col, Some(1));
+            assert_eq!(
+                span.metadata.header_line.as_deref(),
+                Some("customer_name,card_pan,snils_num")
+            );
+        }
+        other => panic!("expected Resolved, got {other:?}"),
+    }
+
+    // 2. Verify RevealContextService (MaskAllFindings and Raw) on the 32 MiB file on disk in O(1) time.
+    let service = make_service(&plan);
+    let t0 = Instant::now();
+    let (masked_snippet, masked_raw, meta) = assert_context_verified(
+        &service,
+        &key,
+        &path,
+        &finding,
+        ContextDisplayMode::MaskAllFindings,
+    );
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed.as_millis() < 500,
+        "O(1) CSV reveal took too long: {elapsed:?}"
+    );
+    assert!(masked_raw.is_none());
+    assert_eq!(meta.column_name.as_deref(), Some("card_pan"));
+    assert!(masked_snippet.contains("4276-****-****-5679"));
+    assert!(!masked_snippet.contains("4276-3800-1234-5679"));
+    assert!(
+        !masked_snippet.contains("112-233-445 95"),
+        "neighboring SNILS in CSV row MUST be masked in MaskAllFindings: {masked_snippet}"
+    );
+
+    let (raw_snippet, raw_val, _) =
+        assert_context_verified(&service, &key, &path, &finding, ContextDisplayMode::Raw);
+    assert_eq!(raw_val.as_deref(), Some("4276-3800-1234-5679"));
+    assert!(raw_snippet.contains("4276-3800-1234-5679"));
+    assert!(raw_snippet.contains("112-233-445 95"));
+}
+
+#[test]
+fn csv_escaped_quotes_and_cp1251_mask_all_findings() {
+    let dir = tempdir().unwrap();
+    let plan = build_test_plan();
+    let key = LedgerMasterKey::from_bytes([0x22u8; 32]);
+    let service = make_service(&plan);
+
+    // Escaped quotes CSV ("" -> ") + neighboring PII in same row.
+    let csv_path = dir.path().join("escaped.csv");
+    let csv_text = "owner,note,snils\nAlice,\"He said \"\"4276-3800-1234-5679\"\" ok\",112-233-445 95\n";
+    fs::write(&csv_path, csv_text.as_bytes()).unwrap();
+    let findings = scan_bytes_to_findings(&plan, &key, "escaped.csv", csv_text.as_bytes());
+    let card_f = findings
+        .iter()
+        .find(|f| f.detector_key == "global.payment.card")
+        .expect("card finding");
+    assert!(
+        matches!(
+            card_f.locator.segments.as_slice(),
+            [
+                LocatorSegment::SpreadsheetCell {
+                    sheet,
+                    row: 1,
+                    col: 1
+                },
+                LocatorSegment::FileByteRange { .. }
+            ] if sheet == "csv"
+        ),
+        "unexpected CSV escaped locator: {:?}",
+        card_f.locator
+    );
+    let (snippet, _, meta) = assert_context_verified(
+        &service,
+        &key,
+        &csv_path,
+        card_f,
+        ContextDisplayMode::MaskAllFindings,
+    );
+    assert_eq!(meta.format.as_deref(), Some("csv"));
+    assert_eq!(meta.column_name.as_deref(), Some("note"));
+    assert_eq!(meta.row, Some(1));
+    assert_eq!(meta.col, Some(1));
+    assert!(snippet.contains("4276-****-****-5679"));
+    assert!(!snippet.contains("112-233-445 95"));
+
+    // CP1251 CSV with Cyrillic header and UserSignature ("СекретПроекта") + card.
+    let cp_path = dir.path().join("cp1251.csv");
+    let cp_utf8 = "Имя,Карта,Заметка\nИван,4276-3800-1234-5679,\"Тест \"\"СекретПроекта\"\" тут\"\n";
+    let (cp_bytes, _, _) = WINDOWS_1251.encode(cp_utf8);
+    fs::write(&cp_path, cp_bytes.as_ref()).unwrap();
+    let cp_findings = scan_bytes_to_findings(&plan, &key, "cp1251.csv", cp_bytes.as_ref());
+    let cp_card = cp_findings
+        .iter()
+        .find(|f| f.detector_key == "global.payment.card")
+        .expect("cp1251 card");
+    let cp_sig = cp_findings
+        .iter()
+        .find(|f| f.detector_key == "user.sig.secret")
+        .expect("cp1251 user sig");
+
+    let (card_snip, _, card_meta) = assert_context_verified(
+        &service,
+        &key,
+        &cp_path,
+        cp_card,
+        ContextDisplayMode::MaskAllFindings,
+    );
+    assert_eq!(card_meta.column_name.as_deref(), Some("Карта"));
+    assert!(card_snip.contains("4276-****-****-5679"));
+    assert!(!card_snip.contains("СекретПроекта"));
+
+    let (sig_snip, sig_raw, sig_meta) = assert_context_verified(
+        &service,
+        &key,
+        &cp_path,
+        cp_sig,
+        ContextDisplayMode::Raw,
+    );
+    assert_eq!(sig_meta.column_name.as_deref(), Some("Заметка"));
+    assert_eq!(sig_meta.row, Some(1));
+    assert_eq!(sig_meta.col, Some(2));
+    assert_eq!(sig_raw.as_deref(), Some("СекретПроекта"));
+    assert!(sig_snip.contains("СекретПроекта"));
+}
+
+#[test]
+fn structured_formats_jsonl_json_yaml_xml_html_resolve_and_verify() {
+    let dir = tempdir().unwrap();
+    let plan = build_test_plan();
+    let key = LedgerMasterKey::from_bytes([0x23u8; 32]);
+    let service = make_service(&plan);
+
+    // 1. JSONL: [FileByteRange, JsonPath]
+    let jsonl_path = dir.path().join("records.jsonl");
+    let jsonl_bytes =
+        b"{\"id\":1,\"email\":\"alpha@example.com\"}\n{\"id\":2,\"card\":\"4276-3800-1234-5679\",\"snils\":\"112-233-445 95\"}\n";
+    fs::write(&jsonl_path, jsonl_bytes).unwrap();
+    let jsonl_findings = scan_bytes_to_findings(&plan, &key, "records.jsonl", jsonl_bytes);
+    let jl_card = jsonl_findings
+        .iter()
+        .find(|f| f.detector_key == "global.payment.card")
+        .expect("jsonl card");
+    assert!(matches!(
+        jl_card.locator.segments.as_slice(),
+        [LocatorSegment::FileByteRange { .. }, LocatorSegment::JsonPath { .. }]
+    ));
+    let (jl_snip, _, jl_meta) = assert_context_verified(
+        &service,
+        &key,
+        &jsonl_path,
+        jl_card,
+        ContextDisplayMode::MaskAllFindings,
+    );
+    assert_eq!(jl_meta.format.as_deref(), Some("jsonl"));
+    assert!(jl_snip.contains("4276-****-****-5679"));
+
+    // 2. JSON: [JsonPath]
+    let json_path = dir.path().join("doc.json");
+    let json_bytes = br#"{"users":[{"name":"Alice","email":"alice@example.com","card":"4276-3800-1234-5679"}]}"#;
+    fs::write(&json_path, json_bytes).unwrap();
+    let json_findings = scan_bytes_to_findings(&plan, &key, "doc.json", json_bytes);
+    let j_email = json_findings
+        .iter()
+        .find(|f| f.detector_key == "global.contact.email")
+        .expect("json email");
+    assert!(matches!(
+        j_email.locator.segments.as_slice(),
+        [LocatorSegment::JsonPath { .. }]
+    ));
+    let (j_snip, _, j_meta) = assert_context_verified(
+        &service,
+        &key,
+        &json_path,
+        j_email,
+        ContextDisplayMode::MaskAllFindings,
+    );
+    assert_eq!(j_meta.format.as_deref(), Some("json"));
+    assert!(j_snip.contains("al***@*****.com") || !j_snip.contains("alice@example.com"));
+
+    // 3. YAML: [JsonPath]
+    let yaml_path = dir.path().join("config.yaml");
+    let yaml_bytes = b"service:\n  contact: ops@corp.example\n  backup_card: \"4276-3800-1234-5679\"\n";
+    fs::write(&yaml_path, yaml_bytes).unwrap();
+    let yaml_findings = scan_bytes_to_findings(&plan, &key, "config.yaml", yaml_bytes);
+    let y_card = yaml_findings
+        .iter()
+        .find(|f| f.detector_key == "global.payment.card")
+        .expect("yaml card");
+    let (y_snip, _, y_meta) = assert_context_verified(
+        &service,
+        &key,
+        &yaml_path,
+        y_card,
+        ContextDisplayMode::MaskAllFindings,
+    );
+    assert_eq!(y_meta.format.as_deref(), Some("yaml"));
+    assert!(y_snip.contains("4276-****-****-5679"));
+
+    // 4. XML: [JsonPath, FileByteRange]
+    let xml_path = dir.path().join("data.xml");
+    let xml_bytes =
+        br#"<?xml version="1.0" encoding="UTF-8"?><root><item id="1"><card>4276-3800-1234-5679</card></item><item attr="sec@example.com"/></root>"#;
+    fs::write(&xml_path, xml_bytes).unwrap();
+    let xml_findings = scan_bytes_to_findings(&plan, &key, "data.xml", xml_bytes);
+    let x_card = xml_findings
+        .iter()
+        .find(|f| f.detector_key == "global.payment.card")
+        .expect("xml card");
+    let x_email = xml_findings
+        .iter()
+        .find(|f| f.detector_key == "global.contact.email")
+        .expect("xml attr email");
+    let (xc_snip, _, xc_meta) = assert_context_verified(
+        &service,
+        &key,
+        &xml_path,
+        x_card,
+        ContextDisplayMode::MaskAllFindings,
+    );
+    assert_eq!(xc_meta.format.as_deref(), Some("xml"));
+    assert!(xc_snip.contains("4276-****-****-5679"));
+    let (xe_snip, _, _) = assert_context_verified(
+        &service,
+        &key,
+        &xml_path,
+        x_email,
+        ContextDisplayMode::MaskAllFindings,
+    );
+    assert!(!xe_snip.contains("sec@example.com"));
+
+    // 5. HTML: 0-based SpreadsheetCell and FileByteRange
+    let html_path = dir.path().join("report.html");
+    let html_bytes = br"<html><body><p>Contact: admin@example.com</p><table><tr><th>Owner</th><th>Card</th></tr><tr><td>Bob</td><td>4276-3800-1234-5679</td></tr></table></body></html>";
+    fs::write(&html_path, html_bytes).unwrap();
+    let html_findings = scan_bytes_to_findings(&plan, &key, "report.html", html_bytes);
+    let h_card = html_findings
+        .iter()
+        .find(|f| f.detector_key == "global.payment.card")
+        .expect("html table card");
+    let h_email = html_findings
+        .iter()
+        .find(|f| f.detector_key == "global.contact.email")
+        .expect("html text email");
+    assert!(matches!(
+        h_card.locator.segments.as_slice(),
+        [LocatorSegment::SpreadsheetCell {
+            row: 0,
+            col: 1,
+            ..
+        }]
+    ));
+    let (hc_snip, _, hc_meta) = assert_context_verified(
+        &service,
+        &key,
+        &html_path,
+        h_card,
+        ContextDisplayMode::MaskAllFindings,
+    );
+    assert_eq!(hc_meta.format.as_deref(), Some("html"));
+    assert_eq!(hc_meta.row, Some(0));
+    assert_eq!(hc_meta.col, Some(1));
+    assert_eq!(hc_meta.column_name.as_deref(), Some("Card"));
+    assert!(hc_snip.contains("4276-****-****-5679"));
+
+    let (he_snip, _, _) = assert_context_verified(
+        &service,
+        &key,
+        &html_path,
+        h_email,
+        ContextDisplayMode::MaskAllFindings,
+    );
+    assert!(!he_snip.contains("admin@example.com"));
+}
+
+#[test]
+fn xlsx_and_ods_cells_shared_strings_revisions_comments_and_pivot_caches() {
+    let dir = tempdir().unwrap();
+    let plan = build_test_plan();
+    let key = LedgerMasterKey::from_bytes([0x24u8; 32]);
+    let service = make_service(&plan);
+
+    // Build XLSX with sharedStrings substring, comments, revisionLog, pivotCacheDefinition & pivotCacheRecords
+    let workbook_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+          xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Main" sheetId="1" r:id="rId1"/></sheets>
+</workbook>"#;
+    let rels_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Target="worksheets/sheet1.xml"/>
+</Relationships>"#;
+    let sst_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="2" uniqueCount="2">
+  <si><t>CardCol</t></si>
+  <si><t>Primary card: 4276-3800-1234-5679 holder</t></si>
+</sst>"#;
+    let sheet1_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="A1" t="s"><v>0</v></c></row>
+    <row r="2"><c r="A2" t="s"><v>1</v></c></row>
+  </sheetData>
+</worksheet>"#;
+    let comments_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <commentList><comment ref="A2" authorId="0"><text><t>Comment: comment@example.com</t></text></comment></commentList>
+</comments>"#;
+    let rev_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<revisions xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <rcc rId="1" sId="1"><nc r="B2" t="str"><v>rev@example.com</v></nc></rcc>
+</revisions>"#;
+    let pivot_def_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <cacheFields count="1"><cacheField name="Notes"><sharedItems count="1"><s v="pivot@example.com"/></sharedItems></cacheField></cacheFields>
+</pivotCacheDefinition>"#;
+
+    let xlsx_bytes = build_zip(&[
+        ("xl/workbook.xml", workbook_xml, 8),
+        ("xl/_rels/workbook.xml.rels", rels_xml, 8),
+        ("xl/sharedStrings.xml", sst_xml, 8),
+        ("xl/worksheets/sheet1.xml", sheet1_xml, 8),
+        ("xl/comments1.xml", comments_xml, 8),
+        ("xl/revisions/revisionLog1.xml", rev_xml, 8),
+        ("xl/pivotCache/pivotCacheDefinition1.xml", pivot_def_xml, 8),
+    ]);
+    let xlsx_path = dir.path().join("book.xlsx");
+    fs::write(&xlsx_path, &xlsx_bytes).unwrap();
+
+    let xlsx_findings = scan_bytes_to_findings(&plan, &key, "book.xlsx", &xlsx_bytes);
+    let x_cell = xlsx_findings
+        .iter()
+        .find(|f| f.detector_key == "global.payment.card")
+        .expect("xlsx cell card");
+    assert!(matches!(
+        x_cell.locator.segments.as_slice(),
+        [
+            LocatorSegment::ArchiveEntry { path },
+            LocatorSegment::SpreadsheetCell { sheet, row: 2, col: 1 }
+        ] if path == "xl/worksheets/sheet1.xml" && sheet == "Main"
+    ));
+
+    let (xc_snip, xc_raw, xc_meta) =
+        assert_context_verified(&service, &key, &xlsx_path, x_cell, ContextDisplayMode::Raw);
+    assert_eq!(xc_raw.as_deref(), Some("4276-3800-1234-5679"));
+    assert!(xc_snip.contains("Primary card: 4276-3800-1234-5679 holder"));
+    assert_eq!(xc_meta.format.as_deref(), Some("xlsx"));
+    assert_eq!(xc_meta.sheet_name.as_deref(), Some("Main"));
+    assert_eq!(xc_meta.row, Some(2));
+    assert_eq!(xc_meta.col, Some(1));
+    assert_eq!(xc_meta.column_name.as_deref(), Some("CardCol"));
+
+    for expected_email in ["comment@example.com", "rev@example.com", "pivot@example.com"] {
+        let f = xlsx_findings
+            .iter()
+            .find(|f| f.matched_text == expected_email)
+            .unwrap_or_else(|| panic!("missing xlsx aux finding {expected_email}"));
+        let (snip, _, meta) = assert_context_verified(
+            &service,
+            &key,
+            &xlsx_path,
+            f,
+            ContextDisplayMode::MaskAllFindings,
+        );
+        assert_eq!(meta.format.as_deref(), Some("xlsx"));
+        assert!(!snip.contains(expected_email));
+    }
+
+    // Build ODS with 1-based cell + <table:tracked-changes> + <office:annotation>
+    let ods_mime = b"application/vnd.oasis.opendocument.spreadsheet";
+    let ods_content = br#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+                         xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+                         xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+  <office:body><office:spreadsheet>
+    <table:tracked-changes>
+      <table:cell-content-change table:id="1">
+        <table:previous><table:change-track-table-cell><text:p>tracked@example.com</text:p></table:change-track-table-cell></table:previous>
+      </table:cell-content-change>
+    </table:tracked-changes>
+    <table:table table:name="Data">
+      <table:table-row><table:table-cell><text:p>CardCol</text:p></table:table-cell></table:table-row>
+      <table:table-row>
+        <table:table-cell>
+          <office:annotation><text:p>note@example.com</text:p></office:annotation>
+          <text:p>4276-3800-1234-5679</text:p>
+        </table:table-cell>
+      </table:table-row>
+    </table:table>
+  </office:spreadsheet></office:body>
+</office:document-content>"#;
+    let ods_bytes = build_zip(&[("mimetype", ods_mime, 0), ("content.xml", ods_content, 8)]);
+    let ods_path = dir.path().join("sheet.ods");
+    fs::write(&ods_path, &ods_bytes).unwrap();
+
+    let ods_findings = scan_bytes_to_findings(&plan, &key, "sheet.ods", &ods_bytes);
+    let o_cell = ods_findings
+        .iter()
+        .find(|f| f.detector_key == "global.payment.card")
+        .expect("ods card");
+    let (_, _, o_meta) = assert_context_verified(
+        &service,
+        &key,
+        &ods_path,
+        o_cell,
+        ContextDisplayMode::MaskAllFindings,
+    );
+    assert_eq!(o_meta.format.as_deref(), Some("ods"));
+    assert_eq!(o_meta.sheet_name.as_deref(), Some("Data"));
+    assert_eq!(o_meta.row, Some(2));
+    assert_eq!(o_meta.col, Some(1));
+    assert_eq!(o_meta.column_name.as_deref(), Some("CardCol"));
+
+    for expected_email in ["tracked@example.com", "note@example.com"] {
+        let f = ods_findings
+            .iter()
+            .find(|f| f.matched_text == expected_email)
+            .unwrap_or_else(|| panic!("missing ods aux finding {expected_email}"));
+        assert_context_verified(
+            &service,
+            &key,
+            &ods_path,
+            f,
+            ContextDisplayMode::MaskAllFindings,
+        );
+    }
+}
+
+#[test]
+fn docx_odt_pptx_and_nested_embedding_resolve_and_verify() {
+    let dir = tempdir().unwrap();
+    let plan = build_test_plan();
+    let key = LedgerMasterKey::from_bytes([0x25u8; 32]);
+    let service = make_service(&plan);
+
+    // Nested XLSX inside DOCX word/embeddings/nested.xlsx
+    let nested_wb = br#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+          xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Embed" sheetId="1" r:id="rId1"/></sheets>
+</workbook>"#;
+    let nested_rels = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Target="worksheets/sheet1.xml"/>
+</Relationships>"#;
+    let nested_sheet = br#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="A1" t="inlineStr"><is><t>Email</t></is></c></row>
+    <row r="2"><c r="A2" t="inlineStr"><is><t>nested@example.com</t></is></c></row>
+  </sheetData>
+</worksheet>"#;
+    let nested_xlsx = build_zip(&[
+        ("xl/workbook.xml", nested_wb, 8),
+        ("xl/_rels/workbook.xml.rels", nested_rels, 8),
+        ("xl/worksheets/sheet1.xml", nested_sheet, 8),
+    ]);
+
+    let docx_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:r><w:t>Live card: 4276-3800-1234-5679</w:t></w:r>
+      <w:del w:id="1"><w:r><w:delText>deleted@example.com</w:delText></w:r></w:del>
+    </w:p>
+  </w:body>
+</w:document>"#;
+    let docx_bytes = build_zip(&[
+        ("word/document.xml", docx_xml, 8),
+        ("word/embeddings/nested.xlsx", &nested_xlsx, 8),
+    ]);
+    let docx_path = dir.path().join("doc.docx");
+    fs::write(&docx_path, &docx_bytes).unwrap();
+
+    let docx_findings = scan_bytes_to_findings(&plan, &key, "doc.docx", &docx_bytes);
+    let d_live = docx_findings
+        .iter()
+        .find(|f| f.detector_key == "global.payment.card")
+        .expect("docx live card");
+    let d_del = docx_findings
+        .iter()
+        .find(|f| f.matched_text == "deleted@example.com")
+        .expect("docx deleted email");
+    let d_embed = docx_findings
+        .iter()
+        .find(|f| f.matched_text == "nested@example.com")
+        .expect("docx embedded xlsx email");
+
+    let (dl_snip, _, dl_meta) = assert_context_verified(
+        &service,
+        &key,
+        &docx_path,
+        d_live,
+        ContextDisplayMode::MaskAllFindings,
+    );
+    assert_eq!(dl_meta.format.as_deref(), Some("docx"));
+    assert_eq!(dl_meta.part_path.as_deref(), Some("word/document.xml"));
+    assert!(dl_snip.contains("4276-****-****-5679"));
+
+    let (dd_snip, _, _) = assert_context_verified(
+        &service,
+        &key,
+        &docx_path,
+        d_del,
+        ContextDisplayMode::MaskAllFindings,
+    );
+    assert!(!dd_snip.contains("deleted@example.com"));
+
+    let (de_snip, _, de_meta) = assert_context_verified(
+        &service,
+        &key,
+        &docx_path,
+        d_embed,
+        ContextDisplayMode::MaskAllFindings,
+    );
+    assert_eq!(de_meta.sheet_name.as_deref(), Some("Embed"));
+    assert!(!de_snip.contains("nested@example.com"));
+
+    // ODT
+    let odt_mime = b"application/vnd.oasis.opendocument.text";
+    let odt_content = br#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+                         xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+  <office:body><office:text>
+    <text:p>ODT card 4276-3800-1234-5679 end</text:p>
+  </office:text></office:body>
+</office:document-content>"#;
+    let odt_bytes = build_zip(&[("mimetype", odt_mime, 0), ("content.xml", odt_content, 8)]);
+    let odt_path = dir.path().join("doc.odt");
+    fs::write(&odt_path, &odt_bytes).unwrap();
+    let odt_findings = scan_bytes_to_findings(&plan, &key, "doc.odt", &odt_bytes);
+    let odt_card = odt_findings
+        .iter()
+        .find(|f| f.detector_key == "global.payment.card")
+        .expect("odt card");
+    let (_, _, odt_meta) = assert_context_verified(
+        &service,
+        &key,
+        &odt_path,
+        odt_card,
+        ContextDisplayMode::MaskAllFindings,
+    );
+    assert_eq!(odt_meta.format.as_deref(), Some("odt"));
+
+    // PPTX
+    let pptx_pres = br#"<?xml version="1.0" encoding="UTF-8"?><p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"/>"#;
+    let slide1 = br#"<?xml version="1.0" encoding="UTF-8"?>
+<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+       xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Slide email: slide@example.com</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld>
+</p:sld>"#;
+    let pptx_bytes = build_zip(&[
+        ("ppt/presentation.xml", pptx_pres, 8),
+        ("ppt/slides/slide1.xml", slide1, 8),
+    ]);
+    let pptx_path = dir.path().join("deck.pptx");
+    fs::write(&pptx_path, &pptx_bytes).unwrap();
+    let pptx_findings = scan_bytes_to_findings(&plan, &key, "deck.pptx", &pptx_bytes);
+    let pptx_email = pptx_findings
+        .iter()
+        .find(|f| f.detector_key == "global.contact.email")
+        .expect("pptx email");
+    let (_, _, pptx_meta) = assert_context_verified(
+        &service,
+        &key,
+        &pptx_path,
+        pptx_email,
+        ContextDisplayMode::MaskAllFindings,
+    );
+    assert_eq!(pptx_meta.format.as_deref(), Some("pptx"));
+    assert_eq!(pptx_meta.part_path.as_deref(), Some("ppt/slides/slide1.xml"));
+}
+
+fn build_minimal_pdf_with_text(line: &str) -> Vec<u8> {
+    let stream_body = format!("BT /F1 12 Tf 72 720 Td ({line}) Tj ET\n");
+    let objs = [
+        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
+        "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_string(),
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n".to_string(),
+        "4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n".to_string(),
+        format!(
+            "5 0 obj\n<< /Length {} >>\nstream\n{}endstream\nendobj\n",
+            stream_body.len(),
+            stream_body
+        ),
+    ];
+
+    let mut out = Vec::from(b"%PDF-1.4\n".as_slice());
+    let mut offsets = Vec::new();
+    for obj in &objs {
+        offsets.push(out.len());
+        out.extend_from_slice(obj.as_bytes());
+    }
+    let xref_off = out.len();
+    out.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+    for off in offsets {
+        out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(b"trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n");
+    out.extend_from_slice(format!("{xref_off}\n%%EOF\n").as_bytes());
+    out
+}
+
+#[test]
+fn pdf_resolves_via_pdf_fast_extractor_and_explicit_range() {
+    let dir = tempdir().unwrap();
+    let plan = build_test_plan();
+    let key = LedgerMasterKey::from_bytes([0x26u8; 32]);
+    let service = make_service(&plan);
+
+    let pdf_bytes = build_minimal_pdf_with_text("Owner card 4276-3800-1234-5679 end");
+    let pdf_path = dir.path().join("statement.pdf");
+    fs::write(&pdf_path, &pdf_bytes).unwrap();
+
+    let pdf_findings = scan_bytes_to_findings(&plan, &key, "statement.pdf", &pdf_bytes);
+    let p_card = pdf_findings
+        .iter()
+        .find(|f| f.detector_key == "global.payment.card")
+        .expect("pdf card");
+    assert!(matches!(
+        p_card.locator.segments.as_slice(),
+        [LocatorSegment::DocumentPage { page: 1 }]
+    ));
+
+    let (snip, _, meta) = assert_context_verified(
+        &service,
+        &key,
+        &pdf_path,
+        p_card,
+        ContextDisplayMode::MaskAllFindings,
+    );
+    assert_eq!(meta.format.as_deref(), Some("pdf"));
+    assert!(snip.contains("4276-****-****-5679"));
+
+    // Also test explicit [DocumentPage, FileByteRange] locator convention
+    let start = "Owner card ".len() as u64;
+    let end = start + "4276-3800-1234-5679".len() as u64;
+    let explicit = ScannedFinding {
+        detector_key: p_card.detector_key.clone(),
+        value_hmac: p_card.value_hmac,
+        locator: Locator::new(
+            "file:///statement.pdf",
+            vec![
+                LocatorSegment::DocumentPage { page: 1 },
+                LocatorSegment::FileByteRange { start, end },
+            ],
+        ),
+        encoding: None,
+        matched_text: p_card.matched_text.clone(),
+    };
+    let (exp_snip, exp_raw, _) =
+        assert_context_verified(&service, &key, &pdf_path, &explicit, ContextDisplayMode::Raw);
+    assert_eq!(exp_raw.as_deref(), Some("4276-3800-1234-5679"));
+    assert!(exp_snip.contains("4276-3800-1234-5679"));
+}
+
+#[test]
+fn archives_zip_tar_gz_nested_and_antibomb_limits() {
+    let dir = tempdir().unwrap();
+    let plan = build_test_plan();
+    let key = LedgerMasterKey::from_bytes([0x27u8; 32]);
+    let service = make_service(&plan);
+
+    // 1. Nested ZIP -> CSV & DOCX
+    let inner_csv = b"user,card\nBob,4276-3800-1234-5679\n";
+    let docx_xml = br#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>zipdocx@example.com</w:t></w:r></w:p></w:body></w:document>"#;
+    let inner_docx = build_zip(&[("word/document.xml", docx_xml, 8)]);
+    let outer_zip = build_zip(&[
+        ("nested/data.csv", inner_csv, 8),
+        ("nested/doc.docx", &inner_docx, 8),
+    ]);
+    let zip_path = dir.path().join("bundle.zip");
+    fs::write(&zip_path, &outer_zip).unwrap();
+
+    let zip_findings = scan_bytes_to_findings(&plan, &key, "bundle.zip", &outer_zip);
+    let z_csv = zip_findings
+        .iter()
+        .find(|f| f.detector_key == "global.payment.card")
+        .expect("zip->csv card");
+    let z_docx = zip_findings
+        .iter()
+        .find(|f| f.detector_key == "global.contact.email")
+        .expect("zip->docx email");
+
+    let (zc_snip, _, zc_meta) = assert_context_verified(
+        &service,
+        &key,
+        &zip_path,
+        z_csv,
+        ContextDisplayMode::MaskAllFindings,
+    );
+    assert_eq!(zc_meta.column_name.as_deref(), Some("card"));
+    assert!(zc_snip.contains("4276-****-****-5679"));
+
+    let (zd_snip, _, _) = assert_context_verified(
+        &service,
+        &key,
+        &zip_path,
+        z_docx,
+        ContextDisplayMode::MaskAllFindings,
+    );
+    assert!(!zd_snip.contains("zipdocx@example.com"));
+
+    // 2. TAR.GZ -> CSV
+    let mut tar_buf = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut tar_buf);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(inner_csv.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "dir/inner.csv", &inner_csv[..])
+            .unwrap();
+        builder.finish().unwrap();
+    }
+    let mut gz_enc = GzEncoder::new(Vec::new(), Compression::default());
+    gz_enc.write_all(&tar_buf).unwrap();
+    let tgz_bytes = gz_enc.finish().unwrap();
+    let tgz_path = dir.path().join("archive.tar.gz");
+    fs::write(&tgz_path, &tgz_bytes).unwrap();
+
+    let tgz_findings = scan_bytes_to_findings(&plan, &key, "archive.tar.gz", &tgz_bytes);
+    let tgz_card = tgz_findings
+        .iter()
+        .find(|f| f.detector_key == "global.payment.card")
+        .expect("tar.gz->csv card");
+    let (tgz_snip, _, tgz_meta) = assert_context_verified(
+        &service,
+        &key,
+        &tgz_path,
+        tgz_card,
+        ContextDisplayMode::MaskAllFindings,
+    );
+    assert_eq!(tgz_meta.column_name.as_deref(), Some("card"));
+    assert!(tgz_snip.contains("4276-****-****-5679"));
+
+    // 3. AntiBombLimits enforcement (tiny max_expanded_bytes rejects large entry)
+    let big_payload = format!("4276-3800-1234-5679 {}", "A".repeat(4096));
+    let bomb_zip = build_zip(&[("big.txt", big_payload.as_bytes(), 8)]);
+    let bomb_path = dir.path().join("bomb.zip");
+    fs::write(&bomb_path, &bomb_zip).unwrap();
+    let bomb_loc = Locator::new(
+        "file:///bomb.zip",
+        vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("big.txt"),
+            },
+            LocatorSegment::FileByteRange { start: 0, end: 19 },
+        ],
+    );
+    let strict_resolver = FormatLocatorResolver::with_limits(AntiBombLimits {
+        max_depth: 2,
+        max_expanded_bytes: 1024,
+        min_ratio_check_bytes: 512,
+        max_expansion_ratio: 2,
+    });
+    let strict_service =
+        RevealContextService::new(Arc::clone(&plan)).with_resolver(Box::new(strict_resolver));
+    let bomb_req = RevealContextRequest::new(
+        &bomb_path,
+        &bomb_loc,
+        "global.payment.card",
+        *key.key_id(),
+        z_csv.value_hmac,
+    );
+    assert!(
+        matches!(
+            strict_service.reveal_context(&bomb_req, &key),
+            RevealContextOutcome::IoError(_)
+        ),
+        "exceeding AntiBombLimits must fail safely with IoError"
+    );
+
+    // 4. Path traversal guard in ArchiveEntry
+    let trav_loc = Locator::new(
+        "file:///bundle.zip",
+        vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("../../etc/passwd"),
+            },
+            LocatorSegment::FileByteRange { start: 0, end: 19 },
+        ],
+    );
+    let trav_req = RevealContextRequest::new(
+        &zip_path,
+        &trav_loc,
+        "global.payment.card",
+        *key.key_id(),
+        z_csv.value_hmac,
+    );
+    assert!(
+        !matches!(
+            service.reveal_context(&trav_req, &key),
+            RevealContextOutcome::Revealed { .. }
+        ),
+        "path traversal archive entry must be rejected"
+    );
+}
+
+#[test]
+fn flat_on_demand_reveal_still_rejects_composite_and_txt_delegates_to_flat_resolver() {
+    let dir = tempdir().unwrap();
+    let plan = build_test_plan();
+    let key = LedgerMasterKey::from_bytes([0x28u8; 32]);
+    let service = make_service(&plan);
+
+    let txt_path = dir.path().join("plain.txt");
+    fs::write(&txt_path, b"card=4276-3800-1234-5679").unwrap();
+    let flat_loc = Locator::file_byte_range("file:///plain.txt", 5, 24);
+    let card_hmac =
+        key.compute_value_hmac("global.payment.card", NORMALIZER_VERSION_V1, b"4276380012345679");
+
+    // FormatLocatorResolver MUST NOT hijack flat .txt [FileByteRange]; RevealContextService delegates to FlatFileLocatorResolver.
+    let resolver = FormatLocatorResolver::new();
+    assert!(!resolver.supports(&txt_path, &flat_loc));
+
+    let txt_req = RevealContextRequest::new(
+        &txt_path,
+        &flat_loc,
+        "global.payment.card",
+        *key.key_id(),
+        card_hmac,
+    );
+    match service.reveal_context(&txt_req, &key) {
+        RevealContextOutcome::Revealed {
+            status, snippet, ..
+        } => {
+            assert_eq!(status, SpanVerifyStatus::Verified);
+            assert!(snippet.contains("4276-****-****-5679"));
+        }
+        other => panic!("expected flat delegation to succeed, got {other:?}"),
+    }
+
+    // Invariant: OnDemandReveal::reveal MUST still return UnsupportedLocator for composite locators!
+    let composite_loc = Locator::new(
+        "file:///bundle.zip",
+        vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("inner.csv"),
+            },
+            LocatorSegment::FileByteRange { start: 0, end: 19 },
+        ],
+    );
+    assert_eq!(
+        OnDemandReveal::reveal(
+            &RevealRequest {
+                file_path: &txt_path,
+                locator: &composite_loc,
+                detector_key: "global.payment.card",
+                key_id: *key.key_id(),
+                expected_value_hmac: card_hmac,
+                encoding: None,
+            },
+            service.catalog(),
+            &key,
+            None,
+        ),
+        RevealOutcome::UnsupportedLocator
+    );
+}
+
+#[test]
+fn docx_many_deletions_in_single_paragraph_flush_without_exceeding_buffer_limit() {
+    use std::fmt::Write as _;
+
+    // 180 deletions * 8 KiB = ~1.44 MiB (> 1 MiB MAX_PARAGRAPH_BUFFER_BYTES) inside one <w:p>
+    let mut xml = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>LiveStart-</w:t></w:r>"#,
+    );
+    for i in 0..180 {
+        let payload = "X".repeat(8 * 1024);
+        let _ = write!(
+            xml,
+            r#"<w:del w:id="{i}"><w:r><w:delText>DEL_{i:03}_{payload}</w:delText></w:r></w:del>"#
+        );
+    }
+    xml.push_str(r"<w:r><w:t>LiveEnd</w:t></w:r></w:p></w:body></w:document>");
+
+    let docx = build_zip(&[("word/document.xml", xml.as_bytes(), 8)]);
+    let probe = ProbeInfo::new(&docx).with_file_name("many_dels.docx");
+    let ctx = ExtractContext::new(test_governor());
+    let mut sink2 = CollectEventsSink::default();
+    let mut input2 = ExtractInput::from_slice(&docx);
+    let registry = ExtractorRegistry::with_builtin_extractors();
+    let res = extract_recursive(&registry, &probe, &mut input2, &ctx, &mut sink2).unwrap();
+    assert!(matches!(res, ExtractRouteOutcome::Completed { .. }));
+
+    let full_stream: String = sink2
+        .text_chunks
+        .iter()
+        .map(|(t, ..)| t.as_str())
+        .collect();
+    assert!(
+        full_stream.contains("LiveStart-LiveEnd"),
+        "live paragraph text must remain contiguous"
+    );
+    let live_pos = full_stream.find("LiveStart-LiveEnd").unwrap();
+    let first_del_pos = full_stream.find("DEL_000_").unwrap();
+    let last_del_pos = full_stream.find("DEL_179_").unwrap();
+    assert!(
+        first_del_pos < live_pos,
+        "early deletions must flush before live paragraph end once 1 MiB threshold is exceeded"
+    );
+    assert!(
+        last_del_pos > live_pos,
+        "trailing deletions under 1 MiB flush after live paragraph end"
+    );
+}
+
+#[test]
+fn review_f1_nested_zip_shares_quota_session_for_cumulative_expanded_bytes() {
+    let dir = tempdir().unwrap();
+    let plan = build_test_plan();
+    let key = LedgerMasterKey::from_bytes([0x41u8; 32]);
+
+    // Each payload alone (~36 KiB) is under max_expanded_bytes (50 KiB),
+    // but outer ZIP (inner.zip ~36 KiB stored) + inner ZIP (note.txt ~36 KiB) = ~72 KiB > 50 KiB.
+    let mut txt = "0123456789abcdef".repeat(2300);
+    txt.push_str(" secret 4276-3800-1234-5679 end");
+    let inner_zip = build_zip(&[("note.txt", txt.as_bytes(), 8)]);
+    assert!(inner_zip.len() < 45 * 1024);
+    // Pad inner_zip or use stored inner_zip (~37 KiB incompressible or uncompressed)
+    let mut inner_uncompressed = build_zip(&[("note.txt", txt.as_bytes(), 0)]);
+    let _ = &mut inner_uncompressed;
+    let outer_zip = build_zip(&[("inner.zip", &inner_uncompressed, 0)]);
+
+    let zip_path = dir.path().join("nested_quota.zip");
+    fs::write(&zip_path, &outer_zip).unwrap();
+
+    let findings = scan_bytes_to_findings(&plan, &key, "nested_quota.zip", &outer_zip);
+    let card = findings
+        .iter()
+        .find(|f| f.detector_key == "global.payment.card")
+        .expect("card in nested zip");
+
+    let limits = AntiBombLimits {
+        max_expanded_bytes: 50 * 1024,
+        ..AntiBombLimits::default()
+    };
+    let resolver = FormatLocatorResolver::with_limits(limits);
+    let catalog = ads_reveal::DetectionPlanCatalog::new(Arc::clone(&plan));
+    let req = ads_reveal::ResolveLocatorRequest::new(
+        &zip_path,
+        &card.locator,
+        &card.detector_key,
+        *key.key_id(),
+        card.value_hmac,
+    );
+    let outcome = resolver.resolve(&req, &catalog, &key);
+    assert!(
+        matches!(outcome, ResolveOutcome::IoError(ref msg) if msg.contains("quota") || msg.contains("limit")),
+        "cumulative nested expanded bytes (>50 KiB) must fail quota, got {outcome:?}"
+    );
+}
+
+#[test]
+fn review_f2_html_file_byte_range_preserves_boundary_broken_and_value_changed_context() {
+    let dir = tempdir().unwrap();
+    let plan = build_test_plan();
+    let key = LedgerMasterKey::from_bytes([0x42u8; 32]);
+    let service = make_service(&plan);
+
+    let orig_html = b"<html><body><p>4276-3800-1234-5679</p></body></html>";
+    let html_path = dir.path().join("page.html");
+    fs::write(&html_path, orig_html).unwrap();
+
+    let findings = scan_bytes_to_findings(&plan, &key, "page.html", orig_html);
+    let card = findings
+        .iter()
+        .find(|f| f.detector_key == "global.payment.card")
+        .expect("html card");
+
+    // Mutate trailing digit boundary without changing bytes in [raw_start..raw_end]
+    let broken_html = b"<html><body><p>4276-3800-1234-56799</p></body></html>";
+    fs::write(&html_path, broken_html).unwrap();
+    let mut req_broken = RevealContextRequest::new(
+        &html_path,
+        &card.locator,
+        &card.detector_key,
+        *key.key_id(),
+        card.value_hmac,
+    );
+    req_broken.encoding.clone_from(&card.encoding);
+    req_broken.context_radius_chars = 64;
+    req_broken.mode = ContextDisplayMode::Raw;
+    match service.reveal_context(&req_broken, &key) {
+        RevealContextOutcome::Revealed { status, .. } => {
+            assert_eq!(
+                status,
+                SpanVerifyStatus::BoundaryBroken,
+                "HTML FileByteRange MUST return BoundaryBroken when trailing boundary breaks"
+            );
+        }
+        other => panic!("expected Revealed(BoundaryBroken), got {other:?}"),
+    }
+
+    // Mutate digits inside span to another Luhn-valid card -> ValueChanged must preserve surrounding `<p>...</p>` context
+    let changed_html = b"<html><body><p>4276-3800-1234-5661</p></body></html>";
+    fs::write(&html_path, changed_html).unwrap();
+    match service.reveal_context(&req_broken, &key) {
+        RevealContextOutcome::Revealed { status, snippet, .. } => {
+            assert_eq!(status, SpanVerifyStatus::ValueChanged);
+            assert!(
+                snippet.contains("<p>") && snippet.contains("</p>"),
+                "ValueChanged should preserve surrounding HTML context, got {snippet:?}"
+            );
+        }
+        other => panic!("expected Revealed(ValueChanged), got {other:?}"),
+    }
+}
+
+#[test]
+fn review_f3_ods_cell_after_large_tracked_changes_does_not_panic() {
+    use std::fmt::Write as _;
+
+    let dir = tempdir().unwrap();
+    let plan = build_test_plan();
+    let key = LedgerMasterKey::from_bytes([0x43u8; 32]);
+    let service = make_service(&plan);
+
+    let mut content = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+<office:body><office:spreadsheet><table:tracked-changes>"#,
+    );
+    // 4 tracked-change paragraphs of ~40 KiB each (~160 KiB) trigger >= 2 flushes of 64 KiB chunks
+    for i in 0..4 {
+        let pad = "A".repeat(40 * 1024);
+        let _ = write!(
+            content,
+            "<table:cell-content-change><table:previous><text:p>TRACKED_{i:02}_{pad}</text:p></table:previous></table:cell-content-change>"
+        );
+    }
+    content.push_str(
+        r#"</table:tracked-changes>
+<table:table table:name="Sheet1">
+<table:table-row><table:table-cell><text:p>CardCol</text:p></table:table-cell></table:table-row>
+<table:table-row><table:table-cell><text:p>4276-3800-1234-5679</text:p></table:table-cell></table:table-row>
+</table:table></office:spreadsheet></office:body></office:document-content>"#,
+    );
+
+    let ods = build_zip(&[
+        ("mimetype", b"application/vnd.oasis.opendocument.spreadsheet", 0),
+        ("content.xml", content.as_bytes(), 8),
+    ]);
+    let ods_path = dir.path().join("tracked.ods");
+    fs::write(&ods_path, &ods).unwrap();
+
+    let findings = scan_bytes_to_findings(&plan, &key, "tracked.ods", &ods);
+    let cell_card = findings
+        .iter()
+        .find(|f| {
+            f.detector_key == "global.payment.card"
+                && matches!(
+                    f.locator.segments.as_slice(),
+                    [
+                        LocatorSegment::ArchiveEntry { .. },
+                        LocatorSegment::SpreadsheetCell { .. }
+                    ]
+                )
+        })
+        .expect("ods cell card");
+
+    let (snip, raw, meta) =
+        assert_context_verified(&service, &key, &ods_path, cell_card, ContextDisplayMode::Raw);
+    assert_eq!(raw.as_deref(), Some("4276-3800-1234-5679"));
+    assert_eq!(meta.column_name.as_deref(), Some("CardCol"));
+    assert!(snip.contains("4276-3800-1234-5679"));
+}
+
+#[test]
+fn review_f4_csv_pre_bom_locator_returns_not_a_match_and_utf16_csv_resolves() {
+    let dir = tempdir().unwrap();
+    let plan = build_test_plan();
+    let key = LedgerMasterKey::from_bytes([0x44u8; 32]);
+    let service = make_service(&plan);
+
+    // 1. Pre-BOM FileByteRange on UTF-8 BOM CSV must return NotAMatch (not underflow panic)
+    let mut bom_csv = vec![0xEF, 0xBB, 0xBF];
+    bom_csv.extend_from_slice(b"name,card\nAlice,4276-3800-1234-5679\n");
+    let bom_path = dir.path().join("bom.csv");
+    fs::write(&bom_path, &bom_csv).unwrap();
+    let valid_findings = scan_bytes_to_findings(&plan, &key, "bom.csv", &bom_csv);
+    let card_hmac = valid_findings[0].value_hmac;
+
+    let resolver = FormatLocatorResolver::new();
+    let catalog = ads_reveal::DetectionPlanCatalog::new(Arc::clone(&plan));
+    let pre_bom_loc = Locator::new(
+        "file:///bom.csv",
+        vec![LocatorSegment::FileByteRange { start: 0, end: 2 }],
+    );
+    let pre_bom_req = ads_reveal::ResolveLocatorRequest::new(
+        &bom_path,
+        &pre_bom_loc,
+        "global.payment.card",
+        *key.key_id(),
+        card_hmac,
+    );
+    match resolver.resolve(&pre_bom_req, &catalog, &key) {
+        ResolveOutcome::Resolved(span) => assert_eq!(span.status, SpanVerifyStatus::NotAMatch),
+        other => panic!("expected Resolved(NotAMatch), got {other:?}"),
+    }
+
+    // 2. UTF-16LE CSV with BOM + [FileByteRange]
+    let utf16_text = "name,card\r\nAlice,4276-3800-1234-5679\r\nBob,admin@example.com\r\n";
+    let mut utf16_csv = vec![0xFF, 0xFE];
+    for u in utf16_text.encode_utf16() {
+        utf16_csv.extend_from_slice(&u.to_le_bytes());
+    }
+    let utf16_path = dir.path().join("utf16.csv");
+    fs::write(&utf16_path, &utf16_csv).unwrap();
+
+    let findings = scan_bytes_to_findings(&plan, &key, "utf16.csv", &utf16_csv);
+    let card = findings
+        .iter()
+        .find(|f| f.detector_key == "global.payment.card")
+        .expect("utf16 csv card via TextExtractor");
+    let (snip, raw, meta) =
+        assert_context_verified(&service, &key, &utf16_path, card, ContextDisplayMode::Raw);
+    assert_eq!(raw.as_deref(), Some("4276-3800-1234-5679"));
+    assert_eq!(meta.format.as_deref(), Some("csv"));
+    assert_eq!(meta.column_name.as_deref(), Some("card"));
+    assert_eq!(meta.header_line.as_deref(), Some("name,card"));
+    assert!(snip.contains("Alice,4276-3800-1234-5679"));
+}
+
+#[test]
+fn review_f5_utf16_xml_with_encoding_declaration_resolves_without_double_decode() {
+    let dir = tempdir().unwrap();
+    let plan = build_test_plan();
+    let key = LedgerMasterKey::from_bytes([0x45u8; 32]);
+    let service = make_service(&plan);
+
+    let xml_str = r#"<?xml version="1.0" encoding="UTF-16"?><root><card>4276-3800-1234-5679</card></root>"#;
+    let mut xml_u16 = vec![0xFF, 0xFE];
+    for u in xml_str.encode_utf16() {
+        xml_u16.extend_from_slice(&u.to_le_bytes());
+    }
+    let xml_path = dir.path().join("utf16.xml");
+    fs::write(&xml_path, &xml_u16).unwrap();
+
+    let findings = scan_bytes_to_findings(&plan, &key, "utf16.xml", &xml_u16);
+    let card = findings
+        .iter()
+        .find(|f| f.detector_key == "global.payment.card")
+        .expect("utf16 xml card");
+
+    let (snip, raw, meta) =
+        assert_context_verified(&service, &key, &xml_path, card, ContextDisplayMode::Raw);
+    assert_eq!(raw.as_deref(), Some("4276-3800-1234-5679"));
+    assert_eq!(meta.format.as_deref(), Some("xml"));
+    assert!(snip.contains("4276-3800-1234-5679"));
+}
+
+#[test]
+fn review_f6_yaml_io_error_propagates_instead_of_not_a_match() {
+    struct FailingYamlSource(AtomicUsize);
+    impl RandomAccessSource for FailingYamlSource {
+        fn len(&self) -> u64 {
+            64
+        }
+        fn read_at(&self, _offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.0.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                // Succeed on initial encoding probe (`read_head_and_detect`) in a single read
+                let prefix = b"name: alice\n";
+                buf.fill(b' ');
+                let copy = prefix.len().min(buf.len());
+                buf[..copy].copy_from_slice(&prefix[..copy]);
+                return Ok(buf.len());
+            }
+            // Fail inside `SourceUtf8Transcoder::refill` -> `TranscodedChars::next()`
+            Err(std::io::Error::other("simulated yaml disk read error"))
+        }
+    }
+
+    let plan = build_test_plan();
+    let key = LedgerMasterKey::from_bytes([0x46u8; 32]);
+    let resolver = FormatLocatorResolver::new();
+    let catalog = ads_reveal::DetectionPlanCatalog::new(plan);
+    let loc = Locator::new(
+        "file:///fault.yaml",
+        vec![LocatorSegment::JsonPath {
+            path: String::from("$.card"),
+        }],
+    );
+    let req = ads_reveal::ResolveLocatorRequest::new(
+        Path::new("fault.yaml"),
+        &loc,
+        "global.payment.card",
+        *key.key_id(),
+        ads_types::Hmac256([0u8; 32]),
+    );
+    let outcome =
+        resolver.resolve_with_source(Arc::new(FailingYamlSource(AtomicUsize::new(0))), &req, &catalog, &key);
+    assert!(
+        matches!(outcome, ResolveOutcome::IoError(_)),
+        "YAML read I/O failure must return IoError, got {outcome:?}"
+    );
+}
+
+#[test]
+fn review_f7_html_unclosed_table_and_textarea_at_eof_resolve() {
+    let dir = tempdir().unwrap();
+    let plan = build_test_plan();
+    let key = LedgerMasterKey::from_bytes([0x47u8; 32]);
+    let service = make_service(&plan);
+
+    // 1. Unclosed table/tr/td at EOF (CP1251 -> HtmlExtractor emits 0-based SpreadsheetCell)
+    let html_unclosed_table =
+        b"<html><body><table><tr><th>Card</th></tr><tr><td>4276-3800-1234-5679";
+    let t_path = dir.path().join("unclosed_table.html");
+    fs::write(&t_path, html_unclosed_table).unwrap();
+    let mut table_findings = scan_bytes_to_findings(&plan, &key, "unclosed_table.html", html_unclosed_table);
+    let card_cell = table_findings
+        .iter()
+        .find(|f| {
+            f.detector_key == "global.payment.card"
+                && matches!(f.locator.segments.as_slice(), [LocatorSegment::SpreadsheetCell { .. }])
+        })
+        .expect("unclosed table cell finding");
+    let (_, raw_t, _) =
+        assert_context_verified(&service, &key, &t_path, card_cell, ContextDisplayMode::Raw);
+    assert_eq!(raw_t.as_deref(), Some("4276-3800-1234-5679"));
+    let _ = &mut table_findings;
+
+    // 2. Non-UTF-8 (CP1251) unclosed <textarea> at EOF -> JsonPath $.form.notes
+    let (cp_textarea, _, _) = WINDOWS_1251
+        .encode("<html><body><p>Привет</p><textarea name=\"notes\">4276-3800-1234-5679");
+    let ta_path = dir.path().join("unclosed_ta.html");
+    fs::write(&ta_path, cp_textarea.as_ref()).unwrap();
+    let ta_findings = scan_bytes_to_findings(&plan, &key, "unclosed_ta.html", cp_textarea.as_ref());
+    let ta_card = ta_findings
+        .iter()
+        .find(|f| {
+            f.detector_key == "global.payment.card"
+                && matches!(f.locator.segments.as_slice(), [LocatorSegment::JsonPath { .. }])
+        })
+        .expect("unclosed cp1251 textarea JsonPath finding");
+    let (_, raw_ta, _) =
+        assert_context_verified(&service, &key, &ta_path, ta_card, ContextDisplayMode::Raw);
+    assert_eq!(raw_ta.as_deref(), Some("4276-3800-1234-5679"));
+}
+
+#[test]
+fn review_f8_supports_rejects_double_jsonpath_and_zip_cp1251_txt_decodes_without_hint() {
+    let dir = tempdir().unwrap();
+    let plan = build_test_plan();
+    let key = LedgerMasterKey::from_bytes([0x48u8; 32]);
+    let resolver = FormatLocatorResolver::new();
+    let service = make_service(&plan);
+
+    let bad_loc = Locator::new(
+        "file:///a.json",
+        vec![
+            LocatorSegment::JsonPath {
+                path: String::from("$.a"),
+            },
+            LocatorSegment::JsonPath {
+                path: String::from("$.b"),
+            },
+        ],
+    );
+    assert!(
+        !resolver.supports(Path::new("a.json"), &bad_loc),
+        "[JsonPath, JsonPath] must not be claimed by supports()"
+    );
+    let nested_bad_loc = Locator::new(
+        "file:///a.zip",
+        vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("a.json"),
+            },
+            LocatorSegment::JsonPath {
+                path: String::from("$.a"),
+            },
+            LocatorSegment::JsonPath {
+                path: String::from("$.b"),
+            },
+        ],
+    );
+    assert!(
+        !resolver.supports(Path::new("a.zip"), &nested_bad_loc),
+        "[ArchiveEntry, JsonPath, JsonPath] must not be claimed by supports()"
+    );
+
+    // ZIP -> CP1251 notes.txt with encoding = None on RevealContextRequest
+    let (cp_bytes, _, _) = WINDOWS_1251.encode("Клиент Иван карта: 4276-3800-1234-5679 подтверждено.\n");
+    let zip_bytes = build_zip(&[("notes.txt", cp_bytes.as_ref(), 8)]);
+    let zip_path = dir.path().join("cp1251_text.zip");
+    fs::write(&zip_path, &zip_bytes).unwrap();
+
+    let mut findings = scan_bytes_to_findings(&plan, &key, "cp1251_text.zip", &zip_bytes);
+    let card = findings
+        .iter_mut()
+        .find(|f| f.detector_key == "global.payment.card")
+        .expect("cp1251 card in zip");
+    // Simulate persisted ledger finding where ZipExtractor didn't forward inner encoding
+    card.encoding = None;
+
+    let (snip, raw, _) =
+        assert_context_verified(&service, &key, &zip_path, card, ContextDisplayMode::Raw);
+    assert_eq!(raw.as_deref(), Some("4276-3800-1234-5679"));
+    assert!(
+        snip.contains("Клиент Иван"),
+        "expected CP1251 Russian text in context_window without encoding hint, got {snip:?}"
+    );
+}
+
