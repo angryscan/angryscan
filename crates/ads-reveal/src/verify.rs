@@ -413,7 +413,7 @@ pub(crate) enum WindowVerifyError {
     Io(io::Error),
 }
 
-fn rule_max_match_bytes(rule: ResolvedCatalogRule<'_>) -> Result<usize, WindowVerifyError> {
+pub(crate) fn rule_max_match_bytes(rule: ResolvedCatalogRule<'_>) -> Result<usize, WindowVerifyError> {
     match rule {
         ResolvedCatalogRule::Detector { detector, .. } => {
             let Some(linear) = detector.pattern.as_linear() else {

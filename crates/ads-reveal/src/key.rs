@@ -961,18 +961,20 @@ fn init_auto(
             }
             Ok(None) => {
                 let generated = LedgerMasterKey::generate()?;
-                if backend
-                    .store_key(workspace_id, generated.as_bytes())
-                    .is_ok()
-                {
-                    return Ok(KeyProviderResult {
-                        master_key: generated,
-                        source: KeySource::OsKeystore,
-                        warning: None,
-                    });
+                match backend.store_key(workspace_id, generated.as_bytes()) {
+                    Ok(()) => {
+                        return Ok(KeyProviderResult {
+                            master_key: generated,
+                            source: KeySource::OsKeystore,
+                            warning: None,
+                        });
+                    }
+                    Err(KeyProviderError::KeystoreUnavailable(_)) => {}
+                    Err(err) => return Err(err),
                 }
             }
-            Err(_) => {}
+            Err(KeyProviderError::KeystoreUnavailable(_)) => {}
+            Err(err) => return Err(err),
         }
     }
 
@@ -1267,5 +1269,88 @@ mod tests {
 
         let too_long_err = map_keyring_error(keyring::Error::TooLong(String::from("password"), 64));
         assert!(matches!(too_long_err, KeyProviderError::KeystoreFailure(_)));
+    }
+
+    struct MockFailingKeystore {
+        load_err: Option<KeyProviderError>,
+        store_err: Option<KeyProviderError>,
+    }
+
+    impl OsKeystoreBackend for MockFailingKeystore {
+        fn load_key(
+            &self,
+            _workspace_id: &str,
+        ) -> Result<Option<Zeroizing<[u8; 32]>>, KeyProviderError> {
+            match &self.load_err {
+                Some(KeyProviderError::KeystoreFailure(m)) => {
+                    Err(KeyProviderError::KeystoreFailure(m.clone()))
+                }
+                Some(KeyProviderError::KeystoreUnavailable(m)) => {
+                    Err(KeyProviderError::KeystoreUnavailable(m.clone()))
+                }
+                Some(other) => Err(KeyProviderError::KeystoreFailure(other.to_string())),
+                None => Ok(None),
+            }
+        }
+
+        fn store_key(&self, _workspace_id: &str, _key: &[u8; 32]) -> Result<(), KeyProviderError> {
+            match &self.store_err {
+                Some(KeyProviderError::KeystoreFailure(m)) => {
+                    Err(KeyProviderError::KeystoreFailure(m.clone()))
+                }
+                Some(KeyProviderError::KeystoreUnavailable(m)) => {
+                    Err(KeyProviderError::KeystoreUnavailable(m.clone()))
+                }
+                Some(other) => Err(KeyProviderError::KeystoreFailure(other.to_string())),
+                None => Ok(()),
+            }
+        }
+    }
+
+    #[test]
+    fn init_auto_hard_fails_on_keystore_failure_and_falls_back_only_on_unavailable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let disk_key_path = dir.path().join("auto_fallback.key");
+        let cfg = KeyProviderConfig::Auto {
+            allow_disk_key_fallback: true,
+            disk_key_path: disk_key_path.clone(),
+            workspace_id: String::from("ws-f1"),
+        };
+
+        // 1. KeystoreFailure on load_key must hard-fail without creating local disk key.
+        let load_fail = MockFailingKeystore {
+            load_err: Some(KeyProviderError::KeystoreFailure(String::from(
+                "corrupt hex entry",
+            ))),
+            store_err: None,
+        };
+        let err = LedgerMasterKey::initialize(&cfg, Some(&load_fail))
+            .expect_err("KeystoreFailure on load_key must hard-fail");
+        assert!(matches!(err, KeyProviderError::KeystoreFailure(_)));
+        assert!(!disk_key_path.exists());
+
+        // 2. KeystoreFailure on store_key must hard-fail without creating local disk key.
+        let store_fail = MockFailingKeystore {
+            load_err: None,
+            store_err: Some(KeyProviderError::KeystoreFailure(String::from(
+                "invalid attribute",
+            ))),
+        };
+        let err = LedgerMasterKey::initialize(&cfg, Some(&store_fail))
+            .expect_err("KeystoreFailure on store_key must hard-fail");
+        assert!(matches!(err, KeyProviderError::KeystoreFailure(_)));
+        assert!(!disk_key_path.exists());
+
+        // 3. KeystoreUnavailable on load_key falls back to LocalKeyFile.
+        let unavail = MockFailingKeystore {
+            load_err: Some(KeyProviderError::KeystoreUnavailable(String::from(
+                "no secret service",
+            ))),
+            store_err: None,
+        };
+        let ok = LedgerMasterKey::initialize(&cfg, Some(&unavail))
+            .expect("KeystoreUnavailable must fall back to LocalKeyFile");
+        assert_eq!(ok.source, KeySource::LocalKeyFile);
+        assert!(disk_key_path.exists());
     }
 }

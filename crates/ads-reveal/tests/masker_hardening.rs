@@ -913,7 +913,7 @@ fn backup_ext_rejects_out_combo_and_invalid_extensions() {
     );
     assert!(matches!(invalid_combo, MaskOutcome::AbortedInvalidOptions(_)));
 
-    for bad_ext in ["", ".bak/evil", r".bak\evil", ".bak\0"] {
+    for bad_ext in ["", ".bak/evil", r".bak\evil", ".bak\0", ".bak:ads", ":stream"] {
         let res = TransactionalMasker::mask_single(
             &src_path,
             &item,
@@ -1110,6 +1110,11 @@ fn windows_readonly_file_aborts_before_temp_and_locked_file_retries() {
         },
     );
     assert!(matches!(out_res, MaskOutcome::Masked { replaced_count: 1, .. }));
+    assert_eq!(
+        fs::read_to_string(&out_path).expect("read from_ro.txt"),
+        "4276 **** **** 5679"
+    );
+    assert_eq!(fs::read(&ro_path).expect("ro_path untouched"), content);
 
     // Clear readonly so tempdir cleanup succeeds cleanly
     let mut perms = fs::metadata(&ro_path).unwrap().permissions();
@@ -1138,4 +1143,223 @@ fn windows_readonly_file_aborts_before_temp_and_locked_file_retries() {
         &MaskOptions::default(),
     );
     assert_eq!(locked_res, MaskOutcome::AbortedFileLocked);
+}
+
+#[test]
+fn out_mode_overwrite_rejects_same_file_as_source() {
+    let dir = tempdir().expect("tempdir");
+    let sub_dir = dir.path().join("sub");
+    fs::create_dir_all(&sub_dir).unwrap();
+    let src_path = dir.path().join("source.txt");
+    let original = b"4276 3800 1234 5679";
+    write_file_with_mode(&src_path, original, 0o600);
+
+    let key = LedgerMasterKey::from_bytes([0x71u8; 32]);
+    let catalog = build_catalog();
+    let card_det = card_detector();
+    let hmac =
+        key.compute_value_hmac(&card_det.key, card_det.normalizer_version, b"4276380012345679");
+    let item = MaskItem::new(
+        Locator::file_byte_range("file:///source.txt", 0, original.len() as u64),
+        &card_det.key,
+        *key.key_id(),
+        hmac,
+    );
+
+    // 1. Direct identical path with overwrite_output: true -> AbortedInvalidOptions
+    let direct_same = TransactionalMasker::mask_single(
+        &src_path,
+        &item,
+        &catalog,
+        &key,
+        &MaskOptions {
+            output_path: Some(src_path.clone()),
+            overwrite_output: true,
+            ..MaskOptions::default()
+        },
+    );
+    assert!(
+        matches!(direct_same, MaskOutcome::AbortedInvalidOptions(_)),
+        "expected AbortedInvalidOptions for identical output_path, got {direct_same:?}"
+    );
+    assert_eq!(fs::read(&src_path).unwrap(), original);
+
+    // 2. Non-canonical parent/../source.txt with overwrite_output: true -> AbortedInvalidOptions
+    let dotdot_same = sub_dir.join("..").join("source.txt");
+    let dotdot_res = TransactionalMasker::mask_single(
+        &src_path,
+        &item,
+        &catalog,
+        &key,
+        &MaskOptions {
+            output_path: Some(dotdot_same),
+            overwrite_output: true,
+            ..MaskOptions::default()
+        },
+    );
+    assert!(
+        matches!(dotdot_res, MaskOutcome::AbortedInvalidOptions(_)),
+        "expected AbortedInvalidOptions for non-canonical same output_path, got {dotdot_res:?}"
+    );
+    assert_eq!(fs::read(&src_path).unwrap(), original);
+
+    // 3. Hard-linked path to same inode -> AbortedInvalidOptions (and streaming threshold too)
+    let hardlink_same = dir.path().join("hardlink_alias.txt");
+    fs::hard_link(&src_path, &hardlink_same).expect("create hardlink");
+    let hardlink_res = TransactionalMasker::mask_single(
+        &src_path,
+        &item,
+        &catalog,
+        &key,
+        &MaskOptions {
+            output_path: Some(hardlink_same),
+            overwrite_output: true,
+            streaming_mask_threshold_bytes: Some(4),
+            ..MaskOptions::default()
+        },
+    );
+    assert!(
+        matches!(hardlink_res, MaskOutcome::AbortedInvalidOptions(_)),
+        "expected AbortedInvalidOptions for hardlink to source, got {hardlink_res:?}"
+    );
+    assert_eq!(fs::read(&src_path).unwrap(), original);
+
+    // 4. Unix symlink pointing to source -> AbortedInvalidOptions
+    #[cfg(unix)]
+    {
+        let symlink_same = dir.path().join("symlink_alias.txt");
+        std::os::unix::fs::symlink(&src_path, &symlink_same).expect("create symlink");
+        let symlink_res = TransactionalMasker::mask_single(
+            &src_path,
+            &item,
+            &catalog,
+            &key,
+            &MaskOptions {
+                output_path: Some(symlink_same),
+                overwrite_output: true,
+                ..MaskOptions::default()
+            },
+        );
+        assert!(
+            matches!(symlink_res, MaskOutcome::AbortedInvalidOptions(_)),
+            "expected AbortedInvalidOptions for symlink to source, got {symlink_res:?}"
+        );
+        assert_eq!(fs::read(&src_path).unwrap(), original);
+    }
+}
+
+#[test]
+fn streaming_backup_exists_aborts_cleanly_without_modifying_source() {
+    let dir = tempdir().expect("tempdir");
+    let src_path = dir.path().join("stream_bak.txt");
+    let original = b"4276 3800 1234 5679";
+    write_file_with_mode(&src_path, original, 0o600);
+
+    let existing_bak = fs::canonicalize(&src_path)
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("stream_bak.txt.bak");
+    fs::write(&existing_bak, b"keep me").unwrap();
+
+    let key = LedgerMasterKey::from_bytes([0x72u8; 32]);
+    let catalog = build_catalog();
+    let card_det = card_detector();
+    let hmac =
+        key.compute_value_hmac(&card_det.key, card_det.normalizer_version, b"4276380012345679");
+    let item = MaskItem::new(
+        Locator::file_byte_range("file:///stream_bak.txt", 0, original.len() as u64),
+        &card_det.key,
+        *key.key_id(),
+        hmac,
+    );
+
+    let res = TransactionalMasker::mask_single(
+        &src_path,
+        &item,
+        &catalog,
+        &key,
+        &MaskOptions {
+            backup_ext: Some(OsString::from(".bak")),
+            streaming_mask_threshold_bytes: Some(4),
+            ..MaskOptions::default()
+        },
+    );
+    assert_eq!(
+        res,
+        MaskOutcome::AbortedBackupExists {
+            backup_path: existing_bak.clone(),
+        }
+    );
+    assert_eq!(fs::read(&existing_bak).unwrap(), b"keep me");
+    assert_eq!(fs::read(&src_path).unwrap(), original);
+}
+
+#[cfg(unix)]
+#[test]
+fn backup_exists_precheck_runs_before_temp_file_creation() {
+    let dir = tempdir().expect("tempdir");
+    let src_path = dir.path().join("readonly_dir_bak.txt");
+    let original = b"4276 3800 1234 5679";
+    write_file_with_mode(&src_path, original, 0o600);
+
+    let existing_bak = fs::canonicalize(&src_path)
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("readonly_dir_bak.txt.bak");
+    fs::write(&existing_bak, b"existing backup").unwrap();
+
+    // Make directory read+exec only so NamedTempFile::new_in would fail with PermissionDenied
+    // if reached before the early backup_path pre-check.
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+
+    let key = LedgerMasterKey::from_bytes([0x73u8; 32]);
+    let catalog = build_catalog();
+    let card_det = card_detector();
+    let hmac =
+        key.compute_value_hmac(&card_det.key, card_det.normalizer_version, b"4276380012345679");
+    let item = MaskItem::new(
+        Locator::file_byte_range("file:///readonly_dir_bak.txt", 0, original.len() as u64),
+        &card_det.key,
+        *key.key_id(),
+        hmac,
+    );
+
+    let in_mem_res = TransactionalMasker::mask_single(
+        &src_path,
+        &item,
+        &catalog,
+        &key,
+        &MaskOptions {
+            backup_ext: Some(OsString::from(".bak")),
+            ..MaskOptions::default()
+        },
+    );
+    let stream_res = TransactionalMasker::mask_single(
+        &src_path,
+        &item,
+        &catalog,
+        &key,
+        &MaskOptions {
+            backup_ext: Some(OsString::from(".bak")),
+            streaming_mask_threshold_bytes: Some(4),
+            ..MaskOptions::default()
+        },
+    );
+
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(
+        in_mem_res,
+        MaskOutcome::AbortedBackupExists {
+            backup_path: existing_bak.clone(),
+        }
+    );
+    assert_eq!(
+        stream_res,
+        MaskOutcome::AbortedBackupExists {
+            backup_path: existing_bak,
+        }
+    );
 }

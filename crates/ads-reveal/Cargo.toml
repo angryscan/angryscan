@@ -10,6 +10,7 @@ homepage.workspace = true
 authors.workspace = true
 
 [dependencies]
+ads-detect = { version = "0.1.0", path = "../ads-detect" }
 ads-engine-rust = { version = "0.1.0", path = "../ads-engine-rust" }
 ads-mask = { version = "0.1.0", path = "../ads-mask" }
 ads-pack = { version = "0.1.0", path = "../ads-pack", default-features = false }
@@ -45,7 +46,6 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
-ads-detect = { version = "0.1.0", path = "../ads-detect" }
 ciborium = "0.2"
 ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "std", "zeroize"] }
 ruzstd = "0.9"

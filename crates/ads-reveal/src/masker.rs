@@ -292,6 +292,7 @@ enum MaskAbort {
     AbortedReadOnly,
     AbortedEncodingUnmappable { encoding: String, mask_char: char },
     AbortedBackupExists { backup_path: PathBuf },
+    AbortedOutputExists { output_path: PathBuf },
     AbortedInvalidOptions(String),
     IoError(String),
 }
@@ -315,6 +316,9 @@ impl From<MaskAbort> for MaskOutcome {
             },
             MaskAbort::AbortedBackupExists { backup_path } => {
                 Self::AbortedBackupExists { backup_path }
+            }
+            MaskAbort::AbortedOutputExists { output_path } => {
+                Self::AbortedOutputExists { output_path }
             }
             MaskAbort::AbortedInvalidOptions(msg) => Self::AbortedInvalidOptions(msg),
             MaskAbort::IoError(msg) => Self::IoError(msg),
@@ -445,6 +449,11 @@ impl TransactionalMasker {
             Ok(opened) => opened,
             Err(abort) => return abort.into(),
         };
+        if let Err(abort) =
+            check_overwrite_output_not_same_as_source(&resolved_path, &meta, &file, options)
+        {
+            return abort.into();
+        }
 
         let threshold = options
             .streaming_mask_threshold_bytes
@@ -496,6 +505,14 @@ impl TransactionalMasker {
             Ok(s) => s,
             Err(abort) => return abort.into(),
         };
+        if let Err(abort) = check_overwrite_output_not_same_as_source(
+            &snapshot.resolved_path,
+            &snapshot.meta,
+            &snapshot.file,
+            options,
+        ) {
+            return abort.into();
+        }
 
         if resolved_targets.is_empty() {
             drop(snapshot.file);
@@ -840,10 +857,10 @@ fn validate_mask_options(options: &MaskOptions<'_>) -> Result<Option<TextCodec>,
         if ext
             .as_encoded_bytes()
             .iter()
-            .any(|&b| b == b'/' || b == b'\\' || b == 0)
+            .any(|&b| b == b'/' || b == b'\\' || b == b':' || b == 0)
         {
             return Err(MaskAbort::AbortedInvalidOptions(String::from(
-                "backup_ext must not contain path separators or NUL",
+                "backup_ext must not contain path separators, ':', or NUL",
             )));
         }
     }
@@ -1265,6 +1282,114 @@ fn verify_current_source_before_commit(
     Ok(current_file)
 }
 
+fn canonicalize_dest_path(dest_path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = fs::canonicalize(dest_path) {
+        return Some(canon);
+    }
+    let file_name = dest_path.file_name()?;
+    let parent = match dest_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    fs::canonicalize(parent).ok().map(|p| p.join(file_name))
+}
+
+fn is_same_file_as_source(
+    resolved_source: &Path,
+    source_meta: &fs::Metadata,
+    source_file: &File,
+    dest_path: &Path,
+) -> bool {
+    if let Some(canon_dest) = canonicalize_dest_path(dest_path)
+        && canon_dest == resolved_source
+    {
+        return true;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = source_file;
+        let src_id = (source_meta.dev(), source_meta.ino());
+        if let Ok(dest_meta) = fs::symlink_metadata(dest_path)
+            && (dest_meta.dev(), dest_meta.ino()) == src_id
+        {
+            return true;
+        }
+        if let Ok(dest_meta) = fs::metadata(dest_path)
+            && (dest_meta.dev(), dest_meta.ino()) == src_id
+        {
+            return true;
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let _ = source_meta;
+        if let Ok(src_info) = crate::windows_acl::get_file_information_by_handle(source_file)
+            && let Ok(dest_file) = File::open(dest_path)
+            && let Ok(dest_info) = crate::windows_acl::get_file_information_by_handle(&dest_file)
+            && (
+                src_info.volume_serial_number,
+                src_info.file_index_high,
+                src_info.file_index_low,
+            ) == (
+                dest_info.volume_serial_number,
+                dest_info.file_index_high,
+                dest_info.file_index_low,
+            )
+        {
+            return true;
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    let _ = (source_meta, source_file);
+
+    false
+}
+
+fn check_overwrite_output_not_same_as_source(
+    resolved_source: &Path,
+    source_meta: &fs::Metadata,
+    source_file: &File,
+    options: &MaskOptions<'_>,
+) -> Result<(), MaskAbort> {
+    if options.overwrite_output
+        && let Some(dest_path) = options.output_path.as_deref()
+        && is_same_file_as_source(resolved_source, source_meta, source_file, dest_path)
+    {
+        return Err(MaskAbort::AbortedInvalidOptions(String::from(
+            "output_path must not refer to the same file as source when overwrite_output is true",
+        )));
+    }
+    Ok(())
+}
+
+fn preflight_commit_paths<'a>(
+    resolved_source: &'a Path,
+    source_meta: &fs::Metadata,
+    current_file: &File,
+    options: &'a MaskOptions<'_>,
+) -> Result<(&'a Path, &'a Path), MaskAbort> {
+    check_overwrite_output_not_same_as_source(resolved_source, source_meta, current_file, options)?;
+    let (dest_path, parent_dir) =
+        target_dest_and_parent(resolved_source, options.output_path.as_deref())?;
+    let is_in_place = options.output_path.is_none();
+    if !is_in_place && !options.overwrite_output && fs::symlink_metadata(dest_path).is_ok() {
+        return Err(MaskAbort::AbortedOutputExists {
+            output_path: dest_path.to_path_buf(),
+        });
+    }
+    if is_in_place && let Some(ext) = options.backup_ext.as_deref() {
+        let backup_path = build_backup_path(resolved_source, ext);
+        if fs::symlink_metadata(&backup_path).is_ok() {
+            return Err(MaskAbort::AbortedBackupExists { backup_path });
+        }
+    }
+    Ok((dest_path, parent_dir))
+}
+
 fn target_dest_and_parent<'a>(
     resolved_source: &'a Path,
     output_path: Option<&'a Path>,
@@ -1510,18 +1635,12 @@ fn commit_masked_bytes(
         Ok(f) => f,
         Err(abort) => return abort.into(),
     };
-    drop(current_file);
-
     let (dest_path, parent_dir) =
-        match target_dest_and_parent(resolved_source, options.output_path.as_deref()) {
+        match preflight_commit_paths(resolved_source, source_meta, &current_file, options) {
             Ok(pair) => pair,
             Err(abort) => return abort.into(),
         };
-    if !is_in_place && !options.overwrite_output && fs::symlink_metadata(dest_path).is_ok() {
-        return MaskOutcome::AbortedOutputExists {
-            output_path: dest_path.to_path_buf(),
-        };
-    }
+    drop(current_file);
 
     let mut temp = match create_prepared_temp_file(resolved_source, parent_dir, is_in_place) {
         Ok(t) => t,
@@ -1572,15 +1691,10 @@ fn commit_streaming(
     }
 
     let (dest_path, parent_dir) =
-        match target_dest_and_parent(resolved_source, options.output_path.as_deref()) {
+        match preflight_commit_paths(resolved_source, source_meta, &current_file, options) {
             Ok(pair) => pair,
             Err(abort) => return abort.into(),
         };
-    if !is_in_place && !options.overwrite_output && fs::symlink_metadata(dest_path).is_ok() {
-        return MaskOutcome::AbortedOutputExists {
-            output_path: dest_path.to_path_buf(),
-        };
-    }
 
     let mut temp = match create_prepared_temp_file(resolved_source, parent_dir, is_in_place) {
         Ok(t) => t,
