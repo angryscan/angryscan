@@ -112,6 +112,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "ads-export"
+version = "0.1.0"
+dependencies = [
+ "ads-config",
+ "ads-detect",
+ "ads-extract",
+ "ads-flow",
+ "ads-mask",
+ "ads-mem",
+ "ads-pack",
+ "ads-pattern",
+ "ads-reveal",
+ "ads-sink",
+ "ads-store",
+ "ads-types",
+ "ads-validate",
+ "ciborium",
+ "ed25519-dalek",
+ "ruzstd",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "zeroize",
+]
+
+[[package]]
 name = "ads-extract"
 version = "0.1.0"
 dependencies = [

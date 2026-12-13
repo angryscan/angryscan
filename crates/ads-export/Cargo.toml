@@ -1,0 +1,37 @@
+[package]
+name = "ads-export"
+description = "Lightweight localized exporters (JSONL, CSV, SARIF, HTML, XLSX) with zero value_hmac and O(1)-RAM streaming sink."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[dependencies]
+ads-config = { version = "0.1.0", path = "../ads-config" }
+ads-detect = { version = "0.1.0", path = "../ads-detect" }
+ads-mem = { version = "0.1.0", path = "../ads-mem" }
+ads-pack = { version = "0.1.0", path = "../ads-pack", default-features = false }
+ads-reveal = { version = "0.1.0", path = "../ads-reveal" }
+ads-sink = { version = "0.1.0", path = "../ads-sink" }
+ads-store = { version = "0.1.0", path = "../ads-store" }
+ads-types = { version = "0.1.0", path = "../ads-types" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+zeroize = "1.9"
+
+[dev-dependencies]
+ads-extract = { version = "0.1.0", path = "../ads-extract" }
+ads-flow = { version = "0.1.0", path = "../ads-flow" }
+ads-mask = { version = "0.1.0", path = "../ads-mask" }
+ads-pattern = { version = "0.1.0", path = "../ads-pattern" }
+ads-validate = { version = "0.1.0", path = "../ads-validate" }
+ciborium = "0.2"
+ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "std", "zeroize"] }
+ruzstd = "0.9"
+tempfile = "3"
+
+[lints]
+workspace = true
