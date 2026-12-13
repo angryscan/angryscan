@@ -68,7 +68,11 @@ struct DetectorMetaTable {
 }
 
 impl DetectorMetaTable {
-    fn build(plan: &DetectionPlan, packs: &[Pack], localizer: &Localizer) -> Self {
+    fn build<P: std::borrow::Borrow<Pack>>(
+        plan: &DetectionPlan,
+        packs: &[P],
+        localizer: &Localizer,
+    ) -> Self {
         let pack_detectors = plan.detectors();
         let user_sigs = plan.user_signatures();
         let total = pack_detectors.len().saturating_add(user_sigs.len());
@@ -83,16 +87,16 @@ impl DetectorMetaTable {
                 .or_else(|| {
                     packs
                         .iter()
-                        .find_map(|pack| pack.detector_name(localizer.locale(), &key))
+                        .find_map(|pack| pack.borrow().detector_name(localizer.locale(), &key))
                 })
                 .unwrap_or_else(|| key.clone());
             let description = resolved
                 .source_pack
                 .detector_description(localizer.locale(), &key)
                 .or_else(|| {
-                    packs
-                        .iter()
-                        .find_map(|pack| pack.detector_description(localizer.locale(), &key))
+                    packs.iter().find_map(|pack| {
+                        pack.borrow().detector_description(localizer.locale(), &key)
+                    })
                 });
             let jurisdiction = if resolved.detector.jurisdiction.is_empty() {
                 None
@@ -513,11 +517,43 @@ impl StreamingExportSink {
         )
     }
 
+    /// Creates a new [`StreamingExportSink`] with a fresh [`TelemetryTracker`] from any
+    /// slice of [`Pack`]-borrowable items (e.g. `&[Pack]` or `&[Arc<Pack>]`).
+    pub fn new_with_packs<P: std::borrow::Borrow<Pack>>(
+        writer: Box<dyn Write + Send>,
+        plan: &DetectionPlan,
+        packs: &[P],
+        governor: Arc<MemoryGovernor>,
+        config: StreamingExportConfig,
+    ) -> Result<Self, ExportError> {
+        Self::with_telemetry_packs(
+            writer,
+            plan,
+            packs,
+            governor,
+            Arc::new(TelemetryTracker::new()),
+            config,
+        )
+    }
+
     /// Creates a new [`StreamingExportSink`] sharing an existing [`TelemetryTracker`].
     pub fn with_telemetry(
         writer: Box<dyn Write + Send>,
         plan: &DetectionPlan,
         packs: &[Pack],
+        governor: Arc<MemoryGovernor>,
+        telemetry: Arc<TelemetryTracker>,
+        config: StreamingExportConfig,
+    ) -> Result<Self, ExportError> {
+        Self::with_telemetry_packs(writer, plan, packs, governor, telemetry, config)
+    }
+
+    /// Creates a new [`StreamingExportSink`] sharing an existing [`TelemetryTracker`] from any
+    /// slice of [`Pack`]-borrowable items (e.g. `&[Pack]` or `&[Arc<Pack>]`).
+    pub fn with_telemetry_packs<P: std::borrow::Borrow<Pack>>(
+        writer: Box<dyn Write + Send>,
+        plan: &DetectionPlan,
+        packs: &[P],
         governor: Arc<MemoryGovernor>,
         telemetry: Arc<TelemetryTracker>,
         config: StreamingExportConfig,
@@ -584,11 +620,27 @@ impl StreamingExportSink {
         governor: Arc<MemoryGovernor>,
         telemetry: Arc<TelemetryTracker>,
         format: ExportFormat,
+        config: StreamingExportConfig,
+    ) -> Result<Self, ExportError> {
+        Self::from_export_format_with_telemetry_packs(
+            writer, plan, packs, governor, telemetry, format, config,
+        )
+    }
+
+    /// Creates a [`StreamingExportSink`] from any [`ExportFormat`] with a shared [`TelemetryTracker`]
+    /// from any slice of [`Pack`]-borrowable items (e.g. `&[Pack]` or `&[Arc<Pack>]`).
+    pub fn from_export_format_with_telemetry_packs<P: std::borrow::Borrow<Pack>>(
+        writer: Box<dyn Write + Send>,
+        plan: &DetectionPlan,
+        packs: &[P],
+        governor: Arc<MemoryGovernor>,
+        telemetry: Arc<TelemetryTracker>,
+        format: ExportFormat,
         mut config: StreamingExportConfig,
     ) -> Result<Self, ExportError> {
         let stream_format = StreamExportFormat::try_from_with_localizer(format, &config.localizer)?;
         config.format = stream_format;
-        Self::with_telemetry(writer, plan, packs, governor, telemetry, config)
+        Self::with_telemetry_packs(writer, plan, packs, governor, telemetry, config)
     }
 }
 

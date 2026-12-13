@@ -2971,3 +2971,203 @@ fn gate7_review_f3_xlsx_overlapping_mixed_case_aux_locators_aborts() {
     assert_eq!(out_nested, MaskOutcome::AbortedOverlappingLocators);
     assert_eq!(fs::read(&p).unwrap(), raw_zip);
 }
+
+#[test]
+fn dry_run_csv_xlsx_docx_verifies_warnings_and_aborts_without_disk_writes() {
+    let dir = tempdir().unwrap();
+    let catalog = build_catalog();
+    let keys = SingleKeyStore::new();
+    let dispatcher = default_mask_dispatcher();
+
+    let card = "4276-3800-1234-5679";
+    let h_card = value_hmac(&keys.key, &catalog, "global.payment.card", card);
+
+    // 1. CSV valid dry_run + delimiter injection abort
+    let csv_path = dir.path().join("dry.csv");
+    let csv_bytes = format!("name,card,note\nalice,{card},ok\n").into_bytes();
+    fs::write(&csv_path, &csv_bytes).unwrap();
+    let csv_records = extract_csv_records(&csv_path);
+    let csv_item = MaskItem::new(
+        loc(csv_records[0][1].locator_segments.clone()),
+        "global.payment.card",
+        keys.key_id,
+        h_card,
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    let csv_dry = dispatcher.mask_single(
+        &csv_path,
+        &csv_item,
+        &catalog,
+        &keys,
+        &MaskOptions {
+            dry_run: true,
+            ..MaskOptions::default()
+        },
+    );
+    let csv_inj = dispatcher.mask_single(
+        &csv_path,
+        &csv_item.clone().with_mask_config(MaskConfig::preserve_format(4, 4, ',')),
+        &catalog,
+        &keys,
+        &MaskOptions {
+            dry_run: true,
+            ..MaskOptions::default()
+        },
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    match csv_dry {
+        MaskOutcome::Masked {
+            resolved_path,
+            replaced_count,
+            warnings,
+            ..
+        } => {
+            assert_eq!(resolved_path, fs::canonicalize(&csv_path).unwrap());
+            assert_eq!(replaced_count, 1);
+            assert_eq!(warnings, []);
+        }
+        other => panic!("expected Masked for CSV dry_run, got {other:?}"),
+    }
+    assert_eq!(csv_inj, MaskOutcome::AbortedCsvDelimiterInjection);
+    assert_eq!(fs::read(&csv_path).unwrap(), csv_bytes);
+
+    // 2. XLSX partial shared-string dry_run preserves warnings & count without writing
+    let xlsx_path = dir.path().join("dry.xlsx");
+    let xlsx_bytes = build_xlsx_with_shared_strings(&[]);
+    fs::write(&xlsx_path, &xlsx_bytes).unwrap();
+    let (xlsx_records, _) = extract_xlsx_records_and_chunks(&xlsx_path);
+    let xlsx_item1 = MaskItem::new(
+        loc(xlsx_records[0][0].locator_segments.clone()),
+        "global.payment.card",
+        keys.key_id,
+        h_card,
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    let xlsx_dry = dispatcher.mask_single(
+        &xlsx_path,
+        &xlsx_item1,
+        &catalog,
+        &keys,
+        &MaskOptions {
+            dry_run: true,
+            ..MaskOptions::default()
+        },
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    match xlsx_dry {
+        MaskOutcome::Masked {
+            resolved_path,
+            replaced_count,
+            warnings,
+            ..
+        } => {
+            assert_eq!(resolved_path, fs::canonicalize(&xlsx_path).unwrap());
+            assert_eq!(replaced_count, 1);
+            assert!(warnings.contains(&MaskWarning::SharedStringStillReferenced {
+                shared_string_index: 1,
+                remaining_refs: 1,
+            }));
+        }
+        other => panic!("expected Masked for XLSX dry_run, got {other:?}"),
+    }
+    assert_eq!(fs::read(&xlsx_path).unwrap(), xlsx_bytes);
+
+    // 3. DOCX signed dry_run aborts when !strip_digital_signatures and succeeds with warning when enabled
+    let doc_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>{card}</w:t></w:r></w:p></w:body></w:document>"#
+    );
+    let root_rels = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/digital-signature/origin" Target="_xmlsignatures/origin.sigs"/>
+</Relationships>"#;
+    let content_types = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/_xmlsignatures/sig1.xml" ContentType="application/vnd.openxmlformats-package.digital-signature-xmlsignature+xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>"#;
+    let signed_docx = build_zip_bytes(&[
+        ("word/document.xml", doc_xml.as_bytes()),
+        ("_rels/.rels", root_rels),
+        ("[Content_Types].xml", content_types),
+        ("_xmlsignatures/sig1.xml", b"<Signature/>"),
+    ]);
+    let docx_path = dir.path().join("signed_dry.docx");
+    fs::write(&docx_path, &signed_docx).unwrap();
+    let docx_item = MaskItem::new(
+        loc(vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("word/document.xml"),
+            },
+            LocatorSegment::FileByteRange { start: 0, end: 19 },
+        ]),
+        "global.payment.card",
+        keys.key_id,
+        h_card,
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    let docx_aborted = dispatcher.mask_single(
+        &docx_path,
+        &docx_item,
+        &catalog,
+        &keys,
+        &MaskOptions {
+            dry_run: true,
+            ..MaskOptions::default()
+        },
+    );
+    let docx_stripped = dispatcher.mask_single(
+        &docx_path,
+        &docx_item,
+        &catalog,
+        &keys,
+        &MaskOptions {
+            dry_run: true,
+            strip_digital_signatures: true,
+            ..MaskOptions::default()
+        },
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert_eq!(docx_aborted, MaskOutcome::AbortedDigitallySigned);
+    match docx_stripped {
+        MaskOutcome::Masked {
+            resolved_path,
+            replaced_count,
+            warnings,
+            ..
+        } => {
+            assert_eq!(resolved_path, fs::canonicalize(&docx_path).unwrap());
+            assert_eq!(replaced_count, 1);
+            assert!(warnings.contains(&MaskWarning::DigitalSignatureStripped));
+        }
+        other => panic!("expected Masked for signed DOCX dry_run, got {other:?}"),
+    }
+    assert_eq!(fs::read(&docx_path).unwrap(), signed_docx);
+}

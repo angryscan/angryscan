@@ -164,7 +164,7 @@ struct ByteReplacement {
 #[allow(clippy::too_many_arguments)]
 fn rewrite_csv_file(
     resolved_source: &Path,
-    temp_file: &mut File,
+    temp_file: Option<&mut File>,
     prefer_tsv: bool,
     prepared: &[PreparedTarget<'_>],
     flat_items: &[(usize, u64, u64)],
@@ -172,7 +172,7 @@ fn rewrite_csv_file(
     truncated: bool,
     options: &MaskOptions<'_>,
 ) -> RewriteResult<(usize, Vec<MaskWarning>)> {
-    if prepared.is_empty() && options.output_path.is_none() {
+    if prepared.is_empty() && (temp_file.is_none() || options.output_path.is_none()) {
         return Ok((0, Vec::new()));
     }
 
@@ -180,9 +180,11 @@ fn rewrite_csv_file(
         fs::read(resolved_source).map_err(|e| Box::new(MaskOutcome::IoError(e.to_string())))?,
     );
     if prepared.is_empty() {
-        temp_file
-            .write_all(&raw_bytes)
-            .map_err(|e| Box::new(MaskOutcome::IoError(e.to_string())))?;
+        if let Some(out_file) = temp_file {
+            out_file
+                .write_all(&raw_bytes)
+                .map_err(|e| Box::new(MaskOutcome::IoError(e.to_string())))?;
+        }
         return Ok((0, Vec::new()));
     }
 
@@ -417,7 +419,7 @@ fn encode_quoted_csv_cell(
 }
 
 fn rewrite_csv_truncated(
-    temp_file: &mut File,
+    temp_file: Option<&mut File>,
     raw_bytes: &[u8],
     encoding: TextEncoding,
     delimiter: u8,
@@ -515,7 +517,7 @@ fn rewrite_single_truncated_field(
 }
 
 fn write_byte_replacements(
-    temp_file: &mut File,
+    mut temp_file: Option<&mut File>,
     raw_bytes: &[u8],
     replacements: &mut [ByteReplacement],
 ) -> RewriteResult<()> {
@@ -525,18 +527,22 @@ fn write_byte_replacements(
         if rep.start < cursor || rep.end > raw_bytes.len() {
             return abort_rewrite(MaskOutcome::AbortedOverlappingLocators);
         }
-        if rep.start > cursor {
-            temp_file
-                .write_all(&raw_bytes[cursor..rep.start])
+        if let Some(out_file) = temp_file.as_deref_mut() {
+            if rep.start > cursor {
+                out_file
+                    .write_all(&raw_bytes[cursor..rep.start])
+                    .map_err(|e| Box::new(MaskOutcome::IoError(e.to_string())))?;
+            }
+            out_file
+                .write_all(&rep.bytes)
                 .map_err(|e| Box::new(MaskOutcome::IoError(e.to_string())))?;
         }
-        temp_file
-            .write_all(&rep.bytes)
-            .map_err(|e| Box::new(MaskOutcome::IoError(e.to_string())))?;
         cursor = rep.end;
     }
-    if cursor < raw_bytes.len() {
-        temp_file
+    if cursor < raw_bytes.len()
+        && let Some(out_file) = temp_file
+    {
+        out_file
             .write_all(&raw_bytes[cursor..])
             .map_err(|e| Box::new(MaskOutcome::IoError(e.to_string())))?;
     }

@@ -19,7 +19,7 @@ pub(crate) fn write_post_scan_csv<W: Write>(
     writer: W,
     options: &PostScanExportOptions<'_>,
 ) -> Result<(), ExportError> {
-    let table = ManifestMetaTable::build(meta, options.packs, &options.localizer);
+    let table = ManifestMetaTable::build(meta, options);
     let mut out = BufWriter::new(writer);
 
     if options.excel_bom {
@@ -62,7 +62,7 @@ fn write_csv_occurrences<W: Write>(
     write_csv_row(out, &headers)?;
 
     for_each_affected_finding(store, |_row, summary, finding| {
-        let resolved = table.resolve(finding.detector_id, &finding.detector_key, options.packs, l);
+        let resolved = table.resolve(finding.detector_id, &finding.detector_key, options);
         let detector_key = if finding.detector_key.is_empty() {
             resolved.key
         } else {
@@ -125,12 +125,7 @@ fn write_csv_distinct<W: Write>(
 
     for item in stream {
         let distinct = item?;
-        let resolved = table.resolve(
-            distinct.detector_id,
-            &distinct.detector_key,
-            options.packs,
-            l,
-        );
+        let resolved = table.resolve(distinct.detector_id, &distinct.detector_key, options);
         let detector_key = if distinct.detector_key.is_empty() {
             resolved.key
         } else {

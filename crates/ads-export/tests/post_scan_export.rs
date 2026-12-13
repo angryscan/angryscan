@@ -1861,3 +1861,48 @@ fn gate8_f2_distinct_reveal_returns_immediately_on_unsupported_detector() {
         Some(RevealExportStatus::UnsupportedDetector)
     );
 }
+
+#[test]
+fn post_scan_export_supports_shared_arc_packs() {
+    let tmp = TempDir::new().unwrap();
+    let gov = test_governor();
+    let (plan, packs) = build_test_plan();
+    let shared_packs: Vec<Arc<Pack>> = packs.into_iter().map(Arc::new).collect();
+
+    let store = ScanStore::create(tmp.path().join("scans"), make_store_config(false), gov).unwrap();
+    let scan_dir = store.scan_dir().to_path_buf();
+    let mut w = store.open_worker_writer(0).unwrap();
+    let f = make_card_finding(
+        1,
+        "file:///tmp/shared_packs.txt",
+        vec![LocatorSegment::FileByteRange { start: 0, end: 19 }],
+        None,
+    );
+    let mut s = ObjectScanSummary::new(1, "file:///tmp/shared_packs.txt", ObjectStatus::Affected);
+    s.occurrence_count = 1;
+    s.distinct_value_count = 1;
+    w.emit_batch(FindingBatch::new(vec![f], vec![s], vec![]))
+        .unwrap();
+    w.flush().unwrap();
+    let _ = plan;
+    store.finalize().unwrap();
+    drop(store);
+
+    let ro = ScanStore::open_readonly(&scan_dir).unwrap();
+    let mut jsonl_buf = Vec::new();
+    export_scan_to_writer(
+        &ro,
+        &mut jsonl_buf,
+        &PostScanExportOptions {
+            format: ExportFormat::Jsonl,
+            group_by: ExportGroupBy::Occurrence,
+            localizer: Localizer::new("ru"),
+            shared_packs: &shared_packs,
+            ..PostScanExportOptions::default()
+        },
+    )
+    .unwrap();
+    let dto: ExportFindingDto =
+        serde_json::from_str(std::str::from_utf8(&jsonl_buf).unwrap().trim()).unwrap();
+    assert_eq!(dto.detector_name, "Банковская карта");
+}

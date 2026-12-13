@@ -993,3 +993,29 @@ fn f3_percent_encode_sarif_uri_preserves_authority_colon_and_at() {
         "http://localhost:8080"
     );
 }
+
+#[test]
+fn streaming_sink_accepts_arc_packs_slice() {
+    let (plan, packs) = build_test_plan();
+    let shared_packs: Vec<Arc<Pack>> = packs.into_iter().map(Arc::new).collect();
+    let gov = test_governor();
+    let (writer, buf) = SharedBufferWriter::new();
+    let sink = StreamingExportSink::new_with_packs(
+        Box::new(writer),
+        &plan,
+        &shared_packs,
+        gov,
+        StreamingExportConfig {
+            format: StreamExportFormat::Sarif,
+            localizer: Localizer::new("ru"),
+            ..StreamingExportConfig::default()
+        },
+    )
+    .unwrap();
+    sink.finalize().unwrap();
+    let sarif: serde_json::Value = serde_json::from_slice(&buf.lock().unwrap()).unwrap();
+    assert_eq!(
+        sarif["runs"][0]["tool"]["driver"]["rules"][0]["shortDescription"]["text"],
+        "Банковская карта"
+    );
+}

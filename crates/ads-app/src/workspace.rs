@@ -146,8 +146,8 @@ impl WorkspaceOpenOptions {
 pub struct LoadedPlanState {
     /// Compiled immutable [`DetectionPlan`] matching `packs`, `profile`, and `plan_fingerprint`.
     pub plan: Arc<DetectionPlan>,
-    /// Export-ready owned [`Pack`] instances matching the active compiled [`DetectionPlan`].
-    pub packs: Arc<Vec<Pack>>,
+    /// Shared [`Arc<Pack>`] instances matching the active compiled [`DetectionPlan`] (zero duplicate load).
+    pub packs: Arc<Vec<Arc<Pack>>>,
     /// Filesystem paths from which `packs` were loaded.
     pub source_paths: Vec<PathBuf>,
     /// Discovery origin tier that supplied `packs`.
@@ -355,7 +355,7 @@ impl Workspace {
 
     /// Returns the currently loaded `.adspack` containers for localized reporting/export.
     #[must_use]
-    pub fn packs(&self) -> Arc<Vec<Pack>> {
+    pub fn packs(&self) -> Arc<Vec<Arc<Pack>>> {
         Arc::clone(&self.state_swap.load().packs)
     }
 
@@ -425,10 +425,30 @@ impl Workspace {
         Ok(next_state)
     }
 
-    /// Hot-reloads using a profile selector (`<id>` or `.toml` path).
+    /// Hot-reloads using a profile selector (`<id>` or `.toml` path), recompiling the plan
+    /// from the already-loaded [`Arc<Pack>`] instances without re-reading `.adspack` files from disk.
     pub fn reload_profile(&self, profile_selector: &str) -> Result<Arc<LoadedPlanState>, AppError> {
+        let _guard = self
+            .reload_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let profile = self.store.load_profile(profile_selector)?;
-        self.reload_plan(None, Some(profile))
+        let current = self.state_swap.load_full();
+        let state = build_plan_from_shared_packs(
+            Arc::clone(&current.packs),
+            current.source_paths.clone(),
+            current.origin,
+            current.untrusted_packs_allowed,
+            current.untrusted_pack_ids.clone(),
+            current.warnings.clone(),
+            &self.host_capabilities,
+            profile,
+        )?;
+        let next_state = Arc::new(state);
+        let next_plan = Arc::clone(&next_state.plan);
+        self.state_swap.store(Arc::clone(&next_state));
+        self.plan_swap.store(next_plan);
+        Ok(next_state)
     }
 
     fn reload_inner(
@@ -507,13 +527,6 @@ fn compile_plan_and_state(
     host_capabilities: &BTreeSet<String>,
     profile: ScanProfileConfig,
 ) -> Result<LoadedPlanState, AppError> {
-    let loaded = store.load_packs(discovery)?;
-    let export_packs = if loaded.source_paths.is_empty() {
-        Vec::new()
-    } else {
-        load_packs_for_export(store, discovery, &loaded.source_paths)?
-    };
-
     let LoadedPacks {
         packs,
         source_paths,
@@ -521,11 +534,37 @@ fn compile_plan_and_state(
         untrusted_packs_allowed,
         untrusted_pack_ids,
         warnings,
-    } = loaded;
+    } = store.load_packs(discovery)?;
 
-    let sources: Vec<(PackSourceKind, Arc<Pack>)> = packs
-        .into_iter()
-        .map(|pack| (PackSourceKind::External, Arc::new(pack)))
+    let shared_packs: Arc<Vec<Arc<Pack>>> =
+        Arc::new(packs.into_iter().map(Arc::new).collect());
+
+    build_plan_from_shared_packs(
+        shared_packs,
+        source_paths,
+        origin,
+        untrusted_packs_allowed,
+        untrusted_pack_ids,
+        warnings,
+        host_capabilities,
+        profile,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_plan_from_shared_packs(
+    shared_packs: Arc<Vec<Arc<Pack>>>,
+    source_paths: Vec<PathBuf>,
+    origin: PackDiscoveryOrigin,
+    untrusted_packs_allowed: bool,
+    untrusted_pack_ids: Vec<String>,
+    warnings: Vec<PackLoadWarning>,
+    host_capabilities: &BTreeSet<String>,
+    profile: ScanProfileConfig,
+) -> Result<LoadedPlanState, AppError> {
+    let sources: Vec<(PackSourceKind, Arc<Pack>)> = shared_packs
+        .iter()
+        .map(|pack| (PackSourceKind::External, Arc::clone(pack)))
         .collect();
 
     let plan_options = plan_options_for_sources(&profile, &sources, host_capabilities)?;
@@ -539,7 +578,7 @@ fn compile_plan_and_state(
 
     Ok(LoadedPlanState {
         plan,
-        packs: Arc::new(export_packs),
+        packs: shared_packs,
         source_paths,
         origin,
         untrusted_packs_allowed,
@@ -550,26 +589,4 @@ fn compile_plan_and_state(
         scan_profile,
         plan_fingerprint,
     })
-}
-
-fn load_packs_for_export(
-    store: &WorkspaceStore,
-    discovery: &PackDiscoveryOptions,
-    source_paths: &[PathBuf],
-) -> Result<Vec<Pack>, AppError> {
-    let trust_store = store.build_trust_store(&discovery.explicit_pubkeys)?;
-    let mut out = Vec::with_capacity(source_paths.len());
-    for path in source_paths {
-        let pack = if discovery.allow_untrusted_packs {
-            Pack::load_file_allow_untrusted(path, &trust_store, &discovery.limits)
-        } else {
-            Pack::load_file(path, &trust_store, &discovery.limits)
-        }
-        .map_err(|err| ConfigError::Pack {
-            path: Some(path.clone()),
-            source: err,
-        })?;
-        out.push(pack);
-    }
-    Ok(out)
 }

@@ -16,7 +16,8 @@ pub mod workspace;
 pub use error::AppError;
 pub use export::{ExportScanOptions, ExportService, StreamingSinkOptions};
 pub use fingerprint::{
-    compute_plan_fingerprint, detector_manifest_from_plan, plan_options_from_profile,
+    compute_plan_fingerprint, compute_profile_plan_fingerprint, detector_manifest_from_plan,
+    plan_options_for_sources, plan_options_from_profile,
 };
 pub use mask::{
     MaskMode, MaskObjectDisposition, MaskObjectResult, MaskRequestOptions, MaskScanReport,

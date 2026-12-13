@@ -270,7 +270,7 @@ pub(crate) fn write_post_scan_sarif<W: Write>(
     writer: W,
     options: &PostScanExportOptions<'_>,
 ) -> Result<(), ExportError> {
-    let table = ManifestMetaTable::build(meta, options.packs, &options.localizer);
+    let table = ManifestMetaTable::build(meta, options);
     let mut out = BufWriter::new(writer);
 
     write_sarif_stream_prefix(&mut out, &options.tool_version, table.sarif_rules())?;
@@ -310,12 +310,7 @@ pub(crate) fn write_post_scan_sarif<W: Write>(
             if has_results {
                 out.write_all(b",")?;
             }
-            let resolved = table.resolve(
-                finding.detector_id,
-                &finding.detector_key,
-                options.packs,
-                &options.localizer,
-            );
+            let resolved = table.resolve(finding.detector_id, &finding.detector_key, options);
             let detector_key = if finding.detector_key.is_empty() {
                 resolved.key
             } else {

@@ -17,7 +17,7 @@ pub(crate) fn write_post_scan_jsonl<W: Write>(
     writer: W,
     options: &PostScanExportOptions<'_>,
 ) -> Result<(), ExportError> {
-    let table = ManifestMetaTable::build(meta, options.packs, &options.localizer);
+    let table = ManifestMetaTable::build(meta, options);
     let mut out = BufWriter::new(writer);
 
     match options.group_by {

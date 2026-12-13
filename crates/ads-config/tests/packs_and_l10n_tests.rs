@@ -389,6 +389,14 @@ fn fluent_detector_localization_uses_runtime_pack_api() {
     assert_eq!(loc_de.detector_name(&loaded.packs, "ru.inn_12"), "Russian INN (12 digits)");
     assert_eq!(loc_en.detector_name(&loaded.packs, "missing.detector"), "missing.detector");
     assert_eq!(loc_en.detector_description(&loaded.packs, "missing.detector"), None);
+
+    let shared_packs: Vec<std::sync::Arc<ads_pack::Pack>> =
+        loaded.packs.into_iter().map(std::sync::Arc::new).collect();
+    assert_eq!(loc_ru.detector_name(&shared_packs, "ru.inn_12"), "ИНН (12 цифр)");
+    assert_eq!(
+        loc_ru.detector_description(&shared_packs, "ru.inn_12").as_deref(),
+        Some("Российский ИНН физлица")
+    );
 }
 
 #[test]

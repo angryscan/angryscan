@@ -137,7 +137,7 @@ pub(crate) fn write_post_scan_html<W: Write>(
 ) -> Result<(), ExportError> {
     let l = &options.localizer;
     let ru = is_ru_locale(l);
-    let table = ManifestMetaTable::build(meta, options.packs, l);
+    let table = ManifestMetaTable::build(meta, options);
     let (sev_counts, det_counts) = collect_chart_counts(store, &table, options)?;
     let mut out = BufWriter::new(writer);
 
@@ -157,7 +157,6 @@ fn collect_chart_counts(
     table: &ManifestMetaTable,
     options: &PostScanExportOptions<'_>,
 ) -> Result<([u64; 4], BTreeMap<String, u64>), ExportError> {
-    let l = &options.localizer;
     let mut sev_counts = [0u64; 4];
     let mut det_counts: BTreeMap<String, u64> = BTreeMap::new();
     for_each_affected_finding(store, |_row, _obj_sum, finding| {
@@ -168,7 +167,7 @@ fn collect_chart_counts(
             Severity::Low => 3,
         };
         sev_counts[slot] = sev_counts[slot].saturating_add(1);
-        let resolved = table.resolve(finding.detector_id, &finding.detector_key, options.packs, l);
+        let resolved = table.resolve(finding.detector_id, &finding.detector_key, options);
         *det_counts.entry(resolved.name).or_insert(0) += 1;
         Ok(())
     })?;
@@ -485,7 +484,7 @@ fn write_html_findings_table<W: Write>(
     out.write_all(b"</tr></thead><tbody>")?;
 
     for_each_affected_finding(store, |_row, obj_sum, finding| {
-        let resolved = table.resolve(finding.detector_id, &finding.detector_key, options.packs, l);
+        let resolved = table.resolve(finding.detector_id, &finding.detector_key, options);
         let sev = localized_severity(l, finding.severity);
         let locator_str = format_locator(&finding.locator);
         let context = finding.sanitized_context.as_deref().unwrap_or("");

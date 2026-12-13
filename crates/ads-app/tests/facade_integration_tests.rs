@@ -15,8 +15,8 @@ use ads_app::{
     ResumeScanOptions, RevealContextOptions, RevealContextOutcome, ScanEvent, ScanLifecycleState,
     ScanOutputTarget, ScanProfile, ScanProfileConfig, ScanSource, Severity, SpanVerifyStatus, StartScanOptions, StreamExportFormat, StreamingSinkOptions, TrustConfig,
     UserSignature, Workspace, WorkspaceOpenOptions, WorkspaceStore, compute_plan_fingerprint,
-    parse_file_uri_to_path, plan_batch_output_paths, resolve_single_out_path, resume_scan,
-    start_scan,
+    compute_profile_plan_fingerprint, parse_file_uri_to_path, plan_batch_output_paths,
+    plan_options_for_sources, resolve_single_out_path, resume_scan, start_scan,
 };
 use ads_config::{UserSigBoundarySetting, UserSignatureConfig};
 use ads_extract::ZipWriter;
@@ -839,12 +839,27 @@ fn mask_service_dry_run_out_multi_root_collision_inplace_and_signed_docx() {
     let scan_dir = scan_out.scan_dir.expect("scan_dir");
     let mask_svc = ws.mask_service();
 
-    // 1. DryRun: untouched files + zero RemediationEvent in WAL
+    // 1. DryRun: untouched files + zero RemediationEvent in WAL + real canonical resolved_path (no /tmp preview)
     let dry_report = mask_svc
         .mask_scan(&scan_ulid, &MaskRequestOptions::new(MaskMode::DryRun))
         .expect("dry run");
     assert_eq!(dry_report.masked_objects, 2);
     assert_eq!(dry_report.remediation_events_recorded, 0);
+    for obj in &dry_report.objects {
+        assert!(obj.output_path.is_none());
+        let expected_canon = fs::canonicalize(&obj.source_path).unwrap();
+        match &obj.disposition {
+            ads_app::MaskObjectDisposition::Processed(MaskOutcome::Masked {
+                resolved_path,
+                replaced_count,
+                ..
+            }) => {
+                assert_eq!(resolved_path, &expected_canon);
+                assert_eq!(*replaced_count, 1);
+            }
+            other => panic!("expected Masked dry run outcome, got {other:?}"),
+        }
+    }
     assert_eq!(fs::read_to_string(&file_a).unwrap(), orig_a);
     assert_eq!(fs::read_to_string(&file_b).unwrap(), orig_b);
     let store_ro = ScanStore::open_readonly(&scan_dir).expect("ro");
@@ -1476,6 +1491,19 @@ fn profile_disabled_categories_and_min_severity_filter_plan_and_fingerprint() {
     assert!(state_high.plan.find_detector("test.low_fin").is_none());
     assert!(state_high.plan.find_detector("user.low").is_none());
     assert!(state_high.plan.find_detector("user.crit").is_some());
+
+    let sources: Vec<(PackSourceKind, Arc<Pack>)> = state_high
+        .packs
+        .iter()
+        .map(|p| (PackSourceKind::External, Arc::clone(p)))
+        .collect();
+    let recomputed_opts =
+        plan_options_for_sources(&state_high.profile, &sources, &BTreeSet::new())
+            .expect("plan_options_for_sources");
+    assert_eq!(
+        compute_profile_plan_fingerprint(&state_high.plan, &recomputed_opts, &state_high.profile),
+        state_high.plan_fingerprint
+    );
 }
 
 #[test]
@@ -1620,4 +1648,103 @@ fn latest_completed_incremental_skips_mismatched_plan_fingerprint() {
     .expect("wait second");
     assert_eq!(second.summary.affected_objects, 1);
     assert_eq!(second.summary.stats.skipped_pre_scan.count, 0);
+}
+
+#[test]
+fn workspace_shares_single_arc_pack_and_reload_profile_avoids_disk_reread() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("ws");
+    let sk = signing_key(16);
+    let ws = setup_workspace_with_pack(
+        &ws_dir,
+        &sk,
+        "both.adspack",
+        "pack.both",
+        &[make_inn_detector(), make_card_detector()],
+    );
+
+    let packs_before = ws.packs();
+    let plan_before = ws.plan();
+    assert_eq!(packs_before.len(), 1);
+    assert!(!plan_before.detectors().is_empty());
+    assert!(Arc::ptr_eq(
+        &packs_before[0],
+        &plan_before.detectors()[0].source_pack
+    ));
+
+    // Delete the .adspack file from disk after Workspace::open; reload_profile must still
+    // recompile the DetectionPlan from the already-loaded Arc<Pack> without reading disk.
+    fs::remove_file(ws.paths().packs_dir().join("both.adspack")).expect("remove pack file");
+    let new_profile = ScanProfileConfig {
+        id: String::from("only_inn"),
+        disabled_detectors: vec![String::from("global.payment.card")],
+        ..ScanProfileConfig::default()
+    };
+    ws.store().save_profile(&new_profile).expect("save profile");
+    let reloaded = ws.reload_profile("only_inn").expect("reload profile without disk pack");
+    assert!(reloaded.plan.find_detector("test.inn").is_some());
+    assert!(reloaded.plan.find_detector("global.payment.card").is_none());
+    assert!(Arc::ptr_eq(&packs_before[0], &reloaded.packs[0]));
+    assert!(Arc::ptr_eq(
+        &reloaded.packs[0],
+        &reloaded.plan.detectors()[0].source_pack
+    ));
+}
+
+#[test]
+fn mask_scan_out_preflight_filters_no_matches_without_buffering_all_items() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("ws");
+    let scan_root = tmp.path().join("data");
+    fs::create_dir_all(&scan_root).expect("mkdir");
+
+    let inn_file = scan_root.join("inn_only.txt");
+    let card_file = scan_root.join("card_only.txt");
+    fs::write(&inn_file, "inn 770708389312\n").expect("write inn");
+    fs::write(&card_file, "card 4276-3800-1234-5679\n").expect("write card");
+
+    let sk = signing_key(17);
+    let ws = setup_workspace_with_pack(
+        &ws_dir,
+        &sk,
+        "both.adspack",
+        "pack.both",
+        &[make_inn_detector(), make_card_detector()],
+    );
+
+    let out = start_scan(
+        &ws,
+        ScanSource::fs_paths(vec![scan_root]),
+        StartScanOptions::default(),
+    )
+    .expect("start")
+    .wait()
+    .expect("wait");
+    let scan_ulid = out.scan_ulid.expect("scan_ulid");
+
+    let out_dir = tmp.path().join("filtered_out");
+    let mut opts = MaskRequestOptions::new(MaskMode::Out {
+        path: out_dir.clone(),
+        force: false,
+    });
+    opts.detector_keys = vec![String::from("test.inn")];
+
+    let report = ws.mask_service().mask_scan(&scan_ulid, &opts).expect("mask_scan");
+    assert_eq!(report.masked_objects, 1);
+    assert_eq!(report.no_match_objects, 1);
+    assert_eq!(report.objects.len(), 2);
+
+    let inn_res = report
+        .objects
+        .iter()
+        .find(|r| r.source_path == inn_file)
+        .expect("inn result");
+    let card_res = report
+        .objects
+        .iter()
+        .find(|r| r.source_path == card_file)
+        .expect("card result");
+    assert!(inn_res.output_path.as_ref().is_some_and(|p| p.is_file()));
+    assert!(card_res.output_path.is_none());
+    assert_eq!(card_res.disposition, ads_app::MaskObjectDisposition::NoMatches);
 }

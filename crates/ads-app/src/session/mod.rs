@@ -1,0 +1,1194 @@
+//! Reactive scan session coordinator (`ScanSession`) with `pause`/`resume`/`cancel`/`wait`
+//! and pull + push telemetry (`ScanProgressSnapshot` + `ScanEvent` without busy-loop).
+
+mod events;
+mod sink;
+mod types;
+
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use ads_config::ScanIndexEntry;
+use ads_export::StreamingExportSink;
+use ads_extract::ExtractorRegistry;
+use ads_flow::{
+    ContextStorePolicy, DataSource, FsDataSource, FsDiscoveryConfig, PipelineConfig, PipelineError,
+    ScanPipeline, StdinDataSource, STDIN_SOURCE_URI,
+};
+use ads_mem::{AntiBombLimits, MemoryGovernor, MemoryProfile};
+use ads_reveal::KeyLookup;
+use ads_sink::{
+    IncrementalBaseline, ResultSink, ScanLifecycleState, ScanProgressSnapshot, ScanSummary,
+    TelemetryTracker,
+};
+use ads_types::{IncludeRawValues, ReadPlan, Severity};
+use crossbeam_channel::{Receiver, Sender, bounded};
+
+use crate::error::AppError;
+use crate::fingerprint::detector_manifest_from_plan;
+use crate::workspace::Workspace;
+
+use events::{EVENT_CHANNEL_CAPACITY, EventSubscribers, ObserverArgs, run_event_observer};
+use sink::{CoordinatedSink, StoreCreateParams, build_sinks};
+use types::DEFAULT_EVENT_TICK_INTERVAL;
+
+pub use types::{
+    IncrementalMode, ResumeScanOptions, ScanEvent, ScanOutputTarget, ScanRunOutcome, ScanSource,
+    StartScanOptions,
+};
+
+/// Active reactive scan session running [`ScanPipeline`] on a dedicated coordinator OS thread.
+pub struct ScanSession {
+    scan_ulid: Option<String>,
+    scan_dir: Option<PathBuf>,
+    telemetry: Arc<TelemetryTracker>,
+    cancel_flag: Arc<AtomicBool>,
+    pause_flag: Arc<AtomicBool>,
+    events: Arc<Mutex<EventSubscribers>>,
+    observer_wake: Option<Sender<()>>,
+    coordinator: Option<JoinHandle<Result<ScanRunOutcome, AppError>>>,
+    observer: Option<JoinHandle<()>>,
+}
+
+impl Drop for ScanSession {
+    fn drop(&mut self) {
+        if self.coordinator.is_some() {
+            self.cancel_flag.store(true, Ordering::Release);
+            if let Some(wake_tx) = self.observer_wake.take() {
+                let _ = wake_tx.try_send(());
+            }
+            if let Some(handle) = self.coordinator.take() {
+                let _ = handle.join();
+            }
+            if let Some(observer) = self.observer.take() {
+                let _ = observer.join();
+            }
+        }
+    }
+}
+
+impl fmt::Debug for ScanSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScanSession")
+            .field("scan_ulid", &self.scan_ulid)
+            .field("scan_dir", &self.scan_dir)
+            .field("cancel_requested", &self.cancel_flag.load(Ordering::Relaxed))
+            .field("pause_requested", &self.pause_flag.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl ScanSession {
+    /// Returns the scan ULID when persisted in `ScanStore`, or `None` for streaming-only scans.
+    #[must_use]
+    pub fn scan_ulid(&self) -> Option<&str> {
+        self.scan_ulid.as_deref()
+    }
+
+    /// Returns the scan directory (`<workspace>/scans/<scan_ulid>/`) when backed by `ScanStore`.
+    #[must_use]
+    pub fn scan_dir(&self) -> Option<&PathBuf> {
+        self.scan_dir.as_ref()
+    }
+
+    /// Pull API returning an up-to-date [`ScanProgressSnapshot`] directly from [`TelemetryTracker`].
+    #[must_use]
+    pub fn progress_snapshot(&self) -> ScanProgressSnapshot {
+        self.telemetry.snapshot()
+    }
+
+    /// Push API subscribing to bounded [`ScanEvent`] notifications without busy-looping.
+    ///
+    /// Immediately replays `Started` (and the terminal event if the session has already finished).
+    #[must_use]
+    pub fn subscribe_events(&self) -> Receiver<ScanEvent> {
+        let (tx, rx) = bounded(EVENT_CHANNEL_CAPACITY);
+        let mut guard = self
+            .events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(started) = &guard.started_event {
+            let _ = tx.try_send(started.clone());
+        }
+        if let Some(terminal) = &guard.terminal_event {
+            let _ = tx.try_send(terminal.clone());
+        } else {
+            guard.senders.push(tx);
+        }
+        rx
+    }
+
+    /// Requests cooperative graceful pause (`pause_signal = true`).
+    ///
+    /// Call [`Self::wait`] to await the pipeline reaching [`ScanLifecycleState::Paused`],
+    /// syncing the WAL, and updating `scans/index.json`.
+    pub fn pause(&self) {
+        self.pause_flag.store(true, Ordering::Release);
+    }
+
+    /// Requests cooperative cancellation (`cancel = true`).
+    pub fn cancel(&self) {
+        self.cancel_flag.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` if the coordinator thread has finished execution.
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        self.coordinator
+            .as_ref()
+            .is_none_or(JoinHandle::is_finished)
+    }
+
+    /// Detaches the session so coordinator and observer threads continue running in the
+    /// background without cancelling when [`ScanSession`] is dropped.
+    pub fn detach(mut self) {
+        self.coordinator = None;
+        self.observer = None;
+        self.observer_wake = None;
+    }
+
+    /// Waits for the coordinator thread (and event observer) to complete and returns [`ScanRunOutcome`].
+    pub fn wait(mut self) -> Result<ScanRunOutcome, AppError> {
+        let coord_res = match self.coordinator.take() {
+            Some(handle) => handle.join().map_err(|_| AppError::CoordinatorPanicked)?,
+            None => {
+                return Err(AppError::InvalidInput(String::from(
+                    "ScanSession::wait called more than once",
+                )));
+            }
+        };
+        self.observer_wake = None;
+        if let Some(observer) = self.observer.take() {
+            let _ = observer.join();
+        }
+        coord_res
+    }
+}
+
+fn build_governor(
+    workspace: &Workspace,
+    memory_override: Option<MemoryProfile>,
+    anti_bomb_override: Option<AntiBombLimits>,
+) -> (MemoryProfile, Arc<MemoryGovernor>) {
+    let memory_profile =
+        memory_override.unwrap_or_else(|| workspace.config().memory_profile.to_memory_profile());
+    let base = MemoryGovernor::from_system(memory_profile);
+    let governor = match anti_bomb_override {
+        Some(limits) => Arc::new(base.with_anti_bomb_limits(limits)),
+        None => Arc::new(base),
+    };
+    (memory_profile, governor)
+}
+
+fn resolve_scan_source(
+    source: ScanSource,
+) -> Result<(Box<dyn DataSource + Send>, Vec<String>), AppError> {
+    match source {
+        ScanSource::Fs(fs_cfg) => {
+            let labels = canonical_target_labels(&fs_cfg.roots);
+            Ok((Box::new(FsDataSource::new(fs_cfg)?), labels))
+        }
+        ScanSource::Stdin => Ok((
+            Box::new(StdinDataSource::from_stdin()),
+            vec![String::from(STDIN_SOURCE_URI)],
+        )),
+        ScanSource::Reader(reader) => Ok((
+            Box::new(StdinDataSource::from_boxed_reader(reader)),
+            vec![String::from(STDIN_SOURCE_URI)],
+        )),
+        ScanSource::Custom { source, targets } => Ok((source, targets)),
+    }
+}
+
+fn resolve_resume_source(
+    scan_ulid: &str,
+    options: &mut ResumeScanOptions,
+    stored_labels: Vec<String>,
+) -> Result<(Box<dyn DataSource + Send>, Vec<String>), AppError> {
+    if let Some(custom) = options.custom_source.take() {
+        return Ok((custom, stored_labels));
+    }
+    if let Some(fs_cfg) = options.fs_discovery_override.take() {
+        let labels = canonical_target_labels(&fs_cfg.roots);
+        return Ok((Box::new(FsDataSource::new(fs_cfg)?), labels));
+    }
+    if let Some(roots) = options.targets_override.take() {
+        let labels = canonical_target_labels(&roots);
+        return Ok((
+            Box::new(FsDataSource::new(FsDiscoveryConfig::new(roots))?),
+            labels,
+        ));
+    }
+    if stored_labels.is_empty() {
+        return Err(AppError::InvalidInput(format!(
+            "scan '{scan_ulid}' has no recorded targets to resume; supply targets_override"
+        )));
+    }
+    if stored_labels.iter().any(|t| t == STDIN_SOURCE_URI) {
+        return Err(AppError::InvalidInput(format!(
+            "scan '{scan_ulid}' originated from stdin and cannot be resumed"
+        )));
+    }
+    let roots: Vec<PathBuf> = stored_labels.iter().map(PathBuf::from).collect();
+    Ok((
+        Box::new(FsDataSource::new(FsDiscoveryConfig::new(roots))?),
+        stored_labels,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_pipeline_config(
+    memory_profile: MemoryProfile,
+    governor: &MemoryGovernor,
+    scan_profile: ads_detect::ScanProfile,
+    read_plan: ReadPlan,
+    include_raw_bool: bool,
+    context_radius: Option<usize>,
+    object_stall_timeout: Option<Duration>,
+    master_key: [u8; 32],
+    pause_flag: &Arc<AtomicBool>,
+    epoch: u32,
+    resume_state: Option<ads_sink::ResumeState>,
+    retry_errors: bool,
+    plan_fingerprint: [u8; 32],
+    incremental_baseline: Option<IncrementalBaseline>,
+    io_threads_override: Option<usize>,
+    cpu_threads_override: Option<usize>,
+) -> PipelineConfig {
+    let include_raw_values = if include_raw_bool {
+        IncludeRawValues::Enabled
+    } else {
+        IncludeRawValues::Disabled
+    };
+    let context_store_policy = match context_radius {
+        Some(radius_chars) => ContextStorePolicy::SanitizedAllFindings { radius_chars },
+        None => ContextStorePolicy::Off,
+    };
+    PipelineConfig {
+        io_threads: io_threads_override.unwrap_or_else(|| governor.plan().io_threads),
+        cpu_threads: cpu_threads_override.unwrap_or_else(|| governor.plan().cpu_threads),
+        memory_profile,
+        scan_profile,
+        read_plan,
+        include_raw_values,
+        context_store_policy,
+        master_key,
+        anti_bomb_limits: governor.quota_guard().limits(),
+        object_stall_timeout,
+        pause_signal: Some(Arc::clone(pause_flag)),
+        epoch,
+        resume_state,
+        retry_errors,
+        plan_fingerprint,
+        incremental_baseline,
+        ..PipelineConfig::default()
+    }
+}
+
+/// Starts a new scan session in a background coordinator thread using the active [`Workspace`] state.
+pub fn start_scan(
+    workspace: &Workspace,
+    source: ScanSource,
+    options: StartScanOptions,
+) -> Result<ScanSession, AppError> {
+    let plan_state = workspace.plan_state();
+    let plan = Arc::clone(&plan_state.plan);
+    let profile = &plan_state.profile;
+    let plan_fingerprint = plan_state.plan_fingerprint;
+
+    let (memory_profile, governor) =
+        build_governor(workspace, options.memory_profile, options.anti_bomb_limits);
+
+    let read_plan = options.read_plan.unwrap_or_else(|| {
+        let window_size = profile
+            .fast_scan_sample_bytes
+            .map_or(65_536, |total| (total / 8).max(4096));
+        profile.read_plan.to_read_plan(1, 8, window_size)
+    });
+    let include_raw_bool = options
+        .include_raw_values
+        .unwrap_or(profile.include_raw_values);
+    let context_radius = options
+        .store_context_radius
+        .or(profile.store_context_radius);
+    let object_stall_timeout = options
+        .object_stall_timeout
+        .or_else(|| profile.stall_timeout_secs.map(Duration::from_secs));
+
+    let incremental_baseline =
+        resolve_incremental_baseline(workspace, &options.incremental, plan_fingerprint)?;
+    let (boxed_source, target_labels) = resolve_scan_source(source)?;
+
+    let telemetry = Arc::new(TelemetryTracker::new());
+    let master_key = workspace.active_key();
+    let (store, streaming_sink) = build_sinks(
+        workspace,
+        options.output,
+        &plan,
+        &plan_state.packs,
+        &governor,
+        &telemetry,
+        StoreCreateParams {
+            scan_ulid: options.scan_ulid,
+            started_at_ns: now_unix_ns(),
+            key_id: *master_key.key_id(),
+            plan_fingerprint,
+            read_plan,
+            scan_profile_id: profile.id.clone(),
+            include_raw_bool,
+            distinct_spill_threshold_bytes: options.distinct_spill_threshold_bytes,
+            detector_manifest: detector_manifest_from_plan(&plan),
+            untrusted_packs_allowed: plan_state.untrusted_packs_allowed,
+            untrusted_pack_ids: plan_state.untrusted_pack_ids.clone(),
+        },
+    )?;
+
+    if let Some(ref s) = store {
+        workspace
+            .store()
+            .register_scan(index_entry_from_meta(&s.meta(), target_labels.clone()))?;
+    }
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let pause_flag = Arc::new(AtomicBool::new(false));
+    let pipeline_config = build_pipeline_config(
+        memory_profile,
+        &governor,
+        plan_state.scan_profile,
+        read_plan,
+        include_raw_bool,
+        context_radius,
+        object_stall_timeout,
+        *master_key.as_bytes(),
+        &pause_flag,
+        0,
+        None,
+        false,
+        plan_fingerprint,
+        incremental_baseline,
+        options.io_threads,
+        options.cpu_threads,
+    );
+
+    Ok(spawn_session(SpawnSessionArgs {
+        workspace_store: workspace.store().clone(),
+        source: boxed_source,
+        target_labels,
+        plan,
+        governor,
+        telemetry,
+        store,
+        streaming_sink,
+        pipeline_config,
+        cancel_flag,
+        pause_flag,
+        tick_interval: normalize_tick_interval(options.event_tick_interval),
+    }))
+}
+
+/// Reopens an existing `Paused` (or interrupted) scan and launches a resumed [`ScanSession`].
+pub fn resume_scan(
+    workspace: &Workspace,
+    scan_ulid: &str,
+    mut options: ResumeScanOptions,
+) -> Result<ScanSession, AppError> {
+    let scan_dir = workspace.scan_dir(scan_ulid)?;
+    let plan_state = workspace.plan_state();
+    let plan = Arc::clone(&plan_state.plan);
+    let profile = &plan_state.profile;
+
+    let pre_meta = ads_store::ScanMeta::read(&scan_dir)?;
+    if pre_meta.plan_fingerprint != plan_state.plan_fingerprint {
+        return Err(AppError::InvalidInput(format!(
+            "cannot resume scan '{scan_ulid}': workspace plan fingerprint changed since pause"
+        )));
+    }
+
+    let master_key = workspace
+        .key_registry()
+        .lookup_key(&pre_meta.key_id)
+        .ok_or_else(|| {
+            AppError::InvalidInput(format!(
+                "master key for scan '{scan_ulid}' is not available in workspace KeyStore"
+            ))
+        })?;
+
+    let stored_labels = workspace
+        .store()
+        .get_scan(scan_ulid)?
+        .map(|e| e.targets)
+        .unwrap_or_default();
+    let (boxed_source, effective_labels) =
+        resolve_resume_source(scan_ulid, &mut options, stored_labels)?;
+
+    let (memory_profile, governor) =
+        build_governor(workspace, options.memory_profile, options.anti_bomb_limits);
+
+    let telemetry = Arc::new(TelemetryTracker::new());
+    let store = Arc::new(ads_store::ScanStore::open_for_resume_with_telemetry(
+        &scan_dir,
+        Arc::clone(&governor),
+        Arc::clone(&telemetry),
+    )?);
+
+    let meta = store.meta();
+    workspace
+        .store()
+        .upsert_scan(index_entry_from_meta(&meta, effective_labels.clone()))?;
+
+    let resume_state = store.export_resume_state();
+    let epoch = store.epoch();
+    let context_radius = options
+        .store_context_radius
+        .or(profile.store_context_radius);
+    let object_stall_timeout = options
+        .object_stall_timeout
+        .or_else(|| profile.stall_timeout_secs.map(Duration::from_secs));
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let pause_flag = Arc::new(AtomicBool::new(false));
+    let pipeline_config = build_pipeline_config(
+        memory_profile,
+        &governor,
+        plan_state.scan_profile,
+        meta.read_plan,
+        meta.include_raw_values,
+        context_radius,
+        object_stall_timeout,
+        *master_key.as_bytes(),
+        &pause_flag,
+        epoch,
+        Some(resume_state),
+        options.retry_errors,
+        meta.plan_fingerprint,
+        None,
+        options.io_threads,
+        options.cpu_threads,
+    );
+
+    Ok(spawn_session(SpawnSessionArgs {
+        workspace_store: workspace.store().clone(),
+        source: boxed_source,
+        target_labels: effective_labels,
+        plan,
+        governor,
+        telemetry,
+        store: Some(store),
+        streaming_sink: None,
+        pipeline_config,
+        cancel_flag,
+        pause_flag,
+        tick_interval: normalize_tick_interval(options.event_tick_interval),
+    }))
+}
+
+struct SpawnSessionArgs {
+    workspace_store: ads_config::WorkspaceStore,
+    source: Box<dyn DataSource + Send>,
+    target_labels: Vec<String>,
+    plan: Arc<ads_detect::DetectionPlan>,
+    governor: Arc<MemoryGovernor>,
+    telemetry: Arc<TelemetryTracker>,
+    store: Option<Arc<ads_store::ScanStore>>,
+    streaming_sink: Option<Arc<StreamingExportSink>>,
+    pipeline_config: PipelineConfig,
+    cancel_flag: Arc<AtomicBool>,
+    pause_flag: Arc<AtomicBool>,
+    tick_interval: Duration,
+}
+
+fn spawn_session(args: SpawnSessionArgs) -> ScanSession {
+    let scan_ulid = args.store.as_ref().map(|s| s.meta().scan_ulid);
+    let scan_dir = args.store.as_ref().map(|s| s.scan_dir().to_path_buf());
+    let epoch = args.pipeline_config.epoch;
+
+    let started = ScanEvent::Started {
+        scan_ulid: scan_ulid.clone(),
+        epoch,
+    };
+    let events = Arc::new(Mutex::new(EventSubscribers {
+        started_event: Some(started),
+        terminal_event: None,
+        senders: Vec::new(),
+    }));
+
+    let (done_tx, done_rx) = bounded::<ScanEvent>(1);
+    let (wake_tx, wake_rx) = bounded::<()>(1);
+
+    let observer_events = Arc::clone(&events);
+    let observer_telemetry = Arc::clone(&args.telemetry);
+    let observer_store = args.store.clone();
+    let observer_scan_ulid = scan_ulid.clone();
+    let initial_generation = observer_store
+        .as_deref()
+        .map_or(0, |s| s.live_index_snapshot().generation);
+    let tick_interval = args.tick_interval;
+    let session_telemetry = Arc::clone(&args.telemetry);
+    let session_cancel_flag = Arc::clone(&args.cancel_flag);
+    let session_pause_flag = Arc::clone(&args.pause_flag);
+
+    let observer = thread::spawn(move || {
+        run_event_observer(ObserverArgs {
+            scan_ulid: observer_scan_ulid,
+            done_rx: &done_rx,
+            wake_rx: &wake_rx,
+            initial_generation,
+            tick_interval,
+            telemetry: &observer_telemetry,
+            store: observer_store.as_deref(),
+            events: &observer_events,
+        });
+    });
+
+    let coord_scan_ulid = scan_ulid.clone();
+
+    let coordinator = thread::spawn(move || {
+        let outcome = run_coordinator(args);
+        let terminal_event = match &outcome {
+            Ok(res) => match res.final_state {
+                ScanLifecycleState::Paused { epoch } => ScanEvent::Paused {
+                    scan_ulid: coord_scan_ulid,
+                    epoch,
+                },
+                _ => ScanEvent::Completed {
+                    scan_ulid: coord_scan_ulid,
+                    summary: res.summary.clone(),
+                },
+            },
+            Err(AppError::Pipeline(PipelineError::Cancelled)) => ScanEvent::Cancelled {
+                scan_ulid: coord_scan_ulid,
+            },
+            Err(err) => ScanEvent::Failed {
+                scan_ulid: coord_scan_ulid,
+                error: err.to_string(),
+            },
+        };
+        let _ = done_tx.send(terminal_event);
+        outcome
+    });
+
+    ScanSession {
+        scan_ulid,
+        scan_dir,
+        telemetry: session_telemetry,
+        cancel_flag: session_cancel_flag,
+        pause_flag: session_pause_flag,
+        events,
+        observer_wake: Some(wake_tx),
+        coordinator: Some(coordinator),
+        observer: Some(observer),
+    }
+}
+
+fn run_coordinator(args: SpawnSessionArgs) -> Result<ScanRunOutcome, AppError> {
+    let registry = Arc::new(ExtractorRegistry::with_builtin_extractors());
+    let coord = Arc::new(CoordinatedSink::new(
+        args.store.clone(),
+        args.streaming_sink.clone(),
+        Arc::clone(&args.telemetry),
+    ));
+    let sink: Arc<dyn ResultSink> = Arc::clone(&coord) as Arc<dyn ResultSink>;
+
+    let run_res = ScanPipeline::new(args.pipeline_config).run(
+        args.source.as_ref(),
+        Arc::clone(&args.plan),
+        registry,
+        Arc::clone(&args.governor),
+        sink,
+        Arc::clone(&args.telemetry),
+        Arc::clone(&args.cancel_flag),
+    );
+
+    match run_res {
+        Ok(report) => {
+            let final_state = report.lifecycle_state;
+            let summary = match finalize_successful_run(
+                &coord,
+                args.store.as_deref(),
+                args.streaming_sink.as_deref(),
+                &args.telemetry,
+                final_state,
+            ) {
+                Ok(sum) => {
+                    coord.close();
+                    if let Some(store) = &args.store {
+                        let entry = index_entry_from_meta(&store.meta(), args.target_labels);
+                        args.workspace_store.upsert_scan(entry)?;
+                    }
+                    sum
+                }
+                Err(err) => {
+                    if let Some(store) = &args.store {
+                        if matches!(
+                            store.meta().status,
+                            ScanLifecycleState::Running | ScanLifecycleState::Resumed { .. }
+                        ) {
+                            let _ = store.record_state_transition(ScanLifecycleState::Failed);
+                        }
+                        let entry = index_entry_from_meta(&store.meta(), args.target_labels);
+                        let _ = args.workspace_store.upsert_scan(entry);
+                    }
+                    coord.close();
+                    return Err(err);
+                }
+            };
+
+            let (max_severity, errored_objects) = if let Some(store) = &args.store {
+                compute_store_max_severity_and_errors(store, &summary)
+            } else {
+                let (sev, errs) = coord.tracked_max_severity_and_errors();
+                (sev, errs.max(summary.errored_objects))
+            };
+
+            let discovery_stats = args
+                .store
+                .as_ref()
+                .and_then(|s| s.discovery_stats())
+                .unwrap_or(summary.stats);
+
+            Ok(ScanRunOutcome {
+                scan_ulid: args.store.as_ref().map(|s| s.meta().scan_ulid),
+                scan_dir: args.store.as_ref().map(|s| s.scan_dir().to_path_buf()),
+                report,
+                summary,
+                discovery_stats,
+                final_state,
+                max_severity,
+                errored_objects,
+            })
+        }
+        Err(err) => {
+            let terminal = if matches!(err, PipelineError::Cancelled) {
+                ScanLifecycleState::Cancelled
+            } else {
+                ScanLifecycleState::Failed
+            };
+            let _ = coord.record_state_transition(terminal);
+            if let Some(store) = &args.store {
+                let entry = index_entry_from_meta(&store.meta(), args.target_labels);
+                let _ = args.workspace_store.upsert_scan(entry);
+            }
+            coord.close();
+            Err(AppError::Pipeline(err))
+        }
+    }
+}
+
+fn finalize_successful_run(
+    coord: &CoordinatedSink,
+    store: Option<&ads_store::ScanStore>,
+    streaming_sink: Option<&StreamingExportSink>,
+    telemetry: &TelemetryTracker,
+    final_state: ScanLifecycleState,
+) -> Result<ScanSummary, AppError> {
+    if let ScanLifecycleState::Paused { .. } = final_state {
+        // `ScanPipeline` already called `record_state_transition(Paused)` which
+        // triggered `DiscoveryCheckpoint` before `index/manifest.json` persistence.
+        coord.ensure_discovery_checkpoint()?;
+        let stream_summary = match streaming_sink {
+            Some(streaming) => Some(streaming.finalize()?),
+            None => None,
+        };
+        Ok(store
+            .map(ads_store::ScanStore::scan_summary)
+            .or(stream_summary)
+            .unwrap_or_else(|| telemetry.snapshot().into_summary()))
+    } else {
+        Ok(coord.finalize()?)
+    }
+}
+
+trait SnapshotIntoSummary {
+    fn into_summary(self) -> ScanSummary;
+}
+
+impl SnapshotIntoSummary for ScanProgressSnapshot {
+    fn into_summary(self) -> ScanSummary {
+        ScanSummary {
+            stats: self.stats,
+            byte_progress_ratio: self.byte_progress_ratio,
+            ..ScanSummary::default()
+        }
+    }
+}
+
+fn compute_store_max_severity_and_errors(
+    store: &ads_store::ScanStore,
+    summary: &ScanSummary,
+) -> (Option<Severity>, u64) {
+    let snapshot = store.live_index_snapshot();
+    let mut max_sev: Option<Severity> = None;
+    for (_, seg) in snapshot.iter_segments() {
+        for &sev in seg.max_severities.iter().flatten() {
+            max_sev = Some(max_sev.map_or(sev, |cur| cur.max(sev)));
+        }
+    }
+    (max_sev, summary.errored_objects)
+}
+
+fn resolve_incremental_baseline(
+    workspace: &Workspace,
+    mode: &IncrementalMode,
+    plan_fingerprint: [u8; 32],
+) -> Result<Option<IncrementalBaseline>, AppError> {
+    match mode {
+        IncrementalMode::Off => Ok(None),
+        IncrementalMode::Baseline(baseline) => Ok(Some(baseline.clone())),
+        IncrementalMode::FromScan(scan_ulid) => {
+            let scan_dir = workspace.scan_dir(scan_ulid)?;
+            let store = ads_store::ScanStore::open_readonly(&scan_dir)?;
+            Ok(Some(store.export_incremental_baseline()))
+        }
+        IncrementalMode::LatestCompleted => {
+            let active_key_id = *workspace.active_key_id();
+            for entry in workspace.store().list_scans()? {
+                if entry.status != ScanLifecycleState::Completed {
+                    continue;
+                }
+                let Ok(scan_dir) = workspace.scan_dir(&entry.scan_ulid) else {
+                    continue;
+                };
+                let Ok(meta) = ads_store::ScanMeta::read(&scan_dir) else {
+                    continue;
+                };
+                if meta.plan_fingerprint == plan_fingerprint && meta.key_id == active_key_id {
+                    let Ok(store) = ads_store::ScanStore::open_readonly(&scan_dir) else {
+                        continue;
+                    };
+                    return Ok(Some(store.export_incremental_baseline()));
+                }
+            }
+            Ok(None)
+        }
+    }
+}
+
+fn index_entry_from_meta(meta: &ads_store::ScanMeta, targets: Vec<String>) -> ScanIndexEntry {
+    ScanIndexEntry {
+        scan_ulid: meta.scan_ulid.clone(),
+        started_at_ns: meta.started_at_ns,
+        finished_at_ns: meta.finished_at_ns,
+        status: meta.status,
+        epoch: meta.epoch,
+        scan_profile: meta.scan_profile.clone(),
+        read_plan: meta.read_plan,
+        untrusted_packs_allowed: meta.untrusted_packs_allowed,
+        untrusted_pack_ids: meta.untrusted_pack_ids.clone(),
+        include_raw_values: meta.include_raw_values,
+        targets,
+    }
+}
+
+fn canonical_target_labels(roots: &[PathBuf]) -> Vec<String> {
+    roots
+        .iter()
+        .map(|p| {
+            std::path::absolute(p)
+                .unwrap_or_else(|_| p.clone())
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect()
+}
+
+fn normalize_tick_interval(d: Duration) -> Duration {
+    if d.is_zero() {
+        DEFAULT_EVENT_TICK_INTERVAL
+    } else {
+        d
+    }
+}
+
+fn now_unix_ns() -> u64 {
+    let duration = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, Write};
+    use std::path::Path;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+
+    use ads_export::StreamExportFormat;
+    use ads_flow::{DataSourceError, DiscoveredObject, DiscoveryEvent, OpenedObject};
+    use ads_mem::PoolError;
+    use ads_sink::SinkError;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    struct FailOnFlushWriter;
+
+    impl Write for FailOnFlushWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other("simulated flush failure"))
+        }
+    }
+
+    struct EmptyDataSource;
+
+    impl DataSource for EmptyDataSource {
+        fn source_id(&self) -> &'static str {
+            "test-empty"
+        }
+
+        fn discover(
+            &self,
+            _cancel: &dyn Fn() -> bool,
+            _emit: &mut dyn FnMut(DiscoveryEvent) -> bool,
+        ) -> Result<(), DataSourceError> {
+            Ok(())
+        }
+
+        fn open(&self, _object: &DiscoveredObject) -> Result<OpenedObject, DataSourceError> {
+            Err(DataSourceError::Io(String::from("no objects")))
+        }
+    }
+
+    struct BreakDistinctDirDataSource {
+        scan_dir: PathBuf,
+    }
+
+    impl DataSource for BreakDistinctDirDataSource {
+        fn source_id(&self) -> &'static str {
+            "test-break-distinct"
+        }
+
+        fn discover(
+            &self,
+            _cancel: &dyn Fn() -> bool,
+            _emit: &mut dyn FnMut(DiscoveryEvent) -> bool,
+        ) -> Result<(), DataSourceError> {
+            // Make distinct/index.bin a directory so ScanStore::finalize fails while Running.
+            std::fs::create_dir_all(self.scan_dir.join("distinct").join("index.bin"))
+                .map_err(|e| DataSourceError::Io(e.to_string()))?;
+            Ok(())
+        }
+
+        fn open(&self, _object: &DiscoveredObject) -> Result<OpenedObject, DataSourceError> {
+            Err(DataSourceError::Io(String::from("no objects")))
+        }
+    }
+
+    struct WaitUntilCancelOrSignalSource {
+        started_tx: crossbeam_channel::Sender<()>,
+        release_rx: crossbeam_channel::Receiver<()>,
+    }
+
+    impl DataSource for WaitUntilCancelOrSignalSource {
+        fn source_id(&self) -> &'static str {
+            "test-wait"
+        }
+
+        fn discover(
+            &self,
+            cancel: &dyn Fn() -> bool,
+            _emit: &mut dyn FnMut(DiscoveryEvent) -> bool,
+        ) -> Result<(), DataSourceError> {
+            let _ = self.started_tx.send(());
+            loop {
+                if cancel() {
+                    return Err(DataSourceError::Cancelled);
+                }
+                if self.release_rx.try_recv().is_ok() {
+                    return Ok(());
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn open(&self, _object: &DiscoveredObject) -> Result<OpenedObject, DataSourceError> {
+            Err(DataSourceError::Io(String::from("no objects")))
+        }
+    }
+
+    fn open_test_workspace(dir: &Path) -> Workspace {
+        let mut opts = crate::workspace::WorkspaceOpenOptions::portable(dir);
+        opts.init_dirs = true;
+        opts.keystore_backend = Some(Box::new(ads_reveal::InMemoryKeystoreBackend::new()));
+        Workspace::open(opts).expect("open test workspace")
+    }
+
+    fn test_store_create_params(
+        ws: &Workspace,
+        plan_state: &crate::workspace::LoadedPlanState,
+        scan_ulid: &str,
+    ) -> StoreCreateParams {
+        StoreCreateParams {
+            scan_ulid: Some(String::from(scan_ulid)),
+            started_at_ns: 1,
+            key_id: *ws.active_key().key_id(),
+            plan_fingerprint: plan_state.plan_fingerprint,
+            read_plan: ReadPlan::Full,
+            scan_profile_id: plan_state.profile.id.clone(),
+            include_raw_bool: false,
+            distinct_spill_threshold_bytes: 0,
+            detector_manifest: detector_manifest_from_plan(&plan_state.plan),
+            untrusted_packs_allowed: false,
+            untrusted_pack_ids: Vec::new(),
+        }
+    }
+
+    fn test_pipeline_config(
+        ws: &Workspace,
+        plan_state: &crate::workspace::LoadedPlanState,
+        governor: &MemoryGovernor,
+        pause_flag: &Arc<AtomicBool>,
+    ) -> PipelineConfig {
+        build_pipeline_config(
+            MemoryProfile::Balanced,
+            governor,
+            plan_state.scan_profile,
+            ReadPlan::Full,
+            false,
+            None,
+            None,
+            *ws.active_key().as_bytes(),
+            pause_flag,
+            0,
+            None,
+            false,
+            plan_state.plan_fingerprint,
+            None,
+            Some(1),
+            Some(1),
+        )
+    }
+
+    #[test]
+    fn streaming_finalization_error_syncs_index_and_closes_sinks() {
+        let tmp = TempDir::new().expect("tempdir");
+        let ws = open_test_workspace(&tmp.path().join("ws"));
+        let plan_state = ws.plan_state();
+        let telemetry = Arc::new(TelemetryTracker::new());
+        let governor = Arc::new(MemoryGovernor::from_system(MemoryProfile::Balanced));
+        let scan_ulid = "01TESTFAILSTREAMFINALIZE00";
+        let (store, streaming_sink) = build_sinks(
+            &ws,
+            ScanOutputTarget::StoreAndStreaming {
+                format: StreamExportFormat::Jsonl,
+                writer: Box::new(FailOnFlushWriter),
+                excel_bom: false,
+                tool_version: None,
+            },
+            &plan_state.plan,
+            &plan_state.packs,
+            &governor,
+            &telemetry,
+            test_store_create_params(&ws, &plan_state, scan_ulid),
+        )
+        .expect("build sinks");
+        let store_ref = store.clone().expect("store");
+        let stream_ref = streaming_sink.clone().expect("streaming");
+        ws.store()
+            .register_scan(index_entry_from_meta(
+                &store_ref.meta(),
+                vec![String::from("/tmp/a")],
+            ))
+            .expect("register scan");
+
+        let pause_flag = Arc::new(AtomicBool::new(false));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let pipeline_config = test_pipeline_config(&ws, &plan_state, &governor, &pause_flag);
+
+        let res = run_coordinator(SpawnSessionArgs {
+            workspace_store: ws.store().clone(),
+            source: Box::new(EmptyDataSource),
+            target_labels: vec![String::from("/tmp/a")],
+            plan: Arc::clone(&plan_state.plan),
+            governor: Arc::clone(&governor),
+            telemetry,
+            store,
+            streaming_sink,
+            pipeline_config,
+            cancel_flag,
+            pause_flag,
+            tick_interval: DEFAULT_EVENT_TICK_INTERVAL,
+        });
+        assert!(res.is_err(), "expected streaming.finalize() error");
+
+        let idx_entry = ws
+            .store()
+            .get_scan(scan_ulid)
+            .expect("get_scan")
+            .expect("entry exists");
+        assert_ne!(
+            idx_entry.status,
+            ScanLifecycleState::Running,
+            "scans/index.json must not remain Running on finalization error"
+        );
+        assert!(matches!(stream_ref.finalize(), Err(SinkError::Closed)));
+        assert!(matches!(
+            governor.try_acquire_lease(ads_mem::PoolKind::FindingsStream, 1),
+            Err(PoolError::Closed)
+        ));
+    }
+
+    #[test]
+    fn store_finalization_error_transitions_failed_and_closes_sinks() {
+        let tmp = TempDir::new().expect("tempdir");
+        let ws = open_test_workspace(&tmp.path().join("ws"));
+        let plan_state = ws.plan_state();
+        let telemetry = Arc::new(TelemetryTracker::new());
+        let governor = Arc::new(MemoryGovernor::from_system(MemoryProfile::Balanced));
+        let scan_ulid = "01TESTFAILSTOREFINALIZE000";
+        let (store, streaming_sink) = build_sinks(
+            &ws,
+            ScanOutputTarget::Store,
+            &plan_state.plan,
+            &plan_state.packs,
+            &governor,
+            &telemetry,
+            test_store_create_params(&ws, &plan_state, scan_ulid),
+        )
+        .expect("build sinks");
+        let store_ref = store.clone().expect("store");
+        let scan_dir = store_ref.scan_dir().to_path_buf();
+        ws.store()
+            .register_scan(index_entry_from_meta(
+                &store_ref.meta(),
+                vec![String::from("/tmp/b")],
+            ))
+            .expect("register scan");
+
+        let pause_flag = Arc::new(AtomicBool::new(false));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let pipeline_config = test_pipeline_config(&ws, &plan_state, &governor, &pause_flag);
+
+        let res = run_coordinator(SpawnSessionArgs {
+            workspace_store: ws.store().clone(),
+            source: Box::new(BreakDistinctDirDataSource { scan_dir }),
+            target_labels: vec![String::from("/tmp/b")],
+            plan: Arc::clone(&plan_state.plan),
+            governor: Arc::clone(&governor),
+            telemetry,
+            store,
+            streaming_sink,
+            pipeline_config,
+            cancel_flag,
+            pause_flag,
+            tick_interval: DEFAULT_EVENT_TICK_INTERVAL,
+        });
+        assert!(res.is_err(), "expected store.finalize() error");
+        assert_eq!(store_ref.meta().status, ScanLifecycleState::Failed);
+
+        let idx_entry = ws
+            .store()
+            .get_scan(scan_ulid)
+            .expect("get_scan")
+            .expect("entry exists");
+        assert_eq!(idx_entry.status, ScanLifecycleState::Failed);
+        assert!(matches!(
+            governor.try_acquire_lease(ads_mem::PoolKind::FindingsStream, 1),
+            Err(PoolError::Closed)
+        ));
+    }
+
+    #[test]
+    fn scan_session_drop_cancels_and_wakes_observer_and_detach_runs_to_completion() {
+        let tmp = TempDir::new().expect("tempdir");
+        let ws = open_test_workspace(&tmp.path().join("ws"));
+
+        // 1. Dropping a live ScanSession cancels coordinator, wakes observer promptly, and emits Cancelled.
+        {
+            let (started_tx, started_rx) = bounded(1);
+            let (_release_tx, release_rx) = bounded(1);
+            let session = start_scan(
+                &ws,
+                ScanSource::Custom {
+                    source: Box::new(WaitUntilCancelOrSignalSource {
+                        started_tx,
+                        release_rx,
+                    }),
+                    targets: vec![String::from("/tmp/drop_test")],
+                },
+                StartScanOptions {
+                    event_tick_interval: Duration::from_secs(60),
+                    io_threads: Some(1),
+                    cpu_threads: Some(1),
+                    ..StartScanOptions::default()
+                },
+            )
+            .expect("start scan");
+            let scan_ulid = session.scan_ulid().expect("scan_ulid").to_owned();
+            let rx = session.subscribe_events();
+            started_rx.recv_timeout(Duration::from_secs(2)).expect("started");
+
+            let t0 = Instant::now();
+            drop(session);
+            let elapsed = t0.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(3),
+                "Drop took too long ({elapsed:?}), observer or coordinator leaked"
+            );
+
+            let terminal = rx.recv_timeout(Duration::from_secs(2)).expect("terminal event");
+            let events: Vec<ScanEvent> = std::iter::once(terminal).chain(rx.try_iter()).collect();
+            assert!(
+                events
+                    .iter()
+                    .any(|ev| matches!(ev, ScanEvent::Cancelled { .. })),
+                "expected Cancelled event on Drop, got {events:?}"
+            );
+
+            let entry = ws
+                .store()
+                .get_scan(&scan_ulid)
+                .expect("get_scan")
+                .expect("entry exists");
+            assert_eq!(entry.status, ScanLifecycleState::Cancelled);
+        }
+
+        // 2. detach() allows scan to run in background without cancelling on drop.
+        {
+            let (started_tx, started_rx) = bounded(1);
+            let (release_tx, release_rx) = bounded(1);
+            let session = start_scan(
+                &ws,
+                ScanSource::Custom {
+                    source: Box::new(WaitUntilCancelOrSignalSource {
+                        started_tx,
+                        release_rx,
+                    }),
+                    targets: vec![String::from("/tmp/detach_test")],
+                },
+                StartScanOptions {
+                    event_tick_interval: Duration::from_millis(20),
+                    io_threads: Some(1),
+                    cpu_threads: Some(1),
+                    ..StartScanOptions::default()
+                },
+            )
+            .expect("start detached scan");
+            let rx = session.subscribe_events();
+            started_rx.recv_timeout(Duration::from_secs(2)).expect("started");
+
+            session.detach();
+            release_tx.send(()).expect("release background scan");
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut saw_completed = false;
+            while Instant::now() < deadline {
+                if let Ok(ev) = rx.recv_timeout(Duration::from_millis(100))
+                    && matches!(ev, ScanEvent::Completed { .. })
+                {
+                    saw_completed = true;
+                    break;
+                }
+            }
+            assert!(saw_completed, "detached ScanSession must complete in background");
+        }
+    }
+}

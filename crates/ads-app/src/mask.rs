@@ -1,7 +1,7 @@
 //! Format-aware transactional masking facade (`MaskService`), multi-root `--out`
 //! collision/traversal guards, and strict `--in-place` `RemediationEvent` WAL auditing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File};
@@ -12,12 +12,9 @@ use ads_extract::default_mask_dispatcher;
 use ads_mask::MaskConfig;
 use ads_reveal::{DetectionPlanCatalog, MaskItem, MaskOptions, MaskOutcome};
 use ads_sink::{FindingRecord, ObjectStatus};
-use ads_store::{
-    ObjectFilter, ObjectPageRequest, ObjectSort, RemediationEvent, ScanMeta, ScanStore,
-};
+use ads_store::{RemediationEvent, ScanMeta, ScanStore};
 use ads_types::{ObjectFlags, Severity};
 use ads_validate::CustomValidator;
-use tempfile::TempDir;
 
 use crate::error::AppError;
 use crate::fingerprint::resolve_detector_key;
@@ -351,96 +348,65 @@ impl<'a> MaskService<'a> {
         let meta = store.meta();
         let plan = self.workspace.plan();
 
-        let affected_rows = collect_affected_rows(&store, options);
-        let mut prepared_objects = Vec::with_capacity(affected_rows.len());
-        for row in affected_rows {
-            let summary = store
-                .object_summary(row.object_id)
-                .ok_or_else(|| AppError::ObjectNotFound {
-                    scan_ulid: scan_ulid.to_owned(),
-                    object_id: row.object_id,
-                })?;
-            let source_path = parse_file_uri_to_path(&summary.uri)?;
-            let findings = store.read_object_findings(row.object_id)?;
-            let items = build_mask_items(&findings, &meta, &plan, options);
-            prepared_objects.push((summary, source_path, items));
-        }
+        let affected_ids = collect_affected_object_ids(&store, options);
+        let detector_key_filter: Option<HashSet<&str>> = (!options.detector_keys.is_empty())
+            .then(|| options.detector_keys.iter().map(String::as_str).collect());
+        let severity_filter: Option<HashSet<Severity>> = (!options.severities.is_empty())
+            .then(|| options.severities.iter().copied().collect());
 
         let planned_out_map: HashMap<u64, PathBuf> = match &options.mode {
-            MaskMode::Out { path, .. } => {
-                let target_roots = self.load_target_roots(scan_ulid)?;
-                let sources: Vec<(u64, PathBuf)> = prepared_objects
-                    .iter()
-                    .filter(|(_, _, items)| !items.is_empty())
-                    .map(|(summary, src_path, _)| (summary.object_id, src_path.clone()))
-                    .collect();
-                let planned = plan_batch_output_paths(path, &target_roots, &sources)?;
-                planned
-                    .into_iter()
-                    .map(|(id, _, dest)| (id, dest))
-                    .collect()
-            }
+            MaskMode::Out { path, .. } => self.plan_scan_out_map(
+                scan_ulid,
+                &store,
+                &meta,
+                &plan,
+                &affected_ids,
+                path,
+                detector_key_filter.as_ref(),
+                severity_filter.as_ref(),
+            )?,
             MaskMode::DryRun | MaskMode::InPlace { .. } => HashMap::new(),
         };
 
-        let mut results = Vec::with_capacity(prepared_objects.len());
+        let mut results = Vec::with_capacity(affected_ids.len());
         let mut masked_objects = 0usize;
         let mut total_replaced = 0usize;
         let mut no_match_objects = 0usize;
         let mut aborted_objects = 0usize;
         let mut remediation_events_recorded = 0usize;
 
-        for (summary, source_path, items) in prepared_objects {
-            let output_path = planned_out_map.get(&summary.object_id).cloned();
-            if items.is_empty() {
-                no_match_objects += 1;
-                results.push(MaskObjectResult {
-                    object_id: summary.object_id,
-                    source_uri: summary.uri,
-                    source_path,
-                    output_path,
-                    disposition: MaskObjectDisposition::NoMatches,
-                    remediation_recorded: false,
-                });
-                continue;
-            }
-
-            let (outcome, remediation_recorded) = mask_and_maybe_record_remediation(
-                self.workspace,
+        for object_id in affected_ids {
+            let obj_res = self.process_scan_object(
+                scan_ulid,
                 &scan_dir,
+                &store,
+                &meta,
                 &plan,
-                summary.object_id,
-                &summary.uri,
-                &source_path,
-                &items,
-                summary.object_flags,
-                summary.encoding,
-                &options.mode,
-                output_path.as_deref(),
+                object_id,
+                planned_out_map.get(&object_id).cloned(),
                 options,
+                detector_key_filter.as_ref(),
+                severity_filter.as_ref(),
             )?;
 
-            match &outcome {
-                MaskOutcome::Masked { replaced_count, .. } => {
+            match &obj_res.disposition {
+                MaskObjectDisposition::NoMatches => {
+                    no_match_objects += 1;
+                }
+                MaskObjectDisposition::Processed(MaskOutcome::Masked {
+                    replaced_count, ..
+                }) => {
                     masked_objects += 1;
                     total_replaced = total_replaced.saturating_add(*replaced_count);
                 }
-                _ => {
+                MaskObjectDisposition::Processed(_) => {
                     aborted_objects += 1;
                 }
             }
-            if remediation_recorded {
+            if obj_res.remediation_recorded {
                 remediation_events_recorded += 1;
             }
-
-            results.push(MaskObjectResult {
-                object_id: summary.object_id,
-                source_uri: summary.uri,
-                source_path,
-                output_path,
-                disposition: MaskObjectDisposition::Processed(outcome),
-                remediation_recorded,
-            });
+            results.push(obj_res);
         }
 
         Ok(MaskScanReport {
@@ -453,6 +419,120 @@ impl<'a> MaskService<'a> {
             aborted_objects,
             remediation_events_recorded,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_scan_object(
+        self,
+        scan_ulid: &str,
+        scan_dir: &Path,
+        store: &ScanStore,
+        meta: &ScanMeta,
+        plan: &std::sync::Arc<ads_detect::DetectionPlan>,
+        object_id: u64,
+        output_path: Option<PathBuf>,
+        options: &MaskRequestOptions<'_>,
+        detector_key_filter: Option<&HashSet<&str>>,
+        severity_filter: Option<&HashSet<Severity>>,
+    ) -> Result<MaskObjectResult, AppError> {
+        let summary = store
+            .object_summary(object_id)
+            .ok_or_else(|| AppError::ObjectNotFound {
+                scan_ulid: scan_ulid.to_owned(),
+                object_id,
+            })?;
+        let source_path = parse_file_uri_to_path(&summary.uri)?;
+        let findings = store.read_object_findings(object_id)?;
+        let items = build_mask_items_with_filters(
+            &findings,
+            meta,
+            plan,
+            options.mask_config,
+            detector_key_filter,
+            severity_filter,
+        );
+        drop(findings);
+
+        if items.is_empty() {
+            return Ok(MaskObjectResult {
+                object_id: summary.object_id,
+                source_uri: summary.uri,
+                source_path,
+                output_path,
+                disposition: MaskObjectDisposition::NoMatches,
+                remediation_recorded: false,
+            });
+        }
+
+        let (outcome, remediation_recorded) = mask_and_maybe_record_remediation(
+            self.workspace,
+            scan_dir,
+            plan,
+            summary.object_id,
+            &summary.uri,
+            &source_path,
+            &items,
+            summary.object_flags,
+            summary.encoding,
+            &options.mode,
+            output_path.as_deref(),
+            options,
+        )?;
+
+        Ok(MaskObjectResult {
+            object_id: summary.object_id,
+            source_uri: summary.uri,
+            source_path,
+            output_path,
+            disposition: MaskObjectDisposition::Processed(outcome),
+            remediation_recorded,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_scan_out_map(
+        self,
+        scan_ulid: &str,
+        store: &ScanStore,
+        meta: &ScanMeta,
+        plan: &ads_detect::DetectionPlan,
+        affected_ids: &[u64],
+        out_dir: &Path,
+        detector_key_filter: Option<&HashSet<&str>>,
+        severity_filter: Option<&HashSet<Severity>>,
+    ) -> Result<HashMap<u64, PathBuf>, AppError> {
+        let target_roots = self.load_target_roots(scan_ulid)?;
+        let has_finding_filters = detector_key_filter.is_some() || severity_filter.is_some();
+        let mut out_sources: Vec<(u64, PathBuf)> = Vec::new();
+        for &object_id in affected_ids {
+            let summary = store
+                .object_summary(object_id)
+                .ok_or_else(|| AppError::ObjectNotFound {
+                    scan_ulid: scan_ulid.to_owned(),
+                    object_id,
+                })?;
+            let source_path = parse_file_uri_to_path(&summary.uri)?;
+            let has_matches = if has_finding_filters {
+                let findings = store.read_object_findings(object_id)?;
+                has_matching_finding(
+                    &findings,
+                    meta,
+                    plan,
+                    detector_key_filter,
+                    severity_filter,
+                )
+            } else {
+                summary.occurrence_count > 0 || !store.read_object_findings(object_id)?.is_empty()
+            };
+            if has_matches {
+                out_sources.push((object_id, source_path));
+            }
+        }
+        let planned = plan_batch_output_paths(out_dir, &target_roots, &out_sources)?;
+        Ok(planned
+            .into_iter()
+            .map(|(id, _, dest)| (id, dest))
+            .collect())
     }
 
     fn load_target_roots(self, scan_ulid: &str) -> Result<Vec<PathBuf>, AppError> {
@@ -545,16 +625,9 @@ fn execute_mask_batch(
         None
     };
 
-    let _dry_run_guard: Option<TempDir>;
-    let (output_path, backup_ext, overwrite_output) = match mode {
-        MaskMode::DryRun => {
-            let tmp = TempDir::new()?;
-            let dry_out = tmp.path().join("dry_run_preview");
-            _dry_run_guard = Some(tmp);
-            (Some(dry_out), None, true)
-        }
+    let (dry_run, output_path, backup_ext, overwrite_output) = match mode {
+        MaskMode::DryRun => (true, None, None, false),
         MaskMode::Out { force, .. } => {
-            _dry_run_guard = None;
             let dest = resolved_out_path.ok_or_else(|| {
                 AppError::InvalidInput(String::from("missing resolved --out destination path"))
             })?;
@@ -563,12 +636,11 @@ fn execute_mask_batch(
             {
                 fs::create_dir_all(parent)?;
             }
-            (Some(dest.to_path_buf()), None, *force)
+            (false, Some(dest.to_path_buf()), None, *force)
         }
         MaskMode::InPlace { backup_ext } => {
-            _dry_run_guard = None;
             let bak = backup_ext.as_ref().map(OsString::from);
-            (None, bak, false)
+            (false, None, bak, false)
         }
     };
 
@@ -583,12 +655,13 @@ fn execute_mask_batch(
         backup_ext,
         strip_digital_signatures: options.strip_digital_signatures,
         overwrite_output,
+        dry_run,
     };
 
     let mut outcome = dispatcher.mask_batch(file_path, items, &catalog, keys, &mask_opts);
 
     if let Some(mtime) = source_mtime
-        && !matches!(mode, MaskMode::DryRun)
+        && !dry_run
         && let MaskOutcome::Masked {
             resolved_path,
             new_fingerprint,
@@ -605,44 +678,85 @@ fn execute_mask_batch(
     Ok(outcome)
 }
 
-fn collect_affected_rows(
+fn collect_affected_object_ids(
     store: &ScanStore,
     options: &MaskRequestOptions<'_>,
-) -> Vec<ads_store::ObjectRow> {
-    let mut rows = Vec::new();
-    let mut offset = 0usize;
-    let page_size = 1024usize;
-    loop {
-        let page = store.query_objects(&ObjectPageRequest {
-            filter: ObjectFilter {
-                statuses: vec![ObjectStatus::Affected],
-                ..ObjectFilter::default()
-            },
-            sort: ObjectSort::ObjectIdAsc,
-            offset,
-            limit: page_size,
-            anchor_object_id: None,
-            include_facets: false,
-        });
-        if page.rows.is_empty() {
-            break;
-        }
-        let fetched = page.rows.len();
-        for row in page.rows {
-            if !options.object_ids.is_empty() && !options.object_ids.contains(&row.object_id) {
+) -> Vec<u64> {
+    let id_filter: Option<HashSet<u64>> = (!options.object_ids.is_empty())
+        .then(|| options.object_ids.iter().copied().collect());
+    let uri_filter: Option<HashSet<&str>> = (!options.uris.is_empty())
+        .then(|| options.uris.iter().map(String::as_str).collect());
+
+    let snapshot = store.live_index_snapshot();
+    let mut affected: Vec<(u64, u32)> = Vec::new();
+    for (_seg_idx, seg) in snapshot.iter_segments() {
+        let Some(bitmap) = seg.by_status.get(&ObjectStatus::Affected) else {
+            continue;
+        };
+        affected.reserve(usize::try_from(bitmap.len()).unwrap_or(0));
+        for local_row in bitmap {
+            let Some(idx) = usize::try_from(local_row).ok() else {
+                continue;
+            };
+            let Some(&object_id) = seg.object_ids.get(idx) else {
+                continue;
+            };
+            if let Some(ref ids) = id_filter
+                && !ids.contains(&object_id)
+            {
                 continue;
             }
-            if !options.uris.is_empty() && !options.uris.contains(&row.uri) {
-                continue;
+            if let Some(ref uris) = uri_filter {
+                let Some(uri) = seg.uri(idx) else {
+                    continue;
+                };
+                if !uris.contains(uri) {
+                    continue;
+                }
             }
-            rows.push(row);
-        }
-        offset = offset.saturating_add(fetched);
-        if u64::try_from(offset).unwrap_or(u64::MAX) >= page.total_matches {
-            break;
+            affected.push((object_id, seg.global_row_id(local_row)));
         }
     }
-    rows
+    affected.sort_unstable();
+    affected.into_iter().map(|(object_id, _)| object_id).collect()
+}
+
+fn matching_detector_key<'a>(
+    finding: &'a FindingRecord,
+    meta: &'a ScanMeta,
+    plan: &'a ads_detect::DetectionPlan,
+    detector_key_filter: Option<&HashSet<&str>>,
+    severity_filter: Option<&HashSet<Severity>>,
+) -> Option<&'a str> {
+    if let Some(sevs) = severity_filter
+        && !sevs.contains(&finding.severity)
+    {
+        return None;
+    }
+    let detector_key = resolve_detector_key(
+        &finding.detector_key,
+        finding.detector_id,
+        &meta.detector_manifest,
+        plan,
+    );
+    if let Some(keys) = detector_key_filter
+        && !keys.contains(detector_key)
+    {
+        return None;
+    }
+    Some(detector_key)
+}
+
+fn has_matching_finding(
+    findings: &[FindingRecord],
+    meta: &ScanMeta,
+    plan: &ads_detect::DetectionPlan,
+    detector_key_filter: Option<&HashSet<&str>>,
+    severity_filter: Option<&HashSet<Severity>>,
+) -> bool {
+    findings.iter().any(|finding| {
+        matching_detector_key(finding, meta, plan, detector_key_filter, severity_filter).is_some()
+    })
 }
 
 fn build_mask_items(
@@ -651,29 +765,46 @@ fn build_mask_items(
     plan: &ads_detect::DetectionPlan,
     options: &MaskRequestOptions<'_>,
 ) -> Vec<MaskItem> {
+    let detector_key_filter: Option<HashSet<&str>> = (!options.detector_keys.is_empty())
+        .then(|| options.detector_keys.iter().map(String::as_str).collect());
+    let severity_filter: Option<HashSet<Severity>> = (!options.severities.is_empty())
+        .then(|| options.severities.iter().copied().collect());
+    build_mask_items_with_filters(
+        findings,
+        meta,
+        plan,
+        options.mask_config,
+        detector_key_filter.as_ref(),
+        severity_filter.as_ref(),
+    )
+}
+
+fn build_mask_items_with_filters(
+    findings: &[FindingRecord],
+    meta: &ScanMeta,
+    plan: &ads_detect::DetectionPlan,
+    mask_config: Option<MaskConfig>,
+    detector_key_filter: Option<&HashSet<&str>>,
+    severity_filter: Option<&HashSet<Severity>>,
+) -> Vec<MaskItem> {
     let mut items = Vec::with_capacity(findings.len());
     for finding in findings {
-        if !options.severities.is_empty() && !options.severities.contains(&finding.severity) {
-            continue;
-        }
-        let detector_key = resolve_detector_key(
-            &finding.detector_key,
-            finding.detector_id,
-            &meta.detector_manifest,
+        let Some(detector_key) = matching_detector_key(
+            finding,
+            meta,
             plan,
-        );
-        if !options.detector_keys.is_empty()
-            && !options.detector_keys.iter().any(|k| k == detector_key)
-        {
+            detector_key_filter,
+            severity_filter,
+        ) else {
             continue;
-        }
+        };
         let mut item = MaskItem::new(
             finding.locator.clone(),
             detector_key,
             meta.key_id,
             finding.value_hmac,
         );
-        if let Some(cfg) = options.mask_config {
+        if let Some(cfg) = mask_config {
             item = item.with_mask_config(cfg);
         }
         items.push(item);
@@ -854,6 +985,12 @@ fn now_unix_ns() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use ads_mem::{MemoryGovernor, MemoryProfile};
+    use ads_sink::{FindingBatch, ObjectScanSummary, ResultSink, ScanLifecycleState};
+    use ads_store::ScanStoreConfig;
+    use ads_types::ReadPlan;
+    use tempfile::TempDir;
 
     #[test]
     fn ensure_safe_relative_path_blocks_traversal_and_roots() {
@@ -862,5 +999,79 @@ mod tests {
         assert!(ensure_safe_relative_path(Path::new("/abs/path.txt")).is_err());
         assert!(ensure_safe_relative_path(Path::new("")).is_err());
         assert!(ensure_safe_relative_path(Path::new("0_root/sub/file.txt")).is_ok());
+    }
+
+    #[test]
+    fn collect_affected_object_ids_sorts_across_pages_and_filters_with_hashsets() {
+        let tmp = TempDir::new().expect("tempdir");
+        let gov = Arc::new(MemoryGovernor::from_system(MemoryProfile::Balanced));
+        let cfg = ScanStoreConfig {
+            scan_ulid: Some(String::from("01TESTMASKCOLLECT000000000")),
+            started_at_ns: 1,
+            key_id: [0x11; 32],
+            plan_fingerprint: [0x22; 32],
+            read_plan: ReadPlan::Full,
+            scan_profile: String::from("default"),
+            include_raw_values: false,
+            distinct_spill_threshold_bytes: 0,
+            detector_manifest: Vec::new(),
+            untrusted_packs_allowed: false,
+            untrusted_pack_ids: Vec::new(),
+        };
+        let store = ScanStore::create(tmp.path(), cfg, gov).expect("create store");
+        let scan_dir = store.scan_dir().to_path_buf();
+        let mut writer = store.open_worker_writer(0).expect("open writer");
+
+        // Insert > 1024 Affected objects in descending order plus Clean/Skipped/Errored rows.
+        let total_affected = 1200u64;
+        let mut summaries =
+            Vec::with_capacity(usize::try_from(total_affected).expect("fits usize") + 3);
+        for i in 0..total_affected {
+            let obj_id = total_affected - i;
+            let uri = format!("file:///data/item_{obj_id:04}.txt");
+            let mut s = ObjectScanSummary::new(obj_id, &uri, ObjectStatus::Affected);
+            s.occurrence_count = 1;
+            s.distinct_value_count = 1;
+            summaries.push(s);
+        }
+        summaries.push(ObjectScanSummary::new(
+            9001,
+            "file:///data/clean.txt",
+            ObjectStatus::Clean,
+        ));
+        summaries.push(ObjectScanSummary::new(
+            9002,
+            "file:///data/errored.txt",
+            ObjectStatus::Errored,
+        ));
+        summaries.push(ObjectScanSummary::new(
+            9003,
+            "file:///data/skipped.txt",
+            ObjectStatus::Skipped,
+        ));
+        writer
+            .emit_batch(FindingBatch::new(Vec::new(), summaries, Vec::new()))
+            .expect("emit");
+        writer.flush().expect("flush");
+        store
+            .record_state_transition(ScanLifecycleState::Completed)
+            .expect("complete");
+        store.finalize().expect("finalize");
+        drop(store);
+
+        let ro = ScanStore::open_readonly(&scan_dir).expect("open ro");
+        let all = collect_affected_object_ids(&ro, &MaskRequestOptions::new(MaskMode::DryRun));
+        let expected: Vec<u64> = (1..=total_affected).collect();
+        assert_eq!(all, expected);
+
+        let mut filtered_opts = MaskRequestOptions::new(MaskMode::DryRun);
+        filtered_opts.object_ids = vec![1199, 5, 42, 9001];
+        filtered_opts.uris = vec![
+            String::from("file:///data/item_0042.txt"),
+            String::from("file:///data/item_1199.txt"),
+            String::from("file:///data/clean.txt"),
+        ];
+        let filtered = collect_affected_object_ids(&ro, &filtered_opts);
+        assert_eq!(filtered, vec![42, 1199]);
     }
 }

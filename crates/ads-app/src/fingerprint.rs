@@ -126,6 +126,11 @@ pub fn detector_manifest_from_plan(plan: &DetectionPlan) -> Vec<DetectorManifest
 /// - active detectors (rules, patterns, boundaries, normalizers, validators, scoring weights, masks)
 /// - canonicalized `PlanOptions` (`include_keys`, `exclude_keys`, `include_categories`, `include_jurisdictions`)
 /// - sorted canonical `user_signatures`
+///
+/// Note: Unlike [`compute_profile_plan_fingerprint`] (which [`crate::Workspace::plan_fingerprint`]
+/// uses), this function hashes empty `disabled_categories = &[]` and `min_severity = None`.
+/// Use [`compute_profile_plan_fingerprint`] together with [`plan_options_for_sources`] when a
+/// [`ScanProfileConfig`] sets `disabled_categories` or `min_severity`.
 #[must_use]
 pub fn compute_plan_fingerprint(
     plan: &DetectionPlan,
@@ -137,6 +142,8 @@ pub fn compute_plan_fingerprint(
 
 /// Computes a deterministic 32-byte SHA-256 fingerprint incorporating `profile.disabled_categories`
 /// and `profile.min_severity` in addition to [`compute_plan_fingerprint`].
+///
+/// Matches the exact fingerprint computed by [`crate::Workspace::plan_fingerprint`].
 #[must_use]
 pub fn compute_profile_plan_fingerprint(
     plan: &DetectionPlan,

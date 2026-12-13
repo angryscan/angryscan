@@ -1363,3 +1363,113 @@ fn backup_exists_precheck_runs_before_temp_file_creation() {
         }
     );
 }
+
+#[test]
+fn dry_run_verifies_without_creating_temp_files_and_validates_options() {
+    let dir = tempdir().expect("tempdir");
+    let src_path = dir.path().join("dry_run_flat.txt");
+    let original = b"card 4276 3800 1234 5679 end";
+    write_file_with_mode(&src_path, original, 0o600);
+
+    let key = LedgerMasterKey::from_bytes([0x74u8; 32]);
+    let catalog = build_catalog();
+    let card_det = card_detector();
+    let hmac =
+        key.compute_value_hmac(&card_det.key, card_det.normalizer_version, b"4276380012345679");
+    let item = MaskItem::new(
+        Locator::file_byte_range("file:///dry_run_flat.txt", 5, 24),
+        &card_det.key,
+        *key.key_id(),
+        hmac,
+    );
+
+    // 1. Invalid option combinations rejected
+    let bad_out = TransactionalMasker::mask_single(
+        &src_path,
+        &item,
+        &catalog,
+        &key,
+        &MaskOptions {
+            dry_run: true,
+            output_path: Some(dir.path().join("out.txt")),
+            ..MaskOptions::default()
+        },
+    );
+    assert!(matches!(bad_out, MaskOutcome::AbortedInvalidOptions(_)));
+
+    let bad_bak = TransactionalMasker::mask_single(
+        &src_path,
+        &item,
+        &catalog,
+        &key,
+        &MaskOptions {
+            dry_run: true,
+            backup_ext: Some(OsString::from(".bak")),
+            ..MaskOptions::default()
+        },
+    );
+    assert!(matches!(bad_bak, MaskOutcome::AbortedInvalidOptions(_)));
+
+    // 2. Read-only directory proves zero temp files are created (in-memory & streaming)
+    #[cfg(unix)]
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+
+    let canonical_src = fs::canonicalize(&src_path).unwrap();
+    let dry_in_mem = TransactionalMasker::mask_single(
+        &src_path,
+        &item,
+        &catalog,
+        &key,
+        &MaskOptions {
+            dry_run: true,
+            ..MaskOptions::default()
+        },
+    );
+    let dry_stream = TransactionalMasker::mask_single(
+        &src_path,
+        &item,
+        &catalog,
+        &key,
+        &MaskOptions {
+            dry_run: true,
+            streaming_mask_threshold_bytes: Some(4),
+            ..MaskOptions::default()
+        },
+    );
+
+    #[cfg(unix)]
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+
+    match dry_in_mem {
+        MaskOutcome::Masked {
+            resolved_path,
+            replaced_count,
+            used_streaming_pass,
+            warnings,
+            ..
+        } => {
+            assert_eq!(resolved_path, canonical_src);
+            assert_eq!(replaced_count, 1);
+            assert!(!used_streaming_pass);
+            assert_eq!(warnings, []);
+        }
+        other => panic!("expected Masked for dry_run in-memory, got {other:?}"),
+    }
+    match dry_stream {
+        MaskOutcome::Masked {
+            resolved_path,
+            replaced_count,
+            used_streaming_pass,
+            warnings,
+            ..
+        } => {
+            assert_eq!(resolved_path, canonical_src);
+            assert_eq!(replaced_count, 1);
+            assert!(!used_streaming_pass);
+            assert_eq!(warnings, []);
+        }
+        other => panic!("expected Masked for dry_run streaming, got {other:?}"),
+    }
+    assert_eq!(fs::read(&src_path).unwrap(), original);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}

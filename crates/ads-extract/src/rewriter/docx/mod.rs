@@ -142,17 +142,19 @@ impl FormatRewriter for DocxFormatRewriter {
 
 fn rewrite_docx_file(
     resolved_source: &Path,
-    temp_file: &mut File,
+    temp_file: Option<&mut File>,
     prepared: &[PreparedTarget<'_>],
     part_targets: &BTreeMap<String, Vec<(usize, u64, u64)>>,
     options: &MaskOptions<'_>,
 ) -> RewriteResult<(usize, Vec<MaskWarning>)> {
-    if prepared.is_empty() && options.output_path.is_none() {
+    if prepared.is_empty() && (temp_file.is_none() || options.output_path.is_none()) {
         return Ok((0, Vec::new()));
     }
     if prepared.is_empty() {
-        let bytes = fs::read(resolved_source).map_err(io_err)?;
-        temp_file.write_all(&bytes).map_err(io_err)?;
+        if let Some(out_file) = temp_file {
+            let bytes = fs::read(resolved_source).map_err(io_err)?;
+            out_file.write_all(&bytes).map_err(io_err)?;
+        }
         return Ok((0, Vec::new()));
     }
 
@@ -202,13 +204,15 @@ fn rewrite_docx_file(
         warnings.extend(res.warnings);
     }
 
-    write_rewritten_zip(
-        source.as_ref(),
-        &archive,
-        temp_file,
-        &modified_parts,
-        strip_sigs,
-    )?;
+    if let Some(out_file) = temp_file {
+        write_rewritten_zip(
+            source.as_ref(),
+            &archive,
+            out_file,
+            &modified_parts,
+            strip_sigs,
+        )?;
+    }
     Ok((replaced_count, warnings))
 }
 

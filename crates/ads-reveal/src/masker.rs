@@ -185,6 +185,8 @@ pub struct MaskOptions<'a> {
     pub strip_digital_signatures: bool,
     /// Allows overwriting an existing `output_path` in `--out` mode (`false` uses `persist_noclobber`).
     pub overwrite_output: bool,
+    /// Dry-run verification mode: runs all verification/safety checks and counts without writing to disk.
+    pub dry_run: bool,
 }
 
 impl fmt::Debug for MaskOptions<'_> {
@@ -203,6 +205,7 @@ impl fmt::Debug for MaskOptions<'_> {
             .field("backup_ext", &self.backup_ext)
             .field("strip_digital_signatures", &self.strip_digital_signatures)
             .field("overwrite_output", &self.overwrite_output)
+            .field("dry_run", &self.dry_run)
             .finish()
     }
 }
@@ -566,6 +569,18 @@ impl TransactionalMasker {
         };
         drop(snapshot.file);
 
+        if options.dry_run {
+            return finish_dry_run(
+                snapshot.resolved_path,
+                snapshot.fingerprint,
+                is_in_place,
+                replacements.len(),
+                true,
+                Vec::new(),
+                options.before_commit,
+            );
+        }
+
         if replacements.is_empty() && is_in_place {
             return MaskOutcome::Masked {
                 resolved_path: snapshot.resolved_path,
@@ -601,7 +616,7 @@ impl TransactionalMasker {
         rewrite_fn: F,
     ) -> MaskOutcome
     where
-        F: FnOnce(&Path, &mut File) -> Result<(usize, Vec<MaskWarning>), Box<MaskOutcome>>,
+        F: FnOnce(&Path, Option<&mut File>) -> Result<(usize, Vec<MaskWarning>), Box<MaskOutcome>>,
     {
         if let Err(abort) = validate_mask_options(options) {
             return abort.into();
@@ -623,95 +638,116 @@ impl TransactionalMasker {
             Err(abort) => return abort.into(),
         };
 
-        let (dest_path, parent_dir) = match preflight_commit_paths(
-            &snapshot.resolved_path,
-            &snapshot.meta,
-            &snapshot.file,
-            options,
-        ) {
-            Ok(pair) => pair,
-            Err(abort) => return abort.into(),
-        };
-        drop(snapshot.file);
-
-        let mut temp = match create_prepared_temp_file(
-            &snapshot.resolved_path,
-            parent_dir,
-            is_in_place,
-        ) {
-            Ok(t) => t,
-            Err(abort) => return abort.into(),
-        };
-
-        let (replaced_count, warnings) =
-            match rewrite_fn(&snapshot.resolved_path, temp.as_file_mut()) {
-                Ok(res) => res,
-                Err(outcome) => return *outcome,
-            };
-
         let used_streaming_pass = options
             .object_flags
             .contains(ObjectFlags::LOCATORS_TRUNCATED);
 
-        if is_in_place && replaced_count == 0 && warnings.is_empty() {
-            drop(temp);
-            if let Err(abort) = verify_current_source_before_commit(
-                &snapshot.resolved_path,
-                &snapshot.fingerprint,
-                is_in_place,
-                options.before_commit,
-            ) {
-                return abort.into();
-            }
-            return MaskOutcome::Masked {
-                resolved_path: snapshot.resolved_path,
-                replaced_count: 0,
-                used_streaming_pass,
-                new_fingerprint: snapshot.fingerprint,
-                warnings: Vec::new(),
+        if options.dry_run {
+            drop(snapshot.file);
+            let (replaced_count, warnings) = match rewrite_fn(&snapshot.resolved_path, None) {
+                Ok(res) => res,
+                Err(outcome) => return *outcome,
             };
-        }
-
-        let (new_size, new_digest) = match hash_written_temp_file(temp.as_file_mut()) {
-            Ok(v) => v,
-            Err(e) => return MaskOutcome::IoError(e.to_string()),
-        };
-
-        let current_file = match verify_current_source_before_commit(
-            &snapshot.resolved_path,
-            &snapshot.fingerprint,
-            is_in_place,
-            options.before_commit,
-        ) {
-            Ok(f) => f,
-            Err(abort) => return abort.into(),
-        };
-        if let Err(abort) = preflight_commit_paths(
-            &snapshot.resolved_path,
-            &snapshot.meta,
-            &current_file,
-            options,
-        ) {
-            return abort.into();
-        }
-        drop(current_file);
-
-        finalize_temp_commit(
-            temp,
-            parent_dir,
-            &snapshot.resolved_path,
-            dest_path,
-            &snapshot.meta,
-            options,
-            CommitSummary {
+            return finish_dry_run(
+                snapshot.resolved_path,
+                snapshot.fingerprint,
+                is_in_place,
                 replaced_count,
                 used_streaming_pass,
-                new_size,
-                new_digest,
                 warnings,
-            },
-        )
+                options.before_commit,
+            );
+        }
+
+        execute_and_commit_rewrite(snapshot, options, used_streaming_pass, rewrite_fn)
     }
+}
+
+fn execute_and_commit_rewrite<F>(
+    snapshot: StreamingSourceSnapshot,
+    options: &MaskOptions<'_>,
+    used_streaming_pass: bool,
+    rewrite_fn: F,
+) -> MaskOutcome
+where
+    F: FnOnce(&Path, Option<&mut File>) -> Result<(usize, Vec<MaskWarning>), Box<MaskOutcome>>,
+{
+    let is_in_place = options.output_path.is_none();
+    let (dest_path, parent_dir) = match preflight_commit_paths(
+        &snapshot.resolved_path,
+        &snapshot.meta,
+        &snapshot.file,
+        options,
+    ) {
+        Ok(pair) => pair,
+        Err(abort) => return abort.into(),
+    };
+    drop(snapshot.file);
+
+    let mut temp =
+        match create_prepared_temp_file(&snapshot.resolved_path, parent_dir, is_in_place) {
+            Ok(t) => t,
+            Err(abort) => return abort.into(),
+        };
+
+    let (replaced_count, warnings) =
+        match rewrite_fn(&snapshot.resolved_path, Some(temp.as_file_mut())) {
+            Ok(res) => res,
+            Err(outcome) => return *outcome,
+        };
+
+    if is_in_place && replaced_count == 0 && warnings.is_empty() {
+        drop(temp);
+        return finish_dry_run(
+            snapshot.resolved_path,
+            snapshot.fingerprint,
+            is_in_place,
+            0,
+            used_streaming_pass,
+            Vec::new(),
+            options.before_commit,
+        );
+    }
+
+    let (new_size, new_digest) = match hash_written_temp_file(temp.as_file_mut()) {
+        Ok(v) => v,
+        Err(e) => return MaskOutcome::IoError(e.to_string()),
+    };
+
+    let current_file = match verify_current_source_before_commit(
+        &snapshot.resolved_path,
+        &snapshot.fingerprint,
+        is_in_place,
+        options.before_commit,
+    ) {
+        Ok(f) => f,
+        Err(abort) => return abort.into(),
+    };
+    if let Err(abort) = preflight_commit_paths(
+        &snapshot.resolved_path,
+        &snapshot.meta,
+        &current_file,
+        options,
+    ) {
+        return abort.into();
+    }
+    drop(current_file);
+
+    finalize_temp_commit(
+        temp,
+        parent_dir,
+        &snapshot.resolved_path,
+        dest_path,
+        &snapshot.meta,
+        options,
+        CommitSummary {
+            replaced_count,
+            used_streaming_pass,
+            new_size,
+            new_digest,
+            warnings,
+        },
+    )
 }
 
 fn mask_batch_streaming(
@@ -772,6 +808,18 @@ fn mask_batch_streaming(
     drop(snapshot.file);
 
     replacements.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.end.cmp(&b.end)));
+
+    if options.dry_run {
+        return finish_dry_run(
+            snapshot.resolved_path,
+            snapshot.fingerprint,
+            is_in_place,
+            replacements.len(),
+            false,
+            Vec::new(),
+            options.before_commit,
+        );
+    }
 
     // Step (e): Optional test hook + re-verify SourceFingerprint + atomic streaming commit.
     commit_streaming(
@@ -837,6 +885,17 @@ fn mask_batch_in_memory(
         Ok(r) => r,
         Err(abort) => return abort.into(),
     };
+    if options.dry_run {
+        return finish_dry_run(
+            snapshot.resolved_path,
+            snapshot.fingerprint,
+            is_in_place,
+            replacements.len(),
+            false,
+            Vec::new(),
+            options.before_commit,
+        );
+    }
     apply_replacements_reverse(&mut snapshot.bytes, &mut replacements);
 
     // Step (e): Optional test hook + re-verify SourceFingerprint + atomic temp-file commit.
@@ -976,6 +1035,11 @@ where
 }
 
 fn validate_mask_options(options: &MaskOptions<'_>) -> Result<Option<TextCodec>, MaskAbort> {
+    if options.dry_run && (options.output_path.is_some() || options.backup_ext.is_some()) {
+        return Err(MaskAbort::AbortedInvalidOptions(String::from(
+            "dry_run cannot be used together with output_path or backup_ext",
+        )));
+    }
     if options.backup_ext.is_some() && options.output_path.is_some() {
         return Err(MaskAbort::AbortedInvalidOptions(String::from(
             "backup_ext cannot be used together with output_path",
@@ -1344,6 +1408,29 @@ fn resolve_and_snapshot_streaming(
 ) -> Result<StreamingSourceSnapshot, MaskAbort> {
     let (resolved_path, meta, file) = resolve_and_open_source(file_path, is_in_place)?;
     snapshot_streaming(resolved_path, meta, file)
+}
+
+fn finish_dry_run(
+    resolved_path: PathBuf,
+    fingerprint: SourceFingerprint,
+    is_in_place: bool,
+    replaced_count: usize,
+    used_streaming_pass: bool,
+    warnings: Vec<MaskWarning>,
+    before_commit: Option<&dyn Fn(&Path)>,
+) -> MaskOutcome {
+    if let Err(abort) =
+        verify_current_source_before_commit(&resolved_path, &fingerprint, is_in_place, before_commit)
+    {
+        return abort.into();
+    }
+    MaskOutcome::Masked {
+        resolved_path,
+        replaced_count,
+        used_streaming_pass,
+        new_fingerprint: fingerprint,
+        warnings,
+    }
 }
 
 fn verify_current_source_before_commit(

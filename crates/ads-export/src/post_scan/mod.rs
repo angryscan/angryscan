@@ -12,6 +12,7 @@ use std::fs;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
 
 use ads_config::Localizer;
 use ads_pack::Pack;
@@ -118,6 +119,8 @@ pub struct PostScanExportOptions<'a> {
     pub localizer: Localizer,
     /// Loaded packs used to localize detector names and descriptions.
     pub packs: &'a [Pack],
+    /// Optional shared `Arc<Pack>` slice used alongside/instead of `packs` to avoid cloning `Pack`s.
+    pub shared_packs: &'a [Arc<Pack>],
     /// Prepend UTF-8 BOM `\u{FEFF}` to `CSV` output (for Excel compatibility).
     pub excel_bom: bool,
     /// Emit raw matched values (`false` by default — `0` raw PII and `0` `value_hmac`).
@@ -140,6 +143,7 @@ impl Default for PostScanExportOptions<'_> {
             group_by: ExportGroupBy::Occurrence,
             localizer: Localizer::default(),
             packs: &[],
+            shared_packs: &[],
             excel_bom: false,
             include_raw_values: false,
             reveal_on_export: None,
@@ -156,6 +160,7 @@ impl fmt::Debug for PostScanExportOptions<'_> {
             .field("group_by", &self.group_by)
             .field("localizer", &self.localizer)
             .field("packs_len", &self.packs.len())
+            .field("shared_packs_len", &self.shared_packs.len())
             .field("excel_bom", &self.excel_bom)
             .field("include_raw_values", &self.include_raw_values)
             .field("reveal_on_export", &self.reveal_on_export)
@@ -321,8 +326,31 @@ pub(crate) struct ResolvedDetectorMeta<'a> {
     pub(crate) jurisdiction: Option<&'a str>,
 }
 
+impl PostScanExportOptions<'_> {
+    fn resolve_detector_name(&self, detector_key: &str) -> String {
+        if let Some(name) = self
+            .shared_packs
+            .iter()
+            .find_map(|pack| pack.detector_name(self.localizer.locale(), detector_key))
+        {
+            return name;
+        }
+        self.localizer.detector_name(self.packs, detector_key)
+    }
+
+    fn resolve_detector_description(&self, detector_key: &str) -> Option<String> {
+        self.shared_packs
+            .iter()
+            .find_map(|pack| pack.detector_description(self.localizer.locale(), detector_key))
+            .or_else(|| {
+                self.localizer
+                    .detector_description(self.packs, detector_key)
+            })
+    }
+}
+
 impl ManifestMetaTable {
-    pub(crate) fn build(meta: &ScanMeta, packs: &[Pack], localizer: &Localizer) -> Self {
+    pub(crate) fn build(meta: &ScanMeta, options: &PostScanExportOptions<'_>) -> Self {
         let total = meta.detector_manifest.len();
         let mut entries = Vec::with_capacity(total);
         let mut by_id = HashMap::with_capacity(total);
@@ -330,8 +358,8 @@ impl ManifestMetaTable {
 
         for det in &meta.detector_manifest {
             let idx = entries.len();
-            let name = localizer.detector_name(packs, &det.key);
-            let description = localizer.detector_description(packs, &det.key);
+            let name = options.resolve_detector_name(&det.key);
+            let description = options.resolve_detector_description(&det.key);
             by_id.insert(det.detector_id, idx);
             by_key.insert(det.key.clone(), idx);
             entries.push(ManifestDetectorMeta {
@@ -375,8 +403,7 @@ impl ManifestMetaTable {
         &'a self,
         detector_id: DetectorId,
         detector_key: &'a str,
-        packs: &[Pack],
-        localizer: &Localizer,
+        options: &PostScanExportOptions<'_>,
     ) -> ResolvedDetectorMeta<'a> {
         if !detector_key.is_empty()
             && let Some(&idx) = self.by_key.get(detector_key)
@@ -402,7 +429,7 @@ impl ManifestMetaTable {
         }
         ResolvedDetectorMeta {
             key: detector_key,
-            name: localizer.detector_name(packs, detector_key),
+            name: options.resolve_detector_name(detector_key),
             category: "",
             jurisdiction: None,
         }
@@ -608,12 +635,7 @@ pub(crate) fn resolve_distinct_raw_value(
                 break;
             }
             attempts += 1;
-            let resolved = table.resolve(
-                finding.detector_id,
-                &finding.detector_key,
-                options.packs,
-                &options.localizer,
-            );
+            let resolved = table.resolve(finding.detector_id, &finding.detector_key, options);
             let detector_key = if finding.detector_key.is_empty() {
                 resolved.key
             } else {
@@ -667,12 +689,7 @@ pub(crate) fn build_export_finding_dto(
     table: &ManifestMetaTable,
     options: &PostScanExportOptions<'_>,
 ) -> ExportFindingDto {
-    let resolved = table.resolve(
-        finding.detector_id,
-        &finding.detector_key,
-        options.packs,
-        &options.localizer,
-    );
+    let resolved = table.resolve(finding.detector_id, &finding.detector_key, options);
     let detector_key = if finding.detector_key.is_empty() {
         resolved.key
     } else {
@@ -707,12 +724,7 @@ pub(crate) fn build_export_distinct_dto(
     table: &ManifestMetaTable,
     options: &PostScanExportOptions<'_>,
 ) -> Result<ExportDistinctValueDto, ExportError> {
-    let resolved = table.resolve(
-        distinct.detector_id,
-        &distinct.detector_key,
-        options.packs,
-        &options.localizer,
-    );
+    let resolved = table.resolve(distinct.detector_id, &distinct.detector_key, options);
     let detector_key = if distinct.detector_key.is_empty() {
         resolved.key
     } else {

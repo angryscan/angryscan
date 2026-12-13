@@ -220,21 +220,23 @@ impl FormatRewriter for XlsxFormatRewriter {
 
 fn rewrite_xlsx_file(
     resolved_source: &Path,
-    temp_file: &mut File,
+    temp_file: Option<&mut File>,
     prepared: &[PreparedTarget<'_>],
     cell_targets: &CellTargetsMap,
     aux_targets: &AuxTargetsMap,
     options: &MaskOptions<'_>,
 ) -> RewriteResult<(usize, Vec<MaskWarning>)> {
-    if prepared.is_empty() && options.output_path.is_none() {
+    if prepared.is_empty() && (temp_file.is_none() || options.output_path.is_none()) {
         return Ok((0, Vec::new()));
     }
     if prepared.is_empty() {
-        let bytes = fs::read(resolved_source)
-            .map_err(|e| Box::new(MaskOutcome::IoError(e.to_string())))?;
-        temp_file
-            .write_all(&bytes)
-            .map_err(|e| Box::new(MaskOutcome::IoError(e.to_string())))?;
+        if let Some(out_file) = temp_file {
+            let bytes = fs::read(resolved_source)
+                .map_err(|e| Box::new(MaskOutcome::IoError(e.to_string())))?;
+            out_file
+                .write_all(&bytes)
+                .map_err(|e| Box::new(MaskOutcome::IoError(e.to_string())))?;
+        }
         return Ok((0, Vec::new()));
     }
 
@@ -280,7 +282,9 @@ fn rewrite_xlsx_file(
         &mut warnings,
     )?;
 
-    write_rewritten_zip(source.as_ref(), &archive, temp_file, &modified_parts, strip_sigs)?;
+    if let Some(out_file) = temp_file {
+        write_rewritten_zip(source.as_ref(), &archive, out_file, &modified_parts, strip_sigs)?;
+    }
     Ok((replaced_count, warnings))
 }
 

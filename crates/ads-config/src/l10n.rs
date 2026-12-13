@@ -160,19 +160,27 @@ impl Localizer {
 
     /// Resolves the localized display name of `detector_key` across loaded [`Pack`]s, falling back to `detector_key`.
     #[must_use]
-    pub fn detector_name(&self, packs: &[Pack], detector_key: &str) -> String {
+    pub fn detector_name<P: std::borrow::Borrow<Pack>>(
+        &self,
+        packs: &[P],
+        detector_key: &str,
+    ) -> String {
         packs
             .iter()
-            .find_map(|pack| pack.detector_name(&self.locale, detector_key))
+            .find_map(|pack| pack.borrow().detector_name(&self.locale, detector_key))
             .unwrap_or_else(|| detector_key.to_owned())
     }
 
     /// Resolves the localized description of `detector_key` across loaded [`Pack`]s, if available.
     #[must_use]
-    pub fn detector_description(&self, packs: &[Pack], detector_key: &str) -> Option<String> {
+    pub fn detector_description<P: std::borrow::Borrow<Pack>>(
+        &self,
+        packs: &[P],
+        detector_key: &str,
+    ) -> Option<String> {
         packs
             .iter()
-            .find_map(|pack| pack.detector_description(&self.locale, detector_key))
+            .find_map(|pack| pack.borrow().detector_description(&self.locale, detector_key))
     }
 
     fn format_message(&self, message_id: &str, args: Option<&FluentArgs<'_>>) -> String {

@@ -161,7 +161,8 @@ impl<'a> ExportService<'a> {
             format: options.format,
             group_by: options.group_by,
             localizer: self.workspace.localizer().clone(),
-            packs: plan_state.packs.as_slice(),
+            packs: &[],
+            shared_packs: plan_state.packs.as_slice(),
             excel_bom: options.excel_bom,
             include_raw_values: options.include_raw_values,
             reveal_on_export: reveal_ctx,
@@ -189,7 +190,7 @@ impl<'a> ExportService<'a> {
             excel_bom: options.excel_bom,
             tool_version: options.tool_version.clone(),
         };
-        Ok(StreamingExportSink::with_telemetry(
+        Ok(StreamingExportSink::with_telemetry_packs(
             writer,
             &plan_state.plan,
             plan_state.packs.as_slice(),
