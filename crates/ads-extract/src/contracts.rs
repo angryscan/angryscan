@@ -13,6 +13,7 @@ use ads_types::LocatorSegment;
 use crate::context::ExtractContext;
 use crate::emitter::AttemptEmitter;
 use crate::source::{ExtractInput, ProbeInfo, RandomAccessSource};
+use crate::text::OffsetMap;
 
 /// Ordered implementation tier used for deterministic routing and escalation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -162,6 +163,8 @@ pub struct OwnedRecordField {
     pub value: String,
     /// Relative locator segments addressing this field inside the object.
     pub locator_segments: Vec<LocatorSegment>,
+    /// Optional reverse byte-offset map from decoded UTF-8 `value` offsets back to raw file bytes.
+    pub offset_map: Option<OffsetMap>,
 }
 
 impl OwnedRecordField {
@@ -176,7 +179,15 @@ impl OwnedRecordField {
             name: name.into(),
             value: value.into(),
             locator_segments,
+            offset_map: None,
         }
+    }
+
+    /// Attaches an optional [`OffsetMap`] to this [`OwnedRecordField`].
+    #[must_use]
+    pub fn with_offset_map(mut self, offset_map: Option<OffsetMap>) -> Self {
+        self.offset_map = offset_map;
+        self
     }
 
     /// Borrows this field as an [`ads_detect::RecordField`] for `scan_record`.
@@ -228,6 +239,8 @@ pub enum ExtractEvent<'a> {
         base_offset: Option<u64>,
         /// Optional detected character encoding name.
         encoding: Option<String>,
+        /// Optional reverse byte-offset map from decoded UTF-8 `text` back to raw stream bytes.
+        offset_map: Option<OffsetMap>,
     },
     /// Batch of named record fields preserving column/key context for LLR scoring.
     RecordBatch {
@@ -264,11 +277,13 @@ impl ExtractEvent<'_> {
                 locator_segments,
                 base_offset,
                 encoding,
+                offset_map,
             } => ExtractEvent::TextChunk {
                 text: Cow::Owned(text.into_owned()),
                 locator_segments,
                 base_offset,
                 encoding,
+                offset_map,
             },
             Self::RecordBatch { fields } => ExtractEvent::RecordBatch { fields },
             Self::ChildStream {

@@ -57,6 +57,7 @@ impl ExtractSink for CapturingSink {
                 locator_segments,
                 base_offset,
                 encoding,
+                ..
             } => {
                 self.chunks
                     .push((text.into_owned(), locator_segments, base_offset, encoding));

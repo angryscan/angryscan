@@ -791,6 +791,7 @@ fn visit_array_item_step<R: Read>(
                     locator_segments: loc,
                     base_offset: None,
                     encoding: Some(String::from("UTF-8")),
+                    offset_map: None,
                 })?;
             }
         }
@@ -814,6 +815,7 @@ fn emit_root_scalar(
         locator_segments: loc,
         base_offset: None,
         encoding: Some(String::from("UTF-8")),
+        offset_map: None,
     })
 }
 
@@ -850,6 +852,7 @@ fn emit_json_string<R: Read>(
                             locator_segments: locator.clone(),
                             base_offset: None,
                             encoding: Some(String::from("UTF-8")),
+                            offset_map: None,
                         })?;
                         buf.drain(..valid_len);
                     }
@@ -870,6 +873,7 @@ fn emit_json_string<R: Read>(
                 locator_segments: locator,
                 base_offset: None,
                 encoding: Some(String::from("UTF-8")),
+                offset_map: None,
             })?;
         }
         return Ok(());
@@ -885,6 +889,7 @@ fn emit_json_string<R: Read>(
             locator_segments: locator,
             base_offset: None,
             encoding: Some(String::from("UTF-8")),
+            offset_map: None,
         })?;
     }
 

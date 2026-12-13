@@ -1411,8 +1411,7 @@ fn emit_random_access_window_with(
         let (decoded, consumed) =
             chunk_decoder.decode_chunk(active_raw, active_base, is_window_eof && is_true_eof);
         if consumed > 0 {
-            let (emit_start, emit_end) = decoded.offset_map.raw_range();
-            emit_decoded_chunk(emitter, decoded.text, emit_start, emit_end, enc_name)?;
+            emit_decoded_chunk(emitter, decoded, enc_name)?;
             let leftover = &active_raw[consumed..];
             if leftover.is_empty() {
                 carry.clear();
@@ -1423,8 +1422,8 @@ fn emit_random_access_window_with(
             }
         } else if active_raw.len() >= TEXT_CHUNK_BYTES || (is_window_eof && is_true_eof) {
             let forced = decode_slice_with_map(active_raw, active_base, encoding);
-            let (emit_start, emit_end) = forced.offset_map.raw_range();
-            emit_decoded_chunk(emitter, forced.text, emit_start, emit_end, enc_name)?;
+            let (_, emit_end) = forced.offset_map.raw_range();
+            emit_decoded_chunk(emitter, forced, enc_name)?;
             carry.clear();
             carry_offset = emit_end;
         } else {
@@ -1437,8 +1436,7 @@ fn emit_random_access_window_with(
 
     if !carry.is_empty() && end == total_len {
         let decoded = decode_slice_with_map(&carry, carry_offset, encoding);
-        let (emit_start, emit_end) = decoded.offset_map.raw_range();
-        emit_decoded_chunk(emitter, decoded.text, emit_start, emit_end, enc_name)?;
+        emit_decoded_chunk(emitter, decoded, enc_name)?;
     }
 
     Ok(())
@@ -1487,15 +1485,13 @@ fn emit_slice_window_with(
             let (decoded, consumed) =
                 chunk_decoder.decode_chunk(slice, raw_start, is_final && is_true_eof);
             if consumed > 0 {
-                let (emit_start, emit_end) = decoded.offset_map.raw_range();
-                emit_decoded_chunk(emitter, decoded.text, emit_start, emit_end, enc_name)?;
+                emit_decoded_chunk(emitter, decoded, enc_name)?;
                 pos += consumed;
             } else if is_final && !is_true_eof {
                 break;
             } else {
                 let forced = decode_slice_with_map(slice, raw_start, encoding);
-                let (emit_start, emit_end) = forced.offset_map.raw_range();
-                emit_decoded_chunk(emitter, forced.text, emit_start, emit_end, enc_name)?;
+                emit_decoded_chunk(emitter, forced, enc_name)?;
                 pos = chunk_end;
             }
             continue;
@@ -1519,6 +1515,7 @@ fn emit_slice_window_with(
                 }],
                 base_offset: Some(raw_start),
                 encoding: Some(enc_name.to_string()),
+                offset_map: None,
             })?;
             emitter.emit(ExtractEvent::Progress {
                 scanned_bytes_delta: raw_end - raw_start,
@@ -1526,7 +1523,7 @@ fn emit_slice_window_with(
             })?;
         } else {
             let decoded = decode_slice_with_map(slice, raw_start, encoding);
-            emit_decoded_chunk(emitter, decoded.text, raw_start, raw_end, enc_name)?;
+            emit_decoded_chunk(emitter, decoded, enc_name)?;
         }
 
         pos = chunk_end;
@@ -1567,23 +1564,24 @@ fn trim_incomplete_tail(
 
 fn emit_decoded_chunk(
     emitter: &mut AttemptEmitter<'_>,
-    text: String,
-    raw_start: u64,
-    raw_end: u64,
+    decoded: DecodedTextChunk,
     enc_name: &str,
 ) -> Result<(), ExtractError> {
+    let (raw_start, raw_end) = decoded.offset_map.raw_range();
     if raw_end <= raw_start {
         return Ok(());
     }
-    if !text.is_empty() {
+    if !decoded.text.is_empty() {
+        let offset_map = (!decoded.encoding.is_utf8()).then_some(decoded.offset_map);
         emitter.emit(ExtractEvent::TextChunk {
-            text: Cow::Owned(text),
+            text: Cow::Owned(decoded.text),
             locator_segments: vec![LocatorSegment::FileByteRange {
                 start: raw_start,
                 end: raw_end,
             }],
             base_offset: Some(raw_start),
             encoding: Some(enc_name.to_string()),
+            offset_map,
         })?;
     }
     emitter.emit(ExtractEvent::Progress {
@@ -1675,8 +1673,7 @@ fn extract_sequential_with(
         if carry.is_empty() {
             if stream_eof || hit_cap {
                 let (decoded, _) = chunk_decoder.decode_chunk(&[], carry_offset, true);
-                let (emit_start, emit_end) = decoded.offset_map.raw_range();
-                emit_decoded_chunk(emitter, decoded.text, emit_start, emit_end, enc_name)?;
+                emit_decoded_chunk(emitter, decoded, enc_name)?;
                 break;
             }
             continue;
@@ -1685,14 +1682,12 @@ fn extract_sequential_with(
         let at_end = stream_eof || hit_cap;
         let (decoded, consumed) = chunk_decoder.decode_chunk(&carry, carry_offset, at_end);
         if consumed > 0 {
-            let (emit_start, emit_end) = decoded.offset_map.raw_range();
-            emit_decoded_chunk(emitter, decoded.text, emit_start, emit_end, enc_name)?;
+            emit_decoded_chunk(emitter, decoded, enc_name)?;
             carry_offset = carry_offset.saturating_add(u64::try_from(consumed).unwrap_or(u64::MAX));
             carry.drain(..consumed);
         } else if at_end || carry.len() >= TEXT_CHUNK_BYTES || carry.len() == prev_len {
             let decoded = decode_slice_with_map(&carry, carry_offset, encoding);
-            let (emit_start, emit_end) = decoded.offset_map.raw_range();
-            emit_decoded_chunk(emitter, decoded.text, emit_start, emit_end, enc_name)?;
+            emit_decoded_chunk(emitter, decoded, enc_name)?;
             carry_offset =
                 carry_offset.saturating_add(u64::try_from(carry.len()).unwrap_or(u64::MAX));
             carry.clear();

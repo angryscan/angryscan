@@ -44,6 +44,7 @@ impl ExtractSink for CapturingSink {
                 locator_segments,
                 base_offset,
                 encoding,
+                ..
             } => {
                 self.chunks
                     .push((text.into_owned(), locator_segments, base_offset, encoding));
@@ -1827,6 +1828,7 @@ fn gate6_f4_ole2_sequential_beyond_replay_cap_escalates_and_rewinds_to_tier2() {
                 locator_segments: vec![LocatorSegment::FileByteRange { start: 0, end: 16 }],
                 base_offset: Some(0),
                 encoding: Some(String::from("UTF-8")),
+                offset_map: None,
             })?;
             Ok(ExtractOutcome::Completed {
                 estimated: false,
@@ -2153,6 +2155,7 @@ fn gate7_f9_ole2_respects_custom_sequential_replay_cap_and_distinguishes_eof() {
                 locator_segments: Vec::new(),
                 base_offset: None,
                 encoding: Some(String::from("utf-8")),
+                offset_map: None,
             })?;
             Ok(ExtractOutcome::Completed {
                 estimated: false,

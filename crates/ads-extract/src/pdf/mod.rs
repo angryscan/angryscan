@@ -350,6 +350,7 @@ fn extract_selected_pages(
                 }],
                 base_offset: None,
                 encoding: Some(String::from("utf-8")),
+                offset_map: None,
             })?;
         }
 

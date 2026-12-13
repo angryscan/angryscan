@@ -696,6 +696,7 @@ impl<'a, 'b> XmlVisitState<'a, 'b> {
                 locator_segments: pending_loc,
                 base_offset: None,
                 encoding: Some(String::from("UTF-8")),
+                offset_map: None,
             })?;
         }
         let piece_loc = self.build_locators(current_path, start_pos, end_pos);
@@ -704,6 +705,7 @@ impl<'a, 'b> XmlVisitState<'a, 'b> {
             locator_segments: piece_loc,
             base_offset: None,
             encoding: Some(String::from("UTF-8")),
+            offset_map: None,
         })
     }
 

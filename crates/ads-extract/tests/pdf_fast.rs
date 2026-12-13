@@ -42,6 +42,7 @@ impl ExtractSink for CapturingSink {
                 locator_segments,
                 base_offset,
                 encoding,
+                ..
             } => {
                 self.chunks
                     .push((text.into_owned(), locator_segments, base_offset, encoding));
@@ -850,6 +851,7 @@ impl FormatExtractor for MockPdfTier2 {
             locator_segments: vec![LocatorSegment::DocumentPage { page: 1 }],
             base_offset: None,
             encoding: Some(String::from("utf-8")),
+            offset_map: None,
         })?;
         Ok(ExtractOutcome::Completed {
             estimated: false,
@@ -2453,6 +2455,7 @@ fn gate7_f4_sequential_pdf_over_256k_promotes_and_rewinds_for_tier2() {
                 locator_segments: vec![LocatorSegment::DocumentPage { page: 1 }],
                 base_offset: None,
                 encoding: Some(String::from("utf-8")),
+                offset_map: None,
             })?;
             Ok(ExtractOutcome::Completed {
                 estimated: false,

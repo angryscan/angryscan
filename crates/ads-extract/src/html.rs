@@ -644,6 +644,7 @@ impl<'a, 'b> HtmlExtractState<'a, 'b> {
                     locator_segments: loc,
                     base_offset: None,
                     encoding: Some(String::from("UTF-8")),
+                    offset_map: None,
                 })?;
             }
             table.set_headers(pending_headers);
@@ -840,6 +841,7 @@ impl<'a, 'b> HtmlExtractState<'a, 'b> {
                 locator_segments: loc,
                 base_offset: None,
                 encoding: Some(String::from("UTF-8")),
+                offset_map: None,
             })?;
         }
         if !fields_to_emit.is_empty() {
@@ -931,6 +933,7 @@ impl<'a, 'b> HtmlExtractState<'a, 'b> {
             locator_segments: loc,
             base_offset: None,
             encoding: Some(String::from("UTF-8")),
+            offset_map: None,
         })
     }
 

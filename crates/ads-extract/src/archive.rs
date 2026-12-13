@@ -1281,6 +1281,7 @@ impl ExtractSink for RecursiveSink<'_, '_> {
                 locator_segments,
                 base_offset,
                 encoding,
+                offset_map,
             } => {
                 let prefixed = prepend_prefix(self.prefix, locator_segments);
                 self.outer_sink.on_event(ExtractEvent::TextChunk {
@@ -1288,6 +1289,7 @@ impl ExtractSink for RecursiveSink<'_, '_> {
                     locator_segments: prefixed,
                     base_offset,
                     encoding,
+                    offset_map,
                 })
             }
             ExtractEvent::RecordBatch { mut fields } => {

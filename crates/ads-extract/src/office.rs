@@ -685,6 +685,7 @@ impl<'a, 'b> CanonicalTextStreamEmitter<'a, 'b> {
             ],
             base_offset: Some(start),
             encoding: Some(String::from("UTF-8")),
+            offset_map: None,
         })
     }
 
