@@ -44,6 +44,7 @@ pub struct Pack {
     version: Version,
     min_engine_abi: u16,
     key_id: [u8; 32],
+    untrusted: bool,
     detectors: Vec<Detector>,
     dictionaries: InMemoryDictionaryProvider,
     locales: BTreeMap<String, LocaleBundle>,
@@ -66,6 +67,50 @@ impl Pack {
         trust_store: &TrustStore,
         limits: &PackLoadLimits,
     ) -> Result<Self, PackError> {
+        Self::from_bytes_inner(bytes, trust_store, limits, false)
+    }
+
+    /// Loads an `.adspack` container from an in-memory byte slice, allowing unknown signing keys.
+    ///
+    /// If `header.key_id` is present in `trust_store`, the Ed25519 signature is still strictly
+    /// verified (returning [`PackError::InvalidSignature`] if invalid and `is_untrusted() == false`
+    /// if valid). Only when `header.key_id` is absent from `trust_store` is signature verification
+    /// bypassed, returning a [`Pack`] with `is_untrusted() == true`. All framing, size limits,
+    /// `min_engine_abi`, `MAX_DETECTORS`, and detector invariant checks remain strictly enforced.
+    pub fn from_bytes_allow_untrusted(
+        bytes: &[u8],
+        trust_store: &TrustStore,
+        limits: &PackLoadLimits,
+    ) -> Result<Self, PackError> {
+        Self::from_bytes_inner(bytes, trust_store, limits, true)
+    }
+
+    /// Reads and verifies an `.adspack` file from disk while enforcing `limits` before full buffering.
+    pub fn load_file(
+        path: impl AsRef<Path>,
+        trust_store: &TrustStore,
+        limits: &PackLoadLimits,
+    ) -> Result<Self, PackError> {
+        Self::load_file_inner(path.as_ref(), trust_store, limits, false)
+    }
+
+    /// Reads an `.adspack` file from disk while enforcing `limits`, allowing unknown signing keys.
+    ///
+    /// See [`Pack::from_bytes_allow_untrusted`] for the exact verification and trust semantics.
+    pub fn load_file_allow_untrusted(
+        path: impl AsRef<Path>,
+        trust_store: &TrustStore,
+        limits: &PackLoadLimits,
+    ) -> Result<Self, PackError> {
+        Self::load_file_inner(path.as_ref(), trust_store, limits, true)
+    }
+
+    fn from_bytes_inner(
+        bytes: &[u8],
+        trust_store: &TrustStore,
+        limits: &PackLoadLimits,
+        allow_untrusted: bool,
+    ) -> Result<Self, PackError> {
         let header = parse_fixed_header(bytes, limits)?;
 
         if bytes.len() < header.expected_total {
@@ -75,22 +120,25 @@ impl Pack {
             return Err(PackError::TrailingBytes);
         }
 
-        let verifying_key = trust_store
-            .get(&header.key_id)
-            .ok_or(PackError::UnknownSigningKey(header.key_id))?;
-
         let header_bytes = &bytes[..header.header_len];
         let sig_bytes = &bytes[header.header_len..header.header_len + ADSPACK_SIGNATURE_LEN];
         let compressed_payload = &bytes[header.header_len + ADSPACK_SIGNATURE_LEN..];
 
-        let signature =
-            Signature::from_slice(sig_bytes).map_err(|_| PackError::InvalidSignature)?;
-        let mut signed_msg = Vec::with_capacity(header_bytes.len() + compressed_payload.len());
-        signed_msg.extend_from_slice(header_bytes);
-        signed_msg.extend_from_slice(compressed_payload);
-        verifying_key
-            .verify_strict(&signed_msg, &signature)
-            .map_err(|_| PackError::InvalidSignature)?;
+        let untrusted = if let Some(verifying_key) = trust_store.get(&header.key_id) {
+            let signature =
+                Signature::from_slice(sig_bytes).map_err(|_| PackError::InvalidSignature)?;
+            let mut signed_msg = Vec::with_capacity(header_bytes.len() + compressed_payload.len());
+            signed_msg.extend_from_slice(header_bytes);
+            signed_msg.extend_from_slice(compressed_payload);
+            verifying_key
+                .verify_strict(&signed_msg, &signature)
+                .map_err(|_| PackError::InvalidSignature)?;
+            false
+        } else if allow_untrusted {
+            true
+        } else {
+            return Err(PackError::UnknownSigningKey(header.key_id));
+        };
 
         if header.uncompressed_len > limits.max_decompressed_pack_bytes as u64 {
             return Err(PackError::PackTooLarge {
@@ -113,14 +161,14 @@ impl Pack {
             });
         }
 
-        Self::from_cbor_bytes(&decompressed, header.key_id)
+        Self::from_cbor_bytes(&decompressed, header.key_id, untrusted)
     }
 
-    /// Reads and verifies an `.adspack` file from disk while enforcing `limits` before full buffering.
-    pub fn load_file(
-        path: impl AsRef<Path>,
+    fn load_file_inner(
+        path: &Path,
         trust_store: &TrustStore,
         limits: &PackLoadLimits,
+        allow_untrusted: bool,
     ) -> Result<Self, PackError> {
         let mut file = File::open(path)?;
         let mut fixed_hdr = [0u8; ADSPACK_FIXED_HEADER_LEN];
@@ -143,10 +191,14 @@ impl Pack {
         file.take((remaining_needed as u64).saturating_add(1))
             .read_to_end(&mut bytes)?;
 
-        Self::from_bytes(&bytes, trust_store, limits)
+        Self::from_bytes_inner(&bytes, trust_store, limits, allow_untrusted)
     }
 
-    fn from_cbor_bytes(cbor_bytes: &[u8], key_id: [u8; 32]) -> Result<Self, PackError> {
+    fn from_cbor_bytes(
+        cbor_bytes: &[u8],
+        key_id: [u8; 32],
+        untrusted: bool,
+    ) -> Result<Self, PackError> {
         #[derive(Deserialize)]
         struct PackAbiProbe {
             #[serde(default = "default_engine_abi")]
@@ -212,6 +264,7 @@ impl Pack {
             version: payload.pack_version,
             min_engine_abi: payload.min_engine_abi,
             key_id,
+            untrusted,
             detectors,
             dictionaries: payload.dictionaries,
             locales,
@@ -264,6 +317,7 @@ impl Pack {
             version,
             min_engine_abi,
             key_id: [0u8; 32],
+            untrusted: false,
             detectors,
             dictionaries,
             locales,
@@ -292,6 +346,12 @@ impl Pack {
     #[must_use]
     pub const fn key_id(&self) -> &[u8; 32] {
         &self.key_id
+    }
+
+    /// Returns `true` if this pack was loaded via an `*_allow_untrusted` API with an unknown `key_id`.
+    #[must_use]
+    pub const fn is_untrusted(&self) -> bool {
+        self.untrusted
     }
 
     /// Returns the number of detectors contained in this pack.
@@ -337,6 +397,29 @@ impl Pack {
     #[must_use]
     pub fn localize(&self, locale: &str, message_id: &str) -> Option<String> {
         self.localize_with_args(locale, message_id, None)
+    }
+
+    /// Resolves the localized display name of `detector_key` (`detector-<slug>-name`) with BCP-47 and `"en"` fallback.
+    #[must_use]
+    pub fn detector_name(&self, locale: &str, detector_key: &str) -> Option<String> {
+        self.detector_locale_field(locale, detector_key, "name")
+    }
+
+    /// Resolves the localized description of `detector_key` (`detector-<slug>-description`) with BCP-47 and `"en"` fallback.
+    #[must_use]
+    pub fn detector_description(&self, locale: &str, detector_key: &str) -> Option<String> {
+        self.detector_locale_field(locale, detector_key, "description")
+    }
+
+    fn detector_locale_field(
+        &self,
+        locale: &str,
+        detector_key: &str,
+        suffix: &str,
+    ) -> Option<String> {
+        let slug = detector_ftl_slug(detector_key);
+        let message_id = format!("detector-{slug}-{suffix}");
+        self.localize(locale, &message_id)
     }
 
     /// Resolves and formats a Fluent message with optional [`FluentArgs`] and fallback to `"en"`.
@@ -391,6 +474,12 @@ impl Pack {
         let value = entry.bundle.format_pattern(pattern, args, &mut errors);
         Some(value.into_owned())
     }
+}
+
+/// Converts a canonical detector key (e.g. `"ru.inn_12"`) into a Fluent message slug (`"ru-inn-12"`).
+#[must_use]
+pub fn detector_ftl_slug(detector_key: &str) -> String {
+    detector_key.replace(['.', '_'], "-")
 }
 
 fn sort_and_index_detectors(mut detectors: Vec<Detector>) -> Result<Vec<Detector>, PackError> {

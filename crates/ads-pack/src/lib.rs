@@ -33,7 +33,7 @@ pub use model::{
 pub use overlay::{
     OverlayDiagnostic, OverlayResolver, PackSourceKind, ResolvedCatalog, ResolvedDetector,
 };
-pub use pack::Pack;
+pub use pack::{Pack, detector_ftl_slug};
 pub use trust::{
     TrustStore, builtin_pubkey, builtin_pubkeys, compute_pack_key_id, parse_pubkey_hex,
     parse_pubkeys_text, parse_seed_hex,
