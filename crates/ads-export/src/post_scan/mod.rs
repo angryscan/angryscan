@@ -21,13 +21,14 @@ use ads_reveal::{
 };
 use ads_sink::{FindingRecord, ObjectScanSummary, ObjectStatus, ScanLifecycleState};
 use ads_store::{
-    DistinctStreamError, ObjectFilter, ObjectPageRequest, ObjectRow, ObjectSort, ScanMeta,
-    ScanStore, StoredDistinctValue,
+    DistinctStreamError, IndexSnapshot, IndexedRowRef, ObjectRow, ScanMeta, ScanStore,
+    StoredDistinctValue,
 };
 use ads_types::{DetectorId, Locator, Severity};
 use ads_validate::CustomValidator;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
+use zeroize::Zeroizing;
 
 use crate::dto::{ExportDistinctValueDto, ExportFindingDto, RevealExportStatus};
 use crate::error::{ExportError, ExportFormat};
@@ -39,7 +40,6 @@ use crate::format_util::{
 /// Excel's hard limit on total rows per worksheet (including the header row).
 pub const XLSX_MAX_ROWS_PER_SHEET: u32 = 1_048_576;
 
-const OBJECT_PAGE_SIZE: usize = 512;
 const MAX_DISTINCT_REVEAL_ATTEMPTS: usize = 8;
 
 /// Grouping mode for post-scan exports (`JSONL` and `CSV`).
@@ -409,35 +409,54 @@ impl ManifestMetaTable {
     }
 }
 
+fn materialize_object_row(row: &IndexedRowRef<'_>, snapshot: &IndexSnapshot) -> ObjectRow {
+    ObjectRow {
+        row_id: row.row_id,
+        object_id: row.object_id,
+        uri: String::from(row.uri),
+        dir_id: row.dir_id,
+        size: row.size,
+        finding_count: row.finding_count,
+        status: row.status,
+        max_severity: row.max_severity,
+        format: snapshot.format_dict.get(row.format_id).map(String::from),
+        source_id: snapshot.source_dict.get(row.source_id).map(String::from),
+        object_flags: row.object_flags,
+        error_kind: row.error_kind,
+        skip_reason: row.skip_reason.cloned(),
+        detector_ids: row.detector_ids.to_vec(),
+    }
+}
+
 pub(crate) fn for_each_affected_object<F>(store: &ScanStore, mut f: F) -> Result<(), ExportError>
 where
     F: FnMut(&ObjectRow, Option<&ObjectScanSummary>) -> Result<(), ExportError>,
 {
-    let filter = ObjectFilter {
-        statuses: vec![ObjectStatus::Affected],
-        ..ObjectFilter::default()
-    };
-    let mut offset = 0usize;
-    loop {
-        let resp = store.query_objects(&ObjectPageRequest {
-            filter: filter.clone(),
-            sort: ObjectSort::ObjectIdAsc,
-            offset,
-            limit: OBJECT_PAGE_SIZE,
-            anchor_object_id: None,
-            include_facets: false,
-        });
-        if resp.rows.is_empty() {
-            break;
+    let snapshot = store.live_index_snapshot();
+    let mut affected: Vec<(u64, u32)> = Vec::new();
+    for (_seg_idx, seg) in snapshot.iter_segments() {
+        let Some(bitmap) = seg.by_status.get(&ObjectStatus::Affected) else {
+            continue;
+        };
+        affected.reserve(usize::try_from(bitmap.len()).unwrap_or(0));
+        for local_row in bitmap {
+            let Some(idx) = usize::try_from(local_row).ok() else {
+                continue;
+            };
+            if let Some(&object_id) = seg.object_ids.get(idx) {
+                affected.push((object_id, seg.global_row_id(local_row)));
+            }
         }
-        for row in &resp.rows {
-            let summary = store.object_summary(row.object_id);
-            f(row, summary.as_ref())?;
-        }
-        offset = offset.saturating_add(resp.rows.len());
-        if u64::try_from(offset).unwrap_or(u64::MAX) >= resp.total_matches {
-            break;
-        }
+    }
+    affected.sort_unstable();
+
+    for (object_id, row_id) in affected {
+        let Some(row_ref) = snapshot.get_row(row_id) else {
+            continue;
+        };
+        let row = materialize_object_row(&row_ref, &snapshot);
+        let summary = store.object_summary(object_id);
+        f(&row, summary.as_ref())?;
     }
     Ok(())
 }
@@ -468,7 +487,7 @@ pub(crate) fn resolve_finding_raw_value(
     detector_key: &str,
     finding: &FindingRecord,
     options: &PostScanExportOptions<'_>,
-) -> (Option<String>, Option<RevealExportStatus>) {
+) -> (Option<Zeroizing<String>>, Option<RevealExportStatus>) {
     if !options.include_raw_values {
         return (None, None);
     }
@@ -480,7 +499,7 @@ pub(crate) fn resolve_finding_raw_value(
             .reveal_on_export
             .as_ref()
             .map(|_| RevealExportStatus::Revealed);
-        return (Some(raw.clone()), status);
+        return (Some(Zeroizing::new(raw.clone())), status);
     }
 
     let Some(ctx) = &options.reveal_on_export else {
@@ -511,13 +530,10 @@ fn map_resolve_outcome(
     outcome: ResolveOutcome,
     path: &Path,
     locator: &Locator,
-) -> (Option<String>, RevealExportStatus) {
+) -> (Option<Zeroizing<String>>, RevealExportStatus) {
     match outcome {
         ResolveOutcome::Resolved(span) => match span.status {
-            SpanVerifyStatus::Verified => (
-                Some(span.matched_value.to_string()),
-                RevealExportStatus::Revealed,
-            ),
+            SpanVerifyStatus::Verified => (Some(span.matched_value), RevealExportStatus::Revealed),
             SpanVerifyStatus::ValueChanged => (None, RevealExportStatus::ValueChanged),
             SpanVerifyStatus::BoundaryBroken => (None, RevealExportStatus::BoundaryBroken),
             SpanVerifyStatus::NotAMatch => {
@@ -553,7 +569,7 @@ pub(crate) fn resolve_distinct_raw_value(
     distinct: &StoredDistinctValue,
     table: &ManifestMetaTable,
     options: &PostScanExportOptions<'_>,
-) -> Result<(Option<String>, Option<RevealExportStatus>), ExportError> {
+) -> Result<(Option<Zeroizing<String>>, Option<RevealExportStatus>), ExportError> {
     if !options.include_raw_values {
         return Ok((None, None));
     }
@@ -619,6 +635,13 @@ pub(crate) fn resolve_distinct_raw_value(
             if options.reveal_on_export.is_none() {
                 return Ok((None, None));
             }
+            match status {
+                Some(
+                    RevealExportStatus::KeyUnavailable | RevealExportStatus::UnsupportedDetector,
+                ) => return Ok((None, status)),
+                Some(RevealExportStatus::SourceMissing | RevealExportStatus::IoError) => break,
+                _ => {}
+            }
         }
     }
 
@@ -630,6 +653,10 @@ pub(crate) fn resolve_distinct_raw_value(
     } else {
         Ok((None, None))
     }
+}
+
+fn into_dto_raw_value(raw: Option<Zeroizing<String>>) -> Option<String> {
+    raw.map(|mut z| std::mem::take(&mut *z))
 }
 
 pub(crate) fn build_export_finding_dto(
@@ -668,7 +695,7 @@ pub(crate) fn build_export_finding_dto(
         masked_preview: finding.masked_preview.as_str().to_owned(),
         locator: format_locator(&finding.locator),
         sanitized_context: finding.sanitized_context.clone(),
-        raw_value,
+        raw_value: into_dto_raw_value(raw_value),
         reveal_status,
     }
 }
@@ -702,7 +729,7 @@ pub(crate) fn build_export_distinct_dto(
         masked_preview: distinct.masked_preview.as_str().to_owned(),
         total_count: distinct.total_count,
         affected_object_count: distinct.affected_object_count,
-        raw_value,
+        raw_value: into_dto_raw_value(raw_value),
         reveal_status,
     })
 }

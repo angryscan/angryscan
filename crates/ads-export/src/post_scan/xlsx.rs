@@ -393,7 +393,7 @@ fn write_distinct_values_sheet(
             &affected_str,
         ];
         if options.include_raw_values {
-            cells.push(raw_val.as_deref().unwrap_or(""));
+            cells.push(raw_val.as_deref().map_or("", String::as_str));
             cells.push(&reveal_str);
         }
         paged.write_row(&cells)?;
@@ -467,7 +467,7 @@ fn write_findings_sheets(
             context,
         ];
         if options.include_raw_values {
-            cells.push(raw_val.as_deref().unwrap_or(""));
+            cells.push(raw_val.as_deref().map_or("", String::as_str));
             cells.push(&reveal_str);
         }
         paged.write_row(&cells)

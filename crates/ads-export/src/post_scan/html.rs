@@ -491,7 +491,7 @@ fn write_html_findings_table<W: Write>(
             write!(
                 out,
                 "<td><code>{}</code></td><td>{}</td>",
-                escape_html(raw_val.as_deref().unwrap_or("")),
+                escape_html(raw_val.as_deref().map_or("", String::as_str)),
                 escape_html(&reveal_str),
             )?;
         }

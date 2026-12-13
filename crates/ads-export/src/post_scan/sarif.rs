@@ -348,7 +348,7 @@ pub(crate) fn write_post_scan_sarif<W: Write>(
                     confidence_bp: finding.confidence_bp,
                     masked_preview: finding.masked_preview.as_str(),
                     sanitized_context: finding.sanitized_context.as_deref(),
-                    raw_value: raw_val.as_deref(),
+                    raw_value: raw_val.as_deref().map(String::as_str),
                     reveal_status,
                 },
             };

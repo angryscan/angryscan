@@ -91,7 +91,7 @@ fn write_csv_occurrences<W: Write>(
             context,
         ];
         if options.include_raw_values {
-            cells.push(raw_val.as_deref().unwrap_or(""));
+            cells.push(raw_val.as_deref().map_or("", String::as_str));
             cells.push(&reveal_str);
         }
         write_csv_row(out, &cells)?;
@@ -153,7 +153,7 @@ fn write_csv_distinct<W: Write>(
             &affected_count,
         ];
         if options.include_raw_values {
-            cells.push(raw_val.as_deref().unwrap_or(""));
+            cells.push(raw_val.as_deref().map_or("", String::as_str));
             cells.push(&reveal_str);
         }
         write_csv_row(out, &cells)?;

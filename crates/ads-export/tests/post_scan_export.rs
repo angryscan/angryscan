@@ -1413,3 +1413,451 @@ fn f1_sarif_utf8_columns_and_oob_omission_in_single_pass() {
     assert!(r2.get("startLine").is_none());
     assert!(r2.get("startColumn").is_none());
 }
+
+fn extract_obj_sequence(text: &str, prefix: &str, suffix: &str) -> Vec<u64> {
+    let mut ids = Vec::new();
+    let mut rest = text;
+    while let Some(pos) = rest.find(prefix) {
+        let after = &rest[pos + prefix.len()..];
+        if let Some(end) = after.find(suffix)
+            && let Ok(id) = after[..end].parse::<u64>()
+        {
+            ids.push(id);
+            rest = &after[end + suffix.len()..];
+            continue;
+        }
+        rest = after;
+    }
+    ids
+}
+
+fn setup_1500_affected_objects_store(tmp: &TempDir, total_affected: u64) -> std::path::PathBuf {
+    let gov = test_governor();
+    let store = ScanStore::create(tmp.path().join("scans"), make_store_config(false), gov).unwrap();
+    let scan_dir = store.scan_dir().to_path_buf();
+    let mut w = store.open_worker_writer(0).unwrap();
+
+    // Emit affected objects in descending object_id order across multiple batches
+    // so row_id order != object_id order, plus non-affected objects that must be skipped.
+    let ids_desc: Vec<u64> = (1..=total_affected).rev().collect();
+    for chunk in ids_desc.chunks(200) {
+        let mut findings = Vec::with_capacity(chunk.len());
+        let mut summaries = Vec::with_capacity(chunk.len());
+        for &id in chunk {
+            let uri = format!("file:///tmp/obj_{id:04}.txt");
+            findings.push(make_card_finding(
+                id,
+                &uri,
+                vec![LocatorSegment::FileByteRange { start: 0, end: 19 }],
+                None,
+            ));
+            let mut s = ObjectScanSummary::new(id, &uri, ObjectStatus::Affected);
+            s.occurrence_count = 1;
+            s.distinct_value_count = 1;
+            s.max_severity = Some(Severity::High);
+            s.format = Some(String::from("text"));
+            summaries.push(s);
+        }
+        w.emit_batch(FindingBatch::new(findings, summaries, vec![]))
+            .unwrap();
+    }
+    w.emit_batch(FindingBatch::new(
+        vec![],
+        vec![
+            ObjectScanSummary::new(10_001, "file:///tmp/clean_ignored.txt", ObjectStatus::Clean),
+            ObjectScanSummary::new(
+                10_002,
+                "file:///tmp/skipped_ignored.txt",
+                ObjectStatus::Skipped,
+            ),
+        ],
+        vec![],
+    ))
+    .unwrap();
+    w.flush().unwrap();
+    store.finalize().unwrap();
+    scan_dir
+}
+
+fn export_format_bytes(
+    ro: &ScanStore,
+    format: ExportFormat,
+    packs: &[Pack],
+) -> Vec<u8> {
+    let mut buf = Vec::new();
+    export_scan_to_writer(
+        ro,
+        &mut buf,
+        &PostScanExportOptions {
+            format,
+            localizer: Localizer::new("en"),
+            packs,
+            ..PostScanExportOptions::default()
+        },
+    )
+    .unwrap();
+    buf
+}
+
+#[test]
+fn gate8_f1_exports_1500_affected_objects_in_object_id_asc_order_across_all_formats() {
+    const TOTAL_AFFECTED: u64 = 1500;
+    let tmp = TempDir::new().unwrap();
+    let (_, packs) = build_test_plan();
+    let scan_dir = setup_1500_affected_objects_store(&tmp, TOTAL_AFFECTED);
+
+    let ro = ScanStore::open_readonly(&scan_dir).unwrap();
+    let expected_ids: Vec<u64> = (1..=TOTAL_AFFECTED).collect();
+
+    // 1. JSONL
+    let jsonl_buf = export_format_bytes(&ro, ExportFormat::Jsonl, &packs);
+    let jsonl_ids: Vec<u64> = String::from_utf8(jsonl_buf)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<ExportFindingDto>(l).unwrap().object_id)
+        .collect();
+    assert_eq!(jsonl_ids, expected_ids);
+
+    // 2. CSV
+    let csv_buf = export_format_bytes(&ro, ExportFormat::Csv, &packs);
+    let csv_ids: Vec<u64> = String::from_utf8(csv_buf)
+        .unwrap()
+        .lines()
+        .skip(1)
+        .map(|line| line.split(',').next().unwrap().parse::<u64>().unwrap())
+        .collect();
+    assert_eq!(csv_ids, expected_ids);
+
+    // 3. SARIF
+    let sarif_buf = export_format_bytes(&ro, ExportFormat::Sarif, &packs);
+    let sarif: serde_json::Value = serde_json::from_slice(&sarif_buf).unwrap();
+    let sarif_ids: Vec<u64> = sarif["runs"][0]["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["properties"]["objectId"].as_u64().unwrap())
+        .collect();
+    assert_eq!(sarif_ids, expected_ids);
+
+    // 4. HTML (both Affected Objects table and Findings table)
+    let html_buf = export_format_bytes(&ro, ExportFormat::Html, &packs);
+    let html = String::from_utf8(html_buf).unwrap();
+    assert!(!html.contains("clean_ignored.txt"));
+    assert!(!html.contains("skipped_ignored.txt"));
+    let html_ids = extract_obj_sequence(&html, "file:///tmp/obj_", ".txt");
+    let mut expected_twice = expected_ids.clone();
+    expected_twice.extend_from_slice(&expected_ids);
+    assert_eq!(html_ids, expected_twice);
+
+    // 5. XLSX (Affected Objects sheet + Findings sheet)
+    let xlsx_buf = export_format_bytes(&ro, ExportFormat::Xlsx, &packs);
+    let entries = read_zip_entries(xlsx_buf);
+    let affected_sheet = entries.get("xl/worksheets/sheet2.xml").unwrap();
+    let findings_sheet = entries.get("xl/worksheets/sheet4.xml").unwrap();
+    assert_eq!(
+        extract_obj_sequence(affected_sheet, "file:///tmp/obj_", ".txt"),
+        expected_ids
+    );
+    assert_eq!(
+        extract_obj_sequence(findings_sheet, "file:///tmp/obj_", ".txt"),
+        expected_ids
+    );
+}
+
+fn setup_deleted_many_and_intact_one_store(tmp: &TempDir) -> std::path::PathBuf {
+    let gov = test_governor();
+    let deleted_path = tmp.path().join("01_deleted_many.txt");
+    let intact_path = tmp.path().join("02_intact_one.txt");
+
+    let mut deleted_body = String::new();
+    for i in 0..10 {
+        let _ = writeln!(deleted_body, "row{i}={RAW_CARD}");
+    }
+    fs::write(&deleted_path, &deleted_body).unwrap();
+    let intact_body = format!("card={RAW_CARD}\n");
+    fs::write(&intact_path, &intact_body).unwrap();
+
+    let deleted_uri = path_to_file_uri(&deleted_path);
+    let intact_uri = path_to_file_uri(&intact_path);
+
+    let store = ScanStore::create(tmp.path().join("scans"), make_store_config(false), gov).unwrap();
+    let scan_dir = store.scan_dir().to_path_buf();
+    let mut w = store.open_worker_writer(0).unwrap();
+
+    let mut findings = Vec::new();
+    let mut search_from = 0usize;
+    for _ in 0..10 {
+        let rel = deleted_body[search_from..].find(RAW_CARD).unwrap();
+        let start_usize = search_from + rel;
+        let start = start_usize as u64;
+        findings.push(make_card_finding(
+            1,
+            &deleted_uri,
+            vec![LocatorSegment::FileByteRange {
+                start,
+                end: start + RAW_CARD.len() as u64,
+            }],
+            None,
+        ));
+        search_from = start_usize + RAW_CARD.len();
+    }
+    let intact_start = intact_body.find(RAW_CARD).unwrap() as u64;
+    findings.push(make_card_finding(
+        2,
+        &intact_uri,
+        vec![LocatorSegment::FileByteRange {
+            start: intact_start,
+            end: intact_start + RAW_CARD.len() as u64,
+        }],
+        None,
+    ));
+
+    let mut s1 = ObjectScanSummary::new(1, &deleted_uri, ObjectStatus::Affected);
+    s1.occurrence_count = 10;
+    s1.distinct_value_count = 1;
+    s1.max_severity = Some(Severity::High);
+
+    let mut s2 = ObjectScanSummary::new(2, &intact_uri, ObjectStatus::Affected);
+    s2.occurrence_count = 1;
+    s2.distinct_value_count = 1;
+    s2.max_severity = Some(Severity::High);
+
+    w.emit_batch(FindingBatch::new(findings, vec![s1, s2], vec![]))
+        .unwrap();
+    w.flush().unwrap();
+    store.finalize().unwrap();
+    drop(store);
+
+    fs::remove_file(&deleted_path).unwrap();
+    scan_dir
+}
+
+#[test]
+fn gate8_f2_distinct_reveal_skips_deleted_file_with_many_occurrences_to_intact_file() {
+    let tmp = TempDir::new().unwrap();
+    let (plan, packs) = build_test_plan();
+    let scan_dir = setup_deleted_many_and_intact_one_store(&tmp);
+
+    let ro = ScanStore::open_readonly(&scan_dir).unwrap();
+    let catalog = DetectionPlanCatalog::new(Arc::clone(&plan));
+    let valid_key = LedgerMasterKey::from_bytes(TEST_MASTER_KEY);
+    let resolver = FlatFileLocatorResolver;
+    let ctx = RevealOnExportContext {
+        catalog: &catalog,
+        keys: &valid_key,
+        resolver: &resolver,
+        custom_validator: None,
+    };
+
+    let mut jsonl_buf = Vec::new();
+    export_scan_to_writer(
+        &ro,
+        &mut jsonl_buf,
+        &PostScanExportOptions {
+            format: ExportFormat::Jsonl,
+            group_by: ExportGroupBy::Value,
+            include_raw_values: true,
+            reveal_on_export: Some(ctx),
+            localizer: Localizer::new("en"),
+            packs: &packs,
+            ..PostScanExportOptions::default()
+        },
+    )
+    .unwrap();
+    let dto: ExportDistinctValueDto =
+        serde_json::from_str(std::str::from_utf8(&jsonl_buf).unwrap().trim()).unwrap();
+    assert_eq!(dto.raw_value.as_deref(), Some(RAW_CARD));
+    assert_eq!(dto.reveal_status, Some(RevealExportStatus::Revealed));
+
+    let mut csv_buf = Vec::new();
+    export_scan_to_writer(
+        &ro,
+        &mut csv_buf,
+        &PostScanExportOptions {
+            format: ExportFormat::Csv,
+            group_by: ExportGroupBy::Value,
+            include_raw_values: true,
+            reveal_on_export: Some(ctx),
+            localizer: Localizer::new("en"),
+            packs: &packs,
+            ..PostScanExportOptions::default()
+        },
+    )
+    .unwrap();
+    let csv_text = String::from_utf8(csv_buf).unwrap();
+    assert!(csv_text.contains(RAW_CARD));
+    assert!(csv_text.contains("revealed"));
+}
+
+#[test]
+fn gate8_f3_reveal_on_export_succeeds_for_sarif_html_xlsx_and_csv() {
+    let tmp = TempDir::new().unwrap();
+    let (scan_dir, plan, packs) = run_reveal_test_scan(&tmp);
+    let ro = ScanStore::open_readonly(&scan_dir).unwrap();
+    let catalog = DetectionPlanCatalog::new(Arc::clone(&plan));
+    let valid_key = LedgerMasterKey::from_bytes(TEST_MASTER_KEY);
+    let resolver = FlatFileLocatorResolver;
+    let ctx = RevealOnExportContext {
+        catalog: &catalog,
+        keys: &valid_key,
+        resolver: &resolver,
+        custom_validator: None,
+    };
+
+    // SARIF
+    let mut sarif_buf = Vec::new();
+    export_scan_to_writer(
+        &ro,
+        &mut sarif_buf,
+        &PostScanExportOptions {
+            format: ExportFormat::Sarif,
+            include_raw_values: true,
+            reveal_on_export: Some(ctx),
+            localizer: Localizer::new("en"),
+            packs: &packs,
+            ..PostScanExportOptions::default()
+        },
+    )
+    .unwrap();
+    let sarif_text = String::from_utf8(sarif_buf).unwrap();
+    assert!(sarif_text.contains(RAW_CARD));
+    assert!(sarif_text.contains("revealed"));
+    assert!(sarif_text.contains("value_changed"));
+    assert!(sarif_text.contains("source_missing"));
+
+    // HTML
+    let mut html_buf = Vec::new();
+    export_scan_to_writer(
+        &ro,
+        &mut html_buf,
+        &PostScanExportOptions {
+            format: ExportFormat::Html,
+            include_raw_values: true,
+            reveal_on_export: Some(ctx),
+            localizer: Localizer::new("en"),
+            packs: &packs,
+            ..PostScanExportOptions::default()
+        },
+    )
+    .unwrap();
+    let html_text = String::from_utf8(html_buf).unwrap();
+    assert!(html_text.contains(RAW_CARD));
+    assert!(html_text.contains("revealed"));
+    assert!(html_text.contains("value_changed"));
+    assert!(html_text.contains("source_missing"));
+
+    // XLSX (Distinct Values + Findings sheets)
+    let mut xlsx_buf = Vec::new();
+    export_scan_to_writer(
+        &ro,
+        &mut xlsx_buf,
+        &PostScanExportOptions {
+            format: ExportFormat::Xlsx,
+            include_raw_values: true,
+            reveal_on_export: Some(ctx),
+            localizer: Localizer::new("en"),
+            packs: &packs,
+            ..PostScanExportOptions::default()
+        },
+    )
+    .unwrap();
+    let entries = read_zip_entries(xlsx_buf);
+    let distinct_sheet = entries.get("xl/worksheets/sheet3.xml").unwrap();
+    assert!(distinct_sheet.contains(RAW_CARD));
+    assert!(distinct_sheet.contains("revealed"));
+    let findings_sheet = entries.get("xl/worksheets/sheet4.xml").unwrap();
+    assert!(findings_sheet.contains(RAW_CARD));
+    assert!(findings_sheet.contains("value_changed"));
+    assert!(findings_sheet.contains("source_missing"));
+}
+
+#[test]
+fn gate8_f2_distinct_reveal_returns_immediately_on_unsupported_detector() {
+    let tmp = TempDir::new().unwrap();
+    let gov = test_governor();
+    let (plan, packs) = build_test_plan();
+
+    let intact_path = tmp.path().join("intact_fallback.txt");
+    let intact_body = format!("card={RAW_CARD}\n");
+    fs::write(&intact_path, &intact_body).unwrap();
+    let intact_uri = path_to_file_uri(&intact_path);
+    let intact_start = intact_body.find(RAW_CARD).unwrap() as u64;
+
+    let store = ScanStore::create(tmp.path().join("scans"), make_store_config(false), gov).unwrap();
+    let scan_dir = store.scan_dir().to_path_buf();
+    let mut w = store.open_worker_writer(0).unwrap();
+
+    // First object has an unknown detector key -> UnsupportedDetector (global error),
+    // second object is intact with valid detector key -> must not be reached.
+    let mut f_unsupported = make_card_finding(
+        1,
+        &intact_uri,
+        vec![LocatorSegment::FileByteRange {
+            start: intact_start,
+            end: intact_start + RAW_CARD.len() as u64,
+        }],
+        None,
+    );
+    f_unsupported.detector_key = String::from("unknown.detector");
+
+    let f_valid = make_card_finding(
+        2,
+        &intact_uri,
+        vec![LocatorSegment::FileByteRange {
+            start: intact_start,
+            end: intact_start + RAW_CARD.len() as u64,
+        }],
+        None,
+    );
+
+    let mut s1 = ObjectScanSummary::new(1, &intact_uri, ObjectStatus::Affected);
+    s1.occurrence_count = 1;
+    s1.distinct_value_count = 1;
+    let mut s2 = ObjectScanSummary::new(2, "file:///tmp/second_valid.txt", ObjectStatus::Affected);
+    s2.occurrence_count = 1;
+    s2.distinct_value_count = 1;
+
+    w.emit_batch(FindingBatch::new(
+        vec![f_unsupported, f_valid],
+        vec![s1, s2],
+        vec![],
+    ))
+    .unwrap();
+    w.flush().unwrap();
+    store.finalize().unwrap();
+    drop(store);
+
+    let ro = ScanStore::open_readonly(&scan_dir).unwrap();
+    let catalog = DetectionPlanCatalog::new(Arc::clone(&plan));
+    let valid_key = LedgerMasterKey::from_bytes(TEST_MASTER_KEY);
+    let resolver = FlatFileLocatorResolver;
+
+    let mut jsonl_buf = Vec::new();
+    export_scan_to_writer(
+        &ro,
+        &mut jsonl_buf,
+        &PostScanExportOptions {
+            format: ExportFormat::Jsonl,
+            group_by: ExportGroupBy::Value,
+            include_raw_values: true,
+            reveal_on_export: Some(RevealOnExportContext {
+                catalog: &catalog,
+                keys: &valid_key,
+                resolver: &resolver,
+                custom_validator: None,
+            }),
+            localizer: Localizer::new("en"),
+            packs: &packs,
+            ..PostScanExportOptions::default()
+        },
+    )
+    .unwrap();
+
+    let dto: ExportDistinctValueDto =
+        serde_json::from_str(std::str::from_utf8(&jsonl_buf).unwrap().trim()).unwrap();
+    assert_eq!(dto.raw_value, None);
+    assert_eq!(
+        dto.reveal_status,
+        Some(RevealExportStatus::UnsupportedDetector)
+    );
+}
