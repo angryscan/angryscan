@@ -18,10 +18,10 @@ use crate::contracts::{
 };
 use crate::emitter::AttemptEmitter;
 use crate::office::{
-    ByteCountingReader, CanonicalTextStreamEmitter, FastScanConfig, MAX_XML_DEPTH,
-    ODF_MIME_PRESENTATION, ODF_MIME_SPREADSHEET, ODF_MIME_TEXT, OdfMimeKind, decode_attr_value,
-    find_zip_entry, is_supported_zip_entry, map_xml_error, open_office_zip, probe_odf_kind,
-    resolve_xml_text_event,
+    ByteCountingReader, CanonicalTextSink, CanonicalTextState, CanonicalTextStreamEmitter,
+    FastScanConfig, MAX_XML_DEPTH, ODF_MIME_PRESENTATION, ODF_MIME_SPREADSHEET, ODF_MIME_TEXT,
+    OdfMimeKind, decode_attr_value, find_zip_entry, is_supported_zip_entry, map_xml_error,
+    open_office_zip, probe_odf_kind, resolve_xml_text_event,
 };
 use crate::source::{ExtractInput, ProbeInfo};
 use crate::zip::{ZipArchive, ZipEntryMeta};
@@ -395,6 +395,26 @@ fn extract_odf_text_part(
     headers_footers_only: bool,
     emitter: &mut AttemptEmitter<'_>,
 ) -> Result<(u64, bool), ExtractError> {
+    extract_odf_text_part_to_sink(
+        archive,
+        entry,
+        quota,
+        ctx,
+        byte_cap,
+        headers_footers_only,
+        emitter,
+    )
+}
+
+pub(crate) fn extract_odf_text_part_to_sink<S: CanonicalTextSink + ?Sized>(
+    archive: &ZipArchive,
+    entry: &ZipEntryMeta,
+    quota: &ContainerQuotaState,
+    ctx: &ExtractContext<'_>,
+    byte_cap: Option<u64>,
+    headers_footers_only: bool,
+    sink: &mut S,
+) -> Result<(u64, bool), ExtractError> {
     let quota_reader = archive.open_quota_entry_reader(
         entry,
         ctx.depth,
@@ -407,7 +427,7 @@ fn extract_odf_text_part(
     let mut xml = Reader::from_reader(BufReader::with_capacity(64 * 1024, counting));
     xml.config_mut().check_end_names = true;
 
-    let mut stream_emitter = CanonicalTextStreamEmitter::new(entry.name.clone(), emitter);
+    let mut stream_emitter = CanonicalTextStreamEmitter::new(entry.name.clone(), sink);
     let mut buf = Vec::with_capacity(4096);
     let mut parser = OdfTextParser::new(headers_footers_only);
     let mut truncated = false;
@@ -451,7 +471,7 @@ fn extract_odf_text_part(
     Ok((bytes_read, truncated))
 }
 
-struct OdfTextParser {
+pub(crate) struct OdfTextParser {
     headers_footers_only: bool,
     xml_depth: usize,
     binary_depth: usize,
@@ -459,7 +479,7 @@ struct OdfTextParser {
 }
 
 impl OdfTextParser {
-    fn new(headers_footers_only: bool) -> Self {
+    pub(crate) fn new(headers_footers_only: bool) -> Self {
         Self {
             headers_footers_only,
             xml_depth: 0,
@@ -468,13 +488,13 @@ impl OdfTextParser {
         }
     }
 
-    fn handle_event(
+    pub(crate) fn handle_event<S: CanonicalTextSink + ?Sized>(
         &mut self,
         event: &Event<'_>,
         decoder: quick_xml::encoding::Decoder,
         pos: u64,
         byte_cap: Option<u64>,
-        stream: &mut CanonicalTextStreamEmitter<'_, '_>,
+        stream: &mut CanonicalTextStreamEmitter<'_, S>,
     ) -> Result<bool, ExtractError> {
         match event {
             Event::Start(start) => self.on_start(start, decoder, pos, byte_cap, stream),
@@ -510,13 +530,13 @@ impl OdfTextParser {
         }
     }
 
-    fn on_start(
+    fn on_start<S: CanonicalTextSink + ?Sized>(
         &mut self,
         start: &BytesStart<'_>,
         decoder: quick_xml::encoding::Decoder,
         pos: u64,
         byte_cap: Option<u64>,
-        stream: &mut CanonicalTextStreamEmitter<'_, '_>,
+        stream: &mut CanonicalTextStreamEmitter<'_, S>,
     ) -> Result<bool, ExtractError> {
         self.xml_depth += 1;
         if self.xml_depth > MAX_XML_DEPTH {
@@ -552,10 +572,10 @@ impl OdfTextParser {
         Ok(false)
     }
 
-    fn on_end(
+    fn on_end<S: CanonicalTextSink + ?Sized>(
         &mut self,
         end: &quick_xml::events::BytesEnd<'_>,
-        stream: &mut CanonicalTextStreamEmitter<'_, '_>,
+        stream: &mut CanonicalTextStreamEmitter<'_, S>,
     ) -> Result<(), ExtractError> {
         self.xml_depth = self.xml_depth.saturating_sub(1);
         let name = end.name();
@@ -582,15 +602,16 @@ impl OdfTextParser {
     }
 }
 
-fn handle_odf_inline_tag(
+fn handle_odf_inline_tag_state<S: CanonicalTextSink + ?Sized>(
     local: &[u8],
     tag: Option<&BytesStart<'_>>,
     decoder: quick_xml::encoding::Decoder,
-    stream: &mut CanonicalTextStreamEmitter<'_, '_>,
+    stream: &mut CanonicalTextState,
+    sink: &mut S,
 ) -> Result<(), ExtractError> {
     match local {
-        b"tab" => stream.push_char('\t'),
-        b"line-break" => stream.push_char('\n'),
+        b"tab" => stream.push_char('\t', sink),
+        b"line-break" => stream.push_char('\n', sink),
         b"s" => {
             let count = if let Some(t) = tag {
                 parse_odf_space_count(t, decoder)?
@@ -598,12 +619,22 @@ fn handle_odf_inline_tag(
                 1
             };
             for _ in 0..count {
-                stream.push_char(' ')?;
+                stream.push_char(' ', sink)?;
             }
             Ok(())
         }
         _ => Ok(()),
     }
+}
+
+fn handle_odf_inline_tag<S: CanonicalTextSink + ?Sized>(
+    local: &[u8],
+    tag: Option<&BytesStart<'_>>,
+    decoder: quick_xml::encoding::Decoder,
+    stream: &mut CanonicalTextStreamEmitter<'_, S>,
+) -> Result<(), ExtractError> {
+    let (state, sink) = stream.parts_mut();
+    handle_odf_inline_tag_state(local, tag, decoder, state, sink)
 }
 
 fn parse_odf_space_count(
@@ -697,16 +728,277 @@ fn extract_ods_content(
         }
     }
 
+    state.finish(emitter)?;
+    let sheet_count = state.sheet_count;
+
     let bytes_read = xml.buffer_position();
     emitter.emit(ExtractEvent::Progress {
         scanned_bytes_delta: entry.compressed_size,
-        structural: Some((
-            StructuralUnit::Sheets,
-            state.sheet_count,
-            Some(state.sheet_count),
-        )),
+        structural: Some((StructuralUnit::Sheets, sheet_count, Some(sheet_count))),
     })?;
     Ok((bytes_read, truncated))
+}
+
+/// Replays `content.xml` auxiliary streams (`<table:tracked-changes>` and `<office:annotation>`)
+/// into `sink` with exact `[ArchiveEntry { path: "content.xml" }, FileByteRange]` byte ranges.
+#[allow(dead_code)]
+pub(crate) fn extract_ods_aux_text_to_sink<S: CanonicalTextSink + ?Sized>(
+    archive: &ZipArchive,
+    entry: &ZipEntryMeta,
+    quota: &ContainerQuotaState,
+    ctx: &ExtractContext<'_>,
+    sink: &mut S,
+) -> Result<(), ExtractError> {
+    let quota_reader = archive.open_quota_entry_reader(
+        entry,
+        ctx.depth,
+        Arc::clone(&quota.session),
+        quota.local_session(),
+        Arc::clone(&quota.tripwire),
+        ctx.cancel,
+    )?;
+    let mut xml = Reader::from_reader(BufReader::with_capacity(64 * 1024, quota_reader));
+    xml.config_mut().check_end_names = true;
+
+    let mut aux_stream = CanonicalTextState::new(entry.name.clone());
+    let mut parser = OdsAuxTextParser::new();
+    let mut buf = Vec::with_capacity(4096);
+    let mut xml_depth = 0usize;
+
+    loop {
+        ctx.check_cancelled()?;
+        quota.tripwire.check()?;
+        buf.clear();
+
+        match xml.read_event_into(&mut buf) {
+            Ok(Event::Eof) => break,
+            Ok(ev) => {
+                match &ev {
+                    Event::Start(_) => {
+                        xml_depth += 1;
+                        if xml_depth > MAX_XML_DEPTH {
+                            return Err(ExtractError::Corrupt(String::from(
+                                "ODS XML nesting depth exceeds limit",
+                            )));
+                        }
+                    }
+                    Event::End(_) => {
+                        xml_depth = xml_depth.saturating_sub(1);
+                    }
+                    _ => {}
+                }
+                parser.handle_event(&ev, xml.decoder(), &mut aux_stream, sink)?;
+            }
+            Err(err) => {
+                ctx.check_cancelled()?;
+                let inner = xml.get_ref().get_ref();
+                if let quick_xml::Error::Io(ref io_err) = err {
+                    return Err(inner.classify_error(io_err));
+                }
+                return Err(map_xml_error(err));
+            }
+        }
+    }
+
+    aux_stream.finish(sink)
+}
+
+fn is_ods_tracked_changes_tag(prefix: Option<&[u8]>, local: &[u8]) -> bool {
+    local == b"tracked-changes" && matches!(prefix, Some(b"table") | None)
+}
+
+fn is_ods_annotation_tag(prefix: Option<&[u8]>, local: &[u8]) -> bool {
+    local == b"annotation" && matches!(prefix, Some(b"office") | None)
+}
+
+fn is_ods_creator_tag(prefix: Option<&[u8]>, local: &[u8]) -> bool {
+    local == b"creator" && matches!(prefix, Some(b"dc") | None)
+}
+
+fn is_ods_change_track_cell_tag(prefix: Option<&[u8]>, local: &[u8]) -> bool {
+    local == b"change-track-table-cell" && matches!(prefix, Some(b"table") | None)
+}
+
+/// Streaming parser for `ODS` `<table:tracked-changes>` and `<office:annotation>` blocks
+/// inside `content.xml`, emitting isolated canonical UTF-8 segments without disturbing table cells.
+pub(crate) struct OdsAuxTextParser {
+    tracked_changes_depth: usize,
+    annotation_depth: usize,
+    binary_depth: usize,
+    in_change_track_cell: bool,
+    change_track_cell_had_para: bool,
+    change_track_cell_fallback: String,
+}
+
+impl OdsAuxTextParser {
+    pub(crate) const fn new() -> Self {
+        Self {
+            tracked_changes_depth: 0,
+            annotation_depth: 0,
+            binary_depth: 0,
+            in_change_track_cell: false,
+            change_track_cell_had_para: false,
+            change_track_cell_fallback: String::new(),
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn is_active(&self) -> bool {
+        self.tracked_changes_depth > 0 || self.annotation_depth > 0
+    }
+
+    pub(crate) fn handle_event<S: CanonicalTextSink + ?Sized>(
+        &mut self,
+        event: &Event<'_>,
+        decoder: quick_xml::encoding::Decoder,
+        stream: &mut CanonicalTextState,
+        sink: &mut S,
+    ) -> Result<(), ExtractError> {
+        match event {
+            Event::Start(start) => self.on_start(start, decoder, stream, sink),
+            Event::Empty(empty) => self.on_empty(empty, decoder, stream, sink),
+            Event::End(end) => self.on_end(end, stream, sink),
+            ev @ (Event::Text(_) | Event::CData(_) | Event::GeneralRef(_)) => {
+                if self.binary_depth == 0
+                    && self.is_active()
+                    && stream.in_paragraph()
+                    && let Some(piece) = resolve_xml_text_event(ev, decoder)?
+                {
+                    stream.push_str(&piece, sink)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn on_start<S: CanonicalTextSink + ?Sized>(
+        &mut self,
+        start: &BytesStart<'_>,
+        decoder: quick_xml::encoding::Decoder,
+        stream: &mut CanonicalTextState,
+        sink: &mut S,
+    ) -> Result<(), ExtractError> {
+        let name = start.name();
+        let prefix = name.prefix();
+        let prefix_bytes = prefix.as_ref().map(AsRef::as_ref);
+        let local = name.local_name();
+
+        if local.as_ref() == b"binary-data" {
+            self.binary_depth += 1;
+            return Ok(());
+        }
+        if self.binary_depth > 0 {
+            return Ok(());
+        }
+        if is_ods_tracked_changes_tag(prefix_bytes, local.as_ref()) {
+            self.tracked_changes_depth += 1;
+            return Ok(());
+        }
+        if is_ods_annotation_tag(prefix_bytes, local.as_ref()) {
+            self.annotation_depth += 1;
+            return Ok(());
+        }
+        if !self.is_active() {
+            return Ok(());
+        }
+
+        if self.tracked_changes_depth > 0
+            && is_ods_change_track_cell_tag(prefix_bytes, local.as_ref())
+        {
+            self.in_change_track_cell = true;
+            self.change_track_cell_had_para = false;
+            self.change_track_cell_fallback = parse_ods_cell_fallback_value(start, decoder)?;
+            return Ok(());
+        }
+        if is_odf_paragraph_tag(prefix_bytes, local.as_ref())
+            || is_ods_creator_tag(prefix_bytes, local.as_ref())
+        {
+            if self.in_change_track_cell && is_odf_paragraph_tag(prefix_bytes, local.as_ref()) {
+                self.change_track_cell_had_para = true;
+            }
+            stream.push_paragraph();
+        } else if stream.in_paragraph() && matches!(prefix_bytes, Some(b"text") | None) {
+            handle_odf_inline_tag_state(local.as_ref(), Some(start), decoder, stream, sink)?;
+        }
+        Ok(())
+    }
+
+    fn on_empty<S: CanonicalTextSink + ?Sized>(
+        &mut self,
+        empty: &BytesStart<'_>,
+        decoder: quick_xml::encoding::Decoder,
+        stream: &mut CanonicalTextState,
+        sink: &mut S,
+    ) -> Result<(), ExtractError> {
+        if self.binary_depth > 0 || !self.is_active() {
+            return Ok(());
+        }
+        let name = empty.name();
+        let prefix = name.prefix();
+        let prefix_bytes = prefix.as_ref().map(AsRef::as_ref);
+        let local = name.local_name();
+
+        if self.tracked_changes_depth > 0
+            && is_ods_change_track_cell_tag(prefix_bytes, local.as_ref())
+        {
+            let fallback = parse_ods_cell_fallback_value(empty, decoder)?;
+            if !fallback.is_empty() {
+                stream.emit_standalone_segment(&fallback, sink)?;
+            }
+        } else if stream.in_paragraph() && matches!(prefix_bytes, Some(b"text") | None) {
+            handle_odf_inline_tag_state(local.as_ref(), Some(empty), decoder, stream, sink)?;
+        }
+        Ok(())
+    }
+
+    fn on_end<S: CanonicalTextSink + ?Sized>(
+        &mut self,
+        end: &quick_xml::events::BytesEnd<'_>,
+        stream: &mut CanonicalTextState,
+        sink: &mut S,
+    ) -> Result<(), ExtractError> {
+        let name = end.name();
+        let prefix = name.prefix();
+        let prefix_bytes = prefix.as_ref().map(AsRef::as_ref);
+        let local = name.local_name();
+
+        if local.as_ref() == b"binary-data" {
+            self.binary_depth = self.binary_depth.saturating_sub(1);
+            return Ok(());
+        }
+        if self.binary_depth > 0 {
+            return Ok(());
+        }
+        if is_ods_tracked_changes_tag(prefix_bytes, local.as_ref()) {
+            self.tracked_changes_depth = self.tracked_changes_depth.saturating_sub(1);
+            return Ok(());
+        }
+        if is_ods_annotation_tag(prefix_bytes, local.as_ref()) {
+            self.annotation_depth = self.annotation_depth.saturating_sub(1);
+            return Ok(());
+        }
+        if !self.is_active() {
+            return Ok(());
+        }
+
+        if self.in_change_track_cell
+            && is_ods_change_track_cell_tag(prefix_bytes, local.as_ref())
+        {
+            self.in_change_track_cell = false;
+            if !self.change_track_cell_had_para && !self.change_track_cell_fallback.is_empty() {
+                stream.emit_standalone_segment(&self.change_track_cell_fallback, sink)?;
+            }
+            self.change_track_cell_fallback.clear();
+            return Ok(());
+        }
+        if is_odf_paragraph_tag(prefix_bytes, local.as_ref())
+            || is_ods_creator_tag(prefix_bytes, local.as_ref())
+        {
+            stream.pop_paragraph(sink)?;
+        }
+        Ok(())
+    }
 }
 
 struct OdsContentState<'a> {
@@ -726,6 +1018,8 @@ struct OdsContentState<'a> {
     cell_text: String,
     cell_para_count: usize,
     in_text_p: bool,
+    aux_parser: OdsAuxTextParser,
+    aux_stream: CanonicalTextState,
 }
 
 impl<'a> OdsContentState<'a> {
@@ -751,7 +1045,13 @@ impl<'a> OdsContentState<'a> {
             cell_text: String::new(),
             cell_para_count: 0,
             in_text_p: false,
+            aux_parser: OdsAuxTextParser::new(),
+            aux_stream: CanonicalTextState::new(archive_path.to_owned()),
         }
+    }
+
+    fn finish(&mut self, emitter: &mut AttemptEmitter<'_>) -> Result<(), ExtractError> {
+        self.aux_stream.finish(emitter)
     }
 
     fn handle_event(
@@ -762,15 +1062,21 @@ impl<'a> OdsContentState<'a> {
         byte_cap: Option<u64>,
         emitter: &mut AttemptEmitter<'_>,
     ) -> Result<bool, ExtractError> {
+        let aux_was_active = self.aux_parser.is_active();
+        self.aux_parser
+            .handle_event(event, decoder, &mut self.aux_stream, emitter)?;
+        let aux_active = aux_was_active || self.aux_parser.is_active();
+
         match event {
-            Event::Start(start) => self.on_start(start, decoder, pos, byte_cap),
-            Event::Empty(empty) => self.on_empty(empty, decoder, pos, byte_cap),
+            Event::Start(start) => self.on_start(start, decoder, pos, byte_cap, aux_active),
+            Event::Empty(empty) => self.on_empty(empty, decoder, pos, byte_cap, aux_active),
             Event::End(end) => {
-                self.on_end(end, emitter)?;
+                self.on_end(end, emitter, aux_active)?;
                 Ok(false)
             }
             ev @ (Event::Text(_) | Event::CData(_) | Event::GeneralRef(_)) => {
-                if self.in_cell
+                if !aux_active
+                    && self.in_cell
                     && self.in_text_p
                     && let Some(piece) = resolve_xml_text_event(ev, decoder)?
                 {
@@ -788,12 +1094,16 @@ impl<'a> OdsContentState<'a> {
         decoder: quick_xml::encoding::Decoder,
         pos: u64,
         byte_cap: Option<u64>,
+        aux_active: bool,
     ) -> Result<bool, ExtractError> {
         self.xml_depth += 1;
         if self.xml_depth > MAX_XML_DEPTH {
             return Err(ExtractError::Corrupt(String::from(
                 "ODS XML nesting depth exceeds limit",
             )));
+        }
+        if aux_active {
+            return Ok(false);
         }
         match start.local_name().as_ref() {
             b"table" => {
@@ -847,7 +1157,11 @@ impl<'a> OdsContentState<'a> {
         decoder: quick_xml::encoding::Decoder,
         pos: u64,
         byte_cap: Option<u64>,
+        aux_active: bool,
     ) -> Result<bool, ExtractError> {
+        if aux_active {
+            return Ok(false);
+        }
         match empty.local_name().as_ref() {
             b"table-row" if self.cur_sheet.is_some() => {
                 if byte_cap.is_some_and(|cap| {
@@ -893,8 +1207,12 @@ impl<'a> OdsContentState<'a> {
         &mut self,
         end: &quick_xml::events::BytesEnd<'_>,
         emitter: &mut AttemptEmitter<'_>,
+        aux_active: bool,
     ) -> Result<(), ExtractError> {
         self.xml_depth = self.xml_depth.saturating_sub(1);
+        if aux_active {
+            return Ok(());
+        }
         match end.local_name().as_ref() {
             b"p" | b"h" if self.in_cell => self.in_text_p = false,
             b"table-cell" | b"covered-table-cell" if self.in_cell => {

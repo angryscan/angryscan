@@ -59,4 +59,6 @@ pub use text::{
 };
 pub use xml::XmlExtractor;
 pub use yaml::YamlExtractor;
-pub use zip::{ZIP_METHOD_DEFLATE, ZIP_METHOD_STORE, ZipArchive, ZipEntryMeta, ZipEntryReader};
+pub use zip::{
+    ZIP_METHOD_DEFLATE, ZIP_METHOD_STORE, ZipArchive, ZipEntryMeta, ZipEntryReader, ZipWriter,
+};

@@ -32,8 +32,10 @@ use crate::text::is_binary_sample;
 
 use cmap::{FontDecoder, build_font_decoder};
 use content::{ContentInterpreter, FormXObject, MAX_XOBJECT_DEPTH, PageResources};
+#[allow(unused_imports)]
+pub(crate) use parser::PdfFail;
 use parser::{
-    PdfDocument, PdfFail, PdfObj, PdfSliceReader, PdfSource, decode_pdf_text_string, dict_get,
+    PdfDocument, PdfObj, PdfSliceReader, PdfSource, decode_pdf_text_string, dict_get,
 };
 
 const PDF_EXTENSIONS: &[&str] = &["pdf"];
@@ -211,13 +213,18 @@ impl PreflightCache {
     }
 }
 
-fn run_pdf_extract(
-    source: &PdfSource<'_>,
-    fast_scan: Option<FastScanConfig>,
+struct PreflightedPdf<'a> {
+    doc: PdfDocument<'a, 'a>,
+    catalog_dict: BTreeMap<Vec<u8>, PdfObj>,
+    pages: Vec<PreflightPage>,
+    cache: PreflightCache,
+}
+
+fn open_preflighted_pdf<'a>(
+    source: &'a PdfSource<'a>,
     quota: &ContainerQuotaState,
     ctx: &ExtractContext<'_>,
-    emitter: &mut AttemptEmitter<'_>,
-) -> Result<ExtractOutcome, PdfFail> {
+) -> Result<PreflightedPdf<'a>, PdfFail> {
     let mut doc = PdfDocument::open(source, quota, ctx)?;
 
     // Resolve Catalog (/Root)
@@ -263,6 +270,74 @@ fn run_pdf_extract(
         quota,
         ctx,
     )?;
+
+    Ok(PreflightedPdf {
+        doc,
+        catalog_dict,
+        pages,
+        cache,
+    })
+}
+
+fn decode_pdf_page_text(
+    doc: &mut PdfDocument<'_, '_>,
+    page: &PreflightPage,
+    quota: &ContainerQuotaState,
+    ctx: &ExtractContext<'_>,
+) -> Result<(String, u64), PdfFail> {
+    let mut page_text = String::new();
+    let mut page_raw_bytes = 0u64;
+    let mut interpreter = ContentInterpreter::new();
+    for content in &page.contents {
+        ctx.check_cancelled()?;
+        page_raw_bytes = page_raw_bytes
+            .saturating_add(doc.stream_byte_len(&content.dict, quota, ctx).unwrap_or(0));
+        let decoded = doc.decode_stream_bytes(&content.dict, content.data_offset, quota, ctx)?;
+        interpreter.feed_stream(&decoded, &page.resources, doc, quota, ctx, &mut page_text)?;
+    }
+    Ok((page_text, page_raw_bytes))
+}
+
+/// Extracts the canonical UTF-8 text of a single 1-based PDF page using the exact same
+/// preflight and content-stream interpreter as [`PdfFastExtractor`].
+#[allow(dead_code)]
+pub(crate) fn extract_pdf_page_text(
+    input: &mut ExtractInput<'_>,
+    ctx: &ExtractContext<'_>,
+    page_num_1_based: u32,
+) -> Result<Option<String>, PdfFail> {
+    ctx.check_cancelled()?;
+    let _admission_permit = acquire_root_admission_if_needed(ctx)?;
+    let quota = ContainerQuotaState::from_context(ctx)?;
+    let source = PdfSource::from_input(input, ctx)?;
+    let mut preflight = open_preflighted_pdf(&source, &quota, ctx)?;
+    if preflight.cache.has_any_image && !preflight.cache.has_any_font {
+        return Err(PdfFail::Escalate(EscalateReason::ScannedImageOnly));
+    }
+    let Some(page) = preflight
+        .pages
+        .iter()
+        .find(|p| p.page_num_1_based == page_num_1_based)
+    else {
+        return Ok(None);
+    };
+    let (text, _) = decode_pdf_page_text(&mut preflight.doc, page, &quota, ctx)?;
+    Ok(Some(text))
+}
+
+fn run_pdf_extract(
+    source: &PdfSource<'_>,
+    fast_scan: Option<FastScanConfig>,
+    quota: &ContainerQuotaState,
+    ctx: &ExtractContext<'_>,
+    emitter: &mut AttemptEmitter<'_>,
+) -> Result<ExtractOutcome, PdfFail> {
+    let PreflightedPdf {
+        mut doc,
+        catalog_dict,
+        pages,
+        cache,
+    } = open_preflighted_pdf(source, quota, ctx)?;
 
     // Collect & preflight /Names -> /EmbeddedFiles
     let embedded_files = collect_embedded_files(&mut doc, &catalog_dict, quota, ctx)?;
@@ -322,18 +397,7 @@ fn extract_selected_pages(
     for (step, &page_idx) in selected_indices.iter().enumerate() {
         ctx.check_cancelled()?;
         let page = &pages[page_idx];
-        let mut page_text = String::new();
-        let mut page_raw_bytes = 0u64;
-
-        let mut interpreter = ContentInterpreter::new();
-        for content in &page.contents {
-            ctx.check_cancelled()?;
-            page_raw_bytes = page_raw_bytes
-                .saturating_add(doc.stream_byte_len(&content.dict, quota, ctx).unwrap_or(0));
-            let decoded =
-                doc.decode_stream_bytes(&content.dict, content.data_offset, quota, ctx)?;
-            interpreter.feed_stream(&decoded, &page.resources, doc, quota, ctx, &mut page_text)?;
-        }
+        let (page_text, page_raw_bytes) = decode_pdf_page_text(doc, page, quota, ctx)?;
 
         let non_ws = page_text.chars().filter(|c| !c.is_whitespace()).count();
         total_non_ws_chars = total_non_ws_chars.saturating_add(non_ws);

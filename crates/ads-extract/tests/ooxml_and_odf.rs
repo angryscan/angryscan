@@ -2204,3 +2204,423 @@ fn gate7_f9_ole2_respects_custom_sequential_replay_cap_and_distinguishes_eof() {
         .expect_err("truncated ole2 returns Corrupt");
     assert!(matches!(err, ExtractError::Corrupt(_)), "got {err:?}");
 }
+
+fn reassemble_canonical_streams(sink: &CapturingSink) -> BTreeMap<String, String> {
+    let mut by_part: BTreeMap<String, String> = BTreeMap::new();
+    for (text, locators, base_offset, encoding) in &sink.chunks {
+        assert_eq!(encoding.as_deref(), Some("UTF-8"));
+        assert_eq!(locators.len(), 2);
+        let LocatorSegment::ArchiveEntry { path } = &locators[0] else {
+            panic!("expected ArchiveEntry first segment, got {locators:?}");
+        };
+        let LocatorSegment::FileByteRange { start, end } = locators[1] else {
+            panic!("expected FileByteRange second segment, got {locators:?}");
+        };
+        let part_buf = by_part.entry(path.clone()).or_default();
+        assert_eq!(start, part_buf.len() as u64);
+        assert_eq!(*base_offset, Some(start));
+        assert_eq!(end - start, text.len() as u64);
+        part_buf.push_str(text);
+    }
+    by_part
+}
+
+#[test]
+fn docx_isolated_deletions_preserve_live_text_and_emit_del_text_segments() {
+    let document_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:r><w:t>4276-3800-1234-567</w:t></w:r>
+      <w:del w:id="1"><w:r><w:delText>8</w:delText></w:r></w:del>
+      <w:ins w:id="2"><w:r><w:t>9</w:t></w:r></w:ins>
+    </w:p>
+    <w:p>
+      <w:del w:id="3">
+        <w:r><w:delText>4276-3800-</w:delText></w:r>
+        <w:r><w:delText>9999-1111</w:delText></w:r>
+      </w:del>
+    </w:p>
+    <w:p>
+      <w:r><w:t>Before </w:t></w:r>
+      <w:r><w:drawing><w:txbxContent>
+        <w:p>
+          <w:r><w:t>BoxLive</w:t></w:r>
+          <w:del w:id="4"><w:r><w:delText>BoxDel</w:delText></w:r></w:del>
+        </w:p>
+      </w:txbxContent></w:drawing></w:r>
+      <w:del w:id="5"><w:r><w:delText>OuterDel</w:delText><w:tab/><w:delText>End</w:delText></w:r></w:del>
+      <w:r><w:t>After</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+
+    let header1_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:p>
+    <w:r><w:t>HeaderLive</w:t></w:r>
+    <w:del w:id="10"><w:r><w:delText>4111-2222-3333-4444</w:delText></w:r></w:del>
+  </w:p>
+</w:hdr>"#;
+
+    let comments_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:comment w:id="1">
+    <w:p>
+      <w:r><w:t>CommentLive</w:t></w:r>
+      <w:del w:id="11"><w:r><w:delText>old@example.com</w:delText></w:r></w:del>
+    </w:p>
+  </w:comment>
+</w:comments>"#;
+
+    let docx = build_zip(&[
+        ZipEntrySpec {
+            name: "word/document.xml",
+            data: document_xml,
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "word/header1.xml",
+            data: header1_xml,
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "word/comments.xml",
+            data: comments_xml,
+            method: 8,
+        },
+    ]);
+
+    let registry = ExtractorRegistry::with_builtin_extractors();
+    let ctx = ExtractContext::new(default_governor());
+    let mut sink = CapturingSink::default();
+    let mut input = ExtractInput::from_slice(&docx);
+    let probe = ProbeInfo::new(&docx).with_file_name("revisions.docx");
+
+    let outcome = registry
+        .extract_with_escalation(&probe, &mut input, &ctx, &mut sink)
+        .unwrap();
+    assert!(matches!(outcome, ExtractRouteOutcome::Completed { .. }));
+
+    let by_part = reassemble_canonical_streams(&sink);
+    let doc_stream = by_part.get("word/document.xml").expect("document.xml");
+
+    assert!(
+        doc_stream.contains("4276-3800-1234-5679"),
+        "live edited card must glue cleanly without deleted '8', got: {doc_stream:?}"
+    );
+    assert!(
+        !doc_stream.contains("4276-3800-1234-5678"),
+        "deleted digit must not corrupt live card: {doc_stream:?}"
+    );
+    assert!(
+        doc_stream.contains("4276-3800-9999-1111"),
+        "multi-run deleted card must be reassembled in isolated segment, got: {doc_stream:?}"
+    );
+    assert!(
+        doc_stream.contains("BoxLive\nBoxDel"),
+        "nested textbox deletion must emit cleanly after textbox paragraph: {doc_stream:?}"
+    );
+    assert!(
+        doc_stream.contains("Before After\nOuterDel\tEnd"),
+        "outer live text must stay contiguous and deletion follow paragraph: {doc_stream:?}"
+    );
+
+    let hdr_stream = by_part.get("word/header1.xml").expect("header1.xml");
+    assert_eq!(hdr_stream, "HeaderLive\n4111-2222-3333-4444");
+
+    let cmt_stream = by_part.get("word/comments.xml").expect("comments.xml");
+    assert_eq!(cmt_stream, "CommentLive\nold@example.com");
+}
+
+#[test]
+fn docx_giant_deletion_streams_without_splitting_or_corrupting_live_paragraph() {
+    let del_part1 = "A".repeat(700 * 1024);
+    let del_part2 = "B".repeat(700 * 1024);
+    let del_part3 = "C".repeat(700 * 1024);
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:r><w:t>LiveStart-</w:t></w:r>
+      <w:del w:id="1">
+        <w:r><w:delText>{del_part1}</w:delText></w:r>
+        <w:r><w:delText>{del_part2}</w:delText></w:r>
+        <w:r><w:delText>{del_part3}</w:delText></w:r>
+      </w:del>
+      <w:r><w:t>LiveEnd</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#
+    );
+
+    let docx = build_zip(&[ZipEntrySpec {
+        name: "word/document.xml",
+        data: xml.as_bytes(),
+        method: 8,
+    }]);
+
+    let registry = ExtractorRegistry::with_builtin_extractors();
+    let ctx = ExtractContext::new(default_governor());
+    let mut sink = CapturingSink::default();
+    let mut input = ExtractInput::from_slice(&docx);
+    let probe = ProbeInfo::new(&docx).with_file_name("giant_del.docx");
+
+    let outcome = registry
+        .extract_with_escalation(&probe, &mut input, &ctx, &mut sink)
+        .unwrap();
+    assert!(matches!(outcome, ExtractRouteOutcome::Completed { .. }));
+
+    let by_part = reassemble_canonical_streams(&sink);
+    let doc_stream = by_part.get("word/document.xml").expect("document.xml");
+    let expected_del = format!("{del_part1}{del_part2}{del_part3}");
+    assert!(
+        doc_stream.contains(&expected_del),
+        "giant <w:del> must not have a spurious newline inserted at 1 MiB flush boundary"
+    );
+    assert!(
+        doc_stream.contains("LiveStart-LiveEnd"),
+        "live paragraph must remain contiguous around giant <w:del>"
+    );
+}
+
+#[test]
+fn xlsx_scans_revisions_comments_threaded_comments_and_pivot_caches() {
+    let workbook_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+          xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Main" sheetId="1" r:id="rId1"/></sheets>
+</workbook>"#;
+    let rels_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Target="worksheets/sheet1.xml"/>
+</Relationships>"#;
+    let sheet1_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="A1" t="inlineStr"><is><t>Name</t></is></c></row>
+    <row r="2"><c r="A2" t="inlineStr"><is><t>Visible</t></is></c></row>
+  </sheetData>
+</worksheet>"#;
+    let revision_log_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<revisions xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <rcc rId="1" sId="1">
+    <oc r="B2" t="inlineStr"><is><r><t>4276-3800-</t></r><r><t>1111-2222</t></r></is></oc>
+    <nc r="B2" t="str"><v>rev-new@example.com</v></nc>
+  </rcc>
+</revisions>"#;
+    let comments_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <authors><author>Reviewer</author></authors>
+  <commentList>
+    <comment ref="A2" authorId="0">
+      <text><r><t>Note: </t></r><r><t>comment-pii@example.org</t></r></text>
+    </comment>
+  </commentList>
+</comments>"#;
+    let threaded_comments_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<ThreadedComments xmlns="http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments">
+  <threadedComment ref="A2" id="{1}">
+    <text>Threaded +79991234567</text>
+  </threadedComment>
+</ThreadedComments>"#;
+    let pivot_def_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <cacheFields count="1">
+    <cacheField name="CardField" numFmtId="0">
+      <sharedItems count="1">
+        <s v="5536-9137-0000-1234"/>
+      </sharedItems>
+    </cacheField>
+  </cacheFields>
+</pivotCacheDefinition>"#;
+    let pivot_rec_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<pivotCacheRecords xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="1">
+  <r>
+    <s v="pivot-record@example.net"/>
+    <n v="42"/>
+  </r>
+</pivotCacheRecords>"#;
+
+    let xlsx = build_zip(&[
+        ZipEntrySpec {
+            name: "xl/workbook.xml",
+            data: workbook_xml,
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "xl/_rels/workbook.xml.rels",
+            data: rels_xml,
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "xl/worksheets/sheet1.xml",
+            data: sheet1_xml,
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "xl/revisions/revisionLog1.xml",
+            data: revision_log_xml,
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "xl/comments1.xml",
+            data: comments_xml,
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "xl/threadedComments/threadedComment1.xml",
+            data: threaded_comments_xml,
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "xl/pivotCache/pivotCacheDefinition1.xml",
+            data: pivot_def_xml,
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "xl/pivotCache/pivotCacheRecords1.xml",
+            data: pivot_rec_xml,
+            method: 8,
+        },
+    ]);
+
+    let registry = ExtractorRegistry::with_builtin_extractors();
+    let ctx = ExtractContext::new(default_governor());
+    let mut sink = CapturingSink::default();
+    let mut input = ExtractInput::from_slice(&xlsx);
+    let probe = ProbeInfo::new(&xlsx).with_file_name("audit.xlsx");
+
+    let outcome = registry
+        .extract_with_escalation(&probe, &mut input, &ctx, &mut sink)
+        .unwrap();
+    assert!(matches!(outcome, ExtractRouteOutcome::Completed { .. }));
+
+    let by_part = reassemble_canonical_streams(&sink);
+    assert_eq!(
+        by_part
+            .get("xl/revisions/revisionLog1.xml")
+            .map(String::as_str),
+        Some("4276-3800-1111-2222\nrev-new@example.com")
+    );
+    assert_eq!(
+        by_part.get("xl/comments1.xml").map(String::as_str),
+        Some("Note: comment-pii@example.org")
+    );
+    assert_eq!(
+        by_part
+            .get("xl/threadedComments/threadedComment1.xml")
+            .map(String::as_str),
+        Some("Threaded +79991234567")
+    );
+    assert_eq!(
+        by_part
+            .get("xl/pivotCache/pivotCacheDefinition1.xml")
+            .map(String::as_str),
+        Some("CardField\n5536-9137-0000-1234")
+    );
+    assert_eq!(
+        by_part
+            .get("xl/pivotCache/pivotCacheRecords1.xml")
+            .map(String::as_str),
+        Some("pivot-record@example.net")
+    );
+}
+
+#[test]
+fn ods_scans_tracked_changes_and_annotations_without_corrupting_cells_or_bomb_guard() {
+    let ods_content = br#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content
+  xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+  xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+  xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+  xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <office:body><office:spreadsheet>
+    <table:tracked-changes table:track-changes="true">
+      <table:cell-content-change table:id="ct1">
+        <office:change-info><dc:creator>Auditor</dc:creator></office:change-info>
+        <table:previous>
+          <table:change-track-table-cell office:value-type="string">
+            <text:p>4276-3800-<text:span>7777-8888</text:span></text:p>
+          </table:change-track-table-cell>
+        </table:previous>
+      </table:cell-content-change>
+    </table:tracked-changes>
+    <table:table table:name="Sheet1">
+      <table:table-row>
+        <table:table-cell><text:p>col1</text:p></table:table-cell>
+        <table:table-cell table:number-columns-repeated="1048576"/>
+        <table:table-cell><text:p>email</text:p></table:table-cell>
+      </table:table-row>
+      <table:table-row>
+        <table:table-cell>
+          <office:annotation>
+            <dc:creator>Alice</dc:creator>
+            <text:p>Annotation card 5536-9137-1111-2222</text:p>
+          </office:annotation>
+          <text:p>cell-ok</text:p>
+        </table:table-cell>
+        <table:table-cell table:number-columns-repeated="1048576"/>
+        <table:table-cell><text:p>live@example.com</text:p></table:table-cell>
+      </table:table-row>
+    </table:table>
+  </office:spreadsheet></office:body>
+</office:document-content>"#;
+
+    let ods = build_zip(&[
+        ZipEntrySpec {
+            name: "mimetype",
+            data: b"application/vnd.oasis.opendocument.spreadsheet",
+            method: 0,
+        },
+        ZipEntrySpec {
+            name: "content.xml",
+            data: ods_content,
+            method: 8,
+        },
+    ]);
+
+    let registry = ExtractorRegistry::with_builtin_extractors();
+    let ctx = ExtractContext::new(default_governor());
+    let mut sink = CapturingSink::default();
+    let mut input = ExtractInput::from_slice(&ods);
+
+    let outcome = registry
+        .extract_with_escalation(&ProbeInfo::new(&ods), &mut input, &ctx, &mut sink)
+        .unwrap();
+    assert!(matches!(outcome, ExtractRouteOutcome::Completed { .. }));
+
+    // Live cells remain uncorrupted and keep exact 1-based coordinates despite tracked-changes & annotation
+    let all_fields: Vec<&OwnedRecordField> = sink.records.iter().flatten().collect();
+    let col1 = all_fields
+        .iter()
+        .find(|f| f.name == "col1")
+        .expect("col1 cell present");
+    assert_eq!(col1.value, "cell-ok");
+
+    let live_email = all_fields
+        .iter()
+        .find(|f| f.value == "live@example.com")
+        .expect("live email present");
+    assert_eq!(
+        live_email.locator_segments,
+        vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("content.xml"),
+            },
+            LocatorSegment::SpreadsheetCell {
+                sheet: String::from("Sheet1"),
+                row: 2,
+                col: 1_048_578,
+            },
+        ]
+    );
+
+    let by_part = reassemble_canonical_streams(&sink);
+    let content_stream = by_part.get("content.xml").expect("content.xml canonical stream");
+    assert_eq!(
+        content_stream,
+        "Auditor\n4276-3800-7777-8888\nAlice\nAnnotation card 5536-9137-1111-2222"
+    );
+}
