@@ -12,7 +12,7 @@ use argon2::{Algorithm, Argon2, Params, Version};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use tempfile::Builder as TempFileBuilder;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// `Argon2id` memory cost in KiB (`64 MiB`).
 pub const ARGON2ID_M_COST_KIB: u32 = 65_536;
@@ -27,6 +27,8 @@ pub const ARGON2_SALT_LEN: usize = 16;
 pub const WINDOWS_SID_LOCAL_SYSTEM: &str = "S-1-5-18";
 /// Well-known Windows SID for `BUILTIN\Administrators`.
 pub const WINDOWS_SID_BUILTIN_ADMINS: &str = "S-1-5-32-544";
+/// Default service name used by [`SystemKeystoreBackend`] in OS credential stores.
+pub const DEFAULT_KEYSTORE_SERVICE: &str = "org.angryscan.ads";
 
 /// Workspace HMAC master key (`Zeroizing<[u8; 32]>`) with derived `key_id`.
 #[derive(Clone)]
@@ -98,6 +100,14 @@ impl LedgerMasterKey {
         }
     }
 
+    /// Initializes or loads a workspace master key using the production [`SystemKeystoreBackend`].
+    pub fn initialize_with_system_keystore(
+        config: &KeyProviderConfig,
+    ) -> Result<KeyProviderResult, KeyProviderError> {
+        let backend = SystemKeystoreBackend::new();
+        Self::initialize(config, Some(&backend))
+    }
+
     /// Returns the 32-byte derived `key_id`.
     #[must_use]
     pub const fn key_id(&self) -> &[u8; 32] {
@@ -136,6 +146,126 @@ pub trait OsKeystoreBackend {
 
     /// Persists a 32-byte master key under `workspace_id`.
     fn store_key(&self, workspace_id: &str, key: &[u8; 32]) -> Result<(), KeyProviderError>;
+}
+
+/// Production cross-platform [`OsKeystoreBackend`] backed by `keyring` v3.
+///
+/// Uses Windows Credential Manager on Windows, Keychain on macOS/iOS, and the
+/// pure-Rust `zbus` Secret Service client (`async-secret-service` + `async-io` +
+/// `crypto-rust`) on Linux/BSD.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemKeystoreBackend {
+    service: String,
+}
+
+impl Default for SystemKeystoreBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SystemKeystoreBackend {
+    /// Creates a [`SystemKeystoreBackend`] using [`DEFAULT_KEYSTORE_SERVICE`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            service: String::from(DEFAULT_KEYSTORE_SERVICE),
+        }
+    }
+
+    /// Creates a [`SystemKeystoreBackend`] scoped to a custom service name.
+    #[must_use]
+    pub fn with_service(service: impl Into<String>) -> Self {
+        Self {
+            service: service.into(),
+        }
+    }
+
+    /// Returns the configured OS keystore service name.
+    #[must_use]
+    pub fn service(&self) -> &str {
+        &self.service
+    }
+
+    /// Deletes a stored workspace key if present (`NoEntry` is treated as `Ok(())`).
+    pub fn delete_key(&self, workspace_id: &str) -> Result<(), KeyProviderError> {
+        let entry = self.entry_for(workspace_id)?;
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(err) => Err(map_keyring_error(err)),
+        }
+    }
+
+    fn entry_for(&self, workspace_id: &str) -> Result<keyring::Entry, KeyProviderError> {
+        if self.service.trim().is_empty() {
+            return Err(KeyProviderError::KeystoreFailure(String::from(
+                "keystore service name must not be empty",
+            )));
+        }
+        if workspace_id.trim().is_empty() {
+            return Err(KeyProviderError::KeystoreFailure(String::from(
+                "workspace_id must not be empty",
+            )));
+        }
+        keyring::Entry::new(&self.service, workspace_id).map_err(map_keyring_error)
+    }
+}
+
+fn encode_key_hex(key: &[u8; 32]) -> Zeroizing<String> {
+    Zeroizing::new(hex::encode(key))
+}
+
+fn decode_key_hex(raw: &str) -> Result<Zeroizing<[u8; 32]>, KeyProviderError> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 64 {
+        return Err(KeyProviderError::KeystoreFailure(format!(
+            "invalid keystore key length: expected 64 hex characters, got {}",
+            trimmed.len()
+        )));
+    }
+    let mut out = Zeroizing::new([0u8; 32]);
+    hex::decode_to_slice(trimmed, &mut *out).map_err(|e| {
+        KeyProviderError::KeystoreFailure(format!("invalid keystore key hex encoding: {e}"))
+    })?;
+    Ok(out)
+}
+
+fn map_keyring_error(err: keyring::Error) -> KeyProviderError {
+    match err {
+        keyring::Error::PlatformFailure(_) | keyring::Error::NoStorageAccess(_) => {
+            KeyProviderError::KeystoreUnavailable(err.to_string())
+        }
+        keyring::Error::BadEncoding(mut bytes) => {
+            bytes.zeroize();
+            KeyProviderError::KeystoreFailure(String::from(
+                "stored keystore secret is not valid UTF-8",
+            ))
+        }
+        other => KeyProviderError::KeystoreFailure(other.to_string()),
+    }
+}
+
+impl OsKeystoreBackend for SystemKeystoreBackend {
+    fn load_key(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Option<Zeroizing<[u8; 32]>>, KeyProviderError> {
+        let entry = self.entry_for(workspace_id)?;
+        match entry.get_password() {
+            Ok(secret) => {
+                let secret = Zeroizing::new(secret);
+                decode_key_hex(&secret).map(Some)
+            }
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(err) => Err(map_keyring_error(err)),
+        }
+    }
+
+    fn store_key(&self, workspace_id: &str, key: &[u8; 32]) -> Result<(), KeyProviderError> {
+        let entry = self.entry_for(workspace_id)?;
+        let hex_key = encode_key_hex(key);
+        entry.set_password(&hex_key).map_err(map_keyring_error)
+    }
 }
 
 #[derive(Default)]
@@ -1066,4 +1196,76 @@ fn write_atomic_restricted_file(target: &Path, contents: &[u8]) -> io::Result<()
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_keystore_hex_codec_round_trip_and_validation() {
+        let raw = [0xA7u8; 32];
+        let encoded = encode_key_hex(&raw);
+        assert_eq!(encoded.len(), 64);
+
+        let decoded = decode_key_hex(&encoded).expect("valid 64-char hex");
+        assert_eq!(*decoded, raw);
+
+        let padded = Zeroizing::new(format!("  {}\r\n", encoded.to_uppercase()));
+        let decoded_trimmed = decode_key_hex(&padded).expect("trimmed uppercase hex");
+        assert_eq!(*decoded_trimmed, raw);
+
+        assert!(matches!(
+            decode_key_hex("deadbeef"),
+            Err(KeyProviderError::KeystoreFailure(_))
+        ));
+        let too_long = "aa".repeat(33);
+        assert!(matches!(
+            decode_key_hex(&too_long),
+            Err(KeyProviderError::KeystoreFailure(_))
+        ));
+        let non_hex = "zz".repeat(32);
+        assert!(matches!(
+            decode_key_hex(&non_hex),
+            Err(KeyProviderError::KeystoreFailure(_))
+        ));
+    }
+
+    #[test]
+    fn map_keyring_error_classifies_variants_and_redacts_bad_encoding() {
+        let platform_err = map_keyring_error(keyring::Error::PlatformFailure(Box::new(
+            io::Error::other("dbus socket missing"),
+        )));
+        assert!(matches!(
+            platform_err,
+            KeyProviderError::KeystoreUnavailable(ref msg) if msg.contains("dbus socket missing")
+        ));
+
+        let access_err = map_keyring_error(keyring::Error::NoStorageAccess(Box::new(
+            io::Error::other("keyring locked"),
+        )));
+        assert!(matches!(
+            access_err,
+            KeyProviderError::KeystoreUnavailable(ref msg) if msg.contains("keyring locked")
+        ));
+
+        let bad_encoding_err =
+            map_keyring_error(keyring::Error::BadEncoding(b"SECRET_KEY_BYTES\xff".to_vec()));
+        match &bad_encoding_err {
+            KeyProviderError::KeystoreFailure(msg) => {
+                assert!(!msg.contains("SECRET_KEY_BYTES"));
+                assert!(!bad_encoding_err.to_string().contains("SECRET_KEY_BYTES"));
+            }
+            other => panic!("expected KeystoreFailure, got {other:?}"),
+        }
+
+        let invalid_err = map_keyring_error(keyring::Error::Invalid(
+            String::from("user"),
+            String::from("empty"),
+        ));
+        assert!(matches!(invalid_err, KeyProviderError::KeystoreFailure(_)));
+
+        let too_long_err = map_keyring_error(keyring::Error::TooLong(String::from("password"), 64));
+        assert!(matches!(too_long_err, KeyProviderError::KeystoreFailure(_)));
+    }
 }

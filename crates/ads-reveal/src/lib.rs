@@ -9,10 +9,11 @@ mod windows_acl;
 
 pub use key::{
     ARGON2_SALT_LEN, ARGON2ID_M_COST_KIB, ARGON2ID_P_COST, ARGON2ID_T_COST,
-    InMemoryKeystoreBackend, KeyLookup, KeyProviderConfig, KeyProviderError, KeyProviderResult,
-    KeyProviderWarning, KeySource, KeyStore, LedgerMasterKey, OsKeystoreBackend,
-    WINDOWS_SID_BUILTIN_ADMINS, WINDOWS_SID_LOCAL_SYSTEM, WindowsAceDescriptor, WindowsAceKind,
-    WindowsDaclDescriptor, evaluate_windows_dacl,
+    DEFAULT_KEYSTORE_SERVICE, InMemoryKeystoreBackend, KeyLookup, KeyProviderConfig,
+    KeyProviderError, KeyProviderResult, KeyProviderWarning, KeySource, KeyStore, LedgerMasterKey,
+    OsKeystoreBackend, SystemKeystoreBackend, WINDOWS_SID_BUILTIN_ADMINS,
+    WINDOWS_SID_LOCAL_SYSTEM, WindowsAceDescriptor, WindowsAceKind, WindowsDaclDescriptor,
+    evaluate_windows_dacl,
 };
 pub use masker::{
     MaskItem, MaskOptions, MaskOutcome, STREAMING_MASK_THRESHOLD_BYTES, TransactionalMasker,
