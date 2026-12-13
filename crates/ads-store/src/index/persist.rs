@@ -9,9 +9,9 @@ use ads_sink::SinkError;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
+use super::IndexSnapshot;
 use super::dir_registry::DirRegistry;
 use super::segment::{FrozenSegment, SEGMENT_CAPACITY, StringDict};
-use super::IndexSnapshot;
 use crate::distinct::{persist_temp_file, sync_dir};
 
 /// Current schema version for `index/manifest.json`.
@@ -120,11 +120,7 @@ pub(crate) fn try_load_index_from_dir(
         return None;
     }
 
-    let sum_rows: u64 = manifest
-        .segment_rows
-        .iter()
-        .map(|&r| u64::from(r))
-        .sum();
+    let sum_rows: u64 = manifest.segment_rows.iter().map(|&r| u64::from(r)).sum();
     if sum_rows != u64::from(manifest.total_rows) {
         return None;
     }

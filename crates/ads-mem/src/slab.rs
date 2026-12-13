@@ -47,7 +47,9 @@ impl fmt::Debug for SlabCache {
 impl SlabCache {
     fn take_for(&mut self, size: usize, align: usize) -> Option<RawAlignedBlock> {
         let deque = self.buckets.get_mut(&size)?;
-        let pos = deque.iter().rposition(|entry| entry.block.align() >= align)?;
+        let pos = deque
+            .iter()
+            .rposition(|entry| entry.block.align() >= align)?;
         let removed = deque.remove(pos)?;
         if deque.is_empty() {
             self.buckets.remove(&size);
@@ -120,8 +122,11 @@ impl SlabCache {
             .collect();
         entries.sort_unstable_by_key(|&(seq, _)| seq);
         self.lru.clear();
-        self.lru
-            .extend(entries.into_iter().map(|(seq, size)| LruEntry { seq, size }));
+        self.lru.extend(
+            entries
+                .into_iter()
+                .map(|(seq, size)| LruEntry { seq, size }),
+        );
     }
 
     fn clear(&mut self) -> Vec<RawAlignedBlock> {
@@ -401,9 +406,10 @@ impl SlabBuffer {
     /// Returns an aligned read pointer to the start of the buffer.
     #[must_use]
     pub fn as_ptr(&self) -> *const u8 {
-        self.raw
-            .as_ref()
-            .map_or(std::ptr::NonNull::dangling().as_ptr(), RawAlignedBlock::as_ptr)
+        self.raw.as_ref().map_or(
+            std::ptr::NonNull::dangling().as_ptr(),
+            RawAlignedBlock::as_ptr,
+        )
     }
 }
 

@@ -307,13 +307,13 @@ pub(crate) fn probe_ooxml_kind(
                                 total > head_len
                             })
                 }
-                Some(tail) => info.total_len.map_or(
-                    info.head.len() >= PROBE_HEAD_MAX_BYTES,
-                    |total| {
-                        let tail_len = u64::try_from(tail.len()).unwrap_or(u64::MAX);
-                        total > head_len.saturating_add(tail_len)
-                    },
-                ),
+                Some(tail) => {
+                    info.total_len
+                        .map_or(info.head.len() >= PROBE_HEAD_MAX_BYTES, |total| {
+                            let tail_len = u64::try_from(tail.len()).unwrap_or(u64::MAX);
+                            total > head_len.saturating_add(tail_len)
+                        })
+                }
             };
             if has_uninspected || markers.has_flag(MARKER_CONTENT_TYPES) {
                 return ProbeMatch::ContainerSpecialized;
@@ -464,8 +464,7 @@ pub(crate) fn emit_zip_embeddings(
             Arc::clone(&quota.tripwire),
             ctx.cancel,
         )?;
-        let child_data =
-            materialize_child_stream(&mut reader, Some(entry.uncompressed_size), ctx)?;
+        let child_data = materialize_child_stream(&mut reader, Some(entry.uncompressed_size), ctx)?;
         emitter.emit(ExtractEvent::ChildStream {
             entry_path: entry.name.clone(),
             data: child_data,
@@ -623,7 +622,10 @@ impl<'a, 'b> CanonicalTextStreamEmitter<'a, 'b> {
     }
 
     fn emit_paragraph_piece(&mut self, para_id: u64, text: &str) -> Result<(), ExtractError> {
-        if self.last_emitted_para_id.is_some_and(|prev| prev != para_id) {
+        if self
+            .last_emitted_para_id
+            .is_some_and(|prev| prev != para_id)
+        {
             self.append_output_str("\n")?;
         }
         self.last_emitted_para_id = Some(para_id);

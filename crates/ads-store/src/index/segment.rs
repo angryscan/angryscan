@@ -350,7 +350,9 @@ impl SegmentBuilder {
 
     fn checked_row_ends(&self, summary: &ObjectScanSummary) -> Result<(u32, u32), SinkError> {
         if self.inner.len as usize >= SEGMENT_CAPACITY {
-            return Err(SinkError::Io(String::from("SegmentBuilder is already full")));
+            return Err(SinkError::Io(String::from(
+                "SegmentBuilder is already full",
+            )));
         }
         let uri_end = self
             .inner

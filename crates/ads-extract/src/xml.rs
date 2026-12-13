@@ -657,7 +657,12 @@ impl<'a, 'b> XmlVisitState<'a, 'b> {
         Ok(())
     }
 
-    fn append_text(&mut self, piece: &str, start_pos: u64, end_pos: u64) -> Result<(), ExtractError> {
+    fn append_text(
+        &mut self,
+        piece: &str,
+        start_pos: u64,
+        end_pos: u64,
+    ) -> Result<(), ExtractError> {
         if piece.is_empty() {
             return Ok(());
         }

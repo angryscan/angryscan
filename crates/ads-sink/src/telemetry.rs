@@ -538,7 +538,12 @@ pub struct ActiveObjectAtomics {
 impl ActiveObjectAtomics {
     /// Creates a new zero-initialized [`ActiveObjectAtomics`] entry.
     #[must_use]
-    pub fn new(object_id: u64, uri: impl Into<String>, total_bytes: u64, started_at_ms: u64) -> Self {
+    pub fn new(
+        object_id: u64,
+        uri: impl Into<String>,
+        total_bytes: u64,
+        started_at_ms: u64,
+    ) -> Self {
         Self {
             object_id,
             uri: uri.into(),

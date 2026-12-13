@@ -375,13 +375,8 @@ fn cpu_worker_inner(
 
         if !did_work {
             if let Some((state, stripe_idx)) = shared.active_stripes.claim_next_stripe(shared) {
-                let (objs, finds) = process_stripe(
-                    &state,
-                    stripe_idx,
-                    shared,
-                    &mut scratch,
-                    writer.as_mut(),
-                )?;
+                let (objs, finds) =
+                    process_stripe(&state, stripe_idx, shared, &mut scratch, writer.as_mut())?;
                 objects_processed = objects_processed.saturating_add(objs);
                 findings_emitted = findings_emitted.saturating_add(finds);
                 continue;
@@ -465,15 +460,17 @@ pub(crate) fn prepare_object(
         Ok(opened) => opened,
         Err(DataSourceError::Cancelled) => return Err(PipelineError::Cancelled),
         Err(err) => {
-            return Ok(Some(PreparedTaskBatch::Single(Box::new(CpuTask::Errored {
-                object_id: effective_id(false),
-                uri: object.uri,
-                source_id: object.source_id,
-                total_bytes: object.total_bytes,
-                source_fingerprint: object.source_fingerprint,
-                error_kind: err.to_error_kind().unwrap_or(ErrorKind::Io),
-                message: err.to_string(),
-            }))));
+            return Ok(Some(PreparedTaskBatch::Single(Box::new(
+                CpuTask::Errored {
+                    object_id: effective_id(false),
+                    uri: object.uri,
+                    source_id: object.source_id,
+                    total_bytes: object.total_bytes,
+                    source_fingerprint: object.source_fingerprint,
+                    error_kind: err.to_error_kind().unwrap_or(ErrorKind::Io),
+                    message: err.to_string(),
+                },
+            ))));
         }
     };
 
@@ -495,15 +492,17 @@ pub(crate) fn prepare_object(
                     object,
                     input: PreparedInput::Sequential { reader: replay },
                 })))),
-                Err(err) => Ok(Some(PreparedTaskBatch::Single(Box::new(CpuTask::Errored {
-                    object_id: id,
-                    uri: object.uri,
-                    source_id: object.source_id,
-                    total_bytes: object.total_bytes,
-                    source_fingerprint: object.source_fingerprint,
-                    error_kind: classify_io_error_kind(&err),
-                    message: err.to_string(),
-                })))),
+                Err(err) => Ok(Some(PreparedTaskBatch::Single(Box::new(
+                    CpuTask::Errored {
+                        object_id: id,
+                        uri: object.uri,
+                        source_id: object.source_id,
+                        total_bytes: object.total_bytes,
+                        source_fingerprint: object.source_fingerprint,
+                        error_kind: classify_io_error_kind(&err),
+                        message: err.to_string(),
+                    },
+                )))),
             }
         }
         OpenedObject::RecordStream(reader) => {
@@ -667,15 +666,17 @@ fn prepare_random_access(
     let (head, tail) = match read_probe_head_and_tail(ra.as_ref(), total_len) {
         Ok(pair) => pair,
         Err(err) => {
-            return Ok(Some(PreparedTaskBatch::Single(Box::new(CpuTask::Errored {
-                object_id: non_striped_id(),
-                uri: object.uri,
-                source_id: object.source_id,
-                total_bytes: object.total_bytes,
-                source_fingerprint: object.source_fingerprint,
-                error_kind: classify_io_error_kind(&err),
-                message: err.to_string(),
-            }))));
+            return Ok(Some(PreparedTaskBatch::Single(Box::new(
+                CpuTask::Errored {
+                    object_id: non_striped_id(),
+                    uri: object.uri,
+                    source_id: object.source_id,
+                    total_bytes: object.total_bytes,
+                    source_fingerprint: object.source_fingerprint,
+                    error_kind: classify_io_error_kind(&err),
+                    message: err.to_string(),
+                },
+            ))));
         }
     };
 
@@ -703,7 +704,9 @@ fn prepare_random_access(
             };
             let start_stripe = validated_resume
                 .as_ref()
-                .map_or(0, |cp| cp.watermark_byte.saturating_sub(bom_len) / stripe_step)
+                .map_or(0, |cp| {
+                    cp.watermark_byte.saturating_sub(bom_len) / stripe_step
+                })
                 .min(total_stripes.saturating_sub(1));
             let stripes_remaining = total_stripes.saturating_sub(start_stripe).max(1);
             let tokens = usize::try_from(

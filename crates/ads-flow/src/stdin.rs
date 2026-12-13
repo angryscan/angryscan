@@ -46,10 +46,7 @@ impl StdinDataSource {
 
 impl fmt::Debug for StdinDataSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let available = self
-            .reader
-            .lock()
-            .is_ok_and(|guard| guard.is_some());
+        let available = self.reader.lock().is_ok_and(|guard| guard.is_some());
         f.debug_struct("StdinDataSource")
             .field("available", &available)
             .finish()
@@ -327,7 +324,9 @@ impl<R: Read> Read for PrefixLimitedReader<R> {
                 self.probe_beyond_cap()?;
                 return Ok(0);
             }
-            usize::try_from(remaining).unwrap_or(usize::MAX).min(buf.len())
+            usize::try_from(remaining)
+                .unwrap_or(usize::MAX)
+                .min(buf.len())
         } else {
             buf.len()
         };
@@ -345,9 +344,9 @@ impl<R: Read> Read for PrefixLimitedReader<R> {
 
 impl<R: SequentialReader> SequentialReader for PrefixLimitedReader<R> {
     fn known_len(&self) -> Option<u64> {
-        self.inner.known_len().map(|len| {
-            self.max_bytes.map_or(len, |cap| len.min(cap))
-        })
+        self.inner
+            .known_len()
+            .map(|len| self.max_bytes.map_or(len, |cap| len.min(cap)))
     }
 }
 

@@ -9,8 +9,8 @@ use crate::context::ExtractContext;
 use crate::contracts::EscalateReason;
 use crate::pdf::cmap::FontDecoder;
 use crate::pdf::parser::{
-    PdfDocument, PdfFail, PdfObj, is_pdf_delim, is_pdf_ws, parse_hex_string,
-    parse_literal_string, parse_name, skip_ws_and_comments,
+    PdfDocument, PdfFail, PdfObj, is_pdf_delim, is_pdf_ws, parse_hex_string, parse_literal_string,
+    parse_name, skip_ws_and_comments,
 };
 
 const TJ_SPACE_THRESHOLD: f64 = -120.0;
@@ -568,7 +568,11 @@ fn skip_inline_dict(data: &[u8], pos: &mut usize, ctx: &ExtractContext<'_>) -> R
     Ok(())
 }
 
-fn skip_inline_image(data: &[u8], pos: &mut usize, ctx: &ExtractContext<'_>) -> Result<(), PdfFail> {
+fn skip_inline_image(
+    data: &[u8],
+    pos: &mut usize,
+    ctx: &ExtractContext<'_>,
+) -> Result<(), PdfFail> {
     // Advance until "ID" operator followed by a single whitespace byte.
     let mut steps = 0usize;
     while *pos < data.len() {

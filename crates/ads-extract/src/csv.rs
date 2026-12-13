@@ -159,9 +159,8 @@ impl FormatExtractor for CsvExtractor {
         }
 
         let ext = info.effective_extension();
-        let ext_is_csv = ext.is_some_and(|e| {
-            e.eq_ignore_ascii_case("csv") || e.eq_ignore_ascii_case("tsv")
-        });
+        let ext_is_csv =
+            ext.is_some_and(|e| e.eq_ignore_ascii_case("csv") || e.eq_ignore_ascii_case("tsv"));
         let mime_is_csv = info.mime_hint.is_some_and(is_csv_mime);
 
         if ext.is_some_and(is_non_csv_text_ext) {
@@ -323,9 +322,9 @@ struct SampleLineStats {
 }
 
 fn slice_has_csv_cell_content(bytes: &[u8], delim: u8) -> bool {
-    bytes.iter().any(|&b| {
-        b != b' ' && b != b'\r' && b != b'"' && (delim == b'\t' || b != b'\t')
-    })
+    bytes
+        .iter()
+        .any(|&b| b != b' ' && b != b'\r' && b != b'"' && (delim == b'\t' || b != b'\t'))
 }
 
 fn sample_line_stats(
@@ -499,8 +498,7 @@ pub fn detect_delimiter(sample: &[u8], prefer_tsv: bool) -> u8 {
         let matching_lines = lines.iter().filter(|l| l.fields == header_cols).count();
         let multi_col_lines = lines.iter().filter(|l| l.fields >= 2).count();
         let score = (matching_lines, multi_col_lines, header_cols);
-        let better = score > best_score
-            || (score == best_score && priority_rev == 0);
+        let better = score > best_score || (score == best_score && priority_rev == 0);
         if better {
             best_score = score;
             best_delim = delim;
@@ -514,10 +512,9 @@ fn read_head_random_access(
     input: &ExtractInput<'_>,
     total_len: u64,
 ) -> Result<Vec<u8>, ExtractError> {
-    let head_len = usize::try_from(
-        total_len.min(u64::try_from(PROBE_HEAD_MAX_BYTES).unwrap_or(u64::MAX)),
-    )
-    .unwrap_or(PROBE_HEAD_MAX_BYTES);
+    let head_len =
+        usize::try_from(total_len.min(u64::try_from(PROBE_HEAD_MAX_BYTES).unwrap_or(u64::MAX)))
+            .unwrap_or(PROBE_HEAD_MAX_BYTES);
     let mut buf = vec![0u8; head_len];
     if head_len > 0 {
         input.read_exact_at(0, &mut buf)?;
@@ -533,13 +530,8 @@ struct RowOutput {
 
 #[derive(Debug)]
 enum ParseRowOutcome {
-    Complete {
-        next_pos: usize,
-        row: RowOutput,
-    },
-    Incomplete {
-        end_state: StripeQuoteState,
-    },
+    Complete { next_pos: usize, row: RowOutput },
+    Incomplete { end_state: StripeQuoteState },
 }
 
 #[inline]
@@ -733,33 +725,38 @@ fn parse_quoted_field(
     is_eof: bool,
     encoding: TextEncoding,
 ) -> FieldStep {
-    let quote_open_abs =
-        base_offset.saturating_add(u64::try_from(quote_open).unwrap_or(u64::MAX));
+    let quote_open_abs = base_offset.saturating_add(u64::try_from(quote_open).unwrap_or(u64::MAX));
     let mut scan = quote_open + 1;
     let mut has_escaped_quotes = false;
     let mut first_nl_in_quote: Option<usize> = None;
 
-    let recover = |first_nl: Option<usize>, known_nl: Option<usize>, f: &mut Vec<OwnedRecordField>| {
-        FieldStep::Outcome(recover_unclosed_quoted_field(
-            buf,
-            quote_open,
-            first_nl,
-            known_nl,
-            base_offset,
-            delimiter,
-            headers,
-            std::mem::take(f),
-            col_idx,
-            is_eof,
-            encoding,
-        ))
-    };
+    let recover =
+        |first_nl: Option<usize>, known_nl: Option<usize>, f: &mut Vec<OwnedRecordField>| {
+            FieldStep::Outcome(recover_unclosed_quoted_field(
+                buf,
+                quote_open,
+                first_nl,
+                known_nl,
+                base_offset,
+                delimiter,
+                headers,
+                std::mem::take(f),
+                col_idx,
+                is_eof,
+                encoding,
+            ))
+        };
 
     loop {
         let search_limit = (quote_open + 1 + MAX_QUOTED_FIELD_BYTES + 2).min(buf.len());
         let Some(rel) = memchr2(b'"', b'\n', &buf[scan..search_limit]) else {
             if !is_eof && search_limit.saturating_sub(quote_open + 1) <= MAX_QUOTED_FIELD_BYTES {
-                return incomplete_quote_step(base_offset, quote_open_abs, first_nl_in_quote, false);
+                return incomplete_quote_step(
+                    base_offset,
+                    quote_open_abs,
+                    first_nl_in_quote,
+                    false,
+                );
             }
             return recover(first_nl_in_quote, None, fields);
         };
@@ -894,7 +891,15 @@ fn parse_unquoted_field(
                 },
             });
         }
-        push_unquoted_field(buf, field_start, hit, base_offset, col_name, fields, encoding);
+        push_unquoted_field(
+            buf,
+            field_start,
+            hit,
+            base_offset,
+            col_name,
+            fields,
+            encoding,
+        );
         return Ok(hit + 1);
     }
 }
@@ -968,8 +973,7 @@ fn parse_single_row(
                     },
                 };
             }
-            let is_blank =
-                fields.is_empty() || (fields.len() == 1 && fields[0].value.is_empty());
+            let is_blank = fields.is_empty() || (fields.len() == 1 && fields[0].value.is_empty());
             return ParseRowOutcome::Complete {
                 next_pos: pos,
                 row: RowOutput { fields, is_blank },
@@ -1035,7 +1039,7 @@ fn parse_single_row(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn recover_unclosed_quoted_field(
     buf: &[u8],
     quote_open: usize,
@@ -1064,19 +1068,41 @@ fn recover_unclosed_quoted_field(
                 } else {
                     hit
                 };
-                push_unquoted_field(buf, field_start, raw_end, base_offset, col_name, &mut fields, encoding);
+                push_unquoted_field(
+                    buf,
+                    field_start,
+                    raw_end,
+                    base_offset,
+                    col_name,
+                    &mut fields,
+                    encoding,
+                );
                 return ParseRowOutcome::Complete {
                     next_pos: hit + 1,
-                    row: RowOutput { fields, is_blank: false },
+                    row: RowOutput {
+                        fields,
+                        is_blank: false,
+                    },
                 };
             }
-            push_unquoted_field(buf, field_start, hit, base_offset, col_name, &mut fields, encoding);
+            push_unquoted_field(
+                buf,
+                field_start,
+                hit,
+                base_offset,
+                col_name,
+                &mut fields,
+                encoding,
+            );
             pos = hit + 1;
             col = col.saturating_add(1);
         }
         return ParseRowOutcome::Complete {
             next_pos: nl_pos + 1,
-            row: RowOutput { fields, is_blank: false },
+            row: RowOutput {
+                fields,
+                is_blank: false,
+            },
         };
     }
 
@@ -1092,10 +1118,21 @@ fn recover_unclosed_quoted_field(
             truncated_end
         };
         let col_name = column_name(headers, col as usize);
-        push_unquoted_field(buf, quote_open, raw_end, base_offset, col_name, &mut fields, encoding);
+        push_unquoted_field(
+            buf,
+            quote_open,
+            raw_end,
+            base_offset,
+            col_name,
+            &mut fields,
+            encoding,
+        );
         return ParseRowOutcome::Complete {
             next_pos: nl_pos + 1,
-            row: RowOutput { fields, is_blank: false },
+            row: RowOutput {
+                fields,
+                is_blank: false,
+            },
         };
     }
 
@@ -1112,10 +1149,21 @@ fn recover_unclosed_quoted_field(
 
     let truncated_end = (quote_open + MAX_QUOTED_FIELD_BYTES).min(buf.len());
     let col_name = column_name(headers, col as usize);
-    push_unquoted_field(buf, quote_open, truncated_end, base_offset, col_name, &mut fields, encoding);
+    push_unquoted_field(
+        buf,
+        quote_open,
+        truncated_end,
+        base_offset,
+        col_name,
+        &mut fields,
+        encoding,
+    );
     ParseRowOutcome::Complete {
         next_pos: buf.len(),
-        row: RowOutput { fields, is_blank: false },
+        row: RowOutput {
+            fields,
+            is_blank: false,
+        },
     }
 }
 
@@ -1195,14 +1243,8 @@ fn extract_random_access_streaming(
         pos_abs = pos_abs.saturating_add(u64::try_from(to_read).unwrap_or(u64::MAX));
         let at_eof = pos_abs >= total_len;
         let snapshot = std::mem::take(&mut state.carry_bytes);
-        let consumed = state.consume_rows(
-            &snapshot,
-            state.carry_base,
-            delimiter,
-            at_eof,
-            ctx,
-            emitter,
-        )?;
+        let consumed =
+            state.consume_rows(&snapshot, state.carry_base, delimiter, at_eof, ctx, emitter)?;
         if consumed > 0 {
             state.carry_bytes = snapshot[consumed..].to_vec();
             state.carry_base = state
@@ -1521,7 +1563,10 @@ impl StripedEmitState {
         Ok(())
     }
 
-    fn emit_progress_if_needed(&mut self, emitter: &mut AttemptEmitter<'_>) -> Result<(), ExtractError> {
+    fn emit_progress_if_needed(
+        &mut self,
+        emitter: &mut AttemptEmitter<'_>,
+    ) -> Result<(), ExtractError> {
         if self.bytes_since_progress > 0 || self.emitted_rows > 0 {
             emitter.emit(ExtractEvent::Progress {
                 scanned_bytes_delta: self.bytes_since_progress,
@@ -1635,8 +1680,14 @@ fn process_combined_seam(
     ctx: &ExtractContext<'_>,
     emitter: &mut AttemptEmitter<'_>,
 ) -> Result<(), ExtractError> {
-    let consumed =
-        state.consume_rows(combined, base_offset, delimiter, is_last_stripe, ctx, emitter)?;
+    let consumed = state.consume_rows(
+        combined,
+        base_offset,
+        delimiter,
+        is_last_stripe,
+        ctx,
+        emitter,
+    )?;
     if consumed == 0 && !is_last_stripe && combined.len() > MAX_QUOTED_FIELD_BYTES {
         state.carry_base = base_offset;
         state.flush_oversized_prefix(combined, delimiter, ctx, emitter)?;
@@ -1765,8 +1816,7 @@ fn process_subsequent_stripe(
             speculative.prefix_exceeded_quote_limit
         }
     };
-    let no_newline_in_stripe =
-        speculative.prefix_end >= stripe_bytes.len() && !meta.is_last_stripe;
+    let no_newline_in_stripe = speculative.prefix_end >= stripe_bytes.len() && !meta.is_last_stripe;
 
     if quote_dist_exceeded || no_newline_in_stripe || state.headers.is_empty() {
         let mut combined = Vec::with_capacity(state.carry_bytes.len() + stripe_bytes.len());
@@ -1875,7 +1925,14 @@ fn extract_speculative_striped(
 
     if !state.carry_bytes.is_empty() && !state.skip_to_newline {
         let carry_snapshot = std::mem::take(&mut state.carry_bytes);
-        let _ = state.consume_rows(&carry_snapshot, state.carry_base, delimiter, true, ctx, emitter)?;
+        let _ = state.consume_rows(
+            &carry_snapshot,
+            state.carry_base,
+            delimiter,
+            true,
+            ctx,
+            emitter,
+        )?;
     }
 
     state.emit_progress_if_needed(emitter)?;
@@ -2068,10 +2125,10 @@ fn extract_sequential(
     let known_len = input.known_len();
     let max_bytes = fast_scan_byte_cap(ctx.read_plan)?;
     let sample_cap = match max_bytes {
-        Some(cap) => usize::try_from(
-            cap.min(u64::try_from(PROBE_HEAD_MAX_BYTES).unwrap_or(u64::MAX)),
-        )
-        .unwrap_or(PROBE_HEAD_MAX_BYTES),
+        Some(cap) => {
+            usize::try_from(cap.min(u64::try_from(PROBE_HEAD_MAX_BYTES).unwrap_or(u64::MAX)))
+                .unwrap_or(PROBE_HEAD_MAX_BYTES)
+        }
         None => PROBE_HEAD_MAX_BYTES,
     };
 
@@ -2106,16 +2163,16 @@ fn extract_sequential(
         max_bytes,
         total_read: u64::try_from(initial.len()).unwrap_or(u64::MAX),
         stream_eof,
-        hit_cap: max_bytes.is_some_and(|cap| {
-            u64::try_from(initial.len()).unwrap_or(u64::MAX) >= cap
-        }),
+        hit_cap: max_bytes
+            .is_some_and(|cap| u64::try_from(initial.len()).unwrap_or(u64::MAX) >= cap),
         skip_to_newline: false,
     };
     drive_sequential_csv(input, delimiter, &mut state, &mut feed, ctx, emitter)?;
     state.emit_progress_if_needed(emitter)?;
 
-    let estimated = max_bytes
-        .is_some_and(|cap| feed.hit_cap && !feed.stream_eof && known_len.is_none_or(|len| len > cap));
+    let estimated = max_bytes.is_some_and(|cap| {
+        feed.hit_cap && !feed.stream_eof && known_len.is_none_or(|len| len > cap)
+    });
 
     Ok(ExtractOutcome::Completed {
         estimated,
@@ -2162,14 +2219,8 @@ fn drive_sequential_csv(
 
         let at_end = feed.stream_eof || feed.hit_cap;
         let buf = std::mem::take(&mut state.carry_bytes);
-        let consumed = state.consume_rows(
-            &buf,
-            state.carry_base,
-            delimiter,
-            at_end,
-            ctx,
-            emitter,
-        )?;
+        let consumed =
+            state.consume_rows(&buf, state.carry_base, delimiter, at_end, ctx, emitter)?;
         state.carry_bytes = buf;
         if consumed > 0 {
             state.carry_bytes.drain(..consumed);
@@ -2177,7 +2228,9 @@ fn drive_sequential_csv(
                 .carry_base
                 .saturating_add(u64::try_from(consumed).unwrap_or(u64::MAX));
             need_more_bytes = state.carry_bytes.len() < SEQUENTIAL_CHUNK_BYTES;
-        } else if !at_end && state.carry_bytes.len() > MAX_QUOTED_FIELD_BYTES + SEQUENTIAL_CHUNK_BYTES {
+        } else if !at_end
+            && state.carry_bytes.len() > MAX_QUOTED_FIELD_BYTES + SEQUENTIAL_CHUNK_BYTES
+        {
             let oversized = std::mem::take(&mut state.carry_bytes);
             state.flush_oversized_prefix(&oversized, delimiter, ctx, emitter)?;
             state.skip_to_newline = false;

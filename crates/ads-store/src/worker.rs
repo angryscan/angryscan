@@ -144,10 +144,7 @@ impl StoreWorkerWriter {
     }
 
     fn flush_distinct_buffer(&mut self) -> Result<(), SinkError> {
-        let mut distinct = self
-            .distinct
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut distinct = self.distinct.lock().unwrap_or_else(PoisonError::into_inner);
         distinct.spill_all(&self.inner)
     }
 
@@ -188,10 +185,11 @@ impl StoreWorkerWriter {
             }
 
             if should_publish {
-                runtime
-                    .live_index
-                    .as_mut()
-                    .map(|builder| self.inner.live_index.swap(Arc::new(builder.build_snapshot())))
+                runtime.live_index.as_mut().map(|builder| {
+                    self.inner
+                        .live_index
+                        .swap(Arc::new(builder.build_snapshot()))
+                })
             } else {
                 None
             }
@@ -232,10 +230,7 @@ impl StoreWorkerWriter {
 
             let threshold = self.inner.distinct_spill_threshold_bytes.max(1);
             {
-                let mut distinct = self
-                    .distinct
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
+                let mut distinct = self.distinct.lock().unwrap_or_else(PoisonError::into_inner);
                 for rec in &batch.findings {
                     let seen_gen = generations
                         .as_ref()
@@ -272,10 +267,7 @@ impl StoreWorkerWriter {
 
         drop(lease);
         if has_findings {
-            let mut distinct = self
-                .distinct
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut distinct = self.distinct.lock().unwrap_or_else(PoisonError::into_inner);
             distinct.account_or_spill(&self.inner)?;
         }
         Ok(())

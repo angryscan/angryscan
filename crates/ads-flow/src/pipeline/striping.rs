@@ -51,7 +51,10 @@ const RIGHT_READ_PAD_EXTRA: usize = 12;
 pub(crate) const STRIPE_SLAB_ALIGN_BYTES: usize = 64 * 1024;
 
 /// Computes the aligned Pool B slab size reserved for a single stripe read window.
-pub(crate) fn stripe_slab_size_for(stripe_size_bytes: u64, plan: &ads_detect::DetectionPlan) -> u64 {
+pub(crate) fn stripe_slab_size_for(
+    stripe_size_bytes: u64,
+    plan: &ads_detect::DetectionPlan,
+) -> u64 {
     let pad_bytes = u64::try_from(
         plan.max_left_ctx()
             .max(1)
@@ -117,7 +120,10 @@ impl ActiveStripeRegistry {
         }
     }
 
-    pub(crate) fn acquire_slot(&self, shared: &PipelineShared<'_>) -> Option<ActiveStripeSlotGuard> {
+    pub(crate) fn acquire_slot(
+        &self,
+        shared: &PipelineShared<'_>,
+    ) -> Option<ActiveStripeSlotGuard> {
         let mut active = self
             .slots
             .active
@@ -288,7 +294,11 @@ struct BoundaryMergeState {
 }
 
 impl BoundaryMergeState {
-    fn new(bom_len: u64, resume_checkpoint: Option<&GiantFileCheckpoint>, start_stripe: u64) -> Self {
+    fn new(
+        bom_len: u64,
+        resume_checkpoint: Option<&GiantFileCheckpoint>,
+        start_stripe: u64,
+    ) -> Self {
         let start_watermark = resume_checkpoint.map_or(bom_len, |cp| cp.watermark_byte);
         let prior_findings = resume_checkpoint.map_or(0, |cp| cp.findings_count);
         let accum = ObjectScanAccum {
@@ -353,7 +363,10 @@ impl BoundaryMergeState {
         (self.flushed_watermark_byte, self.flushed_findings_count)
     }
 
-    fn take_raw_for_findings(&mut self, findings: &[StreamFinding]) -> Vec<(StreamFinding, String)> {
+    fn take_raw_for_findings(
+        &mut self,
+        findings: &[StreamFinding],
+    ) -> Vec<(StreamFinding, String)> {
         let mut out = Vec::with_capacity(findings.len());
         for f in findings {
             let text = self
@@ -368,8 +381,7 @@ impl BoundaryMergeState {
             .iter()
             .map(|c| (c.start, c.end))
             .collect();
-        self.raw_slices
-            .retain(|key, _| still_needed.contains(key));
+        self.raw_slices.retain(|key, _| still_needed.contains(key));
         out
     }
 }
@@ -422,7 +434,9 @@ impl StripedObjectState {
         let stripe_step = stripe_size.max(1);
         let total_stripes = content_len.div_ceil(stripe_step).max(1);
         let start_stripe = resume_checkpoint
-            .map_or(0, |cp| cp.watermark_byte.saturating_sub(bom_len) / stripe_step)
+            .map_or(0, |cp| {
+                cp.watermark_byte.saturating_sub(bom_len) / stripe_step
+            })
             .min(total_stripes.saturating_sub(1));
         let stripes_remaining = total_stripes.saturating_sub(start_stripe);
         let start_watermark = resume_checkpoint.map_or(bom_len, |cp| cp.watermark_byte);
@@ -785,9 +799,10 @@ fn load_window_buffer(
     };
 
     if read_len > 0
-        && let Err(io_err) = state
-            .source
-            .read_exact_at(state.bom_len + read_start_rel, &mut buffer.as_mut_slice()[..read_len])
+        && let Err(io_err) = state.source.read_exact_at(
+            state.bom_len + read_start_rel,
+            &mut buffer.as_mut_slice()[..read_len],
+        )
     {
         drop(buffer);
         let err_kind = classify_io_error_kind(&io_err);
@@ -882,7 +897,12 @@ fn resolve_interior_and_collect_boundary(
     let mut records = Vec::with_capacity(flushed_interior.findings.len());
     for f in &flushed_interior.findings {
         let matched_raw = lookup_candidate_raw(f.start, f.end, abs_win, raw_source);
-        records.push(build_record_from_stream_finding(state, f, &matched_raw, shared));
+        records.push(build_record_from_stream_finding(
+            state,
+            f,
+            &matched_raw,
+            shared,
+        ));
     }
 
     let mut boundary_raws = Vec::with_capacity(boundary.len());
@@ -1189,7 +1209,9 @@ fn read_and_scan_resumed_first_stripe(
         boundary: parts.boundary,
         boundary_raws: parts.boundary_raws,
         plugin_faults,
-        core_len: abs_core_win.core_end.saturating_sub(abs_core_win.core_start),
+        core_len: abs_core_win
+            .core_end
+            .saturating_sub(abs_core_win.core_start),
         core_end_abs: abs_core_win.core_end,
     }))
 }
@@ -1391,15 +1413,17 @@ fn maybe_record_periodic_checkpoint(
     if flushed_watermark <= *prev_ckpt || flushed_watermark / interval <= *prev_ckpt / interval {
         return Ok(());
     }
-    shared.sink.record_giant_file_checkpoint(&GiantFileCheckpoint {
-        object_id: state.object_id,
-        source_uri: state.object.uri.clone(),
-        source_fingerprint: state.object.source_fingerprint.clone(),
-        watermark_byte: flushed_watermark,
-        total_bytes: state.total_len,
-        findings_count: flushed_findings,
-        epoch: shared.active_epoch,
-    })?;
+    shared
+        .sink
+        .record_giant_file_checkpoint(&GiantFileCheckpoint {
+            object_id: state.object_id,
+            source_uri: state.object.uri.clone(),
+            source_fingerprint: state.object.source_fingerprint.clone(),
+            watermark_byte: flushed_watermark,
+            total_bytes: state.total_len,
+            findings_count: flushed_findings,
+            epoch: shared.active_epoch,
+        })?;
     *prev_ckpt = flushed_watermark;
     Ok(())
 }
@@ -1441,7 +1465,8 @@ pub(crate) fn process_stripe(
     }
 
     let max_batch = max_batch_target(&shared.governor);
-    let sent_count = match emit_and_flush_stripe_batches(records, plugin_faults, writer, max_batch) {
+    let sent_count = match emit_and_flush_stripe_batches(records, plugin_faults, writer, max_batch)
+    {
         Ok(n) => n,
         Err(err) => {
             let _ = state.abort_and_drain_unclaimed(ABORT_ERROR, None);
@@ -1570,15 +1595,17 @@ fn finalize_paused_striped_object(
     }
 
     if has_completed_stripes && watermark_byte > 0 {
-        shared.sink.record_giant_file_checkpoint(&GiantFileCheckpoint {
-            object_id: state.object_id,
-            source_uri: state.object.uri.clone(),
-            source_fingerprint: state.object.source_fingerprint.clone(),
-            watermark_byte,
-            total_bytes: state.total_len,
-            findings_count,
-            epoch: shared.active_epoch,
-        })?;
+        shared
+            .sink
+            .record_giant_file_checkpoint(&GiantFileCheckpoint {
+                object_id: state.object_id,
+                source_uri: state.object.uri.clone(),
+                source_fingerprint: state.object.source_fingerprint.clone(),
+                watermark_byte,
+                total_bytes: state.total_len,
+                findings_count,
+                epoch: shared.active_epoch,
+            })?;
     }
 
     // Prevent Drop from marking a cleanly paused giant object as ObjectStatus::Errored.
@@ -1966,8 +1993,9 @@ mod tests {
         assert_eq!(env.state.claim_next_stripe(None), Some(0));
         assert_eq!(env.state.claim_next_stripe(None), Some(1));
 
-        let mut scratch_b = DetectionScratch::new(&env.plan, ScratchBudget::new(1024 * 1024).unwrap())
-            .expect("scratch b");
+        let mut scratch_b =
+            DetectionScratch::new(&env.plan, ScratchBudget::new(1024 * 1024).unwrap())
+                .expect("scratch b");
         let mut writer_b = env.sink.open_worker_writer(1).expect("writer b");
         let (objs_b, _) = process_stripe(
             &env.state,
@@ -1979,8 +2007,9 @@ mod tests {
         .expect("worker b");
         assert_eq!(objs_b, 0);
 
-        let mut scratch_a = DetectionScratch::new(&env.plan, ScratchBudget::new(1024 * 1024).unwrap())
-            .expect("scratch a");
+        let mut scratch_a =
+            DetectionScratch::new(&env.plan, ScratchBudget::new(1024 * 1024).unwrap())
+                .expect("scratch a");
         let mut writer_a = env.sink.open_worker_writer(0).expect("writer a");
         let (objs_a, _) = process_stripe(
             &env.state,
@@ -2006,7 +2035,11 @@ mod tests {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        assert_eq!(recorded.len(), 1, "expected GiantFileCheckpoint, got {recorded:?}");
+        assert_eq!(
+            recorded.len(),
+            1,
+            "expected GiantFileCheckpoint, got {recorded:?}"
+        );
         assert!(recorded[0].watermark_byte > 0 && recorded[0].watermark_byte < total_len);
     }
 
@@ -2049,13 +2082,19 @@ mod tests {
             None,
         );
         assert_eq!(telemetry.snapshot().active_objects.len(), 1);
-        assert_eq!(*slots.active.lock().unwrap_or_else(PoisonError::into_inner), 1);
+        assert_eq!(
+            *slots.active.lock().unwrap_or_else(PoisonError::into_inner),
+            1
+        );
 
         drop(state);
         let snap = telemetry.snapshot();
         assert_eq!(snap.active_objects, Vec::new());
         assert_eq!(snap.stats.errored_during_scan.count, 1);
-        assert_eq!(*slots.active.lock().unwrap_or_else(PoisonError::into_inner), 0);
+        assert_eq!(
+            *slots.active.lock().unwrap_or_else(PoisonError::into_inner),
+            0
+        );
     }
 
     #[test]
@@ -2232,7 +2271,8 @@ mod tests {
 
         let mut trust = TrustStore::empty();
         trust.add_pubkey(vk.as_bytes()).unwrap();
-        let pack = Arc::new(Pack::from_bytes(&pack_bytes, &trust, &PackLoadLimits::default()).unwrap());
+        let pack =
+            Arc::new(Pack::from_bytes(&pack_bytes, &trust, &PackLoadLimits::default()).unwrap());
         Arc::new(DetectionPlan::from_pack(pack, &BTreeSet::new()).unwrap())
     }
 
@@ -2349,9 +2389,15 @@ mod tests {
         writer0.flush().unwrap();
         drop(writer0);
         let sum0 = sink0.finalize().unwrap();
-        assert_eq!(sum0.total_occurrences, 1, "epoch 0 must emit only the closed finding");
+        assert_eq!(
+            sum0.total_occurrences, 1,
+            "epoch 0 must emit only the closed finding"
+        );
 
-        let recorded_cps = checkpoints.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let recorded_cps = checkpoints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         assert_eq!(recorded_cps.len(), 1);
         recorded_cps[0].clone()
     }
@@ -2442,15 +2488,25 @@ mod tests {
         let full_text = std::str::from_utf8(&raw).expect("valid UTF-8").to_owned();
 
         let cp = run_chain_pause_epoch0(&plan, &raw, stripe_size, exact_slab_cap, 0);
-        assert_eq!(cp.watermark_byte, stripe_size + 1, "UTF-8 boundary shift must match wm");
+        assert_eq!(
+            cp.watermark_byte,
+            stripe_size + 1,
+            "UTF-8 boundary shift must match wm"
+        );
 
         // Epoch 1: resume under exact single-slab Pool B capacity (`arena_cap == stripe_slab_size_for`).
-        let actual_epoch1 = run_chain_resume_epoch1(&plan, raw, stripe_size, exact_slab_cap, &cp, 1);
+        let actual_epoch1 =
+            run_chain_resume_epoch1(&plan, raw, stripe_size, exact_slab_cap, &cp, 1);
 
         let mut oracle_scratch = DetectionScratch::new(&plan, ScratchBudget::default()).unwrap();
-        let oracle_out =
-            scan_text_with_profile(&plan, &mut oracle_scratch, &full_text, ScanProfile::Balanced, None)
-                .unwrap();
+        let oracle_out = scan_text_with_profile(
+            &plan,
+            &mut oracle_scratch,
+            &full_text,
+            ScanProfile::Balanced,
+            None,
+        )
+        .unwrap();
         let closed_end = u64::try_from(closed_pos + 9).unwrap();
         let mut oracle_after_closed: Vec<(String, u64, u64)> = oracle_out
             .findings
@@ -2495,9 +2551,14 @@ mod tests {
         let actual_epoch1 = run_chain_resume_epoch1(&plan, raw, stripe_size, slab_cap, &cp, 4);
 
         let mut oracle_scratch = DetectionScratch::new(&plan, ScratchBudget::default()).unwrap();
-        let oracle_out =
-            scan_text_with_profile(&plan, &mut oracle_scratch, &full_text, ScanProfile::Balanced, None)
-                .unwrap();
+        let oracle_out = scan_text_with_profile(
+            &plan,
+            &mut oracle_scratch,
+            &full_text,
+            ScanProfile::Balanced,
+            None,
+        )
+        .unwrap();
         let mut oracle_after_epoch0: Vec<(String, u64, u64)> = oracle_out
             .findings
             .into_iter()

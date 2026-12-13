@@ -240,9 +240,9 @@ fn process_scan_object(
                 true,
             )
         }
-        PreparedInput::RecordStream { reader } => {
-            process_record_stream_object(object_id, object, reader, shared, scratch, writer, max_batch)
-        }
+        PreparedInput::RecordStream { reader } => process_record_stream_object(
+            object_id, object, reader, shared, scratch, writer, max_batch,
+        ),
     }
 }
 
@@ -262,11 +262,12 @@ fn register_active_if_needed(
         || object.total_bytes >= shared.config.active_telemetry_threshold_bytes
         || is_container
     {
-        Some(
-            shared
-                .telemetry
-                .start_active_object_handle(object_id, &object.uri, object.total_bytes, 0),
-        )
+        Some(shared.telemetry.start_active_object_handle(
+            object_id,
+            &object.uri,
+            object.total_bytes,
+            0,
+        ))
     } else {
         None
     }
@@ -285,8 +286,12 @@ fn run_extract_phase(
     writer: &mut dyn WorkerResultWriter,
     max_batch: u64,
     allow_midstream_flush: bool,
-) -> (Result<ExtractRouteOutcome, ExtractError>, ObjectExtractState) {
-    let stop_cb = || shared.is_cancelling() || watchdog.is_some_and(ObjectStallWatchdog::is_stalled);
+) -> (
+    Result<ExtractRouteOutcome, ExtractError>,
+    ObjectExtractState,
+) {
+    let stop_cb =
+        || shared.is_cancelling() || watchdog.is_some_and(ObjectStallWatchdog::is_stalled);
     let mut ctx = ExtractContext::new(Arc::clone(&shared.governor))
         .with_read_plan(shared.config.read_plan)
         .with_container_limits(shared.config.anti_bomb_limits)
@@ -430,8 +435,14 @@ fn finalize_extract_object(
             encoding,
             ..
         }) => {
-            let (final_status, summary) =
-                build_completed_summary(object_id, object, &state.stats, format, estimated, encoding);
+            let (final_status, summary) = build_completed_summary(
+                object_id,
+                object,
+                &state.stats,
+                format,
+                estimated,
+                encoding,
+            );
             let sent_count = emitter.emit_summary(summary)?;
             guard.finish(final_status);
             Ok(sent_count)
@@ -498,8 +509,10 @@ impl RecordStreamState<'_, '_> {
             handle.set_structural(ads_sink::StructuralUnit::Rows, row_count, None);
         }
 
-        let detect_fields: Vec<RecordField<'_>> =
-            batch.iter().map(OwnedRecordField::as_detect_field).collect();
+        let detect_fields: Vec<RecordField<'_>> = batch
+            .iter()
+            .map(OwnedRecordField::as_detect_field)
+            .collect();
         let output = match scan_record_with_profile(
             &self.shared.plan,
             self.scratch,
@@ -583,6 +596,7 @@ fn finalize_record_stream_completed(
     Ok(sent_count)
 }
 
+#[allow(clippy::too_many_lines)]
 fn process_record_stream_object(
     object_id: u64,
     object: DiscoveredObject,
@@ -596,9 +610,12 @@ fn process_record_stream_object(
     let active_handle = (object.total_bytes == 0
         || object.total_bytes >= shared.config.active_telemetry_threshold_bytes)
         .then(|| {
-            shared
-                .telemetry
-                .start_active_object_handle(object_id, &object.uri, object.total_bytes, 0)
+            shared.telemetry.start_active_object_handle(
+                object_id,
+                &object.uri,
+                object.total_bytes,
+                0,
+            )
         });
     let watchdog = shared.make_object_watchdog();
     let fast_scan_cap = fast_scan_byte_cap(shared.config.read_plan);
@@ -618,7 +635,10 @@ fn process_record_stream_object(
         if shared.is_cancelling() {
             return Err(PipelineError::Cancelled);
         }
-        if watchdog.as_ref().is_some_and(ObjectStallWatchdog::is_stalled) {
+        if watchdog
+            .as_ref()
+            .is_some_and(ObjectStallWatchdog::is_stalled)
+        {
             return emit_stall_errored_object(
                 object_id,
                 object,
@@ -647,7 +667,10 @@ fn process_record_stream_object(
             }
         };
 
-        if watchdog.as_ref().is_some_and(ObjectStallWatchdog::is_stalled) {
+        if watchdog
+            .as_ref()
+            .is_some_and(ObjectStallWatchdog::is_stalled)
+        {
             return emit_stall_errored_object(
                 object_id,
                 object,
@@ -796,8 +819,10 @@ impl PipelineExtractSink<'_, '_> {
         if let Some(wd) = self.watchdog {
             wd.touch();
         }
-        let detect_fields: Vec<RecordField<'_>> =
-            fields.iter().map(OwnedRecordField::as_detect_field).collect();
+        let detect_fields: Vec<RecordField<'_>> = fields
+            .iter()
+            .map(OwnedRecordField::as_detect_field)
+            .collect();
         let output = match scan_record_with_profile(
             &self.shared.plan,
             self.scratch,
@@ -842,10 +867,8 @@ impl ExtractSink for PipelineExtractSink<'_, '_> {
                 scanned_bytes_delta,
                 structural,
             } => {
-                self.stats.scanned_bytes = self
-                    .stats
-                    .scanned_bytes
-                    .saturating_add(scanned_bytes_delta);
+                self.stats.scanned_bytes =
+                    self.stats.scanned_bytes.saturating_add(scanned_bytes_delta);
                 if (scanned_bytes_delta > 0 || structural.is_some())
                     && let Some(wd) = self.watchdog
                 {
@@ -900,7 +923,8 @@ fn record_scan_output_for_text(
 
     for finding in output.findings {
         let matched_raw = &text[finding.start..finding.end];
-        let segments = build_text_finding_segments(text.len(), base_segments, base_offset, &finding);
+        let segments =
+            build_text_finding_segments(text.len(), base_segments, base_offset, &finding);
         let record = build_finding_record(
             object_id,
             source_uri,
@@ -995,7 +1019,10 @@ fn build_text_finding_segments(
     segs
 }
 
-fn build_field_finding_segments(field: &OwnedRecordField, finding: &Finding) -> Vec<LocatorSegment> {
+fn build_field_finding_segments(
+    field: &OwnedRecordField,
+    finding: &Finding,
+) -> Vec<LocatorSegment> {
     let mut segs = field.locator_segments.clone();
     if let Some(LocatorSegment::FileByteRange { start, end }) = segs.last_mut() {
         let field_len_u64 = u64::try_from(field.value.len()).unwrap_or(u64::MAX);
@@ -1117,13 +1144,8 @@ mod tests {
         };
         let obj2 = obj1.clone();
 
-        let err_sum = build_errored_summary(
-            1,
-            obj1,
-            &accum,
-            ErrorKind::Io,
-            String::from("simulated"),
-        );
+        let err_sum =
+            build_errored_summary(1, obj1, &accum, ErrorKind::Io, String::from("simulated"));
         assert_eq!(err_sum.distinct_value_count, 9_000);
         assert!(err_sum.distinct_value_count <= err_sum.occurrence_count);
 

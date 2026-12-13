@@ -16,7 +16,7 @@ use ads_detect::{
 };
 use ads_extract::{ExtractorRegistry, sanitize_utf8_with_sub};
 use ads_flow::{
-    DataSource, DataSourceError, DEFAULT_STRIPE_SIZE_BYTES, DEFAULT_STRIPE_SPLIT_THRESHOLD_BYTES,
+    DEFAULT_STRIPE_SIZE_BYTES, DEFAULT_STRIPE_SPLIT_THRESHOLD_BYTES, DataSource, DataSourceError,
     DiscoveredObject, DiscoveryEvent, FsDataSource, FsDiscoveryConfig, OpenedObject,
     PipelineConfig, PipelineError, RandomAccessSource, ScanPipeline,
 };
@@ -34,8 +34,8 @@ use ads_sink::{
 };
 use ads_types::{
     DetectorId, FindingFlags, Hmac256, IncludeRawValues, Locator, LocatorSegment,
-    NORMALIZER_VERSION_V1, Normalizer, PluginFaultSummary, ReadPlan,
-    compute_key_id, compute_value_hmac,
+    NORMALIZER_VERSION_V1, Normalizer, PluginFaultSummary, ReadPlan, compute_key_id,
+    compute_value_hmac,
 };
 use ads_validate::{InMemoryDictionaryProvider, ValidatorSpec};
 use ciborium::cbor;
@@ -216,9 +216,17 @@ fn multi_detector_plan() -> Arc<DetectionPlan> {
 
 #[derive(Debug, Clone)]
 enum SinkEvent {
-    EmitFindings { worker_id: usize, count: usize },
-    Flush { worker_id: usize },
-    Summary { worker_id: usize, summary: Box<ObjectScanSummary> },
+    EmitFindings {
+        worker_id: usize,
+        count: usize,
+    },
+    Flush {
+        worker_id: usize,
+    },
+    Summary {
+        worker_id: usize,
+        summary: Box<ObjectScanSummary>,
+    },
 }
 
 struct InstrumentedState {
@@ -363,7 +371,8 @@ fn oracle_findings(
     master_key: &[u8; 32],
 ) -> Vec<NormalizedFinding> {
     let mut scratch = DetectionScratch::new(plan, ScratchBudget::default()).unwrap();
-    let out = scan_text_with_profile(plan, &mut scratch, text, ScanProfile::Balanced, None).unwrap();
+    let out =
+        scan_text_with_profile(plan, &mut scratch, text, ScanProfile::Balanced, None).unwrap();
     let key_id = compute_key_id(master_key);
     let mut normalized: Vec<NormalizedFinding> = out
         .findings
@@ -398,7 +407,15 @@ fn oracle_findings(
 fn normalize_records(records: Vec<FindingRecord>) -> Vec<NormalizedFinding> {
     let mut normalized: Vec<NormalizedFinding> = records
         .into_iter()
-        .map(|r| (r.detector_id, r.locator, r.value_hmac, r.confidence_bp, r.flags))
+        .map(|r| {
+            (
+                r.detector_id,
+                r.locator,
+                r.value_hmac,
+                r.confidence_bp,
+                r.flags,
+            )
+        })
         .collect();
     normalized.sort_by_key(|a| (a.1.clone(), a.0));
     normalized
@@ -564,17 +581,18 @@ fn striped_giant_file_matches_single_threaded_oracle_and_enforces_flush_barrier(
     assert_eq!(indexed_objs.len(), 1);
     let obj_summary = &indexed_objs[0];
 
-    let expected = oracle_findings(
-        &plan,
-        &full_text,
-        0,
-        &obj_summary.uri,
-        &master_key,
-    );
+    let expected = oracle_findings(&plan, &full_text, 0, &obj_summary.uri, &master_key);
     let actual = normalize_records(actual_records);
 
-    assert_eq!(actual.len(), expected.len(), "finding count mismatch vs single-threaded oracle");
-    assert_eq!(actual, expected, "100% byte-for-byte finding equivalence mismatch");
+    assert_eq!(
+        actual.len(),
+        expected.len(),
+        "finding count mismatch vs single-threaded oracle"
+    );
+    assert_eq!(
+        actual, expected,
+        "100% byte-for-byte finding equivalence mismatch"
+    );
 
     // Check report & summary metadata
     assert_eq!(report.cpu_threads_spawned, 4);
@@ -604,7 +622,11 @@ fn striped_giant_file_matches_single_threaded_oracle_and_enforces_flush_barrier(
             _ => None,
         })
         .collect();
-    assert_eq!(summary_events.len(), 1, "ObjectScanSummary must arrive exactly once");
+    assert_eq!(
+        summary_events.len(),
+        1,
+        "ObjectScanSummary must arrive exactly once"
+    );
     let (summary_idx, summary_wid, emitted_summary) = summary_events[0];
     assert_eq!(emitted_summary.object_id, obj_summary.object_id);
     assert!(summary_wid < 4);
@@ -617,7 +639,10 @@ fn striped_giant_file_matches_single_threaded_oracle_and_enforces_flush_barrier(
     for (idx, ev) in events.iter().enumerate() {
         match ev {
             SinkEvent::EmitFindings { worker_id, count } => {
-                assert!(idx < summary_idx, "findings emitted after ObjectScanSummary");
+                assert!(
+                    idx < summary_idx,
+                    "findings emitted after ObjectScanSummary"
+                );
                 assert!(*count > 0);
                 total_emitted_in_batches += *count;
                 workers_emitting_findings.insert(*worker_id);
@@ -651,7 +676,12 @@ fn striped_giant_file_matches_single_threaded_oracle_and_enforces_flush_barrier(
 
     // Verify ActiveObjectProgress was updated incrementally and byte_progress_ratio is monotonic up to 1.0.
     let mut all_snaps = inst_sink.snapshots();
-    all_snaps.extend(obs_samples.lock().unwrap_or_else(PoisonError::into_inner).drain(..));
+    all_snaps.extend(
+        obs_samples
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain(..),
+    );
     let saw_incremental_active = all_snaps.iter().any(|snap| {
         snap.active_objects
             .iter()
@@ -718,7 +748,11 @@ fn striped_giant_file_dirty_utf8_cyrillic_boundary_and_chain() {
     fs::write(&file_path, &raw).unwrap();
 
     let sanitized_full = sanitize_utf8_with_sub(&raw).into_owned();
-    assert_eq!(sanitized_full.len(), raw.len(), "0x1A sanitization must preserve 1:1 byte length");
+    assert_eq!(
+        sanitized_full.len(),
+        raw.len(),
+        "0x1A sanitization must preserve 1:1 byte length"
+    );
 
     let plan = multi_detector_plan();
     let master_key = [13u8; 32];
@@ -758,13 +792,7 @@ fn striped_giant_file_dirty_utf8_cyrillic_boundary_and_chain() {
     let summary = mem_sink.finalize().unwrap();
     assert_eq!(summary.affected_objects, 1);
     let obj = &mem_sink.indexed_objects()[0];
-    let expected = oracle_findings(
-        &plan,
-        &sanitized_full,
-        0,
-        &obj.uri,
-        &master_key,
-    );
+    let expected = oracle_findings(&plan, &sanitized_full, 0, &obj.uri, &master_key);
     let actual = normalize_records(mem_sink.indexed_findings());
     assert_eq!(actual, expected);
 
@@ -775,10 +803,11 @@ fn striped_giant_file_dirty_utf8_cyrillic_boundary_and_chain() {
         .unwrap() as u64;
     assert!(
         actual.iter().any(|(_, loc, _, _, _)| {
-            loc.segments == [LocatorSegment::FileByteRange {
-                start: dirty_email_start,
-                end: dirty_email_start + b"dirty123@example.com".len() as u64,
-            }]
+            loc.segments
+                == [LocatorSegment::FileByteRange {
+                    start: dirty_email_start,
+                    end: dirty_email_start + b"dirty123@example.com".len() as u64,
+                }]
         }),
         "missing exact 1:1 FileByteRange for finding after 0xFF at boundary"
     );
@@ -950,7 +979,8 @@ fn config_defaults_and_non_utf8_or_csv_fallback() {
         Arc::clone(&gov_err),
         Arc::clone(&tel_err),
     ));
-    let src_err = FsDataSource::new(FsDiscoveryConfig::new(vec![dir.path().to_path_buf()])).unwrap();
+    let src_err =
+        FsDataSource::new(FsDiscoveryConfig::new(vec![dir.path().to_path_buf()])).unwrap();
     let err = ScanPipeline::new(PipelineConfig {
         stripe_size_bytes: 0,
         ..PipelineConfig::default()
@@ -1021,7 +1051,10 @@ fn config_defaults_and_non_utf8_or_csv_fallback() {
     assert_eq!(rep.objects_processed, 2);
     assert_eq!(sum.affected_objects, 2);
     let objs = sink.indexed_objects();
-    assert!(objs.iter().any(|o| o.encoding.as_deref() == Some("UTF-16LE")));
+    assert!(
+        objs.iter()
+            .any(|o| o.encoding.as_deref() == Some("UTF-16LE"))
+    );
     assert!(objs.iter().any(|o| o.format.as_deref() == Some("csv")));
 }
 
@@ -1178,7 +1211,9 @@ fn striped_giant_file_midstream_io_error_emits_single_errored_summary() {
         }
 
         fn open(&self, _object: &DiscoveredObject) -> Result<OpenedObject, DataSourceError> {
-            Ok(OpenedObject::RandomAccess(Arc::clone(&self.src) as Arc<dyn RandomAccessSource>))
+            Ok(OpenedObject::RandomAccess(
+                Arc::clone(&self.src) as Arc<dyn RandomAccessSource>
+            ))
         }
     }
 
@@ -1365,7 +1400,12 @@ fn pool_b_no_deadlock_between_small_200k_slabs_and_giant_stripes() {
                     first_read: Arc::clone(&self.first_stripe_read),
                 })))
             } else {
-                let idx: usize = object.opaque_key.strip_prefix("small_").unwrap().parse().unwrap();
+                let idx: usize = object
+                    .opaque_key
+                    .strip_prefix("small_")
+                    .unwrap()
+                    .parse()
+                    .unwrap();
                 Ok(OpenedObject::RandomAccess(Arc::new(NotifyingSource {
                     data: Arc::new(self.smalls[idx].clone()),
                     first_read: Arc::new(AtomicBool::new(false)),
@@ -1522,7 +1562,9 @@ fn zero_total_bytes_random_access_preserves_monotonic_progress() {
 
         fn open(&self, object: &DiscoveredObject) -> Result<OpenedObject, DataSourceError> {
             if object.opaque_key == "giant" {
-                Ok(OpenedObject::RandomAccess(Arc::clone(&self.giant) as Arc<dyn RandomAccessSource>))
+                Ok(OpenedObject::RandomAccess(
+                    Arc::clone(&self.giant) as Arc<dyn RandomAccessSource>
+                ))
             } else {
                 Ok(OpenedObject::RandomAccess(Arc::new(UnknownLenSource {
                     data: self.small_bytes.clone(),
@@ -1598,11 +1640,7 @@ fn active_stripe_registry_bounds_simultaneously_open_giant_files() {
     }
 
     impl TrackedRaSource {
-        fn new(
-            data: Arc<Vec<u8>>,
-            open_count: Arc<AtomicUsize>,
-            peak_open: &AtomicUsize,
-        ) -> Self {
+        fn new(data: Arc<Vec<u8>>, open_count: Arc<AtomicUsize>, peak_open: &AtomicUsize) -> Self {
             let cur = open_count.fetch_add(1, Ordering::AcqRel) + 1;
             peak_open.fetch_max(cur, Ordering::AcqRel);
             Self { data, open_count }
@@ -1738,7 +1776,10 @@ fn active_stripe_registry_bounds_simultaneously_open_giant_files() {
     let sum = mem_sink.finalize().unwrap();
     assert_eq!(rep.objects_processed, file_count as u64);
     assert_eq!(sum.affected_objects, file_count as u64);
-    assert_eq!(mem_sink.indexed_findings().len(), file_count * stripes_per_file);
+    assert_eq!(
+        mem_sink.indexed_findings().len(),
+        file_count * stripes_per_file
+    );
     assert_eq!(open_count.load(Ordering::Acquire), 0);
 
     let observed_peak = peak_open.load(Ordering::Acquire);
@@ -1934,4 +1975,3 @@ fn giant_file_falls_back_to_streaming_when_chunk_slab_arena_smaller_than_stripe(
     assert_eq!(normalize_records(giant_findings), expected);
     assert_eq!(all_findings.len(), expected.len() + 1);
 }
-

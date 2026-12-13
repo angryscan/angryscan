@@ -64,11 +64,7 @@ pub(super) fn write_stored_distinct_fields<W: Write>(
         crc.as_deref_mut(),
         &value.severity.as_u16().to_le_bytes(),
     )?;
-    write_all_opt_crc(
-        writer,
-        crc.as_deref_mut(),
-        &value.total_count.to_le_bytes(),
-    )?;
+    write_all_opt_crc(writer, crc.as_deref_mut(), &value.total_count.to_le_bytes())?;
     write_all_opt_crc(
         writer,
         crc.as_deref_mut(),
@@ -119,12 +115,8 @@ impl DistinctSegmentWriter {
 
     pub(super) fn write_entry(&mut self, value: &StoredDistinctValue) -> Result<(), SinkError> {
         self.entry_offsets.push(self.current_offset);
-        let entry_len = write_stored_distinct_fields(
-            &mut self.writer,
-            None,
-            value,
-            &mut self.bitmap_scratch,
-        )?;
+        let entry_len =
+            write_stored_distinct_fields(&mut self.writer, None, value, &mut self.bitmap_scratch)?;
         self.current_offset = self
             .current_offset
             .checked_add(entry_len)
@@ -278,12 +270,17 @@ struct SegmentHeader {
     index_offset: u64,
 }
 
-fn read_segment_header(file: &mut File, expected_partition: usize) -> Result<SegmentHeader, SinkError> {
+fn read_segment_header(
+    file: &mut File,
+    expected_partition: usize,
+) -> Result<SegmentHeader, SinkError> {
     file.seek(SeekFrom::Start(0))?;
     let mut header = [0u8; DISTINCT_SEG_HEADER_LEN];
     file.read_exact(&mut header)?;
     if &header[0..8] != DISTINCT_SEG_MAGIC {
-        return Err(SinkError::Io(String::from("invalid distinct segment magic")));
+        return Err(SinkError::Io(String::from(
+            "invalid distinct segment magic",
+        )));
     }
     if usize::from(header[8]) != expected_partition {
         return Err(SinkError::Io(format!(

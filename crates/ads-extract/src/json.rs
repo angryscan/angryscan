@@ -448,7 +448,15 @@ impl<'a, 'b, 'c> JsonVisitState<'a, 'b, 'c> {
             },
         ) = self.frames.last_mut()
         {
-            push_record_field(fields, batch_bytes, total_buffered, name, value, loc, emitter)?;
+            push_record_field(
+                fields,
+                batch_bytes,
+                total_buffered,
+                name,
+                value,
+                loc,
+                emitter,
+            )?;
         }
         Ok(())
     }
@@ -514,9 +522,7 @@ fn stream_json_reader<R: Read>(
     match visit_res {
         Ok(()) => {
             state.flush_all()?;
-            if !allow_truncated
-                && let Err(err) = reader.consume_trailing_whitespace()
-            {
+            if !allow_truncated && let Err(err) = reader.consume_trailing_whitespace() {
                 if ctx.is_cancelled() {
                     return Err(ExtractError::Cancelled);
                 }
@@ -701,7 +707,11 @@ fn visit_object_member_step<R: Read>(
             );
             state.push_to_top_batch(
                 key,
-                if b { String::from("true") } else { String::from("false") },
+                if b {
+                    String::from("true")
+                } else {
+                    String::from("false")
+                },
                 loc,
             )?;
         }
@@ -791,7 +801,10 @@ fn visit_array_item_step<R: Read>(
     Ok(())
 }
 
-fn emit_root_scalar(val: String, state: &mut JsonVisitState<'_, '_, '_>) -> Result<(), ExtractError> {
+fn emit_root_scalar(
+    val: String,
+    state: &mut JsonVisitState<'_, '_, '_>,
+) -> Result<(), ExtractError> {
     if val.is_empty() {
         return Ok(());
     }
@@ -993,8 +1006,8 @@ fn extract_jsonl_random_access_fast_scan(
         let mut offset = 0usize;
         while offset < parse_slice.len() {
             ctx.check_cancelled()?;
-            let rel_end = memchr(b'\n', &parse_slice[offset..])
-                .map_or(parse_slice.len(), |nl| offset + nl);
+            let rel_end =
+                memchr(b'\n', &parse_slice[offset..]).map_or(parse_slice.len(), |nl| offset + nl);
             let line = &parse_slice[offset..rel_end];
             let trimmed = trim_ascii_trailing_cr(line);
             if !trim_ascii_leading_ws(trimmed).is_empty() {
@@ -1269,8 +1282,11 @@ fn extract_jsonl_from_reader<R: Read>(
             record_idx = record_idx.saturating_add(1);
         }
 
-        let structural = (record_idx % JSONL_PROGRESS_ROW_INTERVAL == 0)
-            .then_some((StructuralUnit::Rows, record_idx, None));
+        let structural = (record_idx % JSONL_PROGRESS_ROW_INTERVAL == 0).then_some((
+            StructuralUnit::Rows,
+            record_idx,
+            None,
+        ));
         progress.maybe_emit(file_offset, structural, emitter)?;
 
         if hit_eof {

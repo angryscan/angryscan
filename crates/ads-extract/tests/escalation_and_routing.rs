@@ -11,7 +11,9 @@ use ads_extract::{
 };
 use ads_mem::{MemoryGovernor, MemoryProfile};
 use ads_plugin::{PluginKind, PluginState, PluginSupervisor};
-use ads_sink::{ActiveObjectHandle, ErrorKind, SinkError, SkipReason, StructuralUnit, TelemetryTracker};
+use ads_sink::{
+    ActiveObjectHandle, ErrorKind, SinkError, SkipReason, StructuralUnit, TelemetryTracker,
+};
 use ads_types::LocatorSegment;
 
 type StructuralSnapshot = (StructuralUnit, u64, Option<u64>);
@@ -567,7 +569,10 @@ fn multi_tier_escalation_runs_through_wasm_to_native_and_preserves_plugin_superv
         }
     );
     assert_eq!(sink.committed_chunks, vec!["native-ok"]);
-    assert_eq!(wasm_supervisor.lock().expect("lock").consecutive_faults(), 0);
+    assert_eq!(
+        wasm_supervisor.lock().expect("lock").consecutive_faults(),
+        0
+    );
     assert_eq!(wasm_supervisor.lock().expect("lock").fault_count(), 0);
 }
 
@@ -599,7 +604,10 @@ fn real_extract_error_increments_plugin_supervisor_faults_and_disables_at_thresh
         .expect_err("first failure returns ExtractError");
     assert_eq!(err1, ExtractError::Corrupt(String::from("bad header")));
     assert_eq!(supervisor.lock().expect("lock").consecutive_faults(), 1);
-    assert_eq!(supervisor.lock().expect("lock").state(), PluginState::Active);
+    assert_eq!(
+        supervisor.lock().expect("lock").state(),
+        PluginState::Active
+    );
 
     // Second failure -> consecutive_faults == 2 (DisabledFaulted)
     let mut input2 = ExtractInput::from_slice(b"CUST2");
@@ -664,7 +672,9 @@ fn sequential_input_replays_across_precommit_escalation_and_random_access_works(
     assert!(ra_input.is_random_access());
     assert_eq!(ra_input.known_len(), Some(10));
     let mut slice = [0u8; 4];
-    ra_input.read_exact_at(6, &mut slice).expect("read_exact_at");
+    ra_input
+        .read_exact_at(6, &mut slice)
+        .expect("read_exact_at");
     assert_eq!(&slice, b"6789");
 }
 
@@ -746,7 +756,9 @@ fn child_context_extraction_and_post_commit_escalation_do_not_mutate_root_active
     assert_eq!(root_handle.scanned_bytes(), 500);
     assert_eq!(root_handle.preliminary_hits(), 3);
     let progress = root_handle.atomics().to_progress();
-    let structural = progress.structural_progress.expect("root structural intact");
+    let structural = progress
+        .structural_progress
+        .expect("root structural intact");
     assert_eq!(structural.unit_label, "entries");
     assert_eq!(structural.current, 2);
     assert_eq!(structural.total, Some(10));
@@ -791,7 +803,10 @@ fn non_plugin_errors_and_sink_commit_failures_do_not_penalize_plugin_supervisor(
         .expect_err("cancelled");
     assert_eq!(err, ExtractError::Cancelled);
     assert_eq!(supervisor.lock().expect("lock").consecutive_faults(), 0);
-    assert_eq!(supervisor.lock().expect("lock").state(), PluginState::Active);
+    assert_eq!(
+        supervisor.lock().expect("lock").state(),
+        PluginState::Active
+    );
 
     // 2. PermissionDenied -> does not increment consecutive_faults
     let mut perm_reg = ExtractorRegistry::new();
@@ -811,7 +826,10 @@ fn non_plugin_errors_and_sink_commit_failures_do_not_penalize_plugin_supervisor(
         .expect_err("permission denied");
     assert_eq!(err, ExtractError::Aborted(ErrorKind::PermissionDenied));
     assert_eq!(supervisor.lock().expect("lock").consecutive_faults(), 0);
-    assert_eq!(supervisor.lock().expect("lock").state(), PluginState::Active);
+    assert_eq!(
+        supervisor.lock().expect("lock").state(),
+        PluginState::Active
+    );
 
     // 3. Downstream ExtractSink failure on mark_committed() after Ok(Completed) -> does not fault plugin
     let mut ok_reg = ExtractorRegistry::new();
@@ -832,7 +850,10 @@ fn non_plugin_errors_and_sink_commit_failures_do_not_penalize_plugin_supervisor(
         .expect_err("sink failure");
     assert_eq!(err, ExtractError::Io(String::from("sink closed")));
     assert_eq!(supervisor.lock().expect("lock").consecutive_faults(), 0);
-    assert_eq!(supervisor.lock().expect("lock").state(), PluginState::Active);
+    assert_eq!(
+        supervisor.lock().expect("lock").state(),
+        PluginState::Active
+    );
 }
 
 struct OverflowingTier1;
@@ -876,8 +897,7 @@ fn sequential_replay_overflow_upon_escalation_falls_back_to_escalation_unavailab
     let ctx = ExtractContext::new(governor);
     let probe = ProbeInfo::new(payload).with_file_name("stdin.pdf");
     // Cap smaller than the read performed by Tier-1 so rewind() returns ErrorKind::Unsupported.
-    let mut input =
-        ExtractInput::from_sequential(&mut cursor, None).with_sequential_replay_cap(16);
+    let mut input = ExtractInput::from_sequential(&mut cursor, None).with_sequential_replay_cap(16);
     let mut sink = RecordingSink::default();
 
     let outcome = registry
@@ -939,19 +959,27 @@ fn read_exact_at_retries_on_eintr_and_effective_extension_ignores_dotfiles() {
     assert_eq!(&buf2, b"34567");
 
     assert_eq!(
-        ProbeInfo::new(b"").with_file_name(".env").effective_extension(),
+        ProbeInfo::new(b"")
+            .with_file_name(".env")
+            .effective_extension(),
         None
     );
     assert_eq!(
-        ProbeInfo::new(b"").with_file_name("dir/.pdf").effective_extension(),
+        ProbeInfo::new(b"")
+            .with_file_name("dir/.pdf")
+            .effective_extension(),
         None
     );
     assert_eq!(
-        ProbeInfo::new(b"").with_file_name(".hidden.pdf").effective_extension(),
+        ProbeInfo::new(b"")
+            .with_file_name(".hidden.pdf")
+            .effective_extension(),
         Some("pdf")
     );
     assert_eq!(
-        ProbeInfo::new(b"").with_file_name("report.pdf").effective_extension(),
+        ProbeInfo::new(b"")
+            .with_file_name("report.pdf")
+            .effective_extension(),
         Some("pdf")
     );
 }
@@ -1028,7 +1056,10 @@ fn streaming_post_commit_sink_errors_do_not_penalize_plugin_supervisor() {
     assert_eq!(closed_err, ExtractError::Sink(SinkError::Closed));
     assert_eq!(closed_err.to_error_kind(), None);
     assert_eq!(supervisor.lock().expect("lock").consecutive_faults(), 0);
-    assert_eq!(supervisor.lock().expect("lock").state(), PluginState::Active);
+    assert_eq!(
+        supervisor.lock().expect("lock").state(),
+        PluginState::Active
+    );
 
     let mut io_sink = SinkErrorInjectingSink {
         err: SinkError::Io(String::from("disk full")),
@@ -1048,7 +1079,10 @@ fn streaming_post_commit_sink_errors_do_not_penalize_plugin_supervisor() {
     );
     assert_eq!(io_err.to_error_kind(), Some(ErrorKind::Io));
     assert_eq!(supervisor.lock().expect("lock").consecutive_faults(), 0);
-    assert_eq!(supervisor.lock().expect("lock").state(), PluginState::Active);
+    assert_eq!(
+        supervisor.lock().expect("lock").state(),
+        PluginState::Active
+    );
 
     // Direct SupervisorAttemptObserver::on_error must also ignore ExtractError::Sink(_),
     // and add_supervisor caches plugin_id so non-matching supervisors are never touched.
@@ -1061,9 +1095,13 @@ fn streaming_post_commit_sink_errors_do_not_penalize_plugin_supervisor() {
     let mut observer = SupervisorAttemptObserver::new();
     observer.add_supervisor(&supervisor);
     observer.add_supervisor(&unrelated_sup);
-    let caps = ExtractorCapabilities::new("plugin.streaming", "custom", ExtractorTier::PluginNative);
+    let caps =
+        ExtractorCapabilities::new("plugin.streaming", "custom", ExtractorTier::PluginNative);
     observer.on_error(&caps, &ExtractError::Sink(SinkError::Closed));
-    observer.on_error(&caps, &ExtractError::Sink(SinkError::Io(String::from("disk full"))));
+    observer.on_error(
+        &caps,
+        &ExtractError::Sink(SinkError::Io(String::from("disk full"))),
+    );
     assert_eq!(supervisor.lock().expect("lock").consecutive_faults(), 0);
     assert_eq!(unrelated_sup.lock().expect("lock").consecutive_faults(), 0);
 }

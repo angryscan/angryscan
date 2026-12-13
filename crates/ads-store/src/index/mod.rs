@@ -86,10 +86,11 @@ impl IndexSnapshot {
 
     /// Iterates `(seg_idx, segment)` across all frozen segments and the optional active tail.
     pub fn iter_segments(&self) -> impl Iterator<Item = (usize, &Arc<FrozenSegment>)> {
-        self.frozen_segments
-            .iter()
-            .enumerate()
-            .chain(self.active_tail.iter().map(|t| (self.frozen_segments.len(), t)))
+        self.frozen_segments.iter().enumerate().chain(
+            self.active_tail
+                .iter()
+                .map(|t| (self.frozen_segments.len(), t)),
+        )
     }
 
     /// Looks up a single indexed row by its global `row_id: u32` in O(1).
@@ -183,7 +184,10 @@ impl LiveIndexBuilder {
     }
 
     /// Validates that `summary` can be pushed without exceeding dictionary or segment limits.
-    pub(crate) fn validate_push_object(&self, summary: &ObjectScanSummary) -> Result<(), SinkError> {
+    pub(crate) fn validate_push_object(
+        &self,
+        summary: &ObjectScanSummary,
+    ) -> Result<(), SinkError> {
         if !summary.status.is_indexed() {
             return Ok(());
         }
@@ -227,19 +231,16 @@ impl LiveIndexBuilder {
                 None => UNSET_DICT_ID,
             };
 
-            let _row_id = self.tail.push_row(
-                summary,
-                dir_id,
-                format_id,
-                source_id,
-                &self.detector_meta,
-            )?;
+            let _row_id =
+                self.tail
+                    .push_row(summary, dir_id, format_id, source_id, &self.detector_meta)?;
             self.total_rows = self.total_rows.saturating_add(1);
 
             if self.tail.is_full() {
                 let next_seg_idx = u32::try_from(self.frozen_segments.len() + 1)
                     .map_err(|_| SinkError::Io(String::from("segment count exceeds u32")))?;
-                let full_tail = std::mem::replace(&mut self.tail, SegmentBuilder::new(next_seg_idx));
+                let full_tail =
+                    std::mem::replace(&mut self.tail, SegmentBuilder::new(next_seg_idx));
                 self.frozen_segments.push(Arc::new(full_tail.freeze()));
                 froze_segment = true;
             }

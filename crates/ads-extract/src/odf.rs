@@ -100,8 +100,14 @@ impl FormatExtractor for OdsExtractor {
         if let Some(content_entry) = find_zip_entry(archive, "content.xml")
             && is_supported_zip_entry(content_entry)
         {
-            let (read_bytes, truncated) =
-                extract_ods_content(archive, content_entry, quota, ctx, remaining_budget, emitter)?;
+            let (read_bytes, truncated) = extract_ods_content(
+                archive,
+                content_entry,
+                quota,
+                ctx,
+                remaining_budget,
+                emitter,
+            )?;
             if let Some(rem) = remaining_budget.as_mut() {
                 *rem = rem.saturating_sub(read_bytes);
             }
@@ -269,7 +275,11 @@ fn extract_odf_document(
         estimated |= truncated;
         emitter.emit(ExtractEvent::Progress {
             scanned_bytes_delta: entry.compressed_size,
-            structural: Some((unit, u64::try_from(idx + 1).unwrap_or(u64::MAX), Some(total))),
+            structural: Some((
+                unit,
+                u64::try_from(idx + 1).unwrap_or(u64::MAX),
+                Some(total),
+            )),
         })?;
         if truncated {
             break;
@@ -367,7 +377,12 @@ fn is_odf_header_footer_container(prefix: Option<&[u8]>, local: &[u8]) -> bool {
     matches!(prefix, Some(b"style") | None)
         && matches!(
             local,
-            b"header" | b"footer" | b"header-left" | b"footer-left" | b"header-first" | b"footer-first"
+            b"header"
+                | b"footer"
+                | b"header-left"
+                | b"footer-left"
+                | b"header-first"
+                | b"footer-first"
         )
 }
 
@@ -518,8 +533,7 @@ impl OdfTextParser {
             self.binary_depth += 1;
             return Ok(false);
         }
-        if self.headers_footers_only
-            && is_odf_header_footer_container(prefix_bytes, local.as_ref())
+        if self.headers_footers_only && is_odf_header_footer_container(prefix_bytes, local.as_ref())
         {
             self.hf_depth += 1;
         }
@@ -553,8 +567,7 @@ impl OdfTextParser {
             self.binary_depth = self.binary_depth.saturating_sub(1);
             return Ok(());
         }
-        if self.headers_footers_only
-            && is_odf_header_footer_container(prefix_bytes, local.as_ref())
+        if self.headers_footers_only && is_odf_header_footer_container(prefix_bytes, local.as_ref())
         {
             self.hf_depth = self.hf_depth.saturating_sub(1);
             return Ok(());
@@ -716,7 +729,11 @@ struct OdsContentState<'a> {
 }
 
 impl<'a> OdsContentState<'a> {
-    fn new(archive_path: &'a str, quota: &'a ContainerQuotaState, ctx: &'a ExtractContext<'a>) -> Self {
+    fn new(
+        archive_path: &'a str,
+        quota: &'a ContainerQuotaState,
+        ctx: &'a ExtractContext<'a>,
+    ) -> Self {
         Self {
             archive_path,
             quota,
@@ -1006,7 +1023,10 @@ fn emit_ods_row(
         };
         if r > emit_start {
             let approx_bytes = u64::try_from(
-                row_cells.iter().map(|(_, v)| v.len().saturating_add(16)).sum::<usize>(),
+                row_cells
+                    .iter()
+                    .map(|(_, v)| v.len().saturating_add(16))
+                    .sum::<usize>(),
             )
             .unwrap_or(0);
             record_synthetic_expansion(quota, ctx.depth, approx_bytes)?;

@@ -58,12 +58,11 @@ where
         }
         buf = &mut buf[n..];
         if !buf.is_empty() {
-            let n_u64 = u64::try_from(n).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "read length overflow")
-            })?;
-            offset = offset.checked_add(n_u64).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "offset overflow")
-            })?;
+            let n_u64 = u64::try_from(n)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "read length overflow"))?;
+            offset = offset
+                .checked_add(n_u64)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "offset overflow"))?;
         }
     }
     Ok(())
@@ -275,9 +274,9 @@ impl<'a> ExtractInput<'a> {
     /// Returns [`io::ErrorKind::Unsupported`] for sequential streams.
     pub fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         match &self.inner {
-            InputInner::Slice { data, .. } => {
-                read_exact_at_with(offset, buf, |off, slice| Ok(read_slice_at(data, off, slice)))
-            }
+            InputInner::Slice { data, .. } => read_exact_at_with(offset, buf, |off, slice| {
+                Ok(read_slice_at(data, off, slice))
+            }),
             InputInner::RandomAccess { source, .. } => source.read_exact_at(offset, buf),
             InputInner::Sequential { .. } => Err(io::Error::new(
                 io::ErrorKind::Unsupported,

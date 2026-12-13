@@ -4,8 +4,7 @@ use std::time::{Duration, Instant};
 
 use ads_mem::{MemoryGovernor, MemoryProfile};
 use ads_sink::{
-    ErrorKind, FindingBatch, FindingRecord, ObjectScanSummary, ObjectStatus, ResultSink,
-    SkipReason,
+    ErrorKind, FindingBatch, FindingRecord, ObjectScanSummary, ObjectStatus, ResultSink, SkipReason,
 };
 use ads_store::{
     CooccurrenceMatrix, DEFAULT_DISTINCT_SPILL_THRESHOLD_BYTES, DetectorFormatHeatmap,
@@ -205,10 +204,7 @@ fn build_fixture_store(root: &TempDir) -> ScanStore {
             size: 8192,
             format: Some("pdf"),
             source: Some("fs_main"),
-            detectors: &[
-                (1, Severity::High, 0xB1, 1),
-                (2, Severity::Medium, 0xC1, 2),
-            ],
+            detectors: &[(1, Severity::High, 0xB1, 1), (2, Severity::Medium, 0xC1, 2)],
             error_kind: None,
             skip_reason: None,
         },
@@ -498,7 +494,11 @@ fn query_objects_filters_sorts_anchors_and_computes_disjunctive_facets() {
     assert_eq!(anchored.anchor_index, Some(2));
     assert_eq!(anchored.offset, 2);
     assert_eq!(
-        anchored.rows.iter().map(|r| r.object_id).collect::<Vec<_>>(),
+        anchored
+            .rows
+            .iter()
+            .map(|r| r.object_id)
+            .collect::<Vec<_>>(),
         vec![60, 20]
     );
 
@@ -650,7 +650,10 @@ fn treemap_heatmap_cooccurrence_and_hmac_lookup_work_including_readonly() {
 
     // Co-occurrence matrix top_k
     let cooc: CooccurrenceMatrix = ro.query_cooccurrence_matrix(None, 5);
-    assert!(!cooc.pairs.is_empty(), "expected non-empty cooccurrence pairs");
+    assert!(
+        !cooc.pairs.is_empty(),
+        "expected non-empty cooccurrence pairs"
+    );
     assert!(cooc.pairs.iter().any(|p| {
         p.detector_a == DetectorId(0) && p.detector_b == DetectorId(1) && p.object_count == 1
     }));
@@ -976,7 +979,10 @@ fn diff_scans_computes_path_and_value_diff_for_matching_key_and_rejects_key_mism
 
     let diff_same = diff_scans(&base, &target_same).expect("diff same key");
     assert_eq!(diff_same.path_diff.added_paths.len(), 1);
-    assert_eq!(diff_same.path_diff.added_paths[0].uri, "file:///a/new_leak.txt");
+    assert_eq!(
+        diff_same.path_diff.added_paths[0].uri,
+        "file:///a/new_leak.txt"
+    );
     assert_eq!(diff_same.path_diff.removed_paths.len(), 1);
     assert_eq!(
         diff_same.path_diff.removed_paths[0].uri,
@@ -1004,8 +1010,11 @@ fn diff_scans_computes_path_and_value_diff_for_matching_key_and_rejects_key_mism
             assert_eq!(vdiff.persisting_leaks[0].delta_count, 3);
 
             assert_eq!(vdiff.remediated_leaks.len(), 2);
-            let rem_tags: BTreeSet<[u8; 32]> =
-                vdiff.remediated_leaks.iter().map(|l| l.value_hmac.0).collect();
+            let rem_tags: BTreeSet<[u8; 32]> = vdiff
+                .remediated_leaks
+                .iter()
+                .map(|l| l.value_hmac.0)
+                .collect();
             assert_eq!(rem_tags, BTreeSet::from([[0x22; 32], [0x33; 32]]));
         }
         other @ ValueDiffStatus::UnavailableKeyMismatch { .. } => {
@@ -1073,7 +1082,6 @@ fn measure_median<F: FnMut()>(mut op: F) -> Duration {
 }
 
 fn populate_100k_store(store: &ScanStore) {
-
     let formats = ["txt", "csv", "json", "pdf", "xlsx"];
     let sources = ["fs_eu", "fs_us", "s3_prod", "smb_archive"];
     let dirs = [
@@ -1258,7 +1266,10 @@ fn stage_a_analytics_100k_objects_under_5ms_in_release() {
     );
 
     let budget = Duration::from_millis(5);
-    assert!(q_median < budget, "query_objects filtered median {q_median:?} >= 5ms");
+    assert!(
+        q_median < budget,
+        "query_objects filtered median {q_median:?} >= 5ms"
+    );
     assert!(
         q_all_median < budget,
         "query_objects all-100k median {q_all_median:?} >= 5ms"
@@ -1267,7 +1278,10 @@ fn stage_a_analytics_100k_objects_under_5ms_in_release() {
         q_uri_median < budget,
         "query_objects uri-100k median {q_uri_median:?} >= 5ms"
     );
-    assert!(tm_median < budget, "query_treemap median {tm_median:?} >= 5ms");
+    assert!(
+        tm_median < budget,
+        "query_treemap median {tm_median:?} >= 5ms"
+    );
     assert!(
         hm_median < budget,
         "query_detector_format_heatmap median {hm_median:?} >= 5ms"

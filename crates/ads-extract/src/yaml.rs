@@ -212,8 +212,7 @@ fn probe_yaml_magic(text: &str, has_more: bool) -> bool {
         return false;
     };
 
-    let has_doc_marker =
-        first == "---" || first.starts_with("--- ") || first.starts_with("%YAML ");
+    let has_doc_marker = first == "---" || first.starts_with("--- ") || first.starts_with("%YAML ");
 
     let has_block_mapping_header =
         !has_doc_marker && looks_like_block_yaml_header(first, &mut lines);

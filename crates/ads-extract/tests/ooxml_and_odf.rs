@@ -8,8 +8,8 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{Cursor, Read, Write};
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use ads_extract::{
@@ -95,7 +95,10 @@ fn governor_with_container_budget_and_threads(
     Arc::new(MemoryGovernor::from_plan(plan).with_anti_bomb_limits(limits))
 }
 
-fn governor_with_container_budget(container_state_bytes: u64, limits: AntiBombLimits) -> Arc<MemoryGovernor> {
+fn governor_with_container_budget(
+    container_state_bytes: u64,
+    limits: AntiBombLimits,
+) -> Arc<MemoryGovernor> {
     governor_with_container_budget_and_threads(container_state_bytes, limits, 1)
 }
 
@@ -363,26 +366,22 @@ fn probe_specializes_ooxml_odf_over_zip_and_ole2_over_extension() {
     assert_eq!(chain[0].probe_match, ProbeMatch::ContainerSpecialized);
 
     // DOCX
-    let docx = build_zip(&[
-        ZipEntrySpec {
-            name: "word/document.xml",
-            data: b"<w:document><w:body><w:p><w:r><w:t>hi</w:t></w:r></w:p></w:body></w:document>",
-            method: 8,
-        },
-    ]);
+    let docx = build_zip(&[ZipEntrySpec {
+        name: "word/document.xml",
+        data: b"<w:document><w:body><w:p><w:r><w:t>hi</w:t></w:r></w:p></w:body></w:document>",
+        method: 8,
+    }]);
     let docx_probe = ProbeInfo::new(&docx);
     let docx_chain = registry.escalation_chain(&docx_probe);
     assert_eq!(docx_chain[0].capabilities.id, "builtin.docx");
     assert_eq!(docx_chain[0].probe_match, ProbeMatch::ContainerSpecialized);
 
     // PPTX
-    let pptx = build_zip(&[
-        ZipEntrySpec {
-            name: "ppt/presentation.xml",
-            data: b"<p:presentation/>",
-            method: 8,
-        },
-    ]);
+    let pptx = build_zip(&[ZipEntrySpec {
+        name: "ppt/presentation.xml",
+        data: b"<p:presentation/>",
+        method: 8,
+    }]);
     let pptx_chain = registry.escalation_chain(&ProbeInfo::new(&pptx));
     assert_eq!(pptx_chain[0].capabilities.id, "builtin.pptx");
     assert_eq!(pptx_chain[0].probe_match, ProbeMatch::ContainerSpecialized);
@@ -410,7 +409,8 @@ fn probe_specializes_ooxml_odf_over_zip_and_ole2_over_extension() {
         data: b"<office:document-content/>",
         method: 8,
     }]);
-    let odt_chain = registry.escalation_chain(&ProbeInfo::new(&odt_no_mime).with_file_name("note.odt"));
+    let odt_chain =
+        registry.escalation_chain(&ProbeInfo::new(&odt_no_mime).with_file_name("note.odt"));
     assert_eq!(odt_chain[0].capabilities.id, "builtin.odt");
     assert_eq!(odt_chain[0].probe_match, ProbeMatch::ContainerSpecialized);
 
@@ -421,15 +421,28 @@ fn probe_specializes_ooxml_odf_over_zip_and_ole2_over_extension() {
 
     // OLE2 EncryptedPackage with .docx/.xlsx extension must route to Ole2Extractor, never DOCX/XLSX
     let ole2 = build_synthetic_ole2(&["Root Entry", "EncryptionInfo", "EncryptedPackage"]);
-    let ole2_chain = registry.escalation_chain(&ProbeInfo::new(&ole2).with_file_name("locked.docx"));
+    let ole2_chain =
+        registry.escalation_chain(&ProbeInfo::new(&ole2).with_file_name("locked.docx"));
     assert_eq!(ole2_chain[0].capabilities.id, "builtin.ole2");
     assert!(ole2_chain[0].probe_match >= ProbeMatch::Magic);
 
     // Sanity check direct probe on all extractors
-    assert_eq!(XlsxExtractor::new().probe(&xlsx_probe), ProbeMatch::ContainerSpecialized);
-    assert_eq!(DocxExtractor::new().probe(&docx_probe), ProbeMatch::ContainerSpecialized);
-    assert_eq!(PptxExtractor::new().probe(&ProbeInfo::new(&pptx)), ProbeMatch::ContainerSpecialized);
-    assert_eq!(OdsExtractor::new().probe(&ProbeInfo::new(&ods)), ProbeMatch::ContainerSpecialized);
+    assert_eq!(
+        XlsxExtractor::new().probe(&xlsx_probe),
+        ProbeMatch::ContainerSpecialized
+    );
+    assert_eq!(
+        DocxExtractor::new().probe(&docx_probe),
+        ProbeMatch::ContainerSpecialized
+    );
+    assert_eq!(
+        PptxExtractor::new().probe(&ProbeInfo::new(&pptx)),
+        ProbeMatch::ContainerSpecialized
+    );
+    assert_eq!(
+        OdsExtractor::new().probe(&ProbeInfo::new(&ods)),
+        ProbeMatch::ContainerSpecialized
+    );
     assert_eq!(
         OdtExtractor::new().probe(&ProbeInfo::new(&odt_no_mime).with_file_name("a.odt")),
         ProbeMatch::ContainerSpecialized
@@ -438,7 +451,10 @@ fn probe_specializes_ooxml_odf_over_zip_and_ole2_over_extension() {
         OdpExtractor::new().probe(&ProbeInfo::new(&odt_no_mime).with_file_name("a.odp")),
         ProbeMatch::ContainerSpecialized
     );
-    assert_eq!(Ole2Extractor::new().probe(&ProbeInfo::new(&ole2)), ProbeMatch::Magic);
+    assert_eq!(
+        Ole2Extractor::new().probe(&ProbeInfo::new(&ole2)),
+        ProbeMatch::Magic
+    );
 }
 
 #[test]
@@ -453,7 +469,10 @@ fn xlsx_shared_strings_spill_to_disk_under_small_child_budget_and_fast_scan() {
     let sst_entry = zip.find_entry("xl/sharedStrings.xml").unwrap();
     let mut sst_reader = zip.open_entry_reader(sst_entry).unwrap();
     let sst = SharedStringTable::from_xml_reader(&mut sst_reader, &small_ctx).unwrap();
-    assert!(sst.is_spilled(), "sharedStrings > 16 KiB must spill to disk");
+    assert!(
+        sst.is_spilled(),
+        "sharedStrings > 16 KiB must spill to disk"
+    );
     assert_eq!(sst.get(0).unwrap().as_deref(), Some("name"));
     assert_eq!(sst.get(4).unwrap().as_deref(), Some("alice@example.com"));
     assert_eq!(sst.get(4005).unwrap().as_deref(), Some("Bob Smith"));
@@ -540,9 +559,11 @@ fn xlsx_shared_strings_spill_to_disk_under_small_child_budget_and_fast_scan() {
     );
 
     // Progress must report StructuralUnit::Sheets
-    assert!(sink.progress.iter().any(|(_, st)| {
-        matches!(st, Some((StructuralUnit::Sheets, 2, Some(2))))
-    }));
+    assert!(
+        sink.progress
+            .iter()
+            .any(|(_, st)| { matches!(st, Some((StructuralUnit::Sheets, 2, Some(2)))) })
+    );
 
     // 2. FastScan with many rows & sheets -> estimated == true when truncated, false when small
     let mut big_sheet_xml = String::from(
@@ -869,9 +890,16 @@ fn pptx_odt_odp_canonical_utf8_streams_and_exact_byte_ranges() {
                 }
         })
         .expect("odt content.xml chunk");
-    assert!(odt_content_chunk.0.starts_with("Заголовок\nA\tB   C\nodt@example.com\nSpaceBomb:"));
+    assert!(
+        odt_content_chunk
+            .0
+            .starts_with("Заголовок\nA\tB   C\nodt@example.com\nSpaceBomb:")
+    );
     assert!(odt_content_chunk.0.ends_with("end"));
-    assert!(odt_content_chunk.0.len() < 4096, "text:s repeat count must be clamped");
+    assert!(
+        odt_content_chunk.0.len() < 4096,
+        "text:s repeat count must be clamped"
+    );
     assert_eq!(
         odt_content_chunk.1[1],
         LocatorSegment::FileByteRange {
@@ -940,7 +968,12 @@ fn ole2_encrypted_package_returns_skipped_encrypted_never_completed() {
     let registry = ExtractorRegistry::with_builtin_extractors();
     let ctx = ExtractContext::new(default_governor());
 
-    let ole2 = build_synthetic_ole2(&["Root Entry", "\u{6}DataSpaces", "EncryptionInfo", "EncryptedPackage"]);
+    let ole2 = build_synthetic_ole2(&[
+        "Root Entry",
+        "\u{6}DataSpaces",
+        "EncryptionInfo",
+        "EncryptedPackage",
+    ]);
     for ext in ["docx", "xlsx", "pptx", "bin"] {
         let mut sink = CapturingSink::default();
         let mut input = ExtractInput::from_slice(&ole2);
@@ -1075,13 +1108,12 @@ fn ooxml_and_odf_respect_cancellation() {
 fn xlsx_fast_scan_small_returns_estimated_false_and_multisheet_samples_deterministically() {
     let registry = ExtractorRegistry::with_builtin_extractors();
     let small_xlsx = build_test_xlsx_bytes(0, true);
-    let large_budget_ctx = ExtractContext::new(default_governor()).with_read_plan(
-        ReadPlan::FastScan {
+    let large_budget_ctx =
+        ExtractContext::new(default_governor()).with_read_plan(ReadPlan::FastScan {
             seed: 1,
             num_windows: 4,
             window_size: 64 * 1024,
-        },
-    );
+        });
     let mut small_sink = CapturingSink::default();
     let mut small_input = ExtractInput::from_slice(&small_xlsx);
     let small_out = registry
@@ -1298,7 +1330,8 @@ impl std::io::Read for CancelMidStreamReader<'_> {
         buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
         self.pos += n;
         if self.pos >= self.trigger_at {
-            self.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.cancel
+                .store(true, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(n)
     }
@@ -1326,7 +1359,10 @@ fn review_regressions_f1_f2_f3_f4_f5_f6_f7_f8_f9() {
         &f1_ctx,
         &mut f1_sink,
     );
-    assert!(matches!(f1_res, Err(ExtractError::Quota(_))), "got {f1_res:?}");
+    assert!(
+        matches!(f1_res, Err(ExtractError::Quota(_))),
+        "got {f1_res:?}"
+    );
 
     // F2: DOCX <w:pPr><w:tabs><w:tab .../></w:tabs></w:pPr> must NOT emit spurious '\t'
     let docx_tabs_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
@@ -1358,7 +1394,12 @@ fn review_regressions_f1_f2_f3_f4_f5_f6_f7_f8_f9() {
     let mut f2_sink = CapturingSink::default();
     let mut f2_input = ExtractInput::from_slice(&docx_tabs);
     let f2_out = registry
-        .extract_with_escalation(&ProbeInfo::new(&docx_tabs), &mut f2_input, &ctx, &mut f2_sink)
+        .extract_with_escalation(
+            &ProbeInfo::new(&docx_tabs),
+            &mut f2_input,
+            &ctx,
+            &mut f2_sink,
+        )
         .unwrap();
     assert!(f2_out.is_completed());
     assert_eq!(f2_sink.chunks.len(), 1);
@@ -1373,9 +1414,12 @@ fn review_regressions_f1_f2_f3_f4_f5_f6_f7_f8_f9() {
         ]
     );
     // F9 part 2: DOCX structural progress completes at total / total (including embeddings)
-    assert!(f2_sink.progress.iter().any(|(_, st)| {
-        matches!(st, Some((StructuralUnit::Entries, 2, Some(2))))
-    }));
+    assert!(
+        f2_sink
+            .progress
+            .iter()
+            .any(|(_, st)| { matches!(st, Some((StructuralUnit::Entries, 2, Some(2)))) })
+    );
 
     // F3: cpu_threads == 0 (EmbeddedUdf) extracts multi-sheet XLSX sequentially without error
     let udf_plan = MemoryPlan {
@@ -1426,7 +1470,12 @@ fn review_regressions_f1_f2_f3_f4_f5_f6_f7_f8_f9() {
     let mut f4_sink = CapturingSink::default();
     let mut f4_input = ExtractInput::from_slice(&giant_nested_docx);
     let _ = registry
-        .extract_with_escalation(&ProbeInfo::new(&giant_nested_docx), &mut f4_input, &ctx, &mut f4_sink)
+        .extract_with_escalation(
+            &ProbeInfo::new(&giant_nested_docx),
+            &mut f4_input,
+            &ctx,
+            &mut f4_sink,
+        )
         .unwrap();
     let reassembled: String = f4_sink.chunks.iter().map(|(t, ..)| t.as_str()).collect();
     assert!(reassembled.ends_with("XXX\nInner\ntail"));
@@ -1463,15 +1512,28 @@ fn review_regressions_f1_f2_f3_f4_f5_f6_f7_f8_f9() {
     let f5_ctx = ExtractContext::new(f5_gov);
     let mut f5_sink = CapturingSink::default();
     let mut f5_input = ExtractInput::from_slice(&outer_zip);
-    let f5_res = registry.extract_recursive(&ProbeInfo::new(&outer_zip), &mut f5_input, &f5_ctx, &mut f5_sink);
-    assert!(matches!(f5_res, Err(ExtractError::Quota(_))), "got {f5_res:?}");
+    let f5_res = registry.extract_recursive(
+        &ProbeInfo::new(&outer_zip),
+        &mut f5_input,
+        &f5_ctx,
+        &mut f5_sink,
+    );
+    assert!(
+        matches!(f5_res, Err(ExtractError::Quota(_))),
+        "got {f5_res:?}"
+    );
 
     // F6: Ole2Extractor checks depth against max_depth
     let ole2 = build_synthetic_ole2(&["Root Entry", "EncryptedPackage"]);
     let f6_ctx = ExtractContext::new(default_governor()).with_depth(9);
     let mut f6_sink = CapturingSink::default();
     let mut f6_input = ExtractInput::from_slice(&ole2);
-    let f6_res = registry.extract_with_escalation(&ProbeInfo::new(&ole2), &mut f6_input, &f6_ctx, &mut f6_sink);
+    let f6_res = registry.extract_with_escalation(
+        &ProbeInfo::new(&ole2),
+        &mut f6_input,
+        &f6_ctx,
+        &mut f6_sink,
+    );
     assert!(matches!(f6_res, Err(ExtractError::Quota(_))));
 
     // F7 part 1: ODF mimetype with LFH comp_size == 0 (data descriptor bit 3) still probes as ContainerSpecialized
@@ -1661,7 +1723,10 @@ fn gate6_f1_plain_zip_with_office_prefix_or_renamed_xlsx_routes_to_zip_and_extra
         .with_file_name("exact_8k.xlsx")
         .with_total_len(8192);
     assert_eq!(XlsxExtractor::new().probe(&probe3), ProbeMatch::None);
-    assert_eq!(registry.escalation_chain(&probe3)[0].capabilities.id, "builtin.zip");
+    assert_eq!(
+        registry.escalation_chain(&probe3)[0].capabilities.id,
+        "builtin.zip"
+    );
 }
 
 #[test]
@@ -1682,7 +1747,10 @@ fn gate6_f2_odf_manifest_encryption_data_returns_skipped_encrypted() {
 
     for (mime, ext) in [
         (b"application/vnd.oasis.opendocument.text".as_slice(), "odt"),
-        (b"application/vnd.oasis.opendocument.spreadsheet".as_slice(), "ods"),
+        (
+            b"application/vnd.oasis.opendocument.spreadsheet".as_slice(),
+            "ods",
+        ),
     ] {
         let odf = build_zip(&[
             ZipEntrySpec {
@@ -1727,8 +1795,12 @@ fn gate6_f4_ole2_sequential_beyond_replay_cap_escalates_and_rewinds_to_tier2() {
 
     impl FormatExtractor for Tier2LegacyOfficePlugin {
         fn capabilities(&self) -> ExtractorCapabilities {
-            ExtractorCapabilities::new("plugin.legacy_office", "legacy_office", ExtractorTier::PluginNative)
-                .with_extensions(["doc", "xls", "ppt"])
+            ExtractorCapabilities::new(
+                "plugin.legacy_office",
+                "legacy_office",
+                ExtractorTier::PluginNative,
+            )
+            .with_extensions(["doc", "xls", "ppt"])
         }
 
         fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
@@ -1778,7 +1850,8 @@ fn gate6_f4_ole2_sequential_beyond_replay_cap_escalates_and_rewinds_to_tier2() {
     for (j, ch) in utf16.iter().enumerate() {
         ole2[dir_off + j * 2..dir_off + j * 2 + 2].copy_from_slice(&ch.to_le_bytes());
     }
-    ole2[dir_off + 64..dir_off + 66].copy_from_slice(&(((utf16.len() + 1) * 2) as u16).to_le_bytes());
+    ole2[dir_off + 64..dir_off + 66]
+        .copy_from_slice(&(((utf16.len() + 1) * 2) as u16).to_le_bytes());
     ole2[dir_off + 66] = 2;
 
     // 1. Random-access input inspects dir_sector directly via read_exact_at -> Skipped(Encrypted)
@@ -1981,7 +2054,10 @@ fn gate6_f6_xlsx_parallel_cpu_threads_spilled_sst_and_error_abort() {
             &parallel_ctx,
             &mut err_sink,
         );
-        assert!(matches!(err_res, Err(ExtractError::Corrupt(_))), "got {err_res:?}");
+        assert!(
+            matches!(err_res, Err(ExtractError::Corrupt(_))),
+            "got {err_res:?}"
+        );
     }
 }
 
@@ -2007,7 +2083,10 @@ fn gate6_f7_xlsx_workbook_and_rels_excessive_xml_depth_returns_corrupt() {
         &ctx,
         &mut sink1,
     );
-    assert!(matches!(res1, Err(ExtractError::Corrupt(_))), "got {res1:?}");
+    assert!(
+        matches!(res1, Err(ExtractError::Corrupt(_))),
+        "got {res1:?}"
+    );
 
     let deep_rels = build_zip(&[
         ZipEntrySpec {
@@ -2029,7 +2108,10 @@ fn gate6_f7_xlsx_workbook_and_rels_excessive_xml_depth_returns_corrupt() {
         &ctx,
         &mut sink2,
     );
-    assert!(matches!(res2, Err(ExtractError::Corrupt(_))), "got {res2:?}");
+    assert!(
+        matches!(res2, Err(ExtractError::Corrupt(_))),
+        "got {res2:?}"
+    );
 }
 
 #[test]
@@ -2040,8 +2122,12 @@ fn gate7_f9_ole2_respects_custom_sequential_replay_cap_and_distinguishes_eof() {
     }
     impl FormatExtractor for MockLegacyTier2 {
         fn capabilities(&self) -> ExtractorCapabilities {
-            ExtractorCapabilities::new("plugin.legacy", "legacy_office", ExtractorTier::PluginNative)
-                .with_priority(10)
+            ExtractorCapabilities::new(
+                "plugin.legacy",
+                "legacy_office",
+                ExtractorTier::PluginNative,
+            )
+            .with_priority(10)
         }
         fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
             if info.head.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1") {
@@ -2087,7 +2173,8 @@ fn gate7_f9_ole2_respects_custom_sequential_replay_cap_and_distinguishes_eof() {
     let mut cursor = std::io::Cursor::new(ole2.clone());
     // Cap < 512 bytes: Ole2Extractor must stop at cap (CapExceeded -> Ok(false) -> Escalate)
     // without overflowing replay buffer, so rewind() delivers full document to Tier-2!
-    let mut input = ExtractInput::from_sequential(&mut cursor, None).with_sequential_replay_cap(256);
+    let mut input =
+        ExtractInput::from_sequential(&mut cursor, None).with_sequential_replay_cap(256);
     let mut sink = CapturingSink::default();
     let res = registry
         .extract_with_escalation(&ProbeInfo::new(&ole2), &mut input, &ctx, &mut sink)
@@ -2105,7 +2192,12 @@ fn gate7_f9_ole2_respects_custom_sequential_replay_cap_and_distinguishes_eof() {
         ExtractInput::from_sequential(&mut short_cursor, None).with_sequential_replay_cap(1024);
     let mut short_sink = CapturingSink::default();
     let err = registry
-        .extract_with_escalation(&ProbeInfo::new(short_ole2), &mut short_input, &ctx, &mut short_sink)
+        .extract_with_escalation(
+            &ProbeInfo::new(short_ole2),
+            &mut short_input,
+            &ctx,
+            &mut short_sink,
+        )
         .expect_err("truncated ole2 returns Corrupt");
     assert!(matches!(err, ExtractError::Corrupt(_)), "got {err:?}");
 }

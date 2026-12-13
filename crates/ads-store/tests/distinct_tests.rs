@@ -14,8 +14,8 @@ use ads_sink::{
     ResultSink, ScanLifecycleState, SinkError,
 };
 use ads_store::{
-    DEFAULT_DISTINCT_SPILL_THRESHOLD_BYTES, DetectorManifestEntry, DistinctIndexSummary,
-    ScanStore, ScanStoreConfig, StoredDistinctValue,
+    DEFAULT_DISTINCT_SPILL_THRESHOLD_BYTES, DetectorManifestEntry, DistinctIndexSummary, ScanStore,
+    ScanStoreConfig, StoredDistinctValue,
 };
 use ads_types::{
     DetectorId, FindingFlags, Hmac256, Locator, MaskedPreview, Normalizer, ReadPlan, Severity,
@@ -184,6 +184,7 @@ fn run_four_workers_50k(store: &Arc<ScanStore>, runs_dir: &Path) -> bool {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn high_load_spill_merge_64kib_threshold_with_stall_timeout_and_readonly_lookup() {
     let tmp = TempDir::new().expect("tempdir");
     let gov = make_governor(8 * MIB);
@@ -241,7 +242,10 @@ fn high_load_spill_merge_64kib_threshold_with_stall_timeout_and_readonly_lookup(
 
     for p in 0..64 {
         assert!(
-            scan_dir.join("distinct").join(format!("p{p:02}.seg")).is_file(),
+            scan_dir
+                .join("distinct")
+                .join(format!("p{p:02}.seg"))
+                .is_file(),
             "missing distinct/p{p:02}.seg"
         );
     }
@@ -397,7 +401,8 @@ fn crash_recovery_before_first_watermark_rebuilds_runs_from_occ_without_loss_or_
         let mut w = resumed.open_worker_writer(0).expect("open epoch 1 writer");
         let mut s3 = ObjectScanSummary::new(3, "file:///epoch1_obj3.txt", ObjectStatus::Affected);
         s3.occurrence_count = 1;
-        let mut s99 = ObjectScanSummary::new(99, "file:///giant_crashed.bin", ObjectStatus::Affected);
+        let mut s99 =
+            ObjectScanSummary::new(99, "file:///giant_crashed.bin", ObjectStatus::Affected);
         s99.occurrence_count = 1;
         w.emit_batch(FindingBatch::new(
             vec![
@@ -413,7 +418,9 @@ fn crash_recovery_before_first_watermark_rebuilds_runs_from_occ_without_loss_or_
 
     resumed.finalize().expect("finalize");
 
-    let shared_res = resumed.lookup_distinct_value(&h_shared).expect("lookup shared");
+    let shared_res = resumed
+        .lookup_distinct_value(&h_shared)
+        .expect("lookup shared");
     assert_eq!(shared_res.len(), 1);
     assert_eq!(shared_res[0].total_count, 3);
     assert_eq!(shared_res[0].affected_object_count, 2);
@@ -422,7 +429,9 @@ fn crash_recovery_before_first_watermark_rebuilds_runs_from_occ_without_loss_or_
     expected_shared_rows.insert(resumed.object_row_id(3).unwrap());
     assert_eq!(shared_res[0].object_row_ids, expected_shared_rows);
 
-    let stall_res = resumed.lookup_distinct_value(&h_stall).expect("lookup stall");
+    let stall_res = resumed
+        .lookup_distinct_value(&h_stall)
+        .expect("lookup stall");
     assert_eq!(stall_res.len(), 1);
     assert_eq!(stall_res[0].total_count, 1);
     assert_eq!(stall_res[0].affected_object_count, 1);
@@ -514,7 +523,9 @@ fn clean_pause_flushes_runs_before_paused_and_merges_across_epochs() {
     resumed.finalize().expect("finalize");
     assert_eq!(list_files(&scan_dir.join("runs")), Vec::<String>::new());
 
-    let both = resumed.lookup_distinct_value(&h_both).expect("lookup h_both");
+    let both = resumed
+        .lookup_distinct_value(&h_both)
+        .expect("lookup h_both");
     assert_eq!(both.len(), 1);
     assert_eq!(both[0].total_count, 2);
     assert_eq!(both[0].affected_object_count, 2);
@@ -591,12 +602,8 @@ fn discard_staged_object_leaves_no_phantom_distinct_values_even_after_spill() {
 fn quota_accounting_multi_detector_hmac_and_multi_epoch_giant_crash_recovery() {
     let tmp = TempDir::new().expect("tempdir");
     let gov = make_governor(4 * MIB);
-    let store = ScanStore::create(
-        tmp.path(),
-        make_config(4 * 1024 * 1024),
-        Arc::clone(&gov),
-    )
-    .expect("create store");
+    let store = ScanStore::create(tmp.path(), make_config(4 * 1024 * 1024), Arc::clone(&gov))
+        .expect("create store");
     let scan_dir = store.scan_dir().to_path_buf();
 
     let h_shared_det = make_hmac(42);
@@ -736,8 +743,14 @@ fn resume_after_discard_staged_object_preserves_epoch1_findings() {
     let occ_findings = resumed.read_object_findings(50).expect("read findings");
     assert_eq!(occ_findings.len(), 2);
     assert_eq!(resumed.lookup_distinct_value(&h_tier1).unwrap().len(), 0);
-    assert_eq!(resumed.lookup_distinct_value(&h_tier2_ep0).unwrap().len(), 1);
-    assert_eq!(resumed.lookup_distinct_value(&h_tier2_ep1).unwrap().len(), 1);
+    assert_eq!(
+        resumed.lookup_distinct_value(&h_tier2_ep0).unwrap().len(),
+        1
+    );
+    assert_eq!(
+        resumed.lookup_distinct_value(&h_tier2_ep1).unwrap().len(),
+        1
+    );
 }
 
 #[test]
@@ -752,7 +765,10 @@ fn small_findings_stream_pool_does_not_deadlock_with_distinct_leases() {
         None,
         2,
     ));
-    assert_eq!(gov.pool_stats(PoolKind::FindingsStream).capacity_bytes, 4096);
+    assert_eq!(
+        gov.pool_stats(PoolKind::FindingsStream).capacity_bytes,
+        4096
+    );
 
     let store = Arc::new(
         ScanStore::create(
@@ -787,17 +803,13 @@ fn small_findings_stream_pool_does_not_deadlock_with_distinct_leases() {
         // Now distinct leases are ~4 KiB; a 3 KiB blocking emit_batch MUST spill distinct and succeed!
         let mut s1 = ObjectScanSummary::new(1, "file:///1.txt", ObjectStatus::Affected);
         s1.occurrence_count = 16;
-        w0.emit_batch(
-            FindingBatch::new(Vec::new(), vec![s1], Vec::new()).with_batch_bytes(3072),
-        )
-        .expect("w0 blocking batch after distinct spill");
+        w0.emit_batch(FindingBatch::new(Vec::new(), vec![s1], Vec::new()).with_batch_bytes(3072))
+            .expect("w0 blocking batch after distinct spill");
 
         let mut s2 = ObjectScanSummary::new(2, "file:///2.txt", ObjectStatus::Affected);
         s2.occurrence_count = 16;
-        w1.emit_batch(
-            FindingBatch::new(Vec::new(), vec![s2], Vec::new()).with_batch_bytes(3072),
-        )
-        .expect("w1 blocking batch after distinct spill");
+        w1.emit_batch(FindingBatch::new(Vec::new(), vec![s2], Vec::new()).with_batch_bytes(3072))
+            .expect("w1 blocking batch after distinct spill");
 
         w0.flush().expect("flush w0");
         w1.flush().expect("flush w1");
@@ -828,7 +840,8 @@ fn dropped_worker_without_flush_preserves_committed_distinct_values() {
     let h_dropped = make_hmac(811);
     {
         let mut w0 = store.open_worker_writer(0).expect("open w0");
-        let mut s1 = ObjectScanSummary::new(1, "file:///committed_no_flush.txt", ObjectStatus::Affected);
+        let mut s1 =
+            ObjectScanSummary::new(1, "file:///committed_no_flush.txt", ObjectStatus::Affected);
         s1.occurrence_count = 1;
         w0.emit_batch(FindingBatch::new(
             vec![make_finding_hmac(1, 0, 0, h_dropped, 811)],
@@ -947,7 +960,10 @@ fn concurrent_workers_small_findings_stream_pool_never_deadlock() {
         None,
         4,
     ));
-    assert_eq!(gov.pool_stats(PoolKind::FindingsStream).capacity_bytes, 4096);
+    assert_eq!(
+        gov.pool_stats(PoolKind::FindingsStream).capacity_bytes,
+        4096
+    );
 
     let store = Arc::new(
         ScanStore::create(
@@ -1046,8 +1062,11 @@ fn multi_pass_merge_exceeding_max_fan_in_preserves_counts_and_bitmaps() {
                 expected_pair_objs.insert(obj_id);
             }
 
-            let mut summary =
-                ObjectScanSummary::new(obj_id, format!("file:///fan_{i}.txt"), ObjectStatus::Affected);
+            let mut summary = ObjectScanSummary::new(
+                obj_id,
+                format!("file:///fan_{i}.txt"),
+                ObjectStatus::Affected,
+            );
             summary.occurrence_count = findings.len() as u64;
             w.emit_batch(FindingBatch::new(findings, vec![summary], Vec::new()))
                 .expect("emit batch");
@@ -1069,7 +1088,9 @@ fn multi_pass_merge_exceeding_max_fan_in_preserves_counts_and_bitmaps() {
     store.finalize().expect("finalize");
     assert_eq!(list_files(&scan_dir.join("runs")), Vec::<String>::new());
 
-    let shared_vals = store.lookup_distinct_value(&h_shared).expect("lookup shared");
+    let shared_vals = store
+        .lookup_distinct_value(&h_shared)
+        .expect("lookup shared");
     assert_eq!(shared_vals.len(), 1);
     assert_eq!(shared_vals[0].total_count, 80);
     assert_eq!(shared_vals[0].affected_object_count, 80);
@@ -1090,19 +1111,29 @@ fn multi_pass_merge_exceeding_max_fan_in_preserves_counts_and_bitmaps() {
     assert_eq!(pair_vals[0].object_row_ids, expected_pair_bmp);
 
     for (obj_id, h_unique) in expected_unique {
-        let vals = store.lookup_distinct_value(&h_unique).expect("lookup unique");
+        let vals = store
+            .lookup_distinct_value(&h_unique)
+            .expect("lookup unique");
         assert_eq!(vals.len(), 1);
         assert_eq!(vals[0].total_count, 1);
         assert_eq!(vals[0].affected_object_count, 1);
-        assert!(vals[0].object_row_ids.contains(store.object_row_id(obj_id).unwrap()));
+        assert!(
+            vals[0]
+                .object_row_ids
+                .contains(store.object_row_id(obj_id).unwrap())
+        );
     }
 }
 
 #[test]
 fn crash_inside_cleanup_runs_dir_preserves_all_epochs_on_resume_and_finalize() {
     let tmp = TempDir::new().expect("tempdir");
-    let store = ScanStore::create(tmp.path(), make_config(4 * 1024 * 1024), make_governor(4 * MIB))
-        .expect("create store");
+    let store = ScanStore::create(
+        tmp.path(),
+        make_config(4 * 1024 * 1024),
+        make_governor(4 * MIB),
+    )
+    .expect("create store");
     let scan_dir = store.scan_dir().to_path_buf();
 
     let h_ep0_p0 = make_hmac(0); // partition 0
@@ -1168,8 +1199,11 @@ fn crash_inside_cleanup_runs_dir_preserves_all_epochs_on_resume_and_finalize() {
     // - WAL has no StateTransition(Completed) yet, meta.json still Resumed { epoch: 1 }
     fs::write(&wal_path, &pre_completed_wal).expect("restore pre-completed wal");
     fs::write(&meta_path, &pre_completed_meta).expect("restore pre-completed meta");
-    fs::write(scan_dir.join("runs").join(&e0_p1_run_name), &saved_e0_p1_run)
-        .expect("restore leftover p01_e0 run");
+    fs::write(
+        scan_dir.join("runs").join(&e0_p1_run_name),
+        &saved_e0_p1_run,
+    )
+    .expect("restore leftover p01_e0 run");
 
     let ep2 = ScanStore::open_for_resume(&scan_dir, make_governor(4 * MIB)).expect("resume 2");
     ep2.finalize().expect("finalize ep2");
@@ -1179,16 +1213,29 @@ fn crash_inside_cleanup_runs_dir_preserves_all_epochs_on_resume_and_finalize() {
     assert_eq!(stats.total_distinct_values, 3);
     assert_eq!(stats.total_occurrences, 4);
 
-    assert_eq!(ep2.lookup_distinct_value(&h_ep0_p0).unwrap()[0].total_count, 1);
-    assert_eq!(ep2.lookup_distinct_value(&h_ep0_p1).unwrap()[0].total_count, 2);
-    assert_eq!(ep2.lookup_distinct_value(&h_ep1_p2).unwrap()[0].total_count, 1);
+    assert_eq!(
+        ep2.lookup_distinct_value(&h_ep0_p0).unwrap()[0].total_count,
+        1
+    );
+    assert_eq!(
+        ep2.lookup_distinct_value(&h_ep0_p1).unwrap()[0].total_count,
+        2
+    );
+    assert_eq!(
+        ep2.lookup_distinct_value(&h_ep1_p2).unwrap()[0].total_count,
+        1
+    );
 }
 
 #[test]
 fn resume_and_finalize_after_completed_multi_epoch_preserves_all_epochs() {
     let tmp = TempDir::new().expect("tempdir");
-    let store = ScanStore::create(tmp.path(), make_config(4 * 1024 * 1024), make_governor(4 * MIB))
-        .expect("create store");
+    let store = ScanStore::create(
+        tmp.path(),
+        make_config(4 * 1024 * 1024),
+        make_governor(4 * MIB),
+    )
+    .expect("create store");
     let scan_dir = store.scan_dir().to_path_buf();
 
     let h_ep0 = make_hmac(10);
@@ -1269,8 +1316,12 @@ fn resume_and_finalize_after_completed_multi_epoch_preserves_all_epochs() {
 #[test]
 fn crash_in_cleanup_with_damaged_segment_and_interrupted_resume_preserves_epoch0() {
     let tmp = TempDir::new().expect("tempdir");
-    let store = ScanStore::create(tmp.path(), make_config(4 * 1024 * 1024), make_governor(4 * MIB))
-        .expect("create store");
+    let store = ScanStore::create(
+        tmp.path(),
+        make_config(4 * 1024 * 1024),
+        make_governor(4 * MIB),
+    )
+    .expect("create store");
     let scan_dir = store.scan_dir().to_path_buf();
 
     let h_ep0 = make_hmac(64); // partition 0
@@ -1338,6 +1389,12 @@ fn crash_in_cleanup_with_damaged_segment_and_interrupted_resume_preserves_epoch0
     let stats = ep_retry.distinct_stats().expect("distinct stats");
     assert_eq!(stats.total_distinct_values, 2);
     assert_eq!(stats.total_occurrences, 3);
-    assert_eq!(ep_retry.lookup_distinct_value(&h_ep0).unwrap()[0].total_count, 1);
-    assert_eq!(ep_retry.lookup_distinct_value(&h_ep1).unwrap()[0].total_count, 2);
+    assert_eq!(
+        ep_retry.lookup_distinct_value(&h_ep0).unwrap()[0].total_count,
+        1
+    );
+    assert_eq!(
+        ep_retry.lookup_distinct_value(&h_ep1).unwrap()[0].total_count,
+        2
+    );
 }

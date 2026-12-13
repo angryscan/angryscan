@@ -471,8 +471,8 @@ fn scan_window_candidates_respects_is_bof_and_is_eof_at_nonzero_offset() {
         bytes: text,
         window: make_win(base, base + len, base, base + len),
     };
-    let res = scan_window_candidates(plan, &mut scratch, with_both, ScanProfile::Balanced, None)
-        .unwrap();
+    let res =
+        scan_window_candidates(plan, &mut scratch, with_both, ScanProfile::Balanced, None).unwrap();
     assert_eq!(res.candidates.len(), 1);
     assert_eq!(res.candidates[0].start, base);
     assert_eq!(res.candidates[0].end, base + len);
@@ -676,6 +676,7 @@ fn scan_window_candidates_preserves_nullable_eof_across_stripes() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn scan_window_candidates_skips_collapsed_eof_stripe_from_fixed_boundaries() {
     let plugin_plan = plugin_and_nullable_plan();
     let mut scratch = DetectionScratch::new(&plugin_plan, ScratchBudget::default()).unwrap();
@@ -756,12 +757,32 @@ fn scan_window_candidates_skips_collapsed_eof_stripe_from_fixed_boundaries() {
     let actual_norm: Vec<_> = flushed
         .findings
         .iter()
-        .map(|f| (f.detector_id, f.start - base, f.end - base, f.confidence_bp, f.flags, f.severity, f.detector_key.as_str()))
+        .map(|f| {
+            (
+                f.detector_id,
+                f.start - base,
+                f.end - base,
+                f.confidence_bp,
+                f.flags,
+                f.severity,
+                f.detector_key.as_str(),
+            )
+        })
         .collect();
     let expected_norm: Vec<_> = expected
         .findings
         .iter()
-        .map(|f| (f.detector_id, f.start as u64, f.end as u64, f.confidence_bp, f.flags, f.severity, f.detector_key.as_str()))
+        .map(|f| {
+            (
+                f.detector_id,
+                f.start as u64,
+                f.end as u64,
+                f.confidence_bp,
+                f.flags,
+                f.severity,
+                f.detector_key.as_str(),
+            )
+        })
         .collect();
     assert_eq!(actual_norm, expected_norm);
     assert_eq!(stream_validator.calls(), ref_validator.calls());
@@ -790,14 +811,9 @@ fn scan_window_candidates_exercises_cross_stripe_context_scoring_and_high_recall
             base + bare_sample.len() as u64,
         ),
     };
-    let bal_bare = scan_window_candidates(
-        plan,
-        &mut scratch,
-        bare_slice,
-        ScanProfile::Balanced,
-        None,
-    )
-    .unwrap();
+    let bal_bare =
+        scan_window_candidates(plan, &mut scratch, bare_slice, ScanProfile::Balanced, None)
+            .unwrap();
     assert!(
         !bal_bare
             .candidates

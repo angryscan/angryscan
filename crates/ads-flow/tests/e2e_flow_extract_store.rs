@@ -295,10 +295,8 @@ fn make_balanced_governor() -> Arc<MemoryGovernor> {
         container_state: 8 * 1024 * 1024,
         findings_stream: 8 * 1024 * 1024,
     };
-    let total = caps.compute_scratch
-        + caps.chunk_slab_arena
-        + caps.container_state
-        + caps.findings_stream;
+    let total =
+        caps.compute_scratch + caps.chunk_slab_arena + caps.container_state + caps.findings_stream;
     let plan = MemoryPlan {
         profile: MemoryProfile::Balanced,
         host_ram_bytes: total.max(64 * 1024 * 1024),
@@ -333,7 +331,8 @@ fn oracle_findings(
     master_key: &[u8; 32],
 ) -> Vec<NormalizedFinding> {
     let mut scratch = DetectionScratch::new(plan, ScratchBudget::default()).unwrap();
-    let out = scan_text_with_profile(plan, &mut scratch, text, ScanProfile::Balanced, None).unwrap();
+    let out =
+        scan_text_with_profile(plan, &mut scratch, text, ScanProfile::Balanced, None).unwrap();
     let key_id = compute_key_id(master_key);
     let mut normalized: Vec<NormalizedFinding> = out
         .findings
@@ -368,7 +367,15 @@ fn oracle_findings(
 fn normalize_records(records: Vec<FindingRecord>) -> Vec<NormalizedFinding> {
     let mut normalized: Vec<NormalizedFinding> = records
         .into_iter()
-        .map(|r| (r.detector_id, r.locator, r.value_hmac, r.confidence_bp, r.flags))
+        .map(|r| {
+            (
+                r.detector_id,
+                r.locator,
+                r.value_hmac,
+                r.confidence_bp,
+                r.flags,
+            )
+        })
         .collect();
     normalized.sort_by_key(|a| (a.1.clone(), a.0));
     normalized
@@ -644,7 +651,9 @@ fn e2e_64mib_giant_file_4_threads_quiet_into_ads_store() {
     let cp_refs = wal_records
         .iter()
         .find_map(|rec| match rec {
-            WalRecord::ObjectCheckpoint { summary, occ_refs } if summary.object_id == row.object_id => {
+            WalRecord::ObjectCheckpoint { summary, occ_refs }
+                if summary.object_id == row.object_id =>
+            {
                 Some(occ_refs.clone())
             }
             _ => None,
@@ -664,8 +673,10 @@ fn e2e_64mib_giant_file_4_threads_quiet_into_ads_store() {
 
     // Verify distinct/p{00..63}.seg and lookup_objects_by_value_hmac.
     let distinct_stats = ro.distinct_stats().unwrap();
-    let expected_unique_pairs: BTreeSet<(Hmac256, DetectorId)> =
-        expected.iter().map(|(det, _, hmac, _, _)| (*hmac, *det)).collect();
+    let expected_unique_pairs: BTreeSet<(Hmac256, DetectorId)> = expected
+        .iter()
+        .map(|(det, _, hmac, _, _)| (*hmac, *det))
+        .collect();
     assert_eq!(
         distinct_stats.total_distinct_values,
         expected_unique_pairs.len() as u64
@@ -700,10 +711,11 @@ fn e2e_64mib_giant_file_4_threads_quiet_into_ads_store() {
     let (_, bnd_hmac) = boundary_hmac.expect("boundary finding in 64 MiB corpus");
     for sample_hmac in [int_hmac, bnd_hmac] {
         let part = distinct_partition(&sample_hmac);
-        let part_path = scan_path
-            .join("distinct")
-            .join(format!("p{part:02}.seg"));
-        assert!(part_path.is_file(), "missing partition segment {part_path:?}");
+        let part_path = scan_path.join("distinct").join(format!("p{part:02}.seg"));
+        assert!(
+            part_path.is_file(),
+            "missing partition segment {part_path:?}"
+        );
         let matched_rows = ro.lookup_objects_by_value_hmac(&sample_hmac).unwrap();
         assert_eq!(matched_rows.len(), 1);
         assert_eq!(matched_rows[0].object_id, row.object_id);
@@ -837,7 +849,9 @@ impl StoreHookWriter {
                 .filter(|f| f.locator.source_uri.ends_with(suffix))
                 .count();
             if matching > 0 {
-                let prev = self.giant_findings_seen.fetch_add(matching, Ordering::AcqRel);
+                let prev = self
+                    .giant_findings_seen
+                    .fetch_add(matching, Ordering::AcqRel);
                 if prev + matching >= *target {
                     pause.store(true, Ordering::Release);
                 }
@@ -1127,7 +1141,10 @@ fn e2e_archive_bomb_and_backpressure_without_deadlock() {
     // 4. Plain text (large enough to spill distinct > 64 KiB and stress Pool B + Pool D), JSON, CSV.
     let mut big_text = String::new();
     for i in 0..800 {
-        let _ = writeln!(big_text, "line {i} contact=bulk{i:04}@example.com кириллица");
+        let _ = writeln!(
+            big_text,
+            "line {i} contact=bulk{i:04}@example.com кириллица"
+        );
     }
     big_text.push_str(&"x".repeat(96 * 1024));
     fs::write(corpus.join("notes.txt"), big_text.as_bytes()).unwrap();
@@ -1381,8 +1398,14 @@ fn e2e_pause_and_resume_with_cpu_threads_change_in_ads_store() {
     )
     .unwrap();
 
-    assert_eq!(rep0.lifecycle_state, ScanLifecycleState::Paused { epoch: 0 });
-    assert_eq!(store0.meta().status, ScanLifecycleState::Paused { epoch: 0 });
+    assert_eq!(
+        rep0.lifecycle_state,
+        ScanLifecycleState::Paused { epoch: 0 }
+    );
+    assert_eq!(
+        store0.meta().status,
+        ScanLifecycleState::Paused { epoch: 0 }
+    );
     let scan_dir = store0.scan_dir().to_path_buf();
 
     let wal0 = store0.wal_records().unwrap();
@@ -1414,12 +1437,8 @@ fn e2e_pause_and_resume_with_cpu_threads_change_in_ads_store() {
     let gov1 = make_balanced_governor();
     let tel1 = Arc::new(TelemetryTracker::new());
     let store1 = Arc::new(
-        ScanStore::open_for_resume_with_telemetry(
-            &scan_dir,
-            Arc::clone(&gov1),
-            Arc::clone(&tel1),
-        )
-        .unwrap(),
+        ScanStore::open_for_resume_with_telemetry(&scan_dir, Arc::clone(&gov1), Arc::clone(&tel1))
+            .unwrap(),
     );
     assert_eq!(store1.epoch(), 1);
     let resume_state = store1.export_resume_state();
@@ -1901,7 +1920,12 @@ fn e2e_stdin_data_source_and_unix_fifo_symlink_loop() {
     assert_eq!(full_row.source_id.as_deref(), Some("stdin"));
     assert_eq!(full_row.format.as_deref(), Some("json"));
     assert!(!full_row.object_flags.contains(ObjectFlags::FAST_SCANNED));
-    assert!(!full_ro.object_summary(full_row.object_id).unwrap().estimated);
+    assert!(
+        !full_ro
+            .object_summary(full_row.object_id)
+            .unwrap()
+            .estimated
+    );
 
     // 2. StdinDataSource JSON stream in FastScan mode -> estimated == true + FAST_SCANNED.
     let fast_plan = ReadPlan::FastScan {
@@ -1960,14 +1984,23 @@ fn e2e_stdin_data_source_and_unix_fifo_symlink_loop() {
     let fast_row = &fast_page.rows[0];
     assert_eq!(fast_row.uri, "stdin://-");
     assert!(fast_row.object_flags.contains(ObjectFlags::FAST_SCANNED));
-    assert!(fast_ro.object_summary(fast_row.object_id).unwrap().estimated);
+    assert!(
+        fast_ro
+            .object_summary(fast_row.object_id)
+            .unwrap()
+            .estimated
+    );
 
     // 3. FsDataSource with Unix FIFO + symlink loop (follow_symlinks = false and true).
     let fs_tree = tmp.path().join("fs_tree");
     let sub_dir = fs_tree.join("sub");
     fs::create_dir_all(&sub_dir).unwrap();
     fs::write(fs_tree.join("good_a.txt"), "alpha@example.com").unwrap();
-    fs::write(sub_dir.join("good_b.json"), r#"{"email":"beta@example.com"}"#).unwrap();
+    fs::write(
+        sub_dir.join("good_b.json"),
+        r#"{"email":"beta@example.com"}"#,
+    )
+    .unwrap();
 
     #[cfg(unix)]
     {

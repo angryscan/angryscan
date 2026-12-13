@@ -77,7 +77,11 @@ fn make_finding(object_id: u64, detector_id: u16, offset: u64, tag: u8) -> Findi
         flags: FindingFlags::EMPTY,
         value_hmac: Hmac256([tag; 32]),
         masked_preview: MaskedPreview::new(format!("****{tag:02x}")),
-        locator: Locator::file_byte_range(format!("file:///obj_{object_id}.txt"), offset, offset + 12),
+        locator: Locator::file_byte_range(
+            format!("file:///obj_{object_id}.txt"),
+            offset,
+            offset + 12,
+        ),
         confidence_bp: 9500,
         detector_key: if detector_id == 0 {
             String::from("ru.inn.12")
@@ -136,11 +140,7 @@ fn ulid_generation_and_directory_layout() {
     assert_eq!(meta.detector_manifest.len(), 2);
 }
 
-fn write_epoch0_four_workers(
-    store: &Arc<ScanStore>,
-    giant_id: u64,
-    giant_uri: &str,
-) {
+fn write_epoch0_four_workers(store: &Arc<ScanStore>, giant_id: u64, giant_uri: &str) {
     thread::scope(|s| {
         for tid in 0..4usize {
             let store_ref = Arc::clone(store);
@@ -229,13 +229,18 @@ fn write_epoch1_two_workers(
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn multithreaded_resume_giant_file_remediation_and_corrupt_wal_tail() {
     let tmp = TempDir::new().expect("tempdir");
     let plan_fp = [0x77; 32];
     let started_at_ns = 1_750_000_000_123_456_789;
     let store = Arc::new(
-        ScanStore::create(tmp.path(), make_config(plan_fp, started_at_ns), make_governor(8 * MIB))
-            .expect("create epoch 0 store"),
+        ScanStore::create(
+            tmp.path(),
+            make_config(plan_fp, started_at_ns),
+            make_governor(8 * MIB),
+        )
+        .expect("create epoch 0 store"),
     );
     let scan_dir = store.scan_dir().to_path_buf();
 
@@ -245,7 +250,12 @@ fn multithreaded_resume_giant_file_remediation_and_corrupt_wal_tail() {
 
     write_epoch0_four_workers(&store, giant_id, &giant_uri);
     for tid in 0..4 {
-        assert!(scan_dir.join("occ").join(format!("occ_e0_w{tid}.seg")).is_file());
+        assert!(
+            scan_dir
+                .join("occ")
+                .join(format!("occ_e0_w{tid}.seg"))
+                .is_file()
+        );
     }
 
     let cp0 = GiantFileCheckpoint {
@@ -257,7 +267,9 @@ fn multithreaded_resume_giant_file_remediation_and_corrupt_wal_tail() {
         findings_count: 4,
         epoch: 0,
     };
-    store.record_giant_file_checkpoint(&cp0).expect("record giant cp");
+    store
+        .record_giant_file_checkpoint(&cp0)
+        .expect("record giant cp");
     store
         .record_state_transition(ScanLifecycleState::Paused { epoch: 0 })
         .expect("record Paused");
@@ -278,10 +290,20 @@ fn multithreaded_resume_giant_file_remediation_and_corrupt_wal_tail() {
 
     write_epoch1_two_workers(&resumed, giant_id, &giant_uri, &giant_fp);
     for tid in 0..4 {
-        assert!(scan_dir.join("occ").join(format!("occ_e0_w{tid}.seg")).is_file());
+        assert!(
+            scan_dir
+                .join("occ")
+                .join(format!("occ_e0_w{tid}.seg"))
+                .is_file()
+        );
     }
     for tid in 0..2 {
-        assert!(scan_dir.join("occ").join(format!("occ_e1_w{tid}.seg")).is_file());
+        assert!(
+            scan_dir
+                .join("occ")
+                .join(format!("occ_e1_w{tid}.seg"))
+                .is_file()
+        );
     }
 
     let giant_refs = resumed.object_occ_refs(giant_id);
@@ -292,7 +314,10 @@ fn multithreaded_resume_giant_file_remediation_and_corrupt_wal_tail() {
         .read_object_findings(giant_id)
         .expect("read giant findings across epochs");
     assert_eq!(all_giant_findings.len(), 6);
-    let tags: BTreeSet<u8> = all_giant_findings.iter().map(|f| f.value_hmac.0[0]).collect();
+    let tags: BTreeSet<u8> = all_giant_findings
+        .iter()
+        .map(|f| f.value_hmac.0[0])
+        .collect();
     assert_eq!(tags, BTreeSet::from([0x10, 0x11, 0x12, 0x13, 0x20, 0x21]));
 
     let new_fp = make_fp(16 * MIB, 1_750_000_005_000, "dev1:9001");
@@ -307,9 +332,14 @@ fn multithreaded_resume_giant_file_remediation_and_corrupt_wal_tail() {
     // Append 17 corrupt bytes to ledger/wal.seg and delete index/
     let wal_path = scan_dir.join("ledger").join("wal.seg");
     let valid_len_before = fs::metadata(&wal_path).expect("wal metadata").len();
-    let mut wal_file = OpenOptions::new().append(true).open(&wal_path).expect("open wal");
+    let mut wal_file = OpenOptions::new()
+        .append(true)
+        .open(&wal_path)
+        .expect("open wal");
     wal_file
-        .write_all(&[0xDE, 0xAD, 0xBE, 0xEF, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13])
+        .write_all(&[
+            0xDE, 0xAD, 0xBE, 0xEF, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
+        ])
         .expect("append 17 corrupt bytes");
     wal_file.sync_all().expect("sync corrupt tail");
     drop(wal_file);
@@ -317,7 +347,10 @@ fn multithreaded_resume_giant_file_remediation_and_corrupt_wal_tail() {
 
     let ro = ScanStore::open_readonly(&scan_dir).expect("open_readonly");
     assert_eq!(ro.wal_truncated_bytes(), 17);
-    assert_eq!(fs::metadata(&wal_path).expect("wal len").len(), valid_len_before + 17);
+    assert_eq!(
+        fs::metadata(&wal_path).expect("wal len").len(),
+        valid_len_before + 17
+    );
     drop(ro);
 
     let repaired = ScanStore::open_for_resume(&scan_dir, make_governor(8 * MIB))
@@ -336,12 +369,22 @@ fn multithreaded_resume_giant_file_remediation_and_corrupt_wal_tail() {
     let wal_recs = repaired.wal_records().expect("wal records");
     let has_giant_ckpt = wal_recs.iter().any(|r| match r {
         WalRecord::ObjectCheckpoint { summary, occ_refs } if summary.object_id == giant_id => {
-            occ_refs.iter().map(|rf| rf.epoch).collect::<BTreeSet<u32>>() == BTreeSet::from([0, 1])
+            occ_refs
+                .iter()
+                .map(|rf| rf.epoch)
+                .collect::<BTreeSet<u32>>()
+                == BTreeSet::from([0, 1])
         }
         _ => false,
     });
-    assert!(has_giant_ckpt, "ObjectCheckpoint must preserve occ_refs from epochs 0 and 1");
-    assert_eq!(repaired.read_object_findings(giant_id).expect("read").len(), 6);
+    assert!(
+        has_giant_ckpt,
+        "ObjectCheckpoint must preserve occ_refs from epochs 0 and 1"
+    );
+    assert_eq!(
+        repaired.read_object_findings(giant_id).expect("read").len(),
+        6
+    );
     drop(repaired);
 
     let ro_after = ScanStore::open_readonly(&scan_dir).expect("open_readonly after repair");
@@ -351,8 +394,12 @@ fn multithreaded_resume_giant_file_remediation_and_corrupt_wal_tail() {
 #[test]
 fn crash_recovery_ignores_unpaused_giant_file_checkpoint_and_keeps_committed_objects() {
     let tmp = TempDir::new().expect("tempdir");
-    let store = ScanStore::create(tmp.path(), make_config([0x11; 32], 1_700_000_000), make_governor(4 * MIB))
-        .expect("create store");
+    let store = ScanStore::create(
+        tmp.path(),
+        make_config([0x11; 32], 1_700_000_000),
+        make_governor(4 * MIB),
+    )
+    .expect("create store");
     let scan_dir = store.scan_dir().to_path_buf();
 
     let mut writer = store.open_worker_writer(0).expect("open worker 0");
@@ -377,27 +424,43 @@ fn crash_recovery_ignores_unpaused_giant_file_checkpoint_and_keeps_committed_obj
         findings_count: 1,
         epoch: 0,
     };
-    store.record_giant_file_checkpoint(&crashed_cp).expect("record giant cp");
+    store
+        .record_giant_file_checkpoint(&crashed_cp)
+        .expect("record giant cp");
     drop(writer);
     drop(store);
 
     let resumed = ScanStore::open_for_resume(&scan_dir, make_governor(4 * MIB)).expect("resume");
     let rs = resumed.export_resume_state();
     assert!(rs.giant_checkpoints.is_empty());
-    assert_eq!(rs.completed_uris.get("file:///done_affected.txt"), Some(&ObjectStatus::Affected));
-    assert_eq!(rs.completed_uris.get("file:///done_clean.txt"), Some(&ObjectStatus::Clean));
+    assert_eq!(
+        rs.completed_uris.get("file:///done_affected.txt"),
+        Some(&ObjectStatus::Affected)
+    );
+    assert_eq!(
+        rs.completed_uris.get("file:///done_clean.txt"),
+        Some(&ObjectStatus::Clean)
+    );
 }
 
 #[test]
 fn multi_epoch_crash_rolls_back_to_prior_cleanly_paused_giant_checkpoint() {
     let tmp = TempDir::new().expect("tempdir");
-    let store = ScanStore::create(tmp.path(), make_config([0x12; 32], 1_700_000_000), make_governor(4 * MIB))
-        .expect("create store");
+    let store = ScanStore::create(
+        tmp.path(),
+        make_config([0x12; 32], 1_700_000_000),
+        make_governor(4 * MIB),
+    )
+    .expect("create store");
     let scan_dir = store.scan_dir().to_path_buf();
 
     let mut w0 = store.open_worker_writer(0).expect("open w0");
-    w0.emit_batch(FindingBatch::new(vec![make_finding(200, 0, 10, 0x33)], Vec::new(), Vec::new()))
-        .expect("emit");
+    w0.emit_batch(FindingBatch::new(
+        vec![make_finding(200, 0, 10, 0x33)],
+        Vec::new(),
+        Vec::new(),
+    ))
+    .expect("emit");
     w0.flush().expect("flush");
     let clean_cp = GiantFileCheckpoint {
         object_id: 200,
@@ -408,7 +471,9 @@ fn multi_epoch_crash_rolls_back_to_prior_cleanly_paused_giant_checkpoint() {
         findings_count: 1,
         epoch: 0,
     };
-    store.record_giant_file_checkpoint(&clean_cp).expect("record clean cp");
+    store
+        .record_giant_file_checkpoint(&clean_cp)
+        .expect("record clean cp");
     store
         .record_state_transition(ScanLifecycleState::Paused { epoch: 0 })
         .expect("pause cleanly");
@@ -417,8 +482,12 @@ fn multi_epoch_crash_rolls_back_to_prior_cleanly_paused_giant_checkpoint() {
 
     let epoch1 = ScanStore::open_for_resume(&scan_dir, make_governor(4 * MIB)).expect("resume 1");
     let mut w1 = epoch1.open_worker_writer(0).expect("open w0");
-    w1.emit_batch(FindingBatch::new(vec![make_finding(200, 0, 3 * MIB, 0x44)], Vec::new(), Vec::new()))
-        .expect("emit");
+    w1.emit_batch(FindingBatch::new(
+        vec![make_finding(200, 0, 3 * MIB, 0x44)],
+        Vec::new(),
+        Vec::new(),
+    ))
+    .expect("emit");
     w1.flush().expect("flush");
     let crashed_cp2 = GiantFileCheckpoint {
         object_id: 200,
@@ -429,14 +498,21 @@ fn multi_epoch_crash_rolls_back_to_prior_cleanly_paused_giant_checkpoint() {
         findings_count: 2,
         epoch: epoch1.epoch(),
     };
-    epoch1.record_giant_file_checkpoint(&crashed_cp2).expect("record cp before crash");
+    epoch1
+        .record_giant_file_checkpoint(&crashed_cp2)
+        .expect("record cp before crash");
     drop(w1);
     drop(epoch1);
 
     let recovered = ScanStore::open_for_resume(&scan_dir, make_governor(4 * MIB)).expect("recover");
     let rs = recovered.export_resume_state();
-    assert_eq!(rs.giant_checkpoints.get("file:///giant_two_epoch.bin"), Some(&clean_cp));
-    let findings = recovered.read_object_findings(200).expect("read rolled-back");
+    assert_eq!(
+        rs.giant_checkpoints.get("file:///giant_two_epoch.bin"),
+        Some(&clean_cp)
+    );
+    let findings = recovered
+        .read_object_findings(200)
+        .expect("read rolled-back");
     assert_eq!(findings.len(), 1);
     assert_eq!(findings[0].value_hmac.0[0], 0x33);
 }
@@ -460,7 +536,8 @@ fn discard_staged_object_drops_tier1_refs_before_and_after_flush() {
     writer.flush().expect("flush tier 1");
     store.discard_staged_object(50).expect("discard object 50");
 
-    let mut summary50 = ObjectScanSummary::new(50, "file:///escalated_50.pdf", ObjectStatus::Affected);
+    let mut summary50 =
+        ObjectScanSummary::new(50, "file:///escalated_50.pdf", ObjectStatus::Affected);
     summary50.occurrence_count = 1;
     writer
         .emit_batch(FindingBatch::new(
@@ -485,7 +562,8 @@ fn discard_staged_object_drops_tier1_refs_before_and_after_flush() {
         .expect("emit tier 1 un-flushed");
     store.discard_staged_object(51).expect("discard object 51");
 
-    let mut summary51 = ObjectScanSummary::new(51, "file:///escalated_51.pdf", ObjectStatus::Affected);
+    let mut summary51 =
+        ObjectScanSummary::new(51, "file:///escalated_51.pdf", ObjectStatus::Affected);
     summary51.occurrence_count = 1;
     writer
         .emit_batch(FindingBatch::new(
@@ -507,8 +585,8 @@ fn export_resume_state_and_incremental_baseline_contracts() {
     let gov = make_governor(4 * MIB);
     let plan_fp = [0x99; 32];
     let started_ns = 1_755_000_000_000;
-    let store = ScanStore::create(tmp.path(), make_config(plan_fp, started_ns), gov)
-        .expect("create store");
+    let store =
+        ScanStore::create(tmp.path(), make_config(plan_fp, started_ns), gov).expect("create store");
     let mut writer = store.open_worker_writer(0).expect("open worker 0");
 
     let fp_fast = make_fp(2048, 1_754_000_000_000, "dev1:10");
@@ -574,16 +652,25 @@ fn export_resume_state_and_incremental_baseline_contracts() {
     assert_eq!(baseline.baseline_started_at_ns, started_ns);
     assert_eq!(baseline.entries.len(), 3);
 
-    let e_fast = baseline.entries.get("file:///fast.txt").expect("fast entry");
+    let e_fast = baseline
+        .entries
+        .get("file:///fast.txt")
+        .expect("fast entry");
     assert_eq!(e_fast.source_fingerprint, fp_fast);
     assert!(e_fast.object_flags.contains(ObjectFlags::FAST_SCANNED));
     assert_eq!(e_fast.status, ObjectStatus::Clean);
 
-    let e_err = baseline.entries.get("file:///stalled.bin").expect("err entry");
+    let e_err = baseline
+        .entries
+        .get("file:///stalled.bin")
+        .expect("err entry");
     assert_eq!(e_err.source_fingerprint, fp_err);
     assert_eq!(e_err.status, ObjectStatus::Errored);
 
-    let e_skip = baseline.entries.get("file:///locked.pdf").expect("skip entry");
+    let e_skip = baseline
+        .entries
+        .get("file:///locked.pdf")
+        .expect("skip entry");
     assert_eq!(e_skip.source_fingerprint, fp_skip);
     assert_eq!(e_skip.status, ObjectStatus::Skipped);
 }
@@ -606,7 +693,9 @@ fn zstd_64kib_frame_buffering_and_multi_frame_filtering() {
         });
         findings.push(f);
     }
-    const { assert!(OCC_TARGET_FRAME_BYTES == 64 * 1024); }
+    const {
+        assert!(OCC_TARGET_FRAME_BYTES == 64 * 1024);
+    }
 
     let mut s100 = ObjectScanSummary::new(100, "file:///obj_100.json", ObjectStatus::Affected);
     s100.occurrence_count = 400;
@@ -638,8 +727,12 @@ fn backpressure_and_close_semantics() {
     let tmp = TempDir::new().expect("tempdir");
     // Tiny FindingsStream pool capacity (2 KiB)
     let gov = make_governor(2 * KIB);
-    let store = ScanStore::create(tmp.path(), make_config([0x55; 32], 1_700_000_000), Arc::clone(&gov))
-        .expect("create store");
+    let store = ScanStore::create(
+        tmp.path(),
+        make_config([0x55; 32], 1_700_000_000),
+        Arc::clone(&gov),
+    )
+    .expect("create store");
     let mut writer = store.open_worker_writer(0).expect("open worker 0");
 
     // Batch exceeding pool capacity returns BatchExceedsPoolCapacity
@@ -653,12 +746,8 @@ fn backpressure_and_close_semantics() {
     let held_lease = gov
         .try_acquire_lease(PoolKind::FindingsStream, 2 * KIB)
         .expect("acquire full pool");
-    let small = FindingBatch::new(
-        vec![make_finding(1, 0, 0, 1)],
-        Vec::new(),
-        Vec::new(),
-    )
-    .with_batch_bytes(512);
+    let small = FindingBatch::new(vec![make_finding(1, 0, 0, 1)], Vec::new(), Vec::new())
+        .with_batch_bytes(512);
     assert!(matches!(
         writer.try_emit_batch(small.clone()),
         Err(SinkError::BackpressureFull { .. })
@@ -666,7 +755,9 @@ fn backpressure_and_close_semantics() {
     drop(held_lease);
 
     // Now try_emit_batch succeeds
-    writer.try_emit_batch(small).expect("succeeds after release");
+    writer
+        .try_emit_batch(small)
+        .expect("succeeds after release");
 
     // Close wakes/rejects subsequent operations with SinkError::Closed
     store.close();
@@ -681,8 +772,12 @@ fn backpressure_and_close_semantics() {
 #[test]
 fn corrupt_wal_crc32c_payload_truncates_and_reopen_is_clean() {
     let tmp = TempDir::new().expect("tempdir");
-    let store = ScanStore::create(tmp.path(), make_config([0x66; 32], 1_700_000_000), make_governor(4 * MIB))
-        .expect("create store");
+    let store = ScanStore::create(
+        tmp.path(),
+        make_config([0x66; 32], 1_700_000_000),
+        make_governor(4 * MIB),
+    )
+    .expect("create store");
     let scan_dir = store.scan_dir().to_path_buf();
 
     let mut writer = store.open_worker_writer(0).expect("open w0");
@@ -706,9 +801,16 @@ fn corrupt_wal_crc32c_payload_truncates_and_reopen_is_clean() {
     let wrong_crc = crc32c::crc32c(payload) ^ 0x0000_0001;
     let payload_len = u32::try_from(payload.len()).expect("len fits u32");
     {
-        let mut wal_file = OpenOptions::new().append(true).open(&wal_path).expect("open wal");
-        wal_file.write_all(&payload_len.to_le_bytes()).expect("write len");
-        wal_file.write_all(&wrong_crc.to_le_bytes()).expect("write bad crc");
+        let mut wal_file = OpenOptions::new()
+            .append(true)
+            .open(&wal_path)
+            .expect("open wal");
+        wal_file
+            .write_all(&payload_len.to_le_bytes())
+            .expect("write len");
+        wal_file
+            .write_all(&wrong_crc.to_le_bytes())
+            .expect("write bad crc");
         wal_file.write_all(payload).expect("write payload");
         wal_file.sync_all().expect("sync");
     }
@@ -721,7 +823,10 @@ fn corrupt_wal_crc32c_payload_truncates_and_reopen_is_clean() {
 
     let repaired = ScanStore::open_for_resume(&scan_dir, make_governor(4 * MIB)).expect("resume");
     assert_eq!(repaired.wal_truncated_bytes(), expected_corrupt_bytes);
-    assert_eq!(repaired.read_object_findings(1).expect("read obj 1").len(), 1);
+    assert_eq!(
+        repaired.read_object_findings(1).expect("read obj 1").len(),
+        1
+    );
     drop(repaired);
 
     let ro_after = ScanStore::open_readonly(&scan_dir).expect("open_readonly after truncation");
@@ -759,8 +864,12 @@ fn scan_ulid_validation_and_collision_rejection() {
 #[test]
 fn mismatched_paused_epoch_does_not_commit_giant_checkpoint() {
     let tmp = TempDir::new().expect("tempdir");
-    let store = ScanStore::create(tmp.path(), make_config([0x88; 32], 1_700_000_000), make_governor(4 * MIB))
-        .expect("create");
+    let store = ScanStore::create(
+        tmp.path(),
+        make_config([0x88; 32], 1_700_000_000),
+        make_governor(4 * MIB),
+    )
+    .expect("create");
     let scan_dir = store.scan_dir().to_path_buf();
 
     let cp = GiantFileCheckpoint {
@@ -772,7 +881,9 @@ fn mismatched_paused_epoch_does_not_commit_giant_checkpoint() {
         findings_count: 0,
         epoch: 0,
     };
-    store.record_giant_file_checkpoint(&cp).expect("record giant cp");
+    store
+        .record_giant_file_checkpoint(&cp)
+        .expect("record giant cp");
     // Wrong epoch in Paused state transition must not promote epoch 0's pending checkpoint
     store
         .record_state_transition(ScanLifecycleState::Paused { epoch: 99 })

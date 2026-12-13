@@ -32,7 +32,10 @@ const fn include_status(status: ObjectStatus, options: DiffOptions) -> bool {
     }
 }
 
-fn collect_paths(snapshot: &IndexSnapshot, options: DiffOptions) -> BTreeMap<&str, PathSnapshotRow> {
+fn collect_paths(
+    snapshot: &IndexSnapshot,
+    options: DiffOptions,
+) -> BTreeMap<&str, PathSnapshotRow> {
     let mut map = BTreeMap::new();
     for (_, seg) in snapshot.iter_segments() {
         for local in 0..seg.len() {

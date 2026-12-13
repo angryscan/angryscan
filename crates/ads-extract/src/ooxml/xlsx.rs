@@ -520,7 +520,11 @@ impl SstXmlParser {
 }
 
 #[cfg(unix)]
-fn read_exact_file_at(file: &File, mut offset: u64, mut buf: &mut [u8]) -> Result<(), ExtractError> {
+fn read_exact_file_at(
+    file: &File,
+    mut offset: u64,
+    mut buf: &mut [u8],
+) -> Result<(), ExtractError> {
     use std::os::unix::fs::FileExt;
     while !buf.is_empty() {
         match file.read_at(buf, offset) {
@@ -541,11 +545,7 @@ fn read_exact_file_at(file: &File, mut offset: u64, mut buf: &mut [u8]) -> Resul
 }
 
 #[cfg(not(unix))]
-fn read_exact_file_at(
-    file: &Mutex<File>,
-    offset: u64,
-    buf: &mut [u8],
-) -> Result<(), ExtractError> {
+fn read_exact_file_at(file: &Mutex<File>, offset: u64, buf: &mut [u8]) -> Result<(), ExtractError> {
     use std::io::{Seek, SeekFrom};
     let mut guard = file.lock().unwrap_or_else(PoisonError::into_inner);
     guard.seek(SeekFrom::Start(offset))?;
@@ -952,7 +952,10 @@ fn normalize_xl_target(raw: &str) -> String {
 
 enum ParallelSheetMsg {
     Batch(Vec<OwnedRecordField>),
-    SheetDone { compressed_size: u64, truncated: bool },
+    SheetDone {
+        compressed_size: u64,
+        truncated: bool,
+    },
 }
 
 enum SheetExtractOutcome {
@@ -1265,8 +1268,8 @@ impl<'a> XlsxSheetState<'a> {
                 self.in_row = true;
                 self.row_cells.clear();
                 self.cur_col = 0;
-                self.cur_row =
-                    parse_row_attr(start, decoder)?.unwrap_or_else(|| self.cur_row.saturating_add(1));
+                self.cur_row = parse_row_attr(start, decoder)?
+                    .unwrap_or_else(|| self.cur_row.saturating_add(1));
             }
             b"c" if self.in_row => {
                 self.in_cell = true;

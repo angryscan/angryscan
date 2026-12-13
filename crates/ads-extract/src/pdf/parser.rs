@@ -103,7 +103,9 @@ impl<'a> PdfSource<'a> {
         if offset >= total || max_len == 0 {
             return Ok(Cow::Borrowed(&[]));
         }
-        let avail = usize::try_from(total - offset).unwrap_or(usize::MAX).min(max_len);
+        let avail = usize::try_from(total - offset)
+            .unwrap_or(usize::MAX)
+            .min(max_len);
         match self {
             Self::Slice(s) => {
                 let start = usize::try_from(offset).unwrap_or(s.len());
@@ -164,7 +166,9 @@ impl Read for PdfSliceReader<'_, '_> {
             return Ok(0);
         }
         let remaining = self.end - self.pos;
-        let max_len = usize::try_from(remaining).unwrap_or(usize::MAX).min(buf.len());
+        let max_len = usize::try_from(remaining)
+            .unwrap_or(usize::MAX)
+            .min(buf.len());
         match self.source.read_at(self.pos, &mut buf[..max_len]) {
             Ok(n) => {
                 if n > max_len {
@@ -410,8 +414,7 @@ impl<'src, 'a> PdfDocument<'src, 'a> {
         for (id, entry) in parsed.entries {
             rev_map.insert(id, entry);
         }
-        if let Some(xref_stm_off) = dict_get(&parsed.trailer, b"XRefStm").and_then(PdfObj::as_int)
-        {
+        if let Some(xref_stm_off) = dict_get(&parsed.trailer, b"XRefStm").and_then(PdfObj::as_int) {
             let stm_off = u64::try_from(xref_stm_off).map_err(|_| {
                 PdfFail::Escalate(EscalateReason::CorruptStructure(String::from(
                     "negative /XRefStm offset",
@@ -663,11 +666,13 @@ impl<'src, 'a> PdfDocument<'src, 'a> {
             )));
         };
 
-        let n_val = dict_get(&dict, b"N").and_then(PdfObj::as_int).ok_or_else(|| {
-            PdfFail::Escalate(EscalateReason::CorruptStructure(String::from(
-                "/ObjStm missing /N",
-            )))
-        })?;
+        let n_val = dict_get(&dict, b"N")
+            .and_then(PdfObj::as_int)
+            .ok_or_else(|| {
+                PdfFail::Escalate(EscalateReason::CorruptStructure(String::from(
+                    "/ObjStm missing /N",
+                )))
+            })?;
         let first_val = dict_get(&dict, b"First")
             .and_then(PdfObj::as_int)
             .ok_or_else(|| {
@@ -984,8 +989,8 @@ impl<'src, 'a> PdfDocument<'src, 'a> {
         quota: &ContainerQuotaState,
         ctx: &ExtractContext<'_>,
     ) -> Result<Option<PngPredictorParms>, PdfFail> {
-        let predictor = resolve_optional_int(self, dict, b"Predictor", "Predictor", quota, ctx)?
-            .unwrap_or(1);
+        let predictor =
+            resolve_optional_int(self, dict, b"Predictor", "Predictor", quota, ctx)?.unwrap_or(1);
         if predictor == 1 {
             return Ok(None);
         }
@@ -1316,17 +1321,16 @@ pub(crate) enum ParseIncomplete {
     Corrupt(String),
 }
 
-fn try_parse_classic_xref(
-    data: &[u8],
-    at_eof: bool,
-) -> Result<ClassicXrefParsed, ParseIncomplete> {
+fn try_parse_classic_xref(data: &[u8], at_eof: bool) -> Result<ClassicXrefParsed, ParseIncomplete> {
     let mut pos = 0usize;
     skip_ws_and_comments(data, &mut pos);
     if !at_eof && data.len().saturating_sub(pos) < 4 {
         return Err(ParseIncomplete::NeedMore);
     }
     if !data[pos..].starts_with(b"xref") {
-        return Err(ParseIncomplete::Corrupt(String::from("missing xref keyword")));
+        return Err(ParseIncomplete::Corrupt(String::from(
+            "missing xref keyword",
+        )));
     }
     pos += 4;
     skip_ws_and_comments(data, &mut pos);
@@ -1352,7 +1356,11 @@ fn try_parse_classic_xref(
             Some(v) if at_eof || pos < data.len() => v,
             Some(_) => return Err(ParseIncomplete::NeedMore),
             None if !at_eof && pos >= data.len() => return Err(ParseIncomplete::NeedMore),
-            None => return Err(ParseIncomplete::Corrupt(String::from("invalid xref start id"))),
+            None => {
+                return Err(ParseIncomplete::Corrupt(String::from(
+                    "invalid xref start id",
+                )));
+            }
         };
         let count = match parse_u32_token(data, &mut pos) {
             Some(v) if at_eof || pos < data.len() => v,
@@ -1419,7 +1427,11 @@ fn try_parse_indirect_object(
         Some(v) if at_eof || pos < data.len() => v,
         Some(_) => return Err(ParseIncomplete::NeedMore),
         None if !at_eof && pos >= data.len() => return Err(ParseIncomplete::NeedMore),
-        None => return Err(ParseIncomplete::Corrupt(String::from("expected object number"))),
+        None => {
+            return Err(ParseIncomplete::Corrupt(String::from(
+                "expected object number",
+            )));
+        }
     };
     let _gen_num = match parse_u16_token(data, &mut pos) {
         Some(v) if at_eof || pos < data.len() => v,
@@ -1638,8 +1650,14 @@ fn parse_name_bounded(
             return Ok(out);
         }
         if b == b'#' {
-            let h1 = data.get(*pos + 1).copied().ok_or(ParseIncomplete::NeedMore)?;
-            let h2 = data.get(*pos + 2).copied().ok_or(ParseIncomplete::NeedMore)?;
+            let h1 = data
+                .get(*pos + 1)
+                .copied()
+                .ok_or(ParseIncomplete::NeedMore)?;
+            let h2 = data
+                .get(*pos + 2)
+                .copied()
+                .ok_or(ParseIncomplete::NeedMore)?;
             if let (Some(v1), Some(v2)) = (hex_val(h1), hex_val(h2)) {
                 out.push((v1 << 4) | v2);
                 *pos += 3;

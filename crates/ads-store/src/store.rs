@@ -91,7 +91,12 @@ impl ScanStore {
         config: ScanStoreConfig,
         governor: Arc<MemoryGovernor>,
     ) -> Result<Self, SinkError> {
-        Self::create_with_telemetry(root_dir, config, governor, Arc::new(TelemetryTracker::new()))
+        Self::create_with_telemetry(
+            root_dir,
+            config,
+            governor,
+            Arc::new(TelemetryTracker::new()),
+        )
     }
 
     /// Creates a new scan store sharing an existing [`TelemetryTracker`].
@@ -261,11 +266,7 @@ impl ScanStore {
         scan_dir: impl AsRef<Path>,
         governor: Arc<MemoryGovernor>,
     ) -> Result<Self, SinkError> {
-        Self::open_for_resume_with_telemetry(
-            scan_dir,
-            governor,
-            Arc::new(TelemetryTracker::new()),
-        )
+        Self::open_for_resume_with_telemetry(scan_dir, governor, Arc::new(TelemetryTracker::new()))
     }
 
     /// Opens an existing scan directory for resume, sharing an existing [`TelemetryTracker`].
@@ -665,7 +666,10 @@ impl ScanStore {
             })?;
             wal.sync()?;
 
-            if let ScanLifecycleState::Paused { epoch: paused_epoch } = state {
+            if let ScanLifecycleState::Paused {
+                epoch: paused_epoch,
+            } = state
+            {
                 runtime.promote_paused_giant(paused_epoch);
             } else if matches!(state, ScanLifecycleState::Completed) {
                 runtime.saw_completed_in_wal = true;
@@ -716,9 +720,8 @@ impl ResultSink for ScanStore {
         worker_id: usize,
     ) -> Result<Box<dyn WorkerResultWriter>, SinkError> {
         let _ = self.inner.ensure_writable()?;
-        let worker_id_u16 = u16::try_from(worker_id).map_err(|_| {
-            SinkError::Io(format!("worker_id {worker_id} exceeds u16::MAX"))
-        })?;
+        let worker_id_u16 = u16::try_from(worker_id)
+            .map_err(|_| SinkError::Io(format!("worker_id {worker_id} exceeds u16::MAX")))?;
         let epoch = self.epoch();
         let segment = OccSegmentWriter::new(
             &self.inner.occ_dir,
@@ -770,7 +773,10 @@ impl ResultSink for ScanStore {
                 .runtime
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            (runtime.object_checkpoint_count, runtime.saw_completed_in_wal)
+            (
+                runtime.object_checkpoint_count,
+                runtime.saw_completed_in_wal,
+            )
         };
 
         let intact = verify_distinct_store_intact(&self.inner.distinct_dir);

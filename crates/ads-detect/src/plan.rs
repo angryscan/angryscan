@@ -999,7 +999,8 @@ pub fn scan_text_striped_with_profile(
     let window_count = windows.len();
     for (idx, window) in windows.iter().enumerate() {
         let window_text = &text[window.window_start..window.window_end];
-        let core_range = (window.core_start - window.window_start)..(window.core_end - window.window_start);
+        let core_range =
+            (window.core_start - window.window_start)..(window.core_end - window.window_start);
         collect_window_text_candidates(
             plan,
             scratch,

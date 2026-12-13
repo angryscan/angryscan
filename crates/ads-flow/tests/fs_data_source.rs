@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use ads_flow::{
-    DataSource, DataSourceError, DiscoveredObject, DiscoveryEvent, FsDataSource,
-    FsDiscoveryConfig, FsFileReader, OpenedObject, RandomAccessSource, normalize_windows_long_path,
+    DataSource, DataSourceError, DiscoveredObject, DiscoveryEvent, FsDataSource, FsDiscoveryConfig,
+    FsFileReader, OpenedObject, RandomAccessSource, normalize_windows_long_path,
 };
 use ads_sink::{ErrorKind, SkipReason};
 use tempfile::TempDir;
@@ -62,7 +62,11 @@ fn fs_discovery_filters_globs_and_size_bounds() {
 
     let (objects, skipped, errors) = collect_discovery(&source).expect("discover");
     assert!(errors.is_empty(), "unexpected errors: {errors:?}");
-    assert_eq!(objects.len(), 1, "expected only src/lib.rs, got {objects:?}");
+    assert_eq!(
+        objects.len(),
+        1,
+        "expected only src/lib.rs, got {objects:?}"
+    );
     assert_eq!(objects[0].file_name.as_deref(), Some("lib.rs"));
     assert_eq!(objects[0].extension.as_deref(), Some("rs"));
     assert_eq!(objects[0].total_bytes, 120);
@@ -70,7 +74,11 @@ fn fs_discovery_filters_globs_and_size_bounds() {
 
     // `.git/` directory skipped as 1 entry (without descending into its 2 files)
     // + `tiny.rs` (5 bytes) + `huge.rs` (500 bytes) + `notes.txt` (100 bytes) = 4
-    assert_eq!(skipped.len(), 4, "expected 4 skipped entries, got {skipped:?}");
+    assert_eq!(
+        skipped.len(),
+        4,
+        "expected 4 skipped entries, got {skipped:?}"
+    );
     assert!(
         skipped
             .iter()
@@ -163,7 +171,9 @@ fn fs_discovery_skips_unix_fifo_before_open() {
     };
     let cfg = FsDiscoveryConfig::new(vec![root.to_path_buf()]);
     let source = FsDataSource::new(cfg).unwrap();
-    let err = source.open(&forged_fifo).expect_err("open on FIFO must fail");
+    let err = source
+        .open(&forged_fifo)
+        .expect_err("open on FIFO must fail");
     assert_eq!(err.to_error_kind(), Some(ErrorKind::Io));
 
     // F4 regression: direct FsFileReader::open() on FIFO must fail pre-open without hanging.
@@ -256,11 +266,15 @@ fn fs_discovery_permission_denied_emits_error_without_aborting_scan() {
         let (objects, _skipped, errors) = collect_discovery(&source).unwrap();
 
         assert!(
-            objects.iter().any(|o| o.file_name.as_deref() == Some("good.txt")),
+            objects
+                .iter()
+                .any(|o| o.file_name.as_deref() == Some("good.txt")),
             "good.txt should still be discovered: {objects:?}"
         );
         assert!(
-            errors.iter().any(|(_, kind)| *kind == ErrorKind::PermissionDenied),
+            errors
+                .iter()
+                .any(|(_, kind)| *kind == ErrorKind::PermissionDenied),
             "expected PermissionDenied discovery error, got {errors:?}"
         );
 
@@ -281,7 +295,10 @@ fn fs_discovery_permission_denied_emits_error_without_aborting_scan() {
 fn windows_long_path_normalization_and_deep_tempdir() {
     // 1. Short drive path (< 248 chars) stays unchanged
     let short = Path::new(r"C:\short\file.txt");
-    assert_eq!(normalize_windows_long_path(short), PathBuf::from(r"C:\short\file.txt"));
+    assert_eq!(
+        normalize_windows_long_path(short),
+        PathBuf::from(r"C:\short\file.txt")
+    );
 
     // 2. Long drive path (>= 248 chars) gets `\\?\`
     let segment = "a".repeat(250);
@@ -328,7 +345,8 @@ fn windows_long_path_normalization_and_deep_tempdir() {
     let (objects, _, errors) = collect_discovery(&source).unwrap();
     assert_eq!(errors, []);
     assert_eq!(objects.len(), 1);
-    let OpenedObject::RandomAccess(reader) = source.open(&objects[0]).expect("open deep path") else {
+    let OpenedObject::RandomAccess(reader) = source.open(&objects[0]).expect("open deep path")
+    else {
         panic!("expected RandomAccess");
     };
     let mut buf = vec![0u8; usize::try_from(reader.len()).unwrap()];
@@ -430,7 +448,10 @@ fn posix_backslash_filename_and_double_slash_path_are_not_corrupted() {
     assert_eq!(reader.len(), 10);
 
     // F3 check: `//...` >= 248 chars on POSIX stays untouched in FsFileReader::open (doesn't turn into `\\?\UNC\`).
-    let double_slash = PathBuf::from(format!("//{}", deep_c.to_string_lossy().trim_start_matches('/')));
+    let double_slash = PathBuf::from(format!(
+        "//{}",
+        deep_c.to_string_lossy().trim_start_matches('/')
+    ));
     let reader_ds = FsFileReader::open(&double_slash).expect("open double-slash POSIX path");
     assert_eq!(reader_ds.len(), 10);
 }
@@ -532,5 +553,9 @@ fn fs_discovery_one_file_system_skips_cross_device_file_symlink() {
     let src_multi_fs = FsDataSource::new(cfg_multi_fs).unwrap();
     let (objs_multi, _, errors_multi) = collect_discovery(&src_multi_fs).unwrap();
     assert_eq!(errors_multi, []);
-    assert_eq!(objs_multi.len(), 2, "expected both files when one_file_system=false");
+    assert_eq!(
+        objs_multi.len(),
+        2,
+        "expected both files when one_file_system=false"
+    );
 }

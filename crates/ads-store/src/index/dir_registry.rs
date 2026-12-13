@@ -43,7 +43,9 @@ impl DirCounters {
     fn add_object(&mut self, status: ObjectStatus, total_bytes: u64, total_findings: u64) {
         self.total_objects = self.total_objects.saturating_add(1);
         match status {
-            ObjectStatus::Affected => self.affected_objects = self.affected_objects.saturating_add(1),
+            ObjectStatus::Affected => {
+                self.affected_objects = self.affected_objects.saturating_add(1);
+            }
             ObjectStatus::Clean => self.clean_objects = self.clean_objects.saturating_add(1),
             ObjectStatus::Skipped => self.skipped_objects = self.skipped_objects.saturating_add(1),
             ObjectStatus::Errored => self.errored_objects = self.errored_objects.saturating_add(1),
@@ -112,7 +114,9 @@ impl DirNode {
     fn add_subtree(&mut self, status: ObjectStatus, total_bytes: u64, total_findings: u64) {
         self.total_objects = self.total_objects.saturating_add(1);
         match status {
-            ObjectStatus::Affected => self.affected_objects = self.affected_objects.saturating_add(1),
+            ObjectStatus::Affected => {
+                self.affected_objects = self.affected_objects.saturating_add(1);
+            }
             ObjectStatus::Clean => self.clean_objects = self.clean_objects.saturating_add(1),
             ObjectStatus::Skipped => self.skipped_objects = self.skipped_objects.saturating_add(1),
             ObjectStatus::Errored => self.errored_objects = self.errored_objects.saturating_add(1),
@@ -406,7 +410,9 @@ impl DirRegistry {
         let mut header = [0u8; DIR_REGISTRY_HEADER_LEN];
         reader.read_exact(&mut header)?;
         if &header[0..8] != DIR_REGISTRY_MAGIC {
-            return Err(SinkError::Io(String::from("invalid dir_registry.bin magic")));
+            return Err(SinkError::Io(String::from(
+                "invalid dir_registry.bin magic",
+            )));
         }
         let version = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
         if version != DIR_REGISTRY_VERSION {
@@ -460,7 +466,9 @@ impl DirRegistry {
                 };
                 child_lookup.insert((pid, lookup_key), node.dir_id);
             }
-            path_lookup.entry(node.full_path.clone()).or_insert(node.dir_id);
+            path_lookup
+                .entry(node.full_path.clone())
+                .or_insert(node.dir_id);
         }
 
         Ok((
@@ -634,7 +642,8 @@ fn split_uri_to_dir_segments(uri: &str) -> Vec<(String, String)> {
         let local = strip_windows_extended_prefix(local);
         // Handle `file:///C:/...` -> `C:/...`
         let b = local.as_bytes();
-        let trimmed = if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+        let trimmed = if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':'
+        {
             &local[1..]
         } else {
             local.as_ref()

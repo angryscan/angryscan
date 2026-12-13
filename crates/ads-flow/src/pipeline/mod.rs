@@ -19,12 +19,12 @@ use ads_sink::{
 use ads_types::{ObjectFlags, ReadPlan};
 use crossbeam_channel::bounded;
 
+use config::PipelineShared;
 pub use config::{
     DEFAULT_ACTIVE_TELEMETRY_THRESHOLD_BYTES, DEFAULT_IO_THREADS, DEFAULT_QUEUE_CAPACITY,
     DEFAULT_STRIPE_SIZE_BYTES, DEFAULT_STRIPE_SPLIT_THRESHOLD_BYTES, PipelineConfig, PipelineError,
     PipelineRunReport,
 };
-use config::PipelineShared;
 use extract_sink::process_cpu_task;
 use striping::finalize_paused_from_drain;
 use workers::{
@@ -350,23 +350,16 @@ fn handle_sync_discovery_event(
                 } => (object_id, resume_giant),
             };
             shared.telemetry.record_selected(object.total_bytes);
-            let task = match prepare_object(
-                object_id,
-                object,
-                resume_giant,
-                source,
-                shared,
-                false,
-                0,
-            ) {
-                Ok(Some(PreparedTaskBatch::Single(task))) => *task,
-                Ok(Some(PreparedTaskBatch::Striped { .. })) => unreachable!(),
-                Ok(None) => return false,
-                Err(err) => {
-                    shared.record_fatal_error(err);
-                    return false;
-                }
-            };
+            let task =
+                match prepare_object(object_id, object, resume_giant, source, shared, false, 0) {
+                    Ok(Some(PreparedTaskBatch::Single(task))) => *task,
+                    Ok(Some(PreparedTaskBatch::Striped { .. })) => unreachable!(),
+                    Ok(None) => return false,
+                    Err(err) => {
+                        shared.record_fatal_error(err);
+                        return false;
+                    }
+                };
             run_sync_task(
                 task,
                 shared,
@@ -617,8 +610,7 @@ fn finalize_paused_multithreaded(
     if !unfinished.is_empty() {
         let mut drain_writer = shared.sink.open_worker_writer(0)?;
         for state in unfinished {
-            let (objs, finds) =
-                finalize_paused_from_drain(&state, shared, drain_writer.as_mut())?;
+            let (objs, finds) = finalize_paused_from_drain(&state, shared, drain_writer.as_mut())?;
             *total_objects = total_objects.saturating_add(objs);
             *total_findings = total_findings.saturating_add(finds);
         }

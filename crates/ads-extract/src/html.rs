@@ -139,8 +139,8 @@ impl FormatExtractor for HtmlExtractor {
         html_emitter.naively_switch_states(true);
         let tokenizer = Tokenizer::new_with_emitter(IoReader::new(utf8_reader), html_emitter);
 
-        let raw_utf8_offset = (encoding == TextEncoding::Utf8)
-            .then_some(u64::try_from(bom_len).unwrap_or(0));
+        let raw_utf8_offset =
+            (encoding == TextEncoding::Utf8).then_some(u64::try_from(bom_len).unwrap_or(0));
         let mut extractor_state = HtmlExtractState::new(emitter, raw_utf8_offset);
         let mut progress = ProgressTracker::new();
 
@@ -180,8 +180,11 @@ impl FormatExtractor for HtmlExtractor {
         let estimated = allow_truncated && shared.borrow().hit_byte_cap;
         progress.flush(
             final_bytes,
-            (extractor_state.total_table_rows > 0)
-                .then_some((StructuralUnit::Rows, extractor_state.total_table_rows, None)),
+            (extractor_state.total_table_rows > 0).then_some((
+                StructuralUnit::Rows,
+                extractor_state.total_table_rows,
+                None,
+            )),
             extractor_state.emitter,
         )?;
 
@@ -828,8 +831,7 @@ impl<'a, 'b> HtmlExtractState<'a, 'b> {
                 self.total_table_rows = self.total_table_rows.saturating_add(1);
             }
             total_rows = self.total_table_rows;
-            emit_progress =
-                !fields_to_emit.is_empty() && total_rows % PROGRESS_ROW_INTERVAL == 0;
+            emit_progress = !fields_to_emit.is_empty() && total_rows % PROGRESS_ROW_INTERVAL == 0;
         }
 
         if let Some((joined, loc)) = pending_text_chunk {

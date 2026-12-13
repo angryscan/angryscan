@@ -73,7 +73,11 @@ struct RandomAccessSliceReader {
 }
 
 impl RandomAccessSliceReader {
-    fn new(source: Arc<dyn RandomAccessSource>, start: u64, len: u64) -> Result<Self, ExtractError> {
+    fn new(
+        source: Arc<dyn RandomAccessSource>,
+        start: u64,
+        len: u64,
+    ) -> Result<Self, ExtractError> {
         let end = start
             .checked_add(len)
             .ok_or_else(|| ExtractError::Corrupt(String::from("ZIP entry byte range overflow")))?;
@@ -93,7 +97,9 @@ impl io::Read for RandomAccessSliceReader {
             return Ok(0);
         }
         let remaining = self.end - self.pos;
-        let max_len = usize::try_from(remaining).unwrap_or(usize::MAX).min(buf.len());
+        let max_len = usize::try_from(remaining)
+            .unwrap_or(usize::MAX)
+            .min(buf.len());
         match self.source.read_at(self.pos, &mut buf[..max_len]) {
             Ok(n) => {
                 if n > max_len {
@@ -303,8 +309,11 @@ impl ZipArchive {
                 entry.name
             )));
         }
-        let slice_reader =
-            RandomAccessSliceReader::new(Arc::clone(&self.source), entry.data_start, entry.compressed_size)?;
+        let slice_reader = RandomAccessSliceReader::new(
+            Arc::clone(&self.source),
+            entry.data_start,
+            entry.compressed_size,
+        )?;
         let counter = Arc::clone(&slice_reader.compressed_bytes_read);
         let io_error = Arc::clone(&slice_reader.io_error);
         let decoder = match entry.compression_method {
@@ -376,9 +385,8 @@ struct EocdRecord {
 
 fn locate_eocd(source: &dyn RandomAccessSource, file_len: u64) -> Result<EocdRecord, ExtractError> {
     let tail_start = file_len.saturating_sub(MAX_EOCD_SEARCH_BYTES);
-    let tail_len = usize::try_from(file_len - tail_start).map_err(|_| {
-        ExtractError::Corrupt(String::from("ZIP EOCD search window exceeds usize"))
-    })?;
+    let tail_len = usize::try_from(file_len - tail_start)
+        .map_err(|_| ExtractError::Corrupt(String::from("ZIP EOCD search window exceeds usize")))?;
     let mut tail = vec![0u8; tail_len];
     source.read_exact_at(tail_start, &mut tail)?;
 
@@ -557,9 +565,8 @@ fn parse_central_directory_streaming(
     limits: AntiBombLimits,
     cancel: Option<CancelToken<'_>>,
 ) -> Result<Vec<ZipEntryMeta>, ExtractError> {
-    let count_usize = usize::try_from(total_entries).map_err(|_| {
-        ExtractError::Corrupt(String::from("ZIP entry count exceeds usize"))
-    })?;
+    let count_usize = usize::try_from(total_entries)
+        .map_err(|_| ExtractError::Corrupt(String::from("ZIP entry count exceeds usize")))?;
     let mut entries = Vec::with_capacity(count_usize.min(INITIAL_ENTRIES_CAP));
     let mut cd = CdWindowReader::new(source, cd_offset, cd_end);
 
@@ -587,12 +594,19 @@ fn parse_central_directory_streaming(
         let lfh_offset_32 = read_u32_le(header, 42)?;
 
         let var_len = name_len + extra_len + comment_len;
-        let var_bytes = cd.read_slice(var_len, "truncated ZIP Central Directory variable fields")?;
+        let var_bytes =
+            cd.read_slice(var_len, "truncated ZIP Central Directory variable fields")?;
         let name_bytes = &var_bytes[..name_len];
         let extra_bytes = &var_bytes[name_len..name_len + extra_len];
 
         let (uncompressed_size, compressed_size, local_header_offset, disk_start) =
-            resolve_cd_zip64_extra(extra_bytes, uncomp_32, comp_32, lfh_offset_32, disk_start_16)?;
+            resolve_cd_zip64_extra(
+                extra_bytes,
+                uncomp_32,
+                comp_32,
+                lfh_offset_32,
+                disk_start_16,
+            )?;
 
         if disk_start != 0 {
             return Err(ExtractError::Corrupt(String::from(

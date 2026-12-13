@@ -39,10 +39,7 @@ pub struct AttemptEmitter<'a> {
 impl<'a> AttemptEmitter<'a> {
     /// Creates a fresh uncommitted [`AttemptEmitter`] bound to `sink` and an optional `active_handle`.
     #[must_use]
-    pub fn new(
-        sink: &'a mut dyn ExtractSink,
-        active_handle: Option<ActiveObjectHandle>,
-    ) -> Self {
+    pub fn new(sink: &'a mut dyn ExtractSink, active_handle: Option<ActiveObjectHandle>) -> Self {
         Self {
             sink,
             active_handle,

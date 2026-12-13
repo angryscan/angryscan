@@ -235,7 +235,11 @@ impl FindingRecord {
             .saturating_add(segment_bytes)
             .saturating_add(self.detector_key.len() as u64)
             .saturating_add(self.raw_value.as_ref().map_or(0, |s| s.len() as u64))
-            .saturating_add(self.sanitized_context.as_ref().map_or(0, |s| s.len() as u64))
+            .saturating_add(
+                self.sanitized_context
+                    .as_ref()
+                    .map_or(0, |s| s.len() as u64),
+            )
     }
 }
 

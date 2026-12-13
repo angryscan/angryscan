@@ -57,11 +57,7 @@ pub struct ExtractorCapabilities {
 impl ExtractorCapabilities {
     /// Creates an [`ExtractorCapabilities`] with default flags and priority `100`.
     #[must_use]
-    pub fn new(
-        id: impl Into<String>,
-        format_name: impl Into<String>,
-        tier: ExtractorTier,
-    ) -> Self {
+    pub fn new(id: impl Into<String>, format_name: impl Into<String>, tier: ExtractorTier) -> Self {
         Self {
             id: id.into(),
             format_name: format_name.into(),

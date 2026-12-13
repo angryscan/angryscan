@@ -22,8 +22,7 @@ use ads_extract::{
 };
 use ads_mask::{MaskConfig, MaskStrategy};
 use ads_mem::{
-    AntiBombLimits, MemoryGovernor, MemoryPlan, MemoryProfile, PoolCapacities, PoolKind,
-    QuotaError,
+    AntiBombLimits, MemoryGovernor, MemoryPlan, MemoryProfile, PoolCapacities, PoolKind, QuotaError,
 };
 use ads_pack::{
     ADSPACK_MAGIC, Pack, PackLoadLimits, RecognizerSpec, ScoringConfig, TrustStore,
@@ -85,7 +84,11 @@ impl ExtractSink for CapturingSink {
     }
 }
 
-fn governor_with_slots(slots: usize, container_state_bytes: u64, limits: AntiBombLimits) -> Arc<MemoryGovernor> {
+fn governor_with_slots(
+    slots: usize,
+    container_state_bytes: u64,
+    limits: AntiBombLimits,
+) -> Arc<MemoryGovernor> {
     let plan = MemoryPlan {
         profile: MemoryProfile::Balanced,
         host_ram_bytes: 64 * 1024 * 1024,
@@ -476,7 +479,10 @@ fn encode_bzip2_single_block(input: &[u8]) -> Vec<u8> {
         return bw.finish();
     }
 
-    assert!(input.len() < 800_000, "test encoder supports single block <= 800KB");
+    assert!(
+        input.len() < 800_000,
+        "test encoder supports single block <= 800KB"
+    );
 
     // Step 1: Initial RLE (runs of >=4 identical bytes)
     let mut rle1 = Vec::with_capacity(input.len());
@@ -515,10 +521,7 @@ fn encode_bzip2_single_block(input: &[u8]) -> Vec<u8> {
         std::cmp::Ordering::Equal
     });
     let orig_ptr = indices.iter().position(|&idx| idx == 0).unwrap() as u32;
-    let bwt: Vec<u8> = indices
-        .iter()
-        .map(|&idx| rle1[(idx + n - 1) % n])
-        .collect();
+    let bwt: Vec<u8> = indices.iter().map(|&idx| rle1[(idx + n - 1) % n]).collect();
 
     // Step 3: MTF + Zero-run encoding (RUNA=0, RUNB=1, byte+1 for 1..=255, EOB=alpha_size-1)
     let mut in_use = [false; 256];
@@ -701,8 +704,7 @@ fn zip_overlap_bomb_zbsm_rejected_before_decompression() {
     zip[lfh_b_off as usize..lfh_b_off as usize + 4].copy_from_slice(&0x0403_4B50u32.to_le_bytes());
     zip[lfh_b_off as usize + 4..lfh_b_off as usize + 6].copy_from_slice(&20u16.to_le_bytes());
     zip[lfh_b_off as usize + 8..lfh_b_off as usize + 10].copy_from_slice(&8u16.to_le_bytes());
-    zip[lfh_b_off as usize + 18..lfh_b_off as usize + 22]
-        .copy_from_slice(&20u32.to_le_bytes());
+    zip[lfh_b_off as usize + 18..lfh_b_off as usize + 22].copy_from_slice(&20u32.to_le_bytes());
     zip[lfh_b_off as usize + 22..lfh_b_off as usize + 26]
         .copy_from_slice(&1_000_000u32.to_le_bytes());
     zip[lfh_b_off as usize + 26..lfh_b_off as usize + 28].copy_from_slice(&5u16.to_le_bytes());
@@ -741,7 +743,10 @@ fn zip_overlap_bomb_zbsm_rejected_before_decompression() {
 
     let res = ZipArchive::open(Arc::new(zip.clone()));
     assert!(
-        matches!(res, Err(ExtractError::Quota(QuotaError::ArchiveBombSuspected { .. }))),
+        matches!(
+            res,
+            Err(ExtractError::Quota(QuotaError::ArchiveBombSuspected { .. }))
+        ),
         "expected ArchiveBombSuspected from ZipArchive::open, got {res:?}"
     );
 
@@ -756,10 +761,17 @@ fn zip_overlap_bomb_zbsm_rejected_before_decompression() {
         &mut sink,
     );
     assert!(
-        matches!(route_res, Err(ExtractError::Quota(QuotaError::ArchiveBombSuspected { .. }))),
+        matches!(
+            route_res,
+            Err(ExtractError::Quota(QuotaError::ArchiveBombSuspected { .. }))
+        ),
         "expected ArchiveBombSuspected from extract_recursive, got {route_res:?}"
     );
-    assert_eq!(sink.child_streams.len(), 0, "0 bytes/entries must be decompressed on overlap bomb");
+    assert_eq!(
+        sink.child_streams.len(),
+        0,
+        "0 bytes/entries must be decompressed on overlap bomb"
+    );
     assert_eq!(sink.chunks.len(), 0);
 }
 
@@ -810,7 +822,10 @@ fn nested_zip_in_zip_bomb_aborts_with_quota_error_without_deadlock() {
         &mut sink,
     );
     assert!(
-        matches!(res, Err(ExtractError::Quota(QuotaError::ArchiveBombSuspected { .. }))),
+        matches!(
+            res,
+            Err(ExtractError::Quota(QuotaError::ArchiveBombSuspected { .. }))
+        ),
         "expected ArchiveBombSuspected for nested zip bomb, got {res:?}"
     );
     // Gate permit must have been released cleanly after abort
@@ -835,7 +850,12 @@ fn nested_zip_in_zip_bomb_aborts_with_quota_error_without_deadlock() {
         &mut sink2,
     );
     assert!(
-        matches!(res2, Err(ExtractError::Quota(QuotaError::MaxExpandedBytesExceeded { .. }))),
+        matches!(
+            res2,
+            Err(ExtractError::Quota(
+                QuotaError::MaxExpandedBytesExceeded { .. }
+            ))
+        ),
         "expected MaxExpandedBytesExceeded, got {res2:?}"
     );
     assert_eq!(gov2.admission_stats().active, 0);
@@ -1035,17 +1055,30 @@ fn tar_gz_zst_bz2_recursive_extraction_with_pii_and_archive_entry_locators() {
         );
 
         let hits = scan_chunks_for_emails(&sink.chunks);
-        assert_eq!(hits.len(), 2, "expected 2 PII hits for {name}, got {hits:?}");
+        assert_eq!(
+            hits.len(),
+            2,
+            "expected 2 PII hits for {name}, got {hits:?}"
+        );
 
         let tar_hit = hits
             .iter()
             .find(|(v, _)| v == "dave.tar@example.com")
             .expect("missing tar entry PII");
-        assert_eq!(tar_hit.1.len(), 3, "expected [outer, tar, range], got {:?}", tar_hit.1);
-        assert!(matches!(
-            &tar_hit.1[0],
-            LocatorSegment::ArchiveEntry { path } if !path.is_empty()
-        ), "unexpected outer segment for {outer_prefix_label}: {:?}", tar_hit.1);
+        assert_eq!(
+            tar_hit.1.len(),
+            3,
+            "expected [outer, tar, range], got {:?}",
+            tar_hit.1
+        );
+        assert!(
+            matches!(
+                &tar_hit.1[0],
+                LocatorSegment::ArchiveEntry { path } if !path.is_empty()
+            ),
+            "unexpected outer segment for {outer_prefix_label}: {:?}",
+            tar_hit.1
+        );
         assert_eq!(
             tar_hit.1[1],
             LocatorSegment::ArchiveEntry {
@@ -1371,7 +1404,10 @@ fn cooperative_cancellation_and_probe_smoke_for_all_five_containers() {
             &mut reader_sink,
         )
         .unwrap();
-    assert!(matches!(reader_outcome, ExtractRouteOutcome::Completed { .. }));
+    assert!(matches!(
+        reader_outcome,
+        ExtractRouteOutcome::Completed { .. }
+    ));
     let reader_hits = scan_chunks_for_emails(&reader_sink.chunks);
     assert_eq!(reader_hits.len(), 1);
     assert_eq!(reader_hits[0].0, "streamed@example.com");
@@ -1380,8 +1416,12 @@ fn cooperative_cancellation_and_probe_smoke_for_all_five_containers() {
 struct ReaderParentExtractor;
 impl FormatExtractor for ReaderParentExtractor {
     fn capabilities(&self) -> ExtractorCapabilities {
-        ExtractorCapabilities::new("test.reader_parent", "reader_parent", ExtractorTier::BuiltinStandard)
-            .with_container(true)
+        ExtractorCapabilities::new(
+            "test.reader_parent",
+            "reader_parent",
+            ExtractorTier::BuiltinStandard,
+        )
+        .with_container(true)
     }
     fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
         if info.head == b"RPARENT" {
@@ -1416,7 +1456,11 @@ impl FormatExtractor for ReaderParentExtractor {
 struct SpecializedZipExtractor;
 impl FormatExtractor for SpecializedZipExtractor {
     fn capabilities(&self) -> ExtractorCapabilities {
-        ExtractorCapabilities::new("test.specialized_zip", "xlsx", ExtractorTier::BuiltinStandard)
+        ExtractorCapabilities::new(
+            "test.specialized_zip",
+            "xlsx",
+            ExtractorTier::BuiltinStandard,
+        )
     }
     fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
         if info.head.starts_with(b"PK\x03\x04") {
@@ -1665,7 +1709,10 @@ fn review_f1_multi_entry_nested_bomb_and_ratio_dilution_blocked() {
         &mut sink,
     );
     assert!(
-        matches!(res, Err(ExtractError::Quota(QuotaError::ArchiveBombSuspected { .. }))),
+        matches!(
+            res,
+            Err(ExtractError::Quota(QuotaError::ArchiveBombSuspected { .. }))
+        ),
         "expected ArchiveBombSuspected on multi-entry nested ZIP, got {res:?}"
     );
 
@@ -1697,7 +1744,10 @@ fn review_f1_multi_entry_nested_bomb_and_ratio_dilution_blocked() {
         &mut tgz_sink,
     );
     assert!(
-        matches!(tgz_res, Err(ExtractError::Quota(QuotaError::ArchiveBombSuspected { .. }))),
+        matches!(
+            tgz_res,
+            Err(ExtractError::Quota(QuotaError::ArchiveBombSuspected { .. }))
+        ),
         "expected ArchiveBombSuspected when .tar padding cannot dilute root ratio, got {tgz_res:?}"
     );
 }
@@ -1719,7 +1769,8 @@ fn review_f2_zip_entry_overlapping_central_directory_rejected() {
     );
     // Standard EOCD is the last 22 bytes; cd_offset is at eocd+16..eocd+20, cd_size at eocd+12..eocd+16
     let eocd_off = zip.len() - 22;
-    let cd_offset = u32::from_le_bytes(zip[eocd_off + 16..eocd_off + 20].try_into().unwrap()) as usize;
+    let cd_offset =
+        u32::from_le_bytes(zip[eocd_off + 16..eocd_off + 20].try_into().unwrap()) as usize;
     // Patch CD entry's compressed_size (cd_offset + 20..24) and uncompressed_size (cd_offset + 24..28)
     // to overlap 10 bytes into Central Directory (still < file_len!)
     let inflated_size = 20u32;
@@ -1728,7 +1779,10 @@ fn review_f2_zip_entry_overlapping_central_directory_rejected() {
 
     let res = ZipArchive::open(Arc::new(zip));
     assert!(
-        matches!(res, Err(ExtractError::Quota(QuotaError::ArchiveBombSuspected { .. }))),
+        matches!(
+            res,
+            Err(ExtractError::Quota(QuotaError::ArchiveBombSuspected { .. }))
+        ),
         "expected ArchiveBombSuspected for entry overlapping Central Directory, got {res:?}"
     );
 }
@@ -1790,7 +1844,6 @@ fn review_f3_nested_child_budget_holds_lease_and_spills_when_combined_ram_exceed
 
 #[test]
 fn review_f4_post_commit_child_escalation_does_not_discard_root_sink() {
-
     let zip = build_zip_bytes(
         &[
             ZipInputEntry {
@@ -1836,7 +1889,6 @@ fn review_f4_post_commit_child_escalation_does_not_discard_root_sink() {
 
 #[test]
 fn review_f5_zip_preserves_underlying_io_and_permission_denied_errors() {
-
     let zip = build_zip_bytes(
         &[ZipInputEntry {
             name: "secret.txt",
@@ -1894,7 +1946,8 @@ fn review_f6_zstd_multiframe_empty_read_and_header_accounting() {
     let session = Arc::new(Mutex::new(
         ads_mem::ContainerQuotaGuard::new(AntiBombLimits::default()).session(),
     ));
-    let ctx_with_session = ExtractContext::new(default_governor()).with_quota_session(Arc::clone(&session));
+    let ctx_with_session =
+        ExtractContext::new(default_governor()).with_quota_session(Arc::clone(&session));
     let mut zst_sink = CapturingSink::default();
     let mut zst_input = ExtractInput::from_slice(&small_zst);
     let zst_out = ZstdExtractor::new()
@@ -1932,4 +1985,3 @@ fn review_f8_zip_open_with_cancel_aborts_during_cd_parse() {
     );
     assert_eq!(res.unwrap_err(), ExtractError::Cancelled);
 }
-

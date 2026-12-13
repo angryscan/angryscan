@@ -434,9 +434,7 @@ fn build_email_password_plan() -> &'static DetectionPlan {
     static PLAN: OnceLock<DetectionPlan> = OnceLock::new();
     PLAN.get_or_init(|| {
         let mut email_scoring = make_scoring(-3.0, 0.5, 2.0, 0, 0);
-        email_scoring
-            .field_weights
-            .insert("email".to_owned(), 3.0);
+        email_scoring.field_weights.insert("email".to_owned(), 3.0);
 
         let mut pass_scoring = make_scoring(-3.5, 0.5, 1.0, 0, 0);
         pass_scoring
@@ -472,7 +470,8 @@ fn build_email_password_plan() -> &'static DetectionPlan {
         ];
 
         let (container, trust) = build_pack_bytes(&dets);
-        let pack = Arc::new(Pack::from_bytes(&container, &trust, &PackLoadLimits::default()).unwrap());
+        let pack =
+            Arc::new(Pack::from_bytes(&container, &trust, &PackLoadLimits::default()).unwrap());
         RustEngine::new()
             .compile_pack(pack, &BTreeSet::new())
             .unwrap()
@@ -492,8 +491,10 @@ fn scan_records_for_email_and_password(
     let mut max_pass_conf = 0.0f64;
 
     for batch in records {
-        let borrowed: Vec<RecordField<'_>> =
-            batch.iter().map(OwnedRecordField::as_detect_field).collect();
+        let borrowed: Vec<RecordField<'_>> = batch
+            .iter()
+            .map(OwnedRecordField::as_detect_field)
+            .collect();
         let out = scan_record(plan, &mut scratch, &borrowed, None).unwrap();
         for f in out.findings {
             if f.detector_key == "pii.email" {
@@ -559,10 +560,9 @@ fn all_five_formats_emit_record_batches_activating_field_and_peer_weights() {
         br#"{"users":[{"email":"alice@example.com","password":"S3cr3tPass!"},{"email":"bob@example.org","password":"Hunter2Pass!"}]}"#,
     );
     assert!(sink.records.iter().flatten().any(|f| {
-        f.locator_segments
-            .contains(&LocatorSegment::JsonPath {
-                path: String::from("$.users[0].email"),
-            })
+        f.locator_segments.contains(&LocatorSegment::JsonPath {
+            path: String::from("$.users[0].email"),
+        })
     }));
 
     let ndjson_sink = run_and_check_email_password(
@@ -573,9 +573,9 @@ fn all_five_formats_emit_record_batches_activating_field_and_peer_weights() {
         b"{\"email\":\"alice@example.com\",\"password\":\"S3cr3tPass!\"}\n{\"email\":\"bob@example.org\",\"password\":\"Hunter2Pass!\"}\n",
     );
     assert!(ndjson_sink.records.iter().flatten().any(|f| {
-        f.locator_segments.iter().any(|seg| {
-            matches!(seg, LocatorSegment::JsonPath { path } if path == "$[1].password")
-        })
+        f.locator_segments
+            .iter()
+            .any(|seg| matches!(seg, LocatorSegment::JsonPath { path } if path == "$[1].password"))
     }));
 
     let _ = run_and_check_email_password(
@@ -632,7 +632,8 @@ fn streaming_multi_megabyte_inputs_emit_incremental_batches_without_full_bufferi
     let mut input = ExtractInput::from_sequential(&mut json_reader, None);
     let mut sink = IncrementalCountSink::new();
     let registry = ExtractorRegistry::with_builtin_extractors();
-    let mut head_probe = b"[{\"email\":\"user0@example.com\",\"password\":\"S3cr3tPass!0\"}]".to_vec();
+    let mut head_probe =
+        b"[{\"email\":\"user0@example.com\",\"password\":\"S3cr3tPass!0\"}]".to_vec();
     head_probe.truncate(60);
     let outcome = registry
         .extract_with_escalation(&ProbeInfo::new(&head_probe), &mut input, &ctx, &mut sink)
@@ -647,7 +648,9 @@ fn streaming_multi_megabyte_inputs_emit_incremental_batches_without_full_bufferi
     let mut sink = IncrementalCountSink::new();
     let outcome = registry
         .extract_with_escalation(
-            &ProbeInfo::new(b"{\"email\":\"a@b.com\",\"password\":\"p\"}\n{\"email\":\"c@d.com\"}\n"),
+            &ProbeInfo::new(
+                b"{\"email\":\"a@b.com\",\"password\":\"p\"}\n{\"email\":\"c@d.com\"}\n",
+            ),
             &mut input,
             &ctx,
             &mut sink,
@@ -772,7 +775,10 @@ fn registry_routes_by_magic_and_extension_without_csv_or_text_hijack() {
     let registry = ExtractorRegistry::with_builtin_extractors();
 
     let magic_cases: &[(&[u8], &str)] = &[
-        (br#"  {"email": "a@b.com", "password": "secret"}"#, "builtin.json"),
+        (
+            br#"  {"email": "a@b.com", "password": "secret"}"#,
+            "builtin.json",
+        ),
         (br#"[{"email": "a@b.com"}]"#, "builtin.json"),
         (
             b"{\"email\":\"a@b.com\"}\n{\"email\":\"c@d.com\"}\n",
@@ -787,8 +793,14 @@ fn registry_routes_by_magic_and_extension_without_csv_or_text_hijack() {
             b"<users><user><email>a@b.com</email></user></users>",
             "builtin.xml",
         ),
-        (b"<!DOCTYPE html><html><body><p>hi</p></body></html>", "builtin.html"),
-        (b"<html><head></head><body><table><tr><th>a</th></tr></table></body></html>", "builtin.html"),
+        (
+            b"<!DOCTYPE html><html><body><p>hi</p></body></html>",
+            "builtin.html",
+        ),
+        (
+            b"<html><head></head><body><table><tr><th>a</th></tr></table></body></html>",
+            "builtin.html",
+        ),
     ];
 
     for (head, expected_id) in magic_cases {
@@ -834,12 +846,21 @@ fn registry_routes_by_magic_and_extension_without_csv_or_text_hijack() {
 
     // OOXML/ZIP PK\x03\x04 must NOT match XML/HTML/JSON/YAML
     let zip_head = b"PK\x03\x04\x14\x00\x00\x00\x08\x00";
-    assert_eq!(XmlExtractor::new().probe(&ProbeInfo::new(zip_head)), ProbeMatch::None);
-    assert_eq!(HtmlExtractor::new().probe(&ProbeInfo::new(zip_head)), ProbeMatch::None);
+    assert_eq!(
+        XmlExtractor::new().probe(&ProbeInfo::new(zip_head)),
+        ProbeMatch::None
+    );
+    assert_eq!(
+        HtmlExtractor::new().probe(&ProbeInfo::new(zip_head)),
+        ProbeMatch::None
+    );
 
     // Rust/JS code block `{ let x = 1; }` must NOT match JSON Magic
     let code = b"{ let x = 1; let y = 2; }";
-    assert_eq!(JsonExtractor::new().probe(&ProbeInfo::new(code)), ProbeMatch::None);
+    assert_eq!(
+        JsonExtractor::new().probe(&ProbeInfo::new(code)),
+        ProbeMatch::None
+    );
     assert_eq!(
         YamlExtractor::new().probe(&ProbeInfo::new(br#"{"a": 1}"#)),
         ProbeMatch::None
@@ -861,7 +882,11 @@ fn giant_flat_json_object_flushes_in_bounded_batches_and_jsonl_fast_scan_aligns_
     let mut sink = IncrementalCountSink::new();
     let mut input = ExtractInput::from_slice(big_obj.as_bytes());
     let outcome = JsonExtractor::new()
-        .extract(&mut input, &ctx, &mut ads_extract::AttemptEmitter::new(&mut sink, None))
+        .extract(
+            &mut input,
+            &ctx,
+            &mut ads_extract::AttemptEmitter::new(&mut sink, None),
+        )
         .unwrap();
     assert!(matches!(outcome, ExtractOutcome::Completed { .. }));
     assert!(
@@ -874,8 +899,7 @@ fn giant_flat_json_object_flushes_in_bounded_batches_and_jsonl_fast_scan_aligns_
     let mut jsonl = Vec::new();
     for i in 0..500 {
         jsonl.extend_from_slice(
-            format!("{{\"email\":\"u{i}@example.com\",\"password\":\"pw{i}Secret\"}}\n")
-                .as_bytes(),
+            format!("{{\"email\":\"u{i}@example.com\",\"password\":\"pw{i}Secret\"}}\n").as_bytes(),
         );
     }
     let fast_ctx = ExtractContext::new(tight_governor()).with_read_plan(ReadPlan::FastScan {
@@ -903,7 +927,10 @@ fn giant_flat_json_object_flushes_in_bounded_batches_and_jsonl_fast_scan_aligns_
             ..
         }
     ));
-    assert!(!sink.records.is_empty(), "expected sampled FastScan records");
+    assert!(
+        !sink.records.is_empty(),
+        "expected sampled FastScan records"
+    );
     assert!(sink.records.len() < 500);
 }
 
@@ -940,13 +967,19 @@ fn handles_escaped_json_paths_first_tr_html_headers_textarea_and_xml_entities() 
     assert_eq!((emails, passes), (2, 2));
 
     // XML predefined & numeric entities
-    let xml = b"<users><user><email>alice&#64;example.com</email><note>A &amp; B</note></user></users>";
+    let xml =
+        b"<users><user><email>alice&#64;example.com</email><note>A &amp; B</note></user></users>";
     let mut sink = CapturingSink::default();
     let mut input = ExtractInput::from_slice(xml);
     registry
         .extract_with_escalation(&ProbeInfo::new(xml), &mut input, &ctx, &mut sink)
         .unwrap();
-    assert!(sink.records.iter().flatten().any(|f| f.value == "alice@example.com"));
+    assert!(
+        sink.records
+            .iter()
+            .flatten()
+            .any(|f| f.value == "alice@example.com")
+    );
     assert!(sink.records.iter().flatten().any(|f| f.value == "A & B"));
 }
 
@@ -1015,7 +1048,12 @@ fn corrupt_syntax_bombs_and_cancellation_are_handled_without_panics() {
         &mut ads_extract::AttemptEmitter::new(&mut sink, None),
     );
     assert!(res.is_ok());
-    assert!(sink.records.iter().flatten().any(|f| f.value == "alice@example.com"));
+    assert!(
+        sink.records
+            .iter()
+            .flatten()
+            .any(|f| f.value == "alice@example.com")
+    );
 
     // Cancellation for all 4 extractors
     let cancel_flag = AtomicBool::new(true);
@@ -1036,7 +1074,11 @@ fn corrupt_syntax_bombs_and_cancellation_are_handled_without_panics() {
             "html" => HtmlExtractor::new().extract(&mut input, &cancel_ctx, &mut emitter),
             _ => unreachable!(),
         };
-        assert_eq!(res, Err(ExtractError::Cancelled), "cancel failed for {ext_kind}");
+        assert_eq!(
+            res,
+            Err(ExtractError::Cancelled),
+            "cancel failed for {ext_kind}"
+        );
     }
 }
 
@@ -1127,7 +1169,10 @@ fn review_regressions_json_corrupt_and_fast_scan_string_cut() {
     let ctx = ExtractContext::new(tight_governor());
     let registry = ExtractorRegistry::with_builtin_extractors();
 
-    for bad_json in [br#"{"a":"unclosed"#.as_slice(), br#"{"a":"bad\z"}"#.as_slice()] {
+    for bad_json in [
+        br#"{"a":"unclosed"#.as_slice(),
+        br#"{"a":"bad\z"}"#.as_slice(),
+    ] {
         let mut sink = CapturingSink::default();
         let mut input = ExtractInput::from_slice(bad_json);
         let res = JsonExtractor::new().extract(
@@ -1135,7 +1180,10 @@ fn review_regressions_json_corrupt_and_fast_scan_string_cut() {
             &ctx,
             &mut AttemptEmitter::new(&mut sink, None),
         );
-        assert!(matches!(res, Err(ExtractError::Corrupt(_))), "for {bad_json:?}: {res:?}");
+        assert!(
+            matches!(res, Err(ExtractError::Corrupt(_))),
+            "for {bad_json:?}: {res:?}"
+        );
     }
 
     let long_string_json = format!("{{\"a\":\"{}\"}}", "z".repeat(4096));
@@ -1267,7 +1315,10 @@ fn review_regressions_xml_html_yaml_limits_and_offsets() {
         }
     ));
     let scanned_total: u64 = sink.progress.iter().sum();
-    assert!(scanned_total <= 256, "YAML FastScan exceeded byte_cap: {scanned_total}");
+    assert!(
+        scanned_total <= 256,
+        "YAML FastScan exceeded byte_cap: {scanned_total}"
+    );
 
     // F7: HTML TextChunk has base_offset: None and UTF-8 BOM adjusts FileByteRange
     let bom_html = b"\xEF\xBB\xBF<!DOCTYPE html><html><body><p>Hello</p></body></html>";
@@ -1421,7 +1472,11 @@ fn gate4_f1_iso2022jp_stateful_across_16k_boundary_and_escape_stream_forward_pro
     let mut sink = CapturingSink::default();
     let mut input = ExtractInput::from_slice(&yaml_bytes);
     let outcome = YamlExtractor::new()
-        .extract(&mut input, &ctx, &mut ads_extract::AttemptEmitter::new(&mut sink, None))
+        .extract(
+            &mut input,
+            &ctx,
+            &mut ads_extract::AttemptEmitter::new(&mut sink, None),
+        )
         .unwrap();
     assert!(matches!(outcome, ExtractOutcome::Completed { .. }));
     assert!(
@@ -1445,7 +1500,11 @@ fn gate4_f1_iso2022jp_stateful_across_16k_boundary_and_escape_stream_forward_pro
     let mut sink = CapturingSink::default();
     let mut input = ExtractInput::from_slice(&html_bytes);
     let outcome = HtmlExtractor::new()
-        .extract(&mut input, &ctx, &mut ads_extract::AttemptEmitter::new(&mut sink, None))
+        .extract(
+            &mut input,
+            &ctx,
+            &mut ads_extract::AttemptEmitter::new(&mut sink, None),
+        )
         .unwrap();
     assert!(matches!(outcome, ExtractOutcome::Completed { .. }));
     let combined: String = sink.chunks.iter().map(|c| c.0.as_str()).collect();
@@ -1467,7 +1526,11 @@ fn gate4_f1_iso2022jp_stateful_across_16k_boundary_and_escape_stream_forward_pro
     let mut sink = CapturingSink::default();
     let mut input = ExtractInput::from_slice(&esc_yaml);
     YamlExtractor::new()
-        .extract(&mut input, &ctx, &mut ads_extract::AttemptEmitter::new(&mut sink, None))
+        .extract(
+            &mut input,
+            &ctx,
+            &mut ads_extract::AttemptEmitter::new(&mut sink, None),
+        )
         .unwrap();
     assert!(
         sink.records
@@ -1482,9 +1545,17 @@ fn gate4_f1_iso2022jp_stateful_across_16k_boundary_and_escape_stream_forward_pro
     let mut sink = CapturingSink::default();
     let mut input = ExtractInput::from_slice(&esc_html);
     HtmlExtractor::new()
-        .extract(&mut input, &ctx, &mut ads_extract::AttemptEmitter::new(&mut sink, None))
+        .extract(
+            &mut input,
+            &ctx,
+            &mut ads_extract::AttemptEmitter::new(&mut sink, None),
+        )
         .unwrap();
-    assert!(sink.chunks.iter().any(|c| c.0.contains("alice@example.com")));
+    assert!(
+        sink.chunks
+            .iter()
+            .any(|c| c.0.contains("alice@example.com"))
+    );
 }
 
 #[test]
@@ -1497,22 +1568,50 @@ fn gate4_f2_json_with_over_8k_leading_whitespace_extracts_all_fields() {
     let mut sink = CapturingSink::default();
     let mut input = ExtractInput::from_slice(&data);
     let outcome = JsonExtractor::new()
-        .extract(&mut input, &ctx, &mut ads_extract::AttemptEmitter::new(&mut sink, None))
+        .extract(
+            &mut input,
+            &ctx,
+            &mut ads_extract::AttemptEmitter::new(&mut sink, None),
+        )
         .unwrap();
-    assert!(matches!(outcome, ExtractOutcome::Completed { estimated: false, .. }));
+    assert!(matches!(
+        outcome,
+        ExtractOutcome::Completed {
+            estimated: false,
+            ..
+        }
+    ));
     let (emails, passes, _, _) = scan_records_for_email_and_password(&sink.records);
-    assert_eq!((emails, passes), (1, 1), "RandomAccess missed fields after 9000 spaces");
+    assert_eq!(
+        (emails, passes),
+        (1, 1),
+        "RandomAccess missed fields after 9000 spaces"
+    );
 
     // Sequential
     let mut cursor = io::Cursor::new(data.as_slice());
     let mut input = ExtractInput::from_sequential(&mut cursor, None);
     let mut sink = CapturingSink::default();
     let outcome = JsonExtractor::new()
-        .extract(&mut input, &ctx, &mut ads_extract::AttemptEmitter::new(&mut sink, None))
+        .extract(
+            &mut input,
+            &ctx,
+            &mut ads_extract::AttemptEmitter::new(&mut sink, None),
+        )
         .unwrap();
-    assert!(matches!(outcome, ExtractOutcome::Completed { estimated: false, .. }));
+    assert!(matches!(
+        outcome,
+        ExtractOutcome::Completed {
+            estimated: false,
+            ..
+        }
+    ));
     let (emails, passes, _, _) = scan_records_for_email_and_password(&sink.records);
-    assert_eq!((emails, passes), (1, 1), "Sequential missed fields after 9000 spaces");
+    assert_eq!(
+        (emails, passes),
+        (1, 1),
+        "Sequential missed fields after 9000 spaces"
+    );
 }
 
 #[test]
@@ -1543,9 +1642,20 @@ fn gate4_f3_utf16le_xml_via_registry_succeeds_without_corrupt() {
             ..
         } if enc.eq_ignore_ascii_case("UTF-16LE")
     ));
-    let has_alice = sink.records.iter().flatten().any(|f| f.value == "alice@example.com")
-        || sink.chunks.iter().any(|c| c.0.contains("alice@example.com"));
-    let has_bob = sink.records.iter().flatten().any(|f| f.value == "bob@example.org")
+    let has_alice = sink
+        .records
+        .iter()
+        .flatten()
+        .any(|f| f.value == "alice@example.com")
+        || sink
+            .chunks
+            .iter()
+            .any(|c| c.0.contains("alice@example.com"));
+    let has_bob = sink
+        .records
+        .iter()
+        .flatten()
+        .any(|f| f.value == "bob@example.org")
         || sink.chunks.iter().any(|c| c.0.contains("bob@example.org"));
     assert!(has_alice, "missing alice@example.com from UTF-16LE XML");
     assert!(has_bob, "missing bob@example.org from UTF-16LE XML");
@@ -1554,9 +1664,8 @@ fn gate4_f3_utf16le_xml_via_registry_succeeds_without_corrupt() {
 #[test]
 fn gate4_f4_json_fast_scan_truncation_flushes_preceding_fields_and_limits_depth() {
     let pad = "z".repeat(4096);
-    let json = format!(
-        "{{\"email\":\"alice@example.com\",\"password\":\"Secret!\",\"pad\":\"{pad}\"}}"
-    );
+    let json =
+        format!("{{\"email\":\"alice@example.com\",\"password\":\"Secret!\",\"pad\":\"{pad}\"}}");
     let fast_ctx = ExtractContext::new(tight_governor()).with_read_plan(ReadPlan::FastScan {
         seed: 1,
         num_windows: 1,
@@ -1640,7 +1749,13 @@ fn gate4_f5_fast_scan_estimated_reflects_actual_truncation_across_all_formats() 
             )
             .unwrap();
         assert!(
-            matches!(outcome, ExtractRouteOutcome::Completed { estimated: false, .. }),
+            matches!(
+                outcome,
+                ExtractRouteOutcome::Completed {
+                    estimated: false,
+                    ..
+                }
+            ),
             "expected estimated: false for small RandomAccess {name}, got {outcome:?}"
         );
 
@@ -1657,7 +1772,13 @@ fn gate4_f5_fast_scan_estimated_reflects_actual_truncation_across_all_formats() 
             )
             .unwrap();
         assert!(
-            matches!(outcome, ExtractRouteOutcome::Completed { estimated: false, .. }),
+            matches!(
+                outcome,
+                ExtractRouteOutcome::Completed {
+                    estimated: false,
+                    ..
+                }
+            ),
             "expected estimated: false for small Sequential {name}, got {outcome:?}"
         );
     }
@@ -1695,11 +1816,12 @@ fn gate4_f5_fast_scan_estimated_reflects_actual_truncation_across_all_formats() 
 #[test]
 fn gate4_f5_fast_scan_estimated_is_true_when_inputs_exceed_budget() {
     let registry = ExtractorRegistry::with_builtin_extractors();
-    let tiny_budget_ctx = ExtractContext::new(tight_governor()).with_read_plan(ReadPlan::FastScan {
-        seed: 1,
-        num_windows: 1,
-        window_size: 256,
-    });
+    let tiny_budget_ctx =
+        ExtractContext::new(tight_governor()).with_read_plan(ReadPlan::FastScan {
+            seed: 1,
+            num_windows: 1,
+            window_size: 256,
+        });
     let big_json = format!("{{\"items\":[{}]}}", vec!["\"x\""; 400].join(","));
     let big_jsonl = "{\"email\":\"a@b.com\"}\n".repeat(400);
     let big_yaml = format!("---\nitems:\n{}", "  - a: b\n".repeat(400));
@@ -1724,7 +1846,13 @@ fn gate4_f5_fast_scan_estimated_is_true_when_inputs_exceed_budget() {
             )
             .unwrap();
         assert!(
-            matches!(outcome, ExtractRouteOutcome::Completed { estimated: true, .. }),
+            matches!(
+                outcome,
+                ExtractRouteOutcome::Completed {
+                    estimated: true,
+                    ..
+                }
+            ),
             "expected estimated: true for oversized Sequential {name}, got {outcome:?}"
         );
     }
@@ -1746,10 +1874,20 @@ fn gate4_minors_f6_f7_f9_f10_regressions() {
     let mut sink = CapturingSink::default();
     let mut input = ExtractInput::from_slice(big_xml.as_bytes());
     XmlExtractor::new()
-        .extract(&mut input, &ctx, &mut ads_extract::AttemptEmitter::new(&mut sink, None))
+        .extract(
+            &mut input,
+            &ctx,
+            &mut ads_extract::AttemptEmitter::new(&mut sink, None),
+        )
         .unwrap();
-    assert!(sink.chunks.len() >= 2, "expected spilled giant XML text chunks");
-    assert!(sink.chunks.iter().all(|c| c.2.is_none()), "expected base_offset: None");
+    assert!(
+        sink.chunks.len() >= 2,
+        "expected spilled giant XML text chunks"
+    );
+    assert!(
+        sink.chunks.iter().all(|c| c.2.is_none()),
+        "expected base_offset: None"
+    );
     assert!(
         sink.chunks[0].1.iter().any(|seg| matches!(
             seg,
@@ -1760,17 +1898,23 @@ fn gate4_minors_f6_f7_f9_f10_regressions() {
     );
 
     // F7: Sequential JSONL with UTF-8 BOM accounts for 3-byte BOM in FileByteRange and Progress
-    let bom_jsonl = b"\xEF\xBB\xBF{\"email\":\"alice@example.com\"}\n{\"email\":\"bob@example.org\"}\n";
+    let bom_jsonl =
+        b"\xEF\xBB\xBF{\"email\":\"alice@example.com\"}\n{\"email\":\"bob@example.org\"}\n";
     let mut cursor = io::Cursor::new(bom_jsonl.as_slice());
     let mut input = ExtractInput::from_sequential(&mut cursor, None);
     let mut sink = CapturingSink::default();
     JsonExtractor::new()
-        .extract(&mut input, &ctx, &mut ads_extract::AttemptEmitter::new(&mut sink, None))
+        .extract(
+            &mut input,
+            &ctx,
+            &mut ads_extract::AttemptEmitter::new(&mut sink, None),
+        )
         .unwrap();
-    assert!(sink.records[0][0].locator_segments.contains(&LocatorSegment::FileByteRange {
-        start: 3,
-        end: 32,
-    }));
+    assert!(
+        sink.records[0][0]
+            .locator_segments
+            .contains(&LocatorSegment::FileByteRange { start: 3, end: 32 })
+    );
     let total_progress: u64 = sink.progress.iter().sum();
     assert_eq!(total_progress, bom_jsonl.len() as u64);
 
@@ -1796,11 +1940,16 @@ fn gate4_minors_f6_f7_f9_f10_regressions() {
     );
 
     // F10: Unclosed <textarea> in HTML flushes in finish()
-    let unclosed_textarea = b"<!DOCTYPE html><html><body><form><textarea name=\"password\">Hunter2Pass!";
+    let unclosed_textarea =
+        b"<!DOCTYPE html><html><body><form><textarea name=\"password\">Hunter2Pass!";
     let mut sink = CapturingSink::default();
     let mut input = ExtractInput::from_slice(unclosed_textarea);
     HtmlExtractor::new()
-        .extract(&mut input, &ctx, &mut ads_extract::AttemptEmitter::new(&mut sink, None))
+        .extract(
+            &mut input,
+            &ctx,
+            &mut ads_extract::AttemptEmitter::new(&mut sink, None),
+        )
         .unwrap();
     assert!(
         sink.records
@@ -1810,4 +1959,3 @@ fn gate4_minors_f6_f7_f9_f10_regressions() {
         "expected unclosed <textarea> value to flush in finish()"
     );
 }
-

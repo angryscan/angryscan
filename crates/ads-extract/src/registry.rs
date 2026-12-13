@@ -378,9 +378,7 @@ impl ExtractorRegistry {
                 continue;
             }
 
-            if attempted_any
-                && let Err(err) = input.rewind()
-            {
+            if attempted_any && let Err(err) = input.rewind() {
                 if err.kind() == io::ErrorKind::Unsupported && last_escalation.is_some() {
                     break;
                 }

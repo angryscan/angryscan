@@ -20,14 +20,11 @@ use ads_extract::{
     OwnedRecordField, ProbeInfo, ProbeMatch,
 };
 use ads_flow::{
-    DataSource, DataSourceError, DiscoveredObject, DiscoveryEvent, FsDataSource,
-    FsDiscoveryConfig, OpenedObject, PipelineConfig, PipelineError, RecordBatchReader, ScanPipeline,
-    StdinDataSource,
+    DataSource, DataSourceError, DiscoveredObject, DiscoveryEvent, FsDataSource, FsDiscoveryConfig,
+    OpenedObject, PipelineConfig, PipelineError, RecordBatchReader, ScanPipeline, StdinDataSource,
 };
 use ads_mask::{MaskConfig, MaskStrategy, mask_preview};
-use ads_mem::{
-    AntiBombLimits, MemoryGovernor, MemoryPlan, MemoryProfile, PoolCapacities,
-};
+use ads_mem::{AntiBombLimits, MemoryGovernor, MemoryPlan, MemoryProfile, PoolCapacities};
 use ads_pack::{
     ADSPACK_MAGIC, Pack, PackLoadLimits, RecognizerSpec, ScoringConfig, TrustStore,
     compute_pack_key_id,
@@ -550,7 +547,7 @@ fn embedded_udf_runs_synchronously_with_zero_background_threads() {
     let master_key = [0x11u8; 32];
 
     let config = PipelineConfig {
-        io_threads: 4, // Must be ignored in EmbeddedUdf!
+        io_threads: 4,  // Must be ignored in EmbeddedUdf!
         cpu_threads: 8, // Must be ignored in EmbeddedUdf!
         memory_profile: MemoryProfile::EmbeddedUdf {
             explicit_budget_bytes: Some(8 * 1024 * 1024),
@@ -918,8 +915,12 @@ struct PostCommitEscalatingExtractor;
 
 impl FormatExtractor for PostCommitEscalatingExtractor {
     fn capabilities(&self) -> ExtractorCapabilities {
-        ExtractorCapabilities::new("test.tier1.postcommit", "customfmt", ExtractorTier::BuiltinFast)
-            .with_extensions(["cfmt"])
+        ExtractorCapabilities::new(
+            "test.tier1.postcommit",
+            "customfmt",
+            ExtractorTier::BuiltinFast,
+        )
+        .with_extensions(["cfmt"])
     }
 
     fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
@@ -1097,7 +1098,9 @@ impl DataSource for DiscoveryErrorAndValidSource {
 
     fn open(&self, object: &DiscoveredObject) -> Result<OpenedObject, DataSourceError> {
         if object.opaque_key == "good.txt" {
-            Ok(OpenedObject::RandomAccess(Arc::new(self.good_bytes.clone())))
+            Ok(OpenedObject::RandomAccess(Arc::new(
+                self.good_bytes.clone(),
+            )))
         } else {
             Err(DataSourceError::Io(String::from("missing")))
         }
@@ -1492,7 +1495,9 @@ impl DataSource for SlowDiscoverySource {
     }
 
     fn open(&self, _object: &DiscoveredObject) -> Result<OpenedObject, DataSourceError> {
-        Ok(OpenedObject::RandomAccess(Arc::new(b"a@example.com   ".to_vec())))
+        Ok(OpenedObject::RandomAccess(Arc::new(
+            b"a@example.com   ".to_vec(),
+        )))
     }
 }
 

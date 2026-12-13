@@ -12,9 +12,9 @@ use crate::index::{DirCounters, DirRegistry, FrozenSegment, IndexSnapshot, Index
 use crate::meta::DetectorManifestEntry;
 
 use super::types::{
-    CooccurrenceMatrix, CooccurrencePair, DEFAULT_INTERSECTION_SAMPLE_LIMIT,
-    DetectorFormatHeatmap, FacetCounts, HeatmapCell, IntersectionResult, ObjectFilter,
-    ObjectPageRequest, ObjectPageResponse, ObjectRow, ObjectSort, TreemapNode, TreemapResult,
+    CooccurrenceMatrix, CooccurrencePair, DEFAULT_INTERSECTION_SAMPLE_LIMIT, DetectorFormatHeatmap,
+    FacetCounts, HeatmapCell, IntersectionResult, ObjectFilter, ObjectPageRequest,
+    ObjectPageResponse, ObjectRow, ObjectSort, TreemapNode, TreemapResult,
 };
 
 const ALL_SEVERITIES: [Severity; 4] = [
@@ -116,7 +116,9 @@ impl<'a> SegmentMask<'a> {
                 };
             }
             (Self::Borrowed(a), _) => {
-                let res = other.as_bitmap().map_or_else(RoaringBitmap::new, |b| *a & b);
+                let res = other
+                    .as_bitmap()
+                    .map_or_else(RoaringBitmap::new, |b| *a & b);
                 *self = if res.is_empty() {
                     Self::Empty
                 } else {
@@ -238,13 +240,15 @@ fn lookup_dir_id_by_path(registry: &DirRegistry, raw_path: &str) -> Option<u32> 
         stripped
     };
     let bytes = trimmed.as_bytes();
-    let final_path =
-        if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':'
-        {
-            &trimmed[1..]
-        } else {
-            trimmed
-        };
+    let final_path = if bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+    {
+        &trimmed[1..]
+    } else {
+        trimmed
+    };
     registry.find_by_path(final_path)
 }
 
@@ -339,10 +343,7 @@ fn compute_base_mask<'a>(seg: &'a FrozenSegment, resolved: &ResolvedFilter<'_>) 
     };
     let mut bmp = RoaringBitmap::new();
     dir_mask.for_each_local_row(|local| {
-        if seg
-            .uri(local as usize)
-            .is_some_and(|uri| uri.contains(sub))
-        {
+        if seg.uri(local as usize).is_some_and(|uri| uri.contains(sub)) {
             bmp.insert(local);
         }
     });
@@ -1041,7 +1042,9 @@ pub fn query_treemap_in_snapshot(
                 .children
                 .iter()
                 .map(|&cid| (cid, get_counters(cid).1))
-                .filter(|&(cid, sub)| active_filter.is_none() || cid == root_id || sub.total_objects > 0)
+                .filter(|&(cid, sub)| {
+                    active_filter.is_none() || cid == root_id || sub.total_objects > 0
+                })
                 .collect();
             children.sort_unstable_by(|a, b| {
                 b.1.total_findings
@@ -1182,7 +1185,8 @@ pub fn query_detector_intersection_in_snapshot(
         .filter(|f| !f.is_empty())
         .map(|f| ResolvedFilter::new(snapshot, f));
     let mut object_count = 0u64;
-    let mut sample_row_ids = Vec::with_capacity(sample_limit.min(DEFAULT_INTERSECTION_SAMPLE_LIMIT));
+    let mut sample_row_ids =
+        Vec::with_capacity(sample_limit.min(DEFAULT_INTERSECTION_SAMPLE_LIMIT));
     let mut sample_object_ids =
         Vec::with_capacity(sample_limit.min(DEFAULT_INTERSECTION_SAMPLE_LIMIT));
 
@@ -1256,11 +1260,15 @@ pub fn query_cooccurrence_matrix_in_snapshot(
             } else {
                 seg.by_detector
                     .iter()
-                    .filter_map(|(&d, b)| match base_mask.intersect(&SegmentMask::Borrowed(b)) {
-                        SegmentMask::Owned(m) if !m.is_empty() => Some((d, Cow::Owned(m))),
-                        SegmentMask::Borrowed(m) if !m.is_empty() => Some((d, Cow::Borrowed(m))),
-                        _ => None,
-                    })
+                    .filter_map(
+                        |(&d, b)| match base_mask.intersect(&SegmentMask::Borrowed(b)) {
+                            SegmentMask::Owned(m) if !m.is_empty() => Some((d, Cow::Owned(m))),
+                            SegmentMask::Borrowed(m) if !m.is_empty() => {
+                                Some((d, Cow::Borrowed(m)))
+                            }
+                            _ => None,
+                        },
+                    )
                     .collect()
             };
 

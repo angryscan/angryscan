@@ -66,7 +66,9 @@ impl RuntimeState {
                         state.assign_row_id(&summary);
                     }
                     let valid_gen = state.discard_generation(summary.object_id);
-                    state.committed_generations.insert(summary.object_id, valid_gen);
+                    state
+                        .committed_generations
+                        .insert(summary.object_id, valid_gen);
                     state
                         .completed_uri_to_id
                         .insert(summary.uri.clone(), summary.object_id);
@@ -93,8 +95,12 @@ impl RuntimeState {
                 WalRecord::PluginFault { fault } => {
                     merge_plugin_fault(&mut state.plugin_faults, &fault);
                 }
-                WalRecord::StateTransition { state: lifecycle, .. } => match lifecycle {
-                    ScanLifecycleState::Paused { epoch: paused_epoch } => {
+                WalRecord::StateTransition {
+                    state: lifecycle, ..
+                } => match lifecycle {
+                    ScanLifecycleState::Paused {
+                        epoch: paused_epoch,
+                    } => {
                         state.promote_paused_giant(paused_epoch);
                     }
                     ScanLifecycleState::Resumed { epoch: new_epoch } => {
@@ -237,9 +243,7 @@ impl RuntimeState {
         self.staged_occ_refs.remove(&summary.object_id);
         self.committed_giant.remove(&summary.uri);
         self.pending_giant.remove(&summary.uri);
-        self.next_object_id = self
-            .next_object_id
-            .max(summary.object_id.saturating_add(1));
+        self.next_object_id = self.next_object_id.max(summary.object_id.saturating_add(1));
         let valid_gen = self.discard_generation(summary.object_id);
         self.committed_generations
             .insert(summary.object_id, valid_gen);

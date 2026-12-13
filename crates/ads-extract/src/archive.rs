@@ -26,7 +26,9 @@ use crate::contracts::{
 };
 use crate::emitter::{AttemptEmitter, ExtractSink};
 use crate::registry::ExtractorRegistry;
-use crate::source::{ExtractInput, PROBE_HEAD_MAX_BYTES, ProbeInfo, RandomAccessSource, read_up_to};
+use crate::source::{
+    ExtractInput, PROBE_HEAD_MAX_BYTES, ProbeInfo, RandomAccessSource, read_up_to,
+};
 use crate::structured::{ext_matches, mime_matches};
 use crate::zip::{ZIP_METHOD_DEFLATE, ZIP_METHOD_STORE, ZipArchive};
 
@@ -379,7 +381,9 @@ impl RandomAccessSource for SpilledTempFileSource {
             return Ok(0);
         }
         let remaining = self.len - offset;
-        let max_len = usize::try_from(remaining).unwrap_or(usize::MAX).min(buf.len());
+        let max_len = usize::try_from(remaining)
+            .unwrap_or(usize::MAX)
+            .min(buf.len());
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileExt;
@@ -439,7 +443,9 @@ pub(crate) fn acquire_root_admission_if_needed(
     match ctx.governor.admit_root_container() {
         Ok(permit) => Ok(Some(permit)),
         Err(AdmissionError::Closed) => Err(ExtractError::Pool(PoolError::Closed)),
-        Err(AdmissionError::Exhausted { .. }) => Err(ExtractError::Aborted(ErrorKind::QuotaExceeded)),
+        Err(AdmissionError::Exhausted { .. }) => {
+            Err(ExtractError::Aborted(ErrorKind::QuotaExceeded))
+        }
     }
 }
 
@@ -460,7 +466,8 @@ where
 
     if !prefix.is_empty() {
         writer.write_all(&prefix)?;
-        total_written = total_written.saturating_add(u64::try_from(prefix.len()).unwrap_or(u64::MAX));
+        total_written =
+            total_written.saturating_add(u64::try_from(prefix.len()).unwrap_or(u64::MAX));
     }
     drop(prefix);
 
@@ -821,9 +828,9 @@ impl FormatExtractor for TarExtractor {
         let mut last_reported_raw = 0u64;
 
         let mut archive = tar::Archive::new(counting);
-        let entries_iter = archive.entries().map_err(|err| {
-            classify_container_io_error(&err, ctx, &quota.tripwire, &io_error)
-        })?;
+        let entries_iter = archive
+            .entries()
+            .map_err(|err| classify_container_io_error(&err, ctx, &quota.tripwire, &io_error))?;
 
         emitter.mark_committed()?;
         let mut count = 0u64;
@@ -984,7 +991,9 @@ impl FormatExtractor for GzipExtractor {
                 |name| String::from_utf8_lossy(name).into_owned(),
             );
 
-        extract_single_stream_container(entry_name, decoder, counter, io_error, &quota, ctx, emitter)
+        extract_single_stream_container(
+            entry_name, decoder, counter, io_error, &quota, ctx, emitter,
+        )
     }
 }
 
@@ -1035,9 +1044,8 @@ impl FormatExtractor for ZstdExtractor {
             CompressedCountingReader::new(input, Arc::clone(&quota.tripwire), ctx.cancel);
         let counter = counting.counter();
         let io_error = counting.io_error();
-        let decoder = MultiFrameZstdReader::new(counting).map_err(|err| {
-            classify_container_io_error(&err, ctx, &quota.tripwire, &io_error)
-        })?;
+        let decoder = MultiFrameZstdReader::new(counting)
+            .map_err(|err| classify_container_io_error(&err, ctx, &quota.tripwire, &io_error))?;
 
         extract_single_stream_container(
             String::from("zstd"),
@@ -1395,9 +1403,8 @@ fn route_child_stream(
                 .with_file_name(entry_path)
                 .with_total_len(total_len);
             if total_len > u64::try_from(PROBE_HEAD_MAX_BYTES).unwrap_or(u64::MAX) {
-                let tail_start = total_len.saturating_sub(
-                    u64::try_from(PROBE_HEAD_MAX_BYTES).unwrap_or(u64::MAX),
-                );
+                let tail_start = total_len
+                    .saturating_sub(u64::try_from(PROBE_HEAD_MAX_BYTES).unwrap_or(u64::MAX));
                 let tail_len =
                     usize::try_from(total_len - tail_start).unwrap_or(PROBE_HEAD_MAX_BYTES);
                 tail_buf.resize(tail_len, 0);

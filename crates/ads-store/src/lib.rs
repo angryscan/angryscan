@@ -13,11 +13,11 @@ pub mod wal;
 mod worker;
 
 pub use analytics::{
-    CooccurrenceMatrix, CooccurrencePair, DEFAULT_INTERSECTION_SAMPLE_LIMIT,
-    DetectorFormatHeatmap, DiffOptions, FacetCounts, HeatmapCell, IntersectionResult, ObjectFilter,
-    ObjectPageRequest, ObjectPageResponse, ObjectRow, ObjectSort, PathDiff, PathDiffItem,
-    PersistingLeakEntry, PersistingPathDiff, ScanDiff, TreemapNode, TreemapResult, ValueDiff,
-    ValueDiffStatus, ValueLeakEntry, diff_scans, diff_scans_with_options,
+    CooccurrenceMatrix, CooccurrencePair, DEFAULT_INTERSECTION_SAMPLE_LIMIT, DetectorFormatHeatmap,
+    DiffOptions, FacetCounts, HeatmapCell, IntersectionResult, ObjectFilter, ObjectPageRequest,
+    ObjectPageResponse, ObjectRow, ObjectSort, PathDiff, PathDiffItem, PersistingLeakEntry,
+    PersistingPathDiff, ScanDiff, TreemapNode, TreemapResult, ValueDiff, ValueDiffStatus,
+    ValueLeakEntry, diff_scans, diff_scans_with_options,
 };
 
 pub use distinct::{
@@ -25,9 +25,9 @@ pub use distinct::{
     distinct_partition,
 };
 pub use index::{
-    DirCounters, DirNode, DirRegistry, FrozenSegment, INDEX_MANIFEST_SCHEMA_VERSION,
-    IndexManifest, IndexSnapshot, IndexedRowRef, LIVE_PUBLISH_INTERVAL, SEGMENT_CAPACITY,
-    StringDict, UNSET_DICT_ID,
+    DirCounters, DirNode, DirRegistry, FrozenSegment, INDEX_MANIFEST_SCHEMA_VERSION, IndexManifest,
+    IndexSnapshot, IndexedRowRef, LIVE_PUBLISH_INTERVAL, SEGMENT_CAPACITY, StringDict,
+    UNSET_DICT_ID,
 };
 pub use meta::{
     DEFAULT_DISTINCT_SPILL_THRESHOLD_BYTES, DetectorManifestEntry, SCAN_META_SCHEMA_VERSION,

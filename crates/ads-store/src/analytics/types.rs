@@ -83,7 +83,10 @@ impl ObjectFilter {
             && self.sources.is_empty()
             && self.statuses.is_empty()
             && matches!(self.dir_id, None | Some(0))
-            && self.dir_path.as_deref().is_none_or(|p| p.is_empty() || p == "/")
+            && self
+                .dir_path
+                .as_deref()
+                .is_none_or(|p| p.is_empty() || p == "/")
             && self.uri_substring.as_deref().is_none_or(str::is_empty)
     }
 }

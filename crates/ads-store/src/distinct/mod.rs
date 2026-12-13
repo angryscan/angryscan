@@ -7,6 +7,7 @@ mod segment;
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+#[cfg(unix)]
 use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -23,9 +24,8 @@ use crate::state::{StoreInner, map_pool_error};
 pub use merge::MAX_MERGE_FAN_IN;
 pub(crate) use merge::merge_runs_to_distinct;
 pub(crate) use runs::{
-    RunReader, cleanup_runs_dir, parse_run_filename, read_and_crc,
-    rebuild_all_runs_from_runtime, reconcile_distinct_and_runs_on_resume, write_and_crc,
-    write_run_file,
+    RunReader, cleanup_runs_dir, parse_run_filename, read_and_crc, rebuild_all_runs_from_runtime,
+    reconcile_distinct_and_runs_on_resume, write_and_crc, write_run_file,
 };
 pub(crate) use segment::{
     DistinctPartitionStream, iter_distinct_values_in_dir, lookup_distinct_value_in_dir,
@@ -255,9 +255,9 @@ impl WorkerDistinctState {
             let mut entries: Vec<(DistinctKey, DistinctAccum)> = map
                 .drain()
                 .filter(|(k, _)| {
-                    discard_gens
-                        .as_ref()
-                        .is_none_or(|gens| gens.get(&k.object_id).copied().unwrap_or(0) == k.generation)
+                    discard_gens.as_ref().is_none_or(|gens| {
+                        gens.get(&k.object_id).copied().unwrap_or(0) == k.generation
+                    })
                 })
                 .collect();
             if entries.is_empty() {

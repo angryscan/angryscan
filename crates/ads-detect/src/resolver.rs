@@ -202,7 +202,10 @@ fn cmp_output_order<C: ResolvableCandidate>(a: &C, b: &C) -> Ordering {
 /// `start` within a single `field_index` on a slice sorted by `cmp_output_order`.
 ///
 /// Zero-length spans (`start == end`) never overlap anything and do not extend `comp_max_end`.
-fn next_component_range<C: ResolvableCandidate>(candidates: &[C], start: usize) -> (usize, C::Offset) {
+fn next_component_range<C: ResolvableCandidate>(
+    candidates: &[C],
+    start: usize,
+) -> (usize, C::Offset) {
     let first = &candidates[start];
     let comp_field = first.field_index();
     let mut comp_max_end = first.end();
@@ -398,8 +401,7 @@ where
 {
     let mut accepted_spans = Vec::new();
     let lookup = |id: DetectorId| key_lookup(id).unwrap_or_default();
-    let flushed =
-        resolve_component_prefix(candidates, &mut accepted_spans, cutoff, &lookup);
+    let flushed = resolve_component_prefix(candidates, &mut accepted_spans, cutoff, &lookup);
     if flushed.drained_count > 0 {
         candidates.drain(..flushed.drained_count);
     }
@@ -769,7 +771,14 @@ mod tests {
         let expected = resolve_conflicts(&mut usize_cands, &mut accepted, lookup_str);
 
         let mut stream_cands = vec![
-            sc(1, Some(1), ValidatorStrength::None, base + 15, base + 20, 0.7),
+            sc(
+                1,
+                Some(1),
+                ValidatorStrength::None,
+                base + 15,
+                base + 20,
+                0.7,
+            ),
             sc(1, Some(0), ValidatorStrength::None, base + 2, base + 8, 0.8),
             sc(0, Some(0), ValidatorStrength::None, base + 2, base + 8, 0.8),
         ];
@@ -818,8 +827,7 @@ mod tests {
 
         // Later batch adds (det=0, cutoff, cutoff).
         buf.push(sc(0, None, ValidatorStrength::None, cutoff, cutoff, 0.5));
-        let flushed2 =
-            resolve_closed_stream_components_before(&mut buf, Some(cutoff + 1), lookup);
+        let flushed2 = resolve_closed_stream_components_before(&mut buf, Some(cutoff + 1), lookup);
         assert_eq!(buf.len(), 0);
         assert_eq!(flushed2.findings.len(), 2);
         assert_eq!(

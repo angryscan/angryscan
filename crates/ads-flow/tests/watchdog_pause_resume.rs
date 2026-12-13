@@ -547,7 +547,10 @@ fn steady_progress_large_file_completes_without_false_stall_timeout() {
         .unwrap();
 
         assert_eq!(report.lifecycle_state, ScanLifecycleState::Completed);
-        assert!(clock.now_ms() >= 500, "clock must have exceeded 500ms total");
+        assert!(
+            clock.now_ms() >= 500,
+            "clock must have exceeded 500ms total"
+        );
         let summary = sink.finalize().unwrap();
         assert_eq!(summary.affected_objects, 1);
         assert_eq!(summary.errored_objects, 0);
@@ -557,7 +560,8 @@ fn steady_progress_large_file_completes_without_false_stall_timeout() {
 }
 
 #[test]
-fn hung_giant_file_preserves_stripe0_findings_emits_single_stall_summary_and_reaches_progress_one() {
+fn hung_giant_file_preserves_stripe0_findings_emits_single_stall_summary_and_reaches_progress_one()
+{
     let stripe_size = 512 * 1024usize;
     let total_bytes = 4 * 1024 * 1024usize;
     let data = make_giant_text_with_emails(total_bytes, stripe_size);
@@ -729,7 +733,10 @@ fn graceful_pause_records_giant_checkpoint_without_terminal_summary_and_resume_c
     )
     .unwrap();
 
-    assert_eq!(report.lifecycle_state, ScanLifecycleState::Paused { epoch: 0 });
+    assert_eq!(
+        report.lifecycle_state,
+        ScanLifecycleState::Paused { epoch: 0 }
+    );
     assert_eq!(
         sink.transitions(),
         vec![ScanLifecycleState::Paused { epoch: 0 }]
@@ -754,8 +761,14 @@ fn graceful_pause_records_giant_checkpoint_without_terminal_summary_and_resume_c
         String::from("mem://done_affected.txt"),
         ObjectStatus::Affected,
     );
-    completed_uris.insert(String::from("mem://done_skipped.txt"), ObjectStatus::Skipped);
-    completed_uris.insert(String::from("mem://prev_errored.txt"), ObjectStatus::Errored);
+    completed_uris.insert(
+        String::from("mem://done_skipped.txt"),
+        ObjectStatus::Skipped,
+    );
+    completed_uris.insert(
+        String::from("mem://prev_errored.txt"),
+        ObjectStatus::Errored,
+    );
 
     let mut giant_checkpoints = BTreeMap::new();
     let resumed_cp = GiantFileCheckpoint {
@@ -1127,7 +1140,8 @@ fn fast_scan_pushdown_sets_fast_scanned_only_when_estimated() {
     std::fs::write(tmp.path().join("small.txt"), "alice@example.com").unwrap();
     std::fs::write(tmp.path().join("large.txt"), "x".repeat(4096)).unwrap();
 
-    let fs_source = FsDataSource::new(FsDiscoveryConfig::new(vec![tmp.path().to_path_buf()])).unwrap();
+    let fs_source =
+        FsDataSource::new(FsDiscoveryConfig::new(vec![tmp.path().to_path_buf()])).unwrap();
     let gov1 = make_governor(MemoryProfile::Balanced);
     let tel1 = Arc::new(TelemetryTracker::new());
     let sink1 = Arc::new(RecordingSink::new(Arc::clone(&gov1), Arc::clone(&tel1)));
@@ -1405,12 +1419,7 @@ fn resume_resets_modified_giant_file_and_incremental_handles_zero_mtime_and_fast
     );
 
     let mut source = MemoryDataSource::default();
-    let offsets = source.add_text_file(
-        "mem://giant_changed.txt",
-        giant_data,
-        Some(new_fp),
-        None,
-    );
+    let offsets = source.add_text_file("mem://giant_changed.txt", giant_data, Some(new_fp), None);
 
     let gov = make_governor(MemoryProfile::Balanced);
     let tel = Arc::new(TelemetryTracker::new());
@@ -1444,9 +1453,15 @@ fn resume_resets_modified_giant_file_and_incremental_handles_zero_mtime_and_fast
     assert_eq!(final_sum.total_occurrences, 4);
     let sums = sink.emitted_summaries();
     assert_eq!(sums.len(), 1);
-    assert!(sums[0].object_id >= 100, "changed giant file must get fresh object_id");
+    assert!(
+        sums[0].object_id >= 100,
+        "changed giant file must get fresh object_id"
+    );
     assert_eq!(sums[0].occurrence_count, 4);
-    let offs = offsets.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let offs = offsets
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
     assert!(offs.contains(&0));
 
     // Incremental edge cases: mtime_ns == 0 must rescan; FAST_SCANNED under FastScan skips.
@@ -1760,7 +1775,10 @@ fn incompatible_checkpoint_stripe_size_resets_scan_without_duplicates() {
     assert_eq!(sums[0].occurrence_count, 4);
     assert_eq!(sums[0].scanned_bytes, total_bytes as u64);
     assert_eq!(sink.inner.indexed_findings().len(), 4);
-    let offs = offsets.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let offs = offsets
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
     assert!(offs.contains(&0));
 }
 
@@ -1908,7 +1926,10 @@ fn graceful_pause_race_between_stripe_finish_and_abort_pause_never_finalizes_cle
         )
         .unwrap();
 
-        assert_eq!(report.lifecycle_state, ScanLifecycleState::Paused { epoch: 0 });
+        assert_eq!(
+            report.lifecycle_state,
+            ScanLifecycleState::Paused { epoch: 0 }
+        );
         let summaries = sink.emitted_summaries();
         assert!(
             summaries.is_empty(),
@@ -1997,12 +2018,7 @@ fn single_thread_giant_resume_with_tight_pool_b_and_trailing_small_files_avoids_
             }
         })),
     );
-    inner_source.add_text_file(
-        "mem://giant.txt",
-        giant_data,
-        Some(giant_fp.clone()),
-        None,
-    );
+    inner_source.add_text_file("mem://giant.txt", giant_data, Some(giant_fp.clone()), None);
     inner_source.add_text_file("mem://small_1.txt", small_data.clone(), None, None);
     inner_source.add_text_file("mem://small_2.txt", small_data.clone(), None, None);
     inner_source.add_text_file("mem://small_3.txt", small_data, None, None);

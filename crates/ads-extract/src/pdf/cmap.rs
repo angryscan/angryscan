@@ -91,9 +91,8 @@ pub(crate) fn build_font_decoder(
         return Err(PdfFail::Escalate(EscalateReason::UnmappableFont(base_font)));
     }
 
-    let enc_obj = dict_get(font_dict, b"Encoding").ok_or_else(|| {
-        PdfFail::Escalate(EscalateReason::UnmappableFont(base_font.clone()))
-    })?;
+    let enc_obj = dict_get(font_dict, b"Encoding")
+        .ok_or_else(|| PdfFail::Escalate(EscalateReason::UnmappableFont(base_font.clone())))?;
     let resolved_enc = doc.resolve(enc_obj, quota, ctx)?;
 
     match resolved_enc {
@@ -283,8 +282,8 @@ impl<'a> CmapCursor<'a> {
                         self.pos += 2;
                         continue;
                     }
-                    let bytes =
-                        parse_hex_string(self.data, &mut self.pos).map_err(|_| CmapError::Invalid)?;
+                    let bytes = parse_hex_string(self.data, &mut self.pos)
+                        .map_err(|_| CmapError::Invalid)?;
                     CmapToken::Hex(bytes)
                 }
                 b'>' => {
@@ -577,8 +576,7 @@ fn parse_bfrange_section(
                             if code <= hi {
                                 let s =
                                     std::str::from_utf8(&name_b).map_err(|_| CmapError::Invalid)?;
-                                let dst_str =
-                                    glyph_name_to_unicode(s).ok_or(CmapError::Invalid)?;
+                                let dst_str = glyph_name_to_unicode(s).ok_or(CmapError::Invalid)?;
                                 insert_cmap_mapping(
                                     mappings,
                                     total_ops,
@@ -647,12 +645,7 @@ fn base_encoding_table(name: &[u8]) -> Option<Vec<Option<String>>> {
         b"StandardEncoding" => &STANDARD_TABLE,
         _ => return None,
     };
-    Some(
-        chars
-            .iter()
-            .map(|opt| opt.map(|c| c.to_string()))
-            .collect(),
-    )
+    Some(chars.iter().map(|opt| opt.map(|c| c.to_string())).collect())
 }
 
 /// Maps an Adobe Glyph Name (`A`, `Euro`, `uniXXXX`, `uXXXX`, `afii10017`, etc.) to Unicode.
@@ -725,7 +718,9 @@ fn agl_lookup(name: &str) -> Option<char> {
         }
     }
     match name {
-        "space" | "nbspace" | "nonbreakingspace" => Some(if name == "space" { ' ' } else { '\u{00A0}' }),
+        "space" | "nbspace" | "nonbreakingspace" => {
+            Some(if name == "space" { ' ' } else { '\u{00A0}' })
+        }
         "exclam" => Some('!'),
         "quotedbl" => Some('"'),
         "numbersign" => Some('#'),
@@ -1017,14 +1012,14 @@ const WIN_ANSI_TABLE: [Option<char>; 256] = build_win_ansi_table();
 
 const fn build_mac_roman_table() -> [Option<char>; 256] {
     const HIGH: [char; 128] = [
-        'Ä', 'Å', 'Ç', 'É', 'Ñ', 'Ö', 'Ü', 'á', 'à', 'â', 'ä', 'ã', 'å', 'ç', 'é', 'è',
-        'ê', 'ë', 'í', 'ì', 'î', 'ï', 'ñ', 'ó', 'ò', 'ô', 'ö', 'õ', 'ú', 'ù', 'û', 'ü',
-        '†', '°', '¢', '£', '§', '•', '¶', 'ß', '®', '©', '™', '´', '¨', '≠', 'Æ', 'Ø',
-        '∞', '±', '≤', '≥', '¥', 'µ', '∂', '∑', '∏', 'π', '∫', 'ª', 'º', 'Ω', 'æ', 'ø',
-        '¿', '¡', '¬', '√', 'ƒ', '≈', '∆', '«', '»', '…', '\u{00A0}', 'À', 'Ã', 'Õ', 'Œ', 'œ',
-        '–', '—', '“', '”', '‘', '’', '÷', '◊', 'ÿ', 'Ÿ', '⁄', '€', '‹', '›', 'ﬁ', 'ﬂ',
-        '‡', '·', '‚', '„', '‰', 'Â', 'Ê', 'Á', 'Ë', 'È', 'Í', 'Î', 'Ï', 'Ì', 'Ó', 'Ô',
-        '\u{F8FF}', 'Ò', 'Ú', 'Û', 'Ù', 'ı', 'ˆ', '˜', '¯', '˘', '˙', '˚', '¸', '˝', '˛', 'ˇ',
+        'Ä', 'Å', 'Ç', 'É', 'Ñ', 'Ö', 'Ü', 'á', 'à', 'â', 'ä', 'ã', 'å', 'ç', 'é', 'è', 'ê', 'ë',
+        'í', 'ì', 'î', 'ï', 'ñ', 'ó', 'ò', 'ô', 'ö', 'õ', 'ú', 'ù', 'û', 'ü', '†', '°', '¢', '£',
+        '§', '•', '¶', 'ß', '®', '©', '™', '´', '¨', '≠', 'Æ', 'Ø', '∞', '±', '≤', '≥', '¥', 'µ',
+        '∂', '∑', '∏', 'π', '∫', 'ª', 'º', 'Ω', 'æ', 'ø', '¿', '¡', '¬', '√', 'ƒ', '≈', '∆', '«',
+        '»', '…', '\u{00A0}', 'À', 'Ã', 'Õ', 'Œ', 'œ', '–', '—', '“', '”', '‘', '’', '÷', '◊', 'ÿ',
+        'Ÿ', '⁄', '€', '‹', '›', 'ﬁ', 'ﬂ', '‡', '·', '‚', '„', '‰', 'Â', 'Ê', 'Á', 'Ë', 'È', 'Í',
+        'Î', 'Ï', 'Ì', 'Ó', 'Ô', '\u{F8FF}', 'Ò', 'Ú', 'Û', 'Ù', 'ı', 'ˆ', '˜', '¯', '˘', '˙', '˚',
+        '¸', '˝', '˛', 'ˇ',
     ];
     let mut t = [None; 256];
     let mut b: u8 = 0x20;

@@ -184,7 +184,10 @@ fn stdin_json_fast_scan_prefix_limit_and_estimated() {
             format, estimated, ..
         } => {
             assert_eq!(format, "json");
-            assert!(estimated, "FastScan on large stdin stream must be estimated");
+            assert!(
+                estimated,
+                "FastScan on large stdin stream must be estimated"
+            );
         }
         other @ ExtractRouteOutcome::Skipped(_) => panic!("unexpected outcome: {other:?}"),
     }

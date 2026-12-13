@@ -119,10 +119,7 @@ fn assert_dir_registry_crc_roundtrip(reg: &DirRegistry, expected_unix_id: u32) {
     assert_eq!(loaded.len(), reg.len());
     assert_eq!(loaded.root().total_objects, reg.root().total_objects);
     assert_eq!(loaded.root().clean_objects, reg.root().clean_objects);
-    assert_eq!(
-        loaded.find_by_path("/var/log/app"),
-        Some(expected_unix_id)
-    );
+    assert_eq!(loaded.find_by_path("/var/log/app"), Some(expected_unix_id));
 
     let mut file = OpenOptions::new()
         .read(true)
@@ -141,6 +138,7 @@ fn assert_dir_registry_crc_roundtrip(reg: &DirRegistry, expected_unix_id: u32) {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn dir_registry_normalizes_paths_computes_iterative_euler_and_roundtrips_crc() {
     let mut reg = DirRegistry::new();
 
@@ -169,10 +167,30 @@ fn dir_registry_normalizes_paths_computes_iterative_euler_and_roundtrips_crc() {
         1,
     );
     let d_stdin = reg.record_object("stdin://-", ObjectStatus::Affected, 64, 2);
-    let d_win_ext = reg.record_object(r"\\?\C:\Users\Alice\docs\long.txt", ObjectStatus::Affected, 128, 1);
-    let d_unc_ext = reg.record_object(r"\\?\UNC\filesrv\share\sub\doc.txt", ObjectStatus::Affected, 128, 1);
-    let d_localhost = reg.record_object("file://localhost/var/log/app/host.log", ObjectStatus::Affected, 64, 0);
-    let d_localhost_backup = reg.record_object("file://localhost_backup/data/item.txt", ObjectStatus::Affected, 64, 0);
+    let d_win_ext = reg.record_object(
+        r"\\?\C:\Users\Alice\docs\long.txt",
+        ObjectStatus::Affected,
+        128,
+        1,
+    );
+    let d_unc_ext = reg.record_object(
+        r"\\?\UNC\filesrv\share\sub\doc.txt",
+        ObjectStatus::Affected,
+        128,
+        1,
+    );
+    let d_localhost = reg.record_object(
+        "file://localhost/var/log/app/host.log",
+        ObjectStatus::Affected,
+        64,
+        0,
+    );
+    let d_localhost_backup = reg.record_object(
+        "file://localhost_backup/data/item.txt",
+        ObjectStatus::Affected,
+        64,
+        0,
+    );
 
     assert_eq!(d_win, d_win_uri);
     assert_eq!(d_win, d_win_ext);
@@ -182,7 +200,9 @@ fn dir_registry_normalizes_paths_computes_iterative_euler_and_roundtrips_crc() {
         "//filesrv/share/sub"
     );
     assert_eq!(
-        reg.get(d_localhost_backup).expect("localhost_backup").full_path,
+        reg.get(d_localhost_backup)
+            .expect("localhost_backup")
+            .full_path,
         "localhost_backup/data"
     );
 
@@ -257,7 +277,8 @@ fn clean_objects_excluded_from_live_index_but_counted_in_dir_registry() {
     clean_2.total_bytes = 2500;
     clean_2.scanned_bytes = 2500;
 
-    let mut affected = ObjectScanSummary::new(3, "file:///data/dirty/c.txt", ObjectStatus::Affected);
+    let mut affected =
+        ObjectScanSummary::new(3, "file:///data/dirty/c.txt", ObjectStatus::Affected);
     affected.total_bytes = 500;
     affected.scanned_bytes = 500;
     affected.detector_ids = vec![DetectorId(0)];
@@ -271,7 +292,8 @@ fn clean_objects_excluded_from_live_index_but_counted_in_dir_registry() {
     skipped.total_bytes = 700;
     skipped.skip_reason = Some(SkipReason::Encrypted);
 
-    let mut errored = ObjectScanSummary::new(5, "file:///data/dirty/sub/e.csv", ObjectStatus::Errored);
+    let mut errored =
+        ObjectScanSummary::new(5, "file:///data/dirty/sub/e.csv", ObjectStatus::Errored);
     errored.total_bytes = 900;
     errored.error_kind = Some(ErrorKind::StallTimeout);
 
@@ -320,7 +342,9 @@ fn clean_objects_excluded_from_live_index_but_counted_in_dir_registry() {
     assert_eq!(data_node.total_findings, 2);
 
     assert!(dirty_node.euler_in <= sub_node.euler_in && sub_node.euler_in <= dirty_node.euler_out);
-    assert!(!(clean_node.euler_in <= sub_node.euler_in && sub_node.euler_in <= clean_node.euler_out));
+    assert!(
+        !(clean_node.euler_in <= sub_node.euler_in && sub_node.euler_in <= clean_node.euler_out)
+    );
 
     let summary = store.finalize().expect("finalize");
     assert_eq!(summary.clean_objects, 2);
@@ -329,10 +353,7 @@ fn clean_objects_excluded_from_live_index_but_counted_in_dir_registry() {
     assert_eq!(summary.errored_objects, 1);
 }
 
-fn spawn_live_reader(
-    store: ScanStore,
-    stop: Arc<AtomicBool>,
-) -> thread::JoinHandle<usize> {
+fn spawn_live_reader(store: ScanStore, stop: Arc<AtomicBool>) -> thread::JoinHandle<usize> {
     thread::spawn(move || {
         let mut prev_rows = 0u32;
         let mut prev_gen = 0u64;
@@ -559,10 +580,7 @@ fn live_segmented_index_135k_objects_arcswap_detector_65000_and_fast_reload() {
         loaded_snap.dir_registry.root().total_bytes,
         orig_snap.dir_registry.root().total_bytes
     );
-    assert_eq!(
-        loaded_snap.dir_registry.len(),
-        orig_snap.dir_registry.len()
-    );
+    assert_eq!(loaded_snap.dir_registry.len(), orig_snap.dir_registry.len());
 
     for check_row in [0u32, 97, 65_535, 65_536, 131_071, 131_072, 134_999] {
         let orig_row = orig_snap.get_row(check_row).expect("orig row");
@@ -806,7 +824,8 @@ fn concurrent_multi_worker_publish_and_finalize_preserves_monotonic_snapshots() 
     let _ = reader.join().expect("reader join");
 
     let summary = store.finalize().expect("finalize");
-    let expected_total = summary.affected_objects + summary.skipped_objects + summary.errored_objects;
+    let expected_total =
+        summary.affected_objects + summary.skipped_objects + summary.errored_objects;
     let snap = Arc::clone(&store.live_index_snapshot());
     assert_eq!(u64::from(snap.total_rows), expected_total);
     assert_eq!(snap.dir_registry.root().total_objects, 1000);
@@ -996,7 +1015,8 @@ fn dir_registry_rejects_oversized_node_count_without_oom_and_rebuilds_from_wal()
     store.close();
     drop(store);
 
-    fs::write(scan_dir.join("index").join("dir_registry.bin"), &bytes).expect("overwrite dir_registry");
+    fs::write(scan_dir.join("index").join("dir_registry.bin"), &bytes)
+        .expect("overwrite dir_registry");
     let manifest_path = scan_dir.join("index").join("manifest.json");
     let mut manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(&manifest_path).expect("read manifest")).expect("json");
@@ -1103,7 +1123,8 @@ fn dir_registry_serialize_rejects_dirty_euler_and_deserialize_validates_euler() 
 
     reg.recompute_euler();
     let valid_path = tmp.path().join("valid_dir.bin");
-    reg.serialize_to_file(&valid_path).expect("serialize clean euler");
+    reg.serialize_to_file(&valid_path)
+        .expect("serialize clean euler");
 
     // Corrupt root's euler_out (header=16, node_count=4, dir_id=4, parent_id=4, euler_in=4 => offset 32..36).
     let mut bytes = fs::read(&valid_path).expect("read valid");

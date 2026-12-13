@@ -54,7 +54,11 @@ pub(crate) fn write_run_file(
     for (key, accum) in entries {
         write_and_crc(&mut writer, &mut crc, &key.value_hmac.0)?;
         write_and_crc(&mut writer, &mut crc, &key.detector_id.0.to_le_bytes())?;
-        write_and_crc(&mut writer, &mut crc, &accum.severity.as_u16().to_le_bytes())?;
+        write_and_crc(
+            &mut writer,
+            &mut crc,
+            &accum.severity.as_u16().to_le_bytes(),
+        )?;
         write_and_crc(&mut writer, &mut crc, &key.object_id.to_le_bytes())?;
         write_and_crc(&mut writer, &mut crc, &key.generation.to_le_bytes())?;
         write_and_crc(&mut writer, &mut crc, &accum.count.to_le_bytes())?;
@@ -328,9 +332,8 @@ pub(crate) fn rebuild_all_runs_from_runtime(
 ) -> Result<(), SinkError> {
     cleanup_runs_dir(runs_dir)?;
 
-    let mut partitions: Vec<HashMap<DistinctKey, DistinctAccum>> = (0..DISTINCT_PARTITIONS)
-        .map(|_| HashMap::new())
-        .collect();
+    let mut partitions: Vec<HashMap<DistinctKey, DistinctAccum>> =
+        (0..DISTINCT_PARTITIONS).map(|_| HashMap::new()).collect();
     let mut approx_bytes = 0usize;
     let mut spill_seq = 0u64;
 
@@ -402,9 +405,8 @@ pub(crate) fn recover_runs_for_previous_epoch(
         }
     }
 
-    let mut partitions: Vec<HashMap<DistinctKey, DistinctAccum>> = (0..DISTINCT_PARTITIONS)
-        .map(|_| HashMap::new())
-        .collect();
+    let mut partitions: Vec<HashMap<DistinctKey, DistinctAccum>> =
+        (0..DISTINCT_PARTITIONS).map(|_| HashMap::new()).collect();
     let mut approx_bytes = 0usize;
     let mut spill_seq = 0u64;
 
@@ -436,7 +438,12 @@ pub(crate) fn recover_runs_for_previous_epoch(
                     approx_bytes = approx_bytes.saturating_add(delta);
                 }
                 if approx_bytes >= RECOVERY_SPILL_THRESHOLD_BYTES {
-                    flush_recovery_partitions(runs_dir, prev_epoch, &mut partitions, &mut spill_seq)?;
+                    flush_recovery_partitions(
+                        runs_dir,
+                        prev_epoch,
+                        &mut partitions,
+                        &mut spill_seq,
+                    )?;
                     approx_bytes = 0;
                 }
             }

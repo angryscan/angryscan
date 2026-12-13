@@ -98,11 +98,8 @@ impl<'a> BatchEmitter<'a> {
                 && batch_bytes.saturating_add(rec_bytes) > self.max_batch_bytes
             {
                 let count = u64::try_from(batch_findings.len()).unwrap_or(u64::MAX);
-                let batch = FindingBatch::new(
-                    std::mem::take(&mut batch_findings),
-                    Vec::new(),
-                    Vec::new(),
-                );
+                let batch =
+                    FindingBatch::new(std::mem::take(&mut batch_findings), Vec::new(), Vec::new());
                 self.writer.emit_batch(batch)?;
                 self.findings_emitted = self.findings_emitted.saturating_add(count);
                 batch_bytes = 0;

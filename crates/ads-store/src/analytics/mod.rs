@@ -18,11 +18,11 @@ pub use query::{
     query_detector_intersection_in_snapshot, query_objects_in_snapshot, query_treemap_in_snapshot,
 };
 pub use types::{
-    CooccurrenceMatrix, CooccurrencePair, DEFAULT_INTERSECTION_SAMPLE_LIMIT,
-    DetectorFormatHeatmap, DiffOptions, FacetCounts, HeatmapCell, IntersectionResult, ObjectFilter,
-    ObjectPageRequest, ObjectPageResponse, ObjectRow, ObjectSort, PathDiff, PathDiffItem,
-    PersistingLeakEntry, PersistingPathDiff, ScanDiff, TreemapNode, TreemapResult, ValueDiff,
-    ValueDiffStatus, ValueLeakEntry,
+    CooccurrenceMatrix, CooccurrencePair, DEFAULT_INTERSECTION_SAMPLE_LIMIT, DetectorFormatHeatmap,
+    DiffOptions, FacetCounts, HeatmapCell, IntersectionResult, ObjectFilter, ObjectPageRequest,
+    ObjectPageResponse, ObjectRow, ObjectSort, PathDiff, PathDiffItem, PersistingLeakEntry,
+    PersistingPathDiff, ScanDiff, TreemapNode, TreemapResult, ValueDiff, ValueDiffStatus,
+    ValueLeakEntry,
 };
 
 impl ScanStore {
@@ -142,7 +142,10 @@ fn materialize_bitmap_rows(bitmap: &RoaringBitmap, snapshot: &IndexSnapshot) -> 
         .unwrap_or(usize::MAX)
         .min(snapshot.total_rows as usize);
     let mut rows = Vec::with_capacity(cap);
-    for row_id in bitmap.iter().take_while(|&row_id| row_id < snapshot.total_rows) {
+    for row_id in bitmap
+        .iter()
+        .take_while(|&row_id| row_id < snapshot.total_rows)
+    {
         if let Some(row_ref) = snapshot.get_row(row_id) {
             rows.push(query::materialize_row(&row_ref, snapshot));
         }

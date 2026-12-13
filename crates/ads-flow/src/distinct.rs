@@ -204,7 +204,10 @@ mod tests {
             counter.insert(synth_hmac(i));
         }
 
-        assert!(!counter.is_exact(), "must switch to HyperLogLog above EXACT_THRESHOLD");
+        assert!(
+            !counter.is_exact(),
+            "must switch to HyperLogLog above EXACT_THRESHOLD"
+        );
         assert_eq!(
             counter.heap_bytes(),
             HLL_REGISTERS,

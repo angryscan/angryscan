@@ -39,7 +39,10 @@ secret.aws secret.jwt secret.private_key pii financial credential \
 /// Builds the shared `zstd` encoder dictionary.
 #[must_use]
 pub(crate) fn build_encoder_dictionary() -> Arc<EncoderDictionary<'static>> {
-    Arc::new(EncoderDictionary::copy(OCC_RAW_DICTIONARY_V1, OCC_ZSTD_LEVEL))
+    Arc::new(EncoderDictionary::copy(
+        OCC_RAW_DICTIONARY_V1,
+        OCC_ZSTD_LEVEL,
+    ))
 }
 
 /// Builds the shared `zstd` decoder dictionary.
@@ -97,8 +100,8 @@ impl OccSegmentWriter {
         worker_id: u16,
         dict: &EncoderDictionary<'static>,
     ) -> Result<Self, SinkError> {
-        let compressor =
-            Compressor::with_prepared_dictionary(dict).map_err(|err| SinkError::Io(err.to_string()))?;
+        let compressor = Compressor::with_prepared_dictionary(dict)
+            .map_err(|err| SinkError::Io(err.to_string()))?;
         Ok(Self {
             seg_path: occ_dir.join(segment_filename(epoch, worker_id)),
             epoch,

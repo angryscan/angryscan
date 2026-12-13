@@ -250,8 +250,9 @@ impl OffsetMap {
                 } else {
                     rel / utf8_unit
                 };
-                let byte_delta =
-                    u64::try_from(char_idx).unwrap_or(u64::MAX).saturating_mul(u64::from(run.raw_unit_len));
+                let byte_delta = u64::try_from(char_idx)
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(u64::from(run.raw_unit_len));
                 run.raw_start.saturating_add(byte_delta).min(*raw_end)
             }
         }
@@ -353,12 +354,17 @@ pub fn decode_chunk_with_map(
                 consume_len,
             )
         }
-        TextEncoding::Utf16Le => decode_utf16_with_map(raw, raw_base_offset, encoding, false, is_eof),
-        TextEncoding::Utf16Be => decode_utf16_with_map(raw, raw_base_offset, encoding, true, is_eof),
+        TextEncoding::Utf16Le => {
+            decode_utf16_with_map(raw, raw_base_offset, encoding, false, is_eof)
+        }
+        TextEncoding::Utf16Be => {
+            decode_utf16_with_map(raw, raw_base_offset, encoding, true, is_eof)
+        }
         _ if encoding.encoding_rs().is_single_byte() => {
             let text = decode_single_byte_string(raw, encoding.encoding_rs());
             let runs = build_runs_for_single_byte(&text, raw_base_offset);
-            let raw_end = raw_base_offset.saturating_add(u64::try_from(raw.len()).unwrap_or(u64::MAX));
+            let raw_end =
+                raw_base_offset.saturating_add(u64::try_from(raw.len()).unwrap_or(u64::MAX));
             let utf8_len = text.len();
             (
                 DecodedTextChunk {
@@ -748,7 +754,10 @@ fn record_generic_step(
 ) {
     let char_count = decoded_slice.chars().count();
     if char_count == 1 {
-        let ch = decoded_slice.chars().next().unwrap_or(char::REPLACEMENT_CHARACTER);
+        let ch = decoded_slice
+            .chars()
+            .next()
+            .unwrap_or(char::REPLACEMENT_CHARACTER);
         let ulen = u8::try_from(ch.len_utf8()).unwrap_or(1);
         let rlen = if total_raw == 0 {
             0
@@ -794,13 +803,11 @@ fn push_run(
         && last.raw_unit_len == raw_unit_len
         && last.utf8_unit_len == utf8_unit_len
         && last.utf8_end == *utf8_pos
-        && last.raw_start
-            .saturating_add(
-                u64::try_from((last.utf8_end - last.utf8_start) / usize::from(last.utf8_unit_len))
-                    .unwrap_or(u64::MAX)
-                    .saturating_mul(u64::from(last.raw_unit_len)),
-            )
-            == *raw_pos
+        && last.raw_start.saturating_add(
+            u64::try_from((last.utf8_end - last.utf8_start) / usize::from(last.utf8_unit_len))
+                .unwrap_or(u64::MAX)
+                .saturating_mul(u64::from(last.raw_unit_len)),
+        ) == *raw_pos
     {
         last.utf8_end += u_len;
     } else {
@@ -963,7 +970,10 @@ fn analyze_utf8_sample(sample: &[u8]) -> (usize, usize, bool) {
         let inv = chunk.invalid();
         invalid_bytes += inv.len();
         for &b in inv {
-            if matches!(b, 0xC0 | 0xC1 | 0xF5..=0xFE | 0x81 | 0x8D | 0x8F | 0x90 | 0x9D) {
+            if matches!(
+                b,
+                0xC0 | 0xC1 | 0xF5..=0xFE | 0x81 | 0x8D | 0x8F | 0x90 | 0x9D
+            ) {
                 has_impossible = true;
             }
         }
@@ -1033,7 +1043,9 @@ fn is_plausible_utf16_units(even_bytes: &[u8], big_endian: bool) -> bool {
     while i + 1 < even_bytes.len() {
         let unit = read_u16_at(even_bytes, i, big_endian);
         if is_high_surrogate(unit) {
-            if i + 3 < even_bytes.len() && is_low_surrogate(read_u16_at(even_bytes, i + 2, big_endian)) {
+            if i + 3 < even_bytes.len()
+                && is_low_surrogate(read_u16_at(even_bytes, i + 2, big_endian))
+            {
                 i += 4;
                 continue;
             }
@@ -1042,7 +1054,12 @@ fn is_plausible_utf16_units(even_bytes: &[u8], big_endian: bool) -> bool {
         if is_low_surrogate(unit) {
             return false;
         }
-        if unit < 0x20 && !matches!(unit, 0x0009 | 0x000A | 0x000D | 0x000B | 0x000C | 0x001A | 0x001B) {
+        if unit < 0x20
+            && !matches!(
+                unit,
+                0x0009 | 0x000A | 0x000D | 0x000B | 0x000C | 0x001A | 0x001B
+            )
+        {
             ctrl_count += 1;
         }
         i += 2;
@@ -1194,8 +1211,9 @@ fn read_probe_head_random_access(
     input: &ExtractInput<'_>,
     total_len: u64,
 ) -> Result<Vec<u8>, ExtractError> {
-    let head_len = usize::try_from(total_len.min(u64::try_from(PROBE_HEAD_MAX_BYTES).unwrap_or(u64::MAX)))
-        .unwrap_or(PROBE_HEAD_MAX_BYTES);
+    let head_len =
+        usize::try_from(total_len.min(u64::try_from(PROBE_HEAD_MAX_BYTES).unwrap_or(u64::MAX)))
+            .unwrap_or(PROBE_HEAD_MAX_BYTES);
     let mut head = vec![0u8; head_len];
     if head_len > 0 {
         input.read_exact_at(0, &mut head)?;
@@ -1253,7 +1271,16 @@ fn extract_random_access(
 
     for window in planned.windows {
         ctx.check_cancelled()?;
-        emit_random_access_window(input, ctx, emitter, window, bom_len_u64, total_len, encoding, enc_name)?;
+        emit_random_access_window(
+            input,
+            ctx,
+            emitter,
+            window,
+            bom_len_u64,
+            total_len,
+            encoding,
+            enc_name,
+        )?;
     }
 
     Ok(ExtractOutcome::Completed {
@@ -1352,8 +1379,9 @@ fn emit_random_access_window_with(
 
     while pos < end {
         ctx.check_cancelled()?;
-        let remaining = usize::try_from((end - pos).min(u64::try_from(TEXT_CHUNK_BYTES).unwrap_or(u64::MAX)))
-            .unwrap_or(TEXT_CHUNK_BYTES);
+        let remaining =
+            usize::try_from((end - pos).min(u64::try_from(TEXT_CHUNK_BYTES).unwrap_or(u64::MAX)))
+                .unwrap_or(TEXT_CHUNK_BYTES);
         input.read_exact_at(pos, &mut buf[..remaining])?;
 
         let (chunk_raw, chunk_base) = if carry.is_empty() {
@@ -1369,7 +1397,8 @@ fn emit_random_access_window_with(
             skipped_leading_cont = true;
         }
         let active_raw = &chunk_raw[emit_start_rel..];
-        let active_base = chunk_base.saturating_add(u64::try_from(emit_start_rel).unwrap_or(u64::MAX));
+        let active_base =
+            chunk_base.saturating_add(u64::try_from(emit_start_rel).unwrap_or(u64::MAX));
         let is_window_eof = pos + u64::try_from(remaining).unwrap_or(u64::MAX) == end;
         let is_true_eof = is_window_eof && end == total_len;
 
@@ -1388,7 +1417,8 @@ fn emit_random_access_window_with(
             if leftover.is_empty() {
                 carry.clear();
             } else {
-                carry_offset = active_base.saturating_add(u64::try_from(consumed).unwrap_or(u64::MAX));
+                carry_offset =
+                    active_base.saturating_add(u64::try_from(consumed).unwrap_or(u64::MAX));
                 carry = leftover.to_vec();
             }
         } else if active_raw.len() >= TEXT_CHUNK_BYTES || (is_window_eof && is_true_eof) {
@@ -1428,7 +1458,9 @@ fn emit_slice_window_with(
     chunk_decoder: &mut dyn ChunkDecoder,
 ) -> Result<(), ExtractError> {
     let mut start_idx = usize::try_from(start).unwrap_or(full_slice.len());
-    let mut end_idx = usize::try_from(end).unwrap_or(full_slice.len()).min(full_slice.len());
+    let mut end_idx = usize::try_from(end)
+        .unwrap_or(full_slice.len())
+        .min(full_slice.len());
     if start_idx >= end_idx {
         return Ok(());
     }
@@ -1579,8 +1611,10 @@ fn extract_sequential_with(
     let max_bytes = fast_scan_byte_cap(ctx.read_plan)?;
 
     let sample_cap = match max_bytes {
-        Some(cap) => usize::try_from(cap.min(u64::try_from(PROBE_HEAD_MAX_BYTES).unwrap_or(u64::MAX)))
-            .unwrap_or(PROBE_HEAD_MAX_BYTES),
+        Some(cap) => {
+            usize::try_from(cap.min(u64::try_from(PROBE_HEAD_MAX_BYTES).unwrap_or(u64::MAX)))
+                .unwrap_or(PROBE_HEAD_MAX_BYTES)
+        }
         None => PROBE_HEAD_MAX_BYTES,
     };
 
@@ -1589,7 +1623,8 @@ fn extract_sequential_with(
 
     let has_more = !eof_reached
         || known_len.is_some_and(|len| len > u64::try_from(initial.len()).unwrap_or(u64::MAX));
-    let DetectedSample::Text { encoding, bom_len } = detect_text_encoding(&initial, has_more) else {
+    let DetectedSample::Text { encoding, bom_len } = detect_text_encoding(&initial, has_more)
+    else {
         return Ok(ExtractOutcome::Skipped(SkipReason::BinaryUnsupported));
     };
 
@@ -1671,7 +1706,8 @@ fn extract_sequential_with(
         }
     }
 
-    let estimated = max_bytes.is_some_and(|cap| hit_cap && !stream_eof && known_len.is_none_or(|len| len > cap));
+    let estimated = max_bytes
+        .is_some_and(|cap| hit_cap && !stream_eof && known_len.is_none_or(|len| len > cap));
 
     Ok(ExtractOutcome::Completed {
         estimated,
@@ -1846,14 +1882,21 @@ mod tests {
             encoding: enc,
             func: stalling_decoder,
         };
-        let seq_out =
-            extract_sequential_with(&mut seq_input, &ctx, &mut seq_emitter, Some(&mut seq_staller))
-                .unwrap();
+        let seq_out = extract_sequential_with(
+            &mut seq_input,
+            &ctx,
+            &mut seq_emitter,
+            Some(&mut seq_staller),
+        )
+        .unwrap();
         assert!(matches!(seq_out, ExtractOutcome::Completed { .. }));
         assert_eq!(seq_sink.scanned_bytes, expected_len);
         assert!(seq_sink.chunk_ranges.len() >= 3);
         assert_eq!(seq_sink.chunk_ranges.first().map(|r| r.0), Some(0));
-        assert_eq!(seq_sink.chunk_ranges.last().map(|r| r.1), Some(expected_len));
+        assert_eq!(
+            seq_sink.chunk_ranges.last().map(|r| r.1),
+            Some(expected_len)
+        );
         assert!(seq_sink.text.contains("日本語テスト"));
         assert!(seq_sink.text.contains("末尾 5555666677778888"));
 

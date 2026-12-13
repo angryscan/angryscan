@@ -4,7 +4,9 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use ads_sink::{DiscoveryStats, GiantFileCheckpoint, ObjectScanSummary, ScanLifecycleState, SinkError};
+use ads_sink::{
+    DiscoveryStats, GiantFileCheckpoint, ObjectScanSummary, ScanLifecycleState, SinkError,
+};
 use ads_types::{PluginFaultSummary, SourceFingerprint};
 use serde::{Deserialize, Serialize};
 
@@ -130,7 +132,9 @@ impl WalWriter {
         let mut file = OpenOptions::new().read(true).write(true).open(wal_path)?;
         let len = file.metadata()?.len();
         if len < WAL_MAGIC.len() as u64 {
-            return Err(SinkError::Io(String::from("WAL file shorter than magic header")));
+            return Err(SinkError::Io(String::from(
+                "WAL file shorter than magic header",
+            )));
         }
         let mut magic = [0u8; 8];
         file.read_exact(&mut magic)?;
@@ -296,7 +300,9 @@ fn replay_wal_internal(wal_path: &Path, truncate: bool) -> Result<WalReplay, Sin
             break;
         };
         records.push(record);
-        valid_len = valid_len.saturating_add(8).saturating_add(u64::from(payload_len));
+        valid_len = valid_len
+            .saturating_add(8)
+            .saturating_add(u64::from(payload_len));
     }
 
     let truncated_bytes = file_len.saturating_sub(valid_len);

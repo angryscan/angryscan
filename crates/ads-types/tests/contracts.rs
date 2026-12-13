@@ -910,7 +910,8 @@ fn stream_overlap_window_high_u64_offsets_and_adjacent_stripes() {
 
         // Next stripe starts at cut_abs, with an independent shifted local buffer.
         let next_buf_start_rel = cut_rel.saturating_sub(left_ctx.max(1) + 3);
-        let next_buf_end_rel = (next_core_end_rel + max_match_bytes + right_ctx + 6).min(full.len());
+        let next_buf_end_rel =
+            (next_core_end_rel + max_match_bytes + right_ctx + 6).min(full.len());
         let next_buf_start = base_offset + u64::try_from(next_buf_start_rel).unwrap();
         let next_buf = &full[next_buf_start_rel..next_buf_end_rel];
         let next = align_stream_stripe_window(
@@ -928,7 +929,10 @@ fn stream_overlap_window_high_u64_offsets_and_adjacent_stripes() {
         assert!(prev.core_end > cut_abs);
         assert!(text.is_char_boundary(usize::try_from(prev.core_end - base_offset).unwrap()));
 
-        for (win, buf, buf_start) in [(prev, prev_buf, prev_buf_start), (next, next_buf, next_buf_start)] {
+        for (win, buf, buf_start) in [
+            (prev, prev_buf, prev_buf_start),
+            (next, next_buf, next_buf_start),
+        ] {
             assert!(win.window_start <= win.core_start);
             assert!(win.core_start <= win.core_end);
             assert!(win.core_end <= win.window_end);
@@ -1070,7 +1074,10 @@ fn stream_overlap_window_clamps_to_short_buffer_bounds() {
     );
     assert!(short_left_win.window_start >= mid_emoji_buf_start);
     assert!(short_left_win.window_start <= short_left_win.core_start);
-    assert_eq!(short_left_win.window_start, u64::try_from(card_start).unwrap());
+    assert_eq!(
+        short_left_win.window_start,
+        u64::try_from(card_start).unwrap()
+    );
     assert!(!short_left_win.is_bof);
     let ws = usize::try_from(short_left_win.window_start - mid_emoji_buf_start).unwrap();
     let we = usize::try_from(short_left_win.window_end - mid_emoji_buf_start).unwrap();
@@ -1092,7 +1099,10 @@ fn stream_overlap_window_clamps_to_short_buffer_bounds() {
     assert!(short_right_win.window_end <= short_end_u64);
     assert!(short_right_win.window_end >= short_right_win.core_end);
     assert!(!short_right_win.is_eof);
-    assert_eq!(short_right_win.window_end, u64::try_from(rocket_start).unwrap());
+    assert_eq!(
+        short_right_win.window_end,
+        u64::try_from(rocket_start).unwrap()
+    );
     let we = usize::try_from(short_right_win.window_end).unwrap();
     assert!(core::str::from_utf8(&bytes[..short_end_rel][..we]).is_ok());
 }

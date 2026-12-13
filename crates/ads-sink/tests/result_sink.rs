@@ -18,8 +18,9 @@ use ads_sink::{
     compute_byte_progress_ratio,
 };
 use ads_types::{
-    DetectorId, FindingFlags, Hmac256, Locator, LocatorSegment, MaskedPreview, NORMALIZER_VERSION_V1,
-    Normalizer, ObjectFlags, PluginFaultSummary, Severity, SourceFingerprint,
+    DetectorId, FindingFlags, Hmac256, Locator, LocatorSegment, MaskedPreview,
+    NORMALIZER_VERSION_V1, Normalizer, ObjectFlags, PluginFaultSummary, Severity,
+    SourceFingerprint,
 };
 
 const KIB: u64 = 1024;
@@ -840,7 +841,6 @@ fn structural_unit_serde_bounds_and_sink_io_error_work() {
 
 #[test]
 fn canonical_dtos_and_default_result_sink_methods_work() {
-
     let fp = SourceFingerprint {
         size_bytes: 4096,
         mtime_ns: Some(1_700_000_000_000_000_000),
@@ -953,9 +953,10 @@ fn telemetry_handle_reset_and_serde_defaults_work() {
     assert_eq!(h.preliminary_hits(), 0);
     assert_eq!(tracker.active_objects()[0].structural_progress, None);
 
-    let empty_resume = ResumeState::deserialize(
-        MapDeserializer::<std::iter::Empty<(&str, &str)>, DeError>::new(std::iter::empty()),
-    )
+    let empty_resume = ResumeState::deserialize(MapDeserializer::<
+        std::iter::Empty<(&str, &str)>,
+        DeError,
+    >::new(std::iter::empty()))
     .expect("deserialize default ResumeState");
     assert_eq!(empty_resume, ResumeState::default());
 
@@ -1089,14 +1090,14 @@ impl<'de> serde::de::SeqAccess<'de> for TestSeq {
         &mut self,
         seed: T,
     ) -> Result<Option<T::Value>, Self::Error> {
-        self.0
-            .next()
-            .map(|val| seed.deserialize(val))
-            .transpose()
+        self.0.next().map(|val| seed.deserialize(val)).transpose()
     }
 }
 
-struct TestMap(std::vec::IntoIter<(&'static str, TestDeVal)>, Option<TestDeVal>);
+struct TestMap(
+    std::vec::IntoIter<(&'static str, TestDeVal)>,
+    Option<TestDeVal>,
+);
 
 impl<'de> serde::de::MapAccess<'de> for TestMap {
     type Error = serde::de::value::Error;
@@ -1218,7 +1219,10 @@ impl<'de> serde::de::VariantAccess<'de> for TestDeVal {
 impl<'de> serde::Deserializer<'de> for TestDeVal {
     type Error = serde::de::value::Error;
 
-    fn deserialize_any<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+    fn deserialize_any<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
         match self {
             Self::U64(v) => visitor.visit_u64(v),
             Self::U32(v) => visitor.visit_u32(v),
@@ -1232,7 +1236,10 @@ impl<'de> serde::Deserializer<'de> for TestDeVal {
         }
     }
 
-    fn deserialize_option<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+    fn deserialize_option<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
         match self {
             Self::None => visitor.visit_none(),
             other => visitor.visit_some(other),
@@ -1319,7 +1326,10 @@ fn legacy_object_summary_and_finding_record_deserialize_with_serde_defaults() {
         (
             "locator",
             TestDeVal::Map(vec![
-                ("source_uri", TestDeVal::Str(String::from("file:///legacy.txt"))),
+                (
+                    "source_uri",
+                    TestDeVal::Str(String::from("file:///legacy.txt")),
+                ),
                 (
                     "segments",
                     TestDeVal::Seq(vec![TestDeVal::Map(vec![(
@@ -1333,8 +1343,8 @@ fn legacy_object_summary_and_finding_record_deserialize_with_serde_defaults() {
             ]),
         ),
     ]);
-    let finding = FindingRecord::deserialize(legacy_finding)
-        .expect("deserialize legacy FindingRecord");
+    let finding =
+        FindingRecord::deserialize(legacy_finding).expect("deserialize legacy FindingRecord");
     assert_eq!(finding.object_id, 7);
     assert_eq!(finding.detector_id, DetectorId(3));
     assert_eq!(finding.severity, Severity::High);
@@ -1348,7 +1358,7 @@ fn legacy_object_summary_and_finding_record_deserialize_with_serde_defaults() {
 
 #[test]
 fn discard_staged_object_rolls_back_queued_and_drained_data_and_closed_sink_rejects_lifecycle_calls()
-{
+ {
     let gov = make_governor(2048);
     let sink = MemoryBackedResultSink::new(Arc::clone(&gov));
     let mut writer = sink.open_worker_writer(0).expect("open writer");
@@ -1371,12 +1381,8 @@ fn discard_staged_object_rolls_back_queued_and_drained_data_and_closed_sink_reje
     // 2. Batch 2 for object 1 remains queued (holds 512 bytes of quota).
     writer
         .try_emit_batch(
-            FindingBatch::new(
-                vec![sample_finding(1, 100)],
-                Vec::new(),
-                Vec::new(),
-            )
-            .with_batch_bytes(512),
+            FindingBatch::new(vec![sample_finding(1, 100)], Vec::new(), Vec::new())
+                .with_batch_bytes(512),
         )
         .expect("emit batch 2");
 
@@ -1396,7 +1402,8 @@ fn discard_staged_object_rolls_back_queued_and_drained_data_and_closed_sink_reje
     assert_eq!(gov.pool_stats(PoolKind::FindingsStream).used_bytes, 1024);
 
     // Discard object 1 before Tier-2 re-emission.
-    sink.discard_staged_object(1).expect("discard staged object 1");
+    sink.discard_staged_object(1)
+        .expect("discard staged object 1");
 
     // Emptied batch 2 must be removed and its BufferLease released; mixed batch 3 remains without object 1.
     assert_eq!(sink.queued_batches(), 1);

@@ -389,7 +389,8 @@ pub(crate) fn merge_runs_to_distinct(
 ) -> Result<DistinctIndexSummary, SinkError> {
     fs::create_dir_all(distinct_dir)?;
 
-    let mut runs_by_partition: Vec<Vec<PathBuf>> = (0..DISTINCT_PARTITIONS).map(|_| Vec::new()).collect();
+    let mut runs_by_partition: Vec<Vec<PathBuf>> =
+        (0..DISTINCT_PARTITIONS).map(|_| Vec::new()).collect();
     if runs_dir.is_dir() {
         for entry in fs::read_dir(runs_dir)? {
             let entry = entry?;
@@ -479,9 +480,12 @@ fn merge_single_partition_with_fan_in(
             let sources = open_merge_sources(partition, chunk, inputs_are_intermediate)?;
             let inter_path =
                 runs_dir.join(format!(".merge_p{partition:02}_r{round}_c{chunk_idx}.run"));
-            let mut inter_writer =
-                MergeRunWriter::create(runs_dir, inter_path.clone(), partition)?;
-            merge_chunk(sources, object_lookup, MergeSink::Intermediate(&mut inter_writer))?;
+            let mut inter_writer = MergeRunWriter::create(runs_dir, inter_path.clone(), partition)?;
+            merge_chunk(
+                sources,
+                object_lookup,
+                MergeSink::Intermediate(&mut inter_writer),
+            )?;
             if inter_writer.finish()? > 0 {
                 next_paths.push(inter_path);
             }

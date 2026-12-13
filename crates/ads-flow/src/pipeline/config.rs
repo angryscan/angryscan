@@ -379,7 +379,11 @@ impl<'a> PipelineShared<'a> {
         }
     }
 
-    pub(crate) fn try_reserve_io_slab(&self, slab_bytes: u64, arena_cap: u64) -> Option<IoSlabLease> {
+    pub(crate) fn try_reserve_io_slab(
+        &self,
+        slab_bytes: u64,
+        arena_cap: u64,
+    ) -> Option<IoSlabLease> {
         let allow_single_thread = self
             .config
             .resume_state

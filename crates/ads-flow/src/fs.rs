@@ -224,17 +224,12 @@ impl DataSource for FsDataSource {
             }
 
             let mut ancestors = HashSet::new();
-            let dir_id = match acquire_dir_identity(
-                open_root.as_ref(),
-                &abs_root,
-                &meta,
-                cancel,
-                emit,
-            )? {
-                ResolveOutcome::Ready(id) => id,
-                ResolveOutcome::Skip => continue,
-                ResolveOutcome::Stop => return Ok(()),
-            };
+            let dir_id =
+                match acquire_dir_identity(open_root.as_ref(), &abs_root, &meta, cancel, emit)? {
+                    ResolveOutcome::Ready(id) => id,
+                    ResolveOutcome::Skip => continue,
+                    ResolveOutcome::Stop => return Ok(()),
+                };
             ancestors.insert(dir_id);
 
             let keep_going = self.walk_directory(
@@ -309,14 +304,7 @@ impl FsDataSource {
 
         for entry in entries {
             if !self.visit_dir_entry(
-                root_abs,
-                dir_abs,
-                &entry,
-                root_dev,
-                depth,
-                ancestors,
-                cancel,
-                emit,
+                root_abs, dir_abs, &entry, root_dev, depth, ancestors, cancel, emit,
             )? {
                 return Ok(false);
             }
@@ -859,21 +847,17 @@ fn compile_glob_set(
     }
 
     let relative = if has_rel {
-        Some(
-            rel_builder
-                .build()
-                .map_err(|e| DataSourceError::CorruptFormat(format!("failed to build glob set: {e}")))?,
-        )
+        Some(rel_builder.build().map_err(|e| {
+            DataSourceError::CorruptFormat(format!("failed to build glob set: {e}"))
+        })?)
     } else {
         None
     };
 
     let absolute = if has_abs {
-        Some(
-            abs_builder
-                .build()
-                .map_err(|e| DataSourceError::CorruptFormat(format!("failed to build glob set: {e}")))?,
-        )
+        Some(abs_builder.build().map_err(|e| {
+            DataSourceError::CorruptFormat(format!("failed to build glob set: {e}"))
+        })?)
     } else {
         None
     };

@@ -84,7 +84,11 @@ fn test_governor() -> Arc<MemoryGovernor> {
 fn encode_utf16(text: &str, big_endian: bool, with_bom: bool) -> Vec<u8> {
     let mut out = Vec::new();
     if with_bom {
-        out.extend_from_slice(if big_endian { &[0xFE, 0xFF] } else { &[0xFF, 0xFE] });
+        out.extend_from_slice(if big_endian {
+            &[0xFE, 0xFF]
+        } else {
+            &[0xFF, 0xFE]
+        });
     }
     for unit in text.encode_utf16() {
         out.extend_from_slice(&if big_endian {
@@ -230,15 +234,15 @@ fn verify_encoding_case(
         case.expected_enc_name
     );
 
-    let decoded = decode_slice_with_map(&raw[case.bom_len..], case.bom_len as u64, case.expected_enc);
+    let decoded =
+        decode_slice_with_map(&raw[case.bom_len..], case.bom_len as u64, case.expected_enc);
     assert_eq!(decoded.text, full_text);
 
     for needle in [case.needle_name, case.needle_card] {
         let u_start = decoded.text.find(needle).unwrap();
         let u_end = u_start + needle.len();
         let (raw_s, raw_e) = decoded.map_utf8_span_to_raw(u_start, u_end);
-        let raw_slice =
-            &raw[usize::try_from(raw_s).unwrap()..usize::try_from(raw_e).unwrap()];
+        let raw_slice = &raw[usize::try_from(raw_s).unwrap()..usize::try_from(raw_e).unwrap()];
 
         let redecoded = decode_slice_with_map(raw_slice, raw_s, case.expected_enc);
         assert_eq!(
@@ -280,7 +284,8 @@ fn decodes_cp1251_koi8r_windows1252_utf16le_utf16be_with_exact_reverse_offset_ma
     let (koi8r_bytes, _, had_err2) = KOI8_R.encode(ru_sample);
     assert!(!had_err2);
 
-    let win1252_sample = "Customer: José Müller, café résumé €100, Straße 12, card 5500112233445566";
+    let win1252_sample =
+        "Customer: José Müller, café résumé €100, Straße 12, card 5500112233445566";
     let (win1252_bytes, _, had_err3) = WINDOWS_1252.encode(win1252_sample);
     assert!(!had_err3);
 
@@ -503,15 +508,29 @@ fn csv_and_tsv_autodetect_delimiters_bom_headers_and_exact_locators() {
     }
 
     // Progress must include StructuralUnit::Rows = 2
-    assert!(sink.progress.iter().any(|(_, st)| {
-        matches!(st, Some((StructuralUnit::Rows, 2, None)))
-    }));
+    assert!(
+        sink.progress
+            .iter()
+            .any(|(_, st)| { matches!(st, Some((StructuralUnit::Rows, 2, None))) })
+    );
 
     // 2. Semicolon `;`, Tab `\t`, Pipe `|` auto-detection (even without extension!)
     for (delim, sample, ext) in [
-        (';', b"id;email;snils\n1;a@b.ru;112-233-445 95\n2;c@d.ru;123-456-789 00\n".as_slice(), "csv"),
-        ('\t', b"id\temail\tsnils\n1\ta@b.ru\t112-233-445 95\n2\tc@d.ru\t123-456-789 00\n".as_slice(), "tsv"),
-        ('|', b"id|email|snils\n1|a@b.ru|112-233-445 95\n2|c@d.ru|123-456-789 00\n".as_slice(), "csv"),
+        (
+            ';',
+            b"id;email;snils\n1;a@b.ru;112-233-445 95\n2;c@d.ru;123-456-789 00\n".as_slice(),
+            "csv",
+        ),
+        (
+            '\t',
+            b"id\temail\tsnils\n1\ta@b.ru\t112-233-445 95\n2\tc@d.ru\t123-456-789 00\n".as_slice(),
+            "tsv",
+        ),
+        (
+            '|',
+            b"id|email|snils\n1|a@b.ru|112-233-445 95\n2|c@d.ru|123-456-789 00\n".as_slice(),
+            "csv",
+        ),
     ] {
         let mut d_sink = CapturingSink::default();
         let d_info = ProbeInfo::new(sample).with_extension(ext);
@@ -529,6 +548,7 @@ fn csv_and_tsv_autodetect_delimiters_bom_headers_and_exact_locators() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn speculative_csv_striping_matches_sequential_100_percent_with_boundary_multiline_quotes() {
     // Construct a CSV (~96 KiB) with stripe size = 4096 bytes so dozens of boundaries occur,
     // deliberately placing multiline quoted cells, `""` escapes, and `\r\n` right across 4096-byte seams!
@@ -541,7 +561,10 @@ fn speculative_csv_striping_matches_sequential_100_percent_with_boundary_multili
             if target_boundary > csv.len() && target_boundary - csv.len() < 120 {
                 let pad_len = target_boundary - csv.len() - 10;
                 let pad = "x".repeat(pad_len);
-                csv.extend_from_slice(format!("u{row_num},4111000011112222,\"{pad}\nline2\n\"\"quoted\"\" end\"\r\n").as_bytes());
+                csv.extend_from_slice(
+                    format!("u{row_num},4111000011112222,\"{pad}\nline2\n\"\"quoted\"\" end\"\r\n")
+                        .as_bytes(),
+                );
                 row_num += 1;
                 continue;
             }
@@ -656,7 +679,8 @@ fn broken_csv_with_unclosed_quote_exceeding_1mib_recovers_without_oom() {
     let mut multiline_broken = Vec::from(&b"name,card\n\"unclosed_start,4000111122223333\n"[..]);
     let mut filler_idx = 0usize;
     while multiline_broken.len() < MAX_QUOTED_FIELD_BYTES + 200_000 {
-        multiline_broken.extend_from_slice(format!("filler_{filler_idx},val_{filler_idx}\n").as_bytes());
+        multiline_broken
+            .extend_from_slice(format!("filler_{filler_idx},val_{filler_idx}\n").as_bytes());
         filler_idx += 1;
     }
     multiline_broken.extend_from_slice(b"Sidorov,4276123456789012\n");
@@ -664,7 +688,10 @@ fn broken_csv_with_unclosed_quote_exceeding_1mib_recovers_without_oom() {
     let registry = ExtractorRegistry::with_builtin_extractors();
     let ctx = ExtractContext::new(test_governor());
 
-    for (case_idx, data) in [&single_line_broken, &multiline_broken].into_iter().enumerate() {
+    for (case_idx, data) in [&single_line_broken, &multiline_broken]
+        .into_iter()
+        .enumerate()
+    {
         let expected_name = if case_idx == 0 { "Ivanov" } else { "Sidorov" };
         let expected_card = if case_idx == 0 {
             "4111222233334444"
@@ -706,14 +733,14 @@ fn broken_csv_with_unclosed_quote_exceeding_1mib_recovers_without_oom() {
     // Also test speculative striping across a > 1 MiB unclosed quote!
     let striped_csv = CsvExtractor::with_striping_config(64 * 1024, 512 * 1024);
     let mut sink = CapturingSink::default();
-    let mut input = ExtractInput::from_random_access(Arc::new(SharedBytesSource(single_line_broken)));
+    let mut input =
+        ExtractInput::from_random_access(Arc::new(SharedBytesSource(single_line_broken)));
     let mut emitter = ads_extract::AttemptEmitter::new(&mut sink, None);
     let outcome = striped_csv.extract(&mut input, &ctx, &mut emitter).unwrap();
     assert!(matches!(outcome, ExtractOutcome::Completed { .. }));
-    assert!(sink
-        .records
-        .iter()
-        .any(|row| row.len() >= 2 && row[0].value == "Ivanov" && row[1].value == "4111222233334444"));
+    assert!(sink.records.iter().any(|row| row.len() >= 2
+        && row[0].value == "Ivanov"
+        && row[1].value == "4111222233334444"));
 }
 
 #[test]
@@ -778,10 +805,7 @@ fn utf8_multibyte_and_dirty_byte_across_256kib_chunk_boundary_stay_exact() {
     assert_eq!(full_text.len(), raw.len());
     assert!(full_text.contains('Я'));
     assert_eq!(full_text.find("4111222233334444"), Some(card_offset));
-    assert_eq!(
-        &raw[card_offset..card_offset + 16],
-        b"4111222233334444"
-    );
+    assert_eq!(&raw[card_offset..card_offset + 16], b"4111222233334444");
 }
 
 #[test]
@@ -847,10 +871,12 @@ fn multi_stripe_and_streaming_csv_recover_from_over_2mib_single_line_unclosed_qu
     streaming_csv
         .extract(&mut stream_input, &ctx, &mut stream_emitter)
         .unwrap();
-    assert!(stream_sink
-        .records
-        .iter()
-        .any(|r| r.len() >= 2 && r[0].value == "FinalPii" && r[1].value == "4111222233334444"));
+    assert!(
+        stream_sink
+            .records
+            .iter()
+            .any(|r| r.len() >= 2 && r[0].value == "FinalPii" && r[1].value == "4111222233334444")
+    );
 
     // 2. Speculative striped path across many 256 KiB stripes (`> 2 MiB` without `\n`)
     let striped_csv = CsvExtractor::with_striping_config(64 * 1024, 256 * 1024);
@@ -861,10 +887,12 @@ fn multi_stripe_and_streaming_csv_recover_from_over_2mib_single_line_unclosed_qu
     striped_csv
         .extract(&mut striped_input, &ctx, &mut striped_emitter)
         .unwrap();
-    assert!(striped_sink
-        .records
-        .iter()
-        .any(|r| r.len() >= 2 && r[0].value == "FinalPii" && r[1].value == "4111222233334444"));
+    assert!(
+        striped_sink
+            .records
+            .iter()
+            .any(|r| r.len() >= 2 && r[0].value == "FinalPii" && r[1].value == "4111222233334444")
+    );
 
     // 3. Sequential stream path
     let mut seq_sink = CapturingSink::default();
@@ -874,10 +902,12 @@ fn multi_stripe_and_streaming_csv_recover_from_over_2mib_single_line_unclosed_qu
     streaming_csv
         .extract(&mut seq_input, &ctx, &mut seq_emitter)
         .unwrap();
-    assert!(seq_sink
-        .records
-        .iter()
-        .any(|r| r.len() >= 2 && r[0].value == "FinalPii" && r[1].value == "4111222233334444"));
+    assert!(
+        seq_sink
+            .records
+            .iter()
+            .any(|r| r.len() >= 2 && r[0].value == "FinalPii" && r[1].value == "4111222233334444")
+    );
 }
 
 #[test]
@@ -925,9 +955,18 @@ fn probe_tiers_allow_extension_only_formats_and_detect_quoted_csv_delimiters() {
     // Single-column `.csv` has no Magic structure -> ExtensionOnly, yet still beats TextExtractor (50 < 200).
     let single_col_csv = b"card\n4111222233334444\n";
     let csv_info = ProbeInfo::new(single_col_csv).with_extension("csv");
-    assert_eq!(CsvExtractor::new().probe(&csv_info), ProbeMatch::ExtensionOnly);
-    assert_eq!(TextExtractor::new().probe(&csv_info), ProbeMatch::ExtensionOnly);
-    assert_eq!(registry.escalation_chain(&csv_info)[0].capabilities.id, "builtin.csv");
+    assert_eq!(
+        CsvExtractor::new().probe(&csv_info),
+        ProbeMatch::ExtensionOnly
+    );
+    assert_eq!(
+        TextExtractor::new().probe(&csv_info),
+        ProbeMatch::ExtensionOnly
+    );
+    assert_eq!(
+        registry.escalation_chain(&csv_info)[0].capabilities.id,
+        "builtin.csv"
+    );
 
     // Quoted comma inside column 2 of a semicolon CSV must not break delimiter auto-detection.
     let semi_quoted = b"id;address;card\n1;\"Moscow, Russia\";4111222233334444\n2;\"SPb, Nevsky\";5500112233445566\n";
@@ -940,7 +979,10 @@ fn probe_tiers_allow_extension_only_formats_and_detect_quoted_csv_delimiters() {
 fn utf16_without_bom_rejects_binary_control_units_and_generic_decode_carries_incomplete_lead() {
     // F6: alternating NULs with control bytes [0x01, 0x00, 0x02, 0x00, ...] is binary, not UTF-16.
     let bin_u16 = [0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x04, 0x00];
-    assert_eq!(detect_text_encoding(&bin_u16, false), DetectedSample::Binary);
+    assert_eq!(
+        detect_text_encoding(&bin_u16, false),
+        DetectedSample::Binary
+    );
 
     // F7: Shift_JIS mixed ASCII + multi-byte + trailing incomplete lead byte `0x82`.
     let sjis_chunk = b"a\x82\xA0\x82";
@@ -991,7 +1033,12 @@ fn utf16_without_bom_rejects_binary_control_units_and_generic_decode_carries_inc
         .with_total_len(bom_only.len() as u64);
     let mut bom_input = ExtractInput::from_slice(&bom_only);
     registry
-        .extract_with_escalation(&bom_info, &mut bom_input, &ExtractContext::new(test_governor()), &mut bom_sink)
+        .extract_with_escalation(
+            &bom_info,
+            &mut bom_input,
+            &ExtractContext::new(test_governor()),
+            &mut bom_sink,
+        )
         .unwrap();
     let scanned_total: u64 = bom_sink.progress.iter().map(|(d, _)| *d).sum();
     assert_eq!(scanned_total, 3);
@@ -1005,9 +1052,15 @@ fn csv_probe_does_not_hijack_rust_source_or_plain_text_with_occasional_commas() 
     // 1. Rust source code ending lines with `;` (empty trailing column if split by `;`)
     let rust_code = b"use std::io;\nuse std::fs;\nfn main() {}\n";
     let rust_info_no_ext = ProbeInfo::new(rust_code);
-    assert_eq!(CsvExtractor::new().probe(&rust_info_no_ext), ProbeMatch::None);
+    assert_eq!(
+        CsvExtractor::new().probe(&rust_info_no_ext),
+        ProbeMatch::None
+    );
     let rust_info_rs_ext = ProbeInfo::new(rust_code).with_file_name("main.rs");
-    assert_eq!(CsvExtractor::new().probe(&rust_info_rs_ext), ProbeMatch::None);
+    assert_eq!(
+        CsvExtractor::new().probe(&rust_info_rs_ext),
+        ProbeMatch::None
+    );
 
     let mut rust_sink = CapturingSink::default();
     let mut rust_input = ExtractInput::from_slice(rust_code);
@@ -1071,7 +1124,9 @@ fn cp1251_csv_decodes_cyrillic_headers_and_values_without_0x1a_and_skips_utf16_i
         let mut cursor_data;
         let mut input = match mode {
             0 => ExtractInput::from_slice(cp1251_bytes.as_ref()),
-            1 => ExtractInput::from_random_access(Arc::new(SharedBytesSource(cp1251_bytes.to_vec()))),
+            1 => {
+                ExtractInput::from_random_access(Arc::new(SharedBytesSource(cp1251_bytes.to_vec())))
+            }
             _ => {
                 cursor_data = Cursor::new(cp1251_bytes.to_vec());
                 ExtractInput::from_sequential(&mut cursor_data, Some(cp1251_bytes.len() as u64))
@@ -1500,21 +1555,13 @@ fn csv_probe_skips_source_code_and_config_extensions_preserving_first_line() {
             b"import { a, b } from 'x';\nimport { c, d } from 'y';\nimport { e, f } from 'z';\n",
             "import { a, b } from 'x';",
         ),
-        (
-            "config.toml",
-            b"a = 1, 2\nb = 3, 4\nc = 5, 6\n",
-            "a = 1, 2",
-        ),
+        ("config.toml", b"a = 1, 2\nb = 3, 4\nc = 5, 6\n", "a = 1, 2"),
         (
             "main.go",
             b"var a, b = 1, 2\nvar c, d = 3, 4\nvar e, f = 5, 6\n",
             "var a, b = 1, 2",
         ),
-        (
-            "run.sh",
-            b"echo a, b\necho c, d\necho e, f\n",
-            "echo a, b",
-        ),
+        ("run.sh", b"echo a, b\necho c, d\necho e, f\n", "echo a, b"),
     ];
 
     for &(file_name, content, first_line) in cases {

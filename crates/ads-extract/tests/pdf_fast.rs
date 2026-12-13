@@ -296,7 +296,8 @@ impl PdfBuilder {
 fn make_stream_obj(raw: &[u8], compress: bool) -> Vec<u8> {
     if compress {
         let z = zlib_compress(raw);
-        let mut v = format!("<< /Filter /FlateDecode /Length {} >>\nstream\n", z.len()).into_bytes();
+        let mut v =
+            format!("<< /Filter /FlateDecode /Length {} >>\nstream\n", z.len()).into_bytes();
         v.extend_from_slice(&z);
         v.extend_from_slice(b"\nendstream");
         v
@@ -359,7 +360,8 @@ fn build_digital_ru_en_pdf() -> Vec<u8> {
     cmap.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
 
     let tounicode_id = pdf.add(make_stream_obj(cmap.as_bytes(), true));
-    let cid_font_id = pdf.add(b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /DejaVuSans >>".to_vec());
+    let cid_font_id =
+        pdf.add(b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /DejaVuSans >>".to_vec());
     let f1_id = pdf.add(format!(
         "<< /Type /Font /Subtype /Type0 /BaseFont /DejaVuSans /Encoding /Identity-H /DescendantFonts [{cid_font_id} 0 R] /ToUnicode {tounicode_id} 0 R >>"
     ));
@@ -424,9 +426,7 @@ fn build_digital_ru_en_pdf() -> Vec<u8> {
     let filespec_id = pdf.add(format!(
         "<< /Type /Filespec /F (secret.txt) /UF (secret.txt) /EF << /F {ef_stream_id} 0 R >> >>"
     ));
-    let ef_tree_id = pdf.add(format!(
-        "<< /Names [(secret.txt) {filespec_id} 0 R] >>"
-    ));
+    let ef_tree_id = pdf.add(format!("<< /Names [(secret.txt) {filespec_id} 0 R] >>"));
     let names_id = pdf.add(format!("<< /EmbeddedFiles {ef_tree_id} 0 R >>"));
 
     pdf.set(
@@ -536,9 +536,10 @@ fn digital_ru_en_pdf_extracts_text_cmap_winansi_form_kerning_and_embedded_files(
     assert!(sink.chunks.iter().any(|(text, locs, _, _)| {
         text.contains("Embedded secret")
             && locs.len() == 2
-            && locs[0] == LocatorSegment::ArchiveEntry {
-                path: String::from("secret.txt"),
-            }
+            && locs[0]
+                == LocatorSegment::ArchiveEntry {
+                    path: String::from("secret.txt"),
+                }
             && matches!(locs[1], LocatorSegment::FileByteRange { .. })
     }));
 }
@@ -555,7 +556,8 @@ fn digital_pdf_supports_sequential_and_random_access_inputs() {
 
     // 1. Sequential input
     let mut seq_cursor = Cursor::new(pdf_bytes.clone());
-    let mut seq_input = ExtractInput::from_sequential(&mut seq_cursor, Some(pdf_bytes.len() as u64));
+    let mut seq_input =
+        ExtractInput::from_sequential(&mut seq_cursor, Some(pdf_bytes.len() as u64));
     let mut seq_sink = CapturingSink::default();
     let seq_outcome = registry
         .extract_with_escalation(&probe, &mut seq_input, &ctx, &mut seq_sink)
@@ -579,7 +581,10 @@ fn build_multipage_pdf(num_pages: usize) -> Vec<u8> {
     let mut pdf = PdfBuilder::new();
     let root_id = pdf.alloc();
     let pages_id = pdf.alloc();
-    let f1_id = pdf.add(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_vec());
+    let f1_id = pdf.add(
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+            .to_vec(),
+    );
 
     let mut kids = Vec::with_capacity(num_pages);
     for idx in 1..=num_pages {
@@ -594,9 +599,15 @@ fn build_multipage_pdf(num_pages: usize) -> Vec<u8> {
     let kids_str: Vec<String> = kids.iter().map(|id| format!("{id} 0 R")).collect();
     pdf.set(
         pages_id,
-        format!("<< /Type /Pages /Kids [{}] /Count {num_pages} >>", kids_str.join(" ")),
+        format!(
+            "<< /Type /Pages /Kids [{}] /Count {num_pages} >>",
+            kids_str.join(" ")
+        ),
     );
-    let ef_stream_id = pdf.add(make_stream_obj(b"FastScan embedded PII 4276 0000 1111 2222", true));
+    let ef_stream_id = pdf.add(make_stream_obj(
+        b"FastScan embedded PII 4276 0000 1111 2222",
+        true,
+    ));
     let filespec_id = pdf.add(format!(
         "<< /Type /Filespec /F (attach.txt) /UF (attach.txt) /EF << /F {ef_stream_id} 0 R >> >>"
     ));
@@ -625,12 +636,22 @@ fn fast_scan_deterministically_samples_pages_and_returns_exact_when_pages_le_win
 
     let mut sink1 = CapturingSink::default();
     let out1 = registry
-        .extract_recursive(&probe, &mut ExtractInput::from_slice(&pdf_bytes), &fast_ctx, &mut sink1)
+        .extract_recursive(
+            &probe,
+            &mut ExtractInput::from_slice(&pdf_bytes),
+            &fast_ctx,
+            &mut sink1,
+        )
         .expect("fast scan 1");
 
     let mut sink2 = CapturingSink::default();
     let out2 = registry
-        .extract_recursive(&probe, &mut ExtractInput::from_slice(&pdf_bytes), &fast_ctx, &mut sink2)
+        .extract_recursive(
+            &probe,
+            &mut ExtractInput::from_slice(&pdf_bytes),
+            &fast_ctx,
+            &mut sink2,
+        )
         .expect("fast scan 2");
 
     assert_eq!(
@@ -651,7 +672,10 @@ fn fast_scan_deterministically_samples_pages_and_returns_exact_when_pages_le_win
         .filter(|(_, locs, _, _)| matches!(locs.as_slice(), [LocatorSegment::DocumentPage { .. }]))
         .collect();
     assert_eq!(page_chunks1.len(), 4, "expected exactly 4 sampled pages");
-    assert_eq!(sink1.chunks, sink2.chunks, "FastScan sampling must be deterministic");
+    assert_eq!(
+        sink1.chunks, sink2.chunks,
+        "FastScan sampling must be deterministic"
+    );
     assert!(
         sink1.chunks.iter().any(|(text, locs, _, _)| {
             text.contains("FastScan embedded PII")
@@ -692,7 +716,10 @@ fn encrypted_pdf_escalates_before_commit_and_maps_to_escalation_unavailable_in_s
     let pages_id = pdf.alloc();
     let enc_id = pdf.add(b"<< /Filter /Standard /V 2 /R 3 /O <00> /U <00> /P -4 >>".to_vec());
     pdf.set(pages_id, b"<< /Type /Pages /Kids [] /Count 0 >>".to_vec());
-    pdf.set(root_id, format!("<< /Type /Catalog /Pages {pages_id} 0 R >>"));
+    pdf.set(
+        root_id,
+        format!("<< /Type /Catalog /Pages {pages_id} 0 R >>"),
+    );
     let pdf_bytes = pdf.build_classic(root_id, Some(enc_id));
 
     let ext = PdfFastExtractor::new();
@@ -700,7 +727,11 @@ fn encrypted_pdf_escalates_before_commit_and_maps_to_escalation_unavailable_in_s
     let mut sink = CapturingSink::default();
     let mut emitter = AttemptEmitter::new(&mut sink, None);
     let outcome = ext
-        .extract(&mut ExtractInput::from_slice(&pdf_bytes), &ctx, &mut emitter)
+        .extract(
+            &mut ExtractInput::from_slice(&pdf_bytes),
+            &ctx,
+            &mut emitter,
+        )
         .expect("encrypted returns Escalate");
     assert_eq!(outcome, ExtractOutcome::Escalate(EscalateReason::Encrypted));
     assert!(!emitter.is_committed());
@@ -711,7 +742,12 @@ fn encrypted_pdf_escalates_before_commit_and_maps_to_escalation_unavailable_in_s
     let registry = ExtractorRegistry::with_builtin_extractors();
     let probe = ProbeInfo::new(&pdf_bytes).with_file_name("enc.pdf");
     let route = registry
-        .extract_with_escalation(&probe, &mut ExtractInput::from_slice(&pdf_bytes), &ctx, &mut sink)
+        .extract_with_escalation(
+            &probe,
+            &mut ExtractInput::from_slice(&pdf_bytes),
+            &ctx,
+            &mut sink,
+        )
         .expect("slim fallback");
     assert_eq!(
         route,
@@ -737,8 +773,14 @@ fn scanned_image_only_pdf_escalates_before_commit_and_is_never_clean() {
     let page_id = pdf.add(format!(
         "<< /Type /Page /Parent {pages_id} 0 R /Resources << /XObject << /Im1 {img_id} 0 R >> >> /Contents {content_id} 0 R >>"
     ));
-    pdf.set(pages_id, format!("<< /Type /Pages /Kids [{page_id} 0 R] /Count 1 >>"));
-    pdf.set(root_id, format!("<< /Type /Catalog /Pages {pages_id} 0 R >>"));
+    pdf.set(
+        pages_id,
+        format!("<< /Type /Pages /Kids [{page_id} 0 R] /Count 1 >>"),
+    );
+    pdf.set(
+        root_id,
+        format!("<< /Type /Catalog /Pages {pages_id} 0 R >>"),
+    );
     let pdf_bytes = pdf.build_classic(root_id, None);
 
     let ext = PdfFastExtractor::new();
@@ -746,16 +788,28 @@ fn scanned_image_only_pdf_escalates_before_commit_and_is_never_clean() {
     let mut sink = CapturingSink::default();
     let mut emitter = AttemptEmitter::new(&mut sink, None);
     let outcome = ext
-        .extract(&mut ExtractInput::from_slice(&pdf_bytes), &ctx, &mut emitter)
+        .extract(
+            &mut ExtractInput::from_slice(&pdf_bytes),
+            &ctx,
+            &mut emitter,
+        )
         .expect("scan returns Escalate");
-    assert_eq!(outcome, ExtractOutcome::Escalate(EscalateReason::ScannedImageOnly));
+    assert_eq!(
+        outcome,
+        ExtractOutcome::Escalate(EscalateReason::ScannedImageOnly)
+    );
     assert!(!emitter.is_committed());
     assert_eq!(sink.total_events, 0);
 
     let registry = ExtractorRegistry::with_builtin_extractors();
     let probe = ProbeInfo::new(&pdf_bytes).with_file_name("scan.pdf");
     let route = registry
-        .extract_with_escalation(&probe, &mut ExtractInput::from_slice(&pdf_bytes), &ctx, &mut sink)
+        .extract_with_escalation(
+            &probe,
+            &mut ExtractInput::from_slice(&pdf_bytes),
+            &ctx,
+            &mut sink,
+        )
         .expect("scan fallback");
     assert!(matches!(
         route,
@@ -813,7 +867,8 @@ fn multipage_pdf_with_unmappable_font_on_last_page_escalates_before_commit_with_
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
             .to_vec(),
     );
-    let bad_cid_id = pdf.add(b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /BadFont >>".to_vec());
+    let bad_cid_id =
+        pdf.add(b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /BadFont >>".to_vec());
     let bad_font_id = pdf.add(format!(
         "<< /Type /Font /Subtype /Type0 /BaseFont /BadFont /Encoding /Identity-H /DescendantFonts [{bad_cid_id} 0 R] >>"
     ));
@@ -839,7 +894,10 @@ fn multipage_pdf_with_unmappable_font_on_last_page_escalates_before_commit_with_
         pages_id,
         format!("<< /Type /Pages /Kids [{}] /Count 5 >>", kids_str.join(" ")),
     );
-    pdf.set(root_id, format!("<< /Type /Catalog /Pages {pages_id} 0 R >>"));
+    pdf.set(
+        root_id,
+        format!("<< /Type /Catalog /Pages {pages_id} 0 R >>"),
+    );
     let pdf_bytes = pdf.build_classic(root_id, None);
 
     // Direct call: preflight must escalate BEFORE mark_committed() with 0 events leaked.
@@ -848,9 +906,16 @@ fn multipage_pdf_with_unmappable_font_on_last_page_escalates_before_commit_with_
     let mut sink = CapturingSink::default();
     let mut emitter = AttemptEmitter::new(&mut sink, None);
     let outcome = ext
-        .extract(&mut ExtractInput::from_slice(&pdf_bytes), &ctx, &mut emitter)
+        .extract(
+            &mut ExtractInput::from_slice(&pdf_bytes),
+            &ctx,
+            &mut emitter,
+        )
         .expect("unmappable font escalates");
-    assert!(matches!(outcome, ExtractOutcome::Escalate(EscalateReason::UnmappableFont(_))));
+    assert!(matches!(
+        outcome,
+        ExtractOutcome::Escalate(EscalateReason::UnmappableFont(_))
+    ));
     assert!(!emitter.is_committed());
     assert_eq!(emitter.buffered_event_count(), 0);
     assert_eq!(sink.total_events, 0);
@@ -864,7 +929,12 @@ fn multipage_pdf_with_unmappable_font_on_last_page_escalates_before_commit_with_
     let probe = ProbeInfo::new(&pdf_bytes).with_file_name("last_page_bad.pdf");
     let mut sink2 = CapturingSink::default();
     let route = registry
-        .extract_with_escalation(&probe, &mut ExtractInput::from_slice(&pdf_bytes), &ctx, &mut sink2)
+        .extract_with_escalation(
+            &probe,
+            &mut ExtractInput::from_slice(&pdf_bytes),
+            &ctx,
+            &mut sink2,
+        )
         .expect("tier2 handles escalated pdf");
     assert_eq!(
         route,
@@ -901,18 +971,27 @@ fn xfa_and_corrupt_xref_and_unsupported_filter_escalate_before_commit() {
     let mut sink = CapturingSink::default();
     let mut emitter = AttemptEmitter::new(&mut sink, None);
     let xfa_out = ext
-        .extract(&mut ExtractInput::from_slice(&xfa_bytes), &ctx, &mut emitter)
+        .extract(
+            &mut ExtractInput::from_slice(&xfa_bytes),
+            &ctx,
+            &mut emitter,
+        )
         .expect("XFA escalates");
     assert_eq!(xfa_out, ExtractOutcome::Escalate(EscalateReason::XfaForm));
     assert!(!emitter.is_committed());
     assert_eq!(sink.total_events, 0);
 
     // 2. Corrupt xref
-    let corrupt_bytes = b"%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj\nstartxref\n9999999\n%%EOF\n";
+    let corrupt_bytes =
+        b"%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj\nstartxref\n9999999\n%%EOF\n";
     let mut sink2 = CapturingSink::default();
     let mut emitter2 = AttemptEmitter::new(&mut sink2, None);
     let corrupt_out = ext
-        .extract(&mut ExtractInput::from_slice(corrupt_bytes), &ctx, &mut emitter2)
+        .extract(
+            &mut ExtractInput::from_slice(corrupt_bytes),
+            &ctx,
+            &mut emitter2,
+        )
         .expect("corrupt xref escalates");
     assert!(matches!(
         corrupt_out,
@@ -924,18 +1003,29 @@ fn xfa_and_corrupt_xref_and_unsupported_filter_escalate_before_commit() {
     let mut lzw_pdf = PdfBuilder::new();
     let l_root = lzw_pdf.alloc();
     let l_pages = lzw_pdf.alloc();
-    let l_font = lzw_pdf.add(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_vec());
-    let l_content = lzw_pdf.add(b"<< /Filter /LZWDecode /Length 4 >>\nstream\nABCD\nendstream".to_vec());
+    let l_font = lzw_pdf.add(
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+            .to_vec(),
+    );
+    let l_content =
+        lzw_pdf.add(b"<< /Filter /LZWDecode /Length 4 >>\nstream\nABCD\nendstream".to_vec());
     let l_page = lzw_pdf.add(format!(
         "<< /Type /Page /Parent {l_pages} 0 R /Resources << /Font << /F1 {l_font} 0 R >> >> /Contents {l_content} 0 R >>"
     ));
-    lzw_pdf.set(l_pages, format!("<< /Type /Pages /Kids [{l_page} 0 R] /Count 1 >>"));
+    lzw_pdf.set(
+        l_pages,
+        format!("<< /Type /Pages /Kids [{l_page} 0 R] /Count 1 >>"),
+    );
     lzw_pdf.set(l_root, format!("<< /Type /Catalog /Pages {l_pages} 0 R >>"));
     let lzw_bytes = lzw_pdf.build_classic(l_root, None);
     let mut sink3 = CapturingSink::default();
     let mut emitter3 = AttemptEmitter::new(&mut sink3, None);
     let lzw_out = ext
-        .extract(&mut ExtractInput::from_slice(&lzw_bytes), &ctx, &mut emitter3)
+        .extract(
+            &mut ExtractInput::from_slice(&lzw_bytes),
+            &ctx,
+            &mut emitter3,
+        )
         .expect("unsupported filter escalates");
     assert!(matches!(
         lzw_out,
@@ -949,16 +1039,28 @@ fn zlib_bomb_in_pdf_stream_triggers_quota_error_and_cancellation_stops_promptly(
     let mut pdf = PdfBuilder::new();
     let root_id = pdf.alloc();
     let pages_id = pdf.alloc();
-    let font_id = pdf.add(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_vec());
+    let font_id = pdf.add(
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+            .to_vec(),
+    );
     // 2 MiB of zeros compresses into a few KiB -> exceeds strict 64 KiB max_expanded_bytes
     let payload = vec![b'A'; 2 * 1024 * 1024];
-    let raw_stream = format!("BT /F1 12 Tf ({}) Tj ET", String::from_utf8(payload).unwrap());
+    let raw_stream = format!(
+        "BT /F1 12 Tf ({}) Tj ET",
+        String::from_utf8(payload).unwrap()
+    );
     let cid = pdf.add(make_stream_obj(raw_stream.as_bytes(), true));
     let pid = pdf.add(format!(
         "<< /Type /Page /Parent {pages_id} 0 R /Resources << /Font << /F1 {font_id} 0 R >> >> /Contents {cid} 0 R >>"
     ));
-    pdf.set(pages_id, format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"));
-    pdf.set(root_id, format!("<< /Type /Catalog /Pages {pages_id} 0 R >>"));
+    pdf.set(
+        pages_id,
+        format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"),
+    );
+    pdf.set(
+        root_id,
+        format!("<< /Type /Catalog /Pages {pages_id} 0 R >>"),
+    );
     let pdf_bytes = pdf.build_classic(root_id, None);
 
     let tight_limits = AntiBombLimits {
@@ -972,7 +1074,11 @@ fn zlib_bomb_in_pdf_stream_triggers_quota_error_and_cancellation_stops_promptly(
     let mut sink = CapturingSink::default();
     let mut emitter = AttemptEmitter::new(&mut sink, None);
     let err = ext
-        .extract(&mut ExtractInput::from_slice(&pdf_bytes), &ctx, &mut emitter)
+        .extract(
+            &mut ExtractInput::from_slice(&pdf_bytes),
+            &ctx,
+            &mut emitter,
+        )
         .expect_err("zlib bomb must trigger Quota error");
     assert!(matches!(err, ExtractError::Quota(_)), "got {err:?}");
 
@@ -982,7 +1088,11 @@ fn zlib_bomb_in_pdf_stream_triggers_quota_error_and_cancellation_stops_promptly(
     let mut sink2 = CapturingSink::default();
     let mut emitter2 = AttemptEmitter::new(&mut sink2, None);
     let cancel_err = ext
-        .extract(&mut ExtractInput::from_slice(&pdf_bytes), &cancel_ctx, &mut emitter2)
+        .extract(
+            &mut ExtractInput::from_slice(&pdf_bytes),
+            &cancel_ctx,
+            &mut emitter2,
+        )
         .expect_err("cancelled must return Cancelled");
     assert_eq!(cancel_err, ExtractError::Cancelled);
 }
@@ -1037,7 +1147,10 @@ fn bfrange_string_macroman_standard_indirect_length_and_image_with_text_succeed(
         "<< /Type /Page /Parent {pages_id} 0 R /Contents {content_id} 0 R >>"
     ));
     let _ = page_id;
-    pdf.set(root_id, format!("<< /Type /Catalog /Pages {pages_id} 0 R >>"));
+    pdf.set(
+        root_id,
+        format!("<< /Type /Catalog /Pages {pages_id} 0 R >>"),
+    );
     let pdf_bytes = pdf.build_classic(root_id, None);
 
     let ext = PdfFastExtractor::new();
@@ -1045,13 +1158,37 @@ fn bfrange_string_macroman_standard_indirect_length_and_image_with_text_succeed(
     let mut sink = CapturingSink::default();
     let mut emitter = AttemptEmitter::new(&mut sink, None);
     let out = ext
-        .extract(&mut ExtractInput::from_slice(&pdf_bytes), &ctx, &mut emitter)
+        .extract(
+            &mut ExtractInput::from_slice(&pdf_bytes),
+            &ctx,
+            &mut emitter,
+        )
         .expect("extract succeeds");
-    assert!(matches!(out, ExtractOutcome::Completed { estimated: false, .. }));
-    let joined: String = sink.chunks.iter().map(|c| c.0.as_str()).collect::<Vec<_>>().join("\n");
-    assert!(joined.contains("АБВ"), "expected bfrange АБВ, got {joined:?}");
-    assert!(joined.contains('Ä'), "expected MacRoman 0x80 -> Ä, got {joined:?}");
-    assert!(joined.contains('—'), "expected StandardEncoding 0xD0 -> —, got {joined:?}");
+    assert!(matches!(
+        out,
+        ExtractOutcome::Completed {
+            estimated: false,
+            ..
+        }
+    ));
+    let joined: String = sink
+        .chunks
+        .iter()
+        .map(|c| c.0.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        joined.contains("АБВ"),
+        "expected bfrange АБВ, got {joined:?}"
+    );
+    assert!(
+        joined.contains('Ä'),
+        "expected MacRoman 0x80 -> Ä, got {joined:?}"
+    );
+    assert!(
+        joined.contains('—'),
+        "expected StandardEncoding 0xD0 -> —, got {joined:?}"
+    );
 }
 
 #[test]
@@ -1075,13 +1212,21 @@ fn additional_strict_preflight_edge_cases_escalate_cleanly() {
         let pid = pdf.add(format!(
             "<< /Type /Page /Parent {pages} 0 R /Resources << /Font << /F1 {font} 0 R >> >> /Contents {cid} 0 R >>"
         ));
-        pdf.set(pages, format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"));
+        pdf.set(
+            pages,
+            format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"),
+        );
         pdf.set(root, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
         let bytes = pdf.build_classic(root, None);
         let mut sink = CapturingSink::default();
         let mut emitter = AttemptEmitter::new(&mut sink, None);
-        let out = ext.extract(&mut ExtractInput::from_slice(&bytes), &ctx, &mut emitter).unwrap();
-        assert!(matches!(out, ExtractOutcome::Escalate(EscalateReason::UnmappableFont(_))));
+        let out = ext
+            .extract(&mut ExtractInput::from_slice(&bytes), &ctx, &mut emitter)
+            .unwrap();
+        assert!(matches!(
+            out,
+            ExtractOutcome::Escalate(EscalateReason::UnmappableFont(_))
+        ));
         assert!(!emitter.is_committed());
     }
 
@@ -1095,13 +1240,21 @@ fn additional_strict_preflight_edge_cases_escalate_cleanly() {
         let pid = pdf.add(format!(
             "<< /Type /Page /Parent {pages} 0 R /Resources << /Font << /F3 {font} 0 R >> >> /Contents {cid} 0 R >>"
         ));
-        pdf.set(pages, format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"));
+        pdf.set(
+            pages,
+            format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"),
+        );
         pdf.set(root, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
         let bytes = pdf.build_classic(root, None);
         let mut sink = CapturingSink::default();
         let mut emitter = AttemptEmitter::new(&mut sink, None);
-        let out = ext.extract(&mut ExtractInput::from_slice(&bytes), &ctx, &mut emitter).unwrap();
-        assert!(matches!(out, ExtractOutcome::Escalate(EscalateReason::UnmappableFont(_))));
+        let out = ext
+            .extract(&mut ExtractInput::from_slice(&bytes), &ctx, &mut emitter)
+            .unwrap();
+        assert!(matches!(
+            out,
+            ExtractOutcome::Escalate(EscalateReason::UnmappableFont(_))
+        ));
         assert!(!emitter.is_committed());
     }
 
@@ -1110,19 +1263,29 @@ fn additional_strict_preflight_edge_cases_escalate_cleanly() {
         let mut pdf = PdfBuilder::new();
         let root = pdf.alloc();
         let pages = pdf.alloc();
-        let font = pdf.add(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_vec());
+        let font = pdf.add(
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+                .to_vec(),
+        );
         let form = pdf.add(b"<< /Type /XObject /Subtype /Form /BBox [0 0 10 10] /Filter /ASCII85Decode /Length 2 >>\nstream\n~>\nendstream".to_vec());
         let cid = pdf.add(make_stream_obj(b"/Fm1 Do", false));
         let pid = pdf.add(format!(
             "<< /Type /Page /Parent {pages} 0 R /Resources << /Font << /F1 {font} 0 R >> /XObject << /Fm1 {form} 0 R >> >> /Contents {cid} 0 R >>"
         ));
-        pdf.set(pages, format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"));
+        pdf.set(
+            pages,
+            format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"),
+        );
         pdf.set(root, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
         let bytes = pdf.build_classic(root, None);
         let mut sink = CapturingSink::default();
         let mut emitter = AttemptEmitter::new(&mut sink, None);
-        let out = ext.extract(&mut ExtractInput::from_slice(&bytes), &ctx, &mut emitter).unwrap();
-        assert!(matches!(out, ExtractOutcome::Escalate(EscalateReason::UnsupportedFilter(ref f)) if f == "ASCII85Decode"));
+        let out = ext
+            .extract(&mut ExtractInput::from_slice(&bytes), &ctx, &mut emitter)
+            .unwrap();
+        assert!(
+            matches!(out, ExtractOutcome::Escalate(EscalateReason::UnsupportedFilter(ref f)) if f == "ASCII85Decode")
+        );
         assert!(!emitter.is_committed());
     }
 
@@ -1132,14 +1295,25 @@ fn additional_strict_preflight_edge_cases_escalate_cleanly() {
         let root = pdf.alloc();
         let pages1 = pdf.alloc();
         let pages2 = pdf.alloc();
-        pdf.set(pages1, format!("<< /Type /Pages /Kids [{pages2} 0 R] /Count 1 >>"));
-        pdf.set(pages2, format!("<< /Type /Pages /Kids [{pages1} 0 R] /Count 1 >>"));
+        pdf.set(
+            pages1,
+            format!("<< /Type /Pages /Kids [{pages2} 0 R] /Count 1 >>"),
+        );
+        pdf.set(
+            pages2,
+            format!("<< /Type /Pages /Kids [{pages1} 0 R] /Count 1 >>"),
+        );
         pdf.set(root, format!("<< /Type /Catalog /Pages {pages1} 0 R >>"));
         let bytes = pdf.build_classic(root, None);
         let mut sink = CapturingSink::default();
         let mut emitter = AttemptEmitter::new(&mut sink, None);
-        let out = ext.extract(&mut ExtractInput::from_slice(&bytes), &ctx, &mut emitter).unwrap();
-        assert!(matches!(out, ExtractOutcome::Escalate(EscalateReason::CorruptStructure(_))));
+        let out = ext
+            .extract(&mut ExtractInput::from_slice(&bytes), &ctx, &mut emitter)
+            .unwrap();
+        assert!(matches!(
+            out,
+            ExtractOutcome::Escalate(EscalateReason::CorruptStructure(_))
+        ));
         assert!(!emitter.is_committed());
     }
 
@@ -1148,8 +1322,13 @@ fn additional_strict_preflight_edge_cases_escalate_cleanly() {
         let mut pdf = PdfBuilder::new();
         let root = pdf.alloc();
         let pages = pdf.alloc();
-        let good_font = pdf.add(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_vec());
-        let bad_font = pdf.add(b"<< /Type /Font /Subtype /Type0 /BaseFont /Bad /Encoding /Identity-H >>".to_vec());
+        let good_font = pdf.add(
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+                .to_vec(),
+        );
+        let bad_font = pdf.add(
+            b"<< /Type /Font /Subtype /Type0 /BaseFont /Bad /Encoding /Identity-H >>".to_vec(),
+        );
         let mut kids = Vec::new();
         for p in 1..=20 {
             let fid = if p == 20 { bad_font } else { good_font };
@@ -1159,7 +1338,10 @@ fn additional_strict_preflight_edge_cases_escalate_cleanly() {
             ));
             kids.push(format!("{pid} 0 R"));
         }
-        pdf.set(pages, format!("<< /Type /Pages /Kids [{}] /Count 20 >>", kids.join(" ")));
+        pdf.set(
+            pages,
+            format!("<< /Type /Pages /Kids [{}] /Count 20 >>", kids.join(" ")),
+        );
         pdf.set(root, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
         let bytes = pdf.build_classic(root, None);
         let fast_ctx = ExtractContext::new(test_governor()).with_read_plan(ReadPlan::FastScan {
@@ -1169,8 +1351,17 @@ fn additional_strict_preflight_edge_cases_escalate_cleanly() {
         });
         let mut sink = CapturingSink::default();
         let mut emitter = AttemptEmitter::new(&mut sink, None);
-        let out = ext.extract(&mut ExtractInput::from_slice(&bytes), &fast_ctx, &mut emitter).unwrap();
-        assert!(matches!(out, ExtractOutcome::Escalate(EscalateReason::UnmappableFont(_))));
+        let out = ext
+            .extract(
+                &mut ExtractInput::from_slice(&bytes),
+                &fast_ctx,
+                &mut emitter,
+            )
+            .unwrap();
+        assert!(matches!(
+            out,
+            ExtractOutcome::Escalate(EscalateReason::UnmappableFont(_))
+        ));
         assert!(!emitter.is_committed());
         assert_eq!(sink.total_events, 0);
     }
@@ -1180,19 +1371,32 @@ fn additional_strict_preflight_edge_cases_escalate_cleanly() {
         let mut pdf = PdfBuilder::new();
         let root = pdf.alloc();
         let pages = pdf.alloc();
-        let font = pdf.add(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_vec());
+        let font = pdf.add(
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+                .to_vec(),
+        );
         let img = pdf.add(b"<< /Type /XObject /Subtype /Image /Width 10 /Height 10 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 1 >>\nstream\n\x00\nendstream".to_vec());
         let cid = pdf.add(make_stream_obj(b"/Im1 Do", false));
         let pid = pdf.add(format!(
             "<< /Type /Page /Parent {pages} 0 R /Resources << /Font << /F1 {font} 0 R >> /XObject << /Im1 {img} 0 R >> >> /Contents {cid} 0 R >>"
         ));
-        pdf.set(pages, format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"));
+        pdf.set(
+            pages,
+            format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"),
+        );
         pdf.set(root, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
         let bytes = pdf.build_classic(root, None);
         let registry = ExtractorRegistry::with_builtin_extractors();
         let probe = ProbeInfo::new(&bytes).with_file_name("unused_font_scan.pdf");
         let mut sink = CapturingSink::default();
-        let route = registry.extract_with_escalation(&probe, &mut ExtractInput::from_slice(&bytes), &ctx, &mut sink).unwrap();
+        let route = registry
+            .extract_with_escalation(
+                &probe,
+                &mut ExtractInput::from_slice(&bytes),
+                &ctx,
+                &mut sink,
+            )
+            .unwrap();
         assert!(matches!(
             route,
             ExtractRouteOutcome::Skipped(SkipReason::EscalationUnavailable { ref reason, .. }) if reason == "scanned_image_only"
@@ -1219,7 +1423,8 @@ fn sequential_escalation_rewinds_for_tier2_and_nested_pdf_in_zip_respects_single
     let probe = ProbeInfo::new(&enc_bytes).with_file_name("seq_enc.pdf");
     let ctx = ExtractContext::new(test_governor());
     let mut seq_cursor = Cursor::new(enc_bytes.clone());
-    let mut seq_input = ExtractInput::from_sequential(&mut seq_cursor, Some(enc_bytes.len() as u64));
+    let mut seq_input =
+        ExtractInput::from_sequential(&mut seq_cursor, Some(enc_bytes.len() as u64));
     let mut sink = CapturingSink::default();
     let out = registry
         .extract_with_escalation(&probe, &mut seq_input, &ctx, &mut sink)
@@ -1261,7 +1466,12 @@ fn sequential_escalation_rewinds_for_tier2_and_nested_pdf_in_zip_respects_single
         .with_total_len(zip_bytes.len() as u64);
     let mut zip_sink = CapturingSink::default();
     let zip_out = registry
-        .extract_recursive(&zip_probe, &mut ExtractInput::from_slice(&zip_bytes), &tight_ctx, &mut zip_sink)
+        .extract_recursive(
+            &zip_probe,
+            &mut ExtractInput::from_slice(&zip_bytes),
+            &tight_ctx,
+            &mut zip_sink,
+        )
         .expect("nested PDF in ZIP succeeds with 1 admission slot");
     assert!(zip_out.is_completed(), "got {zip_out:?}");
     assert!(zip_sink.chunks.iter().any(|(text, locs, _, _)| {
@@ -1362,7 +1572,10 @@ fn review_f1_double_flate_bomb_hits_quota_and_deep_filter_chain_escalates() {
     let pid = pdf.add(format!(
         "<< /Type /Page /Parent {pages} 0 R /Resources << /Font << /F1 {font} 0 R >> >> /Contents {cid} 0 R >>"
     ));
-    pdf.set(pages, format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"));
+    pdf.set(
+        pages,
+        format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"),
+    );
     pdf.set(root, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
     let bytes = pdf.build_classic(root, None);
 
@@ -1388,7 +1601,10 @@ fn review_f1_double_flate_bomb_hits_quota_and_deep_filter_chain_escalates() {
     let cpage = chain_pdf.add(format!(
         "<< /Type /Page /Parent {cp} 0 R /Resources << /Font << /F1 {cf} 0 R >> >> /Contents {cc} 0 R >>"
     ));
-    chain_pdf.set(cp, format!("<< /Type /Pages /Kids [{cpage} 0 R] /Count 1 >>"));
+    chain_pdf.set(
+        cp,
+        format!("<< /Type /Pages /Kids [{cpage} 0 R] /Count 1 >>"),
+    );
     chain_pdf.set(cr, format!("<< /Type /Catalog /Pages {cp} 0 R >>"));
     let chain_bytes = chain_pdf.build_classic(cr, None);
     let mut sink2 = CapturingSink::default();
@@ -1427,7 +1643,10 @@ fn review_f2_f3_unclosed_inline_dict_no_panic_and_deep_array_escalates() {
         let pid = pdf.add(format!(
             "<< /Type /Page /Parent {pages} 0 R /Resources << /Font << /F1 {font} 0 R >> >> /Contents {cid} 0 R >>"
         ));
-        pdf.set(pages, format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"));
+        pdf.set(
+            pages,
+            format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"),
+        );
         pdf.set(root, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
         let bytes = pdf.build_classic(root, None);
         let mut sink = CapturingSink::default();
@@ -1454,7 +1673,10 @@ fn review_f2_f3_unclosed_inline_dict_no_panic_and_deep_array_escalates() {
         let pid = pdf.add(format!(
             "<< /Type /Page /Parent {pages} 0 R /Resources << /Font << /F1 {font} 0 R >> >> /Contents {cid} 0 R >>"
         ));
-        pdf.set(pages, format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"));
+        pdf.set(
+            pages,
+            format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"),
+        );
         pdf.set(root, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
         let bytes = pdf.build_classic(root, None);
         let mut sink = CapturingSink::default();
@@ -1499,7 +1721,10 @@ fn review_f4_f6_f10_cmap_oom_cap_differences_cancel_and_objstm_prealloc() {
         let pid = pdf.add(format!(
             "<< /Type /Page /Parent {pages} 0 R /Resources << /Font << /F1 {font} 0 R >> >> /Contents {cid} 0 R >>"
         ));
-        pdf.set(pages, format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"));
+        pdf.set(
+            pages,
+            format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"),
+        );
         pdf.set(root, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
         let bytes = pdf.build_classic(root, None);
         let mut sink = CapturingSink::default();
@@ -1531,7 +1756,10 @@ fn review_f4_f6_f10_cmap_oom_cap_differences_cancel_and_objstm_prealloc() {
         let pid = pdf.add(format!(
             "<< /Type /Page /Parent {pages} 0 R /Resources << /Font << /F1 {font} 0 R >> >> /Contents {cid} 0 R >>"
         ));
-        pdf.set(pages, format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"));
+        pdf.set(
+            pages,
+            format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"),
+        );
         pdf.set(root, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
         let bytes = pdf.build_classic(root, None);
 
@@ -1547,7 +1775,11 @@ fn review_f4_f6_f10_cmap_oom_cap_differences_cancel_and_objstm_prealloc() {
         let mut sink = CapturingSink::default();
         let mut emitter = AttemptEmitter::new(&mut sink, None);
         let err = ext
-            .extract(&mut ExtractInput::from_slice(&bytes), &cancel_ctx, &mut emitter)
+            .extract(
+                &mut ExtractInput::from_slice(&bytes),
+                &cancel_ctx,
+                &mut emitter,
+            )
             .expect_err("cancellation during /Differences must return Cancelled");
         assert_eq!(err, ExtractError::Cancelled);
     }
@@ -1562,7 +1794,10 @@ fn review_f4_f6_f10_cmap_oom_cap_differences_cancel_and_objstm_prealloc() {
                 .to_vec(),
         );
         let page_ref = pdf.alloc();
-        pdf.set(pages, format!("<< /Type /Pages /Kids [{page_ref} 0 R] /Count 1 >>"));
+        pdf.set(
+            pages,
+            format!("<< /Type /Pages /Kids [{page_ref} 0 R] /Count 1 >>"),
+        );
         pdf.set(root, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
 
         let mut out = Vec::new();
@@ -1645,7 +1880,10 @@ fn review_f5_boundary_split_16k_stream_and_xref_succeed_and_f8_hybrid_xrefstm_wo
         let pid = pdf.add(format!(
             "<< /Type /Page /Parent {pages} 0 R /Resources << /Font << /F1 {font} 0 R >> >> /Contents {cid} 0 R >>"
         ));
-        pdf.set(pages, format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"));
+        pdf.set(
+            pages,
+            format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"),
+        );
         pdf.set(root, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
         // Add 900 dummy objects so classic xref exceeds 16 KiB (> 820 * 20 bytes)
         for _ in 0..900 {
@@ -1656,10 +1894,18 @@ fn review_f5_boundary_split_16k_stream_and_xref_succeed_and_f8_hybrid_xrefstm_wo
         let mut sink = CapturingSink::default();
         let mut emitter = AttemptEmitter::new(&mut sink, None);
         let out = ext
-            .extract(&mut ExtractInput::from_random_access(ra), &ctx, &mut emitter)
+            .extract(
+                &mut ExtractInput::from_random_access(ra),
+                &ctx,
+                &mut emitter,
+            )
             .expect("16k boundary stream + large xref succeed");
         assert!(matches!(out, ExtractOutcome::Completed { .. }));
-        assert!(sink.chunks.iter().any(|c| c.0.contains("Boundary16kStreamOK")));
+        assert!(
+            sink.chunks
+                .iter()
+                .any(|c| c.0.contains("Boundary16kStreamOK"))
+        );
     }
 
     // F8: Hybrid PDF where classic xref marks compressed object as `f` (free) while /XRefStm
@@ -1671,7 +1917,8 @@ fn review_f5_boundary_split_16k_stream_and_xref_succeed_and_f8_hybrid_xrefstm_wo
         let obj1_root = b"<< /Type /Catalog /Pages 2 0 R >>";
         let obj2_pages = b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>";
         let obj3_page = b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>";
-        let obj4_font = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>";
+        let obj4_font =
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>";
         let obj5_content = make_stream_obj(b"BT /F1 12 Tf (HybridXRefStmOK) Tj ET", false);
 
         let mut offsets = BTreeMap::new();
@@ -1779,12 +2026,17 @@ fn review_f7_f9_form_cycle_dag_bomb_indirect_parms_and_scan_with_embedded() {
         let pid = pdf.add(format!(
             "<< /Type /Page /Parent {pages} 0 R /Resources << /Font << /F1 {font} 0 R >> /XObject << /Fm1 {fm1} 0 R >> >> /Contents {cid} 0 R >>"
         ));
-        pdf.set(pages, format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"));
+        pdf.set(
+            pages,
+            format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"),
+        );
         pdf.set(root, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
         let bytes = pdf.build_classic(root, None);
         let mut sink = CapturingSink::default();
         let mut emitter = AttemptEmitter::new(&mut sink, None);
-        let out = ext.extract(&mut ExtractInput::from_slice(&bytes), &ctx, &mut emitter).unwrap();
+        let out = ext
+            .extract(&mut ExtractInput::from_slice(&bytes), &ctx, &mut emitter)
+            .unwrap();
         assert!(matches!(
             out,
             ExtractOutcome::Escalate(EscalateReason::CorruptStructure(_))
@@ -1813,12 +2065,17 @@ fn review_f7_f9_form_cycle_dag_bomb_indirect_parms_and_scan_with_embedded() {
         let pid = pdf.add(format!(
             "<< /Type /Page /Parent {pages} 0 R /Resources << /Font << /F1 {font} 0 R >> /XObject << /Top {prev_fm} 0 R >> >> /Contents {cid} 0 R >>"
         ));
-        pdf.set(pages, format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"));
+        pdf.set(
+            pages,
+            format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"),
+        );
         pdf.set(root, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
         let bytes = pdf.build_classic(root, None);
         let mut sink = CapturingSink::default();
         let mut emitter = AttemptEmitter::new(&mut sink, None);
-        let out = ext.extract(&mut ExtractInput::from_slice(&bytes), &ctx, &mut emitter).unwrap();
+        let out = ext
+            .extract(&mut ExtractInput::from_slice(&bytes), &ctx, &mut emitter)
+            .unwrap();
         assert!(matches!(
             out,
             ExtractOutcome::Escalate(EscalateReason::CorruptStructure(_))
@@ -1857,12 +2114,17 @@ fn review_f7_f9_form_cycle_dag_bomb_indirect_parms_and_scan_with_embedded() {
         let pid = pdf.add(format!(
             "<< /Type /Page /Parent {pages} 0 R /Resources << /Font << /F1 {font} 0 R >> /XObject << /Fm1 {form_id} 0 R >> >> /Contents {cid} 0 R >>"
         ));
-        pdf.set(pages, format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"));
+        pdf.set(
+            pages,
+            format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"),
+        );
         pdf.set(root, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
         let bytes = pdf.build_classic(root, None);
         let mut sink = CapturingSink::default();
         let mut emitter = AttemptEmitter::new(&mut sink, None);
-        let out = ext.extract(&mut ExtractInput::from_slice(&bytes), &ctx, &mut emitter).unwrap();
+        let out = ext
+            .extract(&mut ExtractInput::from_slice(&bytes), &ctx, &mut emitter)
+            .unwrap();
         assert!(matches!(out, ExtractOutcome::Completed { .. }));
         assert!(sink.chunks.iter().any(|c| c.0.contains("IndParmsOK")));
     }
@@ -1885,16 +2147,29 @@ fn review_f7_f9_form_cycle_dag_bomb_indirect_parms_and_scan_with_embedded() {
             "<< /Type /Page /Parent {pages} 0 R /Resources << /Font << /F1 {font} 0 R >> /XObject << /Im1 {img} 0 R >> >> /Contents {cid} 0 R >>"
         ));
         let ef_s = pdf.add(make_stream_obj(b"attach", false));
-        let fspec = pdf.add(format!("<< /Type /Filespec /F (a.txt) /EF << /F {ef_s} 0 R >> >>"));
+        let fspec = pdf.add(format!(
+            "<< /Type /Filespec /F (a.txt) /EF << /F {ef_s} 0 R >> >>"
+        ));
         let tree = pdf.add(format!("<< /Names [(a.txt) {fspec} 0 R] >>"));
         let names = pdf.add(format!("<< /EmbeddedFiles {tree} 0 R >>"));
-        pdf.set(pages, format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"));
-        pdf.set(root, format!("<< /Type /Catalog /Pages {pages} 0 R /Names {names} 0 R >>"));
+        pdf.set(
+            pages,
+            format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"),
+        );
+        pdf.set(
+            root,
+            format!("<< /Type /Catalog /Pages {pages} 0 R /Names {names} 0 R >>"),
+        );
         let bytes = pdf.build_classic(root, None);
         let mut sink = CapturingSink::default();
         let mut emitter = AttemptEmitter::new(&mut sink, None);
-        let out = ext.extract(&mut ExtractInput::from_slice(&bytes), &ctx, &mut emitter).unwrap();
-        assert_eq!(out, ExtractOutcome::Escalate(EscalateReason::ScannedImageOnly));
+        let out = ext
+            .extract(&mut ExtractInput::from_slice(&bytes), &ctx, &mut emitter)
+            .unwrap();
+        assert_eq!(
+            out,
+            ExtractOutcome::Escalate(EscalateReason::ScannedImageOnly)
+        );
     }
 }
 
@@ -1981,12 +2256,18 @@ fn gate7_f2_non_pdf_files_with_pdf_substring_route_to_native_extractors() {
 
     let ext = PdfFastExtractor::new();
     // Container magics must not match PDF
-    assert_eq!(ext.probe(&ProbeInfo::new(b"\x1F\x8B\x08\x00%PDF-1.7\n")), ProbeMatch::None);
+    assert_eq!(
+        ext.probe(&ProbeInfo::new(b"\x1F\x8B\x08\x00%PDF-1.7\n")),
+        ProbeMatch::None
+    );
     assert_eq!(
         ext.probe(&ProbeInfo::new(b"\x28\xB5\x2F\xFD%PDF-1.7\n")),
         ProbeMatch::None
     );
-    assert_eq!(ext.probe(&ProbeInfo::new(b"BZh9%PDF-1.7\n")), ProbeMatch::None);
+    assert_eq!(
+        ext.probe(&ProbeInfo::new(b"BZh9%PDF-1.7\n")),
+        ProbeMatch::None
+    );
     // Invalid version headers must not match
     assert_eq!(ext.probe(&ProbeInfo::new(b"%PDF-foo\n")), ProbeMatch::None);
     assert_eq!(ext.probe(&ProbeInfo::new(b"%PDF-1.7x\n")), ProbeMatch::None);
@@ -2009,7 +2290,12 @@ fn gate7_f2_non_pdf_files_with_pdf_substring_route_to_native_extractors() {
         matches!(&txt_out, ExtractRouteOutcome::Completed { extractor_id, .. } if extractor_id == "builtin.text"),
         "got {txt_out:?}"
     );
-    assert!(txt_sink.chunks.iter().any(|c| c.0.contains("123-456-789 00")));
+    assert!(
+        txt_sink
+            .chunks
+            .iter()
+            .any(|c| c.0.contains("123-456-789 00"))
+    );
 
     // 2. .json
     let json_bytes = br#"{"header":"%PDF-1.7","card":"4276123456789012"}"#;
@@ -2042,10 +2328,16 @@ fn gate7_f2_non_pdf_files_with_pdf_substring_route_to_native_extractors() {
         matches!(&html_out, ExtractRouteOutcome::Completed { extractor_id, .. } if extractor_id == "builtin.html"),
         "got {html_out:?}"
     );
-    assert!(html_sink.chunks.iter().any(|c| c.0.contains("123-456-789 00")));
+    assert!(
+        html_sink
+            .chunks
+            .iter()
+            .any(|c| c.0.contains("123-456-789 00"))
+    );
 
     // 4. .xml
-    let xml_bytes = b"<?xml version=\"1.0\"?><doc><ref>%PDF-1.7</ref><pii>4276123456789012</pii></doc>";
+    let xml_bytes =
+        b"<?xml version=\"1.0\"?><doc><ref>%PDF-1.7</ref><pii>4276123456789012</pii></doc>";
     let mut xml_sink = CapturingSink::default();
     let xml_out = registry
         .extract_recursive(
@@ -2081,7 +2373,12 @@ fn gate7_f2_non_pdf_files_with_pdf_substring_route_to_native_extractors() {
         matches!(&gz_out, ExtractRouteOutcome::Completed { extractor_id, .. } if extractor_id == "builtin.gzip"),
         "got {gz_out:?}"
     );
-    assert!(gz_sink.chunks.iter().any(|c| c.0.contains("123-456-789 00")));
+    assert!(
+        gz_sink
+            .chunks
+            .iter()
+            .any(|c| c.0.contains("123-456-789 00"))
+    );
 }
 
 #[test]
@@ -2098,7 +2395,10 @@ fn gate7_f3_contents_array_preserves_font_state_and_does_not_split_tokens_with_n
     let page = pdf.add(format!(
         "<< /Type /Page /Parent {pages} 0 R /Resources << /Font << /F1 {font} 0 R >> >> /Contents [{s1} 0 R {s2} 0 R] >>"
     ));
-    pdf.set(pages, format!("<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>"));
+    pdf.set(
+        pages,
+        format!("<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>"),
+    );
     pdf.set(root, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
     let bytes = pdf.build_classic(root, None);
 
@@ -2199,7 +2499,10 @@ fn gate7_f4_sequential_pdf_over_256k_promotes_and_rewinds_for_tier2() {
             encoding: Some(String::from("utf-8")),
         }
     );
-    assert!(tier2.matched.load(Ordering::SeqCst), "Tier-2 must receive full uncorrupted >256KiB PDF");
+    assert!(
+        tier2.matched.load(Ordering::SeqCst),
+        "Tier-2 must receive full uncorrupted >256KiB PDF"
+    );
 }
 
 #[test]
@@ -2221,7 +2524,10 @@ fn gate7_f5_streaming_content_limits_and_cmap_cancel_token_limits() {
         let pid = pdf.add(format!(
             "<< /Type /Page /Parent {pages} 0 R /Resources << /Font << /F1 {font} 0 R >> >> /Contents {cid} 0 R >>"
         ));
-        pdf.set(pages, format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"));
+        pdf.set(
+            pages,
+            format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"),
+        );
         pdf.set(root, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
         let bytes = pdf.build_classic(root, None);
         let mut sink = CapturingSink::default();
@@ -2249,7 +2555,10 @@ fn gate7_f5_streaming_content_limits_and_cmap_cancel_token_limits() {
         let pid = pdf.add(format!(
             "<< /Type /Page /Parent {pages} 0 R /Resources << /Font << /F1 {font} 0 R >> >> /Contents {cid} 0 R >>"
         ));
-        pdf.set(pages, format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"));
+        pdf.set(
+            pages,
+            format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"),
+        );
         pdf.set(root, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
         let bytes = pdf.build_classic(root, None);
         let mut sink = CapturingSink::default();
@@ -2285,7 +2594,10 @@ fn gate7_f5_streaming_content_limits_and_cmap_cancel_token_limits() {
         let pid = pdf.add(format!(
             "<< /Type /Page /Parent {pages} 0 R /Resources << /Font << /F1 {font} 0 R >> >> /Contents {cid} 0 R >>"
         ));
-        pdf.set(pages, format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"));
+        pdf.set(
+            pages,
+            format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"),
+        );
         pdf.set(root, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
         let bytes = pdf.build_classic(root, None);
 
@@ -2302,7 +2614,11 @@ fn gate7_f5_streaming_content_limits_and_cmap_cancel_token_limits() {
         let mut sink = CapturingSink::default();
         let mut emitter = AttemptEmitter::new(&mut sink, None);
         let err = ext
-            .extract(&mut ExtractInput::from_slice(&bytes), &cancel_ctx, &mut emitter)
+            .extract(
+                &mut ExtractInput::from_slice(&bytes),
+                &cancel_ctx,
+                &mut emitter,
+            )
             .expect_err("cancellation inside CMap must return Cancelled");
         assert_eq!(err, ExtractError::Cancelled);
     }
@@ -2330,7 +2646,10 @@ fn gate7_f6_preflight_stream_bounds_and_deferred_commit_for_scan_pdf() {
         let p2 = pdf.add(format!(
             "<< /Type /Page /Parent {pages} 0 R /Resources << /Font << /F1 {font} 0 R >> >> /Contents {c2} 0 R >>"
         ));
-        pdf.set(pages, format!("<< /Type /Pages /Kids [{p1} 0 R {p2} 0 R] /Count 2 >>"));
+        pdf.set(
+            pages,
+            format!("<< /Type /Pages /Kids [{p1} 0 R {p2} 0 R] /Count 2 >>"),
+        );
         pdf.set(root, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
         let bytes = pdf.build_classic(root, None);
 
@@ -2364,7 +2683,10 @@ fn gate7_f6_preflight_stream_bounds_and_deferred_commit_for_scan_pdf() {
         let pid = pdf.add(format!(
             "<< /Type /Page /Parent {pages} 0 R /Resources << /Font << /F1 {font} 0 R >> /XObject << /Im1 {img} 0 R >> >> /Contents {cid} 0 R >>"
         ));
-        pdf.set(pages, format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"));
+        pdf.set(
+            pages,
+            format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"),
+        );
         pdf.set(root, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
         let bytes = pdf.build_classic(root, None);
 
@@ -2373,7 +2695,10 @@ fn gate7_f6_preflight_stream_bounds_and_deferred_commit_for_scan_pdf() {
         let out = ext
             .extract(&mut ExtractInput::from_slice(&bytes), &ctx, &mut emitter)
             .expect("scan escalates");
-        assert_eq!(out, ExtractOutcome::Escalate(EscalateReason::ScannedImageOnly));
+        assert_eq!(
+            out,
+            ExtractOutcome::Escalate(EscalateReason::ScannedImageOnly)
+        );
         assert!(!emitter.is_committed());
         assert_eq!(sink.total_events, 0);
         assert_eq!(sink.discard_committed_calls, 0);
@@ -2387,8 +2712,10 @@ fn gate7_f7_hybrid_xrefstm_without_index_does_not_clobber_classic_entries() {
 
     let obj1_root = b"<< /Type /Catalog /Pages 2 0 R >>";
     let obj2_pages = b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>";
-    let obj3_page = b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>";
-    let obj4_font = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>";
+    let obj3_page =
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>";
+    let obj4_font =
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>";
     let obj5_content = make_stream_obj(b"BT /F1 12 Tf (HybridNoIndexOK) Tj ET", false);
 
     let mut offsets = BTreeMap::new();
@@ -2499,7 +2826,10 @@ fn gate7_f8_cmap_bytewise_codespace_and_strict_uppercase_glyph_hex() {
         let pid = pdf.add(format!(
             "<< /Type /Page /Parent {pages} 0 R /Resources << /Font << /F1 {font} 0 R >> >> /Contents {cid} 0 R >>"
         ));
-        pdf.set(pages, format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"));
+        pdf.set(
+            pages,
+            format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"),
+        );
         pdf.set(root, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
         let bytes = pdf.build_classic(root, None);
         let mut sink = CapturingSink::default();
@@ -2530,7 +2860,10 @@ fn gate7_f8_cmap_bytewise_codespace_and_strict_uppercase_glyph_hex() {
         let pid = pdf.add(format!(
             "<< /Type /Page /Parent {pages} 0 R /Resources << /Font << /F1 {font} 0 R >> >> /Contents {cid} 0 R >>"
         ));
-        pdf.set(pages, format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"));
+        pdf.set(
+            pages,
+            format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"),
+        );
         pdf.set(root, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
         let bytes = pdf.build_classic(root, None);
         let mut sink = CapturingSink::default();
@@ -2539,7 +2872,10 @@ fn gate7_f8_cmap_bytewise_codespace_and_strict_uppercase_glyph_hex() {
             .extract(&mut ExtractInput::from_slice(&bytes), &ctx, &mut emitter)
             .expect("lowercase uni/u glyph escalates");
         assert!(
-            matches!(out, ExtractOutcome::Escalate(EscalateReason::UnmappableFont(_))),
+            matches!(
+                out,
+                ExtractOutcome::Escalate(EscalateReason::UnmappableFont(_))
+            ),
             "expected UnmappableFont for {glyph_name}, got {out:?}"
         );
     }
@@ -2568,7 +2904,10 @@ fn gate7_review_f1_nested_and_chained_arrays_respect_element_limit() {
         let pid = pdf.add(format!(
             "<< /Type /Page /Parent {pages} 0 R /Resources << /Font << /F1 {font} 0 R >> >> /Contents {cid} 0 R >>"
         ));
-        pdf.set(pages, format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"));
+        pdf.set(
+            pages,
+            format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"),
+        );
         pdf.set(root, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
         let bytes = pdf.build_classic(root, None);
         let mut sink = CapturingSink::default();
@@ -2597,7 +2936,10 @@ fn gate7_review_f1_nested_and_chained_arrays_respect_element_limit() {
         let pid = pdf.add(format!(
             "<< /Type /Page /Parent {pages} 0 R /Resources << /Font << /F1 {font} 0 R >> >> /Contents {cid} 0 R >>"
         ));
-        pdf.set(pages, format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"));
+        pdf.set(
+            pages,
+            format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"),
+        );
         pdf.set(root, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
         let bytes = pdf.build_classic(root, None);
         let mut sink = CapturingSink::default();
@@ -2634,7 +2976,10 @@ fn gate7_review_f2_skipped_delims_check_cancellation_and_cmap_step_limit() {
         let pid = pdf.add(format!(
             "<< /Type /Page /Parent {pages} 0 R /Resources << /Font << /F1 {font} 0 R >> >> /Contents {cid} 0 R >>"
         ));
-        pdf.set(pages, format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"));
+        pdf.set(
+            pages,
+            format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"),
+        );
         pdf.set(root, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
         let bytes = pdf.build_classic(root, None);
 
@@ -2652,7 +2997,10 @@ fn gate7_review_f2_skipped_delims_check_cancellation_and_cmap_step_limit() {
         let b_pid = base_pdf.add(format!(
             "<< /Type /Page /Parent {b_pages} 0 R /Resources << /Font << /F1 {b_font} 0 R >> >> /Contents {b_cid} 0 R >>"
         ));
-        base_pdf.set(b_pages, format!("<< /Type /Pages /Kids [{b_pid} 0 R] /Count 1 >>"));
+        base_pdf.set(
+            b_pages,
+            format!("<< /Type /Pages /Kids [{b_pid} 0 R] /Count 1 >>"),
+        );
         base_pdf.set(b_root, format!("<< /Type /Catalog /Pages {b_pages} 0 R >>"));
         let base_bytes = base_pdf.build_classic(b_root, None);
 
@@ -2665,7 +3013,11 @@ fn gate7_review_f2_skipped_delims_check_cancellation_and_cmap_step_limit() {
         let mut base_sink = CapturingSink::default();
         let mut base_emitter = AttemptEmitter::new(&mut base_sink, None);
         let _ = ext
-            .extract(&mut ExtractInput::from_slice(&base_bytes), &base_ctx, &mut base_emitter)
+            .extract(
+                &mut ExtractInput::from_slice(&base_bytes),
+                &base_ctx,
+                &mut base_emitter,
+            )
             .expect("baseline succeeds");
         let baseline = base_checks.load(Ordering::Relaxed);
 
@@ -2682,7 +3034,11 @@ fn gate7_review_f2_skipped_delims_check_cancellation_and_cmap_step_limit() {
         let mut sink = CapturingSink::default();
         let mut emitter = AttemptEmitter::new(&mut sink, None);
         let err = ext
-            .extract(&mut ExtractInput::from_slice(&bytes), &cancel_ctx, &mut emitter)
+            .extract(
+                &mut ExtractInput::from_slice(&bytes),
+                &cancel_ctx,
+                &mut emitter,
+            )
             .expect_err("cancellation during CMap skipped delimiters must return Cancelled");
         assert_eq!(err, ExtractError::Cancelled);
     }
@@ -2701,7 +3057,10 @@ fn gate7_review_f2_skipped_delims_check_cancellation_and_cmap_step_limit() {
         let pid = pdf.add(format!(
             "<< /Type /Page /Parent {pages} 0 R /Resources << /Font << /F1 {font} 0 R >> >> /Contents {cid} 0 R >>"
         ));
-        pdf.set(pages, format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"));
+        pdf.set(
+            pages,
+            format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"),
+        );
         pdf.set(root, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
         let bytes = pdf.build_classic(root, None);
 
@@ -2716,7 +3075,10 @@ fn gate7_review_f2_skipped_delims_check_cancellation_and_cmap_step_limit() {
         let b_pid = base_pdf.add(format!(
             "<< /Type /Page /Parent {b_pages} 0 R /Resources << /Font << /F1 {b_font} 0 R >> >> /Contents {b_cid} 0 R >>"
         ));
-        base_pdf.set(b_pages, format!("<< /Type /Pages /Kids [{b_pid} 0 R] /Count 1 >>"));
+        base_pdf.set(
+            b_pages,
+            format!("<< /Type /Pages /Kids [{b_pid} 0 R] /Count 1 >>"),
+        );
         base_pdf.set(b_root, format!("<< /Type /Catalog /Pages {b_pages} 0 R >>"));
         let base_bytes = base_pdf.build_classic(b_root, None);
 
@@ -2729,7 +3091,11 @@ fn gate7_review_f2_skipped_delims_check_cancellation_and_cmap_step_limit() {
         let mut base_sink = CapturingSink::default();
         let mut base_emitter = AttemptEmitter::new(&mut base_sink, None);
         let _ = ext
-            .extract(&mut ExtractInput::from_slice(&base_bytes), &base_ctx, &mut base_emitter)
+            .extract(
+                &mut ExtractInput::from_slice(&base_bytes),
+                &base_ctx,
+                &mut base_emitter,
+            )
             .expect("baseline succeeds");
         let baseline = base_checks.load(Ordering::Relaxed);
 
@@ -2746,7 +3112,11 @@ fn gate7_review_f2_skipped_delims_check_cancellation_and_cmap_step_limit() {
         let mut sink = CapturingSink::default();
         let mut emitter = AttemptEmitter::new(&mut sink, None);
         let err = ext
-            .extract(&mut ExtractInput::from_slice(&bytes), &cancel_ctx, &mut emitter)
+            .extract(
+                &mut ExtractInput::from_slice(&bytes),
+                &cancel_ctx,
+                &mut emitter,
+            )
             .expect_err("cancellation during content skipped delimiters must return Cancelled");
         assert_eq!(err, ExtractError::Cancelled);
     }
@@ -2769,7 +3139,10 @@ fn gate7_review_f2_skipped_delims_check_cancellation_and_cmap_step_limit() {
         let pid = pdf.add(format!(
             "<< /Type /Page /Parent {pages} 0 R /Resources << /Font << /F1 {font} 0 R >> >> /Contents {cid} 0 R >>"
         ));
-        pdf.set(pages, format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"));
+        pdf.set(
+            pages,
+            format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"),
+        );
         pdf.set(root, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
         let bytes = pdf.build_classic(root, None);
         let ctx = ExtractContext::new(test_governor());
@@ -2808,7 +3181,10 @@ fn gate7_review_f3_cmap_oversized_bfrange_dst_escalates_without_oom() {
     let pid = pdf.add(format!(
         "<< /Type /Page /Parent {pages} 0 R /Resources << /Font << /F1 {font} 0 R >> >> /Contents {cid} 0 R >>"
     ));
-    pdf.set(pages, format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"));
+    pdf.set(
+        pages,
+        format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"),
+    );
     pdf.set(root, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
     let bytes = pdf.build_classic(root, None);
 
@@ -2845,7 +3221,10 @@ fn gate7b_f1_cmap_excess_codespace_ranges_escalate_and_duplicates_dedup() {
         let pid = pdf.add(format!(
             "<< /Type /Page /Parent {pages} 0 R /Resources << /Font << /F1 {font} 0 R >> >> /Contents {cid} 0 R >>"
         ));
-        pdf.set(pages, format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"));
+        pdf.set(
+            pages,
+            format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"),
+        );
         pdf.set(root, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
         pdf.build_classic(root, None)
     };
@@ -2860,7 +3239,10 @@ fn gate7b_f1_cmap_excess_codespace_ranges_escalate_and_duplicates_dedup() {
             .extract(&mut ExtractInput::from_slice(&bytes), &ctx, &mut emitter)
             .expect("excess codespace ranges escalate");
         assert!(
-            matches!(out, ExtractOutcome::Escalate(EscalateReason::UnmappableFont(_))),
+            matches!(
+                out,
+                ExtractOutcome::Escalate(EscalateReason::UnmappableFont(_))
+            ),
             "expected Escalate(UnmappableFont), got {out:?}"
         );
         assert!(!emitter.is_committed());

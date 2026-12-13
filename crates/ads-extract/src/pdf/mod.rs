@@ -221,13 +221,11 @@ fn run_pdf_extract(
     let mut doc = PdfDocument::open(source, quota, ctx)?;
 
     // Resolve Catalog (/Root)
-    let root_obj = dict_get(doc.trailer(), b"Root")
-        .cloned()
-        .ok_or_else(|| {
-            PdfFail::Escalate(EscalateReason::CorruptStructure(String::from(
-                "trailer missing /Root",
-            )))
-        })?;
+    let root_obj = dict_get(doc.trailer(), b"Root").cloned().ok_or_else(|| {
+        PdfFail::Escalate(EscalateReason::CorruptStructure(String::from(
+            "trailer missing /Root",
+        )))
+    })?;
     let catalog = doc.resolve(&root_obj, quota, ctx)?;
     let catalog_dict = catalog.as_dict().cloned().ok_or_else(|| {
         PdfFail::Escalate(EscalateReason::CorruptStructure(String::from(
@@ -246,13 +244,11 @@ fn run_pdf_extract(
     }
 
     // Collect & preflight ALL pages (inheriting /Resources, validating all fonts/filters/XObjects)
-    let pages_root = dict_get(&catalog_dict, b"Pages")
-        .cloned()
-        .ok_or_else(|| {
-            PdfFail::Escalate(EscalateReason::CorruptStructure(String::from(
-                "catalog missing /Pages",
-            )))
-        })?;
+    let pages_root = dict_get(&catalog_dict, b"Pages").cloned().ok_or_else(|| {
+        PdfFail::Escalate(EscalateReason::CorruptStructure(String::from(
+            "catalog missing /Pages",
+        )))
+    })?;
     let mut visited_page_nodes = HashSet::new();
     let mut cache = PreflightCache::new();
     let mut pages = Vec::new();
@@ -336,14 +332,7 @@ fn extract_selected_pages(
                 .saturating_add(doc.stream_byte_len(&content.dict, quota, ctx).unwrap_or(0));
             let decoded =
                 doc.decode_stream_bytes(&content.dict, content.data_offset, quota, ctx)?;
-            interpreter.feed_stream(
-                &decoded,
-                &page.resources,
-                doc,
-                quota,
-                ctx,
-                &mut page_text,
-            )?;
+            interpreter.feed_stream(&decoded, &page.resources, doc, quota, ctx, &mut page_text)?;
         }
 
         let non_ws = page_text.chars().filter(|c| !c.is_whitespace()).count();
@@ -483,9 +472,7 @@ fn collect_and_preflight_pages(
     } else {
         None
     };
-    let effective_res = own_resources
-        .as_ref()
-        .or(inherited_resources);
+    let effective_res = own_resources.as_ref().or(inherited_resources);
 
     if let Some(kids_obj) = dict_get(&dict, b"Kids") {
         let resolved_kids = doc.resolve(kids_obj, quota, ctx)?;

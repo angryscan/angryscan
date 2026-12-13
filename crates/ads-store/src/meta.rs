@@ -1,6 +1,8 @@
 //! Scan directory metadata (`meta.json`), atomic persistence, and ULID generation.
 
-use std::fs::{self, File};
+use std::fs;
+#[cfg(unix)]
+use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -115,8 +117,7 @@ pub struct ScanStoreConfig {
 impl ScanMeta {
     /// Atomically writes `meta.json` in `scan_dir` via `tempfile` -> `sync_all` -> `persist`.
     pub fn write_atomic(scan_dir: &Path, meta: &Self) -> Result<(), SinkError> {
-        let json =
-            serde_json::to_vec_pretty(meta).map_err(|err| SinkError::Io(err.to_string()))?;
+        let json = serde_json::to_vec_pretty(meta).map_err(|err| SinkError::Io(err.to_string()))?;
         let mut tmp = NamedTempFile::new_in(scan_dir)?;
         tmp.write_all(&json)?;
         tmp.as_file().sync_all()?;

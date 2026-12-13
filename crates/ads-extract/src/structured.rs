@@ -34,8 +34,8 @@ pub(crate) const PROGRESS_BYTE_INTERVAL: u64 = 64 * 1024;
 /// (CSV, HTML, XML, YAML) must not hijack.
 pub(crate) const PLAIN_TEXT_AND_CODE_EXTENSIONS: &[&str] = &[
     "txt", "log", "md", "markdown", "text", "conf", "cfg", "ini", "env", "sql", "rst", "adoc",
-    "rs", "c", "h", "cc", "cpp", "hpp", "java", "js", "jsx", "ts", "tsx", "py", "go", "rb",
-    "php", "cs", "kt", "swift", "sh", "bash", "zsh", "toml", "css", "scss",
+    "rs", "c", "h", "cc", "cpp", "hpp", "java", "js", "jsx", "ts", "tsx", "py", "go", "rb", "php",
+    "cs", "kt", "swift", "sh", "bash", "zsh", "toml", "css", "scss",
 ];
 
 const CSV_AND_TSV_EXTENSIONS: &[&str] = &["csv", "tsv"];
@@ -122,10 +122,9 @@ pub(crate) fn read_probe_head_at_zero(
     input: &ExtractInput<'_>,
     total_len: u64,
 ) -> Result<Vec<u8>, ExtractError> {
-    let cap = usize::try_from(
-        total_len.min(u64::try_from(PROBE_HEAD_MAX_BYTES).unwrap_or(u64::MAX)),
-    )
-    .unwrap_or(PROBE_HEAD_MAX_BYTES);
+    let cap =
+        usize::try_from(total_len.min(u64::try_from(PROBE_HEAD_MAX_BYTES).unwrap_or(u64::MAX)))
+            .unwrap_or(PROBE_HEAD_MAX_BYTES);
     let mut buf = vec![0u8; cap];
     if cap > 0 {
         input.read_exact_at(0, &mut buf)?;
@@ -149,10 +148,11 @@ pub(crate) fn read_initial_head_and_encoding(
         }
         head.extend_from_slice(&buf[..n]);
     }
-    let has_more = input.known_len().map_or(
-        head.len() >= PROBE_HEAD_MAX_BYTES,
-        |total| total > u64::try_from(head.len()).unwrap_or(u64::MAX),
-    );
+    let has_more = input
+        .known_len()
+        .map_or(head.len() >= PROBE_HEAD_MAX_BYTES, |total| {
+            total > u64::try_from(head.len()).unwrap_or(u64::MAX)
+        });
     let (encoding, bom_len) = match detect_text_encoding(&head, has_more) {
         DetectedSample::Text { encoding, bom_len } => (encoding, bom_len),
         DetectedSample::Binary => {
@@ -556,7 +556,8 @@ impl<'a, 'input, 'ctx, 'c> TranscodingStreamRead<'a, 'input, 'ctx, 'c> {
         let mut eof = false;
         if let Some(cap) = byte_cap {
             let bom_u64 = u64::try_from(bom_len).unwrap_or(0);
-            let allowed_after_bom = usize::try_from(cap.saturating_sub(bom_u64)).unwrap_or(usize::MAX);
+            let allowed_after_bom =
+                usize::try_from(cap.saturating_sub(bom_u64)).unwrap_or(usize::MAX);
             if raw_buf.len() > allowed_after_bom {
                 raw_buf.truncate(allowed_after_bom);
                 shared.borrow_mut().hit_byte_cap = true;
@@ -682,8 +683,8 @@ impl<'a, 'input, 'ctx, 'c> TranscodingStreamRead<'a, 'input, 'ctx, 'c> {
                 let text = sanitize_utf8_with_sub(&self.raw_buf[..consume_len]);
                 self.utf8_buf.push_str(&text);
                 self.raw_buf.drain(..consume_len);
-                self.shared.borrow_mut().bytes_read = raw_offset
-                    .saturating_add(u64::try_from(consume_len).unwrap_or(u64::MAX));
+                self.shared.borrow_mut().bytes_read =
+                    raw_offset.saturating_add(u64::try_from(consume_len).unwrap_or(u64::MAX));
             } else if let Some(decoder) = self.decoder.as_mut() {
                 decode_raw_buf_with_decoder(
                     decoder,
@@ -712,13 +713,15 @@ impl<'a, 'input, 'ctx, 'c> TranscodingStreamRead<'a, 'input, 'ctx, 'c> {
     }
 
     pub(crate) fn next_utf8_chunk(&mut self) -> Result<Option<&str>, ExtractError> {
-        if self.utf8_pos >= self.utf8_buf.len() && !self.refill().map_err(|_| {
-            self.shared
-                .borrow_mut()
-                .error
-                .take()
-                .unwrap_or_else(|| ExtractError::Io(String::from("stream decode failed")))
-        })? {
+        if self.utf8_pos >= self.utf8_buf.len()
+            && !self.refill().map_err(|_| {
+                self.shared
+                    .borrow_mut()
+                    .error
+                    .take()
+                    .unwrap_or_else(|| ExtractError::Io(String::from("stream decode failed")))
+            })?
+        {
             return Ok(None);
         }
         let s = &self.utf8_buf[self.utf8_pos..];

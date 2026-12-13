@@ -37,10 +37,7 @@ impl fmt::Debug for CancelToken<'_> {
                 .debug_tuple("CancelToken::Flag")
                 .field(&flag.load(Ordering::Relaxed))
                 .finish(),
-            Self::Callback(cb) => f
-                .debug_tuple("CancelToken::Callback")
-                .field(&cb())
-                .finish(),
+            Self::Callback(cb) => f.debug_tuple("CancelToken::Callback").field(&cb()).finish(),
         }
     }
 }

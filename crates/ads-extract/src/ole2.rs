@@ -39,16 +39,20 @@ impl Ole2Extractor {
 
 impl FormatExtractor for Ole2Extractor {
     fn capabilities(&self) -> ExtractorCapabilities {
-        ExtractorCapabilities::new("builtin.ole2", "legacy_office", ExtractorTier::BuiltinStandard)
-            .with_priority(CONTAINER_PROBE_PRIORITY)
-            .with_container(true)
-            .with_extensions(["doc", "xls", "ppt", "msg"])
-            .with_mime_types([
-                "application/msword",
-                "application/vnd.ms-excel",
-                "application/vnd.ms-powerpoint",
-                "application/x-ole-storage",
-            ])
+        ExtractorCapabilities::new(
+            "builtin.ole2",
+            "legacy_office",
+            ExtractorTier::BuiltinStandard,
+        )
+        .with_priority(CONTAINER_PROBE_PRIORITY)
+        .with_container(true)
+        .with_extensions(["doc", "xls", "ppt", "msg"])
+        .with_mime_types([
+            "application/msword",
+            "application/vnd.ms-excel",
+            "application/vnd.ms-powerpoint",
+            "application/x-ole-storage",
+        ])
     }
 
     fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
@@ -73,7 +77,9 @@ impl FormatExtractor for Ole2Extractor {
         }
         Ok(ExtractOutcome::Escalate(EscalateReason::FormatSpecific {
             code: String::from("legacy_office"),
-            detail: String::from("unencrypted OLE2 compound document requires legacy-office plugin"),
+            detail: String::from(
+                "unencrypted OLE2 compound document requires legacy-office plugin",
+            ),
         }))
     }
 }
@@ -158,7 +164,8 @@ impl<'a, 'b> Ole2ByteSource<'a, 'b> {
                 eof,
                 cap,
             } => {
-                let Some(end_u64) = offset.checked_add(u64::try_from(dst.len()).unwrap_or(u64::MAX))
+                let Some(end_u64) =
+                    offset.checked_add(u64::try_from(dst.len()).unwrap_or(u64::MAX))
                 else {
                     return Ok(ReadRangeOutcome::CapExceeded);
                 };
@@ -298,7 +305,9 @@ fn sector_byte_offset(sector_id: u32, sector_size: usize) -> Option<u64> {
 }
 
 fn matches_utf16le_name(name_bytes: &[u8], expected_ascii: &[u8]) -> bool {
-    let mut code_units = name_bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]));
+    let mut code_units = name_bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]));
     let mut len = 0usize;
     let mut matched = true;
     for unit in &mut code_units {
