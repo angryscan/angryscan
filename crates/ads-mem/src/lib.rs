@@ -4,6 +4,8 @@ pub mod cgroup;
 pub mod container;
 pub mod governor;
 pub mod profile;
+pub mod slab;
+pub mod thread_hint;
 
 pub use cgroup::{
     DEFAULT_CGROUP_FS_ROOT, DEFAULT_PROC_CGROUP_PATH, detect_cgroup_v2_memory_max,
@@ -23,3 +25,5 @@ pub use profile::{
     BALANCED_MAX_BUDGET_BYTES, EMBEDDED_UDF_DEFAULT_BUDGET_BYTES, GIB, MIB, MemoryPlan,
     MemoryProfile, PoolCapacities, PoolKind, QUIET_MAX_BUDGET_BYTES,
 };
+pub use slab::{ChunkSlabPool, SLAB_SIZE_CLASSES, SlabBuffer};
+pub use thread_hint::apply_quiet_worker_thread_hint;

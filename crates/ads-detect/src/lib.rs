@@ -12,12 +12,15 @@ pub mod scorer;
 mod text;
 
 pub use contracts::{
-    Engine, Finding, PlanOptions, Program, RecordField, ScanOutput, ScanProfile, Scratch,
-    UserSigBoundary, UserSignature,
+    Engine, Finding, FlushedStreamComponents, PlanOptions, Program, RecordField, ScanOutput,
+    ScanProfile, Scratch, StreamFinding, UserSigBoundary, UserSignature, WindowScanOutput,
+    WindowSlice,
 };
 pub use error::{ADS_SCRATCH_MIN_BYTES, DEFAULT_SCRATCH_MAX_BYTES, DetectError, ScratchBudget};
 pub use plan::{
     DetectionPlan, DetectionScratch, RustEngine, scan_record, scan_record_with_profile, scan_text,
     scan_text_striped, scan_text_striped_with_profile, scan_text_with_profile,
+    scan_window_candidates,
 };
 pub use reference::{ReferenceEngine, ReferencePlan, ReferenceScratch};
+pub use resolver::{StreamCandidate, resolve_closed_stream_components_before};

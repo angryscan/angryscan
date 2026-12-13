@@ -312,3 +312,223 @@ pub fn split_utf8_overlap_windows(
         .map(|core| compute_core_overlap_window(data, core, left_ctx, max_match_bytes, right_ctx))
         .collect()
 }
+
+/// UTF-8-aligned `u64` overlap window for independent parallel striping of streaming or giant objects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct StreamOverlapWindow {
+    /// Inclusive core ownership start byte offset in the object.
+    pub core_start: u64,
+    /// Exclusive core ownership end byte offset in the object.
+    pub core_end: u64,
+    /// Inclusive UTF-8-aligned window start byte offset in the object.
+    pub window_start: u64,
+    /// Exclusive UTF-8-aligned window end byte offset in the object.
+    pub window_end: u64,
+    /// `true` iff `window_start == 0` (true beginning of object; `window_start > 0` is NOT `BOF`).
+    pub is_bof: bool,
+    /// `true` iff `window_end == total_len` (true end of object; `window_end < total_len` is NOT `EOF`).
+    pub is_eof: bool,
+}
+
+const fn saturating_u64_to_usize(value: u64) -> usize {
+    if value > usize::MAX as u64 {
+        usize::MAX
+    } else {
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            value as usize
+        }
+    }
+}
+
+impl StreamOverlapWindow {
+    /// Returns `true` if an absolute match start offset belongs to this stripe
+    /// (`core_start <= abs_start < core_end`).
+    #[must_use]
+    pub const fn contains_match_start(&self, abs_start: u64) -> bool {
+        abs_start >= self.core_start && abs_start < self.core_end
+    }
+
+    /// Returns `(core_start - window_start, core_end - window_start)` relative to the window slice.
+    #[must_use]
+    pub const fn core_range_in_window(&self) -> (usize, usize) {
+        (
+            saturating_u64_to_usize(self.core_start.saturating_sub(self.window_start)),
+            saturating_u64_to_usize(self.core_end.saturating_sub(self.window_start)),
+        )
+    }
+
+    /// Returns the total byte length of the overlap window (`window_end - window_start`).
+    #[must_use]
+    pub const fn window_len(&self) -> u64 {
+        self.window_end.saturating_sub(self.window_start)
+    }
+}
+
+fn stream_byte_at(buf: &[u8], buf_start: u64, pos: u64) -> Option<u8> {
+    let rel = pos.checked_sub(buf_start)?;
+    let idx = usize::try_from(rel).ok()?;
+    buf.get(idx).copied()
+}
+
+fn align_stream_left(buf: &[u8], buf_start: u64, total_len: u64, raw_start: u64) -> u64 {
+    let mut pos = raw_start.min(total_len);
+    let mut steps = 0u8;
+    while pos > buf_start && pos < total_len && steps < 3 {
+        let Some(byte) = stream_byte_at(buf, buf_start, pos) else {
+            break;
+        };
+        if !is_utf8_continuation(byte) {
+            break;
+        }
+        pos -= 1;
+        steps += 1;
+    }
+    pos
+}
+
+fn align_stream_right(buf: &[u8], buf_start: u64, total_len: u64, raw_end: u64) -> u64 {
+    let mut pos = raw_end.min(total_len);
+    let mut steps = 0u8;
+    while pos >= buf_start && pos < total_len && steps < 3 {
+        let Some(byte) = stream_byte_at(buf, buf_start, pos) else {
+            break;
+        };
+        if !is_utf8_continuation(byte) {
+            break;
+        }
+        pos += 1;
+        steps += 1;
+    }
+    pos
+}
+
+fn align_stream_core_bound(buf: &[u8], buf_start: u64, total_len: u64, raw_bound: u64) -> u64 {
+    if raw_bound == 0 || raw_bound >= total_len {
+        raw_bound.min(total_len)
+    } else {
+        align_stream_right(buf, buf_start, total_len, raw_bound)
+    }
+}
+
+fn trim_incomplete_utf8_tail(buf: &[u8], buf_start: u64, min_end: u64, pos: u64) -> u64 {
+    let Some(rel) = pos.checked_sub(buf_start) else {
+        return pos;
+    };
+    let Ok(end_idx) = usize::try_from(rel) else {
+        return pos;
+    };
+    let Some(prefix) = buf.get(..end_idx) else {
+        return pos;
+    };
+
+    let mut back = 0usize;
+    while back < 3 && back < prefix.len() && is_utf8_continuation(prefix[prefix.len() - 1 - back]) {
+        back += 1;
+    }
+    if back == prefix.len() {
+        return pos;
+    }
+
+    let lead = prefix[prefix.len() - 1 - back];
+    let expected_len = match lead {
+        0x00..=0x7F => 1,
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        _ => return pos,
+    };
+    let actual_len = back + 1;
+    if actual_len < expected_len {
+        let trimmed = pos.saturating_sub(u64::try_from(actual_len).unwrap_or(0));
+        if trimmed >= min_end {
+            return trimmed;
+        }
+    }
+    pos
+}
+
+/// Computes a UTF-8-aligned [`StreamOverlapWindow`] for an independent parallel stripe.
+///
+/// Raw stripe bounds `raw_core_start` and `raw_core_end` strictly inside `0..total_len` are
+/// shifted right past up to 3 UTF-8 continuation bytes so adjacent stripes agree on
+/// `prev.core_end == next.core_start` without cross-thread coordination.
+///
+/// For `core_start > 0`, ensures at least 1 byte of left overlap (`left_ctx.max(1)`) when
+/// available in `buf`, and expands outward to UTF-8 boundaries within `buf`
+/// (`[buf_start, (buf_start + buf.len()).min(total_len))`).
+///
+/// # Recommended `buf` Read Range
+///
+/// Because the right boundary can shift right twice (up to `+3` bytes for `core_end` and up to
+/// `+3` more bytes for `window_end`), callers reading local stripe buffers should read:
+/// - start: `raw_core_start.saturating_sub(left_ctx.max(1) as u64 + 3)`
+/// - end: `raw_core_end.saturating_add(max_match_bytes as u64 + right_ctx as u64 + 6).min(total_len)`
+///
+/// If `buf` covers a shorter range around `core_start..core_end`, `window_start` and
+/// `window_end` are clamped to `[buf_start, buf_end]` without panicking or slicing outside `buf`,
+/// and `is_eof` remains `false` whenever `window_end < total_len`.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn align_stream_stripe_window(
+    buf: &[u8],
+    buf_start: u64,
+    total_len: u64,
+    raw_core_start: u64,
+    raw_core_end: u64,
+    left_ctx: usize,
+    max_match_bytes: usize,
+    right_ctx: usize,
+) -> StreamOverlapWindow {
+    let buf_end = buf_start
+        .saturating_add(u64::try_from(buf.len()).unwrap_or(u64::MAX))
+        .min(total_len);
+    let clamped_start = raw_core_start.min(total_len);
+    let clamped_end = raw_core_end.clamp(clamped_start, total_len);
+
+    let core_start = align_stream_core_bound(buf, buf_start, total_len, clamped_start);
+    let core_end = align_stream_core_bound(buf, buf_start, total_len, clamped_end);
+
+    let window_start = if core_start == 0 {
+        0
+    } else {
+        let left_overlap = u64::try_from(left_ctx.max(1)).unwrap_or(u64::MAX);
+        let min_win_start = if core_start >= buf_start {
+            buf_start
+        } else {
+            0
+        };
+        let raw_win_start = core_start.saturating_sub(left_overlap).max(min_win_start);
+        let aligned = align_stream_left(buf, buf_start, total_len, raw_win_start);
+        if aligned == buf_start && buf_start > 0 {
+            align_stream_right(buf, buf_start, core_start, aligned)
+        } else {
+            aligned
+        }
+    };
+
+    let right_pad = u64::try_from(max_match_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(u64::try_from(right_ctx).unwrap_or(u64::MAX));
+    let max_win_end = if core_end <= buf_end {
+        buf_end
+    } else {
+        total_len
+    };
+    let raw_win_end = core_end.saturating_add(right_pad).min(max_win_end);
+    let aligned_end = align_stream_right(buf, buf_start, max_win_end, raw_win_end);
+    let window_end = if aligned_end == buf_end && buf_end < total_len {
+        trim_incomplete_utf8_tail(buf, buf_start, core_end, aligned_end)
+    } else {
+        aligned_end
+    };
+
+    StreamOverlapWindow {
+        core_start,
+        core_end,
+        window_start,
+        window_end,
+        is_bof: window_start == 0,
+        is_eof: window_end == total_len,
+    }
+}

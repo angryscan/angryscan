@@ -6,10 +6,11 @@ use std::sync::Arc;
 pub use ads_engine_rust::UserSigBoundary;
 use ads_mask::MaskConfig;
 use ads_pack::{OverlayDiagnostic, Pack, PackSourceKind};
-use ads_types::{DetectorId, FindingFlags, PluginFaultSummary, Severity};
+use ads_types::{DetectorId, FindingFlags, PluginFaultSummary, Severity, StreamOverlapWindow};
 use ads_validate::{CustomValidator, ValidatorStrength};
 
 use crate::error::{DetectError, ScratchBudget};
+use crate::resolver::StreamCandidate;
 
 /// Runtime scoring threshold profile switchable per scan call without plan recompilation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -94,6 +95,56 @@ pub struct ScanOutput {
     pub findings: Vec<Finding>,
     /// Aggregated fault summaries for external `CustomValidator` invocations.
     pub plugin_faults: Vec<PluginFaultSummary>,
+}
+
+/// UTF-8 window slice paired with its [`StreamOverlapWindow`] metadata for single-window scanning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowSlice<'a> {
+    /// UTF-8 text covering `[window.window_start, window.window_end)`.
+    pub bytes: &'a str,
+    /// `u64` core ownership and overlap window bounds in the source stream.
+    pub window: StreamOverlapWindow,
+}
+
+/// Verified, scored, conflict-resolved detection finding with `u64` stream offsets.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StreamFinding {
+    /// Dense 16-bit detector identifier in the active `Program`.
+    pub detector_id: DetectorId,
+    /// Canonical detector key string.
+    pub detector_key: String,
+    /// Detector severity level.
+    pub severity: Severity,
+    /// Zero-based field index for record scans, or `None` for plain text scans.
+    pub field_index: Option<u32>,
+    /// Per-finding flags (e.g. `FindingFlags::UNVERIFIED_PLUGIN_ERROR`).
+    pub flags: FindingFlags,
+    /// Maximum confirmed validator strength for this finding.
+    pub validator_strength: ValidatorStrength,
+    /// Inclusive UTF-8 start byte offset in the source stream.
+    pub start: u64,
+    /// Exclusive UTF-8 end byte offset in the source stream.
+    pub end: u64,
+    /// Calibrated confidence score in `0.0..=1.0`.
+    pub confidence: f64,
+    /// Confidence in basis points (`0..=10_000`).
+    pub confidence_bp: u16,
+}
+
+/// Result of scanning a single [`WindowSlice`] prior to cross-window conflict resolution.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct WindowScanOutput {
+    /// Scored and validated `u64`-offset candidates owned by this window's core range.
+    pub candidates: Vec<StreamCandidate>,
+    /// Aggregated fault summaries for external `CustomValidator` invocations in this window.
+    pub plugin_faults: Vec<PluginFaultSummary>,
+}
+
+/// Result of incrementally flushing closed conflict components from a stream candidate buffer.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FlushedStreamComponents {
+    /// Conflict-resolved findings in deterministic `(field_index, start, end, detector_id)` order.
+    pub findings: Vec<StreamFinding>,
 }
 
 /// Compiled, immutable, thread-safe detection program (`Send + Sync`).

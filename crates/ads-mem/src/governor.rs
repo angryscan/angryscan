@@ -323,7 +323,7 @@ pub fn validate_alignment(align: usize) -> Result<(), PoolError> {
     Ok(())
 }
 
-fn build_aligned_layout(
+pub(crate) fn build_aligned_layout(
     len: usize,
     align: usize,
     capacity_bytes: u64,
@@ -335,29 +335,29 @@ fn build_aligned_layout(
     })
 }
 
-/// Zero-initialized aligned byte buffer backed by a [`BufferLease`].
-///
-/// Allocates exact `len` bytes via [`std::alloc::alloc_zeroed`] (or zero heap bytes when `len == 0`)
-/// with verified alignment `align >= 8`, releasing both allocation and pool lease on [`Drop`].
-pub struct AlignedBuffer {
-    lease: BufferLease,
+/// Raw zero-initialized aligned byte allocation without an attached [`BufferLease`].
+pub(crate) struct RawAlignedBlock {
     ptr: NonNull<u8>,
     layout: Layout,
 }
 
 #[allow(unsafe_code)]
-// SAFETY: `AlignedBuffer` owns its heap allocation exclusively (`NonNull<u8>` is never aliased
-// without standard `&` / `&mut` borrowing) and `BufferLease` is `Send + Sync`.
-unsafe impl Send for AlignedBuffer {}
+// SAFETY: `RawAlignedBlock` owns its heap allocation exclusively (`NonNull<u8>` is never aliased
+// without standard `&` / `&mut` borrowing).
+unsafe impl Send for RawAlignedBlock {}
 
 #[allow(unsafe_code)]
-// SAFETY: Shared references `&AlignedBuffer` only permit immutable slice reads (`&[u8]`);
-// mutation requires `&mut AlignedBuffer`.
-unsafe impl Sync for AlignedBuffer {}
+// SAFETY: Shared references `&RawAlignedBlock` only permit immutable slice reads (`&[u8]`);
+// mutation requires `&mut RawAlignedBlock`.
+unsafe impl Sync for RawAlignedBlock {}
 
-impl AlignedBuffer {
-    fn from_lease(lease: BufferLease, len: usize, align: usize) -> Result<Self, PoolError> {
-        let layout = build_aligned_layout(len, align, lease.state.stats().capacity_bytes)?;
+impl RawAlignedBlock {
+    pub(crate) fn alloc_zeroed(
+        len: usize,
+        align: usize,
+        capacity_bytes: u64,
+    ) -> Result<Self, PoolError> {
+        let layout = build_aligned_layout(len, align, capacity_bytes)?;
         let ptr = if len == 0 {
             NonNull::new(without_provenance_mut(align))
                 .ok_or(PoolError::InvalidAlignment { align })?
@@ -370,25 +370,115 @@ impl AlignedBuffer {
                 align,
             })?
         };
-        Ok(Self { lease, ptr, layout })
+        Ok(Self { ptr, layout })
+    }
+
+    pub(crate) const fn len(&self) -> usize {
+        self.layout.size()
+    }
+
+    pub(crate) const fn align(&self) -> usize {
+        self.layout.align()
+    }
+
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        #[allow(unsafe_code)]
+        // SAFETY: For `size == 0`, `self.ptr` is non-null and aligned to `self.align()`.
+        // For `size > 0`, `self.ptr` points to an initialized allocation of `size` bytes
+        // valid for the lifetime of `&self`.
+        unsafe {
+            slice::from_raw_parts(self.ptr.as_ptr(), self.layout.size())
+        }
+    }
+
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
+        #[allow(unsafe_code)]
+        // SAFETY: Same invariants as `as_slice`, with exclusive `&mut self` access.
+        unsafe {
+            slice::from_raw_parts_mut(self.ptr.as_ptr(), self.layout.size())
+        }
+    }
+
+    pub(crate) const fn as_ptr(&self) -> *const u8 {
+        self.ptr.as_ptr()
+    }
+
+    pub(crate) const fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.ptr.as_ptr()
+    }
+
+    /// Volatily zeroes the leading `min(len, self.len())` bytes and inserts a compiler fence
+    /// so dead-store elimination cannot elide PII clearing before deallocation.
+    pub(crate) fn zeroize_prefix(&mut self, len: usize) {
+        let clear_len = len.min(self.len());
+        if clear_len == 0 {
+            return;
+        }
+        let base = self.ptr.as_ptr();
+        let word_bytes = core::mem::size_of::<u64>();
+        let word_count = clear_len / word_bytes;
+        let tail_start = word_count * word_bytes;
+        #[allow(unsafe_code, clippy::cast_ptr_alignment)]
+        // SAFETY: `clear_len <= self.len()`, `self.ptr` is an exclusive allocation of `self.len()`
+        // bytes, and `validate_alignment` guarantees `self.align() >= 8 >= align_of::<u64>()`.
+        unsafe {
+            let word_ptr = base.cast::<u64>();
+            for i in 0..word_count {
+                core::ptr::write_volatile(word_ptr.add(i), 0);
+            }
+            for i in tail_start..clear_len {
+                core::ptr::write_volatile(base.add(i), 0);
+            }
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Drop for RawAlignedBlock {
+    fn drop(&mut self) {
+        if self.layout.size() > 0 {
+            #[allow(unsafe_code)]
+            // SAFETY: `self.ptr` was returned by `alloc_zeroed(self.layout)` with `size > 0`
+            // and is deallocated exactly once here.
+            unsafe {
+                dealloc(self.ptr.as_ptr(), self.layout);
+            }
+        }
+    }
+}
+
+/// Zero-initialized aligned byte buffer backed by a [`BufferLease`].
+///
+/// Allocates exact `len` bytes via [`std::alloc::alloc_zeroed`] (or zero heap bytes when `len == 0`)
+/// with verified alignment `align >= 8`, releasing both allocation and pool lease on [`Drop`].
+pub struct AlignedBuffer {
+    // Drop order: deallocate raw storage before releasing `BufferLease` quota.
+    raw: RawAlignedBlock,
+    lease: BufferLease,
+}
+
+impl AlignedBuffer {
+    fn from_lease(lease: BufferLease, len: usize, align: usize) -> Result<Self, PoolError> {
+        let raw = RawAlignedBlock::alloc_zeroed(len, align, lease.state.stats().capacity_bytes)?;
+        Ok(Self { raw, lease })
     }
 
     /// Returns the logical byte length of the aligned buffer.
     #[must_use]
     pub const fn len(&self) -> usize {
-        self.layout.size()
+        self.raw.len()
     }
 
     /// Returns `true` if the buffer has zero logical bytes.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.layout.size() == 0
+        self.raw.len() == 0
     }
 
     /// Returns the verified byte alignment (`>= 8`, power of two).
     #[must_use]
     pub const fn align(&self) -> usize {
-        self.layout.align()
+        self.raw.align()
     }
 
     /// Returns the pool from which this buffer's quota is leased.
@@ -412,48 +502,25 @@ impl AlignedBuffer {
     /// Returns the aligned byte slice.
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
-        #[allow(unsafe_code)]
-        // SAFETY: For `size == 0`, `self.ptr` is non-null and aligned to `self.align()`.
-        // For `size > 0`, `self.ptr` points to a zero-initialized allocation of `size` bytes
-        // valid for the lifetime of `&self`.
-        unsafe {
-            slice::from_raw_parts(self.ptr.as_ptr(), self.layout.size())
-        }
+        self.raw.as_slice()
     }
 
     /// Returns a mutable aligned byte slice.
     #[must_use]
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        #[allow(unsafe_code)]
-        // SAFETY: Same invariants as `as_slice`, with exclusive `&mut self` access.
-        unsafe {
-            slice::from_raw_parts_mut(self.ptr.as_ptr(), self.layout.size())
-        }
+        self.raw.as_mut_slice()
     }
 
     /// Returns an aligned read pointer to the start of the buffer.
     #[must_use]
     pub fn as_ptr(&self) -> *const u8 {
-        self.ptr.as_ptr()
+        self.raw.as_ptr()
     }
 
     /// Returns an aligned mutable pointer to the start of the buffer.
     #[must_use]
     pub fn as_mut_ptr(&mut self) -> *mut u8 {
-        self.ptr.as_ptr()
-    }
-}
-
-impl Drop for AlignedBuffer {
-    fn drop(&mut self) {
-        if self.layout.size() > 0 {
-            #[allow(unsafe_code)]
-            // SAFETY: `self.ptr` was returned by `alloc_zeroed(self.layout)` with `size > 0`
-            // and is deallocated exactly once here before `self.lease` drops.
-            unsafe {
-                dealloc(self.ptr.as_ptr(), self.layout);
-            }
-        }
+        self.raw.as_mut_ptr()
     }
 }
 
@@ -703,5 +770,31 @@ impl MemoryGovernor {
             PoolKind::ContainerState => &self.container_state,
             PoolKind::FindingsStream => &self.findings_stream,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RawAlignedBlock;
+
+    #[test]
+    fn raw_aligned_block_zeroize_prefix_clears_words_and_tail_bytes() {
+        let mut block = RawAlignedBlock::alloc_zeroed(23, 8, 64).unwrap();
+        block.as_mut_slice().fill(0xAB);
+
+        block.zeroize_prefix(0);
+        assert!(block.as_slice().iter().all(|&b| b == 0xAB));
+
+        // 13 = 1 * u64 + 5 tail bytes; bytes 13..23 must remain untouched.
+        block.zeroize_prefix(13);
+        assert!(block.as_slice()[..13].iter().all(|&b| b == 0));
+        assert!(block.as_slice()[13..].iter().all(|&b| b == 0xAB));
+
+        // Length > block.len() clamps safely.
+        block.zeroize_prefix(100);
+        assert!(block.as_slice().iter().all(|&b| b == 0));
+
+        let mut empty = RawAlignedBlock::alloc_zeroed(0, 8, 64).unwrap();
+        empty.zeroize_prefix(8);
     }
 }

@@ -1,0 +1,62 @@
+//! Extensible pure-Rust format extractor registry, event contracts, and
+//! zero-double-count tiered escalation protocol for Angry Data Scanner (`ads-extract`).
+
+#![forbid(unsafe_code)]
+
+pub mod archive;
+pub mod context;
+pub mod contracts;
+pub mod csv;
+pub mod emitter;
+pub mod html;
+pub mod json;
+pub mod odf;
+mod office;
+pub mod ole2;
+pub mod ooxml;
+pub mod pdf;
+pub mod registry;
+pub mod source;
+mod structured;
+pub mod text;
+pub mod xml;
+pub mod yaml;
+pub mod zip;
+
+pub use archive::{
+    Bzip2Extractor, GzipExtractor, QuotaLimitedReader, QuotaTripwire, TarExtractor, ZipExtractor,
+    ZstdExtractor, extract_recursive,
+};
+pub use context::{CancelToken, ExtractContext};
+pub use contracts::{
+    ChildStreamData, EscalateReason, ExtractError, ExtractEvent, ExtractOutcome,
+    ExtractRouteOutcome, ExtractorCapabilities, ExtractorTier, FormatExtractor, OwnedRecordField,
+    ProbeMatch,
+};
+pub use csv::{
+    CsvExtractor, MAX_QUOTED_FIELD_BYTES, ParsedCsvRow, SPECULATIVE_STRIPE_THRESHOLD, STRIPE_SIZE,
+    SpeculativeStripeScan, StripeQuoteState,
+};
+pub use emitter::{AttemptEmitter, ExtractSink};
+pub use html::HtmlExtractor;
+pub use json::JsonExtractor;
+pub use odf::{OdpExtractor, OdsExtractor, OdtExtractor};
+pub use ole2::Ole2Extractor;
+pub use ooxml::{DocxExtractor, PptxExtractor, SharedStringTable, XlsxExtractor};
+pub use pdf::PdfFastExtractor;
+pub use registry::{
+    AttemptObserver, CandidateMatch, ExtractorRegistry, NoopAttemptObserver,
+    SupervisorAttemptObserver,
+};
+pub use source::{
+    DEFAULT_SEQUENTIAL_REPLAY_CAP, ExtractInput, PROBE_HEAD_MAX_BYTES, ProbeInfo,
+    RandomAccessSource,
+};
+pub use text::{
+    DecodedTextChunk, DetectedSample, OffsetMap, TEXT_CHUNK_BYTES, TextEncoding, TextExtractor,
+    UTF8_BAD_BYTE_MARKER, decode_chunk_with_map, decode_slice_with_map, detect_text_encoding,
+    is_binary_sample, sanitize_utf8_with_sub,
+};
+pub use xml::XmlExtractor;
+pub use yaml::YamlExtractor;
+pub use zip::{ZIP_METHOD_DEFLATE, ZIP_METHOD_STORE, ZipArchive, ZipEntryMeta, ZipEntryReader};
