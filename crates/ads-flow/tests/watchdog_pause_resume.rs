@@ -186,6 +186,7 @@ struct RecordingSink {
     checkpoints: Arc<Mutex<Vec<GiantFileCheckpoint>>>,
     transitions: Arc<Mutex<Vec<ScanLifecycleState>>>,
     summaries: Arc<Mutex<Vec<ObjectScanSummary>>>,
+    discarded_objects: Arc<Mutex<Vec<u64>>>,
     pause_after_findings: Option<(usize, Arc<AtomicBool>)>,
     findings_seen: Arc<AtomicUsize>,
 }
@@ -197,6 +198,7 @@ impl RecordingSink {
             checkpoints: Arc::new(Mutex::new(Vec::new())),
             transitions: Arc::new(Mutex::new(Vec::new())),
             summaries: Arc::new(Mutex::new(Vec::new())),
+            discarded_objects: Arc::new(Mutex::new(Vec::new())),
             pause_after_findings: None,
             findings_seen: Arc::new(AtomicUsize::new(0)),
         }
@@ -223,6 +225,13 @@ impl RecordingSink {
 
     fn emitted_summaries(&self) -> Vec<ObjectScanSummary> {
         self.summaries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn discarded_objects(&self) -> Vec<u64> {
+        self.discarded_objects
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
@@ -317,6 +326,10 @@ impl ResultSink for RecordingSink {
     }
 
     fn discard_staged_object(&self, object_id: u64) -> Result<(), SinkError> {
+        self.discarded_objects
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(object_id);
         self.inner.discard_staged_object(object_id)
     }
 
@@ -783,6 +796,7 @@ fn graceful_pause_records_giant_checkpoint_without_terminal_summary_and_resume_c
         completed_uris,
         giant_checkpoints,
         next_object_id: 100,
+        ..ResumeState::default()
     };
 
     let mut resume_source = MemoryDataSource::default();
@@ -2450,4 +2464,409 @@ fn resume_rejects_giant_checkpoint_when_opened_len_differs_from_checkpoint_total
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
     assert!(offs.contains(&0));
+}
+
+#[derive(Clone)]
+struct PauseAfterMidstreamSink {
+    inner: Arc<dyn ResultSink>,
+    pause_signal: Arc<AtomicBool>,
+    seen_findings: Arc<AtomicUsize>,
+    discarded_objects: Arc<Mutex<Vec<u64>>>,
+    checkpoints: Arc<Mutex<Vec<GiantFileCheckpoint>>>,
+    summaries: Arc<Mutex<Vec<ObjectScanSummary>>>,
+}
+
+struct PauseAfterMidstreamWriter {
+    inner: Box<dyn WorkerResultWriter>,
+    pause_signal: Arc<AtomicBool>,
+    seen_findings: Arc<AtomicUsize>,
+    summaries: Arc<Mutex<Vec<ObjectScanSummary>>>,
+}
+
+impl WorkerResultWriter for PauseAfterMidstreamWriter {
+    fn try_emit_batch(&mut self, batch: FindingBatch) -> Result<(), SinkError> {
+        self.observe(&batch);
+        self.inner.try_emit_batch(batch)
+    }
+
+    fn emit_batch(&mut self, batch: FindingBatch) -> Result<(), SinkError> {
+        self.observe(&batch);
+        self.inner.emit_batch(batch)
+    }
+
+    fn flush(&mut self) -> Result<(), SinkError> {
+        self.inner.flush()
+    }
+}
+
+impl PauseAfterMidstreamWriter {
+    fn observe(&self, batch: &FindingBatch) {
+        if !batch.object_summaries.is_empty() {
+            self.summaries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(batch.object_summaries.iter().cloned());
+        }
+        if !batch.findings.is_empty() {
+            let total = self
+                .seen_findings
+                .fetch_add(batch.findings.len(), Ordering::AcqRel)
+                + batch.findings.len();
+            if total >= 5 {
+                self.pause_signal.store(true, Ordering::Release);
+            }
+        }
+    }
+}
+
+impl ResultSink for PauseAfterMidstreamSink {
+    fn open_worker_writer(
+        &self,
+        worker_id: usize,
+    ) -> Result<Box<dyn WorkerResultWriter>, SinkError> {
+        Ok(Box::new(PauseAfterMidstreamWriter {
+            inner: self.inner.open_worker_writer(worker_id)?,
+            pause_signal: Arc::clone(&self.pause_signal),
+            seen_findings: Arc::clone(&self.seen_findings),
+            summaries: Arc::clone(&self.summaries),
+        }))
+    }
+
+    fn report_plugin_fault(&self, fault: PluginFaultSummary) -> Result<(), SinkError> {
+        self.inner.report_plugin_fault(fault)
+    }
+
+    fn progress_snapshot(&self) -> ScanProgressSnapshot {
+        self.inner.progress_snapshot()
+    }
+
+    fn finalize(&self) -> Result<ScanSummary, SinkError> {
+        self.inner.finalize()
+    }
+
+    fn close(&self) {
+        self.inner.close();
+    }
+
+    fn record_giant_file_checkpoint(
+        &self,
+        checkpoint: &GiantFileCheckpoint,
+    ) -> Result<(), SinkError> {
+        self.checkpoints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(checkpoint.clone());
+        self.inner.record_giant_file_checkpoint(checkpoint)
+    }
+
+    fn discard_staged_object(&self, object_id: u64) -> Result<(), SinkError> {
+        self.discarded_objects
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(object_id);
+        self.inner.discard_staged_object(object_id)
+    }
+
+    fn record_state_transition(&self, state: ScanLifecycleState) -> Result<(), SinkError> {
+        self.inner.record_state_transition(state)
+    }
+}
+
+#[test]
+fn pause_during_non_striped_zip_extraction_discards_staged_and_resumes_cleanly() {
+    use ads_extract::ZipWriter;
+    use ads_store::{ObjectFilter, ObjectPageRequest, ObjectSort, ScanStore, ScanStoreConfig};
+    use ads_types::{ReadPlan, compute_key_id};
+
+    let tmp = TempDir::new().unwrap();
+    let corpus = tmp.path().join("corpus");
+    let store_root = tmp.path().join("store");
+    std::fs::create_dir_all(&corpus).unwrap();
+
+    // Build a multi-entry ZIP container (~40 entries, each with a distinct email + padding)
+    // so midstream flush fires while extract_recursive is still iterating entries.
+    let mut zip_writer = ZipWriter::new(Cursor::new(Vec::new()));
+    let mut expected_emails = BTreeSet::new();
+    for i in 0..40usize {
+        let email = format!("zip_user_{i:02}@example.com");
+        expected_emails.insert(email.clone());
+        let body = format!("{pad}\n{email}\n{pad}\n", pad = "filler ".repeat(128));
+        zip_writer
+            .write_deflated_bytes(&format!("dir/entry_{i:02}.txt"), None, body.as_bytes())
+            .unwrap();
+    }
+    let zip_bytes = zip_writer.finish().unwrap().into_inner();
+    std::fs::write(corpus.join("bundle.zip"), &zip_bytes).unwrap();
+
+    let plan = email_plan();
+    let registry = Arc::new(ExtractorRegistry::with_builtin_extractors());
+    let caps = PoolCapacities {
+        compute_scratch: 8 * 1024 * 1024,
+        chunk_slab_arena: 8 * 1024 * 1024,
+        container_state: 8 * 1024 * 1024,
+        // Small FindingsStream (8 KiB -> max_batch_bytes = 4 KiB) forces midstream flush
+        // after ~10-15 entries inside the ZIP extraction loop.
+        findings_stream: 8 * 1024,
+    };
+    let gov1 = make_governor_with_caps(MemoryProfile::Balanced, caps);
+    let tel1 = Arc::new(TelemetryTracker::new());
+
+    let store_cfg = ScanStoreConfig {
+        scan_ulid: None,
+        started_at_ns: 1_750_000_000_000_000_000,
+        key_id: compute_key_id(&[0u8; 32]),
+        plan_fingerprint: [0x11; 32],
+        read_plan: ReadPlan::Full,
+        scan_profile: String::from("balanced"),
+        include_raw_values: true,
+        distinct_spill_threshold_bytes: 64 * 1024,
+        detector_manifest: Vec::new(),
+        untrusted_packs_allowed: false,
+        untrusted_pack_ids: Vec::new(),
+        targets: Vec::new(),
+        job_id: None,
+        trigger: ads_store::ScanTrigger::default(),
+    };
+    let store1 = Arc::new(
+        ScanStore::create_with_telemetry(
+            &store_root,
+            store_cfg,
+            Arc::clone(&gov1),
+            Arc::clone(&tel1),
+        )
+        .unwrap(),
+    );
+
+    let pause_signal = Arc::new(AtomicBool::new(false));
+    let wrapper_sink = Arc::new(PauseAfterMidstreamSink {
+        inner: Arc::clone(&store1) as Arc<dyn ResultSink>,
+        pause_signal: Arc::clone(&pause_signal),
+        seen_findings: Arc::new(AtomicUsize::new(0)),
+        discarded_objects: Arc::new(Mutex::new(Vec::new())),
+        checkpoints: Arc::new(Mutex::new(Vec::new())),
+        summaries: Arc::new(Mutex::new(Vec::new())),
+    });
+
+    let source = FsDataSource::new(FsDiscoveryConfig::new(vec![corpus.clone()])).unwrap();
+    let rep1 = ScanPipeline::new(PipelineConfig {
+        cpu_threads: 1,
+        io_threads: 1,
+        include_raw_values: ads_types::IncludeRawValues::Enabled,
+        pause_signal: Some(Arc::clone(&pause_signal)),
+        ..PipelineConfig::default()
+    })
+    .run(
+        &source,
+        Arc::clone(&plan),
+        Arc::clone(&registry),
+        gov1,
+        wrapper_sink.clone(),
+        Arc::clone(&tel1),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("pause during ZIP extraction must succeed without Cancelled error");
+
+    assert_eq!(
+        rep1.lifecycle_state,
+        ScanLifecycleState::Paused { epoch: 0 }
+    );
+    assert_eq!(
+        rep1.objects_processed, 0,
+        "paused and discarded ZIP must not count as finalized object"
+    );
+    assert!(
+        !wrapper_sink
+            .discarded_objects
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty(),
+        "discard_staged_object must be called when pausing mid-extraction"
+    );
+    assert!(
+        wrapper_sink
+            .checkpoints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty(),
+        "non-striped container pause must not write a GiantFileCheckpoint"
+    );
+    assert!(
+        wrapper_sink
+            .summaries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty(),
+        "paused ZIP must not emit Errored or Completed summary"
+    );
+    assert_eq!(tel1.snapshot().stats.errored_during_scan.count, 0);
+
+    let scan_dir = store1.scan_dir().to_path_buf();
+    store1.close();
+
+    // Resume into the same ScanStore with pause_signal = false.
+    let gov2 = make_governor_with_caps(MemoryProfile::Balanced, caps);
+    let tel2 = Arc::new(TelemetryTracker::new());
+    let store2 = Arc::new(
+        ScanStore::open_for_resume_with_telemetry(&scan_dir, Arc::clone(&gov2), Arc::clone(&tel2))
+            .unwrap(),
+    );
+    let resume_state = store2.export_resume_state();
+    assert!(
+        resume_state.completed_uris.is_empty(),
+        "discarded ZIP must not be marked completed in resume_state: {:?}",
+        resume_state.completed_uris
+    );
+    assert!(resume_state.giant_checkpoints.is_empty());
+
+    let rep2 = ScanPipeline::new(PipelineConfig {
+        cpu_threads: 1,
+        io_threads: 1,
+        include_raw_values: ads_types::IncludeRawValues::Enabled,
+        resume_state: Some(resume_state),
+        ..PipelineConfig::default()
+    })
+    .run(
+        &source,
+        plan,
+        registry,
+        gov2,
+        Arc::clone(&store2) as Arc<dyn ResultSink>,
+        tel2,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+
+    assert_eq!(rep2.lifecycle_state, ScanLifecycleState::Completed);
+    assert_eq!(rep2.objects_processed, 1);
+
+    let summary = store2.finalize().unwrap();
+    assert_eq!(summary.errored_objects, 0);
+    store2.close();
+
+    let ro = ScanStore::open_readonly(&scan_dir).unwrap();
+    let page = ro.query_objects(&ObjectPageRequest {
+        filter: ObjectFilter::default(),
+        sort: ObjectSort::FindingsDesc,
+        offset: 0,
+        limit: 100,
+        anchor_object_id: None,
+        include_facets: false,
+    });
+    assert_eq!(page.rows.len(), 1);
+    let findings = ro.read_object_findings(page.rows[0].object_id).unwrap();
+    assert_eq!(
+        findings.len(),
+        40,
+        "expected exactly 40 findings with 0 duplicates and 0 omissions, got {}",
+        findings.len()
+    );
+    let actual_emails: BTreeSet<String> =
+        findings.into_iter().filter_map(|f| f.raw_value).collect();
+    assert_eq!(actual_emails, expected_emails);
+}
+
+#[test]
+fn pause_during_cp1251_extraction_in_cpu_worker_discards_and_resumes_cleanly() {
+    // Build a ~760 KiB CP1251-encoded text file (contains 0xE0 Cyrillic bytes so UTF-8 striping
+    // is NOT used and small-slab buffering is bypassed; it streams via 256 KiB chunks in CPU worker).
+    // Include 80 distinct emails across ~760 KiB and trigger pause mid-extraction on chunk 2 (offset 256 KiB).
+    let mut cp1251_bytes = Vec::new();
+    let mut expected_emails = BTreeSet::new();
+    for i in 0..80usize {
+        cp1251_bytes.extend(std::iter::repeat_n(b'\xe0', 9500));
+        let email = format!(" cp1251_{i:02}@example.com ");
+        expected_emails.insert(email.trim().to_owned());
+        cp1251_bytes.extend_from_slice(email.as_bytes());
+    }
+    assert!(cp1251_bytes.len() > 600 * 1024);
+
+    let pause_signal = Arc::new(AtomicBool::new(false));
+    let pause_on_read = Arc::clone(&pause_signal);
+    let mut source1 = MemoryDataSource::default();
+    source1.add_text_file(
+        "mem://legacy_1251.txt",
+        cp1251_bytes.clone(),
+        None,
+        Some(Arc::new(move |offset, _len| {
+            // `read_probe_head_and_tail` in I/O worker reads offset 0 and tail (~696 KiB);
+            // `TextExtractor` reads 256 KiB chunks at 0, 256 KiB, 512 KiB...
+            if (256 * 1024..600 * 1024).contains(&offset) {
+                pause_on_read.store(true, Ordering::Release);
+            }
+        })),
+    );
+
+    let gov1 = make_governor(MemoryProfile::Balanced);
+    let tel1 = Arc::new(TelemetryTracker::new());
+    let sink1 = Arc::new(RecordingSink::new(Arc::clone(&gov1), Arc::clone(&tel1)));
+
+    let rep1 = ScanPipeline::new(PipelineConfig {
+        cpu_threads: 1,
+        io_threads: 1,
+        stripe_split_threshold_bytes: 2 * 1024 * 1024,
+        include_raw_values: ads_types::IncludeRawValues::Enabled,
+        pause_signal: Some(Arc::clone(&pause_signal)),
+        ..PipelineConfig::default()
+    })
+    .run(
+        &source1,
+        email_plan(),
+        Arc::new(ExtractorRegistry::with_builtin_extractors()),
+        gov1,
+        sink1.clone(),
+        Arc::clone(&tel1),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("pause during CP1251 extraction must succeed");
+
+    assert_eq!(
+        rep1.lifecycle_state,
+        ScanLifecycleState::Paused { epoch: 0 }
+    );
+    assert_eq!(rep1.objects_processed, 0);
+    assert_ne!(sink1.discarded_objects(), Vec::<u64>::new());
+    assert_eq!(sink1.emitted_summaries(), Vec::new());
+    assert_eq!(sink1.checkpoints(), Vec::new());
+    assert_eq!(tel1.snapshot().stats.errored_during_scan.count, 0);
+    assert_eq!(sink1.inner.indexed_findings(), Vec::new());
+
+    // Resume with empty completed_uris (nothing completed before pause)
+    let mut source2 = MemoryDataSource::default();
+    source2.add_text_file("mem://legacy_1251.txt", cp1251_bytes, None, None);
+    let gov2 = make_governor(MemoryProfile::Balanced);
+    let tel2 = Arc::new(TelemetryTracker::new());
+    let sink2 = Arc::new(RecordingSink::new(Arc::clone(&gov2), Arc::clone(&tel2)));
+    let rep2 = ScanPipeline::new(PipelineConfig {
+        cpu_threads: 1,
+        io_threads: 1,
+        stripe_split_threshold_bytes: 2 * 1024 * 1024,
+        include_raw_values: ads_types::IncludeRawValues::Enabled,
+        resume_state: Some(ResumeState {
+            epoch: 1,
+            ..ResumeState::default()
+        }),
+        ..PipelineConfig::default()
+    })
+    .run(
+        &source2,
+        email_plan(),
+        Arc::new(ExtractorRegistry::with_builtin_extractors()),
+        gov2,
+        sink2.clone(),
+        tel2,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+
+    assert_eq!(rep2.lifecycle_state, ScanLifecycleState::Completed);
+    assert_eq!(rep2.objects_processed, 1);
+    let summary = sink2.finalize().unwrap();
+    assert_eq!(summary.total_occurrences, 80);
+    let actual_emails: BTreeSet<String> = sink2
+        .inner
+        .indexed_findings()
+        .into_iter()
+        .filter_map(|f| f.raw_value)
+        .collect();
+    assert_eq!(actual_emails, expected_emails);
 }

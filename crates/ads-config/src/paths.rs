@@ -312,6 +312,13 @@ impl WorkspacePaths {
         Ok(self.scans_dir().join(scan_ulid))
     }
 
+    /// Path to `scans/<scan_ulid>/scan_spec.json` after validating `scan_ulid` against path traversal.
+    pub fn scan_spec_file(&self, scan_ulid: &str) -> Result<PathBuf, ConfigError> {
+        Ok(self
+            .scan_dir(scan_ulid)?
+            .join(crate::scan_spec::SCAN_SPEC_FILE_NAME))
+    }
+
     /// Path to `scans/index.json`.
     #[must_use]
     pub fn scan_index_file(&self) -> PathBuf {

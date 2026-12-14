@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::io::BufReader;
 
-use ads_reveal::{MaskOptions, MaskOutcome, apply_mask};
+use ads_reveal::{MaskOptions, MaskOutcome, apply_mask_for_detector};
 use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::reader::Reader;
 use quick_xml::writer::Writer;
@@ -448,7 +448,8 @@ fn collect_aux_edits(
             target,
             options.custom_validator,
         )?;
-        let masked_value = apply_mask(&live_value, &target.mask_config);
+        let masked_value =
+            apply_mask_for_detector(&live_value, &target.mask_config, target.detector_key());
         all_edits.push(VerifiedTextMatch {
             start: s,
             end: e,

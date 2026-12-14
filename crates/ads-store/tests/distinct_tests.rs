@@ -70,6 +70,9 @@ fn make_config(spill_threshold_bytes: usize) -> ScanStoreConfig {
         ],
         untrusted_packs_allowed: false,
         untrusted_pack_ids: Vec::new(),
+        targets: Vec::new(),
+        job_id: None,
+        trigger: ads_store::ScanTrigger::default(),
     }
 }
 
@@ -1274,27 +1277,17 @@ fn resume_and_finalize_after_completed_multi_epoch_preserves_all_epochs() {
             Vec::new(),
         ))
         .expect("emit ep1");
-        w1.flush().expect("flush ep1");
+        ep1.record_state_transition(ScanLifecycleState::Paused { epoch: 1 })
+            .expect("pause ep1");
     }
-    ep1.finalize().expect("finalize ep1");
     drop(ep1);
 
-    // Reopen completed 2-epoch scan without new object commits and finalize again.
     let ep2 = ScanStore::open_for_resume(&scan_dir, make_governor(4 * MIB)).expect("resume 2");
-    ep2.finalize().expect("finalize ep2");
-
-    assert_eq!(ep2.distinct_stats().unwrap().total_distinct_values, 2);
-    assert_eq!(ep2.lookup_distinct_value(&h_ep0).unwrap()[0].total_count, 1);
-    assert_eq!(ep2.lookup_distinct_value(&h_ep1).unwrap()[0].total_count, 2);
-    drop(ep2);
-
-    // Also verify: if a new epoch AFTER finalize() DOES commit new objects, finalize() rebuilds all epochs!
-    let ep3 = ScanStore::open_for_resume(&scan_dir, make_governor(4 * MIB)).expect("resume 3");
     {
-        let mut w3 = ep3.open_worker_writer(0).expect("open w3");
+        let mut w2 = ep2.open_worker_writer(0).expect("open w2");
         let mut s3 = ObjectScanSummary::new(3, "file:///ep2.txt", ObjectStatus::Affected);
         s3.occurrence_count = 3;
-        w3.emit_batch(FindingBatch::new(
+        w2.emit_batch(FindingBatch::new(
             vec![
                 make_finding_hmac(3, 0, 0, h_ep2, 12),
                 make_finding_hmac(3, 0, 16, h_ep2, 12),
@@ -1303,16 +1296,189 @@ fn resume_and_finalize_after_completed_multi_epoch_preserves_all_epochs() {
             vec![s3],
             Vec::new(),
         ))
-        .expect("emit ep3");
-        w3.flush().expect("flush ep3");
+        .expect("emit ep2");
+        w2.flush().expect("flush ep2");
     }
-    ep3.finalize().expect("finalize ep3");
+    ep2.finalize().expect("finalize ep2");
+    assert_eq!(ep2.distinct_stats().unwrap().total_distinct_values, 3);
+    assert_eq!(ep2.distinct_stats().unwrap().total_occurrences, 6);
+    assert_eq!(ep2.lookup_distinct_value(&h_ep0).unwrap()[0].total_count, 1);
+    assert_eq!(ep2.lookup_distinct_value(&h_ep1).unwrap()[0].total_count, 2);
+    assert_eq!(ep2.lookup_distinct_value(&h_ep2).unwrap()[0].total_count, 3);
+    drop(ep2);
 
-    assert_eq!(ep3.distinct_stats().unwrap().total_distinct_values, 3);
-    assert_eq!(ep3.distinct_stats().unwrap().total_occurrences, 6);
-    assert_eq!(ep3.lookup_distinct_value(&h_ep0).unwrap()[0].total_count, 1);
-    assert_eq!(ep3.lookup_distinct_value(&h_ep1).unwrap()[0].total_count, 2);
-    assert_eq!(ep3.lookup_distinct_value(&h_ep2).unwrap()[0].total_count, 3);
+    // Completed is terminal: open_for_resume must fail with InvalidStateTransition without altering distinct/.
+    let err = ScanStore::open_for_resume(&scan_dir, make_governor(4 * MIB))
+        .expect_err("open_for_resume after Completed must fail");
+    assert_eq!(
+        err,
+        SinkError::InvalidStateTransition {
+            from: ScanLifecycleState::Completed,
+            to: ScanLifecycleState::Resumed { epoch: 3 },
+        }
+    );
+
+    let ro = ScanStore::open_readonly(&scan_dir).expect("open_readonly after rejected resume");
+    assert_eq!(ro.meta().status, ScanLifecycleState::Completed);
+    assert_eq!(ro.meta().epoch, 2);
+    assert_eq!(ro.distinct_stats().unwrap().total_distinct_values, 3);
+    assert_eq!(ro.distinct_stats().unwrap().total_occurrences, 6);
+    assert_eq!(ro.lookup_distinct_value(&h_ep0).unwrap()[0].total_count, 1);
+    assert_eq!(ro.lookup_distinct_value(&h_ep1).unwrap()[0].total_count, 2);
+    assert_eq!(ro.lookup_distinct_value(&h_ep2).unwrap()[0].total_count, 3);
+}
+
+#[test]
+fn failed_scan_resume_recovers_runs_rolls_back_pending_giant_and_clears_finished_at_ns() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = ScanStore::create(
+        tmp.path(),
+        make_config(4 * 1024 * 1024),
+        make_governor(4 * MIB),
+    )
+    .expect("create store");
+    let scan_dir = store.scan_dir().to_path_buf();
+
+    let h_committed = make_hmac(21);
+    let h_pending_giant = make_hmac(22);
+    let h_after_resume = make_hmac(23);
+
+    {
+        let mut w0 = store.open_worker_writer(0).expect("open w0");
+        let mut s1 = ObjectScanSummary::new(1, "file:///ok.txt", ObjectStatus::Affected);
+        s1.occurrence_count = 1;
+        w0.emit_batch(FindingBatch::new(
+            vec![
+                make_finding_hmac(1, 0, 0, h_committed, 21),
+                make_finding_hmac(99, 0, 0, h_pending_giant, 22),
+            ],
+            vec![s1],
+            Vec::new(),
+        ))
+        .expect("emit");
+        w0.flush().expect("flush");
+    }
+    store
+        .record_giant_file_checkpoint(&GiantFileCheckpoint {
+            object_id: 99,
+            source_uri: String::from("file:///giant_failed.bin"),
+            source_fingerprint: None,
+            watermark_byte: MIB,
+            total_bytes: 4 * MIB,
+            findings_count: 1,
+            epoch: 0,
+        })
+        .expect("giant cp");
+    store
+        .record_state_transition_at(ScanLifecycleState::Failed, 8_888_888_000)
+        .expect("record Failed");
+    drop(store);
+
+    let failed_meta = ads_store::ScanMeta::read(&scan_dir).expect("read failed meta");
+    assert_eq!(failed_meta.status, ScanLifecycleState::Failed);
+    assert_eq!(failed_meta.finished_at_ns, Some(8_888_888_000));
+
+    let resumed =
+        ScanStore::open_for_resume(&scan_dir, make_governor(4 * MIB)).expect("resume from Failed");
+    assert_eq!(
+        resumed.meta().status,
+        ScanLifecycleState::Resumed { epoch: 1 }
+    );
+    assert_eq!(resumed.meta().finished_at_ns, None);
+    assert!(resumed.export_resume_state().giant_checkpoints.is_empty());
+
+    {
+        let mut w1 = resumed.open_worker_writer(0).expect("open w1");
+        let mut s2 = ObjectScanSummary::new(2, "file:///after.txt", ObjectStatus::Affected);
+        s2.occurrence_count = 2;
+        w1.emit_batch(FindingBatch::new(
+            vec![
+                make_finding_hmac(2, 0, 0, h_after_resume, 23),
+                make_finding_hmac(2, 0, 16, h_after_resume, 23),
+            ],
+            vec![s2],
+            Vec::new(),
+        ))
+        .expect("emit after resume");
+        w1.flush().expect("flush after resume");
+    }
+    resumed.finalize().expect("finalize");
+
+    let stats = resumed.distinct_stats().expect("distinct stats");
+    assert_eq!(stats.total_distinct_values, 2);
+    assert_eq!(stats.total_occurrences, 3);
+    assert_eq!(
+        resumed.lookup_distinct_value(&h_committed).unwrap()[0].total_count,
+        1
+    );
+    assert_eq!(
+        resumed.lookup_distinct_value(&h_pending_giant).unwrap(),
+        Vec::new()
+    );
+    assert_eq!(
+        resumed.lookup_distinct_value(&h_after_resume).unwrap()[0].total_count,
+        2
+    );
+}
+
+#[test]
+fn failed_after_pause_with_post_pause_commit_rebuilds_epoch_runs_on_resume() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = ScanStore::create(
+        tmp.path(),
+        make_config(4 * 1024 * 1024),
+        make_governor(4 * MIB),
+    )
+    .expect("create store");
+    let scan_dir = store.scan_dir().to_path_buf();
+
+    let h_pre_pause = make_hmac(31);
+    let h_post_pause = make_hmac(32);
+
+    {
+        let mut w0 = store.open_worker_writer(0).expect("open w0");
+        let mut s1 = ObjectScanSummary::new(1, "file:///pre_pause.txt", ObjectStatus::Affected);
+        s1.occurrence_count = 1;
+        w0.emit_batch(FindingBatch::new(
+            vec![make_finding_hmac(1, 0, 0, h_pre_pause, 31)],
+            vec![s1],
+            Vec::new(),
+        ))
+        .expect("emit pre_pause");
+        store
+            .record_state_transition(ScanLifecycleState::Paused { epoch: 0 })
+            .expect("pause");
+
+        let mut s2 = ObjectScanSummary::new(2, "file:///post_pause.txt", ObjectStatus::Affected);
+        s2.occurrence_count = 1;
+        w0.emit_batch(FindingBatch::new(
+            vec![make_finding_hmac(2, 0, 0, h_post_pause, 32)],
+            vec![s2],
+            Vec::new(),
+        ))
+        .expect("emit post_pause");
+        w0.flush().expect("flush post_pause");
+    }
+    store
+        .record_state_transition_at(ScanLifecycleState::Failed, 5_555_555_000)
+        .expect("record Failed");
+    drop(store);
+
+    let resumed =
+        ScanStore::open_for_resume(&scan_dir, make_governor(4 * MIB)).expect("resume from Failed");
+    resumed.finalize().expect("finalize");
+
+    let stats = resumed.distinct_stats().expect("distinct stats");
+    assert_eq!(stats.total_distinct_values, 2);
+    assert_eq!(stats.total_occurrences, 2);
+    assert_eq!(
+        resumed.lookup_distinct_value(&h_pre_pause).unwrap()[0].total_count,
+        1
+    );
+    assert_eq!(
+        resumed.lookup_distinct_value(&h_post_pause).unwrap()[0].total_count,
+        1
+    );
 }
 
 #[test]

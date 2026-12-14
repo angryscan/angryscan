@@ -48,6 +48,7 @@ _Static_assert(ADS_MASK_REDACT == 1, "ADS_MASK_REDACT must be 1");
 _Static_assert(ADS_MASK_KEEP_FIRST == 2, "ADS_MASK_KEEP_FIRST must be 2");
 _Static_assert(ADS_MASK_KEEP_LAST == 3, "ADS_MASK_KEEP_LAST must be 3");
 _Static_assert(ADS_MASK_PRESERVE_FORMAT == 4, "ADS_MASK_PRESERVE_FORMAT must be 4");
+_Static_assert(ADS_MASK_REDACT_LABEL == 5, "ADS_MASK_REDACT_LABEL must be 5");
 
 /* Boundary enums */
 _Static_assert(ADS_BOUNDARY_NONE == 0, "ADS_BOUNDARY_NONE must be 0");

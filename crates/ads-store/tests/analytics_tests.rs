@@ -86,6 +86,9 @@ fn make_config(key_byte: u8, detector_manifest: Vec<DetectorManifestEntry>) -> S
         detector_manifest,
         untrusted_packs_allowed: false,
         untrusted_pack_ids: Vec::new(),
+        targets: Vec::new(),
+        job_id: None,
+        trigger: ads_store::ScanTrigger::default(),
     }
 }
 
@@ -1069,6 +1072,249 @@ fn diff_scans_computes_path_and_value_diff_for_matching_key_and_rejects_key_mism
             target_key_id: target_other.meta().key_id,
         }
     );
+}
+
+#[allow(clippy::too_many_lines)]
+#[test]
+fn diff_scans_bucket_merge_matches_by_detector_key_across_detector_id_inversion_and_shift() {
+    let base_dir = TempDir::new().expect("base dir");
+    let target_dir = TempDir::new().expect("target dir");
+
+    let base_manifest = vec![
+        DetectorManifestEntry {
+            detector_id: DetectorId(0),
+            key: String::from("a.det"),
+            category: String::from("pii"),
+            severity: Severity::High,
+            jurisdiction: None,
+            normalizer: Normalizer::DigitsOnly,
+            normalizer_version: 1,
+        },
+        DetectorManifestEntry {
+            detector_id: DetectorId(1),
+            key: String::from("b.det"),
+            category: String::from("pii"),
+            severity: Severity::Critical,
+            jurisdiction: None,
+            normalizer: Normalizer::DigitsOnly,
+            normalizer_version: 1,
+        },
+        DetectorManifestEntry {
+            detector_id: DetectorId(2),
+            key: String::from("c.det"),
+            category: String::from("secret"),
+            severity: Severity::Medium,
+            jurisdiction: None,
+            normalizer: Normalizer::AsciiLower,
+            normalizer_version: 1,
+        },
+    ];
+
+    let target_manifest = vec![
+        DetectorManifestEntry {
+            detector_id: DetectorId(0),
+            key: String::from("b.det"),
+            category: String::from("pii"),
+            severity: Severity::Critical,
+            jurisdiction: None,
+            normalizer: Normalizer::DigitsOnly,
+            normalizer_version: 1,
+        },
+        DetectorManifestEntry {
+            detector_id: DetectorId(7),
+            key: String::from("a.det"),
+            category: String::from("pii"),
+            severity: Severity::High,
+            jurisdiction: None,
+            normalizer: Normalizer::DigitsOnly,
+            normalizer_version: 1,
+        },
+        DetectorManifestEntry {
+            detector_id: DetectorId(3),
+            key: String::from("d.det"),
+            category: String::from("secret"),
+            severity: Severity::Low,
+            jurisdiction: None,
+            normalizer: Normalizer::AsciiLower,
+            normalizer_version: 1,
+        },
+    ];
+
+    let shared_hmac = Hmac256([0x55; 32]);
+    let remediated_hmac = Hmac256([0x66; 32]);
+    let new_hmac = Hmac256([0x77; 32]);
+
+    let make_raw_finding = |object_id: u64,
+                            uri: &str,
+                            detector_id: u16,
+                            severity: Severity,
+                            value_hmac: Hmac256,
+                            detector_key: &str| FindingRecord {
+        object_id,
+        detector_id: DetectorId(detector_id),
+        severity,
+        flags: FindingFlags::EMPTY,
+        value_hmac,
+        masked_preview: MaskedPreview::new("****55"),
+        locator: Locator::file_byte_range(uri.to_string(), 0, 8),
+        confidence_bp: 9500,
+        detector_key: String::from(detector_key),
+        normalizer: Normalizer::DigitsOnly,
+        normalizer_version: 1,
+        raw_value: None,
+        sanitized_context: None,
+    };
+
+    let base = ScanStore::create(
+        base_dir.path(),
+        make_config(0x42, base_manifest),
+        make_governor(64),
+    )
+    .expect("create base");
+    {
+        let mut writer = base.open_worker_writer(0).expect("base writer");
+        let mut s1 = ObjectScanSummary::new(1, "file:///shared.txt", ObjectStatus::Affected);
+        s1.total_bytes = 128;
+        s1.scanned_bytes = 128;
+        s1.detector_ids = vec![DetectorId(0), DetectorId(1)];
+        s1.distinct_value_count = 2;
+        s1.occurrence_count = 3;
+        s1.max_severity = Some(Severity::Critical);
+
+        let mut s2 = ObjectScanSummary::new(2, "file:///only_base.txt", ObjectStatus::Affected);
+        s2.total_bytes = 64;
+        s2.scanned_bytes = 64;
+        s2.detector_ids = vec![DetectorId(2)];
+        s2.distinct_value_count = 1;
+        s2.occurrence_count = 1;
+        s2.max_severity = Some(Severity::Medium);
+
+        // Leave FindingRecord.detector_key empty to verify resolution via detector_manifest.
+        writer
+            .emit_batch(FindingBatch::new(
+                vec![
+                    make_raw_finding(1, "file:///shared.txt", 0, Severity::High, shared_hmac, ""),
+                    make_raw_finding(1, "file:///shared.txt", 0, Severity::High, shared_hmac, ""),
+                    make_raw_finding(
+                        1,
+                        "file:///shared.txt",
+                        1,
+                        Severity::Critical,
+                        shared_hmac,
+                        "",
+                    ),
+                    make_raw_finding(
+                        2,
+                        "file:///only_base.txt",
+                        2,
+                        Severity::Medium,
+                        remediated_hmac,
+                        "",
+                    ),
+                ],
+                vec![s1, s2],
+                Vec::new(),
+            ))
+            .expect("emit base");
+        writer.flush().expect("flush base");
+    }
+    base.finalize().expect("finalize base");
+
+    let target = ScanStore::create(
+        target_dir.path(),
+        make_config(0x42, target_manifest),
+        make_governor(64),
+    )
+    .expect("create target");
+    {
+        let mut writer = target.open_worker_writer(0).expect("target writer");
+        let mut s1 = ObjectScanSummary::new(10, "file:///shared.txt", ObjectStatus::Affected);
+        s1.total_bytes = 128;
+        s1.scanned_bytes = 128;
+        s1.detector_ids = vec![DetectorId(0), DetectorId(7)];
+        s1.distinct_value_count = 2;
+        s1.occurrence_count = 4;
+        s1.max_severity = Some(Severity::Critical);
+
+        let mut s2 = ObjectScanSummary::new(20, "file:///only_target.txt", ObjectStatus::Affected);
+        s2.total_bytes = 64;
+        s2.scanned_bytes = 64;
+        s2.detector_ids = vec![DetectorId(3)];
+        s2.distinct_value_count = 1;
+        s2.occurrence_count = 2;
+        s2.max_severity = Some(Severity::Low);
+
+        writer
+            .emit_batch(FindingBatch::new(
+                vec![
+                    make_raw_finding(
+                        10,
+                        "file:///shared.txt",
+                        0,
+                        Severity::Critical,
+                        shared_hmac,
+                        "",
+                    ),
+                    make_raw_finding(10, "file:///shared.txt", 7, Severity::High, shared_hmac, ""),
+                    make_raw_finding(10, "file:///shared.txt", 7, Severity::High, shared_hmac, ""),
+                    make_raw_finding(10, "file:///shared.txt", 7, Severity::High, shared_hmac, ""),
+                    make_raw_finding(
+                        20,
+                        "file:///only_target.txt",
+                        3,
+                        Severity::Low,
+                        new_hmac,
+                        "d.det",
+                    ),
+                    make_raw_finding(
+                        20,
+                        "file:///only_target.txt",
+                        3,
+                        Severity::Low,
+                        new_hmac,
+                        "d.det",
+                    ),
+                ],
+                vec![s1, s2],
+                Vec::new(),
+            ))
+            .expect("emit target");
+        writer.flush().expect("flush target");
+    }
+    target.finalize().expect("finalize target");
+
+    let diff = diff_scans(&base, &target).expect("diff scans");
+    let ValueDiffStatus::Available(vdiff) = diff.value_diff else {
+        panic!("expected ValueDiffStatus::Available");
+    };
+
+    assert_eq!(vdiff.persisting_leaks.len(), 2);
+    assert_eq!(vdiff.new_leaks.len(), 1);
+    assert_eq!(vdiff.remediated_leaks.len(), 1);
+
+    let persisting_by_key: BTreeMap<&str, &ads_store::PersistingLeakEntry> = vdiff
+        .persisting_leaks
+        .iter()
+        .map(|e| (e.detector_key.as_str(), e))
+        .collect();
+    let a = persisting_by_key.get("a.det").expect("a.det persisting");
+    assert_eq!(a.value_hmac, shared_hmac);
+    assert_eq!(a.detector_id, DetectorId(7));
+    assert_eq!(a.base_count, 2);
+    assert_eq!(a.target_count, 3);
+    assert_eq!(a.delta_count, 1);
+
+    let b = persisting_by_key.get("b.det").expect("b.det persisting");
+    assert_eq!(b.value_hmac, shared_hmac);
+    assert_eq!(b.detector_id, DetectorId(0));
+    assert_eq!(b.base_count, 1);
+    assert_eq!(b.target_count, 1);
+    assert_eq!(b.delta_count, 0);
+
+    assert_eq!(vdiff.remediated_leaks[0].value_hmac, remediated_hmac);
+    assert_eq!(vdiff.remediated_leaks[0].detector_key, "c.det");
+    assert_eq!(vdiff.new_leaks[0].value_hmac, new_hmac);
+    assert_eq!(vdiff.new_leaks[0].detector_key, "d.det");
 }
 
 fn measure_median<F: FnMut()>(mut op: F) -> Duration {

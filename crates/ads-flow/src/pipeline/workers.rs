@@ -305,8 +305,8 @@ fn run_cpu_task(
             }
         }
         other => {
-            let sent_count = process_cpu_task(other, shared, scratch, writer)?;
-            *objects_processed = objects_processed.saturating_add(1);
+            let (objs, sent_count) = process_cpu_task(other, shared, scratch, writer)?;
+            *objects_processed = objects_processed.saturating_add(objs);
             *findings_emitted = findings_emitted.saturating_add(sent_count);
         }
     }

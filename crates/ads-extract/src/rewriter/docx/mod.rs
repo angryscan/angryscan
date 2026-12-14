@@ -4,11 +4,13 @@ mod fallback;
 mod hyperlinks;
 mod parser;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::{self, File};
-use std::io::Write;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::File;
+use std::io;
 use std::path::Path;
+use std::sync::Arc;
 
+use ads_mem::MemoryGovernor;
 use ads_reveal::{
     DetectorCatalog, FormatRewriter, KeyLookup, MaskItem, MaskOptions, MaskOutcome, MaskWarning,
     TransactionalMasker,
@@ -21,13 +23,13 @@ use crate::office::find_zip_entry;
 use crate::resolver::is_docx_text_part;
 
 use super::ooxml_util::{
-    clone_start_with_attrs, open_ooxml_for_rewrite, push_rewritten_text_element,
-    read_zip_entry_bytes, write_rewritten_zip,
+    OoxmlPartSink, clone_start_with_attrs, maybe_rewrite_signature_entry, open_ooxml_for_rewrite,
+    push_rewritten_text_element, read_zip_entry_bytes_governed,
 };
 use super::{
     PreparedTarget, RewriteResult, VerifiedTextMatch, abort_rewrite, apply_local_string_edits,
-    dedup_target_refs, find_all_verified_matches_in_text, has_overlapping_u64_ranges,
-    prepare_targets, verify_utf8_span_for_mask,
+    dedup_target_refs, default_rewriter_governor, find_all_verified_matches_in_text,
+    has_overlapping_u64_ranges, prepare_targets, verify_utf8_span_for_mask,
 };
 
 use fallback::{FallbackRewriteResult, propagate_fallback_hyperlink_rids, rewrite_alt_fallbacks};
@@ -43,16 +45,33 @@ const DOCX_REWRITER_EXTENSIONS: &[&str] = &["docx", "docm", "dotx", "dotm"];
 /// masks `<w:delText>` (`TrackedChangesModified`), synchronously rewrites `<mc:Choice>` +
 /// `<mc:Fallback>` with VML/duplicate safety (`AbortedUnsupportedAlternateContent`), updates
 /// `mailto:` relationships in `word/_rels/*.xml.rels` (allocating new `rId`s when shared),
-/// rejects OLE2 `EncryptedPackage` and `_xmlsignatures/` without opt-in, and copies untouched
+/// rejects OLE2 `EncryptedPackage` and `_xmlsignatures/` without opt-in, streams parts
+/// sequentially under [`MemoryGovernor`] (`PoolKind::ContainerState`), and copies untouched
 /// ZIP entries via `raw_copy_entry`.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct DocxFormatRewriter;
+#[derive(Debug, Clone)]
+pub struct DocxFormatRewriter {
+    governor: Arc<MemoryGovernor>,
+}
+
+impl Default for DocxFormatRewriter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl DocxFormatRewriter {
-    /// Creates a new [`DocxFormatRewriter`].
+    /// Creates a new [`DocxFormatRewriter`] with a default [`MemoryGovernor`].
     #[must_use]
-    pub const fn new() -> Self {
-        Self
+    pub fn new() -> Self {
+        Self {
+            governor: default_rewriter_governor(),
+        }
+    }
+
+    /// Creates a new [`DocxFormatRewriter`] enforcing `PoolKind::ContainerState` quotas on `governor`.
+    #[must_use]
+    pub fn with_governor(governor: Arc<MemoryGovernor>) -> Self {
+        Self { governor }
     }
 }
 
@@ -141,6 +160,7 @@ impl FormatRewriter for DocxFormatRewriter {
                     temp_file,
                     &prepared,
                     &part_targets,
+                    &self.governor,
                     options,
                 )
             },
@@ -153,6 +173,7 @@ fn rewrite_docx_file(
     temp_file: Option<&mut File>,
     prepared: &[PreparedTarget<'_>],
     part_targets: &BTreeMap<String, Vec<(usize, u64, u64)>>,
+    governor: &MemoryGovernor,
     options: &MaskOptions<'_>,
 ) -> RewriteResult<(usize, Vec<MaskWarning>)> {
     if prepared.is_empty() && (temp_file.is_none() || options.output_path.is_none()) {
@@ -160,68 +181,95 @@ fn rewrite_docx_file(
     }
     if prepared.is_empty() {
         if let Some(out_file) = temp_file {
-            let bytes = fs::read(resolved_source).map_err(io_err)?;
-            out_file.write_all(&bytes).map_err(io_err)?;
+            let mut src_file = File::open(resolved_source).map_err(io_err)?;
+            io::copy(&mut src_file, out_file).map_err(io_err)?;
         }
         return Ok((0, Vec::new()));
     }
 
-    let (source, archive, mut modified_parts, mut warnings, strip_sigs) = open_ooxml_for_rewrite(
+    let mut opened = open_ooxml_for_rewrite(
         resolved_source,
         "word/document.xml",
         options.strip_digital_signatures,
     )?;
 
-    for part_path in part_targets.keys() {
-        if find_zip_entry(&archive, part_path).is_none() {
-            return abort_rewrite(MaskOutcome::AbortedSourceModified);
-        }
-    }
-
-    let mut replaced_count = 0usize;
+    let mut targets_by_entry: HashMap<String, Vec<(usize, u64, u64)>> =
+        HashMap::with_capacity(part_targets.len());
+    let mut deferred_rels: HashSet<String> = HashSet::new();
 
     for (part_path, explicit) in part_targets {
-        let entry =
-            find_zip_entry(&archive, part_path).ok_or(MaskOutcome::AbortedSourceModified)?;
-        let xml_bytes = read_zip_entry_bytes(&archive, entry)?;
-
-        let raw_targets: Vec<&PreparedTarget<'_>> =
-            explicit.iter().map(|&(idx, _, _)| &prepared[idx]).collect();
-        let part_unique_targets = dedup_target_refs(&raw_targets);
-
+        let entry = find_zip_entry(&opened.archive, part_path)
+            .ok_or_else(|| Box::new(MaskOutcome::AbortedSourceModified))?;
+        targets_by_entry
+            .entry(entry.name.clone())
+            .or_default()
+            .extend(explicit.iter().copied());
         let rels_path = rels_path_for_part(&entry.name);
-        let rels_bytes = find_zip_entry(&archive, &rels_path)
-            .map(|re| read_zip_entry_bytes(&archive, re).map(|b| (re.name.clone(), b)))
-            .transpose()?;
-
-        let res = rewrite_docx_xml_part(
-            &entry.name,
-            &xml_bytes,
-            explicit,
-            prepared,
-            &part_unique_targets,
-            rels_bytes,
-            options,
-        )?;
-
-        replaced_count += res.replaced_count;
-        modified_parts.insert(entry.name.clone(), res.rewritten_xml);
-        if let Some((r_path, new_rels)) = res.rewritten_rels {
-            modified_parts.insert(r_path, new_rels);
+        if let Some(re) = find_zip_entry(&opened.archive, &rels_path) {
+            deferred_rels.insert(re.name.clone());
         }
-        warnings.extend(res.warnings);
     }
 
-    if let Some(out_file) = temp_file {
-        write_rewritten_zip(
-            source.as_ref(),
-            &archive,
-            out_file,
-            &modified_parts,
-            strip_sigs,
-        )?;
+    let mut sink = OoxmlPartSink::new(temp_file);
+    let mut replaced_count = 0usize;
+
+    for entry in opened.archive.entries() {
+        if maybe_rewrite_signature_entry(&opened.archive, entry, &opened, &mut sink, governor)? {
+            continue;
+        }
+        if entry.is_dir {
+            sink.raw_copy_entry(opened.source.as_ref(), entry)?;
+            continue;
+        }
+        if deferred_rels.contains(&entry.name) {
+            continue;
+        }
+
+        if let Some(explicit) = targets_by_entry.get(&entry.name) {
+            let raw_targets: Vec<&PreparedTarget<'_>> =
+                explicit.iter().map(|&(idx, _, _)| &prepared[idx]).collect();
+            let part_unique_targets = dedup_target_refs(&raw_targets);
+
+            let xml_bytes = read_zip_entry_bytes_governed(&opened.archive, entry, governor)?;
+
+            let rels_path = rels_path_for_part(&entry.name);
+            let rels_entry = find_zip_entry(&opened.archive, &rels_path);
+            let rels_governed = rels_entry
+                .map(|re| read_zip_entry_bytes_governed(&opened.archive, re, governor))
+                .transpose()?;
+            let rels_data = rels_governed
+                .as_ref()
+                .zip(rels_entry)
+                .map(|(g, re)| (re.name.as_str(), &**g));
+
+            let res = rewrite_docx_xml_part(
+                &entry.name,
+                &xml_bytes,
+                explicit,
+                prepared,
+                &part_unique_targets,
+                rels_data,
+                options,
+            )?;
+
+            replaced_count += res.replaced_count;
+            sink.write_deflated_bytes(&entry.name, Some(entry), &res.rewritten_xml)?;
+            if let Some(re) = rels_entry {
+                if let Some((r_path, new_rels)) = res.rewritten_rels {
+                    sink.write_deflated_bytes(&r_path, Some(re), &new_rels)?;
+                } else {
+                    sink.raw_copy_entry(opened.source.as_ref(), re)?;
+                }
+            }
+            opened.warnings.extend(res.warnings);
+            continue;
+        }
+
+        sink.raw_copy_entry(opened.source.as_ref(), entry)?;
     }
-    Ok((replaced_count, warnings))
+
+    sink.finish()?;
+    Ok((replaced_count, opened.warnings))
 }
 
 fn rels_path_for_part(part_path: &str) -> String {
@@ -296,7 +344,11 @@ fn collect_explicit_and_del_edits<'a>(
             target,
             options.custom_validator,
         )?;
-        let masked_value = ads_reveal::apply_mask(&live_value, &target.mask_config);
+        let masked_value = ads_reveal::apply_mask_for_detector(
+            &live_value,
+            &target.mask_config,
+            target.detector_key(),
+        );
         all_edits.push((
             VerifiedTextMatch {
                 start: s,
@@ -555,7 +607,7 @@ fn rewrite_docx_xml_part(
     explicit: &[(usize, u64, u64)],
     prepared: &[PreparedTarget<'_>],
     part_unique_targets: &[&PreparedTarget<'_>],
-    rels_data: Option<(String, Vec<u8>)>,
+    rels_data: Option<(&str, &[u8])>,
     options: &MaskOptions<'_>,
 ) -> RewriteResult<DocxPartRewriteResult> {
     let parsed = parse_docx_xml_part(xml_bytes)?;
@@ -576,8 +628,8 @@ fn rewrite_docx_xml_part(
     let mut hyperlink_rid_updates: HashMap<usize, String> = HashMap::new();
     let rewritten_rels = if let Some((rels_path, rels_bytes)) = rels_data {
         let ctx = HyperlinkRelContext {
-            rels_path: &rels_path,
-            rels_bytes: &rels_bytes,
+            rels_path,
+            rels_bytes,
             hyperlinks: &parsed.hyperlinks,
             masked_hyperlink_occs: &collected.masked_hyperlink_occs,
             masked_targets_by_hyperlink: &collected.masked_targets_by_hyperlink,

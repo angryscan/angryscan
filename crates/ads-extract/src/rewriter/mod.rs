@@ -9,15 +9,18 @@ pub mod xlsx;
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use ads_engine_rust::{
     DEFAULT_SCRATCH_MAX_BYTES, EngineProgram, EngineScratch, RuleInput, ScanWindowContext,
     UserSignatureInput,
 };
+use ads_mem::{MemoryGovernor, MemoryProfile};
 use ads_pack::Detector;
 use ads_reveal::{
     DetectorCatalog, FormatRewriter, KeyLookup, LedgerMasterKey, MaskConfig, MaskDispatcher,
-    MaskItem, MaskOptions, MaskOutcome, SpanVerifyStatus, UserSignatureSpec, apply_mask,
+    MaskItem, MaskOptions, MaskOutcome, SpanVerifyStatus, UserSignatureSpec,
+    apply_mask_for_detector,
 };
 use ads_types::Hmac256;
 use ads_validate::{CustomValidator, DictionaryProvider, InMemoryDictionaryProvider};
@@ -69,22 +72,46 @@ impl FormatRewriter for NonGoalExtensionRewriter {
     }
 }
 
+pub(crate) fn default_rewriter_governor() -> Arc<MemoryGovernor> {
+    Arc::new(MemoryGovernor::from_system(MemoryProfile::Balanced))
+}
+
+/// Registers [`CsvFormatRewriter`], [`XlsxFormatRewriter`], and [`DocxFormatRewriter`]
+/// (plus the M2b non-goal guard before [`ads_reveal::FlatFileRewriter`]) on `dispatcher`
+/// with an explicit [`MemoryGovernor`] (`PoolKind::ContainerState`).
+pub fn register_format_rewriters_with_governor(
+    dispatcher: &mut MaskDispatcher,
+    governor: Arc<MemoryGovernor>,
+) {
+    dispatcher.prepend_rewriter(Box::new(NonGoalExtensionRewriter));
+    dispatcher.prepend_rewriter(Box::new(DocxFormatRewriter::with_governor(Arc::clone(
+        &governor,
+    ))));
+    dispatcher.prepend_rewriter(Box::new(XlsxFormatRewriter::with_governor(governor)));
+    dispatcher.prepend_rewriter(Box::new(CsvFormatRewriter::new()));
+}
+
 /// Registers [`CsvFormatRewriter`], [`XlsxFormatRewriter`], and [`DocxFormatRewriter`]
 /// (plus the M2b non-goal guard before [`ads_reveal::FlatFileRewriter`]) on `dispatcher`.
 pub fn register_format_rewriters(dispatcher: &mut MaskDispatcher) {
-    dispatcher.prepend_rewriter(Box::new(NonGoalExtensionRewriter));
-    dispatcher.prepend_rewriter(Box::new(DocxFormatRewriter::new()));
-    dispatcher.prepend_rewriter(Box::new(XlsxFormatRewriter::new()));
-    dispatcher.prepend_rewriter(Box::new(CsvFormatRewriter::new()));
+    register_format_rewriters_with_governor(dispatcher, default_rewriter_governor());
+}
+
+/// Builds a [`MaskDispatcher`] pre-configured with [`CsvFormatRewriter`],
+/// [`XlsxFormatRewriter`], [`DocxFormatRewriter`], and [`ads_reveal::FlatFileRewriter`],
+/// bounded by `governor` (`PoolKind::ContainerState`).
+#[must_use]
+pub fn default_mask_dispatcher_with_governor(governor: Arc<MemoryGovernor>) -> MaskDispatcher {
+    let mut dispatcher = MaskDispatcher::new();
+    register_format_rewriters_with_governor(&mut dispatcher, governor);
+    dispatcher
 }
 
 /// Builds a [`MaskDispatcher`] pre-configured with [`CsvFormatRewriter`],
 /// [`XlsxFormatRewriter`], [`DocxFormatRewriter`], and [`ads_reveal::FlatFileRewriter`].
 #[must_use]
 pub fn default_mask_dispatcher() -> MaskDispatcher {
-    let mut dispatcher = MaskDispatcher::new();
-    register_format_rewriters(&mut dispatcher);
-    dispatcher
+    default_mask_dispatcher_with_governor(default_rewriter_governor())
 }
 
 pub(crate) type RewriteResult<T> = Result<T, Box<MaskOutcome>>;
@@ -99,6 +126,12 @@ pub(crate) struct PreparedTarget<'a> {
     pub(crate) master_key: LedgerMasterKey,
     pub(crate) expected_value_hmac: Hmac256,
     pub(crate) mask_config: MaskConfig,
+}
+
+impl PreparedTarget<'_> {
+    pub(crate) fn detector_key(&self) -> &str {
+        self.rule.detector_key()
+    }
 }
 
 pub(crate) fn prepare_targets<'a>(
@@ -280,67 +313,121 @@ fn compile_text_matcher<'a>(
     })
 }
 
-fn scan_verified_candidates(
-    text: &str,
-    is_cell: bool,
-    targets: &[&PreparedTarget<'_>],
-    custom_validator: Option<&dyn CustomValidator>,
-) -> RewriteResult<(Vec<VerifiedTextMatch>, bool)> {
-    if text.is_empty() || targets.is_empty() {
-        return Ok((Vec::new(), false));
+pub(crate) struct PreparedTextMatcher<'a> {
+    matcher: CompiledTextMatcher<'a>,
+    scratch: EngineScratch,
+    targets: Vec<&'a PreparedTarget<'a>>,
+}
+
+impl<'a> PreparedTextMatcher<'a> {
+    pub(crate) fn new(targets: &[&'a PreparedTarget<'a>]) -> RewriteResult<Self> {
+        let matcher = compile_text_matcher(targets)?;
+        let scratch = EngineScratch::new(&matcher.program, DEFAULT_SCRATCH_MAX_BYTES)
+            .map_err(|e| Box::new(MaskOutcome::IoError(e.to_string())))?;
+        Ok(Self {
+            matcher,
+            scratch,
+            targets: targets.to_vec(),
+        })
     }
 
-    let matcher = compile_text_matcher(targets)?;
-    let mut scratch = EngineScratch::new(&matcher.program, DEFAULT_SCRATCH_MAX_BYTES)
-        .map_err(|e| Box::new(MaskOutcome::IoError(e.to_string())))?;
-    let ctx = ScanWindowContext {
-        text,
-        core_range: 0..text.len(),
-        is_bof: true,
-        is_eof: true,
-        is_cell,
-    };
-    let candidates = matcher
-        .program
-        .scan_window(&mut scratch, &ctx)
-        .map_err(|e| Box::new(MaskOutcome::IoError(e.to_string())))?;
+    pub(crate) fn targets(&self) -> &[&'a PreparedTarget<'a>] {
+        &self.targets
+    }
 
-    let mut found = Vec::new();
-    let mut saw_unverified_plugin = false;
+    pub(crate) fn find_all_verified_matches(
+        &mut self,
+        text: &str,
+        is_cell: bool,
+        custom_validator: Option<&dyn CustomValidator>,
+    ) -> RewriteResult<(Vec<VerifiedTextMatch>, bool)> {
+        let (mut raw, saw_unverified) =
+            self.scan_verified_candidates(text, is_cell, custom_validator)?;
+        raw.sort_by(|a, b| {
+            let la = a.end.saturating_sub(a.start);
+            let lb = b.end.saturating_sub(b.start);
+            lb.cmp(&la)
+                .then_with(|| a.start.cmp(&b.start))
+                .then_with(|| a.target_index.cmp(&b.target_index))
+        });
 
-    for &cand in candidates {
-        let Some(slots) = matcher.rule_to_target_slots.get(cand.rule_index) else {
-            continue;
-        };
-        for &slot_idx in slots {
-            let target = targets[slot_idx];
-            match verify_utf8_span_for_mask(
-                text,
-                cand.start..cand.end,
-                true,
-                true,
-                target,
-                custom_validator,
-            ) {
-                Ok(live_value) => {
-                    let masked_value = apply_mask(&live_value, &target.mask_config);
-                    found.push(VerifiedTextMatch {
-                        start: cand.start,
-                        end: cand.end,
-                        masked_value,
-                        target_index: slot_idx,
-                    });
-                }
-                Err(err) if matches!(*err, MaskOutcome::AbortedUnverifiedPlugin) => {
-                    saw_unverified_plugin = true;
-                }
-                Err(err) if matches!(*err, MaskOutcome::AbortedSourceModified) => {}
-                Err(other) => return Err(other),
+        let mut accepted: Vec<VerifiedTextMatch> = Vec::new();
+        for cand in raw {
+            if !accepted
+                .iter()
+                .any(|ex| spans_overlap(cand.start, cand.end, ex.start, ex.end))
+            {
+                accepted.push(cand);
             }
         }
+        accepted.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.end.cmp(&b.end)));
+        Ok((accepted, saw_unverified))
     }
 
-    Ok((found, saw_unverified_plugin))
+    fn scan_verified_candidates(
+        &mut self,
+        text: &str,
+        is_cell: bool,
+        custom_validator: Option<&dyn CustomValidator>,
+    ) -> RewriteResult<(Vec<VerifiedTextMatch>, bool)> {
+        if text.is_empty() || self.targets.is_empty() {
+            return Ok((Vec::new(), false));
+        }
+
+        let ctx = ScanWindowContext {
+            text,
+            core_range: 0..text.len(),
+            is_bof: true,
+            is_eof: true,
+            is_cell,
+        };
+        let candidates = self
+            .matcher
+            .program
+            .scan_window(&mut self.scratch, &ctx)
+            .map_err(|e| Box::new(MaskOutcome::IoError(e.to_string())))?;
+
+        let mut found = Vec::new();
+        let mut saw_unverified_plugin = false;
+
+        for &cand in candidates {
+            let Some(slots) = self.matcher.rule_to_target_slots.get(cand.rule_index) else {
+                continue;
+            };
+            for &slot_idx in slots {
+                let target = self.targets[slot_idx];
+                match verify_utf8_span_for_mask(
+                    text,
+                    cand.start..cand.end,
+                    true,
+                    true,
+                    target,
+                    custom_validator,
+                ) {
+                    Ok(live_value) => {
+                        let masked_value = apply_mask_for_detector(
+                            &live_value,
+                            &target.mask_config,
+                            target.detector_key(),
+                        );
+                        found.push(VerifiedTextMatch {
+                            start: cand.start,
+                            end: cand.end,
+                            masked_value,
+                            target_index: slot_idx,
+                        });
+                    }
+                    Err(err) if matches!(*err, MaskOutcome::AbortedUnverifiedPlugin) => {
+                        saw_unverified_plugin = true;
+                    }
+                    Err(err) if matches!(*err, MaskOutcome::AbortedSourceModified) => {}
+                    Err(other) => return Err(other),
+                }
+            }
+        }
+
+        Ok((found, saw_unverified_plugin))
+    }
 }
 
 fn spans_overlap(a_start: usize, a_end: usize, b_start: usize, b_end: usize) -> bool {
@@ -359,27 +446,11 @@ pub(crate) fn find_all_verified_matches_in_text(
     targets: &[&PreparedTarget<'_>],
     custom_validator: Option<&dyn CustomValidator>,
 ) -> RewriteResult<(Vec<VerifiedTextMatch>, bool)> {
-    let (mut raw, saw_unverified) =
-        scan_verified_candidates(text, is_cell, targets, custom_validator)?;
-    raw.sort_by(|a, b| {
-        let la = a.end.saturating_sub(a.start);
-        let lb = b.end.saturating_sub(b.start);
-        lb.cmp(&la)
-            .then_with(|| a.start.cmp(&b.start))
-            .then_with(|| a.target_index.cmp(&b.target_index))
-    });
-
-    let mut accepted: Vec<VerifiedTextMatch> = Vec::new();
-    for cand in raw {
-        if !accepted
-            .iter()
-            .any(|ex| spans_overlap(cand.start, cand.end, ex.start, ex.end))
-        {
-            accepted.push(cand);
-        }
+    if text.is_empty() || targets.is_empty() {
+        return Ok((Vec::new(), false));
     }
-    accepted.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.end.cmp(&b.end)));
-    Ok((accepted, saw_unverified))
+    let mut prepared = PreparedTextMatcher::new(targets)?;
+    prepared.find_all_verified_matches(text, is_cell, custom_validator)
 }
 
 /// Assigns every explicit target in `targets` to a distinct non-overlapping verified occurrence in
@@ -394,8 +465,9 @@ pub(crate) fn assign_explicit_targets_in_text(
     if targets.is_empty() {
         return Ok(Vec::new());
     }
+    let mut prepared = PreparedTextMatcher::new(targets)?;
     let (candidates, saw_unverified) =
-        scan_verified_candidates(text, is_cell, targets, custom_validator)?;
+        prepared.scan_verified_candidates(text, is_cell, custom_validator)?;
 
     let mut per_target: Vec<Vec<VerifiedTextMatch>> = vec![Vec::new(); targets.len()];
     for m in candidates {

@@ -167,6 +167,19 @@ def run_m2_benchmark(
         is_warmup = pass_idx < warmup
         label = f"warmup {pass_idx + 1}/{warmup}" if is_warmup else f"iter {pass_idx - warmup + 1}/{iterations}"
         with tempfile.TemporaryDirectory(prefix="ads-m2-ab-ws-") as ws_tmp:
+            ws_dir = Path(ws_tmp)
+            key_path = ws_dir / "bench_master.key"
+            key_path.write_text(os.urandom(32).hex() + "\n", encoding="utf-8")
+            if os.name == "posix":
+                os.chmod(key_path, 0o600)
+            config_toml = (
+                "schema_version = 1\n\n"
+                "[key_provider]\n"
+                'mode = "key_file"\n'
+                f"path = {json.dumps(str(key_path))}\n"
+            )
+            (ws_dir / "config.toml").write_text(config_toml, encoding="utf-8")
+
             cmd = [
                 str(m2_bin),
                 "--workspace",

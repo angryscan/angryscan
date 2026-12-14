@@ -6,7 +6,16 @@ all-features = true
 
 [advisories]
 version = 2
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0367", reason = "zip via write-only rust_xlsxwriter 0.96 (ads-export): ZipArchive::extract/ZipStreamReader::extract never called; review when rust_xlsxwriter updates" },
+    { id = "RUSTSEC-2026-0368", reason = "zip via write-only rust_xlsxwriter 0.96 (ads-export): ZipArchive::extract/ZipStreamReader::extract never called; review when rust_xlsxwriter updates" },
+    { id = "RUSTSEC-2026-0369", reason = "zip via write-only rust_xlsxwriter 0.96 (ads-export): ZipArchive::extract/ZipStreamReader::extract never called; review when rust_xlsxwriter updates" },
+    { id = "RUSTSEC-2026-0429", reason = "zip via write-only rust_xlsxwriter 0.96 (ads-export): ZipArchive::extract/ZipStreamReader::extract never called; review when rust_xlsxwriter updates" },
+    { id = "RUSTSEC-2026-0545", reason = "zip via write-only rust_xlsxwriter 0.96 (ads-export): ZipArchive::extract/ZipStreamReader::extract never called; review when rust_xlsxwriter updates" },
+    { id = "RUSTSEC-2026-0546", reason = "zip via write-only rust_xlsxwriter 0.96 (ads-export): ZipArchive::extract/ZipStreamReader::extract never called; review when rust_xlsxwriter updates" },
+    { id = "RUSTSEC-2026-0547", reason = "zip via write-only rust_xlsxwriter 0.96 (ads-export): ZipArchive::extract/ZipStreamReader::extract never called; review when rust_xlsxwriter updates" },
+    { id = "RUSTSEC-2026-0548", reason = "zip via write-only rust_xlsxwriter 0.96 (ads-export): ZipArchive::extract/ZipStreamReader::extract never called; review when rust_xlsxwriter updates" },
+]
 
 [licenses]
 version = 2

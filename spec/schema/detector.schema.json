@@ -179,7 +179,8 @@
             "Redact",
             "KeepFirst",
             "KeepLast",
-            "PreserveFormat"
+            "PreserveFormat",
+            "RedactLabel"
           ]
         },
         "keep_first": {

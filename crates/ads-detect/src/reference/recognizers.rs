@@ -5,6 +5,7 @@ use ads_pattern::{BoundaryRule, BoundarySpec, LinearPattern};
 use ads_types::CoreOverlapWindow;
 use ads_validate::DictionaryProvider;
 
+use crate::scorer::NormalizedFieldName;
 use crate::text::{
     align_utf8_left, align_utf8_right, contains_ascii_cyrillic_ci, has_left_word_unicode_boundary,
     starts_with_ascii_cyrillic_ci,
@@ -20,7 +21,7 @@ pub(super) struct RefWindow<'a> {
     pub(super) is_eof: bool,
     pub(super) is_cell: bool,
     pub(super) field_index: Option<u32>,
-    pub(super) field_name: Option<&'a str>,
+    pub(super) field: Option<&'a NormalizedFieldName>,
 }
 
 pub(super) fn passes_ownership_and_boundary(

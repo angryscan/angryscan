@@ -8,7 +8,7 @@ pub mod telemetry;
 pub use sink::{
     BaselineObjectEntry, FindingBatch, FindingRecord, GiantFileCheckpoint, IncrementalBaseline,
     MemoryBackedResultSink, MemoryBackedWorkerWriter, ResultSink, ResumeState, ScanLifecycleState,
-    SinkError, WorkerResultWriter,
+    ScanTrigger, SinkError, SourceCheckpoint, WorkerResultWriter,
 };
 pub use telemetry::{
     ActiveObjectAtomics, ActiveObjectHandle, ActiveObjectProgress, AtomicCountBytes, CountBytes,

@@ -22,5 +22,6 @@ pub use plan::{
     scan_text_striped, scan_text_striped_with_profile, scan_text_with_profile,
     scan_window_candidates,
 };
+pub use plan_common::filter_pure_rust_capabilities;
 pub use reference::{ReferenceEngine, ReferencePlan, ReferenceScratch};
 pub use resolver::{StreamCandidate, resolve_closed_stream_components_before};

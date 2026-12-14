@@ -25,7 +25,7 @@ ads-types = { version = "0.1.0", path = "../ads-types" }
 ads-validate = { version = "0.1.0", path = "../ads-validate" }
 clap = { version = "4.6", features = ["derive"] }
 ctrlc = { version = "3", features = ["termination"] }
-ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "std", "zeroize"] }
+ed25519-dalek = { version = "3.0", default-features = false, features = ["fast", "zeroize"] }
 hex = "0.4"
 rand = "0.10"
 semver = { version = "1", features = ["serde"] }

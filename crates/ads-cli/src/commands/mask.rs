@@ -24,7 +24,7 @@ pub enum MaskStrategyArg {
     /// Preserve leading and trailing characters while masking the middle.
     #[value(name = "keep-edges")]
     KeepEdges,
-    /// Redact the matched value with mask characters.
+    /// Replace the matched value with a canonical detector label such as `[CARD_PAN]`.
     #[value(name = "redact-label")]
     RedactLabel,
 }
@@ -160,6 +160,7 @@ pub fn execute_mask(global: &GlobalArgs, args: &MaskArgs) -> CmdResult {
     options.object_ids.clone_from(&args.object);
     options.uris.clone_from(&args.uri);
     options.mask_config = build_mask_config(args.mask_strategy, args.mask_char);
+    options.mask_char_override = args.mask_char;
 
     let report = if args.object.len() == 1 && args.uri.is_empty() {
         let obj_res = mask_svc
@@ -206,13 +207,12 @@ fn build_mask_config(
     strategy: Option<MaskStrategyArg>,
     mask_char: Option<char>,
 ) -> Option<MaskConfig> {
-    if strategy.is_none() && mask_char.is_none() {
-        return None;
-    }
+    let strategy = strategy?;
     let ch = mask_char.unwrap_or('*');
-    Some(match strategy.unwrap_or(MaskStrategyArg::Full) {
-        MaskStrategyArg::Full | MaskStrategyArg::RedactLabel => MaskConfig::redact(ch),
+    Some(match strategy {
+        MaskStrategyArg::Full => MaskConfig::redact(ch),
         MaskStrategyArg::KeepEdges => MaskConfig::preserve_format(2, 2, ch),
+        MaskStrategyArg::RedactLabel => MaskConfig::redact_label(),
     })
 }
 

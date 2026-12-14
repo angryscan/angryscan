@@ -24,16 +24,18 @@ pub enum MaskStrategy {
     KeepLast = 3,
     /// Mask Unicode alphanumeric code points while preserving separators (`ADS_MASK_PRESERVE_FORMAT = 4`).
     PreserveFormat = 4,
+    /// Replace non-empty values with a redacted label (`[<UPPER_SNAKE_KEY>]` or `[REDACTED]`, `ADS_MASK_REDACT_LABEL = 5`).
+    RedactLabel = 5,
 }
 
 impl MaskStrategy {
-    /// Returns the numeric representation matching `ADS_MASK_*` (`1..=4`).
+    /// Returns the numeric representation matching `ADS_MASK_*` (`1..=5`).
     #[must_use]
     pub const fn as_u32(self) -> u32 {
         self as u32
     }
 
-    /// Converts a numeric `ADS_MASK_*` constant (`1..=4`) into [`MaskStrategy`].
+    /// Converts a numeric `ADS_MASK_*` constant (`1..=5`) into [`MaskStrategy`].
     #[must_use]
     pub const fn from_u32(value: u32) -> Option<Self> {
         match value {
@@ -41,6 +43,7 @@ impl MaskStrategy {
             2 => Some(Self::KeepFirst),
             3 => Some(Self::KeepLast),
             4 => Some(Self::PreserveFormat),
+            5 => Some(Self::RedactLabel),
             _ => None,
         }
     }
@@ -113,6 +116,17 @@ impl MaskConfig {
         }
     }
 
+    /// Creates a [`MaskStrategy::RedactLabel`] configuration.
+    #[must_use]
+    pub const fn redact_label() -> Self {
+        Self {
+            strategy: MaskStrategy::RedactLabel,
+            keep_first: 0,
+            keep_last: 0,
+            mask_char: '*',
+        }
+    }
+
     /// Validates raw C-ABI integers (`ADS_MASK_*` and Unicode scalar `mask_char`).
     pub fn from_raw(
         strategy: u32,
@@ -141,7 +155,7 @@ impl Default for MaskConfig {
 /// Errors produced when constructing a [`MaskConfig`] from raw ABI parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MaskError {
-    /// Strategy integer does not match `1..=4` (`ADS_MASK_*`).
+    /// Strategy integer does not match `1..=5` (`ADS_MASK_*`).
     InvalidStrategy(u32),
     /// Mask character integer is not a valid Unicode scalar value.
     InvalidMaskChar(u32),
@@ -158,13 +172,50 @@ impl fmt::Display for MaskError {
 
 impl core::error::Error for MaskError {}
 
+/// Formats `detector_key` as `[<UPPER_SNAKE_KEY>]` or falls back to `"[REDACTED]"`.
+#[must_use]
+pub fn format_redact_label(detector_key: &str) -> String {
+    let mut out = String::with_capacity(detector_key.len() + 2);
+    out.push('[');
+    let mut pending_sep = false;
+    let mut has_alnum = false;
+
+    for ch in detector_key.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if pending_sep && has_alnum {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_uppercase());
+            has_alnum = true;
+            pending_sep = false;
+        } else {
+            pending_sep = true;
+        }
+    }
+
+    if !has_alnum {
+        return String::from("[REDACTED]");
+    }
+    out.push(']');
+    out
+}
+
 /// Appends the masked representation of `input` according to `cfg` into `out`.
 pub fn mask_into(input: &str, cfg: &MaskConfig, out: &mut String) {
     if input.is_empty() {
         return;
     }
 
-    out.reserve(input.len());
+    match cfg.strategy {
+        MaskStrategy::RedactLabel => {
+            out.push_str("[REDACTED]");
+            return;
+        }
+        MaskStrategy::Redact
+        | MaskStrategy::KeepFirst
+        | MaskStrategy::KeepLast
+        | MaskStrategy::PreserveFormat => out.reserve(input.len()),
+    }
 
     match cfg.strategy {
         MaskStrategy::Redact => {
@@ -239,6 +290,7 @@ pub fn mask_into(input: &str, cfg: &MaskConfig, out: &mut String) {
                 }
             }
         }
+        MaskStrategy::RedactLabel => unreachable!("handled above"),
     }
 }
 
@@ -248,6 +300,24 @@ pub fn mask_str(input: &str, cfg: &MaskConfig) -> String {
     let mut out = String::new();
     mask_into(input, cfg, &mut out);
     out
+}
+
+/// Masks `input` according to `cfg` using `detector_key` when `cfg.strategy` is [`MaskStrategy::RedactLabel`].
+#[must_use]
+pub fn mask_str_with_label(input: &str, cfg: &MaskConfig, detector_key: &str) -> String {
+    match cfg.strategy {
+        MaskStrategy::RedactLabel => {
+            if input.is_empty() {
+                String::new()
+            } else {
+                format_redact_label(detector_key)
+            }
+        }
+        MaskStrategy::Redact
+        | MaskStrategy::KeepFirst
+        | MaskStrategy::KeepLast
+        | MaskStrategy::PreserveFormat => mask_str(input, cfg),
+    }
 }
 
 /// Masks `input` according to `cfg` and wraps the result in [`MaskedPreview`].
@@ -345,6 +415,7 @@ mod tests {
             MaskStrategy::KeepFirst,
             MaskStrategy::KeepLast,
             MaskStrategy::PreserveFormat,
+            MaskStrategy::RedactLabel,
         ] {
             let cfg = MaskConfig {
                 strategy,
@@ -389,17 +460,75 @@ mod tests {
     fn from_raw_validates_strategy_and_mask_char() {
         let cfg = MaskConfig::from_raw(4, 2, 3, '*' as u32).expect("valid raw config");
         assert_eq!(cfg, MaskConfig::preserve_format(2, 3, '*'));
+        let redact_label_cfg =
+            MaskConfig::from_raw(5, 0, 0, '*' as u32).expect("valid RedactLabel raw config");
+        assert_eq!(redact_label_cfg, MaskConfig::redact_label());
         assert_eq!(
             MaskConfig::from_raw(0, 0, 0, '*' as u32),
             Err(MaskError::InvalidStrategy(0))
         );
         assert_eq!(
-            MaskConfig::from_raw(5, 0, 0, '*' as u32),
-            Err(MaskError::InvalidStrategy(5))
+            MaskConfig::from_raw(6, 0, 0, '*' as u32),
+            Err(MaskError::InvalidStrategy(6))
         );
         assert_eq!(
             MaskConfig::from_raw(1, 0, 0, 0xD800),
             Err(MaskError::InvalidMaskChar(0xD800))
+        );
+    }
+
+    #[test]
+    fn redact_label_constructors_and_conversions() {
+        assert_eq!(MaskStrategy::from_u32(5), Some(MaskStrategy::RedactLabel));
+        assert_eq!(MaskStrategy::RedactLabel.as_u32(), 5);
+        assert_eq!(
+            MaskConfig::redact_label(),
+            MaskConfig {
+                strategy: MaskStrategy::RedactLabel,
+                keep_first: 0,
+                keep_last: 0,
+                mask_char: '*',
+            }
+        );
+
+        let json = r#"{"strategy":"RedactLabel","keep_first":0,"keep_last":0,"mask_char":"*"}"#;
+        let parsed: MaskConfig = serde_json::from_str(json).expect("valid RedactLabel JSON");
+        assert_eq!(parsed, MaskConfig::redact_label());
+        assert_eq!(serde_json::to_string(&parsed).expect("serialize"), json);
+    }
+
+    #[test]
+    fn format_redact_label_normalizes_keys_and_fallbacks() {
+        assert_eq!(format_redact_label("card.pan"), "[CARD_PAN]");
+        assert_eq!(format_redact_label("ru.full_name"), "[RU_FULL_NAME]");
+        assert_eq!(format_redact_label("ru.inn.12"), "[RU_INN_12]");
+        assert_eq!(format_redact_label("a..b--c/"), "[A_B_C]");
+        assert_eq!(format_redact_label("..."), "[REDACTED]");
+        assert_eq!(format_redact_label(""), "[REDACTED]");
+        assert_eq!(format_redact_label("___"), "[REDACTED]");
+        assert_eq!(format_redact_label("..x.."), "[X]");
+    }
+
+    #[test]
+    fn redact_label_mask_str_and_mask_str_with_label() {
+        let cfg = MaskConfig::redact_label();
+        assert_eq!(mask_str("4276-3800-1234-5679", &cfg), "[REDACTED]");
+        assert_eq!(mask_str("", &cfg), "");
+        assert_eq!(
+            mask_str_with_label("4276-3800-1234-5679", &cfg, "card.pan"),
+            "[CARD_PAN]"
+        );
+        assert_eq!(
+            mask_str_with_label("Иванов Иван", &cfg, "ru.full_name"),
+            "[RU_FULL_NAME]"
+        );
+        assert_eq!(mask_str_with_label("secret", &cfg, "..."), "[REDACTED]");
+        assert_eq!(mask_str_with_label("", &cfg, "card.pan"), "");
+
+        let preserve_cfg = MaskConfig::preserve_format(4, 4, '*');
+        assert_eq!(
+            mask_str_with_label("4276-3800-1234-5679", &preserve_cfg, "card.pan"),
+            "4276-****-****-5679"
         );
     }
 
@@ -454,6 +583,7 @@ mod tests {
                         }
                     }
                 }
+                MaskStrategy::RedactLabel => unreachable!("strategy_idx is 0..4"),
             }
         }
     }

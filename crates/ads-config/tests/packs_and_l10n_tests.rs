@@ -638,6 +638,7 @@ fn embedded_en_and_ru_ftl_have_zero_syntax_errors_and_100_percent_key_parity() {
         "object-status-errored",
         "scan-status-running",
         "scan-status-paused",
+        "scan-status-interrupted",
         "scan-status-completed",
         "scan-status-cancelled",
         "scan-status-failed",

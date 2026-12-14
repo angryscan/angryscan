@@ -20,26 +20,238 @@ const MAX_CMAP_STEPS: usize = 1_048_576;
 const MAX_CMAP_DST_BYTES: usize = 512;
 const MAX_CMAP_STRING_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CODESPACE_RANGES: usize = 256;
+const DEFAULT_SIMPLE_GLYPH_WIDTH: f64 = 500.0;
+const DEFAULT_SPACE_WIDTH: f64 = 278.0;
+const DEFAULT_CID_WIDTH: f64 = 1000.0;
+const MAX_CID_WIDTH_ENTRIES: usize = 131_072;
+const MAX_CID_WIDTH_RANGES: usize = 65_536;
+const MAX_CID_WIDTH_STEPS: usize = 262_144;
 
-/// Decodes raw PDF string character codes into UTF-8 text.
+/// Decoded text metrics for a raw PDF string operand.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct FontMeasure {
+    pub(crate) width_1000: f64,
+    pub(crate) char_count: usize,
+    pub(crate) space_count: usize,
+}
+
 #[derive(Debug, Clone)]
-pub(crate) enum FontDecoder {
+enum FontEncoding {
     ToUnicode(ToUnicodeMap),
     SimpleTable(Vec<Option<String>>),
 }
 
-impl FontDecoder {
-    pub(crate) fn decode_bytes(&self, raw: &[u8], out: &mut String) {
+#[derive(Debug, Clone)]
+enum FontWidths {
+    Simple {
+        first_char: u8,
+        widths: Vec<f64>,
+        missing_width: f64,
+        has_widths: bool,
+    },
+    Cid {
+        default_width: f64,
+        individual: HashMap<u32, f64>,
+        ranges: Vec<(u32, u32, f64)>,
+    },
+}
+
+impl FontWidths {
+    fn explicit_width_of(&self, code: u32) -> Option<f64> {
         match self {
-            Self::ToUnicode(map) => map.decode_bytes(raw, out),
-            Self::SimpleTable(table) => {
-                for &b in raw {
-                    if let Some(Some(s)) = table.get(usize::from(b)) {
-                        out.push_str(s);
+            Self::Simple {
+                first_char,
+                widths,
+                has_widths,
+                ..
+            } => {
+                if !*has_widths || code < u32::from(*first_char) {
+                    return None;
+                }
+                let idx = usize::try_from(code - u32::from(*first_char)).unwrap_or(usize::MAX);
+                widths
+                    .get(idx)
+                    .map(|&w| if w.is_finite() { w.max(0.0) } else { 0.0 })
+            }
+            Self::Cid {
+                individual, ranges, ..
+            } => {
+                if let Some(&w) = individual.get(&code) {
+                    return Some(if w.is_finite() { w.max(0.0) } else { 0.0 });
+                }
+                let pos = ranges.partition_point(|&(lo, _, _)| lo <= code);
+                if let Some(prev) = pos.checked_sub(1) {
+                    let (lo, hi, w) = ranges[prev];
+                    if code >= lo && code <= hi {
+                        return Some(if w.is_finite() { w.max(0.0) } else { 0.0 });
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    fn width_of(&self, code: u32) -> f64 {
+        if let Some(explicit) = self.explicit_width_of(code) {
+            return explicit;
+        }
+        match self {
+            Self::Simple {
+                missing_width,
+                has_widths,
+                ..
+            } => {
+                if *missing_width > 0.0 && missing_width.is_finite() {
+                    *missing_width
+                } else if !*has_widths && code == 0x20 {
+                    DEFAULT_SPACE_WIDTH
+                } else {
+                    DEFAULT_SIMPLE_GLYPH_WIDTH
+                }
+            }
+            Self::Cid { default_width, .. } => {
+                if default_width.is_finite() {
+                    default_width.max(0.0)
+                } else {
+                    DEFAULT_CID_WIDTH
+                }
+            }
+        }
+    }
+
+    fn average_positive_width(&self) -> Option<f64> {
+        let mut sum = 0.0;
+        let mut count = 0usize;
+        match self {
+            Self::Simple { widths, .. } => {
+                for &w in widths {
+                    if w > 0.0 && w.is_finite() {
+                        sum += w;
+                        count += 1;
+                    }
+                }
+            }
+            Self::Cid {
+                individual, ranges, ..
+            } => {
+                for &w in individual.values() {
+                    if w > 0.0 && w.is_finite() {
+                        sum += w;
+                        count += 1;
+                    }
+                }
+                for &(_, _, w) in ranges {
+                    if w > 0.0 && w.is_finite() {
+                        sum += w;
+                        count += 1;
                     }
                 }
             }
         }
+        if count > 0 {
+            #[allow(clippy::cast_precision_loss)]
+            Some(sum / (count as f64))
+        } else {
+            None
+        }
+    }
+}
+
+/// Decodes raw PDF string character codes into UTF-8 text and measures glyph advance widths.
+#[derive(Debug, Clone)]
+pub(crate) struct FontDecoder {
+    encoding: FontEncoding,
+    widths: FontWidths,
+    space_width_1000: f64,
+}
+
+impl FontDecoder {
+    fn new(encoding: FontEncoding, widths: FontWidths) -> Self {
+        let space_width_1000 = compute_space_width(&encoding, &widths);
+        Self {
+            encoding,
+            widths,
+            space_width_1000,
+        }
+    }
+
+    pub(crate) const fn space_width(&self) -> f64 {
+        self.space_width_1000
+    }
+
+    pub(crate) fn decode_and_measure(&self, raw: &[u8], out: &mut String) -> FontMeasure {
+        match &self.encoding {
+            FontEncoding::ToUnicode(map) => map.decode_and_measure(raw, &self.widths, out),
+            FontEncoding::SimpleTable(table) => {
+                let mut measure = FontMeasure::default();
+                for &b in raw {
+                    if let Some(Some(s)) = table.get(usize::from(b)) {
+                        out.push_str(s);
+                    }
+                    measure.width_1000 += self.widths.width_of(u32::from(b));
+                    measure.char_count += 1;
+                    if b == 0x20 {
+                        measure.space_count += 1;
+                    }
+                }
+                measure
+            }
+        }
+    }
+}
+
+fn compute_space_width(encoding: &FontEncoding, widths: &FontWidths) -> f64 {
+    let mapped_space_code = match encoding {
+        FontEncoding::SimpleTable(table) => {
+            if table.get(0x20).and_then(Option::as_deref) == Some(" ") {
+                Some(0x20)
+            } else {
+                table.iter().enumerate().find_map(|(idx, opt)| {
+                    (opt.as_deref() == Some(" ")).then(|| u32::try_from(idx).unwrap_or(0x20))
+                })
+            }
+        }
+        FontEncoding::ToUnicode(map) => {
+            if map.mappings.get(&(1, 0x20)).map(String::as_str) == Some(" ")
+                || map.mappings.get(&(2, 0x20)).map(String::as_str) == Some(" ")
+            {
+                Some(0x20)
+            } else {
+                map.mappings
+                    .iter()
+                    .filter(|(_, val)| val.as_str() == " ")
+                    .map(|(&(_, code), _)| code)
+                    .min()
+            }
+        }
+    };
+
+    if let Some(code) = mapped_space_code
+        && let Some(w) = widths.explicit_width_of(code)
+        && w > 0.0
+        && w.is_finite()
+    {
+        return w;
+    }
+
+    if let Some(avg) = widths.average_positive_width() {
+        return (avg * 0.5).clamp(180.0, 600.0);
+    }
+
+    match widths {
+        FontWidths::Simple { missing_width, .. }
+            if *missing_width > 0.0 && missing_width.is_finite() =>
+        {
+            (*missing_width * 0.5).clamp(180.0, 600.0)
+        }
+        FontWidths::Cid { default_width, .. }
+            if *default_width > 0.0
+                && default_width.is_finite()
+                && (*default_width - DEFAULT_CID_WIDTH).abs() > 1.0 =>
+        {
+            (*default_width * 0.5).clamp(180.0, 600.0)
+        }
+        _ => DEFAULT_SPACE_WIDTH,
     }
 }
 
@@ -69,7 +281,7 @@ pub(crate) fn build_font_decoder(
     let is_composite = subtype.as_deref() == Some(b"Type0");
 
     // 1. Prefer explicit /ToUnicode CMap when present.
-    if let Some(to_unicode_obj) = dict_get(font_dict, b"ToUnicode") {
+    let encoding = if let Some(to_unicode_obj) = dict_get(font_dict, b"ToUnicode") {
         let resolved = doc.resolve(to_unicode_obj, quota, ctx)?;
         let PdfObj::Stream { dict, data_offset } = resolved else {
             return Err(PdfFail::Escalate(EscalateReason::UnmappableFont(base_font)));
@@ -79,53 +291,319 @@ pub(crate) fn build_font_decoder(
             CmapError::Invalid => PdfFail::Escalate(EscalateReason::UnmappableFont(base_font)),
             CmapError::Hard(e) => PdfFail::Hard(e),
         })?;
-        return Ok(FontDecoder::ToUnicode(map));
-    }
-
-    // 2. Simple fonts without /ToUnicode: only Type1 / TrueType / MMType1 with known base encoding.
-    let is_simple_supported = matches!(
-        subtype.as_deref(),
-        Some(b"Type1" | b"TrueType" | b"MMType1")
-    );
-    if !is_simple_supported {
-        return Err(PdfFail::Escalate(EscalateReason::UnmappableFont(base_font)));
-    }
-
-    let enc_obj = dict_get(font_dict, b"Encoding")
-        .ok_or_else(|| PdfFail::Escalate(EscalateReason::UnmappableFont(base_font.clone())))?;
-    let resolved_enc = doc.resolve(enc_obj, quota, ctx)?;
-
-    match resolved_enc {
-        PdfObj::Name(name) => {
-            let table = base_encoding_table(&name).ok_or_else(|| {
-                PdfFail::Escalate(EscalateReason::UnmappableFont(base_font.clone()))
-            })?;
-            Ok(FontDecoder::SimpleTable(table))
+        FontEncoding::ToUnicode(map)
+    } else {
+        // 2. Simple fonts without /ToUnicode: only Type1 / TrueType / MMType1 with known base encoding.
+        let is_simple_supported = matches!(
+            subtype.as_deref(),
+            Some(b"Type1" | b"TrueType" | b"MMType1")
+        );
+        if !is_simple_supported {
+            return Err(PdfFail::Escalate(EscalateReason::UnmappableFont(base_font)));
         }
-        PdfObj::Dict(enc_dict) => {
-            let base_name_obj = dict_get(&enc_dict, b"BaseEncoding").ok_or_else(|| {
-                PdfFail::Escalate(EscalateReason::UnmappableFont(base_font.clone()))
-            })?;
-            let resolved_base = doc.resolve(base_name_obj, quota, ctx)?;
-            let base_name = resolved_base.as_name().ok_or_else(|| {
-                PdfFail::Escalate(EscalateReason::UnmappableFont(base_font.clone()))
-            })?;
-            let mut table = base_encoding_table(base_name).ok_or_else(|| {
-                PdfFail::Escalate(EscalateReason::UnmappableFont(base_font.clone()))
-            })?;
 
-            if let Some(diffs_obj) = dict_get(&enc_dict, b"Differences") {
-                let resolved_diffs = doc.resolve(diffs_obj, quota, ctx)?;
-                let diffs = resolved_diffs.as_array().ok_or_else(|| {
+        let enc_obj = dict_get(font_dict, b"Encoding")
+            .ok_or_else(|| PdfFail::Escalate(EscalateReason::UnmappableFont(base_font.clone())))?;
+        let resolved_enc = doc.resolve(enc_obj, quota, ctx)?;
+
+        match resolved_enc {
+            PdfObj::Name(name) => {
+                let table = base_encoding_table(&name).ok_or_else(|| {
                     PdfFail::Escalate(EscalateReason::UnmappableFont(base_font.clone()))
                 })?;
-                apply_differences(&mut table, diffs, doc, quota, ctx, &base_font)?;
+                FontEncoding::SimpleTable(table)
             }
+            PdfObj::Dict(enc_dict) => {
+                let base_name_obj = dict_get(&enc_dict, b"BaseEncoding").ok_or_else(|| {
+                    PdfFail::Escalate(EscalateReason::UnmappableFont(base_font.clone()))
+                })?;
+                let resolved_base = doc.resolve(base_name_obj, quota, ctx)?;
+                let base_name = resolved_base.as_name().ok_or_else(|| {
+                    PdfFail::Escalate(EscalateReason::UnmappableFont(base_font.clone()))
+                })?;
+                let mut table = base_encoding_table(base_name).ok_or_else(|| {
+                    PdfFail::Escalate(EscalateReason::UnmappableFont(base_font.clone()))
+                })?;
 
-            Ok(FontDecoder::SimpleTable(table))
+                if let Some(diffs_obj) = dict_get(&enc_dict, b"Differences") {
+                    let resolved_diffs = doc.resolve(diffs_obj, quota, ctx)?;
+                    let diffs = resolved_diffs.as_array().ok_or_else(|| {
+                        PdfFail::Escalate(EscalateReason::UnmappableFont(base_font.clone()))
+                    })?;
+                    apply_differences(&mut table, diffs, doc, quota, ctx, &base_font)?;
+                }
+
+                FontEncoding::SimpleTable(table)
+            }
+            _ => return Err(PdfFail::Escalate(EscalateReason::UnmappableFont(base_font))),
         }
-        _ => Err(PdfFail::Escalate(EscalateReason::UnmappableFont(base_font))),
+    };
+
+    let widths = if is_composite {
+        load_cid_font_widths(doc, font_dict, quota, ctx)?
+    } else {
+        load_simple_font_widths(doc, font_dict, quota, ctx)?
+    };
+
+    Ok(FontDecoder::new(encoding, widths))
+}
+
+fn resolve_if_ref(
+    doc: &mut PdfDocument<'_, '_>,
+    obj: &PdfObj,
+    quota: &ContainerQuotaState,
+    ctx: &ExtractContext<'_>,
+) -> Result<PdfObj, PdfFail> {
+    if obj.as_ref().is_some() {
+        doc.resolve(obj, quota, ctx)
+    } else {
+        Ok(obj.clone())
     }
+}
+
+fn load_simple_font_widths(
+    doc: &mut PdfDocument<'_, '_>,
+    font_dict: &BTreeMap<Vec<u8>, PdfObj>,
+    quota: &ContainerQuotaState,
+    ctx: &ExtractContext<'_>,
+) -> Result<FontWidths, PdfFail> {
+    let (first_char, first_char_valid) = match dict_get(font_dict, b"FirstChar") {
+        Some(obj) => match doc
+            .resolve(obj, quota, ctx)?
+            .as_int()
+            .and_then(|v| u8::try_from(v).ok())
+        {
+            Some(fc) => (fc, true),
+            None => (0, false),
+        },
+        None => (0, true),
+    };
+
+    let (last_char, last_char_valid) = match dict_get(font_dict, b"LastChar") {
+        Some(obj) => match doc
+            .resolve(obj, quota, ctx)?
+            .as_int()
+            .and_then(|v| u8::try_from(v).ok())
+        {
+            Some(lc) => (lc, true),
+            None => (255, false),
+        },
+        None => (255, true),
+    };
+
+    let missing_width = match dict_get(font_dict, b"FontDescriptor") {
+        Some(fd_obj) => {
+            let resolved_fd = doc.resolve(fd_obj, quota, ctx)?;
+            if let Some(fd_dict) = resolved_fd.as_dict()
+                && let Some(mw_obj) = dict_get(fd_dict, b"MissingWidth")
+            {
+                doc.resolve(mw_obj, quota, ctx)?
+                    .as_number()
+                    .filter(|w| w.is_finite() && *w >= 0.0)
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            }
+        }
+        None => 0.0,
+    };
+
+    let mut widths = Vec::new();
+    let mut has_widths = false;
+    if first_char_valid
+        && last_char_valid
+        && last_char >= first_char
+        && let Some(widths_obj) = dict_get(font_dict, b"Widths")
+    {
+        let resolved_w = doc.resolve(widths_obj, quota, ctx)?;
+        if let Some(arr) = resolved_w.as_array() {
+            has_widths = true;
+            let max_count = usize::from(last_char - first_char) + 1;
+            let limit = arr.len().min(max_count);
+            widths.reserve(limit);
+            for (idx, item) in arr.iter().take(limit).enumerate() {
+                if idx % 64 == 0 {
+                    ctx.check_cancelled()?;
+                }
+                let val = resolve_if_ref(doc, item, quota, ctx)?
+                    .as_number()
+                    .filter(|w| w.is_finite() && *w >= 0.0)
+                    .unwrap_or(0.0);
+                widths.push(val);
+            }
+        }
+    }
+
+    Ok(FontWidths::Simple {
+        first_char,
+        widths,
+        missing_width,
+        has_widths,
+    })
+}
+
+fn load_cid_font_widths(
+    doc: &mut PdfDocument<'_, '_>,
+    font_dict: &BTreeMap<Vec<u8>, PdfObj>,
+    quota: &ContainerQuotaState,
+    ctx: &ExtractContext<'_>,
+) -> Result<FontWidths, PdfFail> {
+    let mut default_width = DEFAULT_CID_WIDTH;
+    let mut individual = HashMap::new();
+    let mut ranges = Vec::new();
+
+    let Some(desc_obj) = dict_get(font_dict, b"DescendantFonts") else {
+        return Ok(FontWidths::Cid {
+            default_width,
+            individual,
+            ranges,
+        });
+    };
+    let resolved_desc = doc.resolve(desc_obj, quota, ctx)?;
+    let Some(first_cid_ref) = resolved_desc.as_array().and_then(|arr| arr.first()) else {
+        return Ok(FontWidths::Cid {
+            default_width,
+            individual,
+            ranges,
+        });
+    };
+    let resolved_cid = doc.resolve(first_cid_ref, quota, ctx)?;
+    let Some(cid_dict) = resolved_cid.as_dict() else {
+        return Ok(FontWidths::Cid {
+            default_width,
+            individual,
+            ranges,
+        });
+    };
+
+    if let Some(dw_obj) = dict_get(cid_dict, b"DW")
+        && let Some(dw) = doc
+            .resolve(dw_obj, quota, ctx)?
+            .as_number()
+            .filter(|w| w.is_finite() && *w >= 0.0)
+    {
+        default_width = dw;
+    }
+
+    if let Some(w_obj) = dict_get(cid_dict, b"W") {
+        let resolved_w = doc.resolve(w_obj, quota, ctx)?;
+        if let Some(arr) = resolved_w.as_array() {
+            parse_cid_w_array(doc, arr, &mut individual, &mut ranges, quota, ctx)?;
+        }
+    }
+
+    normalize_cid_ranges(&mut ranges);
+
+    Ok(FontWidths::Cid {
+        default_width,
+        individual,
+        ranges,
+    })
+}
+
+fn parse_cid_w_array(
+    doc: &mut PdfDocument<'_, '_>,
+    arr: &[PdfObj],
+    individual: &mut HashMap<u32, f64>,
+    ranges: &mut Vec<(u32, u32, f64)>,
+    quota: &ContainerQuotaState,
+    ctx: &ExtractContext<'_>,
+) -> Result<(), PdfFail> {
+    let mut idx = 0usize;
+    let mut steps = 0usize;
+    while idx + 1 < arr.len() && steps < MAX_CID_WIDTH_STEPS {
+        if steps % 1024 == 0 {
+            ctx.check_cancelled()?;
+        }
+        steps += 1;
+
+        let Some(start_cid) = resolve_if_ref(doc, &arr[idx], quota, ctx)?
+            .as_int()
+            .and_then(|v| u32::try_from(v).ok())
+        else {
+            idx += 1;
+            continue;
+        };
+
+        let second = resolve_if_ref(doc, &arr[idx + 1], quota, ctx)?;
+        if let Some(sub_arr) = second.as_array() {
+            for (offset, item) in sub_arr.iter().enumerate() {
+                if steps >= MAX_CID_WIDTH_STEPS {
+                    break;
+                }
+                if steps % 1024 == 0 {
+                    ctx.check_cancelled()?;
+                }
+                steps += 1;
+                if individual.len() >= MAX_CID_WIDTH_ENTRIES {
+                    break;
+                }
+                let Ok(off_u32) = u32::try_from(offset) else {
+                    break;
+                };
+                let Some(cid) = start_cid.checked_add(off_u32) else {
+                    break;
+                };
+                if let Some(w) = resolve_if_ref(doc, item, quota, ctx)?
+                    .as_number()
+                    .filter(|w| w.is_finite() && *w >= 0.0)
+                {
+                    individual.insert(cid, w);
+                }
+            }
+            idx += 2;
+        } else if idx + 2 < arr.len()
+            && let Some(end_cid) = second.as_int().and_then(|v| u32::try_from(v).ok())
+        {
+            if start_cid <= end_cid
+                && let Some(w) = resolve_if_ref(doc, &arr[idx + 2], quota, ctx)?
+                    .as_number()
+                    .filter(|w| w.is_finite() && *w >= 0.0)
+            {
+                if start_cid == end_cid {
+                    if individual.len() < MAX_CID_WIDTH_ENTRIES {
+                        individual.insert(start_cid, w);
+                    }
+                } else if ranges.len() < MAX_CID_WIDTH_RANGES {
+                    ranges.push((start_cid, end_cid, w));
+                }
+            }
+            idx += 3;
+        } else {
+            idx += 1;
+        }
+    }
+    Ok(())
+}
+
+fn normalize_cid_ranges(ranges: &mut Vec<(u32, u32, f64)>) {
+    if ranges.len() <= 1 {
+        return;
+    }
+    ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut normalized: Vec<(u32, u32, f64)> = Vec::with_capacity(ranges.len());
+    for &(mut lo, hi, w) in ranges.iter() {
+        if let Some(last) = normalized.last_mut() {
+            if lo <= last.1 {
+                if (last.2 - w).abs() < f64::EPSILON {
+                    last.1 = last.1.max(hi);
+                    continue;
+                }
+                if last.1 == u32::MAX {
+                    continue;
+                }
+                lo = last.1 + 1;
+                if lo > hi {
+                    continue;
+                }
+            } else if lo == last.1.saturating_add(1) && (last.2 - w).abs() < f64::EPSILON {
+                last.1 = hi;
+                continue;
+            }
+        }
+        normalized.push((lo, hi, w));
+    }
+    *ranges = normalized;
 }
 
 fn apply_differences(
@@ -179,8 +657,9 @@ pub(crate) struct ToUnicodeMap {
 }
 
 impl ToUnicodeMap {
-    fn decode_bytes(&self, raw: &[u8], out: &mut String) {
+    fn decode_and_measure(&self, raw: &[u8], widths: &FontWidths, out: &mut String) -> FontMeasure {
         let mut pos = 0usize;
+        let mut measure = FontMeasure::default();
         while pos < raw.len() {
             let mut matched_len = None;
             if !self.codespace_ranges.is_empty() {
@@ -212,6 +691,11 @@ impl ToUnicodeMap {
                 if let Some(s) = self.mappings.get(&(len, code)) {
                     out.push_str(s);
                 }
+                measure.width_1000 += widths.width_of(code);
+                measure.char_count += 1;
+                if len == 1 && code == 0x20 {
+                    measure.space_count += 1;
+                }
                 pos += usize::from(len);
             } else {
                 let min_len = self
@@ -220,10 +704,17 @@ impl ToUnicodeMap {
                     .map(|&(len, _, _)| len)
                     .or_else(|| self.code_lengths.iter().copied().min())
                     .unwrap_or(1);
-                let step = usize::from(min_len).min(raw.len() - pos);
-                pos += step.max(1);
+                let step = usize::from(min_len).min(raw.len() - pos).max(1);
+                let code = read_be_u32(&raw[pos..pos + step]);
+                measure.width_1000 += widths.width_of(code);
+                measure.char_count += 1;
+                if step == 1 && code == 0x20 {
+                    measure.space_count += 1;
+                }
+                pos += step;
             }
         }
+        measure
     }
 }
 
@@ -1105,3 +1596,36 @@ const fn build_standard_table() -> [Option<char>; 256] {
 }
 
 const STANDARD_TABLE: [Option<char>; 256] = build_standard_table();
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cid_ranges_normalize_and_binary_search_correctly() {
+        let mut ranges = vec![
+            (20, 30, 600.0),
+            (10, 15, 500.0),
+            (16, 19, 500.0),
+            (25, 35, 700.0),
+        ];
+        normalize_cid_ranges(&mut ranges);
+        assert_eq!(
+            ranges,
+            vec![(10, 19, 500.0), (20, 30, 600.0), (31, 35, 700.0)]
+        );
+
+        let fw = FontWidths::Cid {
+            default_width: 1000.0,
+            individual: HashMap::from([(5, 420.0)]),
+            ranges,
+        };
+        assert_eq!(fw.explicit_width_of(5), Some(420.0));
+        assert_eq!(fw.explicit_width_of(10), Some(500.0));
+        assert_eq!(fw.explicit_width_of(19), Some(500.0));
+        assert_eq!(fw.explicit_width_of(25), Some(600.0));
+        assert_eq!(fw.explicit_width_of(31), Some(700.0));
+        assert_eq!(fw.explicit_width_of(36), None);
+        assert_eq!(fw.width_of(36), 1000.0);
+    }
+}

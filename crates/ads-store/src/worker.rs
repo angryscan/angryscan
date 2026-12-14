@@ -174,7 +174,8 @@ impl StoreWorkerWriter {
                     summary: summary.clone(),
                     occ_refs: occ_refs.clone(),
                 })?;
-                should_publish |= runtime.commit_object_with_refs(summary, occ_refs)?;
+                let wal_offset = wal.last_frame_offset();
+                should_publish |= runtime.commit_object_with_refs(summary, occ_refs, wal_offset)?;
             }
 
             for fault in plugin_faults {

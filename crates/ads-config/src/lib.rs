@@ -10,9 +10,11 @@ pub mod l10n;
 pub mod model;
 pub mod packs;
 pub mod paths;
+pub mod scan_spec;
 pub mod workspace;
 
 pub use ads_pack::{MaskConfig, MaskStrategy};
+pub use ads_sink::ScanTrigger;
 
 pub use error::ConfigError;
 pub use index::{
@@ -32,5 +34,8 @@ pub use packs::{
 pub use paths::{
     APP_DIR_NAME, DEFAULT_PORTABLE_DIR, TargetPlatform, WorkspaceMode, WorkspacePaths,
     expand_tilde, expand_tilde_with, validate_safe_id,
+};
+pub use scan_spec::{
+    SCAN_SPEC_FILE_NAME, SCAN_SPEC_SCHEMA_VERSION, ScanPackSnapshot, ScanSpec, ScanSpecSource,
 };
 pub use workspace::WorkspaceStore;

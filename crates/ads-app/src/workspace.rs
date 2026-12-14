@@ -8,10 +8,11 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use ads_config::{
     ConfigError, DEFAULT_PORTABLE_DIR, DEFAULT_SCAN_PROFILE_ID, LoadedPacks, Localizer,
-    PackDiscoveryOptions, PackDiscoveryOrigin, PackLoadWarning, ScanProfileConfig, WorkspaceConfig,
-    WorkspaceMode, WorkspacePaths, WorkspaceStore,
+    PackDiscoveryOptions, PackDiscoveryOrigin, PackLoadWarning, ScanPackSnapshot,
+    ScanProfileConfig, WorkspaceConfig, WorkspaceMode, WorkspacePaths, WorkspaceStore,
 };
 use ads_detect::{DetectionPlan, PlanOptions, ScanProfile};
+use ads_mem::MemoryGovernor;
 use ads_pack::{Pack, PackSourceKind};
 use ads_reveal::{
     KeyLookup, KeyProviderResult, KeyProviderWarning, KeySource, KeyStore, LedgerMasterKey,
@@ -21,7 +22,9 @@ use arc_swap::ArcSwap;
 use zeroize::Zeroizing;
 
 use crate::error::AppError;
-use crate::fingerprint::{compute_profile_plan_fingerprint, plan_options_for_sources};
+use crate::fingerprint::{
+    compute_pack_snapshot_digest_hex, compute_profile_plan_fingerprint, plan_options_for_sources,
+};
 
 /// Thread-safe [`KeyLookup`] registry backed by [`ads_reveal::KeyStore`].
 #[derive(Debug, Clone)]
@@ -145,6 +148,8 @@ pub struct LoadedPlanState {
     pub plan: Arc<DetectionPlan>,
     /// Shared [`Arc<Pack>`] instances matching the active compiled [`DetectionPlan`] (zero duplicate load).
     pub packs: Arc<Vec<Arc<Pack>>>,
+    /// Immutable audit snapshots for `packs`, computed at pack load time from the verified in-memory packs.
+    pub packs_snapshot: Vec<ScanPackSnapshot>,
     /// Filesystem paths from which `packs` were loaded.
     pub source_paths: Vec<PathBuf>,
     /// Discovery origin tier that supplied `packs`.
@@ -170,6 +175,7 @@ pub struct LoadedPlanState {
 pub struct Workspace {
     store: WorkspaceStore,
     config: WorkspaceConfig,
+    governor: Arc<MemoryGovernor>,
     localizer: Localizer,
     keys: WorkspaceKeyRegistry,
     active_key: LedgerMasterKey,
@@ -254,10 +260,14 @@ impl Workspace {
             profile,
         )?;
         let plan_swap = Arc::new(ArcSwap::from(Arc::clone(&state.plan)));
+        let governor = Arc::new(MemoryGovernor::from_system(
+            config.memory_profile.to_memory_profile(),
+        ));
 
         Ok(Self {
             store,
             config,
+            governor,
             localizer,
             keys,
             active_key: master_key,
@@ -287,6 +297,12 @@ impl Workspace {
     #[must_use]
     pub const fn config(&self) -> &WorkspaceConfig {
         &self.config
+    }
+
+    /// Returns the workspace [`MemoryGovernor`].
+    #[must_use]
+    pub const fn governor(&self) -> &Arc<MemoryGovernor> {
+        &self.governor
     }
 
     /// Returns the active [`Localizer`].
@@ -460,10 +476,15 @@ impl Workspace {
         Ok(next_state)
     }
 
-    /// Returns a [`crate::ScanView`] bound to this workspace.
+    /// Returns a [`crate::ScanView`] bound to this workspace's [`WorkspaceStore`].
     #[must_use]
     pub fn scan_view(&self) -> crate::ScanView<'_> {
-        crate::ScanView::new(self)
+        crate::ScanView::new(self.store())
+    }
+
+    /// Reconciles crashed `Running` / `Resumed` scans whose `scan.lock` is no longer held.
+    pub fn reconcile_interrupted_scans(&self) -> Result<usize, AppError> {
+        crate::reconcile_interrupted_scans(self.store())
     }
 
     /// Returns a [`crate::RevealContextService`] bound to this workspace (tracking hot-reloaded plans).
@@ -569,10 +590,12 @@ fn build_plan_from_shared_packs(
         &plan_options,
     )?);
     let plan_fingerprint = compute_profile_plan_fingerprint(&plan, &plan_options, &profile);
+    let packs_snapshot = build_packs_snapshot(&shared_packs, &source_paths);
 
     Ok(LoadedPlanState {
         plan,
         packs: shared_packs,
+        packs_snapshot,
         source_paths,
         origin,
         untrusted_packs_allowed,
@@ -583,4 +606,30 @@ fn build_plan_from_shared_packs(
         scan_profile,
         plan_fingerprint,
     })
+}
+
+fn build_packs_snapshot(packs: &[Arc<Pack>], source_paths: &[PathBuf]) -> Vec<ScanPackSnapshot> {
+    packs
+        .iter()
+        .enumerate()
+        .map(|(idx, pack)| {
+            let source_path = source_paths.get(idx).map(PathBuf::as_path);
+            let id = if !pack.pack_id().is_empty() {
+                pack.pack_id().to_owned()
+            } else if let Some(path) = source_path {
+                path.file_name().map_or_else(
+                    || path.display().to_string(),
+                    |n| n.to_string_lossy().into_owned(),
+                )
+            } else {
+                String::new()
+            };
+            ScanPackSnapshot {
+                id,
+                version: pack.pack_version().to_string(),
+                digest_sha256: compute_pack_snapshot_digest_hex(pack),
+                trusted: !pack.is_untrusted(),
+            }
+        })
+        .collect()
 }

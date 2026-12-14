@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use ads_detect::{DetectionPlan, DetectionScratch};
-use ads_extract::ExtractorRegistry;
+use ads_extract::{CpuThreadLimiter, ExtractorRegistry};
 use ads_mem::{MemoryGovernor, MemoryProfile};
 use ads_sink::{
     ErrorKind, GiantFileCheckpoint, IncrementalBaseline, ObjectStatus, ResultSink,
@@ -42,13 +42,24 @@ const RACY_CLEAN_WINDOW_NS: u64 = 2_000_000_000;
 #[derive(Debug, Clone)]
 pub struct ScanPipeline {
     config: PipelineConfig,
+    cpu_thread_limiter: Option<Arc<CpuThreadLimiter>>,
 }
 
 impl ScanPipeline {
     /// Creates a new [`ScanPipeline`] with the provided [`PipelineConfig`].
     #[must_use]
     pub const fn new(config: PipelineConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            cpu_thread_limiter: None,
+        }
+    }
+
+    /// Attaches a shared [`CpuThreadLimiter`] for nested extractor worker threads.
+    #[must_use]
+    pub fn with_cpu_thread_limiter(mut self, limiter: Arc<CpuThreadLimiter>) -> Self {
+        self.cpu_thread_limiter = Some(limiter);
+        self
     }
 
     /// Returns the active [`PipelineConfig`].
@@ -89,7 +100,8 @@ impl ScanPipeline {
             telemetry,
             cancel,
             is_synchronous,
-        );
+        )
+        .with_cpu_thread_limiter(self.cpu_thread_limiter.clone());
 
         if is_synchronous {
             run_synchronous(source, &shared)
@@ -285,8 +297,8 @@ fn run_sync_task(
     findings_emitted: &mut u64,
 ) -> bool {
     match process_cpu_task(task, shared, scratch, writer) {
-        Ok(sent_count) => {
-            *objects_processed = objects_processed.saturating_add(1);
+        Ok((objs, sent_count)) => {
+            *objects_processed = objects_processed.saturating_add(objs);
             *findings_emitted = findings_emitted.saturating_add(sent_count);
             true
         }

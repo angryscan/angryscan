@@ -13,9 +13,9 @@ use ads_sink::{
     ActiveObjectHandle, ActiveObjectProgress, AtomicCountBytes, BaselineObjectEntry, CountBytes,
     DiscoveryStats, ErrorKind, FindingBatch, FindingRecord, GiantFileCheckpoint,
     IncrementalBaseline, MemoryBackedResultSink, ObjectScanSummary, ObjectStatus, ResultSink,
-    ResumeState, ScanLifecycleState, ScanProgressSnapshot, SinkError, SkipReason,
-    StructuralProgress, StructuralUnit, TelemetryTracker, aggregate_plugin_faults,
-    compute_byte_progress_ratio,
+    ResumeState, ScanLifecycleState, ScanProgressSnapshot, ScanTrigger, SinkError, SkipReason,
+    SourceCheckpoint, StructuralProgress, StructuralUnit, TelemetryTracker,
+    aggregate_plugin_faults, compute_byte_progress_ratio,
 };
 use ads_types::{
     DetectorId, FindingFlags, Hmac256, Locator, LocatorSegment, MaskedPreview,
@@ -1287,6 +1287,248 @@ impl<'de> serde::Deserializer<'de> for TestDeVal {
     }
 }
 
+struct TestSer;
+struct TestSeqSer(Vec<TestDeVal>);
+struct TestMapSer(Vec<(&'static str, TestDeVal)>);
+struct TestStructVariantSer(&'static str, Vec<(&'static str, TestDeVal)>);
+
+impl serde::ser::SerializeSeq for TestSeqSer {
+    type Ok = TestDeVal;
+    type Error = serde::de::value::Error;
+    fn serialize_element<T: ?Sized + serde::Serialize>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), Self::Error> {
+        self.0.push(value.serialize(TestSer)?);
+        Ok(())
+    }
+    fn end(self) -> Result<TestDeVal, Self::Error> {
+        Ok(TestDeVal::Seq(self.0))
+    }
+}
+
+impl serde::ser::SerializeTuple for TestSeqSer {
+    type Ok = TestDeVal;
+    type Error = serde::de::value::Error;
+    fn serialize_element<T: ?Sized + serde::Serialize>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), Self::Error> {
+        serde::ser::SerializeSeq::serialize_element(self, value)
+    }
+    fn end(self) -> Result<TestDeVal, Self::Error> {
+        Ok(TestDeVal::Seq(self.0))
+    }
+}
+
+impl serde::ser::SerializeStruct for TestMapSer {
+    type Ok = TestDeVal;
+    type Error = serde::de::value::Error;
+    fn serialize_field<T: ?Sized + serde::Serialize>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<(), Self::Error> {
+        self.0.push((key, value.serialize(TestSer)?));
+        Ok(())
+    }
+    fn end(self) -> Result<TestDeVal, Self::Error> {
+        Ok(TestDeVal::Map(self.0))
+    }
+}
+
+impl serde::ser::SerializeStructVariant for TestStructVariantSer {
+    type Ok = TestDeVal;
+    type Error = serde::de::value::Error;
+    fn serialize_field<T: ?Sized + serde::Serialize>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<(), Self::Error> {
+        self.1.push((key, value.serialize(TestSer)?));
+        Ok(())
+    }
+    fn end(self) -> Result<TestDeVal, Self::Error> {
+        Ok(TestDeVal::Map(vec![(self.0, TestDeVal::Map(self.1))]))
+    }
+}
+
+impl serde::ser::SerializeMap for TestMapSer {
+    type Ok = TestDeVal;
+    type Error = serde::de::value::Error;
+    fn serialize_key<T: ?Sized + serde::Serialize>(&mut self, _key: &T) -> Result<(), Self::Error> {
+        Err(serde::ser::Error::custom("unused"))
+    }
+    fn serialize_value<T: ?Sized + serde::Serialize>(
+        &mut self,
+        _value: &T,
+    ) -> Result<(), Self::Error> {
+        Err(serde::ser::Error::custom("unused"))
+    }
+    fn end(self) -> Result<TestDeVal, Self::Error> {
+        Ok(TestDeVal::Map(self.0))
+    }
+}
+
+impl serde::ser::SerializeTupleStruct for TestSeqSer {
+    type Ok = TestDeVal;
+    type Error = serde::de::value::Error;
+    fn serialize_field<T: ?Sized + serde::Serialize>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), Self::Error> {
+        serde::ser::SerializeSeq::serialize_element(self, value)
+    }
+    fn end(self) -> Result<TestDeVal, Self::Error> {
+        Ok(TestDeVal::Seq(self.0))
+    }
+}
+
+impl serde::ser::SerializeTupleVariant for TestStructVariantSer {
+    type Ok = TestDeVal;
+    type Error = serde::de::value::Error;
+    fn serialize_field<T: ?Sized + serde::Serialize>(
+        &mut self,
+        _value: &T,
+    ) -> Result<(), Self::Error> {
+        Err(serde::ser::Error::custom("unused"))
+    }
+    fn end(self) -> Result<TestDeVal, Self::Error> {
+        Ok(TestDeVal::Map(vec![(self.0, TestDeVal::Map(self.1))]))
+    }
+}
+
+impl serde::Serializer for TestSer {
+    type Ok = TestDeVal;
+    type Error = serde::de::value::Error;
+    type SerializeSeq = TestSeqSer;
+    type SerializeTuple = TestSeqSer;
+    type SerializeTupleStruct = TestSeqSer;
+    type SerializeTupleVariant = TestStructVariantSer;
+    type SerializeMap = TestMapSer;
+    type SerializeStruct = TestMapSer;
+    type SerializeStructVariant = TestStructVariantSer;
+
+    fn serialize_bool(self, _v: bool) -> Result<TestDeVal, Self::Error> {
+        Err(serde::ser::Error::custom("unused"))
+    }
+    fn serialize_i8(self, _v: i8) -> Result<TestDeVal, Self::Error> {
+        Err(serde::ser::Error::custom("unused"))
+    }
+    fn serialize_i16(self, _v: i16) -> Result<TestDeVal, Self::Error> {
+        Err(serde::ser::Error::custom("unused"))
+    }
+    fn serialize_i32(self, _v: i32) -> Result<TestDeVal, Self::Error> {
+        Err(serde::ser::Error::custom("unused"))
+    }
+    fn serialize_i64(self, _v: i64) -> Result<TestDeVal, Self::Error> {
+        Err(serde::ser::Error::custom("unused"))
+    }
+    fn serialize_u8(self, v: u8) -> Result<TestDeVal, Self::Error> {
+        Ok(TestDeVal::U8(v))
+    }
+    fn serialize_u16(self, v: u16) -> Result<TestDeVal, Self::Error> {
+        Ok(TestDeVal::U16(v))
+    }
+    fn serialize_u32(self, v: u32) -> Result<TestDeVal, Self::Error> {
+        Ok(TestDeVal::U32(v))
+    }
+    fn serialize_u64(self, v: u64) -> Result<TestDeVal, Self::Error> {
+        Ok(TestDeVal::U64(v))
+    }
+    fn serialize_f32(self, _v: f32) -> Result<TestDeVal, Self::Error> {
+        Err(serde::ser::Error::custom("unused"))
+    }
+    fn serialize_f64(self, _v: f64) -> Result<TestDeVal, Self::Error> {
+        Err(serde::ser::Error::custom("unused"))
+    }
+    fn serialize_char(self, _v: char) -> Result<TestDeVal, Self::Error> {
+        Err(serde::ser::Error::custom("unused"))
+    }
+    fn serialize_str(self, v: &str) -> Result<TestDeVal, Self::Error> {
+        Ok(TestDeVal::Str(v.to_owned()))
+    }
+    fn serialize_bytes(self, _v: &[u8]) -> Result<TestDeVal, Self::Error> {
+        Err(serde::ser::Error::custom("unused"))
+    }
+    fn serialize_none(self) -> Result<TestDeVal, Self::Error> {
+        Ok(TestDeVal::None)
+    }
+    fn serialize_some<T: ?Sized + serde::Serialize>(
+        self,
+        value: &T,
+    ) -> Result<TestDeVal, Self::Error> {
+        value.serialize(self)
+    }
+    fn serialize_unit(self) -> Result<TestDeVal, Self::Error> {
+        Err(serde::ser::Error::custom("unused"))
+    }
+    fn serialize_unit_struct(self, _name: &'static str) -> Result<TestDeVal, Self::Error> {
+        Err(serde::ser::Error::custom("unused"))
+    }
+    fn serialize_unit_variant(
+        self,
+        _name: &'static str,
+        _idx: u32,
+        variant: &'static str,
+    ) -> Result<TestDeVal, Self::Error> {
+        Ok(TestDeVal::UnitEnum(variant))
+    }
+    fn serialize_newtype_struct<T: ?Sized + serde::Serialize>(
+        self,
+        _name: &'static str,
+        value: &T,
+    ) -> Result<TestDeVal, Self::Error> {
+        value.serialize(self)
+    }
+    fn serialize_newtype_variant<T: ?Sized + serde::Serialize>(
+        self,
+        _name: &'static str,
+        _idx: u32,
+        _variant: &'static str,
+        _value: &T,
+    ) -> Result<TestDeVal, Self::Error> {
+        Err(serde::ser::Error::custom("unused"))
+    }
+    fn serialize_seq(self, _len: Option<usize>) -> Result<TestSeqSer, Self::Error> {
+        Ok(TestSeqSer(Vec::new()))
+    }
+    fn serialize_tuple(self, _len: usize) -> Result<TestSeqSer, Self::Error> {
+        Ok(TestSeqSer(Vec::new()))
+    }
+    fn serialize_tuple_struct(
+        self,
+        _name: &'static str,
+        _len: usize,
+    ) -> Result<TestSeqSer, Self::Error> {
+        Ok(TestSeqSer(Vec::new()))
+    }
+    fn serialize_tuple_variant(
+        self,
+        _name: &'static str,
+        _idx: u32,
+        variant: &'static str,
+        _len: usize,
+    ) -> Result<TestStructVariantSer, Self::Error> {
+        Ok(TestStructVariantSer(variant, Vec::new()))
+    }
+    fn serialize_map(self, _len: Option<usize>) -> Result<TestMapSer, Self::Error> {
+        Ok(TestMapSer(Vec::new()))
+    }
+    fn serialize_struct(self, _name: &'static str, _len: usize) -> Result<TestMapSer, Self::Error> {
+        Ok(TestMapSer(Vec::new()))
+    }
+    fn serialize_struct_variant(
+        self,
+        _name: &'static str,
+        _idx: u32,
+        variant: &'static str,
+        _len: usize,
+    ) -> Result<TestStructVariantSer, Self::Error> {
+        Ok(TestStructVariantSer(variant, Vec::new()))
+    }
+}
+
 #[test]
 fn legacy_object_summary_and_finding_record_deserialize_with_serde_defaults() {
     use serde::Deserialize;
@@ -1446,4 +1688,113 @@ fn discard_staged_object_rolls_back_queued_and_drained_data_and_closed_sink_reje
         sink.record_state_transition(ScanLifecycleState::Completed),
         Err(SinkError::Closed)
     );
+    assert_eq!(
+        sink.record_source_checkpoint(&SourceCheckpoint::default()),
+        Err(SinkError::Closed)
+    );
+}
+
+#[test]
+fn interrupted_trigger_source_checkpoint_and_resume_state_serde_contracts() {
+    use serde::de::value::{Error as DeError, MapDeserializer};
+    use serde::{Deserialize, Serialize};
+
+    // 1. ScanLifecycleState::Interrupted serde + Copy/Eq/Hash
+    let interrupted = ScanLifecycleState::Interrupted { epoch: 3 };
+    let interrupted_copy = interrupted;
+    assert_eq!(interrupted, interrupted_copy);
+    let ser_interrupted = interrupted
+        .serialize(TestSer)
+        .expect("serialize Interrupted");
+    let roundtrip_interrupted =
+        ScanLifecycleState::deserialize(ser_interrupted).expect("deserialize Interrupted");
+    assert_eq!(roundtrip_interrupted, interrupted);
+
+    // 2. ScanTrigger variants + Default
+    assert_eq!(ScanTrigger::default(), ScanTrigger::Manual);
+    for trigger in [
+        ScanTrigger::Manual,
+        ScanTrigger::Cli,
+        ScanTrigger::Scheduled {
+            schedule_id: String::from("nightly-pii"),
+        },
+        ScanTrigger::Resume,
+    ] {
+        let val = trigger.serialize(TestSer).expect("serialize ScanTrigger");
+        let back = ScanTrigger::deserialize(val).expect("deserialize ScanTrigger");
+        assert_eq!(back, trigger);
+    }
+
+    // 3. SourceCheckpoint serde roundtrip
+    let cp = SourceCheckpoint {
+        object_id: 77,
+        source_uri: String::from("s3://bucket/prefix"),
+        epoch: 2,
+        cursor: String::from("token-abc-123"),
+    };
+    let cp_val = cp.serialize(TestSer).expect("serialize SourceCheckpoint");
+    let cp_back = SourceCheckpoint::deserialize(cp_val).expect("deserialize SourceCheckpoint");
+    assert_eq!(cp_back, cp);
+
+    // 4. ResumeState backward-compatible deserialization without `source_checkpoints`
+    let legacy_resume_val = TestDeVal::Map(vec![
+        ("epoch", TestDeVal::U32(1)),
+        (
+            "plan_fingerprint",
+            TestDeVal::Seq(vec![TestDeVal::U8(7); 32]),
+        ),
+        (
+            "completed_uris",
+            TestDeVal::Map(vec![("file:///done.txt", TestDeVal::UnitEnum("Clean"))]),
+        ),
+        ("giant_checkpoints", TestDeVal::Map(Vec::new())),
+        ("next_object_id", TestDeVal::U64(42)),
+    ]);
+    let legacy_resume =
+        ResumeState::deserialize(legacy_resume_val).expect("deserialize legacy ResumeState");
+    assert_eq!(legacy_resume.epoch, 1);
+    assert_eq!(legacy_resume.next_object_id, 42);
+    assert_eq!(
+        legacy_resume.completed_uris.get("file:///done.txt"),
+        Some(&ObjectStatus::Clean)
+    );
+    assert_eq!(
+        legacy_resume.source_checkpoints,
+        std::collections::BTreeMap::new()
+    );
+
+    let empty_resume = ResumeState::deserialize(MapDeserializer::<
+        std::iter::Empty<(&str, &str)>,
+        DeError,
+    >::new(std::iter::empty()))
+    .expect("deserialize empty ResumeState");
+    assert_eq!(empty_resume, ResumeState::default());
+
+    // 5. ResultSink::record_source_checkpoint on MemoryBackedResultSink
+    let gov = make_governor(64 * KIB);
+    let sink = MemoryBackedResultSink::new(gov);
+    assert_eq!(sink.record_source_checkpoint(&cp), Ok(()));
+    assert_eq!(
+        sink.record_state_transition(ScanLifecycleState::Interrupted { epoch: 0 }),
+        Ok(())
+    );
+
+    // 6. SinkError::ScanAlreadyActive and SinkError::InvalidStateTransition contracts
+    let active_err = SinkError::ScanAlreadyActive {
+        scan_ulid: String::from("01JEXAMPLETESTOK0000000001"),
+    };
+    assert_eq!(active_err.clone(), active_err);
+    assert!(
+        active_err
+            .to_string()
+            .contains("01JEXAMPLETESTOK0000000001")
+    );
+
+    let transition_err = SinkError::InvalidStateTransition {
+        from: ScanLifecycleState::Completed,
+        to: ScanLifecycleState::Resumed { epoch: 1 },
+    };
+    assert_eq!(transition_err.clone(), transition_err);
+    assert!(transition_err.to_string().contains("Completed"));
+    assert!(transition_err.to_string().contains("Resumed"));
 }

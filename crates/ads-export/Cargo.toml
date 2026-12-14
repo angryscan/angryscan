@@ -31,7 +31,7 @@ ads-flow = { version = "0.1.0", path = "../ads-flow" }
 ads-mask = { version = "0.1.0", path = "../ads-mask" }
 ads-pattern = { version = "0.1.0", path = "../ads-pattern" }
 ciborium = "0.2"
-ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "std", "zeroize"] }
+ed25519-dalek = { version = "3.0", default-features = false, features = ["fast", "zeroize"] }
 ruzstd = "0.9"
 
 [lints]

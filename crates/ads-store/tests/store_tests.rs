@@ -68,6 +68,9 @@ fn make_config(plan_fingerprint: [u8; 32], started_at_ns: u64) -> ScanStoreConfi
         ],
         untrusted_packs_allowed: false,
         untrusted_pack_ids: Vec::new(),
+        targets: Vec::new(),
+        job_id: None,
+        trigger: ads_sink::ScanTrigger::default(),
     }
 }
 
@@ -277,12 +280,34 @@ fn multithreaded_resume_giant_file_remediation_and_corrupt_wal_tail() {
         .expect("record Paused");
     drop(store);
 
-    // Epoch 1: resume with different cpu_threads (2 workers)
+    // Append 17 corrupt bytes to ledger/wal.seg and delete index/ before resuming Paused scan.
+    let wal_path = scan_dir.join("ledger").join("wal.seg");
+    let paused_valid_len = fs::metadata(&wal_path).expect("wal metadata").len();
+    {
+        let mut wal_file = OpenOptions::new()
+            .append(true)
+            .open(&wal_path)
+            .expect("open wal");
+        wal_file
+            .write_all(&[
+                0xDE, 0xAD, 0xBE, 0xEF, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
+            ])
+            .expect("append 17 corrupt bytes");
+        wal_file.sync_all().expect("sync corrupt tail");
+    }
+    fs::remove_dir_all(scan_dir.join("index")).expect("remove index dir");
+
+    // Epoch 1: resume with different cpu_threads (2 workers); open_for_resume truncates tail and rebuilds index.
     let resumed = Arc::new(
         ScanStore::open_for_resume(&scan_dir, make_governor(8 * MIB))
-            .expect("open_for_resume epoch 1"),
+            .expect("open_for_resume epoch 1 truncates tail"),
     );
+    assert_eq!(resumed.wal_truncated_bytes(), 17);
+    assert!(!resumed.loaded_index_from_disk());
+    assert!(fs::metadata(&wal_path).expect("wal len").len() > paused_valid_len);
     assert_eq!(resumed.epoch(), 1);
+    assert_eq!(resumed.meta().plan_fingerprint, plan_fp);
+    assert_eq!(resumed.meta().started_at_ns, started_at_ns);
     let resume_state = resumed.export_resume_state();
     assert_eq!(resume_state.epoch, 1);
     assert_eq!(resume_state.plan_fingerprint, plan_fp);
@@ -332,7 +357,6 @@ fn multithreaded_resume_giant_file_remediation_and_corrupt_wal_tail() {
     drop(resumed);
 
     // Append 17 corrupt bytes to ledger/wal.seg and delete index/
-    let wal_path = scan_dir.join("ledger").join("wal.seg");
     let valid_len_before = fs::metadata(&wal_path).expect("wal metadata").len();
     let mut wal_file = OpenOptions::new()
         .append(true)
@@ -353,22 +377,17 @@ fn multithreaded_resume_giant_file_remediation_and_corrupt_wal_tail() {
         fs::metadata(&wal_path).expect("wal len").len(),
         valid_len_before + 17
     );
-    drop(ro);
+    assert_eq!(ro.meta().plan_fingerprint, plan_fp);
+    assert_eq!(ro.meta().started_at_ns, started_at_ns);
 
-    let repaired = ScanStore::open_for_resume(&scan_dir, make_governor(8 * MIB))
-        .expect("open_for_resume truncates tail");
-    assert_eq!(repaired.wal_truncated_bytes(), 17);
-    assert_eq!(repaired.meta().plan_fingerprint, plan_fp);
-    assert_eq!(repaired.meta().started_at_ns, started_at_ns);
-
-    let rems = repaired.remediation_events();
+    let rems = ro.remediation_events();
     assert_eq!(rems.len(), 1);
     assert_eq!(rems[0].object_id, giant_id);
     assert_eq!(rems[0].source_uri, giant_uri);
     assert_eq!(rems[0].new_fingerprint, new_fp);
     assert_eq!(rems[0].replaced_count, 6);
 
-    let wal_recs = repaired.wal_records().expect("wal records");
+    let wal_recs = ro.wal_records().expect("wal records");
     let has_giant_ckpt = wal_recs.iter().any(|r| match r {
         WalRecord::ObjectCheckpoint { summary, occ_refs } if summary.object_id == giant_id => {
             occ_refs
@@ -383,14 +402,26 @@ fn multithreaded_resume_giant_file_remediation_and_corrupt_wal_tail() {
         has_giant_ckpt,
         "ObjectCheckpoint must preserve occ_refs from epochs 0 and 1"
     );
-    assert_eq!(
-        repaired.read_object_findings(giant_id).expect("read").len(),
-        6
-    );
-    drop(repaired);
+    assert_eq!(ro.read_object_findings(giant_id).expect("read").len(), 6);
+    drop(ro);
 
-    let ro_after = ScanStore::open_readonly(&scan_dir).expect("open_readonly after repair");
-    assert_eq!(ro_after.wal_truncated_bytes(), 0);
+    let err = ScanStore::open_for_resume(&scan_dir, make_governor(8 * MIB))
+        .expect_err("open_for_resume after Completed must fail");
+    assert_eq!(
+        err,
+        SinkError::InvalidStateTransition {
+            from: ScanLifecycleState::Completed,
+            to: ScanLifecycleState::Resumed { epoch: 2 },
+        }
+    );
+    assert_eq!(
+        fs::metadata(&wal_path).expect("wal len unchanged").len(),
+        valid_len_before + 17,
+        "rejected open_for_resume must not truncate WAL"
+    );
+    let meta_after = ScanMeta::read(&scan_dir).expect("read meta");
+    assert_eq!(meta_after.status, ScanLifecycleState::Completed);
+    assert_eq!(meta_after.epoch, 1);
 }
 
 #[test]
@@ -994,4 +1025,288 @@ fn wal_writer_rejects_frame_exceeding_max_wal_frame_bytes() {
     let replay = WalReader::replay_readonly(&wal_path).expect("replay wal");
     assert_eq!(replay.records.len(), 1);
     assert_eq!(replay.truncated_bytes, 0);
+}
+
+#[test]
+fn scan_lock_created_with_metadata_and_blocks_concurrent_resume_until_close_or_drop() {
+    let tmp = TempDir::new().expect("tempdir");
+    let started_at_ns = 1_750_111_222_333;
+    let store = ScanStore::create(
+        tmp.path(),
+        make_config([0x33; 32], started_at_ns),
+        make_governor(4 * MIB),
+    )
+    .expect("create store");
+    let scan_dir = store.scan_dir().to_path_buf();
+    let scan_ulid = store.meta().scan_ulid;
+    let lock_path = scan_dir.join("scan.lock");
+    assert!(lock_path.is_file(), "scan.lock must exist after create");
+
+    let lock_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&lock_path).expect("read scan.lock"))
+            .expect("scan.lock must be valid JSON");
+    assert_eq!(
+        lock_json.get("pid").and_then(serde_json::Value::as_u64),
+        Some(u64::from(std::process::id()))
+    );
+    assert!(
+        lock_json
+            .get("hostname")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|h| !h.is_empty()),
+        "scan.lock must record non-empty hostname: {lock_json}"
+    );
+    assert_eq!(
+        lock_json
+            .get("started_at_ns")
+            .and_then(serde_json::Value::as_u64),
+        Some(started_at_ns)
+    );
+    assert_eq!(
+        lock_json.get("epoch").and_then(serde_json::Value::as_u64),
+        Some(0)
+    );
+
+    // Concurrent open_for_resume while create() store is active must fail with ScanAlreadyActive.
+    let err = ScanStore::open_for_resume(&scan_dir, make_governor(4 * MIB))
+        .expect_err("concurrent open_for_resume must fail");
+    assert_eq!(
+        err,
+        SinkError::ScanAlreadyActive {
+            scan_ulid: scan_ulid.clone(),
+        }
+    );
+
+    // Read-only access must remain non-blocking even while scan.lock is held.
+    let ro = ScanStore::open_readonly(&scan_dir).expect("open_readonly during active scan");
+    assert_eq!(ro.meta().scan_ulid, scan_ulid);
+    drop(ro);
+
+    // Explicit close() releases scan.lock even before store is dropped.
+    store.close();
+    let resumed =
+        ScanStore::open_for_resume(&scan_dir, make_governor(4 * MIB)).expect("resume after close");
+    assert_eq!(resumed.epoch(), 1);
+    drop(store);
+
+    let resumed_lock: serde_json::Value =
+        serde_json::from_slice(&fs::read(&lock_path).expect("read resumed scan.lock"))
+            .expect("resumed scan.lock JSON");
+    assert_eq!(
+        resumed_lock
+            .get("epoch")
+            .and_then(serde_json::Value::as_u64),
+        Some(1)
+    );
+
+    // Concurrent open_for_resume while resumed store is active must fail with ScanAlreadyActive.
+    let err2 = ScanStore::open_for_resume(&scan_dir, make_governor(4 * MIB))
+        .expect_err("concurrent open_for_resume on resumed store must fail");
+    assert_eq!(
+        err2,
+        SinkError::ScanAlreadyActive {
+            scan_ulid: scan_ulid.clone(),
+        }
+    );
+
+    // Dropping resumed store releases scan.lock for subsequent resume.
+    drop(resumed);
+    let resumed2 =
+        ScanStore::open_for_resume(&scan_dir, make_governor(4 * MIB)).expect("resume after drop");
+    assert_eq!(resumed2.epoch(), 2);
+    drop(resumed2);
+
+    // Missing scan_dir must fail with SinkError::Io without creating the directory.
+    let missing_dir = tmp.path().join("scans").join("01MISSINGSCANDIR0000000000");
+    let missing_err = ScanStore::open_for_resume(&missing_dir, make_governor(4 * MIB))
+        .expect_err("missing scan_dir must fail");
+    assert!(matches!(missing_err, SinkError::Io(_)));
+    assert!(!missing_dir.exists());
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn open_for_resume_fsm_matrix_enforces_allowed_and_terminal_states() {
+    use ads_sink::SourceCheckpoint;
+
+    let create_seeded_store = |root: &std::path::Path, targets: Vec<String>| -> ScanStore {
+        let mut cfg = make_config([0x5A; 32], 1_750_200_000_000);
+        cfg.targets = targets;
+        let store = ScanStore::create(root, cfg, make_governor(4 * MIB)).expect("create store");
+        let mut w = store.open_worker_writer(0).expect("open w0");
+        let mut s1 = ObjectScanSummary::new(1, "file:///seeded.txt", ObjectStatus::Affected);
+        s1.occurrence_count = 1;
+        w.emit_batch(FindingBatch::new(
+            vec![make_finding(1, 0, 0, 0x71)],
+            vec![s1],
+            Vec::new(),
+        ))
+        .expect("emit seeded");
+        w.flush().expect("flush seeded");
+        drop(w);
+        store
+            .record_source_checkpoint(&SourceCheckpoint {
+                object_id: 2,
+                source_uri: String::from("s3://bucket/feed"),
+                epoch: 0,
+                cursor: String::from("cursor-e0"),
+            })
+            .expect("record source checkpoint");
+        store
+    };
+
+    // 1. Allowed: Paused, Interrupted, Failed, crashed Running, crashed Resumed -> Resumed { epoch + 1 }
+    for case in ["paused", "interrupted", "failed", "running", "resumed"] {
+        let tmp = TempDir::new().expect("tempdir");
+        let targets = vec![String::from("/data/root-a"), String::from("/data/root-b")];
+        let store = create_seeded_store(tmp.path(), targets.clone());
+        let scan_dir = store.scan_dir().to_path_buf();
+
+        let expected_next_epoch = match case {
+            "paused" => {
+                store
+                    .record_state_transition(ScanLifecycleState::Paused { epoch: 0 })
+                    .expect("pause");
+                drop(store);
+                1
+            }
+            "interrupted" => {
+                store
+                    .record_state_transition(ScanLifecycleState::Interrupted { epoch: 0 })
+                    .expect("interrupt");
+                drop(store);
+                1
+            }
+            "failed" => {
+                store
+                    .record_giant_file_checkpoint(&GiantFileCheckpoint {
+                        object_id: 99,
+                        source_uri: String::from("file:///uncommitted_giant.bin"),
+                        source_fingerprint: None,
+                        watermark_byte: MIB,
+                        total_bytes: 8 * MIB,
+                        findings_count: 1,
+                        epoch: 0,
+                    })
+                    .expect("record giant cp");
+                store
+                    .record_state_transition_at(ScanLifecycleState::Failed, 9_999_999_000)
+                    .expect("fail");
+                let failed_meta = ScanMeta::read(&scan_dir).expect("read failed meta");
+                assert_eq!(failed_meta.status, ScanLifecycleState::Failed);
+                assert_eq!(failed_meta.finished_at_ns, Some(9_999_999_000));
+                drop(store);
+                1
+            }
+            "running" => {
+                assert_eq!(store.meta().status, ScanLifecycleState::Running);
+                drop(store);
+                1
+            }
+            "resumed" => {
+                drop(store);
+                let ep1 = ScanStore::open_for_resume(&scan_dir, make_governor(4 * MIB))
+                    .expect("first resume");
+                assert_eq!(ep1.meta().status, ScanLifecycleState::Resumed { epoch: 1 });
+                ep1.record_source_checkpoint(&SourceCheckpoint {
+                    object_id: 3,
+                    source_uri: String::from("s3://bucket/feed"),
+                    epoch: 1,
+                    cursor: String::from("cursor-e1"),
+                })
+                .expect("update source checkpoint in e1");
+                ep1.record_giant_file_checkpoint(&GiantFileCheckpoint {
+                    object_id: 99,
+                    source_uri: String::from("file:///crashed_resumed_giant.bin"),
+                    source_fingerprint: None,
+                    watermark_byte: MIB,
+                    total_bytes: 8 * MIB,
+                    findings_count: 1,
+                    epoch: 1,
+                })
+                .expect("record uncommitted giant cp in e1");
+                drop(ep1);
+                2
+            }
+            _ => unreachable!(),
+        };
+
+        let resumed =
+            ScanStore::open_for_resume(&scan_dir, make_governor(4 * MIB)).expect("resume allowed");
+        let meta = resumed.meta();
+        assert_eq!(meta.epoch, expected_next_epoch, "case={case}");
+        assert_eq!(
+            meta.status,
+            ScanLifecycleState::Resumed {
+                epoch: expected_next_epoch
+            },
+            "case={case}"
+        );
+        assert_eq!(meta.finished_at_ns, None, "case={case}");
+        assert_eq!(meta.targets, targets, "case={case}");
+        let disk_meta = ScanMeta::read(&scan_dir).expect("read resumed disk meta");
+        assert_eq!(disk_meta, meta, "case={case}");
+
+        let rs = resumed.export_resume_state();
+        assert!(
+            rs.giant_checkpoints.is_empty(),
+            "unpaused giant checkpoint must be rolled back for case={case}"
+        );
+        assert_eq!(
+            rs.completed_uris.get("file:///seeded.txt"),
+            Some(&ObjectStatus::Affected),
+            "case={case}"
+        );
+        let expected_cursor = if case == "resumed" {
+            "cursor-e1"
+        } else {
+            "cursor-e0"
+        };
+        assert_eq!(
+            rs.source_checkpoints
+                .get("s3://bucket/feed")
+                .map(|cp| cp.cursor.as_str()),
+            Some(expected_cursor),
+            "case={case}"
+        );
+    }
+
+    // 2. Rejected terminal states: Completed and Cancelled -> InvalidStateTransition
+    for terminal in [ScanLifecycleState::Completed, ScanLifecycleState::Cancelled] {
+        let tmp = TempDir::new().expect("tempdir");
+        let store = create_seeded_store(tmp.path(), vec![String::from("/data/term")]);
+        let scan_dir = store.scan_dir().to_path_buf();
+        store
+            .record_state_transition_at(terminal, 7_777_777_000)
+            .expect("record terminal");
+        drop(store);
+
+        let wal_len_before = fs::metadata(scan_dir.join("ledger").join("wal.seg"))
+            .expect("wal len")
+            .len();
+
+        for attempt in 0..2 {
+            let err = ScanStore::open_for_resume(&scan_dir, make_governor(4 * MIB))
+                .expect_err("terminal state must reject open_for_resume");
+            assert_eq!(
+                err,
+                SinkError::InvalidStateTransition {
+                    from: terminal,
+                    to: ScanLifecycleState::Resumed { epoch: 1 },
+                },
+                "terminal={terminal:?} attempt={attempt} (lock must be released on failure)"
+            );
+        }
+
+        let meta_after = ScanMeta::read(&scan_dir).expect("read meta after rejection");
+        assert_eq!(meta_after.status, terminal);
+        assert_eq!(meta_after.epoch, 0);
+        assert_eq!(meta_after.finished_at_ns, Some(7_777_777_000));
+        assert_eq!(
+            fs::metadata(scan_dir.join("ledger").join("wal.seg"))
+                .expect("wal len after")
+                .len(),
+            wal_len_before
+        );
+    }
 }

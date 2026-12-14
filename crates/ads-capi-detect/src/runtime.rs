@@ -7,7 +7,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::sync::Arc;
 
-use ads_mask::{MaskConfig, mask_str};
+use ads_mask::{MaskConfig, mask_str, mask_str_with_label};
 use ads_pack::{Pack, PackError, PackLoadLimits, TrustStore};
 use ads_pattern::{Dialect, PatternError};
 use ads_types::DetectorId;
@@ -87,6 +87,9 @@ pub const ADS_USER_SIG_BOUNDARY_WHOLE_WORD: u32 = 2;
 pub const ADS_USER_SIG_CASE_INSENSITIVE: u32 = 1 << 0;
 /// Detector metadata flag: bare L0 pattern alone requires external context/syntax.
 pub const ADS_META_REQUIRES_CONTEXT: u32 = 1 << 0;
+
+/// Masking strategy: replace non-empty values with `[REDACTED]` or `[<UPPER_SNAKE_KEY>]`.
+pub const ADS_MASK_REDACT_LABEL: u32 = 5;
 
 /// Borrowed byte slice (`ads_slice_t`).
 #[repr(C)]
@@ -280,14 +283,14 @@ fn sanitize_c_utf8(msg: &str) -> Vec<u8> {
 /// Records an error diagnostic in the current thread's TLS slot.
 pub fn set_last_error(msg: &str) {
     let bytes = sanitize_c_utf8(msg);
-    LAST_ERROR_TLS.with(|slot| {
+    let _ = LAST_ERROR_TLS.try_with(|slot| {
         *slot.borrow_mut() = Some(bytes);
     });
 }
 
 /// Clears the current thread's TLS error slot.
 pub fn clear_last_error() {
-    LAST_ERROR_TLS.with(|slot| {
+    let _ = LAST_ERROR_TLS.try_with(|slot| {
         *slot.borrow_mut() = None;
     });
 }
@@ -472,9 +475,7 @@ pub unsafe fn last_error_message_impl(
             return ADS_ERR_INVALID_ARGUMENT;
         }
 
-        LAST_ERROR_TLS.with(|slot| {
-            let borrowed = slot.borrow();
-            let msg = borrowed.as_deref().unwrap_or(&[]);
+        let write_msg = |msg: &[u8]| -> ads_status_t {
             let required = msg.len().saturating_add(1);
 
             // SAFETY: `out_len` was checked non-null.
@@ -494,7 +495,15 @@ pub unsafe fn last_error_message_impl(
                 *out_buf.add(msg.len()) = 0;
             }
             ADS_OK
-        })
+        };
+
+        LAST_ERROR_TLS
+            .try_with(|slot| {
+                let borrowed = slot.borrow();
+                let msg = borrowed.as_deref().unwrap_or(&[]);
+                write_msg(msg)
+            })
+            .unwrap_or_else(|_| write_msg(&[]))
     })) {
         Ok(status) => status,
         Err(_) => ADS_ERR_INTERNAL_PANIC,
@@ -922,6 +931,17 @@ pub unsafe fn refine_span_impl(
     let det = lookup_pack_detector(pack_ref, detector_id)?;
 
     let (val_start, val_end) = if flags == 0 {
+        if let Some(linear) = det.pattern.as_linear()
+            && !linear.is_anchored_match(&text[raw_start..raw_end])
+        {
+            return Err(FfiError::new(
+                ADS_ERR_BOUNDARY_MISMATCH,
+                format!(
+                    "span [{raw_start}, {raw_end}) did not match detector '{}'",
+                    det.key
+                ),
+            ));
+        }
         (raw_start, raw_end)
     } else {
         let Some(linear) = det.pattern.as_linear() else {
@@ -1150,7 +1170,7 @@ pub unsafe fn mask_detector_impl(
     // SAFETY: `pack` checked non-null.
     let pack_ref = unsafe { &*pack };
     let det = lookup_pack_detector(pack_ref, detector_id)?;
-    let masked = mask_str(val, &det.mask_default);
+    let masked = mask_str_with_label(val, &det.mask_default, &det.key);
     // SAFETY: Output buffer arguments validated above.
     unsafe { write_bytes_out(masked.as_bytes(), out_buf, out_cap, out_len) }
 }
@@ -1162,4 +1182,105 @@ pub fn test_trigger_panic_impl() -> ads_status_t {
     ffi_guard(|| -> Result<(), FfiError> {
         panic!("intentional FFI test panic triggered via ads_test_trigger_panic");
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+
+    struct TlsTeardownProbe {
+        saw_destroyed_tls: Arc<AtomicBool>,
+    }
+
+    impl Drop for TlsTeardownProbe {
+        #[allow(unsafe_code)]
+        fn drop(&mut self) {
+            let destroyed = LAST_ERROR_TLS.try_with(|_| ()).is_err();
+            if destroyed {
+                self.saw_destroyed_tls.store(true, Ordering::SeqCst);
+            }
+
+            set_last_error("teardown error");
+            clear_last_error();
+
+            let err_rc = ffi_guard(|| Err(FfiError::invalid_arg("teardown ffi err")));
+            assert_eq!(err_rc, ADS_ERR_INVALID_ARGUMENT);
+
+            let panic_rc = ffi_guard(|| -> Result<(), FfiError> {
+                panic!("teardown panic");
+            });
+            assert_eq!(panic_rc, ADS_ERR_INTERNAL_PANIC);
+
+            let ok_rc = ffi_guard(|| Ok(()));
+            assert_eq!(ok_rc, ADS_OK);
+
+            let mut out_len = 0usize;
+            // SAFETY: Valid pointer to `out_len` with zero-capacity output buffer.
+            let small_rc = unsafe { last_error_message_impl(ptr::null_mut(), 0, &raw mut out_len) };
+            assert_eq!(small_rc, ADS_ERR_BUFFER_TOO_SMALL);
+            assert_eq!(out_len, 1);
+
+            let mut buf = [0xAAu8; 8];
+            let mut written = 0usize;
+            // SAFETY: Valid pointers for `buf` and `written`.
+            let msg_rc =
+                unsafe { last_error_message_impl(buf.as_mut_ptr(), buf.len(), &raw mut written) };
+            assert_eq!(msg_rc, ADS_OK);
+            assert_eq!(written, 1);
+            assert_eq!(buf[0], 0);
+
+            if destroyed {
+                set_last_error("after destroyed");
+                // SAFETY: Valid pointer to `out_len` with zero-capacity output buffer.
+                let after_small_rc =
+                    unsafe { last_error_message_impl(ptr::null_mut(), 0, &raw mut out_len) };
+                assert_eq!(after_small_rc, ADS_ERR_BUFFER_TOO_SMALL);
+                assert_eq!(out_len, 1);
+
+                buf = [0xBBu8; 8];
+                // SAFETY: Valid pointers for `buf` and `written`.
+                let after_msg_rc = unsafe {
+                    last_error_message_impl(buf.as_mut_ptr(), buf.len(), &raw mut written)
+                };
+                assert_eq!(after_msg_rc, ADS_OK);
+                assert_eq!(written, 1);
+                assert_eq!(buf[0], 0);
+            }
+        }
+    }
+
+    #[test]
+    fn tls_teardown_is_safe_without_panic_or_abort() {
+        let saw_destroyed = Arc::new(AtomicBool::new(false));
+        let saw_destroyed_thread = Arc::clone(&saw_destroyed);
+
+        std::thread::spawn(move || {
+            thread_local! {
+                static PROBE_BEFORE: RefCell<Option<TlsTeardownProbe>> = const { RefCell::new(None) };
+                static PROBE_AFTER: RefCell<Option<TlsTeardownProbe>> = const { RefCell::new(None) };
+            }
+
+            PROBE_BEFORE.with(|slot| {
+                *slot.borrow_mut() = Some(TlsTeardownProbe {
+                    saw_destroyed_tls: Arc::clone(&saw_destroyed_thread),
+                });
+            });
+            set_last_error("seed LAST_ERROR_TLS");
+            PROBE_AFTER.with(|slot| {
+                *slot.borrow_mut() = Some(TlsTeardownProbe {
+                    saw_destroyed_tls: saw_destroyed_thread,
+                });
+            });
+        })
+        .join()
+        .expect("worker thread must finish cleanly without panic");
+
+        assert!(
+            saw_destroyed.load(Ordering::SeqCst),
+            "at least one TLS destructor must run after LAST_ERROR_TLS is destroyed"
+        );
+    }
 }

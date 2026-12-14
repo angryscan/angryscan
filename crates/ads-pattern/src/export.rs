@@ -38,7 +38,16 @@ fn write_expr(
 ) -> Result<(), PatternError> {
     match expr {
         Expr::Empty => {}
-        Expr::Literal(ch) => write_escaped_literal(*ch, dialect, out),
+        Expr::Literal(ch) => {
+            if case_insensitive && ch.is_ascii_alphabetic() {
+                out.push('[');
+                out.push(ch.to_ascii_uppercase());
+                out.push(ch.to_ascii_lowercase());
+                out.push(']');
+            } else {
+                write_escaped_literal(*ch, dialect, out);
+            }
+        }
         Expr::Dot => {
             if dialect == Dialect::PostgreSQL {
                 out.push_str(r"[^\n]");
@@ -82,17 +91,7 @@ fn write_expr(
             case_insensitive: inner_ci,
             inner,
         } => {
-            if *inner_ci && dialect == Dialect::PostgreSQL {
-                return Err(PatternError::UnsupportedInDialect {
-                    dialect,
-                    feature: String::from("(?i:...)"),
-                });
-            }
-            if *inner_ci {
-                out.push_str("(?i:");
-            } else {
-                out.push_str("(?:");
-            }
+            out.push_str("(?:");
             write_expr(inner, dialect, case_insensitive || *inner_ci, out)?;
             out.push(')');
         }
@@ -167,7 +166,7 @@ fn write_char_class(
             out.push('^');
         }
         for item in &class.items {
-            write_class_item(item, dialect, out);
+            write_class_item(item, dialect, case_insensitive, out);
         }
         out.push(']');
         return Ok(());
@@ -212,7 +211,7 @@ fn write_char_class(
     if !normal_items.is_empty() {
         out.push('[');
         for item in normal_items {
-            write_class_item(item, dialect, out);
+            write_class_item(item, dialect, case_insensitive, out);
         }
         out.push(']');
         first_branch = false;
@@ -228,13 +227,23 @@ fn write_char_class(
     Ok(())
 }
 
-fn write_class_item(item: &ClassItem, dialect: Dialect, out: &mut String) {
+fn write_class_item(item: &ClassItem, dialect: Dialect, case_insensitive: bool, out: &mut String) {
     match item {
-        ClassItem::Char(ch) => write_escaped_class_char(*ch, dialect, out),
+        ClassItem::Char(ch) => {
+            if case_insensitive && ch.is_ascii_alphabetic() {
+                out.push(ch.to_ascii_uppercase());
+                out.push(ch.to_ascii_lowercase());
+            } else {
+                write_escaped_class_char(*ch, dialect, out);
+            }
+        }
         ClassItem::Range(start, end) => {
             write_escaped_class_char(*start, dialect, out);
             out.push('-');
             write_escaped_class_char(*end, dialect, out);
+            if case_insensitive {
+                write_flipped_ascii_ranges(*start, *end, out);
+            }
         }
         ClassItem::Shorthand(Shorthand::Digit) => out.push_str("0-9"),
         ClassItem::Shorthand(Shorthand::Word) => out.push_str("A-Za-z0-9_"),
@@ -243,6 +252,43 @@ fn write_class_item(item: &ClassItem, dialect: Dialect, out: &mut String) {
         ClassItem::Unicode { property, negated } => {
             let prefix = if *negated { "\\P" } else { "\\p" };
             let _ = write!(out, "{prefix}{{{}}}", property.canonical_name());
+        }
+    }
+}
+
+fn write_flipped_ascii_ranges(start: char, end: char, out: &mut String) {
+    let s = u32::from(start);
+    let e = u32::from(end);
+
+    let upper_lo = s.max(u32::from('A'));
+    let upper_hi = e.min(u32::from('Z'));
+    if upper_lo <= upper_hi {
+        let flipped_lo = upper_lo + 32;
+        let flipped_hi = upper_hi + 32;
+        if !(flipped_lo >= s && flipped_hi <= e) {
+            write_ascii_letter_range(flipped_lo, flipped_hi, out);
+        }
+    }
+
+    let lower_lo = s.max(u32::from('a'));
+    let lower_hi = e.min(u32::from('z'));
+    if lower_lo <= lower_hi {
+        let flipped_lo = lower_lo - 32;
+        let flipped_hi = lower_hi - 32;
+        if !(flipped_lo >= s && flipped_hi <= e) {
+            write_ascii_letter_range(flipped_lo, flipped_hi, out);
+        }
+    }
+}
+
+fn write_ascii_letter_range(lo: u32, hi: u32, out: &mut String) {
+    if let (Some(lo_ch), Some(hi_ch)) = (char::from_u32(lo), char::from_u32(hi)) {
+        out.push(lo_ch);
+        if hi > lo {
+            if hi > lo + 1 {
+                out.push('-');
+            }
+            out.push(hi_ch);
         }
     }
 }

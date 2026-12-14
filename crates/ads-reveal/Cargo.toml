@@ -47,7 +47,7 @@ windows-sys = { version = "0.61", features = [
 
 [dev-dependencies]
 ciborium = "0.2"
-ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "std", "zeroize"] }
+ed25519-dalek = { version = "3.0", default-features = false, features = ["fast", "zeroize"] }
 ruzstd = "0.9"
 semver = "1"
 

@@ -9,9 +9,10 @@ use std::time::Duration;
 use ads_config::{
     CONFIG_SCHEMA_VERSION, ConfigError, JobConfig, KeyProviderSetting, MaskConfig,
     MemoryProfileSetting, ReadPlanSetting, SCAN_INDEX_SCHEMA_VERSION, SCAN_META_SCHEMA_VERSION,
-    ScanIndexEntry, ScanProfileConfig, ScanProfileSetting, TargetPlatform, TrustConfig,
-    UserSigBoundarySetting, UserSignatureConfig, WorkspaceConfig, WorkspaceMode, WorkspacePaths,
-    WorkspaceStore, expand_tilde_with, validate_safe_id,
+    SCAN_SPEC_FILE_NAME, SCAN_SPEC_SCHEMA_VERSION, ScanIndexEntry, ScanPackSnapshot,
+    ScanProfileConfig, ScanProfileSetting, ScanSpec, ScanSpecSource, ScanTrigger, TargetPlatform,
+    TrustConfig, UserSigBoundarySetting, UserSignatureConfig, WorkspaceConfig, WorkspaceMode,
+    WorkspacePaths, WorkspaceStore, expand_tilde_with, validate_safe_id,
 };
 use ads_detect::{ScanProfile, UserSigBoundary};
 use ads_mem::MemoryProfile;
@@ -1126,4 +1127,208 @@ fn rebuild_scan_index_ignores_renamed_or_backup_scan_directories() {
     assert_eq!(rebuilt.entries[0].scan_ulid, ulid);
     assert_eq!(rebuilt.entries[0].status, ScanLifecycleState::Completed);
     assert_eq!(rebuilt.entries[0].started_at_ns, 200);
+}
+
+#[test]
+fn scan_spec_round_trip_all_source_variants_and_persistence() {
+    let temp = TempDir::new().expect("temp dir");
+    let store = WorkspaceStore::portable(temp.path());
+    store.init_dirs().expect("init dirs");
+
+    assert_eq!(SCAN_SPEC_SCHEMA_VERSION, 1);
+    assert_eq!(SCAN_SPEC_FILE_NAME, "scan_spec.json");
+
+    let sources = [
+        ScanSpecSource::Fs {
+            roots: vec![PathBuf::from("/data/a"), PathBuf::from("/data/b")],
+            include_globs: vec![String::from("*.txt"), String::from("**/*.csv")],
+            exclude_globs: vec![String::from("ignored/**")],
+            min_file_size_bytes: Some(128),
+            max_file_size_bytes: Some(1_048_576),
+            follow_symlinks: true,
+            one_file_system: true,
+        },
+        ScanSpecSource::Stdin,
+        ScanSpecSource::Custom {
+            targets: vec![String::from("custom://stream-1")],
+        },
+        ScanSpecSource::Connector {
+            plugin_id: String::from("ads.connector.s3"),
+            connection_id: String::from("prod-bucket"),
+            config_redacted: serde_json::json!({
+                "bucket": "corp-pii",
+                "secret_key": "[REDACTED]"
+            }),
+        },
+    ];
+
+    for (idx, source) in sources.into_iter().enumerate() {
+        let ulid = format!("01ARZ3NDEKTSV4RRFFQ69G5SP{idx}");
+        let spec = ScanSpec {
+            schema_version: SCAN_SPEC_SCHEMA_VERSION,
+            source,
+            profile_snapshot: ScanProfileConfig {
+                id: String::from("strict"),
+                store_context_radius: Some(48),
+                stall_timeout_secs: Some(15),
+                ..ScanProfileConfig::default()
+            },
+            packs_snapshot: vec![ScanPackSnapshot {
+                id: String::from("pack.ru.pii"),
+                version: String::from("1.2.3"),
+                digest_sha256: "ab".repeat(32),
+                trusted: true,
+            }],
+            untrusted_packs_allowed: false,
+            read_plan: ReadPlan::FastScan {
+                seed: 7,
+                num_windows: 8,
+                window_size: 4096,
+            },
+            include_raw_values: true,
+            store_context_radius: Some(64),
+            object_stall_timeout_secs: Some(30),
+            distinct_spill_threshold_bytes: 2 * 1024 * 1024,
+            job_id: Some(String::from("nightly-job")),
+            trigger: ScanTrigger::Scheduled {
+                schedule_id: String::from("daily-0300"),
+            },
+        };
+
+        let expected_path = store.paths().scan_spec_file(&ulid).expect("scan_spec_file");
+        assert_eq!(
+            expected_path,
+            store
+                .paths()
+                .scans_dir()
+                .join(&ulid)
+                .join(SCAN_SPEC_FILE_NAME)
+        );
+        assert!(
+            store
+                .try_load_scan_spec(&ulid)
+                .expect("try_load missing")
+                .is_none()
+        );
+
+        store.save_scan_spec(&ulid, &spec).expect("save_scan_spec");
+        assert!(expected_path.is_file());
+
+        let loaded = store.load_scan_spec(&ulid).expect("load_scan_spec");
+        assert_eq!(loaded, spec);
+        let try_loaded = store
+            .try_load_scan_spec(&ulid)
+            .expect("try_load_scan_spec")
+            .expect("present");
+        assert_eq!(try_loaded, spec);
+    }
+}
+
+#[test]
+fn scan_spec_rejects_unsupported_schema_version_and_path_traversal() {
+    let temp = TempDir::new().expect("temp dir");
+    let store = WorkspaceStore::portable(temp.path());
+    store.init_dirs().expect("init dirs");
+
+    for bad_ulid in ["", "../escape", "a/b", "a\\b", ".hidden", "scan.toml"] {
+        assert!(matches!(
+            store.paths().scan_spec_file(bad_ulid),
+            Err(ConfigError::InvalidId { .. })
+        ));
+        assert!(matches!(
+            store.load_scan_spec(bad_ulid),
+            Err(ConfigError::InvalidId { .. })
+        ));
+        assert!(matches!(
+            store.try_load_scan_spec(bad_ulid),
+            Err(ConfigError::InvalidId { .. })
+        ));
+        let dummy = ScanSpec {
+            schema_version: SCAN_SPEC_SCHEMA_VERSION,
+            source: ScanSpecSource::Stdin,
+            profile_snapshot: ScanProfileConfig::default(),
+            packs_snapshot: Vec::new(),
+            untrusted_packs_allowed: false,
+            read_plan: ReadPlan::Full,
+            include_raw_values: false,
+            store_context_radius: None,
+            object_stall_timeout_secs: None,
+            distinct_spill_threshold_bytes: 1_048_576,
+            job_id: None,
+            trigger: ScanTrigger::Manual,
+        };
+        assert!(matches!(
+            store.save_scan_spec(bad_ulid, &dummy),
+            Err(ConfigError::InvalidId { .. })
+        ));
+    }
+
+    let ulid = "01ARZ3NDEKTSV4RRFFQ69G5VER";
+    let spec_path = store.paths().scan_spec_file(ulid).expect("spec path");
+    fs::create_dir_all(spec_path.parent().expect("parent")).expect("mkdir scan");
+    let bad_spec = ScanSpec {
+        schema_version: 99,
+        source: ScanSpecSource::Stdin,
+        profile_snapshot: ScanProfileConfig::default(),
+        packs_snapshot: Vec::new(),
+        untrusted_packs_allowed: false,
+        read_plan: ReadPlan::Full,
+        include_raw_values: false,
+        store_context_radius: None,
+        object_stall_timeout_secs: None,
+        distinct_spill_threshold_bytes: 1_048_576,
+        job_id: None,
+        trigger: ScanTrigger::Manual,
+    };
+    fs::write(
+        &spec_path,
+        serde_json::to_vec_pretty(&bad_spec).expect("serialize bad spec"),
+    )
+    .expect("write bad spec");
+
+    assert!(matches!(
+        store.load_scan_spec(ulid),
+        Err(ConfigError::UnsupportedSchemaVersion {
+            expected: 1,
+            actual: 99,
+            ..
+        })
+    ));
+    assert!(matches!(
+        store.try_load_scan_spec(ulid),
+        Err(ConfigError::UnsupportedSchemaVersion {
+            expected: 1,
+            actual: 99,
+            ..
+        })
+    ));
+    assert!(matches!(
+        store.save_scan_spec(ulid, &bad_spec),
+        Err(ConfigError::UnsupportedSchemaVersion {
+            expected: 1,
+            actual: 99,
+            ..
+        })
+    ));
+
+    // Future schema_version with breaking/missing v1 fields must return UnsupportedSchemaVersion, not JsonParse.
+    let future_ulid = "01ARZ3NDEKTSV4RRFFQ69G5V2B";
+    let future_path = store
+        .paths()
+        .scan_spec_file(future_ulid)
+        .expect("future path");
+    fs::create_dir_all(future_path.parent().expect("parent")).expect("mkdir future");
+    fs::write(
+        &future_path,
+        br#"{"schema_version": 2, "breaking_future_field": true}"#,
+    )
+    .expect("write future spec");
+    assert!(matches!(
+        store.load_scan_spec(future_ulid),
+        Err(ConfigError::UnsupportedSchemaVersion {
+            expected: 1,
+            actual: 2,
+            ..
+        })
+    ));
 }

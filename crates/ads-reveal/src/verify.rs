@@ -207,6 +207,14 @@ impl ResolvedCatalogRule<'_> {
             Self::UserSignature(sig) => sig.mask_default,
         }
     }
+
+    #[must_use]
+    pub(crate) fn detector_key(&self) -> &str {
+        match self {
+            Self::Detector { detector, .. } => detector.key.as_str(),
+            Self::UserSignature(sig) => sig.key.as_str(),
+        }
+    }
 }
 
 pub(crate) fn lookup_catalog_rule<'a>(

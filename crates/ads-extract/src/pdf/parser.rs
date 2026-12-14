@@ -2,12 +2,13 @@
 //! `FlateDecode` + PNG predictor decompression.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{self, Read};
+use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use ads_mem::QuotaError;
+use ads_mem::{BufferLease, PoolError, PoolKind, QuotaError};
 use flate2::read::ZlibDecoder;
 
 use crate::archive::{ContainerQuotaState, QuotaLimitedReader, materialize_bounded_stream};
@@ -23,10 +24,12 @@ const MAX_OBJ_WINDOW: usize = 4 * 1024 * 1024;
 const MAX_PREV_CHAIN: usize = 128;
 const MAX_REF_DEPTH: usize = 32;
 const MAX_PARSE_DEPTH: usize = 64;
-const DECOMPRESS_CHUNK_BYTES: usize = 32 * 1024;
+const DECOMPRESS_CHUNK_BYTES: usize = 8 * 1024;
 const MAX_XREF_ROWS: usize = 4_000_000;
 const MAX_OBJSTM_ENTRIES: usize = 500_000;
 const MAX_OBJSTM_NESTING: usize = 8;
+const MAX_OBJSTM_CACHE_ENTRIES: usize = 32;
+const MAX_OBJSTM_CACHE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_FILTER_CHAIN_LEN: usize = 8;
 
 /// Internal error distinguishing cooperative Tier-2 escalation from hard extraction errors.
@@ -240,6 +243,15 @@ impl PdfObj {
         }
     }
 
+    #[allow(clippy::cast_precision_loss)]
+    pub(crate) fn as_number(&self) -> Option<f64> {
+        match self {
+            Self::Int(v) => Some(*v as f64),
+            Self::Real(v) => Some(*v),
+            _ => None,
+        }
+    }
+
     pub(crate) fn as_bytes(&self) -> Option<&[u8]> {
         match self {
             Self::String(s) => Some(s),
@@ -266,12 +278,286 @@ enum XrefEntry {
     Compressed { obj_stm_num: u32, index: u32 },
 }
 
+/// Decompressed stream bytes backed by `PoolKind::ContainerState` [`BufferLease`]s.
+pub(crate) struct LeasedBytes {
+    data: Vec<u8>,
+    _leases: Vec<BufferLease>,
+}
+
+impl LeasedBytes {
+    fn empty() -> Self {
+        Self {
+            data: Vec::new(),
+            _leases: Vec::new(),
+        }
+    }
+}
+
+impl Deref for LeasedBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+struct CachedObjStm {
+    objects: HashMap<u32, PdfObj>,
+    bytes: usize,
+    _leases: Vec<BufferLease>,
+}
+
+struct ObjStmLruCache {
+    entries: HashMap<u32, CachedObjStm>,
+    order: VecDeque<u32>,
+    total_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl ObjStmLruCache {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            total_bytes: 0,
+            max_entries,
+            max_bytes,
+        }
+    }
+
+    fn get(&mut self, obj_stm_num: u32) -> Option<&HashMap<u32, PdfObj>> {
+        if !self.entries.contains_key(&obj_stm_num) {
+            return None;
+        }
+        self.order.retain(|&id| id != obj_stm_num);
+        self.order.push_back(obj_stm_num);
+        self.entries.get(&obj_stm_num).map(|e| &e.objects)
+    }
+
+    fn evict_one(&mut self) -> bool {
+        while let Some(evict_id) = self.order.pop_front() {
+            if let Some(removed) = self.entries.remove(&evict_id) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn insert(
+        &mut self,
+        obj_stm_num: u32,
+        objects: HashMap<u32, PdfObj>,
+        bytes: usize,
+        leases: Vec<BufferLease>,
+    ) {
+        if self.max_entries == 0 || bytes > self.max_bytes {
+            return;
+        }
+        if let Some(old) = self.entries.remove(&obj_stm_num) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+            self.order.retain(|&id| id != obj_stm_num);
+        }
+        while (self.entries.len() >= self.max_entries
+            || self.total_bytes.saturating_add(bytes) > self.max_bytes)
+            && self.evict_one()
+        {}
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.order.push_back(obj_stm_num);
+        self.entries.insert(
+            obj_stm_num,
+            CachedObjStm {
+                objects,
+                bytes,
+                _leases: leases,
+            },
+        );
+    }
+}
+
+fn acquire_container_lease_with_cache(
+    objstm_cache: &mut ObjStmLruCache,
+    ctx: &ExtractContext<'_>,
+    bytes: u64,
+) -> Result<BufferLease, PdfFail> {
+    loop {
+        match ctx
+            .governor
+            .try_acquire_lease(PoolKind::ContainerState, bytes)
+        {
+            Ok(lease) => return Ok(lease),
+            Err(PoolError::PoolExhausted { .. }) if objstm_cache.evict_one() => {}
+            Err(err) => return Err(PdfFail::Hard(ExtractError::Pool(err))),
+        }
+    }
+}
+
+struct ParsedObjStm {
+    objects: HashMap<u32, PdfObj>,
+    bytes: usize,
+    leases: Vec<BufferLease>,
+}
+
+fn parse_objstm_header(
+    header_slice: &[u8],
+    count: usize,
+    ctx: &ExtractContext<'_>,
+) -> Result<Vec<(u32, usize)>, PdfFail> {
+    let mut header_pos = 0usize;
+    let mut pairs = Vec::with_capacity(count);
+    let mut prev_rel_off: Option<usize> = None;
+    for idx in 0..count {
+        if idx % 1024 == 0 {
+            ctx.check_cancelled()?;
+        }
+        let num = parse_u32_token(header_slice, &mut header_pos).ok_or_else(|| {
+            PdfFail::Escalate(EscalateReason::CorruptStructure(String::from(
+                "invalid /ObjStm object number",
+            )))
+        })?;
+        let rel_off = parse_usize_token(header_slice, &mut header_pos).ok_or_else(|| {
+            PdfFail::Escalate(EscalateReason::CorruptStructure(String::from(
+                "invalid /ObjStm object offset",
+            )))
+        })?;
+        if let Some(prev) = prev_rel_off
+            && rel_off <= prev
+        {
+            return Err(PdfFail::Escalate(EscalateReason::CorruptStructure(
+                String::from("non-increasing /ObjStm object offset"),
+            )));
+        }
+        prev_rel_off = Some(rel_off);
+        pairs.push((num, rel_off));
+    }
+    Ok(pairs)
+}
+
+fn parse_objstm_entries(
+    raw: &[u8],
+    count: usize,
+    first: usize,
+    objstm_cache: &mut ObjStmLruCache,
+    ctx: &ExtractContext<'_>,
+) -> Result<ParsedObjStm, PdfFail> {
+    if first > raw.len() {
+        return Err(PdfFail::Escalate(EscalateReason::CorruptStructure(
+            String::from("/ObjStm /First beyond decoded stream"),
+        )));
+    }
+    if count > first.saturating_add(1) / 3 {
+        return Err(PdfFail::Escalate(EscalateReason::CorruptStructure(
+            String::from("/ObjStm /N exceeds /First header capacity"),
+        )));
+    }
+
+    let pairs_bytes = count.saturating_mul(std::mem::size_of::<(u32, usize)>());
+    let pairs_lease = if pairs_bytes > 0 {
+        Some(acquire_container_lease_with_cache(
+            objstm_cache,
+            ctx,
+            u64::try_from(pairs_bytes).unwrap_or(u64::MAX),
+        )?)
+    } else {
+        None
+    };
+
+    let pairs = parse_objstm_header(&raw[..first], count, ctx)?;
+
+    let table_bytes = count
+        .saturating_mul(std::mem::size_of::<u32>() + std::mem::size_of::<PdfObj>() + 8)
+        .max(64);
+    let mut leases = vec![acquire_container_lease_with_cache(
+        objstm_cache,
+        ctx,
+        u64::try_from(table_bytes).unwrap_or(u64::MAX),
+    )?];
+    let mut total_bytes = table_bytes;
+    let mut leased_bytes = table_bytes;
+
+    let mut parsed_entries = HashMap::with_capacity(count);
+    let body = &raw[first..];
+    let mut next_min_off: Option<usize> = None;
+    for (idx, (num, rel_off)) in pairs.into_iter().enumerate() {
+        if idx % 256 == 0 {
+            ctx.check_cancelled()?;
+        }
+        if rel_off >= body.len() || next_min_off.is_some_and(|min_off| rel_off < min_off) {
+            return Err(PdfFail::Escalate(EscalateReason::CorruptStructure(
+                String::from("/ObjStm offset out of bounds or overlapping"),
+            )));
+        }
+        let mut pos = rel_off;
+        let parsed = parse_object(body, &mut pos, 0, 0, true).map_err(|_| {
+            PdfFail::Escalate(EscalateReason::CorruptStructure(String::from(
+                "corrupt object inside /ObjStm",
+            )))
+        })?;
+        next_min_off = Some(pos);
+
+        let obj_bytes = estimate_pdf_obj_bytes(&parsed);
+        total_bytes = total_bytes.saturating_add(obj_bytes);
+        let pending = total_bytes.saturating_sub(leased_bytes);
+        if pending >= 256 {
+            let lease = acquire_container_lease_with_cache(
+                objstm_cache,
+                ctx,
+                u64::try_from(pending).unwrap_or(u64::MAX),
+            )?;
+            let granted = usize::try_from(lease.bytes()).unwrap_or(usize::MAX);
+            leased_bytes = leased_bytes.saturating_add(granted);
+            leases.push(lease);
+        }
+        parsed_entries.insert(num, parsed);
+    }
+
+    drop(pairs_lease);
+    let remaining = total_bytes.saturating_sub(leased_bytes);
+    if remaining > 0 {
+        let lease = acquire_container_lease_with_cache(
+            objstm_cache,
+            ctx,
+            u64::try_from(remaining).unwrap_or(u64::MAX),
+        )?;
+        leases.push(lease);
+    }
+
+    Ok(ParsedObjStm {
+        objects: parsed_entries,
+        bytes: total_bytes,
+        leases,
+    })
+}
+
+fn estimate_pdf_obj_bytes(obj: &PdfObj) -> usize {
+    std::mem::size_of::<PdfObj>()
+        + match obj {
+            PdfObj::Null
+            | PdfObj::Bool(_)
+            | PdfObj::Int(_)
+            | PdfObj::Real(_)
+            | PdfObj::Ref(_, _) => 0,
+            PdfObj::Name(v) | PdfObj::String(v) => v.capacity(),
+            PdfObj::Array(arr) => {
+                arr.capacity() * std::mem::size_of::<PdfObj>()
+                    + arr.iter().map(estimate_pdf_obj_bytes).sum::<usize>()
+            }
+            PdfObj::Dict(d) | PdfObj::Stream { dict: d, .. } => d
+                .iter()
+                .map(|(k, v)| {
+                    k.capacity() + std::mem::size_of::<Vec<u8>>() + estimate_pdf_obj_bytes(v) + 48
+                })
+                .sum::<usize>(),
+        }
+}
+
 /// Open parsed PDF document supporting lazy indirect object resolution and stream decompression.
 pub(crate) struct PdfDocument<'src, 'a> {
     source: &'src PdfSource<'a>,
     xref: HashMap<u32, XrefEntry>,
     trailer: BTreeMap<Vec<u8>, PdfObj>,
-    objstm_cache: HashMap<u32, HashMap<u32, PdfObj>>,
+    objstm_cache: ObjStmLruCache,
     loading_objstms: HashSet<u32>,
 }
 
@@ -310,7 +596,7 @@ impl<'src, 'a> PdfDocument<'src, 'a> {
             source,
             xref: HashMap::new(),
             trailer: BTreeMap::new(),
-            objstm_cache: HashMap::new(),
+            objstm_cache: ObjStmLruCache::new(MAX_OBJSTM_CACHE_ENTRIES, MAX_OBJSTM_CACHE_BYTES),
             loading_objstms: HashSet::new(),
         };
 
@@ -613,15 +899,10 @@ impl<'src, 'a> PdfDocument<'src, 'a> {
                 Ok(obj)
             }
             XrefEntry::Compressed { obj_stm_num, .. } => {
-                if !self.objstm_cache.contains_key(&obj_stm_num) {
-                    self.load_objstm(obj_stm_num, quota, ctx)?;
+                if let Some(map) = self.objstm_cache.get(obj_stm_num) {
+                    return Ok(map.get(&obj_num).cloned().unwrap_or(PdfObj::Null));
                 }
-                let map = self.objstm_cache.get(&obj_stm_num).ok_or_else(|| {
-                    PdfFail::Escalate(EscalateReason::CorruptStructure(String::from(
-                        "missing ObjStm cache entry",
-                    )))
-                })?;
-                Ok(map.get(&obj_num).cloned().unwrap_or(PdfObj::Null))
+                self.load_objstm(obj_stm_num, obj_num, quota, ctx)
             }
         }
     }
@@ -629,9 +910,10 @@ impl<'src, 'a> PdfDocument<'src, 'a> {
     fn load_objstm(
         &mut self,
         obj_stm_num: u32,
+        target_obj_num: u32,
         quota: &ContainerQuotaState,
         ctx: &ExtractContext<'_>,
-    ) -> Result<(), PdfFail> {
+    ) -> Result<PdfObj, PdfFail> {
         if self.loading_objstms.contains(&obj_stm_num) {
             return Err(PdfFail::Escalate(EscalateReason::CorruptStructure(
                 String::from("cycle in /ObjStm loading"),
@@ -643,7 +925,7 @@ impl<'src, 'a> PdfDocument<'src, 'a> {
             )));
         }
         self.loading_objstms.insert(obj_stm_num);
-        let res = self.load_objstm_inner(obj_stm_num, quota, ctx);
+        let res = self.load_objstm_inner(obj_stm_num, target_obj_num, quota, ctx);
         self.loading_objstms.remove(&obj_stm_num);
         res
     }
@@ -651,9 +933,10 @@ impl<'src, 'a> PdfDocument<'src, 'a> {
     fn load_objstm_inner(
         &mut self,
         obj_stm_num: u32,
+        target_obj_num: u32,
         quota: &ContainerQuotaState,
         ctx: &ExtractContext<'_>,
-    ) -> Result<(), PdfFail> {
+    ) -> Result<PdfObj, PdfFail> {
         let Some(&XrefEntry::InUse { offset, .. }) = self.xref.get(&obj_stm_num) else {
             return Err(PdfFail::Escalate(EscalateReason::CorruptStructure(
                 String::from("/ObjStm must be uncompressed in xref"),
@@ -696,58 +979,19 @@ impl<'src, 'a> PdfDocument<'src, 'a> {
             )))
         })?;
 
-        let raw = self.decode_stream_bytes(&dict, data_offset, quota, ctx)?;
-        if first > raw.len() {
-            return Err(PdfFail::Escalate(EscalateReason::CorruptStructure(
-                String::from("/ObjStm /First beyond decoded stream"),
-            )));
-        }
+        let parsed = {
+            let raw = self.decode_stream_bytes(&dict, data_offset, quota, ctx)?;
+            parse_objstm_entries(&raw, count, first, &mut self.objstm_cache, ctx)?
+        };
 
-        if count > first.saturating_add(1) / 3 {
-            return Err(PdfFail::Escalate(EscalateReason::CorruptStructure(
-                String::from("/ObjStm /N exceeds /First header capacity"),
-            )));
-        }
-
-        let mut header_pos = 0usize;
-        let header_slice = &raw[..first];
-        let mut pairs = Vec::with_capacity(count);
-        for _ in 0..count {
-            let num = parse_u32_token(header_slice, &mut header_pos).ok_or_else(|| {
-                PdfFail::Escalate(EscalateReason::CorruptStructure(String::from(
-                    "invalid /ObjStm object number",
-                )))
-            })?;
-            let rel_off = parse_usize_token(header_slice, &mut header_pos).ok_or_else(|| {
-                PdfFail::Escalate(EscalateReason::CorruptStructure(String::from(
-                    "invalid /ObjStm object offset",
-                )))
-            })?;
-            pairs.push((num, rel_off));
-        }
-
-        let mut entries = HashMap::with_capacity(count);
-        let body = &raw[first..];
-        for (num, rel_off) in pairs {
-            if rel_off >= body.len() {
-                return Err(PdfFail::Escalate(EscalateReason::CorruptStructure(
-                    String::from("/ObjStm offset out of bounds"),
-                )));
-            }
-            let mut pos = rel_off;
-            match parse_object(body, &mut pos, 0, 0, true) {
-                Ok(parsed) => {
-                    entries.insert(num, parsed);
-                }
-                Err(_) => {
-                    return Err(PdfFail::Escalate(EscalateReason::CorruptStructure(
-                        String::from("corrupt object inside /ObjStm"),
-                    )));
-                }
-            }
-        }
-        self.objstm_cache.insert(obj_stm_num, entries);
-        Ok(())
+        let target_obj = parsed
+            .objects
+            .get(&target_obj_num)
+            .cloned()
+            .unwrap_or(PdfObj::Null);
+        self.objstm_cache
+            .insert(obj_stm_num, parsed.objects, parsed.bytes, parsed.leases);
+        Ok(target_obj)
     }
 
     fn parse_indirect_object_at(&self, offset: u64) -> Result<(u32, PdfObj), PdfFail> {
@@ -909,14 +1153,15 @@ impl<'src, 'a> PdfDocument<'src, 'a> {
         Ok(len)
     }
 
-    /// Decompresses and un-predicts a PDF stream strictly under `ContainerQuotaState`.
+    /// Decompresses and un-predicts a PDF stream strictly under `ContainerQuotaState`
+    /// and `PoolKind::ContainerState`.
     pub(crate) fn decode_stream_bytes(
         &mut self,
         dict: &BTreeMap<Vec<u8>, PdfObj>,
         data_offset: u64,
         quota: &ContainerQuotaState,
         ctx: &ExtractContext<'_>,
-    ) -> Result<Vec<u8>, PdfFail> {
+    ) -> Result<LeasedBytes, PdfFail> {
         let specs = self.validate_stream_filter(dict, quota, ctx)?;
         let raw_len = self.stream_byte_len(dict, quota, ctx)?;
         let slice_reader = PdfSliceReader::new(self.source, data_offset, raw_len)?;
@@ -935,7 +1180,7 @@ impl<'src, 'a> PdfDocument<'src, 'a> {
                 ctx.cancel,
                 Some(io_error),
             );
-            read_all_quota_limited(&mut limited, ctx)?
+            read_all_quota_limited(&mut limited, &mut self.objstm_cache, ctx)?
         } else {
             let zlib_dec = ZlibDecoder::new(slice_reader);
             let mut limited = QuotaLimitedReader::new(
@@ -949,38 +1194,39 @@ impl<'src, 'a> PdfDocument<'src, 'a> {
                 ctx.cancel,
                 Some(io_error),
             );
-            let mut decoded = read_all_quota_limited(&mut limited, ctx)?;
+            let mut decoded = read_all_quota_limited(&mut limited, &mut self.objstm_cache, ctx)?;
             if let Some(first_spec) = specs.first()
                 && let Some(parms) = first_spec.predictor
             {
-                decoded = apply_png_predictor(&decoded, parms)?;
+                decoded = apply_png_predictor(&decoded, parms, &mut self.objstm_cache, ctx)?;
             }
             for extra in specs.iter().skip(1) {
-                let extra_dec = ZlibDecoder::new(io::Cursor::new(&decoded));
-                let mut extra_limited = QuotaLimitedReader::new(
-                    extra_dec,
-                    Arc::new(AtomicU64::new(0)),
-                    0,
-                    ctx.depth,
-                    Arc::clone(&quota.session),
-                    quota.local_session(),
-                    Arc::clone(&quota.tripwire),
-                    ctx.cancel,
-                    None,
-                );
-                let next = read_all_quota_limited(&mut extra_limited, ctx)?;
-                decoded = if let Some(parms) = extra.predictor {
-                    apply_png_predictor(&next, parms)?
-                } else {
-                    next
+                let next = {
+                    let extra_dec = ZlibDecoder::new(io::Cursor::new(&*decoded));
+                    let mut extra_limited = QuotaLimitedReader::new(
+                        extra_dec,
+                        Arc::new(AtomicU64::new(0)),
+                        0,
+                        ctx.depth,
+                        Arc::clone(&quota.session),
+                        quota.local_session(),
+                        Arc::clone(&quota.tripwire),
+                        ctx.cancel,
+                        None,
+                    );
+                    read_all_quota_limited(&mut extra_limited, &mut self.objstm_cache, ctx)?
                 };
+                decoded = next;
+                if let Some(parms) = extra.predictor {
+                    decoded = apply_png_predictor(&decoded, parms, &mut self.objstm_cache, ctx)?;
+                }
             }
             decoded
         };
 
         // Ensure small streams also check max_expanded_bytes when zero bytes read.
         quota.tripwire.check()?;
-        bytes.shrink_to_fit();
+        bytes.data.shrink_to_fit();
         Ok(bytes)
     }
     fn parse_predictor_parms(
@@ -1079,9 +1325,14 @@ pub(crate) struct PngPredictorParms {
     pub(crate) bits_per_component: usize,
 }
 
-fn apply_png_predictor(data: &[u8], parms: PngPredictorParms) -> Result<Vec<u8>, PdfFail> {
+fn apply_png_predictor(
+    data: &[u8],
+    parms: PngPredictorParms,
+    objstm_cache: &mut ObjStmLruCache,
+    ctx: &ExtractContext<'_>,
+) -> Result<LeasedBytes, PdfFail> {
     if data.is_empty() {
-        return Ok(Vec::new());
+        return Ok(LeasedBytes::empty());
     }
     let bits_per_pixel = parms.colors.saturating_mul(parms.bits_per_component);
     let bpp = bits_per_pixel.div_ceil(8).max(1);
@@ -1098,7 +1349,23 @@ fn apply_png_predictor(data: &[u8], parms: PngPredictorParms) -> Result<Vec<u8>,
         )));
     }
     let row_count = data.len() / stride;
-    let mut out = Vec::with_capacity(row_count * row_bytes);
+    let out_bytes = row_count.checked_mul(row_bytes).ok_or_else(|| {
+        PdfFail::Escalate(EscalateReason::CorruptStructure(String::from(
+            "PNG predictor output overflow",
+        )))
+    })?;
+    let out_lease = acquire_container_lease_with_cache(
+        objstm_cache,
+        ctx,
+        u64::try_from(out_bytes).unwrap_or(u64::MAX),
+    )?;
+    let scratch_bytes = row_bytes.saturating_mul(2);
+    let _scratch_lease = acquire_container_lease_with_cache(
+        objstm_cache,
+        ctx,
+        u64::try_from(scratch_bytes).unwrap_or(u64::MAX),
+    )?;
+    let mut out = Vec::with_capacity(out_bytes);
     let mut prev = vec![0u8; row_bytes];
     let mut curr = vec![0u8; row_bytes];
 
@@ -1143,7 +1410,10 @@ fn apply_png_predictor(data: &[u8], parms: PngPredictorParms) -> Result<Vec<u8>,
         prev.copy_from_slice(&curr);
     }
 
-    Ok(out)
+    Ok(LeasedBytes {
+        data: out,
+        _leases: vec![out_lease],
+    })
 }
 
 #[inline]
@@ -1166,15 +1436,32 @@ fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
 
 fn read_all_quota_limited<R: Read>(
     reader: &mut QuotaLimitedReader<'_, R>,
+    objstm_cache: &mut ObjStmLruCache,
     ctx: &ExtractContext<'_>,
-) -> Result<Vec<u8>, PdfFail> {
+) -> Result<LeasedBytes, PdfFail> {
     let mut out = Vec::new();
-    let mut chunk = vec![0u8; DECOMPRESS_CHUNK_BYTES];
+    let mut leases = Vec::new();
+    let mut leased_bytes: u64 = 0;
+    let mut chunk = [0u8; DECOMPRESS_CHUNK_BYTES];
     loop {
         ctx.check_cancelled()?;
         match reader.read(&mut chunk) {
-            Ok(0) => return Ok(out),
-            Ok(n) => out.extend_from_slice(&chunk[..n]),
+            Ok(0) => {
+                return Ok(LeasedBytes {
+                    data: out,
+                    _leases: leases,
+                });
+            }
+            Ok(n) => {
+                let next_len = u64::try_from(out.len().saturating_add(n)).unwrap_or(u64::MAX);
+                if next_len > leased_bytes {
+                    let delta = next_len - leased_bytes;
+                    let lease = acquire_container_lease_with_cache(objstm_cache, ctx, delta)?;
+                    leased_bytes = leased_bytes.saturating_add(lease.bytes());
+                    leases.push(lease);
+                }
+                out.extend_from_slice(&chunk[..n]);
+            }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
             Err(err) => {
                 let mapped = reader.classify_error(&err);
@@ -1873,4 +2160,67 @@ pub(crate) fn decode_pdf_text_string(bytes: &[u8]) -> String {
         out.push(char::from(b));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use ads_mem::{MemoryGovernor, MemoryPlan, MemoryProfile, PoolCapacities, PoolKind};
+
+    use super::*;
+
+    fn test_gov(container_state_bytes: u64) -> Arc<MemoryGovernor> {
+        let plan = MemoryPlan {
+            profile: MemoryProfile::Balanced,
+            host_ram_bytes: 64 * 1024 * 1024,
+            cgroup_v2_max_bytes: None,
+            effective_ceiling_bytes: 64 * 1024 * 1024,
+            total_budget_bytes: 16 * 1024 * 1024,
+            pools: PoolCapacities {
+                compute_scratch: 1024 * 1024,
+                chunk_slab_arena: 1024 * 1024,
+                container_state: container_state_bytes,
+                findings_stream: 1024 * 1024,
+            },
+            io_threads: 1,
+            cpu_threads: 1,
+            container_admission_slots: 1,
+        };
+        Arc::new(MemoryGovernor::from_plan(plan))
+    }
+
+    #[test]
+    fn objstm_lru_cache_evicts_least_recently_used_and_releases_leases() {
+        let gov = test_gov(1024);
+        let ctx = ExtractContext::new(Arc::clone(&gov));
+        let mut cache = ObjStmLruCache::new(2, 1024);
+
+        let l1 = acquire_container_lease_with_cache(&mut cache, &ctx, 200).unwrap();
+        cache.insert(1, HashMap::new(), 200, vec![l1]);
+        let l2 = acquire_container_lease_with_cache(&mut cache, &ctx, 200).unwrap();
+        cache.insert(2, HashMap::new(), 200, vec![l2]);
+        assert_eq!(gov.pool_stats(PoolKind::ContainerState).used_bytes, 400);
+
+        // Touch entry 1 so entry 2 becomes LRU.
+        assert!(cache.get(1).is_some());
+
+        let l3 = acquire_container_lease_with_cache(&mut cache, &ctx, 200).unwrap();
+        cache.insert(3, HashMap::new(), 200, vec![l3]);
+
+        assert!(cache.get(1).is_some(), "recently used entry 1 must stay");
+        assert!(cache.get(2).is_none(), "LRU entry 2 must be evicted");
+        assert!(cache.get(3).is_some(), "newly inserted entry 3 must stay");
+        assert_eq!(gov.pool_stats(PoolKind::ContainerState).used_bytes, 400);
+
+        // Oversized entry exceeding max_bytes must not violate cache invariants.
+        let l_huge = acquire_container_lease_with_cache(&mut cache, &ctx, 1025);
+        assert!(l_huge.is_err());
+        let mut zero_cap_cache = ObjStmLruCache::new(0, 1024);
+        let l_zero = acquire_container_lease_with_cache(&mut zero_cap_cache, &ctx, 100).unwrap();
+        zero_cap_cache.insert(99, HashMap::new(), 100, vec![l_zero]);
+        assert!(zero_cap_cache.get(99).is_none());
+        assert_eq!(gov.pool_stats(PoolKind::ContainerState).used_bytes, 400);
+
+        drop(cache);
+        assert_eq!(gov.pool_stats(PoolKind::ContainerState).used_bytes, 0);
+    }
 }

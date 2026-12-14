@@ -1924,3 +1924,57 @@ fn detector_ftl_slug_and_runtime_detector_localization_without_compiler() {
     assert_eq!(pack.detector_name("en", "nonexistent.key"), None);
     assert_eq!(pack.detector_description("ru", "nonexistent.key"), None);
 }
+
+#[test]
+fn detector_localization_disables_fluent_bidi_isolating_characters() {
+    let sk = signing_key_from_byte(87);
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(sk.verifying_key().as_bytes()).unwrap();
+
+    let det_foo = pack_cbor_detector("foo.card", "1.0.0", r"\d{16}", &[], None, 1, &[]);
+
+    let mut locales = BTreeMap::new();
+    locales.insert(
+        "en",
+        concat!(
+            "-brand = ADS\n",
+            "detector-foo-card-name = { -brand } Card ({ 16 })\n",
+            "detector-foo-card-description = { -brand } { \"card\" ->\n",
+            "   *[card] detector\n",
+            "} ({ detector-foo-card-name })\n",
+        ),
+    );
+    locales.insert(
+        "ru",
+        concat!(
+            "-brand = ADS\n",
+            "detector-foo-card-name = Карта { -brand } ({ 16 })\n",
+            "detector-foo-card-description = Детектор { detector-foo-card-name }\n",
+        ),
+    );
+
+    let bytes = build_signed_pack_bytes(
+        &sk,
+        "1.0.0",
+        &[det_foo],
+        &InMemoryDictionaryProvider::default(),
+        &locales,
+    );
+    let pack = Pack::from_bytes(&bytes, &trust, &PackLoadLimits::default()).unwrap();
+
+    let en_name = pack.detector_name("en", "foo.card").unwrap();
+    assert_eq!(en_name, "ADS Card (16)");
+    assert!(!en_name.contains('\u{2068}') && !en_name.contains('\u{2069}'));
+
+    let en_desc = pack.detector_description("en", "foo.card").unwrap();
+    assert_eq!(en_desc, "ADS detector (ADS Card (16))");
+    assert!(!en_desc.contains('\u{2068}') && !en_desc.contains('\u{2069}'));
+
+    let ru_name = pack.detector_name("ru", "foo.card").unwrap();
+    assert_eq!(ru_name, "Карта ADS (16)");
+    assert!(!ru_name.contains('\u{2068}') && !ru_name.contains('\u{2069}'));
+
+    let ru_desc = pack.detector_description("ru", "foo.card").unwrap();
+    assert_eq!(ru_desc, "Детектор Карта ADS (16)");
+    assert!(!ru_desc.contains('\u{2068}') && !ru_desc.contains('\u{2069}'));
+}

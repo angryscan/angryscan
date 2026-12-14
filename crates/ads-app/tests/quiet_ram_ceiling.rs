@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{BufWriter, Cursor, Write};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use ads_app::{
     InMemoryKeystoreBackend, MemoryProfile, ObjectPageRequest, ObjectSort, ScanLifecycleState,
@@ -14,6 +16,7 @@ use ads_extract::ZipWriter;
 use ads_mem::{MemoryGovernor, MemoryPlan, QUIET_MAX_BUDGET_BYTES};
 use ads_pack::ADSPACK_MAGIC;
 use ads_pack::compute_pack_key_id;
+use ads_store::ScanStore;
 use ads_types::LocatorSegment;
 use ciborium::cbor;
 use ed25519_dalek::{Signer, SigningKey};
@@ -23,6 +26,11 @@ use tempfile::TempDir;
 const MIB: usize = 1024 * 1024;
 const LARGE_FILE_BYTES: usize = 256 * MIB;
 const QUIET_CEILING_BYTES: u64 = 256 * 1024 * 1024;
+const CLEAN_SUBDIRS: usize = 500;
+const CLEAN_FILES_PER_DIR: usize = 500;
+const CLEAN_CORPUS_TOTAL: u64 = (CLEAN_SUBDIRS * CLEAN_FILES_PER_DIR) as u64;
+const CLEAN_FILE_TEXT: &[u8] =
+    b"Quarterly status memo without sensitive customer identifiers or secrets.\n";
 
 fn cbor_detector(key: &str, pattern: &str) -> ciborium::Value {
     cbor!({
@@ -456,6 +464,89 @@ fn quiet_profile_ram_ceiling_holds_under_256_mib_across_mixed_corpus() {
 
     let scan_ulid = outcome.scan_ulid.as_deref().expect("scan_ulid");
     assert_all_corpus_findings(&ws, scan_ulid);
+
+    #[cfg(target_os = "linux")]
+    {
+        let vm_hwm_bytes = read_proc_vm_hwm_bytes();
+        assert!(vm_hwm_bytes > 0);
+        let vm_hwm_mib_x100 = (vm_hwm_bytes * 100) / (1024 * 1024);
+        assert!(
+            vm_hwm_bytes <= QUIET_CEILING_BYTES,
+            "Linux VmHWM {vm_hwm_bytes} bytes ({}.{:02} MiB) exceeded 256 MiB Quiet RAM ceiling ({QUIET_CEILING_BYTES} bytes)",
+            vm_hwm_mib_x100 / 100,
+            vm_hwm_mib_x100 % 100,
+        );
+    }
+}
+
+fn write_clean_250k_corpus(corpus_dir: &Path) {
+    let mut sub_name = String::with_capacity(16);
+    let mut file_name = String::with_capacity(16);
+    let mut file_path = corpus_dir.to_path_buf();
+
+    for dir_idx in 0..CLEAN_SUBDIRS {
+        sub_name.clear();
+        let _ = write!(&mut sub_name, "d_{dir_idx:03}");
+        file_path.push(&sub_name);
+        fs::create_dir(&file_path).expect("mkdir clean subdir");
+
+        for file_idx in 0..CLEAN_FILES_PER_DIR {
+            file_name.clear();
+            let _ = write!(&mut file_name, "f_{file_idx:03}.txt");
+            file_path.push(&file_name);
+            let mut file = File::create(&file_path).expect("create clean file");
+            file.write_all(CLEAN_FILE_TEXT).expect("write clean file");
+            file_path.pop();
+        }
+
+        file_path.pop();
+    }
+}
+
+#[test]
+fn quiet_profile_ram_ceiling_holds_under_256_mib_on_250k_clean_files() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("ws_250k");
+    let corpus_dir = tmp.path().join("corpus_250k");
+    fs::create_dir_all(&corpus_dir).expect("mkdir corpus_250k");
+
+    let test_start = Instant::now();
+    write_clean_250k_corpus(&corpus_dir);
+    let ws = setup_quiet_workspace(&ws_dir);
+
+    let scan_start = Instant::now();
+    let outcome = start_scan(
+        &ws,
+        ScanSource::fs_paths(vec![corpus_dir]),
+        StartScanOptions {
+            memory_profile: Some(MemoryProfile::Quiet),
+            output: ScanOutputTarget::Store,
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start quiet 250k scan")
+    .wait()
+    .expect("wait quiet 250k scan");
+    let scan_elapsed = scan_start.elapsed();
+    let total_elapsed = test_start.elapsed();
+
+    assert_eq!(outcome.final_state, ScanLifecycleState::Completed);
+    assert_eq!(outcome.errored_objects, 0);
+    assert_eq!(outcome.summary.clean_objects, CLEAN_CORPUS_TOTAL);
+    assert_eq!(outcome.summary.affected_objects, 0);
+    assert_eq!(outcome.summary.total_occurrences, 0);
+
+    let scan_dir = outcome.scan_dir.as_deref().expect("scan_dir");
+    let ro = ScanStore::open_readonly(scan_dir).expect("open_readonly 250k scan");
+    let ro_summary = ro.scan_summary();
+    assert_eq!(ro_summary.clean_objects, CLEAN_CORPUS_TOTAL);
+    assert_eq!(ro_summary.affected_objects, 0);
+    assert_eq!(ro_summary.total_occurrences, 0);
+
+    assert!(
+        scan_elapsed < Duration::from_secs(90) && total_elapsed < Duration::from_secs(120),
+        "250k clean scan took too long: scan={scan_elapsed:?}, total={total_elapsed:?}"
+    );
 
     #[cfg(target_os = "linux")]
     {

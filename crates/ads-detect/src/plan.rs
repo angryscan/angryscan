@@ -30,7 +30,7 @@ use crate::resolver::{
     Candidate, StreamCandidate, resolve_closed_components_before, resolve_conflicts,
 };
 use crate::scorer::{
-    ContextScorer, active_threshold, compute_field_llr, compute_full_cell_llr, confidence_to_bp,
+    ContextScorer, NormalizedFieldName, active_threshold, compute_full_cell_llr, confidence_to_bp,
     sigmoid,
 };
 use crate::text::fold_lowercase_into;
@@ -506,8 +506,10 @@ struct WindowEvalCtx<'a> {
     plan: &'a DetectionPlan,
     window_text: &'a str,
     window_offset: usize,
+    window_is_bof: bool,
+    window_is_eof: bool,
     field_index: Option<u32>,
-    field_name: Option<&'a str>,
+    field: Option<&'a NormalizedFieldName>,
     is_cell: bool,
     profile: ScanProfile,
     tracker: &'a FaultTracker<'a>,
@@ -527,15 +529,22 @@ fn score_candidate_context(
     if scoring.context_weights.is_empty() {
         return Ok(0.0);
     }
-    let ctx_slice = ContextScorer::context_slice(scoring, eval.window_text, raw.start, raw.end);
-    if ctx_lower_buf.capacity() > ctx_slice.len() {
+    let ctx_slice = ContextScorer::context_slice(
+        scoring,
+        eval.window_text,
+        raw.start,
+        raw.end,
+        eval.window_is_bof,
+        eval.window_is_eof,
+    );
+    if ctx_lower_buf.capacity() > ctx_slice.text.len() {
         release_ctx_buf_if_over_budget(
             ctx_lower_buf,
             engine_peak.saturating_add(base_other_bytes),
             budget,
         );
     }
-    let needed_cap = ctx_lower_buf.capacity().max(ctx_slice.len());
+    let needed_cap = ctx_lower_buf.capacity().max(ctx_slice.text.len());
     bill_bytes(
         budget,
         peak_bytes,
@@ -543,12 +552,12 @@ fn score_candidate_context(
             .saturating_add(needed_cap)
             .saturating_add(base_other_bytes),
     )?;
-    if ctx_lower_buf.capacity() < ctx_slice.len() {
-        *ctx_lower_buf = Vec::with_capacity(ctx_slice.len());
+    if ctx_lower_buf.capacity() < ctx_slice.text.len() {
+        *ctx_lower_buf = Vec::with_capacity(ctx_slice.text.len());
     } else {
         ctx_lower_buf.clear();
     }
-    fold_lowercase_into(ctx_slice, ctx_lower_buf);
+    fold_lowercase_into(ctx_slice.text, ctx_lower_buf);
     if let Err(err) = bill_bytes(
         budget,
         peak_bytes,
@@ -560,11 +569,12 @@ fn score_candidate_context(
         return Err(err);
     }
     let folded_ctx = std::str::from_utf8(ctx_lower_buf).unwrap_or_default();
-    Ok(eval
-        .plan
-        .inner
-        .context_scorer
-        .score_folded_window(raw.rule_index, folded_ctx))
+    Ok(eval.plan.inner.context_scorer.score_folded_window(
+        raw.rule_index,
+        folded_ctx,
+        ctx_slice.left_edge_is_boundary,
+        ctx_slice.right_edge_is_boundary,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -605,7 +615,7 @@ fn eval_candidate_span(
 
     let resolved = &inputs.detectors[raw.rule_index];
     let det = &resolved.detector;
-    let field_llr = compute_field_llr(&det.scoring, eval.field_name);
+    let field_llr = inputs.compiled_field_scoring[raw.rule_index].score(eval.field);
     let context_llr = score_candidate_context(
         eval,
         raw,
@@ -718,8 +728,10 @@ fn collect_window_text_candidates(
         plan,
         window_text,
         window_offset,
+        window_is_bof: is_bof,
+        window_is_eof: is_eof,
         field_index: None,
-        field_name: None,
+        field: None,
         is_cell: false,
         profile,
         tracker,
@@ -827,6 +839,7 @@ impl RecordScanDriver for RustRecordDriver<'_> {
         &mut self,
         field_idx: u32,
         field: RecordField<'_>,
+        normalized_field: &NormalizedFieldName,
         phase_bufs: &mut RecordPhaseBuffers,
     ) -> Result<(), DetectError> {
         let win_ctx = ScanWindowContext {
@@ -854,8 +867,10 @@ impl RecordScanDriver for RustRecordDriver<'_> {
             plan: self.plan,
             window_text: field.value,
             window_offset: 0,
+            window_is_bof: true,
+            window_is_eof: true,
             field_index: Some(field_idx),
-            field_name: Some(field.name),
+            field: Some(normalized_field),
             is_cell: true,
             profile: self.profile,
             tracker: self.tracker,

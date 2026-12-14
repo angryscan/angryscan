@@ -267,6 +267,7 @@ pub fn format_lifecycle_status(state: ScanLifecycleState, localizer: &Localizer)
             localizer.t("scan-status-running")
         }
         ScanLifecycleState::Paused { .. } => localizer.t("scan-status-paused"),
+        ScanLifecycleState::Interrupted { .. } => localizer.t("scan-status-interrupted"),
         ScanLifecycleState::Completed => localizer.t("scan-status-completed"),
         ScanLifecycleState::Cancelled => localizer.t("scan-status-cancelled"),
         ScanLifecycleState::Failed => localizer.t("scan-status-failed"),

@@ -238,6 +238,7 @@ pub(crate) fn localized_scan_status(localizer: &Localizer, status: ScanLifecycle
     let key = match status {
         ScanLifecycleState::Running | ScanLifecycleState::Resumed { .. } => "scan-status-running",
         ScanLifecycleState::Paused { .. } => "scan-status-paused",
+        ScanLifecycleState::Interrupted { .. } => "scan-status-interrupted",
         ScanLifecycleState::Completed => "scan-status-completed",
         ScanLifecycleState::Cancelled => "scan-status-cancelled",
         ScanLifecycleState::Failed => "scan-status-failed",

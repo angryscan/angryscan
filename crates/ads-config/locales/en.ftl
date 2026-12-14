@@ -27,6 +27,7 @@ cli-error-workspace-init = Failed to initialize workspace: { $reason }
 # Scan lifecycle statuses
 scan-status-running = Running
 scan-status-paused = Paused
+scan-status-interrupted = Interrupted
 scan-status-completed = Completed
 scan-status-cancelled = Cancelled
 scan-status-failed = Failed

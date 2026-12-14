@@ -16,7 +16,9 @@ use ads_validate::{CustomValidator, Verdict};
 use crate::contracts::{Finding, PlanOptions, RecordField, ScanProfile, UserSignature};
 use crate::error::{DetectError, ScratchBudget};
 use crate::resolver::{Candidate, resolve_conflicts};
-use crate::scorer::{active_threshold, confidence_to_bp, sigmoid};
+use crate::scorer::{
+    CompiledFieldScoring, NormalizedFieldName, active_threshold, confidence_to_bp, sigmoid,
+};
 
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedPlanInputs {
@@ -30,6 +32,8 @@ pub(crate) struct ResolvedPlanInputs {
     pub(crate) peer_entries: Vec<Vec<(DetectorId, f64)>>,
     pub(crate) positive_peer_boost_sum: Vec<f64>,
     pub(crate) has_any_peer_weights: bool,
+    pub(crate) compiled_field_scoring: Vec<CompiledFieldScoring>,
+    pub(crate) has_any_field_token_weights: bool,
 }
 
 impl ResolvedPlanInputs {
@@ -53,6 +57,17 @@ impl ResolvedPlanInputs {
     }
 }
 
+/// Filters out `"pcre2"` from `host_capabilities` for pure-Rust plans
+/// (`DetectionPlan` and `ReferencePlan`), preserving all other capabilities.
+#[must_use]
+pub fn filter_pure_rust_capabilities(host_capabilities: &BTreeSet<String>) -> BTreeSet<String> {
+    host_capabilities
+        .iter()
+        .filter(|cap| cap.as_str() != "pcre2")
+        .cloned()
+        .collect()
+}
+
 pub(crate) fn build_plan_inputs(
     sources: &[(PackSourceKind, Arc<Pack>)],
     host_capabilities: &BTreeSet<String>,
@@ -65,7 +80,8 @@ pub(crate) fn build_plan_inputs(
         }
     }
 
-    let catalog = OverlayResolver::resolve(sources.iter().cloned(), host_capabilities)?;
+    let supported_capabilities = filter_pure_rust_capabilities(host_capabilities);
+    let catalog = OverlayResolver::resolve(sources.iter().cloned(), &supported_capabilities)?;
     let filtered: Vec<ResolvedDetector> = catalog
         .detectors()
         .iter()
@@ -86,6 +102,9 @@ pub(crate) fn build_plan_inputs_from_catalog(
 ) -> Result<ResolvedPlanInputs, DetectError> {
     let mut pack_keys = BTreeSet::new();
     for resolved in catalog.detectors() {
+        if resolved.detector.pattern.is_pcre2() {
+            return Err(DetectError::UnsupportedCapability(String::from("pcre2")));
+        }
         pack_keys.insert(resolved.detector.key.clone());
     }
     finalize_plan_inputs(
@@ -155,6 +174,27 @@ fn validate_user_signatures(
     Ok(())
 }
 
+fn detector_window_bounds(det: &ads_pack::Detector) -> (usize, usize, usize) {
+    if det.pattern.as_linear().is_none() {
+        return (0, 0, 0);
+    }
+    let ctx_left = if det.scoring.left_ctx > 0 || !det.scoring.context_weights.is_empty() {
+        det.scoring.left_ctx.saturating_add(4)
+    } else {
+        0
+    };
+    let ctx_right = if det.scoring.right_ctx > 0 || !det.scoring.context_weights.is_empty() {
+        det.scoring.right_ctx.saturating_add(4)
+    } else {
+        0
+    };
+    (
+        ctx_left.max(det.recognizer.max_left_lookback_bytes()),
+        ctx_right.max(det.recognizer.max_right_lookahead_bytes()),
+        det.pattern.max_match_bytes(),
+    )
+}
+
 fn finalize_plan_inputs(
     mut detectors: Vec<ResolvedDetector>,
     pack_keys: &BTreeSet<String>,
@@ -189,16 +229,10 @@ fn finalize_plan_inputs(
         resolved.detector.id = id;
         key_to_id.insert(resolved.detector.key.clone(), id);
 
-        let det = &resolved.detector;
-        if det.pattern.as_linear().is_some() {
-            max_left_ctx = max_left_ctx
-                .max(det.scoring.left_ctx)
-                .max(det.recognizer.max_left_lookback_bytes());
-            max_right_ctx = max_right_ctx
-                .max(det.scoring.right_ctx)
-                .max(det.recognizer.max_right_lookahead_bytes());
-            max_match_bytes = max_match_bytes.max(det.pattern.max_match_bytes());
-        }
+        let (left_b, right_b, match_b) = detector_window_bounds(&resolved.detector);
+        max_left_ctx = max_left_ctx.max(left_b);
+        max_right_ctx = max_right_ctx.max(right_b);
+        max_match_bytes = max_match_bytes.max(match_b);
     }
 
     let base = detectors.len();
@@ -219,6 +253,8 @@ fn finalize_plan_inputs(
     let mut peer_entries = Vec::with_capacity(detectors.len());
     let mut positive_peer_boost_sum = Vec::with_capacity(detectors.len());
     let mut has_any_peer_weights = false;
+    let mut compiled_field_scoring = Vec::with_capacity(detectors.len());
+    let mut has_any_field_token_weights = false;
 
     for resolved in &detectors {
         let mut entries = Vec::new();
@@ -236,6 +272,12 @@ fn finalize_plan_inputs(
         }
         peer_entries.push(entries);
         positive_peer_boost_sum.push(pos_sum);
+
+        let compiled = CompiledFieldScoring::from_scoring(&resolved.detector.scoring);
+        if compiled.has_token_weights() {
+            has_any_field_token_weights = true;
+        }
+        compiled_field_scoring.push(compiled);
     }
 
     Ok(ResolvedPlanInputs {
@@ -249,6 +291,8 @@ fn finalize_plan_inputs(
         peer_entries,
         positive_peer_boost_sum,
         has_any_peer_weights,
+        compiled_field_scoring,
+        has_any_field_token_weights,
     })
 }
 
@@ -442,6 +486,7 @@ pub(crate) trait RecordScanDriver {
         &mut self,
         field_idx: u32,
         field: RecordField<'_>,
+        normalized_field: &NormalizedFieldName,
         phase_bufs: &mut RecordPhaseBuffers,
     ) -> Result<(), DetectError>;
 
@@ -454,6 +499,46 @@ pub(crate) trait RecordScanDriver {
     ) -> Result<(), DetectError>;
 }
 
+fn run_single_pass_record_scan<D: RecordScanDriver>(
+    inputs: &ResolvedPlanInputs,
+    fields: &[RecordField<'_>],
+    phase_bufs: &mut RecordPhaseBuffers,
+    candidates_buf: &mut Vec<Candidate>,
+    accepted_spans: &mut Vec<(usize, usize)>,
+    driver: &mut D,
+) -> Result<Vec<Finding>, DetectError> {
+    let mut all_findings = Vec::new();
+    for (idx, &field) in fields.iter().enumerate() {
+        let field_idx = u32::try_from(idx).unwrap_or(u32::MAX);
+        phase_bufs.phase_candidates.clear();
+        let normalized_field =
+            NormalizedFieldName::new(field.name, inputs.has_any_field_token_weights);
+        driver.collect_field(field_idx, field, &normalized_field, phase_bufs)?;
+
+        candidates_buf.clear();
+        for pc in phase_bufs.phase_candidates.drain(..) {
+            if pc.passes_phase1 {
+                candidates_buf.push(pc.candidate);
+            }
+        }
+        driver.charge_buffers(phase_bufs, candidates_buf, accepted_spans, 0)?;
+
+        let winners = resolve_conflicts(candidates_buf, accepted_spans, |id| {
+            inputs.detector_key(id).unwrap_or_default()
+        });
+        driver.charge_buffers(
+            phase_bufs,
+            candidates_buf,
+            accepted_spans,
+            winners.len().saturating_mul(size_of::<Candidate>()),
+        )?;
+        all_findings.extend(materialize_findings(inputs, winners));
+        candidates_buf.clear();
+        accepted_spans.clear();
+    }
+    Ok(all_findings)
+}
+
 pub(crate) fn run_two_phase_record_scan<D: RecordScanDriver>(
     inputs: &ResolvedPlanInputs,
     fields: &[RecordField<'_>],
@@ -464,44 +549,28 @@ pub(crate) fn run_two_phase_record_scan<D: RecordScanDriver>(
     driver: &mut D,
 ) -> Result<Vec<Finding>, DetectError> {
     phase_bufs.clear();
-    let mut all_findings = Vec::new();
 
     // Fast single-pass path when no active detector uses `peer_detector_weights`.
     if !inputs.has_any_peer_weights {
-        for (idx, &field) in fields.iter().enumerate() {
-            let field_idx = u32::try_from(idx).unwrap_or(u32::MAX);
-            phase_bufs.phase_candidates.clear();
-            driver.collect_field(field_idx, field, phase_bufs)?;
-
-            candidates_buf.clear();
-            for pc in phase_bufs.phase_candidates.drain(..) {
-                if pc.passes_phase1 {
-                    candidates_buf.push(pc.candidate);
-                }
-            }
-            driver.charge_buffers(phase_bufs, candidates_buf, accepted_spans, 0)?;
-
-            let winners = resolve_conflicts(candidates_buf, accepted_spans, |id| {
-                inputs.detector_key(id).unwrap_or_default()
-            });
-            driver.charge_buffers(
-                phase_bufs,
-                candidates_buf,
-                accepted_spans,
-                winners.len().saturating_mul(size_of::<Candidate>()),
-            )?;
-            all_findings.extend(materialize_findings(inputs, winners));
-            candidates_buf.clear();
-            accepted_spans.clear();
-        }
-        return Ok(all_findings);
+        return run_single_pass_record_scan(
+            inputs,
+            fields,
+            phase_bufs,
+            candidates_buf,
+            accepted_spans,
+            driver,
+        );
     }
+
+    let mut all_findings = Vec::new();
 
     // Phase 1: collect all non-Fail candidates across columns & record Confirmed_1(i).
     for (idx, &field) in fields.iter().enumerate() {
         let field_idx = u32::try_from(idx).unwrap_or(u32::MAX);
         let range_start = phase_bufs.phase_candidates.len();
-        driver.collect_field(field_idx, field, phase_bufs)?;
+        let normalized_field =
+            NormalizedFieldName::new(field.name, inputs.has_any_field_token_weights);
+        driver.collect_field(field_idx, field, &normalized_field, phase_bufs)?;
         let range_end = phase_bufs.phase_candidates.len();
         phase_bufs.field_ranges.push(range_start..range_end);
 

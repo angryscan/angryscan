@@ -14,13 +14,14 @@ use serde::Serialize;
 
 use crate::commands::common::{
     CmdResult, GlobalArgs, PackOverrideArgs, format_lifecycle_status, format_object_status,
-    format_severity, localize_and_emit_app_hint, open_workspace, print_json,
+    format_severity, localize_and_emit_app_hint, open_workspace_store, print_json,
+    resolve_localizer,
 };
 
 /// `angryscan scans` command container.
 #[derive(Debug, Args)]
 pub struct ScansArgs {
-    /// Pack and public key overrides.
+    /// Pack and public key overrides (accepted for global flag consistency).
     #[command(flatten)]
     pub pack_opts: PackOverrideArgs,
 
@@ -144,22 +145,24 @@ struct CliDeleteScanJson<'a> {
 
 /// Executes `angryscan scans <subcommand>`.
 pub fn execute_scans(global: &GlobalArgs, args: ScansArgs) -> CmdResult {
-    let workspace = open_workspace(global, &args.pack_opts, None, false)?;
-    let localizer = workspace.localizer();
-    let view = workspace.scan_view();
+    let store = open_workspace_store(global)?;
+    let localizer = resolve_localizer(global, Some(&store));
+    ads_app::reconcile_interrupted_scans(&store)
+        .map_err(|err| localize_and_emit_app_hint(err, &localizer))?;
+    let view = ads_app::ScanView::new(&store);
 
     match args.command {
         ScansCommand::List => {
             let entries = view
                 .list_scans()
-                .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
-            print_scans_list(&entries, localizer, global.json)?;
+                .map_err(|err| localize_and_emit_app_hint(err, &localizer))?;
+            print_scans_list(&entries, &localizer, global.json)?;
         }
         ScansCommand::Show { scan_ulid } => {
             let overview = view
                 .show_scan(&scan_ulid)
-                .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
-            print_scan_overview(&overview, localizer, global.json)?;
+                .map_err(|err| localize_and_emit_app_hint(err, &localizer))?;
+            print_scan_overview(&overview, &localizer, global.json)?;
         }
         ScansCommand::Diff {
             base_ulid,
@@ -176,17 +179,17 @@ pub fn execute_scans(global: &GlobalArgs, args: ScansArgs) -> CmdResult {
                         include_skipped,
                     },
                 )
-                .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
+                .map_err(|err| localize_and_emit_app_hint(err, &localizer))?;
             print_scan_diff(&diff, global.json)?;
         }
         ScansCommand::Delete { scan_ulid } => {
             let deleted = view
                 .delete_scan(&scan_ulid)
-                .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
+                .map_err(|err| localize_and_emit_app_hint(err, &localizer))?;
             if !deleted {
                 return Err(localize_and_emit_app_hint(
                     AppError::ScanNotFound { scan_ulid },
-                    localizer,
+                    &localizer,
                 ));
             }
             if global.json {

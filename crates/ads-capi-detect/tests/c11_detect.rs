@@ -97,6 +97,41 @@ fn build_signed_cbor_pack(sk: &SigningKey, payload: &ciborium::Value) -> Vec<u8>
     container
 }
 
+fn simple_detector_cbor(
+    key: &str,
+    severity: &str,
+    category: &str,
+    jurisdiction: &str,
+    pattern: &str,
+    boundary: &ciborium::Value,
+    mask_default: &ciborium::Value,
+) -> ciborium::Value {
+    cbor!({
+        "key" => key,
+        "version" => "1.0.0",
+        "severity" => severity,
+        "category" => category,
+        "jurisdiction" => jurisdiction,
+        "pattern" => pattern,
+        "capabilities_required" => [],
+        "boundary" => boundary,
+        "normalizer" => "Raw",
+        "normalizer_version" => 1u64,
+        "validators" => [],
+        "scoring" => {
+            "prior" => -1.0,
+            "report_threshold" => 0.7,
+            "pattern_llr" => 2.0,
+            "field_weights" => {},
+            "context_weights" => {},
+            "left_ctx" => 0,
+            "right_ctx" => 0
+        },
+        "mask_default" => mask_default
+    })
+    .unwrap()
+}
+
 fn write_m1_test_packs(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
     let sk = SigningKey::from_bytes(&[77u8; 32]);
     let mut vk_hex = String::with_capacity(64);
@@ -112,6 +147,7 @@ fn write_m1_test_packs(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
     let boundary =
         ciborium::Value::serialized(&BoundaryRule::symmetric(BoundarySpec::Digit)).unwrap();
     let mask = ciborium::Value::serialized(&MaskConfig::redact('*')).unwrap();
+    let redact_label_mask = ciborium::Value::serialized(&MaskConfig::redact_label()).unwrap();
     let kv_rec = ciborium::Value::serialized(&RecognizerSpec::KeyValueAssign {
         keys: vec![String::from("api_key")],
         operators: vec![String::from("=")],
@@ -121,64 +157,60 @@ fn write_m1_test_packs(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
     })
     .unwrap();
 
+    let card_det = simple_detector_cbor(
+        "finance.card_test",
+        "critical",
+        "finance",
+        "global",
+        r"\d{4}",
+        &boundary,
+        &mask,
+    );
+    let redact_label_det = simple_detector_cbor(
+        "ru.redact.label",
+        "medium",
+        "pii",
+        "ru",
+        r"\d{6}",
+        &boundary,
+        &redact_label_mask,
+    );
+    let kv_det = cbor!({
+        "key" => "ru.secret.kv",
+        "version" => "1.0.0",
+        "severity" => "high",
+        "category" => "secret",
+        "jurisdiction" => "ru",
+        "pattern" => r"[A-Z0-9]{6}",
+        "capabilities_required" => [],
+        "boundary" => boundary,
+        "normalizer" => "Raw",
+        "normalizer_version" => 1u64,
+        "validators" => [],
+        "recognizer" => kv_rec,
+        "scoring" => {
+            "prior" => 5.0,
+            "report_threshold" => 0.7,
+            "pattern_llr" => 5.0,
+            "field_weights" => {},
+            "context_weights" => {},
+            "left_ctx" => 0,
+            "right_ctx" => 0
+        },
+        "mask_default" => ciborium::Value::serialized(&MaskConfig {
+            strategy: MaskStrategy::Redact,
+            keep_first: 0,
+            keep_last: 0,
+            mask_char: '*',
+        }).unwrap()
+    })
+    .unwrap();
+
     let m1_payload = cbor!({
         "pack_id" => "ads.finance",
         "pack_version" => "1.0.0",
         "min_engine_abi" => 1u64,
-        "detectors" => [
-            {
-                "key" => "finance.card_test",
-                "version" => "1.0.0",
-                "severity" => "critical",
-                "category" => "finance",
-                "jurisdiction" => "global",
-                "pattern" => r"\d{4}",
-                "capabilities_required" => [],
-                "boundary" => boundary.clone(),
-                "normalizer" => "Raw",
-                "normalizer_version" => 1u64,
-                "validators" => [],
-                "scoring" => {
-                    "prior" => -1.0,
-                    "report_threshold" => 0.7,
-                    "pattern_llr" => 2.0,
-                    "field_weights" => {},
-                    "context_weights" => {},
-                    "left_ctx" => 0,
-                    "right_ctx" => 0
-                },
-                "mask_default" => mask.clone()
-            },
-            {
-                "key" => "ru.secret.kv",
-                "version" => "1.0.0",
-                "severity" => "high",
-                "category" => "secret",
-                "jurisdiction" => "ru",
-                "pattern" => r"[A-Z0-9]{6}",
-                "capabilities_required" => [],
-                "boundary" => boundary,
-                "normalizer" => "Raw",
-                "normalizer_version" => 1u64,
-                "validators" => [],
-                "recognizer" => kv_rec,
-                "scoring" => {
-                    "prior" => 5.0,
-                    "report_threshold" => 0.7,
-                    "pattern_llr" => 5.0,
-                    "field_weights" => {},
-                    "context_weights" => {},
-                    "left_ctx" => 0,
-                    "right_ctx" => 0
-                },
-                "mask_default" => ciborium::Value::serialized(&MaskConfig {
-                    strategy: MaskStrategy::Redact,
-                    keep_first: 0,
-                    keep_last: 0,
-                    mask_char: '*',
-                }).unwrap()
-            }
-        ],
+        "detectors" => [card_det, kv_det, redact_label_det],
         "dictionaries" => dicts.clone(),
         "locales" => locales.clone()
     })

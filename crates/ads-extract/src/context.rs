@@ -1,7 +1,7 @@
 //! Execution context, quota session handles, and cooperative cancellation for extractors.
 
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ads_mem::{AntiBombLimits, ArchiveQuotaSession, MemoryGovernor};
@@ -42,6 +42,126 @@ impl fmt::Debug for CancelToken<'_> {
     }
 }
 
+/// Shared atomic token limiter bounding total concurrent nested worker threads across extractors.
+#[derive(Debug)]
+pub struct CpuThreadLimiter {
+    max_threads: usize,
+    active: AtomicUsize,
+    peak_active: AtomicUsize,
+    total_acquired: AtomicUsize,
+}
+
+impl CpuThreadLimiter {
+    /// Creates a new [`CpuThreadLimiter`] permitting up to `max_threads` concurrent nested workers.
+    #[must_use]
+    pub const fn new(max_threads: usize) -> Self {
+        Self {
+            max_threads,
+            active: AtomicUsize::new(0),
+            peak_active: AtomicUsize::new(0),
+            total_acquired: AtomicUsize::new(0),
+        }
+    }
+
+    /// Returns the configured maximum number of concurrent nested worker threads.
+    #[must_use]
+    pub const fn max_threads(&self) -> usize {
+        self.max_threads
+    }
+
+    /// Returns the number of currently held worker thread permits.
+    #[must_use]
+    pub fn active_threads(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+
+    /// Returns the peak number of concurrently held worker thread permits observed so far.
+    #[must_use]
+    pub fn peak_active_threads(&self) -> usize {
+        self.peak_active.load(Ordering::Acquire)
+    }
+
+    /// Returns the cumulative number of worker thread permits acquired over this limiter's lifetime.
+    #[must_use]
+    pub fn total_acquired(&self) -> usize {
+        self.total_acquired.load(Ordering::Acquire)
+    }
+
+    /// Attempts to acquire a single nested worker thread permit without blocking.
+    #[must_use]
+    pub fn try_acquire(&self) -> Option<CpuThreadPermit<'_>> {
+        self.try_acquire_up_to(1).into_iter().next()
+    }
+
+    /// Attempts to acquire up to `requested` permits without blocking.
+    #[must_use]
+    pub fn try_acquire_up_to(&self, requested: usize) -> Vec<CpuThreadPermit<'_>> {
+        self.try_acquire_up_to_capped(requested, self.max_threads)
+    }
+
+    /// Attempts to acquire up to `requested` permits without blocking, also honoring `global_cap`.
+    #[must_use]
+    pub fn try_acquire_up_to_capped(
+        &self,
+        requested: usize,
+        global_cap: usize,
+    ) -> Vec<CpuThreadPermit<'_>> {
+        let effective_limit = self.max_threads.min(global_cap);
+        if requested == 0 || effective_limit == 0 {
+            return Vec::new();
+        }
+        let mut cur = self.active.load(Ordering::Acquire);
+        loop {
+            let available = effective_limit.saturating_sub(cur);
+            if available == 0 {
+                return Vec::new();
+            }
+            let grant = requested.min(available);
+            let next = cur.saturating_add(grant);
+            match self
+                .active
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    self.update_peak(next);
+                    self.total_acquired.fetch_add(grant, Ordering::AcqRel);
+                    return (0..grant)
+                        .map(|_| CpuThreadPermit { limiter: self })
+                        .collect();
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn update_peak(&self, observed: usize) {
+        let mut peak = self.peak_active.load(Ordering::Acquire);
+        while observed > peak {
+            match self.peak_active.compare_exchange_weak(
+                peak,
+                observed,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => peak = actual,
+            }
+        }
+    }
+}
+
+/// RAII guard representing one active nested worker thread permit in [`CpuThreadLimiter`].
+#[derive(Debug)]
+pub struct CpuThreadPermit<'a> {
+    limiter: &'a CpuThreadLimiter,
+}
+
+impl Drop for CpuThreadPermit<'_> {
+    fn drop(&mut self) {
+        self.limiter.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Shared execution parameters passed to [`crate::FormatExtractor::extract`].
 #[derive(Clone)]
 pub struct ExtractContext<'a> {
@@ -59,12 +179,18 @@ pub struct ExtractContext<'a> {
     pub active_handle: Option<ActiveObjectHandle>,
     /// Optional cooperative cancellation signal.
     pub cancel: Option<CancelToken<'a>>,
+    /// Maximum nested worker threads allowed for child extractors (defaults to `governor.plan().cpu_threads`).
+    pub max_cpu_threads: usize,
+    /// Optional shared token limiter bounding concurrent nested worker threads across extractors.
+    pub cpu_thread_limiter: Option<Arc<CpuThreadLimiter>>,
+    custom_cpu_thread_limiter: bool,
 }
 
 impl<'a> ExtractContext<'a> {
     /// Creates a root (`depth == 0`) [`ExtractContext`] with [`ReadPlan::Full`] and default limits.
     #[must_use]
     pub fn new(governor: Arc<MemoryGovernor>) -> Self {
+        let max_cpu_threads = governor.plan().cpu_threads;
         Self {
             read_plan: ReadPlan::Full,
             governor,
@@ -73,6 +199,9 @@ impl<'a> ExtractContext<'a> {
             depth: 0,
             active_handle: None,
             cancel: None,
+            max_cpu_threads,
+            cpu_thread_limiter: Some(Arc::new(CpuThreadLimiter::new(max_cpu_threads))),
+            custom_cpu_thread_limiter: false,
         }
     }
 
@@ -135,6 +264,27 @@ impl<'a> ExtractContext<'a> {
         self
     }
 
+    /// Overrides the maximum nested worker threads allowed for child extractors.
+    ///
+    /// If no custom [`CpuThreadLimiter`] has been attached via [`Self::with_cpu_thread_limiter`],
+    /// this also replaces the default limiter with a new one bounded to `max_cpu_threads`.
+    #[must_use]
+    pub fn with_max_cpu_threads(mut self, max_cpu_threads: usize) -> Self {
+        self.max_cpu_threads = max_cpu_threads;
+        if !self.custom_cpu_thread_limiter {
+            self.cpu_thread_limiter = Some(Arc::new(CpuThreadLimiter::new(max_cpu_threads)));
+        }
+        self
+    }
+
+    /// Attaches a shared [`CpuThreadLimiter`] bounding nested worker threads across extractors.
+    #[must_use]
+    pub fn with_cpu_thread_limiter(mut self, limiter: Arc<CpuThreadLimiter>) -> Self {
+        self.cpu_thread_limiter = Some(limiter);
+        self.custom_cpu_thread_limiter = true;
+        self
+    }
+
     /// Returns `true` if cancellation has been triggered.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
@@ -169,6 +319,9 @@ impl<'a> ExtractContext<'a> {
                 None
             },
             cancel: self.cancel,
+            max_cpu_threads: self.max_cpu_threads,
+            cpu_thread_limiter: self.cpu_thread_limiter.clone(),
+            custom_cpu_thread_limiter: self.custom_cpu_thread_limiter,
         }
     }
 }
@@ -182,6 +335,72 @@ impl fmt::Debug for ExtractContext<'_> {
             .field("depth", &self.depth)
             .field("has_active_handle", &self.active_handle.is_some())
             .field("cancel", &self.cancel)
+            .field("max_cpu_threads", &self.max_cpu_threads)
+            .field("has_cpu_thread_limiter", &self.cpu_thread_limiter.is_some())
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ads_mem::{MemoryPlan, MemoryProfile};
+
+    #[test]
+    fn cpu_thread_limiter_caps_and_releases_permits() {
+        let limiter = CpuThreadLimiter::new(2);
+        let p1 = limiter.try_acquire().expect("first permit");
+        assert_eq!(limiter.active_threads(), 1);
+        let p2 = limiter.try_acquire().expect("second permit");
+        assert_eq!(limiter.active_threads(), 2);
+        assert!(limiter.try_acquire().is_none(), "limiter must be exhausted");
+        assert_eq!(limiter.peak_active_threads(), 2);
+        assert_eq!(limiter.total_acquired(), 2);
+
+        drop(p1);
+        assert_eq!(limiter.active_threads(), 1);
+        let batch = limiter.try_acquire_up_to(4);
+        assert_eq!(batch.len(), 1);
+        assert_eq!(limiter.active_threads(), 2);
+        drop(batch);
+        drop(p2);
+        assert_eq!(limiter.active_threads(), 0);
+    }
+
+    #[test]
+    fn extract_context_preserves_custom_limiter_and_propagates_to_child() {
+        let gov = Arc::new(MemoryGovernor::from_plan(MemoryPlan::compute(
+            MemoryProfile::Balanced,
+            1024 * 1024 * 1024,
+            None,
+            8,
+        )));
+        let custom = Arc::new(CpuThreadLimiter::new(3));
+        let ctx = ExtractContext::new(Arc::clone(&gov))
+            .with_cpu_thread_limiter(Arc::clone(&custom))
+            .with_max_cpu_threads(2);
+        assert_eq!(ctx.max_cpu_threads, 2);
+        assert!(Arc::ptr_eq(
+            ctx.cpu_thread_limiter.as_ref().unwrap(),
+            &custom
+        ));
+
+        let child = ctx.child_context(1);
+        assert_eq!(child.depth, 1);
+        assert_eq!(child.max_cpu_threads, 2);
+        assert!(Arc::ptr_eq(
+            child.cpu_thread_limiter.as_ref().unwrap(),
+            &custom
+        ));
+
+        let default_overridden = ExtractContext::new(gov).with_max_cpu_threads(2);
+        assert_eq!(
+            default_overridden
+                .cpu_thread_limiter
+                .as_ref()
+                .unwrap()
+                .max_threads(),
+            2
+        );
     }
 }

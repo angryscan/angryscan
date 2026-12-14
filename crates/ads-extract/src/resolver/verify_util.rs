@@ -37,7 +37,7 @@ pub(crate) enum CatalogRule<'a> {
     UserSignature(&'a UserSignatureSpec),
 }
 
-impl CatalogRule<'_> {
+impl<'a> CatalogRule<'a> {
     pub(crate) fn max_match_bytes(self) -> usize {
         match self {
             Self::Detector { detector, .. } => detector
@@ -61,6 +61,13 @@ impl CatalogRule<'_> {
         match self {
             Self::Detector { detector, .. } => detector.mask_default,
             Self::UserSignature(sig) => sig.mask_default,
+        }
+    }
+
+    pub(crate) fn detector_key(self) -> &'a str {
+        match self {
+            Self::Detector { detector, .. } => detector.key.as_str(),
+            Self::UserSignature(sig) => sig.key.as_str(),
         }
     }
 }

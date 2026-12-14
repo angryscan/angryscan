@@ -11,8 +11,8 @@ use ads_mem::{MemoryGovernor, PoolError, PoolKind};
 use ads_pack::Pack;
 use ads_sink::{
     FindingBatch, FindingRecord, GiantFileCheckpoint, ObjectStatus, ResultSink, ScanLifecycleState,
-    ScanProgressSnapshot, ScanSummary, SinkError, TelemetryTracker, WorkerResultWriter,
-    aggregate_plugin_faults,
+    ScanProgressSnapshot, ScanSummary, SinkError, SourceCheckpoint, TelemetryTracker,
+    WorkerResultWriter, aggregate_plugin_faults,
 };
 use ads_types::{DetectorId, PluginFaultSummary, Severity};
 
@@ -721,6 +721,13 @@ impl ResultSink for StreamingExportSink {
         &self,
         _checkpoint: &GiantFileCheckpoint,
     ) -> Result<(), SinkError> {
+        if self.core.is_closed() {
+            return Err(SinkError::Closed);
+        }
+        Ok(())
+    }
+
+    fn record_source_checkpoint(&self, _checkpoint: &SourceCheckpoint) -> Result<(), SinkError> {
         if self.core.is_closed() {
             return Err(SinkError::Closed);
         }

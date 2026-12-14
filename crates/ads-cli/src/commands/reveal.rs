@@ -1,14 +1,17 @@
 //! `angryscan reveal` command definition and execution over `ads_app::RevealContextService`.
 
+use std::borrow::Cow;
 use std::error::Error;
+use std::path::Path;
 use std::process::ExitCode;
 
 use ads_app::{
-    AppError, ContextDisplayMode, FindingRecord, RevealContextOptions, RevealContextOutcome,
-    Severity, SpanVerifyStatus, parse_file_uri_to_path,
+    AppError, ContextDisplayMode, FindingRecord, ObjectFilter, ObjectPageRequest,
+    ObjectScanSummary, ObjectSort, RevealContextOptions, RevealContextOutcome, ScanView, Severity,
+    SpanVerifyStatus, parse_file_uri_to_path,
 };
 use ads_reveal::{DEFAULT_CONTEXT_RADIUS_CHARS, ResolvedContextMeta};
-use clap::{Args, ValueEnum};
+use clap::{ArgGroup, Args, ValueEnum};
 use serde::Serialize;
 use zeroize::Zeroizing;
 
@@ -42,6 +45,12 @@ impl From<ContextModeArg> for ContextDisplayMode {
 
 /// Arguments for `angryscan reveal`.
 #[derive(Debug, Args)]
+#[command(group(
+    ArgGroup::new("target")
+        .required(true)
+        .multiple(false)
+        .args(["object", "uri"])
+))]
 pub struct RevealArgs {
     /// Scan ULID identifier.
     #[arg(long, value_name = "SCAN_ULID")]
@@ -49,7 +58,11 @@ pub struct RevealArgs {
 
     /// Runtime object ID within the scan.
     #[arg(long, value_name = "OBJECT_ID")]
-    pub object: u64,
+    pub object: Option<u64>,
+
+    /// Canonical source URI or local filesystem path within the scan.
+    #[arg(long, value_name = "URI")]
+    pub uri: Option<String>,
 
     /// Zero-based finding index within the object (reveals all findings when omitted).
     #[arg(long, value_name = "INDEX")]
@@ -142,6 +155,8 @@ struct RevealResponseJson<'a> {
     findings: Vec<RevealEntryJson<'a>>,
 }
 
+const URI_LOOKUP_PAGE_SIZE: usize = 512;
+
 /// Executes `angryscan reveal`.
 pub fn execute_reveal(global: &GlobalArgs, args: &RevealArgs) -> CmdResult {
     let workspace = open_workspace(global, &args.pack_opts, None, false)?;
@@ -156,8 +171,15 @@ pub fn execute_reveal(global: &GlobalArgs, args: &RevealArgs) -> CmdResult {
 
     let view = workspace.scan_view();
     let reveal_svc = workspace.reveal_service();
+    let (object_id, summary) = resolve_target_object(
+        &view,
+        &args.scan,
+        args.object,
+        args.uri.as_deref(),
+        localizer,
+    )?;
     let all_findings = view
-        .object_findings(&args.scan, args.object)
+        .object_findings(&args.scan, object_id)
         .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
 
     let targets: Vec<(usize, &FindingRecord)> = match args.finding {
@@ -165,8 +187,7 @@ pub fn execute_reveal(global: &GlobalArgs, args: &RevealArgs) -> CmdResult {
             let Some(finding) = all_findings.get(idx) else {
                 return Err(localize_and_emit_app_hint(
                     AppError::InvalidInput(format!(
-                        "finding index {idx} out of bounds (object {} has {} findings)",
-                        args.object,
+                        "finding index {idx} out of bounds (object {object_id} has {} findings)",
                         all_findings.len()
                     )),
                     localizer,
@@ -184,24 +205,12 @@ pub fn execute_reveal(global: &GlobalArgs, args: &RevealArgs) -> CmdResult {
         let overview = view
             .show_scan(&args.scan)
             .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
-        let summary = view
-            .object_summary(&args.scan, args.object)
-            .map_err(|err| localize_and_emit_app_hint(err, localizer))?
-            .ok_or_else(|| {
-                localize_and_emit_app_hint(
-                    AppError::ObjectNotFound {
-                        scan_ulid: args.scan.clone(),
-                        object_id: args.object,
-                    },
-                    localizer,
-                )
-            })?;
         let file_path = parse_file_uri_to_path(&summary.uri)
             .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
 
         for (idx, finding) in targets {
             let outcome = if finding.detector_key.is_empty() {
-                reveal_svc.reveal_finding_in_scan(&args.scan, args.object, finding, &options)
+                reveal_svc.reveal_finding_in_scan(&args.scan, object_id, finding, &options)
             } else {
                 reveal_svc.reveal_finding_at_path(
                     &file_path,
@@ -219,7 +228,7 @@ pub fn execute_reveal(global: &GlobalArgs, args: &RevealArgs) -> CmdResult {
         }
     } else if let Some((idx, finding)) = targets.into_iter().next() {
         let outcome = reveal_svc
-            .reveal_finding_in_scan(&args.scan, args.object, finding, &options)
+            .reveal_finding_in_scan(&args.scan, object_id, finding, &options)
             .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
         if !matches!(outcome, RevealContextOutcome::Revealed { .. }) {
             had_failure = true;
@@ -228,15 +237,171 @@ pub fn execute_reveal(global: &GlobalArgs, args: &RevealArgs) -> CmdResult {
     }
 
     if global.json {
-        print_reveal_json(&args.scan, args.object, &entries)?;
+        print_reveal_json(&args.scan, object_id, &entries)?;
     } else {
-        print_reveal_text(args, show_context, &entries);
+        print_reveal_text(&args.scan, object_id, show_context, &entries);
     }
 
     if had_failure {
         Ok(ExitCode::from(1))
     } else {
         Ok(ExitCode::SUCCESS)
+    }
+}
+
+fn resolve_target_object(
+    view: &ScanView<'_>,
+    scan_ulid: &str,
+    object: Option<u64>,
+    uri: Option<&str>,
+    localizer: &ads_app::Localizer,
+) -> Result<(u64, ObjectScanSummary), Box<dyn Error>> {
+    if let Some(object_id) = object {
+        let summary = view
+            .object_summary(scan_ulid, object_id)
+            .map_err(|err| localize_and_emit_app_hint(err, localizer))?
+            .ok_or_else(|| {
+                localize_and_emit_app_hint(
+                    AppError::ObjectNotFound {
+                        scan_ulid: scan_ulid.to_owned(),
+                        object_id,
+                    },
+                    localizer,
+                )
+            })?;
+        return Ok((object_id, summary));
+    }
+
+    let Some(raw_uri) = uri else {
+        return Err(localize_and_emit_app_hint(
+            AppError::InvalidInput(String::from("either --object or --uri must be provided")),
+            localizer,
+        ));
+    };
+
+    if raw_uri.is_empty() {
+        eprintln!("object URI '{raw_uri}' not found in scan '{scan_ulid}'");
+        return Err(localize_and_emit_app_hint(
+            AppError::ObjectNotFound {
+                scan_ulid: scan_ulid.to_owned(),
+                object_id: 0,
+            },
+            localizer,
+        ));
+    }
+
+    let canonical_uri = canonicalize_uri_for_lookup(raw_uri);
+    let mut candidates: Vec<&str> = Vec::with_capacity(2);
+    if let Some(canonical) = canonical_uri.as_deref()
+        && !canonical.is_empty()
+    {
+        candidates.push(canonical);
+    }
+    if !candidates.contains(&raw_uri) {
+        candidates.push(raw_uri);
+    }
+
+    for candidate in candidates {
+        if let Some(found) = find_object_by_exact_uri(view, scan_ulid, candidate, localizer)? {
+            return Ok(found);
+        }
+    }
+
+    eprintln!("object URI '{raw_uri}' not found in scan '{scan_ulid}'");
+    Err(localize_and_emit_app_hint(
+        AppError::ObjectNotFound {
+            scan_ulid: scan_ulid.to_owned(),
+            object_id: 0,
+        },
+        localizer,
+    ))
+}
+
+fn find_object_by_exact_uri(
+    view: &ScanView<'_>,
+    scan_ulid: &str,
+    candidate_uri: &str,
+    localizer: &ads_app::Localizer,
+) -> Result<Option<(u64, ObjectScanSummary)>, Box<dyn Error>> {
+    let mut offset = 0usize;
+    loop {
+        let page = view
+            .query_objects(
+                scan_ulid,
+                &ObjectPageRequest {
+                    filter: ObjectFilter {
+                        uri_substring: Some(candidate_uri.to_owned()),
+                        ..ObjectFilter::default()
+                    },
+                    sort: ObjectSort::ObjectIdAsc,
+                    offset,
+                    limit: URI_LOOKUP_PAGE_SIZE,
+                    anchor_object_id: None,
+                    include_facets: false,
+                },
+            )
+            .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
+
+        if let Some(row) = page.rows.iter().find(|row| row.uri == candidate_uri) {
+            let summary = view
+                .object_summary(scan_ulid, row.object_id)
+                .map_err(|err| localize_and_emit_app_hint(err, localizer))?
+                .ok_or_else(|| {
+                    localize_and_emit_app_hint(
+                        AppError::ObjectNotFound {
+                            scan_ulid: scan_ulid.to_owned(),
+                            object_id: row.object_id,
+                        },
+                        localizer,
+                    )
+                })?;
+            return Ok(Some((row.object_id, summary)));
+        }
+
+        offset = offset.saturating_add(page.rows.len());
+        if page.rows.is_empty() || u64::try_from(offset).unwrap_or(u64::MAX) >= page.total_matches {
+            break;
+        }
+    }
+    Ok(None)
+}
+
+fn canonicalize_uri_for_lookup(raw_uri: &str) -> Option<String> {
+    if raw_uri.starts_with("file://") {
+        let parsed = parse_file_uri_to_path(raw_uri).ok()?;
+        let abs = std::path::absolute(&parsed).unwrap_or(parsed);
+        return Some(path_to_file_uri(&abs));
+    }
+    if raw_uri.contains("://") {
+        return None;
+    }
+    let path = Path::new(raw_uri);
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    Some(path_to_file_uri(&abs))
+}
+
+fn path_to_file_uri(abs_path: &Path) -> String {
+    let raw = abs_path.to_string_lossy();
+    let (stripped, convert_backslash) = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        return format!("file://{}", unc.replace('\\', "/"));
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        (rest, true)
+    } else {
+        (raw.as_ref(), cfg!(windows))
+    };
+
+    let slash: Cow<'_, str> = if convert_backslash && stripped.contains('\\') {
+        Cow::Owned(stripped.replace('\\', "/"))
+    } else {
+        Cow::Borrowed(stripped)
+    };
+
+    if let Some(unc) = slash.strip_prefix("//") {
+        format!("file://{unc}")
+    } else if slash.starts_with('/') {
+        format!("file://{slash}")
+    } else {
+        format!("file:///{slash}")
     }
 }
 
@@ -335,15 +500,13 @@ fn error_entry<'a>(
 }
 
 fn print_reveal_text(
-    args: &RevealArgs,
+    scan_ulid: &str,
+    object_id: u64,
     show_context: bool,
     entries: &[(usize, &FindingRecord, RevealContextOutcome)],
 ) {
     if entries.is_empty() {
-        println!(
-            "no findings for object {} in scan {}",
-            args.object, args.scan
-        );
+        println!("no findings for object {object_id} in scan {scan_ulid}");
         return;
     }
 

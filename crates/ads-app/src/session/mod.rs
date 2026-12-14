@@ -3,6 +3,7 @@
 
 mod events;
 mod sink;
+mod spec;
 mod types;
 
 use std::fmt;
@@ -12,13 +13,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use ads_config::ScanIndexEntry;
 use ads_export::StreamingExportSink;
 use ads_extract::ExtractorRegistry;
-use ads_flow::{
-    ContextStorePolicy, DataSource, FsDataSource, FsDiscoveryConfig, PipelineConfig, PipelineError,
-    STDIN_SOURCE_URI, ScanPipeline, StdinDataSource,
-};
+use ads_flow::{ContextStorePolicy, DataSource, PipelineConfig, PipelineError, ScanPipeline};
 use ads_mem::{AntiBombLimits, MemoryGovernor, MemoryProfile};
 use ads_reveal::KeyLookup;
 use ads_sink::{
@@ -34,11 +31,17 @@ use crate::workspace::Workspace;
 
 use events::{EVENT_CHANNEL_CAPACITY, EventSubscribers, ObserverArgs, run_event_observer};
 use sink::{CoordinatedSink, StoreCreateParams, build_sinks};
+pub(crate) use spec::labels_from_spec;
+use spec::{
+    StartScanSpecArgs, index_entry_from_meta, persist_start_scan_metadata,
+    resolve_resume_runtime_overrides, resolve_resume_source, resolve_scan_source,
+    resolve_start_run_options, spec_source_from_scan_source,
+};
 use types::DEFAULT_EVENT_TICK_INTERVAL;
 
 pub use types::{
     IncrementalMode, ResumeScanOptions, ScanEvent, ScanOutputTarget, ScanRunOutcome, ScanSource,
-    StartScanOptions,
+    StallTimeoutOverride, StartScanOptions,
 };
 
 /// Active reactive scan session running [`ScanPipeline`] on a dedicated coordinator OS thread.
@@ -57,7 +60,13 @@ pub struct ScanSession {
 impl Drop for ScanSession {
     fn drop(&mut self) {
         if self.coordinator.is_some() {
-            self.cancel_flag.store(true, Ordering::Release);
+            if !self.cancel_flag.load(Ordering::Acquire) {
+                if self.scan_ulid.is_some() {
+                    self.pause_flag.store(true, Ordering::Release);
+                } else {
+                    self.cancel_flag.store(true, Ordering::Release);
+                }
+            }
             if let Some(wake_tx) = self.observer_wake.take() {
                 let _ = wake_tx.try_send(());
             }
@@ -184,62 +193,6 @@ fn build_governor(
     (memory_profile, governor)
 }
 
-fn resolve_scan_source(
-    source: ScanSource,
-) -> Result<(Box<dyn DataSource + Send>, Vec<String>), AppError> {
-    match source {
-        ScanSource::Fs(fs_cfg) => {
-            let labels = canonical_target_labels(&fs_cfg.roots);
-            Ok((Box::new(FsDataSource::new(fs_cfg)?), labels))
-        }
-        ScanSource::Stdin => Ok((
-            Box::new(StdinDataSource::from_stdin()),
-            vec![String::from(STDIN_SOURCE_URI)],
-        )),
-        ScanSource::Reader(reader) => Ok((
-            Box::new(StdinDataSource::from_boxed_reader(reader)),
-            vec![String::from(STDIN_SOURCE_URI)],
-        )),
-        ScanSource::Custom { source, targets } => Ok((source, targets)),
-    }
-}
-
-fn resolve_resume_source(
-    scan_ulid: &str,
-    options: &mut ResumeScanOptions,
-    stored_labels: Vec<String>,
-) -> Result<(Box<dyn DataSource + Send>, Vec<String>), AppError> {
-    if let Some(custom) = options.custom_source.take() {
-        return Ok((custom, stored_labels));
-    }
-    if let Some(fs_cfg) = options.fs_discovery_override.take() {
-        let labels = canonical_target_labels(&fs_cfg.roots);
-        return Ok((Box::new(FsDataSource::new(fs_cfg)?), labels));
-    }
-    if let Some(roots) = options.targets_override.take() {
-        let labels = canonical_target_labels(&roots);
-        return Ok((
-            Box::new(FsDataSource::new(FsDiscoveryConfig::new(roots))?),
-            labels,
-        ));
-    }
-    if stored_labels.is_empty() {
-        return Err(AppError::InvalidInput(format!(
-            "scan '{scan_ulid}' has no recorded targets to resume; supply targets_override"
-        )));
-    }
-    if stored_labels.iter().any(|t| t == STDIN_SOURCE_URI) {
-        return Err(AppError::InvalidInput(format!(
-            "scan '{scan_ulid}' originated from stdin and cannot be resumed"
-        )));
-    }
-    let roots: Vec<PathBuf> = stored_labels.iter().map(PathBuf::from).collect();
-    Ok((
-        Box::new(FsDataSource::new(FsDiscoveryConfig::new(roots))?),
-        stored_labels,
-    ))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn build_pipeline_config(
     memory_profile: MemoryProfile,
@@ -302,25 +255,12 @@ pub fn start_scan(
 
     let (memory_profile, governor) =
         build_governor(workspace, options.memory_profile, options.anti_bomb_limits);
-
-    let read_plan = options.read_plan.unwrap_or_else(|| {
-        let window_size = profile
-            .fast_scan_sample_bytes
-            .map_or(65_536, |total| (total / 8).max(4096));
-        profile.read_plan.to_read_plan(1, 8, window_size)
-    });
-    let include_raw_bool = options
-        .include_raw_values
-        .unwrap_or(profile.include_raw_values);
-    let context_radius = options
-        .store_context_radius
-        .or(profile.store_context_radius);
-    let object_stall_timeout = options
-        .object_stall_timeout
-        .or_else(|| profile.stall_timeout_secs.map(Duration::from_secs));
+    let (read_plan, include_raw_bool, context_radius, object_stall_timeout) =
+        resolve_start_run_options(&options, profile);
 
     let incremental_baseline =
         resolve_incremental_baseline(workspace, &options.incremental, plan_fingerprint)?;
+    let spec_source = spec_source_from_scan_source(&source);
     let (boxed_source, target_labels) = resolve_scan_source(source)?;
 
     let telemetry = Arc::new(TelemetryTracker::new());
@@ -344,13 +284,29 @@ pub fn start_scan(
             detector_manifest: detector_manifest_from_plan(&plan),
             untrusted_packs_allowed: plan_state.untrusted_packs_allowed,
             untrusted_pack_ids: plan_state.untrusted_pack_ids.clone(),
+            targets: target_labels.clone(),
+            job_id: options.job_id.clone(),
+            trigger: options.trigger.clone(),
         },
     )?;
 
     if let Some(ref s) = store {
-        workspace
-            .store()
-            .register_scan(index_entry_from_meta(&s.meta(), target_labels.clone()))?;
+        persist_start_scan_metadata(
+            workspace,
+            s,
+            StartScanSpecArgs {
+                spec_source,
+                plan_state: &plan_state,
+                read_plan,
+                include_raw_values: include_raw_bool,
+                store_context_radius: context_radius,
+                object_stall_timeout_override: options.object_stall_timeout,
+                object_stall_timeout,
+                job_id: options.job_id,
+                trigger: options.trigger,
+                target_labels: target_labels.clone(),
+            },
+        )?;
     }
 
     let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -391,6 +347,10 @@ pub fn start_scan(
 }
 
 /// Reopens an existing `Paused` (or interrupted) scan and launches a resumed [`ScanSession`].
+///
+/// Memory sizing uses `options.memory_profile` when explicitly provided, otherwise falling back
+/// to the current host's `workspace.config().memory_profile` (never a stale host snapshot from
+/// `scan_spec.json`).
 pub fn resume_scan(
     workspace: &Workspace,
     scan_ulid: &str,
@@ -417,13 +377,19 @@ pub fn resume_scan(
             ))
         })?;
 
+    let scan_spec = workspace.store().try_load_scan_spec(scan_ulid)?;
     let stored_labels = workspace
         .store()
         .get_scan(scan_ulid)?
         .map(|e| e.targets)
         .unwrap_or_default();
-    let (boxed_source, effective_labels) =
-        resolve_resume_source(scan_ulid, &mut options, stored_labels)?;
+    let (boxed_source, effective_labels) = resolve_resume_source(
+        scan_ulid,
+        &mut options,
+        scan_spec.as_ref(),
+        stored_labels,
+        &pre_meta.targets,
+    )?;
 
     let (memory_profile, governor) =
         build_governor(workspace, options.memory_profile, options.anti_bomb_limits);
@@ -442,12 +408,8 @@ pub fn resume_scan(
 
     let resume_state = store.export_resume_state();
     let epoch = store.epoch();
-    let context_radius = options
-        .store_context_radius
-        .or(profile.store_context_radius);
-    let object_stall_timeout = options
-        .object_stall_timeout
-        .or_else(|| profile.stall_timeout_secs.map(Duration::from_secs));
+    let (context_radius, object_stall_timeout) =
+        resolve_resume_runtime_overrides(&options, scan_spec.as_ref(), profile);
 
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let pause_flag = Arc::new(AtomicBool::new(false));
@@ -606,7 +568,7 @@ fn run_coordinator(args: SpawnSessionArgs) -> Result<ScanRunOutcome, AppError> {
     match run_res {
         Ok(report) => {
             let final_state = report.lifecycle_state;
-            let summary = match finalize_successful_run(
+            let (summary, distinct_values) = match finalize_successful_run(
                 &coord,
                 args.store.as_deref(),
                 args.streaming_sink.as_deref(),
@@ -614,12 +576,16 @@ fn run_coordinator(args: SpawnSessionArgs) -> Result<ScanRunOutcome, AppError> {
                 final_state,
             ) {
                 Ok(sum) => {
+                    let distinct_values = args
+                        .store
+                        .as_deref()
+                        .and_then(|s| s.distinct_stats().ok().map(|d| d.total_distinct_values));
                     coord.close();
                     if let Some(store) = &args.store {
                         let entry = index_entry_from_meta(&store.meta(), args.target_labels);
                         args.workspace_store.upsert_scan(entry)?;
                     }
-                    sum
+                    (sum, distinct_values)
                 }
                 Err(err) => {
                     if let Some(store) = &args.store {
@@ -659,6 +625,7 @@ fn run_coordinator(args: SpawnSessionArgs) -> Result<ScanRunOutcome, AppError> {
                 final_state,
                 max_severity,
                 errored_objects,
+                distinct_values,
             })
         }
         Err(err) => {
@@ -765,34 +732,6 @@ fn resolve_incremental_baseline(
             Ok(None)
         }
     }
-}
-
-fn index_entry_from_meta(meta: &ads_store::ScanMeta, targets: Vec<String>) -> ScanIndexEntry {
-    ScanIndexEntry {
-        scan_ulid: meta.scan_ulid.clone(),
-        started_at_ns: meta.started_at_ns,
-        finished_at_ns: meta.finished_at_ns,
-        status: meta.status,
-        epoch: meta.epoch,
-        scan_profile: meta.scan_profile.clone(),
-        read_plan: meta.read_plan,
-        untrusted_packs_allowed: meta.untrusted_packs_allowed,
-        untrusted_pack_ids: meta.untrusted_pack_ids.clone(),
-        include_raw_values: meta.include_raw_values,
-        targets,
-    }
-}
-
-fn canonical_target_labels(roots: &[PathBuf]) -> Vec<String> {
-    roots
-        .iter()
-        .map(|p| {
-            std::path::absolute(p)
-                .unwrap_or_else(|_| p.clone())
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect()
 }
 
 fn normalize_tick_interval(d: Duration) -> Duration {
@@ -938,6 +877,9 @@ mod tests {
             detector_manifest: detector_manifest_from_plan(&plan_state.plan),
             untrusted_packs_allowed: false,
             untrusted_pack_ids: Vec::new(),
+            targets: Vec::new(),
+            job_id: None,
+            trigger: ads_sink::ScanTrigger::default(),
         }
     }
 
@@ -1101,7 +1043,8 @@ mod tests {
         let tmp = TempDir::new().expect("tempdir");
         let ws = open_test_workspace(&tmp.path().join("ws"));
 
-        // 1. Dropping a live ScanSession cancels coordinator, wakes observer promptly, and emits Cancelled.
+        // 1. Dropping a live ScanStore-backed ScanSession gracefully pauses coordinator,
+        //    wakes observer promptly, and emits Paused + Paused { epoch } in index.json.
         {
             let (started_tx, started_rx) = bounded(1);
             let (_release_tx, release_rx) = bounded(1);
@@ -1143,8 +1086,8 @@ mod tests {
             assert!(
                 events
                     .iter()
-                    .any(|ev| matches!(ev, ScanEvent::Cancelled { .. })),
-                "expected Cancelled event on Drop, got {events:?}"
+                    .any(|ev| matches!(ev, ScanEvent::Paused { .. })),
+                "expected Paused event on Store Drop, got {events:?}"
             );
 
             let entry = ws
@@ -1152,10 +1095,14 @@ mod tests {
                 .get_scan(&scan_ulid)
                 .expect("get_scan")
                 .expect("entry exists");
-            assert_eq!(entry.status, ScanLifecycleState::Cancelled);
+            assert!(
+                matches!(entry.status, ScanLifecycleState::Paused { .. }),
+                "expected Paused status on Store Drop, got {:?}",
+                entry.status
+            );
         }
 
-        // 2. detach() allows scan to run in background without cancelling on drop.
+        // 2. detach() allows scan to run in background without cancelling/pausing on drop.
         {
             let (started_tx, started_rx) = bounded(1);
             let (release_tx, release_rx) = bounded(1);
@@ -1199,5 +1146,193 @@ mod tests {
                 "detached ScanSession must complete in background"
             );
         }
+    }
+
+    #[test]
+    fn scan_session_explicit_cancel_before_drop_still_cancels_store_session() {
+        let tmp = TempDir::new().expect("tempdir");
+        let ws = open_test_workspace(&tmp.path().join("ws_cancel_drop"));
+        let (started_tx, started_rx) = bounded(1);
+        let (_release_tx, release_rx) = bounded(1);
+        let session = start_scan(
+            &ws,
+            ScanSource::Custom {
+                source: Box::new(WaitUntilCancelOrSignalSource {
+                    started_tx,
+                    release_rx,
+                }),
+                targets: vec![String::from("/tmp/drop_cancel_test")],
+            },
+            StartScanOptions {
+                event_tick_interval: Duration::from_secs(60),
+                io_threads: Some(1),
+                cpu_threads: Some(1),
+                ..StartScanOptions::default()
+            },
+        )
+        .expect("start scan");
+        let scan_ulid = session.scan_ulid().expect("scan_ulid").to_owned();
+        let rx = session.subscribe_events();
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("started");
+
+        session.cancel();
+        drop(session);
+
+        let terminal = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("terminal event");
+        let events: Vec<ScanEvent> = std::iter::once(terminal).chain(rx.try_iter()).collect();
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, ScanEvent::Cancelled { .. })),
+            "expected Cancelled event after explicit cancel() + Drop, got {events:?}"
+        );
+
+        let entry = ws
+            .store()
+            .get_scan(&scan_ulid)
+            .expect("get_scan")
+            .expect("entry exists");
+        assert_eq!(entry.status, ScanLifecycleState::Cancelled);
+    }
+
+    #[test]
+    fn scan_session_drop_streaming_cancels_and_wakes_observer() {
+        let tmp = TempDir::new().expect("tempdir");
+        let ws = open_test_workspace(&tmp.path().join("ws_stream_drop"));
+        let (started_tx, started_rx) = bounded(1);
+        let (_release_tx, release_rx) = bounded(1);
+
+        let session = start_scan(
+            &ws,
+            ScanSource::Custom {
+                source: Box::new(WaitUntilCancelOrSignalSource {
+                    started_tx,
+                    release_rx,
+                }),
+                targets: vec![String::from("/tmp/drop_streaming_test")],
+            },
+            StartScanOptions {
+                output: ScanOutputTarget::Streaming {
+                    format: StreamExportFormat::Jsonl,
+                    writer: Box::new(Vec::new()),
+                    excel_bom: false,
+                    tool_version: None,
+                },
+                event_tick_interval: Duration::from_secs(60),
+                io_threads: Some(1),
+                cpu_threads: Some(1),
+                ..StartScanOptions::default()
+            },
+        )
+        .expect("start streaming scan");
+        assert!(session.scan_ulid().is_none());
+        let rx = session.subscribe_events();
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("started");
+
+        let t0 = Instant::now();
+        drop(session);
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "Streaming Drop took too long ({elapsed:?}), observer or coordinator leaked"
+        );
+
+        let terminal = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("terminal event");
+        let events: Vec<ScanEvent> = std::iter::once(terminal).chain(rx.try_iter()).collect();
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, ScanEvent::Cancelled { scan_ulid: None })),
+            "expected Cancelled event on Streaming Drop, got {events:?}"
+        );
+    }
+
+    #[test]
+    fn resume_scan_uses_override_or_current_host_workspace_memory_profile() {
+        let tmp = TempDir::new().expect("tempdir");
+        let ws_dir = tmp.path().join("ws_mem");
+        let scan_root = tmp.path().join("corpus");
+        std::fs::create_dir_all(&scan_root).expect("mkdir corpus");
+        std::fs::write(scan_root.join("doc.txt"), "hello world\n").expect("write doc");
+
+        // Start scan on a Quiet workspace.
+        let ws_quiet = open_test_workspace(&ws_dir);
+        let mut cfg = ws_quiet.store().load_or_default_config().expect("load cfg");
+        cfg.memory_profile = ads_config::MemoryProfileSetting::Quiet;
+        ws_quiet.store().save_config(&cfg).expect("save quiet cfg");
+        drop(ws_quiet);
+
+        let mut open_opts = crate::workspace::WorkspaceOpenOptions::portable(&ws_dir);
+        open_opts.keystore_backend = Some(Box::new(ads_reveal::InMemoryKeystoreBackend::new()));
+        let ws_quiet = Workspace::open(open_opts).expect("reopen quiet ws");
+        assert_eq!(
+            ws_quiet.config().memory_profile,
+            ads_config::MemoryProfileSetting::Quiet
+        );
+
+        let session = start_scan(
+            &ws_quiet,
+            ScanSource::fs_paths(vec![scan_root]),
+            StartScanOptions {
+                io_threads: Some(1),
+                cpu_threads: Some(1),
+                ..StartScanOptions::default()
+            },
+        )
+        .expect("start scan");
+        session.pause();
+        let paused = session.wait().expect("wait paused");
+        let scan_ulid = paused.scan_ulid.expect("scan_ulid");
+        let scan_dir = paused.scan_dir.expect("scan_dir");
+        if !matches!(paused.final_state, ScanLifecycleState::Paused { .. }) {
+            let mut meta = ads_store::ScanMeta::read(&scan_dir).expect("read meta");
+            meta.status = ScanLifecycleState::Paused { epoch: 0 };
+            ads_store::ScanMeta::write_atomic(&scan_dir, &meta).expect("write paused meta");
+        }
+        let saved_key = ws_quiet.active_key().clone();
+        drop(ws_quiet);
+
+        // Simulate resuming on a host/workspace configured with MaxServer memory_profile.
+        cfg.memory_profile = ads_config::MemoryProfileSetting::MaxServer;
+        ads_config::WorkspaceStore::portable(&ws_dir)
+            .save_config(&cfg)
+            .expect("save max_server cfg");
+        let mut open_fast = crate::workspace::WorkspaceOpenOptions::portable(&ws_dir);
+        open_fast.keystore_backend = Some(Box::new(ads_reveal::InMemoryKeystoreBackend::new()));
+        let ws_fast = Workspace::open(open_fast).expect("open max_server ws");
+        ws_fast.register_key(saved_key);
+
+        // 1. Default ResumeScanOptions (memory_profile = None) uses current host's workspace.config().memory_profile (MaxServer).
+        let (mem_default, _gov_default) =
+            build_governor(&ws_fast, ResumeScanOptions::default().memory_profile, None);
+        assert_eq!(mem_default, MemoryProfile::MaxServer);
+
+        // 2. Explicit ResumeScanOptions { memory_profile: Some(Quiet), .. } overrides host config.
+        let (mem_explicit, _gov_explicit) =
+            build_governor(&ws_fast, Some(MemoryProfile::Quiet), None);
+        assert_eq!(mem_explicit, MemoryProfile::Quiet);
+
+        // 3. End-to-end resume_scan completes cleanly with current host profile.
+        let resumed = resume_scan(
+            &ws_fast,
+            &scan_ulid,
+            ResumeScanOptions {
+                io_threads: Some(1),
+                cpu_threads: Some(1),
+                ..ResumeScanOptions::default()
+            },
+        )
+        .expect("resume scan")
+        .wait()
+        .expect("wait resumed");
+        assert_eq!(resumed.final_state, ScanLifecycleState::Completed);
     }
 }

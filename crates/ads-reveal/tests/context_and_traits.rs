@@ -822,3 +822,125 @@ fn mask_dispatcher_prioritizes_custom_rewriter_and_delegates_flat_and_truncated(
     );
     assert!(FlatFileRewriter.supports(&flat_file, &[flat_item], &MaskOptions::default()));
 }
+
+fn build_redact_label_test_plan() -> Arc<DetectionPlan> {
+    let card_det = cbor_detector(
+        "global.payment.card",
+        r"\d{4}[- ]\d{4}[- ]\d{4}[- ]\d{4}",
+        &BoundaryRule::symmetric(BoundarySpec::Digit),
+        Normalizer::DigitsOnly,
+        &[ValidatorSpec::NotDegenerate, ValidatorSpec::Luhn],
+        -2.0,
+        0.5,
+        None,
+        3.0,
+        MaskConfig::redact_label(),
+    );
+    let snils_det = cbor_detector(
+        "ru.gov.snils",
+        r"\d{3}-\d{3}-\d{3}[ -]\d{2}",
+        &BoundaryRule::symmetric(BoundarySpec::Digit),
+        Normalizer::DigitsOnly,
+        &[ValidatorSpec::NotDegenerate],
+        -2.0,
+        0.85,
+        Some(0.5),
+        3.0,
+        MaskConfig::redact_label(),
+    );
+    let pack = build_signed_pack(&[card_det, snils_det]);
+    let options = PlanOptions {
+        user_signatures: vec![UserSignature {
+            key: String::from("user.sig.fio"),
+            literal: String::from("Иванов Иван Иванович"),
+            severity: Severity::High,
+            boundary_mode: UserSigBoundary::WholeWord,
+            case_insensitive: true,
+            mask_default: MaskConfig::redact_label(),
+        }],
+        ..PlanOptions::default()
+    };
+    Arc::new(
+        DetectionPlan::from_sources_with_options(
+            [(ads_pack::PackSourceKind::Builtin, pack)],
+            &BTreeSet::new(),
+            &options,
+        )
+        .expect("valid plan"),
+    )
+}
+
+#[test]
+fn reveal_context_supports_redact_label_in_target_only_and_mask_all_modes() {
+    let dir = tempdir().expect("tempdir");
+    let line = "Иванов Иван Иванович,4276-3800-1234-5679,112-233-445 95\n";
+    let path = dir.path().join("redact_label.csv");
+    fs::write(&path, line.as_bytes()).unwrap();
+
+    let plan = build_redact_label_test_plan();
+
+    let key = LedgerMasterKey::from_bytes([0x21u8; 32]);
+    let card_start = line.find("4276-3800-1234-5679").unwrap() as u64;
+    let card_end = card_start + "4276-3800-1234-5679".len() as u64;
+    let card_loc = Locator::file_byte_range("file:///redact_label.csv", card_start, card_end);
+    let card_hmac = key.compute_value_hmac(
+        "global.payment.card",
+        NORMALIZER_VERSION_V1,
+        b"4276380012345679",
+    );
+
+    assert_eq!(
+        ads_reveal::apply_mask_for_detector(
+            "4276-3800-1234-5679",
+            &MaskConfig::redact_label(),
+            "global.payment.card",
+        )
+        .as_str(),
+        "[GLOBAL_PAYMENT_CARD]"
+    );
+
+    let service = RevealContextService::new(plan);
+
+    let mut req_target_only = RevealContextRequest::new(
+        &path,
+        &card_loc,
+        "global.payment.card",
+        *key.key_id(),
+        card_hmac,
+    );
+    req_target_only.mode = ContextDisplayMode::MaskTargetOnly;
+    match service.reveal_context(&req_target_only, &key) {
+        RevealContextOutcome::Revealed {
+            snippet,
+            masked_preview,
+            ..
+        } => {
+            assert_eq!(masked_preview, "[GLOBAL_PAYMENT_CARD]");
+            assert!(snippet.contains("[GLOBAL_PAYMENT_CARD]"));
+            assert!(snippet.contains("Иванов Иван Иванович"));
+        }
+        other => panic!("expected Revealed for MaskTargetOnly, got {other:?}"),
+    }
+
+    let req_all = RevealContextRequest::new(
+        &path,
+        &card_loc,
+        "global.payment.card",
+        *key.key_id(),
+        card_hmac,
+    );
+    match service.reveal_context(&req_all, &key) {
+        RevealContextOutcome::Revealed {
+            snippet,
+            masked_preview,
+            ..
+        } => {
+            assert_eq!(masked_preview, "[GLOBAL_PAYMENT_CARD]");
+            assert_eq!(
+                snippet.as_str(),
+                "[USER_SIG_FIO],[GLOBAL_PAYMENT_CARD],[RU_GOV_SNILS]\n"
+            );
+        }
+        other => panic!("expected Revealed for MaskAllFindings, got {other:?}"),
+    }
+}

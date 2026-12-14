@@ -1,26 +1,32 @@
 //! Format-aware transactional rewriter for `CSV`/`TSV` (`CsvFormatRewriter`).
 
+mod scanner;
+
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::Path;
 
 use ads_reveal::{
     DetectorCatalog, FormatRewriter, KeyLookup, MaskItem, MaskOptions, MaskOutcome, MaskWarning,
-    SpanVerifyStatus, TransactionalMasker, apply_mask,
+    STREAMING_MASK_THRESHOLD_BYTES, SpanVerifyStatus, TransactionalMasker, apply_mask_for_detector,
 };
 use ads_types::{LocatorSegment, ObjectFlags};
-use memchr::{memchr, memchr2, memchr3};
+use memchr::memchr;
 use zeroize::Zeroizing;
 
-use crate::csv::{MAX_QUOTED_FIELD_BYTES, detect_delimiter};
+use crate::csv::detect_delimiter;
 use crate::resolver::{decode_without_bom, resolve_csv_encoding, verify_raw_slice_in_window};
 use crate::text::TextEncoding;
 
 use super::{
-    PreparedTarget, RewriteResult, abort_rewrite, apply_text_edits,
-    assign_explicit_targets_in_text, find_all_verified_matches_in_text, has_overlapping_u64_ranges,
-    prepare_targets,
+    PreparedTarget, PreparedTextMatcher, RewriteResult, abort_rewrite, apply_text_edits,
+    assign_explicit_targets_in_text, has_overlapping_u64_ranges, prepare_targets,
+};
+
+use scanner::{
+    CSV_STREAM_CHUNK_BYTES, ChunkedCsvCursor, CsvFieldSpan, copy_file_range, io_err_box,
+    read_file_range_into, read_head_up_to, scan_csv_field_spans, scan_next_csv_field,
 };
 
 /// Format-aware transactional rewriter for `CSV` and `TSV` files.
@@ -149,19 +155,10 @@ impl FormatRewriter for CsvFormatRewriter {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct CsvFieldSpan {
-    raw_start: usize,
-    raw_end: usize,
-    content_start: usize,
-    content_end: usize,
-    is_quoted: bool,
-}
-
 #[derive(Debug, Clone)]
 struct ByteReplacement {
-    start: usize,
-    end: usize,
+    start: u64,
+    end: u64,
     bytes: Vec<u8>,
 }
 
@@ -180,31 +177,44 @@ fn rewrite_csv_file(
         return Ok((0, Vec::new()));
     }
 
-    let raw_bytes = Zeroizing::new(
-        fs::read(resolved_source).map_err(|e| Box::new(MaskOutcome::IoError(e.to_string())))?,
-    );
+    let mut src_file = File::open(resolved_source).map_err(io_err_box)?;
     if prepared.is_empty() {
         if let Some(out_file) = temp_file {
-            out_file
-                .write_all(&raw_bytes)
-                .map_err(|e| Box::new(MaskOutcome::IoError(e.to_string())))?;
+            io::copy(&mut src_file, out_file).map_err(io_err_box)?;
         }
         return Ok((0, Vec::new()));
     }
+
+    let file_len = src_file.metadata().map_err(io_err_box)?.len();
+    let threshold = options
+        .streaming_mask_threshold_bytes
+        .unwrap_or(STREAMING_MASK_THRESHOLD_BYTES);
+
+    if file_len > threshold {
+        return rewrite_csv_file_streaming(
+            resolved_source,
+            src_file,
+            file_len,
+            temp_file,
+            prefer_tsv,
+            prepared,
+            flat_items,
+            escaped_groups,
+            truncated,
+            options,
+        );
+    }
+
+    drop(src_file);
+    let raw_bytes = Zeroizing::new(fs::read(resolved_source).map_err(io_err_box)?);
 
     let (encoding, bom_len) = resolve_csv_encoding(options.encoding.as_deref(), &raw_bytes, false)
         .map_err(|msg| Box::new(MaskOutcome::AbortedInvalidOptions(msg)))?;
 
     let body = &raw_bytes[bom_len.min(raw_bytes.len())..];
-    let delimiter = if encoding.is_utf16() {
-        let sample_len = body.len().min(64 * 1024) & !1;
-        let head_utf8 = Zeroizing::new(decode_without_bom(encoding, &body[..sample_len]));
-        detect_delimiter(head_utf8.as_bytes(), prefer_tsv)
-    } else {
-        detect_delimiter(body, prefer_tsv)
-    };
+    let delimiter = detect_csv_delimiter(body, encoding, prefer_tsv);
 
-    let fields = scan_csv_field_spans(&raw_bytes, bom_len, delimiter, encoding);
+    let fields = scan_csv_field_spans(&raw_bytes, bom_len, delimiter, encoding)?;
 
     if truncated {
         return rewrite_csv_truncated(
@@ -250,6 +260,16 @@ fn rewrite_csv_file(
     Ok((replaced_count, Vec::new()))
 }
 
+fn detect_csv_delimiter(body: &[u8], encoding: TextEncoding, prefer_tsv: bool) -> u8 {
+    if encoding.is_utf16() {
+        let sample_len = body.len().min(CSV_STREAM_CHUNK_BYTES) & !1;
+        let head_utf8 = Zeroizing::new(decode_without_bom(encoding, &body[..sample_len]));
+        detect_delimiter(head_utf8.as_bytes(), prefer_tsv)
+    } else {
+        detect_delimiter(body, prefer_tsv)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn plan_flat_csv_replacement(
     raw_bytes: &[u8],
@@ -266,17 +286,50 @@ fn plan_flat_csv_replacement(
     if start < bom_len as u64 || start > end || end > total_len {
         return abort_rewrite(MaskOutcome::AbortedSourceModified);
     }
-    let s_usize =
-        usize::try_from(start).map_err(|_| Box::new(MaskOutcome::AbortedSourceModified))?;
-    let e_usize = usize::try_from(end).map_err(|_| Box::new(MaskOutcome::AbortedSourceModified))?;
 
-    let field = find_enclosing_field(fields, s_usize, e_usize)
+    let field = find_enclosing_field(fields, start, end)
         .ok_or_else(|| Box::new(MaskOutcome::AbortedSourceModified))?;
 
-    let cell_bytes = &raw_bytes[field.content_start..field.content_end];
+    let c_start = usize::try_from(field.content_start)
+        .map_err(|_| Box::new(MaskOutcome::AbortedSourceModified))?;
+    let c_end = usize::try_from(field.content_end)
+        .map_err(|_| Box::new(MaskOutcome::AbortedSourceModified))?;
+    let cell_bytes = &raw_bytes[c_start..c_end];
+    let rel_start = start - field.content_start;
+    let rel_end = end - field.content_start;
+    let encoded = plan_flat_csv_replacement_from_cell(
+        cell_bytes,
+        rel_start,
+        rel_end,
+        field.is_quoted,
+        encoding,
+        delimiter,
+        target,
+        options,
+    )?;
+
+    Ok(ByteReplacement {
+        start,
+        end,
+        bytes: encoded,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_flat_csv_replacement_from_cell(
+    cell_bytes: &[u8],
+    rel_start: u64,
+    rel_end: u64,
+    is_quoted: bool,
+    encoding: TextEncoding,
+    delimiter: u8,
+    target: &PreparedTarget<'_>,
+    options: &MaskOptions<'_>,
+) -> RewriteResult<Vec<u8>> {
     let cell_len = cell_bytes.len() as u64;
-    let rel_start = start - field.content_start as u64;
-    let rel_end = end - field.content_start as u64;
+    if rel_start > rel_end || rel_end > cell_len {
+        return abort_rewrite(MaskOutcome::AbortedSourceModified);
+    }
 
     let (_, status) = verify_raw_slice_in_window(
         cell_bytes,
@@ -314,10 +367,13 @@ fn plan_flat_csv_replacement(
         }
     }
 
-    let live_str = Zeroizing::new(decode_without_bom(encoding, &raw_bytes[s_usize..e_usize]));
-    let masked = apply_mask(&live_str, &target.mask_config);
+    let r_s =
+        usize::try_from(rel_start).map_err(|_| Box::new(MaskOutcome::AbortedSourceModified))?;
+    let r_e = usize::try_from(rel_end).map_err(|_| Box::new(MaskOutcome::AbortedSourceModified))?;
+    let live_str = Zeroizing::new(decode_without_bom(encoding, &cell_bytes[r_s..r_e]));
+    let masked = apply_mask_for_detector(&live_str, &target.mask_config, target.detector_key());
 
-    let final_masked = if !field.is_quoted {
+    let final_masked = if !is_quoted {
         if has_unquoted_csv_injection(&masked, delimiter) {
             return abort_rewrite(MaskOutcome::AbortedCsvDelimiterInjection);
         }
@@ -328,17 +384,11 @@ fn plan_flat_csv_replacement(
         masked
     };
 
-    let encoded = encoding.encode_str(&final_masked).ok_or_else(|| {
+    encoding.encode_str(&final_masked).ok_or_else(|| {
         Box::new(MaskOutcome::AbortedEncodingUnmappable {
             encoding: encoding.name().to_string(),
             mask_char: target.mask_config.mask_char,
         })
-    })?;
-
-    Ok(ByteReplacement {
-        start: s_usize,
-        end: e_usize,
-        bytes: encoded,
     })
 }
 
@@ -370,6 +420,31 @@ fn plan_escaped_csv_replacement(
         usize::try_from(cell_end).map_err(|_| Box::new(MaskOutcome::AbortedSourceModified))?;
 
     let raw_cell = &raw_bytes[s_usize..e_usize];
+    let (encoded, cnt) = plan_escaped_csv_replacement_from_cell(
+        raw_cell,
+        encoding,
+        prepared,
+        item_indices,
+        options,
+    )?;
+
+    Ok((
+        ByteReplacement {
+            start: cell_start,
+            end: cell_end,
+            bytes: encoded,
+        },
+        cnt,
+    ))
+}
+
+fn plan_escaped_csv_replacement_from_cell(
+    raw_cell: &[u8],
+    encoding: TextEncoding,
+    prepared: &[PreparedTarget<'_>],
+    item_indices: &[usize],
+    options: &MaskOptions<'_>,
+) -> RewriteResult<(Vec<u8>, usize)> {
     let (cell_text, trailing_ws) = unescape_quoted_cell_with_tail(raw_cell, encoding)
         .ok_or_else(|| Box::new(MaskOutcome::AbortedSourceModified))?;
 
@@ -404,14 +479,7 @@ fn plan_escaped_csv_replacement(
             })
         })?;
 
-    Ok((
-        ByteReplacement {
-            start: s_usize,
-            end: e_usize,
-            bytes: encoded,
-        },
-        edits.len(),
-    ))
+    Ok((encoded, edits.len()))
 }
 
 fn encode_quoted_csv_cell(
@@ -440,18 +508,23 @@ fn rewrite_csv_truncated(
     options: &MaskOptions<'_>,
 ) -> RewriteResult<(usize, Vec<MaskWarning>)> {
     let unique_targets = super::dedup_targets(prepared);
+    let mut text_matcher = PreparedTextMatcher::new(&unique_targets)?;
 
     let mut replacements = Vec::new();
     let mut replaced_count = 0usize;
 
     for field in fields {
-        let raw_slice = &raw_bytes[field.raw_start..field.raw_end];
+        let r_s = usize::try_from(field.raw_start)
+            .map_err(|_| Box::new(MaskOutcome::AbortedSourceModified))?;
+        let r_e = usize::try_from(field.raw_end)
+            .map_err(|_| Box::new(MaskOutcome::AbortedSourceModified))?;
+        let raw_slice = &raw_bytes[r_s..r_e];
         if let Some((encoded, count)) = rewrite_single_truncated_field(
             raw_slice,
             field.is_quoted,
             encoding,
             delimiter,
-            &unique_targets,
+            &mut text_matcher,
             options,
         )? {
             replacements.push(ByteReplacement {
@@ -472,7 +545,7 @@ fn rewrite_single_truncated_field(
     is_quoted: bool,
     encoding: TextEncoding,
     delimiter: u8,
-    unique_targets: &[&PreparedTarget<'_>],
+    text_matcher: &mut PreparedTextMatcher<'_>,
     options: &MaskOptions<'_>,
 ) -> RewriteResult<Option<(Vec<u8>, usize)>> {
     let (cell_text, trailing_ws) = if is_quoted {
@@ -487,12 +560,8 @@ fn rewrite_single_truncated_field(
         )
     };
 
-    let (edits, saw_unverified) = find_all_verified_matches_in_text(
-        &cell_text,
-        true,
-        unique_targets,
-        options.custom_validator,
-    )?;
+    let (edits, saw_unverified) =
+        text_matcher.find_all_verified_matches(&cell_text, true, options.custom_validator)?;
     if saw_unverified {
         return abort_rewrite(MaskOutcome::AbortedUnverifiedPlugin);
     }
@@ -500,8 +569,9 @@ fn rewrite_single_truncated_field(
         return Ok(None);
     }
 
+    let targets = text_matcher.targets();
     for edit in &edits {
-        let t = unique_targets[edit.target_index];
+        let t = targets[edit.target_index];
         if !is_quoted && has_unquoted_csv_injection(&edit.masked_value, delimiter) {
             return abort_rewrite(MaskOutcome::AbortedCsvDelimiterInjection);
         }
@@ -522,7 +592,7 @@ fn rewrite_single_truncated_field(
     let encoded = encoded_opt.ok_or_else(|| {
         Box::new(MaskOutcome::AbortedEncodingUnmappable {
             encoding: encoding.name().to_string(),
-            mask_char: unique_targets[edits[0].target_index].mask_config.mask_char,
+            mask_char: targets[edits[0].target_index].mask_config.mask_char,
         })
     })?;
     Ok(Some((encoded, edits.len())))
@@ -534,38 +604,37 @@ fn write_byte_replacements(
     replacements: &mut [ByteReplacement],
 ) -> RewriteResult<()> {
     replacements.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.end.cmp(&b.end)));
-    let mut cursor = 0usize;
+    let total_len = raw_bytes.len() as u64;
+    let mut cursor = 0u64;
     for rep in replacements.iter() {
-        if rep.start < cursor || rep.end > raw_bytes.len() {
+        if rep.start < cursor || rep.end > total_len {
             return abort_rewrite(MaskOutcome::AbortedOverlappingLocators);
         }
         if let Some(out_file) = temp_file.as_deref_mut() {
             if rep.start > cursor {
+                let c_u = usize::try_from(cursor)
+                    .map_err(|_| Box::new(MaskOutcome::AbortedSourceModified))?;
+                let s_u = usize::try_from(rep.start)
+                    .map_err(|_| Box::new(MaskOutcome::AbortedSourceModified))?;
                 out_file
-                    .write_all(&raw_bytes[cursor..rep.start])
-                    .map_err(|e| Box::new(MaskOutcome::IoError(e.to_string())))?;
+                    .write_all(&raw_bytes[c_u..s_u])
+                    .map_err(io_err_box)?;
             }
-            out_file
-                .write_all(&rep.bytes)
-                .map_err(|e| Box::new(MaskOutcome::IoError(e.to_string())))?;
+            out_file.write_all(&rep.bytes).map_err(io_err_box)?;
         }
         cursor = rep.end;
     }
-    if cursor < raw_bytes.len()
+    if cursor < total_len
         && let Some(out_file) = temp_file
     {
-        out_file
-            .write_all(&raw_bytes[cursor..])
-            .map_err(|e| Box::new(MaskOutcome::IoError(e.to_string())))?;
+        let c_u =
+            usize::try_from(cursor).map_err(|_| Box::new(MaskOutcome::AbortedSourceModified))?;
+        out_file.write_all(&raw_bytes[c_u..]).map_err(io_err_box)?;
     }
     Ok(())
 }
 
-fn find_enclosing_field(
-    fields: &[CsvFieldSpan],
-    start: usize,
-    end: usize,
-) -> Option<&CsvFieldSpan> {
+fn find_enclosing_field(fields: &[CsvFieldSpan], start: u64, end: u64) -> Option<&CsvFieldSpan> {
     let idx = fields.partition_point(|f| f.raw_start <= start);
     if idx == 0 {
         return None;
@@ -611,285 +680,281 @@ fn unescape_quoted_cell_with_tail(
     Some((out, trailing_ws))
 }
 
-fn scan_csv_field_spans(
-    raw: &[u8],
-    bom_len: usize,
-    delimiter: u8,
-    encoding: TextEncoding,
-) -> Vec<CsvFieldSpan> {
-    if encoding.is_utf16() {
-        return scan_csv_field_spans_utf16(
-            raw,
-            bom_len,
+#[allow(clippy::too_many_arguments)]
+fn rewrite_csv_file_streaming(
+    resolved_source: &Path,
+    mut src_file: File,
+    file_len: u64,
+    temp_file: Option<&mut File>,
+    prefer_tsv: bool,
+    prepared: &[PreparedTarget<'_>],
+    flat_items: &[(usize, u64, u64)],
+    escaped_groups: &BTreeMap<(u64, u64), Vec<usize>>,
+    truncated: bool,
+    options: &MaskOptions<'_>,
+) -> RewriteResult<(usize, Vec<MaskWarning>)> {
+    let head = read_head_up_to(&mut src_file, CSV_STREAM_CHUNK_BYTES)?;
+    let has_more = file_len > head.len() as u64;
+    let (encoding, bom_len) = resolve_csv_encoding(options.encoding.as_deref(), &head, has_more)
+        .map_err(|msg| Box::new(MaskOutcome::AbortedInvalidOptions(msg)))?;
+
+    let body_head = &head[bom_len.min(head.len())..];
+    let delimiter = detect_csv_delimiter(body_head, encoding, prefer_tsv);
+    let bom_u64 = bom_len as u64;
+
+    if truncated {
+        return rewrite_csv_truncated_streaming(
+            resolved_source,
+            src_file,
+            file_len,
+            temp_file,
+            bom_u64,
+            encoding,
             delimiter,
-            encoding == TextEncoding::Utf16Be,
+            prepared,
+            options,
         );
     }
 
-    let mut fields = Vec::new();
-    let mut pos = bom_len.min(raw.len());
-    while pos < raw.len() {
-        if raw[pos] == b'"'
-            && let Some((span, next_pos)) = try_scan_quoted_span(raw, pos, delimiter)
-        {
-            fields.push(span);
-            pos = next_pos;
-            continue;
+    for &(_, start, end) in flat_items {
+        if start < bom_u64 || start > end || end > file_len {
+            return abort_rewrite(MaskOutcome::AbortedSourceModified);
         }
-        let (span, next_pos) = scan_unquoted_span(raw, pos, delimiter);
-        fields.push(span);
-        pos = next_pos;
     }
-    fields
-}
+    for &(cell_start, cell_end) in escaped_groups.keys() {
+        if cell_start < bom_u64 || cell_start >= cell_end || cell_end > file_len {
+            return abort_rewrite(MaskOutcome::AbortedSourceModified);
+        }
+    }
 
-fn try_scan_quoted_span(
-    raw: &[u8],
-    quote_open: usize,
-    delimiter: u8,
-) -> Option<(CsvFieldSpan, usize)> {
-    let mut scan = quote_open + 1;
-    let mut close_idx = None;
-    while scan < raw.len() {
-        let limit = (quote_open + 1 + MAX_QUOTED_FIELD_BYTES + 2).min(raw.len());
-        if scan >= limit {
-            break;
-        }
-        let q_rel = memchr(b'"', &raw[scan..limit])?;
-        let q = scan + q_rel;
-        if q + 1 < raw.len() && raw[q + 1] == b'"' {
-            scan = q + 2;
-            continue;
-        }
-        close_idx = Some(q);
-        break;
-    }
-    let c_idx = close_idx?;
-    let after = c_idx + 1;
-    let (next_pos, term_pos) = if let Some(rel) = memchr2(delimiter, b'\n', &raw[after..]) {
-        let t = after + rel;
-        if raw[t] == delimiter {
-            (t + 1, t)
-        } else {
-            let end = if t > after && raw[t - 1] == b'\r' {
-                t - 1
-            } else {
-                t
-            };
-            (t + 1, end)
-        }
+    let mut copy_src = File::open(resolved_source).map_err(io_err_box)?;
+    let mut cell_buf = Zeroizing::new(Vec::new());
+    let mut replacements: Vec<ByteReplacement> = Vec::with_capacity(prepared.len());
+    let mut replaced_count = 0usize;
+
+    if flat_items.is_empty() {
+        drop(src_file);
     } else {
-        (raw.len(), raw.len())
-    };
-    Some((
-        CsvFieldSpan {
-            raw_start: quote_open,
-            raw_end: term_pos,
-            content_start: quote_open + 1,
-            content_end: c_idx,
-            is_quoted: true,
-        },
-        next_pos,
-    ))
-}
-
-fn scan_unquoted_span(raw: &[u8], field_start: usize, delimiter: u8) -> (CsvFieldSpan, usize) {
-    let mut scan = field_start;
-    loop {
-        let Some(rel) = memchr3(delimiter, b'"', b'\n', &raw[scan..]) else {
-            return (
-                CsvFieldSpan {
-                    raw_start: field_start,
-                    raw_end: raw.len(),
-                    content_start: field_start,
-                    content_end: raw.len(),
-                    is_quoted: false,
-                },
-                raw.len(),
-            );
-        };
-        let hit = scan + rel;
-        if raw[hit] == b'"' {
-            scan = hit + 1;
-            continue;
-        }
-        if raw[hit] == b'\n' {
-            let raw_end = if hit > field_start && raw[hit - 1] == b'\r' {
-                hit - 1
-            } else {
-                hit
-            };
-            return (
-                CsvFieldSpan {
-                    raw_start: field_start,
-                    raw_end,
-                    content_start: field_start,
-                    content_end: raw_end,
-                    is_quoted: false,
-                },
-                hit + 1,
-            );
-        }
-        return (
-            CsvFieldSpan {
-                raw_start: field_start,
-                raw_end: hit,
-                content_start: field_start,
-                content_end: hit,
-                is_quoted: false,
-            },
-            hit + 1,
-        );
+        replaced_count += collect_streaming_flat_csv_replacements(
+            src_file,
+            &mut copy_src,
+            file_len,
+            bom_u64,
+            encoding,
+            delimiter,
+            prepared,
+            flat_items,
+            options,
+            &mut cell_buf,
+            &mut replacements,
+        )?;
     }
+
+    for (&(cell_start, cell_end), item_indices) in escaped_groups {
+        read_file_range_into(&mut copy_src, cell_start, cell_end, &mut cell_buf)?;
+        let (bytes, cnt) = plan_escaped_csv_replacement_from_cell(
+            &cell_buf,
+            encoding,
+            prepared,
+            item_indices,
+            options,
+        )?;
+        replacements.push(ByteReplacement {
+            start: cell_start,
+            end: cell_end,
+            bytes,
+        });
+        replaced_count += cnt;
+    }
+
+    write_byte_replacements_streaming(temp_file, &mut copy_src, file_len, &mut replacements)?;
+    Ok((replaced_count, Vec::new()))
 }
 
-fn read_u16_unit(raw: &[u8], off: usize, big_endian: bool) -> u16 {
-    if big_endian {
-        u16::from_be_bytes([raw[off], raw[off + 1]])
+#[allow(clippy::too_many_arguments)]
+fn collect_streaming_flat_csv_replacements(
+    src_file: File,
+    copy_src: &mut File,
+    file_len: u64,
+    bom_u64: u64,
+    encoding: TextEncoding,
+    delimiter: u8,
+    prepared: &[PreparedTarget<'_>],
+    flat_items: &[(usize, u64, u64)],
+    options: &MaskOptions<'_>,
+    cell_buf: &mut Zeroizing<Vec<u8>>,
+    replacements: &mut Vec<ByteReplacement>,
+) -> RewriteResult<usize> {
+    let mut sorted_flats = flat_items.to_vec();
+    sorted_flats.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
+
+    let mut cursor = ChunkedCsvCursor::new(src_file, file_len);
+    let mut pos = bom_u64.min(if encoding.is_utf16() {
+        file_len & !1
     } else {
-        u16::from_le_bytes([raw[off], raw[off + 1]])
-    }
-}
+        file_len
+    });
+    let mut flat_idx = 0usize;
+    let mut replaced = 0usize;
 
-fn scan_csv_field_spans_utf16(
-    raw: &[u8],
-    bom_len: usize,
-    delimiter: u8,
-    big_endian: bool,
-) -> Vec<CsvFieldSpan> {
-    let mut fields = Vec::new();
-    let end_even = raw.len() & !1;
-    let mut pos = bom_len.min(end_even);
-    let quote_u16 = u16::from(b'"');
-
-    while pos + 2 <= end_even {
-        if read_u16_unit(raw, pos, big_endian) == quote_u16
-            && let Some((span, next_pos)) =
-                try_scan_quoted_span_utf16(raw, pos, end_even, delimiter, big_endian)
-        {
-            fields.push(span);
-            pos = next_pos;
-            continue;
-        }
-        let (span, next_pos) = scan_unquoted_span_utf16(raw, pos, end_even, delimiter, big_endian);
-        fields.push(span);
+    while flat_idx < sorted_flats.len()
+        && let Some((field, next_pos)) = scan_next_csv_field(&mut cursor, pos, delimiter, encoding)?
+    {
         pos = next_pos;
-    }
-    fields
-}
-
-fn try_scan_quoted_span_utf16(
-    raw: &[u8],
-    quote_open: usize,
-    end_even: usize,
-    delimiter: u8,
-    big_endian: bool,
-) -> Option<(CsvFieldSpan, usize)> {
-    let quote_u16 = u16::from(b'"');
-    let delim_u16 = u16::from(delimiter);
-    let nl_u16 = u16::from(b'\n');
-    let cr_u16 = u16::from(b'\r');
-
-    let mut scan = quote_open + 2;
-    let mut close_idx = None;
-    while scan + 2 <= end_even {
-        if read_u16_unit(raw, scan, big_endian) == quote_u16 {
-            if scan + 4 <= end_even && read_u16_unit(raw, scan + 2, big_endian) == quote_u16 {
-                scan += 4;
-                continue;
+        let mut loaded_field = false;
+        while flat_idx < sorted_flats.len() {
+            let (item_idx, f_start, f_end) = sorted_flats[flat_idx];
+            if f_start < field.raw_start {
+                return abort_rewrite(MaskOutcome::AbortedSourceModified);
             }
-            close_idx = Some(scan);
-            break;
-        }
-        scan += 2;
-    }
-    let c_idx = close_idx?;
-    let mut cur = c_idx + 2;
-    let mut term_pos = end_even;
-    let mut next_pos = end_even;
-    while cur + 2 <= end_even {
-        let u = read_u16_unit(raw, cur, big_endian);
-        if u == delim_u16 {
-            term_pos = cur;
-            next_pos = cur + 2;
-            break;
-        }
-        if u == nl_u16 {
-            term_pos = if cur > c_idx + 2 && read_u16_unit(raw, cur - 2, big_endian) == cr_u16 {
-                cur - 2
+            if f_start >= field.raw_end {
+                break;
+            }
+            let enclosed = if field.is_quoted {
+                f_start >= field.content_start && f_end <= field.content_end
             } else {
-                cur
+                f_start >= field.raw_start && f_end <= field.raw_end
             };
-            next_pos = cur + 2;
-            break;
+            if !enclosed {
+                return abort_rewrite(MaskOutcome::AbortedSourceModified);
+            }
+            if !loaded_field {
+                cursor.read_range_into(
+                    copy_src,
+                    field.content_start,
+                    field.content_end,
+                    cell_buf,
+                )?;
+                loaded_field = true;
+            }
+            let rel_start = f_start - field.content_start;
+            let rel_end = f_end - field.content_start;
+            let bytes = plan_flat_csv_replacement_from_cell(
+                cell_buf,
+                rel_start,
+                rel_end,
+                field.is_quoted,
+                encoding,
+                delimiter,
+                &prepared[item_idx],
+                options,
+            )?;
+            replacements.push(ByteReplacement {
+                start: f_start,
+                end: f_end,
+                bytes,
+            });
+            replaced += 1;
+            flat_idx += 1;
         }
-        cur += 2;
     }
-    Some((
-        CsvFieldSpan {
-            raw_start: quote_open,
-            raw_end: term_pos,
-            content_start: quote_open + 2,
-            content_end: c_idx,
-            is_quoted: true,
-        },
-        next_pos,
-    ))
+
+    if flat_idx < sorted_flats.len() {
+        return abort_rewrite(MaskOutcome::AbortedSourceModified);
+    }
+    Ok(replaced)
 }
 
-fn scan_unquoted_span_utf16(
-    raw: &[u8],
-    field_start: usize,
-    end_even: usize,
+#[allow(clippy::too_many_arguments)]
+fn rewrite_csv_truncated_streaming(
+    resolved_source: &Path,
+    src_file: File,
+    file_len: u64,
+    mut temp_file: Option<&mut File>,
+    bom_u64: u64,
+    encoding: TextEncoding,
     delimiter: u8,
-    big_endian: bool,
-) -> (CsvFieldSpan, usize) {
-    let delim_u16 = u16::from(delimiter);
-    let nl_u16 = u16::from(b'\n');
-    let cr_u16 = u16::from(b'\r');
-    let mut cur = field_start;
-    while cur + 2 <= end_even {
-        let u = read_u16_unit(raw, cur, big_endian);
-        if u == delim_u16 {
-            return (
-                CsvFieldSpan {
-                    raw_start: field_start,
-                    raw_end: cur,
-                    content_start: field_start,
-                    content_end: cur,
-                    is_quoted: false,
-                },
-                cur + 2,
-            );
+    prepared: &[PreparedTarget<'_>],
+    options: &MaskOptions<'_>,
+) -> RewriteResult<(usize, Vec<MaskWarning>)> {
+    let unique_targets = super::dedup_targets(prepared);
+    let mut text_matcher = PreparedTextMatcher::new(&unique_targets)?;
+    let mut cursor = ChunkedCsvCursor::new(src_file, file_len);
+    let mut copy_src = File::open(resolved_source).map_err(io_err_box)?;
+    let mut field_buf = Zeroizing::new(Vec::new());
+    let mut copy_buf = Zeroizing::new(vec![0u8; CSV_STREAM_CHUNK_BYTES]);
+
+    let mut pos = bom_u64.min(if encoding.is_utf16() {
+        file_len & !1
+    } else {
+        file_len
+    });
+    let mut write_cursor = 0u64;
+    let mut replaced_count = 0usize;
+
+    while let Some((field, next_pos)) = scan_next_csv_field(&mut cursor, pos, delimiter, encoding)?
+    {
+        pos = next_pos;
+        cursor.read_range_into(
+            &mut copy_src,
+            field.raw_start,
+            field.raw_end,
+            &mut field_buf,
+        )?;
+        if let Some((encoded, count)) = rewrite_single_truncated_field(
+            &field_buf,
+            field.is_quoted,
+            encoding,
+            delimiter,
+            &mut text_matcher,
+            options,
+        )? {
+            if let Some(out_file) = temp_file.as_deref_mut() {
+                copy_file_range(
+                    &mut copy_src,
+                    out_file,
+                    write_cursor,
+                    field.raw_start,
+                    &mut copy_buf,
+                )?;
+                out_file.write_all(&encoded).map_err(io_err_box)?;
+            }
+            write_cursor = field.raw_end;
+            replaced_count += count;
         }
-        if u == nl_u16 {
-            let raw_end = if cur > field_start && read_u16_unit(raw, cur - 2, big_endian) == cr_u16
-            {
-                cur - 2
-            } else {
-                cur
-            };
-            return (
-                CsvFieldSpan {
-                    raw_start: field_start,
-                    raw_end,
-                    content_start: field_start,
-                    content_end: raw_end,
-                    is_quoted: false,
-                },
-                cur + 2,
-            );
-        }
-        cur += 2;
     }
-    (
-        CsvFieldSpan {
-            raw_start: field_start,
-            raw_end: end_even,
-            content_start: field_start,
-            content_end: end_even,
-            is_quoted: false,
-        },
-        end_even,
-    )
+
+    if let Some(out_file) = temp_file
+        && (replaced_count > 0 || options.output_path.is_some())
+        && write_cursor < file_len
+    {
+        copy_file_range(
+            &mut copy_src,
+            out_file,
+            write_cursor,
+            file_len,
+            &mut copy_buf,
+        )?;
+    }
+
+    Ok((replaced_count, Vec::new()))
+}
+
+fn write_byte_replacements_streaming(
+    mut temp_file: Option<&mut File>,
+    copy_src: &mut File,
+    file_len: u64,
+    replacements: &mut [ByteReplacement],
+) -> RewriteResult<()> {
+    replacements.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.end.cmp(&b.end)));
+    let mut copy_buf = Zeroizing::new(vec![0u8; CSV_STREAM_CHUNK_BYTES]);
+    let mut cursor = 0u64;
+    for rep in replacements.iter() {
+        if rep.start < cursor || rep.end > file_len {
+            return abort_rewrite(MaskOutcome::AbortedOverlappingLocators);
+        }
+        if let Some(out_file) = temp_file.as_deref_mut() {
+            if rep.start > cursor {
+                copy_file_range(copy_src, out_file, cursor, rep.start, &mut copy_buf)?;
+            }
+            out_file.write_all(&rep.bytes).map_err(io_err_box)?;
+        }
+        cursor = rep.end;
+    }
+    if cursor < file_len
+        && let Some(out_file) = temp_file
+    {
+        copy_file_range(copy_src, out_file, cursor, file_len, &mut copy_buf)?;
+    }
+    Ok(())
 }

@@ -7,13 +7,14 @@ use std::sync::Arc;
 use crate::archive::ContainerQuotaState;
 use crate::context::ExtractContext;
 use crate::contracts::EscalateReason;
-use crate::pdf::cmap::FontDecoder;
+use crate::pdf::cmap::{FontDecoder, FontMeasure};
 use crate::pdf::parser::{
     PdfDocument, PdfFail, PdfObj, is_pdf_delim, is_pdf_ws, parse_hex_string, parse_literal_string,
     parse_name, skip_ws_and_comments,
 };
 
-const TJ_SPACE_THRESHOLD: f64 = -120.0;
+const DEFAULT_FALLBACK_SPACE_WIDTH: f64 = 278.0;
+const TM_SKEW_EPSILON: f64 = 1e-3;
 pub(crate) const MAX_XOBJECT_DEPTH: usize = 16;
 const MAX_CONTENT_ARRAY_DEPTH: usize = 64;
 const MAX_OPERANDS: usize = 4096;
@@ -55,6 +56,10 @@ enum StreamToken<'a> {
 #[derive(Debug, Clone)]
 struct GraphicsState {
     font: Option<Arc<FontDecoder>>,
+    font_size: f64,
+    horiz_scale: f64,
+    char_space: f64,
+    word_space: f64,
     leading: f64,
 }
 
@@ -62,6 +67,10 @@ impl Default for GraphicsState {
     fn default() -> Self {
         Self {
             font: None,
+            font_size: 0.0,
+            horiz_scale: 100.0,
+            char_space: 0.0,
+            word_space: 0.0,
             leading: 0.0,
         }
     }
@@ -72,6 +81,8 @@ impl Default for GraphicsState {
 struct ContentExecState {
     gs_stack: Vec<GraphicsState>,
     gs: GraphicsState,
+    tm_a: f64,
+    tm_d: f64,
     line_x: f64,
     line_y: f64,
     cur_x: f64,
@@ -84,6 +95,8 @@ impl Default for ContentExecState {
         Self {
             gs_stack: Vec::new(),
             gs: GraphicsState::default(),
+            tm_a: 1.0,
+            tm_d: 1.0,
             line_x: 0.0,
             line_y: 0.0,
             cur_x: 0.0,
@@ -100,6 +113,7 @@ pub(crate) struct ContentInterpreter {
     operands: Vec<ContentOperand>,
     array_stack: Vec<Vec<ContentOperand>>,
     array_elem_count: usize,
+    scratch: String,
     depth: usize,
     invocations_remaining: usize,
 }
@@ -115,6 +129,7 @@ impl ContentInterpreter {
             operands: Vec::new(),
             array_stack: Vec::new(),
             array_elem_count: 0,
+            scratch: String::new(),
             depth,
             invocations_remaining,
         }
@@ -128,6 +143,29 @@ impl ContentInterpreter {
         quota: &ContainerQuotaState,
         ctx: &ExtractContext<'_>,
         out: &mut String,
+    ) -> Result<(), PdfFail> {
+        self.feed_stream_inner(stream_bytes, resources, doc, quota, ctx, Some(out))
+    }
+
+    pub(crate) fn preflight_stream(
+        &mut self,
+        stream_bytes: &[u8],
+        resources: &PageResources,
+        doc: &mut PdfDocument<'_, '_>,
+        quota: &ContainerQuotaState,
+        ctx: &ExtractContext<'_>,
+    ) -> Result<(), PdfFail> {
+        self.feed_stream_inner(stream_bytes, resources, doc, quota, ctx, None)
+    }
+
+    fn feed_stream_inner(
+        &mut self,
+        stream_bytes: &[u8],
+        resources: &PageResources,
+        doc: &mut PdfDocument<'_, '_>,
+        quota: &ContainerQuotaState,
+        ctx: &ExtractContext<'_>,
+        mut out: Option<&mut String>,
     ) -> Result<(), PdfFail> {
         ctx.check_cancelled()?;
         if self.depth > MAX_XOBJECT_DEPTH {
@@ -199,13 +237,14 @@ impl ContentInterpreter {
                             op,
                             &self.operands,
                             &mut self.state,
+                            &mut self.scratch,
                             resources,
                             doc,
                             quota,
                             ctx,
                             self.depth,
                             &mut self.invocations_remaining,
-                            out,
+                            out.as_deref_mut(),
                         )?;
                         self.operands.clear();
                         self.array_elem_count = 0;
@@ -223,13 +262,14 @@ fn execute_operator(
     op: &[u8],
     operands: &[ContentOperand],
     state: &mut ContentExecState,
+    scratch: &mut String,
     resources: &PageResources,
     doc: &mut PdfDocument<'_, '_>,
     quota: &ContainerQuotaState,
     ctx: &ExtractContext<'_>,
     depth: usize,
     invocations_remaining: &mut usize,
-    out: &mut String,
+    out: Option<&mut String>,
 ) -> Result<(), PdfFail> {
     match op {
         b"q" => {
@@ -250,6 +290,24 @@ fn execute_operator(
                 && let ContentOperand::Name(font_key) = &operands[operands.len() - 2]
             {
                 state.gs.font = resources.fonts.get(font_key).map(Arc::clone);
+                if let ContentOperand::Number(size) = &operands[operands.len() - 1] {
+                    state.gs.font_size = *size;
+                }
+            }
+        }
+        b"Tz" => {
+            if let Some(ContentOperand::Number(scale)) = operands.last() {
+                state.gs.horiz_scale = *scale;
+            }
+        }
+        b"Tc" => {
+            if let Some(ContentOperand::Number(cs)) = operands.last() {
+                state.gs.char_space = *cs;
+            }
+        }
+        b"Tw" => {
+            if let Some(ContentOperand::Number(ws)) = operands.last() {
+                state.gs.word_space = *ws;
             }
         }
         b"TL" => {
@@ -257,9 +315,19 @@ fn execute_operator(
                 state.gs.leading = *leading;
             }
         }
-        b"BT" | b"Td" | b"TD" | b"T*" | b"Tm" => execute_text_positioning(op, operands, state, out),
-        b"Tj" | b"'" | b"\"" => execute_show_string(op, operands, state, out),
-        b"TJ" => execute_tj_array(operands, state, out),
+        b"BT" | b"Td" | b"TD" | b"T*" | b"Tm" => {
+            execute_text_positioning(op, operands, state, out)?;
+        }
+        b"Tj" | b"'" | b"\"" => {
+            if let Some(out) = out {
+                execute_show_string(op, operands, state, scratch, out);
+            }
+        }
+        b"TJ" => {
+            if let Some(out) = out {
+                execute_tj_array(operands, state, scratch, out);
+            }
+        }
         b"Do" => execute_do_xobject(
             operands,
             state,
@@ -280,10 +348,12 @@ fn execute_text_positioning(
     op: &[u8],
     operands: &[ContentOperand],
     state: &mut ContentExecState,
-    out: &mut String,
-) {
+    out: Option<&mut String>,
+) -> Result<(), PdfFail> {
     match op {
         b"BT" => {
+            state.tm_a = 1.0;
+            state.tm_d = 1.0;
             state.line_x = 0.0;
             state.line_y = 0.0;
             state.cur_x = 0.0;
@@ -294,8 +364,8 @@ fn execute_text_positioning(
                 && let (ContentOperand::Number(tx), ContentOperand::Number(ty)) =
                     (&operands[operands.len() - 2], &operands[operands.len() - 1])
             {
-                state.line_x += *tx;
-                state.line_y += *ty;
+                state.line_x += *tx * state.tm_a;
+                state.line_y += *ty * state.tm_d;
                 state.cur_x = state.line_x;
                 state.cur_y = state.line_y;
             }
@@ -306,23 +376,49 @@ fn execute_text_positioning(
                     (&operands[operands.len() - 2], &operands[operands.len() - 1])
             {
                 state.gs.leading = -*ty;
-                state.line_x += *tx;
-                state.line_y += *ty;
+                state.line_x += *tx * state.tm_a;
+                state.line_y += *ty * state.tm_d;
                 state.cur_x = state.line_x;
                 state.cur_y = state.line_y;
             }
         }
         b"T*" => {
-            state.line_y -= state.gs.leading;
+            state.line_y -= state.gs.leading * state.tm_d;
             state.cur_x = state.line_x;
             state.cur_y = state.line_y;
-            push_newline_if_needed(out);
+            if let Some(out) = out {
+                push_newline_if_needed(out);
+            }
         }
         b"Tm" => {
             if operands.len() >= 6
-                && let (ContentOperand::Number(e), ContentOperand::Number(f)) =
-                    (&operands[operands.len() - 2], &operands[operands.len() - 1])
+                && let (
+                    ContentOperand::Number(a),
+                    ContentOperand::Number(b),
+                    ContentOperand::Number(c),
+                    ContentOperand::Number(d),
+                    ContentOperand::Number(e),
+                    ContentOperand::Number(f),
+                ) = (
+                    &operands[operands.len() - 6],
+                    &operands[operands.len() - 5],
+                    &operands[operands.len() - 4],
+                    &operands[operands.len() - 3],
+                    &operands[operands.len() - 2],
+                    &operands[operands.len() - 1],
+                )
             {
+                if !b.is_finite()
+                    || !c.is_finite()
+                    || b.abs() > TM_SKEW_EPSILON
+                    || c.abs() > TM_SKEW_EPSILON
+                {
+                    return Err(PdfFail::Escalate(EscalateReason::ComplexLayout(
+                        String::from("rotated or skewed text matrix (Tm)"),
+                    )));
+                }
+                state.tm_a = *a;
+                state.tm_d = *d;
                 state.line_x = *e;
                 state.line_y = *f;
                 state.cur_x = *e;
@@ -331,28 +427,55 @@ fn execute_text_positioning(
         }
         _ => {}
     }
+    Ok(())
 }
 
 fn execute_show_string(
     op: &[u8],
     operands: &[ContentOperand],
     state: &mut ContentExecState,
+    scratch: &mut String,
     out: &mut String,
 ) {
+    if op == b"\""
+        && operands.len() >= 3
+        && let (ContentOperand::Number(aw), ContentOperand::Number(ac)) =
+            (&operands[operands.len() - 3], &operands[operands.len() - 2])
+    {
+        state.gs.word_space = *aw;
+        state.gs.char_space = *ac;
+    }
+
     if op != b"Tj" {
-        state.line_y -= state.gs.leading;
+        state.line_y -= state.gs.leading * state.tm_d;
         state.cur_x = state.line_x;
         state.cur_y = state.line_y;
         push_newline_if_needed(out);
-        if let Some(ContentOperand::String(raw)) = operands.last()
-            && decode_with_font(state.gs.font.as_deref(), raw, out)
-        {
-            state.last_emitted_pos = Some((state.cur_x, state.cur_y));
+        if let Some(ContentOperand::String(raw)) = operands.last() {
+            scratch.clear();
+            if let Some(measure) = decode_with_font(state.gs.font.as_deref(), raw, scratch) {
+                let emitted = !scratch.is_empty();
+                if emitted {
+                    out.push_str(scratch);
+                }
+                state.cur_x += compute_advance_user(&state.gs, state.tm_a, measure);
+                if emitted {
+                    state.last_emitted_pos = Some((state.cur_x, state.cur_y));
+                }
+            }
         }
     } else if let Some(ContentOperand::String(raw)) = operands.last() {
-        apply_position_separator(out, state.last_emitted_pos, state.cur_x, state.cur_y);
-        if decode_with_font(state.gs.font.as_deref(), raw, out) {
-            state.last_emitted_pos = Some((state.cur_x, state.cur_y));
+        scratch.clear();
+        if let Some(measure) = decode_with_font(state.gs.font.as_deref(), raw, scratch) {
+            let emitted = !scratch.is_empty();
+            if emitted {
+                apply_position_separator(out, state, scratch);
+                out.push_str(scratch);
+            }
+            state.cur_x += compute_advance_user(&state.gs, state.tm_a, measure);
+            if emitted {
+                state.last_emitted_pos = Some((state.cur_x, state.cur_y));
+            }
         }
     }
 }
@@ -367,7 +490,7 @@ fn execute_do_xobject(
     ctx: &ExtractContext<'_>,
     depth: usize,
     invocations_remaining: &mut usize,
-    out: &mut String,
+    mut out: Option<&mut String>,
 ) -> Result<(), PdfFail> {
     if let Some(ContentOperand::Name(xobj_key)) = operands.last()
         && let Some(form) = resources.forms.get(xobj_key).cloned()
@@ -384,63 +507,102 @@ fn execute_do_xobject(
         }
         *invocations_remaining -= 1;
 
-        push_newline_if_needed(out);
+        if let Some(out_ref) = out.as_deref_mut() {
+            push_newline_if_needed(out_ref);
+        }
         let form_bytes = doc.decode_stream_bytes(&form.dict, form.data_offset, quota, ctx)?;
         let form_res = form.resources.as_ref().unwrap_or(resources);
         let mut nested =
             ContentInterpreter::with_depth_and_invocations(depth + 1, *invocations_remaining);
-        nested.feed_stream(&form_bytes, form_res, doc, quota, ctx, out)?;
+        nested.feed_stream_inner(&form_bytes, form_res, doc, quota, ctx, out)?;
         *invocations_remaining = nested.invocations_remaining;
         state.last_emitted_pos = None;
     }
     Ok(())
 }
 
-fn execute_tj_array(operands: &[ContentOperand], state: &mut ContentExecState, out: &mut String) {
+fn execute_tj_array(
+    operands: &[ContentOperand],
+    state: &mut ContentExecState,
+    scratch: &mut String,
+    out: &mut String,
+) {
     let Some(ContentOperand::Array(items)) = operands.last() else {
         return;
     };
-    apply_position_separator(out, state.last_emitted_pos, state.cur_x, state.cur_y);
-    let mut emitted_any = false;
+    let th = state.gs.horiz_scale / 100.0;
     for item in items {
         match item {
             ContentOperand::String(raw) => {
-                if decode_with_font(state.gs.font.as_deref(), raw, out) {
-                    emitted_any = true;
+                scratch.clear();
+                if let Some(measure) = decode_with_font(state.gs.font.as_deref(), raw, scratch) {
+                    let emitted = !scratch.is_empty();
+                    if emitted {
+                        apply_position_separator(out, state, scratch);
+                        out.push_str(scratch);
+                    }
+                    state.cur_x += compute_advance_user(&state.gs, state.tm_a, measure);
+                    if emitted {
+                        state.last_emitted_pos = Some((state.cur_x, state.cur_y));
+                    }
                 }
             }
-            ContentOperand::Number(adj) if *adj <= TJ_SPACE_THRESHOLD => {
-                push_space_if_needed(out);
+            ContentOperand::Number(adj) => {
+                state.cur_x += -(*adj / 1000.0) * state.gs.font_size * th * state.tm_a;
             }
             _ => {}
         }
     }
-    if emitted_any {
-        state.last_emitted_pos = Some((state.cur_x, state.cur_y));
-    }
 }
 
-fn decode_with_font(font: Option<&FontDecoder>, raw: &[u8], out: &mut String) -> bool {
-    let Some(decoder) = font else {
-        return false;
-    };
-    let before = out.len();
-    decoder.decode_bytes(raw, out);
-    out.len() > before
-}
-
-fn apply_position_separator(
+fn decode_with_font(
+    font: Option<&FontDecoder>,
+    raw: &[u8],
     out: &mut String,
-    last_emitted_pos: Option<(f64, f64)>,
-    cur_x: f64,
-    cur_y: f64,
-) {
-    let Some((prev_x, prev_y)) = last_emitted_pos else {
+) -> Option<FontMeasure> {
+    let decoder = font?;
+    Some(decoder.decode_and_measure(raw, out))
+}
+
+fn compute_advance_user(gs: &GraphicsState, tm_a: f64, measure: FontMeasure) -> f64 {
+    let th = gs.horiz_scale / 100.0;
+    #[allow(clippy::cast_precision_loss)]
+    let dx_text = ((measure.width_1000 / 1000.0) * gs.font_size
+        + (measure.char_count as f64) * gs.char_space
+        + (measure.space_count as f64) * gs.word_space)
+        * th;
+    dx_text * tm_a
+}
+
+fn apply_position_separator(out: &mut String, state: &ContentExecState, incoming: &str) {
+    let Some((prev_x, prev_y)) = state.last_emitted_pos else {
         return;
     };
-    if (cur_y - prev_y).abs() > 0.5 {
+    let eff_y_size = (state.gs.font_size * state.tm_d).abs();
+    let y_threshold = if eff_y_size > 1e-6 {
+        (eff_y_size * 0.3).min(0.5)
+    } else {
+        0.5
+    };
+    if (state.cur_y - prev_y).abs() > y_threshold {
         push_newline_if_needed(out);
-    } else if cur_x - prev_x > 1.0 {
+        return;
+    }
+
+    let eff_scale = (state.gs.font_size * (state.gs.horiz_scale / 100.0) * state.tm_a).abs();
+    let space_w_1000 = state
+        .gs
+        .font
+        .as_deref()
+        .map_or(DEFAULT_FALLBACK_SPACE_WIDTH, FontDecoder::space_width);
+    let space_user = if eff_scale > 1e-6 {
+        (space_w_1000 / 1000.0) * eff_scale
+    } else {
+        1.0
+    };
+    let space_threshold = (space_user * 0.45).max(1e-3);
+    let dx = state.cur_x - prev_x;
+    if (dx > space_threshold || dx < -space_user) && !incoming.starts_with(char::is_whitespace) {
         push_space_if_needed(out);
     }
 }

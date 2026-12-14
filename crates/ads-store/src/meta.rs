@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ads_sink::{ScanLifecycleState, SinkError};
+use ads_sink::{ScanLifecycleState, ScanTrigger, SinkError};
 use ads_types::{DetectorId, Normalizer, ReadPlan, Severity};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
@@ -95,6 +95,15 @@ pub struct ScanMeta {
     /// Identifiers of untrusted packs loaded during this scan.
     #[serde(default)]
     pub untrusted_pack_ids: Vec<String>,
+    /// Target paths or URIs recorded for this scan.
+    #[serde(default)]
+    pub targets: Vec<String>,
+    /// Optional job identifier if launched from a configured job.
+    #[serde(default)]
+    pub job_id: Option<String>,
+    /// Origin trigger that initiated this scan run.
+    #[serde(default)]
+    pub trigger: ScanTrigger,
 }
 
 /// Configuration for creating a new [`crate::ScanStore`].
@@ -122,6 +131,12 @@ pub struct ScanStoreConfig {
     pub untrusted_packs_allowed: bool,
     /// Identifiers of untrusted packs loaded during this scan.
     pub untrusted_pack_ids: Vec<String>,
+    /// Target paths or URIs recorded for this scan.
+    pub targets: Vec<String>,
+    /// Optional job identifier if launched from a configured job.
+    pub job_id: Option<String>,
+    /// Origin trigger that initiated this scan run.
+    pub trigger: ScanTrigger,
 }
 
 impl ScanMeta {

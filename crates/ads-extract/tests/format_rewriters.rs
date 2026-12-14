@@ -15,10 +15,12 @@ use ads_extract::{
     AttemptEmitter, CsvExtractor, CsvFormatRewriter, DocxExtractor, DocxFormatRewriter,
     ExtractContext, ExtractError, ExtractEvent, ExtractInput, ExtractSink, FormatExtractor,
     OwnedRecordField, RandomAccessSource, XlsxExtractor, XlsxFormatRewriter, ZipArchive, ZipWriter,
-    default_mask_dispatcher, register_format_rewriters,
+    default_mask_dispatcher, default_mask_dispatcher_with_governor, register_format_rewriters,
 };
 use ads_mask::MaskConfig;
-use ads_mem::{AntiBombLimits, MemoryGovernor, MemoryPlan, MemoryProfile, PoolCapacities};
+use ads_mem::{
+    AntiBombLimits, MemoryGovernor, MemoryPlan, MemoryProfile, PoolCapacities, PoolKind,
+};
 use ads_pack::{ADSPACK_MAGIC, Pack, PackLoadLimits, TrustStore, compute_pack_key_id};
 use ads_pattern::{BoundaryRule, BoundarySpec};
 use ads_reveal::{
@@ -3434,4 +3436,939 @@ fn dry_run_csv_xlsx_docx_verifies_warnings_and_aborts_without_disk_writes() {
         other => panic!("expected Masked for signed DOCX dry_run, got {other:?}"),
     }
     assert_eq!(fs::read(&docx_path).unwrap(), signed_docx);
+}
+
+fn tight_container_governor(container_state_bytes: u64) -> Arc<MemoryGovernor> {
+    let plan = MemoryPlan {
+        profile: MemoryProfile::Balanced,
+        host_ram_bytes: 64 * 1024 * 1024,
+        cgroup_v2_max_bytes: None,
+        effective_ceiling_bytes: 64 * 1024 * 1024,
+        total_budget_bytes: 16 * 1024 * 1024,
+        pools: PoolCapacities {
+            compute_scratch: 2 * 1024 * 1024,
+            chunk_slab_arena: 4 * 1024 * 1024,
+            container_state: container_state_bytes,
+            findings_stream: 2 * 1024 * 1024,
+        },
+        io_threads: 1,
+        cpu_threads: 1,
+        container_admission_slots: 4,
+    };
+    Arc::new(MemoryGovernor::from_plan(plan).with_anti_bomb_limits(AntiBombLimits::default()))
+}
+
+#[test]
+fn streaming_csv_over_4mib_and_redact_label_out_and_in_place() {
+    let dir = tempdir().unwrap();
+    let catalog = build_catalog();
+    let keys = SingleKeyStore::new();
+    let dispatcher = default_mask_dispatcher();
+
+    let card = "4276-3800-1234-5679";
+    let h_card = value_hmac(&keys.key, &catalog, "global.payment.card", card);
+
+    let mut csv_data = String::from("id,payload,note\n");
+    let _ = writeln!(csv_data, "1,\"escaped \"\"{card}\"\" cell\",first");
+    let _ = writeln!(csv_data, "2,\"multiline\n{card}\nend\",second");
+    // Pad past STREAMING_MASK_THRESHOLD_BYTES (4 MiB)
+    let filler_row = "999,ordinary_non_sensitive_payload_value_padding_1234567890abcdef,ok_note\n";
+    while csv_data.len() <= (4 * 1024 * 1024) + 65_536 {
+        csv_data.push_str(filler_row);
+    }
+    for i in 0..8 {
+        let _ = writeln!(csv_data, "{},\"tail \"\"{card}\"\" row\",tail", 10 + i);
+    }
+    assert!(csv_data.len() as u64 > ads_reveal::STREAMING_MASK_THRESHOLD_BYTES);
+
+    let src_path = dir.path().join("big.csv");
+    fs::write(&src_path, csv_data.as_bytes()).unwrap();
+
+    let records = extract_csv_records(&src_path);
+    let mut items = Vec::new();
+    for row in &records {
+        for field in row {
+            if let Some(pos) = field.value.find(card) {
+                let mut segs = field.locator_segments.clone();
+                if let [LocatorSegment::FileByteRange { start, end }] = segs.as_mut_slice() {
+                    let s = *start + pos as u64;
+                    *start = s;
+                    *end = s + card.len() as u64;
+                }
+                items.push(
+                    MaskItem::new(loc(segs), "global.payment.card", keys.key_id, h_card)
+                        .with_mask_config(MaskConfig::redact_label()),
+                );
+            }
+        }
+    }
+    assert_eq!(items.len(), 10);
+
+    // 1. --out with RedactLabel
+    let out_path = dir.path().join("big_out.csv");
+    let res_out = dispatcher.mask_batch(
+        &src_path,
+        &items,
+        &catalog,
+        &keys,
+        &MaskOptions {
+            output_path: Some(out_path.clone()),
+            ..MaskOptions::default()
+        },
+    );
+    assert!(
+        matches!(
+            res_out,
+            MaskOutcome::Masked {
+                replaced_count: 10,
+                ..
+            }
+        ),
+        "got {res_out:?}"
+    );
+    let out_text = fs::read_to_string(&out_path).unwrap();
+    assert!(!out_text.contains(card));
+    assert!(out_text.contains("\"escaped \"\"[GLOBAL_PAYMENT_CARD]\"\" cell\""));
+    assert!(out_text.contains("\"multiline\n[GLOBAL_PAYMENT_CARD]\nend\""));
+
+    // Verify re-extraction parses masked CSV cleanly
+    let re_records = extract_csv_records(&out_path);
+    assert_eq!(re_records.len(), records.len());
+    assert_eq!(
+        re_records[0][1].value,
+        "escaped \"[GLOBAL_PAYMENT_CARD]\" cell"
+    );
+    assert_eq!(
+        re_records[1][1].value,
+        "multiline\n[GLOBAL_PAYMENT_CARD]\nend"
+    );
+
+    // 2. Empty items in --out copies verbatim
+    let empty_out = dir.path().join("big_empty.csv");
+    let res_empty = dispatcher.mask_batch(
+        &src_path,
+        &[],
+        &catalog,
+        &keys,
+        &MaskOptions {
+            output_path: Some(empty_out.clone()),
+            ..MaskOptions::default()
+        },
+    );
+    assert!(matches!(
+        res_empty,
+        MaskOutcome::Masked {
+            replaced_count: 0,
+            ..
+        }
+    ));
+    assert_eq!(fs::read(&empty_out).unwrap().len(), csv_data.len());
+
+    // 3. --in-place streaming
+    let res_inplace =
+        dispatcher.mask_batch(&src_path, &items, &catalog, &keys, &MaskOptions::default());
+    assert!(
+        matches!(
+            res_inplace,
+            MaskOutcome::Masked {
+                replaced_count: 10,
+                ..
+            }
+        ),
+        "got {res_inplace:?}"
+    );
+    let inplace_text = fs::read_to_string(&src_path).unwrap();
+    assert!(!inplace_text.contains(card));
+    assert!(inplace_text.contains("[GLOBAL_PAYMENT_CARD]"));
+
+    // 4. Streaming LOCATORS_TRUNCATED + dry_run + delimiter injection over custom threshold
+    let trunc_path = dir.path().join("big_trunc.csv");
+    let trunc_raw = format!("name,card\nalice,{card}\nbob,\"escaped \"\"{card}\"\"\"\n");
+    fs::write(&trunc_path, trunc_raw.as_bytes()).unwrap();
+    let mut dummy_item = items[0].clone();
+    dummy_item.locator = loc(vec![LocatorSegment::FileByteRange { start: 16, end: 35 }]);
+    let inj_res = dispatcher.mask_single(
+        &trunc_path,
+        &dummy_item
+            .clone()
+            .with_mask_config(MaskConfig::preserve_format(4, 4, ',')),
+        &catalog,
+        &keys,
+        &MaskOptions {
+            object_flags: ObjectFlags::LOCATORS_TRUNCATED,
+            streaming_mask_threshold_bytes: Some(8),
+            dry_run: true,
+            ..MaskOptions::default()
+        },
+    );
+    assert_eq!(inj_res, MaskOutcome::AbortedCsvDelimiterInjection);
+    let trunc_res = dispatcher.mask_single(
+        &trunc_path,
+        &dummy_item.with_mask_config(MaskConfig::redact_label()),
+        &catalog,
+        &keys,
+        &MaskOptions {
+            object_flags: ObjectFlags::LOCATORS_TRUNCATED,
+            streaming_mask_threshold_bytes: Some(8),
+            ..MaskOptions::default()
+        },
+    );
+    assert!(matches!(
+        trunc_res,
+        MaskOutcome::Masked {
+            replaced_count: 2,
+            ..
+        }
+    ));
+    let trunc_after = fs::read_to_string(&trunc_path).unwrap();
+    assert_eq!(
+        trunc_after,
+        "name,card\nalice,[GLOBAL_PAYMENT_CARD]\nbob,\"escaped \"\"[GLOBAL_PAYMENT_CARD]\"\"\"\n"
+    );
+}
+
+#[test]
+fn xlsx_multisheet_streaming_under_tight_governor_and_redact_label() {
+    let dir = tempdir().unwrap();
+    let catalog = build_catalog();
+    let keys = SingleKeyStore::new();
+    let gov = tight_container_governor(256 * 1024);
+    let dispatcher = default_mask_dispatcher_with_governor(Arc::clone(&gov));
+
+    let card = "4276-3800-1234-5679";
+    let h_card = value_hmac(&keys.key, &catalog, "global.payment.card", card);
+
+    // Build 8 worksheets (~48 KiB each = ~384 KiB total > 256 KiB ContainerState pool),
+    // with xl/sharedStrings.xml placed BEFORE worksheets in ZIP entry order.
+    let sst_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="2" uniqueCount="2">
+  <si><t>Header</t></si>
+  <si><t>{card}</t></si>
+</sst>"#
+    );
+    let mut wb_sheets = String::new();
+    let mut wb_rels = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+    );
+    let mut padding = String::new();
+    for r in 3..=320 {
+        let _ = writeln!(
+            padding,
+            r#"  <row r="{r}"><c r="A{r}" t="inlineStr"><is><t>padding_row_value_0123456789abcdefghijklmnopqrstuvwxyz_{r}</t></is></c></row>"#
+        );
+    }
+
+    let mut sheet_xmls: Vec<(String, String)> = Vec::new();
+    for s_idx in 1..=8 {
+        let _ = write!(
+            wb_sheets,
+            r#"<sheet name="S{s_idx}" sheetId="{s_idx}" r:id="rId{s_idx}"/>"#
+        );
+        let _ = write!(
+            wb_rels,
+            r#"<Relationship Id="rId{s_idx}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{s_idx}.xml"/>"#
+        );
+        let sheet_xml = if s_idx == 1 {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+  <row r="1"><c r="A1" t="s"><v>0</v></c></row>
+  <row r="2"><c r="A2" t="s"><v>1</v></c></row>
+{padding}</sheetData></worksheet>"#
+            )
+        } else {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+  <row r="1"><c r="A1" t="inlineStr"><is><t>Header</t></is></c></row>
+  <row r="2"><c r="A2" t="inlineStr"><is><t>{card}</t></is></c></row>
+{padding}</sheetData></worksheet>"#
+            )
+        };
+        sheet_xmls.push((format!("xl/worksheets/sheet{s_idx}.xml"), sheet_xml));
+    }
+    wb_rels.push_str("</Relationships>");
+    let workbook_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>{wb_sheets}</sheets></workbook>"#
+    );
+
+    let mut entries: Vec<(&str, &[u8])> = vec![
+        ("xl/workbook.xml", workbook_xml.as_bytes()),
+        ("xl/_rels/workbook.xml.rels", wb_rels.as_bytes()),
+        ("xl/sharedStrings.xml", sst_xml.as_bytes()),
+    ];
+    for (name, xml) in &sheet_xmls {
+        entries.push((name.as_str(), xml.as_bytes()));
+    }
+    let xlsx_bytes = build_zip_bytes(&entries);
+    let xlsx_path = dir.path().join("multi8.xlsx");
+    fs::write(&xlsx_path, &xlsx_bytes).unwrap();
+
+    let (records, _) = extract_xlsx_records_and_chunks(&xlsx_path);
+    let mut items = Vec::new();
+    for row in &records {
+        for field in row {
+            if field.value == card {
+                items.push(
+                    MaskItem::new(
+                        loc(field.locator_segments.clone()),
+                        "global.payment.card",
+                        keys.key_id,
+                        h_card,
+                    )
+                    .with_mask_config(MaskConfig::redact_label()),
+                );
+            }
+        }
+    }
+    assert_eq!(items.len(), 8);
+
+    // 1. Empty items with --out uses io::copy cleanly
+    let empty_out = dir.path().join("multi8_empty.xlsx");
+    let empty_res = dispatcher.mask_batch(
+        &xlsx_path,
+        &[],
+        &catalog,
+        &keys,
+        &MaskOptions {
+            output_path: Some(empty_out.clone()),
+            ..MaskOptions::default()
+        },
+    );
+    assert!(matches!(
+        empty_res,
+        MaskOutcome::Masked {
+            replaced_count: 0,
+            ..
+        }
+    ));
+    assert_eq!(fs::read(&empty_out).unwrap(), xlsx_bytes);
+    assert_eq!(gov.pool_stats(PoolKind::ContainerState).used_bytes, 0);
+
+    // 2. Mask all 8 sheets + zero sharedStrings slot under 256 KiB ContainerState quota
+    let masked_res =
+        dispatcher.mask_batch(&xlsx_path, &items, &catalog, &keys, &MaskOptions::default());
+    assert!(
+        matches!(
+            masked_res,
+            MaskOutcome::Masked {
+                replaced_count: 8,
+                ..
+            }
+        ),
+        "got {masked_res:?}"
+    );
+    assert_eq!(gov.pool_stats(PoolKind::ContainerState).used_bytes, 0);
+    assert_zero_raw_bytes_in_all_zip_xml_parts(&xlsx_path, &[card.as_bytes()]);
+    let sheet1 = read_zip_entry_string(&xlsx_path, "xl/worksheets/sheet1.xml");
+    assert!(sheet1.contains("[GLOBAL_PAYMENT_CARD]"));
+    let sst_after = read_zip_entry_string(&xlsx_path, "xl/sharedStrings.xml");
+    assert!(!sst_after.contains(card));
+}
+
+#[test]
+fn docx_multipart_streaming_under_tight_governor_and_redact_label() {
+    let dir = tempdir().unwrap();
+    let catalog = build_catalog();
+    let keys = SingleKeyStore::new();
+    let gov = tight_container_governor(256 * 1024);
+    let dispatcher = default_mask_dispatcher_with_governor(Arc::clone(&gov));
+
+    let card = "4276-3800-1234-5679";
+    let h_card = value_hmac(&keys.key, &catalog, "global.payment.card", card);
+
+    let mut pad_paras = String::new();
+    for i in 0..1200 {
+        let _ = write!(
+            pad_paras,
+            "<w:p><w:r><w:t>filler_paragraph_content_0123456789_abcdef_{i}</w:t></w:r></w:p>"
+        );
+    }
+
+    let doc_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>{card}</w:t></w:r></w:p>{pad_paras}</w:body></w:document>"#
+    );
+    let hdr_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>{card}</w:t></w:r></w:p>{pad_paras}</w:hdr>"#
+    );
+    let ftr_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>{card}</w:t></w:r></w:p>{pad_paras}</w:ftr>"#
+    );
+    let comments_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:comment w:id="1"><w:p><w:r><w:t>{card}</w:t></w:r></w:p></w:comment>{pad_paras}</w:comments>"#
+    );
+
+    let docx_bytes = build_zip_bytes(&[
+        ("word/document.xml", doc_xml.as_bytes()),
+        ("word/header1.xml", hdr_xml.as_bytes()),
+        ("word/footer1.xml", ftr_xml.as_bytes()),
+        ("word/comments.xml", comments_xml.as_bytes()),
+    ]);
+    let docx_path = dir.path().join("multipart.docx");
+    fs::write(&docx_path, &docx_bytes).unwrap();
+
+    let chunks = extract_docx_chunks(&docx_path);
+    let mut items = Vec::new();
+    for (text, segs) in &chunks {
+        if let Some(pos) = text.find(card) {
+            let base = match segs.last() {
+                Some(LocatorSegment::FileByteRange { start, .. }) => *start,
+                _ => 0,
+            };
+            let s = base + pos as u64;
+            let e = s + card.len() as u64;
+            let mut new_segs = segs.clone();
+            if let Some(LocatorSegment::FileByteRange { start, end }) = new_segs.last_mut() {
+                *start = s;
+                *end = e;
+            }
+            items.push(
+                MaskItem::new(loc(new_segs), "global.payment.card", keys.key_id, h_card)
+                    .with_mask_config(MaskConfig::redact_label()),
+            );
+        }
+    }
+    assert_eq!(items.len(), 4);
+
+    // Empty items with --out uses io::copy cleanly
+    let empty_out = dir.path().join("multipart_empty.docx");
+    let empty_res = dispatcher.mask_batch(
+        &docx_path,
+        &[],
+        &catalog,
+        &keys,
+        &MaskOptions {
+            output_path: Some(empty_out.clone()),
+            ..MaskOptions::default()
+        },
+    );
+    assert!(matches!(
+        empty_res,
+        MaskOutcome::Masked {
+            replaced_count: 0,
+            ..
+        }
+    ));
+    assert_eq!(fs::read(&empty_out).unwrap(), docx_bytes);
+    assert_eq!(gov.pool_stats(PoolKind::ContainerState).used_bytes, 0);
+
+    let res = dispatcher.mask_batch(&docx_path, &items, &catalog, &keys, &MaskOptions::default());
+    assert!(
+        matches!(
+            res,
+            MaskOutcome::Masked {
+                replaced_count: 4,
+                ..
+            }
+        ),
+        "got {res:?}"
+    );
+    assert_eq!(gov.pool_stats(PoolKind::ContainerState).used_bytes, 0);
+    assert_zero_raw_bytes_in_all_zip_xml_parts(&docx_path, &[card.as_bytes()]);
+    for part in [
+        "word/document.xml",
+        "word/header1.xml",
+        "word/footer1.xml",
+        "word/comments.xml",
+    ] {
+        assert!(read_zip_entry_string(&docx_path, part).contains("[GLOBAL_PAYMENT_CARD]"));
+    }
+}
+
+#[test]
+fn ooxml_nested_container_leases_do_not_deadlock_on_exhaustion() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = tempdir().unwrap();
+    let catalog = build_catalog();
+    let keys = SingleKeyStore::new();
+    let card = "4276-3800-1234-5679";
+    let h_card = value_hmac(&keys.key, &catalog, "global.payment.card", card);
+
+    // 1. XLSX: SST ~80 KiB + sheet streaming lease 64 KiB > 96 KiB capacity (each <= 96 KiB).
+    let mut sst = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#,
+    );
+    let pad_chunk = "x".repeat(400);
+    for i in 0..200 {
+        let _ = write!(sst, "<si><t>{pad_chunk}_{i}</t></si>");
+    }
+    let _ = write!(sst, "<si><t>{card}</t></si></sst>");
+
+    let mut sheet_pad = String::new();
+    for r in 3..=600 {
+        let _ = writeln!(
+            sheet_pad,
+            r#"<row r="{r}"><c r="A{r}" t="inlineStr"><is><t>pad_row_{r}_{}</t></is></c></row>"#,
+            "y".repeat(60)
+        );
+    }
+    let sheet1 = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>H</t></is></c></row><row r="2"><c r="A2" t="s"><v>200</v></c></row>{sheet_pad}</sheetData></worksheet>"#
+    );
+    let wb = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+    let wb_rels = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#;
+    let xlsx_path = dir.path().join("nested_deadlock.xlsx");
+    fs::write(
+        &xlsx_path,
+        build_zip_bytes(&[
+            ("xl/workbook.xml", wb),
+            ("xl/_rels/workbook.xml.rels", wb_rels),
+            ("xl/sharedStrings.xml", sst.as_bytes()),
+            ("xl/worksheets/sheet1.xml", sheet1.as_bytes()),
+        ]),
+    )
+    .unwrap();
+
+    let gov_xlsx = tight_container_governor(96 * 1024);
+    let (tx, rx) = mpsc::channel();
+    let xlsx_path_t = xlsx_path.clone();
+    let gov_xlsx_t = Arc::clone(&gov_xlsx);
+    let key_id = keys.key_id;
+    std::thread::spawn(move || {
+        let catalog = build_catalog();
+        let keys = SingleKeyStore::new();
+        let dispatcher = default_mask_dispatcher_with_governor(gov_xlsx_t);
+        let item = MaskItem::new(
+            loc(vec![
+                LocatorSegment::ArchiveEntry {
+                    path: String::from("xl/worksheets/sheet1.xml"),
+                },
+                LocatorSegment::SpreadsheetCell {
+                    sheet: String::from("Data"),
+                    row: 2,
+                    col: 1,
+                },
+            ]),
+            "global.payment.card",
+            key_id,
+            h_card,
+        );
+        let outcome = dispatcher.mask_single(
+            &xlsx_path_t,
+            &item,
+            &catalog,
+            &keys,
+            &MaskOptions::default(),
+        );
+        let _ = tx.send(outcome);
+    });
+    let xlsx_outcome = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("XLSX nested lease must not self-deadlock");
+    assert!(
+        matches!(xlsx_outcome, MaskOutcome::IoError(_)),
+        "expected quota IoError, got {xlsx_outcome:?}"
+    );
+    assert_eq!(gov_xlsx.pool_stats(PoolKind::ContainerState).used_bytes, 0);
+
+    // 2. DOCX: document.xml ~62.5 KiB + paired .rels min 4 KiB > 64 KiB capacity (each <= 64 KiB).
+    let mut doc_pad = String::new();
+    for i in 0..830 {
+        let _ = write!(
+            doc_pad,
+            "<w:p><w:r><w:t>padding_doc_paragraph_0123456789_abcdef_{i}</w:t></w:r></w:p>"
+        );
+    }
+    let doc_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>{card}</w:t></w:r></w:p>{doc_pad}</w:body></w:document>"#
+    );
+    assert!(doc_xml.len() > 60 * 1024 && doc_xml.len() < 64 * 1024);
+    let doc_rels = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#;
+    let docx_path = dir.path().join("nested_deadlock.docx");
+    fs::write(
+        &docx_path,
+        build_zip_bytes(&[
+            ("word/document.xml", doc_xml.as_bytes()),
+            ("word/_rels/document.xml.rels", doc_rels),
+        ]),
+    )
+    .unwrap();
+
+    let gov_docx = tight_container_governor(64 * 1024);
+    let (tx2, rx2) = mpsc::channel();
+    let docx_path_t = docx_path.clone();
+    let gov_docx_t = Arc::clone(&gov_docx);
+    std::thread::spawn(move || {
+        let catalog = build_catalog();
+        let keys = SingleKeyStore::new();
+        let dispatcher = default_mask_dispatcher_with_governor(gov_docx_t);
+        let item = MaskItem::new(
+            loc(vec![
+                LocatorSegment::ArchiveEntry {
+                    path: String::from("word/document.xml"),
+                },
+                LocatorSegment::FileByteRange { start: 0, end: 19 },
+            ]),
+            "global.payment.card",
+            key_id,
+            h_card,
+        );
+        let outcome = dispatcher.mask_single(
+            &docx_path_t,
+            &item,
+            &catalog,
+            &keys,
+            &MaskOptions::default(),
+        );
+        let _ = tx2.send(outcome);
+    });
+    let docx_outcome = rx2
+        .recv_timeout(Duration::from_secs(2))
+        .expect("DOCX nested lease must not self-deadlock");
+    assert!(
+        matches!(docx_outcome, MaskOutcome::IoError(_)),
+        "expected quota IoError, got {docx_outcome:?}"
+    );
+    assert_eq!(gov_docx.pool_stats(PoolKind::ContainerState).used_bytes, 0);
+}
+
+fn patch_zip_entry_declared_uncompressed_size(
+    zip_bytes: &mut [u8],
+    target_name: &str,
+    fake_uncomp_size: u32,
+) {
+    // Patch LFH uncompressed size (offset +22 from PK\x03\x04) and CD uncompressed size (offset +24 from PK\x01\x02).
+    let name_bytes = target_name.as_bytes();
+    let mut i = 0;
+    while i + 30 <= zip_bytes.len() {
+        if &zip_bytes[i..i + 4] == b"PK\x03\x04" {
+            let nlen = u16::from_le_bytes([zip_bytes[i + 26], zip_bytes[i + 27]]) as usize;
+            if i + 30 + nlen <= zip_bytes.len() && &zip_bytes[i + 30..i + 30 + nlen] == name_bytes {
+                zip_bytes[i + 22..i + 26].copy_from_slice(&fake_uncomp_size.to_le_bytes());
+            }
+        } else if i + 46 <= zip_bytes.len() && &zip_bytes[i..i + 4] == b"PK\x01\x02" {
+            let nlen = u16::from_le_bytes([zip_bytes[i + 28], zip_bytes[i + 29]]) as usize;
+            if i + 46 + nlen <= zip_bytes.len() && &zip_bytes[i + 46..i + 46 + nlen] == name_bytes {
+                zip_bytes[i + 24..i + 28].copy_from_slice(&fake_uncomp_size.to_le_bytes());
+            }
+        }
+        i += 1;
+    }
+}
+
+#[test]
+fn ooxml_governor_rejects_empty_sst_vec_overhead_and_underdeclared_zip_size() {
+    let dir = tempdir().unwrap();
+    let catalog = build_catalog();
+    let keys = SingleKeyStore::new();
+    let card = "4276-3800-1234-5679";
+    let h_card = value_hmac(&keys.key, &catalog, "global.payment.card", card);
+
+    // 1. Empty <si/> slots in sharedStrings.xml: 20_000 slots * size_of::<String>() (~480 KiB) > 256 KiB.
+    let mut sst = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#,
+    );
+    for _ in 0..20_000 {
+        sst.push_str("<si/>");
+    }
+    let _ = write!(sst, "<si><t>{card}</t></si></sst>");
+    let wb = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+    let wb_rels = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#;
+    let sheet1 = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>H</t></is></c></row><row r="2"><c r="A2" t="s"><v>20000</v></c></row></sheetData></worksheet>"#;
+    let xlsx_path = dir.path().join("sst_overhead.xlsx");
+    fs::write(
+        &xlsx_path,
+        build_zip_bytes(&[
+            ("xl/workbook.xml", wb),
+            ("xl/_rels/workbook.xml.rels", wb_rels),
+            ("xl/sharedStrings.xml", sst.as_bytes()),
+            ("xl/worksheets/sheet1.xml", sheet1),
+        ]),
+    )
+    .unwrap();
+
+    let gov_sst = tight_container_governor(256 * 1024);
+    let dispatcher_sst = default_mask_dispatcher_with_governor(Arc::clone(&gov_sst));
+    let item_sst = MaskItem::new(
+        loc(vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("xl/worksheets/sheet1.xml"),
+            },
+            LocatorSegment::SpreadsheetCell {
+                sheet: String::from("Data"),
+                row: 2,
+                col: 1,
+            },
+        ]),
+        "global.payment.card",
+        keys.key_id,
+        h_card,
+    );
+    let res_sst = dispatcher_sst.mask_single(
+        &xlsx_path,
+        &item_sst,
+        &catalog,
+        &keys,
+        &MaskOptions::default(),
+    );
+    assert!(
+        matches!(res_sst, MaskOutcome::IoError(_)),
+        "expected SST quota IoError, got {res_sst:?}"
+    );
+    assert_eq!(gov_sst.pool_stats(PoolKind::ContainerState).used_bytes, 0);
+
+    // 2. Under-declared uncompressed_size = 10 bytes for a ~120 KiB DOCX part under 64 KiB quota.
+    let mut big_pad = String::new();
+    for i in 0..1600 {
+        let _ = write!(
+            big_pad,
+            "<w:p><w:r><w:t>padding_doc_paragraph_0123456789_abcdef_{i}</w:t></w:r></w:p>"
+        );
+    }
+    let big_doc = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>{card}</w:t></w:r></w:p>{big_pad}</w:body></w:document>"#
+    );
+    let mut docx_zip = build_zip_bytes(&[("word/document.xml", big_doc.as_bytes())]);
+    patch_zip_entry_declared_uncompressed_size(&mut docx_zip, "word/document.xml", 10);
+    let docx_path = dir.path().join("fake_size.docx");
+    fs::write(&docx_path, &docx_zip).unwrap();
+
+    let gov_fake = tight_container_governor(64 * 1024);
+    let dispatcher_fake = default_mask_dispatcher_with_governor(Arc::clone(&gov_fake));
+    let item_doc = MaskItem::new(
+        loc(vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("word/document.xml"),
+            },
+            LocatorSegment::FileByteRange { start: 0, end: 19 },
+        ]),
+        "global.payment.card",
+        keys.key_id,
+        h_card,
+    );
+    let res_fake = dispatcher_fake.mask_single(
+        &docx_path,
+        &item_doc,
+        &catalog,
+        &keys,
+        &MaskOptions::default(),
+    );
+    assert!(
+        matches!(res_fake, MaskOutcome::IoError(_)),
+        "expected under-declared size quota IoError, got {res_fake:?}"
+    );
+    assert_eq!(gov_fake.pool_stats(PoolKind::ContainerState).used_bytes, 0);
+}
+
+#[test]
+fn ooxml_rewriters_preserve_non_signature_directory_entries() {
+    let dir = tempdir().unwrap();
+    let catalog = build_catalog();
+    let keys = SingleKeyStore::new();
+    let dispatcher = default_mask_dispatcher();
+    let card = "4276-3800-1234-5679";
+    let h_card = value_hmac(&keys.key, &catalog, "global.payment.card", card);
+
+    // DOCX with non-signature dir entries and signature dir entry
+    let doc_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>{card}</w:t></w:r></w:p></w:body></w:document>"#
+    );
+    let docx_bytes = build_zip_bytes(&[
+        ("word/", b""),
+        ("word/document.xml", doc_xml.as_bytes()),
+        ("_xmlsignatures/", b""),
+        ("_xmlsignatures/sig1.xml", b"<Signature/>"),
+    ]);
+    let docx_path = dir.path().join("dirs.docx");
+    fs::write(&docx_path, &docx_bytes).unwrap();
+    let docx_item = MaskItem::new(
+        loc(vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("word/document.xml"),
+            },
+            LocatorSegment::FileByteRange { start: 0, end: 19 },
+        ]),
+        "global.payment.card",
+        keys.key_id,
+        h_card,
+    );
+    let docx_res = dispatcher.mask_single(
+        &docx_path,
+        &docx_item,
+        &catalog,
+        &keys,
+        &MaskOptions {
+            strip_digital_signatures: true,
+            ..MaskOptions::default()
+        },
+    );
+    assert!(matches!(
+        docx_res,
+        MaskOutcome::Masked {
+            replaced_count: 1,
+            ..
+        }
+    ));
+    let out_docx_arc: Arc<dyn RandomAccessSource> = Arc::new(fs::read(&docx_path).unwrap());
+    let out_docx_zip = ZipArchive::open(out_docx_arc).unwrap();
+    assert!(out_docx_zip.find_entry("word/").is_some_and(|e| e.is_dir));
+    assert!(out_docx_zip.find_entry("_xmlsignatures/").is_none());
+
+    // XLSX with non-signature dir entries
+    let wb = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+    let wb_rels = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#;
+    let sheet1 = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>H</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>{card}</t></is></c></row></sheetData></worksheet>"#
+    );
+    let xlsx_bytes = build_zip_bytes(&[
+        ("xl/", b""),
+        ("xl/worksheets/", b""),
+        ("xl/workbook.xml", wb),
+        ("xl/_rels/workbook.xml.rels", wb_rels),
+        ("xl/worksheets/sheet1.xml", sheet1.as_bytes()),
+    ]);
+    let xlsx_path = dir.path().join("dirs.xlsx");
+    fs::write(&xlsx_path, &xlsx_bytes).unwrap();
+    let xlsx_item = MaskItem::new(
+        loc(vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("xl/worksheets/sheet1.xml"),
+            },
+            LocatorSegment::SpreadsheetCell {
+                sheet: String::from("Data"),
+                row: 2,
+                col: 1,
+            },
+        ]),
+        "global.payment.card",
+        keys.key_id,
+        h_card,
+    );
+    let xlsx_res = dispatcher.mask_single(
+        &xlsx_path,
+        &xlsx_item,
+        &catalog,
+        &keys,
+        &MaskOptions::default(),
+    );
+    assert!(matches!(
+        xlsx_res,
+        MaskOutcome::Masked {
+            replaced_count: 1,
+            ..
+        }
+    ));
+    let out_xlsx_arc: Arc<dyn RandomAccessSource> = Arc::new(fs::read(&xlsx_path).unwrap());
+    let out_xlsx_zip = ZipArchive::open(out_xlsx_arc).unwrap();
+    assert!(out_xlsx_zip.find_entry("xl/").is_some_and(|e| e.is_dir));
+    assert!(
+        out_xlsx_zip
+            .find_entry("xl/worksheets/")
+            .is_some_and(|e| e.is_dir)
+    );
+}
+
+fn patch_zip_entry_encrypted_and_size(
+    zip_bytes: &mut [u8],
+    target_name: &str,
+    fake_uncomp_size: u32,
+) {
+    let name_bytes = target_name.as_bytes();
+    let mut i = 0;
+    while i + 30 <= zip_bytes.len() {
+        if &zip_bytes[i..i + 4] == b"PK\x03\x04" {
+            let nlen = u16::from_le_bytes([zip_bytes[i + 26], zip_bytes[i + 27]]) as usize;
+            if i + 30 + nlen <= zip_bytes.len() && &zip_bytes[i + 30..i + 30 + nlen] == name_bytes {
+                let flags = u16::from_le_bytes([zip_bytes[i + 6], zip_bytes[i + 7]]) | 0x0001;
+                zip_bytes[i + 6..i + 8].copy_from_slice(&flags.to_le_bytes());
+                zip_bytes[i + 22..i + 26].copy_from_slice(&fake_uncomp_size.to_le_bytes());
+            }
+        } else if i + 46 <= zip_bytes.len() && &zip_bytes[i..i + 4] == b"PK\x01\x02" {
+            let nlen = u16::from_le_bytes([zip_bytes[i + 28], zip_bytes[i + 29]]) as usize;
+            if i + 46 + nlen <= zip_bytes.len() && &zip_bytes[i + 46..i + 46 + nlen] == name_bytes {
+                let flags = u16::from_le_bytes([zip_bytes[i + 8], zip_bytes[i + 9]]) | 0x0001;
+                zip_bytes[i + 8..i + 10].copy_from_slice(&flags.to_le_bytes());
+                zip_bytes[i + 24..i + 28].copy_from_slice(&fake_uncomp_size.to_le_bytes());
+            }
+        }
+        i += 1;
+    }
+}
+
+#[test]
+fn encrypted_aux_zip_entry_with_large_declared_size_returns_encrypted_before_quota() {
+    let dir = tempdir().unwrap();
+    let catalog = build_catalog();
+    let keys = SingleKeyStore::new();
+    let card = "4276-3800-1234-5679";
+    let h_card = value_hmac(&keys.key, &catalog, "global.payment.card", card);
+
+    let wb = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+    let wb_rels = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#;
+    let sheet1 = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>{card}</t></is></c></row></sheetData></worksheet>"#
+    );
+
+    let item_xlsx = MaskItem::new(
+        loc(vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("xl/worksheets/sheet1.xml"),
+            },
+            LocatorSegment::SpreadsheetCell {
+                sheet: String::from("Data"),
+                row: 1,
+                col: 1,
+            },
+        ]),
+        "global.payment.card",
+        keys.key_id,
+        h_card,
+    );
+
+    // 1. Streaming-lease path: encrypted xl/sharedStrings.xml with huge uncompressed_size under 16 KiB ContainerState.
+    let mut xlsx_sst = build_zip_bytes(&[
+        ("xl/workbook.xml", wb),
+        ("xl/_rels/workbook.xml.rels", wb_rels),
+        ("xl/sharedStrings.xml", b"<sst/>"),
+        ("xl/worksheets/sheet1.xml", sheet1.as_bytes()),
+    ]);
+    patch_zip_entry_encrypted_and_size(&mut xlsx_sst, "xl/sharedStrings.xml", 1024 * 1024);
+    let sst_path = dir.path().join("enc_sst.xlsx");
+    fs::write(&sst_path, &xlsx_sst).unwrap();
+
+    let gov_sst = tight_container_governor(16 * 1024);
+    let dispatcher_sst = default_mask_dispatcher_with_governor(Arc::clone(&gov_sst));
+    let outcome_sst = dispatcher_sst.mask_single(
+        &sst_path,
+        &item_xlsx,
+        &catalog,
+        &keys,
+        &MaskOptions::default(),
+    );
+    assert_eq!(outcome_sst, MaskOutcome::UnsupportedEncryptedContainer);
+    assert_eq!(gov_sst.pool_stats(PoolKind::ContainerState).used_bytes, 0);
+
+    // 2. Governed-bytes path: encrypted xl/comments1.xml with huge uncompressed_size under 16 KiB ContainerState.
+    let mut xlsx_comments = build_zip_bytes(&[
+        ("xl/workbook.xml", wb),
+        ("xl/_rels/workbook.xml.rels", wb_rels),
+        ("xl/worksheets/sheet1.xml", sheet1.as_bytes()),
+        ("xl/comments1.xml", b"<comments/>"),
+    ]);
+    patch_zip_entry_encrypted_and_size(&mut xlsx_comments, "xl/comments1.xml", 1024 * 1024);
+    let comments_path = dir.path().join("enc_comments.xlsx");
+    fs::write(&comments_path, &xlsx_comments).unwrap();
+
+    let gov_comments = tight_container_governor(16 * 1024);
+    let dispatcher_comments = default_mask_dispatcher_with_governor(Arc::clone(&gov_comments));
+    let outcome_comments = dispatcher_comments.mask_single(
+        &comments_path,
+        &item_xlsx,
+        &catalog,
+        &keys,
+        &MaskOptions::default(),
+    );
+    assert_eq!(outcome_comments, MaskOutcome::UnsupportedEncryptedContainer);
+    assert_eq!(
+        gov_comments.pool_stats(PoolKind::ContainerState).used_bytes,
+        0
+    );
 }

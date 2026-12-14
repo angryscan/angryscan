@@ -26,17 +26,18 @@ pub use mask::{
 pub use reveal::{RevealContextOptions, RevealContextService};
 pub use session::{
     IncrementalMode, ResumeScanOptions, ScanEvent, ScanOutputTarget, ScanRunOutcome, ScanSession,
-    ScanSource, StartScanOptions, resume_scan, start_scan,
+    ScanSource, StallTimeoutOverride, StartScanOptions, resume_scan, start_scan,
 };
 pub use uri::parse_file_uri_to_path;
-pub use view::{ScanOverview, ScanView};
+pub use view::{ScanOverview, ScanRegistry, ScanView, reconcile_interrupted_scans};
 pub use workspace::{LoadedPlanState, Workspace, WorkspaceKeyRegistry, WorkspaceOpenOptions};
 
 // Re-export commonly used L2 domain contracts so callers (CLI/TUI/Desktop) need minimal boilerplate.
 pub use ads_config::{
     ConfigError, JobConfig, Localizer, PackDiscoveryOptions, PackDiscoveryOrigin, PackLoadWarning,
-    ScanIndexEntry, ScanProfileConfig, TrustConfig, WorkspaceConfig, WorkspaceMode, WorkspacePaths,
-    WorkspaceStore,
+    SCAN_SPEC_FILE_NAME, SCAN_SPEC_SCHEMA_VERSION, ScanIndexEntry, ScanPackSnapshot,
+    ScanProfileConfig, ScanSpec, ScanSpecSource, TrustConfig, WorkspaceConfig, WorkspaceMode,
+    WorkspacePaths, WorkspaceStore,
 };
 pub use ads_detect::{DetectionPlan, PlanOptions, ScanProfile, UserSignature};
 pub use ads_export::{ExportFormat, ExportGroupBy, StreamExportFormat, StreamingExportSink};
@@ -50,7 +51,7 @@ pub use ads_reveal::{
 };
 pub use ads_sink::{
     DiscoveryStats, FindingRecord, ObjectScanSummary, ObjectStatus, ScanLifecycleState,
-    ScanProgressSnapshot, ScanSummary,
+    ScanProgressSnapshot, ScanSummary, ScanTrigger, SourceCheckpoint,
 };
 pub use ads_store::{
     DiffOptions, FacetCounts, ObjectFilter, ObjectPageRequest, ObjectPageResponse, ObjectRow,
