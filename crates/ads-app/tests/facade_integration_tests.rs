@@ -2901,3 +2901,215 @@ fn mask_char_override_preserves_detector_strategy_and_overrides_explicit_config(
     let single_content = fs::read_to_string(&single_out).expect("read single masked file");
     assert_eq!(single_content, "inn 770!!!!!!!!! end\n");
 }
+
+#[test]
+fn reconcile_interrupted_scans_syncs_stale_index_entry_when_meta_already_non_active() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("ws_reconcile_sync");
+    let sk = signing_key(56);
+    let ws = setup_workspace_with_pack(
+        &ws_dir,
+        &sk,
+        "inn.adspack",
+        "pack.inn",
+        &[make_inn_detector()],
+    );
+
+    let store_only = WorkspaceStore::portable(&ws_dir);
+    let active_store = ScanStore::create(
+        ws.paths().data_dir(),
+        ads_store::ScanStoreConfig {
+            scan_ulid: Some(String::from("01ARZ3NDEKTSV4RRFFQ69RECON8")),
+            started_at_ns: 1_700_000_000,
+            key_id: *ws.active_key_id(),
+            plan_fingerprint: ws.plan_fingerprint(),
+            read_plan: ads_app::ReadPlan::Full,
+            scan_profile: ws.active_profile().id,
+            include_raw_values: false,
+            distinct_spill_threshold_bytes: 0,
+            detector_manifest: ads_app::detector_manifest_from_plan(&ws.plan()),
+            untrusted_packs_allowed: false,
+            untrusted_pack_ids: Vec::new(),
+            targets: vec![String::from("/tmp/final_target")],
+            job_id: None,
+            trigger: ScanTrigger::Manual,
+        },
+        Arc::clone(ws.governor()),
+    )
+    .expect("create store");
+    active_store.finalize().expect("finalize store");
+    let expected_meta = active_store.meta();
+    assert_eq!(expected_meta.status, ScanLifecycleState::Completed);
+    active_store.close();
+    drop(active_store);
+
+    // Simulate stale scans/index.json still showing Running with empty targets and no finished_at_ns.
+    let ulid = "01ARZ3NDEKTSV4RRFFQ69RECON8";
+    let mut stale_entry = store_only
+        .get_scan(ulid)
+        .expect("get entry")
+        .expect("entry exists");
+    stale_entry.status = ScanLifecycleState::Running;
+    stale_entry.finished_at_ns = None;
+    stale_entry.epoch = 99;
+    stale_entry.targets.clear();
+    store_only
+        .upsert_scan(stale_entry)
+        .expect("write stale index entry");
+
+    let reconciled = reconcile_interrupted_scans(&store_only).expect("reconcile scans");
+    assert_eq!(
+        reconciled, 0,
+        "already-Completed meta.json must NOT be counted as interrupted reconciliation"
+    );
+
+    let synced_entry = store_only
+        .get_scan(ulid)
+        .expect("get synced entry")
+        .expect("synced entry exists");
+    assert_eq!(synced_entry.status, ScanLifecycleState::Completed);
+    assert_eq!(synced_entry.finished_at_ns, expected_meta.finished_at_ns);
+    assert_eq!(synced_entry.epoch, expected_meta.epoch);
+    assert_eq!(
+        synced_entry.targets,
+        vec![String::from("/tmp/final_target")]
+    );
+}
+
+#[test]
+fn resume_scan_targets_override_preserves_fs_filters_from_scan_spec() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("ws_targets_override_filters");
+    let root_a = tmp.path().join("root_a");
+    let root_b = tmp.path().join("root_b");
+    let ignored_b = root_b.join("ignored");
+    fs::create_dir_all(&root_a).expect("mkdir root_a");
+    fs::create_dir_all(&ignored_b).expect("mkdir ignored_b");
+    fs::write(root_a.join("seed.txt"), "seed inn 770708389312\n").expect("write seed");
+
+    let sk = signing_key(57);
+    let ws = setup_workspace_with_pack(
+        &ws_dir,
+        &sk,
+        "inn.adspack",
+        "pack.inn",
+        &[make_inn_detector()],
+    );
+
+    let fs_cfg = FsDiscoveryConfig::new(vec![root_a.clone()])
+        .with_include_globs(["*.txt"])
+        .with_exclude_globs(["ignored/**"])
+        .with_max_file_size(Some(256))
+        .with_follow_symlinks(false);
+
+    let session = start_scan(
+        &ws,
+        ScanSource::Fs(fs_cfg),
+        StartScanOptions {
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start fs scan");
+    session.pause();
+    let paused = session.wait().expect("wait paused");
+    let scan_ulid = paused.scan_ulid.expect("scan_ulid");
+    let scan_dir = paused.scan_dir.expect("scan_dir");
+
+    if !matches!(paused.final_state, ScanLifecycleState::Paused { .. }) {
+        let mut meta = ads_store::ScanMeta::read(&scan_dir).expect("read meta");
+        meta.status = ScanLifecycleState::Paused { epoch: 0 };
+        ads_store::ScanMeta::write_atomic(&scan_dir, &meta).expect("write paused meta");
+    }
+
+    // Populate root_b with files that should be filtered out + one allowed .txt file.
+    fs::write(ignored_b.join("secret.txt"), "ignored inn 770708389312\n").expect("write ignored");
+    let mut big_content = String::from("oversize inn 770708389312 ");
+    big_content.push_str(&"x".repeat(300));
+    fs::write(root_b.join("oversize.txt"), big_content).expect("write oversize");
+    fs::write(root_b.join("other.log"), "log inn 770708389312\n").expect("write log");
+    fs::write(root_b.join("allowed.txt"), "allowed inn 770708389312\n").expect("write allowed");
+
+    let resumed = resume_scan(
+        &ws,
+        &scan_ulid,
+        ResumeScanOptions {
+            targets_override: Some(vec![root_b]),
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            ..ResumeScanOptions::default()
+        },
+    )
+    .expect("resume scan with targets_override")
+    .wait()
+    .expect("wait resumed");
+    assert_eq!(resumed.final_state, ScanLifecycleState::Completed);
+
+    let view = ws.scan_view();
+    let page = view
+        .query_objects(
+            &scan_ulid,
+            &ObjectPageRequest {
+                limit: 200,
+                ..ObjectPageRequest::default()
+            },
+        )
+        .expect("query objects");
+    let uris: Vec<&str> = page.rows.iter().map(|r| r.uri.as_str()).collect();
+    assert!(
+        uris.iter().any(|u| u.ends_with("/allowed.txt")),
+        "expected allowed.txt to be scanned under targets_override, got {uris:?}"
+    );
+    assert!(
+        !uris.iter().any(|u| u.contains("/ignored/")),
+        "ignored/** from scan_spec.json must be preserved with targets_override, got {uris:?}"
+    );
+    assert!(
+        !uris.iter().any(|u| u.ends_with("/oversize.txt")),
+        "max_file_size from scan_spec.json must be preserved with targets_override, got {uris:?}"
+    );
+    assert!(
+        !uris.iter().any(|u| u.ends_with("/other.log")),
+        "include_globs from scan_spec.json must be preserved with targets_override, got {uris:?}"
+    );
+}
+
+#[test]
+fn bench_key_file_toml_config_opens_workspace_without_keystore() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("ws_bench_keyfile");
+    fs::create_dir_all(&ws_dir).expect("mkdir ws_dir");
+
+    let key_path = ws_dir.join("bench_master.key");
+    let hex_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
+    fs::write(&key_path, hex_key).expect("write key file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+    }
+
+    let escaped_path = serde_json::to_string(&key_path).expect("escape key path");
+    let config_toml = format!(
+        "schema_version = 1\n\n[key_provider]\nmode = \"key_file\"\npath = {escaped_path}\n"
+    );
+    fs::write(ws_dir.join("config.toml"), config_toml).expect("write config.toml");
+
+    let store = WorkspaceStore::portable(&ws_dir);
+    let cfg = store.load_or_default_config().expect("load config.toml");
+    assert_eq!(cfg.schema_version, 1);
+    assert_eq!(
+        cfg.key_provider,
+        KeyProviderSetting::KeyFile {
+            path: key_path.clone()
+        }
+    );
+
+    let mut opts = WorkspaceOpenOptions::portable(&ws_dir);
+    opts.pack_discovery.env_packs_dir_override = Some(None);
+    opts.pack_discovery.binary_packs_dir_override = Some(None);
+    let ws = Workspace::open_with_keystore(opts, Box::new(InMemoryKeystoreBackend::new()))
+        .expect("open workspace with explicit key_file");
+    assert_eq!(ws.key_source(), ads_app::KeySource::ExplicitKeyFile);
+}

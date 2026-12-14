@@ -292,6 +292,15 @@ pub fn reconcile_interrupted_scans(registry: &dyn ScanRegistry) -> Result<usize,
             meta.status,
             ScanLifecycleState::Running | ScanLifecycleState::Resumed { .. }
         ) {
+            entry.status = meta.status;
+            entry.finished_at_ns = meta.finished_at_ns;
+            entry.epoch = meta.epoch;
+            if !meta.targets.is_empty() {
+                entry.targets.clone_from(&meta.targets);
+            } else if entry.targets.is_empty() {
+                enrich_entry_targets_from_spec(&scan_dir, &mut entry);
+            }
+            registry.upsert_scan(entry)?;
             drop(lock_file);
             continue;
         }
@@ -324,9 +333,8 @@ pub fn reconcile_interrupted_scans(registry: &dyn ScanRegistry) -> Result<usize,
     Ok(reconciled)
 }
 
-#[allow(clippy::incompatible_msrv)]
 fn try_acquire_exclusive_scan_lock(scan_dir: &Path) -> Result<Option<fs::File>, AppError> {
-    use std::fs::TryLockError;
+    use fs4::fs_std::FileExt;
 
     let lock_path = scan_dir.join("scan.lock");
     let file = OpenOptions::new()
@@ -335,10 +343,11 @@ fn try_acquire_exclusive_scan_lock(scan_dir: &Path) -> Result<Option<fs::File>, 
         .write(true)
         .truncate(false)
         .open(&lock_path)?;
-    match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
-        Err(TryLockError::WouldBlock) => Ok(None),
-        Err(TryLockError::Error(err)) => Err(AppError::Io(err)),
+    match FileExt::try_lock_exclusive(&file) {
+        Ok(true) => Ok(Some(file)),
+        Ok(false) => Ok(None),
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(err) => Err(AppError::Io(err)),
     }
 }
 

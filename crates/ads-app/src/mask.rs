@@ -804,13 +804,8 @@ fn build_mask_items_with_filters(
             meta.key_id,
             finding.value_hmac,
         );
-        let effective_cfg = resolve_effective_mask_config(
-            mask_config,
-            mask_char_override,
-            plan,
-            detector_key,
-            finding.detector_id,
-        );
+        let effective_cfg =
+            resolve_effective_mask_config(mask_config, mask_char_override, plan, detector_key);
         if let Some(cfg) = effective_cfg {
             item = item.with_mask_config(cfg);
         }
@@ -824,7 +819,6 @@ fn resolve_effective_mask_config(
     mask_char_override: Option<char>,
     plan: &ads_detect::DetectionPlan,
     detector_key: &str,
-    fallback_detector_id: ads_types::DetectorId,
 ) -> Option<MaskConfig> {
     match (mask_config, mask_char_override) {
         (Some(mut cfg), Some(ch)) => {
@@ -833,13 +827,13 @@ fn resolve_effective_mask_config(
         }
         (Some(cfg), None) => Some(cfg),
         (None, Some(ch)) => {
-            let det_id = plan
-                .find_detector(detector_key)
-                .unwrap_or(fallback_detector_id);
             let mut cfg = plan
-                .detector(det_id)
-                .map(|d| d.detector.mask_default)
-                .or_else(|| plan.user_signature(det_id).map(|s| s.mask_default))
+                .find_detector(detector_key)
+                .and_then(|det_id| {
+                    plan.detector(det_id)
+                        .map(|d| d.detector.mask_default)
+                        .or_else(|| plan.user_signature(det_id).map(|s| s.mask_default))
+                })
                 .unwrap_or_default();
             cfg.mask_char = ch;
             Some(cfg)
@@ -1121,7 +1115,7 @@ mod tests {
         use std::collections::BTreeSet;
 
         use ads_detect::{DetectionPlan, PlanOptions, UserSigBoundary, UserSignature};
-        use ads_types::{DetectorId, Severity};
+        use ads_types::Severity;
 
         let sig = UserSignature {
             key: String::from("sig.token"),
@@ -1141,20 +1135,13 @@ mod tests {
             },
         )
         .expect("plan with user sig");
-        let sig_id = plan.find_detector("sig.token").expect("sig id");
 
         assert_eq!(
-            resolve_effective_mask_config(None, Some('#'), &plan, "sig.token", sig_id),
+            resolve_effective_mask_config(None, Some('#'), &plan, "sig.token"),
             Some(MaskConfig::keep_first(4, '#'))
         );
         assert_eq!(
-            resolve_effective_mask_config(
-                None,
-                Some('#'),
-                &plan,
-                "missing.detector",
-                DetectorId::new(999).expect("valid detector id")
-            ),
+            resolve_effective_mask_config(None, Some('#'), &plan, "missing.detector"),
             Some(MaskConfig {
                 mask_char: '#',
                 ..MaskConfig::default()
@@ -1166,12 +1153,11 @@ mod tests {
                 Some('X'),
                 &plan,
                 "sig.token",
-                sig_id
             ),
             Some(MaskConfig::keep_last(2, 'X'))
         );
         assert_eq!(
-            resolve_effective_mask_config(None, None, &plan, "sig.token", sig_id),
+            resolve_effective_mask_config(None, None, &plan, "sig.token"),
             None
         );
     }

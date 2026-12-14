@@ -107,10 +107,8 @@ pub(super) fn resolve_resume_source(
     }
     if let Some(roots) = options.targets_override.take() {
         let labels = canonical_target_labels(&roots);
-        return Ok((
-            Box::new(FsDataSource::new(FsDiscoveryConfig::new(roots))?),
-            labels,
-        ));
+        let fs_cfg = fs_config_with_spec_filters(roots, scan_spec);
+        return Ok((Box::new(FsDataSource::new(fs_cfg)?), labels));
     }
 
     if let Some(spec) = scan_spec {
@@ -134,35 +132,42 @@ pub(super) fn resolve_resume_source(
     ))
 }
 
-fn resolve_resume_source_from_spec(
-    scan_ulid: &str,
-    spec: &ScanSpec,
-    fallback_labels: Vec<String>,
-) -> Result<(Box<dyn DataSource + Send>, Vec<String>), AppError> {
-    match &spec.source {
-        ScanSpecSource::Fs {
-            roots,
+fn fs_config_with_spec_filters(roots: Vec<PathBuf>, spec: Option<&ScanSpec>) -> FsDiscoveryConfig {
+    match spec.map(|s| &s.source) {
+        Some(ScanSpecSource::Fs {
             include_globs,
             exclude_globs,
             min_file_size_bytes,
             max_file_size_bytes,
             follow_symlinks,
             one_file_system,
-        } => {
+            ..
+        }) => FsDiscoveryConfig {
+            roots,
+            include_globs: include_globs.clone(),
+            exclude_globs: exclude_globs.clone(),
+            min_file_size: *min_file_size_bytes,
+            max_file_size: *max_file_size_bytes,
+            follow_symlinks: *follow_symlinks,
+            one_file_system: *one_file_system,
+        },
+        _ => FsDiscoveryConfig::new(roots),
+    }
+}
+
+fn resolve_resume_source_from_spec(
+    scan_ulid: &str,
+    spec: &ScanSpec,
+    fallback_labels: Vec<String>,
+) -> Result<(Box<dyn DataSource + Send>, Vec<String>), AppError> {
+    match &spec.source {
+        ScanSpecSource::Fs { roots, .. } => {
             if roots.is_empty() {
                 return Err(AppError::InvalidInput(format!(
                     "scan '{scan_ulid}' has empty roots in scan_spec.json; supply targets_override"
                 )));
             }
-            let fs_cfg = FsDiscoveryConfig {
-                roots: roots.clone(),
-                include_globs: include_globs.clone(),
-                exclude_globs: exclude_globs.clone(),
-                min_file_size: *min_file_size_bytes,
-                max_file_size: *max_file_size_bytes,
-                follow_symlinks: *follow_symlinks,
-                one_file_system: *one_file_system,
-            };
+            let fs_cfg = fs_config_with_spec_filters(roots.clone(), Some(spec));
             let labels = canonical_target_labels(&fs_cfg.roots);
             Ok((Box::new(FsDataSource::new(fs_cfg)?), labels))
         }
