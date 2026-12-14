@@ -297,8 +297,8 @@ fn run_sync_task(
     findings_emitted: &mut u64,
 ) -> bool {
     match process_cpu_task(task, shared, scratch, writer) {
-        Ok(sent_count) => {
-            *objects_processed = objects_processed.saturating_add(1);
+        Ok((objs, sent_count)) => {
+            *objects_processed = objects_processed.saturating_add(objs);
             *findings_emitted = findings_emitted.saturating_add(sent_count);
             true
         }

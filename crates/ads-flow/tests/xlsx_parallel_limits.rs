@@ -288,7 +288,7 @@ fn four_parallel_xlsx_embedded_udf_spawns_zero_nested_sheet_threads() {
 #[test]
 fn four_parallel_xlsx_balanced_explicit_cpu_threads_2_caps_peak_at_2() {
     // Governor has 16 cores (plan().cpu_threads == 8), but PipelineConfig.cpu_threads == 2
-    let limiter = Arc::new(CpuThreadLimiter::new(2));
+    let limiter = Arc::new(CpuThreadLimiter::new(8));
     let (peak, found) = run_four_xlsx_scan(MemoryProfile::Balanced, 16, 2, &limiter);
     assert!(peak <= 2, "peak active sheet threads {peak} exceeded 2");
     assert!(
@@ -301,7 +301,7 @@ fn four_parallel_xlsx_balanced_explicit_cpu_threads_2_caps_peak_at_2() {
 
 #[test]
 fn four_parallel_xlsx_balanced_4_cpu_threads_caps_peak_at_4() {
-    let limiter = Arc::new(CpuThreadLimiter::new(4));
+    let limiter = Arc::new(CpuThreadLimiter::new(8));
     let (peak, found) = run_four_xlsx_scan(MemoryProfile::Balanced, 16, 4, &limiter);
     assert!(peak <= 4, "peak active sheet threads {peak} exceeded 4");
     assert!(peak >= 1);

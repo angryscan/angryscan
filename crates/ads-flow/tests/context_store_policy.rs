@@ -786,3 +786,65 @@ fn striped_giant_file_fast_path_interior_masks_boundary_candidate() {
     assert!(!snils_ctx.contains("42"));
     assert!(!snils_ctx.contains("112"));
 }
+
+#[test]
+fn redact_label_renders_detector_key_in_masked_preview_and_sanitized_context() {
+    let tmp = TempDir::new().unwrap();
+    let corpus = tmp.path().join("corpus");
+    let store_root = tmp.path().join("store");
+    fs::create_dir_all(&corpus).unwrap();
+
+    fs::write(
+        corpus.join("cards.txt"),
+        "before 4276-3800-1234-5679 and 112-233-445 95 after",
+    )
+    .unwrap();
+
+    let plan = build_plan(MaskConfig::redact_label(), Vec::new());
+    let source = FsDataSource::new(FsDiscoveryConfig::new(vec![corpus])).unwrap();
+    let (_scan_dir, findings) = run_scan_with_source(
+        &source,
+        &store_root,
+        plan,
+        PipelineConfig {
+            io_threads: 1,
+            cpu_threads: 1,
+            master_key: [0x77; 32],
+            context_store_policy: ContextStorePolicy::SanitizedAllFindings { radius_chars: 64 },
+            ..PipelineConfig::default()
+        },
+    );
+
+    assert_eq!(findings.len(), 2);
+    let card_rec = findings
+        .iter()
+        .find(|f| f.detector_key == "card.pan")
+        .expect("card finding");
+    assert_eq!(card_rec.masked_preview.as_str(), "[CARD_PAN]");
+    let card_ctx = card_rec
+        .sanitized_context
+        .as_deref()
+        .expect("card sanitized_context");
+    assert!(
+        card_ctx.contains("[CARD_PAN]"),
+        "expected [CARD_PAN] in `{card_ctx}`"
+    );
+    assert!(!card_ctx.contains("4276"));
+    assert!(!card_ctx.contains("112-233"));
+
+    let snils_rec = findings
+        .iter()
+        .find(|f| f.detector_key == "ru.snils")
+        .expect("snils finding");
+    assert_eq!(snils_rec.masked_preview.as_str(), "**************");
+    let snils_ctx = snils_rec
+        .sanitized_context
+        .as_deref()
+        .expect("snils sanitized_context");
+    assert!(
+        snils_ctx.contains("[CARD_PAN]"),
+        "expected neighbor [CARD_PAN] in `{snils_ctx}`"
+    );
+    assert!(!snils_ctx.contains("4276"));
+    assert!(!snils_ctx.contains("112-233"));
+}

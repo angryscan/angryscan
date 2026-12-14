@@ -11,14 +11,15 @@ use ads_extract::{
     ExtractContext, ExtractError, ExtractEvent, ExtractInput, ExtractRouteOutcome, ExtractSink,
     OffsetMap, OwnedRecordField, PROBE_HEAD_MAX_BYTES, ProbeInfo,
 };
-use ads_mask::mask_preview;
+use ads_mask::mask_str_with_label;
 use ads_sink::{
     ActiveObjectHandle, ErrorKind, FindingRecord, ObjectScanSummary, ObjectStatus, SinkError,
     TelemetryTracker, WorkerResultWriter,
 };
 use ads_types::{
-    DetectorId, FindingFlags, IncludeRawValues, Locator, LocatorSegment, NORMALIZER_VERSION_V1,
-    Normalizer, ObjectFlags, PluginFaultSummary, ReadPlan, Severity, compute_value_hmac,
+    DetectorId, FindingFlags, IncludeRawValues, Locator, LocatorSegment, MaskedPreview,
+    NORMALIZER_VERSION_V1, Normalizer, ObjectFlags, PluginFaultSummary, ReadPlan, Severity,
+    compute_value_hmac,
 };
 
 use crate::distinct::BoundedDistinctCounter;
@@ -38,7 +39,7 @@ pub(crate) fn process_cpu_task(
     shared: &PipelineShared<'_>,
     scratch: &mut DetectionScratch,
     writer: &mut dyn WorkerResultWriter,
-) -> Result<u64, PipelineError> {
+) -> Result<(u64, u64), PipelineError> {
     match task {
         CpuTask::Errored {
             object_id,
@@ -59,9 +60,9 @@ pub(crate) fn process_cpu_task(
 
             let max_batch = max_batch_target(&shared.governor);
             let emitter = BatchEmitter::new(writer, max_batch);
-            let _ = emitter.emit_summary(summary)?;
+            let sent_count = emitter.emit_summary(summary)?;
             guard.finish(ObjectStatus::Errored);
-            Ok(0)
+            Ok((1, sent_count))
         }
         CpuTask::Scan {
             object_id,
@@ -70,7 +71,7 @@ pub(crate) fn process_cpu_task(
         } => process_scan_object(object_id, object, input, shared, scratch, writer),
         CpuTask::Stripe(_) => {
             debug_assert!(false, "CpuTask::Stripe must be dispatched by run_cpu_task");
-            Ok(0)
+            Ok((0, 0))
         }
     }
 }
@@ -97,6 +98,10 @@ impl<'a> ActiveObjectFinishGuard<'a> {
         self.telemetry
             .finish_object(self.object_id, status, self.total_bytes);
     }
+
+    fn disarm_for_pause(mut self) {
+        self.finished = true;
+    }
 }
 
 impl Drop for ActiveObjectFinishGuard<'_> {
@@ -120,7 +125,7 @@ fn run_and_finalize_extract(
     writer: &mut dyn WorkerResultWriter,
     max_batch: u64,
     allow_midstream_flush: bool,
-) -> Result<u64, PipelineError> {
+) -> Result<(u64, u64), PipelineError> {
     let guard = ActiveObjectFinishGuard::new(&shared.telemetry, object_id, object.total_bytes);
     let probe = object.probe_info(head, tail);
     let active_handle = register_active_if_needed(&object, object_id, &probe, shared);
@@ -160,7 +165,7 @@ fn process_scan_object(
     shared: &PipelineShared<'_>,
     scratch: &mut DetectionScratch,
     writer: &mut dyn WorkerResultWriter,
-) -> Result<u64, PipelineError> {
+) -> Result<(u64, u64), PipelineError> {
     let max_batch = max_batch_target(&shared.governor);
     match input {
         PreparedInput::Slab {
@@ -293,13 +298,16 @@ fn run_extract_phase(
     Result<ExtractRouteOutcome, ExtractError>,
     ObjectExtractState,
 ) {
-    let stop_cb =
-        || shared.is_cancelling() || watchdog.is_some_and(ObjectStallWatchdog::is_stalled);
+    let stop_cb = || {
+        shared.is_cancelling()
+            || shared.is_pausing()
+            || watchdog.is_some_and(ObjectStallWatchdog::is_stalled)
+    };
     let mut ctx = ExtractContext::new(Arc::clone(&shared.governor))
         .with_read_plan(shared.config.read_plan)
         .with_container_limits(shared.config.anti_bomb_limits)
-        .with_max_cpu_threads(shared.extractor_cpu_threads)
         .with_cpu_thread_limiter(Arc::clone(&shared.cpu_thread_limiter))
+        .with_max_cpu_threads(shared.extractor_cpu_threads)
         .with_cancel_callback(&stop_cb);
     if let Some(handle) = active_handle.clone() {
         ctx = ctx.with_active_handle(handle);
@@ -397,11 +405,11 @@ fn emit_errored_object(
     error_message: String,
     emitter: BatchEmitter<'_>,
     guard: ActiveObjectFinishGuard<'_>,
-) -> Result<u64, PipelineError> {
+) -> Result<(u64, u64), PipelineError> {
     let summary = build_errored_summary(object_id, object, accum, error_kind, error_message);
     let sent_count = emitter.emit_summary(summary)?;
     guard.finish(ObjectStatus::Errored);
-    Ok(sent_count)
+    Ok((1, sent_count))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -415,7 +423,7 @@ fn finalize_extract_object(
     writer: &mut dyn WorkerResultWriter,
     max_batch: u64,
     guard: ActiveObjectFinishGuard<'_>,
-) -> Result<u64, PipelineError> {
+) -> Result<(u64, u64), PipelineError> {
     if let Some(sink_err) = state.fatal_sink_error.take() {
         return Err(PipelineError::Sink(sink_err));
     }
@@ -450,7 +458,7 @@ fn finalize_extract_object(
             );
             let sent_count = emitter.emit_summary(summary)?;
             guard.finish(final_status);
-            Ok(sent_count)
+            Ok((1, sent_count))
         }
         Ok(ExtractRouteOutcome::Skipped(skip_reason)) => {
             emitter.clear_pending();
@@ -464,7 +472,13 @@ fn finalize_extract_object(
 
             let sent_count = emitter.emit_summary(summary)?;
             guard.finish(ObjectStatus::Skipped);
-            Ok(sent_count)
+            Ok((1, sent_count))
+        }
+        Err(ExtractError::Cancelled) if shared.is_pausing() && !shared.is_cancelling() => {
+            emitter.clear_pending();
+            shared.sink.discard_staged_object(object_id)?;
+            guard.disarm_for_pause();
+            Ok((0, 0))
         }
         Err(ExtractError::Cancelled)
             if !shared.is_cancelling() && watchdog.is_some_and(ObjectStallWatchdog::is_stalled) =>
@@ -553,7 +567,7 @@ fn emit_stall_errored_object(
     accum: &ObjectScanAccum,
     emitter: BatchEmitter<'_>,
     guard: ActiveObjectFinishGuard<'_>,
-) -> Result<u64, PipelineError> {
+) -> Result<(u64, u64), PipelineError> {
     let msg = format!("object {} stalled without progress", object.uri);
     emit_errored_object(
         object_id,
@@ -587,7 +601,7 @@ fn finalize_record_stream_completed(
     state: RecordStreamState<'_, '_>,
     estimated: bool,
     guard: ActiveObjectFinishGuard<'_>,
-) -> Result<u64, PipelineError> {
+) -> Result<(u64, u64), PipelineError> {
     let (final_status, summary) = build_completed_summary(
         object_id,
         object,
@@ -598,7 +612,7 @@ fn finalize_record_stream_completed(
     );
     let sent_count = state.emitter.emit_summary(summary)?;
     guard.finish(final_status);
-    Ok(sent_count)
+    Ok((1, sent_count))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -610,7 +624,7 @@ fn process_record_stream_object(
     scratch: &mut DetectionScratch,
     writer: &mut dyn WorkerResultWriter,
     max_batch: u64,
-) -> Result<u64, PipelineError> {
+) -> Result<(u64, u64), PipelineError> {
     let guard = ActiveObjectFinishGuard::new(&shared.telemetry, object_id, object.total_bytes);
     let active_handle = (object.total_bytes == 0
         || object.total_bytes >= shared.config.active_telemetry_threshold_bytes)
@@ -640,6 +654,12 @@ fn process_record_stream_object(
         if shared.is_cancelling() {
             return Err(PipelineError::Cancelled);
         }
+        if shared.is_pausing() {
+            state.emitter.clear_pending();
+            shared.sink.discard_staged_object(object_id)?;
+            guard.disarm_for_pause();
+            return Ok((0, 0));
+        }
         if watchdog
             .as_ref()
             .is_some_and(ObjectStallWatchdog::is_stalled)
@@ -657,6 +677,12 @@ fn process_record_stream_object(
         let batch = match reader.next_batch() {
             Ok(Some(batch)) => batch,
             Ok(None) => break,
+            Err(DataSourceError::Cancelled) if shared.is_pausing() && !shared.is_cancelling() => {
+                state.emitter.clear_pending();
+                shared.sink.discard_staged_object(object_id)?;
+                guard.disarm_for_pause();
+                return Ok((0, 0));
+            }
             Err(DataSourceError::Cancelled) => return Err(PipelineError::Cancelled),
             Err(err) => {
                 let kind = err.to_error_kind().unwrap_or(ErrorKind::Io);
@@ -866,6 +892,9 @@ impl PipelineExtractSink<'_, '_> {
 
 impl ExtractSink for PipelineExtractSink<'_, '_> {
     fn on_event(&mut self, event: ExtractEvent<'_>) -> Result<(), ExtractError> {
+        if self.shared.is_cancelling() || self.shared.is_pausing() {
+            return Err(ExtractError::Cancelled);
+        }
         if self.watchdog.is_some_and(ObjectStallWatchdog::is_stalled) {
             return Err(ExtractError::Aborted(ErrorKind::StallTimeout));
         }
@@ -1167,7 +1196,11 @@ pub(crate) fn build_finding_record(
         normalizer_version,
         norm_val.as_bytes(),
     );
-    let masked_preview = mask_preview(matched_raw, mask_cfg.as_ref());
+    let masked_preview = MaskedPreview::new(mask_str_with_label(
+        matched_raw,
+        mask_cfg.as_ref(),
+        detector_key,
+    ));
     let raw_value = match shared.config.include_raw_values {
         IncludeRawValues::Disabled => None,
         IncludeRawValues::Enabled => Some(String::from(matched_raw)),

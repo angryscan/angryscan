@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use ads_detect::{DetectionPlan, Finding};
 use ads_extract::OwnedRecordField;
-use ads_mask::{MaskConfig, mask_preview};
+use ads_mask::{MaskConfig, MaskStrategy, mask_str_with_label};
 use ads_types::DetectorId;
 
 use super::config::MAX_STORED_CONTEXT_BYTES;
@@ -155,19 +155,29 @@ impl ContextSpanIndex {
     }
 }
 
+fn mask_config_and_key_for_detector(
+    plan: &DetectionPlan,
+    detector_id: DetectorId,
+) -> (Cow<'_, MaskConfig>, &str) {
+    if let Some(resolved) = plan.detector(detector_id) {
+        (
+            Cow::Borrowed(&resolved.detector.mask_default),
+            resolved.detector.key.as_str(),
+        )
+    } else if let Some(sig) = plan.user_signature(detector_id) {
+        (Cow::Borrowed(&sig.mask_default), sig.key.as_str())
+    } else {
+        (Cow::Owned(MaskConfig::default()), "")
+    }
+}
+
 /// Resolves the active [`MaskConfig`] for `detector_id` (pack detector -> user signature -> default).
 #[must_use]
 pub(crate) fn mask_config_for_detector(
     plan: &DetectionPlan,
     detector_id: DetectorId,
 ) -> Cow<'_, MaskConfig> {
-    if let Some(resolved) = plan.detector(detector_id) {
-        Cow::Borrowed(&resolved.detector.mask_default)
-    } else if let Some(sig) = plan.user_signature(detector_id) {
-        Cow::Borrowed(&sig.mask_default)
-    } else {
-        Cow::Owned(MaskConfig::default())
-    }
+    mask_config_and_key_for_detector(plan, detector_id).0
 }
 
 #[inline]
@@ -238,6 +248,7 @@ fn apply_span_mask(
     char_byte_starts: &[usize],
     out_chars: &mut [char],
     is_masked: &mut [bool],
+    label_spans: &mut Vec<(usize, usize, String)>,
 ) {
     let s = floor_char_boundary(text, span_start);
     let e = ceil_char_boundary(text, span_end);
@@ -245,12 +256,14 @@ fn apply_span_mask(
         return;
     }
 
-    let mask_cfg = mask_config_for_detector(plan, detector_id);
+    let (mask_cfg, detector_key) = mask_config_and_key_for_detector(plan, detector_id);
     let full_raw = &text[s..e];
-    let full_masked = mask_preview(full_raw, mask_cfg.as_ref());
+    let full_masked = mask_str_with_label(full_raw, mask_cfg.as_ref(), detector_key);
 
-    if full_raw.chars().count() == full_masked.as_str().chars().count() {
-        for ((rel_b, raw_ch), m_ch) in full_raw.char_indices().zip(full_masked.as_str().chars()) {
+    if mask_cfg.strategy != MaskStrategy::RedactLabel
+        && full_raw.chars().count() == full_masked.chars().count()
+    {
+        for ((rel_b, raw_ch), m_ch) in full_raw.char_indices().zip(full_masked.chars()) {
             let abs_b = s + rel_b;
             if abs_b >= win_start
                 && abs_b < win_end
@@ -266,11 +279,70 @@ fn apply_span_mask(
     } else {
         let start_idx = char_byte_starts.partition_point(|&b| b < s);
         let end_idx = char_byte_starts.partition_point(|&b| b < e);
-        for idx in start_idx..end_idx {
-            out_chars[idx] = mask_cfg.mask_char;
-            is_masked[idx] = true;
+        let unclipped = s >= win_start && e <= win_end;
+        if mask_cfg.strategy == MaskStrategy::RedactLabel
+            && unclipped
+            && start_idx < end_idx
+            && !is_masked[start_idx..end_idx].iter().any(|&m| m)
+        {
+            out_chars[start_idx..end_idx].fill(mask_cfg.mask_char);
+            is_masked[start_idx..end_idx].fill(true);
+            label_spans.push((start_idx, end_idx, full_masked));
+        } else {
+            for idx in start_idx..end_idx {
+                if !is_masked[idx] {
+                    out_chars[idx] = mask_cfg.mask_char;
+                    is_masked[idx] = true;
+                }
+            }
         }
     }
+}
+
+fn expand_label_spans(
+    out_chars: &[char],
+    mut label_spans: Vec<(usize, usize, String)>,
+    orig_target_start: usize,
+    orig_target_end: usize,
+) -> (Vec<char>, usize, usize) {
+    label_spans.sort_by_key(|(start, _, _)| *start);
+    let mut final_chars = Vec::with_capacity(out_chars.len());
+    let mut pos = 0usize;
+    let mut target_start = None;
+    let mut target_end = None;
+
+    for (ls, le, label) in label_spans {
+        let out_before = final_chars.len();
+        if target_start.is_none() && orig_target_start <= ls {
+            target_start = Some(out_before + (orig_target_start - pos));
+        }
+        if target_end.is_none() && orig_target_end <= ls {
+            target_end = Some(out_before + (orig_target_end - pos));
+        }
+        final_chars.extend_from_slice(&out_chars[pos..ls]);
+        let l_start = final_chars.len();
+        final_chars.extend(label.chars());
+        let l_end = final_chars.len();
+        if target_start.is_none() && orig_target_start < le {
+            target_start = Some(l_start);
+        }
+        if target_end.is_none() && orig_target_end <= le {
+            target_end = Some(l_end);
+        }
+        pos = le;
+    }
+
+    if target_start.is_none() {
+        target_start = Some(final_chars.len() + orig_target_start.saturating_sub(pos));
+    }
+    if target_end.is_none() {
+        target_end = Some(final_chars.len() + orig_target_end.saturating_sub(pos));
+    }
+    final_chars.extend_from_slice(&out_chars[pos..]);
+
+    let ts = target_start.unwrap_or(0);
+    let te = target_end.unwrap_or(ts).max(ts);
+    (final_chars, ts, te)
 }
 
 fn truncate_masked_chars_to_budget(
@@ -356,6 +428,7 @@ fn build_sanitized_context_inner(
         out_chars.push(ch);
     }
     let mut is_masked = vec![false; out_chars.len()];
+    let mut label_spans = Vec::new();
 
     // Mask the target finding first so its MaskConfig takes precedence at identical positions.
     apply_span_mask(
@@ -369,6 +442,7 @@ fn build_sanitized_context_inner(
         &char_byte_starts,
         &mut out_chars,
         &mut is_masked,
+        &mut label_spans,
     );
 
     // Mask every overlapping or clipped finding in the window.
@@ -384,18 +458,30 @@ fn build_sanitized_context_inner(
             &char_byte_starts,
             &mut out_chars,
             &mut is_masked,
+            &mut label_spans,
         );
     };
     visit_spans(win_start, win_end, &mut mask_neighbor);
 
-    let target_char_start = char_byte_starts.partition_point(|&b| b < t_start);
-    let target_char_end = char_byte_starts.partition_point(|&b| b < t_end);
-    truncate_masked_chars_to_budget(
-        &out_chars,
-        target_char_start,
-        target_char_end,
-        MAX_STORED_CONTEXT_BYTES,
-    )
+    let orig_target_start = char_byte_starts.partition_point(|&b| b < t_start);
+    let orig_target_end = char_byte_starts.partition_point(|&b| b < t_end);
+    if label_spans.is_empty() {
+        truncate_masked_chars_to_budget(
+            &out_chars,
+            orig_target_start,
+            orig_target_end,
+            MAX_STORED_CONTEXT_BYTES,
+        )
+    } else {
+        let (final_chars, target_char_start, target_char_end) =
+            expand_label_spans(&out_chars, label_spans, orig_target_start, orig_target_end);
+        truncate_masked_chars_to_budget(
+            &final_chars,
+            target_char_start,
+            target_char_end,
+            MAX_STORED_CONTEXT_BYTES,
+        )
+    }
 }
 
 /// Builds a sanitized context snippet (`<= MAX_STORED_CONTEXT_BYTES` valid UTF-8) around
@@ -546,6 +632,7 @@ mod tests {
 
     use super::*;
 
+    #[allow(clippy::too_many_lines)]
     fn build_unit_plan() -> Arc<DetectionPlan> {
         let sk = SigningKey::from_bytes(&[12u8; 32]);
         let scoring = ScoringConfig {
@@ -594,6 +681,8 @@ mod tests {
                     mask_char: '*',
                 },
             ),
+            make_det("det.redact_label", MaskConfig::redact_label()),
+            make_det("det.label_neighbor", MaskConfig::redact_label()),
         ];
 
         let dicts = InMemoryDictionaryProvider::new();
@@ -820,5 +909,148 @@ mod tests {
             assert_eq!(indexed, linear);
             assert!(!indexed.contains("SECRET"));
         }
+    }
+
+    #[test]
+    fn redact_label_renders_detector_key_in_sanitized_context() {
+        let plan = build_unit_plan();
+        let d_lbl = plan.find_detector("det.redact_label").unwrap();
+        let d_nbr = plan.find_detector("det.label_neighbor").unwrap();
+
+        let text = "left 123456 mid 4276-3800-1234-5679 tail ABCD12345678";
+        let nbr_s = text.find("123456").unwrap();
+        let nbr_e = nbr_s + "123456".len();
+        let tgt_s = text.find("4276-3800-1234-5679").unwrap();
+        let tgt_e = tgt_s + "4276-3800-1234-5679".len();
+        let clip_s = text.find("ABCD12345678").unwrap();
+        let clip_e = clip_s + "ABCD12345678".len();
+
+        let spans = vec![
+            ContextSpan {
+                start: nbr_s,
+                end: nbr_e,
+                detector_id: d_nbr,
+            },
+            ContextSpan {
+                start: tgt_s,
+                end: tgt_e,
+                detector_id: d_lbl,
+            },
+            ContextSpan {
+                start: clip_s,
+                end: clip_e,
+                detector_id: d_nbr,
+            },
+        ];
+
+        let out = build_sanitized_context(text, tgt_s, tgt_e, d_lbl, &spans, 16, &plan);
+        assert_eq!(
+            out,
+            "left [DET_LABEL_NEIGHBOR] mid [DET_REDACT_LABEL] tail **********"
+        );
+        assert!(!out.contains("123456"));
+        assert!(!out.contains("4276"));
+        assert!(!out.contains("ABCD"));
+
+        // Verify RedactLabel target is preserved under 256-byte truncation and overlapping spans never unmask it.
+        let pad = "Я".repeat(150);
+        let long_text = format!("{pad} 4276-3800-1234-5679 {pad}");
+        let lt_s = long_text.find("4276-3800-1234-5679").unwrap();
+        let lt_e = lt_s + "4276-3800-1234-5679".len();
+        let overlap_spans = vec![
+            ContextSpan {
+                start: lt_s,
+                end: lt_e,
+                detector_id: d_lbl,
+            },
+            ContextSpan {
+                start: lt_s + 2,
+                end: lt_e - 2,
+                detector_id: d_nbr,
+            },
+        ];
+        let clamped =
+            build_sanitized_context(&long_text, lt_s, lt_e, d_lbl, &overlap_spans, 200, &plan);
+        assert!(clamped.len() <= MAX_STORED_CONTEXT_BYTES);
+        assert!(clamped.contains("[DET_REDACT_LABEL]"));
+        assert!(!clamped.contains("4276"));
+    }
+
+    #[test]
+    fn expand_label_spans_preserves_target_bounds_when_neighbor_overlaps_unmasked_edges() {
+        let plan = build_unit_plan();
+        let det_first = plan.find_detector("det.keep_first_4").unwrap();
+        let det_last = plan.find_detector("det.keep_last_4").unwrap();
+        let det_neighbor = plan.find_detector("det.label_neighbor").unwrap();
+
+        // Case 1: RedactLabel neighbor 1 overlaps KeepFirst(4) target's unmasked prefix,
+        // followed by RedactLabel neighbor 2 beyond the 256-byte budget.
+        let right_pad = "Я".repeat(150);
+        let text1 = format!("LEFT_CTX XXABCD123456 {right_pad} TAIL_LBL END");
+        let t1_s = text1.find("ABCD123456").unwrap();
+        let t1_e = t1_s + "ABCD123456".len();
+        let n1_s = text1.find("XXAB").unwrap();
+        let n1_e = n1_s + "XXAB".len();
+        let n2_s = text1.find("TAIL_LBL").unwrap();
+        let n2_e = n2_s + "TAIL_LBL".len();
+        let spans1 = vec![
+            ContextSpan {
+                start: n1_s,
+                end: n1_e,
+                detector_id: det_neighbor,
+            },
+            ContextSpan {
+                start: t1_s,
+                end: t1_e,
+                detector_id: det_first,
+            },
+            ContextSpan {
+                start: n2_s,
+                end: n2_e,
+                detector_id: det_neighbor,
+            },
+        ];
+        let out1 = build_sanitized_context(&text1, t1_s, t1_e, det_first, &spans1, 250, &plan);
+        assert!(out1.len() <= MAX_STORED_CONTEXT_BYTES);
+        assert!(
+            out1.contains("[DET_LABEL_NEIGHBOR]CD******"),
+            "KeepFirst target overlapped by RedactLabel must survive 256-byte truncation, got `{out1}`"
+        );
+        assert!(!out1.contains("ABCD"));
+
+        // Case 2: RedactLabel neighbor 1 overlaps KeepLast(4) target's unmasked suffix,
+        // followed by RedactLabel neighbor 2 > 256 bytes away.
+        let left_pad = "L".repeat(40);
+        let right_pad2 = "R".repeat(240);
+        let text2 = format!("{left_pad} 123456WXYZ!! {right_pad2} TAIL_LBL");
+        let t2_s = text2.find("123456WXYZ").unwrap();
+        let t2_e = t2_s + "123456WXYZ".len();
+        let r1_s = text2.find("YZ!!").unwrap();
+        let r1_e = r1_s + "YZ!!".len();
+        let r2_s = text2.find("TAIL_LBL").unwrap();
+        let r2_e = r2_s + "TAIL_LBL".len();
+        let spans2 = vec![
+            ContextSpan {
+                start: r1_s,
+                end: r1_e,
+                detector_id: det_neighbor,
+            },
+            ContextSpan {
+                start: r2_s,
+                end: r2_e,
+                detector_id: det_neighbor,
+            },
+        ];
+        let out2 = build_sanitized_context(&text2, t2_s, t2_e, det_last, &spans2, 400, &plan);
+        assert!(out2.len() <= MAX_STORED_CONTEXT_BYTES);
+        assert!(
+            out2.contains("******WX[DET_LABEL_NEIGHBOR]"),
+            "KeepLast target overlapped by RedactLabel missing in `{out2}`"
+        );
+        assert!(
+            out2.starts_with("LLLL"),
+            "surrounding left context was dropped due to inflated target_end, got `{out2}`"
+        );
+        assert!(!out2.contains("WXYZ"));
     }
 }

@@ -559,3 +559,173 @@ fn fs_discovery_one_file_system_skips_cross_device_file_symlink() {
         "expected both files when one_file_system=false"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn unix_toctou_open_rejects_symlink_and_fifo_targets() {
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+
+    let decoy_secret = root.join("secret.txt");
+    fs::write(&decoy_secret, b"outside-secret").unwrap();
+
+    let fifo = root.join("backing.fifo");
+    let status = Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("run mkfifo");
+    assert!(status.success(), "mkfifo failed");
+
+    // 1. Discover a regular file with follow_symlinks = false, then swap it to a symlink before open().
+    let target = root.join("victim.txt");
+    fs::write(&target, b"legit").unwrap();
+    let source = FsDataSource::new(FsDiscoveryConfig::new(vec![root.to_path_buf()])).unwrap();
+    let (objs, _, errors) = collect_discovery(&source).unwrap();
+    assert_eq!(errors, []);
+    let victim_obj = objs
+        .iter()
+        .find(|o| o.file_name.as_deref() == Some("victim.txt"))
+        .expect("victim discovered")
+        .clone();
+
+    fs::remove_file(&target).unwrap();
+    symlink(&decoy_secret, &target).unwrap();
+    let err = source
+        .open(&victim_obj)
+        .expect_err("open with follow_symlinks=false must reject symlink swap");
+    assert_eq!(err.to_error_kind(), Some(ErrorKind::Io));
+
+    // With follow_symlinks = true, opening a symlink to a regular file succeeds,
+    // while a symlink to a FIFO is rejected via fstat without hanging.
+    let follow_source = FsDataSource::new(
+        FsDiscoveryConfig::new(vec![root.to_path_buf()]).with_follow_symlinks(true),
+    )
+    .unwrap();
+    let OpenedObject::RandomAccess(ra) = follow_source
+        .open(&victim_obj)
+        .expect("follow_symlinks=true should open regular symlink target")
+    else {
+        panic!("expected RandomAccess");
+    };
+    let mut buf = vec![0u8; usize::try_from(ra.len()).unwrap()];
+    ra.read_exact_at(0, &mut buf).unwrap();
+    assert_eq!(buf, b"outside-secret");
+
+    let fifo_link = root.join("link_to_fifo.txt");
+    symlink(&fifo, &fifo_link).unwrap();
+    let forged_fifo_link = DiscoveredObject {
+        uri: format!("file://{}", fifo_link.display()),
+        source_id: String::from("fs"),
+        file_name: Some(String::from("link_to_fifo.txt")),
+        extension: Some(String::from("txt")),
+        mime_hint: None,
+        total_bytes: 0,
+        source_fingerprint: None,
+        opaque_key: fifo_link.to_string_lossy().into_owned(),
+    };
+    let (done_tx, done_rx) = mpsc::channel();
+    thread::spawn(move || {
+        let res = follow_source.open(&forged_fifo_link);
+        let _ = done_tx.send(res.map(|_| ()));
+    });
+    let fifo_link_res = done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("open on symlink-to-FIFO hung (missing O_NONBLOCK)");
+    assert_eq!(
+        fifo_link_res.unwrap_err().to_error_kind(),
+        Some(ErrorKind::Io)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_toctou_concurrent_swap_race_never_follows_symlink_or_hangs() {
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+
+    let decoy_secret = root.join("secret.txt");
+    fs::write(&decoy_secret, b"outside-secret").unwrap();
+
+    let normal_file = root.join("normal_backing.txt");
+    fs::write(&normal_file, b"regular-payload").unwrap();
+
+    let fifo = root.join("backing.fifo");
+    let status = Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("run mkfifo");
+    assert!(status.success(), "mkfifo failed");
+
+    // Concurrent TOCTOU race: swap target between regular file, symlink, and FIFO while opening.
+    // Must never hang (O_NONBLOCK) and never follow a symlink when follow_symlinks = false (O_NOFOLLOW).
+    let race_path = root.join("race_target.txt");
+    fs::write(&race_path, b"regular-payload").unwrap();
+    let race_source =
+        Arc::new(FsDataSource::new(FsDiscoveryConfig::new(vec![root.to_path_buf()])).unwrap());
+    let (objs2, _, _) = collect_discovery(&race_source).unwrap();
+    let race_obj = objs2
+        .into_iter()
+        .find(|o| o.file_name.as_deref() == Some("race_target.txt"))
+        .expect("race_target discovered");
+
+    let stop_race = Arc::new(AtomicBool::new(false));
+    let stop_swapper = Arc::clone(&stop_race);
+    let swap_path = race_path;
+    let swap_secret = decoy_secret;
+    let swap_fifo = fifo;
+    let swap_normal = normal_file;
+    let swapper = thread::spawn(move || {
+        let mut step = 0usize;
+        while !stop_swapper.load(Ordering::Relaxed) {
+            let tmp_link = swap_path.with_extension(format!("tmp_{step}"));
+            let _ = fs::remove_file(&tmp_link);
+            match step % 3 {
+                0 => {
+                    let _ = symlink(&swap_secret, &tmp_link);
+                }
+                1 => {
+                    let _ = fs::hard_link(&swap_fifo, &tmp_link);
+                }
+                _ => {
+                    let _ = fs::hard_link(&swap_normal, &tmp_link);
+                }
+            }
+            let _ = fs::rename(&tmp_link, &swap_path);
+            step = step.wrapping_add(1);
+        }
+    });
+
+    let (race_tx, race_rx) = mpsc::channel();
+    let opener_source = Arc::clone(&race_source);
+    let opener = thread::spawn(move || {
+        for _ in 0..300 {
+            if let Ok(OpenedObject::RandomAccess(reader)) = opener_source.open(&race_obj) {
+                let mut data = vec![0u8; usize::try_from(reader.len()).unwrap_or(0)];
+                if reader.read_exact_at(0, &mut data).is_ok() {
+                    assert_eq!(
+                        data, b"regular-payload",
+                        "TOCTOU opened symlink target instead of regular file!"
+                    );
+                }
+            }
+        }
+        let _ = race_tx.send(());
+    });
+
+    race_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("concurrent TOCTOU open race hung (likely blocked on FIFO without O_NONBLOCK)");
+    stop_race.store(true, Ordering::Release);
+    swapper.join().unwrap();
+    opener.join().unwrap();
+}

@@ -230,6 +230,7 @@ dependencies = [
  "ed25519-dalek",
  "flate2",
  "globset",
+ "libc",
  "ruzstd",
  "tempfile",
 ]

@@ -252,31 +252,11 @@ impl DataSource for FsDataSource {
 
     fn open(&self, object: &DiscoveredObject) -> Result<OpenedObject, DataSourceError> {
         let raw_path = decode_opaque_key(&object.opaque_key)?;
-        let open_path = os_open_path(&raw_path);
-
-        let sym_meta = fs::symlink_metadata(open_path.as_ref())?;
-        if sym_meta.file_type().is_symlink() {
-            if !self.config.follow_symlinks {
-                return Err(DataSourceError::Io(format!(
-                    "refusing to open symlink when follow_symlinks is disabled: {}",
-                    object.uri
-                )));
-            }
-            let target_meta = fs::metadata(open_path.as_ref())?;
-            if !target_meta.is_file() {
-                return Err(DataSourceError::Io(format!(
-                    "refusing to open non-regular symlink target: {}",
-                    object.uri
-                )));
-            }
-        } else if !sym_meta.is_file() {
-            return Err(DataSourceError::Io(format!(
-                "refusing to open non-regular filesystem entry (FIFO/socket/device): {}",
-                object.uri
-            )));
-        }
-
-        let reader = FsFileReader::open(open_path.as_ref())?;
+        let reader = if self.config.follow_symlinks {
+            FsFileReader::open_follow(&raw_path)?
+        } else {
+            FsFileReader::open_nofollow(&raw_path)?
+        };
         Ok(OpenedObject::RandomAccess(Arc::new(reader)))
     }
 }
@@ -486,17 +466,24 @@ pub struct FsFileReader {
 }
 
 impl FsFileReader {
-    /// Safely opens a regular file at `path` for concurrent random-access reading.
+    /// Safely opens a regular file at `path` for concurrent random-access reading, following symlinks.
     pub fn open(path: &Path) -> Result<Self, DataSourceError> {
+        Self::open_follow(path)
+    }
+
+    /// Safely opens a regular file at `path` for concurrent random-access reading, following symlinks.
+    pub fn open_follow(path: &Path) -> Result<Self, DataSourceError> {
+        Self::open_with_follow(path, true)
+    }
+
+    /// Safely opens a regular file at `path` for concurrent random-access reading without following leaf symlinks.
+    pub fn open_nofollow(path: &Path) -> Result<Self, DataSourceError> {
+        Self::open_with_follow(path, false)
+    }
+
+    fn open_with_follow(path: &Path, follow_symlinks: bool) -> Result<Self, DataSourceError> {
         let open_path = os_open_path(path);
-        let pre_meta = fs::metadata(open_path.as_ref())?;
-        if !pre_meta.is_file() {
-            return Err(DataSourceError::Io(format!(
-                "refusing to open non-regular filesystem entry: {}",
-                path.display()
-            )));
-        }
-        let file = File::open(open_path.as_ref())?;
+        let file = open_regular_file_atomic(open_path.as_ref(), path, follow_symlinks)?;
         let meta = file.metadata()?;
         if !meta.is_file() {
             return Err(DataSourceError::Io(format!(
@@ -560,6 +547,50 @@ impl RandomAccessSource for FsFileReader {
             ))
         }
     }
+}
+
+#[cfg(unix)]
+fn open_regular_file_atomic(
+    open_path: &Path,
+    _display_path: &Path,
+    follow_symlinks: bool,
+) -> Result<File, DataSourceError> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut flags = libc::O_NONBLOCK;
+    if !follow_symlinks {
+        flags |= libc::O_NOFOLLOW;
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).custom_flags(flags);
+    Ok(opts.open(open_path)?)
+}
+
+#[cfg(not(unix))]
+fn open_regular_file_atomic(
+    open_path: &Path,
+    display_path: &Path,
+    follow_symlinks: bool,
+) -> Result<File, DataSourceError> {
+    let meta = if follow_symlinks {
+        fs::metadata(open_path)?
+    } else {
+        let sym_meta = fs::symlink_metadata(open_path)?;
+        if sym_meta.file_type().is_symlink() {
+            return Err(DataSourceError::Io(format!(
+                "refusing to open symlink when follow_symlinks is disabled: {}",
+                display_path.display()
+            )));
+        }
+        sym_meta
+    };
+    if !meta.is_file() {
+        return Err(DataSourceError::Io(format!(
+            "refusing to open non-regular filesystem entry: {}",
+            display_path.display()
+        )));
+    }
+    Ok(fs::OpenOptions::new().read(true).open(open_path)?)
 }
 
 fn os_open_path(path: &Path) -> Cow<'_, Path> {
