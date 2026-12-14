@@ -373,7 +373,11 @@ mod tests {
             },
             &localizer,
         );
-        assert!(cfg_plaintext.to_string().contains("Plaintext secret rejected:"));
+        assert!(
+            cfg_plaintext
+                .to_string()
+                .contains("Plaintext secret rejected:")
+        );
         assert!(cfg_plaintext.to_string().contains("secrets.password"));
 
         let cfg_invalid_ref = localize_config_error(
@@ -402,7 +406,11 @@ mod tests {
             },
             &localizer,
         );
-        assert!(app_plaintext.to_string().contains("Plaintext secret rejected:"));
+        assert!(
+            app_plaintext
+                .to_string()
+                .contains("Plaintext secret rejected:")
+        );
 
         let ephemeral = localize_and_emit_app_hint(
             AppError::Vault(SecretVaultError::EphemeralKeyForbidden),
@@ -443,7 +451,11 @@ mod tests {
             },
             &localizer,
         );
-        assert!(connector_missing.to_string().contains("org.angryscan.postgres"));
+        assert!(
+            connector_missing
+                .to_string()
+                .contains("org.angryscan.postgres")
+        );
         assert!(connector_missing.to_string().contains("pg1"));
     }
 }

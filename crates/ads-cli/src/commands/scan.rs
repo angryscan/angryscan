@@ -712,7 +712,8 @@ mod tests {
         );
     }
 
-    fn setup_passphrase_ws_without_packs() -> (tempfile::TempDir, PathBuf, ads_app::WorkspaceStore) {
+    fn setup_passphrase_ws_without_packs() -> (tempfile::TempDir, PathBuf, ads_app::WorkspaceStore)
+    {
         use ads_app::{WorkspaceConfig, WorkspaceStore};
         use ads_config::KeyProviderSetting;
 
@@ -794,8 +795,9 @@ mod tests {
             .expect("save s3_job");
 
         let (global, args_conn) = parse_scan_for_ws(&ws_root, &["--job", "s3_job"]);
-        let err_conn = execute_scan(&global, &args_conn, TerminalPolicy::detect(true))
-            .expect_err("existing connection must return ConnectorNotInstalled before open_workspace");
+        let err_conn = execute_scan(&global, &args_conn, TerminalPolicy::detect(true)).expect_err(
+            "existing connection must return ConnectorNotInstalled before open_workspace",
+        );
         assert!(err_conn.to_string().contains(
             "Connector 'org.angryscan.s3' required by connection 's3_conn' is not installed."
         ));
@@ -808,8 +810,11 @@ plugin_id = "org.angryscan.s3"
 [secrets]
 access_key = "plaintext-secret-value"
 "#;
-        fs::write(store.paths().connections_dir().join("tampered.toml"), raw_toml)
-            .expect("write tampered connection");
+        fs::write(
+            store.paths().connections_dir().join("tampered.toml"),
+            raw_toml,
+        )
+        .expect("write tampered connection");
         store
             .save_job(&JobConfig {
                 id: String::from("tampered_job"),

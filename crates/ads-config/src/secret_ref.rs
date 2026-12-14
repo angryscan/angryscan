@@ -122,7 +122,9 @@ impl<'de> Deserialize<'de> for SecretRef {
             type Value = SecretRef;
 
             fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a secret reference string (vault:<key>, env:<VAR>, file:<path>, or prompt)")
+                formatter.write_str(
+                    "a secret reference string (vault:<key>, env:<VAR>, file:<path>, or prompt)",
+                )
             }
 
             fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {

@@ -1083,7 +1083,10 @@ fn uri_sanitization_strips_credentials_and_preserves_file_uris_everywhere() {
         String::from(file_uri),
     ];
     assert_eq!(store.meta().targets, expected_targets);
-    assert_eq!(ScanMeta::read(&scan_dir).expect("read meta").targets, expected_targets);
+    assert_eq!(
+        ScanMeta::read(&scan_dir).expect("read meta").targets,
+        expected_targets
+    );
     let raw_meta_json = fs::read_to_string(scan_dir.join("meta.json")).expect("read raw meta.json");
     assert_no_raw_secrets(&raw_meta_json, "meta.json");
 

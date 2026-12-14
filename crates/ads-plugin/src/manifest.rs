@@ -909,9 +909,8 @@ mod tests {
                 }
             }
         });
-        let err =
-            walk_schema_properties(&empty_key_invalid, None, false, &mut |_, _, _, _| Ok(()))
-                .expect_err("empty-key non-object properties must fail");
+        let err = walk_schema_properties(&empty_key_invalid, None, false, &mut |_, _, _, _| Ok(()))
+            .expect_err("empty-key non-object properties must fail");
         assert!(
             matches!(&err, PluginError::InvalidConfigSchema(msg) if msg.contains("''") && !msg.contains("'root'")),
             "expected '' (not 'root') in error, got {err:?}"

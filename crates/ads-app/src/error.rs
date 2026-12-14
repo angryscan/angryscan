@@ -224,7 +224,10 @@ mod tests {
 
         let plugin_io_err = PluginError::Io(std::io::Error::other("disk full"));
         let app_plugin_io = AppError::from(plugin_io_err);
-        assert!(matches!(app_plugin_io, AppError::Plugin(PluginError::Io(_))));
+        assert!(matches!(
+            app_plugin_io,
+            AppError::Plugin(PluginError::Io(_))
+        ));
         assert!(app_plugin_io.source().is_some());
     }
 }

@@ -1669,9 +1669,19 @@ fn scan_index_sanitizes_targets_and_preserves_file_uris() {
     ];
     write_scan_meta_json(&store.paths().scans_dir().join(&e2.scan_ulid), &e2, false);
     fs::write(
-        store.paths().scans_dir().join(&e1.scan_ulid).join("meta.json"),
-        fs::read(store.paths().scans_dir().join(&e2.scan_ulid).join("meta.json"))
-            .expect("copy template"),
+        store
+            .paths()
+            .scans_dir()
+            .join(&e1.scan_ulid)
+            .join("meta.json"),
+        fs::read(
+            store
+                .paths()
+                .scans_dir()
+                .join(&e2.scan_ulid)
+                .join("meta.json"),
+        )
+        .expect("copy template"),
     )
     .ok();
     write_scan_meta_json(&store.paths().scans_dir().join(&e1.scan_ulid), &e1, false);

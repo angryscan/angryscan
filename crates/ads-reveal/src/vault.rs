@@ -126,9 +126,9 @@ impl fmt::Display for SecretVaultError {
                 hex::encode(expected_key_id),
                 hex::encode(actual_key_id)
             ),
-            Self::EphemeralKeyForbidden => f.write_str(
-                "mutating the secret vault with an ephemeral session key is forbidden",
-            ),
+            Self::EphemeralKeyForbidden => {
+                f.write_str("mutating the secret vault with an ephemeral session key is forbidden")
+            }
             Self::AuthenticationFailed => {
                 f.write_str("vault AEAD authentication failed (corrupt or tampered vault)")
             }
@@ -150,7 +150,10 @@ impl fmt::Display for SecretVaultError {
                 write!(f, "unsupported vault format: {reason}")
             }
             Self::FileTooLarge { size, max } => {
-                write!(f, "vault file size {size} bytes exceeds maximum {max} bytes")
+                write!(
+                    f,
+                    "vault file size {size} bytes exceeds maximum {max} bytes"
+                )
             }
             Self::LockError(msg) => write!(f, "vault lock error: {msg}"),
             Self::Io {
@@ -450,7 +453,11 @@ impl SecretVault {
     }
 
     /// Returns `true` if `key` is stored in the vault (`Ok(false)` when `vault.enc` does not exist).
-    pub fn contains(&self, master_key: &LedgerMasterKey, key: &str) -> Result<bool, SecretVaultError> {
+    pub fn contains(
+        &self,
+        master_key: &LedgerMasterKey,
+        key: &str,
+    ) -> Result<bool, SecretVaultError> {
         validate_secret_key(key)?;
         let _guard = VaultLockGuard::acquire_shared(&self.lock_path)?;
         let Some(payload) = self.read_payload_unlocked(master_key)? else {
@@ -672,11 +679,12 @@ impl SecretVault {
         payload: &VaultPayload,
     ) -> Result<(), SecretVaultError> {
         let encoded = seal_payload(master_key, payload)?;
-        write_atomic_restricted_file_replace(&self.vault_path, VAULT_TEMP_PREFIX, &encoded)
-            .map_err(|err| SecretVaultError::Io {
+        write_atomic_restricted_file_replace(&self.vault_path, VAULT_TEMP_PREFIX, &encoded).map_err(
+            |err| SecretVaultError::Io {
                 path: Some(self.vault_path.clone()),
                 message: err.to_string(),
-            })
+            },
+        )
     }
 }
 

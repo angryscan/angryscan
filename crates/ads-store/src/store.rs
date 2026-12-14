@@ -1483,9 +1483,7 @@ impl ResultSink for ScanStore {
                 wal_offset,
             },
         );
-        runtime.next_object_id = runtime
-            .next_object_id
-            .max(object_id.saturating_add(1));
+        runtime.next_object_id = runtime.next_object_id.max(object_id.saturating_add(1));
         Ok(())
     }
 

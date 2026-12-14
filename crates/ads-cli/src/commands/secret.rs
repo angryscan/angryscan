@@ -502,8 +502,8 @@ mod tests {
 
     #[test]
     fn stdin_reader_strips_single_newline_and_enforces_empty_and_size_limits() {
-        let ok = read_secret_from_reader("k", Cursor::new(b"s3cr3t\r\n"))
-            .expect("valid stdin secret");
+        let ok =
+            read_secret_from_reader("k", Cursor::new(b"s3cr3t\r\n")).expect("valid stdin secret");
         assert_eq!(ok.as_str(), "s3cr3t");
 
         let keep_inner = read_secret_from_reader("k", Cursor::new(b"line1\n\n"))
@@ -523,8 +523,8 @@ mod tests {
         );
 
         let too_big = vec![b'x'; MAX_SECRET_FILE_BYTES + 1];
-        let size_err = read_secret_from_reader("k", Cursor::new(too_big))
-            .expect_err("over 64 KiB must fail");
+        let size_err =
+            read_secret_from_reader("k", Cursor::new(too_big)).expect_err("over 64 KiB must fail");
         assert!(matches!(size_err, AppError::InvalidInput(_)));
     }
 }

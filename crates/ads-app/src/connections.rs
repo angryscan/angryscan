@@ -235,9 +235,10 @@ impl<'a> ConnectionService<'a> {
             });
         }
 
-        let runtime_config_json = Zeroizing::new(serde_json::to_string(&runtime_guard.0).map_err(
-            |err| AppError::InvalidInput(format!("failed to serialize resolved plugin config: {err}")),
-        )?);
+        let runtime_config_json =
+            Zeroizing::new(serde_json::to_string(&runtime_guard.0).map_err(|err| {
+                AppError::InvalidInput(format!("failed to serialize resolved plugin config: {err}"))
+            })?);
         drop(runtime_guard);
 
         Ok(ResolvedPluginConfig {
@@ -311,7 +312,9 @@ fn sanitize_schema_validation_errors(
 
 fn config_table_to_json(conn: &ConnectionConfig) -> Result<Value, AppError> {
     let val = serde_json::to_value(&conn.config).map_err(|err| {
-        AppError::InvalidInput(format!("failed to convert connection config to JSON: {err}"))
+        AppError::InvalidInput(format!(
+            "failed to convert connection config to JSON: {err}"
+        ))
     })?;
     if !val.is_object() {
         return Err(AppError::InvalidInput(String::from(
@@ -772,7 +775,10 @@ password = "raw-secret-value"
         let resolved = svc
             .resolve_runtime_config(&conn_no_proxy, Some(&schema), &SecretResolver::new())
             .expect("resolve without optional proxy");
-        assert_eq!(resolved.config_redacted, json!({ "url": "https://api.example" }));
+        assert_eq!(
+            resolved.config_redacted,
+            json!({ "url": "https://api.example" })
+        );
 
         let conn_scalar_proxy: ConnectionConfig = serde_json::from_value(json!({
             "schema_version": CONFIG_SCHEMA_VERSION,
@@ -804,8 +810,9 @@ password = "raw-secret-value"
             "secrets": {}
         }))
         .expect("conn");
-        let redacted = ConnectionService::build_redacted_config(&conn_present_secret, Some(&schema))
-            .expect("redacted");
+        let redacted =
+            ConnectionService::build_redacted_config(&conn_present_secret, Some(&schema))
+                .expect("redacted");
         assert_eq!(
             redacted,
             json!({

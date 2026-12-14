@@ -44,8 +44,8 @@ pub use reveal::{
 pub use rewriter::{FlatFileRewriter, FormatRewriter, MaskDispatcher};
 pub use vault::{
     MAX_VAULT_FILE_BYTES, RotateReport, SecretEntryMeta, SecretVault, SecretVaultError,
-    VAULT_AEAD_XCHACHA20_POLY1305, VAULT_FORMAT_VERSION, VAULT_HEADER_LEN,
-    VAULT_KDF_HKDF_SHA256, VAULT_MAGIC, validate_secret_key,
+    VAULT_AEAD_XCHACHA20_POLY1305, VAULT_FORMAT_VERSION, VAULT_HEADER_LEN, VAULT_KDF_HKDF_SHA256,
+    VAULT_MAGIC, validate_secret_key,
 };
 pub use verify::{
     DEFAULT_STREAMING_CHUNK_BYTES, DetectorCatalog, InMemoryDetectorCatalog, SpanVerifyStatus,

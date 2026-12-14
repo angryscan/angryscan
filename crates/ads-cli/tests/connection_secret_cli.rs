@@ -268,14 +268,10 @@ fn verify_connection_config_json(tmp_root: &Path, ws: &Path) {
         "inline --config-json failed: {}",
         String::from_utf8_lossy(&inline_out.stderr)
     );
-    let inline_json: Value =
-        serde_json::from_slice(&inline_out.stdout).expect("parse inline json");
+    let inline_json: Value = serde_json::from_slice(&inline_out.stdout).expect("parse inline json");
     assert_eq!(inline_json["connection"]["config"]["host"], "db-inline");
     assert_eq!(inline_json["connection"]["config"]["port"], 5433);
-    assert_eq!(
-        inline_json["connection"]["config"]["tls"]["enabled"],
-        true
-    );
+    assert_eq!(inline_json["connection"]["config"]["tls"]["enabled"], true);
 
     let cfg_file = tmp_root.join("conn_cfg.json");
     fs::write(&cfg_file, r#"{"host":"db-file","tags":["prod"]}"#).expect("write cfg_file");
@@ -479,7 +475,11 @@ fn verify_secret_set_and_list(tmp_root: &Path, ws: &Path, pg_secret: &str, env_s
 
     let list_json_out = run_isolated(tmp_root, ws, &["secret", "list", "--json"], &[], None);
     assert_eq!(list_json_out.status.code(), Some(0));
-    assert_zero_leak(&list_json_out, &[pg_secret, env_secret], "secret list --json");
+    assert_zero_leak(
+        &list_json_out,
+        &[pg_secret, env_secret],
+        "secret list --json",
+    );
     let list_json: Value =
         serde_json::from_slice(&list_json_out.stdout).expect("parse secret list json");
     let entries = list_json.as_array().expect("entries array");
@@ -537,13 +537,7 @@ fn verify_secret_rejections_and_delete(tmp_root: &Path, ws: &Path) {
         None,
     );
     assert_credential_required_output(&missing_env_args, &missing_env_out);
-    assert_credential_required(
-        tmp_root,
-        ws,
-        &["secret", "set", "s3_key"],
-        &[],
-        Some(b""),
-    );
+    assert_credential_required(tmp_root, ws, &["secret", "set", "s3_key"], &[], Some(b""));
 
     let del_ok = run_isolated(tmp_root, ws, &["secret", "delete", "env_tok"], &[], None);
     assert_eq!(del_ok.status.code(), Some(0));
@@ -588,8 +582,7 @@ fn verify_secret_rotation(
         String::from_utf8_lossy(&rotate_out.stderr)
     );
     assert_zero_leak(&rotate_out, &[pg_secret], "secret rotate --json");
-    let rotate_json: Value =
-        serde_json::from_slice(&rotate_out.stdout).expect("parse rotate json");
+    let rotate_json: Value = serde_json::from_slice(&rotate_out.stdout).expect("parse rotate json");
     assert_eq!(rotate_json["vault_existed"], true);
     assert_eq!(rotate_json["reencrypted_entries"], 1);
     assert_eq!(rotate_json["config_updated"], true);
@@ -805,7 +798,13 @@ fn verify_scan_job_pre_open_checks(tmp_root: &Path, ws: &Path) {
     let create_conn = run_isolated(
         tmp_root,
         ws,
-        &["connection", "create", "s3_conn", "--plugin", "org.angryscan.s3"],
+        &[
+            "connection",
+            "create",
+            "s3_conn",
+            "--plugin",
+            "org.angryscan.s3",
+        ],
         &[],
         None,
     );

@@ -7,9 +7,9 @@ use ads_app::{
     AppError, ConnectionConfig, ConnectionService, InMemoryKeystoreBackend, KeySource,
     LedgerMasterKey, NonInteractivePromptProvider, ReadPlan, SCAN_SPEC_FILE_NAME,
     SCAN_SPEC_SCHEMA_VERSION, ScanLifecycleState, ScanProfileConfig, ScanSource, ScanSpec,
-    ScanSpecSource, ScanTrigger, SecretPromptProvider, SecretRef, SecretResolver,
-    SecretVaultError, SecretVaultService, StartScanOptions, Workspace, WorkspaceOpenOptions,
-    WorkspaceStore, open_workspace_key, start_scan, zeroize_json_value,
+    ScanSpecSource, ScanTrigger, SecretPromptProvider, SecretRef, SecretResolver, SecretVaultError,
+    SecretVaultService, StartScanOptions, Workspace, WorkspaceOpenOptions, WorkspaceStore,
+    open_workspace_key, start_scan, zeroize_json_value,
 };
 use ads_config::CONFIG_SCHEMA_VERSION;
 use ads_flow::{DataSource, DataSourceError, DiscoveredObject, DiscoveryEvent, OpenedObject};
@@ -364,14 +364,18 @@ fn secret_resolver_file_enforces_unix_permissions_and_group_readable_flag() {
         assert!(
             matches!(
                 strict.resolve("c1", "tok", &file_ref),
-                Err(AppError::Vault(SecretVaultError::InsecurePermissions { .. }))
+                Err(AppError::Vault(
+                    SecretVaultError::InsecurePermissions { .. }
+                ))
             ),
             "strict mode must reject {mode:04o}"
         );
         assert!(
             matches!(
                 permissive.resolve("c1", "tok", &file_ref),
-                Err(AppError::Vault(SecretVaultError::InsecurePermissions { .. }))
+                Err(AppError::Vault(
+                    SecretVaultError::InsecurePermissions { .. }
+                ))
             ),
             "permissive mode must reject {mode:04o}"
         );
@@ -381,7 +385,9 @@ fn secret_resolver_file_enforces_unix_permissions_and_group_readable_flag() {
     fs::set_permissions(&secret_path, fs::Permissions::from_mode(0o640)).expect("chmod 0640");
     assert!(matches!(
         strict.resolve("c1", "tok", &file_ref),
-        Err(AppError::Vault(SecretVaultError::InsecurePermissions { .. }))
+        Err(AppError::Vault(
+            SecretVaultError::InsecurePermissions { .. }
+        ))
     ));
     assert_eq!(
         permissive
@@ -529,7 +535,9 @@ fn secret_resolver_file_rejects_unix_symlink() {
                 path: link_path.to_string_lossy().into_owned(),
             },
         ),
-        Err(AppError::Vault(SecretVaultError::InsecurePermissions { .. }))
+        Err(AppError::Vault(
+            SecretVaultError::InsecurePermissions { .. }
+        ))
     ));
 }
 
@@ -808,7 +816,10 @@ fn connection_service_resolves_runtime_config_zeroizes_and_masks_debug() {
     assert_zero_leak_key_debug(&resolved_debug, active_key_bytes, true);
     assert_zero_leak_key_debug(&ws_debug, active_key_bytes, false);
     for debug_str in [&vault_debug, &resolved_debug, &ws_debug] {
-        assert!(!debug_str.contains(api_secret), "api_secret leaked: {debug_str}");
+        assert!(
+            !debug_str.contains(api_secret),
+            "api_secret leaked: {debug_str}"
+        );
         assert!(
             !debug_str.contains(proxy_secret),
             "proxy_secret leaked: {debug_str}"

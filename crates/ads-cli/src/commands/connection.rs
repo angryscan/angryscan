@@ -262,7 +262,9 @@ fn build_connection_config(
 ) -> Result<ConnectionConfig, AppError> {
     let config_map = build_config_json_map(config_json, params)?;
     let config = serde_json::from_value(Value::Object(config_map)).map_err(|err| {
-        AppError::InvalidInput(format!("failed to convert connection config to TOML: {err}"))
+        AppError::InvalidInput(format!(
+            "failed to convert connection config to TOML: {err}"
+        ))
     })?;
     let secret_map = parse_secret_mappings(secrets).map_err(|err| match err {
         ConfigError::PlaintextSecretRejected { field, reason } => {
@@ -525,8 +527,8 @@ mod tests {
             })
         );
 
-        let null_err = build_config_json_map(Some(r#"{"a":null}"#), &[])
-            .expect_err("null must be rejected");
+        let null_err =
+            build_config_json_map(Some(r#"{"a":null}"#), &[]).expect_err("null must be rejected");
         assert!(null_err.to_string().contains("null"));
 
         let non_obj = build_config_json_map(Some("[1, 2]"), &[])
@@ -583,7 +585,7 @@ mod tests {
 
     #[test]
     fn build_connection_config_roundtrips_through_connection_service_and_rejects_embedded_uri_creds()
-    {
+     {
         use ads_app::{ConnectionService, WorkspaceStore};
 
         let tmp = TempDir::new().expect("tempdir");
@@ -612,20 +614,19 @@ mod tests {
             String::from("org.angryscan.postgres"),
             None,
             None,
-            &[String::from("url=postgres://alice:s3cr3t@db.internal:5432/app")],
+            &[String::from(
+                "url=postgres://alice:s3cr3t@db.internal:5432/app",
+            )],
             &[],
         )
         .expect("build bad uri conn");
         let err = svc
             .create(&bad_uri_conn)
             .expect_err("embedded URI credentials must be rejected before disk write");
-        assert!(matches!(err, ads_app::AppError::PlaintextSecretRejected { .. }));
-        assert!(
-            !store
-                .paths()
-                .connections_dir()
-                .join("pg-bad.toml")
-                .exists()
-        );
+        assert!(matches!(
+            err,
+            ads_app::AppError::PlaintextSecretRejected { .. }
+        ));
+        assert!(!store.paths().connections_dir().join("pg-bad.toml").exists());
     }
 }

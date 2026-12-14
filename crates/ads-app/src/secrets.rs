@@ -17,8 +17,7 @@ use crate::error::AppError;
 /// Maximum permitted byte length of a `file:<path>` secret file (`64 KiB`).
 pub const MAX_SECRET_FILE_BYTES: usize = 65_536;
 
-static NON_INTERACTIVE_PROMPT_PROVIDER: NonInteractivePromptProvider =
-    NonInteractivePromptProvider;
+static NON_INTERACTIVE_PROMPT_PROVIDER: NonInteractivePromptProvider = NonInteractivePromptProvider;
 
 /// Result of opening a workspace master key without loading `.adspack` files or compiling a plan.
 pub struct WorkspaceKeyHandle {
@@ -324,9 +323,10 @@ impl<'a> SecretResolver<'a> {
                 Ok(val)
             }
             SecretRef::File { path } => self.resolve_file_secret(path, reference),
-            SecretRef::Prompt => self
-                .prompt_provider
-                .prompt_secret(connection_id, field, reference),
+            SecretRef::Prompt => {
+                self.prompt_provider
+                    .prompt_secret(connection_id, field, reference)
+            }
         }
     }
 
@@ -495,8 +495,7 @@ mod tests {
         store.init_dirs().expect("init_dirs");
 
         let keystore = InMemoryKeystoreBackend::new();
-        let handle =
-            open_workspace_key(&store, None, Some(&keystore)).expect("open_workspace_key");
+        let handle = open_workspace_key(&store, None, Some(&keystore)).expect("open_workspace_key");
         assert_eq!(handle.key_source, KeySource::OsKeystore);
         assert!(format!("{handle:?}").contains("WorkspaceKeyHandle"));
 
@@ -507,7 +506,11 @@ mod tests {
         vault.set("db_pass", "s3cr3t").expect("set secret");
         assert!(vault.contains("db_pass").expect("contains"));
         assert_eq!(
-            vault.get("db_pass").expect("get").as_deref().map(String::as_str),
+            vault
+                .get("db_pass")
+                .expect("get")
+                .as_deref()
+                .map(String::as_str),
             Some("s3cr3t")
         );
         assert_eq!(vault.list().expect("list").len(), 1);
@@ -529,7 +532,11 @@ mod tests {
             Some("s3cr3t")
         );
         assert!(rotated_vault.delete("db_pass").expect("delete"));
-        assert!(!rotated_vault.contains("db_pass").expect("contains after delete"));
+        assert!(
+            !rotated_vault
+                .contains("db_pass")
+                .expect("contains after delete")
+        );
     }
 
     #[test]
@@ -585,20 +592,38 @@ mod tests {
 
         assert_eq!(
             resolver
-                .resolve("c1", "token", &SecretRef::Vault { key: String::from("api_tok") })
+                .resolve(
+                    "c1",
+                    "token",
+                    &SecretRef::Vault {
+                        key: String::from("api_tok")
+                    }
+                )
                 .expect("vault resolve")
                 .as_str(),
             "vault-secret-1"
         );
 
         let missing_vault = resolver
-            .resolve("c1", "token", &SecretRef::Vault { key: String::from("absent") })
+            .resolve(
+                "c1",
+                "token",
+                &SecretRef::Vault {
+                    key: String::from("absent"),
+                },
+            )
             .expect_err("missing vault key");
         assert!(matches!(missing_vault, AppError::SecretNotFound { .. }));
 
         assert_eq!(
             resolver
-                .resolve("c1", "token", &SecretRef::Env { var: String::from("GOOD_ENV") })
+                .resolve(
+                    "c1",
+                    "token",
+                    &SecretRef::Env {
+                        var: String::from("GOOD_ENV")
+                    }
+                )
                 .expect("env resolve")
                 .as_str(),
             "env-secret-2"
@@ -606,7 +631,13 @@ mod tests {
 
         for bad_var in ["MISSING_ENV", "BLANK_ENV"] {
             let err = resolver
-                .resolve("c1", "token", &SecretRef::Env { var: bad_var.to_owned() })
+                .resolve(
+                    "c1",
+                    "token",
+                    &SecretRef::Env {
+                        var: bad_var.to_owned(),
+                    },
+                )
                 .expect_err("empty/missing env must return CredentialRequired");
             assert!(matches!(err, AppError::CredentialRequired { .. }));
         }
@@ -651,35 +682,49 @@ mod tests {
 
         assert!(matches!(
             strict.resolve("c1", "tok", &file_ref),
-            Err(AppError::Vault(SecretVaultError::InsecurePermissions { .. }))
+            Err(AppError::Vault(
+                SecretVaultError::InsecurePermissions { .. }
+            ))
         ));
         assert!(matches!(
             permissive.resolve("c1", "tok", &file_ref),
-            Err(AppError::Vault(SecretVaultError::InsecurePermissions { .. }))
+            Err(AppError::Vault(
+                SecretVaultError::InsecurePermissions { .. }
+            ))
         ));
 
         // 0650 rejected even when group-readable is allowed
         fs::set_permissions(&secret_path, fs::Permissions::from_mode(0o650)).expect("chmod");
         assert!(matches!(
             permissive.resolve("c1", "tok", &file_ref),
-            Err(AppError::Vault(SecretVaultError::InsecurePermissions { .. }))
+            Err(AppError::Vault(
+                SecretVaultError::InsecurePermissions { .. }
+            ))
         ));
 
         // 0640 fails strict, succeeds when allow_group_readable_secret_files = true
         fs::set_permissions(&secret_path, fs::Permissions::from_mode(0o640)).expect("chmod");
         assert!(matches!(
             strict.resolve("c1", "tok", &file_ref),
-            Err(AppError::Vault(SecretVaultError::InsecurePermissions { .. }))
+            Err(AppError::Vault(
+                SecretVaultError::InsecurePermissions { .. }
+            ))
         ));
         assert_eq!(
-            permissive.resolve("c1", "tok", &file_ref).expect("0640").as_str(),
+            permissive
+                .resolve("c1", "tok", &file_ref)
+                .expect("0640")
+                .as_str(),
             "file-secret-value"
         );
 
         // 0600 succeeds in strict mode and strips one trailing newline
         fs::set_permissions(&secret_path, fs::Permissions::from_mode(0o600)).expect("chmod");
         assert_eq!(
-            strict.resolve("c1", "tok", &file_ref).expect("0600").as_str(),
+            strict
+                .resolve("c1", "tok", &file_ref)
+                .expect("0600")
+                .as_str(),
             "file-secret-value"
         );
 
@@ -694,7 +739,9 @@ mod tests {
                     path: link_path.to_string_lossy().into_owned()
                 }
             ),
-            Err(AppError::Vault(SecretVaultError::InsecurePermissions { .. }))
+            Err(AppError::Vault(
+                SecretVaultError::InsecurePermissions { .. }
+            ))
         ));
 
         // Empty file -> CredentialRequired

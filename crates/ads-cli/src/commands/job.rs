@@ -51,7 +51,11 @@ pub enum JobCommand {
         )]
         paths: Vec<PathBuf>,
         /// Connector connection profile ID or `.toml` file path (mutually exclusive with `--path`).
-        #[arg(long = "connection", value_name = "ID_OR_PATH", conflicts_with = "paths")]
+        #[arg(
+            long = "connection",
+            value_name = "ID_OR_PATH",
+            conflicts_with = "paths"
+        )]
         connection: Option<String>,
         /// Optional scan profile ID or path.
         #[arg(long, value_name = "PROFILE_ID")]
@@ -320,7 +324,8 @@ mod tests {
             "s3_conn",
         ])
         .expect("parse job create --connection");
-        let _ = execute(cli).expect("job create --connection must succeed even if connection absent");
+        let _ =
+            execute(cli).expect("job create --connection must succeed even if connection absent");
 
         let saved = store.load_job("nightly_s3").expect("load saved job");
         assert_eq!(saved.connection_id.as_deref(), Some("s3_conn"));

@@ -202,7 +202,11 @@ impl StoreWorkerWriter {
         Ok(())
     }
 
-    fn apply_batch(&mut self, mut batch: FindingBatch, lease: BufferLease) -> Result<(), SinkError> {
+    fn apply_batch(
+        &mut self,
+        mut batch: FindingBatch,
+        lease: BufferLease,
+    ) -> Result<(), SinkError> {
         let _ = self.inner.ensure_writable()?;
         let has_findings = !batch.findings.is_empty();
 

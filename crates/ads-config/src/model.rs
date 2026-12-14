@@ -611,9 +611,7 @@ pub(crate) fn validate_job_config(job: &JobConfig, strict_id: bool) -> Result<()
         if conn_sel.is_empty() || conn_sel.trim().is_empty() || conn_sel.contains('\0') {
             return Err(ConfigError::InvalidId {
                 id: conn_sel.clone(),
-                reason: String::from(
-                    "job.connection_id must not be empty or contain NUL bytes",
-                ),
+                reason: String::from("job.connection_id must not be empty or contain NUL bytes"),
             });
         }
         if !is_explicit_path(conn_sel) {
@@ -693,10 +691,11 @@ pub(crate) fn parse_connection_toml(
     content: &str,
     path: Option<&Path>,
 ) -> Result<ConnectionConfig, ConfigError> {
-    let raw: RawConnectionConfig = toml::from_str(content).map_err(|err| ConfigError::TomlParse {
-        path: path.map(Path::to_path_buf),
-        message: err.to_string(),
-    })?;
+    let raw: RawConnectionConfig =
+        toml::from_str(content).map_err(|err| ConfigError::TomlParse {
+            path: path.map(Path::to_path_buf),
+            message: err.to_string(),
+        })?;
 
     let mut secrets = BTreeMap::new();
     for (field, raw_ref) in raw.secrets {
@@ -942,7 +941,8 @@ plugin_id = "org.angryscan.postgres"
 [secrets]
 password = "vault:bad..key"
 "#;
-        let err = parse_connection_toml(bad_vault_toml, None).expect_err("must reject bad vault key");
+        let err =
+            parse_connection_toml(bad_vault_toml, None).expect_err("must reject bad vault key");
         assert!(
             matches!(err, ConfigError::InvalidSecretRef { .. }),
             "expected InvalidSecretRef, got {err:?}"
