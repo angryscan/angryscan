@@ -268,6 +268,21 @@ pub struct ScoringConfig {
     /// Optional alternative reporting threshold in `0.0..=1.0` for `HighRecall` profile.
     #[serde(default)]
     pub high_recall_threshold: Option<f64>,
+    /// Multiplier applied to external analyzer/NER `external_llr` evidence (default `1.0`).
+    #[serde(
+        default = "default_external_llr_weight",
+        skip_serializing_if = "is_default_external_llr_weight"
+    )]
+    pub external_llr_weight: f64,
+}
+
+const fn default_external_llr_weight() -> f64 {
+    1.0
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_default_external_llr_weight(weight: &f64) -> bool {
+    (*weight - 1.0).abs() <= f64::EPSILON
 }
 
 /// Compiled, validated runtime detector loaded from an `.adspack` container.
@@ -395,6 +410,12 @@ pub(crate) fn validate_scoring_config(key: &str, scoring: &ScoringConfig) -> Res
     {
         return Err(format!(
             "detector '{key}' has invalid high_recall_threshold {high_recall}"
+        ));
+    }
+    if !scoring.external_llr_weight.is_finite() || scoring.external_llr_weight < 0.0 {
+        return Err(format!(
+            "detector '{key}' has invalid external_llr_weight {}",
+            scoring.external_llr_weight
         ));
     }
     Ok(())

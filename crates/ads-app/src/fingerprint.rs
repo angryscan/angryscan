@@ -320,6 +320,10 @@ fn hash_scoring(hasher: &mut Sha256, scoring: &ads_pack::ScoringConfig) {
         }
         None => hash_u8(hasher, 0),
     }
+    if (scoring.external_llr_weight - 1.0).abs() > f64::EPSILON {
+        hash_u8(hasher, 1);
+        hash_f64(hasher, scoring.external_llr_weight);
+    }
 }
 
 fn hash_weight_map(hasher: &mut Sha256, map: &BTreeMap<String, f64>) {

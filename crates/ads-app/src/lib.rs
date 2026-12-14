@@ -47,8 +47,8 @@ pub use ads_config::{
     WorkspaceConfig, WorkspaceMode, WorkspacePaths, WorkspaceStore, validate_connection_config,
 };
 pub use ads_detect::{
-    CandidateBackend, CandidateProgram, CandidateRule, CandidateScratch, DetectionPlan,
-    PlanOptions, ScanProfile, UserSignature,
+    AnalyzerBackend, AnalyzerOutput, CandidateBackend, CandidateProgram, CandidateRule,
+    CandidateScratch, DetectionPlan, ExternalSpanSignal, PlanOptions, ScanProfile, UserSignature,
 };
 pub use ads_export::{ExportFormat, ExportGroupBy, StreamExportFormat, StreamingExportSink};
 pub use ads_flow::{FsDiscoveryConfig, STDIN_SOURCE_URI};

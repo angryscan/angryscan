@@ -1405,6 +1405,7 @@ fn runtime_loader_rejects_excessive_any_of_depth_and_invalid_scoring() {
         field_token_weights: BTreeMap::new(),
         peer_detector_weights: BTreeMap::new(),
         high_recall_threshold: Some(1.2),
+        external_llr_weight: 1.0,
     };
     let map = bad_scoring_det.as_map_mut().unwrap();
     let idx = map
@@ -1977,4 +1978,95 @@ fn detector_localization_disables_fluent_bidi_isolating_characters() {
     let ru_desc = pack.detector_description("ru", "foo.card").unwrap();
     assert_eq!(ru_desc, "Детектор Карта ADS (16)");
     assert!(!ru_desc.contains('\u{2068}') && !ru_desc.contains('\u{2069}'));
+}
+
+#[test]
+fn scoring_config_external_llr_weight_defaults_skips_default_and_validates() {
+    let cbor_without = cbor!({
+        "prior" => -2.0,
+        "report_threshold" => 0.7,
+        "pattern_llr" => 1.5,
+        "field_weights" => {},
+        "context_weights" => {},
+        "left_ctx" => 16,
+        "right_ctx" => 16
+    })
+    .unwrap();
+    let parsed_default: ScoringConfig = cbor_without.deserialized().unwrap();
+    assert!((parsed_default.external_llr_weight - 1.0).abs() <= f64::EPSILON);
+
+    let serialized_default = ciborium::Value::serialized(&parsed_default).unwrap();
+    let default_map = serialized_default.as_map().unwrap();
+    assert!(
+        !default_map
+            .iter()
+            .any(|(k, _)| k.as_text() == Some("external_llr_weight")),
+        "default external_llr_weight == 1.0 must be skipped during serialization"
+    );
+
+    let mut custom = parsed_default.clone();
+    custom.external_llr_weight = 1.5;
+    let serialized_custom = ciborium::Value::serialized(&custom).unwrap();
+    let custom_map = serialized_custom.as_map().unwrap();
+    assert_eq!(
+        custom_map
+            .iter()
+            .find(|(k, _)| k.as_text() == Some("external_llr_weight"))
+            .and_then(|(_, v)| v.as_float()),
+        Some(1.5)
+    );
+
+    let sk = signing_key_from_byte(91);
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(sk.verifying_key().as_bytes()).unwrap();
+
+    // Roundtrip pack with custom external_llr_weight = 1.5
+    let mut det_custom = pack_cbor_detector("ner.custom", "1.0.0", r"\d{6}", &[], None, 1, &[]);
+    {
+        let map = det_custom.as_map_mut().unwrap();
+        let idx = map
+            .iter()
+            .position(|(k, _)| k.as_text() == Some("scoring"))
+            .unwrap();
+        map[idx].1 = ciborium::Value::serialized(&custom).unwrap();
+    }
+    let bytes = build_signed_pack_bytes(
+        &sk,
+        "1.0.0",
+        &[det_custom],
+        &InMemoryDictionaryProvider::default(),
+        &BTreeMap::new(),
+    );
+    let pack = Pack::from_bytes(&bytes, &trust, &PackLoadLimits::default()).unwrap();
+    let det = pack.detector(DetectorId(0)).unwrap();
+    assert!((det.scoring.external_llr_weight - 1.5).abs() <= f64::EPSILON);
+
+    // Reject NaN, +inf, -inf, and negative external_llr_weight
+    for bad_weight in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.1] {
+        let mut det_bad = pack_cbor_detector("ner.bad", "1.0.0", r"\d{6}", &[], None, 1, &[]);
+        let bad_scoring = ScoringConfig {
+            external_llr_weight: bad_weight,
+            ..parsed_default.clone()
+        };
+        let map = det_bad.as_map_mut().unwrap();
+        let idx = map
+            .iter()
+            .position(|(k, _)| k.as_text() == Some("scoring"))
+            .unwrap();
+        map[idx].1 = ciborium::Value::serialized(&bad_scoring).unwrap();
+        let bad_bytes = build_signed_pack_bytes(
+            &sk,
+            "1.0.0",
+            &[det_bad],
+            &InMemoryDictionaryProvider::default(),
+            &BTreeMap::new(),
+        );
+        assert!(
+            matches!(
+                Pack::from_bytes(&bad_bytes, &trust, &PackLoadLimits::default()).unwrap_err(),
+                PackError::CorruptCbor(_)
+            ),
+            "expected CorruptCbor for external_llr_weight={bad_weight}"
+        );
+    }
 }

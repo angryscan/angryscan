@@ -18,9 +18,9 @@ use ads_types::{DetectorId, FindingFlags, split_utf8_overlap_windows};
 use ads_validate::{CustomValidator, ValidatorStrength, Verdict, validate_chain};
 
 use crate::contracts::{
-    CandidateBackend, CandidateProgram, CandidateRule, CandidateScratch, Engine, PlanOptions,
-    Program, RecordField, ScanOutput, ScanProfile, Scratch, UserSignature, WindowScanOutput,
-    WindowSlice,
+    AnalyzerBackend, CandidateBackend, CandidateProgram, CandidateRule, CandidateScratch, Engine,
+    ExternalSpanSignal, PlanOptions, Program, RecordField, ScanOutput, ScanProfile, Scratch,
+    UserSignature, WindowScanOutput, WindowSlice,
 };
 use crate::error::{ADS_SCRATCH_MIN_BYTES, DetectError, ScratchBudget};
 use crate::rust_backend::compile_engine_program;
@@ -30,7 +30,7 @@ use crate::plan_common::{
     materialize_findings, run_two_phase_record_scan,
 };
 use crate::resolver::{
-    Candidate, StreamCandidate, resolve_closed_components_before, resolve_conflicts,
+    Candidate, StreamCandidate, resolve_closed_components_before, resolve_conflicts, spans_overlap,
 };
 use crate::scorer::{
     ContextScorer, NormalizedFieldName, active_threshold, compute_full_cell_llr, confidence_to_bp,
@@ -758,10 +758,248 @@ fn score_candidate_context(
     ))
 }
 
+struct ActiveExternalSignal<'a> {
+    sig: &'a ExternalSpanSignal,
+    detector_id: DetectorId,
+    ext_llr: f64,
+    matched: bool,
+}
+
+fn prepare_active_signals<'a>(
+    plan: &DetectionPlan,
+    signals: &'a [ExternalSpanSignal],
+    text: &str,
+    field_index: Option<u32>,
+) -> Vec<ActiveExternalSignal<'a>> {
+    if signals.is_empty() {
+        return Vec::new();
+    }
+    let pack_count = plan.inner.inputs.detectors.len();
+    let mut active = Vec::new();
+    for sig in signals {
+        if sig.field_index != field_index {
+            continue;
+        }
+        if sig.start > sig.end
+            || sig.end > text.len()
+            || !text.is_char_boundary(sig.start)
+            || !text.is_char_boundary(sig.end)
+        {
+            continue;
+        }
+        let Some(detector_id) = plan.find_detector(&sig.detector_key) else {
+            continue;
+        };
+        if detector_id.as_usize() >= pack_count {
+            continue;
+        }
+        if !sig.external_llr.is_finite() {
+            continue;
+        }
+        active.push(ActiveExternalSignal {
+            sig,
+            detector_id,
+            ext_llr: sig.external_llr,
+            matched: false,
+        });
+    }
+    active
+}
+
+fn match_external_llr(
+    active_signals: &mut [ActiveExternalSignal<'_>],
+    detector_id: DetectorId,
+    span_start: usize,
+    span_end: usize,
+) -> f64 {
+    if active_signals.is_empty() {
+        return 0.0;
+    }
+    let mut best: Option<(bool, usize, f64)> = None;
+    for item in active_signals.iter_mut() {
+        if item.detector_id != detector_id {
+            continue;
+        }
+        let is_exact = item.sig.start == span_start && item.sig.end == span_end;
+        let overlap_len = if is_exact {
+            span_end.saturating_sub(span_start)
+        } else if spans_overlap(span_start, span_end, item.sig.start, item.sig.end) {
+            let ov_start = span_start.max(item.sig.start);
+            let ov_end = span_end.min(item.sig.end);
+            ov_end.saturating_sub(ov_start)
+        } else {
+            continue;
+        };
+        item.matched = true;
+        let cand = (is_exact, overlap_len, item.ext_llr);
+        let replace = match best {
+            None => true,
+            Some((b_exact, b_len, b_llr)) => {
+                (is_exact, overlap_len) > (b_exact, b_len)
+                    || ((is_exact, overlap_len) == (b_exact, b_len)
+                        && item.ext_llr.total_cmp(&b_llr).is_gt())
+            }
+        };
+        if replace {
+            best = Some(cand);
+        }
+    }
+    best.map_or(0.0, |(_, _, llr)| llr)
+}
+
+fn run_analyzers_text(
+    analyzers: &[Arc<dyn AnalyzerBackend>],
+    text: &str,
+    tracker: &FaultTracker<'_>,
+) -> Vec<ExternalSpanSignal> {
+    if analyzers.is_empty() {
+        return Vec::new();
+    }
+    let mut signals = Vec::new();
+    for analyzer in analyzers {
+        let out = analyzer.analyze_text(text);
+        if let Some(fault) = out.fault {
+            tracker.record_fault(fault);
+        }
+        signals.extend(out.signals);
+    }
+    signals
+}
+
+fn run_analyzers_record(
+    analyzers: &[Arc<dyn AnalyzerBackend>],
+    fields: &[RecordField<'_>],
+    tracker: &FaultTracker<'_>,
+) -> Vec<ExternalSpanSignal> {
+    if analyzers.is_empty() {
+        return Vec::new();
+    }
+    let mut signals = Vec::new();
+    for analyzer in analyzers {
+        let out = analyzer.analyze_record(fields);
+        if let Some(fault) = out.fault {
+            tracker.record_fault(fault);
+        }
+        signals.extend(out.signals);
+    }
+    signals
+}
+
+#[allow(clippy::too_many_arguments)]
+fn score_and_validate_pack_candidate(
+    eval: &WindowEvalCtx<'_>,
+    rule_index: usize,
+    span_start: usize,
+    span_end: usize,
+    include_pattern_llr: bool,
+    raw_external_llr: f64,
+    engine_peak: usize,
+    ctx_lower_buf: &mut Vec<u8>,
+    budget: ScratchBudget,
+    peak_bytes: &mut usize,
+    base_other_bytes: usize,
+) -> Result<Option<PhaseCandidate>, DetectError> {
+    let inputs = &eval.plan.inner.inputs;
+    let abs_start = eval.window_offset + span_start;
+    let abs_end = eval.window_offset + span_end;
+    let resolved = &inputs.detectors[rule_index];
+    let det = &resolved.detector;
+    let field_llr = inputs.compiled_field_scoring[rule_index].score(eval.field);
+    let context_llr = score_candidate_context(
+        eval,
+        CandidateSpan {
+            rule_index,
+            start: span_start,
+            end: span_end,
+        },
+        &det.scoring,
+        engine_peak,
+        ctx_lower_buf,
+        budget,
+        peak_bytes,
+        base_other_bytes,
+    )?;
+
+    let full_cell_llr = if eval.is_cell {
+        compute_full_cell_llr(&det.scoring, eval.window_text, span_start, span_end)
+    } else {
+        0.0
+    };
+
+    let pattern_llr = if include_pattern_llr {
+        det.scoring.pattern_llr
+    } else {
+        0.0
+    };
+    let weighted_ext = raw_external_llr * det.scoring.external_llr_weight;
+    let external_llr_contrib = if weighted_ext.is_finite() {
+        weighted_ext
+    } else {
+        0.0
+    };
+
+    let logit_base = det.scoring.prior
+        + pattern_llr
+        + field_llr
+        + context_llr
+        + full_cell_llr
+        + external_llr_contrib;
+    let base_confidence = sigmoid(logit_base);
+    let threshold = active_threshold(&det.scoring, eval.profile);
+    let passes_phase1 = base_confidence >= threshold;
+
+    let has_peers = eval.is_cell && !inputs.peer_entries[rule_index].is_empty();
+    if !passes_phase1 {
+        if !has_peers {
+            return Ok(None);
+        }
+        let max_possible = sigmoid(logit_base + inputs.positive_peer_boost_sum[rule_index]);
+        if max_possible < threshold {
+            return Ok(None);
+        }
+    }
+
+    let normalized = det
+        .normalizer
+        .normalize(&eval.window_text[span_start..span_end]);
+    let used_without_ctx = engine_peak
+        .saturating_add(base_other_bytes)
+        .saturating_add(normalized.len());
+    bill_with_idle_ctx_buf(budget, peak_bytes, ctx_lower_buf, used_without_ctx)?;
+
+    let validation = validate_chain(
+        &det.validators,
+        &det.key,
+        normalized.as_bytes(),
+        Some(resolved.dictionaries()),
+        Some(eval.tracker),
+    );
+    if validation.verdict == Verdict::Fail {
+        return Ok(None);
+    }
+
+    Ok(Some(PhaseCandidate {
+        candidate: Candidate {
+            detector_id: resolved.id,
+            severity: det.severity,
+            field_index: eval.field_index,
+            flags: validation.flags,
+            strength: validation.strength,
+            start: abs_start,
+            end: abs_end,
+            confidence: base_confidence,
+            confidence_bp: confidence_to_bp(base_confidence),
+        },
+        logit_base,
+        passes_phase1,
+    }))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_candidate_span(
     eval: &WindowEvalCtx<'_>,
     raw: CandidateSpan,
+    active_signals: &mut [ActiveExternalSignal<'_>],
     engine_peak: usize,
     ctx_lower_buf: &mut Vec<u8>,
     budget: ScratchBudget,
@@ -794,77 +1032,21 @@ fn eval_candidate_span(
         }));
     }
 
-    let resolved = &inputs.detectors[raw.rule_index];
-    let det = &resolved.detector;
-    let field_llr = inputs.compiled_field_scoring[raw.rule_index].score(eval.field);
-    let context_llr = score_candidate_context(
+    let detector_id = inputs.detectors[raw.rule_index].id;
+    let raw_external_llr = match_external_llr(active_signals, detector_id, raw.start, raw.end);
+    score_and_validate_pack_candidate(
         eval,
-        raw,
-        &det.scoring,
+        raw.rule_index,
+        raw.start,
+        raw.end,
+        true,
+        raw_external_llr,
         engine_peak,
         ctx_lower_buf,
         budget,
         peak_bytes,
         base_other_bytes,
-    )?;
-
-    let full_cell_llr = if eval.is_cell {
-        compute_full_cell_llr(&det.scoring, eval.window_text, raw.start, raw.end)
-    } else {
-        0.0
-    };
-
-    let logit_base =
-        det.scoring.prior + det.scoring.pattern_llr + field_llr + context_llr + full_cell_llr;
-    let base_confidence = sigmoid(logit_base);
-    let threshold = active_threshold(&det.scoring, eval.profile);
-    let passes_phase1 = base_confidence >= threshold;
-
-    let has_peers = eval.is_cell && !inputs.peer_entries[raw.rule_index].is_empty();
-    if !passes_phase1 {
-        if !has_peers {
-            return Ok(None);
-        }
-        let max_possible = sigmoid(logit_base + inputs.positive_peer_boost_sum[raw.rule_index]);
-        if max_possible < threshold {
-            return Ok(None);
-        }
-    }
-
-    let normalized = det
-        .normalizer
-        .normalize(&eval.window_text[raw.start..raw.end]);
-    let used_without_ctx = engine_peak
-        .saturating_add(base_other_bytes)
-        .saturating_add(normalized.len());
-    bill_with_idle_ctx_buf(budget, peak_bytes, ctx_lower_buf, used_without_ctx)?;
-
-    let validation = validate_chain(
-        &det.validators,
-        &det.key,
-        normalized.as_bytes(),
-        Some(resolved.dictionaries()),
-        Some(eval.tracker),
-    );
-    if validation.verdict == Verdict::Fail {
-        return Ok(None);
-    }
-
-    Ok(Some(PhaseCandidate {
-        candidate: Candidate {
-            detector_id: resolved.id,
-            severity: det.severity,
-            field_index: eval.field_index,
-            flags: validation.flags,
-            strength: validation.strength,
-            start: abs_start,
-            end: abs_end,
-            confidence: base_confidence,
-            confidence_bp: confidence_to_bp(base_confidence),
-        },
-        logit_base,
-        passes_phase1,
-    }))
+    )
 }
 
 #[inline]
@@ -1028,6 +1210,7 @@ fn collect_window_text_candidates(
     is_eof: bool,
     profile: ScanProfile,
     tracker: &FaultTracker<'_>,
+    external_signals: &[ExternalSpanSignal],
 ) -> Result<(), DetectError> {
     let win_ctx = ScanWindowContext {
         text: window_text,
@@ -1068,6 +1251,7 @@ fn collect_window_text_candidates(
         profile,
         tracker,
     };
+    let mut active_signals = prepare_active_signals(plan, external_signals, window_text, None);
 
     let raw_len = if use_merged {
         scratch.merged_candidates.len()
@@ -1089,6 +1273,7 @@ fn collect_window_text_candidates(
         if let Some(pc) = eval_candidate_span(
             &eval,
             raw,
+            &mut active_signals,
             engine_live,
             &mut scratch.ctx_lower_buf,
             scratch.budget,
@@ -1099,6 +1284,53 @@ fn collect_window_text_candidates(
             scratch.candidates.push(pc.candidate);
             scratch.charge_working_bytes(0)?;
         }
+    }
+
+    for item in &active_signals {
+        if item.matched || item.sig.start >= item.sig.end {
+            continue;
+        }
+        if !contains_match_start(&win_ctx, item.sig.start, item.sig.end) {
+            continue;
+        }
+        push_standalone_window_candidate(
+            &eval,
+            item,
+            engine_live,
+            scratch,
+        )?;
+    }
+    Ok(())
+}
+
+fn push_standalone_window_candidate(
+    eval: &WindowEvalCtx<'_>,
+    item: &ActiveExternalSignal<'_>,
+    engine_live: usize,
+    scratch: &mut DetectionScratch,
+) -> Result<(), DetectError> {
+    let base_other = compute_shared_buffer_bytes(
+        &scratch.phase_bufs,
+        &scratch.candidates,
+        &scratch.accepted_spans,
+        0,
+    );
+    if let Some(pc) = score_and_validate_pack_candidate(
+        eval,
+        item.detector_id.as_usize(),
+        item.sig.start,
+        item.sig.end,
+        false,
+        item.ext_llr,
+        engine_live,
+        &mut scratch.ctx_lower_buf,
+        scratch.budget,
+        &mut scratch.peak_bytes,
+        base_other,
+    )? && pc.passes_phase1
+    {
+        scratch.candidates.push(pc.candidate);
+        scratch.charge_working_bytes(0)?;
     }
     Ok(())
 }
@@ -1121,10 +1353,50 @@ pub fn scan_text_with_profile(
     profile: ScanProfile,
     custom_validator: Option<&dyn CustomValidator>,
 ) -> Result<ScanOutput, DetectError> {
+    scan_text_with_signals(plan, scratch, text, profile, custom_validator, &[])
+}
+
+/// Scans a contiguous UTF-8 `text` buffer under [`ScanProfile`], running external [`AnalyzerBackend`]s.
+pub fn scan_text_with_analyzers(
+    plan: &DetectionPlan,
+    scratch: &mut DetectionScratch,
+    text: &str,
+    profile: ScanProfile,
+    custom_validator: Option<&dyn CustomValidator>,
+    analyzers: &[Arc<dyn AnalyzerBackend>],
+) -> Result<ScanOutput, DetectError> {
     scratch.ensure_plan(plan)?;
     scratch.reset();
 
     let tracker = FaultTracker::new(custom_validator);
+    let signals = run_analyzers_text(analyzers, text, &tracker);
+    scan_text_with_signals_tracked(plan, scratch, text, profile, tracker, &signals)
+}
+
+/// Scans a contiguous UTF-8 `text` buffer under [`ScanProfile`] with precomputed [`ExternalSpanSignal`]s.
+pub fn scan_text_with_signals(
+    plan: &DetectionPlan,
+    scratch: &mut DetectionScratch,
+    text: &str,
+    profile: ScanProfile,
+    custom_validator: Option<&dyn CustomValidator>,
+    external_signals: &[ExternalSpanSignal],
+) -> Result<ScanOutput, DetectError> {
+    scratch.ensure_plan(plan)?;
+    scratch.reset();
+
+    let tracker = FaultTracker::new(custom_validator);
+    scan_text_with_signals_tracked(plan, scratch, text, profile, tracker, external_signals)
+}
+
+fn scan_text_with_signals_tracked(
+    plan: &DetectionPlan,
+    scratch: &mut DetectionScratch,
+    text: &str,
+    profile: ScanProfile,
+    tracker: FaultTracker<'_>,
+    external_signals: &[ExternalSpanSignal],
+) -> Result<ScanOutput, DetectError> {
     collect_window_text_candidates(
         plan,
         scratch,
@@ -1135,6 +1407,7 @@ pub fn scan_text_with_profile(
         true,
         profile,
         &tracker,
+        external_signals,
     )?;
 
     let winners = resolve_conflicts(&mut scratch.candidates, &mut scratch.accepted_spans, |id| {
@@ -1175,6 +1448,7 @@ struct RustRecordDriver<'a> {
     peak_bytes: &'a mut usize,
     profile: ScanProfile,
     tracker: &'a FaultTracker<'a>,
+    external_signals: &'a [ExternalSpanSignal],
 }
 
 impl RecordScanDriver for RustRecordDriver<'_> {
@@ -1217,6 +1491,8 @@ impl RecordScanDriver for RustRecordDriver<'_> {
             profile: self.profile,
             tracker: self.tracker,
         };
+        let mut active_signals =
+            prepare_active_signals(self.plan, self.external_signals, field.value, Some(field_idx));
 
         let raw_len = if use_merged {
             self.merged_candidates.len()
@@ -1233,6 +1509,36 @@ impl RecordScanDriver for RustRecordDriver<'_> {
             if let Some(pc) = eval_candidate_span(
                 &eval,
                 raw,
+                &mut active_signals,
+                engine_live,
+                self.ctx_lower_buf,
+                self.budget,
+                self.peak_bytes,
+                base_phase,
+            )? {
+                phase_bufs.phase_candidates.push(pc);
+                let used_without_ctx = engine_live.saturating_add(phase_bufs.byte_usage());
+                bill_with_idle_ctx_buf(
+                    self.budget,
+                    self.peak_bytes,
+                    self.ctx_lower_buf,
+                    used_without_ctx,
+                )?;
+            }
+        }
+
+        for item in &active_signals {
+            if item.matched || item.sig.start >= item.sig.end {
+                continue;
+            }
+            let base_phase = phase_bufs.byte_usage();
+            if let Some(pc) = score_and_validate_pack_candidate(
+                &eval,
+                item.detector_id.as_usize(),
+                item.sig.start,
+                item.sig.end,
+                false,
+                item.ext_llr,
                 engine_live,
                 self.ctx_lower_buf,
                 self.budget,
@@ -1293,10 +1599,50 @@ pub fn scan_record_with_profile(
     profile: ScanProfile,
     custom_validator: Option<&dyn CustomValidator>,
 ) -> Result<ScanOutput, DetectError> {
+    scan_record_with_signals(plan, scratch, fields, profile, custom_validator, &[])
+}
+
+/// Scans a slice of named [`RecordField`] values under [`ScanProfile`], running external [`AnalyzerBackend`]s.
+pub fn scan_record_with_analyzers(
+    plan: &DetectionPlan,
+    scratch: &mut DetectionScratch,
+    fields: &[RecordField<'_>],
+    profile: ScanProfile,
+    custom_validator: Option<&dyn CustomValidator>,
+    analyzers: &[Arc<dyn AnalyzerBackend>],
+) -> Result<ScanOutput, DetectError> {
     scratch.ensure_plan(plan)?;
     scratch.reset();
 
     let tracker = FaultTracker::new(custom_validator);
+    let signals = run_analyzers_record(analyzers, fields, &tracker);
+    scan_record_with_signals_tracked(plan, scratch, fields, profile, tracker, &signals)
+}
+
+/// Scans a slice of named [`RecordField`] values under [`ScanProfile`] with precomputed [`ExternalSpanSignal`]s.
+pub fn scan_record_with_signals(
+    plan: &DetectionPlan,
+    scratch: &mut DetectionScratch,
+    fields: &[RecordField<'_>],
+    profile: ScanProfile,
+    custom_validator: Option<&dyn CustomValidator>,
+    external_signals: &[ExternalSpanSignal],
+) -> Result<ScanOutput, DetectError> {
+    scratch.ensure_plan(plan)?;
+    scratch.reset();
+
+    let tracker = FaultTracker::new(custom_validator);
+    scan_record_with_signals_tracked(plan, scratch, fields, profile, tracker, external_signals)
+}
+
+fn scan_record_with_signals_tracked(
+    plan: &DetectionPlan,
+    scratch: &mut DetectionScratch,
+    fields: &[RecordField<'_>],
+    profile: ScanProfile,
+    tracker: FaultTracker<'_>,
+    external_signals: &[ExternalSpanSignal],
+) -> Result<ScanOutput, DetectError> {
     let mut driver = RustRecordDriver {
         plan,
         engine_scratch: &mut scratch.engine_scratch,
@@ -1308,6 +1654,7 @@ pub fn scan_record_with_profile(
         peak_bytes: &mut scratch.peak_bytes,
         profile,
         tracker: &tracker,
+        external_signals,
     };
 
     let findings = run_two_phase_record_scan(
@@ -1353,8 +1700,31 @@ pub fn scan_text_striped_with_profile(
     profile: ScanProfile,
     custom_validator: Option<&dyn CustomValidator>,
 ) -> Result<ScanOutput, DetectError> {
+    scan_text_striped_with_analyzers(
+        plan,
+        scratch,
+        text,
+        stripe_size,
+        profile,
+        custom_validator,
+        &[],
+    )
+}
+
+/// Scans `text` in UTF-8-aligned overlapping `core_range` stripes under [`ScanProfile`],
+/// running external [`AnalyzerBackend`]s per window.
+#[allow(clippy::too_many_arguments)]
+pub fn scan_text_striped_with_analyzers(
+    plan: &DetectionPlan,
+    scratch: &mut DetectionScratch,
+    text: &str,
+    stripe_size: usize,
+    profile: ScanProfile,
+    custom_validator: Option<&dyn CustomValidator>,
+    analyzers: &[Arc<dyn AnalyzerBackend>],
+) -> Result<ScanOutput, DetectError> {
     if text.is_empty() {
-        return scan_text_with_profile(plan, scratch, text, profile, custom_validator);
+        return scan_text_with_analyzers(plan, scratch, text, profile, custom_validator, analyzers);
     }
 
     scratch.ensure_plan(plan)?;
@@ -1375,6 +1745,7 @@ pub fn scan_text_striped_with_profile(
         let window_text = &text[window.window_start..window.window_end];
         let core_range =
             (window.core_start - window.window_start)..(window.core_end - window.window_start);
+        let signals = run_analyzers_text(analyzers, window_text, &tracker);
         collect_window_text_candidates(
             plan,
             scratch,
@@ -1385,6 +1756,7 @@ pub fn scan_text_striped_with_profile(
             window.is_eof,
             profile,
             &tracker,
+            &signals,
         )?;
         let flush_cutoff = (idx + 1 < window_count).then_some(window.core_end);
         let flushed = resolve_closed_components_before(
@@ -1466,6 +1838,19 @@ pub fn scan_window_candidates(
     profile: ScanProfile,
     custom_validator: Option<&dyn CustomValidator>,
 ) -> Result<WindowScanOutput, DetectError> {
+    scan_window_candidates_with_analyzers(plan, scratch, window, profile, custom_validator, &[])
+}
+
+/// Scans a single UTF-8 [`WindowSlice`] independently using [`DetectionScratch`] and external
+/// [`AnalyzerBackend`]s without performing cross-window conflict resolution.
+pub fn scan_window_candidates_with_analyzers(
+    plan: &DetectionPlan,
+    scratch: &mut DetectionScratch,
+    window: WindowSlice<'_>,
+    profile: ScanProfile,
+    custom_validator: Option<&dyn CustomValidator>,
+    analyzers: &[Arc<dyn AnalyzerBackend>],
+) -> Result<WindowScanOutput, DetectError> {
     scratch.ensure_plan(plan)?;
     let core_range = validate_window_slice(&window)?;
     scratch.reset();
@@ -1477,6 +1862,7 @@ pub fn scan_window_candidates(
     }
 
     let tracker = FaultTracker::new(custom_validator);
+    let signals = run_analyzers_text(analyzers, window.bytes, &tracker);
     collect_window_text_candidates(
         plan,
         scratch,
@@ -1487,6 +1873,7 @@ pub fn scan_window_candidates(
         window.window.is_eof,
         profile,
         &tracker,
+        &signals,
     )?;
 
     let window_start = window.window.window_start;

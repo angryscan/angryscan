@@ -194,6 +194,7 @@ fn user_regex_to_detector(compiled: &CompiledUserRegex) -> Result<Detector, Dete
             field_token_weights: BTreeMap::new(),
             peer_detector_weights: BTreeMap::new(),
             high_recall_threshold: None,
+            external_llr_weight: 1.0,
         },
         mask_default: compiled.rule.mask_default,
     })

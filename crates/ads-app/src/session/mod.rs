@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use ads_detect::AnalyzerBackend;
 use ads_export::StreamingExportSink;
 use ads_extract::ExtractorRegistry;
 use ads_flow::{ContextStorePolicy, DataSource, PipelineConfig, PipelineError, ScanPipeline};
@@ -211,6 +212,7 @@ fn build_pipeline_config(
     incremental_baseline: Option<IncrementalBaseline>,
     io_threads_override: Option<usize>,
     cpu_threads_override: Option<usize>,
+    analyzer_backends: Vec<Arc<dyn AnalyzerBackend>>,
 ) -> PipelineConfig {
     let include_raw_values = if include_raw_bool {
         IncludeRawValues::Enabled
@@ -238,6 +240,7 @@ fn build_pipeline_config(
         retry_errors,
         plan_fingerprint,
         incremental_baseline,
+        analyzer_backends,
         ..PipelineConfig::default()
     }
 }
@@ -309,6 +312,9 @@ pub fn start_scan(
         )?;
     }
 
+    let analyzer_backends = options
+        .analyzer_backends
+        .unwrap_or_else(|| workspace.analyzer_backends().to_vec());
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let pause_flag = Arc::new(AtomicBool::new(false));
     let pipeline_config = build_pipeline_config(
@@ -328,6 +334,7 @@ pub fn start_scan(
         incremental_baseline,
         options.io_threads,
         options.cpu_threads,
+        analyzer_backends,
     );
 
     Ok(spawn_session(SpawnSessionArgs {
@@ -411,6 +418,10 @@ pub fn resume_scan(
     let (context_radius, object_stall_timeout) =
         resolve_resume_runtime_overrides(&options, scan_spec.as_ref(), profile);
 
+    let analyzer_backends = options
+        .analyzer_backends
+        .take()
+        .unwrap_or_else(|| workspace.analyzer_backends().to_vec());
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let pause_flag = Arc::new(AtomicBool::new(false));
     let pipeline_config = build_pipeline_config(
@@ -430,6 +441,7 @@ pub fn resume_scan(
         None,
         options.io_threads,
         options.cpu_threads,
+        analyzer_backends,
     );
 
     Ok(spawn_session(SpawnSessionArgs {
@@ -906,6 +918,7 @@ mod tests {
             None,
             Some(1),
             Some(1),
+            Vec::new(),
         )
     }
 

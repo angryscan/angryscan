@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use ads_detect::{DetectError, DetectionPlan, ScanProfile};
+use ads_detect::{AnalyzerBackend, DetectError, DetectionPlan, ScanProfile};
 use ads_extract::{CpuThreadLimiter, ExtractorRegistry};
 use ads_mem::{AntiBombLimits, ChunkSlabPool, MemoryGovernor, MemoryProfile, PoolError};
 use ads_sink::{
@@ -99,6 +99,8 @@ pub struct PipelineConfig {
     pub plan_fingerprint: [u8; 32],
     /// Optional incremental scan baseline for skipping unchanged files pre-scan.
     pub incremental_baseline: Option<IncrementalBaseline>,
+    /// Optional external [`AnalyzerBackend`]s invoked during window and record scanning.
+    pub analyzer_backends: Vec<Arc<dyn AnalyzerBackend>>,
 }
 
 impl PipelineConfig {
@@ -138,6 +140,7 @@ impl Default for PipelineConfig {
             retry_errors: false,
             plan_fingerprint: [0u8; 32],
             incremental_baseline: None,
+            analyzer_backends: Vec::new(),
         }
     }
 }
@@ -154,6 +157,12 @@ impl PartialEq for PipelineConfig {
             (None, None) => true,
             _ => false,
         };
+        let analyzers_eq = self.analyzer_backends.len() == other.analyzer_backends.len()
+            && self
+                .analyzer_backends
+                .iter()
+                .zip(&other.analyzer_backends)
+                .all(|(a, b)| std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b)));
         self.io_threads == other.io_threads
             && self.cpu_threads == other.cpu_threads
             && self.memory_profile == other.memory_profile
@@ -176,6 +185,7 @@ impl PartialEq for PipelineConfig {
             && self.retry_errors == other.retry_errors
             && self.plan_fingerprint == other.plan_fingerprint
             && self.incremental_baseline == other.incremental_baseline
+            && analyzers_eq
     }
 }
 
@@ -183,6 +193,11 @@ impl Eq for PipelineConfig {}
 
 impl fmt::Debug for PipelineConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let analyzer_ids: Vec<&str> = self
+            .analyzer_backends
+            .iter()
+            .map(|b| b.backend_id())
+            .collect();
         f.debug_struct("PipelineConfig")
             .field("io_threads", &self.io_threads)
             .field("cpu_threads", &self.cpu_threads)
@@ -218,6 +233,7 @@ impl fmt::Debug for PipelineConfig {
                 "has_incremental_baseline",
                 &self.incremental_baseline.is_some(),
             )
+            .field("analyzer_backends", &analyzer_ids)
             .finish()
     }
 }

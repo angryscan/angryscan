@@ -2,13 +2,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use ads_detect::{
-    ADS_SCRATCH_MIN_BYTES, CandidateBackend, CandidateProgram, CandidateRule, CandidateScratch,
-    CandidateSpan, CompiledUserRegex, DEFAULT_SCRATCH_MAX_BYTES, DetectError, DetectionPlan,
-    PlanOptions, RecordField, RustCandidateBackend, ScanProfile, ScanWindowContext,
-    ScratchBudget, UserRegexRule, UserSigBoundary, UserSignature, filter_pure_rust_capabilities,
-    resolve_closed_stream_components_before, scan_record, scan_text, scan_text_striped,
-    scan_window_candidates,
+    ADS_SCRATCH_MIN_BYTES, AnalyzerBackend, AnalyzerOutput, CandidateBackend, CandidateProgram,
+    CandidateRule, CandidateScratch, CandidateSpan, CompiledUserRegex, DEFAULT_SCRATCH_MAX_BYTES,
+    DetectError, DetectionPlan, ExternalSpanSignal, PlanOptions, RecordField, RustCandidateBackend,
+    ScanProfile, ScanWindowContext, ScratchBudget, UserRegexRule, UserSigBoundary, UserSignature,
+    WindowSlice, filter_pure_rust_capabilities, resolve_closed_stream_components_before, scan_record,
+    scan_record_with_analyzers, scan_text, scan_text_striped, scan_text_striped_with_analyzers,
+    scan_text_with_analyzers, scan_window_candidates, scan_window_candidates_with_analyzers,
 };
+use ads_detect::scorer::sigmoid;
 use ads_mask::{MaskConfig, MaskStrategy};
 use ads_pack::{
     ADSPACK_MAGIC, OverlayDiagnostic, OverlayResolver, Pack, PackLoadLimits, PackSourceKind,
@@ -1191,4 +1193,492 @@ fn two_active_external_backends_merge_disjoint_rules_with_remaining_budget_and_r
     let rust_rec = scan_record(&rust_plan, &mut rust_scratch, &fields, None).unwrap();
     assert_eq!(hybrid_rec, rust_rec);
     assert_eq!(hybrid_rec.findings.len(), 3);
+}
+
+#[allow(clippy::type_complexity)]
+struct MockAnalyzerBackend {
+    id: &'static str,
+    text_fn: Box<dyn Fn(&str) -> AnalyzerOutput + Send + Sync>,
+}
+
+impl AnalyzerBackend for MockAnalyzerBackend {
+    fn backend_id(&self) -> &str {
+        self.id
+    }
+
+    fn analyze_text(&self, text: &str) -> AnalyzerOutput {
+        (self.text_fn)(text)
+    }
+}
+
+fn cbor_detector_with_ext_weight(
+    key: &str,
+    pattern: &str,
+    prior: f64,
+    report_threshold: f64,
+    pattern_llr: f64,
+    external_llr_weight: f64,
+    peer_weights: &[(&str, f64)],
+) -> ciborium::Value {
+    let mut det = cbor_detector_with_recognizer(
+        key,
+        "1.0.0",
+        pattern,
+        &[],
+        None,
+        &BoundaryRule::symmetric(BoundarySpec::WordUnicode),
+        Normalizer::Raw,
+        &[],
+        &RecognizerSpec::Regex,
+        prior,
+        report_threshold,
+        pattern_llr,
+        &[],
+        &[],
+        peer_weights,
+        0,
+        0,
+    );
+    let map = det.as_map_mut().unwrap();
+    let idx = map
+        .iter()
+        .position(|(k, _)| k.as_text() == Some("scoring"))
+        .unwrap();
+    let scoring_map = map[idx].1.as_map_mut().unwrap();
+    scoring_map.push((
+        ciborium::Value::Text(String::from("external_llr_weight")),
+        ciborium::Value::Float(external_llr_weight),
+    ));
+    det
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn analyzer_backend_external_llr_weight_boosts_standalone_and_collects_faults() {
+    let sk = signing_key(77);
+    let dicts = InMemoryDictionaryProvider::new();
+
+    // 1. `ner.boosted`: regex matches "BOOST-1234", base logit = -3.0 + (-1.0) = -4.0 (sigmoid = 0.018 < 0.6).
+    //    With external_llr = 3.0 and external_llr_weight = 1.5 -> +4.5 => logit = +0.5 (sigmoid = 0.6224 >= 0.6).
+    let d_boosted = cbor_detector_with_ext_weight(
+        "ner.boosted",
+        r"BOOST-\d{4}",
+        -3.0,
+        0.6,
+        -1.0,
+        1.5,
+        &[],
+    );
+    // 2. `ner.person`: linear regex NEVER matches "Alice Smith", standalone Analyzer span with
+    //    prior = -2.0, external_llr = 3.0, weight = 1.5 => logit = -2.0 + 4.5 = 2.5 (sigmoid = 0.924 >= 0.7).
+    let d_person = cbor_detector_with_ext_weight(
+        "ner.person",
+        r"NEVER_MATCH_LITERAL_XYZ",
+        -2.0,
+        0.7,
+        0.0,
+        1.5,
+        &[],
+    );
+    // 3. `ner.weak_overlap`: linear regex matches "Alice", prior = -1.0, pattern_llr = 1.2 -> logit = 0.2 (sigmoid = 0.55 >= 0.5).
+    //    Overlaps standalone `ner.person` on "Alice Smith" (higher confidence + longer span wins!).
+    let d_overlap = cbor_detector_with_ext_weight(
+        "ner.weak_overlap",
+        r"Alice",
+        -1.0,
+        0.5,
+        1.2,
+        1.0,
+        &[],
+    );
+
+    let pack = build_signed_pack(&sk, &[d_boosted, d_person, d_overlap], &dicts);
+    let plan = DetectionPlan::from_pack(pack, &BTreeSet::new()).unwrap();
+    let mut scratch = plan
+        .new_scratch(ScratchBudget::new(DEFAULT_SCRATCH_MAX_BYTES).unwrap())
+        .unwrap();
+
+    let text = "id=BOOST-1234 name=Alice Smith";
+    // Baseline without analyzer: only `ner.weak_overlap` ("Alice") passes threshold; `ner.boosted` fails.
+    let base_out = scan_text(&plan, &mut scratch, text, None).unwrap();
+    assert_eq!(base_out.findings.len(), 1);
+    assert_eq!(base_out.findings[0].detector_key, "ner.weak_overlap");
+    assert_eq!(base_out.plugin_faults.len(), 0);
+
+    let boost_pos = text.find("BOOST-1234").unwrap();
+    let alice_pos = text.find("Alice Smith").unwrap();
+
+    let analyzer_main = Arc::new(MockAnalyzerBackend {
+        id: "mock-ner",
+        text_fn: Box::new(move |t| {
+            let mut signals = Vec::new();
+            if let Some(p) = t.find("BOOST-1234") {
+                signals.push(ExternalSpanSignal {
+                    detector_key: String::from("ner.boosted"),
+                    start: p,
+                    end: p + "BOOST-1234".len(),
+                    field_index: None,
+                    confidence_bp: 9000,
+                    external_llr: 3.0,
+                });
+            }
+            if let Some(p) = t.find("Alice Smith") {
+                signals.push(ExternalSpanSignal {
+                    detector_key: String::from("ner.person"),
+                    start: p,
+                    end: p + "Alice Smith".len(),
+                    field_index: None,
+                    confidence_bp: 9200,
+                    external_llr: 3.0,
+                });
+            }
+            // Unregistered detector & out-of-bounds span must be ignored safely without panic.
+            signals.push(ExternalSpanSignal {
+                detector_key: String::from("unknown.detector"),
+                start: 0,
+                end: t.len().min(3),
+                field_index: None,
+                confidence_bp: 9999,
+                external_llr: 10.0,
+            });
+            signals.push(ExternalSpanSignal {
+                detector_key: String::from("ner.person"),
+                start: 0,
+                end: t.len() + 100,
+                field_index: None,
+                confidence_bp: 9999,
+                external_llr: 10.0,
+            });
+            AnalyzerOutput {
+                signals,
+                fault: Some(ads_types::PluginFaultSummary {
+                    plugin_id: String::from("ner.mock"),
+                    fault_count: 1,
+                    disabled_faulted: true,
+                    last_error: Some(String::from("ner batch warning")),
+                }),
+            }
+        }),
+    });
+
+    // Non-finite external_llr analyzer must be ignored safely (no NaN poisoning).
+    let analyzer_nan = Arc::new(MockAnalyzerBackend {
+        id: "mock-nan",
+        text_fn: Box::new(move |t| {
+            let mut signals = Vec::new();
+            if let Some(p) = t.find("BOOST-1234") {
+                signals.push(ExternalSpanSignal {
+                    detector_key: String::from("ner.boosted"),
+                    start: p,
+                    end: p + 4,
+                    field_index: None,
+                    confidence_bp: 0,
+                    external_llr: f64::NAN,
+                });
+            }
+            AnalyzerOutput {
+                signals,
+                fault: Some(ads_types::PluginFaultSummary {
+                    plugin_id: String::from("ner.aux"),
+                    fault_count: 2,
+                    disabled_faulted: false,
+                    last_error: Some(String::from("aux timeout")),
+                }),
+            }
+        }),
+    });
+
+    let analyzers: Vec<Arc<dyn AnalyzerBackend>> = vec![analyzer_main, analyzer_nan];
+    let out = scan_text_with_analyzers(
+        &plan,
+        &mut scratch,
+        text,
+        ScanProfile::Balanced,
+        None,
+        &analyzers,
+    )
+    .unwrap();
+
+    assert_eq!(out.findings.len(), 2);
+    assert_eq!(out.findings[0].detector_key, "ner.boosted");
+    assert_eq!(out.findings[0].start, boost_pos);
+    assert_eq!(out.findings[0].end, boost_pos + "BOOST-1234".len());
+    assert!((out.findings[0].confidence - sigmoid(0.5)).abs() < 1e-12);
+
+    assert_eq!(out.findings[1].detector_key, "ner.person");
+    assert_eq!(out.findings[1].start, alice_pos);
+    assert_eq!(out.findings[1].end, alice_pos + "Alice Smith".len());
+    assert!((out.findings[1].confidence - sigmoid(2.5)).abs() < 1e-12);
+
+    assert_eq!(out.plugin_faults.len(), 2);
+    assert_eq!(out.plugin_faults[0].plugin_id, "ner.aux");
+    assert_eq!(out.plugin_faults[0].fault_count, 2);
+    assert_eq!(out.plugin_faults[1].plugin_id, "ner.mock");
+    assert_eq!(out.plugin_faults[1].fault_count, 1);
+    assert!(out.plugin_faults[1].disabled_faulted);
+    assert_eq!(
+        out.plugin_faults[1].last_error.as_deref(),
+        Some("ner batch warning")
+    );
+
+    // Non-finite standalone signal does NOT trigger false positive even when prior + context >= threshold.
+    let d_high_prior = cbor_detector_with_ext_weight(
+        "ner.high_prior",
+        r"NEVER_MATCH_HIGH_PRIOR",
+        1.5, // sigmoid(1.5) = 0.817 >= 0.6 without any external_llr
+        0.6,
+        0.0,
+        1.0,
+        &[],
+    );
+    let d_neg_suppression = cbor_detector_with_ext_weight(
+        "ner.neg_suppressed",
+        r"SUPPRESS-\d{4}",
+        0.5,
+        0.6,
+        0.5, // base logit = 1.0 (0.731 >= 0.6); valid external_llr = -2.0 suppresses it to -1.0 (0.269 < 0.6)
+        1.0,
+        &[],
+    );
+    let d_boosted_2 = cbor_detector_with_ext_weight(
+        "ner.boosted",
+        r"BOOST-\d{4}",
+        -3.0,
+        0.6,
+        -1.0,
+        1.5,
+        &[],
+    );
+    let reg_pack = build_signed_pack(
+        &signing_key(79),
+        &[d_high_prior, d_neg_suppression, d_boosted_2],
+        &dicts,
+    );
+    let reg_plan = DetectionPlan::from_pack(reg_pack, &BTreeSet::new()).unwrap();
+    let mut reg_scratch = reg_plan
+        .new_scratch(ScratchBudget::new(DEFAULT_SCRATCH_MAX_BYTES).unwrap())
+        .unwrap();
+
+    let reg_text = "BOOST-1234 SUPPRESS-5678 HighPriorSpan";
+    let boost_s = reg_text.find("BOOST-1234").unwrap();
+    let boost_e = boost_s + "BOOST-1234".len();
+    let sup_s = reg_text.find("SUPPRESS-5678").unwrap();
+    let sup_e = sup_s + "SUPPRESS-5678".len();
+    let hp_s = reg_text.find("HighPriorSpan").unwrap();
+    let hp_e = hp_s + "HighPriorSpan".len();
+
+    let reg_analyzer: Vec<Arc<dyn AnalyzerBackend>> = vec![Arc::new(MockAnalyzerBackend {
+        id: "non-finite-regression",
+        text_fn: Box::new(move |_| AnalyzerOutput {
+            signals: vec![
+                // (a1) Valid overlapping sub-span signal (+3.0) + exact NaN signal: NaN must NOT overwrite +3.0.
+                ExternalSpanSignal {
+                    detector_key: String::from("ner.boosted"),
+                    start: boost_s,
+                    end: boost_s + 5,
+                    field_index: None,
+                    confidence_bp: 9000,
+                    external_llr: 3.0,
+                },
+                ExternalSpanSignal {
+                    detector_key: String::from("ner.boosted"),
+                    start: boost_s,
+                    end: boost_e,
+                    field_index: None,
+                    confidence_bp: 0,
+                    external_llr: f64::NAN,
+                },
+                // (a2) Valid negative signal (-2.0) + NaN signal on exact same span: NaN must NOT overwrite -2.0.
+                ExternalSpanSignal {
+                    detector_key: String::from("ner.neg_suppressed"),
+                    start: sup_s,
+                    end: sup_e,
+                    field_index: None,
+                    confidence_bp: 1000,
+                    external_llr: -2.0,
+                },
+                ExternalSpanSignal {
+                    detector_key: String::from("ner.neg_suppressed"),
+                    start: sup_s,
+                    end: sup_e,
+                    field_index: None,
+                    confidence_bp: 0,
+                    external_llr: f64::NAN,
+                },
+                // (b) Standalone NaN / -inf / +inf signals must NOT produce findings even with prior > threshold.
+                ExternalSpanSignal {
+                    detector_key: String::from("ner.high_prior"),
+                    start: hp_s,
+                    end: hp_s + 4,
+                    field_index: None,
+                    confidence_bp: 9900,
+                    external_llr: f64::NAN,
+                },
+                ExternalSpanSignal {
+                    detector_key: String::from("ner.high_prior"),
+                    start: hp_s + 4,
+                    end: hp_e,
+                    field_index: None,
+                    confidence_bp: 9900,
+                    external_llr: f64::NEG_INFINITY,
+                },
+                ExternalSpanSignal {
+                    detector_key: String::from("ner.high_prior"),
+                    start: hp_s,
+                    end: hp_e,
+                    field_index: None,
+                    confidence_bp: 9900,
+                    external_llr: f64::INFINITY,
+                },
+            ],
+            fault: None,
+        }),
+    })];
+    let reg_out = scan_text_with_analyzers(
+        &reg_plan,
+        &mut reg_scratch,
+        reg_text,
+        ScanProfile::Balanced,
+        None,
+        &reg_analyzer,
+    )
+    .unwrap();
+    assert_eq!(reg_out.findings.len(), 1);
+    assert_eq!(reg_out.findings[0].detector_key, "ner.boosted");
+    assert!((reg_out.findings[0].confidence - sigmoid(0.5)).abs() < 1e-12);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn analyzer_backend_record_and_striped_window_dedup_and_faults() {
+    let sk = signing_key(78);
+    let dicts = InMemoryDictionaryProvider::new();
+
+    // `ner.person` standalone in field 0 boosts `ner.phone_peer` in field 1 via `peer_detector_weights`!
+    let d_person = cbor_detector_with_ext_weight(
+        "ner.person",
+        r"NEVER_MATCH_XYZ",
+        -2.0,
+        0.7,
+        0.0,
+        1.5,
+        &[],
+    );
+    let d_phone_peer = cbor_detector_with_ext_weight(
+        "ner.phone_peer",
+        r"\d{7}",
+        -2.5,
+        0.65,
+        2.0, // base logit = -0.5 -> sigmoid = 0.377 < 0.65; with peer +2.0 -> logit = +1.5 -> 0.817 >= 0.65
+        1.0,
+        &[("ner.person", 2.0)],
+    );
+
+    let pack = build_signed_pack(&sk, &[d_person, d_phone_peer], &dicts);
+    let plan = DetectionPlan::from_pack(pack, &BTreeSet::new()).unwrap();
+    let mut scratch = plan
+        .new_scratch(ScratchBudget::new(DEFAULT_SCRATCH_MAX_BYTES).unwrap())
+        .unwrap();
+
+    let rec_analyzer: Arc<dyn AnalyzerBackend> = Arc::new(MockAnalyzerBackend {
+        id: "rec-ner",
+        text_fn: Box::new(|t| AnalyzerOutput {
+            signals: t
+                .find("Иван Петров")
+                .map(|p| ExternalSpanSignal {
+                    detector_key: String::from("ner.person"),
+                    start: p,
+                    end: p + "Иван Петров".len(),
+                    field_index: None,
+                    confidence_bp: 9200,
+                    external_llr: 3.0,
+                })
+                .into_iter()
+                .collect(),
+            fault: Some(ads_types::PluginFaultSummary {
+                plugin_id: String::from("ner.record"),
+                fault_count: 1,
+                disabled_faulted: false,
+                last_error: Some(String::from("row warning")),
+            }),
+        }),
+    });
+
+    let fields = [
+        RecordField {
+            name: "holder",
+            value: "клиент: Иван Петров",
+        },
+        RecordField {
+            name: "phone",
+            value: "1234567",
+        },
+    ];
+    let rec_out = scan_record_with_analyzers(
+        &plan,
+        &mut scratch,
+        &fields,
+        ScanProfile::Balanced,
+        None,
+        &[Arc::clone(&rec_analyzer)],
+    )
+    .unwrap();
+    assert_eq!(rec_out.findings.len(), 2);
+    assert_eq!(rec_out.findings[0].detector_key, "ner.person");
+    assert_eq!(rec_out.findings[0].field_index, Some(0));
+    assert_eq!(rec_out.findings[1].detector_key, "ner.phone_peer");
+    assert_eq!(rec_out.findings[1].field_index, Some(1));
+    assert_eq!(rec_out.plugin_faults.len(), 1);
+    assert_eq!(rec_out.plugin_faults[0].plugin_id, "ner.record");
+    assert_eq!(rec_out.plugin_faults[0].fault_count, 2);
+
+    // Striped scan & scan_window_candidates_with_analyzers: standalone span spanning stripe boundary
+    // is emitted once and faults are propagated in WindowScanOutput.
+    let long_text = format!(
+        "{}Иван Петров{}",
+        "a ".repeat(64),
+        " b".repeat(64)
+    );
+    let striped_out = scan_text_striped_with_analyzers(
+        &plan,
+        &mut scratch,
+        &long_text,
+        64,
+        ScanProfile::Balanced,
+        None,
+        &[Arc::clone(&rec_analyzer)],
+    )
+    .unwrap();
+    assert_eq!(striped_out.findings.len(), 1);
+    assert_eq!(striped_out.findings[0].detector_key, "ner.person");
+    assert_eq!(
+        &long_text[striped_out.findings[0].start..striped_out.findings[0].end],
+        "Иван Петров"
+    );
+    assert_eq!(striped_out.plugin_faults.len(), 1);
+    assert_eq!(striped_out.plugin_faults[0].plugin_id, "ner.record");
+
+    let win = WindowSlice {
+        bytes: "клиент: Иван Петров",
+        window: StreamOverlapWindow {
+            window_start: 0,
+            window_end: "клиент: Иван Петров".len() as u64,
+            core_start: 0,
+            core_end: "клиент: Иван Петров".len() as u64,
+            is_bof: true,
+            is_eof: true,
+        },
+    };
+    let win_out = scan_window_candidates_with_analyzers(
+        &plan,
+        &mut scratch,
+        win,
+        ScanProfile::Balanced,
+        None,
+        &[rec_analyzer],
+    )
+    .unwrap();
+    assert_eq!(win_out.candidates.len(), 1);
+    assert_eq!(win_out.plugin_faults.len(), 1);
+    assert_eq!(win_out.plugin_faults[0].plugin_id, "ner.record");
 }

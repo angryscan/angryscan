@@ -11,7 +11,7 @@ use ads_config::{
     PackDiscoveryOptions, PackDiscoveryOrigin, PackLoadWarning, ScanPackSnapshot,
     ScanProfileConfig, WorkspaceConfig, WorkspaceMode, WorkspacePaths, WorkspaceStore,
 };
-use ads_detect::{CandidateBackend, DetectionPlan, PlanOptions, ScanProfile};
+use ads_detect::{AnalyzerBackend, CandidateBackend, DetectionPlan, PlanOptions, ScanProfile};
 use ads_mem::MemoryGovernor;
 use ads_pack::{Pack, PackSourceKind};
 use ads_reveal::{
@@ -85,6 +85,8 @@ pub struct WorkspaceOpenOptions {
     pub keystore_backend: Option<Box<dyn OsKeystoreBackend>>,
     /// Optional external linear [`CandidateBackend`]s evaluated before pure-Rust fallback.
     pub candidate_backends: Vec<Arc<dyn CandidateBackend>>,
+    /// Optional external [`AnalyzerBackend`]s invoked during scans opened from this workspace.
+    pub analyzer_backends: Vec<Arc<dyn AnalyzerBackend>>,
     /// Whether to ensure workspace directories exist on open.
     pub init_dirs: bool,
 }
@@ -102,6 +104,7 @@ impl Default for WorkspaceOpenOptions {
             host_capabilities: BTreeSet::new(),
             keystore_backend: None,
             candidate_backends: Vec::new(),
+            analyzer_backends: Vec::new(),
             init_dirs: false,
         }
     }
@@ -114,6 +117,11 @@ impl fmt::Debug for WorkspaceOpenOptions {
             .iter()
             .map(|b| b.backend_id())
             .collect();
+        let analyzer_ids: Vec<&str> = self
+            .analyzer_backends
+            .iter()
+            .map(|b| b.backend_id())
+            .collect();
         f.debug_struct("WorkspaceOpenOptions")
             .field("mode", &self.mode)
             .field("locale_override", &self.locale_override)
@@ -123,6 +131,7 @@ impl fmt::Debug for WorkspaceOpenOptions {
             .field("host_capabilities", &self.host_capabilities)
             .field("has_custom_keystore", &self.keystore_backend.is_some())
             .field("candidate_backends", &backend_ids)
+            .field("analyzer_backends", &analyzer_ids)
             .field("init_dirs", &self.init_dirs)
             .finish()
     }
@@ -191,6 +200,7 @@ pub struct Workspace {
     key_warning: Option<KeyProviderWarning>,
     host_capabilities: BTreeSet<String>,
     candidate_backends: Arc<[Arc<dyn CandidateBackend>]>,
+    analyzer_backends: Arc<[Arc<dyn AnalyzerBackend>]>,
     pack_discovery: RwLock<PackDiscoveryOptions>,
     plan_swap: Arc<ArcSwap<DetectionPlan>>,
     state_swap: Arc<ArcSwap<LoadedPlanState>>,
@@ -207,6 +217,7 @@ impl fmt::Debug for Workspace {
             .field("key_warning", &self.key_warning)
             .field("packs_count", &state.packs.len())
             .field("candidate_backends_count", &self.candidate_backends.len())
+            .field("analyzer_backends_count", &self.analyzer_backends.len())
             .field("untrusted_packs_allowed", &state.untrusted_packs_allowed)
             .field("untrusted_pack_ids", &state.untrusted_pack_ids)
             .field("profile_id", &state.profile.id)
@@ -260,6 +271,8 @@ impl Workspace {
 
         let candidate_backends: Arc<[Arc<dyn CandidateBackend>]> =
             Arc::from(options.candidate_backends);
+        let analyzer_backends: Arc<[Arc<dyn AnalyzerBackend>]> =
+            Arc::from(options.analyzer_backends);
         let state = compile_plan_and_state(
             &store,
             &options.pack_discovery,
@@ -283,6 +296,7 @@ impl Workspace {
             key_warning,
             host_capabilities: options.host_capabilities,
             candidate_backends,
+            analyzer_backends,
             pack_discovery: RwLock::new(options.pack_discovery),
             plan_swap,
             state_swap: Arc::new(ArcSwap::from_pointee(state)),
@@ -294,6 +308,12 @@ impl Workspace {
     #[must_use]
     pub fn candidate_backends(&self) -> &[Arc<dyn CandidateBackend>] {
         &self.candidate_backends
+    }
+
+    /// Returns the immutable slice of custom [`AnalyzerBackend`]s registered on this workspace.
+    #[must_use]
+    pub fn analyzer_backends(&self) -> &[Arc<dyn AnalyzerBackend>] {
+        &self.analyzer_backends
     }
 
     /// Returns the underlying [`WorkspaceStore`].

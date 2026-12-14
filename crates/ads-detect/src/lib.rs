@@ -13,16 +13,19 @@ pub mod scorer;
 mod text;
 
 pub use contracts::{
-    CandidateBackend, CandidateProgram, CandidateRule, CandidateScratch, CandidateSpan,
-    CompiledUserRegex, Engine, Finding, FlushedStreamComponents, PlanOptions, Program, RecordField,
-    ScanOutput, ScanProfile, ScanWindowContext, Scratch, StreamFinding, UserRegexRule,
-    UserSigBoundary, UserSignature, WindowScanOutput, WindowSlice,
+    AnalyzerBackend, AnalyzerOutput, CandidateBackend, CandidateProgram, CandidateRule,
+    CandidateScratch, CandidateSpan, CompiledUserRegex, Engine, ExternalSpanSignal, Finding,
+    FlushedStreamComponents, PlanOptions, Program, RecordField, ScanOutput, ScanProfile,
+    ScanWindowContext, Scratch, StreamFinding, UserRegexRule, UserSigBoundary, UserSignature,
+    WindowScanOutput, WindowSlice,
 };
 pub use error::{ADS_SCRATCH_MIN_BYTES, DEFAULT_SCRATCH_MAX_BYTES, DetectError, ScratchBudget};
 pub use plan::{
-    DetectionPlan, DetectionScratch, RustEngine, scan_record, scan_record_with_profile, scan_text,
-    scan_text_striped, scan_text_striped_with_profile, scan_text_with_profile,
-    scan_window_candidates,
+    DetectionPlan, DetectionScratch, RustEngine, scan_record, scan_record_with_analyzers,
+    scan_record_with_profile, scan_record_with_signals, scan_text, scan_text_striped,
+    scan_text_striped_with_analyzers, scan_text_striped_with_profile, scan_text_with_analyzers,
+    scan_text_with_profile, scan_text_with_signals, scan_window_candidates,
+    scan_window_candidates_with_analyzers,
 };
 pub use plan_common::filter_pure_rust_capabilities;
 pub use reference::{ReferenceEngine, ReferencePlan, ReferenceScratch};

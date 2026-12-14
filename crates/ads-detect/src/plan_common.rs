@@ -309,6 +309,19 @@ impl<'a> FaultTracker<'a> {
         }
     }
 
+    pub(crate) fn record_fault(&self, fault: PluginFaultSummary) {
+        let mut map = self.faults.borrow_mut();
+        if let Some(existing) = map.get_mut(&fault.plugin_id) {
+            existing.fault_count = existing.fault_count.saturating_add(fault.fault_count);
+            existing.disabled_faulted |= fault.disabled_faulted;
+            if fault.last_error.is_some() {
+                existing.last_error = fault.last_error;
+            }
+        } else {
+            map.insert(fault.plugin_id.clone(), fault);
+        }
+    }
+
     pub(crate) fn into_faults(self) -> Vec<PluginFaultSummary> {
         self.faults.into_inner().into_values().collect()
     }

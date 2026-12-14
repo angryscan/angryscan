@@ -3,8 +3,10 @@
 use std::fmt;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
+use ads_detect::AnalyzerBackend;
 use ads_export::StreamExportFormat;
 use ads_flow::{DataSource, FsDiscoveryConfig, PipelineRunReport};
 use ads_mem::{AntiBombLimits, MemoryProfile};
@@ -171,6 +173,8 @@ pub struct StartScanOptions {
     pub trigger: ads_config::ScanTrigger,
     /// Observer wake interval for `ProgressTick` / `IndexUpdated` push events (default `150 ms`).
     pub event_tick_interval: Duration,
+    /// Optional per-scan override for external [`AnalyzerBackend`]s (`None` inherits from workspace).
+    pub analyzer_backends: Option<Vec<Arc<dyn AnalyzerBackend>>>,
 }
 
 impl Default for StartScanOptions {
@@ -191,6 +195,7 @@ impl Default for StartScanOptions {
             job_id: None,
             trigger: ads_config::ScanTrigger::default(),
             event_tick_interval: DEFAULT_EVENT_TICK_INTERVAL,
+            analyzer_backends: None,
         }
     }
 }
@@ -216,6 +221,10 @@ impl fmt::Debug for StartScanOptions {
             .field("job_id", &self.job_id)
             .field("trigger", &self.trigger)
             .field("event_tick_interval", &self.event_tick_interval)
+            .field(
+                "analyzer_backends_count",
+                &self.analyzer_backends.as_ref().map(Vec::len),
+            )
             .finish()
     }
 }
@@ -244,6 +253,8 @@ pub struct ResumeScanOptions {
     pub anti_bomb_limits: Option<AntiBombLimits>,
     /// Observer wake interval for `ProgressTick` / `IndexUpdated` push events (default `150 ms`).
     pub event_tick_interval: Duration,
+    /// Optional per-scan override for external [`AnalyzerBackend`]s (`None` inherits from workspace).
+    pub analyzer_backends: Option<Vec<Arc<dyn AnalyzerBackend>>>,
 }
 
 impl Default for ResumeScanOptions {
@@ -260,6 +271,7 @@ impl Default for ResumeScanOptions {
             cpu_threads: None,
             anti_bomb_limits: None,
             event_tick_interval: DEFAULT_EVENT_TICK_INTERVAL,
+            analyzer_backends: None,
         }
     }
 }
@@ -278,6 +290,10 @@ impl fmt::Debug for ResumeScanOptions {
             .field("cpu_threads", &self.cpu_threads)
             .field("anti_bomb_limits", &self.anti_bomb_limits)
             .field("event_tick_interval", &self.event_tick_interval)
+            .field(
+                "analyzer_backends_count",
+                &self.analyzer_backends.as_ref().map(Vec::len),
+            )
             .finish()
     }
 }

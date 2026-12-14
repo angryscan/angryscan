@@ -13,7 +13,7 @@ use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ads_detect::{DetectionPlan, ScanProfile};
+use ads_detect::{AnalyzerBackend, AnalyzerOutput, DetectionPlan, ExternalSpanSignal, ScanProfile};
 use ads_extract::{
     AttemptEmitter, EscalateReason, ExtractContext, ExtractError, ExtractEvent, ExtractInput,
     ExtractOutcome, ExtractorCapabilities, ExtractorRegistry, ExtractorTier, FormatExtractor,
@@ -109,6 +109,7 @@ fn email_plan() -> Arc<DetectionPlan> {
             field_token_weights: BTreeMap::new(),
             peer_detector_weights: BTreeMap::new(),
             high_recall_threshold: None,
+            external_llr_weight: 1.0,
         };
         let boundary = BoundaryRule::symmetric(BoundarySpec::WordAscii);
         let normalizer = Normalizer::AsciiLower;
@@ -161,6 +162,7 @@ fn field_weighted_email_plan() -> Arc<DetectionPlan> {
         field_token_weights: BTreeMap::new(),
         peer_detector_weights: BTreeMap::new(),
         high_recall_threshold: None,
+        external_llr_weight: 1.0,
     };
     let boundary = BoundaryRule::symmetric(BoundarySpec::WordAscii);
     let normalizer = Normalizer::AsciiLower;
@@ -2242,5 +2244,98 @@ fn fatal_discovery_error_aborts_queued_workers_immediately() {
         opened_count.load(Ordering::Relaxed) < 20,
         "workers should abort promptly instead of draining all 20 queued objects, opened {}",
         opened_count.load(Ordering::Relaxed)
+    );
+}
+
+#[test]
+fn pipeline_propagates_analyzer_backends_and_faults_across_extract_and_striping() {
+    struct PipelineNerAnalyzer;
+
+    impl AnalyzerBackend for PipelineNerAnalyzer {
+        fn backend_id(&self) -> &'static str {
+            "pipeline-ner"
+        }
+
+        fn analyze_text(&self, text: &str) -> AnalyzerOutput {
+            let mut signals = Vec::new();
+            let mut search_from = 0usize;
+            while let Some(rel) = text[search_from..].find("ALICE_NER") {
+                let start = search_from + rel;
+                let end = start + "ALICE_NER".len();
+                signals.push(ExternalSpanSignal {
+                    detector_key: String::from("pii.weighted_email"),
+                    start,
+                    end,
+                    field_index: None,
+                    confidence_bp: 9500,
+                    external_llr: 5.0,
+                });
+                search_from = end;
+            }
+            AnalyzerOutput {
+                signals,
+                fault: Some(PluginFaultSummary {
+                    plugin_id: String::from("ner.pipeline"),
+                    fault_count: 1,
+                    disabled_faulted: false,
+                    last_error: Some(String::from("pipeline ner warning")),
+                }),
+            }
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    // 1. Small file (extract_sink path) + 2. Striped file (striping path)
+    let small_path = tmp.path().join("small.txt");
+    fs::write(&small_path, "holder: ALICE_NER").unwrap();
+
+    let large_path = tmp.path().join("striped.txt");
+    let mut large_text = "x".repeat(4096);
+    large_text.push_str(" ALICE_NER ");
+    large_text.push_str(&"y".repeat(4096));
+    fs::write(&large_path, &large_text).unwrap();
+
+    let plan = field_weighted_email_plan();
+    let governor = Arc::new(MemoryGovernor::new(
+        MemoryProfile::Balanced,
+        64 * 1024 * 1024,
+        None,
+        2,
+    ));
+    let telemetry = Arc::new(ads_sink::TelemetryTracker::new());
+    let sink = Arc::new(MemoryBackedResultSink::with_telemetry(
+        Arc::clone(&governor),
+        Arc::clone(&telemetry),
+    ));
+
+    let source = FsDataSource::new(FsDiscoveryConfig::new(vec![tmp.path().to_path_buf()])).unwrap();
+    let report = ScanPipeline::new(PipelineConfig {
+        io_threads: 1,
+        cpu_threads: 2,
+        stripe_split_threshold_bytes: 2048,
+        stripe_size_bytes: 1024,
+        analyzer_backends: vec![Arc::new(PipelineNerAnalyzer)],
+        ..PipelineConfig::default()
+    })
+    .run(
+        &source,
+        plan,
+        Arc::new(ExtractorRegistry::with_builtin_extractors()),
+        governor,
+        Arc::clone(&sink) as Arc<dyn ResultSink>,
+        telemetry,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+
+    assert_eq!(report.objects_processed, 2);
+    assert_eq!(report.findings_emitted, 2);
+    let summary = sink.finalize().unwrap();
+    assert_eq!(summary.plugin_faults.len(), 1);
+    assert_eq!(summary.plugin_faults[0].plugin_id, "ner.pipeline");
+    assert!(summary.plugin_faults[0].fault_count >= 2);
+    assert_eq!(
+        summary.plugin_faults[0].last_error.as_deref(),
+        Some("pipeline ner warning")
     );
 }

@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use ads_detect::{
-    DetectError, DetectionScratch, Finding, RecordField, ScanOutput, scan_record_with_profile,
-    scan_text_with_profile,
+    DetectError, DetectionScratch, Finding, RecordField, ScanOutput, scan_record_with_analyzers,
+    scan_text_with_analyzers,
 };
 use ads_extract::{
     ExtractContext, ExtractError, ExtractEvent, ExtractInput, ExtractRouteOutcome, ExtractSink,
@@ -532,12 +532,13 @@ impl RecordStreamState<'_, '_> {
             .iter()
             .map(OwnedRecordField::as_detect_field)
             .collect();
-        let output = match scan_record_with_profile(
+        let output = match scan_record_with_analyzers(
             &self.shared.plan,
             self.scratch,
             &detect_fields,
             self.shared.config.scan_profile,
             None,
+            &self.shared.config.analyzer_backends,
         ) {
             Ok(out) => out,
             Err(err @ DetectError::PlanMismatch { .. }) => {
@@ -809,12 +810,13 @@ impl PipelineExtractSink<'_, '_> {
         if let Some(wd) = self.watchdog {
             wd.touch();
         }
-        let output = match scan_text_with_profile(
+        let output = match scan_text_with_analyzers(
             &self.shared.plan,
             self.scratch,
             text,
             self.shared.config.scan_profile,
             None,
+            &self.shared.config.analyzer_backends,
         ) {
             Ok(out) => out,
             Err(err @ DetectError::PlanMismatch { .. }) => {
@@ -856,12 +858,13 @@ impl PipelineExtractSink<'_, '_> {
             .iter()
             .map(OwnedRecordField::as_detect_field)
             .collect();
-        let output = match scan_record_with_profile(
+        let output = match scan_record_with_analyzers(
             &self.shared.plan,
             self.scratch,
             &detect_fields,
             self.shared.config.scan_profile,
             None,
+            &self.shared.config.analyzer_backends,
         ) {
             Ok(out) => out,
             Err(err @ DetectError::PlanMismatch { .. }) => {

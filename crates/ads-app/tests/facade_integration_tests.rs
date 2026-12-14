@@ -9,10 +9,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ads_app::{
-    AppError, ContextDisplayMode, DiffOptions, ExportFormat, ExportGroupBy, ExportScanOptions,
-    FsDiscoveryConfig, InMemoryKeystoreBackend, MaskConfig, MaskMode, MaskObjectDisposition,
-    MaskOutcome, MaskRequestOptions, MaskWarning, MemoryProfile, ObjectPageRequest, ObjectSort,
-    PlanOptions, ResumeScanOptions, RevealContextOptions, RevealContextOutcome,
+    AnalyzerBackend, AnalyzerOutput, AppError, ContextDisplayMode, DiffOptions, ExportFormat,
+    ExportGroupBy, ExportScanOptions, ExternalSpanSignal, FsDiscoveryConfig,
+    InMemoryKeystoreBackend, MaskConfig, MaskMode, MaskObjectDisposition, MaskOutcome,
+    MaskRequestOptions, MaskWarning, MemoryProfile, ObjectPageRequest, ObjectSort, PlanOptions,
+    PluginFaultSummary, ResumeScanOptions, RevealContextOptions, RevealContextOutcome,
     SCAN_SPEC_FILE_NAME, SCAN_SPEC_SCHEMA_VERSION, ScanEvent, ScanLifecycleState, ScanOutputTarget,
     ScanProfile, ScanProfileConfig, ScanSource, ScanSpec, ScanSpecSource, ScanTrigger, ScanView,
     Severity, SpanVerifyStatus, StallTimeoutOverride, StartScanOptions, StreamExportFormat,
@@ -3267,4 +3268,492 @@ fn workspace_open_options_passes_candidate_backends_through_open_and_reloads() {
     ws.reload_profile("custom")
         .expect("reload_profile preserves backends");
     assert_eq!(backend.compile_calls.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn plan_fingerprint_preserves_legacy_for_default_external_llr_weight_and_changes_on_custom() {
+    let sk = signing_key(44);
+    let mut pk = [0u8; 32];
+    pk.copy_from_slice(sk.verifying_key().as_bytes());
+    let trust = TrustStore::new(false, &[pk]).expect("trust store");
+    let limits = PackLoadLimits::default();
+    let locales = BTreeMap::new();
+    let caps = BTreeSet::new();
+    let opts = PlanOptions::default();
+
+    let make_det = |weight_opt: Option<f64>| {
+        let mut det = cbor_detector(
+            "ner.test",
+            "1.0.0",
+            r"NER-\d{4}",
+            "WordUnicode",
+            "WordUnicode",
+            "high",
+            "Raw",
+        );
+        if let Some(w) = weight_opt {
+            let map = det.as_map_mut().expect("map");
+            let idx = map
+                .iter()
+                .position(|(k, _)| k.as_text() == Some("scoring"))
+                .expect("scoring");
+            map[idx].1.as_map_mut().expect("scoring map").push((
+                ciborium::Value::Text(String::from("external_llr_weight")),
+                ciborium::Value::Float(w),
+            ));
+        }
+        det
+    };
+
+    let bytes_legacy =
+        build_signed_pack_bytes(&sk, "pack.ner", "1.0.0", &[make_det(None)], &locales);
+    let bytes_default =
+        build_signed_pack_bytes(&sk, "pack.ner", "1.0.0", &[make_det(Some(1.0))], &locales);
+    let bytes_custom =
+        build_signed_pack_bytes(&sk, "pack.ner", "1.0.0", &[make_det(Some(1.5))], &locales);
+
+    let pack_legacy = Arc::new(Pack::from_bytes(&bytes_legacy, &trust, &limits).expect("legacy"));
+    let pack_default = Arc::new(Pack::from_bytes(&bytes_default, &trust, &limits).expect("default"));
+    let pack_custom = Arc::new(Pack::from_bytes(&bytes_custom, &trust, &limits).expect("custom"));
+
+    let plan_legacy = ads_detect::DetectionPlan::from_sources_with_options(
+        [(PackSourceKind::External, pack_legacy)],
+        &caps,
+        &opts,
+    )
+    .expect("plan_legacy");
+    let plan_default = ads_detect::DetectionPlan::from_sources_with_options(
+        [(PackSourceKind::External, pack_default)],
+        &caps,
+        &opts,
+    )
+    .expect("plan_default");
+    let plan_custom = ads_detect::DetectionPlan::from_sources_with_options(
+        [(PackSourceKind::External, pack_custom)],
+        &caps,
+        &opts,
+    )
+    .expect("plan_custom");
+
+    let fp_legacy = compute_plan_fingerprint(&plan_legacy, &opts, ScanProfile::Balanced);
+    let fp_default = compute_plan_fingerprint(&plan_default, &opts, ScanProfile::Balanced);
+    let fp_custom = compute_plan_fingerprint(&plan_custom, &opts, ScanProfile::Balanced);
+
+    assert_eq!(
+        fp_legacy, fp_default,
+        "external_llr_weight == 1.0 must keep plan_fingerprint bit-identical to m2-5a..c"
+    );
+    assert_ne!(
+        fp_legacy, fp_custom,
+        "external_llr_weight != 1.0 must change plan_fingerprint"
+    );
+}
+
+#[test]
+fn workspace_and_start_scan_analyzer_backends_record_findings_and_faults_in_store() {
+    struct MockNerAnalyzer {
+        id: &'static str,
+        plugin_id: &'static str,
+        needle: &'static str,
+        error_msg: &'static str,
+    }
+
+    impl AnalyzerBackend for MockNerAnalyzer {
+        fn backend_id(&self) -> &str {
+            self.id
+        }
+
+        fn analyze_text(&self, text: &str) -> AnalyzerOutput {
+            let signals = text
+                .find(self.needle)
+                .map(|pos| ExternalSpanSignal {
+                    detector_key: String::from("ner.entity"),
+                    start: pos,
+                    end: pos + self.needle.len(),
+                    field_index: None,
+                    confidence_bp: 9000,
+                    external_llr: 3.0,
+                })
+                .into_iter()
+                .collect();
+            AnalyzerOutput {
+                signals,
+                fault: Some(PluginFaultSummary {
+                    plugin_id: String::from(self.plugin_id),
+                    fault_count: 2,
+                    disabled_faulted: true,
+                    last_error: Some(String::from(self.error_msg)),
+                }),
+            }
+        }
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("ws");
+    let target_dir = tmp.path().join("data");
+    fs::create_dir_all(&target_dir).expect("mkdir data");
+
+    let sk = signing_key(45);
+    let store = WorkspaceStore::portable(&ws_dir);
+    store.init_dirs().expect("init dirs");
+    store
+        .save_trust(&TrustConfig {
+            schema_version: 1,
+            use_builtin_keys: false,
+            trusted_pubkeys: vec![hex::encode(sk.verifying_key().as_bytes())],
+        })
+        .expect("save trust");
+
+    let mut ner_det = cbor_detector(
+        "ner.entity",
+        "1.0.0",
+        r"NEVER_MATCH_REGEX",
+        "None",
+        "None",
+        "high",
+        "Raw",
+    );
+    {
+        let map = ner_det.as_map_mut().expect("map");
+        let idx = map
+            .iter()
+            .position(|(k, _)| k.as_text() == Some("scoring"))
+            .expect("scoring");
+        let scoring_map = map[idx].1.as_map_mut().expect("scoring map");
+        scoring_map.push((
+            ciborium::Value::Text(String::from("external_llr_weight")),
+            ciborium::Value::Float(1.5),
+        ));
+    }
+
+    let pack_bytes = build_signed_pack_bytes(
+        &sk,
+        "pack.ner.e2e",
+        "1.0.0",
+        &[ner_det],
+        &BTreeMap::new(),
+    );
+    fs::write(store.paths().packs_dir().join("ner.adspack"), &pack_bytes).expect("write pack");
+    fs::write(
+        target_dir.join("note.txt"),
+        "contact: Alice Smith / Bob Jones\n",
+    )
+    .expect("write target");
+
+    let ws_analyzer = Arc::new(MockNerAnalyzer {
+        id: "ws-ner",
+        plugin_id: "ner.workspace_plugin",
+        needle: "Alice Smith",
+        error_msg: "workspace ner OOM",
+    });
+
+    let mut open_opts = WorkspaceOpenOptions::portable(&ws_dir);
+    open_opts.pack_discovery.env_packs_dir_override = Some(None);
+    open_opts.pack_discovery.binary_packs_dir_override = Some(None);
+    open_opts.analyzer_backends = vec![ws_analyzer];
+
+    let ws = Workspace::open_with_keystore(open_opts, Box::new(InMemoryKeystoreBackend::new()))
+        .expect("open workspace with analyzer_backends");
+    assert_eq!(ws.analyzer_backends().len(), 1);
+    assert_eq!(ws.analyzer_backends()[0].backend_id(), "ws-ner");
+
+    // 1. Scan inheriting workspace analyzer_backends
+    let outcome_ws = start_scan(
+        &ws,
+        ScanSource::Fs(FsDiscoveryConfig::new(vec![target_dir.clone()])),
+        StartScanOptions {
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start_scan workspace analyzer")
+    .wait()
+    .expect("wait workspace analyzer");
+    assert_eq!(outcome_ws.final_state, ScanLifecycleState::Completed);
+
+    let ulid_ws = outcome_ws.scan_ulid.as_deref().expect("scan_ulid");
+    let view = ws.scan_view();
+    let objs_ws = view
+        .query_objects(
+            ulid_ws,
+            &ObjectPageRequest {
+                limit: 10,
+                ..ObjectPageRequest::default()
+            },
+        )
+        .expect("query objects");
+    assert_eq!(objs_ws.rows.len(), 1);
+    let findings_ws = view
+        .object_findings(ulid_ws, objs_ws.rows[0].object_id)
+        .expect("object findings");
+    assert_eq!(findings_ws.len(), 1);
+    assert_eq!(findings_ws[0].detector_key, "ner.entity");
+
+    let scan_store_ws =
+        ScanStore::open_readonly(outcome_ws.scan_dir.as_ref().expect("scan_dir")).expect("open ro");
+    let faults_ws = scan_store_ws.plugin_faults();
+    assert_eq!(faults_ws.len(), 1);
+    assert_eq!(faults_ws[0].plugin_id, "ner.workspace_plugin");
+    assert_eq!(faults_ws[0].fault_count, 2);
+    assert!(faults_ws[0].disabled_faulted);
+    assert_eq!(
+        faults_ws[0].last_error.as_deref(),
+        Some("workspace ner OOM")
+    );
+
+    // 2. Scan with per-scan StartScanOptions.analyzer_backends override
+    let override_analyzer = Arc::new(MockNerAnalyzer {
+        id: "scan-override-ner",
+        plugin_id: "ner.override_plugin",
+        needle: "Bob Jones",
+        error_msg: "override ner timeout",
+    });
+    let outcome_override = start_scan(
+        &ws,
+        ScanSource::Fs(FsDiscoveryConfig::new(vec![target_dir])),
+        StartScanOptions {
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            analyzer_backends: Some(vec![override_analyzer]),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start_scan override analyzer")
+    .wait()
+    .expect("wait override analyzer");
+    assert_eq!(outcome_override.final_state, ScanLifecycleState::Completed);
+
+    let scan_store_override =
+        ScanStore::open_readonly(outcome_override.scan_dir.as_ref().expect("scan_dir"))
+            .expect("open ro override");
+    let faults_override = scan_store_override.plugin_faults();
+    assert_eq!(faults_override.len(), 1);
+    assert_eq!(faults_override[0].plugin_id, "ner.override_plugin");
+    assert_eq!(
+        faults_override[0].last_error.as_deref(),
+        Some("override ner timeout")
+    );
+}
+
+#[test]
+fn resume_scan_inherits_and_overrides_analyzer_backends() {
+    struct ResumeNerAnalyzer {
+        id: &'static str,
+        plugin_id: &'static str,
+        needle: &'static str,
+        error_msg: &'static str,
+    }
+
+    impl AnalyzerBackend for ResumeNerAnalyzer {
+        fn backend_id(&self) -> &str {
+            self.id
+        }
+
+        fn analyze_text(&self, text: &str) -> AnalyzerOutput {
+            let signals = text
+                .find(self.needle)
+                .map(|pos| ExternalSpanSignal {
+                    detector_key: String::from("ner.entity"),
+                    start: pos,
+                    end: pos + self.needle.len(),
+                    field_index: None,
+                    confidence_bp: 9000,
+                    external_llr: 3.0,
+                })
+                .into_iter()
+                .collect();
+            AnalyzerOutput {
+                signals,
+                fault: Some(PluginFaultSummary {
+                    plugin_id: String::from(self.plugin_id),
+                    fault_count: 1,
+                    disabled_faulted: false,
+                    last_error: Some(String::from(self.error_msg)),
+                }),
+            }
+        }
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("ws");
+    let target_dir = tmp.path().join("data");
+    fs::create_dir_all(&target_dir).expect("mkdir data");
+
+    let sk = signing_key(46);
+    let store = WorkspaceStore::portable(&ws_dir);
+    store.init_dirs().expect("init dirs");
+    store
+        .save_trust(&TrustConfig {
+            schema_version: 1,
+            use_builtin_keys: false,
+            trusted_pubkeys: vec![hex::encode(sk.verifying_key().as_bytes())],
+        })
+        .expect("save trust");
+
+    let mut ner_det = cbor_detector(
+        "ner.entity",
+        "1.0.0",
+        r"NEVER_MATCH_REGEX",
+        "None",
+        "None",
+        "high",
+        "Raw",
+    );
+    {
+        let map = ner_det.as_map_mut().expect("map");
+        let idx = map
+            .iter()
+            .position(|(k, _)| k.as_text() == Some("scoring"))
+            .expect("scoring");
+        map[idx].1.as_map_mut().expect("scoring map").push((
+            ciborium::Value::Text(String::from("external_llr_weight")),
+            ciborium::Value::Float(1.5),
+        ));
+    }
+
+    let pack_bytes = build_signed_pack_bytes(
+        &sk,
+        "pack.ner.resume",
+        "1.0.0",
+        &[ner_det],
+        &BTreeMap::new(),
+    );
+    fs::write(store.paths().packs_dir().join("ner.adspack"), &pack_bytes).expect("write pack");
+    fs::write(target_dir.join("part1.txt"), "first: AlphaEntity\n").expect("write part1");
+
+    let ws_analyzer = Arc::new(ResumeNerAnalyzer {
+        id: "ws-resume-ner",
+        plugin_id: "ner.resume_ws",
+        needle: "AlphaEntity",
+        error_msg: "ws resume warning",
+    });
+
+    let mut open_opts = WorkspaceOpenOptions::portable(&ws_dir);
+    open_opts.pack_discovery.env_packs_dir_override = Some(None);
+    open_opts.pack_discovery.binary_packs_dir_override = Some(None);
+    open_opts.analyzer_backends = vec![ws_analyzer];
+
+    let ws = Workspace::open_with_keystore(open_opts, Box::new(InMemoryKeystoreBackend::new()))
+        .expect("open workspace");
+
+    // 1. Start and pause a scan (inheriting workspace analyzer_backends on resume)
+    let session = start_scan(
+        &ws,
+        ScanSource::Fs(FsDiscoveryConfig::new(vec![target_dir.clone()])),
+        StartScanOptions {
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start scan");
+    let ulid_inherit = session.scan_ulid().expect("ulid").to_owned();
+    let scan_dir_inherit = session.scan_dir().expect("scan_dir").clone();
+    session.pause();
+    let paused = session.wait().expect("wait pause");
+    if !matches!(paused.final_state, ScanLifecycleState::Paused { .. }) {
+        let mut meta = ads_store::ScanMeta::read(&scan_dir_inherit).expect("read meta");
+        meta.status = ScanLifecycleState::Paused { epoch: 0 };
+        ads_store::ScanMeta::write_atomic(&scan_dir_inherit, &meta).expect("write paused meta");
+    }
+
+    fs::write(target_dir.join("part2.txt"), "second: AlphaEntity\n").expect("write part2");
+    let resumed_inherit = resume_scan(
+        &ws,
+        &ulid_inherit,
+        ResumeScanOptions {
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            analyzer_backends: None,
+            ..ResumeScanOptions::default()
+        },
+    )
+    .expect("resume inherit")
+    .wait()
+    .expect("wait resume inherit");
+    assert_eq!(resumed_inherit.final_state, ScanLifecycleState::Completed);
+
+    let store_inherit = ScanStore::open_readonly(&scan_dir_inherit).expect("open ro inherit");
+    let faults_inherit = store_inherit.plugin_faults();
+    assert_eq!(faults_inherit.len(), 1);
+    assert_eq!(faults_inherit[0].plugin_id, "ner.resume_ws");
+    assert_eq!(
+        faults_inherit[0].last_error.as_deref(),
+        Some("ws resume warning")
+    );
+
+    // 2. Start a second scan with empty per-scan analyzer_backends (so no fault yet), pause,
+    //    then resume with an explicit ResumeScanOptions.analyzer_backends override.
+    let session2 = start_scan(
+        &ws,
+        ScanSource::Fs(FsDiscoveryConfig::new(vec![target_dir.clone()])),
+        StartScanOptions {
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            analyzer_backends: Some(Vec::new()),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start scan 2");
+    let ulid_override = session2.scan_ulid().expect("ulid2").to_owned();
+    let scan_dir_override = session2.scan_dir().expect("scan_dir2").clone();
+    session2.pause();
+    let paused2 = session2.wait().expect("wait pause 2");
+    if !matches!(paused2.final_state, ScanLifecycleState::Paused { .. }) {
+        let mut meta = ads_store::ScanMeta::read(&scan_dir_override).expect("read meta 2");
+        meta.status = ScanLifecycleState::Paused { epoch: 0 };
+        ads_store::ScanMeta::write_atomic(&scan_dir_override, &meta).expect("write paused meta 2");
+    }
+
+    fs::write(target_dir.join("part3.txt"), "third: BetaOverride\n").expect("write part3");
+    let resume_override_analyzer = Arc::new(ResumeNerAnalyzer {
+        id: "resume-override-ner",
+        plugin_id: "ner.resume_override",
+        needle: "BetaOverride",
+        error_msg: "resume override error",
+    });
+    let resumed_override = resume_scan(
+        &ws,
+        &ulid_override,
+        ResumeScanOptions {
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            analyzer_backends: Some(vec![resume_override_analyzer]),
+            ..ResumeScanOptions::default()
+        },
+    )
+    .expect("resume override")
+    .wait()
+    .expect("wait resume override");
+    assert_eq!(resumed_override.final_state, ScanLifecycleState::Completed);
+
+    let store_override = ScanStore::open_readonly(&scan_dir_override).expect("open ro override");
+    let faults_override = store_override.plugin_faults();
+    assert_eq!(faults_override.len(), 1);
+    assert_eq!(faults_override[0].plugin_id, "ner.resume_override");
+    assert_eq!(
+        faults_override[0].last_error.as_deref(),
+        Some("resume override error")
+    );
+    let view = ws.scan_view();
+    let objs = view
+        .query_objects(
+            &ulid_override,
+            &ObjectPageRequest {
+                limit: 20,
+                ..ObjectPageRequest::default()
+            },
+        )
+        .expect("query objects");
+    let part3 = objs
+        .rows
+        .iter()
+        .find(|r| r.uri.ends_with("/part3.txt"))
+        .expect("part3 row");
+    let part3_findings = view
+        .object_findings(&ulid_override, part3.object_id)
+        .expect("part3 findings");
+    assert_eq!(part3_findings.len(), 1);
+    assert_eq!(part3_findings[0].detector_key, "ner.entity");
 }
