@@ -1,5 +1,6 @@
 //! `ScanStore` (`ResultSink` implementation, `open_for_resume`, and state exports).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::ops::ControlFlow;
@@ -13,7 +14,7 @@ use ads_sink::{
     ObjectScanSummary, ResultSink, ResumeState, ScanLifecycleState, ScanProgressSnapshot,
     ScanSummary, SinkError, SourceCheckpoint, TelemetryTracker, WorkerResultWriter,
 };
-use ads_types::{Hmac256, PluginFaultSummary, SourceFingerprint};
+use ads_types::{Hmac256, PluginFaultSummary, SourceFingerprint, sanitize_uri};
 use arc_swap::ArcSwap;
 use fs4::fs_std::FileExt;
 
@@ -51,6 +52,12 @@ pub use crate::worker::StoreWorkerWriter;
 
 const READONLY_GOVERNOR_RAM_BYTES: u64 = 64 * 1024 * 1024;
 const SUBDIRS: [&str; 5] = ["ledger", "occ", "runs", "distinct", "index"];
+
+pub(crate) fn sanitize_uri_in_place(uri: &mut String) {
+    if let Cow::Owned(sanitized) = sanitize_uri(uri) {
+        *uri = sanitized;
+    }
+}
 
 fn try_open_readonly_lazy(
     index_dir: &Path,
@@ -300,6 +307,10 @@ impl ScanStore {
 
         let distinct_spill_threshold_bytes =
             normalize_distinct_spill_threshold(config.distinct_spill_threshold_bytes);
+        let mut targets = config.targets;
+        for target in &mut targets {
+            sanitize_uri_in_place(target);
+        }
 
         let meta = ScanMeta {
             schema_version: SCAN_META_SCHEMA_VERSION,
@@ -317,7 +328,7 @@ impl ScanStore {
             distinct_spill_threshold_bytes,
             untrusted_packs_allowed: config.untrusted_packs_allowed,
             untrusted_pack_ids: config.untrusted_pack_ids,
-            targets: config.targets,
+            targets,
             job_id: config.job_id,
             trigger: config.trigger,
         };
@@ -666,7 +677,8 @@ impl ScanStore {
         timestamp_ns: u64,
     ) -> Result<(), SinkError> {
         let wal_mutex = self.inner.ensure_writable()?;
-        let source_uri = source_uri.into();
+        let mut source_uri = source_uri.into();
+        sanitize_uri_in_place(&mut source_uri);
         let event = RemediationEvent {
             object_id,
             source_uri: source_uri.clone(),
@@ -699,8 +711,9 @@ impl ScanStore {
     /// when its `wal_valid_len` matches the pre-append valid WAL prefix.
     pub fn append_remediation_event(
         scan_dir: impl AsRef<Path>,
-        event: RemediationEvent,
+        mut event: RemediationEvent,
     ) -> Result<(), SinkError> {
+        sanitize_uri_in_place(&mut event.source_uri);
         let scan_dir = scan_dir.as_ref();
         let ledger_dir = scan_dir.join("ledger");
         if !ledger_dir.is_dir() {
@@ -1441,6 +1454,8 @@ impl ResultSink for ScanStore {
     ) -> Result<(), SinkError> {
         let wal_mutex = self.inner.ensure_writable()?;
         let recorded_epoch = self.epoch();
+        let mut checkpoint = checkpoint.clone();
+        sanitize_uri_in_place(&mut checkpoint.source_uri);
         let mut runtime = self
             .inner
             .runtime
@@ -1458,23 +1473,26 @@ impl ResultSink for ScanStore {
         })?;
         wal.sync()?;
         let wal_offset = wal.last_frame_offset();
+        let object_id = checkpoint.object_id;
         runtime.pending_giant.insert(
             checkpoint.source_uri.clone(),
             PendingGiantEntry {
                 recorded_epoch,
-                checkpoint: checkpoint.clone(),
+                checkpoint,
                 occ_refs,
                 wal_offset,
             },
         );
         runtime.next_object_id = runtime
             .next_object_id
-            .max(checkpoint.object_id.saturating_add(1));
+            .max(object_id.saturating_add(1));
         Ok(())
     }
 
     fn record_source_checkpoint(&self, checkpoint: &SourceCheckpoint) -> Result<(), SinkError> {
         let wal_mutex = self.inner.ensure_writable()?;
+        let mut checkpoint = checkpoint.clone();
+        sanitize_uri_in_place(&mut checkpoint.source_uri);
         let mut runtime = self
             .inner
             .runtime
@@ -1493,7 +1511,7 @@ impl ResultSink for ScanStore {
             .max(checkpoint.object_id.saturating_add(1));
         runtime
             .source_checkpoints
-            .insert(checkpoint.source_uri.clone(), checkpoint.clone());
+            .insert(checkpoint.source_uri.clone(), checkpoint);
         Ok(())
     }
 

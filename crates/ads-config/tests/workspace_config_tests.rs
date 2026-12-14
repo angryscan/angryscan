@@ -1569,4 +1569,110 @@ password = "raw-pass"
         store.load_connection("a:b"),
         Err(ConfigError::InvalidId { .. })
     ));
+
+    let mut dsn_conn = ConnectionConfig {
+        schema_version: CONFIG_SCHEMA_VERSION,
+        id: String::from("dsn-secret"),
+        plugin_id: String::from("org.angryscan.postgres"),
+        ..Default::default()
+    };
+    dsn_conn.config.insert(
+        String::from("dsn"),
+        toml::Value::String(String::from("postgres://alice:s3cr3t@db:5432/app")),
+    );
+    let dsn_err = store
+        .save_connection(&dsn_conn)
+        .expect_err("must reject embedded DSN password in config.dsn");
+    assert!(
+        matches!(dsn_err, ConfigError::PlaintextSecretRejected { .. }),
+        "expected PlaintextSecretRejected, got {dsn_err:?}"
+    );
+    assert!(
+        !dsn_err.to_string().contains("s3cr3t"),
+        "error must not leak DSN password: {dsn_err}"
+    );
+    assert!(
+        !store
+            .paths()
+            .connections_dir()
+            .join("dsn-secret.toml")
+            .exists(),
+        "rejected connection must not be persisted"
+    );
+}
+
+#[test]
+fn scan_index_sanitizes_targets_and_preserves_file_uris() {
+    let temp = TempDir::new().expect("temp dir");
+    let store = WorkspaceStore::portable(temp.path());
+    store.init_dirs().expect("init dirs");
+
+    let raw_pg = "postgres://alice:p@ss@db/app?token=t1";
+    let raw_https = "https://ghp_tok@git.example/r?access_token=abc#id_token=xyz";
+    let file_uri = "file:///tmp/a?b#c@d.txt";
+
+    let mut e1 = sample_entry(
+        "01ARZ3NDEKTSV4RRFFQ69G5SA1",
+        100,
+        ScanLifecycleState::Completed,
+    );
+    e1.targets = vec![
+        String::from(raw_pg),
+        String::from(raw_https),
+        String::from(file_uri),
+    ];
+
+    store.upsert_scan(e1.clone()).expect("upsert scan");
+    let raw_index = fs::read_to_string(store.paths().scan_index_file()).expect("read index.json");
+    for secret in ["p@ss", "alice", "t1", "ghp_tok", "abc", "xyz"] {
+        assert!(
+            !raw_index.contains(secret),
+            "scans/index.json leaked secret '{secret}': {raw_index}"
+        );
+    }
+
+    let expected_targets = vec![
+        String::from("postgres://db/app?token=[REDACTED]"),
+        String::from("https://git.example/r?access_token=[REDACTED]#id_token=[REDACTED]"),
+        String::from(file_uri),
+    ];
+    let fetched = store
+        .get_scan(&e1.scan_ulid)
+        .expect("get_scan")
+        .expect("entry present");
+    assert_eq!(fetched.targets, expected_targets);
+
+    // Also test rebuild_scan_index from a meta.json containing unsanitized targets
+    let mut e2 = sample_entry(
+        "01ARZ3NDEKTSV4RRFFQ69G5SA2",
+        200,
+        ScanLifecycleState::Completed,
+    );
+    e2.targets = vec![
+        String::from(raw_pg),
+        String::from(raw_https),
+        String::from(file_uri),
+    ];
+    write_scan_meta_json(&store.paths().scans_dir().join(&e2.scan_ulid), &e2, false);
+    fs::write(
+        store.paths().scans_dir().join(&e1.scan_ulid).join("meta.json"),
+        fs::read(store.paths().scans_dir().join(&e2.scan_ulid).join("meta.json"))
+            .expect("copy template"),
+    )
+    .ok();
+    write_scan_meta_json(&store.paths().scans_dir().join(&e1.scan_ulid), &e1, false);
+
+    let rebuilt = store.rebuild_scan_index().expect("rebuild_scan_index");
+    let raw_rebuilt_index =
+        fs::read_to_string(store.paths().scan_index_file()).expect("read rebuilt index.json");
+    for secret in ["p@ss", "alice", "t1", "ghp_tok", "abc", "xyz"] {
+        assert!(
+            !raw_rebuilt_index.contains(secret),
+            "rebuilt scans/index.json leaked secret '{secret}': {raw_rebuilt_index}"
+        );
+    }
+    assert_eq!(rebuilt.entries.len(), 2);
+    for entry in &rebuilt.entries {
+        assert_eq!(entry.targets, expected_targets);
+    }
 }

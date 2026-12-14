@@ -55,7 +55,7 @@ impl WorkspaceStore {
         &self.paths
     }
 
-    /// Creates workspace directories (`keys/`, `packs/`, `profiles/`, `jobs/`, `scans/`).
+    /// Creates workspace directories (`keys/`, `packs/`, `profiles/`, `jobs/`, `connections/`, `secrets/`, `scans/`).
     pub fn init_dirs(&self) -> Result<(), ConfigError> {
         self.paths.init_dirs()
     }

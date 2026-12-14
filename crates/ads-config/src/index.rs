@@ -1,12 +1,13 @@
 //! `scans/index.json` registry with cross-process `fs4` locking, auto-rebuild, and orphan cleanup.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
 use std::path::Path;
 
 use ads_sink::ScanLifecycleState;
-use ads_types::ReadPlan;
+use ads_types::{ReadPlan, sanitize_uri};
 use fs4::fs_std::FileExt;
 use serde::{Deserialize, Serialize};
 
@@ -75,7 +76,7 @@ impl Default for ScanIndex {
 /// Summary of files removed by [`crate::WorkspaceStore::cleanup_orphaned_temp_files`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CleanupReport {
-    /// Count of orphaned `.tmp*` files deleted across config/packs/profiles/jobs/scans directories.
+    /// Count of orphaned `.tmp*` files deleted across config/packs/profiles/jobs/connections/secrets/scans directories.
     pub removed_temp_files: usize,
     /// Count of orphaned spill/merge files deleted inside `Completed` scan `runs/` directories.
     pub removed_run_files: usize,
@@ -102,11 +103,19 @@ struct ScanMetaSnapshot {
     targets: Vec<String>,
 }
 
+fn sanitize_targets(targets: &mut [String]) {
+    for target in targets {
+        if let Cow::Owned(sanitized) = sanitize_uri(target) {
+            *target = sanitized;
+        }
+    }
+}
+
 impl ScanIndexEntry {
     /// Parses a [`ScanIndexEntry`] directly from a `scans/<ulid>/meta.json` file.
     pub fn from_meta_file(meta_path: &Path) -> Result<Self, ConfigError> {
         let bytes = fs::read(meta_path).map_err(|err| ConfigError::io(meta_path, err))?;
-        let meta: ScanMetaSnapshot =
+        let mut meta: ScanMetaSnapshot =
             serde_json::from_slice(&bytes).map_err(|err| ConfigError::JsonParse {
                 path: Some(meta_path.to_path_buf()),
                 message: err.to_string(),
@@ -119,6 +128,7 @@ impl ScanIndexEntry {
             });
         }
         validate_safe_id(&meta.scan_ulid)?;
+        sanitize_targets(&mut meta.targets);
         Ok(Self {
             scan_ulid: meta.scan_ulid,
             started_at_ns: meta.started_at_ns,
@@ -193,9 +203,10 @@ pub(crate) fn load_or_rebuild_index(paths: &WorkspacePaths) -> Result<ScanIndex,
 
 pub(crate) fn upsert_scan_entry(
     paths: &WorkspacePaths,
-    entry: ScanIndexEntry,
+    mut entry: ScanIndexEntry,
 ) -> Result<(), ConfigError> {
     validate_safe_id(&entry.scan_ulid)?;
+    sanitize_targets(&mut entry.targets);
     let lock_path = paths.scan_index_lock_file();
     let index_path = paths.scan_index_file();
     let _exclusive = FileLockGuard::acquire_exclusive(&lock_path)?;

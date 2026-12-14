@@ -23,6 +23,13 @@ cli-error-pack-invalid-signature = Проверка подписи пака { $p
 cli-error-no-packs-found = Файлы .adspack не найдены ни в одном из настроенных каталогов паков.
 cli-error-missing-passphrase = Для провайдера ключа по парольной фразе требуется пароль во время запуска.
 cli-error-workspace-init = Не удалось инициализировать рабочее пространство: { $reason }
+cli-error-credential-required = Требуются учётные данные: { $reason }
+cli-error-plaintext-secret = Открытый секрет отклонён: { $reason }
+cli-error-ephemeral-vault = Изменение хранилища секретов secrets/vault.enc запрещено при использовании эфемерного ключа.
+cli-error-vault-key-mismatch = Мастер-ключ не подходит для secrets/vault.enc; укажите соответствующий мастер-ключ или выполните ротацию хранилища.
+cli-error-secret-not-found = Секрет '{ $key }' не найден в secrets/vault.enc.
+cli-error-connection-not-found = Профиль подключения '{ $id }' не найден.
+cli-error-connector-not-installed = Коннектор '{ $plugin_id }', требуемый подключением '{ $connection_id }', не установлен.
 
 # Статусы скана
 scan-status-running = Выполняется
