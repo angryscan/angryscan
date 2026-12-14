@@ -1,4 +1,4 @@
-//! Angry Data Scanner CLI library modules (`scan`, `scans`, `export`, `reveal`, `mask`, `config`, `profile`, `job`, and `pack`).
+//! Angry Data Scanner CLI library modules (`scan`, `scans`, `export`, `reveal`, `mask`, `config`, `profile`, `job`, `connection`, `secret`, and `pack`).
 
 #![forbid(unsafe_code)]
 

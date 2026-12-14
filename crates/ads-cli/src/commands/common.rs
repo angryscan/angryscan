@@ -7,7 +7,8 @@ use std::process::ExitCode;
 
 use ads_app::{
     AppError, ConfigError, Localizer, MemoryProfile, ObjectStatus, PackDiscoveryOptions,
-    ScanLifecycleState, Severity, Workspace, WorkspaceMode, WorkspaceOpenOptions, WorkspaceStore,
+    ScanLifecycleState, SecretVaultError, Severity, Workspace, WorkspaceMode, WorkspaceOpenOptions,
+    WorkspaceStore,
 };
 use ads_config::FluentArgs;
 use ads_pack::PackError;
@@ -210,6 +211,51 @@ pub fn localize_and_emit_app_hint(err: AppError, localizer: &Localizer) -> Box<d
             }
             Box::new(SimpleError(msg))
         }
+        AppError::CredentialRequired { .. } => {
+            let mut args = FluentArgs::new();
+            args.set("reason", err.to_string());
+            Box::new(SimpleError(
+                localizer.t_args("cli-error-credential-required", &args),
+            ))
+        }
+        AppError::PlaintextSecretRejected { .. } => {
+            let mut args = FluentArgs::new();
+            args.set("reason", err.to_string());
+            Box::new(SimpleError(
+                localizer.t_args("cli-error-plaintext-secret", &args),
+            ))
+        }
+        AppError::Vault(SecretVaultError::EphemeralKeyForbidden) => {
+            Box::new(SimpleError(localizer.t("cli-error-ephemeral-vault")))
+        }
+        AppError::Vault(SecretVaultError::KeyMismatch { .. }) => {
+            Box::new(SimpleError(localizer.t("cli-error-vault-key-mismatch")))
+        }
+        AppError::SecretNotFound { key } => {
+            let mut args = FluentArgs::new();
+            args.set("key", key);
+            Box::new(SimpleError(
+                localizer.t_args("cli-error-secret-not-found", &args),
+            ))
+        }
+        AppError::ConnectionNotFound { id } => {
+            let mut args = FluentArgs::new();
+            args.set("id", id);
+            Box::new(SimpleError(
+                localizer.t_args("cli-error-connection-not-found", &args),
+            ))
+        }
+        AppError::ConnectorNotInstalled {
+            connection_id,
+            plugin_id,
+        } => {
+            let mut args = FluentArgs::new();
+            args.set("connection_id", connection_id);
+            args.set("plugin_id", plugin_id);
+            Box::new(SimpleError(
+                localizer.t_args("cli-error-connector-not-installed", &args),
+            ))
+        }
         other => Box::new(SimpleError(other.to_string())),
     }
 }
@@ -245,10 +291,18 @@ pub fn localize_config_error(err: ConfigError, localizer: &Localizer) -> Box<dyn
         ConfigError::MissingPassphrase => {
             Box::new(SimpleError(localizer.t("cli-error-missing-passphrase")))
         }
+        ConfigError::PlaintextSecretRejected { .. } => {
+            let mut args = FluentArgs::new();
+            args.set("reason", err.to_string());
+            Box::new(SimpleError(
+                localizer.t_args("cli-error-plaintext-secret", &args),
+            ))
+        }
         ConfigError::InvalidConfig { .. }
         | ConfigError::TomlParse { .. }
         | ConfigError::UnsupportedSchemaVersion { .. }
-        | ConfigError::InvalidId { .. } => {
+        | ConfigError::InvalidId { .. }
+        | ConfigError::InvalidSecretRef { .. } => {
             let mut args = FluentArgs::new();
             args.set("reason", err.to_string());
             Box::new(SimpleError(
@@ -300,4 +354,96 @@ pub fn format_severity(sev: Severity, localizer: &Localizer) -> String {
 pub fn print_json<T: Serialize>(value: &T) -> Result<(), Box<dyn Error>> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use ads_app::{AppError, ConfigError, Localizer, SecretVaultError};
+
+    use super::{localize_and_emit_app_hint, localize_config_error};
+
+    #[test]
+    fn localizes_all_connection_and_vault_errors_with_english_fluent_keys() {
+        let localizer = Localizer::from_lang_arg("en");
+
+        let cfg_plaintext = localize_config_error(
+            ConfigError::PlaintextSecretRejected {
+                field: String::from("secrets.password"),
+                reason: String::from("must use a typed reference"),
+            },
+            &localizer,
+        );
+        assert!(cfg_plaintext.to_string().contains("Plaintext secret rejected:"));
+        assert!(cfg_plaintext.to_string().contains("secrets.password"));
+
+        let cfg_invalid_ref = localize_config_error(
+            ConfigError::InvalidSecretRef {
+                raw: String::from("vault:bad..key"),
+                reason: String::from("invalid key"),
+            },
+            &localizer,
+        );
+        assert!(cfg_invalid_ref.to_string().contains("Configuration error:"));
+
+        let cred_req = localize_and_emit_app_hint(
+            AppError::CredentialRequired {
+                reference: String::from("vault:db_pass"),
+                reason: String::from("no TTY"),
+            },
+            &localizer,
+        );
+        assert!(cred_req.to_string().contains("Credential required:"));
+        assert!(cred_req.to_string().contains("no TTY"));
+
+        let app_plaintext = localize_and_emit_app_hint(
+            AppError::PlaintextSecretRejected {
+                field: String::from("config.url"),
+                reason: String::from("embedded credentials"),
+            },
+            &localizer,
+        );
+        assert!(app_plaintext.to_string().contains("Plaintext secret rejected:"));
+
+        let ephemeral = localize_and_emit_app_hint(
+            AppError::Vault(SecretVaultError::EphemeralKeyForbidden),
+            &localizer,
+        );
+        assert!(ephemeral.to_string().contains("ephemeral key"));
+
+        let mismatch = localize_and_emit_app_hint(
+            AppError::Vault(SecretVaultError::KeyMismatch {
+                expected_key_id: [1u8; 32],
+                actual_key_id: [2u8; 32],
+            }),
+            &localizer,
+        );
+        assert!(mismatch.to_string().contains("Master key mismatch"));
+
+        let secret_missing = localize_and_emit_app_hint(
+            AppError::SecretNotFound {
+                key: String::from("pg_pass"),
+            },
+            &localizer,
+        );
+        assert!(secret_missing.to_string().contains("pg_pass"));
+        assert!(secret_missing.to_string().contains("secrets/vault.enc"));
+
+        let conn_missing = localize_and_emit_app_hint(
+            AppError::ConnectionNotFound {
+                id: String::from("pg1"),
+            },
+            &localizer,
+        );
+        assert!(conn_missing.to_string().contains("pg1"));
+
+        let connector_missing = localize_and_emit_app_hint(
+            AppError::ConnectorNotInstalled {
+                connection_id: String::from("pg1"),
+                plugin_id: String::from("org.angryscan.postgres"),
+            },
+            &localizer,
+        );
+        assert!(connector_missing.to_string().contains("org.angryscan.postgres"));
+        assert!(connector_missing.to_string().contains("pg1"));
+    }
 }
