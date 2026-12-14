@@ -314,8 +314,12 @@ mod tests {
     fn preserves_file_and_stdin_uris_byte_for_byte() {
         let cases = [
             "file:///tmp/report?v=1#tag@corp.csv",
+            "file:///tmp/report?2026#1@corp.txt",
+            "file:///var/data/a%20b?password=1#token=2",
             "FILE:///tmp/p@ss/secret?password=123#token=abc",
             "file://localhost/tmp/file%20name@1.txt",
+            "file://fileserver/share/dir/report?v=1#tag@corp.xlsx",
+            "FILE:////server/share/user@pass/secret?token=1.csv",
             "stdin://-",
             "STDIN://-",
             "stdin://custom@stream?password=1#token=2",
@@ -379,6 +383,10 @@ mod tests {
             "https://git.example/repo.git"
         );
         assert!(uri_has_embedded_credentials(token_user));
+
+        let amqp = "amqp://user:a@b:c@d@broker.local/%2fvhost";
+        assert_eq!(sanitize_uri(amqp).as_ref(), "amqp://broker.local/%2fvhost");
+        assert!(uri_has_embedded_credentials(amqp));
     }
 
     #[test]
@@ -463,6 +471,13 @@ mod tests {
         );
         assert!(dsn_has_embedded_credentials(azure));
 
+        let azure_sb = "Endpoint=sb://ns.servicebus.windows.net/;SharedAccessKeyName=Root;SharedAccessKey=AbCd+123/==";
+        assert_eq!(
+            sanitize_connection_string(azure_sb).as_ref(),
+            "Endpoint=sb://ns.servicebus.windows.net/;SharedAccessKeyName=Root;SharedAccessKey=[REDACTED]"
+        );
+        assert!(dsn_has_embedded_credentials(azure_sb));
+
         let edge_dsns = [
             (
                 "host=db password=;user=u",
@@ -477,6 +492,10 @@ mod tests {
             (
                 "host=сервер password='па роль' user=юзер",
                 "host=сервер password='[REDACTED]' user=юзер",
+            ),
+            (
+                r"host=db password='a\😀b' user=u",
+                "host=db password='[REDACTED]' user=u",
             ),
         ];
         for (input, expected) in edge_dsns {
