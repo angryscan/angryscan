@@ -175,7 +175,6 @@ mod tests {
             plaintext_msg,
             "plaintext secret rejected in 'secrets.api_token': value must use a typed SecretRef"
         );
-        assert!(!plaintext_msg.contains("super-secret-value"));
 
         let conn_not_found = AppError::ConnectionNotFound {
             id: String::from("prod-postgres"),
