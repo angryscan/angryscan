@@ -1708,3 +1708,743 @@ fn facade_resume_and_cli_resume_completes_paused_scan() {
     assert_eq!(resumed_json["scan_ulid"], ulid);
     assert_eq!(resumed_json["status"], "Completed");
 }
+
+const CARD_PAN_YAML: &str = r#"key: "card.pan"
+version: "1.0.0"
+severity: "critical"
+category: "finance"
+jurisdiction: "global"
+tags: ["pci", "card"]
+pattern: '\d{4}[ -]?\d{4}[ -]?\d{4}[ -]?\d{4}'
+boundary: "Digit"
+normalizer: "DigitsOnly"
+normalizer_version: 1
+validators:
+  - "NotDegenerate"
+  - "Luhn"
+scoring:
+  prior: -0.5
+  report_threshold: 0.70
+  pattern_llr: 1.5
+  field_weights:
+    pan: 3.0
+  context_weights:
+    card: 1.5
+  left_ctx: 48
+  right_ctx: 48
+mask_default:
+  strategy: "PreserveFormat"
+  keep_first: 4
+  keep_last: 4
+  mask_char: "*"
+tests:
+  tp:
+    - text: "card 4276 3800 1234 5679 here"
+      field: "pan"
+  fp:
+    - text: "not valid 4276 3800 1234 5670"
+"#;
+
+#[test]
+fn scan_stall_timeout_zero_canonical_status_and_job_trigger() {
+    let help = run_cli(&["scan", "--help"]);
+    assert!(help.status.success());
+    let help_stdout = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        help_stdout.contains("0 disables stall watchdog"),
+        "expected stall-timeout help to mention '0 disables stall watchdog', got: {help_stdout}"
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let inn_fix = build_pack_fixture(tmp.path(), "inn", "ads.inn", INN_YAML, "ru.inn.12");
+    let ws = setup_workspace_with_packs(tmp.path(), &[("inn.adspack", &inn_fix)]);
+
+    let corpus = tmp.path().join("stall_corpus");
+    write_file(&corpus.join("a.txt"), "ИНН 500100732259\n".as_bytes());
+
+    let prof_path = tmp.path().join("stall_60_prof.toml");
+    write_file(
+        &prof_path,
+        b"schema_version = 1\nid = \"stall_60\"\nstall_timeout_secs = 60\n",
+    );
+    let job_path = tmp.path().join("nightly_stall.toml");
+    write_file(
+        &job_path,
+        format!(
+            "schema_version = 1\nid = \"nightly_job\"\ntargets = [\"{}\"]\nprofile = \"{}\"\n",
+            corpus.display(),
+            prof_path.display()
+        )
+        .as_bytes(),
+    );
+
+    let scan = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "scan",
+        "--job",
+        job_path.to_str().unwrap(),
+        "--stall-timeout",
+        "0",
+    ]);
+    assert!(
+        scan.status.success(),
+        "scan with --stall-timeout 0 failed: {}",
+        String::from_utf8_lossy(&scan.stderr)
+    );
+    let scan_json: Value = serde_json::from_slice(&scan.stdout).unwrap();
+    assert_eq!(scan_json["status"], "Completed");
+    assert!(
+        scan_json["distinct_values"].is_u64(),
+        "expected distinct_values in scan summary JSON: {scan_json}"
+    );
+
+    let ulid = scan_json["scan_ulid"].as_str().unwrap();
+    let spec_raw = fs::read_to_string(ws.join("scans").join(ulid).join("scan_spec.json")).unwrap();
+    let spec_json: Value = serde_json::from_str(&spec_raw).unwrap();
+    assert_eq!(spec_json["object_stall_timeout_secs"], 0);
+    assert_eq!(spec_json["job_id"], "nightly_job");
+    assert_eq!(spec_json["trigger"], "Cli");
+
+    // Canonical serde JSON for Paused state (`{"Paused":{"epoch":0}}`)
+    #[cfg(unix)]
+    {
+        let slow_corpus = tmp.path().join("slow_pause_corpus");
+        let filler =
+            "normal non-sensitive corporate log line without identifiers 12345\n".repeat(8000);
+        for idx in 0..48 {
+            let content = format!("ИНН 500100732259\n{filler}");
+            write_file(
+                &slow_corpus.join(format!("doc_{idx:03}.txt")),
+                content.as_bytes(),
+            );
+        }
+
+        let child = Command::new(angryscan_bin())
+            .args([
+                "--workspace",
+                ws.to_str().unwrap(),
+                "--json",
+                "scan",
+                slow_corpus.to_str().unwrap(),
+                "--threads",
+                "1",
+                "--memory-profile",
+                "quiet",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn scan");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut entered_running = false;
+        while std::time::Instant::now() < deadline {
+            if let Ok(entries) = fs::read_dir(ws.join("scans")) {
+                for entry in entries.flatten() {
+                    let meta_path = entry.path().join("meta.json");
+                    if let Ok(raw) = fs::read_to_string(&meta_path)
+                        && let Ok(val) = serde_json::from_str::<Value>(&raw)
+                        && val["status"] == "Running"
+                    {
+                        entered_running = true;
+                        break;
+                    }
+                }
+            }
+            if entered_running {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(entered_running, "scan never entered Running state");
+
+        let kill_status = Command::new("kill")
+            .args(["-INT", &child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(kill_status.success());
+
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(130));
+        let paused_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            paused_json["status"],
+            serde_json::json!({ "Paused": { "epoch": 0 } }),
+            "expected canonical serde Paused status, got: {paused_json}"
+        );
+    }
+}
+
+#[test]
+fn scans_lightweight_without_passphrase_and_reconciles_crashed_running() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Empty workspace without `scans/` directory must not fail `scans list`
+    let empty_ws = tmp.path().join("empty_ws");
+    fs::create_dir_all(&empty_ws).unwrap();
+    let empty_list = run_cli(&[
+        "--workspace",
+        empty_ws.to_str().unwrap(),
+        "scans",
+        "list",
+        "--json",
+    ]);
+    assert!(
+        empty_list.status.success(),
+        "scans list on empty workspace failed: {}",
+        String::from_utf8_lossy(&empty_list.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&empty_list.stdout).unwrap(),
+        serde_json::json!([])
+    );
+
+    // 2. Populated workspace switched to `key_provider = "passphrase"` (without ADS_PASSPHRASE)
+    let inn_fix = build_pack_fixture(tmp.path(), "inn", "ads.inn", INN_YAML, "ru.inn.12");
+    let ws = setup_workspace_with_packs(tmp.path(), &[("inn.adspack", &inn_fix)]);
+    let data = tmp.path().join("scan_data");
+    write_file(&data.join("a.txt"), "ИНН 500100732259\n".as_bytes());
+
+    let s1 = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "scan",
+        data.to_str().unwrap(),
+    ]);
+    assert!(s1.status.success());
+    let u1 = serde_json::from_slice::<Value>(&s1.stdout).unwrap()["scan_ulid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    write_file(&data.join("b.txt"), "ИНН 500100732259\n".as_bytes());
+    let s2 = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "scan",
+        data.to_str().unwrap(),
+    ]);
+    assert!(s2.status.success());
+    let u2 = serde_json::from_slice::<Value>(&s2.stdout).unwrap()["scan_ulid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Create a crashed Running scan (lock released) and a terminal Failed scan
+    let facade_ws = Workspace::open(WorkspaceOpenOptions::portable(&ws)).unwrap();
+    let crashed_ulid = "01ARZ3NDEKTSV4RRFFQ69CRASH1";
+    let crashed_store = ScanStore::create(
+        facade_ws.paths().data_dir(),
+        ads_store::ScanStoreConfig {
+            scan_ulid: Some(String::from(crashed_ulid)),
+            started_at_ns: 1_700_000_000,
+            key_id: *facade_ws.active_key_id(),
+            plan_fingerprint: facade_ws.plan_fingerprint(),
+            read_plan: ads_app::ReadPlan::Full,
+            scan_profile: facade_ws.active_profile().id,
+            include_raw_values: false,
+            distinct_spill_threshold_bytes: 0,
+            detector_manifest: ads_app::detector_manifest_from_plan(&facade_ws.plan()),
+            untrusted_packs_allowed: false,
+            untrusted_pack_ids: Vec::new(),
+            targets: vec![data.display().to_string()],
+            job_id: None,
+            trigger: ads_app::ScanTrigger::Cli,
+        },
+        std::sync::Arc::clone(facade_ws.governor()),
+    )
+    .unwrap();
+    drop(crashed_store);
+
+    let failed_ulid = "01ARZ3NDEKTSV4RRFFQ69FAILD1";
+    let failed_store = ScanStore::create(
+        facade_ws.paths().data_dir(),
+        ads_store::ScanStoreConfig {
+            scan_ulid: Some(String::from(failed_ulid)),
+            started_at_ns: 1_700_000_001,
+            key_id: *facade_ws.active_key_id(),
+            plan_fingerprint: facade_ws.plan_fingerprint(),
+            read_plan: ads_app::ReadPlan::Full,
+            scan_profile: facade_ws.active_profile().id,
+            include_raw_values: false,
+            distinct_spill_threshold_bytes: 0,
+            detector_manifest: ads_app::detector_manifest_from_plan(&facade_ws.plan()),
+            untrusted_packs_allowed: false,
+            untrusted_pack_ids: Vec::new(),
+            targets: vec![data.display().to_string()],
+            job_id: None,
+            trigger: ads_app::ScanTrigger::Cli,
+        },
+        std::sync::Arc::clone(facade_ws.governor()),
+    )
+    .unwrap();
+    failed_store
+        .record_state_transition_at(ScanLifecycleState::Failed, 1_700_000_002)
+        .unwrap();
+    drop(failed_store);
+    drop(facade_ws);
+
+    // Force index rebuild + reconciliation and switch workspace to passphrase mode
+    let _ = fs::remove_file(ws.join("scans/index.json"));
+    let store = WorkspaceStore::portable(&ws);
+    let mut cfg = store.load_or_default_config().unwrap();
+    cfg.key_provider = ads_config::KeyProviderSetting::Passphrase { meta_path: None };
+    store.save_config(&cfg).unwrap();
+
+    // Ensure ADS_PASSPHRASE is not set
+    let list = run_cli_with_env(
+        &[
+            "--workspace",
+            ws.to_str().unwrap(),
+            "scans",
+            "list",
+            "--json",
+        ],
+        &[("ADS_PASSPHRASE", "")],
+    );
+    assert!(
+        list.status.success(),
+        "scans list with passphrase provider must not prompt/fail: {}",
+        String::from_utf8_lossy(&list.stderr)
+    );
+    let entries: Vec<Value> = serde_json::from_slice(&list.stdout).unwrap();
+    let crashed_entry = entries
+        .iter()
+        .find(|e| e["scan_ulid"] == crashed_ulid)
+        .expect("crashed entry present");
+    assert_eq!(
+        crashed_entry["status"],
+        serde_json::json!({ "Interrupted": { "epoch": 0 } })
+    );
+    let failed_entry = entries
+        .iter()
+        .find(|e| e["scan_ulid"] == failed_ulid)
+        .expect("failed entry present");
+    assert_eq!(failed_entry["status"], "Failed");
+
+    let show = run_cli_with_env(
+        &[
+            "--workspace",
+            ws.to_str().unwrap(),
+            "scans",
+            "show",
+            &u1,
+            "--json",
+        ],
+        &[("ADS_PASSPHRASE", "")],
+    );
+    assert!(
+        show.status.success(),
+        "scans show failed: {}",
+        String::from_utf8_lossy(&show.stderr)
+    );
+
+    let diff = run_cli_with_env(
+        &[
+            "--workspace",
+            ws.to_str().unwrap(),
+            "scans",
+            "diff",
+            &u1,
+            &u2,
+            "--json",
+        ],
+        &[("ADS_PASSPHRASE", "")],
+    );
+    assert!(
+        diff.status.success(),
+        "scans diff failed: {}",
+        String::from_utf8_lossy(&diff.stderr)
+    );
+
+    let del = run_cli_with_env(
+        &[
+            "--workspace",
+            ws.to_str().unwrap(),
+            "scans",
+            "delete",
+            crashed_ulid,
+            "--json",
+        ],
+        &[("ADS_PASSPHRASE", "")],
+    );
+    assert!(
+        del.status.success(),
+        "scans delete failed: {}",
+        String::from_utf8_lossy(&del.stderr)
+    );
+    let del_missing = run_cli_with_env(
+        &[
+            "--workspace",
+            ws.to_str().unwrap(),
+            "scans",
+            "delete",
+            crashed_ulid,
+        ],
+        &[("ADS_PASSPHRASE", "")],
+    );
+    assert_eq!(del_missing.status.code(), Some(1));
+}
+
+#[test]
+fn reveal_symmetric_object_and_uri_and_not_found_errors() {
+    assert!(
+        Cli::try_parse_from([
+            "angryscan",
+            "reveal",
+            "--scan",
+            "01J00000000000000000000000"
+        ])
+        .is_err(),
+        "reveal without --object or --uri must fail clap"
+    );
+    assert!(
+        Cli::try_parse_from([
+            "angryscan",
+            "reveal",
+            "--scan",
+            "01J00000000000000000000000",
+            "--object",
+            "1",
+            "--uri",
+            "file:///tmp/a.txt"
+        ])
+        .is_err(),
+        "reveal with both --object and --uri must fail clap"
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let inn_fix = build_pack_fixture(tmp.path(), "inn", "ads.inn", INN_YAML, "ru.inn.12");
+    let ws = setup_workspace_with_packs(tmp.path(), &[("inn.adspack", &inn_fix)]);
+
+    let data = tmp.path().join("rev_sym");
+    let target_file = data.join("pair.txt");
+    let prefix_sibling_file = data.join("pair.txt.bak");
+    write_file(&target_file, "ИНН 500100732259\n".as_bytes());
+    write_file(&prefix_sibling_file, "ИНН 500100732259\n".as_bytes());
+
+    let scan = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "scan",
+        data.to_str().unwrap(),
+    ]);
+    assert!(scan.status.success());
+    let ulid = serde_json::from_slice::<Value>(&scan.stdout).unwrap()["scan_ulid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 1. --uri file:///... resolves exact URI (does not confuse pair.txt with pair.txt.bak)
+    let abs_target = std::path::absolute(&target_file).unwrap();
+    let file_uri = format!("file://{}", abs_target.to_string_lossy().replace('\\', "/"));
+    let abs_sibling = std::path::absolute(&prefix_sibling_file).unwrap();
+    let sibling_uri = format!(
+        "file://{}",
+        abs_sibling.to_string_lossy().replace('\\', "/")
+    );
+
+    let by_uri = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "reveal",
+        "--scan",
+        &ulid,
+        "--uri",
+        &file_uri,
+    ]);
+    assert!(
+        by_uri.status.success(),
+        "reveal --uri failed: {}",
+        String::from_utf8_lossy(&by_uri.stderr)
+    );
+    let by_uri_json: Value = serde_json::from_slice(&by_uri.stdout).unwrap();
+    let target_id = by_uri_json["object_id"].as_u64().unwrap();
+    assert_eq!(by_uri_json["findings"][0]["matched_value"], "500100732259");
+
+    let by_sibling_uri = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "reveal",
+        "--scan",
+        &ulid,
+        "--uri",
+        &sibling_uri,
+    ]);
+    assert!(
+        by_sibling_uri.status.success(),
+        "reveal --uri sibling failed: {}",
+        String::from_utf8_lossy(&by_sibling_uri.stderr)
+    );
+    let by_sibling_json: Value = serde_json::from_slice(&by_sibling_uri.stdout).unwrap();
+    let sibling_id = by_sibling_json["object_id"].as_u64().unwrap();
+    assert_ne!(
+        target_id, sibling_id,
+        "exact URI lookup must distinguish pair.txt from pair.txt.bak"
+    );
+
+    // 2. --object <target_id> succeeds with identical result
+    let target_id_str = target_id.to_string();
+    let by_id = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "reveal",
+        "--scan",
+        &ulid,
+        "--object",
+        &target_id_str,
+    ]);
+    assert!(
+        by_id.status.success(),
+        "reveal --object failed: {}",
+        String::from_utf8_lossy(&by_id.stderr)
+    );
+    let by_id_json: Value = serde_json::from_slice(&by_id.stdout).unwrap();
+    assert_eq!(by_id_json["object_id"], target_id);
+    assert_eq!(by_id_json["findings"][0]["matched_value"], "500100732259");
+
+    // 3. --uri with bare path (without file://) also matches canonical URI
+    let by_bare = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "reveal",
+        "--scan",
+        &ulid,
+        "--uri",
+        abs_target.to_str().unwrap(),
+    ]);
+    assert!(
+        by_bare.status.success(),
+        "reveal --uri bare path failed: {}",
+        String::from_utf8_lossy(&by_bare.stderr)
+    );
+    let by_bare_json: Value = serde_json::from_slice(&by_bare.stdout).unwrap();
+    assert_eq!(by_bare_json["object_id"], target_id);
+
+    // 4. Nonexistent --object 999999 returns exit code 1 (ObjectNotFound)
+    let missing_obj = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "reveal",
+        "--scan",
+        &ulid,
+        "--object",
+        "999999",
+    ]);
+    assert_eq!(missing_obj.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&missing_obj.stderr).contains("not found"),
+        "stderr: {}",
+        String::from_utf8_lossy(&missing_obj.stderr)
+    );
+
+    // 5. Nonexistent --uri file:///no/such/file and empty --uri "" return exit code 1 (ObjectNotFound)
+    let missing_uri = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "reveal",
+        "--scan",
+        &ulid,
+        "--uri",
+        "file:///no/such/file",
+    ]);
+    assert_eq!(missing_uri.status.code(), Some(1));
+    let missing_uri_stderr = String::from_utf8_lossy(&missing_uri.stderr);
+    assert!(
+        missing_uri_stderr.contains("not found"),
+        "stderr: {missing_uri_stderr}"
+    );
+    assert!(
+        missing_uri_stderr.contains("file:///no/such/file"),
+        "expected missing URI in stderr, got: {missing_uri_stderr}"
+    );
+
+    let empty_uri = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "reveal",
+        "--scan",
+        &ulid,
+        "--uri",
+        "",
+    ]);
+    assert_eq!(empty_uri.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&empty_uri.stderr).contains("not found"),
+        "stderr: {}",
+        String::from_utf8_lossy(&empty_uri.stderr)
+    );
+}
+
+#[test]
+fn mask_dry_run_hardlink_mask_char_preserve_format_and_redact_label() {
+    let tmp = TempDir::new().unwrap();
+    let card_fix = build_pack_fixture(tmp.path(), "card", "ads.card", CARD_PAN_YAML, "card.pan");
+    let inn_fix = build_pack_fixture(tmp.path(), "inn", "ads.inn", INN_YAML, "ru.inn.12");
+    let ws = setup_workspace_with_packs(
+        tmp.path(),
+        &[("card.adspack", &card_fix), ("inn.adspack", &inn_fix)],
+    );
+
+    // 1. Hardlink test: --in-place rejects nlink > 1, while --dry-run succeeds without touching file or WAL
+    let hl_dir = tmp.path().join("hl_data");
+    let hl_orig = hl_dir.join("orig.txt");
+    let hl_link_dir = tmp.path().join("hl_links");
+    fs::create_dir_all(&hl_link_dir).unwrap();
+    let hl_link = hl_link_dir.join("link.txt");
+    let hl_bytes = b"card 4276 3800 1234 5679 here\n";
+    write_file(&hl_orig, hl_bytes);
+    fs::hard_link(&hl_orig, &hl_link).unwrap();
+
+    let hl_scan = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "scan",
+        hl_orig.to_str().unwrap(),
+    ]);
+    assert!(hl_scan.status.success());
+    let hl_ulid = serde_json::from_slice::<Value>(&hl_scan.stdout).unwrap()["scan_ulid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let hl_inplace = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "mask",
+        "--scan",
+        &hl_ulid,
+        "--in-place",
+    ]);
+    assert_eq!(hl_inplace.status.code(), Some(1));
+    let hl_inplace_json: Value = serde_json::from_slice(&hl_inplace.stdout).unwrap();
+    assert_eq!(
+        hl_inplace_json["objects"][0]["status"],
+        "aborted_multiply_linked"
+    );
+
+    let hl_dry = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "mask",
+        "--scan",
+        &hl_ulid,
+        "--dry-run",
+    ]);
+    assert!(
+        hl_dry.status.success(),
+        "mask --dry-run on hardlinked file failed: {}",
+        String::from_utf8_lossy(&hl_dry.stderr)
+    );
+    let hl_dry_json: Value = serde_json::from_slice(&hl_dry.stdout).unwrap();
+    assert_eq!(hl_dry_json["masked_objects"], 1);
+    assert_eq!(hl_dry_json["remediation_events_recorded"], 0);
+    assert_eq!(fs::read(&hl_orig).unwrap(), hl_bytes);
+
+    let wal_path = ws.join("scans").join(&hl_ulid).join("ledger/wal.seg");
+    let remediation_count = replay_wal_readonly(&wal_path)
+        .unwrap()
+        .records
+        .iter()
+        .filter(|rec| matches!(rec, WalRecord::RemediationEvent { .. }))
+        .count();
+    assert_eq!(remediation_count, 0);
+
+    // 2. --mask-char '#' without --mask-strategy preserves PreserveFormat on card.pan
+    let data = tmp.path().join("mask_opts_data");
+    let src_file = data.join("mixed.txt");
+    write_file(
+        &src_file,
+        "card 4276 3800 1234 5679 and ИНН 500100732259\n".as_bytes(),
+    );
+    let scan = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "scan",
+        src_file.to_str().unwrap(),
+    ]);
+    assert!(scan.status.success());
+    let ulid = serde_json::from_slice::<Value>(&scan.stdout).unwrap()["scan_ulid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let dry_hash = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "mask",
+        "--scan",
+        &ulid,
+        "--dry-run",
+        "--mask-char",
+        "#",
+    ]);
+    assert!(dry_hash.status.success());
+    let dry_hash_json: Value = serde_json::from_slice(&dry_hash.stdout).unwrap();
+    assert_eq!(dry_hash_json["masked_objects"], 1);
+    assert_eq!(dry_hash_json["total_replaced"], 2);
+
+    let out_hash = tmp.path().join("masked_hash.txt");
+    let mask_hash = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "mask",
+        "--scan",
+        &ulid,
+        "--object",
+        "1",
+        "--out",
+        out_hash.to_str().unwrap(),
+        "--mask-char",
+        "#",
+    ]);
+    assert!(
+        mask_hash.status.success(),
+        "mask --out --mask-char '#' failed: {}",
+        String::from_utf8_lossy(&mask_hash.stderr)
+    );
+    let out_hash_str = fs::read_to_string(&out_hash).unwrap();
+    assert_eq!(
+        out_hash_str,
+        "card 4276 #### #### 5679 and ИНН ########2259\n"
+    );
+
+    // 3. --mask-strategy redact-label replaces card.pan with [CARD_PAN] and ru.inn.12 with [RU_INN_12]
+    let out_label = tmp.path().join("masked_label.txt");
+    let mask_label = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "mask",
+        "--scan",
+        &ulid,
+        "--object",
+        "1",
+        "--out",
+        out_label.to_str().unwrap(),
+        "--mask-strategy",
+        "redact-label",
+    ]);
+    assert!(
+        mask_label.status.success(),
+        "mask --out --mask-strategy redact-label failed: {}",
+        String::from_utf8_lossy(&mask_label.stderr)
+    );
+    let out_label_str = fs::read_to_string(&out_label).unwrap();
+    assert_eq!(out_label_str, "card [CARD_PAN] and ИНН [RU_INN_12]\n");
+}

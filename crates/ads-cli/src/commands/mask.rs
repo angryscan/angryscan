@@ -24,7 +24,7 @@ pub enum MaskStrategyArg {
     /// Preserve leading and trailing characters while masking the middle.
     #[value(name = "keep-edges")]
     KeepEdges,
-    /// Redact the matched value with mask characters.
+    /// Replace the matched value with a canonical detector label such as `[CARD_PAN]`.
     #[value(name = "redact-label")]
     RedactLabel,
 }
@@ -210,8 +210,9 @@ fn build_mask_config(
     let strategy = strategy?;
     let ch = mask_char.unwrap_or('*');
     Some(match strategy {
-        MaskStrategyArg::Full | MaskStrategyArg::RedactLabel => MaskConfig::redact(ch),
+        MaskStrategyArg::Full => MaskConfig::redact(ch),
         MaskStrategyArg::KeepEdges => MaskConfig::preserve_format(2, 2, ch),
+        MaskStrategyArg::RedactLabel => MaskConfig::redact_label(),
     })
 }
 

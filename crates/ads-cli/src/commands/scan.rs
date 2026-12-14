@@ -98,7 +98,7 @@ pub struct ScanArgs {
     #[arg(long, value_name = "SCAN_ULID", conflicts_with_all = ["resume", "incremental"])]
     pub incremental_from: Option<String>,
 
-    /// Per-object progress stall watchdog timeout in seconds (`0` disables).
+    /// Per-object progress stall watchdog timeout in seconds (0 disables stall watchdog).
     #[arg(long, value_name = "SECONDS")]
     pub stall_timeout: Option<u64>,
 
@@ -134,7 +134,7 @@ pub struct ScanArgs {
 #[derive(Debug, Serialize)]
 struct ScanSummaryJson<'a> {
     scan_ulid: Option<&'a str>,
-    status: String,
+    status: ScanLifecycleState,
     affected_objects: u64,
     clean_objects: u64,
     skipped_objects: u64,
@@ -321,6 +321,8 @@ fn run_new_scan(
         object_stall_timeout: map_stall_timeout(args.stall_timeout),
         incremental,
         cpu_threads: map_threads(args.threads),
+        job_id: job.map(|j| j.id.clone()),
+        trigger: ads_app::ScanTrigger::Cli,
         ..StartScanOptions::default()
     };
 
@@ -507,7 +509,7 @@ fn print_scan_outcome(
     if json {
         let payload = ScanSummaryJson {
             scan_ulid: outcome.scan_ulid.as_deref(),
-            status: format!("{:?}", outcome.final_state),
+            status: outcome.final_state,
             affected_objects: outcome.summary.affected_objects,
             clean_objects: outcome.summary.clean_objects,
             skipped_objects: outcome.summary.skipped_objects,
