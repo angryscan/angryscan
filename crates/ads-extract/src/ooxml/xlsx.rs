@@ -8,7 +8,7 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
-use ads_mem::{BufferLease, LeaseOutcome};
+use ads_mem::{BufferLease, LeaseOutcome, MemoryProfile};
 use ads_sink::{SkipReason, StructuralUnit};
 use ads_types::LocatorSegment;
 use quick_xml::events::{BytesStart, Event};
@@ -16,7 +16,7 @@ use quick_xml::reader::Reader;
 
 use super::{classify_quota_xml_error, has_xml_ext};
 use crate::archive::{CONTAINER_PROBE_PRIORITY, ContainerQuotaState};
-use crate::context::ExtractContext;
+use crate::context::{CpuThreadPermit, ExtractContext};
 use crate::contracts::{
     ExtractError, ExtractEvent, ExtractOutcome, ExtractorCapabilities, ExtractorTier,
     FormatExtractor, OwnedRecordField, ProbeMatch,
@@ -628,8 +628,41 @@ impl FormatExtractor for XlsxExtractor {
             (fs.total_budget / denom).max(fs.window_size)
         });
 
-        let cpu_threads = ctx.governor.plan().cpu_threads;
-        if selected_sheets.len() >= 2 && cpu_threads >= 2 {
+        let effective_max_threads = if matches!(
+            ctx.governor.plan().profile,
+            MemoryProfile::Quiet | MemoryProfile::EmbeddedUdf { .. }
+        ) {
+            0
+        } else {
+            ctx.max_cpu_threads
+        };
+
+        let permits = if selected_sheets.len() >= 2 && effective_max_threads >= 2 {
+            let wanted = selected_sheets
+                .len()
+                .min(effective_max_threads)
+                .min(MAX_PARALLEL_XLSX_WORKERS);
+            ctx.cpu_thread_limiter
+                .as_ref()
+                .map(|limiter| limiter.try_acquire_up_to_capped(wanted, effective_max_threads))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        if permits.is_empty() {
+            let seq_truncated = extract_xlsx_sheets_sequential(
+                archive,
+                &selected_sheets,
+                &sst,
+                quota,
+                ctx,
+                per_sheet_cap,
+                total_u64,
+                emitter,
+            )?;
+            estimated |= seq_truncated;
+        } else {
             let parallel_truncated = extract_xlsx_sheets_parallel(
                 archive,
                 &selected_sheets,
@@ -637,36 +670,10 @@ impl FormatExtractor for XlsxExtractor {
                 quota,
                 ctx,
                 per_sheet_cap,
-                cpu_threads,
+                permits,
                 emitter,
             )?;
             estimated |= parallel_truncated;
-        } else {
-            let abort = AtomicBool::new(false);
-            for (idx, sheet) in selected_sheets.iter().enumerate() {
-                let SheetExtractOutcome::Done { truncated } = extract_single_xlsx_sheet(
-                    archive,
-                    sheet,
-                    &sst,
-                    quota,
-                    ctx,
-                    per_sheet_cap,
-                    &abort,
-                    &mut |batch| emitter.emit(ExtractEvent::RecordBatch { fields: batch }),
-                )?
-                else {
-                    return Err(ExtractError::Cancelled);
-                };
-                estimated |= truncated;
-                emitter.emit(ExtractEvent::Progress {
-                    scanned_bytes_delta: sheet.compressed_size,
-                    structural: Some((
-                        StructuralUnit::Sheets,
-                        u64::try_from(idx + 1).unwrap_or(u64::MAX),
-                        Some(total_u64),
-                    )),
-                })?;
-            }
         }
 
         if !estimated {
@@ -1379,6 +1386,46 @@ enum SheetExtractOutcome {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn extract_xlsx_sheets_sequential(
+    archive: &ZipArchive,
+    sheets: &[SheetTarget],
+    sst: &SharedStringTable,
+    quota: &ContainerQuotaState,
+    ctx: &ExtractContext<'_>,
+    per_sheet_cap: Option<u64>,
+    total_u64: u64,
+    emitter: &mut AttemptEmitter<'_>,
+) -> Result<bool, ExtractError> {
+    let mut any_truncated = false;
+    let abort = AtomicBool::new(false);
+    for (idx, sheet) in sheets.iter().enumerate() {
+        let SheetExtractOutcome::Done { truncated } = extract_single_xlsx_sheet(
+            archive,
+            sheet,
+            sst,
+            quota,
+            ctx,
+            per_sheet_cap,
+            &abort,
+            &mut |batch| emitter.emit(ExtractEvent::RecordBatch { fields: batch }),
+        )?
+        else {
+            return Err(ExtractError::Cancelled);
+        };
+        any_truncated |= truncated;
+        emitter.emit(ExtractEvent::Progress {
+            scanned_bytes_delta: sheet.compressed_size,
+            structural: Some((
+                StructuralUnit::Sheets,
+                u64::try_from(idx + 1).unwrap_or(u64::MAX),
+                Some(total_u64),
+            )),
+        })?;
+    }
+    Ok(any_truncated)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn extract_xlsx_sheets_parallel(
     archive: &ZipArchive,
     sheets: &[SheetTarget],
@@ -1386,10 +1433,9 @@ fn extract_xlsx_sheets_parallel(
     quota: &ContainerQuotaState,
     ctx: &ExtractContext<'_>,
     per_sheet_cap: Option<u64>,
-    cpu_threads: usize,
+    permits: Vec<CpuThreadPermit<'_>>,
     emitter: &mut AttemptEmitter<'_>,
 ) -> Result<bool, ExtractError> {
-    let worker_count = sheets.len().min(cpu_threads).min(MAX_PARALLEL_XLSX_WORKERS);
     let next_idx = AtomicUsize::new(0);
     let abort = AtomicBool::new(false);
     let total_u64 = u64::try_from(sheets.len()).unwrap_or(u64::MAX);
@@ -1400,11 +1446,12 @@ fn extract_xlsx_sheets_parallel(
     let mut first_err: Option<ExtractError> = None;
 
     std::thread::scope(|scope| {
-        for _ in 0..worker_count {
+        for permit in permits {
             let tx_w = tx.clone();
             let next_ref = &next_idx;
             let abort_ref = &abort;
             scope.spawn(move || {
+                let _permit = permit;
                 loop {
                     if abort_ref.load(Ordering::Relaxed) {
                         break;

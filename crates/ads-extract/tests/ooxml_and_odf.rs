@@ -13,8 +13,8 @@ use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use ads_extract::{
-    AttemptEmitter, DEFAULT_SEQUENTIAL_REPLAY_CAP, DocxExtractor, ExtractContext, ExtractError,
-    ExtractEvent, ExtractInput, ExtractOutcome, ExtractRouteOutcome, ExtractSink,
+    AttemptEmitter, CpuThreadLimiter, DEFAULT_SEQUENTIAL_REPLAY_CAP, DocxExtractor, ExtractContext,
+    ExtractError, ExtractEvent, ExtractInput, ExtractOutcome, ExtractRouteOutcome, ExtractSink,
     ExtractorCapabilities, ExtractorRegistry, ExtractorTier, FormatExtractor, OdpExtractor,
     OdsExtractor, OdtExtractor, Ole2Extractor, OwnedRecordField, PptxExtractor, ProbeInfo,
     ProbeMatch, SharedStringTable, XlsxExtractor, ZipArchive,
@@ -2625,4 +2625,228 @@ fn ods_scans_tracked_changes_and_annotations_without_corrupting_cells_or_bomb_gu
         content_stream,
         "Auditor\n4276-3800-7777-8888\nAlice\nAnnotation card 5536-9137-1111-2222"
     );
+}
+
+fn build_multisheet_xlsx_for_concurrency(
+    file_tag: &str,
+    sheet_count: usize,
+    rows_per_sheet: usize,
+) -> Vec<u8> {
+    let mut wb_sheets = String::new();
+    let mut rels_entries = String::new();
+    let mut zip_entries: Vec<(String, Vec<u8>)> = Vec::new();
+
+    for idx in 1..=sheet_count {
+        let _ = write!(
+            wb_sheets,
+            r#"<sheet name="S{idx}" sheetId="{idx}" r:id="rId{idx}"/>"#
+        );
+        let _ = write!(
+            rels_entries,
+            r#"<Relationship Id="rId{idx}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{idx}.xml"/>"#
+        );
+
+        let mut sheet_xml = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
+        );
+        let _ = write!(
+            sheet_xml,
+            r#"<row r="1"><c r="A1" t="inlineStr"><is><t>email</t></is></c></row>"#
+        );
+        let _ = write!(
+            sheet_xml,
+            r#"<row r="2"><c r="A2" t="inlineStr"><is><t>{file_tag}_s{idx}@example.com</t></is></c></row>"#
+        );
+        for row in 3..=(rows_per_sheet + 2) {
+            let _ = write!(
+                sheet_xml,
+                r#"<row r="{row}"><c r="A{row}" t="inlineStr"><is><t>padding_{file_tag}_sheet{idx}_row{row}</t></is></c></row>"#
+            );
+        }
+        sheet_xml.push_str("</sheetData></worksheet>");
+        zip_entries.push((
+            format!("xl/worksheets/sheet{idx}.xml"),
+            sheet_xml.into_bytes(),
+        ));
+    }
+
+    let workbook = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>{wb_sheets}</sheets></workbook>"#
+    );
+    let rels = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{rels_entries}</Relationships>"#
+    );
+
+    let mut specs = vec![
+        ZipEntrySpec {
+            name: "[Content_Types].xml",
+            data: b"<Types/>",
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "xl/workbook.xml",
+            data: workbook.as_bytes(),
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "xl/_rels/workbook.xml.rels",
+            data: rels.as_bytes(),
+            method: 8,
+        },
+    ];
+    for (name, data) in &zip_entries {
+        specs.push(ZipEntrySpec {
+            name,
+            data,
+            method: 8,
+        });
+    }
+    build_zip(&specs)
+}
+
+#[test]
+fn xlsx_concurrency_respects_profiles_max_cpu_threads_and_shared_limiter() {
+    let registry = ExtractorRegistry::with_builtin_extractors();
+    let files: Vec<(String, Vec<u8>)> = (0..4)
+        .map(|i| {
+            let tag = format!("f{i}");
+            let bytes = build_multisheet_xlsx_for_concurrency(&tag, 6, 40);
+            (tag, bytes)
+        })
+        .collect();
+
+    // 1. Quiet profile even with 8+ CPU threads in plan: 0 nested sheet threads
+    let quiet_plan = MemoryPlan::compute(MemoryProfile::Quiet, 16 * 1024 * 1024 * 1024, None, 32);
+    assert!(quiet_plan.cpu_threads >= 8);
+    let quiet_gov = Arc::new(MemoryGovernor::from_plan(quiet_plan));
+    let quiet_limiter = Arc::new(CpuThreadLimiter::new(8));
+    let quiet_ctx =
+        ExtractContext::new(quiet_gov).with_cpu_thread_limiter(Arc::clone(&quiet_limiter));
+    let quiet_barrier = Arc::new(std::sync::Barrier::new(4));
+    std::thread::scope(|scope| {
+        for (tag, bytes) in &files {
+            let reg = &registry;
+            let ctx = &quiet_ctx;
+            let bar = Arc::clone(&quiet_barrier);
+            scope.spawn(move || {
+                bar.wait();
+                let mut sink = CapturingSink::default();
+                let mut input = ExtractInput::from_slice(bytes);
+                let file_name = format!("{tag}.xlsx");
+                let probe = ProbeInfo::new(bytes).with_file_name(&file_name);
+                let out = reg
+                    .extract_with_escalation(&probe, &mut input, ctx, &mut sink)
+                    .unwrap();
+                assert!(out.is_completed());
+            });
+        }
+    });
+    assert_eq!(quiet_limiter.peak_active_threads(), 0);
+    assert_eq!(quiet_limiter.total_acquired(), 0);
+
+    // 2. EmbeddedUdf profile: 0 nested sheet threads
+    let udf_gov = Arc::new(MemoryGovernor::new(
+        MemoryProfile::EmbeddedUdf {
+            explicit_budget_bytes: None,
+        },
+        64 * 1024 * 1024,
+        None,
+        16,
+    ));
+    let udf_limiter = Arc::new(CpuThreadLimiter::new(8));
+    let udf_ctx = ExtractContext::new(udf_gov).with_cpu_thread_limiter(Arc::clone(&udf_limiter));
+    let mut udf_sink = CapturingSink::default();
+    let mut udf_input = ExtractInput::from_slice(&files[0].1);
+    let udf_out = registry
+        .extract_with_escalation(
+            &ProbeInfo::new(&files[0].1).with_file_name("udf.xlsx"),
+            &mut udf_input,
+            &udf_ctx,
+            &mut udf_sink,
+        )
+        .unwrap();
+    assert!(udf_out.is_completed());
+    assert_eq!(udf_limiter.peak_active_threads(), 0);
+    assert_eq!(udf_limiter.total_acquired(), 0);
+
+    // 3. Balanced profile with 4 concurrent multi-sheet XLSX and max_cpu_threads = 2:
+    // peak active sheet threads across all 4 concurrent calls <= 2, and all PII extracted.
+    let bal_gov = Arc::new(MemoryGovernor::new(
+        MemoryProfile::Balanced,
+        4 * 1024 * 1024 * 1024,
+        None,
+        8,
+    ));
+    let bal_limiter = Arc::new(CpuThreadLimiter::new(2));
+    let bal_ctx = ExtractContext::new(Arc::clone(&bal_gov))
+        .with_max_cpu_threads(2)
+        .with_cpu_thread_limiter(Arc::clone(&bal_limiter));
+    let bal_barrier = Arc::new(std::sync::Barrier::new(4));
+    let extracted_emails: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for (tag, bytes) in &files {
+            let reg = &registry;
+            let ctx = &bal_ctx;
+            let bar = Arc::clone(&bal_barrier);
+            let emails_ref = &extracted_emails;
+            scope.spawn(move || {
+                bar.wait();
+                let mut sink = CapturingSink::default();
+                let mut input = ExtractInput::from_slice(bytes);
+                let file_name = format!("{tag}.xlsx");
+                let probe = ProbeInfo::new(bytes).with_file_name(&file_name);
+                let out = reg
+                    .extract_with_escalation(&probe, &mut input, ctx, &mut sink)
+                    .unwrap();
+                assert!(out.is_completed());
+                let vals: Vec<String> = sink
+                    .records
+                    .iter()
+                    .flatten()
+                    .filter(|f| f.value.ends_with("@example.com"))
+                    .map(|f| f.value.clone())
+                    .collect();
+                emails_ref.lock().unwrap().extend(vals);
+            });
+        }
+    });
+    assert!(bal_limiter.peak_active_threads() <= 2);
+    assert!(bal_limiter.peak_active_threads() >= 1);
+    assert_eq!(bal_limiter.active_threads(), 0);
+    let found = extracted_emails.into_inner().unwrap();
+    for i in 0..4 {
+        for s in 1..=6 {
+            let expected = format!("f{i}_s{s}@example.com");
+            assert!(found.contains(&expected), "missing {expected}");
+        }
+    }
+
+    // 4. Child context propagates max_cpu_threads and shared cpu_thread_limiter
+    let child_ctx = bal_ctx.child_context(1);
+    assert_eq!(child_ctx.max_cpu_threads, 2);
+    assert!(Arc::ptr_eq(
+        child_ctx.cpu_thread_limiter.as_ref().unwrap(),
+        &bal_limiter
+    ));
+
+    // 5. Single large multi-sheet XLSX with free limiter of 4 uses > 1 and <= 4 threads
+    let solo_limiter = Arc::new(CpuThreadLimiter::new(4));
+    let solo_ctx = ExtractContext::new(bal_gov)
+        .with_max_cpu_threads(4)
+        .with_cpu_thread_limiter(Arc::clone(&solo_limiter));
+    let big_xlsx = build_multisheet_xlsx_for_concurrency("solo", 8, 50);
+    let mut solo_sink = CapturingSink::default();
+    let mut solo_input = ExtractInput::from_slice(&big_xlsx);
+    let solo_out = registry
+        .extract_with_escalation(
+            &ProbeInfo::new(&big_xlsx).with_file_name("solo.xlsx"),
+            &mut solo_input,
+            &solo_ctx,
+            &mut solo_sink,
+        )
+        .unwrap();
+    assert!(solo_out.is_completed());
+    assert!(solo_limiter.peak_active_threads() > 1);
+    assert!(solo_limiter.peak_active_threads() <= 4);
+    assert_eq!(solo_limiter.active_threads(), 0);
 }

@@ -298,6 +298,8 @@ fn run_extract_phase(
     let mut ctx = ExtractContext::new(Arc::clone(&shared.governor))
         .with_read_plan(shared.config.read_plan)
         .with_container_limits(shared.config.anti_bomb_limits)
+        .with_max_cpu_threads(shared.extractor_cpu_threads)
+        .with_cpu_thread_limiter(Arc::clone(&shared.cpu_thread_limiter))
         .with_cancel_callback(&stop_cb);
     if let Some(handle) = active_handle.clone() {
         ctx = ctx.with_active_handle(handle);

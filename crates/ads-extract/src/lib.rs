@@ -29,7 +29,7 @@ pub use archive::{
     Bzip2Extractor, GzipExtractor, QuotaLimitedReader, QuotaTripwire, TarExtractor, ZipExtractor,
     ZstdExtractor, extract_recursive,
 };
-pub use context::{CancelToken, ExtractContext};
+pub use context::{CancelToken, CpuThreadLimiter, CpuThreadPermit, ExtractContext};
 pub use contracts::{
     ChildStreamData, EscalateReason, ExtractError, ExtractEvent, ExtractOutcome,
     ExtractRouteOutcome, ExtractorCapabilities, ExtractorTier, FormatExtractor, OwnedRecordField,

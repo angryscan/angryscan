@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use ads_detect::{DetectError, DetectionPlan, ScanProfile};
-use ads_extract::ExtractorRegistry;
+use ads_extract::{CpuThreadLimiter, ExtractorRegistry};
 use ads_mem::{AntiBombLimits, ChunkSlabPool, MemoryGovernor, MemoryProfile, PoolError};
 use ads_sink::{
     IncrementalBaseline, ResultSink, ResumeState, ScanLifecycleState, SinkError, TelemetryTracker,
@@ -99,6 +99,18 @@ pub struct PipelineConfig {
     pub plan_fingerprint: [u8; 32],
     /// Optional incremental scan baseline for skipping unchanged files pre-scan.
     pub incremental_baseline: Option<IncrementalBaseline>,
+}
+
+impl PipelineConfig {
+    /// Returns the effective nested worker thread limit for format extractors (`0` for
+    /// [`MemoryProfile::Quiet`], [`MemoryProfile::EmbeddedUdf`], or `cpu_threads == 0`).
+    #[must_use]
+    pub const fn effective_extractor_cpu_threads(&self) -> usize {
+        match self.memory_profile {
+            MemoryProfile::Quiet | MemoryProfile::EmbeddedUdf { .. } => 0,
+            MemoryProfile::Balanced | MemoryProfile::MaxServer => self.cpu_threads,
+        }
+    }
 }
 
 impl Default for PipelineConfig {
@@ -336,6 +348,8 @@ pub(crate) struct PipelineShared<'a> {
     pub(crate) cancel: Arc<AtomicBool>,
     pub(crate) clock: Option<Arc<CoarseClock>>,
     pub(crate) active_stripes: ActiveStripeRegistry,
+    pub(crate) extractor_cpu_threads: usize,
+    pub(crate) cpu_thread_limiter: Arc<CpuThreadLimiter>,
     io_slab_inflight_bytes: Arc<AtomicU64>,
     next_object_id: AtomicU64,
     fatal_abort: AtomicBool,
@@ -381,6 +395,8 @@ impl<'a> PipelineShared<'a> {
                 .unwrap_or(1);
             rs.next_object_id.max(max_cp).max(1)
         });
+        let extractor_cpu_threads = config.effective_extractor_cpu_threads();
+        let cpu_thread_limiter = Arc::new(CpuThreadLimiter::new(extractor_cpu_threads));
         Self {
             config,
             key_id: compute_key_id(&config.master_key),
@@ -394,11 +410,23 @@ impl<'a> PipelineShared<'a> {
             cancel,
             clock,
             active_stripes: ActiveStripeRegistry::new(config.cpu_threads.max(2)),
+            extractor_cpu_threads,
+            cpu_thread_limiter,
             io_slab_inflight_bytes: Arc::new(AtomicU64::new(0)),
             next_object_id: AtomicU64::new(initial_object_id),
             fatal_abort: AtomicBool::new(false),
             first_fatal_error: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn with_cpu_thread_limiter(
+        mut self,
+        limiter: Option<Arc<CpuThreadLimiter>>,
+    ) -> Self {
+        if let Some(limiter) = limiter {
+            self.cpu_thread_limiter = limiter;
+        }
+        self
     }
 
     pub(crate) fn try_reserve_io_slab(
