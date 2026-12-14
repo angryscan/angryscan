@@ -9,7 +9,10 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ads_detect::{DetectionPlan, DetectionScratch, PlanOptions, ScratchBudget, scan_text_striped};
+use ads_detect::{
+    DetectionPlan, DetectionScratch, PlanOptions, ReferencePlan, ReferenceScratch, ScratchBudget,
+    scan_text_striped,
+};
 use ads_pack::compiler::{
     BuildOptions, PackCompileOptions, SigningSource, build_pack_to_file,
     load_pack_source_with_options, read_signing_key_file,
@@ -28,8 +31,8 @@ use serde::Serialize;
 
 use crate::commands::common::{CmdResult, SimpleError};
 use crate::corpus::{
-    CorpusMiss, CorpusReport, CorpusRunOptions, CorpusSplit, DetectorMetrics,
-    run_corpus_with_options,
+    CorpusMiss, CorpusReport, CorpusRunOptions, CorpusSplit, DetectorMetrics, ParityMismatch,
+    run_corpus_with_parity,
 };
 use crate::l1_gate::run_l1_gate;
 
@@ -210,6 +213,12 @@ pub enum PackCommand {
         /// Optional path to stream per-finding JSONL score records.
         #[arg(long, requires = "corpus")]
         dump_scores: Option<PathBuf>,
+        /// Verify 100% parity between `RustEngine`, `ReferenceEngine`, and 64-byte striped scanning.
+        #[arg(long, requires = "corpus")]
+        check_parity: bool,
+        /// Run additional corpus checks on pack subsets (`single` or comma-separated `pack_id` list); repeatable.
+        #[arg(long = "pack-subsets", value_name = "SPEC", action = clap::ArgAction::Append, requires = "corpus")]
+        pack_subsets: Vec<String>,
     },
     /// Verify and inspect metadata and detectors of a signed `.adspack`.
     Inspect {
@@ -290,6 +299,8 @@ pub fn execute_pack(pack_args: PackArgs) -> CmdResult {
             format,
             report_out,
             dump_scores,
+            check_parity,
+            pack_subsets,
         } => cmd_test(&PackTestOptions {
             packs: &packs,
             pubkeys: &pubkey,
@@ -306,6 +317,8 @@ pub fn execute_pack(pack_args: PackArgs) -> CmdResult {
             format,
             report_out: report_out.as_deref(),
             dump_scores: dump_scores.as_deref(),
+            check_parity,
+            pack_subsets,
         })?,
         PackCommand::Inspect {
             pack,
@@ -480,6 +493,8 @@ struct PackTestOptions<'a> {
     format: OutputFormat,
     report_out: Option<&'a Path>,
     dump_scores: Option<&'a Path>,
+    check_parity: bool,
+    pack_subsets: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -504,6 +519,20 @@ struct CliSummaryMetrics {
 }
 
 #[derive(Debug, Serialize)]
+struct SubsetCliReport {
+    name: String,
+    pack_ids: Vec<String>,
+    cases_count: usize,
+    active_detectors: usize,
+    skipped: bool,
+    passed: bool,
+    summary: CliSummaryMetrics,
+    misses: Vec<CorpusMiss>,
+    parity_mismatches: Vec<ParityMismatch>,
+    uncovered_detectors: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
 struct CorpusCliReport {
     files_count: usize,
     cases_count: usize,
@@ -516,8 +545,124 @@ struct CorpusCliReport {
     negative_fp: usize,
     negative_fp_per_mib: Option<f64>,
     misses: Vec<CorpusMiss>,
-    subsets: Vec<serde_json::Value>,
+    parity_mismatches: Vec<ParityMismatch>,
+    subsets: Vec<SubsetCliReport>,
     passed: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct PackTestDetectorSummary<'a> {
+    id: u16,
+    key: &'a str,
+    version: String,
+    category: &'a str,
+    jurisdiction: &'a str,
+    recognizer: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+struct PackTestPlanSummary<'a> {
+    packs_count: usize,
+    pack_ids: Vec<&'a str>,
+    active_detectors: usize,
+    detectors: Vec<PackTestDetectorSummary<'a>>,
+}
+
+#[derive(Debug)]
+struct ResolvedSubset {
+    name: String,
+    pack_ids: Vec<String>,
+    packs: Vec<Arc<Pack>>,
+}
+
+fn build_no_corpus_summary<'a>(
+    loaded: &'a [Arc<Pack>],
+    plan: &'a DetectionPlan,
+) -> PackTestPlanSummary<'a> {
+    let pack_ids = loaded.iter().map(|p| p.pack_id()).collect();
+    let detectors = plan
+        .detectors()
+        .iter()
+        .map(|det| {
+            let d = &det.detector;
+            PackTestDetectorSummary {
+                id: det.id.as_u16(),
+                key: d.key.as_str(),
+                version: d.version.to_string(),
+                category: d.category.as_str(),
+                jurisdiction: d.jurisdiction.as_str(),
+                recognizer: recognizer_name(&d.recognizer),
+            }
+        })
+        .collect();
+    PackTestPlanSummary {
+        packs_count: loaded.len(),
+        pack_ids,
+        active_detectors: plan.detector_count(),
+        detectors,
+    }
+}
+
+fn resolve_pack_subsets(
+    specs: &[String],
+    loaded: &[Arc<Pack>],
+) -> Result<Vec<ResolvedSubset>, String> {
+    let mut subsets = Vec::new();
+    for spec in specs {
+        if spec.trim() == "single" {
+            for pack in loaded {
+                let id = pack.pack_id().to_owned();
+                subsets.push(ResolvedSubset {
+                    name: id.clone(),
+                    pack_ids: vec![id],
+                    packs: vec![Arc::clone(pack)],
+                });
+            }
+            continue;
+        }
+
+        let parts: Vec<&str> = spec.split(',').map(str::trim).collect();
+        if parts.is_empty() || parts.iter().any(|p| p.is_empty()) {
+            return Err(format!(
+                "invalid --pack-subsets specification '{spec}': empty pack_id element"
+            ));
+        }
+
+        let mut selected_indices = Vec::new();
+        let mut pack_ids = Vec::with_capacity(parts.len());
+        for part in parts {
+            let mut matched_any = false;
+            for (idx, pack) in loaded.iter().enumerate() {
+                if pack.pack_id() == part {
+                    matched_any = true;
+                    if !selected_indices.contains(&idx) {
+                        selected_indices.push(idx);
+                    }
+                }
+            }
+            if !matched_any {
+                let available: Vec<&str> = loaded.iter().map(|p| p.pack_id()).collect();
+                return Err(format!(
+                    "unknown pack_id '{part}' in --pack-subsets (loaded packs: {})",
+                    available.join(", ")
+                ));
+            }
+            if !pack_ids.iter().any(|existing: &String| existing == part) {
+                pack_ids.push(part.to_owned());
+            }
+        }
+
+        let packs = selected_indices
+            .into_iter()
+            .map(|idx| Arc::clone(&loaded[idx]))
+            .collect();
+        subsets.push(ResolvedSubset {
+            name: pack_ids.join(","),
+            pack_ids,
+            packs,
+        });
+    }
+    Ok(subsets)
 }
 
 fn validate_unit_threshold(flag: &str, value: Option<f64>) -> Result<(), Box<dyn Error>> {
@@ -542,9 +687,22 @@ fn validate_non_negative_threshold(flag: &str, value: Option<f64>) -> Result<(),
     Ok(())
 }
 
+fn build_cli_summary(summary: DetectorMetrics, blocking_fp: usize) -> CliSummaryMetrics {
+    CliSummaryMetrics {
+        tp: summary.tp,
+        fp: summary.fp,
+        fn_count: summary.fn_count,
+        precision: summary.precision(),
+        recall: summary.recall(),
+        f1: summary.f1(),
+        blocking_fp,
+    }
+}
+
 fn build_cli_report(
     report: &CorpusReport,
     active_detectors: usize,
+    subsets: Vec<SubsetCliReport>,
     passed: bool,
 ) -> CorpusCliReport {
     let per_detector = report
@@ -568,15 +726,7 @@ fn build_cli_report(
         files_count: report.files_count,
         cases_count: report.cases_count,
         active_detectors,
-        summary: CliSummaryMetrics {
-            tp: report.summary.tp,
-            fp: report.summary.fp,
-            fn_count: report.summary.fn_count,
-            precision: report.summary.precision(),
-            recall: report.summary.recall(),
-            f1: report.summary.f1(),
-            blocking_fp: report.blocking_fp,
-        },
+        summary: build_cli_summary(report.summary, report.blocking_fp),
         per_detector,
         ece: report.ece,
         brier_score: report.brier_score,
@@ -584,9 +734,72 @@ fn build_cli_report(
         negative_fp: report.negative_fp,
         negative_fp_per_mib: report.negative_fp_per_mib,
         misses: report.misses.clone(),
-        subsets: Vec::new(),
+        parity_mismatches: report.parity_mismatches.clone(),
+        subsets,
         passed,
     }
+}
+
+fn collect_uncovered_detectors(plan: &DetectionPlan, report: &CorpusReport) -> Vec<String> {
+    let mut uncovered: Vec<String> = plan
+        .detectors()
+        .iter()
+        .map(|d| d.detector.key.clone())
+        .filter(|key| !report.expected_detectors.contains(key))
+        .collect();
+    uncovered.sort_unstable();
+    uncovered
+}
+
+fn evaluate_core_corpus_gates(
+    label: &str,
+    plan: &DetectionPlan,
+    report: &CorpusReport,
+    require_full_coverage: bool,
+) -> (Vec<String>, Vec<String>) {
+    let mut errors = Vec::new();
+    if !report.is_pass() {
+        eprintln!(
+            "{label} gate failed: {} false negatives, {} blocking false positives",
+            report.summary.fn_count, report.blocking_fp
+        );
+        for miss in &report.misses {
+            eprintln!("  MISS: {miss}");
+        }
+        errors.push(format!(
+            "{label} assertions failed (FN={}, blocking_FP={})",
+            report.summary.fn_count, report.blocking_fp
+        ));
+    }
+
+    if !report.parity_mismatches.is_empty() {
+        eprintln!(
+            "{label} parity gate failed: {} mismatch(es)",
+            report.parity_mismatches.len()
+        );
+        for mismatch in &report.parity_mismatches {
+            eprintln!("  PARITY MISMATCH: {mismatch}");
+        }
+        errors.push(format!(
+            "{label} parity check failed ({} mismatch(es))",
+            report.parity_mismatches.len()
+        ));
+    }
+
+    let uncovered = collect_uncovered_detectors(plan, report);
+    if require_full_coverage && !uncovered.is_empty() {
+        eprintln!(
+            "{label} coverage gate failed: {} uncovered active detector(s): {}",
+            uncovered.len(),
+            uncovered.join(", ")
+        );
+        errors.push(format!(
+            "{label} full coverage gate failed: uncovered active detectors: {}",
+            uncovered.join(", ")
+        ));
+    }
+
+    (errors, uncovered)
 }
 
 fn evaluate_corpus_gates(
@@ -594,41 +807,8 @@ fn evaluate_corpus_gates(
     report: &CorpusReport,
     opts: &PackTestOptions<'_>,
 ) -> Vec<String> {
-    let mut errors = Vec::new();
-    if !report.is_pass() {
-        eprintln!(
-            "corpus gate failed: {} false negatives, {} blocking false positives",
-            report.summary.fn_count, report.blocking_fp
-        );
-        for miss in &report.misses {
-            eprintln!("  MISS: {miss}");
-        }
-        errors.push(format!(
-            "corpus assertions failed (FN={}, blocking_FP={})",
-            report.summary.fn_count, report.blocking_fp
-        ));
-    }
-
-    if opts.require_full_coverage {
-        let mut uncovered: Vec<&str> = plan
-            .detectors()
-            .iter()
-            .map(|d| d.detector.key.as_str())
-            .filter(|key| !report.expected_detectors.contains(*key))
-            .collect();
-        uncovered.sort_unstable();
-        if !uncovered.is_empty() {
-            eprintln!(
-                "corpus coverage gate failed: {} uncovered active detector(s): {}",
-                uncovered.len(),
-                uncovered.join(", ")
-            );
-            errors.push(format!(
-                "corpus full coverage gate failed: uncovered active detectors: {}",
-                uncovered.join(", ")
-            ));
-        }
-    }
+    let (mut errors, _) =
+        evaluate_core_corpus_gates("corpus", plan, report, opts.require_full_coverage);
 
     if let Some(min_p) = opts.min_precision {
         let p = report.summary.precision();
@@ -668,6 +848,224 @@ fn evaluate_corpus_gates(
     errors
 }
 
+fn run_pack_subset(
+    subset: ResolvedSubset,
+    corpus_path: &Path,
+    opts: &PackTestOptions<'_>,
+) -> Result<(SubsetCliReport, Vec<String>), Box<dyn Error>> {
+    let sources: Vec<(PackSourceKind, Arc<Pack>)> = subset
+        .packs
+        .iter()
+        .cloned()
+        .map(|p| (PackSourceKind::External, p))
+        .collect();
+    let plan = DetectionPlan::from_sources_with_options(
+        sources.clone(),
+        &BTreeSet::new(),
+        &PlanOptions::default(),
+    )?;
+    let mut scratch = DetectionScratch::new(&plan, ScratchBudget::default())?;
+
+    let mut ref_pair = if opts.check_parity {
+        let ref_plan = ReferencePlan::from_sources_with_options(
+            sources,
+            &BTreeSet::new(),
+            &PlanOptions::default(),
+        )?;
+        let ref_scratch = ReferenceScratch::new(&ref_plan, ScratchBudget::default())?;
+        Some((ref_plan, ref_scratch))
+    } else {
+        None
+    };
+
+    let active_set: BTreeSet<String> = plan
+        .detectors()
+        .iter()
+        .map(|d| d.detector.key.clone())
+        .collect();
+    let run_opts = CorpusRunOptions {
+        strict_fp: opts.strict_fp,
+        splits: opts.splits.clone(),
+        tags: opts.tags.clone(),
+        dump_scores: None,
+        active_detectors: Some(active_set),
+        allow_empty: true,
+    };
+
+    let report = run_corpus_with_parity(
+        &plan,
+        &mut scratch,
+        ref_pair.as_mut().map(|(rp, rs)| (&*rp, rs)),
+        corpus_path,
+        &run_opts,
+    )
+    .map_err(SimpleError)?;
+
+    if report.cases_count == 0 {
+        eprintln!(
+            "warning: pack subset '{}' had 0 applicable corpus cases; skipping",
+            subset.name
+        );
+        return Ok((
+            SubsetCliReport {
+                name: subset.name,
+                pack_ids: subset.pack_ids,
+                cases_count: 0,
+                active_detectors: plan.detector_count(),
+                skipped: true,
+                passed: true,
+                summary: build_cli_summary(report.summary, report.blocking_fp),
+                misses: Vec::new(),
+                parity_mismatches: Vec::new(),
+                uncovered_detectors: Vec::new(),
+            },
+            Vec::new(),
+        ));
+    }
+
+    let label = format!("subset '{}'", subset.name);
+    let (errors, uncovered_detectors) =
+        evaluate_core_corpus_gates(&label, &plan, &report, opts.require_full_coverage);
+    let passed = errors.is_empty();
+
+    Ok((
+        SubsetCliReport {
+            name: subset.name,
+            pack_ids: subset.pack_ids,
+            cases_count: report.cases_count,
+            active_detectors: plan.detector_count(),
+            skipped: false,
+            passed,
+            summary: build_cli_summary(report.summary, report.blocking_fp),
+            misses: report.misses,
+            parity_mismatches: report.parity_mismatches,
+            uncovered_detectors,
+        },
+        errors,
+    ))
+}
+
+fn print_corpus_text_report(
+    report: &CorpusReport,
+    active_detectors: usize,
+    subsets: &[SubsetCliReport],
+) {
+    println!(
+        "corpus: {} files, {} cases, {} active detectors",
+        report.files_count, report.cases_count, active_detectors
+    );
+    print_metrics_table(&report.per_detector, report.summary);
+    let fp_mib_str = report
+        .negative_fp_per_mib
+        .map_or_else(|| String::from("n/a"), |v| format!("{v:.3}"));
+    println!(
+        "calibration: ECE={:.4}, Brier={:.4}, negative_fp_per_mib={fp_mib_str} (negative_fp={}, negative_bytes={})",
+        report.ece, report.brier_score, report.negative_fp, report.negative_bytes
+    );
+    for subset in subsets {
+        if subset.skipped {
+            println!(
+                "subset '{}' (packs={}): skipped (0 applicable cases)",
+                subset.name,
+                subset.pack_ids.join(",")
+            );
+        } else {
+            println!(
+                "subset '{}' (packs={}): {} cases, {} active detectors, TP={} FP={} FN={} blocking_FP={} passed={}",
+                subset.name,
+                subset.pack_ids.join(","),
+                subset.cases_count,
+                subset.active_detectors,
+                subset.summary.tp,
+                subset.summary.fp,
+                subset.summary.fn_count,
+                subset.summary.blocking_fp,
+                subset.passed
+            );
+        }
+    }
+}
+
+fn run_corpus_test_suite(
+    sources: Vec<(PackSourceKind, Arc<Pack>)>,
+    plan: &DetectionPlan,
+    resolved_subsets: Vec<ResolvedSubset>,
+    corpus_path: &Path,
+    opts: &PackTestOptions<'_>,
+) -> Result<(), Box<dyn Error>> {
+    let mut scratch = DetectionScratch::new(plan, ScratchBudget::default())?;
+    let mut ref_pair = if opts.check_parity {
+        let ref_plan = ReferencePlan::from_sources_with_options(
+            sources,
+            &BTreeSet::new(),
+            &PlanOptions::default(),
+        )?;
+        let ref_scratch = ReferenceScratch::new(&ref_plan, ScratchBudget::default())?;
+        Some((ref_plan, ref_scratch))
+    } else {
+        None
+    };
+    let run_opts = CorpusRunOptions {
+        strict_fp: opts.strict_fp,
+        splits: opts.splits.clone(),
+        tags: opts.tags.clone(),
+        dump_scores: opts.dump_scores.map(Path::to_path_buf),
+        active_detectors: None,
+        allow_empty: false,
+    };
+    let report = run_corpus_with_parity(
+        plan,
+        &mut scratch,
+        ref_pair.as_mut().map(|(rp, rs)| (&*rp, rs)),
+        corpus_path,
+        &run_opts,
+    )
+    .map_err(SimpleError)?;
+
+    let mut gate_errors = evaluate_corpus_gates(plan, &report, opts);
+    let mut subset_reports = Vec::with_capacity(resolved_subsets.len());
+    for subset in resolved_subsets {
+        let (subset_report, subset_errors) = run_pack_subset(subset, corpus_path, opts)?;
+        gate_errors.extend(subset_errors);
+        subset_reports.push(subset_report);
+    }
+
+    let cli_report = build_cli_report(
+        &report,
+        plan.detector_count(),
+        subset_reports,
+        gate_errors.is_empty(),
+    );
+
+    let report_json = if opts.report_out.is_some() || matches!(opts.format, OutputFormat::Json) {
+        Some(serde_json::to_string_pretty(&cli_report)?)
+    } else {
+        None
+    };
+
+    if let Some(report_path) = opts.report_out
+        && let Some(json) = report_json.as_deref()
+    {
+        write_public_file(report_path, json)?;
+    }
+
+    match opts.format {
+        OutputFormat::Json => {
+            if let Some(json) = report_json.as_deref() {
+                println!("{json}");
+            }
+        }
+        OutputFormat::Text => {
+            print_corpus_text_report(&report, plan.detector_count(), &cli_report.subsets);
+        }
+    }
+
+    if !gate_errors.is_empty() {
+        return Err(Box::new(SimpleError(gate_errors.join("; "))));
+    }
+    Ok(())
+}
+
 fn cmd_test(opts: &PackTestOptions<'_>) -> Result<(), Box<dyn Error>> {
     validate_unit_threshold("--min-precision", opts.min_precision)?;
     validate_unit_threshold("--min-recall", opts.min_recall)?;
@@ -676,6 +1074,12 @@ fn cmd_test(opts: &PackTestOptions<'_>) -> Result<(), Box<dyn Error>> {
     validate_non_negative_threshold("--max-fp-per-mib", opts.max_fp_per_mib)?;
 
     let loaded = load_verified_packs(opts.packs, opts.pubkeys)?;
+    let resolved_subsets = if opts.corpus.is_some() && !opts.pack_subsets.is_empty() {
+        resolve_pack_subsets(&opts.pack_subsets, &loaded).map_err(SimpleError)?
+    } else {
+        Vec::new()
+    };
+
     let sources: Vec<(PackSourceKind, Arc<Pack>)> = loaded
         .iter()
         .cloned()
@@ -683,7 +1087,7 @@ fn cmd_test(opts: &PackTestOptions<'_>) -> Result<(), Box<dyn Error>> {
         .collect();
 
     let plan = DetectionPlan::from_sources_with_options(
-        sources,
+        sources.clone(),
         &BTreeSet::new(),
         &PlanOptions::default(),
     )?;
@@ -703,66 +1107,32 @@ fn cmd_test(opts: &PackTestOptions<'_>) -> Result<(), Box<dyn Error>> {
     }
 
     if let Some(corpus_path) = opts.corpus {
-        let mut scratch = DetectionScratch::new(&plan, ScratchBudget::default())?;
-        let run_opts = CorpusRunOptions {
-            strict_fp: opts.strict_fp,
-            splits: opts.splits.clone(),
-            tags: opts.tags.clone(),
-            dump_scores: opts.dump_scores.map(Path::to_path_buf),
-        };
-        let report = run_corpus_with_options(&plan, &mut scratch, corpus_path, &run_opts)
-            .map_err(SimpleError)?;
+        return run_corpus_test_suite(sources, &plan, resolved_subsets, corpus_path, opts);
+    }
 
-        let gate_errors = evaluate_corpus_gates(&plan, &report, opts);
-        let cli_report = build_cli_report(&report, plan.detector_count(), gate_errors.is_empty());
-
-        if let Some(report_path) = opts.report_out {
-            let json = serde_json::to_string_pretty(&cli_report)?;
-            write_public_file(report_path, &json)?;
+    match opts.format {
+        OutputFormat::Json => {
+            let summary = build_no_corpus_summary(&loaded, &plan);
+            println!("{}", serde_json::to_string_pretty(&summary)?);
         }
-
-        match opts.format {
-            OutputFormat::Json => {
-                println!("{}", serde_json::to_string_pretty(&cli_report)?);
-            }
-            OutputFormat::Text => {
-                println!(
-                    "corpus: {} files, {} cases, {} active detectors",
-                    report.files_count,
-                    report.cases_count,
-                    plan.detector_count()
-                );
-                print_metrics_table(&report.per_detector, report.summary);
-                let fp_mib_str = report
-                    .negative_fp_per_mib
-                    .map_or_else(|| String::from("n/a"), |v| format!("{v:.3}"));
-                println!(
-                    "calibration: ECE={:.4}, Brier={:.4}, negative_fp_per_mib={fp_mib_str} (negative_fp={}, negative_bytes={})",
-                    report.ece, report.brier_score, report.negative_fp, report.negative_bytes
-                );
-            }
-        }
-
-        if !gate_errors.is_empty() {
-            return Err(Box::new(SimpleError(gate_errors.join("; "))));
-        }
-    } else {
-        println!(
-            "verified {} pack(s), compiled DetectionPlan with {} active detectors:",
-            loaded.len(),
-            plan.detector_count()
-        );
-        for det in plan.detectors() {
-            let d = &det.detector;
+        OutputFormat::Text => {
             println!(
-                "  id={} key={} version={} category={} jurisdiction={} recognizer={}",
-                det.id,
-                d.key,
-                d.version,
-                d.category,
-                d.jurisdiction,
-                recognizer_name(&d.recognizer)
+                "verified {} pack(s), compiled DetectionPlan with {} active detectors:",
+                loaded.len(),
+                plan.detector_count()
             );
+            for det in plan.detectors() {
+                let d = &det.detector;
+                println!(
+                    "  id={} key={} version={} category={} jurisdiction={} recognizer={}",
+                    det.id,
+                    d.key,
+                    d.version,
+                    d.category,
+                    d.jurisdiction,
+                    recognizer_name(&d.recognizer)
+                );
+            }
         }
     }
 
@@ -1531,6 +1901,8 @@ tests:
             format: OutputFormat::Json,
             report_out: Some(&report_out),
             dump_scores: Some(&dump_scores),
+            check_parity: false,
+            pack_subsets: Vec::new(),
         };
         let err = cmd_test(&opts).expect_err("gates should fail");
         let err_msg = err.to_string();
@@ -1600,6 +1972,8 @@ tests:
             format: OutputFormat::Text,
             report_out: Some(&pass_report_out),
             dump_scores: None,
+            check_parity: false,
+            pack_subsets: Vec::new(),
         };
         cmd_test(&pass_opts).unwrap();
         let pass_json: serde_json::Value =
@@ -1607,5 +1981,498 @@ tests:
         assert_eq!(pass_json["passed"], true);
         assert_eq!(pass_json["negative_fp"], 0);
         assert_eq!(pass_json["negative_fp_per_mib"], 0.0);
+    }
+
+    const TEST_TOKEN_YAML: &str = r#"key: "sec.api_token"
+version: "1.0.0"
+severity: "critical"
+category: "secret"
+jurisdiction: "global"
+tags: ["token"]
+pattern: 'TOK-[A-Z0-9]{8}'
+boundary: "WordAscii"
+normalizer: "Raw"
+normalizer_version: 1
+validators:
+  - ShannonEntropy:
+      min_bits_per_char: 2.5
+scoring:
+  prior: -1.0
+  report_threshold: 0.7
+  pattern_llr: 2.0
+  field_weights: {}
+  context_weights: {}
+  left_ctx: 16
+  right_ctx: 16
+mask_default:
+  strategy: "PreserveFormat"
+  keep_first: 4
+  keep_last: 2
+  mask_char: "*"
+tests:
+  tp:
+    - text: "TOK-A1B2C3D4"
+  fp:
+    - text: "TOK-11111111"
+"#;
+
+    const TEST_SSN_YAML: &str = r#"key: "us.ssn"
+version: "1.0.0"
+severity: "high"
+category: "pii"
+jurisdiction: "us"
+tags: ["ssn"]
+pattern: '\d{3}-\d{2}-\d{4}'
+boundary: "Digit"
+normalizer: "DigitsOnly"
+normalizer_version: 1
+validators:
+  - "NotDegenerate"
+scoring:
+  prior: -1.0
+  report_threshold: 0.7
+  pattern_llr: 2.5
+  field_weights: {}
+  context_weights: {}
+  left_ctx: 16
+  right_ctx: 16
+mask_default:
+  strategy: "KeepLast"
+  keep_first: 0
+  keep_last: 4
+  mask_char: "*"
+tests:
+  tp:
+    - text: "412-58-7391"
+  fp:
+    - text: "000-00-0000"
+"#;
+
+    fn build_signed_pack_with_key(
+        dir: &Path,
+        pack_id: &str,
+        file_name: &str,
+        yaml: &str,
+        signing_key_seed: [u8; 32],
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
+        let src_dir = dir.join(format!("{pack_id}_src"));
+        fs::create_dir_all(src_dir.join("detectors")).unwrap();
+        fs::create_dir_all(src_dir.join("locales")).unwrap();
+        fs::write(
+            src_dir.join("pack.toml"),
+            format!("pack_id = \"{pack_id}\"\npack_version = \"1.0.0\"\nmin_engine_abi = 1\n"),
+        )
+        .unwrap();
+        fs::write(src_dir.join("detectors").join(file_name), yaml).unwrap();
+        let slug = yaml
+            .lines()
+            .find_map(|l| l.strip_prefix("key:"))
+            .map(|s| s.trim().trim_matches('"').replace(['.', '_'], "-"))
+            .unwrap();
+        fs::write(
+            src_dir.join("locales/en.ftl"),
+            format!("detector-{slug}-name = Test\ndetector-{slug}-description = Test desc\n"),
+        )
+        .unwrap();
+        fs::write(
+            src_dir.join("locales/ru.ftl"),
+            format!("detector-{slug}-name = Тест\ndetector-{slug}-description = Тест опис\n"),
+        )
+        .unwrap();
+
+        let pack_out = dir.join(format!("{pack_id}.adspack"));
+        let pub_out = dir.join(format!("{pack_id}.pub"));
+        let sk = SigningKey::from_bytes(&signing_key_seed);
+        build_pack_to_file(
+            &src_dir,
+            &pack_out,
+            &BuildOptions {
+                pack_version_override: None,
+                signing_source: SigningSource::Key(Box::new(sk)),
+                pubkey_out: Some(&pub_out),
+                require_locales: true,
+            },
+        )
+        .unwrap();
+        (pack_out, pub_out)
+    }
+
+    #[test]
+    fn pack_test_cli_parses_check_parity_and_pack_subsets() {
+        let parsed = TestCli::try_parse_from([
+            "pack",
+            "test",
+            "--packs",
+            "a.adspack",
+            "b.adspack",
+            "--pubkey",
+            "a.pub",
+            "--corpus",
+            "c.jsonl",
+            "--check-parity",
+            "--pack-subsets",
+            "single",
+            "--pack-subsets",
+            "ads.pii.us,ads.finance",
+        ])
+        .unwrap();
+
+        match parsed.pack.command {
+            PackCommand::Test {
+                check_parity,
+                pack_subsets,
+                ..
+            } => {
+                assert!(check_parity);
+                assert_eq!(
+                    pack_subsets,
+                    vec![
+                        String::from("single"),
+                        String::from("ads.pii.us,ads.finance")
+                    ]
+                );
+            }
+            _ => panic!("expected PackCommand::Test"),
+        }
+
+        // Both flags require --corpus
+        assert!(
+            TestCli::try_parse_from([
+                "pack",
+                "test",
+                "--packs",
+                "a.adspack",
+                "--pubkey",
+                "a.pub",
+                "--check-parity",
+            ])
+            .is_err()
+        );
+        assert!(
+            TestCli::try_parse_from([
+                "pack",
+                "test",
+                "--packs",
+                "a.adspack",
+                "--pubkey",
+                "a.pub",
+                "--pack-subsets",
+                "single",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn resolve_pack_subsets_parses_single_comma_lists_and_rejects_invalid_or_unknown() {
+        let tmp = TempDir::new().unwrap();
+        let (pack_a, pub_a) = build_signed_pack_with_key(
+            tmp.path(),
+            "ads.pii.ru",
+            "ru_inn_12.yaml",
+            TEST_INN_YAML,
+            [9u8; 32],
+        );
+        let (pack_b, _) = build_signed_pack_with_key(
+            tmp.path(),
+            "ads.secrets",
+            "sec_token.yaml",
+            TEST_TOKEN_YAML,
+            [9u8; 32],
+        );
+        let loaded = super::load_verified_packs(&[pack_a, pack_b], &[pub_a]).unwrap();
+
+        let specs = vec![
+            String::from("single"),
+            String::from(" ads.pii.ru , ads.secrets "),
+        ];
+        let subsets = super::resolve_pack_subsets(&specs, &loaded).unwrap();
+        assert_eq!(subsets.len(), 3);
+        assert_eq!(subsets[0].name, "ads.pii.ru");
+        assert_eq!(subsets[0].pack_ids, vec!["ads.pii.ru"]);
+        assert_eq!(subsets[0].packs.len(), 1);
+        assert_eq!(subsets[1].name, "ads.secrets");
+        assert_eq!(subsets[1].pack_ids, vec!["ads.secrets"]);
+        assert_eq!(subsets[1].packs.len(), 1);
+        assert_eq!(subsets[2].name, "ads.pii.ru,ads.secrets");
+        assert_eq!(subsets[2].pack_ids, vec!["ads.pii.ru", "ads.secrets"]);
+        assert_eq!(subsets[2].packs.len(), 2);
+
+        for bad_spec in ["", "   ", "ads.pii.ru,", ",ads.secrets", "ads.pii.ru,,ads.secrets"] {
+            let err = super::resolve_pack_subsets(&[String::from(bad_spec)], &loaded)
+                .expect_err("empty subset element must be rejected");
+            assert!(
+                err.contains("empty") || err.contains("invalid"),
+                "unexpected error for '{bad_spec}': {err}"
+            );
+        }
+
+        let unknown_err = super::resolve_pack_subsets(&[String::from("ads.unknown")], &loaded)
+            .expect_err("unknown pack_id must be rejected");
+        assert!(
+            unknown_err.contains("ads.unknown"),
+            "error must name unknown pack_id: {unknown_err}"
+        );
+    }
+
+    #[test]
+    fn cmd_test_pack_subsets_and_check_parity_populate_report_and_skip_empty_subsets() {
+        let tmp = TempDir::new().unwrap();
+        let (pack_inn, pub_key) = build_signed_pack_with_key(
+            tmp.path(),
+            "ads.pii.ru",
+            "ru_inn_12.yaml",
+            TEST_INN_YAML,
+            [9u8; 32],
+        );
+        let (pack_tok, _) = build_signed_pack_with_key(
+            tmp.path(),
+            "ads.secrets",
+            "sec_token.yaml",
+            TEST_TOKEN_YAML,
+            [9u8; 32],
+        );
+        let (pack_ssn, _) = build_signed_pack_with_key(
+            tmp.path(),
+            "ads.pii.us",
+            "us_ssn.yaml",
+            TEST_SSN_YAML,
+            [9u8; 32],
+        );
+
+        // Corpus has positive cases for inn + tok, NO cases for us.ssn, and NO negative cases.
+        // Using --split train so that only the train row matches; us.ssn gets 0 cases and must be skipped!
+        let corpus = tmp.path().join("subsets.jsonl");
+        fs::write(
+            &corpus,
+            concat!(
+                r#"{"id":"c1","medium":"text","split":"train","text":"инн 500100732259 и TOK-A1B2C3D4","expected":[{"detector_key":"ru.inn.12","value":"500100732259"},{"detector_key":"sec.api_token","value":"TOK-A1B2C3D4"}]}"#,
+                "\n",
+                r#"{"id":"c2_holdout","medium":"text","split":"holdout","text":"412-58-7391","expected":[{"detector_key":"us.ssn","value":"412-58-7391"}]}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        let report_path = tmp.path().join("subset_report.json");
+        let opts = PackTestOptions {
+            packs: &[pack_inn.clone(), pack_tok.clone(), pack_ssn],
+            pubkeys: std::slice::from_ref(&pub_key),
+            corpus: Some(&corpus),
+            require_full_coverage: false,
+            strict_fp: true,
+            min_precision: Some(0.95),
+            min_recall: None,
+            min_f1: None,
+            max_fp_per_mib: None,
+            max_ece: None,
+            splits: vec![CorpusSplit::Train],
+            tags: Vec::new(),
+            format: OutputFormat::Json,
+            report_out: Some(&report_path),
+            dump_scores: None,
+            check_parity: true,
+            pack_subsets: vec![
+                String::from("single"),
+                String::from("ads.pii.ru,ads.secrets"),
+            ],
+        };
+        cmd_test(&opts).unwrap();
+
+        let json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
+        assert_eq!(json["passed"], true);
+        assert_eq!(json["parity_mismatches"], serde_json::json!([]));
+        let subsets = json["subsets"].as_array().unwrap();
+        assert_eq!(subsets.len(), 4);
+
+        assert_eq!(subsets[0]["name"], "ads.pii.ru");
+        assert_eq!(subsets[0]["skipped"], false);
+        assert_eq!(subsets[0]["cases_count"], 1);
+        assert_eq!(subsets[0]["active_detectors"], 1);
+        assert_eq!(subsets[0]["passed"], true);
+        assert_eq!(subsets[0]["summary"]["tp"], 1);
+        assert_eq!(subsets[0]["uncovered_detectors"], serde_json::json!([]));
+
+        assert_eq!(subsets[1]["name"], "ads.secrets");
+        assert_eq!(subsets[1]["skipped"], false);
+        assert_eq!(subsets[1]["cases_count"], 1);
+        assert_eq!(subsets[1]["passed"], true);
+
+        assert_eq!(subsets[2]["name"], "ads.pii.us");
+        assert_eq!(subsets[2]["skipped"], true);
+        assert_eq!(subsets[2]["cases_count"], 0);
+        assert_eq!(subsets[2]["passed"], true);
+
+        assert_eq!(subsets[3]["name"], "ads.pii.ru,ads.secrets");
+        assert_eq!(subsets[3]["pack_ids"], serde_json::json!(["ads.pii.ru", "ads.secrets"]));
+        assert_eq!(subsets[3]["skipped"], false);
+        assert_eq!(subsets[3]["cases_count"], 1);
+        assert_eq!(subsets[3]["active_detectors"], 2);
+        assert_eq!(subsets[3]["passed"], true);
+    }
+
+    #[test]
+    fn cmd_test_rejects_unknown_pack_subset_before_running_corpus() {
+        let tmp = TempDir::new().unwrap();
+        let (pack_inn, pub_key) = build_signed_pack_with_key(
+            tmp.path(),
+            "ads.pii.ru",
+            "ru_inn_12.yaml",
+            TEST_INN_YAML,
+            [9u8; 32],
+        );
+        let corpus = tmp.path().join("c.jsonl");
+        fs::write(
+            &corpus,
+            r#"{"id":"c1","medium":"text","text":"инн 500100732259","expected":[{"detector_key":"ru.inn.12","value":"500100732259"}]}"#,
+        )
+        .unwrap();
+        let missing_report = tmp.path().join("should_not_exist.json");
+        let unknown_opts = PackTestOptions {
+            packs: &[pack_inn],
+            pubkeys: &[pub_key],
+            corpus: Some(&corpus),
+            require_full_coverage: false,
+            strict_fp: false,
+            min_precision: None,
+            min_recall: None,
+            min_f1: None,
+            max_fp_per_mib: None,
+            max_ece: None,
+            splits: Vec::new(),
+            tags: Vec::new(),
+            format: OutputFormat::Text,
+            report_out: Some(&missing_report),
+            dump_scores: None,
+            check_parity: false,
+            pack_subsets: vec![String::from("ads.nonexistent")],
+        };
+        let err = cmd_test(&unknown_opts).expect_err("unknown pack_id must fail before running");
+        assert!(err.to_string().contains("ads.nonexistent"));
+        assert!(!missing_report.exists());
+    }
+
+    #[test]
+    fn cmd_test_pack_subsets_isolates_aggregate_thresholds_and_enforces_strict_fp() {
+        let tmp = TempDir::new().unwrap();
+        let (pack_inn, pub_key) = build_signed_pack_with_key(
+            tmp.path(),
+            "ads.pii.ru",
+            "ru_inn_12.yaml",
+            TEST_INN_YAML,
+            [9u8; 32],
+        );
+        let (pack_tok, _) = build_signed_pack_with_key(
+            tmp.path(),
+            "ads.secrets",
+            "sec_token.yaml",
+            TEST_TOKEN_YAML,
+            [9u8; 32],
+        );
+
+        let agg_corpus = tmp.path().join("agg_threshold.jsonl");
+        fs::write(
+            &agg_corpus,
+            concat!(
+                r#"{"id":"c1","medium":"text","text":"инн 500100732259 и 500100732259","expected":[{"detector_key":"ru.inn.12","value":"500100732259","start":7,"end":19}]}"#,
+                "\n",
+                r#"{"id":"c2","medium":"text","text":"TOK-A1B2C3D4 TOK-B2C3D4E5 TOK-C3D4E5F6 TOK-D4E5F6A7","expected":[{"detector_key":"sec.api_token","value":"TOK-A1B2C3D4"},{"detector_key":"sec.api_token","value":"TOK-B2C3D4E5"},{"detector_key":"sec.api_token","value":"TOK-C3D4E5F6"},{"detector_key":"sec.api_token","value":"TOK-D4E5F6A7"}]}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let agg_report = tmp.path().join("agg_report.json");
+        let agg_opts = PackTestOptions {
+            packs: &[pack_inn, pack_tok],
+            pubkeys: std::slice::from_ref(&pub_key),
+            corpus: Some(&agg_corpus),
+            require_full_coverage: true,
+            strict_fp: false,
+            min_precision: Some(0.8),
+            min_recall: None,
+            min_f1: None,
+            max_fp_per_mib: None,
+            max_ece: None,
+            splits: Vec::new(),
+            tags: Vec::new(),
+            format: OutputFormat::Text,
+            report_out: Some(&agg_report),
+            dump_scores: None,
+            check_parity: false,
+            pack_subsets: vec![String::from("single")],
+        };
+        cmd_test(&agg_opts).unwrap();
+        let agg_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&agg_report).unwrap()).unwrap();
+        assert_eq!(agg_json["passed"], true);
+        // ads.pii.ru subset has precision 0.5 < 0.8, yet passed = true because min_precision applies only to main!
+        assert_eq!(agg_json["subsets"][0]["summary"]["tp"], 1);
+        assert_eq!(agg_json["subsets"][0]["summary"]["fp"], 1);
+        assert_eq!(agg_json["subsets"][0]["passed"], true);
+
+        let strict_fail_report = tmp.path().join("strict_fail.json");
+        let strict_fail_opts = PackTestOptions {
+            strict_fp: true,
+            min_precision: None,
+            report_out: Some(&strict_fail_report),
+            ..agg_opts
+        };
+        assert!(cmd_test(&strict_fail_opts).is_err());
+        let sf_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&strict_fail_report).unwrap()).unwrap();
+        assert_eq!(sf_json["passed"], false);
+        assert_eq!(sf_json["subsets"][0]["passed"], false);
+        assert_eq!(sf_json["subsets"][1]["passed"], true);
+    }
+
+    #[test]
+    fn cmd_test_without_corpus_supports_json_format() {
+        let tmp = TempDir::new().unwrap();
+        let (pack_path, pub_path) = build_signed_inn_pack(tmp.path());
+        let loaded = super::load_verified_packs(
+            std::slice::from_ref(&pack_path),
+            std::slice::from_ref(&pub_path),
+        )
+        .unwrap();
+        let sources: Vec<_> = loaded
+            .iter()
+            .cloned()
+            .map(|p| (ads_pack::PackSourceKind::External, p))
+            .collect();
+        let plan = ads_detect::DetectionPlan::from_sources_with_options(
+            sources,
+            &std::collections::BTreeSet::new(),
+            &ads_detect::PlanOptions::default(),
+        )
+        .unwrap();
+
+        let summary = super::build_no_corpus_summary(&loaded, &plan);
+        let json: serde_json::Value = serde_json::to_value(&summary).unwrap();
+        assert_eq!(json["packs_count"], 1);
+        assert_eq!(json["pack_ids"], serde_json::json!(["ads.test.inn"]));
+        assert_eq!(json["active_detectors"], 1);
+        assert_eq!(json["detectors"][0]["key"], "ru.inn.12");
+
+        let opts = PackTestOptions {
+            packs: std::slice::from_ref(&pack_path),
+            pubkeys: std::slice::from_ref(&pub_path),
+            corpus: None,
+            require_full_coverage: false,
+            strict_fp: false,
+            min_precision: None,
+            min_recall: None,
+            min_f1: None,
+            max_fp_per_mib: None,
+            max_ece: None,
+            splits: Vec::new(),
+            tags: Vec::new(),
+            format: OutputFormat::Json,
+            report_out: None,
+            dump_scores: None,
+            check_parity: false,
+            pack_subsets: Vec::new(),
+        };
+        cmd_test(&opts).unwrap();
     }
 }

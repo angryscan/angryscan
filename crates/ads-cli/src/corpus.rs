@@ -7,10 +7,12 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use ads_detect::{
-    DetectError, DetectionPlan, DetectionScratch, RecordField, ScanProfile,
-    scan_record_with_profile, scan_text_with_profile,
+    DetectError, DetectionPlan, DetectionScratch, Engine, Finding, RecordField, ReferenceEngine,
+    ReferencePlan, ReferenceScratch, RustEngine, ScanProfile, scan_text_striped_with_profile,
 };
 use serde::{Deserialize, Serialize};
+
+pub(crate) const PARITY_STRIPE_SIZE: usize = 64;
 
 /// Target medium in a JSONL corpus test case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -219,7 +221,36 @@ impl fmt::Display for CorpusMiss {
     }
 }
 
-/// Execution options for [`run_corpus_with_options`].
+/// Detailed description of a detection engine parity mismatch.
+#[derive(Debug, Clone, Serialize)]
+pub struct ParityMismatch {
+    /// Source JSONL file path.
+    pub file: PathBuf,
+    /// 1-based line number inside the file.
+    pub line: usize,
+    /// Case `id`.
+    pub case_id: String,
+    /// Parity check kind (`"rust_vs_reference"` or `"full_vs_striped"`).
+    pub check: &'static str,
+    /// Human-readable mismatch details.
+    pub details: String,
+}
+
+impl fmt::Display for ParityMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "[{}:{} id='{}'] {} mismatch: {}",
+            self.file.display(),
+            self.line,
+            self.case_id,
+            self.check,
+            self.details
+        )
+    }
+}
+
+/// Execution options for [`run_corpus_with_options`] and [`run_corpus_with_parity`].
 #[derive(Debug, Clone, Default)]
 pub struct CorpusRunOptions {
     /// Treat any unmatched finding on cases with `!allow_extra_findings` as a blocking FP.
@@ -230,6 +261,10 @@ pub struct CorpusRunOptions {
     pub tags: Vec<String>,
     /// Optional output path to stream per-finding JSONL score records.
     pub dump_scores: Option<PathBuf>,
+    /// Optional active detector whitelist for subset runs (narrows `expected` and `forbidden_detectors`).
+    pub active_detectors: Option<BTreeSet<String>>,
+    /// Allow zero matched cases without returning an error (used for pack subsets).
+    pub allow_empty: bool,
 }
 
 /// Complete corpus evaluation summary.
@@ -247,6 +282,8 @@ pub struct CorpusReport {
     pub blocking_fp: usize,
     /// Detailed misses for `FN` and blocking `FP`.
     pub misses: Vec<CorpusMiss>,
+    /// Detailed engine parity mismatches collected when parity checking is enabled.
+    pub parity_mismatches: Vec<ParityMismatch>,
     /// Canonical keys of detectors that had at least one `expected` assertion in the corpus.
     pub expected_detectors: BTreeSet<String>,
     /// 10-bin Expected Calibration Error over all emitted findings (`0.0` when `N == 0`).
@@ -421,16 +458,45 @@ pub fn run_corpus(
     run_corpus_with_options(plan, scratch, corpus_path, &CorpusRunOptions::default())
 }
 
-struct EvalState<'a> {
+struct EvalState<'a, W: Write> {
     report: &'a mut CorpusReport,
     calibration: &'a mut CalibrationAccumulator,
-    score_writer: Option<&'a mut BufWriter<File>>,
+    score_writer: Option<&'a mut W>,
+}
+
+enum CaseEvalError {
+    Scan(String),
+    ScoreWrite(String),
 }
 
 /// Evaluates JSONL cases from `corpus_path` against `plan` and `scratch` with custom options.
 pub fn run_corpus_with_options(
     plan: &DetectionPlan,
     scratch: &mut DetectionScratch,
+    corpus_path: &Path,
+    options: &CorpusRunOptions,
+) -> Result<CorpusReport, String> {
+    run_corpus_with_parity(plan, scratch, None, corpus_path, options)
+}
+
+#[derive(Clone, Copy)]
+struct CaseRef<'a> {
+    file: &'a Path,
+    line_no: usize,
+    case: &'a CorpusCase,
+}
+
+#[derive(Clone, Copy)]
+struct CaseNegativity {
+    is_originally_negative: bool,
+    is_originally_pure_negative_trap: bool,
+}
+
+/// Evaluates JSONL cases from `corpus_path` against `plan` and `scratch` with optional parity checking.
+pub fn run_corpus_with_parity(
+    plan: &DetectionPlan,
+    scratch: &mut DetectionScratch,
+    mut reference: Option<(&ReferencePlan, &mut ReferenceScratch)>,
     corpus_path: &Path,
     options: &CorpusRunOptions,
 ) -> Result<CorpusReport, String> {
@@ -451,12 +517,39 @@ pub fn run_corpus_with_options(
                 continue;
             }
             let line_no = line_idx + 1;
-            let case: CorpusCase = serde_json::from_str(trimmed)
+            let mut case: CorpusCase = serde_json::from_str(trimmed)
                 .map_err(|e| format!("invalid JSONL in {}:{line_no}: {e}", file.display()))?;
             case.validate(&file, line_no)?;
             if !case_matches_filters(&case, options) {
                 continue;
             }
+
+            let is_originally_negative = case.expected.is_empty();
+            let is_originally_pure_negative_trap =
+                is_originally_negative && case.forbidden_detectors.is_empty();
+            let negativity = CaseNegativity {
+                is_originally_negative,
+                is_originally_pure_negative_trap,
+            };
+            if let Some(active) = options.active_detectors.as_ref() {
+                let matches_subset = is_originally_negative
+                    || case
+                        .expected
+                        .iter()
+                        .any(|exp| active.contains(&exp.detector_key))
+                    || case
+                        .forbidden_detectors
+                        .iter()
+                        .any(|key| active.contains(key));
+                if !matches_subset {
+                    continue;
+                }
+                case.expected
+                    .retain(|exp| active.contains(&exp.detector_key));
+                case.forbidden_detectors
+                    .retain(|key| active.contains(key));
+            }
+
             if score_writer.is_none()
                 && let Some(dump_path) = options.dump_scores.as_deref()
             {
@@ -467,13 +560,30 @@ pub fn run_corpus_with_options(
                 calibration: &mut calibration,
                 score_writer: score_writer.as_mut(),
             };
-            evaluate_case(plan, scratch, &file, line_no, &case, options.strict_fp, &mut state)
-                .map_err(|e| format!("scan error in {}: {e}", file.display()))?;
+            let ref_pair = reference.as_mut().map(|(rp, rs)| (*rp, &mut **rs));
+            let case_ref = CaseRef {
+                file: &file,
+                line_no,
+                case: &case,
+            };
+            evaluate_case(
+                plan,
+                scratch,
+                ref_pair,
+                case_ref,
+                negativity,
+                options.strict_fp,
+                &mut state,
+            )
+            .map_err(|err| match err {
+                CaseEvalError::Scan(msg) => format!("scan error in {}: {msg}", file.display()),
+                CaseEvalError::ScoreWrite(msg) => msg,
+            })?;
             report.cases_count += 1;
         }
     }
 
-    if report.cases_count == 0 {
+    if report.cases_count == 0 && !options.allow_empty {
         return Err(String::from("no corpus cases matched filters"));
     }
 
@@ -498,32 +608,34 @@ pub fn run_corpus_with_options(
     Ok(report)
 }
 
-fn scan_case(
-    plan: &DetectionPlan,
-    scratch: &mut DetectionScratch,
-    file: &Path,
-    line_no: usize,
-    case: &CorpusCase,
+fn scan_case_with_engine<E: Engine>(
+    engine: &E,
+    plan: &E::Program,
+    scratch: &mut E::Scratch,
+    case_ref: CaseRef<'_>,
 ) -> Result<ads_detect::ScanOutput, String> {
-    let profile: ScanProfile = case.profile.into();
-    match case.medium {
+    let profile: ScanProfile = case_ref.case.profile.into();
+    match case_ref.case.medium {
         CorpusMedium::Text => {
-            let text = case.text.as_deref().ok_or_else(|| {
+            let text = case_ref.case.text.as_deref().ok_or_else(|| {
                 format!(
-                    "case '{}' at {}:{line_no} has medium='text' without 'text'",
-                    case.id,
-                    file.display()
+                    "case '{}' at {}:{} has medium='text' without 'text'",
+                    case_ref.case.id,
+                    case_ref.file.display(),
+                    case_ref.line_no
                 )
             })?;
-            scan_text_with_profile(plan, scratch, text, profile, None)
+            engine
+                .scan_text_with_profile(plan, scratch, text, profile, None)
                 .map_err(|e: DetectError| e.to_string())
         }
         CorpusMedium::Record => {
-            let fields_vec = case.fields.as_deref().ok_or_else(|| {
+            let fields_vec = case_ref.case.fields.as_deref().ok_or_else(|| {
                 format!(
-                    "case '{}' at {}:{line_no} has medium='record' without 'fields'",
-                    case.id,
-                    file.display()
+                    "case '{}' at {}:{} has medium='record' without 'fields'",
+                    case_ref.case.id,
+                    case_ref.file.display(),
+                    case_ref.line_no
                 )
             })?;
             let record_fields: Vec<RecordField<'_>> = fields_vec
@@ -533,10 +645,52 @@ fn scan_case(
                     value: f.value.as_str(),
                 })
                 .collect();
-            scan_record_with_profile(plan, scratch, &record_fields, profile, None)
+            engine
+                .scan_record_with_profile(plan, scratch, &record_fields, profile, None)
                 .map_err(|e: DetectError| e.to_string())
         }
     }
+}
+
+type ParityTuple<'a> = (&'a str, Option<u32>, usize, usize, u16, u32);
+
+fn finding_tuple(finding: &Finding) -> ParityTuple<'_> {
+    (
+        finding.detector_key.as_str(),
+        finding.field_index,
+        finding.start,
+        finding.end,
+        finding.confidence_bp,
+        finding.flags.bits(),
+    )
+}
+
+pub(crate) fn compare_findings_parity(
+    left_label: &str,
+    left: &[Finding],
+    right_label: &str,
+    right: &[Finding],
+) -> Option<String> {
+    let left_tuples: Vec<ParityTuple<'_>> = left.iter().map(finding_tuple).collect();
+    let right_tuples: Vec<ParityTuple<'_>> = right.iter().map(finding_tuple).collect();
+    if left_tuples == right_tuples {
+        return None;
+    }
+    for (idx, (l, r)) in left_tuples.iter().zip(right_tuples.iter()).enumerate() {
+        if l != r {
+            return Some(format!(
+                "{left_label} emitted {} finding(s), {right_label} emitted {} finding(s); first mismatch at index {idx}: left={l:?}, right={r:?}",
+                left_tuples.len(),
+                right_tuples.len()
+            ));
+        }
+    }
+    Some(format!(
+        "{left_label} emitted {} finding(s), {right_label} emitted {} finding(s); prefix matches up to index {}",
+        left_tuples.len(),
+        right_tuples.len(),
+        left_tuples.len().min(right_tuples.len())
+    ))
 }
 
 fn extract_finding_value<'a>(case: &'a CorpusCase, finding: &ads_detect::Finding) -> &'a str {
@@ -575,8 +729,13 @@ fn format_fn_miss_details(exp: &ExpectedFinding) -> String {
     }
 }
 
-fn record_negative_case_stats(case: &CorpusCase, findings_len: usize, report: &mut CorpusReport) {
-    if !case.expected.is_empty() {
+fn record_negative_case_stats(
+    case: &CorpusCase,
+    is_originally_negative: bool,
+    findings_len: usize,
+    report: &mut CorpusReport,
+) {
+    if !is_originally_negative {
         return;
     }
     let case_bytes: usize = match case.medium {
@@ -649,8 +808,8 @@ fn match_expected_findings(
     matched_findings
 }
 
-fn write_score_record(
-    writer: &mut BufWriter<File>,
+fn write_score_record<W: Write>(
+    writer: &mut W,
     case: &CorpusCase,
     finding: &ads_detect::Finding,
     is_tp: bool,
@@ -675,17 +834,93 @@ fn write_score_record(
         .map_err(|e| format!("failed to write score record: {e}"))
 }
 
-fn evaluate_case(
+fn check_case_parity(
     plan: &DetectionPlan,
     scratch: &mut DetectionScratch,
-    file: &Path,
-    line_no: usize,
-    case: &CorpusCase,
-    strict_fp: bool,
-    state: &mut EvalState<'_>,
+    (ref_plan, ref_scratch): (&ReferencePlan, &mut ReferenceScratch),
+    case_ref: CaseRef<'_>,
+    rust_findings: &[Finding],
+    report: &mut CorpusReport,
 ) -> Result<(), String> {
-    let output = scan_case(plan, scratch, file, line_no, case)?;
-    record_negative_case_stats(case, output.findings.len(), state.report);
+    let ref_output = scan_case_with_engine(&ReferenceEngine, ref_plan, ref_scratch, case_ref)?;
+    if let Some(details) =
+        compare_findings_parity("rust", rust_findings, "reference", &ref_output.findings)
+    {
+        report.parity_mismatches.push(ParityMismatch {
+            file: case_ref.file.to_path_buf(),
+            line: case_ref.line_no,
+            case_id: case_ref.case.id.clone(),
+            check: "rust_vs_reference",
+            details,
+        });
+    }
+    if case_ref.case.medium == CorpusMedium::Text {
+        let text = case_ref.case.text.as_deref().ok_or_else(|| {
+            format!(
+                "case '{}' at {}:{} has medium='text' without 'text'",
+                case_ref.case.id,
+                case_ref.file.display(),
+                case_ref.line_no
+            )
+        })?;
+        let striped_output = scan_text_striped_with_profile(
+            plan,
+            scratch,
+            text,
+            PARITY_STRIPE_SIZE,
+            case_ref.case.profile.into(),
+            None,
+        )
+        .map_err(|e: DetectError| e.to_string())?;
+        if let Some(details) = compare_findings_parity(
+            "full",
+            rust_findings,
+            "striped(64)",
+            &striped_output.findings,
+        ) {
+            report.parity_mismatches.push(ParityMismatch {
+                file: case_ref.file.to_path_buf(),
+                line: case_ref.line_no,
+                case_id: case_ref.case.id.clone(),
+                check: "full_vs_striped",
+                details,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn evaluate_case<W: Write>(
+    plan: &DetectionPlan,
+    scratch: &mut DetectionScratch,
+    reference: Option<(&ReferencePlan, &mut ReferenceScratch)>,
+    case_ref: CaseRef<'_>,
+    negativity: CaseNegativity,
+    strict_fp: bool,
+    state: &mut EvalState<'_, W>,
+) -> Result<(), CaseEvalError> {
+    let output =
+        scan_case_with_engine(&RustEngine, plan, scratch, case_ref).map_err(CaseEvalError::Scan)?;
+
+    if let Some(ref_pair) = reference {
+        check_case_parity(
+            plan,
+            scratch,
+            ref_pair,
+            case_ref,
+            &output.findings,
+            state.report,
+        )
+        .map_err(CaseEvalError::Scan)?;
+    }
+
+    let case = case_ref.case;
+    record_negative_case_stats(
+        case,
+        negativity.is_originally_negative,
+        output.findings.len(),
+        state.report,
+    );
 
     let forbidden_set: BTreeSet<&str> = case
         .forbidden_detectors
@@ -693,23 +928,23 @@ fn evaluate_case(
         .map(String::as_str)
         .collect();
     let matched_findings = match_expected_findings(
-        file,
-        line_no,
+        case_ref.file,
+        case_ref.line_no,
         case,
         &output.findings,
         &forbidden_set,
         state.report,
     );
 
-    let is_pure_negative_trap = case.expected.is_empty() && case.forbidden_detectors.is_empty();
-    let is_blocking_trap = is_pure_negative_trap && !case.allow_extra_findings;
+    let is_blocking_trap =
+        negativity.is_originally_pure_negative_trap && !case.allow_extra_findings;
     let is_strict_fp = strict_fp && !case.allow_extra_findings;
 
     for (j, f) in output.findings.iter().enumerate() {
         let is_tp = matched_findings[j];
         state.calibration.push(f.confidence, is_tp);
         if let Some(writer) = state.score_writer.as_deref_mut() {
-            write_score_record(writer, case, f, is_tp)?;
+            write_score_record(writer, case, f, is_tp).map_err(CaseEvalError::ScoreWrite)?;
         }
         if is_tp {
             continue;
@@ -734,8 +969,8 @@ fn evaluate_case(
                 "strict-fp unexpected finding"
             };
             state.report.misses.push(CorpusMiss {
-                file: file.to_path_buf(),
-                line: line_no,
+                file: case_ref.file.to_path_buf(),
+                line: case_ref.line_no,
                 case_id: case.id.clone(),
                 kind: "FP",
                 detector_key: f.detector_key.clone(),
@@ -1298,5 +1533,484 @@ tests:
         assert_eq!(rows[2]["profile"], "high_recall");
         assert_eq!(rows[2]["is_tp"], true);
         assert_eq!(rows[2]["field_index"], 0);
+    }
+
+    const TEST_TOKEN_YAML: &str = r#"key: "sec.api_token"
+version: "1.0.0"
+severity: "critical"
+category: "secret"
+jurisdiction: "global"
+tags: ["token"]
+pattern: 'TOK-[A-Z0-9]{8}'
+boundary: "WordAscii"
+normalizer: "Raw"
+normalizer_version: 1
+validators:
+  - ShannonEntropy:
+      min_bits_per_char: 2.5
+scoring:
+  prior: -1.0
+  report_threshold: 0.7
+  pattern_llr: 2.0
+  field_weights: {}
+  context_weights: {}
+  left_ctx: 16
+  right_ctx: 16
+mask_default:
+  strategy: "PreserveFormat"
+  keep_first: 4
+  keep_last: 2
+  mask_char: "*"
+tests:
+  tp:
+    - text: "TOK-A1B2C3D4"
+  fp:
+    - text: "TOK-11111111"
+"#;
+
+    fn build_pack_from_yaml(
+        dir: &Path,
+        pack_id: &str,
+        file_name: &str,
+        yaml: &str,
+    ) -> Arc<Pack> {
+        fs::create_dir_all(dir.join("detectors")).unwrap();
+        fs::create_dir_all(dir.join("locales")).unwrap();
+        fs::write(
+            dir.join("pack.toml"),
+            format!("pack_id = \"{pack_id}\"\npack_version = \"1.0.0\"\nmin_engine_abi = 1\n"),
+        )
+        .unwrap();
+        fs::write(dir.join("detectors").join(file_name), yaml).unwrap();
+        let slug = file_name
+            .trim_end_matches(".yaml")
+            .replace('_', "-");
+        let key = yaml
+            .lines()
+            .find_map(|l| l.strip_prefix("key:"))
+            .map_or(slug, |s| s.trim().trim_matches('"').replace(['.', '_'], "-"));
+        fs::write(
+            dir.join("locales/en.ftl"),
+            format!("detector-{key}-name = Test\ndetector-{key}-description = Test desc\n"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("locales/ru.ftl"),
+            format!("detector-{key}-name = Тест\ndetector-{key}-description = Тест опис\n"),
+        )
+        .unwrap();
+
+        let signing_key = SigningKey::from_bytes(&[7u8; 32]);
+        let (bytes, _) = compile_pack_to_bytes(dir, None, &signing_key).unwrap();
+        Arc::new(
+            Pack::from_bytes_allow_untrusted(
+                &bytes,
+                &TrustStore::default(),
+                &PackLoadLimits::default(),
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn parity_check_passes_across_long_striped_text_and_record_cases() {
+        use ads_detect::{ReferencePlan, ReferenceScratch};
+
+        let tmp = TempDir::new().unwrap();
+        let inn_pack = build_pack_from_yaml(&tmp.path().join("p_inn"), "ads.test.inn", "ru_inn_12.yaml", TEST_INN_YAML);
+        let tok_pack = build_pack_from_yaml(&tmp.path().join("p_tok"), "ads.test.tok", "sec_token.yaml", TEST_TOKEN_YAML);
+        let sources = vec![
+            (PackSourceKind::External, inn_pack),
+            (PackSourceKind::External, tok_pack),
+        ];
+
+        let plan = DetectionPlan::from_sources_with_options(
+            sources.clone(),
+            &BTreeSet::new(),
+            &PlanOptions::default(),
+        )
+        .unwrap();
+        let mut scratch = DetectionScratch::new(&plan, ScratchBudget::default()).unwrap();
+
+        let ref_plan = ReferencePlan::from_sources_with_options(
+            sources,
+            &BTreeSet::new(),
+            &PlanOptions::default(),
+        )
+        .unwrap();
+        let mut ref_scratch = ReferenceScratch::new(&ref_plan, ScratchBudget::default()).unwrap();
+
+        // Text > 64 bytes so stripe_size = 64 splits across multiple windows.
+        let long_prefix = "обычный нейтральный текст без цифр и секретов длиной более шестидесяти четырех байт ";
+        let long_text = format!("{long_prefix}инн 500100732259 и токен TOK-A1B2C3D4 в конце строки");
+
+        let corpus_path = tmp.path().join("parity_ok.jsonl");
+        fs::write(
+            &corpus_path,
+            format!(
+                concat!(
+                    "{{\"id\":\"t_long\",\"medium\":\"text\",\"text\":{},\"expected\":[{{\"detector_key\":\"ru.inn.12\",\"value\":\"500100732259\"}},{{\"detector_key\":\"sec.api_token\",\"value\":\"TOK-A1B2C3D4\"}}]}}\n",
+                    "{{\"id\":\"r_parity\",\"medium\":\"record\",\"profile\":\"high_recall\",\"fields\":[{{\"name\":\"inn\",\"value\":\"500100732259\"}},{{\"name\":\"note\",\"value\":\"TOK-A1B2C3D4\"}}],\"expected\":[{{\"detector_key\":\"ru.inn.12\",\"value\":\"500100732259\",\"field_index\":0}},{{\"detector_key\":\"sec.api_token\",\"value\":\"TOK-A1B2C3D4\",\"field_index\":1}}]}}\n"
+                ),
+                serde_json::to_string(&long_text).unwrap(),
+            ),
+        )
+        .unwrap();
+
+        let report = super::run_corpus_with_parity(
+            &plan,
+            &mut scratch,
+            Some((&ref_plan, &mut ref_scratch)),
+            &corpus_path,
+            &CorpusRunOptions::default(),
+        )
+        .unwrap();
+
+        assert!(report.parity_mismatches.is_empty(), "unexpected parity mismatches: {:?}", report.parity_mismatches);
+        assert!(report.is_pass());
+        assert_eq!(report.summary.tp, 4);
+    }
+
+    #[test]
+    fn parity_check_records_rust_vs_reference_and_full_vs_striped_mismatches() {
+        use ads_detect::{ReferencePlan, ReferenceScratch};
+
+        let tmp = TempDir::new().unwrap();
+        let inn_pack = build_pack_from_yaml(&tmp.path().join("p_inn"), "ads.test.inn", "ru_inn_12.yaml", TEST_INN_YAML);
+        let tok_pack = build_pack_from_yaml(&tmp.path().join("p_tok"), "ads.test.tok", "sec_token.yaml", TEST_TOKEN_YAML);
+
+        let plan = DetectionPlan::from_sources_with_options(
+            vec![(PackSourceKind::External, inn_pack)],
+            &BTreeSet::new(),
+            &PlanOptions::default(),
+        )
+        .unwrap();
+        let mut scratch = DetectionScratch::new(&plan, ScratchBudget::default()).unwrap();
+
+        // Intentionally different ReferencePlan to verify mismatch recording.
+        let ref_plan = ReferencePlan::from_sources_with_options(
+            vec![(PackSourceKind::External, tok_pack)],
+            &BTreeSet::new(),
+            &PlanOptions::default(),
+        )
+        .unwrap();
+        let mut ref_scratch = ReferenceScratch::new(&ref_plan, ScratchBudget::default()).unwrap();
+
+        let corpus_path = tmp.path().join("parity_mismatch.jsonl");
+        fs::write(
+            &corpus_path,
+            r#"{"id":"mismatch_1","medium":"text","text":"инн 500100732259","expected":[{"detector_key":"ru.inn.12","value":"500100732259"}]}"#,
+        )
+        .unwrap();
+
+        let report = super::run_corpus_with_parity(
+            &plan,
+            &mut scratch,
+            Some((&ref_plan, &mut ref_scratch)),
+            &corpus_path,
+            &CorpusRunOptions::default(),
+        )
+        .unwrap();
+
+        assert_eq!(report.parity_mismatches.len(), 1);
+        let m = &report.parity_mismatches[0];
+        assert_eq!(m.file, corpus_path);
+        assert_eq!(m.line, 1);
+        assert_eq!(m.case_id, "mismatch_1");
+        assert_eq!(m.check, "rust_vs_reference");
+        assert_ne!(m.details, "");
+
+        // Also verify full_vs_striped mismatch detection helper directly.
+        let left = vec![ads_detect::Finding {
+            detector_id: ads_types::DetectorId(0),
+            detector_key: String::from("ru.inn.12"),
+            severity: ads_types::Severity::High,
+            field_index: None,
+            flags: ads_types::FindingFlags::EMPTY,
+            validator_strength: ads_validate::ValidatorStrength::ChecksumOrCrypto,
+            start: 7,
+            end: 19,
+            confidence: 0.9,
+            confidence_bp: 9000,
+        }];
+        let diff = super::compare_findings_parity("full", &left, "striped(64)", &[]);
+        assert!(diff.is_some());
+    }
+
+    #[test]
+    fn subset_filtering_narrows_expectations_preserves_original_negativity_and_allows_empty() {
+        let tmp = TempDir::new().unwrap();
+        let inn_pack = build_pack_from_yaml(&tmp.path().join("p_inn"), "ads.test.inn", "ru_inn_12.yaml", TEST_INN_YAML);
+        let tok_pack = build_pack_from_yaml(&tmp.path().join("p_tok"), "ads.test.tok", "sec_token.yaml", TEST_TOKEN_YAML);
+
+        let inn_plan = DetectionPlan::from_sources_with_options(
+            vec![(PackSourceKind::External, inn_pack)],
+            &BTreeSet::new(),
+            &PlanOptions::default(),
+        )
+        .unwrap();
+        let mut inn_scratch = DetectionScratch::new(&inn_plan, ScratchBudget::default()).unwrap();
+
+        let tok_plan = DetectionPlan::from_sources_with_options(
+            vec![(PackSourceKind::External, tok_pack)],
+            &BTreeSet::new(),
+            &PlanOptions::default(),
+        )
+        .unwrap();
+        let mut tok_scratch = DetectionScratch::new(&tok_plan, ScratchBudget::default()).unwrap();
+
+        let corpus_path = tmp.path().join("subset_cases.jsonl");
+        fs::write(
+            &corpus_path,
+            concat!(
+                // Matches only inn when narrowed to {ru.inn.12}; sec.api_token is dropped from expected.
+                r#"{"id":"both","medium":"text","text":"инн 500100732259 и TOK-A1B2C3D4","expected":[{"detector_key":"ru.inn.12","value":"500100732259"},{"detector_key":"sec.api_token","value":"TOK-A1B2C3D4"}]}"#,
+                "\n",
+                // Expected is sec.api_token and forbidden is ru.inn.12; under inn_plan ({ru.inn.12}),
+                // expected narrows to [] without triggering ru.inn.12 or becoming a negative trap.
+                r#"{"id":"pos_with_forbidden_inn_clean","medium":"text","text":"просто TOK-A1B2C3D4","expected":[{"detector_key":"sec.api_token","value":"TOK-A1B2C3D4"}],"forbidden_detectors":["ru.inn.12"]}"#,
+                "\n",
+                // Pure negative case always enters every subset.
+                r#"{"id":"pure_neg","medium":"text","text":"чистый текст","expected":[]}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        let inn_active: BTreeSet<String> = [String::from("ru.inn.12")].into_iter().collect();
+        let inn_opts = CorpusRunOptions {
+            active_detectors: Some(inn_active),
+            allow_empty: true,
+            ..CorpusRunOptions::default()
+        };
+        let inn_report =
+            run_corpus_with_options(&inn_plan, &mut inn_scratch, &corpus_path, &inn_opts).unwrap();
+        assert_eq!(inn_report.cases_count, 3);
+        assert_eq!(inn_report.summary.tp, 1);
+        assert_eq!(inn_report.summary.fn_count, 0);
+        assert_eq!(inn_report.blocking_fp, 0);
+        assert!(inn_report.is_pass());
+        // Only "pure_neg" ("чистый текст" = 23 bytes) counts towards negative_bytes!
+        assert_eq!(inn_report.negative_bytes, "чистый текст".len());
+
+        // Subset with 0 matching cases (allow_empty = true) returns Ok with cases_count == 0.
+        let inn_only_corpus = tmp.path().join("inn_only.jsonl");
+        fs::write(
+            &inn_only_corpus,
+            r#"{"id":"only_inn","medium":"text","text":"инн 500100732259","expected":[{"detector_key":"ru.inn.12","value":"500100732259"}]}"#,
+        )
+        .unwrap();
+        let tok_active: BTreeSet<String> = [String::from("sec.api_token")].into_iter().collect();
+        let empty_subset_report = run_corpus_with_options(
+            &tok_plan,
+            &mut tok_scratch,
+            &inn_only_corpus,
+            &CorpusRunOptions {
+                active_detectors: Some(tok_active),
+                allow_empty: true,
+                ..CorpusRunOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(empty_subset_report.cases_count, 0);
+        assert!(empty_subset_report.is_pass());
+    }
+
+    #[test]
+    fn subset_narrowed_positive_case_does_not_become_negative_trap() {
+        let tmp = TempDir::new().unwrap();
+        let inn_pack = build_pack_from_yaml(&tmp.path().join("p_inn2"), "ads.test.inn", "ru_inn_12.yaml", TEST_INN_YAML);
+        let tok_pack = build_pack_from_yaml(&tmp.path().join("p_tok2"), "ads.test.tok", "sec_token.yaml", TEST_TOKEN_YAML);
+
+        let trap_check_path = tmp.path().join("no_trap_promotion.jsonl");
+        fs::write(
+            &trap_check_path,
+            concat!(
+                r#"{"id":"narrowed_empty","medium":"text","text":"TOK-A1B2C3D4","expected":[{"detector_key":"other.det","value":"X"}],"forbidden_detectors":["ru.inn.12"]}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let both_plan = DetectionPlan::from_sources_with_options(
+            vec![
+                (PackSourceKind::External, inn_pack),
+                (PackSourceKind::External, tok_pack),
+            ],
+            &BTreeSet::new(),
+            &PlanOptions::default(),
+        )
+        .unwrap();
+        let mut both_scratch = DetectionScratch::new(&both_plan, ScratchBudget::default()).unwrap();
+        let both_active: BTreeSet<String> = [String::from("ru.inn.12"), String::from("sec.api_token")]
+            .into_iter()
+            .collect();
+        let non_strict_report = run_corpus_with_options(
+            &both_plan,
+            &mut both_scratch,
+            &trap_check_path,
+            &CorpusRunOptions {
+                strict_fp: false,
+                active_detectors: Some(both_active.clone()),
+                allow_empty: true,
+                ..CorpusRunOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(non_strict_report.cases_count, 1);
+        assert_eq!(non_strict_report.summary.fp, 1);
+        assert_eq!(non_strict_report.blocking_fp, 0, "narrowed positive case must not become negative trap");
+        assert_eq!(non_strict_report.negative_bytes, 0);
+
+        let strict_report = run_corpus_with_options(
+            &both_plan,
+            &mut both_scratch,
+            &trap_check_path,
+            &CorpusRunOptions {
+                strict_fp: true,
+                active_detectors: Some(both_active),
+                allow_empty: true,
+                ..CorpusRunOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(strict_report.blocking_fp, 1);
+        assert!(!strict_report.is_pass());
+    }
+
+    #[test]
+    fn subset_targeted_negative_case_does_not_become_pure_negative_trap() {
+        let tmp = TempDir::new().unwrap();
+        let tok_pack = build_pack_from_yaml(
+            &tmp.path().join("p_tok_f1"),
+            "ads.test.tok",
+            "sec_token.yaml",
+            TEST_TOKEN_YAML,
+        );
+        let tok_plan = DetectionPlan::from_sources_with_options(
+            vec![(PackSourceKind::External, tok_pack)],
+            &BTreeSet::new(),
+            &PlanOptions::default(),
+        )
+        .unwrap();
+        let mut tok_scratch = DetectionScratch::new(&tok_plan, ScratchBudget::default()).unwrap();
+
+        let corpus_path = tmp.path().join("targeted_neg.jsonl");
+        fs::write(
+            &corpus_path,
+            r#"{"id":"targeted_neg","medium":"text","text":"TOK-A1B2C3D4","expected":[],"forbidden_detectors":["ru.inn.12"]}"#,
+        )
+        .unwrap();
+
+        let tok_active: BTreeSet<String> = [String::from("sec.api_token")].into_iter().collect();
+        let non_strict = run_corpus_with_options(
+            &tok_plan,
+            &mut tok_scratch,
+            &corpus_path,
+            &CorpusRunOptions {
+                strict_fp: false,
+                active_detectors: Some(tok_active.clone()),
+                allow_empty: true,
+                ..CorpusRunOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(non_strict.cases_count, 1);
+        assert_eq!(non_strict.summary.fp, 1);
+        assert_eq!(
+            non_strict.blocking_fp, 0,
+            "targeted negative case with non-empty original forbidden_detectors must not become a pure negative trap"
+        );
+        assert!(non_strict.is_pass());
+
+        let strict = run_corpus_with_options(
+            &tok_plan,
+            &mut tok_scratch,
+            &corpus_path,
+            &CorpusRunOptions {
+                strict_fp: true,
+                active_detectors: Some(tok_active),
+                allow_empty: true,
+                ..CorpusRunOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(strict.blocking_fp, 1);
+        assert!(!strict.is_pass());
+    }
+
+    struct FailingWriter;
+    impl std::io::Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("disk full"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn dump_scores_error_preserves_score_source_without_scan_error_prefix() {
+        let tmp = TempDir::new().unwrap();
+        let (plan, mut scratch) = build_inn_plan(&tmp);
+        let corpus_path = tmp.path().join("corpus.jsonl");
+        fs::write(
+            &corpus_path,
+            r#"{"id":"p1","medium":"text","text":"инн 500100732259","expected":[{"detector_key":"ru.inn.12","value":"500100732259"}]}"#,
+        )
+        .unwrap();
+
+        // Pass an existing directory as dump_scores -> File::create fails.
+        let bad_dump_path = tmp.path().join("dir_as_file");
+        fs::create_dir_all(&bad_dump_path).unwrap();
+        let err = run_corpus_with_options(
+            &plan,
+            &mut scratch,
+            &corpus_path,
+            &CorpusRunOptions {
+                dump_scores: Some(bad_dump_path),
+                ..CorpusRunOptions::default()
+            },
+        )
+        .expect_err("directory as dump_scores must fail");
+        assert!(
+            !err.contains("scan error in"),
+            "score dump error must not be wrapped as scan error: {err}"
+        );
+        assert!(
+            err.contains("score dump"),
+            "expected score dump error context, got: {err}"
+        );
+
+        let mut report = super::CorpusReport::default();
+        let mut cal = super::CalibrationAccumulator::default();
+        let mut failing_writer = FailingWriter;
+        let mut state = super::EvalState {
+            report: &mut report,
+            calibration: &mut cal,
+            score_writer: Some(&mut failing_writer),
+        };
+        let case: CorpusCase = serde_json::from_str(
+            r#"{"id":"p1","medium":"text","text":"инн 500100732259","expected":[{"detector_key":"ru.inn.12","value":"500100732259"}]}"#,
+        )
+        .unwrap();
+        let case_ref = super::CaseRef {
+            file: &corpus_path,
+            line_no: 1,
+            case: &case,
+        };
+        let eval_err = super::evaluate_case(
+            &plan,
+            &mut scratch,
+            None,
+            case_ref,
+            super::CaseNegativity {
+                is_originally_negative: false,
+                is_originally_pure_negative_trap: false,
+            },
+            false,
+            &mut state,
+        )
+        .expect_err("write failure must return CaseEvalError::ScoreWrite");
+        assert!(matches!(eval_err, super::CaseEvalError::ScoreWrite(_)));
     }
 }
