@@ -1,6 +1,8 @@
 //! Pure-Rust OS path resolution (`Portable` / `Installed`), directory layout, and safe ID validation.
 
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
 use crate::error::ConfigError;
@@ -300,6 +302,30 @@ impl WorkspacePaths {
         self.config_dir().join("jobs")
     }
 
+    /// Path to `connections/`.
+    #[must_use]
+    pub fn connections_dir(&self) -> PathBuf {
+        self.config_dir().join("connections")
+    }
+
+    /// Path to `secrets/`.
+    #[must_use]
+    pub fn secrets_dir(&self) -> PathBuf {
+        self.data_dir().join("secrets")
+    }
+
+    /// Path to `secrets/vault.enc`.
+    #[must_use]
+    pub fn secret_vault_file(&self) -> PathBuf {
+        self.secrets_dir().join("vault.enc")
+    }
+
+    /// Path to `secrets/.vault.lock`.
+    #[must_use]
+    pub fn secret_vault_lock_file(&self) -> PathBuf {
+        self.secrets_dir().join(".vault.lock")
+    }
+
     /// Path to `scans/`.
     #[must_use]
     pub fn scans_dir(&self) -> PathBuf {
@@ -345,8 +371,9 @@ impl WorkspacePaths {
         format!("ads-ws-{hash:016x}")
     }
 
-    /// Creates the standard workspace directory tree (`keys/`, `packs/`, `profiles/`, `jobs/`, `scans/`).
+    /// Creates the standard workspace directory tree (`keys/`, `packs/`, `profiles/`, `jobs/`, `connections/`, `secrets/`, `scans/`).
     pub fn init_dirs(&self) -> Result<(), ConfigError> {
+        let secrets_dir = self.secrets_dir();
         let dirs = [
             self.config_dir().to_path_buf(),
             self.data_dir().to_path_buf(),
@@ -354,11 +381,16 @@ impl WorkspacePaths {
             self.packs_dir(),
             self.profiles_dir(),
             self.jobs_dir(),
+            self.connections_dir(),
+            secrets_dir.clone(),
             self.scans_dir(),
         ];
         for dir in dirs {
             fs::create_dir_all(&dir).map_err(|err| ConfigError::io(&dir, err))?;
         }
+        #[cfg(unix)]
+        fs::set_permissions(&secrets_dir, fs::Permissions::from_mode(0o700))
+            .map_err(|err| ConfigError::io(&secrets_dir, err))?;
         Ok(())
     }
 }

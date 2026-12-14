@@ -257,8 +257,15 @@ pub(crate) fn cleanup_orphaned_temp_files(
         paths.packs_dir(),
         paths.profiles_dir(),
         paths.jobs_dir(),
+        paths.connections_dir(),
     ] {
         report.removed_temp_files += remove_temp_files_in_dir(&dir)?;
+    }
+
+    let secrets_dir = paths.secrets_dir();
+    if is_real_dir(&secrets_dir) {
+        let _exclusive = FileLockGuard::acquire_exclusive(&paths.secret_vault_lock_file())?;
+        report.removed_temp_files += remove_temp_files_in_dir(&secrets_dir)?;
     }
 
     let scans_dir = paths.scans_dir();
@@ -357,6 +364,8 @@ fn is_hidden_entry(name: &std::ffi::OsStr) -> bool {
 fn is_orphan_temp_filename(name: &str) -> bool {
     name != ".index.lock"
         && name != ".wal.lock"
+        && name != ".vault.lock"
+        && name != "vault.enc"
         && (name.starts_with(".tmp")
             || Path::new(name)
                 .extension()

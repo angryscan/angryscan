@@ -16,7 +16,7 @@ use crate::error::ConfigError;
 use crate::paths::{WorkspacePaths, is_explicit_path, validate_safe_id};
 use crate::secret_ref::SecretRef;
 
-/// Current schema version for `config.toml`, `packs/trust.toml`, `profiles/<id>.toml`, and `jobs/<id>.toml`.
+/// Current schema version for `config.toml`, `packs/trust.toml`, `profiles/<id>.toml`, `jobs/<id>.toml`, and `connections/<id>.toml`.
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 
 /// Default scan profile identifier referenced by [`WorkspaceConfig`].
@@ -677,7 +677,6 @@ impl Default for ConnectionConfig {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawConnectionConfig {
@@ -692,7 +691,6 @@ struct RawConnectionConfig {
     secrets: BTreeMap<String, String>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn parse_connection_toml(
     content: &str,
     path: Option<&Path>,
@@ -765,6 +763,14 @@ pub(crate) fn validate_connection_config_inner(
                     "invalid secret field path '{dot_path}': must match ^[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)*$"
                 ),
             });
+        }
+        for (idx, _) in dot_path.match_indices('.') {
+            let prefix = &dot_path[..idx];
+            if conn.secrets.contains_key(prefix) {
+                return Err(ConfigError::InvalidConfig {
+                    reason: format!("conflicting secret field paths '{prefix}' and '{dot_path}'"),
+                });
+            }
         }
         let _ = SecretRef::parse(&secret_ref.to_string())?;
         check_secret_config_overlap(dot_path, &conn.config)?;
@@ -1114,6 +1120,54 @@ mode = "bearer"
 "#;
         let conn = parse_connection_toml(disjoint_toml, None).expect("toml parses");
         validate_connection_config(&conn).expect("disjoint sibling keys must pass");
+    }
+
+    #[test]
+    fn validate_connection_config_rejects_prefix_conflicts_inside_secrets() {
+        let mut conn = valid_conn();
+        conn.secrets.clear();
+        conn.secrets.insert(
+            String::from("auth"),
+            SecretRef::Vault {
+                key: String::from("k1"),
+            },
+        );
+        // "auth-1" sorts between "auth" and "auth.token" in BTreeMap ('-' = 45 < '.' = 46).
+        conn.secrets.insert(
+            String::from("auth-1"),
+            SecretRef::Vault {
+                key: String::from("k_sibling"),
+            },
+        );
+        conn.secrets.insert(
+            String::from("auth.token"),
+            SecretRef::Vault {
+                key: String::from("k2"),
+            },
+        );
+        assert!(matches!(
+            validate_connection_config(&conn),
+            Err(ConfigError::InvalidConfig { .. })
+        ));
+
+        let mut deep_conn = valid_conn();
+        deep_conn.secrets.clear();
+        deep_conn.secrets.insert(
+            String::from("a.b"),
+            SecretRef::Vault {
+                key: String::from("k1"),
+            },
+        );
+        deep_conn.secrets.insert(
+            String::from("a.b.c"),
+            SecretRef::Vault {
+                key: String::from("k2"),
+            },
+        );
+        assert!(matches!(
+            validate_connection_config(&deep_conn),
+            Err(ConfigError::InvalidConfig { .. })
+        ));
     }
 
     #[test]
