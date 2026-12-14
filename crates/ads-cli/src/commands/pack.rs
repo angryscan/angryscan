@@ -751,24 +751,60 @@ fn collect_uncovered_detectors(plan: &DetectionPlan, report: &CorpusReport) -> V
     uncovered
 }
 
+#[derive(Clone, Copy)]
+enum BlockingFpPolicy {
+    All,
+    ForbiddenAndNegativeTraps,
+    ForbiddenOnly,
+}
+
+#[derive(Clone, Copy)]
+struct CoreGatePolicy {
+    require_full_coverage: bool,
+    enforce_zero_fn: bool,
+    blocking_fp: BlockingFpPolicy,
+}
+
 fn evaluate_core_corpus_gates(
     label: &str,
     plan: &DetectionPlan,
     report: &CorpusReport,
-    require_full_coverage: bool,
+    policy: CoreGatePolicy,
 ) -> (Vec<String>, Vec<String>) {
     let mut errors = Vec::new();
-    if !report.is_pass() {
+    let fn_failed = policy.enforce_zero_fn && report.summary.fn_count > 0;
+    let effective_blocking_fp = match policy.blocking_fp {
+        BlockingFpPolicy::All => report.blocking_fp,
+        BlockingFpPolicy::ForbiddenAndNegativeTraps => report.forbidden_fp + report.negative_trap_fp,
+        BlockingFpPolicy::ForbiddenOnly => report.forbidden_fp,
+    };
+
+    if fn_failed || effective_blocking_fp > 0 {
+        let failed_fn = if policy.enforce_zero_fn {
+            report.summary.fn_count
+        } else {
+            0
+        };
         eprintln!(
-            "{label} gate failed: {} false negatives, {} blocking false positives",
-            report.summary.fn_count, report.blocking_fp
+            "{label} gate failed: {failed_fn} false negatives, {effective_blocking_fp} blocking false positives"
         );
         for miss in &report.misses {
-            eprintln!("  MISS: {miss}");
+            let is_blocking_miss = match miss.kind {
+                "FN" => policy.enforce_zero_fn,
+                "FP" => match policy.blocking_fp {
+                    BlockingFpPolicy::All | BlockingFpPolicy::ForbiddenAndNegativeTraps => true,
+                    BlockingFpPolicy::ForbiddenOnly => {
+                        miss.details.starts_with("forbidden detector triggered")
+                    }
+                },
+                _ => true,
+            };
+            if is_blocking_miss {
+                eprintln!("  MISS: {miss}");
+            }
         }
         errors.push(format!(
-            "{label} assertions failed (FN={}, blocking_FP={})",
-            report.summary.fn_count, report.blocking_fp
+            "{label} assertions failed (FN={failed_fn}, blocking_FP={effective_blocking_fp})"
         ));
     }
 
@@ -787,7 +823,7 @@ fn evaluate_core_corpus_gates(
     }
 
     let uncovered = collect_uncovered_detectors(plan, report);
-    if require_full_coverage && !uncovered.is_empty() {
+    if policy.require_full_coverage && !uncovered.is_empty() {
         eprintln!(
             "{label} coverage gate failed: {} uncovered active detector(s): {}",
             uncovered.len(),
@@ -807,8 +843,19 @@ fn evaluate_corpus_gates(
     report: &CorpusReport,
     opts: &PackTestOptions<'_>,
 ) -> Vec<String> {
-    let (mut errors, _) =
-        evaluate_core_corpus_gates("corpus", plan, report, opts.require_full_coverage);
+    let blocking_fp = if opts.strict_fp {
+        BlockingFpPolicy::All
+    } else if opts.max_fp_per_mib.is_some() {
+        BlockingFpPolicy::ForbiddenOnly
+    } else {
+        BlockingFpPolicy::ForbiddenAndNegativeTraps
+    };
+    let policy = CoreGatePolicy {
+        require_full_coverage: opts.require_full_coverage,
+        enforce_zero_fn: opts.min_recall.is_none() && opts.min_f1.is_none(),
+        blocking_fp,
+    };
+    let (mut errors, _) = evaluate_core_corpus_gates("corpus", plan, report, policy);
 
     if let Some(min_p) = opts.min_precision {
         let p = report.summary.precision();
@@ -848,6 +895,22 @@ fn evaluate_corpus_gates(
     errors
 }
 
+fn build_reference_pair(
+    check_parity: bool,
+    sources: Vec<(PackSourceKind, Arc<Pack>)>,
+) -> Result<Option<(ReferencePlan, ReferenceScratch)>, Box<dyn Error>> {
+    if !check_parity {
+        return Ok(None);
+    }
+    let ref_plan = ReferencePlan::from_sources_with_options(
+        sources,
+        &BTreeSet::new(),
+        &PlanOptions::default(),
+    )?;
+    let ref_scratch = ReferenceScratch::new(&ref_plan, ScratchBudget::default())?;
+    Ok(Some((ref_plan, ref_scratch)))
+}
+
 fn run_pack_subset(
     subset: ResolvedSubset,
     corpus_path: &Path,
@@ -866,17 +929,7 @@ fn run_pack_subset(
     )?;
     let mut scratch = DetectionScratch::new(&plan, ScratchBudget::default())?;
 
-    let mut ref_pair = if opts.check_parity {
-        let ref_plan = ReferencePlan::from_sources_with_options(
-            sources,
-            &BTreeSet::new(),
-            &PlanOptions::default(),
-        )?;
-        let ref_scratch = ReferenceScratch::new(&ref_plan, ScratchBudget::default())?;
-        Some((ref_plan, ref_scratch))
-    } else {
-        None
-    };
+    let mut ref_pair = build_reference_pair(opts.check_parity, sources)?;
 
     let active_set: BTreeSet<String> = plan
         .detectors()
@@ -924,8 +977,12 @@ fn run_pack_subset(
     }
 
     let label = format!("subset '{}'", subset.name);
-    let (errors, uncovered_detectors) =
-        evaluate_core_corpus_gates(&label, &plan, &report, opts.require_full_coverage);
+    let policy = CoreGatePolicy {
+        require_full_coverage: opts.require_full_coverage,
+        enforce_zero_fn: true,
+        blocking_fp: BlockingFpPolicy::All,
+    };
+    let (errors, uncovered_detectors) = evaluate_core_corpus_gates(&label, &plan, &report, policy);
     let passed = errors.is_empty();
 
     Ok((
@@ -994,17 +1051,7 @@ fn run_corpus_test_suite(
     opts: &PackTestOptions<'_>,
 ) -> Result<(), Box<dyn Error>> {
     let mut scratch = DetectionScratch::new(plan, ScratchBudget::default())?;
-    let mut ref_pair = if opts.check_parity {
-        let ref_plan = ReferencePlan::from_sources_with_options(
-            sources,
-            &BTreeSet::new(),
-            &PlanOptions::default(),
-        )?;
-        let ref_scratch = ReferenceScratch::new(&ref_plan, ScratchBudget::default())?;
-        Some((ref_plan, ref_scratch))
-    } else {
-        None
-    };
+    let mut ref_pair = build_reference_pair(opts.check_parity, sources)?;
     let run_opts = CorpusRunOptions {
         strict_fp: opts.strict_fp,
         splits: opts.splits.clone(),
@@ -1659,9 +1706,11 @@ mod tests {
     use ed25519_dalek::SigningKey;
     use tempfile::TempDir;
 
+    use crate::commands::CorpusSplitArg;
+
     use super::{
-        CorpusSplit, CorpusSplitArg, OutputFormat, PackArgs, PackCommand, PackTestOptions,
-        cmd_test, validate_non_negative_threshold, validate_unit_threshold,
+        CorpusSplit, OutputFormat, PackArgs, PackCommand, PackTestOptions, cmd_test,
+        validate_non_negative_threshold, validate_unit_threshold,
     };
 
     #[derive(Debug, Parser)]
@@ -1720,41 +1769,13 @@ tests:
 "#;
 
     fn build_signed_inn_pack(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
-        let src_dir = dir.join("pack_src");
-        fs::create_dir_all(src_dir.join("detectors")).unwrap();
-        fs::create_dir_all(src_dir.join("locales")).unwrap();
-        fs::write(
-            src_dir.join("pack.toml"),
-            "pack_id = \"ads.test.inn\"\npack_version = \"1.0.0\"\nmin_engine_abi = 1\n",
+        build_signed_pack_with_key(
+            dir,
+            "ads.test.inn",
+            "ru_inn_12.yaml",
+            TEST_INN_YAML,
+            [9u8; 32],
         )
-        .unwrap();
-        fs::write(src_dir.join("detectors/ru_inn_12.yaml"), TEST_INN_YAML).unwrap();
-        fs::write(
-            src_dir.join("locales/en.ftl"),
-            "detector-ru-inn-12-name = INN 12\ndetector-ru-inn-12-description = Test INN 12\n",
-        )
-        .unwrap();
-        fs::write(
-            src_dir.join("locales/ru.ftl"),
-            "detector-ru-inn-12-name = ИНН 12\ndetector-ru-inn-12-description = Тестовый ИНН 12\n",
-        )
-        .unwrap();
-
-        let pack_out = dir.join("inn.adspack");
-        let pub_out = dir.join("inn.pub");
-        let sk = SigningKey::from_bytes(&[9u8; 32]);
-        build_pack_to_file(
-            &src_dir,
-            &pack_out,
-            &BuildOptions {
-                pack_version_override: None,
-                signing_source: SigningSource::Key(Box::new(sk)),
-                pubkey_out: Some(&pub_out),
-                require_locales: true,
-            },
-        )
-        .unwrap();
-        (pack_out, pub_out)
     }
 
     #[test]
@@ -2474,5 +2495,161 @@ tests:
             pack_subsets: Vec::new(),
         };
         cmd_test(&opts).unwrap();
+    }
+
+    fn base_pack_test_opts<'a>(
+        packs: &'a [std::path::PathBuf],
+        pubkeys: &'a [std::path::PathBuf],
+        corpus: &'a Path,
+    ) -> PackTestOptions<'a> {
+        PackTestOptions {
+            packs,
+            pubkeys,
+            corpus: Some(corpus),
+            require_full_coverage: false,
+            strict_fp: false,
+            min_precision: None,
+            min_recall: None,
+            min_f1: None,
+            max_fp_per_mib: None,
+            max_ece: None,
+            splits: Vec::new(),
+            tags: Vec::new(),
+            format: OutputFormat::Text,
+            report_out: None,
+            dump_scores: None,
+            check_parity: false,
+            pack_subsets: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn cmd_test_min_recall_and_min_f1_allow_nonzero_fn_above_threshold_and_fail_below() {
+        let tmp = TempDir::new().unwrap();
+        let (pack_path, pub_path) = build_signed_inn_pack(tmp.path());
+        let packs = std::slice::from_ref(&pack_path);
+        let pubkeys = std::slice::from_ref(&pub_path);
+
+        // Case 1 matches (TP=1), Case 2 misses (FN=1) -> recall=0.5, precision=1.0, F1=2/3.
+        let corpus_path = tmp.path().join("recall_f1.jsonl");
+        fs::write(
+            &corpus_path,
+            concat!(
+                r#"{"id":"hit","medium":"text","text":"инн 500100732259","expected":[{"detector_key":"ru.inn.12","value":"500100732259"}]}"#,
+                "\n",
+                r#"{"id":"miss","medium":"text","text":"простой текст без номера","expected":[{"detector_key":"ru.inn.12","value":"500100732259"}]}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        let recall_pass_opts = PackTestOptions {
+            min_recall: Some(0.5),
+            ..base_pack_test_opts(packs, pubkeys, &corpus_path)
+        };
+        cmd_test(&recall_pass_opts).unwrap();
+
+        let recall_fail_opts = PackTestOptions {
+            min_recall: Some(0.6),
+            ..base_pack_test_opts(packs, pubkeys, &corpus_path)
+        };
+        let recall_err = cmd_test(&recall_fail_opts)
+            .expect_err("recall 0.5 < 0.6 must fail recall gate")
+            .to_string();
+        assert!(
+            recall_err.contains("recall gate failed"),
+            "unexpected error: {recall_err}"
+        );
+
+        let f1_pass_opts = PackTestOptions {
+            min_f1: Some(0.5),
+            ..base_pack_test_opts(packs, pubkeys, &corpus_path)
+        };
+        cmd_test(&f1_pass_opts).unwrap();
+
+        let f1_fail_opts = PackTestOptions {
+            min_f1: Some(0.8),
+            ..base_pack_test_opts(packs, pubkeys, &corpus_path)
+        };
+        let f1_err = cmd_test(&f1_fail_opts)
+            .expect_err("F1 0.6667 < 0.8 must fail F1 gate")
+            .to_string();
+        assert!(
+            f1_err.contains("F1 gate failed"),
+            "unexpected error: {f1_err}"
+        );
+
+        // Subsets keep strict mode (FN == 0) even when main run uses --min-recall 0.5.
+        let subset_strict_opts = PackTestOptions {
+            min_recall: Some(0.5),
+            pack_subsets: vec![String::from("single")],
+            ..base_pack_test_opts(packs, pubkeys, &corpus_path)
+        };
+        let subset_err = cmd_test(&subset_strict_opts)
+            .expect_err("subset run must still require FN == 0")
+            .to_string();
+        assert!(
+            subset_err.contains("subset 'ads.test.inn' assertions failed"),
+            "unexpected subset error: {subset_err}"
+        );
+    }
+
+    #[test]
+    fn cmd_test_max_fp_per_mib_allows_negative_fp_below_threshold_unless_strict_fp_or_forbidden() {
+        let tmp = TempDir::new().unwrap();
+        let (pack_path, pub_path) = build_signed_inn_pack(tmp.path());
+        let packs = std::slice::from_ref(&pack_path);
+        let pubkeys = std::slice::from_ref(&pub_path);
+
+        // Pure negative corpus with 1 FP on 19 bytes -> ~55188.21 FP/MiB.
+        let neg_corpus = tmp.path().join("neg_noise.jsonl");
+        fs::write(
+            &neg_corpus,
+            r#"{"id":"neg_1","medium":"text","text":"инн 500100732259","expected":[]}"#,
+        )
+        .unwrap();
+
+        let pass_opts = PackTestOptions {
+            max_fp_per_mib: Some(60_000.0),
+            ..base_pack_test_opts(packs, pubkeys, &neg_corpus)
+        };
+        cmd_test(&pass_opts).unwrap();
+
+        let exceed_opts = PackTestOptions {
+            max_fp_per_mib: Some(50_000.0),
+            ..base_pack_test_opts(packs, pubkeys, &neg_corpus)
+        };
+        let exceed_err = cmd_test(&exceed_opts)
+            .expect_err("exceeding max_fp_per_mib must fail")
+            .to_string();
+        assert!(
+            exceed_err.contains("FP/MiB gate failed"),
+            "unexpected error: {exceed_err}"
+        );
+
+        let strict_opts = PackTestOptions {
+            strict_fp: true,
+            max_fp_per_mib: Some(60_000.0),
+            ..base_pack_test_opts(packs, pubkeys, &neg_corpus)
+        };
+        assert!(
+            cmd_test(&strict_opts).is_err(),
+            "--strict-fp must fail on negative FP even when --max-fp-per-mib is generous"
+        );
+
+        let forbidden_corpus = tmp.path().join("neg_forbidden.jsonl");
+        fs::write(
+            &forbidden_corpus,
+            r#"{"id":"neg_forb","medium":"text","text":"инн 500100732259","expected":[],"forbidden_detectors":["ru.inn.12"]}"#,
+        )
+        .unwrap();
+        let forbidden_opts = PackTestOptions {
+            max_fp_per_mib: Some(1_000_000.0),
+            ..base_pack_test_opts(packs, pubkeys, &forbidden_corpus)
+        };
+        assert!(
+            cmd_test(&forbidden_opts).is_err(),
+            "forbidden_detectors hit must always fail"
+        );
     }
 }

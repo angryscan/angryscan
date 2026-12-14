@@ -280,6 +280,10 @@ pub struct CorpusReport {
     pub summary: DetectorMetrics,
     /// Count of blocking false positives (forbidden detectors, negative traps, or `--strict-fp` hits).
     pub blocking_fp: usize,
+    /// Count of blocking false positives caused by `forbidden_detectors`.
+    pub forbidden_fp: usize,
+    /// Count of blocking false positives caused by pure negative trap cases.
+    pub negative_trap_fp: usize,
     /// Detailed misses for `FN` and blocking `FP`.
     pub misses: Vec<CorpusMiss>,
     /// Detailed engine parity mismatches collected when parity checking is enabled.
@@ -299,10 +303,13 @@ pub struct CorpusReport {
 }
 
 impl CorpusReport {
-    /// Returns `true` when all `expected` findings were hit (`FN == 0`) and no blocking `FP` occurred.
+    /// Returns `true` when all `expected` findings were hit (`FN == 0`), no blocking `FP` occurred,
+    /// and no engine parity mismatches were recorded.
     #[must_use]
     pub fn is_pass(&self) -> bool {
-        self.summary.fn_count == 0 && self.blocking_fp == 0
+        self.summary.fn_count == 0
+            && self.blocking_fp == 0
+            && self.parity_mismatches.is_empty()
     }
 }
 
@@ -960,6 +967,11 @@ fn evaluate_case<W: Write>(
         let is_forbidden = forbidden_set.contains(f.detector_key.as_str());
         if is_forbidden || is_blocking_trap || is_strict_fp {
             state.report.blocking_fp += 1;
+            if is_forbidden {
+                state.report.forbidden_fp += 1;
+            } else if is_blocking_trap {
+                state.report.negative_trap_fp += 1;
+            }
             let val = extract_finding_value(case, f);
             let reason = if is_forbidden {
                 "forbidden detector triggered"
@@ -1056,35 +1068,11 @@ tests:
 "#;
 
     fn build_inn_plan(tmp: &TempDir) -> (DetectionPlan, DetectionScratch) {
-        let pack_dir = tmp.path().join("pack");
-        fs::create_dir_all(pack_dir.join("detectors")).unwrap();
-        fs::create_dir_all(pack_dir.join("locales")).unwrap();
-        fs::write(
-            pack_dir.join("pack.toml"),
-            "pack_id = \"ads.test.inn\"\npack_version = \"1.0.0\"\nmin_engine_abi = 1\n",
-        )
-        .unwrap();
-        fs::write(pack_dir.join("detectors/ru_inn_12.yaml"), TEST_INN_YAML).unwrap();
-        fs::write(
-            pack_dir.join("locales/en.ftl"),
-            "detector-ru-inn-12-name = INN 12\ndetector-ru-inn-12-description = Test INN 12\n",
-        )
-        .unwrap();
-        fs::write(
-            pack_dir.join("locales/ru.ftl"),
-            "detector-ru-inn-12-name = ИНН 12\ndetector-ru-inn-12-description = Тестовый ИНН 12\n",
-        )
-        .unwrap();
-
-        let signing_key = SigningKey::from_bytes(&[7u8; 32]);
-        let (bytes, _) = compile_pack_to_bytes(&pack_dir, None, &signing_key).unwrap();
-        let pack = Arc::new(
-            Pack::from_bytes_allow_untrusted(
-                &bytes,
-                &TrustStore::default(),
-                &PackLoadLimits::default(),
-            )
-            .unwrap(),
+        let pack = build_pack_from_yaml(
+            &tmp.path().join("pack"),
+            "ads.test.inn",
+            "ru_inn_12.yaml",
+            TEST_INN_YAML,
         );
         let plan = DetectionPlan::from_sources_with_options(
             vec![(PackSourceKind::External, pack)],
@@ -1297,6 +1285,8 @@ tests:
         assert_eq!(strict_fail.summary.tp, 1);
         assert_eq!(strict_fail.summary.fp, 1);
         assert_eq!(strict_fail.blocking_fp, 1);
+        assert_eq!(strict_fail.forbidden_fp, 0);
+        assert_eq!(strict_fail.negative_trap_fp, 0);
         assert!(!strict_fail.is_pass());
         assert_eq!(strict_fail.misses.len(), 1);
         assert_eq!(strict_fail.misses[0].kind, "FP");
@@ -1331,6 +1321,8 @@ tests:
         let forbidden_report =
             run_corpus_with_options(&plan, &mut scratch, &forbidden_path, &strict_opts).unwrap();
         assert_eq!(forbidden_report.blocking_fp, 1);
+        assert_eq!(forbidden_report.forbidden_fp, 1);
+        assert_eq!(forbidden_report.negative_trap_fp, 0);
         assert!(!forbidden_report.is_pass());
         assert_eq!(forbidden_report.misses.len(), 1);
         assert_eq!(forbidden_report.misses[0].kind, "FP");
@@ -1419,6 +1411,9 @@ tests:
         .unwrap();
         assert_eq!(neg_report.negative_bytes, 18);
         assert_eq!(neg_report.negative_fp, 1);
+        assert_eq!(neg_report.blocking_fp, 1);
+        assert_eq!(neg_report.forbidden_fp, 0);
+        assert_eq!(neg_report.negative_trap_fp, 1);
         let expected_fp_per_mib = 1_048_576.0 / 18.0;
         let actual = neg_report.negative_fp_per_mib.unwrap();
         assert!(
@@ -1713,6 +1708,7 @@ tests:
         .unwrap();
 
         assert_eq!(report.parity_mismatches.len(), 1);
+        assert!(!report.is_pass());
         let m = &report.parity_mismatches[0];
         assert_eq!(m.file, corpus_path);
         assert_eq!(m.line, 1);

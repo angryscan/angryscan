@@ -29,7 +29,8 @@ use scans::{ScansArgs, execute_scans};
 use secret::{SecretArgs, execute_secret};
 
 pub use pack::{
-    BuildKeyArgs, ExportDialect, OutputFormat, PackArgs, PackCommand, discover_pack_dirs,
+    BuildKeyArgs, CorpusSplitArg, ExportDialect, OutputFormat, PackArgs, PackCommand,
+    discover_pack_dirs,
 };
 
 /// Top-level `angryscan` CLI parser.
