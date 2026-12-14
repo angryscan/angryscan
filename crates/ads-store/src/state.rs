@@ -1,7 +1,9 @@
 //! Internal runtime state, WAL replay state machine, and shared store core.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::fs::{File, OpenOptions};
+use std::io::{Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -13,6 +15,7 @@ use ads_sink::{
 };
 use ads_types::PluginFaultSummary;
 use arc_swap::ArcSwap;
+use fs4::fs_std::FileExt;
 use zstd::dict::EncoderDictionary;
 
 use crate::distinct::WorkerDistinctState;
@@ -368,6 +371,63 @@ pub(crate) fn map_pool_error(err: &PoolError) -> SinkError {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct ScanLockGuard {
+    file: File,
+}
+
+impl ScanLockGuard {
+    pub(crate) fn try_acquire(scan_dir: &Path, scan_ulid: &str) -> Result<Self, SinkError> {
+        let lock_path = scan_dir.join("scan.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        match FileExt::try_lock_exclusive(&file) {
+            Ok(true) => Ok(Self { file }),
+            Ok(false) => Err(SinkError::ScanAlreadyActive {
+                scan_ulid: scan_ulid.to_owned(),
+            }),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                Err(SinkError::ScanAlreadyActive {
+                    scan_ulid: scan_ulid.to_owned(),
+                })
+            }
+            Err(err) => Err(SinkError::Io(err.to_string())),
+        }
+    }
+
+    pub(crate) fn write_metadata(&self, started_at_ns: u64, epoch: u32) -> Result<(), SinkError> {
+        let hostname = std::env::var("HOSTNAME")
+            .or_else(|_| std::env::var("COMPUTERNAME"))
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| String::from("unknown"));
+        let payload = serde_json::json!({
+            "pid": std::process::id(),
+            "hostname": hostname,
+            "started_at_ns": started_at_ns,
+            "epoch": epoch,
+        });
+        let bytes =
+            serde_json::to_vec_pretty(&payload).map_err(|err| SinkError::Io(err.to_string()))?;
+        let mut file = &self.file;
+        file.set_len(0)?;
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        Ok(())
+    }
+}
+
+impl Drop for ScanLockGuard {
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&self.file);
+    }
+}
+
 pub(crate) struct StoreInner {
     pub(crate) scan_dir: PathBuf,
     pub(crate) occ_dir: PathBuf,
@@ -390,6 +450,7 @@ pub(crate) struct StoreInner {
     pub(crate) meta: Mutex<ScanMeta>,
     pub(crate) runtime: Mutex<RuntimeState>,
     pub(crate) wal: Option<Mutex<WalWriter>>,
+    pub(crate) scan_lock: Mutex<Option<ScanLockGuard>>,
     pub(crate) index_io_lock: Mutex<()>,
     pub(crate) active_distinct_buffers: Mutex<Vec<Arc<Mutex<WorkerDistinctState>>>>,
     pub(crate) blocking_acquire_waiters: AtomicUsize,

@@ -1109,6 +1109,22 @@ fn streaming_post_commit_sink_errors_do_not_penalize_plugin_supervisor() {
     );
     assert_eq!(supervisor.lock().expect("lock").consecutive_faults(), 0);
     assert_eq!(unrelated_sup.lock().expect("lock").consecutive_faults(), 0);
+
+    assert_eq!(
+        ExtractError::Sink(SinkError::ScanAlreadyActive {
+            scan_ulid: String::from("01JEXAMPLE"),
+        })
+        .to_error_kind(),
+        None
+    );
+    assert_eq!(
+        ExtractError::Sink(SinkError::InvalidStateTransition {
+            from: ads_sink::ScanLifecycleState::Completed,
+            to: ads_sink::ScanLifecycleState::Resumed { epoch: 1 },
+        })
+        .to_error_kind(),
+        None
+    );
 }
 
 #[test]

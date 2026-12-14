@@ -1778,4 +1778,23 @@ fn interrupted_trigger_source_checkpoint_and_resume_state_serde_contracts() {
         sink.record_state_transition(ScanLifecycleState::Interrupted { epoch: 0 }),
         Ok(())
     );
+
+    // 6. SinkError::ScanAlreadyActive and SinkError::InvalidStateTransition contracts
+    let active_err = SinkError::ScanAlreadyActive {
+        scan_ulid: String::from("01JEXAMPLETESTOK0000000001"),
+    };
+    assert_eq!(active_err.clone(), active_err);
+    assert!(
+        active_err
+            .to_string()
+            .contains("01JEXAMPLETESTOK0000000001")
+    );
+
+    let transition_err = SinkError::InvalidStateTransition {
+        from: ScanLifecycleState::Completed,
+        to: ScanLifecycleState::Resumed { epoch: 1 },
+    };
+    assert_eq!(transition_err.clone(), transition_err);
+    assert!(transition_err.to_string().contains("Completed"));
+    assert!(transition_err.to_string().contains("Resumed"));
 }

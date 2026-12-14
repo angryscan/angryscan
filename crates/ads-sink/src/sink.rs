@@ -168,6 +168,18 @@ pub enum SinkError {
     },
     /// The sink or its `FindingsStream` pool has been closed.
     Closed,
+    /// Another active process or store handle already holds `scan.lock` for `scan_ulid`.
+    ScanAlreadyActive {
+        /// Identifier of the active scan whose lock is held.
+        scan_ulid: String,
+    },
+    /// Requested scan lifecycle state transition is invalid for the current state.
+    InvalidStateTransition {
+        /// Current persisted lifecycle state.
+        from: ScanLifecycleState,
+        /// Target lifecycle state that was rejected.
+        to: ScanLifecycleState,
+    },
     /// Underlying I/O error encountered while persisting results or checkpoints.
     Io(String),
 }
@@ -190,6 +202,13 @@ impl fmt::Display for SinkError {
                 "FindingsStream backpressure full: batch requires {batch_bytes} bytes, {available_bytes} available"
             ),
             Self::Closed => f.write_str("result sink is closed"),
+            Self::ScanAlreadyActive { scan_ulid } => {
+                write!(f, "scan '{scan_ulid}' is already active")
+            }
+            Self::InvalidStateTransition { from, to } => write!(
+                f,
+                "invalid scan lifecycle state transition from {from:?} to {to:?}"
+            ),
             Self::Io(msg) => write!(f, "sink I/O error: {msg}"),
         }
     }

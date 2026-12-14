@@ -372,15 +372,32 @@ pub(crate) fn recover_runs_for_previous_epoch(
     wal_records: &[WalRecord],
     runtime: &RuntimeState,
 ) -> Result<(), SinkError> {
-    let cleanly_paused = wal_records.iter().any(|rec| {
-        matches!(
-            rec,
+    let mut paused_in_prev_epoch = false;
+    let mut commit_after_pause_in_prev_epoch = false;
+    let mut current_epoch = 0u32;
+    for rec in wal_records {
+        match rec {
+            WalRecord::StateTransition {
+                state: ScanLifecycleState::Resumed { epoch },
+                ..
+            } => {
+                current_epoch = *epoch;
+            }
             WalRecord::StateTransition {
                 state: ScanLifecycleState::Paused { epoch },
                 ..
-            } if *epoch == prev_epoch
-        )
-    });
+            } if *epoch == prev_epoch => {
+                paused_in_prev_epoch = true;
+            }
+            WalRecord::ObjectCheckpoint { .. }
+                if current_epoch == prev_epoch && paused_in_prev_epoch =>
+            {
+                commit_after_pause_in_prev_epoch = true;
+            }
+            _ => {}
+        }
+    }
+    let cleanly_paused = paused_in_prev_epoch && !commit_after_pause_in_prev_epoch;
 
     if cleanly_paused {
         return Ok(());

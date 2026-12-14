@@ -483,7 +483,9 @@ impl ExtractError {
             Self::Cancelled => None,
             Self::Aborted(kind) => Some(*kind),
             Self::Sink(err) => match err {
-                SinkError::Closed => None,
+                SinkError::Closed
+                | SinkError::ScanAlreadyActive { .. }
+                | SinkError::InvalidStateTransition { .. } => None,
                 SinkError::Io(_) => Some(ErrorKind::Io),
                 SinkError::BatchExceedsPoolCapacity { .. } | SinkError::BackpressureFull { .. } => {
                     Some(ErrorKind::QuotaExceeded)

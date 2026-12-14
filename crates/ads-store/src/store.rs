@@ -34,7 +34,9 @@ use crate::occ::{
     OccFrameRef, OccSegmentReader, OccSegmentWriter, build_decoder_dictionary,
     build_encoder_dictionary,
 };
-use crate::state::{PendingGiantEntry, RuntimeState, StoreInner, merge_plugin_fault};
+use crate::state::{
+    PendingGiantEntry, RuntimeState, ScanLockGuard, StoreInner, merge_plugin_fault,
+};
 use crate::wal::{
     RemediationEvent, WalRecord, WalWriter, replay_wal_and_truncate, replay_wal_readonly,
 };
@@ -139,6 +141,46 @@ pub struct ScanStore {
     inner: Arc<StoreInner>,
 }
 
+fn acquire_and_validate_resume_lock(
+    scan_dir: &Path,
+) -> Result<(ScanLockGuard, ScanMeta, u32, ScanLifecycleState), SinkError> {
+    if !scan_dir.is_dir() {
+        return Err(SinkError::Io(format!(
+            "scan directory does not exist: {}",
+            scan_dir.display()
+        )));
+    }
+    let lock_ulid = scan_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("unknown");
+    let scan_lock = ScanLockGuard::try_acquire(scan_dir, lock_ulid)?;
+
+    let meta = ScanMeta::read(scan_dir)?;
+    let new_epoch = meta
+        .epoch
+        .checked_add(1)
+        .ok_or_else(|| SinkError::Io(String::from("store epoch overflow")))?;
+    let resumed_state = ScanLifecycleState::Resumed { epoch: new_epoch };
+    match meta.status {
+        ScanLifecycleState::Completed | ScanLifecycleState::Cancelled => {
+            return Err(SinkError::InvalidStateTransition {
+                from: meta.status,
+                to: resumed_state,
+            });
+        }
+        ScanLifecycleState::Paused { .. }
+        | ScanLifecycleState::Interrupted { .. }
+        | ScanLifecycleState::Failed
+        | ScanLifecycleState::Running
+        | ScanLifecycleState::Resumed { .. } => {}
+    }
+
+    scan_lock.write_metadata(meta.started_at_ns, new_epoch)?;
+    Ok((scan_lock, meta, new_epoch, resumed_state))
+}
+
 impl ScanStore {
     /// Creates a new scan store under `<root_dir>/scans/<scan_ulid>/` at `epoch = 0`.
     pub fn create(
@@ -170,6 +212,8 @@ impl ScanStore {
         fs::create_dir_all(&scans_root)?;
         let scan_dir = scans_root.join(&scan_ulid);
         fs::create_dir(&scan_dir)?;
+        let scan_lock = ScanLockGuard::try_acquire(&scan_dir, &scan_ulid)?;
+        scan_lock.write_metadata(config.started_at_ns, 0)?;
         for sub in SUBDIRS {
             fs::create_dir_all(scan_dir.join(sub))?;
         }
@@ -242,6 +286,7 @@ impl ScanStore {
                 meta: Mutex::new(meta),
                 runtime: Mutex::new(runtime),
                 wal: Some(Mutex::new(wal)),
+                scan_lock: Mutex::new(Some(scan_lock)),
                 index_io_lock: Mutex::new(()),
                 active_distinct_buffers: Mutex::new(Vec::new()),
                 blocking_acquire_waiters: AtomicUsize::new(0),
@@ -312,6 +357,7 @@ impl ScanStore {
                 meta: Mutex::new(meta),
                 runtime: Mutex::new(runtime),
                 wal: None,
+                scan_lock: Mutex::new(None),
                 index_io_lock: Mutex::new(()),
                 active_distinct_buffers: Mutex::new(Vec::new()),
                 blocking_acquire_waiters: AtomicUsize::new(0),
@@ -336,12 +382,14 @@ impl ScanStore {
         telemetry: Arc<TelemetryTracker>,
     ) -> Result<Self, SinkError> {
         let scan_dir = scan_dir.as_ref().to_path_buf();
+        let (scan_lock, mut meta, new_epoch, resumed_state) =
+            acquire_and_validate_resume_lock(&scan_dir)?;
+        let prev_epoch = meta.epoch;
+
         for sub in SUBDIRS {
             fs::create_dir_all(scan_dir.join(sub))?;
         }
 
-        let mut meta = ScanMeta::read(&scan_dir)?;
-        let prev_epoch = meta.epoch;
         let wal_path = scan_dir.join("ledger").join("wal.seg");
         let replay = replay_wal_and_truncate(&wal_path)?;
 
@@ -379,10 +427,6 @@ impl ScanStore {
             &runtime,
         )?;
 
-        let new_epoch = prev_epoch
-            .checked_add(1)
-            .ok_or_else(|| SinkError::Io(String::from("store epoch overflow")))?;
-        let resumed_state = ScanLifecycleState::Resumed { epoch: new_epoch };
         meta.epoch = new_epoch;
         meta.status = resumed_state;
         meta.finished_at_ns = None;
@@ -422,6 +466,7 @@ impl ScanStore {
                 meta: Mutex::new(meta),
                 runtime: Mutex::new(runtime),
                 wal: Some(Mutex::new(wal)),
+                scan_lock: Mutex::new(Some(scan_lock)),
                 index_io_lock: Mutex::new(()),
                 active_distinct_buffers: Mutex::new(Vec::new()),
                 blocking_acquire_waiters: AtomicUsize::new(0),
@@ -1073,6 +1118,13 @@ impl ResultSink for ScanStore {
             let _ = wal.sync();
         }
         self.inner.governor.close_pool(PoolKind::FindingsStream);
+        let lock = self
+            .inner
+            .scan_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        drop(lock);
     }
 
     fn record_giant_file_checkpoint(
