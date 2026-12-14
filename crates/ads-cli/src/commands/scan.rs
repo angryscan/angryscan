@@ -11,10 +11,10 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use ads_app::{
-    ExportFormat, FsDiscoveryConfig, IncrementalMode, JobConfig, Localizer, ReadPlan,
-    ResumeScanOptions, ScanLifecycleState, ScanOutputTarget, ScanRunOutcome, ScanSession,
-    ScanSource, Severity, StallTimeoutOverride, StartScanOptions, StreamExportFormat, Workspace,
-    resume_scan, start_scan,
+    AppError, ConnectionService, ExportFormat, FsDiscoveryConfig, IncrementalMode, JobConfig,
+    Localizer, ReadPlan, ResumeScanOptions, ScanLifecycleState, ScanOutputTarget, ScanRunOutcome,
+    ScanSession, ScanSource, Severity, StallTimeoutOverride, StartScanOptions, StreamExportFormat,
+    Workspace, WorkspaceStore, resume_scan, start_scan,
 };
 use clap::Args;
 use serde::Serialize;
@@ -165,6 +165,10 @@ pub fn execute_scan(global: &GlobalArgs, args: &ScanArgs, policy: TerminalPolicy
         None => None,
     };
 
+    if let Some(conn_sel) = job.as_ref().and_then(|j| j.connection_id.as_deref()) {
+        check_job_connection_pre_open(&store, args, conn_sel, &pre_localizer)?;
+    }
+
     let effective_profile = args
         .profile
         .clone()
@@ -255,6 +259,29 @@ fn parse_stream_format(
             Box::new(SimpleError(msg)) as Box<dyn Error>
         })?;
     Ok(Some(stream_fmt))
+}
+
+fn check_job_connection_pre_open(
+    store: &WorkspaceStore,
+    args: &ScanArgs,
+    conn_sel: &str,
+    localizer: &Localizer,
+) -> Result<(), Box<dyn Error>> {
+    if !args.paths.is_empty() || args.stdin {
+        return Err(Box::new(SimpleError(String::from(
+            "cannot combine a connection-based --job with filesystem path arguments or --stdin",
+        ))));
+    }
+    let conn = ConnectionService::new(store)
+        .get(conn_sel)
+        .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
+    Err(localize_and_emit_app_hint(
+        AppError::ConnectorNotInstalled {
+            connection_id: conn.id,
+            plugin_id: conn.plugin_id,
+        },
+        localizer,
+    ))
 }
 
 fn run_resume(
@@ -683,5 +710,142 @@ mod tests {
             resolve_scan_exit_code(false, false, None, Some(Severity::Low), true, 0),
             EXIT_OK
         );
+    }
+
+    fn setup_passphrase_ws_without_packs() -> (tempfile::TempDir, PathBuf, ads_app::WorkspaceStore) {
+        use ads_app::{WorkspaceConfig, WorkspaceStore};
+        use ads_config::KeyProviderSetting;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let ws_root = tmp.path().join("ws");
+        let store = WorkspaceStore::portable(&ws_root);
+        store.init_dirs().expect("init_dirs");
+        store
+            .save_config(&WorkspaceConfig {
+                locale: String::from("en"),
+                key_provider: KeyProviderSetting::Passphrase { meta_path: None },
+                ..WorkspaceConfig::default()
+            })
+            .expect("save_config");
+        (tmp, ws_root, store)
+    }
+
+    fn parse_scan_for_ws(ws_root: &Path, extra: &[&str]) -> (GlobalArgs, ScanArgs) {
+        use clap::Parser;
+
+        use crate::commands::{Cli, TopCommand};
+
+        let mut argv = vec![
+            "angryscan",
+            "--workspace",
+            ws_root.to_str().expect("utf8 ws path"),
+            "--lang",
+            "en",
+            "scan",
+        ];
+        argv.extend_from_slice(extra);
+        let cli = Cli::try_parse_from(argv).expect("parse scan cli");
+        match cli.command {
+            TopCommand::Scan(scan_args) => (cli.global, scan_args),
+            other => panic!("expected Scan command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn scan_connection_job_checks_connection_before_open_workspace_without_packs_or_passphrase() {
+        use ads_app::{ConnectionConfig, ConnectionService};
+        use ads_config::CONFIG_SCHEMA_VERSION;
+
+        let (_tmp, ws_root, store) = setup_passphrase_ws_without_packs();
+
+        store
+            .save_job(&JobConfig {
+                id: String::from("missing_conn_job"),
+                connection_id: Some(String::from("absent_conn")),
+                ..JobConfig::default()
+            })
+            .expect("save missing_conn_job");
+
+        let (global, args_missing) = parse_scan_for_ws(&ws_root, &["--job", "missing_conn_job"]);
+        let err_missing = execute_scan(&global, &args_missing, TerminalPolicy::detect(true))
+            .expect_err("missing connection must fail before open_workspace");
+        assert!(
+            err_missing
+                .to_string()
+                .contains("Connection profile 'absent_conn' was not found.")
+        );
+
+        let conn = ConnectionConfig {
+            schema_version: CONFIG_SCHEMA_VERSION,
+            id: String::from("s3_conn"),
+            plugin_id: String::from("org.angryscan.s3"),
+            ..ConnectionConfig::default()
+        };
+        ConnectionService::new(&store)
+            .create(&conn)
+            .expect("create connection");
+
+        store
+            .save_job(&JobConfig {
+                id: String::from("s3_job"),
+                connection_id: Some(String::from("s3_conn")),
+                ..JobConfig::default()
+            })
+            .expect("save s3_job");
+
+        let (global, args_conn) = parse_scan_for_ws(&ws_root, &["--job", "s3_job"]);
+        let err_conn = execute_scan(&global, &args_conn, TerminalPolicy::detect(true))
+            .expect_err("existing connection must return ConnectorNotInstalled before open_workspace");
+        assert!(err_conn.to_string().contains(
+            "Connector 'org.angryscan.s3' required by connection 's3_conn' is not installed."
+        ));
+
+        let raw_toml = r#"
+schema_version = 1
+id = "tampered"
+plugin_id = "org.angryscan.s3"
+
+[secrets]
+access_key = "plaintext-secret-value"
+"#;
+        fs::write(store.paths().connections_dir().join("tampered.toml"), raw_toml)
+            .expect("write tampered connection");
+        store
+            .save_job(&JobConfig {
+                id: String::from("tampered_job"),
+                connection_id: Some(String::from("tampered")),
+                ..JobConfig::default()
+            })
+            .expect("save tampered_job");
+
+        let (global, args_tampered) = parse_scan_for_ws(&ws_root, &["--job", "tampered_job"]);
+        let err_tampered = execute_scan(&global, &args_tampered, TerminalPolicy::detect(true))
+            .expect_err("tampered connection must fail with PlaintextSecretRejected");
+        let msg_tampered = err_tampered.to_string();
+        assert!(msg_tampered.contains("Plaintext secret rejected:"));
+        assert!(!msg_tampered.contains("plaintext-secret-value"));
+    }
+
+    #[test]
+    fn scan_connection_job_rejects_mixing_with_paths_or_stdin_before_open_workspace() {
+        let (_tmp, ws_root, store) = setup_passphrase_ws_without_packs();
+        store
+            .save_job(&JobConfig {
+                id: String::from("s3_job"),
+                connection_id: Some(String::from("s3_conn")),
+                ..JobConfig::default()
+            })
+            .expect("save s3_job");
+
+        let (global, args_mix_path) =
+            parse_scan_for_ws(&ws_root, &["--job", "s3_job", "/tmp/some-target"]);
+        let err_mix_path = execute_scan(&global, &args_mix_path, TerminalPolicy::detect(true))
+            .expect_err("combining connection job with paths must fail");
+        assert!(err_mix_path.to_string().contains("cannot combine"));
+
+        let (global, args_mix_stdin) = parse_scan_for_ws(&ws_root, &["--job", "s3_job", "--stdin"]);
+        let err_mix_stdin = execute_scan(&global, &args_mix_stdin, TerminalPolicy::detect(true))
+            .expect_err("combining connection job with --stdin must fail");
+        assert!(err_mix_stdin.to_string().contains("cannot combine"));
     }
 }
