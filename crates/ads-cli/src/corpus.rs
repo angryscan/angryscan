@@ -307,9 +307,7 @@ impl CorpusReport {
     /// and no engine parity mismatches were recorded.
     #[must_use]
     pub fn is_pass(&self) -> bool {
-        self.summary.fn_count == 0
-            && self.blocking_fp == 0
-            && self.parity_mismatches.is_empty()
+        self.summary.fn_count == 0 && self.blocking_fp == 0 && self.parity_mismatches.is_empty()
     }
 }
 
@@ -553,8 +551,7 @@ pub fn run_corpus_with_parity(
                 }
                 case.expected
                     .retain(|exp| active.contains(&exp.detector_key));
-                case.forbidden_detectors
-                    .retain(|key| active.contains(key));
+                case.forbidden_detectors.retain(|key| active.contains(key));
             }
 
             if score_writer.is_none()
@@ -1346,7 +1343,8 @@ tests:
         // Bin 0: count=1, acc=0.0, mean_conf=0.05, diff=0.05 -> weighted (1/3)*0.05
         // ECE = (2*0.475 + 1*0.05)/3 = 1.0/3.0
         // Brier = (0.0 + 0.9025 + 0.0025)/3 = 0.905/3.0
-        let (ece, brier) = compute_calibration_metrics(&[(1.0, true), (0.95, false), (0.05, false)]);
+        let (ece, brier) =
+            compute_calibration_metrics(&[(1.0, true), (0.95, false), (0.05, false)]);
         assert!((ece - (1.0 / 3.0)).abs() < 1e-12, "ece={ece}");
         assert!((brier - (0.905 / 3.0)).abs() < 1e-12, "brier={brier}");
 
@@ -1405,13 +1403,9 @@ tests:
             ),
         )
         .unwrap();
-        let neg_report = run_corpus_with_options(
-            &plan,
-            &mut scratch,
-            &neg_path,
-            &CorpusRunOptions::default(),
-        )
-        .unwrap();
+        let neg_report =
+            run_corpus_with_options(&plan, &mut scratch, &neg_path, &CorpusRunOptions::default())
+                .unwrap();
         assert_eq!(neg_report.negative_bytes, 18);
         assert_eq!(neg_report.negative_fp, 1);
         assert_eq!(neg_report.blocking_fp, 1);
@@ -1566,12 +1560,7 @@ tests:
     - text: "TOK-11111111"
 "#;
 
-    fn build_pack_from_yaml(
-        dir: &Path,
-        pack_id: &str,
-        file_name: &str,
-        yaml: &str,
-    ) -> Arc<Pack> {
+    fn build_pack_from_yaml(dir: &Path, pack_id: &str, file_name: &str, yaml: &str) -> Arc<Pack> {
         fs::create_dir_all(dir.join("detectors")).unwrap();
         fs::create_dir_all(dir.join("locales")).unwrap();
         fs::write(
@@ -1580,13 +1569,13 @@ tests:
         )
         .unwrap();
         fs::write(dir.join("detectors").join(file_name), yaml).unwrap();
-        let slug = file_name
-            .trim_end_matches(".yaml")
-            .replace('_', "-");
+        let slug = file_name.trim_end_matches(".yaml").replace('_', "-");
         let key = yaml
             .lines()
             .find_map(|l| l.strip_prefix("key:"))
-            .map_or(slug, |s| s.trim().trim_matches('"').replace(['.', '_'], "-"));
+            .map_or(slug, |s| {
+                s.trim().trim_matches('"').replace(['.', '_'], "-")
+            });
         fs::write(
             dir.join("locales/en.ftl"),
             format!("detector-{key}-name = Test\ndetector-{key}-description = Test desc\n"),
@@ -1615,8 +1604,18 @@ tests:
         use ads_detect::{ReferencePlan, ReferenceScratch};
 
         let tmp = TempDir::new().unwrap();
-        let inn_pack = build_pack_from_yaml(&tmp.path().join("p_inn"), "ads.test.inn", "ru_inn_12.yaml", TEST_INN_YAML);
-        let tok_pack = build_pack_from_yaml(&tmp.path().join("p_tok"), "ads.test.tok", "sec_token.yaml", TEST_TOKEN_YAML);
+        let inn_pack = build_pack_from_yaml(
+            &tmp.path().join("p_inn"),
+            "ads.test.inn",
+            "ru_inn_12.yaml",
+            TEST_INN_YAML,
+        );
+        let tok_pack = build_pack_from_yaml(
+            &tmp.path().join("p_tok"),
+            "ads.test.tok",
+            "sec_token.yaml",
+            TEST_TOKEN_YAML,
+        );
         let sources = vec![
             (PackSourceKind::External, inn_pack),
             (PackSourceKind::External, tok_pack),
@@ -1639,8 +1638,10 @@ tests:
         let mut ref_scratch = ReferenceScratch::new(&ref_plan, ScratchBudget::default()).unwrap();
 
         // Text > 64 bytes so stripe_size = 64 splits across multiple windows.
-        let long_prefix = "обычный нейтральный текст без цифр и секретов длиной более шестидесяти четырех байт ";
-        let long_text = format!("{long_prefix}инн 500100732259 и токен TOK-A1B2C3D4 в конце строки");
+        let long_prefix =
+            "обычный нейтральный текст без цифр и секретов длиной более шестидесяти четырех байт ";
+        let long_text =
+            format!("{long_prefix}инн 500100732259 и токен TOK-A1B2C3D4 в конце строки");
 
         let corpus_path = tmp.path().join("parity_ok.jsonl");
         fs::write(
@@ -1664,7 +1665,11 @@ tests:
         )
         .unwrap();
 
-        assert!(report.parity_mismatches.is_empty(), "unexpected parity mismatches: {:?}", report.parity_mismatches);
+        assert!(
+            report.parity_mismatches.is_empty(),
+            "unexpected parity mismatches: {:?}",
+            report.parity_mismatches
+        );
         assert!(report.is_pass());
         assert_eq!(report.summary.tp, 4);
     }
@@ -1674,8 +1679,18 @@ tests:
         use ads_detect::{ReferencePlan, ReferenceScratch};
 
         let tmp = TempDir::new().unwrap();
-        let inn_pack = build_pack_from_yaml(&tmp.path().join("p_inn"), "ads.test.inn", "ru_inn_12.yaml", TEST_INN_YAML);
-        let tok_pack = build_pack_from_yaml(&tmp.path().join("p_tok"), "ads.test.tok", "sec_token.yaml", TEST_TOKEN_YAML);
+        let inn_pack = build_pack_from_yaml(
+            &tmp.path().join("p_inn"),
+            "ads.test.inn",
+            "ru_inn_12.yaml",
+            TEST_INN_YAML,
+        );
+        let tok_pack = build_pack_from_yaml(
+            &tmp.path().join("p_tok"),
+            "ads.test.tok",
+            "sec_token.yaml",
+            TEST_TOKEN_YAML,
+        );
 
         let plan = DetectionPlan::from_sources_with_options(
             vec![(PackSourceKind::External, inn_pack)],
@@ -1739,8 +1754,18 @@ tests:
     #[test]
     fn subset_filtering_narrows_expectations_preserves_original_negativity_and_allows_empty() {
         let tmp = TempDir::new().unwrap();
-        let inn_pack = build_pack_from_yaml(&tmp.path().join("p_inn"), "ads.test.inn", "ru_inn_12.yaml", TEST_INN_YAML);
-        let tok_pack = build_pack_from_yaml(&tmp.path().join("p_tok"), "ads.test.tok", "sec_token.yaml", TEST_TOKEN_YAML);
+        let inn_pack = build_pack_from_yaml(
+            &tmp.path().join("p_inn"),
+            "ads.test.inn",
+            "ru_inn_12.yaml",
+            TEST_INN_YAML,
+        );
+        let tok_pack = build_pack_from_yaml(
+            &tmp.path().join("p_tok"),
+            "ads.test.tok",
+            "sec_token.yaml",
+            TEST_TOKEN_YAML,
+        );
 
         let inn_plan = DetectionPlan::from_sources_with_options(
             vec![(PackSourceKind::External, inn_pack)],
@@ -1818,8 +1843,18 @@ tests:
     #[test]
     fn subset_narrowed_positive_case_does_not_become_negative_trap() {
         let tmp = TempDir::new().unwrap();
-        let inn_pack = build_pack_from_yaml(&tmp.path().join("p_inn2"), "ads.test.inn", "ru_inn_12.yaml", TEST_INN_YAML);
-        let tok_pack = build_pack_from_yaml(&tmp.path().join("p_tok2"), "ads.test.tok", "sec_token.yaml", TEST_TOKEN_YAML);
+        let inn_pack = build_pack_from_yaml(
+            &tmp.path().join("p_inn2"),
+            "ads.test.inn",
+            "ru_inn_12.yaml",
+            TEST_INN_YAML,
+        );
+        let tok_pack = build_pack_from_yaml(
+            &tmp.path().join("p_tok2"),
+            "ads.test.tok",
+            "sec_token.yaml",
+            TEST_TOKEN_YAML,
+        );
 
         let trap_check_path = tmp.path().join("no_trap_promotion.jsonl");
         fs::write(
@@ -1840,9 +1875,10 @@ tests:
         )
         .unwrap();
         let mut both_scratch = DetectionScratch::new(&both_plan, ScratchBudget::default()).unwrap();
-        let both_active: BTreeSet<String> = [String::from("ru.inn.12"), String::from("sec.api_token")]
-            .into_iter()
-            .collect();
+        let both_active: BTreeSet<String> =
+            [String::from("ru.inn.12"), String::from("sec.api_token")]
+                .into_iter()
+                .collect();
         let non_strict_report = run_corpus_with_options(
             &both_plan,
             &mut both_scratch,
@@ -1857,7 +1893,10 @@ tests:
         .unwrap();
         assert_eq!(non_strict_report.cases_count, 1);
         assert_eq!(non_strict_report.summary.fp, 1);
-        assert_eq!(non_strict_report.blocking_fp, 0, "narrowed positive case must not become negative trap");
+        assert_eq!(
+            non_strict_report.blocking_fp, 0,
+            "narrowed positive case must not become negative trap"
+        );
         assert_eq!(non_strict_report.negative_bytes, 0);
 
         let strict_report = run_corpus_with_options(

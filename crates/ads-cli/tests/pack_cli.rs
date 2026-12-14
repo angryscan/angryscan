@@ -2674,7 +2674,8 @@ fn pack_test_json_report_out_and_dump_scores_schema() {
     assert!(pass_out.status.success());
 
     let stdout_json: Value = serde_json::from_slice(&pass_out.stdout).unwrap();
-    let file_json: Value = serde_json::from_str(&fs::read_to_string(&pass_report).unwrap()).unwrap();
+    let file_json: Value =
+        serde_json::from_str(&fs::read_to_string(&pass_report).unwrap()).unwrap();
     assert_eq!(stdout_json, file_json);
     assert_eq!(file_json["passed"], true);
     assert_eq!(file_json["cases_count"], 2);
@@ -2737,7 +2738,8 @@ fn pack_test_json_report_out_and_dump_scores_schema() {
         fail_report.exists(),
         "report-out file must be written on gate failure"
     );
-    let fail_json: Value = serde_json::from_str(&fs::read_to_string(&fail_report).unwrap()).unwrap();
+    let fail_json: Value =
+        serde_json::from_str(&fs::read_to_string(&fail_report).unwrap()).unwrap();
     assert_eq!(fail_json["passed"], false);
     assert_eq!(fail_json["summary"]["blocking_fp"], 1);
 }

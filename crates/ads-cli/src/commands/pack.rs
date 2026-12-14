@@ -775,7 +775,9 @@ fn evaluate_core_corpus_gates(
     let fn_failed = policy.enforce_zero_fn && report.summary.fn_count > 0;
     let effective_blocking_fp = match policy.blocking_fp {
         BlockingFpPolicy::All => report.blocking_fp,
-        BlockingFpPolicy::ForbiddenAndNegativeTraps => report.forbidden_fp + report.negative_trap_fp,
+        BlockingFpPolicy::ForbiddenAndNegativeTraps => {
+            report.forbidden_fp + report.negative_trap_fp
+        }
         BlockingFpPolicy::ForbiddenOnly => report.forbidden_fp,
     };
 
@@ -878,10 +880,7 @@ fn evaluate_corpus_gates(
     if let Some(max_ece) = opts.max_ece
         && report.ece > max_ece
     {
-        errors.push(format!(
-            "ECE gate failed: {:.4} > {max_ece:.4}",
-            report.ece
-        ));
+        errors.push(format!("ECE gate failed: {:.4} > {max_ece:.4}", report.ece));
     }
     if let Some(max_fp_mib) = opts.max_fp_per_mib {
         match report.negative_fp_per_mib {
@@ -2219,7 +2218,13 @@ tests:
         assert_eq!(subsets[2].pack_ids, vec!["ads.pii.ru", "ads.secrets"]);
         assert_eq!(subsets[2].packs.len(), 2);
 
-        for bad_spec in ["", "   ", "ads.pii.ru,", ",ads.secrets", "ads.pii.ru,,ads.secrets"] {
+        for bad_spec in [
+            "",
+            "   ",
+            "ads.pii.ru,",
+            ",ads.secrets",
+            "ads.pii.ru,,ads.secrets",
+        ] {
             let err = super::resolve_pack_subsets(&[String::from(bad_spec)], &loaded)
                 .expect_err("empty subset element must be rejected");
             assert!(
@@ -2326,7 +2331,10 @@ tests:
         assert_eq!(subsets[2]["passed"], true);
 
         assert_eq!(subsets[3]["name"], "ads.pii.ru,ads.secrets");
-        assert_eq!(subsets[3]["pack_ids"], serde_json::json!(["ads.pii.ru", "ads.secrets"]));
+        assert_eq!(
+            subsets[3]["pack_ids"],
+            serde_json::json!(["ads.pii.ru", "ads.secrets"])
+        );
         assert_eq!(subsets[3]["skipped"], false);
         assert_eq!(subsets[3]["cases_count"], 1);
         assert_eq!(subsets[3]["active_detectors"], 2);
