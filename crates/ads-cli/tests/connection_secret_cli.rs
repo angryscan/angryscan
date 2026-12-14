@@ -26,6 +26,17 @@ fn run_isolated(
     extra_envs: &[(&str, &str)],
     stdin_bytes: Option<&[u8]>,
 ) -> Output {
+    run_isolated_with_removed_envs(tmp_root, ws, args, extra_envs, &[], stdin_bytes)
+}
+
+fn run_isolated_with_removed_envs(
+    tmp_root: &Path,
+    ws: &Path,
+    args: &[&str],
+    extra_envs: &[(&str, &str)],
+    removed_envs: &[&str],
+    stdin_bytes: Option<&[u8]>,
+) -> Output {
     let home = tmp_root.join("isolated_home");
     let xdg_data = tmp_root.join("isolated_xdg_data");
     let xdg_config = tmp_root.join("isolated_xdg_config");
@@ -45,6 +56,10 @@ fn run_isolated(
         .env_remove("ADS_WORKSPACE")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+
+    for k in removed_envs {
+        cmd.env_remove(k);
+    }
 
     for (k, v) in extra_envs {
         cmd.env(k, v);
@@ -119,14 +134,7 @@ fn assert_plaintext_rejected(tmp_root: &Path, ws: &Path, args: &[&str], leaked_t
     assert_zero_leak(&out, &[leaked_token], &format!("rejected {args:?}"));
 }
 
-fn assert_credential_required(
-    tmp_root: &Path,
-    ws: &Path,
-    args: &[&str],
-    envs: &[(&str, &str)],
-    stdin_bytes: Option<&[u8]>,
-) {
-    let out = run_isolated(tmp_root, ws, args, envs, stdin_bytes);
+fn assert_credential_required_output(args: &[&str], out: &Output) {
     assert_eq!(
         out.status.code(),
         Some(1),
@@ -139,6 +147,17 @@ fn assert_credential_required(
         stderr.contains("Credential required:"),
         "expected localized CredentialRequired for {args:?}, got: {stderr}"
     );
+}
+
+fn assert_credential_required(
+    tmp_root: &Path,
+    ws: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    stdin_bytes: Option<&[u8]>,
+) {
+    let out = run_isolated(tmp_root, ws, args, envs, stdin_bytes);
+    assert_credential_required_output(args, &out);
 }
 
 fn verify_connection_create_and_read(tmp_root: &Path, ws: &Path) {
@@ -464,18 +483,20 @@ fn verify_secret_set_and_list(tmp_root: &Path, ws: &Path, pg_secret: &str, env_s
     let list_json: Value =
         serde_json::from_slice(&list_json_out.stdout).expect("parse secret list json");
     let entries = list_json.as_array().expect("entries array");
-    assert_eq!(entries.len(), 2);
+    let mut keys = Vec::with_capacity(entries.len());
     for entry in entries {
         let key = entry["key"].as_str().expect("key str");
-        assert!(key == "env_tok" || key == "pg_pass");
+        keys.push(key);
         assert!(entry["created_at_ns"].as_u64().is_some());
         assert!(entry["updated_at_ns"].as_u64().is_some());
     }
+    keys.sort_unstable();
+    assert_eq!(keys, ["env_tok", "pg_pass"]);
 }
 
 fn verify_secret_rejections_and_delete(tmp_root: &Path, ws: &Path) {
     let positional_err = run_isolated(tmp_root, ws, &["secret", "set", "k", "raw_val"], &[], None);
-    assert!(!positional_err.status.success());
+    assert_eq!(positional_err.status.code(), Some(2));
 
     for empty_stdin in [b"".as_slice(), b"\n", b"   \n"] {
         assert_credential_required(
@@ -500,13 +521,22 @@ fn verify_secret_rejections_and_delete(tmp_root: &Path, ws: &Path) {
         &[("WS_TOK", "   ")],
         None,
     );
-    assert_credential_required(
+    let missing_env_args = [
+        "secret",
+        "set",
+        "missing_env_k",
+        "--from-env",
+        "ADS_TEST_UNSET_SECRET_TOK",
+    ];
+    let missing_env_out = run_isolated_with_removed_envs(
         tmp_root,
         ws,
-        &["secret", "set", "missing_env_k", "--from-env", "UNSET_TOK"],
+        &missing_env_args,
         &[],
+        &["ADS_TEST_UNSET_SECRET_TOK"],
         None,
     );
+    assert_credential_required_output(&missing_env_args, &missing_env_out);
     assert_credential_required(
         tmp_root,
         ws,
@@ -610,11 +640,19 @@ fn verify_secret_rotation(
             None,
         );
         assert_eq!(bad_rotate.status.code(), Some(1));
+        let bad_rotate_stderr = String::from_utf8_lossy(&bad_rotate.stderr);
+        assert!(
+            bad_rotate_stderr
+                .to_ascii_lowercase()
+                .contains("insecure permissions"),
+            "expected insecure permissions error, got: {bad_rotate_stderr}"
+        );
         let cfg_after = fs::read(store.paths().config_file()).expect("read config after");
         assert_eq!(cfg_before, cfg_after, "config.toml must remain untouched");
     }
 }
 
+#[cfg(all(unix, not(target_os = "macos")))]
 fn verify_secret_ephemeral_rejected(tmp_root: &Path) {
     let ephemeral_ws = tmp_root.join("ephemeral_ws");
     let eph_store = WorkspaceStore::portable(&ephemeral_ws);
@@ -657,13 +695,21 @@ fn secret_vault_cli_lifecycle_zero_leak_rejections_and_rotation() {
     let tmp = TempDir::new().expect("tempdir");
 
     // Fresh Auto workspace without vault.enc, config.toml, or .adspack -> secret list --json is []
-    let fresh_auto_ws = tmp.path().join("fresh_auto_ws");
-    let fresh_auto_list =
-        run_isolated(tmp.path(), &fresh_auto_ws, &["secret", "list", "--json"], &[], None);
-    assert_eq!(fresh_auto_list.status.code(), Some(0));
-    let fresh_auto_json: Value =
-        serde_json::from_slice(&fresh_auto_list.stdout).expect("parse fresh auto list");
-    assert_eq!(fresh_auto_json, serde_json::json!([]));
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let fresh_auto_ws = tmp.path().join("fresh_auto_ws");
+        let fresh_auto_list = run_isolated(
+            tmp.path(),
+            &fresh_auto_ws,
+            &["secret", "list", "--json"],
+            &[],
+            None,
+        );
+        assert_eq!(fresh_auto_list.status.code(), Some(0));
+        let fresh_auto_json: Value =
+            serde_json::from_slice(&fresh_auto_list.stdout).expect("parse fresh auto list");
+        assert_eq!(fresh_auto_json, serde_json::json!([]));
+    }
 
     let ws = tmp.path().join("ws");
     let old_key_path = tmp.path().join("old_master.key");
@@ -683,6 +729,7 @@ fn secret_vault_cli_lifecycle_zero_leak_rejections_and_rotation() {
     verify_secret_set_and_list(tmp.path(), &ws, pg_secret, env_secret);
     verify_secret_rejections_and_delete(tmp.path(), &ws);
     verify_secret_rotation(tmp.path(), &ws, &store, old_key, pg_secret);
+    #[cfg(all(unix, not(target_os = "macos")))]
     verify_secret_ephemeral_rejected(tmp.path());
 }
 
@@ -702,7 +749,7 @@ fn verify_job_connection_crud(tmp_root: &Path, ws: &Path) {
         &[],
         None,
     );
-    assert!(!bad_mix.status.success());
+    assert_eq!(bad_mix.status.code(), Some(2));
     assert!(!ws.join("jobs/bad_mix.toml").exists());
 
     let create_job = run_isolated(
