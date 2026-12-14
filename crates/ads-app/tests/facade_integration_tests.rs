@@ -1877,3 +1877,123 @@ fn mask_scan_out_preflight_filters_no_matches_without_buffering_all_items() {
         ads_app::MaskObjectDisposition::NoMatches
     );
 }
+
+#[test]
+fn plan_options_for_sources_filters_pcre2_before_overlay_resolve() {
+    let sk_builtin = signing_key(71);
+    let sk_ext = signing_key(72);
+
+    let linear_det = cbor!({
+        "key" => "ru.passport",
+        "version" => "1.0.0",
+        "severity" => "medium",
+        "category" => "pii",
+        "pattern" => r"\d{4} \d{6}",
+        "capabilities_required" => [],
+        "max_match_bytes" => null,
+        "boundary" => { "left" => "Digit", "right" => "Digit" },
+        "normalizer" => "DigitsOnly",
+        "normalizer_version" => 1,
+        "validators" => [],
+        "scoring" => {
+            "prior" => -2.0,
+            "report_threshold" => 0.5,
+            "pattern_llr" => 3.5,
+            "field_weights" => {},
+            "context_weights" => {},
+            "left_ctx" => 32,
+            "right_ctx" => 32
+        },
+        "mask_default" => {
+            "strategy" => "Redact",
+            "keep_first" => 0,
+            "keep_last" => 0,
+            "mask_char" => '*'
+        }
+    })
+    .expect("linear det");
+
+    let pcre2_det = cbor!({
+        "key" => "ru.passport",
+        "version" => "1.1.0",
+        "severity" => "critical",
+        "category" => "secret",
+        "pattern" => r"(?<=паспорт\s)\d{6}",
+        "capabilities_required" => ["pcre2"],
+        "max_match_bytes" => 32,
+        "boundary" => { "left" => "Digit", "right" => "Digit" },
+        "normalizer" => "DigitsOnly",
+        "normalizer_version" => 1,
+        "validators" => [],
+        "scoring" => {
+            "prior" => -2.0,
+            "report_threshold" => 0.5,
+            "pattern_llr" => 3.5,
+            "field_weights" => {},
+            "context_weights" => {},
+            "left_ctx" => 32,
+            "right_ctx" => 32
+        },
+        "mask_default" => {
+            "strategy" => "Redact",
+            "keep_first" => 0,
+            "keep_last" => 0,
+            "mask_char" => '*'
+        }
+    })
+    .expect("pcre2 det");
+
+    let locales = BTreeMap::new();
+    let trust = {
+        let mut t = TrustStore::empty();
+        t.add_pubkey(sk_builtin.verifying_key().as_bytes())
+            .expect("add builtin key");
+        t.add_pubkey(sk_ext.verifying_key().as_bytes())
+            .expect("add ext key");
+        t
+    };
+
+    let builtin_bytes = build_signed_pack_bytes(
+        &sk_builtin,
+        "pack.builtin",
+        "1.0.0",
+        &[linear_det],
+        &locales,
+    );
+    let ext_bytes = build_signed_pack_bytes(&sk_ext, "pack.ext", "1.1.0", &[pcre2_det], &locales);
+
+    let builtin_pack =
+        Arc::new(Pack::from_bytes(&builtin_bytes, &trust, &PackLoadLimits::default()).unwrap());
+    let ext_pack =
+        Arc::new(Pack::from_bytes(&ext_bytes, &trust, &PackLoadLimits::default()).unwrap());
+
+    let sources = vec![
+        (PackSourceKind::Builtin, builtin_pack),
+        (PackSourceKind::External, ext_pack),
+    ];
+
+    let mut host_caps = BTreeSet::new();
+    host_caps.insert("pcre2".to_owned());
+
+    let profile_disable_secret = ScanProfileConfig {
+        disabled_categories: vec![String::from("secret")],
+        ..ScanProfileConfig::default()
+    };
+    let opts_secret = plan_options_for_sources(&profile_disable_secret, &sources, &host_caps)
+        .expect("plan_options_for_sources");
+    assert!(
+        !opts_secret.exclude_keys.iter().any(|k| k == "ru.passport"),
+        "1.0.0 is category=pii, must not be excluded by disabled_categories=[secret]: {opts_secret:?}"
+    );
+
+    let profile_disable_pii = ScanProfileConfig {
+        disabled_categories: vec![String::from("pii")],
+        ..ScanProfileConfig::default()
+    };
+    let opts_pii = plan_options_for_sources(&profile_disable_pii, &sources, &host_caps)
+        .expect("plan_options_for_sources");
+    assert!(
+        opts_pii.exclude_keys.iter().any(|k| k == "ru.passport"),
+        "1.0.0 is category=pii, must be excluded by disabled_categories=[pii]: {opts_pii:?}"
+    );
+}

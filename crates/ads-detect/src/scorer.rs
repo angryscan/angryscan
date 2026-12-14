@@ -92,6 +92,78 @@ fn push_unique_token(tokens: &mut Vec<String>, raw: &str) {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct NormalizedFieldName {
+    folded: String,
+    tokens: Vec<String>,
+}
+
+impl NormalizedFieldName {
+    #[must_use]
+    pub(crate) fn new(name: &str, with_tokens: bool) -> Self {
+        Self {
+            folded: fold_lowercase_str(name),
+            tokens: if with_tokens {
+                tokenize_field_name(name)
+            } else {
+                Vec::new()
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CompiledFieldScoring {
+    field_weights: BTreeMap<String, f64>,
+    field_token_weights: BTreeMap<String, f64>,
+}
+
+impl CompiledFieldScoring {
+    #[must_use]
+    pub(crate) fn from_scoring(scoring: &ScoringConfig) -> Self {
+        let mut field_weights = BTreeMap::new();
+        for (key, &weight) in &scoring.field_weights {
+            let entry = field_weights.entry(fold_lowercase_str(key)).or_insert(0.0);
+            *entry += weight;
+        }
+        let mut field_token_weights = BTreeMap::new();
+        for (key, &weight) in &scoring.field_token_weights {
+            field_token_weights
+                .entry(fold_lowercase_str(key))
+                .or_insert(weight);
+        }
+        Self {
+            field_weights,
+            field_token_weights,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn has_token_weights(&self) -> bool {
+        !self.field_token_weights.is_empty()
+    }
+
+    #[must_use]
+    pub(crate) fn score(&self, field: Option<&NormalizedFieldName>) -> f64 {
+        let Some(field) = field else {
+            return 0.0;
+        };
+        if let Some(&exact) = self.field_weights.get(&field.folded) {
+            return exact;
+        }
+        if self.field_token_weights.is_empty() {
+            return 0.0;
+        }
+        let mut token_sum = 0.0;
+        for tok in &field.tokens {
+            if let Some(&weight) = self.field_token_weights.get(tok) {
+                token_sum += weight;
+            }
+        }
+        token_sum
+    }
+}
+
 /// Computes the field/column LLR contribution:
 /// - If normalized lowercase `field_name` matches a key in `scoring.field_weights`, uses ONLY
 ///   `field_weights` (without double-summing `field_token_weights`).
@@ -167,15 +239,26 @@ pub(crate) fn compute_full_cell_llr(
 /// folded keyword at most once per candidate.
 #[must_use]
 pub fn compute_context_llr(scoring: &ScoringConfig, text: &str, start: usize, end: usize) -> f64 {
+    compute_context_llr_with_bounds(scoring, text, start, end, true, true)
+}
+
+#[must_use]
+pub(crate) fn compute_context_llr_with_bounds(
+    scoring: &ScoringConfig,
+    text: &str,
+    start: usize,
+    end: usize,
+    at_start: bool,
+    at_end: bool,
+) -> f64 {
     if scoring.context_weights.is_empty() || start > end || end > text.len() {
         return 0.0;
     }
 
-    let ctx_start = align_utf8_left(text, start.saturating_sub(scoring.left_ctx));
-    let ctx_end = align_utf8_right(text, end.saturating_add(scoring.right_ctx).min(text.len()));
+    let ctx_slice = ContextScorer::context_slice(scoring, text, start, end, at_start, at_end);
 
-    let mut folded_buf = Vec::with_capacity(ctx_end - ctx_start);
-    fold_lowercase_into(&text[ctx_start..ctx_end], &mut folded_buf);
+    let mut folded_buf = Vec::with_capacity(ctx_slice.text.len());
+    fold_lowercase_into(ctx_slice.text, &mut folded_buf);
     let Ok(folded_ctx) = std::str::from_utf8(&folded_buf) else {
         return 0.0;
     };
@@ -194,7 +277,13 @@ pub fn compute_context_llr(scoring: &ScoringConfig, text: &str, start: usize, en
         seen_folded.push(folded_kw.clone());
 
         let req_right = keyword.chars().count() <= 3;
-        if contains_bounded_keyword(folded_ctx, &folded_kw, req_right) {
+        if contains_bounded_keyword(
+            folded_ctx,
+            &folded_kw,
+            req_right,
+            ctx_slice.left_edge_is_boundary,
+            ctx_slice.right_edge_is_boundary,
+        ) {
             sum += weight;
         }
     }
@@ -202,7 +291,13 @@ pub fn compute_context_llr(scoring: &ScoringConfig, text: &str, start: usize, en
     sum
 }
 
-fn contains_bounded_keyword(folded_ctx: &str, folded_kw: &str, req_right: bool) -> bool {
+fn contains_bounded_keyword(
+    folded_ctx: &str,
+    folded_kw: &str,
+    req_right: bool,
+    left_edge_is_boundary: bool,
+    right_edge_is_boundary: bool,
+) -> bool {
     let kw_len = folded_kw.len();
     if folded_ctx.len() < kw_len {
         return false;
@@ -211,8 +306,9 @@ fn contains_bounded_keyword(folded_ctx: &str, folded_kw: &str, req_right: bool) 
     while let Some(rel) = folded_ctx[search_from..].find(folded_kw) {
         let m_start = search_from + rel;
         let m_end = m_start + kw_len;
-        if has_left_word_unicode_boundary(folded_ctx, m_start, true)
-            && (!req_right || has_right_word_unicode_boundary(folded_ctx, m_end, true))
+        if has_left_word_unicode_boundary(folded_ctx, m_start, left_edge_is_boundary)
+            && (!req_right
+                || has_right_word_unicode_boundary(folded_ctx, m_end, right_edge_is_boundary))
         {
             return true;
         }
@@ -259,6 +355,13 @@ pub(crate) struct ContextScorer {
     ac: Option<AhoCorasick>,
     pattern_to_hits: Vec<Vec<ContextHit>>,
     rule_kw_weights: Vec<Vec<f64>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ContextSlice<'a> {
+    pub(crate) text: &'a str,
+    pub(crate) left_edge_is_boundary: bool,
+    pub(crate) right_edge_is_boundary: bool,
 }
 
 impl ContextScorer {
@@ -318,13 +421,25 @@ impl ContextScorer {
         text: &'a str,
         start: usize,
         end: usize,
-    ) -> &'a str {
+        at_start: bool,
+        at_end: bool,
+    ) -> ContextSlice<'a> {
         let ctx_start = align_utf8_left(text, start.saturating_sub(scoring.left_ctx));
         let ctx_end = align_utf8_right(text, end.saturating_add(scoring.right_ctx).min(text.len()));
-        &text[ctx_start..ctx_end]
+        ContextSlice {
+            text: &text[ctx_start..ctx_end],
+            left_edge_is_boundary: has_left_word_unicode_boundary(text, ctx_start, at_start),
+            right_edge_is_boundary: has_right_word_unicode_boundary(text, ctx_end, at_end),
+        }
     }
 
-    pub(crate) fn score_folded_window(&self, rule_idx: usize, folded_ctx: &str) -> f64 {
+    pub(crate) fn score_folded_window(
+        &self,
+        rule_idx: usize,
+        folded_ctx: &str,
+        left_edge_is_boundary: bool,
+        right_edge_is_boundary: bool,
+    ) -> f64 {
         let Some(ac) = &self.ac else {
             return 0.0;
         };
@@ -358,10 +473,16 @@ impl ContextScorer {
                 if (seen_words[word] & mask) != 0 {
                     continue;
                 }
-                if !has_left_word_unicode_boundary(folded_ctx, mat.start(), true) {
+                if !has_left_word_unicode_boundary(folded_ctx, mat.start(), left_edge_is_boundary) {
                     continue;
                 }
-                if hit.req_right && !has_right_word_unicode_boundary(folded_ctx, mat.end(), true) {
+                if hit.req_right
+                    && !has_right_word_unicode_boundary(
+                        folded_ctx,
+                        mat.end(),
+                        right_edge_is_boundary,
+                    )
+                {
                     continue;
                 }
                 seen_words[word] |= mask;

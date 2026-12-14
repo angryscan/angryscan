@@ -1167,3 +1167,113 @@ fn striped_multi_stripe_overlap_chain_matches_unstriped_and_reference() {
         );
     }
 }
+
+#[test]
+fn from_sources_filters_pcre2_and_from_catalog_rejects_pcre2() {
+    let sk_builtin = signing_key_from_byte(51);
+    let sk_ext = signing_key_from_byte(52);
+    let dicts = InMemoryDictionaryProvider::new();
+
+    let linear_det = cbor_detector(
+        "ru.passport",
+        "1.0.0",
+        r"\d{4} \d{6}",
+        &[],
+        None,
+        &BoundaryRule::symmetric(BoundarySpec::Digit),
+        Normalizer::DigitsOnly,
+        &[],
+        0.0,
+        0.5,
+        2.0,
+        &[],
+        &[],
+        0,
+        0,
+    );
+    let pcre2_det = cbor_detector(
+        "ru.passport",
+        "1.1.0",
+        r"(?<=паспорт\s)\d{6}",
+        &["pcre2"],
+        Some(32),
+        &BoundaryRule::symmetric(BoundarySpec::Digit),
+        Normalizer::DigitsOnly,
+        &[],
+        0.0,
+        0.5,
+        2.0,
+        &[],
+        &[],
+        0,
+        0,
+    );
+
+    let sources = vec![
+        (
+            PackSourceKind::Builtin,
+            build_signed_pack(&sk_builtin, &[linear_det], &dicts),
+        ),
+        (
+            PackSourceKind::External,
+            build_signed_pack(&sk_ext, &[pcre2_det], &dicts),
+        ),
+    ];
+
+    let mut host_caps = BTreeSet::from(["pcre2".to_owned(), "custom_cap".to_owned()]);
+    let filtered_caps = ads_detect::filter_pure_rust_capabilities(&host_caps);
+    assert!(!filtered_caps.contains("pcre2"));
+    assert!(filtered_caps.contains("custom_cap"));
+
+    let rust_plan = DetectionPlan::from_sources(sources.clone(), &host_caps).unwrap();
+    let ref_plan = ads_detect::ReferencePlan::from_sources(sources.clone(), &host_caps).unwrap();
+    let opts = ads_detect::PlanOptions::default();
+    let rust_opts =
+        DetectionPlan::from_sources_with_options(sources.clone(), &host_caps, &opts).unwrap();
+    let ref_opts =
+        ads_detect::ReferencePlan::from_sources_with_options(sources.clone(), &host_caps, &opts)
+            .unwrap();
+
+    for p in [&rust_plan, &rust_opts] {
+        let id = p.find_detector("ru.passport").unwrap();
+        assert_eq!(
+            p.detector(id).unwrap().detector.version,
+            semver::Version::new(1, 0, 0)
+        );
+    }
+    for p in [&ref_plan, &ref_opts] {
+        let id = p.find_detector("ru.passport").unwrap();
+        assert_eq!(
+            p.detector(id).unwrap().detector.version,
+            semver::Version::new(1, 0, 0)
+        );
+    }
+    assert_eq!(
+        rust_plan.diagnostics(),
+        &[OverlayDiagnostic::DetectorSkippedUnsupportedCapabilities {
+            detector_key: "ru.passport".to_owned(),
+            version: semver::Version::new(1, 1, 0),
+            missing_capabilities: vec!["pcre2".to_owned()],
+            source: PackSourceKind::External,
+        }]
+    );
+    assert_eq!(ref_plan.diagnostics(), rust_plan.diagnostics());
+
+    // Pre-resolved catalog containing PatternSpec::Pcre2 must be rejected by from_catalog.
+    host_caps.insert("pcre2".to_owned());
+    let pcre2_catalog = Arc::new(ads_pack::OverlayResolver::resolve(sources, &host_caps).unwrap());
+    assert!(
+        pcre2_catalog
+            .detectors()
+            .iter()
+            .any(|d| d.detector.pattern.is_pcre2())
+    );
+    assert!(matches!(
+        DetectionPlan::from_catalog(Arc::clone(&pcre2_catalog)),
+        Err(DetectError::UnsupportedCapability(ref cap)) if cap == "pcre2"
+    ));
+    assert!(matches!(
+        ads_detect::ReferencePlan::from_catalog(pcre2_catalog),
+        Err(DetectError::UnsupportedCapability(ref cap)) if cap == "pcre2"
+    ));
+}

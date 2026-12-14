@@ -1549,3 +1549,264 @@ fn f2_two_phase_record_scan_clears_column_buffers_between_fields() {
     assert!(neg_rust_scratch.peak_bytes() <= ADS_SCRATCH_MIN_BYTES);
     assert!(neg_ref_scratch.peak_bytes() <= ADS_SCRATCH_MIN_BYTES);
 }
+
+fn assert_striped_matches_unstriped(
+    rust_plan: &DetectionPlan,
+    rust_scratch: &mut DetectionScratch,
+    ref_plan: &ads_detect::ReferencePlan,
+    ref_scratch: &mut ads_detect::ReferenceScratch,
+    text: &str,
+    expected: &ads_detect::ScanOutput,
+) {
+    let rust = RustEngine::new();
+    let reference = ReferenceEngine::new();
+    for stripe_size in [1usize, 3, 4, 7, 10, 15, 24] {
+        let striped_rust = rust
+            .scan_text_striped(rust_plan, rust_scratch, text, stripe_size, None)
+            .unwrap();
+        let striped_ref = reference
+            .scan_text_striped(ref_plan, ref_scratch, text, stripe_size, None)
+            .unwrap();
+        assert_eq!(
+            &striped_rust, expected,
+            "rust striped mismatch text={text:?}, stripe={stripe_size}"
+        );
+        assert_eq!(
+            &striped_ref, expected,
+            "ref striped mismatch text={text:?}, stripe={stripe_size}"
+        );
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn context_window_edge_respects_real_word_boundaries_across_engines_and_stripes() {
+    let sk = signing_key(41);
+    let mut scoring = make_scoring(-3.0, 0.5, 0.0, 4, 4);
+    scoring.context_weights.insert("pan".to_owned(), 3.0);
+    scoring.context_weights.insert("inn".to_owned(), 3.0);
+    scoring.high_recall_threshold = Some(0.01);
+
+    let det = DetSpec {
+        key: "ru.inn.ctx_edge",
+        category: "pii",
+        jurisdiction: "ru",
+        pattern: r"\d{12}",
+        boundary: BoundaryRule::symmetric(BoundarySpec::Digit),
+        normalizer: Normalizer::DigitsOnly,
+        validators: inn12_validators(),
+        recognizer: RecognizerSpec::Regex,
+        scoring: scoring.clone(),
+    };
+    let pack = build_pack(
+        &sk,
+        "ads.ctx.edge",
+        &[det],
+        &InMemoryDictionaryProvider::new(),
+    );
+
+    let rust = RustEngine::new();
+    let reference = ReferenceEngine::new();
+    let rust_plan = rust
+        .compile_pack(Arc::clone(&pack), &BTreeSet::new())
+        .unwrap();
+    let ref_plan = reference.compile_pack(pack, &BTreeSet::new()).unwrap();
+    let mut rust_scratch = rust
+        .new_scratch(&rust_plan, ScratchBudget::default())
+        .unwrap();
+    let mut ref_scratch = reference
+        .new_scratch(&ref_plan, ScratchBudget::default())
+        .unwrap();
+
+    assert_eq!(
+        ads_detect::scorer::compute_context_llr(&scoring, "compan 500100732259", 7, 19),
+        0.0
+    );
+    assert_eq!(
+        ads_detect::scorer::compute_context_llr(&scoring, "500100732259 inner", 0, 12),
+        0.0
+    );
+    assert_eq!(
+        ads_detect::scorer::compute_context_llr(&scoring, "pan 500100732259", 4, 16),
+        3.0
+    );
+    assert_eq!(
+        ads_detect::scorer::compute_context_llr(&scoring, "500100732259 inn", 0, 12),
+        3.0
+    );
+
+    let expected_zero_conf = ads_detect::scorer::sigmoid(-3.0);
+    for text in [
+        "compan 500100732259",
+        "500100732259 inner",
+        "xxxx compan 500100732259",
+        "500100732259 inner xxxx",
+        "бpan 500100732259",
+        "500100732259 innж",
+        "🔒бpan 500100732259",
+        "500100732259 innж🔒",
+    ] {
+        let balanced = rust
+            .scan_text(&rust_plan, &mut rust_scratch, text, None)
+            .unwrap();
+        assert!(balanced.findings.is_empty(), "balanced text={text:?}");
+        let hr_rust = rust
+            .scan_text_with_profile(
+                &rust_plan,
+                &mut rust_scratch,
+                text,
+                ScanProfile::HighRecall,
+                None,
+            )
+            .unwrap();
+        let hr_ref = reference
+            .scan_text_with_profile(
+                &ref_plan,
+                &mut ref_scratch,
+                text,
+                ScanProfile::HighRecall,
+                None,
+            )
+            .unwrap();
+        assert_eq!(hr_rust, hr_ref, "hr mismatch text={text:?}");
+        assert_eq!(hr_rust.findings.len(), 1, "hr text={text:?}");
+        assert_eq!(
+            hr_rust.findings[0].confidence.to_bits(),
+            expected_zero_conf.to_bits()
+        );
+        assert_striped_matches_unstriped(
+            &rust_plan,
+            &mut rust_scratch,
+            &ref_plan,
+            &mut ref_scratch,
+            text,
+            &balanced,
+        );
+    }
+
+    let expected_pos_conf = ads_detect::scorer::sigmoid(0.0);
+    for text in [
+        "pan 500100732259",
+        "500100732259 inn",
+        "🔒pan 500100732259",
+        "500100732259 inn🔒",
+        "aaaa 🔒pan 500100732259",
+        "500100732259 inn🔒 zzzz",
+    ] {
+        let balanced = rust
+            .scan_text(&rust_plan, &mut rust_scratch, text, None)
+            .unwrap();
+        let balanced_ref = reference
+            .scan_text(&ref_plan, &mut ref_scratch, text, None)
+            .unwrap();
+        assert_eq!(balanced, balanced_ref, "pos text={text:?}");
+        assert_eq!(balanced.findings.len(), 1, "pos text={text:?}");
+        assert_eq!(
+            balanced.findings[0].confidence.to_bits(),
+            expected_pos_conf.to_bits()
+        );
+        assert_striped_matches_unstriped(
+            &rust_plan,
+            &mut rust_scratch,
+            &ref_plan,
+            &mut ref_scratch,
+            text,
+            &balanced,
+        );
+    }
+}
+
+#[test]
+fn scan_record_precomputed_field_weights_and_many_candidates_bitwise_match() {
+    let sk = signing_key(42);
+    let mut scoring = make_scoring(-2.5, 0.0001, -0.2, 0, 0);
+    scoring.field_weights.insert("Inn".to_owned(), 4.5);
+    scoring.field_token_weights.insert("Inn".to_owned(), 4.5);
+    scoring.field_token_weights.insert("Order".to_owned(), 1.25);
+    scoring
+        .field_token_weights
+        .insert("Timestamp".to_owned(), -6.0);
+    scoring.full_cell_llr = 3.8;
+
+    let det = DetSpec {
+        key: "ru.inn.field_perf",
+        category: "pii",
+        jurisdiction: "ru",
+        pattern: r"\d{12}",
+        boundary: BoundaryRule::symmetric(BoundarySpec::Digit),
+        normalizer: Normalizer::DigitsOnly,
+        validators: inn12_validators(),
+        recognizer: RecognizerSpec::Regex,
+        scoring: scoring.clone(),
+    };
+    let pack = build_pack(
+        &sk,
+        "ads.field.perf",
+        &[det],
+        &InMemoryDictionaryProvider::new(),
+    );
+
+    let rust = RustEngine::new();
+    let reference = ReferenceEngine::new();
+    let rust_plan = rust
+        .compile_pack(Arc::clone(&pack), &BTreeSet::new())
+        .unwrap();
+    let ref_plan = reference.compile_pack(pack, &BTreeSet::new()).unwrap();
+    let mut rust_scratch = rust
+        .new_scratch(&rust_plan, ScratchBudget::default())
+        .unwrap();
+    let mut ref_scratch = reference
+        .new_scratch(&ref_plan, ScratchBudget::default())
+        .unwrap();
+
+    // 40 valid INNs in a single cell -> tests per-column normalization across many candidates
+    let many_inns = vec!["500100732259"; 40].join(" ");
+    let fields = [
+        RecordField {
+            name: "INN",
+            value: &many_inns,
+        },
+        RecordField {
+            name: "Order_Timestamp",
+            value: &many_inns,
+        },
+        RecordField {
+            name: "inn",
+            value: "500100732259",
+        },
+    ];
+
+    let out_rust = rust
+        .scan_record(&rust_plan, &mut rust_scratch, &fields, None)
+        .unwrap();
+    let out_ref = reference
+        .scan_record(&ref_plan, &mut ref_scratch, &fields, None)
+        .unwrap();
+    assert_eq!(out_rust, out_ref);
+    assert_eq!(out_rust.findings.len(), 81);
+
+    let expected_inn_multi = ads_detect::scorer::sigmoid(
+        -2.5 - 0.2 + ads_detect::scorer::compute_field_llr(&scoring, Some("INN")),
+    );
+    let expected_order_ts = ads_detect::scorer::sigmoid(
+        -2.5 - 0.2 + ads_detect::scorer::compute_field_llr(&scoring, Some("Order_Timestamp")),
+    );
+    let expected_inn_full = ads_detect::scorer::sigmoid(
+        -2.5 - 0.2 + ads_detect::scorer::compute_field_llr(&scoring, Some("inn")) + 3.8,
+    );
+
+    for f in &out_rust.findings {
+        let expected = match f.field_index {
+            Some(0) => expected_inn_multi,
+            Some(1) => expected_order_ts,
+            Some(2) => expected_inn_full,
+            other => panic!("unexpected field_index {other:?}"),
+        };
+        assert_eq!(
+            f.confidence.to_bits(),
+            expected.to_bits(),
+            "field_index={:?}",
+            f.field_index
+        );
+    }
+}

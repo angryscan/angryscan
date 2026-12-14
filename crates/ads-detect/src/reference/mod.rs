@@ -33,7 +33,7 @@ use crate::plan_common::{
 };
 use crate::resolver::{Candidate, resolve_closed_components_before, resolve_conflicts};
 use crate::scorer::{
-    active_threshold, compute_context_llr, compute_field_llr, compute_full_cell_llr,
+    NormalizedFieldName, active_threshold, compute_context_llr_with_bounds, compute_full_cell_llr,
     confidence_to_bp, sigmoid,
 };
 use crate::text::starts_with_ascii_cyrillic_ci;
@@ -340,6 +340,7 @@ impl RecordScanDriver for RefRecordDriver<'_> {
         &mut self,
         field_idx: u32,
         field: RecordField<'_>,
+        normalized_field: &NormalizedFieldName,
         phase_bufs: &mut RecordPhaseBuffers,
     ) -> Result<(), DetectError> {
         let budget = self.budget;
@@ -352,7 +353,7 @@ impl RecordScanDriver for RefRecordDriver<'_> {
             is_eof: true,
             is_cell: true,
             field_index: Some(field_idx),
-            field_name: Some(field.name),
+            field: Some(normalized_field),
         };
         collect_window_candidates(self.program, &win, self.profile, self.tracker, |pc| {
             phase_bufs.phase_candidates.push(pc);
@@ -466,7 +467,7 @@ impl Engine for ReferenceEngine {
             is_eof: true,
             is_cell: false,
             field_index: None,
-            field_name: None,
+            field: None,
         };
         collect_window_candidates(program, &win, profile, &tracker, |pc| {
             if pc.passes_phase1 {
@@ -596,7 +597,7 @@ impl Engine for ReferenceEngine {
                 is_eof: window.is_eof,
                 is_cell: false,
                 field_index: None,
-                field_name: None,
+                field: None,
             };
             let budget = scratch.budget;
             let peak_bytes = &mut scratch.peak_bytes;
@@ -673,8 +674,15 @@ fn score_and_validate_ref(
     profile: ScanProfile,
     tracker: &FaultTracker<'_>,
 ) -> Option<PhaseCandidate> {
-    let field_llr = compute_field_llr(&det.scoring, win.field_name);
-    let context_llr = compute_context_llr(&det.scoring, win.text, span_start, span_end);
+    let field_llr = inputs.compiled_field_scoring[rule_idx].score(win.field);
+    let context_llr = compute_context_llr_with_bounds(
+        &det.scoring,
+        win.text,
+        span_start,
+        span_end,
+        win.is_bof,
+        win.is_eof,
+    );
     let full_cell_llr = if win.is_cell {
         compute_full_cell_llr(&det.scoring, win.text, span_start, span_end)
     } else {

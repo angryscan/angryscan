@@ -79,6 +79,8 @@ pub enum DetectError {
     },
     /// Invalid plan configuration or argument (e.g. empty or colliding `UserSignature`).
     InvalidArgument(String),
+    /// Detector requires a host capability unsupported by the pure-Rust engine (e.g. `"pcre2"`).
+    UnsupportedCapability(String),
     /// Error propagated from `.adspack` loading or capability-aware overlay resolution.
     Pack(PackError),
 }
@@ -107,6 +109,7 @@ impl fmt::Display for DetectError {
                 )
             }
             Self::InvalidArgument(msg) => write!(f, "invalid argument: {msg}"),
+            Self::UnsupportedCapability(cap) => write!(f, "unsupported capability: {cap}"),
             Self::Pack(err) => write!(f, "pack error: {err}"),
         }
     }

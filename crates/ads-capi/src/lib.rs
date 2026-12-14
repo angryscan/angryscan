@@ -16,9 +16,9 @@ use ads_types::{DetectorId, Severity};
 pub use angryscan_detect::exports::*;
 use angryscan_detect::runtime::{
     ADS_ERR_DETECTOR_NOT_FOUND, ADS_ERR_INVALID_STRUCT_SIZE, ADS_ERR_PACK_FORMAT,
-    ADS_ERR_RESOURCE_LIMIT, ADS_FIELD_INDEX_NONE, ADS_PACK_SOURCE_BUILTIN,
-    ADS_PACK_SOURCE_EXTERNAL, ADS_PROFILE_BALANCED, ADS_PROFILE_HIGH_RECALL,
-    ADS_USER_SIG_BOUNDARY_SUBSTRING, ADS_USER_SIG_BOUNDARY_WHOLE_WORD,
+    ADS_ERR_RESOURCE_LIMIT, ADS_ERR_UNSUPPORTED_DIALECT, ADS_FIELD_INDEX_NONE,
+    ADS_PACK_SOURCE_BUILTIN, ADS_PACK_SOURCE_EXTERNAL, ADS_PROFILE_BALANCED,
+    ADS_PROFILE_HIGH_RECALL, ADS_USER_SIG_BOUNDARY_SUBSTRING, ADS_USER_SIG_BOUNDARY_WHOLE_WORD,
     ADS_USER_SIG_BOUNDARY_WORD_PREFIX, ADS_USER_SIG_CASE_INSENSITIVE, FfiError, ads_field_t,
     ads_finding_view_t, ads_mask_config_t, ads_pack_entry_t, ads_pack_t, ads_plan_options_t,
     ads_scan_options_t, ads_slice_t, ads_status_t, ads_user_signature_t, ffi_free_box, ffi_guard,
@@ -53,6 +53,9 @@ fn map_detect_error(err: &DetectError) -> FfiError {
         }
         DetectError::PlanMismatch { .. } | DetectError::InvalidArgument(_) => {
             FfiError::invalid_arg(err.to_string())
+        }
+        DetectError::UnsupportedCapability(_) => {
+            FfiError::new(ADS_ERR_UNSUPPORTED_DIALECT, err.to_string())
         }
         DetectError::TooManyDetectors { .. } => FfiError::new(ADS_ERR_PACK_FORMAT, err.to_string()),
         DetectError::Pack(pack_err) => map_pack_error(pack_err),
@@ -774,4 +777,16 @@ pub unsafe extern "C" fn ads_findings_get(
 pub unsafe extern "C" fn ads_findings_free(findings: *mut ads_findings_t) {
     // SAFETY: Caller passes null or a pointer returned by `ads_scan_*`.
     unsafe { ffi_free_box(findings) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_detect_error_maps_unsupported_capability_to_unsupported_dialect() {
+        let ffi_err = map_detect_error(&DetectError::UnsupportedCapability(String::from("pcre2")));
+        assert_eq!(ffi_err.status, ADS_ERR_UNSUPPORTED_DIALECT);
+        assert!(ffi_err.message.contains("pcre2"));
+    }
 }

@@ -56,7 +56,8 @@ pub fn plan_options_for_sources(
         return Ok(options);
     }
 
-    let catalog = OverlayResolver::resolve(sources.iter().cloned(), host_capabilities)
+    let supported_capabilities = ads_detect::filter_pure_rust_capabilities(host_capabilities);
+    let catalog = OverlayResolver::resolve(sources.iter().cloned(), &supported_capabilities)
         .map_err(ads_detect::DetectError::from)?;
     let mut excluded: BTreeSet<String> = options.exclude_keys.into_iter().collect();
     for resolved in catalog.detectors() {
