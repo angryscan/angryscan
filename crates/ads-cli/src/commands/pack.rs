@@ -1,6 +1,6 @@
 //! `clap` command definitions and handlers for `angryscan pack ...`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs;
 use std::io;
@@ -27,7 +27,10 @@ use semver::Version;
 use serde::Serialize;
 
 use crate::commands::common::{CmdResult, SimpleError};
-use crate::corpus::{DetectorMetrics, run_corpus};
+use crate::corpus::{
+    CorpusMiss, CorpusReport, CorpusRunOptions, CorpusSplit, DetectorMetrics,
+    run_corpus_with_options,
+};
 use crate::l1_gate::run_l1_gate;
 
 /// `angryscan pack` subcommand container.
@@ -38,13 +41,37 @@ pub struct PackArgs {
     pub command: PackCommand,
 }
 
-/// Supported output formats for `inspect` and `export`.
+/// Supported output formats for `test`, `inspect`, and `export`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum OutputFormat {
     /// Human-readable text tables.
     Text,
     /// Structured JSON output.
     Json,
+}
+
+/// Supported dataset splits for `angryscan pack test --split`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CorpusSplitArg {
+    /// Training split.
+    #[value(name = "train")]
+    Train,
+    /// Development / validation split.
+    #[value(name = "dev")]
+    Dev,
+    /// Held-out evaluation split.
+    #[value(name = "holdout")]
+    Holdout,
+}
+
+impl From<CorpusSplitArg> for CorpusSplit {
+    fn from(value: CorpusSplitArg) -> Self {
+        match value {
+            CorpusSplitArg::Train => Self::Train,
+            CorpusSplitArg::Dev => Self::Dev,
+            CorpusSplitArg::Holdout => Self::Holdout,
+        }
+    }
 }
 
 /// Supported target dialects for `angryscan pack export`.
@@ -150,6 +177,39 @@ pub enum PackCommand {
         /// Require every active detector in the compiled `DetectionPlan` to have >= 1 `expected` corpus case.
         #[arg(long, requires = "corpus")]
         require_full_coverage: bool,
+        /// Fail on any unmatched finding unless `allow_extra_findings: true` is set on the case.
+        #[arg(long, requires = "corpus")]
+        strict_fp: bool,
+        /// Minimum required overall precision in `0.0..=1.0`.
+        #[arg(long, requires = "corpus")]
+        min_precision: Option<f64>,
+        /// Minimum required overall recall in `0.0..=1.0`.
+        #[arg(long, requires = "corpus")]
+        min_recall: Option<f64>,
+        /// Minimum required overall F1 score in `0.0..=1.0`.
+        #[arg(long, requires = "corpus")]
+        min_f1: Option<f64>,
+        /// Maximum allowed false positives per MiB on purely negative cases (`>= 0.0`).
+        #[arg(long, requires = "corpus")]
+        max_fp_per_mib: Option<f64>,
+        /// Maximum allowed 10-bin Expected Calibration Error (`0.0..=1.0`).
+        #[arg(long, requires = "corpus")]
+        max_ece: Option<f64>,
+        /// Filter corpus cases by dataset split (`train`, `dev`, `holdout`); repeatable.
+        #[arg(long = "split", value_enum, action = clap::ArgAction::Append, requires = "corpus")]
+        splits: Vec<CorpusSplitArg>,
+        /// Filter corpus cases by tag (case matches if any tag overlaps); repeatable.
+        #[arg(long = "tag", action = clap::ArgAction::Append, requires = "corpus")]
+        tags: Vec<String>,
+        /// Output format (`text` or `json`).
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
+        /// Optional path to write the structured JSON evaluation report.
+        #[arg(long, requires = "corpus")]
+        report_out: Option<PathBuf>,
+        /// Optional path to stream per-finding JSONL score records.
+        #[arg(long, requires = "corpus")]
+        dump_scores: Option<PathBuf>,
     },
     /// Verify and inspect metadata and detectors of a signed `.adspack`.
     Inspect {
@@ -219,7 +279,34 @@ pub fn execute_pack(pack_args: PackArgs) -> CmdResult {
             pubkey,
             corpus,
             require_full_coverage,
-        } => cmd_test(&packs, &pubkey, corpus.as_deref(), require_full_coverage)?,
+            strict_fp,
+            min_precision,
+            min_recall,
+            min_f1,
+            max_fp_per_mib,
+            max_ece,
+            splits,
+            tags,
+            format,
+            report_out,
+            dump_scores,
+        } => cmd_test(&PackTestOptions {
+            packs: &packs,
+            pubkeys: &pubkey,
+            corpus: corpus.as_deref(),
+            require_full_coverage,
+            strict_fp,
+            min_precision,
+            min_recall,
+            min_f1,
+            max_fp_per_mib,
+            max_ece,
+            splits: splits.into_iter().map(CorpusSplit::from).collect(),
+            tags,
+            format,
+            report_out: report_out.as_deref(),
+            dump_scores: dump_scores.as_deref(),
+        })?,
         PackCommand::Inspect {
             pack,
             pubkey,
@@ -377,13 +464,218 @@ fn cmd_build(
     Ok(())
 }
 
-fn cmd_test(
-    packs: &[PathBuf],
-    pubkeys: &[PathBuf],
-    corpus: Option<&Path>,
+struct PackTestOptions<'a> {
+    packs: &'a [PathBuf],
+    pubkeys: &'a [PathBuf],
+    corpus: Option<&'a Path>,
     require_full_coverage: bool,
-) -> Result<(), Box<dyn Error>> {
-    let loaded = load_verified_packs(packs, pubkeys)?;
+    strict_fp: bool,
+    min_precision: Option<f64>,
+    min_recall: Option<f64>,
+    min_f1: Option<f64>,
+    max_fp_per_mib: Option<f64>,
+    max_ece: Option<f64>,
+    splits: Vec<CorpusSplit>,
+    tags: Vec<String>,
+    format: OutputFormat,
+    report_out: Option<&'a Path>,
+    dump_scores: Option<&'a Path>,
+}
+
+#[derive(Debug, Serialize)]
+struct CliDetectorMetrics {
+    tp: usize,
+    fp: usize,
+    fn_count: usize,
+    precision: f64,
+    recall: f64,
+    f1: f64,
+}
+
+#[derive(Debug, Serialize)]
+struct CliSummaryMetrics {
+    tp: usize,
+    fp: usize,
+    fn_count: usize,
+    precision: f64,
+    recall: f64,
+    f1: f64,
+    blocking_fp: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct CorpusCliReport {
+    files_count: usize,
+    cases_count: usize,
+    active_detectors: usize,
+    summary: CliSummaryMetrics,
+    per_detector: BTreeMap<String, CliDetectorMetrics>,
+    ece: f64,
+    brier_score: f64,
+    negative_bytes: usize,
+    negative_fp: usize,
+    negative_fp_per_mib: Option<f64>,
+    misses: Vec<CorpusMiss>,
+    subsets: Vec<serde_json::Value>,
+    passed: bool,
+}
+
+fn validate_unit_threshold(flag: &str, value: Option<f64>) -> Result<(), Box<dyn Error>> {
+    if let Some(v) = value
+        && (!v.is_finite() || !(0.0..=1.0).contains(&v))
+    {
+        return Err(Box::new(SimpleError(format!(
+            "{flag} must be a finite number in 0.0..=1.0, got {v}"
+        ))));
+    }
+    Ok(())
+}
+
+fn validate_non_negative_threshold(flag: &str, value: Option<f64>) -> Result<(), Box<dyn Error>> {
+    if let Some(v) = value
+        && (!v.is_finite() || v < 0.0)
+    {
+        return Err(Box::new(SimpleError(format!(
+            "{flag} must be a finite number >= 0.0, got {v}"
+        ))));
+    }
+    Ok(())
+}
+
+fn build_cli_report(
+    report: &CorpusReport,
+    active_detectors: usize,
+    passed: bool,
+) -> CorpusCliReport {
+    let per_detector = report
+        .per_detector
+        .iter()
+        .map(|(k, m)| {
+            (
+                k.clone(),
+                CliDetectorMetrics {
+                    tp: m.tp,
+                    fp: m.fp,
+                    fn_count: m.fn_count,
+                    precision: m.precision(),
+                    recall: m.recall(),
+                    f1: m.f1(),
+                },
+            )
+        })
+        .collect();
+    CorpusCliReport {
+        files_count: report.files_count,
+        cases_count: report.cases_count,
+        active_detectors,
+        summary: CliSummaryMetrics {
+            tp: report.summary.tp,
+            fp: report.summary.fp,
+            fn_count: report.summary.fn_count,
+            precision: report.summary.precision(),
+            recall: report.summary.recall(),
+            f1: report.summary.f1(),
+            blocking_fp: report.blocking_fp,
+        },
+        per_detector,
+        ece: report.ece,
+        brier_score: report.brier_score,
+        negative_bytes: report.negative_bytes,
+        negative_fp: report.negative_fp,
+        negative_fp_per_mib: report.negative_fp_per_mib,
+        misses: report.misses.clone(),
+        subsets: Vec::new(),
+        passed,
+    }
+}
+
+fn evaluate_corpus_gates(
+    plan: &DetectionPlan,
+    report: &CorpusReport,
+    opts: &PackTestOptions<'_>,
+) -> Vec<String> {
+    let mut errors = Vec::new();
+    if !report.is_pass() {
+        eprintln!(
+            "corpus gate failed: {} false negatives, {} blocking false positives",
+            report.summary.fn_count, report.blocking_fp
+        );
+        for miss in &report.misses {
+            eprintln!("  MISS: {miss}");
+        }
+        errors.push(format!(
+            "corpus assertions failed (FN={}, blocking_FP={})",
+            report.summary.fn_count, report.blocking_fp
+        ));
+    }
+
+    if opts.require_full_coverage {
+        let mut uncovered: Vec<&str> = plan
+            .detectors()
+            .iter()
+            .map(|d| d.detector.key.as_str())
+            .filter(|key| !report.expected_detectors.contains(*key))
+            .collect();
+        uncovered.sort_unstable();
+        if !uncovered.is_empty() {
+            eprintln!(
+                "corpus coverage gate failed: {} uncovered active detector(s): {}",
+                uncovered.len(),
+                uncovered.join(", ")
+            );
+            errors.push(format!(
+                "corpus full coverage gate failed: uncovered active detectors: {}",
+                uncovered.join(", ")
+            ));
+        }
+    }
+
+    if let Some(min_p) = opts.min_precision {
+        let p = report.summary.precision();
+        if p < min_p {
+            errors.push(format!("precision gate failed: {p:.4} < {min_p:.4}"));
+        }
+    }
+    if let Some(min_r) = opts.min_recall {
+        let r = report.summary.recall();
+        if r < min_r {
+            errors.push(format!("recall gate failed: {r:.4} < {min_r:.4}"));
+        }
+    }
+    if let Some(min_f1) = opts.min_f1 {
+        let f1 = report.summary.f1();
+        if f1 < min_f1 {
+            errors.push(format!("F1 gate failed: {f1:.4} < {min_f1:.4}"));
+        }
+    }
+    if let Some(max_ece) = opts.max_ece
+        && report.ece > max_ece
+    {
+        errors.push(format!(
+            "ECE gate failed: {:.4} > {max_ece:.4}",
+            report.ece
+        ));
+    }
+    if let Some(max_fp_mib) = opts.max_fp_per_mib {
+        match report.negative_fp_per_mib {
+            None => errors.push(String::from("no negative cases to compute FP/MiB")),
+            Some(fp_mib) if fp_mib > max_fp_mib => {
+                errors.push(format!("FP/MiB gate failed: {fp_mib:.4} > {max_fp_mib:.4}"));
+            }
+            Some(_) => {}
+        }
+    }
+    errors
+}
+
+fn cmd_test(opts: &PackTestOptions<'_>) -> Result<(), Box<dyn Error>> {
+    validate_unit_threshold("--min-precision", opts.min_precision)?;
+    validate_unit_threshold("--min-recall", opts.min_recall)?;
+    validate_unit_threshold("--min-f1", opts.min_f1)?;
+    validate_unit_threshold("--max-ece", opts.max_ece)?;
+    validate_non_negative_threshold("--max-fp-per-mib", opts.max_fp_per_mib)?;
+
+    let loaded = load_verified_packs(opts.packs, opts.pubkeys)?;
     let sources: Vec<(PackSourceKind, Arc<Pack>)> = loaded
         .iter()
         .cloned()
@@ -410,50 +702,49 @@ fn cmd_test(
         }
     }
 
-    if let Some(corpus_path) = corpus {
+    if let Some(corpus_path) = opts.corpus {
         let mut scratch = DetectionScratch::new(&plan, ScratchBudget::default())?;
-        let report = run_corpus(&plan, &mut scratch, corpus_path).map_err(SimpleError)?;
-        println!(
-            "corpus: {} files, {} cases, {} active detectors",
-            report.files_count,
-            report.cases_count,
-            plan.detector_count()
-        );
-        print_metrics_table(&report.per_detector, report.summary);
+        let run_opts = CorpusRunOptions {
+            strict_fp: opts.strict_fp,
+            splits: opts.splits.clone(),
+            tags: opts.tags.clone(),
+            dump_scores: opts.dump_scores.map(Path::to_path_buf),
+        };
+        let report = run_corpus_with_options(&plan, &mut scratch, corpus_path, &run_opts)
+            .map_err(SimpleError)?;
 
-        if !report.is_pass() {
-            eprintln!(
-                "corpus gate failed: {} false negatives, {} blocking false positives",
-                report.summary.fn_count, report.blocking_fp
-            );
-            for miss in &report.misses {
-                eprintln!("  MISS: {miss}");
-            }
-            return Err(Box::new(SimpleError(format!(
-                "corpus assertions failed (FN={}, blocking_FP={})",
-                report.summary.fn_count, report.blocking_fp
-            ))));
+        let gate_errors = evaluate_corpus_gates(&plan, &report, opts);
+        let cli_report = build_cli_report(&report, plan.detector_count(), gate_errors.is_empty());
+
+        if let Some(report_path) = opts.report_out {
+            let json = serde_json::to_string_pretty(&cli_report)?;
+            write_public_file(report_path, &json)?;
         }
 
-        if require_full_coverage {
-            let mut uncovered: Vec<&str> = plan
-                .detectors()
-                .iter()
-                .map(|d| d.detector.key.as_str())
-                .filter(|key| !report.expected_detectors.contains(*key))
-                .collect();
-            uncovered.sort_unstable();
-            if !uncovered.is_empty() {
-                eprintln!(
-                    "corpus coverage gate failed: {} uncovered active detector(s): {}",
-                    uncovered.len(),
-                    uncovered.join(", ")
-                );
-                return Err(Box::new(SimpleError(format!(
-                    "corpus full coverage gate failed: uncovered active detectors: {}",
-                    uncovered.join(", ")
-                ))));
+        match opts.format {
+            OutputFormat::Json => {
+                println!("{}", serde_json::to_string_pretty(&cli_report)?);
             }
+            OutputFormat::Text => {
+                println!(
+                    "corpus: {} files, {} cases, {} active detectors",
+                    report.files_count,
+                    report.cases_count,
+                    plan.detector_count()
+                );
+                print_metrics_table(&report.per_detector, report.summary);
+                let fp_mib_str = report
+                    .negative_fp_per_mib
+                    .map_or_else(|| String::from("n/a"), |v| format!("{v:.3}"));
+                println!(
+                    "calibration: ECE={:.4}, Brier={:.4}, negative_fp_per_mib={fp_mib_str} (negative_fp={}, negative_bytes={})",
+                    report.ece, report.brier_score, report.negative_fp, report.negative_bytes
+                );
+            }
+        }
+
+        if !gate_errors.is_empty() {
+            return Err(Box::new(SimpleError(gate_errors.join("; "))));
         }
     } else {
         println!(
@@ -985,5 +1276,336 @@ fn boundary_name(spec: &BoundarySpec) -> String {
             let s: String = chars.iter().collect();
             format!("CustomClass({s})")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+
+    use ads_pack::compiler::{BuildOptions, SigningSource, build_pack_to_file};
+    use clap::Parser;
+    use ed25519_dalek::SigningKey;
+    use tempfile::TempDir;
+
+    use super::{
+        CorpusSplit, CorpusSplitArg, OutputFormat, PackArgs, PackCommand, PackTestOptions,
+        cmd_test, validate_non_negative_threshold, validate_unit_threshold,
+    };
+
+    #[derive(Debug, Parser)]
+    struct TestCli {
+        #[command(flatten)]
+        pack: PackArgs,
+    }
+
+    const TEST_INN_YAML: &str = r#"key: "ru.inn.12"
+version: "1.0.0"
+severity: "high"
+category: "pii"
+jurisdiction: "ru"
+tags: ["tax", "id"]
+pattern: '\d{12}'
+boundary: "Digit"
+normalizer: "DigitsOnly"
+normalizer_version: 1
+validators:
+  - "NotDegenerate"
+  - WeightedMod:
+      weights: [7, 2, 4, 10, 3, 5, 9, 4, 6, 8, 0, 0]
+      modulus: 11
+      secondary_mod: 10
+      check_digit_index: 10
+  - WeightedMod:
+      weights: [3, 7, 2, 4, 10, 3, 5, 9, 4, 6, 8, 0]
+      modulus: 11
+      secondary_mod: 10
+      check_digit_index: 11
+scoring:
+  prior: -1.5
+  report_threshold: 0.70
+  high_recall_threshold: 0.35
+  pattern_llr: 1.0
+  full_cell_llr: 3.8
+  field_weights:
+    inn: 4.5
+  field_token_weights:
+    inn: 4.5
+  context_weights:
+    инн: 4.5
+  left_ctx: 48
+  right_ctx: 48
+mask_default:
+  strategy: "KeepLast"
+  keep_first: 0
+  keep_last: 4
+  mask_char: "*"
+tests:
+  tp:
+    - text: "500100732259"
+      field: "inn"
+  fp:
+    - text: "500100732250"
+"#;
+
+    fn build_signed_inn_pack(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let src_dir = dir.join("pack_src");
+        fs::create_dir_all(src_dir.join("detectors")).unwrap();
+        fs::create_dir_all(src_dir.join("locales")).unwrap();
+        fs::write(
+            src_dir.join("pack.toml"),
+            "pack_id = \"ads.test.inn\"\npack_version = \"1.0.0\"\nmin_engine_abi = 1\n",
+        )
+        .unwrap();
+        fs::write(src_dir.join("detectors/ru_inn_12.yaml"), TEST_INN_YAML).unwrap();
+        fs::write(
+            src_dir.join("locales/en.ftl"),
+            "detector-ru-inn-12-name = INN 12\ndetector-ru-inn-12-description = Test INN 12\n",
+        )
+        .unwrap();
+        fs::write(
+            src_dir.join("locales/ru.ftl"),
+            "detector-ru-inn-12-name = ИНН 12\ndetector-ru-inn-12-description = Тестовый ИНН 12\n",
+        )
+        .unwrap();
+
+        let pack_out = dir.join("inn.adspack");
+        let pub_out = dir.join("inn.pub");
+        let sk = SigningKey::from_bytes(&[9u8; 32]);
+        build_pack_to_file(
+            &src_dir,
+            &pack_out,
+            &BuildOptions {
+                pack_version_override: None,
+                signing_source: SigningSource::Key(Box::new(sk)),
+                pubkey_out: Some(&pub_out),
+                require_locales: true,
+            },
+        )
+        .unwrap();
+        (pack_out, pub_out)
+    }
+
+    #[test]
+    fn pack_test_cli_parses_all_new_flags() {
+        let parsed = TestCli::try_parse_from([
+            "pack",
+            "test",
+            "--packs",
+            "a.adspack",
+            "--pubkey",
+            "a.pub",
+            "--corpus",
+            "c.jsonl",
+            "--strict-fp",
+            "--min-precision",
+            "0.95",
+            "--min-recall",
+            "0.90",
+            "--min-f1",
+            "0.92",
+            "--max-fp-per-mib",
+            "0.5",
+            "--max-ece",
+            "0.08",
+            "--split",
+            "train",
+            "--split",
+            "holdout",
+            "--tag",
+            "tier1",
+            "--tag",
+            "ru",
+            "--format",
+            "json",
+            "--report-out",
+            "report.json",
+            "--dump-scores",
+            "scores.jsonl",
+        ])
+        .unwrap();
+
+        match parsed.pack.command {
+            PackCommand::Test {
+                strict_fp,
+                min_precision,
+                min_recall,
+                min_f1,
+                max_fp_per_mib,
+                max_ece,
+                splits,
+                tags,
+                format,
+                report_out,
+                dump_scores,
+                ..
+            } => {
+                assert!(strict_fp);
+                assert_eq!(min_precision, Some(0.95));
+                assert_eq!(min_recall, Some(0.90));
+                assert_eq!(min_f1, Some(0.92));
+                assert_eq!(max_fp_per_mib, Some(0.5));
+                assert_eq!(max_ece, Some(0.08));
+                assert_eq!(splits, vec![CorpusSplitArg::Train, CorpusSplitArg::Holdout]);
+                assert_eq!(tags, vec!["tier1".to_owned(), "ru".to_owned()]);
+                assert_eq!(format, OutputFormat::Json);
+                assert_eq!(report_out.as_deref(), Some(Path::new("report.json")));
+                assert_eq!(dump_scores.as_deref(), Some(Path::new("scores.jsonl")));
+            }
+            _ => panic!("expected PackCommand::Test"),
+        }
+
+        // Corpus-gated flags without --corpus fail clap parsing
+        assert!(
+            TestCli::try_parse_from([
+                "pack",
+                "test",
+                "--packs",
+                "a.adspack",
+                "--pubkey",
+                "a.pub",
+                "--strict-fp",
+            ])
+            .is_err()
+        );
+        assert!(
+            TestCli::try_parse_from([
+                "pack",
+                "test",
+                "--packs",
+                "a.adspack",
+                "--pubkey",
+                "a.pub",
+                "--max-ece",
+                "0.1",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn threshold_validators_reject_non_finite_and_out_of_range() {
+        assert!(validate_unit_threshold("--min-precision", Some(0.0)).is_ok());
+        assert!(validate_unit_threshold("--min-precision", Some(1.0)).is_ok());
+        assert!(validate_unit_threshold("--min-precision", Some(-0.01)).is_err());
+        assert!(validate_unit_threshold("--min-precision", Some(1.01)).is_err());
+        assert!(validate_unit_threshold("--max-ece", Some(f64::NAN)).is_err());
+        assert!(validate_unit_threshold("--min-f1", Some(f64::INFINITY)).is_err());
+
+        assert!(validate_non_negative_threshold("--max-fp-per-mib", Some(0.0)).is_ok());
+        assert!(validate_non_negative_threshold("--max-fp-per-mib", Some(2.5)).is_ok());
+        assert!(validate_non_negative_threshold("--max-fp-per-mib", Some(-0.1)).is_err());
+        assert!(validate_non_negative_threshold("--max-fp-per-mib", Some(f64::NAN)).is_err());
+        assert!(validate_non_negative_threshold("--max-fp-per-mib", Some(f64::INFINITY)).is_err());
+    }
+
+    #[test]
+    fn cmd_test_writes_report_out_before_failing_gates_and_checks_fp_per_mib() {
+        let tmp = TempDir::new().unwrap();
+        let (pack_path, pub_path) = build_signed_inn_pack(tmp.path());
+
+        // Positive case with extra unmatched FP -> precision = 0.5, negative_bytes = 0
+        let pos_corpus = tmp.path().join("pos_extra.jsonl");
+        fs::write(
+            &pos_corpus,
+            r#"{"id":"p1","medium":"text","split":"train","text":"инн 500100732259 и 500100732259","expected":[{"detector_key":"ru.inn.12","value":"500100732259","start":7,"end":19}]}"#,
+        )
+        .unwrap();
+
+        let report_out = tmp.path().join("out/report.json");
+        let dump_scores = tmp.path().join("out/scores.jsonl");
+        let opts = PackTestOptions {
+            packs: std::slice::from_ref(&pack_path),
+            pubkeys: std::slice::from_ref(&pub_path),
+            corpus: Some(&pos_corpus),
+            require_full_coverage: false,
+            strict_fp: true,
+            min_precision: Some(0.95),
+            min_recall: None,
+            min_f1: None,
+            max_fp_per_mib: Some(0.5),
+            max_ece: Some(0.01),
+            splits: vec![CorpusSplit::Train],
+            tags: Vec::new(),
+            format: OutputFormat::Json,
+            report_out: Some(&report_out),
+            dump_scores: Some(&dump_scores),
+        };
+        let err = cmd_test(&opts).expect_err("gates should fail");
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("no negative cases to compute FP/MiB"),
+            "expected missing negative cases error in '{err_msg}'"
+        );
+        assert!(
+            err_msg.contains("precision gate failed"),
+            "expected precision gate error in '{err_msg}'"
+        );
+
+        // --report-out must be written even when gates fail
+        let report_raw = fs::read_to_string(&report_out).unwrap();
+        let report_json: serde_json::Value = serde_json::from_str(&report_raw).unwrap();
+        assert_eq!(report_json["passed"], false);
+        assert_eq!(report_json["files_count"], 1);
+        assert_eq!(report_json["cases_count"], 1);
+        assert_eq!(report_json["active_detectors"], 1);
+        assert_eq!(report_json["summary"]["tp"], 1);
+        assert_eq!(report_json["summary"]["fp"], 1);
+        assert_eq!(report_json["summary"]["fn_count"], 0);
+        assert_eq!(report_json["summary"]["blocking_fp"], 1);
+        assert_eq!(report_json["negative_bytes"], 0);
+        assert_eq!(report_json["negative_fp"], 0);
+        assert!(report_json["negative_fp_per_mib"].is_null());
+        assert_eq!(report_json["subsets"], serde_json::json!([]));
+        assert!(report_json["ece"].as_f64().is_some());
+        assert!(report_json["brier_score"].as_f64().is_some());
+        assert_eq!(report_json["misses"].as_array().unwrap().len(), 1);
+        assert!(
+            report_json["per_detector"]["ru.inn.12"]["precision"]
+                .as_f64()
+                .is_some()
+        );
+
+        // --dump-scores must also be populated
+        let scores_raw = fs::read_to_string(&dump_scores).unwrap();
+        assert_eq!(scores_raw.lines().count(), 2);
+
+        // Passing run with negative case and loose gates sets passed = true
+        let pass_corpus = tmp.path().join("pass.jsonl");
+        fs::write(
+            &pass_corpus,
+            concat!(
+                r#"{"id":"p1","medium":"text","text":"инн 500100732259","expected":[{"detector_key":"ru.inn.12","value":"500100732259"}]}"#,
+                "\n",
+                r#"{"id":"n1","medium":"text","text":"чистый текст без совпадений","expected":[]}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let pass_report_out = tmp.path().join("out/pass_report.json");
+        let pass_opts = PackTestOptions {
+            packs: std::slice::from_ref(&pack_path),
+            pubkeys: std::slice::from_ref(&pub_path),
+            corpus: Some(&pass_corpus),
+            require_full_coverage: true,
+            strict_fp: true,
+            min_precision: Some(0.95),
+            min_recall: Some(0.95),
+            min_f1: Some(0.95),
+            max_fp_per_mib: Some(0.5),
+            max_ece: Some(0.5),
+            splits: Vec::new(),
+            tags: Vec::new(),
+            format: OutputFormat::Text,
+            report_out: Some(&pass_report_out),
+            dump_scores: None,
+        };
+        cmd_test(&pass_opts).unwrap();
+        let pass_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&pass_report_out).unwrap()).unwrap();
+        assert_eq!(pass_json["passed"], true);
+        assert_eq!(pass_json["negative_fp"], 0);
+        assert_eq!(pass_json["negative_fp_per_mib"], 0.0);
     }
 }
