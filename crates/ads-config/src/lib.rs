@@ -11,6 +11,7 @@ pub mod model;
 pub mod packs;
 pub mod paths;
 pub mod scan_spec;
+pub mod secret_ref;
 pub mod workspace;
 
 pub use ads_pack::{MaskConfig, MaskStrategy};
@@ -22,10 +23,10 @@ pub use index::{
 };
 pub use l10n::{EN_FTL, FluentArgs, Localizer, RU_FTL, resolve_locale};
 pub use model::{
-    CONFIG_SCHEMA_VERSION, DEFAULT_SCAN_PROFILE_ID, JobConfig, KeyProviderSetting,
-    MemoryProfileSetting, ReadPlanSetting, ScanProfileConfig, ScanProfileSetting, TrustConfig,
-    UserSigBoundarySetting, UserSignatureConfig, WorkspaceConfig, validate_config,
-    validate_trust_config,
+    CONFIG_SCHEMA_VERSION, ConnectionConfig, DEFAULT_SCAN_PROFILE_ID, JobConfig,
+    KeyProviderSetting, MemoryProfileSetting, ReadPlanSetting, ScanProfileConfig,
+    ScanProfileSetting, TrustConfig, UserSigBoundarySetting, UserSignatureConfig, WorkspaceConfig,
+    validate_config, validate_connection_config, validate_trust_config,
 };
 pub use packs::{
     LoadedPacks, PackDiscoveryOptions, PackDiscoveryOrigin, PackLoadWarning, build_trust_store,
@@ -38,4 +39,5 @@ pub use paths::{
 pub use scan_spec::{
     SCAN_SPEC_FILE_NAME, SCAN_SPEC_SCHEMA_VERSION, ScanPackSnapshot, ScanSpec, ScanSpecSource,
 };
+pub use secret_ref::SecretRef;
 pub use workspace::WorkspaceStore;

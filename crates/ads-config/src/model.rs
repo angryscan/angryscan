@@ -1,17 +1,20 @@
 //! Strict `TOML` configuration models (`schema_version = 1`, `#[serde(deny_unknown_fields)]`).
 
-use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use ads_detect::{ScanProfile, UserSigBoundary, UserSignature};
 use ads_mem::MemoryProfile;
 use ads_pack::{MaskConfig, TrustStore, parse_pubkey_hex};
 use ads_reveal::KeyProviderConfig;
-use ads_types::{ReadPlan, Severity};
+use ads_types::{
+    ReadPlan, Severity, dsn_has_embedded_credentials, uri_has_embedded_credentials,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::error::ConfigError;
-use crate::paths::{WorkspacePaths, validate_safe_id};
+use crate::paths::{WorkspacePaths, is_explicit_path, validate_safe_id};
+use crate::secret_ref::SecretRef;
 
 /// Current schema version for `config.toml`, `packs/trust.toml`, `profiles/<id>.toml`, and `jobs/<id>.toml`.
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
@@ -414,9 +417,12 @@ pub struct JobConfig {
     /// Optional human-readable description.
     #[serde(default)]
     pub description: Option<String>,
-    /// Filesystem/URI targets to scan.
+    /// Filesystem/URI targets to scan (mutually exclusive with `connection_id`).
     #[serde(default)]
     pub targets: Vec<PathBuf>,
+    /// Optional connector connection identifier or path to a connection `.toml` file (mutually exclusive with `targets`).
+    #[serde(default)]
+    pub connection_id: Option<String>,
     /// Optional scan profile identifier or path to a profile `.toml` file.
     #[serde(default)]
     pub profile: Option<String>,
@@ -456,6 +462,7 @@ impl Default for JobConfig {
             id: String::from("default"),
             description: None,
             targets: Vec::new(),
+            connection_id: None,
             profile: None,
             include_globs: Vec::new(),
             exclude_globs: Vec::new(),
@@ -597,6 +604,24 @@ pub(crate) fn validate_job_config(job: &JobConfig, strict_id: bool) -> Result<()
             reason: String::from("job.id must not be empty"),
         });
     }
+    if !job.targets.is_empty() && job.connection_id.is_some() {
+        return Err(ConfigError::InvalidConfig {
+            reason: String::from("job.targets and job.connection_id are mutually exclusive"),
+        });
+    }
+    if let Some(ref conn_sel) = job.connection_id {
+        if conn_sel.is_empty() || conn_sel.trim().is_empty() || conn_sel.contains('\0') {
+            return Err(ConfigError::InvalidId {
+                id: conn_sel.clone(),
+                reason: String::from(
+                    "job.connection_id must not be empty or contain NUL bytes",
+                ),
+            });
+        }
+        if !is_explicit_path(conn_sel) {
+            validate_safe_id(conn_sel)?;
+        }
+    }
     if let Some(fmt) = &job.export_format
         && fmt.trim().is_empty()
     {
@@ -616,4 +641,573 @@ fn is_valid_locale_setting(raw: &str) -> bool {
     }
     raw.split(['-', '_'])
         .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+/// Connector profile configuration persisted in `connections/<id>.toml`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectionConfig {
+    /// Configuration schema version (`CONFIG_SCHEMA_VERSION = 1`).
+    pub schema_version: u32,
+    /// Connection identifier.
+    pub id: String,
+    /// Target connector plugin identifier (`^[A-Za-z0-9._-]+$`).
+    pub plugin_id: String,
+    /// Optional human-readable description.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Non-secret connector configuration parameters.
+    #[serde(default)]
+    pub config: BTreeMap<String, toml::Value>,
+    /// Secret field dot-paths mapped to typed [`SecretRef`] entries.
+    #[serde(default)]
+    pub secrets: BTreeMap<String, SecretRef>,
+}
+
+impl Default for ConnectionConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: CONFIG_SCHEMA_VERSION,
+            id: String::from("default"),
+            plugin_id: String::new(),
+            description: None,
+            config: BTreeMap::new(),
+            secrets: BTreeMap::new(),
+        }
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConnectionConfig {
+    schema_version: u32,
+    id: String,
+    plugin_id: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    config: BTreeMap<String, toml::Value>,
+    #[serde(default)]
+    secrets: BTreeMap<String, String>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn parse_connection_toml(
+    content: &str,
+    path: Option<&Path>,
+) -> Result<ConnectionConfig, ConfigError> {
+    let raw: RawConnectionConfig = toml::from_str(content).map_err(|err| ConfigError::TomlParse {
+        path: path.map(Path::to_path_buf),
+        message: err.to_string(),
+    })?;
+
+    let mut secrets = BTreeMap::new();
+    for (field, raw_ref) in raw.secrets {
+        let parsed = SecretRef::parse(&raw_ref).map_err(|err| match err {
+            ConfigError::PlaintextSecretRejected { reason, .. } => {
+                ConfigError::PlaintextSecretRejected {
+                    field: format!("secrets.{field}"),
+                    reason,
+                }
+            }
+            other => other,
+        })?;
+        secrets.insert(field, parsed);
+    }
+
+    Ok(ConnectionConfig {
+        schema_version: raw.schema_version,
+        id: raw.id,
+        plugin_id: raw.plugin_id,
+        description: raw.description,
+        config: raw.config,
+        secrets,
+    })
+}
+
+/// Validates a [`ConnectionConfig`] document (`schema_version`, strict `id`, `plugin_id`, `secrets`, overlap & credential checks).
+pub fn validate_connection_config(conn: &ConnectionConfig) -> Result<(), ConfigError> {
+    validate_connection_config_inner(conn, true)
+}
+
+pub(crate) fn validate_connection_config_inner(
+    conn: &ConnectionConfig,
+    strict_id: bool,
+) -> Result<(), ConfigError> {
+    if conn.schema_version != CONFIG_SCHEMA_VERSION {
+        return Err(ConfigError::UnsupportedSchemaVersion {
+            path: None,
+            expected: CONFIG_SCHEMA_VERSION,
+            actual: conn.schema_version,
+        });
+    }
+    if strict_id {
+        validate_safe_id(&conn.id)?;
+    } else if conn.id.trim().is_empty() {
+        return Err(ConfigError::InvalidConfig {
+            reason: String::from("connection.id must not be empty"),
+        });
+    }
+    if !is_valid_plugin_id(&conn.plugin_id) {
+        return Err(ConfigError::InvalidConfig {
+            reason: format!(
+                "connection.plugin_id '{}' must be non-empty ASCII [A-Za-z0-9._-]+",
+                conn.plugin_id
+            ),
+        });
+    }
+
+    for (dot_path, secret_ref) in &conn.secrets {
+        if !is_valid_secret_dot_path(dot_path) {
+            return Err(ConfigError::InvalidConfig {
+                reason: format!(
+                    "invalid secret field path '{dot_path}': must match ^[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)*$"
+                ),
+            });
+        }
+        let _ = SecretRef::parse(&secret_ref.to_string())?;
+        check_secret_config_overlap(dot_path, &conn.config)?;
+    }
+
+    for (key, value) in &conn.config {
+        check_toml_value_for_credentials(key, value)?;
+    }
+
+    Ok(())
+}
+
+fn is_valid_plugin_id(plugin_id: &str) -> bool {
+    !plugin_id.is_empty()
+        && plugin_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn is_valid_secret_dot_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.split('.').all(|seg| {
+            !seg.is_empty()
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        })
+}
+
+fn check_secret_config_overlap(
+    secret_path: &str,
+    config: &BTreeMap<String, toml::Value>,
+) -> Result<(), ConfigError> {
+    let mut segments = secret_path.split('.');
+    let Some(first) = segments.next() else {
+        return Ok(());
+    };
+    let Some(mut current) = config.get(first) else {
+        return Ok(());
+    };
+
+    for seg in segments {
+        match current {
+            toml::Value::Table(table) => {
+                let Some(next) = table.get(seg) else {
+                    return Ok(());
+                };
+                current = next;
+            }
+            _ => {
+                return Err(ConfigError::InvalidConfig {
+                    reason: format!(
+                        "config/secrets structural conflict at '{secret_path}': intermediate key in config is not a table"
+                    ),
+                });
+            }
+        }
+    }
+
+    if matches!(current, toml::Value::Table(_)) {
+        return Err(ConfigError::InvalidConfig {
+            reason: format!(
+                "config/secrets structural conflict at '{secret_path}': config defines a table at secret path"
+            ),
+        });
+    }
+
+    Err(ConfigError::PlaintextSecretRejected {
+        field: format!("config.{secret_path}"),
+        reason: String::from("secret field must not also be specified in plaintext config"),
+    })
+}
+
+fn check_toml_value_for_credentials(field: &str, value: &toml::Value) -> Result<(), ConfigError> {
+    match value {
+        toml::Value::String(s) => {
+            if uri_has_embedded_credentials(s) || dsn_has_embedded_credentials(s) {
+                return Err(ConfigError::PlaintextSecretRejected {
+                    field: format!("config.{field}"),
+                    reason: String::from(
+                        "embedded credentials in URI or DSN are not allowed in config",
+                    ),
+                });
+            }
+        }
+        toml::Value::Table(table) => {
+            for (key, child) in table {
+                let child_field = format!("{field}.{key}");
+                check_toml_value_for_credentials(&child_field, child)?;
+            }
+        }
+        toml::Value::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                let item_field = format!("{field}[{idx}]");
+                check_toml_value_for_credentials(&item_field, item)?;
+            }
+        }
+        toml::Value::Integer(_)
+        | toml::Value::Float(_)
+        | toml::Value::Boolean(_)
+        | toml::Value::Datetime(_) => {}
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_conn() -> ConnectionConfig {
+        let mut config = BTreeMap::new();
+        config.insert(
+            String::from("url"),
+            toml::Value::String(String::from("postgres://db.internal:5432/app")),
+        );
+        let mut secrets = BTreeMap::new();
+        secrets.insert(
+            String::from("password"),
+            SecretRef::Vault {
+                key: String::from("pg_prod"),
+            },
+        );
+        ConnectionConfig {
+            schema_version: CONFIG_SCHEMA_VERSION,
+            id: String::from("pg-prod"),
+            plugin_id: String::from("org.angryscan.postgres"),
+            description: Some(String::from("Production Postgres")),
+            config,
+            secrets,
+        }
+    }
+
+    #[test]
+    fn connection_config_validates_happy_path_and_roundtrips_toml() {
+        let conn = valid_conn();
+        validate_connection_config(&conn).expect("valid connection");
+        let toml_str = toml::to_string_pretty(&conn).expect("serialize");
+        let parsed = parse_connection_toml(&toml_str, None).expect("parse_connection_toml");
+        assert_eq!(parsed, conn);
+        validate_connection_config(&parsed).expect("validated parsed");
+    }
+
+    #[test]
+    fn parse_connection_toml_maps_raw_password_and_bad_vault_key_directly() {
+        let raw_pass_toml = r#"
+schema_version = 1
+id = "raw"
+plugin_id = "org.angryscan.postgres"
+
+[config]
+url = "postgres://db:5432/app"
+
+[secrets]
+password = "raw-pass-do-not-leak"
+"#;
+        let err = parse_connection_toml(raw_pass_toml, None).expect_err("must reject raw pass");
+        assert!(
+            matches!(err, ConfigError::PlaintextSecretRejected { .. }),
+            "expected PlaintextSecretRejected, got {err:?}"
+        );
+        assert!(
+            !err.to_string().contains("raw-pass-do-not-leak"),
+            "error must not leak secret: {err}"
+        );
+
+        let bad_vault_toml = r#"
+schema_version = 1
+id = "bad-vault"
+plugin_id = "org.angryscan.postgres"
+
+[secrets]
+password = "vault:bad..key"
+"#;
+        let err = parse_connection_toml(bad_vault_toml, None).expect_err("must reject bad vault key");
+        assert!(
+            matches!(err, ConfigError::InvalidSecretRef { .. }),
+            "expected InvalidSecretRef, got {err:?}"
+        );
+
+        let unknown_field_toml = r#"
+schema_version = 1
+id = "x"
+plugin_id = "org.angryscan.postgres"
+extra_field = 123
+"#;
+        let path = Path::new("/tmp/x.toml");
+        let err = parse_connection_toml(unknown_field_toml, Some(path))
+            .expect_err("must reject unknown field");
+        assert!(
+            matches!(err, ConfigError::TomlParse { path: Some(ref p), .. } if p == path),
+            "expected TomlParse with path, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn validate_connection_config_checks_schema_id_plugin_id_and_secret_keys() {
+        let mut bad_ver = valid_conn();
+        bad_ver.schema_version = 2;
+        assert!(matches!(
+            validate_connection_config(&bad_ver),
+            Err(ConfigError::UnsupportedSchemaVersion {
+                expected: 1,
+                actual: 2,
+                ..
+            })
+        ));
+
+        let mut bad_id = valid_conn();
+        bad_id.id = String::from("../evil");
+        assert!(matches!(
+            validate_connection_config(&bad_id),
+            Err(ConfigError::InvalidId { .. })
+        ));
+        assert!(validate_connection_config_inner(&bad_id, false).is_ok());
+
+        let mut empty_id = valid_conn();
+        empty_id.id = String::from("   ");
+        assert!(matches!(
+            validate_connection_config_inner(&empty_id, false),
+            Err(ConfigError::InvalidConfig { .. })
+        ));
+
+        for bad_plugin in ["", "bad plugin", "org/angryscan", "org:pg"] {
+            let mut conn = valid_conn();
+            conn.plugin_id = String::from(bad_plugin);
+            assert!(
+                matches!(
+                    validate_connection_config(&conn),
+                    Err(ConfigError::InvalidConfig { .. })
+                ),
+                "expected InvalidConfig for plugin_id={bad_plugin:?}"
+            );
+        }
+
+        for bad_secret_key in ["", ".auth", "auth.", "auth..key", "auth.key name", "a/b"] {
+            let mut conn = valid_conn();
+            conn.secrets.clear();
+            conn.secrets
+                .insert(String::from(bad_secret_key), SecretRef::Prompt);
+            assert!(
+                matches!(
+                    validate_connection_config(&conn),
+                    Err(ConfigError::InvalidConfig { .. })
+                ),
+                "expected InvalidConfig for secret key={bad_secret_key:?}"
+            );
+        }
+
+        let mut invalid_ref = valid_conn();
+        invalid_ref.secrets.insert(
+            String::from("password"),
+            SecretRef::Vault {
+                key: String::from("bad..key"),
+            },
+        );
+        assert!(matches!(
+            validate_connection_config(&invalid_ref),
+            Err(ConfigError::InvalidSecretRef { .. })
+        ));
+    }
+
+    #[test]
+    fn validate_connection_config_detects_nested_overlap_and_structural_conflicts() {
+        // Nested leaf overlap: [config.auth] api_key = "x" and secrets."auth.api_key"
+        let overlap_toml = r#"
+schema_version = 1
+id = "overlap"
+plugin_id = "org.angryscan.http"
+
+[config.auth]
+api_key = "leak"
+
+[secrets]
+"auth.api_key" = "vault:k"
+"#;
+        let conn = parse_connection_toml(overlap_toml, None).expect("toml parses");
+        assert!(matches!(
+            validate_connection_config(&conn),
+            Err(ConfigError::PlaintextSecretRejected { .. })
+        ));
+
+        // Top-level overlap: config.password = 123 and secrets.password
+        let top_overlap_toml = r#"
+schema_version = 1
+id = "top-overlap"
+plugin_id = "org.angryscan.http"
+
+[config]
+password = 123
+
+[secrets]
+password = "prompt"
+"#;
+        let conn = parse_connection_toml(top_overlap_toml, None).expect("toml parses");
+        assert!(matches!(
+            validate_connection_config(&conn),
+            Err(ConfigError::PlaintextSecretRejected { .. })
+        ));
+
+        // Structural conflict: config.auth = "scalar" and secrets."auth.api_key"
+        let scalar_conflict_toml = r#"
+schema_version = 1
+id = "scalar-conflict"
+plugin_id = "org.angryscan.http"
+
+[config]
+auth = "scalar"
+
+[secrets]
+"auth.api_key" = "vault:k"
+"#;
+        let conn = parse_connection_toml(scalar_conflict_toml, None).expect("toml parses");
+        assert!(matches!(
+            validate_connection_config(&conn),
+            Err(ConfigError::InvalidConfig { .. })
+        ));
+
+        // Structural conflict: [config.auth.token] foo = 1 and secrets."auth.token"
+        let table_conflict_toml = r#"
+schema_version = 1
+id = "table-conflict"
+plugin_id = "org.angryscan.http"
+
+[config.auth.token]
+foo = 1
+
+[secrets]
+"auth.token" = "prompt"
+"#;
+        let conn = parse_connection_toml(table_conflict_toml, None).expect("toml parses");
+        assert!(matches!(
+            validate_connection_config(&conn),
+            Err(ConfigError::InvalidConfig { .. })
+        ));
+
+        // Disjoint sibling keys under [config.auth] are allowed
+        let disjoint_toml = r#"
+schema_version = 1
+id = "disjoint"
+plugin_id = "org.angryscan.http"
+
+[config.auth]
+mode = "bearer"
+
+[secrets]
+"auth.token" = "env:API_TOKEN"
+"#;
+        let conn = parse_connection_toml(disjoint_toml, None).expect("toml parses");
+        validate_connection_config(&conn).expect("disjoint sibling keys must pass");
+    }
+
+    #[test]
+    fn validate_connection_config_rejects_embedded_uri_and_dsn_credentials_recursively() {
+        for bad_toml in [
+            r#"
+schema_version = 1
+id = "uri-creds"
+plugin_id = "org.angryscan.postgres"
+
+[config]
+dsn = "postgres://alice:s3cr3t@db:5432/app"
+"#,
+            r#"
+schema_version = 1
+id = "nested-dsn-creds"
+plugin_id = "org.angryscan.postgres"
+
+[config.nested]
+endpoints = ["https://ok.example/v1", "host=db user=app password='p@ s'"]
+"#,
+        ] {
+            let conn = parse_connection_toml(bad_toml, None).expect("toml parses");
+            assert!(matches!(
+                validate_connection_config(&conn),
+                Err(ConfigError::PlaintextSecretRejected { .. })
+            ));
+        }
+
+        // file:// URI with ?password=1 must be preserved/allowed
+        let file_uri_toml = r#"
+schema_version = 1
+id = "file-uri"
+plugin_id = "org.angryscan.local"
+
+[config]
+path = "file:///tmp/report?password=1#token=2"
+"#;
+        let conn = parse_connection_toml(file_uri_toml, None).expect("toml parses");
+        validate_connection_config(&conn).expect("file:// URI should be allowed");
+    }
+
+    #[test]
+    fn job_config_connection_id_is_backward_compatible_and_mutually_exclusive_with_targets() {
+        let legacy_toml = r#"
+schema_version = 1
+id = "legacy"
+targets = ["/srv/data"]
+"#;
+        let legacy: JobConfig = toml::from_str(legacy_toml).expect("legacy job parses");
+        assert_eq!(legacy.connection_id, None);
+        validate_job_config(&legacy, true).expect("legacy job validates");
+
+        let conn_toml = r#"
+schema_version = 1
+id = "conn-job"
+connection_id = "pg-prod"
+"#;
+        let conn_job: JobConfig = toml::from_str(conn_toml).expect("connection job parses");
+        assert_eq!(conn_job.connection_id.as_deref(), Some("pg-prod"));
+        assert_eq!(conn_job.targets, Vec::<PathBuf>::new());
+        validate_job_config(&conn_job, true).expect("connection job validates");
+
+        let explicit_path_job = JobConfig {
+            id: String::from("ext-conn-job"),
+            connection_id: Some(String::from("./custom/pg.toml")),
+            ..Default::default()
+        };
+        validate_job_config(&explicit_path_job, true).expect("explicit path connection_id ok");
+
+        let both = JobConfig {
+            id: String::from("both"),
+            targets: vec![PathBuf::from("/srv/data")],
+            connection_id: Some(String::from("pg-prod")),
+            ..Default::default()
+        };
+        assert!(matches!(
+            validate_job_config(&both, true),
+            Err(ConfigError::InvalidConfig { .. })
+        ));
+
+        for bad_conn_id in ["", "   ", "bad\0id", "foo..bar", "a:b", " leading"] {
+            let bad = JobConfig {
+                id: String::from("bad-conn"),
+                connection_id: Some(String::from(bad_conn_id)),
+                ..Default::default()
+            };
+            assert!(
+                matches!(
+                    validate_job_config(&bad, true),
+                    Err(ConfigError::InvalidId { .. } | ConfigError::InvalidConfig { .. })
+                ),
+                "expected InvalidId/InvalidConfig for connection_id={bad_conn_id:?}"
+            );
+        }
+    }
 }

@@ -504,7 +504,7 @@ pub(crate) fn resolve_id_or_path(dir: &Path, id_or_path: &str) -> Result<PathBuf
     Ok(dir.join(format!("{id_or_path}.toml")))
 }
 
-fn is_explicit_path(raw: &str) -> bool {
+pub(crate) fn is_explicit_path(raw: &str) -> bool {
     raw.contains('/')
         || raw.contains('\\')
         || raw.starts_with('.')

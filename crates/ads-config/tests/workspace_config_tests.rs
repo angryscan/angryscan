@@ -282,6 +282,7 @@ fn load_job_and_profile_by_id_and_external_path() {
         id: String::from("nightly"),
         description: Some(String::from("Nightly PII sweep")),
         targets: vec![PathBuf::from("/srv/shares")],
+        connection_id: None,
         profile: Some(String::from("strict")),
         include_globs: vec![String::from("*.csv")],
         exclude_globs: vec![String::from("*.tmp")],
