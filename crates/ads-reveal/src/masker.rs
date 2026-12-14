@@ -7,7 +7,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use ads_mask::{MaskConfig, mask_str};
+use ads_mask::{MaskConfig, mask_str, mask_str_with_label};
 use ads_types::{Hmac256, Locator, ObjectFlags, SourceFingerprint};
 use ads_validate::CustomValidator;
 use sha2::{Digest, Sha256};
@@ -385,6 +385,17 @@ pub fn apply_mask(value: &str, mask_config: &MaskConfig) -> Zeroizing<String> {
     Zeroizing::new(mask_str(value, mask_config))
 }
 
+/// Applies `mask_config` to `value` using `detector_key` when `mask_config.strategy`
+/// is [`ads_mask::MaskStrategy::RedactLabel`], returning a zeroized masked UTF-8 string.
+#[must_use]
+pub fn apply_mask_for_detector(
+    value: &str,
+    mask_config: &MaskConfig,
+    detector_key: &str,
+) -> Zeroizing<String> {
+    Zeroizing::new(mask_str_with_label(value, mask_config, detector_key))
+}
+
 /// Atomic single and batch transactional file masker.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TransactionalMasker;
@@ -451,7 +462,7 @@ impl TransactionalMasker {
             Err(abort) => return abort.into(),
         };
 
-        let is_in_place = options.output_path.is_none();
+        let is_in_place = options.output_path.is_none() && !options.dry_run;
 
         // Step (a): Resolve symlinks, enforce in-place guards (nlink == 1, Windows READONLY), inspect metadata.
         let (resolved_path, meta, file) = match resolve_and_open_source(file_path, is_in_place) {
@@ -509,7 +520,7 @@ impl TransactionalMasker {
             Err(abort) => return abort.into(),
         };
 
-        let is_in_place = options.output_path.is_none();
+        let is_in_place = options.output_path.is_none() && !options.dry_run;
         let mut snapshot = match resolve_and_snapshot_streaming(file_path, is_in_place) {
             Ok(s) => s,
             Err(abort) => return abort.into(),
@@ -524,24 +535,7 @@ impl TransactionalMasker {
         }
 
         if resolved_targets.is_empty() {
-            drop(snapshot.file);
-            if is_in_place {
-                return MaskOutcome::Masked {
-                    resolved_path: snapshot.resolved_path,
-                    replaced_count: 0,
-                    used_streaming_pass: true,
-                    new_fingerprint: snapshot.fingerprint,
-                    warnings: Vec::new(),
-                };
-            }
-            return commit_streaming(
-                &snapshot.resolved_path,
-                &snapshot.meta,
-                &snapshot.fingerprint,
-                &[],
-                true,
-                options,
-            );
+            return finish_empty_target_streaming(snapshot, is_in_place, true, options);
         }
 
         let codec = match explicit_codec {
@@ -622,7 +616,7 @@ impl TransactionalMasker {
             return abort.into();
         }
 
-        let is_in_place = options.output_path.is_none();
+        let is_in_place = options.output_path.is_none() && !options.dry_run;
         let (resolved_path, meta, file) = match resolve_and_open_source(file_path, is_in_place) {
             Ok(opened) => opened,
             Err(abort) => return abort.into(),
@@ -758,31 +752,14 @@ fn mask_batch_streaming(
     prepared: &[PreparedItem<'_>],
     options: &MaskOptions<'_>,
 ) -> MaskOutcome {
-    let is_in_place = options.output_path.is_none();
+    let is_in_place = options.output_path.is_none() && !options.dry_run;
     let mut snapshot = match snapshot_streaming(resolved_path, meta, file) {
         Ok(s) => s,
         Err(abort) => return abort.into(),
     };
 
     if prepared.is_empty() {
-        drop(snapshot.file);
-        if is_in_place {
-            return MaskOutcome::Masked {
-                resolved_path: snapshot.resolved_path,
-                replaced_count: 0,
-                used_streaming_pass: false,
-                new_fingerprint: snapshot.fingerprint,
-                warnings: Vec::new(),
-            };
-        }
-        return commit_streaming(
-            &snapshot.resolved_path,
-            &snapshot.meta,
-            &snapshot.fingerprint,
-            &[],
-            false,
-            options,
-        );
+        return finish_empty_target_streaming(snapshot, is_in_place, false, options);
     }
 
     let codec = match explicit_codec {
@@ -840,13 +817,24 @@ fn mask_batch_in_memory(
     prepared: &[PreparedItem<'_>],
     options: &MaskOptions<'_>,
 ) -> MaskOutcome {
-    let is_in_place = options.output_path.is_none();
+    let is_in_place = options.output_path.is_none() && !options.dry_run;
     let mut snapshot = match snapshot_in_memory(resolved_path, meta, file) {
         Ok(s) => s,
         Err(abort) => return abort.into(),
     };
 
     if prepared.is_empty() {
+        if options.dry_run {
+            return finish_dry_run(
+                snapshot.resolved_path,
+                snapshot.fingerprint,
+                is_in_place,
+                0,
+                false,
+                Vec::new(),
+                options.before_commit,
+            );
+        }
         if is_in_place {
             return MaskOutcome::Masked {
                 resolved_path: snapshot.resolved_path,
@@ -1076,9 +1064,10 @@ fn validate_mask_options(options: &MaskOptions<'_>) -> Result<Option<TextCodec>,
 fn encode_masked_replacement(
     live_str: &str,
     mask_config: &MaskConfig,
+    detector_key: &str,
     codec: TextCodec,
 ) -> Result<Vec<u8>, MaskAbort> {
-    let masked = Zeroizing::new(mask_str(live_str, mask_config));
+    let masked = apply_mask_for_detector(live_str, mask_config, detector_key);
     codec
         .encode_str(&masked)
         .ok_or_else(|| MaskAbort::AbortedEncodingUnmappable {
@@ -1133,7 +1122,12 @@ fn verify_and_build_in_memory_replacements(
         let (Ok(start), Ok(end)) = (usize::try_from(item.start), usize::try_from(item.end)) else {
             return Err(MaskAbort::AbortedSourceModified);
         };
-        let encoded = encode_masked_replacement(&live_str, &item.mask_config, codec)?;
+        let encoded = encode_masked_replacement(
+            &live_str,
+            &item.mask_config,
+            item.rule.detector_key(),
+            codec,
+        )?;
         replacements.push(PlannedReplacement {
             start,
             end,
@@ -1188,7 +1182,12 @@ fn verify_and_build_streaming_replacements(
 
     let mut replacements = Vec::with_capacity(prepared.len());
     for (item, live_str) in prepared.iter().zip(live_values) {
-        let encoded = encode_masked_replacement(&live_str, &item.mask_config, codec)?;
+        let encoded = encode_masked_replacement(
+            &live_str,
+            &item.mask_config,
+            item.rule.detector_key(),
+            codec,
+        )?;
         replacements.push(TruncatedReplacement {
             start: item.start,
             end: item.end,
@@ -1266,8 +1265,13 @@ fn find_truncated_replacements<R: Read>(
         if m.start > m.end || m.end > file_size {
             return Err(MaskAbort::AbortedSourceModified);
         }
-        let mask_cfg = resolved_targets[m.target_index].mask_config;
-        let encoded = encode_masked_replacement(&m.value, &mask_cfg, codec)?;
+        let target = &resolved_targets[m.target_index];
+        let encoded = encode_masked_replacement(
+            &m.value,
+            &target.mask_config,
+            target.rule.detector_key(),
+            codec,
+        )?;
         replacements.push(TruncatedReplacement {
             start: m.start,
             end: m.end,
@@ -1413,6 +1417,43 @@ fn resolve_and_snapshot_streaming(
 ) -> Result<StreamingSourceSnapshot, MaskAbort> {
     let (resolved_path, meta, file) = resolve_and_open_source(file_path, is_in_place)?;
     snapshot_streaming(resolved_path, meta, file)
+}
+
+fn finish_empty_target_streaming(
+    snapshot: StreamingSourceSnapshot,
+    is_in_place: bool,
+    used_streaming_pass: bool,
+    options: &MaskOptions<'_>,
+) -> MaskOutcome {
+    drop(snapshot.file);
+    if options.dry_run {
+        return finish_dry_run(
+            snapshot.resolved_path,
+            snapshot.fingerprint,
+            is_in_place,
+            0,
+            used_streaming_pass,
+            Vec::new(),
+            options.before_commit,
+        );
+    }
+    if is_in_place {
+        return MaskOutcome::Masked {
+            resolved_path: snapshot.resolved_path,
+            replaced_count: 0,
+            used_streaming_pass,
+            new_fingerprint: snapshot.fingerprint,
+            warnings: Vec::new(),
+        };
+    }
+    commit_streaming(
+        &snapshot.resolved_path,
+        &snapshot.meta,
+        &snapshot.fingerprint,
+        &[],
+        used_streaming_pass,
+        options,
+    )
 }
 
 fn finish_dry_run(

@@ -12,6 +12,7 @@ use ads_config::{
     WorkspaceMode, WorkspacePaths, WorkspaceStore,
 };
 use ads_detect::{DetectionPlan, PlanOptions, ScanProfile};
+use ads_mem::MemoryGovernor;
 use ads_pack::{Pack, PackSourceKind};
 use ads_reveal::{
     KeyLookup, KeyProviderResult, KeyProviderWarning, KeySource, KeyStore, LedgerMasterKey,
@@ -170,6 +171,7 @@ pub struct LoadedPlanState {
 pub struct Workspace {
     store: WorkspaceStore,
     config: WorkspaceConfig,
+    governor: Arc<MemoryGovernor>,
     localizer: Localizer,
     keys: WorkspaceKeyRegistry,
     active_key: LedgerMasterKey,
@@ -254,10 +256,14 @@ impl Workspace {
             profile,
         )?;
         let plan_swap = Arc::new(ArcSwap::from(Arc::clone(&state.plan)));
+        let governor = Arc::new(MemoryGovernor::from_system(
+            config.memory_profile.to_memory_profile(),
+        ));
 
         Ok(Self {
             store,
             config,
+            governor,
             localizer,
             keys,
             active_key: master_key,
@@ -287,6 +293,12 @@ impl Workspace {
     #[must_use]
     pub const fn config(&self) -> &WorkspaceConfig {
         &self.config
+    }
+
+    /// Returns the workspace [`MemoryGovernor`].
+    #[must_use]
+    pub const fn governor(&self) -> &Arc<MemoryGovernor> {
+        &self.governor
     }
 
     /// Returns the active [`Localizer`].

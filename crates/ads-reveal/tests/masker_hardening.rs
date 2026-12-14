@@ -1562,3 +1562,174 @@ fn dry_run_verifies_without_creating_temp_files_and_validates_options() {
     assert_eq!(fs::read(&src_path).unwrap(), original);
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }
+
+#[test]
+fn dry_run_without_out_skips_in_place_guards_and_never_overwrites_empty_targets() {
+    let dir = tempdir().expect("tempdir");
+    let src_path = dir.path().join("dry_empty.txt");
+    let original = b"4276-3800-1234-5679 untouched";
+    write_file_with_mode(&src_path, original, 0o600);
+
+    // Create hard link (nlink == 2) to verify dry_run does not enforce --in-place nlink == 1.
+    let hardlink_path = dir.path().join("dry_empty_link.txt");
+    fs::hard_link(&src_path, &hardlink_path).unwrap();
+
+    let key = LedgerMasterKey::from_bytes([0x75u8; 32]);
+    let catalog = build_catalog();
+    let card_det = card_detector();
+    let hmac = key.compute_value_hmac(
+        &card_det.key,
+        card_det.normalizer_version,
+        b"4276380012345679",
+    );
+    let item = MaskItem::new(
+        Locator::file_byte_range("file:///dry_empty.txt", 0, 19),
+        &card_det.key,
+        *key.key_id(),
+        hmac,
+    );
+
+    // Empty-target dry_run in both in-memory and streaming modes, plus mask_truncated with empty targets.
+    #[cfg(unix)]
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+
+    let empty_in_mem = TransactionalMasker::mask_batch(
+        &src_path,
+        &[],
+        &catalog,
+        &key,
+        &MaskOptions {
+            dry_run: true,
+            ..MaskOptions::default()
+        },
+    );
+    let empty_stream = TransactionalMasker::mask_batch(
+        &src_path,
+        &[],
+        &catalog,
+        &key,
+        &MaskOptions {
+            dry_run: true,
+            streaming_mask_threshold_bytes: Some(4),
+            ..MaskOptions::default()
+        },
+    );
+    let empty_trunc = TransactionalMasker::mask_truncated(
+        &src_path,
+        &[],
+        &catalog,
+        &key,
+        &MaskOptions {
+            dry_run: true,
+            ..MaskOptions::default()
+        },
+    );
+    let non_empty_hardlink = TransactionalMasker::mask_single(
+        &src_path,
+        &item,
+        &catalog,
+        &key,
+        &MaskOptions {
+            dry_run: true,
+            ..MaskOptions::default()
+        },
+    );
+
+    #[cfg(unix)]
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(matches!(
+        empty_in_mem,
+        MaskOutcome::Masked {
+            replaced_count: 0,
+            ..
+        }
+    ));
+    assert!(matches!(
+        empty_stream,
+        MaskOutcome::Masked {
+            replaced_count: 0,
+            ..
+        }
+    ));
+    assert!(matches!(
+        empty_trunc,
+        MaskOutcome::Masked {
+            replaced_count: 0,
+            ..
+        }
+    ));
+    assert!(matches!(
+        non_empty_hardlink,
+        MaskOutcome::Masked {
+            replaced_count: 1,
+            ..
+        }
+    ));
+    assert_eq!(fs::read(&src_path).unwrap(), original);
+    assert_eq!(fs::read(&hardlink_path).unwrap(), original);
+}
+
+#[test]
+fn flat_masker_supports_redact_label_for_batch_streaming_and_truncated() {
+    let dir = tempdir().expect("tempdir");
+    let key = LedgerMasterKey::from_bytes([0x76u8; 32]);
+    let mut det = card_detector();
+    det.mask_default = ads_mask::MaskConfig::redact_label();
+    let mut catalog = ads_reveal::InMemoryDetectorCatalog::new();
+    catalog.insert(det.clone());
+
+    let hmac = key.compute_value_hmac(&det.key, det.normalizer_version, b"4276380012345679");
+
+    let p1 = dir.path().join("redact_batch.txt");
+    fs::write(&p1, b"card=4276-3800-1234-5679;").unwrap();
+    let item = MaskItem::new(
+        Locator::file_byte_range("file:///redact_batch.txt", 5, 24),
+        &det.key,
+        *key.key_id(),
+        hmac,
+    );
+    let out1 = TransactionalMasker::mask_single(
+        &p1,
+        &item,
+        &catalog,
+        &key,
+        &MaskOptions {
+            streaming_mask_threshold_bytes: Some(4),
+            ..MaskOptions::default()
+        },
+    );
+    assert!(matches!(
+        out1,
+        MaskOutcome::Masked {
+            replaced_count: 1,
+            ..
+        }
+    ));
+    assert_eq!(
+        fs::read_to_string(&p1).unwrap(),
+        "card=[GLOBAL_PAYMENT_CARD];"
+    );
+
+    let p2 = dir.path().join("redact_trunc.txt");
+    fs::write(&p2, b"a 4276-3800-1234-5679 b 4276-3800-1234-5679").unwrap();
+    let target = ads_reveal::TruncatedMaskTarget::new(&det.key, *key.key_id(), hmac);
+    let out2 = TransactionalMasker::mask_truncated(
+        &p2,
+        &[target],
+        &catalog,
+        &key,
+        &MaskOptions::default(),
+    );
+    assert!(matches!(
+        out2,
+        MaskOutcome::Masked {
+            replaced_count: 2,
+            ..
+        }
+    ));
+    assert_eq!(
+        fs::read_to_string(&p2).unwrap(),
+        "a [GLOBAL_PAYMENT_CARD] b [GLOBAL_PAYMENT_CARD]"
+    );
+}

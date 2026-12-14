@@ -1,123 +1,140 @@
 //! 3-level transactional handling for `xl/pivotCache/pivotCacheDefinition*.xml`
 //! and `xl/pivotCache/pivotCacheRecords*.xml`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::BufReader;
+use std::collections::{BTreeSet, HashMap};
+use std::io::{BufRead, BufReader};
 
-use ads_reveal::{MaskOptions, MaskOutcome, MaskWarning, apply_mask};
+use ads_mem::MemoryGovernor;
+use ads_reveal::{MaskOptions, MaskOutcome, MaskWarning, apply_mask_for_detector};
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::reader::Reader;
 use quick_xml::writer::Writer;
 
 use crate::office::decode_attr_value;
 use crate::ooxml::{XlsxAuxPartKind, classify_xlsx_aux_part};
+use crate::source::RandomAccessSource;
 use crate::zip::{ZipArchive, ZipEntryMeta};
 
-use super::super::ooxml_util::{clone_start_with_attrs, read_zip_entry_bytes};
+use super::super::ooxml_util::{
+    OoxmlPartSink, acquire_streaming_part_lease, clone_start_with_attrs,
+    open_zip_entry_streaming_reader, read_zip_entry_bytes_governed,
+};
 use super::super::{
     PreparedTarget, RewriteResult, VerifiedTextMatch, abort_rewrite, apply_text_edits,
     find_all_verified_matches_in_text, verify_utf8_span_for_mask,
 };
-use super::AuxTargetsMap;
+use super::AuxTargetsLowerMap;
 use super::aux_parts::{AuxTextOrigin, parse_xlsx_aux_canonical_stream};
 
-pub(super) fn process_pivot_cache_parts(
+pub(super) fn scan_pivot_cache_olap_flags(
     archive: &ZipArchive,
-    aux_targets: &AuxTargetsMap,
-    prepared: &[PreparedTarget<'_>],
-    unique_targets: &[&PreparedTarget<'_>],
-    options: &MaskOptions<'_>,
-    modified_parts: &mut BTreeMap<String, Vec<u8>>,
-    warnings: &mut Vec<MaskWarning>,
-) -> RewriteResult<usize> {
-    let mut def_entries: Vec<&ZipEntryMeta> = Vec::new();
-    let mut rec_entries: Vec<&ZipEntryMeta> = Vec::new();
-
+    governor: &MemoryGovernor,
+) -> RewriteResult<HashMap<String, bool>> {
+    let mut olap_by_def_lower = HashMap::new();
     for entry in archive.entries() {
         if entry.is_dir {
             continue;
         }
-        match classify_xlsx_aux_part(&entry.name) {
-            Some(XlsxAuxPartKind::PivotCacheDefinition) => def_entries.push(entry),
-            Some(XlsxAuxPartKind::PivotCacheRecords) => rec_entries.push(entry),
-            _ => {}
+        if classify_xlsx_aux_part(&entry.name) == Some(XlsxAuxPartKind::PivotCacheDefinition) {
+            let _lease = acquire_streaming_part_lease(governor, entry)?;
+            let reader_in = open_zip_entry_streaming_reader(archive, entry)?;
+            let is_olap = detect_olap_pivot_cache_streaming(reader_in)?;
+            olap_by_def_lower.insert(entry.name.to_ascii_lowercase(), is_olap);
         }
     }
+    Ok(olap_by_def_lower)
+}
 
-    let mut def_data: Vec<(&ZipEntryMeta, Vec<u8>, bool)> = Vec::with_capacity(def_entries.len());
-    let mut olap_by_def_lower: HashMap<String, bool> = HashMap::with_capacity(def_entries.len());
-    for def_entry in &def_entries {
-        let def_bytes = read_zip_entry_bytes(archive, def_entry)?;
-        let is_olap = detect_olap_pivot_cache(&def_bytes)?;
-        olap_by_def_lower.insert(def_entry.name.to_ascii_lowercase(), is_olap);
-        def_data.push((def_entry, def_bytes, is_olap));
-    }
+#[allow(clippy::too_many_arguments)]
+pub(super) fn process_single_pivot_cache_records(
+    source: &dyn RandomAccessSource,
+    archive: &ZipArchive,
+    rec_entry: &ZipEntryMeta,
+    aux_by_lower: &AuxTargetsLowerMap,
+    olap_by_def_lower: &HashMap<String, bool>,
+    prepared: &[PreparedTarget<'_>],
+    unique_targets: &[&PreparedTarget<'_>],
+    options: &MaskOptions<'_>,
+    governor: &MemoryGovernor,
+    sink: &mut OoxmlPartSink<'_>,
+    modified_record_defs_lower: &mut BTreeSet<String>,
+    warnings: &mut Vec<MaskWarning>,
+) -> RewriteResult<usize> {
+    let explicit = aux_by_lower
+        .get(&rec_entry.name.to_ascii_lowercase())
+        .map_or(&[][..], Vec::as_slice);
+    let paired_def_lower =
+        pair_definition_for_records(&rec_entry.name).map(|p| p.to_ascii_lowercase());
+    let is_olap_external = paired_def_lower
+        .as_deref()
+        .and_then(|k| olap_by_def_lower.get(k))
+        .copied()
+        .unwrap_or(false);
 
-    let aux_by_lower = super::merge_aux_targets_by_lower(aux_targets)?;
-
-    let mut replaced_count = 0usize;
-    let mut modified_record_defs_lower: BTreeSet<String> = BTreeSet::new();
-
-    for rec_entry in &rec_entries {
-        let explicit = aux_by_lower
-            .get(&rec_entry.name.to_ascii_lowercase())
-            .map_or(&[][..], Vec::as_slice);
-        let paired_def_lower =
-            pair_definition_for_records(&rec_entry.name).map(|p| p.to_ascii_lowercase());
-        let is_olap_external = paired_def_lower
-            .as_deref()
-            .and_then(|k| olap_by_def_lower.get(k))
-            .copied()
-            .unwrap_or(false);
-
-        let rec_bytes = read_zip_entry_bytes(archive, rec_entry)?;
-        let (maybe_new, rep_cnt) = rewrite_pivot_cache_records(
-            &rec_entry.name,
-            &rec_bytes,
-            is_olap_external,
-            explicit,
-            prepared,
-            unique_targets,
-            options,
-        )?;
-        replaced_count += rep_cnt;
-        if let Some(new_bytes) = maybe_new {
-            modified_parts.insert(rec_entry.name.clone(), new_bytes);
-            warnings.push(MaskWarning::PivotCacheModified {
-                part_path: rec_entry.name.clone(),
-            });
-            if let Some(paired) = paired_def_lower {
-                modified_record_defs_lower.insert(paired);
-            }
+    let rec_bytes = read_zip_entry_bytes_governed(archive, rec_entry, governor)?;
+    let (maybe_new, rep_cnt) = rewrite_pivot_cache_records(
+        &rec_entry.name,
+        &rec_bytes,
+        is_olap_external,
+        explicit,
+        prepared,
+        unique_targets,
+        options,
+    )?;
+    if let Some(new_bytes) = maybe_new {
+        sink.write_deflated_bytes(&rec_entry.name, Some(rec_entry), &new_bytes)?;
+        warnings.push(MaskWarning::PivotCacheModified {
+            part_path: rec_entry.name.clone(),
+        });
+        if let Some(paired) = paired_def_lower {
+            modified_record_defs_lower.insert(paired);
         }
+    } else {
+        sink.raw_copy_entry(source, rec_entry)?;
     }
+    Ok(rep_cnt)
+}
 
-    for (def_entry, def_bytes, is_olap_external) in &def_data {
-        let explicit = aux_by_lower
-            .get(&def_entry.name.to_ascii_lowercase())
-            .map_or(&[][..], Vec::as_slice);
-        let force_refresh_on_load =
-            modified_record_defs_lower.contains(&def_entry.name.to_ascii_lowercase());
-        let (maybe_new, rep_cnt) = rewrite_pivot_cache_definition(
-            &def_entry.name,
-            def_bytes,
-            *is_olap_external,
-            explicit,
-            prepared,
-            unique_targets,
-            force_refresh_on_load,
-            options,
-        )?;
-        replaced_count += rep_cnt;
-        if let Some(new_bytes) = maybe_new {
-            modified_parts.insert(def_entry.name.clone(), new_bytes);
-            warnings.push(MaskWarning::PivotCacheModified {
-                part_path: def_entry.name.clone(),
-            });
-        }
+#[allow(clippy::too_many_arguments)]
+pub(super) fn process_single_pivot_cache_definition(
+    source: &dyn RandomAccessSource,
+    archive: &ZipArchive,
+    def_entry: &ZipEntryMeta,
+    aux_by_lower: &AuxTargetsLowerMap,
+    olap_by_def_lower: &HashMap<String, bool>,
+    modified_record_defs_lower: &BTreeSet<String>,
+    prepared: &[PreparedTarget<'_>],
+    unique_targets: &[&PreparedTarget<'_>],
+    options: &MaskOptions<'_>,
+    governor: &MemoryGovernor,
+    sink: &mut OoxmlPartSink<'_>,
+    warnings: &mut Vec<MaskWarning>,
+) -> RewriteResult<usize> {
+    let lower = def_entry.name.to_ascii_lowercase();
+    let explicit = aux_by_lower.get(&lower).map_or(&[][..], Vec::as_slice);
+    let is_olap_external = olap_by_def_lower.get(&lower).copied().unwrap_or(false);
+    let force_refresh_on_load = modified_record_defs_lower.contains(&lower);
+
+    let def_bytes = read_zip_entry_bytes_governed(archive, def_entry, governor)?;
+    let (maybe_new, rep_cnt) = rewrite_pivot_cache_definition(
+        &def_entry.name,
+        &def_bytes,
+        is_olap_external,
+        explicit,
+        prepared,
+        unique_targets,
+        force_refresh_on_load,
+        options,
+    )?;
+    if let Some(new_bytes) = maybe_new {
+        sink.write_deflated_bytes(&def_entry.name, Some(def_entry), &new_bytes)?;
+        warnings.push(MaskWarning::PivotCacheModified {
+            part_path: def_entry.name.clone(),
+        });
+    } else {
+        sink.raw_copy_entry(source, def_entry)?;
     }
-
-    Ok(replaced_count)
+    Ok(rep_cnt)
 }
 
 fn pair_definition_for_records(records_path: &str) -> Option<String> {
@@ -154,7 +171,8 @@ fn verify_explicit_pivot_locators(
             target,
             options.custom_validator,
         )?;
-        let masked_value = apply_mask(&live_value, &target.mask_config);
+        let masked_value =
+            apply_mask_for_detector(&live_value, &target.mask_config, target.detector_key());
 
         let piece = pieces
             .iter()
@@ -235,8 +253,8 @@ fn check_pivot_tag_for_olap_or_numeric(
     Ok(())
 }
 
-fn detect_olap_pivot_cache(xml_bytes: &[u8]) -> RewriteResult<bool> {
-    let mut pre = Reader::from_reader(BufReader::new(xml_bytes));
+fn detect_olap_pivot_cache_streaming<R: BufRead>(reader_in: R) -> RewriteResult<bool> {
+    let mut pre = Reader::from_reader(reader_in);
     pre.config_mut().check_end_names = true;
     let mut buf = Vec::with_capacity(2048);
     loop {

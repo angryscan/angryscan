@@ -6,9 +6,10 @@ use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ads_extract::default_mask_dispatcher;
+use ads_extract::default_mask_dispatcher_with_governor;
 use ads_mask::MaskConfig;
 use ads_reveal::{DetectionPlanCatalog, MaskItem, MaskOptions, MaskOutcome};
 use ads_sink::{FindingRecord, ObjectStatus};
@@ -610,7 +611,7 @@ fn execute_mask_batch(
     resolved_out_path: Option<&Path>,
     options: &MaskRequestOptions<'_>,
 ) -> Result<MaskOutcome, AppError> {
-    let dispatcher = default_mask_dispatcher();
+    let dispatcher = default_mask_dispatcher_with_governor(Arc::clone(workspace.governor()));
     let catalog = DetectionPlanCatalog::new(std::sync::Arc::clone(plan));
     let keys = workspace.key_registry();
 

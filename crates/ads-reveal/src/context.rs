@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use ads_detect::{
     DetectionPlan, DetectionScratch, Finding, ScanProfile, ScratchBudget, scan_text_with_profile,
 };
-use ads_mask::{MaskConfig, mask_str};
+use ads_mask::{MaskConfig, MaskStrategy, mask_str_with_label};
 use ads_pack::Detector;
 use ads_types::{DetectorId, Hmac256, Locator};
 use ads_validate::{CustomValidator, DictionaryProvider};
@@ -363,7 +363,8 @@ impl RevealContextService {
     ) -> RevealContextOutcome {
         let match_start = span.match_range_in_window.start;
         let match_end = span.match_range_in_window.end;
-        let masked_preview = mask_str(&span.matched_value, &target_mask_cfg);
+        let masked_preview =
+            mask_str_with_label(&span.matched_value, &target_mask_cfg, req.detector_key);
         let radius = req.context_radius_chars;
         let prefix = &span.context_window[..match_start];
         let target_in_win = &span.context_window[match_start..match_end];
@@ -385,7 +386,8 @@ impl RevealContextService {
                 }
             }
             ContextDisplayMode::MaskTargetOnly => {
-                let masked_target = mask_str(target_in_win, &target_mask_cfg);
+                let masked_target =
+                    mask_str_with_label(target_in_win, &target_mask_cfg, req.detector_key);
                 let mut snippet = Zeroizing::new(String::new());
                 snippet.push_str(tail_chars(prefix, radius));
                 snippet.push_str(&masked_target);
@@ -414,7 +416,8 @@ impl RevealContextService {
                     match_end,
                     &findings,
                 );
-                let masked_target = mask_str(target_in_win, &target_mask_cfg);
+                let masked_target =
+                    mask_str_with_label(target_in_win, &target_mask_cfg, req.detector_key);
 
                 let mut snippet = Zeroizing::new(String::new());
                 snippet.push_str(tail_chars(&masked_prefix, radius));
@@ -462,14 +465,49 @@ impl RevealContextService {
     }
 }
 
-fn mask_config_for_detector(plan: &DetectionPlan, detector_id: DetectorId) -> MaskConfig {
+fn mask_config_and_key_for_detector(
+    plan: &DetectionPlan,
+    detector_id: DetectorId,
+) -> (MaskConfig, &str) {
     if let Some(resolved) = plan.detector(detector_id) {
-        resolved.detector.mask_default
+        (
+            resolved.detector.mask_default,
+            resolved.detector.key.as_str(),
+        )
     } else if let Some(sig) = plan.user_signature(detector_id) {
-        sig.mask_default
+        (sig.mask_default, sig.key.as_str())
     } else {
-        MaskConfig::default()
+        (MaskConfig::default(), "")
     }
+}
+
+fn push_masked_segment(
+    out: &mut Zeroizing<String>,
+    window: &str,
+    finding: &Finding,
+    seg: std::ops::Range<usize>,
+    cfg: &MaskConfig,
+    full_masked: &str,
+) -> Option<()> {
+    let skipped = window.get(finding.start..seg.start)?;
+    let covered = window.get(seg.start..seg.end)?;
+    let full_orig = window.get(finding.start..finding.end)?;
+    let is_unclipped = seg.start == finding.start && seg.end == finding.end;
+    let is_redact_label = cfg.strategy == MaskStrategy::RedactLabel
+        || full_masked.chars().count() != full_orig.chars().count();
+    let covered_chars = covered.chars().count();
+    if is_redact_label {
+        if is_unclipped {
+            out.push_str(full_masked);
+        } else {
+            out.extend(std::iter::repeat_n(cfg.mask_char, covered_chars));
+        }
+    } else {
+        let char_start = skipped.chars().count();
+        let char_end = char_start + covered_chars;
+        out.push_str(slice_by_char_range(full_masked, char_start, char_end));
+    }
+    Some(())
 }
 
 fn slice_by_char_range(s: &str, char_start: usize, char_end: usize) -> &str {
@@ -507,22 +545,22 @@ fn mask_prefix_and_suffix(
         let Some(full_orig) = window.get(finding.start..finding.end) else {
             continue;
         };
-        let cfg = mask_config_for_detector(plan, finding.detector_id);
-        let full_masked = mask_str(full_orig, &cfg);
+        let (cfg, detector_key) = mask_config_and_key_for_detector(plan, finding.detector_id);
+        let full_masked = mask_str_with_label(full_orig, &cfg, detector_key);
 
         if finding.start < match_start {
             let seg_start = finding.start.max(prefix_cursor);
             let seg_end = finding.end.min(match_start);
-            if seg_start < seg_end
-                && let (Some(skipped), Some(covered)) = (
-                    window.get(finding.start..seg_start),
-                    window.get(seg_start..seg_end),
-                )
-            {
+            if seg_start < seg_end && window.get(finding.start..seg_end).is_some() {
                 masked_prefix.push_str(&window[prefix_cursor..seg_start]);
-                let char_start = skipped.chars().count();
-                let char_end = char_start + covered.chars().count();
-                masked_prefix.push_str(slice_by_char_range(&full_masked, char_start, char_end));
+                let _ = push_masked_segment(
+                    &mut masked_prefix,
+                    window,
+                    finding,
+                    seg_start..seg_end,
+                    &cfg,
+                    &full_masked,
+                );
                 prefix_cursor = seg_end;
             }
         }
@@ -530,16 +568,16 @@ fn mask_prefix_and_suffix(
         if finding.end > match_end {
             let seg_start = finding.start.max(suffix_cursor);
             let seg_end = finding.end;
-            if seg_start < seg_end
-                && let (Some(skipped), Some(covered)) = (
-                    window.get(finding.start..seg_start),
-                    window.get(seg_start..seg_end),
-                )
-            {
+            if seg_start < seg_end && window.get(finding.start..seg_end).is_some() {
                 masked_suffix.push_str(&window[suffix_cursor..seg_start]);
-                let char_start = skipped.chars().count();
-                let char_end = char_start + covered.chars().count();
-                masked_suffix.push_str(slice_by_char_range(&full_masked, char_start, char_end));
+                let _ = push_masked_segment(
+                    &mut masked_suffix,
+                    window,
+                    finding,
+                    seg_start..seg_end,
+                    &cfg,
+                    &full_masked,
+                );
                 suffix_cursor = seg_end;
             }
         }

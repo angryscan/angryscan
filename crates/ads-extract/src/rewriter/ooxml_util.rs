@@ -1,12 +1,11 @@
 //! Shared OOXML ZIP / XML rewriting helpers for `XlsxFormatRewriter` and `DocxFormatRewriter`.
 
-use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{self, BufReader, Read, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use ads_mem::ContainerQuotaGuard;
+use ads_mem::{BufferLease, ContainerQuotaGuard, MemoryGovernor, PoolKind};
 use ads_reveal::{MaskOutcome, MaskWarning};
 use quick_xml::escape::escape;
 use quick_xml::events::{BytesStart, BytesText, Event};
@@ -14,6 +13,7 @@ use quick_xml::reader::Reader;
 use quick_xml::writer::Writer;
 
 use crate::archive::QuotaTripwire;
+use crate::contracts::ExtractError;
 use crate::office::{decode_attr_value, find_zip_entry, is_ole2_magic, is_supported_zip_entry};
 use crate::ole2::ole2_source_has_encrypted_package;
 use crate::resolver::FileRandomAccessSource;
@@ -22,16 +22,145 @@ use crate::zip::{ZipArchive, ZipEntryMeta, ZipWriter};
 
 const MAX_OOXML_PART_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_INITIAL_ZIP_CAP: usize = 1024 * 1024;
+pub(crate) const STREAMING_PART_LEASE_BYTES: u64 = 64 * 1024;
 
 use super::{RewriteResult, abort_rewrite};
 
-pub(crate) type OpenedOoxmlArchive = (
-    Arc<dyn RandomAccessSource>,
-    ZipArchive,
-    BTreeMap<String, Vec<u8>>,
-    Vec<MaskWarning>,
-    bool,
-);
+pub(crate) struct OpenedOoxmlArchive {
+    pub(crate) source: Arc<dyn RandomAccessSource>,
+    pub(crate) archive: ZipArchive,
+    pub(crate) warnings: Vec<MaskWarning>,
+    pub(crate) strip_sigs: bool,
+    pub(crate) rels_entry_name: Option<String>,
+    pub(crate) content_types_entry_name: Option<String>,
+}
+
+enum ZipWriteOrMaskErr {
+    Extract(ExtractError),
+    Mask(Box<MaskOutcome>),
+}
+
+impl From<ExtractError> for ZipWriteOrMaskErr {
+    fn from(err: ExtractError) -> Self {
+        Self::Extract(err)
+    }
+}
+
+impl From<ZipWriteOrMaskErr> for Box<MaskOutcome> {
+    fn from(err: ZipWriteOrMaskErr) -> Self {
+        match err {
+            ZipWriteOrMaskErr::Extract(e) => Box::new(MaskOutcome::IoError(e.to_string())),
+            ZipWriteOrMaskErr::Mask(m) => m,
+        }
+    }
+}
+
+pub(crate) enum OoxmlPartSink<'a> {
+    Zip(ZipWriter<&'a mut File>),
+    DryRun,
+}
+
+impl<'a> OoxmlPartSink<'a> {
+    pub(crate) fn new(temp_file: Option<&'a mut File>) -> Self {
+        match temp_file {
+            Some(file) => Self::Zip(ZipWriter::new(file)),
+            None => Self::DryRun,
+        }
+    }
+
+    pub(crate) fn raw_copy_entry(
+        &mut self,
+        source: &dyn RandomAccessSource,
+        entry: &ZipEntryMeta,
+    ) -> RewriteResult<()> {
+        match self {
+            Self::Zip(zip_writer) => zip_writer
+                .raw_copy_entry(source, entry)
+                .map_err(|e| Box::new(MaskOutcome::IoError(e.to_string()))),
+            Self::DryRun => Ok(()),
+        }
+    }
+
+    pub(crate) fn write_deflated_bytes(
+        &mut self,
+        name: &str,
+        meta: Option<&ZipEntryMeta>,
+        data: &[u8],
+    ) -> RewriteResult<()> {
+        match self {
+            Self::Zip(zip_writer) => zip_writer
+                .write_deflated_bytes(name, meta, data)
+                .map_err(|e| Box::new(MaskOutcome::IoError(e.to_string()))),
+            Self::DryRun => Ok(()),
+        }
+    }
+
+    pub(crate) fn write_deflated_with<F>(
+        &mut self,
+        name: &str,
+        meta: Option<&ZipEntryMeta>,
+        write_fn: F,
+    ) -> RewriteResult<()>
+    where
+        F: FnOnce(&mut dyn Write) -> RewriteResult<()>,
+    {
+        match self {
+            Self::Zip(zip_writer) => zip_writer
+                .write_deflated_with(name, meta, |out| {
+                    write_fn(out).map_err(ZipWriteOrMaskErr::Mask)
+                })
+                .map_err(Box::<MaskOutcome>::from),
+            Self::DryRun => {
+                let mut sink = io::sink();
+                write_fn(&mut sink)
+            }
+        }
+    }
+
+    pub(crate) fn finish(self) -> RewriteResult<()> {
+        match self {
+            Self::Zip(zip_writer) => {
+                zip_writer
+                    .finish()
+                    .map_err(|e| Box::new(MaskOutcome::IoError(e.to_string())))?;
+                Ok(())
+            }
+            Self::DryRun => Ok(()),
+        }
+    }
+}
+
+pub(crate) struct GovernedBytes {
+    data: Vec<u8>,
+    _leases: Vec<BufferLease>,
+}
+
+impl std::ops::Deref for GovernedBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+pub(crate) fn acquire_container_lease(
+    governor: &MemoryGovernor,
+    requested_bytes: u64,
+) -> RewriteResult<BufferLease> {
+    governor
+        .try_acquire_lease(PoolKind::ContainerState, requested_bytes.max(1))
+        .map_err(|e| Box::new(MaskOutcome::IoError(e.to_string())))
+}
+
+pub(crate) fn acquire_streaming_part_lease(
+    governor: &MemoryGovernor,
+    entry: &ZipEntryMeta,
+) -> RewriteResult<BufferLease> {
+    let requested = entry
+        .uncompressed_size
+        .clamp(4096, STREAMING_PART_LEASE_BYTES);
+    acquire_container_lease(governor, requested)
+}
 
 pub(crate) fn is_signature_entry(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
@@ -93,9 +222,10 @@ pub(crate) fn open_ooxml_for_rewrite(
         .iter()
         .any(|e| !e.is_dir && is_signature_entry(&e.name));
 
-    let mut modified_parts = BTreeMap::new();
     let mut warnings = Vec::new();
     let mut strip_sigs = false;
+    let mut rels_entry_name = None;
+    let mut content_types_entry_name = None;
 
     if has_signatures {
         if !strip_digital_signatures {
@@ -103,26 +233,25 @@ pub(crate) fn open_ooxml_for_rewrite(
         }
         strip_sigs = true;
         warnings.push(MaskWarning::DigitalSignatureStripped);
-
-        if let Some(rels_entry) = find_zip_entry(&archive, "_rels/.rels") {
-            let rels_bytes = read_zip_entry_bytes(&archive, rels_entry)?;
-            let stripped = strip_digital_signature_from_root_rels(&rels_bytes)?;
-            modified_parts.insert(rels_entry.name.clone(), stripped);
-        }
-        if let Some(ct_entry) = find_zip_entry(&archive, "[Content_Types].xml") {
-            let ct_bytes = read_zip_entry_bytes(&archive, ct_entry)?;
-            let stripped = strip_digital_signature_from_content_types(&ct_bytes)?;
-            modified_parts.insert(ct_entry.name.clone(), stripped);
-        }
+        rels_entry_name = find_zip_entry(&archive, "_rels/.rels").map(|e| e.name.clone());
+        content_types_entry_name =
+            find_zip_entry(&archive, "[Content_Types].xml").map(|e| e.name.clone());
     }
 
-    Ok((source, archive, modified_parts, warnings, strip_sigs))
+    Ok(OpenedOoxmlArchive {
+        source,
+        archive,
+        warnings,
+        strip_sigs,
+        rels_entry_name,
+        content_types_entry_name,
+    })
 }
 
-pub(crate) fn read_zip_entry_bytes(
-    archive: &ZipArchive,
-    entry: &ZipEntryMeta,
-) -> RewriteResult<Vec<u8>> {
+pub(crate) fn open_zip_entry_streaming_reader<'a>(
+    archive: &'a ZipArchive,
+    entry: &'a ZipEntryMeta,
+) -> RewriteResult<impl io::BufRead + 'a> {
     if entry.is_encrypted {
         return abort_rewrite(MaskOutcome::UnsupportedEncryptedContainer);
     }
@@ -145,49 +274,83 @@ pub(crate) fn read_zip_entry_bytes(
     let reader = archive
         .open_quota_entry_reader(entry, 0, session, None, tripwire, None)
         .map_err(|e| Box::new(MaskOutcome::IoError(e.to_string())))?;
+    Ok(BufReader::new(reader.take(MAX_OOXML_PART_BYTES + 1)))
+}
+
+pub(crate) fn read_zip_entry_bytes_governed(
+    archive: &ZipArchive,
+    entry: &ZipEntryMeta,
+    governor: &MemoryGovernor,
+) -> RewriteResult<GovernedBytes> {
+    let initial_bytes = entry.uncompressed_size.max(4096);
+    let mut leases = vec![acquire_container_lease(governor, initial_bytes)?];
+    let mut leased_bytes = initial_bytes;
+    let mut reader = open_zip_entry_streaming_reader(archive, entry)?;
     let cap = usize::try_from(entry.uncompressed_size)
         .unwrap_or(0)
         .min(MAX_INITIAL_ZIP_CAP);
     let mut buf = Vec::with_capacity(cap);
-    reader
-        .take(MAX_OOXML_PART_BYTES + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| Box::new(MaskOutcome::IoError(e.to_string())))?;
-    if buf.len() as u64 > MAX_OOXML_PART_BYTES {
-        return abort_rewrite(MaskOutcome::IoError(format!(
-            "ZIP entry '{}' expanded beyond {} byte limit",
-            entry.name, MAX_OOXML_PART_BYTES
-        )));
+    let mut chunk = [0u8; 16 * 1024];
+
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let next_len = buf.len().saturating_add(n) as u64;
+                if next_len > MAX_OOXML_PART_BYTES {
+                    return abort_rewrite(MaskOutcome::IoError(format!(
+                        "ZIP entry '{}' expanded beyond {} byte limit",
+                        entry.name, MAX_OOXML_PART_BYTES
+                    )));
+                }
+                if next_len > leased_bytes {
+                    let extra = next_len - leased_bytes;
+                    leases.push(acquire_container_lease(governor, extra)?);
+                    leased_bytes = next_len;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(Box::new(MaskOutcome::IoError(e.to_string()))),
+        }
     }
-    Ok(buf)
+
+    Ok(GovernedBytes {
+        data: buf,
+        _leases: leases,
+    })
 }
 
-pub(crate) fn write_rewritten_zip(
-    source: &dyn RandomAccessSource,
+pub(crate) fn maybe_rewrite_signature_entry(
     archive: &ZipArchive,
-    temp_file: &mut File,
-    modified_parts: &BTreeMap<String, Vec<u8>>,
-    strip_sigs: bool,
-) -> RewriteResult<()> {
-    let mut zip_writer = ZipWriter::new(temp_file);
-    for entry in archive.entries() {
-        if strip_sigs && is_signature_entry(&entry.name) {
-            continue;
-        }
-        if let Some(new_bytes) = modified_parts.get(&entry.name) {
-            zip_writer
-                .write_deflated_bytes(&entry.name, Some(entry), new_bytes)
-                .map_err(|e| Box::new(MaskOutcome::IoError(e.to_string())))?;
-        } else {
-            zip_writer
-                .raw_copy_entry(source, entry)
-                .map_err(|e| Box::new(MaskOutcome::IoError(e.to_string())))?;
-        }
+    entry: &ZipEntryMeta,
+    opened: &OpenedOoxmlArchive,
+    sink: &mut OoxmlPartSink<'_>,
+    governor: &MemoryGovernor,
+) -> RewriteResult<bool> {
+    if !opened.strip_sigs {
+        return Ok(false);
     }
-    zip_writer
-        .finish()
-        .map_err(|e| Box::new(MaskOutcome::IoError(e.to_string())))?;
-    Ok(())
+    if is_signature_entry(&entry.name) {
+        return Ok(true);
+    }
+    if opened.rels_entry_name.as_deref() == Some(entry.name.as_str()) {
+        let _lease = acquire_streaming_part_lease(governor, entry)?;
+        let reader = open_zip_entry_streaming_reader(archive, entry)?;
+        sink.write_deflated_with(&entry.name, Some(entry), |out| {
+            filter_xml_elements_streaming(reader, out, is_digital_sig_rel)
+        })?;
+        return Ok(true);
+    }
+    if opened.content_types_entry_name.as_deref() == Some(entry.name.as_str()) {
+        let _lease = acquire_streaming_part_lease(governor, entry)?;
+        let reader = open_zip_entry_streaming_reader(archive, entry)?;
+        sink.write_deflated_with(&entry.name, Some(entry), |out| {
+            filter_xml_elements_streaming(reader, out, is_digital_sig_content_type)
+        })?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 pub(crate) fn clone_start_with_attrs(
@@ -269,10 +432,6 @@ fn is_digital_sig_rel(
     Ok(false)
 }
 
-fn strip_digital_signature_from_root_rels(xml_bytes: &[u8]) -> RewriteResult<Vec<u8>> {
-    filter_xml_elements(xml_bytes, is_digital_sig_rel)
-}
-
 fn is_digital_sig_content_type(
     tag: &BytesStart<'_>,
     dec: quick_xml::encoding::Decoder,
@@ -299,17 +458,17 @@ fn is_digital_sig_content_type(
     Ok(false)
 }
 
-fn strip_digital_signature_from_content_types(xml_bytes: &[u8]) -> RewriteResult<Vec<u8>> {
-    filter_xml_elements(xml_bytes, is_digital_sig_content_type)
-}
-
-fn filter_xml_elements<F>(xml_bytes: &[u8], mut should_strip: F) -> RewriteResult<Vec<u8>>
+fn filter_xml_elements_streaming<R: io::BufRead, W: Write, F>(
+    reader_in: R,
+    writer_out: W,
+    mut should_strip: F,
+) -> RewriteResult<()>
 where
     F: FnMut(&BytesStart<'_>, quick_xml::encoding::Decoder) -> RewriteResult<bool>,
 {
-    let mut reader = Reader::from_reader(BufReader::new(xml_bytes));
+    let mut reader = Reader::from_reader(reader_in);
     reader.config_mut().check_end_names = true;
-    let mut writer = Writer::new(Vec::with_capacity(xml_bytes.len()));
+    let mut writer = Writer::new(writer_out);
     let mut buf = Vec::with_capacity(1024);
     let mut skip_depth = 0usize;
 
@@ -362,5 +521,5 @@ where
             }
         }
     }
-    Ok(writer.into_inner())
+    Ok(())
 }

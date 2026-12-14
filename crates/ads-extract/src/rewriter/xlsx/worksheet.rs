@@ -1,8 +1,9 @@
 //! Worksheet cell (`inlineStr`) and `xl/sharedStrings.xml` slot-zeroing rewriters.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::BufReader;
+use std::io::{BufRead, Write};
 
+use ads_mem::{BufferLease, MemoryGovernor};
 use ads_reveal::{MaskOptions, MaskOutcome};
 use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::reader::Reader;
@@ -13,20 +14,45 @@ use crate::office::{find_zip_entry, resolve_xml_text_event};
 use crate::ooxml::{XlsxCellType, parse_cell_attrs, parse_row_attr};
 use crate::zip::ZipArchive;
 
-use super::super::ooxml_util::{clone_start_with_attrs, read_zip_entry_bytes};
+use super::super::ooxml_util::{
+    acquire_container_lease, acquire_streaming_part_lease, clone_start_with_attrs,
+    open_zip_entry_streaming_reader,
+};
 use super::super::{
     PreparedTarget, RewriteResult, abort_rewrite, apply_text_edits, assign_explicit_targets_in_text,
 };
 
-pub(super) fn load_shared_string_values(archive: &ZipArchive) -> RewriteResult<Vec<String>> {
+fn account_sst_bytes(
+    governor: &MemoryGovernor,
+    leases: &mut Vec<BufferLease>,
+    unleased_bytes: &mut u64,
+    add_bytes: u64,
+    flush: bool,
+) -> RewriteResult<()> {
+    *unleased_bytes = unleased_bytes.saturating_add(add_bytes);
+    if *unleased_bytes >= 16 * 1024 || (flush && *unleased_bytes > 0) {
+        leases.push(acquire_container_lease(governor, *unleased_bytes)?);
+        *unleased_bytes = 0;
+    }
+    Ok(())
+}
+
+pub(super) fn load_shared_string_values(
+    archive: &ZipArchive,
+    governor: &MemoryGovernor,
+) -> RewriteResult<(Vec<String>, Vec<BufferLease>)> {
     let Some(entry) = find_zip_entry(archive, "xl/sharedStrings.xml") else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     };
-    let bytes = read_zip_entry_bytes(archive, entry)?;
-    let mut xml = Reader::from_reader(BufReader::new(bytes.as_slice()));
+    let reader_lease = acquire_streaming_part_lease(governor, entry)?;
+    let reader_in = open_zip_entry_streaming_reader(archive, entry)?;
+    let mut xml = Reader::from_reader(reader_in);
     xml.config_mut().check_end_names = true;
 
     let mut out = Vec::new();
+    let mut leases = Vec::new();
+    let mut unleased_bytes = 0u64;
+    let slot_overhead = u64::try_from(std::mem::size_of::<String>()).unwrap_or(24);
     let mut buf = Vec::with_capacity(4096);
     let mut in_si = false;
     let mut in_t = false;
@@ -49,10 +75,24 @@ pub(super) fn load_shared_string_values(archive: &ZipArchive) -> RewriteResult<V
                 _ => {}
             },
             Ok(Event::Empty(ref e)) if e.local_name().as_ref() == b"si" => {
+                account_sst_bytes(
+                    governor,
+                    &mut leases,
+                    &mut unleased_bytes,
+                    slot_overhead,
+                    false,
+                )?;
                 out.push(String::new());
             }
             Ok(Event::End(ref e)) => match e.local_name().as_ref() {
                 b"si" if in_si => {
+                    account_sst_bytes(
+                        governor,
+                        &mut leases,
+                        &mut unleased_bytes,
+                        slot_overhead,
+                        false,
+                    )?;
                     out.push(std::mem::take(&mut cur));
                     in_si = false;
                     in_t = false;
@@ -69,6 +109,13 @@ pub(super) fn load_shared_string_values(archive: &ZipArchive) -> RewriteResult<V
                     && let Some(piece) = resolve_xml_text_event(&ev, xml.decoder())
                         .map_err(|e| Box::new(MaskOutcome::IoError(e.to_string())))?
                 {
+                    account_sst_bytes(
+                        governor,
+                        &mut leases,
+                        &mut unleased_bytes,
+                        piece.len() as u64,
+                        false,
+                    )?;
                     cur.push_str(&piece);
                 }
             }
@@ -76,7 +123,9 @@ pub(super) fn load_shared_string_values(archive: &ZipArchive) -> RewriteResult<V
             Err(e) => return abort_rewrite(MaskOutcome::IoError(e.to_string())),
         }
     }
-    Ok(out)
+    drop(reader_lease);
+    account_sst_bytes(governor, &mut leases, &mut unleased_bytes, 0, true)?;
+    Ok((out, leases))
 }
 
 #[derive(Default)]
@@ -201,13 +250,13 @@ fn handle_worksheet_passthrough_start(
     Ok(false)
 }
 
-fn handle_worksheet_passthrough_event(
+fn handle_worksheet_passthrough_event<W: Write>(
     st: &mut WorksheetScanState,
     ev: Event<'_>,
     dec: quick_xml::encoding::Decoder,
     sheet_cells: &BTreeMap<(u32, u32), Vec<usize>>,
     remaining_sst_refs: &mut HashMap<usize, usize>,
-    writer: &mut Writer<Vec<u8>>,
+    writer: &mut Writer<W>,
 ) -> RewriteResult<()> {
     match &ev {
         Event::Start(s) => {
@@ -263,8 +312,8 @@ fn handle_worksheet_passthrough_event(
     Ok(())
 }
 
-fn emit_rewritten_target_cell(
-    writer: &mut Writer<Vec<u8>>,
+fn emit_rewritten_target_cell<W: Write>(
+    writer: &mut Writer<W>,
     cell: CapturedTargetCell,
     prepared: &[PreparedTarget<'_>],
     sst_strings: &[String],
@@ -334,18 +383,20 @@ fn emit_rewritten_target_cell(
     Ok(edits.len())
 }
 
-pub(super) fn rewrite_worksheet_xml(
-    xml_bytes: &[u8],
+#[allow(clippy::too_many_arguments)]
+pub(super) fn rewrite_worksheet_xml_streaming<R: BufRead, W: Write>(
+    reader_in: R,
+    writer_out: W,
     sheet_cells: &BTreeMap<(u32, u32), Vec<usize>>,
     prepared: &[PreparedTarget<'_>],
     sst_strings: &[String],
     options: &MaskOptions<'_>,
     affected_sst_indices: &mut BTreeSet<usize>,
     remaining_sst_refs: &mut HashMap<usize, usize>,
-) -> RewriteResult<(Vec<u8>, usize)> {
-    let mut reader = Reader::from_reader(BufReader::new(xml_bytes));
+) -> RewriteResult<usize> {
+    let mut reader = Reader::from_reader(reader_in);
     reader.config_mut().check_end_names = true;
-    let mut writer = Writer::new(Vec::with_capacity(xml_bytes.len()));
+    let mut writer = Writer::new(writer_out);
     let mut buf = Vec::with_capacity(4096);
     let mut st = WorksheetScanState::default();
 
@@ -387,14 +438,18 @@ pub(super) fn rewrite_worksheet_xml(
         return abort_rewrite(MaskOutcome::AbortedSourceModified);
     }
 
-    Ok((writer.into_inner(), st.replaced_count))
+    writer
+        .into_inner()
+        .flush()
+        .map_err(|e| Box::new(MaskOutcome::IoError(e.to_string())))?;
+    Ok(st.replaced_count)
 }
 
-pub(super) fn count_sheet_sst_refs(
-    xml_bytes: &[u8],
+pub(super) fn count_sheet_sst_refs<R: BufRead>(
+    reader_in: R,
     remaining_sst_refs: &mut HashMap<usize, usize>,
 ) -> RewriteResult<()> {
-    let mut reader = Reader::from_reader(BufReader::new(xml_bytes));
+    let mut reader = Reader::from_reader(reader_in);
     reader.config_mut().check_end_names = true;
     let mut buf = Vec::with_capacity(4096);
     let mut in_sst_cell = false;
@@ -450,7 +505,7 @@ pub(super) fn count_sheet_sst_refs(
     Ok(())
 }
 
-fn write_empty_si(writer: &mut Writer<Vec<u8>>) -> RewriteResult<()> {
+fn write_empty_si<W: Write>(writer: &mut Writer<W>) -> RewriteResult<()> {
     for ev in [
         Event::Start(BytesStart::new("si")),
         Event::Empty(BytesStart::new("t")),
@@ -463,13 +518,14 @@ fn write_empty_si(writer: &mut Writer<Vec<u8>>) -> RewriteResult<()> {
     Ok(())
 }
 
-pub(super) fn zero_shared_string_slots(
-    xml_bytes: &[u8],
+pub(super) fn zero_shared_string_slots_streaming<R: BufRead, W: Write>(
+    reader_in: R,
+    writer_out: W,
     zero_indices: &BTreeSet<usize>,
-) -> RewriteResult<Vec<u8>> {
-    let mut reader = Reader::from_reader(BufReader::new(xml_bytes));
+) -> RewriteResult<()> {
+    let mut reader = Reader::from_reader(reader_in);
     reader.config_mut().check_end_names = true;
-    let mut writer = Writer::new(Vec::with_capacity(xml_bytes.len()));
+    let mut writer = Writer::new(writer_out);
     let mut buf = Vec::with_capacity(4096);
 
     let mut cur_idx = 0usize;
@@ -522,5 +578,9 @@ pub(super) fn zero_shared_string_slots(
             }
         }
     }
-    Ok(writer.into_inner())
+    writer
+        .into_inner()
+        .flush()
+        .map_err(|e| Box::new(MaskOutcome::IoError(e.to_string())))?;
+    Ok(())
 }

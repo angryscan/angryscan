@@ -53,7 +53,8 @@ pub use registry::{
 pub use resolver::FormatLocatorResolver;
 pub use rewriter::{
     CsvFormatRewriter, DocxFormatRewriter, XlsxFormatRewriter, default_mask_dispatcher,
-    register_format_rewriters,
+    default_mask_dispatcher_with_governor, register_format_rewriters,
+    register_format_rewriters_with_governor,
 };
 pub use source::{
     DEFAULT_SEQUENTIAL_REPLAY_CAP, ExtractInput, PROBE_HEAD_MAX_BYTES, ProbeInfo,

@@ -1189,6 +1189,76 @@ impl<W: io::Write + io::Seek> ZipWriter<W> {
         self.write_streaming_entry(name, meta, ZIP_METHOD_STORE, reserve_zip64, &mut cursor)
     }
 
+    /// Compresses bytes written into the provided streaming [`io::Write`] sink with Deflate
+    /// (`method = 8`), computes CRC-32 on the fly, and patches the Local File Header via `seek`.
+    pub fn write_deflated_with<F, E>(
+        &mut self,
+        name: &str,
+        meta: Option<&ZipEntryMeta>,
+        write_fn: F,
+    ) -> Result<(), E>
+    where
+        F: FnOnce(&mut dyn io::Write) -> Result<(), E>,
+        E: From<ExtractError>,
+    {
+        let _ = validate_entry_name_len(name).map_err(E::from)?;
+        let tmpl = EntryHeaderTemplate::from_meta(meta);
+        let lfh_offset = self
+            .writer
+            .stream_position()
+            .map_err(|e| E::from(ExtractError::from(e)))?;
+
+        let reserve_zip64_slot = true;
+        let initial_extra = build_lfh_extra_bytes(false, reserve_zip64_slot, 0, 0);
+        write_local_file_header(
+            &mut self.writer,
+            ZIP_VERSION_DEFAULT,
+            tmpl.flags,
+            ZIP_METHOD_DEFLATE,
+            tmpl.last_mod_time,
+            tmpl.last_mod_date,
+            0,
+            0,
+            0,
+            name.as_bytes(),
+            &initial_extra,
+            false,
+        )
+        .map_err(E::from)?;
+
+        let (crc32, uncompressed_size, compressed_size) = {
+            let mut sink = CrcDeflateWriter {
+                encoder: DeflateEncoder::new(
+                    CountingWriter::new(&mut self.writer),
+                    Compression::default(),
+                ),
+                crc: Crc::new(),
+                uncompressed_size: 0,
+            };
+            write_fn(&mut sink)?;
+            let crc32 = sink.crc.sum();
+            let uncompressed_size = sink.uncompressed_size;
+            let compressed_size = sink
+                .encoder
+                .finish()
+                .map_err(|e| E::from(ExtractError::from(e)))?
+                .bytes_written;
+            (crc32, uncompressed_size, compressed_size)
+        };
+
+        self.finalize_streaming_entry(
+            name,
+            &tmpl,
+            ZIP_METHOD_DEFLATE,
+            reserve_zip64_slot,
+            lfh_offset,
+            compressed_size,
+            uncompressed_size,
+            crc32,
+        )
+        .map_err(E::from)
+    }
+
     fn write_streaming_entry(
         &mut self,
         name: &str,
@@ -1219,6 +1289,30 @@ impl<W: io::Write + io::Seek> ZipWriter<W> {
 
         let (compressed_size, uncompressed_size, crc32) =
             stream_entry_payload(&mut self.writer, method, reader)?;
+        self.finalize_streaming_entry(
+            name,
+            &tmpl,
+            method,
+            reserve_zip64_slot,
+            lfh_offset,
+            compressed_size,
+            uncompressed_size,
+            crc32,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_streaming_entry(
+        &mut self,
+        name: &str,
+        tmpl: &EntryHeaderTemplate,
+        method: u16,
+        reserve_zip64_slot: bool,
+        lfh_offset: u64,
+        compressed_size: u64,
+        uncompressed_size: u64,
+        crc32: u32,
+    ) -> Result<(), ExtractError> {
         let end_pos = self.writer.stream_position()?;
 
         let needs_zip64 = self.force_zip64
@@ -1303,6 +1397,27 @@ impl<W: io::Write + io::Seek> ZipWriter<W> {
         )?;
         self.writer.flush()?;
         Ok(self.writer)
+    }
+}
+
+struct CrcDeflateWriter<'a, W: io::Write> {
+    encoder: DeflateEncoder<CountingWriter<&'a mut W>>,
+    crc: Crc,
+    uncompressed_size: u64,
+}
+
+impl<W: io::Write> io::Write for CrcDeflateWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.encoder.write(buf)?;
+        self.crc.update(&buf[..n]);
+        self.uncompressed_size = self
+            .uncompressed_size
+            .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.encoder.flush()
     }
 }
 
