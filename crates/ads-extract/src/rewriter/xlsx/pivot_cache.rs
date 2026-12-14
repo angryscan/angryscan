@@ -36,8 +36,8 @@ pub(super) fn scan_pivot_cache_olap_flags(
             continue;
         }
         if classify_xlsx_aux_part(&entry.name) == Some(XlsxAuxPartKind::PivotCacheDefinition) {
-            let _lease = acquire_streaming_part_lease(governor, entry)?;
             let reader_in = open_zip_entry_streaming_reader(archive, entry)?;
+            let _lease = acquire_streaming_part_lease(governor, entry)?;
             let is_olap = detect_olap_pivot_cache_streaming(reader_in)?;
             olap_by_def_lower.insert(entry.name.to_ascii_lowercase(), is_olap);
         }

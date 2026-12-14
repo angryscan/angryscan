@@ -252,6 +252,14 @@ pub(crate) fn open_zip_entry_streaming_reader<'a>(
     archive: &'a ZipArchive,
     entry: &'a ZipEntryMeta,
 ) -> RewriteResult<impl io::BufRead + 'a> {
+    open_zip_entry_streaming_reader_with_limit(archive, entry, MAX_OOXML_PART_BYTES)
+}
+
+fn open_zip_entry_streaming_reader_with_limit<'a>(
+    archive: &'a ZipArchive,
+    entry: &'a ZipEntryMeta,
+    max_part_bytes: u64,
+) -> RewriteResult<impl io::BufRead + 'a> {
     if entry.is_encrypted {
         return abort_rewrite(MaskOutcome::UnsupportedEncryptedContainer);
     }
@@ -261,20 +269,20 @@ pub(crate) fn open_zip_entry_streaming_reader<'a>(
             entry.name
         )));
     }
-    if entry.uncompressed_size > MAX_OOXML_PART_BYTES {
+    if entry.uncompressed_size > max_part_bytes {
         return abort_rewrite(MaskOutcome::IoError(format!(
             "ZIP entry '{}' declared uncompressed size {} exceeds {} byte limit",
-            entry.name, entry.uncompressed_size, MAX_OOXML_PART_BYTES
+            entry.name, entry.uncompressed_size, max_part_bytes
         )));
     }
-    let session = Arc::new(Mutex::new(
-        ContainerQuotaGuard::new(archive.limits()).session(),
-    ));
+    let mut limits = archive.limits();
+    limits.max_expanded_bytes = limits.max_expanded_bytes.min(max_part_bytes);
+    let session = Arc::new(Mutex::new(ContainerQuotaGuard::new(limits).session()));
     let tripwire = Arc::new(QuotaTripwire::default());
     let reader = archive
         .open_quota_entry_reader(entry, 0, session, None, tripwire, None)
         .map_err(|e| Box::new(MaskOutcome::IoError(e.to_string())))?;
-    Ok(BufReader::new(reader.take(MAX_OOXML_PART_BYTES + 1)))
+    Ok(BufReader::new(reader))
 }
 
 pub(crate) fn read_zip_entry_bytes_governed(
@@ -282,10 +290,10 @@ pub(crate) fn read_zip_entry_bytes_governed(
     entry: &ZipEntryMeta,
     governor: &MemoryGovernor,
 ) -> RewriteResult<GovernedBytes> {
+    let mut reader = open_zip_entry_streaming_reader(archive, entry)?;
     let initial_bytes = entry.uncompressed_size.max(4096);
     let mut leases = vec![acquire_container_lease(governor, initial_bytes)?];
     let mut leased_bytes = initial_bytes;
-    let mut reader = open_zip_entry_streaming_reader(archive, entry)?;
     let cap = usize::try_from(entry.uncompressed_size)
         .unwrap_or(0)
         .min(MAX_INITIAL_ZIP_CAP);
@@ -335,16 +343,16 @@ pub(crate) fn maybe_rewrite_signature_entry(
         return Ok(true);
     }
     if opened.rels_entry_name.as_deref() == Some(entry.name.as_str()) {
-        let _lease = acquire_streaming_part_lease(governor, entry)?;
         let reader = open_zip_entry_streaming_reader(archive, entry)?;
+        let _lease = acquire_streaming_part_lease(governor, entry)?;
         sink.write_deflated_with(&entry.name, Some(entry), |out| {
             filter_xml_elements_streaming(reader, out, is_digital_sig_rel)
         })?;
         return Ok(true);
     }
     if opened.content_types_entry_name.as_deref() == Some(entry.name.as_str()) {
-        let _lease = acquire_streaming_part_lease(governor, entry)?;
         let reader = open_zip_entry_streaming_reader(archive, entry)?;
+        let _lease = acquire_streaming_part_lease(governor, entry)?;
         sink.write_deflated_with(&entry.name, Some(entry), |out| {
             filter_xml_elements_streaming(reader, out, is_digital_sig_content_type)
         })?;
@@ -522,4 +530,76 @@ where
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    fn patch_declared_uncompressed_size(
+        zip_bytes: &mut [u8],
+        target_name: &str,
+        fake_uncomp_size: u32,
+    ) {
+        let name_bytes = target_name.as_bytes();
+        let mut i = 0;
+        while i + 30 <= zip_bytes.len() {
+            if &zip_bytes[i..i + 4] == b"PK\x03\x04" {
+                let nlen = u16::from_le_bytes([zip_bytes[i + 26], zip_bytes[i + 27]]) as usize;
+                if i + 30 + nlen <= zip_bytes.len()
+                    && &zip_bytes[i + 30..i + 30 + nlen] == name_bytes
+                {
+                    zip_bytes[i + 22..i + 26].copy_from_slice(&fake_uncomp_size.to_le_bytes());
+                }
+            } else if i + 46 <= zip_bytes.len() && &zip_bytes[i..i + 4] == b"PK\x01\x02" {
+                let nlen = u16::from_le_bytes([zip_bytes[i + 28], zip_bytes[i + 29]]) as usize;
+                if i + 46 + nlen <= zip_bytes.len()
+                    && &zip_bytes[i + 46..i + 46 + nlen] == name_bytes
+                {
+                    zip_bytes[i + 24..i + 28].copy_from_slice(&fake_uncomp_size.to_le_bytes());
+                }
+            }
+            i += 1;
+        }
+    }
+
+    #[test]
+    fn streaming_reader_errors_instead_of_truncating_when_stream_exceeds_part_limit() {
+        let mut xml = String::from("<root><item>ok</item></root>");
+        while xml.len() <= 8192 {
+            xml.push(' ');
+        }
+
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        writer
+            .write_deflated_bytes("xl/part.xml", None, xml.as_bytes())
+            .unwrap();
+        let mut zip_bytes = writer.finish().unwrap().into_inner();
+        patch_declared_uncompressed_size(&mut zip_bytes, "xl/part.xml", 512);
+
+        let source: Arc<dyn RandomAccessSource> = Arc::new(zip_bytes);
+        let archive = ZipArchive::open(source).unwrap();
+        let entry = archive.find_entry("xl/part.xml").unwrap();
+        assert_eq!(entry.uncompressed_size, 512);
+
+        let mut raw_reader = open_zip_entry_streaming_reader_with_limit(&archive, entry, 4096)
+            .expect("header size is under limit");
+        let mut raw_buf = Vec::new();
+        let raw_res = raw_reader.read_to_end(&mut raw_buf);
+        assert!(
+            raw_res.is_err(),
+            "expected io::Error when stream exceeds limit, got {raw_res:?}"
+        );
+
+        let reader = open_zip_entry_streaming_reader_with_limit(&archive, entry, 4096)
+            .expect("header size is under limit");
+        let mut out = Vec::new();
+        let res = filter_xml_elements_streaming(reader, &mut out, |_, _| Ok(false));
+        assert!(
+            matches!(&res, Err(err) if matches!(err.as_ref(), MaskOutcome::IoError(_))),
+            "expected MaskOutcome::IoError on oversized decompressed stream, got {res:?}"
+        );
+    }
 }

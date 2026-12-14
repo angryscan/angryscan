@@ -4265,3 +4265,110 @@ fn ooxml_rewriters_preserve_non_signature_directory_entries() {
             .is_some_and(|e| e.is_dir)
     );
 }
+
+fn patch_zip_entry_encrypted_and_size(
+    zip_bytes: &mut [u8],
+    target_name: &str,
+    fake_uncomp_size: u32,
+) {
+    let name_bytes = target_name.as_bytes();
+    let mut i = 0;
+    while i + 30 <= zip_bytes.len() {
+        if &zip_bytes[i..i + 4] == b"PK\x03\x04" {
+            let nlen = u16::from_le_bytes([zip_bytes[i + 26], zip_bytes[i + 27]]) as usize;
+            if i + 30 + nlen <= zip_bytes.len() && &zip_bytes[i + 30..i + 30 + nlen] == name_bytes {
+                let flags = u16::from_le_bytes([zip_bytes[i + 6], zip_bytes[i + 7]]) | 0x0001;
+                zip_bytes[i + 6..i + 8].copy_from_slice(&flags.to_le_bytes());
+                zip_bytes[i + 22..i + 26].copy_from_slice(&fake_uncomp_size.to_le_bytes());
+            }
+        } else if i + 46 <= zip_bytes.len() && &zip_bytes[i..i + 4] == b"PK\x01\x02" {
+            let nlen = u16::from_le_bytes([zip_bytes[i + 28], zip_bytes[i + 29]]) as usize;
+            if i + 46 + nlen <= zip_bytes.len() && &zip_bytes[i + 46..i + 46 + nlen] == name_bytes {
+                let flags = u16::from_le_bytes([zip_bytes[i + 8], zip_bytes[i + 9]]) | 0x0001;
+                zip_bytes[i + 8..i + 10].copy_from_slice(&flags.to_le_bytes());
+                zip_bytes[i + 24..i + 28].copy_from_slice(&fake_uncomp_size.to_le_bytes());
+            }
+        }
+        i += 1;
+    }
+}
+
+#[test]
+fn encrypted_aux_zip_entry_with_large_declared_size_returns_encrypted_before_quota() {
+    let dir = tempdir().unwrap();
+    let catalog = build_catalog();
+    let keys = SingleKeyStore::new();
+    let card = "4276-3800-1234-5679";
+    let h_card = value_hmac(&keys.key, &catalog, "global.payment.card", card);
+
+    let wb = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+    let wb_rels = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#;
+    let sheet1 = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>{card}</t></is></c></row></sheetData></worksheet>"#
+    );
+
+    let item_xlsx = MaskItem::new(
+        loc(vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("xl/worksheets/sheet1.xml"),
+            },
+            LocatorSegment::SpreadsheetCell {
+                sheet: String::from("Data"),
+                row: 1,
+                col: 1,
+            },
+        ]),
+        "global.payment.card",
+        keys.key_id,
+        h_card,
+    );
+
+    // 1. Streaming-lease path: encrypted xl/sharedStrings.xml with huge uncompressed_size under 16 KiB ContainerState.
+    let mut xlsx_sst = build_zip_bytes(&[
+        ("xl/workbook.xml", wb),
+        ("xl/_rels/workbook.xml.rels", wb_rels),
+        ("xl/sharedStrings.xml", b"<sst/>"),
+        ("xl/worksheets/sheet1.xml", sheet1.as_bytes()),
+    ]);
+    patch_zip_entry_encrypted_and_size(&mut xlsx_sst, "xl/sharedStrings.xml", 1024 * 1024);
+    let sst_path = dir.path().join("enc_sst.xlsx");
+    fs::write(&sst_path, &xlsx_sst).unwrap();
+
+    let gov_sst = tight_container_governor(16 * 1024);
+    let dispatcher_sst = default_mask_dispatcher_with_governor(Arc::clone(&gov_sst));
+    let outcome_sst = dispatcher_sst.mask_single(
+        &sst_path,
+        &item_xlsx,
+        &catalog,
+        &keys,
+        &MaskOptions::default(),
+    );
+    assert_eq!(outcome_sst, MaskOutcome::UnsupportedEncryptedContainer);
+    assert_eq!(gov_sst.pool_stats(PoolKind::ContainerState).used_bytes, 0);
+
+    // 2. Governed-bytes path: encrypted xl/comments1.xml with huge uncompressed_size under 16 KiB ContainerState.
+    let mut xlsx_comments = build_zip_bytes(&[
+        ("xl/workbook.xml", wb),
+        ("xl/_rels/workbook.xml.rels", wb_rels),
+        ("xl/worksheets/sheet1.xml", sheet1.as_bytes()),
+        ("xl/comments1.xml", b"<comments/>"),
+    ]);
+    patch_zip_entry_encrypted_and_size(&mut xlsx_comments, "xl/comments1.xml", 1024 * 1024);
+    let comments_path = dir.path().join("enc_comments.xlsx");
+    fs::write(&comments_path, &xlsx_comments).unwrap();
+
+    let gov_comments = tight_container_governor(16 * 1024);
+    let dispatcher_comments = default_mask_dispatcher_with_governor(Arc::clone(&gov_comments));
+    let outcome_comments = dispatcher_comments.mask_single(
+        &comments_path,
+        &item_xlsx,
+        &catalog,
+        &keys,
+        &MaskOptions::default(),
+    );
+    assert_eq!(outcome_comments, MaskOutcome::UnsupportedEncryptedContainer);
+    assert_eq!(
+        gov_comments.pool_stats(PoolKind::ContainerState).used_bytes,
+        0
+    );
+}

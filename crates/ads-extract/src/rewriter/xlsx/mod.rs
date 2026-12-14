@@ -400,8 +400,8 @@ fn process_xlsx_archive_entry<'e>(
     }
 
     if let Some(sheet_cells) = ctx.target_sheets_by_entry.get(&entry.name) {
-        let _lease = acquire_streaming_part_lease(ctx.governor, entry)?;
         let reader_in = open_zip_entry_streaming_reader(&ctx.opened.archive, entry)?;
+        let _lease = acquire_streaming_part_lease(ctx.governor, entry)?;
         ctx.sink
             .write_deflated_with(&entry.name, Some(entry), |out| {
                 *ctx.replaced_count += rewrite_worksheet_xml_streaming(
@@ -430,8 +430,8 @@ fn process_xlsx_archive_entry<'e>(
         && lower.starts_with("xl/worksheets/")
         && has_xml_ext(&entry.name)
     {
-        let lease = acquire_streaming_part_lease(ctx.governor, entry)?;
         let reader_in = open_zip_entry_streaming_reader(&ctx.opened.archive, entry)?;
+        let lease = acquire_streaming_part_lease(ctx.governor, entry)?;
         count_sheet_sst_refs(reader_in, ctx.remaining_sst_refs)?;
         drop(lease);
         return ctx.sink.raw_copy_entry(ctx.opened.source.as_ref(), entry);
@@ -576,8 +576,8 @@ fn finalize_deferred_sst_entry(
     if zero_ref_indices.is_empty() {
         sink.raw_copy_entry(source, sst_entry)?;
     } else {
-        let _lease = acquire_streaming_part_lease(governor, sst_entry)?;
         let reader_in = open_zip_entry_streaming_reader(archive, sst_entry)?;
+        let _lease = acquire_streaming_part_lease(governor, sst_entry)?;
         sink.write_deflated_with(&sst_entry.name, Some(sst_entry), |out| {
             zero_shared_string_slots_streaming(reader_in, out, &zero_ref_indices)
         })?;

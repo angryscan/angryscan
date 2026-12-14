@@ -44,8 +44,8 @@ pub(super) fn load_shared_string_values(
     let Some(entry) = find_zip_entry(archive, "xl/sharedStrings.xml") else {
         return Ok((Vec::new(), Vec::new()));
     };
-    let reader_lease = acquire_streaming_part_lease(governor, entry)?;
     let reader_in = open_zip_entry_streaming_reader(archive, entry)?;
+    let reader_lease = acquire_streaming_part_lease(governor, entry)?;
     let mut xml = Reader::from_reader(reader_in);
     xml.config_mut().check_end_names = true;
 
