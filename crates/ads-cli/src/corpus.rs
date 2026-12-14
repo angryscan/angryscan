@@ -9,10 +9,10 @@ use ads_detect::{
     DetectError, DetectionPlan, DetectionScratch, RecordField, ScanProfile,
     scan_record_with_profile, scan_text_with_profile,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Target medium in a JSONL corpus test case.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CorpusMedium {
     /// Unstructured text (`scan_text_with_profile`).
@@ -22,7 +22,7 @@ pub enum CorpusMedium {
 }
 
 /// Scan sensitivity profile in a JSONL corpus test case.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CorpusProfile {
     /// Balanced threshold profile (default).
@@ -30,6 +30,18 @@ pub enum CorpusProfile {
     Balanced,
     /// High-recall threshold profile.
     HighRecall,
+}
+
+/// Dataset split label in a JSONL corpus test case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CorpusSplit {
+    /// Training split.
+    Train,
+    /// Development / validation split.
+    Dev,
+    /// Held-out blind evaluation split.
+    Holdout,
 }
 
 impl From<CorpusProfile> for ScanProfile {
@@ -60,6 +72,12 @@ pub struct ExpectedFinding {
     /// Optional expected zero-based column index for `"record"` cases.
     #[serde(default)]
     pub field_index: Option<u32>,
+    /// Optional expected inclusive start byte offset.
+    #[serde(default)]
+    pub start: Option<usize>,
+    /// Optional expected exclusive end byte offset.
+    #[serde(default)]
+    pub end: Option<usize>,
 }
 
 /// Single JSONL corpus test case following `design.md` schema.
@@ -72,6 +90,15 @@ pub struct CorpusCase {
     /// Scan profile (`"balanced"` by default).
     #[serde(default)]
     pub profile: CorpusProfile,
+    /// Optional dataset split label (`"train"`, `"dev"`, or `"holdout"`).
+    #[serde(default)]
+    pub split: Option<CorpusSplit>,
+    /// Optional classification tags (for example `"tier1"`).
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Allows extra unmatched findings (other than `forbidden_detectors`) under strict-FP checks.
+    #[serde(default)]
+    pub allow_extra_findings: bool,
     /// Text payload for `"text"` medium.
     #[serde(default)]
     pub text: Option<String>,
@@ -83,6 +110,33 @@ pub struct CorpusCase {
     /// Detectors forbidden from reporting in this case.
     #[serde(default)]
     pub forbidden_detectors: Vec<String>,
+}
+
+impl CorpusCase {
+    /// Validates case-level invariants after JSONL deserialization.
+    pub fn validate(&self, file: &Path, line_no: usize) -> Result<(), String> {
+        for (idx, exp) in self.expected.iter().enumerate() {
+            match (exp.start, exp.end) {
+                (None, None) => {}
+                (Some(start), Some(end)) if start < end => {}
+                (Some(start), Some(end)) => {
+                    return Err(format!(
+                        "invalid expected[{idx}] span in {}:{line_no} (case '{}'): start ({start}) must be less than end ({end})",
+                        file.display(),
+                        self.id
+                    ));
+                }
+                (Some(_), None) | (None, Some(_)) => {
+                    return Err(format!(
+                        "invalid expected[{idx}] span in {}:{line_no} (case '{}'): both 'start' and 'end' must be specified together",
+                        file.display(),
+                        self.id
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Aggregated TP/FP/FN counts for a detector or summary row.
@@ -258,6 +312,7 @@ pub fn run_corpus(
             let line_no = line_idx + 1;
             let case: CorpusCase = serde_json::from_str(trimmed)
                 .map_err(|e| format!("invalid JSONL in {}:{line_no}: {e}", file.display()))?;
+            case.validate(&file, line_no)?;
             evaluate_case(plan, scratch, &file, line_no, &case, &mut report)
                 .map_err(|e| format!("scan error in {}: {e}", file.display()))?;
             report.cases_count += 1;
@@ -327,6 +382,23 @@ fn extract_finding_value<'a>(case: &'a CorpusCase, finding: &ads_detect::Finding
     }
 }
 
+fn format_fn_miss_details(exp: &ExpectedFinding) -> String {
+    match (exp.field_index, exp.start, exp.end) {
+        (Some(idx), Some(s), Some(e)) => format!(
+            "expected value '{}' in field_index={idx} (span={s}..{e}) not found",
+            exp.value
+        ),
+        (None, Some(s), Some(e)) => {
+            format!("expected value '{}' (span={s}..{e}) not found", exp.value)
+        }
+        (Some(idx), _, _) => format!(
+            "expected value '{}' in field_index={idx} not found",
+            exp.value
+        ),
+        (None, _, _) => format!("expected value '{}' not found", exp.value),
+    }
+}
+
 fn evaluate_case(
     plan: &DetectionPlan,
     scratch: &mut DetectionScratch,
@@ -343,11 +415,13 @@ fn evaluate_case(
         .collect();
     let mut matched_findings = vec![false; output.findings.len()];
 
-    let ordered_expected = case
-        .expected
-        .iter()
-        .filter(|exp| exp.field_index.is_some())
-        .chain(case.expected.iter().filter(|exp| exp.field_index.is_none()));
+    let mut ordered_expected: Vec<&ExpectedFinding> = case.expected.iter().collect();
+    ordered_expected.sort_by_key(|exp| {
+        std::cmp::Reverse((
+            exp.field_index.is_some(),
+            exp.start.is_some() && exp.end.is_some(),
+        ))
+    });
 
     for exp in ordered_expected {
         report.expected_detectors.insert(exp.detector_key.clone());
@@ -356,6 +430,11 @@ fn evaluate_case(
                 && f.detector_key == exp.detector_key
                 && !forbidden_set.contains(f.detector_key.as_str())
                 && exp.field_index.is_none_or(|idx| f.field_index == Some(idx))
+                && match (exp.start, exp.end) {
+                    (Some(s), Some(e)) => f.start == s && f.end == e,
+                    (None, None) => true,
+                    _ => false,
+                }
                 && extract_finding_value(case, f) == exp.value
         });
 
@@ -380,15 +459,7 @@ fn evaluate_case(
                 case_id: case.id.clone(),
                 kind: "FN",
                 detector_key: exp.detector_key.clone(),
-                details: match exp.field_index {
-                    Some(idx) => {
-                        format!(
-                            "expected value '{}' in field_index={idx} not found",
-                            exp.value
-                        )
-                    }
-                    None => format!("expected value '{}' not found", exp.value),
-                },
+                details: format_fn_miss_details(exp),
             });
         }
     }
@@ -432,4 +503,274 @@ fn evaluate_case(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use ads_detect::{DetectionPlan, DetectionScratch, PlanOptions, ScratchBudget};
+    use ads_pack::compiler::compile_pack_to_bytes;
+    use ads_pack::{Pack, PackLoadLimits, PackSourceKind, TrustStore};
+    use ed25519_dalek::SigningKey;
+    use tempfile::TempDir;
+
+    use super::{CorpusCase, CorpusMedium, CorpusProfile, CorpusSplit, run_corpus};
+
+    const TEST_INN_YAML: &str = r#"key: "ru.inn.12"
+version: "1.0.0"
+severity: "high"
+category: "pii"
+jurisdiction: "ru"
+tags: ["tax", "id"]
+pattern: '\d{12}'
+boundary: "Digit"
+normalizer: "DigitsOnly"
+normalizer_version: 1
+validators:
+  - "NotDegenerate"
+  - WeightedMod:
+      weights: [7, 2, 4, 10, 3, 5, 9, 4, 6, 8, 0, 0]
+      modulus: 11
+      secondary_mod: 10
+      check_digit_index: 10
+  - WeightedMod:
+      weights: [3, 7, 2, 4, 10, 3, 5, 9, 4, 6, 8, 0]
+      modulus: 11
+      secondary_mod: 10
+      check_digit_index: 11
+scoring:
+  prior: -1.5
+  report_threshold: 0.70
+  high_recall_threshold: 0.35
+  pattern_llr: 1.0
+  full_cell_llr: 3.8
+  field_weights:
+    inn: 4.5
+  field_token_weights:
+    inn: 4.5
+  context_weights:
+    инн: 4.5
+  left_ctx: 48
+  right_ctx: 48
+mask_default:
+  strategy: "KeepLast"
+  keep_first: 0
+  keep_last: 4
+  mask_char: "*"
+tests:
+  tp:
+    - text: "500100732259"
+      field: "inn"
+  fp:
+    - text: "500100732250"
+"#;
+
+    fn build_inn_plan(tmp: &TempDir) -> (DetectionPlan, DetectionScratch) {
+        let pack_dir = tmp.path().join("pack");
+        fs::create_dir_all(pack_dir.join("detectors")).unwrap();
+        fs::create_dir_all(pack_dir.join("locales")).unwrap();
+        fs::write(
+            pack_dir.join("pack.toml"),
+            "pack_id = \"ads.test.inn\"\npack_version = \"1.0.0\"\nmin_engine_abi = 1\n",
+        )
+        .unwrap();
+        fs::write(pack_dir.join("detectors/ru_inn_12.yaml"), TEST_INN_YAML).unwrap();
+        fs::write(
+            pack_dir.join("locales/en.ftl"),
+            "detector-ru-inn-12-name = INN 12\ndetector-ru-inn-12-description = Test INN 12\n",
+        )
+        .unwrap();
+        fs::write(
+            pack_dir.join("locales/ru.ftl"),
+            "detector-ru-inn-12-name = ИНН 12\ndetector-ru-inn-12-description = Тестовый ИНН 12\n",
+        )
+        .unwrap();
+
+        let signing_key = SigningKey::from_bytes(&[7u8; 32]);
+        let (bytes, _) = compile_pack_to_bytes(&pack_dir, None, &signing_key).unwrap();
+        let pack = Arc::new(
+            Pack::from_bytes_allow_untrusted(
+                &bytes,
+                &TrustStore::default(),
+                &PackLoadLimits::default(),
+            )
+            .unwrap(),
+        );
+        let plan = DetectionPlan::from_sources_with_options(
+            vec![(PackSourceKind::External, pack)],
+            &BTreeSet::new(),
+            &PlanOptions::default(),
+        )
+        .unwrap();
+        let scratch = DetectionScratch::new(&plan, ScratchBudget::default()).unwrap();
+        (plan, scratch)
+    }
+
+    #[test]
+    fn legacy_jsonl_without_new_fields_deserializes_with_defaults() {
+        let raw = r#"{"id":"legacy_1","medium":"text","text":"инн 500100732259","expected":[{"detector_key":"ru.inn.12","value":"500100732259"}]}"#;
+        let case: CorpusCase = serde_json::from_str(raw).unwrap();
+        assert_eq!(case.id, "legacy_1");
+        assert_eq!(case.medium, CorpusMedium::Text);
+        assert_eq!(case.profile, CorpusProfile::Balanced);
+        assert_eq!(case.split, None);
+        assert_eq!(case.tags, Vec::<String>::new());
+        assert!(!case.allow_extra_findings);
+        assert_eq!(case.expected.len(), 1);
+        assert_eq!(case.expected[0].start, None);
+        assert_eq!(case.expected[0].end, None);
+        case.validate(Path::new("legacy.jsonl"), 1).unwrap();
+    }
+
+    #[test]
+    fn extended_jsonl_parses_split_tags_allow_extra_and_span() {
+        for (split_str, expected_split) in [
+            ("train", CorpusSplit::Train),
+            ("dev", CorpusSplit::Dev),
+            ("holdout", CorpusSplit::Holdout),
+        ] {
+            let raw = format!(
+                r#"{{"id":"ext_{split_str}","medium":"text","split":"{split_str}","tags":["tier1","ru"],"allow_extra_findings":true,"text":"инн 500100732259","expected":[{{"detector_key":"ru.inn.12","value":"500100732259","start":7,"end":19}}]}}"#
+            );
+            let case: CorpusCase = serde_json::from_str(&raw).unwrap();
+            assert_eq!(case.split, Some(expected_split));
+            assert_eq!(case.tags, vec!["tier1".to_owned(), "ru".to_owned()]);
+            assert!(case.allow_extra_findings);
+            assert_eq!(case.expected[0].start, Some(7));
+            assert_eq!(case.expected[0].end, Some(19));
+            case.validate(Path::new("extended.jsonl"), 1).unwrap();
+        }
+    }
+
+    #[test]
+    fn validation_rejects_half_or_invalid_spans() {
+        let tmp = TempDir::new().unwrap();
+        let (plan, mut scratch) = build_inn_plan(&tmp);
+
+        let valid_line = r#"{"id":"ok_1","medium":"text","text":"инн 500100732259","expected":[{"detector_key":"ru.inn.12","value":"500100732259"}]}"#;
+        let bad_cases = [
+            (
+                "missing_end",
+                r#"{"id":"case_missing_end","medium":"text","text":"инн 500100732259","expected":[{"detector_key":"ru.inn.12","value":"500100732259","start":7}]}"#,
+            ),
+            (
+                "missing_start",
+                r#"{"id":"case_missing_start","medium":"text","text":"инн 500100732259","expected":[{"detector_key":"ru.inn.12","value":"500100732259","end":19}]}"#,
+            ),
+            (
+                "empty_span",
+                r#"{"id":"case_empty_span","medium":"text","text":"инн 500100732259","expected":[{"detector_key":"ru.inn.12","value":"500100732259","start":7,"end":7}]}"#,
+            ),
+            (
+                "inverted_span",
+                r#"{"id":"case_inverted_span","medium":"text","text":"инн 500100732259","expected":[{"detector_key":"ru.inn.12","value":"500100732259","start":19,"end":7}]}"#,
+            ),
+        ];
+
+        for (name, bad_line) in bad_cases {
+            let corpus_path = tmp.path().join(format!("{name}.jsonl"));
+            fs::write(&corpus_path, format!("{valid_line}\n{bad_line}\n")).unwrap();
+            let err = run_corpus(&plan, &mut scratch, &corpus_path)
+                .expect_err("invalid span must fail corpus validation");
+            let file_str = corpus_path.display().to_string();
+            assert!(
+                err.contains(&file_str),
+                "error '{err}' must contain path '{file_str}'"
+            );
+            assert!(
+                err.contains(":2"),
+                "error '{err}' must contain line number ':2'"
+            );
+            let expected_id = format!("case_{name}");
+            assert!(
+                err.contains(&expected_id),
+                "error '{err}' must contain case id '{expected_id}'"
+            );
+        }
+    }
+
+    #[test]
+    fn evaluate_case_requires_exact_span_when_provided() {
+        let tmp = TempDir::new().unwrap();
+        let (plan, mut scratch) = build_inn_plan(&tmp);
+
+        let exact_ok_path = tmp.path().join("exact_ok.jsonl");
+        fs::write(
+            &exact_ok_path,
+            concat!(
+                r#"{"id":"span_ok","medium":"text","text":"инн 500100732259","expected":[{"detector_key":"ru.inn.12","value":"500100732259","start":7,"end":19}]}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let ok_report = run_corpus(&plan, &mut scratch, &exact_ok_path).unwrap();
+        assert_eq!(ok_report.summary.tp, 1);
+        assert_eq!(ok_report.summary.fn_count, 0);
+        assert_eq!(ok_report.summary.fp, 0);
+        assert!(ok_report.is_pass());
+
+        let exact_miss_path = tmp.path().join("exact_miss.jsonl");
+        fs::write(
+            &exact_miss_path,
+            concat!(
+                r#"{"id":"span_wrong_offset","medium":"text","text":"инн 500100732259","expected":[{"detector_key":"ru.inn.12","value":"500100732259","start":0,"end":12}]}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let miss_report = run_corpus(&plan, &mut scratch, &exact_miss_path).unwrap();
+        assert_eq!(miss_report.summary.tp, 0);
+        assert_eq!(miss_report.summary.fn_count, 1);
+        assert_eq!(miss_report.summary.fp, 1);
+        assert!(!miss_report.is_pass());
+        assert_eq!(miss_report.misses.len(), 1);
+        assert_eq!(miss_report.misses[0].kind, "FN");
+        assert!(
+            miss_report.misses[0].details.contains("span=0..12"),
+            "FN details '{}' must include expected span=0..12",
+            miss_report.misses[0].details
+        );
+    }
+
+    #[test]
+    fn evaluate_case_matches_exact_span_before_wildcard_on_duplicate_values() {
+        let tmp = TempDir::new().unwrap();
+        let (plan, mut scratch) = build_inn_plan(&tmp);
+
+        let corpus_path = tmp.path().join("dup_spans.jsonl");
+        // "инн " = 7 bytes (0..7), first INN = 7..19, " и " = 4 bytes (19..23), second INN = 23..35.
+        // Wildcard expectation is listed BEFORE exact span targeting the first occurrence (7..19).
+        fs::write(
+            &corpus_path,
+            concat!(
+                r#"{"id":"dup_text_spans","medium":"text","text":"инн 500100732259 и 500100732259","expected":[{"detector_key":"ru.inn.12","value":"500100732259"},{"detector_key":"ru.inn.12","value":"500100732259","start":7,"end":19}]}"#,
+                "\n",
+                r#"{"id":"dup_record_spans","medium":"record","fields":[{"name":"inn","value":"500100732259 500100732259"}],"expected":[{"detector_key":"ru.inn.12","value":"500100732259","field_index":0},{"detector_key":"ru.inn.12","value":"500100732259","field_index":0,"start":0,"end":12}]}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        let report = run_corpus(&plan, &mut scratch, &corpus_path).unwrap();
+        assert_eq!(
+            report.summary.tp, 4,
+            "expected 4 TPs across both duplicate-span cases, misses={:?}",
+            report.misses
+        );
+        assert_eq!(
+            report.summary.fn_count, 0,
+            "expected FN == 0, misses={:?}",
+            report.misses
+        );
+        assert_eq!(
+            report.summary.fp, 0,
+            "expected FP == 0, misses={:?}",
+            report.misses
+        );
+        assert!(report.is_pass());
+    }
 }
