@@ -1,0 +1,30 @@
+[package]
+name = "ads-plugin-sdk"
+description = "Safe Rust SDK and FFI export macro for ADS_ABI_V1 (v1.1) native plugins."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[dependencies]
+ads-plugin = { version = "0.1.0", path = "../ads-plugin" }
+ads-types = { version = "0.1.0", path = "../ads-types" }
+ads-validate = { version = "0.1.0", path = "../ads-validate" }
+
+[dev-dependencies]
+ads-mem = { version = "0.1.0", path = "../ads-mem" }
+
+[lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"

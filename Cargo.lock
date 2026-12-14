@@ -317,6 +317,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ads-plugin-sdk"
+version = "0.1.0"
+dependencies = [
+ "ads-mem",
+ "ads-plugin",
+ "ads-types",
+ "ads-validate",
+]
+
+[[package]]
 name = "ads-reveal"
 version = "0.1.0"
 dependencies = [
