@@ -1042,7 +1042,7 @@ fn init_auto(
     })
 }
 
-fn load_and_verify_key_file(path: &Path) -> Result<LedgerMasterKey, KeyProviderError> {
+pub fn load_and_verify_key_file(path: &Path) -> Result<LedgerMasterKey, KeyProviderError> {
     let file = match File::open(path) {
         Ok(f) => f,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -1129,7 +1129,10 @@ fn parse_hex_key_str(raw: &str, path: &Path) -> Result<LedgerMasterKey, KeyProvi
 }
 
 #[cfg(unix)]
-fn check_key_file_permissions(path: &Path, meta: &fs::Metadata) -> Result<(), KeyProviderError> {
+pub(crate) fn check_key_file_permissions(
+    path: &Path,
+    meta: &fs::Metadata,
+) -> Result<(), KeyProviderError> {
     use std::os::unix::fs::PermissionsExt;
     let mode = meta.permissions().mode() & 0o777;
     if mode & 0o077 != 0 {
@@ -1142,7 +1145,10 @@ fn check_key_file_permissions(path: &Path, meta: &fs::Metadata) -> Result<(), Ke
 }
 
 #[cfg(windows)]
-fn check_key_file_permissions(path: &Path, _meta: &fs::Metadata) -> Result<(), KeyProviderError> {
+pub(crate) fn check_key_file_permissions(
+    path: &Path,
+    _meta: &fs::Metadata,
+) -> Result<(), KeyProviderError> {
     let current_sid = crate::windows_acl::current_user_sid()?;
     let dacl = crate::windows_acl::inspect_file_dacl(path)?;
     evaluate_windows_dacl(dacl.as_ref(), &current_sid).map_err(|err| match err {
@@ -1157,7 +1163,10 @@ fn check_key_file_permissions(path: &Path, _meta: &fs::Metadata) -> Result<(), K
 }
 
 #[cfg(not(any(unix, windows)))]
-fn check_key_file_permissions(_path: &Path, _meta: &fs::Metadata) -> Result<(), KeyProviderError> {
+pub(crate) fn check_key_file_permissions(
+    _path: &Path,
+    _meta: &fs::Metadata,
+) -> Result<(), KeyProviderError> {
     Ok(())
 }
 
@@ -1165,7 +1174,6 @@ fn write_atomic_restricted_file(target: &Path, contents: &[u8]) -> io::Result<()
     write_atomic_restricted_file_with_mode(target, ".ads_key_", contents, false)
 }
 
-#[allow(dead_code)]
 pub(crate) fn write_atomic_restricted_file_replace(
     target: &Path,
     prefix: &str,
