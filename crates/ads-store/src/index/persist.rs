@@ -1,11 +1,14 @@
 //! Atomic persistence and CRC32C-verified loading of `scans/<scan_ulid>/index/`.
 
-use std::fs;
-use std::io::Write;
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-use ads_sink::SinkError;
+use ads_sink::{DiscoveryStats, ScanSummary, SinkError};
+use ads_types::PluginFaultSummary;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
@@ -17,8 +20,26 @@ use crate::distinct::{persist_temp_file, sync_dir};
 /// Current schema version for `index/manifest.json`.
 pub const INDEX_MANIFEST_SCHEMA_VERSION: u32 = 1;
 
+/// Byte width of one `(object_id: u64 LE, wal_checkpoint_offset: u64 LE)` record in `index/object_dir.bin`.
+pub(crate) const OBJECT_DIR_ENTRY_BYTES: u64 = 16;
+
+/// Summary metadata persisted in `index/manifest.json` for O(1) lazy `open_readonly`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PersistedStoreSummary {
+    /// Complete scan summary at the time the index was persisted.
+    pub scan_summary: ScanSummary,
+    /// Optional discovery stats snapshot from `WalRecord::DiscoveryCheckpoint`.
+    pub discovery_stats: Option<DiscoveryStats>,
+    /// Total distinct `(value_hmac, detector_id)` entries from `distinct/index.bin` when finalized.
+    pub total_distinct_values: Option<u64>,
+    /// Deterministically aggregated plugin faults sorted by `plugin_id`.
+    pub plugin_faults: Vec<PluginFaultSummary>,
+    /// Number of `WalRecord::RemediationEvent` records persisted up to `wal_valid_len`.
+    pub remediation_count: u64,
+}
+
 /// Manifest metadata persisted atomically in `index/manifest.json` after all segment files.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IndexManifest {
     /// Schema version (`INDEX_MANIFEST_SCHEMA_VERSION = 1`).
     pub schema_version: u32,
@@ -40,13 +61,29 @@ pub struct IndexManifest {
     pub source_dict: Vec<String>,
     /// Interned category strings (`category_dict`).
     pub category_dict: Vec<String>,
+    /// Byte offset of the last valid WAL frame (`0` when no frames exist).
+    #[serde(default)]
+    pub last_frame_offset: u64,
+    /// CRC32C of the last valid WAL frame (`0` when no frames exist).
+    #[serde(default)]
+    pub last_frame_crc32c: u32,
+    /// CRC32C of `index/object_dir.bin` payload (`None` in legacy manifests).
+    #[serde(default)]
+    pub object_dir_crc32c: Option<u32>,
+    /// Persisted summary snapshot for O(1) lazy `open_readonly` (`None` in legacy manifests).
+    #[serde(default)]
+    pub persisted_summary: Option<PersistedStoreSummary>,
 }
 
-/// Atomically persists `snapshot` into `index_dir/` (`seg_*.bin`, `dir_registry.bin`, `manifest.json` last).
+/// Atomically persists `snapshot`, `object_dir.bin`, and `manifest.json` into `index_dir/`.
 pub(crate) fn save_index_to_dir(
     index_dir: &Path,
     snapshot: &IndexSnapshot,
     wal_valid_len: u64,
+    last_frame_offset: u64,
+    last_frame_crc32c: u32,
+    object_wal_offsets: &BTreeMap<u64, u64>,
+    persisted_summary: PersistedStoreSummary,
 ) -> Result<(), SinkError> {
     fs::create_dir_all(index_dir)?;
 
@@ -79,6 +116,8 @@ pub(crate) fn save_index_to_dir(
         .dir_registry
         .serialize_to_file_no_dir_sync(&dir_path)?;
 
+    let object_dir_crc32c = write_object_dir_atomic(index_dir, object_wal_offsets)?;
+
     let manifest = IndexManifest {
         schema_version: INDEX_MANIFEST_SCHEMA_VERSION,
         wal_valid_len,
@@ -90,9 +129,35 @@ pub(crate) fn save_index_to_dir(
         format_dict: snapshot.format_dict.as_slice().to_vec(),
         source_dict: snapshot.source_dict.as_slice().to_vec(),
         category_dict: snapshot.category_dict.as_slice().to_vec(),
+        last_frame_offset,
+        last_frame_crc32c,
+        object_dir_crc32c: Some(object_dir_crc32c),
+        persisted_summary: Some(persisted_summary),
     };
 
     write_manifest_atomic(index_dir, &manifest)
+}
+
+fn write_object_dir_atomic(
+    index_dir: &Path,
+    object_wal_offsets: &BTreeMap<u64, u64>,
+) -> Result<u32, SinkError> {
+    let tmp = NamedTempFile::new_in(index_dir)?;
+    let mut writer = BufWriter::with_capacity(64 * 1024, tmp);
+    let mut crc = 0u32;
+    let mut rec = [0u8; 16];
+    for (&object_id, &wal_offset) in object_wal_offsets {
+        rec[0..8].copy_from_slice(&object_id.to_le_bytes());
+        rec[8..16].copy_from_slice(&wal_offset.to_le_bytes());
+        crc = crc32c::crc32c_append(crc, &rec);
+        writer.write_all(&rec)?;
+    }
+    writer.flush()?;
+    let tmp = writer
+        .into_inner()
+        .map_err(|err| SinkError::Io(err.to_string()))?;
+    persist_temp_file(tmp, &index_dir.join("object_dir.bin"))?;
+    Ok(crc)
 }
 
 fn write_manifest_atomic(index_dir: &Path, manifest: &IndexManifest) -> Result<(), SinkError> {
@@ -104,12 +169,16 @@ fn write_manifest_atomic(index_dir: &Path, manifest: &IndexManifest) -> Result<(
     Ok(())
 }
 
-/// Updates `index/manifest.json` with `new_wal_valid_len` strictly when it exists, is valid,
+/// Updates `index/manifest.json` after `append_remediation_event` strictly when it exists, is valid,
 /// matches `INDEX_MANIFEST_SCHEMA_VERSION`, and its current `wal_valid_len == prev_wal_valid_len`.
-pub(crate) fn try_update_manifest_wal_valid_len(
+pub(crate) fn try_update_manifest_after_remediation(
     index_dir: &Path,
     prev_wal_valid_len: u64,
+    prev_last_frame_offset: u64,
+    prev_last_frame_crc32c: u32,
     new_wal_valid_len: u64,
+    new_last_frame_offset: u64,
+    new_last_frame_crc32c: u32,
 ) -> Result<(), SinkError> {
     let manifest_path = index_dir.join("manifest.json");
     if !manifest_path.is_file() {
@@ -126,8 +195,96 @@ pub(crate) fn try_update_manifest_wal_valid_len(
     {
         return Ok(());
     }
+    let has_tail_metadata = manifest.persisted_summary.is_some()
+        || manifest.last_frame_offset != 0
+        || manifest.last_frame_crc32c != 0;
+    if has_tail_metadata
+        && (manifest.last_frame_offset != prev_last_frame_offset
+            || manifest.last_frame_crc32c != prev_last_frame_crc32c)
+    {
+        return Ok(());
+    }
     manifest.wal_valid_len = new_wal_valid_len;
+    manifest.last_frame_offset = new_last_frame_offset;
+    manifest.last_frame_crc32c = new_last_frame_crc32c;
+    if let Some(summary) = manifest.persisted_summary.as_mut() {
+        summary.remediation_count = summary.remediation_count.saturating_add(1);
+    }
     write_manifest_atomic(index_dir, &manifest)
+}
+
+/// Reads and parses `index/manifest.json`, returning `None` if absent or invalid.
+pub(crate) fn read_manifest_from_dir(index_dir: &Path) -> Option<IndexManifest> {
+    let manifest_bytes = fs::read(index_dir.join("manifest.json")).ok()?;
+    let manifest: IndexManifest = serde_json::from_slice(&manifest_bytes).ok()?;
+    if manifest.schema_version != INDEX_MANIFEST_SCHEMA_VERSION {
+        return None;
+    }
+    Some(manifest)
+}
+
+/// Verifies `index/object_dir.bin` length (`expected_total_rows * 16`) and CRC32C in O(1) RAM.
+pub(crate) fn verify_object_dir_file(
+    object_dir_path: &Path,
+    expected_total_rows: u32,
+    expected_crc32c: u32,
+) -> bool {
+    let Ok(mut file) = File::open(object_dir_path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    let expected_len = u64::from(expected_total_rows) * OBJECT_DIR_ENTRY_BYTES;
+    if meta.len() != expected_len {
+        return false;
+    }
+    let mut crc = 0u32;
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => crc = crc32c::crc32c_append(crc, &buf[..n]),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
+    crc == expected_crc32c
+}
+
+/// Performs O(log N) binary search over `index/object_dir.bin` without loading it into RAM.
+pub(crate) fn lookup_object_wal_offset(
+    object_dir_path: &Path,
+    target_object_id: u64,
+) -> Result<Option<u64>, SinkError> {
+    let mut file = File::open(object_dir_path)?;
+    let file_len = file.metadata()?.len();
+    if file_len == 0 || file_len % OBJECT_DIR_ENTRY_BYTES != 0 {
+        return Ok(None);
+    }
+    let count = file_len / OBJECT_DIR_ENTRY_BYTES;
+    let mut lo = 0u64;
+    let mut hi = count;
+    let mut rec = [0u8; 16];
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        file.seek(SeekFrom::Start(mid * OBJECT_DIR_ENTRY_BYTES))?;
+        file.read_exact(&mut rec)?;
+        let obj_id = u64::from_le_bytes([
+            rec[0], rec[1], rec[2], rec[3], rec[4], rec[5], rec[6], rec[7],
+        ]);
+        match obj_id.cmp(&target_object_id) {
+            Ordering::Equal => {
+                let offset = u64::from_le_bytes([
+                    rec[8], rec[9], rec[10], rec[11], rec[12], rec[13], rec[14], rec[15],
+                ]);
+                return Ok(Some(offset));
+            }
+            Ordering::Less => lo = mid + 1,
+            Ordering::Greater => hi = mid,
+        }
+    }
+    Ok(None)
 }
 
 /// Attempts to load and CRC32C-verify `index/` without WAL replay.
@@ -138,11 +295,19 @@ pub(crate) fn try_load_index_from_dir(
     index_dir: &Path,
     expected_wal_valid_len: u64,
 ) -> Option<IndexSnapshot> {
-    let manifest_bytes = fs::read(index_dir.join("manifest.json")).ok()?;
-    let manifest: IndexManifest = serde_json::from_slice(&manifest_bytes).ok()?;
+    let manifest = read_manifest_from_dir(index_dir)?;
+    if manifest.wal_valid_len != expected_wal_valid_len {
+        return None;
+    }
+    load_snapshot_from_manifest(index_dir, &manifest)
+}
 
+/// Loads and CRC32C-verifies `IndexSnapshot` from an already-validated [`IndexManifest`].
+pub(crate) fn load_snapshot_from_manifest(
+    index_dir: &Path,
+    manifest: &IndexManifest,
+) -> Option<IndexSnapshot> {
     if manifest.schema_version != INDEX_MANIFEST_SCHEMA_VERSION
-        || manifest.wal_valid_len != expected_wal_valid_len
         || manifest.segment_crcs.len() != manifest.segment_count
         || manifest.segment_rows.len() != manifest.segment_count
     {
@@ -154,9 +319,9 @@ pub(crate) fn try_load_index_from_dir(
         return None;
     }
 
-    let format_dict = Arc::new(StringDict::from_vec(manifest.format_dict).ok()?);
-    let source_dict = Arc::new(StringDict::from_vec(manifest.source_dict).ok()?);
-    let category_dict = Arc::new(StringDict::from_vec(manifest.category_dict).ok()?);
+    let format_dict = Arc::new(StringDict::from_vec(manifest.format_dict.clone()).ok()?);
+    let source_dict = Arc::new(StringDict::from_vec(manifest.source_dict.clone()).ok()?);
+    let category_dict = Arc::new(StringDict::from_vec(manifest.category_dict.clone()).ok()?);
 
     let (dir_registry, dir_crc) =
         DirRegistry::deserialize_from_file(&index_dir.join("dir_registry.bin")).ok()?;

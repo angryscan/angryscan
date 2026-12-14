@@ -27,8 +27,8 @@ pub use distinct::{
 };
 pub use index::{
     DirCounters, DirNode, DirRegistry, FrozenSegment, INDEX_MANIFEST_SCHEMA_VERSION, IndexManifest,
-    IndexSnapshot, IndexedRowRef, LIVE_PUBLISH_INTERVAL, SEGMENT_CAPACITY, StringDict,
-    UNSET_DICT_ID,
+    IndexSnapshot, IndexedRowRef, LIVE_PUBLISH_INTERVAL, PersistedStoreSummary, SEGMENT_CAPACITY,
+    StringDict, UNSET_DICT_ID,
 };
 pub use meta::{
     DEFAULT_DISTINCT_SPILL_THRESHOLD_BYTES, DetectorManifestEntry, SCAN_META_SCHEMA_VERSION,
@@ -37,6 +37,7 @@ pub use meta::{
 pub use occ::{OCC_TARGET_FRAME_BYTES, OccFrameRef, OccSegmentReader, OccSegmentWriter};
 pub use store::{ScanStore, StoreWorkerWriter};
 pub use wal::{
-    MAX_WAL_FRAME_BYTES, RemediationEvent, WAL_MAGIC, WalReader, WalRecord, WalReplay, WalWriter,
-    replay_wal_and_truncate, replay_wal_readonly,
+    MAX_WAL_FRAME_BYTES, RemediationEvent, WAL_MAGIC, WalReader, WalRecord, WalReplay,
+    WalStreamSummary, WalWriter, read_wal_record_at, replay_wal_and_truncate, replay_wal_readonly,
+    stream_wal_readonly,
 };

@@ -17,7 +17,7 @@ use crate::meta::DetectorManifestEntry;
 use crate::wal::WalRecord;
 
 pub use dir_registry::{DirCounters, DirNode, DirRegistry};
-pub use persist::{INDEX_MANIFEST_SCHEMA_VERSION, IndexManifest};
+pub use persist::{INDEX_MANIFEST_SCHEMA_VERSION, IndexManifest, PersistedStoreSummary};
 pub use segment::{FrozenSegment, IndexedRowRef, SEGMENT_CAPACITY, StringDict, UNSET_DICT_ID};
 
 use segment::SegmentBuilder;
@@ -172,15 +172,28 @@ impl LiveIndexBuilder {
         detector_manifest: &[DetectorManifestEntry],
     ) -> Result<Self, SinkError> {
         let mut builder = Self::new(detector_manifest)?;
-        let mut seen_objects = HashSet::new();
+        let mut seen_indexed_objects = HashSet::new();
         for record in records {
-            if let WalRecord::ObjectCheckpoint { summary, .. } = record
-                && seen_objects.insert(summary.object_id)
-            {
-                let _ = builder.push_object(summary)?;
-            }
+            builder.apply_wal_record(record, &mut seen_indexed_objects)?;
         }
         Ok(builder)
+    }
+
+    pub(crate) fn apply_wal_record(
+        &mut self,
+        record: &WalRecord,
+        seen_indexed_objects: &mut HashSet<u64>,
+    ) -> Result<(), SinkError> {
+        if let WalRecord::ObjectCheckpoint { summary, .. } = record {
+            if summary.status.is_indexed() {
+                if seen_indexed_objects.insert(summary.object_id) {
+                    let _ = self.push_object(summary)?;
+                }
+            } else if !seen_indexed_objects.contains(&summary.object_id) {
+                let _ = self.push_object(summary)?;
+            }
+        }
+        Ok(())
     }
 
     /// Validates that `summary` can be pushed without exceeding dictionary or segment limits.

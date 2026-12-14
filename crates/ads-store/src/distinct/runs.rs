@@ -386,8 +386,9 @@ pub(crate) fn recover_runs_for_previous_epoch(
             WalRecord::StateTransition {
                 state: ScanLifecycleState::Paused { epoch },
                 ..
-            } if *epoch == prev_epoch => {
+            } if current_epoch == prev_epoch && *epoch == prev_epoch => {
                 paused_in_prev_epoch = true;
+                commit_after_pause_in_prev_epoch = false;
             }
             WalRecord::ObjectCheckpoint { .. }
                 if current_epoch == prev_epoch && paused_in_prev_epoch =>
@@ -498,4 +499,180 @@ fn flush_recovery_partitions(
         *spill_seq = spill_seq.saturating_add(1);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use ads_sink::{FindingRecord, ObjectScanSummary, ObjectStatus};
+    use ads_types::{
+        DetectorId, FindingFlags, Hmac256, Locator, MaskedPreview, Normalizer, Severity,
+    };
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::occ::{
+        OccSegmentReader, OccSegmentWriter, build_decoder_dictionary, build_encoder_dictionary,
+    };
+
+    fn make_occ_finding(object_id: u64, tag: u8) -> FindingRecord {
+        FindingRecord {
+            object_id,
+            detector_id: DetectorId(0),
+            severity: Severity::High,
+            flags: FindingFlags::EMPTY,
+            value_hmac: Hmac256([tag; 32]),
+            masked_preview: MaskedPreview::new(format!("****{tag:02x}")),
+            locator: Locator::file_byte_range(format!("file:///obj_{object_id}.txt"), 0, 8),
+            confidence_bp: 9500,
+            detector_key: String::from("ru.inn.12"),
+            normalizer: Normalizer::DigitsOnly,
+            normalizer_version: 1,
+            raw_value: None,
+            sanitized_context: None,
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn recover_runs_for_previous_epoch_ignores_spurious_pause_in_earlier_epoch_and_resets_on_later_pause()
+     {
+        let tmp = TempDir::new().expect("tempdir");
+        let occ_dir = tmp.path().join("occ");
+        let runs_dir = tmp.path().join("runs");
+        fs::create_dir_all(&occ_dir).expect("mkdir occ");
+        fs::create_dir_all(&runs_dir).expect("mkdir runs");
+
+        let enc = build_encoder_dictionary();
+        let dec = build_decoder_dictionary();
+        let mut writer = OccSegmentWriter::new(&occ_dir, 1, 0, &enc).expect("occ writer");
+        let (fref, _) = writer
+            .write_frame(&[make_occ_finding(10, 0x33)])
+            .expect("write occ")
+            .expect("frame");
+        writer.sync().expect("sync occ");
+        drop(writer);
+
+        let occ_reader = OccSegmentReader::with_dictionary(&occ_dir, dec);
+
+        let mut summary = ObjectScanSummary::new(10, "file:///ep1.txt", ObjectStatus::Affected);
+        summary.occurrence_count = 1;
+        summary.detector_ids = vec![DetectorId(0)];
+
+        // Case 1: Spurious Paused { epoch: 1 } while current_epoch == 0, followed by Resumed { epoch: 1 }
+        // and ObjectCheckpoint in epoch 1 without a real Paused { epoch: 1 }.
+        // Recovery MUST rebuild runs/ for epoch 1 (must NOT treat epoch 1 as cleanly paused).
+        let wal_spurious = vec![
+            WalRecord::StateTransition {
+                state: ScanLifecycleState::Running,
+                timestamp_ns: 1,
+            },
+            WalRecord::StateTransition {
+                state: ScanLifecycleState::Paused { epoch: 1 },
+                timestamp_ns: 2,
+            },
+            WalRecord::StateTransition {
+                state: ScanLifecycleState::Resumed { epoch: 1 },
+                timestamp_ns: 3,
+            },
+            WalRecord::ObjectCheckpoint {
+                summary: summary.clone(),
+                occ_refs: vec![fref],
+            },
+        ];
+        // Pre-seed a stale e1 run file to verify recovery removes it and creates a recovered run.
+        let stale_run = runs_dir.join("p00_e1_w0.run");
+        fs::write(&stale_run, b"stale").expect("write stale");
+
+        recover_runs_for_previous_epoch(
+            1,
+            &runs_dir,
+            &occ_reader,
+            &wal_spurious,
+            &RuntimeState::default(),
+        )
+        .expect("recover runs case 1");
+        assert!(
+            !stale_run.exists(),
+            "spurious Paused in epoch 0 must not suppress epoch 1 recovery"
+        );
+        let recovered_files: Vec<_> = fs::read_dir(&runs_dir)
+            .expect("read runs")
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            recovered_files.iter().any(|n| n.contains("_e1_recovered")),
+            "expected recovered run for epoch 1, found: {recovered_files:?}"
+        );
+
+        // Case 1b: Spurious Paused { epoch: 1 } in epoch 0 with no ObjectCheckpoint in epoch 1
+        // must still clean stale epoch 1 runs (not treat epoch 1 as cleanly paused).
+        cleanup_runs_dir(&runs_dir).expect("cleanup");
+        let stale_run_b = runs_dir.join("p00_e1_w0.run");
+        fs::write(&stale_run_b, b"stale-b").expect("write stale-b");
+        let wal_spurious_no_ckpt = vec![
+            WalRecord::StateTransition {
+                state: ScanLifecycleState::Running,
+                timestamp_ns: 1,
+            },
+            WalRecord::StateTransition {
+                state: ScanLifecycleState::Paused { epoch: 1 },
+                timestamp_ns: 2,
+            },
+            WalRecord::StateTransition {
+                state: ScanLifecycleState::Resumed { epoch: 1 },
+                timestamp_ns: 3,
+            },
+        ];
+        recover_runs_for_previous_epoch(
+            1,
+            &runs_dir,
+            &occ_reader,
+            &wal_spurious_no_ckpt,
+            &RuntimeState::default(),
+        )
+        .expect("recover runs case 1b");
+        assert!(
+            !stale_run_b.exists(),
+            "spurious Paused in epoch 0 must not preserve stale epoch 1 runs"
+        );
+
+        // Case 2: In epoch 1, Paused { epoch: 1 } -> ObjectCheckpoint -> second Paused { epoch: 1 }.
+        // The second Paused { epoch: 1 } resets commit_after_pause_in_prev_epoch = false, so
+        // runs/ is treated as cleanly paused and preserved untouched.
+        cleanup_runs_dir(&runs_dir).expect("cleanup");
+        let sentinel_run = runs_dir.join("p00_e1_w0.run");
+        fs::write(&sentinel_run, b"keep-me").expect("write sentinel");
+        let wal_repaused = vec![
+            WalRecord::StateTransition {
+                state: ScanLifecycleState::Resumed { epoch: 1 },
+                timestamp_ns: 10,
+            },
+            WalRecord::StateTransition {
+                state: ScanLifecycleState::Paused { epoch: 1 },
+                timestamp_ns: 11,
+            },
+            WalRecord::ObjectCheckpoint {
+                summary,
+                occ_refs: vec![fref],
+            },
+            WalRecord::StateTransition {
+                state: ScanLifecycleState::Paused { epoch: 1 },
+                timestamp_ns: 12,
+            },
+        ];
+        recover_runs_for_previous_epoch(
+            1,
+            &runs_dir,
+            &occ_reader,
+            &wal_repaused,
+            &RuntimeState::default(),
+        )
+        .expect("recover runs case 2");
+        assert_eq!(
+            fs::read(&sentinel_run).expect("read sentinel"),
+            b"keep-me",
+            "second Paused in prev_epoch must reset commit_after_pause_in_prev_epoch and preserve runs/"
+        );
+    }
 }

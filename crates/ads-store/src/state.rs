@@ -9,17 +9,17 @@ use std::sync::{Arc, Mutex};
 
 use ads_mem::{MemoryGovernor, PoolError};
 use ads_sink::{
-    BaselineObjectEntry, DiscoveryStats, GiantFileCheckpoint, IncrementalBaseline,
-    ObjectScanSummary, ResumeState, ScanLifecycleState, SinkError, SourceCheckpoint,
-    TelemetryTracker,
+    CountBytes, DiscoveryStats, GiantFileCheckpoint, ObjectScanSummary, ObjectStatus, ResumeState,
+    ScanLifecycleState, ScanProgressSnapshot, ScanSummary, SinkError, SourceCheckpoint,
+    TelemetryTracker, compute_byte_progress_ratio,
 };
 use ads_types::PluginFaultSummary;
 use arc_swap::ArcSwap;
 use fs4::fs_std::FileExt;
 use zstd::dict::EncoderDictionary;
 
-use crate::distinct::WorkerDistinctState;
-use crate::index::persist::save_index_to_dir;
+use crate::distinct::{WorkerDistinctState, read_distinct_index};
+use crate::index::persist::{PersistedStoreSummary, save_index_to_dir};
 use crate::index::{IndexSnapshot, LiveIndexBuilder};
 use crate::meta::ScanMeta;
 use crate::occ::{OccFrameRef, OccSegmentReader};
@@ -37,6 +37,8 @@ pub(crate) struct RuntimeState {
     pub(crate) completed_objects: BTreeMap<u64, ObjectScanSummary>,
     pub(crate) completed_uri_to_id: BTreeMap<String, u64>,
     pub(crate) object_occ_refs: BTreeMap<u64, Vec<OccFrameRef>>,
+    pub(crate) object_wal_offsets: BTreeMap<u64, u64>,
+    pub(crate) clean_counts: CountBytes,
     pub(crate) committed_giant: BTreeMap<String, (GiantFileCheckpoint, Vec<OccFrameRef>)>,
     pub(crate) pending_giant: BTreeMap<String, PendingGiantEntry>,
     pub(crate) source_checkpoints: BTreeMap<String, SourceCheckpoint>,
@@ -55,42 +57,15 @@ pub(crate) struct RuntimeState {
 }
 
 impl RuntimeState {
-    pub(crate) fn from_wal_records(records: Vec<WalRecord>) -> Self {
-        let mut state = Self::default();
-        let mut current_epoch = 0u32;
-
-        for record in records {
-            state.apply_wal_record(record, &mut current_epoch);
-        }
-
-        // Unpaused giant checkpoints in the latest epoch are uncommitted on crash.
-        state.pending_giant.clear();
-
-        for (cp, refs) in state.committed_giant.values() {
-            state.next_object_id = state.next_object_id.max(cp.object_id.saturating_add(1));
-            state.staged_occ_refs.insert(cp.object_id, refs.clone());
-        }
-
-        state
-    }
-
-    fn apply_wal_record(&mut self, record: WalRecord, current_epoch: &mut u32) {
+    pub(crate) fn apply_wal_record_at(
+        &mut self,
+        record: WalRecord,
+        frame_offset: u64,
+        current_epoch: &mut u32,
+    ) {
         match record {
             WalRecord::ObjectCheckpoint { summary, occ_refs } => {
-                self.committed_giant.remove(&summary.uri);
-                self.pending_giant.remove(&summary.uri);
-                self.next_object_id = self.next_object_id.max(summary.object_id.saturating_add(1));
-                if !self.completed_objects.contains_key(&summary.object_id) {
-                    self.assign_row_id(&summary);
-                }
-                let valid_gen = self.discard_generation(summary.object_id);
-                self.committed_generations
-                    .insert(summary.object_id, valid_gen);
-                self.completed_uri_to_id
-                    .insert(summary.uri.clone(), summary.object_id);
-                self.object_occ_refs.insert(summary.object_id, occ_refs);
-                self.completed_objects.insert(summary.object_id, summary);
-                self.object_checkpoint_count = self.object_checkpoint_count.saturating_add(1);
+                self.apply_object_checkpoint_at(summary, occ_refs, frame_offset);
             }
             WalRecord::GiantFileCheckpoint {
                 checkpoint,
@@ -175,6 +150,45 @@ impl RuntimeState {
         }
     }
 
+    fn apply_object_checkpoint_at(
+        &mut self,
+        summary: ObjectScanSummary,
+        occ_refs: Vec<OccFrameRef>,
+        frame_offset: u64,
+    ) {
+        self.staged_occ_refs.remove(&summary.object_id);
+        self.committed_giant.remove(&summary.uri);
+        self.pending_giant.remove(&summary.uri);
+        self.next_object_id = self.next_object_id.max(summary.object_id.saturating_add(1));
+        self.object_checkpoint_count = self.object_checkpoint_count.saturating_add(1);
+        if summary.status.is_indexed() {
+            if !self.completed_objects.contains_key(&summary.object_id) {
+                self.assign_row_id(&summary);
+            }
+            let valid_gen = self.discard_generation(summary.object_id);
+            self.committed_generations
+                .insert(summary.object_id, valid_gen);
+            self.completed_uri_to_id
+                .insert(summary.uri.clone(), summary.object_id);
+            self.object_occ_refs.insert(summary.object_id, occ_refs);
+            self.object_wal_offsets
+                .insert(summary.object_id, frame_offset);
+            self.completed_objects.insert(summary.object_id, summary);
+        } else if !self.completed_objects.contains_key(&summary.object_id) {
+            self.clean_counts.add(summary.total_bytes);
+        }
+    }
+
+    pub(crate) fn finalize_wal_replay(&mut self) {
+        // Unpaused giant checkpoints in the latest epoch are uncommitted on crash.
+        self.pending_giant.clear();
+
+        for (cp, refs) in self.committed_giant.values() {
+            self.next_object_id = self.next_object_id.max(cp.object_id.saturating_add(1));
+            self.staged_occ_refs.insert(cp.object_id, refs.clone());
+        }
+    }
+
     pub(crate) fn promote_paused_giant(&mut self, paused_epoch: u32) {
         let pending = std::mem::take(&mut self.pending_giant);
         for (uri, entry) in pending {
@@ -237,7 +251,8 @@ impl RuntimeState {
         &self,
         summary: &ObjectScanSummary,
     ) -> Result<(), SinkError> {
-        if !self.completed_objects.contains_key(&summary.object_id)
+        if summary.status.is_indexed()
+            && !self.completed_objects.contains_key(&summary.object_id)
             && let Some(builder) = self.live_index.as_ref()
         {
             builder.validate_push_object(summary)?;
@@ -249,33 +264,48 @@ impl RuntimeState {
         &mut self,
         summary: ObjectScanSummary,
         occ_refs: Vec<OccFrameRef>,
+        wal_offset: u64,
     ) -> Result<bool, SinkError> {
-        let is_new_object = !self.completed_objects.contains_key(&summary.object_id);
-        let should_publish = if is_new_object {
-            if let Some(builder) = self.live_index.as_mut() {
-                builder.push_object(&summary)?
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        if is_new_object {
-            self.assign_row_id(&summary);
-        }
         self.staged_occ_refs.remove(&summary.object_id);
         self.committed_giant.remove(&summary.uri);
         self.pending_giant.remove(&summary.uri);
         self.next_object_id = self.next_object_id.max(summary.object_id.saturating_add(1));
-        let valid_gen = self.discard_generation(summary.object_id);
-        self.committed_generations
-            .insert(summary.object_id, valid_gen);
-        self.completed_uri_to_id
-            .insert(summary.uri.clone(), summary.object_id);
-        self.object_occ_refs.insert(summary.object_id, occ_refs);
-        self.completed_objects.insert(summary.object_id, summary);
         self.object_checkpoint_count = self.object_checkpoint_count.saturating_add(1);
-        Ok(should_publish)
+
+        if summary.status.is_indexed() {
+            let is_new_object = !self.completed_objects.contains_key(&summary.object_id);
+            let should_publish = if is_new_object {
+                if let Some(builder) = self.live_index.as_mut() {
+                    builder.push_object(&summary)?
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if is_new_object {
+                self.assign_row_id(&summary);
+            }
+            let valid_gen = self.discard_generation(summary.object_id);
+            self.committed_generations
+                .insert(summary.object_id, valid_gen);
+            self.completed_uri_to_id
+                .insert(summary.uri.clone(), summary.object_id);
+            self.object_occ_refs.insert(summary.object_id, occ_refs);
+            self.object_wal_offsets
+                .insert(summary.object_id, wal_offset);
+            self.completed_objects.insert(summary.object_id, summary);
+            Ok(should_publish)
+        } else if !self.completed_objects.contains_key(&summary.object_id) {
+            self.clean_counts.add(summary.total_bytes);
+            if let Some(builder) = self.live_index.as_mut() {
+                builder.push_object(&summary)
+            } else {
+                Ok(false)
+            }
+        } else {
+            Ok(false)
+        }
     }
 
     pub(crate) fn build_resume_state(&self, meta: &ScanMeta) -> ResumeState {
@@ -306,29 +336,112 @@ impl RuntimeState {
             next_object_id,
         }
     }
+}
 
-    pub(crate) fn build_incremental_baseline(&self, meta: &ScanMeta) -> IncrementalBaseline {
-        let mut entries = BTreeMap::new();
-        for (uri, object_id) in &self.completed_uri_to_id {
-            if let Some(summary) = self.completed_objects.get(object_id)
-                && let Some(fp) = &summary.source_fingerprint
-            {
-                entries.insert(
-                    uri.clone(),
-                    BaselineObjectEntry {
-                        source_fingerprint: fp.clone(),
-                        object_flags: summary.object_flags,
-                        status: summary.status,
-                    },
-                );
+pub(crate) struct ObjectAggregateCounts {
+    pub(crate) affected_objects: u64,
+    pub(crate) clean_objects: u64,
+    pub(crate) skipped_objects: u64,
+    pub(crate) errored_objects: u64,
+    pub(crate) total_occurrences: u64,
+    pub(crate) completed_scanned: CountBytes,
+    pub(crate) skipped_during_scan: CountBytes,
+    pub(crate) errored_during_scan: CountBytes,
+}
+
+pub(crate) fn collect_object_counts(runtime: &RuntimeState) -> ObjectAggregateCounts {
+    let mut counts = ObjectAggregateCounts {
+        affected_objects: 0,
+        clean_objects: runtime.clean_counts.count,
+        skipped_objects: 0,
+        errored_objects: 0,
+        total_occurrences: 0,
+        completed_scanned: runtime.clean_counts,
+        skipped_during_scan: CountBytes::ZERO,
+        errored_during_scan: CountBytes::ZERO,
+    };
+
+    for object_id in runtime.completed_uri_to_id.values() {
+        if let Some(summary) = runtime.completed_objects.get(object_id) {
+            match summary.status {
+                ObjectStatus::Affected => {
+                    counts.affected_objects = counts.affected_objects.saturating_add(1);
+                    counts.completed_scanned.add(summary.total_bytes);
+                }
+                ObjectStatus::Clean => {
+                    counts.clean_objects = counts.clean_objects.saturating_add(1);
+                    counts.completed_scanned.add(summary.total_bytes);
+                }
+                ObjectStatus::Skipped => {
+                    counts.skipped_objects = counts.skipped_objects.saturating_add(1);
+                    counts.skipped_during_scan.add(summary.total_bytes);
+                }
+                ObjectStatus::Errored => {
+                    counts.errored_objects = counts.errored_objects.saturating_add(1);
+                    counts.errored_during_scan.add(summary.total_bytes);
+                }
             }
+            counts.total_occurrences = counts
+                .total_occurrences
+                .saturating_add(summary.occurrence_count);
         }
+    }
 
-        IncrementalBaseline {
-            plan_fingerprint: meta.plan_fingerprint,
-            baseline_started_at_ns: meta.started_at_ns,
-            entries,
-        }
+    counts
+}
+
+pub(crate) fn build_scan_summary_from_runtime(
+    lifecycle_status: ScanLifecycleState,
+    snapshot: &ScanProgressSnapshot,
+    runtime: &RuntimeState,
+    prefer_telemetry_if_non_default: bool,
+) -> ScanSummary {
+    let counts = collect_object_counts(runtime);
+    let plugin_faults: Vec<PluginFaultSummary> = runtime.plugin_faults.values().cloned().collect();
+
+    let (stats, byte_progress_ratio) =
+        if prefer_telemetry_if_non_default && snapshot.stats != DiscoveryStats::default() {
+            (snapshot.stats, snapshot.byte_progress_ratio)
+        } else {
+            let mut restored = runtime.discovery_stats.unwrap_or_else(|| DiscoveryStats {
+                discovery_finished: matches!(lifecycle_status, ScanLifecycleState::Completed),
+                ..DiscoveryStats::default()
+            });
+            if restored.completed_scanned.count < counts.completed_scanned.count {
+                restored.completed_scanned = counts.completed_scanned;
+            }
+            if restored.skipped_during_scan.count < counts.skipped_during_scan.count {
+                restored.skipped_during_scan = counts.skipped_during_scan;
+            }
+            if restored.errored_during_scan.count < counts.errored_during_scan.count {
+                restored.errored_during_scan = counts.errored_during_scan;
+            }
+            let terminal = restored
+                .completed_scanned
+                .saturating_add(restored.skipped_during_scan)
+                .saturating_add(restored.errored_during_scan);
+            if restored.selected_for_scan.count < terminal.count {
+                restored.selected_for_scan = terminal;
+            }
+            let min_discovered = restored
+                .selected_for_scan
+                .saturating_add(restored.skipped_pre_scan);
+            if restored.discovered_total.count < min_discovered.count {
+                restored.discovered_total = min_discovered;
+            }
+            let ratio = compute_byte_progress_ratio(&restored, &[]);
+            (restored, ratio)
+        };
+
+    ScanSummary {
+        stats,
+        affected_objects: counts.affected_objects,
+        clean_objects: counts.clean_objects,
+        skipped_objects: counts.skipped_objects,
+        errored_objects: counts.errored_objects,
+        total_occurrences: counts.total_occurrences,
+        plugin_faults,
+        byte_progress_ratio,
     }
 }
 
@@ -436,12 +549,15 @@ pub(crate) struct StoreInner {
     pub(crate) index_dir: PathBuf,
     pub(crate) wal_path: PathBuf,
     pub(crate) readonly: bool,
+    pub(crate) lazy_readonly: bool,
     pub(crate) loaded_index_from_disk: bool,
     pub(crate) closed: AtomicBool,
     pub(crate) discard_seq: AtomicU64,
     pub(crate) run_seq: AtomicU64,
     pub(crate) distinct_spill_threshold_bytes: usize,
+    pub(crate) wal_valid_len: u64,
     pub(crate) wal_truncated_bytes: u64,
+    pub(crate) persisted_summary: Option<PersistedStoreSummary>,
     pub(crate) governor: Arc<MemoryGovernor>,
     pub(crate) telemetry: Arc<TelemetryTracker>,
     pub(crate) encoder_dict: Arc<EncoderDictionary<'static>>,
@@ -549,7 +665,28 @@ impl StoreInner {
             .index_io_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (snap, wal_valid_len, prev) = {
+        let lifecycle_status = self
+            .meta
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .status;
+        let total_distinct_values = if matches!(lifecycle_status, ScanLifecycleState::Completed) {
+            read_distinct_index(&self.distinct_dir)
+                .ok()
+                .map(|summary| summary.total_distinct_values)
+        } else {
+            None
+        };
+
+        let (
+            snap,
+            wal_valid_len,
+            last_frame_offset,
+            last_frame_crc32c,
+            object_wal_offsets,
+            persisted_summary,
+            prev,
+        ) = {
             let mut runtime = self
                 .runtime
                 .lock()
@@ -558,6 +695,8 @@ impl StoreInner {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let wal_valid_len = wal.valid_len();
+            let last_frame_offset = wal.last_frame_offset();
+            let last_frame_crc32c = wal.last_frame_crc32c();
 
             let (snap, prev) = if let Some(builder) = runtime.live_index.as_mut() {
                 if builder.is_dirty() || self.live_index.load().generation == 0 {
@@ -570,10 +709,96 @@ impl StoreInner {
             } else {
                 (self.live_index.load_full(), None)
             };
-            (snap, wal_valid_len, prev)
+
+            let default_snapshot = ScanProgressSnapshot::default();
+            let scan_summary = build_scan_summary_from_runtime(
+                lifecycle_status,
+                &default_snapshot,
+                &runtime,
+                false,
+            );
+            let persisted_summary = PersistedStoreSummary {
+                discovery_stats: runtime.discovery_stats,
+                total_distinct_values,
+                plugin_faults: scan_summary.plugin_faults.clone(),
+                remediation_count: u64::try_from(runtime.remediation_events.len())
+                    .unwrap_or(u64::MAX),
+                scan_summary,
+            };
+            let object_wal_offsets = runtime.object_wal_offsets.clone();
+            (
+                snap,
+                wal_valid_len,
+                last_frame_offset,
+                last_frame_crc32c,
+                object_wal_offsets,
+                persisted_summary,
+                prev,
+            )
         };
         drop(prev);
 
-        save_index_to_dir(&self.index_dir, &snap, wal_valid_len)
+        save_index_to_dir(
+            &self.index_dir,
+            &snap,
+            wal_valid_len,
+            last_frame_offset,
+            last_frame_crc32c,
+            &object_wal_offsets,
+            persisted_summary,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ads_sink::{ObjectScanSummary, ObjectStatus};
+    use ads_types::{DetectorId, Severity};
+
+    use super::*;
+
+    #[test]
+    fn clean_objects_are_not_retained_in_runtime_state_collections() {
+        let mut runtime = RuntimeState {
+            live_index: Some(LiveIndexBuilder::new(&[]).expect("builder")),
+            ..RuntimeState::default()
+        };
+
+        for id in 1..=1_000u64 {
+            let mut clean = ObjectScanSummary::new(
+                id,
+                format!("file:///clean/dir/file_{id}.txt"),
+                ObjectStatus::Clean,
+            );
+            clean.total_bytes = 128;
+            clean.scanned_bytes = 128;
+            let _ = runtime
+                .commit_object_with_refs(clean, Vec::new(), id * 100)
+                .expect("commit clean");
+        }
+
+        let mut affected =
+            ObjectScanSummary::new(1_001, "file:///dirty/hit.txt", ObjectStatus::Affected);
+        affected.total_bytes = 256;
+        affected.scanned_bytes = 256;
+        affected.detector_ids = vec![DetectorId(0)];
+        affected.max_severity = Some(Severity::High);
+        affected.occurrence_count = 1;
+        let _ = runtime
+            .commit_object_with_refs(affected, Vec::new(), 999_999)
+            .expect("commit affected");
+
+        assert_eq!(runtime.completed_objects.len(), 1);
+        assert_eq!(runtime.completed_uri_to_id.len(), 1);
+        assert_eq!(runtime.object_occ_refs.len(), 1);
+        assert_eq!(runtime.object_wal_offsets.len(), 1);
+        assert_eq!(runtime.object_wal_offsets.get(&1_001), Some(&999_999));
+        assert_eq!(runtime.committed_generations.len(), 1);
+        assert_eq!(runtime.object_row_ids.len(), 1);
+        assert_eq!(runtime.row_id_to_object_id.len(), 1);
+        assert_eq!(runtime.clean_counts.count, 1_000);
+        assert_eq!(runtime.clean_counts.bytes, 128_000);
+        assert_eq!(runtime.object_checkpoint_count, 1_001);
+        assert_eq!(runtime.next_object_id, 1_002);
     }
 }
