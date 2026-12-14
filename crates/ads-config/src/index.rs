@@ -1,12 +1,13 @@
 //! `scans/index.json` registry with cross-process `fs4` locking, auto-rebuild, and orphan cleanup.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
 use std::path::Path;
 
 use ads_sink::ScanLifecycleState;
-use ads_types::ReadPlan;
+use ads_types::{ReadPlan, sanitize_uri};
 use fs4::fs_std::FileExt;
 use serde::{Deserialize, Serialize};
 
@@ -75,7 +76,7 @@ impl Default for ScanIndex {
 /// Summary of files removed by [`crate::WorkspaceStore::cleanup_orphaned_temp_files`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CleanupReport {
-    /// Count of orphaned `.tmp*` files deleted across config/packs/profiles/jobs/scans directories.
+    /// Count of orphaned `.tmp*` files deleted across config/packs/profiles/jobs/connections/secrets/scans directories.
     pub removed_temp_files: usize,
     /// Count of orphaned spill/merge files deleted inside `Completed` scan `runs/` directories.
     pub removed_run_files: usize,
@@ -102,11 +103,19 @@ struct ScanMetaSnapshot {
     targets: Vec<String>,
 }
 
+fn sanitize_targets(targets: &mut [String]) {
+    for target in targets {
+        if let Cow::Owned(sanitized) = sanitize_uri(target) {
+            *target = sanitized;
+        }
+    }
+}
+
 impl ScanIndexEntry {
     /// Parses a [`ScanIndexEntry`] directly from a `scans/<ulid>/meta.json` file.
     pub fn from_meta_file(meta_path: &Path) -> Result<Self, ConfigError> {
         let bytes = fs::read(meta_path).map_err(|err| ConfigError::io(meta_path, err))?;
-        let meta: ScanMetaSnapshot =
+        let mut meta: ScanMetaSnapshot =
             serde_json::from_slice(&bytes).map_err(|err| ConfigError::JsonParse {
                 path: Some(meta_path.to_path_buf()),
                 message: err.to_string(),
@@ -119,6 +128,7 @@ impl ScanIndexEntry {
             });
         }
         validate_safe_id(&meta.scan_ulid)?;
+        sanitize_targets(&mut meta.targets);
         Ok(Self {
             scan_ulid: meta.scan_ulid,
             started_at_ns: meta.started_at_ns,
@@ -140,29 +150,58 @@ struct FileLockGuard {
 }
 
 impl FileLockGuard {
-    fn open_lock_file(lock_path: &Path) -> Result<File, ConfigError> {
-        if let Some(parent) = lock_path.parent() {
-            fs::create_dir_all(parent).map_err(|err| ConfigError::io(parent, err))?;
+    fn open_lock_file_with_mode(lock_path: &Path, restricted: bool) -> Result<File, ConfigError> {
+        if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if restricted {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    fs::DirBuilder::new()
+                        .recursive(true)
+                        .mode(0o700)
+                        .create(parent)
+                        .map_err(|err| ConfigError::io(parent, err))?;
+                }
+                #[cfg(not(unix))]
+                {
+                    fs::create_dir_all(parent).map_err(|err| ConfigError::io(parent, err))?;
+                }
+            } else {
+                fs::create_dir_all(parent).map_err(|err| ConfigError::io(parent, err))?;
+            }
         }
-        OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(lock_path)
+        let mut opts = OpenOptions::new();
+        opts.create(true).read(true).write(true).truncate(false);
+        #[cfg(unix)]
+        if restricted {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(lock_path)
             .map_err(|err| ConfigError::io(lock_path, err))
     }
 
     fn acquire_shared(lock_path: &Path) -> Result<Self, ConfigError> {
-        let file = Self::open_lock_file(lock_path)?;
+        let file = Self::open_lock_file_with_mode(lock_path, false)?;
         FileExt::lock_shared(&file).map_err(|err| ConfigError::io(lock_path, err))?;
         Ok(Self { file })
     }
 
-    fn acquire_exclusive(lock_path: &Path) -> Result<Self, ConfigError> {
-        let file = Self::open_lock_file(lock_path)?;
+    fn acquire_exclusive_with_mode(
+        lock_path: &Path,
+        restricted: bool,
+    ) -> Result<Self, ConfigError> {
+        let file = Self::open_lock_file_with_mode(lock_path, restricted)?;
         FileExt::lock_exclusive(&file).map_err(|err| ConfigError::io(lock_path, err))?;
         Ok(Self { file })
+    }
+
+    fn acquire_exclusive(lock_path: &Path) -> Result<Self, ConfigError> {
+        Self::acquire_exclusive_with_mode(lock_path, false)
+    }
+
+    fn acquire_exclusive_restricted(lock_path: &Path) -> Result<Self, ConfigError> {
+        Self::acquire_exclusive_with_mode(lock_path, true)
     }
 }
 
@@ -193,9 +232,10 @@ pub(crate) fn load_or_rebuild_index(paths: &WorkspacePaths) -> Result<ScanIndex,
 
 pub(crate) fn upsert_scan_entry(
     paths: &WorkspacePaths,
-    entry: ScanIndexEntry,
+    mut entry: ScanIndexEntry,
 ) -> Result<(), ConfigError> {
     validate_safe_id(&entry.scan_ulid)?;
+    sanitize_targets(&mut entry.targets);
     let lock_path = paths.scan_index_lock_file();
     let index_path = paths.scan_index_file();
     let _exclusive = FileLockGuard::acquire_exclusive(&lock_path)?;
@@ -257,8 +297,16 @@ pub(crate) fn cleanup_orphaned_temp_files(
         paths.packs_dir(),
         paths.profiles_dir(),
         paths.jobs_dir(),
+        paths.connections_dir(),
     ] {
         report.removed_temp_files += remove_temp_files_in_dir(&dir)?;
+    }
+
+    let secrets_dir = paths.secrets_dir();
+    if is_real_dir(&secrets_dir) {
+        let _exclusive =
+            FileLockGuard::acquire_exclusive_restricted(&paths.secret_vault_lock_file())?;
+        report.removed_temp_files += remove_temp_files_in_dir(&secrets_dir)?;
     }
 
     let scans_dir = paths.scans_dir();
@@ -357,6 +405,8 @@ fn is_hidden_entry(name: &std::ffi::OsStr) -> bool {
 fn is_orphan_temp_filename(name: &str) -> bool {
     name != ".index.lock"
         && name != ".wal.lock"
+        && name != ".vault.lock"
+        && name != "vault.enc"
         && (name.starts_with(".tmp")
             || Path::new(name)
                 .extension()

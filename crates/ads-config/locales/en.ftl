@@ -23,6 +23,13 @@ cli-error-pack-invalid-signature = Pack signature verification failed at { $path
 cli-error-no-packs-found = No .adspack files were found in configured pack locations.
 cli-error-missing-passphrase = Passphrase key provider requires a runtime passphrase.
 cli-error-workspace-init = Failed to initialize workspace: { $reason }
+cli-error-credential-required = Credential required: { $reason }
+cli-error-plaintext-secret = Plaintext secret rejected: { $reason }
+cli-error-ephemeral-vault = Secret vault mutations in secrets/vault.enc are forbidden when using an ephemeral key.
+cli-error-vault-key-mismatch = Master key mismatch for secrets/vault.enc; configure the matching master key or rotate the vault.
+cli-error-secret-not-found = Secret '{ $key }' was not found in secrets/vault.enc.
+cli-error-connection-not-found = Connection profile '{ $id }' was not found.
+cli-error-connector-not-installed = Connector '{ $plugin_id }' required by connection '{ $connection_id }' is not installed.
 
 # Scan lifecycle statuses
 scan-status-running = Running

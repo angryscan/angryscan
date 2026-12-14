@@ -1,11 +1,12 @@
 //! Immutable per-scan specification (`scans/<ulid>/scan_spec.json`) for resume fidelity.
 
+use std::borrow::Cow;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use ads_sink::ScanTrigger;
-use ads_types::ReadPlan;
+use ads_types::{ReadPlan, sanitize_uri};
 use serde::{Deserialize, Serialize};
 
 use crate::atomic::write_json_atomic;
@@ -118,6 +119,20 @@ impl ScanSpec {
     /// Validates `schema_version` and atomically writes this specification to `path`.
     pub fn write_atomic(&self, path: &Path) -> Result<(), ConfigError> {
         validate_schema_version(self.schema_version, Some(path))?;
+        if let ScanSpecSource::Custom { targets } = &self.source {
+            let mut sanitized_targets: Option<Vec<String>> = None;
+            for (idx, target) in targets.iter().enumerate() {
+                if let Cow::Owned(redacted) = sanitize_uri(target) {
+                    let buf = sanitized_targets.get_or_insert_with(|| targets.clone());
+                    buf[idx] = redacted;
+                }
+            }
+            if let Some(targets) = sanitized_targets {
+                let mut sanitized = self.clone();
+                sanitized.source = ScanSpecSource::Custom { targets };
+                return write_json_atomic(path, &sanitized);
+            }
+        }
         write_json_atomic(path, self)
     }
 

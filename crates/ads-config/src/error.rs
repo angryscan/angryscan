@@ -68,6 +68,20 @@ pub enum ConfigError {
     },
     /// Passphrase key provider mode was configured without supplying a runtime passphrase.
     MissingPassphrase,
+    /// Plaintext secret or embedded URI/DSN credentials were found where only a typed reference is allowed.
+    PlaintextSecretRejected {
+        /// Configuration field or dot-path where the plaintext secret appeared.
+        field: String,
+        /// Safe diagnostic explanation without echoing the secret value.
+        reason: String,
+    },
+    /// Typed [`crate::SecretRef`] string had an invalid scheme target or syntax.
+    InvalidSecretRef {
+        /// Rejected reference string (must already carry a known scheme prefix).
+        raw: String,
+        /// Reason the secret reference was rejected.
+        reason: String,
+    },
     /// `.adspack` loading or Ed25519 trust verification failed.
     Pack {
         /// Associated `.adspack` file path, if applicable.
@@ -158,6 +172,12 @@ impl fmt::Display for ConfigError {
             }
             Self::MissingPassphrase => {
                 f.write_str("passphrase key provider requires a runtime passphrase")
+            }
+            Self::PlaintextSecretRejected { field, reason } => {
+                write!(f, "plaintext secret rejected in '{field}': {reason}")
+            }
+            Self::InvalidSecretRef { raw, reason } => {
+                write!(f, "invalid secret reference '{raw}': {reason}")
             }
             Self::Pack {
                 path: Some(path),

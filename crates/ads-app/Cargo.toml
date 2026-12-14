@@ -18,6 +18,7 @@ ads-flow = { version = "0.1.0", path = "../ads-flow" }
 ads-mask = { version = "0.1.0", path = "../ads-mask" }
 ads-mem = { version = "0.1.0", path = "../ads-mem" }
 ads-pack = { version = "0.1.0", path = "../ads-pack", default-features = false }
+ads-plugin = { version = "0.1.0", path = "../ads-plugin" }
 ads-reveal = { version = "0.1.0", path = "../ads-reveal" }
 ads-sink = { version = "0.1.0", path = "../ads-sink" }
 ads-store = { version = "0.1.0", path = "../ads-store" }

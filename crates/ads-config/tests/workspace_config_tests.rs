@@ -7,12 +7,13 @@ use std::thread;
 use std::time::Duration;
 
 use ads_config::{
-    CONFIG_SCHEMA_VERSION, ConfigError, JobConfig, KeyProviderSetting, MaskConfig,
-    MemoryProfileSetting, ReadPlanSetting, SCAN_INDEX_SCHEMA_VERSION, SCAN_META_SCHEMA_VERSION,
-    SCAN_SPEC_FILE_NAME, SCAN_SPEC_SCHEMA_VERSION, ScanIndexEntry, ScanPackSnapshot,
-    ScanProfileConfig, ScanProfileSetting, ScanSpec, ScanSpecSource, ScanTrigger, TargetPlatform,
-    TrustConfig, UserSigBoundarySetting, UserSignatureConfig, WorkspaceConfig, WorkspaceMode,
-    WorkspacePaths, WorkspaceStore, expand_tilde_with, validate_safe_id,
+    CONFIG_SCHEMA_VERSION, ConfigError, ConnectionConfig, JobConfig, KeyProviderSetting,
+    MaskConfig, MemoryProfileSetting, ReadPlanSetting, SCAN_INDEX_SCHEMA_VERSION,
+    SCAN_META_SCHEMA_VERSION, SCAN_SPEC_FILE_NAME, SCAN_SPEC_SCHEMA_VERSION, ScanIndexEntry,
+    ScanPackSnapshot, ScanProfileConfig, ScanProfileSetting, ScanSpec, ScanSpecSource, ScanTrigger,
+    SecretRef, TargetPlatform, TrustConfig, UserSigBoundarySetting, UserSignatureConfig,
+    WorkspaceConfig, WorkspaceMode, WorkspacePaths, WorkspaceStore, expand_tilde_with,
+    validate_safe_id,
 };
 use ads_detect::{ScanProfile, UserSigBoundary};
 use ads_mem::MemoryProfile;
@@ -282,6 +283,7 @@ fn load_job_and_profile_by_id_and_external_path() {
         id: String::from("nightly"),
         description: Some(String::from("Nightly PII sweep")),
         targets: vec![PathBuf::from("/srv/shares")],
+        connection_id: None,
         profile: Some(String::from("strict")),
         include_globs: vec![String::from("*.csv")],
         exclude_globs: vec![String::from("*.tmp")],
@@ -623,6 +625,10 @@ fn installed_workspace_paths_resolve_across_platforms() {
         }
     );
 
+    assert_installed_init_dirs_layout();
+}
+
+fn assert_installed_init_dirs_layout() {
     let temp = TempDir::new().expect("temp dir");
     let paths = WorkspacePaths::installed(temp.path().join("cfg"), temp.path().join("dat"));
     paths.init_dirs().expect("init installed dirs");
@@ -630,13 +636,35 @@ fn installed_workspace_paths_resolve_across_platforms() {
     assert!(paths.packs_dir().is_dir());
     assert!(paths.profiles_dir().is_dir());
     assert!(paths.jobs_dir().is_dir());
+    assert!(paths.connections_dir().is_dir());
+    assert!(paths.secrets_dir().is_dir());
     assert!(paths.scans_dir().is_dir());
     assert_eq!(paths.config_file(), temp.path().join("cfg/config.toml"));
     assert_eq!(paths.trust_file(), temp.path().join("cfg/packs/trust.toml"));
+    assert_eq!(paths.connections_dir(), temp.path().join("cfg/connections"));
+    assert_eq!(paths.secrets_dir(), temp.path().join("dat/secrets"));
+    assert_eq!(
+        paths.secret_vault_file(),
+        temp.path().join("dat/secrets/vault.enc")
+    );
+    assert_eq!(
+        paths.secret_vault_lock_file(),
+        temp.path().join("dat/secrets/.vault.lock")
+    );
     assert_eq!(
         paths.scan_index_file(),
         temp.path().join("dat/scans/index.json")
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(paths.secrets_dir())
+            .expect("secrets dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "secrets_dir must have 0o700 permissions");
+    }
 }
 
 #[test]
@@ -737,6 +765,20 @@ fn cleanup_orphaned_temp_and_completed_runs_preserves_active_scans() {
     // Paused & Running runs untouched!
     assert!(paused_run_file.is_file());
     assert!(running_run_file.is_file());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let lock_mode = fs::metadata(store.paths().secret_vault_lock_file())
+            .expect("vault lock metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            lock_mode, 0o600,
+            "secrets/.vault.lock created by cleanup_orphaned_temp_files must have 0o600 permissions"
+        );
+    }
 }
 
 #[test]
@@ -1331,4 +1373,388 @@ fn scan_spec_rejects_unsupported_schema_version_and_path_traversal() {
             ..
         })
     ));
+}
+
+#[test]
+fn cleanup_orphaned_temp_files_cleans_connections_and_secrets_while_preserving_vault() {
+    let temp = TempDir::new().expect("temp dir");
+    let store = WorkspaceStore::portable(temp.path());
+    store.init_dirs().expect("init dirs");
+
+    let mut conn = ConnectionConfig {
+        schema_version: CONFIG_SCHEMA_VERSION,
+        id: String::from("s3_prod"),
+        plugin_id: String::from("org.angryscan.s3"),
+        description: Some(String::from("S3 bucket")),
+        config: BTreeMap::new(),
+        secrets: BTreeMap::new(),
+    };
+    conn.config.insert(
+        String::from("bucket"),
+        toml::Value::String(String::from("prod-data")),
+    );
+    conn.secrets.insert(
+        String::from("secret_key"),
+        SecretRef::Vault {
+            key: String::from("s3_secret"),
+        },
+    );
+    store.save_connection(&conn).expect("save connection");
+
+    let conn_file = store.paths().connections_dir().join("s3_prod.toml");
+    let conn_tmp = store.paths().connections_dir().join(".tmpconn");
+    fs::write(&conn_tmp, b"orphan-conn").expect("write conn tmp");
+
+    let vault_file = store.paths().secret_vault_file();
+    let lock_file = store.paths().secret_vault_lock_file();
+    let vault_tmp = store.paths().secrets_dir().join(".tmp_vault_abc");
+    let vault_dot_tmp = store.paths().secrets_dir().join("vault.tmp");
+    fs::write(&vault_file, b"encrypted-vault").expect("write vault.enc");
+    fs::write(&lock_file, b"").expect("write .vault.lock");
+    fs::write(&vault_tmp, b"orphan-vault").expect("write .tmp_vault_abc");
+    fs::write(&vault_dot_tmp, b"orphan-vault-2").expect("write vault.tmp");
+
+    let report = store
+        .cleanup_orphaned_temp_files()
+        .expect("cleanup orphaned files");
+    assert_eq!(report.removed_temp_files, 3);
+
+    assert!(!conn_tmp.exists());
+    assert!(!vault_tmp.exists());
+    assert!(!vault_dot_tmp.exists());
+    assert!(conn_file.is_file());
+    assert!(vault_file.is_file());
+    assert!(lock_file.is_file());
+    assert_eq!(
+        fs::read(&vault_file).expect("read vault"),
+        b"encrypted-vault"
+    );
+}
+
+#[test]
+fn connection_crud_roundtrip_list_and_delete() {
+    let temp = TempDir::new().expect("temp dir");
+    let store = WorkspaceStore::portable(temp.path());
+    store.init_dirs().expect("init dirs");
+
+    let mut conn_b = ConnectionConfig {
+        schema_version: CONFIG_SCHEMA_VERSION,
+        id: String::from("zeta-pg"),
+        plugin_id: String::from("org.angryscan.postgres"),
+        description: Some(String::from("Zeta Postgres")),
+        config: BTreeMap::new(),
+        secrets: BTreeMap::new(),
+    };
+    conn_b.config.insert(
+        String::from("url"),
+        toml::Value::String(String::from("postgres://db.internal:5432/app")),
+    );
+    conn_b.secrets.insert(
+        String::from("password"),
+        SecretRef::Vault {
+            key: String::from("pg_prod"),
+        },
+    );
+
+    let mut conn_a = ConnectionConfig {
+        schema_version: CONFIG_SCHEMA_VERSION,
+        id: String::from("alpha-http"),
+        plugin_id: String::from("org.angryscan.http"),
+        description: None,
+        config: BTreeMap::new(),
+        secrets: BTreeMap::new(),
+    };
+    conn_a.secrets.insert(
+        String::from("auth.token"),
+        SecretRef::Env {
+            var: String::from("API_TOKEN"),
+        },
+    );
+
+    store.save_connection(&conn_b).expect("save zeta-pg");
+    store.save_connection(&conn_a).expect("save alpha-http");
+
+    // Hidden dotfiles in connections/ must be ignored by list_connections.
+    fs::write(store.paths().connections_dir().join(".hidden.toml"), b"bad")
+        .expect("write hidden file");
+
+    assert_eq!(
+        store.load_connection("zeta-pg").expect("load by id"),
+        conn_b
+    );
+    assert_eq!(
+        store.list_connections().expect("list connections"),
+        vec![conn_a.clone(), conn_b.clone()]
+    );
+
+    // Load from explicit external path outside workspace.
+    let ext_dir = TempDir::new().expect("ext dir");
+    let ext_path = ext_dir.path().join("external-conn.toml");
+    let ext_toml = r#"
+schema_version = 1
+id = "external"
+plugin_id = "org.angryscan.s3"
+
+[config]
+region = "eu-central-1"
+
+[secrets]
+access_key = "prompt"
+"#;
+    fs::write(&ext_path, ext_toml).expect("write external conn");
+    let loaded_ext = store
+        .load_connection(ext_path.to_str().expect("utf8 path"))
+        .expect("load external conn");
+    assert_eq!(loaded_ext.id, "external");
+    assert_eq!(loaded_ext.plugin_id, "org.angryscan.s3");
+    assert_eq!(
+        loaded_ext.secrets.get("access_key"),
+        Some(&SecretRef::Prompt)
+    );
+
+    assert!(store.delete_connection("zeta-pg").expect("delete existing"));
+    assert!(
+        !store
+            .delete_connection("zeta-pg")
+            .expect("delete missing returns false")
+    );
+    assert_eq!(
+        store.list_connections().expect("list after delete"),
+        vec![conn_a]
+    );
+}
+
+#[test]
+fn connection_crud_rejects_plaintext_secrets_and_invalid_ids() {
+    let temp = TempDir::new().expect("temp dir");
+    let store = WorkspaceStore::portable(temp.path());
+    store.init_dirs().expect("init dirs");
+
+    // Manually edited connections/raw.toml with plaintext password -> PlaintextSecretRejected
+    let raw_path = store.paths().connections_dir().join("raw.toml");
+    fs::write(
+        &raw_path,
+        r#"
+schema_version = 1
+id = "raw"
+plugin_id = "org.angryscan.postgres"
+
+[config]
+url = "postgres://db:5432/app"
+
+[secrets]
+password = "raw-pass"
+"#,
+    )
+    .expect("write raw.toml");
+
+    let err = store
+        .load_connection("raw")
+        .expect_err("must reject raw password");
+    assert!(
+        matches!(err, ConfigError::PlaintextSecretRejected { .. }),
+        "expected PlaintextSecretRejected, got {err:?}"
+    );
+    assert!(
+        !err.to_string().contains("raw-pass"),
+        "error must not leak raw secret: {err}"
+    );
+
+    // Invalid IDs on save_connection, delete_connection, and non-path load_connection -> InvalidId
+    let bad_conn = ConnectionConfig {
+        schema_version: CONFIG_SCHEMA_VERSION,
+        id: String::from("../evil"),
+        plugin_id: String::from("org.angryscan.postgres"),
+        ..Default::default()
+    };
+    assert!(matches!(
+        store.save_connection(&bad_conn),
+        Err(ConfigError::InvalidId { .. })
+    ));
+    assert!(matches!(
+        store.delete_connection("../escape"),
+        Err(ConfigError::InvalidId { .. })
+    ));
+    assert!(matches!(
+        store.load_connection("foo..bar"),
+        Err(ConfigError::InvalidId { .. })
+    ));
+    assert!(matches!(
+        store.load_connection("a:b"),
+        Err(ConfigError::InvalidId { .. })
+    ));
+
+    let mut dsn_conn = ConnectionConfig {
+        schema_version: CONFIG_SCHEMA_VERSION,
+        id: String::from("dsn-secret"),
+        plugin_id: String::from("org.angryscan.postgres"),
+        ..Default::default()
+    };
+    dsn_conn.config.insert(
+        String::from("dsn"),
+        toml::Value::String(String::from("postgres://alice:s3cr3t@db:5432/app")),
+    );
+    let dsn_err = store
+        .save_connection(&dsn_conn)
+        .expect_err("must reject embedded DSN password in config.dsn");
+    assert!(
+        matches!(dsn_err, ConfigError::PlaintextSecretRejected { .. }),
+        "expected PlaintextSecretRejected, got {dsn_err:?}"
+    );
+    assert!(
+        !dsn_err.to_string().contains("s3cr3t"),
+        "error must not leak DSN password: {dsn_err}"
+    );
+    assert!(
+        !store
+            .paths()
+            .connections_dir()
+            .join("dsn-secret.toml")
+            .exists(),
+        "rejected connection must not be persisted"
+    );
+}
+
+#[test]
+fn scan_index_sanitizes_targets_and_preserves_file_uris() {
+    let temp = TempDir::new().expect("temp dir");
+    let store = WorkspaceStore::portable(temp.path());
+    store.init_dirs().expect("init dirs");
+
+    let raw_pg = "postgres://alice:p@ss@db/app?token=t1";
+    let raw_https = "https://ghp_tok@git.example/r?access_token=abc#id_token=xyz";
+    let file_uri = "file:///tmp/a?b#c@d.txt";
+
+    let mut e1 = sample_entry(
+        "01ARZ3NDEKTSV4RRFFQ69G5SA1",
+        100,
+        ScanLifecycleState::Completed,
+    );
+    e1.targets = vec![
+        String::from(raw_pg),
+        String::from(raw_https),
+        String::from(file_uri),
+    ];
+
+    store.upsert_scan(e1.clone()).expect("upsert scan");
+    let raw_index = fs::read_to_string(store.paths().scan_index_file()).expect("read index.json");
+    for secret in ["p@ss", "alice", "t1", "ghp_tok", "abc", "xyz"] {
+        assert!(
+            !raw_index.contains(secret),
+            "scans/index.json leaked secret '{secret}': {raw_index}"
+        );
+    }
+
+    let expected_targets = vec![
+        String::from("postgres://db/app?token=[REDACTED]"),
+        String::from("https://git.example/r?access_token=[REDACTED]#id_token=[REDACTED]"),
+        String::from(file_uri),
+    ];
+    let fetched = store
+        .get_scan(&e1.scan_ulid)
+        .expect("get_scan")
+        .expect("entry present");
+    assert_eq!(fetched.targets, expected_targets);
+
+    // Also test rebuild_scan_index from a meta.json containing unsanitized targets
+    let mut e2 = sample_entry(
+        "01ARZ3NDEKTSV4RRFFQ69G5SA2",
+        200,
+        ScanLifecycleState::Completed,
+    );
+    e2.targets = vec![
+        String::from(raw_pg),
+        String::from(raw_https),
+        String::from(file_uri),
+    ];
+    write_scan_meta_json(&store.paths().scans_dir().join(&e2.scan_ulid), &e2, false);
+    fs::write(
+        store
+            .paths()
+            .scans_dir()
+            .join(&e1.scan_ulid)
+            .join("meta.json"),
+        fs::read(
+            store
+                .paths()
+                .scans_dir()
+                .join(&e2.scan_ulid)
+                .join("meta.json"),
+        )
+        .expect("copy template"),
+    )
+    .ok();
+    write_scan_meta_json(&store.paths().scans_dir().join(&e1.scan_ulid), &e1, false);
+
+    let rebuilt = store.rebuild_scan_index().expect("rebuild_scan_index");
+    let raw_rebuilt_index =
+        fs::read_to_string(store.paths().scan_index_file()).expect("read rebuilt index.json");
+    for secret in ["p@ss", "alice", "t1", "ghp_tok", "abc", "xyz"] {
+        assert!(
+            !raw_rebuilt_index.contains(secret),
+            "rebuilt scans/index.json leaked secret '{secret}': {raw_rebuilt_index}"
+        );
+    }
+    assert_eq!(rebuilt.entries.len(), 2);
+    for entry in &rebuilt.entries {
+        assert_eq!(entry.targets, expected_targets);
+    }
+}
+
+#[test]
+fn scan_spec_write_atomic_sanitizes_custom_targets_and_preserves_file_uris() {
+    let temp = TempDir::new().expect("temp dir");
+    let store = WorkspaceStore::portable(temp.path());
+    store.init_dirs().expect("init dirs");
+
+    let raw_pg = "postgres://alice:p@ss@db/app?token=t1";
+    let file_uri = "file:///tmp/a?b#c@d.txt";
+    let ulid = "01ARZ3NDEKTSV4RRFFQ69G5SPX";
+    let spec_path = store.paths().scan_spec_file(ulid).expect("scan_spec_file");
+
+    let spec = ScanSpec {
+        schema_version: SCAN_SPEC_SCHEMA_VERSION,
+        source: ScanSpecSource::Custom {
+            targets: vec![String::from(raw_pg), String::from(file_uri)],
+        },
+        profile_snapshot: ScanProfileConfig::default(),
+        packs_snapshot: Vec::new(),
+        untrusted_packs_allowed: false,
+        read_plan: ReadPlan::Full,
+        include_raw_values: false,
+        store_context_radius: None,
+        object_stall_timeout_secs: None,
+        distinct_spill_threshold_bytes: 1_048_576,
+        job_id: None,
+        trigger: ScanTrigger::Manual,
+    };
+
+    spec.write_atomic(&spec_path).expect("write_atomic");
+
+    let raw_json = fs::read_to_string(&spec_path).expect("read scan_spec.json");
+    for secret in ["alice", "p@ss", "t1"] {
+        assert!(
+            !raw_json.contains(secret),
+            "scan_spec.json leaked secret '{secret}': {raw_json}"
+        );
+    }
+    assert!(
+        raw_json.contains("postgres://db/app?token=[REDACTED]"),
+        "scan_spec.json missing redacted target: {raw_json}"
+    );
+    assert!(
+        raw_json.contains(file_uri),
+        "scan_spec.json did not preserve file URI byte-for-byte: {raw_json}"
+    );
+
+    let loaded = ScanSpec::read(&spec_path).expect("ScanSpec::read");
+    assert_eq!(
+        loaded.source,
+        ScanSpecSource::Custom {
+            targets: vec![
+                String::from("postgres://db/app?token=[REDACTED]"),
+                String::from(file_uri),
+            ],
+        }
+    );
 }

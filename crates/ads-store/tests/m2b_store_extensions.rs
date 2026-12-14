@@ -834,3 +834,299 @@ fn source_checkpoint_persists_in_wal_and_restores_across_resume() {
     );
     assert!(resumed_state.next_object_id >= 13);
 }
+
+fn assert_no_raw_secrets(haystack: &str, context: &str) {
+    for secret in ["p@ss", "alice", "t1", "ghp_tok", "abc", "xyz"] {
+        assert!(
+            !haystack.contains(secret),
+            "{context} leaked secret '{secret}': {haystack}"
+        );
+    }
+}
+
+fn make_affected_summary(
+    object_id: u64,
+    uri: &str,
+    total_bytes: u64,
+    format: &str,
+    source_id: &str,
+) -> ObjectScanSummary {
+    let mut summary = ObjectScanSummary::new(object_id, uri, ObjectStatus::Affected);
+    summary.total_bytes = total_bytes;
+    summary.scanned_bytes = total_bytes;
+    summary.occurrence_count = 1;
+    summary.distinct_value_count = 1;
+    summary.max_severity = Some(Severity::High);
+    summary.format = Some(String::from(format));
+    summary.source_id = Some(String::from(source_id));
+    summary.detector_ids = vec![DetectorId(0)];
+    summary.source_fingerprint = Some(make_fp(object_id));
+    summary
+}
+
+fn verify_sanitized_wal_records(
+    wal_records: &[WalRecord],
+    clean_pg: &str,
+    clean_https: &str,
+    file_uri: &str,
+) {
+    let mut saw_obj = [false; 3];
+    let mut saw_src = [false; 2];
+    let mut saw_giant = [false; 2];
+    let mut saw_rem_pg = false;
+    let mut saw_rem_https = false;
+    let mut saw_rem_file = 0usize;
+
+    for rec in wal_records {
+        match rec {
+            WalRecord::ObjectCheckpoint { summary, .. } => match summary.object_id {
+                0 => {
+                    assert_eq!(summary.uri, clean_pg);
+                    saw_obj[0] = true;
+                }
+                1 => {
+                    assert_eq!(summary.uri, clean_https);
+                    saw_obj[1] = true;
+                }
+                2 => {
+                    assert_eq!(summary.uri, file_uri);
+                    saw_obj[2] = true;
+                }
+                _ => {}
+            },
+            WalRecord::SourceCheckpoint {
+                object_id,
+                source_uri,
+                ..
+            } => match object_id {
+                10 => {
+                    assert_eq!(source_uri, clean_pg);
+                    saw_src[0] = true;
+                }
+                11 => {
+                    assert_eq!(source_uri, file_uri);
+                    saw_src[1] = true;
+                }
+                _ => {}
+            },
+            WalRecord::GiantFileCheckpoint { checkpoint, .. } => match checkpoint.object_id {
+                12 => {
+                    assert_eq!(checkpoint.source_uri, clean_https);
+                    saw_giant[0] = true;
+                }
+                13 => {
+                    assert_eq!(checkpoint.source_uri, file_uri);
+                    saw_giant[1] = true;
+                }
+                _ => {}
+            },
+            WalRecord::RemediationEvent {
+                object_id,
+                source_uri,
+                ..
+            } => match object_id {
+                0 => {
+                    assert_eq!(source_uri, clean_pg);
+                    saw_rem_pg = true;
+                }
+                1 => {
+                    assert_eq!(source_uri, clean_https);
+                    saw_rem_https = true;
+                }
+                2 => {
+                    assert_eq!(source_uri, file_uri);
+                    saw_rem_file += 1;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    assert!(
+        saw_obj == [true; 3]
+            && saw_src == [true; 2]
+            && saw_giant == [true; 2]
+            && saw_rem_pg
+            && saw_rem_https
+            && saw_rem_file == 2
+    );
+}
+
+fn emit_and_verify_batch_uris(
+    store: &ScanStore,
+    scan_dir: &std::path::Path,
+    raw_uris: (&str, &str, &str),
+    clean_uris: (&str, &str, &str),
+) {
+    use ads_store::OccSegmentReader;
+
+    let (raw_pg, raw_https, file_uri) = raw_uris;
+    let (clean_pg, clean_https, _) = clean_uris;
+
+    let mut writer = store.open_worker_writer(0).expect("open worker writer");
+    let mut f0 = make_finding(0, 0, 1);
+    f0.locator = Locator::file_byte_range(raw_pg, 0, 10);
+    let mut f1 = make_finding(1, 1, 2);
+    f1.locator = Locator::file_byte_range(raw_https, 0, 10);
+    let mut f2 = make_finding(2, 2, 3);
+    f2.locator = Locator::file_byte_range(file_uri, 0, 10);
+
+    let s0 = make_affected_summary(0, raw_pg, 100, "sql", "postgres");
+    let s1 = make_affected_summary(1, raw_https, 200, "text", "git");
+    let s2 = make_affected_summary(2, file_uri, 300, "text", "fs");
+
+    writer
+        .emit_batch(FindingBatch::new(
+            vec![f0, f1, f2],
+            vec![s0, s1, s2],
+            Vec::new(),
+        ))
+        .expect("emit batch");
+    drop(writer);
+
+    store.publish_live_snapshot();
+    let snap = store.live_index_snapshot();
+    let indexed_uris: Vec<String> = snap
+        .iter_segments()
+        .flat_map(|(_idx, seg)| (0..seg.len()).filter_map(move |r| seg.uri(r).map(str::to_owned)))
+        .collect();
+    assert_eq!(indexed_uris, vec![clean_pg, clean_https, file_uri]);
+    assert_eq!(store.object_summary(0).expect("summary 0").uri, clean_pg);
+    assert_eq!(store.object_summary(1).expect("summary 1").uri, clean_https);
+    assert_eq!(store.object_summary(2).expect("summary 2").uri, file_uri);
+
+    let occ_reader = OccSegmentReader::new(&scan_dir.join("occ"));
+    for (id, expected_uri) in [(0, clean_pg), (1, clean_https), (2, file_uri)] {
+        let occ = occ_reader
+            .read_object_findings(id, &store.object_occ_refs(id))
+            .expect("read occ");
+        assert_eq!(occ[0].locator.source_uri, expected_uri);
+    }
+}
+
+fn record_and_verify_checkpoints(
+    store: &ScanStore,
+    raw_pg: &str,
+    raw_https: &str,
+    clean_pg: &str,
+    clean_https: &str,
+    file_uri: &str,
+) {
+    use ads_sink::GiantFileCheckpoint;
+
+    for (object_id, source_uri, cursor) in [(10, raw_pg, "cur-1"), (11, file_uri, "cur-2")] {
+        store
+            .record_source_checkpoint(&SourceCheckpoint {
+                object_id,
+                source_uri: String::from(source_uri),
+                epoch: 0,
+                cursor: String::from(cursor),
+            })
+            .expect("record source checkpoint");
+    }
+
+    for (object_id, source_uri) in [(12, raw_https), (13, file_uri)] {
+        store
+            .record_giant_file_checkpoint(&GiantFileCheckpoint {
+                object_id,
+                source_uri: String::from(source_uri),
+                source_fingerprint: Some(make_fp(object_id)),
+                watermark_byte: 5_000_000,
+                total_bytes: 10_000_000,
+                findings_count: 4,
+                epoch: 0,
+            })
+            .expect("record giant checkpoint");
+    }
+
+    store
+        .record_remediation_event(0, raw_pg, make_fp(20), 1, 1_750_000_001_000)
+        .expect("remediation event pg");
+    store
+        .record_remediation_event(2, file_uri, make_fp(21), 1, 1_750_000_002_000)
+        .expect("remediation event file");
+
+    let resume_state = store.export_resume_state();
+    assert!(resume_state.source_checkpoints.contains_key(clean_pg));
+    assert!(!resume_state.source_checkpoints.contains_key(raw_pg));
+    assert!(resume_state.source_checkpoints.contains_key(file_uri));
+    assert!(resume_state.giant_checkpoints.contains_key(clean_https));
+    assert!(!resume_state.giant_checkpoints.contains_key(raw_https));
+    assert!(resume_state.giant_checkpoints.contains_key(file_uri));
+    assert_eq!(store.remediation_events()[0].source_uri, clean_pg);
+    assert_eq!(store.remediation_events()[1].source_uri, file_uri);
+}
+
+#[test]
+fn uri_sanitization_strips_credentials_and_preserves_file_uris_everywhere() {
+    let tmp = TempDir::new().expect("tempdir");
+
+    let raw_pg = "postgres://alice:p@ss@db/app?token=t1";
+    let clean_pg = "postgres://db/app?token=[REDACTED]";
+    let raw_https = "https://ghp_tok@git.example/r?access_token=abc#id_token=xyz";
+    let clean_https = "https://git.example/r?access_token=[REDACTED]#id_token=[REDACTED]";
+    let file_uri = "file:///tmp/a?b#c@d.txt";
+
+    let mut cfg = make_config(false, Vec::new());
+    cfg.targets = vec![
+        String::from(raw_pg),
+        String::from(raw_https),
+        String::from(file_uri),
+    ];
+
+    let store = ScanStore::create(tmp.path(), cfg, make_governor()).expect("create store");
+    let scan_dir = store.scan_dir().to_path_buf();
+
+    let expected_targets = vec![
+        String::from(clean_pg),
+        String::from(clean_https),
+        String::from(file_uri),
+    ];
+    assert_eq!(store.meta().targets, expected_targets);
+    assert_eq!(
+        ScanMeta::read(&scan_dir).expect("read meta").targets,
+        expected_targets
+    );
+    let raw_meta_json = fs::read_to_string(scan_dir.join("meta.json")).expect("read raw meta.json");
+    assert_no_raw_secrets(&raw_meta_json, "meta.json");
+
+    emit_and_verify_batch_uris(
+        &store,
+        &scan_dir,
+        (raw_pg, raw_https, file_uri),
+        (clean_pg, clean_https, file_uri),
+    );
+    record_and_verify_checkpoints(&store, raw_pg, raw_https, clean_pg, clean_https, file_uri);
+
+    store.finalize().expect("finalize");
+    store.close();
+    drop(store);
+
+    for (object_id, source_uri, ts) in [
+        (1, raw_https, 1_750_000_003_000),
+        (2, file_uri, 1_750_000_004_000),
+    ] {
+        ScanStore::append_remediation_event(
+            &scan_dir,
+            RemediationEvent {
+                object_id,
+                source_uri: String::from(source_uri),
+                new_fingerprint: make_fp(30 + object_id),
+                replaced_count: 1,
+                timestamp_ns: ts,
+            },
+        )
+        .expect("append remediation event");
+    }
+
+    let ro = ScanStore::open_readonly(&scan_dir).expect("open_readonly");
+    verify_sanitized_wal_records(
+        &ro.wal_records().expect("wal_records"),
+        clean_pg,
+        clean_https,
+        file_uri,
+    );
+
+    let wal_bytes = fs::read(scan_dir.join("ledger").join("wal.seg")).expect("read raw wal.seg");
+    assert_no_raw_secrets(&String::from_utf8_lossy(&wal_bytes), "wal.seg");
+}

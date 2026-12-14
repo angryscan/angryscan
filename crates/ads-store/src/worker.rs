@@ -11,6 +11,7 @@ use ads_types::PluginFaultSummary;
 use crate::distinct::WorkerDistinctState;
 use crate::occ::{OCC_TARGET_FRAME_BYTES, OccSegmentWriter, estimate_record_uncompressed_bytes};
 use crate::state::{StoreInner, map_pool_error, merge_plugin_fault};
+use crate::store::sanitize_uri_in_place;
 use crate::wal::WalRecord;
 
 /// Per-worker writer handle writing `occ_e{epoch}_w{tid}.seg` frames and WAL checkpoints.
@@ -163,7 +164,8 @@ impl StoreWorkerWriter {
             let mut wal = wal_mutex.lock().unwrap_or_else(PoisonError::into_inner);
 
             let mut should_publish = false;
-            for summary in object_summaries {
+            for mut summary in object_summaries {
+                sanitize_uri_in_place(&mut summary.uri);
                 runtime.validate_commit_object(&summary)?;
                 let occ_refs = runtime
                     .staged_occ_refs
@@ -200,11 +202,18 @@ impl StoreWorkerWriter {
         Ok(())
     }
 
-    fn apply_batch(&mut self, batch: FindingBatch, lease: BufferLease) -> Result<(), SinkError> {
+    fn apply_batch(
+        &mut self,
+        mut batch: FindingBatch,
+        lease: BufferLease,
+    ) -> Result<(), SinkError> {
         let _ = self.inner.ensure_writable()?;
         let has_findings = !batch.findings.is_empty();
 
         if has_findings {
+            for rec in &mut batch.findings {
+                sanitize_uri_in_place(&mut rec.locator.source_uri);
+            }
             let generations: Option<HashMap<u64, u64>> =
                 if self.inner.discard_seq.load(Ordering::Acquire) == 0 {
                     None

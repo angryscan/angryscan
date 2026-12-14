@@ -1,0 +1,632 @@
+//! `angryscan connection <list|show|create|delete>` command definitions and handlers.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::process::ExitCode;
+
+use ads_app::{AppError, ConnectionConfig, ConnectionService, SecretRef};
+use ads_config::{CONFIG_SCHEMA_VERSION, ConfigError};
+use clap::{Args, Subcommand};
+use serde::Serialize;
+use serde_json::{Map, Number, Value};
+
+use crate::commands::common::{
+    CmdResult, GlobalArgs, PackOverrideArgs, localize_and_emit_app_hint, open_workspace_store,
+    print_json, resolve_localizer,
+};
+
+/// `angryscan connection` command container.
+#[derive(Debug, Args)]
+pub struct ConnectionArgs {
+    /// Pack and public key overrides (accepted for global flag consistency).
+    #[command(flatten)]
+    pub pack_opts: PackOverrideArgs,
+
+    /// Connection profile operation.
+    #[command(subcommand)]
+    pub command: ConnectionCommand,
+}
+
+/// Subcommands under `angryscan connection`.
+#[derive(Debug, Subcommand)]
+pub enum ConnectionCommand {
+    /// List connection profiles in `<workspace>/connections/*.toml`.
+    List,
+    /// Show a connection profile by `<ID>` or explicit `.toml` file path (never resolves secrets).
+    Show {
+        /// Connection ID or path to a `.toml` connection file.
+        #[arg(value_name = "ID_OR_PATH")]
+        id_or_path: String,
+    },
+    /// Create and persist `<workspace>/connections/<ID>.toml`.
+    Create {
+        /// Safe connection profile identifier.
+        #[arg(value_name = "ID")]
+        id: String,
+        /// Target connector plugin identifier (`^[A-Za-z0-9._-]+$`).
+        #[arg(long = "plugin", required = true, value_name = "PLUGIN_ID")]
+        plugin_id: String,
+        /// Optional human-readable description.
+        #[arg(long, value_name = "TEXT")]
+        description: Option<String>,
+        /// Non-secret connector parameter (`KEY=VAL`, supports dotted keys; repeatable).
+        #[arg(long = "param", action = clap::ArgAction::Append, value_name = "KEY=VAL")]
+        params: Vec<String>,
+        /// Non-secret connector config object as inline JSON or `@path/to/config.json`.
+        #[arg(long = "config-json", value_name = "JSON_OR_@FILE")]
+        config_json: Option<String>,
+        /// Secret field mapping (`FIELD=REF` where `REF` is `vault:<k>`, `env:<V>`, `file:<p>`, or `prompt`; repeatable).
+        #[arg(long = "secret", action = clap::ArgAction::Append, value_name = "FIELD=REF")]
+        secrets: Vec<String>,
+    },
+    /// Delete `<workspace>/connections/<ID>.toml`.
+    Delete {
+        /// Safe connection profile identifier.
+        #[arg(value_name = "ID")]
+        id: String,
+    },
+}
+
+#[derive(Debug, Serialize)]
+struct ConnectionCreatedJson {
+    id: String,
+    path: String,
+    connection: ConnectionConfig,
+}
+
+#[derive(Debug, Serialize)]
+struct ConnectionDeletedJson {
+    id: String,
+    deleted: bool,
+}
+
+/// Executes `angryscan connection <subcommand>`.
+pub fn execute_connection(global: &GlobalArgs, args: ConnectionArgs) -> CmdResult {
+    let store = open_workspace_store(global)?;
+    let localizer = resolve_localizer(global, Some(&store));
+    let svc = ConnectionService::new(&store);
+
+    match args.command {
+        ConnectionCommand::List => cmd_list(svc, global, &localizer)?,
+        ConnectionCommand::Show { id_or_path } => cmd_show(svc, &id_or_path, global, &localizer)?,
+        ConnectionCommand::Create {
+            id,
+            plugin_id,
+            description,
+            params,
+            config_json,
+            secrets,
+        } => cmd_create(
+            svc,
+            global,
+            &localizer,
+            id,
+            plugin_id,
+            description,
+            config_json.as_deref(),
+            &params,
+            &secrets,
+        )?,
+        ConnectionCommand::Delete { id } => cmd_delete(svc, &id, global, &localizer)?,
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_list(
+    svc: ConnectionService<'_>,
+    global: &GlobalArgs,
+    localizer: &ads_app::Localizer,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let connections = svc
+        .list()
+        .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
+    if global.json {
+        return print_json(&connections);
+    }
+    if connections.is_empty() {
+        println!("no connections found");
+        return Ok(());
+    }
+    println!(
+        "{:<20} {:<26} {:<24} DESCRIPTION",
+        "ID", "PLUGIN", "SECRETS"
+    );
+    for conn in &connections {
+        let secrets = if conn.secrets.is_empty() {
+            String::from("-")
+        } else {
+            conn.secrets
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let desc = conn.description.as_deref().unwrap_or("-");
+        println!(
+            "{:<20} {:<26} {:<24} {}",
+            conn.id, conn.plugin_id, secrets, desc
+        );
+    }
+    Ok(())
+}
+
+fn cmd_show(
+    svc: ConnectionService<'_>,
+    id_or_path: &str,
+    global: &GlobalArgs,
+    localizer: &ads_app::Localizer,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let conn = svc
+        .get(id_or_path)
+        .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
+    if global.json {
+        return print_json(&conn);
+    }
+    println!("id: {}", conn.id);
+    println!("plugin_id: {}", conn.plugin_id);
+    if let Some(desc) = &conn.description {
+        println!("description: {desc}");
+    }
+    println!("config:");
+    if conn.config.is_empty() {
+        println!("  (none)");
+    } else {
+        for (k, v) in &conn.config {
+            println!("  {k}: {v}");
+        }
+    }
+    println!("secrets:");
+    if conn.secrets.is_empty() {
+        println!("  (none)");
+    } else {
+        for (k, v) in &conn.secrets {
+            println!("  {k}: {v}");
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_create(
+    svc: ConnectionService<'_>,
+    global: &GlobalArgs,
+    localizer: &ads_app::Localizer,
+    id: String,
+    plugin_id: String,
+    description: Option<String>,
+    config_json: Option<&str>,
+    params: &[String],
+    secrets: &[String],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let conn = build_connection_config(
+        id.clone(),
+        plugin_id,
+        description,
+        config_json,
+        params,
+        secrets,
+    )
+    .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
+    svc.create(&conn)
+        .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
+
+    let path = svc
+        .store()
+        .paths()
+        .connections_dir()
+        .join(format!("{id}.toml"));
+    if global.json {
+        return print_json(&ConnectionCreatedJson {
+            id,
+            path: path.display().to_string(),
+            connection: conn,
+        });
+    }
+    println!("created connection '{id}' at {}", path.display());
+    Ok(())
+}
+
+fn cmd_delete(
+    svc: ConnectionService<'_>,
+    id: &str,
+    global: &GlobalArgs,
+    localizer: &ads_app::Localizer,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let deleted = svc
+        .delete(id)
+        .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
+    if !deleted {
+        return Err(localize_and_emit_app_hint(
+            AppError::ConnectionNotFound { id: id.to_owned() },
+            localizer,
+        ));
+    }
+    if global.json {
+        return print_json(&ConnectionDeletedJson {
+            id: id.to_owned(),
+            deleted: true,
+        });
+    }
+    println!("deleted connection '{id}'");
+    Ok(())
+}
+
+fn build_connection_config(
+    id: String,
+    plugin_id: String,
+    description: Option<String>,
+    config_json: Option<&str>,
+    params: &[String],
+    secrets: &[String],
+) -> Result<ConnectionConfig, AppError> {
+    let config_map = build_config_json_map(config_json, params)?;
+    let config = serde_json::from_value(Value::Object(config_map)).map_err(|err| {
+        AppError::InvalidInput(format!(
+            "failed to convert connection config to TOML: {err}"
+        ))
+    })?;
+    let secret_map = parse_secret_mappings(secrets).map_err(|err| match err {
+        ConfigError::PlaintextSecretRejected { field, reason } => {
+            AppError::PlaintextSecretRejected { field, reason }
+        }
+        other => AppError::Config(other),
+    })?;
+
+    Ok(ConnectionConfig {
+        schema_version: CONFIG_SCHEMA_VERSION,
+        id,
+        plugin_id,
+        description,
+        config,
+        secrets: secret_map,
+    })
+}
+
+fn build_config_json_map(
+    config_json: Option<&str>,
+    params: &[String],
+) -> Result<Map<String, Value>, AppError> {
+    let mut root = match config_json {
+        Some(raw) => parse_config_json_arg(raw)?,
+        None => Map::new(),
+    };
+
+    for param in params {
+        let Some((key_path, raw_val)) = param.split_once('=') else {
+            return Err(AppError::InvalidInput(format!(
+                "invalid --param '{param}': expected KEY=VAL"
+            )));
+        };
+        let value = parse_param_scalar(raw_val);
+        insert_json_dot_path(&mut root, key_path, value)?;
+    }
+
+    Ok(root)
+}
+
+fn parse_config_json_arg(raw: &str) -> Result<Map<String, Value>, AppError> {
+    let json_text = if let Some(path) = raw.strip_prefix('@') {
+        if path.is_empty() {
+            return Err(AppError::InvalidInput(String::from(
+                "invalid --config-json '@': missing file path",
+            )));
+        }
+        fs::read_to_string(path).map_err(|err| {
+            AppError::InvalidInput(format!("failed to read --config-json file '{path}': {err}"))
+        })?
+    } else {
+        raw.to_owned()
+    };
+
+    let value: Value = serde_json::from_str(&json_text)
+        .map_err(|err| AppError::InvalidInput(format!("invalid --config-json payload: {err}")))?;
+    let Value::Object(map) = value else {
+        return Err(AppError::InvalidInput(String::from(
+            "--config-json root must be a JSON object",
+        )));
+    };
+    reject_json_nulls_in_map(&map, "")?;
+    Ok(map)
+}
+
+fn reject_json_nulls(value: &Value, path: &str) -> Result<(), AppError> {
+    match value {
+        Value::Null => {
+            let loc = if path.is_empty() { "<root>" } else { path };
+            Err(AppError::InvalidInput(format!(
+                "TOML connection config does not support JSON null at '{loc}'"
+            )))
+        }
+        Value::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                let child = if path.is_empty() {
+                    format!("[{idx}]")
+                } else {
+                    format!("{path}[{idx}]")
+                };
+                reject_json_nulls(item, &child)?;
+            }
+            Ok(())
+        }
+        Value::Object(map) => reject_json_nulls_in_map(map, path),
+        Value::Bool(_) | Value::Number(_) | Value::String(_) => Ok(()),
+    }
+}
+
+fn reject_json_nulls_in_map(map: &Map<String, Value>, path: &str) -> Result<(), AppError> {
+    for (key, child) in map {
+        let next = if path.is_empty() {
+            key.clone()
+        } else {
+            format!("{path}.{key}")
+        };
+        reject_json_nulls(child, &next)?;
+    }
+    Ok(())
+}
+
+fn parse_param_scalar(raw: &str) -> Value {
+    match raw {
+        "true" => Value::Bool(true),
+        "false" => Value::Bool(false),
+        _ => {
+            if is_plain_int_literal(raw)
+                && let Ok(i) = raw.parse::<i64>()
+            {
+                return Value::Number(Number::from(i));
+            }
+            if is_plain_float_literal(raw)
+                && let Ok(f) = raw.parse::<f64>()
+                && let Some(num) = Number::from_f64(f)
+            {
+                return Value::Number(num);
+            }
+            Value::String(raw.to_owned())
+        }
+    }
+}
+
+fn is_plain_int_literal(raw: &str) -> bool {
+    if raw == "0" {
+        return true;
+    }
+    let digits = raw.strip_prefix('-').unwrap_or(raw);
+    let mut bytes = digits.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    matches!(first, b'1'..=b'9') && bytes.all(|b| b.is_ascii_digit())
+}
+
+fn is_plain_float_literal(raw: &str) -> bool {
+    if !raw.contains('.') || raw.starts_with('+') {
+        return false;
+    }
+    raw.bytes()
+        .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'.' | b'e' | b'E' | b'+'))
+}
+
+fn insert_json_dot_path(
+    root: &mut Map<String, Value>,
+    dot_path: &str,
+    value: Value,
+) -> Result<(), AppError> {
+    if dot_path.is_empty() {
+        return Err(AppError::InvalidInput(String::from(
+            "--param key must not be empty",
+        )));
+    }
+    let segments: Vec<&str> = dot_path.split('.').collect();
+    if segments.iter().any(|seg| seg.trim().is_empty()) {
+        return Err(AppError::InvalidInput(format!(
+            "invalid --param key '{dot_path}': empty path segment"
+        )));
+    }
+
+    let mut current = root;
+    let last_idx = segments.len() - 1;
+    for seg in &segments[..last_idx] {
+        let entry = current
+            .entry((*seg).to_owned())
+            .or_insert_with(|| Value::Object(Map::new()));
+        let Value::Object(child_map) = entry else {
+            return Err(AppError::InvalidInput(format!(
+                "structural conflict at --param '{dot_path}': intermediate key '{seg}' is not an object"
+            )));
+        };
+        current = child_map;
+    }
+    current.insert(segments[last_idx].to_owned(), value);
+    Ok(())
+}
+
+fn parse_secret_mappings(specs: &[String]) -> Result<BTreeMap<String, SecretRef>, ConfigError> {
+    let mut secrets = BTreeMap::new();
+    for spec in specs {
+        let Some((field, raw_ref)) = spec.split_once('=') else {
+            return Err(ConfigError::InvalidConfig {
+                reason: String::from("invalid --secret argument: expected FIELD=REF"),
+            });
+        };
+        if field.trim().is_empty() {
+            return Err(ConfigError::InvalidConfig {
+                reason: String::from("invalid --secret argument: field name must not be empty"),
+            });
+        }
+        let parsed = SecretRef::parse(raw_ref).map_err(|err| match err {
+            ConfigError::PlaintextSecretRejected { reason, .. } => {
+                ConfigError::PlaintextSecretRejected {
+                    field: format!("secrets.{field}"),
+                    reason,
+                }
+            }
+            other => other,
+        })?;
+        secrets.insert(field.to_owned(), parsed);
+    }
+    Ok(secrets)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+
+    use super::{build_config_json_map, parse_param_scalar, parse_secret_mappings};
+    use ads_app::SecretRef;
+    use ads_config::ConfigError;
+
+    #[test]
+    fn param_scalar_parses_bool_int_float_and_preserves_strings_and_urls() {
+        assert_eq!(parse_param_scalar("true"), Value::Bool(true));
+        assert_eq!(parse_param_scalar("false"), Value::Bool(false));
+        assert_eq!(parse_param_scalar("0"), json!(0));
+        assert_eq!(parse_param_scalar("5432"), json!(5432));
+        assert_eq!(parse_param_scalar("-42"), json!(-42));
+        assert_eq!(parse_param_scalar("0.75"), json!(0.75));
+        assert_eq!(parse_param_scalar("007"), json!("007"));
+        assert_eq!(
+            parse_param_scalar("postgres://db.internal:5432/app"),
+            json!("postgres://db.internal:5432/app")
+        );
+        assert_eq!(parse_param_scalar("db.internal"), json!("db.internal"));
+    }
+
+    #[test]
+    fn config_json_and_params_merge_cleanly_and_reject_nulls_or_conflicts() {
+        let tmp = TempDir::new().expect("tempdir");
+        let json_path = tmp.path().join("cfg.json");
+        std::fs::write(
+            &json_path,
+            r#"{"host":"db.internal","tls":{"enabled":false},"tags":["prod"]}"#,
+        )
+        .expect("write json");
+
+        let at_arg = format!("@{}", json_path.display());
+        let merged = build_config_json_map(
+            Some(&at_arg),
+            &[
+                String::from("port=5432"),
+                String::from("tls.enabled=true"),
+                String::from("tls.mode=verify-full"),
+            ],
+        )
+        .expect("merge");
+
+        assert_eq!(
+            Value::Object(merged),
+            json!({
+                "host": "db.internal",
+                "port": 5432,
+                "tags": ["prod"],
+                "tls": {
+                    "enabled": true,
+                    "mode": "verify-full"
+                }
+            })
+        );
+
+        let null_err =
+            build_config_json_map(Some(r#"{"a":null}"#), &[]).expect_err("null must be rejected");
+        assert!(null_err.to_string().contains("null"));
+
+        let non_obj = build_config_json_map(Some("[1, 2]"), &[])
+            .expect_err("non-object root must be rejected");
+        assert!(non_obj.to_string().contains("JSON object"));
+
+        let conflict = build_config_json_map(
+            Some(r#"{"tls":"disabled"}"#),
+            &[String::from("tls.enabled=true")],
+        )
+        .expect_err("scalar/object conflict must fail");
+        assert!(conflict.to_string().contains("not an object"));
+    }
+
+    #[test]
+    fn parse_secret_mappings_enforces_typed_refs_without_leaking_plaintext() {
+        let valid = parse_secret_mappings(&[
+            String::from("password=vault:pg_pass"),
+            String::from("auth.token=env:PG_TOKEN"),
+            String::from("ca=file:/etc/ssl/ca.key"),
+            String::from("pin=prompt"),
+        ])
+        .expect("valid secret mappings");
+        assert_eq!(
+            valid.get("password"),
+            Some(&SecretRef::Vault {
+                key: String::from("pg_pass")
+            })
+        );
+        assert_eq!(valid.get("pin"), Some(&SecretRef::Prompt));
+
+        let raw_err = parse_secret_mappings(&[String::from("password=super-secret-raw-123")])
+            .expect_err("raw password must be rejected");
+        assert!(matches!(
+            raw_err,
+            ConfigError::PlaintextSecretRejected { .. }
+        ));
+        assert!(!raw_err.to_string().contains("super-secret-raw-123"));
+
+        let invalid_ref = parse_secret_mappings(&[String::from("password=vault:../bad")])
+            .expect_err("invalid vault key must fail");
+        assert!(matches!(invalid_ref, ConfigError::InvalidSecretRef { .. }));
+
+        for bad_syntax in ["my-raw-secret", "=my-raw-secret", "   =my-raw-secret"] {
+            let err = parse_secret_mappings(&[String::from(bad_syntax)])
+                .expect_err("malformed --secret must fail");
+            assert!(matches!(err, ConfigError::InvalidConfig { .. }));
+            assert!(
+                !err.to_string().contains("my-raw-secret"),
+                "error message must not echo raw --secret argument: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_connection_config_roundtrips_through_connection_service_and_rejects_embedded_uri_creds()
+     {
+        use ads_app::{ConnectionService, WorkspaceStore};
+
+        let tmp = TempDir::new().expect("tempdir");
+        let store = WorkspaceStore::portable(tmp.path().join("ws"));
+        store.init_dirs().expect("init_dirs");
+        let svc = ConnectionService::new(&store);
+
+        let conn = super::build_connection_config(
+            String::from("pg-prod"),
+            String::from("org.angryscan.postgres"),
+            Some(String::from("Prod DB")),
+            Some(r#"{"ssl":{"verify":true},"tags":["a","b"]}"#),
+            &[String::from("host=db.internal"), String::from("port=5432")],
+            &[String::from("password=vault:pg_pass")],
+        )
+        .expect("build ConnectionConfig");
+        svc.create(&conn).expect("create connection");
+
+        let loaded = svc.get("pg-prod").expect("get connection");
+        assert_eq!(loaded.plugin_id, "org.angryscan.postgres");
+        assert_eq!(loaded.secrets.len(), 1);
+        assert!(svc.delete("pg-prod").expect("delete"));
+
+        let bad_uri_conn = super::build_connection_config(
+            String::from("pg-bad"),
+            String::from("org.angryscan.postgres"),
+            None,
+            None,
+            &[String::from(
+                "url=postgres://alice:s3cr3t@db.internal:5432/app",
+            )],
+            &[],
+        )
+        .expect("build bad uri conn");
+        let err = svc
+            .create(&bad_uri_conn)
+            .expect_err("embedded URI credentials must be rejected before disk write");
+        assert!(matches!(
+            err,
+            ads_app::AppError::PlaintextSecretRejected { .. }
+        ));
+        assert!(!store.paths().connections_dir().join("pg-bad.toml").exists());
+    }
+}

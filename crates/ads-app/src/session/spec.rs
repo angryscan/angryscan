@@ -46,7 +46,10 @@ pub(super) fn spec_source_from_scan_source(source: &ScanSource) -> ScanSpecSourc
         },
         ScanSource::Stdin | ScanSource::Reader(_) => ScanSpecSource::Stdin,
         ScanSource::Custom { targets, .. } => ScanSpecSource::Custom {
-            targets: targets.clone(),
+            targets: targets
+                .iter()
+                .map(|t| ads_types::sanitize_uri(t).into_owned())
+                .collect(),
         },
     }
 }
@@ -373,6 +376,13 @@ pub(super) fn index_entry_from_meta(
     meta: &ads_store::ScanMeta,
     targets: Vec<String>,
 ) -> ScanIndexEntry {
+    let sanitized_targets = targets
+        .into_iter()
+        .map(|t| match ads_types::sanitize_uri(&t) {
+            std::borrow::Cow::Borrowed(_) => t,
+            std::borrow::Cow::Owned(sanitized) => sanitized,
+        })
+        .collect();
     ScanIndexEntry {
         scan_ulid: meta.scan_ulid.clone(),
         started_at_ns: meta.started_at_ns,
@@ -384,7 +394,7 @@ pub(super) fn index_entry_from_meta(
         untrusted_packs_allowed: meta.untrusted_packs_allowed,
         untrusted_pack_ids: meta.untrusted_pack_ids.clone(),
         include_raw_values: meta.include_raw_values,
-        targets,
+        targets: sanitized_targets,
     }
 }
 
@@ -607,6 +617,86 @@ mod tests {
         assert_eq!(
             resolve_resume_runtime_overrides(&opts_default, Some(&spec_empty), &zero_profile),
             (None, None)
+        );
+    }
+
+    #[test]
+    fn spec_and_index_targets_sanitize_embedded_credentials_and_preserve_file_uri() {
+        struct DummySource;
+        impl ads_flow::DataSource for DummySource {
+            fn source_id(&self) -> &'static str {
+                "dummy"
+            }
+
+            fn discover(
+                &self,
+                _cancel: &dyn Fn() -> bool,
+                _emit: &mut dyn FnMut(ads_flow::DiscoveryEvent) -> bool,
+            ) -> Result<(), ads_flow::DataSourceError> {
+                Ok(())
+            }
+
+            fn open(
+                &self,
+                _object: &ads_flow::DiscoveredObject,
+            ) -> Result<ads_flow::OpenedObject, ads_flow::DataSourceError> {
+                Err(ads_flow::DataSourceError::Io(String::from("no objects")))
+            }
+        }
+
+        let raw_targets = vec![
+            String::from("postgres://alice:p@ss@db.corp:5432/prod?token=tok_123"),
+            String::from("file:///tmp/a?b#c@d.txt"),
+            String::from(STDIN_SOURCE_URI),
+        ];
+
+        let source = ScanSource::Custom {
+            source: Box::new(DummySource),
+            targets: raw_targets.clone(),
+        };
+        let spec_source = spec_source_from_scan_source(&source);
+        match spec_source {
+            ScanSpecSource::Custom { targets } => {
+                assert_eq!(
+                    targets,
+                    vec![
+                        "postgres://db.corp:5432/prod?token=[REDACTED]",
+                        "file:///tmp/a?b#c@d.txt",
+                        "stdin://-",
+                    ]
+                );
+            }
+            other => panic!("expected Custom, got {other:?}"),
+        }
+
+        let meta = ads_store::ScanMeta {
+            schema_version: ads_config::SCAN_META_SCHEMA_VERSION,
+            scan_ulid: String::from("01TESTSANITIZE0000000000000"),
+            started_at_ns: 1,
+            finished_at_ns: Some(2),
+            status: ads_sink::ScanLifecycleState::Completed,
+            epoch: 0,
+            key_id: [0u8; 32],
+            plan_fingerprint: [0u8; 32],
+            read_plan: ReadPlan::Full,
+            scan_profile: String::from("default"),
+            include_raw_values: false,
+            distinct_spill_threshold_bytes: 1_048_576,
+            detector_manifest: Vec::new(),
+            untrusted_packs_allowed: false,
+            untrusted_pack_ids: Vec::new(),
+            targets: Vec::new(),
+            job_id: None,
+            trigger: ScanTrigger::Manual,
+        };
+        let entry = index_entry_from_meta(&meta, raw_targets);
+        assert_eq!(
+            entry.targets,
+            vec![
+                "postgres://db.corp:5432/prod?token=[REDACTED]",
+                "file:///tmp/a?b#c@d.txt",
+                "stdin://-",
+            ]
         );
     }
 }

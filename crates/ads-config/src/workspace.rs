@@ -13,8 +13,9 @@ use crate::index::{
     rebuild_scan_index, remove_scan_entry, upsert_scan_entry,
 };
 use crate::model::{
-    JobConfig, ScanProfileConfig, TrustConfig, WorkspaceConfig, validate_config,
-    validate_job_config, validate_profile_config, validate_trust_config,
+    ConnectionConfig, JobConfig, ScanProfileConfig, TrustConfig, WorkspaceConfig,
+    parse_connection_toml, validate_config, validate_connection_config_inner, validate_job_config,
+    validate_profile_config, validate_trust_config,
 };
 use crate::packs::{
     LoadedPacks, PackDiscoveryOptions, build_trust_store, discover_and_load_packs,
@@ -54,7 +55,7 @@ impl WorkspaceStore {
         &self.paths
     }
 
-    /// Creates workspace directories (`keys/`, `packs/`, `profiles/`, `jobs/`, `scans/`).
+    /// Creates workspace directories (`keys/`, `packs/`, `profiles/`, `jobs/`, `connections/`, `secrets/`, `scans/`).
     pub fn init_dirs(&self) -> Result<(), ConfigError> {
         self.paths.init_dirs()
     }
@@ -169,6 +170,44 @@ impl WorkspaceStore {
         Ok(jobs)
     }
 
+    /// Loads a [`ConnectionConfig`] by safe `<id>` (`<workspace>/connections/<id>.toml`) or explicit file path.
+    pub fn load_connection(&self, id_or_path: &str) -> Result<ConnectionConfig, ConfigError> {
+        let path = resolve_id_or_path(&self.paths.connections_dir(), id_or_path)?;
+        read_and_validate_connection(&path)
+    }
+
+    /// Validates and atomically persists `connections/<conn.id>.toml`.
+    pub fn save_connection(&self, conn: &ConnectionConfig) -> Result<(), ConfigError> {
+        validate_connection_config_inner(conn, true)?;
+        let path = self
+            .paths
+            .connections_dir()
+            .join(format!("{}.toml", conn.id));
+        write_toml_atomic(&path, conn)
+    }
+
+    /// Lists all valid connections in `<workspace>/connections/*.toml`, sorted by `id`.
+    pub fn list_connections(&self) -> Result<Vec<ConnectionConfig>, ConfigError> {
+        let dir = self.paths.connections_dir();
+        let mut connections = Vec::new();
+        for path in list_toml_files(&dir)? {
+            connections.push(read_and_validate_connection(&path)?);
+        }
+        connections.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(connections)
+    }
+
+    /// Deletes `connections/<id>.toml`, returning `Ok(true)` if removed or `Ok(false)` if absent.
+    pub fn delete_connection(&self, id: &str) -> Result<bool, ConfigError> {
+        validate_safe_id(id)?;
+        let path = self.paths.connections_dir().join(format!("{id}.toml"));
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(ConfigError::io(&path, err)),
+        }
+    }
+
     /// Lists all scans from `scans/index.json`, auto-rebuilding from `scans/*/meta.json` if missing or corrupt.
     pub fn list_scans(&self) -> Result<Vec<ScanIndexEntry>, ConfigError> {
         Ok(load_or_rebuild_index(&self.paths)?.entries)
@@ -226,6 +265,13 @@ impl WorkspaceStore {
         let path = self.paths.scan_spec_file(scan_ulid)?;
         ScanSpec::try_read(&path)
     }
+}
+
+fn read_and_validate_connection(path: &Path) -> Result<ConnectionConfig, ConfigError> {
+    let content = fs::read_to_string(path).map_err(|err| ConfigError::io(path, err))?;
+    let conn = parse_connection_toml(&content, Some(path))?;
+    validate_connection_config_inner(&conn, false).map_err(|err| err.with_path(path))?;
+    Ok(conn)
 }
 
 fn list_toml_files(dir: &Path) -> Result<Vec<PathBuf>, ConfigError> {

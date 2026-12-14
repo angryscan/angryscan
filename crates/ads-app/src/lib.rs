@@ -3,16 +3,19 @@
 
 #![forbid(unsafe_code)]
 
+pub mod connections;
 pub mod error;
 pub mod export;
 pub mod fingerprint;
 pub mod mask;
 pub mod reveal;
+pub mod secrets;
 pub mod session;
 pub mod uri;
 pub mod view;
 pub mod workspace;
 
+pub use connections::{ConnectionService, ResolvedPluginConfig, zeroize_json_value};
 pub use error::AppError;
 pub use export::{ExportScanOptions, ExportService, StreamingSinkOptions};
 pub use fingerprint::{
@@ -24,6 +27,10 @@ pub use mask::{
     MaskService, plan_batch_output_paths, resolve_single_out_path,
 };
 pub use reveal::{RevealContextOptions, RevealContextService};
+pub use secrets::{
+    NonInteractivePromptProvider, SecretPromptProvider, SecretResolver, SecretVaultService,
+    WorkspaceKeyHandle, open_workspace_key,
+};
 pub use session::{
     IncrementalMode, ResumeScanOptions, ScanEvent, ScanOutputTarget, ScanRunOutcome, ScanSession,
     ScanSource, StallTimeoutOverride, StartScanOptions, resume_scan, start_scan,
@@ -34,10 +41,10 @@ pub use workspace::{LoadedPlanState, Workspace, WorkspaceKeyRegistry, WorkspaceO
 
 // Re-export commonly used L2 domain contracts so callers (CLI/TUI/Desktop) need minimal boilerplate.
 pub use ads_config::{
-    ConfigError, JobConfig, Localizer, PackDiscoveryOptions, PackDiscoveryOrigin, PackLoadWarning,
-    SCAN_SPEC_FILE_NAME, SCAN_SPEC_SCHEMA_VERSION, ScanIndexEntry, ScanPackSnapshot,
-    ScanProfileConfig, ScanSpec, ScanSpecSource, TrustConfig, WorkspaceConfig, WorkspaceMode,
-    WorkspacePaths, WorkspaceStore,
+    ConfigError, ConnectionConfig, JobConfig, Localizer, PackDiscoveryOptions, PackDiscoveryOrigin,
+    PackLoadWarning, SCAN_SPEC_FILE_NAME, SCAN_SPEC_SCHEMA_VERSION, ScanIndexEntry,
+    ScanPackSnapshot, ScanProfileConfig, ScanSpec, ScanSpecSource, SecretRef, TrustConfig,
+    WorkspaceConfig, WorkspaceMode, WorkspacePaths, WorkspaceStore, validate_connection_config,
 };
 pub use ads_detect::{DetectionPlan, PlanOptions, ScanProfile, UserSignature};
 pub use ads_export::{ExportFormat, ExportGroupBy, StreamExportFormat, StreamingExportSink};
@@ -47,7 +54,8 @@ pub use ads_mem::{AntiBombLimits, MemoryProfile};
 pub use ads_reveal::{
     ContextDisplayMode, InMemoryKeystoreBackend, KeyLookup, KeyProviderConfig, KeyProviderError,
     KeyProviderWarning, KeySource, KeyStore, LedgerMasterKey, MaskOutcome, MaskWarning,
-    OsKeystoreBackend, RevealContextOutcome, SpanVerifyStatus,
+    OsKeystoreBackend, RevealContextOutcome, RotateReport, SecretEntryMeta, SecretVaultError,
+    SpanVerifyStatus,
 };
 pub use ads_sink::{
     DiscoveryStats, FindingRecord, ObjectScanSummary, ObjectStatus, ScanLifecycleState,

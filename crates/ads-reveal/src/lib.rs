@@ -6,6 +6,7 @@ pub mod masker;
 pub mod resolver;
 pub mod reveal;
 pub mod rewriter;
+pub mod vault;
 pub mod verify;
 #[cfg(windows)]
 mod windows_acl;
@@ -21,6 +22,7 @@ pub use key::{
     KeyProviderError, KeyProviderResult, KeyProviderWarning, KeySource, KeyStore, LedgerMasterKey,
     OsKeystoreBackend, SystemKeystoreBackend, WINDOWS_SID_BUILTIN_ADMINS, WINDOWS_SID_LOCAL_SYSTEM,
     WindowsAceDescriptor, WindowsAceKind, WindowsDaclDescriptor, evaluate_windows_dacl,
+    load_and_verify_key_file,
 };
 pub use masker::{
     MaskItem, MaskOptions, MaskOutcome, MaskWarning, STREAMING_MASK_THRESHOLD_BYTES,
@@ -40,6 +42,11 @@ pub use reveal::{
     RevealRequest, RevealedOccurrence,
 };
 pub use rewriter::{FlatFileRewriter, FormatRewriter, MaskDispatcher};
+pub use vault::{
+    MAX_VAULT_FILE_BYTES, RotateReport, SecretEntryMeta, SecretVault, SecretVaultError,
+    VAULT_AEAD_XCHACHA20_POLY1305, VAULT_FORMAT_VERSION, VAULT_HEADER_LEN, VAULT_KDF_HKDF_SHA256,
+    VAULT_MAGIC, validate_secret_key,
+};
 pub use verify::{
     DEFAULT_STREAMING_CHUNK_BYTES, DetectorCatalog, InMemoryDetectorCatalog, SpanVerifyStatus,
     UnsupportedDetectorError, UserSigBoundary, UserSignatureSpec, extract_flat_file_range,

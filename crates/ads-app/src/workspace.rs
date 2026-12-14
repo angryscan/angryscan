@@ -15,8 +15,7 @@ use ads_detect::{DetectionPlan, PlanOptions, ScanProfile};
 use ads_mem::MemoryGovernor;
 use ads_pack::{Pack, PackSourceKind};
 use ads_reveal::{
-    KeyLookup, KeyProviderResult, KeyProviderWarning, KeySource, KeyStore, LedgerMasterKey,
-    OsKeystoreBackend,
+    KeyLookup, KeyProviderWarning, KeySource, KeyStore, LedgerMasterKey, OsKeystoreBackend,
 };
 use arc_swap::ArcSwap;
 use zeroize::Zeroizing;
@@ -227,22 +226,17 @@ impl Workspace {
             store.init_dirs()?;
         }
 
-        let config = store.load_or_default_config()?;
+        let key_handle = crate::open_workspace_key(
+            &store,
+            options.passphrase.as_deref().map(String::as_str),
+            options.keystore_backend.as_deref(),
+        )?;
+        let config = key_handle.config;
         let effective_locale = options.locale_override.as_deref().unwrap_or(&config.locale);
         let localizer = Localizer::new(effective_locale);
-
-        let kp_config = config.key_provider.to_key_provider_config(
-            store.paths(),
-            options.passphrase.as_deref().map(String::as_str),
-        )?;
-        let KeyProviderResult {
-            master_key,
-            source: key_source,
-            warning: key_warning,
-        } = match options.keystore_backend.as_deref() {
-            Some(backend) => LedgerMasterKey::initialize(&kp_config, Some(backend))?,
-            None => LedgerMasterKey::initialize_with_system_keystore(&kp_config)?,
-        };
+        let master_key = key_handle.master_key;
+        let key_source = key_handle.key_source;
+        let key_warning = key_handle.key_warning;
 
         let keys = WorkspaceKeyRegistry::new();
         keys.insert(master_key.clone());
@@ -503,6 +497,18 @@ impl Workspace {
     #[must_use]
     pub fn export_service(&self) -> crate::ExportService<'_> {
         crate::ExportService::new(self)
+    }
+
+    /// Returns a [`crate::ConnectionService`] bound to this workspace's [`WorkspaceStore`].
+    #[must_use]
+    pub const fn connections(&self) -> crate::ConnectionService<'_> {
+        crate::ConnectionService::new(self.store())
+    }
+
+    /// Returns a [`crate::SecretVaultService`] bound to this workspace's [`WorkspaceStore`] and active master key.
+    #[must_use]
+    pub fn secret_vault(&self) -> crate::SecretVaultService<'_> {
+        crate::SecretVaultService::new(self.store(), self.active_key.clone(), self.key_source)
     }
 
     pub(crate) fn scan_dir(&self, scan_ulid: &str) -> Result<PathBuf, AppError> {

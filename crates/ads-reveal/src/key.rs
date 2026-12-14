@@ -1042,7 +1042,7 @@ fn init_auto(
     })
 }
 
-fn load_and_verify_key_file(path: &Path) -> Result<LedgerMasterKey, KeyProviderError> {
+pub fn load_and_verify_key_file(path: &Path) -> Result<LedgerMasterKey, KeyProviderError> {
     let file = match File::open(path) {
         Ok(f) => f,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -1129,7 +1129,10 @@ fn parse_hex_key_str(raw: &str, path: &Path) -> Result<LedgerMasterKey, KeyProvi
 }
 
 #[cfg(unix)]
-fn check_key_file_permissions(path: &Path, meta: &fs::Metadata) -> Result<(), KeyProviderError> {
+pub(crate) fn check_key_file_permissions(
+    path: &Path,
+    meta: &fs::Metadata,
+) -> Result<(), KeyProviderError> {
     use std::os::unix::fs::PermissionsExt;
     let mode = meta.permissions().mode() & 0o777;
     if mode & 0o077 != 0 {
@@ -1142,7 +1145,10 @@ fn check_key_file_permissions(path: &Path, meta: &fs::Metadata) -> Result<(), Ke
 }
 
 #[cfg(windows)]
-fn check_key_file_permissions(path: &Path, _meta: &fs::Metadata) -> Result<(), KeyProviderError> {
+pub(crate) fn check_key_file_permissions(
+    path: &Path,
+    _meta: &fs::Metadata,
+) -> Result<(), KeyProviderError> {
     let current_sid = crate::windows_acl::current_user_sid()?;
     let dacl = crate::windows_acl::inspect_file_dacl(path)?;
     evaluate_windows_dacl(dacl.as_ref(), &current_sid).map_err(|err| match err {
@@ -1157,11 +1163,31 @@ fn check_key_file_permissions(path: &Path, _meta: &fs::Metadata) -> Result<(), K
 }
 
 #[cfg(not(any(unix, windows)))]
-fn check_key_file_permissions(_path: &Path, _meta: &fs::Metadata) -> Result<(), KeyProviderError> {
+pub(crate) fn check_key_file_permissions(
+    _path: &Path,
+    _meta: &fs::Metadata,
+) -> Result<(), KeyProviderError> {
     Ok(())
 }
 
 fn write_atomic_restricted_file(target: &Path, contents: &[u8]) -> io::Result<()> {
+    write_atomic_restricted_file_with_mode(target, ".ads_key_", contents, false)
+}
+
+pub(crate) fn write_atomic_restricted_file_replace(
+    target: &Path,
+    prefix: &str,
+    contents: &[u8],
+) -> io::Result<()> {
+    write_atomic_restricted_file_with_mode(target, prefix, contents, true)
+}
+
+fn write_atomic_restricted_file_with_mode(
+    target: &Path,
+    prefix: &str,
+    contents: &[u8],
+    replace: bool,
+) -> io::Result<()> {
     let parent = match target.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -1170,9 +1196,7 @@ fn write_atomic_restricted_file(target: &Path, contents: &[u8]) -> io::Result<()
         fs::create_dir_all(parent)?;
     }
 
-    let mut temp = TempFileBuilder::new()
-        .prefix(".ads_key_")
-        .tempfile_in(parent)?;
+    let mut temp = TempFileBuilder::new().prefix(prefix).tempfile_in(parent)?;
 
     #[cfg(unix)]
     {
@@ -1190,7 +1214,12 @@ fn write_atomic_restricted_file(target: &Path, contents: &[u8]) -> io::Result<()
     temp.as_file_mut().write_all(contents)?;
     temp.as_file().sync_all()?;
 
-    temp.persist_noclobber(target).map_err(|e| e.error)?;
+    let persist_result = if replace {
+        temp.persist(target)
+    } else {
+        temp.persist_noclobber(target)
+    };
+    persist_result.map_err(|e| e.error)?;
 
     #[cfg(unix)]
     if let Ok(dir) = File::open(parent) {
@@ -1353,5 +1382,68 @@ mod tests {
             .expect("KeystoreUnavailable must fall back to LocalKeyFile");
         assert_eq!(ok.source, KeySource::LocalKeyFile);
         assert!(disk_key_path.exists());
+    }
+
+    #[test]
+    fn write_atomic_restricted_file_replace_creates_and_replaces_with_0600_and_no_leftover_temps() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nested_dir = dir.path().join("nested").join("secrets");
+        let target = nested_dir.join("vault.enc");
+        let prefix = ".tmp_vault_";
+
+        write_atomic_restricted_file_replace(&target, prefix, b"first-payload")
+            .expect("create new restricted file");
+        assert_eq!(fs::read(&target).expect("read created"), b"first-payload");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&target)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+        }
+
+        write_atomic_restricted_file_replace(&target, prefix, b"second-replaced-payload")
+            .expect("replace existing restricted file");
+        assert_eq!(
+            fs::read(&target).expect("read replaced"),
+            b"second-replaced-payload"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&target)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let noclobber_err = write_atomic_restricted_file(&target, b"should-not-clobber")
+            .expect_err("write_atomic_restricted_file must fail with AlreadyExists");
+        assert_eq!(noclobber_err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            fs::read(&target).expect("read after noclobber"),
+            b"second-replaced-payload"
+        );
+
+        let entries: Vec<String> = fs::read_dir(&nested_dir)
+            .expect("read_dir")
+            .map(|entry| {
+                entry
+                    .expect("dir entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(entries, vec![String::from("vault.enc")]);
     }
 }

@@ -201,6 +201,12 @@ impl UiWidget {
             _ => None,
         }
     }
+
+    /// Returns `true` when this widget represents a sensitive secret or password input.
+    #[must_use]
+    pub const fn is_secret(self) -> bool {
+        matches!(self, Self::Secret | Self::Password)
+    }
 }
 
 /// Extracted UI form field metadata derived from `config.schema.json` and `.ftl` locales.
@@ -553,6 +559,30 @@ impl ConfigSchema {
 
         Ok(fields)
     }
+
+    /// Recursively collects dot-separated paths of properties whose `"x-ads-widget"` is
+    /// `"secret"` or `"password"`, rejecting empty property names or names containing `'.'` on
+    /// secret paths.
+    pub fn secret_field_paths(&self) -> Result<BTreeSet<String>, PluginError> {
+        let mut paths = BTreeSet::new();
+        walk_schema_properties(
+            &self.raw,
+            None,
+            false,
+            &mut |path, path_has_invalid_segment, _prop_obj, widget| {
+                if widget.is_some_and(UiWidget::is_secret) {
+                    if path_has_invalid_segment {
+                        return Err(PluginError::InvalidConfigSchema(format!(
+                            "secret property path '{path}' cannot contain empty segments or '.' inside a property name"
+                        )));
+                    }
+                    paths.insert(path.to_owned());
+                }
+                Ok(())
+            },
+        )?;
+        Ok(paths)
+    }
 }
 
 fn parse_ui_widget_hint(
@@ -571,31 +601,69 @@ fn parse_ui_widget_hint(
     Ok(Some(widget))
 }
 
-fn validate_ui_hints(schema: &Value) -> Result<(), PluginError> {
-    let Some(props) = schema.get("properties").and_then(Value::as_object) else {
+fn walk_schema_properties<F>(
+    schema: &Value,
+    prefix: Option<&str>,
+    ancestor_has_invalid_segment: bool,
+    visit: &mut F,
+) -> Result<(), PluginError>
+where
+    F: FnMut(
+        &str,
+        bool,
+        &serde_json::Map<String, Value>,
+        Option<UiWidget>,
+    ) -> Result<(), PluginError>,
+{
+    let Some(props_val) = schema.get("properties") else {
         return Ok(());
     };
+    let Some(props) = props_val.as_object() else {
+        let location = prefix.unwrap_or("root");
+        return Err(PluginError::InvalidConfigSchema(format!(
+            "'{location}' properties must be a JSON object"
+        )));
+    };
     for (key, prop) in props {
+        let path = match prefix {
+            Some(prefix) => format!("{prefix}.{key}"),
+            None => key.clone(),
+        };
         let Some(prop_obj) = prop.as_object() else {
             return Err(PluginError::InvalidConfigSchema(format!(
-                "property '{key}' schema must be a JSON object"
+                "property '{path}' schema must be a JSON object"
             )));
         };
-        let _ = parse_ui_widget_hint(key, prop_obj)?;
-        if let Some(i18n_val) = prop_obj.get("x-ads-i18n-key") {
-            let Some(s) = i18n_val.as_str() else {
-                return Err(PluginError::InvalidConfigSchema(format!(
-                    "property '{key}' x-ads-i18n-key must be a string"
-                )));
-            };
-            if s.is_empty() {
-                return Err(PluginError::InvalidConfigSchema(format!(
-                    "property '{key}' x-ads-i18n-key cannot be empty"
-                )));
-            }
-        }
+        let widget = parse_ui_widget_hint(&path, prop_obj)?;
+        let path_has_invalid_segment =
+            ancestor_has_invalid_segment || key.is_empty() || key.contains('.');
+        visit(&path, path_has_invalid_segment, prop_obj, widget)?;
+        walk_schema_properties(prop, Some(&path), path_has_invalid_segment, visit)?;
     }
     Ok(())
+}
+
+fn validate_ui_hints(schema: &Value) -> Result<(), PluginError> {
+    walk_schema_properties(
+        schema,
+        None,
+        false,
+        &mut |path, _path_has_invalid_segment, prop_obj, _widget| {
+            if let Some(i18n_val) = prop_obj.get("x-ads-i18n-key") {
+                let Some(s) = i18n_val.as_str() else {
+                    return Err(PluginError::InvalidConfigSchema(format!(
+                        "property '{path}' x-ads-i18n-key must be a string"
+                    )));
+                };
+                if s.is_empty() {
+                    return Err(PluginError::InvalidConfigSchema(format!(
+                        "property '{path}' x-ads-i18n-key cannot be empty"
+                    )));
+                }
+            }
+            Ok(())
+        },
+    )
 }
 
 fn resolve_label(
@@ -779,5 +847,73 @@ impl PluginManifest {
     #[must_use]
     pub const fn pool(&self) -> PoolKind {
         self.kind.pool()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn walk_schema_properties_distinguishes_root_none_from_empty_key_prefix() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "": {
+                    "type": "object",
+                    "properties": {
+                        "token": { "type": "string", "x-ads-widget": "secret" }
+                    }
+                },
+                "auth": {
+                    "type": "object",
+                    "properties": {
+                        "token": { "type": "string", "x-ads-widget": "password" }
+                    }
+                }
+            }
+        });
+
+        let mut visited = Vec::new();
+        walk_schema_properties(&schema, None, false, &mut |path, invalid, _, widget| {
+            visited.push((path.to_owned(), invalid, widget));
+            Ok(())
+        })
+        .expect("walk should succeed");
+
+        assert_eq!(
+            visited,
+            vec![
+                (String::new(), true, None),
+                (String::from(".token"), true, Some(UiWidget::Secret)),
+                (String::from("auth"), false, None),
+                (String::from("auth.token"), false, Some(UiWidget::Password)),
+            ]
+        );
+    }
+
+    #[test]
+    fn walk_schema_properties_reports_distinct_location_for_root_and_empty_key() {
+        let root_invalid = serde_json::json!({ "properties": 42 });
+        let err = walk_schema_properties(&root_invalid, None, false, &mut |_, _, _, _| Ok(()))
+            .expect_err("root non-object properties must fail");
+        assert!(
+            matches!(&err, PluginError::InvalidConfigSchema(msg) if msg.contains("'root'")),
+            "expected 'root' in error, got {err:?}"
+        );
+
+        let empty_key_invalid = serde_json::json!({
+            "properties": {
+                "": {
+                    "properties": 42
+                }
+            }
+        });
+        let err = walk_schema_properties(&empty_key_invalid, None, false, &mut |_, _, _, _| Ok(()))
+            .expect_err("empty-key non-object properties must fail");
+        assert!(
+            matches!(&err, PluginError::InvalidConfigSchema(msg) if msg.contains("''") && !msg.contains("'root'")),
+            "expected '' (not 'root') in error, got {err:?}"
+        );
     }
 }
