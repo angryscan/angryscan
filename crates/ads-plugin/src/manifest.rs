@@ -201,6 +201,12 @@ impl UiWidget {
             _ => None,
         }
     }
+
+    /// Returns `true` when this widget represents a sensitive secret or password input.
+    #[must_use]
+    pub const fn is_secret(self) -> bool {
+        matches!(self, Self::Secret | Self::Password)
+    }
 }
 
 /// Extracted UI form field metadata derived from `config.schema.json` and `.ftl` locales.
@@ -553,6 +559,29 @@ impl ConfigSchema {
 
         Ok(fields)
     }
+
+    /// Recursively collects dot-separated paths of properties whose `"x-ads-widget"` is
+    /// `"secret"` or `"password"`, rejecting property names containing `'.'` on secret paths.
+    pub fn secret_field_paths(&self) -> Result<BTreeSet<String>, PluginError> {
+        let mut paths = BTreeSet::new();
+        walk_schema_properties(
+            &self.raw,
+            "",
+            false,
+            &mut |path, path_has_dot, _prop_obj, widget| {
+                if widget.is_some_and(UiWidget::is_secret) {
+                    if path_has_dot {
+                        return Err(PluginError::InvalidConfigSchema(format!(
+                            "secret property path '{path}' cannot contain '.' inside a property name"
+                        )));
+                    }
+                    paths.insert(path.to_owned());
+                }
+                Ok(())
+            },
+        )?;
+        Ok(paths)
+    }
 }
 
 fn parse_ui_widget_hint(
@@ -571,31 +600,69 @@ fn parse_ui_widget_hint(
     Ok(Some(widget))
 }
 
-fn validate_ui_hints(schema: &Value) -> Result<(), PluginError> {
-    let Some(props) = schema.get("properties").and_then(Value::as_object) else {
+fn walk_schema_properties<F>(
+    schema: &Value,
+    prefix: &str,
+    ancestor_has_dot: bool,
+    visit: &mut F,
+) -> Result<(), PluginError>
+where
+    F: FnMut(
+        &str,
+        bool,
+        &serde_json::Map<String, Value>,
+        Option<UiWidget>,
+    ) -> Result<(), PluginError>,
+{
+    let Some(props_val) = schema.get("properties") else {
         return Ok(());
     };
+    let Some(props) = props_val.as_object() else {
+        let location = if prefix.is_empty() { "root" } else { prefix };
+        return Err(PluginError::InvalidConfigSchema(format!(
+            "'{location}' properties must be a JSON object"
+        )));
+    };
     for (key, prop) in props {
+        let path = if prefix.is_empty() {
+            key.clone()
+        } else {
+            format!("{prefix}.{key}")
+        };
         let Some(prop_obj) = prop.as_object() else {
             return Err(PluginError::InvalidConfigSchema(format!(
-                "property '{key}' schema must be a JSON object"
+                "property '{path}' schema must be a JSON object"
             )));
         };
-        let _ = parse_ui_widget_hint(key, prop_obj)?;
-        if let Some(i18n_val) = prop_obj.get("x-ads-i18n-key") {
-            let Some(s) = i18n_val.as_str() else {
-                return Err(PluginError::InvalidConfigSchema(format!(
-                    "property '{key}' x-ads-i18n-key must be a string"
-                )));
-            };
-            if s.is_empty() {
-                return Err(PluginError::InvalidConfigSchema(format!(
-                    "property '{key}' x-ads-i18n-key cannot be empty"
-                )));
-            }
-        }
+        let widget = parse_ui_widget_hint(&path, prop_obj)?;
+        let path_has_dot = ancestor_has_dot || key.contains('.');
+        visit(&path, path_has_dot, prop_obj, widget)?;
+        walk_schema_properties(prop, &path, path_has_dot, visit)?;
     }
     Ok(())
+}
+
+fn validate_ui_hints(schema: &Value) -> Result<(), PluginError> {
+    walk_schema_properties(
+        schema,
+        "",
+        false,
+        &mut |path, _path_has_dot, prop_obj, _widget| {
+            if let Some(i18n_val) = prop_obj.get("x-ads-i18n-key") {
+                let Some(s) = i18n_val.as_str() else {
+                    return Err(PluginError::InvalidConfigSchema(format!(
+                        "property '{path}' x-ads-i18n-key must be a string"
+                    )));
+                };
+                if s.is_empty() {
+                    return Err(PluginError::InvalidConfigSchema(format!(
+                        "property '{path}' x-ads-i18n-key cannot be empty"
+                    )));
+                }
+            }
+            Ok(())
+        },
+    )
 }
 
 fn resolve_label(
@@ -779,5 +846,131 @@ impl PluginManifest {
     #[must_use]
     pub const fn pool(&self) -> PoolKind {
         self.kind.pool()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_ui_hints_rejects_invalid_nested_widget_and_empty_i18n_key() {
+        let nested_bad_widget = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "auth": {
+                    "type": "object",
+                    "properties": {
+                        "token": {
+                            "type": "string",
+                            "x-ads-widget": "bad_widget"
+                        }
+                    }
+                }
+            }
+        });
+        assert!(matches!(
+            ConfigSchema::from_value(nested_bad_widget),
+            Err(PluginError::InvalidConfigSchema(_))
+        ));
+
+        let nested_empty_i18n = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "auth": {
+                    "type": "object",
+                    "properties": {
+                        "token": {
+                            "type": "string",
+                            "x-ads-widget": "secret",
+                            "x-ads-i18n-key": ""
+                        }
+                    }
+                }
+            }
+        });
+        assert!(matches!(
+            ConfigSchema::from_value(nested_empty_i18n),
+            Err(PluginError::InvalidConfigSchema(_))
+        ));
+    }
+
+    #[test]
+    fn ui_widget_is_secret_matches_secret_and_password_only() {
+        assert!(UiWidget::Secret.is_secret());
+        assert!(UiWidget::Password.is_secret());
+        for widget in [
+            UiWidget::Text,
+            UiWidget::Number,
+            UiWidget::Integer,
+            UiWidget::Boolean,
+            UiWidget::Toggle,
+            UiWidget::Select,
+            UiWidget::Textarea,
+            UiWidget::File,
+            UiWidget::Directory,
+        ] {
+            assert!(!widget.is_secret());
+        }
+    }
+
+    #[test]
+    fn secret_field_paths_collects_nested_secrets_and_rejects_dots() {
+        let schema = ConfigSchema::from_value(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "host": { "type": "string", "x-ads-widget": "text" },
+                "meta.info": { "type": "string" },
+                "auth": {
+                    "type": "object",
+                    "properties": {
+                        "token": { "type": "string", "x-ads-widget": "secret" },
+                        "user": { "type": "string" }
+                    }
+                },
+                "proxy": {
+                    "type": "object",
+                    "properties": {
+                        "pass": { "type": "string", "x-ads-widget": "password" }
+                    }
+                }
+            }
+        }))
+        .expect("valid schema");
+
+        let paths = schema.secret_field_paths().expect("secret paths");
+        assert_eq!(
+            paths,
+            BTreeSet::from([String::from("auth.token"), String::from("proxy.pass")])
+        );
+
+        let dotted_secret = ConfigSchema::from_value(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "a.b": { "type": "string", "x-ads-widget": "secret" }
+            }
+        }))
+        .expect("schema compiles");
+        assert!(matches!(
+            dotted_secret.secret_field_paths(),
+            Err(PluginError::InvalidConfigSchema(_))
+        ));
+
+        let dotted_ancestor = ConfigSchema::from_value(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "a.b": {
+                    "type": "object",
+                    "properties": {
+                        "pass": { "type": "string", "x-ads-widget": "password" }
+                    }
+                }
+            }
+        }))
+        .expect("schema compiles");
+        assert!(matches!(
+            dotted_ancestor.secret_field_paths(),
+            Err(PluginError::InvalidConfigSchema(_))
+        ));
     }
 }
