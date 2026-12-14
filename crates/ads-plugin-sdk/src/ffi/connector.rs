@@ -15,7 +15,10 @@ use super::{
     StaticVtable, err_status, opt_str_to_c, owned_segment_as_borrowed, read_bytes,
     read_required_str, read_sized_struct, segment_to_c, str_to_c, u32_size_of,
 };
-use crate::error::{ADS_ERR_INTERNAL_PANIC, ADS_ERR_INVALID_ARGUMENT, ADS_OK, SdkError, SdkResult};
+use crate::error::{
+    ADS_ERR_BUFFER_TOO_SMALL, ADS_ERR_INTERNAL_PANIC, ADS_ERR_INVALID_ARGUMENT, ADS_OK, SdkError,
+    SdkResult,
+};
 use crate::traits::{
     ConnectorOpenMode, ConnectorPlugin, DiscoverCallbacks, DiscoverCallbacksOps, DiscoveredObject,
     MutableSlice, OwnedRecordRow,
@@ -384,10 +387,25 @@ unsafe extern "C" fn connector_fetch_locator_slice<T: ConnectorPlugin>(
         let plugin = unsafe { &*(state.cast::<T>()) };
         let mut slice_wrap = MutableSlice::new(dest);
         let res = plugin.fetch_locator_slice(uri, seg_bytes, &mut slice_wrap);
-        raw_buf.len = slice_wrap.output_len();
         match res {
-            Ok(()) => ADS_OK,
-            Err(err) => err_status(&err),
+            Ok(()) => {
+                let out_len = slice_wrap.output_len();
+                raw_buf.len = out_len;
+                if slice_wrap.has_required_len() || out_len > raw_buf.cap {
+                    ADS_ERR_BUFFER_TOO_SMALL
+                } else {
+                    ADS_OK
+                }
+            }
+            Err(err) => {
+                let status = err_status(&err);
+                raw_buf.len = if status == ADS_ERR_BUFFER_TOO_SMALL {
+                    slice_wrap.output_len()
+                } else {
+                    0
+                };
+                status
+            }
         }
     }))
     .unwrap_or(ADS_ERR_INTERNAL_PANIC)

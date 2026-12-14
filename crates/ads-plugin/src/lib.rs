@@ -39,9 +39,10 @@ pub use native_abi::{
 };
 pub use registry::{
     BUNDLE_STREAM_CHUNK_BYTES, BundleStreamLimits, DEFAULT_MAX_BUNDLE_ARTIFACT_BYTES,
-    DEFAULT_MAX_BUNDLE_TOTAL_BYTES, InstalledBundle, MAX_REGISTRY_INDEX_BYTES, RegistryIndex,
-    RegistryModuleEntry, RegistryTrustStore, VerifiedBundle, verify_adsbundle_bytes,
-    verify_adsbundle_file, verify_adsbundle_file_streaming, verify_adsbundle_reader,
+    DEFAULT_MAX_BUNDLE_ENTRIES, DEFAULT_MAX_BUNDLE_TOTAL_BYTES, InstalledBundle,
+    MAX_REGISTRY_INDEX_BYTES, RegistryIndex, RegistryModuleEntry, RegistryTrustStore,
+    VerifiedBundle, verify_adsbundle_bytes, verify_adsbundle_file,
+    verify_adsbundle_file_streaming, verify_adsbundle_reader,
 };
 pub use supervisor::{
     DEFAULT_MAX_CONSECUTIVE_FAULTS, PluginState, PluginSupervisor, SupervisedBatchOutcome,

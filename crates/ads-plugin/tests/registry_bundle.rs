@@ -1,9 +1,9 @@
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 
 use ads_plugin::{
-    BUNDLE_STREAM_CHUNK_BYTES, BundleError, BundleStreamLimits, ExecutionMode,
-    MAX_REGISTRY_INDEX_BYTES, NativeTrustOrigin, RegistryTrustStore, verify_adsbundle_bytes,
-    verify_adsbundle_file, verify_adsbundle_file_streaming,
+    BUNDLE_STREAM_CHUNK_BYTES, BundleError, BundleStreamLimits, DEFAULT_MAX_BUNDLE_ENTRIES,
+    ExecutionMode, MAX_REGISTRY_INDEX_BYTES, NativeTrustOrigin, RegistryTrustStore,
+    verify_adsbundle_bytes, verify_adsbundle_file, verify_adsbundle_file_streaming,
 };
 use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
@@ -939,5 +939,116 @@ fn streaming_verifier_overwrites_safely_and_refuses_dest_directory_with_rollback
         std::fs::read(dir_conflict_dest.join("second.so").join("keep.txt"))
             .expect("blocking directory contents preserved"),
         b"must-not-be-deleted"
+    );
+}
+
+#[test]
+fn verifies_bundle_bytes_with_pax_extended_header_sizes() {
+    let official_sk = SigningKey::from_bytes(&[0x88u8; 32]);
+    let mut trust = RegistryTrustStore::empty();
+    trust
+        .add_official_pubkey(&official_sk.verifying_key().to_bytes())
+        .expect("valid official pubkey");
+
+    let pax_payload = [0x42u8; 16];
+    let pax_mod = module_json("pax-mod", "libpax.so", &pax_payload);
+    let pax_idx = build_index_json(&format!("[{pax_mod}]"));
+    let pax_sig = official_sk.sign(&pax_idx).to_bytes();
+
+    let mut pax_tar = Vec::new();
+    append_raw_tar_entry(&mut pax_tar, "index.json", b'0', &pax_idx);
+    // PAX extended header overrides ustar size = 0 with actual 64-byte signature size.
+    append_raw_tar_entry(&mut pax_tar, "PaxHeaders.0/index.sig", b'x', b"11 size=64\n");
+    append_raw_tar_entry(&mut pax_tar, "index.sig", b'0', &[]);
+    pax_tar.extend_from_slice(&pax_sig);
+    pax_tar.resize(pax_tar.len() + (512 - pax_sig.len()), 0);
+    // PAX extended header overrides ustar size = 0 with actual 16-byte payload size.
+    append_raw_tar_entry(&mut pax_tar, "PaxHeaders.0/libpax.so", b'x', b"11 size=16\n");
+    append_raw_tar_entry(&mut pax_tar, "artifacts/libpax.so", b'0', &[]);
+    pax_tar.extend_from_slice(&pax_payload);
+    pax_tar.resize(pax_tar.len() + (512 - pax_payload.len()), 0);
+    finish_raw_tar(&mut pax_tar);
+
+    let verified = verify_adsbundle_bytes(&pax_tar, &trust).expect("PAX bundle bytes should verify");
+    assert_eq!(verified.artifacts.get("libpax.so").unwrap(), &pax_payload);
+}
+
+#[test]
+fn streaming_verifier_enforces_max_entries_before_signature_check() {
+    assert_eq!(DEFAULT_MAX_BUNDLE_ENTRIES, 10_000);
+    let default_limits = BundleStreamLimits::default();
+    assert_eq!(default_limits.max_entries, DEFAULT_MAX_BUNDLE_ENTRIES);
+
+    let official_sk = SigningKey::from_bytes(&[0x99u8; 32]);
+    let mut trust = RegistryTrustStore::empty();
+    trust
+        .add_official_pubkey(&official_sk.verifying_key().to_bytes())
+        .expect("valid official pubkey");
+
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let dest = tmp.path().join("dest");
+    std::fs::create_dir(&dest).expect("create dest");
+
+    // Unsigned/forged bundle with 4 entries and max_entries = 2 must fail with InvalidRegistryIndex
+    // before signature verification runs.
+    let artifact_bytes = b"abc";
+    let mod_json = module_json("entry-mod", "libentry.so", artifact_bytes);
+    let index_json = build_index_json(&format!("[{mod_json}]"));
+    let valid_sig = official_sk.sign(&index_json).to_bytes();
+
+    let unsigned_four_entries = tmp.path().join("unsigned-four.adsbundle");
+    std::fs::write(
+        &unsigned_four_entries,
+        build_tar_entries(&[
+            ("artifacts/a.so", b"a"),
+            ("artifacts/b.so", b"b"),
+            ("artifacts/c.so", b"c"),
+            ("index.json", &index_json),
+        ]),
+    )
+    .expect("write unsigned four-entry bundle");
+
+    let tight_entry_limits = BundleStreamLimits {
+        max_entries: 2,
+        ..Default::default()
+    };
+    assert!(matches!(
+        verify_adsbundle_file_streaming(&unsigned_four_entries, &dest, &trust, &tight_entry_limits),
+        Err(BundleError::InvalidRegistryIndex(_))
+    ));
+    assert_dir_empty(&dest);
+
+    // Validly signed 3-entry bundle fails at max_entries = 2 and succeeds at max_entries = 3.
+    let valid_three_entries = tmp.path().join("valid-three.adsbundle");
+    std::fs::write(
+        &valid_three_entries,
+        build_tar_entries(&[
+            ("index.json", &index_json),
+            ("index.sig", &valid_sig),
+            ("artifacts/libentry.so", artifact_bytes),
+        ]),
+    )
+    .expect("write valid three-entry bundle");
+
+    assert!(matches!(
+        verify_adsbundle_file_streaming(&valid_three_entries, &dest, &trust, &tight_entry_limits),
+        Err(BundleError::InvalidRegistryIndex(_))
+    ));
+    assert_dir_empty(&dest);
+
+    let exact_entry_limits = BundleStreamLimits {
+        max_entries: 3,
+        ..Default::default()
+    };
+    let installed = verify_adsbundle_file_streaming(
+        &valid_three_entries,
+        &dest,
+        &trust,
+        &exact_entry_limits,
+    )
+    .expect("exact max_entries=3 should succeed");
+    assert_eq!(
+        std::fs::read(installed.artifacts.get("libentry.so").unwrap()).expect("read libentry.so"),
+        artifact_bytes
     );
 }

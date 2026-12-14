@@ -736,30 +736,38 @@ impl<'a> MutableSlice<'a> {
         Ok(())
     }
 
-    /// Returns a mutable uninitialized view of the destination buffer for custom in-place writes
-    /// followed by [`Self::set_written`].
-    #[must_use]
-    pub fn as_uninit_mut_slice(&mut self) -> &mut [MaybeUninit<u8>] {
-        self.buf
-    }
-
-    /// Records the number of bytes written directly into [`Self::as_uninit_mut_slice`].
-    pub fn set_written(&mut self, len: usize) -> SdkResult<()> {
-        if len > self.buf.len() {
+    /// Appends `data` after previously written bytes in the destination buffer.
+    ///
+    /// If `written + data.len() > self.capacity()`, records the total required length and returns
+    /// `ADS_ERR_BUFFER_TOO_SMALL` without advancing `written`.
+    pub fn append_bytes(&mut self, data: &[u8]) -> SdkResult<()> {
+        let Some(required) = self.written.checked_add(data.len()) else {
             self.written = 0;
-            self.required_len = Some(len);
+            self.required_len = Some(usize::MAX);
             return Err(SdkError::buffer_too_small(format!(
-                "written length {len} exceeds capacity {}",
+                "locator slice length overflow, capacity is {}",
+                self.buf.len()
+            )));
+        };
+        if required > self.buf.len() {
+            self.written = 0;
+            self.required_len = Some(required);
+            return Err(SdkError::buffer_too_small(format!(
+                "locator slice requires {required} bytes, capacity is {}",
                 self.buf.len()
             )));
         }
-        self.written = len;
+        for (dst, &src) in self.buf[self.written..required].iter_mut().zip(data) {
+            dst.write(src);
+        }
+        self.written = required;
         self.required_len = None;
         Ok(())
     }
 
     /// Explicitly marks the required byte length when the buffer is too small, returning
     /// `ADS_ERR_BUFFER_TOO_SMALL`.
+    #[must_use]
     pub fn report_required_len(&mut self, required_len: usize) -> SdkError {
         self.written = 0;
         self.required_len = Some(required_len);
@@ -776,6 +784,12 @@ impl<'a> MutableSlice<'a> {
             Some(req) => req,
             None => self.written,
         }
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn has_required_len(&self) -> bool {
+        self.required_len.is_some()
     }
 }
 

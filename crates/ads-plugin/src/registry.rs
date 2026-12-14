@@ -34,6 +34,9 @@ pub const DEFAULT_MAX_BUNDLE_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
 /// Default maximum cumulative byte size permitted across all module artifacts in an `.adsbundle` (`2 GiB`).
 pub const DEFAULT_MAX_BUNDLE_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
+/// Default maximum number of tar entries permitted in an `.adsbundle` archive (`10_000`).
+pub const DEFAULT_MAX_BUNDLE_ENTRIES: usize = 10_000;
+
 static STAGING_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
 static REGISTRY_INDEX_VALIDATOR: LazyLock<Result<jsonschema::Validator, String>> =
@@ -183,6 +186,8 @@ pub struct BundleStreamLimits {
     pub max_artifact_bytes: u64,
     /// Maximum permitted cumulative byte size across all module artifacts in the bundle.
     pub max_total_bytes: u64,
+    /// Maximum permitted number of tar entries in the bundle.
+    pub max_entries: usize,
 }
 
 impl Default for BundleStreamLimits {
@@ -191,6 +196,7 @@ impl Default for BundleStreamLimits {
             max_index_bytes: MAX_REGISTRY_INDEX_BYTES,
             max_artifact_bytes: DEFAULT_MAX_BUNDLE_ARTIFACT_BYTES,
             max_total_bytes: DEFAULT_MAX_BUNDLE_TOTAL_BYTES,
+            max_entries: DEFAULT_MAX_BUNDLE_ENTRIES,
         }
     }
 }
@@ -267,37 +273,10 @@ pub fn verify_adsbundle_reader<R: Read>(
     let entries = archive.entries()?;
     for entry_res in entries {
         let mut entry = entry_res?;
-        let entry_type = entry.header().entry_type();
-        let raw_path_bytes = entry.path_bytes();
-        let raw_path = std::str::from_utf8(raw_path_bytes.as_ref())
-            .map_err(|_| BundleError::UnsafeBundlePath(String::from("<non-utf8 path>")))?
-            .to_owned();
-
-        if entry_type != tar::EntryType::Regular {
-            return Err(BundleError::UnsafeBundlePath(format!(
-                "non-regular tar entry '{raw_path}' ({entry_type:?})"
-            )));
-        }
-        if !is_safe_tar_path(&raw_path) {
-            return Err(BundleError::UnsafeBundlePath(raw_path));
-        }
-        if !seen_paths.insert(raw_path.clone()) {
-            return Err(BundleError::DuplicateBundleEntry(raw_path));
-        }
+        let (raw_path, declared_size) = validate_tar_entry_header(&entry, &mut seen_paths)?;
 
         if raw_path == "index.sig" {
-            let declared_size = entry.header().size()?;
-            if declared_size != ED25519_SIGNATURE_LEN as u64 {
-                return Err(BundleError::InvalidRegistrySignature);
-            }
-            let mut buf = Vec::with_capacity(ED25519_SIGNATURE_LEN);
-            entry
-                .take((ED25519_SIGNATURE_LEN as u64) + 1)
-                .read_to_end(&mut buf)?;
-            if buf.len() != ED25519_SIGNATURE_LEN {
-                return Err(BundleError::InvalidRegistrySignature);
-            }
-            index_sig_bytes = Some(buf);
+            index_sig_bytes = Some(read_index_sig_entry(entry, declared_size)?);
             continue;
         }
 
@@ -583,8 +562,16 @@ fn verify_bundle_pass1(
     let mut index_sig_bytes: Option<Vec<u8>> = None;
     let mut verified_origin: Option<NativeTrustOrigin> = None;
     let mut entry_declared_sizes: BTreeMap<String, u64> = BTreeMap::new();
+    let mut entry_count: usize = 0;
 
     for entry_res in archive.entries_with_seek()? {
+        entry_count = entry_count.saturating_add(1);
+        if entry_count > limits.max_entries {
+            return Err(BundleError::InvalidRegistryIndex(format!(
+                "bundle entry count {entry_count} exceeds max_entries {}",
+                limits.max_entries
+            )));
+        }
         let entry = entry_res?;
         let (raw_path, declared_size) = validate_tar_entry_header(&entry, &mut seen_paths)?;
 
@@ -840,6 +827,20 @@ fn backup_existing_dest(
     backups_dir: &Path,
     filename: &str,
 ) -> Result<Option<PathBuf>, BundleError> {
+    backup_existing_dest_with(dst, backups_dir, filename, |src, bkp| {
+        std::fs::hard_link(src, bkp)
+    })
+}
+
+fn backup_existing_dest_with<F>(
+    dst: &Path,
+    backups_dir: &Path,
+    filename: &str,
+    hard_link_fn: F,
+) -> Result<Option<PathBuf>, BundleError>
+where
+    F: FnOnce(&Path, &Path) -> io::Result<()>,
+{
     let meta = match dst.symlink_metadata() {
         Ok(meta) => meta,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -858,8 +859,11 @@ fn backup_existing_dest(
     let bkp = backups_dir.join(filename);
     if meta.file_type().is_symlink() {
         std::fs::rename(dst, &bkp)?;
-    } else if let Err(link_err) = std::fs::hard_link(dst, &bkp) {
-        if link_err.kind() == io::ErrorKind::Unsupported {
+    } else if let Err(link_err) = hard_link_fn(dst, &bkp) {
+        if matches!(
+            link_err.kind(),
+            io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied
+        ) {
             std::fs::rename(dst, &bkp)?;
         } else {
             return Err(link_err.into());
@@ -911,5 +915,52 @@ fn rollback_committed(committed: &[(PathBuf, PathBuf, Option<PathBuf>)]) {
         } else {
             let _ = std::fs::rename(dst, src);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backup_existing_dest_falls_back_to_rename_on_unsupported_and_permission_denied() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+
+        for kind in [io::ErrorKind::Unsupported, io::ErrorKind::PermissionDenied] {
+            let dir = tmp.path().join(format!("{kind:?}"));
+            let backups_dir = dir.join("backups");
+            std::fs::create_dir_all(&dir).expect("create dir");
+            let dst = dir.join("plugin.so");
+            std::fs::write(&dst, b"old-bytes").expect("write dst");
+
+            let bkp = backup_existing_dest_with(&dst, &backups_dir, "plugin.so", |_, _| {
+                Err(io::Error::new(kind, "simulated hard_link failure"))
+            })
+            .expect("fallback rename should succeed")
+            .expect("backup path expected");
+
+            assert!(!dst.exists(), "dst should have been moved to backup");
+            assert_eq!(std::fs::read(&bkp).expect("read backup"), b"old-bytes");
+        }
+
+        // Unhandled hard_link error kinds still propagate.
+        let err_dir = tmp.path().join("other-err");
+        let err_backups = err_dir.join("backups");
+        std::fs::create_dir_all(&err_dir).expect("create err_dir");
+        let err_dst = err_dir.join("plugin.so");
+        std::fs::write(&err_dst, b"keep-bytes").expect("write err_dst");
+
+        let err = backup_existing_dest_with(&err_dst, &err_backups, "plugin.so", |_, _| {
+            Err(io::Error::other("disk fault"))
+        })
+        .expect_err("non-fallback hard_link error should propagate");
+        assert!(matches!(
+            err,
+            BundleError::Io(ref io_err) if io_err.kind() == io::ErrorKind::Other
+        ));
+        assert_eq!(
+            std::fs::read(&err_dst).expect("dst preserved"),
+            b"keep-bytes"
+        );
     }
 }

@@ -19,7 +19,7 @@ use ads_plugin::native_abi::{
 use ads_plugin::{PluginError, PluginKind};
 use ads_plugin_sdk::{
     ADS_ERR_ABI_VERSION, ADS_ERR_BUFFER_TOO_SMALL, ADS_ERR_INTERNAL_PANIC,
-    ADS_ERR_INVALID_ARGUMENT, ADS_ERR_INVALID_STRUCT_SIZE, ADS_OK, AnalyzerPlugin,
+    ADS_ERR_INVALID_ARGUMENT, ADS_ERR_INVALID_STRUCT_SIZE, ADS_ERR_IO, ADS_OK, AnalyzerPlugin,
     ChunkInput, ConnectorOpenMode, ConnectorPlugin, DiscoverCallbacks, DiscoveredObject,
     EngineMatch, EnginePlugin, ExportDistinct, ExportFinding, ExportObject, ExportSink,
     ExporterPlugin, ExtractorPlugin, ExtractorSink, ExtractorSource, ExtractorTierScore,
@@ -2132,5 +2132,196 @@ fn engine_scratch_reuse_and_uninit_matches_work_cleanly() {
         eng_ops.destroy_scratch.unwrap()(eng_state, scratch);
         eng_ops.destroy_program.unwrap()(eng_state, prog);
         eng_desc.shutdown.unwrap()(eng_state);
+    }
+}
+
+struct MisbehavingSliceConnector;
+
+impl NativePlugin for MisbehavingSliceConnector {
+    fn init(_host: &HostContext<'_>, _cfg_json: &[u8]) -> SdkResult<Self> {
+        Ok(Self)
+    }
+}
+
+impl ConnectorPlugin for MisbehavingSliceConnector {
+    type ObjectHandle = ();
+
+    fn discover(&self, _callbacks: &mut DiscoverCallbacks<'_>) -> SdkResult<()> {
+        Ok(())
+    }
+
+    fn open_object(
+        &self,
+        _opaque_key: &str,
+        _mode: ConnectorOpenMode,
+    ) -> SdkResult<Self::ObjectHandle> {
+        Ok(())
+    }
+
+    fn next_row_batch(
+        &self,
+        _handle: &mut Self::ObjectHandle,
+    ) -> SdkResult<Option<Vec<OwnedRecordRow>>> {
+        Ok(None)
+    }
+
+    fn fetch_locator_slice(
+        &self,
+        uri: &str,
+        _segments_json: &[u8],
+        out_buf: &mut MutableSlice<'_>,
+    ) -> SdkResult<()> {
+        match uri {
+            "ignore-write-err" => {
+                // Intentionally ignore Err from write_bytes and return Ok(()).
+                let _ = out_buf.write_bytes(b"0123456789abcdef");
+                Ok(())
+            }
+            "ignore-report-required-small" => {
+                // Intentionally ignore returned SdkError even when required_len <= capacity.
+                let _ = out_buf.report_required_len(2);
+                Ok(())
+            }
+            "ignore-report-required-large" => {
+                let _ = out_buf.report_required_len(32);
+                Ok(())
+            }
+            "write-then-io-err" => {
+                out_buf.write_bytes(b"abcd")?;
+                Err(SdkError::io("transient read failure"))
+            }
+            "report-then-arg-err" => {
+                let _ = out_buf.report_required_len(64);
+                Err(SdkError::invalid_argument("invalid locator"))
+            }
+            "append-stream" => {
+                out_buf.append_bytes(b"ab")?;
+                out_buf.append_bytes(b"cd")?;
+                Ok(())
+            }
+            "append-overflow-ignore" => {
+                out_buf.append_bytes(b"ab")?;
+                let _ = out_buf.append_bytes(b"cdef");
+                Ok(())
+            }
+            _ => Err(SdkError::invalid_argument("unknown uri")),
+        }
+    }
+}
+
+export_native_plugin!(
+    entry: misbehaving_slice_connector_entry_v1,
+    kind: connector,
+    plugin: MisbehavingSliceConnector,
+    id: "sdk.test.misbehaving_slice_connector",
+    version: "1.0.0",
+);
+
+#[allow(unsafe_code)]
+fn invoke_fetch_slice(
+    ops: &ads_plugin::native_abi::AdsConnectorOpsV1,
+    state: *mut c_void,
+    uri: &[u8],
+    raw: &mut AdsMutableSliceV1,
+) -> i32 {
+    unsafe {
+        ops.fetch_locator_slice.unwrap()(
+            state,
+            uri.as_ptr().cast::<c_char>(),
+            uri.len(),
+            b"[]".as_ptr(),
+            2,
+            raw,
+        )
+    }
+}
+
+#[test]
+fn fetch_locator_slice_trampoline_enforces_required_len_and_clears_len_on_error() {
+    use std::mem::MaybeUninit;
+
+    let governor = governor_with_1mib_compute_scratch();
+    let host = AdsHostApi::for_kind(governor, PluginKind::Connector);
+    let host_table = host.v1_table();
+    let mut desc = AdsPluginDescriptorV1::pre_populated();
+    #[allow(unsafe_code)]
+    let entry_st = unsafe { misbehaving_slice_connector_entry_v1(&raw const host_table, &raw mut desc) };
+    assert_eq!(entry_st, ADS_OK);
+    #[allow(unsafe_code)]
+    let AdsPluginOpsV1::Connector(ops) =
+        (unsafe { validate_plugin_descriptor_v1_1(&desc, PluginKind::Connector).unwrap() })
+    else {
+        panic!("expected connector ops");
+    };
+    let mut state = ptr::null_mut();
+    #[allow(unsafe_code)]
+    let init_st =
+        unsafe { desc.init.unwrap()(&raw const host_table, ptr::null(), 0, &raw mut state) };
+    assert_eq!(init_st, ADS_OK);
+
+    // 1. Plugin ignores Err from write_bytes and returns Ok(()) -> ADS_ERR_BUFFER_TOO_SMALL.
+    let mut buf = [MaybeUninit::<u8>::uninit(); 4];
+    let mut raw = AdsMutableSliceV1 {
+        ptr: buf.as_mut_ptr().cast::<u8>(),
+        cap: buf.len(),
+        len: 0,
+    };
+    assert_eq!(invoke_fetch_slice(&ops, state, b"ignore-write-err", &mut raw), ADS_ERR_BUFFER_TOO_SMALL);
+    assert_eq!(raw.len, 16);
+
+    // 2. Plugin calls report_required_len(2) (<= cap) and returns Ok(()) -> ADS_ERR_BUFFER_TOO_SMALL.
+    raw.len = 0;
+    assert_eq!(
+        invoke_fetch_slice(&ops, state, b"ignore-report-required-small", &mut raw),
+        ADS_ERR_BUFFER_TOO_SMALL
+    );
+    assert_eq!(raw.len, 2);
+
+    // 3. Plugin calls report_required_len(32) (> cap) and returns Ok(()) -> ADS_ERR_BUFFER_TOO_SMALL.
+    raw.len = 0;
+    assert_eq!(
+        invoke_fetch_slice(&ops, state, b"ignore-report-required-large", &mut raw),
+        ADS_ERR_BUFFER_TOO_SMALL
+    );
+    assert_eq!(raw.len, 32);
+
+    // 4. Plugin writes bytes then returns Err(Io) -> ADS_ERR_IO and raw.len == 0.
+    raw.len = 99;
+    assert_eq!(invoke_fetch_slice(&ops, state, b"write-then-io-err", &mut raw), ADS_ERR_IO);
+    assert_eq!(raw.len, 0);
+
+    // 5. Plugin calls report_required_len then returns Err(InvalidArgument) -> ADS_ERR_INVALID_ARGUMENT and raw.len == 0.
+    raw.len = 99;
+    assert_eq!(
+        invoke_fetch_slice(&ops, state, b"report-then-arg-err", &mut raw),
+        ADS_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(raw.len, 0);
+
+    // 6. Streaming append_bytes fits exact capacity -> ADS_OK with concatenated bytes.
+    let mut append_buf = [MaybeUninit::<u8>::uninit(); 4];
+    let mut raw_append = AdsMutableSliceV1 {
+        ptr: append_buf.as_mut_ptr().cast::<u8>(),
+        cap: append_buf.len(),
+        len: 0,
+    };
+    assert_eq!(invoke_fetch_slice(&ops, state, b"append-stream", &mut raw_append), ADS_OK);
+    assert_eq!(raw_append.len, 4);
+    #[allow(unsafe_code)]
+    let appended =
+        unsafe { slice::from_raw_parts(append_buf.as_ptr().cast::<u8>(), raw_append.len) };
+    assert_eq!(appended, b"abcd");
+
+    // 7. Streaming append_bytes overflow ignored -> ADS_ERR_BUFFER_TOO_SMALL with total required len (2 + 4 = 6).
+    raw_append.len = 0;
+    assert_eq!(
+        invoke_fetch_slice(&ops, state, b"append-overflow-ignore", &mut raw_append),
+        ADS_ERR_BUFFER_TOO_SMALL
+    );
+    assert_eq!(raw_append.len, 6);
+
+    #[allow(unsafe_code)]
+    unsafe {
+        desc.shutdown.unwrap()(state);
     }
 }
