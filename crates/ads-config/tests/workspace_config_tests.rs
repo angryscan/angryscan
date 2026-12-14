@@ -765,6 +765,20 @@ fn cleanup_orphaned_temp_and_completed_runs_preserves_active_scans() {
     // Paused & Running runs untouched!
     assert!(paused_run_file.is_file());
     assert!(running_run_file.is_file());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let lock_mode = fs::metadata(store.paths().secret_vault_lock_file())
+            .expect("vault lock metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            lock_mode, 0o600,
+            "secrets/.vault.lock created by cleanup_orphaned_temp_files must have 0o600 permissions"
+        );
+    }
 }
 
 #[test]
@@ -1675,4 +1689,62 @@ fn scan_index_sanitizes_targets_and_preserves_file_uris() {
     for entry in &rebuilt.entries {
         assert_eq!(entry.targets, expected_targets);
     }
+}
+
+#[test]
+fn scan_spec_write_atomic_sanitizes_custom_targets_and_preserves_file_uris() {
+    let temp = TempDir::new().expect("temp dir");
+    let store = WorkspaceStore::portable(temp.path());
+    store.init_dirs().expect("init dirs");
+
+    let raw_pg = "postgres://alice:p@ss@db/app?token=t1";
+    let file_uri = "file:///tmp/a?b#c@d.txt";
+    let ulid = "01ARZ3NDEKTSV4RRFFQ69G5SPX";
+    let spec_path = store.paths().scan_spec_file(ulid).expect("scan_spec_file");
+
+    let spec = ScanSpec {
+        schema_version: SCAN_SPEC_SCHEMA_VERSION,
+        source: ScanSpecSource::Custom {
+            targets: vec![String::from(raw_pg), String::from(file_uri)],
+        },
+        profile_snapshot: ScanProfileConfig::default(),
+        packs_snapshot: Vec::new(),
+        untrusted_packs_allowed: false,
+        read_plan: ReadPlan::Full,
+        include_raw_values: false,
+        store_context_radius: None,
+        object_stall_timeout_secs: None,
+        distinct_spill_threshold_bytes: 1_048_576,
+        job_id: None,
+        trigger: ScanTrigger::Manual,
+    };
+
+    spec.write_atomic(&spec_path).expect("write_atomic");
+
+    let raw_json = fs::read_to_string(&spec_path).expect("read scan_spec.json");
+    for secret in ["alice", "p@ss", "t1"] {
+        assert!(
+            !raw_json.contains(secret),
+            "scan_spec.json leaked secret '{secret}': {raw_json}"
+        );
+    }
+    assert!(
+        raw_json.contains("postgres://db/app?token=[REDACTED]"),
+        "scan_spec.json missing redacted target: {raw_json}"
+    );
+    assert!(
+        raw_json.contains(file_uri),
+        "scan_spec.json did not preserve file URI byte-for-byte: {raw_json}"
+    );
+
+    let loaded = ScanSpec::read(&spec_path).expect("ScanSpec::read");
+    assert_eq!(
+        loaded.source,
+        ScanSpecSource::Custom {
+            targets: vec![
+                String::from("postgres://db/app?token=[REDACTED]"),
+                String::from(file_uri),
+            ],
+        }
+    );
 }

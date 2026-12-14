@@ -7,9 +7,7 @@ use ads_detect::{ScanProfile, UserSigBoundary, UserSignature};
 use ads_mem::MemoryProfile;
 use ads_pack::{MaskConfig, TrustStore, parse_pubkey_hex};
 use ads_reveal::KeyProviderConfig;
-use ads_types::{
-    ReadPlan, Severity, dsn_has_embedded_credentials, uri_has_embedded_credentials,
-};
+use ads_types::{ReadPlan, Severity, dsn_has_embedded_credentials};
 use serde::{Deserialize, Serialize};
 
 use crate::error::ConfigError;
@@ -847,7 +845,7 @@ fn check_secret_config_overlap(
 fn check_toml_value_for_credentials(field: &str, value: &toml::Value) -> Result<(), ConfigError> {
     match value {
         toml::Value::String(s) => {
-            if uri_has_embedded_credentials(s) || dsn_has_embedded_credentials(s) {
+            if dsn_has_embedded_credentials(s) {
                 return Err(ConfigError::PlaintextSecretRejected {
                     field: format!("config.{field}"),
                     reason: String::from(

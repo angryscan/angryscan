@@ -150,29 +150,58 @@ struct FileLockGuard {
 }
 
 impl FileLockGuard {
-    fn open_lock_file(lock_path: &Path) -> Result<File, ConfigError> {
-        if let Some(parent) = lock_path.parent() {
-            fs::create_dir_all(parent).map_err(|err| ConfigError::io(parent, err))?;
+    fn open_lock_file_with_mode(lock_path: &Path, restricted: bool) -> Result<File, ConfigError> {
+        if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if restricted {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    fs::DirBuilder::new()
+                        .recursive(true)
+                        .mode(0o700)
+                        .create(parent)
+                        .map_err(|err| ConfigError::io(parent, err))?;
+                }
+                #[cfg(not(unix))]
+                {
+                    fs::create_dir_all(parent).map_err(|err| ConfigError::io(parent, err))?;
+                }
+            } else {
+                fs::create_dir_all(parent).map_err(|err| ConfigError::io(parent, err))?;
+            }
         }
-        OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(lock_path)
+        let mut opts = OpenOptions::new();
+        opts.create(true).read(true).write(true).truncate(false);
+        #[cfg(unix)]
+        if restricted {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(lock_path)
             .map_err(|err| ConfigError::io(lock_path, err))
     }
 
     fn acquire_shared(lock_path: &Path) -> Result<Self, ConfigError> {
-        let file = Self::open_lock_file(lock_path)?;
+        let file = Self::open_lock_file_with_mode(lock_path, false)?;
         FileExt::lock_shared(&file).map_err(|err| ConfigError::io(lock_path, err))?;
         Ok(Self { file })
     }
 
-    fn acquire_exclusive(lock_path: &Path) -> Result<Self, ConfigError> {
-        let file = Self::open_lock_file(lock_path)?;
+    fn acquire_exclusive_with_mode(
+        lock_path: &Path,
+        restricted: bool,
+    ) -> Result<Self, ConfigError> {
+        let file = Self::open_lock_file_with_mode(lock_path, restricted)?;
         FileExt::lock_exclusive(&file).map_err(|err| ConfigError::io(lock_path, err))?;
         Ok(Self { file })
+    }
+
+    fn acquire_exclusive(lock_path: &Path) -> Result<Self, ConfigError> {
+        Self::acquire_exclusive_with_mode(lock_path, false)
+    }
+
+    fn acquire_exclusive_restricted(lock_path: &Path) -> Result<Self, ConfigError> {
+        Self::acquire_exclusive_with_mode(lock_path, true)
     }
 }
 
@@ -275,7 +304,8 @@ pub(crate) fn cleanup_orphaned_temp_files(
 
     let secrets_dir = paths.secrets_dir();
     if is_real_dir(&secrets_dir) {
-        let _exclusive = FileLockGuard::acquire_exclusive(&paths.secret_vault_lock_file())?;
+        let _exclusive =
+            FileLockGuard::acquire_exclusive_restricted(&paths.secret_vault_lock_file())?;
         report.removed_temp_files += remove_temp_files_in_dir(&secrets_dir)?;
     }
 
