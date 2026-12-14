@@ -624,7 +624,7 @@ fn prepare_pack(
 
 type CompiledLocales = (
     BTreeMap<String, String>,
-    BTreeMap<String, FluentBundle<FluentResource>>,
+    BTreeMap<String, (PathBuf, FluentBundle<FluentResource>)>,
 );
 
 fn compile_locales(root: &Path) -> Result<CompiledLocales, CompileError> {
@@ -663,6 +663,7 @@ fn compile_locales(root: &Path) -> Result<CompiledLocales, CompileError> {
             }
         })?;
         let mut bundle = FluentBundle::new_concurrent(vec![langid]);
+        bundle.set_use_isolating(false);
         bundle
             .add_resource(resource)
             .map_err(|errs| CompileError::InvalidLocale {
@@ -670,14 +671,14 @@ fn compile_locales(root: &Path) -> Result<CompiledLocales, CompileError> {
                 details: format!("Fluent bundle error: {errs:?}"),
             })?;
         locales.insert(canonical_tag.clone(), source);
-        bundles.insert(canonical_tag, bundle);
+        bundles.insert(canonical_tag, (file, bundle));
     }
 
     Ok((locales, bundles))
 }
 
 fn validate_required_locales(
-    bundles: &BTreeMap<String, FluentBundle<FluentResource>>,
+    bundles: &BTreeMap<String, (PathBuf, FluentBundle<FluentResource>)>,
     detector_keys: &BTreeSet<String>,
 ) -> Result<(), CompileError> {
     for locale in REQUIRED_LOCALES {
@@ -691,18 +692,28 @@ fn validate_required_locales(
     for detector_key in detector_keys {
         let slug = detector_ftl_slug(detector_key);
         for locale in REQUIRED_LOCALES {
-            let bundle = &bundles[locale];
+            let (file, bundle) = &bundles[locale];
             for suffix in ["name", "description"] {
                 let message_id = format!("detector-{slug}-{suffix}");
-                let has_non_empty_value = bundle
-                    .get_message(&message_id)
-                    .and_then(|msg| msg.value())
-                    .is_some_and(|pattern| {
-                        let mut errors = Vec::new();
-                        let formatted = bundle.format_pattern(pattern, None, &mut errors);
-                        !formatted.trim().is_empty()
+                let Some(pattern) = bundle.get_message(&message_id).and_then(|msg| msg.value())
+                else {
+                    return Err(CompileError::MissingLocaleKey {
+                        locale: String::from(locale),
+                        detector_key: detector_key.clone(),
+                        message_id,
                     });
-                if !has_non_empty_value {
+                };
+                let mut errors = Vec::new();
+                let formatted = bundle.format_pattern(pattern, None, &mut errors);
+                if !errors.is_empty() {
+                    return Err(CompileError::InvalidLocale {
+                        file: file.clone(),
+                        details: format!(
+                            "Fluent formatting errors for '{message_id}' (detector '{detector_key}'): {errors:?}"
+                        ),
+                    });
+                }
+                if formatted.trim().is_empty() {
                     return Err(CompileError::MissingLocaleKey {
                         locale: String::from(locale),
                         detector_key: detector_key.clone(),

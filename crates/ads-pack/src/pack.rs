@@ -599,6 +599,7 @@ fn build_locale_bundles(
             ))
         })?;
         let mut bundle = FluentBundle::new_concurrent(vec![langid]);
+        bundle.set_use_isolating(false);
         bundle.add_resource(resource).map_err(|errs| {
             PackError::CorruptCbor(format!(
                 "duplicate Fluent entries in locale '{canonical_tag}': {errs:?}"

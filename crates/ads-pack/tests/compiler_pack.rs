@@ -2098,3 +2098,67 @@ fn build_pack_to_file_enforces_require_locales() {
     ));
     assert!(!out_fail.exists());
 }
+
+#[test]
+fn require_locales_rejects_broken_fluent_placeholder_and_empty_interpolation() {
+    let dir = tempfile::tempdir().unwrap();
+    let require_opts = PackCompileOptions {
+        require_locales: true,
+    };
+
+    // 1. Broken variable placeholder `{ $missing }` produces FluentError -> CompileError::InvalidLocale
+    let broken_var_dir = dir.path().join("broken_var");
+    create_sample_pack_dir(&broken_var_dir);
+    let broken_en = fs::read_to_string(broken_var_dir.join("locales/en.ftl"))
+        .unwrap()
+        .replace(
+            "detector-card-pan-name = Bank Card PAN",
+            "detector-card-pan-name = { $missing }",
+        );
+    write_file(&broken_var_dir.join("locales/en.ftl"), &broken_en);
+
+    let err = validate_pack_dir_with_options(&broken_var_dir, require_opts).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CompileError::InvalidLocale {
+                ref file,
+                ref details,
+            } if file.ends_with("locales/en.ftl")
+                && details.contains("detector-card-pan-name")
+        ),
+        "unexpected error: {err:?}"
+    );
+    assert!(matches!(
+        load_pack_source_with_options(&broken_var_dir, require_opts).unwrap_err(),
+        CompileError::InvalidLocale { .. }
+    ));
+    let sk = SigningKey::from_bytes(&[0x52u8; 32]);
+    assert!(matches!(
+        compile_pack_to_bytes_with_options(&broken_var_dir, &sk, require_opts).unwrap_err(),
+        CompileError::InvalidLocale { .. }
+    ));
+
+    // 2. Whitespace-only select/interpolated value must format without bidi isolating chars
+    //    so it is still detected as empty -> CompileError::MissingLocaleKey.
+    let blank_term_dir = dir.path().join("blank_term");
+    create_sample_pack_dir(&blank_term_dir);
+    let blank_ru = fs::read_to_string(blank_term_dir.join("locales/ru.ftl"))
+        .unwrap()
+        .replace(
+            "detector-card-pan-name = Номер банковской карты",
+            "detector-card-pan-name = { \" \" }{ 0 ->\n   *[0] { \" \" }\n}",
+        );
+    write_file(&blank_term_dir.join("locales/ru.ftl"), &blank_ru);
+
+    assert!(matches!(
+        validate_pack_dir_with_options(&blank_term_dir, require_opts).unwrap_err(),
+        CompileError::MissingLocaleKey {
+            ref locale,
+            ref detector_key,
+            ref message_id,
+        } if locale == "ru"
+            && detector_key == "card.pan"
+            && message_id == "detector-card-pan-name"
+    ));
+}
