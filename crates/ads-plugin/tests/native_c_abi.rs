@@ -5,8 +5,18 @@ use std::sync::Arc;
 
 use ads_mem::{MIB, MemoryGovernor, MemoryProfile};
 use ads_plugin::native_abi::{
-    ADS_ABI_V1, ADS_PLUGIN_MIN_V1_STRUCT_SIZE, ADS_VALIDATOR_OPS_MIN_V1_STRUCT_SIZE, AdsHostApi,
-    AdsPluginDescriptorV1, AdsPluginEntryV1Fn, NativeValidatorPlugin, validate_plugin_descriptor,
+    ADS_ABI_MINOR_V1_1, ADS_ABI_V1, ADS_ANALYZER_OPS_MIN_V1_STRUCT_SIZE,
+    ADS_CONNECTOR_OPS_MIN_V1_STRUCT_SIZE, ADS_EXPORTER_OPS_MIN_V1_STRUCT_SIZE,
+    ADS_EXTRACTOR_OPS_MIN_V1_STRUCT_SIZE, ADS_ENGINE_OPS_MIN_V1_STRUCT_SIZE,
+    ADS_PLUGIN_MIN_V1_STRUCT_SIZE, ADS_VALIDATOR_OPS_MIN_V1_STRUCT_SIZE, AdsAnalyzerOpsV1,
+    AdsChildStreamV1, AdsChunkInputV1, AdsConnectorOpsV1, AdsDiscoverCallbacksV1,
+    AdsDiscoveredObjectV1, AdsEngineMatchV1, AdsEngineOpsV1, AdsExportDistinctV1,
+    AdsExportFindingV1, AdsExportObjectV1, AdsExportSinkV1, AdsExporterOpsV1,
+    AdsExtractorOpsV1, AdsExtractorSinkV1, AdsExtractorSourceV1, AdsExtractorTierScoreV1,
+    AdsHostApi, AdsLocatorSegmentV1, AdsMutableSliceV1, AdsPluginDescriptorV1,
+    AdsPluginEntryV1Fn, AdsPluginOpsV1, AdsProbeInfoV1, AdsRecordFieldV1, AdsRecordRowV1,
+    AdsSpanFindingV1, NativeValidatorPlugin, validate_plugin_descriptor,
+    validate_plugin_descriptor_v1_1,
 };
 use ads_plugin::{PluginError, PluginKind};
 use ads_validate::Verdict;
@@ -515,5 +525,685 @@ fn host_api_direct_alloc_free_edge_cases_with_1mib_budget() {
     assert!(matches!(
         zero_res,
         Err(PluginError::UnsupportedAbiVersion { found: 0, .. })
+    ));
+}
+
+const C11_V1_1_ALL_ROLES_SOURCE: &str = r#"
+#include "ads_plugin.h"
+#include <stddef.h>
+#include <stdint.h>
+
+static ads_status_t noop_validate_batch(
+    void* state,
+    const char* detector_key_utf8,
+    size_t detector_key_len,
+    const ads_slice_t* items,
+    size_t count,
+    uint8_t* out_verdicts)
+{
+    (void)state;
+    (void)detector_key_utf8;
+    (void)detector_key_len;
+    (void)items;
+    (void)count;
+    (void)out_verdicts;
+    return ADS_OK;
+}
+
+static const ads_validator_ops_v1_t V11_VALIDATOR_OPS = {
+    .struct_size = (uint32_t)ADS_VALIDATOR_OPS_MIN_V1_STRUCT_SIZE,
+    .validate_batch = &noop_validate_batch,
+};
+
+static ads_status_t noop_analyze_batch(
+    void* state,
+    const ads_chunk_input_v1_t* chunks,
+    size_t chunk_count,
+    ads_span_finding_v1_t** out_findings,
+    size_t* out_count)
+{
+    (void)state;
+    (void)chunks;
+    (void)chunk_count;
+    if (out_findings) {
+        *out_findings = NULL;
+    }
+    if (out_count) {
+        *out_count = 0;
+    }
+    return ADS_OK;
+}
+
+static void noop_free_findings(
+    void* state,
+    ads_span_finding_v1_t* findings,
+    size_t count)
+{
+    (void)state;
+    (void)findings;
+    (void)count;
+}
+
+static const ads_analyzer_ops_v1_t V11_ANALYZER_OPS = {
+    .struct_size = (uint32_t)ADS_ANALYZER_OPS_MIN_V1_STRUCT_SIZE,
+    .analyze_batch = &noop_analyze_batch,
+    .free_findings = &noop_free_findings,
+};
+
+static ads_status_t noop_compile_rules(
+    void* state,
+    const ads_host_api_v1_t* host,
+    const uint8_t* rules_json,
+    size_t rules_len,
+    void** out_prog)
+{
+    (void)state;
+    (void)host;
+    (void)rules_json;
+    (void)rules_len;
+    if (out_prog) {
+        *out_prog = NULL;
+    }
+    return ADS_OK;
+}
+
+static void noop_destroy_program(void* state, void* prog) {
+    (void)state;
+    (void)prog;
+}
+
+static ads_status_t noop_new_scratch(void* state, const void* prog, void** out_scratch) {
+    (void)state;
+    (void)prog;
+    if (out_scratch) {
+        *out_scratch = NULL;
+    }
+    return ADS_OK;
+}
+
+static void noop_destroy_scratch(void* state, void* scratch) {
+    (void)state;
+    (void)scratch;
+}
+
+static ads_status_t noop_scan_window(
+    void* state,
+    const void* prog,
+    void* scratch,
+    const uint8_t* data,
+    size_t data_len,
+    ads_engine_match_v1_t* out_matches,
+    size_t matches_cap,
+    size_t* out_match_count)
+{
+    (void)state;
+    (void)prog;
+    (void)scratch;
+    (void)data;
+    (void)data_len;
+    (void)out_matches;
+    (void)matches_cap;
+    if (out_match_count) {
+        *out_match_count = 0;
+    }
+    return ADS_OK;
+}
+
+static const ads_engine_ops_v1_t V11_ENGINE_OPS = {
+    .struct_size = (uint32_t)ADS_ENGINE_OPS_MIN_V1_STRUCT_SIZE,
+    .compile_rules = &noop_compile_rules,
+    .destroy_program = &noop_destroy_program,
+    .new_scratch = &noop_new_scratch,
+    .destroy_scratch = &noop_destroy_scratch,
+    .scan_window = &noop_scan_window,
+};
+
+static const ads_engine_ops_v1_t V11_SMALL_ENGINE_OPS = {
+    .struct_size = 4,
+    .compile_rules = &noop_compile_rules,
+    .destroy_program = &noop_destroy_program,
+    .new_scratch = &noop_new_scratch,
+    .destroy_scratch = &noop_destroy_scratch,
+    .scan_window = &noop_scan_window,
+};
+
+static ads_status_t noop_probe(
+    void* state,
+    const ads_probe_info_v1_t* probe_info,
+    ads_extractor_tier_score_v1_t* out_tier_score)
+{
+    (void)state;
+    (void)probe_info;
+    if (out_tier_score) {
+        out_tier_score->supported = 1;
+        out_tier_score->probe_match = ADS_PROBE_MATCH_MAGIC;
+        out_tier_score->confidence = 90;
+        out_tier_score->tier = 150;
+        out_tier_score->priority = 100;
+        out_tier_score->reserved = 0;
+    }
+    return ADS_OK;
+}
+
+static ads_status_t noop_extract_stream(
+    void* state,
+    const ads_host_api_v1_t* host,
+    const ads_extractor_source_v1_t* source,
+    const ads_extractor_sink_v1_t* sink)
+{
+    (void)state;
+    (void)host;
+    (void)source;
+    (void)sink;
+    return ADS_OK;
+}
+
+static const ads_extractor_ops_v1_t V11_EXTRACTOR_OPS = {
+    .struct_size = (uint32_t)ADS_EXTRACTOR_OPS_MIN_V1_STRUCT_SIZE,
+    .probe = &noop_probe,
+    .extract_stream = &noop_extract_stream,
+};
+
+static ads_status_t noop_discover(
+    void* state,
+    const ads_discover_callbacks_v1_t* discover_cb)
+{
+    (void)state;
+    (void)discover_cb;
+    return ADS_OK;
+}
+
+static ads_status_t noop_open_object(
+    void* state,
+    const char* opaque_key_utf8,
+    size_t opaque_key_len,
+    uint32_t mode,
+    void** out_handle)
+{
+    (void)state;
+    (void)opaque_key_utf8;
+    (void)opaque_key_len;
+    (void)mode;
+    if (out_handle) {
+        *out_handle = NULL;
+    }
+    return ADS_OK;
+}
+
+static ads_status_t noop_next_row_batch(
+    void* state,
+    void* handle,
+    const ads_record_row_v1_t** out_rows,
+    size_t* out_row_count)
+{
+    (void)state;
+    (void)handle;
+    if (out_rows) {
+        *out_rows = NULL;
+    }
+    if (out_row_count) {
+        *out_row_count = 0;
+    }
+    return ADS_OK;
+}
+
+static void noop_close_object(void* state, void* handle) {
+    (void)state;
+    (void)handle;
+}
+
+static ads_status_t noop_fetch_locator_slice(
+    void* state,
+    const char* uri_utf8,
+    size_t uri_len,
+    const uint8_t* segments_json,
+    size_t segments_json_len,
+    ads_mutable_slice_v1_t* out_buf)
+{
+    (void)state;
+    (void)uri_utf8;
+    (void)uri_len;
+    (void)segments_json;
+    (void)segments_json_len;
+    if (out_buf) {
+        out_buf->len = 0;
+    }
+    return ADS_OK;
+}
+
+static const ads_connector_ops_v1_t V11_CONNECTOR_OPS = {
+    .struct_size = (uint32_t)ADS_CONNECTOR_OPS_MIN_V1_STRUCT_SIZE,
+    .discover = &noop_discover,
+    .open_object = &noop_open_object,
+    .next_row_batch = &noop_next_row_batch,
+    .close_object = &noop_close_object,
+    .fetch_locator_slice = &noop_fetch_locator_slice,
+};
+
+static ads_status_t noop_begin_export(
+    void* state,
+    const uint8_t* meta_json,
+    size_t meta_json_len,
+    const ads_export_sink_v1_t* sink_write_cb,
+    void** out_export_ctx)
+{
+    (void)state;
+    (void)meta_json;
+    (void)meta_json_len;
+    (void)sink_write_cb;
+    if (out_export_ctx) {
+        *out_export_ctx = NULL;
+    }
+    return ADS_OK;
+}
+
+static ads_status_t noop_write_object(
+    void* state,
+    void* export_ctx,
+    const ads_export_object_v1_t* object)
+{
+    (void)state;
+    (void)export_ctx;
+    (void)object;
+    return ADS_OK;
+}
+
+static ads_status_t noop_write_finding(
+    void* state,
+    void* export_ctx,
+    const ads_export_finding_v1_t* finding)
+{
+    (void)state;
+    (void)export_ctx;
+    (void)finding;
+    return ADS_OK;
+}
+
+static ads_status_t noop_write_distinct(
+    void* state,
+    void* export_ctx,
+    const ads_export_distinct_v1_t* distinct)
+{
+    (void)state;
+    (void)export_ctx;
+    (void)distinct;
+    return ADS_OK;
+}
+
+static ads_status_t noop_finish_export(void* state, void* export_ctx) {
+    (void)state;
+    (void)export_ctx;
+    return ADS_OK;
+}
+
+static const ads_exporter_ops_v1_t V11_EXPORTER_OPS = {
+    .struct_size = (uint32_t)ADS_EXPORTER_OPS_MIN_V1_STRUCT_SIZE,
+    .supports_streaming = 1,
+    .reserved = {0, 0, 0},
+    .format_id_utf8 = "parquet",
+    .begin_export = &noop_begin_export,
+    .write_object = &noop_write_object,
+    .write_finding = &noop_write_finding,
+    .write_distinct = &noop_write_distinct,
+    .finish_export = &noop_finish_export,
+};
+
+static ads_status_t fill_desc(
+    ads_plugin_descriptor_v1_t* out_desc,
+    uint32_t kind,
+    const char* id,
+    const void* ops)
+{
+    if (!out_desc || out_desc->abi_version != ADS_ABI_V1
+        || out_desc->struct_size < ADS_PLUGIN_MIN_V1_STRUCT_SIZE) {
+        return ADS_ERR_INVALID_STRUCT_SIZE;
+    }
+    out_desc->abi_version = ADS_ABI_V1;
+    out_desc->struct_size = (uint32_t)ADS_PLUGIN_MIN_V1_STRUCT_SIZE;
+    out_desc->kind = kind;
+    out_desc->flags = ADS_ABI_MINOR_V1_1;
+    out_desc->id_utf8 = id;
+    out_desc->version_utf8 = "1.1.0";
+    out_desc->init = NULL;
+    out_desc->shutdown = NULL;
+    out_desc->ops = ops;
+    return ADS_OK;
+}
+
+ads_status_t entry_v11_validator(const ads_host_api_v1_t* host, ads_plugin_descriptor_v1_t* out_desc) {
+    (void)host;
+    return fill_desc(out_desc, ADS_PLUGIN_KIND_VALIDATOR, "v11-validator", &V11_VALIDATOR_OPS);
+}
+
+ads_status_t entry_v11_analyzer(const ads_host_api_v1_t* host, ads_plugin_descriptor_v1_t* out_desc) {
+    (void)host;
+    return fill_desc(out_desc, ADS_PLUGIN_KIND_ANALYZER, "v11-analyzer", &V11_ANALYZER_OPS);
+}
+
+ads_status_t entry_v11_engine(const ads_host_api_v1_t* host, ads_plugin_descriptor_v1_t* out_desc) {
+    (void)host;
+    return fill_desc(out_desc, ADS_PLUGIN_KIND_ENGINE, "v11-engine", &V11_ENGINE_OPS);
+}
+
+ads_status_t entry_v11_extractor(const ads_host_api_v1_t* host, ads_plugin_descriptor_v1_t* out_desc) {
+    (void)host;
+    return fill_desc(out_desc, ADS_PLUGIN_KIND_EXTRACTOR, "v11-extractor", &V11_EXTRACTOR_OPS);
+}
+
+ads_status_t entry_v11_connector(const ads_host_api_v1_t* host, ads_plugin_descriptor_v1_t* out_desc) {
+    (void)host;
+    return fill_desc(out_desc, ADS_PLUGIN_KIND_CONNECTOR, "v11-connector", &V11_CONNECTOR_OPS);
+}
+
+ads_status_t entry_v11_exporter(const ads_host_api_v1_t* host, ads_plugin_descriptor_v1_t* out_desc) {
+    (void)host;
+    return fill_desc(out_desc, ADS_PLUGIN_KIND_EXPORTER, "v11-exporter", &V11_EXPORTER_OPS);
+}
+
+ads_status_t entry_v11_small_engine_ops(const ads_host_api_v1_t* host, ads_plugin_descriptor_v1_t* out_desc) {
+    (void)host;
+    return fill_desc(out_desc, ADS_PLUGIN_KIND_ENGINE, "v11-small-engine", &V11_SMALL_ENGINE_OPS);
+}
+
+size_t ads_c11_v11_struct_sizes(size_t* out_sizes, size_t cap) {
+    size_t sizes[] = {
+        sizeof(ads_validator_ops_v1_t),
+        sizeof(ads_chunk_input_v1_t),
+        sizeof(ads_span_finding_v1_t),
+        sizeof(ads_analyzer_ops_v1_t),
+        sizeof(ads_engine_match_v1_t),
+        sizeof(ads_engine_ops_v1_t),
+        sizeof(ads_probe_info_v1_t),
+        sizeof(ads_extractor_tier_score_v1_t),
+        sizeof(ads_locator_segment_v1_t),
+        sizeof(ads_child_stream_v1_t),
+        sizeof(ads_record_field_v1_t),
+        sizeof(ads_extractor_source_v1_t),
+        sizeof(ads_extractor_sink_v1_t),
+        sizeof(ads_extractor_ops_v1_t),
+        sizeof(ads_discovered_object_v1_t),
+        sizeof(ads_discover_callbacks_v1_t),
+        sizeof(ads_record_row_v1_t),
+        sizeof(ads_mutable_slice_v1_t),
+        sizeof(ads_connector_ops_v1_t),
+        sizeof(ads_export_sink_v1_t),
+        sizeof(ads_export_object_v1_t),
+        sizeof(ads_export_finding_v1_t),
+        sizeof(ads_export_distinct_v1_t),
+        sizeof(ads_exporter_ops_v1_t),
+    };
+    size_t count = sizeof(sizes) / sizeof(sizes[0]);
+    for (size_t i = 0; i < count && i < cap; i++) {
+        out_sizes[i] = sizes[i];
+    }
+    return count;
+}
+"#;
+
+fn compile_c11_v11_plugin(dir: &TempDir) -> PathBuf {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let include_dir = manifest_dir.join("../../spec/c");
+    let src_path = dir.path().join("test_plugin_v11.c");
+    let so_path = dir.path().join("libtest_plugin_v11.so");
+
+    std::fs::write(&src_path, C11_V1_1_ALL_ROLES_SOURCE).expect("write test_plugin_v11.c");
+
+    let output = Command::new("cc")
+        .args([
+            "-std=c11", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC",
+        ])
+        .arg("-I")
+        .arg(&include_dir)
+        .arg(&src_path)
+        .arg("-o")
+        .arg(&so_path)
+        .output()
+        .expect("invoke cc");
+    assert!(
+        output.status.success(),
+        "C11 v1.1 compilation failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    so_path
+}
+
+#[test]
+fn c11_smoke_check_compiles_in_both_header_orders_under_strict_c11() {
+    let tmp = TempDir::new().expect("tempdir");
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let include_dir = manifest_dir.join("../../spec/c");
+    let smoke_c = include_dir.join("smoke_check.c");
+
+    for (obj_name, extra_args) in [
+        ("smoke_forward.o", Vec::<&str>::new()),
+        ("smoke_reverse.o", vec!["-DADS_SMOKE_REVERSE_ORDER"]),
+    ] {
+        let obj_path = tmp.path().join(obj_name);
+        let output = Command::new("cc")
+            .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-c"])
+            .args(&extra_args)
+            .arg("-I")
+            .arg(&include_dir)
+            .arg(&smoke_c)
+            .arg("-o")
+            .arg(&obj_path)
+            .output()
+            .expect("invoke cc for smoke_check.c");
+        assert!(
+            output.status.success(),
+            "smoke_check.c ({obj_name}) compilation failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn c11_abi_v1_1_struct_layout_parity() {
+    assert_eq!(ADS_ABI_MINOR_V1_1, 1);
+
+    let tmp = TempDir::new().expect("tempdir");
+    let so_path = compile_c11_v11_plugin(&tmp);
+    let lib = LoadedSharedLib::open(&so_path);
+
+    let c_sizes_sym = CString::new("ads_c11_v11_struct_sizes").unwrap();
+    #[allow(unsafe_code)]
+    let c_sizes_ptr = unsafe { libc::dlsym(lib.handle, c_sizes_sym.as_ptr()) };
+    assert!(!c_sizes_ptr.is_null(), "dlsym ads_c11_v11_struct_sizes");
+    #[allow(unsafe_code)]
+    let c_sizes_fn: unsafe extern "C" fn(*mut usize, usize) -> usize =
+        unsafe { std::mem::transmute(c_sizes_ptr) };
+
+    let mut c_sizes = [0usize; 32];
+    #[allow(unsafe_code)]
+    let count = unsafe { c_sizes_fn(c_sizes.as_mut_ptr(), c_sizes.len()) };
+
+    let rust_sizes = [
+        ("AdsValidatorOpsV1", std::mem::size_of::<ads_plugin::native_abi::AdsValidatorOpsV1>()),
+        ("AdsChunkInputV1", std::mem::size_of::<AdsChunkInputV1>()),
+        ("AdsSpanFindingV1", std::mem::size_of::<AdsSpanFindingV1>()),
+        ("AdsAnalyzerOpsV1", std::mem::size_of::<AdsAnalyzerOpsV1>()),
+        ("AdsEngineMatchV1", std::mem::size_of::<AdsEngineMatchV1>()),
+        ("AdsEngineOpsV1", std::mem::size_of::<AdsEngineOpsV1>()),
+        ("AdsProbeInfoV1", std::mem::size_of::<AdsProbeInfoV1>()),
+        ("AdsExtractorTierScoreV1", std::mem::size_of::<AdsExtractorTierScoreV1>()),
+        ("AdsLocatorSegmentV1", std::mem::size_of::<AdsLocatorSegmentV1>()),
+        ("AdsChildStreamV1", std::mem::size_of::<AdsChildStreamV1>()),
+        ("AdsRecordFieldV1", std::mem::size_of::<AdsRecordFieldV1>()),
+        ("AdsExtractorSourceV1", std::mem::size_of::<AdsExtractorSourceV1>()),
+        ("AdsExtractorSinkV1", std::mem::size_of::<AdsExtractorSinkV1>()),
+        ("AdsExtractorOpsV1", std::mem::size_of::<AdsExtractorOpsV1>()),
+        ("AdsDiscoveredObjectV1", std::mem::size_of::<AdsDiscoveredObjectV1>()),
+        ("AdsDiscoverCallbacksV1", std::mem::size_of::<AdsDiscoverCallbacksV1>()),
+        ("AdsRecordRowV1", std::mem::size_of::<AdsRecordRowV1>()),
+        ("AdsMutableSliceV1", std::mem::size_of::<AdsMutableSliceV1>()),
+        ("AdsConnectorOpsV1", std::mem::size_of::<AdsConnectorOpsV1>()),
+        ("AdsExportSinkV1", std::mem::size_of::<AdsExportSinkV1>()),
+        ("AdsExportObjectV1", std::mem::size_of::<AdsExportObjectV1>()),
+        ("AdsExportFindingV1", std::mem::size_of::<AdsExportFindingV1>()),
+        ("AdsExportDistinctV1", std::mem::size_of::<AdsExportDistinctV1>()),
+        ("AdsExporterOpsV1", std::mem::size_of::<AdsExporterOpsV1>()),
+    ];
+    assert_eq!(count, rust_sizes.len());
+    for (idx, (name, rust_sz)) in rust_sizes.iter().enumerate() {
+        assert_eq!(
+            c_sizes[idx], *rust_sz,
+            "ABI struct size mismatch for {name}: C={}, Rust={rust_sz}",
+            c_sizes[idx]
+        );
+    }
+
+    for (min_const, rust_sz) in [
+        (ADS_ANALYZER_OPS_MIN_V1_STRUCT_SIZE, std::mem::size_of::<AdsAnalyzerOpsV1>()),
+        (ADS_ENGINE_OPS_MIN_V1_STRUCT_SIZE, std::mem::size_of::<AdsEngineOpsV1>()),
+        (ADS_EXTRACTOR_OPS_MIN_V1_STRUCT_SIZE, std::mem::size_of::<AdsExtractorOpsV1>()),
+        (ADS_CONNECTOR_OPS_MIN_V1_STRUCT_SIZE, std::mem::size_of::<AdsConnectorOpsV1>()),
+        (ADS_EXPORTER_OPS_MIN_V1_STRUCT_SIZE, std::mem::size_of::<AdsExporterOpsV1>()),
+    ] {
+        assert_eq!(min_const as usize, rust_sz);
+    }
+}
+
+#[test]
+fn c11_abi_v1_1_validates_all_six_roles_and_rejects_bad_descriptors() {
+    let tmp = TempDir::new().expect("tempdir");
+    let so_path = compile_c11_v11_plugin(&tmp);
+    let lib = LoadedSharedLib::open(&so_path);
+    let governor = governor_with_1mib_compute_scratch();
+
+    let roles = [
+        ("entry_v11_validator", PluginKind::Validator),
+        ("entry_v11_analyzer", PluginKind::Analyzer),
+        ("entry_v11_engine", PluginKind::Engine),
+        ("entry_v11_extractor", PluginKind::Extractor),
+        ("entry_v11_connector", PluginKind::Connector),
+        ("entry_v11_exporter", PluginKind::Exporter),
+    ];
+
+    for (symbol, kind) in roles {
+        let entry = lib.get_entry(symbol);
+        let host = AdsHostApi::for_kind(Arc::clone(&governor), kind);
+        let table = host.v1_table();
+        let mut desc = AdsPluginDescriptorV1::pre_populated();
+        #[allow(unsafe_code)]
+        let status = unsafe { entry(&raw const table, &raw mut desc) };
+        assert_eq!(status, 0, "{symbol} failed with {status}");
+
+        #[allow(unsafe_code)]
+        let ops = unsafe { validate_plugin_descriptor_v1_1(&desc, kind) }
+            .unwrap_or_else(|e| panic!("{symbol} validation failed: {e}"));
+
+        match (kind, ops) {
+            (PluginKind::Validator, AdsPluginOpsV1::Validator(_))
+            | (PluginKind::Analyzer, AdsPluginOpsV1::Analyzer(_))
+            | (PluginKind::Engine, AdsPluginOpsV1::Engine(_))
+            | (PluginKind::Extractor, AdsPluginOpsV1::Extractor(_))
+            | (PluginKind::Connector, AdsPluginOpsV1::Connector(_)) => {}
+            (PluginKind::Exporter, AdsPluginOpsV1::Exporter(exp_ops)) => {
+                assert!(!exp_ops.format_id_utf8.is_null());
+                #[allow(unsafe_code)]
+                let fmt_id = unsafe { std::ffi::CStr::from_ptr(exp_ops.format_id_utf8) };
+                assert_eq!(fmt_id.to_str().unwrap(), "parquet");
+                assert_eq!(exp_ops.supports_streaming, 1);
+            }
+            (k, other) => panic!("unexpected ops variant {other:?} for {k:?}"),
+        }
+
+        // Legacy validate_plugin_descriptor must preserve behavior for non-Validator kinds.
+        #[allow(unsafe_code)]
+        let legacy_res = unsafe { validate_plugin_descriptor(&desc, kind) };
+        if kind == PluginKind::Validator {
+            assert!(matches!(legacy_res, Ok(Some(_))));
+        } else {
+            assert!(matches!(
+                legacy_res,
+                Err(PluginError::UnsupportedPluginKind(k)) if k == kind
+            ));
+        }
+
+        // Kind mismatch check on v1.1.
+        let wrong_kind = if kind == PluginKind::Validator {
+            PluginKind::Engine
+        } else {
+            PluginKind::Validator
+        };
+        #[allow(unsafe_code)]
+        let mismatch = unsafe { validate_plugin_descriptor_v1_1(&desc, wrong_kind) };
+        assert!(
+            matches!(mismatch, Err(PluginError::PluginKindMismatch { expected, .. }) if expected == wrong_kind),
+            "expected PluginKindMismatch for {symbol}, got {mismatch:?}"
+        );
+    }
+
+    // Too-small ads_engine_ops_v1_t::struct_size -> InvalidStructSize.
+    let entry = lib.get_entry("entry_v11_small_engine_ops");
+    let host = AdsHostApi::for_kind(Arc::clone(&governor), PluginKind::Engine);
+    let table = host.v1_table();
+    let mut desc = AdsPluginDescriptorV1::pre_populated();
+    #[allow(unsafe_code)]
+    let status = unsafe { entry(&raw const table, &raw mut desc) };
+    assert_eq!(status, 0);
+    #[allow(unsafe_code)]
+    let err = unsafe { validate_plugin_descriptor_v1_1(&desc, PluginKind::Engine) }
+        .expect_err("small engine ops struct_size must fail");
+    assert!(
+        matches!(err, PluginError::InvalidStructSize { found: 4, .. }),
+        "expected InvalidStructSize {{ found: 4, .. }}, got {err:?}"
+    );
+}
+
+#[test]
+fn c11_abi_v1_1_rejects_bad_abi_version_descriptor_size_null_ops_and_null_fn() {
+    let mut bad_abi = AdsPluginDescriptorV1::pre_populated();
+    bad_abi.abi_version = 99;
+    bad_abi.kind = PluginKind::Analyzer.as_c_u32();
+    #[allow(unsafe_code)]
+    let err_abi = unsafe { validate_plugin_descriptor_v1_1(&bad_abi, PluginKind::Analyzer) };
+    assert!(matches!(
+        err_abi,
+        Err(PluginError::UnsupportedAbiVersion {
+            found: 99,
+            expected: ADS_ABI_V1
+        })
+    ));
+
+    let mut bad_desc_size = AdsPluginDescriptorV1::pre_populated();
+    bad_desc_size.struct_size = 4;
+    bad_desc_size.kind = PluginKind::Connector.as_c_u32();
+    #[allow(unsafe_code)]
+    let err_desc_size =
+        unsafe { validate_plugin_descriptor_v1_1(&bad_desc_size, PluginKind::Connector) };
+    assert!(matches!(
+        err_desc_size,
+        Err(PluginError::InvalidStructSize { found: 4, .. })
+    ));
+
+    for kind in PluginKind::ALL {
+        let mut null_ops = AdsPluginDescriptorV1::pre_populated();
+        null_ops.kind = kind.as_c_u32();
+        null_ops.ops = std::ptr::null();
+        #[allow(unsafe_code)]
+        let err_null = unsafe { validate_plugin_descriptor_v1_1(&null_ops, kind) };
+        assert!(
+            matches!(err_null, Err(PluginError::InvalidStructSize { found: 0, .. })),
+            "expected InvalidStructSize for null ops on {kind:?}, got {err_null:?}"
+        );
+    }
+
+    let analyzer_missing_fn = AdsAnalyzerOpsV1 {
+        struct_size: ADS_ANALYZER_OPS_MIN_V1_STRUCT_SIZE,
+        analyze_batch: None,
+        free_findings: None,
+    };
+    let mut desc_missing_fn = AdsPluginDescriptorV1::pre_populated();
+    desc_missing_fn.kind = PluginKind::Analyzer.as_c_u32();
+    desc_missing_fn.ops = (&raw const analyzer_missing_fn).cast::<c_void>();
+    #[allow(unsafe_code)]
+    let err_missing_fn =
+        unsafe { validate_plugin_descriptor_v1_1(&desc_missing_fn, PluginKind::Analyzer) };
+    assert!(matches!(
+        err_missing_fn,
+        Err(PluginError::InvalidStructSize { found: 0, .. })
     ));
 }

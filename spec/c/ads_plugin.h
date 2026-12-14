@@ -46,7 +46,8 @@ enum {
 #endif /* ADS_COMMON_TYPES_DEFINED */
 
 enum {
-    ADS_ABI_V1 = 1
+    ADS_ABI_V1 = 1,
+    ADS_ABI_MINOR_V1_1 = 1
 };
 
 enum {
@@ -79,6 +80,407 @@ typedef struct ads_validator_ops_v1_t {
 } ads_validator_ops_v1_t;
 
 #define ADS_VALIDATOR_OPS_MIN_V1_STRUCT_SIZE sizeof(ads_validator_ops_v1_t)
+
+typedef struct ads_chunk_input_v1_t {
+    uint64_t chunk_id;
+    ads_slice_t data;
+    const char* field_name_utf8;
+    size_t field_name_len;
+} ads_chunk_input_v1_t;
+
+typedef struct ads_span_finding_v1_t {
+    uint64_t chunk_id;
+    const char* detector_key_utf8;
+    size_t detector_key_len;
+    uint32_t start;
+    uint32_t end;
+    uint16_t confidence_bp;
+    uint8_t has_external_llr;
+    uint8_t reserved[5];
+    double external_llr;
+} ads_span_finding_v1_t;
+
+typedef struct ads_analyzer_ops_v1_t {
+    uint32_t struct_size;
+    ads_status_t (*analyze_batch)(
+        void* state,
+        const ads_chunk_input_v1_t* chunks,
+        size_t chunk_count,
+        ads_span_finding_v1_t** out_findings,
+        size_t* out_count);
+    void (*free_findings)(
+        void* state,
+        ads_span_finding_v1_t* findings,
+        size_t count);
+} ads_analyzer_ops_v1_t;
+
+#define ADS_ANALYZER_OPS_MIN_V1_STRUCT_SIZE sizeof(ads_analyzer_ops_v1_t)
+
+typedef struct ads_engine_match_v1_t {
+    uint32_t rule_index;
+    uint32_t reserved;
+    size_t start;
+    size_t end;
+} ads_engine_match_v1_t;
+
+typedef struct ads_engine_ops_v1_t {
+    uint32_t struct_size;
+    ads_status_t (*compile_rules)(
+        void* state,
+        const ads_host_api_v1_t* host,
+        const uint8_t* rules_json,
+        size_t rules_len,
+        void** out_prog);
+    void (*destroy_program)(void* state, void* prog);
+    ads_status_t (*new_scratch)(
+        void* state,
+        const void* prog,
+        void** out_scratch);
+    void (*destroy_scratch)(void* state, void* scratch);
+    ads_status_t (*scan_window)(
+        void* state,
+        const void* prog,
+        void* scratch,
+        const uint8_t* data,
+        size_t data_len,
+        ads_engine_match_v1_t* out_matches,
+        size_t matches_cap,
+        size_t* out_match_count);
+} ads_engine_ops_v1_t;
+
+#define ADS_ENGINE_OPS_MIN_V1_STRUCT_SIZE sizeof(ads_engine_ops_v1_t)
+
+enum {
+    ADS_PROBE_MATCH_NONE = 0,
+    ADS_PROBE_MATCH_EXTENSION_ONLY = 1,
+    ADS_PROBE_MATCH_MAGIC = 2,
+    ADS_PROBE_MATCH_CONTAINER_SPECIALIZED = 3
+};
+
+enum {
+    ADS_LOCATOR_FILE_BYTE_RANGE = 1,
+    ADS_LOCATOR_ARCHIVE_ENTRY = 2,
+    ADS_LOCATOR_DOCUMENT_PAGE = 3,
+    ADS_LOCATOR_SPREADSHEET_CELL = 4,
+    ADS_LOCATOR_DB_CELL = 5,
+    ADS_LOCATOR_JSON_PATH = 6,
+    ADS_LOCATOR_DB_RECORD = 7
+};
+
+typedef struct ads_probe_info_v1_t {
+    uint32_t struct_size;
+    uint8_t has_tail;
+    uint8_t has_total_len;
+    uint8_t reserved[2];
+    ads_slice_t head;
+    ads_slice_t tail;
+    const char* file_name_utf8;
+    size_t file_name_len;
+    const char* extension_utf8;
+    size_t extension_len;
+    const char* mime_hint_utf8;
+    size_t mime_hint_len;
+    uint64_t total_len;
+} ads_probe_info_v1_t;
+
+typedef struct ads_extractor_tier_score_v1_t {
+    uint8_t supported;
+    uint8_t probe_match;
+    uint8_t confidence;
+    uint8_t tier;
+    uint16_t priority;
+    uint16_t reserved;
+} ads_extractor_tier_score_v1_t;
+
+typedef struct ads_locator_segment_v1_t {
+    uint32_t kind;
+    uint32_t page_or_row;
+    uint32_t col;
+    uint8_t has_byte_range;
+    uint8_t reserved[3];
+    uint64_t start;
+    uint64_t end;
+    const char* primary_utf8;
+    size_t primary_len;
+    const char* secondary_utf8;
+    size_t secondary_len;
+    const char* schema_utf8;
+    size_t schema_len;
+    const char* column_utf8;
+    size_t column_len;
+    uint8_t pk_hash[16];
+} ads_locator_segment_v1_t;
+
+typedef struct ads_child_stream_v1_t {
+    uint32_t struct_size;
+    uint32_t reserved;
+    void* child_ctx;
+    ads_status_t (*write)(void* child_ctx, const uint8_t* ptr, size_t len);
+    ads_status_t (*finish)(void* child_ctx);
+    void (*abort)(void* child_ctx);
+} ads_child_stream_v1_t;
+
+typedef struct ads_record_field_v1_t {
+    const char* name_utf8;
+    size_t name_len;
+    const char* value_utf8;
+    size_t value_len;
+    const ads_locator_segment_v1_t* locator_segments;
+    size_t locator_segment_count;
+} ads_record_field_v1_t;
+
+typedef struct ads_extractor_source_v1_t {
+    uint32_t struct_size;
+    uint8_t has_total_len;
+    uint8_t is_random_access;
+    uint8_t reserved[2];
+    void* source_ctx;
+    uint64_t total_len;
+    ads_status_t (*read)(
+        void* source_ctx,
+        uint8_t* out_buf,
+        size_t max_bytes,
+        size_t* out_read);
+    ads_status_t (*read_at)(
+        void* source_ctx,
+        uint64_t offset,
+        uint8_t* out_buf,
+        size_t max_bytes,
+        size_t* out_read);
+} ads_extractor_source_v1_t;
+
+typedef struct ads_extractor_sink_v1_t {
+    uint32_t struct_size;
+    uint32_t reserved;
+    void* sink_ctx;
+    ads_status_t (*emit_chunk)(
+        void* sink_ctx,
+        const uint8_t* utf8_ptr,
+        size_t utf8_len,
+        uint64_t base_offset,
+        uint8_t has_base_offset,
+        const char* encoding_utf8,
+        size_t encoding_len);
+    ads_status_t (*push_locator)(
+        void* sink_ctx,
+        const ads_locator_segment_v1_t* segment);
+    void (*pop_locator)(void* sink_ctx);
+    ads_status_t (*open_child_stream)(
+        void* sink_ctx,
+        const char* entry_path_utf8,
+        size_t entry_path_len,
+        uint64_t known_len,
+        uint8_t has_known_len,
+        const ads_locator_segment_v1_t* locator,
+        ads_child_stream_v1_t* out_child);
+    ads_status_t (*emit_record_batch)(
+        void* sink_ctx,
+        const ads_record_field_v1_t* fields,
+        size_t field_count);
+    ads_status_t (*escalate)(
+        void* sink_ctx,
+        uint32_t reason_code,
+        const char* detail_utf8,
+        size_t detail_len);
+    uint8_t (*check_cancelled)(void* sink_ctx);
+} ads_extractor_sink_v1_t;
+
+typedef struct ads_extractor_ops_v1_t {
+    uint32_t struct_size;
+    ads_status_t (*probe)(
+        void* state,
+        const ads_probe_info_v1_t* probe_info,
+        ads_extractor_tier_score_v1_t* out_tier_score);
+    ads_status_t (*extract_stream)(
+        void* state,
+        const ads_host_api_v1_t* host,
+        const ads_extractor_source_v1_t* source,
+        const ads_extractor_sink_v1_t* sink);
+} ads_extractor_ops_v1_t;
+
+#define ADS_EXTRACTOR_OPS_MIN_V1_STRUCT_SIZE sizeof(ads_extractor_ops_v1_t)
+
+enum {
+    ADS_CONNECTOR_OPEN_READ = 1,
+    ADS_CONNECTOR_OPEN_RECORD_STREAM = 2,
+    ADS_CONNECTOR_OPEN_RANDOM_ACCESS = 3
+};
+
+typedef struct ads_discovered_object_v1_t {
+    uint32_t struct_size;
+    uint8_t has_mtime_ns;
+    uint8_t has_content_sha256;
+    uint8_t reserved[2];
+    uint64_t total_bytes;
+    int64_t mtime_ns;
+    const char* uri_utf8;
+    size_t uri_len;
+    const char* source_id_utf8;
+    size_t source_id_len;
+    const char* file_name_utf8;
+    size_t file_name_len;
+    const char* extension_utf8;
+    size_t extension_len;
+    const char* mime_hint_utf8;
+    size_t mime_hint_len;
+    const char* opaque_key_utf8;
+    size_t opaque_key_len;
+    const char* etag_or_inode_utf8;
+    size_t etag_or_inode_len;
+    uint8_t content_sha256[32];
+} ads_discovered_object_v1_t;
+
+typedef struct ads_discover_callbacks_v1_t {
+    uint32_t struct_size;
+    uint32_t reserved;
+    void* ctx;
+    ads_status_t (*on_object)(void* ctx, const ads_discovered_object_v1_t* obj);
+    ads_status_t (*on_skipped)(void* ctx, uint64_t bytes, uint32_t skip_reason_code);
+    ads_status_t (*on_error)(
+        void* ctx,
+        const char* uri_utf8,
+        size_t uri_len,
+        uint32_t error_kind_code,
+        const char* message_utf8,
+        size_t message_len);
+    uint8_t (*check_cancelled)(void* ctx);
+} ads_discover_callbacks_v1_t;
+
+typedef struct ads_record_row_v1_t {
+    const ads_record_field_v1_t* fields;
+    size_t field_count;
+} ads_record_row_v1_t;
+
+typedef struct ads_mutable_slice_v1_t {
+    uint8_t* ptr;
+    size_t cap;
+    size_t len;
+} ads_mutable_slice_v1_t;
+
+typedef struct ads_connector_ops_v1_t {
+    uint32_t struct_size;
+    ads_status_t (*discover)(
+        void* state,
+        const ads_discover_callbacks_v1_t* discover_cb);
+    ads_status_t (*open_object)(
+        void* state,
+        const char* opaque_key_utf8,
+        size_t opaque_key_len,
+        uint32_t mode,
+        void** out_handle);
+    ads_status_t (*next_row_batch)(
+        void* state,
+        void* handle,
+        const ads_record_row_v1_t** out_rows,
+        size_t* out_row_count);
+    void (*close_object)(void* state, void* handle);
+    ads_status_t (*fetch_locator_slice)(
+        void* state,
+        const char* uri_utf8,
+        size_t uri_len,
+        const uint8_t* segments_json,
+        size_t segments_json_len,
+        ads_mutable_slice_v1_t* out_buf);
+} ads_connector_ops_v1_t;
+
+#define ADS_CONNECTOR_OPS_MIN_V1_STRUCT_SIZE sizeof(ads_connector_ops_v1_t)
+
+typedef struct ads_export_sink_v1_t {
+    uint32_t struct_size;
+    uint32_t reserved;
+    void* sink_ctx;
+    ads_status_t (*write)(void* sink_ctx, const uint8_t* ptr, size_t len);
+    ads_status_t (*flush)(void* sink_ctx);
+} ads_export_sink_v1_t;
+
+typedef struct ads_export_object_v1_t {
+    uint32_t struct_size;
+    uint32_t reserved;
+    uint64_t object_id;
+    const char* source_uri_utf8;
+    size_t source_uri_len;
+    const char* format_utf8;
+    size_t format_len;
+    uint64_t total_bytes;
+    uint64_t finding_count;
+} ads_export_object_v1_t;
+
+typedef struct ads_export_finding_v1_t {
+    uint32_t struct_size;
+    uint16_t severity;
+    uint16_t confidence_bp;
+    uint64_t object_id;
+    const char* source_uri_utf8;
+    size_t source_uri_len;
+    const char* format_utf8;
+    size_t format_len;
+    const char* detector_key_utf8;
+    size_t detector_key_len;
+    const char* detector_name_utf8;
+    size_t detector_name_len;
+    const char* category_utf8;
+    size_t category_len;
+    const char* jurisdiction_utf8;
+    size_t jurisdiction_len;
+    const char* masked_preview_utf8;
+    size_t masked_preview_len;
+    const char* locator_utf8;
+    size_t locator_len;
+    const char* sanitized_context_utf8;
+    size_t sanitized_context_len;
+    const char* raw_value_utf8;
+    size_t raw_value_len;
+    uint32_t reveal_status;
+    uint32_t reserved;
+} ads_export_finding_v1_t;
+
+typedef struct ads_export_distinct_v1_t {
+    uint32_t struct_size;
+    uint16_t severity;
+    uint16_t reserved;
+    uint64_t total_count;
+    uint64_t affected_object_count;
+    const char* detector_key_utf8;
+    size_t detector_key_len;
+    const char* detector_name_utf8;
+    size_t detector_name_len;
+    const char* category_utf8;
+    size_t category_len;
+    const char* masked_preview_utf8;
+    size_t masked_preview_len;
+    const char* raw_value_utf8;
+    size_t raw_value_len;
+    uint32_t reveal_status;
+    uint32_t reserved2;
+} ads_export_distinct_v1_t;
+
+typedef struct ads_exporter_ops_v1_t {
+    uint32_t struct_size;
+    uint8_t supports_streaming;
+    uint8_t reserved[3];
+    const char* format_id_utf8;
+    ads_status_t (*begin_export)(
+        void* state,
+        const uint8_t* meta_json,
+        size_t meta_json_len,
+        const ads_export_sink_v1_t* sink_write_cb,
+        void** out_export_ctx);
+    ads_status_t (*write_object)(
+        void* state,
+        void* export_ctx,
+        const ads_export_object_v1_t* object);
+    ads_status_t (*write_finding)(
+        void* state,
+        void* export_ctx,
+        const ads_export_finding_v1_t* finding);
+    ads_status_t (*write_distinct)(
+        void* state,
+        void* export_ctx,
+        const ads_export_distinct_v1_t* distinct);
+    ads_status_t (*finish_export)(void* state, void* export_ctx);
+} ads_exporter_ops_v1_t;
+
+#define ADS_EXPORTER_OPS_MIN_V1_STRUCT_SIZE sizeof(ads_exporter_ops_v1_t)
 
 typedef struct ads_plugin_descriptor_v1_t {
     uint32_t abi_version;
