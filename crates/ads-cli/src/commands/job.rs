@@ -221,7 +221,7 @@ mod tests {
     use clap::Parser;
     use tempfile::TempDir;
 
-    use super::{format_job_list_lines, format_job_show_lines};
+    use super::{JobArgs, JobCommand, format_job_list_lines, format_job_show_lines};
     use crate::commands::{Cli, TopCommand, execute};
 
     #[test]
@@ -254,7 +254,23 @@ mod tests {
             "s3_conn",
         ])
         .expect("job create --connection must parse");
-        assert!(matches!(parsed.command, TopCommand::Job(_)));
+        match parsed.command {
+            TopCommand::Job(JobArgs {
+                command:
+                    JobCommand::Create {
+                        id,
+                        paths,
+                        connection,
+                        ..
+                    },
+                ..
+            }) => {
+                assert_eq!(id, "nightly_s3");
+                assert_eq!(paths, Vec::<PathBuf>::new());
+                assert_eq!(connection.as_deref(), Some("s3_conn"));
+            }
+            other => panic!("expected TopCommand::Job(JobCommand::Create), got {other:?}"),
+        }
 
         let parsed_fs = Cli::try_parse_from([
             "angryscan",
@@ -265,7 +281,23 @@ mod tests {
             "/srv/data",
         ])
         .expect("job create --path without --connection must parse");
-        assert!(matches!(parsed_fs.command, TopCommand::Job(_)));
+        match parsed_fs.command {
+            TopCommand::Job(JobArgs {
+                command:
+                    JobCommand::Create {
+                        id,
+                        paths,
+                        connection,
+                        ..
+                    },
+                ..
+            }) => {
+                assert_eq!(id, "nightly_fs");
+                assert_eq!(paths, vec![PathBuf::from("/srv/data")]);
+                assert_eq!(connection, None);
+            }
+            other => panic!("expected TopCommand::Job(JobCommand::Create), got {other:?}"),
+        }
     }
 
     #[test]
