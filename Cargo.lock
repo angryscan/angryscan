@@ -14,6 +14,7 @@ dependencies = [
  "ads-mask",
  "ads-mem",
  "ads-pack",
+ "ads-plugin",
  "ads-reveal",
  "ads-sink",
  "ads-store",
