@@ -64,7 +64,7 @@ fn try_open_readonly_lazy(
         .affected_objects
         .saturating_add(persisted_summary.scan_summary.skipped_objects)
         .saturating_add(persisted_summary.scan_summary.errored_objects);
-    if expected_non_clean != u64::from(manifest.total_rows) {
+    if expected_non_clean > u64::from(manifest.total_rows) {
         return None;
     }
     if !verify_wal_tail_at(
@@ -88,6 +88,7 @@ fn try_open_readonly_lazy(
 
 fn export_lazy_resume_state(wal_path: &Path, wal_valid_len: u64, meta: &ScanMeta) -> ResumeState {
     let mut completed_uris = BTreeMap::new();
+    let mut indexed_object_ids = HashSet::new();
     let mut committed_giant: BTreeMap<String, GiantFileCheckpoint> = BTreeMap::new();
     let mut pending_giant: BTreeMap<String, (u32, GiantFileCheckpoint)> = BTreeMap::new();
     let mut source_checkpoints: BTreeMap<String, SourceCheckpoint> = BTreeMap::new();
@@ -101,9 +102,10 @@ fn export_lazy_resume_state(wal_path: &Path, wal_valid_len: u64, meta: &ScanMeta
                 pending_giant.remove(&summary.uri);
                 next_object_id = next_object_id.max(summary.object_id.saturating_add(1));
                 if summary.status.is_indexed() {
+                    indexed_object_ids.insert(summary.object_id);
                     completed_uris.insert(summary.uri, summary.status);
-                } else {
-                    completed_uris.entry(summary.uri).or_insert(summary.status);
+                } else if !indexed_object_ids.contains(&summary.object_id) {
+                    completed_uris.insert(summary.uri, summary.status);
                 }
             }
             WalRecord::GiantFileCheckpoint { checkpoint, .. } => {
@@ -725,6 +727,8 @@ impl ScanStore {
         FileExt::lock_exclusive(&lock_file)?;
 
         let result = (|| -> Result<(), SinkError> {
+            let meta = ScanMeta::read(scan_dir)?;
+            let _scan_lock = ScanLockGuard::try_acquire(scan_dir, &meta.scan_ulid)?;
             let wal_path = ledger_dir.join("wal.seg");
             let stream_summary = stream_wal_and_truncate(&wal_path, |_, _, _| Ok(()))?;
             let prev_wal_valid_len = stream_summary.valid_len;
@@ -905,6 +909,24 @@ impl ScanStore {
             {
                 return occ_refs;
             }
+            if let Some(wal_offset) = self
+                .inner
+                .persisted_summary
+                .as_ref()
+                .and_then(|summary| summary.paused_giant_offsets.get(&object_id).copied())
+                && wal_offset < self.inner.wal_valid_len
+                && let Ok((
+                    WalRecord::GiantFileCheckpoint {
+                        checkpoint,
+                        occ_refs,
+                    },
+                    _,
+                    _,
+                )) = read_wal_record_at(&self.inner.wal_path, wal_offset)
+                && checkpoint.object_id == object_id
+            {
+                return occ_refs;
+            }
             return Vec::new();
         }
         let runtime = self
@@ -1038,18 +1060,25 @@ impl ScanStore {
         };
 
         let mut entries = BTreeMap::new();
+        let mut indexed_object_ids = HashSet::new();
         let _ = stream_wal_readonly(&self.inner.wal_path, max_len, |record, _, _| {
-            if let WalRecord::ObjectCheckpoint { summary, .. } = record
-                && let Some(fp) = summary.source_fingerprint
-            {
-                entries.insert(
-                    summary.uri,
-                    BaselineObjectEntry {
-                        source_fingerprint: fp,
-                        object_flags: summary.object_flags,
-                        status: summary.status,
-                    },
-                );
+            if let WalRecord::ObjectCheckpoint { summary, .. } = record {
+                let should_record = if summary.status.is_indexed() {
+                    indexed_object_ids.insert(summary.object_id);
+                    true
+                } else {
+                    !indexed_object_ids.contains(&summary.object_id)
+                };
+                if should_record && let Some(fp) = summary.source_fingerprint {
+                    entries.insert(
+                        summary.uri,
+                        BaselineObjectEntry {
+                            source_fingerprint: fp,
+                            object_flags: summary.object_flags,
+                            status: summary.status,
+                        },
+                    );
+                }
             }
             Ok(())
         });
@@ -1424,12 +1453,14 @@ impl ResultSink for ScanStore {
             occ_refs: occ_refs.clone(),
         })?;
         wal.sync()?;
+        let wal_offset = wal.last_frame_offset();
         runtime.pending_giant.insert(
             checkpoint.source_uri.clone(),
             PendingGiantEntry {
                 recorded_epoch,
                 checkpoint: checkpoint.clone(),
                 occ_refs,
+                wal_offset,
             },
         );
         runtime.next_object_id = runtime

@@ -30,6 +30,14 @@ pub(crate) struct PendingGiantEntry {
     pub(crate) recorded_epoch: u32,
     pub(crate) checkpoint: GiantFileCheckpoint,
     pub(crate) occ_refs: Vec<OccFrameRef>,
+    pub(crate) wal_offset: u64,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CommittedGiantEntry {
+    pub(crate) checkpoint: GiantFileCheckpoint,
+    pub(crate) occ_refs: Vec<OccFrameRef>,
+    pub(crate) wal_offset: u64,
 }
 
 #[derive(Debug, Default)]
@@ -39,7 +47,7 @@ pub(crate) struct RuntimeState {
     pub(crate) object_occ_refs: BTreeMap<u64, Vec<OccFrameRef>>,
     pub(crate) object_wal_offsets: BTreeMap<u64, u64>,
     pub(crate) clean_counts: CountBytes,
-    pub(crate) committed_giant: BTreeMap<String, (GiantFileCheckpoint, Vec<OccFrameRef>)>,
+    pub(crate) committed_giant: BTreeMap<String, CommittedGiantEntry>,
     pub(crate) pending_giant: BTreeMap<String, PendingGiantEntry>,
     pub(crate) source_checkpoints: BTreeMap<String, SourceCheckpoint>,
     pub(crate) staged_occ_refs: HashMap<u64, Vec<OccFrameRef>>,
@@ -77,6 +85,7 @@ impl RuntimeState {
                         recorded_epoch: *current_epoch,
                         checkpoint,
                         occ_refs,
+                        wal_offset: frame_offset,
                     },
                 );
             }
@@ -175,6 +184,7 @@ impl RuntimeState {
                 .insert(summary.object_id, frame_offset);
             self.completed_objects.insert(summary.object_id, summary);
         } else if !self.completed_objects.contains_key(&summary.object_id) {
+            self.completed_uri_to_id.remove(&summary.uri);
             self.clean_counts.add(summary.total_bytes);
         }
     }
@@ -183,9 +193,12 @@ impl RuntimeState {
         // Unpaused giant checkpoints in the latest epoch are uncommitted on crash.
         self.pending_giant.clear();
 
-        for (cp, refs) in self.committed_giant.values() {
-            self.next_object_id = self.next_object_id.max(cp.object_id.saturating_add(1));
-            self.staged_occ_refs.insert(cp.object_id, refs.clone());
+        for entry in self.committed_giant.values() {
+            self.next_object_id = self
+                .next_object_id
+                .max(entry.checkpoint.object_id.saturating_add(1));
+            self.staged_occ_refs
+                .insert(entry.checkpoint.object_id, entry.occ_refs.clone());
         }
     }
 
@@ -193,8 +206,14 @@ impl RuntimeState {
         let pending = std::mem::take(&mut self.pending_giant);
         for (uri, entry) in pending {
             if entry.recorded_epoch == paused_epoch {
-                self.committed_giant
-                    .insert(uri, (entry.checkpoint, entry.occ_refs));
+                self.committed_giant.insert(
+                    uri,
+                    CommittedGiantEntry {
+                        checkpoint: entry.checkpoint,
+                        occ_refs: entry.occ_refs,
+                        wal_offset: entry.wal_offset,
+                    },
+                );
             } else {
                 self.pending_giant.insert(uri, entry);
             }
@@ -297,6 +316,7 @@ impl RuntimeState {
             self.completed_objects.insert(summary.object_id, summary);
             Ok(should_publish)
         } else if !self.completed_objects.contains_key(&summary.object_id) {
+            self.completed_uri_to_id.remove(&summary.uri);
             self.clean_counts.add(summary.total_bytes);
             if let Some(builder) = self.live_index.as_mut() {
                 builder.push_object(&summary)
@@ -318,9 +338,9 @@ impl RuntimeState {
 
         let mut giant_checkpoints = BTreeMap::new();
         let mut next_object_id = self.next_object_id;
-        for (uri, (cp, _)) in &self.committed_giant {
-            giant_checkpoints.insert(uri.clone(), cp.clone());
-            next_object_id = next_object_id.max(cp.object_id.saturating_add(1));
+        for (uri, entry) in &self.committed_giant {
+            giant_checkpoints.insert(uri.clone(), entry.checkpoint.clone());
+            next_object_id = next_object_id.max(entry.checkpoint.object_id.saturating_add(1));
         }
         for (uri, entry) in &self.pending_giant {
             giant_checkpoints.insert(uri.clone(), entry.checkpoint.clone());
@@ -717,6 +737,11 @@ impl StoreInner {
                 &runtime,
                 false,
             );
+            let paused_giant_offsets = runtime
+                .committed_giant
+                .values()
+                .map(|entry| (entry.checkpoint.object_id, entry.wal_offset))
+                .collect();
             let persisted_summary = PersistedStoreSummary {
                 discovery_stats: runtime.discovery_stats,
                 total_distinct_values,
@@ -724,6 +749,7 @@ impl StoreInner {
                 remediation_count: u64::try_from(runtime.remediation_events.len())
                     .unwrap_or(u64::MAX),
                 scan_summary,
+                paused_giant_offsets,
             };
             let object_wal_offsets = runtime.object_wal_offsets.clone();
             (

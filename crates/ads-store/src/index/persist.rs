@@ -36,6 +36,9 @@ pub struct PersistedStoreSummary {
     pub plugin_faults: Vec<PluginFaultSummary>,
     /// Number of `WalRecord::RemediationEvent` records persisted up to `wal_valid_len`.
     pub remediation_count: u64,
+    /// WAL frame offsets for paused `committed_giant` checkpoints (`object_id -> wal_offset`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub paused_giant_offsets: BTreeMap<u64, u64>,
 }
 
 /// Manifest metadata persisted atomically in `index/manifest.json` after all segment files.

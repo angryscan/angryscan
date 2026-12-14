@@ -1775,8 +1775,10 @@ fn lazy_export_resume_state_preserves_indexed_status_over_later_clean() {
     aff.detector_ids = vec![DetectorId(0)];
     aff.max_severity = Some(Severity::High);
     aff.occurrence_count = 1;
-    let mut clean_same_uri = ObjectScanSummary::new(2, "file:///dup_uri.txt", ObjectStatus::Clean);
+    aff.source_fingerprint = Some(test_fp(100, "ino-dup"));
+    let mut clean_same_uri = ObjectScanSummary::new(1, "file:///dup_uri.txt", ObjectStatus::Clean);
     clean_same_uri.total_bytes = 100;
+    clean_same_uri.source_fingerprint = Some(test_fp(100, "ino-dup"));
     w.emit_batch(FindingBatch::new(
         vec![make_finding(1, 0, 0x11)],
         vec![aff, clean_same_uri],
@@ -1803,6 +1805,14 @@ fn lazy_export_resume_state_preserves_indexed_status_over_later_clean() {
     assert_eq!(
         lazy_rs.completed_uris.get("file:///dup_uri.txt"),
         Some(&ObjectStatus::Affected)
+    );
+    assert_eq!(
+        ro_fallback
+            .export_incremental_baseline()
+            .entries
+            .get("file:///dup_uri.txt")
+            .map(|e| e.status),
+        Some(ObjectStatus::Affected)
     );
 }
 
@@ -1879,4 +1889,292 @@ fn append_remediation_event_rejects_mismatched_tail_metadata_with_matching_wal_l
     let ro = ScanStore::open_readonly(&scan_dir).expect("open_readonly");
     assert!(!ro.loaded_index_from_disk());
     assert_eq!(ro.remediation_events().len(), 1);
+}
+
+fn test_fp(size: u64, ino: &str) -> ads_types::SourceFingerprint {
+    ads_types::SourceFingerprint {
+        size_bytes: size,
+        mtime_ns: Some(1_700_000_000_000),
+        etag_or_inode: Some(String::from(ino)),
+        content_sha256: None,
+    }
+}
+
+fn assert_retry_views(
+    store: &ScanStore,
+    expected_resume: &std::collections::BTreeMap<String, ObjectStatus>,
+) {
+    let s = store.scan_summary();
+    assert_eq!(s.clean_objects, 1);
+    assert_eq!(s.affected_objects, 1);
+    assert_eq!(s.errored_objects, 0);
+    assert_eq!(s.skipped_objects, 0);
+    assert_eq!(store.export_resume_state().completed_uris, *expected_resume);
+    let bl = store.export_incremental_baseline();
+    assert_eq!(
+        bl.entries
+            .get("file:///retry/to_clean.txt")
+            .map(|e| e.status),
+        Some(ObjectStatus::Clean)
+    );
+    assert_eq!(
+        bl.entries
+            .get("file:///retry/to_affected.txt")
+            .map(|e| e.status),
+        Some(ObjectStatus::Affected)
+    );
+}
+
+#[test]
+fn retry_errored_object_with_new_id_updates_counts_resume_baseline_and_lazy_open() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = ScanStore::create(
+        tmp.path(),
+        make_config_with_detectors(make_detector_manifest()),
+        make_governor(16 * MIB),
+    )
+    .expect("create store");
+    let scan_dir = store.scan_dir().to_path_buf();
+
+    let mut w0 = store.open_worker_writer(0).expect("worker 0");
+    let mut err_to_clean =
+        ObjectScanSummary::new(1, "file:///retry/to_clean.txt", ObjectStatus::Errored);
+    err_to_clean.total_bytes = 128;
+    err_to_clean.error_kind = Some(ErrorKind::StallTimeout);
+    err_to_clean.source_fingerprint = Some(test_fp(128, "ino-1"));
+
+    let mut err_to_affected =
+        ObjectScanSummary::new(2, "file:///retry/to_affected.txt", ObjectStatus::Errored);
+    err_to_affected.total_bytes = 256;
+    err_to_affected.error_kind = Some(ErrorKind::Io);
+    err_to_affected.source_fingerprint = Some(test_fp(256, "ino-2"));
+
+    w0.emit_batch(FindingBatch::new(
+        Vec::new(),
+        vec![err_to_clean, err_to_affected],
+        Vec::new(),
+    ))
+    .expect("emit epoch 0");
+    w0.flush().expect("flush epoch 0");
+    drop(w0);
+
+    store
+        .record_state_transition(ScanLifecycleState::Paused { epoch: 0 })
+        .expect("pause");
+    store.close();
+    drop(store);
+
+    let resumed = ScanStore::open_for_resume(&scan_dir, make_governor(16 * MIB)).expect("resume");
+    let mut w1 = resumed.open_worker_writer(0).expect("worker 1");
+
+    let mut retried_clean =
+        ObjectScanSummary::new(3, "file:///retry/to_clean.txt", ObjectStatus::Clean);
+    retried_clean.total_bytes = 128;
+    retried_clean.scanned_bytes = 128;
+    retried_clean.source_fingerprint = Some(test_fp(128, "ino-1"));
+
+    let mut retried_affected =
+        ObjectScanSummary::new(4, "file:///retry/to_affected.txt", ObjectStatus::Affected);
+    retried_affected.total_bytes = 256;
+    retried_affected.scanned_bytes = 256;
+    retried_affected.detector_ids = vec![DetectorId(0)];
+    retried_affected.max_severity = Some(Severity::High);
+    retried_affected.occurrence_count = 1;
+    retried_affected.source_fingerprint = Some(test_fp(256, "ino-2"));
+
+    w1.emit_batch(FindingBatch::new(
+        vec![make_finding(4, 0, 0x33)],
+        vec![retried_clean, retried_affected],
+        Vec::new(),
+    ))
+    .expect("emit epoch 1");
+    w1.flush().expect("flush epoch 1");
+    drop(w1);
+
+    let summary = resumed.finalize().expect("finalize");
+    assert_eq!(summary.clean_objects, 1);
+    assert_eq!(summary.affected_objects, 1);
+    assert_eq!(summary.errored_objects, 0);
+    assert_eq!(summary.skipped_objects, 0);
+
+    let live_resume = resumed.export_resume_state();
+    assert_eq!(
+        live_resume.completed_uris.get("file:///retry/to_clean.txt"),
+        Some(&ObjectStatus::Clean)
+    );
+    assert_eq!(
+        live_resume
+            .completed_uris
+            .get("file:///retry/to_affected.txt"),
+        Some(&ObjectStatus::Affected)
+    );
+    assert_retry_views(&resumed, &live_resume.completed_uris);
+
+    resumed.close();
+    drop(resumed);
+
+    let ro_lazy = ScanStore::open_readonly(&scan_dir).expect("lazy open_readonly");
+    assert!(ro_lazy.loaded_index_from_disk());
+    assert_retry_views(&ro_lazy, &live_resume.completed_uris);
+    drop(ro_lazy);
+
+    fs::remove_file(scan_dir.join("index").join("object_dir.bin")).expect("remove object_dir");
+    let ro_fallback = ScanStore::open_readonly(&scan_dir).expect("fallback open_readonly");
+    assert!(!ro_fallback.loaded_index_from_disk());
+    assert_retry_views(&ro_fallback, &live_resume.completed_uris);
+}
+
+#[test]
+fn append_remediation_event_rejects_active_store_via_scan_lock_and_succeeds_after_close() {
+    use ads_sink::SinkError;
+    use ads_store::RemediationEvent;
+    use ads_types::SourceFingerprint;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let store = ScanStore::create(
+        tmp.path(),
+        make_config_with_detectors(make_detector_manifest()),
+        make_governor(16 * MIB),
+    )
+    .expect("create store");
+    let scan_dir = store.scan_dir().to_path_buf();
+
+    let mut w = store.open_worker_writer(0).expect("worker");
+    let mut aff = ObjectScanSummary::new(1, "file:///rem/lock.txt", ObjectStatus::Affected);
+    aff.total_bytes = 64;
+    aff.detector_ids = vec![DetectorId(0)];
+    aff.max_severity = Some(Severity::High);
+    aff.occurrence_count = 1;
+    w.emit_batch(FindingBatch::new(
+        vec![make_finding(1, 0, 0x44)],
+        vec![aff],
+        Vec::new(),
+    ))
+    .expect("emit");
+    w.flush().expect("flush");
+    drop(w);
+    store
+        .record_state_transition(ScanLifecycleState::Paused { epoch: 0 })
+        .expect("pause");
+
+    let wal_path = scan_dir.join("ledger").join("wal.seg");
+    let manifest_path = scan_dir.join("index").join("manifest.json");
+    let wal_before = fs::read(&wal_path).expect("read wal before");
+    let manifest_before = fs::read(&manifest_path).expect("read manifest before");
+
+    let event = RemediationEvent {
+        object_id: 1,
+        source_uri: String::from("file:///rem/lock.txt"),
+        new_fingerprint: SourceFingerprint {
+            size_bytes: 64,
+            mtime_ns: Some(1_700_000_000_000),
+            etag_or_inode: Some(String::from("ino-lock")),
+            content_sha256: None,
+        },
+        replaced_count: 1,
+        timestamp_ns: 1_800_000_000_000,
+    };
+
+    let err = ScanStore::append_remediation_event(&scan_dir, event.clone())
+        .expect_err("must reject active ScanStore::create");
+    assert!(
+        matches!(err, SinkError::ScanAlreadyActive { .. }),
+        "expected ScanAlreadyActive, got {err:?}"
+    );
+    assert_eq!(fs::read(&wal_path).expect("wal after err"), wal_before);
+    assert_eq!(
+        fs::read(&manifest_path).expect("manifest after err"),
+        manifest_before
+    );
+
+    store.close();
+    drop(store);
+
+    let resumed = ScanStore::open_for_resume(&scan_dir, make_governor(16 * MIB)).expect("resume");
+    let wal_resumed = fs::read(&wal_path).expect("read wal resumed");
+    let err2 = ScanStore::append_remediation_event(&scan_dir, event.clone())
+        .expect_err("must reject active ScanStore::open_for_resume");
+    assert!(
+        matches!(err2, SinkError::ScanAlreadyActive { .. }),
+        "expected ScanAlreadyActive, got {err2:?}"
+    );
+    assert_eq!(fs::read(&wal_path).expect("wal after err2"), wal_resumed);
+
+    resumed.finalize().expect("finalize");
+    resumed.close();
+    drop(resumed);
+
+    ScanStore::append_remediation_event(&scan_dir, event).expect("append after close");
+
+    let ro = ScanStore::open_readonly(&scan_dir).expect("open_readonly");
+    assert!(ro.loaded_index_from_disk());
+    assert_eq!(ro.remediation_events().len(), 1);
+}
+
+#[test]
+fn lazy_readonly_paused_giant_file_reads_occ_refs_and_findings() {
+    use ads_sink::GiantFileCheckpoint;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let store = ScanStore::create(
+        tmp.path(),
+        make_config_with_detectors(make_detector_manifest()),
+        make_governor(16 * MIB),
+    )
+    .expect("create store");
+    let scan_dir = store.scan_dir().to_path_buf();
+
+    let giant_id = 10u64;
+    let mut w = store.open_worker_writer(0).expect("worker");
+    w.emit_batch(FindingBatch::new(
+        vec![make_finding(giant_id, 0, 0x51)],
+        Vec::new(),
+        Vec::new(),
+    ))
+    .expect("emit batch 1");
+    w.emit_batch(FindingBatch::new(
+        vec![make_finding(giant_id, 1, 0x52)],
+        Vec::new(),
+        Vec::new(),
+    ))
+    .expect("emit batch 2");
+    w.flush().expect("flush");
+    drop(w);
+
+    store
+        .record_giant_file_checkpoint(&GiantFileCheckpoint {
+            object_id: giant_id,
+            source_uri: String::from("file:///giant/archive.tar"),
+            source_fingerprint: None,
+            watermark_byte: 1024 * 1024,
+            total_bytes: 4 * 1024 * 1024,
+            findings_count: 2,
+            epoch: 0,
+        })
+        .expect("giant checkpoint");
+    store
+        .record_state_transition(ScanLifecycleState::Paused { epoch: 0 })
+        .expect("pause");
+    store.close();
+    drop(store);
+
+    let ro_lazy = ScanStore::open_readonly(&scan_dir).expect("lazy open_readonly");
+    assert!(ro_lazy.loaded_index_from_disk());
+    let lazy_refs = ro_lazy.object_occ_refs(giant_id);
+    let lazy_findings = ro_lazy
+        .read_object_findings(giant_id)
+        .expect("lazy read_object_findings");
+    assert_ne!(lazy_refs.len(), 0);
+    assert_eq!(lazy_findings.len(), 2);
+    drop(ro_lazy);
+
+    fs::remove_file(scan_dir.join("index").join("object_dir.bin")).expect("remove object_dir");
+    let ro_fallback = ScanStore::open_readonly(&scan_dir).expect("fallback open_readonly");
+    assert!(!ro_fallback.loaded_index_from_disk());
+    let fallback_refs = ro_fallback.object_occ_refs(giant_id);
+    let fallback_findings = ro_fallback
+        .read_object_findings(giant_id)
+        .expect("fallback read_object_findings");
+    assert_eq!(lazy_refs, fallback_refs);
+    assert_eq!(lazy_findings, fallback_findings);
 }
