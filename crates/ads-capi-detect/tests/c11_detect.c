@@ -320,7 +320,10 @@ int main(int argc, char** argv) {
                           0, &vs, &ve) == ADS_OK);
     CHECK(vs == 0 && ve == 19);
     CHECK(ads_refine_span(pack, card_id, (const uint8_t*)quoted, strlen(quoted), 0,
-                          strlen(quoted), ADS_REFINE_TRIM_WRAPPER, &vs, &ve) == ADS_OK);
+                          strlen(quoted), 0, &vs, &ve) == ADS_ERR_BOUNDARY_MISMATCH);
+    CHECK(ads_refine_span(pack, card_id, (const uint8_t*)quoted, strlen(quoted), 1, 20, 0, &vs,
+                          &ve) == ADS_OK);
+    CHECK(vs == 1 && ve == 20);
     CHECK(ads_refine_span(pack, card_id, (const uint8_t*)bad_bound, strlen(bad_bound), 5, 24,
                           0, &vs, &ve) == ADS_ERR_BOUNDARY_MISMATCH);
 
@@ -384,6 +387,16 @@ int main(int argc, char** argv) {
     ads_mask_config_t bad_strat_cfg = {99u, 0, 0, (uint32_t)'*'};
     CHECK(ads_mask(&bad_strat_cfg, (const uint8_t*)bare, strlen(bare), full_mask, 32,
                    &mask_len) == ADS_ERR_INVALID_ARGUMENT);
+
+    /* ADS_MASK_REDACT_LABEL via ads_mask -> "[REDACTED]" (length 10) */
+    ads_mask_config_t redact_label_cfg = {ADS_MASK_REDACT_LABEL, 0, 0, (uint32_t)'*'};
+    CHECK(ads_mask(&redact_label_cfg, (const uint8_t*)bare, strlen(bare), small_mask, 4,
+                   &mask_len) == ADS_ERR_BUFFER_TOO_SMALL);
+    CHECK(mask_len == 10);
+    memset(full_mask, 0, sizeof(full_mask));
+    CHECK(ads_mask(&redact_label_cfg, (const uint8_t*)bare, strlen(bare), full_mask, 10,
+                   &mask_len) == ADS_OK);
+    CHECK(mask_len == 10 && memcmp(full_mask, "[REDACTED]", 10) == 0);
 
     /* ads_mask_detector */
     memset(full_mask, 0, sizeof(full_mask));
@@ -464,6 +477,23 @@ int main(int argc, char** argv) {
           memcmp(m1_meta.category_utf8.ptr, "secret", 6) == 0);
     CHECK(m1_meta.jurisdiction_utf8.len == 2 &&
           memcmp(m1_meta.jurisdiction_utf8.ptr, "ru", 2) == 0);
+
+    /* ADS_MASK_REDACT_LABEL via ads_mask_detector -> "[RU_REDACT_LABEL]" */
+    uint16_t m1_redact_id = 0xFFFFu;
+    CHECK(ads_pack_find_detector(m1_pack, (const uint8_t*)"ru.redact.label", 15,
+                                 &m1_redact_id) == ADS_OK);
+    uint8_t redact_small[8] = {0};
+    size_t redact_len = 0;
+    const char* redact_sample = "123456";
+    CHECK(ads_mask_detector(m1_pack, m1_redact_id, (const uint8_t*)redact_sample,
+                            strlen(redact_sample), redact_small, sizeof(redact_small),
+                            &redact_len) == ADS_ERR_BUFFER_TOO_SMALL);
+    CHECK(redact_len == 17);
+    uint8_t redact_full[32] = {0};
+    CHECK(ads_mask_detector(m1_pack, m1_redact_id, (const uint8_t*)redact_sample,
+                            strlen(redact_sample), redact_full, sizeof(redact_full),
+                            &redact_len) == ADS_OK);
+    CHECK(redact_len == 17 && memcmp(redact_full, "[RU_REDACT_LABEL]", 17) == 0);
 
     ads_pack_free(m1_pack);
     return 0;

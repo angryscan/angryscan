@@ -8,9 +8,8 @@ use ads_pack::{ADSPACK_MAGIC, compute_pack_key_id};
 use ads_pattern::{BoundaryRule, BoundarySpec};
 use ads_validate::InMemoryDictionaryProvider;
 use angryscan_detect::runtime::{
-    ADS_MASK_REDACT_LABEL, ADS_OK, ADS_TRUST_REPLACE_BUILTIN, ads_mask_config_t, ads_pack_t,
-    ads_pubkey_t, ffi_free_box, mask_detector_impl, mask_impl, pack_find_detector_impl,
-    pack_load_bytes_impl,
+    ADS_MASK_REDACT_LABEL, ADS_TRUST_REPLACE_BUILTIN, ads_mask_config_t, ads_pack_t, ads_pubkey_t,
+    ffi_free_box, mask_detector_impl, mask_impl, pack_find_detector_impl, pack_load_bytes_impl,
 };
 use ciborium::cbor;
 use ed25519_dalek::{Signer, SigningKey};
@@ -262,6 +261,7 @@ fn capi_exports_ads_mask_and_ads_mask_detector_support_redact_label() {
     use angryscan_detect::exports::{
         ads_mask, ads_mask_detector, ads_pack_find_detector, ads_pack_free, ads_pack_load_bytes,
     };
+    use angryscan_detect::runtime::ADS_OK;
 
     let cfg = ads_mask_config_t {
         strategy: ADS_MASK_REDACT_LABEL,
