@@ -1010,6 +1010,9 @@ mod tests {
             detector_manifest: Vec::new(),
             untrusted_packs_allowed: false,
             untrusted_pack_ids: Vec::new(),
+            targets: Vec::new(),
+            job_id: None,
+            trigger: ads_sink::ScanTrigger::default(),
         };
         let store = ScanStore::create(tmp.path(), cfg, gov).expect("create store");
         let scan_dir = store.scan_dir().to_path_buf();

@@ -49,6 +49,9 @@ fn make_config_with_detectors(detector_manifest: Vec<DetectorManifestEntry>) -> 
         detector_manifest,
         untrusted_packs_allowed: false,
         untrusted_pack_ids: Vec::new(),
+        targets: Vec::new(),
+        job_id: None,
+        trigger: ads_store::ScanTrigger::default(),
     }
 }
 

@@ -247,6 +247,9 @@ fn run_scan_with_source(
         detector_manifest: build_manifest(&plan),
         untrusted_packs_allowed: false,
         untrusted_pack_ids: Vec::new(),
+        targets: Vec::new(),
+        job_id: None,
+        trigger: ads_store::ScanTrigger::default(),
     };
 
     let governor = make_balanced_governor();

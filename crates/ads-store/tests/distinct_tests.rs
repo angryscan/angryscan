@@ -70,6 +70,9 @@ fn make_config(spill_threshold_bytes: usize) -> ScanStoreConfig {
         ],
         untrusted_packs_allowed: false,
         untrusted_pack_ids: Vec::new(),
+        targets: Vec::new(),
+        job_id: None,
+        trigger: ads_store::ScanTrigger::default(),
     }
 }
 

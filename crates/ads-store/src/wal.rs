@@ -88,6 +88,17 @@ pub enum WalRecord {
         /// New discard generation for `object_id`.
         generation: u64,
     },
+    /// Data-source cursor checkpoint persisted for crash-safe connector or stream resume.
+    SourceCheckpoint {
+        /// Dense runtime identifier of the source object or stream.
+        object_id: u64,
+        /// Canonical URI of the source or stream.
+        source_uri: String,
+        /// Store epoch in which this checkpoint was recorded.
+        epoch: u32,
+        /// Opaque UTF-8 resume cursor supplied by the data source or connector.
+        cursor: String,
+    },
 }
 
 /// Result of replaying `ledger/wal.seg`.

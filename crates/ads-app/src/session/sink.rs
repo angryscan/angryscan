@@ -7,7 +7,8 @@ use ads_export::{StreamingExportConfig, StreamingExportSink};
 use ads_mem::MemoryGovernor;
 use ads_sink::{
     FindingBatch, GiantFileCheckpoint, ObjectStatus, ResultSink, ScanLifecycleState,
-    ScanProgressSnapshot, ScanSummary, SinkError, TelemetryTracker, WorkerResultWriter,
+    ScanProgressSnapshot, ScanSummary, ScanTrigger, SinkError, SourceCheckpoint, TelemetryTracker,
+    WorkerResultWriter,
 };
 use ads_types::{PluginFaultSummary, ReadPlan, Severity};
 
@@ -28,6 +29,9 @@ pub(super) struct StoreCreateParams {
     pub(super) detector_manifest: Vec<ads_store::DetectorManifestEntry>,
     pub(super) untrusted_packs_allowed: bool,
     pub(super) untrusted_pack_ids: Vec<String>,
+    pub(super) targets: Vec<String>,
+    pub(super) job_id: Option<String>,
+    pub(super) trigger: ScanTrigger,
 }
 
 pub(super) type BuiltSinks = (
@@ -120,6 +124,9 @@ fn create_scan_store(
         detector_manifest: params.detector_manifest,
         untrusted_packs_allowed: params.untrusted_packs_allowed,
         untrusted_pack_ids: params.untrusted_pack_ids,
+        targets: params.targets,
+        job_id: params.job_id,
+        trigger: params.trigger,
     };
     let store = ads_store::ScanStore::create_with_telemetry(
         workspace.paths().data_dir(),
@@ -367,6 +374,16 @@ impl ResultSink for CoordinatedSink {
         Ok(())
     }
 
+    fn record_source_checkpoint(&self, checkpoint: &SourceCheckpoint) -> Result<(), SinkError> {
+        if let Some(s) = &self.store {
+            s.record_source_checkpoint(checkpoint)?;
+        }
+        if let Some(s) = &self.streaming {
+            s.record_source_checkpoint(checkpoint)?;
+        }
+        Ok(())
+    }
+
     fn discard_staged_object(&self, object_id: u64) -> Result<(), SinkError> {
         if let Some(s) = &self.store {
             s.discard_staged_object(object_id)?;
@@ -381,6 +398,7 @@ impl ResultSink for CoordinatedSink {
         if matches!(
             state,
             ScanLifecycleState::Paused { .. }
+                | ScanLifecycleState::Interrupted { .. }
                 | ScanLifecycleState::Completed
                 | ScanLifecycleState::Cancelled
                 | ScanLifecycleState::Failed

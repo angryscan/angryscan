@@ -39,6 +39,39 @@ pub struct GiantFileCheckpoint {
     pub epoch: u32,
 }
 
+/// Origin trigger that initiated a scan run.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ScanTrigger {
+    /// Manually triggered via library, UI, or API call.
+    #[default]
+    Manual,
+    /// Triggered via the `angryscan` CLI.
+    Cli,
+    /// Triggered by a scheduled job.
+    Scheduled {
+        /// Identifier of the schedule that triggered the scan.
+        schedule_id: String,
+    },
+    /// Triggered by resuming a previous scan.
+    Resume,
+}
+
+/// Connector or data-source cursor checkpoint persisted for crash-safe resume.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SourceCheckpoint {
+    /// Dense runtime identifier of the source object or stream.
+    #[serde(default)]
+    pub object_id: u64,
+    /// Canonical URI of the source or stream.
+    pub source_uri: String,
+    /// Store epoch in which this checkpoint was recorded.
+    #[serde(default)]
+    pub epoch: u32,
+    /// Opaque UTF-8 resume cursor supplied by the data source or connector.
+    #[serde(default)]
+    pub cursor: String,
+}
+
 /// Lifecycle state transitions persisted or emitted across a scan run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ScanLifecycleState {
@@ -47,6 +80,11 @@ pub enum ScanLifecycleState {
     /// Scan was cleanly paused at the end of `epoch`.
     Paused {
         /// Epoch that reached a clean pause boundary.
+        epoch: u32,
+    },
+    /// Scan was unexpectedly interrupted before reaching a clean pause or terminal boundary.
+    Interrupted {
+        /// Epoch that was interrupted.
         epoch: u32,
     },
     /// Scan resumed under a newly incremented `epoch`.
@@ -77,6 +115,9 @@ pub struct ResumeState {
     /// Cleanly paused giant-file checkpoints keyed by `source_uri`.
     #[serde(default)]
     pub giant_checkpoints: BTreeMap<String, GiantFileCheckpoint>,
+    /// Latest data-source cursor checkpoints keyed by `source_uri`.
+    #[serde(default)]
+    pub source_checkpoints: BTreeMap<String, SourceCheckpoint>,
     /// Next unused `object_id` to avoid collisions across epochs.
     #[serde(default)]
     pub next_object_id: u64,
@@ -401,6 +442,11 @@ pub trait ResultSink: Send + Sync {
         &self,
         _checkpoint: &GiantFileCheckpoint,
     ) -> Result<(), SinkError> {
+        Ok(())
+    }
+
+    /// Persists a data-source cursor checkpoint for crash-safe connector or stream resume.
+    fn record_source_checkpoint(&self, _checkpoint: &SourceCheckpoint) -> Result<(), SinkError> {
         Ok(())
     }
 
@@ -815,6 +861,13 @@ impl ResultSink for MemoryBackedResultSink {
         &self,
         _checkpoint: &GiantFileCheckpoint,
     ) -> Result<(), SinkError> {
+        if self.is_closed() {
+            return Err(SinkError::Closed);
+        }
+        Ok(())
+    }
+
+    fn record_source_checkpoint(&self, _checkpoint: &SourceCheckpoint) -> Result<(), SinkError> {
         if self.is_closed() {
             return Err(SinkError::Closed);
         }

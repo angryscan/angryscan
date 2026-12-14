@@ -228,6 +228,9 @@ fn make_store_config(include_raw_values: bool) -> ScanStoreConfig {
         detector_manifest: detector_manifest(),
         untrusted_packs_allowed: false,
         untrusted_pack_ids: Vec::new(),
+        targets: Vec::new(),
+        job_id: None,
+        trigger: ads_store::ScanTrigger::default(),
     }
 }
 

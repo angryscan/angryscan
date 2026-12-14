@@ -68,6 +68,9 @@ fn make_config(plan_fingerprint: [u8; 32], started_at_ns: u64) -> ScanStoreConfi
         ],
         untrusted_packs_allowed: false,
         untrusted_pack_ids: Vec::new(),
+        targets: Vec::new(),
+        job_id: None,
+        trigger: ads_sink::ScanTrigger::default(),
     }
 }
 

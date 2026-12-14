@@ -86,6 +86,9 @@ fn make_config(key_byte: u8, detector_manifest: Vec<DetectorManifestEntry>) -> S
         detector_manifest,
         untrusted_packs_allowed: false,
         untrusted_pack_ids: Vec::new(),
+        targets: Vec::new(),
+        job_id: None,
+        trigger: ads_store::ScanTrigger::default(),
     }
 }
 

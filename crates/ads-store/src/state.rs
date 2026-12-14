@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex};
 use ads_mem::{MemoryGovernor, PoolError};
 use ads_sink::{
     BaselineObjectEntry, DiscoveryStats, GiantFileCheckpoint, IncrementalBaseline,
-    ObjectScanSummary, ResumeState, ScanLifecycleState, SinkError, TelemetryTracker,
+    ObjectScanSummary, ResumeState, ScanLifecycleState, SinkError, SourceCheckpoint,
+    TelemetryTracker,
 };
 use ads_types::PluginFaultSummary;
 use arc_swap::ArcSwap;
@@ -35,6 +36,7 @@ pub(crate) struct RuntimeState {
     pub(crate) object_occ_refs: BTreeMap<u64, Vec<OccFrameRef>>,
     pub(crate) committed_giant: BTreeMap<String, (GiantFileCheckpoint, Vec<OccFrameRef>)>,
     pub(crate) pending_giant: BTreeMap<String, PendingGiantEntry>,
+    pub(crate) source_checkpoints: BTreeMap<String, SourceCheckpoint>,
     pub(crate) staged_occ_refs: HashMap<u64, Vec<OccFrameRef>>,
     pub(crate) discard_generations: HashMap<u64, u64>,
     pub(crate) committed_generations: HashMap<u64, u64>,
@@ -55,90 +57,7 @@ impl RuntimeState {
         let mut current_epoch = 0u32;
 
         for record in records {
-            match record {
-                WalRecord::ObjectCheckpoint { summary, occ_refs } => {
-                    state.committed_giant.remove(&summary.uri);
-                    state.pending_giant.remove(&summary.uri);
-                    state.next_object_id = state
-                        .next_object_id
-                        .max(summary.object_id.saturating_add(1));
-                    if !state.completed_objects.contains_key(&summary.object_id) {
-                        state.assign_row_id(&summary);
-                    }
-                    let valid_gen = state.discard_generation(summary.object_id);
-                    state
-                        .committed_generations
-                        .insert(summary.object_id, valid_gen);
-                    state
-                        .completed_uri_to_id
-                        .insert(summary.uri.clone(), summary.object_id);
-                    state.object_occ_refs.insert(summary.object_id, occ_refs);
-                    state.completed_objects.insert(summary.object_id, summary);
-                    state.object_checkpoint_count = state.object_checkpoint_count.saturating_add(1);
-                }
-                WalRecord::GiantFileCheckpoint {
-                    checkpoint,
-                    occ_refs,
-                } => {
-                    state.pending_giant.insert(
-                        checkpoint.source_uri.clone(),
-                        PendingGiantEntry {
-                            recorded_epoch: current_epoch,
-                            checkpoint,
-                            occ_refs,
-                        },
-                    );
-                }
-                WalRecord::DiscoveryCheckpoint { stats } => {
-                    state.discovery_stats = Some(stats);
-                }
-                WalRecord::PluginFault { fault } => {
-                    merge_plugin_fault(&mut state.plugin_faults, &fault);
-                }
-                WalRecord::StateTransition {
-                    state: lifecycle, ..
-                } => match lifecycle {
-                    ScanLifecycleState::Paused {
-                        epoch: paused_epoch,
-                    } => {
-                        state.promote_paused_giant(paused_epoch);
-                    }
-                    ScanLifecycleState::Resumed { epoch: new_epoch } => {
-                        // Any giant checkpoint from the prior epoch that never reached `Paused`
-                        // belongs to a crashed epoch and must be rolled back.
-                        state.pending_giant.clear();
-                        current_epoch = new_epoch;
-                    }
-                    ScanLifecycleState::Completed => {
-                        state.saw_completed_in_wal = true;
-                    }
-                    ScanLifecycleState::Running
-                    | ScanLifecycleState::Cancelled
-                    | ScanLifecycleState::Failed => {}
-                },
-                WalRecord::RemediationEvent {
-                    object_id,
-                    source_uri,
-                    new_fingerprint,
-                    replaced_count,
-                    timestamp_ns,
-                } => {
-                    state.remediation_events.push(RemediationEvent {
-                        object_id,
-                        source_uri,
-                        new_fingerprint,
-                        replaced_count,
-                        timestamp_ns,
-                    });
-                }
-                WalRecord::ObjectDiscarded {
-                    object_id,
-                    generation,
-                } => {
-                    let entry = state.discard_generations.entry(object_id).or_insert(0);
-                    *entry = (*entry).max(generation);
-                }
-            }
+            state.apply_wal_record(record, &mut current_epoch);
         }
 
         // Unpaused giant checkpoints in the latest epoch are uncommitted on crash.
@@ -150,6 +69,107 @@ impl RuntimeState {
         }
 
         state
+    }
+
+    fn apply_wal_record(&mut self, record: WalRecord, current_epoch: &mut u32) {
+        match record {
+            WalRecord::ObjectCheckpoint { summary, occ_refs } => {
+                self.committed_giant.remove(&summary.uri);
+                self.pending_giant.remove(&summary.uri);
+                self.next_object_id = self.next_object_id.max(summary.object_id.saturating_add(1));
+                if !self.completed_objects.contains_key(&summary.object_id) {
+                    self.assign_row_id(&summary);
+                }
+                let valid_gen = self.discard_generation(summary.object_id);
+                self.committed_generations
+                    .insert(summary.object_id, valid_gen);
+                self.completed_uri_to_id
+                    .insert(summary.uri.clone(), summary.object_id);
+                self.object_occ_refs.insert(summary.object_id, occ_refs);
+                self.completed_objects.insert(summary.object_id, summary);
+                self.object_checkpoint_count = self.object_checkpoint_count.saturating_add(1);
+            }
+            WalRecord::GiantFileCheckpoint {
+                checkpoint,
+                occ_refs,
+            } => {
+                self.pending_giant.insert(
+                    checkpoint.source_uri.clone(),
+                    PendingGiantEntry {
+                        recorded_epoch: *current_epoch,
+                        checkpoint,
+                        occ_refs,
+                    },
+                );
+            }
+            WalRecord::DiscoveryCheckpoint { stats } => {
+                self.discovery_stats = Some(stats);
+            }
+            WalRecord::PluginFault { fault } => {
+                merge_plugin_fault(&mut self.plugin_faults, &fault);
+            }
+            WalRecord::StateTransition {
+                state: lifecycle, ..
+            } => match lifecycle {
+                ScanLifecycleState::Paused {
+                    epoch: paused_epoch,
+                } => {
+                    self.promote_paused_giant(paused_epoch);
+                }
+                ScanLifecycleState::Resumed { epoch: new_epoch } => {
+                    // Any giant checkpoint from the prior epoch that never reached `Paused`
+                    // belongs to a crashed epoch and must be rolled back.
+                    self.pending_giant.clear();
+                    *current_epoch = new_epoch;
+                }
+                ScanLifecycleState::Completed => {
+                    self.saw_completed_in_wal = true;
+                }
+                ScanLifecycleState::Running
+                | ScanLifecycleState::Interrupted { .. }
+                | ScanLifecycleState::Cancelled
+                | ScanLifecycleState::Failed => {}
+            },
+            WalRecord::RemediationEvent {
+                object_id,
+                source_uri,
+                new_fingerprint,
+                replaced_count,
+                timestamp_ns,
+            } => {
+                self.remediation_events.push(RemediationEvent {
+                    object_id,
+                    source_uri,
+                    new_fingerprint,
+                    replaced_count,
+                    timestamp_ns,
+                });
+            }
+            WalRecord::ObjectDiscarded {
+                object_id,
+                generation,
+            } => {
+                let entry = self.discard_generations.entry(object_id).or_insert(0);
+                *entry = (*entry).max(generation);
+            }
+            WalRecord::SourceCheckpoint {
+                object_id,
+                source_uri,
+                epoch,
+                cursor,
+            } => {
+                self.next_object_id = self.next_object_id.max(object_id.saturating_add(1));
+                self.source_checkpoints.insert(
+                    source_uri.clone(),
+                    SourceCheckpoint {
+                        object_id,
+                        source_uri,
+                        epoch,
+                        cursor,
+                    },
+                );
+            }
+        }
     }
 
     pub(crate) fn promote_paused_giant(&mut self, paused_epoch: u32) {
@@ -279,6 +299,7 @@ impl RuntimeState {
             plan_fingerprint: meta.plan_fingerprint,
             completed_uris,
             giant_checkpoints,
+            source_checkpoints: self.source_checkpoints.clone(),
             next_object_id,
         }
     }

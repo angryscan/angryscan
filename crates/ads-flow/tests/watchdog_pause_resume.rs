@@ -783,6 +783,7 @@ fn graceful_pause_records_giant_checkpoint_without_terminal_summary_and_resume_c
         completed_uris,
         giant_checkpoints,
         next_object_id: 100,
+        ..ResumeState::default()
     };
 
     let mut resume_source = MemoryDataSource::default();

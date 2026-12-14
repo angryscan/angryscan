@@ -287,6 +287,9 @@ fn make_store_config(
         detector_manifest: manifest_from_plan(plan),
         untrusted_packs_allowed: false,
         untrusted_pack_ids: Vec::new(),
+        targets: Vec::new(),
+        job_id: None,
+        trigger: ads_store::ScanTrigger::default(),
     }
 }
 
@@ -897,6 +900,13 @@ impl ResultSink for StoreHookSink {
         checkpoint: &GiantFileCheckpoint,
     ) -> Result<(), SinkError> {
         self.store.record_giant_file_checkpoint(checkpoint)
+    }
+
+    fn record_source_checkpoint(
+        &self,
+        checkpoint: &ads_sink::SourceCheckpoint,
+    ) -> Result<(), SinkError> {
+        self.store.record_source_checkpoint(checkpoint)
     }
 
     fn discard_staged_object(&self, object_id: u64) -> Result<(), SinkError> {

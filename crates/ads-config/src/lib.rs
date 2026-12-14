@@ -13,6 +13,7 @@ pub mod paths;
 pub mod workspace;
 
 pub use ads_pack::{MaskConfig, MaskStrategy};
+pub use ads_sink::ScanTrigger;
 
 pub use error::ConfigError;
 pub use index::{

@@ -27,6 +27,7 @@ cli-error-workspace-init = Не удалось инициализировать 
 # Статусы скана
 scan-status-running = Выполняется
 scan-status-paused = Приостановлен
+scan-status-interrupted = Прерван
 scan-status-completed = Завершён
 scan-status-cancelled = Отменён
 scan-status-failed = Ошибка

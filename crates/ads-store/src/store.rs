@@ -10,8 +10,8 @@ use ads_mem::{MemoryGovernor, MemoryProfile, PoolKind};
 use ads_sink::{
     CountBytes, DiscoveryStats, FindingRecord, GiantFileCheckpoint, IncrementalBaseline,
     ObjectScanSummary, ObjectStatus, ResultSink, ResumeState, ScanLifecycleState,
-    ScanProgressSnapshot, ScanSummary, SinkError, TelemetryTracker, WorkerResultWriter,
-    compute_byte_progress_ratio,
+    ScanProgressSnapshot, ScanSummary, SinkError, SourceCheckpoint, TelemetryTracker,
+    WorkerResultWriter, compute_byte_progress_ratio,
 };
 use ads_types::{Hmac256, PluginFaultSummary, SourceFingerprint};
 use arc_swap::ArcSwap;
@@ -193,6 +193,9 @@ impl ScanStore {
             distinct_spill_threshold_bytes,
             untrusted_packs_allowed: config.untrusted_packs_allowed,
             untrusted_pack_ids: config.untrusted_pack_ids,
+            targets: config.targets,
+            job_id: config.job_id,
+            trigger: config.trigger,
         };
         ScanMeta::write_atomic(&scan_dir, &meta)?;
 
@@ -894,6 +897,7 @@ impl ScanStore {
         let should_write_meta = matches!(
             state,
             ScanLifecycleState::Paused { .. }
+                | ScanLifecycleState::Interrupted { .. }
                 | ScanLifecycleState::Completed
                 | ScanLifecycleState::Cancelled
                 | ScanLifecycleState::Failed
@@ -912,6 +916,7 @@ impl ScanStore {
             }
             ScanLifecycleState::Running
             | ScanLifecycleState::Paused { .. }
+            | ScanLifecycleState::Interrupted { .. }
             | ScanLifecycleState::Resumed { .. } => {
                 meta.finished_at_ns = None;
             }
@@ -1103,6 +1108,30 @@ impl ResultSink for ScanStore {
         runtime.next_object_id = runtime
             .next_object_id
             .max(checkpoint.object_id.saturating_add(1));
+        Ok(())
+    }
+
+    fn record_source_checkpoint(&self, checkpoint: &SourceCheckpoint) -> Result<(), SinkError> {
+        let wal_mutex = self.inner.ensure_writable()?;
+        let mut runtime = self
+            .inner
+            .runtime
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut wal = wal_mutex.lock().unwrap_or_else(PoisonError::into_inner);
+        wal.append(&WalRecord::SourceCheckpoint {
+            object_id: checkpoint.object_id,
+            source_uri: checkpoint.source_uri.clone(),
+            epoch: checkpoint.epoch,
+            cursor: checkpoint.cursor.clone(),
+        })?;
+        wal.sync()?;
+        runtime.next_object_id = runtime
+            .next_object_id
+            .max(checkpoint.object_id.saturating_add(1));
+        runtime
+            .source_checkpoints
+            .insert(checkpoint.source_uri.clone(), checkpoint.clone());
         Ok(())
     }
 

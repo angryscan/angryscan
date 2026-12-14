@@ -6,12 +6,12 @@ use std::thread;
 use ads_mem::{MemoryGovernor, MemoryProfile};
 use ads_sink::{
     ErrorKind, FindingBatch, FindingRecord, ObjectScanSummary, ObjectStatus, ResultSink,
-    ScanLifecycleState, SinkError, SkipReason, TelemetryTracker,
+    ScanLifecycleState, ScanTrigger, SinkError, SkipReason, SourceCheckpoint, TelemetryTracker,
 };
 use ads_store::{
     DEFAULT_DISTINCT_SPILL_THRESHOLD_BYTES, DetectorManifestEntry, DistinctStreamError,
     INDEX_MANIFEST_SCHEMA_VERSION, IndexManifest, RemediationEvent, SCAN_META_SCHEMA_VERSION,
-    ScanMeta, ScanStore, ScanStoreConfig, StoredDistinctValue,
+    ScanMeta, ScanStore, ScanStoreConfig, StoredDistinctValue, WalRecord,
 };
 use ads_types::{
     DetectorId, FindingFlags, Hmac256, Locator, MaskedPreview, Normalizer, PluginFaultSummary,
@@ -65,6 +65,9 @@ fn make_config(untrusted_packs_allowed: bool, untrusted_pack_ids: Vec<String>) -
         ],
         untrusted_packs_allowed,
         untrusted_pack_ids,
+        targets: Vec::new(),
+        job_id: None,
+        trigger: ScanTrigger::default(),
     }
 }
 
@@ -695,4 +698,139 @@ fn iter_distinct_values_streaming_matches_eager_and_rejects_paused() {
 
     // 3) Paused scan returns DistinctStreamError::NotFinalized.
     assert_streaming_rejects_non_finalized_scan();
+}
+
+#[test]
+fn scan_meta_targets_job_id_trigger_roundtrip_and_legacy_defaults() {
+    let tmp = TempDir::new().expect("tempdir");
+    let mut cfg = make_config(false, Vec::new());
+    cfg.targets = vec![String::from("/data/a"), String::from("/data/b")];
+    cfg.job_id = Some(String::from("nightly-job"));
+    cfg.trigger = ScanTrigger::Scheduled {
+        schedule_id: String::from("02-00-utc"),
+    };
+
+    let store = ScanStore::create(tmp.path(), cfg, make_governor()).expect("create store");
+    let scan_dir = store.scan_dir().to_path_buf();
+
+    let live_meta = store.meta();
+    assert_eq!(live_meta.targets, vec!["/data/a", "/data/b"]);
+    assert_eq!(live_meta.job_id.as_deref(), Some("nightly-job"));
+    assert_eq!(
+        live_meta.trigger,
+        ScanTrigger::Scheduled {
+            schedule_id: String::from("02-00-utc")
+        }
+    );
+    store.finalize().expect("finalize");
+    drop(store);
+
+    let disk_meta = ScanMeta::read(&scan_dir).expect("read disk meta");
+    assert_eq!(disk_meta.targets, vec!["/data/a", "/data/b"]);
+    assert_eq!(disk_meta.job_id.as_deref(), Some("nightly-job"));
+    assert_eq!(
+        disk_meta.trigger,
+        ScanTrigger::Scheduled {
+            schedule_id: String::from("02-00-utc")
+        }
+    );
+
+    let ro = ScanStore::open_readonly(&scan_dir).expect("open_readonly");
+    assert_eq!(ro.meta().targets, vec!["/data/a", "/data/b"]);
+    assert_eq!(ro.meta().job_id.as_deref(), Some("nightly-job"));
+    assert_eq!(ro.meta().trigger, disk_meta.trigger);
+
+    // Legacy M2 meta.json without targets / job_id / trigger deserializes with defaults.
+    let mut legacy_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(scan_dir.join("meta.json")).expect("read raw meta"))
+            .expect("parse json");
+    let obj = legacy_json.as_object_mut().expect("json object");
+    obj.remove("targets");
+    obj.remove("job_id");
+    obj.remove("trigger");
+    let legacy_meta: ScanMeta =
+        serde_json::from_value(legacy_json).expect("deserialize legacy ScanMeta");
+    assert_eq!(legacy_meta.schema_version, SCAN_META_SCHEMA_VERSION);
+    assert_eq!(legacy_meta.targets, Vec::<String>::new());
+    assert_eq!(legacy_meta.job_id, None);
+    assert_eq!(legacy_meta.trigger, ScanTrigger::Manual);
+}
+
+#[test]
+fn source_checkpoint_persists_in_wal_and_restores_across_resume() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = ScanStore::create(tmp.path(), make_config(false, Vec::new()), make_governor())
+        .expect("create store");
+    let scan_dir = store.scan_dir().to_path_buf();
+
+    let cp1 = SourceCheckpoint {
+        object_id: 10,
+        source_uri: String::from("s3://bucket/a"),
+        epoch: 0,
+        cursor: String::from("cursor-1"),
+    };
+    let cp1_updated = SourceCheckpoint {
+        object_id: 12,
+        source_uri: String::from("s3://bucket/a"),
+        epoch: 0,
+        cursor: String::from("cursor-2"),
+    };
+    let cp2 = SourceCheckpoint {
+        object_id: 11,
+        source_uri: String::from("pg://db/users"),
+        epoch: 0,
+        cursor: String::from("lsn-999"),
+    };
+
+    store.record_source_checkpoint(&cp1).expect("record cp1");
+    store
+        .record_source_checkpoint(&cp1_updated)
+        .expect("record cp1 updated");
+    store.record_source_checkpoint(&cp2).expect("record cp2");
+
+    let live_resume = store.export_resume_state();
+    assert_eq!(
+        live_resume.source_checkpoints.get("s3://bucket/a"),
+        Some(&cp1_updated)
+    );
+    assert_eq!(
+        live_resume.source_checkpoints.get("pg://db/users"),
+        Some(&cp2)
+    );
+    assert_eq!(live_resume.next_object_id, 13);
+
+    // Transition to Interrupted clears finished_at_ns and writes meta.json
+    store
+        .record_state_transition_at(ScanLifecycleState::Interrupted { epoch: 0 }, 9_999_999)
+        .expect("record Interrupted");
+    let interrupted_meta = ScanMeta::read(&scan_dir).expect("read interrupted meta");
+    assert_eq!(
+        interrupted_meta.status,
+        ScanLifecycleState::Interrupted { epoch: 0 }
+    );
+    assert_eq!(interrupted_meta.finished_at_ns, None);
+
+    let wal_records = store.wal_records().expect("wal_records");
+    assert!(wal_records.iter().any(|r| matches!(
+        r,
+        WalRecord::SourceCheckpoint {
+            object_id: 12,
+            source_uri,
+            epoch: 0,
+            cursor,
+        } if source_uri == "s3://bucket/a" && cursor == "cursor-2"
+    )));
+    drop(store);
+
+    let resumed = ScanStore::open_for_resume(&scan_dir, make_governor()).expect("open_for_resume");
+    let resumed_state = resumed.export_resume_state();
+    assert_eq!(
+        resumed_state.source_checkpoints.get("s3://bucket/a"),
+        Some(&cp1_updated)
+    );
+    assert_eq!(
+        resumed_state.source_checkpoints.get("pg://db/users"),
+        Some(&cp2)
+    );
+    assert!(resumed_state.next_object_id >= 13);
 }

@@ -344,6 +344,9 @@ pub fn start_scan(
             detector_manifest: detector_manifest_from_plan(&plan),
             untrusted_packs_allowed: plan_state.untrusted_packs_allowed,
             untrusted_pack_ids: plan_state.untrusted_pack_ids.clone(),
+            targets: target_labels.clone(),
+            job_id: None,
+            trigger: ads_sink::ScanTrigger::default(),
         },
     )?;
 
@@ -938,6 +941,9 @@ mod tests {
             detector_manifest: detector_manifest_from_plan(&plan_state.plan),
             untrusted_packs_allowed: false,
             untrusted_pack_ids: Vec::new(),
+            targets: Vec::new(),
+            job_id: None,
+            trigger: ads_sink::ScanTrigger::default(),
         }
     }
 

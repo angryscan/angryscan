@@ -12,6 +12,7 @@ pub mod store;
 pub mod wal;
 mod worker;
 
+pub use ads_sink::{ScanTrigger, SourceCheckpoint};
 pub use analytics::{
     CooccurrenceMatrix, CooccurrencePair, DEFAULT_INTERSECTION_SAMPLE_LIMIT, DetectorFormatHeatmap,
     DiffOptions, FacetCounts, HeatmapCell, IntersectionResult, ObjectFilter, ObjectPageRequest,

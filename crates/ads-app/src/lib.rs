@@ -50,7 +50,7 @@ pub use ads_reveal::{
 };
 pub use ads_sink::{
     DiscoveryStats, FindingRecord, ObjectScanSummary, ObjectStatus, ScanLifecycleState,
-    ScanProgressSnapshot, ScanSummary,
+    ScanProgressSnapshot, ScanSummary, ScanTrigger, SourceCheckpoint,
 };
 pub use ads_store::{
     DiffOptions, FacetCounts, ObjectFilter, ObjectPageRequest, ObjectPageResponse, ObjectRow,
