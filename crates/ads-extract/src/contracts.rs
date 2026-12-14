@@ -321,6 +321,8 @@ pub enum EscalateReason {
     ScannedImageOnly,
     /// PDF contains dynamic XFA form data unsupported by Tier-1.
     XfaForm,
+    /// Document uses rotated/skewed text matrices or complex layout unsupported by Tier-1.
+    ComplexLayout(String),
     /// Malformed or non-standard structure that a more tolerant Tier-2 parser may recover.
     CorruptStructure(String),
     /// Escape hatch for format-specific escalation causes.
@@ -354,6 +356,13 @@ impl EscalateReason {
             }
             Self::ScannedImageOnly => String::from("scanned_image_only"),
             Self::XfaForm => String::from("xfa_form"),
+            Self::ComplexLayout(detail) => {
+                if detail.is_empty() {
+                    String::from("complex_layout")
+                } else {
+                    format!("complex_layout:{detail}")
+                }
+            }
             Self::CorruptStructure(detail) => {
                 if detail.is_empty() {
                     String::from("corrupt_structure")

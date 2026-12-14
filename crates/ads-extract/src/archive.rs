@@ -144,6 +144,20 @@ impl ContainerQuotaState {
     pub(crate) fn local_session(&self) -> Option<Arc<Mutex<ArchiveQuotaSession>>> {
         self.local_session.as_ref().map(Arc::clone)
     }
+
+    pub(crate) fn snapshot_isolated(&self) -> Self {
+        let session_copy = *self.session.lock().unwrap_or_else(PoisonError::into_inner);
+        let local_copy = self.local_session.as_ref().map(|local| {
+            let inner = *local.lock().unwrap_or_else(PoisonError::into_inner);
+            Arc::new(Mutex::new(inner))
+        });
+        Self {
+            limits: self.limits,
+            session: Arc::new(Mutex::new(session_copy)),
+            local_session: local_copy,
+            tripwire: Arc::new(QuotaTripwire::new()),
+        }
+    }
 }
 
 fn effective_limits(ctx: &ExtractContext<'_>) -> AntiBombLimits {

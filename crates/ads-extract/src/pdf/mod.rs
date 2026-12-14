@@ -428,6 +428,27 @@ fn run_pdf_extract(
     })
 }
 
+fn preflight_selected_pages_tm(
+    doc: &mut PdfDocument<'_, '_>,
+    pages: &[PreflightPage],
+    selected_indices: &[usize],
+    quota: &ContainerQuotaState,
+    ctx: &ExtractContext<'_>,
+) -> Result<(), PdfFail> {
+    for &page_idx in selected_indices {
+        ctx.check_cancelled()?;
+        let page = &pages[page_idx];
+        let mut interpreter = ContentInterpreter::new();
+        for content in &page.contents {
+            ctx.check_cancelled()?;
+            let decoded =
+                doc.decode_stream_bytes(&content.dict, content.data_offset, quota, ctx)?;
+            interpreter.preflight_stream(&decoded, &page.resources, doc, quota, ctx)?;
+        }
+    }
+    Ok(())
+}
+
 fn extract_selected_pages(
     doc: &mut PdfDocument<'_, '_>,
     pages: &[PreflightPage],
@@ -436,6 +457,9 @@ fn extract_selected_pages(
     ctx: &ExtractContext<'_>,
     emitter: &mut AttemptEmitter<'_>,
 ) -> Result<(usize, bool), PdfFail> {
+    let preflight_quota = quota.snapshot_isolated();
+    preflight_selected_pages_tm(doc, pages, selected_indices, &preflight_quota, ctx)?;
+
     let total_pages_u64 = u64::try_from(pages.len()).unwrap_or(u64::MAX);
     emitter.emit(ExtractEvent::Progress {
         scanned_bytes_delta: 0,
