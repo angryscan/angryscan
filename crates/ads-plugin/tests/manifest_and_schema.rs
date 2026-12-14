@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ads_plugin::{
     ConfigSchema, PluginAbi, PluginError, PluginKind, PluginLocales, PluginManifest, UiWidget,
@@ -297,6 +297,300 @@ capabilities = []
     }"#;
     assert!(matches!(
         ConfigSchema::from_json_str(bool_prop_schema),
+        Err(PluginError::InvalidConfigSchema(_))
+    ));
+}
+
+#[test]
+fn ui_widget_is_secret_matches_secret_and_password_only() {
+    assert!(UiWidget::Secret.is_secret());
+    assert!(UiWidget::Password.is_secret());
+    for widget in [
+        UiWidget::Text,
+        UiWidget::Number,
+        UiWidget::Integer,
+        UiWidget::Boolean,
+        UiWidget::Toggle,
+        UiWidget::Select,
+        UiWidget::Textarea,
+        UiWidget::File,
+        UiWidget::Directory,
+    ] {
+        assert!(!widget.is_secret(), "unexpected is_secret for {widget:?}");
+    }
+}
+
+#[test]
+fn secret_field_paths_collects_flat_and_nested_secrets_only() {
+    let schema = ConfigSchema::from_value(serde_json::json!({
+        "type": "object",
+        "properties": {
+            "host": { "type": "string", "x-ads-widget": "text" },
+            "password": { "type": "string", "x-ads-widget": "secret" },
+            "meta.info": { "type": "string", "x-ads-widget": "text" },
+            "auth": {
+                "type": "object",
+                "properties": {
+                    "user": { "type": "string", "x-ads-widget": "text" },
+                    "token": { "type": "string", "x-ads-widget": "secret" }
+                }
+            },
+            "proxy": {
+                "type": "object",
+                "properties": {
+                    "enabled": { "type": "boolean", "x-ads-widget": "toggle" },
+                    "credentials": {
+                        "type": "object",
+                        "properties": {
+                            "scheme": { "type": "string" },
+                            "pass": { "type": "string", "x-ads-widget": "password" }
+                        }
+                    }
+                }
+            }
+        }
+    }))
+    .expect("valid schema");
+
+    let paths = schema.secret_field_paths().expect("secret paths");
+    assert_eq!(
+        paths,
+        BTreeSet::from([
+            String::from("password"),
+            String::from("auth.token"),
+            String::from("proxy.credentials.pass"),
+        ])
+    );
+}
+
+#[test]
+fn secret_field_paths_rejects_dots_and_empty_segments_on_secret_paths() {
+    let invalid_cases = [
+        (
+            "leaf with dot",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "a.b": { "type": "string", "x-ads-widget": "secret" }
+                }
+            }),
+        ),
+        (
+            "ancestor with dot",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "auth.v1": {
+                        "type": "object",
+                        "properties": {
+                            "token": { "type": "string", "x-ads-widget": "password" }
+                        }
+                    }
+                }
+            }),
+        ),
+        (
+            "root empty key secret",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "": { "type": "string", "x-ads-widget": "password" }
+                }
+            }),
+        ),
+        (
+            "empty ancestor key",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "": {
+                        "type": "object",
+                        "properties": {
+                            "token": { "type": "string", "x-ads-widget": "secret" }
+                        }
+                    }
+                }
+            }),
+        ),
+        (
+            "nested empty leaf key",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "auth": {
+                        "type": "object",
+                        "properties": {
+                            "": { "type": "string", "x-ads-widget": "secret" }
+                        }
+                    }
+                }
+            }),
+        ),
+    ];
+
+    for (label, raw) in invalid_cases {
+        let schema = ConfigSchema::from_value(raw).expect("schema compiles");
+        let err = schema
+            .secret_field_paths()
+            .expect_err(&format!("{label} must be rejected"));
+        assert!(
+            matches!(err, PluginError::InvalidConfigSchema(_)),
+            "{label}: expected InvalidConfigSchema, got {err:?}"
+        );
+    }
+
+    // Non-secret properties with `.` or `""` must not fail when no secret lies underneath.
+    let non_secret_dotted = ConfigSchema::from_value(serde_json::json!({
+        "type": "object",
+        "properties": {
+            "meta.info": { "type": "string", "x-ads-widget": "text" },
+            "": { "type": "string" },
+            "dotted.group": {
+                "type": "object",
+                "properties": {
+                    "host": { "type": "string" },
+                    "": { "type": "integer", "x-ads-widget": "integer" }
+                }
+            }
+        }
+    }))
+    .expect("valid non-secret schema");
+    assert!(
+        non_secret_dotted
+            .secret_field_paths()
+            .expect("non-secret dotted properties allowed")
+            .is_empty()
+    );
+}
+
+#[test]
+fn config_schema_rejects_invalid_nested_ui_hints() {
+    let invalid_schemas = [
+        (
+            "unknown nested x-ads-widget",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "auth": {
+                        "type": "object",
+                        "properties": {
+                            "token": { "type": "string", "x-ads-widget": "bad_widget" }
+                        }
+                    }
+                }
+            }),
+        ),
+        (
+            "non-string nested x-ads-widget",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "auth": {
+                        "type": "object",
+                        "properties": {
+                            "token": { "type": "string", "x-ads-widget": 42 }
+                        }
+                    }
+                }
+            }),
+        ),
+        (
+            "empty nested x-ads-i18n-key",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "auth": {
+                        "type": "object",
+                        "properties": {
+                            "token": {
+                                "type": "string",
+                                "x-ads-widget": "secret",
+                                "x-ads-i18n-key": ""
+                            }
+                        }
+                    }
+                }
+            }),
+        ),
+        (
+            "non-string nested x-ads-i18n-key",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "auth": {
+                        "type": "object",
+                        "properties": {
+                            "token": { "type": "string", "x-ads-i18n-key": 123 }
+                        }
+                    }
+                }
+            }),
+        ),
+        (
+            "non-object nested properties",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "auth": {
+                        "type": "object",
+                        "properties": "not-an-object"
+                    }
+                }
+            }),
+        ),
+    ];
+
+    for (label, raw) in invalid_schemas {
+        let err = ConfigSchema::from_value(raw).expect_err(&format!("{label} must fail"));
+        assert!(
+            matches!(err, PluginError::InvalidConfigSchema(_)),
+            "{label}: expected InvalidConfigSchema, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn manifest_from_toml_unchecked_core_validates_nested_config_schema() {
+    let manifest_with_nested_schema = |token_hints: &str| {
+        format!(
+            r#"
+id = "postgres-connector"
+version = "1.0.0"
+kind = "connector"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=1.0.0"
+capabilities = ["tls"]
+
+[config_schema]
+type = "object"
+
+[config_schema.properties.auth]
+type = "object"
+
+[config_schema.properties.auth.properties.token]
+type = "string"
+{token_hints}
+"#
+        )
+    };
+
+    PluginManifest::from_toml_unchecked_core(&manifest_with_nested_schema(
+        "x-ads-widget = \"secret\"\nx-ads-i18n-key = \"cfg-auth-token\"",
+    ))
+    .expect("manifest with valid nested config_schema should pass");
+
+    assert!(matches!(
+        PluginManifest::from_toml_unchecked_core(&manifest_with_nested_schema(
+            "x-ads-widget = \"bad_widget\"",
+        )),
+        Err(PluginError::InvalidConfigSchema(_))
+    ));
+
+    assert!(matches!(
+        PluginManifest::from_toml_unchecked_core(&manifest_with_nested_schema(
+            "x-ads-widget = \"password\"\nx-ads-i18n-key = \"\"",
+        )),
         Err(PluginError::InvalidConfigSchema(_))
     ));
 }
