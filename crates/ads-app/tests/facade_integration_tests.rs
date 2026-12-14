@@ -14,13 +14,14 @@ use ads_app::{
     MaskOutcome, MaskRequestOptions, MaskWarning, MemoryProfile, ObjectPageRequest, ObjectSort,
     PlanOptions, ResumeScanOptions, RevealContextOptions, RevealContextOutcome,
     SCAN_SPEC_FILE_NAME, SCAN_SPEC_SCHEMA_VERSION, ScanEvent, ScanLifecycleState, ScanOutputTarget,
-    ScanProfile, ScanProfileConfig, ScanSource, ScanSpec, ScanSpecSource, ScanTrigger, Severity,
-    SpanVerifyStatus, StartScanOptions, StreamExportFormat, StreamingSinkOptions, TrustConfig,
-    UserSignature, Workspace, WorkspaceOpenOptions, WorkspaceStore, compute_plan_fingerprint,
-    compute_profile_plan_fingerprint, parse_file_uri_to_path, plan_batch_output_paths,
-    plan_options_for_sources, resolve_single_out_path, resume_scan, start_scan,
+    ScanProfile, ScanProfileConfig, ScanSource, ScanSpec, ScanSpecSource, ScanTrigger, ScanView,
+    Severity, SpanVerifyStatus, StallTimeoutOverride, StartScanOptions, StreamExportFormat,
+    StreamingSinkOptions, TrustConfig, UserSignature, Workspace, WorkspaceOpenOptions,
+    WorkspaceStore, compute_plan_fingerprint, compute_profile_plan_fingerprint,
+    parse_file_uri_to_path, plan_batch_output_paths, plan_options_for_sources,
+    reconcile_interrupted_scans, resolve_single_out_path, resume_scan, start_scan,
 };
-use ads_config::{UserSigBoundarySetting, UserSignatureConfig};
+use ads_config::{KeyProviderSetting, UserSigBoundarySetting, UserSignatureConfig};
 use ads_extract::ZipWriter;
 use ads_flow::{DataSource, DataSourceError, DiscoveredObject, DiscoveryEvent, OpenedObject};
 use ads_pack::{
@@ -2035,7 +2036,7 @@ fn start_scan_writes_scan_spec_and_resume_restores_fs_filters_and_run_options() 
         ScanSource::Fs(fs_cfg),
         StartScanOptions {
             store_context_radius: Some(12),
-            object_stall_timeout: Some(Duration::from_secs(45)),
+            object_stall_timeout: StallTimeoutOverride::Seconds(45),
             job_id: Some(String::from("job-fs-filters")),
             trigger: ScanTrigger::Cli,
             io_threads: Some(1),
@@ -2324,7 +2325,7 @@ fn scan_spec_packs_snapshot_uses_loaded_memory_state_without_disk_reread_and_pre
         &ws,
         ScanSource::fs_paths(vec![scan_root.clone()]),
         StartScanOptions {
-            object_stall_timeout: Some(Duration::from_millis(500)),
+            object_stall_timeout: StallTimeoutOverride::Seconds(1),
             io_threads: Some(1),
             cpu_threads: Some(1),
             ..StartScanOptions::default()
@@ -2347,7 +2348,7 @@ fn scan_spec_packs_snapshot_uses_loaded_memory_state_without_disk_reread_and_pre
         &ws,
         ScanSource::fs_paths(vec![scan_root]),
         StartScanOptions {
-            object_stall_timeout: Some(Duration::from_millis(500)),
+            object_stall_timeout: StallTimeoutOverride::Seconds(1),
             io_threads: Some(1),
             cpu_threads: Some(1),
             ..StartScanOptions::default()
@@ -2386,4 +2387,517 @@ fn scan_spec_packs_snapshot_uses_loaded_memory_state_without_disk_reread_and_pre
     .expect("wait resumed");
     assert_eq!(resumed.final_state, ScanLifecycleState::Completed);
     assert_eq!(resumed.errored_objects, 0);
+}
+
+#[test]
+fn scan_view_from_workspace_store_works_without_opening_workspace_or_keystore() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("ws_passphrase");
+    let scan_root = tmp.path().join("corpus");
+    fs::create_dir_all(&scan_root).expect("mkdir corpus");
+    fs::write(scan_root.join("doc.txt"), "inn 770708389312\n").expect("write doc");
+
+    let sk = signing_key(51);
+    let ws = setup_workspace_with_pack(
+        &ws_dir,
+        &sk,
+        "inn.adspack",
+        "pack.inn",
+        &[make_inn_detector()],
+    );
+    let outcome = start_scan(
+        &ws,
+        ScanSource::fs_paths(vec![scan_root.clone()]),
+        StartScanOptions {
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start scan")
+    .wait()
+    .expect("wait scan");
+    let scan_ulid = outcome.scan_ulid.expect("scan_ulid");
+
+    // Require a passphrase in config.toml so Workspace::open without passphrase fails.
+    let mut cfg = ws.store().load_or_default_config().expect("load config");
+    cfg.key_provider = KeyProviderSetting::Passphrase { meta_path: None };
+    ws.store().save_config(&cfg).expect("save config");
+    drop(ws);
+
+    assert!(
+        Workspace::open(WorkspaceOpenOptions::portable(&ws_dir)).is_err(),
+        "Workspace::open without passphrase must fail"
+    );
+
+    // ScanView over WorkspaceStore works without opening Workspace or unlocking KeyStore.
+    let store = WorkspaceStore::portable(&ws_dir);
+    let view = ScanView::new(&store);
+    let view_alt = ScanView::from_workspace_store(&store);
+
+    let list = view.list_scans().expect("list scans");
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].scan_ulid, scan_ulid);
+
+    let overview = view_alt.show_scan(&scan_ulid).expect("show scan");
+    assert_eq!(overview.summary.affected_objects, 1);
+
+    let page = view
+        .query_objects(
+            &scan_ulid,
+            &ObjectPageRequest {
+                limit: 20,
+                ..ObjectPageRequest::default()
+            },
+        )
+        .expect("query objects");
+    assert_eq!(page.rows.len(), 1);
+    let object_id = page.rows[0].object_id;
+    assert!(
+        view.object_summary(&scan_ulid, object_id)
+            .expect("summary")
+            .is_some()
+    );
+    assert_eq!(
+        view.object_findings(&scan_ulid, object_id)
+            .expect("findings")
+            .len(),
+        1
+    );
+
+    assert!(view.delete_scan(&scan_ulid).expect("delete scan"));
+    assert_eq!(view.list_scans().expect("list after delete"), Vec::new());
+}
+
+#[test]
+fn reconcile_interrupted_scans_rebuilds_index_preserves_targets_and_skips_active_or_terminal_scans()
+{
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("ws_reconcile");
+    let sk = signing_key(52);
+    let ws = setup_workspace_with_pack(
+        &ws_dir,
+        &sk,
+        "inn.adspack",
+        "pack.inn",
+        &[make_inn_detector()],
+    );
+
+    let make_store = |ulid: &str, targets: Vec<String>| {
+        ScanStore::create(
+            ws.paths().data_dir(),
+            ads_store::ScanStoreConfig {
+                scan_ulid: Some(ulid.to_owned()),
+                started_at_ns: 1_700_000_000,
+                key_id: *ws.active_key_id(),
+                plan_fingerprint: ws.plan_fingerprint(),
+                read_plan: ads_app::ReadPlan::Full,
+                scan_profile: ws.active_profile().id,
+                include_raw_values: false,
+                distinct_spill_threshold_bytes: 0,
+                detector_manifest: ads_app::detector_manifest_from_plan(&ws.plan()),
+                untrusted_packs_allowed: false,
+                untrusted_pack_ids: Vec::new(),
+                targets,
+                job_id: None,
+                trigger: ScanTrigger::Manual,
+            },
+            Arc::clone(ws.governor()),
+        )
+        .expect("create store")
+    };
+
+    // 1. Crashed Running scan (epoch 0) with empty meta.targets -> targets recovered from scan_spec.json
+    let crashed_running_ulid = "01ARZ3NDEKTSV4RRFFQ69RECON1";
+    let crashed_running = make_store(crashed_running_ulid, Vec::new());
+    let spec_root = tmp.path().join("recovered_root");
+    fs::create_dir_all(&spec_root).expect("mkdir recovered_root");
+    ws.store()
+        .save_scan_spec(
+            crashed_running_ulid,
+            &ScanSpec {
+                schema_version: SCAN_SPEC_SCHEMA_VERSION,
+                source: ScanSpecSource::Fs {
+                    roots: vec![spec_root.clone()],
+                    include_globs: Vec::new(),
+                    exclude_globs: Vec::new(),
+                    min_file_size_bytes: None,
+                    max_file_size_bytes: None,
+                    follow_symlinks: false,
+                    one_file_system: false,
+                },
+                profile_snapshot: ws.active_profile(),
+                packs_snapshot: Vec::new(),
+                untrusted_packs_allowed: false,
+                read_plan: ads_app::ReadPlan::Full,
+                include_raw_values: false,
+                store_context_radius: None,
+                object_stall_timeout_secs: None,
+                distinct_spill_threshold_bytes: 1_048_576,
+                job_id: None,
+                trigger: ScanTrigger::Manual,
+            },
+        )
+        .expect("save spec");
+    crashed_running.close();
+    drop(crashed_running);
+
+    // 2. Crashed Resumed { epoch: 1 } scan with lock released
+    let crashed_resumed_ulid = "01ARZ3NDEKTSV4RRFFQ69RECON2";
+    let crashed_resumed = make_store(
+        crashed_resumed_ulid,
+        vec![String::from("/tmp/resumed_target")],
+    );
+    crashed_resumed
+        .record_state_transition(ScanLifecycleState::Paused { epoch: 0 })
+        .expect("pause");
+    crashed_resumed.close();
+    drop(crashed_resumed);
+    let crashed_resumed_dir = ws.paths().scan_dir(crashed_resumed_ulid).expect("scan_dir");
+    let reopened_resumed =
+        ScanStore::open_for_resume(&crashed_resumed_dir, Arc::clone(ws.governor()))
+            .expect("open for resume");
+    assert_eq!(
+        reopened_resumed.meta().status,
+        ScanLifecycleState::Resumed { epoch: 1 }
+    );
+    reopened_resumed.close();
+    drop(reopened_resumed);
+
+    // 3. Actively running scan still holding scan.lock -> MUST NOT be touched
+    let active_ulid = "01ARZ3NDEKTSV4RRFFQ69RECON3";
+    let active_store = make_store(active_ulid, vec![String::from("/tmp/active_target")]);
+
+    // 4. Terminal / Paused scans -> MUST NOT be touched
+    let failed_ulid = "01ARZ3NDEKTSV4RRFFQ69RECON4";
+    let failed_store = make_store(failed_ulid, vec![String::from("/tmp/failed_target")]);
+    failed_store
+        .record_state_transition(ScanLifecycleState::Failed)
+        .expect("fail");
+    failed_store.close();
+    drop(failed_store);
+
+    let paused_ulid = "01ARZ3NDEKTSV4RRFFQ69RECON5";
+    let paused_store = make_store(paused_ulid, vec![String::from("/tmp/paused_target")]);
+    paused_store
+        .record_state_transition(ScanLifecycleState::Paused { epoch: 0 })
+        .expect("pause");
+    paused_store.close();
+    drop(paused_store);
+
+    let completed_ulid = "01ARZ3NDEKTSV4RRFFQ69RECON6";
+    let completed_store = make_store(completed_ulid, vec![String::from("/tmp/completed_target")]);
+    completed_store.finalize().expect("finalize");
+    completed_store.close();
+    drop(completed_store);
+
+    let cancelled_ulid = "01ARZ3NDEKTSV4RRFFQ69RECON7";
+    let cancelled_store = make_store(cancelled_ulid, vec![String::from("/tmp/cancelled_target")]);
+    cancelled_store
+        .record_state_transition(ScanLifecycleState::Cancelled)
+        .expect("cancel");
+    cancelled_store.close();
+    drop(cancelled_store);
+
+    // Corrupt/delete scans/index.json to verify auto-rebuild + target recovery.
+    let index_path = ws.paths().scan_index_file();
+    fs::write(&index_path, b"{corrupt-json").expect("corrupt index.json");
+
+    let store_only = WorkspaceStore::portable(&ws_dir);
+    let reconciled = reconcile_interrupted_scans(&store_only).expect("reconcile scans");
+    assert_eq!(
+        reconciled, 2,
+        "only the 2 unlocked Running/Resumed scans should be reconciled"
+    );
+
+    let running_entry = store_only
+        .get_scan(crashed_running_ulid)
+        .expect("get running")
+        .expect("running entry");
+    assert_eq!(
+        running_entry.status,
+        ScanLifecycleState::Interrupted { epoch: 0 }
+    );
+    assert_eq!(
+        running_entry.targets,
+        vec![spec_root.to_string_lossy().into_owned()]
+    );
+
+    let resumed_entry = store_only
+        .get_scan(crashed_resumed_ulid)
+        .expect("get resumed")
+        .expect("resumed entry");
+    assert_eq!(
+        resumed_entry.status,
+        ScanLifecycleState::Interrupted { epoch: 1 }
+    );
+    assert_eq!(
+        resumed_entry.targets,
+        vec![String::from("/tmp/resumed_target")]
+    );
+
+    let active_entry = store_only
+        .get_scan(active_ulid)
+        .expect("get active")
+        .expect("active entry");
+    assert_eq!(active_entry.status, ScanLifecycleState::Running);
+
+    assert_eq!(
+        store_only
+            .get_scan(failed_ulid)
+            .expect("get failed")
+            .expect("failed entry")
+            .status,
+        ScanLifecycleState::Failed
+    );
+    assert_eq!(
+        store_only
+            .get_scan(paused_ulid)
+            .expect("get paused")
+            .expect("paused entry")
+            .status,
+        ScanLifecycleState::Paused { epoch: 0 }
+    );
+    assert_eq!(
+        store_only
+            .get_scan(completed_ulid)
+            .expect("get completed")
+            .expect("completed entry")
+            .status,
+        ScanLifecycleState::Completed
+    );
+    assert_eq!(
+        store_only
+            .get_scan(cancelled_ulid)
+            .expect("get cancelled")
+            .expect("cancelled entry")
+            .status,
+        ScanLifecycleState::Cancelled
+    );
+
+    // Idempotent via Workspace::reconcile_interrupted_scans(&self) while active_store is still locked.
+    assert_eq!(
+        ws.reconcile_interrupted_scans().expect("reconcile via ws"),
+        0
+    );
+
+    // Release active_store lock; now Workspace::reconcile_interrupted_scans reconciles it.
+    active_store.close();
+    drop(active_store);
+    assert_eq!(
+        ws.reconcile_interrupted_scans()
+            .expect("reconcile released"),
+        1
+    );
+    assert_eq!(
+        store_only
+            .get_scan(active_ulid)
+            .expect("get active after release")
+            .expect("active entry")
+            .status,
+        ScanLifecycleState::Interrupted { epoch: 0 }
+    );
+}
+
+#[test]
+fn start_scan_disable_stall_timeout_persists_zero_and_inherit_resume_keeps_disabled() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("ws_stall_disable");
+    let scan_root = tmp.path().join("corpus");
+    fs::create_dir_all(&scan_root).expect("mkdir corpus");
+    fs::write(scan_root.join("doc.txt"), "inn 770708389312\n").expect("write doc");
+
+    let sk = signing_key(53);
+    let ws = setup_workspace_with_pack(
+        &ws_dir,
+        &sk,
+        "inn.adspack",
+        "pack.inn",
+        &[make_inn_detector()],
+    );
+    let mut profile = ws.active_profile();
+    profile.stall_timeout_secs = Some(60);
+    ws.reload_plan(None, Some(profile))
+        .expect("reload profile with stall_timeout_secs=60");
+
+    let session = start_scan(
+        &ws,
+        ScanSource::fs_paths(vec![scan_root]),
+        StartScanOptions {
+            object_stall_timeout: StallTimeoutOverride::Disable,
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start scan");
+    session.pause();
+    let paused = session.wait().expect("wait paused");
+    let scan_ulid = paused.scan_ulid.expect("scan_ulid");
+    let scan_dir = paused.scan_dir.expect("scan_dir");
+
+    let spec = ws
+        .store()
+        .load_scan_spec(&scan_ulid)
+        .expect("load scan_spec.json");
+    assert_eq!(spec.object_stall_timeout_secs, Some(0));
+
+    if !matches!(paused.final_state, ScanLifecycleState::Paused { .. }) {
+        let mut meta = ads_store::ScanMeta::read(&scan_dir).expect("read meta");
+        meta.status = ScanLifecycleState::Paused { epoch: 0 };
+        ads_store::ScanMeta::write_atomic(&scan_dir, &meta).expect("write paused meta");
+    }
+
+    let resumed = resume_scan(
+        &ws,
+        &scan_ulid,
+        ResumeScanOptions {
+            object_stall_timeout: StallTimeoutOverride::Inherit,
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            ..ResumeScanOptions::default()
+        },
+    )
+    .expect("resume scan")
+    .wait()
+    .expect("wait resumed");
+    assert_eq!(resumed.final_state, ScanLifecycleState::Completed);
+}
+
+#[test]
+fn scan_run_outcome_populates_distinct_values_for_store_and_none_for_streaming() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("ws_distinct");
+    let scan_root = tmp.path().join("corpus");
+    fs::create_dir_all(&scan_root).expect("mkdir corpus");
+    fs::write(
+        scan_root.join("a.txt"),
+        "inn 770708389312 and 770708389312 and 500100732259\n",
+    )
+    .expect("write a.txt");
+
+    let sk = signing_key(54);
+    let ws = setup_workspace_with_pack(
+        &ws_dir,
+        &sk,
+        "inn.adspack",
+        "pack.inn",
+        &[make_inn_detector()],
+    );
+
+    let store_outcome = start_scan(
+        &ws,
+        ScanSource::fs_paths(vec![scan_root.clone()]),
+        StartScanOptions {
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start store scan")
+    .wait()
+    .expect("wait store scan");
+    assert_eq!(store_outcome.summary.total_occurrences, 3);
+    assert_eq!(store_outcome.distinct_values, Some(2));
+
+    let stream_outcome = start_scan(
+        &ws,
+        ScanSource::fs_paths(vec![scan_root]),
+        StartScanOptions {
+            output: ScanOutputTarget::Streaming {
+                format: StreamExportFormat::Jsonl,
+                writer: Box::new(Vec::new()),
+                excel_bom: false,
+                tool_version: None,
+            },
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start streaming scan")
+    .wait()
+    .expect("wait streaming scan");
+    assert_eq!(stream_outcome.summary.total_occurrences, 3);
+    assert_eq!(stream_outcome.distinct_values, None);
+}
+
+#[test]
+fn mask_char_override_preserves_detector_strategy_and_overrides_explicit_config() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("ws_mask_char");
+    let scan_root = tmp.path().join("corpus");
+    fs::create_dir_all(&scan_root).expect("mkdir corpus");
+    let src_file = scan_root.join("doc.txt");
+    fs::write(&src_file, "inn 770708389312 end\n").expect("write doc");
+
+    let sk = signing_key(55);
+    let ws = setup_workspace_with_pack(
+        &ws_dir,
+        &sk,
+        "inn.adspack",
+        "pack.inn",
+        &[make_inn_detector()],
+    );
+    let outcome = start_scan(
+        &ws,
+        ScanSource::fs_paths(vec![scan_root]),
+        StartScanOptions {
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start scan")
+    .wait()
+    .expect("wait scan");
+    let scan_ulid = outcome.scan_ulid.expect("scan_ulid");
+
+    let mask_svc = ws.mask_service();
+
+    // 1. DryRun with mask_char_override = Some('#') and mask_config = None
+    let mut dry_opts = MaskRequestOptions::new(MaskMode::DryRun);
+    dry_opts.mask_char_override = Some('#');
+    let dry_report = mask_svc.mask_scan(&scan_ulid, &dry_opts).expect("dry run");
+    assert_eq!(dry_report.masked_objects, 1);
+    assert_eq!(dry_report.total_replaced, 1);
+
+    // 2. Out with mask_char_override = Some('#') and mask_config = None:
+    //    make_inn_detector has PreserveFormat(keep_first=2, keep_last=2, mask_char='*')
+    //    -> must preserve "77########12" (keeping first 2 and last 2!).
+    let out_dir = tmp.path().join("masked_out");
+    let mut out_opts = MaskRequestOptions::new(MaskMode::Out {
+        path: out_dir.clone(),
+        force: false,
+    });
+    out_opts.mask_char_override = Some('#');
+    let out_report = mask_svc.mask_scan(&scan_ulid, &out_opts).expect("out mask");
+    assert_eq!(out_report.masked_objects, 1);
+    let out_path = out_report.objects[0]
+        .output_path
+        .as_ref()
+        .expect("output path");
+    let masked_content = fs::read_to_string(out_path).expect("read masked file");
+    assert_eq!(masked_content, "inn 77########12 end\n");
+
+    // 3. Explicit mask_config + mask_char_override overrides cfg.mask_char.
+    let single_out = tmp.path().join("single_override.txt");
+    let mut cfg_opts = MaskRequestOptions::new(MaskMode::Out {
+        path: single_out.clone(),
+        force: false,
+    });
+    cfg_opts.mask_config = Some(MaskConfig::keep_first(3, '*'));
+    cfg_opts.mask_char_override = Some('!');
+    let single_res = mask_svc
+        .mask_object_in_scan(&scan_ulid, out_report.objects[0].object_id, &cfg_opts)
+        .expect("mask_object_in_scan");
+    assert!(matches!(
+        single_res.disposition,
+        MaskObjectDisposition::Processed(MaskOutcome::Masked {
+            replaced_count: 1,
+            ..
+        })
+    ));
+    let single_content = fs::read_to_string(&single_out).expect("read single masked file");
+    assert_eq!(single_content, "inn 770!!!!!!!!! end\n");
 }

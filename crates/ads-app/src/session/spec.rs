@@ -14,7 +14,7 @@ use crate::error::AppError;
 use crate::uri::parse_file_uri_to_path;
 use crate::workspace::{LoadedPlanState, Workspace};
 
-use super::types::{ResumeScanOptions, ScanSource, StartScanOptions};
+use super::types::{ResumeScanOptions, ScanSource, StallTimeoutOverride, StartScanOptions};
 
 pub(super) struct StartScanSpecArgs<'a> {
     pub(super) spec_source: ScanSpecSource,
@@ -22,6 +22,7 @@ pub(super) struct StartScanSpecArgs<'a> {
     pub(super) read_plan: ReadPlan,
     pub(super) include_raw_values: bool,
     pub(super) store_context_radius: Option<usize>,
+    pub(super) object_stall_timeout_override: StallTimeoutOverride,
     pub(super) object_stall_timeout: Option<Duration>,
     pub(super) job_id: Option<String>,
     pub(super) trigger: ScanTrigger,
@@ -224,7 +225,7 @@ fn parse_custom_fs_roots(targets: &[String]) -> Option<Vec<PathBuf>> {
     Some(roots)
 }
 
-fn labels_from_spec(spec: Option<&ScanSpec>) -> Vec<String> {
+pub(crate) fn labels_from_spec(spec: Option<&ScanSpec>) -> Vec<String> {
     match spec.map(|s| &s.source) {
         Some(ScanSpecSource::Fs { roots, .. }) => canonical_target_labels(roots),
         Some(ScanSpecSource::Custom { targets }) => targets.clone(),
@@ -254,10 +255,11 @@ pub(super) fn resolve_start_run_options(
     let context_radius = options
         .store_context_radius
         .or(profile.store_context_radius);
-    let object_stall_timeout = options
-        .object_stall_timeout
-        .filter(|d| !d.is_zero())
-        .or_else(|| secs_to_nonzero_duration(profile.stall_timeout_secs));
+    let object_stall_timeout = match options.object_stall_timeout {
+        StallTimeoutOverride::Disable | StallTimeoutOverride::Seconds(0) => None,
+        StallTimeoutOverride::Seconds(n) => Some(Duration::from_secs(n)),
+        StallTimeoutOverride::Inherit => secs_to_nonzero_duration(profile.stall_timeout_secs),
+    };
     (
         read_plan,
         include_raw_bool,
@@ -276,19 +278,53 @@ pub(super) fn resolve_resume_runtime_overrides(
         .or_else(|| scan_spec.and_then(|s| s.store_context_radius))
         .or_else(|| scan_spec.and_then(|s| s.profile_snapshot.store_context_radius))
         .or(profile.store_context_radius);
-    let object_stall_timeout = options
-        .object_stall_timeout
-        .filter(|d| !d.is_zero())
-        .or_else(|| secs_to_nonzero_duration(scan_spec.and_then(|s| s.object_stall_timeout_secs)))
-        .or_else(|| {
-            secs_to_nonzero_duration(scan_spec.and_then(|s| s.profile_snapshot.stall_timeout_secs))
-        })
-        .or_else(|| secs_to_nonzero_duration(profile.stall_timeout_secs));
+    let object_stall_timeout = match options.object_stall_timeout {
+        StallTimeoutOverride::Disable | StallTimeoutOverride::Seconds(0) => None,
+        StallTimeoutOverride::Seconds(n) => Some(Duration::from_secs(n)),
+        StallTimeoutOverride::Inherit => {
+            match resolve_stall_timeout_secs(scan_spec.and_then(|s| s.object_stall_timeout_secs)) {
+                ResolvedTimeout::Disabled => None,
+                ResolvedTimeout::Seconds(d) => Some(d),
+                ResolvedTimeout::Unspecified => match resolve_stall_timeout_secs(
+                    scan_spec.and_then(|s| s.profile_snapshot.stall_timeout_secs),
+                ) {
+                    ResolvedTimeout::Disabled => None,
+                    ResolvedTimeout::Seconds(d) => Some(d),
+                    ResolvedTimeout::Unspecified => {
+                        secs_to_nonzero_duration(profile.stall_timeout_secs)
+                    }
+                },
+            }
+        }
+    };
     (context_radius, object_stall_timeout)
 }
 
-pub(super) fn encode_object_stall_timeout_secs(timeout: Option<Duration>) -> Option<u64> {
-    timeout.filter(|d| !d.is_zero()).map(|d| d.as_secs().max(1))
+pub(super) fn encode_start_stall_timeout_secs(
+    override_mode: StallTimeoutOverride,
+    resolved_timeout: Option<Duration>,
+) -> Option<u64> {
+    match override_mode {
+        StallTimeoutOverride::Disable | StallTimeoutOverride::Seconds(0) => Some(0),
+        StallTimeoutOverride::Seconds(n) => Some(n),
+        StallTimeoutOverride::Inherit => resolved_timeout
+            .filter(|d| !d.is_zero())
+            .map(|d| d.as_secs().max(1)),
+    }
+}
+
+enum ResolvedTimeout {
+    Unspecified,
+    Disabled,
+    Seconds(Duration),
+}
+
+const fn resolve_stall_timeout_secs(secs: Option<u64>) -> ResolvedTimeout {
+    match secs {
+        None => ResolvedTimeout::Unspecified,
+        Some(0) => ResolvedTimeout::Disabled,
+        Some(n) => ResolvedTimeout::Seconds(Duration::from_secs(n)),
+    }
 }
 
 const fn secs_to_nonzero_duration(secs: Option<u64>) -> Option<Duration> {
@@ -313,7 +349,10 @@ pub(super) fn persist_start_scan_metadata(
         read_plan: args.read_plan,
         include_raw_values: args.include_raw_values,
         store_context_radius: args.store_context_radius,
-        object_stall_timeout_secs: encode_object_stall_timeout_secs(args.object_stall_timeout),
+        object_stall_timeout_secs: encode_start_stall_timeout_secs(
+            args.object_stall_timeout_override,
+            args.object_stall_timeout,
+        ),
         distinct_spill_threshold_bytes: meta.distinct_spill_threshold_bytes,
         job_id: args.job_id,
         trigger: args.trigger,
@@ -390,48 +429,150 @@ mod tests {
     }
 
     #[test]
-    fn encode_object_stall_timeout_secs_rounds_subsecond_up_and_omits_zero() {
-        assert_eq!(encode_object_stall_timeout_secs(None), None);
-        assert_eq!(encode_object_stall_timeout_secs(Some(Duration::ZERO)), None);
+    fn encode_start_stall_timeout_secs_preserves_disable_zero_and_rounds_subsecond_inherit() {
         assert_eq!(
-            encode_object_stall_timeout_secs(Some(Duration::from_millis(500))),
+            encode_start_stall_timeout_secs(StallTimeoutOverride::Inherit, None),
+            None
+        );
+        assert_eq!(
+            encode_start_stall_timeout_secs(StallTimeoutOverride::Inherit, Some(Duration::ZERO)),
+            None
+        );
+        assert_eq!(
+            encode_start_stall_timeout_secs(
+                StallTimeoutOverride::Inherit,
+                Some(Duration::from_millis(500))
+            ),
             Some(1)
         );
         assert_eq!(
-            encode_object_stall_timeout_secs(Some(Duration::from_secs(45))),
+            encode_start_stall_timeout_secs(StallTimeoutOverride::Disable, None),
+            Some(0)
+        );
+        assert_eq!(
+            encode_start_stall_timeout_secs(StallTimeoutOverride::Seconds(0), None),
+            Some(0)
+        );
+        assert_eq!(
+            encode_start_stall_timeout_secs(
+                StallTimeoutOverride::Seconds(45),
+                Some(Duration::from_secs(45))
+            ),
             Some(45)
         );
     }
 
     #[test]
-    fn resolve_resume_runtime_overrides_respects_four_level_priority_and_ignores_zero_secs() {
+    fn resolve_start_run_options_handles_stall_timeout_override_and_spec_encoding() {
+        let profile_with_stall = ScanProfileConfig {
+            stall_timeout_secs: Some(60),
+            ..ScanProfileConfig::default()
+        };
+        let profile_none = ScanProfileConfig::default();
+
+        // Explicit Disable or Seconds(0) disables watchdog even when profile sets 60s,
+        // and encodes Some(0) in scan_spec.json.
+        for override_mode in [
+            StallTimeoutOverride::Disable,
+            StallTimeoutOverride::Seconds(0),
+        ] {
+            let opts = StartScanOptions {
+                object_stall_timeout: override_mode,
+                ..StartScanOptions::default()
+            };
+            let (_, _, _, resolved) = resolve_start_run_options(&opts, &profile_with_stall);
+            assert_eq!(resolved, None);
+            assert_eq!(
+                encode_start_stall_timeout_secs(override_mode, resolved),
+                Some(0)
+            );
+        }
+
+        // Explicit Seconds(n) uses n seconds.
+        let opts_sec = StartScanOptions {
+            object_stall_timeout: StallTimeoutOverride::Seconds(45),
+            ..StartScanOptions::default()
+        };
+        let (_, _, _, resolved) = resolve_start_run_options(&opts_sec, &profile_with_stall);
+        assert_eq!(resolved, Some(Duration::from_secs(45)));
+        assert_eq!(
+            encode_start_stall_timeout_secs(opts_sec.object_stall_timeout, resolved),
+            Some(45)
+        );
+
+        // Inherit uses profile.stall_timeout_secs (None -> None in both runtime and spec).
+        let opts_inherit = StartScanOptions::default();
+        let (_, _, _, resolved_none) = resolve_start_run_options(&opts_inherit, &profile_none);
+        assert_eq!(resolved_none, None);
+        assert_eq!(
+            encode_start_stall_timeout_secs(opts_inherit.object_stall_timeout, resolved_none),
+            None
+        );
+
+        let (_, _, _, resolved_60) = resolve_start_run_options(&opts_inherit, &profile_with_stall);
+        assert_eq!(resolved_60, Some(Duration::from_secs(60)));
+        assert_eq!(
+            encode_start_stall_timeout_secs(opts_inherit.object_stall_timeout, resolved_60),
+            Some(60)
+        );
+    }
+
+    #[test]
+    fn resolve_resume_runtime_overrides_respects_stall_timeout_override_and_fallbacks() {
         let active_profile = ScanProfileConfig {
             store_context_radius: Some(4),
             stall_timeout_secs: Some(40),
             ..ScanProfileConfig::default()
         };
 
-        // 1. ResumeScanOptions overrides everything
+        // 1. Explicit Disable / Seconds(0) overrides spec, snapshot, and active profile -> None.
+        let spec_all = spec_with_overrides(Some(20), Some(30), Some(20), Some(30));
+        for disable in [
+            StallTimeoutOverride::Disable,
+            StallTimeoutOverride::Seconds(0),
+        ] {
+            let opts = ResumeScanOptions {
+                object_stall_timeout: disable,
+                ..ResumeScanOptions::default()
+            };
+            assert_eq!(
+                resolve_resume_runtime_overrides(&opts, Some(&spec_all), &active_profile),
+                (Some(20), None)
+            );
+        }
+
+        // 2. Explicit Seconds(10) overrides everything.
         let opts_override = ResumeScanOptions {
             store_context_radius: Some(10),
-            object_stall_timeout: Some(Duration::from_secs(10)),
+            object_stall_timeout: StallTimeoutOverride::Seconds(10),
             ..ResumeScanOptions::default()
         };
-        let spec_all = spec_with_overrides(Some(20), Some(30), Some(20), Some(30));
         assert_eq!(
             resolve_resume_runtime_overrides(&opts_override, Some(&spec_all), &active_profile),
             (Some(10), Some(Duration::from_secs(10)))
         );
 
-        // 2. ScanSpec top-level overrides ScanSpec.profile_snapshot and active profile
+        // 3. Inherit respects scan_spec.json top-level Some(0) as explicit disable -> None
+        //    (does NOT fall through to snapshot or active profile).
         let opts_default = ResumeScanOptions::default();
+        let spec_explicit_disabled = spec_with_overrides(None, Some(30), Some(0), Some(30));
+        assert_eq!(
+            resolve_resume_runtime_overrides(
+                &opts_default,
+                Some(&spec_explicit_disabled),
+                &active_profile
+            ),
+            (Some(30), None)
+        );
+
+        // 4. Inherit uses scan_spec top-level Some(20).
         assert_eq!(
             resolve_resume_runtime_overrides(&opts_default, Some(&spec_all), &active_profile),
             (Some(20), Some(Duration::from_secs(20)))
         );
 
-        // 3. ScanSpec.profile_snapshot overrides active profile when ScanSpec top-level is None (or 0 secs)
-        let spec_snapshot_only = spec_with_overrides(None, Some(30), Some(0), Some(30));
+        // 5. Inherit falls back to profile_snapshot when scan_spec top-level is None.
+        let spec_snapshot_only = spec_with_overrides(None, Some(30), None, Some(30));
         assert_eq!(
             resolve_resume_runtime_overrides(
                 &opts_default,
@@ -441,8 +582,8 @@ mod tests {
             (Some(30), Some(Duration::from_secs(30)))
         );
 
-        // 4. Active profile fallback when ScanSpec & snapshot are None (or 0 secs)
-        let spec_empty = spec_with_overrides(None, None, Some(0), Some(0));
+        // 6. Inherit falls back to active profile when scan_spec and snapshot are None.
+        let spec_empty = spec_with_overrides(None, None, None, None);
         assert_eq!(
             resolve_resume_runtime_overrides(&opts_default, Some(&spec_empty), &active_profile),
             (Some(4), Some(Duration::from_secs(40)))
@@ -452,7 +593,7 @@ mod tests {
             (Some(4), Some(Duration::from_secs(40)))
         );
 
-        // 5. All zero / None -> None (never Duration::ZERO)
+        // 7. All None / 0 -> None.
         let zero_profile = ScanProfileConfig {
             store_context_radius: None,
             stall_timeout_secs: Some(0),

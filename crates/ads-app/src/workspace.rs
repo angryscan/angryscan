@@ -476,10 +476,15 @@ impl Workspace {
         Ok(next_state)
     }
 
-    /// Returns a [`crate::ScanView`] bound to this workspace.
+    /// Returns a [`crate::ScanView`] bound to this workspace's [`WorkspaceStore`].
     #[must_use]
     pub fn scan_view(&self) -> crate::ScanView<'_> {
-        crate::ScanView::new(self)
+        crate::ScanView::new(self.store())
+    }
+
+    /// Reconciles crashed `Running` / `Resumed` scans whose `scan.lock` is no longer held.
+    pub fn reconcile_interrupted_scans(&self) -> Result<usize, AppError> {
+        crate::reconcile_interrupted_scans(self.store())
     }
 
     /// Returns a [`crate::RevealContextService`] bound to this workspace (tracking hot-reloaded plans).

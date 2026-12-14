@@ -127,6 +127,18 @@ pub enum IncrementalMode {
     Baseline(IncrementalBaseline),
 }
 
+/// Override policy for the per-object progress stall watchdog timeout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StallTimeoutOverride {
+    /// Inherit from `scan_spec.json` (on resume) or the active `ScanProfileConfig`.
+    #[default]
+    Inherit,
+    /// Explicitly disable the stall watchdog (`None` at runtime; persisted as `Some(0)` in `scan_spec.json`).
+    Disable,
+    /// Explicitly enforce a stall watchdog timeout of `N` seconds (`0` behaves as [`Self::Disable`]).
+    Seconds(u64),
+}
+
 /// Options for starting a new scan via [`super::start_scan`].
 pub struct StartScanOptions {
     /// Optional explicit scan ULID (generated automatically when `None`).
@@ -141,8 +153,8 @@ pub struct StartScanOptions {
     pub include_raw_values: Option<bool>,
     /// Optional override for sanitized context storage radius (`None` uses profile setting).
     pub store_context_radius: Option<usize>,
-    /// Optional per-object stall watchdog timeout (`None` uses profile setting).
-    pub object_stall_timeout: Option<Duration>,
+    /// Per-object stall watchdog timeout override (`Inherit` uses profile setting).
+    pub object_stall_timeout: StallTimeoutOverride,
     /// Incremental baseline strategy (`Off` by default).
     pub incremental: IncrementalMode,
     /// Optional I/O worker thread count override (`None` uses `MemoryGovernor` plan).
@@ -170,7 +182,7 @@ impl Default for StartScanOptions {
             memory_profile: None,
             include_raw_values: None,
             store_context_radius: None,
-            object_stall_timeout: None,
+            object_stall_timeout: StallTimeoutOverride::Inherit,
             incremental: IncrementalMode::Off,
             io_threads: None,
             cpu_threads: None,
@@ -218,10 +230,10 @@ pub struct ResumeScanOptions {
     pub fs_discovery_override: Option<FsDiscoveryConfig>,
     /// Optional custom [`DataSource`] override.
     pub custom_source: Option<Box<dyn DataSource + Send>>,
-    /// Optional `MemoryProfile` override (`None` uses `WorkspaceConfig.memory_profile`).
+    /// Optional `MemoryProfile` override (`None` uses current host's `WorkspaceConfig.memory_profile`).
     pub memory_profile: Option<MemoryProfile>,
-    /// Optional per-object stall watchdog timeout (`None` uses profile setting).
-    pub object_stall_timeout: Option<Duration>,
+    /// Per-object stall watchdog timeout override (`Inherit` uses `scan_spec.json` / profile setting).
+    pub object_stall_timeout: StallTimeoutOverride,
     /// Optional sanitized context radius override (`None` uses profile setting).
     pub store_context_radius: Option<usize>,
     /// Optional I/O worker thread count override (`None` uses `MemoryGovernor` plan).
@@ -242,7 +254,7 @@ impl Default for ResumeScanOptions {
             fs_discovery_override: None,
             custom_source: None,
             memory_profile: None,
-            object_stall_timeout: None,
+            object_stall_timeout: StallTimeoutOverride::Inherit,
             store_context_radius: None,
             io_threads: None,
             cpu_threads: None,
@@ -338,4 +350,6 @@ pub struct ScanRunOutcome {
     pub max_severity: Option<Severity>,
     /// Total count of `Errored` objects observed during the scan.
     pub errored_objects: u64,
+    /// Total distinct values persisted in `distinct/index.bin`, or `None` when no `ScanStore` is attached.
+    pub distinct_values: Option<u64>,
 }

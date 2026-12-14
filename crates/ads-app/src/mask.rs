@@ -47,6 +47,9 @@ pub struct MaskRequestOptions<'a> {
     pub mode: MaskMode,
     /// Optional explicit mask configuration overriding detector defaults.
     pub mask_config: Option<MaskConfig>,
+    /// Optional replacement character override applied on top of `mask_config` or each
+    /// detector's `mask_default` without altering `strategy`, `keep_first`, or `keep_last`.
+    pub mask_char_override: Option<char>,
     /// Explicit opt-in allowing OOXML rewriters to strip digital signatures (`false` by default).
     ///
     /// Must NEVER be enabled automatically by `force`.
@@ -73,6 +76,7 @@ impl MaskRequestOptions<'_> {
         Self {
             mode,
             mask_config: None,
+            mask_char_override: None,
             strip_digital_signatures: false,
             preserve_timestamps: false,
             custom_validator: None,
@@ -89,6 +93,7 @@ impl fmt::Debug for MaskRequestOptions<'_> {
         f.debug_struct("MaskRequestOptions")
             .field("mode", &self.mode)
             .field("mask_config", &self.mask_config)
+            .field("mask_char_override", &self.mask_char_override)
             .field("strip_digital_signatures", &self.strip_digital_signatures)
             .field("preserve_timestamps", &self.preserve_timestamps)
             .field("has_custom_validator", &self.custom_validator.is_some())
@@ -449,6 +454,7 @@ impl<'a> MaskService<'a> {
             meta,
             plan,
             options.mask_config,
+            options.mask_char_override,
             detector_key_filter,
             severity_filter,
         );
@@ -770,6 +776,7 @@ fn build_mask_items(
         meta,
         plan,
         options.mask_config,
+        options.mask_char_override,
         detector_key_filter.as_ref(),
         severity_filter.as_ref(),
     )
@@ -780,6 +787,7 @@ fn build_mask_items_with_filters(
     meta: &ScanMeta,
     plan: &ads_detect::DetectionPlan,
     mask_config: Option<MaskConfig>,
+    mask_char_override: Option<char>,
     detector_key_filter: Option<&HashSet<&str>>,
     severity_filter: Option<&HashSet<Severity>>,
 ) -> Vec<MaskItem> {
@@ -796,12 +804,48 @@ fn build_mask_items_with_filters(
             meta.key_id,
             finding.value_hmac,
         );
-        if let Some(cfg) = mask_config {
+        let effective_cfg = resolve_effective_mask_config(
+            mask_config,
+            mask_char_override,
+            plan,
+            detector_key,
+            finding.detector_id,
+        );
+        if let Some(cfg) = effective_cfg {
             item = item.with_mask_config(cfg);
         }
         items.push(item);
     }
     items
+}
+
+fn resolve_effective_mask_config(
+    mask_config: Option<MaskConfig>,
+    mask_char_override: Option<char>,
+    plan: &ads_detect::DetectionPlan,
+    detector_key: &str,
+    fallback_detector_id: ads_types::DetectorId,
+) -> Option<MaskConfig> {
+    match (mask_config, mask_char_override) {
+        (Some(mut cfg), Some(ch)) => {
+            cfg.mask_char = ch;
+            Some(cfg)
+        }
+        (Some(cfg), None) => Some(cfg),
+        (None, Some(ch)) => {
+            let det_id = plan
+                .find_detector(detector_key)
+                .unwrap_or(fallback_detector_id);
+            let mut cfg = plan
+                .detector(det_id)
+                .map(|d| d.detector.mask_default)
+                .or_else(|| plan.user_signature(det_id).map(|s| s.mask_default))
+                .unwrap_or_default();
+            cfg.mask_char = ch;
+            Some(cfg)
+        }
+        (None, None) => None,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1070,5 +1114,65 @@ mod tests {
         ];
         let filtered = collect_affected_object_ids(&ro, &filtered_opts);
         assert_eq!(filtered, vec![42, 1199]);
+    }
+
+    #[test]
+    fn resolve_effective_mask_config_preserves_user_signature_strategy_and_overrides_char() {
+        use std::collections::BTreeSet;
+
+        use ads_detect::{DetectionPlan, PlanOptions, UserSigBoundary, UserSignature};
+        use ads_types::{DetectorId, Severity};
+
+        let sig = UserSignature {
+            key: String::from("sig.token"),
+            literal: String::from("TOK_SECRET"),
+            severity: Severity::High,
+            boundary_mode: UserSigBoundary::WholeWord,
+            case_insensitive: false,
+            mask_default: MaskConfig::keep_first(4, '*'),
+        };
+
+        let plan = DetectionPlan::from_sources_with_options(
+            Vec::new(),
+            &BTreeSet::new(),
+            &PlanOptions {
+                user_signatures: vec![sig],
+                ..PlanOptions::default()
+            },
+        )
+        .expect("plan with user sig");
+        let sig_id = plan.find_detector("sig.token").expect("sig id");
+
+        assert_eq!(
+            resolve_effective_mask_config(None, Some('#'), &plan, "sig.token", sig_id),
+            Some(MaskConfig::keep_first(4, '#'))
+        );
+        assert_eq!(
+            resolve_effective_mask_config(
+                None,
+                Some('#'),
+                &plan,
+                "missing.detector",
+                DetectorId::new(999).expect("valid detector id")
+            ),
+            Some(MaskConfig {
+                mask_char: '#',
+                ..MaskConfig::default()
+            })
+        );
+        assert_eq!(
+            resolve_effective_mask_config(
+                Some(MaskConfig::keep_last(2, '*')),
+                Some('X'),
+                &plan,
+                "sig.token",
+                sig_id
+            ),
+            Some(MaskConfig::keep_last(2, 'X'))
+        );
+        assert_eq!(
+            resolve_effective_mask_config(None, None, &plan, "sig.token", sig_id),
+            None
+        );
     }
 }

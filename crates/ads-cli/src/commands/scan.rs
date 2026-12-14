@@ -13,9 +13,9 @@ use std::time::{Duration, Instant};
 use ads_app::{
     ExportFormat, FsDiscoveryConfig, IncrementalMode, JobConfig, Localizer, ReadPlan,
     ResumeScanOptions, ScanLifecycleState, ScanOutputTarget, ScanRunOutcome, ScanSession,
-    ScanSource, Severity, StartScanOptions, StreamExportFormat, Workspace, resume_scan, start_scan,
+    ScanSource, Severity, StallTimeoutOverride, StartScanOptions, StreamExportFormat, Workspace,
+    resume_scan, start_scan,
 };
-use ads_store::ScanStore;
 use clap::Args;
 use serde::Serialize;
 
@@ -455,10 +455,11 @@ fn build_output_target(
     Ok(ScanOutputTarget::Store)
 }
 
-fn map_stall_timeout(seconds: Option<u64>) -> Option<Duration> {
+fn map_stall_timeout(seconds: Option<u64>) -> StallTimeoutOverride {
     match seconds {
-        Some(0) | None => None,
-        Some(n) => Some(Duration::from_secs(n)),
+        Some(0) => StallTimeoutOverride::Disable,
+        Some(n) => StallTimeoutOverride::Seconds(n),
+        None => StallTimeoutOverride::Inherit,
     }
 }
 
@@ -501,11 +502,7 @@ fn print_scan_outcome(
 ) -> Result<(), Box<dyn Error>> {
     let localizer = workspace.localizer();
     let plan_state = workspace.plan_state();
-    let distinct_values = outcome.scan_dir.as_deref().and_then(|dir| {
-        ScanStore::open_readonly(dir)
-            .ok()
-            .and_then(|s| s.distinct_stats().ok().map(|d| d.total_distinct_values))
-    });
+    let distinct_values = outcome.distinct_values;
 
     if json {
         let payload = ScanSummaryJson {

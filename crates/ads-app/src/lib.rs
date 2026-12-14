@@ -26,10 +26,10 @@ pub use mask::{
 pub use reveal::{RevealContextOptions, RevealContextService};
 pub use session::{
     IncrementalMode, ResumeScanOptions, ScanEvent, ScanOutputTarget, ScanRunOutcome, ScanSession,
-    ScanSource, StartScanOptions, resume_scan, start_scan,
+    ScanSource, StallTimeoutOverride, StartScanOptions, resume_scan, start_scan,
 };
 pub use uri::parse_file_uri_to_path;
-pub use view::{ScanOverview, ScanView};
+pub use view::{ScanOverview, ScanRegistry, ScanView, reconcile_interrupted_scans};
 pub use workspace::{LoadedPlanState, Workspace, WorkspaceKeyRegistry, WorkspaceOpenOptions};
 
 // Re-export commonly used L2 domain contracts so callers (CLI/TUI/Desktop) need minimal boilerplate.
