@@ -1885,3 +1885,861 @@ fn masked_preview_official_packs() {
             .all(|c| c == pem_cert_det.mask_default.mask_char)
     );
 }
+
+const GENERIC_TWELVE_DIGITS_YAML: &str = r#"key: "generic.twelve_digits"
+version: "1.0.0"
+severity: "low"
+category: "pii"
+pattern: '\d{12}'
+boundary: "Digit"
+normalizer: "DigitsOnly"
+normalizer_version: 1
+validators:
+  - "NotDegenerate"
+scoring:
+  prior: -0.5
+  report_threshold: 0.7
+  pattern_llr: 2.0
+  field_weights: {}
+  context_weights: {}
+  left_ctx: 16
+  right_ctx: 16
+mask_default:
+  strategy: "Redact"
+  keep_first: 0
+  keep_last: 0
+  mask_char: "*"
+tests:
+  tp:
+    - text: "394817265041"
+  fp:
+    - text: "000000000000"
+"#;
+
+#[test]
+fn pack_test_strict_fp_and_allow_extra_findings() {
+    let tmp = TempDir::new().unwrap();
+    let (inn_pack, _token_pack, pk) = build_test_packs(&tmp);
+
+    let extra_fp_corpus = tmp.path().join("extra_fp.jsonl");
+    write_file(
+        &extra_fp_corpus,
+        concat!(
+            r#"{"id":"pos_extra","medium":"text","text":"инн 500100732259 и 500100732259","expected":[{"detector_key":"ru.inn.12","value":"500100732259","start":7,"end":19}]}"#,
+            "\n"
+        ),
+    );
+
+    let non_strict = run_cli(&[
+        "pack",
+        "test",
+        "--packs",
+        inn_pack.to_str().unwrap(),
+        "--pubkey",
+        pk.to_str().unwrap(),
+        "--corpus",
+        extra_fp_corpus.to_str().unwrap(),
+    ]);
+    assert!(
+        non_strict.status.success(),
+        "extra FP should pass without --strict-fp: {}",
+        String::from_utf8_lossy(&non_strict.stderr)
+    );
+
+    let strict_fail = run_cli(&[
+        "pack",
+        "test",
+        "--packs",
+        inn_pack.to_str().unwrap(),
+        "--pubkey",
+        pk.to_str().unwrap(),
+        "--corpus",
+        extra_fp_corpus.to_str().unwrap(),
+        "--strict-fp",
+    ]);
+    assert!(
+        !strict_fail.status.success(),
+        "extra FP must fail with --strict-fp"
+    );
+    assert!(
+        String::from_utf8_lossy(&strict_fail.stderr).contains("strict-fp unexpected finding"),
+        "stderr: {}",
+        String::from_utf8_lossy(&strict_fail.stderr)
+    );
+
+    let allow_extra_corpus = tmp.path().join("allow_extra.jsonl");
+    write_file(
+        &allow_extra_corpus,
+        concat!(
+            r#"{"id":"pos_allow_extra","medium":"text","allow_extra_findings":true,"text":"инн 500100732259 и 500100732259","expected":[{"detector_key":"ru.inn.12","value":"500100732259","start":7,"end":19}]}"#,
+            "\n"
+        ),
+    );
+    let allow_extra_pass = run_cli(&[
+        "pack",
+        "test",
+        "--packs",
+        inn_pack.to_str().unwrap(),
+        "--pubkey",
+        pk.to_str().unwrap(),
+        "--corpus",
+        allow_extra_corpus.to_str().unwrap(),
+        "--strict-fp",
+    ]);
+    assert!(
+        allow_extra_pass.status.success(),
+        "allow_extra_findings: true should pass under --strict-fp: {}",
+        String::from_utf8_lossy(&allow_extra_pass.stderr)
+    );
+
+    let allow_extra_forbidden = tmp.path().join("allow_extra_forbidden.jsonl");
+    write_file(
+        &allow_extra_forbidden,
+        concat!(
+            r#"{"id":"neg_allow_extra_forbidden","medium":"text","allow_extra_findings":true,"text":"инн 500100732259","expected":[],"forbidden_detectors":["ru.inn.12"]}"#,
+            "\n"
+        ),
+    );
+    let forbidden_fail = run_cli(&[
+        "pack",
+        "test",
+        "--packs",
+        inn_pack.to_str().unwrap(),
+        "--pubkey",
+        pk.to_str().unwrap(),
+        "--corpus",
+        allow_extra_forbidden.to_str().unwrap(),
+        "--strict-fp",
+    ]);
+    assert!(
+        !forbidden_fail.status.success(),
+        "forbidden_detectors must still fail even when allow_extra_findings: true"
+    );
+    assert!(
+        String::from_utf8_lossy(&forbidden_fail.stderr).contains("forbidden detector triggered"),
+        "stderr: {}",
+        String::from_utf8_lossy(&forbidden_fail.stderr)
+    );
+}
+
+#[test]
+fn pack_test_exact_spans_and_half_span_error() {
+    let tmp = TempDir::new().unwrap();
+    let (inn_pack, _token_pack, pk) = build_test_packs(&tmp);
+
+    let exact_ok = tmp.path().join("exact_ok.jsonl");
+    write_file(
+        &exact_ok,
+        r#"{"id":"span_ok","medium":"text","text":"инн 500100732259","expected":[{"detector_key":"ru.inn.12","value":"500100732259","start":7,"end":19}]}"#,
+    );
+    let ok_out = run_cli(&[
+        "pack",
+        "test",
+        "--packs",
+        inn_pack.to_str().unwrap(),
+        "--pubkey",
+        pk.to_str().unwrap(),
+        "--corpus",
+        exact_ok.to_str().unwrap(),
+    ]);
+    assert!(
+        ok_out.status.success(),
+        "exact span [7, 19) should pass: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+
+    for (name, start, end) in [
+        ("wrong_both", 0usize, 12usize),
+        ("same_start_diff_end", 7, 18),
+        ("diff_start_same_end", 8, 19),
+    ] {
+        let mismatch_path = tmp.path().join(format!("span_mismatch_{name}.jsonl"));
+        write_file(
+            &mismatch_path,
+            &format!(
+                "{{\"id\":\"{name}\",\"medium\":\"text\",\"text\":\"инн 500100732259\",\"expected\":[{{\"detector_key\":\"ru.inn.12\",\"value\":\"500100732259\",\"start\":{start},\"end\":{end}}}]}}\n"
+            ),
+        );
+        let mismatch_out = run_cli(&[
+            "pack",
+            "test",
+            "--packs",
+            inn_pack.to_str().unwrap(),
+            "--pubkey",
+            pk.to_str().unwrap(),
+            "--corpus",
+            mismatch_path.to_str().unwrap(),
+        ]);
+        assert!(
+            !mismatch_out.status.success(),
+            "span mismatch {name} ({start}..{end}) must fail"
+        );
+    }
+
+    let half_span = tmp.path().join("half_span.jsonl");
+    write_file(
+        &half_span,
+        r#"{"id":"half_span_case","medium":"text","text":"инн 500100732259","expected":[{"detector_key":"ru.inn.12","value":"500100732259","start":7}]}"#,
+    );
+    let half_out = run_cli(&[
+        "pack",
+        "test",
+        "--packs",
+        inn_pack.to_str().unwrap(),
+        "--pubkey",
+        pk.to_str().unwrap(),
+        "--corpus",
+        half_span.to_str().unwrap(),
+    ]);
+    assert!(
+        !half_out.status.success(),
+        "half span without end must fail"
+    );
+    let stderr = String::from_utf8_lossy(&half_out.stderr);
+    assert!(
+        stderr.contains("both 'start' and 'end' must be specified together"),
+        "expected clear half-span error, got: {stderr}"
+    );
+    assert!(
+        stderr.contains("half_span_case"),
+        "expected case id in half-span error, got: {stderr}"
+    );
+}
+
+#[test]
+fn pack_test_threshold_gates_recall_and_f1() {
+    let tmp = TempDir::new().unwrap();
+    let (inn_pack, _token_pack, pk) = build_test_packs(&tmp);
+
+    // TP=1, FN=1, FP=0 -> precision=1.0, recall=0.5, f1=2/3
+    let recall_corpus = tmp.path().join("fn_gate.jsonl");
+    write_file(
+        &recall_corpus,
+        concat!(
+            r#"{"id":"tp1","medium":"text","text":"инн 500100732259","expected":[{"detector_key":"ru.inn.12","value":"500100732259"}]}"#,
+            "\n",
+            r#"{"id":"fn1","medium":"text","text":"пустой текст","expected":[{"detector_key":"ru.inn.12","value":"500100732259"}]}"#,
+            "\n"
+        ),
+    );
+    assert!(
+        run_cli(&[
+            "pack",
+            "test",
+            "--packs",
+            inn_pack.to_str().unwrap(),
+            "--pubkey",
+            pk.to_str().unwrap(),
+            "--corpus",
+            recall_corpus.to_str().unwrap(),
+            "--min-recall",
+            "0.49",
+            "--min-f1",
+            "0.65",
+        ])
+        .status
+        .success()
+    );
+
+    let recall_fail = run_cli(&[
+        "pack",
+        "test",
+        "--packs",
+        inn_pack.to_str().unwrap(),
+        "--pubkey",
+        pk.to_str().unwrap(),
+        "--corpus",
+        recall_corpus.to_str().unwrap(),
+        "--min-recall",
+        "0.51",
+    ]);
+    assert!(!recall_fail.status.success());
+    assert!(
+        String::from_utf8_lossy(&recall_fail.stderr).contains("recall gate failed"),
+        "stderr: {}",
+        String::from_utf8_lossy(&recall_fail.stderr)
+    );
+
+    let f1_fail = run_cli(&[
+        "pack",
+        "test",
+        "--packs",
+        inn_pack.to_str().unwrap(),
+        "--pubkey",
+        pk.to_str().unwrap(),
+        "--corpus",
+        recall_corpus.to_str().unwrap(),
+        "--min-f1",
+        "0.70",
+    ]);
+    assert!(!f1_fail.status.success());
+    assert!(
+        String::from_utf8_lossy(&f1_fail.stderr).contains("F1 gate failed"),
+        "stderr: {}",
+        String::from_utf8_lossy(&f1_fail.stderr)
+    );
+}
+
+#[test]
+fn pack_test_threshold_gates_precision_and_f1() {
+    let tmp = TempDir::new().unwrap();
+    let (inn_pack, _token_pack, pk) = build_test_packs(&tmp);
+
+    // TP=1, FP=1, FN=0 -> precision=0.5, recall=1.0, f1=2/3
+    let precision_corpus = tmp.path().join("fp_gate.jsonl");
+    write_file(
+        &precision_corpus,
+        r#"{"id":"fp1","medium":"text","text":"инн 500100732259 и 500100732259","expected":[{"detector_key":"ru.inn.12","value":"500100732259","start":7,"end":19}]}"#,
+    );
+    assert!(
+        run_cli(&[
+            "pack",
+            "test",
+            "--packs",
+            inn_pack.to_str().unwrap(),
+            "--pubkey",
+            pk.to_str().unwrap(),
+            "--corpus",
+            precision_corpus.to_str().unwrap(),
+            "--min-precision",
+            "0.49",
+            "--min-f1",
+            "0.65",
+        ])
+        .status
+        .success()
+    );
+
+    let prec_fail = run_cli(&[
+        "pack",
+        "test",
+        "--packs",
+        inn_pack.to_str().unwrap(),
+        "--pubkey",
+        pk.to_str().unwrap(),
+        "--corpus",
+        precision_corpus.to_str().unwrap(),
+        "--min-precision",
+        "0.51",
+    ]);
+    assert!(!prec_fail.status.success());
+    assert!(
+        String::from_utf8_lossy(&prec_fail.stderr).contains("precision gate failed"),
+        "stderr: {}",
+        String::from_utf8_lossy(&prec_fail.stderr)
+    );
+}
+
+#[test]
+fn pack_test_calibration_and_zero_negative_fp_per_mib_error() {
+    let tmp = TempDir::new().unwrap();
+    let (inn_pack, _token_pack, pk) = build_test_packs(&tmp);
+
+    // Positive-only corpus -> negative_bytes == 0, negative_fp_per_mib == null
+    let pos_only = tmp.path().join("pos_only.jsonl");
+    write_file(
+        &pos_only,
+        r#"{"id":"pos","medium":"text","text":"инн 500100732259","expected":[{"detector_key":"ru.inn.12","value":"500100732259"}]}"#,
+    );
+    let pos_out = run_cli(&[
+        "pack",
+        "test",
+        "--packs",
+        inn_pack.to_str().unwrap(),
+        "--pubkey",
+        pk.to_str().unwrap(),
+        "--corpus",
+        pos_only.to_str().unwrap(),
+        "--format",
+        "json",
+    ]);
+    assert!(pos_out.status.success());
+    let pos_json: Value = serde_json::from_slice(&pos_out.stdout).unwrap();
+    assert_eq!(pos_json["negative_bytes"], 0);
+    assert_eq!(pos_json["negative_fp"], 0);
+    assert!(pos_json["negative_fp_per_mib"].is_null());
+    assert!(pos_json["ece"].as_f64().is_some_and(f64::is_finite));
+    assert!(pos_json["brier_score"].as_f64().is_some_and(f64::is_finite));
+
+    // --max-fp-per-mib with negative_bytes == 0 must error
+    let zero_neg_err = run_cli(&[
+        "pack",
+        "test",
+        "--packs",
+        inn_pack.to_str().unwrap(),
+        "--pubkey",
+        pk.to_str().unwrap(),
+        "--corpus",
+        pos_only.to_str().unwrap(),
+        "--max-fp-per-mib",
+        "10.0",
+    ]);
+    assert!(!zero_neg_err.status.success());
+    assert!(
+        String::from_utf8_lossy(&zero_neg_err.stderr)
+            .contains("no negative cases to compute FP/MiB"),
+        "stderr: {}",
+        String::from_utf8_lossy(&zero_neg_err.stderr)
+    );
+}
+
+#[test]
+fn pack_test_max_fp_per_mib_and_max_ece_gates() {
+    let tmp = TempDir::new().unwrap();
+    let (inn_pack, _token_pack, pk) = build_test_packs(&tmp);
+
+    // Corpus with negative_bytes == 1024 and negative_fp == 1 -> negative_fp_per_mib == 1024.0
+    let neg_text = format!("инн 500100732259 {}", "a".repeat(1004));
+    assert_eq!(neg_text.len(), 1024);
+    let mixed_corpus = tmp.path().join("mixed_neg.jsonl");
+    write_file(
+        &mixed_corpus,
+        &format!(
+            "{{\"id\":\"pos\",\"medium\":\"text\",\"text\":\"инн 500100732259\",\"expected\":[{{\"detector_key\":\"ru.inn.12\",\"value\":\"500100732259\"}}]}}\n{{\"id\":\"neg\",\"medium\":\"text\",\"text\":{},\"expected\":[]}}\n",
+            serde_json::to_string(&neg_text).unwrap(),
+        ),
+    );
+
+    let pass_rate = run_cli(&[
+        "pack",
+        "test",
+        "--packs",
+        inn_pack.to_str().unwrap(),
+        "--pubkey",
+        pk.to_str().unwrap(),
+        "--corpus",
+        mixed_corpus.to_str().unwrap(),
+        "--max-fp-per-mib",
+        "1025.0",
+        "--max-ece",
+        "0.9",
+        "--format",
+        "json",
+    ]);
+    assert!(
+        pass_rate.status.success(),
+        "expected --max-fp-per-mib 1025.0 to pass: {}",
+        String::from_utf8_lossy(&pass_rate.stderr)
+    );
+    let mixed_json: Value = serde_json::from_slice(&pass_rate.stdout).unwrap();
+    assert_eq!(mixed_json["negative_bytes"], 1024);
+    assert_eq!(mixed_json["negative_fp"], 1);
+    let fp_mib = mixed_json["negative_fp_per_mib"].as_f64().unwrap();
+    assert!((fp_mib - 1024.0).abs() < 1e-6, "fp_mib={fp_mib}");
+    let ece = mixed_json["ece"].as_f64().unwrap();
+    let brier = mixed_json["brier_score"].as_f64().unwrap();
+    assert!(ece.is_finite() && ece > 0.0, "ece={ece}");
+    assert!(brier.is_finite() && brier > 0.0, "brier={brier}");
+
+    let fail_rate = run_cli(&[
+        "pack",
+        "test",
+        "--packs",
+        inn_pack.to_str().unwrap(),
+        "--pubkey",
+        pk.to_str().unwrap(),
+        "--corpus",
+        mixed_corpus.to_str().unwrap(),
+        "--max-fp-per-mib",
+        "1000.0",
+    ]);
+    assert!(!fail_rate.status.success());
+    assert!(
+        String::from_utf8_lossy(&fail_rate.stderr).contains("FP/MiB gate failed"),
+        "stderr: {}",
+        String::from_utf8_lossy(&fail_rate.stderr)
+    );
+
+    let fail_ece = run_cli(&[
+        "pack",
+        "test",
+        "--packs",
+        inn_pack.to_str().unwrap(),
+        "--pubkey",
+        pk.to_str().unwrap(),
+        "--corpus",
+        mixed_corpus.to_str().unwrap(),
+        "--max-fp-per-mib",
+        "2000.0",
+        "--max-ece",
+        "0.01",
+    ]);
+    assert!(!fail_ece.status.success());
+    assert!(
+        String::from_utf8_lossy(&fail_ece.stderr).contains("ECE gate failed"),
+        "stderr: {}",
+        String::from_utf8_lossy(&fail_ece.stderr)
+    );
+}
+
+#[test]
+fn pack_test_split_and_tag_filtering() {
+    let tmp = TempDir::new().unwrap();
+    let (inn_pack, token_pack, pk) = build_test_packs(&tmp);
+
+    let corpus_path = tmp.path().join("split_tag.jsonl");
+    write_file(
+        &corpus_path,
+        concat!(
+            r#"{"id":"c_train","medium":"text","split":"train","tags":["tier1","ru"],"text":"инн 500100732259","expected":[{"detector_key":"ru.inn.12","value":"500100732259"}]}"#,
+            "\n",
+            r#"{"id":"c_dev","medium":"text","split":"dev","tags":["tier1"],"text":"TOK-A1B2C3D4","expected":[{"detector_key":"sec.api_token","value":"TOK-A1B2C3D4"}]}"#,
+            "\n",
+            r#"{"id":"c_holdout","medium":"text","split":"holdout","tags":["noise"],"text":"чистый текст","expected":[]}"#,
+            "\n"
+        ),
+    );
+
+    let split_out = run_cli(&[
+        "pack",
+        "test",
+        "--packs",
+        inn_pack.to_str().unwrap(),
+        token_pack.to_str().unwrap(),
+        "--pubkey",
+        pk.to_str().unwrap(),
+        "--corpus",
+        corpus_path.to_str().unwrap(),
+        "--split",
+        "train",
+        "--split",
+        "dev",
+        "--format",
+        "json",
+    ]);
+    assert!(split_out.status.success());
+    let split_json: Value = serde_json::from_slice(&split_out.stdout).unwrap();
+    assert_eq!(split_json["cases_count"], 2);
+    assert_eq!(split_json["summary"]["tp"], 2);
+
+    let tag_out = run_cli(&[
+        "pack",
+        "test",
+        "--packs",
+        inn_pack.to_str().unwrap(),
+        token_pack.to_str().unwrap(),
+        "--pubkey",
+        pk.to_str().unwrap(),
+        "--corpus",
+        corpus_path.to_str().unwrap(),
+        "--tag",
+        "tier1",
+        "--format",
+        "json",
+    ]);
+    assert!(tag_out.status.success());
+    let tag_json: Value = serde_json::from_slice(&tag_out.stdout).unwrap();
+    assert_eq!(tag_json["cases_count"], 2);
+    assert_eq!(tag_json["summary"]["tp"], 2);
+
+    let empty_out = run_cli(&[
+        "pack",
+        "test",
+        "--packs",
+        inn_pack.to_str().unwrap(),
+        token_pack.to_str().unwrap(),
+        "--pubkey",
+        pk.to_str().unwrap(),
+        "--corpus",
+        corpus_path.to_str().unwrap(),
+        "--split",
+        "holdout",
+        "--tag",
+        "tier1",
+    ]);
+    assert!(!empty_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&empty_out.stderr).contains("no corpus cases matched filters"),
+        "stderr: {}",
+        String::from_utf8_lossy(&empty_out.stderr)
+    );
+}
+
+#[test]
+fn pack_test_check_parity_across_striped_text_and_record() {
+    let tmp = TempDir::new().unwrap();
+    let (inn_pack, token_pack, pk) = build_test_packs(&tmp);
+
+    // 52 ASCII bytes + " инн " (8 bytes) = 60 bytes -> "500100732259" spans 60..72 across the 64-byte stripe boundary.
+    let long_text = format!(
+        "{} инн 500100732259 и TOK-A1B2C3D4 в конце длинной строки",
+        "a".repeat(52)
+    );
+    assert!(long_text.len() > 64);
+
+    let corpus_path = tmp.path().join("parity.jsonl");
+    write_file(
+        &corpus_path,
+        &format!(
+            concat!(
+                "{{\"id\":\"long_text\",\"medium\":\"text\",\"text\":{},\"expected\":[{{\"detector_key\":\"ru.inn.12\",\"value\":\"500100732259\",\"start\":60,\"end\":72}},{{\"detector_key\":\"sec.api_token\",\"value\":\"TOK-A1B2C3D4\"}}]}}\n",
+                "{{\"id\":\"rec_parity\",\"medium\":\"record\",\"profile\":\"high_recall\",\"fields\":[{{\"name\":\"inn\",\"value\":\"500100732259\"}},{{\"name\":\"tok\",\"value\":\"TOK-A1B2C3D4\"}}],\"expected\":[{{\"detector_key\":\"ru.inn.12\",\"value\":\"500100732259\",\"field_index\":0}},{{\"detector_key\":\"sec.api_token\",\"value\":\"TOK-A1B2C3D4\",\"field_index\":1}}]}}\n"
+            ),
+            serde_json::to_string(&long_text).unwrap(),
+        ),
+    );
+
+    let out = run_cli(&[
+        "pack",
+        "test",
+        "--packs",
+        inn_pack.to_str().unwrap(),
+        token_pack.to_str().unwrap(),
+        "--pubkey",
+        pk.to_str().unwrap(),
+        "--corpus",
+        corpus_path.to_str().unwrap(),
+        "--check-parity",
+        "--strict-fp",
+        "--format",
+        "json",
+    ]);
+    assert!(
+        out.status.success(),
+        "--check-parity failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed["passed"], true);
+    assert_eq!(parsed["cases_count"], 2);
+    assert_eq!(parsed["summary"]["tp"], 4);
+    assert_eq!(parsed["parity_mismatches"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn pack_test_pack_subsets_single_detects_cross_pack_collision() {
+    let tmp = TempDir::new().unwrap();
+    let (inn_pack, _token_pack, pk_main) = build_test_packs(&tmp);
+    let (generic_pack, pk_generic) = build_pack_with_new_key(
+        tmp.path(),
+        "ads.generic",
+        GENERIC_TWELVE_DIGITS_YAML,
+        "generic",
+    );
+
+    // Together ru.inn.12 suppresses generic.twelve_digits;
+    // disabling ads.pii.ru via --pack-subsets single triggers generic.twelve_digits.
+    let collision_corpus = tmp.path().join("collision.jsonl");
+    write_file(
+        &collision_corpus,
+        r#"{"id":"cross_pack","medium":"text","text":"инн 500100732259","expected":[{"detector_key":"ru.inn.12","value":"500100732259"}],"forbidden_detectors":["generic.twelve_digits"]}"#,
+    );
+
+    let combined = run_cli(&[
+        "pack",
+        "test",
+        "--packs",
+        inn_pack.to_str().unwrap(),
+        generic_pack.to_str().unwrap(),
+        "--pubkey",
+        pk_main.to_str().unwrap(),
+        "--pubkey",
+        pk_generic.to_str().unwrap(),
+        "--corpus",
+        collision_corpus.to_str().unwrap(),
+        "--strict-fp",
+    ]);
+    assert!(
+        combined.status.success(),
+        "combined run should resolve overlap in favor of ru.inn.12: {}",
+        String::from_utf8_lossy(&combined.stderr)
+    );
+
+    let subset_collision = run_cli(&[
+        "pack",
+        "test",
+        "--packs",
+        inn_pack.to_str().unwrap(),
+        generic_pack.to_str().unwrap(),
+        "--pubkey",
+        pk_main.to_str().unwrap(),
+        "--pubkey",
+        pk_generic.to_str().unwrap(),
+        "--corpus",
+        collision_corpus.to_str().unwrap(),
+        "--strict-fp",
+        "--pack-subsets",
+        "single",
+        "--format",
+        "json",
+    ]);
+    assert!(
+        !subset_collision.status.success(),
+        "--pack-subsets single must fail on cross-pack collision"
+    );
+    let col_json: Value = serde_json::from_slice(&subset_collision.stdout).unwrap();
+    assert_eq!(col_json["passed"], false);
+    let subsets = col_json["subsets"].as_array().unwrap();
+    assert_eq!(subsets.len(), 2);
+    let inn_sub = subsets.iter().find(|s| s["name"] == "ads.pii.ru").unwrap();
+    let gen_sub = subsets.iter().find(|s| s["name"] == "ads.generic").unwrap();
+    assert_eq!(inn_sub["passed"], true);
+    assert_eq!(inn_sub["skipped"], false);
+    assert_eq!(gen_sub["passed"], false);
+    assert_eq!(gen_sub["skipped"], false);
+    assert_eq!(gen_sub["summary"]["blocking_fp"], 1);
+}
+
+#[test]
+fn pack_test_pack_subsets_single_skips_empty_subset() {
+    let tmp = TempDir::new().unwrap();
+    let (inn_pack, token_pack, pk_main) = build_test_packs(&tmp);
+
+    // Empty subset after --tag filtering: warns to stderr and marks skipped: true without failing.
+    let tagged_corpus = tmp.path().join("subset_skip.jsonl");
+    write_file(
+        &tagged_corpus,
+        concat!(
+            r#"{"id":"inn_only","medium":"text","tags":["inn_only"],"text":"инн 500100732259","expected":[{"detector_key":"ru.inn.12","value":"500100732259"}]}"#,
+            "\n",
+            r#"{"id":"tok_only","medium":"text","tags":["tok_only"],"text":"TOK-A1B2C3D4","expected":[{"detector_key":"sec.api_token","value":"TOK-A1B2C3D4"}]}"#,
+            "\n"
+        ),
+    );
+    let skip_out = run_cli(&[
+        "pack",
+        "test",
+        "--packs",
+        inn_pack.to_str().unwrap(),
+        token_pack.to_str().unwrap(),
+        "--pubkey",
+        pk_main.to_str().unwrap(),
+        "--corpus",
+        tagged_corpus.to_str().unwrap(),
+        "--tag",
+        "inn_only",
+        "--pack-subsets",
+        "single",
+        "--format",
+        "json",
+    ]);
+    assert!(
+        skip_out.status.success(),
+        "empty subset skip should succeed: {}",
+        String::from_utf8_lossy(&skip_out.stderr)
+    );
+    let skip_stderr = String::from_utf8_lossy(&skip_out.stderr);
+    assert!(
+        skip_stderr.contains("ads.secrets") && skip_stderr.contains("skipping"),
+        "expected empty subset skip warning in stderr, got: {skip_stderr}"
+    );
+    let skip_json: Value = serde_json::from_slice(&skip_out.stdout).unwrap();
+    assert_eq!(skip_json["passed"], true);
+    let skip_subsets = skip_json["subsets"].as_array().unwrap();
+    assert_eq!(skip_subsets.len(), 2);
+    let sec_sub = skip_subsets
+        .iter()
+        .find(|s| s["name"] == "ads.secrets")
+        .unwrap();
+    assert_eq!(sec_sub["skipped"], true);
+    assert_eq!(sec_sub["passed"], true);
+    assert_eq!(sec_sub["cases_count"], 0);
+}
+
+#[test]
+fn pack_test_json_report_out_and_dump_scores_schema() {
+    let tmp = TempDir::new().unwrap();
+    let (inn_pack, _token_pack, pk) = build_test_packs(&tmp);
+
+    let corpus_path = tmp.path().join("report_scores.jsonl");
+    write_file(
+        &corpus_path,
+        concat!(
+            r#"{"id":"t_mix","medium":"text","split":"train","profile":"balanced","text":"инн 500100732259 и 500100732259","expected":[{"detector_key":"ru.inn.12","value":"500100732259","start":7,"end":19}]}"#,
+            "\n",
+            r#"{"id":"r_hr","medium":"record","split":"dev","profile":"high_recall","fields":[{"name":"inn","value":"500100732259"}],"expected":[{"detector_key":"ru.inn.12","value":"500100732259","field_index":0}]}"#,
+            "\n"
+        ),
+    );
+
+    let pass_report = tmp.path().join("reports/pass.json");
+    let scores_path = tmp.path().join("reports/scores.jsonl");
+    let pass_out = run_cli(&[
+        "pack",
+        "test",
+        "--packs",
+        inn_pack.to_str().unwrap(),
+        "--pubkey",
+        pk.to_str().unwrap(),
+        "--corpus",
+        corpus_path.to_str().unwrap(),
+        "--format",
+        "json",
+        "--report-out",
+        pass_report.to_str().unwrap(),
+        "--dump-scores",
+        scores_path.to_str().unwrap(),
+    ]);
+    assert!(pass_out.status.success());
+
+    let stdout_json: Value = serde_json::from_slice(&pass_out.stdout).unwrap();
+    let file_json: Value =
+        serde_json::from_str(&fs::read_to_string(&pass_report).unwrap()).unwrap();
+    assert_eq!(stdout_json, file_json);
+    assert_eq!(file_json["passed"], true);
+    assert_eq!(file_json["cases_count"], 2);
+    assert_eq!(file_json["summary"]["tp"], 2);
+    assert_eq!(file_json["summary"]["fp"], 1);
+
+    let score_raw = fs::read_to_string(&scores_path).unwrap();
+    let score_lines: Vec<&str> = score_raw.lines().collect();
+    assert_eq!(score_lines.len(), 3);
+    for line in &score_lines {
+        let row: Value = serde_json::from_str(line).unwrap();
+        let obj = row.as_object().unwrap();
+        assert_eq!(obj.len(), 11, "unexpected score keys: {obj:?}");
+        for key in [
+            "case_id",
+            "split",
+            "medium",
+            "profile",
+            "detector_key",
+            "is_tp",
+            "confidence",
+            "confidence_bp",
+            "start",
+            "end",
+            "field_index",
+        ] {
+            assert!(obj.contains_key(key), "missing key '{key}' in {obj:?}");
+        }
+        assert!(obj["case_id"].is_string());
+        assert!(obj["split"].is_string());
+        assert!(obj["medium"].is_string());
+        assert!(obj["profile"].is_string());
+        assert!(obj["detector_key"].is_string());
+        assert!(obj["is_tp"].is_boolean());
+        assert!(obj["confidence"].as_f64().is_some());
+        assert!(obj["confidence_bp"].as_u64().is_some());
+        assert!(obj["start"].as_u64().is_some());
+        assert!(obj["end"].as_u64().is_some());
+    }
+
+    // Even when a gate fails, --report-out must still be written and valid JSON with passed=false.
+    let fail_report = tmp.path().join("reports/fail.json");
+    let fail_out = run_cli(&[
+        "pack",
+        "test",
+        "--packs",
+        inn_pack.to_str().unwrap(),
+        "--pubkey",
+        pk.to_str().unwrap(),
+        "--corpus",
+        corpus_path.to_str().unwrap(),
+        "--strict-fp",
+        "--format",
+        "json",
+        "--report-out",
+        fail_report.to_str().unwrap(),
+    ]);
+    assert!(!fail_out.status.success());
+    assert!(
+        fail_report.exists(),
+        "report-out file must be written on gate failure"
+    );
+    let fail_json: Value =
+        serde_json::from_str(&fs::read_to_string(&fail_report).unwrap()).unwrap();
+    assert_eq!(fail_json["passed"], false);
+    assert_eq!(fail_json["summary"]["blocking_fp"], 1);
+}
