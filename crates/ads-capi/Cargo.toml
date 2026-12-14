@@ -28,7 +28,7 @@ ads-types = { version = "0.1.0", path = "../ads-types" }
 ads-pattern = { version = "0.1.0", path = "../ads-pattern" }
 ads-validate = { version = "0.1.0", path = "../ads-validate" }
 ciborium = "0.2"
-ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "std", "zeroize"] }
+ed25519-dalek = { version = "3.0", default-features = false, features = ["fast", "zeroize"] }
 ruzstd = "0.9"
 tempfile = "3"
 

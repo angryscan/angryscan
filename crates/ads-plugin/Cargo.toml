@@ -14,7 +14,7 @@ ads-mem = { version = "0.1.0", path = "../ads-mem" }
 ads-types = { version = "0.1.0", path = "../ads-types" }
 ads-validate = { version = "0.1.0", path = "../ads-validate" }
 crc32c = "0.6"
-ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "std", "zeroize"] }
+ed25519-dalek = { version = "3.0", default-features = false, features = ["fast", "zeroize"] }
 fluent-bundle = "0.16"
 hex = "0.4"
 jsonschema = { version = "0.60", default-features = false }

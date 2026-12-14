@@ -38,7 +38,7 @@ zeroize = "1.9"
 [dev-dependencies]
 ads-mask = { version = "0.1.0", path = "../ads-mask" }
 ciborium = "0.2"
-ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "std", "zeroize"] }
+ed25519-dalek = { version = "3.0", default-features = false, features = ["fast", "zeroize"] }
 
 [lints]
 workspace = true
