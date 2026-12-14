@@ -46,7 +46,10 @@ pub use ads_config::{
     ScanPackSnapshot, ScanProfileConfig, ScanSpec, ScanSpecSource, SecretRef, TrustConfig,
     WorkspaceConfig, WorkspaceMode, WorkspacePaths, WorkspaceStore, validate_connection_config,
 };
-pub use ads_detect::{DetectionPlan, PlanOptions, ScanProfile, UserSignature};
+pub use ads_detect::{
+    CandidateBackend, CandidateProgram, CandidateRule, CandidateScratch, DetectionPlan,
+    PlanOptions, ScanProfile, UserSignature,
+};
 pub use ads_export::{ExportFormat, ExportGroupBy, StreamExportFormat, StreamingExportSink};
 pub use ads_flow::{FsDiscoveryConfig, STDIN_SOURCE_URI};
 pub use ads_mask::{MaskConfig, MaskStrategy};

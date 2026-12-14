@@ -3113,3 +3113,158 @@ fn bench_key_file_toml_config_opens_workspace_without_keystore() {
         .expect("open workspace with explicit key_file");
     assert_eq!(ws.key_source(), ads_app::KeySource::ExplicitKeyFile);
 }
+
+#[test]
+fn workspace_open_options_passes_candidate_backends_through_open_and_reloads() {
+    use ads_detect::{
+        CandidateBackend, CandidateProgram, CandidateRule, DetectError, RustCandidateBackend,
+    };
+
+    struct CountingAsciiBackend {
+        claimed_keys: Mutex<Vec<String>>,
+        compile_calls: AtomicUsize,
+    }
+
+    impl CandidateBackend for CountingAsciiBackend {
+        fn backend_id(&self) -> &'static str {
+            "counting-ascii"
+        }
+
+        fn supported_capabilities(&self) -> &[&str] {
+            &[]
+        }
+
+        fn claim_rule(&self, rule: CandidateRule<'_>) -> bool {
+            match rule {
+                CandidateRule::Pack(resolved) => resolved
+                    .detector
+                    .pattern
+                    .as_linear()
+                    .is_some_and(|p| p.as_str().is_ascii() && !p.as_str().contains("\\p{")),
+                CandidateRule::UserRegex(_) => false,
+            }
+        }
+
+        fn compile(
+            &self,
+            rules: &[CandidateRule<'_>],
+        ) -> Result<Box<dyn CandidateProgram>, DetectError> {
+            self.compile_calls.fetch_add(1, Ordering::SeqCst);
+            let mut claimed = self.claimed_keys.lock().expect("lock claimed");
+            for &rule in rules {
+                claimed.push(rule.key().to_owned());
+            }
+            RustCandidateBackend::new().compile(rules)
+        }
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("ws_candidate_backends");
+    let packs_dir = ws_dir.join("packs");
+    let target_dir = tmp.path().join("scan_target");
+    fs::create_dir_all(&packs_dir).expect("mkdir packs");
+    fs::create_dir_all(&target_dir).expect("mkdir target");
+
+    let sk = signing_key(91);
+    let vk_hex = hex::encode(sk.verifying_key().as_bytes());
+    let ascii_det = cbor_detector(
+        "app.ascii_id",
+        "1.0.0",
+        r"APP-[0-9]{4}",
+        "WordAscii",
+        "WordAscii",
+        "high",
+        "Raw",
+    );
+    let cyr_det = cbor_detector(
+        "app.cyr_ref",
+        "1.0.0",
+        r"[\p{Cyrillic}]{4}-[0-9]{4}",
+        "WordUnicode",
+        "WordUnicode",
+        "high",
+        "Raw",
+    );
+    let pack_bytes = build_signed_pack_bytes(
+        &sk,
+        "app.hybrid",
+        "1.0.0",
+        &[ascii_det, cyr_det],
+        &BTreeMap::new(),
+    );
+    let store = WorkspaceStore::portable(&ws_dir);
+    store.init_dirs().expect("init workspace dirs");
+    store
+        .save_trust(&TrustConfig {
+            schema_version: 1,
+            use_builtin_keys: false,
+            trusted_pubkeys: vec![vk_hex],
+        })
+        .expect("save trust");
+    fs::write(store.paths().packs_dir().join("hybrid.adspack"), &pack_bytes)
+        .expect("write adspack");
+    fs::write(target_dir.join("sample.txt"), "APP-4242 дело-7777\n").expect("write target");
+
+    let backend = Arc::new(CountingAsciiBackend {
+        claimed_keys: Mutex::new(Vec::new()),
+        compile_calls: AtomicUsize::new(0),
+    });
+
+    let mut opts = WorkspaceOpenOptions::portable(&ws_dir);
+    opts.pack_discovery.env_packs_dir_override = Some(None);
+    opts.pack_discovery.binary_packs_dir_override = Some(None);
+    opts.candidate_backends = vec![Arc::clone(&backend) as Arc<dyn CandidateBackend>];
+
+    let ws = Workspace::open_with_keystore(opts, Box::new(InMemoryKeystoreBackend::new()))
+        .expect("open workspace with candidate_backends");
+    assert_eq!(ws.candidate_backends().len(), 1);
+    assert_eq!(ws.candidate_backends()[0].backend_id(), "counting-ascii");
+    assert_eq!(backend.compile_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *backend.claimed_keys.lock().expect("lock"),
+        vec![String::from("app.ascii_id")]
+    );
+
+    let outcome = start_scan(
+        &ws,
+        ScanSource::Fs(FsDiscoveryConfig::new(vec![target_dir])),
+        StartScanOptions {
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start scan")
+    .wait()
+    .expect("wait scan");
+    assert_eq!(outcome.final_state, ScanLifecycleState::Completed);
+
+    let ulid = outcome.scan_ulid.as_deref().expect("scan_ulid");
+    let view = ws.scan_view();
+    let objs = view
+        .query_objects(
+            ulid,
+            &ObjectPageRequest {
+                limit: 100,
+                ..ObjectPageRequest::default()
+            },
+        )
+        .expect("query objects");
+    assert_eq!(objs.rows.len(), 1);
+    let findings = view
+        .object_findings(ulid, objs.rows[0].object_id)
+        .expect("query findings");
+    assert_eq!(findings.len(), 2);
+
+    store
+        .save_profile(&ScanProfileConfig {
+            id: String::from("custom"),
+            ..ScanProfileConfig::default()
+        })
+        .expect("save custom profile");
+    ws.reload_packs().expect("reload_packs preserves backends");
+    assert_eq!(backend.compile_calls.load(Ordering::SeqCst), 2);
+    ws.reload_profile("custom")
+        .expect("reload_profile preserves backends");
+    assert_eq!(backend.compile_calls.load(Ordering::SeqCst), 3);
+}

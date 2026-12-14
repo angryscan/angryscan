@@ -1,11 +1,13 @@
 //! Core synchronous detection contracts (`Engine`, `Program`, `Scratch`) and scan DTOs.
 
+use std::any::Any;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-pub use ads_engine_rust::UserSigBoundary;
+pub use ads_engine_rust::{CandidateSpan, ScanWindowContext, UserSigBoundary};
 use ads_mask::MaskConfig;
-use ads_pack::{OverlayDiagnostic, Pack, PackSourceKind};
+use ads_pack::{OverlayDiagnostic, Pack, PackSourceKind, ResolvedDetector};
+use ads_pattern::{BoundaryRule, BoundarySpec, LinearPattern, PatternError};
 use ads_types::{DetectorId, FindingFlags, PluginFaultSummary, Severity, StreamOverlapWindow};
 use ads_validate::{CustomValidator, ValidatorStrength};
 
@@ -37,6 +39,146 @@ pub struct UserSignature {
     pub case_insensitive: bool,
     /// Default masking configuration for findings produced by this signature.
     pub mask_default: MaskConfig,
+}
+
+/// Dynamic user-supplied linear regex rule compiled into a [`Program`] without an `.adspack`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserRegexRule {
+    /// Unique canonical key (must be non-empty and not collide with pack or other user keys).
+    pub key: String,
+    /// Linear `Pattern IR` source string to match.
+    pub pattern: String,
+    /// Finding severity level.
+    pub severity: Severity,
+    /// Word/substring boundary requirement around matched spans.
+    pub boundary_mode: UserSigBoundary,
+    /// Enables ASCII case-folding (`(?i:...)` + `Normalizer::AsciiLower`) during matching.
+    pub case_insensitive: bool,
+    /// Default masking configuration for findings produced by this rule.
+    pub mask_default: MaskConfig,
+}
+
+/// Compiled, validated representation of a [`UserRegexRule`] with parsed [`LinearPattern`] and [`BoundaryRule`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledUserRegex {
+    /// Original user regex rule definition.
+    pub rule: UserRegexRule,
+    /// Parsed linear pattern IR/NFA.
+    pub pattern: LinearPattern,
+    /// Effective boundary rule derived from `rule.boundary_mode`.
+    pub boundary: BoundaryRule,
+}
+
+impl CompiledUserRegex {
+    /// Compiles a [`UserRegexRule`] via [`LinearPattern::parse`], wrapping with `(?i:...)`
+    /// when `rule.case_insensitive` is `true`, and resolving `rule.boundary_mode`.
+    pub fn compile(rule: UserRegexRule) -> Result<Self, PatternError> {
+        let parsed = LinearPattern::parse(&rule.pattern)?;
+        let pattern = if rule.case_insensitive {
+            let wrapped = format!("(?i:{})", rule.pattern);
+            LinearPattern::parse(&wrapped)?
+        } else {
+            parsed
+        };
+        let boundary = user_sig_boundary_rule(rule.boundary_mode);
+        Ok(Self {
+            rule,
+            pattern,
+            boundary,
+        })
+    }
+}
+
+#[must_use]
+pub(crate) const fn user_sig_boundary_rule(mode: UserSigBoundary) -> BoundaryRule {
+    match mode {
+        UserSigBoundary::Substring => BoundaryRule::new(BoundarySpec::None, BoundarySpec::None),
+        UserSigBoundary::WordPrefix => {
+            BoundaryRule::new(BoundarySpec::WordUnicode, BoundarySpec::None)
+        }
+        UserSigBoundary::WholeWord => {
+            BoundaryRule::new(BoundarySpec::WordUnicode, BoundarySpec::WordUnicode)
+        }
+    }
+}
+
+/// Rule descriptor passed to [`CandidateBackend::claim_rule`] and [`CandidateBackend::compile`].
+#[derive(Debug, Clone, Copy)]
+pub enum CandidateRule<'a> {
+    /// Detector definition resolved from an `.adspack` catalog.
+    Pack(&'a ResolvedDetector),
+    /// In-app linear user regex rule without `.adspack` packaging.
+    UserRegex(&'a CompiledUserRegex),
+}
+
+impl CandidateRule<'_> {
+    /// Returns the canonical detector key for this rule.
+    #[must_use]
+    pub fn key(&self) -> &str {
+        match self {
+            Self::Pack(resolved) => &resolved.detector.key,
+            Self::UserRegex(compiled) => &compiled.rule.key,
+        }
+    }
+
+    /// Returns the boundary rule enforced around matched candidate spans.
+    #[must_use]
+    pub fn boundary(&self) -> &BoundaryRule {
+        match self {
+            Self::Pack(resolved) => &resolved.detector.boundary,
+            Self::UserRegex(compiled) => &compiled.boundary,
+        }
+    }
+}
+
+/// Per-worker mutable scratch buffers (`Send`) owned by a compiled [`CandidateProgram`].
+pub trait CandidateScratch: Send {
+    /// Returns the current or estimated working-buffer byte footprint for [`ScratchBudget`] accounting.
+    fn memory_bytes(&self) -> usize;
+
+    /// Clears transient per-scan buffers without releasing reusable scratch capacity.
+    fn reset(&mut self) {}
+
+    /// Safe downcast hook returning `Some(self)` as `&mut dyn Any` for concrete
+    /// [`CandidateProgram::scan_window`] implementations under `#![forbid(unsafe_code)]`.
+    fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
+        None
+    }
+}
+
+/// Compiled, immutable, thread-safe linear candidate matcher program (`Send + Sync`).
+pub trait CandidateProgram: Send + Sync {
+    /// Allocates a per-worker mutable [`CandidateScratch`] constrained by `budget`.
+    fn new_scratch(&self, budget: ScratchBudget) -> Result<Box<dyn CandidateScratch>, DetectError>;
+
+    /// Returns the estimated per-worker scratch footprint in bytes.
+    fn scratch_bytes(&self) -> usize;
+
+    /// Scans `ctx` and appends `(rule_index, start, end)` candidate spans into `out`.
+    ///
+    /// `rule_index` MUST index into the `rules` slice passed to [`CandidateBackend::compile`].
+    fn scan_window(
+        &self,
+        scratch: &mut dyn CandidateScratch,
+        ctx: &ScanWindowContext<'_>,
+        out: &mut Vec<CandidateSpan>,
+    ) -> Result<(), DetectError>;
+}
+
+/// Pluggable synchronous linear candidate detection backend (`Send + Sync`, `0 tokio`, `0 rayon`, `0 JIT`).
+pub trait CandidateBackend: Send + Sync {
+    /// Canonical identifier for this backend (e.g. `"rust"`, `"vectorscan"`).
+    fn backend_id(&self) -> &str;
+
+    /// Capability tags advertised by this backend (never `"pcre2"` for linear backends).
+    fn supported_capabilities(&self) -> &[&str];
+
+    /// Returns `true` if this backend claims ownership of `rule` during hybrid plan partitioning.
+    fn claim_rule(&self, rule: CandidateRule<'_>) -> bool;
+
+    /// Compiles the claimed `rules` slice into a thread-safe [`CandidateProgram`].
+    fn compile(&self, rules: &[CandidateRule<'_>])
+    -> Result<Box<dyn CandidateProgram>, DetectError>;
 }
 
 /// Filtering and dynamic signature options applied during plan compilation.

@@ -11,7 +11,7 @@ use ads_config::{
     PackDiscoveryOptions, PackDiscoveryOrigin, PackLoadWarning, ScanPackSnapshot,
     ScanProfileConfig, WorkspaceConfig, WorkspaceMode, WorkspacePaths, WorkspaceStore,
 };
-use ads_detect::{DetectionPlan, PlanOptions, ScanProfile};
+use ads_detect::{CandidateBackend, DetectionPlan, PlanOptions, ScanProfile};
 use ads_mem::MemoryGovernor;
 use ads_pack::{Pack, PackSourceKind};
 use ads_reveal::{
@@ -83,6 +83,8 @@ pub struct WorkspaceOpenOptions {
     pub host_capabilities: BTreeSet<String>,
     /// Optional injected OS keystore backend (defaults to [`ads_reveal::SystemKeystoreBackend`]).
     pub keystore_backend: Option<Box<dyn OsKeystoreBackend>>,
+    /// Optional external linear [`CandidateBackend`]s evaluated before pure-Rust fallback.
+    pub candidate_backends: Vec<Arc<dyn CandidateBackend>>,
     /// Whether to ensure workspace directories exist on open.
     pub init_dirs: bool,
 }
@@ -99,6 +101,7 @@ impl Default for WorkspaceOpenOptions {
             profile_selector: None,
             host_capabilities: BTreeSet::new(),
             keystore_backend: None,
+            candidate_backends: Vec::new(),
             init_dirs: false,
         }
     }
@@ -106,6 +109,11 @@ impl Default for WorkspaceOpenOptions {
 
 impl fmt::Debug for WorkspaceOpenOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let backend_ids: Vec<&str> = self
+            .candidate_backends
+            .iter()
+            .map(|b| b.backend_id())
+            .collect();
         f.debug_struct("WorkspaceOpenOptions")
             .field("mode", &self.mode)
             .field("locale_override", &self.locale_override)
@@ -114,6 +122,7 @@ impl fmt::Debug for WorkspaceOpenOptions {
             .field("profile_selector", &self.profile_selector)
             .field("host_capabilities", &self.host_capabilities)
             .field("has_custom_keystore", &self.keystore_backend.is_some())
+            .field("candidate_backends", &backend_ids)
             .field("init_dirs", &self.init_dirs)
             .finish()
     }
@@ -181,6 +190,7 @@ pub struct Workspace {
     key_source: KeySource,
     key_warning: Option<KeyProviderWarning>,
     host_capabilities: BTreeSet<String>,
+    candidate_backends: Arc<[Arc<dyn CandidateBackend>]>,
     pack_discovery: RwLock<PackDiscoveryOptions>,
     plan_swap: Arc<ArcSwap<DetectionPlan>>,
     state_swap: Arc<ArcSwap<LoadedPlanState>>,
@@ -196,6 +206,7 @@ impl fmt::Debug for Workspace {
             .field("key_source", &self.key_source)
             .field("key_warning", &self.key_warning)
             .field("packs_count", &state.packs.len())
+            .field("candidate_backends_count", &self.candidate_backends.len())
             .field("untrusted_packs_allowed", &state.untrusted_packs_allowed)
             .field("untrusted_pack_ids", &state.untrusted_pack_ids)
             .field("profile_id", &state.profile.id)
@@ -247,10 +258,13 @@ impl Workspace {
             &config.default_scan_profile,
         )?;
 
+        let candidate_backends: Arc<[Arc<dyn CandidateBackend>]> =
+            Arc::from(options.candidate_backends);
         let state = compile_plan_and_state(
             &store,
             &options.pack_discovery,
             &options.host_capabilities,
+            &candidate_backends,
             profile,
         )?;
         let plan_swap = Arc::new(ArcSwap::from(Arc::clone(&state.plan)));
@@ -268,11 +282,18 @@ impl Workspace {
             key_source,
             key_warning,
             host_capabilities: options.host_capabilities,
+            candidate_backends,
             pack_discovery: RwLock::new(options.pack_discovery),
             plan_swap,
             state_swap: Arc::new(ArcSwap::from_pointee(state)),
             reload_lock: Mutex::new(()),
         })
+    }
+
+    /// Returns the immutable slice of custom [`CandidateBackend`]s registered on this workspace.
+    #[must_use]
+    pub fn candidate_backends(&self) -> &[Arc<dyn CandidateBackend>] {
+        &self.candidate_backends
     }
 
     /// Returns the underlying [`WorkspaceStore`].
@@ -447,6 +468,7 @@ impl Workspace {
             current.untrusted_pack_ids.clone(),
             current.warnings.clone(),
             &self.host_capabilities,
+            &self.candidate_backends,
             profile,
         )?;
         let next_state = Arc::new(state);
@@ -461,8 +483,13 @@ impl Workspace {
         discovery: &PackDiscoveryOptions,
         profile: ScanProfileConfig,
     ) -> Result<Arc<LoadedPlanState>, AppError> {
-        let state =
-            compile_plan_and_state(&self.store, discovery, &self.host_capabilities, profile)?;
+        let state = compile_plan_and_state(
+            &self.store,
+            discovery,
+            &self.host_capabilities,
+            &self.candidate_backends,
+            profile,
+        )?;
         let next_state = Arc::new(state);
         let next_plan = Arc::clone(&next_state.plan);
         self.state_swap.store(Arc::clone(&next_state));
@@ -547,6 +574,7 @@ fn compile_plan_and_state(
     store: &WorkspaceStore,
     discovery: &PackDiscoveryOptions,
     host_capabilities: &BTreeSet<String>,
+    candidate_backends: &[Arc<dyn CandidateBackend>],
     profile: ScanProfileConfig,
 ) -> Result<LoadedPlanState, AppError> {
     let LoadedPacks {
@@ -568,6 +596,7 @@ fn compile_plan_and_state(
         untrusted_pack_ids,
         warnings,
         host_capabilities,
+        candidate_backends,
         profile,
     )
 }
@@ -581,6 +610,7 @@ fn build_plan_from_shared_packs(
     untrusted_pack_ids: Vec<String>,
     warnings: Vec<PackLoadWarning>,
     host_capabilities: &BTreeSet<String>,
+    candidate_backends: &[Arc<dyn CandidateBackend>],
     profile: ScanProfileConfig,
 ) -> Result<LoadedPlanState, AppError> {
     let sources: Vec<(PackSourceKind, Arc<Pack>)> = shared_packs
@@ -590,10 +620,11 @@ fn build_plan_from_shared_packs(
 
     let plan_options = plan_options_for_sources(&profile, &sources, host_capabilities)?;
     let scan_profile: ScanProfile = profile.scan_profile.into();
-    let plan = Arc::new(DetectionPlan::from_sources_with_options(
+    let plan = Arc::new(DetectionPlan::from_sources_with_backends(
         sources,
         host_capabilities,
         &plan_options,
+        candidate_backends,
     )?);
     let plan_fingerprint = compute_profile_plan_fingerprint(&plan, &plan_options, &profile);
     let packs_snapshot = build_packs_snapshot(&shared_packs, &source_paths);

@@ -8,13 +8,15 @@ mod plan;
 mod plan_common;
 pub mod reference;
 pub mod resolver;
+mod rust_backend;
 pub mod scorer;
 mod text;
 
 pub use contracts::{
-    Engine, Finding, FlushedStreamComponents, PlanOptions, Program, RecordField, ScanOutput,
-    ScanProfile, Scratch, StreamFinding, UserSigBoundary, UserSignature, WindowScanOutput,
-    WindowSlice,
+    CandidateBackend, CandidateProgram, CandidateRule, CandidateScratch, CandidateSpan,
+    CompiledUserRegex, Engine, Finding, FlushedStreamComponents, PlanOptions, Program, RecordField,
+    ScanOutput, ScanProfile, ScanWindowContext, Scratch, StreamFinding, UserRegexRule,
+    UserSigBoundary, UserSignature, WindowScanOutput, WindowSlice,
 };
 pub use error::{ADS_SCRATCH_MIN_BYTES, DEFAULT_SCRATCH_MAX_BYTES, DetectError, ScratchBudget};
 pub use plan::{
@@ -25,3 +27,4 @@ pub use plan::{
 pub use plan_common::filter_pure_rust_capabilities;
 pub use reference::{ReferenceEngine, ReferencePlan, ReferenceScratch};
 pub use resolver::{StreamCandidate, resolve_closed_stream_components_before};
+pub use rust_backend::RustCandidateBackend;

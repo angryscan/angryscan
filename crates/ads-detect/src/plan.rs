@@ -1,8 +1,9 @@
 //! Production synchronous detection coordinator (`RustEngine`, `DetectionPlan`,
-//! `DetectionScratch`) backed by `ads-engine-rust`.
+//! `DetectionScratch`) backed by `ads-engine-rust` and optional [`CandidateBackend`]s.
 
 use std::cell::Cell;
 use std::collections::BTreeSet;
+use std::fmt;
 use std::marker::PhantomData;
 use std::mem::size_of;
 use std::ops::Range;
@@ -10,17 +11,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ads_engine_rust::{
-    CandidateSpan, EngineProgram, EngineScratch, RuleInput, ScanWindowContext, UserSignatureInput,
+    CandidateSpan, EngineProgram, EngineScratch, ScanWindowContext, UserSignatureInput,
 };
 use ads_pack::{OverlayDiagnostic, Pack, PackSourceKind, ResolvedCatalog, ResolvedDetector};
 use ads_types::{DetectorId, FindingFlags, split_utf8_overlap_windows};
 use ads_validate::{CustomValidator, ValidatorStrength, Verdict, validate_chain};
 
 use crate::contracts::{
-    Engine, PlanOptions, Program, RecordField, ScanOutput, ScanProfile, Scratch, UserSignature,
-    WindowScanOutput, WindowSlice,
+    CandidateBackend, CandidateProgram, CandidateRule, CandidateScratch, Engine, PlanOptions,
+    Program, RecordField, ScanOutput, ScanProfile, Scratch, UserSignature, WindowScanOutput,
+    WindowSlice,
 };
-use crate::error::{DetectError, ScratchBudget};
+use crate::error::{ADS_SCRATCH_MIN_BYTES, DetectError, ScratchBudget};
+use crate::rust_backend::compile_engine_program;
 use crate::plan_common::{
     FaultTracker, PhaseCandidate, RecordPhaseBuffers, RecordScanDriver, ResolvedPlanInputs,
     bill_bytes, build_plan_inputs, build_plan_inputs_from_catalog, compute_shared_buffer_bytes,
@@ -37,15 +40,34 @@ use crate::text::fold_lowercase_into;
 
 static NEXT_PLAN_ID: AtomicU64 = AtomicU64::new(1);
 
+struct CompiledExternalBackend {
+    backend_id: String,
+    program: Box<dyn CandidateProgram>,
+    rule_to_plan: Vec<usize>,
+}
+
+impl fmt::Debug for CompiledExternalBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompiledExternalBackend")
+            .field("backend_id", &self.backend_id)
+            .field("claimed_rules", &self.rule_to_plan.len())
+            .field("scratch_bytes", &self.program.scratch_bytes())
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug)]
 struct DetectionPlanInner {
     plan_id: u64,
     inputs: ResolvedPlanInputs,
     engine_program: EngineProgram,
+    rust_rule_to_plan: Vec<usize>,
+    external_backends: Vec<CompiledExternalBackend>,
     context_scorer: ContextScorer,
 }
 
-/// Immutable compiled production detection plan (`Send + Sync`) backed by `ads-engine-rust`.
+/// Immutable compiled production detection plan (`Send + Sync`) backed by `ads-engine-rust`
+/// and optional external [`CandidateBackend`]s.
 #[derive(Debug, Clone)]
 pub struct DetectionPlan {
     inner: Arc<DetectionPlanInner>,
@@ -81,27 +103,75 @@ impl DetectionPlan {
     where
         I: IntoIterator<Item = (PackSourceKind, Arc<Pack>)>,
     {
+        Self::from_sources_with_backends(sources, host_capabilities, options, &[])
+    }
+
+    /// Compiles a [`DetectionPlan`] across `sources` with [`PlanOptions`] and external
+    /// [`CandidateBackend`]s using first-claim hybrid rule partitioning and pure-Rust fallback.
+    pub fn from_sources_with_backends<I>(
+        sources: I,
+        host_capabilities: &BTreeSet<String>,
+        options: &PlanOptions,
+        backends: &[Arc<dyn CandidateBackend>],
+    ) -> Result<Self, DetectError>
+    where
+        I: IntoIterator<Item = (PackSourceKind, Arc<Pack>)>,
+    {
         let owned: Vec<(PackSourceKind, Arc<Pack>)> = sources.into_iter().collect();
         let inputs = build_plan_inputs(&owned, host_capabilities, options)?;
-        Self::from_inputs(inputs)
+        Self::from_inputs_with_backends(inputs, backends)
     }
 
     /// Wraps a pre-resolved [`Arc<ResolvedCatalog>`] into a [`DetectionPlan`].
     #[allow(clippy::needless_pass_by_value)]
     pub fn from_catalog(catalog: Arc<ResolvedCatalog>) -> Result<Self, DetectError> {
-        let inputs = build_plan_inputs_from_catalog(&catalog)?;
-        Self::from_inputs(inputs)
+        Self::from_catalog_with_backends(catalog, &[])
     }
 
-    fn from_inputs(inputs: ResolvedPlanInputs) -> Result<Self, DetectError> {
-        let rules: Vec<RuleInput<'_>> = inputs
-            .detectors
-            .iter()
-            .map(|r| RuleInput {
-                detector: &r.detector,
-                dictionaries: r.dictionaries(),
-            })
-            .collect();
+    /// Wraps a pre-resolved [`Arc<ResolvedCatalog>`] into a [`DetectionPlan`] with external
+    /// [`CandidateBackend`]s using first-claim hybrid rule partitioning and pure-Rust fallback.
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn from_catalog_with_backends(
+        catalog: Arc<ResolvedCatalog>,
+        backends: &[Arc<dyn CandidateBackend>],
+    ) -> Result<Self, DetectError> {
+        let inputs = build_plan_inputs_from_catalog(&catalog)?;
+        Self::from_inputs_with_backends(inputs, backends)
+    }
+
+    fn from_inputs_with_backends(
+        inputs: ResolvedPlanInputs,
+        backends: &[Arc<dyn CandidateBackend>],
+    ) -> Result<Self, DetectError> {
+        let mut ext_buckets: Vec<Vec<(usize, CandidateRule<'_>)>> = vec![Vec::new(); backends.len()];
+        let mut rust_rules: Vec<CandidateRule<'_>> = Vec::new();
+        let mut rust_rule_to_plan: Vec<usize> = Vec::new();
+
+        for (plan_idx, resolved) in inputs.detectors.iter().enumerate() {
+            let rule = CandidateRule::Pack(resolved);
+            if let Some(b_idx) = backends.iter().position(|b| b.claim_rule(rule)) {
+                ext_buckets[b_idx].push((plan_idx, rule));
+            } else {
+                rust_rule_to_plan.push(plan_idx);
+                rust_rules.push(rule);
+            }
+        }
+
+        let mut external_backends = Vec::new();
+        for (b_idx, bucket) in ext_buckets.into_iter().enumerate() {
+            if bucket.is_empty() {
+                continue;
+            }
+            let rule_to_plan: Vec<usize> = bucket.iter().map(|(idx, _)| *idx).collect();
+            let claimed: Vec<CandidateRule<'_>> = bucket.into_iter().map(|(_, r)| r).collect();
+            let program = backends[b_idx].compile(&claimed)?;
+            external_backends.push(CompiledExternalBackend {
+                backend_id: backends[b_idx].backend_id().to_owned(),
+                program,
+                rule_to_plan,
+            });
+        }
+
         let user_sigs: Vec<UserSignatureInput<'_>> = inputs
             .user_signatures
             .iter()
@@ -112,7 +182,7 @@ impl DetectionPlan {
             })
             .collect();
 
-        let engine_program = EngineProgram::compile(&rules, &user_sigs)?;
+        let engine_program = compile_engine_program(&rust_rules, &user_sigs)?;
         let context_scorer =
             ContextScorer::build(&inputs.detectors).map_err(DetectError::InvalidArgument)?;
         let plan_id = NEXT_PLAN_ID.fetch_add(1, Ordering::Relaxed);
@@ -122,9 +192,16 @@ impl DetectionPlan {
                 plan_id,
                 inputs,
                 engine_program,
+                rust_rule_to_plan,
+                external_backends,
                 context_scorer,
             }),
         })
+    }
+
+    /// Allocates a new [`DetectionScratch`] bound to this plan under `budget`.
+    pub fn new_scratch(&self, budget: ScratchBudget) -> Result<DetectionScratch, DetectError> {
+        DetectionScratch::new(self, budget)
     }
 
     /// Returns the unique runtime identifier of this plan.
@@ -232,11 +309,13 @@ impl Program for DetectionPlan {
 }
 
 /// Per-worker mutable scratch buffers (`!Sync`), bound to a single [`DetectionPlan`].
-#[derive(Debug)]
 pub struct DetectionScratch {
     plan_id: u64,
     budget: ScratchBudget,
     engine_scratch: EngineScratch,
+    external_scratches: Vec<Box<dyn CandidateScratch>>,
+    ext_raw_buf: Vec<CandidateSpan>,
+    merged_candidates: Vec<CandidateSpan>,
     ctx_lower_buf: Vec<u8>,
     candidates: Vec<Candidate>,
     accepted_spans: Vec<(usize, usize)>,
@@ -245,16 +324,90 @@ pub struct DetectionScratch {
     _not_sync: PhantomData<Cell<()>>,
 }
 
+impl fmt::Debug for DetectionScratch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DetectionScratch")
+            .field("plan_id", &self.plan_id)
+            .field("budget", &self.budget)
+            .field("peak_bytes", &self.peak_bytes)
+            .field("external_backends", &self.external_scratches.len())
+            .finish_non_exhaustive()
+    }
+}
+
+fn sum_external_scratch_bytes(scratches: &[Box<dyn CandidateScratch>]) -> usize {
+    scratches
+        .iter()
+        .fold(0usize, |acc, s| acc.saturating_add(s.memory_bytes()))
+}
+
+fn external_used_bytes_from(
+    scratches: &[Box<dyn CandidateScratch>],
+    ext_raw_buf: &[CandidateSpan],
+    merged_candidates: &[CandidateSpan],
+) -> usize {
+    sum_external_scratch_bytes(scratches)
+        .saturating_add(ext_raw_buf.len().saturating_mul(size_of::<CandidateSpan>()))
+        .saturating_add(
+            merged_candidates
+                .len()
+                .saturating_mul(size_of::<CandidateSpan>()),
+        )
+}
+
 impl DetectionScratch {
     /// Creates a new [`DetectionScratch`] bound to `plan` and validated against `budget`.
     pub fn new(plan: &DetectionPlan, budget: ScratchBudget) -> Result<Self, DetectError> {
         let validated = ScratchBudget::new(budget.max_bytes)?;
-        let engine_scratch = EngineScratch::new(&plan.inner.engine_program, validated.max_bytes)?;
-        let peak_bytes = engine_scratch.peak_bytes();
+        let mut external_scratches = Vec::with_capacity(plan.inner.external_backends.len());
+        let mut ext_bytes = 0usize;
+        for ext in &plan.inner.external_backends {
+            let remaining_budget = ScratchBudget::new(
+                validated
+                    .max_bytes
+                    .saturating_sub(ext_bytes)
+                    .max(ADS_SCRATCH_MIN_BYTES),
+            )?;
+            let scratch = ext.program.new_scratch(remaining_budget)?;
+            ext_bytes = ext_bytes.saturating_add(scratch.memory_bytes());
+            if ext_bytes > validated.max_bytes {
+                return Err(DetectError::ScratchLimitExceeded {
+                    used_or_requested: ext_bytes,
+                    limit: validated.max_bytes,
+                });
+            }
+            external_scratches.push(scratch);
+        }
+
+        let remaining_for_rust = validated
+            .max_bytes
+            .saturating_sub(ext_bytes)
+            .max(ADS_SCRATCH_MIN_BYTES);
+        let engine_scratch = EngineScratch::new(&plan.inner.engine_program, remaining_for_rust)?;
+        let initial_used = engine_scratch
+            .current_used_bytes()
+            .saturating_add(ext_bytes);
+        if initial_used > validated.max_bytes {
+            return Err(DetectError::ScratchLimitExceeded {
+                used_or_requested: initial_used,
+                limit: validated.max_bytes,
+            });
+        }
+        let peak_bytes = engine_scratch.peak_bytes().saturating_add(ext_bytes);
+        if peak_bytes > validated.max_bytes {
+            return Err(DetectError::ScratchLimitExceeded {
+                used_or_requested: peak_bytes,
+                limit: validated.max_bytes,
+            });
+        }
+
         Ok(Self {
             plan_id: plan.plan_id(),
             budget: validated,
             engine_scratch,
+            external_scratches,
+            ext_raw_buf: Vec::new(),
+            merged_candidates: Vec::new(),
             ctx_lower_buf: Vec::new(),
             candidates: Vec::new(),
             accepted_spans: Vec::new(),
@@ -282,6 +435,24 @@ impl DetectionScratch {
         self.peak_bytes
     }
 
+    /// Returns the current live working-buffer byte usage across all active backends and buffers.
+    #[must_use]
+    pub fn memory_bytes(&self) -> usize {
+        self.engine_scratch
+            .current_used_bytes()
+            .saturating_add(external_used_bytes_from(
+                &self.external_scratches,
+                &self.ext_raw_buf,
+                &self.merged_candidates,
+            ))
+            .saturating_add(compute_shared_buffer_bytes(
+                &self.phase_bufs,
+                &self.candidates,
+                &self.accepted_spans,
+                self.ctx_lower_buf.capacity(),
+            ))
+    }
+
     /// Returns how many times `hybrid::dfa::DFA` fell back due to `MatchErrorKind::GaveUp`.
     #[must_use]
     pub const fn hybrid_gave_up_count(&self) -> u64 {
@@ -292,12 +463,17 @@ impl DetectionScratch {
     /// that fits within the configured scratch budget.
     pub fn reset(&mut self) {
         self.engine_scratch.reset();
+        for ext_scratch in &mut self.external_scratches {
+            ext_scratch.reset();
+        }
+        self.ext_raw_buf.clear();
+        self.merged_candidates.clear();
         self.ctx_lower_buf.clear();
-        release_ctx_buf_if_over_budget(
-            &mut self.ctx_lower_buf,
-            self.engine_scratch.current_used_bytes(),
-            self.budget,
-        );
+        let base_used = self
+            .engine_scratch
+            .current_used_bytes()
+            .saturating_add(sum_external_scratch_bytes(&self.external_scratches));
+        release_ctx_buf_if_over_budget(&mut self.ctx_lower_buf, base_used, self.budget);
         self.candidates.clear();
         self.accepted_spans.clear();
         self.phase_bufs.clear();
@@ -314,15 +490,20 @@ impl DetectionScratch {
     }
 
     fn charge_working_bytes(&mut self, extra_bytes: usize) -> Result<(), DetectError> {
-        let used_without_ctx =
-            self.engine_scratch
-                .current_used_bytes()
-                .saturating_add(compute_shared_buffer_bytes(
-                    &self.phase_bufs,
-                    &self.candidates,
-                    &self.accepted_spans,
-                    extra_bytes,
-                ));
+        let used_without_ctx = self
+            .engine_scratch
+            .current_used_bytes()
+            .saturating_add(external_used_bytes_from(
+                &self.external_scratches,
+                &self.ext_raw_buf,
+                &self.merged_candidates,
+            ))
+            .saturating_add(compute_shared_buffer_bytes(
+                &self.phase_bufs,
+                &self.candidates,
+                &self.accepted_spans,
+                extra_bytes,
+            ));
         bill_with_idle_ctx_buf(
             self.budget,
             &mut self.peak_bytes,
@@ -686,6 +867,156 @@ fn eval_candidate_span(
     }))
 }
 
+#[inline]
+#[must_use]
+fn contains_match_start(ctx: &ScanWindowContext<'_>, val_start: usize, val_end: usize) -> bool {
+    if val_start >= ctx.core_range.start && val_start < ctx.core_range.end {
+        return true;
+    }
+    val_start == val_end
+        && val_start == ctx.text.len()
+        && ctx.is_eof
+        && ctx.core_range.end == ctx.text.len()
+}
+
+fn append_validated_external_spans(
+    plan: &DetectionPlan,
+    ext: &CompiledExternalBackend,
+    win_ctx: &ScanWindowContext<'_>,
+    raw_spans: &[CandidateSpan],
+    merged_candidates: &mut Vec<CandidateSpan>,
+) -> Result<(), DetectError> {
+    for &raw in raw_spans {
+        let Some(&plan_rule_idx) = ext.rule_to_plan.get(raw.rule_index) else {
+            return Err(DetectError::InvalidArgument(format!(
+                "backend '{}' emitted out-of-range rule_index {} (claimed {})",
+                ext.backend_id,
+                raw.rule_index,
+                ext.rule_to_plan.len()
+            )));
+        };
+        if raw.start > raw.end
+            || raw.end > win_ctx.text.len()
+            || !win_ctx.text.is_char_boundary(raw.start)
+            || !win_ctx.text.is_char_boundary(raw.end)
+        {
+            return Err(DetectError::InvalidArgument(format!(
+                "backend '{}' emitted invalid UTF-8 span {}..{} for text len {}",
+                ext.backend_id,
+                raw.start,
+                raw.end,
+                win_ctx.text.len()
+            )));
+        }
+        if !contains_match_start(win_ctx, raw.start, raw.end) {
+            continue;
+        }
+        if !plan.inner.inputs.detectors[plan_rule_idx]
+            .detector
+            .boundary
+            .check_boundaries(
+                win_ctx.text,
+                raw.start,
+                raw.end,
+                win_ctx.is_bof,
+                win_ctx.is_eof,
+            )
+        {
+            continue;
+        }
+        merged_candidates.push(CandidateSpan {
+            rule_index: plan_rule_idx,
+            start: raw.start,
+            end: raw.end,
+        });
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_backends_for_window(
+    plan: &DetectionPlan,
+    engine_scratch: &mut EngineScratch,
+    external_scratches: &mut [Box<dyn CandidateScratch>],
+    ext_raw_buf: &mut Vec<CandidateSpan>,
+    merged_candidates: &mut Vec<CandidateSpan>,
+    win_ctx: &ScanWindowContext<'_>,
+    budget: ScratchBudget,
+    peak_bytes: &mut usize,
+    ctx_lower_buf: &mut Vec<u8>,
+    shared_bytes: usize,
+) -> Result<(usize, bool), DetectError> {
+    plan.inner
+        .engine_program
+        .scan_window(engine_scratch, win_ctx)?;
+
+    if plan.inner.external_backends.is_empty() {
+        let used_without_ctx = engine_scratch
+            .window_peak_bytes()
+            .saturating_add(shared_bytes);
+        bill_with_idle_ctx_buf(budget, peak_bytes, ctx_lower_buf, used_without_ctx)?;
+        return Ok((engine_scratch.current_used_bytes(), false));
+    }
+
+    merged_candidates.clear();
+    let rust_det_count = plan.inner.rust_rule_to_plan.len();
+    let pack_count = plan.inner.inputs.detectors.len();
+    for &span in engine_scratch.candidates() {
+        let plan_rule_idx = if span.rule_index < rust_det_count {
+            plan.inner.rust_rule_to_plan[span.rule_index]
+        } else {
+            pack_count + (span.rule_index - rust_det_count)
+        };
+        merged_candidates.push(CandidateSpan {
+            rule_index: plan_rule_idx,
+            start: span.start,
+            end: span.end,
+        });
+    }
+
+    for (idx, ext) in plan.inner.external_backends.iter().enumerate() {
+        {
+            let ext_scratch = &mut external_scratches[idx];
+            ext_scratch.reset();
+            ext_raw_buf.clear();
+            ext.program
+                .scan_window(ext_scratch.as_mut(), win_ctx, ext_raw_buf)?;
+        }
+
+        append_validated_external_spans(plan, ext, win_ctx, ext_raw_buf, merged_candidates)?;
+
+        let used_during_ext = engine_scratch
+            .window_peak_bytes()
+            .saturating_add(external_used_bytes_from(
+                external_scratches,
+                ext_raw_buf,
+                merged_candidates,
+            ))
+            .saturating_add(shared_bytes);
+        bill_with_idle_ctx_buf(budget, peak_bytes, ctx_lower_buf, used_during_ext)?;
+
+        ext_raw_buf.clear();
+        external_scratches[idx].reset();
+    }
+
+    merged_candidates.sort_unstable();
+    merged_candidates.dedup();
+
+    let ext_live = external_used_bytes_from(external_scratches, ext_raw_buf, merged_candidates);
+    let used_without_ctx = engine_scratch
+        .window_peak_bytes()
+        .saturating_add(ext_live)
+        .saturating_add(shared_bytes);
+    bill_with_idle_ctx_buf(budget, peak_bytes, ctx_lower_buf, used_without_ctx)?;
+
+    Ok((
+        engine_scratch
+            .current_used_bytes()
+            .saturating_add(ext_live),
+        true,
+    ))
+}
+
 #[allow(clippy::too_many_arguments, clippy::similar_names)]
 fn collect_window_text_candidates(
     plan: &DetectionPlan,
@@ -706,23 +1037,24 @@ fn collect_window_text_candidates(
         is_cell: false,
     };
 
-    plan.inner
-        .engine_program
-        .scan_window(&mut scratch.engine_scratch, &win_ctx)?;
-    let engine_window_peak = scratch.engine_scratch.window_peak_bytes();
-    let used_without_ctx = engine_window_peak.saturating_add(compute_shared_buffer_bytes(
+    let shared_bytes = compute_shared_buffer_bytes(
         &scratch.phase_bufs,
         &scratch.candidates,
         &scratch.accepted_spans,
         0,
-    ));
-    bill_with_idle_ctx_buf(
+    );
+    let (engine_live, use_merged) = scan_backends_for_window(
+        plan,
+        &mut scratch.engine_scratch,
+        &mut scratch.external_scratches,
+        &mut scratch.ext_raw_buf,
+        &mut scratch.merged_candidates,
+        &win_ctx,
         scratch.budget,
         &mut scratch.peak_bytes,
         &mut scratch.ctx_lower_buf,
-        used_without_ctx,
+        shared_bytes,
     )?;
-    let engine_live = scratch.engine_scratch.current_used_bytes();
 
     let eval = WindowEvalCtx {
         plan,
@@ -737,9 +1069,17 @@ fn collect_window_text_candidates(
         tracker,
     };
 
-    let raw_len = scratch.engine_scratch.candidates().len();
+    let raw_len = if use_merged {
+        scratch.merged_candidates.len()
+    } else {
+        scratch.engine_scratch.candidates().len()
+    };
     for i in 0..raw_len {
-        let raw = scratch.engine_scratch.candidates()[i];
+        let raw = if use_merged {
+            scratch.merged_candidates[i]
+        } else {
+            scratch.engine_scratch.candidates()[i]
+        };
         let base_other = compute_shared_buffer_bytes(
             &scratch.phase_bufs,
             &scratch.candidates,
@@ -827,6 +1167,9 @@ pub fn scan_record(
 struct RustRecordDriver<'a> {
     plan: &'a DetectionPlan,
     engine_scratch: &'a mut EngineScratch,
+    external_scratches: &'a mut [Box<dyn CandidateScratch>],
+    ext_raw_buf: &'a mut Vec<CandidateSpan>,
+    merged_candidates: &'a mut Vec<CandidateSpan>,
     ctx_lower_buf: &'a mut Vec<u8>,
     budget: ScratchBudget,
     peak_bytes: &'a mut usize,
@@ -849,19 +1192,18 @@ impl RecordScanDriver for RustRecordDriver<'_> {
             is_eof: true,
             is_cell: true,
         };
-        self.plan
-            .inner
-            .engine_program
-            .scan_window(self.engine_scratch, &win_ctx)?;
-        let engine_window_peak = self.engine_scratch.window_peak_bytes();
-        let used_without_ctx = engine_window_peak.saturating_add(phase_bufs.byte_usage());
-        bill_with_idle_ctx_buf(
+        let (engine_live, use_merged) = scan_backends_for_window(
+            self.plan,
+            self.engine_scratch,
+            self.external_scratches,
+            self.ext_raw_buf,
+            self.merged_candidates,
+            &win_ctx,
             self.budget,
             self.peak_bytes,
             self.ctx_lower_buf,
-            used_without_ctx,
+            phase_bufs.byte_usage(),
         )?;
-        let engine_live = self.engine_scratch.current_used_bytes();
 
         let eval = WindowEvalCtx {
             plan: self.plan,
@@ -876,9 +1218,17 @@ impl RecordScanDriver for RustRecordDriver<'_> {
             tracker: self.tracker,
         };
 
-        let raw_len = self.engine_scratch.candidates().len();
+        let raw_len = if use_merged {
+            self.merged_candidates.len()
+        } else {
+            self.engine_scratch.candidates().len()
+        };
         for i in 0..raw_len {
-            let raw = self.engine_scratch.candidates()[i];
+            let raw = if use_merged {
+                self.merged_candidates[i]
+            } else {
+                self.engine_scratch.candidates()[i]
+            };
             let base_phase = phase_bufs.byte_usage();
             if let Some(pc) = eval_candidate_span(
                 &eval,
@@ -909,15 +1259,21 @@ impl RecordScanDriver for RustRecordDriver<'_> {
         accepted_spans: &[(usize, usize)],
         extra_bytes: usize,
     ) -> Result<(), DetectError> {
-        let used_without_ctx =
-            self.engine_scratch
-                .current_used_bytes()
-                .saturating_add(compute_shared_buffer_bytes(
-                    phase_bufs,
-                    candidates_buf,
-                    accepted_spans,
-                    extra_bytes,
-                ));
+        let ext_bytes = external_used_bytes_from(
+            self.external_scratches,
+            self.ext_raw_buf,
+            self.merged_candidates,
+        );
+        let used_without_ctx = self
+            .engine_scratch
+            .current_used_bytes()
+            .saturating_add(ext_bytes)
+            .saturating_add(compute_shared_buffer_bytes(
+                phase_bufs,
+                candidates_buf,
+                accepted_spans,
+                extra_bytes,
+            ));
         bill_with_idle_ctx_buf(
             self.budget,
             self.peak_bytes,
@@ -944,6 +1300,9 @@ pub fn scan_record_with_profile(
     let mut driver = RustRecordDriver {
         plan,
         engine_scratch: &mut scratch.engine_scratch,
+        external_scratches: &mut scratch.external_scratches,
+        ext_raw_buf: &mut scratch.ext_raw_buf,
+        merged_candidates: &mut scratch.merged_candidates,
         ctx_lower_buf: &mut scratch.ctx_lower_buf,
         budget: scratch.budget,
         peak_bytes: &mut scratch.peak_bytes,
