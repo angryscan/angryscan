@@ -1151,13 +1151,10 @@ tests:
             let err = run_corpus(&plan, &mut scratch, &corpus_path)
                 .expect_err("invalid span must fail corpus validation");
             let file_str = corpus_path.display().to_string();
+            let expected_loc = format!("{file_str}:2");
             assert!(
-                err.contains(&file_str),
-                "error '{err}' must contain path '{file_str}'"
-            );
-            assert!(
-                err.contains(":2"),
-                "error '{err}' must contain line number ':2'"
+                err.contains(&expected_loc),
+                "error '{err}' must contain '{expected_loc}'"
             );
             let expected_id = format!("case_{name}");
             assert!(
@@ -1187,27 +1184,33 @@ tests:
         assert_eq!(ok_report.summary.fp, 0);
         assert!(ok_report.is_pass());
 
-        let exact_miss_path = tmp.path().join("exact_miss.jsonl");
-        fs::write(
-            &exact_miss_path,
-            concat!(
-                r#"{"id":"span_wrong_offset","medium":"text","text":"инн 500100732259","expected":[{"detector_key":"ru.inn.12","value":"500100732259","start":0,"end":12}]}"#,
-                "\n"
-            ),
-        )
-        .unwrap();
-        let miss_report = run_corpus(&plan, &mut scratch, &exact_miss_path).unwrap();
-        assert_eq!(miss_report.summary.tp, 0);
-        assert_eq!(miss_report.summary.fn_count, 1);
-        assert_eq!(miss_report.summary.fp, 1);
-        assert!(!miss_report.is_pass());
-        assert_eq!(miss_report.misses.len(), 1);
-        assert_eq!(miss_report.misses[0].kind, "FN");
-        assert!(
-            miss_report.misses[0].details.contains("span=0..12"),
-            "FN details '{}' must include expected span=0..12",
-            miss_report.misses[0].details
-        );
+        for (name, start, end) in [
+            ("wrong_both", 0usize, 12usize),
+            ("same_start_diff_end", 7, 18),
+            ("diff_start_same_end", 8, 19),
+        ] {
+            let exact_miss_path = tmp.path().join(format!("exact_miss_{name}.jsonl"));
+            fs::write(
+                &exact_miss_path,
+                format!(
+                    "{{\"id\":\"span_{name}\",\"medium\":\"text\",\"text\":\"инн 500100732259\",\"expected\":[{{\"detector_key\":\"ru.inn.12\",\"value\":\"500100732259\",\"start\":{start},\"end\":{end}}}]}}\n"
+                ),
+            )
+            .unwrap();
+            let miss_report = run_corpus(&plan, &mut scratch, &exact_miss_path).unwrap();
+            assert_eq!(miss_report.summary.tp, 0, "case {name}");
+            assert_eq!(miss_report.summary.fn_count, 1, "case {name}");
+            assert_eq!(miss_report.summary.fp, 1, "case {name}");
+            assert!(!miss_report.is_pass(), "case {name}");
+            assert_eq!(miss_report.misses.len(), 1, "case {name}");
+            assert_eq!(miss_report.misses[0].kind, "FN", "case {name}");
+            let expected_span = format!("span={start}..{end}");
+            assert!(
+                miss_report.misses[0].details.contains(&expected_span),
+                "FN details '{}' must include expected {expected_span}",
+                miss_report.misses[0].details
+            );
+        }
     }
 
     #[test]
