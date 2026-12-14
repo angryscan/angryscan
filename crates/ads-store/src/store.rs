@@ -1069,15 +1069,19 @@ impl ScanStore {
                 } else {
                     !indexed_object_ids.contains(&summary.object_id)
                 };
-                if should_record && let Some(fp) = summary.source_fingerprint {
-                    entries.insert(
-                        summary.uri,
-                        BaselineObjectEntry {
-                            source_fingerprint: fp,
-                            object_flags: summary.object_flags,
-                            status: summary.status,
-                        },
-                    );
+                if should_record {
+                    if let Some(fp) = summary.source_fingerprint {
+                        entries.insert(
+                            summary.uri,
+                            BaselineObjectEntry {
+                                source_fingerprint: fp,
+                                object_flags: summary.object_flags,
+                                status: summary.status,
+                            },
+                        );
+                    } else {
+                        entries.remove(&summary.uri);
+                    }
                 }
             }
             Ok(())

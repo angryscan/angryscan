@@ -2178,3 +2178,72 @@ fn lazy_readonly_paused_giant_file_reads_occ_refs_and_findings() {
     assert_eq!(lazy_refs, fallback_refs);
     assert_eq!(lazy_findings, fallback_findings);
 }
+
+#[test]
+fn export_incremental_baseline_removes_stale_entry_when_retry_has_no_fingerprint() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = ScanStore::create(
+        tmp.path(),
+        make_config_with_detectors(make_detector_manifest()),
+        make_governor(16 * MIB),
+    )
+    .expect("create store");
+    let scan_dir = store.scan_dir().to_path_buf();
+
+    let uri = "file:///retry/stale_fp_removed.txt";
+    let mut w0 = store.open_worker_writer(0).expect("worker 0");
+    let mut errored = ObjectScanSummary::new(1, uri, ObjectStatus::Errored);
+    errored.total_bytes = 128;
+    errored.error_kind = Some(ErrorKind::Io);
+    errored.source_fingerprint = Some(test_fp(128, "ino-1"));
+    w0.emit_batch(FindingBatch::new(Vec::new(), vec![errored], Vec::new()))
+        .expect("emit epoch 0");
+    w0.flush().expect("flush epoch 0");
+    drop(w0);
+
+    assert!(
+        store
+            .export_incremental_baseline()
+            .entries
+            .contains_key(uri),
+        "initial Errored object with fingerprint must be recorded in baseline"
+    );
+
+    store
+        .record_state_transition(ScanLifecycleState::Paused { epoch: 0 })
+        .expect("pause");
+    store.close();
+    drop(store);
+
+    let resumed = ScanStore::open_for_resume(&scan_dir, make_governor(16 * MIB)).expect("resume");
+    let mut w1 = resumed.open_worker_writer(0).expect("worker 1");
+    let mut retried_clean = ObjectScanSummary::new(2, uri, ObjectStatus::Clean);
+    retried_clean.total_bytes = 128;
+    retried_clean.scanned_bytes = 128;
+    retried_clean.source_fingerprint = None;
+    w1.emit_batch(FindingBatch::new(
+        Vec::new(),
+        vec![retried_clean],
+        Vec::new(),
+    ))
+    .expect("emit epoch 1");
+    w1.flush().expect("flush epoch 1");
+    drop(w1);
+
+    resumed.finalize().expect("finalize");
+    assert!(
+        !resumed
+            .export_incremental_baseline()
+            .entries
+            .contains_key(uri),
+        "retry with source_fingerprint == None must remove stale baseline entry"
+    );
+    resumed.close();
+    drop(resumed);
+
+    let ro = ScanStore::open_readonly(&scan_dir).expect("open_readonly");
+    assert!(
+        !ro.export_incremental_baseline().entries.contains_key(uri),
+        "readonly baseline must also omit stale entry when retry has source_fingerprint == None"
+    );
+}
