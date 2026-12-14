@@ -4,6 +4,7 @@ use std::fmt;
 
 use ads_engine_rust::EngineError;
 use ads_pack::PackError;
+use ads_pattern::PatternError;
 
 /// Minimum allowed non-zero scratch buffer budget in bytes (`4 KiB`).
 pub const ADS_SCRATCH_MIN_BYTES: usize = 4096;
@@ -79,6 +80,13 @@ pub enum DetectError {
     },
     /// Invalid plan configuration or argument (e.g. empty or colliding `UserSignature`).
     InvalidArgument(String),
+    /// User regex pattern failed `ads-pattern` linear compilation or safety validation.
+    InvalidPattern {
+        /// Key of the user regex rule that failed validation.
+        key: String,
+        /// Underlying `ads-pattern` error.
+        source: PatternError,
+    },
     /// Detector requires a host capability unsupported by the pure-Rust engine (e.g. `"pcre2"`).
     UnsupportedCapability(String),
     /// Error propagated from `.adspack` loading or capability-aware overlay resolution.
@@ -109,6 +117,9 @@ impl fmt::Display for DetectError {
                 )
             }
             Self::InvalidArgument(msg) => write!(f, "invalid argument: {msg}"),
+            Self::InvalidPattern { key, source } => {
+                write!(f, "invalid pattern for '{key}': {source}")
+            }
             Self::UnsupportedCapability(cap) => write!(f, "unsupported capability: {cap}"),
             Self::Pack(err) => write!(f, "pack error: {err}"),
         }
@@ -119,6 +130,7 @@ impl std::error::Error for DetectError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Pack(err) => Some(err),
+            Self::InvalidPattern { source, .. } => Some(source),
             _ => None,
         }
     }

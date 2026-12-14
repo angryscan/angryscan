@@ -3757,3 +3757,223 @@ fn resume_scan_inherits_and_overrides_analyzer_backends() {
     assert_eq!(part3_findings.len(), 1);
     assert_eq!(part3_findings[0].detector_key, "ner.entity");
 }
+
+#[test]
+fn profile_user_regexes_scan_reveal_mask_manifest_and_fingerprint_stability() {
+    use ads_config::{UserRegexConfig, UserSigBoundarySetting};
+    use ads_detect::{UserRegexRule, UserSigBoundary};
+    use ads_reveal::ContextDisplayMode;
+    use ads_types::Normalizer;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("ws_user_regex");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    let target_file = data_dir.join("employees.txt");
+    fs::write(
+        &target_file,
+        "bad xemp-123456 ok emp-123456 and EMP-123456 plus BADGE-4242 tail\n",
+    )
+    .expect("write target");
+
+    let sk = signing_key(99);
+    let ws = setup_workspace_with_pack(
+        &ws_dir,
+        &sk,
+        "inn.adspack",
+        "pack.inn",
+        &[make_inn_detector()],
+    );
+    let fp_empty = ws.plan_fingerprint();
+    let base_plan = ws.plan();
+    let base_opts = PlanOptions::default();
+    assert_eq!(
+        compute_plan_fingerprint(&base_plan, &base_opts, ScanProfile::Balanced),
+        fp_empty
+    );
+
+    // Profile with user_regexes (no new .adspack needed)
+    let regex_profile = ScanProfileConfig {
+        id: String::from("emp-regex"),
+        store_context_radius: Some(16),
+        user_regexes: vec![
+            UserRegexConfig {
+                key: String::from("user.emp_id"),
+                pattern: String::from(r"EMP-\d{6}"),
+                severity: Severity::High,
+                boundary_mode: UserSigBoundarySetting::WholeWord,
+                case_insensitive: true,
+                mask_default: MaskConfig::keep_first(4, '#'),
+            },
+            UserRegexConfig {
+                key: String::from("user.dept_code"),
+                pattern: String::from(r"DEPT-\d{3}"),
+                severity: Severity::Medium,
+                boundary_mode: UserSigBoundarySetting::WholeWord,
+                case_insensitive: false,
+                mask_default: MaskConfig::redact('*'),
+            },
+            UserRegexConfig {
+                key: String::from("user.badge_lbl"),
+                pattern: String::from(r"BADGE-\d{4}"),
+                severity: Severity::Medium,
+                boundary_mode: UserSigBoundarySetting::WholeWord,
+                case_insensitive: false,
+                mask_default: MaskConfig::redact_label(),
+            },
+        ],
+        ..ScanProfileConfig::default()
+    };
+    ws.store()
+        .save_profile(&regex_profile)
+        .expect("save regex_profile");
+    let state_regex = ws
+        .reload_profile("emp-regex")
+        .expect("reload emp-regex profile");
+    assert_ne!(state_regex.plan_fingerprint, fp_empty);
+
+    // Order-invariant user_regexes fingerprint
+    let reordered_opts = PlanOptions {
+        user_regexes: vec![
+            UserRegexRule {
+                key: String::from("user.badge_lbl"),
+                pattern: String::from(r"BADGE-\d{4}"),
+                severity: Severity::Medium,
+                boundary_mode: UserSigBoundary::WholeWord,
+                case_insensitive: false,
+                mask_default: MaskConfig::redact_label(),
+            },
+            UserRegexRule {
+                key: String::from("user.dept_code"),
+                pattern: String::from(r"DEPT-\d{3}"),
+                severity: Severity::Medium,
+                boundary_mode: UserSigBoundary::WholeWord,
+                case_insensitive: false,
+                mask_default: MaskConfig::redact('*'),
+            },
+            UserRegexRule {
+                key: String::from("user.emp_id"),
+                pattern: String::from(r"EMP-\d{6}"),
+                severity: Severity::High,
+                boundary_mode: UserSigBoundary::WholeWord,
+                case_insensitive: true,
+                mask_default: MaskConfig::keep_first(4, '#'),
+            },
+        ],
+        ..PlanOptions::default()
+    };
+    assert_eq!(
+        compute_profile_plan_fingerprint(&state_regex.plan, &reordered_opts, &regex_profile),
+        state_regex.plan_fingerprint
+    );
+
+    // detector_manifest_from_plan emits category "user_regex" and normalizers AsciiLower/Raw
+    let manifest = ads_app::detector_manifest_from_plan(&state_regex.plan);
+    let emp_entry = manifest
+        .iter()
+        .find(|e| e.key == "user.emp_id")
+        .expect("emp_id manifest entry");
+    assert_eq!(emp_entry.category, "user_regex");
+    assert_eq!(emp_entry.normalizer, Normalizer::AsciiLower);
+    let dept_entry = manifest
+        .iter()
+        .find(|e| e.key == "user.dept_code")
+        .expect("dept_code manifest entry");
+    assert_eq!(dept_entry.category, "user_regex");
+    assert_eq!(dept_entry.normalizer, Normalizer::Raw);
+
+    // End-to-end scan -> reveal -> mask via Workspace
+    let session = start_scan(
+        &ws,
+        ScanSource::fs_paths(vec![target_file.clone()]),
+        StartScanOptions::default(),
+    )
+    .expect("start_scan");
+    let outcome = session.wait().expect("wait scan");
+    assert_eq!(outcome.final_state, ScanLifecycleState::Completed);
+    let scan_ulid = outcome.scan_ulid.as_deref().expect("scan_ulid");
+
+    let view = ws.scan_view();
+    let objs = view
+        .query_objects(
+            scan_ulid,
+            &ObjectPageRequest {
+                limit: 20,
+                ..ObjectPageRequest::default()
+            },
+        )
+        .expect("query objects");
+    assert_eq!(objs.rows.len(), 1);
+    let findings = view
+        .object_findings(scan_ulid, objs.rows[0].object_id)
+        .expect("object findings");
+    assert_eq!(findings.len(), 3);
+    assert_eq!(findings[0].detector_key, "user.emp_id");
+    assert_eq!(findings[0].normalizer, Normalizer::AsciiLower);
+    assert_eq!(findings[0].masked_preview.as_str(), "emp-######");
+    assert_eq!(findings[1].detector_key, "user.emp_id");
+    assert_eq!(findings[1].normalizer, Normalizer::AsciiLower);
+    assert_eq!(findings[1].masked_preview.as_str(), "EMP-######");
+    assert_eq!(findings[0].value_hmac, findings[1].value_hmac);
+    assert_eq!(outcome.distinct_values, Some(2));
+    assert_eq!(findings[2].detector_key, "user.badge_lbl");
+    assert_eq!(findings[2].masked_preview.as_str(), "[USER_BADGE_LBL]");
+    assert!(
+        findings[2]
+            .sanitized_context
+            .as_deref()
+            .is_some_and(|ctx| ctx.contains("[USER_BADGE_LBL]") && ctx.contains("EMP-######")),
+        "expected sanitized_context to mask both EMP-###### and [USER_BADGE_LBL], got {:?}",
+        findings[2].sanitized_context
+    );
+
+    // Reveal via RevealContextService for both lowercase and uppercase matches
+    let reveal_svc = ws.reveal_service();
+    for (finding, expected_raw, expected_preview) in [
+        (&findings[0], "emp-123456", "emp-######"),
+        (&findings[1], "EMP-123456", "EMP-######"),
+    ] {
+        let reveal_out = reveal_svc
+            .reveal_finding_in_scan(
+                scan_ulid,
+                objs.rows[0].object_id,
+                finding,
+                &RevealContextOptions {
+                    mode: ContextDisplayMode::Raw,
+                    ..RevealContextOptions::default()
+                },
+            )
+            .expect("reveal_finding_in_scan");
+        match reveal_out {
+            RevealContextOutcome::Revealed {
+                matched_value,
+                masked_preview,
+                status,
+                ..
+            } => {
+                assert_eq!(status, ads_app::SpanVerifyStatus::Verified);
+                assert_eq!(
+                    matched_value.as_deref().map(String::as_str),
+                    Some(expected_raw)
+                );
+                assert_eq!(masked_preview, expected_preview);
+            }
+            other => panic!("expected Revealed for {expected_raw}, got {other:?}"),
+        }
+    }
+
+    // Mask via MaskService
+    let mask_svc = ws.mask_service();
+    let mask_report = mask_svc
+        .mask_scan(
+            scan_ulid,
+            &MaskRequestOptions::new(MaskMode::InPlace { backup_ext: None }),
+        )
+        .expect("mask_scan");
+    assert_eq!(mask_report.masked_objects, 1);
+    assert_eq!(mask_report.total_replaced, 3);
+    assert_eq!(
+        fs::read_to_string(&target_file).expect("read masked file"),
+        "bad xemp-123456 ok emp-###### and EMP-###### plus [USER_BADGE_LBL] tail\n"
+    );
+}

@@ -1682,3 +1682,242 @@ fn analyzer_backend_record_and_striped_window_dedup_and_faults() {
     assert_eq!(win_out.plugin_faults.len(), 1);
     assert_eq!(win_out.plugin_faults[0].plugin_id, "ner.record");
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn plan_options_user_regexes_work_in_rust_mock_backend_and_reference_plan() {
+    use ads_detect::{Engine, ReferenceEngine, scan_record, scan_text_striped};
+
+    let sk = signing_key(77);
+    let dicts = InMemoryDictionaryProvider::new();
+    let inn_det = cbor_detector_with_recognizer(
+        "ru.inn.12",
+        "1.0.0",
+        r"\d{12}",
+        &[],
+        None,
+        &BoundaryRule::symmetric(BoundarySpec::Digit),
+        Normalizer::DigitsOnly,
+        &inn12_validators(),
+        &RecognizerSpec::Regex,
+        -1.0,
+        0.5,
+        2.0,
+        &[],
+        &[],
+        &[],
+        0,
+        0,
+    );
+    let pack = build_signed_pack(&sk, &[inn_det], &dicts);
+    let sources = vec![(PackSourceKind::Builtin, pack)];
+
+    let opts = PlanOptions {
+        user_signatures: vec![UserSignature {
+            key: String::from("user.marker"),
+            literal: String::from("SECRET"),
+            severity: Severity::Low,
+            boundary_mode: UserSigBoundary::WholeWord,
+            case_insensitive: false,
+            mask_default: MaskConfig::redact('*'),
+        }],
+        user_regexes: vec![
+            UserRegexRule {
+                key: String::from("user.emp_id"),
+                pattern: String::from(r"EMP-\d{6}"),
+                severity: Severity::High,
+                boundary_mode: UserSigBoundary::WholeWord,
+                case_insensitive: true,
+                mask_default: MaskConfig::keep_first(4, '#'),
+            },
+            UserRegexRule {
+                key: String::from("user.cyr_ref"),
+                pattern: String::from(r"[\p{Cyrillic}]{3}-\d{4}"),
+                severity: Severity::Medium,
+                boundary_mode: UserSigBoundary::WholeWord,
+                case_insensitive: false,
+                mask_default: MaskConfig::redact('*'),
+            },
+        ],
+        ..PlanOptions::default()
+    };
+
+    let rust_plan =
+        DetectionPlan::from_sources_with_options(sources.clone(), &BTreeSet::new(), &opts).unwrap();
+    let mock_backend =
+        Arc::new(MockVectorscanBackend::new("mock-vs", 128).with_only_key("user.emp_id"));
+    let hybrid_plan = DetectionPlan::from_sources_with_backends(
+        sources.clone(),
+        &BTreeSet::new(),
+        &opts,
+        &[Arc::clone(&mock_backend) as Arc<dyn CandidateBackend>],
+    )
+    .unwrap();
+    let ref_plan =
+        ReferenceEngine::new()
+            .compile_sources_with_options(&sources, &BTreeSet::new(), &opts)
+            .unwrap();
+
+    assert_eq!(mock_backend.claimed(), vec!["user.emp_id"]);
+    assert_eq!(rust_plan.detector_count(), 4);
+    assert_eq!(hybrid_plan.detector_count(), 4);
+    assert_eq!(ref_plan.detector_count(), 4);
+
+    let emp_id = rust_plan.find_detector("user.emp_id").unwrap();
+    let marker_id = rust_plan.find_detector("user.marker").unwrap();
+    let cyr_id = rust_plan.find_detector("user.cyr_ref").unwrap();
+    assert!(emp_id.as_u16() > marker_id.as_u16());
+    assert!(cyr_id.as_u16() > emp_id.as_u16());
+    assert_eq!(rust_plan.detector_key(emp_id), Some("user.emp_id"));
+    assert_eq!(rust_plan.user_regexes().len(), 2);
+    assert_eq!(
+        rust_plan.user_regex(emp_id).unwrap().rule.key,
+        "user.emp_id"
+    );
+    assert!(rust_plan.user_regex(marker_id).is_none());
+    assert!(rust_plan.max_match_bytes() >= 12);
+
+    let text = "bad xemp-123456 ok emp-123456 and SECRET plus код-9012";
+    let budget = ScratchBudget::default();
+    let mut rust_scratch = rust_plan.new_scratch(budget).unwrap();
+    let mut hybrid_scratch = hybrid_plan.new_scratch(budget).unwrap();
+    let mut ref_scratch = ReferenceEngine::new().new_scratch(&ref_plan, budget).unwrap();
+
+    let out_rust = scan_text(&rust_plan, &mut rust_scratch, text, None).unwrap();
+    let out_hybrid = scan_text(&hybrid_plan, &mut hybrid_scratch, text, None).unwrap();
+    let out_ref = ReferenceEngine::new()
+        .scan_text(&ref_plan, &mut ref_scratch, text, None)
+        .unwrap();
+
+    assert_eq!(out_rust, out_hybrid);
+    assert_eq!(out_rust, out_ref);
+    assert_eq!(out_rust.findings.len(), 3);
+    assert_eq!(out_rust.findings[0].detector_key, "user.emp_id");
+    assert_eq!(
+        &text[out_rust.findings[0].start..out_rust.findings[0].end],
+        "emp-123456"
+    );
+    assert_eq!(out_rust.findings[1].detector_key, "user.marker");
+    assert_eq!(out_rust.findings[2].detector_key, "user.cyr_ref");
+
+    let rec_fields = [RecordField {
+        name: "employee",
+        value: "id=emp-654321",
+    }];
+    let rec_rust = scan_record(&rust_plan, &mut rust_scratch, &rec_fields, None).unwrap();
+    let rec_hybrid = scan_record(&hybrid_plan, &mut hybrid_scratch, &rec_fields, None).unwrap();
+    let rec_ref = ReferenceEngine::new()
+        .scan_record(&ref_plan, &mut ref_scratch, &rec_fields, None)
+        .unwrap();
+    assert_eq!(rec_rust, rec_hybrid);
+    assert_eq!(rec_rust, rec_ref);
+    assert_eq!(rec_rust.findings.len(), 1);
+    assert_eq!(rec_rust.findings[0].detector_key, "user.emp_id");
+
+    let striped_rust = scan_text_striped(&rust_plan, &mut rust_scratch, text, 24, None).unwrap();
+    let striped_hybrid =
+        scan_text_striped(&hybrid_plan, &mut hybrid_scratch, text, 24, None).unwrap();
+    let striped_ref = ReferenceEngine::new()
+        .scan_text_striped(&ref_plan, &mut ref_scratch, text, 24, None)
+        .unwrap();
+    assert_eq!(striped_rust, striped_hybrid);
+    assert_eq!(striped_rust, striped_ref);
+}
+
+#[test]
+fn plan_options_user_regexes_reject_nonlinear_patterns_and_key_collisions() {
+    use ads_detect::ReferencePlan;
+
+    let sk = signing_key(78);
+    let dicts = InMemoryDictionaryProvider::new();
+    let det = cbor_detector_with_recognizer(
+        "pack.rule",
+        "1.0.0",
+        r"\d{6}",
+        &[],
+        None,
+        &BoundaryRule::default(),
+        Normalizer::Raw,
+        &[],
+        &RecognizerSpec::Regex,
+        0.0,
+        0.5,
+        1.0,
+        &[],
+        &[],
+        &[],
+        0,
+        0,
+    );
+    let pack = build_signed_pack(&sk, &[det], &dicts);
+    let sources = vec![(PackSourceKind::Builtin, pack)];
+
+    for bad_pat in [r"(?<=id:)\d+", r".+", r"(a+)\1"] {
+        let opts = PlanOptions {
+            user_regexes: vec![UserRegexRule {
+                key: String::from("user.redos"),
+                pattern: String::from(bad_pat),
+                severity: Severity::High,
+                boundary_mode: UserSigBoundary::Substring,
+                case_insensitive: false,
+                mask_default: MaskConfig::default(),
+            }],
+            ..PlanOptions::default()
+        };
+        let err = DetectionPlan::from_sources_with_options(sources.clone(), &BTreeSet::new(), &opts)
+            .unwrap_err();
+        assert!(
+            matches!(err, DetectError::InvalidPattern { ref key, .. } if key == "user.redos"),
+            "expected DetectError::InvalidPattern for {bad_pat:?}, got {err:?}"
+        );
+        let ref_err = ReferencePlan::from_sources_with_options(
+            sources.clone(),
+            &BTreeSet::new(),
+            &opts,
+        )
+        .unwrap_err();
+        assert!(matches!(ref_err, DetectError::InvalidPattern { .. }));
+    }
+
+    // Collision with pack key
+    let pack_collide = PlanOptions {
+        user_regexes: vec![UserRegexRule {
+            key: String::from("pack.rule"),
+            pattern: String::from(r"ID-\d{4}"),
+            severity: Severity::Medium,
+            boundary_mode: UserSigBoundary::Substring,
+            case_insensitive: false,
+            mask_default: MaskConfig::default(),
+        }],
+        ..PlanOptions::default()
+    };
+    assert!(matches!(
+        DetectionPlan::from_sources_with_options(sources.clone(), &BTreeSet::new(), &pack_collide),
+        Err(DetectError::InvalidArgument(_))
+    ));
+
+    // Collision with user_signature key
+    let sig_collide = PlanOptions {
+        user_signatures: vec![UserSignature {
+            key: String::from("user.dup"),
+            literal: String::from("TOKEN"),
+            severity: Severity::Low,
+            boundary_mode: UserSigBoundary::Substring,
+            case_insensitive: false,
+            mask_default: MaskConfig::default(),
+        }],
+        user_regexes: vec![UserRegexRule {
+            key: String::from("user.dup"),
+            pattern: String::from(r"TOK-\d{4}"),
+            severity: Severity::Medium,
+            boundary_mode: UserSigBoundary::Substring,
+            case_insensitive: false,
+            mask_default: MaskConfig::default(),
+        }],
+        ..PlanOptions::default()
+    };
+    assert!(matches!(
+        DetectionPlan::from_sources_with_options(sources, &BTreeSet::new(), &sig_collide),
+        Err(DetectError::InvalidArgument(_))
+    ));
+}

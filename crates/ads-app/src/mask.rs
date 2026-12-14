@@ -833,6 +833,7 @@ fn resolve_effective_mask_config(
                     plan.detector(det_id)
                         .map(|d| d.detector.mask_default)
                         .or_else(|| plan.user_signature(det_id).map(|s| s.mask_default))
+                        .or_else(|| plan.user_regex(det_id).map(|r| r.rule.mask_default))
                 })
                 .unwrap_or_default();
             cfg.mask_char = ch;

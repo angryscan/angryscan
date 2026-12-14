@@ -299,6 +299,8 @@ fn compute_hmac_for_finding(
             Normalizer::Raw
         };
         (norm, NORMALIZER_VERSION_V1)
+    } else if let Some(regex) = plan.user_regex(detector_id) {
+        (regex.normalizer(), NORMALIZER_VERSION_V1)
     } else {
         (Normalizer::Raw, NORMALIZER_VERSION_V1)
     };
@@ -2117,4 +2119,62 @@ fn gate6_f5_xml_element_exceeding_max_inline_scalar_bytes_resolves() {
     assert_eq!(meta.format.as_deref(), Some("xml"));
     assert_eq!(meta.column_name.as_deref(), Some("note"));
     assert!(snip.contains("4276-3800-1234-5679"));
+}
+
+#[test]
+fn format_locator_resolver_supports_user_regex_without_pack() {
+    use ads_detect::UserRegexRule;
+
+    let dir = tempdir().unwrap();
+    let opts = PlanOptions {
+        user_regexes: vec![UserRegexRule {
+            key: String::from("user.emp_id"),
+            pattern: String::from(r"EMP-\d{6}"),
+            severity: Severity::High,
+            boundary_mode: UserSigBoundary::WholeWord,
+            case_insensitive: true,
+            mask_default: MaskConfig::keep_first(4, '#'),
+        }],
+        ..PlanOptions::default()
+    };
+    let plan = Arc::new(
+        DetectionPlan::from_sources_with_options(Vec::new(), &BTreeSet::new(), &opts).unwrap(),
+    );
+    let key = LedgerMasterKey::from_bytes([0x66u8; 32]);
+    let service = make_service(&plan);
+
+    let csv_bytes = b"name,emp_code\nAlice,EMP-123456\n";
+    let csv_path = dir.path().join("emp.csv");
+    fs::write(&csv_path, csv_bytes).unwrap();
+
+    let findings = scan_bytes_to_findings(&plan, &key, "emp.csv", csv_bytes);
+    let emp = findings
+        .iter()
+        .find(|f| f.detector_key == "user.emp_id")
+        .expect("user.emp_id finding in csv");
+    let (snip, raw, meta) =
+        assert_context_verified(&service, &key, &csv_path, emp, ContextDisplayMode::Raw);
+    assert_eq!(raw.as_deref(), Some("EMP-123456"));
+    assert_eq!(meta.format.as_deref(), Some("csv"));
+    assert!(snip.contains("EMP-123456"));
+
+    // Structured JSON path goes through `CatalogRule::UserRegex` + `search_and_verify_in_text`.
+    let json_bytes = br#"{"employee": {"id": "emp-123456"}}"#;
+    let json_path = dir.path().join("emp.json");
+    fs::write(&json_path, json_bytes).unwrap();
+    let json_findings = scan_bytes_to_findings(&plan, &key, "emp.json", json_bytes);
+    let json_emp = json_findings
+        .iter()
+        .find(|f| f.detector_key == "user.emp_id")
+        .expect("user.emp_id finding in json");
+    let (jsnip, jraw, jmeta) = assert_context_verified(
+        &service,
+        &key,
+        &json_path,
+        json_emp,
+        ContextDisplayMode::Raw,
+    );
+    assert_eq!(jraw.as_deref(), Some("emp-123456"));
+    assert_eq!(jmeta.format.as_deref(), Some("json"));
+    assert!(jsnip.contains("emp-123456"));
 }

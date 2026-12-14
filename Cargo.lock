@@ -102,6 +102,7 @@ dependencies = [
  "ads-detect",
  "ads-mem",
  "ads-pack",
+ "ads-pattern",
  "ads-reveal",
  "ads-sink",
  "ads-types",

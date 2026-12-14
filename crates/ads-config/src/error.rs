@@ -5,6 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use ads_pack::PackError;
+use ads_pattern::PatternError;
 
 /// Errors produced by `ads-config` operations.
 #[derive(Debug)]
@@ -88,6 +89,13 @@ pub enum ConfigError {
         path: Option<PathBuf>,
         /// Underlying pack loader error.
         source: PackError,
+    },
+    /// User regex pattern failed `ads-pattern` linear compilation or safety validation.
+    InvalidPattern {
+        /// Key of the user regex rule that failed validation.
+        key: String,
+        /// Underlying `ads-pattern` error.
+        source: PatternError,
     },
 }
 
@@ -184,6 +192,9 @@ impl fmt::Display for ConfigError {
                 source,
             } => write!(f, "failed to load pack {}: {source}", path.display()),
             Self::Pack { path: None, source } => write!(f, "pack error: {source}"),
+            Self::InvalidPattern { key, source } => {
+                write!(f, "invalid pattern for '{key}': {source}")
+            }
         }
     }
 }
@@ -193,6 +204,7 @@ impl std::error::Error for ConfigError {
         match self {
             Self::Io { source, .. } => Some(source),
             Self::Pack { source, .. } => Some(source),
+            Self::InvalidPattern { source, .. } => Some(source),
             _ => None,
         }
     }

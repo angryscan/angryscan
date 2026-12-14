@@ -8,7 +8,9 @@ pub use ads_engine_rust::{CandidateSpan, ScanWindowContext, UserSigBoundary};
 use ads_mask::MaskConfig;
 use ads_pack::{OverlayDiagnostic, Pack, PackSourceKind, ResolvedDetector};
 use ads_pattern::{BoundaryRule, BoundarySpec, LinearPattern, PatternError};
-use ads_types::{DetectorId, FindingFlags, PluginFaultSummary, Severity, StreamOverlapWindow};
+use ads_types::{
+    DetectorId, FindingFlags, Normalizer, PluginFaultSummary, Severity, StreamOverlapWindow,
+};
 use ads_validate::{CustomValidator, ValidatorStrength};
 
 use crate::error::{DetectError, ScratchBudget};
@@ -86,6 +88,16 @@ impl CompiledUserRegex {
             pattern,
             boundary,
         })
+    }
+
+    /// Returns the canonical [`Normalizer`] used for `value_hmac` and validation of this rule.
+    #[must_use]
+    pub const fn normalizer(&self) -> Normalizer {
+        if self.rule.case_insensitive {
+            Normalizer::AsciiLower
+        } else {
+            Normalizer::Raw
+        }
     }
 }
 
@@ -268,6 +280,8 @@ pub struct PlanOptions {
     pub include_jurisdictions: Vec<String>,
     /// Dynamic literal signatures appended to the plan.
     pub user_signatures: Vec<UserSignature>,
+    /// Dynamic linear user regex matchers appended to the plan without `.adspack`.
+    pub user_regexes: Vec<UserRegexRule>,
 }
 
 /// Named field/column input passed to record-level scanning.

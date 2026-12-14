@@ -944,3 +944,56 @@ fn reveal_context_supports_redact_label_in_target_only_and_mask_all_modes() {
         other => panic!("expected Revealed for MaskAllFindings, got {other:?}"),
     }
 }
+
+#[test]
+fn detection_plan_catalog_and_reveal_context_support_user_regexes() {
+    use ads_detect::UserRegexRule;
+    use ads_reveal::DetectorCatalog;
+
+    let dir = tempdir().expect("tempdir");
+    let line = "first emp-123456, second EMP-123456\n";
+    let path = dir.path().join("emp_ctx.txt");
+    fs::write(&path, line.as_bytes()).unwrap();
+
+    let options = PlanOptions {
+        user_regexes: vec![UserRegexRule {
+            key: String::from("user.emp_id"),
+            pattern: String::from(r"EMP-\d{6}"),
+            severity: Severity::High,
+            boundary_mode: UserSigBoundary::WholeWord,
+            case_insensitive: true,
+            mask_default: MaskConfig::keep_first(4, '#'),
+        }],
+        ..PlanOptions::default()
+    };
+    let plan = Arc::new(
+        DetectionPlan::from_sources_with_options(Vec::new(), &BTreeSet::new(), &options)
+            .expect("plan with user regex"),
+    );
+
+    let catalog = ads_reveal::DetectionPlanCatalog::new(Arc::clone(&plan));
+    assert!(catalog.get_user_regex("user.emp_id").is_some());
+
+    let key = LedgerMasterKey::from_bytes([0x33u8; 32]);
+    let hmac = key.compute_value_hmac("user.emp_id", NORMALIZER_VERSION_V1, b"emp-123456");
+    let start = line.find("emp-123456").unwrap() as u64;
+    let end = start + "emp-123456".len() as u64;
+    let loc = Locator::file_byte_range("file:///emp_ctx.txt", start, end);
+
+    let service = RevealContextService::new(plan);
+    let mut req = RevealContextRequest::new(&path, &loc, "user.emp_id", *key.key_id(), hmac);
+    req.mode = ContextDisplayMode::MaskAllFindings;
+    match service.reveal_context(&req, &key) {
+        RevealContextOutcome::Revealed {
+            snippet,
+            masked_preview,
+            status,
+            ..
+        } => {
+            assert_eq!(status, SpanVerifyStatus::Verified);
+            assert_eq!(masked_preview, "emp-######");
+            assert_eq!(snippet.as_str(), "first emp-######, second EMP-######\n");
+        }
+        other => panic!("expected Revealed, got {other:?}"),
+    }
+}

@@ -18,9 +18,9 @@ use ads_types::{DetectorId, FindingFlags, split_utf8_overlap_windows};
 use ads_validate::{CustomValidator, ValidatorStrength, Verdict, validate_chain};
 
 use crate::contracts::{
-    AnalyzerBackend, CandidateBackend, CandidateProgram, CandidateRule, CandidateScratch, Engine,
-    ExternalSpanSignal, PlanOptions, Program, RecordField, ScanOutput, ScanProfile, Scratch,
-    UserSignature, WindowScanOutput, WindowSlice,
+    AnalyzerBackend, CandidateBackend, CandidateProgram, CandidateRule, CandidateScratch,
+    CompiledUserRegex, Engine, ExternalSpanSignal, PlanOptions, Program, RecordField, ScanOutput,
+    ScanProfile, Scratch, UserSignature, WindowScanOutput, WindowSlice,
 };
 use crate::error::{ADS_SCRATCH_MIN_BYTES, DetectError, ScratchBudget};
 use crate::rust_backend::compile_engine_program;
@@ -157,6 +157,18 @@ impl DetectionPlan {
             }
         }
 
+        let regex_base = inputs.detectors.len() + inputs.user_signatures.len();
+        for (offset, compiled) in inputs.user_regexes.iter().enumerate() {
+            let plan_idx = regex_base + offset;
+            let rule = CandidateRule::UserRegex(compiled);
+            if let Some(b_idx) = backends.iter().position(|b| b.claim_rule(rule)) {
+                ext_buckets[b_idx].push((plan_idx, rule));
+            } else {
+                rust_rule_to_plan.push(plan_idx);
+                rust_rules.push(rule);
+            }
+        }
+
         let mut external_backends = Vec::new();
         for (b_idx, bucket) in ext_buckets.into_iter().enumerate() {
             if bucket.is_empty() {
@@ -253,6 +265,21 @@ impl DetectionPlan {
     #[must_use]
     pub fn user_signatures(&self) -> &[UserSignature] {
         &self.inner.inputs.user_signatures
+    }
+
+    /// Returns the [`CompiledUserRegex`] for `id`, if `id` corresponds to a user regex rule.
+    #[must_use]
+    pub fn user_regex(&self, id: DetectorId) -> Option<&CompiledUserRegex> {
+        let base = self.inner.inputs.detectors.len() + self.inner.inputs.user_signatures.len();
+        id.as_usize()
+            .checked_sub(base)
+            .and_then(|offset| self.inner.inputs.user_regexes.get(offset))
+    }
+
+    /// Returns all dynamic [`CompiledUserRegex`] rules registered in this plan.
+    #[must_use]
+    pub fn user_regexes(&self) -> &[CompiledUserRegex] {
+        &self.inner.inputs.user_regexes
     }
 
     /// Returns diagnostics recorded during overlay/capability resolution.
@@ -1012,13 +1039,17 @@ fn eval_candidate_span(
     let abs_end = eval.window_offset + raw.end;
 
     if raw.rule_index >= pack_count {
-        let sig_idx = raw.rule_index - pack_count;
-        let sig = &inputs.user_signatures[sig_idx];
+        let sig_end = pack_count + inputs.user_signatures.len();
         let id = DetectorId(u16::try_from(raw.rule_index).unwrap_or(DetectorId::MAX_ID));
+        let severity = if raw.rule_index < sig_end {
+            inputs.user_signatures[raw.rule_index - pack_count].severity
+        } else {
+            inputs.user_regexes[raw.rule_index - sig_end].rule.severity
+        };
         return Ok(Some(PhaseCandidate {
             candidate: Candidate {
                 detector_id: id,
-                severity: sig.severity,
+                severity,
                 field_index: eval.field_index,
                 flags: FindingFlags::EMPTY,
                 strength: ValidatorStrength::None,
@@ -1093,10 +1124,8 @@ fn append_validated_external_spans(
         if !contains_match_start(win_ctx, raw.start, raw.end) {
             continue;
         }
-        if !plan.inner.inputs.detectors[plan_rule_idx]
-            .detector
-            .boundary
-            .check_boundaries(
+        if let Some(boundary) = plan.inner.inputs.rule_boundary(plan_rule_idx)
+            && !boundary.check_boundaries(
                 win_ctx.text,
                 raw.start,
                 raw.end,
@@ -1113,6 +1142,17 @@ fn append_validated_external_spans(
         });
     }
     Ok(())
+}
+
+#[inline]
+#[must_use]
+fn rust_span_to_plan_index(plan: &DetectionPlan, rust_rule_index: usize) -> usize {
+    let rust_det_count = plan.inner.rust_rule_to_plan.len();
+    if rust_rule_index < rust_det_count {
+        plan.inner.rust_rule_to_plan[rust_rule_index]
+    } else {
+        plan.inner.inputs.detectors.len() + (rust_rule_index - rust_det_count)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1141,16 +1181,9 @@ fn scan_backends_for_window(
     }
 
     merged_candidates.clear();
-    let rust_det_count = plan.inner.rust_rule_to_plan.len();
-    let pack_count = plan.inner.inputs.detectors.len();
     for &span in engine_scratch.candidates() {
-        let plan_rule_idx = if span.rule_index < rust_det_count {
-            plan.inner.rust_rule_to_plan[span.rule_index]
-        } else {
-            pack_count + (span.rule_index - rust_det_count)
-        };
         merged_candidates.push(CandidateSpan {
-            rule_index: plan_rule_idx,
+            rule_index: rust_span_to_plan_index(plan, span.rule_index),
             start: span.start,
             end: span.end,
         });
@@ -1262,7 +1295,12 @@ fn collect_window_text_candidates(
         let raw = if use_merged {
             scratch.merged_candidates[i]
         } else {
-            scratch.engine_scratch.candidates()[i]
+            let span = scratch.engine_scratch.candidates()[i];
+            CandidateSpan {
+                rule_index: rust_span_to_plan_index(plan, span.rule_index),
+                start: span.start,
+                end: span.end,
+            }
         };
         let base_other = compute_shared_buffer_bytes(
             &scratch.phase_bufs,
@@ -1503,7 +1541,12 @@ impl RecordScanDriver for RustRecordDriver<'_> {
             let raw = if use_merged {
                 self.merged_candidates[i]
             } else {
-                self.engine_scratch.candidates()[i]
+                let span = self.engine_scratch.candidates()[i];
+                CandidateSpan {
+                    rule_index: rust_span_to_plan_index(self.plan, span.rule_index),
+                    start: span.start,
+                    end: span.end,
+                }
             };
             let base_phase = phase_bufs.byte_usage();
             if let Some(pc) = eval_candidate_span(

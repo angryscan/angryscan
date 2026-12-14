@@ -11,9 +11,9 @@ use ads_engine_rust::{
     align_utf8_left, eq_folded_ascii_cyrillic, fold_ascii_cyrillic_str,
 };
 use ads_mask::MaskConfig;
-use ads_pack::{Detector, Pack, ResolvedCatalog};
-use ads_pattern::{BoundaryRule, BoundarySpec};
-use ads_types::{Hmac256, Locator, LocatorSegment, NORMALIZER_VERSION_V1, Normalizer};
+use ads_pack::{Detector, Pack, RecognizerSpec, ResolvedCatalog, ScoringConfig};
+use ads_pattern::{BoundaryRule, BoundarySpec, LinearPattern, PatternSpec};
+use ads_types::{Hmac256, Locator, LocatorSegment, NORMALIZER_VERSION_V1, Normalizer, Severity};
 use ads_validate::{
     CustomValidator, DictionaryProvider, InMemoryDictionaryProvider, Verdict, validate_chain,
 };
@@ -71,8 +71,62 @@ impl UserSignatureSpec {
     }
 }
 
+/// Dynamic user-supplied linear regex specification for Reveal and Masker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserRegexSpec {
+    /// Unique canonical key (must be non-empty).
+    pub key: String,
+    /// Compiled linear pattern (`(?i:...)` already applied when `case_insensitive` was enabled).
+    pub pattern: LinearPattern,
+    /// Word/substring boundary requirement around matched spans.
+    pub boundary_mode: UserSigBoundary,
+    /// Canonical normalizer used for `value_hmac` verification (`AsciiLower` or `Raw`).
+    pub normalizer: Normalizer,
+    /// Default masking configuration for findings produced by this rule.
+    pub mask_default: MaskConfig,
+}
+
+impl UserRegexSpec {
+    /// Builds a synthetic linear regex [`Detector`] for `EngineProgram::compile` passes.
+    #[must_use]
+    pub fn to_synthetic_detector(&self) -> Detector {
+        let version = "0.0.0".parse().expect("0.0.0 is valid semver");
+        Detector {
+            id: ads_types::DetectorId(0),
+            key: self.key.clone(),
+            version,
+            severity: Severity::Medium,
+            category: String::from("user_regex"),
+            jurisdiction: String::new(),
+            tags: Vec::new(),
+            pattern: PatternSpec::Linear(self.pattern.clone()),
+            capabilities_required: Vec::new(),
+            boundary: user_sig_boundary_rule(self.boundary_mode),
+            normalizer: self.normalizer,
+            normalizer_version: NORMALIZER_VERSION_V1,
+            validators: Vec::new(),
+            recognizer: RecognizerSpec::Regex,
+            scoring: ScoringConfig {
+                prior: 0.0,
+                report_threshold: 0.5,
+                pattern_llr: 1.0,
+                field_weights: BTreeMap::new(),
+                context_weights: BTreeMap::new(),
+                left_ctx: 0,
+                right_ctx: 0,
+                full_cell_llr: 0.0,
+                field_token_weights: BTreeMap::new(),
+                peer_detector_weights: BTreeMap::new(),
+                high_recall_threshold: None,
+                external_llr_weight: 1.0,
+            },
+            mask_default: self.mask_default,
+        }
+    }
+}
+
 /// Lookup interface providing [`Detector`] definitions, pack-local [`DictionaryProvider`]s,
-/// and dynamic [`UserSignatureSpec`] entries.
+/// dynamic [`UserSignatureSpec`] entries, and dynamic [`UserRegexSpec`] entries.
 pub trait DetectorCatalog {
     /// Looks up a detector by canonical `detector_key` along with its owning dictionary provider.
     fn get_detector(
@@ -82,6 +136,11 @@ pub trait DetectorCatalog {
 
     /// Looks up a dynamic user signature by canonical `detector_key`.
     fn get_user_signature(&self, _detector_key: &str) -> Option<&UserSignatureSpec> {
+        None
+    }
+
+    /// Looks up a dynamic user linear regex matcher by canonical `detector_key`.
+    fn get_user_regex(&self, _detector_key: &str) -> Option<&UserRegexSpec> {
         None
     }
 }
@@ -134,6 +193,7 @@ impl DetectorCatalog for Vec<Detector> {
 pub struct InMemoryDetectorCatalog {
     detectors: BTreeMap<String, Detector>,
     user_signatures: BTreeMap<String, UserSignatureSpec>,
+    user_regexes: BTreeMap<String, UserRegexSpec>,
     dictionaries: InMemoryDictionaryProvider,
 }
 
@@ -161,6 +221,11 @@ impl InMemoryDetectorCatalog {
         self.user_signatures.insert(sig.key.clone(), sig);
     }
 
+    /// Inserts or replaces a [`UserRegexSpec`] keyed by `regex.key`.
+    pub fn insert_user_regex(&mut self, regex: UserRegexSpec) {
+        self.user_regexes.insert(regex.key.clone(), regex);
+    }
+
     /// Returns a mutable reference to the catalog's dictionary provider.
     pub fn dictionaries_mut(&mut self) -> &mut InMemoryDictionaryProvider {
         &mut self.dictionaries
@@ -180,6 +245,10 @@ impl DetectorCatalog for InMemoryDetectorCatalog {
     fn get_user_signature(&self, detector_key: &str) -> Option<&UserSignatureSpec> {
         self.user_signatures.get(detector_key)
     }
+
+    fn get_user_regex(&self, detector_key: &str) -> Option<&UserRegexSpec> {
+        self.user_regexes.get(detector_key)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -189,6 +258,7 @@ pub(crate) enum ResolvedCatalogRule<'a> {
         dictionaries: Option<&'a dyn DictionaryProvider>,
     },
     UserSignature(&'a UserSignatureSpec),
+    UserRegex(&'a UserRegexSpec),
 }
 
 impl ResolvedCatalogRule<'_> {
@@ -196,7 +266,7 @@ impl ResolvedCatalogRule<'_> {
     pub(crate) const fn is_pcre2(&self) -> bool {
         match self {
             Self::Detector { detector, .. } => detector.pattern.is_pcre2(),
-            Self::UserSignature(_) => false,
+            Self::UserSignature(_) | Self::UserRegex(_) => false,
         }
     }
 
@@ -205,6 +275,7 @@ impl ResolvedCatalogRule<'_> {
         match self {
             Self::Detector { detector, .. } => detector.mask_default,
             Self::UserSignature(sig) => sig.mask_default,
+            Self::UserRegex(regex) => regex.mask_default,
         }
     }
 
@@ -213,6 +284,7 @@ impl ResolvedCatalogRule<'_> {
         match self {
             Self::Detector { detector, .. } => detector.key.as_str(),
             Self::UserSignature(sig) => sig.key.as_str(),
+            Self::UserRegex(regex) => regex.key.as_str(),
         }
     }
 }
@@ -226,10 +298,12 @@ pub(crate) fn lookup_catalog_rule<'a>(
             detector,
             dictionaries,
         })
+    } else if let Some(sig) = catalog.get_user_signature(detector_key) {
+        Some(ResolvedCatalogRule::UserSignature(sig))
     } else {
         catalog
-            .get_user_signature(detector_key)
-            .map(ResolvedCatalogRule::UserSignature)
+            .get_user_regex(detector_key)
+            .map(ResolvedCatalogRule::UserRegex)
     }
 }
 
@@ -433,6 +507,7 @@ pub(crate) fn rule_max_match_bytes(
             Ok(linear.max_match_bytes())
         }
         ResolvedCatalogRule::UserSignature(sig) => Ok(sig.literal.len()),
+        ResolvedCatalogRule::UserRegex(regex) => Ok(regex.pattern.max_match_bytes()),
     }
 }
 
@@ -747,6 +822,12 @@ pub(crate) fn verify_live_rule_span_window(
             master_key,
             expected_value_hmac,
         )),
+        ResolvedCatalogRule::UserRegex(regex) => Ok(verify_live_user_regex_window(
+            window,
+            regex,
+            master_key,
+            expected_value_hmac,
+        )),
     }
 }
 
@@ -789,6 +870,40 @@ fn verify_live_user_signature_window(
     let normalized = sig.normalizer().normalize(span_str);
     let actual_hmac =
         master_key.compute_value_hmac(&sig.key, NORMALIZER_VERSION_V1, normalized.as_bytes());
+    if actual_hmac != expected_value_hmac {
+        return SpanVerifyStatus::ValueChanged;
+    }
+
+    SpanVerifyStatus::Verified
+}
+
+fn verify_live_user_regex_window(
+    window: &ByteWindowSlice<'_>,
+    regex: &UserRegexSpec,
+    master_key: &LedgerMasterKey,
+    expected_value_hmac: Hmac256,
+) -> SpanVerifyStatus {
+    let (start, end) = (window.span.start, window.span.end);
+    if start > end || end > window.bytes.len() {
+        return SpanVerifyStatus::NotAMatch;
+    }
+
+    let Ok(span_str) = std::str::from_utf8(&window.bytes[start..end]) else {
+        return SpanVerifyStatus::NotAMatch;
+    };
+
+    if !regex.pattern.is_anchored_match(span_str) {
+        return SpanVerifyStatus::NotAMatch;
+    }
+
+    let boundary = user_sig_boundary_rule(regex.boundary_mode);
+    if !check_window_boundaries(&boundary, window) {
+        return SpanVerifyStatus::BoundaryBroken;
+    }
+
+    let normalized = regex.normalizer.normalize(span_str);
+    let actual_hmac =
+        master_key.compute_value_hmac(&regex.key, NORMALIZER_VERSION_V1, normalized.as_bytes());
     if actual_hmac != expected_value_hmac {
         return SpanVerifyStatus::ValueChanged;
     }
@@ -927,6 +1042,10 @@ enum CompiledRuleTargets<'a> {
         dictionaries: Option<&'a dyn DictionaryProvider>,
         target_indices: Vec<usize>,
     },
+    UserRegex {
+        regex: &'a UserRegexSpec,
+        target_indices: Vec<usize>,
+    },
     UserSignature {
         sig: &'a UserSignatureSpec,
         target_indices: Vec<usize>,
@@ -954,13 +1073,42 @@ struct CompiledStreamPlan<'a> {
     geometry: StreamGeometry,
 }
 
-fn prepare_stream_program<'a>(targets: &[StreamTarget<'a>]) -> io::Result<CompiledStreamPlan<'a>> {
+fn push_slot_target<'a, T>(
+    slots: &mut BTreeMap<&'a str, usize>,
+    entries: &mut Vec<(T, Vec<usize>)>,
+    key: &'a str,
+    val: T,
+    idx: usize,
+) {
+    if let Some(&slot) = slots.get(key) {
+        entries[slot].1.push(idx);
+    } else {
+        let slot = entries.len();
+        slots.insert(key, slot);
+        entries.push((val, vec![idx]));
+    }
+}
+
+type DetectorSlot<'a> = ((&'a Detector, Option<&'a dyn DictionaryProvider>), Vec<usize>);
+
+struct CollectedStreamSlots<'a> {
+    det_entries: Vec<DetectorSlot<'a>>,
+    regex_entries: Vec<(&'a UserRegexSpec, Vec<usize>)>,
+    sig_entries: Vec<(&'a UserSignatureSpec, Vec<usize>)>,
+    max_match_bytes: usize,
+    max_det_left_lookback: usize,
+    max_right_lookahead: usize,
+}
+
+fn collect_stream_slots<'a>(targets: &[StreamTarget<'a>]) -> io::Result<CollectedStreamSlots<'a>> {
     let mut max_match_bytes = 1usize;
     let mut max_det_left_lookback = 0usize;
     let mut max_right_lookahead = 0usize;
 
     let mut det_slots: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut det_entries: Vec<(&Detector, Option<&dyn DictionaryProvider>, Vec<usize>)> = Vec::new();
+    let mut det_entries: Vec<DetectorSlot<'a>> = Vec::new();
+    let mut regex_slots: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut regex_entries: Vec<(&UserRegexSpec, Vec<usize>)> = Vec::new();
     let mut sig_slots: BTreeMap<&str, usize> = BTreeMap::new();
     let mut sig_entries: Vec<(&UserSignatureSpec, Vec<usize>)> = Vec::new();
 
@@ -981,14 +1129,23 @@ fn prepare_stream_program<'a>(targets: &[StreamTarget<'a>]) -> io::Result<Compil
                     max_det_left_lookback.max(detector.recognizer.max_left_lookback_bytes());
                 max_right_lookahead =
                     max_right_lookahead.max(detector.recognizer.max_right_lookahead_bytes());
-
-                if let Some(&slot) = det_slots.get(detector.key.as_str()) {
-                    det_entries[slot].2.push(idx);
-                } else {
-                    let slot = det_entries.len();
-                    det_slots.insert(detector.key.as_str(), slot);
-                    det_entries.push((detector, dictionaries, vec![idx]));
-                }
+                push_slot_target(
+                    &mut det_slots,
+                    &mut det_entries,
+                    detector.key.as_str(),
+                    (detector, dictionaries),
+                    idx,
+                );
+            }
+            ResolvedCatalogRule::UserRegex(regex) => {
+                max_match_bytes = max_match_bytes.max(regex.pattern.max_match_bytes());
+                push_slot_target(
+                    &mut regex_slots,
+                    &mut regex_entries,
+                    regex.key.as_str(),
+                    regex,
+                    idx,
+                );
             }
             ResolvedCatalogRule::UserSignature(sig) => {
                 let folded_len = if sig.case_insensitive {
@@ -997,26 +1154,56 @@ fn prepare_stream_program<'a>(targets: &[StreamTarget<'a>]) -> io::Result<Compil
                     sig.literal.len()
                 };
                 max_match_bytes = max_match_bytes.max(folded_len);
-
-                if let Some(&slot) = sig_slots.get(sig.key.as_str()) {
-                    sig_entries[slot].1.push(idx);
-                } else {
-                    let slot = sig_entries.len();
-                    sig_slots.insert(sig.key.as_str(), slot);
-                    sig_entries.push((sig, vec![idx]));
-                }
+                push_slot_target(
+                    &mut sig_slots,
+                    &mut sig_entries,
+                    sig.key.as_str(),
+                    sig,
+                    idx,
+                );
             }
         }
     }
 
+    Ok(CollectedStreamSlots {
+        det_entries,
+        regex_entries,
+        sig_entries,
+        max_match_bytes,
+        max_det_left_lookback,
+        max_right_lookahead,
+    })
+}
+
+fn prepare_stream_program<'a>(targets: &[StreamTarget<'a>]) -> io::Result<CompiledStreamPlan<'a>> {
+    let CollectedStreamSlots {
+        det_entries,
+        regex_entries,
+        sig_entries,
+        max_match_bytes,
+        max_det_left_lookback,
+        max_right_lookahead,
+    } = collect_stream_slots(targets)?;
+
     let empty_dicts = InMemoryDictionaryProvider::new();
-    let rule_inputs: Vec<RuleInput<'_>> = det_entries
+    let synthetic_regex_detectors: Vec<Detector> = regex_entries
         .iter()
-        .map(|&(detector, dictionaries, _)| RuleInput {
+        .map(|&(regex, _)| regex.to_synthetic_detector())
+        .collect();
+    let mut rule_inputs: Vec<RuleInput<'_>> =
+        Vec::with_capacity(det_entries.len() + synthetic_regex_detectors.len());
+    for &((detector, dictionaries), _) in &det_entries {
+        rule_inputs.push(RuleInput {
             detector,
             dictionaries: dictionaries.unwrap_or(&empty_dicts),
-        })
-        .collect();
+        });
+    }
+    for detector in &synthetic_regex_detectors {
+        rule_inputs.push(RuleInput {
+            detector,
+            dictionaries: &empty_dicts,
+        });
+    }
     let user_sig_inputs: Vec<UserSignatureInput<'_>> = sig_entries
         .iter()
         .map(|&(sig, _)| UserSignatureInput {
@@ -1027,11 +1214,17 @@ fn prepare_stream_program<'a>(targets: &[StreamTarget<'a>]) -> io::Result<Compil
         .collect();
 
     let mut compiled_targets: Vec<CompiledRuleTargets<'_>> =
-        Vec::with_capacity(det_entries.len() + sig_entries.len());
-    for (detector, dictionaries, target_indices) in det_entries {
+        Vec::with_capacity(det_entries.len() + regex_entries.len() + sig_entries.len());
+    for ((detector, dictionaries), target_indices) in det_entries {
         compiled_targets.push(CompiledRuleTargets::Detector {
             detector,
             dictionaries,
+            target_indices,
+        });
+    }
+    for (regex, target_indices) in regex_entries {
+        compiled_targets.push(CompiledRuleTargets::UserRegex {
+            regex,
             target_indices,
         });
     }
@@ -1515,6 +1708,37 @@ fn scan_stream_window(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn emit_matching_stream_targets(
+    detector_key: &str,
+    normalizer_version: u16,
+    normalized_bytes: &[u8],
+    raw_slice: &str,
+    abs_start: u64,
+    abs_end: u64,
+    status: SpanVerifyStatus,
+    targets: &[StreamTarget<'_>],
+    target_indices: &[usize],
+    out: &mut Vec<StreamMatchedSpan>,
+) {
+    for &target_idx in target_indices {
+        let target = &targets[target_idx];
+        let actual_hmac =
+            target
+                .master_key
+                .compute_value_hmac(detector_key, normalizer_version, normalized_bytes);
+        if actual_hmac == target.expected_value_hmac {
+            out.push(StreamMatchedSpan {
+                start: abs_start,
+                end: abs_end,
+                value: Zeroizing::new(String::from(raw_slice)),
+                status,
+                target_index: target.target_index,
+            });
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn process_stream_candidate_at(
     sub_str: &str,
     abs_start: u64,
@@ -1529,7 +1753,8 @@ fn process_stream_candidate_at(
 ) {
     let raw_slice = &sub_str[cand.start..cand.end];
 
-    match compiled_rule {
+    let (key, boundary, normalizer, normalizer_version, status, target_indices) = match compiled_rule
+    {
         CompiledRuleTargets::Detector {
             detector,
             dictionaries,
@@ -1560,60 +1785,66 @@ fn process_stream_candidate_at(
             } else {
                 SpanVerifyStatus::Verified
             };
-
-            for &target_idx in target_indices {
-                let target = &targets[target_idx];
-                let actual_hmac = target.master_key.compute_value_hmac(
-                    &detector.key,
-                    detector.normalizer_version,
-                    normalized.as_bytes(),
-                );
-                if actual_hmac == target.expected_value_hmac {
-                    out.push(StreamMatchedSpan {
-                        start: abs_start,
-                        end: abs_end,
-                        value: Zeroizing::new(String::from(raw_slice)),
-                        status,
-                        target_index: target.target_index,
-                    });
-                }
-            }
+            emit_matching_stream_targets(
+                &detector.key,
+                detector.normalizer_version,
+                normalized.as_bytes(),
+                raw_slice,
+                abs_start,
+                abs_end,
+                status,
+                targets,
+                target_indices,
+                out,
+            );
+            return;
         }
+        CompiledRuleTargets::UserRegex {
+            regex,
+            target_indices,
+        } => (
+            regex.key.as_str(),
+            user_sig_boundary_rule(regex.boundary_mode),
+            regex.normalizer,
+            NORMALIZER_VERSION_V1,
+            SpanVerifyStatus::Verified,
+            target_indices,
+        ),
         CompiledRuleTargets::UserSignature {
             sig,
             target_indices,
-        } => {
-            let boundary = user_sig_boundary_rule(sig.boundary_mode);
-            if !boundary.check_boundaries(
-                sub_str,
-                cand.start,
-                cand.end,
-                sub_starts_at_bof,
-                sub_ends_at_eof,
-            ) {
-                return;
-            }
-            let normalized = sig.normalizer().normalize(raw_slice);
+        } => (
+            sig.key.as_str(),
+            user_sig_boundary_rule(sig.boundary_mode),
+            sig.normalizer(),
+            NORMALIZER_VERSION_V1,
+            SpanVerifyStatus::Verified,
+            target_indices,
+        ),
+    };
 
-            for &target_idx in target_indices {
-                let target = &targets[target_idx];
-                let actual_hmac = target.master_key.compute_value_hmac(
-                    &sig.key,
-                    NORMALIZER_VERSION_V1,
-                    normalized.as_bytes(),
-                );
-                if actual_hmac == target.expected_value_hmac {
-                    out.push(StreamMatchedSpan {
-                        start: abs_start,
-                        end: abs_end,
-                        value: Zeroizing::new(String::from(raw_slice)),
-                        status: SpanVerifyStatus::Verified,
-                        target_index: target.target_index,
-                    });
-                }
-            }
-        }
+    if !boundary.check_boundaries(
+        sub_str,
+        cand.start,
+        cand.end,
+        sub_starts_at_bof,
+        sub_ends_at_eof,
+    ) {
+        return;
     }
+    let norm_value = normalizer.normalize(raw_slice);
+    emit_matching_stream_targets(
+        key,
+        normalizer_version,
+        norm_value.as_bytes(),
+        raw_slice,
+        abs_start,
+        abs_end,
+        status,
+        targets,
+        target_indices,
+        out,
+    );
 }
 
 fn resolve_non_overlapping_stream_matches(

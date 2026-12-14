@@ -10,10 +10,13 @@ use std::sync::Arc;
 use ads_pack::{
     OverlayDiagnostic, OverlayResolver, Pack, PackSourceKind, ResolvedCatalog, ResolvedDetector,
 };
+use ads_pattern::BoundaryRule;
 use ads_types::{DetectorId, MAX_DETECTORS, PluginFaultSummary};
 use ads_validate::{CustomValidator, Verdict};
 
-use crate::contracts::{Finding, PlanOptions, RecordField, ScanProfile, UserSignature};
+use crate::contracts::{
+    CompiledUserRegex, Finding, PlanOptions, RecordField, ScanProfile, UserRegexRule, UserSignature,
+};
 use crate::error::{DetectError, ScratchBudget};
 use crate::resolver::{Candidate, resolve_conflicts};
 use crate::scorer::{
@@ -24,6 +27,7 @@ use crate::scorer::{
 pub(crate) struct ResolvedPlanInputs {
     pub(crate) detectors: Vec<ResolvedDetector>,
     pub(crate) user_signatures: Vec<UserSignature>,
+    pub(crate) user_regexes: Vec<CompiledUserRegex>,
     pub(crate) key_to_id: BTreeMap<String, DetectorId>,
     pub(crate) diagnostics: Vec<OverlayDiagnostic>,
     pub(crate) max_left_ctx: usize,
@@ -38,7 +42,7 @@ pub(crate) struct ResolvedPlanInputs {
 
 impl ResolvedPlanInputs {
     pub(crate) fn detector_count(&self) -> usize {
-        self.detectors.len() + self.user_signatures.len()
+        self.detectors.len() + self.user_signatures.len() + self.user_regexes.len()
     }
 
     pub(crate) fn find_detector(&self, key: &str) -> Option<DetectorId> {
@@ -49,10 +53,24 @@ impl ResolvedPlanInputs {
         let idx = id.as_usize();
         if idx < self.detectors.len() {
             Some(self.detectors[idx].detector.key.as_str())
+        } else if let Some(sig) = self.user_signatures.get(idx - self.detectors.len()) {
+            Some(sig.key.as_str())
         } else {
-            self.user_signatures
-                .get(idx - self.detectors.len())
-                .map(|sig| sig.key.as_str())
+            self.user_regexes
+                .get(idx - self.detectors.len() - self.user_signatures.len())
+                .map(|r| r.rule.key.as_str())
+        }
+    }
+
+    pub(crate) fn rule_boundary(&self, plan_rule_idx: usize) -> Option<&BoundaryRule> {
+        if plan_rule_idx < self.detectors.len() {
+            Some(&self.detectors[plan_rule_idx].detector.boundary)
+        } else {
+            let regex_base = self.detectors.len() + self.user_signatures.len();
+            plan_rule_idx
+                .checked_sub(regex_base)
+                .and_then(|offset| self.user_regexes.get(offset))
+                .map(|r| &r.boundary)
         }
     }
 }
@@ -93,6 +111,7 @@ pub(crate) fn build_plan_inputs(
         filtered,
         &pack_keys,
         &options.user_signatures,
+        &options.user_regexes,
         catalog.diagnostics().to_vec(),
     )
 }
@@ -110,6 +129,7 @@ pub(crate) fn build_plan_inputs_from_catalog(
     finalize_plan_inputs(
         catalog.detectors().to_vec(),
         &pack_keys,
+        &[],
         &[],
         catalog.diagnostics().to_vec(),
     )
@@ -141,11 +161,12 @@ fn matches_plan_filters(det: &ads_pack::Detector, options: &PlanOptions) -> bool
     true
 }
 
-fn validate_user_signatures(
+fn validate_user_rules(
     user_signatures: &[UserSignature],
+    user_regexes: &[UserRegexRule],
     pack_keys: &BTreeSet<String>,
-) -> Result<(), DetectError> {
-    let mut seen_user_keys = BTreeSet::new();
+) -> Result<Vec<CompiledUserRegex>, DetectError> {
+    let mut seen_sig_keys = BTreeSet::new();
     for sig in user_signatures {
         if sig.key.is_empty() {
             return Err(DetectError::InvalidArgument(String::from(
@@ -164,14 +185,54 @@ fn validate_user_signatures(
                 sig.key
             )));
         }
-        if !seen_user_keys.insert(sig.key.as_str()) {
+        if !seen_sig_keys.insert(sig.key.as_str()) {
             return Err(DetectError::InvalidArgument(format!(
                 "duplicate user signature key '{}'",
                 sig.key
             )));
         }
     }
-    Ok(())
+
+    let mut seen_regex_keys = BTreeSet::new();
+    let mut compiled_regexes = Vec::with_capacity(user_regexes.len());
+    for rule in user_regexes {
+        if rule.key.trim().is_empty() {
+            return Err(DetectError::InvalidArgument(String::from(
+                "user regex key must not be empty",
+            )));
+        }
+        if rule.pattern.is_empty() {
+            return Err(DetectError::InvalidArgument(format!(
+                "user regex '{}' pattern must not be empty",
+                rule.key
+            )));
+        }
+        if pack_keys.contains(&rule.key) {
+            return Err(DetectError::InvalidArgument(format!(
+                "user regex key '{}' collides with pack detector key",
+                rule.key
+            )));
+        }
+        if seen_sig_keys.contains(rule.key.as_str()) {
+            return Err(DetectError::InvalidArgument(format!(
+                "user regex key '{}' collides with user signature key",
+                rule.key
+            )));
+        }
+        if !seen_regex_keys.insert(rule.key.as_str()) {
+            return Err(DetectError::InvalidArgument(format!(
+                "duplicate user regex key '{}'",
+                rule.key
+            )));
+        }
+        let compiled =
+            CompiledUserRegex::compile(rule.clone()).map_err(|source| DetectError::InvalidPattern {
+                key: rule.key.clone(),
+                source,
+            })?;
+        compiled_regexes.push(compiled);
+    }
+    Ok(compiled_regexes)
 }
 
 fn detector_window_bounds(det: &ads_pack::Detector) -> (usize, usize, usize) {
@@ -195,15 +256,30 @@ fn detector_window_bounds(det: &ads_pack::Detector) -> (usize, usize, usize) {
     )
 }
 
+fn checked_detector_id(idx: usize, total_count: usize) -> Result<DetectorId, DetectError> {
+    let raw_id = u16::try_from(idx).map_err(|_| DetectError::TooManyDetectors {
+        count: total_count,
+        max: MAX_DETECTORS,
+    })?;
+    DetectorId::new(raw_id).ok_or(DetectError::TooManyDetectors {
+        count: total_count,
+        max: MAX_DETECTORS,
+    })
+}
+
 fn finalize_plan_inputs(
     mut detectors: Vec<ResolvedDetector>,
     pack_keys: &BTreeSet<String>,
     user_signatures: &[UserSignature],
+    user_regex_rules: &[UserRegexRule],
     diagnostics: Vec<OverlayDiagnostic>,
 ) -> Result<ResolvedPlanInputs, DetectError> {
-    validate_user_signatures(user_signatures, pack_keys)?;
+    let user_regexes = validate_user_rules(user_signatures, user_regex_rules, pack_keys)?;
 
-    let total_count = detectors.len().saturating_add(user_signatures.len());
+    let total_count = detectors
+        .len()
+        .saturating_add(user_signatures.len())
+        .saturating_add(user_regexes.len());
     if total_count > MAX_DETECTORS {
         return Err(DetectError::TooManyDetectors {
             count: total_count,
@@ -217,14 +293,7 @@ fn finalize_plan_inputs(
     let mut max_match_bytes = 0usize;
 
     for (idx, resolved) in detectors.iter_mut().enumerate() {
-        let raw_id = u16::try_from(idx).map_err(|_| DetectError::TooManyDetectors {
-            count: total_count,
-            max: MAX_DETECTORS,
-        })?;
-        let id = DetectorId::new(raw_id).ok_or(DetectError::TooManyDetectors {
-            count: total_count,
-            max: MAX_DETECTORS,
-        })?;
+        let id = checked_detector_id(idx, total_count)?;
         resolved.id = id;
         resolved.detector.id = id;
         key_to_id.insert(resolved.detector.key.clone(), id);
@@ -237,17 +306,16 @@ fn finalize_plan_inputs(
 
     let base = detectors.len();
     for (offset, sig) in user_signatures.iter().enumerate() {
-        let idx = base + offset;
-        let raw_id = u16::try_from(idx).map_err(|_| DetectError::TooManyDetectors {
-            count: total_count,
-            max: MAX_DETECTORS,
-        })?;
-        let id = DetectorId::new(raw_id).ok_or(DetectError::TooManyDetectors {
-            count: total_count,
-            max: MAX_DETECTORS,
-        })?;
+        let id = checked_detector_id(base + offset, total_count)?;
         key_to_id.insert(sig.key.clone(), id);
         max_match_bytes = max_match_bytes.max(sig.literal.len());
+    }
+
+    let regex_base = detectors.len() + user_signatures.len();
+    for (offset, compiled) in user_regexes.iter().enumerate() {
+        let id = checked_detector_id(regex_base + offset, total_count)?;
+        key_to_id.insert(compiled.rule.key.clone(), id);
+        max_match_bytes = max_match_bytes.max(compiled.pattern.max_match_bytes());
     }
 
     let mut peer_entries = Vec::with_capacity(detectors.len());
@@ -283,6 +351,7 @@ fn finalize_plan_inputs(
     Ok(ResolvedPlanInputs {
         detectors,
         user_signatures: user_signatures.to_vec(),
+        user_regexes,
         key_to_id,
         diagnostics,
         max_left_ctx,

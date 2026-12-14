@@ -3,9 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use ads_detect::{ScanProfile, UserSigBoundary, UserSignature};
+use ads_detect::{ScanProfile, UserRegexRule, UserSigBoundary, UserSignature};
 use ads_mem::MemoryProfile;
 use ads_pack::{MaskConfig, TrustStore, parse_pubkey_hex};
+use ads_pattern::LinearPattern;
 use ads_reveal::KeyProviderConfig;
 use ads_types::{ReadPlan, Severity, dsn_has_embedded_credentials};
 use serde::{Deserialize, Serialize};
@@ -329,6 +330,42 @@ impl UserSignatureConfig {
     }
 }
 
+/// User-defined linear regex matcher persisted inside [`ScanProfileConfig`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UserRegexConfig {
+    /// Unique canonical key (must be non-empty and not collide with pack or other user keys).
+    pub key: String,
+    /// Non-empty linear `Pattern IR` source string to match.
+    pub pattern: String,
+    /// Finding severity level.
+    pub severity: Severity,
+    /// Word/substring boundary requirement around matched spans.
+    #[serde(default)]
+    pub boundary_mode: UserSigBoundarySetting,
+    /// Enables ASCII case-folding (`(?i:...)` + `Normalizer::AsciiLower`) during matching.
+    #[serde(default)]
+    pub case_insensitive: bool,
+    /// Default masking configuration for findings produced by this rule.
+    #[serde(default = "default_mask_config")]
+    pub mask_default: MaskConfig,
+}
+
+impl UserRegexConfig {
+    /// Converts to [`ads_detect::UserRegexRule`].
+    #[must_use]
+    pub fn to_user_regex_rule(&self) -> UserRegexRule {
+        UserRegexRule {
+            key: self.key.clone(),
+            pattern: self.pattern.clone(),
+            severity: self.severity,
+            boundary_mode: self.boundary_mode.into(),
+            case_insensitive: self.case_insensitive,
+            mask_default: self.mask_default,
+        }
+    }
+}
+
 /// Scan profile configuration persisted in `profiles/<id>.toml` or an external `.toml` file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -379,6 +416,9 @@ pub struct ScanProfileConfig {
     /// Dynamic user-defined literal signatures included with this profile.
     #[serde(default)]
     pub user_signatures: Vec<UserSignatureConfig>,
+    /// Dynamic user-defined linear regex matchers included with this profile.
+    #[serde(default)]
+    pub user_regexes: Vec<UserRegexConfig>,
 }
 
 impl Default for ScanProfileConfig {
@@ -400,6 +440,7 @@ impl Default for ScanProfileConfig {
             fast_scan_sample_bytes: None,
             stall_timeout_secs: None,
             user_signatures: Vec::new(),
+            user_regexes: Vec::new(),
         }
     }
 }
@@ -582,6 +623,45 @@ pub(crate) fn validate_profile_config(
             return Err(ConfigError::InvalidConfig {
                 reason: format!("duplicate user signature key '{}'", sig.key),
             });
+        }
+    }
+    for rule in &profile.user_regexes {
+        if rule.key.trim().is_empty() {
+            return Err(ConfigError::InvalidConfig {
+                reason: String::from("user_regexes.key must not be empty"),
+            });
+        }
+        if rule.pattern.is_empty() {
+            return Err(ConfigError::InvalidConfig {
+                reason: format!("user regex '{}' pattern must not be empty", rule.key),
+            });
+        }
+        if !seen_keys.insert(rule.key.as_str()) {
+            return Err(ConfigError::InvalidConfig {
+                reason: format!(
+                    "duplicate or colliding user regex key '{}'",
+                    rule.key
+                ),
+            });
+        }
+        if rule.mask_default.mask_char == '\0' || rule.mask_default.mask_char.is_control() {
+            return Err(ConfigError::InvalidConfig {
+                reason: format!(
+                    "user regex '{}' mask_default.mask_char must not be NUL or control character",
+                    rule.key
+                ),
+            });
+        }
+        LinearPattern::parse(&rule.pattern).map_err(|source| ConfigError::InvalidPattern {
+            key: rule.key.clone(),
+            source,
+        })?;
+        if rule.case_insensitive {
+            let wrapped = format!("(?i:{})", rule.pattern);
+            LinearPattern::parse(&wrapped).map_err(|source| ConfigError::InvalidPattern {
+                key: rule.key.clone(),
+                source,
+            })?;
         }
     }
     Ok(())

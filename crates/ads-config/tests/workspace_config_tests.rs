@@ -321,6 +321,7 @@ fn load_job_and_profile_by_id_and_external_path() {
             case_insensitive: true,
             mask_default: MaskConfig::keep_first(3, '*'),
         }],
+        user_regexes: vec![],
     };
     store
         .save_profile(&strict_profile)
@@ -1757,4 +1758,118 @@ fn scan_spec_write_atomic_sanitizes_custom_targets_and_preserves_file_uris() {
             ],
         }
     );
+}
+
+#[test]
+fn scan_profile_user_regexes_validate_linear_patterns_keys_and_masks() {
+    use ads_config::UserRegexConfig;
+
+    let temp = TempDir::new().expect("temp dir");
+    let store = WorkspaceStore::portable(temp.path());
+    store.init_dirs().expect("init dirs");
+
+    let valid_profile = ScanProfileConfig {
+        id: String::from("with-regex"),
+        user_regexes: vec![UserRegexConfig {
+            key: String::from("user.emp_id"),
+            pattern: String::from(r"EMP-\d{6}"),
+            severity: Severity::High,
+            boundary_mode: UserSigBoundarySetting::WholeWord,
+            case_insensitive: true,
+            mask_default: MaskConfig::keep_first(4, '#'),
+        }],
+        ..ScanProfileConfig::default()
+    };
+    store
+        .save_profile(&valid_profile)
+        .expect("save valid profile with user_regexes");
+    let loaded = store.load_profile("with-regex").expect("load profile");
+    assert_eq!(loaded, valid_profile);
+    let rule = loaded.user_regexes[0].to_user_regex_rule();
+    assert_eq!(rule.key, "user.emp_id");
+    assert_eq!(rule.boundary_mode, UserSigBoundary::WholeWord);
+    assert!(rule.case_insensitive);
+
+    // Non-linear / ReDoS patterns must fail with ConfigError::InvalidPattern
+    for bad_pat in [r"(?<=id:)\d+", r".+", r"(a+)\1"] {
+        let bad_profile = ScanProfileConfig {
+            id: String::from("bad-regex"),
+            user_regexes: vec![UserRegexConfig {
+                key: String::from("user.redos"),
+                pattern: String::from(bad_pat),
+                severity: Severity::High,
+                boundary_mode: UserSigBoundarySetting::Substring,
+                case_insensitive: true,
+                mask_default: MaskConfig::redact('*'),
+            }],
+            ..ScanProfileConfig::default()
+        };
+        let err = store.save_profile(&bad_profile).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::InvalidPattern { ref key, .. } if key == "user.redos"),
+            "expected ConfigError::InvalidPattern for {bad_pat:?}, got {err:?}"
+        );
+    }
+
+    // Empty key / pattern rejected with InvalidConfig
+    let empty_pat = ScanProfileConfig {
+        id: String::from("empty-pat"),
+        user_regexes: vec![UserRegexConfig {
+            key: String::from("user.empty"),
+            pattern: String::new(),
+            severity: Severity::Low,
+            boundary_mode: UserSigBoundarySetting::Substring,
+            case_insensitive: false,
+            mask_default: MaskConfig::redact('*'),
+        }],
+        ..ScanProfileConfig::default()
+    };
+    assert!(matches!(
+        store.save_profile(&empty_pat),
+        Err(ConfigError::InvalidConfig { .. })
+    ));
+
+    // Collision between user_signatures and user_regexes rejected
+    let collision = ScanProfileConfig {
+        id: String::from("collision"),
+        user_signatures: vec![UserSignatureConfig {
+            key: String::from("user.shared"),
+            literal: String::from("ABC"),
+            severity: Severity::Low,
+            boundary_mode: UserSigBoundarySetting::Substring,
+            case_insensitive: false,
+            mask_default: MaskConfig::redact('*'),
+        }],
+        user_regexes: vec![UserRegexConfig {
+            key: String::from("user.shared"),
+            pattern: String::from(r"ABC-\d{3}"),
+            severity: Severity::Medium,
+            boundary_mode: UserSigBoundarySetting::Substring,
+            case_insensitive: false,
+            mask_default: MaskConfig::redact('*'),
+        }],
+        ..ScanProfileConfig::default()
+    };
+    assert!(matches!(
+        store.save_profile(&collision),
+        Err(ConfigError::InvalidConfig { .. })
+    ));
+
+    // Invalid mask_default (control char) rejected
+    let bad_mask = ScanProfileConfig {
+        id: String::from("bad-mask"),
+        user_regexes: vec![UserRegexConfig {
+            key: String::from("user.bad_mask"),
+            pattern: String::from(r"ID-\d{4}"),
+            severity: Severity::Medium,
+            boundary_mode: UserSigBoundarySetting::Substring,
+            case_insensitive: false,
+            mask_default: MaskConfig::redact('\0'),
+        }],
+        ..ScanProfileConfig::default()
+    };
+    assert!(matches!(
+        store.save_profile(&bad_mask),
+        Err(ConfigError::InvalidConfig { .. })
+    ));
 }

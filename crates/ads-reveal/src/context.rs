@@ -19,7 +19,9 @@ use crate::resolver::{
     DEFAULT_CONTEXT_RADIUS_CHARS, FlatFileLocatorResolver, LocatorResolver, ResolveLocatorRequest,
     ResolveOutcome, ResolvedContextMeta, head_chars, tail_chars,
 };
-use crate::verify::{DetectorCatalog, SpanVerifyStatus, UserSignatureSpec, lookup_catalog_rule};
+use crate::verify::{
+    DetectorCatalog, SpanVerifyStatus, UserRegexSpec, UserSignatureSpec, lookup_catalog_rule,
+};
 
 /// Extra characters requested around the display radius so neighboring PII near window edges
 /// is still recognized before final snippet slicing in [`ContextDisplayMode::MaskAllFindings`].
@@ -163,11 +165,13 @@ impl fmt::Debug for RevealContextOutcome {
     }
 }
 
-/// [`DetectorCatalog`] adapter backed by an `Arc<DetectionPlan>`, including its user signatures.
+/// [`DetectorCatalog`] adapter backed by an `Arc<DetectionPlan>`, including its user signatures
+/// and user regexes.
 #[derive(Debug, Clone)]
 pub struct DetectionPlanCatalog {
     plan: Arc<DetectionPlan>,
     user_signatures: BTreeMap<String, UserSignatureSpec>,
+    user_regexes: BTreeMap<String, UserRegexSpec>,
 }
 
 impl DetectionPlanCatalog {
@@ -190,9 +194,26 @@ impl DetectionPlanCatalog {
                 )
             })
             .collect();
+        let user_regexes = plan
+            .user_regexes()
+            .iter()
+            .map(|compiled| {
+                (
+                    compiled.rule.key.clone(),
+                    UserRegexSpec {
+                        key: compiled.rule.key.clone(),
+                        pattern: compiled.pattern.clone(),
+                        boundary_mode: compiled.rule.boundary_mode,
+                        normalizer: compiled.normalizer(),
+                        mask_default: compiled.rule.mask_default,
+                    },
+                )
+            })
+            .collect();
         Self {
             plan,
             user_signatures,
+            user_regexes,
         }
     }
 
@@ -221,6 +242,10 @@ impl DetectorCatalog for DetectionPlanCatalog {
 
     fn get_user_signature(&self, detector_key: &str) -> Option<&UserSignatureSpec> {
         self.user_signatures.get(detector_key)
+    }
+
+    fn get_user_regex(&self, detector_key: &str) -> Option<&UserRegexSpec> {
+        self.user_regexes.get(detector_key)
     }
 }
 
@@ -476,6 +501,8 @@ fn mask_config_and_key_for_detector(
         )
     } else if let Some(sig) = plan.user_signature(detector_id) {
         (sig.mask_default, sig.key.as_str())
+    } else if let Some(regex) = plan.user_regex(detector_id) {
+        (regex.rule.mask_default, regex.rule.key.as_str())
     } else {
         (MaskConfig::default(), "")
     }

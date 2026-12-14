@@ -44,11 +44,13 @@ pub use ads_config::{
     ConfigError, ConnectionConfig, JobConfig, Localizer, PackDiscoveryOptions, PackDiscoveryOrigin,
     PackLoadWarning, SCAN_SPEC_FILE_NAME, SCAN_SPEC_SCHEMA_VERSION, ScanIndexEntry,
     ScanPackSnapshot, ScanProfileConfig, ScanSpec, ScanSpecSource, SecretRef, TrustConfig,
-    WorkspaceConfig, WorkspaceMode, WorkspacePaths, WorkspaceStore, validate_connection_config,
+    UserRegexConfig, WorkspaceConfig, WorkspaceMode, WorkspacePaths, WorkspaceStore,
+    validate_connection_config,
 };
 pub use ads_detect::{
     AnalyzerBackend, AnalyzerOutput, CandidateBackend, CandidateProgram, CandidateRule,
-    CandidateScratch, DetectionPlan, ExternalSpanSignal, PlanOptions, ScanProfile, UserSignature,
+    CandidateScratch, CompiledUserRegex, DetectionPlan, ExternalSpanSignal, PlanOptions,
+    ScanProfile, UserRegexRule, UserSignature,
 };
 pub use ads_export::{ExportFormat, ExportGroupBy, StreamExportFormat, StreamingExportSink};
 pub use ads_flow::{FsDiscoveryConfig, STDIN_SOURCE_URI};

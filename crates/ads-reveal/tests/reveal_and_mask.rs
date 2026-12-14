@@ -2545,3 +2545,168 @@ fn truncated_streaming_handles_non_utf8_bytes_at_chunk_boundaries() {
         other => panic!("expected Revealed(2), got {other:?}"),
     }
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn user_regex_spec_reveal_and_transactional_mask_without_pack() {
+    use ads_pattern::LinearPattern;
+    use ads_reveal::{DetectorCatalog, UserRegexSpec};
+
+    let dir = tempdir().expect("tempdir");
+    let file_path = dir.path().join("emp_regex.txt");
+    let trunc_path = dir.path().join("emp_regex_trunc.txt");
+
+    let spec = UserRegexSpec {
+        key: String::from("user.emp_id"),
+        pattern: LinearPattern::parse(r"(?i:EMP-\d{6})").expect("valid linear pattern"),
+        boundary_mode: UserSigBoundary::WholeWord,
+        normalizer: Normalizer::AsciiLower,
+        mask_default: MaskConfig::keep_first(4, '#'),
+    };
+    let mut catalog = InMemoryDetectorCatalog::new();
+    catalog.insert_user_regex(spec.clone());
+    assert_eq!(catalog.get_user_regex("user.emp_id"), Some(&spec));
+    assert!(catalog.get_user_regex("missing").is_none());
+
+    let key = LedgerMasterKey::from_bytes([0x74u8; 32]);
+    let hmac = key.compute_value_hmac(
+        &spec.key,
+        NORMALIZER_VERSION_V1,
+        spec.normalizer.normalize("emp-123456").as_bytes(),
+    );
+
+    let text = "bad xemp-123456 ok emp-123456 tail";
+    write_file_with_mode(&file_path, text.as_bytes(), 0o600);
+
+    let good_start = text.find(" ok ").expect("ok") as u64 + 4;
+    let good_end = good_start + "emp-123456".len() as u64;
+    let good_loc = Locator::file_byte_range("file:///emp_regex.txt", good_start, good_end);
+
+    assert_eq!(
+        OnDemandReveal::reveal(
+            &RevealRequest {
+                file_path: &file_path,
+                locator: &good_loc,
+                detector_key: &spec.key,
+                key_id: *key.key_id(),
+                expected_value_hmac: hmac,
+                encoding: None,
+            },
+            &catalog,
+            &key,
+            None,
+        ),
+        RevealOutcome::Revealed {
+            value: Zeroizing::new(String::from("emp-123456")),
+            status: SpanVerifyStatus::Verified,
+        }
+    );
+
+    let bad_start = text.find("xemp-123456").expect("bad") as u64 + 1;
+    let bad_end = bad_start + "emp-123456".len() as u64;
+    let bad_loc = Locator::file_byte_range("file:///emp_regex.txt", bad_start, bad_end);
+    assert_eq!(
+        OnDemandReveal::reveal(
+            &RevealRequest {
+                file_path: &file_path,
+                locator: &bad_loc,
+                detector_key: &spec.key,
+                key_id: *key.key_id(),
+                expected_value_hmac: hmac,
+                encoding: None,
+            },
+            &catalog,
+            &key,
+            None,
+        ),
+        RevealOutcome::Revealed {
+            value: Zeroizing::new(String::from("emp-123456")),
+            status: SpanVerifyStatus::BoundaryBroken,
+        }
+    );
+
+    let trunc_text = "0123456789abcdef emp-123456 mid xemp-123456 0123456789abcdef EMP-123456 tail";
+    write_file_with_mode(&trunc_path, trunc_text.as_bytes(), 0o600);
+    let trunc_reveal = OnDemandReveal::reveal_object(
+        &ObjectRevealRequest {
+            file_path: &trunc_path,
+            object_flags: ObjectFlags::LOCATORS_TRUNCATED,
+            locators: &[],
+            detector_key: &spec.key,
+            key_id: *key.key_id(),
+            expected_value_hmac: hmac,
+            encoding: None,
+        },
+        &catalog,
+        &key,
+        &RevealOptions {
+            streaming_chunk_bytes: Some(16),
+            ..RevealOptions::default()
+        },
+    );
+    match trunc_reveal {
+        ObjectRevealOutcome::Revealed {
+            occurrences,
+            used_streaming_pass,
+        } => {
+            assert!(used_streaming_pass);
+            assert_eq!(occurrences.len(), 2);
+            assert_eq!(occurrences[0].value.as_str(), "emp-123456");
+            assert_eq!(occurrences[1].value.as_str(), "EMP-123456");
+        }
+        other => panic!("expected Revealed(2), got {other:?}"),
+    }
+
+    // Direct TransactionalMasker uses spec.mask_default (KeepFirst(4, '#'))
+    let item = MaskItem::new(good_loc, spec.key.clone(), *key.key_id(), hmac);
+    let direct_mask = TransactionalMasker::mask_batch(
+        &file_path,
+        &[item],
+        &catalog,
+        &key,
+        &MaskOptions::default(),
+    );
+    assert!(matches!(
+        direct_mask,
+        MaskOutcome::Masked {
+            replaced_count: 1,
+            used_streaming_pass: false,
+            ..
+        }
+    ));
+    assert_eq!(
+        fs::read_to_string(&file_path).expect("read masked direct"),
+        "bad xemp-123456 ok emp-###### tail"
+    );
+
+    // Truncated TransactionalMasker across chunks
+    let trunc_item = MaskItem::new(
+        Locator::file_byte_range("file:///emp_regex_trunc.txt", 0, 0),
+        spec.key.clone(),
+        *key.key_id(),
+        hmac,
+    );
+    let trunc_mask = TransactionalMasker::mask_batch(
+        &trunc_path,
+        &[trunc_item],
+        &catalog,
+        &key,
+        &MaskOptions {
+            object_flags: ObjectFlags::LOCATORS_TRUNCATED,
+            streaming_chunk_bytes: Some(16),
+            ..MaskOptions::default()
+        },
+    );
+    assert!(matches!(
+        trunc_mask,
+        MaskOutcome::Masked {
+            replaced_count: 2,
+            used_streaming_pass: true,
+            ..
+        }
+    ));
+    assert_eq!(
+        fs::read_to_string(&trunc_path).expect("read masked trunc"),
+        "0123456789abcdef emp-###### mid xemp-123456 0123456789abcdef EMP-###### tail"
+    );
+}
