@@ -1,6 +1,7 @@
 //! Deterministic canonical `plan_fingerprint` calculation and `DetectionPlan` manifest helpers.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use ads_config::{ScanProfileConfig, UserSignatureConfig};
@@ -244,8 +245,7 @@ fn compute_plan_fingerprint_internal(
     hasher.finalize().into()
 }
 
-fn hash_resolved_detector(hasher: &mut Sha256, resolved: &ResolvedDetector) {
-    let det = &resolved.detector;
+fn hash_detector_definition(hasher: &mut Sha256, det: &ads_pack::Detector) {
     hash_str(hasher, &det.key);
     hash_str(hasher, &det.version.to_string());
     hash_u16(hasher, det.severity.as_u16());
@@ -265,12 +265,41 @@ fn hash_resolved_detector(hasher: &mut Sha256, resolved: &ResolvedDetector) {
     hash_json(hasher, &det.recognizer);
     hash_scoring(hasher, &det.scoring);
     hash_mask_config(hasher, &det.mask_default);
+}
+
+fn hash_resolved_detector(hasher: &mut Sha256, resolved: &ResolvedDetector) {
+    hash_detector_definition(hasher, &resolved.detector);
 
     // Owning pack identity
     hash_str(hasher, resolved.source_pack.pack_id());
     hash_str(hasher, &resolved.source_pack.pack_version().to_string());
     hasher.update(resolved.source_pack.key_id());
     hash_bool(hasher, resolved.source_pack.is_untrusted());
+}
+
+/// Computes a deterministic SHA-256 hex digest from an already-loaded and verified in-memory [`Pack`].
+#[must_use]
+pub(crate) fn compute_pack_snapshot_digest_hex(pack: &Pack) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"ads.v1.pack_snapshot\0");
+    hash_str(&mut hasher, pack.pack_id());
+    hash_str(&mut hasher, &pack.pack_version().to_string());
+    hash_u16(&mut hasher, pack.min_engine_abi());
+    hasher.update(pack.key_id());
+    hash_bool(&mut hasher, pack.is_untrusted());
+    hash_usize(&mut hasher, pack.detectors().len());
+    for det in pack.detectors() {
+        hash_detector_definition(&mut hasher, det);
+    }
+    let locales: Vec<String> = pack.locales().into_iter().map(str::to_owned).collect();
+    hash_sorted_strings(&mut hasher, &locales);
+
+    let digest: [u8; 32] = hasher.finalize().into();
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 
 fn hash_scoring(hasher: &mut Sha256, scoring: &ads_pack::ScoringConfig) {

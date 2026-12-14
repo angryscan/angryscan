@@ -3,6 +3,7 @@
 
 mod events;
 mod sink;
+mod spec;
 mod types;
 
 use std::fmt;
@@ -12,13 +13,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use ads_config::ScanIndexEntry;
 use ads_export::StreamingExportSink;
 use ads_extract::ExtractorRegistry;
-use ads_flow::{
-    ContextStorePolicy, DataSource, FsDataSource, FsDiscoveryConfig, PipelineConfig, PipelineError,
-    STDIN_SOURCE_URI, ScanPipeline, StdinDataSource,
-};
+use ads_flow::{ContextStorePolicy, DataSource, PipelineConfig, PipelineError, ScanPipeline};
 use ads_mem::{AntiBombLimits, MemoryGovernor, MemoryProfile};
 use ads_reveal::KeyLookup;
 use ads_sink::{
@@ -34,6 +31,11 @@ use crate::workspace::Workspace;
 
 use events::{EVENT_CHANNEL_CAPACITY, EventSubscribers, ObserverArgs, run_event_observer};
 use sink::{CoordinatedSink, StoreCreateParams, build_sinks};
+use spec::{
+    StartScanSpecArgs, index_entry_from_meta, persist_start_scan_metadata,
+    resolve_resume_runtime_overrides, resolve_resume_source, resolve_scan_source,
+    resolve_start_run_options, spec_source_from_scan_source,
+};
 use types::DEFAULT_EVENT_TICK_INTERVAL;
 
 pub use types::{
@@ -184,62 +186,6 @@ fn build_governor(
     (memory_profile, governor)
 }
 
-fn resolve_scan_source(
-    source: ScanSource,
-) -> Result<(Box<dyn DataSource + Send>, Vec<String>), AppError> {
-    match source {
-        ScanSource::Fs(fs_cfg) => {
-            let labels = canonical_target_labels(&fs_cfg.roots);
-            Ok((Box::new(FsDataSource::new(fs_cfg)?), labels))
-        }
-        ScanSource::Stdin => Ok((
-            Box::new(StdinDataSource::from_stdin()),
-            vec![String::from(STDIN_SOURCE_URI)],
-        )),
-        ScanSource::Reader(reader) => Ok((
-            Box::new(StdinDataSource::from_boxed_reader(reader)),
-            vec![String::from(STDIN_SOURCE_URI)],
-        )),
-        ScanSource::Custom { source, targets } => Ok((source, targets)),
-    }
-}
-
-fn resolve_resume_source(
-    scan_ulid: &str,
-    options: &mut ResumeScanOptions,
-    stored_labels: Vec<String>,
-) -> Result<(Box<dyn DataSource + Send>, Vec<String>), AppError> {
-    if let Some(custom) = options.custom_source.take() {
-        return Ok((custom, stored_labels));
-    }
-    if let Some(fs_cfg) = options.fs_discovery_override.take() {
-        let labels = canonical_target_labels(&fs_cfg.roots);
-        return Ok((Box::new(FsDataSource::new(fs_cfg)?), labels));
-    }
-    if let Some(roots) = options.targets_override.take() {
-        let labels = canonical_target_labels(&roots);
-        return Ok((
-            Box::new(FsDataSource::new(FsDiscoveryConfig::new(roots))?),
-            labels,
-        ));
-    }
-    if stored_labels.is_empty() {
-        return Err(AppError::InvalidInput(format!(
-            "scan '{scan_ulid}' has no recorded targets to resume; supply targets_override"
-        )));
-    }
-    if stored_labels.iter().any(|t| t == STDIN_SOURCE_URI) {
-        return Err(AppError::InvalidInput(format!(
-            "scan '{scan_ulid}' originated from stdin and cannot be resumed"
-        )));
-    }
-    let roots: Vec<PathBuf> = stored_labels.iter().map(PathBuf::from).collect();
-    Ok((
-        Box::new(FsDataSource::new(FsDiscoveryConfig::new(roots))?),
-        stored_labels,
-    ))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn build_pipeline_config(
     memory_profile: MemoryProfile,
@@ -302,25 +248,12 @@ pub fn start_scan(
 
     let (memory_profile, governor) =
         build_governor(workspace, options.memory_profile, options.anti_bomb_limits);
-
-    let read_plan = options.read_plan.unwrap_or_else(|| {
-        let window_size = profile
-            .fast_scan_sample_bytes
-            .map_or(65_536, |total| (total / 8).max(4096));
-        profile.read_plan.to_read_plan(1, 8, window_size)
-    });
-    let include_raw_bool = options
-        .include_raw_values
-        .unwrap_or(profile.include_raw_values);
-    let context_radius = options
-        .store_context_radius
-        .or(profile.store_context_radius);
-    let object_stall_timeout = options
-        .object_stall_timeout
-        .or_else(|| profile.stall_timeout_secs.map(Duration::from_secs));
+    let (read_plan, include_raw_bool, context_radius, object_stall_timeout) =
+        resolve_start_run_options(&options, profile);
 
     let incremental_baseline =
         resolve_incremental_baseline(workspace, &options.incremental, plan_fingerprint)?;
+    let spec_source = spec_source_from_scan_source(&source);
     let (boxed_source, target_labels) = resolve_scan_source(source)?;
 
     let telemetry = Arc::new(TelemetryTracker::new());
@@ -345,15 +278,27 @@ pub fn start_scan(
             untrusted_packs_allowed: plan_state.untrusted_packs_allowed,
             untrusted_pack_ids: plan_state.untrusted_pack_ids.clone(),
             targets: target_labels.clone(),
-            job_id: None,
-            trigger: ads_sink::ScanTrigger::default(),
+            job_id: options.job_id.clone(),
+            trigger: options.trigger.clone(),
         },
     )?;
 
     if let Some(ref s) = store {
-        workspace
-            .store()
-            .register_scan(index_entry_from_meta(&s.meta(), target_labels.clone()))?;
+        persist_start_scan_metadata(
+            workspace,
+            s,
+            StartScanSpecArgs {
+                spec_source,
+                plan_state: &plan_state,
+                read_plan,
+                include_raw_values: include_raw_bool,
+                store_context_radius: context_radius,
+                object_stall_timeout,
+                job_id: options.job_id,
+                trigger: options.trigger,
+                target_labels: target_labels.clone(),
+            },
+        )?;
     }
 
     let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -420,13 +365,19 @@ pub fn resume_scan(
             ))
         })?;
 
+    let scan_spec = workspace.store().try_load_scan_spec(scan_ulid)?;
     let stored_labels = workspace
         .store()
         .get_scan(scan_ulid)?
         .map(|e| e.targets)
         .unwrap_or_default();
-    let (boxed_source, effective_labels) =
-        resolve_resume_source(scan_ulid, &mut options, stored_labels)?;
+    let (boxed_source, effective_labels) = resolve_resume_source(
+        scan_ulid,
+        &mut options,
+        scan_spec.as_ref(),
+        stored_labels,
+        &pre_meta.targets,
+    )?;
 
     let (memory_profile, governor) =
         build_governor(workspace, options.memory_profile, options.anti_bomb_limits);
@@ -445,12 +396,8 @@ pub fn resume_scan(
 
     let resume_state = store.export_resume_state();
     let epoch = store.epoch();
-    let context_radius = options
-        .store_context_radius
-        .or(profile.store_context_radius);
-    let object_stall_timeout = options
-        .object_stall_timeout
-        .or_else(|| profile.stall_timeout_secs.map(Duration::from_secs));
+    let (context_radius, object_stall_timeout) =
+        resolve_resume_runtime_overrides(&options, scan_spec.as_ref(), profile);
 
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let pause_flag = Arc::new(AtomicBool::new(false));
@@ -768,34 +715,6 @@ fn resolve_incremental_baseline(
             Ok(None)
         }
     }
-}
-
-fn index_entry_from_meta(meta: &ads_store::ScanMeta, targets: Vec<String>) -> ScanIndexEntry {
-    ScanIndexEntry {
-        scan_ulid: meta.scan_ulid.clone(),
-        started_at_ns: meta.started_at_ns,
-        finished_at_ns: meta.finished_at_ns,
-        status: meta.status,
-        epoch: meta.epoch,
-        scan_profile: meta.scan_profile.clone(),
-        read_plan: meta.read_plan,
-        untrusted_packs_allowed: meta.untrusted_packs_allowed,
-        untrusted_pack_ids: meta.untrusted_pack_ids.clone(),
-        include_raw_values: meta.include_raw_values,
-        targets,
-    }
-}
-
-fn canonical_target_labels(roots: &[PathBuf]) -> Vec<String> {
-    roots
-        .iter()
-        .map(|p| {
-            std::path::absolute(p)
-                .unwrap_or_else(|_| p.clone())
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect()
 }
 
 fn normalize_tick_interval(d: Duration) -> Duration {

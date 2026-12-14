@@ -35,8 +35,9 @@ pub use workspace::{LoadedPlanState, Workspace, WorkspaceKeyRegistry, WorkspaceO
 // Re-export commonly used L2 domain contracts so callers (CLI/TUI/Desktop) need minimal boilerplate.
 pub use ads_config::{
     ConfigError, JobConfig, Localizer, PackDiscoveryOptions, PackDiscoveryOrigin, PackLoadWarning,
-    ScanIndexEntry, ScanProfileConfig, TrustConfig, WorkspaceConfig, WorkspaceMode, WorkspacePaths,
-    WorkspaceStore,
+    SCAN_SPEC_FILE_NAME, SCAN_SPEC_SCHEMA_VERSION, ScanIndexEntry, ScanPackSnapshot,
+    ScanProfileConfig, ScanSpec, ScanSpecSource, TrustConfig, WorkspaceConfig, WorkspaceMode,
+    WorkspacePaths, WorkspaceStore,
 };
 pub use ads_detect::{DetectionPlan, PlanOptions, ScanProfile, UserSignature};
 pub use ads_export::{ExportFormat, ExportGroupBy, StreamExportFormat, StreamingExportSink};

@@ -21,6 +21,7 @@ use crate::packs::{
     load_trust_config_or_default,
 };
 use crate::paths::{WorkspaceMode, WorkspacePaths, resolve_id_or_path, validate_safe_id};
+use crate::scan_spec::ScanSpec;
 
 /// Database-free workspace manager for configs, trust, profiles, jobs, and `scans/index.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,6 +207,24 @@ impl WorkspaceStore {
     /// Removes orphaned `.tmp*` files and `runs/` spill files inside `Completed` scans.
     pub fn cleanup_orphaned_temp_files(&self) -> Result<CleanupReport, ConfigError> {
         cleanup_orphaned_temp_files(&self.paths)
+    }
+
+    /// Validates `scan_ulid` and atomically writes `scans/<scan_ulid>/scan_spec.json`.
+    pub fn save_scan_spec(&self, scan_ulid: &str, spec: &ScanSpec) -> Result<(), ConfigError> {
+        let path = self.paths.scan_spec_file(scan_ulid)?;
+        spec.write_atomic(&path)
+    }
+
+    /// Validates `scan_ulid` and loads `scans/<scan_ulid>/scan_spec.json`.
+    pub fn load_scan_spec(&self, scan_ulid: &str) -> Result<ScanSpec, ConfigError> {
+        let path = self.paths.scan_spec_file(scan_ulid)?;
+        ScanSpec::read(&path)
+    }
+
+    /// Validates `scan_ulid` and loads `scans/<scan_ulid>/scan_spec.json`, returning `Ok(None)` if absent.
+    pub fn try_load_scan_spec(&self, scan_ulid: &str) -> Result<Option<ScanSpec>, ConfigError> {
+        let path = self.paths.scan_spec_file(scan_ulid)?;
+        ScanSpec::try_read(&path)
     }
 }
 

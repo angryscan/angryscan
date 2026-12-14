@@ -153,6 +153,10 @@ pub struct StartScanOptions {
     pub distinct_spill_threshold_bytes: usize,
     /// Optional container anti-bomb limits override.
     pub anti_bomb_limits: Option<AntiBombLimits>,
+    /// Optional job identifier if launched from a configured job.
+    pub job_id: Option<String>,
+    /// Origin trigger that initiated this scan run.
+    pub trigger: ads_config::ScanTrigger,
     /// Observer wake interval for `ProgressTick` / `IndexUpdated` push events (default `150 ms`).
     pub event_tick_interval: Duration,
 }
@@ -172,6 +176,8 @@ impl Default for StartScanOptions {
             cpu_threads: None,
             distinct_spill_threshold_bytes: 0,
             anti_bomb_limits: None,
+            job_id: None,
+            trigger: ads_config::ScanTrigger::default(),
             event_tick_interval: DEFAULT_EVENT_TICK_INTERVAL,
         }
     }
@@ -195,6 +201,8 @@ impl fmt::Debug for StartScanOptions {
                 &self.distinct_spill_threshold_bytes,
             )
             .field("anti_bomb_limits", &self.anti_bomb_limits)
+            .field("job_id", &self.job_id)
+            .field("trigger", &self.trigger)
             .field("event_tick_interval", &self.event_tick_interval)
             .finish()
     }
