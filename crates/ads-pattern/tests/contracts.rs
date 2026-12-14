@@ -306,6 +306,7 @@ fn dialect_scoped_ci_and_unicode_export_rules() {
         Dialect::Vectorscan,
         Dialect::RE2,
         Dialect::PCRE2,
+        Dialect::PostgreSQL,
         Dialect::ClickHouse,
     ] {
         assert_eq!(
@@ -313,16 +314,9 @@ fn dialect_scoped_ci_and_unicode_export_rules() {
                 .export(dialect, BoundaryRule::default())
                 .unwrap()
                 .core_pattern,
-            r"(?i:secret)_[0-9]{4}"
+            r"(?:[Ss][Ee][Cc][Rr][Ee][Tt])_[0-9]{4}"
         );
     }
-    assert!(matches!(
-        scoped_ci.export(Dialect::PostgreSQL, BoundaryRule::default()),
-        Err(PatternError::UnsupportedInDialect {
-            dialect: Dialect::PostgreSQL,
-            ..
-        })
-    ));
 
     let cyr = LinearPattern::parse(r"\p{Cyrillic}{3}").expect("cyrillic must parse");
     for dialect in [
@@ -637,6 +631,7 @@ fn export_escapes_open_bracket_control_chars_and_scoped_ci_negated_class() {
         Dialect::Vectorscan,
         Dialect::RE2,
         Dialect::PCRE2,
+        Dialect::PostgreSQL,
         Dialect::ClickHouse,
     ] {
         assert_eq!(
@@ -644,7 +639,7 @@ fn export_escapes_open_bracket_control_chars_and_scoped_ci_negated_class() {
                 .export(dialect, BoundaryRule::default())
                 .unwrap()
                 .core_pattern,
-            "(?i:[0-9B-Z_b-z])"
+            "(?:[0-9B-Z_b-z])"
         );
     }
 
@@ -1375,6 +1370,252 @@ proptest! {
                 pat.is_anchored_match_with_scratch(&input, &mut scratch).unwrap(),
                 pat.is_anchored_match(&input)
             );
+        }
+    }
+}
+
+#[test]
+fn export_scoped_ci_uses_strict_ascii_semantics_across_all_six_dialects() {
+    let all_dialects = [
+        Dialect::RustRegex,
+        Dialect::RE2,
+        Dialect::Vectorscan,
+        Dialect::PCRE2,
+        Dialect::PostgreSQL,
+        Dialect::ClickHouse,
+    ];
+
+    let key_pat = LinearPattern::parse(r"(?i:key)_\d{4}").unwrap();
+    assert_eq!(key_pat.max_match_bytes(), 8);
+    for dialect in all_dialects {
+        let exported = key_pat.export(dialect, BoundaryRule::default()).unwrap();
+        assert!(!exported.core_pattern.contains("(?i"), "{dialect:?}");
+        assert_eq!(exported.core_pattern, "(?:[Kk][Ee][Yy])_[0-9]{4}");
+        assert_eq!(exported.max_match_bytes, 8);
+
+        let reparsed = LinearPattern::parse(&exported.core_pattern).unwrap();
+        assert_eq!(reparsed.max_match_bytes(), 8);
+        assert!(reparsed.is_anchored_match("KEY_1234"));
+        assert!(reparsed.is_anchored_match("key_1234"));
+        assert!(reparsed.is_anchored_match("KeY_1234"));
+        assert!(!reparsed.is_anchored_match("\u{212A}ey_1234"));
+    }
+
+    let test_pat = LinearPattern::parse(r"(?i:test)_\d{4}").unwrap();
+    assert_eq!(test_pat.max_match_bytes(), 9);
+    for dialect in all_dialects {
+        let exported = test_pat.export(dialect, BoundaryRule::default()).unwrap();
+        assert!(!exported.core_pattern.contains("(?i"), "{dialect:?}");
+        assert_eq!(exported.core_pattern, "(?:[Tt][Ee][Ss][Tt])_[0-9]{4}");
+        assert_eq!(exported.max_match_bytes, 9);
+
+        let reparsed = LinearPattern::parse(&exported.core_pattern).unwrap();
+        assert_eq!(reparsed.max_match_bytes(), 9);
+        assert!(reparsed.is_anchored_match("TEST_1234"));
+        assert!(reparsed.is_anchored_match("test_1234"));
+        assert!(!reparsed.is_anchored_match("te\u{017F}t_1234"));
+    }
+
+    let cyr_pat = LinearPattern::parse("(?i:пароль)").unwrap();
+    assert_eq!(cyr_pat.max_match_bytes(), 12);
+    for dialect in all_dialects {
+        let exported = cyr_pat.export(dialect, BoundaryRule::default()).unwrap();
+        assert!(!exported.core_pattern.contains("(?i"), "{dialect:?}");
+        assert_eq!(exported.core_pattern, "(?:пароль)");
+        assert_eq!(exported.max_match_bytes, 12);
+
+        let reparsed = LinearPattern::parse(&exported.core_pattern).unwrap();
+        assert_eq!(reparsed.max_match_bytes(), 12);
+        assert!(reparsed.is_anchored_match("пароль"));
+        assert!(!reparsed.is_anchored_match("ПАРОЛЬ"));
+        assert!(!reparsed.is_anchored_match("Пароль"));
+    }
+
+    let ci_with_unicode_prop = LinearPattern::parse(r"(?i:key)\p{Cyrillic}").unwrap();
+    for dialect in [
+        Dialect::RustRegex,
+        Dialect::RE2,
+        Dialect::PCRE2,
+        Dialect::ClickHouse,
+    ] {
+        let exported = ci_with_unicode_prop
+            .export(dialect, BoundaryRule::default())
+            .unwrap();
+        assert!(!exported.core_pattern.contains("(?i"));
+        assert_eq!(exported.core_pattern, r"(?:[Kk][Ee][Yy])\p{Cyrillic}");
+    }
+    for dialect in [Dialect::PostgreSQL, Dialect::Vectorscan] {
+        assert!(matches!(
+            ci_with_unicode_prop.export(dialect, BoundaryRule::default()),
+            Err(PatternError::UnsupportedInDialect { dialect: d, .. }) if d == dialect
+        ));
+    }
+}
+
+#[test]
+fn export_scoped_ci_char_classes_and_ranges() {
+    let all_dialects = [
+        Dialect::RustRegex,
+        Dialect::RE2,
+        Dialect::Vectorscan,
+        Dialect::PCRE2,
+        Dialect::PostgreSQL,
+        Dialect::ClickHouse,
+    ];
+
+    let mut test_chars: Vec<char> = (0u8..=127).map(char::from).collect();
+    test_chars.extend([
+        '\u{00A0}', '\u{017F}', // long-s ſ
+        '\u{212A}', // Kelvin sign K
+        'а', 'А', 'п', 'П', 'ё', 'Ё', 'я', 'Я', '😀',
+    ]);
+
+    let single_char_patterns = [
+        r"(?i:[a-c])",
+        r"(?i:[A-C])",
+        r"(?i:[^a])",
+        r"(?i:[^k])",
+        r"(?i:[^s])",
+        r"(?i:[^a-c])",
+        r"(?i:[^a\W])",
+        r"(?i:[a-c\D])",
+        r"(?i:[Z-a])",
+        r"(?i:[^Z-a])",
+        r"(?i:[A-z])",
+        r"(?i:[a-я])",
+    ];
+
+    for raw in single_char_patterns {
+        let orig = LinearPattern::parse(raw).unwrap();
+        for dialect in all_dialects {
+            let exported = orig.export(dialect, BoundaryRule::default()).unwrap();
+            assert!(
+                !exported.core_pattern.contains("(?i"),
+                "pattern `{raw}` exported `{}` with (?i in {dialect:?}",
+                exported.core_pattern
+            );
+            assert_eq!(exported.max_match_bytes, orig.max_match_bytes());
+
+            let reparsed = LinearPattern::parse(&exported.core_pattern).unwrap_or_else(|e| {
+                panic!(
+                    "re-parse failed for `{raw}` -> `{}` ({dialect:?}): {e}",
+                    exported.core_pattern
+                )
+            });
+
+            let mut buf = [0u8; 4];
+            for &ch in &test_chars {
+                let s = ch.encode_utf8(&mut buf);
+                assert_eq!(
+                    reparsed.is_anchored_match(s),
+                    orig.is_anchored_match(s),
+                    "mismatch for `{raw}` -> `{}` on char {ch:?} ({dialect:?})",
+                    exported.core_pattern
+                );
+            }
+        }
+    }
+
+    let ac = LinearPattern::parse("(?i:[a-c])").unwrap();
+    let ac_reparsed = LinearPattern::parse(
+        &ac.export(Dialect::PostgreSQL, BoundaryRule::default())
+            .unwrap()
+            .core_pattern,
+    )
+    .unwrap();
+    assert_eq!(ac_reparsed.max_match_bytes(), 1);
+    for m in ["a", "A", "b", "B", "c", "C"] {
+        assert!(ac_reparsed.is_anchored_match(m));
+    }
+    for nm in ["d", "D", "\u{212A}", "\u{017F}", "а", "А"] {
+        assert!(!ac_reparsed.is_anchored_match(nm));
+    }
+
+    let z_to_a = LinearPattern::parse("(?i:[Z-a])").unwrap();
+    let z_to_a_reparsed = LinearPattern::parse(
+        &z_to_a
+            .export(Dialect::PostgreSQL, BoundaryRule::default())
+            .unwrap()
+            .core_pattern,
+    )
+    .unwrap();
+    assert_eq!(z_to_a_reparsed.max_match_bytes(), 1);
+    for m in ["A", "a", "Z", "z", "[", "\\", "]", "^", "_", "`"] {
+        assert!(z_to_a_reparsed.is_anchored_match(m), "should match {m:?}");
+    }
+    for nm in ["B", "b", "Y", "y", "\u{212A}", "\u{017F}"] {
+        assert!(
+            !z_to_a_reparsed.is_anchored_match(nm),
+            "should not match {nm:?}"
+        );
+    }
+}
+
+#[test]
+fn export_scoped_ci_nested_groups_and_quantifiers() {
+    let all_dialects = [
+        Dialect::RustRegex,
+        Dialect::RE2,
+        Dialect::Vectorscan,
+        Dialect::PCRE2,
+        Dialect::PostgreSQL,
+        Dialect::ClickHouse,
+    ];
+
+    let nested_cases: &[(&str, &[&str], &[&str], usize)] = &[
+        (
+            r"(?i:a(?:b|c)){2}",
+            &["ABac", "abAC", "AbAb"],
+            &["ab", "a", "ABad", "\u{212A}b"],
+            4,
+        ),
+        (
+            r"(?i:k{2})",
+            &["kk", "KK", "Kk", "kK"],
+            &["k", "\u{212A}k", "k\u{212A}"],
+            2,
+        ),
+        (
+            r"(?i:(?:ab|па)){1,2}",
+            &["AB", "abпа", "паAb"],
+            &["ПА", "Па", "abПА"],
+            8,
+        ),
+        (
+            r"(?i:a(?i:b))c",
+            &["abc", "ABc", "aBc", "Abc"],
+            &["abC", "ABC"],
+            3,
+        ),
+    ];
+
+    for &(raw, should_match, should_not_match, expected_max_bytes) in nested_cases {
+        let orig = LinearPattern::parse(raw).unwrap();
+        assert_eq!(orig.max_match_bytes(), expected_max_bytes);
+        for dialect in all_dialects {
+            let exported = orig.export(dialect, BoundaryRule::default()).unwrap();
+            assert!(
+                !exported.core_pattern.contains("(?i"),
+                "{raw} / {dialect:?}"
+            );
+            assert_eq!(exported.max_match_bytes, expected_max_bytes);
+
+            let reparsed = LinearPattern::parse(&exported.core_pattern).unwrap();
+            assert_eq!(reparsed.max_match_bytes(), expected_max_bytes);
+            for s in should_match {
+                assert!(
+                    reparsed.is_anchored_match(s),
+                    "{raw} -> {} must match {s:?}",
+                    exported.core_pattern
+                );
+            }
+            for s in should_not_match {
+                assert!(
+                    !reparsed.is_anchored_match(s),
+                    "{raw} -> {} must NOT match {s:?}",
+                    exported.core_pattern
+                );
+            }
         }
     }
 }
