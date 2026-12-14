@@ -7,7 +7,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::sync::Arc;
 
-use ads_mask::{MaskConfig, mask_str};
+use ads_mask::{MaskConfig, mask_str, mask_str_with_label};
 use ads_pack::{Pack, PackError, PackLoadLimits, TrustStore};
 use ads_pattern::{Dialect, PatternError};
 use ads_types::DetectorId;
@@ -87,6 +87,9 @@ pub const ADS_USER_SIG_BOUNDARY_WHOLE_WORD: u32 = 2;
 pub const ADS_USER_SIG_CASE_INSENSITIVE: u32 = 1 << 0;
 /// Detector metadata flag: bare L0 pattern alone requires external context/syntax.
 pub const ADS_META_REQUIRES_CONTEXT: u32 = 1 << 0;
+
+/// Masking strategy: replace non-empty values with `[REDACTED]` or `[<UPPER_SNAKE_KEY>]`.
+pub const ADS_MASK_REDACT_LABEL: u32 = 5;
 
 /// Borrowed byte slice (`ads_slice_t`).
 #[repr(C)]
@@ -1150,7 +1153,7 @@ pub unsafe fn mask_detector_impl(
     // SAFETY: `pack` checked non-null.
     let pack_ref = unsafe { &*pack };
     let det = lookup_pack_detector(pack_ref, detector_id)?;
-    let masked = mask_str(val, &det.mask_default);
+    let masked = mask_str_with_label(val, &det.mask_default, &det.key);
     // SAFETY: Output buffer arguments validated above.
     unsafe { write_bytes_out(masked.as_bytes(), out_buf, out_cap, out_len) }
 }

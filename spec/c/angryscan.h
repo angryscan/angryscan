@@ -67,7 +67,8 @@ enum {
     ADS_MASK_REDACT = 1,
     ADS_MASK_KEEP_FIRST = 2,
     ADS_MASK_KEEP_LAST = 3,
-    ADS_MASK_PRESERVE_FORMAT = 4
+    ADS_MASK_PRESERVE_FORMAT = 4,
+    ADS_MASK_REDACT_LABEL = 5
 };
 
 typedef struct ads_mask_config_t {

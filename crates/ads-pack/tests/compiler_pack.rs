@@ -2162,3 +2162,35 @@ fn require_locales_rejects_broken_fluent_placeholder_and_empty_interpolation() {
             && message_id == "detector-card-pan-name"
     ));
 }
+
+#[test]
+fn detector_schema_accepts_redact_label_mask_strategy() {
+    let dir = tempfile::tempdir().unwrap();
+    let pack_dir = dir.path().join("pack_redact_label");
+    create_sample_pack_dir(&pack_dir);
+
+    let card_yaml = fs::read_to_string(pack_dir.join("detectors/finance/card.yaml"))
+        .unwrap()
+        .replace(
+            "  strategy: \"PreserveFormat\"\n  keep_first: 4\n  keep_last: 4",
+            "  strategy: \"RedactLabel\"\n  keep_first: 0\n  keep_last: 0",
+        );
+    write_file(&pack_dir.join("detectors/finance/card.yaml"), &card_yaml);
+
+    let sk = SigningKey::from_bytes(&[0x61u8; 32]);
+    let bytes = compile_pack_to_bytes_with_options(
+        &pack_dir,
+        &sk,
+        PackCompileOptions {
+            require_locales: false,
+        },
+    )
+    .expect("RedactLabel strategy must pass detector.schema.json validation and compile");
+
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(&sk.verifying_key().to_bytes()).unwrap();
+    let pack = Pack::from_bytes(&bytes, &trust, &PackLoadLimits::default()).unwrap();
+    let card_id = pack.find_detector("card.pan").unwrap();
+    let det = pack.detector(card_id).unwrap();
+    assert_eq!(det.mask_default, ads_pack::MaskConfig::redact_label());
+}
