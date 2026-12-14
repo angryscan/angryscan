@@ -296,7 +296,7 @@ impl ZeroizeOnDrop for VaultSecretEntry {}
 impl fmt::Debug for VaultSecretEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VaultSecretEntry")
-            .field("value", &"[REDACTED]")
+            .field("value", &self.value)
             .field("created_at_ns", &self.created_at_ns)
             .field("updated_at_ns", &self.updated_at_ns)
             .finish()
@@ -585,6 +585,11 @@ impl SecretVault {
                         reason: String::from("vault file must not be a symbolic link"),
                     });
                 }
+                if !sym_meta.file_type().is_file() {
+                    return Err(SecretVaultError::UnsupportedFormat {
+                        reason: String::from("vault path is not a regular file"),
+                    });
+                }
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(err) => {
@@ -766,8 +771,18 @@ fn seal_payload(
     header[80..104].copy_from_slice(&nonce);
 
     let plaintext = Zeroizing::new(
-        serde_json::to_vec(payload).map_err(|err| SecretVaultError::Serialization(err.to_string()))?,
+        serde_json::to_vec(payload)
+            .map_err(|err| SecretVaultError::Serialization(err.to_string()))?,
     );
+    let total_len = VAULT_HEADER_LEN
+        .saturating_add(plaintext.len())
+        .saturating_add(VAULT_AEAD_TAG_LEN);
+    if total_len > MAX_VAULT_FILE_BYTES {
+        return Err(SecretVaultError::FileTooLarge {
+            size: total_len as u64,
+            max: MAX_VAULT_FILE_BYTES,
+        });
+    }
     let kek = derive_vault_kek(master_key, &hkdf_salt)?;
     let cipher = XChaCha20Poly1305::new(kek.as_ref().into());
     let ciphertext = cipher
@@ -792,8 +807,27 @@ fn seal_payload(
     Ok(out)
 }
 
-fn open_payload(raw: &[u8], master_key: &LedgerMasterKey) -> Result<VaultPayload, SecretVaultError> {
-    let header_bytes = &raw[..VAULT_HEADER_LEN];
+fn open_payload(
+    raw: &[u8],
+    master_key: &LedgerMasterKey,
+) -> Result<VaultPayload, SecretVaultError> {
+    let Some((header_bytes, ciphertext)) = raw.split_at_checked(VAULT_HEADER_LEN) else {
+        return Err(SecretVaultError::UnsupportedFormat {
+            reason: format!(
+                "header truncated: expected {VAULT_HEADER_LEN} bytes, got {}",
+                raw.len()
+            ),
+        });
+    };
+    if ciphertext.len() < VAULT_AEAD_TAG_LEN {
+        return Err(SecretVaultError::UnsupportedFormat {
+            reason: format!(
+                "vault file too short: {} bytes (minimum {})",
+                raw.len(),
+                VAULT_HEADER_LEN + VAULT_AEAD_TAG_LEN
+            ),
+        });
+    }
     let header = parse_vault_header(header_bytes)?;
 
     if !bool::from(header.master_key_id.ct_eq(master_key.key_id())) {
@@ -810,7 +844,7 @@ fn open_payload(raw: &[u8], master_key: &LedgerMasterKey) -> Result<VaultPayload
             .decrypt(
                 XNonce::from_slice(&header.nonce),
                 Payload {
-                    msg: &raw[VAULT_HEADER_LEN..],
+                    msg: ciphertext,
                     aad: header_bytes,
                 },
             )
@@ -1189,6 +1223,10 @@ mod tests {
             created_at_ns: 10,
             updated_at_ns: 20,
         };
+        let value_debug = format!("{:?}", entry.value);
+        assert!(value_debug.contains("[REDACTED]"));
+        assert!(!value_debug.contains("TOP_SECRET_VALUE"));
+
         let mut entries = BTreeMap::new();
         entries.insert(String::from("my_key"), entry);
         let payload = VaultPayload {
@@ -1201,5 +1239,145 @@ mod tests {
         let text = String::from_utf8(buf).expect("utf8");
         assert!(text.contains("[REDACTED]"));
         assert!(!text.contains("TOP_SECRET_VALUE"));
+    }
+
+    #[test]
+    fn derive_vault_kek_is_domain_isolated_from_master_key_and_value_hmac() {
+        let key_a = LedgerMasterKey::from_bytes([0xA1; 32]);
+        let key_b = LedgerMasterKey::from_bytes([0xB2; 32]);
+        let salt1 = [0x11u8; 32];
+        let salt2 = [0x22u8; 32];
+
+        let kek1 = derive_vault_kek(&key_a, &salt1).expect("derive kek1");
+        let kek1_repeat = derive_vault_kek(&key_a, &salt1).expect("derive kek1 repeat");
+        let kek2 = derive_vault_kek(&key_a, &salt2).expect("derive kek2");
+        let derived_b = derive_vault_kek(&key_b, &salt1).expect("derive derived_b");
+
+        assert_eq!(*kek1, *kek1_repeat);
+        assert_ne!(*kek1, *kek2);
+        assert_ne!(*kek1, *derived_b);
+        assert_ne!(kek1.as_ref(), key_a.as_bytes());
+
+        let hmac_info = key_a.compute_value_hmac("ads.v1.secret_vault.kek", 1, &salt1);
+        let hmac_empty = key_a.compute_value_hmac("", 0, &salt1);
+        assert_ne!(kek1.as_ref(), hmac_info.as_bytes());
+        assert_ne!(kek1.as_ref(), hmac_empty.as_bytes());
+
+        let mut expected = [0u8; 32];
+        Hkdf::<Sha256>::new(Some(&salt1), key_a.as_bytes())
+            .expand(VAULT_KEK_INFO, &mut expected)
+            .expect("hkdf expand");
+        assert_eq!(*kek1, expected);
+    }
+
+    #[test]
+    fn seal_payload_rejects_oversize_plaintext_before_encryption() {
+        let key = LedgerMasterKey::from_bytes([0xC3; 32]);
+        let oversized = "x".repeat(MAX_VAULT_FILE_BYTES);
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            String::from("huge"),
+            VaultSecretEntry {
+                value: ZeroizingSecret(Zeroizing::new(oversized)),
+                created_at_ns: 1,
+                updated_at_ns: 1,
+            },
+        );
+        let payload = VaultPayload {
+            schema_version: VAULT_PAYLOAD_SCHEMA_VERSION,
+            entries,
+        };
+
+        let err = seal_payload(&key, &payload).expect_err("oversized payload must fail");
+        assert!(matches!(
+            err,
+            SecretVaultError::FileTooLarge {
+                size,
+                max: MAX_VAULT_FILE_BYTES
+            } if size > MAX_VAULT_FILE_BYTES as u64
+        ));
+    }
+
+    #[test]
+    fn open_payload_rejects_short_inputs_header_variants_and_bad_schema_version() {
+        let key = LedgerMasterKey::from_bytes([0xD4; 32]);
+        for len in [0usize, 1, 103, 104, 119] {
+            let short = vec![0u8; len];
+            assert!(
+                matches!(
+                    open_payload(&short, &key),
+                    Err(SecretVaultError::UnsupportedFormat { .. })
+                ),
+                "expected UnsupportedFormat for len {len}"
+            );
+        }
+
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            String::from("k"),
+            VaultSecretEntry {
+                value: ZeroizingSecret(Zeroizing::new(String::from("v"))),
+                created_at_ns: 1,
+                updated_at_ns: 1,
+            },
+        );
+        let valid_raw = seal_payload(
+            &key,
+            &VaultPayload {
+                schema_version: VAULT_PAYLOAD_SCHEMA_VERSION,
+                entries: entries.clone(),
+            },
+        )
+        .expect("seal valid");
+
+        // Bad magic, format version, KDF alg, AEAD alg, flags
+        let mut bad_magic = valid_raw.clone();
+        bad_magic[0] = b'X';
+        assert!(matches!(
+            open_payload(&bad_magic, &key),
+            Err(SecretVaultError::UnsupportedFormat { .. })
+        ));
+
+        let mut bad_ver = valid_raw.clone();
+        bad_ver[8..10].copy_from_slice(&2u16.to_le_bytes());
+        assert!(matches!(
+            open_payload(&bad_ver, &key),
+            Err(SecretVaultError::UnsupportedFormat { .. })
+        ));
+
+        let mut bad_kdf = valid_raw.clone();
+        bad_kdf[10] = 99;
+        assert!(matches!(
+            open_payload(&bad_kdf, &key),
+            Err(SecretVaultError::UnsupportedFormat { .. })
+        ));
+
+        let mut bad_aead = valid_raw.clone();
+        bad_aead[11] = 99;
+        assert!(matches!(
+            open_payload(&bad_aead, &key),
+            Err(SecretVaultError::UnsupportedFormat { .. })
+        ));
+
+        let mut bad_flags = valid_raw.clone();
+        bad_flags[15] = 1;
+        assert!(matches!(
+            open_payload(&bad_flags, &key),
+            Err(SecretVaultError::UnsupportedFormat { .. })
+        ));
+
+        // Wrong payload schema_version encrypted with valid AEAD tag
+        let bad_schema_raw = seal_payload(
+            &key,
+            &VaultPayload {
+                schema_version: VAULT_PAYLOAD_SCHEMA_VERSION + 1,
+                entries,
+            },
+        )
+        .expect("seal bad schema");
+        assert!(matches!(
+            open_payload(&bad_schema_raw, &key),
+            Err(SecretVaultError::UnsupportedFormat { .. })
+        ));
     }
 }

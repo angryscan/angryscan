@@ -1404,6 +1404,8 @@ mod tests {
                 .mode()
                 & 0o777;
             assert_eq!(mode, 0o600);
+
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
         }
 
         write_atomic_restricted_file_replace(&target, prefix, b"second-replaced-payload")
@@ -1423,6 +1425,14 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600);
         }
+
+        let noclobber_err = write_atomic_restricted_file(&target, b"should-not-clobber")
+            .expect_err("write_atomic_restricted_file must fail with AlreadyExists");
+        assert_eq!(noclobber_err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            fs::read(&target).expect("read after noclobber"),
+            b"second-replaced-payload"
+        );
 
         let entries: Vec<String> = fs::read_dir(&nested_dir)
             .expect("read_dir")
