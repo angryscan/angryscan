@@ -270,15 +270,23 @@ fn resolve_archive_entry_step(
     };
 
     let child_source = if head.starts_with(b"%PDF-") {
-        if let Some(delegated) =
+        let delegated = {
+            let _admission_permit = match acquire_root_admission_if_needed(ctx) {
+                Ok(p) => p,
+                Err(e) => return ResolveOutcome::IoError(e.to_string()),
+            };
+            if let Err(e) = ContainerQuotaState::from_context(ctx) {
+                return ResolveOutcome::IoError(e.to_string());
+            }
             try_delegates_archive_entry(env.delegates, source, name_hint, entry_path, ctx)
-        {
+        };
+        if let Some(delegated) = delegated {
             delegated
         } else {
             let mut input = ExtractInput::from_random_access(Arc::clone(source));
             // `extract_pdf_embedded_file` acquires root admission (when `ctx.depth == 0`) and initializes
-            // `ContainerQuotaState::from_context(ctx)` itself, so dispatch before root admission here to
-            // avoid double admission permits or artificially inflating `ctx.depth`.
+            // `ContainerQuotaState::from_context(ctx)` itself, so the delegate permit above is dropped
+            // before fallback to avoid double admission permits.
             match extract_pdf_embedded_file(&mut input, ctx, entry_path) {
                 Ok(Some(data)) => Ok(child_data_to_source(data)),
                 Ok(None) => Err(ExtractError::Corrupt(format!(
@@ -1051,5 +1059,136 @@ fn resolve_json_path_leaf(
         resolve_yaml_from_source(source, path, archive_path, req, rule, master_key)
     } else {
         resolve_json_from_source(source, path, archive_path, req, rule, master_key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use ads_mask::MaskConfig;
+    use ads_mem::{MemoryGovernor, MemoryPlan, MemoryProfile, PoolCapacities};
+    use ads_reveal::{InMemoryDetectorCatalog, UserSigBoundary, UserSignatureSpec};
+    use ads_types::{Hmac256, Locator};
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn pdf_delegate_returning_none_releases_single_admission_slot_before_fallback() {
+        struct NoneDelegate {
+            calls: AtomicUsize,
+            observed_active: AtomicUsize,
+        }
+
+        impl LocatorResolverDelegate for NoneDelegate {
+            fn delegate_name(&self) -> &'static str {
+                "none-delegate"
+            }
+
+            fn resolve_archive_entry(
+                &self,
+                _source: &Arc<dyn RandomAccessSource>,
+                _name_hint: Option<&str>,
+                _entry_path: &str,
+                ctx: &ExtractContext<'_>,
+            ) -> Result<Option<Arc<dyn RandomAccessSource>>, ExtractError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.observed_active
+                    .store(ctx.governor.admission_stats().active, Ordering::SeqCst);
+                Ok(None)
+            }
+        }
+
+        let plan = MemoryPlan {
+            profile: MemoryProfile::Balanced,
+            host_ram_bytes: 16 * 1024 * 1024,
+            cgroup_v2_max_bytes: None,
+            effective_ceiling_bytes: 16 * 1024 * 1024,
+            total_budget_bytes: 8 * 1024 * 1024,
+            pools: PoolCapacities {
+                compute_scratch: 1024 * 1024,
+                chunk_slab_arena: 2 * 1024 * 1024,
+                container_state: 4 * 1024 * 1024,
+                findings_stream: 1024 * 1024,
+            },
+            io_threads: 1,
+            cpu_threads: 1,
+            container_admission_slots: 1,
+        };
+        let governor = Arc::new(MemoryGovernor::from_plan(plan));
+        let ctx = ExtractContext::new(Arc::clone(&governor));
+
+        let sig = UserSignatureSpec {
+            key: String::from("user.sig.test"),
+            literal: String::from("SECRET"),
+            boundary_mode: UserSigBoundary::Substring,
+            case_insensitive: false,
+            mask_default: MaskConfig::redact_label(),
+        };
+        let mut catalog = InMemoryDetectorCatalog::new();
+        catalog.insert_user_signature(sig.clone());
+        let key = LedgerMasterKey::from_bytes([0x44u8; 32]);
+
+        let loc = Locator::new(
+            "file:///doc.pdf",
+            vec![
+                LocatorSegment::ArchiveEntry {
+                    path: String::from("missing.txt"),
+                },
+                LocatorSegment::FileByteRange { start: 0, end: 6 },
+            ],
+        );
+        let req = ResolveLocatorRequest::new(
+            Path::new("doc.pdf"),
+            &loc,
+            &sig.key,
+            *key.key_id(),
+            Hmac256([0u8; 32]),
+        );
+
+        let delegate = Arc::new(NoneDelegate {
+            calls: AtomicUsize::new(0),
+            observed_active: AtomicUsize::new(0),
+        });
+        let delegates: Vec<Arc<dyn LocatorResolverDelegate>> =
+            vec![Arc::clone(&delegate) as Arc<dyn LocatorResolverDelegate>];
+        let env = ResolveEnv {
+            req: &req,
+            rule: CatalogRule::UserSignature(&sig),
+            master_key: &key,
+            delegates: &delegates,
+            catalog: &catalog,
+            keys: &key,
+        };
+
+        let mut pdf = Vec::from(b"%PDF-1.7\n".as_slice());
+        let obj1_off = pdf.len();
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let obj2_off = pdf.len();
+        pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Count 0 /Kids [] >>\nendobj\n");
+        let xref_off = pdf.len();
+        pdf.extend_from_slice(
+            format!(
+                "xref\n0 3\n0000000000 65535 f \n{obj1_off:010} 00000 n \n{obj2_off:010} 00000 n \ntrailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        let pdf_bytes: Arc<dyn RandomAccessSource> = Arc::new(pdf);
+        let outcome = resolve_segments_recursive(
+            pdf_bytes,
+            Some("doc.pdf"),
+            &loc.segments,
+            Vec::new(),
+            &ctx,
+            env,
+        );
+        assert!(
+            matches!(outcome, ResolveOutcome::IoError(ref msg) if msg.contains("PDF embedded file not found")),
+            "expected fallback into extract_pdf_embedded_file without deadlock, got: {outcome:?}"
+        );
+        assert_eq!(delegate.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(delegate.observed_active.load(Ordering::SeqCst), 1);
+        assert_eq!(governor.admission_stats().active, 0);
     }
 }

@@ -3441,3 +3441,376 @@ fn reveal_object_truncated_propagates_io_error_skips_io_on_pcre2_and_calls_conte
         "file:// LOCATORS_TRUNCATED must call content_len exactly once"
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn reveal_object_truncated_rejects_slice_only_db_record_provider_and_falls_back_for_file_uri() {
+    use ads_reveal::{SourceLocatorProvider, SourceProviderError, SourceSlice};
+
+    struct SliceOnlyDbProvider {
+        uri: String,
+        text: String,
+    }
+
+    impl SourceLocatorProvider for SliceOnlyDbProvider {
+        #[allow(clippy::unnecessary_literal_bound)]
+        fn provider_name(&self) -> &str {
+            "slice-only-db-record"
+        }
+
+        fn supports(&self, uri: &str, locator: &Locator) -> bool {
+            uri == self.uri
+                && locator
+                    .segments
+                    .iter()
+                    .any(|s| matches!(s, LocatorSegment::DbRecord { .. }))
+        }
+
+        fn read_locator_slice(
+            &self,
+            uri: &str,
+            locator: &Locator,
+            _context_bytes: usize,
+        ) -> Result<SourceSlice, SourceProviderError> {
+            if !self.supports(uri, locator) {
+                return Err(SourceProviderError::UnsupportedLocator);
+            }
+            Ok(SourceSlice::from_text(self.text.clone()))
+        }
+    }
+
+    struct LenWithoutReadAtProvider {
+        uri: String,
+        len: u64,
+    }
+
+    impl SourceLocatorProvider for LenWithoutReadAtProvider {
+        #[allow(clippy::unnecessary_literal_bound)]
+        fn provider_name(&self) -> &str {
+            "len-without-read-at"
+        }
+
+        fn supports(&self, uri: &str, _locator: &Locator) -> bool {
+            uri == self.uri
+        }
+
+        fn read_locator_slice(
+            &self,
+            _uri: &str,
+            _locator: &Locator,
+            _context_bytes: usize,
+        ) -> Result<SourceSlice, SourceProviderError> {
+            Err(SourceProviderError::UnsupportedLocator)
+        }
+
+        fn content_len(&self, uri: &str) -> Result<Option<u64>, SourceProviderError> {
+            if uri == self.uri {
+                Ok(Some(self.len))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    struct SliceOnlyFileSupportProvider {
+        uri: String,
+    }
+
+    impl SourceLocatorProvider for SliceOnlyFileSupportProvider {
+        #[allow(clippy::unnecessary_literal_bound)]
+        fn provider_name(&self) -> &str {
+            "slice-only-file-support"
+        }
+
+        fn supports(&self, uri: &str, _locator: &Locator) -> bool {
+            uri == self.uri
+        }
+
+        fn read_locator_slice(
+            &self,
+            _uri: &str,
+            _locator: &Locator,
+            _context_bytes: usize,
+        ) -> Result<SourceSlice, SourceProviderError> {
+            Err(SourceProviderError::UnsupportedLocator)
+        }
+    }
+
+    let key = LedgerMasterKey::from_bytes([0x65u8; 32]);
+    let det = card_detector();
+    let mut catalog = InMemoryDetectorCatalog::new();
+    catalog.insert(det.clone());
+    let expected_hmac = key.compute_value_hmac(
+        &det.key,
+        det.normalizer_version,
+        det.normalizer.normalize("4276 3800 1234 5679").as_bytes(),
+    );
+
+    let pg_uri = "postgres://db/app#public.users";
+    let cell_text = "customer card 4276 3800 1234 5679 active";
+    let start = cell_text.find("4276 3800 1234 5679").unwrap() as u64;
+    let end = start + "4276 3800 1234 5679".len() as u64;
+    let db_loc = Locator::new(
+        pg_uri,
+        vec![LocatorSegment::DbRecord {
+            schema: Some(String::from("public")),
+            table: String::from("users"),
+            row_locator: String::from("id=7"),
+            column: String::from("notes"),
+            byte_range: Some((start, end)),
+        }],
+    );
+
+    let db_provider = SliceOnlyDbProvider {
+        uri: String::from(pg_uri),
+        text: String::from(cell_text),
+    };
+    let db_trunc = OnDemandReveal::reveal_object(
+        &ObjectRevealRequest {
+            file_path: Path::new(""),
+            source_uri: Some(pg_uri),
+            object_flags: ObjectFlags::LOCATORS_TRUNCATED,
+            locators: std::slice::from_ref(&db_loc),
+            detector_key: &det.key,
+            key_id: *key.key_id(),
+            expected_value_hmac: expected_hmac,
+            encoding: None,
+        },
+        &catalog,
+        &key,
+        &RevealOptions {
+            source_provider: Some(&db_provider),
+            ..RevealOptions::default()
+        },
+    );
+    assert_eq!(
+        db_trunc,
+        ObjectRevealOutcome::UnsupportedLocator,
+        "LOCATORS_TRUNCATED must not silently scan only the first DbRecord slice"
+    );
+
+    // Provider returning content_len=Some(_) but read_at=None must also return UnsupportedLocator
+    let partial_uri = "s3://bucket/partial.txt";
+    let partial_provider = LenWithoutReadAtProvider {
+        uri: String::from(partial_uri),
+        len: 64,
+    };
+    let partial_res = OnDemandReveal::reveal_object(
+        &ObjectRevealRequest {
+            file_path: Path::new(""),
+            source_uri: Some(partial_uri),
+            object_flags: ObjectFlags::LOCATORS_TRUNCATED,
+            locators: &[],
+            detector_key: &det.key,
+            key_id: *key.key_id(),
+            expected_value_hmac: expected_hmac,
+            encoding: None,
+        },
+        &catalog,
+        &key,
+        &RevealOptions {
+            source_provider: Some(&partial_provider),
+            ..RevealOptions::default()
+        },
+    );
+    assert_eq!(partial_res, ObjectRevealOutcome::UnsupportedLocator);
+
+    // file:// URI with empty locators + LOCATORS_TRUNCATED falls back to local reveal_streaming
+    // even when provider.supports(uri, empty_loc) is true and content_len returns Ok(None).
+    let dir = tempdir().expect("tempdir");
+    let local_path = dir.path().join("fallback_stream.txt");
+    write_file_with_mode(&local_path, cell_text.as_bytes(), 0o600);
+    let local_uri = format!("file://{}", local_path.display());
+    let file_slice_provider = SliceOnlyFileSupportProvider {
+        uri: local_uri.clone(),
+    };
+    let file_fallback = OnDemandReveal::reveal_object(
+        &ObjectRevealRequest {
+            file_path: Path::new(""),
+            source_uri: Some(&local_uri),
+            object_flags: ObjectFlags::LOCATORS_TRUNCATED,
+            locators: &[],
+            detector_key: &det.key,
+            key_id: *key.key_id(),
+            expected_value_hmac: expected_hmac,
+            encoding: None,
+        },
+        &catalog,
+        &key,
+        &RevealOptions {
+            source_provider: Some(&file_slice_provider),
+            ..RevealOptions::default()
+        },
+    );
+    assert!(matches!(
+        file_fallback,
+        ObjectRevealOutcome::Revealed {
+            used_streaming_pass: true,
+            ref occurrences,
+        } if occurrences.len() == 1 && occurrences[0].value.as_str() == "4276 3800 1234 5679"
+    ));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn utf16_slice_with_odd_base_offset_verifies_boundary_and_decodes_context_cleanly() {
+    use ads_reveal::{
+        FlatFileLocatorResolver, LocatorResolver, ResolveLocatorRequest, ResolveOutcome,
+        SourceLocatorProvider, SourceProviderError, SourceSlice,
+    };
+
+    struct OddOffsetUtf16Provider {
+        uri: String,
+        full_bytes: Vec<u8>,
+        base_offset: u64,
+        slice_end: usize,
+    }
+
+    impl SourceLocatorProvider for OddOffsetUtf16Provider {
+        #[allow(clippy::unnecessary_literal_bound)]
+        fn provider_name(&self) -> &str {
+            "odd-offset-utf16"
+        }
+
+        fn supports(&self, uri: &str, locator: &Locator) -> bool {
+            uri == self.uri && ads_reveal::extract_flat_file_range(locator).is_some()
+        }
+
+        fn read_locator_slice(
+            &self,
+            uri: &str,
+            locator: &Locator,
+            _context_bytes: usize,
+        ) -> Result<SourceSlice, SourceProviderError> {
+            if !self.supports(uri, locator) {
+                return Err(SourceProviderError::UnsupportedLocator);
+            }
+            let start = usize::try_from(self.base_offset).unwrap();
+            let end = self.slice_end.min(self.full_bytes.len());
+            Ok(SourceSlice::from_bytes(self.full_bytes[start..end].to_vec())
+                .with_base_offset(self.base_offset)
+                .with_total_len(self.full_bytes.len() as u64))
+        }
+
+        fn read_at(
+            &self,
+            uri: &str,
+            offset: u64,
+            len: usize,
+        ) -> Result<Option<Vec<u8>>, SourceProviderError> {
+            if uri != self.uri {
+                return Ok(None);
+            }
+            let start = usize::try_from(offset).unwrap_or(self.full_bytes.len());
+            if start >= self.full_bytes.len() {
+                return Ok(Some(Vec::new()));
+            }
+            let end = start.saturating_add(len).min(self.full_bytes.len());
+            Ok(Some(self.full_bytes[start..end].to_vec()))
+        }
+    }
+
+    let key = LedgerMasterKey::from_bytes([0x66u8; 32]);
+    let det = card_detector();
+    let mut catalog = InMemoryDetectorCatalog::new();
+    catalog.insert(det.clone());
+    let expected_hmac = key.compute_value_hmac(
+        &det.key,
+        det.normalizer_version,
+        det.normalizer.normalize("4276 3800 1234 5679").as_bytes(),
+    );
+
+    // Case 1: Boundary verification on UTF-16LE slice with odd base_offset = 3 (after BOM + 1 byte).
+    // Preceding char is '1' (`0x31 0x00` at bytes 4..6), which MUST trigger BoundaryBroken for BoundarySpec::Digit.
+    // Without even alignment in verify_slice_span_window, `[0x00, 0x31, 0x00]` decodes to "\u{3100}\u{FFFD}"
+    // and falsely reports Verified!
+    let broken_text = " 14276 3800 1234 5679 end";
+    let mut broken_bytes = vec![0xFF, 0xFE];
+    for unit in broken_text.encode_utf16() {
+        broken_bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let broken_uri = "s3://bucket/odd_broken_utf16le.txt";
+    let broken_char_start = broken_text[..broken_text.find("4276 3800 1234 5679").unwrap()]
+        .chars()
+        .count() as u64;
+    let broken_start = 2 + broken_char_start * 2; // 6
+    let broken_end = broken_start + 19 * 2;
+    let broken_loc = Locator::file_byte_range(broken_uri, broken_start, broken_end);
+    let broken_provider = OddOffsetUtf16Provider {
+        uri: String::from(broken_uri),
+        full_bytes: broken_bytes.clone(),
+        base_offset: 3, // odd! prefix_bytes = bytes[3..6] = [0x00, 0x31, 0x00]
+        slice_end: broken_bytes.len(),
+    };
+
+    let broken_reveal = OnDemandReveal::reveal_with_options(
+        &RevealRequest {
+            file_path: Path::new(""),
+            source_uri: Some(broken_uri),
+            locator: &broken_loc,
+            detector_key: &det.key,
+            key_id: *key.key_id(),
+            expected_value_hmac: expected_hmac,
+            encoding: None,
+        },
+        &catalog,
+        &key,
+        &RevealOptions {
+            source_provider: Some(&broken_provider),
+            ..RevealOptions::default()
+        },
+    );
+    assert_eq!(
+        broken_reveal,
+        RevealOutcome::Revealed {
+            value: Zeroizing::new(String::from("4276 3800 1234 5679")),
+            status: SpanVerifyStatus::BoundaryBroken,
+        }
+    );
+
+    // Case 2: Context window decoding on UTF-16LE slice with odd base_offset = 5.
+    let ok_text = "alpha bravo card 4276 3800 1234 5679 charlie";
+    let mut ok_bytes = vec![0xFF, 0xFE];
+    for unit in ok_text.encode_utf16() {
+        ok_bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let ok_uri = "s3://bucket/odd_context_utf16le.txt";
+    let ok_char_start = ok_text[..ok_text.find("4276 3800 1234 5679").unwrap()]
+        .chars()
+        .count() as u64;
+    let ok_start = 2 + ok_char_start * 2;
+    let ok_end = ok_start + 19 * 2;
+    let ok_loc = Locator::file_byte_range(ok_uri, ok_start, ok_end);
+    let ok_provider = OddOffsetUtf16Provider {
+        uri: String::from(ok_uri),
+        full_bytes: ok_bytes.clone(),
+        base_offset: 5, // odd!
+        slice_end: ok_bytes.len() - 3,
+    };
+
+    let mut resolve_req =
+        ResolveLocatorRequest::new(Path::new(""), &ok_loc, &det.key, *key.key_id(), expected_hmac);
+    resolve_req.source_uri = Some(ok_uri);
+    resolve_req.source_provider = Some(&ok_provider);
+    match FlatFileLocatorResolver.resolve(&resolve_req, &catalog, &key) {
+        ResolveOutcome::Resolved(span) => {
+            assert_eq!(span.status, SpanVerifyStatus::Verified);
+            assert_eq!(span.matched_value.as_str(), "4276 3800 1234 5679");
+            assert_eq!(
+                &span.context_window[span.match_range_in_window.clone()],
+                "4276 3800 1234 5679"
+            );
+            assert!(
+                !span.context_window.contains('\u{FFFD}'),
+                "odd base_offset UTF-16 context must not contain U+FFFD: {:?}",
+                span.context_window.as_str()
+            );
+            assert!(
+                span.context_window.contains("bravo card 4276 3800 1234 5679"),
+                "expected clean decoded UTF-16 prefix in context_window, got: {:?}",
+                span.context_window.as_str()
+            );
+        }
+        other => panic!("expected Resolved for odd base_offset UTF-16 slice, got {other:?}"),
+    }
+}

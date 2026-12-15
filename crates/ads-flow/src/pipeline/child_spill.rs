@@ -53,6 +53,12 @@ impl ChildSpillFile {
                 use std::os::unix::fs::OpenOptionsExt;
                 opts.mode(0o600);
             }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                // FILE_FLAG_DELETE_ON_CLOSE ensures Windows deletes the spill file on close/crash.
+                opts.custom_flags(0x0400_0000);
+            }
             match opts.open(&path) {
                 Ok(file) => {
                     #[cfg(unix)]

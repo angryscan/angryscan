@@ -553,6 +553,9 @@ fn decode_context_window(
     } else if codec.is_utf16() {
         let big_endian = codec == TextCodec::Utf16Be;
         if ctx_start > 0 {
+            if prefix_bytes.len() % 2 == 1 {
+                prefix_bytes = &prefix_bytes[1..];
+            }
             prefix_bytes = skip_leading_utf16_low_surrogate(prefix_bytes, big_endian);
         }
         if ctx_end < file_len {

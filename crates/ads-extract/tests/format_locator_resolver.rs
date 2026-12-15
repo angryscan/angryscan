@@ -2623,3 +2623,139 @@ fn format_locator_resolver_routes_non_file_uri_through_source_provider() {
         other => panic!("expected Resolved via FormatLocatorResolver, got {other:?}"),
     }
 }
+
+#[test]
+fn gate6_f3_pdf_archive_entry_delegate_enforces_quota_and_releases_admission_before_fallback() {
+    struct QuotaInspectingPdfDelegate {
+        calls: AtomicUsize,
+        observed_active_permits: AtomicUsize,
+        return_child: Option<Vec<u8>>,
+    }
+
+    impl LocatorResolverDelegate for QuotaInspectingPdfDelegate {
+        fn delegate_name(&self) -> &'static str {
+            "quota-inspecting-pdf-delegate"
+        }
+
+        fn resolve_archive_entry(
+            &self,
+            _source: &Arc<dyn RandomAccessSource>,
+            _name_hint: Option<&str>,
+            entry_path: &str,
+            ctx: &ExtractContext<'_>,
+        ) -> Result<Option<Arc<dyn RandomAccessSource>>, ExtractError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.observed_active_permits
+                .store(ctx.governor.admission_stats().active, Ordering::SeqCst);
+            if entry_path == "attached.txt"
+                && let Some(bytes) = &self.return_child
+            {
+                return Ok(Some(Arc::new(bytes.clone())));
+            }
+            Ok(None)
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let plan = build_test_plan();
+    let catalog = ads_reveal::DetectionPlanCatalog::new(plan);
+    let key = LedgerMasterKey::from_bytes([0xA1u8; 32]);
+    let email = "pdf.quota@example.com";
+    let child_text = format!("hello {email} world");
+    let email_start = child_text.find(email).unwrap() as u64;
+    let email_end = email_start + email.len() as u64;
+    let hmac = key.compute_value_hmac("global.contact.email", NORMALIZER_VERSION_V1, email.as_bytes());
+
+    let minimal_pdf = b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF";
+    let pdf_path = dir.path().join("doc.pdf");
+    fs::write(&pdf_path, minimal_pdf).unwrap();
+
+    // 1. Nested PDF at depth=1 inside ZIP with max_depth=0:
+    // ContainerQuotaState::from_context must reject BEFORE invoking the %PDF- delegate.
+    let zip_buf = build_zip(&[("inner.pdf", minimal_pdf, 0)]);
+    let zip_path = dir.path().join("outer.zip");
+    fs::write(&zip_path, &zip_buf).unwrap();
+
+    let nested_delegate = Arc::new(QuotaInspectingPdfDelegate {
+        calls: AtomicUsize::new(0),
+        observed_active_permits: AtomicUsize::new(0),
+        return_child: Some(child_text.as_bytes().to_vec()),
+    });
+    let max_depth_zero_resolver = FormatLocatorResolver::with_limits(AntiBombLimits {
+        max_depth: 0,
+        ..AntiBombLimits::default()
+    })
+    .with_delegate(Arc::clone(&nested_delegate) as Arc<dyn LocatorResolverDelegate>);
+
+    let nested_loc = Locator::new(
+        "file:///outer.zip",
+        vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("inner.pdf"),
+            },
+            LocatorSegment::ArchiveEntry {
+                path: String::from("attached.txt"),
+            },
+            LocatorSegment::FileByteRange {
+                start: email_start,
+                end: email_end,
+            },
+        ],
+    );
+    let nested_req = ads_reveal::ResolveLocatorRequest::new(
+        &zip_path,
+        &nested_loc,
+        "global.contact.email",
+        *key.key_id(),
+        hmac,
+    );
+    let nested_out = max_depth_zero_resolver.resolve(&nested_req, &catalog, &key);
+    assert!(
+        matches!(nested_out, ResolveOutcome::IoError(ref msg) if msg.contains("depth")),
+        "expected max_depth quota error before %PDF- delegate, got: {nested_out:?}"
+    );
+    assert_eq!(
+        nested_delegate.calls.load(Ordering::SeqCst),
+        0,
+        "%PDF- delegate must NOT run when ContainerQuotaState::from_context fails max_depth"
+    );
+
+    // 2. Top-level %PDF- (depth == 0) must hold root admission permit during delegate call.
+    let root_delegate = Arc::new(QuotaInspectingPdfDelegate {
+        calls: AtomicUsize::new(0),
+        observed_active_permits: AtomicUsize::new(0),
+        return_child: Some(child_text.into_bytes()),
+    });
+    let root_resolver = FormatLocatorResolver::new()
+        .with_delegate(Arc::clone(&root_delegate) as Arc<dyn LocatorResolverDelegate>);
+    let root_loc = Locator::new(
+        "file:///doc.pdf",
+        vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("attached.txt"),
+            },
+            LocatorSegment::FileByteRange {
+                start: email_start,
+                end: email_end,
+            },
+        ],
+    );
+    let root_req = ads_reveal::ResolveLocatorRequest::new(
+        &pdf_path,
+        &root_loc,
+        "global.contact.email",
+        *key.key_id(),
+        hmac,
+    );
+    let root_out = root_resolver.resolve(&root_req, &catalog, &key);
+    assert!(
+        matches!(root_out, ResolveOutcome::Resolved(ref s) if s.status == SpanVerifyStatus::Verified),
+        "expected delegated reveal to succeed, got: {root_out:?}"
+    );
+    assert_eq!(root_delegate.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        root_delegate.observed_active_permits.load(Ordering::SeqCst),
+        1,
+        "root admission permit must be held while %PDF- delegate executes"
+    );
+}

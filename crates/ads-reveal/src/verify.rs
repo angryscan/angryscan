@@ -794,10 +794,29 @@ pub(crate) fn verify_slice_span_window(
         return Ok((Zeroizing::new(String::new()), SpanVerifyStatus::NotAMatch));
     }
 
+    let (bound_start, bound_end) = compute_window_bounds(total_len, raw_start, raw_end, codec);
+    let mut local_start = bound_start.clamp(window_start, raw_start);
+    let mut local_end = bound_end.clamp(raw_end, window_end);
+    if codec.is_utf16() {
+        if (raw_start - local_start) % 2 == 1 {
+            local_start += 1;
+        }
+        if (local_end - raw_end) % 2 == 1 {
+            local_end -= 1;
+        }
+    }
+
+    let Ok(slice_start) = usize::try_from(local_start - window_start) else {
+        return Ok((Zeroizing::new(String::new()), SpanVerifyStatus::NotAMatch));
+    };
+    let Ok(slice_end) = usize::try_from(local_end - window_start) else {
+        return Ok((Zeroizing::new(String::new()), SpanVerifyStatus::NotAMatch));
+    };
+
     verify_decoded_window_slice(
-        &slice.bytes,
-        window_start,
-        window_end,
+        &slice.bytes[slice_start..slice_end],
+        local_start,
+        local_end,
         total_len,
         raw_start,
         raw_end,

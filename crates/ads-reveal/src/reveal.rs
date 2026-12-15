@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{Cursor, Seek, SeekFrom};
+use std::io::{Seek, SeekFrom};
 use std::path::Path;
 
 use ads_types::{Hmac256, Locator, ObjectFlags};
@@ -584,21 +584,9 @@ fn reveal_streaming_with_provider_mode(
             provider, uri, request, rule, master_key, options, total_len,
         ),
         Err(SourceProviderError::Io(msg)) => ObjectRevealOutcome::IoError(msg),
-        Ok(None) => {
-            if fallback_to_local_fs && !provider.supports(uri, &Locator::new(uri, Vec::new())) {
-                return reveal_streaming(request, rule, master_key, options);
-            }
-            stream_from_slice_provider_for_rule(provider, uri, request, rule, master_key, options)
-        }
-        Err(SourceProviderError::UnsupportedLocator) => {
+        Ok(None) | Err(SourceProviderError::UnsupportedLocator) => {
             if fallback_to_local_fs {
-                if provider.supports(uri, &Locator::new(uri, Vec::new())) {
-                    stream_from_slice_provider_for_rule(
-                        provider, uri, request, rule, master_key, options,
-                    )
-                } else {
-                    reveal_streaming(request, rule, master_key, options)
-                }
+                reveal_streaming(request, rule, master_key, options)
             } else {
                 ObjectRevealOutcome::UnsupportedLocator
             }
@@ -644,55 +632,6 @@ fn reveal_streaming_from_known_len(
         options.custom_validator,
         chunk_bytes,
         0,
-    )
-}
-
-fn stream_from_slice_provider_for_rule(
-    provider: &dyn SourceLocatorProvider,
-    uri: &str,
-    request: &ObjectRevealRequest<'_>,
-    rule: ResolvedCatalogRule<'_>,
-    master_key: &LedgerMasterKey,
-    options: &RevealOptions<'_>,
-) -> ObjectRevealOutcome {
-    let targets = [StreamTarget {
-        target_index: 0,
-        rule,
-        master_key,
-        expected_value_hmac: request.expected_value_hmac,
-    }];
-    let chunk_bytes = options
-        .streaming_chunk_bytes
-        .unwrap_or(DEFAULT_STREAMING_CHUNK_BYTES);
-    let fallback_loc;
-    let probe_loc = if let Some(first) = request.locators.first() {
-        first
-    } else {
-        fallback_loc = Locator::new(uri, Vec::new());
-        &fallback_loc
-    };
-    if !provider.supports(uri, probe_loc) {
-        return ObjectRevealOutcome::UnsupportedLocator;
-    }
-    let slice = match provider.read_locator_slice(uri, probe_loc, usize::MAX) {
-        Ok(s) => s,
-        Err(SourceProviderError::UnsupportedLocator) => {
-            return ObjectRevealOutcome::UnsupportedLocator;
-        }
-        Err(SourceProviderError::Io(msg)) => return ObjectRevealOutcome::IoError(msg),
-    };
-    let codec = match resolve_slice_codec(provider, uri, request.encoding.as_deref(), &slice) {
-        Ok(c) => c,
-        Err(msg) => return ObjectRevealOutcome::IoError(msg),
-    };
-    let mut cursor = Cursor::new(slice.bytes.as_slice());
-    run_streaming_reader(
-        &mut cursor,
-        codec,
-        &targets,
-        options.custom_validator,
-        chunk_bytes,
-        slice.base_offset,
     )
 }
 
