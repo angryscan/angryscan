@@ -4,7 +4,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
-use ads_types::FindingFlags;
+use ads_types::{FindingFlags, PluginFaultSummary};
 use serde::de::{self, IntoDeserializer, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -662,6 +662,11 @@ pub trait CustomValidator {
         self.validate_batch(plugin_id, detector_key, &[candidate], &mut verdicts);
         verdicts[0]
     }
+
+    /// Returns a diagnostic [`PluginFaultSummary`] snapshot for `plugin_id`, if available.
+    fn fault_summary(&self, _plugin_id: &str) -> Option<PluginFaultSummary> {
+        None
+    }
 }
 
 impl<T: CustomValidator + ?Sized> CustomValidator for &T {
@@ -673,6 +678,10 @@ impl<T: CustomValidator + ?Sized> CustomValidator for &T {
         out_verdicts: &mut [Verdict],
     ) {
         (**self).validate_batch(plugin_id, detector_key, candidates, out_verdicts);
+    }
+
+    fn fault_summary(&self, plugin_id: &str) -> Option<PluginFaultSummary> {
+        (**self).fault_summary(plugin_id)
     }
 }
 

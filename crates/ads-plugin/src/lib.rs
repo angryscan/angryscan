@@ -45,6 +45,6 @@ pub use registry::{
     verify_adsbundle_file_streaming, verify_adsbundle_reader,
 };
 pub use supervisor::{
-    DEFAULT_MAX_CONSECUTIVE_FAULTS, PluginState, PluginSupervisor, SupervisedBatchOutcome,
-    SupervisedCustomValidator, SupervisorCallError, pool_for_kind,
+    DEFAULT_MAX_CONSECUTIVE_FAULTS, PluginState, PluginSupervisor, PluginValidatorDispatcher,
+    SupervisedBatchOutcome, SupervisedCustomValidator, SupervisorCallError, pool_for_kind,
 };

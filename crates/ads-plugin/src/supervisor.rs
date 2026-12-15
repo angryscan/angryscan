@@ -1,6 +1,7 @@
 //! Quota-backed plugin supervisor, deterministic `MemoryGovernor` pool mapping,
 //! and consecutive-fault fail-open state machine (`DisabledFaulted`).
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -366,5 +367,197 @@ where
             (self.invoke)(plugin_id, detector_key, cands, lease)
         });
         out_verdicts.copy_from_slice(&outcome.verdicts);
+    }
+
+    fn fault_summary(&self, plugin_id: &str) -> Option<PluginFaultSummary> {
+        let guard = self
+            .supervisor
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        (plugin_id == guard.plugin_id()).then(|| guard.fault_summary())
+    }
+}
+
+type ValidatorInvokeFn = Arc<
+    dyn Fn(&str, &str, &[&[u8]], &BufferLease) -> Result<Vec<Verdict>, SupervisorCallError>
+        + Send
+        + Sync,
+>;
+
+#[derive(Debug)]
+struct DispatchedState {
+    supervisor: PluginSupervisor,
+    pending_fault_drain: bool,
+}
+
+struct DispatchedValidator {
+    state: Mutex<DispatchedState>,
+    quota_bytes: u64,
+    invoke: Option<ValidatorInvokeFn>,
+}
+
+/// Multi-plugin thread-safe [`CustomValidator`] dispatcher backed by per-plugin
+/// [`PluginSupervisor`]s and quota-enforced callbacks (`Send + Sync`).
+pub struct PluginValidatorDispatcher {
+    plugins: BTreeMap<String, DispatchedValidator>,
+    fallback_invoke: Option<ValidatorInvokeFn>,
+}
+
+impl fmt::Debug for PluginValidatorDispatcher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PluginValidatorDispatcher")
+            .field("plugin_count", &self.plugins.len())
+            .field("has_fallback_router", &self.fallback_invoke.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for PluginValidatorDispatcher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PluginValidatorDispatcher {
+    /// Creates an empty [`PluginValidatorDispatcher`] with per-plugin callbacks.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            plugins: BTreeMap::new(),
+            fallback_invoke: None,
+        }
+    }
+
+    /// Creates a [`PluginValidatorDispatcher`] with a shared router callback used for plugins
+    /// registered via [`Self::register_supervisor`].
+    #[must_use]
+    pub fn with_router<F>(invoke: F) -> Self
+    where
+        F: Fn(&str, &str, &[&[u8]], &BufferLease) -> Result<Vec<Verdict>, SupervisorCallError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        Self {
+            plugins: BTreeMap::new(),
+            fallback_invoke: Some(Arc::new(invoke)),
+        }
+    }
+
+    /// Registers a supervised validator plugin with its dedicated `quota_bytes` and callback.
+    pub fn register_plugin<F>(
+        &mut self,
+        supervisor: PluginSupervisor,
+        quota_bytes: u64,
+        invoke: F,
+    ) where
+        F: Fn(&str, &str, &[&[u8]], &BufferLease) -> Result<Vec<Verdict>, SupervisorCallError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.insert_entry(supervisor, quota_bytes, Some(Arc::new(invoke)));
+    }
+
+    /// Registers a supervised validator plugin with `quota_bytes` routed via the shared callback.
+    pub fn register_supervisor(&mut self, supervisor: PluginSupervisor, quota_bytes: u64) {
+        self.insert_entry(supervisor, quota_bytes, None);
+    }
+
+    fn insert_entry(
+        &mut self,
+        supervisor: PluginSupervisor,
+        quota_bytes: u64,
+        invoke: Option<ValidatorInvokeFn>,
+    ) {
+        let plugin_id = supervisor.plugin_id().to_owned();
+        let pending_fault_drain = supervisor.fault_count() > 0
+            || supervisor.state() == PluginState::DisabledFaulted
+            || supervisor.last_error().is_some();
+        self.plugins.insert(
+            plugin_id,
+            DispatchedValidator {
+                state: Mutex::new(DispatchedState {
+                    supervisor,
+                    pending_fault_drain,
+                }),
+                quota_bytes,
+                invoke,
+            },
+        );
+    }
+
+    /// Returns deterministic fault snapshots for all registered plugins sorted by `plugin_id`.
+    #[must_use]
+    pub fn fault_summaries(&self) -> Vec<PluginFaultSummary> {
+        self.plugins
+            .values()
+            .map(|entry| {
+                entry
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .supervisor
+                    .fault_summary()
+            })
+            .collect()
+    }
+
+    /// Drains and returns fault summaries for plugins that experienced faults since the last drain.
+    #[must_use]
+    pub fn drain_fault_summaries(&self) -> Vec<PluginFaultSummary> {
+        let mut drained = Vec::new();
+        for entry in self.plugins.values() {
+            let mut guard = entry.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.pending_fault_drain {
+                guard.pending_fault_drain = false;
+                drained.push(guard.supervisor.fault_summary());
+            }
+        }
+        drained
+    }
+}
+
+impl CustomValidator for PluginValidatorDispatcher {
+    fn validate_batch(
+        &self,
+        plugin_id: &str,
+        detector_key: &str,
+        candidates: &[&[u8]],
+        out_verdicts: &mut [Verdict],
+    ) {
+        if out_verdicts.len() != candidates.len() {
+            out_verdicts.fill(Verdict::Unknown);
+            return;
+        }
+        let Some(entry) = self.plugins.get(plugin_id) else {
+            out_verdicts.fill(Verdict::Unknown);
+            return;
+        };
+        let invoke = entry.invoke.as_ref().or(self.fallback_invoke.as_ref());
+        let mut guard = entry.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let prev_faults = guard.supervisor.fault_count();
+        let outcome =
+            guard
+                .supervisor
+                .validate_batch(candidates, entry.quota_bytes, |cands, lease| match invoke {
+                    Some(cb) => cb(plugin_id, detector_key, cands, lease),
+                    None => Err(SupervisorCallError::PluginError(format!(
+                        "no validator callback registered for plugin '{plugin_id}'"
+                    ))),
+                });
+        if guard.supervisor.fault_count() > prev_faults
+            || outcome.fault_summary.disabled_faulted
+            || !outcome.flags.is_empty()
+        {
+            guard.pending_fault_drain = true;
+        }
+        out_verdicts.copy_from_slice(&outcome.verdicts);
+    }
+
+    fn fault_summary(&self, plugin_id: &str) -> Option<PluginFaultSummary> {
+        let entry = self.plugins.get(plugin_id)?;
+        let guard = entry.state.lock().unwrap_or_else(PoisonError::into_inner);
+        Some(guard.supervisor.fault_summary())
     }
 }

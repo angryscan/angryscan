@@ -1921,3 +1921,185 @@ fn plan_options_user_regexes_reject_nonlinear_patterns_and_key_collisions() {
         Err(DetectError::InvalidArgument(_))
     ));
 }
+
+struct RecF1Analyzer;
+
+impl AnalyzerBackend for RecF1Analyzer {
+    fn backend_id(&self) -> &'static str {
+        "f1-rec"
+    }
+
+    fn analyze_text(&self, _text: &str) -> AnalyzerOutput {
+        AnalyzerOutput::default()
+    }
+
+    fn analyze_record(&self, _fields: &[RecordField<'_>]) -> AnalyzerOutput {
+        AnalyzerOutput {
+            signals: vec![
+                ExternalSpanSignal {
+                    detector_key: String::from("ner.zero_weight"),
+                    start: 0,
+                    end: "ZeroWeightSpan".len(),
+                    field_index: Some(0),
+                    confidence_bp: 9900,
+                    external_llr: 5.0,
+                },
+                ExternalSpanSignal {
+                    detector_key: String::from("ner.active_weight"),
+                    start: 0,
+                    end: "NonPosZeroSpan".len(),
+                    field_index: Some(1),
+                    confidence_bp: 5000,
+                    external_llr: 0.0,
+                },
+                ExternalSpanSignal {
+                    detector_key: String::from("ner.active_weight"),
+                    start: 0,
+                    end: "NonPosNegSpan".len(),
+                    field_index: Some(2),
+                    confidence_bp: 1000,
+                    external_llr: -2.0,
+                },
+                ExternalSpanSignal {
+                    detector_key: String::from("ner.active_weight"),
+                    start: 0,
+                    end: "PositiveSpan".len(),
+                    field_index: Some(3),
+                    confidence_bp: 9000,
+                    external_llr: 0.5,
+                },
+            ],
+            fault: None,
+        }
+    }
+}
+
+fn build_f1_plan() -> DetectionPlan {
+    let sk = signing_key(88);
+    let dicts = InMemoryDictionaryProvider::new();
+    let d_zero_weight = cbor_detector_with_ext_weight(
+        "ner.zero_weight",
+        r"NEVER_MATCH_ZERO_WEIGHT",
+        2.0,
+        0.6,
+        0.0,
+        0.0,
+        &[],
+    );
+    let d_active_weight = cbor_detector_with_ext_weight(
+        "ner.active_weight",
+        r"NEVER_MATCH_ACTIVE_WEIGHT",
+        2.0,
+        0.6,
+        0.0,
+        1.0,
+        &[],
+    );
+    let pack = build_signed_pack(&sk, &[d_zero_weight, d_active_weight], &dicts);
+    DetectionPlan::from_pack(pack, &BTreeSet::new()).unwrap()
+}
+
+#[test]
+fn external_llr_zero_weight_and_non_positive_standalone_signals_do_not_emit_findings() {
+    let plan = build_f1_plan();
+    let mut scratch = plan
+        .new_scratch(ScratchBudget::new(DEFAULT_SCRATCH_MAX_BYTES).unwrap())
+        .unwrap();
+
+    let text = "ZeroWeightSpan NonPosZeroSpan NonPosNegSpan PositiveSpan";
+    let zw_start = text.find("ZeroWeightSpan").unwrap();
+    let zw_end = zw_start + "ZeroWeightSpan".len();
+    let zero_sig_start = text.find("NonPosZeroSpan").unwrap();
+    let zero_sig_end = zero_sig_start + "NonPosZeroSpan".len();
+    let neg_sig_start = text.find("NonPosNegSpan").unwrap();
+    let neg_sig_end = neg_sig_start + "NonPosNegSpan".len();
+    let pos_start = text.find("PositiveSpan").unwrap();
+    let pos_end = pos_start + "PositiveSpan".len();
+
+    let analyzer: Arc<dyn AnalyzerBackend> = Arc::new(MockAnalyzerBackend {
+        id: "f1-gate3",
+        text_fn: Box::new(move |_| AnalyzerOutput {
+            signals: vec![
+                ExternalSpanSignal {
+                    detector_key: String::from("ner.zero_weight"),
+                    start: zw_start,
+                    end: zw_end,
+                    field_index: None,
+                    confidence_bp: 9900,
+                    external_llr: 5.0,
+                },
+                ExternalSpanSignal {
+                    detector_key: String::from("ner.active_weight"),
+                    start: zero_sig_start,
+                    end: zero_sig_end,
+                    field_index: None,
+                    confidence_bp: 5000,
+                    external_llr: 0.0,
+                },
+                ExternalSpanSignal {
+                    detector_key: String::from("ner.active_weight"),
+                    start: neg_sig_start,
+                    end: neg_sig_end,
+                    field_index: None,
+                    confidence_bp: 1000,
+                    external_llr: -2.0,
+                },
+                ExternalSpanSignal {
+                    detector_key: String::from("ner.active_weight"),
+                    start: pos_start,
+                    end: pos_end,
+                    field_index: None,
+                    confidence_bp: 9000,
+                    external_llr: 0.5,
+                },
+            ],
+            fault: None,
+        }),
+    });
+
+    let out_text = scan_text_with_analyzers(
+        &plan,
+        &mut scratch,
+        text,
+        ScanProfile::Balanced,
+        None,
+        &[Arc::clone(&analyzer)],
+    )
+    .unwrap();
+    assert_eq!(out_text.findings.len(), 1);
+    assert_eq!(out_text.findings[0].detector_key, "ner.active_weight");
+    assert_eq!(out_text.findings[0].start, pos_start);
+    assert_eq!(out_text.findings[0].end, pos_end);
+
+    let rec_fields = [
+        RecordField {
+            name: "f0",
+            value: "ZeroWeightSpan",
+        },
+        RecordField {
+            name: "f1",
+            value: "NonPosZeroSpan",
+        },
+        RecordField {
+            name: "f2",
+            value: "NonPosNegSpan",
+        },
+        RecordField {
+            name: "f3",
+            value: "PositiveSpan",
+        },
+    ];
+    let rec_analyzers: Vec<Arc<dyn AnalyzerBackend>> = vec![Arc::new(RecF1Analyzer)];
+    let out_rec = scan_record_with_analyzers(
+        &plan,
+        &mut scratch,
+        &rec_fields,
+        ScanProfile::Balanced,
+        None,
+        &rec_analyzers,
+    )
+    .unwrap();
+    assert_eq!(out_rec.findings.len(), 1);
+    assert_eq!(out_rec.findings[0].field_index, Some(3));
+    assert_eq!(out_rec.findings[0].detector_key, "ner.active_weight");
+}

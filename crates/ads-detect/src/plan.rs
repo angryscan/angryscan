@@ -25,9 +25,11 @@ use crate::contracts::{
 use crate::error::{ADS_SCRATCH_MIN_BYTES, DetectError, ScratchBudget};
 use crate::rust_backend::compile_engine_program;
 use crate::plan_common::{
-    FaultTracker, PhaseCandidate, RecordPhaseBuffers, RecordScanDriver, ResolvedPlanInputs,
-    bill_bytes, build_plan_inputs, build_plan_inputs_from_catalog, compute_shared_buffer_bytes,
-    materialize_findings, run_two_phase_record_scan,
+    ChainEvalOutcome, CustomBatchScratch, FaultTracker, PhaseCandidate, RecordPhaseBuffers,
+    RecordScanDriver, ResolvedPlanInputs, bill_bytes, build_plan_inputs,
+    build_plan_inputs_from_catalog, compute_shared_buffer_bytes, execute_custom_validator_batches,
+    finish_pending_candidate, materialize_findings, pre_evaluate_or_defer_chain,
+    run_two_phase_record_scan,
 };
 use crate::resolver::{
     Candidate, StreamCandidate, resolve_closed_components_before, resolve_conflicts, spans_overlap,
@@ -347,6 +349,7 @@ pub struct DetectionScratch {
     candidates: Vec<Candidate>,
     accepted_spans: Vec<(usize, usize)>,
     phase_bufs: RecordPhaseBuffers,
+    custom_batch: CustomBatchScratch,
     peak_bytes: usize,
     _not_sync: PhantomData<Cell<()>>,
 }
@@ -439,6 +442,7 @@ impl DetectionScratch {
             candidates: Vec::new(),
             accepted_spans: Vec::new(),
             phase_bufs: RecordPhaseBuffers::default(),
+            custom_batch: CustomBatchScratch::default(),
             peak_bytes,
             _not_sync: PhantomData,
         })
@@ -476,7 +480,9 @@ impl DetectionScratch {
                 &self.phase_bufs,
                 &self.candidates,
                 &self.accepted_spans,
-                self.ctx_lower_buf.capacity(),
+                self.ctx_lower_buf
+                    .capacity()
+                    .saturating_add(self.custom_batch.byte_usage()),
             ))
     }
 
@@ -504,6 +510,9 @@ impl DetectionScratch {
         self.candidates.clear();
         self.accepted_spans.clear();
         self.phase_bufs.clear();
+        self.custom_batch.clear();
+        self.custom_batch
+            .release_if_over_budget(self.budget.max_bytes.saturating_sub(base_used));
     }
 
     fn ensure_plan(&self, plan: &DetectionPlan) -> Result<(), DetectError> {
@@ -529,7 +538,7 @@ impl DetectionScratch {
                 &self.phase_bufs,
                 &self.candidates,
                 &self.accepted_spans,
-                extra_bytes,
+                self.custom_batch.byte_usage().saturating_add(extra_bytes),
             ));
         bill_with_idle_ctx_buf(
             self.budget,
@@ -720,7 +729,6 @@ struct WindowEvalCtx<'a> {
     field: Option<&'a NormalizedFieldName>,
     is_cell: bool,
     profile: ScanProfile,
-    tracker: &'a FaultTracker<'a>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -823,6 +831,14 @@ fn prepare_active_signals<'a>(
         if !sig.external_llr.is_finite() {
             continue;
         }
+        if plan.inner.inputs.detectors[detector_id.as_usize()]
+            .detector
+            .scoring
+            .external_llr_weight
+            == 0.0
+        {
+            continue;
+        }
         active.push(ActiveExternalSignal {
             sig,
             detector_id,
@@ -912,6 +928,13 @@ fn run_analyzers_record(
     signals
 }
 
+#[derive(Clone, Copy)]
+enum ScoreValidateOutcome {
+    Rejected,
+    Ready(PhaseCandidate),
+    Deferred(PhaseCandidate),
+}
+
 #[allow(clippy::too_many_arguments)]
 fn score_and_validate_pack_candidate(
     eval: &WindowEvalCtx<'_>,
@@ -925,7 +948,9 @@ fn score_and_validate_pack_candidate(
     budget: ScratchBudget,
     peak_bytes: &mut usize,
     base_other_bytes: usize,
-) -> Result<Option<PhaseCandidate>, DetectError> {
+    phase_candidate_idx: usize,
+    custom_batch: &mut CustomBatchScratch,
+) -> Result<ScoreValidateOutcome, DetectError> {
     let inputs = &eval.plan.inner.inputs;
     let abs_start = eval.window_offset + span_start;
     let abs_end = eval.window_offset + span_end;
@@ -944,7 +969,7 @@ fn score_and_validate_pack_candidate(
         ctx_lower_buf,
         budget,
         peak_bytes,
-        base_other_bytes,
+        base_other_bytes.saturating_add(custom_batch.byte_usage()),
     )?;
 
     let full_cell_llr = if eval.is_cell {
@@ -978,48 +1003,135 @@ fn score_and_validate_pack_candidate(
     let has_peers = eval.is_cell && !inputs.peer_entries[rule_index].is_empty();
     if !passes_phase1 {
         if !has_peers {
-            return Ok(None);
+            return Ok(ScoreValidateOutcome::Rejected);
         }
         let max_possible = sigmoid(logit_base + inputs.positive_peer_boost_sum[rule_index]);
         if max_possible < threshold {
-            return Ok(None);
+            return Ok(ScoreValidateOutcome::Rejected);
         }
     }
 
     let normalized = det
         .normalizer
         .normalize(&eval.window_text[span_start..span_end]);
-    let used_without_ctx = engine_peak
-        .saturating_add(base_other_bytes)
-        .saturating_add(normalized.len());
-    bill_with_idle_ctx_buf(budget, peak_bytes, ctx_lower_buf, used_without_ctx)?;
+    let base_candidate = Candidate {
+        detector_id: resolved.id,
+        severity: det.severity,
+        field_index: eval.field_index,
+        flags: FindingFlags::EMPTY,
+        strength: ValidatorStrength::None,
+        start: abs_start,
+        end: abs_end,
+        confidence: base_confidence,
+        confidence_bp: confidence_to_bp(base_confidence),
+    };
 
-    let validation = validate_chain(
-        &det.validators,
-        &det.key,
+    validate_or_defer_pack_candidate(
+        inputs,
+        rule_index,
+        resolved,
         normalized.as_bytes(),
-        Some(resolved.dictionaries()),
-        Some(eval.tracker),
-    );
-    if validation.verdict == Verdict::Fail {
-        return Ok(None);
-    }
-
-    Ok(Some(PhaseCandidate {
-        candidate: Candidate {
-            detector_id: resolved.id,
-            severity: det.severity,
-            field_index: eval.field_index,
-            flags: validation.flags,
-            strength: validation.strength,
-            start: abs_start,
-            end: abs_end,
-            confidence: base_confidence,
-            confidence_bp: confidence_to_bp(base_confidence),
-        },
+        base_candidate,
         logit_base,
         passes_phase1,
-    }))
+        engine_peak,
+        ctx_lower_buf,
+        budget,
+        peak_bytes,
+        base_other_bytes,
+        phase_candidate_idx,
+        custom_batch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_or_defer_pack_candidate(
+    inputs: &ResolvedPlanInputs,
+    rule_index: usize,
+    resolved: &ResolvedDetector,
+    normalized: &[u8],
+    base_candidate: Candidate,
+    logit_base: f64,
+    passes_phase1: bool,
+    engine_peak: usize,
+    ctx_lower_buf: &mut Vec<u8>,
+    budget: ScratchBudget,
+    peak_bytes: &mut usize,
+    base_other_bytes: usize,
+    phase_candidate_idx: usize,
+    custom_batch: &mut CustomBatchScratch,
+) -> Result<ScoreValidateOutcome, DetectError> {
+    let det = &resolved.detector;
+    if !inputs.has_custom_validator[rule_index] {
+        let used_without_ctx = engine_peak
+            .saturating_add(base_other_bytes)
+            .saturating_add(custom_batch.byte_usage())
+            .saturating_add(normalized.len());
+        bill_with_idle_ctx_buf(budget, peak_bytes, ctx_lower_buf, used_without_ctx)?;
+
+        let validation = validate_chain(
+            &det.validators,
+            &det.key,
+            normalized,
+            Some(resolved.dictionaries()),
+            None,
+        );
+        if validation.verdict == Verdict::Fail {
+            return Ok(ScoreValidateOutcome::Rejected);
+        }
+        return Ok(ScoreValidateOutcome::Ready(PhaseCandidate {
+            candidate: Candidate {
+                flags: validation.flags,
+                strength: validation.strength,
+                ..base_candidate
+            },
+            logit_base,
+            passes_phase1,
+            rejected: false,
+        }));
+    }
+
+    match pre_evaluate_or_defer_chain(
+        &det.validators,
+        inputs,
+        &det.key,
+        normalized,
+        Some(resolved.dictionaries()),
+        base_candidate,
+        phase_candidate_idx,
+        custom_batch,
+    ) {
+        ChainEvalOutcome::Rejected => Ok(ScoreValidateOutcome::Rejected),
+        ChainEvalOutcome::Ready(strength, flags) => {
+            let used_without_ctx = engine_peak
+                .saturating_add(base_other_bytes)
+                .saturating_add(custom_batch.byte_usage())
+                .saturating_add(normalized.len());
+            bill_with_idle_ctx_buf(budget, peak_bytes, ctx_lower_buf, used_without_ctx)?;
+            Ok(ScoreValidateOutcome::Ready(PhaseCandidate {
+                candidate: Candidate {
+                    flags,
+                    strength,
+                    ..base_candidate
+                },
+                logit_base,
+                passes_phase1,
+                rejected: false,
+            }))
+        }
+        ChainEvalOutcome::Deferred => {
+            let used_without_ctx = engine_peak
+                .saturating_add(base_other_bytes)
+                .saturating_add(custom_batch.byte_usage());
+            bill_with_idle_ctx_buf(budget, peak_bytes, ctx_lower_buf, used_without_ctx)?;
+            Ok(ScoreValidateOutcome::Deferred(PhaseCandidate {
+                candidate: base_candidate,
+                logit_base,
+                passes_phase1,
+                rejected: true,
+            }))
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1032,7 +1144,9 @@ fn eval_candidate_span(
     budget: ScratchBudget,
     peak_bytes: &mut usize,
     base_other_bytes: usize,
-) -> Result<Option<PhaseCandidate>, DetectError> {
+    phase_candidate_idx: usize,
+    custom_batch: &mut CustomBatchScratch,
+) -> Result<ScoreValidateOutcome, DetectError> {
     let inputs = &eval.plan.inner.inputs;
     let pack_count = inputs.detectors.len();
     let abs_start = eval.window_offset + raw.start;
@@ -1046,7 +1160,7 @@ fn eval_candidate_span(
         } else {
             inputs.user_regexes[raw.rule_index - sig_end].rule.severity
         };
-        return Ok(Some(PhaseCandidate {
+        return Ok(ScoreValidateOutcome::Ready(PhaseCandidate {
             candidate: Candidate {
                 detector_id: id,
                 severity,
@@ -1060,6 +1174,7 @@ fn eval_candidate_span(
             },
             logit_base: f64::INFINITY,
             passes_phase1: true,
+            rejected: false,
         }));
     }
 
@@ -1077,6 +1192,8 @@ fn eval_candidate_span(
         budget,
         peak_bytes,
         base_other_bytes,
+        phase_candidate_idx,
+        custom_batch,
     )
 }
 
@@ -1257,7 +1374,7 @@ fn collect_window_text_candidates(
         &scratch.phase_bufs,
         &scratch.candidates,
         &scratch.accepted_spans,
-        0,
+        scratch.custom_batch.byte_usage(),
     );
     let (engine_live, use_merged) = scan_backends_for_window(
         plan,
@@ -1282,7 +1399,6 @@ fn collect_window_text_candidates(
         field: None,
         is_cell: false,
         profile,
-        tracker,
     };
     let mut active_signals = prepare_active_signals(plan, external_signals, window_text, None);
 
@@ -1308,7 +1424,7 @@ fn collect_window_text_candidates(
             &scratch.accepted_spans,
             0,
         );
-        if let Some(pc) = eval_candidate_span(
+        if let ScoreValidateOutcome::Ready(pc) = eval_candidate_span(
             &eval,
             raw,
             &mut active_signals,
@@ -1317,6 +1433,8 @@ fn collect_window_text_candidates(
             scratch.budget,
             &mut scratch.peak_bytes,
             base_other,
+            0,
+            &mut scratch.custom_batch,
         )? && pc.passes_phase1
         {
             scratch.candidates.push(pc.candidate);
@@ -1325,7 +1443,7 @@ fn collect_window_text_candidates(
     }
 
     for item in &active_signals {
-        if item.matched || item.sig.start >= item.sig.end {
+        if item.matched || item.sig.start >= item.sig.end || item.ext_llr <= 0.0 {
             continue;
         }
         if !contains_match_start(&win_ctx, item.sig.start, item.sig.end) {
@@ -1338,7 +1456,71 @@ fn collect_window_text_candidates(
             scratch,
         )?;
     }
+
+    if !scratch.custom_batch.requests.is_empty() {
+        flush_window_custom_validators(plan, scratch, tracker)?;
+    }
     Ok(())
+}
+
+fn flush_window_custom_validators(
+    plan: &DetectionPlan,
+    scratch: &mut DetectionScratch,
+    tracker: &FaultTracker<'_>,
+) -> Result<(), DetectError> {
+    let ext_bytes = external_used_bytes_from(
+        &scratch.external_scratches,
+        &scratch.ext_raw_buf,
+        &scratch.merged_candidates,
+    );
+    let base_bytes = scratch
+        .engine_scratch
+        .current_used_bytes()
+        .saturating_add(ext_bytes)
+        .saturating_add(compute_shared_buffer_bytes(
+            &scratch.phase_bufs,
+            &scratch.candidates,
+            &scratch.accepted_spans,
+            0,
+        ));
+    let budget = scratch.budget;
+    let peak_bytes = &mut scratch.peak_bytes;
+    let ctx_lower_buf = &mut scratch.ctx_lower_buf;
+    execute_custom_validator_batches(
+        &plan.inner.inputs,
+        &mut scratch.custom_batch,
+        tracker,
+        |batch, extra| {
+            let used = base_bytes
+                .saturating_add(batch.byte_usage())
+                .saturating_add(extra);
+            bill_with_idle_ctx_buf(budget, peak_bytes, ctx_lower_buf, used)
+        },
+    )?;
+    for pending in &scratch.custom_batch.pending_candidates {
+        if let Some((strength, flags)) = finish_pending_candidate(pending, &scratch.custom_batch) {
+            scratch.candidates.push(Candidate {
+                flags,
+                strength,
+                ..pending.candidate
+            });
+        }
+    }
+    scratch.custom_batch.clear();
+    let live_after = scratch
+        .engine_scratch
+        .current_used_bytes()
+        .saturating_add(ext_bytes)
+        .saturating_add(compute_shared_buffer_bytes(
+            &scratch.phase_bufs,
+            &scratch.candidates,
+            &scratch.accepted_spans,
+            0,
+        ));
+    scratch
+        .custom_batch
+        .release_if_over_budget(scratch.budget.max_bytes.saturating_sub(live_after));
+    scratch.charge_working_bytes(0)
 }
 
 fn push_standalone_window_candidate(
@@ -1353,7 +1535,7 @@ fn push_standalone_window_candidate(
         &scratch.accepted_spans,
         0,
     );
-    if let Some(pc) = score_and_validate_pack_candidate(
+    if let ScoreValidateOutcome::Ready(pc) = score_and_validate_pack_candidate(
         eval,
         item.detector_id.as_usize(),
         item.sig.start,
@@ -1365,6 +1547,8 @@ fn push_standalone_window_candidate(
         scratch.budget,
         &mut scratch.peak_bytes,
         base_other,
+        0,
+        &mut scratch.custom_batch,
     )? && pc.passes_phase1
     {
         scratch.candidates.push(pc.candidate);
@@ -1482,11 +1666,36 @@ struct RustRecordDriver<'a> {
     ext_raw_buf: &'a mut Vec<CandidateSpan>,
     merged_candidates: &'a mut Vec<CandidateSpan>,
     ctx_lower_buf: &'a mut Vec<u8>,
+    custom_batch: &'a mut CustomBatchScratch,
     budget: ScratchBudget,
     peak_bytes: &'a mut usize,
     profile: ScanProfile,
     tracker: &'a FaultTracker<'a>,
     external_signals: &'a [ExternalSpanSignal],
+}
+
+impl RustRecordDriver<'_> {
+    fn push_field_outcome(
+        &mut self,
+        outcome: ScoreValidateOutcome,
+        engine_live: usize,
+        phase_bufs: &mut RecordPhaseBuffers,
+    ) -> Result<(), DetectError> {
+        let pc = match outcome {
+            ScoreValidateOutcome::Rejected => return Ok(()),
+            ScoreValidateOutcome::Ready(pc) | ScoreValidateOutcome::Deferred(pc) => pc,
+        };
+        phase_bufs.phase_candidates.push(pc);
+        let used_without_ctx = engine_live
+            .saturating_add(phase_bufs.byte_usage())
+            .saturating_add(self.custom_batch.byte_usage());
+        bill_with_idle_ctx_buf(
+            self.budget,
+            self.peak_bytes,
+            self.ctx_lower_buf,
+            used_without_ctx,
+        )
+    }
 }
 
 impl RecordScanDriver for RustRecordDriver<'_> {
@@ -1514,7 +1723,9 @@ impl RecordScanDriver for RustRecordDriver<'_> {
             self.budget,
             self.peak_bytes,
             self.ctx_lower_buf,
-            phase_bufs.byte_usage(),
+            phase_bufs
+                .byte_usage()
+                .saturating_add(self.custom_batch.byte_usage()),
         )?;
 
         let eval = WindowEvalCtx {
@@ -1527,7 +1738,6 @@ impl RecordScanDriver for RustRecordDriver<'_> {
             field: Some(normalized_field),
             is_cell: true,
             profile: self.profile,
-            tracker: self.tracker,
         };
         let mut active_signals =
             prepare_active_signals(self.plan, self.external_signals, field.value, Some(field_idx));
@@ -1549,7 +1759,8 @@ impl RecordScanDriver for RustRecordDriver<'_> {
                 }
             };
             let base_phase = phase_bufs.byte_usage();
-            if let Some(pc) = eval_candidate_span(
+            let phase_idx = phase_bufs.phase_candidates.len();
+            let outcome = eval_candidate_span(
                 &eval,
                 raw,
                 &mut active_signals,
@@ -1558,24 +1769,19 @@ impl RecordScanDriver for RustRecordDriver<'_> {
                 self.budget,
                 self.peak_bytes,
                 base_phase,
-            )? {
-                phase_bufs.phase_candidates.push(pc);
-                let used_without_ctx = engine_live.saturating_add(phase_bufs.byte_usage());
-                bill_with_idle_ctx_buf(
-                    self.budget,
-                    self.peak_bytes,
-                    self.ctx_lower_buf,
-                    used_without_ctx,
-                )?;
-            }
+                phase_idx,
+                self.custom_batch,
+            )?;
+            self.push_field_outcome(outcome, engine_live, phase_bufs)?;
         }
 
         for item in &active_signals {
-            if item.matched || item.sig.start >= item.sig.end {
+            if item.matched || item.sig.start >= item.sig.end || item.ext_llr <= 0.0 {
                 continue;
             }
             let base_phase = phase_bufs.byte_usage();
-            if let Some(pc) = score_and_validate_pack_candidate(
+            let phase_idx = phase_bufs.phase_candidates.len();
+            let outcome = score_and_validate_pack_candidate(
                 &eval,
                 item.detector_id.as_usize(),
                 item.sig.start,
@@ -1587,17 +1793,59 @@ impl RecordScanDriver for RustRecordDriver<'_> {
                 self.budget,
                 self.peak_bytes,
                 base_phase,
-            )? {
-                phase_bufs.phase_candidates.push(pc);
-                let used_without_ctx = engine_live.saturating_add(phase_bufs.byte_usage());
-                bill_with_idle_ctx_buf(
-                    self.budget,
-                    self.peak_bytes,
-                    self.ctx_lower_buf,
-                    used_without_ctx,
-                )?;
+                phase_idx,
+                self.custom_batch,
+            )?;
+            self.push_field_outcome(outcome, engine_live, phase_bufs)?;
+        }
+        Ok(())
+    }
+
+    fn flush_custom_validators(
+        &mut self,
+        phase_bufs: &mut RecordPhaseBuffers,
+    ) -> Result<(), DetectError> {
+        if self.custom_batch.requests.is_empty() {
+            return Ok(());
+        }
+        let ext_bytes = external_used_bytes_from(
+            self.external_scratches,
+            self.ext_raw_buf,
+            self.merged_candidates,
+        );
+        let base_bytes = self
+            .engine_scratch
+            .current_used_bytes()
+            .saturating_add(ext_bytes)
+            .saturating_add(phase_bufs.byte_usage());
+        let budget = self.budget;
+        let peak_bytes = &mut *self.peak_bytes;
+        let ctx_lower_buf = &mut *self.ctx_lower_buf;
+
+        execute_custom_validator_batches(
+            &self.plan.inner.inputs,
+            self.custom_batch,
+            self.tracker,
+            |batch, extra| {
+                let used = base_bytes
+                    .saturating_add(batch.byte_usage())
+                    .saturating_add(extra);
+                bill_with_idle_ctx_buf(budget, peak_bytes, ctx_lower_buf, used)
+            },
+        )?;
+
+        for pending in &self.custom_batch.pending_candidates {
+            if let Some((strength, flags)) = finish_pending_candidate(pending, self.custom_batch)
+            {
+                let pc = &mut phase_bufs.phase_candidates[pending.phase_candidate_idx];
+                pc.candidate.strength = strength;
+                pc.candidate.flags = flags;
+                pc.rejected = false;
             }
         }
+        self.custom_batch.clear();
+        self.custom_batch
+            .release_if_over_budget(self.budget.max_bytes.saturating_sub(base_bytes));
         Ok(())
     }
 
@@ -1621,7 +1869,7 @@ impl RecordScanDriver for RustRecordDriver<'_> {
                 phase_bufs,
                 candidates_buf,
                 accepted_spans,
-                extra_bytes,
+                self.custom_batch.byte_usage().saturating_add(extra_bytes),
             ));
         bill_with_idle_ctx_buf(
             self.budget,
@@ -1693,6 +1941,7 @@ fn scan_record_with_signals_tracked(
         ext_raw_buf: &mut scratch.ext_raw_buf,
         merged_candidates: &mut scratch.merged_candidates,
         ctx_lower_buf: &mut scratch.ctx_lower_buf,
+        custom_batch: &mut scratch.custom_batch,
         budget: scratch.budget,
         peak_bytes: &mut scratch.peak_bytes,
         profile,

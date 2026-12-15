@@ -749,6 +749,7 @@ fn score_and_validate_ref(
         },
         logit_base,
         passes_phase1,
+        rejected: false,
     })
 }
 
@@ -799,6 +800,7 @@ where
                 },
                 logit_base: f64::INFINITY,
                 passes_phase1: true,
+                rejected: false,
             })?;
         }
     }
@@ -834,6 +836,7 @@ where
                 },
                 logit_base: f64::INFINITY,
                 passes_phase1: true,
+                rejected: false,
             })?;
         }
     }

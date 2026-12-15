@@ -4,10 +4,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use ads_mem::{MIB, MemoryGovernor, MemoryProfile, PoolError, PoolKind};
 use ads_plugin::{
     DEFAULT_MAX_CONSECUTIVE_FAULTS, PluginKind, PluginState, PluginSupervisor,
-    SupervisedCustomValidator, SupervisorCallError, pool_for_kind,
+    PluginValidatorDispatcher, SupervisedCustomValidator, SupervisorCallError, pool_for_kind,
 };
 use ads_types::FindingFlags;
-use ads_validate::{ValidatorSpec, Verdict, validate_chain};
+use ads_validate::{CustomValidator, ValidatorSpec, Verdict, validate_chain};
 
 fn test_governor() -> Arc<MemoryGovernor> {
     Arc::new(MemoryGovernor::new(
@@ -192,4 +192,161 @@ fn supervised_custom_validator_integrates_with_ads_validate_chain() {
     assert!(res3.flags.contains(FindingFlags::UNVERIFIED_PLUGIN_ERROR));
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert!(adapter.fault_summary().disabled_faulted);
+
+    // CustomValidator::fault_summary trait method delegates for matching plugin_id only.
+    let trait_ref: &dyn CustomValidator = &adapter;
+    assert!(trait_ref.fault_summary("other-plugin").is_none());
+    let summary = trait_ref
+        .fault_summary("chain-plugin")
+        .expect("matching plugin_id must return fault_summary");
+    assert!(summary.disabled_faulted);
+    assert_eq!(summary.fault_count, 2);
+}
+
+#[test]
+fn plugin_validator_dispatcher_routes_active_and_disabled_faulted_plugins() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<PluginValidatorDispatcher>();
+
+    let governor = test_governor();
+    let sup_a = PluginSupervisor::with_default_threshold(
+        "val.a",
+        PluginKind::Validator,
+        Arc::clone(&governor),
+    );
+    let mut sup_b = PluginSupervisor::new("val.b", PluginKind::Validator, governor, 1);
+    sup_b.record_fault("timeout");
+    assert_eq!(sup_b.state(), PluginState::DisabledFaulted);
+
+    let a_calls = Arc::new(AtomicUsize::new(0));
+    let b_calls = Arc::new(AtomicUsize::new(0));
+    let a_calls_cb = Arc::clone(&a_calls);
+    let b_calls_cb = Arc::clone(&b_calls);
+
+    let mut dispatcher = PluginValidatorDispatcher::new();
+    dispatcher.register_plugin(
+        sup_a,
+        4096,
+        move |plugin_id, detector_key, candidates, _lease| {
+            assert_eq!(plugin_id, "val.a");
+            assert_eq!(detector_key, "corp.secret");
+            a_calls_cb.fetch_add(1, Ordering::SeqCst);
+            Ok(candidates
+                .iter()
+                .map(|c| {
+                    if c.starts_with(b"OK") {
+                        Verdict::Pass
+                    } else {
+                        Verdict::Fail
+                    }
+                })
+                .collect())
+        },
+    );
+    dispatcher.register_plugin(
+        sup_b,
+        4096,
+        move |_plugin_id, _detector_key, _candidates, _lease| {
+            b_calls_cb.fetch_add(1, Ordering::SeqCst);
+            panic!("disabled plugin val.b must not be invoked");
+        },
+    );
+
+    let cv: Arc<dyn CustomValidator + Send + Sync> = Arc::new(dispatcher);
+    let mut verdicts_a = [Verdict::Unknown; 2];
+    cv.validate_batch(
+        "val.a",
+        "corp.secret",
+        &[b"OK-1", b"BAD-2"],
+        &mut verdicts_a,
+    );
+    assert_eq!(verdicts_a, [Verdict::Pass, Verdict::Fail]);
+    assert_eq!(a_calls.load(Ordering::SeqCst), 1);
+
+    let mut verdicts_b = [Verdict::Pass; 2];
+    cv.validate_batch(
+        "val.b",
+        "corp.token",
+        &[b"TOK-1", b"TOK-2"],
+        &mut verdicts_b,
+    );
+    assert_eq!(verdicts_b, [Verdict::Unknown, Verdict::Unknown]);
+    assert_eq!(b_calls.load(Ordering::SeqCst), 0);
+
+    // Unknown plugin_id and mismatched output length fail open cleanly.
+    let mut verdicts_unknown = [Verdict::Pass; 2];
+    cv.validate_batch("val.missing", "det.x", &[b"a", b"b"], &mut verdicts_unknown);
+    assert_eq!(verdicts_unknown, [Verdict::Unknown, Verdict::Unknown]);
+
+    let mut verdicts_mismatch = [Verdict::Pass; 1];
+    cv.validate_batch("val.a", "corp.secret", &[b"OK-1", b"OK-2"], &mut verdicts_mismatch);
+    assert_eq!(verdicts_mismatch, [Verdict::Unknown]);
+    assert_eq!(a_calls.load(Ordering::SeqCst), 1);
+
+    // Real fault_summary for both plugins and none for missing.
+    assert!(cv.fault_summary("val.missing").is_none());
+    let summary_a = cv.fault_summary("val.a").expect("val.a summary");
+    assert!(!summary_a.disabled_faulted);
+    assert_eq!(summary_a.fault_count, 0);
+    assert_eq!(summary_a.last_error, None);
+
+    let summary_b = cv.fault_summary("val.b").expect("val.b summary");
+    assert!(summary_b.disabled_faulted);
+    assert_eq!(summary_b.fault_count, 1);
+    assert_eq!(summary_b.last_error.as_deref(), Some("timeout"));
+}
+
+#[test]
+fn plugin_validator_dispatcher_fault_summaries_and_drain() {
+    let governor = test_governor();
+    let sup_a = PluginSupervisor::with_default_threshold(
+        "val.a",
+        PluginKind::Validator,
+        Arc::clone(&governor),
+    );
+    let sup_b = PluginSupervisor::new("val.b", PluginKind::Validator, governor, 2);
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = Arc::clone(&calls);
+
+    let mut dispatcher = PluginValidatorDispatcher::with_router(
+        move |plugin_id, _key, cands, _lease| {
+            calls_cb.fetch_add(1, Ordering::SeqCst);
+            if plugin_id == "val.b" {
+                Err(SupervisorCallError::Timeout(String::from("ipc timeout")))
+            } else {
+                Ok(vec![Verdict::Pass; cands.len()])
+            }
+        },
+    );
+    dispatcher.register_supervisor(sup_a, 2048);
+    dispatcher.register_supervisor(sup_b, 2048);
+
+    assert_eq!(dispatcher.drain_fault_summaries(), vec![]);
+    assert_eq!(dispatcher.fault_summaries().len(), 2);
+
+    let mut v = [Verdict::Unknown; 1];
+    dispatcher.validate_batch("val.a", "det.a", &[b"ok"], &mut v);
+    assert_eq!(v, [Verdict::Pass]);
+    assert_eq!(dispatcher.drain_fault_summaries(), vec![]);
+
+    dispatcher.validate_batch("val.b", "det.b", &[b"x"], &mut v);
+    assert_eq!(v, [Verdict::Unknown]);
+
+    let drained = dispatcher.drain_fault_summaries();
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].plugin_id, "val.b");
+    assert_eq!(drained[0].fault_count, 1);
+    assert!(!drained[0].disabled_faulted);
+    assert_eq!(
+        drained[0].last_error.as_deref(),
+        Some("plugin timeout: ipc timeout")
+    );
+
+    // Second drain without new faults returns empty, while fault_summary remains intact.
+    assert_eq!(dispatcher.drain_fault_summaries(), vec![]);
+    assert_eq!(
+        dispatcher.fault_summary("val.b").unwrap().fault_count,
+        1
+    );
 }
