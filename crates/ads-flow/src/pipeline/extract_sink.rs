@@ -537,7 +537,7 @@ impl RecordStreamState<'_, '_> {
             self.scratch,
             &detect_fields,
             self.shared.config.scan_profile,
-            None,
+            self.shared.config.custom_validator_ref(),
             &self.shared.config.analyzer_backends,
         ) {
             Ok(out) => out,
@@ -815,7 +815,7 @@ impl PipelineExtractSink<'_, '_> {
             self.scratch,
             text,
             self.shared.config.scan_profile,
-            None,
+            self.shared.config.custom_validator_ref(),
             &self.shared.config.analyzer_backends,
         ) {
             Ok(out) => out,
@@ -863,7 +863,7 @@ impl PipelineExtractSink<'_, '_> {
             self.scratch,
             &detect_fields,
             self.shared.config.scan_profile,
-            None,
+            self.shared.config.custom_validator_ref(),
             &self.shared.config.analyzer_backends,
         ) {
             Ok(out) => out,

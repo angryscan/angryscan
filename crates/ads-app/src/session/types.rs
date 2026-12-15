@@ -14,6 +14,7 @@ use ads_sink::{
     DiscoveryStats, IncrementalBaseline, ScanLifecycleState, ScanProgressSnapshot, ScanSummary,
 };
 use ads_types::{ReadPlan, Severity};
+use ads_validate::CustomValidator;
 
 pub(super) const DEFAULT_EVENT_TICK_INTERVAL: Duration = Duration::from_millis(150);
 
@@ -175,6 +176,8 @@ pub struct StartScanOptions {
     pub event_tick_interval: Duration,
     /// Optional per-scan override for external [`AnalyzerBackend`]s (`None` inherits from workspace).
     pub analyzer_backends: Option<Vec<Arc<dyn AnalyzerBackend>>>,
+    /// Optional per-scan override for external [`CustomValidator`] (`None` inherits from workspace).
+    pub custom_validator: Option<Arc<dyn CustomValidator + Send + Sync>>,
 }
 
 impl Default for StartScanOptions {
@@ -196,6 +199,7 @@ impl Default for StartScanOptions {
             trigger: ads_config::ScanTrigger::default(),
             event_tick_interval: DEFAULT_EVENT_TICK_INTERVAL,
             analyzer_backends: None,
+            custom_validator: None,
         }
     }
 }
@@ -225,6 +229,7 @@ impl fmt::Debug for StartScanOptions {
                 "analyzer_backends_count",
                 &self.analyzer_backends.as_ref().map(Vec::len),
             )
+            .field("has_custom_validator", &self.custom_validator.is_some())
             .finish()
     }
 }
@@ -255,6 +260,8 @@ pub struct ResumeScanOptions {
     pub event_tick_interval: Duration,
     /// Optional per-scan override for external [`AnalyzerBackend`]s (`None` inherits from workspace).
     pub analyzer_backends: Option<Vec<Arc<dyn AnalyzerBackend>>>,
+    /// Optional per-scan override for external [`CustomValidator`] (`None` inherits from workspace).
+    pub custom_validator: Option<Arc<dyn CustomValidator + Send + Sync>>,
 }
 
 impl Default for ResumeScanOptions {
@@ -272,6 +279,7 @@ impl Default for ResumeScanOptions {
             anti_bomb_limits: None,
             event_tick_interval: DEFAULT_EVENT_TICK_INTERVAL,
             analyzer_backends: None,
+            custom_validator: None,
         }
     }
 }
@@ -294,6 +302,7 @@ impl fmt::Debug for ResumeScanOptions {
                 "analyzer_backends_count",
                 &self.analyzer_backends.as_ref().map(Vec::len),
             )
+            .field("has_custom_validator", &self.custom_validator.is_some())
             .finish()
     }
 }

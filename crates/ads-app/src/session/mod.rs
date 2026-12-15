@@ -24,6 +24,7 @@ use ads_sink::{
     TelemetryTracker,
 };
 use ads_types::{IncludeRawValues, ReadPlan, Severity};
+use ads_validate::CustomValidator;
 use crossbeam_channel::{Receiver, Sender, bounded};
 
 use crate::error::AppError;
@@ -213,6 +214,7 @@ fn build_pipeline_config(
     io_threads_override: Option<usize>,
     cpu_threads_override: Option<usize>,
     analyzer_backends: Vec<Arc<dyn AnalyzerBackend>>,
+    custom_validator: Option<Arc<dyn CustomValidator + Send + Sync>>,
 ) -> PipelineConfig {
     let include_raw_values = if include_raw_bool {
         IncludeRawValues::Enabled
@@ -241,6 +243,7 @@ fn build_pipeline_config(
         plan_fingerprint,
         incremental_baseline,
         analyzer_backends,
+        custom_validator,
         ..PipelineConfig::default()
     }
 }
@@ -315,6 +318,9 @@ pub fn start_scan(
     let analyzer_backends = options
         .analyzer_backends
         .unwrap_or_else(|| workspace.analyzer_backends().to_vec());
+    let custom_validator = options
+        .custom_validator
+        .or_else(|| workspace.custom_validator().cloned());
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let pause_flag = Arc::new(AtomicBool::new(false));
     let pipeline_config = build_pipeline_config(
@@ -335,6 +341,7 @@ pub fn start_scan(
         options.io_threads,
         options.cpu_threads,
         analyzer_backends,
+        custom_validator,
     );
 
     Ok(spawn_session(SpawnSessionArgs {
@@ -422,6 +429,10 @@ pub fn resume_scan(
         .analyzer_backends
         .take()
         .unwrap_or_else(|| workspace.analyzer_backends().to_vec());
+    let custom_validator = options
+        .custom_validator
+        .take()
+        .or_else(|| workspace.custom_validator().cloned());
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let pause_flag = Arc::new(AtomicBool::new(false));
     let pipeline_config = build_pipeline_config(
@@ -442,6 +453,7 @@ pub fn resume_scan(
         options.io_threads,
         options.cpu_threads,
         analyzer_backends,
+        custom_validator,
     );
 
     Ok(spawn_session(SpawnSessionArgs {
@@ -919,6 +931,7 @@ mod tests {
             Some(1),
             Some(1),
             Vec::new(),
+            None,
         )
     }
 

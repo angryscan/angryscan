@@ -12,6 +12,7 @@ mod rust_backend;
 pub mod scorer;
 mod text;
 
+pub use ads_validate::CustomValidator;
 pub use contracts::{
     AnalyzerBackend, AnalyzerOutput, CandidateBackend, CandidateProgram, CandidateRule,
     CandidateScratch, CandidateSpan, CompiledUserRegex, Engine, ExternalSpanSignal, Finding,

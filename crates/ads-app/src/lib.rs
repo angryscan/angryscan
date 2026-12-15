@@ -71,3 +71,4 @@ pub use ads_store::{
     ObjectSort, ScanDiff, ScanMeta,
 };
 pub use ads_types::{IncludeRawValues, Locator, PluginFaultSummary, ReadPlan, Severity};
+pub use ads_validate::{CustomValidator, NoopCustomValidator, Verdict};

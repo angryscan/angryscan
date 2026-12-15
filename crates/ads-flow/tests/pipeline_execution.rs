@@ -2339,3 +2339,425 @@ fn pipeline_propagates_analyzer_backends_and_faults_across_extract_and_striping(
         Some("pipeline ner warning")
     );
 }
+
+#[test]
+fn pipeline_batches_custom_validator_and_persists_fault_summary_to_scan_store() {
+    use std::sync::Mutex;
+    use ads_store::{DetectorManifestEntry, ScanStore};
+    use ads_validate::{CustomValidator, Verdict};
+
+    type RecordedBatchCall = (String, String, Vec<Vec<u8>>);
+
+    #[derive(Default)]
+    struct MockBatchValidator {
+        calls: Mutex<Vec<RecordedBatchCall>>,
+        fault_summary: Option<PluginFaultSummary>,
+    }
+
+    impl MockBatchValidator {
+        fn calls(&self) -> Vec<RecordedBatchCall> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl CustomValidator for MockBatchValidator {
+        fn validate_batch(
+            &self,
+            plugin_id: &str,
+            detector_key: &str,
+            candidates: &[&[u8]],
+            out_verdicts: &mut [Verdict],
+        ) {
+            self.calls.lock().unwrap().push((
+                plugin_id.to_owned(),
+                detector_key.to_owned(),
+                candidates.iter().map(|c| (*c).to_vec()).collect(),
+            ));
+            for (cand, out) in candidates.iter().zip(out_verdicts.iter_mut()) {
+                if cand.starts_with(b"CORP-1") {
+                    *out = Verdict::Pass;
+                } else if cand.starts_with(b"CORP-9") {
+                    *out = Verdict::Fail;
+                } else {
+                    *out = Verdict::Unknown;
+                }
+            }
+        }
+
+        fn fault_summary(&self, plugin_id: &str) -> Option<PluginFaultSummary> {
+            self.fault_summary
+                .as_ref()
+                .filter(|s| s.plugin_id == plugin_id)
+                .cloned()
+        }
+    }
+
+    fn corp_custom_validator_plan() -> Arc<DetectionPlan> {
+        let scoring = ScoringConfig {
+            prior: 0.0,
+            report_threshold: 0.70,
+            pattern_llr: 2.0,
+            field_weights: BTreeMap::new(),
+            context_weights: BTreeMap::new(),
+            left_ctx: 0,
+            right_ctx: 0,
+            full_cell_llr: 0.0,
+            field_token_weights: BTreeMap::new(),
+            peer_detector_weights: BTreeMap::new(),
+            high_recall_threshold: None,
+            external_llr_weight: 1.0,
+        };
+        let boundary = BoundaryRule::symmetric(BoundarySpec::Alnum);
+        let normalizer = Normalizer::Raw;
+        let validators = vec![
+            ValidatorSpec::NotDegenerate,
+            ValidatorSpec::CustomValidator {
+                plugin_id: String::from("val.corp"),
+            },
+        ];
+        let recognizer = RecognizerSpec::Regex;
+        let det = cbor!({
+            "key" => "corp.token",
+            "version" => "1.0.0",
+            "severity" => "high",
+            "category" => "secret",
+            "jurisdiction" => "global",
+            "pattern" => r"CORP-[0-9]{6}",
+            "capabilities_required" => [],
+            "boundary" => ciborium::Value::serialized(&boundary).unwrap(),
+            "normalizer" => ciborium::Value::serialized(&normalizer).unwrap(),
+            "normalizer_version" => 1u64,
+            "validators" => ciborium::Value::serialized(&validators).unwrap(),
+            "recognizer" => ciborium::Value::serialized(&recognizer).unwrap(),
+            "scoring" => ciborium::Value::serialized(&scoring).unwrap(),
+            "mask_default" => ciborium::Value::serialized(&MaskConfig::redact('*')).unwrap()
+        })
+        .unwrap();
+        let bytes = build_signed_pack_bytes(&[det]);
+        let pack = load_pack(&bytes);
+        Arc::new(DetectionPlan::from_pack(pack, &BTreeSet::new()).unwrap())
+    }
+
+    fn make_store(
+        dir: &std::path::Path,
+        plan: &DetectionPlan,
+        governor: &Arc<MemoryGovernor>,
+        telemetry: &Arc<ads_sink::TelemetryTracker>,
+    ) -> Arc<ScanStore> {
+        let master_key = [7u8; 32];
+        let manifest: Vec<DetectorManifestEntry> = plan
+            .detectors()
+            .iter()
+            .map(|resolved| DetectorManifestEntry {
+                detector_id: resolved.id,
+                key: resolved.detector.key.clone(),
+                category: resolved.detector.category.clone(),
+                severity: resolved.detector.severity,
+                jurisdiction: Some(resolved.detector.jurisdiction.clone()),
+                normalizer: resolved.detector.normalizer,
+                normalizer_version: resolved.detector.normalizer_version,
+            })
+            .collect();
+        let cfg = ads_store::ScanStoreConfig {
+            scan_ulid: None,
+            started_at_ns: 1_750_000_000_000_000_000,
+            key_id: compute_key_id(&master_key),
+            plan_fingerprint: [0x22; 32],
+            read_plan: ReadPlan::Full,
+            scan_profile: String::from("balanced"),
+            include_raw_values: false,
+            distinct_spill_threshold_bytes: 64 * 1024,
+            detector_manifest: manifest,
+            untrusted_packs_allowed: false,
+            untrusted_pack_ids: Vec::new(),
+            targets: Vec::new(),
+            job_id: None,
+            trigger: ads_store::ScanTrigger::default(),
+        };
+        Arc::new(
+            ScanStore::create_with_telemetry(
+                dir,
+                cfg,
+                Arc::clone(governor),
+                Arc::clone(telemetry),
+            )
+            .unwrap(),
+        )
+    }
+
+    let plan = corp_custom_validator_plan();
+
+    // 1. Text file with 5 candidates in one window -> validate_batch called ONCE with 5 items.
+    {
+        let tmp = TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data");
+        let store_dir = tmp.path().join("store");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(
+            data_dir.join("tokens.txt"),
+            "CORP-100001 CORP-100002 CORP-900003 CORP-100004 CORP-500005",
+        )
+        .unwrap();
+
+        let validator = Arc::new(MockBatchValidator {
+            fault_summary: Some(PluginFaultSummary {
+                plugin_id: String::from("val.corp"),
+                fault_count: 1,
+                disabled_faulted: true,
+                last_error: Some(String::from("shm timeout")),
+            }),
+            ..Default::default()
+        });
+        let governor = Arc::new(MemoryGovernor::new(
+            MemoryProfile::Balanced,
+            64 * 1024 * 1024,
+            None,
+            2,
+        ));
+        let telemetry = Arc::new(ads_sink::TelemetryTracker::new());
+        let store = make_store(&store_dir, &plan, &governor, &telemetry);
+
+        let source = FsDataSource::new(FsDiscoveryConfig::new(vec![data_dir])).unwrap();
+        let report = ScanPipeline::new(PipelineConfig {
+            io_threads: 1,
+            cpu_threads: 1,
+            master_key: [7u8; 32],
+            plan_fingerprint: [0x22; 32],
+            custom_validator: Some(Arc::clone(&validator) as Arc<dyn CustomValidator + Send + Sync>),
+            ..PipelineConfig::default()
+        })
+        .run(
+            &source,
+            Arc::clone(&plan),
+            Arc::new(ExtractorRegistry::with_builtin_extractors()),
+            governor,
+            Arc::clone(&store) as Arc<dyn ResultSink>,
+            telemetry,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+
+        assert_eq!(report.objects_processed, 1);
+        assert_eq!(report.findings_emitted, 4);
+        let calls = validator.calls();
+        assert_eq!(
+            calls.len(),
+            1,
+            "validate_batch must be called once per window, got {calls:?}"
+        );
+        assert_eq!(calls[0].0, "val.corp");
+        assert_eq!(calls[0].1, "corp.token");
+        assert_eq!(calls[0].2.len(), 5);
+
+        store.finalize().unwrap();
+        let faults = store.plugin_faults();
+        assert_eq!(faults.len(), 1);
+        assert_eq!(faults[0].plugin_id, "val.corp");
+        assert!(faults[0].disabled_faulted);
+        assert_eq!(faults[0].last_error.as_deref(), Some("shm timeout"));
+    }
+
+    // 2. OpenedObject::RecordStream with 3 candidates across 3 fields of 1 record -> validate_batch called ONCE.
+    {
+        struct OneRecordSource;
+        struct OneRecordReader(bool);
+
+        impl RecordBatchReader for OneRecordReader {
+            fn next_batch(&mut self) -> Result<Option<Vec<OwnedRecordField>>, DataSourceError> {
+                if self.0 {
+                    return Ok(None);
+                }
+                self.0 = true;
+                Ok(Some(vec![
+                    OwnedRecordField {
+                        name: String::from("col_a"),
+                        value: String::from("CORP-100001"),
+                        locator_segments: vec![LocatorSegment::DbCell {
+                            table: String::from("tokens"),
+                            pk_hash: [1u8; 16],
+                            column: String::from("col_a"),
+                        }],
+                        offset_map: None,
+                    },
+                    OwnedRecordField {
+                        name: String::from("col_b"),
+                        value: String::from("CORP-900002"),
+                        locator_segments: vec![LocatorSegment::DbCell {
+                            table: String::from("tokens"),
+                            pk_hash: [1u8; 16],
+                            column: String::from("col_b"),
+                        }],
+                        offset_map: None,
+                    },
+                    OwnedRecordField {
+                        name: String::from("col_c"),
+                        value: String::from("CORP-500003"),
+                        locator_segments: vec![LocatorSegment::DbCell {
+                            table: String::from("tokens"),
+                            pk_hash: [1u8; 16],
+                            column: String::from("col_c"),
+                        }],
+                        offset_map: None,
+                    },
+                ]))
+            }
+        }
+
+        impl DataSource for OneRecordSource {
+            fn source_id(&self) -> &'static str {
+                "record-stream-test"
+            }
+
+            fn discover(
+                &self,
+                _cancel: &dyn Fn() -> bool,
+                emit: &mut dyn FnMut(DiscoveryEvent) -> bool,
+            ) -> Result<(), DataSourceError> {
+                let _ = emit(DiscoveryEvent::Object(DiscoveredObject {
+                    uri: String::from("db://test/tokens/row1"),
+                    source_id: String::from("record-stream-test"),
+                    file_name: None,
+                    extension: None,
+                    mime_hint: None,
+                    total_bytes: 33,
+                    source_fingerprint: None,
+                    opaque_key: String::from("row1"),
+                }));
+                Ok(())
+            }
+
+            fn open(
+                &self,
+                _object: &DiscoveredObject,
+            ) -> Result<OpenedObject, DataSourceError> {
+                Ok(OpenedObject::RecordStream(Box::new(OneRecordReader(false))))
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let store_dir = tmp.path().join("store_rec");
+        let validator = Arc::new(MockBatchValidator {
+            fault_summary: Some(PluginFaultSummary {
+                plugin_id: String::from("val.corp"),
+                fault_count: 1,
+                disabled_faulted: true,
+                last_error: Some(String::from("shm timeout")),
+            }),
+            ..Default::default()
+        });
+        let governor = Arc::new(MemoryGovernor::new(
+            MemoryProfile::Balanced,
+            64 * 1024 * 1024,
+            None,
+            2,
+        ));
+        let telemetry = Arc::new(ads_sink::TelemetryTracker::new());
+        let store = make_store(&store_dir, &plan, &governor, &telemetry);
+
+        let report = ScanPipeline::new(PipelineConfig {
+            io_threads: 1,
+            cpu_threads: 1,
+            master_key: [7u8; 32],
+            plan_fingerprint: [0x22; 32],
+            custom_validator: Some(Arc::clone(&validator) as Arc<dyn CustomValidator + Send + Sync>),
+            ..PipelineConfig::default()
+        })
+        .run(
+            &OneRecordSource,
+            Arc::clone(&plan),
+            Arc::new(ExtractorRegistry::with_builtin_extractors()),
+            governor,
+            Arc::clone(&store) as Arc<dyn ResultSink>,
+            telemetry,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+
+        assert_eq!(report.objects_processed, 1);
+        assert_eq!(report.findings_emitted, 2);
+        let calls = validator.calls();
+        assert_eq!(
+            calls.len(),
+            1,
+            "validate_batch must be called once per record across all fields, got {calls:?}"
+        );
+        assert_eq!(calls[0].0, "val.corp");
+        assert_eq!(calls[0].1, "corp.token");
+        assert_eq!(calls[0].2.len(), 3);
+
+        store.finalize().unwrap();
+        let faults = store.plugin_faults();
+        assert_eq!(faults.len(), 1);
+        assert_eq!(faults[0].plugin_id, "val.corp");
+        assert!(faults[0].disabled_faulted);
+        assert_eq!(faults[0].last_error.as_deref(), Some("shm timeout"));
+    }
+
+    // 3. Striped large text file -> custom_validator and fault_summary flow through striping path.
+    {
+        let tmp = TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data_striped");
+        let store_dir = tmp.path().join("store_striped");
+        fs::create_dir_all(&data_dir).unwrap();
+        let mut large_text = "x".repeat(3072);
+        large_text.push_str(" CORP-100001 CORP-900002 CORP-500003 ");
+        large_text.push_str(&"y".repeat(3072));
+        fs::write(data_dir.join("striped.txt"), large_text).unwrap();
+
+        let validator = Arc::new(MockBatchValidator {
+            fault_summary: Some(PluginFaultSummary {
+                plugin_id: String::from("val.corp"),
+                fault_count: 1,
+                disabled_faulted: true,
+                last_error: Some(String::from("shm timeout")),
+            }),
+            ..Default::default()
+        });
+        let governor = Arc::new(MemoryGovernor::new(
+            MemoryProfile::Balanced,
+            64 * 1024 * 1024,
+            None,
+            2,
+        ));
+        let telemetry = Arc::new(ads_sink::TelemetryTracker::new());
+        let store = make_store(&store_dir, &plan, &governor, &telemetry);
+
+        let source = FsDataSource::new(FsDiscoveryConfig::new(vec![data_dir])).unwrap();
+        let report = ScanPipeline::new(PipelineConfig {
+            io_threads: 1,
+            cpu_threads: 2,
+            stripe_split_threshold_bytes: 2048,
+            stripe_size_bytes: 1024,
+            master_key: [7u8; 32],
+            plan_fingerprint: [0x22; 32],
+            custom_validator: Some(Arc::clone(&validator) as Arc<dyn CustomValidator + Send + Sync>),
+            ..PipelineConfig::default()
+        })
+        .run(
+            &source,
+            Arc::clone(&plan),
+            Arc::new(ExtractorRegistry::with_builtin_extractors()),
+            governor,
+            Arc::clone(&store) as Arc<dyn ResultSink>,
+            telemetry,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+
+        assert_eq!(report.objects_processed, 1);
+        assert_eq!(report.findings_emitted, 2);
+        let calls = validator.calls();
+        assert_ne!(
+            calls.len(),
+            0,
+            "expected validate_batch calls on striped file"
+        );
+
+        store.finalize().unwrap();
+        let faults = store.plugin_faults();
+        assert_eq!(faults.len(), 1);
+        assert_eq!(faults[0].plugin_id, "val.corp");
+        assert!(faults[0].disabled_faulted);
+        assert_eq!(faults[0].last_error.as_deref(), Some("shm timeout"));
+    }
+}

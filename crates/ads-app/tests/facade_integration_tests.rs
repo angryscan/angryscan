@@ -3977,3 +3977,330 @@ fn profile_user_regexes_scan_reveal_mask_manifest_and_fingerprint_stability() {
         "bad xemp-123456 ok emp-###### and EMP-###### plus [USER_BADGE_LBL] tail\n"
     );
 }
+
+#[test]
+fn workspace_custom_validator_inherited_and_overridden_in_start_and_resume_scan() {
+    use ads_app::{CustomValidator, Verdict};
+    use ads_validate::ValidatorSpec;
+
+    struct QuietPassValidator;
+
+    impl CustomValidator for QuietPassValidator {
+        fn validate_batch(
+            &self,
+            _plugin_id: &str,
+            _detector_key: &str,
+            _candidates: &[&[u8]],
+            out_verdicts: &mut [Verdict],
+        ) {
+            out_verdicts.fill(Verdict::Pass);
+        }
+    }
+
+    struct MockAppValidator {
+        plugin_id: &'static str,
+        calls: AtomicUsize,
+        fail_prefix: &'static [u8],
+        error_msg: &'static str,
+    }
+
+    impl CustomValidator for MockAppValidator {
+        fn validate_batch(
+            &self,
+            _plugin_id: &str,
+            _detector_key: &str,
+            candidates: &[&[u8]],
+            out_verdicts: &mut [Verdict],
+        ) {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            for (cand, out) in candidates.iter().zip(out_verdicts.iter_mut()) {
+                if cand.starts_with(self.fail_prefix) {
+                    *out = Verdict::Fail;
+                } else if cand.starts_with(b"CORP-1") {
+                    *out = Verdict::Pass;
+                } else {
+                    *out = Verdict::Unknown;
+                }
+            }
+        }
+
+        fn fault_summary(&self, plugin_id: &str) -> Option<PluginFaultSummary> {
+            (plugin_id == self.plugin_id).then(|| PluginFaultSummary {
+                plugin_id: String::from(self.plugin_id),
+                fault_count: 1,
+                disabled_faulted: true,
+                last_error: Some(String::from(self.error_msg)),
+            })
+        }
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("ws_cv");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::write(
+        data_dir.join("part1.txt"),
+        "a=CORP-100001 b=CORP-900002 c=CORP-500003\n",
+    )
+    .expect("write part1");
+
+    let sk = signing_key(77);
+    let store = WorkspaceStore::portable(&ws_dir);
+    store.init_dirs().expect("init dirs");
+    store
+        .save_trust(&TrustConfig {
+            schema_version: 1,
+            use_builtin_keys: false,
+            trusted_pubkeys: vec![hex::encode(sk.verifying_key().as_bytes())],
+        })
+        .expect("save trust");
+
+    let mut det = cbor_detector(
+        "corp.token",
+        "1.0.0",
+        r"CORP-[0-9]{6}",
+        "Alnum",
+        "Alnum",
+        "high",
+        "Raw",
+    );
+    {
+        let map = det.as_map_mut().expect("map");
+        let idx = map
+            .iter()
+            .position(|(k, _)| k.as_text() == Some("validators"))
+            .expect("validators");
+        map[idx].1 = ciborium::Value::serialized(&vec![ValidatorSpec::CustomValidator {
+            plugin_id: String::from("val.corp"),
+        }])
+        .expect("serialize validators");
+    }
+    let pack_bytes =
+        build_signed_pack_bytes(&sk, "pack.corp.cv", "1.0.0", &[det], &BTreeMap::new());
+    fs::write(store.paths().packs_dir().join("corp.adspack"), &pack_bytes).expect("write pack");
+
+    let ws_validator = Arc::new(MockAppValidator {
+        plugin_id: "val.corp",
+        calls: AtomicUsize::new(0),
+        fail_prefix: b"CORP-9",
+        error_msg: "ws shm timeout",
+    });
+
+    let mut open_opts = WorkspaceOpenOptions::portable(&ws_dir);
+    open_opts.pack_discovery.env_packs_dir_override = Some(None);
+    open_opts.pack_discovery.binary_packs_dir_override = Some(None);
+    open_opts.custom_validator = Some(Arc::clone(&ws_validator) as Arc<dyn CustomValidator + Send + Sync>);
+
+    let ws = Workspace::open_with_keystore(open_opts, Box::new(InMemoryKeystoreBackend::new()))
+        .expect("open workspace with custom_validator");
+    assert!(ws.custom_validator().is_some());
+
+    // 1. StartScanOptions inheriting workspace custom_validator
+    let out_ws = start_scan(
+        &ws,
+        ScanSource::Fs(FsDiscoveryConfig::new(vec![data_dir.clone()])),
+        StartScanOptions {
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start_scan inherit")
+    .wait()
+    .expect("wait inherit");
+    assert_eq!(out_ws.final_state, ScanLifecycleState::Completed);
+    assert_eq!(out_ws.summary.total_occurrences, 2);
+    assert_eq!(ws_validator.calls.load(Ordering::Relaxed), 1);
+
+    let store_ws =
+        ScanStore::open_readonly(out_ws.scan_dir.as_ref().expect("scan_dir")).expect("open ro");
+    let faults_ws = store_ws.plugin_faults();
+    assert_eq!(faults_ws.len(), 1);
+    assert_eq!(faults_ws[0].plugin_id, "val.corp");
+    assert!(faults_ws[0].disabled_faulted);
+    assert_eq!(faults_ws[0].last_error.as_deref(), Some("ws shm timeout"));
+
+    // 2. StartScanOptions overriding custom_validator
+    let start_override_validator = Arc::new(MockAppValidator {
+        plugin_id: "val.corp",
+        calls: AtomicUsize::new(0),
+        fail_prefix: b"CORP-5",
+        error_msg: "start override shm timeout",
+    });
+    let out_start_override = start_scan(
+        &ws,
+        ScanSource::Fs(FsDiscoveryConfig::new(vec![data_dir.clone()])),
+        StartScanOptions {
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            custom_validator: Some(
+                Arc::clone(&start_override_validator) as Arc<dyn CustomValidator + Send + Sync>
+            ),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start_scan override")
+    .wait()
+    .expect("wait override");
+    assert_eq!(out_start_override.final_state, ScanLifecycleState::Completed);
+    assert_eq!(out_start_override.summary.total_occurrences, 2);
+    assert_eq!(ws_validator.calls.load(Ordering::Relaxed), 1);
+    assert_eq!(start_override_validator.calls.load(Ordering::Relaxed), 1);
+
+    let store_start_override =
+        ScanStore::open_readonly(out_start_override.scan_dir.as_ref().expect("scan_dir"))
+            .expect("open ro override");
+    let faults_start_override = store_start_override.plugin_faults();
+    assert_eq!(faults_start_override.len(), 1);
+    assert_eq!(faults_start_override[0].plugin_id, "val.corp");
+    assert!(faults_start_override[0].disabled_faulted);
+    assert_eq!(
+        faults_start_override[0].last_error.as_deref(),
+        Some("start override shm timeout")
+    );
+
+    // 3. ResumeScanOptions inheriting workspace custom_validator
+    let session_inherit = start_scan(
+        &ws,
+        ScanSource::Fs(FsDiscoveryConfig::new(vec![data_dir.clone()])),
+        StartScanOptions {
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            custom_validator: Some(Arc::new(QuietPassValidator)),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start scan for resume inherit");
+    let ulid_resume_inherit = session_inherit.scan_ulid().expect("ulid").to_owned();
+    let scan_dir_resume_inherit = session_inherit.scan_dir().expect("scan_dir").clone();
+    session_inherit.pause();
+    let paused = session_inherit.wait().expect("wait pause");
+    if !matches!(paused.final_state, ScanLifecycleState::Paused { .. }) {
+        let mut meta = ads_store::ScanMeta::read(&scan_dir_resume_inherit).expect("read meta");
+        meta.status = ScanLifecycleState::Paused { epoch: 0 };
+        ads_store::ScanMeta::write_atomic(&scan_dir_resume_inherit, &meta)
+            .expect("write paused meta");
+    }
+
+    fs::write(
+        data_dir.join("part2.txt"),
+        "d=CORP-100004 e=CORP-900005 f=CORP-500006\n",
+    )
+    .expect("write part2");
+    let calls_before_resume_inherit = ws_validator.calls.load(Ordering::Relaxed);
+    let resumed_inherit = resume_scan(
+        &ws,
+        &ulid_resume_inherit,
+        ResumeScanOptions {
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            custom_validator: None,
+            ..ResumeScanOptions::default()
+        },
+    )
+    .expect("resume inherit")
+    .wait()
+    .expect("wait resume inherit");
+    assert_eq!(resumed_inherit.final_state, ScanLifecycleState::Completed);
+    assert!(ws_validator.calls.load(Ordering::Relaxed) > calls_before_resume_inherit);
+
+    let store_resume_inherit =
+        ScanStore::open_readonly(&scan_dir_resume_inherit).expect("open ro resume inherit");
+    let faults_resume_inherit = store_resume_inherit.plugin_faults();
+    assert_eq!(faults_resume_inherit.len(), 1);
+    assert_eq!(faults_resume_inherit[0].plugin_id, "val.corp");
+    assert!(faults_resume_inherit[0].disabled_faulted);
+    assert_eq!(
+        faults_resume_inherit[0].last_error.as_deref(),
+        Some("ws shm timeout")
+    );
+
+    // 4. ResumeScanOptions overriding custom_validator
+    let session_override = start_scan(
+        &ws,
+        ScanSource::Fs(FsDiscoveryConfig::new(vec![data_dir.clone()])),
+        StartScanOptions {
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            custom_validator: Some(Arc::new(QuietPassValidator)),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start scan for resume override");
+    let ulid_resume_override = session_override.scan_ulid().expect("ulid2").to_owned();
+    let scan_dir_resume_override = session_override.scan_dir().expect("scan_dir2").clone();
+    session_override.pause();
+    let paused2 = session_override.wait().expect("wait pause 2");
+    if !matches!(paused2.final_state, ScanLifecycleState::Paused { .. }) {
+        let mut meta = ads_store::ScanMeta::read(&scan_dir_resume_override).expect("read meta 2");
+        meta.status = ScanLifecycleState::Paused { epoch: 0 };
+        ads_store::ScanMeta::write_atomic(&scan_dir_resume_override, &meta)
+            .expect("write paused meta 2");
+    }
+
+    fs::write(
+        data_dir.join("part3.txt"),
+        "g=CORP-100007 h=CORP-500008 i=CORP-900009\n",
+    )
+    .expect("write part3");
+    let calls_before_resume_override = ws_validator.calls.load(Ordering::Relaxed);
+    let resume_override_validator = Arc::new(MockAppValidator {
+        plugin_id: "val.corp",
+        calls: AtomicUsize::new(0),
+        fail_prefix: b"CORP-5",
+        error_msg: "resume override shm timeout",
+    });
+    let resumed_override = resume_scan(
+        &ws,
+        &ulid_resume_override,
+        ResumeScanOptions {
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            custom_validator: Some(
+                Arc::clone(&resume_override_validator) as Arc<dyn CustomValidator + Send + Sync>
+            ),
+            ..ResumeScanOptions::default()
+        },
+    )
+    .expect("resume override")
+    .wait()
+    .expect("wait resume override");
+    assert_eq!(resumed_override.final_state, ScanLifecycleState::Completed);
+    assert_eq!(
+        ws_validator.calls.load(Ordering::Relaxed),
+        calls_before_resume_override
+    );
+    assert!(resume_override_validator.calls.load(Ordering::Relaxed) >= 1);
+
+    let view = ws.scan_view();
+    let objs = view
+        .query_objects(
+            &ulid_resume_override,
+            &ObjectPageRequest {
+                limit: 20,
+                ..ObjectPageRequest::default()
+            },
+        )
+        .expect("query objects");
+    let part3 = objs
+        .rows
+        .iter()
+        .find(|r| r.uri.ends_with("/part3.txt"))
+        .expect("part3 row");
+    let part3_findings = view
+        .object_findings(&ulid_resume_override, part3.object_id)
+        .expect("part3 findings");
+    assert_eq!(part3_findings.len(), 2);
+    assert!(part3_findings.iter().all(|f| f.detector_key == "corp.token"));
+
+    let store_resume_override =
+        ScanStore::open_readonly(&scan_dir_resume_override).expect("open ro resume override");
+    let faults_resume_override = store_resume_override.plugin_faults();
+    assert_eq!(faults_resume_override.len(), 1);
+    assert_eq!(faults_resume_override[0].plugin_id, "val.corp");
+    assert!(faults_resume_override[0].disabled_faulted);
+    assert_eq!(
+        faults_resume_override[0].last_error.as_deref(),
+        Some("resume override shm timeout")
+    );
+}

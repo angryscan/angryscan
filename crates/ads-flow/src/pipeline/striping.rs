@@ -761,7 +761,7 @@ fn build_sanitized_context_from_source(
         scratch,
         sanitized.as_ref(),
         shared.config.scan_profile,
-        None,
+        shared.config.custom_validator_ref(),
         &shared.config.analyzer_backends,
     ) else {
         return mask_target_only(matched_raw, detector_id, &shared.plan);
@@ -1328,7 +1328,7 @@ fn scan_window_from_range(
             window: abs_win,
         },
         shared.config.scan_profile,
-        None,
+        shared.config.custom_validator_ref(),
         &shared.config.analyzer_backends,
     ) {
         Ok(out) => out,
@@ -1551,7 +1551,7 @@ fn read_and_scan_stripe(
             window: abs_win,
         },
         shared.config.scan_profile,
-        None,
+        shared.config.custom_validator_ref(),
         &shared.config.analyzer_backends,
     ) {
         Ok(out) => out,

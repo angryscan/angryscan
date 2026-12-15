@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use ads_detect::{AnalyzerBackend, DetectError, DetectionPlan, ScanProfile};
+use ads_detect::{AnalyzerBackend, CustomValidator, DetectError, DetectionPlan, ScanProfile};
 use ads_extract::{CpuThreadLimiter, ExtractorRegistry};
 use ads_mem::{AntiBombLimits, ChunkSlabPool, MemoryGovernor, MemoryProfile, PoolError};
 use ads_sink::{
@@ -101,6 +101,8 @@ pub struct PipelineConfig {
     pub incremental_baseline: Option<IncrementalBaseline>,
     /// Optional external [`AnalyzerBackend`]s invoked during window and record scanning.
     pub analyzer_backends: Vec<Arc<dyn AnalyzerBackend>>,
+    /// Optional external [`CustomValidator`] invoked during window and record scanning.
+    pub custom_validator: Option<Arc<dyn CustomValidator + Send + Sync>>,
 }
 
 impl PipelineConfig {
@@ -112,6 +114,12 @@ impl PipelineConfig {
             MemoryProfile::Quiet | MemoryProfile::EmbeddedUdf { .. } => 0,
             MemoryProfile::Balanced | MemoryProfile::MaxServer => self.cpu_threads,
         }
+    }
+
+    pub(crate) fn custom_validator_ref(&self) -> Option<&dyn CustomValidator> {
+        self.custom_validator
+            .as_deref()
+            .map(|cv| cv as &dyn CustomValidator)
     }
 }
 
@@ -141,6 +149,7 @@ impl Default for PipelineConfig {
             plan_fingerprint: [0u8; 32],
             incremental_baseline: None,
             analyzer_backends: Vec::new(),
+            custom_validator: None,
         }
     }
 }
@@ -163,6 +172,11 @@ impl PartialEq for PipelineConfig {
                 .iter()
                 .zip(&other.analyzer_backends)
                 .all(|(a, b)| std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b)));
+        let custom_validator_eq = match (&self.custom_validator, &other.custom_validator) {
+            (Some(a), Some(b)) => std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b)),
+            (None, None) => true,
+            _ => false,
+        };
         self.io_threads == other.io_threads
             && self.cpu_threads == other.cpu_threads
             && self.memory_profile == other.memory_profile
@@ -186,6 +200,7 @@ impl PartialEq for PipelineConfig {
             && self.plan_fingerprint == other.plan_fingerprint
             && self.incremental_baseline == other.incremental_baseline
             && analyzers_eq
+            && custom_validator_eq
     }
 }
 
@@ -234,6 +249,7 @@ impl fmt::Debug for PipelineConfig {
                 &self.incremental_baseline.is_some(),
             )
             .field("analyzer_backends", &analyzer_ids)
+            .field("has_custom_validator", &self.custom_validator.is_some())
             .finish()
     }
 }

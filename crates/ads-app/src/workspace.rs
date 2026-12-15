@@ -17,6 +17,7 @@ use ads_pack::{Pack, PackSourceKind};
 use ads_reveal::{
     KeyLookup, KeyProviderWarning, KeySource, KeyStore, LedgerMasterKey, OsKeystoreBackend,
 };
+use ads_validate::CustomValidator;
 use arc_swap::ArcSwap;
 use zeroize::Zeroizing;
 
@@ -87,6 +88,8 @@ pub struct WorkspaceOpenOptions {
     pub candidate_backends: Vec<Arc<dyn CandidateBackend>>,
     /// Optional external [`AnalyzerBackend`]s invoked during scans opened from this workspace.
     pub analyzer_backends: Vec<Arc<dyn AnalyzerBackend>>,
+    /// Optional external [`CustomValidator`] invoked during scans opened from this workspace.
+    pub custom_validator: Option<Arc<dyn CustomValidator + Send + Sync>>,
     /// Whether to ensure workspace directories exist on open.
     pub init_dirs: bool,
 }
@@ -105,6 +108,7 @@ impl Default for WorkspaceOpenOptions {
             keystore_backend: None,
             candidate_backends: Vec::new(),
             analyzer_backends: Vec::new(),
+            custom_validator: None,
             init_dirs: false,
         }
     }
@@ -132,6 +136,7 @@ impl fmt::Debug for WorkspaceOpenOptions {
             .field("has_custom_keystore", &self.keystore_backend.is_some())
             .field("candidate_backends", &backend_ids)
             .field("analyzer_backends", &analyzer_ids)
+            .field("has_custom_validator", &self.custom_validator.is_some())
             .field("init_dirs", &self.init_dirs)
             .finish()
     }
@@ -201,6 +206,7 @@ pub struct Workspace {
     host_capabilities: BTreeSet<String>,
     candidate_backends: Arc<[Arc<dyn CandidateBackend>]>,
     analyzer_backends: Arc<[Arc<dyn AnalyzerBackend>]>,
+    custom_validator: Option<Arc<dyn CustomValidator + Send + Sync>>,
     pack_discovery: RwLock<PackDiscoveryOptions>,
     plan_swap: Arc<ArcSwap<DetectionPlan>>,
     state_swap: Arc<ArcSwap<LoadedPlanState>>,
@@ -218,6 +224,7 @@ impl fmt::Debug for Workspace {
             .field("packs_count", &state.packs.len())
             .field("candidate_backends_count", &self.candidate_backends.len())
             .field("analyzer_backends_count", &self.analyzer_backends.len())
+            .field("has_custom_validator", &self.custom_validator.is_some())
             .field("untrusted_packs_allowed", &state.untrusted_packs_allowed)
             .field("untrusted_pack_ids", &state.untrusted_pack_ids)
             .field("profile_id", &state.profile.id)
@@ -297,6 +304,7 @@ impl Workspace {
             host_capabilities: options.host_capabilities,
             candidate_backends,
             analyzer_backends,
+            custom_validator: options.custom_validator,
             pack_discovery: RwLock::new(options.pack_discovery),
             plan_swap,
             state_swap: Arc::new(ArcSwap::from_pointee(state)),
@@ -314,6 +322,12 @@ impl Workspace {
     #[must_use]
     pub fn analyzer_backends(&self) -> &[Arc<dyn AnalyzerBackend>] {
         &self.analyzer_backends
+    }
+
+    /// Returns the optional [`CustomValidator`] registered on this workspace.
+    #[must_use]
+    pub const fn custom_validator(&self) -> Option<&Arc<dyn CustomValidator + Send + Sync>> {
+        self.custom_validator.as_ref()
     }
 
     /// Returns the underlying [`WorkspaceStore`].
