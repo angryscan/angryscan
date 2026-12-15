@@ -314,6 +314,18 @@ fn locator_segment_bytes(segment: &LocatorSegment) -> u64 {
         LocatorSegment::DbCell { table, column, .. } => {
             (table.len() as u64).saturating_add(column.len() as u64)
         }
+        LocatorSegment::DbRecord {
+            schema,
+            table,
+            row_locator,
+            column,
+            ..
+        } => schema
+            .as_ref()
+            .map_or(0, |s| s.len() as u64)
+            .saturating_add(table.len() as u64)
+            .saturating_add(row_locator.len() as u64)
+            .saturating_add(column.len() as u64),
     };
     base.saturating_add(extra)
 }

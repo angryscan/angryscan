@@ -1479,7 +1479,7 @@ fn resume_resets_modified_giant_file_and_incremental_handles_zero_mtime_and_fast
         .clone();
     assert!(offs.contains(&0));
 
-    // Incremental edge cases: mtime_ns == 0 must rescan; FAST_SCANNED under FastScan skips.
+    // Incremental edge cases: mtime_ns == 0 without ETag/SHA-256 must rescan; FAST_SCANNED under FastScan skips.
     let plan_fp = [0x33; 32];
     let baseline_started_at_ns = 1_750_000_000_000_000_000u64;
     let old_mtime_ns = i64::try_from(baseline_started_at_ns - 10_000_000_000).unwrap();
@@ -1487,7 +1487,7 @@ fn resume_resets_modified_giant_file_and_incremental_handles_zero_mtime_and_fast
     let zero_fp = SourceFingerprint {
         size_bytes: 16,
         mtime_ns: Some(0),
-        etag_or_inode: Some(String::from("ino:zero")),
+        etag_or_inode: None,
         content_sha256: None,
     };
     let fast_fp = SourceFingerprint {

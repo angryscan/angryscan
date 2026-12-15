@@ -383,17 +383,96 @@ pub(crate) fn estimate_record_uncompressed_bytes(record: &FindingRecord) -> usiz
         .saturating_add(record.sanitized_context.as_ref().map_or(0, String::len))
         .saturating_add(record.locator.segments.len().saturating_mul(32));
     for seg in &record.locator.segments {
-        if let ads_types::LocatorSegment::ArchiveEntry { path }
-        | ads_types::LocatorSegment::JsonPath { path } = seg
-        {
-            batch_probe = batch_probe.saturating_add(path.len());
-        } else if let ads_types::LocatorSegment::SpreadsheetCell { sheet, .. } = seg {
-            batch_probe = batch_probe.saturating_add(sheet.len());
-        } else if let ads_types::LocatorSegment::DbCell { table, column, .. } = seg {
-            batch_probe = batch_probe
-                .saturating_add(table.len())
-                .saturating_add(column.len());
+        match seg {
+            ads_types::LocatorSegment::FileByteRange { .. }
+            | ads_types::LocatorSegment::DocumentPage { .. } => {}
+            ads_types::LocatorSegment::ArchiveEntry { path }
+            | ads_types::LocatorSegment::JsonPath { path } => {
+                batch_probe = batch_probe.saturating_add(path.len());
+            }
+            ads_types::LocatorSegment::SpreadsheetCell { sheet, .. } => {
+                batch_probe = batch_probe.saturating_add(sheet.len());
+            }
+            ads_types::LocatorSegment::DbCell { table, column, .. } => {
+                batch_probe = batch_probe
+                    .saturating_add(table.len())
+                    .saturating_add(column.len());
+            }
+            ads_types::LocatorSegment::DbRecord {
+                schema,
+                table,
+                row_locator,
+                column,
+                byte_range,
+            } => {
+                batch_probe = batch_probe
+                    .saturating_add(schema.as_ref().map_or(0, String::len))
+                    .saturating_add(table.len())
+                    .saturating_add(row_locator.len())
+                    .saturating_add(column.len())
+                    .saturating_add(if byte_range.is_some() { 16 } else { 0 });
+            }
         }
     }
     batch_probe
+}
+
+#[cfg(test)]
+mod tests {
+    use ads_types::{
+        DetectorId, FindingFlags, Hmac256, Locator, LocatorSegment, MaskedPreview,
+        NORMALIZER_VERSION_V1, Normalizer, Severity,
+    };
+
+    use super::*;
+
+    #[test]
+    fn estimate_record_uncompressed_bytes_accounts_for_db_record_fields() {
+        let base_record = FindingRecord {
+            object_id: 1,
+            detector_id: DetectorId(0),
+            severity: Severity::High,
+            flags: FindingFlags::EMPTY,
+            value_hmac: Hmac256([0x11; 32]),
+            masked_preview: MaskedPreview::new("***"),
+            locator: Locator::new("postgres://db/billing", Vec::new()),
+            confidence_bp: 9000,
+            detector_key: String::from("pii.email"),
+            normalizer: Normalizer::Raw,
+            normalizer_version: NORMALIZER_VERSION_V1,
+            raw_value: None,
+            sanitized_context: None,
+        };
+        let base_size = estimate_record_uncompressed_bytes(&base_record);
+
+        let mut with_db_record = base_record;
+        let schema = "billing_schema";
+        let table = "invoices_table";
+        let row_locator = "rowid=123456789";
+        let column = "customer_notes";
+        with_db_record.locator.segments = vec![LocatorSegment::DbRecord {
+            schema: Some(String::from(schema)),
+            table: String::from(table),
+            row_locator: String::from(row_locator),
+            column: String::from(column),
+            byte_range: None,
+        }];
+        let db_size_no_range = estimate_record_uncompressed_bytes(&with_db_record);
+
+        with_db_record.locator.segments = vec![LocatorSegment::DbRecord {
+            schema: Some(String::from(schema)),
+            table: String::from(table),
+            row_locator: String::from(row_locator),
+            column: String::from(column),
+            byte_range: Some((10, 42)),
+        }];
+        let db_size = estimate_record_uncompressed_bytes(&with_db_record);
+        let expected_min_delta =
+            32 + schema.len() + table.len() + row_locator.len() + column.len() + 16;
+        assert!(
+            db_size >= base_size + expected_min_delta,
+            "expected db_size ({db_size}) >= base_size ({base_size}) + {expected_min_delta}"
+        );
+        assert_eq!(db_size, db_size_no_range + 16);
+    }
 }

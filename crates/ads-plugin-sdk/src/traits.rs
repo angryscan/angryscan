@@ -263,6 +263,19 @@ impl<'a> From<&'a ads_types::LocatorSegment> for LocatorSegment<'a> {
                 column,
             },
             ads_types::LocatorSegment::JsonPath { path } => Self::JsonPath { path },
+            ads_types::LocatorSegment::DbRecord {
+                schema,
+                table,
+                row_locator,
+                column,
+                byte_range,
+            } => Self::DbRecord {
+                schema: schema.as_deref(),
+                table,
+                row_locator,
+                column,
+                byte_range: *byte_range,
+            },
         }
     }
 }

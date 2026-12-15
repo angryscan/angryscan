@@ -164,6 +164,21 @@ pub(crate) fn estimate_finding_record_bytes(record: &FindingRecord) -> u64 {
                 LocatorSegment::DbCell { table, column, .. } => {
                     u64::try_from(table.len().saturating_add(column.len())).unwrap_or(u64::MAX)
                 }
+                LocatorSegment::DbRecord {
+                    schema,
+                    table,
+                    row_locator,
+                    column,
+                    ..
+                } => {
+                    let total = schema
+                        .as_ref()
+                        .map_or(0usize, String::len)
+                        .saturating_add(table.len())
+                        .saturating_add(row_locator.len())
+                        .saturating_add(column.len());
+                    u64::try_from(total).unwrap_or(u64::MAX)
+                }
             };
             base.saturating_add(extra)
         })

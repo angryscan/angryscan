@@ -30,6 +30,13 @@ impl SequentialReader for Box<dyn SequentialReader> {
 pub trait RecordBatchReader: Send {
     /// Pulls the next batch of owned record fields, returning `Ok(None)` at end-of-stream.
     fn next_batch(&mut self) -> Result<Option<Vec<OwnedRecordField>>, DataSourceError>;
+
+    /// Pulls the next multi-row batch of structured records, returning `Ok(None)` at end-of-stream.
+    ///
+    /// Default implementation wraps [`Self::next_batch`] as a single-row batch for 1-row connectors.
+    fn next_row_batch(&mut self) -> Result<Option<Vec<Vec<OwnedRecordField>>>, DataSourceError> {
+        self.next_batch().map(|opt| opt.map(|row| vec![row]))
+    }
 }
 
 /// Opened object stream variant returned by [`DataSource::open`].

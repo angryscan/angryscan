@@ -224,6 +224,14 @@ pub(crate) fn resolve_segments_recursive(
     ctx: &ExtractContext<'_>,
     env: ResolveEnv<'_>,
 ) -> ResolveOutcome {
+    for seg in segments {
+        if let LocatorSegment::ArchiveEntry { path } = seg
+            && let Err(err) = validate_archive_entry_path(path)
+        {
+            return *err;
+        }
+    }
+
     let archive_path = (!archive_chain.is_empty()).then(|| archive_chain.join("/"));
     for delegate in env.delegates {
         if let Some(outcome) = delegate.resolve_custom(
@@ -241,9 +249,6 @@ pub(crate) fn resolve_segments_recursive(
     }
 
     if let Some(LocatorSegment::ArchiveEntry { path }) = segments.first() {
-        if let Err(err) = validate_archive_entry_path(path) {
-            return *err;
-        }
         return resolve_archive_entry_step(&source, name_hint, path, segments, archive_chain, ctx, env);
     }
 

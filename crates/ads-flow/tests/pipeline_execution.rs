@@ -3455,3 +3455,593 @@ fn nested_tar_gz_depth2_spills_bounded_memory_and_isolates_rollback() {
         ]
     );
 }
+
+#[test]
+fn record_stream_next_row_batch_isolates_rows_sets_format_and_fills_db_record_byte_range() {
+    use std::sync::Mutex;
+
+    use ads_sink::{StructuralUnit, TelemetryTracker};
+
+    struct MultiRowReader {
+        batches: std::vec::IntoIter<Vec<Vec<OwnedRecordField>>>,
+    }
+
+    impl RecordBatchReader for MultiRowReader {
+        fn next_batch(&mut self) -> Result<Option<Vec<OwnedRecordField>>, DataSourceError> {
+            unreachable!("next_row_batch must be used instead of next_batch")
+        }
+
+        fn next_row_batch(&mut self) -> Result<Option<Vec<Vec<OwnedRecordField>>>, DataSourceError> {
+            Ok(self.batches.next())
+        }
+    }
+
+    struct MultiRowSource {
+        rows: Vec<Vec<OwnedRecordField>>,
+    }
+
+    impl DataSource for MultiRowSource {
+        fn source_id(&self) -> &'static str {
+            "postgres"
+        }
+
+        fn discover(
+            &self,
+            _cancel: &dyn Fn() -> bool,
+            emit: &mut dyn FnMut(DiscoveryEvent) -> bool,
+        ) -> Result<(), DataSourceError> {
+            let _ = emit(DiscoveryEvent::Object(DiscoveredObject {
+                uri: String::from("postgres://db/app#public.accounts"),
+                source_id: String::from("postgres"),
+                file_name: None,
+                extension: None,
+                mime_hint: Some(String::from("postgres")),
+                total_bytes: 0,
+                source_fingerprint: None,
+                opaque_key: String::from("accounts"),
+            }));
+            Ok(())
+        }
+
+        fn open(&self, _object: &DiscoveredObject) -> Result<OpenedObject, DataSourceError> {
+            Ok(OpenedObject::RecordStream(Box::new(MultiRowReader {
+                batches: vec![self.rows.clone()].into_iter(),
+            })))
+        }
+    }
+
+    struct RowProgressWriter {
+        inner: Box<dyn WorkerResultWriter>,
+        telemetry: Arc<TelemetryTracker>,
+        observed_rows_on_summary: Arc<Mutex<Option<u64>>>,
+    }
+
+    impl WorkerResultWriter for RowProgressWriter {
+        fn try_emit_batch(&mut self, batch: FindingBatch) -> Result<(), SinkError> {
+            self.emit_batch(batch)
+        }
+
+        fn emit_batch(&mut self, batch: FindingBatch) -> Result<(), SinkError> {
+            if !batch.object_summaries.is_empty() {
+                let snap = self.telemetry.snapshot();
+                if let Some(active) = snap.active_objects.first()
+                    && let Some(sp) = &active.structural_progress
+                    && sp.unit_label == StructuralUnit::Rows.as_label().unwrap_or("")
+                {
+                    *self.observed_rows_on_summary.lock().unwrap() = Some(sp.current);
+                }
+            }
+            self.inner.emit_batch(batch)
+        }
+
+        fn flush(&mut self) -> Result<(), SinkError> {
+            self.inner.flush()
+        }
+    }
+
+    struct SpySink {
+        inner: Arc<MemoryBackedResultSink>,
+        telemetry: Arc<TelemetryTracker>,
+        observed_rows_on_summary: Arc<Mutex<Option<u64>>>,
+    }
+
+    impl ResultSink for SpySink {
+        fn open_worker_writer(
+            &self,
+            worker_id: usize,
+        ) -> Result<Box<dyn WorkerResultWriter>, SinkError> {
+            Ok(Box::new(RowProgressWriter {
+                inner: self.inner.open_worker_writer(worker_id)?,
+                telemetry: Arc::clone(&self.telemetry),
+                observed_rows_on_summary: Arc::clone(&self.observed_rows_on_summary),
+            }))
+        }
+
+        fn discard_staged_object(&self, object_id: u64) -> Result<(), SinkError> {
+            self.inner.discard_staged_object(object_id)
+        }
+
+        fn report_plugin_fault(&self, fault: PluginFaultSummary) -> Result<(), SinkError> {
+            self.inner.report_plugin_fault(fault)
+        }
+
+        fn progress_snapshot(&self) -> ScanProgressSnapshot {
+            self.inner.progress_snapshot()
+        }
+
+        fn finalize(&self) -> Result<ScanSummary, SinkError> {
+            self.inner.finalize()
+        }
+
+        fn close(&self) {
+            self.inner.close();
+        }
+    }
+
+    let email_scoring = ScoringConfig {
+        prior: -3.0,
+        report_threshold: 0.5,
+        pattern_llr: 4.5,
+        field_weights: BTreeMap::new(),
+        context_weights: BTreeMap::new(),
+        left_ctx: 0,
+        right_ctx: 0,
+        full_cell_llr: 0.0,
+        field_token_weights: BTreeMap::new(),
+        peer_detector_weights: BTreeMap::new(),
+        high_recall_threshold: None,
+        external_llr_weight: 1.0,
+    };
+    let mut token_peers = BTreeMap::new();
+    token_peers.insert(String::from("pii.email"), 3.0);
+    let token_scoring = ScoringConfig {
+        prior: -3.0,
+        report_threshold: 0.5,
+        pattern_llr: 2.0, // sigmoid(-1.0) < 0.5 alone; sigmoid(+2.0) >= 0.5 with pii.email peer
+        field_weights: BTreeMap::new(),
+        context_weights: BTreeMap::new(),
+        left_ctx: 0,
+        right_ctx: 0,
+        full_cell_llr: 0.0,
+        field_token_weights: BTreeMap::new(),
+        peer_detector_weights: token_peers,
+        high_recall_threshold: None,
+        external_llr_weight: 1.0,
+    };
+    let boundary = BoundaryRule::symmetric(BoundarySpec::WordAscii);
+    let normalizer = Normalizer::Raw;
+    let validators: Vec<ValidatorSpec> = Vec::new();
+    let recognizer = RecognizerSpec::Regex;
+    let mask_val = ciborium::Value::serialized(&MaskConfig::redact('*')).unwrap();
+
+    let det_email = cbor!({
+        "key" => "pii.email",
+        "version" => "1.0.0",
+        "severity" => "high",
+        "category" => "pii",
+        "jurisdiction" => "global",
+        "pattern" => r"[a-zA-Z0-9._%+-]{1,20}@[a-zA-Z0-9.-]{1,20}\.[a-zA-Z]{1,6}",
+        "capabilities_required" => [],
+        "boundary" => ciborium::Value::serialized(&boundary).unwrap(),
+        "normalizer" => ciborium::Value::serialized(&normalizer).unwrap(),
+        "normalizer_version" => 1u64,
+        "validators" => ciborium::Value::serialized(&validators).unwrap(),
+        "recognizer" => ciborium::Value::serialized(&recognizer).unwrap(),
+        "scoring" => ciborium::Value::serialized(&email_scoring).unwrap(),
+        "mask_default" => mask_val
+    })
+    .unwrap();
+    let det_token = cbor!({
+        "key" => "secret.token",
+        "version" => "1.0.0",
+        "severity" => "high",
+        "category" => "secret",
+        "jurisdiction" => "global",
+        "pattern" => r"TOK-[0-9]{4}",
+        "capabilities_required" => [],
+        "boundary" => ciborium::Value::serialized(&boundary).unwrap(),
+        "normalizer" => ciborium::Value::serialized(&normalizer).unwrap(),
+        "normalizer_version" => 1u64,
+        "validators" => ciborium::Value::serialized(&validators).unwrap(),
+        "recognizer" => ciborium::Value::serialized(&recognizer).unwrap(),
+        "scoring" => ciborium::Value::serialized(&token_scoring).unwrap(),
+        "mask_default" => mask_val
+    })
+    .unwrap();
+
+    let pack_bytes = build_signed_pack_bytes(&[det_email, det_token]);
+    let pack = load_pack(&pack_bytes);
+    let plan = Arc::new(DetectionPlan::from_pack(pack, &BTreeSet::new()).unwrap());
+
+    let row0_text = "email: a@b.c";
+    let expected_start = row0_text.find("a@b.c").unwrap() as u64;
+    let expected_end = expected_start + "a@b.c".len() as u64;
+
+    let source = MultiRowSource {
+        rows: vec![
+            vec![OwnedRecordField::new(
+                "email",
+                row0_text,
+                vec![LocatorSegment::DbRecord {
+                    schema: Some(String::from("public")),
+                    table: String::from("accounts"),
+                    row_locator: String::from("rowid=1"),
+                    column: String::from("email"),
+                    byte_range: None,
+                }],
+            )],
+            vec![OwnedRecordField::new(
+                "notes",
+                "prefix TOK-1234 suffix",
+                vec![LocatorSegment::DbRecord {
+                    schema: Some(String::from("public")),
+                    table: String::from("accounts"),
+                    row_locator: String::from("rowid=2"),
+                    column: String::from("notes"),
+                    byte_range: None,
+                }],
+            )],
+        ],
+    };
+
+    let governor = Arc::new(MemoryGovernor::new(
+        MemoryProfile::Balanced,
+        64 * 1024 * 1024,
+        None,
+        2,
+    ));
+    let telemetry = Arc::new(TelemetryTracker::new());
+    let mem_sink = Arc::new(MemoryBackedResultSink::with_telemetry(
+        Arc::clone(&governor),
+        Arc::clone(&telemetry),
+    ));
+    let observed_rows = Arc::new(Mutex::new(None));
+    let spy_sink = Arc::new(SpySink {
+        inner: Arc::clone(&mem_sink),
+        telemetry: Arc::clone(&telemetry),
+        observed_rows_on_summary: Arc::clone(&observed_rows),
+    });
+
+    ScanPipeline::new(PipelineConfig {
+        io_threads: 1,
+        cpu_threads: 1,
+        include_raw_values: IncludeRawValues::Enabled,
+        ..PipelineConfig::default()
+    })
+    .run(
+        &source,
+        plan,
+        Arc::new(ExtractorRegistry::with_builtin_extractors()),
+        governor,
+        spy_sink,
+        telemetry,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+
+    let summary = mem_sink.finalize().unwrap();
+    assert_eq!(summary.affected_objects, 1);
+    assert_eq!(
+        *observed_rows.lock().unwrap(),
+        Some(2),
+        "row_count must increment once per row in next_row_batch"
+    );
+
+    let objects = mem_sink.indexed_objects();
+    assert_eq!(objects.len(), 1);
+    assert_eq!(objects[0].format.as_deref(), Some("postgres"));
+
+    let findings = mem_sink.indexed_findings();
+    assert_eq!(
+        findings.len(),
+        1,
+        "email in row0 must NOT boost peer_detector_weights for TOK-1234 in row1; got {findings:?}"
+    );
+    assert_eq!(findings[0].raw_value.as_deref(), Some("a@b.c"));
+    assert_eq!(
+        findings[0].locator.segments,
+        vec![LocatorSegment::DbRecord {
+            schema: Some(String::from("public")),
+            table: String::from("accounts"),
+            row_locator: String::from("rowid=1"),
+            column: String::from("email"),
+            byte_range: Some((expected_start, expected_end)),
+        }]
+    );
+}
+
+#[test]
+fn should_skip_incremental_supports_etag_and_sha256_when_mtime_is_none_or_zero() {
+    use ads_sink::{BaselineObjectEntry, IncrementalBaseline};
+    use ads_types::SourceFingerprint;
+
+    struct FingerprintSource {
+        objects: Vec<(DiscoveredObject, Vec<u8>)>,
+    }
+
+    impl DataSource for FingerprintSource {
+        fn source_id(&self) -> &'static str {
+            "s3"
+        }
+
+        fn discover(
+            &self,
+            _cancel: &dyn Fn() -> bool,
+            emit: &mut dyn FnMut(DiscoveryEvent) -> bool,
+        ) -> Result<(), DataSourceError> {
+            for (obj, _) in &self.objects {
+                if !emit(DiscoveryEvent::Object(obj.clone())) {
+                    break;
+                }
+            }
+            Ok(())
+        }
+
+        fn open(&self, object: &DiscoveredObject) -> Result<OpenedObject, DataSourceError> {
+            let bytes = self
+                .objects
+                .iter()
+                .find(|(o, _)| o.uri == object.uri)
+                .map(|(_, b)| b.clone())
+                .unwrap();
+            Ok(OpenedObject::RandomAccess(Arc::new(bytes)))
+        }
+    }
+
+    let make_obj = |uri: &str, fp: SourceFingerprint| {
+        let data = b"hit@example.com!".to_vec();
+        (
+            DiscoveredObject {
+                uri: String::from(uri),
+                source_id: String::from("s3"),
+                file_name: None,
+                extension: Some(String::from("txt")),
+                mime_hint: None,
+                total_bytes: data.len() as u64,
+                source_fingerprint: Some(fp),
+                opaque_key: String::from(uri),
+            },
+            data,
+        )
+    };
+
+    let fp_none_etag = SourceFingerprint {
+        size_bytes: 16,
+        mtime_ns: None,
+        etag_or_inode: Some(String::from("etag-42")),
+        content_sha256: None,
+    };
+    let fp_zero_sha = SourceFingerprint {
+        size_bytes: 16,
+        mtime_ns: Some(0),
+        etag_or_inode: None,
+        content_sha256: Some([0xAB; 32]),
+    };
+    let fp_empty_etag = SourceFingerprint {
+        size_bytes: 16,
+        mtime_ns: None,
+        etag_or_inode: Some(String::new()),
+        content_sha256: None,
+    };
+    let fp_changed_etag_cur = SourceFingerprint {
+        size_bytes: 16,
+        mtime_ns: None,
+        etag_or_inode: Some(String::from("etag-new")),
+        content_sha256: None,
+    };
+    let fp_changed_etag_base = SourceFingerprint {
+        size_bytes: 16,
+        mtime_ns: None,
+        etag_or_inode: Some(String::from("etag-old")),
+        content_sha256: None,
+    };
+
+    let source = FingerprintSource {
+        objects: vec![
+            make_obj("s3://b/none_etag.txt", fp_none_etag.clone()),
+            make_obj("s3://b/zero_sha.txt", fp_zero_sha.clone()),
+            make_obj("s3://b/empty_etag.txt", fp_empty_etag.clone()),
+            make_obj("s3://b/changed_etag.txt", fp_changed_etag_cur),
+        ],
+    };
+
+    let mut entries = BTreeMap::new();
+    for (uri, fp) in [
+        ("s3://b/none_etag.txt", fp_none_etag),
+        ("s3://b/zero_sha.txt", fp_zero_sha),
+        ("s3://b/empty_etag.txt", fp_empty_etag),
+        ("s3://b/changed_etag.txt", fp_changed_etag_base),
+    ] {
+        entries.insert(
+            String::from(uri),
+            BaselineObjectEntry {
+                source_fingerprint: fp,
+                object_flags: ObjectFlags::EMPTY,
+                status: ObjectStatus::Clean,
+            },
+        );
+    }
+
+    let plan_fp = [0x55; 32];
+    let baseline = IncrementalBaseline {
+        plan_fingerprint: plan_fp,
+        baseline_started_at_ns: 1_750_000_000_000_000_000,
+        entries,
+    };
+
+    let governor = Arc::new(MemoryGovernor::new(
+        MemoryProfile::Balanced,
+        64 * 1024 * 1024,
+        None,
+        2,
+    ));
+    let telemetry = Arc::new(ads_sink::TelemetryTracker::new());
+    let sink = Arc::new(MemoryBackedResultSink::with_telemetry(
+        Arc::clone(&governor),
+        Arc::clone(&telemetry),
+    ));
+
+    ScanPipeline::new(PipelineConfig {
+        plan_fingerprint: plan_fp,
+        incremental_baseline: Some(baseline),
+        ..PipelineConfig::default()
+    })
+    .run(
+        &source,
+        email_plan(),
+        Arc::new(ExtractorRegistry::with_builtin_extractors()),
+        governor,
+        sink.clone(),
+        telemetry,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+
+    let summary = sink.finalize().unwrap();
+    assert_eq!(
+        summary.stats.skipped_pre_scan.count, 2,
+        "none_etag and zero_sha must skip; empty_etag and changed_etag must rescan"
+    );
+    assert_eq!(summary.affected_objects, 2);
+}
+
+#[test]
+fn should_skip_incremental_rejects_local_fs_inode_without_mtime_unless_sha256_matches() {
+    use ads_sink::{BaselineObjectEntry, IncrementalBaseline};
+    use ads_types::SourceFingerprint;
+
+    struct FsFingerprintSource {
+        objects: Vec<(DiscoveredObject, Vec<u8>)>,
+    }
+
+    impl DataSource for FsFingerprintSource {
+        fn source_id(&self) -> &'static str {
+            "fs"
+        }
+
+        fn discover(
+            &self,
+            _cancel: &dyn Fn() -> bool,
+            emit: &mut dyn FnMut(DiscoveryEvent) -> bool,
+        ) -> Result<(), DataSourceError> {
+            for (obj, _) in &self.objects {
+                if !emit(DiscoveryEvent::Object(obj.clone())) {
+                    break;
+                }
+            }
+            Ok(())
+        }
+
+        fn open(&self, object: &DiscoveredObject) -> Result<OpenedObject, DataSourceError> {
+            let bytes = self
+                .objects
+                .iter()
+                .find(|(o, _)| o.uri == object.uri)
+                .map(|(_, b)| b.clone())
+                .unwrap();
+            Ok(OpenedObject::RandomAccess(Arc::new(bytes)))
+        }
+    }
+
+    let make_fs_obj = |uri: &str, fp: SourceFingerprint| {
+        let data = b"hit@example.com!".to_vec();
+        (
+            DiscoveredObject {
+                uri: String::from(uri),
+                source_id: String::from("fs"),
+                file_name: None,
+                extension: Some(String::from("txt")),
+                mime_hint: None,
+                total_bytes: data.len() as u64,
+                source_fingerprint: Some(fp),
+                opaque_key: String::from(uri),
+            },
+            data,
+        )
+    };
+
+    let fp_zero_ino = SourceFingerprint {
+        size_bytes: 16,
+        mtime_ns: Some(0),
+        etag_or_inode: Some(String::from("2050:12345")),
+        content_sha256: None,
+    };
+    let fp_none_ino = SourceFingerprint {
+        size_bytes: 16,
+        mtime_ns: None,
+        etag_or_inode: Some(String::from("2050:12346")),
+        content_sha256: None,
+    };
+    let fp_zero_ino_sha = SourceFingerprint {
+        size_bytes: 16,
+        mtime_ns: Some(0),
+        etag_or_inode: Some(String::from("2050:12347")),
+        content_sha256: Some([0xCD; 32]),
+    };
+
+    let source = FsFingerprintSource {
+        objects: vec![
+            make_fs_obj("file:///tmp/zero_ino.txt", fp_zero_ino.clone()),
+            make_fs_obj("file:///tmp/none_ino.txt", fp_none_ino.clone()),
+            make_fs_obj("file:///tmp/zero_ino_sha.txt", fp_zero_ino_sha.clone()),
+        ],
+    };
+
+    let mut entries = BTreeMap::new();
+    for (uri, fp) in [
+        ("file:///tmp/zero_ino.txt", fp_zero_ino),
+        ("file:///tmp/none_ino.txt", fp_none_ino),
+        ("file:///tmp/zero_ino_sha.txt", fp_zero_ino_sha),
+    ] {
+        entries.insert(
+            String::from(uri),
+            BaselineObjectEntry {
+                source_fingerprint: fp,
+                object_flags: ObjectFlags::EMPTY,
+                status: ObjectStatus::Clean,
+            },
+        );
+    }
+
+    let plan_fp = [0x66; 32];
+    let baseline = IncrementalBaseline {
+        plan_fingerprint: plan_fp,
+        baseline_started_at_ns: 1_750_000_000_000_000_000,
+        entries,
+    };
+
+    let governor = Arc::new(MemoryGovernor::new(
+        MemoryProfile::Balanced,
+        64 * 1024 * 1024,
+        None,
+        2,
+    ));
+    let telemetry = Arc::new(ads_sink::TelemetryTracker::new());
+    let sink = Arc::new(MemoryBackedResultSink::with_telemetry(
+        Arc::clone(&governor),
+        Arc::clone(&telemetry),
+    ));
+
+    ScanPipeline::new(PipelineConfig {
+        plan_fingerprint: plan_fp,
+        incremental_baseline: Some(baseline),
+        ..PipelineConfig::default()
+    })
+    .run(
+        &source,
+        email_plan(),
+        Arc::new(ExtractorRegistry::with_builtin_extractors()),
+        governor,
+        sink.clone(),
+        telemetry,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+
+    let summary = sink.finalize().unwrap();
+    assert_eq!(
+        summary.stats.skipped_pre_scan.count, 1,
+        "only file:// with matching content_sha256 may skip when mtime_ns is None or 0"
+    );
+    assert_eq!(summary.affected_objects, 2);
+}

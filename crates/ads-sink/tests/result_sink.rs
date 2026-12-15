@@ -150,6 +150,26 @@ fn byte_progress_ratio_edge_cases() {
     stats.discovery_finished = true;
     assert_eq!(compute_byte_progress_ratio(&stats, &[]), 1.0);
 
+    // 1b. selected_for_scan.bytes == 0 with selected_for_scan.count > 0 tracks terminal object ratio
+    let mut db_stats = DiscoveryStats {
+        selected_for_scan: CountBytes::new(10, 0),
+        discovery_finished: true,
+        ..DiscoveryStats::default()
+    };
+    db_stats.completed_scanned.count = 2;
+    db_stats.skipped_during_scan.count = 1;
+    assert!(
+        (compute_byte_progress_ratio(&db_stats, &[]) - 0.3).abs() < 1e-12,
+        "expected 0.3 for 3/10 terminal zero-byte objects, got {}",
+        compute_byte_progress_ratio(&db_stats, &[])
+    );
+    db_stats.errored_during_scan.count = 7;
+    assert!(
+        (compute_byte_progress_ratio(&db_stats, &[]) - 1.0).abs() < 1e-12,
+        "expected 1.0 for 10/10 terminal zero-byte objects, got {}",
+        compute_byte_progress_ratio(&db_stats, &[])
+    );
+
     // 2. scanned_bytes > total_bytes is clamped to total_bytes
     let stats_over = DiscoveryStats {
         selected_for_scan: CountBytes::new(1, 1000),

@@ -1310,3 +1310,58 @@ fn open_for_resume_fsm_matrix_enforces_allowed_and_terminal_states() {
         );
     }
 }
+
+#[test]
+fn cbor_roundtrip_db_cell_and_db_record_via_occ_and_ciborium() {
+    let db_cell = LocatorSegment::DbCell {
+        table: String::from("users"),
+        pk_hash: [0x5A; 16],
+        column: String::from("ssn"),
+    };
+    let mut cell_cbor = Vec::new();
+    ciborium::into_writer(&db_cell, &mut cell_cbor).expect("cbor encode DbCell");
+    let cell_decoded: LocatorSegment =
+        ciborium::from_reader(cell_cbor.as_slice()).expect("cbor decode DbCell");
+    assert_eq!(cell_decoded, db_cell);
+
+    let db_record = LocatorSegment::DbRecord {
+        schema: Some(String::from("billing")),
+        table: String::from("invoices"),
+        row_locator: String::from("rowid=42"),
+        column: String::from("notes"),
+        byte_range: Some((12, 31)),
+    };
+    let mut rec_cbor = Vec::new();
+    ciborium::into_writer(&db_record, &mut rec_cbor).expect("cbor encode DbRecord");
+    let rec_decoded: LocatorSegment =
+        ciborium::from_reader(rec_cbor.as_slice()).expect("cbor decode DbRecord");
+    assert_eq!(rec_decoded, db_record);
+
+    let tmp = TempDir::new().expect("tempdir");
+    let gov = make_governor(4 * MIB);
+    let store = ScanStore::create(tmp.path(), make_config([0x77; 32], 1_700_000_000), gov)
+        .expect("create store");
+    let mut writer = store.open_worker_writer(0).expect("open worker 0");
+
+    let mut f_cell = make_finding(1, 0, 0, 1);
+    f_cell.locator = Locator::new("postgres://db/public", vec![db_cell]);
+    let mut f_rec = make_finding(1, 0, 0, 2);
+    f_rec.locator = Locator::new("postgres://db/billing", vec![db_record]);
+
+    let mut summary = ObjectScanSummary::new(1, "postgres://db/billing", ObjectStatus::Affected);
+    summary.occurrence_count = 2;
+    writer
+        .emit_batch(FindingBatch::new(
+            vec![f_cell.clone(), f_rec.clone()],
+            vec![summary],
+            Vec::new(),
+        ))
+        .expect("emit db findings");
+    writer.flush().expect("flush");
+    store.finalize().expect("finalize");
+
+    let read_back = store.read_object_findings(1).expect("read findings");
+    assert_eq!(read_back.len(), 2);
+    assert_eq!(read_back[0].locator, f_cell.locator);
+    assert_eq!(read_back[1].locator, f_rec.locator);
+}

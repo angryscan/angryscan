@@ -602,6 +602,24 @@ fn fast_scan_byte_cap(read_plan: ReadPlan) -> Option<u64> {
     }
 }
 
+fn record_stream_format(object: &DiscoveredObject) -> String {
+    if let Some(mime) = object
+        .mime_hint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return String::from(mime);
+    }
+    if let Some((scheme, _)) = object.uri.split_once("://") {
+        let trimmed = scheme.trim();
+        if !trimmed.is_empty() && !trimmed.contains('/') {
+            return String::from(trimmed);
+        }
+    }
+    String::from("record_stream")
+}
+
 fn finalize_record_stream_completed(
     object_id: u64,
     object: DiscoveredObject,
@@ -609,14 +627,9 @@ fn finalize_record_stream_completed(
     estimated: bool,
     guard: ActiveObjectFinishGuard<'_>,
 ) -> Result<(u64, u64), PipelineError> {
-    let (final_status, summary) = build_completed_summary(
-        object_id,
-        object,
-        &state.accum,
-        String::from("record_stream"),
-        estimated,
-        None,
-    );
+    let format = record_stream_format(&object);
+    let (final_status, summary) =
+        build_completed_summary(object_id, object, &state.accum, format, estimated, None);
     let sent_count = state.emitter.emit_summary(summary)?;
     guard.finish(final_status);
     Ok((1, sent_count))
@@ -657,7 +670,7 @@ fn process_record_stream_object(
     let mut row_count = 0u64;
     let mut estimated = false;
 
-    loop {
+    'outer: loop {
         if shared.is_cancelling() {
             return Err(PipelineError::Cancelled);
         }
@@ -680,9 +693,8 @@ fn process_record_stream_object(
             );
         }
 
-        let at_cap = fast_scan_cap.is_some_and(|cap| state.accum.scanned_bytes >= cap);
-        let batch = match reader.next_batch() {
-            Ok(Some(batch)) => batch,
+        let rows = match reader.next_row_batch() {
+            Ok(Some(rows)) => rows,
             Ok(None) => break,
             Err(DataSourceError::Cancelled) if shared.is_pausing() && !shared.is_cancelling() => {
                 state.emitter.clear_pending();
@@ -718,42 +730,53 @@ fn process_record_stream_object(
             );
         }
 
-        if batch.is_empty() {
-            continue;
-        }
-        if at_cap {
-            estimated = true;
-            break;
-        }
-        if let Some(wd) = &watchdog {
-            wd.touch();
-        }
-        row_count = row_count.saturating_add(1);
-        if let Err(err_res) = state.scan_batch(&object.uri, &batch, row_count) {
-            return match err_res {
-                Ok(kind) => emit_errored_object(
-                    object_id,
-                    object,
-                    &state.accum,
-                    kind,
-                    String::from("record scan scratch limit exceeded"),
-                    state.emitter,
-                    guard,
-                ),
-                Err(fatal) => Err(fatal),
-            };
-        }
-        if let Some(wd) = &watchdog {
-            if wd.is_stalled() {
-                return emit_stall_errored_object(
-                    object_id,
-                    object,
-                    &state.accum,
-                    state.emitter,
-                    guard,
-                );
+        for row in rows {
+            if shared.is_cancelling() {
+                return Err(PipelineError::Cancelled);
             }
-            wd.touch();
+            if shared.is_pausing() {
+                state.emitter.clear_pending();
+                shared.sink.discard_staged_object(object_id)?;
+                guard.disarm_for_pause();
+                return Ok((0, 0));
+            }
+            if row.is_empty() {
+                continue;
+            }
+            if fast_scan_cap.is_some_and(|cap| state.accum.scanned_bytes >= cap) {
+                estimated = true;
+                break 'outer;
+            }
+            if let Some(wd) = &watchdog {
+                wd.touch();
+            }
+            row_count = row_count.saturating_add(1);
+            if let Err(err_res) = state.scan_batch(&object.uri, &row, row_count) {
+                return match err_res {
+                    Ok(kind) => emit_errored_object(
+                        object_id,
+                        object,
+                        &state.accum,
+                        kind,
+                        String::from("record scan scratch limit exceeded"),
+                        state.emitter,
+                        guard,
+                    ),
+                    Err(fatal) => Err(fatal),
+                };
+            }
+            if let Some(wd) = &watchdog {
+                if wd.is_stalled() {
+                    return emit_stall_errored_object(
+                        object_id,
+                        object,
+                        &state.accum,
+                        state.emitter,
+                        guard,
+                    );
+                }
+                wd.touch();
+            }
         }
     }
 
@@ -1406,6 +1429,23 @@ fn build_field_finding_segments(
 ) -> Vec<LocatorSegment> {
     let mut segs = field.locator_segments.clone();
     if is_csv_escaped_cell_locator(&segs) {
+        return segs;
+    }
+    if let Some(LocatorSegment::DbRecord { byte_range, .. }) = segs.last_mut() {
+        let f_start = u64::try_from(finding.start).unwrap_or(u64::MAX);
+        let f_end = u64::try_from(finding.end).unwrap_or(u64::MAX);
+        let utf8_len_u64 = u64::try_from(field.value.len()).unwrap_or(u64::MAX);
+        *byte_range = match *byte_range {
+            Some((base_start, base_end))
+                if base_end.saturating_sub(base_start) == utf8_len_u64 =>
+            {
+                Some((
+                    base_start.saturating_add(f_start),
+                    base_start.saturating_add(f_end),
+                ))
+            }
+            _ => Some((f_start, f_end)),
+        };
         return segs;
     }
     narrow_trailing_file_byte_range(

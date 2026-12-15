@@ -77,6 +77,20 @@ pub enum LocatorSegment {
         /// `JSONPath` expression.
         path: String,
     },
+    /// Structured database or `NoSQL` record cell supporting optional schema, arbitrary row
+    /// locators (`rowid`, partition key, document ID), and intra-cell UTF-8 byte ranges.
+    DbRecord {
+        /// Optional database schema or catalog name.
+        schema: Option<String>,
+        /// Table or collection name.
+        table: String,
+        /// Opaque row or document locator (e.g. `"rowid=42"`).
+        row_locator: String,
+        /// Column or field name.
+        column: String,
+        /// Optional `[start, end)` UTF-8 byte range within the field's value.
+        byte_range: Option<(u64, u64)>,
+    },
 }
 
 /// Snapshot fingerprint of a scanned source object for TOCTOU and incremental checks.

@@ -21,6 +21,7 @@ const SEG_DOCUMENT_PAGE: u8 = 2;
 const SEG_SPREADSHEET_CELL: u8 = 3;
 const SEG_DB_CELL: u8 = 4;
 const SEG_JSON_PATH: u8 = 5;
+const SEG_DB_RECORD: u8 = 6;
 
 static SPILL_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -54,6 +55,8 @@ impl ChildSpillFile {
             }
             match opts.open(&path) {
                 Ok(file) => {
+                    #[cfg(unix)]
+                    let _ = fs::remove_file(&path);
                     return Ok(Self {
                         path,
                         writer: Some(BufWriter::new(file)),
@@ -259,6 +262,27 @@ fn write_segment(w: &mut impl Write, seg: &LocatorSegment) -> io::Result<()> {
             w.write_all(&[SEG_JSON_PATH])?;
             write_str(w, path)
         }
+        LocatorSegment::DbRecord {
+            schema,
+            table,
+            row_locator,
+            column,
+            byte_range,
+        } => {
+            w.write_all(&[SEG_DB_RECORD])?;
+            write_opt_str(w, schema.as_deref())?;
+            write_str(w, table)?;
+            write_str(w, row_locator)?;
+            write_str(w, column)?;
+            match byte_range {
+                Some((start, end)) => {
+                    w.write_all(&[1])?;
+                    write_u64(w, *start)?;
+                    write_u64(w, *end)
+                }
+                None => w.write_all(&[0]),
+            }
+        }
     }
 }
 
@@ -287,6 +311,29 @@ fn read_segment(r: &mut impl Read) -> io::Result<LocatorSegment> {
             })
         }
         SEG_JSON_PATH => Ok(LocatorSegment::JsonPath { path: read_str(r)? }),
+        SEG_DB_RECORD => {
+            let schema = read_opt_str(r)?;
+            let table = read_str(r)?;
+            let row_locator = read_str(r)?;
+            let column = read_str(r)?;
+            let byte_range = match read_u8(r)? {
+                0 => None,
+                1 => Some((read_u64(r)?, read_u64(r)?)),
+                other => {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        format!("invalid DbRecord byte_range tag {other}"),
+                    ));
+                }
+            };
+            Ok(LocatorSegment::DbRecord {
+                schema,
+                table,
+                row_locator,
+                column,
+                byte_range,
+            })
+        }
         other => Err(io::Error::new(
             ErrorKind::InvalidData,
             format!("unknown locator segment tag {other}"),
@@ -378,4 +425,58 @@ fn read_finding(r: &mut impl Read) -> io::Result<FindingRecord> {
         raw_value,
         sanitized_context,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_unlinks_path_on_unix_and_roundtrips_db_record() {
+        let mut spill = ChildSpillFile::create().expect("create spill file");
+        #[cfg(unix)]
+        assert!(
+            !spill.path.exists(),
+            "spill path {} must be unlinked immediately after open on Unix",
+            spill.path.display()
+        );
+
+        let rec = FindingRecord {
+            object_id: 7,
+            detector_id: DetectorId(2),
+            severity: Severity::High,
+            flags: FindingFlags::EMPTY,
+            value_hmac: Hmac256([0x3C; 32]),
+            masked_preview: MaskedPreview::new("***"),
+            locator: Locator::new(
+                "postgres://db/billing",
+                vec![LocatorSegment::DbRecord {
+                    schema: Some(String::from("billing")),
+                    table: String::from("invoices"),
+                    row_locator: String::from("rowid=42"),
+                    column: String::from("notes"),
+                    byte_range: Some((12, 31)),
+                }],
+            ),
+            confidence_bp: 9000,
+            detector_key: String::from("pii.email"),
+            normalizer: Normalizer::Raw,
+            normalizer_version: 1,
+            raw_value: None,
+            sanitized_context: None,
+        };
+        spill.write_finding(&rec).expect("write DbRecord finding");
+
+        let mut drained = Vec::new();
+        spill
+            .drain::<io::Error, _>(|item| {
+                if let SpilledChildItem::Finding(f) = item {
+                    drained.push(f);
+                }
+                Ok(())
+            })
+            .expect("drain spill");
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].locator, rec.locator);
+    }
 }

@@ -2435,3 +2435,108 @@ fn format_locator_resolver_delegates_pdf_embedded_ok_none_and_unopenable_zip() {
     }
     assert_eq!(delegate.calls.load(Ordering::SeqCst), 2);
 }
+
+#[test]
+fn gate5_f4_validate_archive_entry_path_runs_before_delegate_resolve_custom() {
+    struct SpyCustomDelegate {
+        resolve_custom_calls: AtomicUsize,
+    }
+
+    impl LocatorResolverDelegate for SpyCustomDelegate {
+        fn delegate_name(&self) -> &'static str {
+            "spy-custom-delegate"
+        }
+
+        fn supports(&self, _file_path: &Path, _locator: &Locator) -> bool {
+            true
+        }
+
+        fn resolve_custom(
+            &self,
+            _source: &Arc<dyn RandomAccessSource>,
+            _name_hint: Option<&str>,
+            _segments: &[LocatorSegment],
+            _archive_path: Option<&str>,
+            _ctx: &ExtractContext<'_>,
+            _req: &ads_reveal::ResolveLocatorRequest<'_>,
+            _catalog: &dyn ads_reveal::DetectorCatalog,
+            _keys: &dyn ads_reveal::KeyLookup,
+        ) -> Option<ResolveOutcome> {
+            self.resolve_custom_calls.fetch_add(1, Ordering::SeqCst);
+            Some(ResolveOutcome::UnsupportedLocator)
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let plan = build_test_plan();
+    let key = LedgerMasterKey::from_bytes([0x99u8; 32]);
+    let catalog = ads_reveal::DetectionPlanCatalog::new(plan);
+
+    let archive_path = dir.path().join("dummy.zip");
+    fs::write(&archive_path, b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0").unwrap();
+
+    let delegate = Arc::new(SpyCustomDelegate {
+        resolve_custom_calls: AtomicUsize::new(0),
+    });
+    let mut resolver = FormatLocatorResolver::new();
+    resolver.register_delegate(Arc::clone(&delegate) as Arc<dyn LocatorResolverDelegate>);
+
+    let traversal_loc = Locator::new(
+        "file:///dummy.zip",
+        vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("../escape.txt"),
+            },
+            LocatorSegment::FileByteRange { start: 0, end: 5 },
+        ],
+    );
+    let req = ads_reveal::ResolveLocatorRequest::new(
+        &archive_path,
+        &traversal_loc,
+        "global.contact.email",
+        *key.key_id(),
+        key.compute_value_hmac("global.contact.email", NORMALIZER_VERSION_V1, b"a@b.c"),
+    );
+
+    let outcome = resolver.resolve(&req, &catalog, &key);
+    assert!(
+        matches!(outcome, ResolveOutcome::IoError(ref msg) if msg.contains("path traversal")),
+        "expected IoError rejecting unsafe ArchiveEntry path before delegates, got {outcome:?}"
+    );
+    assert_eq!(
+        delegate.resolve_custom_calls.load(Ordering::SeqCst),
+        0,
+        "delegate.resolve_custom must NOT be called for unsafe ArchiveEntry path"
+    );
+
+    let nested_traversal_loc = Locator::new(
+        "file:///dummy.zip",
+        vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("outer.rar"),
+            },
+            LocatorSegment::ArchiveEntry {
+                path: String::from("../escape.txt"),
+            },
+            LocatorSegment::FileByteRange { start: 0, end: 5 },
+        ],
+    );
+    let nested_req = ads_reveal::ResolveLocatorRequest::new(
+        &archive_path,
+        &nested_traversal_loc,
+        "global.contact.email",
+        *key.key_id(),
+        key.compute_value_hmac("global.contact.email", NORMALIZER_VERSION_V1, b"a@b.c"),
+    );
+
+    let nested_outcome = resolver.resolve(&nested_req, &catalog, &key);
+    assert!(
+        matches!(nested_outcome, ResolveOutcome::IoError(ref msg) if msg.contains("path traversal")),
+        "expected IoError rejecting nested unsafe ArchiveEntry path before delegates, got {nested_outcome:?}"
+    );
+    assert_eq!(
+        delegate.resolve_custom_calls.load(Ordering::SeqCst),
+        0,
+        "delegate.resolve_custom must NOT be called when nested ArchiveEntry path is unsafe"
+    );
+}

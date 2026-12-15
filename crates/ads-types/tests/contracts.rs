@@ -104,6 +104,43 @@ fn locator_and_fingerprint_contracts() {
 }
 
 #[test]
+fn locator_db_cell_and_db_record_serde_json_roundtrip() {
+    let db_cell = LocatorSegment::DbCell {
+        table: String::from("users"),
+        pk_hash: [0xAB; 16],
+        column: String::from("email"),
+    };
+    let db_cell_json = serde_json::to_string(&db_cell).expect("serialize DbCell");
+    let db_cell_decoded: LocatorSegment =
+        serde_json::from_str(&db_cell_json).expect("deserialize DbCell");
+    assert_eq!(db_cell_decoded, db_cell);
+
+    let db_record_full = LocatorSegment::DbRecord {
+        schema: Some(String::from("billing")),
+        table: String::from("invoices"),
+        row_locator: String::from("rowid=42"),
+        column: String::from("notes"),
+        byte_range: Some((12, 31)),
+    };
+    let full_json = serde_json::to_string(&db_record_full).expect("serialize full DbRecord");
+    let full_decoded: LocatorSegment =
+        serde_json::from_str(&full_json).expect("deserialize full DbRecord");
+    assert_eq!(full_decoded, db_record_full);
+
+    let db_record_min = LocatorSegment::DbRecord {
+        schema: None,
+        table: String::from("events"),
+        row_locator: String::from("doc_99"),
+        column: String::from("payload"),
+        byte_range: None,
+    };
+    let min_json = serde_json::to_string(&db_record_min).expect("serialize minimal DbRecord");
+    let min_decoded: LocatorSegment =
+        serde_json::from_str(&min_json).expect("deserialize minimal DbRecord");
+    assert_eq!(min_decoded, db_record_min);
+}
+
+#[test]
 fn all_five_normalizer_variants_v1() {
     assert_eq!(NORMALIZER_VERSION_V1, 1);
 
