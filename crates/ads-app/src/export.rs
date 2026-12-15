@@ -6,9 +6,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use ads_export::{
-    ExportFormat, ExportGroupBy, PostScanExportOptions, RevealOnExportContext, StreamExportFormat,
-    StreamingExportConfig, StreamingExportSink, XLSX_MAX_ROWS_PER_SHEET, export_scan_to_path,
-    export_scan_to_writer,
+    ExportError, ExportFormat, ExportFormatSelector, ExportGroupBy, PostScanExportOptions,
+    RevealOnExportContext, StreamExportFormat, StreamingExportConfig, StreamingExportSink,
+    XLSX_MAX_ROWS_PER_SHEET,
 };
 use ads_mem::MemoryGovernor;
 use ads_reveal::DetectionPlanCatalog;
@@ -24,6 +24,8 @@ use crate::workspace::Workspace;
 pub struct ExportScanOptions<'a> {
     /// Target export format (`jsonl`, `csv`, `sarif`, `html`, `xlsx`).
     pub format: ExportFormat,
+    /// Optional extensible format selector (overrides `format` when `Some(...)`).
+    pub format_selector: Option<ExportFormatSelector>,
     /// Grouping mode (`Occurrence` or `Value`).
     pub group_by: ExportGroupBy,
     /// Prepend UTF-8 BOM `\u{FEFF}` to `CSV` output.
@@ -44,6 +46,7 @@ impl Default for ExportScanOptions<'_> {
     fn default() -> Self {
         Self {
             format: ExportFormat::Jsonl,
+            format_selector: None,
             group_by: ExportGroupBy::Occurrence,
             excel_bom: false,
             include_raw_values: false,
@@ -55,10 +58,22 @@ impl Default for ExportScanOptions<'_> {
     }
 }
 
+impl ExportScanOptions<'_> {
+    /// Returns the effective [`ExportFormatSelector`] (`format_selector` when set,
+    /// otherwise [`ExportFormatSelector::Builtin`] wrapping `format`).
+    #[must_use]
+    pub fn effective_format_selector(&self) -> ExportFormatSelector {
+        self.format_selector
+            .clone()
+            .unwrap_or(ExportFormatSelector::Builtin(self.format))
+    }
+}
+
 impl fmt::Debug for ExportScanOptions<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ExportScanOptions")
             .field("format", &self.format)
+            .field("format_selector", &self.format_selector)
             .field("group_by", &self.group_by)
             .field("excel_bom", &self.excel_bom)
             .field("include_raw_values", &self.include_raw_values)
@@ -108,28 +123,32 @@ impl<'a> ExportService<'a> {
         Self { workspace }
     }
 
-    /// Exports `scan_ulid` atomically to `out_path`.
+    /// Exports `scan_ulid` atomically to `out_path` via [`Workspace::exporter_registry`].
     pub fn export_scan_to_path(
         &self,
         scan_ulid: &str,
         out_path: &Path,
         options: &ExportScanOptions<'_>,
     ) -> Result<(), AppError> {
-        self.with_post_scan_options(scan_ulid, options, |store, post_opts| {
-            export_scan_to_path(store, out_path, post_opts)?;
+        let selector = options.effective_format_selector();
+        let registry = self.workspace.exporter_registry();
+        self.with_post_scan_options(scan_ulid, &selector, options, |store, post_opts| {
+            registry.export_to_path(store, &selector, out_path, post_opts)?;
             Ok(())
         })
     }
 
-    /// Exports `scan_ulid` to an arbitrary `Write + Send` sink.
+    /// Exports `scan_ulid` to an arbitrary `Write + Send` sink via [`Workspace::exporter_registry`].
     pub fn export_scan_to_writer<W: Write + Send>(
         &self,
         scan_ulid: &str,
-        writer: W,
+        mut writer: W,
         options: &ExportScanOptions<'_>,
     ) -> Result<(), AppError> {
-        self.with_post_scan_options(scan_ulid, options, |store, post_opts| {
-            export_scan_to_writer(store, writer, post_opts)?;
+        let selector = options.effective_format_selector();
+        let registry = self.workspace.exporter_registry();
+        self.with_post_scan_options(scan_ulid, &selector, options, |store, post_opts| {
+            registry.export_to_writer(store, &selector, &mut writer, post_opts)?;
             Ok(())
         })
     }
@@ -137,12 +156,21 @@ impl<'a> ExportService<'a> {
     fn with_post_scan_options<F>(
         self,
         scan_ulid: &str,
+        selector: &ExportFormatSelector,
         options: &ExportScanOptions<'_>,
         run: F,
     ) -> Result<(), AppError>
     where
         F: FnOnce(&ScanStore, &PostScanExportOptions<'_>) -> Result<(), AppError>,
     {
+        let registry = self.workspace.exporter_registry();
+        if registry.get(selector.as_str()).is_none() {
+            return Err(AppError::Export(ExportError::UnsupportedExportFormat {
+                format: selector.as_str().to_owned(),
+                available: registry.available_formats(),
+            }));
+        }
+
         let scan_dir = self.workspace.scan_dir(scan_ulid)?;
         let store = ScanStore::open_readonly(&scan_dir)?;
         let plan_state = self.workspace.plan_state();
@@ -161,8 +189,13 @@ impl<'a> ExportService<'a> {
             source_provider,
         });
 
+        let post_format = match selector {
+            ExportFormatSelector::Builtin(builtin) => *builtin,
+            ExportFormatSelector::Plugin(_) => options.format,
+        };
+
         let post_opts = PostScanExportOptions {
-            format: options.format,
+            format: post_format,
             group_by: options.group_by,
             localizer: self.workspace.localizer().clone(),
             packs: &[],

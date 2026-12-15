@@ -3,6 +3,7 @@
 pub mod csv;
 pub mod html;
 pub mod jsonl;
+pub mod registry;
 pub mod sarif;
 pub mod xlsx;
 
@@ -38,7 +39,7 @@ use crate::format_util::{
     severity_to_sarif_level,
 };
 
-/// Excel's hard limit on total rows per worksheet (including the header row).
+pub use registry::{ExporterRegistry, PostScanExporter};
 pub const XLSX_MAX_ROWS_PER_SHEET: u32 = 1_048_576;
 
 const MAX_DISTINCT_REVEAL_ATTEMPTS: usize = 8;
@@ -315,18 +316,25 @@ pub(crate) struct ManifestDetectorMeta {
     pub(crate) severity: Severity,
 }
 
+/// Resolved detector metadata returned by [`ManifestMetaTable::resolve`].
+#[derive(Debug, Clone)]
+pub struct ResolvedDetectorMeta<'a> {
+    /// Canonical detector key.
+    pub key: &'a str,
+    /// Localized detector display name.
+    pub name: String,
+    /// Logical detector category.
+    pub category: &'a str,
+    /// Optional jurisdiction tag.
+    pub jurisdiction: Option<&'a str>,
+}
+
+/// Precomputed lookup table over [`ScanMeta::detector_manifest`] for Stage B exporters.
 #[derive(Debug)]
-pub(crate) struct ManifestMetaTable {
+pub struct ManifestMetaTable {
     entries: Vec<ManifestDetectorMeta>,
     by_id: HashMap<DetectorId, usize>,
     by_key: HashMap<String, usize>,
-}
-
-pub(crate) struct ResolvedDetectorMeta<'a> {
-    pub(crate) key: &'a str,
-    pub(crate) name: String,
-    pub(crate) category: &'a str,
-    pub(crate) jurisdiction: Option<&'a str>,
 }
 
 impl PostScanExportOptions<'_> {
@@ -353,7 +361,9 @@ impl PostScanExportOptions<'_> {
 }
 
 impl ManifestMetaTable {
-    pub(crate) fn build(meta: &ScanMeta, options: &PostScanExportOptions<'_>) -> Self {
+    /// Builds a [`ManifestMetaTable`] from `meta.detector_manifest` using `options` localizer/packs.
+    #[must_use]
+    pub fn build(meta: &ScanMeta, options: &PostScanExportOptions<'_>) -> Self {
         let total = meta.detector_manifest.len();
         let mut entries = Vec::with_capacity(total);
         let mut by_id = HashMap::with_capacity(total);
@@ -402,7 +412,9 @@ impl ManifestMetaTable {
             .collect()
     }
 
-    pub(crate) fn resolve<'a>(
+    /// Resolves detector display name, category, and jurisdiction from manifest entries.
+    #[must_use]
+    pub fn resolve<'a>(
         &'a self,
         detector_id: DetectorId,
         detector_key: &'a str,
@@ -458,7 +470,8 @@ fn materialize_object_row(row: &IndexedRowRef<'_>, snapshot: &IndexSnapshot) -> 
     }
 }
 
-pub(crate) fn for_each_affected_object<F>(store: &ScanStore, mut f: F) -> Result<(), ExportError>
+/// Streams every affected [`ObjectRow`] and optional [`ObjectScanSummary`] in `object_id` order.
+pub fn for_each_affected_object<F>(store: &ScanStore, mut f: F) -> Result<(), ExportError>
 where
     F: FnMut(&ObjectRow, Option<&ObjectScanSummary>) -> Result<(), ExportError>,
 {
@@ -491,7 +504,8 @@ where
     Ok(())
 }
 
-pub(crate) fn for_each_affected_finding<F>(store: &ScanStore, mut f: F) -> Result<(), ExportError>
+/// Streams every [`FindingRecord`] of every affected object in deterministic `object_id` order.
+pub fn for_each_affected_finding<F>(store: &ScanStore, mut f: F) -> Result<(), ExportError>
 where
     F: FnMut(&ObjectRow, Option<&ObjectScanSummary>, &FindingRecord) -> Result<(), ExportError>,
 {
@@ -504,7 +518,9 @@ where
     })
 }
 
-pub(crate) fn completed_distinct_count(store: &ScanStore, meta: &ScanMeta) -> Option<u64> {
+/// Returns the finalized distinct-value count when `meta.status` is [`ScanLifecycleState::Completed`].
+#[must_use]
+pub fn completed_distinct_count(store: &ScanStore, meta: &ScanMeta) -> Option<u64> {
     if meta.status != ScanLifecycleState::Completed {
         return None;
     }
@@ -694,7 +710,10 @@ fn into_dto_raw_value(raw: Option<Zeroizing<String>>) -> Option<String> {
     raw.map(|mut z| std::mem::take(&mut *z))
 }
 
-pub(crate) fn build_export_finding_dto(
+/// Materializes an occurrence [`ExportFindingDto`] without `value_hmac` and with
+/// `raw_value == None` unless explicitly enabled and permitted by `options`.
+#[must_use]
+pub fn build_export_finding_dto(
     meta: &ScanMeta,
     row: &ObjectRow,
     summary: Option<&ObjectScanSummary>,
@@ -730,7 +749,9 @@ pub(crate) fn build_export_finding_dto(
     }
 }
 
-pub(crate) fn build_export_distinct_dto(
+/// Materializes an aggregated [`ExportDistinctValueDto`] without `value_hmac` and with
+/// `raw_value == None` unless explicitly enabled and permitted by `options`.
+pub fn build_export_distinct_dto(
     store: &ScanStore,
     meta: &ScanMeta,
     distinct: &StoredDistinctValue,

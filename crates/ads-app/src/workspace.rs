@@ -12,6 +12,7 @@ use ads_config::{
     ScanProfileConfig, WorkspaceConfig, WorkspaceMode, WorkspacePaths, WorkspaceStore,
 };
 use ads_detect::{AnalyzerBackend, CandidateBackend, DetectionPlan, PlanOptions, ScanProfile};
+use ads_export::ExporterRegistry;
 use ads_extract::{AttemptObserver, ExtractorRegistry, FormatLocatorResolver, LocatorResolverDelegate};
 use ads_mem::MemoryGovernor;
 use ads_pack::{Pack, PackSourceKind};
@@ -100,6 +101,8 @@ pub struct WorkspaceOpenOptions {
     pub source_locator_providers: Vec<Arc<dyn SourceLocatorProvider>>,
     /// Optional [`LocatorResolverDelegate`]s registered on [`FormatLocatorResolver`] for Reveal and Export.
     pub locator_delegates: Vec<Arc<dyn LocatorResolverDelegate>>,
+    /// Optional [`ExporterRegistry`] overriding the built-in post-scan exporters (`jsonl`, `csv`, `sarif`, `html`, `xlsx`).
+    pub exporter_registry: Option<Arc<ExporterRegistry>>,
     /// Whether to ensure workspace directories exist on open.
     pub init_dirs: bool,
 }
@@ -123,6 +126,7 @@ impl Default for WorkspaceOpenOptions {
             attempt_observer: None,
             source_locator_providers: Vec::new(),
             locator_delegates: Vec::new(),
+            exporter_registry: None,
             init_dirs: false,
         }
     }
@@ -165,6 +169,7 @@ impl fmt::Debug for WorkspaceOpenOptions {
             .field("has_attempt_observer", &self.attempt_observer.is_some())
             .field("source_locator_providers", &provider_names)
             .field("locator_delegates", &delegate_names)
+            .field("has_exporter_registry", &self.exporter_registry.is_some())
             .field("init_dirs", &self.init_dirs)
             .finish()
     }
@@ -240,6 +245,7 @@ pub struct Workspace {
     source_locator_providers: Arc<[Arc<dyn SourceLocatorProvider>]>,
     composite_source_provider: Option<Arc<CompositeSourceLocatorProvider>>,
     locator_delegates: Arc<[Arc<dyn LocatorResolverDelegate>]>,
+    exporter_registry: Arc<ExporterRegistry>,
     pack_discovery: RwLock<PackDiscoveryOptions>,
     plan_swap: Arc<ArcSwap<DetectionPlan>>,
     state_swap: Arc<ArcSwap<LoadedPlanState>>,
@@ -265,6 +271,10 @@ impl fmt::Debug for Workspace {
                 &self.source_locator_providers.len(),
             )
             .field("locator_delegates_count", &self.locator_delegates.len())
+            .field(
+                "exporter_formats",
+                &self.exporter_registry.available_formats(),
+            )
             .field("untrusted_packs_allowed", &state.untrusted_packs_allowed)
             .field("untrusted_pack_ids", &state.untrusted_pack_ids)
             .field("profile_id", &state.profile.id)
@@ -329,6 +339,9 @@ impl Workspace {
             Arc::from(options.source_locator_providers);
         let locator_delegates: Arc<[Arc<dyn LocatorResolverDelegate>]> =
             Arc::from(options.locator_delegates);
+        let exporter_registry = options
+            .exporter_registry
+            .unwrap_or_else(|| Arc::new(ExporterRegistry::with_builtin_exporters()));
         let state = compile_plan_and_state(
             &store,
             &options.pack_discovery,
@@ -359,6 +372,7 @@ impl Workspace {
             source_locator_providers,
             composite_source_provider,
             locator_delegates,
+            exporter_registry,
             pack_discovery: RwLock::new(options.pack_discovery),
             plan_swap,
             state_swap: Arc::new(ArcSwap::from_pointee(state)),
@@ -406,6 +420,12 @@ impl Workspace {
     #[must_use]
     pub fn locator_delegates(&self) -> &[Arc<dyn LocatorResolverDelegate>] {
         &self.locator_delegates
+    }
+
+    /// Returns the immutable [`ExporterRegistry`] configured on this workspace.
+    #[must_use]
+    pub const fn exporter_registry(&self) -> &Arc<ExporterRegistry> {
+        &self.exporter_registry
     }
 
     pub(crate) fn composite_source_provider(&self) -> Option<&dyn SourceLocatorProvider> {

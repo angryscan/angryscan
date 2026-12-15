@@ -4,40 +4,16 @@ use std::io::{self, BufWriter};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use ads_app::{ExportFormat, ExportGroupBy, ExportScanOptions};
+use ads_app::{
+    AppError, ExportError, ExportFormat, ExportFormatSelector, ExportGroupBy, ExportScanOptions,
+    Workspace,
+};
 use clap::{Args, ValueEnum};
 
 use crate::commands::common::{
     CmdResult, GlobalArgs, PackOverrideArgs, SimpleError, localize_and_emit_app_hint,
     open_workspace,
 };
-
-/// Supported post-scan export formats.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum ExportFormatArg {
-    /// Line-delimited JSON.
-    Jsonl,
-    /// RFC 4180 CSV with formula-injection escaping.
-    Csv,
-    /// SARIF 2.1.0 JSON report.
-    Sarif,
-    /// Single-file offline HTML report.
-    Html,
-    /// Streaming multi-sheet Excel XLSX workbook.
-    Xlsx,
-}
-
-impl From<ExportFormatArg> for ExportFormat {
-    fn from(value: ExportFormatArg) -> Self {
-        match value {
-            ExportFormatArg::Jsonl => Self::Jsonl,
-            ExportFormatArg::Csv => Self::Csv,
-            ExportFormatArg::Sarif => Self::Sarif,
-            ExportFormatArg::Html => Self::Html,
-            ExportFormatArg::Xlsx => Self::Xlsx,
-        }
-    }
-}
 
 /// Grouping mode for post-scan export.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -64,11 +40,11 @@ pub struct ExportArgs {
     #[arg(value_name = "SCAN_ULID")]
     pub scan_ulid: String,
 
-    /// Target export format (`jsonl`, `csv`, `sarif`, `html`, `xlsx`).
-    #[arg(short = 'f', long, value_enum)]
-    pub format: ExportFormatArg,
+    /// Target export format (built-in: `jsonl`, `csv`, `sarif`, `html`, `xlsx`, or registered plugin ID).
+    #[arg(short = 'f', long, value_name = "FORMAT")]
+    pub format: String,
 
-    /// Output file path (defaults to stdout for `jsonl|csv|sarif|html`; required for `xlsx`).
+    /// Output file path (defaults to stdout for streaming formats; required for `xlsx` and non-streaming formats).
     #[arg(short = 'o', long, value_name = "PATH")]
     pub out: Option<PathBuf>,
 
@@ -95,19 +71,48 @@ pub struct ExportArgs {
 
 /// Executes `angryscan export`.
 pub fn execute_export(global: &GlobalArgs, args: &ExportArgs) -> CmdResult {
-    let format: ExportFormat = args.format.into();
-    if format == ExportFormat::Xlsx && args.out.is_none() {
-        return Err(Box::new(SimpleError(String::from(
-            "XLSX export requires --out <PATH>",
-        ))));
+    let workspace = open_workspace(global, &args.pack_opts, None, false)?;
+    execute_export_in_workspace(global, args, &workspace)
+}
+
+fn execute_export_in_workspace(
+    global: &GlobalArgs,
+    args: &ExportArgs,
+    workspace: &Workspace,
+) -> CmdResult {
+    let selector = ExportFormatSelector::parse_or_plugin(&args.format);
+    let localizer = workspace.localizer();
+    let registry = workspace.exporter_registry();
+
+    let Some(exporter) = registry.get(selector.as_str()) else {
+        return Err(localize_and_emit_app_hint(
+            AppError::Export(ExportError::UnsupportedExportFormat {
+                format: selector.as_str().to_owned(),
+                available: registry.available_formats(),
+            }),
+            localizer,
+        ));
+    };
+
+    if !exporter.supports_streaming() && args.out.is_none() {
+        let msg = if exporter.format_id().eq_ignore_ascii_case("xlsx") {
+            String::from("XLSX export requires --out <PATH>")
+        } else {
+            format!(
+                "export format '{}' requires --out <PATH>",
+                exporter.format_id()
+            )
+        };
+        return Err(Box::new(SimpleError(msg)));
     }
 
-    let workspace = open_workspace(global, &args.pack_opts, None, false)?;
-    let localizer = workspace.localizer();
     let export_svc = workspace.export_service();
-
     let options = ExportScanOptions {
-        format,
+        format: match &selector {
+            ExportFormatSelector::Builtin(builtin) => *builtin,
+            ExportFormatSelector::Plugin(_) => ExportFormat::Jsonl,
+        },
+        format_selector: Some(selector.clone()),
         group_by: args.group_by.into(),
         excel_bom: args.excel_bom,
         include_raw_values: args.include_raw_values,
@@ -122,7 +127,7 @@ pub fn execute_export(global: &GlobalArgs, args: &ExportArgs) -> CmdResult {
             .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
         if !global.quiet && !global.json {
             eprintln!(
-                "exported {} ({format}) -> {}",
+                "exported {} ({selector}) -> {}",
                 args.scan_ulid,
                 out_path.display()
             );
@@ -135,4 +140,76 @@ pub fn execute_export(global: &GlobalArgs, args: &ExportArgs) -> CmdResult {
     }
 
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::sync::Arc;
+
+    use ads_app::{
+        ExportError, ExporterRegistry, InMemoryKeystoreBackend, PostScanExportOptions,
+        PostScanExporter, Workspace, WorkspaceOpenOptions,
+    };
+    use ads_store::ScanStore;
+    use clap::Parser;
+    use tempfile::TempDir;
+
+    use super::execute_export_in_workspace;
+    use crate::commands::{Cli, TopCommand};
+
+    struct MockNonStreamingPlugin;
+
+    impl PostScanExporter for MockNonStreamingPlugin {
+        #[allow(clippy::unnecessary_literal_bound)]
+        fn format_id(&self) -> &str {
+            "parquet"
+        }
+
+        fn supports_streaming(&self) -> bool {
+            false
+        }
+
+        fn export_post_scan(
+            &self,
+            _store: &ScanStore,
+            _writer: &mut dyn Write,
+            _options: &PostScanExportOptions<'_>,
+        ) -> Result<(), ExportError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn cli_export_parses_dynamic_format_and_rejects_non_streaming_plugin_without_out() {
+        let parsed = Cli::try_parse_from([
+            "angryscan",
+            "export",
+            "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "--format",
+            "parquet",
+        ])
+        .expect("dynamic format must parse without clap ValueEnum failure");
+        let TopCommand::Export(args) = parsed.command else {
+            panic!("expected Export command");
+        };
+        assert_eq!(args.format, "parquet");
+
+        let tmp = TempDir::new().unwrap();
+        let mut registry = ExporterRegistry::with_builtin_exporters();
+        registry.register(Arc::new(MockNonStreamingPlugin));
+
+        let mut ws_opts = WorkspaceOpenOptions::portable(tmp.path().join("ws"));
+        ws_opts.exporter_registry = Some(Arc::new(registry));
+        ws_opts.pack_discovery.env_packs_dir_override = Some(None);
+        ws_opts.pack_discovery.binary_packs_dir_override = Some(None);
+        let ws =
+            Workspace::open_with_keystore(ws_opts, Box::new(InMemoryKeystoreBackend::new())).unwrap();
+
+        let err = execute_export_in_workspace(&parsed.global, &args, &ws).unwrap_err();
+        assert!(
+            err.to_string().contains("--out <PATH>"),
+            "expected --out <PATH> error for non-streaming plugin, got: {err}"
+        );
+    }
 }

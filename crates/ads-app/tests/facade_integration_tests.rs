@@ -10,10 +10,11 @@ use std::time::Duration;
 
 use ads_app::{
     AnalyzerBackend, AnalyzerOutput, AppError, AttemptObserver, ContextDisplayMode, DiffOptions,
-    ExportFormat, ExportGroupBy, ExportScanOptions, ExternalSpanSignal, ExtractorRegistry,
-    ExtractorTier, FsDiscoveryConfig, InMemoryKeystoreBackend, MaskConfig, MaskMode,
-    MaskObjectDisposition, MaskOutcome, MaskRequestOptions, MaskWarning, MemoryProfile,
-    ObjectPageRequest, ObjectSort, PlanOptions, PluginFaultSummary, ResumeScanOptions,
+    ExportError, ExportFormat, ExportFormatSelector, ExportGroupBy, ExportScanOptions,
+    ExporterRegistry, ExternalSpanSignal, ExtractorRegistry, ExtractorTier, FsDiscoveryConfig,
+    InMemoryKeystoreBackend, MaskConfig, MaskMode, MaskObjectDisposition, MaskOutcome,
+    MaskRequestOptions, MaskWarning, MemoryProfile, ObjectPageRequest, ObjectSort, PlanOptions,
+    PluginFaultSummary, PostScanExportOptions, PostScanExporter, ResumeScanOptions,
     RevealContextOptions, RevealContextOutcome, SCAN_SPEC_FILE_NAME, SCAN_SPEC_SCHEMA_VERSION,
     ScanEvent, ScanLifecycleState, ScanOutputTarget, ScanProfile, ScanProfileConfig, ScanSource,
     ScanSpec, ScanSpecSource, ScanTrigger, ScanView, Severity, SpanVerifyStatus,
@@ -5092,4 +5093,144 @@ fn non_fs_source_providers_locator_delegates_custom_validator_and_mixed_mask_sca
         pg_res.disposition,
         MaskObjectDisposition::UnsupportedSource { ref uri, .. } if uri == pg_uri
     ));
+}
+
+#[test]
+fn workspace_exporter_registry_supports_plugin_selector_and_preserves_builtin_format() {
+    struct MockAppParquetExporter;
+
+    impl PostScanExporter for MockAppParquetExporter {
+        #[allow(clippy::unnecessary_literal_bound)]
+        fn format_id(&self) -> &str {
+            "parquet"
+        }
+
+        fn supports_streaming(&self) -> bool {
+            false
+        }
+
+        fn export_post_scan(
+            &self,
+            store: &ScanStore,
+            writer: &mut dyn std::io::Write,
+            options: &PostScanExportOptions<'_>,
+        ) -> Result<(), ExportError> {
+            let meta = store.meta();
+            let table = ads_export::stage_b::ManifestMetaTable::build(&meta, options);
+            let mut count = 0usize;
+            ads_export::stage_b::for_each_affected_finding(store, |row, summary, finding| {
+                let dto = ads_export::stage_b::build_export_finding_dto(
+                    &meta, row, summary, finding, &table, options,
+                );
+                assert!(dto.raw_value.is_none());
+                count += 1;
+                Ok(())
+            })?;
+            write!(writer, "PARQUET_MOCK:{count}")?;
+            Ok(())
+        }
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_root = tmp.path().join("ws");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    fs::write(data_dir.join("sample.txt"), "ИНН 500100732259").expect("write sample");
+
+    let sk = signing_key(91);
+    drop(setup_workspace_with_pack(
+        &ws_root,
+        &sk,
+        "inn.adspack",
+        "pack.inn",
+        &[make_inn_detector()],
+    ));
+
+    let mut registry = ExporterRegistry::with_builtin_exporters();
+    registry.register(Arc::new(MockAppParquetExporter));
+    let registry = Arc::new(registry);
+
+    let mut ws_opts = WorkspaceOpenOptions {
+        exporter_registry: Some(Arc::clone(&registry)),
+        ..WorkspaceOpenOptions::portable(&ws_root)
+    };
+    ws_opts.pack_discovery.env_packs_dir_override = Some(None);
+    ws_opts.pack_discovery.binary_packs_dir_override = Some(None);
+    let ws = Workspace::open_with_keystore(ws_opts, Box::new(InMemoryKeystoreBackend::new()))
+        .expect("open workspace with custom exporter_registry");
+
+    assert!(ws.exporter_registry().get("parquet").is_some());
+
+    let scan_out = start_scan(
+        &ws,
+        ScanSource::fs_paths(vec![data_dir]),
+        StartScanOptions::default(),
+    )
+    .expect("start scan")
+    .wait()
+    .expect("wait scan");
+    let scan_ulid = scan_out.scan_ulid.expect("scan_ulid");
+
+    let export_svc = ws.export_service();
+
+    // 1. Plugin format via ExportFormatSelector::Plugin
+    let mut plugin_buf = Vec::new();
+    export_svc
+        .export_scan_to_writer(
+            &scan_ulid,
+            &mut plugin_buf,
+            &ExportScanOptions {
+                format_selector: Some(ExportFormatSelector::Plugin(String::from("parquet"))),
+                ..ExportScanOptions::default()
+            },
+        )
+        .expect("export plugin parquet to writer");
+    assert_eq!(String::from_utf8(plugin_buf).unwrap(), "PARQUET_MOCK:1");
+
+    let parquet_path = tmp.path().join("out.parquet");
+    export_svc
+        .export_scan_to_path(
+            &scan_ulid,
+            &parquet_path,
+            &ExportScanOptions {
+                format_selector: Some(ExportFormatSelector::Plugin(String::from("parquet"))),
+                ..ExportScanOptions::default()
+            },
+        )
+        .expect("export plugin parquet to path");
+    assert_eq!(fs::read_to_string(&parquet_path).unwrap(), "PARQUET_MOCK:1");
+
+    // 2. Backwards-compatible ExportScanOptions.format without format_selector
+    let mut jsonl_buf = Vec::new();
+    export_svc
+        .export_scan_to_writer(
+            &scan_ulid,
+            &mut jsonl_buf,
+            &ExportScanOptions {
+                format: ExportFormat::Jsonl,
+                ..ExportScanOptions::default()
+            },
+        )
+        .expect("export builtin jsonl via legacy format field");
+    assert!(String::from_utf8(jsonl_buf).unwrap().contains("test.inn"));
+
+    // 3. Unknown format returns AppError::Export(ExportError::UnsupportedExportFormat)
+    let err = export_svc
+        .export_scan_to_writer(
+            &scan_ulid,
+            Vec::new(),
+            &ExportScanOptions {
+                format_selector: Some(ExportFormatSelector::Plugin(String::from("unknownfmt"))),
+                ..ExportScanOptions::default()
+            },
+        )
+        .expect_err("unknownfmt must fail");
+    match err {
+        AppError::Export(ExportError::UnsupportedExportFormat { format, available }) => {
+            assert_eq!(format, "unknownfmt");
+            assert!(available.contains(&String::from("parquet")));
+            assert!(available.contains(&String::from("jsonl")));
+        }
+        other => panic!("expected UnsupportedExportFormat, got {other:?}"),
+    }
 }

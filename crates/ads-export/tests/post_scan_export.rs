@@ -7,10 +7,16 @@ use std::sync::atomic::AtomicBool;
 
 use ads_config::Localizer;
 use ads_detect::{DetectionPlan, PlanOptions, UserSigBoundary, UserSignature};
+use ads_export::stage_b::{
+    ExportDistinctValueDto as StageBExportDistinctValueDto,
+    ExportFindingDto as StageBExportFindingDto, ManifestMetaTable, build_export_distinct_dto,
+    build_export_finding_dto, completed_distinct_count, for_each_affected_finding,
+    for_each_affected_object,
+};
 use ads_export::{
-    ExportDistinctValueDto, ExportError, ExportFindingDto, ExportFormat, ExportGroupBy,
-    PostScanExportOptions, RevealExportStatus, RevealOnExportContext, XLSX_MAX_ROWS_PER_SHEET,
-    export_scan_to_path, export_scan_to_writer,
+    ExportDistinctValueDto, ExportError, ExportFindingDto, ExportFormat, ExportFormatSelector,
+    ExportGroupBy, ExporterRegistry, PostScanExportOptions, PostScanExporter, RevealExportStatus,
+    RevealOnExportContext, XLSX_MAX_ROWS_PER_SHEET, export_scan_to_path, export_scan_to_writer,
 };
 use ads_extract::ExtractorRegistry;
 use ads_extract::source::RandomAccessSource;
@@ -2049,4 +2055,182 @@ fn post_scan_reveal_on_export_supports_non_file_uri_with_provider_and_marks_unsu
         dto_with_prov.reveal_status,
         Some(RevealExportStatus::Revealed)
     );
+}
+
+struct MockParquetExporter;
+
+impl PostScanExporter for MockParquetExporter {
+    #[allow(clippy::unnecessary_literal_bound)]
+    fn format_id(&self) -> &str {
+        "parquet"
+    }
+
+    fn supports_streaming(&self) -> bool {
+        false
+    }
+
+    fn export_post_scan(
+        &self,
+        store: &ScanStore,
+        writer: &mut dyn std::io::Write,
+        options: &PostScanExportOptions<'_>,
+    ) -> Result<(), ExportError> {
+        let meta = store.meta();
+        let table = ManifestMetaTable::build(&meta, options);
+        let distinct_count = completed_distinct_count(store, &meta);
+
+        let mut object_ids = Vec::new();
+        for_each_affected_object(store, |row, _summary| {
+            object_ids.push(row.object_id);
+            Ok(())
+        })?;
+
+        let mut finding_dtos: Vec<StageBExportFindingDto> = Vec::new();
+        for_each_affected_finding(store, |row, summary, finding| {
+            let dto = build_export_finding_dto(&meta, row, summary, finding, &table, options);
+            finding_dtos.push(dto);
+            Ok(())
+        })?;
+
+        let mut distinct_dtos: Vec<StageBExportDistinctValueDto> = Vec::new();
+        if distinct_count.is_some() {
+            for item in store.iter_distinct_values_streaming()? {
+                let distinct = item?;
+                let dto = build_export_distinct_dto(store, &meta, &distinct, &table, options)?;
+                distinct_dtos.push(dto);
+            }
+        }
+
+        let payload = serde_json::json!({
+            "format": "mock-parquet",
+            "distinct_count": distinct_count,
+            "affected_object_ids": object_ids,
+            "findings": finding_dtos,
+            "distinct_values": distinct_dtos,
+        });
+        serde_json::to_writer(writer, &payload)?;
+        Ok(())
+    }
+}
+
+fn create_completed_card_scan_dir(store_dir: &std::path::Path) -> std::path::PathBuf {
+    let gov = test_governor();
+    let store = ScanStore::create(store_dir, make_store_config(false), gov).unwrap();
+    let scan_dir = store.scan_dir().to_path_buf();
+    let mut w = store.open_worker_writer(0).unwrap();
+
+    let findings = vec![
+        make_card_finding(
+            1,
+            "file:///tmp/a.txt",
+            vec![LocatorSegment::FileByteRange { start: 0, end: 19 }],
+            Some(RAW_CARD),
+        ),
+        make_card_finding(
+            1,
+            "file:///tmp/a.txt",
+            vec![LocatorSegment::FileByteRange { start: 25, end: 44 }],
+            Some(RAW_CARD),
+        ),
+        make_card_finding(
+            2,
+            "file:///tmp/b.txt",
+            vec![LocatorSegment::FileByteRange { start: 5, end: 24 }],
+            Some(RAW_CARD),
+        ),
+    ];
+    let mut s1 = ObjectScanSummary::new(1, "file:///tmp/a.txt", ObjectStatus::Affected);
+    s1.occurrence_count = 2;
+    s1.distinct_value_count = 1;
+    s1.max_severity = Some(Severity::High);
+
+    let mut s2 = ObjectScanSummary::new(2, "file:///tmp/b.txt", ObjectStatus::Affected);
+    s2.occurrence_count = 1;
+    s2.distinct_value_count = 1;
+    s2.max_severity = Some(Severity::High);
+
+    w.emit_batch(FindingBatch::new(findings, vec![s1, s2], vec![]))
+        .unwrap();
+    w.flush().unwrap();
+    store.finalize().unwrap();
+    scan_dir
+}
+
+#[test]
+fn extensible_post_scan_exporter_registry_and_stage_b_helpers_zero_hmac() {
+    let tmp = TempDir::new().unwrap();
+    let (_, packs) = build_test_plan();
+    let scan_dir = create_completed_card_scan_dir(&tmp.path().join("scans"));
+    let ro = ScanStore::open_readonly(&scan_dir).unwrap();
+
+    let mut registry = ExporterRegistry::default();
+    for builtin in ["jsonl", "csv", "sarif", "html", "xlsx"] {
+        assert!(
+            registry.get(builtin).is_some(),
+            "missing built-in exporter '{builtin}'"
+        );
+    }
+    assert!(registry.get("jsonl").unwrap().supports_streaming());
+    assert!(!registry.get("xlsx").unwrap().supports_streaming());
+
+    registry.register(Arc::new(MockParquetExporter));
+    assert!(registry.get("PARQUET").is_some());
+    assert!(!registry.get("parquet").unwrap().supports_streaming());
+    let available = registry.available_formats();
+    assert!(available.contains(&String::from("parquet")));
+    assert!(available.contains(&String::from("jsonl")));
+
+    let opts = PostScanExportOptions {
+        localizer: Localizer::new("en"),
+        packs: &packs,
+        include_raw_values: false,
+        ..PostScanExportOptions::default()
+    };
+
+    let selector = ExportFormatSelector::parse_or_plugin("parquet");
+    assert_eq!(selector, ExportFormatSelector::Plugin(String::from("parquet")));
+
+    let mut buf = Vec::new();
+    registry
+        .export_to_writer(&ro, &selector, &mut buf, &opts)
+        .unwrap();
+    let json_text = String::from_utf8(buf).unwrap();
+    assert!(!json_text.contains("value_hmac"));
+    assert!(!json_text.contains(&hmac_hex(&card_hmac())));
+    assert!(!json_text.contains(RAW_CARD));
+
+    let parsed: serde_json::Value = serde_json::from_str(&json_text).unwrap();
+    assert_eq!(parsed["distinct_count"], 1);
+    assert_eq!(parsed["affected_object_ids"].as_array().unwrap().len(), 2);
+    assert_eq!(parsed["findings"].as_array().unwrap().len(), 3);
+    assert_eq!(parsed["distinct_values"].as_array().unwrap().len(), 1);
+    assert!(parsed["findings"][0]["raw_value"].is_null());
+    assert!(parsed["distinct_values"][0]["raw_value"].is_null());
+
+    let out_path = tmp.path().join("report.parquet");
+    registry
+        .export_to_path(&ro, &selector, &out_path, &opts)
+        .unwrap();
+    assert!(out_path.is_file());
+
+    let unknown_err = registry
+        .export_to_writer(
+            &ro,
+            &ExportFormatSelector::Plugin(String::from("unknownfmt")),
+            &mut Vec::new(),
+            &opts,
+        )
+        .unwrap_err();
+    match unknown_err {
+        ExportError::UnsupportedExportFormat { format, available } => {
+            assert_eq!(format, "unknownfmt");
+            for expected in ["csv", "html", "jsonl", "parquet", "sarif", "xlsx"] {
+                assert!(
+                    available.iter().any(|f| f == expected),
+                    "expected '{expected}' in available: {available:?}"
+                );
+            }
+        }
+        other => panic!("expected UnsupportedExportFormat, got {other:?}"),
+    }
 }

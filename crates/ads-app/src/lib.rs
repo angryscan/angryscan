@@ -52,7 +52,10 @@ pub use ads_detect::{
     CandidateScratch, CompiledUserRegex, DetectionPlan, ExternalSpanSignal, PlanOptions,
     ScanProfile, UserRegexRule, UserSignature,
 };
-pub use ads_export::{ExportFormat, ExportGroupBy, StreamExportFormat, StreamingExportSink};
+pub use ads_export::{
+    ExportError, ExportFormat, ExportFormatSelector, ExportGroupBy, ExporterRegistry,
+    PostScanExportOptions, PostScanExporter, StreamExportFormat, StreamingExportSink,
+};
 pub use ads_extract::{
     AttemptObserver, ExtractorRegistry, ExtractorTier, LocatorResolverDelegate,
     NoopAttemptObserver, SharedSupervisorAttemptObserver,

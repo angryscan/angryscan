@@ -2638,3 +2638,64 @@ fn cli_reveal_and_mask_handle_mixed_file_and_postgres_scan_without_invalid_file_
     );
     assert!(text_stdout.contains("unsupported_sources=1"));
 }
+
+#[test]
+fn export_unknown_format_returns_exit_code_1_with_available_formats() {
+    let tmp = TempDir::new().unwrap();
+    let inn_fix = build_pack_fixture(tmp.path(), "inn", "ads.inn", INN_YAML, "ru.inn.12");
+    let ws = setup_workspace_with_packs(tmp.path(), &[("inn.adspack", &inn_fix)]);
+
+    let data = tmp.path().join("exp_unknown_data");
+    write_file(&data.join("doc.txt"), b"INN 500100732259");
+
+    let scan = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "scan",
+        data.to_str().unwrap(),
+    ]);
+    assert!(scan.status.success());
+    let ulid = serde_json::from_slice::<Value>(&scan.stdout).unwrap()["scan_ulid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let unknown = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "export",
+        &ulid,
+        "--format",
+        "unknownfmt",
+    ]);
+    assert_eq!(
+        unknown.status.code(),
+        Some(1),
+        "unknown export format must exit with code 1 (not clap code 2); stderr: {}",
+        String::from_utf8_lossy(&unknown.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&unknown.stderr);
+    assert!(stderr.contains("unknownfmt"), "stderr: {stderr}");
+    for expected in ["jsonl", "csv", "sarif", "html", "xlsx"] {
+        assert!(
+            stderr.contains(expected),
+            "expected '{expected}' in stderr: {stderr}"
+        );
+    }
+
+    // Built-in formats remain case-insensitive via ExportFormatSelector
+    let jsonl_upper = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "export",
+        &ulid,
+        "--format",
+        "JSONL",
+    ]);
+    assert!(
+        jsonl_upper.status.success(),
+        "uppercase JSONL export failed: {}",
+        String::from_utf8_lossy(&jsonl_upper.stderr)
+    );
+}
