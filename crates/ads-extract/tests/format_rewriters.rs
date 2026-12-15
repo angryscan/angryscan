@@ -4372,3 +4372,55 @@ fn encrypted_aux_zip_entry_with_large_declared_size_returns_encrypted_before_quo
         0
     );
 }
+
+#[test]
+fn csv_format_rewriter_masks_user_regex_without_pack() {
+    use ads_pattern::LinearPattern;
+    use ads_reveal::{InMemoryDetectorCatalog, UserRegexSpec, UserSigBoundary};
+    use ads_types::NORMALIZER_VERSION_V1;
+
+    let dir = tempdir().unwrap();
+    let csv_path = dir.path().join("emp.csv");
+    fs::write(&csv_path, b"name,emp_code\nAlice,emp-123456\n").unwrap();
+
+    let spec = UserRegexSpec {
+        key: String::from("user.emp_id"),
+        pattern: LinearPattern::parse(r"(?i:EMP-\d{6})").unwrap(),
+        boundary_mode: UserSigBoundary::WholeWord,
+        normalizer: Normalizer::AsciiLower,
+        mask_default: MaskConfig::keep_first(4, '#'),
+    };
+    let mut catalog = InMemoryDetectorCatalog::new();
+    catalog.insert_user_regex(spec.clone());
+
+    let keys = SingleKeyStore::new();
+    let hmac = keys
+        .key
+        .compute_value_hmac(&spec.key, NORMALIZER_VERSION_V1, b"emp-123456");
+
+    let records = extract_csv_records(&csv_path);
+    let item = MaskItem::new(
+        loc(records[0][1].locator_segments.clone()),
+        spec.key.clone(),
+        keys.key_id,
+        hmac,
+    );
+
+    let dispatcher = default_mask_dispatcher();
+    let outcome =
+        dispatcher.mask_single(&csv_path, &item, &catalog, &keys, &MaskOptions::default());
+    assert!(
+        matches!(
+            outcome,
+            MaskOutcome::Masked {
+                replaced_count: 1,
+                ..
+            }
+        ),
+        "expected Masked(1), got {outcome:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&csv_path).unwrap(),
+        "name,emp_code\nAlice,emp-######\n"
+    );
+}

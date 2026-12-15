@@ -125,6 +125,7 @@ struct MaskReportJson {
     total_replaced: usize,
     no_match_objects: usize,
     aborted_objects: usize,
+    unsupported_sources: usize,
     remediation_events_recorded: usize,
     objects: Vec<MaskObjectJson>,
 }
@@ -225,10 +226,12 @@ fn single_result_to_report(
     let mut total_replaced = 0usize;
     let mut no_match_objects = 0usize;
     let mut aborted_objects = 0usize;
+    let mut unsupported_sources = 0usize;
     let remediation_events_recorded = usize::from(obj_res.remediation_recorded);
 
     match &obj_res.disposition {
         MaskObjectDisposition::NoMatches => no_match_objects = 1,
+        MaskObjectDisposition::UnsupportedSource { .. } => unsupported_sources = 1,
         MaskObjectDisposition::Processed(MaskOutcome::Masked { replaced_count, .. }) => {
             masked_objects = 1;
             total_replaced = *replaced_count;
@@ -244,6 +247,7 @@ fn single_result_to_report(
         total_replaced,
         no_match_objects,
         aborted_objects,
+        unsupported_sources,
         remediation_events_recorded,
     }
 }
@@ -318,6 +322,9 @@ fn outcome_parts(
 ) -> (&'static str, usize, Vec<String>, Option<String>) {
     match disposition {
         MaskObjectDisposition::NoMatches => ("no_matches", 0, Vec::new(), None),
+        MaskObjectDisposition::UnsupportedSource { reason, .. } => {
+            ("unsupported_source", 0, Vec::new(), Some(reason.clone()))
+        }
         MaskObjectDisposition::Processed(outcome) => match outcome {
             MaskOutcome::Masked {
                 replaced_count,
@@ -426,6 +433,7 @@ fn print_mask_json(report: &MaskScanReport) -> Result<(), Box<dyn Error>> {
         total_replaced: report.total_replaced,
         no_match_objects: report.no_match_objects,
         aborted_objects: report.aborted_objects,
+        unsupported_sources: report.unsupported_sources,
         remediation_events_recorded: report.remediation_events_recorded,
         objects,
     };
@@ -434,13 +442,14 @@ fn print_mask_json(report: &MaskScanReport) -> Result<(), Box<dyn Error>> {
 
 fn print_mask_text(report: &MaskScanReport) {
     println!(
-        "mask scan={} mode={} masked_objects={} total_replaced={} no_match={} aborted={} remediation_events={}",
+        "mask scan={} mode={} masked_objects={} total_replaced={} no_match={} aborted={} unsupported_sources={} remediation_events={}",
         report.scan_ulid,
         mode_label(&report.mode),
         report.masked_objects,
         report.total_replaced,
         report.no_match_objects,
         report.aborted_objects,
+        report.unsupported_sources,
         report.remediation_events_recorded
     );
     for obj in &report.objects {
@@ -450,11 +459,14 @@ fn print_mask_text(report: &MaskScanReport) {
             .as_ref()
             .map_or_else(String::new, |p| format!(" -> {}", p.display()));
         let detail_str = detail.map_or_else(String::new, |d| format!(" ({d})"));
+        let display_target = if obj.source_path.as_os_str().is_empty() {
+            obj.source_uri.as_str().to_owned()
+        } else {
+            obj.source_path.display().to_string()
+        };
         println!(
-            "  object={} status={status} replaced={replaced_count} remediation={} {}{out_str}{detail_str}",
-            obj.object_id,
-            obj.remediation_recorded,
-            obj.source_path.display()
+            "  object={} status={status} replaced={replaced_count} remediation={} {display_target}{out_str}{detail_str}",
+            obj.object_id, obj.remediation_recorded,
         );
     }
 }

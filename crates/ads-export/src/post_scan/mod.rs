@@ -3,6 +3,7 @@
 pub mod csv;
 pub mod html;
 pub mod jsonl;
+pub mod registry;
 pub mod sarif;
 pub mod xlsx;
 
@@ -18,7 +19,7 @@ use ads_config::Localizer;
 use ads_pack::Pack;
 use ads_reveal::{
     DetectorCatalog, KeyLookup, LocatorResolver, ResolveLocatorRequest, ResolveOutcome,
-    SpanVerifyStatus, extract_flat_file_range,
+    SourceLocatorProvider, SpanVerifyStatus, extract_flat_file_range, is_non_file_uri,
 };
 use ads_sink::{FindingRecord, ObjectScanSummary, ObjectStatus, ScanLifecycleState};
 use ads_store::{
@@ -38,7 +39,7 @@ use crate::format_util::{
     severity_to_sarif_level,
 };
 
-/// Excel's hard limit on total rows per worksheet (including the header row).
+pub use registry::{ExporterRegistry, PostScanExporter};
 pub const XLSX_MAX_ROWS_PER_SHEET: u32 = 1_048_576;
 
 const MAX_DISTINCT_REVEAL_ATTEMPTS: usize = 8;
@@ -97,6 +98,8 @@ pub struct RevealOnExportContext<'a> {
     pub resolver: &'a dyn LocatorResolver,
     /// Optional external plugin validator host.
     pub custom_validator: Option<&'a dyn CustomValidator>,
+    /// Optional URI-agnostic source provider for non-`file://` URIs.
+    pub source_provider: Option<&'a dyn SourceLocatorProvider>,
 }
 
 impl fmt::Debug for RevealOnExportContext<'_> {
@@ -104,6 +107,7 @@ impl fmt::Debug for RevealOnExportContext<'_> {
         f.debug_struct("RevealOnExportContext")
             .field("resolver", &self.resolver.resolver_name())
             .field("has_custom_validator", &self.custom_validator.is_some())
+            .field("has_source_provider", &self.source_provider.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -312,18 +316,25 @@ pub(crate) struct ManifestDetectorMeta {
     pub(crate) severity: Severity,
 }
 
+/// Resolved detector metadata returned by [`ManifestMetaTable::resolve`].
+#[derive(Debug, Clone)]
+pub struct ResolvedDetectorMeta<'a> {
+    /// Canonical detector key.
+    pub key: &'a str,
+    /// Localized detector display name.
+    pub name: String,
+    /// Logical detector category.
+    pub category: &'a str,
+    /// Optional jurisdiction tag.
+    pub jurisdiction: Option<&'a str>,
+}
+
+/// Precomputed lookup table over [`ScanMeta::detector_manifest`] for Stage B exporters.
 #[derive(Debug)]
-pub(crate) struct ManifestMetaTable {
+pub struct ManifestMetaTable {
     entries: Vec<ManifestDetectorMeta>,
     by_id: HashMap<DetectorId, usize>,
     by_key: HashMap<String, usize>,
-}
-
-pub(crate) struct ResolvedDetectorMeta<'a> {
-    pub(crate) key: &'a str,
-    pub(crate) name: String,
-    pub(crate) category: &'a str,
-    pub(crate) jurisdiction: Option<&'a str>,
 }
 
 impl PostScanExportOptions<'_> {
@@ -350,7 +361,9 @@ impl PostScanExportOptions<'_> {
 }
 
 impl ManifestMetaTable {
-    pub(crate) fn build(meta: &ScanMeta, options: &PostScanExportOptions<'_>) -> Self {
+    /// Builds a [`ManifestMetaTable`] from `meta.detector_manifest` using `options` localizer/packs.
+    #[must_use]
+    pub fn build(meta: &ScanMeta, options: &PostScanExportOptions<'_>) -> Self {
         let total = meta.detector_manifest.len();
         let mut entries = Vec::with_capacity(total);
         let mut by_id = HashMap::with_capacity(total);
@@ -399,7 +412,9 @@ impl ManifestMetaTable {
             .collect()
     }
 
-    pub(crate) fn resolve<'a>(
+    /// Resolves detector display name, category, and jurisdiction from manifest entries.
+    #[must_use]
+    pub fn resolve<'a>(
         &'a self,
         detector_id: DetectorId,
         detector_key: &'a str,
@@ -455,7 +470,8 @@ fn materialize_object_row(row: &IndexedRowRef<'_>, snapshot: &IndexSnapshot) -> 
     }
 }
 
-pub(crate) fn for_each_affected_object<F>(store: &ScanStore, mut f: F) -> Result<(), ExportError>
+/// Streams every affected [`ObjectRow`] and optional [`ObjectScanSummary`] in `object_id` order.
+pub fn for_each_affected_object<F>(store: &ScanStore, mut f: F) -> Result<(), ExportError>
 where
     F: FnMut(&ObjectRow, Option<&ObjectScanSummary>) -> Result<(), ExportError>,
 {
@@ -488,7 +504,8 @@ where
     Ok(())
 }
 
-pub(crate) fn for_each_affected_finding<F>(store: &ScanStore, mut f: F) -> Result<(), ExportError>
+/// Streams every [`FindingRecord`] of every affected object in deterministic `object_id` order.
+pub fn for_each_affected_finding<F>(store: &ScanStore, mut f: F) -> Result<(), ExportError>
 where
     F: FnMut(&ObjectRow, Option<&ObjectScanSummary>, &FindingRecord) -> Result<(), ExportError>,
 {
@@ -501,7 +518,9 @@ where
     })
 }
 
-pub(crate) fn completed_distinct_count(store: &ScanStore, meta: &ScanMeta) -> Option<u64> {
+/// Returns the finalized distinct-value count when `meta.status` is [`ScanLifecycleState::Completed`].
+#[must_use]
+pub fn completed_distinct_count(store: &ScanStore, meta: &ScanMeta) -> Option<u64> {
     if meta.status != ScanLifecycleState::Completed {
         return None;
     }
@@ -533,29 +552,41 @@ pub(crate) fn resolve_finding_raw_value(
         return (None, None);
     };
 
-    let Some(path) = parse_file_uri_to_path(&finding.locator.source_uri) else {
+    let parsed_path = parse_file_uri_to_path(&finding.locator.source_uri);
+    let non_file_uri = is_non_file_uri(&finding.locator.source_uri);
+    let provider_supports = ctx
+        .source_provider
+        .is_some_and(|p| p.supports(&finding.locator.source_uri, &finding.locator));
+    if parsed_path.is_none()
+        && (!non_file_uri || ctx.source_provider.is_none())
+        && !provider_supports
+    {
         return (None, Some(RevealExportStatus::UnsupportedLocator));
-    };
+    }
 
+    let empty_path = PathBuf::new();
+    let path_ref = parsed_path.as_deref().unwrap_or(empty_path.as_path());
     let mut req = ResolveLocatorRequest::new(
-        &path,
+        path_ref,
         &finding.locator,
         detector_key,
         meta.key_id,
         finding.value_hmac,
     );
+    req.source_uri = Some(finding.locator.source_uri.as_str());
+    req.source_provider = ctx.source_provider;
     req.encoding = obj_encoding.map(str::to_owned);
     req.context_radius_chars = 0;
     req.custom_validator = ctx.custom_validator;
 
     let outcome = ctx.resolver.resolve(&req, ctx.catalog, ctx.keys);
-    let (raw, status) = map_resolve_outcome(outcome, &path, &finding.locator);
+    let (raw, status) = map_resolve_outcome(outcome, parsed_path.as_deref(), &finding.locator);
     (raw, Some(status))
 }
 
 fn map_resolve_outcome(
     outcome: ResolveOutcome,
-    path: &Path,
+    path: Option<&Path>,
     locator: &Locator,
 ) -> (Option<Zeroizing<String>>, RevealExportStatus) {
     match outcome {
@@ -564,8 +595,9 @@ fn map_resolve_outcome(
             SpanVerifyStatus::ValueChanged => (None, RevealExportStatus::ValueChanged),
             SpanVerifyStatus::BoundaryBroken => (None, RevealExportStatus::BoundaryBroken),
             SpanVerifyStatus::NotAMatch => {
-                if let Some((start, end)) = extract_flat_file_range(locator)
-                    && let Ok(meta) = fs::metadata(path)
+                if let Some(p) = path
+                    && let Some((start, end)) = extract_flat_file_range(locator)
+                    && let Ok(meta) = fs::metadata(p)
                     && (start > end || end > meta.len())
                 {
                     return (None, RevealExportStatus::OutOfBounds);
@@ -581,8 +613,8 @@ fn map_resolve_outcome(
             (None, RevealExportStatus::UnsupportedDetector)
         }
         ResolveOutcome::KeyUnavailable => (None, RevealExportStatus::KeyUnavailable),
-        ResolveOutcome::IoError(_) => match fs::metadata(path) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+        ResolveOutcome::IoError(_) => match path.map(fs::metadata) {
+            Some(Err(err)) if err.kind() == io::ErrorKind::NotFound => {
                 (None, RevealExportStatus::SourceMissing)
             }
             _ => (None, RevealExportStatus::IoError),
@@ -681,7 +713,10 @@ fn into_dto_raw_value(raw: Option<Zeroizing<String>>) -> Option<String> {
     raw.map(|mut z| std::mem::take(&mut *z))
 }
 
-pub(crate) fn build_export_finding_dto(
+/// Materializes an occurrence [`ExportFindingDto`] without `value_hmac` and with
+/// `raw_value == None` unless explicitly enabled and permitted by `options`.
+#[must_use]
+pub fn build_export_finding_dto(
     meta: &ScanMeta,
     row: &ObjectRow,
     summary: Option<&ObjectScanSummary>,
@@ -717,7 +752,9 @@ pub(crate) fn build_export_finding_dto(
     }
 }
 
-pub(crate) fn build_export_distinct_dto(
+/// Materializes an aggregated [`ExportDistinctValueDto`] without `value_hmac` and with
+/// `raw_value == None` unless explicitly enabled and permitted by `options`.
+pub fn build_export_distinct_dto(
     store: &ScanStore,
     meta: &ScanMeta,
     distinct: &StoredDistinctValue,

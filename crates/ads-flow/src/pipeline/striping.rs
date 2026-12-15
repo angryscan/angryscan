@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use ads_detect::{
     DetectError, DetectionScratch, StreamCandidate, StreamFinding, WindowSlice,
-    resolve_closed_stream_components_before, scan_text_with_profile, scan_window_candidates,
+    resolve_closed_stream_components_before, scan_text_with_analyzers,
+    scan_window_candidates_with_analyzers,
 };
 use ads_extract::{
     DetectedSample, ProbeInfo, RandomAccessSource, TextEncoding, detect_text_encoding,
@@ -755,12 +756,13 @@ fn build_sanitized_context_from_source(
         return mask_target_only(matched_raw, detector_id, &shared.plan);
     };
 
-    let Ok(out) = scan_text_with_profile(
+    let Ok(out) = scan_text_with_analyzers(
         &shared.plan,
         scratch,
         sanitized.as_ref(),
         shared.config.scan_profile,
-        None,
+        shared.config.custom_validator_ref(),
+        &shared.config.analyzer_backends,
     ) else {
         return mask_target_only(matched_raw, detector_id, &shared.plan);
     };
@@ -1318,7 +1320,7 @@ fn scan_window_from_range(
         return Ok(WindowScanOutcome::Aborted(Some(state.stall_error())));
     }
 
-    let window_out = match scan_window_candidates(
+    let window_out = match scan_window_candidates_with_analyzers(
         &shared.plan,
         scratch,
         WindowSlice {
@@ -1326,7 +1328,8 @@ fn scan_window_from_range(
             window: abs_win,
         },
         shared.config.scan_profile,
-        None,
+        shared.config.custom_validator_ref(),
+        &shared.config.analyzer_backends,
     ) {
         Ok(out) => out,
         Err(err @ DetectError::PlanMismatch { .. }) => {
@@ -1540,7 +1543,7 @@ fn read_and_scan_stripe(
         return Ok(StripeScanStep::Aborted(Some(state.stall_error())));
     }
 
-    let window_out = match scan_window_candidates(
+    let window_out = match scan_window_candidates_with_analyzers(
         &shared.plan,
         scratch,
         WindowSlice {
@@ -1548,7 +1551,8 @@ fn read_and_scan_stripe(
             window: abs_win,
         },
         shared.config.scan_profile,
-        None,
+        shared.config.custom_validator_ref(),
+        &shared.config.analyzer_backends,
     ) {
         Ok(out) => out,
         Err(err @ DetectError::PlanMismatch { .. }) => {
@@ -2504,6 +2508,7 @@ mod tests {
                 field_token_weights: BTreeMap::new(),
                 peer_detector_weights: BTreeMap::new(),
                 high_recall_threshold: None,
+                external_llr_weight: 1.0,
             };
             cbor!({
                 "key" => key,

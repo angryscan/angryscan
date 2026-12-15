@@ -2194,3 +2194,56 @@ fn detector_schema_accepts_redact_label_mask_strategy() {
     let det = pack.detector(card_id).unwrap();
     assert_eq!(det.mask_default, ads_pack::MaskConfig::redact_label());
 }
+
+#[test]
+fn detector_schema_accepts_and_validates_external_llr_weight() {
+    let dir = tempfile::tempdir().unwrap();
+    let pack_dir = dir.path().join("pack_ext_llr");
+    create_sample_pack_dir(&pack_dir);
+
+    let card_path = pack_dir.join("detectors/finance/card.yaml");
+    let orig_yaml = fs::read_to_string(&card_path).unwrap();
+    let custom_yaml = orig_yaml.replace(
+        "  right_ctx: 64",
+        "  right_ctx: 64\n  external_llr_weight: 1.5",
+    );
+    assert_ne!(custom_yaml, orig_yaml);
+    write_file(&card_path, &custom_yaml);
+
+    let sk = SigningKey::from_bytes(&[0x62u8; 32]);
+    let bytes = compile_pack_to_bytes_with_options(
+        &pack_dir,
+        &sk,
+        PackCompileOptions {
+            require_locales: false,
+        },
+    )
+    .expect("external_llr_weight: 1.5 must pass detector.schema.json validation");
+
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(&sk.verifying_key().to_bytes()).unwrap();
+    let pack = Pack::from_bytes(&bytes, &trust, &PackLoadLimits::default()).unwrap();
+    let card_id = pack.find_detector("card.pan").unwrap();
+    assert!(
+        (pack.detector(card_id).unwrap().scoring.external_llr_weight - 1.5).abs() <= f64::EPSILON
+    );
+
+    let invalid_yaml = orig_yaml.replace(
+        "  right_ctx: 64",
+        "  right_ctx: 64\n  external_llr_weight: -0.1",
+    );
+    assert_ne!(invalid_yaml, orig_yaml);
+    write_file(&card_path, &invalid_yaml);
+    let err = compile_pack_to_bytes_with_options(
+        &pack_dir,
+        &sk,
+        PackCompileOptions {
+            require_locales: false,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, CompileError::InvalidSchema { .. }),
+        "negative external_llr_weight must fail detector.schema.json validation, got {err:?}"
+    );
+}

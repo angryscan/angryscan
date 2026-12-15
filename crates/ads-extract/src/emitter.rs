@@ -16,6 +16,16 @@ pub trait ExtractSink {
     fn on_discard_committed(&mut self) -> Result<(), ExtractError> {
         Ok(())
     }
+
+    /// Marks the start of a nested container child extraction attempt (`depth > 0`).
+    fn begin_child_attempt(&mut self) {}
+
+    /// Rolls back staged state produced by the active child attempt (`depth > 0`)
+    /// without discarding previously committed sibling entries or root state.
+    fn rollback_child_attempt(&mut self) {}
+
+    /// Commits the active child attempt (`depth > 0`) into the parent/root staged state.
+    fn commit_child_attempt(&mut self) {}
 }
 
 /// Transactional event emitter guarding downstream sinks and live progress against double counting.

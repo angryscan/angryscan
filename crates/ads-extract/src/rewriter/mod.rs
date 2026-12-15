@@ -19,7 +19,7 @@ use ads_mem::{MemoryGovernor, MemoryProfile};
 use ads_pack::Detector;
 use ads_reveal::{
     DetectorCatalog, FormatRewriter, KeyLookup, LedgerMasterKey, MaskConfig, MaskDispatcher,
-    MaskItem, MaskOptions, MaskOutcome, SpanVerifyStatus, UserSignatureSpec,
+    MaskItem, MaskOptions, MaskOutcome, SpanVerifyStatus, UserRegexSpec, UserSignatureSpec,
     apply_mask_for_detector,
 };
 use ads_types::Hmac256;
@@ -249,6 +249,8 @@ fn compile_text_matcher<'a>(
 ) -> RewriteResult<CompiledTextMatcher<'a>> {
     let mut det_slots: BTreeMap<&str, usize> = BTreeMap::new();
     let mut det_entries: Vec<(&Detector, Option<&dyn DictionaryProvider>, Vec<usize>)> = Vec::new();
+    let mut regex_slots: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut regex_entries: Vec<(&UserRegexSpec, Vec<usize>)> = Vec::new();
     let mut sig_slots: BTreeMap<&str, usize> = BTreeMap::new();
     let mut sig_entries: Vec<(&UserSignatureSpec, Vec<usize>)> = Vec::new();
 
@@ -266,6 +268,15 @@ fn compile_text_matcher<'a>(
                     det_entries.push((detector, dictionaries, vec![slot_idx]));
                 }
             }
+            CatalogRule::UserRegex(regex) => {
+                if let Some(&idx) = regex_slots.get(regex.key.as_str()) {
+                    regex_entries[idx].1.push(slot_idx);
+                } else {
+                    let idx = regex_entries.len();
+                    regex_slots.insert(regex.key.as_str(), idx);
+                    regex_entries.push((regex, vec![slot_idx]));
+                }
+            }
             CatalogRule::UserSignature(sig) => {
                 if let Some(&idx) = sig_slots.get(sig.key.as_str()) {
                     sig_entries[idx].1.push(slot_idx);
@@ -279,13 +290,24 @@ fn compile_text_matcher<'a>(
     }
 
     let empty_dicts = InMemoryDictionaryProvider::new();
-    let rule_inputs: Vec<RuleInput<'_>> = det_entries
+    let synthetic_regex_detectors: Vec<Detector> = regex_entries
         .iter()
-        .map(|&(detector, dictionaries, _)| RuleInput {
+        .map(|&(regex, _)| regex.to_synthetic_detector())
+        .collect();
+    let mut rule_inputs: Vec<RuleInput<'_>> =
+        Vec::with_capacity(det_entries.len() + synthetic_regex_detectors.len());
+    for &(detector, dictionaries, _) in &det_entries {
+        rule_inputs.push(RuleInput {
             detector,
             dictionaries: dictionaries.unwrap_or(&empty_dicts),
-        })
-        .collect();
+        });
+    }
+    for detector in &synthetic_regex_detectors {
+        rule_inputs.push(RuleInput {
+            detector,
+            dictionaries: &empty_dicts,
+        });
+    }
     let sig_inputs: Vec<UserSignatureInput<'_>> = sig_entries
         .iter()
         .map(|&(sig, _)| UserSignatureInput {
@@ -295,8 +317,12 @@ fn compile_text_matcher<'a>(
         })
         .collect();
 
-    let mut rule_to_target_slots = Vec::with_capacity(det_entries.len() + sig_entries.len());
+    let mut rule_to_target_slots =
+        Vec::with_capacity(det_entries.len() + regex_entries.len() + sig_entries.len());
     for (_, _, slots) in det_entries {
+        rule_to_target_slots.push(slots);
+    }
+    for (_, slots) in regex_entries {
         rule_to_target_slots.push(slots);
     }
     for (_, slots) in sig_entries {

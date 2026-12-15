@@ -83,6 +83,7 @@ _Static_assert(ADS_META_REQUIRES_CONTEXT == (1u << 0), "ADS_META_REQUIRES_CONTEX
 
 /* Plugin ABI v1 enums */
 _Static_assert(ADS_ABI_V1 == 1, "ADS_ABI_V1 must be 1");
+_Static_assert(ADS_ABI_MINOR_V1_1 == 1, "ADS_ABI_MINOR_V1_1 must be 1");
 _Static_assert(ADS_PLUGIN_KIND_VALIDATOR == 1, "ADS_PLUGIN_KIND_VALIDATOR must be 1");
 _Static_assert(ADS_PLUGIN_KIND_ANALYZER == 2, "ADS_PLUGIN_KIND_ANALYZER must be 2");
 _Static_assert(ADS_PLUGIN_KIND_ENGINE == 3, "ADS_PLUGIN_KIND_ENGINE must be 3");
@@ -95,6 +96,16 @@ _Static_assert(sizeof(ads_slice_t) >= sizeof(const uint8_t*) + sizeof(size_t), "
 _Static_assert(sizeof(ads_pubkey_t) == 32, "ads_pubkey_t must be 32 bytes");
 _Static_assert(ADS_PLUGIN_MIN_V1_STRUCT_SIZE == sizeof(ads_plugin_descriptor_v1_t), "ADS_PLUGIN_MIN_V1_STRUCT_SIZE mismatch");
 _Static_assert(ADS_VALIDATOR_OPS_MIN_V1_STRUCT_SIZE == sizeof(ads_validator_ops_v1_t), "ADS_VALIDATOR_OPS_MIN_V1_STRUCT_SIZE mismatch");
+_Static_assert(ADS_ANALYZER_OPS_MIN_V1_STRUCT_SIZE == sizeof(ads_analyzer_ops_v1_t), "ADS_ANALYZER_OPS_MIN_V1_STRUCT_SIZE mismatch");
+_Static_assert(ADS_ENGINE_OPS_MIN_V1_STRUCT_SIZE == sizeof(ads_engine_ops_v1_t), "ADS_ENGINE_OPS_MIN_V1_STRUCT_SIZE mismatch");
+_Static_assert(ADS_EXTRACTOR_OPS_MIN_V1_STRUCT_SIZE == sizeof(ads_extractor_ops_v1_t), "ADS_EXTRACTOR_OPS_MIN_V1_STRUCT_SIZE mismatch");
+_Static_assert(ADS_CONNECTOR_OPS_MIN_V1_STRUCT_SIZE == sizeof(ads_connector_ops_v1_t), "ADS_CONNECTOR_OPS_MIN_V1_STRUCT_SIZE mismatch");
+_Static_assert(ADS_EXPORTER_OPS_MIN_V1_STRUCT_SIZE == sizeof(ads_exporter_ops_v1_t), "ADS_EXPORTER_OPS_MIN_V1_STRUCT_SIZE mismatch");
+_Static_assert(offsetof(ads_analyzer_ops_v1_t, struct_size) == 0, "ads_analyzer_ops_v1_t.struct_size must be at offset 0");
+_Static_assert(offsetof(ads_engine_ops_v1_t, struct_size) == 0, "ads_engine_ops_v1_t.struct_size must be at offset 0");
+_Static_assert(offsetof(ads_extractor_ops_v1_t, struct_size) == 0, "ads_extractor_ops_v1_t.struct_size must be at offset 0");
+_Static_assert(offsetof(ads_connector_ops_v1_t, struct_size) == 0, "ads_connector_ops_v1_t.struct_size must be at offset 0");
+_Static_assert(offsetof(ads_exporter_ops_v1_t, struct_size) == 0, "ads_exporter_ops_v1_t.struct_size must be at offset 0");
 _Static_assert(offsetof(ads_detector_meta_t, struct_size) == 0, "ads_detector_meta_t.struct_size must be at offset 0");
 _Static_assert(offsetof(ads_detector_meta_t, jurisdiction_utf8) + sizeof(ads_slice_t) == sizeof(ads_detector_meta_t), "ads_detector_meta_t layout mismatch");
 _Static_assert(offsetof(ads_user_signature_t, struct_size) == 0, "ads_user_signature_t.struct_size must be at offset 0");

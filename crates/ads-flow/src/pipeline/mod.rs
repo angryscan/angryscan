@@ -1,5 +1,6 @@
 //! Two-pool deadlock-free streaming execution pipeline (`io_threads` + fixed CPU workers).
 
+mod child_spill;
 pub mod config;
 pub mod context;
 pub mod emitter;
@@ -183,24 +184,40 @@ fn should_skip_incremental(
     if !fp_matches {
         return false;
     }
-    let Some(mtime_ns) = current_fp.mtime_ns else {
-        return false;
-    };
-    if mtime_ns == 0 {
-        return false;
+    match current_fp.mtime_ns {
+        None | Some(0) => {
+            let is_local_fs =
+                object.source_id == crate::fs::FS_SOURCE_ID || object.uri.starts_with("file://");
+            // Local filesystems store `dev:ino` in `etag_or_inode`, which stays constant across
+            // in-place overwrites of the same size; trust `etag_or_inode` without mtime only for
+            // non-FS sources, while `content_sha256` remains valid for all sources.
+            let has_nonempty_etag = !is_local_fs
+                && current_fp
+                    .etag_or_inode
+                    .as_deref()
+                    .is_some_and(|s| !s.is_empty());
+            let has_matching_sha256 = matches!(
+                (
+                    &current_fp.content_sha256,
+                    &entry.source_fingerprint.content_sha256,
+                ),
+                (Some(a), Some(b)) if a == b
+            );
+            if !has_nonempty_etag && !has_matching_sha256 {
+                return false;
+            }
+        }
+        Some(mtime_ns) => {
+            let cutoff_ns = baseline
+                .baseline_started_at_ns
+                .saturating_sub(RACY_CLEAN_WINDOW_NS);
+            if i128::from(mtime_ns) >= i128::from(cutoff_ns) {
+                return false;
+            }
+        }
     }
-    let cutoff_ns = baseline
-        .baseline_started_at_ns
-        .saturating_sub(RACY_CLEAN_WINDOW_NS);
-    if i128::from(mtime_ns) >= i128::from(cutoff_ns) {
-        return false;
-    }
-    if matches!(config.read_plan, ReadPlan::Full)
-        && entry.object_flags.contains(ObjectFlags::FAST_SCANNED)
-    {
-        return false;
-    }
-    true
+    !(matches!(config.read_plan, ReadPlan::Full)
+        && entry.object_flags.contains(ObjectFlags::FAST_SCANNED))
 }
 
 fn classify_discovered_object(

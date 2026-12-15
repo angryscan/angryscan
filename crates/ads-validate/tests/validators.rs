@@ -1889,3 +1889,43 @@ fn after_last_selector_numeric_calendar_and_bytes() {
         Verdict::Pass
     );
 }
+
+#[test]
+fn custom_validator_fault_summary_default_and_ref_delegation() {
+    struct SummaryValidator;
+
+    impl CustomValidator for SummaryValidator {
+        fn validate_batch(
+            &self,
+            _plugin_id: &str,
+            _detector_key: &str,
+            _candidates: &[&[u8]],
+            out_verdicts: &mut [Verdict],
+        ) {
+            out_verdicts.fill(Verdict::Unknown);
+        }
+
+        fn fault_summary(&self, plugin_id: &str) -> Option<ads_types::PluginFaultSummary> {
+            (plugin_id == "val.err").then(|| ads_types::PluginFaultSummary {
+                plugin_id: String::from("val.err"),
+                fault_count: 2,
+                disabled_faulted: true,
+                last_error: Some(String::from("boom")),
+            })
+        }
+    }
+
+    assert!(NoopCustomValidator.fault_summary("any").is_none());
+
+    let val = SummaryValidator;
+    let dyn_ref: &dyn CustomValidator = &val;
+    let ref_of_ref: &&dyn CustomValidator = &dyn_ref;
+    assert!(ref_of_ref.fault_summary("other").is_none());
+    let summary = ref_of_ref
+        .fault_summary("val.err")
+        .expect("ref blanket impl must delegate fault_summary");
+    assert_eq!(summary.plugin_id, "val.err");
+    assert_eq!(summary.fault_count, 2);
+    assert!(summary.disabled_faulted);
+    assert_eq!(summary.last_error.as_deref(), Some("boom"));
+}

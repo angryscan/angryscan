@@ -4,8 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use ads_config::{ScanProfileConfig, UserSignatureConfig};
-use ads_detect::{DetectionPlan, PlanOptions, ScanProfile, UserSigBoundary, UserSignature};
+use ads_config::{ScanProfileConfig, UserRegexConfig, UserSignatureConfig};
+use ads_detect::{
+    CompiledUserRegex, DetectionPlan, PlanOptions, ScanProfile, UserRegexRule, UserSigBoundary,
+    UserSignature,
+};
 use ads_pack::{MaskConfig, OverlayResolver, Pack, PackSourceKind, ResolvedDetector};
 use ads_store::DetectorManifestEntry;
 use ads_types::{DetectorId, NORMALIZER_VERSION_V1, Normalizer};
@@ -16,7 +19,8 @@ use crate::error::AppError;
 const PLAN_FINGERPRINT_DOMAIN: &[u8] = b"ads.v1.plan_fingerprint\0";
 
 /// Converts a [`ScanProfileConfig`] into [`PlanOptions`] for [`DetectionPlan`] compilation,
-/// filtering `user_signatures` by `disabled_categories` (`"user_signature"`) and `min_severity`.
+/// filtering `user_signatures` by `disabled_categories` (`"user_signature"`) and `min_severity`,
+/// and `user_regexes` by `disabled_categories` (`"user_regex"`) and `min_severity`.
 ///
 /// Note: pack detector exclusions for `disabled_categories` and `min_severity` require inspecting
 /// the loaded packs via [`plan_options_for_sources`].
@@ -36,12 +40,27 @@ pub fn plan_options_from_profile(profile: &ScanProfileConfig) -> PlanOptions {
             .map(UserSignatureConfig::to_user_signature)
             .collect()
     };
+    let user_regexes_disabled = profile
+        .disabled_categories
+        .iter()
+        .any(|c| c == "user_regex");
+    let user_regexes = if user_regexes_disabled {
+        Vec::new()
+    } else {
+        profile
+            .user_regexes
+            .iter()
+            .filter(|rule| profile.min_severity.is_none_or(|min| rule.severity >= min))
+            .map(UserRegexConfig::to_user_regex_rule)
+            .collect()
+    };
     PlanOptions {
         include_keys: profile.enabled_detectors.clone(),
         exclude_keys: profile.disabled_detectors.clone(),
         include_categories: profile.enabled_categories.clone(),
         include_jurisdictions: profile.enabled_jurisdictions.clone(),
         user_signatures,
+        user_regexes,
     }
 }
 
@@ -79,7 +98,9 @@ pub fn plan_options_for_sources(
 /// Builds the [`DetectorManifestEntry`] snapshot persisted in `ScanMeta` for a compiled [`DetectionPlan`].
 #[must_use]
 pub fn detector_manifest_from_plan(plan: &DetectionPlan) -> Vec<DetectorManifestEntry> {
-    let mut entries = Vec::with_capacity(plan.detectors().len() + plan.user_signatures().len());
+    let mut entries = Vec::with_capacity(
+        plan.detectors().len() + plan.user_signatures().len() + plan.user_regexes().len(),
+    );
 
     for resolved in plan.detectors() {
         let det = &resolved.detector;
@@ -110,6 +131,21 @@ pub fn detector_manifest_from_plan(plan: &DetectionPlan) -> Vec<DetectorManifest
             severity: sig.severity,
             jurisdiction: None,
             normalizer,
+            normalizer_version: NORMALIZER_VERSION_V1,
+        });
+    }
+
+    for compiled in plan.user_regexes() {
+        let Some(detector_id) = plan.find_detector(&compiled.rule.key) else {
+            continue;
+        };
+        entries.push(DetectorManifestEntry {
+            detector_id,
+            key: compiled.rule.key.clone(),
+            category: String::from("user_regex"),
+            severity: compiled.rule.severity,
+            jurisdiction: None,
+            normalizer: compiled.normalizer(),
             normalizer_version: NORMALIZER_VERSION_V1,
         });
     }
@@ -242,6 +278,25 @@ fn compute_plan_fingerprint_internal(
         hash_user_signature(&mut hasher, sig);
     }
 
+    // 6. Canonical sorted user regexes (hashed with explicit discriminant byte only when non-empty
+    //    so profiles with empty `user_regexes` remain bit-for-bit identical to `m2-5a`).
+    if !plan.user_regexes().is_empty() || !options.user_regexes.is_empty() {
+        hash_u8(&mut hasher, 1);
+        let mut plan_regexes: Vec<&CompiledUserRegex> = plan.user_regexes().iter().collect();
+        plan_regexes.sort_by(|a, b| a.rule.key.cmp(&b.rule.key));
+        hash_usize(&mut hasher, plan_regexes.len());
+        for compiled in plan_regexes {
+            hash_user_regex_rule(&mut hasher, &compiled.rule);
+        }
+
+        let mut opt_regexes: Vec<&UserRegexRule> = options.user_regexes.iter().collect();
+        opt_regexes.sort_by(|a, b| a.key.cmp(&b.key));
+        hash_usize(&mut hasher, opt_regexes.len());
+        for rule in opt_regexes {
+            hash_user_regex_rule(&mut hasher, rule);
+        }
+    }
+
     hasher.finalize().into()
 }
 
@@ -320,6 +375,10 @@ fn hash_scoring(hasher: &mut Sha256, scoring: &ads_pack::ScoringConfig) {
         }
         None => hash_u8(hasher, 0),
     }
+    if (scoring.external_llr_weight - 1.0).abs() > f64::EPSILON {
+        hash_u8(hasher, 1);
+        hash_f64(hasher, scoring.external_llr_weight);
+    }
 }
 
 fn hash_weight_map(hasher: &mut Sha256, map: &BTreeMap<String, f64>) {
@@ -344,6 +403,22 @@ fn hash_user_signature(hasher: &mut Sha256, sig: &UserSignature) {
     );
     hash_bool(hasher, sig.case_insensitive);
     hash_mask_config(hasher, &sig.mask_default);
+}
+
+fn hash_user_regex_rule(hasher: &mut Sha256, rule: &UserRegexRule) {
+    hash_str(hasher, &rule.key);
+    hash_str(hasher, &rule.pattern);
+    hash_u16(hasher, rule.severity.as_u16());
+    hash_u8(
+        hasher,
+        match rule.boundary_mode {
+            UserSigBoundary::Substring => 0,
+            UserSigBoundary::WordPrefix => 1,
+            UserSigBoundary::WholeWord => 2,
+        },
+    );
+    hash_bool(hasher, rule.case_insensitive);
+    hash_mask_config(hasher, &rule.mask_default);
 }
 
 fn hash_mask_config(hasher: &mut Sha256, mask: &MaskConfig) {
@@ -415,4 +490,37 @@ pub(crate) fn resolve_detector_key<'a>(
         return entry.key.as_str();
     }
     plan.detector_key(detector_id).unwrap_or("")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_user_regexes_preserves_exact_m2_5a_fingerprint_bytes() {
+        let profile = ScanProfileConfig::default();
+        let options = plan_options_from_profile(&profile);
+        let plan = DetectionPlan::from_sources_with_options(Vec::new(), &BTreeSet::new(), &options)
+            .expect("empty plan");
+
+        let actual = compute_profile_plan_fingerprint(&plan, &options, &profile);
+
+        // Exact m2-5a preimage without any user_regexes discriminant byte.
+        let mut legacy_hasher = Sha256::new();
+        legacy_hasher.update(PLAN_FINGERPRINT_DOMAIN);
+        hash_u8(&mut legacy_hasher, 0); // Balanced
+        hash_usize(&mut legacy_hasher, 0); // active_packs
+        hash_usize(&mut legacy_hasher, 0); // detectors
+        hash_usize(&mut legacy_hasher, 0); // include_keys
+        hash_usize(&mut legacy_hasher, 0); // exclude_keys
+        hash_usize(&mut legacy_hasher, 0); // include_categories
+        hash_usize(&mut legacy_hasher, 0); // include_jurisdictions
+        hash_usize(&mut legacy_hasher, 0); // disabled_categories
+        hash_u8(&mut legacy_hasher, 0); // min_severity = None
+        hash_usize(&mut legacy_hasher, 0); // plan user_signatures
+        hash_usize(&mut legacy_hasher, 0); // options user_signatures
+        let expected_legacy: [u8; 32] = legacy_hasher.finalize().into();
+
+        assert_eq!(actual, expected_legacy);
+    }
 }

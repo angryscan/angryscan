@@ -89,6 +89,7 @@ fn build_test_pack() -> Arc<Pack> {
         field_token_weights: BTreeMap::new(),
         peer_detector_weights: BTreeMap::new(),
         high_recall_threshold: None,
+        external_llr_weight: 1.0,
     };
 
     let email_det = cbor!({
@@ -556,6 +557,7 @@ fn cp1251_koi8r_win1252_text_exact_file_byte_range_and_reveal() {
         let reveal = OnDemandReveal::reveal(
             &RevealRequest {
                 file_path: path,
+                source_uri: None,
                 locator: &finding.locator,
                 detector_key: &finding.detector_key,
                 key_id,
@@ -673,6 +675,7 @@ fn cp1251_koi8r_csv_exact_file_byte_range_reveal_and_escaped_quotes_preserved() 
                 let reveal = OnDemandReveal::reveal(
                     &RevealRequest {
                         file_path: &cp1251_path,
+                        source_uri: None,
                         locator: &finding.locator,
                         detector_key: &finding.detector_key,
                         key_id,
@@ -789,6 +792,7 @@ fn utf16le_and_utf16be_with_bom_produce_exact_file_byte_range() {
             let reveal_explicit = OnDemandReveal::reveal(
                 &RevealRequest {
                     file_path: &le_path,
+                    source_uri: None,
                     locator: &finding.locator,
                     detector_key: &finding.detector_key,
                     key_id,
@@ -809,6 +813,7 @@ fn utf16le_and_utf16be_with_bom_produce_exact_file_byte_range() {
             let reveal_bom = OnDemandReveal::reveal(
                 &RevealRequest {
                     file_path: &le_path,
+                    source_uri: None,
                     locator: &finding.locator,
                     detector_key: &finding.detector_key,
                     key_id,
@@ -840,6 +845,7 @@ fn utf16le_and_utf16be_with_bom_produce_exact_file_byte_range() {
             let reveal_be = OnDemandReveal::reveal(
                 &RevealRequest {
                     file_path: &be_path,
+                    source_uri: None,
                     locator: &finding.locator,
                     detector_key: &finding.detector_key,
                     key_id,
@@ -904,6 +910,7 @@ fn case_insensitive_user_signature_deduplicates_and_reveals_verified() {
         let reveal = OnDemandReveal::reveal(
             &RevealRequest {
                 file_path: &text_path,
+                source_uri: None,
                 locator: &finding.locator,
                 detector_key: &finding.detector_key,
                 key_id,

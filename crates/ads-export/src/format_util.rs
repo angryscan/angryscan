@@ -349,6 +349,23 @@ pub(crate) fn write_sarif_stream_prefix<W: Write>(
     Ok(())
 }
 
+fn format_db_record_label(
+    schema: Option<&str>,
+    table: &str,
+    row_locator: &str,
+    column: &str,
+    byte_range: Option<(u64, u64)>,
+) -> String {
+    let qualified = match schema {
+        Some(s) if !s.is_empty() => format!("{s}.{table}.{column}"),
+        _ => format!("{table}.{column}"),
+    };
+    match byte_range {
+        Some((start, end)) => format!("{qualified}#{row_locator}[{start}..{end}]"),
+        None => format!("{qualified}#{row_locator}"),
+    }
+}
+
 fn format_segment(segment: &LocatorSegment) -> String {
     match segment {
         LocatorSegment::FileByteRange { start, end } => format!("bytes {start}..{end}"),
@@ -364,6 +381,13 @@ fn format_segment(segment: &LocatorSegment) -> String {
             pk_hash[0], pk_hash[1], pk_hash[2], pk_hash[3]
         ),
         LocatorSegment::JsonPath { path } => format!("json:{path}"),
+        LocatorSegment::DbRecord {
+            schema,
+            table,
+            row_locator,
+            column,
+            byte_range,
+        } => format_db_record_label(schema.as_deref(), table, row_locator, column, *byte_range),
     }
 }
 
@@ -422,6 +446,16 @@ pub fn locator_to_sarif_location(locator: &Locator) -> SarifLocation {
                 "db-cell",
             ),
             LocatorSegment::JsonPath { path } => (path.clone(), "json-path"),
+            LocatorSegment::DbRecord {
+                schema,
+                table,
+                row_locator,
+                column,
+                byte_range,
+            } => (
+                format_db_record_label(schema.as_deref(), table, row_locator, column, *byte_range),
+                "db-record",
+            ),
         };
 
         if !fqn.is_empty() {

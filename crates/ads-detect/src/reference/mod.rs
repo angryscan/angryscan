@@ -23,7 +23,8 @@ use ads_types::{DetectorId, FindingFlags, split_utf8_overlap_windows};
 use ads_validate::{CustomValidator, ValidatorStrength, Verdict, validate_chain};
 
 use crate::contracts::{
-    Engine, PlanOptions, Program, RecordField, ScanOutput, ScanProfile, Scratch, UserSignature,
+    CompiledUserRegex, Engine, PlanOptions, Program, RecordField, ScanOutput, ScanProfile, Scratch,
+    UserSignature,
 };
 use crate::error::{DetectError, ScratchBudget};
 use crate::plan_common::{
@@ -146,6 +147,21 @@ impl ReferencePlan {
     #[must_use]
     pub fn user_signatures(&self) -> &[UserSignature] {
         &self.inner.inputs.user_signatures
+    }
+
+    /// Returns the [`CompiledUserRegex`] for `id`, if `id` corresponds to a user regex rule.
+    #[must_use]
+    pub fn user_regex(&self, id: DetectorId) -> Option<&CompiledUserRegex> {
+        let base = self.inner.inputs.detectors.len() + self.inner.inputs.user_signatures.len();
+        id.as_usize()
+            .checked_sub(base)
+            .and_then(|offset| self.inner.inputs.user_regexes.get(offset))
+    }
+
+    /// Returns all dynamic [`CompiledUserRegex`] rules registered in this plan.
+    #[must_use]
+    pub fn user_regexes(&self) -> &[CompiledUserRegex] {
+        &self.inner.inputs.user_regexes
     }
 
     /// Returns diagnostics recorded during overlay/capability resolution.
@@ -659,7 +675,8 @@ where
         }
     }
 
-    collect_user_signature_candidates(inputs, win, &mut on_candidate)
+    collect_user_signature_candidates(inputs, win, &mut on_candidate)?;
+    collect_user_regex_candidates(inputs, win, &mut on_candidate)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -732,6 +749,7 @@ fn score_and_validate_ref(
         },
         logit_base,
         passes_phase1,
+        rejected: false,
     })
 }
 
@@ -782,6 +800,43 @@ where
                 },
                 logit_base: f64::INFINITY,
                 passes_phase1: true,
+                rejected: false,
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn collect_user_regex_candidates<F>(
+    inputs: &ResolvedPlanInputs,
+    win: &RefWindow<'_>,
+    on_candidate: &mut F,
+) -> Result<(), DetectError>
+where
+    F: FnMut(PhaseCandidate) -> Result<(), DetectError>,
+{
+    let regex_base = inputs.detectors.len() + inputs.user_signatures.len();
+    for (offset, compiled) in inputs.user_regexes.iter().enumerate() {
+        let id = DetectorId(u16::try_from(regex_base + offset).unwrap_or(DetectorId::MAX_ID));
+        for span in compiled.pattern.find_overlapping_matches(win.text) {
+            if !passes_ownership_and_boundary(win, &compiled.boundary, span.start, span.end) {
+                continue;
+            }
+            on_candidate(PhaseCandidate {
+                candidate: Candidate {
+                    detector_id: id,
+                    severity: compiled.rule.severity,
+                    field_index: win.field_index,
+                    flags: FindingFlags::EMPTY,
+                    strength: ValidatorStrength::None,
+                    start: win.offset + span.start,
+                    end: win.offset + span.end,
+                    confidence: 1.0,
+                    confidence_bp: 10_000,
+                },
+                logit_base: f64::INFINITY,
+                passes_phase1: true,
+                rejected: false,
             })?;
         }
     }

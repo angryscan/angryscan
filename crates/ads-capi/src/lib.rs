@@ -51,9 +51,9 @@ fn map_detect_error(err: &DetectError) -> FfiError {
         DetectError::ScratchLimitExceeded { .. } => {
             FfiError::new(ADS_ERR_RESOURCE_LIMIT, err.to_string())
         }
-        DetectError::PlanMismatch { .. } | DetectError::InvalidArgument(_) => {
-            FfiError::invalid_arg(err.to_string())
-        }
+        DetectError::PlanMismatch { .. }
+        | DetectError::InvalidArgument(_)
+        | DetectError::InvalidPattern { .. } => FfiError::invalid_arg(err.to_string()),
         DetectError::UnsupportedCapability(_) => {
             FfiError::new(ADS_ERR_UNSUPPORTED_DIALECT, err.to_string())
         }
@@ -316,6 +316,7 @@ unsafe fn parse_plan_options(options: *const ads_plan_options_t) -> Result<PlanO
         include_categories,
         include_jurisdictions,
         user_signatures,
+        user_regexes: Vec::new(),
     })
 }
 

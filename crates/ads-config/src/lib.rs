@@ -25,8 +25,8 @@ pub use l10n::{EN_FTL, FluentArgs, Localizer, RU_FTL, resolve_locale};
 pub use model::{
     CONFIG_SCHEMA_VERSION, ConnectionConfig, DEFAULT_SCAN_PROFILE_ID, JobConfig,
     KeyProviderSetting, MemoryProfileSetting, ReadPlanSetting, ScanProfileConfig,
-    ScanProfileSetting, TrustConfig, UserSigBoundarySetting, UserSignatureConfig, WorkspaceConfig,
-    validate_config, validate_connection_config, validate_trust_config,
+    ScanProfileSetting, TrustConfig, UserRegexConfig, UserSigBoundarySetting, UserSignatureConfig,
+    WorkspaceConfig, validate_config, validate_connection_config, validate_trust_config,
 };
 pub use packs::{
     LoadedPacks, PackDiscoveryOptions, PackDiscoveryOrigin, PackLoadWarning, build_trust_store,

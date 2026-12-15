@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ads_extract::default_mask_dispatcher_with_governor;
 use ads_mask::MaskConfig;
-use ads_reveal::{DetectionPlanCatalog, MaskItem, MaskOptions, MaskOutcome};
+use ads_reveal::{DetectionPlanCatalog, MaskItem, MaskOptions, MaskOutcome, is_non_file_uri};
 use ads_sink::{FindingRecord, ObjectStatus};
 use ads_store::{RemediationEvent, ScanMeta, ScanStore};
 use ads_types::{ObjectFlags, Severity};
@@ -110,6 +110,13 @@ impl fmt::Debug for MaskRequestOptions<'_> {
 pub enum MaskObjectDisposition {
     /// No matching findings existed for this object after filtering.
     NoMatches,
+    /// Source URI scheme is not `file://` and cannot be masked on the local filesystem.
+    UnsupportedSource {
+        /// Canonical source URI that was skipped.
+        uri: String,
+        /// Human-readable reason why masking was skipped.
+        reason: String,
+    },
     /// Transactional masking ran (or verified in `DryRun`) and returned `outcome`.
     Processed(MaskOutcome),
 }
@@ -121,11 +128,11 @@ pub struct MaskObjectResult {
     pub object_id: u64,
     /// Canonical source URI from the scan.
     pub source_uri: String,
-    /// Resolved local source filesystem path.
+    /// Resolved local source filesystem path (empty when `UnsupportedSource`).
     pub source_path: PathBuf,
     /// Planned destination path (`Some(...)` in `Out` mode, `None` in `DryRun` / `InPlace`).
     pub output_path: Option<PathBuf>,
-    /// Masking disposition (`NoMatches` or `Processed(MaskOutcome)`).
+    /// Masking disposition (`NoMatches`, `UnsupportedSource`, or `Processed(MaskOutcome)`).
     pub disposition: MaskObjectDisposition,
     /// Whether `ScanStore::append_remediation_event` was written (`true` strictly for `InPlace` + `Masked`).
     pub remediation_recorded: bool,
@@ -148,6 +155,8 @@ pub struct MaskScanReport {
     pub no_match_objects: usize,
     /// Count of objects that returned any non-`Masked` abort/error `MaskOutcome`.
     pub aborted_objects: usize,
+    /// Count of non-`file://` objects marked as [`MaskObjectDisposition::UnsupportedSource`].
+    pub unsupported_sources: usize,
     /// Count of `RemediationEvent`s appended to `ledger/wal.seg`.
     pub remediation_events_recorded: usize,
 }
@@ -292,6 +301,19 @@ impl<'a> MaskService<'a> {
                 scan_ulid: scan_ulid.to_owned(),
                 object_id,
             })?;
+        if is_non_file_uri(&summary.uri) {
+            return Ok(MaskObjectResult {
+                object_id,
+                source_uri: summary.uri.clone(),
+                source_path: PathBuf::new(),
+                output_path: None,
+                disposition: MaskObjectDisposition::UnsupportedSource {
+                    uri: summary.uri,
+                    reason: String::from("masking is only supported for local file:// sources"),
+                },
+                remediation_recorded: false,
+            });
+        }
         let source_path = parse_file_uri_to_path(&summary.uri)?;
         let findings = store.read_object_findings(object_id)?;
         let plan = self.workspace.plan();
@@ -379,6 +401,7 @@ impl<'a> MaskService<'a> {
         let mut total_replaced = 0usize;
         let mut no_match_objects = 0usize;
         let mut aborted_objects = 0usize;
+        let mut unsupported_sources = 0usize;
         let mut remediation_events_recorded = 0usize;
 
         for object_id in affected_ids {
@@ -398,6 +421,9 @@ impl<'a> MaskService<'a> {
             match &obj_res.disposition {
                 MaskObjectDisposition::NoMatches => {
                     no_match_objects += 1;
+                }
+                MaskObjectDisposition::UnsupportedSource { .. } => {
+                    unsupported_sources += 1;
                 }
                 MaskObjectDisposition::Processed(MaskOutcome::Masked {
                     replaced_count, ..
@@ -423,6 +449,7 @@ impl<'a> MaskService<'a> {
             total_replaced,
             no_match_objects,
             aborted_objects,
+            unsupported_sources,
             remediation_events_recorded,
         })
     }
@@ -447,6 +474,19 @@ impl<'a> MaskService<'a> {
                 scan_ulid: scan_ulid.to_owned(),
                 object_id,
             })?;
+        if is_non_file_uri(&summary.uri) {
+            return Ok(MaskObjectResult {
+                object_id: summary.object_id,
+                source_uri: summary.uri.clone(),
+                source_path: PathBuf::new(),
+                output_path: None,
+                disposition: MaskObjectDisposition::UnsupportedSource {
+                    uri: summary.uri,
+                    reason: String::from("masking is only supported for local file:// sources"),
+                },
+                remediation_recorded: false,
+            });
+        }
         let source_path = parse_file_uri_to_path(&summary.uri)?;
         let findings = store.read_object_findings(object_id)?;
         let items = build_mask_items_with_filters(
@@ -519,6 +559,9 @@ impl<'a> MaskService<'a> {
                         scan_ulid: scan_ulid.to_owned(),
                         object_id,
                     })?;
+            if is_non_file_uri(&summary.uri) {
+                continue;
+            }
             let source_path = parse_file_uri_to_path(&summary.uri)?;
             let has_matches = if has_finding_filters {
                 let findings = store.read_object_findings(object_id)?;
@@ -646,9 +689,15 @@ fn execute_mask_batch(
         }
     };
 
+    let custom_validator = options.custom_validator.or_else(|| {
+        workspace
+            .custom_validator()
+            .map(|v| &**v as &dyn CustomValidator)
+    });
+
     let mask_opts = MaskOptions {
         object_flags,
-        custom_validator: options.custom_validator,
+        custom_validator,
         before_commit: None,
         streaming_chunk_bytes: None,
         streaming_mask_threshold_bytes: None,
@@ -833,6 +882,7 @@ fn resolve_effective_mask_config(
                     plan.detector(det_id)
                         .map(|d| d.detector.mask_default)
                         .or_else(|| plan.user_signature(det_id).map(|s| s.mask_default))
+                        .or_else(|| plan.user_regex(det_id).map(|r| r.rule.mask_default))
                 })
                 .unwrap_or_default();
             cfg.mask_char = ch;

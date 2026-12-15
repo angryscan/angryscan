@@ -154,6 +154,7 @@ fn default_test_scoring() -> ScoringConfig {
         field_token_weights: BTreeMap::new(),
         peer_detector_weights: BTreeMap::new(),
         high_recall_threshold: None,
+        external_llr_weight: 1.0,
     }
 }
 
@@ -1818,6 +1819,7 @@ fn include_raw_values_and_reveal_on_export_across_all_five_formats() {
                     keys: &empty_keys,
                     resolver: &resolver,
                     custom_validator: None,
+                    source_provider: None,
                 }),
                 localizer: localizer_en.clone(),
                 packs: &packs,
@@ -1833,6 +1835,7 @@ fn include_raw_values_and_reveal_on_export_across_all_five_formats() {
         keys: &valid_key,
         resolver: &resolver,
         custom_validator: None,
+        source_provider: None,
     };
 
     for locale in ["en", "ru"] {

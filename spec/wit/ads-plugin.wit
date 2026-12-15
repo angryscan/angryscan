@@ -1,6 +1,6 @@
-package ads:plugin@1.0.0;
+package ads:plugin@1.1.0;
 
-/// Shared types for ADS Plugin ABI v1 (WASM Component Model).
+/// Shared types for ADS Plugin ABI v1.1 (WASM Component Model).
 interface types {
     /// Validation outcome for a candidate span.
     enum verdict {
@@ -30,6 +30,102 @@ interface types {
         start: u32,
         end: u32,
         confidence-bp: u16,
+        external-llr: option<f64>,
+    }
+
+    /// Format detection metadata supplied to `extractor.probe`.
+    record probe-info {
+        head: list<u8>,
+        tail: option<list<u8>>,
+        file-name: option<string>,
+        extension: option<string>,
+        mime-hint: option<string>,
+        total-len: option<u64>,
+    }
+
+    /// Format probe response returned by `extractor.probe`.
+    record probe-result {
+        supported: bool,
+        confidence: u8,
+    }
+
+    /// Byte range `[start, end)` within a file or stream.
+    record file-byte-range-dto {
+        start: u64,
+        end: u64,
+    }
+
+    /// Cell coordinate inside a spreadsheet worksheet.
+    record spreadsheet-cell-dto {
+        sheet: string,
+        row: u32,
+        col: u32,
+    }
+
+    /// Column cell within a database row identified by primary-key hash.
+    record db-cell-dto {
+        table: string,
+        pk-hash: list<u8>,
+        column: string,
+    }
+
+    /// Structured database/NoSQL record cell locator with optional byte range.
+    record db-record-dto {
+        schema: option<string>,
+        table: string,
+        row-locator: string,
+        column: string,
+        byte-range: option<file-byte-range-dto>,
+    }
+
+    /// Single step inside a hierarchical locator chain.
+    variant locator-segment-dto {
+        file-byte-range(file-byte-range-dto),
+        archive-entry(string),
+        document-page(u32),
+        spreadsheet-cell(spreadsheet-cell-dto),
+        db-cell(db-cell-dto),
+        json-path(string),
+        db-record(db-record-dto),
+    }
+
+    /// Metadata describing a nested child stream extracted from a container.
+    record child-stream-meta {
+        entry-path: string,
+        known-len: option<u64>,
+        locator: locator-segment-dto,
+        mime-hint: option<string>,
+    }
+
+    /// Nested child stream chunk emitted via `extractor-event`.
+    record child-stream-chunk {
+        meta: child-stream-meta,
+        data: list<u8>,
+    }
+
+    /// Owned named record field emitted inside a record batch.
+    record record-field-dto {
+        name: string,
+        value: string,
+        locator-segments: list<locator-segment-dto>,
+    }
+
+    /// Cooperative escalation details emitted by an extractor.
+    record escalate-info {
+        reason: string,
+        detail: string,
+    }
+
+    /// Streaming extraction event returned by `extractor.next-event`.
+    variant extractor-event {
+        chunk(list<u8>),
+        locator-push(locator-segment-dto),
+        locator-pop,
+        child-stream(child-stream-chunk),
+        record-batch(list<record-field-dto>),
+        escalate(escalate-info),
+        skipped(string),
+        progress(u64),
     }
 
     /// Structured plugin error reported to the host supervisor.
@@ -47,12 +143,15 @@ interface lifecycle {
     configure: func(config-json: string) -> result<_, plugin-error>;
 }
 
-/// Host-provided sequential source stream reader for extractors.
+/// Host-provided sequential and random-access source stream reader for extractors.
 interface host-source {
     use types.{plugin-error};
 
     /// Read up to `max-bytes` from `source-id`. Returns `none` at EOF.
     read: func(source-id: u64, max-bytes: u32) -> result<option<list<u8>>, plugin-error>;
+
+    /// Read up to `max-bytes` from `source-id` at byte `offset`. Returns `none` at EOF.
+    read-at: func(source-id: u64, offset: u64, max-bytes: u32) -> result<option<list<u8>>, plugin-error>;
 }
 
 /// Batched candidate validator interface.
@@ -73,13 +172,19 @@ interface analyzer {
 
 /// Streaming container/format extractor interface.
 interface extractor {
-    use types.{plugin-error};
+    use types.{plugin-error, probe-info, probe-result, extractor-event};
+
+    /// Probe whether this extractor supports the object and with what confidence.
+    probe: func(info: probe-info) -> result<probe-result, plugin-error>;
 
     /// Open a stream over `source-id` with MIME type and optional size hint.
     open-stream: func(source-id: u64, mime: string, size-hint: option<u64>) -> result<u64, plugin-error>;
 
     /// Read the next extracted chunk up to `max-bytes`. Returns `none` at EOF.
     next-chunk: func(handle: u64, max-bytes: u32) -> result<option<list<u8>>, plugin-error>;
+
+    /// Read the next structured extraction event up to `max-bytes`. Returns `none` at EOF.
+    next-event: func(handle: u64, max-bytes: u32) -> result<option<extractor-event>, plugin-error>;
 
     /// Close an open stream handle.
     close-stream: func(handle: u64);

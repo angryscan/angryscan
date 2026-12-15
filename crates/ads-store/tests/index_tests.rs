@@ -2247,3 +2247,36 @@ fn export_incremental_baseline_removes_stale_entry_when_retry_has_no_fingerprint
         "readonly baseline must also omit stale entry when retry has source_fingerprint == None"
     );
 }
+
+#[test]
+fn dir_registry_strips_query_and_fragment_for_non_file_uris_only() {
+    let mut reg = DirRegistry::new();
+
+    let s3_dir = reg.record_object(
+        "s3://bucket/folder/data.parquet?versionId=7#frag/with/slashes",
+        ObjectStatus::Affected,
+        1024,
+        1,
+    );
+    reg.recompute_euler();
+
+    assert_eq!(
+        reg.get(s3_dir).expect("s3 dir").full_path,
+        "s3://bucket/folder"
+    );
+    assert!(reg.find_by_path("s3://").is_some());
+    assert!(reg.find_by_path("s3://bucket").is_some());
+    assert!(reg.find_by_path("s3://bucket/folder").is_some());
+
+    let file_dir = reg.record_object("file:///tmp/a?b#c.txt", ObjectStatus::Affected, 64, 1);
+    let file_nested_dir =
+        reg.record_object("file:///tmp/a?b#c/leaf.txt", ObjectStatus::Affected, 64, 1);
+    reg.recompute_euler();
+
+    assert_eq!(reg.get(file_dir).expect("file dir").full_path, "/tmp");
+    assert_eq!(
+        reg.get(file_nested_dir).expect("file nested dir").full_path,
+        "/tmp/a?b#c"
+    );
+    assert!(reg.find_by_path("/tmp/a?b#c").is_some());
+}

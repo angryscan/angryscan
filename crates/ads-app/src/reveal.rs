@@ -5,10 +5,9 @@ use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
-use ads_extract::FormatLocatorResolver;
 use ads_reveal::{
     ContextDisplayMode, DEFAULT_CONTEXT_RADIUS_CHARS, RevealContextOutcome, RevealContextRequest,
-    RevealContextService as CoreRevealContextService,
+    RevealContextService as CoreRevealContextService, SourceLocatorProvider, is_non_file_uri,
 };
 use ads_sink::FindingRecord;
 use ads_store::ScanStore;
@@ -28,6 +27,8 @@ pub struct RevealContextOptions<'a> {
     pub context_radius_chars: usize,
     /// Optional external plugin validator host.
     pub custom_validator: Option<&'a dyn CustomValidator>,
+    /// Optional URI-agnostic source provider overriding workspace-registered providers.
+    pub source_provider: Option<&'a dyn SourceLocatorProvider>,
 }
 
 impl Default for RevealContextOptions<'_> {
@@ -36,6 +37,7 @@ impl Default for RevealContextOptions<'_> {
             mode: ContextDisplayMode::MaskAllFindings,
             context_radius_chars: DEFAULT_CONTEXT_RADIUS_CHARS,
             custom_validator: None,
+            source_provider: None,
         }
     }
 }
@@ -46,6 +48,7 @@ impl fmt::Debug for RevealContextOptions<'_> {
             .field("mode", &self.mode)
             .field("context_radius_chars", &self.context_radius_chars)
             .field("has_custom_validator", &self.custom_validator.is_some())
+            .field("has_source_provider", &self.source_provider.is_some())
             .finish()
     }
 }
@@ -127,6 +130,52 @@ impl<'a> RevealContextService<'a> {
         Ok(self.execute_reveal_request(
             &plan,
             file_path,
+            None,
+            finding,
+            detector_key,
+            key_id,
+            encoding,
+            options,
+        ))
+    }
+
+    /// Reveals and formats context for `finding` against an arbitrary `source_uri`, routing
+    /// `file://` URIs to the local filesystem and non-`file://` URIs through
+    /// [`SourceLocatorProvider`] (returning `UnsupportedLocator` when no provider is registered,
+    /// without failing with [`AppError::InvalidFileUri`]).
+    pub fn reveal_finding_for_source(
+        &self,
+        source_uri: &str,
+        finding: &FindingRecord,
+        key_id: [u8; 32],
+        encoding: Option<String>,
+        options: &RevealContextOptions<'_>,
+    ) -> Result<RevealContextOutcome, AppError> {
+        let plan = self.workspace.plan();
+        let detector_key =
+            resolve_detector_key(&finding.detector_key, finding.detector_id, &[], &plan);
+        if detector_key.is_empty() {
+            return Ok(RevealContextOutcome::DetectorNotFound);
+        }
+
+        if is_non_file_uri(source_uri) {
+            return Ok(self.execute_reveal_request(
+                &plan,
+                Path::new(""),
+                Some(source_uri),
+                finding,
+                detector_key,
+                key_id,
+                encoding,
+                options,
+            ));
+        }
+
+        let file_path = parse_file_uri_to_path(source_uri)?;
+        Ok(self.execute_reveal_request(
+            &plan,
+            &file_path,
+            Some(source_uri),
             finding,
             detector_key,
             key_id,
@@ -159,7 +208,6 @@ impl<'a> RevealContextService<'a> {
         finding: &FindingRecord,
         options: &RevealContextOptions<'_>,
     ) -> Result<RevealContextOutcome, AppError> {
-        let file_path = parse_file_uri_to_path(&summary.uri)?;
         let plan = self.workspace.plan();
         let detector_key = resolve_detector_key(
             &finding.detector_key,
@@ -168,9 +216,24 @@ impl<'a> RevealContextService<'a> {
             &plan,
         );
 
+        if is_non_file_uri(&summary.uri) {
+            return Ok(self.execute_reveal_request(
+                &plan,
+                Path::new(""),
+                Some(summary.uri.as_str()),
+                finding,
+                detector_key,
+                meta.key_id,
+                summary.encoding.clone(),
+                options,
+            ));
+        }
+
+        let file_path = parse_file_uri_to_path(&summary.uri)?;
         Ok(self.execute_reveal_request(
             &plan,
             &file_path,
+            Some(summary.uri.as_str()),
             finding,
             detector_key,
             meta.key_id,
@@ -184,16 +247,27 @@ impl<'a> RevealContextService<'a> {
         self,
         plan: &Arc<ads_detect::DetectionPlan>,
         file_path: &Path,
+        source_uri: Option<&str>,
         finding: &FindingRecord,
         detector_key: &str,
         key_id: [u8; 32],
         encoding: Option<String>,
         options: &RevealContextOptions<'_>,
     ) -> RevealContextOutcome {
-        let service = CoreRevealContextService::new(Arc::clone(plan))
-            .with_resolver(Box::new(FormatLocatorResolver::new()));
+        let resolver = self.workspace.build_format_resolver();
+        let service =
+            CoreRevealContextService::new(Arc::clone(plan)).with_resolver(Box::new(resolver));
+        let effective_validator = options.custom_validator.or_else(|| {
+            self.workspace
+                .custom_validator()
+                .map(|v| &**v as &dyn CustomValidator)
+        });
+        let effective_provider = options
+            .source_provider
+            .or_else(|| self.workspace.composite_source_provider());
         let req = RevealContextRequest {
             file_path,
+            source_uri,
             locator: &finding.locator,
             detector_key,
             key_id,
@@ -201,8 +275,12 @@ impl<'a> RevealContextService<'a> {
             encoding,
             mode: options.mode,
             context_radius_chars: options.context_radius_chars,
-            custom_validator: options.custom_validator,
+            custom_validator: effective_validator,
         };
-        service.reveal_context(&req, self.workspace.key_registry())
+        service.reveal_context_with_provider(
+            &req,
+            self.workspace.key_registry(),
+            effective_provider,
+        )
     }
 }

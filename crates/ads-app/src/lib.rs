@@ -44,25 +44,40 @@ pub use ads_config::{
     ConfigError, ConnectionConfig, JobConfig, Localizer, PackDiscoveryOptions, PackDiscoveryOrigin,
     PackLoadWarning, SCAN_SPEC_FILE_NAME, SCAN_SPEC_SCHEMA_VERSION, ScanIndexEntry,
     ScanPackSnapshot, ScanProfileConfig, ScanSpec, ScanSpecSource, SecretRef, TrustConfig,
-    WorkspaceConfig, WorkspaceMode, WorkspacePaths, WorkspaceStore, validate_connection_config,
+    UserRegexConfig, WorkspaceConfig, WorkspaceMode, WorkspacePaths, WorkspaceStore,
+    validate_connection_config,
 };
-pub use ads_detect::{DetectionPlan, PlanOptions, ScanProfile, UserSignature};
-pub use ads_export::{ExportFormat, ExportGroupBy, StreamExportFormat, StreamingExportSink};
+pub use ads_detect::{
+    AnalyzerBackend, AnalyzerOutput, CandidateBackend, CandidateProgram, CandidateRule,
+    CandidateScratch, CompiledUserRegex, DetectionPlan, ExternalSpanSignal, PlanOptions,
+    ScanProfile, UserRegexRule, UserSignature,
+};
+pub use ads_export::{
+    ExportError, ExportFormat, ExportFormatSelector, ExportGroupBy, ExporterRegistry,
+    PostScanExportOptions, PostScanExporter, StreamExportFormat, StreamingExportSink,
+};
+pub use ads_extract::{
+    AttemptObserver, ExtractorRegistry, ExtractorTier, LocatorResolverDelegate,
+    NoopAttemptObserver, SharedSupervisorAttemptObserver,
+};
 pub use ads_flow::{FsDiscoveryConfig, STDIN_SOURCE_URI};
 pub use ads_mask::{MaskConfig, MaskStrategy};
 pub use ads_mem::{AntiBombLimits, MemoryProfile};
 pub use ads_reveal::{
-    ContextDisplayMode, InMemoryKeystoreBackend, KeyLookup, KeyProviderConfig, KeyProviderError,
-    KeyProviderWarning, KeySource, KeyStore, LedgerMasterKey, MaskOutcome, MaskWarning,
-    OsKeystoreBackend, RevealContextOutcome, RotateReport, SecretEntryMeta, SecretVaultError,
-    SpanVerifyStatus,
+    CompositeSourceLocatorProvider, ContextDisplayMode, InMemoryKeystoreBackend, KeyLookup,
+    KeyProviderConfig, KeyProviderError, KeyProviderWarning, KeySource, KeyStore, LedgerMasterKey,
+    LocalFileSourceProvider, MaskOutcome, MaskWarning, OsKeystoreBackend, RevealContextOutcome,
+    RotateReport, SecretEntryMeta, SecretVaultError, SourceLocatorProvider, SourceProviderError,
+    SourceSlice, SpanVerifyStatus,
 };
 pub use ads_sink::{
-    DiscoveryStats, FindingRecord, ObjectScanSummary, ObjectStatus, ScanLifecycleState,
-    ScanProgressSnapshot, ScanSummary, ScanTrigger, SourceCheckpoint,
+    DiscoveryStats, FindingBatch, FindingRecord, ObjectScanSummary, ObjectStatus, ResultSink,
+    ScanLifecycleState, ScanProgressSnapshot, ScanSummary, ScanTrigger, SourceCheckpoint,
+    WorkerResultWriter,
 };
 pub use ads_store::{
     DiffOptions, FacetCounts, ObjectFilter, ObjectPageRequest, ObjectPageResponse, ObjectRow,
     ObjectSort, ScanDiff, ScanMeta,
 };
 pub use ads_types::{IncludeRawValues, Locator, PluginFaultSummary, ReadPlan, Severity};
+pub use ads_validate::{CustomValidator, NoopCustomValidator, Verdict};

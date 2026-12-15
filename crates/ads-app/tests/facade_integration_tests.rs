@@ -9,20 +9,26 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ads_app::{
-    AppError, ContextDisplayMode, DiffOptions, ExportFormat, ExportGroupBy, ExportScanOptions,
-    FsDiscoveryConfig, InMemoryKeystoreBackend, MaskConfig, MaskMode, MaskObjectDisposition,
-    MaskOutcome, MaskRequestOptions, MaskWarning, MemoryProfile, ObjectPageRequest, ObjectSort,
-    PlanOptions, ResumeScanOptions, RevealContextOptions, RevealContextOutcome,
-    SCAN_SPEC_FILE_NAME, SCAN_SPEC_SCHEMA_VERSION, ScanEvent, ScanLifecycleState, ScanOutputTarget,
-    ScanProfile, ScanProfileConfig, ScanSource, ScanSpec, ScanSpecSource, ScanTrigger, ScanView,
-    Severity, SpanVerifyStatus, StallTimeoutOverride, StartScanOptions, StreamExportFormat,
-    StreamingSinkOptions, TrustConfig, UserSignature, Workspace, WorkspaceOpenOptions,
-    WorkspaceStore, compute_plan_fingerprint, compute_profile_plan_fingerprint,
-    parse_file_uri_to_path, plan_batch_output_paths, plan_options_for_sources,
-    reconcile_interrupted_scans, resolve_single_out_path, resume_scan, start_scan,
+    AnalyzerBackend, AnalyzerOutput, AppError, AttemptObserver, ContextDisplayMode, DiffOptions,
+    ExportError, ExportFormat, ExportFormatSelector, ExportGroupBy, ExportScanOptions,
+    ExporterRegistry, ExternalSpanSignal, ExtractorRegistry, ExtractorTier, FsDiscoveryConfig,
+    InMemoryKeystoreBackend, MaskConfig, MaskMode, MaskObjectDisposition, MaskOutcome,
+    MaskRequestOptions, MaskWarning, MemoryProfile, ObjectPageRequest, ObjectSort, PlanOptions,
+    PluginFaultSummary, PostScanExportOptions, PostScanExporter, ResumeScanOptions,
+    RevealContextOptions, RevealContextOutcome, SCAN_SPEC_FILE_NAME, SCAN_SPEC_SCHEMA_VERSION,
+    ScanEvent, ScanLifecycleState, ScanOutputTarget, ScanProfile, ScanProfileConfig, ScanSource,
+    ScanSpec, ScanSpecSource, ScanTrigger, ScanView, Severity, SpanVerifyStatus,
+    StallTimeoutOverride, StartScanOptions, StreamExportFormat, StreamingSinkOptions, TrustConfig,
+    UserSignature, Workspace, WorkspaceOpenOptions, WorkspaceStore, compute_plan_fingerprint,
+    compute_profile_plan_fingerprint, parse_file_uri_to_path, plan_batch_output_paths,
+    plan_options_for_sources, reconcile_interrupted_scans, resolve_single_out_path, resume_scan,
+    start_scan,
 };
 use ads_config::{KeyProviderSetting, UserSigBoundarySetting, UserSignatureConfig};
-use ads_extract::ZipWriter;
+use ads_extract::{
+    AttemptEmitter, EscalateReason, ExtractContext, ExtractError, ExtractEvent, ExtractInput,
+    ExtractOutcome, ExtractorCapabilities, FormatExtractor, ProbeInfo, ProbeMatch, ZipWriter,
+};
 use ads_flow::{DataSource, DataSourceError, DiscoveredObject, DiscoveryEvent, OpenedObject};
 use ads_pack::{
     ADSPACK_MAGIC, Pack, PackLoadLimits, PackSourceKind, TrustStore, compute_pack_key_id,
@@ -771,7 +777,7 @@ fn reveal_context_service_handles_cp1251_csv_and_literal_percent20_paths() {
                 &RevealContextOptions {
                     mode: ContextDisplayMode::MaskAllFindings,
                     context_radius_chars: 64,
-                    custom_validator: None,
+                    ..RevealContextOptions::default()
                 },
             )
             .expect("reveal MaskAllFindings");
@@ -799,7 +805,7 @@ fn reveal_context_service_handles_cp1251_csv_and_literal_percent20_paths() {
                 &RevealContextOptions {
                     mode: ContextDisplayMode::MaskTargetOnly,
                     context_radius_chars: 64,
-                    custom_validator: None,
+                    ..RevealContextOptions::default()
                 },
             )
             .expect("reveal MaskTargetOnly");
@@ -827,7 +833,7 @@ fn reveal_context_service_handles_cp1251_csv_and_literal_percent20_paths() {
                 &RevealContextOptions {
                     mode: ContextDisplayMode::Raw,
                     context_radius_chars: 64,
-                    custom_validator: None,
+                    ..RevealContextOptions::default()
                 },
             )
             .expect("reveal Raw");
@@ -3112,4 +3118,2152 @@ fn bench_key_file_toml_config_opens_workspace_without_keystore() {
     let ws = Workspace::open_with_keystore(opts, Box::new(InMemoryKeystoreBackend::new()))
         .expect("open workspace with explicit key_file");
     assert_eq!(ws.key_source(), ads_app::KeySource::ExplicitKeyFile);
+}
+
+#[test]
+fn workspace_open_options_passes_candidate_backends_through_open_and_reloads() {
+    use ads_detect::{
+        CandidateBackend, CandidateProgram, CandidateRule, DetectError, RustCandidateBackend,
+    };
+
+    struct CountingAsciiBackend {
+        claimed_keys: Mutex<Vec<String>>,
+        compile_calls: AtomicUsize,
+    }
+
+    impl CandidateBackend for CountingAsciiBackend {
+        fn backend_id(&self) -> &'static str {
+            "counting-ascii"
+        }
+
+        fn supported_capabilities(&self) -> &[&str] {
+            &[]
+        }
+
+        fn claim_rule(&self, rule: CandidateRule<'_>) -> bool {
+            match rule {
+                CandidateRule::Pack(resolved) => resolved
+                    .detector
+                    .pattern
+                    .as_linear()
+                    .is_some_and(|p| p.as_str().is_ascii() && !p.as_str().contains("\\p{")),
+                CandidateRule::UserRegex(_) => false,
+            }
+        }
+
+        fn compile(
+            &self,
+            rules: &[CandidateRule<'_>],
+        ) -> Result<Box<dyn CandidateProgram>, DetectError> {
+            self.compile_calls.fetch_add(1, Ordering::SeqCst);
+            let mut claimed = self.claimed_keys.lock().expect("lock claimed");
+            for &rule in rules {
+                claimed.push(rule.key().to_owned());
+            }
+            RustCandidateBackend::new().compile(rules)
+        }
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("ws_candidate_backends");
+    let packs_dir = ws_dir.join("packs");
+    let target_dir = tmp.path().join("scan_target");
+    fs::create_dir_all(&packs_dir).expect("mkdir packs");
+    fs::create_dir_all(&target_dir).expect("mkdir target");
+
+    let sk = signing_key(91);
+    let vk_hex = hex::encode(sk.verifying_key().as_bytes());
+    let ascii_det = cbor_detector(
+        "app.ascii_id",
+        "1.0.0",
+        r"APP-[0-9]{4}",
+        "WordAscii",
+        "WordAscii",
+        "high",
+        "Raw",
+    );
+    let cyr_det = cbor_detector(
+        "app.cyr_ref",
+        "1.0.0",
+        r"[\p{Cyrillic}]{4}-[0-9]{4}",
+        "WordUnicode",
+        "WordUnicode",
+        "high",
+        "Raw",
+    );
+    let pack_bytes = build_signed_pack_bytes(
+        &sk,
+        "app.hybrid",
+        "1.0.0",
+        &[ascii_det, cyr_det],
+        &BTreeMap::new(),
+    );
+    let store = WorkspaceStore::portable(&ws_dir);
+    store.init_dirs().expect("init workspace dirs");
+    store
+        .save_trust(&TrustConfig {
+            schema_version: 1,
+            use_builtin_keys: false,
+            trusted_pubkeys: vec![vk_hex],
+        })
+        .expect("save trust");
+    fs::write(
+        store.paths().packs_dir().join("hybrid.adspack"),
+        &pack_bytes,
+    )
+    .expect("write adspack");
+    fs::write(target_dir.join("sample.txt"), "APP-4242 дело-7777\n").expect("write target");
+
+    let backend = Arc::new(CountingAsciiBackend {
+        claimed_keys: Mutex::new(Vec::new()),
+        compile_calls: AtomicUsize::new(0),
+    });
+
+    let mut opts = WorkspaceOpenOptions::portable(&ws_dir);
+    opts.pack_discovery.env_packs_dir_override = Some(None);
+    opts.pack_discovery.binary_packs_dir_override = Some(None);
+    opts.candidate_backends = vec![Arc::clone(&backend) as Arc<dyn CandidateBackend>];
+
+    let ws = Workspace::open_with_keystore(opts, Box::new(InMemoryKeystoreBackend::new()))
+        .expect("open workspace with candidate_backends");
+    assert_eq!(ws.candidate_backends().len(), 1);
+    assert_eq!(ws.candidate_backends()[0].backend_id(), "counting-ascii");
+    assert_eq!(backend.compile_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *backend.claimed_keys.lock().expect("lock"),
+        vec![String::from("app.ascii_id")]
+    );
+
+    let outcome = start_scan(
+        &ws,
+        ScanSource::Fs(FsDiscoveryConfig::new(vec![target_dir])),
+        StartScanOptions {
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start scan")
+    .wait()
+    .expect("wait scan");
+    assert_eq!(outcome.final_state, ScanLifecycleState::Completed);
+
+    let ulid = outcome.scan_ulid.as_deref().expect("scan_ulid");
+    let view = ws.scan_view();
+    let objs = view
+        .query_objects(
+            ulid,
+            &ObjectPageRequest {
+                limit: 100,
+                ..ObjectPageRequest::default()
+            },
+        )
+        .expect("query objects");
+    assert_eq!(objs.rows.len(), 1);
+    let findings = view
+        .object_findings(ulid, objs.rows[0].object_id)
+        .expect("query findings");
+    assert_eq!(findings.len(), 2);
+
+    store
+        .save_profile(&ScanProfileConfig {
+            id: String::from("custom"),
+            ..ScanProfileConfig::default()
+        })
+        .expect("save custom profile");
+    ws.reload_packs().expect("reload_packs preserves backends");
+    assert_eq!(backend.compile_calls.load(Ordering::SeqCst), 2);
+    ws.reload_profile("custom")
+        .expect("reload_profile preserves backends");
+    assert_eq!(backend.compile_calls.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn plan_fingerprint_preserves_legacy_for_default_external_llr_weight_and_changes_on_custom() {
+    let sk = signing_key(44);
+    let mut pk = [0u8; 32];
+    pk.copy_from_slice(sk.verifying_key().as_bytes());
+    let trust = TrustStore::new(false, &[pk]).expect("trust store");
+    let limits = PackLoadLimits::default();
+    let locales = BTreeMap::new();
+    let caps = BTreeSet::new();
+    let opts = PlanOptions::default();
+
+    let make_det = |weight_opt: Option<f64>| {
+        let mut det = cbor_detector(
+            "ner.test",
+            "1.0.0",
+            r"NER-\d{4}",
+            "WordUnicode",
+            "WordUnicode",
+            "high",
+            "Raw",
+        );
+        if let Some(w) = weight_opt {
+            let map = det.as_map_mut().expect("map");
+            let idx = map
+                .iter()
+                .position(|(k, _)| k.as_text() == Some("scoring"))
+                .expect("scoring");
+            map[idx].1.as_map_mut().expect("scoring map").push((
+                ciborium::Value::Text(String::from("external_llr_weight")),
+                ciborium::Value::Float(w),
+            ));
+        }
+        det
+    };
+
+    let bytes_legacy =
+        build_signed_pack_bytes(&sk, "pack.ner", "1.0.0", &[make_det(None)], &locales);
+    let bytes_default =
+        build_signed_pack_bytes(&sk, "pack.ner", "1.0.0", &[make_det(Some(1.0))], &locales);
+    let bytes_custom =
+        build_signed_pack_bytes(&sk, "pack.ner", "1.0.0", &[make_det(Some(1.5))], &locales);
+
+    let pack_legacy = Arc::new(Pack::from_bytes(&bytes_legacy, &trust, &limits).expect("legacy"));
+    let pack_default =
+        Arc::new(Pack::from_bytes(&bytes_default, &trust, &limits).expect("default"));
+    let pack_custom = Arc::new(Pack::from_bytes(&bytes_custom, &trust, &limits).expect("custom"));
+
+    let plan_legacy = ads_detect::DetectionPlan::from_sources_with_options(
+        [(PackSourceKind::External, pack_legacy)],
+        &caps,
+        &opts,
+    )
+    .expect("plan_legacy");
+    let plan_default = ads_detect::DetectionPlan::from_sources_with_options(
+        [(PackSourceKind::External, pack_default)],
+        &caps,
+        &opts,
+    )
+    .expect("plan_default");
+    let plan_custom = ads_detect::DetectionPlan::from_sources_with_options(
+        [(PackSourceKind::External, pack_custom)],
+        &caps,
+        &opts,
+    )
+    .expect("plan_custom");
+
+    let fp_legacy = compute_plan_fingerprint(&plan_legacy, &opts, ScanProfile::Balanced);
+    let fp_default = compute_plan_fingerprint(&plan_default, &opts, ScanProfile::Balanced);
+    let fp_custom = compute_plan_fingerprint(&plan_custom, &opts, ScanProfile::Balanced);
+
+    assert_eq!(
+        fp_legacy, fp_default,
+        "external_llr_weight == 1.0 must keep plan_fingerprint bit-identical to m2-5a..c"
+    );
+    assert_ne!(
+        fp_legacy, fp_custom,
+        "external_llr_weight != 1.0 must change plan_fingerprint"
+    );
+}
+
+#[test]
+fn workspace_and_start_scan_analyzer_backends_record_findings_and_faults_in_store() {
+    struct MockNerAnalyzer {
+        id: &'static str,
+        plugin_id: &'static str,
+        needle: &'static str,
+        error_msg: &'static str,
+    }
+
+    impl AnalyzerBackend for MockNerAnalyzer {
+        fn backend_id(&self) -> &str {
+            self.id
+        }
+
+        fn analyze_text(&self, text: &str) -> AnalyzerOutput {
+            let signals = text
+                .find(self.needle)
+                .map(|pos| ExternalSpanSignal {
+                    detector_key: String::from("ner.entity"),
+                    start: pos,
+                    end: pos + self.needle.len(),
+                    field_index: None,
+                    confidence_bp: 9000,
+                    external_llr: 3.0,
+                })
+                .into_iter()
+                .collect();
+            AnalyzerOutput {
+                signals,
+                fault: Some(PluginFaultSummary {
+                    plugin_id: String::from(self.plugin_id),
+                    fault_count: 2,
+                    disabled_faulted: true,
+                    last_error: Some(String::from(self.error_msg)),
+                }),
+            }
+        }
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("ws");
+    let target_dir = tmp.path().join("data");
+    fs::create_dir_all(&target_dir).expect("mkdir data");
+
+    let sk = signing_key(45);
+    let store = WorkspaceStore::portable(&ws_dir);
+    store.init_dirs().expect("init dirs");
+    store
+        .save_trust(&TrustConfig {
+            schema_version: 1,
+            use_builtin_keys: false,
+            trusted_pubkeys: vec![hex::encode(sk.verifying_key().as_bytes())],
+        })
+        .expect("save trust");
+
+    let mut ner_det = cbor_detector(
+        "ner.entity",
+        "1.0.0",
+        r"NEVER_MATCH_REGEX",
+        "None",
+        "None",
+        "high",
+        "Raw",
+    );
+    {
+        let map = ner_det.as_map_mut().expect("map");
+        let idx = map
+            .iter()
+            .position(|(k, _)| k.as_text() == Some("scoring"))
+            .expect("scoring");
+        let scoring_map = map[idx].1.as_map_mut().expect("scoring map");
+        scoring_map.push((
+            ciborium::Value::Text(String::from("external_llr_weight")),
+            ciborium::Value::Float(1.5),
+        ));
+    }
+
+    let pack_bytes =
+        build_signed_pack_bytes(&sk, "pack.ner.e2e", "1.0.0", &[ner_det], &BTreeMap::new());
+    fs::write(store.paths().packs_dir().join("ner.adspack"), &pack_bytes).expect("write pack");
+    fs::write(
+        target_dir.join("note.txt"),
+        "contact: Alice Smith / Bob Jones\n",
+    )
+    .expect("write target");
+
+    let ws_analyzer = Arc::new(MockNerAnalyzer {
+        id: "ws-ner",
+        plugin_id: "ner.workspace_plugin",
+        needle: "Alice Smith",
+        error_msg: "workspace ner OOM",
+    });
+
+    let mut open_opts = WorkspaceOpenOptions::portable(&ws_dir);
+    open_opts.pack_discovery.env_packs_dir_override = Some(None);
+    open_opts.pack_discovery.binary_packs_dir_override = Some(None);
+    open_opts.analyzer_backends = vec![ws_analyzer];
+
+    let ws = Workspace::open_with_keystore(open_opts, Box::new(InMemoryKeystoreBackend::new()))
+        .expect("open workspace with analyzer_backends");
+    assert_eq!(ws.analyzer_backends().len(), 1);
+    assert_eq!(ws.analyzer_backends()[0].backend_id(), "ws-ner");
+
+    // 1. Scan inheriting workspace analyzer_backends
+    let outcome_ws = start_scan(
+        &ws,
+        ScanSource::Fs(FsDiscoveryConfig::new(vec![target_dir.clone()])),
+        StartScanOptions {
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start_scan workspace analyzer")
+    .wait()
+    .expect("wait workspace analyzer");
+    assert_eq!(outcome_ws.final_state, ScanLifecycleState::Completed);
+
+    let ulid_ws = outcome_ws.scan_ulid.as_deref().expect("scan_ulid");
+    let view = ws.scan_view();
+    let objs_ws = view
+        .query_objects(
+            ulid_ws,
+            &ObjectPageRequest {
+                limit: 10,
+                ..ObjectPageRequest::default()
+            },
+        )
+        .expect("query objects");
+    assert_eq!(objs_ws.rows.len(), 1);
+    let findings_ws = view
+        .object_findings(ulid_ws, objs_ws.rows[0].object_id)
+        .expect("object findings");
+    assert_eq!(findings_ws.len(), 1);
+    assert_eq!(findings_ws[0].detector_key, "ner.entity");
+
+    let scan_store_ws =
+        ScanStore::open_readonly(outcome_ws.scan_dir.as_ref().expect("scan_dir")).expect("open ro");
+    let faults_ws = scan_store_ws.plugin_faults();
+    assert_eq!(faults_ws.len(), 1);
+    assert_eq!(faults_ws[0].plugin_id, "ner.workspace_plugin");
+    assert_eq!(faults_ws[0].fault_count, 2);
+    assert!(faults_ws[0].disabled_faulted);
+    assert_eq!(
+        faults_ws[0].last_error.as_deref(),
+        Some("workspace ner OOM")
+    );
+
+    // 2. Scan with per-scan StartScanOptions.analyzer_backends override
+    let override_analyzer = Arc::new(MockNerAnalyzer {
+        id: "scan-override-ner",
+        plugin_id: "ner.override_plugin",
+        needle: "Bob Jones",
+        error_msg: "override ner timeout",
+    });
+    let outcome_override = start_scan(
+        &ws,
+        ScanSource::Fs(FsDiscoveryConfig::new(vec![target_dir])),
+        StartScanOptions {
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            analyzer_backends: Some(vec![override_analyzer]),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start_scan override analyzer")
+    .wait()
+    .expect("wait override analyzer");
+    assert_eq!(outcome_override.final_state, ScanLifecycleState::Completed);
+
+    let scan_store_override =
+        ScanStore::open_readonly(outcome_override.scan_dir.as_ref().expect("scan_dir"))
+            .expect("open ro override");
+    let faults_override = scan_store_override.plugin_faults();
+    assert_eq!(faults_override.len(), 1);
+    assert_eq!(faults_override[0].plugin_id, "ner.override_plugin");
+    assert_eq!(
+        faults_override[0].last_error.as_deref(),
+        Some("override ner timeout")
+    );
+}
+
+#[test]
+fn resume_scan_inherits_and_overrides_analyzer_backends() {
+    struct ResumeNerAnalyzer {
+        id: &'static str,
+        plugin_id: &'static str,
+        needle: &'static str,
+        error_msg: &'static str,
+    }
+
+    impl AnalyzerBackend for ResumeNerAnalyzer {
+        fn backend_id(&self) -> &str {
+            self.id
+        }
+
+        fn analyze_text(&self, text: &str) -> AnalyzerOutput {
+            let signals = text
+                .find(self.needle)
+                .map(|pos| ExternalSpanSignal {
+                    detector_key: String::from("ner.entity"),
+                    start: pos,
+                    end: pos + self.needle.len(),
+                    field_index: None,
+                    confidence_bp: 9000,
+                    external_llr: 3.0,
+                })
+                .into_iter()
+                .collect();
+            AnalyzerOutput {
+                signals,
+                fault: Some(PluginFaultSummary {
+                    plugin_id: String::from(self.plugin_id),
+                    fault_count: 1,
+                    disabled_faulted: false,
+                    last_error: Some(String::from(self.error_msg)),
+                }),
+            }
+        }
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("ws");
+    let target_dir = tmp.path().join("data");
+    fs::create_dir_all(&target_dir).expect("mkdir data");
+
+    let sk = signing_key(46);
+    let store = WorkspaceStore::portable(&ws_dir);
+    store.init_dirs().expect("init dirs");
+    store
+        .save_trust(&TrustConfig {
+            schema_version: 1,
+            use_builtin_keys: false,
+            trusted_pubkeys: vec![hex::encode(sk.verifying_key().as_bytes())],
+        })
+        .expect("save trust");
+
+    let mut ner_det = cbor_detector(
+        "ner.entity",
+        "1.0.0",
+        r"NEVER_MATCH_REGEX",
+        "None",
+        "None",
+        "high",
+        "Raw",
+    );
+    {
+        let map = ner_det.as_map_mut().expect("map");
+        let idx = map
+            .iter()
+            .position(|(k, _)| k.as_text() == Some("scoring"))
+            .expect("scoring");
+        map[idx].1.as_map_mut().expect("scoring map").push((
+            ciborium::Value::Text(String::from("external_llr_weight")),
+            ciborium::Value::Float(1.5),
+        ));
+    }
+
+    let pack_bytes = build_signed_pack_bytes(
+        &sk,
+        "pack.ner.resume",
+        "1.0.0",
+        &[ner_det],
+        &BTreeMap::new(),
+    );
+    fs::write(store.paths().packs_dir().join("ner.adspack"), &pack_bytes).expect("write pack");
+    fs::write(target_dir.join("part1.txt"), "first: AlphaEntity\n").expect("write part1");
+
+    let ws_analyzer = Arc::new(ResumeNerAnalyzer {
+        id: "ws-resume-ner",
+        plugin_id: "ner.resume_ws",
+        needle: "AlphaEntity",
+        error_msg: "ws resume warning",
+    });
+
+    let mut open_opts = WorkspaceOpenOptions::portable(&ws_dir);
+    open_opts.pack_discovery.env_packs_dir_override = Some(None);
+    open_opts.pack_discovery.binary_packs_dir_override = Some(None);
+    open_opts.analyzer_backends = vec![ws_analyzer];
+
+    let ws = Workspace::open_with_keystore(open_opts, Box::new(InMemoryKeystoreBackend::new()))
+        .expect("open workspace");
+
+    // 1. Start and pause a scan (inheriting workspace analyzer_backends on resume)
+    let session = start_scan(
+        &ws,
+        ScanSource::Fs(FsDiscoveryConfig::new(vec![target_dir.clone()])),
+        StartScanOptions {
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start scan");
+    let ulid_inherit = session.scan_ulid().expect("ulid").to_owned();
+    let scan_dir_inherit = session.scan_dir().expect("scan_dir").clone();
+    session.pause();
+    let paused = session.wait().expect("wait pause");
+    if !matches!(paused.final_state, ScanLifecycleState::Paused { .. }) {
+        let mut meta = ads_store::ScanMeta::read(&scan_dir_inherit).expect("read meta");
+        meta.status = ScanLifecycleState::Paused { epoch: 0 };
+        ads_store::ScanMeta::write_atomic(&scan_dir_inherit, &meta).expect("write paused meta");
+    }
+
+    fs::write(target_dir.join("part2.txt"), "second: AlphaEntity\n").expect("write part2");
+    let resumed_inherit = resume_scan(
+        &ws,
+        &ulid_inherit,
+        ResumeScanOptions {
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            analyzer_backends: None,
+            ..ResumeScanOptions::default()
+        },
+    )
+    .expect("resume inherit")
+    .wait()
+    .expect("wait resume inherit");
+    assert_eq!(resumed_inherit.final_state, ScanLifecycleState::Completed);
+
+    let store_inherit = ScanStore::open_readonly(&scan_dir_inherit).expect("open ro inherit");
+    let faults_inherit = store_inherit.plugin_faults();
+    assert_eq!(faults_inherit.len(), 1);
+    assert_eq!(faults_inherit[0].plugin_id, "ner.resume_ws");
+    assert_eq!(
+        faults_inherit[0].last_error.as_deref(),
+        Some("ws resume warning")
+    );
+
+    // 2. Start a second scan with empty per-scan analyzer_backends (so no fault yet), pause,
+    //    then resume with an explicit ResumeScanOptions.analyzer_backends override.
+    let session2 = start_scan(
+        &ws,
+        ScanSource::Fs(FsDiscoveryConfig::new(vec![target_dir.clone()])),
+        StartScanOptions {
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            analyzer_backends: Some(Vec::new()),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start scan 2");
+    let ulid_override = session2.scan_ulid().expect("ulid2").to_owned();
+    let scan_dir_override = session2.scan_dir().expect("scan_dir2").clone();
+    session2.pause();
+    let paused2 = session2.wait().expect("wait pause 2");
+    if !matches!(paused2.final_state, ScanLifecycleState::Paused { .. }) {
+        let mut meta = ads_store::ScanMeta::read(&scan_dir_override).expect("read meta 2");
+        meta.status = ScanLifecycleState::Paused { epoch: 0 };
+        ads_store::ScanMeta::write_atomic(&scan_dir_override, &meta).expect("write paused meta 2");
+    }
+
+    fs::write(target_dir.join("part3.txt"), "third: BetaOverride\n").expect("write part3");
+    let resume_override_analyzer = Arc::new(ResumeNerAnalyzer {
+        id: "resume-override-ner",
+        plugin_id: "ner.resume_override",
+        needle: "BetaOverride",
+        error_msg: "resume override error",
+    });
+    let resumed_override = resume_scan(
+        &ws,
+        &ulid_override,
+        ResumeScanOptions {
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            analyzer_backends: Some(vec![resume_override_analyzer]),
+            ..ResumeScanOptions::default()
+        },
+    )
+    .expect("resume override")
+    .wait()
+    .expect("wait resume override");
+    assert_eq!(resumed_override.final_state, ScanLifecycleState::Completed);
+
+    let store_override = ScanStore::open_readonly(&scan_dir_override).expect("open ro override");
+    let faults_override = store_override.plugin_faults();
+    assert_eq!(faults_override.len(), 1);
+    assert_eq!(faults_override[0].plugin_id, "ner.resume_override");
+    assert_eq!(
+        faults_override[0].last_error.as_deref(),
+        Some("resume override error")
+    );
+    let view = ws.scan_view();
+    let objs = view
+        .query_objects(
+            &ulid_override,
+            &ObjectPageRequest {
+                limit: 20,
+                ..ObjectPageRequest::default()
+            },
+        )
+        .expect("query objects");
+    let part3 = objs
+        .rows
+        .iter()
+        .find(|r| r.uri.ends_with("/part3.txt"))
+        .expect("part3 row");
+    let part3_findings = view
+        .object_findings(&ulid_override, part3.object_id)
+        .expect("part3 findings");
+    assert_eq!(part3_findings.len(), 1);
+    assert_eq!(part3_findings[0].detector_key, "ner.entity");
+}
+
+#[test]
+fn profile_user_regexes_scan_reveal_mask_manifest_and_fingerprint_stability() {
+    use ads_config::{UserRegexConfig, UserSigBoundarySetting};
+    use ads_detect::{UserRegexRule, UserSigBoundary};
+    use ads_reveal::ContextDisplayMode;
+    use ads_types::Normalizer;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("ws_user_regex");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    let target_file = data_dir.join("employees.txt");
+    fs::write(
+        &target_file,
+        "bad xemp-123456 ok emp-123456 and EMP-123456 plus BADGE-4242 tail\n",
+    )
+    .expect("write target");
+
+    let sk = signing_key(99);
+    let ws = setup_workspace_with_pack(
+        &ws_dir,
+        &sk,
+        "inn.adspack",
+        "pack.inn",
+        &[make_inn_detector()],
+    );
+    let fp_empty = ws.plan_fingerprint();
+    let base_plan = ws.plan();
+    let base_opts = PlanOptions::default();
+    assert_eq!(
+        compute_plan_fingerprint(&base_plan, &base_opts, ScanProfile::Balanced),
+        fp_empty
+    );
+
+    // Profile with user_regexes (no new .adspack needed)
+    let regex_profile = ScanProfileConfig {
+        id: String::from("emp-regex"),
+        store_context_radius: Some(16),
+        user_regexes: vec![
+            UserRegexConfig {
+                key: String::from("user.emp_id"),
+                pattern: String::from(r"EMP-\d{6}"),
+                severity: Severity::High,
+                boundary_mode: UserSigBoundarySetting::WholeWord,
+                case_insensitive: true,
+                mask_default: MaskConfig::keep_first(4, '#'),
+            },
+            UserRegexConfig {
+                key: String::from("user.dept_code"),
+                pattern: String::from(r"DEPT-\d{3}"),
+                severity: Severity::Medium,
+                boundary_mode: UserSigBoundarySetting::WholeWord,
+                case_insensitive: false,
+                mask_default: MaskConfig::redact('*'),
+            },
+            UserRegexConfig {
+                key: String::from("user.badge_lbl"),
+                pattern: String::from(r"BADGE-\d{4}"),
+                severity: Severity::Medium,
+                boundary_mode: UserSigBoundarySetting::WholeWord,
+                case_insensitive: false,
+                mask_default: MaskConfig::redact_label(),
+            },
+        ],
+        ..ScanProfileConfig::default()
+    };
+    ws.store()
+        .save_profile(&regex_profile)
+        .expect("save regex_profile");
+    let state_regex = ws
+        .reload_profile("emp-regex")
+        .expect("reload emp-regex profile");
+    assert_ne!(state_regex.plan_fingerprint, fp_empty);
+
+    // Order-invariant user_regexes fingerprint
+    let reordered_opts = PlanOptions {
+        user_regexes: vec![
+            UserRegexRule {
+                key: String::from("user.badge_lbl"),
+                pattern: String::from(r"BADGE-\d{4}"),
+                severity: Severity::Medium,
+                boundary_mode: UserSigBoundary::WholeWord,
+                case_insensitive: false,
+                mask_default: MaskConfig::redact_label(),
+            },
+            UserRegexRule {
+                key: String::from("user.dept_code"),
+                pattern: String::from(r"DEPT-\d{3}"),
+                severity: Severity::Medium,
+                boundary_mode: UserSigBoundary::WholeWord,
+                case_insensitive: false,
+                mask_default: MaskConfig::redact('*'),
+            },
+            UserRegexRule {
+                key: String::from("user.emp_id"),
+                pattern: String::from(r"EMP-\d{6}"),
+                severity: Severity::High,
+                boundary_mode: UserSigBoundary::WholeWord,
+                case_insensitive: true,
+                mask_default: MaskConfig::keep_first(4, '#'),
+            },
+        ],
+        ..PlanOptions::default()
+    };
+    assert_eq!(
+        compute_profile_plan_fingerprint(&state_regex.plan, &reordered_opts, &regex_profile),
+        state_regex.plan_fingerprint
+    );
+
+    // detector_manifest_from_plan emits category "user_regex" and normalizers AsciiLower/Raw
+    let manifest = ads_app::detector_manifest_from_plan(&state_regex.plan);
+    let emp_entry = manifest
+        .iter()
+        .find(|e| e.key == "user.emp_id")
+        .expect("emp_id manifest entry");
+    assert_eq!(emp_entry.category, "user_regex");
+    assert_eq!(emp_entry.normalizer, Normalizer::AsciiLower);
+    let dept_entry = manifest
+        .iter()
+        .find(|e| e.key == "user.dept_code")
+        .expect("dept_code manifest entry");
+    assert_eq!(dept_entry.category, "user_regex");
+    assert_eq!(dept_entry.normalizer, Normalizer::Raw);
+
+    // End-to-end scan -> reveal -> mask via Workspace
+    let session = start_scan(
+        &ws,
+        ScanSource::fs_paths(vec![target_file.clone()]),
+        StartScanOptions::default(),
+    )
+    .expect("start_scan");
+    let outcome = session.wait().expect("wait scan");
+    assert_eq!(outcome.final_state, ScanLifecycleState::Completed);
+    let scan_ulid = outcome.scan_ulid.as_deref().expect("scan_ulid");
+
+    let view = ws.scan_view();
+    let objs = view
+        .query_objects(
+            scan_ulid,
+            &ObjectPageRequest {
+                limit: 20,
+                ..ObjectPageRequest::default()
+            },
+        )
+        .expect("query objects");
+    assert_eq!(objs.rows.len(), 1);
+    let findings = view
+        .object_findings(scan_ulid, objs.rows[0].object_id)
+        .expect("object findings");
+    assert_eq!(findings.len(), 3);
+    assert_eq!(findings[0].detector_key, "user.emp_id");
+    assert_eq!(findings[0].normalizer, Normalizer::AsciiLower);
+    assert_eq!(findings[0].masked_preview.as_str(), "emp-######");
+    assert_eq!(findings[1].detector_key, "user.emp_id");
+    assert_eq!(findings[1].normalizer, Normalizer::AsciiLower);
+    assert_eq!(findings[1].masked_preview.as_str(), "EMP-######");
+    assert_eq!(findings[0].value_hmac, findings[1].value_hmac);
+    assert_eq!(outcome.distinct_values, Some(2));
+    assert_eq!(findings[2].detector_key, "user.badge_lbl");
+    assert_eq!(findings[2].masked_preview.as_str(), "[USER_BADGE_LBL]");
+    assert!(
+        findings[2]
+            .sanitized_context
+            .as_deref()
+            .is_some_and(|ctx| ctx.contains("[USER_BADGE_LBL]") && ctx.contains("EMP-######")),
+        "expected sanitized_context to mask both EMP-###### and [USER_BADGE_LBL], got {:?}",
+        findings[2].sanitized_context
+    );
+
+    // Reveal via RevealContextService for both lowercase and uppercase matches
+    let reveal_svc = ws.reveal_service();
+    for (finding, expected_raw, expected_preview) in [
+        (&findings[0], "emp-123456", "emp-######"),
+        (&findings[1], "EMP-123456", "EMP-######"),
+    ] {
+        let reveal_out = reveal_svc
+            .reveal_finding_in_scan(
+                scan_ulid,
+                objs.rows[0].object_id,
+                finding,
+                &RevealContextOptions {
+                    mode: ContextDisplayMode::Raw,
+                    ..RevealContextOptions::default()
+                },
+            )
+            .expect("reveal_finding_in_scan");
+        match reveal_out {
+            RevealContextOutcome::Revealed {
+                matched_value,
+                masked_preview,
+                status,
+                ..
+            } => {
+                assert_eq!(status, ads_app::SpanVerifyStatus::Verified);
+                assert_eq!(
+                    matched_value.as_deref().map(String::as_str),
+                    Some(expected_raw)
+                );
+                assert_eq!(masked_preview, expected_preview);
+            }
+            other => panic!("expected Revealed for {expected_raw}, got {other:?}"),
+        }
+    }
+
+    // Mask via MaskService
+    let mask_svc = ws.mask_service();
+    let mask_report = mask_svc
+        .mask_scan(
+            scan_ulid,
+            &MaskRequestOptions::new(MaskMode::InPlace { backup_ext: None }),
+        )
+        .expect("mask_scan");
+    assert_eq!(mask_report.masked_objects, 1);
+    assert_eq!(mask_report.total_replaced, 3);
+    assert_eq!(
+        fs::read_to_string(&target_file).expect("read masked file"),
+        "bad xemp-123456 ok emp-###### and EMP-###### plus [USER_BADGE_LBL] tail\n"
+    );
+}
+
+#[test]
+fn workspace_custom_validator_inherited_and_overridden_in_start_and_resume_scan() {
+    use ads_app::{CustomValidator, Verdict};
+    use ads_validate::ValidatorSpec;
+
+    struct QuietPassValidator;
+
+    impl CustomValidator for QuietPassValidator {
+        fn validate_batch(
+            &self,
+            _plugin_id: &str,
+            _detector_key: &str,
+            _candidates: &[&[u8]],
+            out_verdicts: &mut [Verdict],
+        ) {
+            out_verdicts.fill(Verdict::Pass);
+        }
+    }
+
+    struct MockAppValidator {
+        plugin_id: &'static str,
+        calls: AtomicUsize,
+        fail_prefix: &'static [u8],
+        error_msg: &'static str,
+    }
+
+    impl CustomValidator for MockAppValidator {
+        fn validate_batch(
+            &self,
+            _plugin_id: &str,
+            _detector_key: &str,
+            candidates: &[&[u8]],
+            out_verdicts: &mut [Verdict],
+        ) {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            for (cand, out) in candidates.iter().zip(out_verdicts.iter_mut()) {
+                if cand.starts_with(self.fail_prefix) {
+                    *out = Verdict::Fail;
+                } else if cand.starts_with(b"CORP-1") {
+                    *out = Verdict::Pass;
+                } else {
+                    *out = Verdict::Unknown;
+                }
+            }
+        }
+
+        fn fault_summary(&self, plugin_id: &str) -> Option<PluginFaultSummary> {
+            (plugin_id == self.plugin_id).then(|| PluginFaultSummary {
+                plugin_id: String::from(self.plugin_id),
+                fault_count: 1,
+                disabled_faulted: true,
+                last_error: Some(String::from(self.error_msg)),
+            })
+        }
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("ws_cv");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::write(
+        data_dir.join("part1.txt"),
+        "a=CORP-100001 b=CORP-900002 c=CORP-500003\n",
+    )
+    .expect("write part1");
+
+    let sk = signing_key(77);
+    let store = WorkspaceStore::portable(&ws_dir);
+    store.init_dirs().expect("init dirs");
+    store
+        .save_trust(&TrustConfig {
+            schema_version: 1,
+            use_builtin_keys: false,
+            trusted_pubkeys: vec![hex::encode(sk.verifying_key().as_bytes())],
+        })
+        .expect("save trust");
+
+    let mut det = cbor_detector(
+        "corp.token",
+        "1.0.0",
+        r"CORP-[0-9]{6}",
+        "Alnum",
+        "Alnum",
+        "high",
+        "Raw",
+    );
+    {
+        let map = det.as_map_mut().expect("map");
+        let idx = map
+            .iter()
+            .position(|(k, _)| k.as_text() == Some("validators"))
+            .expect("validators");
+        map[idx].1 = ciborium::Value::serialized(&vec![ValidatorSpec::CustomValidator {
+            plugin_id: String::from("val.corp"),
+        }])
+        .expect("serialize validators");
+    }
+    let pack_bytes =
+        build_signed_pack_bytes(&sk, "pack.corp.cv", "1.0.0", &[det], &BTreeMap::new());
+    fs::write(store.paths().packs_dir().join("corp.adspack"), &pack_bytes).expect("write pack");
+
+    let ws_validator = Arc::new(MockAppValidator {
+        plugin_id: "val.corp",
+        calls: AtomicUsize::new(0),
+        fail_prefix: b"CORP-9",
+        error_msg: "ws shm timeout",
+    });
+
+    let mut open_opts = WorkspaceOpenOptions::portable(&ws_dir);
+    open_opts.pack_discovery.env_packs_dir_override = Some(None);
+    open_opts.pack_discovery.binary_packs_dir_override = Some(None);
+    open_opts.custom_validator =
+        Some(Arc::clone(&ws_validator) as Arc<dyn CustomValidator + Send + Sync>);
+
+    let ws = Workspace::open_with_keystore(open_opts, Box::new(InMemoryKeystoreBackend::new()))
+        .expect("open workspace with custom_validator");
+    assert!(ws.custom_validator().is_some());
+
+    // 1. StartScanOptions inheriting workspace custom_validator
+    let out_ws = start_scan(
+        &ws,
+        ScanSource::Fs(FsDiscoveryConfig::new(vec![data_dir.clone()])),
+        StartScanOptions {
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start_scan inherit")
+    .wait()
+    .expect("wait inherit");
+    assert_eq!(out_ws.final_state, ScanLifecycleState::Completed);
+    assert_eq!(out_ws.summary.total_occurrences, 2);
+    assert_eq!(ws_validator.calls.load(Ordering::Relaxed), 1);
+
+    let store_ws =
+        ScanStore::open_readonly(out_ws.scan_dir.as_ref().expect("scan_dir")).expect("open ro");
+    let faults_ws = store_ws.plugin_faults();
+    assert_eq!(faults_ws.len(), 1);
+    assert_eq!(faults_ws[0].plugin_id, "val.corp");
+    assert!(faults_ws[0].disabled_faulted);
+    assert_eq!(faults_ws[0].last_error.as_deref(), Some("ws shm timeout"));
+
+    // 2. StartScanOptions overriding custom_validator
+    let start_override_validator = Arc::new(MockAppValidator {
+        plugin_id: "val.corp",
+        calls: AtomicUsize::new(0),
+        fail_prefix: b"CORP-5",
+        error_msg: "start override shm timeout",
+    });
+    let out_start_override = start_scan(
+        &ws,
+        ScanSource::Fs(FsDiscoveryConfig::new(vec![data_dir.clone()])),
+        StartScanOptions {
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            custom_validator: Some(
+                Arc::clone(&start_override_validator) as Arc<dyn CustomValidator + Send + Sync>
+            ),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start_scan override")
+    .wait()
+    .expect("wait override");
+    assert_eq!(
+        out_start_override.final_state,
+        ScanLifecycleState::Completed
+    );
+    assert_eq!(out_start_override.summary.total_occurrences, 2);
+    assert_eq!(ws_validator.calls.load(Ordering::Relaxed), 1);
+    assert_eq!(start_override_validator.calls.load(Ordering::Relaxed), 1);
+
+    let store_start_override =
+        ScanStore::open_readonly(out_start_override.scan_dir.as_ref().expect("scan_dir"))
+            .expect("open ro override");
+    let faults_start_override = store_start_override.plugin_faults();
+    assert_eq!(faults_start_override.len(), 1);
+    assert_eq!(faults_start_override[0].plugin_id, "val.corp");
+    assert!(faults_start_override[0].disabled_faulted);
+    assert_eq!(
+        faults_start_override[0].last_error.as_deref(),
+        Some("start override shm timeout")
+    );
+
+    // 3. ResumeScanOptions inheriting workspace custom_validator
+    let session_inherit = start_scan(
+        &ws,
+        ScanSource::Fs(FsDiscoveryConfig::new(vec![data_dir.clone()])),
+        StartScanOptions {
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            custom_validator: Some(Arc::new(QuietPassValidator)),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start scan for resume inherit");
+    let ulid_resume_inherit = session_inherit.scan_ulid().expect("ulid").to_owned();
+    let scan_dir_resume_inherit = session_inherit.scan_dir().expect("scan_dir").clone();
+    session_inherit.pause();
+    let paused = session_inherit.wait().expect("wait pause");
+    if !matches!(paused.final_state, ScanLifecycleState::Paused { .. }) {
+        let mut meta = ads_store::ScanMeta::read(&scan_dir_resume_inherit).expect("read meta");
+        meta.status = ScanLifecycleState::Paused { epoch: 0 };
+        ads_store::ScanMeta::write_atomic(&scan_dir_resume_inherit, &meta)
+            .expect("write paused meta");
+    }
+
+    fs::write(
+        data_dir.join("part2.txt"),
+        "d=CORP-100004 e=CORP-900005 f=CORP-500006\n",
+    )
+    .expect("write part2");
+    let calls_before_resume_inherit = ws_validator.calls.load(Ordering::Relaxed);
+    let resumed_inherit = resume_scan(
+        &ws,
+        &ulid_resume_inherit,
+        ResumeScanOptions {
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            custom_validator: None,
+            ..ResumeScanOptions::default()
+        },
+    )
+    .expect("resume inherit")
+    .wait()
+    .expect("wait resume inherit");
+    assert_eq!(resumed_inherit.final_state, ScanLifecycleState::Completed);
+    assert!(ws_validator.calls.load(Ordering::Relaxed) > calls_before_resume_inherit);
+
+    let store_resume_inherit =
+        ScanStore::open_readonly(&scan_dir_resume_inherit).expect("open ro resume inherit");
+    let faults_resume_inherit = store_resume_inherit.plugin_faults();
+    assert_eq!(faults_resume_inherit.len(), 1);
+    assert_eq!(faults_resume_inherit[0].plugin_id, "val.corp");
+    assert!(faults_resume_inherit[0].disabled_faulted);
+    assert_eq!(
+        faults_resume_inherit[0].last_error.as_deref(),
+        Some("ws shm timeout")
+    );
+
+    // 4. ResumeScanOptions overriding custom_validator
+    let session_override = start_scan(
+        &ws,
+        ScanSource::Fs(FsDiscoveryConfig::new(vec![data_dir.clone()])),
+        StartScanOptions {
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            custom_validator: Some(Arc::new(QuietPassValidator)),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start scan for resume override");
+    let ulid_resume_override = session_override.scan_ulid().expect("ulid2").to_owned();
+    let scan_dir_resume_override = session_override.scan_dir().expect("scan_dir2").clone();
+    session_override.pause();
+    let paused2 = session_override.wait().expect("wait pause 2");
+    if !matches!(paused2.final_state, ScanLifecycleState::Paused { .. }) {
+        let mut meta = ads_store::ScanMeta::read(&scan_dir_resume_override).expect("read meta 2");
+        meta.status = ScanLifecycleState::Paused { epoch: 0 };
+        ads_store::ScanMeta::write_atomic(&scan_dir_resume_override, &meta)
+            .expect("write paused meta 2");
+    }
+
+    fs::write(
+        data_dir.join("part3.txt"),
+        "g=CORP-100007 h=CORP-500008 i=CORP-900009\n",
+    )
+    .expect("write part3");
+    let calls_before_resume_override = ws_validator.calls.load(Ordering::Relaxed);
+    let resume_override_validator = Arc::new(MockAppValidator {
+        plugin_id: "val.corp",
+        calls: AtomicUsize::new(0),
+        fail_prefix: b"CORP-5",
+        error_msg: "resume override shm timeout",
+    });
+    let resumed_override = resume_scan(
+        &ws,
+        &ulid_resume_override,
+        ResumeScanOptions {
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            custom_validator: Some(
+                Arc::clone(&resume_override_validator) as Arc<dyn CustomValidator + Send + Sync>
+            ),
+            ..ResumeScanOptions::default()
+        },
+    )
+    .expect("resume override")
+    .wait()
+    .expect("wait resume override");
+    assert_eq!(resumed_override.final_state, ScanLifecycleState::Completed);
+    assert_eq!(
+        ws_validator.calls.load(Ordering::Relaxed),
+        calls_before_resume_override
+    );
+    assert!(resume_override_validator.calls.load(Ordering::Relaxed) >= 1);
+
+    let view = ws.scan_view();
+    let objs = view
+        .query_objects(
+            &ulid_resume_override,
+            &ObjectPageRequest {
+                limit: 20,
+                ..ObjectPageRequest::default()
+            },
+        )
+        .expect("query objects");
+    let part3 = objs
+        .rows
+        .iter()
+        .find(|r| r.uri.ends_with("/part3.txt"))
+        .expect("part3 row");
+    let part3_findings = view
+        .object_findings(&ulid_resume_override, part3.object_id)
+        .expect("part3 findings");
+    assert_eq!(part3_findings.len(), 2);
+    assert!(
+        part3_findings
+            .iter()
+            .all(|f| f.detector_key == "corp.token")
+    );
+
+    let store_resume_override =
+        ScanStore::open_readonly(&scan_dir_resume_override).expect("open ro resume override");
+    let faults_resume_override = store_resume_override.plugin_faults();
+    assert_eq!(faults_resume_override.len(), 1);
+    assert_eq!(faults_resume_override[0].plugin_id, "val.corp");
+    assert!(faults_resume_override[0].disabled_faulted);
+    assert_eq!(
+        faults_resume_override[0].last_error.as_deref(),
+        Some("resume override shm timeout")
+    );
+}
+
+#[test]
+fn workspace_and_scan_options_inject_extractor_registry_and_attempt_observer() {
+    use std::borrow::Cow;
+
+    use ads_types::LocatorSegment;
+
+    struct AppMockPdfTier1Escalate;
+
+    impl FormatExtractor for AppMockPdfTier1Escalate {
+        fn capabilities(&self) -> ExtractorCapabilities {
+            ExtractorCapabilities::new("mock.app.pdf.tier1", "pdf", ExtractorTier::BuiltinFast)
+                .with_priority(10)
+                .with_extensions(["pdf"])
+                .with_mime_types(["application/pdf"])
+        }
+
+        fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
+            if info.head.starts_with(b"%PDF-") {
+                ProbeMatch::Magic
+            } else if info.effective_extension() == Some("pdf") {
+                ProbeMatch::ExtensionOnly
+            } else {
+                ProbeMatch::None
+            }
+        }
+
+        fn extract(
+            &self,
+            _input: &mut ExtractInput<'_>,
+            _ctx: &ExtractContext<'_>,
+            emitter: &mut AttemptEmitter<'_>,
+        ) -> Result<ExtractOutcome, ExtractError> {
+            emitter.mark_committed()?;
+            emitter.emit(ExtractEvent::TextChunk {
+                text: Cow::Borrowed("CORP-999999\n"),
+                locator_segments: vec![LocatorSegment::DocumentPage { page: 1 }],
+                base_offset: Some(0),
+                encoding: Some(String::from("UTF-8")),
+                offset_map: None,
+            })?;
+            Ok(ExtractOutcome::Escalate(EscalateReason::ScannedImageOnly))
+        }
+    }
+
+    struct AppMockPdfium {
+        id: &'static str,
+        emitted: &'static str,
+        calls: AtomicUsize,
+    }
+
+    impl FormatExtractor for AppMockPdfium {
+        fn capabilities(&self) -> ExtractorCapabilities {
+            ExtractorCapabilities::new(self.id, "pdf", ExtractorTier::PluginNative)
+                .with_priority(100)
+                .with_extensions(["pdf"])
+                .with_mime_types(["application/pdf"])
+        }
+
+        fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
+            if info.head.starts_with(b"%PDF-") {
+                ProbeMatch::Magic
+            } else if info.effective_extension() == Some("pdf") {
+                ProbeMatch::ExtensionOnly
+            } else {
+                ProbeMatch::None
+            }
+        }
+
+        fn extract(
+            &self,
+            _input: &mut ExtractInput<'_>,
+            _ctx: &ExtractContext<'_>,
+            emitter: &mut AttemptEmitter<'_>,
+        ) -> Result<ExtractOutcome, ExtractError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            emitter.mark_committed()?;
+            emitter.emit(ExtractEvent::TextChunk {
+                text: Cow::Borrowed(self.emitted),
+                locator_segments: vec![LocatorSegment::DocumentPage { page: 1 }],
+                base_offset: Some(0),
+                encoding: Some(String::from("UTF-8")),
+                offset_map: None,
+            })?;
+            Ok(ExtractOutcome::Completed {
+                estimated: false,
+                encoding: Some(String::from("UTF-8")),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct AppRecordingObserver {
+        events: Mutex<Vec<String>>,
+    }
+
+    impl AttemptObserver for AppRecordingObserver {
+        fn before_attempt(&self, caps: &ExtractorCapabilities) -> bool {
+            self.events
+                .lock()
+                .expect("lock")
+                .push(format!("before:{}", caps.id));
+            true
+        }
+
+        fn on_completed(&self, caps: &ExtractorCapabilities) {
+            self.events
+                .lock()
+                .expect("lock")
+                .push(format!("completed:{}", caps.id));
+        }
+
+        fn on_escalate(&self, caps: &ExtractorCapabilities, _reason: &EscalateReason) {
+            self.events
+                .lock()
+                .expect("lock")
+                .push(format!("escalate:{}", caps.id));
+        }
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("ws_ext");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+
+    // 1. Direct PDF + ZIP containing sibling1.txt and sibling2.pdf
+    fs::write(data_dir.join("direct.pdf"), b"%PDF-1.7\n%ws-direct").expect("write pdf");
+    let mut zip_writer = ZipWriter::new(Cursor::new(Vec::new()));
+    zip_writer
+        .write_deflated_bytes("01_sibling.txt", None, b"CORP-111111\n")
+        .unwrap();
+    zip_writer
+        .write_deflated_bytes("02_nested.pdf", None, b"%PDF-1.7\n%nested-escalate")
+        .unwrap();
+    fs::write(
+        data_dir.join("bundle.zip"),
+        zip_writer.finish().unwrap().into_inner(),
+    )
+    .expect("write zip");
+
+    let sk = signing_key(88);
+    let store = WorkspaceStore::portable(&ws_dir);
+    store.init_dirs().expect("init dirs");
+    store
+        .save_trust(&TrustConfig {
+            schema_version: 1,
+            use_builtin_keys: false,
+            trusted_pubkeys: vec![hex::encode(sk.verifying_key().as_bytes())],
+        })
+        .expect("save trust");
+    let det = cbor_detector(
+        "corp.token",
+        "1.0.0",
+        r"CORP-[0-9]{6}",
+        "Alnum",
+        "Alnum",
+        "high",
+        "Raw",
+    );
+    let pack_bytes =
+        build_signed_pack_bytes(&sk, "pack.corp.ext", "1.0.0", &[det], &BTreeMap::new());
+    fs::write(store.paths().packs_dir().join("corp.adspack"), &pack_bytes).expect("write pack");
+
+    let mut ws_registry = ExtractorRegistry::with_builtin_extractors();
+    assert!(ws_registry.disable("builtin.pdf.fast"));
+    ws_registry.register(Arc::new(AppMockPdfTier1Escalate));
+    let ws_pdfium = Arc::new(AppMockPdfium {
+        id: "plugin.pdfium.ws",
+        emitted: "CORP-222222\n",
+        calls: AtomicUsize::new(0),
+    });
+    ws_registry.register(Arc::clone(&ws_pdfium) as Arc<dyn FormatExtractor>);
+    let ws_observer = Arc::new(AppRecordingObserver::default());
+
+    let mut open_opts = WorkspaceOpenOptions::portable(&ws_dir);
+    open_opts.pack_discovery.env_packs_dir_override = Some(None);
+    open_opts.pack_discovery.binary_packs_dir_override = Some(None);
+    open_opts.extractor_registry = Some(Arc::new(ws_registry));
+    open_opts.attempt_observer =
+        Some(Arc::clone(&ws_observer) as Arc<dyn AttemptObserver + Send + Sync>);
+
+    let ws = Workspace::open_with_keystore(open_opts, Box::new(InMemoryKeystoreBackend::new()))
+        .expect("open workspace with extractor_registry & attempt_observer");
+    assert!(ws.extractor_registry().is_some());
+    assert!(ws.attempt_observer().is_some());
+
+    // Run inherited workspace scan with multi-threaded workers.
+    let out_ws = start_scan(
+        &ws,
+        ScanSource::Fs(FsDiscoveryConfig::new(vec![data_dir.clone()])),
+        StartScanOptions {
+            io_threads: Some(2),
+            cpu_threads: Some(2),
+            include_raw_values: Some(true),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start_scan inherit")
+    .wait()
+    .expect("wait inherit");
+
+    assert_eq!(out_ws.final_state, ScanLifecycleState::Completed);
+    assert_eq!(out_ws.summary.total_occurrences, 3);
+    assert_eq!(ws_pdfium.calls.load(Ordering::SeqCst), 2);
+
+    let view = ws.scan_view();
+    let scan_ulid = out_ws.scan_ulid.as_deref().expect("ulid");
+    let objs = view
+        .query_objects(
+            scan_ulid,
+            &ObjectPageRequest {
+                limit: 20,
+                ..ObjectPageRequest::default()
+            },
+        )
+        .expect("query objects");
+    let zip_row = objs
+        .rows
+        .iter()
+        .find(|r| r.uri.ends_with("/bundle.zip"))
+        .expect("zip row");
+    let zip_findings = view
+        .object_findings(scan_ulid, zip_row.object_id)
+        .expect("zip findings");
+    let zip_raws: BTreeSet<String> = zip_findings
+        .iter()
+        .filter_map(|f| f.raw_value.clone())
+        .collect();
+    assert_eq!(
+        zip_raws,
+        BTreeSet::from([String::from("CORP-111111"), String::from("CORP-222222")])
+    );
+
+    let ws_obs_events = ws_observer.events.lock().expect("lock").clone();
+    assert!(ws_obs_events.iter().any(|e| e == "before:builtin.zip"));
+    assert!(ws_obs_events.iter().any(|e| e == "completed:builtin.text"));
+    assert!(
+        ws_obs_events
+            .iter()
+            .any(|e| e == "escalate:mock.app.pdf.tier1")
+    );
+    assert!(
+        ws_obs_events
+            .iter()
+            .any(|e| e == "completed:plugin.pdfium.ws")
+    );
+
+    // Per-scan StartScanOptions override uses a separate registry & observer.
+    let mut scan_registry = ExtractorRegistry::with_builtin_extractors();
+    assert!(scan_registry.disable("builtin.pdf.fast"));
+    let scan_pdfium = Arc::new(AppMockPdfium {
+        id: "plugin.pdfium.override",
+        emitted: "CORP-333333\n",
+        calls: AtomicUsize::new(0),
+    });
+    scan_registry.register(Arc::clone(&scan_pdfium) as Arc<dyn FormatExtractor>);
+    let scan_observer = Arc::new(AppRecordingObserver::default());
+
+    let out_override = start_scan(
+        &ws,
+        ScanSource::Fs(FsDiscoveryConfig::new(vec![data_dir])),
+        StartScanOptions {
+            io_threads: Some(2),
+            cpu_threads: Some(2),
+            include_raw_values: Some(true),
+            extractor_registry: Some(Arc::new(scan_registry)),
+            attempt_observer: Some(
+                Arc::clone(&scan_observer) as Arc<dyn AttemptObserver + Send + Sync>
+            ),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start_scan override")
+    .wait()
+    .expect("wait override");
+    assert_eq!(out_override.final_state, ScanLifecycleState::Completed);
+    assert_eq!(scan_pdfium.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(ws_pdfium.calls.load(Ordering::SeqCst), 2);
+    assert!(
+        scan_observer
+            .events
+            .lock()
+            .expect("lock")
+            .iter()
+            .any(|e| e == "completed:plugin.pdfium.override")
+    );
+
+    // Per-scan ResumeScanOptions override uses the resumed registry & observer.
+    let resume_dir = tmp.path().join("data_resume");
+    fs::create_dir_all(&resume_dir).expect("mkdir data_resume");
+    fs::write(resume_dir.join("part1.pdf"), b"%PDF-1.7\n%resume-p1").expect("write p1");
+    let pause_sess = start_scan(
+        &ws,
+        ScanSource::Fs(FsDiscoveryConfig::new(vec![resume_dir.clone()])),
+        StartScanOptions {
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            include_raw_values: Some(true),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start pause scan");
+    let resume_ulid = pause_sess.scan_ulid().expect("ulid").to_owned();
+    let resume_scan_dir = pause_sess.scan_dir().expect("scan_dir").clone();
+    pause_sess.pause();
+    let paused = pause_sess.wait().expect("wait pause");
+    if !matches!(paused.final_state, ScanLifecycleState::Paused { .. }) {
+        let mut meta = ads_store::ScanMeta::read(&resume_scan_dir).expect("read meta");
+        meta.status = ScanLifecycleState::Paused { epoch: 0 };
+        ads_store::ScanMeta::write_atomic(&resume_scan_dir, &meta).expect("write paused meta");
+    }
+
+    fs::write(resume_dir.join("part2.pdf"), b"%PDF-1.7\n%resume-p2").expect("write p2");
+    let mut resume_registry = ExtractorRegistry::with_builtin_extractors();
+    assert!(resume_registry.disable("builtin.pdf.fast"));
+    let resume_pdfium = Arc::new(AppMockPdfium {
+        id: "plugin.pdfium.resume",
+        emitted: "CORP-444444\n",
+        calls: AtomicUsize::new(0),
+    });
+    resume_registry.register(Arc::clone(&resume_pdfium) as Arc<dyn FormatExtractor>);
+    let resume_observer = Arc::new(AppRecordingObserver::default());
+
+    let out_resume = resume_scan(
+        &ws,
+        &resume_ulid,
+        ResumeScanOptions {
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            extractor_registry: Some(Arc::new(resume_registry)),
+            attempt_observer: Some(
+                Arc::clone(&resume_observer) as Arc<dyn AttemptObserver + Send + Sync>
+            ),
+            ..ResumeScanOptions::default()
+        },
+    )
+    .expect("resume_scan override")
+    .wait()
+    .expect("wait resume override");
+    assert_eq!(out_resume.final_state, ScanLifecycleState::Completed);
+    assert!(resume_pdfium.calls.load(Ordering::SeqCst) >= 1);
+    assert!(
+        resume_observer
+            .events
+            .lock()
+            .expect("lock")
+            .iter()
+            .any(|e| e == "completed:plugin.pdfium.resume")
+    );
+}
+
+#[test]
+fn non_fs_source_providers_locator_delegates_custom_validator_and_mixed_mask_scan() {
+    use ads_app::{
+        CustomValidator, LocatorResolverDelegate, MaskObjectDisposition, SourceLocatorProvider,
+        SourceProviderError, SourceSlice, Verdict,
+    };
+    use ads_extract::ExtractContext;
+    use ads_extract::source::RandomAccessSource;
+    use ads_sink::{FindingBatch, FindingRecord, ObjectScanSummary, ObjectStatus, ResultSink};
+    use ads_store::{ScanStore, ScanStoreConfig};
+    use ads_types::{
+        DetectorId, FindingFlags, Locator, LocatorSegment, NORMALIZER_VERSION_V1, ReadPlan,
+    };
+    use ads_validate::ValidatorSpec;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingValidator {
+        calls: AtomicUsize,
+    }
+    impl CustomValidator for CountingValidator {
+        fn validate_batch(
+            &self,
+            plugin_id: &str,
+            _detector_key: &str,
+            values: &[&[u8]],
+            out_verdicts: &mut [Verdict],
+        ) {
+            if plugin_id == "val.corp" {
+                self.calls.fetch_add(values.len(), Ordering::SeqCst);
+                out_verdicts.fill(Verdict::Pass);
+            } else {
+                out_verdicts.fill(Verdict::Unknown);
+            }
+        }
+    }
+
+    struct MockPgSourceProvider {
+        calls: AtomicUsize,
+        row_text: String,
+    }
+    impl SourceLocatorProvider for MockPgSourceProvider {
+        #[allow(clippy::unnecessary_literal_bound)]
+        fn provider_name(&self) -> &str {
+            "mock-postgres"
+        }
+
+        fn supports(&self, uri: &str, locator: &Locator) -> bool {
+            uri.starts_with("postgres://")
+                && matches!(
+                    locator.segments.as_slice(),
+                    [LocatorSegment::DbRecord { .. } | LocatorSegment::FileByteRange { .. }]
+                )
+        }
+
+        fn read_locator_slice(
+            &self,
+            uri: &str,
+            locator: &Locator,
+            _context_bytes: usize,
+        ) -> Result<SourceSlice, SourceProviderError> {
+            if !self.supports(uri, locator) {
+                return Err(SourceProviderError::UnsupportedLocator);
+            }
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(SourceSlice::from_text(self.row_text.clone()))
+        }
+    }
+
+    struct MockDocDelegate {
+        calls: AtomicUsize,
+        page_text: String,
+    }
+    impl LocatorResolverDelegate for MockDocDelegate {
+        #[allow(clippy::unnecessary_literal_bound)]
+        fn delegate_name(&self) -> &str {
+            "mock-pdf-delegate"
+        }
+
+        fn supports(&self, file_path: &Path, locator: &Locator) -> bool {
+            file_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+                && matches!(
+                    locator.segments.as_slice(),
+                    [LocatorSegment::DocumentPage { .. }]
+                )
+        }
+
+        fn resolve_document_page_text(
+            &self,
+            _source: &Arc<dyn RandomAccessSource>,
+            _name_hint: Option<&str>,
+            page: u32,
+            _ctx: &ExtractContext<'_>,
+        ) -> Result<Option<String>, ads_extract::ExtractError> {
+            if page == 3 {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                return Ok(Some(self.page_text.clone()));
+            }
+            Ok(None)
+        }
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("ws");
+    let store = WorkspaceStore::portable(&ws_dir);
+    store.init_dirs().expect("init dirs");
+    let sk = signing_key(91);
+    store
+        .save_trust(&TrustConfig {
+            schema_version: 1,
+            use_builtin_keys: false,
+            trusted_pubkeys: vec![hex::encode(sk.verifying_key().as_bytes())],
+        })
+        .expect("save trust");
+
+    let mut det = cbor_detector(
+        "corp.custom.id",
+        "1.0.0",
+        r"CORP-[0-9]{6}",
+        "Alnum",
+        "Alnum",
+        "high",
+        "Raw",
+    );
+    {
+        let map = det.as_map_mut().expect("map");
+        let idx = map
+            .iter()
+            .position(|(k, _)| k.as_text() == Some("validators"))
+            .expect("validators");
+        map[idx].1 = ciborium::Value::serialized(&vec![ValidatorSpec::CustomValidator {
+            plugin_id: String::from("val.corp"),
+        }])
+        .expect("serialize validators");
+    }
+    let pack_bytes =
+        build_signed_pack_bytes(&sk, "pack.corp.m25d", "1.0.0", &[det], &BTreeMap::new());
+    fs::write(store.paths().packs_dir().join("corp.adspack"), pack_bytes).expect("write pack");
+
+    let validator = Arc::new(CountingValidator {
+        calls: AtomicUsize::new(0),
+    });
+    let pg_text = "pg row: CORP-111111 and CORP-222222";
+    let pg_provider = Arc::new(MockPgSourceProvider {
+        calls: AtomicUsize::new(0),
+        row_text: String::from(pg_text),
+    });
+    let doc_delegate = Arc::new(MockDocDelegate {
+        calls: AtomicUsize::new(0),
+        page_text: String::from("page 3: CORP-333333"),
+    });
+
+    let mut open_opts = WorkspaceOpenOptions::portable(&ws_dir);
+    open_opts.pack_discovery.env_packs_dir_override = Some(None);
+    open_opts.pack_discovery.binary_packs_dir_override = Some(None);
+    open_opts.custom_validator =
+        Some(Arc::clone(&validator) as Arc<dyn CustomValidator + Send + Sync>);
+    open_opts.source_locator_providers =
+        vec![Arc::clone(&pg_provider) as Arc<dyn SourceLocatorProvider>];
+    open_opts.locator_delegates =
+        vec![Arc::clone(&doc_delegate) as Arc<dyn LocatorResolverDelegate>];
+
+    let ws = Workspace::open_with_keystore(open_opts, Box::new(InMemoryKeystoreBackend::new()))
+        .expect("open workspace with M3 hooks");
+    assert_eq!(ws.source_locator_providers().len(), 1);
+    assert_eq!(ws.locator_delegates().len(), 1);
+
+    let key = ws.active_key();
+    let key_id = *key.key_id();
+    let plan = ws.plan();
+    let det_id = plan
+        .find_detector("corp.custom.id")
+        .unwrap_or(DetectorId(0));
+    let hmac1 = key.compute_value_hmac("corp.custom.id", NORMALIZER_VERSION_V1, b"CORP-111111");
+    let hmac2 = key.compute_value_hmac("corp.custom.id", NORMALIZER_VERSION_V1, b"CORP-222222");
+    let hmac3 = key.compute_value_hmac("corp.custom.id", NORMALIZER_VERSION_V1, b"CORP-333333");
+
+    // Local file + synthetic PDF file for M2 reveal_finding_at_path + delegate
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    let a_path = data_dir.join("a.txt");
+    let a_text = "local CORP-111111 end";
+    fs::write(&a_path, a_text.as_bytes()).expect("write a.txt");
+    let a_uri = format!("file://{}", a_path.display());
+    let a_start = a_text.find("CORP-111111").unwrap() as u64;
+    let a_end = a_start + "CORP-111111".len() as u64;
+
+    let pdf_path = data_dir.join("delegated.pdf");
+    fs::write(&pdf_path, b"%PDF-1.7\n%stub").expect("write pdf");
+
+    let pg_uri = "postgres://db/app#public.users";
+    let pg_first_start = pg_text.find("CORP-111111").unwrap() as u64;
+    let pg_first_end = pg_first_start + "CORP-111111".len() as u64;
+    let pg_second_start = pg_text.find("CORP-222222").unwrap() as u64;
+    let pg_second_end = pg_second_start + "CORP-222222".len() as u64;
+
+    let make_finding =
+        |object_id: u64, value_hmac: ads_types::Hmac256, locator: Locator| FindingRecord {
+            object_id,
+            detector_id: det_id,
+            severity: Severity::High,
+            flags: FindingFlags::default(),
+            value_hmac,
+            masked_preview: ads_types::MaskedPreview::from("CORP-******"),
+            locator,
+            confidence_bp: 10_000,
+            detector_key: String::from("corp.custom.id"),
+            normalizer: ads_types::Normalizer::Raw,
+            normalizer_version: NORMALIZER_VERSION_V1,
+            raw_value: None,
+            sanitized_context: None,
+        };
+
+    // Persist a mixed scan (file:// object_id=1 + postgres:// object_id=2 with 2 findings + delegated.pdf object_id=3)
+    let scan_ulid = "01JMIXEDSCANM25D0000000001";
+    let scan_store = ScanStore::create(
+        ws.paths().data_dir(),
+        ScanStoreConfig {
+            scan_ulid: Some(String::from(scan_ulid)),
+            started_at_ns: 1_700_000_000,
+            key_id,
+            plan_fingerprint: ws.plan_fingerprint(),
+            read_plan: ReadPlan::Full,
+            scan_profile: ws.active_profile().id,
+            include_raw_values: false,
+            distinct_spill_threshold_bytes: 0,
+            detector_manifest: ads_app::detector_manifest_from_plan(&plan),
+            untrusted_packs_allowed: false,
+            untrusted_pack_ids: Vec::new(),
+            targets: vec![data_dir.display().to_string(), String::from(pg_uri)],
+            job_id: None,
+            trigger: ads_app::ScanTrigger::Cli,
+        },
+        Arc::clone(ws.governor()),
+    )
+    .expect("create mixed scan");
+
+    let mut w = scan_store.open_worker_writer(0).expect("open writer");
+    let mut sum1 = ObjectScanSummary::new(1, &a_uri, ObjectStatus::Affected);
+    sum1.occurrence_count = 1;
+    sum1.distinct_value_count = 1;
+    let f1 = make_finding(1, hmac1, Locator::file_byte_range(&a_uri, a_start, a_end));
+
+    let mut sum2 = ObjectScanSummary::new(2, pg_uri, ObjectStatus::Affected);
+    sum2.occurrence_count = 2;
+    sum2.distinct_value_count = 2;
+    let f2a = make_finding(
+        2,
+        hmac1,
+        Locator::new(
+            pg_uri,
+            vec![LocatorSegment::DbRecord {
+                schema: Some(String::from("public")),
+                table: String::from("users"),
+                row_locator: String::from("id=1"),
+                column: String::from("notes"),
+                byte_range: Some((pg_first_start, pg_first_end)),
+            }],
+        ),
+    );
+    let f2b = make_finding(
+        2,
+        hmac2,
+        Locator::new(
+            pg_uri,
+            vec![LocatorSegment::DbRecord {
+                schema: Some(String::from("public")),
+                table: String::from("users"),
+                row_locator: String::from("id=1"),
+                column: String::from("notes"),
+                byte_range: Some((pg_second_start, pg_second_end)),
+            }],
+        ),
+    );
+
+    let pdf_uri = format!("file://{}", pdf_path.display());
+    let mut sum3 = ObjectScanSummary::new(3, &pdf_uri, ObjectStatus::Affected);
+    sum3.occurrence_count = 1;
+    sum3.distinct_value_count = 1;
+    let f_pdf_in_scan = make_finding(
+        3,
+        hmac3,
+        Locator::new(&pdf_uri, vec![LocatorSegment::DocumentPage { page: 3 }]),
+    );
+
+    w.emit_batch(FindingBatch::new(
+        vec![f1, f2a.clone(), f2b.clone(), f_pdf_in_scan],
+        vec![sum1, sum2, sum3],
+        Vec::new(),
+    ))
+    .expect("emit mixed batch");
+    w.flush().expect("flush");
+    scan_store
+        .record_state_transition(ScanLifecycleState::Completed)
+        .expect("complete");
+    scan_store.finalize().expect("finalize");
+    drop(scan_store);
+
+    // 1. RevealContextService: reveal_finding_for_source on postgres:// + file:// + reveal_finding_at_path with delegate & inherited custom_validator
+    let reveal_svc = ws.reveal_service();
+    let raw_opts = RevealContextOptions {
+        mode: ContextDisplayMode::Raw,
+        ..RevealContextOptions::default()
+    };
+
+    match reveal_svc
+        .reveal_finding_for_source(pg_uri, &f2a, key_id, None, &raw_opts)
+        .expect("reveal pg f2a")
+    {
+        RevealContextOutcome::Revealed {
+            matched_value,
+            status,
+            ..
+        } => {
+            assert_eq!(status, SpanVerifyStatus::Verified);
+            assert_eq!(
+                matched_value.as_deref().map(String::as_str),
+                Some("CORP-111111")
+            );
+        }
+        other => panic!("expected Verified pg reveal, got {other:?}"),
+    }
+    assert!(
+        validator.calls.load(Ordering::SeqCst) >= 1,
+        "must inherit workspace.custom_validator()"
+    );
+    assert_eq!(pg_provider.calls.load(Ordering::SeqCst), 1);
+
+    // reveal_finding_for_source on file:// URI
+    let f_local = make_finding(1, hmac1, Locator::file_byte_range(&a_uri, a_start, a_end));
+    match reveal_svc
+        .reveal_finding_for_source(&a_uri, &f_local, key_id, None, &raw_opts)
+        .expect("reveal file:// via for_source")
+    {
+        RevealContextOutcome::Revealed {
+            matched_value,
+            status,
+            ..
+        } => {
+            assert_eq!(status, SpanVerifyStatus::Verified);
+            assert_eq!(
+                matched_value.as_deref().map(String::as_str),
+                Some("CORP-111111")
+            );
+        }
+        other => panic!("expected Verified file:// reveal, got {other:?}"),
+    }
+
+    // M2 reveal_finding_at_path + FormatLocatorResolver delegate
+    let f_pdf = make_finding(
+        3,
+        hmac3,
+        Locator::new(
+            "file:///delegated.pdf",
+            vec![LocatorSegment::DocumentPage { page: 3 }],
+        ),
+    );
+    match reveal_svc
+        .reveal_finding_at_path(&pdf_path, &f_pdf, key_id, None, &raw_opts)
+        .expect("reveal_finding_at_path with delegate")
+    {
+        RevealContextOutcome::Revealed {
+            matched_value,
+            status,
+            ..
+        } => {
+            assert_eq!(status, SpanVerifyStatus::Verified);
+            assert_eq!(
+                matched_value.as_deref().map(String::as_str),
+                Some("CORP-333333")
+            );
+        }
+        other => panic!("expected Verified delegated pdf reveal, got {other:?}"),
+    }
+    assert_eq!(doc_delegate.calls.load(Ordering::SeqCst), 1);
+
+    // Unregistered non-file:// URI in reveal_finding_for_source -> UnsupportedLocator (no InvalidFileUri)
+    let s3_unreg = reveal_svc
+        .reveal_finding_for_source("s3://unregistered/obj", &f2a, key_id, None, &raw_opts)
+        .expect("unregistered non-file URI must not error with InvalidFileUri");
+    assert_eq!(s3_unreg, RevealContextOutcome::UnsupportedLocator);
+
+    // 2. ExportService --reveal-on-export uses source_locator_providers + locator_delegates + custom_validator
+    let mut exported = Vec::new();
+    ws.export_service()
+        .export_scan_to_writer(
+            scan_ulid,
+            &mut exported,
+            &ExportScanOptions {
+                format: ExportFormat::Jsonl,
+                include_raw_values: true,
+                reveal_on_export: true,
+                ..ExportScanOptions::default()
+            },
+        )
+        .expect("export with reveal_on_export");
+    let exported_str = String::from_utf8(exported).expect("utf8");
+    assert!(exported_str.contains("CORP-111111"));
+    assert!(exported_str.contains("CORP-222222"));
+    assert!(exported_str.contains("CORP-333333"));
+    assert_eq!(doc_delegate.calls.load(Ordering::SeqCst), 2);
+
+    // 3. Mixed batch mask_scan: masks file://, marks postgres:// as UnsupportedSource without failing
+    let before_mask_validator_calls = validator.calls.load(Ordering::SeqCst);
+    let out_dir = tmp.path().join("masked_out");
+    let mut mask_opts = MaskRequestOptions::new(ads_app::MaskMode::Out {
+        path: out_dir.clone(),
+        force: false,
+    });
+    mask_opts.object_ids = vec![1, 2];
+    let mask_report = ws
+        .mask_service()
+        .mask_scan(scan_ulid, &mask_opts)
+        .expect("mixed mask_scan must succeed");
+
+    assert!(
+        validator.calls.load(Ordering::SeqCst) > before_mask_validator_calls,
+        "mask_scan must inherit workspace.custom_validator()"
+    );
+    assert_eq!(mask_report.masked_objects, 1);
+    assert_eq!(mask_report.total_replaced, 1);
+    assert_eq!(mask_report.aborted_objects, 0);
+    assert_eq!(mask_report.unsupported_sources, 1);
+    assert_eq!(mask_report.objects.len(), 2);
+
+    let file_res = mask_report
+        .objects
+        .iter()
+        .find(|o| o.object_id == 1)
+        .expect("file obj");
+    assert_eq!(file_res.source_uri, a_uri);
+    assert_eq!(file_res.source_path, a_path);
+    assert!(matches!(
+        file_res.disposition,
+        MaskObjectDisposition::Processed(MaskOutcome::Masked {
+            replaced_count: 1,
+            ..
+        })
+    ));
+    let masked_out_path = file_res.output_path.as_ref().expect("out path");
+    assert_eq!(
+        fs::read_to_string(masked_out_path).expect("read masked out"),
+        "local CO**-****11 end"
+    );
+
+    let pg_res = mask_report
+        .objects
+        .iter()
+        .find(|o| o.object_id == 2)
+        .expect("pg obj");
+    assert_eq!(pg_res.source_uri, pg_uri);
+    assert!(pg_res.source_path.as_os_str().is_empty());
+    assert!(pg_res.output_path.is_none());
+    assert!(matches!(
+        pg_res.disposition,
+        MaskObjectDisposition::UnsupportedSource { ref uri, .. } if uri == pg_uri
+    ));
+}
+
+#[test]
+fn workspace_exporter_registry_supports_plugin_selector_and_preserves_builtin_format() {
+    struct MockAppParquetExporter;
+
+    impl PostScanExporter for MockAppParquetExporter {
+        #[allow(clippy::unnecessary_literal_bound)]
+        fn format_id(&self) -> &str {
+            "parquet"
+        }
+
+        fn supports_streaming(&self) -> bool {
+            false
+        }
+
+        fn export_post_scan(
+            &self,
+            store: &ScanStore,
+            writer: &mut dyn std::io::Write,
+            options: &PostScanExportOptions<'_>,
+        ) -> Result<(), ExportError> {
+            let meta = store.meta();
+            let table = ads_export::stage_b::ManifestMetaTable::build(&meta, options);
+            let mut count = 0usize;
+            ads_export::stage_b::for_each_affected_finding(store, |row, summary, finding| {
+                let dto = ads_export::stage_b::build_export_finding_dto(
+                    &meta, row, summary, finding, &table, options,
+                );
+                assert!(dto.raw_value.is_none());
+                count += 1;
+                Ok(())
+            })?;
+            write!(writer, "PARQUET_MOCK:{count}")?;
+            Ok(())
+        }
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_root = tmp.path().join("ws");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    fs::write(data_dir.join("sample.txt"), "ИНН 500100732259").expect("write sample");
+
+    let sk = signing_key(91);
+    drop(setup_workspace_with_pack(
+        &ws_root,
+        &sk,
+        "inn.adspack",
+        "pack.inn",
+        &[make_inn_detector()],
+    ));
+
+    let mut registry = ExporterRegistry::with_builtin_exporters();
+    registry.register(Arc::new(MockAppParquetExporter));
+    let registry = Arc::new(registry);
+
+    let mut ws_opts = WorkspaceOpenOptions {
+        exporter_registry: Some(Arc::clone(&registry)),
+        ..WorkspaceOpenOptions::portable(&ws_root)
+    };
+    ws_opts.pack_discovery.env_packs_dir_override = Some(None);
+    ws_opts.pack_discovery.binary_packs_dir_override = Some(None);
+    let ws = Workspace::open_with_keystore(ws_opts, Box::new(InMemoryKeystoreBackend::new()))
+        .expect("open workspace with custom exporter_registry");
+
+    assert!(ws.exporter_registry().get("parquet").is_some());
+
+    let scan_out = start_scan(
+        &ws,
+        ScanSource::fs_paths(vec![data_dir]),
+        StartScanOptions::default(),
+    )
+    .expect("start scan")
+    .wait()
+    .expect("wait scan");
+    let scan_ulid = scan_out.scan_ulid.expect("scan_ulid");
+
+    let export_svc = ws.export_service();
+
+    // 1. Plugin format via ExportFormatSelector::Plugin
+    let mut plugin_buf = Vec::new();
+    export_svc
+        .export_scan_to_writer(
+            &scan_ulid,
+            &mut plugin_buf,
+            &ExportScanOptions {
+                format_selector: Some(ExportFormatSelector::Plugin(String::from("parquet"))),
+                ..ExportScanOptions::default()
+            },
+        )
+        .expect("export plugin parquet to writer");
+    assert_eq!(String::from_utf8(plugin_buf).unwrap(), "PARQUET_MOCK:1");
+
+    let parquet_path = tmp.path().join("out.parquet");
+    export_svc
+        .export_scan_to_path(
+            &scan_ulid,
+            &parquet_path,
+            &ExportScanOptions {
+                format_selector: Some(ExportFormatSelector::Plugin(String::from("parquet"))),
+                ..ExportScanOptions::default()
+            },
+        )
+        .expect("export plugin parquet to path");
+    assert_eq!(fs::read_to_string(&parquet_path).unwrap(), "PARQUET_MOCK:1");
+
+    // 2. Backwards-compatible ExportScanOptions.format without format_selector
+    let mut jsonl_buf = Vec::new();
+    export_svc
+        .export_scan_to_writer(
+            &scan_ulid,
+            &mut jsonl_buf,
+            &ExportScanOptions {
+                format: ExportFormat::Jsonl,
+                ..ExportScanOptions::default()
+            },
+        )
+        .expect("export builtin jsonl via legacy format field");
+    assert!(String::from_utf8(jsonl_buf).unwrap().contains("test.inn"));
+
+    // 3. Unknown format returns AppError::Export(ExportError::UnsupportedExportFormat)
+    let err = export_svc
+        .export_scan_to_writer(
+            &scan_ulid,
+            Vec::new(),
+            &ExportScanOptions {
+                format_selector: Some(ExportFormatSelector::Plugin(String::from("unknownfmt"))),
+                ..ExportScanOptions::default()
+            },
+        )
+        .expect_err("unknownfmt must fail");
+    match err {
+        AppError::Export(ExportError::UnsupportedExportFormat { format, available }) => {
+            assert_eq!(format, "unknownfmt");
+            assert!(available.contains(&String::from("parquet")));
+            assert!(available.contains(&String::from("jsonl")));
+        }
+        other => panic!("expected UnsupportedExportFormat, got {other:?}"),
+    }
 }

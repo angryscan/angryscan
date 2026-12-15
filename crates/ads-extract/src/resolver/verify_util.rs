@@ -11,8 +11,8 @@ use ads_pack::Detector;
 use ads_pattern::{BoundaryRule, BoundarySpec};
 use ads_reveal::{
     DetectorCatalog, KeyLookup, LedgerMasterKey, ResolveLocatorRequest, ResolveOutcome,
-    ResolvedContextMeta, ResolvedLocatorSpan, SpanVerifyStatus, UserSigBoundary, UserSignatureSpec,
-    verify_live_span,
+    ResolvedContextMeta, ResolvedLocatorSpan, SpanVerifyStatus, UserRegexSpec, UserSigBoundary,
+    UserSignatureSpec, verify_live_span,
 };
 use ads_types::{Hmac256, NORMALIZER_VERSION_V1};
 use ads_validate::{CustomValidator, DictionaryProvider, InMemoryDictionaryProvider};
@@ -35,6 +35,7 @@ pub(crate) enum CatalogRule<'a> {
         dictionaries: Option<&'a dyn DictionaryProvider>,
     },
     UserSignature(&'a UserSignatureSpec),
+    UserRegex(&'a UserRegexSpec),
 }
 
 impl<'a> CatalogRule<'a> {
@@ -54,6 +55,7 @@ impl<'a> CatalogRule<'a> {
                     sig.literal.len()
                 }
             }
+            Self::UserRegex(regex) => regex.pattern.max_match_bytes(),
         }
     }
 
@@ -61,6 +63,7 @@ impl<'a> CatalogRule<'a> {
         match self {
             Self::Detector { detector, .. } => detector.mask_default,
             Self::UserSignature(sig) => sig.mask_default,
+            Self::UserRegex(regex) => regex.mask_default,
         }
     }
 
@@ -68,6 +71,7 @@ impl<'a> CatalogRule<'a> {
         match self {
             Self::Detector { detector, .. } => detector.key.as_str(),
             Self::UserSignature(sig) => sig.key.as_str(),
+            Self::UserRegex(regex) => regex.key.as_str(),
         }
     }
 }
@@ -87,6 +91,9 @@ pub(crate) fn lookup_rule<'a>(
     }
     if let Some(sig) = catalog.get_user_signature(detector_key) {
         return Ok(CatalogRule::UserSignature(sig));
+    }
+    if let Some(regex) = catalog.get_user_regex(detector_key) {
+        return Ok(CatalogRule::UserRegex(regex));
     }
     Err(Box::new(ResolveOutcome::DetectorNotFound))
 }
@@ -155,6 +162,44 @@ fn verify_user_signature_span(
     let normalized = sig.normalizer().normalize(span_str);
     let actual_hmac =
         master_key.compute_value_hmac(&sig.key, NORMALIZER_VERSION_V1, normalized.as_bytes());
+    if actual_hmac == expected_value_hmac {
+        SpanVerifyStatus::Verified
+    } else {
+        SpanVerifyStatus::ValueChanged
+    }
+}
+
+fn verify_user_regex_span(
+    text: &str,
+    span: Range<usize>,
+    is_at_start: bool,
+    is_at_end: bool,
+    regex: &UserRegexSpec,
+    master_key: &LedgerMasterKey,
+    expected_value_hmac: Hmac256,
+) -> SpanVerifyStatus {
+    if span.start > span.end
+        || span.end > text.len()
+        || !text.is_char_boundary(span.start)
+        || !text.is_char_boundary(span.end)
+    {
+        return SpanVerifyStatus::NotAMatch;
+    }
+    let span_str = &text[span.start..span.end];
+    if !regex.pattern.is_anchored_match(span_str) {
+        return SpanVerifyStatus::NotAMatch;
+    }
+
+    let boundary = user_sig_boundary_rule(regex.boundary_mode);
+    let starts_at_bof = is_at_start && span.start == 0;
+    let ends_at_eof = is_at_end && span.end == text.len();
+    if !boundary.check_boundaries(text, span.start, span.end, starts_at_bof, ends_at_eof) {
+        return SpanVerifyStatus::BoundaryBroken;
+    }
+
+    let normalized = regex.normalizer.normalize(span_str);
+    let actual_hmac =
+        master_key.compute_value_hmac(&regex.key, NORMALIZER_VERSION_V1, normalized.as_bytes());
     if actual_hmac == expected_value_hmac {
         SpanVerifyStatus::Verified
     } else {
@@ -233,6 +278,15 @@ pub(crate) fn verify_utf8_span_window(
             master_key,
             expected_value_hmac,
         )),
+        CatalogRule::UserRegex(regex) => Ok(verify_user_regex_span(
+            text,
+            span,
+            is_at_start,
+            is_at_end,
+            regex,
+            master_key,
+            expected_value_hmac,
+        )),
     }
 }
 
@@ -254,6 +308,10 @@ pub(crate) fn search_and_verify_in_text(
     }
 
     let empty_dicts = InMemoryDictionaryProvider::new();
+    let synthetic_det = match rule {
+        CatalogRule::UserRegex(regex) => Some(regex.to_synthetic_detector()),
+        _ => None,
+    };
     let program = match rule {
         CatalogRule::Detector {
             detector,
@@ -272,6 +330,13 @@ pub(crate) fn search_and_verify_in_text(
                 boundary_mode: sig.boundary_mode,
                 case_insensitive: sig.case_insensitive,
             }],
+        ),
+        CatalogRule::UserRegex(_) => EngineProgram::compile(
+            &[RuleInput {
+                detector: synthetic_det.as_ref().expect("synthetic detector built"),
+                dictionaries: &empty_dicts,
+            }],
+            &[],
         ),
     }
     .map_err(|e| Box::new(ResolveOutcome::IoError(e.to_string())))?;

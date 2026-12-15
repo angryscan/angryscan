@@ -2448,3 +2448,252 @@ fn mask_dry_run_hardlink_mask_char_preserve_format_and_redact_label() {
     let out_label_str = fs::read_to_string(&out_label).unwrap();
     assert_eq!(out_label_str, "card [CARD_PAN] and ИНН [RU_INN_12]\n");
 }
+
+#[test]
+fn cli_reveal_and_mask_handle_mixed_file_and_postgres_scan_without_invalid_file_uri() {
+    use ads_app::{
+        FindingBatch, FindingRecord, ObjectScanSummary, ObjectStatus, ReadPlan, ResultSink,
+        ScanLifecycleState, Severity, Workspace, WorkspaceOpenOptions,
+    };
+    use ads_store::{ScanStore, ScanStoreConfig};
+    use ads_types::{
+        DetectorId, FindingFlags, Locator, LocatorSegment, MaskedPreview, NORMALIZER_VERSION_V1,
+        Normalizer,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let card_fix = build_pack_fixture(tmp.path(), "card", "pack.card", CARD_PAN_YAML, "card.pan");
+    let ws_dir = setup_workspace_with_packs(tmp.path(), &[("card.adspack", &card_fix)]);
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+
+    let a_path = data_dir.join("a.txt");
+    let a_text = "card 4276 3800 1234 5679 ok\n";
+    fs::write(&a_path, a_text.as_bytes()).unwrap();
+
+    let ws = Workspace::open(WorkspaceOpenOptions::portable(&ws_dir)).unwrap();
+    let key = ws.active_key();
+    let key_id = *key.key_id();
+    let plan = ws.plan();
+    let det_id = plan.find_detector("card.pan").unwrap_or(DetectorId(0));
+    let hmac = key.compute_value_hmac("card.pan", NORMALIZER_VERSION_V1, b"4276380012345679");
+
+    let a_uri = format!("file://{}", a_path.display());
+    let a_start = a_text.find("4276 3800 1234 5679").unwrap() as u64;
+    let a_end = a_start + "4276 3800 1234 5679".len() as u64;
+
+    let pg_uri = "postgres://db/app#public.users";
+    let scan_ulid = "01JCLIMIXEDNONFS0000000001";
+    let store = ScanStore::create(
+        ws.paths().data_dir(),
+        ScanStoreConfig {
+            scan_ulid: Some(String::from(scan_ulid)),
+            started_at_ns: 1_700_000_000,
+            key_id,
+            plan_fingerprint: ws.plan_fingerprint(),
+            read_plan: ReadPlan::Full,
+            scan_profile: ws.active_profile().id,
+            include_raw_values: false,
+            distinct_spill_threshold_bytes: 0,
+            detector_manifest: ads_app::detector_manifest_from_plan(&plan),
+            untrusted_packs_allowed: false,
+            untrusted_pack_ids: Vec::new(),
+            targets: vec![data_dir.display().to_string(), String::from(pg_uri)],
+            job_id: None,
+            trigger: ads_app::ScanTrigger::Cli,
+        },
+        std::sync::Arc::clone(ws.governor()),
+    )
+    .unwrap();
+    let mut writer = store.open_worker_writer(0).unwrap();
+
+    let make_card_finding = |object_id: u64, locator: Locator| FindingRecord {
+        object_id,
+        detector_id: det_id,
+        severity: Severity::High,
+        flags: FindingFlags::default(),
+        value_hmac: hmac,
+        masked_preview: MaskedPreview::from("4276 **** **** 5679"),
+        locator,
+        confidence_bp: 10_000,
+        detector_key: String::from("card.pan"),
+        normalizer: Normalizer::DigitsOnly,
+        normalizer_version: NORMALIZER_VERSION_V1,
+        raw_value: None,
+        sanitized_context: None,
+    };
+
+    let mut s1 = ObjectScanSummary::new(1, &a_uri, ObjectStatus::Affected);
+    s1.occurrence_count = 1;
+    s1.distinct_value_count = 1;
+    let f1 = make_card_finding(1, Locator::file_byte_range(&a_uri, a_start, a_end));
+
+    let mut s2 = ObjectScanSummary::new(2, pg_uri, ObjectStatus::Affected);
+    s2.occurrence_count = 2;
+    s2.distinct_value_count = 1;
+    let f2a = make_card_finding(
+        2,
+        Locator::new(
+            pg_uri,
+            vec![LocatorSegment::DbRecord {
+                schema: Some(String::from("public")),
+                table: String::from("users"),
+                row_locator: String::from("id=1"),
+                column: String::from("pan"),
+                byte_range: Some((0, 19)),
+            }],
+        ),
+    );
+    let f2b = make_card_finding(
+        2,
+        Locator::new(
+            pg_uri,
+            vec![LocatorSegment::DbRecord {
+                schema: Some(String::from("public")),
+                table: String::from("users"),
+                row_locator: String::from("id=2"),
+                column: String::from("pan"),
+                byte_range: Some((0, 19)),
+            }],
+        ),
+    );
+    writer
+        .emit_batch(FindingBatch::new(
+            vec![f1, f2a, f2b],
+            vec![s1, s2],
+            Vec::new(),
+        ))
+        .unwrap();
+    writer.flush().unwrap();
+    store
+        .record_state_transition(ScanLifecycleState::Completed)
+        .unwrap();
+    store.finalize().unwrap();
+    drop(store);
+    drop(ws);
+
+    // 1. `angryscan reveal --scan <ID> --object 2 --json` (targets.len() > 1) must NOT fail with InvalidFileUri
+    let rev = run_cli(&[
+        "--workspace",
+        ws_dir.to_str().unwrap(),
+        "--json",
+        "reveal",
+        "--scan",
+        scan_ulid,
+        "--object",
+        "2",
+    ]);
+    assert_eq!(rev.status.code(), Some(1));
+    let rev_stderr = String::from_utf8_lossy(&rev.stderr);
+    assert!(
+        !rev_stderr.contains("invalid file:// URI") && !rev_stderr.contains("InvalidFileUri"),
+        "reveal must not fail with InvalidFileUri on postgres://: {rev_stderr}"
+    );
+    let rev_json: Value = serde_json::from_slice(&rev.stdout).expect("valid reveal json");
+    let rev_findings = rev_json["findings"].as_array().unwrap();
+    assert_eq!(rev_findings.len(), 2);
+    assert_eq!(rev_findings[0]["outcome"], "unsupported_locator");
+    assert_eq!(rev_findings[1]["outcome"], "unsupported_locator");
+
+    // 2. `angryscan mask --scan <ID> --dry-run --json` masks file:// and reports unsupported_sources == 1
+    let mask_json_out = run_cli(&[
+        "--workspace",
+        ws_dir.to_str().unwrap(),
+        "--json",
+        "mask",
+        "--scan",
+        scan_ulid,
+        "--dry-run",
+    ]);
+    assert!(
+        mask_json_out.status.success(),
+        "mask --dry-run failed: {}",
+        String::from_utf8_lossy(&mask_json_out.stderr)
+    );
+    let mask_json: Value = serde_json::from_slice(&mask_json_out.stdout).unwrap();
+    assert_eq!(mask_json["masked_objects"], 1);
+    assert_eq!(mask_json["aborted_objects"], 0);
+    assert_eq!(mask_json["unsupported_sources"], 1);
+    let objs = mask_json["objects"].as_array().unwrap();
+    assert_eq!(objs[1]["source_uri"], pg_uri);
+    assert_eq!(objs[1]["source_path"], "");
+    assert_eq!(objs[1]["status"], "unsupported_source");
+
+    // 3. Text output prints source_uri when source_path is empty
+    let mask_text_out = run_cli(&[
+        "--workspace",
+        ws_dir.to_str().unwrap(),
+        "mask",
+        "--scan",
+        scan_ulid,
+        "--dry-run",
+    ]);
+    assert!(mask_text_out.status.success());
+    let text_stdout = String::from_utf8_lossy(&mask_text_out.stdout);
+    assert!(
+        text_stdout.contains(pg_uri),
+        "text output must print source_uri fallback for empty source_path: {text_stdout}"
+    );
+    assert!(text_stdout.contains("unsupported_sources=1"));
+}
+
+#[test]
+fn export_unknown_format_returns_exit_code_1_with_available_formats() {
+    let tmp = TempDir::new().unwrap();
+    let inn_fix = build_pack_fixture(tmp.path(), "inn", "ads.inn", INN_YAML, "ru.inn.12");
+    let ws = setup_workspace_with_packs(tmp.path(), &[("inn.adspack", &inn_fix)]);
+
+    let data = tmp.path().join("exp_unknown_data");
+    write_file(&data.join("doc.txt"), b"INN 500100732259");
+
+    let scan = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "scan",
+        data.to_str().unwrap(),
+    ]);
+    assert!(scan.status.success());
+    let ulid = serde_json::from_slice::<Value>(&scan.stdout).unwrap()["scan_ulid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let unknown = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "export",
+        &ulid,
+        "--format",
+        "unknownfmt",
+    ]);
+    assert_eq!(
+        unknown.status.code(),
+        Some(1),
+        "unknown export format must exit with code 1 (not clap code 2); stderr: {}",
+        String::from_utf8_lossy(&unknown.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&unknown.stderr);
+    assert!(stderr.contains("unknownfmt"), "stderr: {stderr}");
+    for expected in ["jsonl", "csv", "sarif", "html", "xlsx"] {
+        assert!(
+            stderr.contains(expected),
+            "expected '{expected}' in stderr: {stderr}"
+        );
+    }
+
+    // Built-in formats remain case-insensitive via ExportFormatSelector
+    let jsonl_upper = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "export",
+        &ulid,
+        "--format",
+        "JSONL",
+    ]);
+    assert!(
+        jsonl_upper.status.success(),
+        "uppercase JSONL export failed: {}",
+        String::from_utf8_lossy(&jsonl_upper.stderr)
+    );
+}

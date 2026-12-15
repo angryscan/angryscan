@@ -1,12 +1,16 @@
 //! Core synchronous detection contracts (`Engine`, `Program`, `Scratch`) and scan DTOs.
 
+use std::any::Any;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-pub use ads_engine_rust::UserSigBoundary;
+pub use ads_engine_rust::{CandidateSpan, ScanWindowContext, UserSigBoundary};
 use ads_mask::MaskConfig;
-use ads_pack::{OverlayDiagnostic, Pack, PackSourceKind};
-use ads_types::{DetectorId, FindingFlags, PluginFaultSummary, Severity, StreamOverlapWindow};
+use ads_pack::{OverlayDiagnostic, Pack, PackSourceKind, ResolvedDetector};
+use ads_pattern::{BoundaryRule, BoundarySpec, LinearPattern, PatternError};
+use ads_types::{
+    DetectorId, FindingFlags, Normalizer, PluginFaultSummary, Severity, StreamOverlapWindow,
+};
 use ads_validate::{CustomValidator, ValidatorStrength};
 
 use crate::error::{DetectError, ScratchBudget};
@@ -39,6 +43,232 @@ pub struct UserSignature {
     pub mask_default: MaskConfig,
 }
 
+/// Dynamic user-supplied linear regex rule compiled into a [`Program`] without an `.adspack`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserRegexRule {
+    /// Unique canonical key (must be non-empty and not collide with pack or other user keys).
+    pub key: String,
+    /// Linear `Pattern IR` source string to match.
+    pub pattern: String,
+    /// Finding severity level.
+    pub severity: Severity,
+    /// Word/substring boundary requirement around matched spans.
+    pub boundary_mode: UserSigBoundary,
+    /// Enables ASCII case-folding (`(?i:...)` + `Normalizer::AsciiLower`) during matching.
+    pub case_insensitive: bool,
+    /// Default masking configuration for findings produced by this rule.
+    pub mask_default: MaskConfig,
+}
+
+/// Compiled, validated representation of a [`UserRegexRule`] with parsed [`LinearPattern`] and [`BoundaryRule`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledUserRegex {
+    /// Original user regex rule definition.
+    pub rule: UserRegexRule,
+    /// Parsed linear pattern IR/NFA.
+    pub pattern: LinearPattern,
+    /// Effective boundary rule derived from `rule.boundary_mode`.
+    pub boundary: BoundaryRule,
+}
+
+impl CompiledUserRegex {
+    /// Compiles a [`UserRegexRule`] via [`LinearPattern::parse`], wrapping with `(?i:...)`
+    /// when `rule.case_insensitive` is `true`, and resolving `rule.boundary_mode`.
+    pub fn compile(rule: UserRegexRule) -> Result<Self, PatternError> {
+        let parsed = LinearPattern::parse(&rule.pattern)?;
+        let pattern = if rule.case_insensitive {
+            let wrapped = format!("(?i:{})", rule.pattern);
+            LinearPattern::parse(&wrapped)?
+        } else {
+            parsed
+        };
+        let boundary = user_sig_boundary_rule(rule.boundary_mode);
+        Ok(Self {
+            rule,
+            pattern,
+            boundary,
+        })
+    }
+
+    /// Returns the canonical [`Normalizer`] used for `value_hmac` and validation of this rule.
+    #[must_use]
+    pub const fn normalizer(&self) -> Normalizer {
+        if self.rule.case_insensitive {
+            Normalizer::AsciiLower
+        } else {
+            Normalizer::Raw
+        }
+    }
+}
+
+#[must_use]
+pub(crate) const fn user_sig_boundary_rule(mode: UserSigBoundary) -> BoundaryRule {
+    match mode {
+        UserSigBoundary::Substring => BoundaryRule::new(BoundarySpec::None, BoundarySpec::None),
+        UserSigBoundary::WordPrefix => {
+            BoundaryRule::new(BoundarySpec::WordUnicode, BoundarySpec::None)
+        }
+        UserSigBoundary::WholeWord => {
+            BoundaryRule::new(BoundarySpec::WordUnicode, BoundarySpec::WordUnicode)
+        }
+    }
+}
+
+/// Rule descriptor passed to [`CandidateBackend::claim_rule`] and [`CandidateBackend::compile`].
+#[derive(Debug, Clone, Copy)]
+pub enum CandidateRule<'a> {
+    /// Detector definition resolved from an `.adspack` catalog.
+    Pack(&'a ResolvedDetector),
+    /// In-app linear user regex rule without `.adspack` packaging.
+    UserRegex(&'a CompiledUserRegex),
+}
+
+impl CandidateRule<'_> {
+    /// Returns the canonical detector key for this rule.
+    #[must_use]
+    pub fn key(&self) -> &str {
+        match self {
+            Self::Pack(resolved) => &resolved.detector.key,
+            Self::UserRegex(compiled) => &compiled.rule.key,
+        }
+    }
+
+    /// Returns the boundary rule enforced around matched candidate spans.
+    #[must_use]
+    pub fn boundary(&self) -> &BoundaryRule {
+        match self {
+            Self::Pack(resolved) => &resolved.detector.boundary,
+            Self::UserRegex(compiled) => &compiled.boundary,
+        }
+    }
+}
+
+/// Per-worker mutable scratch buffers (`Send`) owned by a compiled [`CandidateProgram`].
+pub trait CandidateScratch: Send {
+    /// Returns the current or estimated working-buffer byte footprint for [`ScratchBudget`] accounting.
+    fn memory_bytes(&self) -> usize;
+
+    /// Clears transient per-scan buffers without releasing reusable scratch capacity.
+    fn reset(&mut self) {}
+
+    /// Safe downcast hook returning `Some(self)` as `&mut dyn Any` for concrete
+    /// [`CandidateProgram::scan_window`] implementations under `#![forbid(unsafe_code)]`.
+    fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
+        None
+    }
+}
+
+/// Compiled, immutable, thread-safe linear candidate matcher program (`Send + Sync`).
+pub trait CandidateProgram: Send + Sync {
+    /// Allocates a per-worker mutable [`CandidateScratch`] constrained by `budget`.
+    fn new_scratch(&self, budget: ScratchBudget) -> Result<Box<dyn CandidateScratch>, DetectError>;
+
+    /// Returns the estimated per-worker scratch footprint in bytes.
+    fn scratch_bytes(&self) -> usize;
+
+    /// Scans `ctx` and appends `(rule_index, start, end)` candidate spans into `out`.
+    ///
+    /// `rule_index` MUST index into the `rules` slice passed to [`CandidateBackend::compile`].
+    fn scan_window(
+        &self,
+        scratch: &mut dyn CandidateScratch,
+        ctx: &ScanWindowContext<'_>,
+        out: &mut Vec<CandidateSpan>,
+    ) -> Result<(), DetectError>;
+}
+
+/// Pluggable synchronous linear candidate detection backend (`Send + Sync`, `0 tokio`, `0 rayon`, `0 JIT`).
+pub trait CandidateBackend: Send + Sync {
+    /// Canonical identifier for this backend (e.g. `"rust"`, `"vectorscan"`).
+    fn backend_id(&self) -> &str;
+
+    /// Capability tags advertised by this backend (never `"pcre2"` for linear backends).
+    fn supported_capabilities(&self) -> &[&str];
+
+    /// Returns `true` if this backend claims ownership of `rule` during hybrid plan partitioning.
+    fn claim_rule(&self, rule: CandidateRule<'_>) -> bool;
+
+    /// Compiles the claimed `rules` slice into a thread-safe [`CandidateProgram`].
+    fn compile(
+        &self,
+        rules: &[CandidateRule<'_>],
+    ) -> Result<Box<dyn CandidateProgram>, DetectError>;
+}
+
+/// External span-level signal emitted by an [`AnalyzerBackend`] (e.g., NER or ML analyzer).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExternalSpanSignal {
+    /// Canonical detector key targeted by this signal.
+    pub detector_key: String,
+    /// Inclusive UTF-8 start byte offset inside the scanned text or field value.
+    pub start: usize,
+    /// Exclusive UTF-8 end byte offset inside the scanned text or field value.
+    pub end: usize,
+    /// Zero-based field index for `scan_record`, or `None` for plain text scans.
+    pub field_index: Option<u32>,
+    /// Confidence in basis points (`0..=10_000`) reported by the analyzer.
+    pub confidence_bp: u16,
+    /// External log-likelihood ratio evidence scaled by `scoring.external_llr_weight`.
+    pub external_llr: f64,
+}
+
+/// Output returned by [`AnalyzerBackend::analyze_text`] or [`AnalyzerBackend::analyze_record`].
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AnalyzerOutput {
+    /// External span-level signals produced during analysis.
+    pub signals: Vec<ExternalSpanSignal>,
+    /// Optional plugin fault summary observed during analysis.
+    pub fault: Option<PluginFaultSummary>,
+}
+
+/// Pluggable synchronous external span/NER analyzer backend (`Send + Sync`, `0 tokio`, `0 rayon`).
+pub trait AnalyzerBackend: Send + Sync {
+    /// Canonical identifier for this analyzer backend (used for diagnostics and logging).
+    #[allow(clippy::unnecessary_literal_bound)]
+    fn backend_id(&self) -> &str {
+        "analyzer"
+    }
+
+    /// Analyzes a UTF-8 text buffer or window and returns span signals plus optional fault summary.
+    fn analyze_text(&self, text: &str) -> AnalyzerOutput;
+
+    /// Analyzes a slice of named record fields and returns span signals plus optional fault summary.
+    ///
+    /// Default implementation evaluates [`Self::analyze_text`] per field, assigning `field_index`
+    /// when `None` and aggregating faults if present.
+    fn analyze_record(&self, fields: &[RecordField<'_>]) -> AnalyzerOutput {
+        let mut signals = Vec::new();
+        let mut merged_fault: Option<PluginFaultSummary> = None;
+        for (idx, field) in fields.iter().enumerate() {
+            let field_idx = u32::try_from(idx).unwrap_or(u32::MAX);
+            let out = self.analyze_text(field.value);
+            for mut sig in out.signals {
+                if sig.field_index.is_none() {
+                    sig.field_index = Some(field_idx);
+                }
+                signals.push(sig);
+            }
+            if let Some(fault) = out.fault {
+                match &mut merged_fault {
+                    Some(existing) if existing.plugin_id == fault.plugin_id => {
+                        existing.fault_count =
+                            existing.fault_count.saturating_add(fault.fault_count);
+                        existing.disabled_faulted |= fault.disabled_faulted;
+                        if fault.last_error.is_some() {
+                            existing.last_error = fault.last_error;
+                        }
+                    }
+                    _ => merged_fault = Some(fault),
+                }
+            }
+        }
+        AnalyzerOutput {
+            signals,
+            fault: merged_fault,
+        }
+    }
+}
+
 /// Filtering and dynamic signature options applied during plan compilation.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PlanOptions {
@@ -52,6 +282,8 @@ pub struct PlanOptions {
     pub include_jurisdictions: Vec<String>,
     /// Dynamic literal signatures appended to the plan.
     pub user_signatures: Vec<UserSignature>,
+    /// Dynamic linear user regex matchers appended to the plan without `.adspack`.
+    pub user_regexes: Vec<UserRegexRule>,
 }
 
 /// Named field/column input passed to record-level scanning.

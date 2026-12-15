@@ -25,7 +25,7 @@ use crate::contracts::{
     ExtractorCapabilities, ExtractorTier, FormatExtractor, ProbeMatch,
 };
 use crate::emitter::{AttemptEmitter, ExtractSink};
-use crate::registry::ExtractorRegistry;
+use crate::registry::{AttemptObserver, ExtractorRegistry, NoopAttemptObserver};
 use crate::source::{
     ExtractInput, PROBE_HEAD_MAX_BYTES, ProbeInfo, RandomAccessSource, read_up_to,
 };
@@ -1255,6 +1255,19 @@ pub fn extract_recursive(
     ctx: &ExtractContext<'_>,
     sink: &mut dyn ExtractSink,
 ) -> Result<ExtractRouteOutcome, ExtractError> {
+    extract_recursive_with_observer(registry, info, input, ctx, sink, &NoopAttemptObserver)
+}
+
+/// Recursively routes and extracts `input` with an [`AttemptObserver`] forwarded across all
+/// container levels (`depth >= 0`), isolating post-commit rollbacks at `depth > 0`.
+pub fn extract_recursive_with_observer(
+    registry: &ExtractorRegistry,
+    info: &ProbeInfo<'_>,
+    input: &mut ExtractInput<'_>,
+    ctx: &ExtractContext<'_>,
+    sink: &mut dyn ExtractSink,
+    observer: &dyn AttemptObserver,
+) -> Result<ExtractRouteOutcome, ExtractError> {
     ctx.check_cancelled()?;
     let limits = effective_limits(ctx);
     let mut root_ctx = ctx.clone();
@@ -1264,7 +1277,7 @@ pub fn extract_recursive(
             ContainerQuotaGuard::new(limits).session(),
         )));
     }
-    extract_recursive_with_prefix(registry, info, input, &root_ctx, &[], sink)
+    extract_recursive_with_prefix(registry, info, input, &root_ctx, &[], sink, observer)
 }
 
 fn extract_recursive_with_prefix(
@@ -1274,14 +1287,27 @@ fn extract_recursive_with_prefix(
     ctx: &ExtractContext<'_>,
     prefix: &[LocatorSegment],
     outer_sink: &mut dyn ExtractSink,
+    observer: &dyn AttemptObserver,
 ) -> Result<ExtractRouteOutcome, ExtractError> {
+    if ctx.depth > 0 {
+        outer_sink.begin_child_attempt();
+    }
     let mut recursive_sink = RecursiveSink {
         registry,
         ctx,
         prefix,
         outer_sink,
+        observer,
     };
-    registry.extract_with_escalation(info, input, ctx, &mut recursive_sink)
+    let result =
+        registry.extract_with_escalation_observed(info, input, ctx, &mut recursive_sink, observer);
+    if ctx.depth > 0 {
+        match &result {
+            Ok(ExtractRouteOutcome::Completed { .. }) => outer_sink.commit_child_attempt(),
+            Ok(ExtractRouteOutcome::Skipped(_)) | Err(_) => outer_sink.rollback_child_attempt(),
+        }
+    }
+    result
 }
 
 struct RecursiveSink<'a, 'b> {
@@ -1289,6 +1315,7 @@ struct RecursiveSink<'a, 'b> {
     ctx: &'a ExtractContext<'b>,
     prefix: &'a [LocatorSegment],
     outer_sink: &'a mut dyn ExtractSink,
+    observer: &'a dyn AttemptObserver,
 }
 
 impl ExtractSink for RecursiveSink<'_, '_> {
@@ -1350,6 +1377,7 @@ impl ExtractSink for RecursiveSink<'_, '_> {
                     &child_ctx,
                     &child_prefix,
                     self.outer_sink,
+                    self.observer,
                 )
             }
         }
@@ -1359,6 +1387,8 @@ impl ExtractSink for RecursiveSink<'_, '_> {
         if self.ctx.depth == 0 {
             self.outer_sink.on_discard_committed()
         } else {
+            self.outer_sink.rollback_child_attempt();
+            self.outer_sink.begin_child_attempt();
             Ok(())
         }
     }
@@ -1374,6 +1404,7 @@ fn prepend_prefix(prefix: &[LocatorSegment], segments: Vec<LocatorSegment>) -> V
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn route_child_stream(
     registry: &ExtractorRegistry,
     entry_path: &str,
@@ -1382,6 +1413,7 @@ fn route_child_stream(
     child_ctx: &ExtractContext<'_>,
     child_prefix: &[LocatorSegment],
     outer_sink: &mut dyn ExtractSink,
+    observer: &dyn AttemptObserver,
 ) -> Result<(), ExtractError> {
     child_ctx.check_cancelled()?;
     match data {
@@ -1405,6 +1437,7 @@ fn route_child_stream(
                 child_ctx,
                 child_prefix,
                 outer_sink,
+                observer,
             )?;
             Ok(())
         }
@@ -1439,6 +1472,7 @@ fn route_child_stream(
                 child_ctx,
                 child_prefix,
                 outer_sink,
+                observer,
             )?;
             Ok(())
         }
@@ -1458,6 +1492,7 @@ fn route_child_stream(
                 child_ctx,
                 child_prefix,
                 outer_sink,
+                observer,
             )?;
             Ok(())
         }

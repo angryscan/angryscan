@@ -10,10 +10,16 @@ use std::sync::Arc;
 use ads_pack::{
     OverlayDiagnostic, OverlayResolver, Pack, PackSourceKind, ResolvedCatalog, ResolvedDetector,
 };
+use ads_pattern::BoundaryRule;
 use ads_types::{DetectorId, MAX_DETECTORS, PluginFaultSummary};
-use ads_validate::{CustomValidator, Verdict};
+use ads_validate::{
+    CustomValidator, DictionaryProvider, MAX_ANY_OF_DEPTH, ValidatorSpec, ValidatorStrength,
+    Verdict, validate_chain,
+};
 
-use crate::contracts::{Finding, PlanOptions, RecordField, ScanProfile, UserSignature};
+use crate::contracts::{
+    CompiledUserRegex, Finding, PlanOptions, RecordField, ScanProfile, UserRegexRule, UserSignature,
+};
 use crate::error::{DetectError, ScratchBudget};
 use crate::resolver::{Candidate, resolve_conflicts};
 use crate::scorer::{
@@ -24,6 +30,7 @@ use crate::scorer::{
 pub(crate) struct ResolvedPlanInputs {
     pub(crate) detectors: Vec<ResolvedDetector>,
     pub(crate) user_signatures: Vec<UserSignature>,
+    pub(crate) user_regexes: Vec<CompiledUserRegex>,
     pub(crate) key_to_id: BTreeMap<String, DetectorId>,
     pub(crate) diagnostics: Vec<OverlayDiagnostic>,
     pub(crate) max_left_ctx: usize,
@@ -34,11 +41,21 @@ pub(crate) struct ResolvedPlanInputs {
     pub(crate) has_any_peer_weights: bool,
     pub(crate) compiled_field_scoring: Vec<CompiledFieldScoring>,
     pub(crate) has_any_field_token_weights: bool,
+    pub(crate) has_custom_validator: Vec<bool>,
+    pub(crate) has_any_custom_validator: bool,
+    pub(crate) custom_pairs: Vec<(String, String)>,
+    pub(crate) custom_pair_lookup: BTreeMap<(String, String), u32>,
 }
 
 impl ResolvedPlanInputs {
+    pub(crate) fn custom_pair_id(&self, plugin_id: &str, detector_key: &str) -> Option<u32> {
+        self.custom_pair_lookup
+            .iter()
+            .find(|((pid, dkey), _)| pid == plugin_id && dkey == detector_key)
+            .map(|(_, &id)| id)
+    }
     pub(crate) fn detector_count(&self) -> usize {
-        self.detectors.len() + self.user_signatures.len()
+        self.detectors.len() + self.user_signatures.len() + self.user_regexes.len()
     }
 
     pub(crate) fn find_detector(&self, key: &str) -> Option<DetectorId> {
@@ -49,10 +66,24 @@ impl ResolvedPlanInputs {
         let idx = id.as_usize();
         if idx < self.detectors.len() {
             Some(self.detectors[idx].detector.key.as_str())
+        } else if let Some(sig) = self.user_signatures.get(idx - self.detectors.len()) {
+            Some(sig.key.as_str())
         } else {
-            self.user_signatures
-                .get(idx - self.detectors.len())
-                .map(|sig| sig.key.as_str())
+            self.user_regexes
+                .get(idx - self.detectors.len() - self.user_signatures.len())
+                .map(|r| r.rule.key.as_str())
+        }
+    }
+
+    pub(crate) fn rule_boundary(&self, plan_rule_idx: usize) -> Option<&BoundaryRule> {
+        if plan_rule_idx < self.detectors.len() {
+            Some(&self.detectors[plan_rule_idx].detector.boundary)
+        } else {
+            let regex_base = self.detectors.len() + self.user_signatures.len();
+            plan_rule_idx
+                .checked_sub(regex_base)
+                .and_then(|offset| self.user_regexes.get(offset))
+                .map(|r| &r.boundary)
         }
     }
 }
@@ -93,6 +124,7 @@ pub(crate) fn build_plan_inputs(
         filtered,
         &pack_keys,
         &options.user_signatures,
+        &options.user_regexes,
         catalog.diagnostics().to_vec(),
     )
 }
@@ -110,6 +142,7 @@ pub(crate) fn build_plan_inputs_from_catalog(
     finalize_plan_inputs(
         catalog.detectors().to_vec(),
         &pack_keys,
+        &[],
         &[],
         catalog.diagnostics().to_vec(),
     )
@@ -141,11 +174,12 @@ fn matches_plan_filters(det: &ads_pack::Detector, options: &PlanOptions) -> bool
     true
 }
 
-fn validate_user_signatures(
+fn validate_user_rules(
     user_signatures: &[UserSignature],
+    user_regexes: &[UserRegexRule],
     pack_keys: &BTreeSet<String>,
-) -> Result<(), DetectError> {
-    let mut seen_user_keys = BTreeSet::new();
+) -> Result<Vec<CompiledUserRegex>, DetectError> {
+    let mut seen_sig_keys = BTreeSet::new();
     for sig in user_signatures {
         if sig.key.is_empty() {
             return Err(DetectError::InvalidArgument(String::from(
@@ -164,14 +198,55 @@ fn validate_user_signatures(
                 sig.key
             )));
         }
-        if !seen_user_keys.insert(sig.key.as_str()) {
+        if !seen_sig_keys.insert(sig.key.as_str()) {
             return Err(DetectError::InvalidArgument(format!(
                 "duplicate user signature key '{}'",
                 sig.key
             )));
         }
     }
-    Ok(())
+
+    let mut seen_regex_keys = BTreeSet::new();
+    let mut compiled_regexes = Vec::with_capacity(user_regexes.len());
+    for rule in user_regexes {
+        if rule.key.trim().is_empty() {
+            return Err(DetectError::InvalidArgument(String::from(
+                "user regex key must not be empty",
+            )));
+        }
+        if rule.pattern.is_empty() {
+            return Err(DetectError::InvalidArgument(format!(
+                "user regex '{}' pattern must not be empty",
+                rule.key
+            )));
+        }
+        if pack_keys.contains(&rule.key) {
+            return Err(DetectError::InvalidArgument(format!(
+                "user regex key '{}' collides with pack detector key",
+                rule.key
+            )));
+        }
+        if seen_sig_keys.contains(rule.key.as_str()) {
+            return Err(DetectError::InvalidArgument(format!(
+                "user regex key '{}' collides with user signature key",
+                rule.key
+            )));
+        }
+        if !seen_regex_keys.insert(rule.key.as_str()) {
+            return Err(DetectError::InvalidArgument(format!(
+                "duplicate user regex key '{}'",
+                rule.key
+            )));
+        }
+        let compiled = CompiledUserRegex::compile(rule.clone()).map_err(|source| {
+            DetectError::InvalidPattern {
+                key: rule.key.clone(),
+                source,
+            }
+        })?;
+        compiled_regexes.push(compiled);
+    }
+    Ok(compiled_regexes)
 }
 
 fn detector_window_bounds(det: &ads_pack::Detector) -> (usize, usize, usize) {
@@ -195,15 +270,30 @@ fn detector_window_bounds(det: &ads_pack::Detector) -> (usize, usize, usize) {
     )
 }
 
+fn checked_detector_id(idx: usize, total_count: usize) -> Result<DetectorId, DetectError> {
+    let raw_id = u16::try_from(idx).map_err(|_| DetectError::TooManyDetectors {
+        count: total_count,
+        max: MAX_DETECTORS,
+    })?;
+    DetectorId::new(raw_id).ok_or(DetectError::TooManyDetectors {
+        count: total_count,
+        max: MAX_DETECTORS,
+    })
+}
+
 fn finalize_plan_inputs(
     mut detectors: Vec<ResolvedDetector>,
     pack_keys: &BTreeSet<String>,
     user_signatures: &[UserSignature],
+    user_regex_rules: &[UserRegexRule],
     diagnostics: Vec<OverlayDiagnostic>,
 ) -> Result<ResolvedPlanInputs, DetectError> {
-    validate_user_signatures(user_signatures, pack_keys)?;
+    let user_regexes = validate_user_rules(user_signatures, user_regex_rules, pack_keys)?;
 
-    let total_count = detectors.len().saturating_add(user_signatures.len());
+    let total_count = detectors
+        .len()
+        .saturating_add(user_signatures.len())
+        .saturating_add(user_regexes.len());
     if total_count > MAX_DETECTORS {
         return Err(DetectError::TooManyDetectors {
             count: total_count,
@@ -217,14 +307,7 @@ fn finalize_plan_inputs(
     let mut max_match_bytes = 0usize;
 
     for (idx, resolved) in detectors.iter_mut().enumerate() {
-        let raw_id = u16::try_from(idx).map_err(|_| DetectError::TooManyDetectors {
-            count: total_count,
-            max: MAX_DETECTORS,
-        })?;
-        let id = DetectorId::new(raw_id).ok_or(DetectError::TooManyDetectors {
-            count: total_count,
-            max: MAX_DETECTORS,
-        })?;
+        let id = checked_detector_id(idx, total_count)?;
         resolved.id = id;
         resolved.detector.id = id;
         key_to_id.insert(resolved.detector.key.clone(), id);
@@ -237,17 +320,16 @@ fn finalize_plan_inputs(
 
     let base = detectors.len();
     for (offset, sig) in user_signatures.iter().enumerate() {
-        let idx = base + offset;
-        let raw_id = u16::try_from(idx).map_err(|_| DetectError::TooManyDetectors {
-            count: total_count,
-            max: MAX_DETECTORS,
-        })?;
-        let id = DetectorId::new(raw_id).ok_or(DetectError::TooManyDetectors {
-            count: total_count,
-            max: MAX_DETECTORS,
-        })?;
+        let id = checked_detector_id(base + offset, total_count)?;
         key_to_id.insert(sig.key.clone(), id);
         max_match_bytes = max_match_bytes.max(sig.literal.len());
+    }
+
+    let regex_base = detectors.len() + user_signatures.len();
+    for (offset, compiled) in user_regexes.iter().enumerate() {
+        let id = checked_detector_id(regex_base + offset, total_count)?;
+        key_to_id.insert(compiled.rule.key.clone(), id);
+        max_match_bytes = max_match_bytes.max(compiled.pattern.max_match_bytes());
     }
 
     let mut peer_entries = Vec::with_capacity(detectors.len());
@@ -280,9 +362,12 @@ fn finalize_plan_inputs(
         compiled_field_scoring.push(compiled);
     }
 
+    let custom_index = build_custom_validator_index(&detectors);
+
     Ok(ResolvedPlanInputs {
         detectors,
         user_signatures: user_signatures.to_vec(),
+        user_regexes,
         key_to_id,
         diagnostics,
         max_left_ctx,
@@ -293,7 +378,72 @@ fn finalize_plan_inputs(
         has_any_peer_weights,
         compiled_field_scoring,
         has_any_field_token_weights,
+        has_custom_validator: custom_index.has_custom_validator,
+        has_any_custom_validator: custom_index.has_any_custom_validator,
+        custom_pairs: custom_index.custom_pairs,
+        custom_pair_lookup: custom_index.custom_pair_lookup,
     })
+}
+
+struct CustomValidatorIndex {
+    has_custom_validator: Vec<bool>,
+    has_any_custom_validator: bool,
+    custom_pairs: Vec<(String, String)>,
+    custom_pair_lookup: BTreeMap<(String, String), u32>,
+}
+
+fn build_custom_validator_index(detectors: &[ResolvedDetector]) -> CustomValidatorIndex {
+    let mut has_custom_validator = Vec::with_capacity(detectors.len());
+    let mut has_any_custom_validator = false;
+    let mut custom_pair_set: BTreeSet<(String, String)> = BTreeSet::new();
+
+    for resolved in detectors {
+        let mut det_has_custom = false;
+        for spec in &resolved.detector.validators {
+            collect_custom_validator_pairs(
+                spec,
+                &resolved.detector.key,
+                &mut det_has_custom,
+                &mut custom_pair_set,
+            );
+        }
+        has_any_custom_validator |= det_has_custom;
+        has_custom_validator.push(det_has_custom);
+    }
+
+    let custom_pairs: Vec<(String, String)> = custom_pair_set.into_iter().collect();
+    let mut custom_pair_lookup = BTreeMap::new();
+    for (idx, pair) in custom_pairs.iter().enumerate() {
+        let pair_id = u32::try_from(idx).unwrap_or(u32::MAX);
+        custom_pair_lookup.insert(pair.clone(), pair_id);
+    }
+
+    CustomValidatorIndex {
+        has_custom_validator,
+        has_any_custom_validator,
+        custom_pairs,
+        custom_pair_lookup,
+    }
+}
+
+fn collect_custom_validator_pairs(
+    spec: &ValidatorSpec,
+    detector_key: &str,
+    has_custom: &mut bool,
+    pairs: &mut BTreeSet<(String, String)>,
+) {
+    match spec {
+        ValidatorSpec::CustomValidator { plugin_id } => {
+            *has_custom = true;
+            pairs.insert((plugin_id.clone(), detector_key.to_owned()));
+        }
+        ValidatorSpec::AnyOf { validators } => {
+            for child in validators {
+                collect_custom_validator_pairs(child, detector_key, has_custom, pairs);
+            }
+        }
+        _ => {}
+    }
 }
 
 pub(crate) struct FaultTracker<'a> {
@@ -306,6 +456,19 @@ impl<'a> FaultTracker<'a> {
         Self {
             inner,
             faults: RefCell::new(BTreeMap::new()),
+        }
+    }
+
+    pub(crate) fn record_fault(&self, fault: PluginFaultSummary) {
+        let mut map = self.faults.borrow_mut();
+        if let Some(existing) = map.get_mut(&fault.plugin_id) {
+            existing.fault_count = existing.fault_count.saturating_add(fault.fault_count);
+            existing.disabled_faulted |= fault.disabled_faulted;
+            if fault.last_error.is_some() {
+                existing.last_error = fault.last_error;
+            }
+        } else {
+            map.insert(fault.plugin_id.clone(), fault);
         }
     }
 
@@ -332,6 +495,7 @@ impl CustomValidator for FaultTracker<'_> {
             .filter(|&&v| v == Verdict::Unknown)
             .count();
         if unknown_count > 0 {
+            let summary = self.inner.and_then(|cv| cv.fault_summary(plugin_id));
             let mut map = self.faults.borrow_mut();
             let entry = map
                 .entry(plugin_id.to_owned())
@@ -342,8 +506,484 @@ impl CustomValidator for FaultTracker<'_> {
                     last_error: Some(String::from("custom validator returned unknown")),
                 });
             entry.fault_count = entry.fault_count.saturating_add(unknown_count as u64);
+            if let Some(summary) = summary {
+                entry.fault_count = entry.fault_count.max(summary.fault_count);
+                entry.disabled_faulted |= summary.disabled_faulted;
+                if let Some(err) = summary.last_error {
+                    entry.last_error = Some(err);
+                }
+            }
         }
     }
+
+    fn fault_summary(&self, plugin_id: &str) -> Option<PluginFaultSummary> {
+        self.inner.and_then(|cv| cv.fault_summary(plugin_id))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DeferredCustomRequest {
+    pub(crate) pair_id: u32,
+    pub(crate) norm_start: usize,
+    pub(crate) norm_end: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum FlatPendingNode {
+    Custom {
+        slot: usize,
+    },
+    AnyOf {
+        local_any_pass: bool,
+        local_any_unknown: bool,
+        local_best_strength: ValidatorStrength,
+        children_start: usize,
+        children_end: usize,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PendingCustomCandidate {
+    pub(crate) candidate: Candidate,
+    pub(crate) phase_candidate_idx: usize,
+    pub(crate) local_max_strength: ValidatorStrength,
+    pub(crate) local_saw_unknown: bool,
+    pub(crate) nodes_start: usize,
+    pub(crate) nodes_end: usize,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct CustomBatchScratch {
+    pub(crate) norm_bytes: Vec<u8>,
+    pub(crate) requests: Vec<DeferredCustomRequest>,
+    pub(crate) flat_nodes: Vec<FlatPendingNode>,
+    pub(crate) pending_candidates: Vec<PendingCustomCandidate>,
+    pub(crate) slot_verdicts: Vec<Verdict>,
+    pub(crate) batch_verdicts: Vec<Verdict>,
+    pub(crate) group_slots: Vec<usize>,
+}
+
+impl CustomBatchScratch {
+    pub(crate) fn clear(&mut self) {
+        self.norm_bytes.clear();
+        self.requests.clear();
+        self.flat_nodes.clear();
+        self.pending_candidates.clear();
+        self.slot_verdicts.clear();
+        self.batch_verdicts.clear();
+        self.group_slots.clear();
+    }
+
+    pub(crate) fn release_if_over_budget(&mut self, max_bytes: usize) {
+        let cap_bytes = self
+            .norm_bytes
+            .capacity()
+            .saturating_add(
+                self.requests
+                    .capacity()
+                    .saturating_mul(size_of::<DeferredCustomRequest>()),
+            )
+            .saturating_add(
+                self.flat_nodes
+                    .capacity()
+                    .saturating_mul(size_of::<FlatPendingNode>()),
+            )
+            .saturating_add(
+                self.pending_candidates
+                    .capacity()
+                    .saturating_mul(size_of::<PendingCustomCandidate>()),
+            )
+            .saturating_add(
+                self.slot_verdicts
+                    .capacity()
+                    .saturating_mul(size_of::<Verdict>()),
+            )
+            .saturating_add(
+                self.batch_verdicts
+                    .capacity()
+                    .saturating_mul(size_of::<Verdict>()),
+            )
+            .saturating_add(
+                self.group_slots
+                    .capacity()
+                    .saturating_mul(size_of::<usize>()),
+            );
+        if cap_bytes > max_bytes {
+            *self = Self::default();
+        }
+    }
+
+    pub(crate) fn byte_usage(&self) -> usize {
+        self.norm_bytes
+            .len()
+            .saturating_add(
+                self.requests
+                    .len()
+                    .saturating_mul(size_of::<DeferredCustomRequest>()),
+            )
+            .saturating_add(
+                self.flat_nodes
+                    .len()
+                    .saturating_mul(size_of::<FlatPendingNode>()),
+            )
+            .saturating_add(
+                self.pending_candidates
+                    .len()
+                    .saturating_mul(size_of::<PendingCustomCandidate>()),
+            )
+            .saturating_add(
+                self.slot_verdicts
+                    .len()
+                    .saturating_mul(size_of::<Verdict>()),
+            )
+            .saturating_add(
+                self.batch_verdicts
+                    .len()
+                    .saturating_mul(size_of::<Verdict>()),
+            )
+            .saturating_add(self.group_slots.len().saturating_mul(size_of::<usize>()))
+    }
+}
+
+fn spec_has_custom_validator(spec: &ValidatorSpec) -> bool {
+    match spec {
+        ValidatorSpec::CustomValidator { .. } => true,
+        ValidatorSpec::AnyOf { validators } => validators.iter().any(spec_has_custom_validator),
+        _ => false,
+    }
+}
+
+fn exceeds_any_of_depth(spec: &ValidatorSpec, max_allowed: usize) -> bool {
+    match spec {
+        ValidatorSpec::AnyOf { validators } => {
+            max_allowed == 0
+                || validators
+                    .iter()
+                    .any(|child| exceeds_any_of_depth(child, max_allowed - 1))
+        }
+        _ => false,
+    }
+}
+
+enum ReducedNode {
+    Resolved(Verdict, ValidatorStrength),
+    Pending(FlatPendingNode),
+}
+
+fn reduce_node_for_batch(
+    spec: &ValidatorSpec,
+    inputs: &ResolvedPlanInputs,
+    detector_key: &str,
+    normalized: &[u8],
+    dictionaries: Option<&dyn DictionaryProvider>,
+    any_of_depth: usize,
+    custom_batch: &mut CustomBatchScratch,
+) -> ReducedNode {
+    if !spec_has_custom_validator(spec) {
+        let res = validate_chain(
+            std::slice::from_ref(spec),
+            detector_key,
+            normalized,
+            dictionaries,
+            None,
+        );
+        return ReducedNode::Resolved(res.verdict, res.strength);
+    }
+
+    match spec {
+        ValidatorSpec::CustomValidator { plugin_id } => {
+            let slot = custom_batch.requests.len();
+            let pair_id = inputs.custom_pair_id(plugin_id, detector_key).unwrap_or(0);
+            custom_batch.requests.push(DeferredCustomRequest {
+                pair_id,
+                norm_start: 0,
+                norm_end: 0,
+            });
+            ReducedNode::Pending(FlatPendingNode::Custom { slot })
+        }
+        ValidatorSpec::AnyOf { validators } => {
+            if (any_of_depth == 0 && exceeds_any_of_depth(spec, MAX_ANY_OF_DEPTH))
+                || any_of_depth >= MAX_ANY_OF_DEPTH
+                || validators.is_empty()
+            {
+                return ReducedNode::Resolved(Verdict::Fail, ValidatorStrength::None);
+            }
+            let mut local_any_pass = false;
+            let mut local_any_unknown = false;
+            let mut local_best_strength = ValidatorStrength::None;
+            let mut direct_children = Vec::new();
+            for branch in validators {
+                match reduce_node_for_batch(
+                    branch,
+                    inputs,
+                    detector_key,
+                    normalized,
+                    dictionaries,
+                    any_of_depth + 1,
+                    custom_batch,
+                ) {
+                    ReducedNode::Resolved(Verdict::Pass, s) => {
+                        local_any_pass = true;
+                        local_best_strength = local_best_strength.max(s);
+                    }
+                    ReducedNode::Resolved(Verdict::Unknown, _) => {
+                        local_any_unknown = true;
+                    }
+                    ReducedNode::Resolved(Verdict::Fail, _) => {}
+                    ReducedNode::Pending(node) => {
+                        direct_children.push(node);
+                    }
+                }
+            }
+            if direct_children.is_empty() {
+                if local_any_pass {
+                    ReducedNode::Resolved(Verdict::Pass, local_best_strength)
+                } else if local_any_unknown {
+                    ReducedNode::Resolved(Verdict::Unknown, ValidatorStrength::None)
+                } else {
+                    ReducedNode::Resolved(Verdict::Fail, ValidatorStrength::None)
+                }
+            } else {
+                let children_start = custom_batch.flat_nodes.len();
+                custom_batch.flat_nodes.extend(direct_children);
+                let children_end = custom_batch.flat_nodes.len();
+                ReducedNode::Pending(FlatPendingNode::AnyOf {
+                    local_any_pass,
+                    local_any_unknown,
+                    local_best_strength,
+                    children_start,
+                    children_end,
+                })
+            }
+        }
+        _ => unreachable!("handled by !spec_has_custom_validator"),
+    }
+}
+
+pub(crate) enum ChainEvalOutcome {
+    Rejected,
+    Ready(ValidatorStrength, ads_types::FindingFlags),
+    Deferred,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pre_evaluate_or_defer_chain(
+    validators: &[ValidatorSpec],
+    inputs: &ResolvedPlanInputs,
+    detector_key: &str,
+    normalized: &[u8],
+    dictionaries: Option<&dyn DictionaryProvider>,
+    candidate: Candidate,
+    phase_candidate_idx: usize,
+    custom_batch: &mut CustomBatchScratch,
+) -> ChainEvalOutcome {
+    let req_checkpoint = custom_batch.requests.len();
+    let node_checkpoint = custom_batch.flat_nodes.len();
+
+    let mut local_max_strength = ValidatorStrength::None;
+    let mut local_saw_unknown = false;
+    let mut top_pending = Vec::new();
+
+    for spec in validators {
+        match reduce_node_for_batch(
+            spec,
+            inputs,
+            detector_key,
+            normalized,
+            dictionaries,
+            0,
+            custom_batch,
+        ) {
+            ReducedNode::Resolved(Verdict::Fail, _) => {
+                custom_batch.requests.truncate(req_checkpoint);
+                custom_batch.flat_nodes.truncate(node_checkpoint);
+                return ChainEvalOutcome::Rejected;
+            }
+            ReducedNode::Resolved(Verdict::Pass, s) => {
+                local_max_strength = local_max_strength.max(s);
+            }
+            ReducedNode::Resolved(Verdict::Unknown, _) => {
+                local_saw_unknown = true;
+            }
+            ReducedNode::Pending(node) => {
+                top_pending.push(node);
+            }
+        }
+    }
+
+    if top_pending.is_empty() {
+        let flags = if local_saw_unknown {
+            ads_types::FindingFlags::UNVERIFIED_PLUGIN_ERROR
+        } else {
+            ads_types::FindingFlags::EMPTY
+        };
+        return ChainEvalOutcome::Ready(local_max_strength, flags);
+    }
+
+    let norm_start = custom_batch.norm_bytes.len();
+    custom_batch.norm_bytes.extend_from_slice(normalized);
+    let norm_end = custom_batch.norm_bytes.len();
+    for req in &mut custom_batch.requests[req_checkpoint..] {
+        req.norm_start = norm_start;
+        req.norm_end = norm_end;
+    }
+
+    let nodes_start = custom_batch.flat_nodes.len();
+    custom_batch.flat_nodes.extend(top_pending);
+    let nodes_end = custom_batch.flat_nodes.len();
+    custom_batch
+        .pending_candidates
+        .push(PendingCustomCandidate {
+            candidate,
+            phase_candidate_idx,
+            local_max_strength,
+            local_saw_unknown,
+            nodes_start,
+            nodes_end,
+        });
+    ChainEvalOutcome::Deferred
+}
+
+fn eval_flat_node(
+    flat_nodes: &[FlatPendingNode],
+    node: &FlatPendingNode,
+    slot_verdicts: &[Verdict],
+) -> (Verdict, ValidatorStrength) {
+    match *node {
+        FlatPendingNode::Custom { slot } => {
+            let verdict = slot_verdicts[slot];
+            let strength = if verdict == Verdict::Pass {
+                ValidatorStrength::ChecksumOrCrypto
+            } else {
+                ValidatorStrength::None
+            };
+            (verdict, strength)
+        }
+        FlatPendingNode::AnyOf {
+            local_any_pass,
+            local_any_unknown,
+            local_best_strength,
+            children_start,
+            children_end,
+        } => {
+            let mut any_pass = local_any_pass;
+            let mut any_unknown = local_any_unknown;
+            let mut best_strength = local_best_strength;
+            for child in &flat_nodes[children_start..children_end] {
+                let (v, s) = eval_flat_node(flat_nodes, child, slot_verdicts);
+                match v {
+                    Verdict::Pass => {
+                        any_pass = true;
+                        best_strength = best_strength.max(s);
+                    }
+                    Verdict::Unknown => {
+                        any_unknown = true;
+                    }
+                    Verdict::Fail => {}
+                }
+            }
+            if any_pass {
+                (Verdict::Pass, best_strength)
+            } else if any_unknown {
+                (Verdict::Unknown, ValidatorStrength::None)
+            } else {
+                (Verdict::Fail, ValidatorStrength::None)
+            }
+        }
+    }
+}
+
+pub(crate) fn finish_pending_candidate(
+    pending: &PendingCustomCandidate,
+    custom_batch: &CustomBatchScratch,
+) -> Option<(ValidatorStrength, ads_types::FindingFlags)> {
+    let mut max_strength = pending.local_max_strength;
+    let mut saw_unknown = pending.local_saw_unknown;
+    for node in &custom_batch.flat_nodes[pending.nodes_start..pending.nodes_end] {
+        let (verdict, strength) =
+            eval_flat_node(&custom_batch.flat_nodes, node, &custom_batch.slot_verdicts);
+        match verdict {
+            Verdict::Fail => return None,
+            Verdict::Pass => {
+                max_strength = max_strength.max(strength);
+            }
+            Verdict::Unknown => {
+                saw_unknown = true;
+            }
+        }
+    }
+    let flags = if saw_unknown {
+        ads_types::FindingFlags::UNVERIFIED_PLUGIN_ERROR
+    } else {
+        ads_types::FindingFlags::EMPTY
+    };
+    Some((max_strength, flags))
+}
+
+pub(crate) fn execute_custom_validator_batches<F>(
+    inputs: &ResolvedPlanInputs,
+    custom_batch: &mut CustomBatchScratch,
+    tracker: &FaultTracker<'_>,
+    mut charge_extra: F,
+) -> Result<(), DetectError>
+where
+    F: FnMut(&CustomBatchScratch, usize) -> Result<(), DetectError>,
+{
+    if custom_batch.requests.is_empty() {
+        return Ok(());
+    }
+
+    custom_batch.slot_verdicts.clear();
+    custom_batch
+        .slot_verdicts
+        .resize(custom_batch.requests.len(), Verdict::Unknown);
+    custom_batch.group_slots.clear();
+    custom_batch
+        .group_slots
+        .extend(0..custom_batch.requests.len());
+    custom_batch
+        .group_slots
+        .sort_by_key(|&slot| custom_batch.requests[slot].pair_id);
+    charge_extra(custom_batch, 0)?;
+
+    let total = custom_batch.group_slots.len();
+    let mut start = 0;
+    while start < total {
+        let pair_id = custom_batch.requests[custom_batch.group_slots[start]].pair_id;
+        let mut end = start + 1;
+        while end < total && custom_batch.requests[custom_batch.group_slots[end]].pair_id == pair_id
+        {
+            end += 1;
+        }
+        let run_len = end - start;
+        custom_batch.batch_verdicts.clear();
+        custom_batch
+            .batch_verdicts
+            .resize(run_len, Verdict::Unknown);
+        let slices_bytes = run_len.saturating_mul(size_of::<&[u8]>());
+        charge_extra(custom_batch, slices_bytes)?;
+
+        let mut batch_slices: Vec<&[u8]> = Vec::with_capacity(run_len);
+        for &slot in &custom_batch.group_slots[start..end] {
+            let req = &custom_batch.requests[slot];
+            batch_slices.push(&custom_batch.norm_bytes[req.norm_start..req.norm_end]);
+        }
+        let (plugin_id, detector_key) = &inputs.custom_pairs[pair_id as usize];
+        tracker.validate_batch(
+            plugin_id,
+            detector_key,
+            &batch_slices,
+            &mut custom_batch.batch_verdicts,
+        );
+        for (&slot, &verdict) in custom_batch.group_slots[start..end]
+            .iter()
+            .zip(custom_batch.batch_verdicts.iter())
+        {
+            custom_batch.slot_verdicts[slot] = verdict;
+        }
+        start = end;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -351,6 +991,7 @@ pub(crate) struct PhaseCandidate {
     pub(crate) candidate: Candidate,
     pub(crate) logit_base: f64,
     pub(crate) passes_phase1: bool,
+    pub(crate) rejected: bool,
 }
 
 #[derive(Debug, Default)]
@@ -490,6 +1131,13 @@ pub(crate) trait RecordScanDriver {
         phase_bufs: &mut RecordPhaseBuffers,
     ) -> Result<(), DetectError>;
 
+    fn flush_custom_validators(
+        &mut self,
+        _phase_bufs: &mut RecordPhaseBuffers,
+    ) -> Result<(), DetectError> {
+        Ok(())
+    }
+
     fn charge_buffers(
         &mut self,
         phase_bufs: &RecordPhaseBuffers,
@@ -508,16 +1156,56 @@ fn run_single_pass_record_scan<D: RecordScanDriver>(
     driver: &mut D,
 ) -> Result<Vec<Finding>, DetectError> {
     let mut all_findings = Vec::new();
+    if !inputs.has_any_custom_validator {
+        for (idx, &field) in fields.iter().enumerate() {
+            let field_idx = u32::try_from(idx).unwrap_or(u32::MAX);
+            phase_bufs.phase_candidates.clear();
+            let normalized_field =
+                NormalizedFieldName::new(field.name, inputs.has_any_field_token_weights);
+            driver.collect_field(field_idx, field, &normalized_field, phase_bufs)?;
+
+            candidates_buf.clear();
+            for pc in phase_bufs.phase_candidates.drain(..) {
+                if !pc.rejected && pc.passes_phase1 {
+                    candidates_buf.push(pc.candidate);
+                }
+            }
+            driver.charge_buffers(phase_bufs, candidates_buf, accepted_spans, 0)?;
+
+            let winners = resolve_conflicts(candidates_buf, accepted_spans, |id| {
+                inputs.detector_key(id).unwrap_or_default()
+            });
+            driver.charge_buffers(
+                phase_bufs,
+                candidates_buf,
+                accepted_spans,
+                winners.len().saturating_mul(size_of::<Candidate>()),
+            )?;
+            all_findings.extend(materialize_findings(inputs, winners));
+            candidates_buf.clear();
+            accepted_spans.clear();
+        }
+        return Ok(all_findings);
+    }
+
     for (idx, &field) in fields.iter().enumerate() {
         let field_idx = u32::try_from(idx).unwrap_or(u32::MAX);
-        phase_bufs.phase_candidates.clear();
+        let range_start = phase_bufs.phase_candidates.len();
         let normalized_field =
             NormalizedFieldName::new(field.name, inputs.has_any_field_token_weights);
         driver.collect_field(field_idx, field, &normalized_field, phase_bufs)?;
+        let range_end = phase_bufs.phase_candidates.len();
+        phase_bufs.field_ranges.push(range_start..range_end);
+        driver.charge_buffers(phase_bufs, candidates_buf, accepted_spans, 0)?;
+    }
 
+    driver.flush_custom_validators(phase_bufs)?;
+    driver.charge_buffers(phase_bufs, candidates_buf, accepted_spans, 0)?;
+
+    for range in &phase_bufs.field_ranges {
         candidates_buf.clear();
-        for pc in phase_bufs.phase_candidates.drain(..) {
-            if pc.passes_phase1 {
+        for pc in &phase_bufs.phase_candidates[range.clone()] {
+            if !pc.rejected && pc.passes_phase1 {
                 candidates_buf.push(pc.candidate);
             }
         }
@@ -537,6 +1225,99 @@ fn run_single_pass_record_scan<D: RecordScanDriver>(
         accepted_spans.clear();
     }
     Ok(all_findings)
+}
+
+fn resolve_phase1_field<D: RecordScanDriver>(
+    inputs: &ResolvedPlanInputs,
+    field_idx: u32,
+    range: Range<usize>,
+    phase_bufs: &mut RecordPhaseBuffers,
+    candidates_buf: &mut Vec<Candidate>,
+    accepted_spans: &mut Vec<(usize, usize)>,
+    driver: &mut D,
+) -> Result<(), DetectError> {
+    candidates_buf.clear();
+    for pc in &phase_bufs.phase_candidates[range] {
+        if !pc.rejected && pc.passes_phase1 {
+            candidates_buf.push(pc.candidate);
+        }
+    }
+    driver.charge_buffers(phase_bufs, candidates_buf, accepted_spans, 0)?;
+
+    let winners = resolve_conflicts(candidates_buf, accepted_spans, |id| {
+        inputs.detector_key(id).unwrap_or_default()
+    });
+    for winner in winners {
+        phase_bufs
+            .confirmed_pairs
+            .push((field_idx, winner.detector_id));
+    }
+    driver.charge_buffers(phase_bufs, candidates_buf, accepted_spans, 0)?;
+    candidates_buf.clear();
+    accepted_spans.clear();
+    Ok(())
+}
+
+fn run_two_phase_phase1<D: RecordScanDriver>(
+    inputs: &ResolvedPlanInputs,
+    fields: &[RecordField<'_>],
+    phase_bufs: &mut RecordPhaseBuffers,
+    candidates_buf: &mut Vec<Candidate>,
+    accepted_spans: &mut Vec<(usize, usize)>,
+    driver: &mut D,
+) -> Result<(), DetectError> {
+    if inputs.has_any_custom_validator {
+        // Phase 1a: collect all fields and defer any CustomValidator nodes across the whole record.
+        for (idx, &field) in fields.iter().enumerate() {
+            let field_idx = u32::try_from(idx).unwrap_or(u32::MAX);
+            let range_start = phase_bufs.phase_candidates.len();
+            let normalized_field =
+                NormalizedFieldName::new(field.name, inputs.has_any_field_token_weights);
+            driver.collect_field(field_idx, field, &normalized_field, phase_bufs)?;
+            let range_end = phase_bufs.phase_candidates.len();
+            phase_bufs.field_ranges.push(range_start..range_end);
+            driver.charge_buffers(phase_bufs, candidates_buf, accepted_spans, 0)?;
+        }
+
+        // Phase 1b: flush all CustomValidator batches once across the entire record before resolve_conflicts.
+        driver.flush_custom_validators(phase_bufs)?;
+        driver.charge_buffers(phase_bufs, candidates_buf, accepted_spans, 0)?;
+
+        // Phase 1c: resolve conflicts per field and record Confirmed_1(i).
+        for idx in 0..phase_bufs.field_ranges.len() {
+            let field_idx = u32::try_from(idx).unwrap_or(u32::MAX);
+            let range = phase_bufs.field_ranges[idx].clone();
+            resolve_phase1_field(
+                inputs,
+                field_idx,
+                range,
+                phase_bufs,
+                candidates_buf,
+                accepted_spans,
+                driver,
+            )?;
+        }
+    } else {
+        for (idx, &field) in fields.iter().enumerate() {
+            let field_idx = u32::try_from(idx).unwrap_or(u32::MAX);
+            let range_start = phase_bufs.phase_candidates.len();
+            let normalized_field =
+                NormalizedFieldName::new(field.name, inputs.has_any_field_token_weights);
+            driver.collect_field(field_idx, field, &normalized_field, phase_bufs)?;
+            let range_end = phase_bufs.phase_candidates.len();
+            phase_bufs.field_ranges.push(range_start..range_end);
+            resolve_phase1_field(
+                inputs,
+                field_idx,
+                range_start..range_end,
+                phase_bufs,
+                candidates_buf,
+                accepted_spans,
+                driver,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn run_two_phase_record_scan<D: RecordScanDriver>(
@@ -563,37 +1344,14 @@ pub(crate) fn run_two_phase_record_scan<D: RecordScanDriver>(
     }
 
     let mut all_findings = Vec::new();
-
-    // Phase 1: collect all non-Fail candidates across columns & record Confirmed_1(i).
-    for (idx, &field) in fields.iter().enumerate() {
-        let field_idx = u32::try_from(idx).unwrap_or(u32::MAX);
-        let range_start = phase_bufs.phase_candidates.len();
-        let normalized_field =
-            NormalizedFieldName::new(field.name, inputs.has_any_field_token_weights);
-        driver.collect_field(field_idx, field, &normalized_field, phase_bufs)?;
-        let range_end = phase_bufs.phase_candidates.len();
-        phase_bufs.field_ranges.push(range_start..range_end);
-
-        candidates_buf.clear();
-        for pc in &phase_bufs.phase_candidates[range_start..range_end] {
-            if pc.passes_phase1 {
-                candidates_buf.push(pc.candidate);
-            }
-        }
-        driver.charge_buffers(phase_bufs, candidates_buf, accepted_spans, 0)?;
-
-        let winners = resolve_conflicts(candidates_buf, accepted_spans, |id| {
-            inputs.detector_key(id).unwrap_or_default()
-        });
-        for winner in winners {
-            phase_bufs
-                .confirmed_pairs
-                .push((field_idx, winner.detector_id));
-        }
-        driver.charge_buffers(phase_bufs, candidates_buf, accepted_spans, 0)?;
-        candidates_buf.clear();
-        accepted_spans.clear();
-    }
+    run_two_phase_phase1(
+        inputs,
+        fields,
+        phase_bufs,
+        candidates_buf,
+        accepted_spans,
+        driver,
+    )?;
 
     phase_bufs.finalize_confirmed_counts();
     driver.charge_buffers(phase_bufs, candidates_buf, accepted_spans, 0)?;
@@ -604,6 +1362,9 @@ pub(crate) fn run_two_phase_record_scan<D: RecordScanDriver>(
         candidates_buf.clear();
 
         for pc in &phase_bufs.phase_candidates[range.clone()] {
+            if pc.rejected {
+                continue;
+            }
             let mut cand = pc.candidate;
             let det_idx = cand.detector_id.as_usize();
             if det_idx < inputs.detectors.len() && !inputs.peer_entries[det_idx].is_empty() {

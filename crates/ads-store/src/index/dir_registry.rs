@@ -658,6 +658,7 @@ fn split_uri_to_dir_segments(uri: &str) -> Vec<(String, String)> {
             let scheme_root = format!("{scheme}://");
             let mut out = vec![(scheme_root.clone(), scheme_root.clone())];
             let rest = &s[scheme_pos + 3..];
+            let rest = rest.split(['?', '#']).next().unwrap_or(rest);
             let mut parts: Vec<&str> = rest.split('/').filter(|seg| !seg.is_empty()).collect();
             if !parts.is_empty() {
                 parts.pop();
@@ -789,4 +790,40 @@ fn read_dir_string(cursor: &mut PayloadCursor<'_>) -> Result<String, SinkError> 
     let slice = cursor.take(len as usize)?;
     String::from_utf8(slice.to_vec())
         .map_err(|_| SinkError::Io(String::from("invalid UTF-8 in dir_registry.bin")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_uri_to_dir_segments;
+
+    #[test]
+    fn split_uri_strips_query_and_fragment_for_non_file_uris_preserving_file_uris() {
+        assert_eq!(
+            split_uri_to_dir_segments("s3://bucket/folder/data.parquet?versionId=7"),
+            vec![
+                (String::from("s3://"), String::from("s3://")),
+                (String::from("bucket"), String::from("s3://bucket")),
+                (String::from("folder"), String::from("s3://bucket/folder")),
+            ]
+        );
+        assert_eq!(
+            split_uri_to_dir_segments("s3://bucket/folder/data.parquet?versionId=7#part/sub"),
+            vec![
+                (String::from("s3://"), String::from("s3://")),
+                (String::from("bucket"), String::from("s3://bucket")),
+                (String::from("folder"), String::from("s3://bucket/folder")),
+            ]
+        );
+        assert_eq!(
+            split_uri_to_dir_segments("file:///tmp/a?b#c.txt"),
+            vec![(String::from("tmp"), String::from("/tmp"))]
+        );
+        assert_eq!(
+            split_uri_to_dir_segments("file:///tmp/a?b#c/leaf.txt"),
+            vec![
+                (String::from("tmp"), String::from("/tmp")),
+                (String::from("a?b#c"), String::from("/tmp/a?b#c")),
+            ]
+        );
+    }
 }

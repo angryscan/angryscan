@@ -5,8 +5,9 @@ use ads_detect::resolver::{Candidate, resolve_conflicts, spans_overlap};
 use ads_detect::scorer::{confidence_to_bp, score_candidate, sigmoid};
 use ads_detect::{
     ADS_SCRATCH_MIN_BYTES, DEFAULT_SCRATCH_MAX_BYTES, DetectError, DetectionPlan, DetectionScratch,
-    Engine, Program, RecordField, ReferenceEngine, RustEngine, Scratch, ScratchBudget, scan_record,
-    scan_text, scan_text_striped,
+    Engine, Program, RecordField, ReferenceEngine, RustEngine, ScanProfile, Scratch, ScratchBudget,
+    WindowSlice, scan_record, scan_record_with_profile, scan_text, scan_text_striped,
+    scan_text_with_profile, scan_window_candidates,
 };
 use ads_mask::{MaskConfig, MaskStrategy};
 use ads_pack::{
@@ -14,7 +15,9 @@ use ads_pack::{
     compute_pack_key_id,
 };
 use ads_pattern::{BoundaryRule, BoundarySpec};
-use ads_types::{DetectorId, FindingFlags, Normalizer, Severity};
+use ads_types::{
+    DetectorId, FindingFlags, Normalizer, PluginFaultSummary, Severity, StreamOverlapWindow,
+};
 use ads_validate::{
     BinTable, CustomValidator, InMemoryDictionaryProvider, ValidatorSpec, ValidatorStrength,
     Verdict, WeightedCharMap,
@@ -1275,5 +1278,489 @@ fn from_sources_filters_pcre2_and_from_catalog_rejects_pcre2() {
     assert!(matches!(
         ads_detect::ReferencePlan::from_catalog(pcre2_catalog),
         Err(DetectError::UnsupportedCapability(ref cap)) if cap == "pcre2"
+    ));
+}
+
+type RecordedBatchCall = (String, String, Vec<Vec<u8>>);
+
+#[derive(Default)]
+struct RecordingBatchValidator {
+    calls: std::sync::Mutex<Vec<RecordedBatchCall>>,
+    fault_summary: Option<PluginFaultSummary>,
+    fail_prefix: Option<&'static [u8]>,
+    pass_prefix: Option<&'static [u8]>,
+}
+
+impl RecordingBatchValidator {
+    fn calls(&self) -> Vec<RecordedBatchCall> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl CustomValidator for RecordingBatchValidator {
+    fn validate_batch(
+        &self,
+        plugin_id: &str,
+        detector_key: &str,
+        candidates: &[&[u8]],
+        out_verdicts: &mut [Verdict],
+    ) {
+        self.calls.lock().unwrap().push((
+            plugin_id.to_owned(),
+            detector_key.to_owned(),
+            candidates.iter().map(|c| (*c).to_vec()).collect(),
+        ));
+        for (cand, out) in candidates.iter().zip(out_verdicts.iter_mut()) {
+            if let Some(fail_p) = self.fail_prefix
+                && cand.starts_with(fail_p)
+            {
+                *out = Verdict::Fail;
+            } else if let Some(pass_p) = self.pass_prefix
+                && cand.starts_with(pass_p)
+            {
+                *out = Verdict::Pass;
+            } else {
+                *out = Verdict::Unknown;
+            }
+        }
+    }
+
+    fn fault_summary(&self, plugin_id: &str) -> Option<PluginFaultSummary> {
+        self.fault_summary
+            .as_ref()
+            .filter(|s| s.plugin_id == plugin_id)
+            .cloned()
+    }
+}
+
+#[test]
+fn batched_custom_validator_invokes_once_per_window_and_forwards_fault_summary() {
+    let sk = signing_key_from_byte(21);
+    let corp_det = cbor_detector(
+        "corp.token",
+        "1.0.0",
+        r"CORP-[0-9]{6}",
+        &[],
+        None,
+        &BoundaryRule::symmetric(BoundarySpec::Alnum),
+        Normalizer::Raw,
+        &[
+            ValidatorSpec::NotDegenerate,
+            ValidatorSpec::CustomValidator {
+                plugin_id: "val.corp".to_owned(),
+            },
+        ],
+        0.0,
+        0.70,
+        2.0,
+        &[],
+        &[],
+        0,
+        0,
+    );
+    let pack = build_signed_pack(&sk, &[corp_det], &InMemoryDictionaryProvider::new());
+    let plan = DetectionPlan::from_pack(pack, &BTreeSet::new()).unwrap();
+    let mut scratch = DetectionScratch::new(&plan, ScratchBudget::default()).unwrap();
+
+    // 1. Single text window with 5 candidates -> validate_batch called EXACTLY 1 time with len 5.
+    let validator_text = RecordingBatchValidator {
+        pass_prefix: Some(b"CORP-1"),
+        fail_prefix: Some(b"CORP-9"),
+        fault_summary: Some(PluginFaultSummary {
+            plugin_id: String::from("val.corp"),
+            fault_count: 1,
+            disabled_faulted: true,
+            last_error: Some(String::from("shm timeout")),
+        }),
+        ..Default::default()
+    };
+    let text = "CORP-100001 CORP-100002 CORP-900003 CORP-100004 CORP-500005";
+    let out_text = scan_text_with_profile(
+        &plan,
+        &mut scratch,
+        text,
+        ScanProfile::Balanced,
+        Some(&validator_text),
+    )
+    .unwrap();
+    let text_calls = validator_text.calls();
+    assert_eq!(
+        text_calls.len(),
+        1,
+        "validate_batch must be called once per window, got {text_calls:?}"
+    );
+    assert_eq!(text_calls[0].0, "val.corp");
+    assert_eq!(text_calls[0].1, "corp.token");
+    assert_eq!(text_calls[0].2.len(), 5);
+    assert_eq!(out_text.findings.len(), 4);
+    assert_eq!(out_text.plugin_faults.len(), 1);
+    assert_eq!(out_text.plugin_faults[0].plugin_id, "val.corp");
+    assert!(out_text.plugin_faults[0].disabled_faulted);
+    assert_eq!(
+        out_text.plugin_faults[0].last_error.as_deref(),
+        Some("shm timeout")
+    );
+
+    // 2. Streaming scan_window_candidates also batches once per window and forwards fault_summary.
+    let validator_win = RecordingBatchValidator {
+        fault_summary: Some(PluginFaultSummary {
+            plugin_id: String::from("val.corp"),
+            fault_count: 5,
+            disabled_faulted: true,
+            last_error: Some(String::from("shm timeout")),
+        }),
+        ..Default::default()
+    };
+    let win_out = scan_window_candidates(
+        &plan,
+        &mut scratch,
+        WindowSlice {
+            bytes: text,
+            window: StreamOverlapWindow {
+                window_start: 0,
+                window_end: text.len() as u64,
+                core_start: 0,
+                core_end: text.len() as u64,
+                is_bof: true,
+                is_eof: true,
+            },
+        },
+        ScanProfile::Balanced,
+        Some(&validator_win),
+    )
+    .unwrap();
+    assert_eq!(validator_win.calls().len(), 1);
+    assert_eq!(validator_win.calls()[0].2.len(), 5);
+    assert_eq!(win_out.candidates.len(), 5);
+    assert_eq!(win_out.plugin_faults.len(), 1);
+    assert!(win_out.plugin_faults[0].disabled_faulted);
+    assert_eq!(
+        win_out.plugin_faults[0].last_error.as_deref(),
+        Some("shm timeout")
+    );
+}
+
+#[test]
+fn batched_custom_validator_invokes_once_per_record_single_pass() {
+    let sk = signing_key_from_byte(21);
+    let corp_det = cbor_detector(
+        "corp.token",
+        "1.0.0",
+        r"CORP-[0-9]{6}",
+        &[],
+        None,
+        &BoundaryRule::symmetric(BoundarySpec::Alnum),
+        Normalizer::Raw,
+        &[
+            ValidatorSpec::NotDegenerate,
+            ValidatorSpec::CustomValidator {
+                plugin_id: "val.corp".to_owned(),
+            },
+        ],
+        0.0,
+        0.70,
+        2.0,
+        &[],
+        &[],
+        0,
+        0,
+    );
+    let pack = build_signed_pack(&sk, &[corp_det], &InMemoryDictionaryProvider::new());
+    let plan = DetectionPlan::from_pack(pack, &BTreeSet::new()).unwrap();
+    let mut scratch = DetectionScratch::new(&plan, ScratchBudget::default()).unwrap();
+
+    let validator_rec = RecordingBatchValidator {
+        pass_prefix: Some(b"CORP-1"),
+        fail_prefix: Some(b"CORP-9"),
+        ..Default::default()
+    };
+    let fields = [
+        RecordField {
+            name: "f0",
+            value: "CORP-100001",
+        },
+        RecordField {
+            name: "f1",
+            value: "CORP-900002",
+        },
+        RecordField {
+            name: "f2",
+            value: "CORP-100003",
+        },
+    ];
+    let rec_out = scan_record(&plan, &mut scratch, &fields, Some(&validator_rec)).unwrap();
+    let rec_calls = validator_rec.calls();
+    assert_eq!(rec_calls.len(), 1);
+    assert_eq!(rec_calls[0].2.len(), 3);
+    assert_eq!(rec_out.findings.len(), 2);
+}
+
+fn make_corp_token_detector(validators: &[ValidatorSpec]) -> ciborium::Value {
+    cbor_detector(
+        "corp.token",
+        "1.0.0",
+        r"CORP-[0-9]{6}",
+        &[],
+        None,
+        &BoundaryRule::symmetric(BoundarySpec::Alnum),
+        Normalizer::Raw,
+        validators,
+        0.0,
+        0.70,
+        2.0,
+        &[],
+        &[],
+        0,
+        0,
+    )
+}
+
+#[test]
+fn batched_custom_validator_invokes_once_per_record_two_phase() {
+    let sk_peer = signing_key_from_byte(22);
+    let peer_det_val = make_corp_token_detector(&[ValidatorSpec::CustomValidator {
+        plugin_id: "val.corp".to_owned(),
+    }]);
+    let mut peer_boosted_det = cbor_detector(
+        "peer.boosted",
+        "1.0.0",
+        r"BOOST-[0-9]{4}",
+        &[],
+        None,
+        &BoundaryRule::symmetric(BoundarySpec::Alnum),
+        Normalizer::Raw,
+        &[],
+        -1.0,
+        0.70,
+        0.5,
+        &[],
+        &[],
+        0,
+        0,
+    );
+    let map = peer_boosted_det.as_map_mut().unwrap();
+    let idx = map
+        .iter()
+        .position(|(k, _)| k.as_text() == Some("scoring"))
+        .unwrap();
+    map[idx].1.as_map_mut().unwrap().push((
+        ciborium::Value::Text(String::from("peer_detector_weights")),
+        cbor!({ "corp.token" => 2.5 }).unwrap(),
+    ));
+    let weak_overlap_det = cbor_detector(
+        "weak.corp_prefix",
+        "1.0.0",
+        r"CORP-[0-9]{6}",
+        &[],
+        None,
+        &BoundaryRule::symmetric(BoundarySpec::Alnum),
+        Normalizer::Raw,
+        &[],
+        0.0,
+        0.70,
+        1.0,
+        &[],
+        &[],
+        0,
+        0,
+    );
+    let peer_pack = build_signed_pack(
+        &sk_peer,
+        &[peer_det_val, peer_boosted_det, weak_overlap_det],
+        &InMemoryDictionaryProvider::new(),
+    );
+    let peer_plan = DetectionPlan::from_pack(peer_pack, &BTreeSet::new()).unwrap();
+    let mut peer_scratch = DetectionScratch::new(&peer_plan, ScratchBudget::default()).unwrap();
+    let validator_peer = RecordingBatchValidator {
+        pass_prefix: Some(b"CORP-1"),
+        fail_prefix: Some(b"CORP-9"),
+        ..Default::default()
+    };
+    let peer_fields = [
+        RecordField {
+            name: "f0",
+            value: "CORP-900001",
+        },
+        RecordField {
+            name: "f1",
+            value: "CORP-900002",
+        },
+        RecordField {
+            name: "f2",
+            value: "CORP-100003",
+        },
+        RecordField {
+            name: "f3",
+            value: "BOOST-4242",
+        },
+    ];
+    let peer_out = scan_record_with_profile(
+        &peer_plan,
+        &mut peer_scratch,
+        &peer_fields,
+        ScanProfile::Balanced,
+        Some(&validator_peer),
+    )
+    .unwrap();
+    let peer_calls = validator_peer.calls();
+    assert_eq!(peer_calls.len(), 1);
+    assert_eq!(peer_calls[0].2.len(), 3);
+    assert_eq!(peer_out.findings.len(), 4);
+    assert_eq!(peer_out.findings[0].detector_key, "weak.corp_prefix");
+    assert_eq!(peer_out.findings[1].detector_key, "weak.corp_prefix");
+    assert_eq!(peer_out.findings[2].detector_key, "corp.token");
+    assert_eq!(peer_out.findings[3].detector_key, "peer.boosted");
+}
+
+#[test]
+fn batched_custom_validator_handles_any_of_and_accounts_scratch_budget() {
+    let sk = signing_key_from_byte(23);
+    let mut dicts = InMemoryDictionaryProvider::new();
+    dicts.insert_bin_table("card_bins", BinTable::from_entries(["427638"]));
+
+    // Detector with Luhn + AnyOf([BinTableLookup, CustomValidator])
+    let det_any_of = cbor_detector(
+        "corp.anyof",
+        "1.0.0",
+        r"ANY-[0-9]{6}",
+        &[],
+        None,
+        &BoundaryRule::symmetric(BoundarySpec::Alnum),
+        Normalizer::Raw,
+        &[ValidatorSpec::AnyOf {
+            validators: vec![
+                ValidatorSpec::BinTableLookup {
+                    dict_ref: String::from("card_bins"),
+                    prefix_lens: None,
+                },
+                ValidatorSpec::CustomValidator {
+                    plugin_id: String::from("val.anyof"),
+                },
+            ],
+        }],
+        0.0,
+        0.6,
+        2.0,
+        &[],
+        &[],
+        0,
+        0,
+    );
+    // Detector with BinTableLookup (does not match ANY-) inside AnyOf([NotDegenerate, CustomValidator])
+    let det_any_struct = cbor_detector(
+        "corp.any_struct",
+        "1.0.0",
+        r"STR-[0-9]{6}",
+        &[],
+        None,
+        &BoundaryRule::symmetric(BoundarySpec::Alnum),
+        Normalizer::Raw,
+        &[ValidatorSpec::AnyOf {
+            validators: vec![
+                ValidatorSpec::NotDegenerate,
+                ValidatorSpec::CustomValidator {
+                    plugin_id: String::from("val.struct"),
+                },
+            ],
+        }],
+        0.0,
+        0.6,
+        2.0,
+        &[],
+        &[],
+        0,
+        0,
+    );
+    let pack = build_signed_pack(&sk, &[det_any_of, det_any_struct], &dicts);
+    let plan = DetectionPlan::from_pack(pack, &BTreeSet::new()).unwrap();
+    let mut scratch = DetectionScratch::new(&plan, ScratchBudget::default()).unwrap();
+
+    // STR-111111 fails NotDegenerate (constant digits after prefix? Wait: NotDegenerate checks whole slice "STR-111111" which is not constant; use STR-123456 vs fail CustomValidator).
+    // For ANY-100001 (BinTable fails): CustomValidator Pass -> ChecksumOrCrypto.
+    // For ANY-900002 (BinTable fails): CustomValidator Fail -> dropped!
+    // For STR-135792 (NotDegenerate passes): CustomValidator Unknown -> Pass > Unknown, strength = StructuralOrDictionary, flags = EMPTY!
+    let validator = RecordingBatchValidator {
+        pass_prefix: Some(b"ANY-1"),
+        fail_prefix: Some(b"ANY-9"),
+        ..Default::default()
+    };
+    let text = "ANY-100001 ANY-900002 STR-135792";
+    let out = scan_text(&plan, &mut scratch, text, Some(&validator)).unwrap();
+    let calls = validator.calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(out.findings.len(), 2);
+
+    let f_any = out
+        .findings
+        .iter()
+        .find(|f| f.detector_key == "corp.anyof")
+        .unwrap();
+    assert_eq!(
+        f_any.validator_strength,
+        ValidatorStrength::ChecksumOrCrypto
+    );
+    assert_eq!(f_any.flags, FindingFlags::EMPTY);
+
+    let f_str = out
+        .findings
+        .iter()
+        .find(|f| f.detector_key == "corp.any_struct")
+        .unwrap();
+    assert_eq!(
+        f_str.validator_strength,
+        ValidatorStrength::StructuralOrDictionary
+    );
+    assert_eq!(f_str.flags, FindingFlags::EMPTY);
+}
+
+#[test]
+fn batched_custom_validator_accounts_deferred_buffers_in_scratch_budget() {
+    use std::fmt::Write as _;
+
+    let validator = RecordingBatchValidator {
+        pass_prefix: Some(b"LONG-"),
+        ..Default::default()
+    };
+    let sk_budget = signing_key_from_byte(24);
+    let long_det = cbor_detector(
+        "corp.long",
+        "1.0.0",
+        r"LONG-[0-9]{120}",
+        &[],
+        None,
+        &BoundaryRule::symmetric(BoundarySpec::Alnum),
+        Normalizer::Raw,
+        &[ValidatorSpec::CustomValidator {
+            plugin_id: String::from("val.long"),
+        }],
+        0.0,
+        0.6,
+        2.0,
+        &[],
+        &[],
+        0,
+        0,
+    );
+    let long_pack = build_signed_pack(&sk_budget, &[long_det], &InMemoryDictionaryProvider::new());
+    let long_plan = DetectionPlan::from_pack(long_pack, &BTreeSet::new()).unwrap();
+    let min_budget = ScratchBudget::new(ADS_SCRATCH_MIN_BYTES).unwrap();
+    let mut small_scratch = DetectionScratch::new(&long_plan, min_budget).unwrap();
+
+    let single = format!("LONG-{} ", "1357924680".repeat(12));
+    let small_out = scan_text(&long_plan, &mut small_scratch, &single, Some(&validator)).unwrap();
+    assert_eq!(small_out.findings.len(), 1);
+    assert!(small_scratch.peak_bytes() >= single.trim().len());
+
+    let mut many = String::new();
+    for i in 0..35 {
+        let _ = write!(many, "LONG-{i:03}{} ", "135792468".repeat(13));
+    }
+    let err = scan_text(&long_plan, &mut small_scratch, &many, Some(&validator)).unwrap_err();
+    assert!(matches!(
+        err,
+        DetectError::ScratchLimitExceeded {
+            limit: ADS_SCRATCH_MIN_BYTES,
+            ..
+        }
     ));
 }

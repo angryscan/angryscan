@@ -41,6 +41,7 @@ fn make_token_detector(id: u16, key: &str, pattern: &str, recognizer: Recognizer
             field_token_weights: BTreeMap::new(),
             peer_detector_weights: BTreeMap::new(),
             high_recall_threshold: None,
+            external_llr_weight: 1.0,
         },
         mask_default: MaskConfig {
             strategy: MaskStrategy::Redact,

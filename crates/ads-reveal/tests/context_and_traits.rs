@@ -650,6 +650,7 @@ fn custom_resolver_and_rewriter_respect_priority_and_preserve_flat_on_demand_rev
         OnDemandReveal::reveal(
             &RevealRequest {
                 file_path: &file_path,
+                source_uri: None,
                 locator: &composite_loc,
                 detector_key: "global.payment.card",
                 key_id: *key.key_id(),
@@ -942,5 +943,242 @@ fn reveal_context_supports_redact_label_in_target_only_and_mask_all_modes() {
             );
         }
         other => panic!("expected Revealed for MaskAllFindings, got {other:?}"),
+    }
+}
+
+#[test]
+fn detection_plan_catalog_and_reveal_context_support_user_regexes() {
+    use ads_detect::UserRegexRule;
+    use ads_reveal::DetectorCatalog;
+
+    let dir = tempdir().expect("tempdir");
+    let line = "first emp-123456, second EMP-123456\n";
+    let path = dir.path().join("emp_ctx.txt");
+    fs::write(&path, line.as_bytes()).unwrap();
+
+    let options = PlanOptions {
+        user_regexes: vec![UserRegexRule {
+            key: String::from("user.emp_id"),
+            pattern: String::from(r"EMP-\d{6}"),
+            severity: Severity::High,
+            boundary_mode: UserSigBoundary::WholeWord,
+            case_insensitive: true,
+            mask_default: MaskConfig::keep_first(4, '#'),
+        }],
+        ..PlanOptions::default()
+    };
+    let plan = Arc::new(
+        DetectionPlan::from_sources_with_options(Vec::new(), &BTreeSet::new(), &options)
+            .expect("plan with user regex"),
+    );
+
+    let catalog = ads_reveal::DetectionPlanCatalog::new(Arc::clone(&plan));
+    assert!(catalog.get_user_regex("user.emp_id").is_some());
+
+    let key = LedgerMasterKey::from_bytes([0x33u8; 32]);
+    let hmac = key.compute_value_hmac("user.emp_id", NORMALIZER_VERSION_V1, b"emp-123456");
+    let start = line.find("emp-123456").unwrap() as u64;
+    let end = start + "emp-123456".len() as u64;
+    let loc = Locator::file_byte_range("file:///emp_ctx.txt", start, end);
+
+    let service = RevealContextService::new(plan);
+    let mut req = RevealContextRequest::new(&path, &loc, "user.emp_id", *key.key_id(), hmac);
+    req.mode = ContextDisplayMode::MaskAllFindings;
+    match service.reveal_context(&req, &key) {
+        RevealContextOutcome::Revealed {
+            snippet,
+            masked_preview,
+            status,
+            ..
+        } => {
+            assert_eq!(status, SpanVerifyStatus::Verified);
+            assert_eq!(masked_preview, "emp-######");
+            assert_eq!(snippet.as_str(), "first emp-######, second EMP-######\n");
+        }
+        other => panic!("expected Revealed, got {other:?}"),
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn reveal_context_and_flat_resolver_route_non_file_uri_through_source_provider() {
+    use ads_reveal::{
+        FlatFileLocatorResolver, LocatorResolver, SourceLocatorProvider, SourceProviderError,
+        SourceSlice,
+    };
+    use ads_types::LocatorSegment;
+
+    struct DbSliceProvider {
+        name: String,
+    }
+
+    impl SourceLocatorProvider for DbSliceProvider {
+        fn provider_name(&self) -> &str {
+            &self.name
+        }
+
+        fn supports(&self, uri: &str, locator: &Locator) -> bool {
+            uri.starts_with("postgres://")
+                && matches!(
+                    locator.segments.as_slice(),
+                    [LocatorSegment::DbRecord { .. } | LocatorSegment::FileByteRange { .. }]
+                )
+        }
+
+        fn read_locator_slice(
+            &self,
+            uri: &str,
+            locator: &Locator,
+            _context_bytes: usize,
+        ) -> Result<SourceSlice, SourceProviderError> {
+            if !self.supports(uri, locator) {
+                return Err(SourceProviderError::UnsupportedLocator);
+            }
+            let meta = ResolvedContextMeta {
+                format: Some(String::from("postgres")),
+                column_name: Some(String::from("notes")),
+                ..ResolvedContextMeta::default()
+            };
+            Ok(
+                SourceSlice::from_text("row id=7 card 4276 3800 1234 5679 and 4276 3800 1234 5679")
+                    .with_metadata(meta),
+            )
+        }
+    }
+
+    struct FileMemProvider;
+    impl SourceLocatorProvider for FileMemProvider {
+        #[allow(clippy::unnecessary_literal_bound)]
+        fn provider_name(&self) -> &str {
+            "file-mem-mock"
+        }
+        fn supports(&self, uri: &str, locator: &Locator) -> bool {
+            uri == "file:///mem_only/doc.txt"
+                && ads_reveal::extract_flat_file_range(locator).is_some()
+        }
+        fn read_locator_slice(
+            &self,
+            uri: &str,
+            locator: &Locator,
+            _context_bytes: usize,
+        ) -> Result<SourceSlice, SourceProviderError> {
+            if !self.supports(uri, locator) {
+                return Err(SourceProviderError::UnsupportedLocator);
+            }
+            Ok(SourceSlice::from_text(
+                "row id=7 card 4276 3800 1234 5679 and 4276 3800 1234 5679",
+            ))
+        }
+    }
+
+    let plan = build_test_plan();
+    let key = LedgerMasterKey::from_bytes([0x77u8; 32]);
+    let det_id = plan.find_detector("global.payment.card").expect("card");
+    let det = &plan.detector(det_id).expect("resolved").detector;
+    let hmac = key.compute_value_hmac(
+        &det.key,
+        det.normalizer_version,
+        det.normalizer.normalize("4276 3800 1234 5679").as_bytes(),
+    );
+    let text = "row id=7 card 4276 3800 1234 5679 and 4276 3800 1234 5679";
+    let start = text.find("4276 3800 1234 5679").unwrap() as u64;
+    let end = start + "4276 3800 1234 5679".len() as u64;
+    let pg_uri = "postgres://db/app#public.users";
+    let loc = Locator::new(
+        pg_uri,
+        vec![LocatorSegment::DbRecord {
+            schema: Some(String::from("public")),
+            table: String::from("users"),
+            row_locator: String::from("id=7"),
+            column: String::from("notes"),
+            byte_range: Some((start, end)),
+        }],
+    );
+
+    // Without provider -> UnsupportedLocator
+    let service = RevealContextService::new(Arc::clone(&plan));
+    let mut req = RevealContextRequest::new(
+        Path::new(""),
+        &loc,
+        "global.payment.card",
+        *key.key_id(),
+        hmac,
+    );
+    req.source_uri = Some(pg_uri);
+    req.mode = ContextDisplayMode::MaskAllFindings;
+    assert_eq!(
+        service.reveal_context(&req, &key),
+        RevealContextOutcome::UnsupportedLocator
+    );
+
+    // With provider -> Revealed and masks neighboring card in MaskAllFindings
+    let provider = DbSliceProvider {
+        name: String::from("pg-mock"),
+    };
+    let service_with_provider = RevealContextService::new(Arc::clone(&plan)).with_source_provider(
+        Arc::new(DbSliceProvider {
+            name: String::from("pg-mock"),
+        }),
+    );
+    match service_with_provider.reveal_context(&req, &key) {
+        RevealContextOutcome::Revealed {
+            snippet,
+            matched_value,
+            masked_preview,
+            status,
+            metadata,
+            ..
+        } => {
+            assert_eq!(status, SpanVerifyStatus::Verified);
+            assert!(matched_value.is_none());
+            assert_eq!(masked_preview, "4276 **** **** 5679");
+            assert_eq!(
+                snippet.as_str(),
+                "row id=7 card 4276 **** **** 5679 and 4276 **** **** 5679"
+            );
+            assert_eq!(metadata.format.as_deref(), Some("postgres"));
+            assert_eq!(metadata.column_name.as_deref(), Some("notes"));
+        }
+        other => panic!("expected Revealed via source provider, got {other:?}"),
+    }
+
+    // FlatFileLocatorResolver with FileByteRange + source_uri + source_provider
+    let flat_loc = Locator::file_byte_range(pg_uri, start, end);
+    let mut resolve_req = ResolveLocatorRequest::new(
+        Path::new(""),
+        &flat_loc,
+        "global.payment.card",
+        *key.key_id(),
+        hmac,
+    );
+    resolve_req.source_uri = Some(pg_uri);
+    resolve_req.source_provider = Some(&provider);
+    let catalog = ads_reveal::DetectionPlanCatalog::new(plan);
+    match FlatFileLocatorResolver.resolve(&resolve_req, &catalog, &key) {
+        ResolveOutcome::Resolved(span) => {
+            assert_eq!(span.status, SpanVerifyStatus::Verified);
+            assert_eq!(span.matched_value.as_str(), "4276 3800 1234 5679");
+        }
+        other => panic!("expected Resolved from FlatFileLocatorResolver, got {other:?}"),
+    }
+
+    // F1: file:// URI with a supporting source_provider routes through the provider without File::open
+    let mem_uri = "file:///mem_only/doc.txt";
+    let mem_loc = Locator::file_byte_range(mem_uri, start, end);
+    let mut mem_resolve_req = ResolveLocatorRequest::new(
+        Path::new(""),
+        &mem_loc,
+        "global.payment.card",
+        *key.key_id(),
+        hmac,
+    );
+    mem_resolve_req.source_uri = Some(mem_uri);
+    mem_resolve_req.source_provider = Some(&FileMemProvider);
+    match FlatFileLocatorResolver.resolve(&mem_resolve_req, &catalog, &key) {
+        ResolveOutcome::Resolved(span) => {
+            assert_eq!(span.status, SpanVerifyStatus::Verified);
+            assert_eq!(span.matched_value.as_str(), "4276 3800 1234 5679");
+        }
+        other => panic!("expected Resolved for file:// via source_provider, got {other:?}"),
     }
 }

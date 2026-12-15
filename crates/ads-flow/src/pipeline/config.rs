@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use ads_detect::{DetectError, DetectionPlan, ScanProfile};
-use ads_extract::{CpuThreadLimiter, ExtractorRegistry};
+use ads_detect::{AnalyzerBackend, CustomValidator, DetectError, DetectionPlan, ScanProfile};
+use ads_extract::{AttemptObserver, CpuThreadLimiter, ExtractorRegistry};
 use ads_mem::{AntiBombLimits, ChunkSlabPool, MemoryGovernor, MemoryProfile, PoolError};
 use ads_sink::{
     IncrementalBaseline, ResultSink, ResumeState, ScanLifecycleState, SinkError, TelemetryTracker,
@@ -99,6 +99,12 @@ pub struct PipelineConfig {
     pub plan_fingerprint: [u8; 32],
     /// Optional incremental scan baseline for skipping unchanged files pre-scan.
     pub incremental_baseline: Option<IncrementalBaseline>,
+    /// Optional external [`AnalyzerBackend`]s invoked during window and record scanning.
+    pub analyzer_backends: Vec<Arc<dyn AnalyzerBackend>>,
+    /// Optional external [`CustomValidator`] invoked during window and record scanning.
+    pub custom_validator: Option<Arc<dyn CustomValidator + Send + Sync>>,
+    /// Optional external [`AttemptObserver`] observing extractor attempts across all container depths.
+    pub attempt_observer: Option<Arc<dyn AttemptObserver + Send + Sync>>,
 }
 
 impl PipelineConfig {
@@ -110,6 +116,18 @@ impl PipelineConfig {
             MemoryProfile::Quiet | MemoryProfile::EmbeddedUdf { .. } => 0,
             MemoryProfile::Balanced | MemoryProfile::MaxServer => self.cpu_threads,
         }
+    }
+
+    pub(crate) fn custom_validator_ref(&self) -> Option<&dyn CustomValidator> {
+        self.custom_validator
+            .as_deref()
+            .map(|cv| cv as &dyn CustomValidator)
+    }
+
+    pub(crate) fn attempt_observer_ref(&self) -> Option<&dyn AttemptObserver> {
+        self.attempt_observer
+            .as_deref()
+            .map(|obs| obs as &dyn AttemptObserver)
     }
 }
 
@@ -138,6 +156,9 @@ impl Default for PipelineConfig {
             retry_errors: false,
             plan_fingerprint: [0u8; 32],
             incremental_baseline: None,
+            analyzer_backends: Vec::new(),
+            custom_validator: None,
+            attempt_observer: None,
         }
     }
 }
@@ -151,6 +172,22 @@ impl PartialEq for PipelineConfig {
         };
         let pause_eq = match (&self.pause_signal, &other.pause_signal) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        let analyzers_eq = self.analyzer_backends.len() == other.analyzer_backends.len()
+            && self
+                .analyzer_backends
+                .iter()
+                .zip(&other.analyzer_backends)
+                .all(|(a, b)| std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b)));
+        let custom_validator_eq = match (&self.custom_validator, &other.custom_validator) {
+            (Some(a), Some(b)) => std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b)),
+            (None, None) => true,
+            _ => false,
+        };
+        let attempt_observer_eq = match (&self.attempt_observer, &other.attempt_observer) {
+            (Some(a), Some(b)) => std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b)),
             (None, None) => true,
             _ => false,
         };
@@ -176,6 +213,9 @@ impl PartialEq for PipelineConfig {
             && self.retry_errors == other.retry_errors
             && self.plan_fingerprint == other.plan_fingerprint
             && self.incremental_baseline == other.incremental_baseline
+            && analyzers_eq
+            && custom_validator_eq
+            && attempt_observer_eq
     }
 }
 
@@ -183,6 +223,11 @@ impl Eq for PipelineConfig {}
 
 impl fmt::Debug for PipelineConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let analyzer_ids: Vec<&str> = self
+            .analyzer_backends
+            .iter()
+            .map(|b| b.backend_id())
+            .collect();
         f.debug_struct("PipelineConfig")
             .field("io_threads", &self.io_threads)
             .field("cpu_threads", &self.cpu_threads)
@@ -218,6 +263,9 @@ impl fmt::Debug for PipelineConfig {
                 "has_incremental_baseline",
                 &self.incremental_baseline.is_some(),
             )
+            .field("analyzer_backends", &analyzer_ids)
+            .field("has_custom_validator", &self.custom_validator.is_some())
+            .field("has_attempt_observer", &self.attempt_observer.is_some())
             .finish()
     }
 }

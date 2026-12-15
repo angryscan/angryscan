@@ -31,6 +31,7 @@ use crate::pdf::{PdfFail, extract_pdf_page_text};
 use crate::source::{ExtractInput, RandomAccessSource};
 use crate::zip::ZipArchive;
 
+use super::LocatorResolverDelegate;
 use super::verify_util::{
     CatalogRule, MAX_CONTEXT_RADIUS_CHARS, build_context_window, resolve_text_from_cell_or_node,
     verify_utf8_span_window,
@@ -1132,6 +1133,7 @@ fn scan_ods_content_for_cell(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_pdf_page_from_source(
     source: Arc<dyn RandomAccessSource>,
+    name_hint: Option<&str>,
     page: u32,
     range_opt: Option<(u64, u64)>,
     archive_path: Option<String>,
@@ -1139,30 +1141,47 @@ pub(crate) fn resolve_pdf_page_from_source(
     req: &ResolveLocatorRequest<'_>,
     rule: CatalogRule<'_>,
     master_key: &LedgerMasterKey,
+    delegates: &[Arc<dyn LocatorResolverDelegate>],
 ) -> ResolveOutcome {
-    let mut input = ExtractInput::from_random_access(source);
-    let page_text = match extract_pdf_page_text(&mut input, ctx, page) {
-        Ok(Some(text)) => text,
-        Ok(None) => {
-            return ResolveOutcome::Resolved(ResolvedLocatorSpan {
-                matched_value: Zeroizing::new(String::new()),
-                status: SpanVerifyStatus::NotAMatch,
-                context_window: Zeroizing::new(String::new()),
-                match_range_in_window: 0..0,
-                metadata: ResolvedContextMeta {
-                    format: Some(String::from("pdf")),
-                    part_path: Some(format!("page/{page}")),
-                    archive_path,
-                    ..ResolvedContextMeta::default()
-                },
-            });
+    let mut delegated_text: Option<String> = None;
+    for delegate in delegates {
+        match delegate.resolve_document_page_text(&source, name_hint, page, ctx) {
+            Ok(Some(text)) => {
+                delegated_text = Some(text);
+                break;
+            }
+            Ok(None) => {}
+            Err(err) => return ResolveOutcome::IoError(err.to_string()),
         }
-        Err(PdfFail::Escalate(reason)) => {
-            return ResolveOutcome::IoError(format!(
-                "PDF unsupported in fast resolver: {reason:?}"
-            ));
+    }
+
+    let page_text = if let Some(text) = delegated_text {
+        text
+    } else {
+        let mut input = ExtractInput::from_random_access(source);
+        match extract_pdf_page_text(&mut input, ctx, page) {
+            Ok(Some(text)) => text,
+            Ok(None) => {
+                return ResolveOutcome::Resolved(ResolvedLocatorSpan {
+                    matched_value: Zeroizing::new(String::new()),
+                    status: SpanVerifyStatus::NotAMatch,
+                    context_window: Zeroizing::new(String::new()),
+                    match_range_in_window: 0..0,
+                    metadata: ResolvedContextMeta {
+                        format: Some(String::from("pdf")),
+                        part_path: Some(format!("page/{page}")),
+                        archive_path,
+                        ..ResolvedContextMeta::default()
+                    },
+                });
+            }
+            Err(PdfFail::Escalate(reason)) => {
+                return ResolveOutcome::IoError(format!(
+                    "PDF unsupported in fast resolver: {reason:?}"
+                ));
+            }
+            Err(PdfFail::Hard(err)) => return ResolveOutcome::IoError(err.to_string()),
         }
-        Err(PdfFail::Hard(err)) => return ResolveOutcome::IoError(err.to_string()),
     };
 
     let meta = ResolvedContextMeta {

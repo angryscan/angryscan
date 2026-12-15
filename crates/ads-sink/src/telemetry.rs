@@ -321,8 +321,10 @@ impl ScanProgressSnapshot {
 
 /// Computes the byte-weighted completion ratio in `0.0..=1.0`.
 ///
-/// - When `stats.selected_for_scan.bytes == 0`, returns `1.0` if `stats.discovery_finished`
-///   is `true`, otherwise `0.0`.
+/// - When `stats.selected_for_scan.bytes == 0`:
+///   - if `stats.selected_for_scan.count > 0`, returns
+///     `(stats.terminal_selected_count() / stats.selected_for_scan.count)` clamped to `0.0..=1.0`;
+///   - otherwise returns `1.0` if `stats.discovery_finished` is `true`, else `0.0`.
 /// - Otherwise computes `(terminal_selected_bytes + active_contribution) / selected_for_scan.bytes`
 ///   clamped to `0.0..=1.0`, where each active object contributes `min(scanned_bytes, total_bytes)`
 ///   when `total_bytes > 0` and `0` when `total_bytes == 0`.
@@ -333,6 +335,11 @@ pub fn compute_byte_progress_ratio(
     active_objects: &[ActiveObjectProgress],
 ) -> f64 {
     if stats.selected_for_scan.bytes == 0 {
+        if stats.selected_for_scan.count > 0 {
+            return ((stats.terminal_selected_count() as f64)
+                / (stats.selected_for_scan.count as f64))
+                .clamp(0.0, 1.0);
+        }
         return if stats.discovery_finished { 1.0 } else { 0.0 };
     }
 

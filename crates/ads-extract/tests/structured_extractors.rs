@@ -349,6 +349,7 @@ fn make_scoring(
         field_token_weights: BTreeMap::new(),
         peer_detector_weights: BTreeMap::new(),
         high_recall_threshold: None,
+        external_llr_weight: 1.0,
     }
 }
 

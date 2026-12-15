@@ -103,6 +103,7 @@ fn build_localized_pack_bytes() -> Vec<u8> {
         field_token_weights: BTreeMap::new(),
         peer_detector_weights: BTreeMap::new(),
         high_recall_threshold: None,
+        external_llr_weight: 1.0,
     };
     let boundary = BoundaryRule::symmetric(BoundarySpec::Digit);
     let normalizer = Normalizer::DigitsOnly;
@@ -826,6 +827,7 @@ fn build_pack_with_card_labels(name_en: &str, name_ru: &str, desc_en: &str, desc
         field_token_weights: BTreeMap::new(),
         peer_detector_weights: BTreeMap::new(),
         high_recall_threshold: None,
+        external_llr_weight: 1.0,
     };
     let boundary = BoundaryRule::symmetric(BoundarySpec::Digit);
     let normalizer = Normalizer::DigitsOnly;

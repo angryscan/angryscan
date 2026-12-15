@@ -66,6 +66,62 @@ impl FromStr for ExportFormat {
     }
 }
 
+/// Selector for built-in or plugin-provided post-scan export formats.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ExportFormatSelector {
+    /// One of the 5 built-in post-scan formats (`jsonl`, `csv`, `sarif`, `html`, `xlsx`).
+    Builtin(ExportFormat),
+    /// External or plugin-registered format identifier (for example `"parquet"`).
+    Plugin(String),
+}
+
+impl ExportFormatSelector {
+    /// Returns the canonical or requested format identifier string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Builtin(format) => format.as_str(),
+            Self::Plugin(format_id) => format_id.as_str(),
+        }
+    }
+
+    /// Parses `raw` into [`Self::Builtin`] when it matches a built-in format
+    /// (case-insensitively), or [`Self::Plugin`] otherwise.
+    #[must_use]
+    pub fn parse_or_plugin(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if let Ok(builtin) = ExportFormat::from_str(trimmed) {
+            Self::Builtin(builtin)
+        } else {
+            Self::Plugin(trimmed.to_owned())
+        }
+    }
+}
+
+impl From<ExportFormat> for ExportFormatSelector {
+    fn from(format: ExportFormat) -> Self {
+        Self::Builtin(format)
+    }
+}
+
+impl fmt::Display for ExportFormatSelector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ExportFormatSelector {
+    type Err = ExportError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Err(ExportError::InvalidFormat(String::new()));
+        }
+        Ok(Self::parse_or_plugin(trimmed))
+    }
+}
+
 /// Export formats supported in O(1)-RAM streaming mode (`--stream-out`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -151,6 +207,13 @@ pub enum ExportError {
     },
     /// Unrecognized export format string.
     InvalidFormat(String),
+    /// Requested post-scan export format is not registered in [`crate::ExporterRegistry`].
+    UnsupportedExportFormat {
+        /// Requested format identifier.
+        format: String,
+        /// Registered format identifiers available in the registry.
+        available: Vec<String>,
+    },
     /// `--include-raw-values` requested when raw values were not persisted during scan.
     RawValuesNotPersisted(String),
     /// Master key required for `--reveal-on-export` is unavailable.
@@ -191,6 +254,20 @@ impl fmt::Display for ExportError {
                 write!(f, "streaming export does not support '{format}': {message}")
             }
             Self::InvalidFormat(raw) => write!(f, "unsupported export format '{raw}'"),
+            Self::UnsupportedExportFormat { format, available } => {
+                if available.is_empty() {
+                    write!(
+                        f,
+                        "unsupported export format '{format}' (no exporters registered)"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "unsupported export format '{format}' (available: {})",
+                        available.join(", ")
+                    )
+                }
+            }
             Self::RawValuesNotPersisted(msg) => f.write_str(msg),
             Self::KeyUnavailable(msg) => write!(f, "master key unavailable: {msg}"),
             Self::Io(err) => write!(f, "export I/O error: {err}"),
@@ -212,6 +289,7 @@ impl std::error::Error for ExportError {
             Self::Xlsx(err) => Some(err),
             Self::UnsupportedStreamFormat { .. }
             | Self::InvalidFormat(_)
+            | Self::UnsupportedExportFormat { .. }
             | Self::RawValuesNotPersisted(_)
             | Self::KeyUnavailable(_) => None,
         }

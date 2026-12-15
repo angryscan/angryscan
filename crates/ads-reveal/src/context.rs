@@ -17,9 +17,12 @@ use zeroize::Zeroizing;
 use crate::key::KeyLookup;
 use crate::resolver::{
     DEFAULT_CONTEXT_RADIUS_CHARS, FlatFileLocatorResolver, LocatorResolver, ResolveLocatorRequest,
-    ResolveOutcome, ResolvedContextMeta, head_chars, tail_chars,
+    ResolveOutcome, ResolvedContextMeta, head_chars, resolve_with_source_provider, tail_chars,
 };
-use crate::verify::{DetectorCatalog, SpanVerifyStatus, UserSignatureSpec, lookup_catalog_rule};
+use crate::source_provider::{SourceLocatorProvider, is_non_file_uri, parse_file_uri_to_path};
+use crate::verify::{
+    DetectorCatalog, SpanVerifyStatus, UserRegexSpec, UserSignatureSpec, lookup_catalog_rule,
+};
 
 /// Extra characters requested around the display radius so neighboring PII near window edges
 /// is still recognized before final snippet slicing in [`ContextDisplayMode::MaskAllFindings`].
@@ -43,6 +46,8 @@ pub enum ContextDisplayMode {
 pub struct RevealContextRequest<'a> {
     /// Source file path on disk.
     pub file_path: &'a Path,
+    /// Optional canonical source URI (used to route non-`file://` schemes via [`SourceLocatorProvider`]).
+    pub source_uri: Option<&'a str>,
     /// Finding locator.
     pub locator: &'a Locator,
     /// Canonical detector or user-signature key.
@@ -74,6 +79,7 @@ impl<'a> RevealContextRequest<'a> {
     ) -> Self {
         Self {
             file_path,
+            source_uri: None,
             locator,
             detector_key,
             key_id,
@@ -90,6 +96,7 @@ impl fmt::Debug for RevealContextRequest<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RevealContextRequest")
             .field("file_path", &self.file_path)
+            .field("source_uri", &self.source_uri)
             .field("locator", &self.locator)
             .field("detector_key", &self.detector_key)
             .field("key_id", &hex::encode(self.key_id))
@@ -163,11 +170,13 @@ impl fmt::Debug for RevealContextOutcome {
     }
 }
 
-/// [`DetectorCatalog`] adapter backed by an `Arc<DetectionPlan>`, including its user signatures.
+/// [`DetectorCatalog`] adapter backed by an `Arc<DetectionPlan>`, including its user signatures
+/// and user regexes.
 #[derive(Debug, Clone)]
 pub struct DetectionPlanCatalog {
     plan: Arc<DetectionPlan>,
     user_signatures: BTreeMap<String, UserSignatureSpec>,
+    user_regexes: BTreeMap<String, UserRegexSpec>,
 }
 
 impl DetectionPlanCatalog {
@@ -190,9 +199,26 @@ impl DetectionPlanCatalog {
                 )
             })
             .collect();
+        let user_regexes = plan
+            .user_regexes()
+            .iter()
+            .map(|compiled| {
+                (
+                    compiled.rule.key.clone(),
+                    UserRegexSpec {
+                        key: compiled.rule.key.clone(),
+                        pattern: compiled.pattern.clone(),
+                        boundary_mode: compiled.rule.boundary_mode,
+                        normalizer: compiled.normalizer(),
+                        mask_default: compiled.rule.mask_default,
+                    },
+                )
+            })
+            .collect();
         Self {
             plan,
             user_signatures,
+            user_regexes,
         }
     }
 
@@ -222,6 +248,10 @@ impl DetectorCatalog for DetectionPlanCatalog {
     fn get_user_signature(&self, detector_key: &str) -> Option<&UserSignatureSpec> {
         self.user_signatures.get(detector_key)
     }
+
+    fn get_user_regex(&self, detector_key: &str) -> Option<&UserRegexSpec> {
+        self.user_regexes.get(detector_key)
+    }
 }
 
 /// Privacy-preserving On-Demand finding context coordinator.
@@ -229,6 +259,7 @@ pub struct RevealContextService {
     plan: Arc<DetectionPlan>,
     catalog: DetectionPlanCatalog,
     resolvers: Vec<Box<dyn LocatorResolver>>,
+    source_provider: Option<Arc<dyn SourceLocatorProvider>>,
     scratch: Mutex<Option<DetectionScratch>>,
     scan_margin_chars: usize,
 }
@@ -240,6 +271,7 @@ impl fmt::Debug for RevealContextService {
         f.debug_struct("RevealContextService")
             .field("plan_id", &self.plan.plan_id())
             .field("resolvers", &resolver_names)
+            .field("has_source_provider", &self.source_provider.is_some())
             .field("scan_margin_chars", &self.scan_margin_chars)
             .finish_non_exhaustive()
     }
@@ -254,9 +286,17 @@ impl RevealContextService {
             plan,
             catalog,
             resolvers: vec![Box::new(FlatFileLocatorResolver)],
+            source_provider: None,
             scratch: Mutex::new(None),
             scan_margin_chars: DEFAULT_SCAN_MARGIN_CHARS,
         }
+    }
+
+    /// Attaches a default [`SourceLocatorProvider`] used for non-`file://` URIs.
+    #[must_use]
+    pub fn with_source_provider(mut self, provider: Arc<dyn SourceLocatorProvider>) -> Self {
+        self.source_provider = Some(provider);
+        self
     }
 
     /// Builder helper that prepends `resolver` before existing resolvers (including flat fallback).
@@ -303,14 +343,20 @@ impl RevealContextService {
         req: &RevealContextRequest<'_>,
         keys: &dyn KeyLookup,
     ) -> RevealContextOutcome {
-        let Some(resolver) = self
-            .resolvers
-            .iter()
-            .find(|r| r.supports(req.file_path, req.locator))
-        else {
-            return RevealContextOutcome::UnsupportedLocator;
-        };
+        self.reveal_context_with_provider(req, keys, None)
+    }
 
+    /// Resolves, verifies, and sanitizes the context window for `req`, using `source_provider`
+    /// (falling back to any provider configured via [`Self::with_source_provider`]) for
+    /// non-`file://` URIs.
+    #[must_use]
+    pub fn reveal_context_with_provider(
+        &self,
+        req: &RevealContextRequest<'_>,
+        keys: &dyn KeyLookup,
+        source_provider: Option<&dyn SourceLocatorProvider>,
+    ) -> RevealContextOutcome {
+        let effective_provider = source_provider.or(self.source_provider.as_deref());
         let resolve_radius = match req.mode {
             ContextDisplayMode::MaskAllFindings => req
                 .context_radius_chars
@@ -322,6 +368,7 @@ impl RevealContextService {
 
         let resolve_req = ResolveLocatorRequest {
             file_path: req.file_path,
+            source_uri: req.source_uri,
             locator: req.locator,
             detector_key: req.detector_key,
             key_id: req.key_id,
@@ -329,9 +376,55 @@ impl RevealContextService {
             encoding: req.encoding.clone(),
             context_radius_chars: resolve_radius,
             custom_validator: req.custom_validator,
+            source_provider: effective_provider,
         };
 
-        let span = match resolver.resolve(&resolve_req, &self.catalog, keys) {
+        let outcome = if let Some(uri) = req.source_uri.filter(|u| is_non_file_uri(u)) {
+            let Some(provider) = effective_provider else {
+                return RevealContextOutcome::UnsupportedLocator;
+            };
+            if let Some(resolver) = self
+                .resolvers
+                .iter()
+                .find(|r| r.supports(req.file_path, req.locator))
+            {
+                resolver.resolve(&resolve_req, &self.catalog, keys)
+            } else {
+                resolve_with_source_provider(Some(provider), uri, &resolve_req, &self.catalog, keys)
+            }
+        } else {
+            let parsed_fallback;
+            let effective_path = if req.file_path.as_os_str().is_empty() {
+                parsed_fallback = req
+                    .source_uri
+                    .and_then(parse_file_uri_to_path)
+                    .unwrap_or_default();
+                parsed_fallback.as_path()
+            } else {
+                req.file_path
+            };
+            if let Some(resolver) = self
+                .resolvers
+                .iter()
+                .find(|r| r.supports(effective_path, req.locator))
+            {
+                resolver.resolve(&resolve_req, &self.catalog, keys)
+            } else if let Some(uri) = req.source_uri
+                && effective_provider.is_some_and(|p| p.supports(uri, req.locator))
+            {
+                resolve_with_source_provider(
+                    effective_provider,
+                    uri,
+                    &resolve_req,
+                    &self.catalog,
+                    keys,
+                )
+            } else {
+                return RevealContextOutcome::UnsupportedLocator;
+            }
+        };
+
+        let span = match outcome {
             ResolveOutcome::Resolved(span) => span,
             ResolveOutcome::UnsupportedLocator => return RevealContextOutcome::UnsupportedLocator,
             ResolveOutcome::UnsupportedDetector => {
@@ -476,6 +569,8 @@ fn mask_config_and_key_for_detector(
         )
     } else if let Some(sig) = plan.user_signature(detector_id) {
         (sig.mask_default, sig.key.as_str())
+    } else if let Some(regex) = plan.user_regex(detector_id) {
+        (regex.rule.mask_default, regex.rule.key.as_str())
     } else {
         (MaskConfig::default(), "")
     }

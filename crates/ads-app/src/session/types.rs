@@ -3,15 +3,19 @@
 use std::fmt;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
+use ads_detect::AnalyzerBackend;
 use ads_export::StreamExportFormat;
+use ads_extract::{AttemptObserver, ExtractorRegistry};
 use ads_flow::{DataSource, FsDiscoveryConfig, PipelineRunReport};
 use ads_mem::{AntiBombLimits, MemoryProfile};
 use ads_sink::{
     DiscoveryStats, IncrementalBaseline, ScanLifecycleState, ScanProgressSnapshot, ScanSummary,
 };
 use ads_types::{ReadPlan, Severity};
+use ads_validate::CustomValidator;
 
 pub(super) const DEFAULT_EVENT_TICK_INTERVAL: Duration = Duration::from_millis(150);
 
@@ -171,6 +175,14 @@ pub struct StartScanOptions {
     pub trigger: ads_config::ScanTrigger,
     /// Observer wake interval for `ProgressTick` / `IndexUpdated` push events (default `150 ms`).
     pub event_tick_interval: Duration,
+    /// Optional per-scan override for external [`AnalyzerBackend`]s (`None` inherits from workspace).
+    pub analyzer_backends: Option<Vec<Arc<dyn AnalyzerBackend>>>,
+    /// Optional per-scan override for external [`CustomValidator`] (`None` inherits from workspace).
+    pub custom_validator: Option<Arc<dyn CustomValidator + Send + Sync>>,
+    /// Optional per-scan override for [`ExtractorRegistry`] (`None` inherits from workspace or built-ins).
+    pub extractor_registry: Option<Arc<ExtractorRegistry>>,
+    /// Optional per-scan override for [`AttemptObserver`] (`None` inherits from workspace).
+    pub attempt_observer: Option<Arc<dyn AttemptObserver + Send + Sync>>,
 }
 
 impl Default for StartScanOptions {
@@ -191,6 +203,10 @@ impl Default for StartScanOptions {
             job_id: None,
             trigger: ads_config::ScanTrigger::default(),
             event_tick_interval: DEFAULT_EVENT_TICK_INTERVAL,
+            analyzer_backends: None,
+            custom_validator: None,
+            extractor_registry: None,
+            attempt_observer: None,
         }
     }
 }
@@ -216,6 +232,13 @@ impl fmt::Debug for StartScanOptions {
             .field("job_id", &self.job_id)
             .field("trigger", &self.trigger)
             .field("event_tick_interval", &self.event_tick_interval)
+            .field(
+                "analyzer_backends_count",
+                &self.analyzer_backends.as_ref().map(Vec::len),
+            )
+            .field("has_custom_validator", &self.custom_validator.is_some())
+            .field("has_extractor_registry", &self.extractor_registry.is_some())
+            .field("has_attempt_observer", &self.attempt_observer.is_some())
             .finish()
     }
 }
@@ -244,6 +267,14 @@ pub struct ResumeScanOptions {
     pub anti_bomb_limits: Option<AntiBombLimits>,
     /// Observer wake interval for `ProgressTick` / `IndexUpdated` push events (default `150 ms`).
     pub event_tick_interval: Duration,
+    /// Optional per-scan override for external [`AnalyzerBackend`]s (`None` inherits from workspace).
+    pub analyzer_backends: Option<Vec<Arc<dyn AnalyzerBackend>>>,
+    /// Optional per-scan override for external [`CustomValidator`] (`None` inherits from workspace).
+    pub custom_validator: Option<Arc<dyn CustomValidator + Send + Sync>>,
+    /// Optional per-scan override for [`ExtractorRegistry`] (`None` inherits from workspace or built-ins).
+    pub extractor_registry: Option<Arc<ExtractorRegistry>>,
+    /// Optional per-scan override for [`AttemptObserver`] (`None` inherits from workspace).
+    pub attempt_observer: Option<Arc<dyn AttemptObserver + Send + Sync>>,
 }
 
 impl Default for ResumeScanOptions {
@@ -260,6 +291,10 @@ impl Default for ResumeScanOptions {
             cpu_threads: None,
             anti_bomb_limits: None,
             event_tick_interval: DEFAULT_EVENT_TICK_INTERVAL,
+            analyzer_backends: None,
+            custom_validator: None,
+            extractor_registry: None,
+            attempt_observer: None,
         }
     }
 }
@@ -278,6 +313,13 @@ impl fmt::Debug for ResumeScanOptions {
             .field("cpu_threads", &self.cpu_threads)
             .field("anti_bomb_limits", &self.anti_bomb_limits)
             .field("event_tick_interval", &self.event_tick_interval)
+            .field(
+                "analyzer_backends_count",
+                &self.analyzer_backends.as_ref().map(Vec::len),
+            )
+            .field("has_custom_validator", &self.custom_validator.is_some())
+            .field("has_extractor_registry", &self.extractor_registry.is_some())
+            .field("has_attempt_observer", &self.attempt_observer.is_some())
             .finish()
     }
 }

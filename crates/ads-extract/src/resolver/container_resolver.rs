@@ -3,7 +3,10 @@
 use std::io::{self, Read};
 use std::sync::Arc;
 
-use ads_reveal::{LedgerMasterKey, ResolveLocatorRequest, ResolveOutcome, ResolvedContextMeta};
+use ads_reveal::{
+    DetectorCatalog, KeyLookup, LedgerMasterKey, ResolveLocatorRequest, ResolveOutcome,
+    ResolvedContextMeta,
+};
 use ads_types::LocatorSegment;
 use bzip2_rs::DecoderReader as Bzip2DecoderReader;
 use flate2::read::MultiGzDecoder;
@@ -25,6 +28,7 @@ use crate::xml::XmlExtractor;
 use crate::yaml::YamlExtractor;
 use crate::zip::ZipArchive;
 
+use super::LocatorResolverDelegate;
 use super::csv_resolver::{CsvTarget, resolve_csv_from_source};
 use super::office_pdf_resolver::{
     resolve_odf_part_range, resolve_ods_cell, resolve_ooxml_text_part,
@@ -165,75 +169,142 @@ fn child_data_to_source(data: ChildStreamData) -> Arc<dyn RandomAccessSource> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+pub(crate) struct ResolveEnv<'a> {
+    pub(crate) req: &'a ResolveLocatorRequest<'a>,
+    pub(crate) rule: CatalogRule<'a>,
+    pub(crate) master_key: &'a LedgerMasterKey,
+    pub(crate) delegates: &'a [Arc<dyn LocatorResolverDelegate>],
+    pub(crate) catalog: &'a dyn DetectorCatalog,
+    pub(crate) keys: &'a dyn KeyLookup,
+}
+
+fn try_delegates_archive_entry(
+    delegates: &[Arc<dyn LocatorResolverDelegate>],
+    source: &Arc<dyn RandomAccessSource>,
+    name_hint: Option<&str>,
+    entry_path: &str,
+    ctx: &ExtractContext<'_>,
+) -> Option<Result<Arc<dyn RandomAccessSource>, ExtractError>> {
+    for delegate in delegates {
+        match delegate.resolve_archive_entry(source, name_hint, entry_path, ctx) {
+            Ok(Some(child)) => return Some(Ok(child)),
+            Ok(None) => {}
+            Err(err) => return Some(Err(err)),
+        }
+    }
+    None
+}
+
+fn advance_to_child_entry(
+    child: Arc<dyn RandomAccessSource>,
+    entry_path: &str,
+    segments: &[LocatorSegment],
+    mut archive_chain: Vec<String>,
+    ctx: &ExtractContext<'_>,
+    env: ResolveEnv<'_>,
+) -> ResolveOutcome {
+    archive_chain.push(entry_path.to_owned());
+    let child_ctx = ctx.child_context(ctx.depth.saturating_add(1));
+    resolve_segments_recursive(
+        child,
+        Some(entry_path),
+        &segments[1..],
+        archive_chain,
+        &child_ctx,
+        env,
+    )
+}
+
 pub(crate) fn resolve_segments_recursive(
     source: Arc<dyn RandomAccessSource>,
     name_hint: Option<&str>,
     segments: &[LocatorSegment],
     archive_chain: Vec<String>,
     ctx: &ExtractContext<'_>,
-    req: &ResolveLocatorRequest<'_>,
-    rule: CatalogRule<'_>,
-    master_key: &LedgerMasterKey,
+    env: ResolveEnv<'_>,
 ) -> ResolveOutcome {
-    if let Some(LocatorSegment::ArchiveEntry { path }) = segments.first() {
-        if let Err(err) = validate_archive_entry_path(path) {
+    for seg in segments {
+        if let LocatorSegment::ArchiveEntry { path } = seg
+            && let Err(err) = validate_archive_entry_path(path)
+        {
             return *err;
         }
+    }
+
+    let archive_path = (!archive_chain.is_empty()).then(|| archive_chain.join("/"));
+    for delegate in env.delegates {
+        if let Some(outcome) = delegate.resolve_custom(
+            &source,
+            name_hint,
+            segments,
+            archive_path.as_deref(),
+            ctx,
+            env.req,
+            env.catalog,
+            env.keys,
+        ) {
+            return outcome;
+        }
+    }
+
+    if let Some(LocatorSegment::ArchiveEntry { path }) = segments.first() {
         return resolve_archive_entry_step(
-            source,
+            &source,
             name_hint,
             path,
             segments,
             archive_chain,
             ctx,
-            req,
-            rule,
-            master_key,
+            env,
         );
     }
 
-    resolve_leaf_segments(
-        source,
-        name_hint,
-        segments,
-        (!archive_chain.is_empty()).then(|| archive_chain.join("/")),
-        ctx,
-        req,
-        rule,
-        master_key,
-    )
+    resolve_leaf_segments(source, name_hint, segments, archive_path, ctx, env)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn resolve_archive_entry_step(
-    source: Arc<dyn RandomAccessSource>,
+    source: &Arc<dyn RandomAccessSource>,
     name_hint: Option<&str>,
     entry_path: &str,
     segments: &[LocatorSegment],
     archive_chain: Vec<String>,
     ctx: &ExtractContext<'_>,
-    req: &ResolveLocatorRequest<'_>,
-    rule: CatalogRule<'_>,
-    master_key: &LedgerMasterKey,
+    env: ResolveEnv<'_>,
 ) -> ResolveOutcome {
-    let (head, _, _) = match read_probe_head_tail(&*source) {
+    let (head, _, _) = match read_probe_head_tail(&**source) {
         Ok(res) => res,
         Err(e) => return ResolveOutcome::IoError(e.to_string()),
     };
 
     let child_source = if head.starts_with(b"%PDF-") {
-        let mut input = ExtractInput::from_random_access(Arc::clone(&source));
-        // `extract_pdf_embedded_file` acquires root admission (when `ctx.depth == 0`) and initializes
-        // `ContainerQuotaState::from_context(ctx)` itself, so dispatch before root admission here to
-        // avoid double admission permits or artificially inflating `ctx.depth`.
-        match extract_pdf_embedded_file(&mut input, ctx, entry_path) {
-            Ok(Some(data)) => Ok(child_data_to_source(data)),
-            Ok(None) => Err(ExtractError::Corrupt(format!(
-                "PDF embedded file not found: {entry_path}"
-            ))),
-            Err(PdfFail::Escalate(r)) => Err(ExtractError::Corrupt(format!("PDF error: {r:?}"))),
-            Err(PdfFail::Hard(e)) => Err(e),
+        let delegated = {
+            let _admission_permit = match acquire_root_admission_if_needed(ctx) {
+                Ok(p) => p,
+                Err(e) => return ResolveOutcome::IoError(e.to_string()),
+            };
+            if let Err(e) = ContainerQuotaState::from_context(ctx) {
+                return ResolveOutcome::IoError(e.to_string());
+            }
+            try_delegates_archive_entry(env.delegates, source, name_hint, entry_path, ctx)
+        };
+        if let Some(delegated) = delegated {
+            delegated
+        } else {
+            let mut input = ExtractInput::from_random_access(Arc::clone(source));
+            // `extract_pdf_embedded_file` acquires root admission (when `ctx.depth == 0`) and initializes
+            // `ContainerQuotaState::from_context(ctx)` itself, so the delegate permit above is dropped
+            // before fallback to avoid double admission permits.
+            match extract_pdf_embedded_file(&mut input, ctx, entry_path) {
+                Ok(Some(data)) => Ok(child_data_to_source(data)),
+                Ok(None) => Err(ExtractError::Corrupt(format!(
+                    "PDF embedded file not found: {entry_path}"
+                ))),
+                Err(PdfFail::Escalate(r)) => {
+                    Err(ExtractError::Corrupt(format!("PDF error: {r:?}")))
+                }
+                Err(PdfFail::Hard(e)) => Err(e),
+            }
         }
     } else {
         let _admission_permit = match acquire_root_admission_if_needed(ctx) {
@@ -254,22 +325,24 @@ fn resolve_archive_entry_step(
                 archive_chain,
                 &quota,
                 ctx,
-                req,
-                rule,
-                master_key,
+                env,
             );
         }
 
         if head.starts_with(&[0x1F, 0x8B]) {
-            extract_gzip_child(&*source, entry_path, &quota, ctx)
+            extract_gzip_child(&**source, entry_path, &quota, ctx)
         } else if head.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
-            extract_zstd_child(&*source, entry_path, &quota, ctx)
+            extract_zstd_child(&**source, entry_path, &quota, ctx)
         } else if head.len() >= 4 && head.starts_with(b"BZh") && (b'1'..=b'9').contains(&head[3]) {
-            extract_bzip2_child(&*source, entry_path, &quota, ctx)
+            extract_bzip2_child(&**source, entry_path, &quota, ctx)
         } else if (head.len() >= 262 && &head[257..262] == b"ustar")
             || ext_lower(name_hint).as_deref() == Some("tar")
         {
-            extract_tar_child(&*source, entry_path, &quota, ctx)
+            extract_tar_child(&**source, entry_path, &quota, ctx)
+        } else if let Some(delegated) =
+            try_delegates_archive_entry(env.delegates, source, name_hint, entry_path, ctx)
+        {
+            delegated
         } else {
             return ResolveOutcome::UnsupportedLocator;
         }
@@ -280,19 +353,7 @@ fn resolve_archive_entry_step(
         Err(e) => return ResolveOutcome::IoError(e.to_string()),
     };
 
-    let mut next_chain = archive_chain;
-    next_chain.push(entry_path.to_owned());
-    let child_ctx = ctx.child_context(ctx.depth.saturating_add(1));
-    resolve_segments_recursive(
-        child,
-        Some(entry_path),
-        &segments[1..],
-        next_chain,
-        &child_ctx,
-        req,
-        rule,
-        master_key,
-    )
+    advance_to_child_entry(child, entry_path, segments, archive_chain, ctx, env)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -447,20 +508,31 @@ fn try_resolve_odf_zip_leaf(
 
 #[allow(clippy::too_many_arguments)]
 fn resolve_zip_or_office_step(
-    source: Arc<dyn RandomAccessSource>,
+    source: &Arc<dyn RandomAccessSource>,
     name_hint: Option<&str>,
     entry_path: &str,
     segments: &[LocatorSegment],
     archive_chain: Vec<String>,
     quota: &ContainerQuotaState,
     ctx: &ExtractContext<'_>,
-    req: &ResolveLocatorRequest<'_>,
-    rule: CatalogRule<'_>,
-    master_key: &LedgerMasterKey,
+    env: ResolveEnv<'_>,
 ) -> ResolveOutcome {
-    let archive = match ZipArchive::open_with_cancel(source, quota.limits, ctx.cancel) {
+    let archive = match ZipArchive::open_with_cancel(Arc::clone(source), quota.limits, ctx.cancel) {
         Ok(a) => a,
-        Err(e) => return ResolveOutcome::IoError(e.to_string()),
+        Err(e) => {
+            if !matches!(e, ExtractError::Cancelled | ExtractError::Quota(_))
+                && let Some(delegated) =
+                    try_delegates_archive_entry(env.delegates, source, name_hint, entry_path, ctx)
+            {
+                return match delegated {
+                    Ok(child) => {
+                        advance_to_child_entry(child, entry_path, segments, archive_chain, ctx, env)
+                    }
+                    Err(d_err) => ResolveOutcome::IoError(d_err.to_string()),
+                };
+            }
+            return ResolveOutcome::IoError(e.to_string());
+        }
     };
 
     let archive_path = (!archive_chain.is_empty()).then(|| archive_chain.join("/"));
@@ -473,9 +545,9 @@ fn resolve_zip_or_office_step(
         archive_path.as_deref(),
         quota,
         ctx,
-        req,
-        rule,
-        master_key,
+        env.req,
+        env.rule,
+        env.master_key,
     ) {
         return outcome;
     }
@@ -487,37 +559,37 @@ fn resolve_zip_or_office_step(
         archive_path.as_deref(),
         quota,
         ctx,
-        req,
-        rule,
-        master_key,
+        env.req,
+        env.rule,
+        env.master_key,
     ) {
         return outcome;
     }
 
     unwrap_zip_entry_and_recurse(
+        source,
+        name_hint,
         &archive,
         entry_path,
         segments,
         archive_chain,
         quota,
         ctx,
-        req,
-        rule,
-        master_key,
+        env,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
 fn unwrap_zip_entry_and_recurse(
+    source: &Arc<dyn RandomAccessSource>,
+    name_hint: Option<&str>,
     archive: &ZipArchive,
     entry_path: &str,
     segments: &[LocatorSegment],
     archive_chain: Vec<String>,
     quota: &ContainerQuotaState,
     ctx: &ExtractContext<'_>,
-    req: &ResolveLocatorRequest<'_>,
-    rule: CatalogRule<'_>,
-    master_key: &LedgerMasterKey,
+    env: ResolveEnv<'_>,
 ) -> ResolveOutcome {
     if segments.len() < 2 {
         return ResolveOutcome::UnsupportedLocator;
@@ -525,48 +597,42 @@ fn unwrap_zip_entry_and_recurse(
     let Some(entry) = find_zip_entry(archive, entry_path) else {
         return ResolveOutcome::IoError(format!("ZIP archive entry not found: {entry_path}"));
     };
-    if !is_supported_zip_entry(entry) {
+    let child_source = if is_supported_zip_entry(entry) {
+        let entry_reader = match archive.open_entry_reader(entry) {
+            Ok(r) => r,
+            Err(e) => return ResolveOutcome::IoError(e.to_string()),
+        };
+        let counter = entry_reader.compressed_counter();
+        let io_error = entry_reader.io_error();
+        let mut guarded = QuotaLimitedReader::new(
+            entry_reader,
+            counter,
+            0,
+            ctx.depth,
+            Arc::clone(&quota.session),
+            quota.local_session(),
+            Arc::clone(&quota.tripwire),
+            ctx.cancel,
+            Some(io_error),
+        );
+        match materialize_child_stream(&mut guarded, Some(entry.uncompressed_size), ctx) {
+            Ok(d) => child_data_to_source(d),
+            Err(e) => return ResolveOutcome::IoError(e.to_string()),
+        }
+    } else if let Some(delegated) =
+        try_delegates_archive_entry(env.delegates, source, name_hint, entry_path, ctx)
+    {
+        match delegated {
+            Ok(src) => src,
+            Err(e) => return ResolveOutcome::IoError(e.to_string()),
+        }
+    } else {
         return ResolveOutcome::IoError(format!(
             "unsupported or encrypted ZIP archive entry: {entry_path}"
         ));
-    }
-
-    let entry_reader = match archive.open_entry_reader(entry) {
-        Ok(r) => r,
-        Err(e) => return ResolveOutcome::IoError(e.to_string()),
     };
-    let counter = entry_reader.compressed_counter();
-    let io_error = entry_reader.io_error();
-    let mut guarded = QuotaLimitedReader::new(
-        entry_reader,
-        counter,
-        0,
-        ctx.depth,
-        Arc::clone(&quota.session),
-        quota.local_session(),
-        Arc::clone(&quota.tripwire),
-        ctx.cancel,
-        Some(io_error),
-    );
-    let child_data =
-        match materialize_child_stream(&mut guarded, Some(entry.uncompressed_size), ctx) {
-            Ok(d) => d,
-            Err(e) => return ResolveOutcome::IoError(e.to_string()),
-        };
 
-    let mut next_chain = archive_chain;
-    next_chain.push(entry_path.to_owned());
-    let child_ctx = ctx.child_context(ctx.depth.saturating_add(1));
-    resolve_segments_recursive(
-        child_data_to_source(child_data),
-        Some(entry_path),
-        &segments[1..],
-        next_chain,
-        &child_ctx,
-        req,
-        rule,
-        master_key,
-    )
+    advance_to_child_entry(child_source, entry_path, segments, archive_chain, ctx, env)
 }
 
 fn extract_gzip_child(
@@ -738,21 +804,22 @@ fn extract_tar_child(
     )))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn resolve_leaf_segments(
     source: Arc<dyn RandomAccessSource>,
     name_hint: Option<&str>,
     segments: &[LocatorSegment],
     archive_path: Option<String>,
     ctx: &ExtractContext<'_>,
-    req: &ResolveLocatorRequest<'_>,
-    rule: CatalogRule<'_>,
-    master_key: &LedgerMasterKey,
+    env: ResolveEnv<'_>,
 ) -> ResolveOutcome {
     let ext = ext_lower(name_hint);
+    let req = env.req;
+    let rule = env.rule;
+    let master_key = env.master_key;
     match segments {
         [LocatorSegment::DocumentPage { page }] => resolve_pdf_page_from_source(
             source,
+            name_hint,
             *page,
             None,
             archive_path,
@@ -760,12 +827,14 @@ fn resolve_leaf_segments(
             req,
             rule,
             master_key,
+            env.delegates,
         ),
         [
             LocatorSegment::DocumentPage { page },
             LocatorSegment::FileByteRange { start, end },
         ] => resolve_pdf_page_from_source(
             source,
+            name_hint,
             *page,
             Some((*start, *end)),
             archive_path,
@@ -773,6 +842,7 @@ fn resolve_leaf_segments(
             req,
             rule,
             master_key,
+            env.delegates,
         ),
         [
             LocatorSegment::SpreadsheetCell { sheet, row, col },
@@ -998,5 +1068,136 @@ fn resolve_json_path_leaf(
         resolve_yaml_from_source(source, path, archive_path, req, rule, master_key)
     } else {
         resolve_json_from_source(source, path, archive_path, req, rule, master_key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use ads_mask::MaskConfig;
+    use ads_mem::{MemoryGovernor, MemoryPlan, MemoryProfile, PoolCapacities};
+    use ads_reveal::{InMemoryDetectorCatalog, UserSigBoundary, UserSignatureSpec};
+    use ads_types::{Hmac256, Locator};
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn pdf_delegate_returning_none_releases_single_admission_slot_before_fallback() {
+        struct NoneDelegate {
+            calls: AtomicUsize,
+            observed_active: AtomicUsize,
+        }
+
+        impl LocatorResolverDelegate for NoneDelegate {
+            fn delegate_name(&self) -> &'static str {
+                "none-delegate"
+            }
+
+            fn resolve_archive_entry(
+                &self,
+                _source: &Arc<dyn RandomAccessSource>,
+                _name_hint: Option<&str>,
+                _entry_path: &str,
+                ctx: &ExtractContext<'_>,
+            ) -> Result<Option<Arc<dyn RandomAccessSource>>, ExtractError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.observed_active
+                    .store(ctx.governor.admission_stats().active, Ordering::SeqCst);
+                Ok(None)
+            }
+        }
+
+        let plan = MemoryPlan {
+            profile: MemoryProfile::Balanced,
+            host_ram_bytes: 16 * 1024 * 1024,
+            cgroup_v2_max_bytes: None,
+            effective_ceiling_bytes: 16 * 1024 * 1024,
+            total_budget_bytes: 8 * 1024 * 1024,
+            pools: PoolCapacities {
+                compute_scratch: 1024 * 1024,
+                chunk_slab_arena: 2 * 1024 * 1024,
+                container_state: 4 * 1024 * 1024,
+                findings_stream: 1024 * 1024,
+            },
+            io_threads: 1,
+            cpu_threads: 1,
+            container_admission_slots: 1,
+        };
+        let governor = Arc::new(MemoryGovernor::from_plan(plan));
+        let ctx = ExtractContext::new(Arc::clone(&governor));
+
+        let sig = UserSignatureSpec {
+            key: String::from("user.sig.test"),
+            literal: String::from("SECRET"),
+            boundary_mode: UserSigBoundary::Substring,
+            case_insensitive: false,
+            mask_default: MaskConfig::redact_label(),
+        };
+        let mut catalog = InMemoryDetectorCatalog::new();
+        catalog.insert_user_signature(sig.clone());
+        let key = LedgerMasterKey::from_bytes([0x44u8; 32]);
+
+        let loc = Locator::new(
+            "file:///doc.pdf",
+            vec![
+                LocatorSegment::ArchiveEntry {
+                    path: String::from("missing.txt"),
+                },
+                LocatorSegment::FileByteRange { start: 0, end: 6 },
+            ],
+        );
+        let req = ResolveLocatorRequest::new(
+            Path::new("doc.pdf"),
+            &loc,
+            &sig.key,
+            *key.key_id(),
+            Hmac256([0u8; 32]),
+        );
+
+        let delegate = Arc::new(NoneDelegate {
+            calls: AtomicUsize::new(0),
+            observed_active: AtomicUsize::new(0),
+        });
+        let delegates: Vec<Arc<dyn LocatorResolverDelegate>> =
+            vec![Arc::clone(&delegate) as Arc<dyn LocatorResolverDelegate>];
+        let env = ResolveEnv {
+            req: &req,
+            rule: CatalogRule::UserSignature(&sig),
+            master_key: &key,
+            delegates: &delegates,
+            catalog: &catalog,
+            keys: &key,
+        };
+
+        let mut pdf = Vec::from(b"%PDF-1.7\n".as_slice());
+        let obj1_off = pdf.len();
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let obj2_off = pdf.len();
+        pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Count 0 /Kids [] >>\nendobj\n");
+        let xref_off = pdf.len();
+        pdf.extend_from_slice(
+            format!(
+                "xref\n0 3\n0000000000 65535 f \n{obj1_off:010} 00000 n \n{obj2_off:010} 00000 n \ntrailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        let pdf_bytes: Arc<dyn RandomAccessSource> = Arc::new(pdf);
+        let outcome = resolve_segments_recursive(
+            pdf_bytes,
+            Some("doc.pdf"),
+            &loc.segments,
+            Vec::new(),
+            &ctx,
+            env,
+        );
+        assert!(
+            matches!(outcome, ResolveOutcome::IoError(ref msg) if msg.contains("PDF embedded file not found")),
+            "expected fallback into extract_pdf_embedded_file without deadlock, got: {outcome:?}"
+        );
+        assert_eq!(delegate.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(delegate.observed_active.load(Ordering::SeqCst), 1);
+        assert_eq!(governor.admission_stats().active, 0);
     }
 }

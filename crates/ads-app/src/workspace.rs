@@ -11,12 +11,18 @@ use ads_config::{
     PackDiscoveryOptions, PackDiscoveryOrigin, PackLoadWarning, ScanPackSnapshot,
     ScanProfileConfig, WorkspaceConfig, WorkspaceMode, WorkspacePaths, WorkspaceStore,
 };
-use ads_detect::{DetectionPlan, PlanOptions, ScanProfile};
+use ads_detect::{AnalyzerBackend, CandidateBackend, DetectionPlan, PlanOptions, ScanProfile};
+use ads_export::ExporterRegistry;
+use ads_extract::{
+    AttemptObserver, ExtractorRegistry, FormatLocatorResolver, LocatorResolverDelegate,
+};
 use ads_mem::MemoryGovernor;
 use ads_pack::{Pack, PackSourceKind};
 use ads_reveal::{
-    KeyLookup, KeyProviderWarning, KeySource, KeyStore, LedgerMasterKey, OsKeystoreBackend,
+    CompositeSourceLocatorProvider, KeyLookup, KeyProviderWarning, KeySource, KeyStore,
+    LedgerMasterKey, OsKeystoreBackend, SourceLocatorProvider,
 };
+use ads_validate::CustomValidator;
 use arc_swap::ArcSwap;
 use zeroize::Zeroizing;
 
@@ -83,6 +89,22 @@ pub struct WorkspaceOpenOptions {
     pub host_capabilities: BTreeSet<String>,
     /// Optional injected OS keystore backend (defaults to [`ads_reveal::SystemKeystoreBackend`]).
     pub keystore_backend: Option<Box<dyn OsKeystoreBackend>>,
+    /// Optional external linear [`CandidateBackend`]s evaluated before pure-Rust fallback.
+    pub candidate_backends: Vec<Arc<dyn CandidateBackend>>,
+    /// Optional external [`AnalyzerBackend`]s invoked during scans opened from this workspace.
+    pub analyzer_backends: Vec<Arc<dyn AnalyzerBackend>>,
+    /// Optional external [`CustomValidator`] invoked during scans opened from this workspace.
+    pub custom_validator: Option<Arc<dyn CustomValidator + Send + Sync>>,
+    /// Optional [`ExtractorRegistry`] overriding the built-in extractors for scans opened from this workspace.
+    pub extractor_registry: Option<Arc<ExtractorRegistry>>,
+    /// Optional external [`AttemptObserver`] observing extractor attempts across scans opened from this workspace.
+    pub attempt_observer: Option<Arc<dyn AttemptObserver + Send + Sync>>,
+    /// Optional [`SourceLocatorProvider`]s used by Reveal and `--reveal-on-export` for non-`file://` URIs.
+    pub source_locator_providers: Vec<Arc<dyn SourceLocatorProvider>>,
+    /// Optional [`LocatorResolverDelegate`]s registered on [`FormatLocatorResolver`] for Reveal and Export.
+    pub locator_delegates: Vec<Arc<dyn LocatorResolverDelegate>>,
+    /// Optional [`ExporterRegistry`] overriding the built-in post-scan exporters (`jsonl`, `csv`, `sarif`, `html`, `xlsx`).
+    pub exporter_registry: Option<Arc<ExporterRegistry>>,
     /// Whether to ensure workspace directories exist on open.
     pub init_dirs: bool,
 }
@@ -99,6 +121,14 @@ impl Default for WorkspaceOpenOptions {
             profile_selector: None,
             host_capabilities: BTreeSet::new(),
             keystore_backend: None,
+            candidate_backends: Vec::new(),
+            analyzer_backends: Vec::new(),
+            custom_validator: None,
+            extractor_registry: None,
+            attempt_observer: None,
+            source_locator_providers: Vec::new(),
+            locator_delegates: Vec::new(),
+            exporter_registry: None,
             init_dirs: false,
         }
     }
@@ -106,6 +136,26 @@ impl Default for WorkspaceOpenOptions {
 
 impl fmt::Debug for WorkspaceOpenOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let backend_ids: Vec<&str> = self
+            .candidate_backends
+            .iter()
+            .map(|b| b.backend_id())
+            .collect();
+        let analyzer_ids: Vec<&str> = self
+            .analyzer_backends
+            .iter()
+            .map(|b| b.backend_id())
+            .collect();
+        let provider_names: Vec<&str> = self
+            .source_locator_providers
+            .iter()
+            .map(|p| p.provider_name())
+            .collect();
+        let delegate_names: Vec<&str> = self
+            .locator_delegates
+            .iter()
+            .map(|d| d.delegate_name())
+            .collect();
         f.debug_struct("WorkspaceOpenOptions")
             .field("mode", &self.mode)
             .field("locale_override", &self.locale_override)
@@ -114,6 +164,14 @@ impl fmt::Debug for WorkspaceOpenOptions {
             .field("profile_selector", &self.profile_selector)
             .field("host_capabilities", &self.host_capabilities)
             .field("has_custom_keystore", &self.keystore_backend.is_some())
+            .field("candidate_backends", &backend_ids)
+            .field("analyzer_backends", &analyzer_ids)
+            .field("has_custom_validator", &self.custom_validator.is_some())
+            .field("has_extractor_registry", &self.extractor_registry.is_some())
+            .field("has_attempt_observer", &self.attempt_observer.is_some())
+            .field("source_locator_providers", &provider_names)
+            .field("locator_delegates", &delegate_names)
+            .field("has_exporter_registry", &self.exporter_registry.is_some())
             .field("init_dirs", &self.init_dirs)
             .finish()
     }
@@ -181,6 +239,15 @@ pub struct Workspace {
     key_source: KeySource,
     key_warning: Option<KeyProviderWarning>,
     host_capabilities: BTreeSet<String>,
+    candidate_backends: Arc<[Arc<dyn CandidateBackend>]>,
+    analyzer_backends: Arc<[Arc<dyn AnalyzerBackend>]>,
+    custom_validator: Option<Arc<dyn CustomValidator + Send + Sync>>,
+    extractor_registry: Option<Arc<ExtractorRegistry>>,
+    attempt_observer: Option<Arc<dyn AttemptObserver + Send + Sync>>,
+    source_locator_providers: Arc<[Arc<dyn SourceLocatorProvider>]>,
+    composite_source_provider: Option<Arc<CompositeSourceLocatorProvider>>,
+    locator_delegates: Arc<[Arc<dyn LocatorResolverDelegate>]>,
+    exporter_registry: Arc<ExporterRegistry>,
     pack_discovery: RwLock<PackDiscoveryOptions>,
     plan_swap: Arc<ArcSwap<DetectionPlan>>,
     state_swap: Arc<ArcSwap<LoadedPlanState>>,
@@ -196,6 +263,20 @@ impl fmt::Debug for Workspace {
             .field("key_source", &self.key_source)
             .field("key_warning", &self.key_warning)
             .field("packs_count", &state.packs.len())
+            .field("candidate_backends_count", &self.candidate_backends.len())
+            .field("analyzer_backends_count", &self.analyzer_backends.len())
+            .field("has_custom_validator", &self.custom_validator.is_some())
+            .field("has_extractor_registry", &self.extractor_registry.is_some())
+            .field("has_attempt_observer", &self.attempt_observer.is_some())
+            .field(
+                "source_locator_providers_count",
+                &self.source_locator_providers.len(),
+            )
+            .field("locator_delegates_count", &self.locator_delegates.len())
+            .field(
+                "exporter_formats",
+                &self.exporter_registry.available_formats(),
+            )
             .field("untrusted_packs_allowed", &state.untrusted_packs_allowed)
             .field("untrusted_pack_ids", &state.untrusted_pack_ids)
             .field("profile_id", &state.profile.id)
@@ -247,10 +328,27 @@ impl Workspace {
             &config.default_scan_profile,
         )?;
 
+        let candidate_backends: Arc<[Arc<dyn CandidateBackend>]> =
+            Arc::from(options.candidate_backends);
+        let analyzer_backends: Arc<[Arc<dyn AnalyzerBackend>]> =
+            Arc::from(options.analyzer_backends);
+        let composite_source_provider = (!options.source_locator_providers.is_empty()).then(|| {
+            Arc::new(CompositeSourceLocatorProvider::from_providers(
+                options.source_locator_providers.clone(),
+            ))
+        });
+        let source_locator_providers: Arc<[Arc<dyn SourceLocatorProvider>]> =
+            Arc::from(options.source_locator_providers);
+        let locator_delegates: Arc<[Arc<dyn LocatorResolverDelegate>]> =
+            Arc::from(options.locator_delegates);
+        let exporter_registry = options
+            .exporter_registry
+            .unwrap_or_else(|| Arc::new(ExporterRegistry::with_builtin_exporters()));
         let state = compile_plan_and_state(
             &store,
             &options.pack_discovery,
             &options.host_capabilities,
+            &candidate_backends,
             profile,
         )?;
         let plan_swap = Arc::new(ArcSwap::from(Arc::clone(&state.plan)));
@@ -268,11 +366,78 @@ impl Workspace {
             key_source,
             key_warning,
             host_capabilities: options.host_capabilities,
+            candidate_backends,
+            analyzer_backends,
+            custom_validator: options.custom_validator,
+            extractor_registry: options.extractor_registry,
+            attempt_observer: options.attempt_observer,
+            source_locator_providers,
+            composite_source_provider,
+            locator_delegates,
+            exporter_registry,
             pack_discovery: RwLock::new(options.pack_discovery),
             plan_swap,
             state_swap: Arc::new(ArcSwap::from_pointee(state)),
             reload_lock: Mutex::new(()),
         })
+    }
+
+    /// Returns the immutable slice of custom [`CandidateBackend`]s registered on this workspace.
+    #[must_use]
+    pub fn candidate_backends(&self) -> &[Arc<dyn CandidateBackend>] {
+        &self.candidate_backends
+    }
+
+    /// Returns the immutable slice of custom [`AnalyzerBackend`]s registered on this workspace.
+    #[must_use]
+    pub fn analyzer_backends(&self) -> &[Arc<dyn AnalyzerBackend>] {
+        &self.analyzer_backends
+    }
+
+    /// Returns the optional [`CustomValidator`] registered on this workspace.
+    #[must_use]
+    pub const fn custom_validator(&self) -> Option<&Arc<dyn CustomValidator + Send + Sync>> {
+        self.custom_validator.as_ref()
+    }
+
+    /// Returns the optional [`ExtractorRegistry`] registered on this workspace.
+    #[must_use]
+    pub const fn extractor_registry(&self) -> Option<&Arc<ExtractorRegistry>> {
+        self.extractor_registry.as_ref()
+    }
+
+    /// Returns the optional [`AttemptObserver`] registered on this workspace.
+    #[must_use]
+    pub const fn attempt_observer(&self) -> Option<&Arc<dyn AttemptObserver + Send + Sync>> {
+        self.attempt_observer.as_ref()
+    }
+
+    /// Returns the immutable slice of [`SourceLocatorProvider`]s registered on this workspace.
+    #[must_use]
+    pub fn source_locator_providers(&self) -> &[Arc<dyn SourceLocatorProvider>] {
+        &self.source_locator_providers
+    }
+
+    /// Returns the immutable slice of [`LocatorResolverDelegate`]s registered on this workspace.
+    #[must_use]
+    pub fn locator_delegates(&self) -> &[Arc<dyn LocatorResolverDelegate>] {
+        &self.locator_delegates
+    }
+
+    /// Returns the immutable [`ExporterRegistry`] configured on this workspace.
+    #[must_use]
+    pub const fn exporter_registry(&self) -> &Arc<ExporterRegistry> {
+        &self.exporter_registry
+    }
+
+    pub(crate) fn composite_source_provider(&self) -> Option<&dyn SourceLocatorProvider> {
+        self.composite_source_provider
+            .as_deref()
+            .map(|p| p as &dyn SourceLocatorProvider)
+    }
+
+    pub(crate) fn build_format_resolver(&self) -> FormatLocatorResolver {
+        FormatLocatorResolver::new().with_delegates(self.locator_delegates.iter().cloned())
     }
 
     /// Returns the underlying [`WorkspaceStore`].
@@ -447,6 +612,7 @@ impl Workspace {
             current.untrusted_pack_ids.clone(),
             current.warnings.clone(),
             &self.host_capabilities,
+            &self.candidate_backends,
             profile,
         )?;
         let next_state = Arc::new(state);
@@ -461,8 +627,13 @@ impl Workspace {
         discovery: &PackDiscoveryOptions,
         profile: ScanProfileConfig,
     ) -> Result<Arc<LoadedPlanState>, AppError> {
-        let state =
-            compile_plan_and_state(&self.store, discovery, &self.host_capabilities, profile)?;
+        let state = compile_plan_and_state(
+            &self.store,
+            discovery,
+            &self.host_capabilities,
+            &self.candidate_backends,
+            profile,
+        )?;
         let next_state = Arc::new(state);
         let next_plan = Arc::clone(&next_state.plan);
         self.state_swap.store(Arc::clone(&next_state));
@@ -547,6 +718,7 @@ fn compile_plan_and_state(
     store: &WorkspaceStore,
     discovery: &PackDiscoveryOptions,
     host_capabilities: &BTreeSet<String>,
+    candidate_backends: &[Arc<dyn CandidateBackend>],
     profile: ScanProfileConfig,
 ) -> Result<LoadedPlanState, AppError> {
     let LoadedPacks {
@@ -568,6 +740,7 @@ fn compile_plan_and_state(
         untrusted_pack_ids,
         warnings,
         host_capabilities,
+        candidate_backends,
         profile,
     )
 }
@@ -581,6 +754,7 @@ fn build_plan_from_shared_packs(
     untrusted_pack_ids: Vec<String>,
     warnings: Vec<PackLoadWarning>,
     host_capabilities: &BTreeSet<String>,
+    candidate_backends: &[Arc<dyn CandidateBackend>],
     profile: ScanProfileConfig,
 ) -> Result<LoadedPlanState, AppError> {
     let sources: Vec<(PackSourceKind, Arc<Pack>)> = shared_packs
@@ -590,10 +764,11 @@ fn build_plan_from_shared_packs(
 
     let plan_options = plan_options_for_sources(&profile, &sources, host_capabilities)?;
     let scan_profile: ScanProfile = profile.scan_profile.into();
-    let plan = Arc::new(DetectionPlan::from_sources_with_options(
+    let plan = Arc::new(DetectionPlan::from_sources_with_backends(
         sources,
         host_capabilities,
         &plan_options,
+        candidate_backends,
     )?);
     let plan_fingerprint = compute_profile_plan_fingerprint(&plan, &plan_options, &profile);
     let packs_snapshot = build_packs_snapshot(&shared_packs, &source_paths);

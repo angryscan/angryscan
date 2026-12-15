@@ -166,12 +166,18 @@ fn mask_config_and_key_for_detector(
         )
     } else if let Some(sig) = plan.user_signature(detector_id) {
         (Cow::Borrowed(&sig.mask_default), sig.key.as_str())
+    } else if let Some(regex) = plan.user_regex(detector_id) {
+        (
+            Cow::Borrowed(&regex.rule.mask_default),
+            regex.rule.key.as_str(),
+        )
     } else {
         (Cow::Owned(MaskConfig::default()), "")
     }
 }
 
-/// Resolves the active [`MaskConfig`] for `detector_id` (pack detector -> user signature -> default).
+/// Resolves the active [`MaskConfig`] for `detector_id`
+/// (pack detector -> user signature -> user regex -> default).
 #[must_use]
 pub(crate) fn mask_config_for_detector(
     plan: &DetectionPlan,
@@ -647,6 +653,7 @@ mod tests {
             field_token_weights: BTreeMap::new(),
             peer_detector_weights: BTreeMap::new(),
             high_recall_threshold: None,
+            external_llr_weight: 1.0,
         };
         let make_det = |key: &str, mask: MaskConfig| {
             cbor!({

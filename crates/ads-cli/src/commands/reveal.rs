@@ -166,7 +166,7 @@ pub fn execute_reveal(global: &GlobalArgs, args: &RevealArgs) -> CmdResult {
     let options = RevealContextOptions {
         mode,
         context_radius_chars: radius,
-        custom_validator: None,
+        ..RevealContextOptions::default()
     };
 
     let view = workspace.scan_view();
@@ -205,15 +205,13 @@ pub fn execute_reveal(global: &GlobalArgs, args: &RevealArgs) -> CmdResult {
         let overview = view
             .show_scan(&args.scan)
             .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
-        let file_path = parse_file_uri_to_path(&summary.uri)
-            .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
 
         for (idx, finding) in targets {
             let outcome = if finding.detector_key.is_empty() {
                 reveal_svc.reveal_finding_in_scan(&args.scan, object_id, finding, &options)
             } else {
-                reveal_svc.reveal_finding_at_path(
-                    &file_path,
+                reveal_svc.reveal_finding_for_source(
+                    &summary.uri,
                     finding,
                     overview.meta.key_id,
                     summary.encoding.clone(),

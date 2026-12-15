@@ -129,6 +129,7 @@ fn build_email_plan() -> &'static DetectionPlan {
             field_token_weights: BTreeMap::new(),
             peer_detector_weights: BTreeMap::new(),
             high_recall_threshold: None,
+            external_llr_weight: 1.0,
         };
         let boundary = BoundaryRule::symmetric(BoundarySpec::WordAscii);
         let normalizer = Normalizer::Raw;

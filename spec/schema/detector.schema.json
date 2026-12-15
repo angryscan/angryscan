@@ -160,6 +160,10 @@
           "type": ["number", "null"],
           "minimum": 0,
           "maximum": 1
+        },
+        "external_llr_weight": {
+          "type": "number",
+          "minimum": 0
         }
       }
     },
