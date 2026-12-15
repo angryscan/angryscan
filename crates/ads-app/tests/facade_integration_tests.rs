@@ -9,21 +9,25 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ads_app::{
-    AnalyzerBackend, AnalyzerOutput, AppError, ContextDisplayMode, DiffOptions, ExportFormat,
-    ExportGroupBy, ExportScanOptions, ExternalSpanSignal, FsDiscoveryConfig,
-    InMemoryKeystoreBackend, MaskConfig, MaskMode, MaskObjectDisposition, MaskOutcome,
-    MaskRequestOptions, MaskWarning, MemoryProfile, ObjectPageRequest, ObjectSort, PlanOptions,
-    PluginFaultSummary, ResumeScanOptions, RevealContextOptions, RevealContextOutcome,
-    SCAN_SPEC_FILE_NAME, SCAN_SPEC_SCHEMA_VERSION, ScanEvent, ScanLifecycleState, ScanOutputTarget,
-    ScanProfile, ScanProfileConfig, ScanSource, ScanSpec, ScanSpecSource, ScanTrigger, ScanView,
-    Severity, SpanVerifyStatus, StallTimeoutOverride, StartScanOptions, StreamExportFormat,
-    StreamingSinkOptions, TrustConfig, UserSignature, Workspace, WorkspaceOpenOptions,
-    WorkspaceStore, compute_plan_fingerprint, compute_profile_plan_fingerprint,
-    parse_file_uri_to_path, plan_batch_output_paths, plan_options_for_sources,
-    reconcile_interrupted_scans, resolve_single_out_path, resume_scan, start_scan,
+    AnalyzerBackend, AnalyzerOutput, AppError, AttemptObserver, ContextDisplayMode, DiffOptions,
+    ExportFormat, ExportGroupBy, ExportScanOptions, ExternalSpanSignal, ExtractorRegistry,
+    ExtractorTier, FsDiscoveryConfig, InMemoryKeystoreBackend, MaskConfig, MaskMode,
+    MaskObjectDisposition, MaskOutcome, MaskRequestOptions, MaskWarning, MemoryProfile,
+    ObjectPageRequest, ObjectSort, PlanOptions, PluginFaultSummary, ResumeScanOptions,
+    RevealContextOptions, RevealContextOutcome, SCAN_SPEC_FILE_NAME, SCAN_SPEC_SCHEMA_VERSION,
+    ScanEvent, ScanLifecycleState, ScanOutputTarget, ScanProfile, ScanProfileConfig, ScanSource,
+    ScanSpec, ScanSpecSource, ScanTrigger, ScanView, Severity, SpanVerifyStatus,
+    StallTimeoutOverride, StartScanOptions, StreamExportFormat, StreamingSinkOptions, TrustConfig,
+    UserSignature, Workspace, WorkspaceOpenOptions, WorkspaceStore, compute_plan_fingerprint,
+    compute_profile_plan_fingerprint, parse_file_uri_to_path, plan_batch_output_paths,
+    plan_options_for_sources, reconcile_interrupted_scans, resolve_single_out_path, resume_scan,
+    start_scan,
 };
 use ads_config::{KeyProviderSetting, UserSigBoundarySetting, UserSignatureConfig};
-use ads_extract::ZipWriter;
+use ads_extract::{
+    AttemptEmitter, EscalateReason, ExtractContext, ExtractError, ExtractEvent, ExtractInput,
+    ExtractOutcome, ExtractorCapabilities, FormatExtractor, ProbeInfo, ProbeMatch, ZipWriter,
+};
 use ads_flow::{DataSource, DataSourceError, DiscoveredObject, DiscoveryEvent, OpenedObject};
 use ads_pack::{
     ADSPACK_MAGIC, Pack, PackLoadLimits, PackSourceKind, TrustStore, compute_pack_key_id,
@@ -4302,5 +4306,350 @@ fn workspace_custom_validator_inherited_and_overridden_in_start_and_resume_scan(
     assert_eq!(
         faults_resume_override[0].last_error.as_deref(),
         Some("resume override shm timeout")
+    );
+}
+
+#[test]
+fn workspace_and_scan_options_inject_extractor_registry_and_attempt_observer() {
+    use std::borrow::Cow;
+
+    use ads_types::LocatorSegment;
+
+    struct AppMockPdfTier1Escalate;
+
+    impl FormatExtractor for AppMockPdfTier1Escalate {
+        fn capabilities(&self) -> ExtractorCapabilities {
+            ExtractorCapabilities::new("mock.app.pdf.tier1", "pdf", ExtractorTier::BuiltinFast)
+                .with_priority(10)
+                .with_extensions(["pdf"])
+                .with_mime_types(["application/pdf"])
+        }
+
+        fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
+            if info.head.starts_with(b"%PDF-") {
+                ProbeMatch::Magic
+            } else if info.effective_extension() == Some("pdf") {
+                ProbeMatch::ExtensionOnly
+            } else {
+                ProbeMatch::None
+            }
+        }
+
+        fn extract(
+            &self,
+            _input: &mut ExtractInput<'_>,
+            _ctx: &ExtractContext<'_>,
+            emitter: &mut AttemptEmitter<'_>,
+        ) -> Result<ExtractOutcome, ExtractError> {
+            emitter.mark_committed()?;
+            emitter.emit(ExtractEvent::TextChunk {
+                text: Cow::Borrowed("CORP-999999\n"),
+                locator_segments: vec![LocatorSegment::DocumentPage { page: 1 }],
+                base_offset: Some(0),
+                encoding: Some(String::from("UTF-8")),
+                offset_map: None,
+            })?;
+            Ok(ExtractOutcome::Escalate(EscalateReason::ScannedImageOnly))
+        }
+    }
+
+    struct AppMockPdfium {
+        id: &'static str,
+        emitted: &'static str,
+        calls: AtomicUsize,
+    }
+
+    impl FormatExtractor for AppMockPdfium {
+        fn capabilities(&self) -> ExtractorCapabilities {
+            ExtractorCapabilities::new(self.id, "pdf", ExtractorTier::PluginNative)
+                .with_priority(100)
+                .with_extensions(["pdf"])
+                .with_mime_types(["application/pdf"])
+        }
+
+        fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
+            if info.head.starts_with(b"%PDF-") {
+                ProbeMatch::Magic
+            } else if info.effective_extension() == Some("pdf") {
+                ProbeMatch::ExtensionOnly
+            } else {
+                ProbeMatch::None
+            }
+        }
+
+        fn extract(
+            &self,
+            _input: &mut ExtractInput<'_>,
+            _ctx: &ExtractContext<'_>,
+            emitter: &mut AttemptEmitter<'_>,
+        ) -> Result<ExtractOutcome, ExtractError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            emitter.mark_committed()?;
+            emitter.emit(ExtractEvent::TextChunk {
+                text: Cow::Borrowed(self.emitted),
+                locator_segments: vec![LocatorSegment::DocumentPage { page: 1 }],
+                base_offset: Some(0),
+                encoding: Some(String::from("UTF-8")),
+                offset_map: None,
+            })?;
+            Ok(ExtractOutcome::Completed {
+                estimated: false,
+                encoding: Some(String::from("UTF-8")),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct AppRecordingObserver {
+        events: Mutex<Vec<String>>,
+    }
+
+    impl AttemptObserver for AppRecordingObserver {
+        fn before_attempt(&self, caps: &ExtractorCapabilities) -> bool {
+            self.events
+                .lock()
+                .expect("lock")
+                .push(format!("before:{}", caps.id));
+            true
+        }
+
+        fn on_completed(&self, caps: &ExtractorCapabilities) {
+            self.events
+                .lock()
+                .expect("lock")
+                .push(format!("completed:{}", caps.id));
+        }
+
+        fn on_escalate(&self, caps: &ExtractorCapabilities, _reason: &EscalateReason) {
+            self.events
+                .lock()
+                .expect("lock")
+                .push(format!("escalate:{}", caps.id));
+        }
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("ws_ext");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+
+    // 1. Direct PDF + ZIP containing sibling1.txt and sibling2.pdf
+    fs::write(data_dir.join("direct.pdf"), b"%PDF-1.7\n%ws-direct").expect("write pdf");
+    let mut zip_writer = ZipWriter::new(Cursor::new(Vec::new()));
+    zip_writer
+        .write_deflated_bytes("01_sibling.txt", None, b"CORP-111111\n")
+        .unwrap();
+    zip_writer
+        .write_deflated_bytes("02_nested.pdf", None, b"%PDF-1.7\n%nested-escalate")
+        .unwrap();
+    fs::write(
+        data_dir.join("bundle.zip"),
+        zip_writer.finish().unwrap().into_inner(),
+    )
+    .expect("write zip");
+
+    let sk = signing_key(88);
+    let store = WorkspaceStore::portable(&ws_dir);
+    store.init_dirs().expect("init dirs");
+    store
+        .save_trust(&TrustConfig {
+            schema_version: 1,
+            use_builtin_keys: false,
+            trusted_pubkeys: vec![hex::encode(sk.verifying_key().as_bytes())],
+        })
+        .expect("save trust");
+    let det = cbor_detector(
+        "corp.token",
+        "1.0.0",
+        r"CORP-[0-9]{6}",
+        "Alnum",
+        "Alnum",
+        "high",
+        "Raw",
+    );
+    let pack_bytes =
+        build_signed_pack_bytes(&sk, "pack.corp.ext", "1.0.0", &[det], &BTreeMap::new());
+    fs::write(store.paths().packs_dir().join("corp.adspack"), &pack_bytes).expect("write pack");
+
+    let mut ws_registry = ExtractorRegistry::with_builtin_extractors();
+    assert!(ws_registry.disable("builtin.pdf.fast"));
+    ws_registry.register(Arc::new(AppMockPdfTier1Escalate));
+    let ws_pdfium = Arc::new(AppMockPdfium {
+        id: "plugin.pdfium.ws",
+        emitted: "CORP-222222\n",
+        calls: AtomicUsize::new(0),
+    });
+    ws_registry.register(Arc::clone(&ws_pdfium) as Arc<dyn FormatExtractor>);
+    let ws_observer = Arc::new(AppRecordingObserver::default());
+
+    let mut open_opts = WorkspaceOpenOptions::portable(&ws_dir);
+    open_opts.pack_discovery.env_packs_dir_override = Some(None);
+    open_opts.pack_discovery.binary_packs_dir_override = Some(None);
+    open_opts.extractor_registry = Some(Arc::new(ws_registry));
+    open_opts.attempt_observer = Some(Arc::clone(&ws_observer) as Arc<dyn AttemptObserver + Send + Sync>);
+
+    let ws = Workspace::open_with_keystore(open_opts, Box::new(InMemoryKeystoreBackend::new()))
+        .expect("open workspace with extractor_registry & attempt_observer");
+    assert!(ws.extractor_registry().is_some());
+    assert!(ws.attempt_observer().is_some());
+
+    // Run inherited workspace scan with multi-threaded workers.
+    let out_ws = start_scan(
+        &ws,
+        ScanSource::Fs(FsDiscoveryConfig::new(vec![data_dir.clone()])),
+        StartScanOptions {
+            io_threads: Some(2),
+            cpu_threads: Some(2),
+            include_raw_values: Some(true),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start_scan inherit")
+    .wait()
+    .expect("wait inherit");
+
+    assert_eq!(out_ws.final_state, ScanLifecycleState::Completed);
+    assert_eq!(out_ws.summary.total_occurrences, 3);
+    assert_eq!(ws_pdfium.calls.load(Ordering::SeqCst), 2);
+
+    let view = ws.scan_view();
+    let scan_ulid = out_ws.scan_ulid.as_deref().expect("ulid");
+    let objs = view
+        .query_objects(
+            scan_ulid,
+            &ObjectPageRequest {
+                limit: 20,
+                ..ObjectPageRequest::default()
+            },
+        )
+        .expect("query objects");
+    let zip_row = objs
+        .rows
+        .iter()
+        .find(|r| r.uri.ends_with("/bundle.zip"))
+        .expect("zip row");
+    let zip_findings = view
+        .object_findings(scan_ulid, zip_row.object_id)
+        .expect("zip findings");
+    let zip_raws: BTreeSet<String> = zip_findings
+        .iter()
+        .filter_map(|f| f.raw_value.clone())
+        .collect();
+    assert_eq!(
+        zip_raws,
+        BTreeSet::from([String::from("CORP-111111"), String::from("CORP-222222")])
+    );
+
+    let ws_obs_events = ws_observer.events.lock().expect("lock").clone();
+    assert!(ws_obs_events.iter().any(|e| e == "before:builtin.zip"));
+    assert!(ws_obs_events.iter().any(|e| e == "completed:builtin.text"));
+    assert!(
+        ws_obs_events
+            .iter()
+            .any(|e| e == "escalate:mock.app.pdf.tier1")
+    );
+    assert!(ws_obs_events.iter().any(|e| e == "completed:plugin.pdfium.ws"));
+
+    // Per-scan StartScanOptions override uses a separate registry & observer.
+    let mut scan_registry = ExtractorRegistry::with_builtin_extractors();
+    assert!(scan_registry.disable("builtin.pdf.fast"));
+    let scan_pdfium = Arc::new(AppMockPdfium {
+        id: "plugin.pdfium.override",
+        emitted: "CORP-333333\n",
+        calls: AtomicUsize::new(0),
+    });
+    scan_registry.register(Arc::clone(&scan_pdfium) as Arc<dyn FormatExtractor>);
+    let scan_observer = Arc::new(AppRecordingObserver::default());
+
+    let out_override = start_scan(
+        &ws,
+        ScanSource::Fs(FsDiscoveryConfig::new(vec![data_dir])),
+        StartScanOptions {
+            io_threads: Some(2),
+            cpu_threads: Some(2),
+            include_raw_values: Some(true),
+            extractor_registry: Some(Arc::new(scan_registry)),
+            attempt_observer: Some(
+                Arc::clone(&scan_observer) as Arc<dyn AttemptObserver + Send + Sync>
+            ),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start_scan override")
+    .wait()
+    .expect("wait override");
+    assert_eq!(out_override.final_state, ScanLifecycleState::Completed);
+    assert_eq!(scan_pdfium.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(ws_pdfium.calls.load(Ordering::SeqCst), 2);
+    assert!(
+        scan_observer
+            .events
+            .lock()
+            .expect("lock")
+            .iter()
+            .any(|e| e == "completed:plugin.pdfium.override")
+    );
+
+    // Per-scan ResumeScanOptions override uses the resumed registry & observer.
+    let resume_dir = tmp.path().join("data_resume");
+    fs::create_dir_all(&resume_dir).expect("mkdir data_resume");
+    fs::write(resume_dir.join("part1.pdf"), b"%PDF-1.7\n%resume-p1").expect("write p1");
+    let pause_sess = start_scan(
+        &ws,
+        ScanSource::Fs(FsDiscoveryConfig::new(vec![resume_dir.clone()])),
+        StartScanOptions {
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            include_raw_values: Some(true),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start pause scan");
+    let resume_ulid = pause_sess.scan_ulid().expect("ulid").to_owned();
+    let resume_scan_dir = pause_sess.scan_dir().expect("scan_dir").clone();
+    pause_sess.pause();
+    let paused = pause_sess.wait().expect("wait pause");
+    if !matches!(paused.final_state, ScanLifecycleState::Paused { .. }) {
+        let mut meta = ads_store::ScanMeta::read(&resume_scan_dir).expect("read meta");
+        meta.status = ScanLifecycleState::Paused { epoch: 0 };
+        ads_store::ScanMeta::write_atomic(&resume_scan_dir, &meta).expect("write paused meta");
+    }
+
+    fs::write(resume_dir.join("part2.pdf"), b"%PDF-1.7\n%resume-p2").expect("write p2");
+    let mut resume_registry = ExtractorRegistry::with_builtin_extractors();
+    assert!(resume_registry.disable("builtin.pdf.fast"));
+    let resume_pdfium = Arc::new(AppMockPdfium {
+        id: "plugin.pdfium.resume",
+        emitted: "CORP-444444\n",
+        calls: AtomicUsize::new(0),
+    });
+    resume_registry.register(Arc::clone(&resume_pdfium) as Arc<dyn FormatExtractor>);
+    let resume_observer = Arc::new(AppRecordingObserver::default());
+
+    let out_resume = resume_scan(
+        &ws,
+        &resume_ulid,
+        ResumeScanOptions {
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            extractor_registry: Some(Arc::new(resume_registry)),
+            attempt_observer: Some(
+                Arc::clone(&resume_observer) as Arc<dyn AttemptObserver + Send + Sync>
+            ),
+            ..ResumeScanOptions::default()
+        },
+    )
+    .expect("resume_scan override")
+    .wait()
+    .expect("wait resume override");
+    assert_eq!(out_resume.final_state, ScanLifecycleState::Completed);
+    assert!(resume_pdfium.calls.load(Ordering::SeqCst) >= 1);
+    assert!(
+        resume_observer
+            .events
+            .lock()
+            .expect("lock")
+            .iter()
+            .any(|e| e == "completed:plugin.pdfium.resume")
     );
 }

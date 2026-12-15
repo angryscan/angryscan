@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ads_detect::AnalyzerBackend;
 use ads_export::StreamingExportSink;
-use ads_extract::ExtractorRegistry;
+use ads_extract::{AttemptObserver, ExtractorRegistry};
 use ads_flow::{ContextStorePolicy, DataSource, PipelineConfig, PipelineError, ScanPipeline};
 use ads_mem::{AntiBombLimits, MemoryGovernor, MemoryProfile};
 use ads_reveal::KeyLookup;
@@ -195,6 +195,32 @@ fn build_governor(
     (memory_profile, governor)
 }
 
+struct RuntimeScanOverrides {
+    analyzer_backends: Vec<Arc<dyn AnalyzerBackend>>,
+    custom_validator: Option<Arc<dyn CustomValidator + Send + Sync>>,
+    extractor_registry: Option<Arc<ExtractorRegistry>>,
+    attempt_observer: Option<Arc<dyn AttemptObserver + Send + Sync>>,
+}
+
+impl RuntimeScanOverrides {
+    fn resolve(
+        workspace: &Workspace,
+        analyzer_backends: Option<Vec<Arc<dyn AnalyzerBackend>>>,
+        custom_validator: Option<Arc<dyn CustomValidator + Send + Sync>>,
+        extractor_registry: Option<Arc<ExtractorRegistry>>,
+        attempt_observer: Option<Arc<dyn AttemptObserver + Send + Sync>>,
+    ) -> Self {
+        Self {
+            analyzer_backends: analyzer_backends
+                .unwrap_or_else(|| workspace.analyzer_backends().to_vec()),
+            custom_validator: custom_validator.or_else(|| workspace.custom_validator().cloned()),
+            extractor_registry: extractor_registry
+                .or_else(|| workspace.extractor_registry().cloned()),
+            attempt_observer: attempt_observer.or_else(|| workspace.attempt_observer().cloned()),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_pipeline_config(
     memory_profile: MemoryProfile,
@@ -213,9 +239,8 @@ fn build_pipeline_config(
     incremental_baseline: Option<IncrementalBaseline>,
     io_threads_override: Option<usize>,
     cpu_threads_override: Option<usize>,
-    analyzer_backends: Vec<Arc<dyn AnalyzerBackend>>,
-    custom_validator: Option<Arc<dyn CustomValidator + Send + Sync>>,
-) -> PipelineConfig {
+    overrides: RuntimeScanOverrides,
+) -> (PipelineConfig, Option<Arc<ExtractorRegistry>>) {
     let include_raw_values = if include_raw_bool {
         IncludeRawValues::Enabled
     } else {
@@ -225,7 +250,7 @@ fn build_pipeline_config(
         Some(radius_chars) => ContextStorePolicy::SanitizedAllFindings { radius_chars },
         None => ContextStorePolicy::Off,
     };
-    PipelineConfig {
+    let cfg = PipelineConfig {
         io_threads: io_threads_override.unwrap_or_else(|| governor.plan().io_threads),
         cpu_threads: cpu_threads_override.unwrap_or_else(|| governor.plan().cpu_threads),
         memory_profile,
@@ -242,10 +267,12 @@ fn build_pipeline_config(
         retry_errors,
         plan_fingerprint,
         incremental_baseline,
-        analyzer_backends,
-        custom_validator,
+        analyzer_backends: overrides.analyzer_backends,
+        custom_validator: overrides.custom_validator,
+        attempt_observer: overrides.attempt_observer,
         ..PipelineConfig::default()
-    }
+    };
+    (cfg, overrides.extractor_registry)
 }
 
 /// Starts a new scan session in a background coordinator thread using the active [`Workspace`] state.
@@ -315,15 +342,16 @@ pub fn start_scan(
         )?;
     }
 
-    let analyzer_backends = options
-        .analyzer_backends
-        .unwrap_or_else(|| workspace.analyzer_backends().to_vec());
-    let custom_validator = options
-        .custom_validator
-        .or_else(|| workspace.custom_validator().cloned());
+    let overrides = RuntimeScanOverrides::resolve(
+        workspace,
+        options.analyzer_backends,
+        options.custom_validator,
+        options.extractor_registry,
+        options.attempt_observer,
+    );
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let pause_flag = Arc::new(AtomicBool::new(false));
-    let pipeline_config = build_pipeline_config(
+    let (pipeline_config, extractor_registry) = build_pipeline_config(
         memory_profile,
         &governor,
         plan_state.scan_profile,
@@ -340,8 +368,7 @@ pub fn start_scan(
         incremental_baseline,
         options.io_threads,
         options.cpu_threads,
-        analyzer_backends,
-        custom_validator,
+        overrides,
     );
 
     Ok(spawn_session(SpawnSessionArgs {
@@ -349,6 +376,7 @@ pub fn start_scan(
         source: boxed_source,
         target_labels,
         plan,
+        extractor_registry,
         governor,
         telemetry,
         store,
@@ -425,17 +453,16 @@ pub fn resume_scan(
     let (context_radius, object_stall_timeout) =
         resolve_resume_runtime_overrides(&options, scan_spec.as_ref(), profile);
 
-    let analyzer_backends = options
-        .analyzer_backends
-        .take()
-        .unwrap_or_else(|| workspace.analyzer_backends().to_vec());
-    let custom_validator = options
-        .custom_validator
-        .take()
-        .or_else(|| workspace.custom_validator().cloned());
+    let overrides = RuntimeScanOverrides::resolve(
+        workspace,
+        options.analyzer_backends.take(),
+        options.custom_validator.take(),
+        options.extractor_registry.take(),
+        options.attempt_observer.take(),
+    );
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let pause_flag = Arc::new(AtomicBool::new(false));
-    let pipeline_config = build_pipeline_config(
+    let (pipeline_config, extractor_registry) = build_pipeline_config(
         memory_profile,
         &governor,
         plan_state.scan_profile,
@@ -452,8 +479,7 @@ pub fn resume_scan(
         None,
         options.io_threads,
         options.cpu_threads,
-        analyzer_backends,
-        custom_validator,
+        overrides,
     );
 
     Ok(spawn_session(SpawnSessionArgs {
@@ -461,6 +487,7 @@ pub fn resume_scan(
         source: boxed_source,
         target_labels: effective_labels,
         plan,
+        extractor_registry,
         governor,
         telemetry,
         store: Some(store),
@@ -477,6 +504,7 @@ struct SpawnSessionArgs {
     source: Box<dyn DataSource + Send>,
     target_labels: Vec<String>,
     plan: Arc<ads_detect::DetectionPlan>,
+    extractor_registry: Option<Arc<ExtractorRegistry>>,
     governor: Arc<MemoryGovernor>,
     telemetry: Arc<TelemetryTracker>,
     store: Option<Arc<ads_store::ScanStore>>,
@@ -571,7 +599,9 @@ fn spawn_session(args: SpawnSessionArgs) -> ScanSession {
 }
 
 fn run_coordinator(args: SpawnSessionArgs) -> Result<ScanRunOutcome, AppError> {
-    let registry = Arc::new(ExtractorRegistry::with_builtin_extractors());
+    let registry = args
+        .extractor_registry
+        .unwrap_or_else(|| Arc::new(ExtractorRegistry::with_builtin_extractors()));
     let coord = Arc::new(CoordinatedSink::new(
         args.store.clone(),
         args.streaming_sink.clone(),
@@ -930,9 +960,9 @@ mod tests {
             None,
             Some(1),
             Some(1),
-            Vec::new(),
-            None,
+            RuntimeScanOverrides::resolve(ws, None, None, None, None),
         )
+        .0
     }
 
     #[test]
@@ -976,6 +1006,7 @@ mod tests {
             source: Box::new(EmptyDataSource),
             target_labels: vec![String::from("/tmp/a")],
             plan: Arc::clone(&plan_state.plan),
+            extractor_registry: None,
             governor: Arc::clone(&governor),
             telemetry,
             store,
@@ -1040,6 +1071,7 @@ mod tests {
             source: Box::new(BreakDistinctDirDataSource { scan_dir }),
             target_labels: vec![String::from("/tmp/b")],
             plan: Arc::clone(&plan_state.plan),
+            extractor_registry: None,
             governor: Arc::clone(&governor),
             telemetry,
             store,

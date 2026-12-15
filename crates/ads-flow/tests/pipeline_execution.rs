@@ -15,9 +15,9 @@ use std::time::{Duration, Instant};
 
 use ads_detect::{AnalyzerBackend, AnalyzerOutput, DetectionPlan, ExternalSpanSignal, ScanProfile};
 use ads_extract::{
-    AttemptEmitter, EscalateReason, ExtractContext, ExtractError, ExtractEvent, ExtractInput,
-    ExtractOutcome, ExtractorCapabilities, ExtractorRegistry, ExtractorTier, FormatExtractor,
-    OwnedRecordField, ProbeInfo, ProbeMatch,
+    AttemptEmitter, AttemptObserver, EscalateReason, ExtractContext, ExtractError, ExtractEvent,
+    ExtractInput, ExtractOutcome, ExtractorCapabilities, ExtractorRegistry, ExtractorTier,
+    FormatExtractor, OwnedRecordField, ProbeInfo, ProbeMatch, ZipWriter,
 };
 use ads_flow::{
     DataSource, DataSourceError, DiscoveredObject, DiscoveryEvent, FsDataSource, FsDiscoveryConfig,
@@ -2760,4 +2760,698 @@ fn pipeline_batches_custom_validator_and_persists_fault_summary_to_scan_store() 
         assert!(faults[0].disabled_faulted);
         assert_eq!(faults[0].last_error.as_deref(), Some("shm timeout"));
     }
+}
+
+#[test]
+fn multithreaded_pipeline_attempt_observer_and_depth1_rollback_respect_findings_stream() {
+    use std::sync::Mutex;
+
+    use ads_mem::PoolKind;
+    use ads_store::{ScanStore, ScanStoreConfig};
+
+    struct FlowPdfTier1PostCommitEscalate {
+        stale_count: usize,
+    }
+
+    impl FormatExtractor for FlowPdfTier1PostCommitEscalate {
+        fn capabilities(&self) -> ExtractorCapabilities {
+            ExtractorCapabilities::new("mock.flow.pdf.tier1", "pdf", ExtractorTier::BuiltinFast)
+                .with_priority(10)
+                .with_extensions(["pdf"])
+                .with_mime_types(["application/pdf"])
+        }
+
+        fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
+            if info.head.starts_with(b"%PDF-") {
+                ProbeMatch::Magic
+            } else if info.effective_extension() == Some("pdf") {
+                ProbeMatch::ExtensionOnly
+            } else {
+                ProbeMatch::None
+            }
+        }
+
+        fn extract(
+            &self,
+            _input: &mut ExtractInput<'_>,
+            _ctx: &ExtractContext<'_>,
+            emitter: &mut AttemptEmitter<'_>,
+        ) -> Result<ExtractOutcome, ExtractError> {
+            emitter.mark_committed()?;
+            for i in 0..self.stale_count {
+                emitter.emit(ExtractEvent::TextChunk {
+                    text: format!("stale_tier1_{i:02}@example.com\n").into(),
+                    locator_segments: vec![LocatorSegment::DocumentPage { page: 1 }],
+                    base_offset: Some(0),
+                    encoding: Some(String::from("UTF-8")),
+                    offset_map: None,
+                })?;
+            }
+            Ok(ExtractOutcome::Escalate(EscalateReason::UnmappableFont(
+                String::from("CIDFont"),
+            )))
+        }
+    }
+
+    struct FlowPdfiumExtractor {
+        calls: AtomicUsize,
+    }
+
+    impl FormatExtractor for FlowPdfiumExtractor {
+        fn capabilities(&self) -> ExtractorCapabilities {
+            ExtractorCapabilities::new("plugin.pdfium", "pdf", ExtractorTier::PluginNative)
+                .with_priority(100)
+                .with_extensions(["pdf"])
+                .with_mime_types(["application/pdf"])
+        }
+
+        fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
+            if info.head.starts_with(b"%PDF-") {
+                ProbeMatch::Magic
+            } else if info.effective_extension() == Some("pdf") {
+                ProbeMatch::ExtensionOnly
+            } else {
+                ProbeMatch::None
+            }
+        }
+
+        fn extract(
+            &self,
+            _input: &mut ExtractInput<'_>,
+            _ctx: &ExtractContext<'_>,
+            emitter: &mut AttemptEmitter<'_>,
+        ) -> Result<ExtractOutcome, ExtractError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            emitter.mark_committed()?;
+            emitter.emit(ExtractEvent::TextChunk {
+                text: "pdfium_real@example.com\n".into(),
+                locator_segments: vec![LocatorSegment::DocumentPage { page: 1 }],
+                base_offset: Some(0),
+                encoding: Some(String::from("UTF-8")),
+                offset_map: None,
+            })?;
+            Ok(ExtractOutcome::Completed {
+                estimated: false,
+                encoding: Some(String::from("UTF-8")),
+            })
+        }
+    }
+
+    struct RecordingObserver {
+        events: Mutex<Vec<String>>,
+    }
+
+    impl AttemptObserver for RecordingObserver {
+        fn before_attempt(&self, caps: &ExtractorCapabilities) -> bool {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("before:{}", caps.id));
+            true
+        }
+
+        fn on_completed(&self, caps: &ExtractorCapabilities) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("completed:{}", caps.id));
+        }
+
+        fn on_escalate(&self, caps: &ExtractorCapabilities, _reason: &EscalateReason) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("escalate:{}", caps.id));
+        }
+    }
+
+    struct BatchLimitCheckingSink {
+        inner: Arc<ScanStore>,
+        max_batch_bytes: u64,
+        discard_calls: AtomicUsize,
+    }
+
+    struct BatchLimitWriter {
+        inner: Box<dyn WorkerResultWriter>,
+        max_batch_bytes: u64,
+    }
+
+    impl WorkerResultWriter for BatchLimitWriter {
+        fn try_emit_batch(&mut self, batch: FindingBatch) -> Result<(), SinkError> {
+            assert!(
+                batch.byte_size() <= self.max_batch_bytes,
+                "batch byte_size {} exceeded max_batch_bytes {}",
+                batch.byte_size(),
+                self.max_batch_bytes
+            );
+            self.inner.try_emit_batch(batch)
+        }
+
+        fn emit_batch(&mut self, batch: FindingBatch) -> Result<(), SinkError> {
+            assert!(
+                batch.byte_size() <= self.max_batch_bytes,
+                "batch byte_size {} exceeded max_batch_bytes {}",
+                batch.byte_size(),
+                self.max_batch_bytes
+            );
+            self.inner.emit_batch(batch)
+        }
+
+        fn flush(&mut self) -> Result<(), SinkError> {
+            self.inner.flush()
+        }
+    }
+
+    impl ResultSink for BatchLimitCheckingSink {
+        fn open_worker_writer(
+            &self,
+            worker_id: usize,
+        ) -> Result<Box<dyn WorkerResultWriter>, SinkError> {
+            Ok(Box::new(BatchLimitWriter {
+                inner: self.inner.open_worker_writer(worker_id)?,
+                max_batch_bytes: self.max_batch_bytes,
+            }))
+        }
+
+        fn discard_staged_object(&self, object_id: u64) -> Result<(), SinkError> {
+            self.discard_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.discard_staged_object(object_id)
+        }
+
+        fn report_plugin_fault(&self, fault: PluginFaultSummary) -> Result<(), SinkError> {
+            self.inner.report_plugin_fault(fault)
+        }
+
+        fn progress_snapshot(&self) -> ScanProgressSnapshot {
+            self.inner.progress_snapshot()
+        }
+
+        fn finalize(&self) -> Result<ScanSummary, SinkError> {
+            self.inner.finalize()
+        }
+
+        fn close(&self) {
+            self.inner.close();
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let store_dir = tmp.path().join("store");
+    fs::create_dir_all(&data_dir).unwrap();
+
+    // Sibling 1 has 20 distinct emails (~6 KiB of FindingRecords > 2 KiB max_batch_bytes).
+    let mut sibling1_body = String::new();
+    for i in 0..20usize {
+        let _ = writeln!(sibling1_body, "sibling1_user_{i:02}@example.com");
+    }
+    // Pad ZIP > 64 KiB so RandomAccess path runs with `allow_midstream_flush = true`.
+    let pad = "filler ".repeat(12_000);
+    let mut zip_writer = ZipWriter::new(Cursor::new(Vec::new()));
+    zip_writer
+        .write_deflated_bytes("01_first.txt", None, format!("{sibling1_body}\n{pad}").as_bytes())
+        .unwrap();
+    zip_writer
+        .write_deflated_bytes("02_second.pdf", None, b"%PDF-1.7\n%nested-escalate")
+        .unwrap();
+    let zip_bytes = zip_writer.finish().unwrap().into_inner();
+    fs::write(data_dir.join("bundle.zip"), &zip_bytes).unwrap();
+
+    let mut registry = ExtractorRegistry::with_builtin_extractors();
+    assert!(registry.disable("builtin.pdf.fast"));
+    registry.register(Arc::new(FlowPdfTier1PostCommitEscalate { stale_count: 20 }));
+    let pdfium = Arc::new(FlowPdfiumExtractor {
+        calls: AtomicUsize::new(0),
+    });
+    registry.register(Arc::clone(&pdfium) as Arc<dyn FormatExtractor>);
+
+    let observer = Arc::new(RecordingObserver {
+        events: Mutex::new(Vec::new()),
+    });
+
+    let caps = PoolCapacities {
+        compute_scratch: 8 * 1024 * 1024,
+        chunk_slab_arena: 8 * 1024 * 1024,
+        container_state: 8 * 1024 * 1024,
+        findings_stream: 4 * 1024, // 4 KiB FindingsStream -> max_batch_bytes = 2 KiB
+    };
+    let mem_plan = MemoryPlan {
+        profile: MemoryProfile::Balanced,
+        host_ram_bytes: 64 * 1024 * 1024,
+        cgroup_v2_max_bytes: None,
+        effective_ceiling_bytes: 64 * 1024 * 1024,
+        total_budget_bytes: caps.compute_scratch
+            + caps.chunk_slab_arena
+            + caps.container_state
+            + caps.findings_stream,
+        pools: caps,
+        io_threads: 2,
+        cpu_threads: 2,
+        container_admission_slots: 4,
+    };
+    let governor = Arc::new(MemoryGovernor::from_plan(mem_plan));
+    let telemetry = Arc::new(ads_sink::TelemetryTracker::new());
+    let plan = email_plan();
+
+    let cfg = ScanStoreConfig {
+        scan_ulid: None,
+        started_at_ns: 1_750_000_000_000_000_000,
+        key_id: compute_key_id(&[9u8; 32]),
+        plan_fingerprint: [0x33; 32],
+        read_plan: ReadPlan::Full,
+        scan_profile: String::from("balanced"),
+        include_raw_values: true,
+        distinct_spill_threshold_bytes: 64 * 1024,
+        detector_manifest: Vec::new(),
+        untrusted_packs_allowed: false,
+        untrusted_pack_ids: Vec::new(),
+        targets: Vec::new(),
+        job_id: None,
+        trigger: ads_store::ScanTrigger::default(),
+    };
+    let store = Arc::new(
+        ScanStore::create_with_telemetry(
+            &store_dir,
+            cfg,
+            Arc::clone(&governor),
+            Arc::clone(&telemetry),
+        )
+        .unwrap(),
+    );
+    let checked_sink = Arc::new(BatchLimitCheckingSink {
+        inner: Arc::clone(&store),
+        max_batch_bytes: 2 * 1024,
+        discard_calls: AtomicUsize::new(0),
+    });
+
+    let source = FsDataSource::new(FsDiscoveryConfig::new(vec![data_dir])).unwrap();
+    let report = ScanPipeline::new(PipelineConfig {
+        io_threads: 2,
+        cpu_threads: 2,
+        include_raw_values: IncludeRawValues::Enabled,
+        master_key: [9u8; 32],
+        plan_fingerprint: [0x33; 32],
+        attempt_observer: Some(Arc::clone(&observer) as Arc<dyn AttemptObserver + Send + Sync>),
+        ..PipelineConfig::default()
+    })
+    .run(
+        &source,
+        Arc::clone(&plan),
+        Arc::new(registry),
+        Arc::clone(&governor),
+        Arc::clone(&checked_sink) as Arc<dyn ResultSink>,
+        telemetry,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("multithreaded pipeline run succeeds");
+
+    assert_eq!(report.objects_processed, 1);
+    assert_eq!(report.findings_emitted, 21);
+    assert_eq!(checked_sink.discard_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(pdfium.calls.load(Ordering::SeqCst), 1);
+
+    store.finalize().unwrap();
+    assert_eq!(governor.pool_stats(PoolKind::FindingsStream).used_bytes, 0);
+
+    let findings = store.read_object_findings(1).unwrap();
+    let raw_values: BTreeSet<String> = findings
+        .iter()
+        .filter_map(|f| f.raw_value.clone())
+        .collect();
+    assert_eq!(raw_values.len(), 21);
+    assert!(raw_values.contains("pdfium_real@example.com"));
+    assert!(raw_values.contains("sibling1_user_00@example.com"));
+    assert!(raw_values.contains("sibling1_user_19@example.com"));
+    assert!(
+        !raw_values.iter().any(|v| v.starts_with("stale_tier1_")),
+        "rolled-back depth=1 attempt must not leave stale findings: {raw_values:?}"
+    );
+
+    let obs_events = observer.events.lock().unwrap().clone();
+    assert_eq!(
+        obs_events,
+        vec![
+            "before:builtin.zip",
+            "before:builtin.text",
+            "completed:builtin.text",
+            "before:mock.flow.pdf.tier1",
+            "escalate:mock.flow.pdf.tier1",
+            "before:plugin.pdfium",
+            "completed:plugin.pdfium",
+            "completed:builtin.zip",
+        ]
+    );
+}
+
+#[test]
+fn nested_tar_gz_depth2_spills_bounded_memory_and_isolates_rollback() {
+    use std::sync::Mutex;
+
+    use ads_mem::PoolKind;
+    use ads_store::{ScanStore, ScanStoreConfig};
+    use flate2::write::GzEncoder;
+
+    struct TarPdfTier1Escalate {
+        stale_count: usize,
+    }
+
+    impl FormatExtractor for TarPdfTier1Escalate {
+        fn capabilities(&self) -> ExtractorCapabilities {
+            ExtractorCapabilities::new("mock.tar.pdf.tier1", "pdf", ExtractorTier::BuiltinFast)
+                .with_priority(10)
+                .with_extensions(["pdf"])
+                .with_mime_types(["application/pdf"])
+        }
+
+        fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
+            if info.head.starts_with(b"%PDF-") {
+                ProbeMatch::Magic
+            } else if info.effective_extension() == Some("pdf") {
+                ProbeMatch::ExtensionOnly
+            } else {
+                ProbeMatch::None
+            }
+        }
+
+        fn extract(
+            &self,
+            _input: &mut ExtractInput<'_>,
+            _ctx: &ExtractContext<'_>,
+            emitter: &mut AttemptEmitter<'_>,
+        ) -> Result<ExtractOutcome, ExtractError> {
+            emitter.mark_committed()?;
+            for i in 0..self.stale_count {
+                emitter.emit(ExtractEvent::TextChunk {
+                    text: format!("tar_stale_{i:02}@example.com\n").into(),
+                    locator_segments: vec![LocatorSegment::DocumentPage { page: 1 }],
+                    base_offset: Some(0),
+                    encoding: Some(String::from("UTF-8")),
+                    offset_map: None,
+                })?;
+            }
+            Ok(ExtractOutcome::Escalate(EscalateReason::UnmappableFont(
+                String::from("CIDFont"),
+            )))
+        }
+    }
+
+    struct TarPdfiumExtractor;
+
+    impl FormatExtractor for TarPdfiumExtractor {
+        fn capabilities(&self) -> ExtractorCapabilities {
+            ExtractorCapabilities::new("plugin.tar.pdfium", "pdf", ExtractorTier::PluginNative)
+                .with_priority(100)
+                .with_extensions(["pdf"])
+                .with_mime_types(["application/pdf"])
+        }
+
+        fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
+            if info.head.starts_with(b"%PDF-") {
+                ProbeMatch::Magic
+            } else if info.effective_extension() == Some("pdf") {
+                ProbeMatch::ExtensionOnly
+            } else {
+                ProbeMatch::None
+            }
+        }
+
+        fn extract(
+            &self,
+            _input: &mut ExtractInput<'_>,
+            _ctx: &ExtractContext<'_>,
+            emitter: &mut AttemptEmitter<'_>,
+        ) -> Result<ExtractOutcome, ExtractError> {
+            emitter.mark_committed()?;
+            emitter.emit(ExtractEvent::TextChunk {
+                text: "tar_pdfium_real@example.com\n".into(),
+                locator_segments: vec![LocatorSegment::DocumentPage { page: 1 }],
+                base_offset: Some(0),
+                encoding: Some(String::from("UTF-8")),
+                offset_map: None,
+            })?;
+            Ok(ExtractOutcome::Completed {
+                estimated: false,
+                encoding: Some(String::from("UTF-8")),
+            })
+        }
+    }
+
+    struct BatchLimitWriter {
+        inner: Box<dyn WorkerResultWriter>,
+        max_batch_bytes: u64,
+    }
+
+    impl WorkerResultWriter for BatchLimitWriter {
+        fn try_emit_batch(&mut self, batch: FindingBatch) -> Result<(), SinkError> {
+            assert!(
+                batch.byte_size() <= self.max_batch_bytes,
+                "batch byte_size {} exceeded max_batch_bytes {}",
+                batch.byte_size(),
+                self.max_batch_bytes
+            );
+            self.inner.try_emit_batch(batch)
+        }
+
+        fn emit_batch(&mut self, batch: FindingBatch) -> Result<(), SinkError> {
+            assert!(
+                batch.byte_size() <= self.max_batch_bytes,
+                "batch byte_size {} exceeded max_batch_bytes {}",
+                batch.byte_size(),
+                self.max_batch_bytes
+            );
+            self.inner.emit_batch(batch)
+        }
+
+        fn flush(&mut self) -> Result<(), SinkError> {
+            self.inner.flush()
+        }
+    }
+
+    struct BatchLimitSink {
+        inner: Arc<ScanStore>,
+        max_batch_bytes: u64,
+    }
+
+    impl ResultSink for BatchLimitSink {
+        fn open_worker_writer(
+            &self,
+            worker_id: usize,
+        ) -> Result<Box<dyn WorkerResultWriter>, SinkError> {
+            Ok(Box::new(BatchLimitWriter {
+                inner: self.inner.open_worker_writer(worker_id)?,
+                max_batch_bytes: self.max_batch_bytes,
+            }))
+        }
+
+        fn discard_staged_object(&self, object_id: u64) -> Result<(), SinkError> {
+            self.inner.discard_staged_object(object_id)
+        }
+
+        fn report_plugin_fault(&self, fault: PluginFaultSummary) -> Result<(), SinkError> {
+            self.inner.report_plugin_fault(fault)
+        }
+
+        fn progress_snapshot(&self) -> ScanProgressSnapshot {
+            self.inner.progress_snapshot()
+        }
+
+        fn finalize(&self) -> Result<ScanSummary, SinkError> {
+            self.inner.finalize()
+        }
+
+        fn close(&self) {
+            self.inner.close();
+        }
+    }
+
+    struct TarObserver {
+        events: Mutex<Vec<String>>,
+    }
+
+    impl AttemptObserver for TarObserver {
+        fn before_attempt(&self, caps: &ExtractorCapabilities) -> bool {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("before:{}", caps.id));
+            true
+        }
+
+        fn on_completed(&self, caps: &ExtractorCapabilities) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("completed:{}", caps.id));
+        }
+
+        fn on_escalate(&self, caps: &ExtractorCapabilities, _reason: &EscalateReason) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("escalate:{}", caps.id));
+        }
+    }
+
+    fn append_ustar_entry(tar_buf: &mut Vec<u8>, name: &str, data: &[u8]) {
+        let mut header = [0u8; 512];
+        let name_bytes = name.as_bytes();
+        header[..name_bytes.len()].copy_from_slice(name_bytes);
+        header[100..108].copy_from_slice(b"0000644\0");
+        header[108..116].copy_from_slice(b"0000000\0");
+        header[116..124].copy_from_slice(b"0000000\0");
+        let size_str = format!("{:011o}\0", data.len());
+        header[124..136].copy_from_slice(size_str.as_bytes());
+        header[136..148].copy_from_slice(b"00000000000\0");
+        header[148..156].copy_from_slice(b"        ");
+        header[156] = b'0';
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        let checksum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+        let cksum_str = format!("{checksum:06o}\0 ");
+        header[148..156].copy_from_slice(cksum_str.as_bytes());
+        tar_buf.extend_from_slice(&header);
+        tar_buf.extend_from_slice(data);
+        let rem = data.len() % 512;
+        if rem != 0 {
+            tar_buf.resize(tar_buf.len() + (512 - rem), 0);
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let store_dir = tmp.path().join("store");
+    fs::create_dir_all(&data_dir).unwrap();
+
+    // 25 emails (~7.5 KiB FindingRecords) > 4 KiB FindingsStream capacity (max_batch_bytes = 2 KiB).
+    let mut sibling_body = String::new();
+    for i in 0..25usize {
+        let _ = writeln!(sibling_body, "tar_sib_{i:02}@example.com");
+    }
+    let mut tar_bytes = Vec::new();
+    append_ustar_entry(&mut tar_bytes, "01_first.txt", sibling_body.as_bytes());
+    append_ustar_entry(&mut tar_bytes, "02_second.pdf", b"%PDF-1.7\n%nested-tar");
+    tar_bytes.resize(tar_bytes.len() + 1024, 0);
+
+    let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+    gz.write_all(&tar_bytes).unwrap();
+    let tgz_bytes = gz.finish().unwrap();
+    fs::write(data_dir.join("bundle.tgz"), &tgz_bytes).unwrap();
+
+    let mut registry = ExtractorRegistry::with_builtin_extractors();
+    assert!(registry.disable("builtin.pdf.fast"));
+    registry.register(Arc::new(TarPdfTier1Escalate { stale_count: 25 }));
+    registry.register(Arc::new(TarPdfiumExtractor));
+
+    let observer = Arc::new(TarObserver {
+        events: Mutex::new(Vec::new()),
+    });
+
+    let caps = PoolCapacities {
+        compute_scratch: 8 * 1024 * 1024,
+        chunk_slab_arena: 8 * 1024 * 1024,
+        container_state: 8 * 1024 * 1024,
+        findings_stream: 4 * 1024, // max_batch_bytes = 2 KiB
+    };
+    let mem_plan = MemoryPlan {
+        profile: MemoryProfile::Balanced,
+        host_ram_bytes: 64 * 1024 * 1024,
+        cgroup_v2_max_bytes: None,
+        effective_ceiling_bytes: 64 * 1024 * 1024,
+        total_budget_bytes: caps.compute_scratch
+            + caps.chunk_slab_arena
+            + caps.container_state
+            + caps.findings_stream,
+        pools: caps,
+        io_threads: 2,
+        cpu_threads: 2,
+        container_admission_slots: 4,
+    };
+    let governor = Arc::new(MemoryGovernor::from_plan(mem_plan));
+    let telemetry = Arc::new(ads_sink::TelemetryTracker::new());
+    let plan = email_plan();
+
+    let cfg = ScanStoreConfig {
+        scan_ulid: None,
+        started_at_ns: 1_750_000_000_000_000_000,
+        key_id: compute_key_id(&[9u8; 32]),
+        plan_fingerprint: [0x44; 32],
+        read_plan: ReadPlan::Full,
+        scan_profile: String::from("balanced"),
+        include_raw_values: true,
+        distinct_spill_threshold_bytes: 64 * 1024,
+        detector_manifest: Vec::new(),
+        untrusted_packs_allowed: false,
+        untrusted_pack_ids: Vec::new(),
+        targets: Vec::new(),
+        job_id: None,
+        trigger: ads_store::ScanTrigger::default(),
+    };
+    let store = Arc::new(
+        ScanStore::create_with_telemetry(
+            &store_dir,
+            cfg,
+            Arc::clone(&governor),
+            Arc::clone(&telemetry),
+        )
+        .unwrap(),
+    );
+    let checked_sink = Arc::new(BatchLimitSink {
+        inner: Arc::clone(&store),
+        max_batch_bytes: 2 * 1024,
+    });
+
+    let source = FsDataSource::new(FsDiscoveryConfig::new(vec![data_dir])).unwrap();
+    let report = ScanPipeline::new(PipelineConfig {
+        io_threads: 2,
+        cpu_threads: 2,
+        include_raw_values: IncludeRawValues::Enabled,
+        master_key: [9u8; 32],
+        plan_fingerprint: [0x44; 32],
+        attempt_observer: Some(Arc::clone(&observer) as Arc<dyn AttemptObserver + Send + Sync>),
+        ..PipelineConfig::default()
+    })
+    .run(
+        &source,
+        Arc::clone(&plan),
+        Arc::new(registry),
+        Arc::clone(&governor),
+        Arc::clone(&checked_sink) as Arc<dyn ResultSink>,
+        telemetry,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("nested tgz pipeline run succeeds");
+
+    assert_eq!(report.objects_processed, 1);
+    assert_eq!(report.findings_emitted, 26);
+
+    store.finalize().unwrap();
+    assert_eq!(governor.pool_stats(PoolKind::FindingsStream).used_bytes, 0);
+
+    let findings = store.read_object_findings(1).unwrap();
+    let raw_values: BTreeSet<String> = findings
+        .iter()
+        .filter_map(|f| f.raw_value.clone())
+        .collect();
+    assert_eq!(raw_values.len(), 26);
+    assert!(raw_values.contains("tar_pdfium_real@example.com"));
+    assert!(raw_values.contains("tar_sib_00@example.com"));
+    assert!(raw_values.contains("tar_sib_24@example.com"));
+    assert!(!raw_values.iter().any(|v| v.starts_with("tar_stale_")));
+
+    let obs_events = observer.events.lock().unwrap().clone();
+    assert_eq!(
+        obs_events,
+        vec![
+            "before:builtin.gzip",
+            "before:builtin.tar",
+            "before:builtin.text",
+            "completed:builtin.text",
+            "before:mock.tar.pdf.tier1",
+            "escalate:mock.tar.pdf.tier1",
+            "before:plugin.tar.pdfium",
+            "completed:plugin.tar.pdfium",
+            "completed:builtin.tar",
+            "completed:builtin.gzip",
+        ]
+    );
 }

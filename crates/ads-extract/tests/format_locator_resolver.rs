@@ -18,8 +18,8 @@ use ads_detect::{
 };
 use ads_extract::{
     ExtractContext, ExtractError, ExtractEvent, ExtractInput, ExtractRouteOutcome, ExtractSink,
-    ExtractorRegistry, FormatLocatorResolver, OffsetMap, OwnedRecordField, ProbeInfo,
-    RandomAccessSource, ZipWriter, extract_recursive,
+    ExtractorRegistry, FormatLocatorResolver, LocatorResolverDelegate, OffsetMap, OwnedRecordField,
+    ProbeInfo, RandomAccessSource, ZipWriter, extract_recursive,
 };
 use ads_mask::MaskConfig;
 use ads_mem::{AntiBombLimits, MemoryGovernor, MemoryPlan, MemoryProfile, PoolCapacities};
@@ -2177,4 +2177,261 @@ fn format_locator_resolver_supports_user_regex_without_pack() {
     assert_eq!(jraw.as_deref(), Some("emp-123456"));
     assert_eq!(jmeta.format.as_deref(), Some("json"));
     assert!(jsnip.contains("emp-123456"));
+}
+
+struct MockPdfiumAndRarDelegate {
+    pdf_page_calls: AtomicUsize,
+    archive_entry_calls: AtomicUsize,
+    page_text: String,
+    rar_entry_bytes: Vec<u8>,
+}
+
+impl LocatorResolverDelegate for MockPdfiumAndRarDelegate {
+    fn delegate_name(&self) -> &'static str {
+        "mock-pdfium-and-rar"
+    }
+
+    fn resolve_document_page_text(
+        &self,
+        source: &Arc<dyn RandomAccessSource>,
+        _name_hint: Option<&str>,
+        page: u32,
+        _ctx: &ExtractContext<'_>,
+    ) -> Result<Option<String>, ExtractError> {
+        let mut head = [0u8; 5];
+        if source.len() >= 5 && source.read_exact_at(0, &mut head).is_ok() && &head == b"%PDF-" {
+            self.pdf_page_calls.fetch_add(1, Ordering::SeqCst);
+            if page == 2 {
+                return Ok(Some(self.page_text.clone()));
+            }
+            return Ok(None);
+        }
+        Ok(None)
+    }
+
+    fn resolve_archive_entry(
+        &self,
+        source: &Arc<dyn RandomAccessSource>,
+        _name_hint: Option<&str>,
+        entry_path: &str,
+        _ctx: &ExtractContext<'_>,
+    ) -> Result<Option<Arc<dyn RandomAccessSource>>, ExtractError> {
+        let mut head = [0u8; 4];
+        if source.len() >= 4
+            && source.read_exact_at(0, &mut head).is_ok()
+            && &head == b"Rar!"
+            && entry_path == "inner.pdf"
+        {
+            self.archive_entry_calls.fetch_add(1, Ordering::SeqCst);
+            return Ok(Some(Arc::new(self.rar_entry_bytes.clone())));
+        }
+        Ok(None)
+    }
+}
+
+#[test]
+fn format_locator_resolver_delegates_document_page_and_archive_entry() {
+    let dir = tempdir().unwrap();
+    let plan = build_test_plan();
+    let key = LedgerMasterKey::from_bytes([0x77u8; 32]);
+    let email = "pdfium.delegate@example.com";
+    let page_text = format!("Scanned page two contact: {email} end.");
+
+    // Create a PDF stub that PdfFastExtractor cannot parse on its own.
+    let pdf_stub = b"%PDF-1.7\n%mock-scanned-image-only\n";
+    let pdf_path = dir.path().join("scanned.pdf");
+    fs::write(&pdf_path, pdf_stub).unwrap();
+
+    // Create a RAR stub containing the PDF stub.
+    let rar_stub = b"Rar!\x1A\x07\x00mock-rar-payload";
+    let rar_path = dir.path().join("bundle.rar");
+    fs::write(&rar_path, rar_stub).unwrap();
+
+    let delegate = Arc::new(MockPdfiumAndRarDelegate {
+        pdf_page_calls: AtomicUsize::new(0),
+        archive_entry_calls: AtomicUsize::new(0),
+        page_text,
+        rar_entry_bytes: pdf_stub.to_vec(),
+    });
+
+    let mut resolver = FormatLocatorResolver::new();
+    resolver.register_delegate(Arc::clone(&delegate) as Arc<dyn LocatorResolverDelegate>);
+    assert_eq!(resolver.delegates().len(), 1);
+
+    let service =
+        RevealContextService::new(Arc::clone(&plan)).with_resolver(Box::new(resolver));
+
+    let expected_hmac = key.compute_value_hmac(
+        "global.contact.email",
+        NORMALIZER_VERSION_V1,
+        email.as_bytes(),
+    );
+
+    // 1. Top-level DocumentPage { page: 2 } routed to delegate.
+    let req_pdf = RevealContextRequest {
+        file_path: &pdf_path,
+        locator: &Locator::new(
+            "file:///scanned.pdf",
+            vec![LocatorSegment::DocumentPage { page: 2 }],
+        ),
+        detector_key: "global.contact.email",
+        key_id: *key.key_id(),
+        expected_value_hmac: expected_hmac,
+        encoding: None,
+        mode: ContextDisplayMode::Raw,
+        context_radius_chars: 32,
+        custom_validator: None,
+    };
+    let out_pdf = service.reveal_context(&req_pdf, &key);
+    let RevealContextOutcome::Revealed {
+        matched_value: raw_pdf,
+        status: status_pdf,
+        metadata: meta_pdf,
+        ..
+    } = out_pdf
+    else {
+        panic!("expected delegated DocumentPage reveal, got: {out_pdf:?}");
+    };
+    assert_eq!(status_pdf, SpanVerifyStatus::Verified);
+    assert_eq!(raw_pdf.as_deref().map(String::as_str), Some(email));
+    assert_eq!(meta_pdf.format.as_deref(), Some("pdf"));
+    assert_eq!(meta_pdf.part_path.as_deref(), Some("page/2"));
+    assert_eq!(delegate.pdf_page_calls.load(Ordering::SeqCst), 1);
+
+    // 2. Nested [ArchiveEntry("inner.pdf"), DocumentPage { page: 2 }] inside RAR stub.
+    let req_rar = RevealContextRequest {
+        file_path: &rar_path,
+        locator: &Locator::new(
+            "file:///bundle.rar",
+            vec![
+                LocatorSegment::ArchiveEntry {
+                    path: String::from("inner.pdf"),
+                },
+                LocatorSegment::DocumentPage { page: 2 },
+            ],
+        ),
+        detector_key: "global.contact.email",
+        key_id: *key.key_id(),
+        expected_value_hmac: expected_hmac,
+        encoding: None,
+        mode: ContextDisplayMode::Raw,
+        context_radius_chars: 32,
+        custom_validator: None,
+    };
+    let out_rar = service.reveal_context(&req_rar, &key);
+    let RevealContextOutcome::Revealed {
+        matched_value: raw_rar,
+        status: status_rar,
+        metadata: meta_rar,
+        ..
+    } = out_rar
+    else {
+        panic!("expected delegated RAR+DocumentPage reveal, got: {out_rar:?}");
+    };
+    assert_eq!(status_rar, SpanVerifyStatus::Verified);
+    assert_eq!(raw_rar.as_deref().map(String::as_str), Some(email));
+    assert_eq!(meta_rar.archive_path.as_deref(), Some("inner.pdf"));
+    assert_eq!(meta_rar.format.as_deref(), Some("pdf"));
+    assert_eq!(meta_rar.part_path.as_deref(), Some("page/2"));
+    assert_eq!(delegate.archive_entry_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(delegate.pdf_page_calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn format_locator_resolver_delegates_pdf_embedded_ok_none_and_unopenable_zip() {
+    struct FallbackArchiveDelegate {
+        calls: AtomicUsize,
+        child_bytes: Vec<u8>,
+    }
+
+    impl LocatorResolverDelegate for FallbackArchiveDelegate {
+        fn delegate_name(&self) -> &'static str {
+            "mock-fallback-archive"
+        }
+
+        fn resolve_archive_entry(
+            &self,
+            _source: &Arc<dyn RandomAccessSource>,
+            _name_hint: Option<&str>,
+            entry_path: &str,
+            _ctx: &ExtractContext<'_>,
+        ) -> Result<Option<Arc<dyn RandomAccessSource>>, ExtractError> {
+            if entry_path == "attached.txt" {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                return Ok(Some(Arc::new(self.child_bytes.clone())));
+            }
+            Ok(None)
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let plan = build_test_plan();
+    let key = LedgerMasterKey::from_bytes([0x88u8; 32]);
+    let email = "embedded.fallback@example.com";
+    let child_text = format!("hello {email} world");
+    let email_start = child_text.find(email).unwrap() as u64;
+    let email_end = email_start + email.len() as u64;
+    let expected_hmac = key.compute_value_hmac(
+        "global.contact.email",
+        NORMALIZER_VERSION_V1,
+        email.as_bytes(),
+    );
+
+    // Valid PDF without /EmbeddedFiles -> extract_pdf_embedded_file returns Ok(None).
+    let minimal_pdf = b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF";
+    let pdf_path = dir.path().join("no_embedded.pdf");
+    fs::write(&pdf_path, minimal_pdf).unwrap();
+
+    // Malformed ZIP header -> ZipArchive::open_with_cancel returns Err.
+    let bad_zip = b"PK\x03\x04\x14\x00not-a-valid-central-directory";
+    let zip_path = dir.path().join("custom.zip");
+    fs::write(&zip_path, bad_zip).unwrap();
+
+    let delegate = Arc::new(FallbackArchiveDelegate {
+        calls: AtomicUsize::new(0),
+        child_bytes: child_text.into_bytes(),
+    });
+    let mut resolver = FormatLocatorResolver::new();
+    resolver.register_delegate(Arc::clone(&delegate) as Arc<dyn LocatorResolverDelegate>);
+    let service = RevealContextService::new(Arc::clone(&plan)).with_resolver(Box::new(resolver));
+
+    for (path, uri) in [
+        (&pdf_path, "file:///no_embedded.pdf"),
+        (&zip_path, "file:///custom.zip"),
+    ] {
+        let req = RevealContextRequest {
+            file_path: path,
+            locator: &Locator::new(
+                uri,
+                vec![
+                    LocatorSegment::ArchiveEntry {
+                        path: String::from("attached.txt"),
+                    },
+                    LocatorSegment::FileByteRange {
+                        start: email_start,
+                        end: email_end,
+                    },
+                ],
+            ),
+            detector_key: "global.contact.email",
+            key_id: *key.key_id(),
+            expected_value_hmac: expected_hmac,
+            encoding: None,
+            mode: ContextDisplayMode::Raw,
+            context_radius_chars: 16,
+            custom_validator: None,
+        };
+        let out = service.reveal_context(&req, &key);
+        let RevealContextOutcome::Revealed {
+            matched_value,
+            status,
+            ..
+        } = out
+        else {
+            panic!("expected delegated reveal for {uri}, got: {out:?}");
+        };
+        assert_eq!(status, SpanVerifyStatus::Verified);
+        assert_eq!(matched_value.as_deref().map(String::as_str), Some(email));
+    }
+    assert_eq!(delegate.calls.load(Ordering::SeqCst), 2);
 }

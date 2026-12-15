@@ -12,7 +12,7 @@ use ads_sink::{ErrorKind, SkipReason};
 use crate::context::ExtractContext;
 use crate::contracts::{
     EscalateReason, ExtractError, ExtractOutcome, ExtractRouteOutcome, ExtractorCapabilities,
-    FormatExtractor, ProbeMatch,
+    ExtractorTier, FormatExtractor, ProbeMatch,
 };
 use crate::emitter::{AttemptEmitter, ExtractSink};
 use crate::source::{ExtractInput, ProbeInfo};
@@ -47,23 +47,23 @@ impl fmt::Debug for CandidateMatch {
 /// Lifecycle hook observing individual extractor attempts during tiered escalation.
 pub trait AttemptObserver {
     /// Called before running an attempt. Returning `false` skips the candidate.
-    fn before_attempt(&mut self, _caps: &ExtractorCapabilities) -> bool {
+    fn before_attempt(&self, _caps: &ExtractorCapabilities) -> bool {
         true
     }
 
     /// Called when an attempt finishes with [`ExtractOutcome::Completed`].
-    fn on_completed(&mut self, _caps: &ExtractorCapabilities) {}
+    fn on_completed(&self, _caps: &ExtractorCapabilities) {}
 
     /// Called when an attempt finishes with [`ExtractOutcome::Skipped`].
-    fn on_skipped(&mut self, _caps: &ExtractorCapabilities, _reason: &SkipReason) {}
+    fn on_skipped(&self, _caps: &ExtractorCapabilities, _reason: &SkipReason) {}
 
     /// Called when an attempt finishes with [`ExtractOutcome::Escalate`].
     ///
     /// Cooperative escalation MUST NOT be counted as a fault in [`PluginSupervisor`].
-    fn on_escalate(&mut self, _caps: &ExtractorCapabilities, _reason: &EscalateReason) {}
+    fn on_escalate(&self, _caps: &ExtractorCapabilities, _reason: &EscalateReason) {}
 
     /// Called when an attempt fails with a hard [`ExtractError`].
-    fn on_error(&mut self, _caps: &ExtractorCapabilities, _error: &ExtractError) {}
+    fn on_error(&self, _caps: &ExtractorCapabilities, _error: &ExtractError) {}
 }
 
 /// Default no-op [`AttemptObserver`].
@@ -71,6 +71,29 @@ pub trait AttemptObserver {
 pub struct NoopAttemptObserver;
 
 impl AttemptObserver for NoopAttemptObserver {}
+
+fn supervisor_before_attempt(supervisor: &Mutex<PluginSupervisor>) -> bool {
+    let guard = supervisor.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.state() != PluginState::DisabledFaulted
+}
+
+fn supervisor_on_completed(supervisor: &Mutex<PluginSupervisor>) {
+    let mut guard = supervisor.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.record_success();
+}
+
+fn supervisor_on_error(supervisor: &Mutex<PluginSupervisor>, error: &ExtractError) {
+    if matches!(
+        error,
+        ExtractError::Cancelled
+            | ExtractError::Aborted(ErrorKind::PermissionDenied)
+            | ExtractError::Sink(_)
+    ) {
+        return;
+    }
+    let mut guard = supervisor.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.record_fault(error.to_string());
+}
 
 /// [`AttemptObserver`] integrating one or more [`PluginSupervisor`] instances without
 /// penalizing `consecutive_faults` on cooperative [`ExtractOutcome::Escalate`].
@@ -118,37 +141,24 @@ impl Default for SupervisorAttemptObserver<'_> {
 }
 
 impl AttemptObserver for SupervisorAttemptObserver<'_> {
-    fn before_attempt(&mut self, caps: &ExtractorCapabilities) -> bool {
-        let Some(sup) = self.find_supervisor(&caps.id) else {
-            return true;
-        };
-        let guard = sup.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.state() != PluginState::DisabledFaulted
+    fn before_attempt(&self, caps: &ExtractorCapabilities) -> bool {
+        self.find_supervisor(&caps.id)
+            .is_none_or(supervisor_before_attempt)
     }
 
-    fn on_completed(&mut self, caps: &ExtractorCapabilities) {
+    fn on_completed(&self, caps: &ExtractorCapabilities) {
         if let Some(sup) = self.find_supervisor(&caps.id) {
-            let mut guard = sup.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.record_success();
+            supervisor_on_completed(sup);
         }
     }
 
-    fn on_escalate(&mut self, _caps: &ExtractorCapabilities, _reason: &EscalateReason) {
+    fn on_escalate(&self, _caps: &ExtractorCapabilities, _reason: &EscalateReason) {
         // Deliberate no-op: cooperative escalation never increments `consecutive_faults`.
     }
 
-    fn on_error(&mut self, caps: &ExtractorCapabilities, error: &ExtractError) {
-        if matches!(
-            error,
-            ExtractError::Cancelled
-                | ExtractError::Aborted(ErrorKind::PermissionDenied)
-                | ExtractError::Sink(_)
-        ) {
-            return;
-        }
+    fn on_error(&self, caps: &ExtractorCapabilities, error: &ExtractError) {
         if let Some(sup) = self.find_supervisor(&caps.id) {
-            let mut guard = sup.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.record_fault(error.to_string());
+            supervisor_on_error(sup, error);
         }
     }
 }
@@ -161,10 +171,92 @@ impl fmt::Debug for SupervisorAttemptObserver<'_> {
     }
 }
 
+/// `'static`, thread-safe [`AttemptObserver`] holding shared [`Arc<Mutex<PluginSupervisor>>`]
+/// instances for concurrent `ads-flow` worker pools.
+#[derive(Default, Clone)]
+pub struct SharedSupervisorAttemptObserver {
+    supervisors: BTreeMap<String, Arc<Mutex<PluginSupervisor>>>,
+}
+
+impl SharedSupervisorAttemptObserver {
+    /// Creates an empty [`SharedSupervisorAttemptObserver`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            supervisors: BTreeMap::new(),
+        }
+    }
+
+    /// Creates a [`SharedSupervisorAttemptObserver`] observing a single optional [`PluginSupervisor`].
+    #[must_use]
+    pub fn from_option(supervisor: Option<Arc<Mutex<PluginSupervisor>>>) -> Self {
+        let mut observer = Self::new();
+        if let Some(sup) = supervisor {
+            observer.add_supervisor(sup);
+        }
+        observer
+    }
+
+    /// Registers an additional shared [`PluginSupervisor`] matched by [`ExtractorCapabilities::id`].
+    pub fn add_supervisor(&mut self, supervisor: Arc<Mutex<PluginSupervisor>>) {
+        let plugin_id = {
+            let guard = supervisor.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.plugin_id().to_owned()
+        };
+        self.supervisors.insert(plugin_id, supervisor);
+    }
+
+    /// Builder-style helper registering an additional shared [`PluginSupervisor`].
+    #[must_use]
+    pub fn with_supervisor(mut self, supervisor: Arc<Mutex<PluginSupervisor>>) -> Self {
+        self.add_supervisor(supervisor);
+        self
+    }
+
+    /// Returns the registered supervisor handle for `plugin_id`, if present.
+    #[must_use]
+    pub fn supervisor(&self, plugin_id: &str) -> Option<&Arc<Mutex<PluginSupervisor>>> {
+        self.supervisors.get(plugin_id)
+    }
+}
+
+impl AttemptObserver for SharedSupervisorAttemptObserver {
+    fn before_attempt(&self, caps: &ExtractorCapabilities) -> bool {
+        self.supervisors
+            .get(&caps.id)
+            .is_none_or(|sup| supervisor_before_attempt(sup))
+    }
+
+    fn on_completed(&self, caps: &ExtractorCapabilities) {
+        if let Some(sup) = self.supervisors.get(&caps.id) {
+            supervisor_on_completed(sup);
+        }
+    }
+
+    fn on_escalate(&self, _caps: &ExtractorCapabilities, _reason: &EscalateReason) {
+        // Deliberate no-op: cooperative escalation never increments `consecutive_faults`.
+    }
+
+    fn on_error(&self, caps: &ExtractorCapabilities, error: &ExtractError) {
+        if let Some(sup) = self.supervisors.get(&caps.id) {
+            supervisor_on_error(sup, error);
+        }
+    }
+}
+
+impl fmt::Debug for SharedSupervisorAttemptObserver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SharedSupervisorAttemptObserver")
+            .field("supervisor_count", &self.supervisors.len())
+            .finish()
+    }
+}
+
 #[derive(Clone)]
 struct RegisteredExtractor {
     capabilities: ExtractorCapabilities,
     extractor: Arc<dyn FormatExtractor>,
+    enabled: bool,
 }
 
 /// Extensible registry of [`FormatExtractor`] implementations with deterministic routing
@@ -224,8 +316,47 @@ impl ExtractorRegistry {
             RegisteredExtractor {
                 capabilities,
                 extractor,
+                enabled: true,
             },
         );
+    }
+
+    /// Removes the extractor registered under `id`. Returns `true` if one was removed.
+    pub fn unregister(&mut self, id: &str) -> bool {
+        self.extractors.remove(id).is_some()
+    }
+
+    /// Disables the extractor registered under `id` so routing skips it.
+    /// Returns `true` if `id` is registered.
+    pub fn disable(&mut self, id: &str) -> bool {
+        if let Some(entry) = self.extractors.get_mut(id) {
+            entry.enabled = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Enables a previously disabled extractor registered under `id`.
+    /// Returns `true` if `id` is registered.
+    pub fn enable(&mut self, id: &str) -> bool {
+        if let Some(entry) = self.extractors.get_mut(id) {
+            entry.enabled = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Overrides the routing [`ExtractorTier`] of the extractor registered under `id`.
+    /// Returns `true` if `id` is registered.
+    pub fn override_tier(&mut self, id: &str, tier: ExtractorTier) -> bool {
+        if let Some(entry) = self.extractors.get_mut(id) {
+            entry.capabilities.tier = tier;
+            true
+        } else {
+            false
+        }
     }
 
     /// Returns the number of registered extractors.
@@ -248,6 +379,7 @@ impl ExtractorRegistry {
         let mut matched: Vec<CandidateMatch> = self
             .extractors
             .values()
+            .filter(|entry| entry.enabled)
             .filter_map(|entry| {
                 let probe_match = entry.extractor.probe(info);
                 probe_match.is_match().then(|| CandidateMatch {
@@ -319,6 +451,19 @@ impl ExtractorRegistry {
         crate::archive::extract_recursive(self, info, input, ctx, sink)
     }
 
+    /// Routes and executes extraction recursively across nested containers while forwarding
+    /// `observer` to every container depth (`depth >= 0`).
+    pub fn extract_recursive_with_observer(
+        &self,
+        info: &ProbeInfo<'_>,
+        input: &mut ExtractInput<'_>,
+        ctx: &ExtractContext<'_>,
+        sink: &mut dyn ExtractSink,
+        observer: &dyn AttemptObserver,
+    ) -> Result<ExtractRouteOutcome, ExtractError> {
+        crate::archive::extract_recursive_with_observer(self, info, input, ctx, sink, observer)
+    }
+
     /// Routes and executes extraction with zero-double-count tiered escalation.
     pub fn extract_with_escalation(
         &self,
@@ -327,8 +472,8 @@ impl ExtractorRegistry {
         ctx: &ExtractContext<'_>,
         sink: &mut dyn ExtractSink,
     ) -> Result<ExtractRouteOutcome, ExtractError> {
-        let mut observer = NoopAttemptObserver;
-        self.extract_with_escalation_observed(info, input, ctx, sink, &mut observer)
+        let observer = NoopAttemptObserver;
+        self.extract_with_escalation_observed(info, input, ctx, sink, &observer)
     }
 
     /// Convenience wrapper over [`ExtractorRegistry::extract_with_escalation_observed`] integrating
@@ -341,8 +486,20 @@ impl ExtractorRegistry {
         sink: &mut dyn ExtractSink,
         supervisor: Option<&Mutex<PluginSupervisor>>,
     ) -> Result<ExtractRouteOutcome, ExtractError> {
-        let mut observer = SupervisorAttemptObserver::from_option(supervisor);
-        self.extract_with_escalation_observed(info, input, ctx, sink, &mut observer)
+        let observer = SupervisorAttemptObserver::from_option(supervisor);
+        self.extract_with_escalation_observed(info, input, ctx, sink, &observer)
+    }
+
+    /// Alias for [`ExtractorRegistry::extract_with_escalation_observed`] taking `&dyn AttemptObserver`.
+    pub fn extract_with_observer(
+        &self,
+        info: &ProbeInfo<'_>,
+        input: &mut ExtractInput<'_>,
+        ctx: &ExtractContext<'_>,
+        sink: &mut dyn ExtractSink,
+        observer: &dyn AttemptObserver,
+    ) -> Result<ExtractRouteOutcome, ExtractError> {
+        self.extract_with_escalation_observed(info, input, ctx, sink, observer)
     }
 
     /// Routes and executes extraction with tiered escalation and an [`AttemptObserver`].
@@ -352,7 +509,7 @@ impl ExtractorRegistry {
         input: &mut ExtractInput<'_>,
         ctx: &ExtractContext<'_>,
         sink: &mut dyn ExtractSink,
-        observer: &mut dyn AttemptObserver,
+        observer: &dyn AttemptObserver,
     ) -> Result<ExtractRouteOutcome, ExtractError> {
         ctx.check_cancelled()?;
 

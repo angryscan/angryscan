@@ -6,6 +6,7 @@ mod office_pdf_resolver;
 mod structured;
 mod verify_util;
 
+use std::fmt;
 use std::fs::{self, File};
 use std::io;
 use std::path::Path;
@@ -25,23 +26,93 @@ use ads_reveal::{
 use ads_types::{Locator, LocatorSegment};
 
 use crate::context::ExtractContext;
+use crate::contracts::ExtractError;
 use crate::source::RandomAccessSource;
 
 pub(crate) use container_resolver::is_docx_text_part;
-use container_resolver::resolve_segments_recursive;
+use container_resolver::{ResolveEnv, resolve_segments_recursive};
 pub(crate) use csv_resolver::resolve_csv_encoding;
 pub(crate) use verify_util::{
     CatalogRule, decode_without_bom, lookup_rule, verify_raw_slice_in_window,
     verify_utf8_span_window,
 };
 
+/// Delegate extending [`FormatLocatorResolver`] for plugin-backed formats and containers
+/// (for example M3 `PDFium` for `DocumentPage` or `libarchive` for `ArchiveEntry`).
+pub trait LocatorResolverDelegate: Send + Sync {
+    /// Human-readable delegate identifier for diagnostics.
+    fn delegate_name(&self) -> &str;
+
+    /// Returns `true` if this delegate handles `(file_path, locator)` beyond built-in patterns.
+    fn supports(&self, _file_path: &Path, _locator: &Locator) -> bool {
+        false
+    }
+
+    /// Attempts to extract a child stream for `ArchiveEntry { path }` from `source`.
+    ///
+    /// Returns `Ok(Some(child))` when extracted, `Ok(None)` if this delegate does not handle
+    /// the container format, or `Err(ExtractError)` on failure.
+    fn resolve_archive_entry(
+        &self,
+        _source: &Arc<dyn RandomAccessSource>,
+        _name_hint: Option<&str>,
+        _entry_path: &str,
+        _ctx: &ExtractContext<'_>,
+    ) -> Result<Option<Arc<dyn RandomAccessSource>>, ExtractError> {
+        Ok(None)
+    }
+
+    /// Attempts to extract UTF-8 text for a `DocumentPage { page }` segment from `source`.
+    ///
+    /// Returns `Ok(Some(text))` when handled, `Ok(None)` to fall back to built-in resolution
+    /// or subsequent delegates, or `Err(ExtractError)` on failure.
+    fn resolve_document_page_text(
+        &self,
+        _source: &Arc<dyn RandomAccessSource>,
+        _name_hint: Option<&str>,
+        _page: u32,
+        _ctx: &ExtractContext<'_>,
+    ) -> Result<Option<String>, ExtractError> {
+        Ok(None)
+    }
+
+    /// Optional full resolution hook for custom/plugin locator segments.
+    ///
+    /// Returning `Some(outcome)` short-circuits built-in resolution for the active segment slice.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_custom(
+        &self,
+        _source: &Arc<dyn RandomAccessSource>,
+        _name_hint: Option<&str>,
+        _segments: &[LocatorSegment],
+        _archive_path: Option<&str>,
+        _ctx: &ExtractContext<'_>,
+        _req: &ResolveLocatorRequest<'_>,
+        _catalog: &dyn DetectorCatalog,
+        _keys: &dyn KeyLookup,
+    ) -> Option<ResolveOutcome> {
+        None
+    }
+}
+
 /// Read-only format-aware [`LocatorResolver`] supporting all M2a formats (`CSV`/`TSV`, `JSONL`,
 /// `JSON`, `YAML`, `XML`, `HTML`, `XLSX`, `ODS`, `DOCX`, `ODT`, `PPTX`, `ODP`, `PDF`, and
-/// archives).
-#[derive(Debug, Clone)]
+/// archives) plus registered [`LocatorResolverDelegate`] plugins.
+#[derive(Clone)]
 pub struct FormatLocatorResolver {
     governor: Arc<MemoryGovernor>,
     limits: AntiBombLimits,
+    delegates: Vec<Arc<dyn LocatorResolverDelegate>>,
+}
+
+impl fmt::Debug for FormatLocatorResolver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let delegate_names: Vec<&str> = self.delegates.iter().map(|d| d.delegate_name()).collect();
+        f.debug_struct("FormatLocatorResolver")
+            .field("limits", &self.limits)
+            .field("delegates", &delegate_names)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for FormatLocatorResolver {
@@ -77,7 +148,39 @@ impl FormatLocatorResolver {
             container_admission_slots: 8,
         };
         let governor = Arc::new(MemoryGovernor::from_plan(plan).with_anti_bomb_limits(limits));
-        Self { governor, limits }
+        Self {
+            governor,
+            limits,
+            delegates: Vec::new(),
+        }
+    }
+
+    /// Registers a [`LocatorResolverDelegate`] for plugin-backed locators.
+    pub fn register_delegate(&mut self, delegate: Arc<dyn LocatorResolverDelegate>) {
+        self.delegates.push(delegate);
+    }
+
+    /// Builder-style helper registering a single [`LocatorResolverDelegate`].
+    #[must_use]
+    pub fn with_delegate(mut self, delegate: Arc<dyn LocatorResolverDelegate>) -> Self {
+        self.register_delegate(delegate);
+        self
+    }
+
+    /// Builder-style helper registering multiple [`LocatorResolverDelegate`] instances.
+    #[must_use]
+    pub fn with_delegates<I>(mut self, delegates: I) -> Self
+    where
+        I: IntoIterator<Item = Arc<dyn LocatorResolverDelegate>>,
+    {
+        self.delegates.extend(delegates);
+        self
+    }
+
+    /// Returns the registered [`LocatorResolverDelegate`]s in registration order.
+    #[must_use]
+    pub fn delegates(&self) -> &[Arc<dyn LocatorResolverDelegate>] {
+        &self.delegates
     }
 
     /// Returns the configured [`AntiBombLimits`].
@@ -102,7 +205,7 @@ impl FormatLocatorResolver {
         catalog: &dyn DetectorCatalog,
         keys: &dyn KeyLookup,
     ) -> ResolveOutcome {
-        if !supports_segments(&req.locator.segments, Some(req.file_path)) {
+        if !self.supports(req.file_path, req.locator) {
             return ResolveOutcome::UnsupportedLocator;
         }
         let (rule, master_key) = match verify_util::preflight_rule_and_key(req, catalog, keys) {
@@ -111,15 +214,21 @@ impl FormatLocatorResolver {
         };
         let ctx = self.make_resolve_context();
         let name_hint = req.file_path.file_name().and_then(|n| n.to_str());
+        let env = ResolveEnv {
+            req,
+            rule,
+            master_key: &master_key,
+            delegates: &self.delegates,
+            catalog,
+            keys,
+        };
         resolve_segments_recursive(
             source,
             name_hint,
             &req.locator.segments,
             Vec::new(),
             &ctx,
-            req,
-            rule,
-            &master_key,
+            env,
         )
     }
 }
@@ -131,6 +240,10 @@ impl LocatorResolver for FormatLocatorResolver {
 
     fn supports(&self, file_path: &Path, locator: &Locator) -> bool {
         supports_segments(&locator.segments, Some(file_path))
+            || self
+                .delegates
+                .iter()
+                .any(|d| d.supports(file_path, locator))
     }
 
     fn resolve(
@@ -139,7 +252,7 @@ impl LocatorResolver for FormatLocatorResolver {
         catalog: &dyn DetectorCatalog,
         keys: &dyn KeyLookup,
     ) -> ResolveOutcome {
-        if !supports_segments(&req.locator.segments, Some(req.file_path)) {
+        if !self.supports(req.file_path, req.locator) {
             return ResolveOutcome::UnsupportedLocator;
         }
         let (rule, master_key) = match verify_util::preflight_rule_and_key(req, catalog, keys) {
@@ -154,15 +267,21 @@ impl LocatorResolver for FormatLocatorResolver {
 
         let ctx = self.make_resolve_context();
         let name_hint = req.file_path.file_name().and_then(|n| n.to_str());
+        let env = ResolveEnv {
+            req,
+            rule,
+            master_key: &master_key,
+            delegates: &self.delegates,
+            catalog,
+            keys,
+        };
         resolve_segments_recursive(
             source,
             name_hint,
             &req.locator.segments,
             Vec::new(),
             &ctx,
-            req,
-            rule,
-            &master_key,
+            env,
         )
     }
 }

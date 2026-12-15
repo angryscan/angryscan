@@ -1,5 +1,6 @@
 //! Two-pool deadlock-free streaming execution pipeline (`io_threads` + fixed CPU workers).
 
+mod child_spill;
 pub mod config;
 pub mod context;
 pub mod emitter;

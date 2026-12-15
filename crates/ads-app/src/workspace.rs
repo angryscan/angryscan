@@ -12,6 +12,7 @@ use ads_config::{
     ScanProfileConfig, WorkspaceConfig, WorkspaceMode, WorkspacePaths, WorkspaceStore,
 };
 use ads_detect::{AnalyzerBackend, CandidateBackend, DetectionPlan, PlanOptions, ScanProfile};
+use ads_extract::{AttemptObserver, ExtractorRegistry};
 use ads_mem::MemoryGovernor;
 use ads_pack::{Pack, PackSourceKind};
 use ads_reveal::{
@@ -90,6 +91,10 @@ pub struct WorkspaceOpenOptions {
     pub analyzer_backends: Vec<Arc<dyn AnalyzerBackend>>,
     /// Optional external [`CustomValidator`] invoked during scans opened from this workspace.
     pub custom_validator: Option<Arc<dyn CustomValidator + Send + Sync>>,
+    /// Optional [`ExtractorRegistry`] overriding the built-in extractors for scans opened from this workspace.
+    pub extractor_registry: Option<Arc<ExtractorRegistry>>,
+    /// Optional external [`AttemptObserver`] observing extractor attempts across scans opened from this workspace.
+    pub attempt_observer: Option<Arc<dyn AttemptObserver + Send + Sync>>,
     /// Whether to ensure workspace directories exist on open.
     pub init_dirs: bool,
 }
@@ -109,6 +114,8 @@ impl Default for WorkspaceOpenOptions {
             candidate_backends: Vec::new(),
             analyzer_backends: Vec::new(),
             custom_validator: None,
+            extractor_registry: None,
+            attempt_observer: None,
             init_dirs: false,
         }
     }
@@ -137,6 +144,8 @@ impl fmt::Debug for WorkspaceOpenOptions {
             .field("candidate_backends", &backend_ids)
             .field("analyzer_backends", &analyzer_ids)
             .field("has_custom_validator", &self.custom_validator.is_some())
+            .field("has_extractor_registry", &self.extractor_registry.is_some())
+            .field("has_attempt_observer", &self.attempt_observer.is_some())
             .field("init_dirs", &self.init_dirs)
             .finish()
     }
@@ -207,6 +216,8 @@ pub struct Workspace {
     candidate_backends: Arc<[Arc<dyn CandidateBackend>]>,
     analyzer_backends: Arc<[Arc<dyn AnalyzerBackend>]>,
     custom_validator: Option<Arc<dyn CustomValidator + Send + Sync>>,
+    extractor_registry: Option<Arc<ExtractorRegistry>>,
+    attempt_observer: Option<Arc<dyn AttemptObserver + Send + Sync>>,
     pack_discovery: RwLock<PackDiscoveryOptions>,
     plan_swap: Arc<ArcSwap<DetectionPlan>>,
     state_swap: Arc<ArcSwap<LoadedPlanState>>,
@@ -225,6 +236,8 @@ impl fmt::Debug for Workspace {
             .field("candidate_backends_count", &self.candidate_backends.len())
             .field("analyzer_backends_count", &self.analyzer_backends.len())
             .field("has_custom_validator", &self.custom_validator.is_some())
+            .field("has_extractor_registry", &self.extractor_registry.is_some())
+            .field("has_attempt_observer", &self.attempt_observer.is_some())
             .field("untrusted_packs_allowed", &state.untrusted_packs_allowed)
             .field("untrusted_pack_ids", &state.untrusted_pack_ids)
             .field("profile_id", &state.profile.id)
@@ -305,6 +318,8 @@ impl Workspace {
             candidate_backends,
             analyzer_backends,
             custom_validator: options.custom_validator,
+            extractor_registry: options.extractor_registry,
+            attempt_observer: options.attempt_observer,
             pack_discovery: RwLock::new(options.pack_discovery),
             plan_swap,
             state_swap: Arc::new(ArcSwap::from_pointee(state)),
@@ -328,6 +343,18 @@ impl Workspace {
     #[must_use]
     pub const fn custom_validator(&self) -> Option<&Arc<dyn CustomValidator + Send + Sync>> {
         self.custom_validator.as_ref()
+    }
+
+    /// Returns the optional [`ExtractorRegistry`] registered on this workspace.
+    #[must_use]
+    pub const fn extractor_registry(&self) -> Option<&Arc<ExtractorRegistry>> {
+        self.extractor_registry.as_ref()
+    }
+
+    /// Returns the optional [`AttemptObserver`] registered on this workspace.
+    #[must_use]
+    pub const fn attempt_observer(&self) -> Option<&Arc<dyn AttemptObserver + Send + Sync>> {
+        self.attempt_observer.as_ref()
     }
 
     /// Returns the underlying [`WorkspaceStore`].

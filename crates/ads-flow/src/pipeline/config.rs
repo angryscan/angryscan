@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use ads_detect::{AnalyzerBackend, CustomValidator, DetectError, DetectionPlan, ScanProfile};
-use ads_extract::{CpuThreadLimiter, ExtractorRegistry};
+use ads_extract::{AttemptObserver, CpuThreadLimiter, ExtractorRegistry};
 use ads_mem::{AntiBombLimits, ChunkSlabPool, MemoryGovernor, MemoryProfile, PoolError};
 use ads_sink::{
     IncrementalBaseline, ResultSink, ResumeState, ScanLifecycleState, SinkError, TelemetryTracker,
@@ -103,6 +103,8 @@ pub struct PipelineConfig {
     pub analyzer_backends: Vec<Arc<dyn AnalyzerBackend>>,
     /// Optional external [`CustomValidator`] invoked during window and record scanning.
     pub custom_validator: Option<Arc<dyn CustomValidator + Send + Sync>>,
+    /// Optional external [`AttemptObserver`] observing extractor attempts across all container depths.
+    pub attempt_observer: Option<Arc<dyn AttemptObserver + Send + Sync>>,
 }
 
 impl PipelineConfig {
@@ -120,6 +122,12 @@ impl PipelineConfig {
         self.custom_validator
             .as_deref()
             .map(|cv| cv as &dyn CustomValidator)
+    }
+
+    pub(crate) fn attempt_observer_ref(&self) -> Option<&dyn AttemptObserver> {
+        self.attempt_observer
+            .as_deref()
+            .map(|obs| obs as &dyn AttemptObserver)
     }
 }
 
@@ -150,6 +158,7 @@ impl Default for PipelineConfig {
             incremental_baseline: None,
             analyzer_backends: Vec::new(),
             custom_validator: None,
+            attempt_observer: None,
         }
     }
 }
@@ -173,6 +182,11 @@ impl PartialEq for PipelineConfig {
                 .zip(&other.analyzer_backends)
                 .all(|(a, b)| std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b)));
         let custom_validator_eq = match (&self.custom_validator, &other.custom_validator) {
+            (Some(a), Some(b)) => std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b)),
+            (None, None) => true,
+            _ => false,
+        };
+        let attempt_observer_eq = match (&self.attempt_observer, &other.attempt_observer) {
             (Some(a), Some(b)) => std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b)),
             (None, None) => true,
             _ => false,
@@ -201,6 +215,7 @@ impl PartialEq for PipelineConfig {
             && self.incremental_baseline == other.incremental_baseline
             && analyzers_eq
             && custom_validator_eq
+            && attempt_observer_eq
     }
 }
 
@@ -250,6 +265,7 @@ impl fmt::Debug for PipelineConfig {
             )
             .field("analyzer_backends", &analyzer_ids)
             .field("has_custom_validator", &self.custom_validator.is_some())
+            .field("has_attempt_observer", &self.attempt_observer.is_some())
             .finish()
     }
 }

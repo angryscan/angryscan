@@ -9,7 +9,7 @@ use ads_detect::{
 };
 use ads_extract::{
     ExtractContext, ExtractError, ExtractEvent, ExtractInput, ExtractRouteOutcome, ExtractSink,
-    OffsetMap, OwnedRecordField, PROBE_HEAD_MAX_BYTES, ProbeInfo,
+    NoopAttemptObserver, OffsetMap, OwnedRecordField, PROBE_HEAD_MAX_BYTES, ProbeInfo,
 };
 use ads_mask::mask_str_with_label;
 use ads_sink::{
@@ -17,7 +17,7 @@ use ads_sink::{
     TelemetryTracker, WorkerResultWriter,
 };
 use ads_types::{
-    DetectorId, FindingFlags, IncludeRawValues, Locator, LocatorSegment, MaskedPreview,
+    DetectorId, FindingFlags, Hmac256, IncludeRawValues, Locator, LocatorSegment, MaskedPreview,
     NORMALIZER_VERSION_V1, Normalizer, ObjectFlags, PluginFaultSummary, ReadPlan, Severity,
     compute_value_hmac,
 };
@@ -26,12 +26,15 @@ use crate::distinct::BoundedDistinctCounter;
 use crate::source::{DataSourceError, DiscoveredObject, RecordBatchReader, SequentialReader};
 use crate::watchdog::ObjectStallWatchdog;
 
+use super::child_spill::{ChildSpillFile, SpilledChildItem};
 use super::config::{ContextStorePolicy, PipelineError, PipelineShared};
 use super::context::{
     ContextSpan, ContextSpanIndex, FieldsContextBuffer, build_sanitized_context_with_index,
     mask_config_for_detector,
 };
-use super::emitter::{BatchEmitter, max_batch_target};
+use super::emitter::{
+    BatchEmitter, estimate_finding_record_bytes, estimate_plugin_fault_bytes, max_batch_target,
+};
 use super::workers::{CpuTask, PreparedInput};
 
 pub(crate) fn process_cpu_task(
@@ -323,13 +326,20 @@ fn run_extract_phase(
         emitter: BatchEmitter::new(writer, max_batch),
         allow_midstream_flush,
         stats: ObjectScanAccum::default(),
+        child_frames: Vec::new(),
         fatal_sink_error: None,
         fatal_detect_error: None,
     };
 
-    let route_res = shared
-        .registry
-        .extract_recursive(probe, extract_input, &ctx, &mut sink);
+    let noop = NoopAttemptObserver;
+    let observer = shared.config.attempt_observer_ref().unwrap_or(&noop);
+    let route_res = shared.registry.extract_recursive_with_observer(
+        probe,
+        extract_input,
+        &ctx,
+        &mut sink,
+        observer,
+    );
 
     let state = ObjectExtractState {
         pending_findings: std::mem::take(&mut sink.emitter.pending_findings),
@@ -547,18 +557,14 @@ impl RecordStreamState<'_, '_> {
             Err(_) => return Err(Ok(ErrorKind::QuotaExceeded)),
         };
 
-        record_scan_output_for_fields(
-            self.object_id,
-            uri,
-            batch,
-            output,
-            self.shared,
-            self.active_handle.as_ref(),
-            &mut self.accum,
-            &mut self.emitter,
-            true,
-        )
-        .map_err(|err| Err(PipelineError::Sink(err)))
+        let mut target = FindingsStageTarget::Root {
+            active_handle: self.active_handle.as_ref(),
+            stats: &mut self.accum,
+            emitter: &mut self.emitter,
+            flush_when_full: true,
+        };
+        record_scan_output_for_fields(self.object_id, uri, batch, output, self.shared, &mut target)
+            .map_err(|err| Err(PipelineError::Sink(err)))
     }
 }
 
@@ -771,6 +777,21 @@ impl ObjectScanAccum {
         self.distinct_hmacs.clear();
         self.max_severity = None;
     }
+
+    pub(crate) fn record_finding(
+        &mut self,
+        detector_id: DetectorId,
+        value_hmac: Hmac256,
+        severity: Severity,
+    ) {
+        self.occurrence_count = self.occurrence_count.saturating_add(1);
+        self.detector_ids.insert(detector_id);
+        self.distinct_hmacs.insert(value_hmac);
+        self.max_severity = Some(
+            self.max_severity
+                .map_or(severity, |prev| prev.max(severity)),
+        );
+    }
 }
 
 struct ObjectExtractState {
@@ -780,6 +801,193 @@ struct ObjectExtractState {
     stats: ObjectScanAccum,
     fatal_sink_error: Option<SinkError>,
     fatal_detect_error: Option<DetectError>,
+}
+
+struct ChildAttemptFrame {
+    max_in_memory_bytes: u64,
+    pending_findings: Vec<FindingRecord>,
+    pending_faults: Vec<PluginFaultSummary>,
+    pending_bytes: u64,
+    spill: Option<ChildSpillFile>,
+    scanned_bytes: u64,
+    preliminary_hits: u64,
+}
+
+impl ChildAttemptFrame {
+    fn new(max_in_memory_bytes: u64) -> Self {
+        Self {
+            max_in_memory_bytes: max_in_memory_bytes.max(1),
+            pending_findings: Vec::new(),
+            pending_faults: Vec::new(),
+            pending_bytes: 0,
+            spill: None,
+            scanned_bytes: 0,
+            preliminary_hits: 0,
+        }
+    }
+
+    fn ensure_spill(&mut self) -> Result<&mut ChildSpillFile, SinkError> {
+        if self.spill.is_none() {
+            let file =
+                ChildSpillFile::create().map_err(|err| SinkError::Io(err.to_string()))?;
+            self.spill = Some(file);
+        }
+        Ok(self.spill.as_mut().expect("spill file created above"))
+    }
+
+    fn spill_in_memory(&mut self) -> Result<(), SinkError> {
+        if self.pending_faults.is_empty() && self.pending_findings.is_empty() {
+            self.pending_bytes = 0;
+            return Ok(());
+        }
+        let faults = std::mem::take(&mut self.pending_faults);
+        let findings = std::mem::take(&mut self.pending_findings);
+        self.pending_bytes = 0;
+
+        let spill = self.ensure_spill()?;
+        for fault in &faults {
+            spill
+                .write_fault(fault)
+                .map_err(|err| SinkError::Io(err.to_string()))?;
+        }
+        for record in &findings {
+            spill
+                .write_finding(record)
+                .map_err(|err| SinkError::Io(err.to_string()))?;
+        }
+        Ok(())
+    }
+
+    fn push_fault(&mut self, fault: PluginFaultSummary) -> Result<(), SinkError> {
+        let item_bytes = estimate_plugin_fault_bytes(&fault);
+        if (!self.pending_findings.is_empty() || !self.pending_faults.is_empty())
+            && self.pending_bytes.saturating_add(item_bytes) > self.max_in_memory_bytes
+        {
+            self.spill_in_memory()?;
+        }
+        if item_bytes > self.max_in_memory_bytes {
+            self.ensure_spill()?
+                .write_fault(&fault)
+                .map_err(|err| SinkError::Io(err.to_string()))?;
+        } else {
+            self.pending_bytes = self.pending_bytes.saturating_add(item_bytes);
+            self.pending_faults.push(fault);
+        }
+        Ok(())
+    }
+
+    fn push_finding(&mut self, record: FindingRecord) -> Result<(), SinkError> {
+        let item_bytes = estimate_finding_record_bytes(&record);
+        if (!self.pending_findings.is_empty() || !self.pending_faults.is_empty())
+            && self.pending_bytes.saturating_add(item_bytes) > self.max_in_memory_bytes
+        {
+            self.spill_in_memory()?;
+        }
+        if item_bytes > self.max_in_memory_bytes {
+            self.ensure_spill()?
+                .write_finding(&record)
+                .map_err(|err| SinkError::Io(err.to_string()))?;
+        } else {
+            self.pending_bytes = self.pending_bytes.saturating_add(item_bytes);
+            self.pending_findings.push(record);
+        }
+        Ok(())
+    }
+
+    fn drain_into<F>(mut self, mut on_item: F) -> Result<(), SinkError>
+    where
+        F: FnMut(SpilledChildItem) -> Result<(), SinkError>,
+    {
+        if let Some(spill) = self.spill.take() {
+            enum DrainErr {
+                Io(std::io::Error),
+                Sink(SinkError),
+            }
+            impl From<std::io::Error> for DrainErr {
+                fn from(err: std::io::Error) -> Self {
+                    Self::Io(err)
+                }
+            }
+            spill
+                .drain(|item| on_item(item).map_err(DrainErr::Sink))
+                .map_err(|err| match err {
+                    DrainErr::Io(io_err) => SinkError::Io(io_err.to_string()),
+                    DrainErr::Sink(sink_err) => sink_err,
+                })?;
+        }
+        self.pending_bytes = 0;
+        for fault in self.pending_faults {
+            on_item(SpilledChildItem::Fault(fault))?;
+        }
+        for record in self.pending_findings {
+            on_item(SpilledChildItem::Finding(record))?;
+        }
+        Ok(())
+    }
+}
+
+enum FindingsStageTarget<'a, 'b> {
+    Root {
+        active_handle: Option<&'a ActiveObjectHandle>,
+        stats: &'a mut ObjectScanAccum,
+        emitter: &'a mut BatchEmitter<'b>,
+        flush_when_full: bool,
+    },
+    Child(&'a mut ChildAttemptFrame),
+}
+
+impl FindingsStageTarget<'_, '_> {
+    fn push_faults(&mut self, faults: Vec<PluginFaultSummary>) -> Result<(), SinkError> {
+        match self {
+            Self::Root { emitter, .. } => {
+                emitter.push_faults(faults);
+                Ok(())
+            }
+            Self::Child(frame) => {
+                for fault in faults {
+                    frame.push_fault(fault)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn add_preliminary_hits(&mut self, hits: u64) {
+        if hits == 0 {
+            return;
+        }
+        match self {
+            Self::Root {
+                active_handle: Some(handle),
+                ..
+            } => handle.add_preliminary_hits(hits),
+            Self::Root {
+                active_handle: None,
+                ..
+            } => {}
+            Self::Child(frame) => {
+                frame.preliminary_hits = frame.preliminary_hits.saturating_add(hits);
+            }
+        }
+    }
+
+    fn push_finding(&mut self, record: FindingRecord) -> Result<(), SinkError> {
+        match self {
+            Self::Root {
+                stats,
+                emitter,
+                flush_when_full,
+                ..
+            } => {
+                let (detector_id, value_hmac, severity) =
+                    (record.detector_id, record.value_hmac, record.severity);
+                emitter.push_finding(record, *flush_when_full)?;
+                stats.record_finding(detector_id, value_hmac, severity);
+                Ok(())
+            }
+            Self::Child(frame) => frame.push_finding(record),
+        }
+    }
 }
 
 struct PipelineExtractSink<'a, 'b> {
@@ -792,11 +1000,25 @@ struct PipelineExtractSink<'a, 'b> {
     emitter: BatchEmitter<'b>,
     allow_midstream_flush: bool,
     stats: ObjectScanAccum,
+    child_frames: Vec<ChildAttemptFrame>,
     fatal_sink_error: Option<SinkError>,
     fatal_detect_error: Option<DetectError>,
 }
 
-impl PipelineExtractSink<'_, '_> {
+impl<'b> PipelineExtractSink<'_, 'b> {
+    fn stage_target<'s>(&'s mut self) -> FindingsStageTarget<'s, 'b> {
+        if let Some(frame) = self.child_frames.last_mut() {
+            FindingsStageTarget::Child(frame)
+        } else {
+            FindingsStageTarget::Root {
+                active_handle: self.active_handle.as_ref(),
+                stats: &mut self.stats,
+                emitter: &mut self.emitter,
+                flush_when_full: self.allow_midstream_flush,
+            }
+        }
+    }
+
     fn handle_text_chunk(
         &mut self,
         text: &str,
@@ -827,19 +1049,20 @@ impl PipelineExtractSink<'_, '_> {
                 return Err(ExtractError::Aborted(ErrorKind::QuotaExceeded));
             }
         };
+        let object_id = self.object_id;
+        let source_uri = self.source_uri;
+        let shared = self.shared;
+        let mut target = self.stage_target();
         if let Err(err) = record_scan_output_for_text(
-            self.object_id,
-            self.source_uri,
+            object_id,
+            source_uri,
             text,
             locator_segments,
             base_offset,
             offset_map,
             output,
-            self.shared,
-            self.active_handle.as_ref(),
-            &mut self.stats,
-            &mut self.emitter,
-            self.allow_midstream_flush,
+            shared,
+            &mut target,
         ) {
             self.fatal_sink_error = Some(err.clone());
             return Err(ExtractError::Sink(err));
@@ -875,17 +1098,13 @@ impl PipelineExtractSink<'_, '_> {
                 return Err(ExtractError::Aborted(ErrorKind::QuotaExceeded));
             }
         };
-        if let Err(err) = record_scan_output_for_fields(
-            self.object_id,
-            self.source_uri,
-            fields,
-            output,
-            self.shared,
-            self.active_handle.as_ref(),
-            &mut self.stats,
-            &mut self.emitter,
-            self.allow_midstream_flush,
-        ) {
+        let object_id = self.object_id;
+        let source_uri = self.source_uri;
+        let shared = self.shared;
+        let mut target = self.stage_target();
+        if let Err(err) =
+            record_scan_output_for_fields(object_id, source_uri, fields, output, shared, &mut target)
+        {
             self.fatal_sink_error = Some(err.clone());
             return Err(ExtractError::Sink(err));
         }
@@ -895,6 +1114,9 @@ impl PipelineExtractSink<'_, '_> {
 
 impl ExtractSink for PipelineExtractSink<'_, '_> {
     fn on_event(&mut self, event: ExtractEvent<'_>) -> Result<(), ExtractError> {
+        if let Some(err) = &self.fatal_sink_error {
+            return Err(ExtractError::Sink(err.clone()));
+        }
         if self.shared.is_cancelling() || self.shared.is_pausing() {
             return Err(ExtractError::Cancelled);
         }
@@ -906,8 +1128,12 @@ impl ExtractSink for PipelineExtractSink<'_, '_> {
                 scanned_bytes_delta,
                 structural,
             } => {
-                self.stats.scanned_bytes =
-                    self.stats.scanned_bytes.saturating_add(scanned_bytes_delta);
+                if let Some(frame) = self.child_frames.last_mut() {
+                    frame.scanned_bytes = frame.scanned_bytes.saturating_add(scanned_bytes_delta);
+                } else {
+                    self.stats.scanned_bytes =
+                        self.stats.scanned_bytes.saturating_add(scanned_bytes_delta);
+                }
                 if (scanned_bytes_delta > 0 || structural.is_some())
                     && let Some(wd) = self.watchdog
                 {
@@ -933,6 +1159,7 @@ impl ExtractSink for PipelineExtractSink<'_, '_> {
     }
 
     fn on_discard_committed(&mut self) -> Result<(), ExtractError> {
+        self.child_frames.clear();
         self.emitter.clear_pending();
         self.emitter.findings_emitted = 0;
         self.stats.reset();
@@ -941,6 +1168,61 @@ impl ExtractSink for PipelineExtractSink<'_, '_> {
             return Err(ExtractError::Sink(err));
         }
         Ok(())
+    }
+
+    fn begin_child_attempt(&mut self) {
+        self.child_frames
+            .push(ChildAttemptFrame::new(self.emitter.max_batch_bytes));
+    }
+
+    fn rollback_child_attempt(&mut self) {
+        self.child_frames.pop();
+    }
+
+    fn commit_child_attempt(&mut self) {
+        let Some(frame) = self.child_frames.pop() else {
+            return;
+        };
+        if self.fatal_sink_error.is_some() {
+            return;
+        }
+        if let Some(parent) = self.child_frames.last_mut() {
+            parent.scanned_bytes = parent.scanned_bytes.saturating_add(frame.scanned_bytes);
+            parent.preliminary_hits = parent
+                .preliminary_hits
+                .saturating_add(frame.preliminary_hits);
+            if let Err(err) = frame.drain_into(|item| match item {
+                SpilledChildItem::Fault(fault) => parent.push_fault(fault),
+                SpilledChildItem::Finding(record) => parent.push_finding(record),
+            }) {
+                self.fatal_sink_error = Some(err);
+            }
+            return;
+        }
+        self.stats.scanned_bytes = self.stats.scanned_bytes.saturating_add(frame.scanned_bytes);
+        if frame.preliminary_hits > 0
+            && let Some(handle) = &self.active_handle
+        {
+            handle.add_preliminary_hits(frame.preliminary_hits);
+        }
+        let allow_midstream = self.allow_midstream_flush;
+        let stats = &mut self.stats;
+        let emitter = &mut self.emitter;
+        if let Err(err) = frame.drain_into(|item| match item {
+            SpilledChildItem::Fault(fault) => {
+                emitter.push_faults(vec![fault]);
+                Ok(())
+            }
+            SpilledChildItem::Finding(record) => {
+                let (detector_id, value_hmac, severity) =
+                    (record.detector_id, record.value_hmac, record.severity);
+                emitter.push_finding(record, allow_midstream)?;
+                stats.record_finding(detector_id, value_hmac, severity);
+                Ok(())
+            }
+        }) {
+            self.fatal_sink_error = Some(err);
+        }
     }
 }
 
@@ -954,18 +1236,11 @@ fn record_scan_output_for_text(
     offset_map: Option<&OffsetMap>,
     output: ScanOutput,
     shared: &PipelineShared<'_>,
-    active_handle: Option<&ActiveObjectHandle>,
-    stats: &mut ObjectScanAccum,
-    emitter: &mut BatchEmitter<'_>,
-    flush_when_full: bool,
+    target: &mut FindingsStageTarget<'_, '_>,
 ) -> Result<(), SinkError> {
-    emitter.push_faults(output.plugin_faults);
+    target.push_faults(output.plugin_faults)?;
     let hits = u64::try_from(output.findings.len()).unwrap_or(u64::MAX);
-    if hits > 0
-        && let Some(handle) = active_handle
-    {
-        handle.add_preliminary_hits(hits);
-    }
+    target.add_preliminary_hits(hits);
 
     let span_index = match shared.config.context_store_policy {
         ContextStorePolicy::Off => None,
@@ -1018,8 +1293,7 @@ fn record_scan_output_for_text(
             sanitized_context,
             shared,
         );
-        update_accum(stats, &record);
-        emitter.push_finding(record, flush_when_full)?;
+        target.push_finding(record)?;
     }
     Ok(())
 }
@@ -1031,18 +1305,11 @@ fn record_scan_output_for_fields(
     fields: &[OwnedRecordField],
     output: ScanOutput,
     shared: &PipelineShared<'_>,
-    active_handle: Option<&ActiveObjectHandle>,
-    stats: &mut ObjectScanAccum,
-    emitter: &mut BatchEmitter<'_>,
-    flush_when_full: bool,
+    target: &mut FindingsStageTarget<'_, '_>,
 ) -> Result<(), SinkError> {
-    emitter.push_faults(output.plugin_faults);
+    target.push_faults(output.plugin_faults)?;
     let hits = u64::try_from(output.findings.len()).unwrap_or(u64::MAX);
-    if hits > 0
-        && let Some(handle) = active_handle
-    {
-        handle.add_preliminary_hits(hits);
-    }
+    target.add_preliminary_hits(hits);
 
     let fields_ctx = match shared.config.context_store_policy {
         ContextStorePolicy::SanitizedAllFindings { .. } if !output.findings.is_empty() => {
@@ -1077,21 +1344,13 @@ fn record_scan_output_for_fields(
             sanitized_context,
             shared,
         );
-        update_accum(stats, &record);
-        emitter.push_finding(record, flush_when_full)?;
+        target.push_finding(record)?;
     }
     Ok(())
 }
 
 pub(crate) fn update_accum(stats: &mut ObjectScanAccum, record: &FindingRecord) {
-    stats.occurrence_count = stats.occurrence_count.saturating_add(1);
-    stats.detector_ids.insert(record.detector_id);
-    stats.distinct_hmacs.insert(record.value_hmac);
-    stats.max_severity = Some(
-        stats
-            .max_severity
-            .map_or(record.severity, |prev| prev.max(record.severity)),
-    );
+    stats.record_finding(record.detector_id, record.value_hmac, record.severity);
 }
 
 fn is_csv_escaped_cell_locator(segs: &[LocatorSegment]) -> bool {
@@ -1279,5 +1538,223 @@ mod tests {
             build_completed_summary(2, obj2, &accum, String::from("text"), false, None);
         assert_eq!(ok_sum.distinct_value_count, 9_000);
         assert!(ok_sum.distinct_value_count <= ok_sum.occurrence_count);
+    }
+
+    fn dummy_child_finding(i: u64, raw: &str) -> FindingRecord {
+        FindingRecord {
+            object_id: 1,
+            detector_id: DetectorId(0),
+            severity: Severity::High,
+            flags: FindingFlags::EMPTY,
+            value_hmac: synth_hmac(i),
+            masked_preview: MaskedPreview::new("***"),
+            locator: Locator::new(
+                "file:///bundle.tgz",
+                vec![
+                    LocatorSegment::ArchiveEntry {
+                        path: String::from("inner.txt"),
+                    },
+                    LocatorSegment::FileByteRange {
+                        start: i * 10,
+                        end: i * 10 + 5,
+                    },
+                ],
+            ),
+            confidence_bp: 9500,
+            detector_key: String::from("pii.email"),
+            normalizer: Normalizer::Raw,
+            normalizer_version: NORMALIZER_VERSION_V1,
+            raw_value: Some(String::from(raw)),
+            sanitized_context: Some(String::from("ctx")),
+        }
+    }
+
+    #[test]
+    fn child_attempt_frame_bounds_in_memory_bytes_and_spills_on_depth1_and_depth2() {
+        let max_batch_bytes = 1024u64;
+        let mut depth1 = ChildAttemptFrame::new(max_batch_bytes);
+        let mut depth2_keep = ChildAttemptFrame::new(max_batch_bytes);
+
+        for i in 0..20u64 {
+            depth2_keep
+                .push_finding(dummy_child_finding(i, &format!("keep_{i:02}@example.com")))
+                .unwrap();
+            assert!(
+                depth2_keep.pending_bytes <= max_batch_bytes,
+                "depth2_keep pending_bytes {} exceeded {}",
+                depth2_keep.pending_bytes,
+                max_batch_bytes
+            );
+        }
+        assert!(
+            depth2_keep.spill.is_some(),
+            "depth2_keep must spill beyond max_batch_bytes"
+        );
+        depth2_keep
+            .push_fault(PluginFaultSummary {
+                plugin_id: String::from("plugin.keep"),
+                fault_count: 1,
+                disabled_faulted: false,
+                last_error: Some(String::from("warn")),
+            })
+            .unwrap();
+
+        depth2_keep
+            .drain_into(|item| match item {
+                SpilledChildItem::Fault(fault) => depth1.push_fault(fault),
+                SpilledChildItem::Finding(record) => {
+                    assert!(
+                        depth1.pending_bytes <= max_batch_bytes,
+                        "depth1 pending_bytes {} exceeded {}",
+                        depth1.pending_bytes,
+                        max_batch_bytes
+                    );
+                    depth1.push_finding(record)
+                }
+            })
+            .unwrap();
+        assert!(depth1.pending_bytes <= max_batch_bytes);
+        assert!(
+            depth1.spill.is_some(),
+            "depth1 parent must also spill rather than accumulating unbounded Vec"
+        );
+
+        let mut depth2_rollback = ChildAttemptFrame::new(max_batch_bytes);
+        for i in 100..120u64 {
+            depth2_rollback
+                .push_finding(dummy_child_finding(i, &format!("stale_{i}@example.com")))
+                .unwrap();
+            assert!(depth2_rollback.pending_bytes <= max_batch_bytes);
+        }
+        assert!(depth2_rollback.spill.is_some());
+        drop(depth2_rollback);
+
+        let mut drained_raws = Vec::new();
+        let mut drained_faults = Vec::new();
+        depth1
+            .drain_into(|item| {
+                match item {
+                    SpilledChildItem::Fault(fault) => drained_faults.push(fault),
+                    SpilledChildItem::Finding(record) => {
+                        if let Some(raw) = record.raw_value {
+                            drained_raws.push(raw);
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(drained_raws.len(), 20);
+        assert!(drained_raws.iter().all(|r| r.starts_with("keep_")));
+        assert_eq!(drained_faults.len(), 1);
+        assert_eq!(drained_faults[0].plugin_id, "plugin.keep");
+    }
+
+    #[test]
+    fn commit_child_attempt_noops_after_fatal_sink_error_preserving_first_error() {
+        use std::sync::atomic::AtomicBool;
+
+        use ads_detect::{DetectionPlan, DetectionScratch, PlanOptions, ScratchBudget};
+        use ads_extract::ExtractorRegistry;
+        use ads_mem::{MemoryGovernor, MemoryPlan, MemoryProfile, PoolCapacities};
+        use ads_sink::{FindingBatch, TelemetryTracker, WorkerResultWriter};
+
+        struct FailSecondEmitWriter {
+            fail: bool,
+            emitted_batches: usize,
+        }
+
+        impl WorkerResultWriter for FailSecondEmitWriter {
+            fn try_emit_batch(&mut self, batch: FindingBatch) -> Result<(), SinkError> {
+                self.emit_batch(batch)
+            }
+
+            fn emit_batch(&mut self, _batch: FindingBatch) -> Result<(), SinkError> {
+                self.emitted_batches += 1;
+                if self.fail {
+                    return Err(SinkError::Io(String::from("second failure")));
+                }
+                Ok(())
+            }
+
+            fn flush(&mut self) -> Result<(), SinkError> {
+                Ok(())
+            }
+        }
+
+        let caps = PoolCapacities {
+            compute_scratch: 1024 * 1024,
+            chunk_slab_arena: 1024 * 1024,
+            container_state: 1024 * 1024,
+            findings_stream: 4 * 1024,
+        };
+        let mem_plan = MemoryPlan {
+            profile: MemoryProfile::Balanced,
+            host_ram_bytes: 16 * 1024 * 1024,
+            cgroup_v2_max_bytes: None,
+            effective_ceiling_bytes: 16 * 1024 * 1024,
+            total_budget_bytes: 4 * 1024 * 1024 + 4 * 1024,
+            pools: caps,
+            io_threads: 1,
+            cpu_threads: 1,
+            container_admission_slots: 2,
+        };
+        let governor = Arc::new(MemoryGovernor::from_plan(mem_plan));
+        let plan = Arc::new(
+            DetectionPlan::from_sources_with_options(
+                Vec::new(),
+                &BTreeSet::new(),
+                &PlanOptions::default(),
+            )
+            .unwrap(),
+        );
+        let mut scratch = DetectionScratch::new(&plan, ScratchBudget::default()).unwrap();
+        let cfg = super::super::config::PipelineConfig::default();
+        let telemetry = Arc::new(TelemetryTracker::new());
+        let mem_sink = Arc::new(ads_sink::MemoryBackedResultSink::with_telemetry(
+            Arc::clone(&governor),
+            Arc::clone(&telemetry),
+        ));
+        let shared = PipelineShared::new(
+            &cfg,
+            plan,
+            Arc::new(ExtractorRegistry::new()),
+            governor,
+            mem_sink,
+            telemetry,
+            Arc::new(AtomicBool::new(false)),
+            true,
+        );
+        let mut writer = FailSecondEmitWriter {
+            fail: true,
+            emitted_batches: 0,
+        };
+        let mut sink = PipelineExtractSink {
+            object_id: 1,
+            source_uri: "file:///a.zip",
+            shared: &shared,
+            scratch: &mut scratch,
+            active_handle: None,
+            watchdog: None,
+            emitter: BatchEmitter::new(&mut writer, 256),
+            allow_midstream_flush: true,
+            stats: ObjectScanAccum::default(),
+            child_frames: Vec::new(),
+            fatal_sink_error: Some(SinkError::Closed),
+            fatal_detect_error: None,
+        };
+
+        sink.begin_child_attempt();
+        sink.child_frames
+            .last_mut()
+            .unwrap()
+            .push_finding(dummy_child_finding(1, "ignored@example.com"))
+            .unwrap();
+        sink.commit_child_attempt();
+
+        assert!(sink.child_frames.is_empty());
+        assert_eq!(sink.fatal_sink_error, Some(SinkError::Closed));
+        assert_eq!(sink.stats.occurrence_count, 0);
+        assert_eq!(writer.emitted_batches, 0);
     }
 }

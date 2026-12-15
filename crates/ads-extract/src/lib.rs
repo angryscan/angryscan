@@ -27,7 +27,7 @@ pub mod zip;
 
 pub use archive::{
     Bzip2Extractor, GzipExtractor, QuotaLimitedReader, QuotaTripwire, TarExtractor, ZipExtractor,
-    ZstdExtractor, extract_recursive,
+    ZstdExtractor, extract_recursive, extract_recursive_with_observer,
 };
 pub use context::{CancelToken, CpuThreadLimiter, CpuThreadPermit, ExtractContext};
 pub use contracts::{
@@ -48,9 +48,9 @@ pub use ooxml::{DocxExtractor, PptxExtractor, SharedStringTable, XlsxExtractor};
 pub use pdf::PdfFastExtractor;
 pub use registry::{
     AttemptObserver, CandidateMatch, ExtractorRegistry, NoopAttemptObserver,
-    SupervisorAttemptObserver,
+    SharedSupervisorAttemptObserver, SupervisorAttemptObserver,
 };
-pub use resolver::FormatLocatorResolver;
+pub use resolver::{FormatLocatorResolver, LocatorResolverDelegate};
 pub use rewriter::{
     CsvFormatRewriter, DocxFormatRewriter, XlsxFormatRewriter, default_mask_dispatcher,
     default_mask_dispatcher_with_governor, register_format_rewriters,

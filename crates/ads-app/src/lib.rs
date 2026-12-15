@@ -53,6 +53,10 @@ pub use ads_detect::{
     ScanProfile, UserRegexRule, UserSignature,
 };
 pub use ads_export::{ExportFormat, ExportGroupBy, StreamExportFormat, StreamingExportSink};
+pub use ads_extract::{
+    AttemptObserver, ExtractorRegistry, ExtractorTier, LocatorResolverDelegate,
+    NoopAttemptObserver, SharedSupervisorAttemptObserver,
+};
 pub use ads_flow::{FsDiscoveryConfig, STDIN_SOURCE_URI};
 pub use ads_mask::{MaskConfig, MaskStrategy};
 pub use ads_mem::{AntiBombLimits, MemoryProfile};

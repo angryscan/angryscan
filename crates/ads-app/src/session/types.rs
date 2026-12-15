@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use ads_detect::AnalyzerBackend;
 use ads_export::StreamExportFormat;
+use ads_extract::{AttemptObserver, ExtractorRegistry};
 use ads_flow::{DataSource, FsDiscoveryConfig, PipelineRunReport};
 use ads_mem::{AntiBombLimits, MemoryProfile};
 use ads_sink::{
@@ -178,6 +179,10 @@ pub struct StartScanOptions {
     pub analyzer_backends: Option<Vec<Arc<dyn AnalyzerBackend>>>,
     /// Optional per-scan override for external [`CustomValidator`] (`None` inherits from workspace).
     pub custom_validator: Option<Arc<dyn CustomValidator + Send + Sync>>,
+    /// Optional per-scan override for [`ExtractorRegistry`] (`None` inherits from workspace or built-ins).
+    pub extractor_registry: Option<Arc<ExtractorRegistry>>,
+    /// Optional per-scan override for [`AttemptObserver`] (`None` inherits from workspace).
+    pub attempt_observer: Option<Arc<dyn AttemptObserver + Send + Sync>>,
 }
 
 impl Default for StartScanOptions {
@@ -200,6 +205,8 @@ impl Default for StartScanOptions {
             event_tick_interval: DEFAULT_EVENT_TICK_INTERVAL,
             analyzer_backends: None,
             custom_validator: None,
+            extractor_registry: None,
+            attempt_observer: None,
         }
     }
 }
@@ -230,6 +237,8 @@ impl fmt::Debug for StartScanOptions {
                 &self.analyzer_backends.as_ref().map(Vec::len),
             )
             .field("has_custom_validator", &self.custom_validator.is_some())
+            .field("has_extractor_registry", &self.extractor_registry.is_some())
+            .field("has_attempt_observer", &self.attempt_observer.is_some())
             .finish()
     }
 }
@@ -262,6 +271,10 @@ pub struct ResumeScanOptions {
     pub analyzer_backends: Option<Vec<Arc<dyn AnalyzerBackend>>>,
     /// Optional per-scan override for external [`CustomValidator`] (`None` inherits from workspace).
     pub custom_validator: Option<Arc<dyn CustomValidator + Send + Sync>>,
+    /// Optional per-scan override for [`ExtractorRegistry`] (`None` inherits from workspace or built-ins).
+    pub extractor_registry: Option<Arc<ExtractorRegistry>>,
+    /// Optional per-scan override for [`AttemptObserver`] (`None` inherits from workspace).
+    pub attempt_observer: Option<Arc<dyn AttemptObserver + Send + Sync>>,
 }
 
 impl Default for ResumeScanOptions {
@@ -280,6 +293,8 @@ impl Default for ResumeScanOptions {
             event_tick_interval: DEFAULT_EVENT_TICK_INTERVAL,
             analyzer_backends: None,
             custom_validator: None,
+            extractor_registry: None,
+            attempt_observer: None,
         }
     }
 }
@@ -303,6 +318,8 @@ impl fmt::Debug for ResumeScanOptions {
                 &self.analyzer_backends.as_ref().map(Vec::len),
             )
             .field("has_custom_validator", &self.custom_validator.is_some())
+            .field("has_extractor_registry", &self.extractor_registry.is_some())
+            .field("has_attempt_observer", &self.attempt_observer.is_some())
             .finish()
     }
 }
