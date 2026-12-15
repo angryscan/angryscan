@@ -115,10 +115,7 @@ pub(super) unsafe fn read_bytes<'a>(ptr: *const u8, len: usize) -> Result<&'a [u
 }
 
 #[allow(unsafe_code)]
-pub(super) unsafe fn read_required_str<'a>(
-    ptr: *const c_char,
-    len: usize,
-) -> Result<&'a str, i32> {
+pub(super) unsafe fn read_required_str<'a>(ptr: *const c_char, len: usize) -> Result<&'a str, i32> {
     if len == 0 {
         return Ok("");
     }

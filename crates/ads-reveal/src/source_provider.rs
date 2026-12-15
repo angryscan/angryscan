@@ -248,8 +248,10 @@ impl SourceLocatorProvider for LocalFileSourceProvider {
             return Err(SourceProviderError::UnsupportedLocator);
         };
 
-        let canonical = fs::canonicalize(&path).map_err(|e| SourceProviderError::Io(e.to_string()))?;
-        let mut file = File::open(&canonical).map_err(|e| SourceProviderError::Io(e.to_string()))?;
+        let canonical =
+            fs::canonicalize(&path).map_err(|e| SourceProviderError::Io(e.to_string()))?;
+        let mut file =
+            File::open(&canonical).map_err(|e| SourceProviderError::Io(e.to_string()))?;
         let file_len = file
             .metadata()
             .map_err(|e| SourceProviderError::Io(e.to_string()))?
@@ -300,8 +302,10 @@ impl SourceLocatorProvider for LocalFileSourceProvider {
         let Some(path) = parse_file_uri_to_path(uri) else {
             return Ok(None);
         };
-        let canonical = fs::canonicalize(&path).map_err(|e| SourceProviderError::Io(e.to_string()))?;
-        let mut file = File::open(&canonical).map_err(|e| SourceProviderError::Io(e.to_string()))?;
+        let canonical =
+            fs::canonicalize(&path).map_err(|e| SourceProviderError::Io(e.to_string()))?;
+        let mut file =
+            File::open(&canonical).map_err(|e| SourceProviderError::Io(e.to_string()))?;
         let file_len = file
             .metadata()
             .map_err(|e| SourceProviderError::Io(e.to_string()))?
@@ -323,7 +327,8 @@ impl SourceLocatorProvider for LocalFileSourceProvider {
         let Some(path) = parse_file_uri_to_path(uri) else {
             return Ok(None);
         };
-        let canonical = fs::canonicalize(&path).map_err(|e| SourceProviderError::Io(e.to_string()))?;
+        let canonical =
+            fs::canonicalize(&path).map_err(|e| SourceProviderError::Io(e.to_string()))?;
         let meta = fs::metadata(&canonical).map_err(|e| SourceProviderError::Io(e.to_string()))?;
         Ok(Some(meta.len()))
     }
@@ -463,13 +468,9 @@ pub(crate) fn resolve_span_bounds_in_slice(
     }
 }
 
-pub(crate) fn enrich_metadata_from_locator(
-    meta: &mut ResolvedContextMeta,
-    locator: &Locator,
-) {
-    if let Some(
-        LocatorSegment::DbRecord { column, .. } | LocatorSegment::DbCell { column, .. },
-    ) = locator.segments.last()
+pub(crate) fn enrich_metadata_from_locator(meta: &mut ResolvedContextMeta, locator: &Locator) {
+    if let Some(LocatorSegment::DbRecord { column, .. } | LocatorSegment::DbCell { column, .. }) =
+        locator.segments.last()
         && meta.column_name.is_none()
     {
         meta.column_name = Some(column.clone());

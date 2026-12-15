@@ -189,8 +189,10 @@ pub trait CandidateBackend: Send + Sync {
     fn claim_rule(&self, rule: CandidateRule<'_>) -> bool;
 
     /// Compiles the claimed `rules` slice into a thread-safe [`CandidateProgram`].
-    fn compile(&self, rules: &[CandidateRule<'_>])
-    -> Result<Box<dyn CandidateProgram>, DetectError>;
+    fn compile(
+        &self,
+        rules: &[CandidateRule<'_>],
+    ) -> Result<Box<dyn CandidateProgram>, DetectError>;
 }
 
 /// External span-level signal emitted by an [`AnalyzerBackend`] (e.g., NER or ML analyzer).

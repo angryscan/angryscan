@@ -638,10 +638,7 @@ pub(crate) fn validate_profile_config(
         }
         if !seen_keys.insert(rule.key.as_str()) {
             return Err(ConfigError::InvalidConfig {
-                reason: format!(
-                    "duplicate or colliding user regex key '{}'",
-                    rule.key
-                ),
+                reason: format!("duplicate or colliding user regex key '{}'", rule.key),
             });
         }
         if rule.mask_default.mask_char == '\0' || rule.mask_default.mask_char.is_control() {

@@ -132,8 +132,16 @@ impl DiscoverCallbacksOps for FfiDiscoverCallbacks<'_> {
         let (uri_ptr, uri_len) = str_to_c(uri);
         let (msg_ptr, msg_len) = str_to_c(message);
         // SAFETY: `uri_ptr` and `msg_ptr` remain valid during `on_err`.
-        let status =
-            unsafe { on_err(self.raw.ctx, uri_ptr, uri_len, error_kind_code, msg_ptr, msg_len) };
+        let status = unsafe {
+            on_err(
+                self.raw.ctx,
+                uri_ptr,
+                uri_len,
+                error_kind_code,
+                msg_ptr,
+                msg_len,
+            )
+        };
         if status == ADS_OK {
             Ok(())
         } else {
@@ -198,8 +206,7 @@ unsafe extern "C" fn connector_open_object<T: ConnectorPlugin>(
             return ADS_ERR_INVALID_ARGUMENT;
         };
         // SAFETY: Caller guarantees `opaque_key_utf8`/`opaque_key_len` validity.
-        let Ok(opaque_key) = (unsafe { read_required_str(opaque_key_utf8, opaque_key_len) })
-        else {
+        let Ok(opaque_key) = (unsafe { read_required_str(opaque_key_utf8, opaque_key_len) }) else {
             return ADS_ERR_INVALID_ARGUMENT;
         };
         // SAFETY: `state` was created by `plugin_init_trampoline::<T>`.
@@ -378,9 +385,7 @@ unsafe extern "C" fn connector_fetch_locator_slice<T: ConnectorPlugin>(
             &mut []
         } else {
             // SAFETY: `raw_buf.ptr` is non-null and writable for `raw_buf.cap` possibly-uninitialized bytes.
-            unsafe {
-                slice::from_raw_parts_mut(raw_buf.ptr.cast::<MaybeUninit<u8>>(), raw_buf.cap)
-            }
+            unsafe { slice::from_raw_parts_mut(raw_buf.ptr.cast::<MaybeUninit<u8>>(), raw_buf.cap) }
         };
 
         // SAFETY: `state` was created by `plugin_init_trampoline::<T>`.

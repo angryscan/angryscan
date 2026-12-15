@@ -149,7 +149,8 @@ impl<'a> HostContext<'a> {
 pub struct HostAllocator<'a> {
     host: &'a AdsHostApiV1,
     alloc_fn: unsafe extern "C" fn(host_ctx: *mut c_void, size: usize, align: usize) -> *mut c_void,
-    free_fn: unsafe extern "C" fn(host_ctx: *mut c_void, ptr: *mut c_void, size: usize, align: usize),
+    free_fn:
+        unsafe extern "C" fn(host_ctx: *mut c_void, ptr: *mut c_void, size: usize, align: usize),
 }
 
 impl fmt::Debug for HostAllocator<'_> {
@@ -230,7 +231,8 @@ impl<'a> HostAllocator<'a> {
 /// RAII-managed host allocation backed by `ads_host_api_v1_t.alloc`/`free`.
 pub struct HostBuffer<'a> {
     host_ctx: *mut c_void,
-    free_fn: unsafe extern "C" fn(host_ctx: *mut c_void, ptr: *mut c_void, size: usize, align: usize),
+    free_fn:
+        unsafe extern "C" fn(host_ctx: *mut c_void, ptr: *mut c_void, size: usize, align: usize),
     ptr: NonNull<u8>,
     len: usize,
     align: usize,

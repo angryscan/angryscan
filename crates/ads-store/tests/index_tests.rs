@@ -2275,9 +2275,7 @@ fn dir_registry_strips_query_and_fragment_for_non_file_uris_only() {
 
     assert_eq!(reg.get(file_dir).expect("file dir").full_path, "/tmp");
     assert_eq!(
-        reg.get(file_nested_dir)
-            .expect("file nested dir")
-            .full_path,
+        reg.get(file_nested_dir).expect("file nested dir").full_path,
         "/tmp/a?b#c"
     );
     assert!(reg.find_by_path("/tmp/a?b#c").is_some());

@@ -2342,9 +2342,9 @@ fn pipeline_propagates_analyzer_backends_and_faults_across_extract_and_striping(
 
 #[test]
 fn pipeline_batches_custom_validator_and_persists_fault_summary_to_scan_store() {
-    use std::sync::Mutex;
     use ads_store::{DetectorManifestEntry, ScanStore};
     use ads_validate::{CustomValidator, Verdict};
+    use std::sync::Mutex;
 
     type RecordedBatchCall = (String, String, Vec<Vec<u8>>);
 
@@ -2475,13 +2475,8 @@ fn pipeline_batches_custom_validator_and_persists_fault_summary_to_scan_store() 
             trigger: ads_store::ScanTrigger::default(),
         };
         Arc::new(
-            ScanStore::create_with_telemetry(
-                dir,
-                cfg,
-                Arc::clone(governor),
-                Arc::clone(telemetry),
-            )
-            .unwrap(),
+            ScanStore::create_with_telemetry(dir, cfg, Arc::clone(governor), Arc::clone(telemetry))
+                .unwrap(),
         )
     }
 
@@ -2518,24 +2513,27 @@ fn pipeline_batches_custom_validator_and_persists_fault_summary_to_scan_store() 
         let store = make_store(&store_dir, &plan, &governor, &telemetry);
 
         let source = FsDataSource::new(FsDiscoveryConfig::new(vec![data_dir])).unwrap();
-        let report = ScanPipeline::new(PipelineConfig {
-            io_threads: 1,
-            cpu_threads: 1,
-            master_key: [7u8; 32],
-            plan_fingerprint: [0x22; 32],
-            custom_validator: Some(Arc::clone(&validator) as Arc<dyn CustomValidator + Send + Sync>),
-            ..PipelineConfig::default()
-        })
-        .run(
-            &source,
-            Arc::clone(&plan),
-            Arc::new(ExtractorRegistry::with_builtin_extractors()),
-            governor,
-            Arc::clone(&store) as Arc<dyn ResultSink>,
-            telemetry,
-            Arc::new(AtomicBool::new(false)),
-        )
-        .unwrap();
+        let report =
+            ScanPipeline::new(PipelineConfig {
+                io_threads: 1,
+                cpu_threads: 1,
+                master_key: [7u8; 32],
+                plan_fingerprint: [0x22; 32],
+                custom_validator: Some(
+                    Arc::clone(&validator) as Arc<dyn CustomValidator + Send + Sync>
+                ),
+                ..PipelineConfig::default()
+            })
+            .run(
+                &source,
+                Arc::clone(&plan),
+                Arc::new(ExtractorRegistry::with_builtin_extractors()),
+                governor,
+                Arc::clone(&store) as Arc<dyn ResultSink>,
+                telemetry,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap();
 
         assert_eq!(report.objects_processed, 1);
         assert_eq!(report.findings_emitted, 4);
@@ -2626,10 +2624,7 @@ fn pipeline_batches_custom_validator_and_persists_fault_summary_to_scan_store() 
                 Ok(())
             }
 
-            fn open(
-                &self,
-                _object: &DiscoveredObject,
-            ) -> Result<OpenedObject, DataSourceError> {
+            fn open(&self, _object: &DiscoveredObject) -> Result<OpenedObject, DataSourceError> {
                 Ok(OpenedObject::RecordStream(Box::new(OneRecordReader(false))))
             }
         }
@@ -2654,24 +2649,27 @@ fn pipeline_batches_custom_validator_and_persists_fault_summary_to_scan_store() 
         let telemetry = Arc::new(ads_sink::TelemetryTracker::new());
         let store = make_store(&store_dir, &plan, &governor, &telemetry);
 
-        let report = ScanPipeline::new(PipelineConfig {
-            io_threads: 1,
-            cpu_threads: 1,
-            master_key: [7u8; 32],
-            plan_fingerprint: [0x22; 32],
-            custom_validator: Some(Arc::clone(&validator) as Arc<dyn CustomValidator + Send + Sync>),
-            ..PipelineConfig::default()
-        })
-        .run(
-            &OneRecordSource,
-            Arc::clone(&plan),
-            Arc::new(ExtractorRegistry::with_builtin_extractors()),
-            governor,
-            Arc::clone(&store) as Arc<dyn ResultSink>,
-            telemetry,
-            Arc::new(AtomicBool::new(false)),
-        )
-        .unwrap();
+        let report =
+            ScanPipeline::new(PipelineConfig {
+                io_threads: 1,
+                cpu_threads: 1,
+                master_key: [7u8; 32],
+                plan_fingerprint: [0x22; 32],
+                custom_validator: Some(
+                    Arc::clone(&validator) as Arc<dyn CustomValidator + Send + Sync>
+                ),
+                ..PipelineConfig::default()
+            })
+            .run(
+                &OneRecordSource,
+                Arc::clone(&plan),
+                Arc::new(ExtractorRegistry::with_builtin_extractors()),
+                governor,
+                Arc::clone(&store) as Arc<dyn ResultSink>,
+                telemetry,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap();
 
         assert_eq!(report.objects_processed, 1);
         assert_eq!(report.findings_emitted, 2);
@@ -2723,26 +2721,29 @@ fn pipeline_batches_custom_validator_and_persists_fault_summary_to_scan_store() 
         let store = make_store(&store_dir, &plan, &governor, &telemetry);
 
         let source = FsDataSource::new(FsDiscoveryConfig::new(vec![data_dir])).unwrap();
-        let report = ScanPipeline::new(PipelineConfig {
-            io_threads: 1,
-            cpu_threads: 2,
-            stripe_split_threshold_bytes: 2048,
-            stripe_size_bytes: 1024,
-            master_key: [7u8; 32],
-            plan_fingerprint: [0x22; 32],
-            custom_validator: Some(Arc::clone(&validator) as Arc<dyn CustomValidator + Send + Sync>),
-            ..PipelineConfig::default()
-        })
-        .run(
-            &source,
-            Arc::clone(&plan),
-            Arc::new(ExtractorRegistry::with_builtin_extractors()),
-            governor,
-            Arc::clone(&store) as Arc<dyn ResultSink>,
-            telemetry,
-            Arc::new(AtomicBool::new(false)),
-        )
-        .unwrap();
+        let report =
+            ScanPipeline::new(PipelineConfig {
+                io_threads: 1,
+                cpu_threads: 2,
+                stripe_split_threshold_bytes: 2048,
+                stripe_size_bytes: 1024,
+                master_key: [7u8; 32],
+                plan_fingerprint: [0x22; 32],
+                custom_validator: Some(
+                    Arc::clone(&validator) as Arc<dyn CustomValidator + Send + Sync>
+                ),
+                ..PipelineConfig::default()
+            })
+            .run(
+                &source,
+                Arc::clone(&plan),
+                Arc::new(ExtractorRegistry::with_builtin_extractors()),
+                governor,
+                Arc::clone(&store) as Arc<dyn ResultSink>,
+                telemetry,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap();
 
         assert_eq!(report.objects_processed, 1);
         assert_eq!(report.findings_emitted, 2);
@@ -2969,7 +2970,11 @@ fn multithreaded_pipeline_attempt_observer_and_depth1_rollback_respect_findings_
     let pad = "filler ".repeat(12_000);
     let mut zip_writer = ZipWriter::new(Cursor::new(Vec::new()));
     zip_writer
-        .write_deflated_bytes("01_first.txt", None, format!("{sibling1_body}\n{pad}").as_bytes())
+        .write_deflated_bytes(
+            "01_first.txt",
+            None,
+            format!("{sibling1_body}\n{pad}").as_bytes(),
+        )
         .unwrap();
     zip_writer
         .write_deflated_bytes("02_second.pdf", None, b"%PDF-1.7\n%nested-escalate")
@@ -3471,7 +3476,9 @@ fn record_stream_next_row_batch_isolates_rows_sets_format_and_fills_db_record_by
             unreachable!("next_row_batch must be used instead of next_batch")
         }
 
-        fn next_row_batch(&mut self) -> Result<Option<Vec<Vec<OwnedRecordField>>>, DataSourceError> {
+        fn next_row_batch(
+            &mut self,
+        ) -> Result<Option<Vec<Vec<OwnedRecordField>>>, DataSourceError> {
             Ok(self.batches.next())
         }
     }

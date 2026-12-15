@@ -23,7 +23,6 @@ use crate::contracts::{
     ScanProfile, Scratch, UserSignature, WindowScanOutput, WindowSlice,
 };
 use crate::error::{ADS_SCRATCH_MIN_BYTES, DetectError, ScratchBudget};
-use crate::rust_backend::compile_engine_program;
 use crate::plan_common::{
     ChainEvalOutcome, CustomBatchScratch, FaultTracker, PhaseCandidate, RecordPhaseBuffers,
     RecordScanDriver, ResolvedPlanInputs, bill_bytes, build_plan_inputs,
@@ -34,6 +33,7 @@ use crate::plan_common::{
 use crate::resolver::{
     Candidate, StreamCandidate, resolve_closed_components_before, resolve_conflicts, spans_overlap,
 };
+use crate::rust_backend::compile_engine_program;
 use crate::scorer::{
     ContextScorer, NormalizedFieldName, active_threshold, compute_full_cell_llr, confidence_to_bp,
     sigmoid,
@@ -145,7 +145,8 @@ impl DetectionPlan {
         inputs: ResolvedPlanInputs,
         backends: &[Arc<dyn CandidateBackend>],
     ) -> Result<Self, DetectError> {
-        let mut ext_buckets: Vec<Vec<(usize, CandidateRule<'_>)>> = vec![Vec::new(); backends.len()];
+        let mut ext_buckets: Vec<Vec<(usize, CandidateRule<'_>)>> =
+            vec![Vec::new(); backends.len()];
         let mut rust_rules: Vec<CandidateRule<'_>> = Vec::new();
         let mut rust_rule_to_plan: Vec<usize> = Vec::new();
 
@@ -1342,9 +1343,7 @@ fn scan_backends_for_window(
     bill_with_idle_ctx_buf(budget, peak_bytes, ctx_lower_buf, used_without_ctx)?;
 
     Ok((
-        engine_scratch
-            .current_used_bytes()
-            .saturating_add(ext_live),
+        engine_scratch.current_used_bytes().saturating_add(ext_live),
         true,
     ))
 }
@@ -1449,12 +1448,7 @@ fn collect_window_text_candidates(
         if !contains_match_start(&win_ctx, item.sig.start, item.sig.end) {
             continue;
         }
-        push_standalone_window_candidate(
-            &eval,
-            item,
-            engine_live,
-            scratch,
-        )?;
+        push_standalone_window_candidate(&eval, item, engine_live, scratch)?;
     }
 
     if !scratch.custom_batch.requests.is_empty() {
@@ -1739,8 +1733,12 @@ impl RecordScanDriver for RustRecordDriver<'_> {
             is_cell: true,
             profile: self.profile,
         };
-        let mut active_signals =
-            prepare_active_signals(self.plan, self.external_signals, field.value, Some(field_idx));
+        let mut active_signals = prepare_active_signals(
+            self.plan,
+            self.external_signals,
+            field.value,
+            Some(field_idx),
+        );
 
         let raw_len = if use_merged {
             self.merged_candidates.len()
@@ -1835,8 +1833,7 @@ impl RecordScanDriver for RustRecordDriver<'_> {
         )?;
 
         for pending in &self.custom_batch.pending_candidates {
-            if let Some((strength, flags)) = finish_pending_candidate(pending, self.custom_batch)
-            {
+            if let Some((strength, flags)) = finish_pending_candidate(pending, self.custom_batch) {
                 let pc = &mut phase_bufs.phase_candidates[pending.phase_candidate_idx];
                 pc.candidate.strength = strength;
                 pc.candidate.flags = flags;

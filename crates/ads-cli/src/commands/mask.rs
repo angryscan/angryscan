@@ -466,8 +466,7 @@ fn print_mask_text(report: &MaskScanReport) {
         };
         println!(
             "  object={} status={status} replaced={replaced_count} remediation={} {display_target}{out_str}{detail_str}",
-            obj.object_id,
-            obj.remediation_recorded,
+            obj.object_id, obj.remediation_recorded,
         );
     }
 }

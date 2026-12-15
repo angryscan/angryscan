@@ -257,9 +257,11 @@ impl<'a> RevealContextService<'a> {
         let resolver = self.workspace.build_format_resolver();
         let service =
             CoreRevealContextService::new(Arc::clone(plan)).with_resolver(Box::new(resolver));
-        let effective_validator = options
-            .custom_validator
-            .or_else(|| self.workspace.custom_validator().map(|v| &**v as &dyn CustomValidator));
+        let effective_validator = options.custom_validator.or_else(|| {
+            self.workspace
+                .custom_validator()
+                .map(|v| &**v as &dyn CustomValidator)
+        });
         let effective_provider = options
             .source_provider
             .or_else(|| self.workspace.composite_source_provider());
@@ -275,6 +277,10 @@ impl<'a> RevealContextService<'a> {
             context_radius_chars: options.context_radius_chars,
             custom_validator: effective_validator,
         };
-        service.reveal_context_with_provider(&req, self.workspace.key_registry(), effective_provider)
+        service.reveal_context_with_provider(
+            &req,
+            self.workspace.key_registry(),
+            effective_provider,
+        )
     }
 }

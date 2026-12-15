@@ -307,7 +307,10 @@ impl OnDemandReveal {
                     return ObjectRevealOutcome::UnsupportedLocator;
                 };
                 if !request.locators.is_empty()
-                    && !request.locators.iter().all(|loc| provider.supports(uri, loc))
+                    && !request
+                        .locators
+                        .iter()
+                        .all(|loc| provider.supports(uri, loc))
                 {
                     return ObjectRevealOutcome::UnsupportedLocator;
                 }
@@ -316,7 +319,10 @@ impl OnDemandReveal {
 
             if let Some(provider) = options.source_provider {
                 if !request.locators.is_empty()
-                    && request.locators.iter().all(|loc| provider.supports(uri, loc))
+                    && request
+                        .locators
+                        .iter()
+                        .all(|loc| provider.supports(uri, loc))
                 {
                     return reveal_object_with_provider(
                         provider, uri, request, catalog, keys, options,
@@ -433,9 +439,7 @@ fn resolve_local_request_path<'a>(
     if !file_path.as_os_str().is_empty() {
         return Some(Cow::Borrowed(file_path));
     }
-    source_uri
-        .and_then(parse_file_uri_to_path)
-        .map(Cow::Owned)
+    source_uri.and_then(parse_file_uri_to_path).map(Cow::Owned)
 }
 
 enum ProviderVerifyOutcome {

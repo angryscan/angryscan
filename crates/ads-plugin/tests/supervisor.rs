@@ -279,7 +279,12 @@ fn plugin_validator_dispatcher_routes_active_and_disabled_faulted_plugins() {
     assert_eq!(verdicts_unknown, [Verdict::Unknown, Verdict::Unknown]);
 
     let mut verdicts_mismatch = [Verdict::Pass; 1];
-    cv.validate_batch("val.a", "corp.secret", &[b"OK-1", b"OK-2"], &mut verdicts_mismatch);
+    cv.validate_batch(
+        "val.a",
+        "corp.secret",
+        &[b"OK-1", b"OK-2"],
+        &mut verdicts_mismatch,
+    );
     assert_eq!(verdicts_mismatch, [Verdict::Unknown]);
     assert_eq!(a_calls.load(Ordering::SeqCst), 1);
 
@@ -309,16 +314,15 @@ fn plugin_validator_dispatcher_fault_summaries_and_drain() {
     let calls = Arc::new(AtomicUsize::new(0));
     let calls_cb = Arc::clone(&calls);
 
-    let mut dispatcher = PluginValidatorDispatcher::with_router(
-        move |plugin_id, _key, cands, _lease| {
+    let mut dispatcher =
+        PluginValidatorDispatcher::with_router(move |plugin_id, _key, cands, _lease| {
             calls_cb.fetch_add(1, Ordering::SeqCst);
             if plugin_id == "val.b" {
                 Err(SupervisorCallError::Timeout(String::from("ipc timeout")))
             } else {
                 Ok(vec![Verdict::Pass; cands.len()])
             }
-        },
-    );
+        });
     dispatcher.register_supervisor(sup_a, 2048);
     dispatcher.register_supervisor(sup_b, 2048);
 
@@ -345,8 +349,5 @@ fn plugin_validator_dispatcher_fault_summaries_and_drain() {
 
     // Second drain without new faults returns empty, while fault_summary remains intact.
     assert_eq!(dispatcher.drain_fault_summaries(), vec![]);
-    assert_eq!(
-        dispatcher.fault_summary("val.b").unwrap().fault_count,
-        1
-    );
+    assert_eq!(dispatcher.fault_summary("val.b").unwrap().fault_count, 1);
 }

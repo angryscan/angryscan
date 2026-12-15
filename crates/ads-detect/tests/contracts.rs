@@ -1695,7 +1695,10 @@ fn batched_custom_validator_handles_any_of_and_accounts_scratch_budget() {
         .iter()
         .find(|f| f.detector_key == "corp.anyof")
         .unwrap();
-    assert_eq!(f_any.validator_strength, ValidatorStrength::ChecksumOrCrypto);
+    assert_eq!(
+        f_any.validator_strength,
+        ValidatorStrength::ChecksumOrCrypto
+    );
     assert_eq!(f_any.flags, FindingFlags::EMPTY);
 
     let f_str = out

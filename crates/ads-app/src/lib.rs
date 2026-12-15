@@ -65,10 +65,10 @@ pub use ads_mask::{MaskConfig, MaskStrategy};
 pub use ads_mem::{AntiBombLimits, MemoryProfile};
 pub use ads_reveal::{
     CompositeSourceLocatorProvider, ContextDisplayMode, InMemoryKeystoreBackend, KeyLookup,
-    KeyProviderConfig, KeyProviderError, KeyProviderWarning, KeySource, KeyStore,
-    LedgerMasterKey, LocalFileSourceProvider, MaskOutcome, MaskWarning, OsKeystoreBackend,
-    RevealContextOutcome, RotateReport, SecretEntryMeta, SecretVaultError, SourceLocatorProvider,
-    SourceProviderError, SourceSlice, SpanVerifyStatus,
+    KeyProviderConfig, KeyProviderError, KeyProviderWarning, KeySource, KeyStore, LedgerMasterKey,
+    LocalFileSourceProvider, MaskOutcome, MaskWarning, OsKeystoreBackend, RevealContextOutcome,
+    RotateReport, SecretEntryMeta, SecretVaultError, SourceLocatorProvider, SourceProviderError,
+    SourceSlice, SpanVerifyStatus,
 };
 pub use ads_sink::{
     DiscoveryStats, FindingBatch, FindingRecord, ObjectScanSummary, ObjectStatus, ResultSink,

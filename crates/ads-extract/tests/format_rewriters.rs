@@ -4407,7 +4407,8 @@ fn csv_format_rewriter_masks_user_regex_without_pack() {
     );
 
     let dispatcher = default_mask_dispatcher();
-    let outcome = dispatcher.mask_single(&csv_path, &item, &catalog, &keys, &MaskOptions::default());
+    let outcome =
+        dispatcher.mask_single(&csv_path, &item, &catalog, &keys, &MaskOptions::default());
     assert!(
         matches!(
             outcome,

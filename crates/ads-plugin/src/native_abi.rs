@@ -583,13 +583,11 @@ pub struct AdsDiscoverCallbacksV1 {
     /// Opaque host callback context.
     pub ctx: *mut c_void,
     /// Emits a discovered object selected for scanning.
-    pub on_object: Option<
-        unsafe extern "C" fn(ctx: *mut c_void, obj: *const AdsDiscoveredObjectV1) -> i32,
-    >,
+    pub on_object:
+        Option<unsafe extern "C" fn(ctx: *mut c_void, obj: *const AdsDiscoveredObjectV1) -> i32>,
     /// Emits a pre-scan skipped item.
-    pub on_skipped: Option<
-        unsafe extern "C" fn(ctx: *mut c_void, bytes: u64, skip_reason_code: u32) -> i32,
-    >,
+    pub on_skipped:
+        Option<unsafe extern "C" fn(ctx: *mut c_void, bytes: u64, skip_reason_code: u32) -> i32>,
     /// Emits a non-fatal discovery error.
     pub on_error: Option<
         unsafe extern "C" fn(
@@ -635,10 +633,7 @@ pub struct AdsConnectorOpsV1 {
     pub struct_size: u32,
     /// Discovers objects or tables/collections in the external source.
     pub discover: Option<
-        unsafe extern "C" fn(
-            state: *mut c_void,
-            discover_cb: *const AdsDiscoverCallbacksV1,
-        ) -> i32,
+        unsafe extern "C" fn(state: *mut c_void, discover_cb: *const AdsDiscoverCallbacksV1) -> i32,
     >,
     /// Opens an object by `opaque_key` in the requested `mode` (`ADS_CONNECTOR_OPEN_*`).
     pub open_object: Option<
@@ -689,9 +684,8 @@ pub struct AdsExportSinkV1 {
     /// Opaque host sink context.
     pub sink_ctx: *mut c_void,
     /// Writes encoded export bytes to the host output stream.
-    pub write: Option<
-        unsafe extern "C" fn(sink_ctx: *mut c_void, ptr: *const u8, len: usize) -> i32,
-    >,
+    pub write:
+        Option<unsafe extern "C" fn(sink_ctx: *mut c_void, ptr: *const u8, len: usize) -> i32>,
     /// Flushes buffered output on the host stream.
     pub flush: Option<unsafe extern "C" fn(sink_ctx: *mut c_void) -> i32>,
 }
@@ -1179,11 +1173,7 @@ unsafe fn read_ops_vtable<T: Copy>(
     Ok(unsafe { ptr::read_unaligned(ops_ptr.cast::<T>()) })
 }
 
-const fn require_op(
-    present: bool,
-    component: &'static str,
-    min: u32,
-) -> Result<(), PluginError> {
+const fn require_op(present: bool, component: &'static str, min: u32) -> Result<(), PluginError> {
     if present {
         Ok(())
     } else {

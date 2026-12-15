@@ -13,9 +13,7 @@ use super::{
     StaticVtable, bytes_to_c, err_status, opt_str_to_c, read_bytes, read_optional_str,
     read_sized_struct, segment_to_c, str_to_c, u32_size_of,
 };
-use crate::error::{
-    ADS_ERR_INTERNAL_PANIC, ADS_ERR_INVALID_ARGUMENT, ADS_OK, SdkError, SdkResult,
-};
+use crate::error::{ADS_ERR_INTERNAL_PANIC, ADS_ERR_INVALID_ARGUMENT, ADS_OK, SdkError, SdkResult};
 use crate::host::HostContext;
 use crate::traits::{
     ChildStream, ChildStreamOps, ExtractorPlugin, ExtractorSink, ExtractorSinkOps, ExtractorSource,
@@ -356,7 +354,9 @@ impl ExtractorSinkOps for FfiExtractorSink<'_> {
                 "ads_child_stream_v1_t struct_size too small",
             ));
         }
-        Ok(ChildStream::new(Box::new(FfiChildStream { raw: out_child })))
+        Ok(ChildStream::new(Box::new(FfiChildStream {
+            raw: out_child,
+        })))
     }
 
     #[allow(unsafe_code)]
@@ -425,8 +425,7 @@ impl ExtractorSinkOps for FfiExtractorSink<'_> {
         };
         let (detail_ptr, detail_len) = str_to_c(detail);
         // SAFETY: `detail_ptr`/`detail_len` remain valid for `escalate_fn`.
-        let status =
-            unsafe { escalate_fn(self.raw.sink_ctx, reason_code, detail_ptr, detail_len) };
+        let status = unsafe { escalate_fn(self.raw.sink_ctx, reason_code, detail_ptr, detail_len) };
         if status == ADS_OK {
             Ok(())
         } else {

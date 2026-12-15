@@ -2755,10 +2755,12 @@ fn reveal_postgres_uri_via_source_locator_provider_and_pcre2_rejection() {
 
         fn supports(&self, uri: &str, locator: &Locator) -> bool {
             uri == self.uri
-                && locator
-                    .segments
-                    .iter()
-                    .any(|s| matches!(s, LocatorSegment::DbRecord { .. } | LocatorSegment::FileByteRange { .. }))
+                && locator.segments.iter().any(|s| {
+                    matches!(
+                        s,
+                        LocatorSegment::DbRecord { .. } | LocatorSegment::FileByteRange { .. }
+                    )
+                })
         }
 
         fn read_locator_slice(
@@ -3687,9 +3689,11 @@ fn utf16_slice_with_odd_base_offset_verifies_boundary_and_decodes_context_cleanl
             }
             let start = usize::try_from(self.base_offset).unwrap();
             let end = self.slice_end.min(self.full_bytes.len());
-            Ok(SourceSlice::from_bytes(self.full_bytes[start..end].to_vec())
-                .with_base_offset(self.base_offset)
-                .with_total_len(self.full_bytes.len() as u64))
+            Ok(
+                SourceSlice::from_bytes(self.full_bytes[start..end].to_vec())
+                    .with_base_offset(self.base_offset)
+                    .with_total_len(self.full_bytes.len() as u64),
+            )
         }
 
         fn read_at(
@@ -3788,8 +3792,13 @@ fn utf16_slice_with_odd_base_offset_verifies_boundary_and_decodes_context_cleanl
         slice_end: ok_bytes.len() - 3,
     };
 
-    let mut resolve_req =
-        ResolveLocatorRequest::new(Path::new(""), &ok_loc, &det.key, *key.key_id(), expected_hmac);
+    let mut resolve_req = ResolveLocatorRequest::new(
+        Path::new(""),
+        &ok_loc,
+        &det.key,
+        *key.key_id(),
+        expected_hmac,
+    );
     resolve_req.source_uri = Some(ok_uri);
     resolve_req.source_provider = Some(&ok_provider);
     match FlatFileLocatorResolver.resolve(&resolve_req, &catalog, &key) {
@@ -3806,7 +3815,8 @@ fn utf16_slice_with_odd_base_offset_verifies_boundary_and_decodes_context_cleanl
                 span.context_window.as_str()
             );
             assert!(
-                span.context_window.contains("bravo card 4276 3800 1234 5679"),
+                span.context_window
+                    .contains("bravo card 4276 3800 1234 5679"),
                 "expected clean decoded UTF-16 prefix in context_window, got: {:?}",
                 span.context_window.as_str()
             );

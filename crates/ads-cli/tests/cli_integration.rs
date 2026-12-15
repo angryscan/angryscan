@@ -2475,14 +2475,8 @@ fn cli_reveal_and_mask_handle_mixed_file_and_postgres_scan_without_invalid_file_
     let key = ws.active_key();
     let key_id = *key.key_id();
     let plan = ws.plan();
-    let det_id = plan
-        .find_detector("card.pan")
-        .unwrap_or(DetectorId(0));
-    let hmac = key.compute_value_hmac(
-        "card.pan",
-        NORMALIZER_VERSION_V1,
-        b"4276380012345679",
-    );
+    let det_id = plan.find_detector("card.pan").unwrap_or(DetectorId(0));
+    let hmac = key.compute_value_hmac("card.pan", NORMALIZER_VERSION_V1, b"4276380012345679");
 
     let a_uri = format!("file://{}", a_path.display());
     let a_start = a_text.find("4276 3800 1234 5679").unwrap() as u64;
@@ -2564,7 +2558,11 @@ fn cli_reveal_and_mask_handle_mixed_file_and_postgres_scan_without_invalid_file_
         ),
     );
     writer
-        .emit_batch(FindingBatch::new(vec![f1, f2a, f2b], vec![s1, s2], Vec::new()))
+        .emit_batch(FindingBatch::new(
+            vec![f1, f2a, f2b],
+            vec![s1, s2],
+            Vec::new(),
+        ))
         .unwrap();
     writer.flush().unwrap();
     store

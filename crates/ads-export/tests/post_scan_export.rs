@@ -2188,7 +2188,10 @@ fn extensible_post_scan_exporter_registry_and_stage_b_helpers_zero_hmac() {
     };
 
     let selector = ExportFormatSelector::parse_or_plugin("parquet");
-    assert_eq!(selector, ExportFormatSelector::Plugin(String::from("parquet")));
+    assert_eq!(
+        selector,
+        ExportFormatSelector::Plugin(String::from("parquet"))
+    );
 
     let mut buf = Vec::new();
     registry

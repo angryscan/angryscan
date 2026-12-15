@@ -1553,15 +1553,9 @@ fn shared_supervisor_observer_and_extract_recursive_isolate_depth1_rollback() {
     let mut input = ExtractInput::from_slice(&zip_bytes);
     let mut sink = ChildScopedRecordingSink::default();
 
-    let route = extract_recursive_with_observer(
-        &registry,
-        &probe,
-        &mut input,
-        &ctx,
-        &mut sink,
-        &composite,
-    )
-    .expect("recursive extraction with depth=1 escalation completes");
+    let route =
+        extract_recursive_with_observer(&registry, &probe, &mut input, &ctx, &mut sink, &composite)
+            .expect("recursive extraction with depth=1 escalation completes");
 
     assert!(route.is_completed(), "expected Completed, got {route:?}");
     assert_eq!(sink.root_discard_calls, 0);

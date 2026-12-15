@@ -500,12 +500,8 @@ mod tests {
     fn empty_user_regexes_preserves_exact_m2_5a_fingerprint_bytes() {
         let profile = ScanProfileConfig::default();
         let options = plan_options_from_profile(&profile);
-        let plan = DetectionPlan::from_sources_with_options(
-            Vec::new(),
-            &BTreeSet::new(),
-            &options,
-        )
-        .expect("empty plan");
+        let plan = DetectionPlan::from_sources_with_options(Vec::new(), &BTreeSet::new(), &options)
+            .expect("empty plan");
 
         let actual = compute_profile_plan_fingerprint(&plan, &options, &profile);
 

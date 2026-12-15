@@ -249,7 +249,15 @@ pub(crate) fn resolve_segments_recursive(
     }
 
     if let Some(LocatorSegment::ArchiveEntry { path }) = segments.first() {
-        return resolve_archive_entry_step(&source, name_hint, path, segments, archive_chain, ctx, env);
+        return resolve_archive_entry_step(
+            &source,
+            name_hint,
+            path,
+            segments,
+            archive_chain,
+            ctx,
+            env,
+        );
     }
 
     resolve_leaf_segments(source, name_hint, segments, archive_path, ctx, env)
@@ -292,7 +300,9 @@ fn resolve_archive_entry_step(
                 Ok(None) => Err(ExtractError::Corrupt(format!(
                     "PDF embedded file not found: {entry_path}"
                 ))),
-                Err(PdfFail::Escalate(r)) => Err(ExtractError::Corrupt(format!("PDF error: {r:?}"))),
+                Err(PdfFail::Escalate(r)) => {
+                    Err(ExtractError::Corrupt(format!("PDF error: {r:?}")))
+                }
                 Err(PdfFail::Hard(e)) => Err(e),
             }
         }
@@ -507,8 +517,7 @@ fn resolve_zip_or_office_step(
     ctx: &ExtractContext<'_>,
     env: ResolveEnv<'_>,
 ) -> ResolveOutcome {
-    let archive = match ZipArchive::open_with_cancel(Arc::clone(source), quota.limits, ctx.cancel)
-    {
+    let archive = match ZipArchive::open_with_cancel(Arc::clone(source), quota.limits, ctx.cancel) {
         Ok(a) => a,
         Err(e) => {
             if !matches!(e, ExtractError::Cancelled | ExtractError::Quota(_))

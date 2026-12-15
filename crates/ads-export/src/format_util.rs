@@ -387,13 +387,7 @@ fn format_segment(segment: &LocatorSegment) -> String {
             row_locator,
             column,
             byte_range,
-        } => format_db_record_label(
-            schema.as_deref(),
-            table,
-            row_locator,
-            column,
-            *byte_range,
-        ),
+        } => format_db_record_label(schema.as_deref(), table, row_locator, column, *byte_range),
     }
 }
 
@@ -459,13 +453,7 @@ pub fn locator_to_sarif_location(locator: &Locator) -> SarifLocation {
                 column,
                 byte_range,
             } => (
-                format_db_record_label(
-                    schema.as_deref(),
-                    table,
-                    row_locator,
-                    column,
-                    *byte_range,
-                ),
+                format_db_record_label(schema.as_deref(), table, row_locator, column, *byte_range),
                 "db-record",
             ),
         };

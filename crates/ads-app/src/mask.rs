@@ -689,9 +689,11 @@ fn execute_mask_batch(
         }
     };
 
-    let custom_validator = options
-        .custom_validator
-        .or_else(|| workspace.custom_validator().map(|v| &**v as &dyn CustomValidator));
+    let custom_validator = options.custom_validator.or_else(|| {
+        workspace
+            .custom_validator()
+            .map(|v| &**v as &dyn CustomValidator)
+    });
 
     let mask_opts = MaskOptions {
         object_flags,

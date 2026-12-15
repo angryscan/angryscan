@@ -203,8 +203,8 @@ mod tests {
         ws_opts.exporter_registry = Some(Arc::new(registry));
         ws_opts.pack_discovery.env_packs_dir_override = Some(None);
         ws_opts.pack_discovery.binary_packs_dir_override = Some(None);
-        let ws =
-            Workspace::open_with_keystore(ws_opts, Box::new(InMemoryKeystoreBackend::new())).unwrap();
+        let ws = Workspace::open_with_keystore(ws_opts, Box::new(InMemoryKeystoreBackend::new()))
+            .unwrap();
 
         let err = execute_export_in_workspace(&parsed.global, &args, &ws).unwrap_err();
         assert!(

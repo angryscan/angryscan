@@ -445,12 +445,8 @@ impl PluginValidatorDispatcher {
     }
 
     /// Registers a supervised validator plugin with its dedicated `quota_bytes` and callback.
-    pub fn register_plugin<F>(
-        &mut self,
-        supervisor: PluginSupervisor,
-        quota_bytes: u64,
-        invoke: F,
-    ) where
+    pub fn register_plugin<F>(&mut self, supervisor: PluginSupervisor, quota_bytes: u64, invoke: F)
+    where
         F: Fn(&str, &str, &[&[u8]], &BufferLease) -> Result<Vec<Verdict>, SupervisorCallError>
             + Send
             + Sync

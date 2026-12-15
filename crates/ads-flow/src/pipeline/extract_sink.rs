@@ -851,8 +851,7 @@ impl ChildAttemptFrame {
 
     fn ensure_spill(&mut self) -> Result<&mut ChildSpillFile, SinkError> {
         if self.spill.is_none() {
-            let file =
-                ChildSpillFile::create().map_err(|err| SinkError::Io(err.to_string()))?;
+            let file = ChildSpillFile::create().map_err(|err| SinkError::Io(err.to_string()))?;
             self.spill = Some(file);
         }
         Ok(self.spill.as_mut().expect("spill file created above"))
@@ -1125,9 +1124,14 @@ impl<'b> PipelineExtractSink<'_, 'b> {
         let source_uri = self.source_uri;
         let shared = self.shared;
         let mut target = self.stage_target();
-        if let Err(err) =
-            record_scan_output_for_fields(object_id, source_uri, fields, output, shared, &mut target)
-        {
+        if let Err(err) = record_scan_output_for_fields(
+            object_id,
+            source_uri,
+            fields,
+            output,
+            shared,
+            &mut target,
+        ) {
             self.fatal_sink_error = Some(err.clone());
             return Err(ExtractError::Sink(err));
         }
@@ -1436,9 +1440,7 @@ fn build_field_finding_segments(
         let f_end = u64::try_from(finding.end).unwrap_or(u64::MAX);
         let utf8_len_u64 = u64::try_from(field.value.len()).unwrap_or(u64::MAX);
         *byte_range = match *byte_range {
-            Some((base_start, base_end))
-                if base_end.saturating_sub(base_start) == utf8_len_u64 =>
-            {
+            Some((base_start, base_end)) if base_end.saturating_sub(base_start) == utf8_len_u64 => {
                 Some((
                     base_start.saturating_add(f_start),
                     base_start.saturating_add(f_end),

@@ -339,7 +339,11 @@ impl ConnectorPlugin for SampleConnector {
             content_sha256: None,
         })?;
         callbacks.emit_skipped(128, 2)?;
-        callbacks.emit_error("postgres://db.local/public/restricted", 4, "permission denied")?;
+        callbacks.emit_error(
+            "postgres://db.local/public/restricted",
+            4,
+            "permission denied",
+        )?;
         Ok(())
     }
 
@@ -495,16 +499,43 @@ export_native_plugin!(
 fn validates_all_six_exported_plugin_descriptors_v1_1() {
     let governor = governor_with_1mib_compute_scratch();
     let entries: [(
-        unsafe extern "C" fn(*const ads_plugin::native_abi::AdsHostApiV1, *mut AdsPluginDescriptorV1) -> i32,
+        unsafe extern "C" fn(
+            *const ads_plugin::native_abi::AdsHostApiV1,
+            *mut AdsPluginDescriptorV1,
+        ) -> i32,
         PluginKind,
         &str,
     ); 6] = [
-        (ads_plugin_entry_v1, PluginKind::Validator, "sdk.sample.validator"),
-        (test_analyzer_entry_v1, PluginKind::Analyzer, "sdk.sample.analyzer"),
-        (test_engine_entry_v1, PluginKind::Engine, "sdk.sample.engine"),
-        (test_extractor_entry_v1, PluginKind::Extractor, "sdk.sample.extractor"),
-        (test_connector_entry_v1, PluginKind::Connector, "sdk.sample.connector"),
-        (test_exporter_entry_v1, PluginKind::Exporter, "sdk.sample.exporter"),
+        (
+            ads_plugin_entry_v1,
+            PluginKind::Validator,
+            "sdk.sample.validator",
+        ),
+        (
+            test_analyzer_entry_v1,
+            PluginKind::Analyzer,
+            "sdk.sample.analyzer",
+        ),
+        (
+            test_engine_entry_v1,
+            PluginKind::Engine,
+            "sdk.sample.engine",
+        ),
+        (
+            test_extractor_entry_v1,
+            PluginKind::Extractor,
+            "sdk.sample.extractor",
+        ),
+        (
+            test_connector_entry_v1,
+            PluginKind::Connector,
+            "sdk.sample.connector",
+        ),
+        (
+            test_exporter_entry_v1,
+            PluginKind::Exporter,
+            "sdk.sample.exporter",
+        ),
     ];
 
     for (entry, kind, expected_id) in entries {
@@ -566,13 +597,17 @@ fn validator_loads_via_native_validator_plugin_and_validates_batch() {
     let verdicts = plugin
         .validate_batch("pii.test", &[b"OK:123", b"NOPE", b"UNKN"])
         .expect("validate_batch");
-    assert_eq!(verdicts, vec![Verdict::Pass, Verdict::Fail, Verdict::Unknown]);
+    assert_eq!(
+        verdicts,
+        vec![Verdict::Pass, Verdict::Fail, Verdict::Unknown]
+    );
     assert!(
         plugin
             .host()
             .logs()
             .iter()
-            .any(|(lvl, msg)| *lvl == LogLevel::Info.as_u32() && msg == "sample validator initialized")
+            .any(|(lvl, msg)| *lvl == LogLevel::Info.as_u32()
+                && msg == "sample validator initialized")
     );
     assert_eq!(plugin.host().allocated_bytes(), 0);
 }
@@ -595,7 +630,8 @@ fn analyzer_round_trip_and_free_findings() {
 
     let mut state = ptr::null_mut();
     #[allow(unsafe_code)]
-    let init_status = unsafe { desc.init.unwrap()(&raw const host_table, ptr::null(), 0, &raw mut state) };
+    let init_status =
+        unsafe { desc.init.unwrap()(&raw const host_table, ptr::null(), 0, &raw mut state) };
     assert_eq!(init_status, ADS_OK);
 
     let text = b"Hello Alice!";
@@ -614,7 +650,13 @@ fn analyzer_round_trip_and_free_findings() {
     let mut out_count: usize = 0;
     #[allow(unsafe_code)]
     let st = unsafe {
-        ops.analyze_batch.unwrap()(state, &raw const chunk, 1, &raw mut out_ptr, &raw mut out_count)
+        ops.analyze_batch.unwrap()(
+            state,
+            &raw const chunk,
+            1,
+            &raw mut out_ptr,
+            &raw mut out_count,
+        )
     };
     assert_eq!(st, ADS_OK);
     assert_eq!(out_count, 1);
@@ -655,14 +697,21 @@ fn engine_round_trip_including_buffer_too_small() {
 
     let mut state = ptr::null_mut();
     #[allow(unsafe_code)]
-    let init_status = unsafe { desc.init.unwrap()(&raw const host_table, ptr::null(), 0, &raw mut state) };
+    let init_status =
+        unsafe { desc.init.unwrap()(&raw const host_table, ptr::null(), 0, &raw mut state) };
     assert_eq!(init_status, ADS_OK);
 
     let rules = b"SSN";
     let mut prog = ptr::null_mut();
     #[allow(unsafe_code)]
     let comp_st = unsafe {
-        ops.compile_rules.unwrap()(state, &raw const host_table, rules.as_ptr(), rules.len(), &raw mut prog)
+        ops.compile_rules.unwrap()(
+            state,
+            &raw const host_table,
+            rules.as_ptr(),
+            rules.len(),
+            &raw mut prog,
+        )
     };
     assert_eq!(comp_st, ADS_OK);
 
@@ -900,7 +949,6 @@ unsafe extern "C" fn mock_check_cancelled(_ctx: *mut c_void) -> u8 {
 
 #[test]
 fn extractor_round_trip_probe_and_extract_stream() {
-
     let governor = governor_with_1mib_compute_scratch();
     let host = AdsHostApi::for_kind(governor, PluginKind::Extractor);
     let host_table = host.v1_table();
@@ -917,7 +965,8 @@ fn extractor_round_trip_probe_and_extract_stream() {
 
     let mut state = ptr::null_mut();
     #[allow(unsafe_code)]
-    let init_status = unsafe { desc.init.unwrap()(&raw const host_table, ptr::null(), 0, &raw mut state) };
+    let init_status =
+        unsafe { desc.init.unwrap()(&raw const host_table, ptr::null(), 0, &raw mut state) };
     assert_eq!(init_status, ADS_OK);
 
     let head = b"%PDF-1.7";
@@ -983,13 +1032,22 @@ fn extractor_round_trip_probe_and_extract_stream() {
         check_cancelled: Some(mock_check_cancelled),
     };
     #[allow(unsafe_code)]
-    let ext_st =
-        unsafe { ops.extract_stream.unwrap()(state, &raw const host_table, &raw const source, &raw const sink) };
+    let ext_st = unsafe {
+        ops.extract_stream.unwrap()(
+            state,
+            &raw const host_table,
+            &raw const source,
+            &raw const sink,
+        )
+    };
     assert_eq!(ext_st, ADS_OK);
     assert_eq!(recorder.chunks, vec!["head=%PDF-1.7 tail=-1.7"]);
     assert_eq!(recorder.child_data, b"hello");
     assert!(recorder.child_finished);
-    assert_eq!(recorder.records, vec![(String::from("body"), String::from("hello"))]);
+    assert_eq!(
+        recorder.records,
+        vec![(String::from("body"), String::from("hello"))]
+    );
     assert_eq!(recorder.locator_depth, 0);
     assert!(!recorder.escalated);
 
@@ -1126,7 +1184,9 @@ fn connector_round_trip_discover_and_record_stream() {
     let mut rows_ptr: *const AdsRecordRowV1 = ptr::null();
     let mut row_count = 0usize;
     #[allow(unsafe_code)]
-    let batch_st = unsafe { ops.next_row_batch.unwrap()(state, handle, &raw mut rows_ptr, &raw mut row_count) };
+    let batch_st = unsafe {
+        ops.next_row_batch.unwrap()(state, handle, &raw mut rows_ptr, &raw mut row_count)
+    };
     assert_eq!(batch_st, ADS_OK);
     assert_eq!(row_count, 1);
     #[allow(unsafe_code)]
@@ -1144,7 +1204,9 @@ fn connector_round_trip_discover_and_record_stream() {
 
     // Second call returns EOF (row_count == 0).
     #[allow(unsafe_code)]
-    let eof_st = unsafe { ops.next_row_batch.unwrap()(state, handle, &raw mut rows_ptr, &raw mut row_count) };
+    let eof_st = unsafe {
+        ops.next_row_batch.unwrap()(state, handle, &raw mut rows_ptr, &raw mut row_count)
+    };
     assert_eq!(eof_st, ADS_OK);
     assert_eq!(row_count, 0);
 
@@ -1283,7 +1345,8 @@ fn exporter_round_trip_streams_objects_findings_and_distinct() {
 
     let mut state = ptr::null_mut();
     #[allow(unsafe_code)]
-    let init_status = unsafe { desc.init.unwrap()(&raw const host_table, ptr::null(), 0, &raw mut state) };
+    let init_status =
+        unsafe { desc.init.unwrap()(&raw const host_table, ptr::null(), 0, &raw mut state) };
     assert_eq!(init_status, ADS_OK);
 
     let mut out_buf = ExportSinkBuf::default();
@@ -1299,7 +1362,13 @@ fn exporter_round_trip_streams_objects_findings_and_distinct() {
     let meta = b"{}";
     #[allow(unsafe_code)]
     let begin_st = unsafe {
-        ops.begin_export.unwrap()(state, meta.as_ptr(), meta.len(), &raw const sink_cb, &raw mut export_ctx)
+        ops.begin_export.unwrap()(
+            state,
+            meta.as_ptr(),
+            meta.len(),
+            &raw const sink_cb,
+            &raw mut export_ctx,
+        )
     };
     assert_eq!(begin_st, ADS_OK);
 
@@ -1402,7 +1471,10 @@ fn host_allocator_respects_memory_governor_quota_and_releases_on_drop() {
     buf[last] = 0x55;
     assert_eq!(host.active_allocations(), 1);
     assert_eq!(host.allocated_bytes(), 512 * 1024);
-    assert_eq!(governor.pool_stats(PoolKind::ComputeScratch).used_bytes, 512 * 1024);
+    assert_eq!(
+        governor.pool_stats(PoolKind::ComputeScratch).used_bytes,
+        512 * 1024
+    );
 
     // Exhausting remaining quota returns None without leaking.
     assert!(alloc.alloc(600 * 1024, 8).is_none());
@@ -1414,7 +1486,9 @@ fn host_allocator_respects_memory_governor_quota_and_releases_on_drop() {
     assert_eq!(host.allocated_bytes(), 0);
     assert_eq!(governor.pool_stats(PoolKind::ComputeScratch).used_bytes, 0);
 
-    let buf2 = alloc.alloc_bytes(600 * 1024).expect("600 KiB fits after drop");
+    let buf2 = alloc
+        .alloc_bytes(600 * 1024)
+        .expect("600 KiB fits after drop");
     assert_eq!(host.allocated_bytes(), 600 * 1024);
     drop(buf2);
     assert_eq!(host.allocated_bytes(), 0);
@@ -1599,16 +1673,15 @@ fn catch_unwind_converts_init_op_and_shutdown_panics_without_abort() {
     let ast = unsafe { panic_analyzer_entry_v1(&raw const table, &raw mut analyzer_desc) };
     assert_eq!(ast, ADS_OK);
     #[allow(unsafe_code)]
-    let AdsPluginOpsV1::Analyzer(a_ops) = (unsafe {
-        validate_plugin_descriptor_v1_1(&analyzer_desc, PluginKind::Analyzer).unwrap()
-    }) else {
+    let AdsPluginOpsV1::Analyzer(a_ops) =
+        (unsafe { validate_plugin_descriptor_v1_1(&analyzer_desc, PluginKind::Analyzer).unwrap() })
+    else {
         panic!("expected analyzer ops");
     };
     let mut a_state = ptr::null_mut();
     #[allow(unsafe_code)]
-    let a_init = unsafe {
-        analyzer_desc.init.unwrap()(&raw const table, ptr::null(), 0, &raw mut a_state)
-    };
+    let a_init =
+        unsafe { analyzer_desc.init.unwrap()(&raw const table, ptr::null(), 0, &raw mut a_state) };
     assert_eq!(a_init, ADS_OK);
     let mut out_f = ptr::null_mut();
     let mut out_c = 0usize;
@@ -1777,7 +1850,12 @@ fn child_stream_auto_aborts_on_drop_without_finish() {
 
     #[allow(unsafe_code)]
     let ext_st = unsafe {
-        ops.extract_stream.unwrap()(state, &raw const host_table, &raw const source, &raw const sink)
+        ops.extract_stream.unwrap()(
+            state,
+            &raw const host_table,
+            &raw const source,
+            &raw const sink,
+        )
     };
     assert_eq!(ext_st, ADS_OK);
     assert_eq!(recorder.child_data, b"partial");
@@ -1859,18 +1937,32 @@ fn truncated_host_and_extractor_struct_headers_are_rejected() {
     assert_eq!(init_st, ADS_OK);
 
     let mut score = AdsExtractorTierScoreV1 {
-        supported: 0, probe_match: 0, confidence: 0, tier: 0, priority: 0, reserved: 0,
+        supported: 0,
+        probe_match: 0,
+        confidence: 0,
+        tier: 0,
+        priority: 0,
+        reserved: 0,
     };
     #[allow(unsafe_code)]
     let probe_err = unsafe {
-        ops.probe.unwrap()(state, (&raw const short_hdr).cast::<AdsProbeInfoV1>(), &raw mut score)
+        ops.probe.unwrap()(
+            state,
+            (&raw const short_hdr).cast::<AdsProbeInfoV1>(),
+            &raw mut score,
+        )
     };
     assert_eq!(probe_err, ADS_ERR_INVALID_STRUCT_SIZE);
 
     let dummy_source = AdsExtractorSourceV1 {
         struct_size: u32::try_from(size_of::<AdsExtractorSourceV1>()).unwrap(),
-        has_total_len: 0, is_random_access: 0, reserved: [0; 2],
-        source_ctx: ptr::null_mut(), total_len: 0, read: None, read_at: None,
+        has_total_len: 0,
+        is_random_access: 0,
+        reserved: [0; 2],
+        source_ctx: ptr::null_mut(),
+        total_len: 0,
+        read: None,
+        read_at: None,
     };
     #[allow(unsafe_code)]
     let src_err = unsafe {
@@ -1958,25 +2050,52 @@ fn truncated_connector_and_exporter_struct_headers_are_rejected() {
     };
     #[allow(unsafe_code)]
     let begin_ok = unsafe {
-        ops.begin_export.unwrap()(state, b"{}".as_ptr(), 2, &raw const valid_sink, &raw mut export_ctx)
+        ops.begin_export.unwrap()(
+            state,
+            b"{}".as_ptr(),
+            2,
+            &raw const valid_sink,
+            &raw mut export_ctx,
+        )
     };
     assert_eq!(begin_ok, ADS_OK);
 
     #[allow(unsafe_code)]
     {
         assert_eq!(
-            unsafe { ops.write_object.unwrap()(state, export_ctx, (&raw const short_hdr).cast::<AdsExportObjectV1>()) },
+            unsafe {
+                ops.write_object.unwrap()(
+                    state,
+                    export_ctx,
+                    (&raw const short_hdr).cast::<AdsExportObjectV1>(),
+                )
+            },
             ADS_ERR_INVALID_STRUCT_SIZE
         );
         assert_eq!(
-            unsafe { ops.write_finding.unwrap()(state, export_ctx, (&raw const short_hdr).cast::<AdsExportFindingV1>()) },
+            unsafe {
+                ops.write_finding.unwrap()(
+                    state,
+                    export_ctx,
+                    (&raw const short_hdr).cast::<AdsExportFindingV1>(),
+                )
+            },
             ADS_ERR_INVALID_STRUCT_SIZE
         );
         assert_eq!(
-            unsafe { ops.write_distinct.unwrap()(state, export_ctx, (&raw const short_hdr).cast::<AdsExportDistinctV1>()) },
+            unsafe {
+                ops.write_distinct.unwrap()(
+                    state,
+                    export_ctx,
+                    (&raw const short_hdr).cast::<AdsExportDistinctV1>(),
+                )
+            },
             ADS_ERR_INVALID_STRUCT_SIZE
         );
-        assert_eq!(unsafe { ops.finish_export.unwrap()(state, export_ctx) }, ADS_OK);
+        assert_eq!(
+            unsafe { ops.finish_export.unwrap()(state, export_ctx) },
+            ADS_OK
+        );
         unsafe { desc.shutdown.unwrap()(state) };
     }
 }
@@ -2025,7 +2144,12 @@ fn uninit_validator_and_connector_output_buffers_work_cleanly() {
     };
     assert_eq!(vst, ADS_OK);
     #[allow(unsafe_code)]
-    let verdicts = unsafe { [uninit_verdicts[0].assume_init(), uninit_verdicts[1].assume_init()] };
+    let verdicts = unsafe {
+        [
+            uninit_verdicts[0].assume_init(),
+            uninit_verdicts[1].assume_init(),
+        ]
+    };
     assert_eq!(verdicts, [1, 0]);
     #[allow(unsafe_code)]
     unsafe {
@@ -2086,7 +2210,13 @@ fn engine_scratch_reuse_and_uninit_matches_work_cleanly() {
     let mut prog = ptr::null_mut();
     #[allow(unsafe_code)]
     let _ = unsafe {
-        eng_ops.compile_rules.unwrap()(eng_state, &raw const eng_table, b"KEY".as_ptr(), 3, &raw mut prog)
+        eng_ops.compile_rules.unwrap()(
+            eng_state,
+            &raw const eng_table,
+            b"KEY".as_ptr(),
+            3,
+            &raw mut prog,
+        )
     };
     let mut scratch = ptr::null_mut();
     #[allow(unsafe_code)]
@@ -2245,7 +2375,8 @@ fn fetch_locator_slice_trampoline_enforces_required_len_and_clears_len_on_error(
     let host_table = host.v1_table();
     let mut desc = AdsPluginDescriptorV1::pre_populated();
     #[allow(unsafe_code)]
-    let entry_st = unsafe { misbehaving_slice_connector_entry_v1(&raw const host_table, &raw mut desc) };
+    let entry_st =
+        unsafe { misbehaving_slice_connector_entry_v1(&raw const host_table, &raw mut desc) };
     assert_eq!(entry_st, ADS_OK);
     #[allow(unsafe_code)]
     let AdsPluginOpsV1::Connector(ops) =
@@ -2266,7 +2397,10 @@ fn fetch_locator_slice_trampoline_enforces_required_len_and_clears_len_on_error(
         cap: buf.len(),
         len: 0,
     };
-    assert_eq!(invoke_fetch_slice(&ops, state, b"ignore-write-err", &mut raw), ADS_ERR_BUFFER_TOO_SMALL);
+    assert_eq!(
+        invoke_fetch_slice(&ops, state, b"ignore-write-err", &mut raw),
+        ADS_ERR_BUFFER_TOO_SMALL
+    );
     assert_eq!(raw.len, 16);
 
     // 2. Plugin calls report_required_len(2) (<= cap) and returns Ok(()) -> ADS_ERR_BUFFER_TOO_SMALL.
@@ -2287,7 +2421,10 @@ fn fetch_locator_slice_trampoline_enforces_required_len_and_clears_len_on_error(
 
     // 4. Plugin writes bytes then returns Err(Io) -> ADS_ERR_IO and raw.len == 0.
     raw.len = 99;
-    assert_eq!(invoke_fetch_slice(&ops, state, b"write-then-io-err", &mut raw), ADS_ERR_IO);
+    assert_eq!(
+        invoke_fetch_slice(&ops, state, b"write-then-io-err", &mut raw),
+        ADS_ERR_IO
+    );
     assert_eq!(raw.len, 0);
 
     // 5. Plugin calls report_required_len then returns Err(InvalidArgument) -> ADS_ERR_INVALID_ARGUMENT and raw.len == 0.
@@ -2305,7 +2442,10 @@ fn fetch_locator_slice_trampoline_enforces_required_len_and_clears_len_on_error(
         cap: append_buf.len(),
         len: 0,
     };
-    assert_eq!(invoke_fetch_slice(&ops, state, b"append-stream", &mut raw_append), ADS_OK);
+    assert_eq!(
+        invoke_fetch_slice(&ops, state, b"append-stream", &mut raw_append),
+        ADS_OK
+    );
     assert_eq!(raw_append.len, 4);
     #[allow(unsafe_code)]
     let appended =

@@ -9,7 +9,9 @@ use std::slice;
 use ads_plugin::native_abi::{AdsEngineMatchV1, AdsEngineOpsV1, AdsHostApiV1};
 
 use super::{StaticVtable, err_status, read_bytes, u32_size_of};
-use crate::error::{ADS_ERR_BUFFER_TOO_SMALL, ADS_ERR_INTERNAL_PANIC, ADS_ERR_INVALID_ARGUMENT, ADS_OK};
+use crate::error::{
+    ADS_ERR_BUFFER_TOO_SMALL, ADS_ERR_INTERNAL_PANIC, ADS_ERR_INVALID_ARGUMENT, ADS_OK,
+};
 use crate::host::HostContext;
 use crate::traits::{EngineMatch, EnginePlugin};
 
@@ -170,9 +172,12 @@ unsafe extern "C" fn engine_scan_window<T: EnginePlugin>(
         let scratch_wrap = unsafe { &mut *(scratch.cast::<EngineScratchWrapper<T::Scratch>>()) };
 
         scratch_wrap.matches.clear();
-        if let Err(err) =
-            plugin.scan_window(program, &mut scratch_wrap.inner, window, &mut scratch_wrap.matches)
-        {
+        if let Err(err) = plugin.scan_window(
+            program,
+            &mut scratch_wrap.inner,
+            window,
+            &mut scratch_wrap.matches,
+        ) {
             return err_status(&err);
         }
 
@@ -186,9 +191,15 @@ unsafe extern "C" fn engine_scan_window<T: EnginePlugin>(
         if write_count > 0 {
             // SAFETY: `out_matches` is non-null and writable for `write_count` possibly-uninitialized slots.
             let out_slice = unsafe {
-                slice::from_raw_parts_mut(out_matches.cast::<MaybeUninit<AdsEngineMatchV1>>(), write_count)
+                slice::from_raw_parts_mut(
+                    out_matches.cast::<MaybeUninit<AdsEngineMatchV1>>(),
+                    write_count,
+                )
             };
-            for (dst, m) in out_slice.iter_mut().zip(&scratch_wrap.matches[..write_count]) {
+            for (dst, m) in out_slice
+                .iter_mut()
+                .zip(&scratch_wrap.matches[..write_count])
+            {
                 dst.write(AdsEngineMatchV1 {
                     rule_index: m.rule_index,
                     reserved: 0,

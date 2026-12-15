@@ -238,11 +238,12 @@ fn validate_user_rules(
                 rule.key
             )));
         }
-        let compiled =
-            CompiledUserRegex::compile(rule.clone()).map_err(|source| DetectError::InvalidPattern {
+        let compiled = CompiledUserRegex::compile(rule.clone()).map_err(|source| {
+            DetectError::InvalidPattern {
                 key: rule.key.clone(),
                 source,
-            })?;
+            }
+        })?;
         compiled_regexes.push(compiled);
     }
     Ok(compiled_regexes)
@@ -692,9 +693,7 @@ fn reduce_node_for_batch(
     match spec {
         ValidatorSpec::CustomValidator { plugin_id } => {
             let slot = custom_batch.requests.len();
-            let pair_id = inputs
-                .custom_pair_id(plugin_id, detector_key)
-                .unwrap_or(0);
+            let pair_id = inputs.custom_pair_id(plugin_id, detector_key).unwrap_or(0);
             custom_batch.requests.push(DeferredCustomRequest {
                 pair_id,
                 norm_start: 0,
@@ -832,14 +831,16 @@ pub(crate) fn pre_evaluate_or_defer_chain(
     let nodes_start = custom_batch.flat_nodes.len();
     custom_batch.flat_nodes.extend(top_pending);
     let nodes_end = custom_batch.flat_nodes.len();
-    custom_batch.pending_candidates.push(PendingCustomCandidate {
-        candidate,
-        phase_candidate_idx,
-        local_max_strength,
-        local_saw_unknown,
-        nodes_start,
-        nodes_end,
-    });
+    custom_batch
+        .pending_candidates
+        .push(PendingCustomCandidate {
+            candidate,
+            phase_candidate_idx,
+            local_max_strength,
+            local_saw_unknown,
+            nodes_start,
+            nodes_end,
+        });
     ChainEvalOutcome::Deferred
 }
 
@@ -950,8 +951,7 @@ where
     while start < total {
         let pair_id = custom_batch.requests[custom_batch.group_slots[start]].pair_id;
         let mut end = start + 1;
-        while end < total
-            && custom_batch.requests[custom_batch.group_slots[end]].pair_id == pair_id
+        while end < total && custom_batch.requests[custom_batch.group_slots[end]].pair_id == pair_id
         {
             end += 1;
         }

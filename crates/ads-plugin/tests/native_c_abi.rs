@@ -6,17 +6,16 @@ use std::sync::Arc;
 use ads_mem::{MIB, MemoryGovernor, MemoryProfile};
 use ads_plugin::native_abi::{
     ADS_ABI_MINOR_V1_1, ADS_ABI_V1, ADS_ANALYZER_OPS_MIN_V1_STRUCT_SIZE,
-    ADS_CONNECTOR_OPS_MIN_V1_STRUCT_SIZE, ADS_EXPORTER_OPS_MIN_V1_STRUCT_SIZE,
-    ADS_EXTRACTOR_OPS_MIN_V1_STRUCT_SIZE, ADS_ENGINE_OPS_MIN_V1_STRUCT_SIZE,
+    ADS_CONNECTOR_OPS_MIN_V1_STRUCT_SIZE, ADS_ENGINE_OPS_MIN_V1_STRUCT_SIZE,
+    ADS_EXPORTER_OPS_MIN_V1_STRUCT_SIZE, ADS_EXTRACTOR_OPS_MIN_V1_STRUCT_SIZE,
     ADS_PLUGIN_MIN_V1_STRUCT_SIZE, ADS_VALIDATOR_OPS_MIN_V1_STRUCT_SIZE, AdsAnalyzerOpsV1,
     AdsChildStreamV1, AdsChunkInputV1, AdsConnectorOpsV1, AdsDiscoverCallbacksV1,
     AdsDiscoveredObjectV1, AdsEngineMatchV1, AdsEngineOpsV1, AdsExportDistinctV1,
-    AdsExportFindingV1, AdsExportObjectV1, AdsExportSinkV1, AdsExporterOpsV1,
-    AdsExtractorOpsV1, AdsExtractorSinkV1, AdsExtractorSourceV1, AdsExtractorTierScoreV1,
-    AdsHostApi, AdsLocatorSegmentV1, AdsMutableSliceV1, AdsPluginDescriptorV1,
-    AdsPluginEntryV1Fn, AdsPluginOpsV1, AdsProbeInfoV1, AdsRecordFieldV1, AdsRecordRowV1,
-    AdsSpanFindingV1, NativeValidatorPlugin, validate_plugin_descriptor,
-    validate_plugin_descriptor_v1_1,
+    AdsExportFindingV1, AdsExportObjectV1, AdsExportSinkV1, AdsExporterOpsV1, AdsExtractorOpsV1,
+    AdsExtractorSinkV1, AdsExtractorSourceV1, AdsExtractorTierScoreV1, AdsHostApi,
+    AdsLocatorSegmentV1, AdsMutableSliceV1, AdsPluginDescriptorV1, AdsPluginEntryV1Fn,
+    AdsPluginOpsV1, AdsProbeInfoV1, AdsRecordFieldV1, AdsRecordRowV1, AdsSpanFindingV1,
+    NativeValidatorPlugin, validate_plugin_descriptor, validate_plugin_descriptor_v1_1,
 };
 use ads_plugin::{PluginError, PluginKind};
 use ads_validate::Verdict;
@@ -1020,29 +1019,68 @@ fn c11_abi_v1_1_struct_layout_parity() {
     let count = unsafe { c_sizes_fn(c_sizes.as_mut_ptr(), c_sizes.len()) };
 
     let rust_sizes = [
-        ("AdsValidatorOpsV1", std::mem::size_of::<ads_plugin::native_abi::AdsValidatorOpsV1>()),
+        (
+            "AdsValidatorOpsV1",
+            std::mem::size_of::<ads_plugin::native_abi::AdsValidatorOpsV1>(),
+        ),
         ("AdsChunkInputV1", std::mem::size_of::<AdsChunkInputV1>()),
         ("AdsSpanFindingV1", std::mem::size_of::<AdsSpanFindingV1>()),
         ("AdsAnalyzerOpsV1", std::mem::size_of::<AdsAnalyzerOpsV1>()),
         ("AdsEngineMatchV1", std::mem::size_of::<AdsEngineMatchV1>()),
         ("AdsEngineOpsV1", std::mem::size_of::<AdsEngineOpsV1>()),
         ("AdsProbeInfoV1", std::mem::size_of::<AdsProbeInfoV1>()),
-        ("AdsExtractorTierScoreV1", std::mem::size_of::<AdsExtractorTierScoreV1>()),
-        ("AdsLocatorSegmentV1", std::mem::size_of::<AdsLocatorSegmentV1>()),
+        (
+            "AdsExtractorTierScoreV1",
+            std::mem::size_of::<AdsExtractorTierScoreV1>(),
+        ),
+        (
+            "AdsLocatorSegmentV1",
+            std::mem::size_of::<AdsLocatorSegmentV1>(),
+        ),
         ("AdsChildStreamV1", std::mem::size_of::<AdsChildStreamV1>()),
         ("AdsRecordFieldV1", std::mem::size_of::<AdsRecordFieldV1>()),
-        ("AdsExtractorSourceV1", std::mem::size_of::<AdsExtractorSourceV1>()),
-        ("AdsExtractorSinkV1", std::mem::size_of::<AdsExtractorSinkV1>()),
-        ("AdsExtractorOpsV1", std::mem::size_of::<AdsExtractorOpsV1>()),
-        ("AdsDiscoveredObjectV1", std::mem::size_of::<AdsDiscoveredObjectV1>()),
-        ("AdsDiscoverCallbacksV1", std::mem::size_of::<AdsDiscoverCallbacksV1>()),
+        (
+            "AdsExtractorSourceV1",
+            std::mem::size_of::<AdsExtractorSourceV1>(),
+        ),
+        (
+            "AdsExtractorSinkV1",
+            std::mem::size_of::<AdsExtractorSinkV1>(),
+        ),
+        (
+            "AdsExtractorOpsV1",
+            std::mem::size_of::<AdsExtractorOpsV1>(),
+        ),
+        (
+            "AdsDiscoveredObjectV1",
+            std::mem::size_of::<AdsDiscoveredObjectV1>(),
+        ),
+        (
+            "AdsDiscoverCallbacksV1",
+            std::mem::size_of::<AdsDiscoverCallbacksV1>(),
+        ),
         ("AdsRecordRowV1", std::mem::size_of::<AdsRecordRowV1>()),
-        ("AdsMutableSliceV1", std::mem::size_of::<AdsMutableSliceV1>()),
-        ("AdsConnectorOpsV1", std::mem::size_of::<AdsConnectorOpsV1>()),
+        (
+            "AdsMutableSliceV1",
+            std::mem::size_of::<AdsMutableSliceV1>(),
+        ),
+        (
+            "AdsConnectorOpsV1",
+            std::mem::size_of::<AdsConnectorOpsV1>(),
+        ),
         ("AdsExportSinkV1", std::mem::size_of::<AdsExportSinkV1>()),
-        ("AdsExportObjectV1", std::mem::size_of::<AdsExportObjectV1>()),
-        ("AdsExportFindingV1", std::mem::size_of::<AdsExportFindingV1>()),
-        ("AdsExportDistinctV1", std::mem::size_of::<AdsExportDistinctV1>()),
+        (
+            "AdsExportObjectV1",
+            std::mem::size_of::<AdsExportObjectV1>(),
+        ),
+        (
+            "AdsExportFindingV1",
+            std::mem::size_of::<AdsExportFindingV1>(),
+        ),
+        (
+            "AdsExportDistinctV1",
+            std::mem::size_of::<AdsExportDistinctV1>(),
+        ),
         ("AdsExporterOpsV1", std::mem::size_of::<AdsExporterOpsV1>()),
     ];
     assert_eq!(count, rust_sizes.len());
@@ -1055,11 +1093,26 @@ fn c11_abi_v1_1_struct_layout_parity() {
     }
 
     for (min_const, rust_sz) in [
-        (ADS_ANALYZER_OPS_MIN_V1_STRUCT_SIZE, std::mem::size_of::<AdsAnalyzerOpsV1>()),
-        (ADS_ENGINE_OPS_MIN_V1_STRUCT_SIZE, std::mem::size_of::<AdsEngineOpsV1>()),
-        (ADS_EXTRACTOR_OPS_MIN_V1_STRUCT_SIZE, std::mem::size_of::<AdsExtractorOpsV1>()),
-        (ADS_CONNECTOR_OPS_MIN_V1_STRUCT_SIZE, std::mem::size_of::<AdsConnectorOpsV1>()),
-        (ADS_EXPORTER_OPS_MIN_V1_STRUCT_SIZE, std::mem::size_of::<AdsExporterOpsV1>()),
+        (
+            ADS_ANALYZER_OPS_MIN_V1_STRUCT_SIZE,
+            std::mem::size_of::<AdsAnalyzerOpsV1>(),
+        ),
+        (
+            ADS_ENGINE_OPS_MIN_V1_STRUCT_SIZE,
+            std::mem::size_of::<AdsEngineOpsV1>(),
+        ),
+        (
+            ADS_EXTRACTOR_OPS_MIN_V1_STRUCT_SIZE,
+            std::mem::size_of::<AdsExtractorOpsV1>(),
+        ),
+        (
+            ADS_CONNECTOR_OPS_MIN_V1_STRUCT_SIZE,
+            std::mem::size_of::<AdsConnectorOpsV1>(),
+        ),
+        (
+            ADS_EXPORTER_OPS_MIN_V1_STRUCT_SIZE,
+            std::mem::size_of::<AdsExporterOpsV1>(),
+        ),
     ] {
         assert_eq!(min_const as usize, rust_sz);
     }
@@ -1186,7 +1239,10 @@ fn c11_abi_v1_1_rejects_bad_abi_version_descriptor_size_null_ops_and_null_fn() {
         #[allow(unsafe_code)]
         let err_null = unsafe { validate_plugin_descriptor_v1_1(&null_ops, kind) };
         assert!(
-            matches!(err_null, Err(PluginError::InvalidStructSize { found: 0, .. })),
+            matches!(
+                err_null,
+                Err(PluginError::InvalidStructSize { found: 0, .. })
+            ),
             "expected InvalidStructSize for null ops on {kind:?}, got {err_null:?}"
         );
     }

@@ -175,10 +175,13 @@ fn validate_registry_preconditions(
         _ => {
             let meta = store.meta();
             if options.include_raw_values {
-                let _ = validate_export_preconditions(store, &PostScanExportOptions {
-                    format: crate::ExportFormat::Sarif,
-                    ..check_opts
-                })?;
+                let _ = validate_export_preconditions(
+                    store,
+                    &PostScanExportOptions {
+                        format: crate::ExportFormat::Sarif,
+                        ..check_opts
+                    },
+                )?;
             }
             if options.group_by == ExportGroupBy::Value
                 && meta.status != ScanLifecycleState::Completed

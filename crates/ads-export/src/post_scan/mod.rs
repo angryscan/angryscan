@@ -557,7 +557,10 @@ pub(crate) fn resolve_finding_raw_value(
     let provider_supports = ctx
         .source_provider
         .is_some_and(|p| p.supports(&finding.locator.source_uri, &finding.locator));
-    if parsed_path.is_none() && (!non_file_uri || ctx.source_provider.is_none()) && !provider_supports {
+    if parsed_path.is_none()
+        && (!non_file_uri || ctx.source_provider.is_none())
+        && !provider_supports
+    {
         return (None, Some(RevealExportStatus::UnsupportedLocator));
     }
 

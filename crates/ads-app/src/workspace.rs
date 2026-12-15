@@ -13,7 +13,9 @@ use ads_config::{
 };
 use ads_detect::{AnalyzerBackend, CandidateBackend, DetectionPlan, PlanOptions, ScanProfile};
 use ads_export::ExporterRegistry;
-use ads_extract::{AttemptObserver, ExtractorRegistry, FormatLocatorResolver, LocatorResolverDelegate};
+use ads_extract::{
+    AttemptObserver, ExtractorRegistry, FormatLocatorResolver, LocatorResolverDelegate,
+};
 use ads_mem::MemoryGovernor;
 use ads_pack::{Pack, PackSourceKind};
 use ads_reveal::{

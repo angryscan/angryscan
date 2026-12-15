@@ -822,7 +822,12 @@ fn streaming_verifier_enforces_max_total_bytes_and_handles_pax_size() {
     let mut pax_tar = Vec::new();
     append_raw_tar_entry(&mut pax_tar, "index.json", b'0', &pax_idx);
     append_raw_tar_entry(&mut pax_tar, "index.sig", b'0', &pax_sig);
-    append_raw_tar_entry(&mut pax_tar, "PaxHeaders.0/libpax.so", b'x', b"11 size=16\n");
+    append_raw_tar_entry(
+        &mut pax_tar,
+        "PaxHeaders.0/libpax.so",
+        b'x',
+        b"11 size=16\n",
+    );
     // Write ustar entry with header size = 0, followed by 16-byte payload + padding.
     append_raw_tar_entry(&mut pax_tar, "artifacts/libpax.so", b'0', &[]);
     pax_tar.extend_from_slice(&pax_payload);
@@ -920,8 +925,9 @@ fn streaming_verifier_overwrites_safely_and_refuses_dest_directory_with_rollback
     )
     .expect("write keep.txt inside blocking dir");
 
-    let err = verify_adsbundle_file_streaming(&bundle2, &dir_conflict_dest, &trust, &default_limits)
-        .expect_err("existing directory at destination must be rejected");
+    let err =
+        verify_adsbundle_file_streaming(&bundle2, &dir_conflict_dest, &trust, &default_limits)
+            .expect_err("existing directory at destination must be rejected");
     assert!(matches!(
         err,
         BundleError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::IsADirectory
@@ -958,18 +964,29 @@ fn verifies_bundle_bytes_with_pax_extended_header_sizes() {
     let mut pax_tar = Vec::new();
     append_raw_tar_entry(&mut pax_tar, "index.json", b'0', &pax_idx);
     // PAX extended header overrides ustar size = 0 with actual 64-byte signature size.
-    append_raw_tar_entry(&mut pax_tar, "PaxHeaders.0/index.sig", b'x', b"11 size=64\n");
+    append_raw_tar_entry(
+        &mut pax_tar,
+        "PaxHeaders.0/index.sig",
+        b'x',
+        b"11 size=64\n",
+    );
     append_raw_tar_entry(&mut pax_tar, "index.sig", b'0', &[]);
     pax_tar.extend_from_slice(&pax_sig);
     pax_tar.resize(pax_tar.len() + (512 - pax_sig.len()), 0);
     // PAX extended header overrides ustar size = 0 with actual 16-byte payload size.
-    append_raw_tar_entry(&mut pax_tar, "PaxHeaders.0/libpax.so", b'x', b"11 size=16\n");
+    append_raw_tar_entry(
+        &mut pax_tar,
+        "PaxHeaders.0/libpax.so",
+        b'x',
+        b"11 size=16\n",
+    );
     append_raw_tar_entry(&mut pax_tar, "artifacts/libpax.so", b'0', &[]);
     pax_tar.extend_from_slice(&pax_payload);
     pax_tar.resize(pax_tar.len() + (512 - pax_payload.len()), 0);
     finish_raw_tar(&mut pax_tar);
 
-    let verified = verify_adsbundle_bytes(&pax_tar, &trust).expect("PAX bundle bytes should verify");
+    let verified =
+        verify_adsbundle_bytes(&pax_tar, &trust).expect("PAX bundle bytes should verify");
     assert_eq!(verified.artifacts.get("libpax.so").unwrap(), &pax_payload);
 }
 
@@ -1040,13 +1057,9 @@ fn streaming_verifier_enforces_max_entries_before_signature_check() {
         max_entries: 3,
         ..Default::default()
     };
-    let installed = verify_adsbundle_file_streaming(
-        &valid_three_entries,
-        &dest,
-        &trust,
-        &exact_entry_limits,
-    )
-    .expect("exact max_entries=3 should succeed");
+    let installed =
+        verify_adsbundle_file_streaming(&valid_three_entries, &dest, &trust, &exact_entry_limits)
+            .expect("exact max_entries=3 should succeed");
     assert_eq!(
         std::fs::read(installed.artifacts.get("libentry.so").unwrap()).expect("read libentry.so"),
         artifact_bytes

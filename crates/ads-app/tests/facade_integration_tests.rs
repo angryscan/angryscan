@@ -3207,8 +3207,11 @@ fn workspace_open_options_passes_candidate_backends_through_open_and_reloads() {
             trusted_pubkeys: vec![vk_hex],
         })
         .expect("save trust");
-    fs::write(store.paths().packs_dir().join("hybrid.adspack"), &pack_bytes)
-        .expect("write adspack");
+    fs::write(
+        store.paths().packs_dir().join("hybrid.adspack"),
+        &pack_bytes,
+    )
+    .expect("write adspack");
     fs::write(target_dir.join("sample.txt"), "APP-4242 дело-7777\n").expect("write target");
 
     let backend = Arc::new(CountingAsciiBackend {
@@ -3318,7 +3321,8 @@ fn plan_fingerprint_preserves_legacy_for_default_external_llr_weight_and_changes
         build_signed_pack_bytes(&sk, "pack.ner", "1.0.0", &[make_det(Some(1.5))], &locales);
 
     let pack_legacy = Arc::new(Pack::from_bytes(&bytes_legacy, &trust, &limits).expect("legacy"));
-    let pack_default = Arc::new(Pack::from_bytes(&bytes_default, &trust, &limits).expect("default"));
+    let pack_default =
+        Arc::new(Pack::from_bytes(&bytes_default, &trust, &limits).expect("default"));
     let pack_custom = Arc::new(Pack::from_bytes(&bytes_custom, &trust, &limits).expect("custom"));
 
     let plan_legacy = ads_detect::DetectionPlan::from_sources_with_options(
@@ -3431,13 +3435,8 @@ fn workspace_and_start_scan_analyzer_backends_record_findings_and_faults_in_stor
         ));
     }
 
-    let pack_bytes = build_signed_pack_bytes(
-        &sk,
-        "pack.ner.e2e",
-        "1.0.0",
-        &[ner_det],
-        &BTreeMap::new(),
-    );
+    let pack_bytes =
+        build_signed_pack_bytes(&sk, "pack.ner.e2e", "1.0.0", &[ner_det], &BTreeMap::new());
     fs::write(store.paths().packs_dir().join("ner.adspack"), &pack_bytes).expect("write pack");
     fs::write(
         target_dir.join("note.txt"),
@@ -4094,7 +4093,8 @@ fn workspace_custom_validator_inherited_and_overridden_in_start_and_resume_scan(
     let mut open_opts = WorkspaceOpenOptions::portable(&ws_dir);
     open_opts.pack_discovery.env_packs_dir_override = Some(None);
     open_opts.pack_discovery.binary_packs_dir_override = Some(None);
-    open_opts.custom_validator = Some(Arc::clone(&ws_validator) as Arc<dyn CustomValidator + Send + Sync>);
+    open_opts.custom_validator =
+        Some(Arc::clone(&ws_validator) as Arc<dyn CustomValidator + Send + Sync>);
 
     let ws = Workspace::open_with_keystore(open_opts, Box::new(InMemoryKeystoreBackend::new()))
         .expect("open workspace with custom_validator");
@@ -4147,7 +4147,10 @@ fn workspace_custom_validator_inherited_and_overridden_in_start_and_resume_scan(
     .expect("start_scan override")
     .wait()
     .expect("wait override");
-    assert_eq!(out_start_override.final_state, ScanLifecycleState::Completed);
+    assert_eq!(
+        out_start_override.final_state,
+        ScanLifecycleState::Completed
+    );
     assert_eq!(out_start_override.summary.total_occurrences, 2);
     assert_eq!(ws_validator.calls.load(Ordering::Relaxed), 1);
     assert_eq!(start_override_validator.calls.load(Ordering::Relaxed), 1);
@@ -4296,7 +4299,11 @@ fn workspace_custom_validator_inherited_and_overridden_in_start_and_resume_scan(
         .object_findings(&ulid_resume_override, part3.object_id)
         .expect("part3 findings");
     assert_eq!(part3_findings.len(), 2);
-    assert!(part3_findings.iter().all(|f| f.detector_key == "corp.token"));
+    assert!(
+        part3_findings
+            .iter()
+            .all(|f| f.detector_key == "corp.token")
+    );
 
     let store_resume_override =
         ScanStore::open_readonly(&scan_dir_resume_override).expect("open ro resume override");
@@ -4487,7 +4494,8 @@ fn workspace_and_scan_options_inject_extractor_registry_and_attempt_observer() {
     open_opts.pack_discovery.env_packs_dir_override = Some(None);
     open_opts.pack_discovery.binary_packs_dir_override = Some(None);
     open_opts.extractor_registry = Some(Arc::new(ws_registry));
-    open_opts.attempt_observer = Some(Arc::clone(&ws_observer) as Arc<dyn AttemptObserver + Send + Sync>);
+    open_opts.attempt_observer =
+        Some(Arc::clone(&ws_observer) as Arc<dyn AttemptObserver + Send + Sync>);
 
     let ws = Workspace::open_with_keystore(open_opts, Box::new(InMemoryKeystoreBackend::new()))
         .expect("open workspace with extractor_registry & attempt_observer");
@@ -4549,7 +4557,11 @@ fn workspace_and_scan_options_inject_extractor_registry_and_attempt_observer() {
             .iter()
             .any(|e| e == "escalate:mock.app.pdf.tier1")
     );
-    assert!(ws_obs_events.iter().any(|e| e == "completed:plugin.pdfium.ws"));
+    assert!(
+        ws_obs_events
+            .iter()
+            .any(|e| e == "completed:plugin.pdfium.ws")
+    );
 
     // Per-scan StartScanOptions override uses a separate registry & observer.
     let mut scan_registry = ExtractorRegistry::with_builtin_extractors();
@@ -4665,7 +4677,9 @@ fn non_fs_source_providers_locator_delegates_custom_validator_and_mixed_mask_sca
     use ads_extract::source::RandomAccessSource;
     use ads_sink::{FindingBatch, FindingRecord, ObjectScanSummary, ObjectStatus, ResultSink};
     use ads_store::{ScanStore, ScanStoreConfig};
-    use ads_types::{DetectorId, FindingFlags, Locator, LocatorSegment, NORMALIZER_VERSION_V1, ReadPlan};
+    use ads_types::{
+        DetectorId, FindingFlags, Locator, LocatorSegment, NORMALIZER_VERSION_V1, ReadPlan,
+    };
     use ads_validate::ValidatorSpec;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -4810,7 +4824,8 @@ fn non_fs_source_providers_locator_delegates_custom_validator_and_mixed_mask_sca
     let mut open_opts = WorkspaceOpenOptions::portable(&ws_dir);
     open_opts.pack_discovery.env_packs_dir_override = Some(None);
     open_opts.pack_discovery.binary_packs_dir_override = Some(None);
-    open_opts.custom_validator = Some(Arc::clone(&validator) as Arc<dyn CustomValidator + Send + Sync>);
+    open_opts.custom_validator =
+        Some(Arc::clone(&validator) as Arc<dyn CustomValidator + Send + Sync>);
     open_opts.source_locator_providers =
         vec![Arc::clone(&pg_provider) as Arc<dyn SourceLocatorProvider>];
     open_opts.locator_delegates =
@@ -4824,7 +4839,9 @@ fn non_fs_source_providers_locator_delegates_custom_validator_and_mixed_mask_sca
     let key = ws.active_key();
     let key_id = *key.key_id();
     let plan = ws.plan();
-    let det_id = plan.find_detector("corp.custom.id").unwrap_or(DetectorId(0));
+    let det_id = plan
+        .find_detector("corp.custom.id")
+        .unwrap_or(DetectorId(0));
     let hmac1 = key.compute_value_hmac("corp.custom.id", NORMALIZER_VERSION_V1, b"CORP-111111");
     let hmac2 = key.compute_value_hmac("corp.custom.id", NORMALIZER_VERSION_V1, b"CORP-222222");
     let hmac3 = key.compute_value_hmac("corp.custom.id", NORMALIZER_VERSION_V1, b"CORP-333333");
@@ -4848,21 +4865,22 @@ fn non_fs_source_providers_locator_delegates_custom_validator_and_mixed_mask_sca
     let pg_second_start = pg_text.find("CORP-222222").unwrap() as u64;
     let pg_second_end = pg_second_start + "CORP-222222".len() as u64;
 
-    let make_finding = |object_id: u64, value_hmac: ads_types::Hmac256, locator: Locator| FindingRecord {
-        object_id,
-        detector_id: det_id,
-        severity: Severity::High,
-        flags: FindingFlags::default(),
-        value_hmac,
-        masked_preview: ads_types::MaskedPreview::from("CORP-******"),
-        locator,
-        confidence_bp: 10_000,
-        detector_key: String::from("corp.custom.id"),
-        normalizer: ads_types::Normalizer::Raw,
-        normalizer_version: NORMALIZER_VERSION_V1,
-        raw_value: None,
-        sanitized_context: None,
-    };
+    let make_finding =
+        |object_id: u64, value_hmac: ads_types::Hmac256, locator: Locator| FindingRecord {
+            object_id,
+            detector_id: det_id,
+            severity: Severity::High,
+            flags: FindingFlags::default(),
+            value_hmac,
+            masked_preview: ads_types::MaskedPreview::from("CORP-******"),
+            locator,
+            confidence_bp: 10_000,
+            detector_key: String::from("corp.custom.id"),
+            normalizer: ads_types::Normalizer::Raw,
+            normalizer_version: NORMALIZER_VERSION_V1,
+            raw_value: None,
+            sanitized_context: None,
+        };
 
     // Persist a mixed scan (file:// object_id=1 + postgres:// object_id=2 with 2 findings + delegated.pdf object_id=3)
     let scan_ulid = "01JMIXEDSCANM25D0000000001";
@@ -4966,11 +4984,17 @@ fn non_fs_source_providers_locator_delegates_custom_validator_and_mixed_mask_sca
             ..
         } => {
             assert_eq!(status, SpanVerifyStatus::Verified);
-            assert_eq!(matched_value.as_deref().map(String::as_str), Some("CORP-111111"));
+            assert_eq!(
+                matched_value.as_deref().map(String::as_str),
+                Some("CORP-111111")
+            );
         }
         other => panic!("expected Verified pg reveal, got {other:?}"),
     }
-    assert!(validator.calls.load(Ordering::SeqCst) >= 1, "must inherit workspace.custom_validator()");
+    assert!(
+        validator.calls.load(Ordering::SeqCst) >= 1,
+        "must inherit workspace.custom_validator()"
+    );
     assert_eq!(pg_provider.calls.load(Ordering::SeqCst), 1);
 
     // reveal_finding_for_source on file:// URI
@@ -4985,7 +5009,10 @@ fn non_fs_source_providers_locator_delegates_custom_validator_and_mixed_mask_sca
             ..
         } => {
             assert_eq!(status, SpanVerifyStatus::Verified);
-            assert_eq!(matched_value.as_deref().map(String::as_str), Some("CORP-111111"));
+            assert_eq!(
+                matched_value.as_deref().map(String::as_str),
+                Some("CORP-111111")
+            );
         }
         other => panic!("expected Verified file:// reveal, got {other:?}"),
     }
@@ -4994,7 +5021,10 @@ fn non_fs_source_providers_locator_delegates_custom_validator_and_mixed_mask_sca
     let f_pdf = make_finding(
         3,
         hmac3,
-        Locator::new("file:///delegated.pdf", vec![LocatorSegment::DocumentPage { page: 3 }]),
+        Locator::new(
+            "file:///delegated.pdf",
+            vec![LocatorSegment::DocumentPage { page: 3 }],
+        ),
     );
     match reveal_svc
         .reveal_finding_at_path(&pdf_path, &f_pdf, key_id, None, &raw_opts)
@@ -5006,7 +5036,10 @@ fn non_fs_source_providers_locator_delegates_custom_validator_and_mixed_mask_sca
             ..
         } => {
             assert_eq!(status, SpanVerifyStatus::Verified);
-            assert_eq!(matched_value.as_deref().map(String::as_str), Some("CORP-333333"));
+            assert_eq!(
+                matched_value.as_deref().map(String::as_str),
+                Some("CORP-333333")
+            );
         }
         other => panic!("expected Verified delegated pdf reveal, got {other:?}"),
     }

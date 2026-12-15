@@ -2259,8 +2259,7 @@ fn format_locator_resolver_delegates_document_page_and_archive_entry() {
     resolver.register_delegate(Arc::clone(&delegate) as Arc<dyn LocatorResolverDelegate>);
     assert_eq!(resolver.delegates().len(), 1);
 
-    let service =
-        RevealContextService::new(Arc::clone(&plan)).with_resolver(Box::new(resolver));
+    let service = RevealContextService::new(Arc::clone(&plan)).with_resolver(Box::new(resolver));
 
     let expected_hmac = key.compute_value_hmac(
         "global.contact.email",
@@ -2477,7 +2476,11 @@ fn gate5_f4_validate_archive_entry_path_runs_before_delegate_resolve_custom() {
     let catalog = ads_reveal::DetectionPlanCatalog::new(plan);
 
     let archive_path = dir.path().join("dummy.zip");
-    fs::write(&archive_path, b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0").unwrap();
+    fs::write(
+        &archive_path,
+        b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+    )
+    .unwrap();
 
     let delegate = Arc::new(SpyCustomDelegate {
         resolve_custom_calls: AtomicUsize::new(0),
@@ -2582,7 +2585,11 @@ fn format_locator_resolver_routes_non_file_uri_through_source_provider() {
     let catalog = ads_reveal::DetectionPlanCatalog::new(plan);
     let key = LedgerMasterKey::from_bytes([0x59u8; 32]);
     let email = "alice@example.com";
-    let hmac = key.compute_value_hmac("global.contact.email", NORMALIZER_VERSION_V1, email.as_bytes());
+    let hmac = key.compute_value_hmac(
+        "global.contact.email",
+        NORMALIZER_VERSION_V1,
+        email.as_bytes(),
+    );
     let text = "contact alice@example.com in db";
     let start = text.find(email).unwrap() as u64;
     let end = start + email.len() as u64;
@@ -2664,7 +2671,11 @@ fn gate6_f3_pdf_archive_entry_delegate_enforces_quota_and_releases_admission_bef
     let child_text = format!("hello {email} world");
     let email_start = child_text.find(email).unwrap() as u64;
     let email_end = email_start + email.len() as u64;
-    let hmac = key.compute_value_hmac("global.contact.email", NORMALIZER_VERSION_V1, email.as_bytes());
+    let hmac = key.compute_value_hmac(
+        "global.contact.email",
+        NORMALIZER_VERSION_V1,
+        email.as_bytes(),
+    );
 
     let minimal_pdf = b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF";
     let pdf_path = dir.path().join("doc.pdf");

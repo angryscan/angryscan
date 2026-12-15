@@ -1065,7 +1065,9 @@ fn reveal_context_and_flat_resolver_route_non_file_uri_through_source_provider()
             if !self.supports(uri, locator) {
                 return Err(SourceProviderError::UnsupportedLocator);
             }
-            Ok(SourceSlice::from_text("row id=7 card 4276 3800 1234 5679 and 4276 3800 1234 5679"))
+            Ok(SourceSlice::from_text(
+                "row id=7 card 4276 3800 1234 5679 and 4276 3800 1234 5679",
+            ))
         }
     }
 
@@ -1113,10 +1115,11 @@ fn reveal_context_and_flat_resolver_route_non_file_uri_through_source_provider()
     let provider = DbSliceProvider {
         name: String::from("pg-mock"),
     };
-    let service_with_provider = RevealContextService::new(Arc::clone(&plan))
-        .with_source_provider(Arc::new(DbSliceProvider {
+    let service_with_provider = RevealContextService::new(Arc::clone(&plan)).with_source_provider(
+        Arc::new(DbSliceProvider {
             name: String::from("pg-mock"),
-        }));
+        }),
+    );
     match service_with_provider.reveal_context(&req, &key) {
         RevealContextOutcome::Revealed {
             snippet,
@@ -1141,8 +1144,13 @@ fn reveal_context_and_flat_resolver_route_non_file_uri_through_source_provider()
 
     // FlatFileLocatorResolver with FileByteRange + source_uri + source_provider
     let flat_loc = Locator::file_byte_range(pg_uri, start, end);
-    let mut resolve_req =
-        ResolveLocatorRequest::new(Path::new(""), &flat_loc, "global.payment.card", *key.key_id(), hmac);
+    let mut resolve_req = ResolveLocatorRequest::new(
+        Path::new(""),
+        &flat_loc,
+        "global.payment.card",
+        *key.key_id(),
+        hmac,
+    );
     resolve_req.source_uri = Some(pg_uri);
     resolve_req.source_provider = Some(&provider);
     let catalog = ads_reveal::DetectionPlanCatalog::new(plan);
@@ -1157,8 +1165,13 @@ fn reveal_context_and_flat_resolver_route_non_file_uri_through_source_provider()
     // F1: file:// URI with a supporting source_provider routes through the provider without File::open
     let mem_uri = "file:///mem_only/doc.txt";
     let mem_loc = Locator::file_byte_range(mem_uri, start, end);
-    let mut mem_resolve_req =
-        ResolveLocatorRequest::new(Path::new(""), &mem_loc, "global.payment.card", *key.key_id(), hmac);
+    let mut mem_resolve_req = ResolveLocatorRequest::new(
+        Path::new(""),
+        &mem_loc,
+        "global.payment.card",
+        *key.key_id(),
+        hmac,
+    );
     mem_resolve_req.source_uri = Some(mem_uri);
     mem_resolve_req.source_provider = Some(&FileMemProvider);
     match FlatFileLocatorResolver.resolve(&mem_resolve_req, &catalog, &key) {

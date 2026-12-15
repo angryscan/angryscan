@@ -163,7 +163,8 @@ unsafe extern "C" fn exporter_write_object<T: ExporterPlugin>(
         // SAFETY: `state` and `export_ctx` are valid live pointers for this call.
         let plugin = unsafe { &*(state.cast::<T>()) };
         // SAFETY: `export_ctx` is uniquely accessed for this call.
-        let session = unsafe { &mut *(export_ctx.cast::<ExportSessionWrapper<T::ExportSession>>()) };
+        let session =
+            unsafe { &mut *(export_ctx.cast::<ExportSessionWrapper<T::ExportSession>>()) };
         let mut ffi_sink = FfiExportSink { raw: &session.sink };
         let mut sink_wrap = ExportSink::new(&mut ffi_sink);
         match plugin.write_object(&mut session.inner, &dto, &mut sink_wrap) {
@@ -243,7 +244,8 @@ unsafe extern "C" fn exporter_write_finding<T: ExporterPlugin>(
         // SAFETY: `state` and `export_ctx` are valid live pointers for this call.
         let plugin = unsafe { &*(state.cast::<T>()) };
         // SAFETY: `export_ctx` is uniquely accessed for this call.
-        let session = unsafe { &mut *(export_ctx.cast::<ExportSessionWrapper<T::ExportSession>>()) };
+        let session =
+            unsafe { &mut *(export_ctx.cast::<ExportSessionWrapper<T::ExportSession>>()) };
         let mut ffi_sink = FfiExportSink { raw: &session.sink };
         let mut sink_wrap = ExportSink::new(&mut ffi_sink);
         match plugin.write_finding(&mut session.inner, &dto, &mut sink_wrap) {
@@ -303,7 +305,8 @@ unsafe extern "C" fn exporter_write_distinct<T: ExporterPlugin>(
         // SAFETY: `state` and `export_ctx` are valid live pointers for this call.
         let plugin = unsafe { &*(state.cast::<T>()) };
         // SAFETY: `export_ctx` is uniquely accessed for this call.
-        let session = unsafe { &mut *(export_ctx.cast::<ExportSessionWrapper<T::ExportSession>>()) };
+        let session =
+            unsafe { &mut *(export_ctx.cast::<ExportSessionWrapper<T::ExportSession>>()) };
         let mut ffi_sink = FfiExportSink { raw: &session.sink };
         let mut sink_wrap = ExportSink::new(&mut ffi_sink);
         match plugin.write_distinct(&mut session.inner, &dto, &mut sink_wrap) {

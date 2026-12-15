@@ -1178,7 +1178,10 @@ fn push_slot_target<'a, T>(
     }
 }
 
-type DetectorSlot<'a> = ((&'a Detector, Option<&'a dyn DictionaryProvider>), Vec<usize>);
+type DetectorSlot<'a> = (
+    (&'a Detector, Option<&'a dyn DictionaryProvider>),
+    Vec<usize>,
+);
 
 struct CollectedStreamSlots<'a> {
     det_entries: Vec<DetectorSlot<'a>>,
@@ -1243,13 +1246,7 @@ fn collect_stream_slots<'a>(targets: &[StreamTarget<'a>]) -> io::Result<Collecte
                     sig.literal.len()
                 };
                 max_match_bytes = max_match_bytes.max(folded_len);
-                push_slot_target(
-                    &mut sig_slots,
-                    &mut sig_entries,
-                    sig.key.as_str(),
-                    sig,
-                    idx,
-                );
+                push_slot_target(&mut sig_slots, &mut sig_entries, sig.key.as_str(), sig, idx);
             }
         }
     }
@@ -1811,10 +1808,11 @@ fn emit_matching_stream_targets(
 ) {
     for &target_idx in target_indices {
         let target = &targets[target_idx];
-        let actual_hmac =
-            target
-                .master_key
-                .compute_value_hmac(detector_key, normalizer_version, normalized_bytes);
+        let actual_hmac = target.master_key.compute_value_hmac(
+            detector_key,
+            normalizer_version,
+            normalized_bytes,
+        );
         if actual_hmac == target.expected_value_hmac {
             out.push(StreamMatchedSpan {
                 start: abs_start,
@@ -1842,75 +1840,75 @@ fn process_stream_candidate_at(
 ) {
     let raw_slice = &sub_str[cand.start..cand.end];
 
-    let (key, boundary, normalizer, normalizer_version, status, target_indices) = match compiled_rule
-    {
-        CompiledRuleTargets::Detector {
-            detector,
-            dictionaries,
-            target_indices,
-        } => {
-            if !detector.boundary.check_boundaries(
-                sub_str,
-                cand.start,
-                cand.end,
-                sub_starts_at_bof,
-                sub_ends_at_eof,
-            ) {
-                return;
-            }
-            let normalized = detector.normalizer.normalize(raw_slice);
-            let validation = validate_chain(
-                &detector.validators,
-                &detector.key,
-                normalized.as_bytes(),
-                *dictionaries,
-                custom_validator,
-            );
-            if validation.verdict == Verdict::Fail {
-                return;
-            }
-            let status = if validation.verdict == Verdict::Unknown {
-                SpanVerifyStatus::UnverifiedPluginError
-            } else {
-                SpanVerifyStatus::Verified
-            };
-            emit_matching_stream_targets(
-                &detector.key,
-                detector.normalizer_version,
-                normalized.as_bytes(),
-                raw_slice,
-                abs_start,
-                abs_end,
-                status,
-                targets,
+    let (key, boundary, normalizer, normalizer_version, status, target_indices) =
+        match compiled_rule {
+            CompiledRuleTargets::Detector {
+                detector,
+                dictionaries,
                 target_indices,
-                out,
-            );
-            return;
-        }
-        CompiledRuleTargets::UserRegex {
-            regex,
-            target_indices,
-        } => (
-            regex.key.as_str(),
-            user_sig_boundary_rule(regex.boundary_mode),
-            regex.normalizer,
-            NORMALIZER_VERSION_V1,
-            SpanVerifyStatus::Verified,
-            target_indices,
-        ),
-        CompiledRuleTargets::UserSignature {
-            sig,
-            target_indices,
-        } => (
-            sig.key.as_str(),
-            user_sig_boundary_rule(sig.boundary_mode),
-            sig.normalizer(),
-            NORMALIZER_VERSION_V1,
-            SpanVerifyStatus::Verified,
-            target_indices,
-        ),
-    };
+            } => {
+                if !detector.boundary.check_boundaries(
+                    sub_str,
+                    cand.start,
+                    cand.end,
+                    sub_starts_at_bof,
+                    sub_ends_at_eof,
+                ) {
+                    return;
+                }
+                let normalized = detector.normalizer.normalize(raw_slice);
+                let validation = validate_chain(
+                    &detector.validators,
+                    &detector.key,
+                    normalized.as_bytes(),
+                    *dictionaries,
+                    custom_validator,
+                );
+                if validation.verdict == Verdict::Fail {
+                    return;
+                }
+                let status = if validation.verdict == Verdict::Unknown {
+                    SpanVerifyStatus::UnverifiedPluginError
+                } else {
+                    SpanVerifyStatus::Verified
+                };
+                emit_matching_stream_targets(
+                    &detector.key,
+                    detector.normalizer_version,
+                    normalized.as_bytes(),
+                    raw_slice,
+                    abs_start,
+                    abs_end,
+                    status,
+                    targets,
+                    target_indices,
+                    out,
+                );
+                return;
+            }
+            CompiledRuleTargets::UserRegex {
+                regex,
+                target_indices,
+            } => (
+                regex.key.as_str(),
+                user_sig_boundary_rule(regex.boundary_mode),
+                regex.normalizer,
+                NORMALIZER_VERSION_V1,
+                SpanVerifyStatus::Verified,
+                target_indices,
+            ),
+            CompiledRuleTargets::UserSignature {
+                sig,
+                target_indices,
+            } => (
+                sig.key.as_str(),
+                user_sig_boundary_rule(sig.boundary_mode),
+                sig.normalizer(),
+                NORMALIZER_VERSION_V1,
+                SpanVerifyStatus::Verified,
+                target_indices,
+            ),
+        };
 
     if !boundary.check_boundaries(
         sub_str,

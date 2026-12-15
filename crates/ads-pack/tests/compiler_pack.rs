@@ -2203,7 +2203,10 @@ fn detector_schema_accepts_and_validates_external_llr_weight() {
 
     let card_path = pack_dir.join("detectors/finance/card.yaml");
     let orig_yaml = fs::read_to_string(&card_path).unwrap();
-    let custom_yaml = orig_yaml.replace("  right_ctx: 64", "  right_ctx: 64\n  external_llr_weight: 1.5");
+    let custom_yaml = orig_yaml.replace(
+        "  right_ctx: 64",
+        "  right_ctx: 64\n  external_llr_weight: 1.5",
+    );
     assert_ne!(custom_yaml, orig_yaml);
     write_file(&card_path, &custom_yaml);
 
@@ -2221,9 +2224,14 @@ fn detector_schema_accepts_and_validates_external_llr_weight() {
     trust.add_pubkey(&sk.verifying_key().to_bytes()).unwrap();
     let pack = Pack::from_bytes(&bytes, &trust, &PackLoadLimits::default()).unwrap();
     let card_id = pack.find_detector("card.pan").unwrap();
-    assert!((pack.detector(card_id).unwrap().scoring.external_llr_weight - 1.5).abs() <= f64::EPSILON);
+    assert!(
+        (pack.detector(card_id).unwrap().scoring.external_llr_weight - 1.5).abs() <= f64::EPSILON
+    );
 
-    let invalid_yaml = orig_yaml.replace("  right_ctx: 64", "  right_ctx: 64\n  external_llr_weight: -0.1");
+    let invalid_yaml = orig_yaml.replace(
+        "  right_ctx: 64",
+        "  right_ctx: 64\n  external_llr_weight: -0.1",
+    );
     assert_ne!(invalid_yaml, orig_yaml);
     write_file(&card_path, &invalid_yaml);
     let err = compile_pack_to_bytes_with_options(

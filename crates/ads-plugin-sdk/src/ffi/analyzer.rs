@@ -7,9 +7,7 @@ use std::ptr;
 use std::slice;
 use std::sync::{Mutex, PoisonError};
 
-use ads_plugin::native_abi::{
-    AdsAnalyzerOpsV1, AdsChunkInputV1, AdsHostApiV1, AdsSpanFindingV1,
-};
+use ads_plugin::native_abi::{AdsAnalyzerOpsV1, AdsChunkInputV1, AdsHostApiV1, AdsSpanFindingV1};
 
 use super::{StaticVtable, err_status, read_bytes, read_optional_str, str_to_c, u32_size_of};
 use crate::error::{ADS_ERR_INTERNAL_PANIC, ADS_ERR_INVALID_ARGUMENT, ADS_OK};

@@ -1,16 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
+use ads_detect::scorer::sigmoid;
 use ads_detect::{
     ADS_SCRATCH_MIN_BYTES, AnalyzerBackend, AnalyzerOutput, CandidateBackend, CandidateProgram,
     CandidateRule, CandidateScratch, CandidateSpan, CompiledUserRegex, DEFAULT_SCRATCH_MAX_BYTES,
     DetectError, DetectionPlan, ExternalSpanSignal, PlanOptions, RecordField, RustCandidateBackend,
     ScanProfile, ScanWindowContext, ScratchBudget, UserRegexRule, UserSigBoundary, UserSignature,
-    WindowSlice, filter_pure_rust_capabilities, resolve_closed_stream_components_before, scan_record,
-    scan_record_with_analyzers, scan_text, scan_text_striped, scan_text_striped_with_analyzers,
-    scan_text_with_analyzers, scan_window_candidates, scan_window_candidates_with_analyzers,
+    WindowSlice, filter_pure_rust_capabilities, resolve_closed_stream_components_before,
+    scan_record, scan_record_with_analyzers, scan_text, scan_text_striped,
+    scan_text_striped_with_analyzers, scan_text_with_analyzers, scan_window_candidates,
+    scan_window_candidates_with_analyzers,
 };
-use ads_detect::scorer::sigmoid;
 use ads_mask::{MaskConfig, MaskStrategy};
 use ads_pack::{
     ADSPACK_MAGIC, OverlayDiagnostic, OverlayResolver, Pack, PackLoadLimits, PackSourceKind,
@@ -298,11 +299,10 @@ impl CandidateBackend for MockVectorscanBackend {
             claimed.push(rule.key().to_owned());
             match rule {
                 CandidateRule::Pack(resolved) => {
-                    let linear = resolved
-                        .detector
-                        .pattern
-                        .as_linear()
-                        .ok_or_else(|| DetectError::UnsupportedCapability(String::from("pcre2")))?;
+                    let linear =
+                        resolved.detector.pattern.as_linear().ok_or_else(|| {
+                            DetectError::UnsupportedCapability(String::from("pcre2"))
+                        })?;
                     patterns.push(linear.clone());
                 }
                 CandidateRule::UserRegex(compiled) => {
@@ -452,7 +452,10 @@ impl CandidateProgram for BadSpanProgram {
 fn hybrid_backend_partitioning_merges_ascii_cyrillic_tokens_and_scoring() {
     let sk = signing_key(7);
     let mut dicts = InMemoryDictionaryProvider::new();
-    dicts.insert_fst_set("words", ads_validate::FstSet::from_entries(["alpha", "beta"]));
+    dicts.insert_fst_set(
+        "words",
+        ads_validate::FstSet::from_entries(["alpha", "beta"]),
+    );
 
     let cyr_det = cbor_detector_with_recognizer(
         "aa.cyrillic_ref",
@@ -610,7 +613,10 @@ fn hybrid_backend_partitioning_merges_ascii_cyrillic_tokens_and_scoring() {
     );
     // Verify detector_id matches DetectionPlan::find_detector for every finding!
     for f in &hybrid_out.findings {
-        assert_eq!(hybrid_plan.find_detector(&f.detector_key), Some(f.detector_id));
+        assert_eq!(
+            hybrid_plan.find_detector(&f.detector_key),
+            Some(f.detector_id)
+        );
     }
 
     // Striped text scan must match unstriped byte-for-byte without duplicate mock emissions.
@@ -757,9 +763,8 @@ fn scratch_budget_accounts_for_external_backend_scratches() {
     ));
 
     // Exceeds 4096 B budget dynamically during scan_window.
-    let dyn_over_backend: Arc<dyn CandidateBackend> = Arc::new(
-        MockVectorscanBackend::new("mock-dyn", 1024).with_dynamic_scan_bytes(3000),
-    );
+    let dyn_over_backend: Arc<dyn CandidateBackend> =
+        Arc::new(MockVectorscanBackend::new("mock-dyn", 1024).with_dynamic_scan_bytes(3000));
     let plan_dyn = DetectionPlan::from_sources_with_backends(
         sources,
         &BTreeSet::new(),
@@ -825,7 +830,10 @@ fn candidate_rule_user_regex_works_via_rust_and_mock_backends() {
         .unwrap();
     assert_eq!(rust_spans.len(), 2);
     assert_eq!(rust_spans[0].rule_index, 0);
-    assert_eq!(&win.text[rust_spans[0].start..rust_spans[0].end], "emp-123456");
+    assert_eq!(
+        &win.text[rust_spans[0].start..rust_spans[0].end],
+        "emp-123456"
+    );
     assert_eq!(rust_spans[1].rule_index, 1);
     assert_eq!(&win.text[rust_spans[1].start..rust_spans[1].end], "код-777");
 
@@ -1027,7 +1035,10 @@ fn compiled_user_regex_validates_original_pattern_before_ci_wrapping() {
 fn two_active_external_backends_merge_disjoint_rules_with_remaining_budget_and_rust_fallback() {
     let sk = signing_key(41);
     let mut dicts = InMemoryDictionaryProvider::new();
-    dicts.insert_fst_set("words", ads_validate::FstSet::from_entries(["alpha", "beta"]));
+    dicts.insert_fst_set(
+        "words",
+        ads_validate::FstSet::from_entries(["alpha", "beta"]),
+    );
 
     let cyr_det = cbor_detector_with_recognizer(
         "aa.cyrillic_ref",
@@ -1131,7 +1142,8 @@ fn two_active_external_backends_merge_disjoint_rules_with_remaining_budget_and_r
         ..PlanOptions::default()
     };
 
-    let backend_inn = Arc::new(MockVectorscanBackend::new("mock-inn", 512).with_only_key("bb.ru_inn_12"));
+    let backend_inn =
+        Arc::new(MockVectorscanBackend::new("mock-inn", 512).with_only_key("bb.ru_inn_12"));
     let backend_tag =
         Arc::new(MockVectorscanBackend::new("mock-tag", 256).with_only_key("dd.ascii_tag"));
     let backends: Vec<Arc<dyn CandidateBackend>> = vec![
@@ -1171,7 +1183,10 @@ fn two_active_external_backends_merge_disjoint_rules_with_remaining_budget_and_r
     assert_eq!(hybrid_out, rust_out);
     assert_eq!(hybrid_out.findings.len(), 5);
     for f in &hybrid_out.findings {
-        assert_eq!(hybrid_plan.find_detector(&f.detector_key), Some(f.detector_id));
+        assert_eq!(
+            hybrid_plan.find_detector(&f.detector_key),
+            Some(f.detector_id)
+        );
     }
     assert!(hybrid_scratch.peak_bytes() >= 512 + 256);
 
@@ -1260,15 +1275,8 @@ fn analyzer_backend_external_llr_weight_boosts_standalone_and_collects_faults() 
 
     // 1. `ner.boosted`: regex matches "BOOST-1234", base logit = -3.0 + (-1.0) = -4.0 (sigmoid = 0.018 < 0.6).
     //    With external_llr = 3.0 and external_llr_weight = 1.5 -> +4.5 => logit = +0.5 (sigmoid = 0.6224 >= 0.6).
-    let d_boosted = cbor_detector_with_ext_weight(
-        "ner.boosted",
-        r"BOOST-\d{4}",
-        -3.0,
-        0.6,
-        -1.0,
-        1.5,
-        &[],
-    );
+    let d_boosted =
+        cbor_detector_with_ext_weight("ner.boosted", r"BOOST-\d{4}", -3.0, 0.6, -1.0, 1.5, &[]);
     // 2. `ner.person`: linear regex NEVER matches "Alice Smith", standalone Analyzer span with
     //    prior = -2.0, external_llr = 3.0, weight = 1.5 => logit = -2.0 + 4.5 = 2.5 (sigmoid = 0.924 >= 0.7).
     let d_person = cbor_detector_with_ext_weight(
@@ -1282,15 +1290,8 @@ fn analyzer_backend_external_llr_weight_boosts_standalone_and_collects_faults() 
     );
     // 3. `ner.weak_overlap`: linear regex matches "Alice", prior = -1.0, pattern_llr = 1.2 -> logit = 0.2 (sigmoid = 0.55 >= 0.5).
     //    Overlaps standalone `ner.person` on "Alice Smith" (higher confidence + longer span wins!).
-    let d_overlap = cbor_detector_with_ext_weight(
-        "ner.weak_overlap",
-        r"Alice",
-        -1.0,
-        0.5,
-        1.2,
-        1.0,
-        &[],
-    );
+    let d_overlap =
+        cbor_detector_with_ext_weight("ner.weak_overlap", r"Alice", -1.0, 0.5, 1.2, 1.0, &[]);
 
     let pack = build_signed_pack(&sk, &[d_boosted, d_person, d_overlap], &dicts);
     let plan = DetectionPlan::from_pack(pack, &BTreeSet::new()).unwrap();
@@ -1440,15 +1441,8 @@ fn analyzer_backend_external_llr_weight_boosts_standalone_and_collects_faults() 
         1.0,
         &[],
     );
-    let d_boosted_2 = cbor_detector_with_ext_weight(
-        "ner.boosted",
-        r"BOOST-\d{4}",
-        -3.0,
-        0.6,
-        -1.0,
-        1.5,
-        &[],
-    );
+    let d_boosted_2 =
+        cbor_detector_with_ext_weight("ner.boosted", r"BOOST-\d{4}", -3.0, 0.6, -1.0, 1.5, &[]);
     let reg_pack = build_signed_pack(
         &signing_key(79),
         &[d_high_prior, d_neg_suppression, d_boosted_2],
@@ -1555,15 +1549,8 @@ fn analyzer_backend_record_and_striped_window_dedup_and_faults() {
     let dicts = InMemoryDictionaryProvider::new();
 
     // `ner.person` standalone in field 0 boosts `ner.phone_peer` in field 1 via `peer_detector_weights`!
-    let d_person = cbor_detector_with_ext_weight(
-        "ner.person",
-        r"NEVER_MATCH_XYZ",
-        -2.0,
-        0.7,
-        0.0,
-        1.5,
-        &[],
-    );
+    let d_person =
+        cbor_detector_with_ext_weight("ner.person", r"NEVER_MATCH_XYZ", -2.0, 0.7, 0.0, 1.5, &[]);
     let d_phone_peer = cbor_detector_with_ext_weight(
         "ner.phone_peer",
         r"\d{7}",
@@ -1634,11 +1621,7 @@ fn analyzer_backend_record_and_striped_window_dedup_and_faults() {
 
     // Striped scan & scan_window_candidates_with_analyzers: standalone span spanning stripe boundary
     // is emitted once and faults are propagated in WindowScanOutput.
-    let long_text = format!(
-        "{}Иван Петров{}",
-        "a ".repeat(64),
-        " b".repeat(64)
-    );
+    let long_text = format!("{}Иван Петров{}", "a ".repeat(64), " b".repeat(64));
     let striped_out = scan_text_striped_with_analyzers(
         &plan,
         &mut scratch,
@@ -1753,10 +1736,9 @@ fn plan_options_user_regexes_work_in_rust_mock_backend_and_reference_plan() {
         &[Arc::clone(&mock_backend) as Arc<dyn CandidateBackend>],
     )
     .unwrap();
-    let ref_plan =
-        ReferenceEngine::new()
-            .compile_sources_with_options(&sources, &BTreeSet::new(), &opts)
-            .unwrap();
+    let ref_plan = ReferenceEngine::new()
+        .compile_sources_with_options(&sources, &BTreeSet::new(), &opts)
+        .unwrap();
 
     assert_eq!(mock_backend.claimed(), vec!["user.emp_id"]);
     assert_eq!(rust_plan.detector_count(), 4);
@@ -1781,7 +1763,9 @@ fn plan_options_user_regexes_work_in_rust_mock_backend_and_reference_plan() {
     let budget = ScratchBudget::default();
     let mut rust_scratch = rust_plan.new_scratch(budget).unwrap();
     let mut hybrid_scratch = hybrid_plan.new_scratch(budget).unwrap();
-    let mut ref_scratch = ReferenceEngine::new().new_scratch(&ref_plan, budget).unwrap();
+    let mut ref_scratch = ReferenceEngine::new()
+        .new_scratch(&ref_plan, budget)
+        .unwrap();
 
     let out_rust = scan_text(&rust_plan, &mut rust_scratch, text, None).unwrap();
     let out_hybrid = scan_text(&hybrid_plan, &mut hybrid_scratch, text, None).unwrap();
@@ -1864,18 +1848,16 @@ fn plan_options_user_regexes_reject_nonlinear_patterns_and_key_collisions() {
             }],
             ..PlanOptions::default()
         };
-        let err = DetectionPlan::from_sources_with_options(sources.clone(), &BTreeSet::new(), &opts)
-            .unwrap_err();
+        let err =
+            DetectionPlan::from_sources_with_options(sources.clone(), &BTreeSet::new(), &opts)
+                .unwrap_err();
         assert!(
             matches!(err, DetectError::InvalidPattern { ref key, .. } if key == "user.redos"),
             "expected DetectError::InvalidPattern for {bad_pat:?}, got {err:?}"
         );
-        let ref_err = ReferencePlan::from_sources_with_options(
-            sources.clone(),
-            &BTreeSet::new(),
-            &opts,
-        )
-        .unwrap_err();
+        let ref_err =
+            ReferencePlan::from_sources_with_options(sources.clone(), &BTreeSet::new(), &opts)
+                .unwrap_err();
         assert!(matches!(ref_err, DetectError::InvalidPattern { .. }));
     }
 

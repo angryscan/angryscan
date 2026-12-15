@@ -127,7 +127,9 @@ impl ChildSpillFile {
             .take()
             .ok_or_else(|| E::from(io::Error::other("child spill writer already consumed")))?;
         writer.flush()?;
-        let mut file = writer.into_inner().map_err(io::IntoInnerError::into_error)?;
+        let mut file = writer
+            .into_inner()
+            .map_err(io::IntoInnerError::into_error)?;
         file.seek(SeekFrom::Start(0))?;
         let mut reader = BufReader::new(file);
 

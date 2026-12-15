@@ -1299,13 +1299,8 @@ fn extract_recursive_with_prefix(
         outer_sink,
         observer,
     };
-    let result = registry.extract_with_escalation_observed(
-        info,
-        input,
-        ctx,
-        &mut recursive_sink,
-        observer,
-    );
+    let result =
+        registry.extract_with_escalation_observed(info, input, ctx, &mut recursive_sink, observer);
     if ctx.depth > 0 {
         match &result {
             Ok(ExtractRouteOutcome::Completed { .. }) => outer_sink.commit_child_attempt(),

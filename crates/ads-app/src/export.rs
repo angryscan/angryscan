@@ -176,9 +176,11 @@ impl<'a> ExportService<'a> {
         let plan_state = self.workspace.plan_state();
         let catalog = DetectionPlanCatalog::new(Arc::clone(&plan_state.plan));
         let resolver = self.workspace.build_format_resolver();
-        let custom_validator = options
-            .custom_validator
-            .or_else(|| self.workspace.custom_validator().map(|v| &**v as &dyn CustomValidator));
+        let custom_validator = options.custom_validator.or_else(|| {
+            self.workspace
+                .custom_validator()
+                .map(|v| &**v as &dyn CustomValidator)
+        });
         let source_provider = self.workspace.composite_source_provider();
 
         let reveal_ctx = options.reveal_on_export.then(|| RevealOnExportContext {
