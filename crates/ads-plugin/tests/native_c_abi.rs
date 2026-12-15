@@ -999,6 +999,7 @@ fn c11_smoke_check_compiles_in_both_header_orders_under_strict_c11() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn c11_abi_v1_1_struct_layout_parity() {
     assert_eq!(ADS_ABI_MINOR_V1_1, 1);
 

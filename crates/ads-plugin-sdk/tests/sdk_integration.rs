@@ -948,6 +948,7 @@ unsafe extern "C" fn mock_check_cancelled(_ctx: *mut c_void) -> u8 {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn extractor_round_trip_probe_and_extract_stream() {
     let governor = governor_with_1mib_compute_scratch();
     let host = AdsHostApi::for_kind(governor, PluginKind::Extractor);
@@ -1880,6 +1881,7 @@ struct ShortHostHeader {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn truncated_host_and_extractor_struct_headers_are_rejected() {
     let governor = governor_with_1mib_compute_scratch();
     let host = AdsHostApi::for_kind(governor, PluginKind::Extractor);
@@ -1991,6 +1993,7 @@ fn truncated_host_and_extractor_struct_headers_are_rejected() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn truncated_connector_and_exporter_struct_headers_are_rejected() {
     let short_hdr = ShortStructHeader { struct_size: 4 };
 
