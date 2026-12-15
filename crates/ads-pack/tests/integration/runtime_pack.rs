@@ -1048,8 +1048,8 @@ fn signed_header_uncompressed_len_exceeding_limit_returns_pack_too_large_before_
 
 #[test]
 fn loads_m0_fixture_adspack_with_default_m1_metadata() {
-    let fixture_bytes = include_bytes!("../../ads-capi-detect/tests/fixtures/fixture.adspack");
-    let fixture_pub = include_str!("../../ads-capi-detect/tests/fixtures/fixture.pub");
+    let fixture_bytes = include_bytes!("../../../ads-capi-detect/tests/fixtures/fixture.adspack");
+    let fixture_pub = include_str!("../../../ads-capi-detect/tests/fixtures/fixture.pub");
     let pubkey = parse_pubkey_hex(fixture_pub).unwrap();
     let mut trust = TrustStore::empty();
     trust.add_pubkey(&pubkey).unwrap();

@@ -9,6 +9,9 @@ repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
 
+[lib]
+doctest = false
+
 [dependencies]
 ads-detect = { version = "0.1.0", path = "../ads-detect" }
 ads-extract = { version = "0.1.0", path = "../ads-extract" }

@@ -9,6 +9,9 @@ repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
 
+[lib]
+doctest = false
+
 [dependencies]
 ads-types = { version = "0.1.0", path = "../ads-types" }
 libm = "0.2"

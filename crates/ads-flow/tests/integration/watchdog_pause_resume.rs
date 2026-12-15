@@ -1567,13 +1567,18 @@ fn resume_resets_modified_giant_file_and_incremental_handles_zero_mtime_and_fast
 struct DelayingCheckpointSink {
     inner: RecordingSink,
     stripe0_flushed: Arc<AtomicBool>,
+    stripe1_flushed: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    checkpoint_recorded: Arc<(Mutex<bool>, std::sync::Condvar)>,
     flushed_snapshot: Arc<Mutex<Vec<u64>>>,
 }
 
 struct DelayingCheckpointWriter {
     inner: Box<dyn WorkerResultWriter>,
     stripe0_flushed: Arc<AtomicBool>,
+    stripe1_flushed: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    checkpoint_recorded: Arc<(Mutex<bool>, std::sync::Condvar)>,
     seen_stripe0_finding: bool,
+    seen_stripe1_finding: bool,
 }
 
 impl WorkerResultWriter for DelayingCheckpointWriter {
@@ -1593,20 +1598,42 @@ impl WorkerResultWriter for DelayingCheckpointWriter {
             self.stripe0_flushed.store(true, Ordering::Release);
             self.seen_stripe0_finding = false;
         }
+        if self.seen_stripe1_finding {
+            let (lock, cvar) = &*self.stripe1_flushed;
+            *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            cvar.notify_all();
+            self.seen_stripe1_finding = false;
+        }
         Ok(())
     }
 }
 
 impl DelayingCheckpointWriter {
+    fn wait_for_gate(gate: &(Mutex<bool>, std::sync::Condvar), label: &str) {
+        let (lock, cvar) = gate;
+        let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let (guard, _) = cvar
+            .wait_timeout_while(guard, Duration::from_secs(5), |ready| !*ready)
+            .unwrap_or_else(PoisonError::into_inner);
+        assert!(*guard, "timed out waiting for {label}");
+    }
+
     fn observe_batch(&mut self, batch: &FindingBatch) {
+        const STRIPE_SIZE: u64 = 512 * 1024;
         for finding in &batch.findings {
             if let [LocatorSegment::FileByteRange { start, .. }] =
                 finding.locator.segments.as_slice()
-                && *start < 512 * 1024
             {
-                self.seen_stripe0_finding = true;
-                // Delay flush of stripe 0 slightly so stripe 1 completes merge/flush first.
-                std::thread::sleep(Duration::from_millis(30));
+                if *start < STRIPE_SIZE {
+                    self.seen_stripe0_finding = true;
+                    // Hold stripe 0 until stripe 1 has flushed so out-of-order completion is exercised deterministically.
+                    Self::wait_for_gate(&self.stripe1_flushed, "stripe1_flushed");
+                } else if *start < 2 * STRIPE_SIZE {
+                    self.seen_stripe1_finding = true;
+                } else if *start >= 5 * STRIPE_SIZE {
+                    // Hold the final stripe until a periodic checkpoint is recorded below total_bytes.
+                    Self::wait_for_gate(&self.checkpoint_recorded, "checkpoint_recorded");
+                }
             }
         }
     }
@@ -1621,7 +1648,10 @@ impl ResultSink for DelayingCheckpointSink {
         Ok(Box::new(DelayingCheckpointWriter {
             inner,
             stripe0_flushed: Arc::clone(&self.stripe0_flushed),
+            stripe1_flushed: Arc::clone(&self.stripe1_flushed),
+            checkpoint_recorded: Arc::clone(&self.checkpoint_recorded),
             seen_stripe0_finding: false,
+            seen_stripe1_finding: false,
         }))
     }
 
@@ -1654,7 +1684,11 @@ impl ResultSink for DelayingCheckpointSink {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(checkpoint.watermark_byte);
-        self.inner.record_giant_file_checkpoint(checkpoint)
+        let res = self.inner.record_giant_file_checkpoint(checkpoint);
+        let (lock, cvar) = &*self.checkpoint_recorded;
+        *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        cvar.notify_all();
+        res
     }
 
     fn discard_staged_object(&self, object_id: u64) -> Result<(), SinkError> {
@@ -1681,6 +1715,8 @@ fn periodic_giant_checkpoint_only_counts_flushed_stripes_below_watermark() {
     let sink = Arc::new(DelayingCheckpointSink {
         inner: base_sink.clone(),
         stripe0_flushed: Arc::new(AtomicBool::new(false)),
+        stripe1_flushed: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+        checkpoint_recorded: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
         flushed_snapshot: Arc::new(Mutex::new(Vec::new())),
     });
 

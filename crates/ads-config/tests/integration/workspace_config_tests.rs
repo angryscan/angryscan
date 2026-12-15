@@ -118,12 +118,16 @@ fn concurrent_two_processes_register_40_scans_without_lost_updates() {
 
     let start_flag = temp.path().join("start.flag");
     let exe = std::env::current_exe().expect("current test exe");
+    let worker_name = module_path!().split_once("::").map_or_else(
+        || String::from("multi_process_worker_entrypoint"),
+        |(_, rest)| format!("{rest}::multi_process_worker_entrypoint"),
+    );
 
     let mut children = Vec::new();
     for worker_id in 0..2 {
         let child = Command::new(&exe)
             .arg("--exact")
-            .arg("multi_process_worker_entrypoint")
+            .arg(&worker_name)
             .arg("--nocapture")
             .env("ADS_TEST_MP_WORKSPACE", temp.path())
             .env("ADS_TEST_MP_WORKER_ID", worker_id.to_string())

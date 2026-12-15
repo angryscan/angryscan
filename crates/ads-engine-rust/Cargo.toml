@@ -9,6 +9,9 @@ repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
 
+[lib]
+doctest = false
+
 [dependencies]
 ads-pack = { version = "0.1.0", path = "../ads-pack", default-features = false }
 ads-pattern = { version = "0.1.0", path = "../ads-pattern" }
@@ -31,7 +34,7 @@ regex-syntax = { version = "0.8", default-features = false, features = ["std"] }
 ads-mask = { version = "0.1.0", path = "../ads-mask" }
 ads-types = { version = "0.1.0", path = "../ads-types" }
 proptest = "1"
-semver = "1"
+semver = { version = "1", features = ["serde"] }
 
 [lints]
 workspace = true

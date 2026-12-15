@@ -760,9 +760,13 @@ fn inline_hex_pubkey_is_not_shadowed_by_same_named_file_in_cwd() {
         .expect("write shadowed pubkey file");
 
     let exe = std::env::current_exe().expect("current test exe");
+    let worker_name = module_path!().split_once("::").map_or_else(
+        || String::from("inline_pubkey_cwd_shadow_worker"),
+        |(_, rest)| format!("{rest}::inline_pubkey_cwd_shadow_worker"),
+    );
     let output = Command::new(&exe)
         .arg("--exact")
-        .arg("inline_pubkey_cwd_shadow_worker")
+        .arg(&worker_name)
         .arg("--nocapture")
         .current_dir(temp.path())
         .env("ADS_TEST_LEGIT_PUBKEY_HEX", &legit_hex)

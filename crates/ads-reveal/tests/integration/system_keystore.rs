@@ -188,9 +188,13 @@ mod linux_headless {
     #[test]
     fn system_keystore_headless_dbus_disabled_falls_back_cleanly() {
         let exe = std::env::current_exe().expect("current test executable");
+        let child_name = module_path!().split_once("::").map_or_else(
+            || String::from("system_keystore_headless_child"),
+            |(_, rest)| format!("{rest}::system_keystore_headless_child"),
+        );
         let output = Command::new(exe)
             .arg("--exact")
-            .arg("linux_headless::system_keystore_headless_child")
+            .arg(&child_name)
             .arg("--nocapture")
             .env("DBUS_SESSION_BUS_ADDRESS", "")
             .env("ADS_TEST_HEADLESS_CHILD", "1")

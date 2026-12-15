@@ -10,6 +10,7 @@ homepage.workspace = true
 authors.workspace = true
 
 [lib]
+doctest = false
 name = "angryscan_detect"
 crate-type = ["cdylib", "staticlib", "rlib"]
 

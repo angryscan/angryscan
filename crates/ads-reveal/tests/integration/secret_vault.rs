@@ -701,10 +701,14 @@ fn multi_process_concurrent_sets_preserve_all_keys_under_vault_lock() {
     let key = LedgerMasterKey::from_bytes(key_bytes);
     let key_hex = hex::encode(key_bytes);
     let exe = std::env::current_exe().expect("current test executable");
+    let child_name = module_path!().split_once("::").map_or_else(
+        || String::from("multi_process_concurrent_set_child"),
+        |(_, rest)| format!("{rest}::multi_process_concurrent_set_child"),
+    );
 
     let child_a = Command::new(&exe)
         .arg("--exact")
-        .arg("multi_process_concurrent_set_child")
+        .arg(&child_name)
         .arg("--nocapture")
         .env("ADS_VAULT_TEST_CHILD", "1")
         .env("ADS_VAULT_TEST_DIR", dir.path())
@@ -718,7 +722,7 @@ fn multi_process_concurrent_sets_preserve_all_keys_under_vault_lock() {
 
     let child_b = Command::new(&exe)
         .arg("--exact")
-        .arg("multi_process_concurrent_set_child")
+        .arg(&child_name)
         .arg("--nocapture")
         .env("ADS_VAULT_TEST_CHILD", "1")
         .env("ADS_VAULT_TEST_DIR", dir.path())

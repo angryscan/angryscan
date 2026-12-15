@@ -168,27 +168,32 @@ fn load_test_pack() -> Pack {
     Pack::from_bytes(&pack_bytes, &trust, &PackLoadLimits::default()).unwrap()
 }
 
-fn build_test_plan() -> (Arc<DetectionPlan>, Vec<Pack>) {
-    let plan_pack = Arc::new(load_test_pack());
-    let extra_pack = load_test_pack();
-    let opts = PlanOptions {
-        user_signatures: vec![UserSignature {
-            key: String::from("custom.token"),
-            literal: String::from("SECRET_TOKEN_XYZ"),
-            severity: Severity::Critical,
-            boundary_mode: UserSigBoundary::WholeWord,
-            case_insensitive: false,
-            mask_default: MaskConfig::default(),
-        }],
-        ..PlanOptions::default()
-    };
-    let plan = DetectionPlan::from_sources_with_options(
-        [(ads_pack::PackSourceKind::Builtin, plan_pack)],
-        &BTreeSet::new(),
-        &opts,
-    )
-    .unwrap();
-    (Arc::new(plan), vec![extra_pack])
+fn build_test_plan() -> (Arc<DetectionPlan>, &'static [Pack]) {
+    static CACHED: std::sync::OnceLock<(Arc<DetectionPlan>, Vec<Pack>)> =
+        std::sync::OnceLock::new();
+    let (plan, packs) = CACHED.get_or_init(|| {
+        let plan_pack = Arc::new(load_test_pack());
+        let extra_pack = load_test_pack();
+        let opts = PlanOptions {
+            user_signatures: vec![UserSignature {
+                key: String::from("custom.token"),
+                literal: String::from("SECRET_TOKEN_XYZ"),
+                severity: Severity::Critical,
+                boundary_mode: UserSigBoundary::WholeWord,
+                case_insensitive: false,
+                mask_default: MaskConfig::default(),
+            }],
+            ..PlanOptions::default()
+        };
+        let plan = DetectionPlan::from_sources_with_options(
+            [(ads_pack::PackSourceKind::Builtin, plan_pack)],
+            &BTreeSet::new(),
+            &opts,
+        )
+        .unwrap();
+        (Arc::new(plan), vec![extra_pack])
+    });
+    (Arc::clone(plan), packs.as_slice())
 }
 
 fn detector_manifest() -> Vec<DetectorManifestEntry> {
@@ -336,7 +341,7 @@ fn post_scan_jsonl_occurrence_and_group_by_value_exclude_hmac_and_raw() {
         format: ExportFormat::Jsonl,
         group_by: ExportGroupBy::Occurrence,
         localizer: Localizer::new("ru"),
-        packs: &packs,
+        packs,
         ..PostScanExportOptions::default()
     };
     export_scan_to_writer(&ro, &mut occ_buf, &occ_opts).unwrap();
@@ -357,7 +362,7 @@ fn post_scan_jsonl_occurrence_and_group_by_value_exclude_hmac_and_raw() {
         format: ExportFormat::Jsonl,
         group_by: ExportGroupBy::Value,
         localizer: Localizer::new("en"),
-        packs: &packs,
+        packs,
         ..PostScanExportOptions::default()
     };
     export_scan_to_writer(&ro, &mut val_buf, &val_opts).unwrap();
@@ -412,7 +417,7 @@ fn post_scan_csv_localized_bom_formula_escape_and_group_by_value() {
             format: ExportFormat::Csv,
             group_by: ExportGroupBy::Occurrence,
             localizer: Localizer::new("ru"),
-            packs: &packs,
+            packs,
             excel_bom: true,
             ..PostScanExportOptions::default()
         },
@@ -439,7 +444,7 @@ fn post_scan_csv_localized_bom_formula_escape_and_group_by_value() {
             format: ExportFormat::Csv,
             group_by: ExportGroupBy::Value,
             localizer: Localizer::new("en"),
-            packs: &packs,
+            packs,
             excel_bom: false,
             ..PostScanExportOptions::default()
         },
@@ -554,7 +559,7 @@ fn post_scan_sarif_computes_lazy_line_col_and_logical_locations() {
         &PostScanExportOptions {
             format: ExportFormat::Sarif,
             localizer: Localizer::new("en"),
-            packs: &packs,
+            packs,
             tool_version: String::from("0.1.0"),
             ..PostScanExportOptions::default()
         },
@@ -661,7 +666,7 @@ fn post_scan_html_is_100_percent_offline_with_kpi_svg_and_escaping() {
         &PostScanExportOptions {
             format: ExportFormat::Html,
             localizer: Localizer::new("ru"),
-            packs: &packs,
+            packs,
             ..PostScanExportOptions::default()
         },
     )
@@ -727,7 +732,7 @@ fn post_scan_xlsx_has_four_localized_sheets_and_handles_overflow() {
         &PostScanExportOptions {
             format: ExportFormat::Xlsx,
             localizer: Localizer::new("ru"),
-            packs: &packs,
+            packs,
             xlsx_max_rows_per_sheet: 4, // 1 header + 3 data rows per Findings sheet => 3 sheets for 7 findings
             ..PostScanExportOptions::default()
         },
@@ -795,7 +800,7 @@ fn post_scan_paused_scan_behavior_for_jsonl_csv_and_xlsx() {
                 format,
                 group_by: ExportGroupBy::Value,
                 localizer: localizer.clone(),
-                packs: &packs,
+                packs,
                 ..PostScanExportOptions::default()
             },
         )
@@ -818,7 +823,7 @@ fn post_scan_paused_scan_behavior_for_jsonl_csv_and_xlsx() {
         &PostScanExportOptions {
             format: ExportFormat::Xlsx,
             localizer: localizer.clone(),
-            packs: &packs,
+            packs,
             ..PostScanExportOptions::default()
         },
     )
@@ -831,7 +836,9 @@ fn post_scan_paused_scan_behavior_for_jsonl_csv_and_xlsx() {
     assert!(findings_sheet.contains("4276-****-****-5679"));
 }
 
-fn run_reveal_test_scan(tmp: &TempDir) -> (std::path::PathBuf, Arc<DetectionPlan>, Vec<Pack>) {
+fn run_reveal_test_scan(
+    tmp: &TempDir,
+) -> (std::path::PathBuf, Arc<DetectionPlan>, &'static [Pack]) {
     let gov = test_governor();
     let (plan, packs) = build_test_plan();
 
@@ -902,7 +909,7 @@ fn post_scan_include_raw_values_errors_without_key_or_reveal_context() {
             include_raw_values: true,
             reveal_on_export: None,
             localizer: localizer.clone(),
-            packs: &packs,
+            packs,
             ..PostScanExportOptions::default()
         },
     )
@@ -926,7 +933,7 @@ fn post_scan_include_raw_values_errors_without_key_or_reveal_context() {
                 source_provider: None,
             }),
             localizer,
-            packs: &packs,
+            packs,
             ..PostScanExportOptions::default()
         },
     )
@@ -960,7 +967,7 @@ fn post_scan_reveal_on_export_resolves_intact_and_marks_changed_or_missing() {
             include_raw_values: true,
             reveal_on_export: Some(ctx),
             localizer: localizer.clone(),
-            packs: &packs,
+            packs,
             ..PostScanExportOptions::default()
         },
     )
@@ -1030,7 +1037,7 @@ fn post_scan_reveal_on_export_supports_distinct_jsonl_and_csv_columns() {
             include_raw_values: true,
             reveal_on_export: Some(ctx),
             localizer: localizer.clone(),
-            packs: &packs,
+            packs,
             ..PostScanExportOptions::default()
         },
     )
@@ -1052,7 +1059,7 @@ fn post_scan_reveal_on_export_supports_distinct_jsonl_and_csv_columns() {
             include_raw_values: true,
             reveal_on_export: Some(ctx),
             localizer,
-            packs: &packs,
+            packs,
             ..PostScanExportOptions::default()
         },
     )
@@ -1108,7 +1115,7 @@ fn default_include_raw_values_false_never_emits_persisted_raw_in_any_format() {
             &PostScanExportOptions {
                 format,
                 localizer: Localizer::new("en"),
-                packs: &packs,
+                packs,
                 include_raw_values: false,
                 ..PostScanExportOptions::default()
             },
@@ -1182,7 +1189,7 @@ fn f4_reveal_on_export_uses_manifest_detector_key_when_finding_key_is_empty() {
                 source_provider: None,
             }),
             localizer: Localizer::new("en"),
-            packs: &packs,
+            packs,
             ..PostScanExportOptions::default()
         },
     )
@@ -1235,7 +1242,7 @@ fn f5_paused_scan_ignores_stale_distinct_index_in_html_and_xlsx_summary() {
         &PostScanExportOptions {
             format: ExportFormat::Html,
             localizer: localizer.clone(),
-            packs: &packs,
+            packs,
             ..PostScanExportOptions::default()
         },
     )
@@ -1251,7 +1258,7 @@ fn f5_paused_scan_ignores_stale_distinct_index_in_html_and_xlsx_summary() {
         &PostScanExportOptions {
             format: ExportFormat::Xlsx,
             localizer: localizer.clone(),
-            packs: &packs,
+            packs,
             ..PostScanExportOptions::default()
         },
     )
@@ -1330,7 +1337,7 @@ fn f6_reveal_distinct_tries_subsequent_occurrences_in_same_object() {
                 source_provider: None,
             }),
             localizer: Localizer::new("en"),
-            packs: &packs,
+            packs,
             ..PostScanExportOptions::default()
         },
     )
@@ -1402,7 +1409,7 @@ fn f1_sarif_utf8_columns_and_oob_omission_in_single_pass() {
         &PostScanExportOptions {
             format: ExportFormat::Sarif,
             localizer: Localizer::new("ru"),
-            packs: &packs,
+            packs,
             ..PostScanExportOptions::default()
         },
     )
@@ -1521,7 +1528,7 @@ fn gate8_f1_exports_1500_affected_objects_in_object_id_asc_order_across_all_form
     let expected_ids: Vec<u64> = (1..=TOTAL_AFFECTED).collect();
 
     // 1. JSONL
-    let jsonl_buf = export_format_bytes(&ro, ExportFormat::Jsonl, &packs);
+    let jsonl_buf = export_format_bytes(&ro, ExportFormat::Jsonl, packs);
     let jsonl_ids: Vec<u64> = String::from_utf8(jsonl_buf)
         .unwrap()
         .lines()
@@ -1534,7 +1541,7 @@ fn gate8_f1_exports_1500_affected_objects_in_object_id_asc_order_across_all_form
     assert_eq!(jsonl_ids, expected_ids);
 
     // 2. CSV
-    let csv_buf = export_format_bytes(&ro, ExportFormat::Csv, &packs);
+    let csv_buf = export_format_bytes(&ro, ExportFormat::Csv, packs);
     let csv_ids: Vec<u64> = String::from_utf8(csv_buf)
         .unwrap()
         .lines()
@@ -1544,7 +1551,7 @@ fn gate8_f1_exports_1500_affected_objects_in_object_id_asc_order_across_all_form
     assert_eq!(csv_ids, expected_ids);
 
     // 3. SARIF
-    let sarif_buf = export_format_bytes(&ro, ExportFormat::Sarif, &packs);
+    let sarif_buf = export_format_bytes(&ro, ExportFormat::Sarif, packs);
     let sarif: serde_json::Value = serde_json::from_slice(&sarif_buf).unwrap();
     let sarif_ids: Vec<u64> = sarif["runs"][0]["results"]
         .as_array()
@@ -1555,7 +1562,7 @@ fn gate8_f1_exports_1500_affected_objects_in_object_id_asc_order_across_all_form
     assert_eq!(sarif_ids, expected_ids);
 
     // 4. HTML (both Affected Objects table and Findings table)
-    let html_buf = export_format_bytes(&ro, ExportFormat::Html, &packs);
+    let html_buf = export_format_bytes(&ro, ExportFormat::Html, packs);
     let html = String::from_utf8(html_buf).unwrap();
     assert!(!html.contains("clean_ignored.txt"));
     assert!(!html.contains("skipped_ignored.txt"));
@@ -1565,7 +1572,7 @@ fn gate8_f1_exports_1500_affected_objects_in_object_id_asc_order_across_all_form
     assert_eq!(html_ids, expected_twice);
 
     // 5. XLSX (Affected Objects sheet + Findings sheet)
-    let xlsx_buf = export_format_bytes(&ro, ExportFormat::Xlsx, &packs);
+    let xlsx_buf = export_format_bytes(&ro, ExportFormat::Xlsx, packs);
     let entries = read_zip_entries(xlsx_buf);
     let affected_sheet = entries.get("xl/worksheets/sheet2.xml").unwrap();
     let findings_sheet = entries.get("xl/worksheets/sheet4.xml").unwrap();
@@ -1675,7 +1682,7 @@ fn gate8_f2_distinct_reveal_skips_deleted_file_with_many_occurrences_to_intact_f
             include_raw_values: true,
             reveal_on_export: Some(ctx),
             localizer: Localizer::new("en"),
-            packs: &packs,
+            packs,
             ..PostScanExportOptions::default()
         },
     )
@@ -1695,7 +1702,7 @@ fn gate8_f2_distinct_reveal_skips_deleted_file_with_many_occurrences_to_intact_f
             include_raw_values: true,
             reveal_on_export: Some(ctx),
             localizer: Localizer::new("en"),
-            packs: &packs,
+            packs,
             ..PostScanExportOptions::default()
         },
     )
@@ -1731,7 +1738,7 @@ fn gate8_f3_reveal_on_export_succeeds_for_sarif_html_xlsx_and_csv() {
             include_raw_values: true,
             reveal_on_export: Some(ctx),
             localizer: Localizer::new("en"),
-            packs: &packs,
+            packs,
             ..PostScanExportOptions::default()
         },
     )
@@ -1752,7 +1759,7 @@ fn gate8_f3_reveal_on_export_succeeds_for_sarif_html_xlsx_and_csv() {
             include_raw_values: true,
             reveal_on_export: Some(ctx),
             localizer: Localizer::new("en"),
-            packs: &packs,
+            packs,
             ..PostScanExportOptions::default()
         },
     )
@@ -1773,7 +1780,7 @@ fn gate8_f3_reveal_on_export_succeeds_for_sarif_html_xlsx_and_csv() {
             include_raw_values: true,
             reveal_on_export: Some(ctx),
             localizer: Localizer::new("en"),
-            packs: &packs,
+            packs,
             ..PostScanExportOptions::default()
         },
     )
@@ -1865,7 +1872,7 @@ fn gate8_f2_distinct_reveal_returns_immediately_on_unsupported_detector() {
                 source_provider: None,
             }),
             localizer: Localizer::new("en"),
-            packs: &packs,
+            packs,
             ..PostScanExportOptions::default()
         },
     )
@@ -1884,8 +1891,8 @@ fn gate8_f2_distinct_reveal_returns_immediately_on_unsupported_detector() {
 fn post_scan_export_supports_shared_arc_packs() {
     let tmp = TempDir::new().unwrap();
     let gov = test_governor();
-    let (plan, packs) = build_test_plan();
-    let shared_packs: Vec<Arc<Pack>> = packs.into_iter().map(Arc::new).collect();
+    let (plan, _) = build_test_plan();
+    let shared_packs: Vec<Arc<Pack>> = vec![Arc::new(load_test_pack())];
 
     let store = ScanStore::create(tmp.path().join("scans"), make_store_config(false), gov).unwrap();
     let scan_dir = store.scan_dir().to_path_buf();
@@ -2010,7 +2017,7 @@ fn post_scan_reveal_on_export_supports_non_file_uri_with_provider_and_marks_unsu
                 source_provider: None,
             }),
             localizer: Localizer::new("en"),
-            packs: &packs,
+            packs,
             ..PostScanExportOptions::default()
         },
     )
@@ -2040,7 +2047,7 @@ fn post_scan_reveal_on_export_supports_non_file_uri_with_provider_and_marks_unsu
                 source_provider: Some(&PgExportProvider),
             }),
             localizer: Localizer::new("en"),
-            packs: &packs,
+            packs,
             ..PostScanExportOptions::default()
         },
     )
@@ -2182,7 +2189,7 @@ fn extensible_post_scan_exporter_registry_and_stage_b_helpers_zero_hmac() {
 
     let opts = PostScanExportOptions {
         localizer: Localizer::new("en"),
-        packs: &packs,
+        packs,
         include_raw_values: false,
         ..PostScanExportOptions::default()
     };

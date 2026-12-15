@@ -1,0 +1,18 @@
+[profile.default]
+test-threads = 8
+slow-timeout = { period = "60s", terminate-after = 3 }
+
+[test-groups]
+# C-ABI integration tests invoke nested `cargo build` and contend on the target/ lock.
+cabi-cargo-build = { max-threads = 1 }
+# Heavy RAM/tmpfs stress tests (256 MiB / 250k clean files / 64 MiB stream) with wall-clock bounds.
+heavy-io = { max-threads = 2 }
+
+[[profile.default.overrides]]
+filter = 'binary(c11_detect) | binary(c11_full) | binary(e2e_smoke_pack)'
+test-group = 'cabi-cargo-build'
+
+[[profile.default.overrides]]
+filter = 'binary(quiet_ram_ceiling) | (package(ads-flow) & test(/^e2e_flow_extract_store::/))'
+test-group = 'heavy-io'
+threads-required = 2

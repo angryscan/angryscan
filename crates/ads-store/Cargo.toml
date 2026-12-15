@@ -9,6 +9,9 @@ repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
 
+[lib]
+doctest = false
+
 [dependencies]
 ads-mem = { version = "0.1.0", path = "../ads-mem" }
 ads-sink = { version = "0.1.0", path = "../ads-sink" }

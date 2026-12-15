@@ -9,6 +9,9 @@ repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
 
+[lib]
+doctest = false
+
 [dependencies]
 hmac = { version = "0.12", default-features = false }
 serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }

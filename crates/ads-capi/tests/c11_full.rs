@@ -41,8 +41,15 @@ fn target_profile_dir(root: &Path) -> PathBuf {
 fn ensure_full_shared_lib(root: &Path, profile_dir: &Path) -> PathBuf {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut cmd = Command::new(cargo);
-    cmd.current_dir(root)
-        .args(["build", "--offline", "-p", "ads-capi"]);
+    cmd.current_dir(root).args([
+        "rustc",
+        "--offline",
+        "-p",
+        "ads-capi",
+        "--lib",
+        "--crate-type",
+        "cdylib",
+    ]);
     if !cfg!(debug_assertions) {
         cmd.arg("--release");
     }

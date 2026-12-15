@@ -9,6 +9,9 @@ repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
 
+[lib]
+doctest = false
+
 [features]
 default = []
 compiler = [
@@ -19,11 +22,6 @@ compiler = [
     "dep:toml",
     "dep:zstd",
 ]
-
-[[test]]
-name = "compiler_pack"
-path = "tests/compiler_pack.rs"
-required-features = ["compiler"]
 
 [dependencies]
 ads-mask = { version = "0.1.0", path = "../ads-mask" }
