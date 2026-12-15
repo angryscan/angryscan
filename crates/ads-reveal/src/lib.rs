@@ -6,6 +6,7 @@ pub mod masker;
 pub mod resolver;
 pub mod reveal;
 pub mod rewriter;
+pub mod source_provider;
 pub mod vault;
 pub mod verify;
 #[cfg(windows)]
@@ -35,13 +36,17 @@ pub use masker::{
 };
 pub use resolver::{
     DEFAULT_CONTEXT_RADIUS_CHARS, FlatFileLocatorResolver, LocatorResolver, ResolveLocatorRequest,
-    ResolveOutcome, ResolvedContextMeta, ResolvedLocatorSpan,
+    ResolveOutcome, ResolvedContextMeta, ResolvedLocatorSpan, resolve_with_source_provider,
 };
 pub use reveal::{
     ObjectRevealOutcome, ObjectRevealRequest, OnDemandReveal, RevealOptions, RevealOutcome,
     RevealRequest, RevealedOccurrence,
 };
 pub use rewriter::{FlatFileRewriter, FormatRewriter, MaskDispatcher};
+pub use source_provider::{
+    CompositeSourceLocatorProvider, LocalFileSourceProvider, SourceLocatorProvider,
+    SourceProviderError, SourceSlice, is_non_file_uri, parse_file_uri_to_path,
+};
 pub use vault::{
     MAX_VAULT_FILE_BYTES, RotateReport, SecretEntryMeta, SecretVault, SecretVaultError,
     VAULT_AEAD_XCHACHA20_POLY1305, VAULT_FORMAT_VERSION, VAULT_HEADER_LEN, VAULT_KDF_HKDF_SHA256,

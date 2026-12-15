@@ -776,7 +776,7 @@ fn reveal_context_service_handles_cp1251_csv_and_literal_percent20_paths() {
                 &RevealContextOptions {
                     mode: ContextDisplayMode::MaskAllFindings,
                     context_radius_chars: 64,
-                    custom_validator: None,
+                    ..RevealContextOptions::default()
                 },
             )
             .expect("reveal MaskAllFindings");
@@ -804,7 +804,7 @@ fn reveal_context_service_handles_cp1251_csv_and_literal_percent20_paths() {
                 &RevealContextOptions {
                     mode: ContextDisplayMode::MaskTargetOnly,
                     context_radius_chars: 64,
-                    custom_validator: None,
+                    ..RevealContextOptions::default()
                 },
             )
             .expect("reveal MaskTargetOnly");
@@ -832,7 +832,7 @@ fn reveal_context_service_handles_cp1251_csv_and_literal_percent20_paths() {
                 &RevealContextOptions {
                     mode: ContextDisplayMode::Raw,
                     context_radius_chars: 64,
-                    custom_validator: None,
+                    ..RevealContextOptions::default()
                 },
             )
             .expect("reveal Raw");
@@ -4652,4 +4652,444 @@ fn workspace_and_scan_options_inject_extractor_registry_and_attempt_observer() {
             .iter()
             .any(|e| e == "completed:plugin.pdfium.resume")
     );
+}
+
+#[test]
+fn non_fs_source_providers_locator_delegates_custom_validator_and_mixed_mask_scan() {
+    use ads_app::{
+        CustomValidator, LocatorResolverDelegate, MaskObjectDisposition, SourceLocatorProvider,
+        SourceProviderError, SourceSlice, Verdict,
+    };
+    use ads_extract::ExtractContext;
+    use ads_extract::source::RandomAccessSource;
+    use ads_sink::{FindingBatch, FindingRecord, ObjectScanSummary, ObjectStatus, ResultSink};
+    use ads_store::{ScanStore, ScanStoreConfig};
+    use ads_types::{DetectorId, FindingFlags, Locator, LocatorSegment, NORMALIZER_VERSION_V1, ReadPlan};
+    use ads_validate::ValidatorSpec;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingValidator {
+        calls: AtomicUsize,
+    }
+    impl CustomValidator for CountingValidator {
+        fn validate_batch(
+            &self,
+            plugin_id: &str,
+            _detector_key: &str,
+            values: &[&[u8]],
+            out_verdicts: &mut [Verdict],
+        ) {
+            if plugin_id == "val.corp" {
+                self.calls.fetch_add(values.len(), Ordering::SeqCst);
+                out_verdicts.fill(Verdict::Pass);
+            } else {
+                out_verdicts.fill(Verdict::Unknown);
+            }
+        }
+    }
+
+    struct MockPgSourceProvider {
+        calls: AtomicUsize,
+        row_text: String,
+    }
+    impl SourceLocatorProvider for MockPgSourceProvider {
+        #[allow(clippy::unnecessary_literal_bound)]
+        fn provider_name(&self) -> &str {
+            "mock-postgres"
+        }
+
+        fn supports(&self, uri: &str, locator: &Locator) -> bool {
+            uri.starts_with("postgres://")
+                && matches!(
+                    locator.segments.as_slice(),
+                    [LocatorSegment::DbRecord { .. } | LocatorSegment::FileByteRange { .. }]
+                )
+        }
+
+        fn read_locator_slice(
+            &self,
+            uri: &str,
+            locator: &Locator,
+            _context_bytes: usize,
+        ) -> Result<SourceSlice, SourceProviderError> {
+            if !self.supports(uri, locator) {
+                return Err(SourceProviderError::UnsupportedLocator);
+            }
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(SourceSlice::from_text(self.row_text.clone()))
+        }
+    }
+
+    struct MockDocDelegate {
+        calls: AtomicUsize,
+        page_text: String,
+    }
+    impl LocatorResolverDelegate for MockDocDelegate {
+        #[allow(clippy::unnecessary_literal_bound)]
+        fn delegate_name(&self) -> &str {
+            "mock-pdf-delegate"
+        }
+
+        fn supports(&self, file_path: &Path, locator: &Locator) -> bool {
+            file_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+                && matches!(
+                    locator.segments.as_slice(),
+                    [LocatorSegment::DocumentPage { .. }]
+                )
+        }
+
+        fn resolve_document_page_text(
+            &self,
+            _source: &Arc<dyn RandomAccessSource>,
+            _name_hint: Option<&str>,
+            page: u32,
+            _ctx: &ExtractContext<'_>,
+        ) -> Result<Option<String>, ads_extract::ExtractError> {
+            if page == 3 {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                return Ok(Some(self.page_text.clone()));
+            }
+            Ok(None)
+        }
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("ws");
+    let store = WorkspaceStore::portable(&ws_dir);
+    store.init_dirs().expect("init dirs");
+    let sk = signing_key(91);
+    store
+        .save_trust(&TrustConfig {
+            schema_version: 1,
+            use_builtin_keys: false,
+            trusted_pubkeys: vec![hex::encode(sk.verifying_key().as_bytes())],
+        })
+        .expect("save trust");
+
+    let mut det = cbor_detector(
+        "corp.custom.id",
+        "1.0.0",
+        r"CORP-[0-9]{6}",
+        "Alnum",
+        "Alnum",
+        "high",
+        "Raw",
+    );
+    {
+        let map = det.as_map_mut().expect("map");
+        let idx = map
+            .iter()
+            .position(|(k, _)| k.as_text() == Some("validators"))
+            .expect("validators");
+        map[idx].1 = ciborium::Value::serialized(&vec![ValidatorSpec::CustomValidator {
+            plugin_id: String::from("val.corp"),
+        }])
+        .expect("serialize validators");
+    }
+    let pack_bytes =
+        build_signed_pack_bytes(&sk, "pack.corp.m25d", "1.0.0", &[det], &BTreeMap::new());
+    fs::write(store.paths().packs_dir().join("corp.adspack"), pack_bytes).expect("write pack");
+
+    let validator = Arc::new(CountingValidator {
+        calls: AtomicUsize::new(0),
+    });
+    let pg_text = "pg row: CORP-111111 and CORP-222222";
+    let pg_provider = Arc::new(MockPgSourceProvider {
+        calls: AtomicUsize::new(0),
+        row_text: String::from(pg_text),
+    });
+    let doc_delegate = Arc::new(MockDocDelegate {
+        calls: AtomicUsize::new(0),
+        page_text: String::from("page 3: CORP-333333"),
+    });
+
+    let mut open_opts = WorkspaceOpenOptions::portable(&ws_dir);
+    open_opts.pack_discovery.env_packs_dir_override = Some(None);
+    open_opts.pack_discovery.binary_packs_dir_override = Some(None);
+    open_opts.custom_validator = Some(Arc::clone(&validator) as Arc<dyn CustomValidator + Send + Sync>);
+    open_opts.source_locator_providers =
+        vec![Arc::clone(&pg_provider) as Arc<dyn SourceLocatorProvider>];
+    open_opts.locator_delegates =
+        vec![Arc::clone(&doc_delegate) as Arc<dyn LocatorResolverDelegate>];
+
+    let ws = Workspace::open_with_keystore(open_opts, Box::new(InMemoryKeystoreBackend::new()))
+        .expect("open workspace with M3 hooks");
+    assert_eq!(ws.source_locator_providers().len(), 1);
+    assert_eq!(ws.locator_delegates().len(), 1);
+
+    let key = ws.active_key();
+    let key_id = *key.key_id();
+    let plan = ws.plan();
+    let det_id = plan.find_detector("corp.custom.id").unwrap_or(DetectorId(0));
+    let hmac1 = key.compute_value_hmac("corp.custom.id", NORMALIZER_VERSION_V1, b"CORP-111111");
+    let hmac2 = key.compute_value_hmac("corp.custom.id", NORMALIZER_VERSION_V1, b"CORP-222222");
+    let hmac3 = key.compute_value_hmac("corp.custom.id", NORMALIZER_VERSION_V1, b"CORP-333333");
+
+    // Local file + synthetic PDF file for M2 reveal_finding_at_path + delegate
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    let a_path = data_dir.join("a.txt");
+    let a_text = "local CORP-111111 end";
+    fs::write(&a_path, a_text.as_bytes()).expect("write a.txt");
+    let a_uri = format!("file://{}", a_path.display());
+    let a_start = a_text.find("CORP-111111").unwrap() as u64;
+    let a_end = a_start + "CORP-111111".len() as u64;
+
+    let pdf_path = data_dir.join("delegated.pdf");
+    fs::write(&pdf_path, b"%PDF-1.7\n%stub").expect("write pdf");
+
+    let pg_uri = "postgres://db/app#public.users";
+    let pg_first_start = pg_text.find("CORP-111111").unwrap() as u64;
+    let pg_first_end = pg_first_start + "CORP-111111".len() as u64;
+    let pg_second_start = pg_text.find("CORP-222222").unwrap() as u64;
+    let pg_second_end = pg_second_start + "CORP-222222".len() as u64;
+
+    let make_finding = |object_id: u64, value_hmac: ads_types::Hmac256, locator: Locator| FindingRecord {
+        object_id,
+        detector_id: det_id,
+        severity: Severity::High,
+        flags: FindingFlags::default(),
+        value_hmac,
+        masked_preview: ads_types::MaskedPreview::from("CORP-******"),
+        locator,
+        confidence_bp: 10_000,
+        detector_key: String::from("corp.custom.id"),
+        normalizer: ads_types::Normalizer::Raw,
+        normalizer_version: NORMALIZER_VERSION_V1,
+        raw_value: None,
+        sanitized_context: None,
+    };
+
+    // Persist a mixed scan (file:// object_id=1 + postgres:// object_id=2 with 2 findings + delegated.pdf object_id=3)
+    let scan_ulid = "01JMIXEDSCANM25D0000000001";
+    let scan_store = ScanStore::create(
+        ws.paths().data_dir(),
+        ScanStoreConfig {
+            scan_ulid: Some(String::from(scan_ulid)),
+            started_at_ns: 1_700_000_000,
+            key_id,
+            plan_fingerprint: ws.plan_fingerprint(),
+            read_plan: ReadPlan::Full,
+            scan_profile: ws.active_profile().id,
+            include_raw_values: false,
+            distinct_spill_threshold_bytes: 0,
+            detector_manifest: ads_app::detector_manifest_from_plan(&plan),
+            untrusted_packs_allowed: false,
+            untrusted_pack_ids: Vec::new(),
+            targets: vec![data_dir.display().to_string(), String::from(pg_uri)],
+            job_id: None,
+            trigger: ads_app::ScanTrigger::Cli,
+        },
+        Arc::clone(ws.governor()),
+    )
+    .expect("create mixed scan");
+
+    let mut w = scan_store.open_worker_writer(0).expect("open writer");
+    let mut sum1 = ObjectScanSummary::new(1, &a_uri, ObjectStatus::Affected);
+    sum1.occurrence_count = 1;
+    sum1.distinct_value_count = 1;
+    let f1 = make_finding(1, hmac1, Locator::file_byte_range(&a_uri, a_start, a_end));
+
+    let mut sum2 = ObjectScanSummary::new(2, pg_uri, ObjectStatus::Affected);
+    sum2.occurrence_count = 2;
+    sum2.distinct_value_count = 2;
+    let f2a = make_finding(
+        2,
+        hmac1,
+        Locator::new(
+            pg_uri,
+            vec![LocatorSegment::DbRecord {
+                schema: Some(String::from("public")),
+                table: String::from("users"),
+                row_locator: String::from("id=1"),
+                column: String::from("notes"),
+                byte_range: Some((pg_first_start, pg_first_end)),
+            }],
+        ),
+    );
+    let f2b = make_finding(
+        2,
+        hmac2,
+        Locator::new(
+            pg_uri,
+            vec![LocatorSegment::DbRecord {
+                schema: Some(String::from("public")),
+                table: String::from("users"),
+                row_locator: String::from("id=1"),
+                column: String::from("notes"),
+                byte_range: Some((pg_second_start, pg_second_end)),
+            }],
+        ),
+    );
+
+    let pdf_uri = format!("file://{}", pdf_path.display());
+    let mut sum3 = ObjectScanSummary::new(3, &pdf_uri, ObjectStatus::Affected);
+    sum3.occurrence_count = 1;
+    sum3.distinct_value_count = 1;
+    let f_pdf_in_scan = make_finding(
+        3,
+        hmac3,
+        Locator::new(&pdf_uri, vec![LocatorSegment::DocumentPage { page: 3 }]),
+    );
+
+    w.emit_batch(FindingBatch::new(
+        vec![f1, f2a.clone(), f2b.clone(), f_pdf_in_scan],
+        vec![sum1, sum2, sum3],
+        Vec::new(),
+    ))
+    .expect("emit mixed batch");
+    w.flush().expect("flush");
+    scan_store
+        .record_state_transition(ScanLifecycleState::Completed)
+        .expect("complete");
+    scan_store.finalize().expect("finalize");
+    drop(scan_store);
+
+    // 1. RevealContextService: reveal_finding_for_source on postgres:// + file:// + reveal_finding_at_path with delegate & inherited custom_validator
+    let reveal_svc = ws.reveal_service();
+    let raw_opts = RevealContextOptions {
+        mode: ContextDisplayMode::Raw,
+        ..RevealContextOptions::default()
+    };
+
+    match reveal_svc
+        .reveal_finding_for_source(pg_uri, &f2a, key_id, None, &raw_opts)
+        .expect("reveal pg f2a")
+    {
+        RevealContextOutcome::Revealed {
+            matched_value,
+            status,
+            ..
+        } => {
+            assert_eq!(status, SpanVerifyStatus::Verified);
+            assert_eq!(matched_value.as_deref().map(String::as_str), Some("CORP-111111"));
+        }
+        other => panic!("expected Verified pg reveal, got {other:?}"),
+    }
+    assert!(validator.calls.load(Ordering::SeqCst) >= 1, "must inherit workspace.custom_validator()");
+    assert_eq!(pg_provider.calls.load(Ordering::SeqCst), 1);
+
+    // reveal_finding_for_source on file:// URI
+    let f_local = make_finding(1, hmac1, Locator::file_byte_range(&a_uri, a_start, a_end));
+    match reveal_svc
+        .reveal_finding_for_source(&a_uri, &f_local, key_id, None, &raw_opts)
+        .expect("reveal file:// via for_source")
+    {
+        RevealContextOutcome::Revealed {
+            matched_value,
+            status,
+            ..
+        } => {
+            assert_eq!(status, SpanVerifyStatus::Verified);
+            assert_eq!(matched_value.as_deref().map(String::as_str), Some("CORP-111111"));
+        }
+        other => panic!("expected Verified file:// reveal, got {other:?}"),
+    }
+
+    // M2 reveal_finding_at_path + FormatLocatorResolver delegate
+    let f_pdf = make_finding(
+        3,
+        hmac3,
+        Locator::new("file:///delegated.pdf", vec![LocatorSegment::DocumentPage { page: 3 }]),
+    );
+    match reveal_svc
+        .reveal_finding_at_path(&pdf_path, &f_pdf, key_id, None, &raw_opts)
+        .expect("reveal_finding_at_path with delegate")
+    {
+        RevealContextOutcome::Revealed {
+            matched_value,
+            status,
+            ..
+        } => {
+            assert_eq!(status, SpanVerifyStatus::Verified);
+            assert_eq!(matched_value.as_deref().map(String::as_str), Some("CORP-333333"));
+        }
+        other => panic!("expected Verified delegated pdf reveal, got {other:?}"),
+    }
+    assert_eq!(doc_delegate.calls.load(Ordering::SeqCst), 1);
+
+    // Unregistered non-file:// URI in reveal_finding_for_source -> UnsupportedLocator (no InvalidFileUri)
+    let s3_unreg = reveal_svc
+        .reveal_finding_for_source("s3://unregistered/obj", &f2a, key_id, None, &raw_opts)
+        .expect("unregistered non-file URI must not error with InvalidFileUri");
+    assert_eq!(s3_unreg, RevealContextOutcome::UnsupportedLocator);
+
+    // 2. ExportService --reveal-on-export uses source_locator_providers + locator_delegates + custom_validator
+    let mut exported = Vec::new();
+    ws.export_service()
+        .export_scan_to_writer(
+            scan_ulid,
+            &mut exported,
+            &ExportScanOptions {
+                format: ExportFormat::Jsonl,
+                include_raw_values: true,
+                reveal_on_export: true,
+                ..ExportScanOptions::default()
+            },
+        )
+        .expect("export with reveal_on_export");
+    let exported_str = String::from_utf8(exported).expect("utf8");
+    assert!(exported_str.contains("CORP-111111"));
+    assert!(exported_str.contains("CORP-222222"));
+    assert!(exported_str.contains("CORP-333333"));
+    assert_eq!(doc_delegate.calls.load(Ordering::SeqCst), 2);
+
+    // 3. Mixed batch mask_scan: masks file://, marks postgres:// as UnsupportedSource without failing
+    let before_mask_validator_calls = validator.calls.load(Ordering::SeqCst);
+    let out_dir = tmp.path().join("masked_out");
+    let mut mask_opts = MaskRequestOptions::new(ads_app::MaskMode::Out {
+        path: out_dir.clone(),
+        force: false,
+    });
+    mask_opts.object_ids = vec![1, 2];
+    let mask_report = ws
+        .mask_service()
+        .mask_scan(scan_ulid, &mask_opts)
+        .expect("mixed mask_scan must succeed");
+
+    assert!(
+        validator.calls.load(Ordering::SeqCst) > before_mask_validator_calls,
+        "mask_scan must inherit workspace.custom_validator()"
+    );
+    assert_eq!(mask_report.masked_objects, 1);
+    assert_eq!(mask_report.total_replaced, 1);
+    assert_eq!(mask_report.aborted_objects, 0);
+    assert_eq!(mask_report.unsupported_sources, 1);
+    assert_eq!(mask_report.objects.len(), 2);
+
+    let file_res = mask_report
+        .objects
+        .iter()
+        .find(|o| o.object_id == 1)
+        .expect("file obj");
+    assert_eq!(file_res.source_uri, a_uri);
+    assert_eq!(file_res.source_path, a_path);
+    assert!(matches!(
+        file_res.disposition,
+        MaskObjectDisposition::Processed(MaskOutcome::Masked {
+            replaced_count: 1,
+            ..
+        })
+    ));
+    let masked_out_path = file_res.output_path.as_ref().expect("out path");
+    assert_eq!(
+        fs::read_to_string(masked_out_path).expect("read masked out"),
+        "local CO**-****11 end"
+    );
+
+    let pg_res = mask_report
+        .objects
+        .iter()
+        .find(|o| o.object_id == 2)
+        .expect("pg obj");
+    assert_eq!(pg_res.source_uri, pg_uri);
+    assert!(pg_res.source_path.as_os_str().is_empty());
+    assert!(pg_res.output_path.is_none());
+    assert!(matches!(
+        pg_res.disposition,
+        MaskObjectDisposition::UnsupportedSource { ref uri, .. } if uri == pg_uri
+    ));
 }

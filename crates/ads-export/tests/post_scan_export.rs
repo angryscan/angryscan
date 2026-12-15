@@ -917,6 +917,7 @@ fn post_scan_include_raw_values_errors_without_key_or_reveal_context() {
                 keys: &empty_keys,
                 resolver: &resolver,
                 custom_validator: None,
+                source_provider: None,
             }),
             localizer,
             packs: &packs,
@@ -941,6 +942,7 @@ fn post_scan_reveal_on_export_resolves_intact_and_marks_changed_or_missing() {
         keys: &valid_key,
         resolver: &resolver,
         custom_validator: None,
+        source_provider: None,
     };
 
     let mut out_jsonl = Vec::new();
@@ -1009,6 +1011,7 @@ fn post_scan_reveal_on_export_supports_distinct_jsonl_and_csv_columns() {
         keys: &valid_key,
         resolver: &resolver,
         custom_validator: None,
+        source_provider: None,
     };
 
     let mut distinct_jsonl = Vec::new();
@@ -1170,6 +1173,7 @@ fn f4_reveal_on_export_uses_manifest_detector_key_when_finding_key_is_empty() {
                 keys: &valid_key,
                 resolver: &resolver,
                 custom_validator: None,
+                source_provider: None,
             }),
             localizer: Localizer::new("en"),
             packs: &packs,
@@ -1317,6 +1321,7 @@ fn f6_reveal_distinct_tries_subsequent_occurrences_in_same_object() {
                 keys: &valid_key,
                 resolver: &resolver,
                 custom_validator: None,
+                source_provider: None,
             }),
             localizer: Localizer::new("en"),
             packs: &packs,
@@ -1651,6 +1656,7 @@ fn gate8_f2_distinct_reveal_skips_deleted_file_with_many_occurrences_to_intact_f
         keys: &valid_key,
         resolver: &resolver,
         custom_validator: None,
+        source_provider: None,
     };
 
     let mut jsonl_buf = Vec::new();
@@ -1706,6 +1712,7 @@ fn gate8_f3_reveal_on_export_succeeds_for_sarif_html_xlsx_and_csv() {
         keys: &valid_key,
         resolver: &resolver,
         custom_validator: None,
+        source_provider: None,
     };
 
     // SARIF
@@ -1849,6 +1856,7 @@ fn gate8_f2_distinct_reveal_returns_immediately_on_unsupported_detector() {
                 keys: &valid_key,
                 resolver: &resolver,
                 custom_validator: None,
+                source_provider: None,
             }),
             localizer: Localizer::new("en"),
             packs: &packs,
@@ -1909,4 +1917,136 @@ fn post_scan_export_supports_shared_arc_packs() {
     let dto: ExportFindingDto =
         serde_json::from_str(std::str::from_utf8(&jsonl_buf).unwrap().trim()).unwrap();
     assert_eq!(dto.detector_name, "Банковская карта");
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn post_scan_reveal_on_export_supports_non_file_uri_with_provider_and_marks_unsupported_without() {
+    use ads_reveal::{SourceLocatorProvider, SourceProviderError, SourceSlice};
+
+    struct PgExportProvider;
+
+    impl SourceLocatorProvider for PgExportProvider {
+        #[allow(clippy::unnecessary_literal_bound)]
+        fn provider_name(&self) -> &str {
+            "pg-export-mock"
+        }
+
+        fn supports(&self, uri: &str, locator: &Locator) -> bool {
+            uri.starts_with("postgres://")
+                && matches!(
+                    locator.segments.as_slice(),
+                    [LocatorSegment::DbRecord { .. }]
+                )
+        }
+
+        fn read_locator_slice(
+            &self,
+            uri: &str,
+            locator: &Locator,
+            _context_bytes: usize,
+        ) -> Result<SourceSlice, SourceProviderError> {
+            if !self.supports(uri, locator) {
+                return Err(SourceProviderError::UnsupportedLocator);
+            }
+            Ok(SourceSlice::from_text("pan 4276 3800 1234 5679"))
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let gov = test_governor();
+    let (plan, packs) = build_test_plan();
+    let store = ScanStore::create(tmp.path().join("scans"), make_store_config(false), gov).unwrap();
+    let scan_dir = store.scan_dir().to_path_buf();
+    let mut w = store.open_worker_writer(0).unwrap();
+
+    let pg_uri = "postgres://db/app#public.users";
+    let f = make_card_finding(
+        1,
+        pg_uri,
+        vec![LocatorSegment::DbRecord {
+            schema: Some(String::from("public")),
+            table: String::from("users"),
+            row_locator: String::from("id=1"),
+            column: String::from("pan"),
+            byte_range: Some((4, 23)),
+        }],
+        None,
+    );
+    let mut s = ObjectScanSummary::new(1, pg_uri, ObjectStatus::Affected);
+    s.occurrence_count = 1;
+    s.distinct_value_count = 1;
+    w.emit_batch(FindingBatch::new(vec![f], vec![s], vec![]))
+        .unwrap();
+    w.flush().unwrap();
+    store.finalize().unwrap();
+    drop(store);
+
+    let ro = ScanStore::open_readonly(&scan_dir).unwrap();
+    let catalog = DetectionPlanCatalog::new(Arc::clone(&plan));
+    let resolver = FlatFileLocatorResolver;
+    let valid_key = LedgerMasterKey::from_bytes(TEST_MASTER_KEY);
+
+    // 1. Without provider -> UnsupportedLocator in reveal_status, raw_value = None
+    let mut out_no_provider = Vec::new();
+    export_scan_to_writer(
+        &ro,
+        &mut out_no_provider,
+        &PostScanExportOptions {
+            format: ExportFormat::Jsonl,
+            group_by: ExportGroupBy::Occurrence,
+            include_raw_values: true,
+            reveal_on_export: Some(RevealOnExportContext {
+                catalog: &catalog,
+                keys: &valid_key,
+                resolver: &resolver,
+                custom_validator: None,
+                source_provider: None,
+            }),
+            localizer: Localizer::new("en"),
+            packs: &packs,
+            ..PostScanExportOptions::default()
+        },
+    )
+    .unwrap();
+    let dto_no_prov: ExportFindingDto =
+        serde_json::from_str(std::str::from_utf8(&out_no_provider).unwrap().trim()).unwrap();
+    assert_eq!(dto_no_prov.raw_value, None);
+    assert_eq!(
+        dto_no_prov.reveal_status,
+        Some(RevealExportStatus::UnsupportedLocator)
+    );
+
+    // 2. With SourceLocatorProvider -> Revealed + exact raw_value
+    let mut out_with_provider = Vec::new();
+    export_scan_to_writer(
+        &ro,
+        &mut out_with_provider,
+        &PostScanExportOptions {
+            format: ExportFormat::Jsonl,
+            group_by: ExportGroupBy::Occurrence,
+            include_raw_values: true,
+            reveal_on_export: Some(RevealOnExportContext {
+                catalog: &catalog,
+                keys: &valid_key,
+                resolver: &resolver,
+                custom_validator: None,
+                source_provider: Some(&PgExportProvider),
+            }),
+            localizer: Localizer::new("en"),
+            packs: &packs,
+            ..PostScanExportOptions::default()
+        },
+    )
+    .unwrap();
+    let dto_with_prov: ExportFindingDto =
+        serde_json::from_str(std::str::from_utf8(&out_with_provider).unwrap().trim()).unwrap();
+    assert_eq!(
+        dto_with_prov.raw_value.as_deref(),
+        Some("4276 3800 1234 5679")
+    );
+    assert_eq!(
+        dto_with_prov.reveal_status,
+        Some(RevealExportStatus::Revealed)
+    );
 }

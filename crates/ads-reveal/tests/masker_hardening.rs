@@ -313,6 +313,7 @@ fn cp1251_reveal_and_mask_preserve_encoding_and_crlf() {
         OnDemandReveal::reveal(
             &RevealRequest {
                 file_path: &cp1251_path,
+                source_uri: None,
                 locator: &name_loc,
                 detector_key: &name_det.key,
                 key_id: *key.key_id(),
@@ -449,6 +450,7 @@ fn win1252_reveal_and_mask_preserve_encoding_and_crlf() {
         OnDemandReveal::reveal(
             &RevealRequest {
                 file_path: &win1252_path,
+                source_uri: None,
                 locator: &m_loc,
                 detector_key: &euro_det.key,
                 key_id: *key.key_id(),
@@ -497,6 +499,7 @@ fn assert_utf16le_truncated_reveal(
     let trunc_reveal = OnDemandReveal::reveal_object(
         &ObjectRevealRequest {
             file_path: le_path,
+            source_uri: None,
             object_flags: ObjectFlags::LOCATORS_TRUNCATED,
             locators: &[],
             detector_key: "user.sig.secret_ci",
@@ -570,6 +573,7 @@ fn utf16le_bom_autodetect_reveal_truncated_and_mask() {
         OnDemandReveal::reveal(
             &RevealRequest {
                 file_path: &le_path,
+                source_uri: None,
                 locator: &le_name_loc,
                 detector_key: &name_det.key,
                 key_id: *key.key_id(),

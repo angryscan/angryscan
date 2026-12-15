@@ -12,11 +12,12 @@ use ads_config::{
     ScanProfileConfig, WorkspaceConfig, WorkspaceMode, WorkspacePaths, WorkspaceStore,
 };
 use ads_detect::{AnalyzerBackend, CandidateBackend, DetectionPlan, PlanOptions, ScanProfile};
-use ads_extract::{AttemptObserver, ExtractorRegistry};
+use ads_extract::{AttemptObserver, ExtractorRegistry, FormatLocatorResolver, LocatorResolverDelegate};
 use ads_mem::MemoryGovernor;
 use ads_pack::{Pack, PackSourceKind};
 use ads_reveal::{
-    KeyLookup, KeyProviderWarning, KeySource, KeyStore, LedgerMasterKey, OsKeystoreBackend,
+    CompositeSourceLocatorProvider, KeyLookup, KeyProviderWarning, KeySource, KeyStore,
+    LedgerMasterKey, OsKeystoreBackend, SourceLocatorProvider,
 };
 use ads_validate::CustomValidator;
 use arc_swap::ArcSwap;
@@ -95,6 +96,10 @@ pub struct WorkspaceOpenOptions {
     pub extractor_registry: Option<Arc<ExtractorRegistry>>,
     /// Optional external [`AttemptObserver`] observing extractor attempts across scans opened from this workspace.
     pub attempt_observer: Option<Arc<dyn AttemptObserver + Send + Sync>>,
+    /// Optional [`SourceLocatorProvider`]s used by Reveal and `--reveal-on-export` for non-`file://` URIs.
+    pub source_locator_providers: Vec<Arc<dyn SourceLocatorProvider>>,
+    /// Optional [`LocatorResolverDelegate`]s registered on [`FormatLocatorResolver`] for Reveal and Export.
+    pub locator_delegates: Vec<Arc<dyn LocatorResolverDelegate>>,
     /// Whether to ensure workspace directories exist on open.
     pub init_dirs: bool,
 }
@@ -116,6 +121,8 @@ impl Default for WorkspaceOpenOptions {
             custom_validator: None,
             extractor_registry: None,
             attempt_observer: None,
+            source_locator_providers: Vec::new(),
+            locator_delegates: Vec::new(),
             init_dirs: false,
         }
     }
@@ -133,6 +140,16 @@ impl fmt::Debug for WorkspaceOpenOptions {
             .iter()
             .map(|b| b.backend_id())
             .collect();
+        let provider_names: Vec<&str> = self
+            .source_locator_providers
+            .iter()
+            .map(|p| p.provider_name())
+            .collect();
+        let delegate_names: Vec<&str> = self
+            .locator_delegates
+            .iter()
+            .map(|d| d.delegate_name())
+            .collect();
         f.debug_struct("WorkspaceOpenOptions")
             .field("mode", &self.mode)
             .field("locale_override", &self.locale_override)
@@ -146,6 +163,8 @@ impl fmt::Debug for WorkspaceOpenOptions {
             .field("has_custom_validator", &self.custom_validator.is_some())
             .field("has_extractor_registry", &self.extractor_registry.is_some())
             .field("has_attempt_observer", &self.attempt_observer.is_some())
+            .field("source_locator_providers", &provider_names)
+            .field("locator_delegates", &delegate_names)
             .field("init_dirs", &self.init_dirs)
             .finish()
     }
@@ -218,6 +237,9 @@ pub struct Workspace {
     custom_validator: Option<Arc<dyn CustomValidator + Send + Sync>>,
     extractor_registry: Option<Arc<ExtractorRegistry>>,
     attempt_observer: Option<Arc<dyn AttemptObserver + Send + Sync>>,
+    source_locator_providers: Arc<[Arc<dyn SourceLocatorProvider>]>,
+    composite_source_provider: Option<Arc<CompositeSourceLocatorProvider>>,
+    locator_delegates: Arc<[Arc<dyn LocatorResolverDelegate>]>,
     pack_discovery: RwLock<PackDiscoveryOptions>,
     plan_swap: Arc<ArcSwap<DetectionPlan>>,
     state_swap: Arc<ArcSwap<LoadedPlanState>>,
@@ -238,6 +260,11 @@ impl fmt::Debug for Workspace {
             .field("has_custom_validator", &self.custom_validator.is_some())
             .field("has_extractor_registry", &self.extractor_registry.is_some())
             .field("has_attempt_observer", &self.attempt_observer.is_some())
+            .field(
+                "source_locator_providers_count",
+                &self.source_locator_providers.len(),
+            )
+            .field("locator_delegates_count", &self.locator_delegates.len())
             .field("untrusted_packs_allowed", &state.untrusted_packs_allowed)
             .field("untrusted_pack_ids", &state.untrusted_pack_ids)
             .field("profile_id", &state.profile.id)
@@ -293,6 +320,15 @@ impl Workspace {
             Arc::from(options.candidate_backends);
         let analyzer_backends: Arc<[Arc<dyn AnalyzerBackend>]> =
             Arc::from(options.analyzer_backends);
+        let composite_source_provider = (!options.source_locator_providers.is_empty()).then(|| {
+            Arc::new(CompositeSourceLocatorProvider::from_providers(
+                options.source_locator_providers.clone(),
+            ))
+        });
+        let source_locator_providers: Arc<[Arc<dyn SourceLocatorProvider>]> =
+            Arc::from(options.source_locator_providers);
+        let locator_delegates: Arc<[Arc<dyn LocatorResolverDelegate>]> =
+            Arc::from(options.locator_delegates);
         let state = compile_plan_and_state(
             &store,
             &options.pack_discovery,
@@ -320,6 +356,9 @@ impl Workspace {
             custom_validator: options.custom_validator,
             extractor_registry: options.extractor_registry,
             attempt_observer: options.attempt_observer,
+            source_locator_providers,
+            composite_source_provider,
+            locator_delegates,
             pack_discovery: RwLock::new(options.pack_discovery),
             plan_swap,
             state_swap: Arc::new(ArcSwap::from_pointee(state)),
@@ -355,6 +394,28 @@ impl Workspace {
     #[must_use]
     pub const fn attempt_observer(&self) -> Option<&Arc<dyn AttemptObserver + Send + Sync>> {
         self.attempt_observer.as_ref()
+    }
+
+    /// Returns the immutable slice of [`SourceLocatorProvider`]s registered on this workspace.
+    #[must_use]
+    pub fn source_locator_providers(&self) -> &[Arc<dyn SourceLocatorProvider>] {
+        &self.source_locator_providers
+    }
+
+    /// Returns the immutable slice of [`LocatorResolverDelegate`]s registered on this workspace.
+    #[must_use]
+    pub fn locator_delegates(&self) -> &[Arc<dyn LocatorResolverDelegate>] {
+        &self.locator_delegates
+    }
+
+    pub(crate) fn composite_source_provider(&self) -> Option<&dyn SourceLocatorProvider> {
+        self.composite_source_provider
+            .as_deref()
+            .map(|p| p as &dyn SourceLocatorProvider)
+    }
+
+    pub(crate) fn build_format_resolver(&self) -> FormatLocatorResolver {
+        FormatLocatorResolver::new().with_delegates(self.locator_delegates.iter().cloned())
     }
 
     /// Returns the underlying [`WorkspaceStore`].

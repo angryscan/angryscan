@@ -495,6 +495,7 @@ fn separator_change_reveals_verified_and_masks_preserving_0600_mode() {
     let reveal = OnDemandReveal::reveal(
         &RevealRequest {
             file_path: &file_path,
+            source_uri: None,
             locator: &locator,
             detector_key: &det.key,
             key_id: *key.key_id(),
@@ -563,6 +564,7 @@ fn boundary_broken_returns_status_in_reveal_and_aborts_masker_without_touching_f
     let reveal = OnDemandReveal::reveal(
         &RevealRequest {
             file_path: &file_path,
+            source_uri: None,
             locator: &locator,
             detector_key: &det.key,
             key_id: *key.key_id(),
@@ -833,6 +835,7 @@ fn unsupported_locator_and_pcre2_policies() {
     let rev_arch = OnDemandReveal::reveal(
         &RevealRequest {
             file_path: &file_path,
+            source_uri: None,
             locator: &archive_loc,
             detector_key: "global.payment.card",
             key_id: *key.key_id(),
@@ -862,6 +865,7 @@ fn unsupported_locator_and_pcre2_policies() {
     let rev_pcre = OnDemandReveal::reveal(
         &RevealRequest {
             file_path: &file_path,
+            source_uri: None,
             locator: &pcre_loc,
             detector_key: "custom.pcre2.secret",
             key_id: *key.key_id(),
@@ -903,6 +907,7 @@ fn unknown_custom_validator_reveals_status_and_aborts_masker() {
     let rev_unknown = OnDemandReveal::reveal(
         &RevealRequest {
             file_path: &file_path,
+            source_uri: None,
             locator: &tok_loc,
             detector_key: "custom.plugin.token",
             key_id: *key.key_id(),
@@ -997,6 +1002,7 @@ fn deleted_ephemeral_key_returns_key_unavailable_never_value_changed() {
     let reveal = OnDemandReveal::reveal(
         &RevealRequest {
             file_path: &file_path,
+            source_uri: None,
             locator: &locator,
             detector_key: &det.key,
             key_id,
@@ -1052,6 +1058,7 @@ fn locators_truncated_streaming_pass_reveals_and_masks_all_matching_occurrences(
     let reveal = OnDemandReveal::reveal_object(
         &ObjectRevealRequest {
             file_path: &file_path,
+            source_uri: None,
             object_flags: ObjectFlags::LOCATORS_TRUNCATED,
             locators: &truncated_locators,
             detector_key: &det.key,
@@ -1064,6 +1071,7 @@ fn locators_truncated_streaming_pass_reveals_and_masks_all_matching_occurrences(
         &RevealOptions {
             custom_validator: None,
             streaming_chunk_bytes: Some(32),
+            source_provider: None,
         },
     );
 
@@ -1138,6 +1146,7 @@ fn value_changed_and_not_a_match_verification_statuses() {
     let rev_changed = OnDemandReveal::reveal(
         &RevealRequest {
             file_path: &file_path,
+            source_uri: None,
             locator: &locator,
             detector_key: &det.key,
             key_id: *key.key_id(),
@@ -1173,6 +1182,7 @@ fn value_changed_and_not_a_match_verification_statuses() {
     let rev_invalid = OnDemandReveal::reveal(
         &RevealRequest {
             file_path: &file_path,
+            source_uri: None,
             locator: &locator,
             detector_key: &det.key,
             key_id: *key.key_id(),
@@ -1277,6 +1287,7 @@ fn reveal_object_direct_sorts_occurrences_and_handles_out_of_bounds() {
     let outcome = OnDemandReveal::reveal_object(
         &ObjectRevealRequest {
             file_path: &file_path,
+            source_uri: None,
             object_flags: ObjectFlags::EMPTY,
             locators: &[loc_second, loc_first],
             detector_key: &det.key,
@@ -1308,6 +1319,7 @@ fn reveal_object_direct_sorts_occurrences_and_handles_out_of_bounds() {
     let rev_oob = OnDemandReveal::reveal(
         &RevealRequest {
             file_path: &file_path,
+            source_uri: None,
             locator: &oob_loc,
             detector_key: &det.key,
             key_id: *key.key_id(),
@@ -1598,6 +1610,7 @@ fn key_value_assign_scan_via_rust_engine_reveals_and_masks_strictly_inside_quote
     let reveal = OnDemandReveal::reveal(
         &RevealRequest {
             file_path: &file_path,
+            source_uri: None,
             locator: &locator,
             detector_key: &pass_det.key,
             key_id: *master_key.key_id(),
@@ -2148,6 +2161,7 @@ fn truncated_key_value_assign_uses_engine_program_without_balanced_cutoff() {
     let reveal = OnDemandReveal::reveal_object(
         &ObjectRevealRequest {
             file_path: &file_path,
+            source_uri: None,
             object_flags: ObjectFlags::LOCATORS_TRUNCATED,
             locators: &[],
             detector_key: &pass_det.key,
@@ -2250,6 +2264,7 @@ fn user_signature_spec_case_insensitive_direct() {
         OnDemandReveal::reveal(
             &RevealRequest {
                 file_path: &direct_path,
+                source_uri: None,
                 locator: &ok_loc,
                 detector_key: &sig_ci.key,
                 key_id: *key.key_id(),
@@ -2273,6 +2288,7 @@ fn user_signature_spec_case_insensitive_direct() {
         OnDemandReveal::reveal(
             &RevealRequest {
                 file_path: &direct_path,
+                source_uri: None,
                 locator: &glued_loc,
                 detector_key: &sig_ci.key,
                 key_id: *key.key_id(),
@@ -2337,6 +2353,7 @@ fn user_signature_spec_case_insensitive_truncated_across_chunks() {
     let trunc_reveal = OnDemandReveal::reveal_object(
         &ObjectRevealRequest {
             file_path: &trunc_path,
+            source_uri: None,
             object_flags: ObjectFlags::LOCATORS_TRUNCATED,
             locators: &[],
             detector_key: &sig_ci.key,
@@ -2443,6 +2460,7 @@ fn user_signature_spec_case_sensitive_raw_rejects_lowercase() {
         OnDemandReveal::reveal(
             &RevealRequest {
                 file_path: &file_path,
+                source_uri: None,
                 locator: &lower_loc,
                 detector_key: &sig_cs.key,
                 key_id: *key.key_id(),
@@ -2464,6 +2482,7 @@ fn user_signature_spec_case_sensitive_raw_rejects_lowercase() {
     let trunc_reveal = OnDemandReveal::reveal_object(
         &ObjectRevealRequest {
             file_path: &file_path,
+            source_uri: None,
             object_flags: ObjectFlags::LOCATORS_TRUNCATED,
             locators: &[],
             detector_key: &sig_cs.key,
@@ -2518,6 +2537,7 @@ fn truncated_streaming_handles_non_utf8_bytes_at_chunk_boundaries() {
     let reveal = OnDemandReveal::reveal_object(
         &ObjectRevealRequest {
             file_path: &file_path,
+            source_uri: None,
             object_flags: ObjectFlags::LOCATORS_TRUNCATED,
             locators: &[],
             detector_key: &card_det.key,
@@ -2586,6 +2606,7 @@ fn user_regex_spec_reveal_and_transactional_mask_without_pack() {
         OnDemandReveal::reveal(
             &RevealRequest {
                 file_path: &file_path,
+                source_uri: None,
                 locator: &good_loc,
                 detector_key: &spec.key,
                 key_id: *key.key_id(),
@@ -2609,6 +2630,7 @@ fn user_regex_spec_reveal_and_transactional_mask_without_pack() {
         OnDemandReveal::reveal(
             &RevealRequest {
                 file_path: &file_path,
+                source_uri: None,
                 locator: &bad_loc,
                 detector_key: &spec.key,
                 key_id: *key.key_id(),
@@ -2630,6 +2652,7 @@ fn user_regex_spec_reveal_and_transactional_mask_without_pack() {
     let trunc_reveal = OnDemandReveal::reveal_object(
         &ObjectRevealRequest {
             file_path: &trunc_path,
+            source_uri: None,
             object_flags: ObjectFlags::LOCATORS_TRUNCATED,
             locators: &[],
             detector_key: &spec.key,
@@ -2708,5 +2731,713 @@ fn user_regex_spec_reveal_and_transactional_mask_without_pack() {
     assert_eq!(
         fs::read_to_string(&trunc_path).expect("read masked trunc"),
         "0123456789abcdef emp-###### mid xemp-123456 0123456789abcdef EMP-###### tail"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn reveal_postgres_uri_via_source_locator_provider_and_pcre2_rejection() {
+    use ads_reveal::{
+        CompositeSourceLocatorProvider, LocalFileSourceProvider, SourceLocatorProvider,
+        SourceProviderError, SourceSlice,
+    };
+
+    struct MockPostgresProvider {
+        name: String,
+        uri: String,
+        cell_text: String,
+    }
+
+    impl SourceLocatorProvider for MockPostgresProvider {
+        fn provider_name(&self) -> &str {
+            &self.name
+        }
+
+        fn supports(&self, uri: &str, locator: &Locator) -> bool {
+            uri == self.uri
+                && locator
+                    .segments
+                    .iter()
+                    .any(|s| matches!(s, LocatorSegment::DbRecord { .. } | LocatorSegment::FileByteRange { .. }))
+        }
+
+        fn read_locator_slice(
+            &self,
+            uri: &str,
+            locator: &Locator,
+            _context_bytes: usize,
+        ) -> Result<SourceSlice, SourceProviderError> {
+            if !self.supports(uri, locator) {
+                return Err(SourceProviderError::UnsupportedLocator);
+            }
+            Ok(SourceSlice::from_text(self.cell_text.clone()))
+        }
+    }
+
+    let key = LedgerMasterKey::from_bytes([0x62u8; 32]);
+    let det = card_detector();
+    let pcre_det = pcre2_detector();
+
+    let mut catalog = InMemoryDetectorCatalog::new();
+    catalog.insert(det.clone());
+    catalog.insert(pcre_det);
+
+    let pg_uri = "postgres://db/app#public.users";
+    let cell_text = "customer card 4276 3800 1234 5679 active";
+    let start = cell_text.find("4276 3800 1234 5679").unwrap() as u64;
+    let end = start + "4276 3800 1234 5679".len() as u64;
+
+    let db_loc = Locator::new(
+        pg_uri,
+        vec![LocatorSegment::DbRecord {
+            schema: Some(String::from("public")),
+            table: String::from("users"),
+            row_locator: String::from("id=7"),
+            column: String::from("notes"),
+            byte_range: Some((start, end)),
+        }],
+    );
+
+    let expected_hmac = key.compute_value_hmac(
+        &det.key,
+        det.normalizer_version,
+        det.normalizer.normalize("4276 3800 1234 5679").as_bytes(),
+    );
+
+    let provider = MockPostgresProvider {
+        name: String::from("mock-postgres"),
+        uri: String::from(pg_uri),
+        cell_text: String::from(cell_text),
+    };
+    let mut composite = CompositeSourceLocatorProvider::new();
+    composite.register(std::sync::Arc::new(LocalFileSourceProvider));
+    composite.register(std::sync::Arc::new(provider));
+
+    // 1. With SourceLocatorProvider -> Revealed successfully without opening a local file
+    let obj_ok = OnDemandReveal::reveal_object(
+        &ObjectRevealRequest {
+            file_path: Path::new("/nonexistent/should_not_be_opened"),
+            source_uri: Some(pg_uri),
+            object_flags: ObjectFlags::default(),
+            locators: std::slice::from_ref(&db_loc),
+            detector_key: &det.key,
+            key_id: *key.key_id(),
+            expected_value_hmac: expected_hmac,
+            encoding: None,
+        },
+        &catalog,
+        &key,
+        &RevealOptions {
+            source_provider: Some(&composite),
+            ..RevealOptions::default()
+        },
+    );
+    match obj_ok {
+        ObjectRevealOutcome::Revealed {
+            occurrences,
+            used_streaming_pass,
+        } => {
+            assert!(!used_streaming_pass);
+            assert_eq!(occurrences.len(), 1);
+            assert_eq!(occurrences[0].value.as_str(), "4276 3800 1234 5679");
+            assert_eq!(occurrences[0].status, SpanVerifyStatus::Verified);
+        }
+        other => panic!("expected Revealed for postgres:// via provider, got {other:?}"),
+    }
+
+    // 2. Single-locator reveal_with_options works too
+    let single_ok = OnDemandReveal::reveal_with_options(
+        &RevealRequest {
+            file_path: Path::new(""),
+            source_uri: Some(pg_uri),
+            locator: &db_loc,
+            detector_key: &det.key,
+            key_id: *key.key_id(),
+            expected_value_hmac: expected_hmac,
+            encoding: None,
+        },
+        &catalog,
+        &key,
+        &RevealOptions {
+            source_provider: Some(&composite),
+            ..RevealOptions::default()
+        },
+    );
+    assert_eq!(
+        single_ok,
+        RevealOutcome::Revealed {
+            value: Zeroizing::new(String::from("4276 3800 1234 5679")),
+            status: SpanVerifyStatus::Verified,
+        }
+    );
+
+    // 3. Without provider -> UnsupportedLocator (no IoError / InvalidFileUri)
+    let obj_no_provider = OnDemandReveal::reveal_object(
+        &ObjectRevealRequest {
+            file_path: Path::new(""),
+            source_uri: Some(pg_uri),
+            object_flags: ObjectFlags::default(),
+            locators: std::slice::from_ref(&db_loc),
+            detector_key: &det.key,
+            key_id: *key.key_id(),
+            expected_value_hmac: expected_hmac,
+            encoding: None,
+        },
+        &catalog,
+        &key,
+        &RevealOptions::default(),
+    );
+    assert_eq!(obj_no_provider, ObjectRevealOutcome::UnsupportedLocator);
+
+    // 4. pcre2 detector still returns UnsupportedDetector even with a valid provider
+    let pcre_res = OnDemandReveal::reveal_object(
+        &ObjectRevealRequest {
+            file_path: Path::new(""),
+            source_uri: Some(pg_uri),
+            object_flags: ObjectFlags::default(),
+            locators: std::slice::from_ref(&db_loc),
+            detector_key: "custom.pcre2.secret",
+            key_id: *key.key_id(),
+            expected_value_hmac: expected_hmac,
+            encoding: None,
+        },
+        &catalog,
+        &key,
+        &RevealOptions {
+            source_provider: Some(&composite),
+            ..RevealOptions::default()
+        },
+    );
+    assert_eq!(pcre_res, ObjectRevealOutcome::UnsupportedDetector);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn source_provider_file_uri_routing_windowed_bom_composite_fallback_and_uri_validation() {
+    use ads_reveal::{
+        CompositeSourceLocatorProvider, LocalFileSourceProvider, SourceLocatorProvider,
+        SourceProviderError, SourceSlice, is_non_file_uri,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingFileProvider {
+        uri: String,
+        text: String,
+        calls: AtomicUsize,
+    }
+    impl SourceLocatorProvider for CountingFileProvider {
+        #[allow(clippy::unnecessary_literal_bound)]
+        fn provider_name(&self) -> &str {
+            "counting-file-mock"
+        }
+        fn supports(&self, uri: &str, locator: &Locator) -> bool {
+            uri == self.uri && ads_reveal::extract_flat_file_range(locator).is_some()
+        }
+        fn read_locator_slice(
+            &self,
+            uri: &str,
+            locator: &Locator,
+            _context_bytes: usize,
+        ) -> Result<SourceSlice, SourceProviderError> {
+            if !self.supports(uri, locator) {
+                return Err(SourceProviderError::UnsupportedLocator);
+            }
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(SourceSlice::from_text(self.text.clone()))
+        }
+    }
+
+    struct AlwaysUnsupportedProvider;
+    impl SourceLocatorProvider for AlwaysUnsupportedProvider {
+        #[allow(clippy::unnecessary_literal_bound)]
+        fn provider_name(&self) -> &str {
+            "always-unsupported"
+        }
+        fn supports(&self, _uri: &str, _locator: &Locator) -> bool {
+            false
+        }
+        fn read_locator_slice(
+            &self,
+            _uri: &str,
+            _locator: &Locator,
+            _context_bytes: usize,
+        ) -> Result<SourceSlice, SourceProviderError> {
+            Err(SourceProviderError::UnsupportedLocator)
+        }
+        fn read_at(
+            &self,
+            _uri: &str,
+            _offset: u64,
+            _len: usize,
+        ) -> Result<Option<Vec<u8>>, SourceProviderError> {
+            Err(SourceProviderError::UnsupportedLocator)
+        }
+        fn content_len(&self, _uri: &str) -> Result<Option<u64>, SourceProviderError> {
+            Err(SourceProviderError::UnsupportedLocator)
+        }
+    }
+
+    struct WindowedFakeBomProvider;
+    impl SourceLocatorProvider for WindowedFakeBomProvider {
+        #[allow(clippy::unnecessary_literal_bound)]
+        fn provider_name(&self) -> &str {
+            "windowed-fake-bom"
+        }
+        fn supports(&self, uri: &str, _locator: &Locator) -> bool {
+            uri == "s3://bucket/mid_window.bin"
+        }
+        fn read_locator_slice(
+            &self,
+            _uri: &str,
+            _locator: &Locator,
+            _context_bytes: usize,
+        ) -> Result<SourceSlice, SourceProviderError> {
+            let mut bytes = vec![0xFF, 0xFE, b' '];
+            bytes.extend_from_slice(b"4276 3800 1234 5679 end");
+            Ok(SourceSlice::from_bytes(bytes).with_base_offset(100))
+        }
+        fn read_at(
+            &self,
+            _uri: &str,
+            offset: u64,
+            _len: usize,
+        ) -> Result<Option<Vec<u8>>, SourceProviderError> {
+            if offset == 0 {
+                Ok(Some(b"abc".to_vec()))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    // F6: malformed schemes like "://bad" must not be classified as valid non-file URIs
+    assert!(!is_non_file_uri("://bad"));
+    assert!(!is_non_file_uri("1abc://bad"));
+    assert!(!is_non_file_uri("file:///tmp/a.txt"));
+    assert!(is_non_file_uri("postgres://db/app#users"));
+    assert!(is_non_file_uri("s3://bucket/key.txt"));
+
+    let dir = tempdir().expect("tempdir");
+    let key = LedgerMasterKey::from_bytes([0x63u8; 32]);
+    let det = card_detector();
+    let mut catalog = InMemoryDetectorCatalog::new();
+    catalog.insert(det.clone());
+    let expected_hmac = key.compute_value_hmac(
+        &det.key,
+        det.normalizer_version,
+        det.normalizer.normalize("4276 3800 1234 5679").as_bytes(),
+    );
+
+    // F1: Custom provider supporting file:// must intercept reveal_with_options & reveal_object
+    let mem_file_uri = "file:///virtual/not_on_disk.txt";
+    let mem_text = "prefix 4276 3800 1234 5679 suffix";
+    let mem_start = mem_text.find("4276 3800 1234 5679").unwrap() as u64;
+    let mem_end = mem_start + "4276 3800 1234 5679".len() as u64;
+    let mem_loc = Locator::file_byte_range(mem_file_uri, mem_start, mem_end);
+    let counting_prov = CountingFileProvider {
+        uri: String::from(mem_file_uri),
+        text: String::from(mem_text),
+        calls: AtomicUsize::new(0),
+    };
+
+    let single_file_prov = OnDemandReveal::reveal_with_options(
+        &RevealRequest {
+            file_path: Path::new(""),
+            source_uri: Some(mem_file_uri),
+            locator: &mem_loc,
+            detector_key: &det.key,
+            key_id: *key.key_id(),
+            expected_value_hmac: expected_hmac,
+            encoding: None,
+        },
+        &catalog,
+        &key,
+        &RevealOptions {
+            source_provider: Some(&counting_prov),
+            ..RevealOptions::default()
+        },
+    );
+    assert_eq!(
+        single_file_prov,
+        RevealOutcome::Revealed {
+            value: Zeroizing::new(String::from("4276 3800 1234 5679")),
+            status: SpanVerifyStatus::Verified,
+        }
+    );
+    assert_eq!(counting_prov.calls.load(Ordering::SeqCst), 1);
+
+    // F1 part 2: reveal_object (direct + LOCATORS_TRUNCATED) with empty file_path + source_uri: Some("file:///...")
+    let real_path = dir.path().join("real_utf8.txt");
+    write_file_with_mode(&real_path, mem_text.as_bytes(), 0o600);
+    let real_uri = format!("file://{}", real_path.display());
+    let real_loc = Locator::file_byte_range(&real_uri, mem_start, mem_end);
+
+    let obj_fallback_direct = OnDemandReveal::reveal_object(
+        &ObjectRevealRequest {
+            file_path: Path::new(""),
+            source_uri: Some(&real_uri),
+            object_flags: ObjectFlags::default(),
+            locators: std::slice::from_ref(&real_loc),
+            detector_key: &det.key,
+            key_id: *key.key_id(),
+            expected_value_hmac: expected_hmac,
+            encoding: None,
+        },
+        &catalog,
+        &key,
+        &RevealOptions::default(),
+    );
+    assert!(matches!(
+        obj_fallback_direct,
+        ObjectRevealOutcome::Revealed {
+            used_streaming_pass: false,
+            ref occurrences,
+        } if occurrences.len() == 1 && occurrences[0].value.as_str() == "4276 3800 1234 5679"
+    ));
+
+    let obj_fallback_trunc = OnDemandReveal::reveal_object(
+        &ObjectRevealRequest {
+            file_path: Path::new(""),
+            source_uri: Some(&real_uri),
+            object_flags: ObjectFlags::LOCATORS_TRUNCATED,
+            locators: &[],
+            detector_key: &det.key,
+            key_id: *key.key_id(),
+            expected_value_hmac: expected_hmac,
+            encoding: None,
+        },
+        &catalog,
+        &key,
+        &RevealOptions::default(),
+    );
+    assert!(matches!(
+        obj_fallback_trunc,
+        ObjectRevealOutcome::Revealed {
+            used_streaming_pass: true,
+            ref occurrences,
+        } if occurrences.len() == 1 && occurrences[0].value.as_str() == "4276 3800 1234 5679"
+    ));
+
+    // F3: CompositeSourceLocatorProvider must continue when first provider returns Err(UnsupportedLocator)
+    let composite = CompositeSourceLocatorProvider::new()
+        .with_provider(std::sync::Arc::new(AlwaysUnsupportedProvider))
+        .with_provider(std::sync::Arc::new(LocalFileSourceProvider));
+
+    let comp_trunc = OnDemandReveal::reveal_object(
+        &ObjectRevealRequest {
+            file_path: Path::new(""),
+            source_uri: Some(&real_uri),
+            object_flags: ObjectFlags::LOCATORS_TRUNCATED,
+            locators: &[],
+            detector_key: &det.key,
+            key_id: *key.key_id(),
+            expected_value_hmac: expected_hmac,
+            encoding: None,
+        },
+        &catalog,
+        &key,
+        &RevealOptions {
+            source_provider: Some(&composite),
+            ..RevealOptions::default()
+        },
+    );
+    assert!(matches!(
+        comp_trunc,
+        ObjectRevealOutcome::Revealed {
+            used_streaming_pass: true,
+            ref occurrences,
+        } if occurrences.len() == 1 && occurrences[0].value.as_str() == "4276 3800 1234 5679"
+    ));
+
+    // F2: Windowed slice (base_offset > 0) must check BOM at offset 0 via read_at, not at base_offset
+    let utf16_text = "0123456789abcdef card 4276 3800 1234 5679 end";
+    let mut utf16_bytes = vec![0xFF, 0xFE]; // UTF-16LE BOM
+    for unit in utf16_text.encode_utf16() {
+        utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let u16_path = dir.path().join("windowed_utf16le.txt");
+    write_file_with_mode(&u16_path, &utf16_bytes, 0o600);
+    let u16_uri = format!("file://{}", u16_path.display());
+    let char_start = utf16_text[..utf16_text.find("4276 3800 1234 5679").unwrap()]
+        .chars()
+        .count() as u64;
+    let u16_start = 2 + char_start * 2;
+    let u16_end = u16_start + 19 * 2;
+    let u16_loc = Locator::file_byte_range(&u16_uri, u16_start, u16_end);
+
+    let u16_revealed = OnDemandReveal::reveal_with_options(
+        &RevealRequest {
+            file_path: Path::new(""),
+            source_uri: Some(&u16_uri),
+            locator: &u16_loc,
+            detector_key: &det.key,
+            key_id: *key.key_id(),
+            expected_value_hmac: expected_hmac,
+            encoding: None,
+        },
+        &catalog,
+        &key,
+        &RevealOptions {
+            source_provider: Some(&LocalFileSourceProvider),
+            ..RevealOptions::default()
+        },
+    );
+    assert_eq!(
+        u16_revealed,
+        RevealOutcome::Revealed {
+            value: Zeroizing::new(String::from("4276 3800 1234 5679")),
+            status: SpanVerifyStatus::Verified,
+        }
+    );
+
+    // F2 converse: UTF-8 window at base_offset > 0 starting with 0xFF 0xFE must NOT be misdetected as UTF-16LE BOM
+    let fake_bom_uri = "s3://bucket/mid_window.bin";
+    let fake_bom_loc = Locator::file_byte_range(fake_bom_uri, 103, 122);
+    let fake_bom_res = OnDemandReveal::reveal_with_options(
+        &RevealRequest {
+            file_path: Path::new(""),
+            source_uri: Some(fake_bom_uri),
+            locator: &fake_bom_loc,
+            detector_key: &det.key,
+            key_id: *key.key_id(),
+            expected_value_hmac: expected_hmac,
+            encoding: None,
+        },
+        &catalog,
+        &key,
+        &RevealOptions {
+            source_provider: Some(&WindowedFakeBomProvider),
+            ..RevealOptions::default()
+        },
+    );
+    assert_eq!(
+        fake_bom_res,
+        RevealOutcome::Revealed {
+            value: Zeroizing::new(String::from("4276 3800 1234 5679")),
+            status: SpanVerifyStatus::Verified,
+        }
+    );
+
+    // F5: LocalFileSourceProvider bounds check prevents huge allocation on inverted/oversized locators
+    let inverted_loc = Locator::file_byte_range(&real_uri, 20, 5);
+    let inverted_slice = LocalFileSourceProvider
+        .read_locator_slice(&real_uri, &inverted_loc, usize::MAX)
+        .expect("inverted slice returns cleanly");
+    assert!(inverted_slice.bytes.is_empty());
+
+    let bounded_slice = LocalFileSourceProvider
+        .read_locator_slice(&real_uri, &real_loc, usize::MAX)
+        .expect("bounded slice");
+    assert!(!bounded_slice.bytes.is_empty());
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn reveal_object_truncated_propagates_io_error_skips_io_on_pcre2_and_calls_content_len_once() {
+    use ads_reveal::{SourceLocatorProvider, SourceProviderError, SourceSlice};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingStreamProvider {
+        expected_uri: String,
+        body: Vec<u8>,
+        content_len_calls: AtomicUsize,
+        fail_io: bool,
+    }
+
+    impl SourceLocatorProvider for CountingStreamProvider {
+        #[allow(clippy::unnecessary_literal_bound)]
+        fn provider_name(&self) -> &str {
+            "counting-stream-provider"
+        }
+
+        fn supports(&self, uri: &str, locator: &Locator) -> bool {
+            uri == self.expected_uri && ads_reveal::extract_flat_file_range(locator).is_some()
+        }
+
+        fn read_locator_slice(
+            &self,
+            _uri: &str,
+            _locator: &Locator,
+            _context_bytes: usize,
+        ) -> Result<SourceSlice, SourceProviderError> {
+            Err(SourceProviderError::UnsupportedLocator)
+        }
+
+        fn read_at(
+            &self,
+            uri: &str,
+            offset: u64,
+            len: usize,
+        ) -> Result<Option<Vec<u8>>, SourceProviderError> {
+            if uri != self.expected_uri {
+                return Ok(None);
+            }
+            if self.fail_io {
+                return Err(SourceProviderError::Io(String::from("s3 503")));
+            }
+            let start = usize::try_from(offset).unwrap_or(self.body.len());
+            if start >= self.body.len() {
+                return Ok(Some(Vec::new()));
+            }
+            let end = start.saturating_add(len).min(self.body.len());
+            Ok(Some(self.body[start..end].to_vec()))
+        }
+
+        fn content_len(&self, uri: &str) -> Result<Option<u64>, SourceProviderError> {
+            self.content_len_calls.fetch_add(1, Ordering::SeqCst);
+            if uri != self.expected_uri {
+                return Ok(None);
+            }
+            if self.fail_io {
+                return Err(SourceProviderError::Io(String::from("s3 503")));
+            }
+            Ok(Some(self.body.len() as u64))
+        }
+    }
+
+    let key = LedgerMasterKey::from_bytes([0x64u8; 32]);
+    let det = card_detector();
+    let pcre_det = pcre2_detector();
+    let mut catalog = InMemoryDetectorCatalog::new();
+    catalog.insert(det.clone());
+    catalog.insert(pcre_det);
+    let expected_hmac = key.compute_value_hmac(
+        &det.key,
+        det.normalizer_version,
+        det.normalizer.normalize("4276 3800 1234 5679").as_bytes(),
+    );
+
+    let s3_uri = "s3://bucket/cards.txt";
+    let body = b"prefix 4276 3800 1234 5679 suffix".to_vec();
+
+    // (a) LOCATORS_TRUNCATED + empty locators + content_len -> Err(Io) must return IoError, not UnsupportedLocator
+    let failing_provider = CountingStreamProvider {
+        expected_uri: String::from(s3_uri),
+        body: body.clone(),
+        content_len_calls: AtomicUsize::new(0),
+        fail_io: true,
+    };
+    let io_res = OnDemandReveal::reveal_object(
+        &ObjectRevealRequest {
+            file_path: Path::new(""),
+            source_uri: Some(s3_uri),
+            object_flags: ObjectFlags::LOCATORS_TRUNCATED,
+            locators: &[],
+            detector_key: &det.key,
+            key_id: *key.key_id(),
+            expected_value_hmac: expected_hmac,
+            encoding: None,
+        },
+        &catalog,
+        &key,
+        &RevealOptions {
+            source_provider: Some(&failing_provider),
+            ..RevealOptions::default()
+        },
+    );
+    assert_eq!(io_res, ObjectRevealOutcome::IoError(String::from("s3 503")));
+    assert_eq!(failing_provider.content_len_calls.load(Ordering::SeqCst), 1);
+
+    // (b) pcre2 detector in same scenario -> UnsupportedDetector with 0 content_len calls
+    let pcre_res = OnDemandReveal::reveal_object(
+        &ObjectRevealRequest {
+            file_path: Path::new(""),
+            source_uri: Some(s3_uri),
+            object_flags: ObjectFlags::LOCATORS_TRUNCATED,
+            locators: &[],
+            detector_key: "custom.pcre2.secret",
+            key_id: *key.key_id(),
+            expected_value_hmac: expected_hmac,
+            encoding: None,
+        },
+        &catalog,
+        &key,
+        &RevealOptions {
+            source_provider: Some(&failing_provider),
+            ..RevealOptions::default()
+        },
+    );
+    assert_eq!(pcre_res, ObjectRevealOutcome::UnsupportedDetector);
+    assert_eq!(
+        failing_provider.content_len_calls.load(Ordering::SeqCst),
+        1,
+        "pcre2 must return UnsupportedDetector before calling content_len"
+    );
+
+    // (c1) Happy path non-file:// URI calls content_len exactly once
+    let ok_s3 = CountingStreamProvider {
+        expected_uri: String::from(s3_uri),
+        body: body.clone(),
+        content_len_calls: AtomicUsize::new(0),
+        fail_io: false,
+    };
+    let ok_s3_res = OnDemandReveal::reveal_object(
+        &ObjectRevealRequest {
+            file_path: Path::new(""),
+            source_uri: Some(s3_uri),
+            object_flags: ObjectFlags::LOCATORS_TRUNCATED,
+            locators: &[],
+            detector_key: &det.key,
+            key_id: *key.key_id(),
+            expected_value_hmac: expected_hmac,
+            encoding: None,
+        },
+        &catalog,
+        &key,
+        &RevealOptions {
+            source_provider: Some(&ok_s3),
+            ..RevealOptions::default()
+        },
+    );
+    assert!(matches!(
+        ok_s3_res,
+        ObjectRevealOutcome::Revealed {
+            used_streaming_pass: true,
+            ref occurrences,
+        } if occurrences.len() == 1 && occurrences[0].value.as_str() == "4276 3800 1234 5679"
+    ));
+    assert_eq!(
+        ok_s3.content_len_calls.load(Ordering::SeqCst),
+        1,
+        "non-file:// LOCATORS_TRUNCATED must call content_len exactly once"
+    );
+
+    // (c2) Happy path file:// URI with supporting source_provider calls content_len exactly once
+    let file_uri = "file:///virtual/cards.txt";
+    let ok_file = CountingStreamProvider {
+        expected_uri: String::from(file_uri),
+        body,
+        content_len_calls: AtomicUsize::new(0),
+        fail_io: false,
+    };
+    let ok_file_res = OnDemandReveal::reveal_object(
+        &ObjectRevealRequest {
+            file_path: Path::new(""),
+            source_uri: Some(file_uri),
+            object_flags: ObjectFlags::LOCATORS_TRUNCATED,
+            locators: &[],
+            detector_key: &det.key,
+            key_id: *key.key_id(),
+            expected_value_hmac: expected_hmac,
+            encoding: None,
+        },
+        &catalog,
+        &key,
+        &RevealOptions {
+            source_provider: Some(&ok_file),
+            ..RevealOptions::default()
+        },
+    );
+    assert!(matches!(
+        ok_file_res,
+        ObjectRevealOutcome::Revealed {
+            used_streaming_pass: true,
+            ref occurrences,
+        } if occurrences.len() == 1 && occurrences[0].value.as_str() == "4276 3800 1234 5679"
+    ));
+    assert_eq!(
+        ok_file.content_len_calls.load(Ordering::SeqCst),
+        1,
+        "file:// LOCATORS_TRUNCATED must call content_len exactly once"
     );
 }

@@ -10,7 +10,6 @@ use ads_export::{
     StreamingExportConfig, StreamingExportSink, XLSX_MAX_ROWS_PER_SHEET, export_scan_to_path,
     export_scan_to_writer,
 };
-use ads_extract::FormatLocatorResolver;
 use ads_mem::MemoryGovernor;
 use ads_reveal::DetectionPlanCatalog;
 use ads_sink::TelemetryTracker;
@@ -148,13 +147,18 @@ impl<'a> ExportService<'a> {
         let store = ScanStore::open_readonly(&scan_dir)?;
         let plan_state = self.workspace.plan_state();
         let catalog = DetectionPlanCatalog::new(Arc::clone(&plan_state.plan));
-        let resolver = FormatLocatorResolver::new();
+        let resolver = self.workspace.build_format_resolver();
+        let custom_validator = options
+            .custom_validator
+            .or_else(|| self.workspace.custom_validator().map(|v| &**v as &dyn CustomValidator));
+        let source_provider = self.workspace.composite_source_provider();
 
         let reveal_ctx = options.reveal_on_export.then(|| RevealOnExportContext {
             catalog: &catalog,
             keys: self.workspace.key_registry(),
             resolver: &resolver,
-            custom_validator: options.custom_validator,
+            custom_validator,
+            source_provider,
         });
 
         let post_opts = PostScanExportOptions {

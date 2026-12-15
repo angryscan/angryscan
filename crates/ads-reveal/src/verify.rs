@@ -484,6 +484,31 @@ pub(crate) fn resolve_bytes_codec(
     }
 }
 
+pub(crate) fn resolve_slice_codec(
+    provider: &dyn crate::source_provider::SourceLocatorProvider,
+    uri: &str,
+    encoding: Option<&str>,
+    slice: &crate::source_provider::SourceSlice,
+) -> Result<TextCodec, String> {
+    if let Some(label) = encoding {
+        return TextCodec::from_label(label)
+            .ok_or_else(|| format!("unsupported encoding: {label}"));
+    }
+    if slice.base_offset == 0 {
+        return Ok(TextCodec::detect_from_bom(&slice.bytes));
+    }
+    match provider.read_at(uri, 0, 3) {
+        Ok(Some(head)) => {
+            let head = Zeroizing::new(head);
+            Ok(TextCodec::detect_from_bom(&head))
+        }
+        Ok(None) | Err(crate::source_provider::SourceProviderError::UnsupportedLocator) => {
+            Ok(TextCodec::Utf8)
+        }
+        Err(crate::source_provider::SourceProviderError::Io(msg)) => Err(msg),
+    }
+}
+
 pub(crate) struct ByteWindowSlice<'a> {
     pub(crate) bytes: &'a [u8],
     pub(crate) span: Range<usize>,
@@ -534,7 +559,7 @@ fn compute_window_bounds(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn verify_decoded_window_slice(
+pub(crate) fn verify_decoded_window_slice(
     window_bytes: &[u8],
     window_start: u64,
     window_end: u64,
@@ -729,6 +754,51 @@ pub(crate) fn verify_bytes_span_window(
         window_start,
         window_end,
         file_len,
+        raw_start,
+        raw_end,
+        codec,
+        rule,
+        custom_validator,
+        master_key,
+        expected_value_hmac,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_slice_span_window(
+    slice: &crate::source_provider::SourceSlice,
+    raw_start: u64,
+    raw_end: u64,
+    codec: TextCodec,
+    rule: ResolvedCatalogRule<'_>,
+    custom_validator: Option<&dyn CustomValidator>,
+    master_key: &LedgerMasterKey,
+    expected_value_hmac: Hmac256,
+) -> Result<(Zeroizing<String>, SpanVerifyStatus), WindowVerifyError> {
+    let max_match_bytes = rule_max_match_bytes(rule)?;
+    let max_raw_span_bytes = if codec.is_utf16() {
+        max_match_bytes.saturating_mul(2)
+    } else {
+        max_match_bytes
+    };
+
+    let window_start = slice.base_offset;
+    let window_end = window_start.saturating_add(slice.bytes.len() as u64);
+    let total_len = slice.total_len.unwrap_or(window_end).max(window_end);
+
+    if raw_start < window_start
+        || raw_start > raw_end
+        || raw_end > window_end
+        || (raw_end - raw_start) > max_raw_span_bytes as u64
+    {
+        return Ok((Zeroizing::new(String::new()), SpanVerifyStatus::NotAMatch));
+    }
+
+    verify_decoded_window_slice(
+        &slice.bytes,
+        window_start,
+        window_end,
+        total_len,
         raw_start,
         raw_end,
         codec,

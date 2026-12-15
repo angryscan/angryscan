@@ -61,14 +61,16 @@ pub use ads_flow::{FsDiscoveryConfig, STDIN_SOURCE_URI};
 pub use ads_mask::{MaskConfig, MaskStrategy};
 pub use ads_mem::{AntiBombLimits, MemoryProfile};
 pub use ads_reveal::{
-    ContextDisplayMode, InMemoryKeystoreBackend, KeyLookup, KeyProviderConfig, KeyProviderError,
-    KeyProviderWarning, KeySource, KeyStore, LedgerMasterKey, MaskOutcome, MaskWarning,
-    OsKeystoreBackend, RevealContextOutcome, RotateReport, SecretEntryMeta, SecretVaultError,
-    SpanVerifyStatus,
+    CompositeSourceLocatorProvider, ContextDisplayMode, InMemoryKeystoreBackend, KeyLookup,
+    KeyProviderConfig, KeyProviderError, KeyProviderWarning, KeySource, KeyStore,
+    LedgerMasterKey, LocalFileSourceProvider, MaskOutcome, MaskWarning, OsKeystoreBackend,
+    RevealContextOutcome, RotateReport, SecretEntryMeta, SecretVaultError, SourceLocatorProvider,
+    SourceProviderError, SourceSlice, SpanVerifyStatus,
 };
 pub use ads_sink::{
-    DiscoveryStats, FindingRecord, ObjectScanSummary, ObjectStatus, ScanLifecycleState,
-    ScanProgressSnapshot, ScanSummary, ScanTrigger, SourceCheckpoint,
+    DiscoveryStats, FindingBatch, FindingRecord, ObjectScanSummary, ObjectStatus, ResultSink,
+    ScanLifecycleState, ScanProgressSnapshot, ScanSummary, ScanTrigger, SourceCheckpoint,
+    WorkerResultWriter,
 };
 pub use ads_store::{
     DiffOptions, FacetCounts, ObjectFilter, ObjectPageRequest, ObjectPageResponse, ObjectRow,

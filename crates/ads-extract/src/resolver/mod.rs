@@ -252,7 +252,44 @@ impl LocatorResolver for FormatLocatorResolver {
         catalog: &dyn DetectorCatalog,
         keys: &dyn KeyLookup,
     ) -> ResolveOutcome {
-        if !self.supports(req.file_path, req.locator) {
+        if let Some(uri) = req.source_uri.filter(|u| ads_reveal::is_non_file_uri(u)) {
+            return ads_reveal::resolve_with_source_provider(
+                req.source_provider,
+                uri,
+                req,
+                catalog,
+                keys,
+            );
+        }
+
+        let parsed_fallback;
+        let effective_path = if req.file_path.as_os_str().is_empty() {
+            parsed_fallback = req
+                .source_uri
+                .and_then(ads_reveal::parse_file_uri_to_path)
+                .unwrap_or_default();
+            parsed_fallback.as_path()
+        } else {
+            req.file_path
+        };
+
+        if !self.supports(effective_path, req.locator) {
+            if let Some(uri) = req.source_uri
+                && req
+                    .source_provider
+                    .is_some_and(|p| p.supports(uri, req.locator))
+            {
+                return ads_reveal::resolve_with_source_provider(
+                    req.source_provider,
+                    uri,
+                    req,
+                    catalog,
+                    keys,
+                );
+            }
+            return ResolveOutcome::UnsupportedLocator;
+        }
+        if effective_path.as_os_str().is_empty() {
             return ResolveOutcome::UnsupportedLocator;
         }
         let (rule, master_key) = match verify_util::preflight_rule_and_key(req, catalog, keys) {
@@ -260,13 +297,13 @@ impl LocatorResolver for FormatLocatorResolver {
             Err(outcome) => return *outcome,
         };
 
-        let source = match FileRandomAccessSource::open(req.file_path) {
+        let source = match FileRandomAccessSource::open(effective_path) {
             Ok(src) => Arc::new(src),
             Err(err) => return ResolveOutcome::IoError(err.to_string()),
         };
 
         let ctx = self.make_resolve_context();
-        let name_hint = req.file_path.file_name().and_then(|n| n.to_str());
+        let name_hint = effective_path.file_name().and_then(|n| n.to_str());
         let env = ResolveEnv {
             req,
             rule,

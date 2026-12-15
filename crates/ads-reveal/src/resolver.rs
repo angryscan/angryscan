@@ -11,9 +11,14 @@ use ads_validate::CustomValidator;
 use zeroize::Zeroizing;
 
 use crate::key::KeyLookup;
+use crate::source_provider::{
+    SourceLocatorProvider, SourceProviderError, SourceSlice, enrich_metadata_from_locator,
+    is_non_file_uri, parse_file_uri_to_path, resolve_span_bounds_in_slice,
+};
 use crate::verify::{
     DetectorCatalog, SpanVerifyStatus, TextCodec, WindowVerifyError, extract_flat_file_range,
-    lookup_catalog_rule, resolve_file_codec, rule_max_match_bytes, verify_file_span_window,
+    lookup_catalog_rule, resolve_file_codec, resolve_slice_codec, rule_max_match_bytes,
+    verify_file_span_window, verify_slice_span_window,
 };
 
 /// Default context window radius in Unicode scalar values (`64` characters on each side).
@@ -26,6 +31,8 @@ const MAX_CONTEXT_RADIUS_CHARS: usize = 65_536;
 pub struct ResolveLocatorRequest<'a> {
     /// Source file path on disk.
     pub file_path: &'a Path,
+    /// Optional canonical source URI (used to route non-`file://` schemes via `source_provider`).
+    pub source_uri: Option<&'a str>,
     /// Finding locator to resolve.
     pub locator: &'a Locator,
     /// Canonical detector or user-signature key.
@@ -40,6 +47,8 @@ pub struct ResolveLocatorRequest<'a> {
     pub context_radius_chars: usize,
     /// Optional external plugin validator host.
     pub custom_validator: Option<&'a dyn CustomValidator>,
+    /// Optional URI-agnostic [`SourceLocatorProvider`] for non-`file://` sources.
+    pub source_provider: Option<&'a dyn SourceLocatorProvider>,
 }
 
 impl<'a> ResolveLocatorRequest<'a> {
@@ -54,6 +63,7 @@ impl<'a> ResolveLocatorRequest<'a> {
     ) -> Self {
         Self {
             file_path,
+            source_uri: None,
             locator,
             detector_key,
             key_id,
@@ -61,6 +71,7 @@ impl<'a> ResolveLocatorRequest<'a> {
             encoding: None,
             context_radius_chars: DEFAULT_CONTEXT_RADIUS_CHARS,
             custom_validator: None,
+            source_provider: None,
         }
     }
 }
@@ -69,12 +80,14 @@ impl fmt::Debug for ResolveLocatorRequest<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ResolveLocatorRequest")
             .field("file_path", &self.file_path)
+            .field("source_uri", &self.source_uri)
             .field("locator", &self.locator)
             .field("detector_key", &self.detector_key)
             .field("key_id", &hex::encode(self.key_id))
             .field("encoding", &self.encoding)
             .field("context_radius_chars", &self.context_radius_chars)
             .field("has_custom_validator", &self.custom_validator.is_some())
+            .field("has_source_provider", &self.source_provider.is_some())
             .finish()
     }
 }
@@ -183,6 +196,15 @@ impl LocatorResolver for FlatFileLocatorResolver {
         catalog: &dyn DetectorCatalog,
         keys: &dyn KeyLookup,
     ) -> ResolveOutcome {
+        if let Some(uri) = req.source_uri
+            && (is_non_file_uri(uri)
+                || req
+                    .source_provider
+                    .is_some_and(|p| p.supports(uri, req.locator)))
+        {
+            return resolve_with_source_provider(req.source_provider, uri, req, catalog, keys);
+        }
+
         let Some((raw_start, raw_end)) = extract_flat_file_range(req.locator) else {
             return ResolveOutcome::UnsupportedLocator;
         };
@@ -199,91 +221,244 @@ impl LocatorResolver for FlatFileLocatorResolver {
             return ResolveOutcome::KeyUnavailable;
         };
 
-        let resolved_path = match fs::canonicalize(req.file_path) {
-            Ok(p) => p,
-            Err(e) => return ResolveOutcome::IoError(e.to_string()),
-        };
-
-        let mut file = match File::open(&resolved_path) {
-            Ok(f) => f,
-            Err(e) => return ResolveOutcome::IoError(e.to_string()),
-        };
-        let file_len = match file.metadata() {
-            Ok(m) => m.len(),
-            Err(e) => return ResolveOutcome::IoError(e.to_string()),
-        };
-        let codec = match resolve_file_codec(req.encoding.as_deref(), &mut file) {
-            Ok(Ok(c)) => c,
-            Ok(Err(msg)) => return ResolveOutcome::IoError(msg),
-            Err(e) => return ResolveOutcome::IoError(e.to_string()),
-        };
-
-        let (matched_value, status) = match verify_file_span_window(
-            &mut file,
-            file_len,
-            raw_start,
-            raw_end,
-            codec,
-            rule,
-            req.custom_validator,
-            &master_key,
-            req.expected_value_hmac,
-        ) {
-            Ok(res) => res,
-            Err(WindowVerifyError::UnsupportedDetector) => {
-                return ResolveOutcome::UnsupportedDetector;
-            }
-            Err(WindowVerifyError::Io(e)) => return ResolveOutcome::IoError(e.to_string()),
-        };
-
-        let max_match_bytes = match rule_max_match_bytes(rule) {
-            Ok(n) => n,
-            Err(WindowVerifyError::UnsupportedDetector) => {
-                return ResolveOutcome::UnsupportedDetector;
-            }
-            Err(WindowVerifyError::Io(e)) => return ResolveOutcome::IoError(e.to_string()),
-        };
-        let max_raw_span_bytes = if codec.is_utf16() {
-            max_match_bytes.saturating_mul(2)
+        let fallback_path;
+        let target_path = if req.file_path.as_os_str().is_empty() {
+            let Some(parsed) = req.source_uri.and_then(parse_file_uri_to_path) else {
+                return ResolveOutcome::UnsupportedLocator;
+            };
+            fallback_path = parsed;
+            fallback_path.as_path()
         } else {
-            max_match_bytes
+            req.file_path
         };
 
-        if raw_start > raw_end
-            || raw_end > file_len
-            || (raw_end - raw_start) > max_raw_span_bytes as u64
-        {
-            return ResolveOutcome::Resolved(ResolvedLocatorSpan {
-                matched_value,
-                status,
-                context_window: Zeroizing::new(String::new()),
-                match_range_in_window: 0..0,
-                metadata: ResolvedContextMeta::default(),
-            });
+        resolve_local_file_span(target_path, raw_start, raw_end, req, rule, &master_key)
+    }
+}
+
+fn resolve_local_file_span(
+    target_path: &Path,
+    raw_start: u64,
+    raw_end: u64,
+    req: &ResolveLocatorRequest<'_>,
+    rule: crate::verify::ResolvedCatalogRule<'_>,
+    master_key: &crate::key::LedgerMasterKey,
+) -> ResolveOutcome {
+    let resolved_path = match fs::canonicalize(target_path) {
+        Ok(p) => p,
+        Err(e) => return ResolveOutcome::IoError(e.to_string()),
+    };
+
+    let mut file = match File::open(&resolved_path) {
+        Ok(f) => f,
+        Err(e) => return ResolveOutcome::IoError(e.to_string()),
+    };
+    let file_len = match file.metadata() {
+        Ok(m) => m.len(),
+        Err(e) => return ResolveOutcome::IoError(e.to_string()),
+    };
+    let codec = match resolve_file_codec(req.encoding.as_deref(), &mut file) {
+        Ok(Ok(c)) => c,
+        Ok(Err(msg)) => return ResolveOutcome::IoError(msg),
+        Err(e) => return ResolveOutcome::IoError(e.to_string()),
+    };
+
+    let (matched_value, status) = match verify_file_span_window(
+        &mut file,
+        file_len,
+        raw_start,
+        raw_end,
+        codec,
+        rule,
+        req.custom_validator,
+        master_key,
+        req.expected_value_hmac,
+    ) {
+        Ok(res) => res,
+        Err(WindowVerifyError::UnsupportedDetector) => {
+            return ResolveOutcome::UnsupportedDetector;
         }
+        Err(WindowVerifyError::Io(e)) => return ResolveOutcome::IoError(e.to_string()),
+    };
 
-        let radius_chars = req.context_radius_chars.min(MAX_CONTEXT_RADIUS_CHARS);
-        let (context_window, match_range_in_window) = match read_flat_context_window(
-            &mut file,
-            file_len,
-            raw_start,
-            raw_end,
-            codec,
-            &matched_value,
-            radius_chars,
-        ) {
-            Ok(res) => res,
-            Err(e) => return ResolveOutcome::IoError(e.to_string()),
-        };
+    let max_match_bytes = match rule_max_match_bytes(rule) {
+        Ok(n) => n,
+        Err(WindowVerifyError::UnsupportedDetector) => {
+            return ResolveOutcome::UnsupportedDetector;
+        }
+        Err(WindowVerifyError::Io(e)) => return ResolveOutcome::IoError(e.to_string()),
+    };
+    let max_raw_span_bytes = if codec.is_utf16() {
+        max_match_bytes.saturating_mul(2)
+    } else {
+        max_match_bytes
+    };
 
-        ResolveOutcome::Resolved(ResolvedLocatorSpan {
+    if raw_start > raw_end
+        || raw_end > file_len
+        || (raw_end - raw_start) > max_raw_span_bytes as u64
+    {
+        return ResolveOutcome::Resolved(ResolvedLocatorSpan {
             matched_value,
             status,
-            context_window,
-            match_range_in_window,
+            context_window: Zeroizing::new(String::new()),
+            match_range_in_window: 0..0,
             metadata: ResolvedContextMeta::default(),
-        })
+        });
     }
+
+    let radius_chars = req.context_radius_chars.min(MAX_CONTEXT_RADIUS_CHARS);
+    let (context_window, match_range_in_window) = match read_flat_context_window(
+        &mut file,
+        file_len,
+        raw_start,
+        raw_end,
+        codec,
+        &matched_value,
+        radius_chars,
+    ) {
+        Ok(res) => res,
+        Err(e) => return ResolveOutcome::IoError(e.to_string()),
+    };
+
+    ResolveOutcome::Resolved(ResolvedLocatorSpan {
+        matched_value,
+        status,
+        context_window,
+        match_range_in_window,
+        metadata: ResolvedContextMeta::default(),
+    })
+}
+
+/// Resolves, verifies, and extracts a context window for `req` against `uri` via
+/// [`SourceLocatorProvider`].
+#[must_use]
+pub fn resolve_with_source_provider(
+    provider: Option<&dyn SourceLocatorProvider>,
+    uri: &str,
+    req: &ResolveLocatorRequest<'_>,
+    catalog: &dyn DetectorCatalog,
+    keys: &dyn KeyLookup,
+) -> ResolveOutcome {
+    let Some(provider) = provider else {
+        return ResolveOutcome::UnsupportedLocator;
+    };
+    if !provider.supports(uri, req.locator) {
+        return ResolveOutcome::UnsupportedLocator;
+    }
+
+    let Some(rule) = lookup_catalog_rule(catalog, req.detector_key) else {
+        return ResolveOutcome::DetectorNotFound;
+    };
+    if rule.is_pcre2() {
+        return ResolveOutcome::UnsupportedDetector;
+    }
+    let Some(master_key) = keys.lookup_key(&req.key_id) else {
+        return ResolveOutcome::KeyUnavailable;
+    };
+
+    let radius_chars = req.context_radius_chars.min(MAX_CONTEXT_RADIUS_CHARS);
+    let context_bytes = radius_chars.saturating_mul(4).saturating_add(16);
+    let mut slice = match provider.read_locator_slice(uri, req.locator, context_bytes) {
+        Ok(s) => s,
+        Err(SourceProviderError::UnsupportedLocator) => return ResolveOutcome::UnsupportedLocator,
+        Err(SourceProviderError::Io(msg)) => return ResolveOutcome::IoError(msg),
+    };
+
+    let Some((raw_start, raw_end)) = resolve_span_bounds_in_slice(req.locator, &slice) else {
+        return ResolveOutcome::UnsupportedLocator;
+    };
+
+    let codec = match resolve_slice_codec(provider, uri, req.encoding.as_deref(), &slice) {
+        Ok(c) => c,
+        Err(msg) => return ResolveOutcome::IoError(msg),
+    };
+
+    let (matched_value, status) = match verify_slice_span_window(
+        &slice,
+        raw_start,
+        raw_end,
+        codec,
+        rule,
+        req.custom_validator,
+        &master_key,
+        req.expected_value_hmac,
+    ) {
+        Ok(res) => res,
+        Err(WindowVerifyError::UnsupportedDetector) => return ResolveOutcome::UnsupportedDetector,
+        Err(WindowVerifyError::Io(e)) => return ResolveOutcome::IoError(e.to_string()),
+    };
+
+    let max_match_bytes = match rule_max_match_bytes(rule) {
+        Ok(n) => n,
+        Err(WindowVerifyError::UnsupportedDetector) => return ResolveOutcome::UnsupportedDetector,
+        Err(WindowVerifyError::Io(e)) => return ResolveOutcome::IoError(e.to_string()),
+    };
+    let max_raw_span_bytes = if codec.is_utf16() {
+        max_match_bytes.saturating_mul(2)
+    } else {
+        max_match_bytes
+    };
+
+    enrich_metadata_from_locator(&mut slice.metadata, req.locator);
+
+    let slice_end = slice.base_offset.saturating_add(slice.bytes.len() as u64);
+    let total_len = slice.total_len.unwrap_or(slice_end).max(slice_end);
+    if raw_start < slice.base_offset
+        || raw_start > raw_end
+        || raw_end > slice_end
+        || (raw_end - raw_start) > max_raw_span_bytes as u64
+    {
+        return ResolveOutcome::Resolved(ResolvedLocatorSpan {
+            matched_value,
+            status,
+            context_window: Zeroizing::new(String::new()),
+            match_range_in_window: 0..0,
+            metadata: slice.metadata,
+        });
+    }
+
+    let (context_window, match_range_in_window) = extract_context_window_from_slice(
+        &slice,
+        total_len,
+        raw_start,
+        raw_end,
+        codec,
+        &matched_value,
+        radius_chars,
+    );
+
+    ResolveOutcome::Resolved(ResolvedLocatorSpan {
+        matched_value,
+        status,
+        context_window,
+        match_range_in_window,
+        metadata: slice.metadata,
+    })
+}
+
+fn extract_context_window_from_slice(
+    slice: &SourceSlice,
+    total_len: u64,
+    raw_start: u64,
+    raw_end: u64,
+    codec: TextCodec,
+    matched_value: &str,
+    radius_chars: usize,
+) -> (Zeroizing<String>, Range<usize>) {
+    let ctx_start = slice.base_offset;
+    let ctx_end = slice.base_offset.saturating_add(slice.bytes.len() as u64);
+    decode_context_window(
+        &slice.bytes,
+        ctx_start,
+        ctx_end,
+        total_len,
+        raw_start,
+        raw_end,
+        codec,
+        matched_value,
+        radius_chars,
+    )
 }
 
 fn read_flat_context_window(
@@ -327,6 +502,31 @@ fn read_flat_context_window(
         .take(ctx_end - ctx_start)
         .read_to_end(&mut win_bytes)?;
 
+    Ok(decode_context_window(
+        &win_bytes,
+        ctx_start,
+        ctx_end,
+        file_len,
+        raw_start,
+        raw_end,
+        codec,
+        matched_value,
+        radius_chars,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_context_window(
+    win_bytes: &[u8],
+    ctx_start: u64,
+    ctx_end: u64,
+    file_len: u64,
+    raw_start: u64,
+    raw_end: u64,
+    codec: TextCodec,
+    matched_value: &str,
+    radius_chars: usize,
+) -> (Zeroizing<String>, Range<usize>) {
     let rel_start = usize::try_from(raw_start - ctx_start)
         .unwrap_or(0)
         .min(win_bytes.len());
@@ -374,7 +574,7 @@ fn read_flat_context_window(
     let match_end = context_window.len();
     context_window.push_str(trimmed_suffix);
 
-    Ok((context_window, match_start..match_end))
+    (context_window, match_start..match_end)
 }
 
 pub(crate) fn tail_chars(s: &str, max_chars: usize) -> &str {

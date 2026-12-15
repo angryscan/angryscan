@@ -1416,6 +1416,7 @@ fn flat_on_demand_reveal_still_rejects_composite_and_txt_delegates_to_flat_resol
         OnDemandReveal::reveal(
             &RevealRequest {
                 file_path: &txt_path,
+                source_uri: None,
                 locator: &composite_loc,
                 detector_key: "global.payment.card",
                 key_id: *key.key_id(),
@@ -2270,6 +2271,7 @@ fn format_locator_resolver_delegates_document_page_and_archive_entry() {
     // 1. Top-level DocumentPage { page: 2 } routed to delegate.
     let req_pdf = RevealContextRequest {
         file_path: &pdf_path,
+        source_uri: None,
         locator: &Locator::new(
             "file:///scanned.pdf",
             vec![LocatorSegment::DocumentPage { page: 2 }],
@@ -2301,6 +2303,7 @@ fn format_locator_resolver_delegates_document_page_and_archive_entry() {
     // 2. Nested [ArchiveEntry("inner.pdf"), DocumentPage { page: 2 }] inside RAR stub.
     let req_rar = RevealContextRequest {
         file_path: &rar_path,
+        source_uri: None,
         locator: &Locator::new(
             "file:///bundle.rar",
             vec![
@@ -2401,6 +2404,7 @@ fn format_locator_resolver_delegates_pdf_embedded_ok_none_and_unopenable_zip() {
     ] {
         let req = RevealContextRequest {
             file_path: path,
+            source_uri: None,
             locator: &Locator::new(
                 uri,
                 vec![
@@ -2539,4 +2543,83 @@ fn gate5_f4_validate_archive_entry_path_runs_before_delegate_resolve_custom() {
         0,
         "delegate.resolve_custom must NOT be called when nested ArchiveEntry path is unsafe"
     );
+}
+
+#[test]
+fn format_locator_resolver_routes_non_file_uri_through_source_provider() {
+    use ads_reveal::{SourceLocatorProvider, SourceProviderError, SourceSlice};
+
+    struct PgMockProvider;
+
+    impl SourceLocatorProvider for PgMockProvider {
+        #[allow(clippy::unnecessary_literal_bound)]
+        fn provider_name(&self) -> &str {
+            "pg-mock"
+        }
+
+        fn supports(&self, uri: &str, locator: &Locator) -> bool {
+            uri.starts_with("postgres://")
+                && matches!(
+                    locator.segments.as_slice(),
+                    [LocatorSegment::DbRecord { .. }]
+                )
+        }
+
+        fn read_locator_slice(
+            &self,
+            uri: &str,
+            locator: &Locator,
+            _context_bytes: usize,
+        ) -> Result<SourceSlice, SourceProviderError> {
+            if !self.supports(uri, locator) {
+                return Err(SourceProviderError::UnsupportedLocator);
+            }
+            Ok(SourceSlice::from_text("contact alice@example.com in db"))
+        }
+    }
+
+    let plan = build_test_plan();
+    let catalog = ads_reveal::DetectionPlanCatalog::new(plan);
+    let key = LedgerMasterKey::from_bytes([0x59u8; 32]);
+    let email = "alice@example.com";
+    let hmac = key.compute_value_hmac("global.contact.email", NORMALIZER_VERSION_V1, email.as_bytes());
+    let text = "contact alice@example.com in db";
+    let start = text.find(email).unwrap() as u64;
+    let end = start + email.len() as u64;
+
+    let pg_uri = "postgres://db/app#public.users";
+    let loc = Locator::new(
+        pg_uri,
+        vec![LocatorSegment::DbRecord {
+            schema: Some(String::from("public")),
+            table: String::from("users"),
+            row_locator: String::from("id=42"),
+            column: String::from("email"),
+            byte_range: Some((start, end)),
+        }],
+    );
+
+    let resolver = FormatLocatorResolver::new();
+    let mut req = ads_reveal::ResolveLocatorRequest::new(
+        Path::new(""),
+        &loc,
+        "global.contact.email",
+        *key.key_id(),
+        hmac,
+    );
+    req.source_uri = Some(pg_uri);
+    assert_eq!(
+        resolver.resolve(&req, &catalog, &key),
+        ResolveOutcome::UnsupportedLocator
+    );
+
+    req.source_provider = Some(&PgMockProvider);
+    match resolver.resolve(&req, &catalog, &key) {
+        ResolveOutcome::Resolved(span) => {
+            assert_eq!(span.status, SpanVerifyStatus::Verified);
+            assert_eq!(span.matched_value.as_str(), email);
+            assert_eq!(span.metadata.column_name.as_deref(), Some("email"));
+        }
+        other => panic!("expected Resolved via FormatLocatorResolver, got {other:?}"),
+    }
 }
