@@ -2743,3 +2743,113 @@ fn pack_test_json_report_out_and_dump_scores_schema() {
     assert_eq!(fail_json["passed"], false);
     assert_eq!(fail_json["summary"]["blocking_fp"], 1);
 }
+
+#[test]
+fn plan_fingerprint_preserves_legacy_for_default_token_sequence_and_token_set_fields() {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    use ads_app::{PlanOptions, compute_plan_fingerprint};
+    use ads_detect::{DetectionPlan, ScanProfile};
+    use ads_pack::PackSourceKind;
+    use ads_pack::compiler::compile_pack_to_bytes;
+    use ed25519_dalek::SigningKey;
+
+    let tmp = TempDir::new().unwrap();
+    let sk = SigningKey::from_bytes(&[0x45u8; 32]);
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(sk.verifying_key().as_bytes()).unwrap();
+
+    let make_yaml = |extra_tsc: &str, extra_ts: &str| {
+        format!(
+            r#"key: "us.name.fp"
+version: "1.0.0"
+severity: "medium"
+category: "pii"
+pattern: '[A-Za-z]{{2,24}}(?: [A-Za-z]{{2,24}})'
+boundary: "WordUnicode"
+normalizer: "TrimWhitespace"
+normalizer_version: 1
+validators:
+  - TokenSetCheck:
+      dict_ref: "names"
+      match_mode: "all"
+      case_fold: true
+{extra_tsc}recognizer:
+  kind: "token_sequence"
+  alphabet: "latin_title"
+  word_counts: [2]
+  min_word_len: 2
+  max_word_len: 24
+  token_rules:
+    - op: "dict"
+      dict_ref: "names"
+{extra_ts}scoring:
+  prior: -1.0
+  report_threshold: 0.5
+  pattern_llr: 2.0
+  field_weights: {{}}
+  context_weights: {{}}
+  left_ctx: 16
+  right_ctx: 16
+mask_default:
+  strategy: "Redact"
+  keep_first: 0
+  keep_last: 0
+  mask_char: "*"
+tests:
+  tp:
+    - text: "John Smith"
+  fp:
+    - text: "alpha beta"
+"#
+        )
+    };
+
+    let build = |name: &str, extra_tsc: &str, extra_ts: &str| {
+        let dir = tmp.path().join(name);
+        write_file(
+            &dir.join("pack.toml"),
+            "pack_id = \"ads.fp.test\"\npack_version = \"1.0.0\"\nmin_engine_abi = 1\n",
+        );
+        write_file(&dir.join("dictionaries/names.txt"), "john\nsmith\n");
+        write_file(
+            &dir.join("detectors/name.yaml"),
+            &make_yaml(extra_tsc, extra_ts),
+        );
+        let (bytes, _) = compile_pack_to_bytes(&dir, None, &sk).unwrap();
+        let pack = Arc::new(Pack::from_bytes(&bytes, &trust, &PackLoadLimits::default()).unwrap());
+        DetectionPlan::from_sources_with_options(
+            [(PackSourceKind::External, pack)],
+            &BTreeSet::new(),
+            &PlanOptions::default(),
+        )
+        .unwrap()
+    };
+
+    let plan_omitted = build("omitted", "", "");
+    let plan_default = build(
+        "default",
+        "      token_indices: []\n      strip_punctuation: false\n      split_hyphenated: false\n      require_comma_after: null\n",
+        "  allow_hyphenated: false\n  max_hyphen_parts: 3\n  sequences: []\n",
+    );
+    let plan_custom = build(
+        "custom",
+        "      strip_punctuation: true\n",
+        "  allow_hyphenated: true\n  sequences:\n    - rules: [0, 0]\n",
+    );
+
+    let opts = PlanOptions::default();
+    let fp_omitted = compute_plan_fingerprint(&plan_omitted, &opts, ScanProfile::Balanced);
+    let fp_default = compute_plan_fingerprint(&plan_default, &opts, ScanProfile::Balanced);
+    let fp_custom = compute_plan_fingerprint(&plan_custom, &opts, ScanProfile::Balanced);
+
+    assert_eq!(
+        fp_omitted, fp_default,
+        "default TokenSequence/TokenSetCheck fields must keep plan_fingerprint bit-identical"
+    );
+    assert_ne!(
+        fp_omitted, fp_custom,
+        "non-default TokenSequence/TokenSetCheck fields must change plan_fingerprint"
+    );
+}

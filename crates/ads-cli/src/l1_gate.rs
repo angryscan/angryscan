@@ -377,7 +377,9 @@ fn check_threshold_reachability(det: &ads_pack::Detector) -> Result<(), L1Error>
 fn has_custom_validator(validators: &[ValidatorSpec]) -> bool {
     validators.iter().any(|v| match v {
         ValidatorSpec::CustomValidator { .. } => true,
-        ValidatorSpec::AnyOf { validators } => has_custom_validator(validators),
+        ValidatorSpec::AnyOf { validators } | ValidatorSpec::AllOf { validators } => {
+            has_custom_validator(validators)
+        }
         _ => false,
     })
 }

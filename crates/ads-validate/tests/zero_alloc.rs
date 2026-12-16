@@ -31,6 +31,8 @@ struct TestFixtures {
     bip39_spec: Vec<ValidatorSpec>,
     numeric_range_spec: Vec<ValidatorSpec>,
     calendar_date_range_spec: Vec<ValidatorSpec>,
+    dmy_text_ru_spec: Vec<ValidatorSpec>,
+    all_of_spec: Vec<ValidatorSpec>,
     cashaddr_spec: Vec<ValidatorSpec>,
     crc16_spec: Vec<ValidatorSpec>,
     base58_ripple_spec: Vec<ValidatorSpec>,
@@ -150,6 +152,9 @@ fn build_test_fixtures() -> TestFixtures {
                 match_mode: TokenMatchMode::All,
                 token_indices: vec![],
                 case_fold: true,
+                strip_punctuation: true,
+                split_hyphenated: true,
+                require_comma_after: None,
             },
             ValidatorSpec::TokenStats {
                 min_tokens: 2,
@@ -186,6 +191,16 @@ fn build_test_fixtures() -> TestFixtures {
             min_year: 2000,
             max_year: 2030,
             negate: false,
+        }],
+        dmy_text_ru_spec: vec![ValidatorSpec::CalendarDateRange {
+            selector: SpanSelector::Full,
+            format: DateOrder::DmyTextRu,
+            min_year: 1900,
+            max_year: 2030,
+            negate: false,
+        }],
+        all_of_spec: vec![ValidatorSpec::AllOf {
+            validators: vec![ValidatorSpec::NotDegenerate, ValidatorSpec::NotDegenerate],
         }],
         cashaddr_spec: vec![ValidatorSpec::CashAddrChecksum {
             default_prefix: Some("bitcoincash".to_owned()),
@@ -350,6 +365,17 @@ fn all_builtin_validators_perform_zero_heap_allocations() {
         ),
         Verdict::Pass
     );
+    assert_eq!(
+        validate_calendar_date_range(
+            "21\u{00A0}августа\u{202F}1959\u{00A0}г.".as_bytes(),
+            &SpanSelector::Full,
+            DateOrder::DmyTextRu,
+            1900,
+            2030,
+            false
+        ),
+        Verdict::Pass
+    );
     let fst = fx.dicts.fst_set("tokens").unwrap();
     assert_eq!(
         validate_token_set(
@@ -358,6 +384,19 @@ fn all_builtin_validators_perform_zero_heap_allocations() {
             TokenMatchMode::All,
             &[],
             true
+        ),
+        Verdict::Pass
+    );
+    assert_eq!(
+        ads_validate::validate_token_set_ext(
+            "Иванов, Иван".as_bytes(),
+            fst,
+            TokenMatchMode::All,
+            &[],
+            true,
+            true,
+            true,
+            Some(0),
         ),
         Verdict::Pass
     );
@@ -457,6 +496,21 @@ fn all_builtin_validators_perform_zero_heap_allocations() {
             None
         )
         .verdict,
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_chain(
+            &fx.dmy_text_ru_spec,
+            "date_ru",
+            "21\u{00A0}августа\u{202F}1959\u{00A0}г.".as_bytes(),
+            None,
+            None
+        )
+        .verdict,
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_chain(&fx.all_of_spec, "all", b"13579", None, None).verdict,
         Verdict::Pass
     );
     assert_eq!(

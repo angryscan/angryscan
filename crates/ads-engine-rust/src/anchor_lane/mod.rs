@@ -19,7 +19,9 @@ use delimited_pair::{DelimitedPairRule, build_left_reverse_dfa, handle_delimited
 use key_value::{KeyValueRule, handle_key_value};
 use searcher::{AnchorSearcher, AnchorTrigger, LiteralSetAutomaton};
 
-use crate::case_fold::{align_utf8_right, fold_ascii_cyrillic_into, fold_ascii_cyrillic_str};
+use crate::case_fold::{
+    align_utf8_right, fold_ascii_cyrillic_char, fold_ascii_cyrillic_into, fold_ascii_cyrillic_str,
+};
 use crate::common::{CompiledRuleMeta, EngineScratch, contains_match_start};
 use crate::{CandidateSpan, EngineError, ScanWindowContext, UserSigBoundary, UserSignatureInput};
 
@@ -251,7 +253,7 @@ impl AnchorBuildAcc {
                 .iter()
                 .filter(|e| !e.is_empty())
                 .map(|e| match std::str::from_utf8(e) {
-                    Ok(s) => fold_ascii_cyrillic_str(s).into_bytes(),
+                    Ok(s) => collapse_literal_set_ws(s, true),
                     Err(_) => e.to_ascii_lowercase(),
                 })
                 .collect();
@@ -260,7 +262,10 @@ impl AnchorBuildAcc {
             let raw_entries: Vec<Vec<u8>> = table
                 .iter()
                 .filter(|e| !e.is_empty())
-                .map(<[u8]>::to_vec)
+                .map(|e| match std::str::from_utf8(e) {
+                    Ok(s) => collapse_literal_set_ws(s, false),
+                    Err(_) => e.to_vec(),
+                })
                 .collect();
             self.exact_ls_entries.push((rule_slot, raw_entries));
         }
@@ -386,17 +391,11 @@ impl AnchorLane {
         process_aw_regions(&self.aw_rules, scratch, ctx)?;
 
         if let Some(ls) = &self.exact_literal_set {
-            for mat in ls.ac.find_overlapping_iter(ctx.text.as_bytes()) {
-                for &rule_slot in &ls.pattern_to_rules[mat.pattern().as_usize()] {
-                    let rule = &self.literal_set_rules[rule_slot];
-                    let _ =
-                        scratch.push_validated_detector_span(rule, ctx, mat.start(), mat.end())?;
-                }
-            }
+            self.scan_literal_set(ls, false, scratch, ctx)?;
         }
 
         if let Some(ls) = &self.ci_literal_set {
-            self.scan_ci_literal_set(ls, scratch, ctx)?;
+            self.scan_literal_set(ls, true, scratch, ctx)?;
         }
 
         if ctx.is_cell {
@@ -449,9 +448,10 @@ impl AnchorLane {
         Ok(())
     }
 
-    fn scan_ci_literal_set(
+    fn scan_literal_set(
         &self,
         ls: &LiteralSetAutomaton,
+        case_insensitive: bool,
         scratch: &mut EngineScratch,
         ctx: &ScanWindowContext<'_>,
     ) -> Result<(), EngineError> {
@@ -461,43 +461,92 @@ impl AnchorLane {
         }
         let mut own_start = 0usize;
         while own_start < len {
-            let (chunk_step, max_fold_cap) = compute_fold_chunk_bounds(scratch, ls.max_phrase_len)?;
-            let own_end = align_utf8_right(ctx.text, own_start.saturating_add(chunk_step).min(len));
-            let fold_end = align_utf8_right(
+            let (_, max_fold_cap) = compute_fold_chunk_bounds(scratch, ls.max_phrase_len)?;
+            let (own_rel_limit, next_own_start, fold_end) = prepare_literal_set_chunk_buf(
+                scratch,
                 ctx.text,
-                own_end
-                    .saturating_add(ls.max_phrase_len.saturating_sub(1))
-                    .min(len),
-            );
-            let local_buf =
-                prepare_folded_chunk_buf(scratch, &ctx.text[own_start..fold_end], max_fold_cap)?;
+                own_start,
+                max_fold_cap,
+                ls.max_phrase_len,
+                case_insensitive,
+            )?;
 
-            let own_rel_limit = own_end - own_start;
-            let mut scan_res = Ok(());
-            for mat in ls.ac.find_overlapping_iter(local_buf.as_slice()) {
-                let rel_start = mat.start();
-                if rel_start >= own_rel_limit {
-                    continue;
-                }
-                let abs_start = own_start + rel_start;
-                let abs_end = own_start + mat.end();
-                for &rule_slot in &ls.pattern_to_rules[mat.pattern().as_usize()] {
-                    let rule = &self.literal_set_rules[rule_slot];
-                    if let Err(e) =
-                        scratch.push_validated_detector_span(rule, ctx, abs_start, abs_end)
-                    {
-                        scan_res = Err(e);
-                        break;
-                    }
-                }
-                if scan_res.is_err() {
-                    break;
-                }
-            }
+            let local_buf = std::mem::take(&mut scratch.folded_buf);
+            scratch.borrowed_folded_bytes = local_buf.capacity();
+
+            let chunk = &ctx.text[own_start..fold_end];
+            let scan_res = self.scan_literal_set_chunk(
+                ls,
+                scratch,
+                ctx,
+                chunk,
+                own_start,
+                own_rel_limit,
+                local_buf.as_slice(),
+            );
             restore_folded_chunk_buf(scratch, local_buf);
             scan_res?;
 
-            own_start = own_end;
+            own_start = next_own_start;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_literal_set_chunk(
+        &self,
+        ls: &LiteralSetAutomaton,
+        scratch: &mut EngineScratch,
+        ctx: &ScanWindowContext<'_>,
+        chunk: &str,
+        own_start: usize,
+        own_rel_limit: usize,
+        folded_slice: &[u8],
+    ) -> Result<(), EngineError> {
+        let mut cursor_raw_end = 0usize;
+        let mut cursor_folded_end = 0usize;
+
+        for mat in ls.ac.find_overlapping_iter(folded_slice) {
+            let rel_start = mat.start();
+            let rel_end = mat.end();
+            if rel_start >= own_rel_limit || rel_start >= rel_end {
+                continue;
+            }
+            while cursor_folded_end < rel_end && cursor_raw_end < chunk.len() {
+                let Some(ch) = chunk[cursor_raw_end..].chars().next() else {
+                    break;
+                };
+                if is_literal_set_ws_char(ch) {
+                    cursor_raw_end += ch.len_utf8();
+                    while cursor_raw_end < chunk.len() {
+                        let Some(next_ch) = chunk[cursor_raw_end..].chars().next() else {
+                            break;
+                        };
+                        if !is_literal_set_ws_char(next_ch) {
+                            break;
+                        }
+                        cursor_raw_end += next_ch.len_utf8();
+                    }
+                    cursor_folded_end += 1;
+                } else {
+                    cursor_raw_end += ch.len_utf8();
+                    cursor_folded_end += ch.len_utf8();
+                }
+            }
+            if cursor_folded_end != rel_end {
+                continue;
+            }
+            let Some(rel_raw_start) =
+                walk_back_literal_set_bytes(chunk, cursor_raw_end, rel_end - rel_start)
+            else {
+                continue;
+            };
+            let abs_start = own_start + rel_raw_start;
+            let abs_end = own_start + cursor_raw_end;
+            for &rule_slot in &ls.pattern_to_rules[mat.pattern().as_usize()] {
+                let rule = &self.literal_set_rules[rule_slot];
+                let _ = scratch.push_validated_detector_span(rule, ctx, abs_start, abs_end)?;
+            }
         }
         Ok(())
     }
@@ -637,4 +686,137 @@ fn restore_folded_chunk_buf(scratch: &mut EngineScratch, mut buf: Vec<u8>) {
     buf.clear();
     scratch.borrowed_folded_bytes = 0;
     scratch.folded_buf = buf;
+}
+
+const fn is_literal_set_ws_char(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\u{00A0}' | '\u{202F}' | '\n')
+}
+
+fn prepare_literal_set_chunk_buf(
+    scratch: &mut EngineScratch,
+    text: &str,
+    own_start: usize,
+    max_fold_cap: usize,
+    max_phrase_len: usize,
+    case_insensitive: bool,
+) -> Result<(usize, usize, usize), EngineError> {
+    let len = text.len();
+    let overlap_folded = max_phrase_len.saturating_sub(1);
+    let own_folded_target = max_fold_cap
+        .saturating_sub(overlap_folded)
+        .saturating_sub(4)
+        .max(1);
+    let desired_cap = max_fold_cap.min(len - own_start + 4);
+    if scratch.folded_buf.capacity() < desired_cap || scratch.folded_buf.capacity() > max_fold_cap {
+        scratch.folded_buf = Vec::with_capacity(desired_cap.min(max_fold_cap));
+    }
+    scratch.folded_buf.clear();
+
+    let mut raw_pos = own_start;
+    let mut own_rel_limit = 0usize;
+    let mut next_own_start = len;
+    let mut own_done = false;
+    let mut utf8_tmp = [0u8; 4];
+
+    while raw_pos < len {
+        let Some(ch) = text[raw_pos..].chars().next() else {
+            break;
+        };
+        if is_literal_set_ws_char(ch) {
+            let mut run_end = raw_pos + ch.len_utf8();
+            while run_end < len {
+                let Some(next_ch) = text[run_end..].chars().next() else {
+                    break;
+                };
+                if !is_literal_set_ws_char(next_ch) {
+                    break;
+                }
+                run_end += next_ch.len_utf8();
+            }
+            if scratch.folded_buf.len() + 1 > max_fold_cap {
+                break;
+            }
+            scratch.folded_buf.push(b' ');
+            raw_pos = run_end;
+        } else {
+            let needed = ch.len_utf8();
+            if scratch.folded_buf.len() + needed > max_fold_cap {
+                break;
+            }
+            let out_ch = if case_insensitive {
+                fold_ascii_cyrillic_char(ch)
+            } else {
+                ch
+            };
+            let encoded = out_ch.encode_utf8(&mut utf8_tmp);
+            scratch.folded_buf.extend_from_slice(encoded.as_bytes());
+            raw_pos += needed;
+        }
+
+        if !own_done && scratch.folded_buf.len() >= own_folded_target {
+            own_done = true;
+            own_rel_limit = scratch.folded_buf.len();
+            next_own_start = raw_pos;
+        }
+        if own_done && scratch.folded_buf.len() >= own_rel_limit.saturating_add(overlap_folded) {
+            break;
+        }
+    }
+    if !own_done {
+        own_rel_limit = scratch.folded_buf.len();
+        next_own_start = raw_pos;
+    }
+
+    scratch.charge_bytes(0)?;
+    Ok((own_rel_limit, next_own_start, raw_pos))
+}
+
+fn collapse_literal_set_ws(s: &str, case_insensitive: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut in_ws = false;
+    let mut utf8 = [0u8; 4];
+    for ch in s.chars() {
+        if is_literal_set_ws_char(ch) {
+            if !in_ws {
+                out.push(b' ');
+                in_ws = true;
+            }
+        } else {
+            in_ws = false;
+            let mapped = if case_insensitive {
+                fold_ascii_cyrillic_char(ch)
+            } else {
+                ch
+            };
+            out.extend_from_slice(mapped.encode_utf8(&mut utf8).as_bytes());
+        }
+    }
+    out
+}
+
+fn walk_back_literal_set_bytes(chunk: &str, mut r: usize, mut rem: usize) -> Option<usize> {
+    while rem > 0 {
+        let ch = chunk[..r].chars().next_back()?;
+        if is_literal_set_ws_char(ch) {
+            r -= ch.len_utf8();
+            while r > 0 {
+                let Some(prev) = chunk[..r].chars().next_back() else {
+                    break;
+                };
+                if !is_literal_set_ws_char(prev) {
+                    break;
+                }
+                r -= prev.len_utf8();
+            }
+            rem -= 1;
+        } else {
+            let clen = ch.len_utf8();
+            if rem < clen {
+                return None;
+            }
+            r -= clen;
+            rem -= clen;
+        }
+    }
+    Some(r)
 }

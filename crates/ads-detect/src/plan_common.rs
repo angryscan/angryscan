@@ -437,7 +437,7 @@ fn collect_custom_validator_pairs(
             *has_custom = true;
             pairs.insert((plugin_id.clone(), detector_key.to_owned()));
         }
-        ValidatorSpec::AnyOf { validators } => {
+        ValidatorSpec::AnyOf { validators } | ValidatorSpec::AllOf { validators } => {
             for child in validators {
                 collect_custom_validator_pairs(child, detector_key, has_custom, pairs);
             }
@@ -537,6 +537,12 @@ pub(crate) enum FlatPendingNode {
         local_any_pass: bool,
         local_any_unknown: bool,
         local_best_strength: ValidatorStrength,
+        children_start: usize,
+        children_end: usize,
+    },
+    AllOf {
+        local_max_strength: ValidatorStrength,
+        local_saw_unknown: bool,
         children_start: usize,
         children_end: usize,
     },
@@ -648,14 +654,16 @@ impl CustomBatchScratch {
 fn spec_has_custom_validator(spec: &ValidatorSpec) -> bool {
     match spec {
         ValidatorSpec::CustomValidator { .. } => true,
-        ValidatorSpec::AnyOf { validators } => validators.iter().any(spec_has_custom_validator),
+        ValidatorSpec::AnyOf { validators } | ValidatorSpec::AllOf { validators } => {
+            validators.iter().any(spec_has_custom_validator)
+        }
         _ => false,
     }
 }
 
 fn exceeds_any_of_depth(spec: &ValidatorSpec, max_allowed: usize) -> bool {
     match spec {
-        ValidatorSpec::AnyOf { validators } => {
+        ValidatorSpec::AnyOf { validators } | ValidatorSpec::AllOf { validators } => {
             max_allowed == 0
                 || validators
                     .iter()
@@ -756,7 +764,84 @@ fn reduce_node_for_batch(
                 })
             }
         }
+        ValidatorSpec::AllOf { validators } => reduce_all_of_for_batch(
+            spec,
+            validators,
+            inputs,
+            detector_key,
+            normalized,
+            dictionaries,
+            any_of_depth,
+            custom_batch,
+        ),
         _ => unreachable!("handled by !spec_has_custom_validator"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reduce_all_of_for_batch(
+    spec: &ValidatorSpec,
+    validators: &[ValidatorSpec],
+    inputs: &ResolvedPlanInputs,
+    detector_key: &str,
+    normalized: &[u8],
+    dictionaries: Option<&dyn DictionaryProvider>,
+    any_of_depth: usize,
+    custom_batch: &mut CustomBatchScratch,
+) -> ReducedNode {
+    if (any_of_depth == 0 && exceeds_any_of_depth(spec, MAX_ANY_OF_DEPTH))
+        || any_of_depth >= MAX_ANY_OF_DEPTH
+        || validators.is_empty()
+    {
+        return ReducedNode::Resolved(Verdict::Fail, ValidatorStrength::None);
+    }
+    let req_checkpoint = custom_batch.requests.len();
+    let node_checkpoint = custom_batch.flat_nodes.len();
+    let mut local_max_strength = ValidatorStrength::None;
+    let mut local_saw_unknown = false;
+    let mut direct_children = Vec::new();
+    for branch in validators {
+        match reduce_node_for_batch(
+            branch,
+            inputs,
+            detector_key,
+            normalized,
+            dictionaries,
+            any_of_depth + 1,
+            custom_batch,
+        ) {
+            ReducedNode::Resolved(Verdict::Fail, _) => {
+                custom_batch.requests.truncate(req_checkpoint);
+                custom_batch.flat_nodes.truncate(node_checkpoint);
+                return ReducedNode::Resolved(Verdict::Fail, ValidatorStrength::None);
+            }
+            ReducedNode::Resolved(Verdict::Pass, s) => {
+                local_max_strength = local_max_strength.max(s);
+            }
+            ReducedNode::Resolved(Verdict::Unknown, _) => {
+                local_saw_unknown = true;
+            }
+            ReducedNode::Pending(node) => {
+                direct_children.push(node);
+            }
+        }
+    }
+    if direct_children.is_empty() {
+        if local_saw_unknown {
+            ReducedNode::Resolved(Verdict::Unknown, ValidatorStrength::None)
+        } else {
+            ReducedNode::Resolved(Verdict::Pass, local_max_strength)
+        }
+    } else {
+        let children_start = custom_batch.flat_nodes.len();
+        custom_batch.flat_nodes.extend(direct_children);
+        let children_end = custom_batch.flat_nodes.len();
+        ReducedNode::Pending(FlatPendingNode::AllOf {
+            local_max_strength,
+            local_saw_unknown,
+            children_start,
+            children_end,
+        })
     }
 }
 
@@ -888,6 +973,32 @@ fn eval_flat_node(
                 (Verdict::Unknown, ValidatorStrength::None)
             } else {
                 (Verdict::Fail, ValidatorStrength::None)
+            }
+        }
+        FlatPendingNode::AllOf {
+            local_max_strength,
+            local_saw_unknown,
+            children_start,
+            children_end,
+        } => {
+            let mut max_strength = local_max_strength;
+            let mut saw_unknown = local_saw_unknown;
+            for child in &flat_nodes[children_start..children_end] {
+                let (v, s) = eval_flat_node(flat_nodes, child, slot_verdicts);
+                match v {
+                    Verdict::Fail => return (Verdict::Fail, ValidatorStrength::None),
+                    Verdict::Pass => {
+                        max_strength = max_strength.max(s);
+                    }
+                    Verdict::Unknown => {
+                        saw_unknown = true;
+                    }
+                }
+            }
+            if saw_unknown {
+                (Verdict::Unknown, ValidatorStrength::None)
+            } else {
+                (Verdict::Pass, max_strength)
             }
         }
     }

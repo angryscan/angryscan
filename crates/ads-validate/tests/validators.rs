@@ -1247,6 +1247,9 @@ fn token_set_check_and_fst_negate() {
         match_mode: TokenMatchMode::None,
         token_indices: vec![],
         case_fold: true,
+        strip_punctuation: false,
+        split_hyphenated: false,
+        require_comma_after: None,
     };
     assert_eq!(
         validate_node(
@@ -1928,4 +1931,258 @@ fn custom_validator_fault_summary_default_and_ref_delegation() {
     assert_eq!(summary.fault_count, 2);
     assert!(summary.disabled_faulted);
     assert_eq!(summary.last_error.as_deref(), Some("boom"));
+}
+
+#[test]
+fn bip39_accepts_unicode_nbsp_and_nnbsp_separators() {
+    // Build a minimal 2048-word table with "abandon" at idx 0 and "about" at idx 3
+    let mut dict_words: Vec<String> = Vec::with_capacity(2048);
+    dict_words.push(String::from("abandon"));
+    dict_words.push(String::from("ability"));
+    dict_words.push(String::from("able"));
+    dict_words.push(String::from("about"));
+    for i in 4..2048 {
+        dict_words.push(format!("w{i:04}"));
+    }
+    let table = BinTable::from_entries(dict_words);
+    let phrase = "abandon\u{00A0}abandon\u{202F}abandon\t abandon\nabandon abandon abandon abandon abandon abandon abandon about";
+    assert_eq!(validate_bip39(phrase.as_bytes(), &table), Verdict::Pass);
+}
+
+#[test]
+fn all_of_semantics_strength_depth_and_serde() {
+    let all_pass = [ValidatorSpec::AllOf {
+        validators: vec![ValidatorSpec::NotDegenerate, ValidatorSpec::Luhn],
+    }];
+    let res = validate_chain(&all_pass, "card.pan", b"4276380012345679", None, None);
+    assert_eq!(res.verdict, Verdict::Pass);
+    assert_eq!(res.strength, ValidatorStrength::ChecksumOrCrypto);
+
+    let one_fail = [ValidatorSpec::AllOf {
+        validators: vec![ValidatorSpec::NotDegenerate, ValidatorSpec::Luhn],
+    }];
+    let res_fail = validate_chain(&one_fail, "card.pan", b"4276380012345678", None, None);
+    assert_eq!(res_fail.verdict, Verdict::Fail);
+
+    let unknown_and_pass = [ValidatorSpec::AllOf {
+        validators: vec![
+            ValidatorSpec::NotDegenerate,
+            ValidatorSpec::CustomValidator {
+                plugin_id: String::from("p1"),
+            },
+        ],
+    }];
+    let res_unk = validate_chain(&unknown_and_pass, "k", b"1357924680", None, None);
+    assert_eq!(res_unk.verdict, Verdict::Unknown);
+    assert_eq!(res_unk.strength, ValidatorStrength::None);
+
+    let unknown_and_fail = [ValidatorSpec::AllOf {
+        validators: vec![
+            ValidatorSpec::CustomValidator {
+                plugin_id: String::from("p1"),
+            },
+            ValidatorSpec::Luhn,
+        ],
+    }];
+    assert_eq!(
+        validate_chain(&unknown_and_fail, "k", b"4276380012345678", None, None).verdict,
+        Verdict::Fail
+    );
+
+    let d4 = ValidatorSpec::AllOf {
+        validators: vec![ValidatorSpec::AnyOf {
+            validators: vec![ValidatorSpec::AllOf {
+                validators: vec![ValidatorSpec::AnyOf {
+                    validators: vec![ValidatorSpec::NotDegenerate],
+                }],
+            }],
+        }],
+    };
+    assert_eq!(d4.any_of_depth(), 4);
+    assert_eq!(
+        validate_chain(std::slice::from_ref(&d4), "k", b"13579", None, None).verdict,
+        Verdict::Pass
+    );
+
+    let d5 = ValidatorSpec::AllOf {
+        validators: vec![d4],
+    };
+    assert_eq!(d5.any_of_depth(), 5);
+    assert_eq!(
+        validate_chain(&[d5], "k", b"13579", None, None).verdict,
+        Verdict::Fail
+    );
+
+    let json = r#"{"AllOf":{"validators":["NotDegenerate","Luhn"]}}"#;
+    let parsed: ValidatorSpec = serde_json::from_str(json).expect("deserialize AllOf");
+    assert_eq!(parsed, all_pass[0]);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn token_set_check_comma_punctuation_and_hyphenated_options() {
+    let mut dicts = InMemoryDictionaryProvider::new();
+    dicts.insert_fst_set("us_first", FstSet::from_entries(["bryan", "john", "grant"]));
+    dicts.insert_fst_set(
+        "us_last",
+        FstSet::from_entries(["brown", "smith", "jones", "grant"]),
+    );
+
+    // US full name wrapper: AnyOf([Last@[1], Last@[2], AllOf([Last@[0] require_comma_after=0, First@[1]])])
+    let us_name_val = [ValidatorSpec::AnyOf {
+        validators: vec![
+            ValidatorSpec::TokenSetCheck {
+                dict_ref: String::from("us_last"),
+                match_mode: TokenMatchMode::All,
+                token_indices: vec![1],
+                case_fold: true,
+                strip_punctuation: false,
+                split_hyphenated: true,
+                require_comma_after: None,
+            },
+            ValidatorSpec::TokenSetCheck {
+                dict_ref: String::from("us_last"),
+                match_mode: TokenMatchMode::All,
+                token_indices: vec![2],
+                case_fold: true,
+                strip_punctuation: false,
+                split_hyphenated: true,
+                require_comma_after: None,
+            },
+            ValidatorSpec::AllOf {
+                validators: vec![
+                    ValidatorSpec::TokenSetCheck {
+                        dict_ref: String::from("us_last"),
+                        match_mode: TokenMatchMode::All,
+                        token_indices: vec![0],
+                        case_fold: true,
+                        strip_punctuation: true,
+                        split_hyphenated: true,
+                        require_comma_after: Some(0),
+                    },
+                    ValidatorSpec::TokenSetCheck {
+                        dict_ref: String::from("us_first"),
+                        match_mode: TokenMatchMode::All,
+                        token_indices: vec![1],
+                        case_fold: true,
+                        strip_punctuation: false,
+                        split_hyphenated: true,
+                        require_comma_after: None,
+                    },
+                ],
+            },
+        ],
+    }];
+
+    assert_eq!(
+        validate_chain(&us_name_val, "us.full_name", b"Brown, Bryan", Some(&dicts), None).verdict,
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_chain(&us_name_val, "us.full_name", b"Smith, John", Some(&dicts), None).verdict,
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_chain(
+            &us_name_val,
+            "us.full_name",
+            "Brown,\u{00A0}Bryan".as_bytes(),
+            Some(&dicts),
+            None
+        )
+        .verdict,
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_chain(
+            &us_name_val,
+            "us.full_name",
+            b"John Smith-Jones",
+            Some(&dicts),
+            None
+        )
+        .verdict,
+        Verdict::Pass
+    );
+    assert_eq!(
+        validate_chain(
+            &us_name_val,
+            "us.full_name",
+            b"Grant Permission",
+            Some(&dicts),
+            None
+        )
+        .verdict,
+        Verdict::Fail
+    );
+    assert_eq!(
+        validate_chain(
+            &us_name_val,
+            "us.full_name",
+            b"John Smith-Server",
+            Some(&dicts),
+            None
+        )
+        .verdict,
+        Verdict::Fail
+    );
+}
+
+#[test]
+fn calendar_date_range_dmy_text_ru_validates_leap_years_and_unicode_ws() {
+    let spec = ValidatorSpec::CalendarDateRange {
+        selector: SpanSelector::Full,
+        format: DateOrder::DmyTextRu,
+        min_year: 1900,
+        max_year: 2030,
+        negate: false,
+    };
+
+    for ok in [
+        "21 августа 1959 г.",
+        "21\u{00A0}августа\u{202F}1959\u{00A0}г.",
+        "21 августа 1959 года",
+        "21 августа 1959 г",
+        "29 февраля 2024",
+        "1 ЯНВАРЬ 2000",
+        "31 декабря 2020 г.",
+    ] {
+        assert_eq!(
+            validate_chain(std::slice::from_ref(&spec), "ru.birth_date", ok.as_bytes(), None, None).verdict,
+            Verdict::Pass,
+            "expected Pass for {ok:?}"
+        );
+    }
+
+    for bad in [
+        "30 февраля 1990",
+        "29 февраля 2023",
+        "31 апреля 2020",
+        "0 мая 2020",
+        "21 августа 1850 г.",
+        "21 августа 1959 г. extra",
+        "21августа 1959",
+    ] {
+        assert_eq!(
+            validate_chain(std::slice::from_ref(&spec), "ru.birth_date", bad.as_bytes(), None, None).verdict,
+            Verdict::Fail,
+            "expected Fail for {bad:?}"
+        );
+    }
+
+    // Even with negate = true, invalid calendar date "30 февраля 1990" must FAIL.
+    assert_eq!(
+        validate_calendar_date_range(
+            "30 февраля 1990".as_bytes(),
+            &SpanSelector::Full,
+            DateOrder::DmyTextRu,
+            1900,
+            2030,
+            true
+        ),
+        Verdict::Fail
+    );
+
+    let json = serde_json::to_string(&spec).expect("serialize DmyTextRu");
+    assert!(json.contains("\"dmy_text_ru\""), "serialized: {json}");
 }

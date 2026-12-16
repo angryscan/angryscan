@@ -161,6 +161,10 @@ fn all_five_normalizer_variants_v1() {
         Normalizer::StripSeparators.normalize(" 42\t76-38_00.12/34(56)79\n"),
         "4276380012345679\n"
     );
+    assert_eq!(
+        Normalizer::StripSeparators.normalize("\u{00A0}42\u{202F}76-38\u{00A0}00"),
+        "42763800"
+    );
 }
 
 #[test]
@@ -170,6 +174,10 @@ fn new_unicode_normalizer_variants_v1() {
     // StripSeparatorsLower: Latin, Cyrillic, ASCII separators, preserved non-separator control chars, multi-char lowercase.
     assert_eq!(
         Normalizer::StripSeparatorsLower.normalize("DE89 3704-0044 0532 0130 00"),
+        "de89370400440532013000"
+    );
+    assert_eq!(
+        Normalizer::StripSeparatorsLower.normalize("DE89\u{00A0}3704\u{202F}0044 0532 0130 00"),
         "de89370400440532013000"
     );
     assert_eq!(

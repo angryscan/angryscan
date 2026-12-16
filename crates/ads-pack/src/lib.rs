@@ -28,7 +28,7 @@ pub use format::{
 };
 pub use model::{
     AnchorGroup, CURRENT_ENGINE_ABI, Detector, RecognizerSpec, ScoringConfig, TokenAlphabet,
-    TokenRule,
+    TokenRule, TokenSequenceTemplate,
 };
 pub use overlay::{
     OverlayDiagnostic, OverlayResolver, PackSourceKind, ResolvedCatalog, ResolvedDetector,

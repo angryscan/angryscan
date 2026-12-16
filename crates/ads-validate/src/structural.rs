@@ -937,8 +937,109 @@ fn parse_separated_date_parts(part: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
     Some((seg0, seg1, seg2))
 }
 
+const RU_MONTHS: [(&str, &str, u32); 12] = [
+    ("январь", "января", 1),
+    ("февраль", "февраля", 2),
+    ("март", "марта", 3),
+    ("апрель", "апреля", 4),
+    ("май", "мая", 5),
+    ("июнь", "июня", 6),
+    ("июль", "июля", 7),
+    ("август", "августа", 8),
+    ("сентябрь", "сентября", 9),
+    ("октябрь", "октября", 10),
+    ("ноябрь", "ноября", 11),
+    ("декабрь", "декабря", 12),
+];
+
+fn parse_dmy_text_ru(part: &[u8]) -> Option<(u32, u32, u32)> {
+    let s = core::str::from_utf8(part).ok()?;
+    let bytes = s.as_bytes();
+    let mut pos = 0usize;
+
+    while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+        pos += 1;
+    }
+    if !(1..=2).contains(&pos) {
+        return None;
+    }
+    let day = parse_digits_u32(&bytes[..pos])?;
+    if !(1..=31).contains(&day) {
+        return None;
+    }
+
+    let mut ws1 = 0usize;
+    for ch in s[pos..].chars() {
+        if !ch.is_whitespace() {
+            break;
+        }
+        pos += ch.len_utf8();
+        ws1 += 1;
+    }
+    if ws1 == 0 {
+        return None;
+    }
+
+    let month_start = pos;
+    for ch in s[pos..].chars() {
+        if ch.is_whitespace() {
+            break;
+        }
+        pos += ch.len_utf8();
+    }
+    let month_bytes = &bytes[month_start..pos];
+    if month_bytes.is_empty() {
+        return None;
+    }
+    let month = RU_MONTHS.iter().find_map(|&(nom, genitive, m)| {
+        (eq_ignore_unicode_case(month_bytes, nom.as_bytes())
+            || eq_ignore_unicode_case(month_bytes, genitive.as_bytes()))
+        .then_some(m)
+    })?;
+
+    let mut ws2 = 0usize;
+    for ch in s[pos..].chars() {
+        if !ch.is_whitespace() {
+            break;
+        }
+        pos += ch.len_utf8();
+        ws2 += 1;
+    }
+    if ws2 == 0 {
+        return None;
+    }
+
+    if bytes.len().saturating_sub(pos) < 4 || !bytes[pos..pos + 4].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    if bytes.get(pos + 4).is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    let year = parse_digits_u32(&bytes[pos..pos + 4])?;
+    pos += 4;
+
+    let rest = &s[pos..];
+    if !rest.is_empty() {
+        let sfx = rest.trim_start();
+        if sfx.is_empty() {
+            return None;
+        }
+        let sfx_bytes = sfx.as_bytes();
+        if !(eq_ignore_unicode_case(sfx_bytes, "г.".as_bytes())
+            || eq_ignore_unicode_case(sfx_bytes, "г".as_bytes())
+            || eq_ignore_unicode_case(sfx_bytes, "года".as_bytes()))
+        {
+            return None;
+        }
+    }
+
+    Some((year, month, day))
+}
+
 fn parse_date_by_order(part: &[u8], format: DateOrder) -> Option<(u32, u32, u32)> {
-    let (year, month, day) = if part.len() == 8 && part.iter().all(u8::is_ascii_digit) {
+    let (year, month, day) = if format == DateOrder::DmyTextRu {
+        parse_dmy_text_ru(part)?
+    } else if part.len() == 8 && part.iter().all(u8::is_ascii_digit) {
         match format {
             DateOrder::Ymd => (
                 parse_digits_u32(&part[0..4])?,
@@ -955,6 +1056,7 @@ fn parse_date_by_order(part: &[u8], format: DateOrder) -> Option<(u32, u32, u32)
                 parse_digits_u32(&part[0..2])?,
                 parse_digits_u32(&part[2..4])?,
             ),
+            DateOrder::DmyTextRu => unreachable!(),
         }
     } else {
         let (seg0, seg1, seg2) = parse_separated_date_parts(part)?;
@@ -998,6 +1100,7 @@ fn parse_date_by_order(part: &[u8], format: DateOrder) -> Option<(u32, u32, u32)
                     parse_digits_u32(seg1)?,
                 )
             }
+            DateOrder::DmyTextRu => unreachable!(),
         }
     };
 
@@ -1092,6 +1195,81 @@ fn for_each_ws_token<'a>(input: &'a [u8], mut f: impl FnMut(usize, &'a [u8])) {
     }
 }
 
+fn probe_fst_token(set: &FstSet, tok: &[u8], case_fold: bool) -> bool {
+    if case_fold {
+        if tok.is_ascii() {
+            set.contains_iter(tok.iter().map(u8::to_ascii_lowercase))
+        } else if let Ok(s) = core::str::from_utf8(tok) {
+            set.contains_iter(LowercaseUtf8Bytes::new(s))
+        } else {
+            set.contains_iter(tok.iter().map(u8::to_ascii_lowercase))
+        }
+    } else {
+        set.contains(tok)
+    }
+}
+
+fn strip_ascii_punctuation_bytes(tok: &[u8]) -> &[u8] {
+    if let Ok(s) = core::str::from_utf8(tok) {
+        s.trim_matches(|ch: char| ch.is_ascii_punctuation())
+            .as_bytes()
+    } else {
+        let mut start = 0usize;
+        let mut end = tok.len();
+        while start < end && tok[start].is_ascii_punctuation() {
+            start += 1;
+        }
+        while end > start && tok[end - 1].is_ascii_punctuation() {
+            end -= 1;
+        }
+        &tok[start..end]
+    }
+}
+
+fn token_matches_fst(
+    set: &FstSet,
+    raw_tok: &[u8],
+    match_mode: TokenMatchMode,
+    case_fold: bool,
+    strip_punctuation: bool,
+    split_hyphenated: bool,
+) -> bool {
+    let tok = if strip_punctuation {
+        strip_ascii_punctuation_bytes(raw_tok)
+    } else {
+        raw_tok
+    };
+    if tok.is_empty() {
+        return false;
+    }
+    let whole_hit = probe_fst_token(set, tok, case_fold);
+    if !split_hyphenated || !tok.contains(&b'-') {
+        return whole_hit;
+    }
+
+    match match_mode {
+        TokenMatchMode::None => {
+            whole_hit
+                || tok
+                    .split(|&b| b == b'-')
+                    .any(|part| !part.is_empty() && probe_fst_token(set, part, case_fold))
+        }
+        TokenMatchMode::All | TokenMatchMode::Any => {
+            if whole_hit {
+                return true;
+            }
+            let mut part_count = 0usize;
+            for part in tok.split(|&b| b == b'-') {
+                if part.is_empty() || !probe_fst_token(set, part, case_fold) {
+                    return false;
+                }
+                part_count += 1;
+            }
+            part_count >= 2
+        }
+    }
+}
+
 /// Validates whitespace-delimited tokens against an [`FstSet`] dictionary without heap allocations.
 #[must_use]
 pub fn validate_token_set(
@@ -1101,13 +1279,46 @@ pub fn validate_token_set(
     token_indices: &[u8],
     case_fold: bool,
 ) -> Verdict {
+    validate_token_set_ext(
+        input,
+        set,
+        match_mode,
+        token_indices,
+        case_fold,
+        false,
+        false,
+        None,
+    )
+}
+
+/// Validates whitespace-delimited tokens against an [`FstSet`] dictionary with optional
+/// punctuation stripping, hyphenated splitting, and required trailing comma enforcement.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn validate_token_set_ext(
+    input: &[u8],
+    set: &FstSet,
+    match_mode: TokenMatchMode,
+    token_indices: &[u8],
+    case_fold: bool,
+    strip_punctuation: bool,
+    split_hyphenated: bool,
+    require_comma_after: Option<u8>,
+) -> Verdict {
     let mut total_tokens = 0usize;
     let mut selected_count = 0usize;
     let mut hits = 0usize;
     let mut misses = 0usize;
+    let mut comma_failed = false;
 
     for_each_ws_token(input, |idx, tok| {
         total_tokens += 1;
+        if let Some(req_idx) = require_comma_after
+            && idx == usize::from(req_idx)
+            && !tok.ends_with(b",")
+        {
+            comma_failed = true;
+        }
         let is_selected = if token_indices.is_empty() {
             true
         } else {
@@ -1117,23 +1328,26 @@ pub fn validate_token_set(
             return;
         }
         selected_count += 1;
-        let matched = if case_fold {
-            if tok.is_ascii() {
-                set.contains_iter(tok.iter().map(u8::to_ascii_lowercase))
-            } else if let Ok(s) = core::str::from_utf8(tok) {
-                set.contains_iter(LowercaseUtf8Bytes::new(s))
-            } else {
-                set.contains_iter(tok.iter().map(u8::to_ascii_lowercase))
-            }
-        } else {
-            set.contains(tok)
-        };
+        let matched = token_matches_fst(
+            set,
+            tok,
+            match_mode,
+            case_fold,
+            strip_punctuation,
+            split_hyphenated,
+        );
         if matched {
             hits += 1;
         } else {
             misses += 1;
         }
     });
+
+    if comma_failed
+        || require_comma_after.is_some_and(|req_idx| usize::from(req_idx) >= total_tokens)
+    {
+        return Verdict::Fail;
+    }
 
     if total_tokens == 0 || selected_count == 0 {
         return Verdict::Fail;

@@ -1714,6 +1714,133 @@ fn batched_custom_validator_handles_any_of_and_accounts_scratch_budget() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
+fn batched_custom_validator_handles_all_of_and_short_circuits_on_fail() {
+    let sk = signing_key_from_byte(25);
+    let mut dicts = InMemoryDictionaryProvider::new();
+    dicts.insert_bin_table("card_bins", BinTable::from_entries(["SHT-13"]));
+
+    let det_all_of = cbor_detector(
+        "corp.allof",
+        "1.0.0",
+        r"ALL-[0-9]{6}",
+        &[],
+        None,
+        &BoundaryRule::symmetric(BoundarySpec::Alnum),
+        Normalizer::Raw,
+        &[ValidatorSpec::AllOf {
+            validators: vec![
+                ValidatorSpec::NotDegenerate,
+                ValidatorSpec::CustomValidator {
+                    plugin_id: String::from("val.allof"),
+                },
+            ],
+        }],
+        0.0,
+        0.6,
+        2.0,
+        &[],
+        &[],
+        0,
+        0,
+    );
+    let det_short_circuit = cbor_detector(
+        "corp.allof_short",
+        "1.0.0",
+        r"SHT-[0-9]{6}",
+        &[],
+        None,
+        &BoundaryRule::symmetric(BoundarySpec::Alnum),
+        Normalizer::Raw,
+        &[ValidatorSpec::AllOf {
+            validators: vec![
+                ValidatorSpec::CustomValidator {
+                    plugin_id: String::from("val.short"),
+                },
+                ValidatorSpec::BinTableLookup {
+                    dict_ref: String::from("card_bins"),
+                    prefix_lens: None,
+                },
+            ],
+        }],
+        0.0,
+        0.6,
+        2.0,
+        &[],
+        &[],
+        0,
+        0,
+    );
+    let pack = build_signed_pack(&sk, &[det_all_of, det_short_circuit], &dicts);
+    let plan = DetectionPlan::from_pack(pack, &BTreeSet::new()).unwrap();
+    let mut scratch = DetectionScratch::new(&plan, ScratchBudget::default()).unwrap();
+
+    // `corp.allof`:
+    // - ALL-135792: NotDegenerate Pass + CustomValidator Pass -> Pass (ChecksumOrCrypto)
+    // - ALL-999999: NotDegenerate Pass + CustomValidator Fail -> rejected
+    // - ALL-246810: NotDegenerate Pass + CustomValidator Unknown -> Unknown (fail-open in L1 with UNVERIFIED_PLUGIN_ERROR)
+    // `corp.allof_short` (`AllOf([CustomValidator("val.short"), BinTableLookup])`):
+    // - SHT-999999 & SHT-246810 fail BinTableLookup ("SHT-13") -> short-circuited before batching, never sent to `val.short`.
+    // - SHT-135792 passes BinTableLookup -> sent alone to `val.short` and passes.
+    let validator = RecordingBatchValidator {
+        pass_prefix: Some(b"ALL-1"),
+        fail_prefix: Some(b"ALL-9"),
+        ..Default::default()
+    };
+    let text = "ALL-135792 ALL-999999 ALL-246810 SHT-135792 SHT-999999 SHT-246810";
+    let out = scan_text(&plan, &mut scratch, text, Some(&validator)).unwrap();
+    let calls = validator.calls();
+    assert_eq!(calls.len(), 2);
+
+    let short_calls: Vec<_> = calls
+        .iter()
+        .filter(|(pid, _, _)| pid == "val.short")
+        .collect();
+    assert_eq!(short_calls.len(), 1);
+    assert_eq!(short_calls[0].2, vec![b"SHT-135792".to_vec()]);
+
+    let allof_findings: Vec<_> = out
+        .findings
+        .iter()
+        .filter(|f| f.detector_key == "corp.allof")
+        .collect();
+    assert_eq!(allof_findings.len(), 2);
+
+    let f_pass = allof_findings
+        .iter()
+        .find(|f| &text[f.start..f.end] == "ALL-135792")
+        .unwrap();
+    assert_eq!(
+        f_pass.validator_strength,
+        ValidatorStrength::ChecksumOrCrypto
+    );
+    assert_eq!(f_pass.flags, FindingFlags::EMPTY);
+
+    let f_unk = allof_findings
+        .iter()
+        .find(|f| &text[f.start..f.end] == "ALL-246810")
+        .unwrap();
+    assert_eq!(f_unk.validator_strength, ValidatorStrength::None);
+    assert_eq!(f_unk.flags, FindingFlags::UNVERIFIED_PLUGIN_ERROR);
+
+    let short_findings: Vec<_> = out
+        .findings
+        .iter()
+        .filter(|f| f.detector_key == "corp.allof_short")
+        .collect();
+    assert_eq!(short_findings.len(), 1);
+    assert_eq!(
+        &text[short_findings[0].start..short_findings[0].end],
+        "SHT-135792"
+    );
+    assert_eq!(
+        short_findings[0].validator_strength,
+        ValidatorStrength::None
+    );
+    assert_eq!(short_findings[0].flags, FindingFlags::UNVERIFIED_PLUGIN_ERROR);
+}
+
+#[test]
 fn batched_custom_validator_accounts_deferred_buffers_in_scratch_budget() {
     use std::fmt::Write as _;
 

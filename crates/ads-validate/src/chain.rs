@@ -12,7 +12,7 @@ use crate::structural::{
     validate_calendar_date, validate_calendar_date_range, validate_fst_set_member,
     validate_jwt_header, validate_not_degenerate, validate_numeric_range, validate_pem_block,
     validate_secret_quality, validate_sequence_quality, validate_shannon_entropy,
-    validate_token_set, validate_token_stats,
+    validate_token_set_ext, validate_token_stats,
 };
 use crate::{
     CustomValidator, DictionaryProvider, MAX_ANY_OF_DEPTH, SpanSelector, ValidationResult,
@@ -41,13 +41,55 @@ pub fn validate_node(
 
 fn exceeds_any_of_depth(spec: &ValidatorSpec, max_allowed: usize) -> bool {
     match spec {
-        ValidatorSpec::AnyOf { validators } => {
+        ValidatorSpec::AnyOf { validators } | ValidatorSpec::AllOf { validators } => {
             max_allowed == 0
                 || validators
                     .iter()
                     .any(|child| exceeds_any_of_depth(child, max_allowed - 1))
         }
         _ => false,
+    }
+}
+
+fn eval_all_of(
+    validators: &[ValidatorSpec],
+    detector_key: &str,
+    candidate: &[u8],
+    dictionaries: Option<&dyn DictionaryProvider>,
+    custom_validator: Option<&dyn CustomValidator>,
+    next_depth: usize,
+) -> (Verdict, ValidatorStrength) {
+    if next_depth > MAX_ANY_OF_DEPTH || validators.is_empty() {
+        return (Verdict::Fail, ValidatorStrength::None);
+    }
+
+    let mut max_strength = ValidatorStrength::None;
+    let mut saw_unknown = false;
+
+    for branch in validators {
+        let (verdict, strength) = eval_node(
+            branch,
+            detector_key,
+            candidate,
+            dictionaries,
+            custom_validator,
+            next_depth,
+        );
+        match verdict {
+            Verdict::Fail => return (Verdict::Fail, ValidatorStrength::None),
+            Verdict::Pass => {
+                max_strength = max_strength.max(strength);
+            }
+            Verdict::Unknown => {
+                saw_unknown = true;
+            }
+        }
+    }
+
+    if saw_unknown {
+        (Verdict::Unknown, ValidatorStrength::None)
+    } else {
+        (Verdict::Pass, max_strength)
     }
 }
 
@@ -113,6 +155,19 @@ fn eval_node(
                 return (Verdict::Fail, ValidatorStrength::None);
             }
             return eval_any_of(
+                validators,
+                detector_key,
+                candidate,
+                dictionaries,
+                custom_validator,
+                any_of_depth + 1,
+            );
+        }
+        ValidatorSpec::AllOf { validators } => {
+            if any_of_depth == 0 && exceeds_any_of_depth(spec, MAX_ANY_OF_DEPTH) {
+                return (Verdict::Fail, ValidatorStrength::None);
+            }
+            return eval_all_of(
                 validators,
                 detector_key,
                 candidate,
@@ -214,10 +269,22 @@ fn eval_node(
             match_mode,
             token_indices,
             case_fold,
+            strip_punctuation,
+            split_hyphenated,
+            require_comma_after,
         } => dictionaries
             .and_then(|d| d.fst_set(dict_ref))
             .map_or(Verdict::Fail, |set| {
-                validate_token_set(candidate, set, *match_mode, token_indices, *case_fold)
+                validate_token_set_ext(
+                    candidate,
+                    set,
+                    *match_mode,
+                    token_indices,
+                    *case_fold,
+                    *strip_punctuation,
+                    *split_hyphenated,
+                    *require_comma_after,
+                )
             }),
         ValidatorSpec::TokenStats {
             min_tokens,

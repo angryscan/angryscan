@@ -62,41 +62,49 @@ pub(crate) fn handle_delimited_pair(
     let bytes = ctx.text.as_bytes();
 
     let mut left_ok = false;
-    let mut left_gap = 0usize;
+    let mut left_gap_chars = 0usize;
+    let mut left_end = delim_start;
     loop {
-        let left_end = delim_start - left_gap;
         if check_delimited_left(dp, scratch, ctx, left_end)? {
             left_ok = true;
             break;
         }
-        if left_gap >= dp.max_gap_bytes || left_end == 0 {
+        if left_gap_chars >= dp.max_gap_bytes || left_end == 0 {
             break;
         }
-        if !matches!(bytes[left_end - 1], b' ' | b'\t') {
+        let Some(prev_ch) = ctx.text[..left_end].chars().next_back() else {
+            break;
+        };
+        if !matches!(prev_ch, ' ' | '\t' | '\u{00A0}' | '\u{202F}') {
             break;
         }
-        left_gap += 1;
+        left_end -= prev_ch.len_utf8();
+        left_gap_chars += 1;
     }
     if !left_ok {
         return Ok(());
     }
 
-    let mut right_gap = 0usize;
+    let mut right_gap_chars = 0usize;
+    let mut val_start = delim_end;
     loop {
-        let val_start = delim_end + right_gap;
         if val_start > bytes.len() {
             break;
         }
         if ctx.text.is_char_boundary(val_start) {
             scratch.emit_matches_from_offset(&dp.rule, ctx, val_start)?;
         }
-        if right_gap >= dp.max_gap_bytes || val_start >= bytes.len() {
+        if right_gap_chars >= dp.max_gap_bytes || val_start >= bytes.len() {
             break;
         }
-        if !matches!(bytes[val_start], b' ' | b'\t') {
+        let Some(next_ch) = ctx.text[val_start..].chars().next() else {
+            break;
+        };
+        if !matches!(next_ch, ' ' | '\t' | '\u{00A0}' | '\u{202F}') {
             break;
         }
-        right_gap += 1;
+        val_start += next_ch.len_utf8();
+        right_gap_chars += 1;
     }
     Ok(())
 }

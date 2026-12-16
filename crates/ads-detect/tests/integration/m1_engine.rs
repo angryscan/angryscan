@@ -990,6 +990,9 @@ fn build_window_token_regex_dets() -> Vec<DetSpec<'static>> {
                 stop_dict_ref: None,
                 allow_all_caps: false,
                 allow_initials: false,
+                allow_hyphenated: false,
+                max_hyphen_parts: 3,
+                sequences: Vec::new(),
             },
             2.0,
         ),
@@ -1810,4 +1813,461 @@ fn scan_record_precomputed_field_weights_and_many_candidates_bitwise_match() {
             f.field_index
         );
     }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn parity_unicode_spaces_literal_set_hyphenated_sequences_dmy_text_ru_and_kelvin() {
+    use ads_pack::{TokenAlphabet, TokenRule, TokenSequenceTemplate};
+    use ads_validate::{DateOrder, TokenMatchMode};
+
+    let sk = signing_key(42);
+    let mut dicts = InMemoryDictionaryProvider::new();
+    dicts.insert_bin_table("agencies", BinTable::from_entries(["ФСБ России"]));
+    dicts.insert_fst_set(
+        "ru_first",
+        FstSet::from_entries(["иван", "сергей", "никита"]),
+    );
+    dicts.insert_fst_set(
+        "ru_last",
+        FstSet::from_entries(["иванов", "орлов", "денисов"]),
+    );
+    dicts.insert_fst_set("us_first", FstSet::from_entries(["bryan", "john", "grant"]));
+    dicts.insert_fst_set(
+        "us_last",
+        FstSet::from_entries(["brown", "smith", "jones", "grant"]),
+    );
+    let mut bip_words: Vec<String> = Vec::with_capacity(2048);
+    bip_words.push(String::from("abandon"));
+    bip_words.push(String::from("ability"));
+    bip_words.push(String::from("able"));
+    bip_words.push(String::from("about"));
+    for i in 4..2048 {
+        bip_words.push(format!("w{i:04}"));
+    }
+    dicts.insert_bin_table("bip39_en", BinTable::from_entries(bip_words));
+    dicts.insert_fst_set("bip39_fst", FstSet::from_entries(["abandon", "about"]));
+
+    let specs = [
+        DetSpec {
+            key: "ru.security_affiliation",
+            category: "pii",
+            jurisdiction: "ru",
+            pattern: "[\\p{Cyrillic} \t\u{00A0}\u{202F}\n]{3,64}",
+            boundary: BoundaryRule::symmetric(BoundarySpec::WordUnicode),
+            normalizer: Normalizer::UnicodeLowerCollapseWs,
+            validators: vec![],
+            recognizer: RecognizerSpec::LiteralSet {
+                dict_ref: String::from("agencies"),
+                case_insensitive: false,
+                word_stem_ru: false,
+            },
+            scoring: make_scoring(-1.0, 0.5, 2.0, 16, 16),
+        },
+        DetSpec {
+            key: "ru.full_name",
+            category: "pii",
+            jurisdiction: "ru",
+            pattern: "[\\p{Cyrillic}.-]{2,40}(?:[ \t\r\n\u{00A0}\u{202F}]{0,16}[\\p{Cyrillic}.-]{2,40}){1,2}",
+            boundary: BoundaryRule::symmetric(BoundarySpec::WordUnicode),
+            normalizer: Normalizer::UnicodeLowerCollapseWs,
+            validators: vec![],
+            recognizer: RecognizerSpec::TokenSequence {
+                alphabet: TokenAlphabet::CyrillicTitle,
+                word_counts: vec![2, 3],
+                min_word_len: 2,
+                max_word_len: 32,
+                token_rules: vec![
+                    TokenRule::Dict {
+                        dict_ref: String::from("ru_last"),
+                    },
+                    TokenRule::Dict {
+                        dict_ref: String::from("ru_first"),
+                    },
+                ],
+                stop_dict_ref: None,
+                allow_all_caps: true,
+                allow_initials: true,
+                allow_hyphenated: true,
+                max_hyphen_parts: 3,
+                sequences: vec![
+                    TokenSequenceTemplate {
+                        rules: vec![0, 1],
+                        allow_initials_mask: 0b10,
+                        comma_after_index: None,
+                    },
+                    TokenSequenceTemplate {
+                        rules: vec![1, 0],
+                        allow_initials_mask: 0b01,
+                        comma_after_index: None,
+                    },
+                    TokenSequenceTemplate {
+                        rules: vec![1, 1, 0],
+                        allow_initials_mask: 0b011,
+                        comma_after_index: None,
+                    },
+                ],
+            },
+            scoring: make_scoring(-1.0, 0.5, 2.0, 16, 16),
+        },
+        DetSpec {
+            key: "us.full_name",
+            category: "pii",
+            jurisdiction: "us",
+            pattern: "[A-Za-z.,-]{2,32}(?:,[ \t\r\n\u{00A0}\u{202F}]{1,16}|[ \t\r\n\u{00A0}\u{202F}]{1,16})[A-Za-z.-]{2,32}",
+            boundary: BoundaryRule::symmetric(BoundarySpec::WordUnicode),
+            normalizer: Normalizer::UnicodeLowerCollapseWs,
+            validators: vec![ValidatorSpec::AnyOf {
+                validators: vec![
+                    ValidatorSpec::TokenSetCheck {
+                        dict_ref: String::from("us_last"),
+                        match_mode: TokenMatchMode::All,
+                        token_indices: vec![1],
+                        case_fold: true,
+                        strip_punctuation: false,
+                        split_hyphenated: true,
+                        require_comma_after: None,
+                    },
+                    ValidatorSpec::AllOf {
+                        validators: vec![
+                            ValidatorSpec::TokenSetCheck {
+                                dict_ref: String::from("us_last"),
+                                match_mode: TokenMatchMode::All,
+                                token_indices: vec![0],
+                                case_fold: true,
+                                strip_punctuation: true,
+                                split_hyphenated: true,
+                                require_comma_after: Some(0),
+                            },
+                            ValidatorSpec::TokenSetCheck {
+                                dict_ref: String::from("us_first"),
+                                match_mode: TokenMatchMode::All,
+                                token_indices: vec![1],
+                                case_fold: true,
+                                strip_punctuation: false,
+                                split_hyphenated: true,
+                                require_comma_after: None,
+                            },
+                        ],
+                    },
+                ],
+            }],
+            recognizer: RecognizerSpec::TokenSequence {
+                alphabet: TokenAlphabet::LatinTitle,
+                word_counts: vec![2],
+                min_word_len: 2,
+                max_word_len: 32,
+                token_rules: vec![
+                    TokenRule::Dict {
+                        dict_ref: String::from("us_first"),
+                    },
+                    TokenRule::Dict {
+                        dict_ref: String::from("us_last"),
+                    },
+                ],
+                stop_dict_ref: None,
+                allow_all_caps: false,
+                allow_initials: false,
+                allow_hyphenated: true,
+                max_hyphen_parts: 3,
+                sequences: vec![
+                    TokenSequenceTemplate {
+                        rules: vec![0, 1],
+                        allow_initials_mask: 0,
+                        comma_after_index: None,
+                    },
+                    TokenSequenceTemplate {
+                        rules: vec![1, 0],
+                        allow_initials_mask: 0,
+                        comma_after_index: Some(0),
+                    },
+                ],
+            },
+            scoring: make_scoring(-1.0, 0.5, 2.0, 16, 16),
+        },
+        DetSpec {
+            key: "ru.birth_date",
+            category: "pii",
+            jurisdiction: "ru",
+            pattern: "\\d{1,2}[ \t\u{00A0}\u{202F}]{1,4}\\p{Cyrillic}{3,16}[ \t\u{00A0}\u{202F}]{1,4}\\d{4}(?:[ \t\u{00A0}\u{202F}]{1,4}(?:г\\.|г|года))?",
+            boundary: BoundaryRule::symmetric(BoundarySpec::WordUnicode),
+            normalizer: Normalizer::TrimWhitespace,
+            validators: vec![ValidatorSpec::CalendarDateRange {
+                selector: ads_validate::SpanSelector::Full,
+                format: DateOrder::DmyTextRu,
+                min_year: 1900,
+                max_year: 2030,
+                negate: false,
+            }],
+            recognizer: RecognizerSpec::Regex,
+            scoring: make_scoring(-1.0, 0.5, 2.0, 16, 16),
+        },
+        DetSpec {
+            key: "crypto.bip39_seed",
+            category: "crypto",
+            jurisdiction: "global",
+            pattern: "[a-z]{2,12}(?:[ \t\r\n\u{00A0}\u{202F}]{1,16}[a-z]{2,12}){11}",
+            boundary: BoundaryRule::symmetric(BoundarySpec::WordUnicode),
+            normalizer: Normalizer::TrimWhitespace,
+            validators: vec![ValidatorSpec::Bip39Checksum {
+                dict_ref: String::from("bip39_en"),
+            }],
+            recognizer: RecognizerSpec::TokenSequence {
+                alphabet: TokenAlphabet::AsciiLower,
+                word_counts: vec![12],
+                min_word_len: 2,
+                max_word_len: 12,
+                token_rules: vec![TokenRule::Dict {
+                    dict_ref: String::from("bip39_fst"),
+                }],
+                stop_dict_ref: None,
+                allow_all_caps: false,
+                allow_initials: false,
+                allow_hyphenated: false,
+                max_hyphen_parts: 3,
+                sequences: Vec::new(),
+            },
+            scoring: make_scoring(-1.0, 0.5, 2.0, 16, 16),
+        },
+        DetSpec {
+            key: "auth.pair",
+            category: "secret",
+            jurisdiction: "global",
+            pattern: r"[A-Za-z0-9!]{6,16}",
+            boundary: BoundaryRule::symmetric(BoundarySpec::WordUnicode),
+            normalizer: Normalizer::Raw,
+            validators: vec![],
+            recognizer: RecognizerSpec::DelimitedPair {
+                left_pattern: r"[a-z]{1,32}@[a-z]{1,32}\.[a-z]{1,8}".to_owned(),
+                left_boundary: BoundarySpec::WordUnicode,
+                delimiters: vec![String::from(":")],
+                max_gap_bytes: 2,
+            },
+            scoring: make_scoring(-1.0, 0.5, 2.0, 16, 16),
+        },
+        DetSpec {
+            key: "secret.kv",
+            category: "secret",
+            jurisdiction: "global",
+            pattern: r"[A-Za-z0-9!]{6,16}",
+            boundary: BoundaryRule::symmetric(BoundarySpec::WordUnicode),
+            normalizer: Normalizer::Raw,
+            validators: vec![],
+            recognizer: RecognizerSpec::KeyValueAssign {
+                keys: vec![String::from("token")],
+                operators: vec![String::from("=")],
+                allow_quoted: false,
+                max_gap_bytes: 2,
+                also_cell_only: false,
+            },
+            scoring: make_scoring(-1.0, 0.5, 2.0, 16, 16),
+        },
+        DetSpec {
+            key: "secret.ascii_key",
+            category: "secret",
+            jurisdiction: "global",
+            pattern: r"(?i:key)_[0-9]{4}",
+            boundary: BoundaryRule::symmetric(BoundarySpec::WordUnicode),
+            normalizer: Normalizer::Raw,
+            validators: vec![],
+            recognizer: RecognizerSpec::Regex,
+            scoring: make_scoring(-1.0, 0.5, 2.0, 16, 16),
+        },
+    ];
+
+    let pack = build_pack(&sk, "ads.m25f.parity", &specs, &dicts);
+    let rust_plan = DetectionPlan::from_pack(Arc::clone(&pack), &BTreeSet::new()).unwrap();
+    let ref_plan = ReferenceEngine::new()
+        .compile_pack(pack, &BTreeSet::new())
+        .unwrap();
+    let mut rust_scratch = DetectionScratch::new(&rust_plan, ScratchBudget::default()).unwrap();
+    let mut ref_scratch = ReferenceEngine::new()
+        .new_scratch(&ref_plan, ScratchBudget::default())
+        .unwrap();
+
+    let bip = "abandon\u{00A0}abandon\u{202F}abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+    let text = format!(
+        "И.\u{202F}И.\u{00A0}Иванов; В.Ю. Орлов-Денисов; ФСБ\u{00A0}России; Brown, Bryan; Smith, John; John Smith-Jones; Grant Permission; John-Server Smith; 21 августа 1959 г.; 29 февраля 2024; 30 февраля 1990; 29 февраля 2023; {bip}; user@mail.ru\u{00A0}:\u{202F}Passw0rd1; token\u{202F}=\u{00A0}Secr3t22; \u{212A}ey_1234; KEY_1234"
+    );
+
+    let full_rust = scan_text(&rust_plan, &mut rust_scratch, &text, None).unwrap();
+    let full_ref = ReferenceEngine::new()
+        .scan_text(&ref_plan, &mut ref_scratch, &text, None)
+        .unwrap();
+    assert_eq!(full_rust, full_ref);
+
+    for stripe_size in [64usize, 73, 128, 256, 65_536] {
+        let striped_rust =
+            scan_text_striped(&rust_plan, &mut rust_scratch, &text, stripe_size, None).unwrap();
+        let striped_ref = ReferenceEngine::new()
+            .scan_text_striped(&ref_plan, &mut ref_scratch, &text, stripe_size, None)
+            .unwrap();
+        assert_eq!(striped_rust, full_rust, "stripe_size={stripe_size}");
+        assert_eq!(striped_ref, full_ref, "stripe_size={stripe_size}");
+    }
+
+    let matched: Vec<(&str, &str)> = full_rust
+        .findings
+        .iter()
+        .map(|f| (f.detector_key.as_str(), &text[f.start..f.end]))
+        .collect();
+
+    assert!(matched.contains(&("ru.full_name", "И.\u{202F}И.\u{00A0}Иванов")));
+    assert!(matched.contains(&("ru.full_name", "В.Ю. Орлов-Денисов")));
+    assert!(matched.contains(&("ru.security_affiliation", "ФСБ\u{00A0}России")));
+    assert!(matched.contains(&("us.full_name", "Brown, Bryan")));
+    assert!(matched.contains(&("us.full_name", "Smith, John")));
+    assert!(matched.contains(&("us.full_name", "John Smith-Jones")));
+    assert!(matched.contains(&("ru.birth_date", "21 августа 1959 г.")));
+    assert!(matched.contains(&("ru.birth_date", "29 февраля 2024")));
+    assert!(matched.contains(&("crypto.bip39_seed", bip)));
+    assert!(matched.contains(&("auth.pair", "Passw0rd1")));
+    assert!(matched.contains(&("secret.kv", "Secr3t22")));
+    assert!(matched.contains(&("secret.ascii_key", "KEY_1234")));
+
+    // Rejections
+    assert!(!matched.iter().any(|(_, s)| *s == "Grant Permission"));
+    assert!(!matched.iter().any(|(_, s)| s.contains("John-Server")));
+    assert!(!matched.iter().any(|(_, s)| *s == "30 февраля 1990"));
+    assert!(!matched.iter().any(|(_, s)| *s == "29 февраля 2023"));
+    assert!(!matched.iter().any(|(_, s)| *s == "\u{212A}ey_1234"));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn parity_long_hyphenated_tokens_over_2048_bytes_dict_stop_and_suffix() {
+    use ads_pack::{TokenAlphabet, TokenRule};
+
+    let part = format!("A{}", "a".repeat(240));
+    let long_match = format!("{}-{part}", [part.as_str(); 8].join("-"));
+    let mut long_suffix_parts = vec![part.as_str(); 8];
+    let tail_zz = format!("A{}zz", "a".repeat(238));
+    long_suffix_parts.push(tail_zz.as_str());
+    let long_suffix = long_suffix_parts.join("-");
+    let long_stop = format!(
+        "{}-B{}zz",
+        [part.as_str(); 8].join("-"),
+        "b".repeat(238)
+    );
+    // Token whose prefix before byte 2048 ends in `part-A...zz`, but actual end is `part-A...xx`.
+    let mut long_false_suffix_parts = vec![part.as_str(); 8];
+    let false_p8 = format!("A{}zz", "a".repeat(110));
+    long_false_suffix_parts[7] = false_p8.as_str();
+    let tail_xx = format!("A{}xx", "a".repeat(238));
+    long_false_suffix_parts.push(tail_xx.as_str());
+    let long_false_suffix = long_false_suffix_parts.join("-");
+    // Two-part suffix so no single hyphen part can satisfy SuffixAny; only the full >2048 B token end matches.
+    let two_part_suffix = format!("{part}-{tail_zz}").to_lowercase();
+    assert!(long_match.len() > 2048);
+    assert!(long_suffix.len() > 2048);
+    assert!(long_stop.len() > 2048);
+    assert!(long_false_suffix.len() > 2048);
+
+    let sk = signing_key(43);
+    let mut dicts = InMemoryDictionaryProvider::new();
+    dicts.insert_fst_set("long_dict", FstSet::from_entries([long_match.to_lowercase()]));
+    dicts.insert_fst_set("long_stop", FstSet::from_entries([long_stop.to_lowercase()]));
+
+    let specs = [
+        DetSpec {
+            key: "tok.long_dict",
+            category: "pii",
+            jurisdiction: "global",
+            pattern: r"[A-Za-z-]{2,2500} [A-Za-z]{2,16}",
+            boundary: BoundaryRule::symmetric(BoundarySpec::WordUnicode),
+            normalizer: Normalizer::Raw,
+            validators: vec![],
+            recognizer: RecognizerSpec::TokenSequence {
+                alphabet: TokenAlphabet::LatinTitle,
+                word_counts: vec![2],
+                min_word_len: 2,
+                max_word_len: 255,
+                token_rules: vec![
+                    TokenRule::Dict {
+                        dict_ref: String::from("long_dict"),
+                    },
+                    TokenRule::AnyWord,
+                ],
+                stop_dict_ref: Some(String::from("long_stop")),
+                allow_all_caps: false,
+                allow_initials: false,
+                allow_hyphenated: true,
+                max_hyphen_parts: 10,
+                sequences: Vec::new(),
+            },
+            scoring: make_scoring(-1.0, 0.5, 2.0, 0, 0),
+        },
+        DetSpec {
+            key: "tok.long_suffix",
+            category: "pii",
+            jurisdiction: "global",
+            pattern: r"[A-Za-z-]{2,2500} [A-Za-z]{2,16}",
+            boundary: BoundaryRule::symmetric(BoundarySpec::WordUnicode),
+            normalizer: Normalizer::Raw,
+            validators: vec![],
+            recognizer: RecognizerSpec::TokenSequence {
+                alphabet: TokenAlphabet::LatinTitle,
+                word_counts: vec![2],
+                min_word_len: 2,
+                max_word_len: 255,
+                token_rules: vec![
+                    TokenRule::SuffixAny {
+                        suffixes: vec![two_part_suffix],
+                    },
+                    TokenRule::AnyWord,
+                ],
+                stop_dict_ref: Some(String::from("long_stop")),
+                allow_all_caps: false,
+                allow_initials: false,
+                allow_hyphenated: true,
+                max_hyphen_parts: 10,
+                sequences: Vec::new(),
+            },
+            scoring: make_scoring(-1.0, 0.5, 2.0, 0, 0),
+        },
+    ];
+
+    let pack = build_pack(&sk, "ads.long_hyphen", &specs, &dicts);
+    let rust_plan = DetectionPlan::from_pack(Arc::clone(&pack), &BTreeSet::new()).unwrap();
+    let ref_plan = ReferenceEngine::new()
+        .compile_pack(pack, &BTreeSet::new())
+        .unwrap();
+    let mut rust_scratch = DetectionScratch::new(&rust_plan, ScratchBudget::default()).unwrap();
+    let mut ref_scratch = ReferenceEngine::new()
+        .new_scratch(&ref_plan, ScratchBudget::default())
+        .unwrap();
+
+    let text =
+        format!("{long_match} Name; {long_suffix} Name; {long_stop} Name; {long_false_suffix} Name");
+    let out_rust = scan_text(&rust_plan, &mut rust_scratch, &text, None).unwrap();
+    let out_ref = ReferenceEngine::new()
+        .scan_text(&ref_plan, &mut ref_scratch, &text, None)
+        .unwrap();
+    assert_eq!(out_rust, out_ref);
+    assert!(
+        out_rust
+            .findings
+            .iter()
+            .any(|f| f.detector_key == "tok.long_dict"
+                && text[f.start..f.end] == format!("{long_match} Name"))
+    );
+    assert!(
+        out_rust
+            .findings
+            .iter()
+            .any(|f| f.detector_key == "tok.long_suffix"
+                && text[f.start..f.end] == format!("{long_suffix} Name"))
+    );
+    assert!(
+        !out_rust
+            .findings
+            .iter()
+            .any(|f| text[f.start..f.end] == format!("{long_stop} Name"))
+    );
+    assert!(
+        !out_rust
+            .findings
+            .iter()
+            .any(|f| text[f.start..f.end] == format!("{long_false_suffix} Name"))
+    );
 }

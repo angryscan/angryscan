@@ -218,6 +218,8 @@ fn validate_reference_recognizer(det: &Detector) -> Result<(), DetectError> {
             min_word_len,
             max_word_len,
             token_rules,
+            max_hyphen_parts,
+            sequences,
             ..
         } => {
             if word_counts.is_empty() || word_counts.iter().any(|&c| !(1..=24).contains(&c)) {
@@ -232,11 +234,41 @@ fn validate_reference_recognizer(det: &Detector) -> Result<(), DetectError> {
                     det.key
                 )));
             }
+            if *max_hyphen_parts < 1 {
+                return Err(DetectError::InvalidArgument(format!(
+                    "detector '{}' token_sequence max_hyphen_parts must be >= 1",
+                    det.key
+                )));
+            }
             if token_rules.is_empty() {
                 return Err(DetectError::InvalidArgument(format!(
                     "detector '{}' token_sequence requires non-empty token_rules",
                     det.key
                 )));
+            }
+            for (seq_idx, seq) in sequences.iter().enumerate() {
+                if seq.rules.is_empty() || seq.rules.len() > 24 {
+                    return Err(DetectError::InvalidArgument(format!(
+                        "detector '{}' token_sequence sequences[{seq_idx}].rules length must be in 1..=24",
+                        det.key
+                    )));
+                }
+                for &rule_idx in &seq.rules {
+                    if usize::from(rule_idx) >= token_rules.len() {
+                        return Err(DetectError::InvalidArgument(format!(
+                            "detector '{}' token_sequence sequences[{seq_idx}] rule index {rule_idx} out of bounds",
+                            det.key
+                        )));
+                    }
+                }
+                if let Some(comma_idx) = seq.comma_after_index
+                    && usize::from(comma_idx) + 1 >= seq.rules.len()
+                {
+                    return Err(DetectError::InvalidArgument(format!(
+                        "detector '{}' token_sequence sequences[{seq_idx}] comma_after_index {comma_idx} out of bounds",
+                        det.key
+                    )));
+                }
             }
         }
         RecognizerSpec::DelimitedPair { left_pattern, .. } => {

@@ -7,8 +7,8 @@ use ads_validate::DictionaryProvider;
 
 use crate::scorer::NormalizedFieldName;
 use crate::text::{
-    align_utf8_left, align_utf8_right, contains_ascii_cyrillic_ci, has_left_word_unicode_boundary,
-    starts_with_ascii_cyrillic_ci,
+    align_utf8_left, align_utf8_right, contains_ascii_cyrillic_ci, fold_ascii_cyrillic_char,
+    has_left_word_unicode_boundary, starts_with_ascii_cyrillic_ci,
 };
 
 use super::token_sequence::collect_token_sequence_spans;
@@ -157,6 +157,58 @@ pub(super) fn match_recognizer_spans(
     out
 }
 
+const fn is_literal_set_ws_char(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\u{00A0}' | '\u{202F}' | '\n')
+}
+
+fn match_literal_entry_at(
+    text: &str,
+    pos: usize,
+    entry: &str,
+    case_insensitive: bool,
+) -> Option<usize> {
+    let mut t_pos = pos;
+    let mut e_pos = 0usize;
+    while e_pos < entry.len() {
+        let ec = entry[e_pos..].chars().next()?;
+        if is_literal_set_ws_char(ec) {
+            e_pos += ec.len_utf8();
+            while e_pos < entry.len() {
+                let next_ec = entry[e_pos..].chars().next()?;
+                if !is_literal_set_ws_char(next_ec) {
+                    break;
+                }
+                e_pos += next_ec.len_utf8();
+            }
+            let tc = text[t_pos..].chars().next()?;
+            if !is_literal_set_ws_char(tc) {
+                return None;
+            }
+            t_pos += tc.len_utf8();
+            while t_pos < text.len() {
+                let next_tc = text[t_pos..].chars().next()?;
+                if !is_literal_set_ws_char(next_tc) {
+                    break;
+                }
+                t_pos += next_tc.len_utf8();
+            }
+        } else {
+            let tc = text[t_pos..].chars().next()?;
+            let eq = if case_insensitive {
+                fold_ascii_cyrillic_char(tc) == fold_ascii_cyrillic_char(ec)
+            } else {
+                tc == ec
+            };
+            if !eq {
+                return None;
+            }
+            e_pos += ec.len_utf8();
+            t_pos += tc.len_utf8();
+        }
+    }
+    Some(t_pos)
+}
+
 fn collect_literal_set_spans(
     det: &Detector,
     linear: &LinearPattern,
@@ -173,25 +225,34 @@ fn collect_literal_set_spans(
         if entry.is_empty() {
             continue;
         }
-        if case_insensitive {
-            if let Ok(entry_str) = std::str::from_utf8(entry) {
-                for (pos, _) in win.text.char_indices() {
-                    if starts_with_ascii_cyrillic_ci(&win.text[pos..], entry_str) {
-                        push_if_valid_span(out, linear, det, win, pos, pos + entry_str.len());
-                    }
+        if let Ok(entry_str) = std::str::from_utf8(entry) {
+            let starts_with_ws = entry_str.chars().next().is_some_and(is_literal_set_ws_char);
+            for (pos, _) in win.text.char_indices() {
+                if starts_with_ws
+                    && pos > 0
+                    && win.text[..pos]
+                        .chars()
+                        .next_back()
+                        .is_some_and(is_literal_set_ws_char)
+                {
+                    continue;
                 }
-            } else {
-                let lowered: Vec<u8> = entry.iter().map(u8::to_ascii_lowercase).collect();
-                let hay = win.text.as_bytes();
-                if hay.len() >= lowered.len() {
-                    for pos in 0..=(hay.len() - lowered.len()) {
-                        if hay[pos..pos + lowered.len()]
-                            .iter()
-                            .zip(&lowered)
-                            .all(|(a, b)| a.to_ascii_lowercase() == *b)
-                        {
-                            push_if_valid_span(out, linear, det, win, pos, pos + lowered.len());
-                        }
+                if let Some(end) = match_literal_entry_at(win.text, pos, entry_str, case_insensitive)
+                {
+                    push_if_valid_span(out, linear, det, win, pos, end);
+                }
+            }
+        } else if case_insensitive {
+            let lowered: Vec<u8> = entry.iter().map(u8::to_ascii_lowercase).collect();
+            let hay = win.text.as_bytes();
+            if hay.len() >= lowered.len() {
+                for pos in 0..=(hay.len() - lowered.len()) {
+                    if hay[pos..pos + lowered.len()]
+                        .iter()
+                        .zip(&lowered)
+                        .all(|(a, b)| a.to_ascii_lowercase() == *b)
+                    {
+                        push_if_valid_span(out, linear, det, win, pos, pos + lowered.len());
                     }
                 }
             }
@@ -269,12 +330,12 @@ fn collect_key_value_spans(
                 key_end
             };
 
-            let op_pos = skip_horiz_ws(bytes, after_key, max_gap);
+            let op_pos = skip_horiz_ws(win.text, after_key, max_gap);
             for op in operators {
                 if !bytes[op_pos..].starts_with(op.as_bytes()) {
                     continue;
                 }
-                let rhs_start = skip_horiz_ws(bytes, op_pos + op.len(), max_gap);
+                let rhs_start = skip_horiz_ws(win.text, op_pos + op.len(), max_gap);
                 if rhs_start >= bytes.len() {
                     continue;
                 }
@@ -309,10 +370,17 @@ fn collect_key_value_spans(
     }
 }
 
-fn skip_horiz_ws(bytes: &[u8], mut pos: usize, max_gap: usize) -> usize {
-    let limit = pos.saturating_add(max_gap).min(bytes.len());
-    while pos < limit && matches!(bytes[pos], b' ' | b'\t') {
-        pos += 1;
+fn skip_horiz_ws(text: &str, mut pos: usize, max_gap_chars: usize) -> usize {
+    let mut chars_skipped = 0usize;
+    while chars_skipped < max_gap_chars && pos < text.len() {
+        let Some(ch) = text[pos..].chars().next() else {
+            break;
+        };
+        if !matches!(ch, ' ' | '\t' | '\u{00A0}' | '\u{202F}') {
+            break;
+        }
+        pos += ch.len_utf8();
+        chars_skipped += 1;
     }
     pos
 }
@@ -356,9 +424,9 @@ fn collect_delimited_pair_spans(
                 continue;
             }
 
-            let mut right_gap = 0usize;
+            let mut right_gap_chars = 0usize;
+            let mut val_start = delim_end;
             loop {
-                let val_start = delim_end + right_gap;
                 if val_start > bytes.len() {
                     break;
                 }
@@ -369,13 +437,17 @@ fn collect_delimited_pair_spans(
                         }
                     }
                 }
-                if right_gap >= max_gap || val_start >= bytes.len() {
+                if right_gap_chars >= max_gap || val_start >= bytes.len() {
                     break;
                 }
-                if !matches!(bytes[val_start], b' ' | b'\t') {
+                let Some(next_ch) = win.text[val_start..].chars().next() else {
+                    break;
+                };
+                if !matches!(next_ch, ' ' | '\t' | '\u{00A0}' | '\u{202F}') {
                     break;
                 }
-                right_gap += 1;
+                val_start += next_ch.len_utf8();
+                right_gap_chars += 1;
             }
         }
     }
@@ -389,10 +461,9 @@ fn delimited_left_matches(
     delim_start: usize,
     max_gap: usize,
 ) -> bool {
-    let bytes = win.text.as_bytes();
-    let mut left_gap = 0usize;
+    let mut left_gap_chars = 0usize;
+    let mut left_end = delim_start;
     loop {
-        let left_end = delim_start - left_gap;
         if win.text.is_char_boundary(left_end) {
             let win_start = align_utf8_right(win.text, left_end.saturating_sub(left_max_bytes));
             let mut pos = win_start;
@@ -412,10 +483,17 @@ fn delimited_left_matches(
                 pos += ch.len_utf8();
             }
         }
-        if left_gap >= max_gap || left_end == 0 || !matches!(bytes[left_end - 1], b' ' | b'\t') {
+        if left_gap_chars >= max_gap || left_end == 0 {
             return false;
         }
-        left_gap += 1;
+        let Some(prev_ch) = win.text[..left_end].chars().next_back() else {
+            return false;
+        };
+        if !matches!(prev_ch, ' ' | '\t' | '\u{00A0}' | '\u{202F}') {
+            return false;
+        }
+        left_end -= prev_ch.len_utf8();
+        left_gap_chars += 1;
     }
 }
 
