@@ -1,6 +1,8 @@
 //! Deterministic greedy overlapping-span conflict resolver.
 
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
+use std::collections::BinaryHeap;
+use std::mem::size_of;
 
 use ads_types::{DetectorId, FindingFlags, Severity};
 use ads_validate::ValidatorStrength;
@@ -278,163 +280,338 @@ fn next_component_range<C: ResolvableCandidate>(
 }
 
 #[inline]
-fn candidate_blocks<C: ResolvableCandidate>(
-    u: usize,
-    v: usize,
+fn blocking_edge<C: ResolvableCandidate>(
+    i: usize,
+    j: usize,
     component: &[C],
     is_comp: &[bool],
-) -> bool {
-    let a = &component[u];
-    let b = &component[v];
-    spans_overlap_ord(a.start(), a.end(), b.start(), b.end())
-        && (dominates(a, b, is_comp[u], is_comp[v])
-            || (u < v && !dominates(b, a, is_comp[v], is_comp[u])))
+) -> (usize, usize) {
+    let (u, v) = if i < j { (i, j) } else { (j, i) };
+    if is_comp[v] && dominates(&component[v], &component[u], true, is_comp[u]) {
+        (v, u)
+    } else {
+        (u, v)
+    }
 }
 
-fn can_accept_candidate<C: ResolvableCandidate>(
-    idx: usize,
-    component: &[C],
-    active: &[bool],
-    is_comp: &[bool],
-    composites: &[usize],
-) -> bool {
-    // Blocked by any active higher-priority candidate j < idx that overlaps `cand`
-    // and is NOT dominated by `cand`.
-    for (j, &is_active) in active.iter().enumerate().take(idx) {
-        if is_active && candidate_blocks(j, idx, component, is_comp) {
-            return false;
-        }
-    }
-    // Blocked by any active composite j > idx that dominates `cand`.
-    for &j in composites {
-        if j > idx && active[j] && candidate_blocks(j, idx, component, is_comp) {
-            return false;
-        }
-    }
-    true
+struct BlockingGraph {
+    out_offsets: Vec<usize>,
+    out_adj: Vec<usize>,
+    in_offsets: Vec<usize>,
+    in_adj: Vec<usize>,
+    in_degree: Vec<usize>,
+    build_peak_bytes: usize,
 }
 
-/// Finds the highest-priority (smallest `idx`) active candidate in any source SCC of the
-/// blocking graph so cycle-breaking cannot eliminate downstream composites via nested spans.
-fn find_source_scc_winner<C: ResolvableCandidate>(
-    component: &[C],
-    active: &[bool],
-    is_comp: &[bool],
-) -> Option<usize> {
-    let n = component.len();
-    let mut visited = vec![false; n];
-    let mut finish_order = Vec::with_capacity(n);
-    let mut stack: Vec<(usize, usize)> = Vec::new();
+impl BlockingGraph {
+    fn build<C: ResolvableCandidate>(
+        component: &[C],
+        active: &[bool],
+        is_comp: &[bool],
+    ) -> Self {
+        let n = component.len();
+        let mut order_by_start: Vec<usize> = (0..n).filter(|&idx| active[idx]).collect();
+        order_by_start.sort_unstable_by(|&a, &b| {
+            component[a]
+                .start()
+                .cmp(&component[b].start())
+                .then_with(|| a.cmp(&b))
+        });
 
-    for start in 0..n {
-        if !active[start] || visited[start] {
-            continue;
-        }
-        visited[start] = true;
-        stack.push((start, 0));
-        while let Some((u, next_v)) = stack.last_mut() {
-            let u_idx = *u;
-            let mut found = None;
-            let mut v = *next_v;
-            while v < n {
-                if v != u_idx
-                    && active[v]
-                    && !visited[v]
-                    && candidate_blocks(u_idx, v, component, is_comp)
-                {
-                    found = Some(v);
-                    *next_v = v + 1;
+        let mut out_counts = vec![0usize; n];
+        let mut in_degree = vec![0usize; n];
+        let mut edge_count = 0usize;
+
+        for (pos_i, &i) in order_by_start.iter().enumerate() {
+            let i_end = component[i].end();
+            for &j in &order_by_start[pos_i + 1..] {
+                if component[j].start() >= i_end {
                     break;
                 }
-                v += 1;
+                let (src, dst) = blocking_edge(i, j, component, is_comp);
+                out_counts[src] += 1;
+                in_degree[dst] += 1;
+                edge_count += 1;
             }
-            if let Some(next_node) = found {
-                visited[next_node] = true;
-                stack.push((next_node, 0));
-            } else {
-                stack.pop();
-                finish_order.push(u_idx);
+        }
+
+        let mut out_offsets = Vec::with_capacity(n + 1);
+        let mut in_offsets = Vec::with_capacity(n + 1);
+        out_offsets.push(0);
+        in_offsets.push(0);
+        let mut out_acc = 0usize;
+        let mut in_acc = 0usize;
+        for idx in 0..n {
+            out_acc += out_counts[idx];
+            in_acc += in_degree[idx];
+            out_offsets.push(out_acc);
+            in_offsets.push(in_acc);
+        }
+
+        let mut out_adj = vec![0usize; edge_count];
+        let mut in_adj = vec![0usize; edge_count];
+        out_counts.copy_from_slice(&out_offsets[..n]);
+        let mut in_cursor = in_offsets[..n].to_vec();
+
+        for (pos_i, &i) in order_by_start.iter().enumerate() {
+            let i_end = component[i].end();
+            for &j in &order_by_start[pos_i + 1..] {
+                if component[j].start() >= i_end {
+                    break;
+                }
+                let (src, dst) = blocking_edge(i, j, component, is_comp);
+                let out_pos = out_counts[src];
+                out_counts[src] = out_pos + 1;
+                out_adj[out_pos] = dst;
+
+                let in_pos = in_cursor[dst];
+                in_cursor[dst] = in_pos + 1;
+                in_adj[in_pos] = src;
+            }
+        }
+
+        let build_peak_bytes = order_by_start
+            .capacity()
+            .saturating_add(out_counts.capacity())
+            .saturating_add(in_cursor.capacity())
+            .saturating_add(in_degree.capacity())
+            .saturating_add(out_offsets.capacity())
+            .saturating_add(in_offsets.capacity())
+            .saturating_add(out_adj.capacity())
+            .saturating_add(in_adj.capacity())
+            .saturating_mul(size_of::<usize>());
+
+        Self {
+            out_offsets,
+            out_adj,
+            in_offsets,
+            in_adj,
+            in_degree,
+            build_peak_bytes,
+        }
+    }
+
+    fn runtime_bytes(&self) -> usize {
+        self.out_offsets
+            .capacity()
+            .saturating_add(self.out_adj.capacity())
+            .saturating_add(self.in_offsets.capacity())
+            .saturating_add(self.in_adj.capacity())
+            .saturating_add(self.in_degree.capacity())
+            .saturating_mul(size_of::<usize>())
+    }
+}
+
+struct SccScratch {
+    visited: Vec<bool>,
+    finish_order: Vec<usize>,
+    dfs_stack: Vec<(usize, usize)>,
+    scc_id: Vec<usize>,
+    rev_stack: Vec<usize>,
+    scc_has_incoming: Vec<bool>,
+    deactivated_buf: Vec<usize>,
+}
+
+impl SccScratch {
+    const fn new() -> Self {
+        Self {
+            visited: Vec::new(),
+            finish_order: Vec::new(),
+            dfs_stack: Vec::new(),
+            scc_id: Vec::new(),
+            rev_stack: Vec::new(),
+            scc_has_incoming: Vec::new(),
+            deactivated_buf: Vec::new(),
+        }
+    }
+
+    fn working_bytes(&self) -> usize {
+        self.visited
+            .capacity()
+            .saturating_add(self.scc_has_incoming.capacity())
+            .saturating_mul(size_of::<bool>())
+            .saturating_add(
+                self.finish_order
+                    .capacity()
+                    .saturating_add(self.scc_id.capacity())
+                    .saturating_add(self.rev_stack.capacity())
+                    .saturating_add(self.deactivated_buf.capacity())
+                    .saturating_mul(size_of::<usize>()),
+            )
+            .saturating_add(self.dfs_stack.capacity().saturating_mul(size_of::<(usize, usize)>()))
+    }
+
+    /// Finds the highest-priority (smallest `idx`) active candidate in any source SCC of the
+    /// blocking graph so cycle-breaking cannot eliminate downstream composites via nested spans.
+    fn find_source_scc_winner(&mut self, graph: &BlockingGraph, active: &[bool]) -> Option<usize> {
+        let n = active.len();
+        self.visited.clear();
+        self.visited.resize(n, false);
+        self.finish_order.clear();
+        self.dfs_stack.clear();
+
+        for start in 0..n {
+            if !active[start] || self.visited[start] {
+                continue;
+            }
+            self.visited[start] = true;
+            self.dfs_stack.push((start, graph.out_offsets[start]));
+            while let Some((u, next_pos)) = self.dfs_stack.last_mut() {
+                let u_idx = *u;
+                let end_pos = graph.out_offsets[u_idx + 1];
+                let mut pushed = false;
+                while *next_pos < end_pos {
+                    let v = graph.out_adj[*next_pos];
+                    *next_pos += 1;
+                    if active[v] && !self.visited[v] {
+                        self.visited[v] = true;
+                        self.dfs_stack.push((v, graph.out_offsets[v]));
+                        pushed = true;
+                        break;
+                    }
+                }
+                if !pushed {
+                    self.dfs_stack.pop();
+                    self.finish_order.push(u_idx);
+                }
+            }
+        }
+
+        self.scc_id.clear();
+        self.scc_id.resize(n, usize::MAX);
+        let mut num_sccs = 0usize;
+        self.rev_stack.clear();
+
+        for &root in self.finish_order.iter().rev() {
+            if self.scc_id[root] != usize::MAX {
+                continue;
+            }
+            let cid = num_sccs;
+            num_sccs += 1;
+            self.scc_id[root] = cid;
+            self.rev_stack.push(root);
+            while let Some(v) = self.rev_stack.pop() {
+                for &u in &graph.in_adj[graph.in_offsets[v]..graph.in_offsets[v + 1]] {
+                    if active[u] && self.scc_id[u] == usize::MAX {
+                        self.scc_id[u] = cid;
+                        self.rev_stack.push(u);
+                    }
+                }
+            }
+        }
+
+        self.scc_has_incoming.clear();
+        self.scc_has_incoming.resize(num_sccs, false);
+        for u in 0..n {
+            if !active[u] {
+                continue;
+            }
+            let su = self.scc_id[u];
+            for &v in &graph.out_adj[graph.out_offsets[u]..graph.out_offsets[u + 1]] {
+                if !active[v] {
+                    continue;
+                }
+                let sv = self.scc_id[v];
+                if su != sv {
+                    self.scc_has_incoming[sv] = true;
+                }
+            }
+        }
+
+        (0..n).find(|&idx| active[idx] && !self.scc_has_incoming[self.scc_id[idx]])
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accept_node<C: ResolvableCandidate>(
+    idx: usize,
+    from_cycle: bool,
+    component: &[C],
+    graph: &mut BlockingGraph,
+    active: &mut [bool],
+    is_comp: &[bool],
+    remaining: &mut usize,
+    active_composites: &mut usize,
+    ready_heap: &mut BinaryHeap<Reverse<usize>>,
+    deactivated_buf: &mut Vec<usize>,
+    winners: &mut Vec<C>,
+) {
+    active[idx] = false;
+    *remaining -= 1;
+    if is_comp[idx] {
+        *active_composites -= 1;
+    }
+    winners.push(component[idx]);
+
+    deactivated_buf.clear();
+    for &k in &graph.out_adj[graph.out_offsets[idx]..graph.out_offsets[idx + 1]] {
+        if active[k] {
+            active[k] = false;
+            *remaining -= 1;
+            if is_comp[k] {
+                *active_composites -= 1;
+            }
+            deactivated_buf.push(k);
+        }
+    }
+    if from_cycle {
+        for &k in &graph.in_adj[graph.in_offsets[idx]..graph.in_offsets[idx + 1]] {
+            if active[k] {
+                active[k] = false;
+                *remaining -= 1;
+                if is_comp[k] {
+                    *active_composites -= 1;
+                }
+                deactivated_buf.push(k);
             }
         }
     }
 
-    let mut scc_id = vec![usize::MAX; n];
-    let mut num_sccs = 0usize;
-    let mut rev_stack: Vec<usize> = Vec::new();
-
-    for &root in finish_order.iter().rev() {
-        if scc_id[root] != usize::MAX {
-            continue;
-        }
-        let cid = num_sccs;
-        num_sccs += 1;
-        scc_id[root] = cid;
-        rev_stack.push(root);
-        while let Some(v) = rev_stack.pop() {
-            for u in 0..n {
-                if u != v
-                    && active[u]
-                    && scc_id[u] == usize::MAX
-                    && candidate_blocks(u, v, component, is_comp)
-                {
-                    scc_id[u] = cid;
-                    rev_stack.push(u);
+    for &k in deactivated_buf.iter() {
+        for &w in &graph.out_adj[graph.out_offsets[k]..graph.out_offsets[k + 1]] {
+            if active[w] {
+                graph.in_degree[w] -= 1;
+                if graph.in_degree[w] == 0 {
+                    ready_heap.push(Reverse(w));
                 }
             }
         }
     }
-
-    let mut scc_has_incoming = vec![false; num_sccs];
-    for u in 0..n {
-        if !active[u] {
-            continue;
-        }
-        let su = scc_id[u];
-        for v in 0..n {
-            if u == v || !active[v] {
-                continue;
-            }
-            let sv = scc_id[v];
-            if su != sv && !scc_has_incoming[sv] && candidate_blocks(u, v, component, is_comp) {
-                scc_has_incoming[sv] = true;
-            }
-        }
-    }
-
-    (0..n).find(|&idx| active[idx] && !scc_has_incoming[scc_id[idx]])
 }
 
-fn accept_candidate<C: ResolvableCandidate>(
-    idx: usize,
+fn resolve_remaining_non_composites<C: ResolvableCandidate>(
     component: &[C],
-    active: &mut [bool],
+    active: &[bool],
+    accepted_spans: &mut Vec<(C::Offset, C::Offset)>,
     winners: &mut Vec<C>,
 ) -> usize {
-    let cand = component[idx];
-    let start = cand.start();
-    let end = cand.end();
-    active[idx] = false;
-    let mut deactivated = 1usize;
-    winners.push(cand);
-    for (k, slot) in active.iter_mut().enumerate() {
-        if *slot && spans_overlap_ord(start, end, component[k].start(), component[k].end()) {
-            *slot = false;
-            deactivated += 1;
+    accepted_spans.clear();
+    let mut accepted_count = 0usize;
+    for (idx, &cand) in component.iter().enumerate() {
+        if !active[idx] {
+            continue;
+        }
+        if let Some(insert_idx) = overlaps_accepted(accepted_spans, cand.start(), cand.end()) {
+            accepted_spans.insert(insert_idx, (cand.start(), cand.end()));
+            winners.push(cand);
+            accepted_count += 1;
         }
     }
-    deactivated
+    accepted_spans.clear();
+    accepted_count
 }
 
 fn resolve_component_with_composites<'a, C: ResolvableCandidate>(
     component: &[C],
     first_composite_idx: usize,
+    accepted_spans: &mut Vec<(C::Offset, C::Offset)>,
     key_lookup: &impl Fn(DetectorId) -> &'a str,
     winners: &mut Vec<C>,
-) -> usize {
+) -> (usize, usize) {
     let n = component.len();
     let mut active = Vec::with_capacity(n);
     let mut is_comp = Vec::with_capacity(n);
-    let mut composites = Vec::new();
+    let mut active_composites = 0usize;
     let mut remaining = 0usize;
 
     for (idx, &cand) in component.iter().enumerate() {
@@ -452,7 +629,7 @@ fn resolve_component_with_composites<'a, C: ResolvableCandidate>(
                 ),
             };
             if comp {
-                composites.push(idx);
+                active_composites += 1;
             }
             active.push(true);
             is_comp.push(comp);
@@ -460,30 +637,68 @@ fn resolve_component_with_composites<'a, C: ResolvableCandidate>(
         }
     }
 
-    let mut non_empty_winners = 0usize;
-    while remaining > 0 {
-        let mut accepted_any = false;
-        for idx in 0..n {
-            if !active[idx] {
-                continue;
-            }
-            if can_accept_candidate(idx, component, &active, &is_comp, &composites) {
-                remaining -= accept_candidate(idx, component, &mut active, winners);
-                non_empty_winners += 1;
-                accepted_any = true;
-            }
-        }
-        if !accepted_any {
-            if let Some(idx) = find_source_scc_winner(component, &active, &is_comp) {
-                remaining -= accept_candidate(idx, component, &mut active, winners);
-                non_empty_winners += 1;
-            } else {
-                break;
-            }
+    let mut graph = BlockingGraph::build(component, &active, &is_comp);
+    let mut ready_heap: BinaryHeap<Reverse<usize>> = BinaryHeap::new();
+    for (idx, &deg) in graph.in_degree.iter().enumerate() {
+        if active[idx] && deg == 0 {
+            ready_heap.push(Reverse(idx));
         }
     }
 
-    non_empty_winners
+    let mut scc_scratch = SccScratch::new();
+    let mut non_empty_winners = 0usize;
+
+    while remaining > 0 {
+        if active_composites == 0 {
+            non_empty_winners +=
+                resolve_remaining_non_composites(component, &active, accepted_spans, winners);
+            break;
+        }
+
+        let next_pick = if let Some(Reverse(idx)) = ready_heap.pop() {
+            if !active[idx] {
+                continue;
+            }
+            Some((idx, false))
+        } else {
+            scc_scratch
+                .find_source_scc_winner(&graph, &active)
+                .map(|idx| (idx, true))
+        };
+
+        let Some((idx, from_cycle)) = next_pick else {
+            break;
+        };
+        accept_node(
+            idx,
+            from_cycle,
+            component,
+            &mut graph,
+            &mut active,
+            &is_comp,
+            &mut remaining,
+            &mut active_composites,
+            &mut ready_heap,
+            &mut scc_scratch.deactivated_buf,
+            winners,
+        );
+        non_empty_winners += 1;
+    }
+
+    let base_state_bytes = active
+        .capacity()
+        .saturating_add(is_comp.capacity())
+        .saturating_mul(size_of::<bool>());
+    let build_peak = base_state_bytes.saturating_add(graph.build_peak_bytes);
+    let run_peak = base_state_bytes
+        .saturating_add(graph.runtime_bytes())
+        .saturating_add(
+            ready_heap
+                .capacity()
+                .saturating_mul(size_of::<Reverse<usize>>()),
+        )
+        .saturating_add(scc_scratch.working_bytes());
+    (non_empty_winners, build_peak.max(run_peak))
 }
 
 fn resolve_component<'a, C: ResolvableCandidate>(
@@ -491,10 +706,10 @@ fn resolve_component<'a, C: ResolvableCandidate>(
     accepted_spans: &mut Vec<(C::Offset, C::Offset)>,
     key_lookup: &impl Fn(DetectorId) -> &'a str,
     winners: &mut Vec<C>,
-) -> usize {
+) -> (usize, usize) {
     if component.len() == 1 {
         winners.push(component[0]);
-        return 0;
+        return (0, 0);
     }
 
     component.sort_by(|a, b| cmp_priority(a, b, key_lookup));
@@ -506,8 +721,14 @@ fn resolve_component<'a, C: ResolvableCandidate>(
             && is_enclosing_composite(key_lookup(c.detector_id()), c.validator_strength())
     });
 
-    let peak_accepted = if let Some(first_comp_idx) = first_composite {
-        resolve_component_with_composites(component, first_comp_idx, key_lookup, winners)
+    let (peak_accepted, extra_working_bytes) = if let Some(first_comp_idx) = first_composite {
+        resolve_component_with_composites(
+            component,
+            first_comp_idx,
+            accepted_spans,
+            key_lookup,
+            winners,
+        )
     } else {
         for &cand in component.iter() {
             let start = cand.start();
@@ -521,17 +742,18 @@ fn resolve_component<'a, C: ResolvableCandidate>(
         }
         let peak = accepted_spans.len();
         accepted_spans.clear();
-        peak
+        (peak, 0)
     };
 
     winners[winners_start..].sort_by(cmp_output_order);
-    peak_accepted
+    (peak_accepted, extra_working_bytes)
 }
 
 struct FlushedGeneric<C> {
     winners: Vec<C>,
     drained_count: usize,
     peak_accepted_spans: usize,
+    extra_working_bytes: usize,
 }
 
 /// Output and simultaneous working-buffer accounting for a streaming component flush.
@@ -540,20 +762,23 @@ pub(crate) struct FlushedComponents {
     pub(crate) winners: Vec<Candidate>,
     pub(crate) drained_count: usize,
     pub(crate) peak_accepted_spans: usize,
+    pub(crate) extra_working_bytes: usize,
 }
 
 impl FlushedComponents {
     /// Simultaneous working-buffer bytes held during resolution of the flushed prefix:
-    /// drained candidates (`0..drained_count`), surviving `winners`, and peak `accepted_spans`.
+    /// drained candidates (`0..drained_count`), surviving `winners`, peak `accepted_spans`,
+    /// and peak composite-resolution working buffers.
     #[must_use]
     pub(crate) fn working_bytes(&self) -> usize {
         self.drained_count
             .saturating_add(self.winners.len())
-            .saturating_mul(std::mem::size_of::<Candidate>())
+            .saturating_mul(size_of::<Candidate>())
             .saturating_add(
                 self.peak_accepted_spans
-                    .saturating_mul(std::mem::size_of::<(usize, usize)>()),
+                    .saturating_mul(size_of::<(usize, usize)>()),
             )
+            .saturating_add(self.extra_working_bytes)
     }
 }
 
@@ -569,6 +794,7 @@ fn resolve_component_prefix<'a, C: ResolvableCandidate>(
             winners: Vec::new(),
             drained_count: 0,
             peak_accepted_spans: 0,
+            extra_working_bytes: 0,
         };
     }
 
@@ -576,6 +802,7 @@ fn resolve_component_prefix<'a, C: ResolvableCandidate>(
 
     let mut flush_end = 0usize;
     let mut peak_accepted_spans = 0usize;
+    let mut peak_extra_working_bytes = 0usize;
     let mut winners = Vec::new();
     let mut pos = 0usize;
     while pos < candidates.len() {
@@ -585,13 +812,14 @@ fn resolve_component_prefix<'a, C: ResolvableCandidate>(
         {
             break;
         }
-        let comp_peak = resolve_component(
+        let (comp_peak, comp_extra_bytes) = resolve_component(
             &mut candidates[pos..comp_end],
             accepted_spans,
             key_lookup,
             &mut winners,
         );
         peak_accepted_spans = peak_accepted_spans.max(comp_peak);
+        peak_extra_working_bytes = peak_extra_working_bytes.max(comp_extra_bytes);
         flush_end = comp_end;
         pos = comp_end;
     }
@@ -600,6 +828,7 @@ fn resolve_component_prefix<'a, C: ResolvableCandidate>(
         winners,
         drained_count: flush_end,
         peak_accepted_spans,
+        extra_working_bytes: peak_extra_working_bytes,
     }
 }
 
@@ -644,6 +873,7 @@ pub(crate) fn resolve_closed_components_before<'a>(
         winners: flushed.winners,
         drained_count: flushed.drained_count,
         peak_accepted_spans: flushed.peak_accepted_spans,
+        extra_working_bytes: flushed.extra_working_bytes,
     }
 }
 
@@ -1804,5 +2034,319 @@ mod tests {
         let winners = resolve_conflicts(&mut cands, &mut accepted, lookup);
         assert_eq!(winners.len(), 1);
         assert_eq!(winners[0].detector_id, DetectorId(1));
+    }
+
+    fn reference_source_scc_winner(
+        active: &[bool],
+        blocks: &impl Fn(usize, usize) -> bool,
+    ) -> Option<usize> {
+        let n = active.len();
+        for idx in 0..n {
+            if !active[idx] {
+                continue;
+            }
+            let mut reachable = vec![false; n];
+            let mut stack = vec![idx];
+            reachable[idx] = true;
+            while let Some(u) = stack.pop() {
+                for v in 0..n {
+                    if v != u && active[v] && !reachable[v] && blocks(v, u) {
+                        reachable[v] = true;
+                        stack.push(v);
+                    }
+                }
+            }
+            let mut fwd = vec![false; n];
+            let mut fstack = vec![idx];
+            fwd[idx] = true;
+            while let Some(u) = fstack.pop() {
+                for v in 0..n {
+                    if v != u && active[v] && !fwd[v] && blocks(u, v) {
+                        fwd[v] = true;
+                        fstack.push(v);
+                    }
+                }
+            }
+            if (0..n).all(|u| !reachable[u] || fwd[u]) {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    fn reference_accept(
+        idx: usize,
+        component: &[Candidate],
+        active: &mut [bool],
+        winners: &mut Vec<Candidate>,
+    ) -> usize {
+        let c = component[idx];
+        active[idx] = false;
+        let mut deactivated = 1usize;
+        winners.push(c);
+        for (k, slot) in active.iter_mut().enumerate() {
+            if *slot
+                && super::spans_overlap_ord(c.start, c.end, component[k].start, component[k].end)
+            {
+                *slot = false;
+                deactivated += 1;
+            }
+        }
+        deactivated
+    }
+
+    fn reference_resolve_component_with_composites<'a>(
+        component: &[Candidate],
+        first_composite_idx: usize,
+        key_lookup: &impl Fn(DetectorId) -> &'a str,
+    ) -> Vec<Candidate> {
+        let n = component.len();
+        let mut active = Vec::with_capacity(n);
+        let mut is_comp = Vec::with_capacity(n);
+        let mut composites = Vec::new();
+        let mut winners = Vec::new();
+        let mut remaining = 0usize;
+
+        for (idx, &cand) in component.iter().enumerate() {
+            if cand.start >= cand.end {
+                winners.push(cand);
+                active.push(false);
+                is_comp.push(false);
+            } else {
+                let comp = match idx.cmp(&first_composite_idx) {
+                    std::cmp::Ordering::Less => false,
+                    std::cmp::Ordering::Equal => true,
+                    std::cmp::Ordering::Greater => {
+                        is_enclosing_composite(key_lookup(cand.detector_id), cand.strength)
+                    }
+                };
+                if comp {
+                    composites.push(idx);
+                }
+                active.push(true);
+                is_comp.push(comp);
+                remaining += 1;
+            }
+        }
+
+        let blocks = |u: usize, v: usize| -> bool {
+            let a = &component[u];
+            let b = &component[v];
+            super::spans_overlap_ord(a.start, a.end, b.start, b.end)
+                && (super::dominates(a, b, is_comp[u], is_comp[v])
+                    || (u < v && !super::dominates(b, a, is_comp[v], is_comp[u])))
+        };
+
+        while remaining > 0 {
+            let mut accepted_any = false;
+            for idx in 0..n {
+                if !active[idx] {
+                    continue;
+                }
+                let blocked_earlier = (0..idx).any(|j| active[j] && blocks(j, idx));
+                let blocked_comp = !blocked_earlier
+                    && composites
+                        .iter()
+                        .any(|&j| j > idx && active[j] && blocks(j, idx));
+                if !blocked_earlier && !blocked_comp {
+                    remaining -= reference_accept(idx, component, &mut active, &mut winners);
+                    accepted_any = true;
+                }
+            }
+            if !accepted_any {
+                let Some(idx) = reference_source_scc_winner(&active, &blocks) else {
+                    break;
+                };
+                remaining -= reference_accept(idx, component, &mut active, &mut winners);
+            }
+        }
+        winners.sort_by(cmp_output_order);
+        winners
+    }
+
+    fn build_composite_cascade_component(stages: usize) -> Vec<Candidate> {
+        // Keys: 0 = secret.slack_token (composite), 1 = secret.jwt (composite),
+        //       2 = ru.inn.12 (nested non-composite), 3 = card.pan (external conflict).
+        // Each stage k creates a chain overlapping the previous stage so all candidates
+        // belong to a single overlap-connected component, with reverse-priority cascade
+        // where higher-priority external conflicts defeat lower-priority composites
+        // that in turn dominate even higher-priority nested candidates.
+        let mut out = Vec::with_capacity(stages * 4);
+        for k in 0..stages {
+            let p = k * 10;
+            let conf_step = f64::from(u32::try_from(k).expect("stages fits u32")) * 0.0001;
+            out.push(cand(
+                0,
+                None,
+                ValidatorStrength::StructuralOrDictionary,
+                p,
+                p + 25,
+                0.80 - conf_step,
+            ));
+            // Nested N_k inside C_k: [p + 2, p + 5), ChecksumOrCrypto, highest confidence
+            out.push(cand(
+                2,
+                None,
+                ValidatorStrength::ChecksumOrCrypto,
+                p + 2,
+                p + 5,
+                0.999 - conf_step * 0.5,
+            ));
+            // Composite M_k overlapping N_k and bridging into stage k + 1: [p + 3, p + 18)
+            out.push(cand(
+                1,
+                None,
+                ValidatorStrength::StructuralOrDictionary,
+                p + 3,
+                p + 18,
+                0.85 - conf_step,
+            ));
+            // External conflict E_k: [p + 14, p + 22), ChecksumOrCrypto, defeats M_k and overlaps C_k;
+            // when k % 3 == 0 its confidence increases with k so later stages unlock earlier ones!
+            let e_conf = if k % 3 == 0 {
+                0.90 + conf_step * 0.5
+            } else {
+                0.70
+            };
+            let e_strength = if k % 3 == 0 {
+                ValidatorStrength::ChecksumOrCrypto
+            } else {
+                ValidatorStrength::None
+            };
+            out.push(cand(3, None, e_strength, p + 14, p + 22, e_conf));
+        }
+        // Inject a small 3-node cycle inside the component at offset 0..50
+        out.push(cand(
+            0,
+            None,
+            ValidatorStrength::StructuralOrDictionary,
+            0,
+            40,
+            0.78,
+        ));
+        out.push(cand(
+            2,
+            None,
+            ValidatorStrength::ChecksumOrCrypto,
+            10,
+            22,
+            0.985,
+        ));
+        out.push(cand(
+            3,
+            None,
+            ValidatorStrength::ChecksumOrCrypto,
+            15,
+            50,
+            0.94,
+        ));
+        out
+    }
+
+    #[test]
+    fn flushed_components_working_bytes_accounts_for_composite_buffers() {
+        let keys = ["card.pan", "secret.slack_token", "ru.inn.12"];
+        let lookup = |id: DetectorId| keys[id.as_usize()];
+
+        let mut comp_buf = vec![
+            cand(2, None, ValidatorStrength::ChecksumOrCrypto, 25, 37, 0.99),
+            cand(
+                1,
+                None,
+                ValidatorStrength::StructuralOrDictionary,
+                10,
+                45,
+                0.80,
+            ),
+            cand(0, None, ValidatorStrength::ChecksumOrCrypto, 0, 16, 0.90),
+        ];
+        let mut accepted = Vec::new();
+        let flushed_comp = resolve_closed_components_before(&mut comp_buf, &mut accepted, None, lookup);
+        let base_comp = flushed_comp
+            .drained_count
+            .saturating_add(flushed_comp.winners.len())
+            .saturating_mul(std::mem::size_of::<Candidate>())
+            .saturating_add(
+                flushed_comp
+                    .peak_accepted_spans
+                    .saturating_mul(std::mem::size_of::<(usize, usize)>()),
+            );
+        assert!(
+            flushed_comp.working_bytes() > base_comp,
+            "composite path must include extra working buffer bytes: working_bytes={}, base={}",
+            flushed_comp.working_bytes(),
+            base_comp
+        );
+
+        let mut plain_buf = vec![
+            cand(0, None, ValidatorStrength::ChecksumOrCrypto, 0, 16, 0.90),
+            cand(2, None, ValidatorStrength::ChecksumOrCrypto, 10, 22, 0.80),
+        ];
+        let flushed_plain =
+            resolve_closed_components_before(&mut plain_buf, &mut accepted, None, lookup);
+        let base_plain = flushed_plain
+            .drained_count
+            .saturating_add(flushed_plain.winners.len())
+            .saturating_mul(std::mem::size_of::<Candidate>())
+            .saturating_add(
+                flushed_plain
+                    .peak_accepted_spans
+                    .saturating_mul(std::mem::size_of::<(usize, usize)>()),
+            );
+        assert_eq!(flushed_plain.working_bytes(), base_plain);
+    }
+
+    #[test]
+    fn composite_cascade_2000_candidates_matches_reference_and_finishes_fast() {
+        let keys = ["secret.slack_token", "secret.jwt", "ru.inn.12", "card.pan"];
+        let lookup_str = |id: DetectorId| keys[id.as_usize()];
+        let lookup_opt = |id: DetectorId| keys.get(id.as_usize()).copied();
+
+        // 1. Exact parity against reference oracle on smaller slices (24, 60, 120 candidates)
+        for stages in [6usize, 15, 30] {
+            let input = build_composite_cascade_component(stages);
+            let mut sorted = input.clone();
+            sorted.sort_by(|a, b| cmp_priority(a, b, &lookup_str));
+            let first_comp = sorted
+                .iter()
+                .position(|c| c.start < c.end && is_enclosing_composite(lookup_str(c.detector_id), c.strength))
+                .expect("cascade has composites");
+            let expected = reference_resolve_component_with_composites(&sorted, first_comp, &lookup_str);
+
+            let mut accepted = Vec::new();
+            let actual = resolve_conflicts(&mut input.clone(), &mut accepted, lookup_str);
+            assert_eq!(actual, expected, "mismatch at stages={stages}");
+        }
+
+        // 2. Scale test on ~2,000 overlapping candidates in a single component
+        let large_input = build_composite_cascade_component(500);
+        assert!(large_input.len() >= 2000);
+
+        let started = std::time::Instant::now();
+        let mut accepted = Vec::new();
+        let w_all = resolve_conflicts(&mut large_input.clone(), &mut accepted, lookup_str);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(150),
+            "2000-candidate composite component took too long: {elapsed:?}"
+        );
+        assert_ne!(w_all.len(), 0);
+
+        // 3. Parity across all three resolver entry points on the 2000-candidate component
+        let mut buf = large_input.clone();
+        let flushed = resolve_closed_components_before(&mut buf, &mut accepted, None, lookup_str);
+        assert_eq!(flushed.winners, w_all);
+
+        let mut sbuf: Vec<StreamCandidate> = large_input
+            .iter()
+            .map(|c| sc(c.detector_id.0, c.field_index, c.strength, c.start as u64, c.end as u64, c.confidence))
+            .collect();
+        let sf = resolve_closed_stream_components_before(&mut sbuf, None, lookup_opt);
+        assert_eq!(sf.findings.len(), w_all.len());
+        for (finding, winner) in sf.findings.iter().zip(w_all.iter()) {
+            assert_eq!(finding.detector_id, winner.detector_id);
+            assert_eq!(finding.start, winner.start as u64);
+            assert_eq!(finding.end, winner.end as u64);
+        }
     }
 }

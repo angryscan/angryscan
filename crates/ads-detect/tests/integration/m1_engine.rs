@@ -2271,3 +2271,89 @@ fn parity_long_hyphenated_tokens_over_2048_bytes_dict_stop_and_suffix() {
             .any(|f| text[f.start..f.end] == format!("{long_false_suffix} Name"))
     );
 }
+
+#[test]
+fn exact_literal_set_fast_path_and_ws_folding_parity_with_reference_and_striped() {
+    let sk = signing_key(91);
+    let mut dicts = InMemoryDictionaryProvider::new();
+    dicts.insert_bin_table(
+        "agencies",
+        BinTable::from_entries(["ФСБ России", "Alpha Beta", "Alpha Beta Gamma"]),
+    );
+
+    let specs = [DetSpec {
+        key: "ru.exact_ls",
+        category: "pii",
+        jurisdiction: "ru",
+        pattern: "[\\p{Cyrillic}A-Za-z \t\u{00A0}\u{202F}\n]{3,64}",
+        boundary: BoundaryRule::symmetric(BoundarySpec::WordUnicode),
+        normalizer: Normalizer::UnicodeLowerCollapseWs,
+        validators: vec![],
+        recognizer: RecognizerSpec::LiteralSet {
+            dict_ref: String::from("agencies"),
+            case_insensitive: false,
+            word_stem_ru: false,
+        },
+        scoring: make_scoring(-1.0, 0.5, 2.0, 16, 16),
+    }];
+
+    let pack = build_pack(&sk, "ads.f4.exact_ls", &specs, &dicts);
+    let rust_plan = DetectionPlan::from_pack(Arc::clone(&pack), &BTreeSet::new()).unwrap();
+    let ref_plan = ReferenceEngine::new()
+        .compile_pack(pack, &BTreeSet::new())
+        .unwrap();
+    let mut rust_scratch = DetectionScratch::new(&rust_plan, ScratchBudget::default()).unwrap();
+    let mut ref_scratch = ReferenceEngine::new()
+        .new_scratch(&ref_plan, ScratchBudget::default())
+        .unwrap();
+
+    // 1. Clean ASCII/UTF-8 text without collapsible whitespace (exercises zero-copy fast path)
+    let clean_text =
+        "Сотрудник ФСБ России и Alpha Beta Gamma — без табов и двойных пробелов; фсб россии мимо.";
+    let clean_rust = scan_text(&rust_plan, &mut rust_scratch, clean_text, None).unwrap();
+    let clean_ref = ReferenceEngine::new()
+        .scan_text(&ref_plan, &mut ref_scratch, clean_text, None)
+        .unwrap();
+    assert_eq!(clean_rust, clean_ref);
+    assert_eq!(
+        clean_rust
+            .findings
+            .iter()
+            .map(|f| &clean_text[f.start..f.end])
+            .collect::<Vec<_>>(),
+        vec!["ФСБ России", "Alpha Beta Gamma"]
+    );
+    for stripe_size in [32usize, 64, 73, 128] {
+        let striped =
+            scan_text_striped(&rust_plan, &mut rust_scratch, clean_text, stripe_size, None)
+                .unwrap();
+        assert_eq!(striped, clean_rust, "clean stripe_size={stripe_size}");
+    }
+
+    // 2. Text with \t, \n, double spaces '  ', \u{00A0}, and \u{202F} (exercises folding fallback)
+    let ws_text = "Сотрудник ФСБ\u{00A0}России, потом ФСБ\tРоссии, ФСБ\nРоссии, Alpha  Beta, и Alpha\u{202F}\n\tBeta\u{00A0}Gamma.";
+    let ws_rust = scan_text(&rust_plan, &mut rust_scratch, ws_text, None).unwrap();
+    let ws_ref = ReferenceEngine::new()
+        .scan_text(&ref_plan, &mut ref_scratch, ws_text, None)
+        .unwrap();
+    assert_eq!(ws_rust, ws_ref);
+    assert_eq!(
+        ws_rust
+            .findings
+            .iter()
+            .map(|f| &ws_text[f.start..f.end])
+            .collect::<Vec<_>>(),
+        vec![
+            "ФСБ\u{00A0}России",
+            "ФСБ\tРоссии",
+            "ФСБ\nРоссии",
+            "Alpha  Beta",
+            "Alpha\u{202F}\n\tBeta\u{00A0}Gamma",
+        ]
+    );
+    for stripe_size in [32usize, 64, 73, 128] {
+        let striped =
+            scan_text_striped(&rust_plan, &mut rust_scratch, ws_text, stripe_size, None).unwrap();
+        assert_eq!(striped, ws_rust, "ws stripe_size={stripe_size}");
+    }
+}

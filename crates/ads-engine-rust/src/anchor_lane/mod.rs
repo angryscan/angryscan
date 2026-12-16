@@ -459,6 +459,9 @@ impl AnchorLane {
         if len == 0 {
             return Ok(());
         }
+        if !case_insensitive && !has_collapsible_literal_set_ws(ctx.text) {
+            return self.scan_literal_set_zero_copy(ls, scratch, ctx);
+        }
         let mut own_start = 0usize;
         while own_start < len {
             let (_, max_fold_cap) = compute_fold_chunk_bounds(scratch, ls.max_phrase_len)?;
@@ -488,6 +491,29 @@ impl AnchorLane {
             scan_res?;
 
             own_start = next_own_start;
+        }
+        Ok(())
+    }
+
+    fn scan_literal_set_zero_copy(
+        &self,
+        ls: &LiteralSetAutomaton,
+        scratch: &mut EngineScratch,
+        ctx: &ScanWindowContext<'_>,
+    ) -> Result<(), EngineError> {
+        for mat in ls.ac.find_overlapping_iter(ctx.text.as_bytes()) {
+            let abs_start = mat.start();
+            let abs_end = mat.end();
+            if abs_start < ctx.core_range.start
+                || abs_start >= ctx.core_range.end
+                || abs_start >= abs_end
+            {
+                continue;
+            }
+            for &rule_slot in &ls.pattern_to_rules[mat.pattern().as_usize()] {
+                let rule = &self.literal_set_rules[rule_slot];
+                let _ = scratch.push_validated_detector_span(rule, ctx, abs_start, abs_end)?;
+            }
         }
         Ok(())
     }
@@ -692,6 +718,25 @@ const fn is_literal_set_ws_char(ch: char) -> bool {
     matches!(ch, ' ' | '\t' | '\u{00A0}' | '\u{202F}' | '\n')
 }
 
+fn has_collapsible_literal_set_ws(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if memchr::memchr2(b'\t', b'\n', bytes).is_some()
+        || memchr::memmem::find(bytes, b"  ").is_some()
+    {
+        return true;
+    }
+    let mut pos = 0usize;
+    while let Some(offset) = memchr::memchr2(0xC2, 0xE2, &bytes[pos..]) {
+        let idx = pos + offset;
+        let tail = &bytes[idx..];
+        if tail.starts_with("\u{00A0}".as_bytes()) || tail.starts_with("\u{202F}".as_bytes()) {
+            return true;
+        }
+        pos = idx + 1;
+    }
+    false
+}
+
 fn prepare_literal_set_chunk_buf(
     scratch: &mut EngineScratch,
     text: &str,
@@ -819,4 +864,122 @@ fn walk_back_literal_set_bytes(chunk: &str, mut r: usize, mut rem: usize) -> Opt
         }
     }
     Some(r)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use ads_mask::{MaskConfig, MaskStrategy};
+    use ads_pack::{Detector, RecognizerSpec, ScoringConfig};
+    use ads_pattern::{BoundaryRule, BoundarySpec, PatternSpec};
+    use ads_types::{DetectorId, NORMALIZER_VERSION_V1, Normalizer, Severity};
+    use ads_validate::{BinTable, InMemoryDictionaryProvider};
+    use semver::Version;
+
+    use crate::{ADS_SCRATCH_MIN_BYTES, EngineProgram, EngineScratch, RuleInput, ScanWindowContext};
+
+    fn make_ls_detector(id: u16, key: &str, pattern: &str, case_insensitive: bool) -> Detector {
+        Detector {
+            id: DetectorId(id),
+            key: key.to_owned(),
+            version: Version::new(1, 0, 0),
+            severity: Severity::High,
+            category: String::from("test"),
+            jurisdiction: String::from("global"),
+            tags: Vec::new(),
+            pattern: PatternSpec::parse(pattern, &[] as &[&str], None).expect("valid pattern"),
+            capabilities_required: Vec::new(),
+            boundary: BoundaryRule::symmetric(BoundarySpec::WordUnicode),
+            normalizer: Normalizer::Raw,
+            normalizer_version: NORMALIZER_VERSION_V1,
+            validators: Vec::new(),
+            recognizer: RecognizerSpec::LiteralSet {
+                dict_ref: String::from("phrases"),
+                case_insensitive,
+                word_stem_ru: false,
+            },
+            scoring: ScoringConfig {
+                prior: 0.0,
+                report_threshold: 0.5,
+                pattern_llr: 1.0,
+                field_weights: BTreeMap::new(),
+                context_weights: BTreeMap::new(),
+                left_ctx: 0,
+                right_ctx: 0,
+                full_cell_llr: 0.0,
+                field_token_weights: BTreeMap::new(),
+                peer_detector_weights: BTreeMap::new(),
+                high_recall_threshold: None,
+                external_llr_weight: 1.0,
+            },
+            mask_default: MaskConfig {
+                strategy: MaskStrategy::Redact,
+                keep_first: 0,
+                keep_last: 0,
+                mask_char: '*',
+            },
+        }
+    }
+
+    #[test]
+    fn exact_literal_set_zero_copy_skips_folded_buf_on_clean_text() {
+        let mut dicts = InMemoryDictionaryProvider::new();
+        dicts.insert_bin_table("phrases", BinTable::from_entries(["ФСБ России", "Alpha Beta"]));
+        let det = make_ls_detector(
+            0,
+            "sec.exact",
+            "[\\p{Cyrillic}A-Za-z \t\u{00A0}\u{202F}\n]{3,64}",
+            false,
+        );
+        let rules = [RuleInput {
+            detector: &det,
+            dictionaries: &dicts,
+        }];
+        let program = EngineProgram::compile(&rules, &[]).expect("compile");
+        let mut scratch = EngineScratch::new(&program, ADS_SCRATCH_MIN_BYTES).expect("scratch");
+
+        let clean_text = "Сотрудник ФСБ России и Alpha Beta на связи, а фсб россии мимо — «ok».";
+        let spans = program
+            .scan_window(
+                &mut scratch,
+                &ScanWindowContext {
+                    text: clean_text,
+                    core_range: 0..clean_text.len(),
+                    is_bof: true,
+                    is_eof: true,
+                    is_cell: false,
+                },
+            )
+            .expect("scan");
+        let matched: Vec<&str> = spans.iter().map(|s| &clean_text[s.start..s.end]).collect();
+        assert_eq!(matched, vec!["ФСБ России", "Alpha Beta"]);
+        assert_eq!(
+            scratch.folded_buf.capacity(),
+            0,
+            "zero-copy exact_literal_set fast path must not allocate or fill scratch.folded_buf"
+        );
+        assert_eq!(scratch.folded_buf.len(), 0);
+
+        // Core-range slicing check: match starting before core_range.start or at/after core_range.end is skipped.
+        let alpha_start = clean_text.find("Alpha Beta").unwrap();
+        let sub_spans = program
+            .scan_window(
+                &mut scratch,
+                &ScanWindowContext {
+                    text: clean_text,
+                    core_range: alpha_start..clean_text.len(),
+                    is_bof: false,
+                    is_eof: true,
+                    is_cell: false,
+                },
+            )
+            .expect("scan core_range");
+        let sub_matched: Vec<&str> = sub_spans
+            .iter()
+            .map(|s| &clean_text[s.start..s.end])
+            .collect();
+        assert_eq!(sub_matched, vec!["Alpha Beta"]);
+        assert_eq!(scratch.folded_buf.capacity(), 0);
+    }
 }
