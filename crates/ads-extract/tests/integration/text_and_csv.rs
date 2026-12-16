@@ -1160,25 +1160,30 @@ fn cp1251_csv_decodes_cyrillic_headers_and_values_without_0x1a_and_skips_utf16_i
         }
     }
 
-    // UTF-16LE `.csv` must return ProbeMatch::None from CsvExtractor so TextExtractor handles it.
+    // UTF-16LE `.csv` must route through CsvExtractor with exact OffsetMap and record fields.
     let utf16_csv = encode_utf16("ФИО;Карта\r\nИванов;4111222233334444\r\n", false, true);
     let utf16_info = ProbeInfo::new(&utf16_csv).with_extension("csv");
-    assert_eq!(CsvExtractor::new().probe(&utf16_info), ProbeMatch::None);
+    assert_eq!(CsvExtractor::new().probe(&utf16_info), ProbeMatch::Magic);
     let mut utf16_sink = CapturingSink::default();
     let mut utf16_input = ExtractInput::from_slice(&utf16_csv);
     let utf16_out = registry
         .extract_with_escalation(&utf16_info, &mut utf16_input, &ctx, &mut utf16_sink)
         .unwrap();
-    assert!(matches!(
+    assert_eq!(
         utf16_out,
         ExtractRouteOutcome::Completed {
-            ref extractor_id,
-            ..
-        } if extractor_id == "builtin.text"
-    ));
-    let full_utf16: String = utf16_sink.chunks.iter().map(|(t, ..)| t.as_str()).collect();
-    assert!(full_utf16.contains("Иванов"));
-    assert!(full_utf16.contains("4111222233334444"));
+            extractor_id: String::from("builtin.csv"),
+            format: String::from("csv"),
+            tier: ExtractorTier::BuiltinStandard,
+            estimated: false,
+            encoding: Some(String::from("UTF-16LE")),
+        }
+    );
+    assert_eq!(utf16_sink.records.len(), 1);
+    assert_eq!(utf16_sink.records[0][0].name, "ФИО");
+    assert_eq!(utf16_sink.records[0][0].value, "Иванов");
+    assert_eq!(utf16_sink.records[0][1].name, "Карта");
+    assert_eq!(utf16_sink.records[0][1].value, "4111222233334444");
 }
 
 #[test]
@@ -1596,4 +1601,349 @@ fn csv_probe_skips_source_code_and_config_extensions_preserving_first_line() {
             "first line {first_line:?} missing in {file_name}: {combined:?}"
         );
     }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn headerless_csv_emits_row0_without_synthetic_col_names_across_all_paths() {
+    let csv = concat!(
+        "112-233-445 95,alice@example.com,+7 916 123 45 67\n",
+        "\"998-877-665 \"\"44\"\"\",bob@example.org,4111222233334444\n",
+        "223-344-556 12,carol@example.net,+7 903 555 11 22\n",
+    );
+    let bytes = csv.as_bytes();
+    let registry = ExtractorRegistry::with_builtin_extractors();
+    let ctx = ExtractContext::new(test_governor());
+
+    // 1. Sequential, RandomAccess slice, FastScan, and Speculative Striped must all emit row 0 with name=""
+    for mode in 0..4 {
+        let mut sink = CapturingSink::default();
+        let info = ProbeInfo::new(bytes)
+            .with_file_name("headerless.csv")
+            .with_total_len(bytes.len() as u64);
+
+        let outcome = match mode {
+            0 => {
+                let mut cursor = Cursor::new(bytes);
+                let mut input =
+                    ExtractInput::from_sequential(&mut cursor, Some(bytes.len() as u64));
+                registry
+                    .extract_with_escalation(&info, &mut input, &ctx, &mut sink)
+                    .unwrap()
+            }
+            1 => {
+                let mut input = ExtractInput::from_slice(bytes);
+                registry
+                    .extract_with_escalation(&info, &mut input, &ctx, &mut sink)
+                    .unwrap()
+            }
+            2 => {
+                let mut fast_reg = ExtractorRegistry::new();
+                fast_reg.register(Arc::new(CsvExtractor::with_striping_config(64, 64)));
+                let fast_ctx = ExtractContext::new(test_governor()).with_read_plan(
+                    ReadPlan::FastScan {
+                        num_windows: 1,
+                        window_size: 4096,
+                        seed: 0,
+                    },
+                );
+                // Force FastScan path on RandomAccessSource larger than 4096 bytes.
+                let mut padded = bytes.to_vec();
+                while padded.len() < 8192 {
+                    padded.extend_from_slice(b"334-455-667 88,pad@example.org,+7 900 111 22 33\n");
+                }
+                let padded_info = ProbeInfo::new(&padded)
+                    .with_file_name("headerless.csv")
+                    .with_total_len(padded.len() as u64);
+                let mut input =
+                    ExtractInput::from_random_access(Arc::new(SharedBytesSource(padded.clone())));
+                fast_reg
+                    .extract_with_escalation(&padded_info, &mut input, &fast_ctx, &mut sink)
+                    .unwrap()
+            }
+            _ => {
+                let mut stripe_reg = ExtractorRegistry::new();
+                stripe_reg.register(Arc::new(CsvExtractor::with_striping_config(32, 32)));
+                let mut input =
+                    ExtractInput::from_random_access(Arc::new(SharedBytesSource(bytes.to_vec())));
+                stripe_reg
+                    .extract_with_escalation(&info, &mut input, &ctx, &mut sink)
+                    .unwrap()
+            }
+        };
+
+        assert!(outcome.is_completed(), "mode {mode} failed: {outcome:?}");
+        assert!(
+            sink.records.len() >= 3,
+            "mode {mode}: expected >= 3 rows (row 0 must not be swallowed), got {}",
+            sink.records.len()
+        );
+        // Row 0
+        assert_eq!(sink.records[0][0].name, "");
+        assert_eq!(sink.records[0][0].value, "112-233-445 95");
+        assert_eq!(sink.records[0][1].name, "");
+        assert_eq!(sink.records[0][1].value, "alice@example.com");
+        assert_eq!(sink.records[0][2].name, "");
+        assert_eq!(sink.records[0][2].value, "+7 916 123 45 67");
+        if let LocatorSegment::FileByteRange { start, end } = sink.records[0][0].locator_segments[0]
+        {
+            let s = usize::try_from(start).unwrap();
+            let e = usize::try_from(end).unwrap();
+            assert_eq!(&bytes[s..e], b"112-233-445 95");
+        } else {
+            panic!("expected FileByteRange for row 0 cell 0");
+        }
+        // Row 1 (must also have name = "", and ""-quoted cell must have row = 1)
+        assert_eq!(sink.records[1][0].name, "");
+        assert_eq!(sink.records[1][0].value, "998-877-665 \"44\"");
+        assert_eq!(
+            sink.records[1][0].locator_segments[0],
+            LocatorSegment::SpreadsheetCell {
+                sheet: String::from("csv"),
+                row: 1,
+                col: 0,
+            }
+        );
+        // Row 2
+        assert_eq!(sink.records[2][0].name, "");
+        assert_eq!(sink.records[2][0].value, "223-344-556 12");
+    }
+
+    // 2. Quoted ""-cell in row 0 must carry row=0 in SpreadsheetCell
+    let quoted_row0 = b"\"112-233-445 \"\"95\"\"\",alice@example.com\n";
+    let mut q_sink = CapturingSink::default();
+    let q_info = ProbeInfo::new(quoted_row0)
+        .with_file_name("q0.csv")
+        .with_total_len(quoted_row0.len() as u64);
+    let mut q_input = ExtractInput::from_slice(quoted_row0);
+    registry
+        .extract_with_escalation(&q_info, &mut q_input, &ctx, &mut q_sink)
+        .unwrap();
+    assert_eq!(q_sink.records.len(), 1);
+    assert_eq!(q_sink.records[0][0].name, "");
+    assert_eq!(
+        q_sink.records[0][0].locator_segments[0],
+        LocatorSegment::SpreadsheetCell {
+            sheet: String::from("csv"),
+            row: 0,
+            col: 0,
+        }
+    );
+}
+
+#[test]
+fn csv_prefer_tsv_handles_tsv_tab_and_mime_with_commas_in_cells() {
+    let tsv_content = b"a, b\tc, d\n1, 2\t3, 4\nalice, x@y.ru\tbob, z@w.ru\n";
+    let registry = ExtractorRegistry::with_builtin_extractors();
+    let ctx = ExtractContext::new(test_governor());
+
+    for (label, info) in [
+        (
+            "ext_tsv",
+            ProbeInfo::new(tsv_content)
+                .with_file_name("data.TSV")
+                .with_total_len(tsv_content.len() as u64),
+        ),
+        (
+            "ext_tab",
+            ProbeInfo::new(tsv_content)
+                .with_file_name("data.TAB")
+                .with_total_len(tsv_content.len() as u64),
+        ),
+        (
+            "mime_tsv",
+            ProbeInfo::new(tsv_content)
+                .with_mime_hint("Text/Tab-Separated-Values; charset=utf-8")
+                .with_total_len(tsv_content.len() as u64),
+        ),
+    ] {
+        assert!(
+            CsvExtractor::new().probe(&info).is_match(),
+            "probe failed for {label}"
+        );
+        // Sequential and RandomAccess must both split by tab (2 cols), not comma (3 cols)
+        for is_seq in [false, true] {
+            let mut sink = CapturingSink::default();
+            let mut cursor = Cursor::new(tsv_content);
+            let mut input = if is_seq {
+                ExtractInput::from_sequential(&mut cursor, Some(tsv_content.len() as u64))
+            } else {
+                ExtractInput::from_slice(tsv_content)
+            };
+            let out = registry
+                .extract_with_escalation(&info, &mut input, &ctx, &mut sink)
+                .unwrap();
+            assert!(out.is_completed(), "{label} seq={is_seq}: {out:?}");
+            assert_eq!(sink.records.len(), 2, "{label} seq={is_seq}");
+            assert_eq!(sink.records[0].len(), 2, "{label} seq={is_seq}");
+            assert_eq!(sink.records[0][0].name, "a, b", "{label} seq={is_seq}");
+            assert_eq!(sink.records[0][0].value, "1, 2", "{label} seq={is_seq}");
+            assert_eq!(sink.records[0][1].name, "c, d", "{label} seq={is_seq}");
+            assert_eq!(sink.records[0][1].value, "3, 4", "{label} seq={is_seq}");
+        }
+    }
+}
+
+#[test]
+fn utf16le_and_utf16be_csv_with_header_and_headerless_preserve_offset_map_across_modes() {
+    let registry = ExtractorRegistry::with_builtin_extractors();
+    let ctx = ExtractContext::new(test_governor());
+
+    let headered_text = "Имя,Карта\r\nАлиса,4111222233334444\r\nБоб,4276000011112222\r\n";
+    let headerless_text = "112-233-445 95,alice@example.com\r\n223-344-556 12,bob@example.org\r\n";
+
+    for (big_endian, with_bom, enc_name) in [
+        (false, true, "UTF-16LE"),
+        (true, true, "UTF-16BE"),
+        (false, false, "UTF-16LE"),
+    ] {
+        let raw_hdr = encode_utf16(headered_text, big_endian, with_bom);
+        let info_hdr = ProbeInfo::new(&raw_hdr)
+            .with_file_name("u16.csv")
+            .with_total_len(raw_hdr.len() as u64);
+        assert_eq!(CsvExtractor::new().probe(&info_hdr), ProbeMatch::Magic);
+
+        for mode in 0..3 {
+            let mut sink = CapturingSink::default();
+            let mut cursor = Cursor::new(raw_hdr.as_slice());
+            let mut input = match mode {
+                0 => ExtractInput::from_slice(&raw_hdr),
+                1 => ExtractInput::from_sequential(&mut cursor, Some(raw_hdr.len() as u64)),
+                _ => ExtractInput::from_random_access(Arc::new(SharedBytesSource(raw_hdr.clone()))),
+            };
+            let out = if mode == 2 {
+                let mut stripe_reg = ExtractorRegistry::new();
+                stripe_reg.register(Arc::new(CsvExtractor::with_striping_config(16, 16)));
+                stripe_reg
+                    .extract_with_escalation(&info_hdr, &mut input, &ctx, &mut sink)
+                    .unwrap()
+            } else {
+                registry
+                    .extract_with_escalation(&info_hdr, &mut input, &ctx, &mut sink)
+                    .unwrap()
+            };
+            assert_eq!(
+                out,
+                ExtractRouteOutcome::Completed {
+                    extractor_id: String::from("builtin.csv"),
+                    format: String::from("csv"),
+                    tier: ExtractorTier::BuiltinStandard,
+                    estimated: false,
+                    encoding: Some(enc_name.to_string()),
+                }
+            );
+            assert_eq!(sink.records.len(), 2);
+            assert_eq!(sink.records[0][1].name, "Карта");
+            assert_eq!(sink.records[0][1].value, "4111222233334444");
+            let map = sink.records[0][1]
+                .offset_map
+                .as_ref()
+                .expect("UTF-16 CSV field must carry OffsetMap");
+            let (raw_s, raw_e) = map.map_utf8_span_to_raw(0, "4111222233334444".len());
+            let rs = usize::try_from(raw_s).unwrap();
+            let re = usize::try_from(raw_e).unwrap();
+            let decoded_slice = &raw_hdr[rs..re];
+            assert_eq!(
+                decoded_slice,
+                encode_utf16("4111222233334444", big_endian, false).as_slice()
+            );
+        }
+
+        // Headerless UTF-16 + FastScan
+        let mut padded_text = String::from(headerless_text);
+        while padded_text.len() < 4096 {
+            padded_text.push_str("334-455-667 88,pad@example.org\r\n");
+        }
+        let raw_hl = encode_utf16(&padded_text, big_endian, with_bom);
+        let hl_info = ProbeInfo::new(&raw_hl)
+            .with_file_name("hl_u16.csv")
+            .with_total_len(raw_hl.len() as u64);
+        let mut hl_sink = CapturingSink::default();
+        let fast_ctx = ExtractContext::new(test_governor()).with_read_plan(ReadPlan::FastScan {
+            num_windows: 2,
+            window_size: 512,
+            seed: 0,
+        });
+        let mut hl_input = ExtractInput::from_random_access(Arc::new(SharedBytesSource(raw_hl.clone())));
+        let hl_out = registry
+            .extract_with_escalation(&hl_info, &mut hl_input, &fast_ctx, &mut hl_sink)
+            .unwrap();
+        assert!(hl_out.is_completed());
+        assert_ne!(hl_sink.records.len(), 0);
+        assert_eq!(hl_sink.records[0][0].name, "");
+        assert_eq!(hl_sink.records[0][0].value, "112-233-445 95");
+        let map0 = hl_sink.records[0][0]
+            .offset_map
+            .as_ref()
+            .expect("headerless UTF-16 field must carry OffsetMap");
+        let (rs, re) = map0.map_utf8_span_to_raw(0, "112-233-445 95".len());
+        let hl_start = usize::try_from(rs).unwrap();
+        let hl_end = usize::try_from(re).unwrap();
+        assert_eq!(
+            &raw_hl[hl_start..hl_end],
+            encode_utf16("112-233-445 95", big_endian, false).as_slice()
+        );
+    }
+}
+
+#[test]
+fn sequential_utf16le_flushes_raw_tail_on_stream_eof_and_fast_scan_cap() {
+    let registry = ExtractorRegistry::with_builtin_extractors();
+    let ctx = ExtractContext::new(test_governor());
+
+    // Construct an exact 8192-byte (`PROBE_HEAD_MAX_BYTES`) UTF-16LE BOM stream whose final
+    // 2 bytes at 8190..8192 are an unpaired high surrogate (0xD83D).
+    // With `known_len = None`, `read_up_to(8192)` returns `stream_eof = false`, holding the
+    // high surrogate in `raw_tail`, then `read_chunk` returns 0 (`stream_eof = true`).
+    let mut raw = vec![0xFFu8, 0xFE];
+    let header_and_row = "id,val\n1,";
+    for u in header_and_row.encode_utf16() {
+        raw.extend_from_slice(&u.to_le_bytes());
+    }
+    while raw.len() < 8190 {
+        raw.extend_from_slice(&u16::from(b'a').to_le_bytes());
+    }
+    assert_eq!(raw.len(), 8190);
+    raw.extend_from_slice(&0xD83Du16.to_le_bytes());
+    assert_eq!(raw.len(), 8192);
+
+    let info = ProbeInfo::new(&raw).with_file_name("tail_surrogate.csv");
+    let mut cursor = Cursor::new(raw.as_slice());
+    let mut input = ExtractInput::from_sequential(&mut cursor, None);
+    let mut sink = CapturingSink::default();
+    let out = registry
+        .extract_with_escalation(&info, &mut input, &ctx, &mut sink)
+        .unwrap();
+    assert!(out.is_completed());
+    assert_eq!(sink.records.len(), 1);
+    assert!(
+        sink.records[0][1].value.ends_with('\u{FFFD}'),
+        "trailing held-back high surrogate must be flushed as U+FFFD at EOF"
+    );
+    let total_progressed: u64 = sink.progress.iter().map(|(b, _)| *b).sum();
+    assert_eq!(
+        total_progressed, 8192,
+        "all 8192 raw bytes including raw_tail must be accounted in progress"
+    );
+
+    // Also verify FastScan byte_cap == 8192 (`allowed == 0` -> `hit_cap = true`) flushes raw_tail.
+    let mut extended = raw.clone();
+    extended.extend_from_slice(&0xDC00u16.to_le_bytes());
+    let fast_ctx = ExtractContext::new(test_governor()).with_read_plan(ReadPlan::FastScan {
+        num_windows: 1,
+        window_size: 8192,
+        seed: 0,
+    });
+    let mut fast_cursor = Cursor::new(extended.as_slice());
+    let mut fast_input =
+        ExtractInput::from_sequential(&mut fast_cursor, Some(extended.len() as u64));
+    let mut fast_sink = CapturingSink::default();
+    let fast_out = registry
+        .extract_with_escalation(&info, &mut fast_input, &fast_ctx, &mut fast_sink)
+        .unwrap();
+    assert!(fast_out.is_completed());
+    assert_eq!(fast_sink.records.len(), 1);
+    assert!(fast_sink.records[0][1].value.ends_with('\u{FFFD}'));
+    let fast_progressed: u64 = fast_sink.progress.iter().map(|(b, _)| *b).sum();
+    assert_eq!(fast_progressed, 8192);
 }

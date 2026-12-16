@@ -2770,3 +2770,238 @@ fn gate6_f3_pdf_archive_entry_delegate_enforces_quota_and_releases_admission_bef
         "root admission permit must be held while %PDF- delegate executes"
     );
 }
+
+#[test]
+fn headerless_csv_xlsx_ods_and_tab_resolve_without_header_leakage_and_utf16_csv_reveals() {
+    let dir = tempdir().unwrap();
+    let plan = build_test_plan();
+    let key = LedgerMasterKey::from_bytes([0x55u8; 32]);
+    let service = make_service(&plan);
+
+    // 1. Headerless CSV (SNILS + email + ""-quoted cell in row 0) -> header_line = None, column_name = None
+    let hl_csv = b"112-233-445 95,alice@example.com,\"\"\"VIP\"\" 4276-3800-1234-5679\"\n223-344-556 12,bob@example.org,clean\n";
+    let hl_csv_path = dir.path().join("hl.csv");
+    fs::write(&hl_csv_path, hl_csv).unwrap();
+    let csv_findings = scan_bytes_to_findings(&plan, &key, "hl.csv", hl_csv);
+    assert!(
+        csv_findings.iter().any(|f| f.matched_text == "112-233-445 95"),
+        "row 0 SNILS must be scanned: {:?}",
+        csv_findings.iter().map(|f| &f.matched_text).collect::<Vec<_>>()
+    );
+    assert!(
+        csv_findings
+            .iter()
+            .any(|f| f.matched_text == "4276-3800-1234-5679"),
+        "row 0 quoted card must be scanned"
+    );
+    for finding in &csv_findings {
+        let (_snip, raw, meta) =
+            assert_context_verified(&service, &key, &hl_csv_path, finding, ContextDisplayMode::Raw);
+        assert_eq!(raw.as_deref(), Some(finding.matched_text.as_str()));
+        assert_eq!(meta.format.as_deref(), Some("csv"));
+        assert_eq!(
+            meta.header_line, None,
+            "headerless CSV must NOT leak row 0 into header_line"
+        );
+        assert_eq!(
+            meta.column_name, None,
+            "headerless CSV must have column_name = None"
+        );
+    }
+
+    // 2. `.tab` with commas inside cells -> split on `\t`, col = 1
+    let tab_bytes = b"full, name\tcard, num\n\"Alice, A\"\t4276-3800-1234-5679\n";
+    let tab_path = dir.path().join("data.tab");
+    fs::write(&tab_path, tab_bytes).unwrap();
+    let tab_findings = scan_bytes_to_findings(&plan, &key, "data.tab", tab_bytes);
+    let tab_card = tab_findings
+        .iter()
+        .find(|f| f.detector_key == "global.payment.card")
+        .expect("card in .tab");
+    let (_snip, raw, meta) =
+        assert_context_verified(&service, &key, &tab_path, tab_card, ContextDisplayMode::Raw);
+    assert_eq!(raw.as_deref(), Some("4276-3800-1234-5679"));
+    assert_eq!(meta.col, Some(1));
+    assert_eq!(meta.column_name.as_deref(), Some("card, num"));
+
+    // 3. Headerless XLSX with SharedString row 1 (SST resolved BEFORE looks_like_header_row)
+    let hl_sst = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>112-233-445 95</t></si><si><t>4276-3800-1234-5679</t></si><si><t>alice@example.com</t></si></sst>"#;
+    let workbook = br#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+    let rels = br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#;
+    let hl_sheet = br#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+        <row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>
+        <row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2"><v>42</v></c></row>
+    </sheetData></worksheet>"#;
+    let hl_xlsx = build_zip(&[
+        ("[Content_Types].xml", b"<Types/>", 8),
+        ("xl/workbook.xml", workbook, 8),
+        ("xl/_rels/workbook.xml.rels", rels, 8),
+        ("xl/sharedStrings.xml", hl_sst, 8),
+        ("xl/worksheets/sheet1.xml", hl_sheet, 8),
+    ]);
+    let hl_xlsx_path = dir.path().join("hl.xlsx");
+    fs::write(&hl_xlsx_path, &hl_xlsx).unwrap();
+    let xlsx_findings = scan_bytes_to_findings(&plan, &key, "hl.xlsx", &hl_xlsx);
+    assert_eq!(xlsx_findings.len(), 3, "expected row 1 + row 2 findings");
+    for finding in &xlsx_findings {
+        let (_snip, raw, meta) = assert_context_verified(
+            &service,
+            &key,
+            &hl_xlsx_path,
+            finding,
+            ContextDisplayMode::Raw,
+        );
+        assert_eq!(raw.as_deref(), Some(finding.matched_text.as_str()));
+        assert_eq!(meta.format.as_deref(), Some("xlsx"));
+        assert_eq!(
+            meta.column_name, None,
+            "headerless XLSX must have column_name = None (no row 1 SST leak)"
+        );
+    }
+
+    // 4. Headerless ODS (row 1 SNILS + card)
+    let hl_ods_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+  <office:body><office:spreadsheet>
+    <table:table table:name="Data">
+      <table:table-row>
+        <table:table-cell><text:p>112-233-445 95</text:p></table:table-cell>
+        <table:table-cell><text:p>4276-3800-1234-5679</text:p></table:table-cell>
+      </table:table-row>
+      <table:table-row>
+        <table:table-cell><text:p>bob@example.org</text:p></table:table-cell>
+        <table:table-cell><text:p>clean</text:p></table:table-cell>
+      </table:table-row>
+    </table:table>
+  </office:spreadsheet></office:body>
+</office:document-content>"#;
+    let hl_ods = build_zip(&[
+        (
+            "mimetype",
+            b"application/vnd.oasis.opendocument.spreadsheet",
+            0,
+        ),
+        ("content.xml", hl_ods_xml, 8),
+    ]);
+    let hl_ods_path = dir.path().join("hl.ods");
+    fs::write(&hl_ods_path, &hl_ods).unwrap();
+    let ods_findings = scan_bytes_to_findings(&plan, &key, "hl.ods", &hl_ods);
+    assert_eq!(ods_findings.len(), 3, "expected row 1 + row 2 findings");
+    for finding in &ods_findings {
+        let (_snip, raw, meta) = assert_context_verified(
+            &service,
+            &key,
+            &hl_ods_path,
+            finding,
+            ContextDisplayMode::Raw,
+        );
+        assert_eq!(raw.as_deref(), Some(finding.matched_text.as_str()));
+        assert_eq!(meta.format.as_deref(), Some("ods"));
+        assert_eq!(
+            meta.column_name, None,
+            "headerless ODS must have column_name = None"
+        );
+    }
+
+    // 5. Headerless UTF-16LE CSV -> exact OffsetMap + OnDemandReveal with header_line = None
+    let u16_hl_text = "112-233-445 95,4276-3800-1234-5679\r\nbob@example.org,clean\r\n";
+    let mut u16_hl = vec![0xFFu8, 0xFE];
+    for u in u16_hl_text.encode_utf16() {
+        u16_hl.extend_from_slice(&u.to_le_bytes());
+    }
+    let u16_hl_path = dir.path().join("hl_u16.csv");
+    fs::write(&u16_hl_path, &u16_hl).unwrap();
+    let u16_findings = scan_bytes_to_findings(&plan, &key, "hl_u16.csv", &u16_hl);
+    assert_eq!(u16_findings.len(), 3);
+    for finding in &u16_findings {
+        let (_snip, raw, meta) = assert_context_verified(
+            &service,
+            &key,
+            &u16_hl_path,
+            finding,
+            ContextDisplayMode::Raw,
+        );
+        assert_eq!(raw.as_deref(), Some(finding.matched_text.as_str()));
+        assert_eq!(meta.header_line, None);
+        assert_eq!(meta.column_name, None);
+    }
+}
+
+#[test]
+fn utf16le_escaped_cell_over_half_mib_and_wide_xlsx_sst_row1_resolve_cleanly() {
+    let dir = tempdir().unwrap();
+    let plan = build_test_plan();
+    let key = LedgerMasterKey::from_bytes([0x56u8; 32]);
+    let service = make_service(&plan);
+
+    // 1. F3: UTF-16LE CSV with ""-escaped cell whose UTF-8 content is ~600 KiB (~1.2 MiB raw UTF-16 > 1 MiB + 64)
+    let card = "4276-3800-1234-5679";
+    let pad = "A".repeat(600 * 1024);
+    let csv_text = format!("name,note\r\nAlice,\"\"\"VIP\"\" {card} {pad}\"\r\n");
+    let mut csv_u16 = vec![0xFFu8, 0xFE];
+    for u in csv_text.encode_utf16() {
+        csv_u16.extend_from_slice(&u.to_le_bytes());
+    }
+    let csv_path = dir.path().join("wide_cell_u16.csv");
+    fs::write(&csv_path, &csv_u16).unwrap();
+    let csv_findings = scan_bytes_to_findings(&plan, &key, "wide_cell_u16.csv", &csv_u16);
+    let card_finding = csv_findings
+        .iter()
+        .find(|f| f.detector_key == "global.payment.card")
+        .expect("card inside >512KiB UTF-16LE quoted cell");
+    let (_snip, raw, meta) = assert_context_verified(
+        &service,
+        &key,
+        &csv_path,
+        card_finding,
+        ContextDisplayMode::Raw,
+    );
+    assert_eq!(raw.as_deref(), Some(card));
+    assert_eq!(meta.column_name.as_deref(), Some("note"));
+
+    // 2. F1: XLSX with 2000 row-1 SharedString cells referencing the same large SST[0]
+    let large_label = format!("Col_{}", "X".repeat(8 * 1024));
+    let sst_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>{large_label}</t></si><si><t>{card}</t></si></sst>"#
+    );
+    let workbook = br#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+    let rels = br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#;
+    let mut row1_cells = String::new();
+    for c in 1..=2000 {
+        use std::fmt::Write as _;
+        let _ = write!(row1_cells, r#"<c r="{}1" t="s"><v>0</v></c>"#, col_to_a1(c));
+    }
+    let sheet_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1">{row1_cells}</row><row r="2"><c r="A2" t="s"><v>1</v></c></row></sheetData></worksheet>"#
+    );
+    let xlsx = build_zip(&[
+        ("[Content_Types].xml", b"<Types/>", 8),
+        ("xl/workbook.xml", workbook, 8),
+        ("xl/_rels/workbook.xml.rels", rels, 8),
+        ("xl/sharedStrings.xml", sst_xml.as_bytes(), 8),
+        ("xl/worksheets/sheet1.xml", sheet_xml.as_bytes(), 8),
+    ]);
+    let xlsx_path = dir.path().join("wide_sst.xlsx");
+    fs::write(&xlsx_path, &xlsx).unwrap();
+    let xlsx_findings = scan_bytes_to_findings(&plan, &key, "wide_sst.xlsx", &xlsx);
+    assert_eq!(xlsx_findings.len(), 1);
+    let (_snip, x_raw, x_meta) = assert_context_verified(
+        &service,
+        &key,
+        &xlsx_path,
+        &xlsx_findings[0],
+        ContextDisplayMode::Raw,
+    );
+    assert_eq!(x_raw.as_deref(), Some(card));
+    assert_eq!(x_meta.column_name, None);
+}
+
+fn col_to_a1(mut col: u32) -> String {
+    let mut chars = Vec::new();
+    while col > 0 {
+        let rem = ((col - 1) % 26) as u8;
+        chars.push((b'A' + rem) as char);
+        col = (col - 1) / 26;
+    }
+    chars.into_iter().rev().collect()
+}

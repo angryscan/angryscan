@@ -392,7 +392,7 @@ fn is_top_level_byte_range_format(path: &Path) -> bool {
     };
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "csv" | "tsv" | "html" | "htm" | "xhtml"
+        "csv" | "tsv" | "tab" | "html" | "htm" | "xhtml"
     )
 }
 

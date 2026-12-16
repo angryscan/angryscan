@@ -29,6 +29,7 @@ use crate::office::{
     resolve_xml_text_event, select_fast_scan_indices,
 };
 use crate::source::{ExtractInput, ProbeInfo};
+use crate::structured::looks_like_header_row;
 use crate::zip::{ZipArchive, ZipEntryMeta};
 
 const XLSX_EXTENSIONS: &[&str] = &["xlsx", "xlsm", "xltx", "xltm"];
@@ -1635,12 +1636,18 @@ where
     Ok(SheetExtractOutcome::Done { truncated })
 }
 
+enum HeaderRowStatus {
+    Unchecked,
+    HasHeaders,
+    Headerless,
+}
+
 struct XlsxSheetState<'a> {
     sheet: &'a SheetTarget,
     sst: &'a SharedStringTable,
     xml_depth: usize,
     headers: HashMap<u32, String>,
-    has_headers: bool,
+    header_status: HeaderRowStatus,
     in_row: bool,
     cur_row: u32,
     row_cells: Vec<(u32, String)>,
@@ -1661,7 +1668,7 @@ impl<'a> XlsxSheetState<'a> {
             sst,
             xml_depth: 0,
             headers: HashMap::new(),
-            has_headers: false,
+            header_status: HeaderRowStatus::Unchecked,
             in_row: false,
             cur_row: 0,
             row_cells: Vec::new(),
@@ -1724,7 +1731,7 @@ impl<'a> XlsxSheetState<'a> {
         }
         match start.local_name().as_ref() {
             b"row" => {
-                if byte_cap.is_some_and(|cap| self.has_headers && pos >= cap) {
+                if byte_cap.is_some_and(|cap| !matches!(self.header_status, HeaderRowStatus::Unchecked) && pos >= cap) {
                     return Ok(true);
                 }
                 self.in_row = true;
@@ -1775,7 +1782,7 @@ impl<'a> XlsxSheetState<'a> {
     ) -> Result<bool, ExtractError> {
         let local = empty.local_name();
         if local.as_ref() == b"row" {
-            if byte_cap.is_some_and(|cap| self.has_headers && pos >= cap) {
+            if byte_cap.is_some_and(|cap| !matches!(self.header_status, HeaderRowStatus::Unchecked) && pos >= cap) {
                 return Ok(true);
             }
             self.cur_row =
@@ -1835,38 +1842,47 @@ impl<'a> XlsxSheetState<'a> {
                 if self.row_cells.is_empty() {
                     return Ok(());
                 }
-                if self.has_headers {
-                    let mut fields = Vec::with_capacity(self.row_cells.len());
-                    let row_num = self.cell_row.max(self.cur_row);
-                    for (col, val) in self.row_cells.drain(..) {
-                        let field_name = self
-                            .headers
+                if matches!(self.header_status, HeaderRowStatus::Unchecked) {
+                    let cell_strs: Vec<&str> =
+                        self.row_cells.iter().map(|(_, v)| v.as_str()).collect();
+                    if looks_like_header_row(&cell_strs) {
+                        self.header_status = HeaderRowStatus::HasHeaders;
+                        for (col, val) in self.row_cells.drain(..) {
+                            self.headers.insert(col, val);
+                        }
+                        return Ok(());
+                    }
+                    self.header_status = HeaderRowStatus::Headerless;
+                }
+                let has_headers = matches!(self.header_status, HeaderRowStatus::HasHeaders);
+                let mut fields = Vec::with_capacity(self.row_cells.len());
+                let row_num = self.cell_row.max(self.cur_row);
+                for (col, val) in self.row_cells.drain(..) {
+                    let field_name = if has_headers {
+                        self.headers
                             .get(&col)
                             .cloned()
-                            .unwrap_or_else(|| format!("col_{col}"));
-                        fields.push(OwnedRecordField::new(
-                            field_name,
-                            val,
-                            vec![
-                                LocatorSegment::ArchiveEntry {
-                                    path: self.sheet.zip_path.clone(),
-                                },
-                                LocatorSegment::SpreadsheetCell {
-                                    sheet: self.sheet.sheet_name.clone(),
-                                    row: row_num,
-                                    col,
-                                },
-                            ],
-                        ));
-                    }
-                    if !fields.is_empty() {
-                        emit_batch(fields)?;
-                    }
-                } else {
-                    self.has_headers = true;
-                    for (col, val) in self.row_cells.drain(..) {
-                        self.headers.insert(col, val);
-                    }
+                            .unwrap_or_else(|| format!("col_{col}"))
+                    } else {
+                        String::new()
+                    };
+                    fields.push(OwnedRecordField::new(
+                        field_name,
+                        val,
+                        vec![
+                            LocatorSegment::ArchiveEntry {
+                                path: self.sheet.zip_path.clone(),
+                            },
+                            LocatorSegment::SpreadsheetCell {
+                                sheet: self.sheet.sheet_name.clone(),
+                                row: row_num,
+                                col,
+                            },
+                        ],
+                    ));
+                }
+                if !fields.is_empty() {
+                    emit_batch(fields)?;
                 }
             }
             _ => {}

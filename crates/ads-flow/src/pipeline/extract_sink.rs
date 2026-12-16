@@ -316,6 +316,12 @@ fn run_extract_phase(
         .with_cpu_thread_limiter(Arc::clone(&shared.cpu_thread_limiter))
         .with_max_cpu_threads(shared.extractor_cpu_threads)
         .with_cancel_callback(&stop_cb);
+    if let Some(ext) = probe.effective_extension().or(object.extension.as_deref()) {
+        ctx = ctx.with_extension(ext);
+    }
+    if let Some(mime) = probe.mime_hint.or(object.mime_hint.as_deref()) {
+        ctx = ctx.with_mime_hint(mime);
+    }
     if let Some(handle) = active_handle.clone() {
         ctx = ctx.with_active_handle(handle);
     }

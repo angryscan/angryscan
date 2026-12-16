@@ -183,6 +183,10 @@ pub struct ExtractContext<'a> {
     pub max_cpu_threads: usize,
     /// Optional shared token limiter bounding concurrent nested worker threads across extractors.
     pub cpu_thread_limiter: Option<Arc<CpuThreadLimiter>>,
+    /// Optional normalized file extension without leading dot (e.g. `"tsv"`).
+    pub extension: Option<String>,
+    /// Optional MIME type hint from an upstream connector or OS metadata.
+    pub mime_hint: Option<String>,
     custom_cpu_thread_limiter: bool,
 }
 
@@ -201,6 +205,8 @@ impl<'a> ExtractContext<'a> {
             cancel: None,
             max_cpu_threads,
             cpu_thread_limiter: Some(Arc::new(CpuThreadLimiter::new(max_cpu_threads))),
+            extension: None,
+            mime_hint: None,
             custom_cpu_thread_limiter: false,
         }
     }
@@ -285,6 +291,36 @@ impl<'a> ExtractContext<'a> {
         self
     }
 
+    /// Sets an optional file extension hint (normalizing away any leading dot).
+    #[must_use]
+    pub fn with_extension(mut self, extension: impl Into<String>) -> Self {
+        let ext = extension.into();
+        let trimmed = ext.trim().trim_start_matches('.');
+        self.extension = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        self
+    }
+
+    /// Sets an optional MIME type hint.
+    #[must_use]
+    pub fn with_mime_hint(mut self, mime_hint: impl Into<String>) -> Self {
+        let mime = mime_hint.into();
+        let trimmed = mime.trim();
+        self.mime_hint = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        self
+    }
+
+    /// Returns the optional normalized file extension hint.
+    #[must_use]
+    pub fn extension(&self) -> Option<&str> {
+        self.extension.as_deref()
+    }
+
+    /// Returns the optional MIME type hint.
+    #[must_use]
+    pub fn mime_hint(&self) -> Option<&str> {
+        self.mime_hint.as_deref()
+    }
+
     /// Returns `true` if cancellation has been triggered.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
@@ -321,6 +357,16 @@ impl<'a> ExtractContext<'a> {
             cancel: self.cancel,
             max_cpu_threads: self.max_cpu_threads,
             cpu_thread_limiter: self.cpu_thread_limiter.clone(),
+            extension: if next_depth == 0 {
+                self.extension.clone()
+            } else {
+                None
+            },
+            mime_hint: if next_depth == 0 {
+                self.mime_hint.clone()
+            } else {
+                None
+            },
             custom_cpu_thread_limiter: self.custom_cpu_thread_limiter,
         }
     }
@@ -337,6 +383,8 @@ impl fmt::Debug for ExtractContext<'_> {
             .field("cancel", &self.cancel)
             .field("max_cpu_threads", &self.max_cpu_threads)
             .field("has_cpu_thread_limiter", &self.cpu_thread_limiter.is_some())
+            .field("extension", &self.extension)
+            .field("mime_hint", &self.mime_hint)
             .finish_non_exhaustive()
     }
 }
@@ -402,5 +450,28 @@ mod tests {
                 .max_threads(),
             2
         );
+    }
+
+    #[test]
+    fn extract_context_extension_and_mime_hint_builders_and_child_reset() {
+        let gov = Arc::new(MemoryGovernor::from_plan(MemoryPlan::compute(
+            MemoryProfile::Balanced,
+            1024 * 1024 * 1024,
+            None,
+            8,
+        )));
+        let ctx = ExtractContext::new(gov)
+            .with_extension(".TAB")
+            .with_mime_hint(" Text/Tab-Separated-Values ");
+        assert_eq!(ctx.extension(), Some("TAB"));
+        assert_eq!(ctx.mime_hint(), Some("Text/Tab-Separated-Values"));
+
+        let same_depth = ctx.child_context(0);
+        assert_eq!(same_depth.extension(), Some("TAB"));
+        assert_eq!(same_depth.mime_hint(), Some("Text/Tab-Separated-Values"));
+
+        let nested = ctx.child_context(1);
+        assert_eq!(nested.extension(), None);
+        assert_eq!(nested.mime_hint(), None);
     }
 }

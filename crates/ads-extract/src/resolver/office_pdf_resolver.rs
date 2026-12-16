@@ -1,6 +1,6 @@
 //! Read-only format-aware resolvers for `XLSX`, `ODS`, `DOCX`, `PPTX`, `ODT`, `ODP`, and `PDF`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::BufReader;
 use std::sync::Arc;
 
@@ -29,6 +29,7 @@ use crate::ooxml::{
 };
 use crate::pdf::{PdfFail, extract_pdf_page_text};
 use crate::source::{ExtractInput, RandomAccessSource};
+use crate::structured::looks_like_header_row;
 use crate::zip::ZipArchive;
 
 use super::LocatorResolverDelegate;
@@ -333,23 +334,24 @@ pub(crate) fn resolve_xlsx_cell(
         ));
     }
 
-    let (header_raw, target_cell_raw) =
+    let (first_row_cells, target_cell_raw) =
         match scan_xlsx_sheet_for_cell(archive, entry, target_row, target_col, quota, ctx) {
             Ok(res) => res,
             Err(e) => return ResolveOutcome::IoError(e.to_string()),
         };
 
-    let mut needed_sst = Vec::new();
-    if let Some((XlsxCellType::SharedString, ref raw)) = header_raw
-        && let Ok(idx) = raw.trim().parse::<usize>()
-    {
-        needed_sst.push(idx);
+    let mut needed_sst = HashSet::new();
+    for (_, (ctype, raw)) in &first_row_cells {
+        if *ctype == XlsxCellType::SharedString
+            && let Ok(idx) = raw.trim().parse::<usize>()
+        {
+            needed_sst.insert(idx);
+        }
     }
     if let Some((XlsxCellType::SharedString, ref raw)) = target_cell_raw
         && let Ok(idx) = raw.trim().parse::<usize>()
-        && !needed_sst.contains(&idx)
     {
-        needed_sst.push(idx);
+        needed_sst.insert(idx);
     }
 
     let sst_map = if needed_sst.is_empty() {
@@ -361,34 +363,31 @@ pub(crate) fn resolve_xlsx_cell(
         }
     };
 
-    let resolve_val = |pair: Option<(XlsxCellType, String)>| -> Result<Option<String>, String> {
-        let Some((ctype, raw)) = pair else {
-            return Ok(None);
-        };
-        match ctype {
-            XlsxCellType::SharedString => {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    return Ok(Some(String::new()));
-                }
-                let idx = trimmed
-                    .parse::<usize>()
-                    .map_err(|_| format!("invalid shared string index '{trimmed}'"))?;
-                Ok(Some(sst_map.get(&idx).cloned().unwrap_or_default()))
-            }
-            XlsxCellType::InlineStr | XlsxCellType::StringOrNumber => Ok(Some(raw)),
+    let mut first_row_cols: Vec<(u32, &str)> = Vec::with_capacity(first_row_cells.len());
+    for (col, (ctype, raw)) in &first_row_cells {
+        match resolve_raw_cell_borrowed(*ctype, raw, &sst_map) {
+            Ok(val) if !val.is_empty() => first_row_cols.push((*col, val)),
+            Ok(_) => {}
+            Err(e) => return ResolveOutcome::IoError(e),
         }
+    }
+    let first_row_strs: Vec<&str> = first_row_cols.iter().map(|(_, v)| *v).collect();
+    let column_name = if looks_like_header_row(&first_row_strs) {
+        let header = first_row_cols
+            .iter()
+            .find(|(col, _)| *col == target_col)
+            .map(|(_, val)| (*val).to_owned())
+            .filter(|val| !val.is_empty());
+        Some(header.unwrap_or_else(|| format!("col_{target_col}")))
+    } else {
+        None
     };
-
-    let column_name = match resolve_val(header_raw) {
-        Ok(Some(h)) if !h.is_empty() => Some(h),
-        Ok(_) => Some(format!("col_{target_col}")),
-        Err(e) => return ResolveOutcome::IoError(e),
-    };
-    let cell_text = match resolve_val(target_cell_raw) {
-        Ok(Some(t)) => t,
-        Ok(None) => String::new(),
-        Err(e) => return ResolveOutcome::IoError(e),
+    let cell_text = match target_cell_raw {
+        Some((ctype, ref raw)) => match resolve_raw_cell_borrowed(ctype, raw, &sst_map) {
+            Ok(s) => s.to_owned(),
+            Err(e) => return ResolveOutcome::IoError(e),
+        },
+        None => String::new(),
     };
 
     let meta = ResolvedContextMeta {
@@ -413,7 +412,28 @@ enum XlsxPhase {
     InlineText,
 }
 
+fn resolve_raw_cell_borrowed<'a>(
+    ctype: XlsxCellType,
+    raw: &'a str,
+    sst_map: &'a HashMap<usize, String>,
+) -> Result<&'a str, String> {
+    match ctype {
+        XlsxCellType::SharedString => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok("");
+            }
+            let idx = trimmed
+                .parse::<usize>()
+                .map_err(|_| format!("invalid shared string index '{trimmed}'"))?;
+            Ok(sst_map.get(&idx).map_or("", String::as_str))
+        }
+        XlsxCellType::InlineStr | XlsxCellType::StringOrNumber => Ok(raw),
+    }
+}
+
 type RawCellVal = (XlsxCellType, String);
+type XlsxCellScanResult = (Vec<(u32, RawCellVal)>, Option<RawCellVal>);
 
 fn open_zip_xml_reader<'a>(
     archive: &'a ZipArchive,
@@ -440,9 +460,9 @@ struct XlsxCellScanState {
     in_row: bool,
     cur_row: u32,
     cur_col: u32,
-    row_cells: Vec<(u32, XlsxCellType, String)>,
-    has_headers: bool,
-    header_val: Option<RawCellVal>,
+    row_cells: Vec<(u32, RawCellVal)>,
+    first_row_checked: bool,
+    first_row_cells: Vec<(u32, RawCellVal)>,
     target_val: Option<RawCellVal>,
     in_cell: bool,
     cell_row: u32,
@@ -462,8 +482,8 @@ impl XlsxCellScanState {
             cur_row: 0,
             cur_col: 0,
             row_cells: Vec::new(),
-            has_headers: false,
-            header_val: None,
+            first_row_checked: false,
+            first_row_cells: Vec::new(),
             target_val: None,
             in_cell: false,
             cell_row: 0,
@@ -532,27 +552,28 @@ impl XlsxCellScanState {
                 let row_num = self.cell_row.max(self.cur_row);
                 let raw = std::mem::take(&mut self.cell_buf);
                 if !raw.is_empty() {
-                    if self.has_headers
-                        && row_num == self.target_row
-                        && self.cell_col == self.target_col
-                    {
-                        self.target_val = Some((self.cell_type, raw));
-                        return true;
+                    if row_num == self.target_row && self.cell_col == self.target_col {
+                        self.target_val = Some((self.cell_type, raw.clone()));
+                        if self.first_row_checked {
+                            return true;
+                        }
                     }
-                    if !self.has_headers {
-                        self.row_cells.push((self.cell_col, self.cell_type, raw));
+                    if !self.first_row_checked {
+                        self.row_cells.push((self.cell_col, (self.cell_type, raw)));
                     }
                 }
             }
             b"row" if self.in_row => {
                 self.in_row = false;
-                if !self.has_headers && !self.row_cells.is_empty() {
-                    self.has_headers = true;
-                    for (c, ct, v) in self.row_cells.drain(..) {
-                        if c == self.target_col {
-                            self.header_val = Some((ct, v));
-                            break;
-                        }
+                // Single-pass bounded scan collects the first row with non-empty raw tokens
+                // before SST lookup (avoiding loading the full sharedStrings.xml). If row 1
+                // contains only SST indices resolving to `""`, `first_row_strs` stays empty and
+                // resolves safely with `column_name = None`.
+                if !self.first_row_checked && !self.row_cells.is_empty() {
+                    self.first_row_checked = true;
+                    self.first_row_cells = std::mem::take(&mut self.row_cells);
+                    if self.target_val.is_some() {
+                        return true;
                     }
                 }
                 self.row_cells.clear();
@@ -570,7 +591,7 @@ fn scan_xlsx_sheet_for_cell(
     target_col: u32,
     quota: &ContainerQuotaState,
     ctx: &ExtractContext<'_>,
-) -> Result<(Option<RawCellVal>, Option<RawCellVal>), ExtractError> {
+) -> Result<XlsxCellScanResult, ExtractError> {
     let mut xml = open_zip_xml_reader(archive, entry, quota, ctx)?;
     let mut buf = Vec::with_capacity(4096);
     let mut xml_depth = 0usize;
@@ -629,12 +650,12 @@ fn scan_xlsx_sheet_for_cell(
         }
     }
 
-    Ok((st.header_val, st.target_val))
+    Ok((st.first_row_cells, st.target_val))
 }
 
 fn load_selected_shared_strings(
     archive: &ZipArchive,
-    indices: &[usize],
+    indices: &HashSet<usize>,
     quota: &ContainerQuotaState,
     ctx: &ExtractContext<'_>,
 ) -> Result<HashMap<usize, String>, ExtractError> {
@@ -818,19 +839,24 @@ pub(crate) fn resolve_ods_cell(
         return ResolveOutcome::IoError(format!("unsupported or encrypted ODS part: {part_path}"));
     }
 
-    let (header_opt, cell_opt) = match scan_ods_content_for_cell(
+    let (has_headers, header_opt, cell_opt) = match scan_ods_content_for_cell(
         archive, entry, sheet_name, target_row, target_col, quota, ctx,
     ) {
         Ok(res) => res,
         Err(e) => return ResolveOutcome::IoError(e.to_string()),
     };
 
+    let column_name = if has_headers {
+        Some(header_opt.unwrap_or_else(|| format!("col_{target_col}")))
+    } else {
+        None
+    };
     let meta = ResolvedContextMeta {
         format: Some(String::from("ods")),
         sheet_name: Some(sheet_name.to_owned()),
         row: Some(target_row),
         col: Some(target_col),
-        column_name: Some(header_opt.unwrap_or_else(|| format!("col_{target_col}"))),
+        column_name,
         part_path: Some(part_path.to_owned()),
         archive_path,
         ..ResolvedContextMeta::default()
@@ -847,6 +873,13 @@ enum OdsCellPhase {
     InText,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OdsHeaderStatus {
+    Unchecked,
+    HasHeaders,
+    Headerless,
+}
+
 struct OdsCellScanState<'a> {
     target_sheet: &'a str,
     target_row: u32,
@@ -854,7 +887,7 @@ struct OdsCellScanState<'a> {
     sheet_count: u64,
     in_target_sheet: bool,
     row_idx: u64,
-    has_headers: bool,
+    header_status: OdsHeaderStatus,
     header_val: Option<String>,
     in_row: bool,
     row_repeat: u64,
@@ -876,7 +909,7 @@ impl<'a> OdsCellScanState<'a> {
             sheet_count: 0,
             in_target_sheet: false,
             row_idx: 1,
-            has_headers: false,
+            header_status: OdsHeaderStatus::Unchecked,
             header_val: None,
             in_row: false,
             row_repeat: 1,
@@ -904,7 +937,7 @@ impl<'a> OdsCellScanState<'a> {
                     .unwrap_or_else(|| format!("Sheet{}", self.sheet_count));
                 self.in_target_sheet = name == self.target_sheet;
                 self.row_idx = 1;
-                self.has_headers = false;
+                self.header_status = OdsHeaderStatus::Unchecked;
                 self.header_val = None;
             }
             b"table-row" if self.in_target_sheet => {
@@ -1004,15 +1037,25 @@ impl<'a> OdsCellScanState<'a> {
                     let max_rows = self.row_repeat.min(MAX_NON_EMPTY_ROW_REPEAT);
                     let mut emit_start = 0u64;
                     let tc = u64::from(self.target_col);
-                    if !self.has_headers {
-                        self.has_headers = true;
-                        for (c_start, c_rep, val) in &self.row_cells {
-                            if tc >= *c_start && tc < c_start.saturating_add(*c_rep) {
-                                self.header_val = Some(val.clone());
-                                break;
+                    if self.header_status == OdsHeaderStatus::Unchecked {
+                        let mut cell_strs: Vec<&str> = Vec::new();
+                        for (_, c_rep, val) in &self.row_cells {
+                            for _ in 0..*c_rep {
+                                cell_strs.push(val.as_str());
                             }
                         }
-                        emit_start = 1;
+                        if looks_like_header_row(&cell_strs) {
+                            self.header_status = OdsHeaderStatus::HasHeaders;
+                            for (c_start, c_rep, val) in &self.row_cells {
+                                if tc >= *c_start && tc < c_start.saturating_add(*c_rep) {
+                                    self.header_val = Some(val.clone());
+                                    break;
+                                }
+                            }
+                            emit_start = 1;
+                        } else {
+                            self.header_status = OdsHeaderStatus::Headerless;
+                        }
                     }
                     let tr = u64::from(self.target_row);
                     if tr >= self.row_idx.saturating_add(emit_start)
@@ -1057,7 +1100,7 @@ fn scan_ods_content_for_cell(
     target_col: u32,
     quota: &ContainerQuotaState,
     ctx: &ExtractContext<'_>,
-) -> Result<(Option<String>, Option<String>), ExtractError> {
+) -> Result<(bool, Option<String>, Option<String>), ExtractError> {
     let mut xml = open_zip_xml_reader(archive, entry, quota, ctx)?;
     let mut buf = Vec::with_capacity(4096);
     let mut xml_depth = 0usize;
@@ -1107,7 +1150,11 @@ fn scan_ods_content_for_cell(
                 if !aux_active {
                     let (stop, found) = st.handle_end(end);
                     if let Some(val) = found {
-                        return Ok((st.header_val, Some(val)));
+                        return Ok((
+                            st.header_status == OdsHeaderStatus::HasHeaders,
+                            st.header_val,
+                            Some(val),
+                        ));
                     }
                     if stop {
                         break;
@@ -1126,7 +1173,11 @@ fn scan_ods_content_for_cell(
         }
     }
 
-    Ok((st.header_val, None))
+    Ok((
+        st.header_status == OdsHeaderStatus::HasHeaders,
+        st.header_val,
+        None,
+    ))
 }
 
 /// Resolves `PDF` `[DocumentPage { page }]` or `[DocumentPage { page }, FileByteRange { start, end }]`.

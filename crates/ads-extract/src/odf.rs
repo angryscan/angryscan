@@ -24,6 +24,7 @@ use crate::office::{
     open_office_zip, probe_odf_kind, resolve_xml_text_event,
 };
 use crate::source::{ExtractInput, ProbeInfo};
+use crate::structured::looks_like_header_row;
 use crate::zip::{ZipArchive, ZipEntryMeta};
 
 const ODS_EXTENSIONS: &[&str] = &["ods", "ots"];
@@ -657,6 +658,7 @@ struct OdsSheetState {
     row_idx: u64,
     headers: HashMap<u32, String>,
     has_headers: bool,
+    first_row_checked: bool,
 }
 
 impl OdsSheetState {
@@ -666,6 +668,7 @@ impl OdsSheetState {
             row_idx: 1,
             headers: HashMap::new(),
             has_headers: false,
+            first_row_checked: false,
         }
     }
 }
@@ -1112,7 +1115,7 @@ impl<'a> OdsContentState<'a> {
             }
             b"table-row" if self.cur_sheet.is_some() => {
                 if byte_cap.is_some_and(|cap| {
-                    self.cur_sheet.as_ref().is_some_and(|s| s.has_headers) && pos >= cap
+                    self.cur_sheet.as_ref().is_some_and(|s| s.first_row_checked) && pos >= cap
                 }) {
                     return Ok(true);
                 }
@@ -1163,7 +1166,7 @@ impl<'a> OdsContentState<'a> {
         match empty.local_name().as_ref() {
             b"table-row" if self.cur_sheet.is_some() => {
                 if byte_cap.is_some_and(|cap| {
-                    self.cur_sheet.as_ref().is_some_and(|s| s.has_headers) && pos >= cap
+                    self.cur_sheet.as_ref().is_some_and(|s| s.first_row_checked) && pos >= cap
                 }) {
                     return Ok(true);
                 }
@@ -1323,12 +1326,16 @@ fn emit_ods_row(
     emitter: &mut AttemptEmitter<'_>,
 ) -> Result<(), ExtractError> {
     let mut emit_start = 0u64;
-    if !sheet.has_headers {
-        sheet.has_headers = true;
-        for (col, val) in row_cells.iter() {
-            sheet.headers.insert(*col, val.clone());
+    if !sheet.first_row_checked {
+        sheet.first_row_checked = true;
+        let cell_strs: Vec<&str> = row_cells.iter().map(|(_, v)| v.as_str()).collect();
+        if looks_like_header_row(&cell_strs) {
+            sheet.has_headers = true;
+            for (col, val) in row_cells.iter() {
+                sheet.headers.insert(*col, val.clone());
+            }
+            emit_start = 1;
         }
-        emit_start = 1;
     }
 
     let max_rows = row_repeat.min(MAX_NON_EMPTY_ROW_REPEAT);
@@ -1349,11 +1356,15 @@ fn emit_ods_row(
         }
         let mut fields = Vec::with_capacity(row_cells.len());
         for (col, val) in row_cells.iter() {
-            let field_name = sheet
-                .headers
-                .get(col)
-                .cloned()
-                .unwrap_or_else(|| format!("col_{col}"));
+            let field_name = if sheet.has_headers {
+                sheet
+                    .headers
+                    .get(col)
+                    .cloned()
+                    .unwrap_or_else(|| format!("col_{col}"))
+            } else {
+                String::new()
+            };
             fields.push(OwnedRecordField::new(
                 field_name,
                 val.clone(),
