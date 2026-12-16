@@ -67,7 +67,7 @@ pub(crate) fn process_cpu_task(
 
             let max_batch = max_batch_target(&shared.governor);
             let emitter = BatchEmitter::new(writer, max_batch);
-            let sent_count = emitter.emit_summary(summary)?;
+            let sent_count = emitter.emit_summary(summary, shared.object_telemetry_ref())?;
             guard.finish(ObjectStatus::Errored);
             Ok((1, sent_count))
         }
@@ -434,6 +434,7 @@ pub(crate) fn build_completed_summary(
     (final_status, summary)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_errored_object(
     object_id: u64,
     object: DiscoveredObject,
@@ -442,9 +443,10 @@ fn emit_errored_object(
     error_message: String,
     emitter: BatchEmitter<'_>,
     guard: ActiveObjectFinishGuard<'_>,
+    shared: &PipelineShared<'_>,
 ) -> Result<(u64, u64), PipelineError> {
     let summary = build_errored_summary(object_id, object, accum, error_kind, error_message);
-    let sent_count = emitter.emit_summary(summary)?;
+    let sent_count = emitter.emit_summary(summary, shared.object_telemetry_ref())?;
     guard.finish(ObjectStatus::Errored);
     Ok((1, sent_count))
 }
@@ -493,7 +495,7 @@ fn finalize_extract_object(
                 estimated,
                 encoding,
             );
-            let sent_count = emitter.emit_summary(summary)?;
+            let sent_count = emitter.emit_summary(summary, shared.object_telemetry_ref())?;
             guard.finish(final_status);
             Ok((1, sent_count))
         }
@@ -507,7 +509,7 @@ fn finalize_extract_object(
             summary.source_fingerprint = object.source_fingerprint;
             summary.skip_reason = Some(skip_reason);
 
-            let sent_count = emitter.emit_summary(summary)?;
+            let sent_count = emitter.emit_summary(summary, shared.object_telemetry_ref())?;
             guard.finish(ObjectStatus::Skipped);
             Ok((1, sent_count))
         }
@@ -520,7 +522,7 @@ fn finalize_extract_object(
         Err(ExtractError::Cancelled)
             if !shared.is_cancelling() && watchdog.is_some_and(ObjectStallWatchdog::is_stalled) =>
         {
-            emit_stall_errored_object(object_id, object, &state.stats, emitter, guard)
+            emit_stall_errored_object(object_id, object, &state.stats, emitter, guard, shared)
         }
         Err(ExtractError::Cancelled) => Err(PipelineError::Cancelled),
         Err(ExtractError::Sink(sink_err)) => Err(PipelineError::Sink(sink_err)),
@@ -534,6 +536,7 @@ fn finalize_extract_object(
                 err.to_string(),
                 emitter,
                 guard,
+                shared,
             )
         }
     }
@@ -601,6 +604,7 @@ fn emit_stall_errored_object(
     accum: &ObjectScanAccum,
     emitter: BatchEmitter<'_>,
     guard: ActiveObjectFinishGuard<'_>,
+    shared: &PipelineShared<'_>,
 ) -> Result<(u64, u64), PipelineError> {
     let msg = format!("object {} stalled without progress", object.uri);
     emit_errored_object(
@@ -611,6 +615,7 @@ fn emit_stall_errored_object(
         msg,
         emitter,
         guard,
+        shared,
     )
 }
 
@@ -657,7 +662,9 @@ fn finalize_record_stream_completed(
     let format = record_stream_format(&object);
     let (final_status, summary) =
         build_completed_summary(object_id, object, &state.accum, format, estimated, None);
-    let sent_count = state.emitter.emit_summary(summary)?;
+    let sent_count = state
+        .emitter
+        .emit_summary(summary, state.shared.object_telemetry_ref())?;
     guard.finish(final_status);
     Ok((1, sent_count))
 }
@@ -717,6 +724,7 @@ fn process_record_stream_object(
                 &state.accum,
                 state.emitter,
                 guard,
+                shared,
             );
         }
 
@@ -740,6 +748,7 @@ fn process_record_stream_object(
                     err.to_string(),
                     state.emitter,
                     guard,
+                    shared,
                 );
             }
         };
@@ -754,6 +763,7 @@ fn process_record_stream_object(
                 &state.accum,
                 state.emitter,
                 guard,
+                shared,
             );
         }
 
@@ -788,6 +798,7 @@ fn process_record_stream_object(
                         String::from("record scan scratch limit exceeded"),
                         state.emitter,
                         guard,
+                        shared,
                     ),
                     Err(fatal) => Err(fatal),
                 };
@@ -800,6 +811,7 @@ fn process_record_stream_object(
                         &state.accum,
                         state.emitter,
                         guard,
+                        shared,
                     );
                 }
                 wd.touch();

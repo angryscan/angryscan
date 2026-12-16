@@ -11,7 +11,7 @@ use ads_mem::{MemoryGovernor, PoolError, PoolKind};
 use ads_pack::Pack;
 use ads_sink::{
     FindingBatch, FindingRecord, GiantFileCheckpoint, ObjectStatus, ResultSink, ScanLifecycleState,
-    ScanProgressSnapshot, ScanSummary, SinkError, SourceCheckpoint, TelemetryTracker,
+    ScanProgressSnapshot, ScanSummary, SinkError, SkipReason, SourceCheckpoint, TelemetryTracker,
     WorkerResultWriter, aggregate_plugin_faults,
 };
 use ads_types::{DetectorId, PluginFaultSummary, Severity};
@@ -20,7 +20,7 @@ use crate::dto::ExportFindingDto;
 use crate::error::{ExportError, ExportFormat, StreamExportFormat};
 use crate::format_util::{
     SarifDefaultConfiguration, SarifMessage, SarifResult, SarifResultProperties, SarifRule,
-    SarifRuleProperties, csv_context_header, format_locator, localized_severity,
+    SarifRuleProperties, csv_context_header, format_hmac_hex, format_locator, localized_severity,
     locator_to_sarif_location, severity_to_sarif_level, write_csv_row, write_sarif_stream_prefix,
 };
 
@@ -33,6 +33,8 @@ pub struct StreamingExportConfig {
     pub localizer: Localizer,
     /// Whether raw matched values may be emitted (default `false`).
     pub include_raw_values: bool,
+    /// Whether 64-character hex `value_hmac` may be emitted (default `false`).
+    pub include_value_hmac: bool,
     /// Whether to prepend UTF-8 BOM `\u{FEFF}` to CSV output (default `false`).
     pub excel_bom: bool,
     /// Tool version string emitted in SARIF `tool.driver.version`.
@@ -45,6 +47,7 @@ impl Default for StreamingExportConfig {
             format: StreamExportFormat::Jsonl,
             localizer: Localizer::default(),
             include_raw_values: false,
+            include_value_hmac: false,
             excel_bom: false,
             tool_version: String::from(env!("CARGO_PKG_VERSION")),
         }
@@ -194,6 +197,7 @@ struct SinkState {
     affected_objects: u64,
     clean_objects: u64,
     skipped_objects: u64,
+    skipped_by_reason: BTreeMap<String, u64>,
     errored_objects: u64,
     findings_written: u64,
     summary_occurrences: u64,
@@ -279,6 +283,9 @@ fn write_csv_header<W: Write>(
     if config.include_raw_values {
         headers.push(l.t("report-col-value"));
     }
+    if config.include_value_hmac {
+        headers.push(l.t("report-col-value-hmac"));
+    }
     write_csv_row(writer, &headers)?;
     Ok(())
 }
@@ -349,6 +356,10 @@ impl SinkCore {
         } else {
             None
         };
+        let value_hmac = self
+            .config
+            .include_value_hmac
+            .then(|| format_hmac_hex(&finding.value_hmac));
 
         match self.config.format {
             StreamExportFormat::Jsonl => {
@@ -367,6 +378,7 @@ impl SinkCore {
                     sanitized_context: finding.sanitized_context.clone(),
                     raw_value: raw_value.map(String::from),
                     reveal_status: None,
+                    value_hmac,
                 };
                 serde_json::to_writer(&mut state.writer, &dto)
                     .map_err(|err| SinkError::Io(err.to_string()))?;
@@ -393,6 +405,9 @@ impl SinkCore {
                 if self.config.include_raw_values {
                     row.push(raw_value.unwrap_or(""));
                 }
+                if let Some(ref hmac) = value_hmac {
+                    row.push(hmac.as_str());
+                }
                 write_csv_row(&mut state.writer, &row)?;
             }
             StreamExportFormat::Sarif => {
@@ -418,6 +433,7 @@ impl SinkCore {
                         sanitized_context: finding.sanitized_context.as_deref(),
                         raw_value,
                         reveal_status: None,
+                        value_hmac: value_hmac.as_deref(),
                     },
                 };
                 serde_json::to_writer(&mut state.writer, &sarif_result)
@@ -455,6 +471,12 @@ impl SinkCore {
                 }
                 ObjectStatus::Skipped => {
                     state.skipped_objects = state.skipped_objects.saturating_add(1);
+                    let code = summary
+                        .skip_reason
+                        .as_ref()
+                        .map_or_else(|| String::from("unknown"), SkipReason::reason_code);
+                    let entry = state.skipped_by_reason.entry(code).or_insert(0);
+                    *entry = entry.saturating_add(1);
                 }
                 ObjectStatus::Errored => {
                     state.errored_objects = state.errored_objects.saturating_add(1);
@@ -592,6 +614,7 @@ impl StreamingExportSink {
             affected_objects: 0,
             clean_objects: 0,
             skipped_objects: 0,
+            skipped_by_reason: BTreeMap::new(),
             errored_objects: 0,
             findings_written: 0,
             summary_occurrences: 0,
@@ -714,6 +737,7 @@ impl ResultSink for StreamingExportSink {
             affected_objects: state.affected_objects,
             clean_objects: state.clean_objects,
             skipped_objects: state.skipped_objects,
+            skipped_by_reason: state.skipped_by_reason.clone(),
             errored_objects: state.errored_objects,
             total_occurrences: state.summary_occurrences.max(state.findings_written),
             plugin_faults: aggregate_plugin_faults(state.plugin_faults.values()),

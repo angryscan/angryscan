@@ -1,6 +1,9 @@
 //! Configuration, run report, error types, and shared state for [`crate::ScanPipeline`].
 
 use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -9,9 +12,10 @@ use ads_detect::{AnalyzerBackend, CustomValidator, DetectError, DetectionPlan, S
 use ads_extract::{AttemptObserver, CpuThreadLimiter, ExtractorRegistry};
 use ads_mem::{AntiBombLimits, ChunkSlabPool, MemoryGovernor, MemoryProfile, PoolError};
 use ads_sink::{
-    IncrementalBaseline, ResultSink, ResumeState, ScanLifecycleState, SinkError, TelemetryTracker,
+    ErrorKind, IncrementalBaseline, ObjectScanSummary, ObjectStatus, ResultSink, ResumeState,
+    ScanLifecycleState, SinkError, SkipReason, TelemetryTracker,
 };
-use ads_types::{IncludeRawValues, ReadPlan, compute_key_id};
+use ads_types::{IncludeRawValues, ReadPlan, compute_key_id, sanitize_uri};
 
 use crate::watchdog::{CoarseClock, ObjectStallWatchdog};
 
@@ -105,6 +109,8 @@ pub struct PipelineConfig {
     pub custom_validator: Option<Arc<dyn CustomValidator + Send + Sync>>,
     /// Optional external [`AttemptObserver`] observing extractor attempts across all container depths.
     pub attempt_observer: Option<Arc<dyn AttemptObserver + Send + Sync>>,
+    /// Optional JSONL path for O(1)-RAM per-object telemetry (no `error_message` or raw PII).
+    pub object_telemetry_path: Option<PathBuf>,
 }
 
 impl PipelineConfig {
@@ -159,6 +165,7 @@ impl Default for PipelineConfig {
             analyzer_backends: Vec::new(),
             custom_validator: None,
             attempt_observer: None,
+            object_telemetry_path: None,
         }
     }
 }
@@ -216,6 +223,7 @@ impl PartialEq for PipelineConfig {
             && analyzers_eq
             && custom_validator_eq
             && attempt_observer_eq
+            && self.object_telemetry_path == other.object_telemetry_path
     }
 }
 
@@ -266,6 +274,7 @@ impl fmt::Debug for PipelineConfig {
             .field("analyzer_backends", &analyzer_ids)
             .field("has_custom_validator", &self.custom_validator.is_some())
             .field("has_attempt_observer", &self.attempt_observer.is_some())
+            .field("object_telemetry_path", &self.object_telemetry_path)
             .finish()
     }
 }
@@ -383,6 +392,115 @@ impl Drop for IoSlabLease {
     }
 }
 
+pub(crate) struct ObjectTelemetryWriter {
+    writer: Mutex<BufWriter<File>>,
+}
+
+impl ObjectTelemetryWriter {
+    pub(crate) fn open(path: &Path, append: bool) -> Result<Self, PipelineError> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(SinkError::from)?;
+        }
+        let file = if append {
+            OpenOptions::new().create(true).append(true).open(path)
+        } else {
+            File::create(path)
+        }
+        .map_err(SinkError::from)?;
+        Ok(Self {
+            writer: Mutex::new(BufWriter::new(file)),
+        })
+    }
+
+    pub(crate) fn record(&self, summary: &ObjectScanSummary) -> Result<(), SinkError> {
+        let status_str = match summary.status {
+            ObjectStatus::Affected => "Affected",
+            ObjectStatus::Clean => "Clean",
+            ObjectStatus::Skipped => "Skipped",
+            ObjectStatus::Errored => "Errored",
+        };
+        let sanitized_uri = sanitize_uri(&summary.uri);
+        let skip_reason = summary.skip_reason.as_ref().map(SkipReason::reason_code);
+        let error_kind_str = summary.error_kind.map(error_kind_json_str);
+
+        let mut guard = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        let w = &mut *guard;
+        write!(w, "{{\"object_id\":{},\"source_uri\":", summary.object_id)?;
+        write_json_str(w, sanitized_uri.as_ref())?;
+        w.write_all(b",\"format\":")?;
+        write_json_opt_str(w, summary.format.as_deref())?;
+        w.write_all(b",\"status\":")?;
+        write_json_str(w, status_str)?;
+        w.write_all(b",\"skip_reason\":")?;
+        write_json_opt_str(w, skip_reason.as_deref())?;
+        w.write_all(b",\"error_kind\":")?;
+        write_json_opt_str(w, error_kind_str)?;
+        writeln!(
+            w,
+            ",\"total_bytes\":{},\"occurrence_count\":{}}}",
+            summary.total_bytes, summary.occurrence_count
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn flush(&self) -> Result<(), SinkError> {
+        let mut guard = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.flush().map_err(SinkError::from)
+    }
+}
+
+const fn error_kind_json_str(kind: ErrorKind) -> &'static str {
+    match kind {
+        ErrorKind::StallTimeout => "StallTimeout",
+        ErrorKind::PermissionDenied => "PermissionDenied",
+        ErrorKind::Io => "Io",
+        ErrorKind::CorruptFormat => "CorruptFormat",
+        ErrorKind::QuotaExceeded => "QuotaExceeded",
+        ErrorKind::PluginError => "PluginError",
+    }
+}
+
+fn write_json_opt_str(w: &mut impl Write, value: Option<&str>) -> io::Result<()> {
+    match value {
+        Some(s) => write_json_str(w, s),
+        None => w.write_all(b"null"),
+    }
+}
+
+fn write_json_str(w: &mut impl Write, s: &str) -> io::Result<()> {
+    w.write_all(b"\"")?;
+    let bytes = s.as_bytes();
+    let mut last = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc: Option<&[u8]> = match b {
+            b'"' => Some(b"\\\""),
+            b'\\' => Some(b"\\\\"),
+            b'\x08' => Some(b"\\b"),
+            b'\x0c' => Some(b"\\f"),
+            b'\n' => Some(b"\\n"),
+            b'\r' => Some(b"\\r"),
+            b'\t' => Some(b"\\t"),
+            0x00..=0x1f => None,
+            _ => continue,
+        };
+        if i > last {
+            w.write_all(&bytes[last..i])?;
+        }
+        if let Some(seq) = esc {
+            w.write_all(seq)?;
+        } else {
+            write!(w, "\\u{b:04x}")?;
+        }
+        last = i + 1;
+    }
+    if last < bytes.len() {
+        w.write_all(&bytes[last..])?;
+    }
+    w.write_all(b"\"")
+}
+
 pub(crate) struct PipelineShared<'a> {
     pub(crate) config: &'a PipelineConfig,
     pub(crate) key_id: [u8; 32],
@@ -398,6 +516,7 @@ pub(crate) struct PipelineShared<'a> {
     pub(crate) active_stripes: ActiveStripeRegistry,
     pub(crate) extractor_cpu_threads: usize,
     pub(crate) cpu_thread_limiter: Arc<CpuThreadLimiter>,
+    pub(crate) object_telemetry: Option<Arc<ObjectTelemetryWriter>>,
     io_slab_inflight_bytes: Arc<AtomicU64>,
     next_object_id: AtomicU64,
     fatal_abort: AtomicBool,
@@ -460,6 +579,7 @@ impl<'a> PipelineShared<'a> {
             active_stripes: ActiveStripeRegistry::new(config.cpu_threads.max(2)),
             extractor_cpu_threads,
             cpu_thread_limiter,
+            object_telemetry: None,
             io_slab_inflight_bytes: Arc::new(AtomicU64::new(0)),
             next_object_id: AtomicU64::new(initial_object_id),
             fatal_abort: AtomicBool::new(false),
@@ -475,6 +595,25 @@ impl<'a> PipelineShared<'a> {
             self.cpu_thread_limiter = limiter;
         }
         self
+    }
+
+    pub(crate) fn with_object_telemetry(
+        mut self,
+        writer: Option<Arc<ObjectTelemetryWriter>>,
+    ) -> Self {
+        self.object_telemetry = writer;
+        self
+    }
+
+    pub(crate) fn object_telemetry_ref(&self) -> Option<&ObjectTelemetryWriter> {
+        self.object_telemetry.as_deref()
+    }
+
+    pub(crate) fn flush_object_telemetry(&self) -> Result<(), SinkError> {
+        if let Some(writer) = &self.object_telemetry {
+            writer.flush()?;
+        }
+        Ok(())
     }
 
     pub(crate) fn try_reserve_io_slab(

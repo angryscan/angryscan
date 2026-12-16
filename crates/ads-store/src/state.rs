@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use ads_mem::{MemoryGovernor, PoolError};
 use ads_sink::{
     CountBytes, DiscoveryStats, GiantFileCheckpoint, ObjectScanSummary, ObjectStatus, ResumeState,
-    ScanLifecycleState, ScanProgressSnapshot, ScanSummary, SinkError, SourceCheckpoint,
+    ScanLifecycleState, ScanProgressSnapshot, ScanSummary, SinkError, SkipReason, SourceCheckpoint,
     TelemetryTracker, compute_byte_progress_ratio,
 };
 use ads_types::PluginFaultSummary;
@@ -362,6 +362,7 @@ pub(crate) struct ObjectAggregateCounts {
     pub(crate) affected_objects: u64,
     pub(crate) clean_objects: u64,
     pub(crate) skipped_objects: u64,
+    pub(crate) skipped_by_reason: BTreeMap<String, u64>,
     pub(crate) errored_objects: u64,
     pub(crate) total_occurrences: u64,
     pub(crate) completed_scanned: CountBytes,
@@ -374,6 +375,7 @@ pub(crate) fn collect_object_counts(runtime: &RuntimeState) -> ObjectAggregateCo
         affected_objects: 0,
         clean_objects: runtime.clean_counts.count,
         skipped_objects: 0,
+        skipped_by_reason: BTreeMap::new(),
         errored_objects: 0,
         total_occurrences: 0,
         completed_scanned: runtime.clean_counts,
@@ -395,6 +397,12 @@ pub(crate) fn collect_object_counts(runtime: &RuntimeState) -> ObjectAggregateCo
                 ObjectStatus::Skipped => {
                     counts.skipped_objects = counts.skipped_objects.saturating_add(1);
                     counts.skipped_during_scan.add(summary.total_bytes);
+                    let code = summary
+                        .skip_reason
+                        .as_ref()
+                        .map_or_else(|| String::from("unknown"), SkipReason::reason_code);
+                    let entry = counts.skipped_by_reason.entry(code).or_insert(0);
+                    *entry = entry.saturating_add(1);
                 }
                 ObjectStatus::Errored => {
                     counts.errored_objects = counts.errored_objects.saturating_add(1);
@@ -458,6 +466,7 @@ pub(crate) fn build_scan_summary_from_runtime(
         affected_objects: counts.affected_objects,
         clean_objects: counts.clean_objects,
         skipped_objects: counts.skipped_objects,
+        skipped_by_reason: counts.skipped_by_reason,
         errored_objects: counts.errored_objects,
         total_occurrences: counts.total_occurrences,
         plugin_faults,
@@ -748,6 +757,7 @@ impl StoreInner {
                 plugin_faults: scan_summary.plugin_faults.clone(),
                 remediation_count: u64::try_from(runtime.remediation_events.len())
                     .unwrap_or(u64::MAX),
+                skipped_by_reason: scan_summary.skipped_by_reason.clone(),
                 scan_summary,
                 paused_giant_offsets,
             };

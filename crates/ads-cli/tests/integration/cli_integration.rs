@@ -2697,3 +2697,184 @@ fn export_unknown_format_returns_exit_code_1_with_available_formats() {
         String::from_utf8_lossy(&jsonl_upper.stderr)
     );
 }
+
+#[test]
+fn scan_json_includes_skipped_by_reason_and_writes_object_telemetry() {
+    let tmp = TempDir::new().unwrap();
+    let inn_fix = build_pack_fixture(tmp.path(), "inn", "ads.inn", INN_YAML, "ru.inn.12");
+    let ws = setup_workspace_with_packs(tmp.path(), &[("inn.adspack", &inn_fix)]);
+
+    let data = tmp.path().join("telem_data");
+    write_file(&data.join("clean.txt"), b"hello world clean file");
+    {
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let off1 = pdf.len();
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let off2 = pdf.len();
+        pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+        let off3 = pdf.len();
+        pdf.extend_from_slice(
+            b"3 0 obj\n<< /Filter /Standard /V 2 /R 3 /O <00> /U <00> /P -4 >>\nendobj\n",
+        );
+        let xref_off = pdf.len();
+        let xref = format!(
+            "xref\n0 4\n0000000000 65535 f \n{off1:010} 00000 n \n{off2:010} 00000 n \n{off3:010} 00000 n \ntrailer\n<< /Size 4 /Root 1 0 R /Encrypt 3 0 R >>\nstartxref\n{xref_off}\n%%EOF\n"
+        );
+        pdf.extend_from_slice(xref.as_bytes());
+        write_file(&data.join("locked.pdf"), &pdf);
+    }
+
+    // Create an encrypted ZIP (general purpose bit 0 set).
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    writer
+        .write_deflated_entry("secret.txt", None, &mut Cursor::new(b"encrypted-payload"))
+        .unwrap();
+    let mut zip_buf = writer.finish().unwrap().into_inner();
+    // Set GP bit 0 in local file header (offset 6) and central directory header ("PK\x01\x02" + 8).
+    zip_buf[6] |= 0x01;
+    if let Some(cd_pos) = zip_buf.windows(4).position(|w| w == b"PK\x01\x02") {
+        zip_buf[cd_pos + 8] |= 0x01;
+    }
+    write_file(&data.join("enc.zip"), &zip_buf);
+
+    let telem_path = tmp.path().join("telem.jsonl");
+    let out = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "scan",
+        "--no-store",
+        "--object-telemetry",
+        telem_path.to_str().unwrap(),
+        data.to_str().unwrap(),
+    ]);
+    assert!(
+        out.status.success(),
+        "scan failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let summary_json: Value = serde_json::from_slice(&out.stdout).expect("valid scan --json");
+    assert_eq!(summary_json["skipped_objects"], 2);
+    let by_reason = summary_json["skipped_by_reason"]
+        .as_object()
+        .expect("skipped_by_reason object");
+    assert_eq!(by_reason.get("encrypted").and_then(Value::as_u64), Some(1));
+    assert_eq!(
+        by_reason
+            .get("escalation_unavailable:pdf:encrypted")
+            .and_then(Value::as_u64),
+        Some(1)
+    );
+
+    let telem_str = fs::read_to_string(&telem_path).expect("telem.jsonl created");
+    assert!(!telem_str.contains("error_message"));
+    let lines: Vec<Value> = telem_str
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid jsonl"))
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert!(
+        lines
+            .iter()
+            .any(|v| v["status"] == "Skipped" && v["skip_reason"] == "encrypted")
+    );
+    assert!(lines.iter().any(|v| {
+        v["status"] == "Skipped" && v["skip_reason"] == "escalation_unavailable:pdf:encrypted"
+    }));
+    assert!(lines.iter().any(|v| v["status"] == "Clean"));
+}
+
+#[test]
+fn cli_include_value_hmac_opt_in_for_stream_out_and_post_scan_export() {
+    let tmp = TempDir::new().unwrap();
+    let inn_fix = build_pack_fixture(tmp.path(), "inn", "ads.inn", INN_YAML, "ru.inn.12");
+    let ws = setup_workspace_with_packs(tmp.path(), &[("inn.adspack", &inn_fix)]);
+
+    let data = tmp.path().join("hmac_data");
+    write_file(&data.join("doc.txt"), "ИНН 500100732259\n".as_bytes());
+
+    // 1. Streaming JSONL with --include-value-hmac (and without --include-raw-values)
+    let stream_out = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "scan",
+        "--no-store",
+        "--stream-out",
+        "jsonl",
+        "--include-value-hmac",
+        data.to_str().unwrap(),
+    ]);
+    assert!(
+        stream_out.status.success(),
+        "stream scan failed: {}",
+        String::from_utf8_lossy(&stream_out.stderr)
+    );
+    let stream_stdout = String::from_utf8_lossy(&stream_out.stdout);
+    let stream_dto: Value =
+        serde_json::from_str(stream_stdout.lines().next().unwrap()).expect("valid stream jsonl");
+    let expected_hmac = stream_dto["value_hmac"]
+        .as_str()
+        .expect("value_hmac present when --include-value-hmac passed");
+    assert_eq!(expected_hmac.len(), 64);
+    assert!(expected_hmac.chars().all(|c| c.is_ascii_hexdigit()));
+    assert!(stream_dto.get("raw_value").is_none());
+
+    // 2. Stored scan (default: no value_hmac in stdout)
+    let scan = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "scan",
+        data.to_str().unwrap(),
+    ]);
+    assert!(scan.status.success());
+    let scan_stdout = String::from_utf8_lossy(&scan.stdout);
+    assert!(!scan_stdout.contains("value_hmac"));
+    assert!(!scan_stdout.contains(expected_hmac));
+    let ulid = serde_json::from_slice::<Value>(&scan.stdout).unwrap()["scan_ulid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 3. Export CSV (default off vs --include-value-hmac --group-by value)
+    let csv_default = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--lang",
+        "en",
+        "export",
+        &ulid,
+        "--format",
+        "csv",
+    ]);
+    assert!(csv_default.status.success());
+    let csv_default_str = String::from_utf8_lossy(&csv_default.stdout);
+    assert!(!csv_default_str.contains("Value HMAC"));
+    assert!(!csv_default_str.contains(expected_hmac));
+
+    let csv_hmac = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--lang",
+        "en",
+        "export",
+        &ulid,
+        "--format",
+        "csv",
+        "--group-by",
+        "value",
+        "--include-value-hmac",
+    ]);
+    assert!(csv_hmac.status.success());
+    let csv_hmac_str = String::from_utf8_lossy(&csv_hmac.stdout);
+    let mut csv_lines = csv_hmac_str.lines();
+    assert_eq!(
+        csv_lines.next().unwrap().split(',').next_back(),
+        Some("Value HMAC")
+    );
+    assert_eq!(
+        csv_lines.next().unwrap().split(',').next_back(),
+        Some(expected_hmac)
+    );
+}

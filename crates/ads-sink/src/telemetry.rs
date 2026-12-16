@@ -61,6 +61,71 @@ pub enum SkipReason {
     UnchangedIncremental,
 }
 
+const ALLOWED_ESCALATION_CATEGORIES: &[&str] = &[
+    "encrypted",
+    "unsupported_filter",
+    "unmappable_font",
+    "scanned_image_only",
+    "xfa_form",
+    "complex_layout",
+    "corrupt_structure",
+    "legacy_office",
+    "all_extractors_disabled",
+    "other",
+];
+
+fn normalize_reason_token(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_underscore = false;
+    for ch in raw.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() {
+            out.push(lower);
+            prev_underscore = false;
+        } else if !out.is_empty() && !prev_underscore {
+            out.push('_');
+            prev_underscore = true;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    out
+}
+
+impl SkipReason {
+    /// Returns a low-cardinality allowlisted reason code free of arbitrary `:detail` payloads.
+    #[must_use]
+    pub fn reason_code(&self) -> String {
+        match self {
+            Self::Encrypted => String::from("encrypted"),
+            Self::BinaryUnsupported => String::from("binary_unsupported"),
+            Self::PreScanFiltered => String::from("pre_scan_filtered"),
+            Self::UnchangedIncremental => String::from("unchanged_incremental"),
+            Self::EscalationUnavailable { format, reason, .. } => {
+                let mut norm_format = normalize_reason_token(format);
+                if norm_format.is_empty() {
+                    norm_format = String::from("unknown");
+                }
+                let head = reason.split(':').next().unwrap_or("");
+                let norm_head = normalize_reason_token(head);
+                let category = ALLOWED_ESCALATION_CATEGORIES
+                    .iter()
+                    .copied()
+                    .find(|&allowed| allowed == norm_head)
+                    .unwrap_or("other");
+                format!("escalation_unavailable:{norm_format}:{category}")
+            }
+        }
+    }
+}
+
+impl fmt::Display for SkipReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.reason_code())
+    }
+}
+
 /// Canonical structural progress unit stored compactly in [`ActiveObjectAtomics`].
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -479,6 +544,9 @@ pub struct ScanSummary {
     pub clean_objects: u64,
     /// Number of objects with [`ObjectStatus::Skipped`].
     pub skipped_objects: u64,
+    /// Skipped object counts grouped by [`SkipReason::reason_code`] (or `"unknown"` if absent).
+    #[serde(default)]
+    pub skipped_by_reason: BTreeMap<String, u64>,
     /// Number of objects with [`ObjectStatus::Errored`].
     pub errored_objects: u64,
     /// Total number of finding occurrences observed across the scan.

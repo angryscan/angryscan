@@ -80,6 +80,7 @@ report-col-locator = Локатор
 report-col-path = Путь
 report-col-encoding = Кодировка
 report-col-reveal-status = Статус раскрытия
+report-col-value-hmac = HMAC значения
 
 # KPI-карточки HTML-отчёта
 report-kpi-total-objects = Всего объектов

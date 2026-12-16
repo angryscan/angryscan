@@ -239,6 +239,7 @@ fn build_pipeline_config(
     incremental_baseline: Option<IncrementalBaseline>,
     io_threads_override: Option<usize>,
     cpu_threads_override: Option<usize>,
+    object_telemetry_path: Option<PathBuf>,
     overrides: RuntimeScanOverrides,
 ) -> (PipelineConfig, Option<Arc<ExtractorRegistry>>) {
     let include_raw_values = if include_raw_bool {
@@ -270,6 +271,7 @@ fn build_pipeline_config(
         analyzer_backends: overrides.analyzer_backends,
         custom_validator: overrides.custom_validator,
         attempt_observer: overrides.attempt_observer,
+        object_telemetry_path,
         ..PipelineConfig::default()
     };
     (cfg, overrides.extractor_registry)
@@ -368,6 +370,7 @@ pub fn start_scan(
         incremental_baseline,
         options.io_threads,
         options.cpu_threads,
+        options.object_telemetry_path,
         overrides,
     );
 
@@ -479,6 +482,7 @@ pub fn resume_scan(
         None,
         options.io_threads,
         options.cpu_threads,
+        options.object_telemetry_path,
         overrides,
     );
 
@@ -960,6 +964,7 @@ mod tests {
             None,
             Some(1),
             Some(1),
+            None,
             RuntimeScanOverrides::resolve(ws, None, None, None, None),
         )
         .0
@@ -980,6 +985,7 @@ mod tests {
                 writer: Box::new(FailOnFlushWriter),
                 excel_bom: false,
                 tool_version: None,
+                include_value_hmac: false,
             },
             &plan_state.plan,
             &plan_state.packs,
@@ -1279,6 +1285,7 @@ mod tests {
                     writer: Box::new(Vec::new()),
                     excel_bom: false,
                     tool_version: None,
+                    include_value_hmac: false,
                 },
                 event_tick_interval: Duration::from_secs(60),
                 io_threads: Some(1),

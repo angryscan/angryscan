@@ -39,6 +39,9 @@ pub struct PersistedStoreSummary {
     /// WAL frame offsets for paused `committed_giant` checkpoints (`object_id -> wal_offset`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub paused_giant_offsets: BTreeMap<u64, u64>,
+    /// Skipped object counts grouped by `SkipReason::reason_code`.
+    #[serde(default)]
+    pub skipped_by_reason: BTreeMap<String, u64>,
 }
 
 /// Manifest metadata persisted atomically in `index/manifest.json` after all segment files.

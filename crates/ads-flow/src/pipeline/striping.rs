@@ -2009,7 +2009,9 @@ fn finalize_striped_object(
         }
     };
 
-    if let Err(err) = BatchEmitter::new(writer, max_batch).emit_summary(summary) {
+    if let Err(err) =
+        BatchEmitter::new(writer, max_batch).emit_summary(summary, shared.object_telemetry_ref())
+    {
         state.finish_telemetry_once(&shared.telemetry, ObjectStatus::Errored);
         return Err(PipelineError::Sink(err));
     }

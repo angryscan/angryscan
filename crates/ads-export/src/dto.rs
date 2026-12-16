@@ -1,4 +1,4 @@
-//! External serializable export DTOs structurally excluding `value_hmac`.
+//! External serializable export DTOs with default-off `value_hmac` (`None` unless enabled).
 
 use std::fmt;
 
@@ -52,8 +52,8 @@ impl fmt::Display for RevealExportStatus {
 
 /// External occurrence finding DTO.
 ///
-/// Structurally contains **no** `value_hmac` field, and keeps `raw_value` as `None`
-/// unless explicitly requested.
+/// Omits `value_hmac` by default (`None` unless `include_value_hmac == true`), and keeps
+/// `raw_value` as `None` unless explicitly requested.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportFindingDto {
     /// Dense runtime identifier of the scanned object.
@@ -89,6 +89,9 @@ pub struct ExportFindingDto {
     /// Optional reveal status for `--reveal-on-export`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reveal_status: Option<RevealExportStatus>,
+    /// Optional 64-character hex HMAC-SHA256 digest (`None` unless `include_value_hmac == true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_hmac: Option<String>,
 }
 
 impl fmt::Debug for ExportFindingDto {
@@ -110,6 +113,7 @@ impl fmt::Debug for ExportFindingDto {
             .field("sanitized_context", &sanitized_context)
             .field("raw_value", &raw_value)
             .field("reveal_status", &self.reveal_status)
+            .field("value_hmac", &self.value_hmac)
             .finish()
     }
 }
@@ -124,7 +128,7 @@ impl Drop for ExportFindingDto {
 
 /// External distinct-value DTO for `--group-by value` exports.
 ///
-/// Structurally contains **no** `value_hmac` field.
+/// Omits `value_hmac` by default (`None` unless `include_value_hmac == true`).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportDistinctValueDto {
     /// Canonical detector key.
@@ -147,6 +151,9 @@ pub struct ExportDistinctValueDto {
     /// Optional reveal status for `--reveal-on-export`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reveal_status: Option<RevealExportStatus>,
+    /// Optional 64-character hex HMAC-SHA256 digest (`None` unless `include_value_hmac == true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_hmac: Option<String>,
 }
 
 impl fmt::Debug for ExportDistinctValueDto {
@@ -162,6 +169,7 @@ impl fmt::Debug for ExportDistinctValueDto {
             .field("affected_object_count", &self.affected_object_count)
             .field("raw_value", &raw_value)
             .field("reveal_status", &self.reveal_status)
+            .field("value_hmac", &self.value_hmac)
             .finish()
     }
 }

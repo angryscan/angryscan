@@ -1312,6 +1312,7 @@ fn export_service_post_scan_with_reveal_and_streaming_sink() {
                 writer: Box::new(SharedBufWriter(Arc::clone(&shared_buf))),
                 excel_bom: false,
                 tool_version: None,
+                include_value_hmac: false,
             },
             ..StartScanOptions::default()
         },
@@ -1699,6 +1700,7 @@ fn paused_streaming_sarif_scan_finalizes_valid_sarif_and_summary() {
                 writer: Box::new(SharedBufWriter(Arc::clone(&shared_buf))),
                 excel_bom: false,
                 tool_version: None,
+                include_value_hmac: false,
             },
             io_threads: Some(1),
             cpu_threads: Some(1),
@@ -2815,6 +2817,7 @@ fn scan_run_outcome_populates_distinct_values_for_store_and_none_for_streaming()
                 writer: Box::new(Vec::new()),
                 excel_bom: false,
                 tool_version: None,
+                include_value_hmac: false,
             },
             io_threads: Some(1),
             cpu_threads: Some(1),
@@ -5266,4 +5269,246 @@ fn workspace_exporter_registry_supports_plugin_selector_and_preserves_builtin_fo
         }
         other => panic!("expected UnsupportedExportFormat, got {other:?}"),
     }
+}
+
+#[test]
+fn object_telemetry_and_skipped_by_reason_work_without_stream_out() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_root = tmp.path().join("ws");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::write(data_dir.join("clean.txt"), b"hello world").unwrap();
+    fs::write(data_dir.join("hit.txt"), b"INN 500100732259").unwrap();
+    {
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let off1 = pdf.len();
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let off2 = pdf.len();
+        pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+        let off3 = pdf.len();
+        pdf.extend_from_slice(
+            b"3 0 obj\n<< /Filter /Standard /V 2 /R 3 /O <00> /U <00> /P -4 >>\nendobj\n",
+        );
+        let xref_off = pdf.len();
+        let xref = format!(
+            "xref\n0 4\n0000000000 65535 f \n{off1:010} 00000 n \n{off2:010} 00000 n \n{off3:010} 00000 n \ntrailer\n<< /Size 4 /Root 1 0 R /Encrypt 3 0 R >>\nstartxref\n{xref_off}\n%%EOF\n"
+        );
+        pdf.extend_from_slice(xref.as_bytes());
+        fs::write(data_dir.join("bad.pdf"), &pdf).unwrap();
+    }
+
+    let sk = signing_key(91);
+    let vk = sk.verifying_key();
+    let ws_store = WorkspaceStore::portable(&ws_root);
+    ws_store.init_dirs().unwrap();
+    let trust = TrustConfig {
+        schema_version: 1,
+        use_builtin_keys: false,
+        trusted_pubkeys: vec![hex::encode(vk.as_bytes())],
+    };
+    ws_store.save_trust(&trust).unwrap();
+
+    let inn_det = cbor_detector(
+        "test.inn",
+        "1.0.0",
+        r"\d{12}",
+        "Digit",
+        "Digit",
+        "high",
+        "Raw",
+    );
+    let pack_bytes =
+        build_signed_pack_bytes(&sk, "pack.test.inn", "1.0.0", &[inn_det], &BTreeMap::new());
+    fs::write(ws_store.paths().packs_dir().join("inn.adspack"), pack_bytes).unwrap();
+
+    let mut ws_opts = WorkspaceOpenOptions::portable(&ws_root);
+    ws_opts.pack_discovery.env_packs_dir_override = Some(None);
+    ws_opts.pack_discovery.binary_packs_dir_override = Some(None);
+    let ws = Workspace::open_with_keystore(ws_opts, Box::new(InMemoryKeystoreBackend::new()))
+        .expect("open workspace");
+
+    let telem_path = tmp.path().join("telem.jsonl");
+    let outcome = start_scan(
+        &ws,
+        ScanSource::fs_paths(vec![data_dir]),
+        StartScanOptions {
+            object_telemetry_path: Some(telem_path.clone()),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start_scan")
+    .wait()
+    .expect("wait");
+
+    assert_eq!(outcome.summary.skipped_objects, 1);
+    assert_eq!(
+        outcome.summary.skipped_by_reason.values().sum::<u64>(),
+        outcome.summary.skipped_objects
+    );
+    assert_eq!(
+        outcome
+            .summary
+            .skipped_by_reason
+            .get("escalation_unavailable:pdf:encrypted"),
+        Some(&1)
+    );
+
+    let ulid = outcome.scan_ulid.expect("scan_ulid");
+    let overview = ScanView::new(&ws).show_scan(&ulid).expect("show_scan");
+    assert_eq!(
+        overview.summary.skipped_by_reason,
+        outcome.summary.skipped_by_reason
+    );
+
+    let telem_body = fs::read_to_string(&telem_path).expect("telem.jsonl");
+    assert!(!telem_body.contains("500100732259"));
+    assert!(!telem_body.contains("error_message"));
+    let parsed: Vec<serde_json::Value> = telem_body
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid json line"))
+        .collect();
+    assert_eq!(parsed.len(), 3);
+    assert!(parsed.iter().any(|v| {
+        v["status"] == "Skipped" && v["skip_reason"] == "escalation_unavailable:pdf:encrypted"
+    }));
+}
+
+#[test]
+fn object_telemetry_preserves_epoch0_entries_on_pause_and_resume() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_root = tmp.path().join("ws_resume_telem");
+    let scan_root = tmp.path().join("data_resume_telem");
+    fs::create_dir_all(&scan_root).unwrap();
+
+    let (sk, vk) = {
+        let sk = signing_key(92);
+        let vk = sk.verifying_key();
+        (sk, vk)
+    };
+    let ws_store = WorkspaceStore::portable(&ws_root);
+    ws_store.init_dirs().unwrap();
+    ws_store
+        .save_trust(&TrustConfig {
+            schema_version: 1,
+            use_builtin_keys: false,
+            trusted_pubkeys: vec![hex::encode(vk.as_bytes())],
+        })
+        .unwrap();
+    let inn_det = cbor_detector(
+        "test.inn",
+        "1.0.0",
+        r"\d{12}",
+        "Digit",
+        "Digit",
+        "high",
+        "Raw",
+    );
+    let pack_bytes =
+        build_signed_pack_bytes(&sk, "pack.test.inn", "1.0.0", &[inn_det], &BTreeMap::new());
+    fs::write(ws_store.paths().packs_dir().join("inn.adspack"), pack_bytes).unwrap();
+
+    let mut ws_opts = WorkspaceOpenOptions::portable(&ws_root);
+    ws_opts.pack_discovery.env_packs_dir_override = Some(None);
+    ws_opts.pack_discovery.binary_packs_dir_override = Some(None);
+    let ws = Workspace::open_with_keystore(ws_opts, Box::new(InMemoryKeystoreBackend::new()))
+        .expect("open workspace");
+
+    let files = vec![
+        (scan_root.join("01_first.txt"), b"clean first file".to_vec()),
+        (
+            scan_root.join("02_second.txt"),
+            b"clean second file".to_vec(),
+        ),
+    ];
+
+    let telem_path = tmp.path().join("shared_telem.jsonl");
+    let (pause_req_tx, pause_req_rx) = crossbeam_channel::bounded::<()>(1);
+    let (pause_done_tx, pause_done_rx) = crossbeam_channel::bounded::<()>(1);
+    let pausing_source = PacingMemorySource {
+        files: files.clone(),
+        delay_per_file: Duration::from_millis(20),
+        pausing_after_n: Some((
+            2,
+            Arc::new(move || {
+                let _ = pause_req_tx.send(());
+                let _ = pause_done_rx.recv();
+            }),
+        )),
+        emitted: AtomicUsize::new(0),
+    };
+
+    let session_p = start_scan(
+        &ws,
+        ScanSource::Custom {
+            source: Box::new(pausing_source),
+            targets: vec![scan_root.to_string_lossy().into_owned()],
+        },
+        StartScanOptions {
+            memory_profile: Some(MemoryProfile::Balanced),
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            object_telemetry_path: Some(telem_path.clone()),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start pausing scan");
+    pause_req_rx.recv().expect("wait for second file hook");
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while session_p.progress_snapshot().stats.completed_scanned.count == 0
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        session_p.progress_snapshot().stats.completed_scanned.count,
+        1
+    );
+    session_p.pause();
+    pause_done_tx.send(()).expect("allow discovery to see pause");
+    let paused_out = session_p.wait().expect("wait paused");
+    assert_eq!(
+        paused_out.final_state,
+        ScanLifecycleState::Paused { epoch: 0 }
+    );
+    assert_eq!(paused_out.summary.clean_objects, 1);
+    let paused_telem = fs::read_to_string(&telem_path).expect("paused telem");
+    assert_eq!(paused_telem.lines().count(), 1);
+    let ulid = paused_out.scan_ulid.expect("paused ulid");
+
+    let resume_source = PacingMemorySource {
+        files,
+        delay_per_file: Duration::ZERO,
+        pausing_after_n: None,
+        emitted: AtomicUsize::new(0),
+    };
+    let resumed_out = resume_scan(
+        &ws,
+        &ulid,
+        ResumeScanOptions {
+            custom_source: Some(Box::new(resume_source)),
+            memory_profile: Some(MemoryProfile::Balanced),
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            object_telemetry_path: Some(telem_path.clone()),
+            ..ResumeScanOptions::default()
+        },
+    )
+    .expect("resume_scan")
+    .wait()
+    .expect("wait resumed");
+    assert_eq!(resumed_out.final_state, ScanLifecycleState::Completed);
+
+    let telem_body = fs::read_to_string(&telem_path).expect("telem file");
+    let uris: Vec<String> = telem_body
+        .lines()
+        .map(|l| {
+            serde_json::from_str::<serde_json::Value>(l).expect("valid json")["source_uri"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(uris.len(), 2, "expected both epochs in telemetry: {telem_body}");
+    assert!(uris.iter().any(|u| u.ends_with("01_first.txt")));
+    assert!(uris.iter().any(|u| u.ends_with("02_second.txt")));
 }

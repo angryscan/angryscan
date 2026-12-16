@@ -80,6 +80,7 @@ report-col-locator = Locator
 report-col-path = Path
 report-col-encoding = Encoding
 report-col-reveal-status = Reveal Status
+report-col-value-hmac = Value HMAC
 
 # HTML report KPI cards
 report-kpi-total-objects = Total Objects

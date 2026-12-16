@@ -6,7 +6,7 @@ use std::io::{self, Write};
 
 use ads_config::Localizer;
 use ads_sink::{ObjectStatus, ScanLifecycleState};
-use ads_types::{Locator, LocatorSegment, Severity};
+use ads_types::{Hmac256, Locator, LocatorSegment, Severity};
 use serde::{Deserialize, Serialize};
 
 use crate::dto::RevealExportStatus;
@@ -313,6 +313,24 @@ pub(crate) struct SarifResultProperties<'a> {
     pub(crate) raw_value: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) reveal_status: Option<RevealExportStatus>,
+    #[serde(rename = "valueHmac", skip_serializing_if = "Option::is_none")]
+    pub(crate) value_hmac: Option<&'a str>,
+}
+
+#[must_use]
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[usize::from(b >> 4)] as char);
+        out.push(HEX[usize::from(b & 0x0F)] as char);
+    }
+    out
+}
+
+#[must_use]
+pub(crate) fn format_hmac_hex(hmac: &Hmac256) -> String {
+    hex_encode(hmac.as_bytes())
 }
 
 #[derive(Serialize)]

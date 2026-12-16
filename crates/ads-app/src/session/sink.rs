@@ -58,11 +58,13 @@ pub(super) fn build_sinks(
             writer,
             excel_bom,
             tool_version,
+            include_value_hmac,
         } => {
             let cfg = StreamingExportConfig {
                 format,
                 localizer: workspace.localizer().clone(),
                 include_raw_values: params.include_raw_bool,
+                include_value_hmac,
                 excel_bom,
                 tool_version: tool_version
                     .unwrap_or_else(|| String::from(env!("CARGO_PKG_VERSION"))),
@@ -82,6 +84,7 @@ pub(super) fn build_sinks(
             writer,
             excel_bom,
             tool_version,
+            include_value_hmac,
         } => {
             let store = create_scan_store(workspace, governor, telemetry, params)?;
             let include_raw = store.meta().include_raw_values;
@@ -89,6 +92,7 @@ pub(super) fn build_sinks(
                 format,
                 localizer: workspace.localizer().clone(),
                 include_raw_values: include_raw,
+                include_value_hmac,
                 excel_bom,
                 tool_version: tool_version
                     .unwrap_or_else(|| String::from(env!("CARGO_PKG_VERSION"))),

@@ -353,6 +353,7 @@ fn dto_never_contains_value_hmac_field() {
         sanitized_context: None,
         raw_value: None,
         reveal_status: Some(RevealExportStatus::NotRequested),
+        value_hmac: None,
     };
     let json = serde_json::to_string(&dto).unwrap();
     assert!(!json.contains("value_hmac"));
@@ -368,6 +369,7 @@ fn dto_never_contains_value_hmac_field() {
         affected_object_count: 2,
         raw_value: None,
         reveal_status: None,
+        value_hmac: None,
     };
     let distinct_json = serde_json::to_string(&distinct).unwrap();
     assert!(!distinct_json.contains("value_hmac"));
@@ -388,6 +390,7 @@ fn streaming_jsonl_excludes_value_hmac_and_respects_include_raw_values() {
             format: StreamExportFormat::Jsonl,
             localizer: Localizer::new("ru"),
             include_raw_values: false,
+            include_value_hmac: false,
             excel_bom: false,
             tool_version: String::from("0.1.0"),
         };
@@ -433,6 +436,7 @@ fn streaming_jsonl_excludes_value_hmac_and_respects_include_raw_values() {
             format: StreamExportFormat::Jsonl,
             localizer: Localizer::new("en"),
             include_raw_values: true,
+            include_value_hmac: false,
             excel_bom: false,
             tool_version: String::from("0.1.0"),
         };
@@ -476,6 +480,7 @@ fn streaming_csv_localizes_headers_adds_bom_and_escapes_formulas() {
             format: StreamExportFormat::Csv,
             localizer: localizer.clone(),
             include_raw_values: false,
+            include_value_hmac: false,
             excel_bom: true,
             tool_version: String::from("0.1.0"),
         };
@@ -529,6 +534,7 @@ fn streaming_sarif_is_valid_with_rules_encoded_uri_byte_region_and_logical_locat
         format: StreamExportFormat::Sarif,
         localizer: Localizer::new("ru"),
         include_raw_values: false,
+        include_value_hmac: false,
         excel_bom: false,
         tool_version: String::from("0.1.0-test"),
     };
@@ -657,6 +663,7 @@ fn end_to_end_scan_pipeline_streaming_export() {
             format,
             localizer: Localizer::new("en"),
             include_raw_values: false,
+            include_value_hmac: false,
             excel_bom: false,
             tool_version: String::from("0.1.0"),
         };
@@ -1020,4 +1027,96 @@ fn streaming_sink_accepts_arc_packs_slice() {
         sarif["runs"][0]["tool"]["driver"]["rules"][0]["shortDescription"]["text"],
         "Банковская карта"
     );
+}
+
+#[test]
+fn streaming_include_value_hmac_opt_in_and_skipped_by_reason() {
+    let (plan, packs) = build_test_plan();
+    let gov = test_governor();
+    let (_, hmac_hex) = sample_hmac();
+    assert_eq!(hmac_hex.len(), 64);
+
+    for fmt in [
+        StreamExportFormat::Jsonl,
+        StreamExportFormat::Csv,
+        StreamExportFormat::Sarif,
+    ] {
+        let (writer, buf) = SharedBufferWriter::new();
+        let config = StreamingExportConfig {
+            format: fmt,
+            localizer: Localizer::new("en"),
+            include_raw_values: false,
+            include_value_hmac: true,
+            excel_bom: false,
+            tool_version: String::from("0.1.0"),
+        };
+        let sink =
+            StreamingExportSink::new(Box::new(writer), &plan, &packs, Arc::clone(&gov), config)
+                .unwrap();
+
+        let mut w = sink.open_worker_writer(0).unwrap();
+        let finding = sample_card_finding(
+            1,
+            "file:///tmp/cards.txt",
+            vec![LocatorSegment::FileByteRange { start: 0, end: 19 }],
+        );
+        let mut s_hit = ObjectScanSummary::new(1, "file:///tmp/cards.txt", ObjectStatus::Affected);
+        s_hit.occurrence_count = 1;
+        s_hit.format = Some(String::from("text"));
+
+        let mut s_skip = ObjectScanSummary::new(2, "file:///tmp/locked.pdf", ObjectStatus::Skipped);
+        s_skip.skip_reason = Some(ads_sink::SkipReason::EscalationUnavailable {
+            format: String::from("pdf"),
+            reason: String::from("unmappable_font:/SecretFontName"),
+            suggested_plugin: None,
+        });
+
+        w.emit_batch(FindingBatch::new(vec![finding], vec![s_hit, s_skip], vec![]))
+            .unwrap();
+        w.flush().unwrap();
+
+        let summary = sink.finalize().unwrap();
+        assert_eq!(summary.skipped_objects, 1);
+        assert_eq!(
+            summary.skipped_by_reason.values().sum::<u64>(),
+            summary.skipped_objects
+        );
+        assert_eq!(
+            summary
+                .skipped_by_reason
+                .get("escalation_unavailable:pdf:unmappable_font"),
+            Some(&1)
+        );
+
+        let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        assert!(
+            text.contains(&hmac_hex),
+            "format={fmt:?} missing 64-hex value_hmac: {text}"
+        );
+        assert!(
+            !text.contains("4276-3800-1234-5679"),
+            "format={fmt:?} leaked raw value"
+        );
+        match fmt {
+            StreamExportFormat::Jsonl => {
+                let dto: ExportFindingDto =
+                    serde_json::from_str(text.lines().next().unwrap()).unwrap();
+                assert_eq!(dto.value_hmac.as_deref(), Some(hmac_hex.as_str()));
+                assert_eq!(dto.raw_value, None);
+            }
+            StreamExportFormat::Csv => {
+                let mut lines = text.lines();
+                let header: Vec<&str> = lines.next().unwrap().split(',').collect();
+                let row: Vec<&str> = lines.next().unwrap().split(',').collect();
+                assert_eq!(header.last().copied(), Some("Value HMAC"));
+                assert_eq!(row.last().copied(), Some(hmac_hex.as_str()));
+            }
+            StreamExportFormat::Sarif => {
+                let sarif: serde_json::Value = serde_json::from_str(&text).unwrap();
+                let props = &sarif["runs"][0]["results"][0]["properties"];
+                assert_eq!(props["valueHmac"], hmac_hex);
+                assert!(props.get("rawValue").is_none());
+            }
+        }
+    }
 }

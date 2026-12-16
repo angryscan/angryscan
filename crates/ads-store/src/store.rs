@@ -74,6 +74,15 @@ fn try_open_readonly_lazy(
     if expected_non_clean > u64::from(manifest.total_rows) {
         return None;
     }
+    let skipped_sum: u64 = persisted_summary
+        .scan_summary
+        .skipped_by_reason
+        .values()
+        .copied()
+        .fold(0u64, u64::saturating_add);
+    if skipped_sum != persisted_summary.scan_summary.skipped_objects {
+        return None;
+    }
     if !verify_wal_tail_at(
         wal_path,
         manifest.wal_valid_len,
@@ -1425,6 +1434,7 @@ impl ResultSink for ScanStore {
             affected_objects: counts.affected_objects,
             clean_objects: counts.clean_objects,
             skipped_objects: counts.skipped_objects,
+            skipped_by_reason: counts.skipped_by_reason,
             errored_objects: counts.errored_objects,
             total_occurrences: counts.total_occurrences,
             plugin_faults: runtime.plugin_faults.values().cloned().collect(),

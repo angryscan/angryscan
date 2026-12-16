@@ -6,6 +6,8 @@ use ads_mem::{MemoryGovernor, PoolKind};
 use ads_sink::{FindingBatch, FindingRecord, ObjectScanSummary, SinkError, WorkerResultWriter};
 use ads_types::{LocatorSegment, PluginFaultSummary};
 
+use super::config::ObjectTelemetryWriter;
+
 /// Maximum `FindingBatch` byte target when `FindingsStream` capacity is large.
 const MAX_BATCH_TARGET_BYTES: u64 = 256 * 1024;
 
@@ -138,8 +140,15 @@ impl<'a> BatchEmitter<'a> {
         Ok(())
     }
 
-    pub(crate) fn emit_summary(mut self, summary: ObjectScanSummary) -> Result<u64, SinkError> {
+    pub(crate) fn emit_summary(
+        mut self,
+        summary: ObjectScanSummary,
+        object_telemetry: Option<&ObjectTelemetryWriter>,
+    ) -> Result<u64, SinkError> {
         self.flush_pending_batches()?;
+        if let Some(telem) = object_telemetry {
+            telem.record(&summary)?;
+        }
         let batch = FindingBatch::new(Vec::new(), vec![summary], Vec::new());
         self.writer.emit_batch(batch)?;
         Ok(self.findings_emitted)

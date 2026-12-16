@@ -1,4 +1,4 @@
-//! Public Stage B streaming helpers and zero-`value_hmac` export DTOs for
+//! Public Stage B streaming helpers and export DTOs (with default-off `value_hmac`) for
 //! external and M3 [`PostScanExporter`](crate::PostScanExporter) implementations.
 
 pub use crate::dto::{ExportDistinctValueDto, ExportFindingDto, RevealExportStatus};
