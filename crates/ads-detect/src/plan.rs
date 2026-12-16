@@ -2146,9 +2146,7 @@ pub fn scan_record_candidates_with_analyzers(
 
     let tracker = FaultTracker::new(custom_validator);
     let signals = run_analyzers_record(analyzers, fields, &tracker);
-    scan_record_candidates_with_signals_tracked(
-        plan, scratch, fields, profile, tracker, &signals,
-    )
+    scan_record_candidates_with_signals_tracked(plan, scratch, fields, profile, tracker, &signals)
 }
 
 /// Scans a slice of named [`RecordField`] values under [`ScanProfile`] with precomputed

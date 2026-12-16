@@ -4076,7 +4076,8 @@ fn reportlab_ascii85_flate_and_embedded_files_decode_without_double_buffer() {
     //    With ContainerState = 16 KiB: single LeasedBytes (12 KiB) succeeds, whereas any
     //    intermediate double buffering (10 KiB + 12 KiB = 22 KiB) would fail with PoolExhausted!
     {
-        let mut stream_plain = String::from("BT /F1 12 Tf 72 700 Td (ReportLabCard 4276-3800-1234-5679) Tj ET\n% ");
+        let mut stream_plain =
+            String::from("BT /F1 12 Tf 72 700 Td (ReportLabCard 4276-3800-1234-5679) Tj ET\n% ");
         let mut seed = 0x9E37_79B9u32;
         for _ in 0..12 * 1024 {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -4137,11 +4138,25 @@ fn reportlab_ascii85_flate_and_embedded_files_decode_without_double_buffer() {
         let mut sink = ChildCaptureSink::default();
         let mut emitter = AttemptEmitter::new(&mut sink, None);
         let out = ext
-            .extract(&mut ExtractInput::from_slice(&bytes), &tight_ctx, &mut emitter)
+            .extract(
+                &mut ExtractInput::from_slice(&bytes),
+                &tight_ctx,
+                &mut emitter,
+            )
             .expect("streaming Ascii85Decoder -> ZlibDecoder must fit without double buffer");
-        assert!(matches!(out, ExtractOutcome::Completed { estimated: false, .. }));
+        assert!(matches!(
+            out,
+            ExtractOutcome::Completed {
+                estimated: false,
+                ..
+            }
+        ));
         assert_eq!(sink.chunks.len(), 1);
-        assert!(sink.chunks[0].0.contains("ReportLabCard 4276-3800-1234-5679"));
+        assert!(
+            sink.chunks[0]
+                .0
+                .contains("ReportLabCard 4276-3800-1234-5679")
+        );
     }
 
     // 2. Single /Filter /ASCII85Decode, /Filter [/ASCII85Decode], and /EmbeddedFiles with ASCII85Decode + FlateDecode
@@ -4232,7 +4247,13 @@ fn reportlab_ascii85_flate_and_embedded_files_decode_without_double_buffer() {
         let out = ext
             .extract(&mut ExtractInput::from_slice(&bytes), &ctx, &mut emitter)
             .unwrap();
-        assert!(matches!(out, ExtractOutcome::Completed { estimated: false, .. }));
+        assert!(matches!(
+            out,
+            ExtractOutcome::Completed {
+                estimated: false,
+                ..
+            }
+        ));
         assert_eq!(sink.chunks.len(), 2);
         assert!(sink.chunks[0].0.contains("PageOneSingleFilter"));
         assert!(sink.chunks[1].0.contains("PageTwoArrayFilter"));

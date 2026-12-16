@@ -2347,7 +2347,10 @@ fn post_scan_include_value_hmac_opt_in_across_all_5_formats() {
         let mut lines = occ_str.lines();
         let occ_hdr: Vec<&str> = lines.next().unwrap().split(',').collect();
         let occ_row: Vec<&str> = lines.next().unwrap().split(',').collect();
-        assert_eq!(occ_hdr.last().copied(), Some(l_ru.t("report-col-value-hmac").as_str()));
+        assert_eq!(
+            occ_hdr.last().copied(),
+            Some(l_ru.t("report-col-value-hmac").as_str())
+        );
         assert_eq!(occ_row.last().copied(), Some(expected_hmac.as_str()));
 
         let mut csv_val = Vec::new();

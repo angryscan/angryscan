@@ -237,7 +237,8 @@ fn collect_literal_set_spans(
                 {
                     continue;
                 }
-                if let Some(end) = match_literal_entry_at(win.text, pos, entry_str, case_insensitive)
+                if let Some(end) =
+                    match_literal_entry_at(win.text, pos, entry_str, case_insensitive)
                 {
                     push_if_valid_span(out, linear, det, win, pos, end);
                 }

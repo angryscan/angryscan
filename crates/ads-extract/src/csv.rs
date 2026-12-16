@@ -162,8 +162,7 @@ impl FormatExtractor for CsvExtractor {
         }
 
         let ext = info.effective_extension();
-        let ext_is_csv =
-            ext.is_some_and(|e| e.eq_ignore_ascii_case("csv") || is_tsv_extension(e));
+        let ext_is_csv = ext.is_some_and(|e| e.eq_ignore_ascii_case("csv") || is_tsv_extension(e));
         let mime_is_csv = info.mime_hint.is_some_and(is_csv_mime);
         let prefer_tsv = prefer_tsv_from_probe(info);
 
@@ -174,7 +173,9 @@ impl FormatExtractor for CsvExtractor {
         let raw_body = &info.head[bom_len..];
         let decoded_utf16;
         let body = if encoding.is_utf16() {
-            decoded_utf16 = decode_chunk_with_map(raw_body, 0, encoding, !has_more).0.text;
+            decoded_utf16 = decode_chunk_with_map(raw_body, 0, encoding, !has_more)
+                .0
+                .text;
             decoded_utf16.as_bytes()
         } else {
             raw_body
@@ -300,8 +301,7 @@ fn prefer_tsv_from_probe(info: &ProbeInfo<'_>) -> bool {
 }
 
 fn prefer_tsv_from_ctx(ctx: &ExtractContext<'_>) -> bool {
-    ctx.extension().is_some_and(is_tsv_extension)
-        || ctx.mime_hint().is_some_and(is_tsv_mime)
+    ctx.extension().is_some_and(is_tsv_extension) || ctx.mime_hint().is_some_and(is_tsv_mime)
 }
 
 fn detect_delimiter_encoded(
@@ -1586,12 +1586,8 @@ impl Utf16CsvBuffer {
             chunk
         } else {
             self.raw_tail.extend_from_slice(raw);
-            let (chunk, consumed) = decode_chunk_with_map(
-                &self.raw_tail,
-                self.raw_next_offset,
-                self.encoding,
-                is_eof,
-            );
+            let (chunk, consumed) =
+                decode_chunk_with_map(&self.raw_tail, self.raw_next_offset, self.encoding, is_eof);
             self.raw_tail.drain(..consumed);
             self.raw_next_offset = self
                 .raw_next_offset
@@ -1760,7 +1756,8 @@ fn extract_random_access_utf16_streaming(
         )?;
         if consumed > 0 {
             u16_buf.drain_consumed(consumed);
-        } else if !at_eof && u16_buf.utf8_buf.len() > MAX_QUOTED_FIELD_BYTES + SEQUENTIAL_CHUNK_BYTES
+        } else if !at_eof
+            && u16_buf.utf8_buf.len() > MAX_QUOTED_FIELD_BYTES + SEQUENTIAL_CHUNK_BYTES
         {
             skip_to_newline =
                 u16_buf.flush_oversized_utf16_prefix(&mut state, delimiter, ctx, emitter)?;
@@ -2727,8 +2724,7 @@ fn drive_sequential_utf16_csv(
         if !feed.stream_eof && !feed.hit_cap && need_more_bytes {
             let allowed = match feed.max_bytes {
                 Some(cap) => usize::try_from(
-                    (cap - feed.total_read)
-                        .min(u64::try_from(read_buf.len()).unwrap_or(u64::MAX)),
+                    (cap - feed.total_read).min(u64::try_from(read_buf.len()).unwrap_or(u64::MAX)),
                 )
                 .unwrap_or(read_buf.len()),
                 None => read_buf.len(),
@@ -2791,7 +2787,8 @@ fn drive_sequential_utf16_csv(
         if consumed > 0 {
             u16_buf.drain_consumed(consumed);
             need_more_bytes = u16_buf.utf8_buf.len() < SEQUENTIAL_CHUNK_BYTES;
-        } else if !at_end && u16_buf.utf8_buf.len() > MAX_QUOTED_FIELD_BYTES + SEQUENTIAL_CHUNK_BYTES
+        } else if !at_end
+            && u16_buf.utf8_buf.len() > MAX_QUOTED_FIELD_BYTES + SEQUENTIAL_CHUNK_BYTES
         {
             feed.skip_to_newline =
                 u16_buf.flush_oversized_utf16_prefix(state, delimiter, ctx, emitter)?;

@@ -22,12 +22,12 @@ use ads_sink::{
 use ads_types::{ObjectFlags, ReadPlan};
 use crossbeam_channel::bounded;
 
-use config::{ObjectTelemetryWriter, PipelineShared};
 pub use config::{
     ContextStorePolicy, DEFAULT_ACTIVE_TELEMETRY_THRESHOLD_BYTES, DEFAULT_IO_THREADS,
     DEFAULT_QUEUE_CAPACITY, DEFAULT_STRIPE_SIZE_BYTES, DEFAULT_STRIPE_SPLIT_THRESHOLD_BYTES,
     MAX_STORED_CONTEXT_BYTES, PipelineConfig, PipelineError, PipelineRunReport,
 };
+use config::{ObjectTelemetryWriter, PipelineShared};
 use extract_sink::process_cpu_task;
 use striping::finalize_paused_from_drain;
 use workers::{
@@ -95,7 +95,10 @@ impl ScanPipeline {
 
         let append_telemetry = self.config.resume_state.is_some();
         let object_telemetry = match &self.config.object_telemetry_path {
-            Some(path) => Some(Arc::new(ObjectTelemetryWriter::open(path, append_telemetry)?)),
+            Some(path) => Some(Arc::new(ObjectTelemetryWriter::open(
+                path,
+                append_telemetry,
+            )?)),
             None => None,
         };
 

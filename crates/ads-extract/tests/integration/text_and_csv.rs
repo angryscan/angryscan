@@ -1640,13 +1640,12 @@ fn headerless_csv_emits_row0_without_synthetic_col_names_across_all_paths() {
             2 => {
                 let mut fast_reg = ExtractorRegistry::new();
                 fast_reg.register(Arc::new(CsvExtractor::with_striping_config(64, 64)));
-                let fast_ctx = ExtractContext::new(test_governor()).with_read_plan(
-                    ReadPlan::FastScan {
+                let fast_ctx =
+                    ExtractContext::new(test_governor()).with_read_plan(ReadPlan::FastScan {
                         num_windows: 1,
                         window_size: 4096,
                         seed: 0,
-                    },
-                );
+                    });
                 // Force FastScan path on RandomAccessSource larger than 4096 bytes.
                 let mut padded = bytes.to_vec();
                 while padded.len() < 8192 {
@@ -1864,7 +1863,8 @@ fn utf16le_and_utf16be_csv_with_header_and_headerless_preserve_offset_map_across
             window_size: 512,
             seed: 0,
         });
-        let mut hl_input = ExtractInput::from_random_access(Arc::new(SharedBytesSource(raw_hl.clone())));
+        let mut hl_input =
+            ExtractInput::from_random_access(Arc::new(SharedBytesSource(raw_hl.clone())));
         let hl_out = registry
             .extract_with_escalation(&hl_info, &mut hl_input, &fast_ctx, &mut hl_sink)
             .unwrap();

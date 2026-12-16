@@ -492,7 +492,10 @@ fn token_lane_unicode_spaces_allow_hyphenated_and_positional_sequences() {
 
     let mut dicts = InMemoryDictionaryProvider::new();
     dicts.insert_fst_set("ru_first", FstSet::from_entries(["иван", "сергей"]));
-    dicts.insert_fst_set("ru_last", FstSet::from_entries(["орлов", "денисов", "иванов"]));
+    dicts.insert_fst_set(
+        "ru_last",
+        FstSet::from_entries(["орлов", "денисов", "иванов"]),
+    );
     dicts.insert_fst_set("ru_stop", FstSet::from_entries(["договор"]));
 
     dicts.insert_fst_set("us_first", FstSet::from_entries(["john", "bryan"]));
@@ -606,12 +609,7 @@ fn token_lane_unicode_spaces_allow_hyphenated_and_positional_sequences() {
     let ok_16_nnbsp = format!("Иван{}Иванов", "\u{202F}".repeat(16));
     let bad_17_nnbsp = format!("Иван{}Иванов", "\u{202F}".repeat(17));
 
-    for text in [
-        ok_ru_init,
-        ok_ru_init2,
-        ok_ru_hyph,
-        ok_16_nnbsp.as_str(),
-    ] {
+    for text in [ok_ru_init, ok_ru_init2, ok_ru_hyph, ok_16_nnbsp.as_str()] {
         let spans = program
             .scan_window(
                 &mut scratch,
@@ -651,7 +649,9 @@ fn token_lane_unicode_spaces_allow_hyphenated_and_positional_sequences() {
             )
             .expect("scan");
         assert!(
-            !spans.iter().any(|s| s.rule_index == 0 && s.start == 0 && s.end == text.len()),
+            !spans
+                .iter()
+                .any(|s| s.rule_index == 0 && s.start == 0 && s.end == text.len()),
             "unexpected RU match for {text:?}, got {spans:?}"
         );
     }

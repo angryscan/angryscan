@@ -4462,8 +4462,13 @@ fn headerless_csv_row0_xlsx_row1_and_tab_mask_cleanly() {
             h_card,
         ),
     ];
-    let csv_out =
-        dispatcher.mask_batch(&csv_path, &csv_items, &catalog, &keys, &MaskOptions::default());
+    let csv_out = dispatcher.mask_batch(
+        &csv_path,
+        &csv_items,
+        &catalog,
+        &keys,
+        &MaskOptions::default(),
+    );
     assert!(
         matches!(
             csv_out,
@@ -4475,8 +4480,14 @@ fn headerless_csv_row0_xlsx_row1_and_tab_mask_cleanly() {
         "headerless CSV row 0 mask failed: {csv_out:?}"
     );
     let masked_csv = fs::read_to_string(&csv_path).unwrap();
-    assert!(!masked_csv.contains(email), "row 0 email still unmasked: {masked_csv}");
-    assert!(!masked_csv.contains(card), "row 0 card still unmasked: {masked_csv}");
+    assert!(
+        !masked_csv.contains(email),
+        "row 0 email still unmasked: {masked_csv}"
+    );
+    assert!(
+        !masked_csv.contains(card),
+        "row 0 card still unmasked: {masked_csv}"
+    );
 
     // 2. `.tab` with commas inside cells
     let tab_path = dir.path().join("data.tab");
@@ -4491,8 +4502,13 @@ fn headerless_csv_row0_xlsx_row1_and_tab_mask_cleanly() {
         keys.key_id,
         h_card,
     );
-    let tab_out =
-        dispatcher.mask_single(&tab_path, &tab_item, &catalog, &keys, &MaskOptions::default());
+    let tab_out = dispatcher.mask_single(
+        &tab_path,
+        &tab_item,
+        &catalog,
+        &keys,
+        &MaskOptions::default(),
+    );
     assert!(matches!(
         tab_out,
         MaskOutcome::Masked {

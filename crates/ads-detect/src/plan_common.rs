@@ -1284,10 +1284,7 @@ pub(crate) fn calibration_candidates_bytes(
     })
 }
 
-pub(crate) fn phase_candidate_raw_logit(
-    inputs: &ResolvedPlanInputs,
-    pc: &PhaseCandidate,
-) -> f64 {
+pub(crate) fn phase_candidate_raw_logit(inputs: &ResolvedPlanInputs, pc: &PhaseCandidate) -> f64 {
     if pc.candidate.detector_id.as_usize() < inputs.detectors.len() {
         pc.logit_base
     } else {

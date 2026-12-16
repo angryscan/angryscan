@@ -1837,7 +1837,10 @@ fn batched_custom_validator_handles_all_of_and_short_circuits_on_fail() {
         short_findings[0].validator_strength,
         ValidatorStrength::None
     );
-    assert_eq!(short_findings[0].flags, FindingFlags::UNVERIFIED_PLUGIN_ERROR);
+    assert_eq!(
+        short_findings[0].flags,
+        FindingFlags::UNVERIFIED_PLUGIN_ERROR
+    );
 }
 
 #[test]

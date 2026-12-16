@@ -1169,8 +1169,7 @@ fn store_preserves_skipped_by_reason_across_pause_resume_and_lazy_readonly() {
     drop(store);
 
     // Resume in epoch 1 and add another skipped object.
-    let resumed =
-        ScanStore::open_for_resume(&scan_dir, make_governor()).expect("open_for_resume");
+    let resumed = ScanStore::open_for_resume(&scan_dir, make_governor()).expect("open_for_resume");
     {
         let mut w = resumed.open_worker_writer(0).expect("open worker 1");
         let mut s3 = ObjectScanSummary::new(3, "file:///bin.dat", ObjectStatus::Skipped);

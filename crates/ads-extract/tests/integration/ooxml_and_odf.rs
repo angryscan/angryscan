@@ -2894,7 +2894,12 @@ fn headerless_xlsx_and_ods_emit_row1_with_empty_name_and_preserve_explicit_heade
     let mut xlsx_sink = CapturingSink::default();
     let mut xlsx_input = ExtractInput::from_slice(&hl_xlsx);
     let xlsx_out = registry
-        .extract_with_escalation(&ProbeInfo::new(&hl_xlsx), &mut xlsx_input, &ctx, &mut xlsx_sink)
+        .extract_with_escalation(
+            &ProbeInfo::new(&hl_xlsx),
+            &mut xlsx_input,
+            &ctx,
+            &mut xlsx_sink,
+        )
         .unwrap();
     assert!(xlsx_out.is_completed());
     assert_eq!(xlsx_sink.records.len(), 2);
@@ -2949,7 +2954,12 @@ fn headerless_xlsx_and_ods_emit_row1_with_empty_name_and_preserve_explicit_heade
     let mut hdr_sink = CapturingSink::default();
     let mut hdr_input = ExtractInput::from_slice(&hdr_xlsx);
     registry
-        .extract_with_escalation(&ProbeInfo::new(&hdr_xlsx), &mut hdr_input, &ctx, &mut hdr_sink)
+        .extract_with_escalation(
+            &ProbeInfo::new(&hdr_xlsx),
+            &mut hdr_input,
+            &ctx,
+            &mut hdr_sink,
+        )
         .unwrap();
     assert_eq!(hdr_sink.records.len(), 1);
     assert_eq!(hdr_sink.records[0][0].name, "CardCol");
@@ -2989,7 +2999,12 @@ fn headerless_xlsx_and_ods_emit_row1_with_empty_name_and_preserve_explicit_heade
     let mut ods_sink = CapturingSink::default();
     let mut ods_input = ExtractInput::from_slice(&hl_ods);
     let ods_out = registry
-        .extract_with_escalation(&ProbeInfo::new(&hl_ods), &mut ods_input, &ctx, &mut ods_sink)
+        .extract_with_escalation(
+            &ProbeInfo::new(&hl_ods),
+            &mut ods_input,
+            &ctx,
+            &mut ods_sink,
+        )
         .unwrap();
     assert!(ods_out.is_completed());
     assert_eq!(ods_sink.records.len(), 2);

@@ -69,11 +69,13 @@ fn classify_csv_locator(item: &MaskItem) -> Option<CsvLocatorKind> {
 }
 
 fn is_csv_or_tsv_path(path: &Path) -> bool {
-    path.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
-        ext.eq_ignore_ascii_case("csv")
-            || ext.eq_ignore_ascii_case("tsv")
-            || ext.eq_ignore_ascii_case("tab")
-    })
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("csv")
+                || ext.eq_ignore_ascii_case("tsv")
+                || ext.eq_ignore_ascii_case("tab")
+        })
 }
 
 impl FormatRewriter for CsvFormatRewriter {

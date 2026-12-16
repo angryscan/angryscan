@@ -877,7 +877,9 @@ mod tests {
     use ads_validate::{BinTable, InMemoryDictionaryProvider};
     use semver::Version;
 
-    use crate::{ADS_SCRATCH_MIN_BYTES, EngineProgram, EngineScratch, RuleInput, ScanWindowContext};
+    use crate::{
+        ADS_SCRATCH_MIN_BYTES, EngineProgram, EngineScratch, RuleInput, ScanWindowContext,
+    };
 
     fn make_ls_detector(id: u16, key: &str, pattern: &str, case_insensitive: bool) -> Detector {
         Detector {
@@ -925,7 +927,10 @@ mod tests {
     #[test]
     fn exact_literal_set_zero_copy_skips_folded_buf_on_clean_text() {
         let mut dicts = InMemoryDictionaryProvider::new();
-        dicts.insert_bin_table("phrases", BinTable::from_entries(["ФСБ России", "Alpha Beta"]));
+        dicts.insert_bin_table(
+            "phrases",
+            BinTable::from_entries(["ФСБ России", "Alpha Beta"]),
+        );
         let det = make_ls_detector(
             0,
             "sec.exact",

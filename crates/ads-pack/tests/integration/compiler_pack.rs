@@ -2262,10 +2262,7 @@ fn schema_and_compiler_support_all_of_dmy_text_ru_token_set_opts_and_sequences()
         &pack_dir.join("pack.toml"),
         "pack_id = \"ads.m25f.test\"\npack_version = \"1.0.0\"\nmin_engine_abi = 1\n",
     );
-    write_file(
-        &pack_dir.join("dictionaries/us_first.txt"),
-        "bryan\njohn\n",
-    );
+    write_file(&pack_dir.join("dictionaries/us_first.txt"), "bryan\njohn\n");
     write_file(
         &pack_dir.join("dictionaries/us_last.txt"),
         "brown\nsmith\njones\ngrant\n",
@@ -2402,7 +2399,9 @@ tests:
     trust.add_pubkey(&sk.verifying_key().to_bytes()).unwrap();
     let pack = Pack::from_bytes(&bytes, &trust, &PackLoadLimits::default()).unwrap();
 
-    let us_det = pack.detector(pack.find_detector("us.full_name").unwrap()).unwrap();
+    let us_det = pack
+        .detector(pack.find_detector("us.full_name").unwrap())
+        .unwrap();
     assert!(matches!(
         &us_det.recognizer,
         RecognizerSpec::TokenSequence {
@@ -2423,7 +2422,9 @@ tests:
             },
         ]
     ));
-    let date_det = pack.detector(pack.find_detector("ru.birth_date").unwrap()).unwrap();
+    let date_det = pack
+        .detector(pack.find_detector("ru.birth_date").unwrap())
+        .unwrap();
     assert!(matches!(
         date_det.validators.as_slice(),
         [ValidatorSpec::CalendarDateRange {

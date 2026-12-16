@@ -711,7 +711,10 @@ fn f9_long_case_insensitive_user_signature_over_16kib_does_not_panic() {
 #[allow(clippy::too_many_lines)]
 fn literal_set_and_gaps_support_unicode_nbsp_nnbsp_and_newlines() {
     let mut dicts = InMemoryDictionaryProvider::new();
-    dicts.insert_bin_table("agencies", BinTable::from_entries(["ФСБ России", "мвд россии"]));
+    dicts.insert_bin_table(
+        "agencies",
+        BinTable::from_entries(["ФСБ России", "мвд россии"]),
+    );
 
     let det_exact = make_detector(
         0,
@@ -818,10 +821,7 @@ fn literal_set_and_gaps_support_unicode_nbsp_nnbsp_and_newlines() {
         .collect();
 
     assert_eq!(exact_hits, vec!["ФСБ\u{00A0}России"]);
-    assert_eq!(
-        ci_hits,
-        vec!["ФСБ\u{00A0}России", "МВД\u{202F}\n\tРоссии"]
-    );
+    assert_eq!(ci_hits, vec!["ФСБ\u{00A0}России", "МВД\u{202F}\n\tРоссии"]);
     assert_eq!(kv_hits, vec!["Secr3t1"]);
     assert_eq!(dp_hits, vec!["Passw0rd2"]);
 }

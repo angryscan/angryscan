@@ -122,7 +122,10 @@ pub(crate) fn classify_chunk_meta(
         };
     }
 
-    if matches!(locator_segments.last(), Some(LocatorSegment::JsonPath { .. })) {
+    if matches!(
+        locator_segments.last(),
+        Some(LocatorSegment::JsonPath { .. })
+    ) {
         return StreamLocatorMeta::LogicalJsonPath {
             full_locator: locator_segments.to_vec(),
         };
@@ -132,9 +135,9 @@ pub(crate) fn classify_chunk_meta(
         && !has_non_prose_boundary_segment(prefix)
         && start <= end
     {
-        let exact_raw_start =
-            (end.saturating_sub(start) == u64::try_from(text_len).unwrap_or(u64::MAX))
-                .then_some(start);
+        let exact_raw_start = (end.saturating_sub(start)
+            == u64::try_from(text_len).unwrap_or(u64::MAX))
+        .then_some(start);
         return StreamLocatorMeta::LogicalFileRange {
             prefix_segments: prefix.to_vec(),
             pieces: vec![HtmlRangePiece {
@@ -331,12 +334,11 @@ impl StreamLocatorMeta {
                 has_trailing_file_range: *has_trailing_file_range,
                 offset_map: a_map.concat(b_map)?,
             }),
-            (
-                Self::LogicalJsonPath { full_locator },
-                Self::LogicalJsonPath { .. },
-            ) => Some(Self::LogicalJsonPath {
-                full_locator: full_locator.clone(),
-            }),
+            (Self::LogicalJsonPath { full_locator }, Self::LogicalJsonPath { .. }) => {
+                Some(Self::LogicalJsonPath {
+                    full_locator: full_locator.clone(),
+                })
+            }
             (
                 Self::LogicalFileRange {
                     prefix_segments,
@@ -405,10 +407,11 @@ impl StreamLocatorMeta {
                     .find(|p| p.utf8_start <= rel_start && rel_end <= p.utf8_end)
                     && let Some(rs) = p.exact_raw_start
                 {
-                    let start =
-                        rs.saturating_add(u64::try_from(rel_start - p.utf8_start).unwrap_or(u64::MAX));
-                    let end =
-                        rs.saturating_add(u64::try_from(rel_end - p.utf8_start).unwrap_or(u64::MAX));
+                    let start = rs.saturating_add(
+                        u64::try_from(rel_start - p.utf8_start).unwrap_or(u64::MAX),
+                    );
+                    let end = rs
+                        .saturating_add(u64::try_from(rel_end - p.utf8_start).unwrap_or(u64::MAX));
                     segs.push(LocatorSegment::FileByteRange { start, end });
                     return segs;
                 }
@@ -588,7 +591,9 @@ impl PendingTailState {
         };
 
         let prefix_and_tail_meta = if prefix_len > 0 {
-            self.prefix_meta.as_ref()?.concat_window(prefix_len, tail_meta)?
+            self.prefix_meta
+                .as_ref()?
+                .concat_window(prefix_len, tail_meta)?
         } else {
             tail_meta.clone()
         };
@@ -655,8 +660,7 @@ impl PendingTailState {
         }
 
         let raw_prefix_start = split_rel.saturating_sub(overlap_bytes);
-        let new_prefix_rel =
-            align_split_ceil(window_buf, map_ref, raw_prefix_start).min(split_rel);
+        let new_prefix_rel = align_split_ceil(window_buf, map_ref, raw_prefix_start).min(split_rel);
         let new_prefix_meta = window_meta.slice(new_prefix_rel, split_rel);
         let new_tail_meta = window_meta.slice(split_rel, window_buf.len());
         match (new_prefix_meta, new_tail_meta) {
@@ -721,7 +725,9 @@ impl PendingTailState {
             return None;
         };
         let window_meta = if prefix_len > 0 {
-            self.prefix_meta.as_ref()?.concat_window(prefix_len, tail_meta)?
+            self.prefix_meta
+                .as_ref()?
+                .concat_window(prefix_len, tail_meta)?
         } else {
             tail_meta.clone()
         };
@@ -862,8 +868,7 @@ impl PendingTailState {
                     span_index,
                     shared,
                 )
-            } else if let Some(saved) = self.pending_meta.remove(&(f.start, f.end, f.detector_id))
-            {
+            } else if let Some(saved) = self.pending_meta.remove(&(f.start, f.end, f.detector_id)) {
                 saved
             } else {
                 continue;
@@ -965,11 +970,10 @@ impl PendingTailState {
         }
 
         let cutoff = (!is_eof).then_some(core_end_stream);
-        let flushed = resolve_closed_stream_components_before(
-            &mut self.pending_candidates,
-            cutoff,
-            |id| shared.plan.detector_key(id),
-        );
+        let flushed =
+            resolve_closed_stream_components_before(&mut self.pending_candidates, cutoff, |id| {
+                shared.plan.detector_key(id)
+            });
 
         self.emit_flushed_findings(
             object_id,

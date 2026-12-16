@@ -8,9 +8,7 @@ use ads_detect::{
     scan_record_with_candidates, scan_text, scan_text_with_candidates,
 };
 use ads_mask::{MaskConfig, MaskStrategy};
-use ads_pack::{
-    ADSPACK_MAGIC, Pack, RecognizerSpec, ScoringConfig, compute_pack_key_id,
-};
+use ads_pack::{ADSPACK_MAGIC, Pack, RecognizerSpec, ScoringConfig, compute_pack_key_id};
 use ads_pattern::{BoundaryRule, BoundarySpec};
 use ads_types::{FindingFlags, Normalizer, Severity};
 use ads_validate::{
@@ -335,8 +333,16 @@ fn calibration_text_subthreshold_validation_arbitration_user_rules_and_parity() 
         .collect();
 
     // Invalid INN and CUST-FAIL01 must NOT appear.
-    assert!(!keys_and_spans.iter().any(|(_, s, _, _)| *s == "500100732250"));
-    assert!(!keys_and_spans.iter().any(|(_, s, _, _)| *s == "CUST-FAIL01"));
+    assert!(
+        !keys_and_spans
+            .iter()
+            .any(|(_, s, _, _)| *s == "500100732250")
+    );
+    assert!(
+        !keys_and_spans
+            .iter()
+            .any(|(_, s, _, _)| *s == "CUST-FAIL01")
+    );
 
     // Valid sub-threshold INN must appear with exact logit -1.0.
     let inn_cand = diag_rust
@@ -379,7 +385,11 @@ fn calibration_text_subthreshold_validation_arbitration_user_rules_and_parity() 
         .expect("CUST-UNKN01");
     assert!(!cust_unkn.passed_threshold);
     assert!(!cust_unkn.survived_arbitration);
-    assert!(cust_unkn.flags.contains(FindingFlags::UNVERIFIED_PLUGIN_ERROR));
+    assert!(
+        cust_unkn
+            .flags
+            .contains(FindingFlags::UNVERIFIED_PLUGIN_ERROR)
+    );
 
     // Arbitration loser & winner
     let inner = diag_rust

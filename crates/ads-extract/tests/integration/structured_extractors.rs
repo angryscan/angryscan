@@ -1965,10 +1965,18 @@ fn gate4_minors_f6_f7_f9_f10_regressions() {
 fn encode_utf16(s: &str, big_endian: bool, with_bom: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.len().saturating_mul(2) + 2);
     if with_bom {
-        out.extend_from_slice(if big_endian { &[0xFE, 0xFF] } else { &[0xFF, 0xFE] });
+        out.extend_from_slice(if big_endian {
+            &[0xFE, 0xFF]
+        } else {
+            &[0xFF, 0xFE]
+        });
     }
     for u in s.encode_utf16() {
-        out.extend_from_slice(&if big_endian { u.to_be_bytes() } else { u.to_le_bytes() });
+        out.extend_from_slice(&if big_endian {
+            u.to_be_bytes()
+        } else {
+            u.to_le_bytes()
+        });
     }
     out
 }
@@ -2063,8 +2071,8 @@ fn utf16le_and_utf16be_json_and_jsonl_probe_extract_and_fast_scan() {
         (true, true, "UTF-16BE"),
     ] {
         let bytes = encode_utf16(&jsonl_lines, big_endian, with_bom);
-        let probe = ProbeInfo::new(&bytes[..bytes.len().min(8192)])
-            .with_total_len(bytes.len() as u64);
+        let probe =
+            ProbeInfo::new(&bytes[..bytes.len().min(8192)]).with_total_len(bytes.len() as u64);
         assert_eq!(
             JsonExtractor::new().probe(&probe),
             ProbeMatch::Magic,
@@ -2094,9 +2102,13 @@ fn utf16le_and_utf16be_json_and_jsonl_probe_extract_and_fast_scan() {
         assert!(sink.records[0][0].locator_segments.iter().any(|seg| {
             matches!(seg, LocatorSegment::FileByteRange { start, end } if *start == bom_len && *end > *start)
         }));
-        assert!(sink.records[0][0].locator_segments.contains(&LocatorSegment::JsonPath {
-            path: String::from("$[0].email"),
-        }));
+        assert!(
+            sink.records[0][0]
+                .locator_segments
+                .contains(&LocatorSegment::JsonPath {
+                    path: String::from("$[0].email"),
+                })
+        );
 
         // RandomAccess FastScan
         let fast_ctx = ExtractContext::new(tight_governor()).with_read_plan(ReadPlan::FastScan {
@@ -2172,8 +2184,10 @@ fn nested_keyless_arrays_group_rows_into_record_batches_while_root_1d_array_stay
         let mut emails = 0usize;
         let mut passes = 0usize;
         for batch in records {
-            let borrowed: Vec<RecordField<'_>> =
-                batch.iter().map(OwnedRecordField::as_detect_field).collect();
+            let borrowed: Vec<RecordField<'_>> = batch
+                .iter()
+                .map(OwnedRecordField::as_detect_field)
+                .collect();
             let out = scan_record(&plan, scratch, &borrowed, None).unwrap();
             for f in out.findings {
                 if f.detector_key == "pii.email" {
@@ -2197,16 +2211,28 @@ fn nested_keyless_arrays_group_rows_into_record_batches_while_root_1d_array_stay
             &mut ads_extract::AttemptEmitter::new(&mut sink, None),
         )
         .unwrap();
-    assert_eq!(sink.records.len(), 2, "expected 2 row RecordBatches for [[...]]");
+    assert_eq!(
+        sink.records.len(),
+        2,
+        "expected 2 row RecordBatches for [[...]]"
+    );
     assert_eq!(sink.chunks.len(), 0);
     assert_eq!(sink.records[0].len(), 2);
     assert!(sink.records[0].iter().all(|f| f.name.is_empty()));
-    assert!(sink.records[0][0].locator_segments.contains(&LocatorSegment::JsonPath {
-        path: String::from("$[0][0]"),
-    }));
-    assert!(sink.records[1][1].locator_segments.contains(&LocatorSegment::JsonPath {
-        path: String::from("$[1][1]"),
-    }));
+    assert!(
+        sink.records[0][0]
+            .locator_segments
+            .contains(&LocatorSegment::JsonPath {
+                path: String::from("$[0][0]"),
+            })
+    );
+    assert!(
+        sink.records[1][1]
+            .locator_segments
+            .contains(&LocatorSegment::JsonPath {
+                path: String::from("$[1][1]"),
+            })
+    );
     assert_eq!(count_cell_hits(&sink.records, &mut scratch), (2, 2));
 
     // 2. Object-wrapped 2D array {"rows": [[...], [...]]} -> row-by-row RecordBatch with name = ""
@@ -2221,11 +2247,19 @@ fn nested_keyless_arrays_group_rows_into_record_batches_while_root_1d_array_stay
             &mut ads_extract::AttemptEmitter::new(&mut sink, None),
         )
         .unwrap();
-    assert_eq!(sink.records.len(), 2, "expected 2 row RecordBatches for rows:[[...]]");
+    assert_eq!(
+        sink.records.len(),
+        2,
+        "expected 2 row RecordBatches for rows:[[...]]"
+    );
     assert!(sink.records[0].iter().all(|f| f.name.is_empty()));
-    assert!(sink.records[0][0].locator_segments.contains(&LocatorSegment::JsonPath {
-        path: String::from("$.rows[0][0]"),
-    }));
+    assert!(
+        sink.records[0][0]
+            .locator_segments
+            .contains(&LocatorSegment::JsonPath {
+                path: String::from("$.rows[0][0]"),
+            })
+    );
     assert_eq!(count_cell_hits(&sink.records, &mut scratch), (2, 2));
 
     // 3. JSONL top-level arrays ["...", "..."]\n["...", "..."]\n -> row RecordBatch with name = ""
@@ -2240,11 +2274,19 @@ fn nested_keyless_arrays_group_rows_into_record_batches_while_root_1d_array_stay
             &mut ads_extract::AttemptEmitter::new(&mut sink, None),
         )
         .unwrap();
-    assert_eq!(sink.records.len(), 2, "expected 2 row RecordBatches for JSONL [...]");
+    assert_eq!(
+        sink.records.len(),
+        2,
+        "expected 2 row RecordBatches for JSONL [...]"
+    );
     assert!(sink.records[0].iter().all(|f| f.name.is_empty()));
-    assert!(sink.records[1][1].locator_segments.contains(&LocatorSegment::JsonPath {
-        path: String::from("$[1][1]"),
-    }));
+    assert!(
+        sink.records[1][1]
+            .locator_segments
+            .contains(&LocatorSegment::JsonPath {
+                path: String::from("$[1][1]"),
+            })
+    );
     assert_eq!(count_cell_hits(&sink.records, &mut scratch), (2, 2));
 
     // 4. Flat 1D root array ["p1", "p2"] must remain isolated TextChunks (is_cell = false)
@@ -2331,7 +2373,9 @@ fn xml_prose_leaves_emit_text_chunks_and_isolate_from_record_batches() {
     // (isolated from trailing <note>), and domain tags stay in RecordBatch.
     assert!(
         sink.records.iter().any(|batch| {
-            batch.iter().any(|f| f.name == "item" && f.value == "before_para")
+            batch
+                .iter()
+                .any(|f| f.name == "item" && f.value == "before_para")
                 && batch.iter().all(|f| f.name != "note")
         }),
         "expected parent <item> to flush before prose leaf: {:?}",
@@ -2339,8 +2383,18 @@ fn xml_prose_leaves_emit_text_chunks_and_isolate_from_record_batches() {
     );
     let (emails, passes, _, _) = scan_records_for_email_and_password(&sink.records);
     assert_eq!((emails, passes), (1, 1));
-    assert!(sink.records.iter().flatten().any(|f| f.name == "note" && f.value == "Domain note stays record"));
-    assert!(sink.records.iter().flatten().any(|f| f.name == "p" && f.value == "With attr stays record"));
+    assert!(
+        sink.records
+            .iter()
+            .flatten()
+            .any(|f| f.name == "note" && f.value == "Domain note stays record")
+    );
+    assert!(
+        sink.records
+            .iter()
+            .flatten()
+            .any(|f| f.name == "p" && f.value == "With attr stays record")
+    );
 }
 
 #[test]
@@ -2392,7 +2446,11 @@ fn oversized_jsonl_fast_scan_flushes_fields_and_preserves_io_errors() {
         let mut input = ExtractInput::from_sequential(&mut cursor, None);
         let mut sink = CapturingSink::default();
         let outcome = JsonExtractor::new()
-            .extract(&mut input, &fast_ctx, &mut AttemptEmitter::new(&mut sink, None))
+            .extract(
+                &mut input,
+                &fast_ctx,
+                &mut AttemptEmitter::new(&mut sink, None),
+            )
             .unwrap_or_else(|e| panic!("FastScan truncation failed for {label}: {e:?}"));
         assert!(
             matches!(

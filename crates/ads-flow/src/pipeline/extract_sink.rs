@@ -1185,8 +1185,7 @@ impl<'b> PipelineExtractSink<'_, 'b> {
         if let Some(wd) = self.watchdog {
             wd.touch();
         }
-        let curr_meta =
-            classify_chunk_meta(text.len(), locator_segments, base_offset, offset_map);
+        let curr_meta = classify_chunk_meta(text.len(), locator_segments, base_offset, offset_map);
         if matches!(curr_meta, StreamLocatorMeta::Isolated) {
             self.flush_active_pending_tail()?;
             let output = match scan_text_with_analyzers(
@@ -1342,8 +1341,10 @@ impl ExtractSink for PipelineExtractSink<'_, '_> {
                 structural,
             } => {
                 if let Some(frame) = self.child_frames.last_mut() {
-                    frame.storage.scanned_bytes =
-                        frame.storage.scanned_bytes.saturating_add(scanned_bytes_delta);
+                    frame.storage.scanned_bytes = frame
+                        .storage
+                        .scanned_bytes
+                        .saturating_add(scanned_bytes_delta);
                 } else {
                     self.stats.scanned_bytes =
                         self.stats.scanned_bytes.saturating_add(scanned_bytes_delta);
@@ -1456,7 +1457,10 @@ impl ExtractSink for PipelineExtractSink<'_, '_> {
             }
             return;
         }
-        self.stats.scanned_bytes = self.stats.scanned_bytes.saturating_add(storage.scanned_bytes);
+        self.stats.scanned_bytes = self
+            .stats
+            .scanned_bytes
+            .saturating_add(storage.scanned_bytes);
         if storage.preliminary_hits > 0
             && let Some(handle) = &self.active_handle
         {
@@ -2056,10 +2060,10 @@ mod tests {
         cfg: &super::super::config::PipelineConfig,
         plan: Arc<ads_detect::DetectionPlan>,
     ) -> PipelineShared<'_> {
-        use std::sync::atomic::AtomicBool;
         use ads_extract::ExtractorRegistry;
         use ads_mem::{MemoryGovernor, MemoryPlan, MemoryProfile, PoolCapacities};
         use ads_sink::TelemetryTracker;
+        use std::sync::atomic::AtomicBool;
 
         let caps = PoolCapacities {
             compute_scratch: 1024 * 1024,
@@ -2329,7 +2333,10 @@ mod tests {
         // Mode B HTML continuity: merges within 256 KiB, rejects > 256 KiB gap, rejects SpreadsheetCell/DocumentPage.
         let h1 = classify_chunk_meta(
             100,
-            &[LocatorSegment::FileByteRange { start: 0, end: 66_000 }],
+            &[LocatorSegment::FileByteRange {
+                start: 0,
+                end: 66_000,
+            }],
             None,
             None,
         );
@@ -2400,8 +2407,10 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn commit_child_attempt_quota_exceeded_marks_only_object_errored_not_fatal_detect() {
-        use std::sync::atomic::AtomicBool;
-        use ads_detect::{DetectionPlan, DetectionScratch, PlanOptions, ScratchBudget, UserSigBoundary, UserSignature};
+        use ads_detect::{
+            DetectionPlan, DetectionScratch, PlanOptions, ScratchBudget, UserSigBoundary,
+            UserSignature,
+        };
         use ads_extract::{
             AttemptEmitter, ExtractContext, ExtractEvent, ExtractInput, ExtractOutcome,
             ExtractorCapabilities, ExtractorRegistry, ExtractorTier, FormatExtractor, ProbeInfo,
@@ -2410,12 +2419,17 @@ mod tests {
         use ads_mask::MaskConfig;
         use ads_mem::{MemoryGovernor, MemoryPlan, MemoryProfile, PoolCapacities};
         use ads_sink::{FindingBatch, TelemetryTracker, WorkerResultWriter};
+        use std::sync::atomic::AtomicBool;
 
         struct ChildQuotaZipExtractor;
         impl FormatExtractor for ChildQuotaZipExtractor {
             fn capabilities(&self) -> ExtractorCapabilities {
-                ExtractorCapabilities::new("test.quota_arc", "test_quota", ExtractorTier::BuiltinStandard)
-                    .with_container(true)
+                ExtractorCapabilities::new(
+                    "test.quota_arc",
+                    "test_quota",
+                    ExtractorTier::BuiltinStandard,
+                )
+                .with_container(true)
             }
             fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
                 if info.head.starts_with(b"QARC") {
@@ -2449,7 +2463,11 @@ mod tests {
         struct InnerChildExtractor;
         impl FormatExtractor for InnerChildExtractor {
             fn capabilities(&self) -> ExtractorCapabilities {
-                ExtractorCapabilities::new("test.quota_child", "test_qchild", ExtractorTier::BuiltinStandard)
+                ExtractorCapabilities::new(
+                    "test.quota_child",
+                    "test_qchild",
+                    ExtractorTier::BuiltinStandard,
+                )
             }
             fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
                 if info.head.starts_with(b"QCHILD") {
@@ -2507,9 +2525,11 @@ mod tests {
             DetectionPlan::from_sources_with_options(Vec::new(), &BTreeSet::new(), &opts).unwrap(),
         );
         // Very tight ScratchBudget triggers ScratchLimitExceeded inside commit_child_attempt.
-        let mut scratch =
-            DetectionScratch::new(&plan, ScratchBudget::new(ads_detect::ADS_SCRATCH_MIN_BYTES).unwrap())
-                .unwrap();
+        let mut scratch = DetectionScratch::new(
+            &plan,
+            ScratchBudget::new(ads_detect::ADS_SCRATCH_MIN_BYTES).unwrap(),
+        )
+        .unwrap();
 
         let mut reg = ExtractorRegistry::new();
         reg.register(Arc::new(ChildQuotaZipExtractor));
@@ -2575,7 +2595,10 @@ mod tests {
             64 * 1024,
             true,
         );
-        assert!(res.is_ok(), "QuotaExceeded in child commit must not abort pipeline: {res:?}");
+        assert!(
+            res.is_ok(),
+            "QuotaExceeded in child commit must not abort pipeline: {res:?}"
+        );
         assert_eq!(writer.0.len(), 1);
         assert_eq!(writer.0[0].status, ObjectStatus::Errored);
         assert_eq!(writer.0[0].error_kind, Some(ErrorKind::QuotaExceeded));

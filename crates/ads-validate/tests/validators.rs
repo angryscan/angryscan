@@ -2075,11 +2075,25 @@ fn token_set_check_comma_punctuation_and_hyphenated_options() {
     }];
 
     assert_eq!(
-        validate_chain(&us_name_val, "us.full_name", b"Brown, Bryan", Some(&dicts), None).verdict,
+        validate_chain(
+            &us_name_val,
+            "us.full_name",
+            b"Brown, Bryan",
+            Some(&dicts),
+            None
+        )
+        .verdict,
         Verdict::Pass
     );
     assert_eq!(
-        validate_chain(&us_name_val, "us.full_name", b"Smith, John", Some(&dicts), None).verdict,
+        validate_chain(
+            &us_name_val,
+            "us.full_name",
+            b"Smith, John",
+            Some(&dicts),
+            None
+        )
+        .verdict,
         Verdict::Pass
     );
     assert_eq!(
@@ -2148,7 +2162,14 @@ fn calendar_date_range_dmy_text_ru_validates_leap_years_and_unicode_ws() {
         "31 декабря 2020 г.",
     ] {
         assert_eq!(
-            validate_chain(std::slice::from_ref(&spec), "ru.birth_date", ok.as_bytes(), None, None).verdict,
+            validate_chain(
+                std::slice::from_ref(&spec),
+                "ru.birth_date",
+                ok.as_bytes(),
+                None,
+                None
+            )
+            .verdict,
             Verdict::Pass,
             "expected Pass for {ok:?}"
         );
@@ -2164,7 +2185,14 @@ fn calendar_date_range_dmy_text_ru_validates_leap_years_and_unicode_ws() {
         "21августа 1959",
     ] {
         assert_eq!(
-            validate_chain(std::slice::from_ref(&spec), "ru.birth_date", bad.as_bytes(), None, None).verdict,
+            validate_chain(
+                std::slice::from_ref(&spec),
+                "ru.birth_date",
+                bad.as_bytes(),
+                None,
+                None
+            )
+            .verdict,
             Verdict::Fail,
             "expected Fail for {bad:?}"
         );

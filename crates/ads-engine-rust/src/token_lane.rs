@@ -80,9 +80,7 @@ struct TokenSequenceRule {
 
 impl TokenSequenceRule {
     fn allows_any_comma(&self) -> bool {
-        self.sequences
-            .iter()
-            .any(|s| s.comma_after_index.is_some())
+        self.sequences.iter().any(|s| s.comma_after_index.is_some())
     }
 }
 
@@ -239,8 +237,7 @@ fn compile_token_sequence_rule(
     sorted_counts.sort_unstable();
     sorted_counts.dedup();
 
-    let can_read_initials =
-        *allow_initials || sequences.iter().any(|s| s.allow_initials_mask != 0);
+    let can_read_initials = *allow_initials || sequences.iter().any(|s| s.allow_initials_mask != 0);
 
     Ok(Some(TokenSequenceRule {
         rule: CompiledRuleMeta::from_linear(rule_index, linear, det.boundary.clone()),
@@ -309,8 +306,8 @@ fn scan_token_sequence_rule(
                     let first_idx = (ring_head + MAX_TOKEN_WINDOW - wc) % MAX_TOKEN_WINDOW;
                     let span_start = ring[first_idx].start;
                     let span_end = slot.end;
-                    let _ =
-                        scratch.push_validated_detector_span(&spec.rule, ctx, span_start, span_end)?;
+                    let _ = scratch
+                        .push_validated_detector_span(&spec.rule, ctx, span_start, span_end)?;
                 }
             }
         } else {
@@ -325,8 +322,8 @@ fn scan_token_sequence_rule(
                     let first_idx = (ring_head + MAX_TOKEN_WINDOW - wc) % MAX_TOKEN_WINDOW;
                     let span_start = ring[first_idx].start;
                     let span_end = slot.end;
-                    let _ =
-                        scratch.push_validated_detector_span(&spec.rule, ctx, span_start, span_end)?;
+                    let _ = scratch
+                        .push_validated_detector_span(&spec.rule, ctx, span_start, span_end)?;
                 }
             }
         }
@@ -765,9 +762,7 @@ fn is_valid_separator(
             && gap.chars().count() <= MAX_INITIAL_SEP_CHARS
             && gap.chars().all(is_horiz_ws_char);
     }
-    !gap.is_empty()
-        && gap.chars().count() <= MAX_WORD_SEP_CHARS
-        && gap.chars().all(is_word_ws_char)
+    !gap.is_empty() && gap.chars().count() <= MAX_WORD_SEP_CHARS && gap.chars().all(is_word_ws_char)
 }
 
 fn scan_ws_run(text: &str, mut pos: usize) -> usize {

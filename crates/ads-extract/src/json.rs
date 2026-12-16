@@ -111,10 +111,11 @@ impl FormatExtractor for JsonExtractor {
         // Read a small leading window to auto-detect encoding and JSON vs JSONL vs empty input
         // without loading the whole stream into memory.
         let (head, encoding, bom_len) = read_initial_head_and_encoding(input, ctx)?;
-        let confirmed_eof = input.known_len().map_or(
-            head.len() < PROBE_HEAD_MAX_BYTES,
-            |total| total <= u64::try_from(head.len()).unwrap_or(u64::MAX),
-        );
+        let confirmed_eof = input
+            .known_len()
+            .map_or(head.len() < PROBE_HEAD_MAX_BYTES, |total| {
+                total <= u64::try_from(head.len()).unwrap_or(u64::MAX)
+            });
         let has_more = !confirmed_eof;
 
         let raw_body = &head[bom_len..];
@@ -1062,7 +1063,11 @@ fn align_window_start_to_newline(
 ) -> Result<Option<u64>, ExtractError> {
     if let Some(big_endian) = utf16_be {
         let rel = start.saturating_sub(bom_len);
-        let aligned_in = if rel % 2 == 1 { start.saturating_add(1) } else { start };
+        let aligned_in = if rel % 2 == 1 {
+            start.saturating_add(1)
+        } else {
+            start
+        };
         if aligned_in >= end {
             return Ok(None);
         }
@@ -1260,8 +1265,7 @@ fn extract_jsonl_random_access_fast_scan(
         if raw_start >= end {
             continue;
         }
-        let Some(start) =
-            align_window_start_to_newline(input, raw_start, end, bom_len, utf16_be)?
+        let Some(start) = align_window_start_to_newline(input, raw_start, end, bom_len, utf16_be)?
         else {
             continue;
         };
@@ -1445,7 +1449,9 @@ fn stream_oversized_jsonl_line<R: Read>(
         let mut json_reader = JsonStreamReader::new_custom(&mut utf16_adapter, settings);
         let res = visit_top_value_optional(&mut json_reader, &mut state);
         let res = match res {
-            Ok(()) => json_reader.consume_trailing_whitespace().map_err(JsonVisitErr::from),
+            Ok(()) => json_reader
+                .consume_trailing_whitespace()
+                .map_err(JsonVisitErr::from),
             Err(err) => Err(err),
         };
         let cancelled = utf16_adapter.json_was_cancelled();
@@ -1456,7 +1462,9 @@ fn stream_oversized_jsonl_line<R: Read>(
         let mut json_reader = JsonStreamReader::new_custom(&mut utf8_adapter, settings);
         let res = visit_top_value_optional(&mut json_reader, &mut state);
         let res = match res {
-            Ok(()) => json_reader.consume_trailing_whitespace().map_err(JsonVisitErr::from),
+            Ok(()) => json_reader
+                .consume_trailing_whitespace()
+                .map_err(JsonVisitErr::from),
             Err(err) => Err(err),
         };
         let cancelled = utf8_adapter.json_was_cancelled();
@@ -2053,8 +2061,13 @@ mod tests {
                 let mut cursor = Cursor::new(raw.as_slice());
                 let adapter = InputReadAdapter::new(&mut cursor, &ctx, None, false);
                 let mut buf_reader = BufReader::with_capacity(1, adapter);
-                let mut line_reader =
-                    OversizedLineReader::new(Vec::new(), &mut buf_reader, &ctx, false, Some(big_endian));
+                let mut line_reader = OversizedLineReader::new(
+                    Vec::new(),
+                    &mut buf_reader,
+                    &ctx,
+                    false,
+                    Some(big_endian),
+                );
 
                 assert_eq!(line_reader.read(&mut []).unwrap(), 0);
 
@@ -2093,7 +2106,10 @@ mod tests {
                     },
                 )
                 .text;
-                assert_eq!(decoded_rest, "efg", "be={big_endian} chunk_size={chunk_size}");
+                assert_eq!(
+                    decoded_rest, "efg",
+                    "be={big_endian} chunk_size={chunk_size}"
+                );
             }
         }
     }

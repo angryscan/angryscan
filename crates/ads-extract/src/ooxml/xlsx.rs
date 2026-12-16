@@ -1731,7 +1731,9 @@ impl<'a> XlsxSheetState<'a> {
         }
         match start.local_name().as_ref() {
             b"row" => {
-                if byte_cap.is_some_and(|cap| !matches!(self.header_status, HeaderRowStatus::Unchecked) && pos >= cap) {
+                if byte_cap.is_some_and(|cap| {
+                    !matches!(self.header_status, HeaderRowStatus::Unchecked) && pos >= cap
+                }) {
                     return Ok(true);
                 }
                 self.in_row = true;
@@ -1782,7 +1784,9 @@ impl<'a> XlsxSheetState<'a> {
     ) -> Result<bool, ExtractError> {
         let local = empty.local_name();
         if local.as_ref() == b"row" {
-            if byte_cap.is_some_and(|cap| !matches!(self.header_status, HeaderRowStatus::Unchecked) && pos >= cap) {
+            if byte_cap.is_some_and(|cap| {
+                !matches!(self.header_status, HeaderRowStatus::Unchecked) && pos >= cap
+            }) {
                 return Ok(true);
             }
             self.cur_row =

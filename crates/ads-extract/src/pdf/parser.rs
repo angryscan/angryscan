@@ -1339,7 +1339,9 @@ fn resolve_optional_int(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StreamFilterSpec {
-    Flate { predictor: Option<PngPredictorParms> },
+    Flate {
+        predictor: Option<PngPredictorParms>,
+    },
     Ascii85,
 }
 
@@ -2492,7 +2494,10 @@ mod tests {
         // Error cases
         assert!(decode(b"a~>").is_err(), "1-char tail must fail");
         assert!(decode(b"az~>").is_err(), "'z' inside group must fail");
-        assert!(decode(b"s8W-\"~>").is_err(), "> u32::MAX overflow must fail");
+        assert!(
+            decode(b"s8W-\"~>").is_err(),
+            "> u32::MAX overflow must fail"
+        );
         assert!(decode(b"5sdq,v~>").is_err(), "invalid char 'v' must fail");
         assert!(decode(b"5sdq,~").is_err(), "truncated '~' must fail");
         assert!(decode(b"5sdq,~x").is_err(), "'~' without '>' must fail");

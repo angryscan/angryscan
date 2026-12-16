@@ -2144,11 +2144,7 @@ fn parity_long_hyphenated_tokens_over_2048_bytes_dict_stop_and_suffix() {
     let tail_zz = format!("A{}zz", "a".repeat(238));
     long_suffix_parts.push(tail_zz.as_str());
     let long_suffix = long_suffix_parts.join("-");
-    let long_stop = format!(
-        "{}-B{}zz",
-        [part.as_str(); 8].join("-"),
-        "b".repeat(238)
-    );
+    let long_stop = format!("{}-B{}zz", [part.as_str(); 8].join("-"), "b".repeat(238));
     // Token whose prefix before byte 2048 ends in `part-A...zz`, but actual end is `part-A...xx`.
     let mut long_false_suffix_parts = vec![part.as_str(); 8];
     let false_p8 = format!("A{}zz", "a".repeat(110));
@@ -2165,8 +2161,14 @@ fn parity_long_hyphenated_tokens_over_2048_bytes_dict_stop_and_suffix() {
 
     let sk = signing_key(43);
     let mut dicts = InMemoryDictionaryProvider::new();
-    dicts.insert_fst_set("long_dict", FstSet::from_entries([long_match.to_lowercase()]));
-    dicts.insert_fst_set("long_stop", FstSet::from_entries([long_stop.to_lowercase()]));
+    dicts.insert_fst_set(
+        "long_dict",
+        FstSet::from_entries([long_match.to_lowercase()]),
+    );
+    dicts.insert_fst_set(
+        "long_stop",
+        FstSet::from_entries([long_stop.to_lowercase()]),
+    );
 
     let specs = [
         DetSpec {
@@ -2237,8 +2239,9 @@ fn parity_long_hyphenated_tokens_over_2048_bytes_dict_stop_and_suffix() {
         .new_scratch(&ref_plan, ScratchBudget::default())
         .unwrap();
 
-    let text =
-        format!("{long_match} Name; {long_suffix} Name; {long_stop} Name; {long_false_suffix} Name");
+    let text = format!(
+        "{long_match} Name; {long_suffix} Name; {long_stop} Name; {long_false_suffix} Name"
+    );
     let out_rust = scan_text(&rust_plan, &mut rust_scratch, &text, None).unwrap();
     let out_ref = ReferenceEngine::new()
         .scan_text(&ref_plan, &mut ref_scratch, &text, None)

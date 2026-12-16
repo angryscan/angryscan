@@ -403,8 +403,8 @@ fn verify_context_reveal(
 ) -> String {
     let key_id = compute_key_id(&master_key);
     let (_cat, keys) = make_catalog_and_keys(plan, master_key);
-    let service =
-        RevealContextService::new(Arc::clone(plan)).with_resolver(Box::new(FormatLocatorResolver::new()));
+    let service = RevealContextService::new(Arc::clone(plan))
+        .with_resolver(Box::new(FormatLocatorResolver::new()));
     let mut req = RevealContextRequest::new(
         file_path,
         &finding.locator,
@@ -421,7 +421,8 @@ fn verify_context_reveal(
             ..
         } => {
             assert_eq!(
-                status, SpanVerifyStatus::Verified,
+                status,
+                SpanVerifyStatus::Verified,
                 "expected Verified reveal for {:?}, got {status:?}",
                 finding.locator
             );
@@ -471,7 +472,11 @@ fn root_and_archive_utf8_text_256k_boundary_detects_once_and_reveals() {
         },
     );
 
-    assert_eq!(findings.len(), 2, "expected 1 root + 1 archive finding, got {findings:?}");
+    assert_eq!(
+        findings.len(),
+        2,
+        "expected 1 root + 1 archive finding, got {findings:?}"
+    );
 
     let (catalog, keys) = make_catalog_and_keys(&plan, master_key);
     let key_id = compute_key_id(&master_key);
@@ -484,7 +489,10 @@ fn root_and_archive_utf8_text_256k_boundary_detects_once_and_reveals() {
     let [LocatorSegment::FileByteRange { start, end }] = root_f.locator.segments.as_slice() else {
         panic!("unexpected root locator {:?}", root_f.locator);
     };
-    assert_eq!((*start as usize, *end as usize), (262_144 - 8, 262_144 - 8 + TEST_CARD.len()));
+    assert_eq!(
+        (*start as usize, *end as usize),
+        (262_144 - 8, 262_144 - 8 + TEST_CARD.len())
+    );
     match OnDemandReveal::reveal(
         &RevealRequest {
             file_path: &root_txt,
@@ -563,7 +571,11 @@ fn root_and_archive_utf16le_256k_boundary_with_surrogates_detects_once_and_revea
         },
     );
 
-    assert_eq!(findings.len(), 2, "expected 1 root + 1 archive UTF-16LE finding, got {findings:?}");
+    assert_eq!(
+        findings.len(),
+        2,
+        "expected 1 root + 1 archive UTF-16LE finding, got {findings:?}"
+    );
 
     let (catalog, keys) = make_catalog_and_keys(&plan, master_key);
     let key_id = compute_key_id(&master_key);
@@ -645,7 +657,11 @@ fn root_and_archive_docx_64k_boundary_detects_once_and_reveals() {
         },
     );
 
-    assert_eq!(findings.len(), 2, "expected 1 root + 1 archive DOCX finding, got {findings:?}");
+    assert_eq!(
+        findings.len(),
+        2,
+        "expected 1 root + 1 archive DOCX finding, got {findings:?}"
+    );
 
     let root_f = findings
         .iter()
@@ -719,14 +735,21 @@ fn root_and_archive_html_64k_boundary_merges_file_range_and_reveals() {
         },
     );
 
-    assert_eq!(findings.len(), 2, "expected 1 root + 1 archive HTML finding, got {findings:?}");
+    assert_eq!(
+        findings.len(),
+        2,
+        "expected 1 root + 1 archive HTML finding, got {findings:?}"
+    );
 
     let root_f = findings
         .iter()
         .find(|f| f.locator.source_uri.ends_with("root.html"))
         .expect("root html finding");
     let [LocatorSegment::FileByteRange { start, end }] = root_f.locator.segments.as_slice() else {
-        panic!("expected FileByteRange on HTML finding, got {:?}", root_f.locator);
+        panic!(
+            "expected FileByteRange on HTML finding, got {:?}",
+            root_f.locator
+        );
     };
     assert!(*end - *start <= 256 * 1024);
     assert_eq!(
@@ -782,7 +805,11 @@ fn root_and_archive_html_64k_boundary_merges_file_range_and_reveals() {
             ..PipelineConfig::default()
         },
     );
-    assert_eq!(findings2.len(), 1, "expected 1 finding in single-node 300K HTML");
+    assert_eq!(
+        findings2.len(),
+        1,
+        "expected 1 finding in single-node 300K HTML"
+    );
     let [LocatorSegment::FileByteRange { start, end }] = findings2[0].locator.segments.as_slice()
     else {
         panic!("expected FileByteRange, got {:?}", findings2[0].locator);
@@ -841,7 +868,11 @@ fn root_and_archive_json_64k_boundary_detects_once_and_reveals() {
         },
     );
 
-    assert_eq!(findings.len(), 2, "expected 1 root + 1 archive JSON finding, got {findings:?}");
+    assert_eq!(
+        findings.len(),
+        2,
+        "expected 1 root + 1 archive JSON finding, got {findings:?}"
+    );
 
     let root_f = findings
         .iter()
@@ -943,10 +974,16 @@ fn sanitized_all_findings_mutually_redacts_neighbors_across_stitches() {
 
     for f in &findings {
         let ctx = f.sanitized_context.as_deref().expect("sanitized_context");
-        assert!(!ctx.contains("4276-3800-1234-5679"), "leaked card in `{ctx}`");
+        assert!(
+            !ctx.contains("4276-3800-1234-5679"),
+            "leaked card in `{ctx}`"
+        );
         assert!(!ctx.contains("1234-5679"), "leaked card tail in `{ctx}`");
         assert!(!ctx.contains(TEST_SNILS), "leaked snils in `{ctx}`");
-        assert!(!ctx.contains("edge.user@example.com"), "leaked email in `{ctx}`");
+        assert!(
+            !ctx.contains("edge.user@example.com"),
+            "leaked email in `{ctx}`"
+        );
     }
 
     // Also verify HTML 64 KiB stitch mutual redaction in SanitizedAllFindings.
@@ -978,12 +1015,19 @@ fn sanitized_all_findings_mutually_redacts_neighbors_across_stitches() {
             ..PipelineConfig::default()
         },
     );
-    assert_eq!(html_findings.len(), 2, "expected card + snils in html, got {html_findings:?}");
+    assert_eq!(
+        html_findings.len(),
+        2,
+        "expected card + snils in html, got {html_findings:?}"
+    );
     let html_card = html_findings
         .iter()
         .find(|f| f.detector_key == "card.pan")
         .expect("html card");
-    let html_card_ctx = html_card.sanitized_context.as_deref().expect("html card ctx");
+    let html_card_ctx = html_card
+        .sanitized_context
+        .as_deref()
+        .expect("html card ctx");
     assert!(
         html_card_ctx.contains("4276-****-****-5679 **************"),
         "expected mutual redaction across 64 KiB HTML stitch in `{html_card_ctx}`"

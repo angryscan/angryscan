@@ -5309,13 +5309,7 @@ fn object_telemetry_and_skipped_by_reason_work_without_stream_out() {
     ws_store.save_trust(&trust).unwrap();
 
     let inn_det = cbor_detector(
-        "test.inn",
-        "1.0.0",
-        r"\d{12}",
-        "Digit",
-        "Digit",
-        "high",
-        "Raw",
+        "test.inn", "1.0.0", r"\d{12}", "Digit", "Digit", "high", "Raw",
     );
     let pack_bytes =
         build_signed_pack_bytes(&sk, "pack.test.inn", "1.0.0", &[inn_det], &BTreeMap::new());
@@ -5395,13 +5389,7 @@ fn object_telemetry_preserves_epoch0_entries_on_pause_and_resume() {
         })
         .unwrap();
     let inn_det = cbor_detector(
-        "test.inn",
-        "1.0.0",
-        r"\d{12}",
-        "Digit",
-        "Digit",
-        "high",
-        "Raw",
+        "test.inn", "1.0.0", r"\d{12}", "Digit", "Digit", "high", "Raw",
     );
     let pack_bytes =
         build_signed_pack_bytes(&sk, "pack.test.inn", "1.0.0", &[inn_det], &BTreeMap::new());
@@ -5464,7 +5452,9 @@ fn object_telemetry_preserves_epoch0_entries_on_pause_and_resume() {
         1
     );
     session_p.pause();
-    pause_done_tx.send(()).expect("allow discovery to see pause");
+    pause_done_tx
+        .send(())
+        .expect("allow discovery to see pause");
     let paused_out = session_p.wait().expect("wait paused");
     assert_eq!(
         paused_out.final_state,
@@ -5508,7 +5498,11 @@ fn object_telemetry_preserves_epoch0_entries_on_pause_and_resume() {
                 .to_owned()
         })
         .collect();
-    assert_eq!(uris.len(), 2, "expected both epochs in telemetry: {telem_body}");
+    assert_eq!(
+        uris.len(),
+        2,
+        "expected both epochs in telemetry: {telem_body}"
+    );
     assert!(uris.iter().any(|u| u.ends_with("01_first.txt")));
     assert!(uris.iter().any(|u| u.ends_with("02_second.txt")));
 }

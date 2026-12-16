@@ -304,11 +304,7 @@ struct BlockingGraph {
 }
 
 impl BlockingGraph {
-    fn build<C: ResolvableCandidate>(
-        component: &[C],
-        active: &[bool],
-        is_comp: &[bool],
-    ) -> Self {
+    fn build<C: ResolvableCandidate>(component: &[C], active: &[bool], is_comp: &[bool]) -> Self {
         let n = component.len();
         let mut order_by_start: Vec<usize> = (0..n).filter(|&idx| active[idx]).collect();
         order_by_start.sort_unstable_by(|&a, &b| {
@@ -438,7 +434,11 @@ impl SccScratch {
                     .saturating_add(self.deactivated_buf.capacity())
                     .saturating_mul(size_of::<usize>()),
             )
-            .saturating_add(self.dfs_stack.capacity().saturating_mul(size_of::<(usize, usize)>()))
+            .saturating_add(
+                self.dfs_stack
+                    .capacity()
+                    .saturating_mul(size_of::<(usize, usize)>()),
+            )
     }
 
     /// Finds the highest-priority (smallest `idx`) active candidate in any source SCC of the
@@ -2261,7 +2261,8 @@ mod tests {
             cand(0, None, ValidatorStrength::ChecksumOrCrypto, 0, 16, 0.90),
         ];
         let mut accepted = Vec::new();
-        let flushed_comp = resolve_closed_components_before(&mut comp_buf, &mut accepted, None, lookup);
+        let flushed_comp =
+            resolve_closed_components_before(&mut comp_buf, &mut accepted, None, lookup);
         let base_comp = flushed_comp
             .drained_count
             .saturating_add(flushed_comp.winners.len())
@@ -2309,9 +2310,12 @@ mod tests {
             sorted.sort_by(|a, b| cmp_priority(a, b, &lookup_str));
             let first_comp = sorted
                 .iter()
-                .position(|c| c.start < c.end && is_enclosing_composite(lookup_str(c.detector_id), c.strength))
+                .position(|c| {
+                    c.start < c.end && is_enclosing_composite(lookup_str(c.detector_id), c.strength)
+                })
                 .expect("cascade has composites");
-            let expected = reference_resolve_component_with_composites(&sorted, first_comp, &lookup_str);
+            let expected =
+                reference_resolve_component_with_composites(&sorted, first_comp, &lookup_str);
 
             let mut accepted = Vec::new();
             let actual = resolve_conflicts(&mut input.clone(), &mut accepted, lookup_str);
@@ -2339,7 +2343,16 @@ mod tests {
 
         let mut sbuf: Vec<StreamCandidate> = large_input
             .iter()
-            .map(|c| sc(c.detector_id.0, c.field_index, c.strength, c.start as u64, c.end as u64, c.confidence))
+            .map(|c| {
+                sc(
+                    c.detector_id.0,
+                    c.field_index,
+                    c.strength,
+                    c.start as u64,
+                    c.end as u64,
+                    c.confidence,
+                )
+            })
             .collect();
         let sf = resolve_closed_stream_components_before(&mut sbuf, None, lookup_opt);
         assert_eq!(sf.findings.len(), w_all.len());

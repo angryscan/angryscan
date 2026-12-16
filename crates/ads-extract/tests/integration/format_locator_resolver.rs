@@ -2784,9 +2784,14 @@ fn headerless_csv_xlsx_ods_and_tab_resolve_without_header_leakage_and_utf16_csv_
     fs::write(&hl_csv_path, hl_csv).unwrap();
     let csv_findings = scan_bytes_to_findings(&plan, &key, "hl.csv", hl_csv);
     assert!(
-        csv_findings.iter().any(|f| f.matched_text == "112-233-445 95"),
+        csv_findings
+            .iter()
+            .any(|f| f.matched_text == "112-233-445 95"),
         "row 0 SNILS must be scanned: {:?}",
-        csv_findings.iter().map(|f| &f.matched_text).collect::<Vec<_>>()
+        csv_findings
+            .iter()
+            .map(|f| &f.matched_text)
+            .collect::<Vec<_>>()
     );
     assert!(
         csv_findings
@@ -2795,8 +2800,13 @@ fn headerless_csv_xlsx_ods_and_tab_resolve_without_header_leakage_and_utf16_csv_
         "row 0 quoted card must be scanned"
     );
     for finding in &csv_findings {
-        let (_snip, raw, meta) =
-            assert_context_verified(&service, &key, &hl_csv_path, finding, ContextDisplayMode::Raw);
+        let (_snip, raw, meta) = assert_context_verified(
+            &service,
+            &key,
+            &hl_csv_path,
+            finding,
+            ContextDisplayMode::Raw,
+        );
         assert_eq!(raw.as_deref(), Some(finding.matched_text.as_str()));
         assert_eq!(meta.format.as_deref(), Some("csv"));
         assert_eq!(
@@ -3212,8 +3222,13 @@ fn xml_prose_paragraph_isolates_cvv_and_verifies_on_demand_reveal() {
                 })
         })
         .expect("card in $.document.paragraph[0]");
-    let (snip, raw, meta) =
-        assert_context_verified(&service, &key, &xml_path, para_card, ContextDisplayMode::Raw);
+    let (snip, raw, meta) = assert_context_verified(
+        &service,
+        &key,
+        &xml_path,
+        para_card,
+        ContextDisplayMode::Raw,
+    );
     assert_eq!(raw.as_deref(), Some("4276-3800-1234-5679"));
     assert_eq!(meta.format.as_deref(), Some("xml"));
     assert_eq!(meta.column_name.as_deref(), Some("paragraph"));
@@ -3300,7 +3315,12 @@ fn pdf_embedded_file_with_ascii85_flate_resolves_via_on_demand_reveal() {
         1,
         b"<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles << /Names [(secret.txt) 4 0 R] >> >> >>",
     );
-    push_obj(&mut pdf, &mut offs, 2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    push_obj(
+        &mut pdf,
+        &mut offs,
+        2,
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    );
     push_obj(&mut pdf, &mut offs, 3, b"<< /Type /Page /Parent 2 0 R >>");
     push_obj(
         &mut pdf,

@@ -437,9 +437,7 @@ fn read_ref_token(
     }
 
     if let Some(next_ch) = text[cursor..].chars().next()
-        && (next_ch.is_alphanumeric()
-            || next_ch == '_'
-            || (allow_hyphenated && next_ch == '-'))
+        && (next_ch.is_alphanumeric() || next_ch == '_' || (allow_hyphenated && next_ch == '-'))
     {
         return None;
     }
@@ -484,9 +482,7 @@ fn is_valid_token_sep(
             && gap.chars().count() <= MAX_INITIAL_SEP_CHARS
             && gap.chars().all(is_horiz_ws_char);
     }
-    !gap.is_empty()
-        && gap.chars().count() <= MAX_WORD_SEP_CHARS
-        && gap.chars().all(is_word_ws_char)
+    !gap.is_empty() && gap.chars().count() <= MAX_WORD_SEP_CHARS && gap.chars().all(is_word_ws_char)
 }
 
 fn skip_ws(text: &str, mut pos: usize) -> usize {

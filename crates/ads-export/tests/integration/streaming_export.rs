@@ -1071,8 +1071,12 @@ fn streaming_include_value_hmac_opt_in_and_skipped_by_reason() {
             suggested_plugin: None,
         });
 
-        w.emit_batch(FindingBatch::new(vec![finding], vec![s_hit, s_skip], vec![]))
-            .unwrap();
+        w.emit_batch(FindingBatch::new(
+            vec![finding],
+            vec![s_hit, s_skip],
+            vec![],
+        ))
+        .unwrap();
         w.flush().unwrap();
 
         let summary = sink.finalize().unwrap();
