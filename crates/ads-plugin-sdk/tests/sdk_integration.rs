@@ -14,17 +14,19 @@ use ads_plugin::native_abi::{
     ADS_EXPORT_SINK_V1_2_STRUCT_SIZE, ADS_EXTRACT_CONTEXT_V1_2_STRUCT_SIZE,
     ADS_EXTRACT_OUTCOME_COMPLETED, ADS_EXTRACT_OUTCOME_V1_2_STRUCT_SIZE,
     ADS_EXTRACTOR_CAPABILITIES_V1_2_STRUCT_SIZE, ADS_EXTRACTOR_SINK_MIN_V1_1_STRUCT_SIZE,
-    ADS_HOST_API_MIN_V1_1_STRUCT_SIZE, ADS_LOCATOR_DB_RECORD,
-    ADS_LOCATOR_SEGMENT_V1_2_STRUCT_SIZE, ADS_PLUGIN_MIN_V1_STRUCT_SIZE, ADS_READ_PLAN_FULL,
-    AdsChunkInputV1,
+    ADS_EXTRACTOR_SINK_V1_2_STRUCT_SIZE, ADS_HOST_API_MIN_V1_1_STRUCT_SIZE, ADS_LOCATOR_DB_RECORD,
+    ADS_LOCATOR_SEGMENT_V1_2_STRUCT_SIZE, ADS_OFFSET_MAP_IDENTITY, ADS_OFFSET_MAP_RUNS,
+    ADS_OFFSET_MAP_V1_2_STRUCT_SIZE, ADS_PLUGIN_MIN_V1_STRUCT_SIZE, ADS_READ_PLAN_FULL,
+    ADS_RECORD_FIELD_V1_2_STRUCT_SIZE, AdsChunkInputV1,
     AdsDiscoverCallbacksV1, AdsDiscoveredObjectV1, AdsEngineMatchV1, AdsExportDistinctV1,
     AdsExportDistinctV1_2, AdsExportFindingV1, AdsExportFindingV1_2, AdsExportObjectV1,
     AdsExportObjectV1_2, AdsExportSinkV1, AdsExtractContextV1_2, AdsExtractOutcomeV1_2,
     AdsExtractorCapabilitiesV1_2, AdsExtractorSinkV1, AdsExtractorSourceV1,
     AdsExtractorTierScoreV1, AdsHostApi, AdsHostApiV1, AdsLocatorSegmentV1,
-    AdsLocatorSegmentV1_2, AdsMutableSliceV1, AdsPluginDescriptorV1, AdsPluginOpsV1,
-    AdsProbeInfoV1, AdsRecordFieldV1, AdsRecordRowV1, AdsSlice, AdsSpanFindingV1,
-    NativeValidatorPlugin, validate_plugin_descriptor_v1_1, validate_plugin_descriptor_v1_2,
+    AdsLocatorSegmentV1_2, AdsMutableSliceV1, AdsOffsetMapV1_2, AdsPluginDescriptorV1,
+    AdsPluginOpsV1, AdsProbeInfoV1, AdsRecordFieldV1, AdsRecordFieldV1_2, AdsRecordRowV1,
+    AdsSlice, AdsSpanFindingV1, NativeValidatorPlugin, decode_locator_segment_v1_2,
+    validate_plugin_descriptor_v1_1, validate_plugin_descriptor_v1_2,
 };
 use ads_plugin::{PluginError, PluginKind};
 use ads_plugin_sdk::{
@@ -35,8 +37,10 @@ use ads_plugin_sdk::{
     ExportFindingV2, ExportObject, ExportObjectV2, ExportSink, ExporterPlugin, ExtractContext,
     ExtractOutcome, ExtractorCapabilities, ExtractorPlugin, ExtractorSink, ExtractorSource,
     ExtractorTierScore, HostAllocator, HostContext, HostLogger, LocatorSegment, LogLevel,
-    MutableSlice, NativePlugin, OffsetMap, OwnedLocatorSegment, OwnedRecordField, OwnedRecordRow,
-    ProbeInfo, ProbeMatch, ReadPlan, RecordField, ResolvedLocatorText, SdkError, SdkResult,
+    MutableSlice, NativePlugin, OffsetMap, OffsetRun, OwnedLocatorSegment, OwnedRecordField,
+    OwnedRecordRow,
+    ProbeInfo, ProbeMatch, ReadPlan, RecordField, RecordFieldV2, ResolvedLocatorText, SdkError,
+    SdkResult,
     Severity, SpanFinding, ValidatorPlugin, Verdict, export_native_plugin,
 };
 
@@ -2499,9 +2503,7 @@ fn fetch_locator_slice_trampoline_enforces_required_len_and_clears_len_on_error(
 // 7. ABI v1.2 Support & Backwards Compatibility on v1.1 Hosts
 // ---------------------------------------------------------------------------
 
-struct SampleV12Extractor {
-    module_dir: Option<String>,
-}
+struct SampleV12Extractor;
 
 impl NativePlugin for SampleV12Extractor {
     fn init(host: &HostContext<'_>, _cfg_json: &[u8]) -> SdkResult<Self> {
@@ -2510,9 +2512,11 @@ impl NativePlugin for SampleV12Extractor {
             .ok_or_else(|| SdkError::resource_limit("host alloc failed"))?;
         buf[0] = 7;
         host.log(LogLevel::Info, "v12 extractor init");
-        Ok(Self {
-            module_dir: host.module_dir().map(str::to_owned),
-        })
+        host.log(
+            LogLevel::Info,
+            &format!("module_dir={}", host.module_dir().unwrap_or("<none>")),
+        );
+        Ok(Self)
     }
 }
 
@@ -2578,10 +2582,11 @@ impl ExtractorPlugin for SampleV12Extractor {
         child.finish()?;
         sink.pop_locator();
         let rec_segs = [seg];
-        let fields = [RecordField {
+        let fields = [RecordFieldV2 {
             name: "email",
             value: "a@b.c",
             locator_segments: &rec_segs,
+            offset_map: Some(&map),
         }];
         sink.emit_record_batch_v2(&fields)?;
         Ok(ExtractOutcome::Completed {
@@ -2713,11 +2718,10 @@ fn v12_extractor_works_with_v12_and_v11_hosts() {
     let init_st =
         unsafe { desc.init.unwrap()(&raw const host_table, ptr::null(), 0, &raw mut state) };
     assert_eq!(init_st, ADS_OK);
-    #[allow(unsafe_code)]
-    let plugin_ref = unsafe { &*(state.cast::<SampleV12Extractor>()) };
-    assert_eq!(
-        plugin_ref.module_dir.as_deref(),
-        Some("/opt/ads/modules/sqlite")
+    assert!(
+        host.logs()
+            .iter()
+            .any(|(_, m)| m == "module_dir=/opt/ads/modules/sqlite")
     );
     assert!(
         host.logs()
@@ -2878,9 +2882,11 @@ fn v12_extractor_works_with_v12_and_v11_hosts() {
         )
     };
     assert_eq!(v11_init_st, ADS_OK);
-    #[allow(unsafe_code)]
-    let v11_plugin_ref = unsafe { &*(v11_state.cast::<SampleV12Extractor>()) };
-    assert_eq!(v11_plugin_ref.module_dir, None);
+    assert!(
+        host.logs()
+            .iter()
+            .any(|(_, m)| m == "module_dir=<none>")
+    );
 
     let mut v11_rec = SinkRecorder::default();
     let v11_sink = ExtractorSinkV11Prefix {
@@ -3424,6 +3430,672 @@ fn v12_extractor_rejects_unknown_read_plan_kind() {
         )
     };
     assert_eq!(bad_st, ADS_ERR_INVALID_ARGUMENT);
+
+    #[allow(unsafe_code)]
+    unsafe {
+        desc.shutdown.unwrap()(state);
+    }
+}
+
+struct ConfigurableCapsExtractor {
+    format_name: String,
+    supported_formats: Vec<String>,
+}
+
+impl NativePlugin for ConfigurableCapsExtractor {
+    fn init(_host: &HostContext<'_>, cfg_json: &[u8]) -> SdkResult<Self> {
+        let format_name = std::str::from_utf8(cfg_json)
+            .unwrap_or("default")
+            .to_owned();
+        let supported_formats = vec![format_name.clone(), format!("{format_name}-alt")];
+        Ok(Self {
+            format_name,
+            supported_formats,
+        })
+    }
+}
+
+impl ExtractorPlugin for ConfigurableCapsExtractor {
+    fn probe(&self, _info: &ProbeInfo<'_>) -> SdkResult<ExtractorTierScore> {
+        Ok(ExtractorTierScore::unsupported())
+    }
+
+    fn extract_stream(
+        &self,
+        _host: &HostContext<'_>,
+        _source: &mut ExtractorSource<'_>,
+        _sink: &mut ExtractorSink<'_>,
+    ) -> SdkResult<()> {
+        Ok(())
+    }
+
+    fn capabilities(&self) -> Option<ExtractorCapabilities> {
+        Some(ExtractorCapabilities {
+            format_name: self.format_name.clone(),
+            supported_formats: self.supported_formats.clone(),
+            is_container: false,
+            supports_fast_scan: true,
+            supports_structured_records: false,
+            supports_random_access_striping: false,
+            requires_random_access: false,
+            supports_reveal_resolve: false,
+        })
+    }
+}
+
+export_native_plugin!(
+    entry: test_v12_caps_extractor_entry_v1,
+    kind: extractor,
+    plugin: ConfigurableCapsExtractor,
+    id: "sdk.sample.v12.caps_extractor",
+    version: "1.2.0",
+    flags: ADS_ABI_MINOR_V1_2,
+);
+
+#[test]
+fn v12_extractor_get_capabilities_pointers_survive_second_instance_on_same_thread() {
+    let governor = governor_with_1mib_compute_scratch();
+    let host = AdsHostApi::for_kind(governor, PluginKind::Extractor);
+    let host_table = host.v1_table();
+
+    let mut desc = AdsPluginDescriptorV1::pre_populated();
+    #[allow(unsafe_code)]
+    let st = unsafe { test_v12_caps_extractor_entry_v1(&raw const host_table, &raw mut desc) };
+    assert_eq!(st, ADS_OK);
+    #[allow(unsafe_code)]
+    let AdsPluginOpsV1::Extractor(ops) =
+        (unsafe { validate_plugin_descriptor_v1_2(&desc, PluginKind::Extractor) }).unwrap()
+    else {
+        panic!("expected extractor ops");
+    };
+
+    let cfg_a = b"alpha_format_name_long_buffer";
+    let cfg_b = b"beta_format_name_different_length_buffer";
+    let mut state_a = ptr::null_mut();
+    let mut state_b = ptr::null_mut();
+    #[allow(unsafe_code)]
+    unsafe {
+        assert_eq!(
+            desc.init.unwrap()(&raw const host_table, cfg_a.as_ptr(), cfg_a.len(), &raw mut state_a),
+            ADS_OK
+        );
+        assert_eq!(
+            desc.init.unwrap()(&raw const host_table, cfg_b.as_ptr(), cfg_b.len(), &raw mut state_b),
+            ADS_OK
+        );
+    }
+
+    let empty_caps = || AdsExtractorCapabilitiesV1_2 {
+        struct_size: ADS_EXTRACTOR_CAPABILITIES_V1_2_STRUCT_SIZE,
+        is_container: 0,
+        supports_fast_scan: 0,
+        supports_structured_records: 0,
+        supports_random_access_striping: 0,
+        requires_random_access: 0,
+        supports_reveal_resolve: 0,
+        reserved: [0; 6],
+        format_name_utf8: ptr::null(),
+        format_name_len: 0,
+        supported_formats_utf8: ptr::null(),
+        supported_formats_len: 0,
+    };
+
+    let mut caps_a = empty_caps();
+    let mut caps_b = empty_caps();
+    #[allow(unsafe_code)]
+    unsafe {
+        assert_eq!(ops.get_capabilities.unwrap()(state_a, &raw mut caps_a), ADS_OK);
+        assert_eq!(ops.get_capabilities.unwrap()(state_b, &raw mut caps_b), ADS_OK);
+    }
+
+    // Both `caps_a` and `caps_b` pointers must remain valid and point to their own instance strings.
+    #[allow(unsafe_code)]
+    let (fmt_a, supp_a, fmt_b, supp_b) = unsafe {
+        (
+            slice_to_str(caps_a.format_name_utf8, caps_a.format_name_len),
+            slice_to_str(caps_a.supported_formats_utf8, caps_a.supported_formats_len),
+            slice_to_str(caps_b.format_name_utf8, caps_b.format_name_len),
+            slice_to_str(caps_b.supported_formats_utf8, caps_b.supported_formats_len),
+        )
+    };
+    assert_eq!(fmt_a, "alpha_format_name_long_buffer");
+    assert_eq!(
+        supp_a,
+        "alpha_format_name_long_buffer;alpha_format_name_long_buffer-alt"
+    );
+    assert_eq!(fmt_b, "beta_format_name_different_length_buffer");
+    assert_eq!(
+        supp_b,
+        "beta_format_name_different_length_buffer;beta_format_name_different_length_buffer-alt"
+    );
+
+    #[allow(unsafe_code)]
+    unsafe {
+        desc.shutdown.unwrap()(state_b);
+        desc.shutdown.unwrap()(state_a);
+    }
+}
+
+struct FullV12CallbacksExtractor;
+
+impl NativePlugin for FullV12CallbacksExtractor {
+    fn init(_host: &HostContext<'_>, _cfg_json: &[u8]) -> SdkResult<Self> {
+        Ok(Self)
+    }
+}
+
+impl ExtractorPlugin for FullV12CallbacksExtractor {
+    fn probe(&self, _info: &ProbeInfo<'_>) -> SdkResult<ExtractorTierScore> {
+        Ok(ExtractorTierScore::supported(ProbeMatch::Magic, 100))
+    }
+
+    fn extract_stream(
+        &self,
+        _host: &HostContext<'_>,
+        _source: &mut ExtractorSource<'_>,
+        _sink: &mut ExtractorSink<'_>,
+    ) -> SdkResult<()> {
+        Ok(())
+    }
+
+    fn extract_stream_v2(
+        &self,
+        _host: &HostContext<'_>,
+        _source: &mut ExtractorSource<'_>,
+        _ctx: &ExtractContext<'_>,
+        sink: &mut ExtractorSink<'_>,
+    ) -> SdkResult<ExtractOutcome> {
+        let identity_map = OffsetMap::Identity {
+            raw_start: 100,
+            len: 5,
+        };
+        sink.emit_chunk_v2("ascii", Some(100), Some("UTF-8"), Some(&identity_map))?;
+
+        let runs_map = OffsetMap::Runs {
+            raw_start: 200,
+            raw_end: 212,
+            utf8_len: 12,
+            runs: vec![OffsetRun {
+                utf8_start: 0,
+                utf8_end: 12,
+                raw_start: 200,
+                raw_unit_len: 2,
+                utf8_unit_len: 2,
+            }],
+        };
+        sink.emit_chunk_v2("юникод", Some(200), Some("UTF-16LE"), Some(&runs_map))?;
+
+        let db_seg = LocatorSegment::DbRecord {
+            schema: Some("analytics"),
+            table: "events",
+            row_locator: "5000000001",
+            column: "payload",
+            byte_range: Some((10, 42)),
+        };
+        sink.push_locator_v2(db_seg)?;
+
+        let mut child = sink.open_child_stream_v2(
+            "nested/doc.pdf",
+            Some(7),
+            Some(LocatorSegment::ArchiveEntry {
+                path: "nested/doc.pdf",
+            }),
+            Some("application/pdf"),
+        )?;
+        child.write(b"pdfdata")?;
+        child.finish()?;
+
+        let rec_segs = [db_seg];
+        let fields = [
+            RecordFieldV2 {
+                name: "payload",
+                value: "secret",
+                locator_segments: &rec_segs,
+                offset_map: Some(&runs_map),
+            },
+            RecordFieldV2 {
+                name: "plain",
+                value: "ok",
+                locator_segments: &[],
+                offset_map: None,
+            },
+        ];
+        sink.emit_record_batch_v2(&fields)?;
+        sink.emit_progress(1024, Some("rows"), 50, Some(100))?;
+        sink.skip(3)?;
+        sink.pop_locator();
+
+        Ok(ExtractOutcome::Completed {
+            estimated: false,
+            encoding: Some("UTF-8".to_owned()),
+            detected_format: Some("full-v12".to_owned()),
+        })
+    }
+}
+
+export_native_plugin!(
+    entry: test_full_v12_callbacks_extractor_entry_v1,
+    kind: extractor,
+    plugin: FullV12CallbacksExtractor,
+    id: "sdk.sample.v12.full_callbacks",
+    version: "1.2.0",
+    flags: ADS_ABI_MINOR_V1_2,
+);
+
+type RecordedOffsetMapSummary = (u32, u64, u64, u64, usize);
+type RecordedChunkV2 = (String, Option<u64>, Option<String>, Option<RecordedOffsetMapSummary>);
+type RecordedChildOpenV2 = (
+    String,
+    Option<u64>,
+    Option<ads_types::LocatorSegment>,
+    Option<String>,
+);
+type RecordedOffsetRun = (u64, u64, u64, u8, u8);
+type RecordedOffsetMapDetail = (u32, u64, u64, u64, Vec<RecordedOffsetRun>);
+type RecordedFieldV2 = (
+    String,
+    String,
+    Vec<ads_types::LocatorSegment>,
+    Option<RecordedOffsetMapDetail>,
+);
+
+#[derive(Default)]
+struct V12SinkRecorder {
+    v11_fallback_calls: usize,
+    chunks_v2: Vec<RecordedChunkV2>,
+    pushed_locators_v2: Vec<ads_types::LocatorSegment>,
+    pop_count: usize,
+    child_opens_v2: Vec<RecordedChildOpenV2>,
+    child_data: Vec<u8>,
+    child_finished: bool,
+    records_v2: Vec<RecordedFieldV2>,
+    progress_events: Vec<(u64, Option<String>, u64, Option<u64>)>,
+    skip_reasons: Vec<u32>,
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn v12_extractor_sink_dispatches_all_six_v12_callbacks_without_v11_fallback() {
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn fail_v11_emit_chunk(
+        ctx: *mut c_void,
+        _: *const u8,
+        _: usize,
+        _: u64,
+        _: u8,
+        _: *const c_char,
+        _: usize,
+    ) -> i32 {
+        unsafe { &mut *(ctx.cast::<V12SinkRecorder>()) }.v11_fallback_calls += 1;
+        ADS_OK
+    }
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn fail_v11_push_locator(
+        ctx: *mut c_void,
+        _: *const AdsLocatorSegmentV1,
+    ) -> i32 {
+        unsafe { &mut *(ctx.cast::<V12SinkRecorder>()) }.v11_fallback_calls += 1;
+        ADS_OK
+    }
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn v12_pop_locator(ctx: *mut c_void) {
+        unsafe { &mut *(ctx.cast::<V12SinkRecorder>()) }.pop_count += 1;
+    }
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn fail_v11_open_child(
+        ctx: *mut c_void,
+        _: *const c_char,
+        _: usize,
+        _: u64,
+        _: u8,
+        _: *const AdsLocatorSegmentV1,
+        _: *mut ads_plugin::native_abi::AdsChildStreamV1,
+    ) -> i32 {
+        unsafe { &mut *(ctx.cast::<V12SinkRecorder>()) }.v11_fallback_calls += 1;
+        ADS_ERR_INVALID_ARGUMENT
+    }
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn fail_v11_emit_record_batch(
+        ctx: *mut c_void,
+        _: *const AdsRecordFieldV1,
+        _: usize,
+    ) -> i32 {
+        unsafe { &mut *(ctx.cast::<V12SinkRecorder>()) }.v11_fallback_calls += 1;
+        ADS_OK
+    }
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn v12_child_write(ctx: *mut c_void, ptr: *const u8, len: usize) -> i32 {
+        let rec = unsafe { &mut *(ctx.cast::<V12SinkRecorder>()) };
+        let data = unsafe { slice::from_raw_parts(ptr, len) };
+        rec.child_data.extend_from_slice(data);
+        ADS_OK
+    }
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn v12_child_finish(ctx: *mut c_void) -> i32 {
+        let rec = unsafe { &mut *(ctx.cast::<V12SinkRecorder>()) };
+        rec.child_finished = true;
+        ADS_OK
+    }
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn v12_child_abort(_ctx: *mut c_void) {}
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn mock_emit_chunk_v2(
+        ctx: *mut c_void,
+        utf8_ptr: *const u8,
+        utf8_len: usize,
+        base_offset: u64,
+        has_base_offset: u8,
+        encoding_utf8: *const c_char,
+        encoding_len: usize,
+        offset_map: *const AdsOffsetMapV1_2,
+    ) -> i32 {
+        let rec = unsafe { &mut *(ctx.cast::<V12SinkRecorder>()) };
+        let text = unsafe { slice_to_str(utf8_ptr.cast::<c_char>(), utf8_len) }.to_owned();
+        let base = (has_base_offset != 0).then_some(base_offset);
+        let enc = (!encoding_utf8.is_null())
+            .then(|| unsafe { slice_to_str(encoding_utf8, encoding_len) }.to_owned());
+        let map_summary = (!offset_map.is_null()).then(|| {
+            let m = unsafe { &*offset_map };
+            assert_eq!(m.struct_size, ADS_OFFSET_MAP_V1_2_STRUCT_SIZE);
+            (m.kind, m.raw_start, m.raw_end, m.utf8_len, m.entry_count)
+        });
+        rec.chunks_v2.push((text, base, enc, map_summary));
+        ADS_OK
+    }
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn mock_push_locator_v2(
+        ctx: *mut c_void,
+        seg: *const AdsLocatorSegmentV1_2,
+    ) -> i32 {
+        let rec = unsafe { &mut *(ctx.cast::<V12SinkRecorder>()) };
+        let decoded = unsafe { decode_locator_segment_v1_2(&*seg) }.expect("valid v1.2 locator");
+        rec.pushed_locators_v2.push(decoded);
+        ADS_OK
+    }
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn mock_open_child_stream_v2(
+        ctx: *mut c_void,
+        entry_path_utf8: *const c_char,
+        entry_path_len: usize,
+        known_len: u64,
+        has_known_len: u8,
+        locator: *const AdsLocatorSegmentV1_2,
+        mime_hint_utf8: *const c_char,
+        mime_hint_len: usize,
+        out_child: *mut ads_plugin::native_abi::AdsChildStreamV1,
+    ) -> i32 {
+        let rec = unsafe { &mut *(ctx.cast::<V12SinkRecorder>()) };
+        let path = unsafe { slice_to_str(entry_path_utf8, entry_path_len) }.to_owned();
+        let klen = (has_known_len != 0).then_some(known_len);
+        let loc = (!locator.is_null())
+            .then(|| unsafe { decode_locator_segment_v1_2(&*locator) }.expect("valid child loc"));
+        let mime = (!mime_hint_utf8.is_null())
+            .then(|| unsafe { slice_to_str(mime_hint_utf8, mime_hint_len) }.to_owned());
+        rec.child_opens_v2.push((path, klen, loc, mime));
+        unsafe {
+            *out_child = ads_plugin::native_abi::AdsChildStreamV1 {
+                struct_size: u32::try_from(size_of::<ads_plugin::native_abi::AdsChildStreamV1>())
+                    .unwrap(),
+                reserved: 0,
+                child_ctx: ctx,
+                write: Some(v12_child_write),
+                finish: Some(v12_child_finish),
+                abort: Some(v12_child_abort),
+            };
+        }
+        ADS_OK
+    }
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn mock_emit_record_batch_v2(
+        ctx: *mut c_void,
+        fields: *const AdsRecordFieldV1_2,
+        field_count: usize,
+    ) -> i32 {
+        let rec = unsafe { &mut *(ctx.cast::<V12SinkRecorder>()) };
+        let raw_fields = unsafe { slice::from_raw_parts(fields, field_count) };
+        for f in raw_fields {
+            assert_eq!(f.struct_size, ADS_RECORD_FIELD_V1_2_STRUCT_SIZE);
+            let name = unsafe { slice_to_str(f.name_utf8, f.name_len) }.to_owned();
+            let value = unsafe { slice_to_str(f.value_utf8, f.value_len) }.to_owned();
+            let mut segs = Vec::new();
+            if f.locator_segment_count > 0 {
+                let raw_segs =
+                    unsafe { slice::from_raw_parts(f.locator_segments, f.locator_segment_count) };
+                for s in raw_segs {
+                    segs.push(unsafe { decode_locator_segment_v1_2(s) }.expect("valid field loc"));
+                }
+            }
+            let map = (!f.offset_map.is_null()).then(|| {
+                let m = unsafe { &*f.offset_map };
+                assert_eq!(m.struct_size, ADS_OFFSET_MAP_V1_2_STRUCT_SIZE);
+                let entries = if m.entry_count == 0 {
+                    Vec::new()
+                } else {
+                    unsafe { slice::from_raw_parts(m.entries, m.entry_count) }
+                        .iter()
+                        .map(|e| {
+                            (
+                                e.utf8_start,
+                                e.utf8_end,
+                                e.raw_start,
+                                e.raw_unit_len,
+                                e.utf8_unit_len,
+                            )
+                        })
+                        .collect()
+                };
+                (m.kind, m.raw_start, m.raw_end, m.utf8_len, entries)
+            });
+            rec.records_v2.push((name, value, segs, map));
+        }
+        ADS_OK
+    }
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn mock_emit_progress(
+        ctx: *mut c_void,
+        scanned_bytes_delta: u64,
+        structural_unit_utf8: *const c_char,
+        structural_unit_len: usize,
+        current: u64,
+        has_total: u8,
+        total: u64,
+    ) -> i32 {
+        let rec = unsafe { &mut *(ctx.cast::<V12SinkRecorder>()) };
+        let unit = (!structural_unit_utf8.is_null()).then(|| {
+            unsafe { slice_to_str(structural_unit_utf8, structural_unit_len) }.to_owned()
+        });
+        let total_opt = (has_total != 0).then_some(total);
+        rec.progress_events
+            .push((scanned_bytes_delta, unit, current, total_opt));
+        ADS_OK
+    }
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn mock_skip(ctx: *mut c_void, reason_code: u32) -> i32 {
+        let rec = unsafe { &mut *(ctx.cast::<V12SinkRecorder>()) };
+        rec.skip_reasons.push(reason_code);
+        ADS_OK
+    }
+
+    let governor = governor_with_1mib_compute_scratch();
+    let host = AdsHostApi::for_kind(governor, PluginKind::Extractor);
+    let host_table = host.v1_table();
+
+    let mut desc = AdsPluginDescriptorV1::pre_populated();
+    #[allow(unsafe_code)]
+    let entry_st =
+        unsafe { test_full_v12_callbacks_extractor_entry_v1(&raw const host_table, &raw mut desc) };
+    assert_eq!(entry_st, ADS_OK);
+    #[allow(unsafe_code)]
+    let AdsPluginOpsV1::Extractor(ops) =
+        (unsafe { validate_plugin_descriptor_v1_2(&desc, PluginKind::Extractor) }).unwrap()
+    else {
+        panic!("expected extractor ops");
+    };
+
+    let mut state = ptr::null_mut();
+    #[allow(unsafe_code)]
+    let init_st =
+        unsafe { desc.init.unwrap()(&raw const host_table, ptr::null(), 0, &raw mut state) };
+    assert_eq!(init_st, ADS_OK);
+
+    let mut read_pos = 0usize;
+    let source = AdsExtractorSourceV1 {
+        struct_size: u32::try_from(size_of::<AdsExtractorSourceV1>()).unwrap(),
+        has_total_len: 1,
+        is_random_access: 1,
+        reserved: [0; 2],
+        source_ctx: (&raw mut read_pos).cast::<c_void>(),
+        total_len: 8,
+        read: Some(mock_read),
+        read_at: Some(mock_read_at),
+    };
+    let mut rec = V12SinkRecorder::default();
+    let sink_v2 = AdsExtractorSinkV1 {
+        struct_size: ADS_EXTRACTOR_SINK_V1_2_STRUCT_SIZE,
+        reserved: 0,
+        sink_ctx: (&raw mut rec).cast::<c_void>(),
+        emit_chunk: Some(fail_v11_emit_chunk),
+        push_locator: Some(fail_v11_push_locator),
+        pop_locator: Some(v12_pop_locator),
+        open_child_stream: Some(fail_v11_open_child),
+        emit_record_batch: Some(fail_v11_emit_record_batch),
+        escalate: Some(mock_escalate),
+        check_cancelled: Some(mock_check_cancelled),
+        emit_chunk_v2: Some(mock_emit_chunk_v2),
+        push_locator_v2: Some(mock_push_locator_v2),
+        open_child_stream_v2: Some(mock_open_child_stream_v2),
+        emit_record_batch_v2: Some(mock_emit_record_batch_v2),
+        emit_progress: Some(mock_emit_progress),
+        skip: Some(mock_skip),
+    };
+    let ctx = AdsExtractContextV1_2 {
+        struct_size: ADS_EXTRACT_CONTEXT_V1_2_STRUCT_SIZE,
+        read_plan_kind: ADS_READ_PLAN_FULL,
+        fast_scan_seed: 0,
+        fast_scan_num_windows: 0,
+        fast_scan_window_size: 0,
+        max_depth: 8,
+        current_depth: 0,
+        max_entries: 1000,
+        max_expanded_bytes: 1024 * 1024,
+        min_ratio_check_bytes: 1024,
+        max_expansion_ratio: 100,
+        max_cpu_threads: 1,
+        reserved: 0,
+        file_name_utf8: ptr::null(),
+        file_name_len: 0,
+        extension_utf8: ptr::null(),
+        extension_len: 0,
+        mime_hint_utf8: ptr::null(),
+        mime_hint_len: 0,
+    };
+    let mut outcome = AdsExtractOutcomeV1_2 {
+        struct_size: ADS_EXTRACT_OUTCOME_V1_2_STRUCT_SIZE,
+        kind: 0,
+        estimated: 0,
+        reserved: [0; 3],
+        skip_reason_code: 0,
+        escalate_reason_code: 0,
+        reserved2: 0,
+        encoding_utf8: ptr::null(),
+        encoding_len: 0,
+        detected_format_utf8: ptr::null(),
+        detected_format_len: 0,
+        detail_utf8: ptr::null(),
+        detail_len: 0,
+    };
+
+    #[allow(unsafe_code)]
+    let status = unsafe {
+        ops.extract_stream_v2.unwrap()(
+            state,
+            &raw const host_table,
+            &raw const source,
+            &raw const ctx,
+            &raw const sink_v2,
+            &raw mut outcome,
+        )
+    };
+    assert_eq!(status, ADS_OK);
+    assert_eq!(outcome.kind, ADS_EXTRACT_OUTCOME_COMPLETED);
+    assert_eq!(
+        rec.v11_fallback_calls, 0,
+        "v1.2 sink must invoke v1.2 callbacks, never v1.1 fallbacks"
+    );
+
+    // 1. emit_chunk_v2 (Identity + Runs)
+    assert_eq!(
+        rec.chunks_v2,
+        vec![
+            (
+                String::from("ascii"),
+                Some(100),
+                Some(String::from("UTF-8")),
+                Some((ADS_OFFSET_MAP_IDENTITY, 100, 105, 5, 0)),
+            ),
+            (
+                String::from("юникод"),
+                Some(200),
+                Some(String::from("UTF-16LE")),
+                Some((ADS_OFFSET_MAP_RUNS, 200, 212, 12, 1)),
+            ),
+        ]
+    );
+
+    // 2. push_locator_v2 (64-bit DbRecord)
+    let expected_db_seg = ads_types::LocatorSegment::DbRecord {
+        schema: Some(String::from("analytics")),
+        table: String::from("events"),
+        row_locator: String::from("5000000001"),
+        column: String::from("payload"),
+        byte_range: Some((10, 42)),
+    };
+    assert_eq!(rec.pushed_locators_v2, vec![expected_db_seg.clone()]);
+    assert_eq!(rec.pop_count, 1);
+
+    // 3. open_child_stream_v2 (with mime_hint + 64-bit locator)
+    assert_eq!(
+        rec.child_opens_v2,
+        vec![(
+            String::from("nested/doc.pdf"),
+            Some(7),
+            Some(ads_types::LocatorSegment::ArchiveEntry {
+                path: String::from("nested/doc.pdf"),
+            }),
+            Some(String::from("application/pdf")),
+        )]
+    );
+    assert_eq!(rec.child_data, b"pdfdata");
+    assert!(rec.child_finished);
+
+    // 4. emit_record_batch_v2 (with non-null OffsetMap::Runs and None)
+    assert_eq!(
+        rec.records_v2,
+        vec![
+            (
+                String::from("payload"),
+                String::from("secret"),
+                vec![expected_db_seg],
+                Some((
+                    ADS_OFFSET_MAP_RUNS,
+                    200,
+                    212,
+                    12,
+                    vec![(0, 12, 200, 2, 2)],
+                )),
+            ),
+            (String::from("plain"), String::from("ok"), vec![], None),
+        ]
+    );
+
+    // 5. emit_progress
+    assert_eq!(
+        rec.progress_events,
+        vec![(1024, Some(String::from("rows")), 50, Some(100))]
+    );
+
+    // 6. skip
+    assert_eq!(rec.skip_reasons, vec![3]);
 
     #[allow(unsafe_code)]
     unsafe {

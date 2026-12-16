@@ -7,6 +7,7 @@ use std::mem::MaybeUninit;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::slice;
+use std::sync::OnceLock;
 
 use ads_plugin::native_abi::{
     ADS_EXTRACT_CONTEXT_V1_2_STRUCT_SIZE, ADS_EXTRACT_OUTCOME_COMPLETED,
@@ -35,12 +36,83 @@ use crate::host::HostContext;
 use crate::traits::{
     AntiBombLimits, ChildStream, ChildStreamOps, ExtractContext, ExtractOutcome, ExtractorPlugin,
     ExtractorSink, ExtractorSinkOps, ExtractorSource, ExtractorSourceOps, ExtractorTierScore,
-    LocatorSegment, MutableSlice, OffsetMap, ProbeInfo, ReadPlan, RecordField, ResolvedLocatorText,
+    LocatorSegment, MutableSlice, OffsetMap, ProbeInfo, ReadPlan, RecordField, RecordFieldV2,
+    ResolvedLocatorText,
 };
 
 thread_local! {
-    static CAPS_STORAGE: RefCell<(String, String)> = const { RefCell::new((String::new(), String::new())) };
+    /// Thread-local backing storage for `ads_extract_outcome_v1_2_t` string pointers
+    /// (`encoding_utf8`, `detected_format_utf8`, `detail_utf8`).
+    ///
+    /// Per the C-ABI v1.2 lifetime contract, outcome strings remain valid until the next call
+    /// to any method of this plugin on the same thread, or until `shutdown(state)` / thread exit;
+    /// the host MUST copy them immediately before making another call.
     static OUTCOME_STORAGE: RefCell<(String, String, String)> = const { RefCell::new((String::new(), String::new(), String::new())) };
+}
+
+#[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)]
+struct CachedCapabilities {
+    is_container: bool,
+    supports_fast_scan: bool,
+    supports_structured_records: bool,
+    supports_random_access_striping: bool,
+    requires_random_access: bool,
+    supports_reveal_resolve: bool,
+    format_name: Box<str>,
+    supported_formats: Box<str>,
+}
+
+/// Internal state wrapper for `ExtractorPlugin` caching capability strings for the full lifetime
+/// of `state` (until `shutdown(state)`).
+#[derive(Debug)]
+pub struct ExtractorState<T: ExtractorPlugin> {
+    plugin: T,
+    cached_caps: OnceLock<Option<CachedCapabilities>>,
+}
+
+/// `init` trampoline for [`ExtractorPlugin`] wrapping `T` in [`ExtractorState<T>`].
+///
+/// # Safety
+///
+/// Standard `ADS_ABI_V1` `init` pointer invariants apply to `host`, `cfg_json`, and `out_state`.
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn extractor_init_trampoline<T: ExtractorPlugin>(
+    host: *const AdsHostApiV1,
+    cfg_json: *const u8,
+    cfg_len: usize,
+    out_state: *mut *mut c_void,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if out_state.is_null() {
+            return ADS_ERR_INVALID_ARGUMENT;
+        }
+        // SAFETY: `out_state` was checked non-null.
+        unsafe {
+            *out_state = ptr::null_mut();
+        }
+        // SAFETY: Caller guarantees `cfg_json`/`cfg_len` validity.
+        let Ok(cfg) = (unsafe { read_bytes(cfg_json, cfg_len) }) else {
+            return ADS_ERR_INVALID_ARGUMENT;
+        };
+        // SAFETY: Caller guarantees `host` validity for `init`.
+        let host_ctx = unsafe { HostContext::from_raw(host) };
+        match T::init(&host_ctx, cfg) {
+            Ok(plugin) => {
+                let boxed = Box::new(ExtractorState {
+                    plugin,
+                    cached_caps: OnceLock::new(),
+                });
+                // SAFETY: `out_state` was checked non-null.
+                unsafe {
+                    *out_state = Box::into_raw(boxed).cast::<c_void>();
+                }
+                ADS_OK
+            }
+            Err(err) => err_status(&err),
+        }
+    }))
+    .unwrap_or(ADS_ERR_INTERNAL_PANIC)
 }
 
 /// Builds a sealed [`StaticVtable`] wrapping `AdsExtractorOpsV1` for `T: ExtractorPlugin`.
@@ -99,9 +171,9 @@ unsafe extern "C" fn extractor_probe<T: ExtractorPlugin>(
             mime_hint,
             total_len: (raw_info.has_total_len != 0).then_some(raw_info.total_len),
         };
-        // SAFETY: `state` was created by `plugin_init_trampoline::<T>`.
-        let plugin = unsafe { &*(state.cast::<T>()) };
-        match plugin.probe(&info) {
+        // SAFETY: `state` was created by `extractor_init_trampoline::<T>`.
+        let state_ref = unsafe { &*(state.cast::<ExtractorState<T>>()) };
+        match state_ref.plugin.probe(&info) {
             Ok(ExtractorTierScore {
                 supported,
                 probe_match,
@@ -513,9 +585,11 @@ impl ExtractorSinkOps for FfiExtractorSink {
     }
 
     #[allow(unsafe_code)]
-    fn emit_record_batch_v2(&mut self, fields: &[RecordField<'_>]) -> SdkResult<()> {
+    fn emit_record_batch_v2(&mut self, fields: &[RecordFieldV2<'_>]) -> SdkResult<()> {
         let Some(emit_v2) = self.raw.emit_record_batch_v2 else {
-            return self.emit_record_batch(fields);
+            let v1_fields: Vec<RecordField<'_>> =
+                fields.iter().map(RecordFieldV2::as_v1).collect();
+            return self.emit_record_batch(&v1_fields);
         };
         if fields.is_empty() {
             // SAFETY: `fields` count is 0.
@@ -535,8 +609,11 @@ impl ExtractorSinkOps for FfiExtractorSink {
             }
         }
 
+        let (c_runs, c_maps) = build_record_offset_maps(fields);
+
         let mut c_fields = Vec::with_capacity(fields.len());
         let mut seg_offset = 0usize;
+        let mut map_offset = 0usize;
         for field in fields {
             let (name_ptr, name_len) = str_to_c(field.name);
             let (val_ptr, val_len) = str_to_c(field.value);
@@ -548,6 +625,14 @@ impl ExtractorSinkOps for FfiExtractorSink {
                 unsafe { c_segs.as_ptr().add(seg_offset) }
             };
             seg_offset += seg_count;
+            let map_ptr = if field.offset_map.is_some() {
+                // SAFETY: `map_offset < c_maps.len()` and `c_maps` is not mutated further.
+                let ptr = unsafe { c_maps.as_ptr().add(map_offset) };
+                map_offset += 1;
+                ptr
+            } else {
+                ptr::null()
+            };
             c_fields.push(AdsRecordFieldV1_2 {
                 struct_size: ADS_RECORD_FIELD_V1_2_STRUCT_SIZE,
                 reserved: 0,
@@ -557,12 +642,16 @@ impl ExtractorSinkOps for FfiExtractorSink {
                 value_len: val_len,
                 locator_segments: seg_ptr,
                 locator_segment_count: seg_count,
-                offset_map: ptr::null(),
+                offset_map: map_ptr,
             });
         }
 
-        // SAFETY: `c_fields` and `c_segs` remain live until `emit_v2` returns.
+        // SAFETY: `c_fields`, `c_segs`, `c_maps`, and `c_runs` remain live until `emit_v2` returns.
         let status = unsafe { emit_v2(self.raw.sink_ctx, c_fields.as_ptr(), c_fields.len()) };
+        drop(c_fields);
+        drop(c_maps);
+        drop(c_runs);
+        drop(c_segs);
         if status == ADS_OK {
             Ok(())
         } else {
@@ -678,6 +767,80 @@ fn wrap_opened_child<'b>(status: i32, out_child: AdsChildStreamV1) -> SdkResult<
     })))
 }
 
+#[allow(unsafe_code)]
+fn build_record_offset_maps(
+    fields: &[RecordFieldV2<'_>],
+) -> (Vec<AdsOffsetMapEntryV1_2>, Vec<AdsOffsetMapV1_2>) {
+    let total_runs: usize = fields
+        .iter()
+        .filter_map(|f| f.offset_map)
+        .map(|m| match m {
+            OffsetMap::Identity { .. } => 0,
+            OffsetMap::Runs { runs, .. } => runs.len(),
+        })
+        .sum();
+    let mut c_runs = Vec::with_capacity(total_runs);
+    for field in fields {
+        if let Some(OffsetMap::Runs { runs, .. }) = field.offset_map {
+            c_runs.extend(runs.iter().map(|r| AdsOffsetMapEntryV1_2 {
+                utf8_start: r.utf8_start,
+                utf8_end: r.utf8_end,
+                raw_start: r.raw_start,
+                raw_unit_len: r.raw_unit_len,
+                utf8_unit_len: r.utf8_unit_len,
+                reserved: [0; 6],
+            }));
+        }
+    }
+
+    let total_maps = fields.iter().filter(|f| f.offset_map.is_some()).count();
+    let mut c_maps = Vec::with_capacity(total_maps);
+    let mut run_offset = 0usize;
+    for field in fields {
+        if let Some(map) = field.offset_map {
+            match map {
+                OffsetMap::Identity { raw_start, len } => {
+                    c_maps.push(AdsOffsetMapV1_2 {
+                        struct_size: ADS_OFFSET_MAP_V1_2_STRUCT_SIZE,
+                        kind: ADS_OFFSET_MAP_IDENTITY,
+                        raw_start: *raw_start,
+                        raw_end: raw_start.saturating_add(*len),
+                        utf8_len: *len,
+                        entries: ptr::null(),
+                        entry_count: 0,
+                    });
+                }
+                OffsetMap::Runs {
+                    raw_start,
+                    raw_end,
+                    utf8_len,
+                    runs,
+                } => {
+                    let run_count = runs.len();
+                    let entries = if run_count == 0 {
+                        ptr::null()
+                    } else {
+                        // SAFETY: `run_offset < c_runs.len()` and `c_runs` is not mutated further.
+                        unsafe { c_runs.as_ptr().add(run_offset) }
+                    };
+                    run_offset += run_count;
+                    c_maps.push(AdsOffsetMapV1_2 {
+                        struct_size: ADS_OFFSET_MAP_V1_2_STRUCT_SIZE,
+                        kind: ADS_OFFSET_MAP_RUNS,
+                        raw_start: *raw_start,
+                        raw_end: *raw_end,
+                        utf8_len: *utf8_len,
+                        entries,
+                        entry_count: run_count,
+                    });
+                }
+            }
+        }
+    }
+
+    (c_runs, c_maps)
+}
+
 fn offset_map_to_c(map: &OffsetMap, runs_buf: &mut Vec<AdsOffsetMapEntryV1_2>) -> AdsOffsetMapV1_2 {
     match map {
         OffsetMap::Identity { raw_start, len } => AdsOffsetMapV1_2 {
@@ -746,15 +909,18 @@ unsafe extern "C" fn extractor_extract_stream<T: ExtractorPlugin>(
             Err(code) => return code,
         };
 
-        // SAFETY: `state` was created by `plugin_init_trampoline::<T>`.
-        let plugin = unsafe { &*(state.cast::<T>()) };
+        // SAFETY: `state` was created by `extractor_init_trampoline::<T>`.
+        let state_ref = unsafe { &*(state.cast::<ExtractorState<T>>()) };
         // SAFETY: Caller guarantees `host` validity for `extract_stream`.
         let host_ctx = unsafe { HostContext::from_raw(host) };
         let mut ffi_source = FfiExtractorSource { raw: raw_source };
         let mut ffi_sink = FfiExtractorSink { raw: raw_sink };
         let mut source_wrap = ExtractorSource::new(&mut ffi_source);
         let mut sink_wrap = ExtractorSink::new(&mut ffi_sink);
-        match plugin.extract_stream(&host_ctx, &mut source_wrap, &mut sink_wrap) {
+        match state_ref
+            .plugin
+            .extract_stream(&host_ctx, &mut source_wrap, &mut sink_wrap)
+        {
             Ok(()) => ADS_OK,
             Err(err) => err_status(&err),
         }
@@ -776,9 +942,28 @@ unsafe extern "C" fn extractor_get_capabilities<T: ExtractorPlugin>(
         if cap_size != 0 && cap_size < ADS_EXTRACTOR_CAPABILITIES_V1_2_STRUCT_SIZE {
             return ADS_ERR_INVALID_STRUCT_SIZE;
         }
-        // SAFETY: `state` was created by `plugin_init_trampoline::<T>`.
-        let plugin = unsafe { &*(state.cast::<T>()) };
-        let Some(caps) = plugin.capabilities() else {
+        // SAFETY: `state` was created by `extractor_init_trampoline::<T>`.
+        let state_ref = unsafe { &*(state.cast::<ExtractorState<T>>()) };
+        let cached = state_ref.cached_caps.get_or_init(|| {
+            state_ref.plugin.capabilities().map(|caps| {
+                let joined = if caps.supported_formats.is_empty() {
+                    caps.format_name.clone()
+                } else {
+                    caps.supported_formats.join(";")
+                };
+                CachedCapabilities {
+                    is_container: caps.is_container,
+                    supports_fast_scan: caps.supports_fast_scan,
+                    supports_structured_records: caps.supports_structured_records,
+                    supports_random_access_striping: caps.supports_random_access_striping,
+                    requires_random_access: caps.requires_random_access,
+                    supports_reveal_resolve: caps.supports_reveal_resolve,
+                    format_name: caps.format_name.into_boxed_str(),
+                    supported_formats: joined.into_boxed_str(),
+                }
+            })
+        });
+        let Some(caps) = cached.as_ref() else {
             // SAFETY: `out_caps` is valid for `AdsExtractorCapabilitiesV1_2`.
             unsafe {
                 *out_caps = AdsExtractorCapabilitiesV1_2 {
@@ -799,36 +984,26 @@ unsafe extern "C" fn extractor_get_capabilities<T: ExtractorPlugin>(
             return ADS_OK;
         };
 
-        let joined = if caps.supported_formats.is_empty() {
-            caps.format_name.clone()
-        } else {
-            caps.supported_formats.join(";")
-        };
-
-        CAPS_STORAGE.with(|cell| {
-            let mut storage = cell.borrow_mut();
-            storage.0 = caps.format_name;
-            storage.1 = joined;
-            let (fmt_ptr, fmt_len) = str_to_c(&storage.0);
-            let (supp_ptr, supp_len) = str_to_c(&storage.1);
-            // SAFETY: `out_caps` is valid and non-null.
-            unsafe {
-                *out_caps = AdsExtractorCapabilitiesV1_2 {
-                    struct_size: ADS_EXTRACTOR_CAPABILITIES_V1_2_STRUCT_SIZE,
-                    is_container: u8::from(caps.is_container),
-                    supports_fast_scan: u8::from(caps.supports_fast_scan),
-                    supports_structured_records: u8::from(caps.supports_structured_records),
-                    supports_random_access_striping: u8::from(caps.supports_random_access_striping),
-                    requires_random_access: u8::from(caps.requires_random_access),
-                    supports_reveal_resolve: u8::from(caps.supports_reveal_resolve),
-                    reserved: [0; 6],
-                    format_name_utf8: fmt_ptr,
-                    format_name_len: fmt_len,
-                    supported_formats_utf8: supp_ptr,
-                    supported_formats_len: supp_len,
-                };
-            }
-        });
+        let (fmt_ptr, fmt_len) = str_to_c(&caps.format_name);
+        let (supp_ptr, supp_len) = str_to_c(&caps.supported_formats);
+        // SAFETY: `out_caps` is valid and non-null; `caps` strings live in `ExtractorState<T>`
+        // until `shutdown(state)`.
+        unsafe {
+            *out_caps = AdsExtractorCapabilitiesV1_2 {
+                struct_size: ADS_EXTRACTOR_CAPABILITIES_V1_2_STRUCT_SIZE,
+                is_container: u8::from(caps.is_container),
+                supports_fast_scan: u8::from(caps.supports_fast_scan),
+                supports_structured_records: u8::from(caps.supports_structured_records),
+                supports_random_access_striping: u8::from(caps.supports_random_access_striping),
+                requires_random_access: u8::from(caps.requires_random_access),
+                supports_reveal_resolve: u8::from(caps.supports_reveal_resolve),
+                reserved: [0; 6],
+                format_name_utf8: fmt_ptr,
+                format_name_len: fmt_len,
+                supported_formats_utf8: supp_ptr,
+                supported_formats_len: supp_len,
+            };
+        }
         ADS_OK
     }))
     .unwrap_or(ADS_ERR_INTERNAL_PANIC)
@@ -907,8 +1082,8 @@ unsafe extern "C" fn extractor_extract_stream_v2<T: ExtractorPlugin>(
             max_cpu_threads: raw_ctx.max_cpu_threads,
         };
 
-        // SAFETY: `state` was created by `plugin_init_trampoline::<T>`.
-        let plugin = unsafe { &*(state.cast::<T>()) };
+        // SAFETY: `state` was created by `extractor_init_trampoline::<T>`.
+        let state_ref = unsafe { &*(state.cast::<ExtractorState<T>>()) };
         // SAFETY: Caller guarantees `host` validity for `extract_stream_v2`.
         let host_ctx = unsafe { HostContext::from_raw(host) };
         let mut ffi_source = FfiExtractorSource { raw: raw_source };
@@ -916,7 +1091,12 @@ unsafe extern "C" fn extractor_extract_stream_v2<T: ExtractorPlugin>(
         let mut source_wrap = ExtractorSource::new(&mut ffi_source);
         let mut sink_wrap = ExtractorSink::new(&mut ffi_sink);
 
-        match plugin.extract_stream_v2(&host_ctx, &mut source_wrap, &sdk_ctx, &mut sink_wrap) {
+        match state_ref.plugin.extract_stream_v2(
+            &host_ctx,
+            &mut source_wrap,
+            &sdk_ctx,
+            &mut sink_wrap,
+        ) {
             Ok(outcome) => {
                 // SAFETY: `out_outcome` was validated non-null and suitably sized.
                 unsafe { write_extract_outcome_v2(outcome, out_outcome) };
@@ -1037,14 +1217,14 @@ unsafe extern "C" fn extractor_resolve_locator_text<T: ExtractorPlugin>(
         let borrowed_segments: Vec<LocatorSegment<'_>> =
             owned_segments.iter().map(LocatorSegment::from).collect();
 
-        // SAFETY: `state` was created by `plugin_init_trampoline::<T>`.
-        let plugin = unsafe { &*(state.cast::<T>()) };
+        // SAFETY: `state` was created by `extractor_init_trampoline::<T>`.
+        let state_ref = unsafe { &*(state.cast::<ExtractorState<T>>()) };
         // SAFETY: Caller guarantees `host` validity.
         let host_ctx = unsafe { HostContext::from_raw(host) };
         let mut ffi_source = FfiExtractorSource { raw: raw_source };
         let mut source_wrap = ExtractorSource::new(&mut ffi_source);
 
-        let resolved = match plugin.resolve_locator_text(
+        let resolved = match state_ref.plugin.resolve_locator_text(
             &host_ctx,
             &mut source_wrap,
             &borrowed_segments,
@@ -1112,15 +1292,20 @@ unsafe extern "C" fn extractor_resolve_archive_entry<T: ExtractorPlugin>(
             Err(code) => return code,
         };
 
-        // SAFETY: `state` was created by `plugin_init_trampoline::<T>`.
-        let plugin = unsafe { &*(state.cast::<T>()) };
+        // SAFETY: `state` was created by `extractor_init_trampoline::<T>`.
+        let state_ref = unsafe { &*(state.cast::<ExtractorState<T>>()) };
         // SAFETY: Caller guarantees `host` validity.
         let host_ctx = unsafe { HostContext::from_raw(host) };
         let mut ffi_source = FfiExtractorSource { raw: raw_source };
         let mut source_wrap = ExtractorSource::new(&mut ffi_source);
         let child_wrap = ChildStream::new(Box::new(FfiChildStream { raw: child_copy }));
 
-        match plugin.resolve_archive_entry(&host_ctx, &mut source_wrap, entry_path, child_wrap) {
+        match state_ref.plugin.resolve_archive_entry(
+            &host_ctx,
+            &mut source_wrap,
+            entry_path,
+            child_wrap,
+        ) {
             Ok(()) => ADS_OK,
             Err(err) => err_status(&err),
         }

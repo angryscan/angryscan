@@ -293,6 +293,31 @@ pub struct RecordField<'a> {
     pub locator_segments: &'a [LocatorSegment<'a>],
 }
 
+/// Borrowed v1.2 record field emitted via [`ExtractorSink::emit_record_batch_v2`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordFieldV2<'a> {
+    /// Column or field name.
+    pub name: &'a str,
+    /// UTF-8 field text.
+    pub value: &'a str,
+    /// Relative locator segments for this field.
+    pub locator_segments: &'a [LocatorSegment<'a>],
+    /// Optional reverse UTF-8-to-raw offset map for `value`.
+    pub offset_map: Option<&'a OffsetMap>,
+}
+
+impl<'a> RecordFieldV2<'a> {
+    /// Projects this v1.2 DTO to the v1.1 [`RecordField`] view.
+    #[must_use]
+    pub const fn as_v1(&self) -> RecordField<'a> {
+        RecordField {
+            name: self.name,
+            value: self.value,
+            locator_segments: self.locator_segments,
+        }
+    }
+}
+
 #[doc(hidden)]
 pub trait ExtractorSourceOps {
     fn total_len(&self) -> Option<u64>;
@@ -456,7 +481,7 @@ pub trait ExtractorSinkOps {
         mime_hint: Option<&str>,
     ) -> SdkResult<ChildStream<'b>>;
     fn emit_record_batch(&mut self, fields: &[RecordField<'_>]) -> SdkResult<()>;
-    fn emit_record_batch_v2(&mut self, fields: &[RecordField<'_>]) -> SdkResult<()>;
+    fn emit_record_batch_v2(&mut self, fields: &[RecordFieldV2<'_>]) -> SdkResult<()>;
     fn emit_progress(
         &mut self,
         scanned_bytes_delta: u64,
@@ -552,8 +577,8 @@ impl<'a> ExtractorSink<'a> {
         self.ops.emit_record_batch(fields)
     }
 
-    /// v1.2: Emits a structured record batch using 64-bit locator segments.
-    pub fn emit_record_batch_v2(&mut self, fields: &[RecordField<'_>]) -> SdkResult<()> {
+    /// v1.2: Emits a structured record batch using 64-bit locator segments and optional offset maps.
+    pub fn emit_record_batch_v2(&mut self, fields: &[RecordFieldV2<'_>]) -> SdkResult<()> {
         self.ops.emit_record_batch_v2(fields)
     }
 

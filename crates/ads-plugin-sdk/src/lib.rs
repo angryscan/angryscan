@@ -40,7 +40,7 @@ pub use traits::{
     ExportObjectV2, ExportSink, ExporterPlugin, ExtractContext, ExtractOutcome,
     ExtractorCapabilities, ExtractorPlugin, ExtractorSink, ExtractorSource, ExtractorTierScore,
     LocatorSegment, MutableSlice, NativePlugin, OffsetMap, OffsetRun, OwnedLocatorSegment,
-    OwnedRecordField, OwnedRecordRow, ProbeInfo, ProbeMatch, ReadPlan, RecordField,
+    OwnedRecordField, OwnedRecordRow, ProbeInfo, ProbeMatch, ReadPlan, RecordField, RecordFieldV2,
     ResolvedLocatorText, SpanFinding, ValidatorPlugin,
 };
 
@@ -59,7 +59,7 @@ pub mod __private {
     pub use crate::ffi::connector::connector_vtable;
     pub use crate::ffi::engine::engine_vtable;
     pub use crate::ffi::exporter::exporter_vtable;
-    pub use crate::ffi::extractor::extractor_vtable;
+    pub use crate::ffi::extractor::{ExtractorState, extractor_init_trampoline, extractor_vtable};
     pub use crate::ffi::validator::validator_vtable;
     pub use crate::ffi::{
         StaticVtable, plugin_init_trampoline, plugin_shutdown_trampoline, write_descriptor,
@@ -307,8 +307,8 @@ macro_rules! export_native_plugin {
             ADS_PLUGIN_KIND_EXTRACTOR,
             $crate::__private::AdsExtractorOpsV1,
             $crate::__private::extractor_vtable::<$plugin>(),
-            $crate::__private::plugin_init_trampoline::<$plugin>,
-            $crate::__private::plugin_shutdown_trampoline::<$plugin>,
+            $crate::__private::extractor_init_trampoline::<$plugin>,
+            $crate::__private::plugin_shutdown_trampoline::<$crate::__private::ExtractorState<$plugin>>,
             $id,
             $version,
             $flags

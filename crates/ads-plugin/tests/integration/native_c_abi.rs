@@ -1802,3 +1802,197 @@ fn descriptor_v12_intermediate_ops_struct_size_does_not_copy_torn_tail_pointer()
                 && e.get_capabilities.is_none()
     ));
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn validate_plugin_descriptor_v1_2_rejects_null_required_v1_2_ops() {
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn dummy_init(
+        _host: *const AdsHostApiV1,
+        _cfg_json: *const u8,
+        _cfg_len: usize,
+        _out_state: *mut *mut c_void,
+    ) -> i32 {
+        0
+    }
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn dummy_shutdown(_state: *mut c_void) {}
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn dummy_probe(
+        _state: *mut c_void,
+        _probe_info: *const AdsProbeInfoV1,
+        _out_tier_score: *mut AdsExtractorTierScoreV1,
+    ) -> i32 {
+        0
+    }
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn dummy_get_capabilities(
+        _state: *mut c_void,
+        _out_caps: *mut AdsExtractorCapabilitiesV1_2,
+    ) -> i32 {
+        0
+    }
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn dummy_extract_stream_v2(
+        _state: *mut c_void,
+        _host: *const AdsHostApiV1,
+        _source: *const AdsExtractorSourceV1,
+        _ctx: *const AdsExtractContextV1_2,
+        _sink: *const AdsExtractorSinkV1,
+        _out_outcome: *mut AdsExtractOutcomeV1_2,
+    ) -> i32 {
+        0
+    }
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn dummy_finish_export(_state: *mut c_void, _export_ctx: *mut c_void) -> i32 {
+        0
+    }
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn dummy_begin_export_v2(
+        _state: *mut c_void,
+        _host: *const AdsHostApiV1,
+        _meta_json: *const u8,
+        _meta_len: usize,
+        _sink: *const AdsExportSinkV1,
+        _out_export_ctx: *mut *mut c_void,
+    ) -> i32 {
+        0
+    }
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn dummy_write_object_v2(
+        _state: *mut c_void,
+        _export_ctx: *mut c_void,
+        _object: *const AdsExportObjectV1_2,
+    ) -> i32 {
+        0
+    }
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn dummy_write_finding_v2(
+        _state: *mut c_void,
+        _export_ctx: *mut c_void,
+        _finding: *const AdsExportFindingV1_2,
+    ) -> i32 {
+        0
+    }
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn dummy_write_distinct_v2(
+        _state: *mut c_void,
+        _export_ctx: *mut c_void,
+        _distinct: *const AdsExportDistinctV1_2,
+    ) -> i32 {
+        0
+    }
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn dummy_abort_export(_state: *mut c_void, _export_ctx: *mut c_void) {}
+
+    let make_desc = |kind: PluginKind, ops_ptr: *const c_void| AdsPluginDescriptorV1 {
+        abi_version: ADS_ABI_V1,
+        struct_size: ADS_PLUGIN_MIN_V1_STRUCT_SIZE,
+        kind: kind.as_c_u32(),
+        flags: ADS_ABI_MINOR_V1_2,
+        id_utf8: c"test.v12.null.ops".as_ptr(),
+        version_utf8: c"1.2.0".as_ptr(),
+        init: Some(dummy_init),
+        shutdown: Some(dummy_shutdown),
+        ops: ops_ptr,
+    };
+
+    // 1. Extractor v1.2 ops: NULL `get_capabilities` -> InvalidStructSize
+    let ext_missing_caps = AdsExtractorOpsV1 {
+        struct_size: ADS_EXTRACTOR_OPS_V1_2_STRUCT_SIZE,
+        probe: Some(dummy_probe),
+        extract_stream: None,
+        get_capabilities: None,
+        extract_stream_v2: Some(dummy_extract_stream_v2),
+        resolve_locator_text: None,
+        resolve_archive_entry: None,
+    };
+    let desc = make_desc(PluginKind::Extractor, (&raw const ext_missing_caps).cast());
+    #[allow(unsafe_code)]
+    let err = unsafe { validate_plugin_descriptor_v1_2(&desc, PluginKind::Extractor) }
+        .expect_err("NULL get_capabilities must be rejected");
+    assert!(matches!(
+        err,
+        PluginError::InvalidStructSize {
+            component: "ads_extractor_ops_v1_t.get_capabilities",
+            found: 0,
+            min: ADS_EXTRACTOR_OPS_V1_2_STRUCT_SIZE,
+        }
+    ));
+
+    // 2. Extractor v1.2 ops: NULL `extract_stream_v2` -> InvalidStructSize
+    let ext_missing_v2 = AdsExtractorOpsV1 {
+        struct_size: ADS_EXTRACTOR_OPS_V1_2_STRUCT_SIZE,
+        probe: Some(dummy_probe),
+        extract_stream: None,
+        get_capabilities: Some(dummy_get_capabilities),
+        extract_stream_v2: None,
+        resolve_locator_text: None,
+        resolve_archive_entry: None,
+    };
+    let desc = make_desc(PluginKind::Extractor, (&raw const ext_missing_v2).cast());
+    #[allow(unsafe_code)]
+    let err = unsafe { validate_plugin_descriptor_v1_2(&desc, PluginKind::Extractor) }
+        .expect_err("NULL extract_stream_v2 must be rejected");
+    assert!(matches!(
+        err,
+        PluginError::InvalidStructSize {
+            component: "ads_extractor_ops_v1_t.extract_stream_v2",
+            found: 0,
+            min: ADS_EXTRACTOR_OPS_V1_2_STRUCT_SIZE,
+        }
+    ));
+
+    // 3. Exporter v1.2 ops: NULL `begin_export_v2` -> InvalidStructSize
+    let base_exp_ops = AdsExporterOpsV1 {
+        struct_size: ADS_EXPORTER_OPS_V1_2_STRUCT_SIZE,
+        supports_streaming: 1,
+        reserved: [0; 3],
+        format_id_utf8: c"parquet".as_ptr(),
+        begin_export: None,
+        write_object: None,
+        write_finding: None,
+        write_distinct: None,
+        finish_export: Some(dummy_finish_export),
+        begin_export_v2: Some(dummy_begin_export_v2),
+        write_object_v2: Some(dummy_write_object_v2),
+        write_finding_v2: Some(dummy_write_finding_v2),
+        write_distinct_v2: Some(dummy_write_distinct_v2),
+        abort_export: Some(dummy_abort_export),
+    };
+
+    let exp_missing_begin = AdsExporterOpsV1 {
+        begin_export_v2: None,
+        ..base_exp_ops
+    };
+    let desc = make_desc(PluginKind::Exporter, (&raw const exp_missing_begin).cast());
+    #[allow(unsafe_code)]
+    let err = unsafe { validate_plugin_descriptor_v1_2(&desc, PluginKind::Exporter) }
+        .expect_err("NULL begin_export_v2 must be rejected");
+    assert!(matches!(
+        err,
+        PluginError::InvalidStructSize {
+            component: "ads_exporter_ops_v1_t.begin_export_v2",
+            found: 0,
+            min: ADS_EXPORTER_OPS_V1_2_STRUCT_SIZE,
+        }
+    ));
+
+    // 4. Exporter v1.2 ops: NULL `abort_export` -> InvalidStructSize
+    let exp_missing_abort = AdsExporterOpsV1 {
+        abort_export: None,
+        ..base_exp_ops
+    };
+    let desc = make_desc(PluginKind::Exporter, (&raw const exp_missing_abort).cast());
+    #[allow(unsafe_code)]
+    let err = unsafe { validate_plugin_descriptor_v1_2(&desc, PluginKind::Exporter) }
+        .expect_err("NULL abort_export must be rejected");
+    assert!(matches!(
+        err,
+        PluginError::InvalidStructSize {
+            component: "ads_exporter_ops_v1_t.abort_export",
+            found: 0,
+            min: ADS_EXPORTER_OPS_V1_2_STRUCT_SIZE,
+        }
+    ));
+}

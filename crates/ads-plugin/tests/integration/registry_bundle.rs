@@ -1432,4 +1432,68 @@ fn companions_reject_tampered_digest_traversal_reserved_names_and_duplicate_targ
         ),
         Err(BundleError::DuplicateArtifactFilename(_))
     ));
+
+    // 4. Reserved path prefixes (e.g. `bundle-index.json/sub`, `bundle-index.sig/foo`) -> UnsafeBundlePath.
+    for bad_prefix in [
+        "bundle-index.json/sub",
+        "bundle-index.sig/foo",
+        "BUNDLE-INDEX.JSON/nested/file",
+    ] {
+        let mod_bad_prefix = module_with_companions_json(
+            "bad-prefix-mod",
+            "extractor",
+            "libmain.so",
+            main_so,
+            &[companion_json("comp.bin", comp_bytes, Some(bad_prefix))],
+        );
+        let idx = build_index_json(&format!("[{mod_bad_prefix}]"));
+        let sig = official_sk.sign(&idx).to_bytes();
+        let tar = build_tar_entries(&[
+            ("index.json", &idx),
+            ("index.sig", &sig),
+            ("artifacts/libmain.so", main_so),
+            ("artifacts/comp.bin", comp_bytes),
+        ]);
+        assert!(
+            matches!(
+                verify_adsbundle_bytes(&tar, &trust),
+                Err(BundleError::UnsafeBundlePath(_))
+            ),
+            "bytes must reject reserved prefix '{bad_prefix}'"
+        );
+    }
+
+    // 5. File-vs-directory prefix conflicts within a module (both orderings) -> UnsafeBundlePath.
+    for (first_rel, second_rel) in [
+        ("locales", "locales/ru.ftl"),
+        ("locales/ru.ftl", "locales"),
+        ("a/b", "a/b/c.txt"),
+    ] {
+        let mod_conflict = module_with_companions_json(
+            "conflict-mod",
+            "extractor",
+            "libmain.so",
+            main_so,
+            &[
+                companion_json("c1.bin", comp_bytes, Some(first_rel)),
+                companion_json("c2.bin", comp_bytes, Some(second_rel)),
+            ],
+        );
+        let idx = build_index_json(&format!("[{mod_conflict}]"));
+        let sig = official_sk.sign(&idx).to_bytes();
+        let tar = build_tar_entries(&[
+            ("index.json", &idx),
+            ("index.sig", &sig),
+            ("artifacts/libmain.so", main_so),
+            ("artifacts/c1.bin", comp_bytes),
+            ("artifacts/c2.bin", comp_bytes),
+        ]);
+        assert!(
+            matches!(
+                verify_adsbundle_bytes(&tar, &trust),
+                Err(BundleError::UnsafeBundlePath(_))
+            ),
+            "bytes must reject file/dir conflict '{first_rel}' vs '{second_rel}'"
+        );
+    }
 }

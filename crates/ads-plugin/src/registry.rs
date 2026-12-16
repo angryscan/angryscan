@@ -372,7 +372,33 @@ struct ExpectedArtifact<'a> {
 }
 
 fn is_reserved_module_filename(rel: &str) -> bool {
-    rel.eq_ignore_ascii_case("bundle-index.json") || rel.eq_ignore_ascii_case("bundle-index.sig")
+    let first = rel.split('/').next().unwrap_or(rel);
+    first.eq_ignore_ascii_case("bundle-index.json")
+        || first.eq_ignore_ascii_case("bundle-index.sig")
+}
+
+fn register_module_target<'a>(
+    files: &mut BTreeSet<&'a str>,
+    dirs: &mut BTreeSet<&'a str>,
+    target: &'a str,
+) -> Result<(), BundleError> {
+    if files.contains(target) {
+        return Err(BundleError::DuplicateArtifactFilename(target.to_owned()));
+    }
+    if dirs.contains(target) {
+        return Err(BundleError::UnsafeBundlePath(target.to_owned()));
+    }
+    let mut prefix_end = 0usize;
+    while let Some(rel_slash) = target[prefix_end..].find('/') {
+        let dir = &target[..prefix_end + rel_slash];
+        if files.contains(dir) {
+            return Err(BundleError::UnsafeBundlePath(target.to_owned()));
+        }
+        dirs.insert(dir);
+        prefix_end += rel_slash + 1;
+    }
+    files.insert(target);
+    Ok(())
 }
 
 fn is_safe_single_segment(name: &str) -> bool {
@@ -383,7 +409,7 @@ fn validate_index_entries(
     index: &RegistryIndex,
 ) -> Result<BTreeMap<&str, ExpectedArtifact<'_>>, BundleError> {
     let mut expected_by_filename: BTreeMap<&str, ExpectedArtifact<'_>> = BTreeMap::new();
-    let mut per_module_targets: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let mut per_module_targets: BTreeMap<&str, (BTreeSet<&str>, BTreeSet<&str>)> = BTreeMap::new();
 
     for module in &index.modules {
         if !is_safe_single_segment(&module.id) {
@@ -409,12 +435,8 @@ fn validate_index_entries(
             ));
         }
 
-        let module_targets = per_module_targets.entry(module.id.as_str()).or_default();
-        if !module_targets.insert(module.filename.as_str()) {
-            return Err(BundleError::DuplicateArtifactFilename(
-                module.filename.clone(),
-            ));
-        }
+        let (module_files, module_dirs) = per_module_targets.entry(module.id.as_str()).or_default();
+        register_module_target(module_files, module_dirs, module.filename.as_str())?;
 
         for comp in &module.companions {
             if !is_safe_single_segment(&comp.filename) {
@@ -439,9 +461,7 @@ fn validate_index_entries(
                     comp.filename.clone(),
                 ));
             }
-            if !module_targets.insert(target) {
-                return Err(BundleError::DuplicateArtifactFilename(target.to_owned()));
-            }
+            register_module_target(module_files, module_dirs, target)?;
         }
     }
 
@@ -1118,6 +1138,8 @@ where
         }
     }
 
+    std::fs::create_dir_all(&backups_dir)?;
+
     let mut committed: Vec<(PathBuf, PathBuf, Option<PathBuf>)> =
         Vec::with_capacity(unique_module_ids.len());
     for module_id in unique_module_ids {
@@ -1125,7 +1147,6 @@ where
         let dst = modules_dir.join(module_id);
         let backup = match dst.symlink_metadata() {
             Ok(_) => {
-                std::fs::create_dir_all(&backups_dir)?;
                 let bkp = backups_dir.join(module_id);
                 if let Err(err) = std::fs::rename(&dst, &bkp) {
                     rollback_committed(&committed);
@@ -1344,6 +1365,74 @@ mod tests {
         assert!(
             !modules_dir.join("mod-b").exists(),
             "failed second module must not leave partial directory in modules_dir"
+        );
+    }
+
+    #[test]
+    fn commit_staged_modules_layout_rolls_back_first_module_when_backups_dir_creation_fails() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let modules_dir = tmp.path().join("modules");
+        let staging_dir = tmp.path().join("staging");
+        let artifacts_dir = staging_dir.join("artifacts");
+        std::fs::create_dir_all(&artifacts_dir).expect("create artifacts dir");
+
+        // `mod-a` does NOT exist yet in `modules_dir`, while `mod-b` already exists.
+        let existing_b = modules_dir.join("mod-b");
+        std::fs::create_dir_all(&existing_b).expect("create existing mod-b");
+        std::fs::write(existing_b.join("mod-b.so"), b"old-mod-b").expect("write old mod-b");
+
+        // Place a regular file at `staging_dir/backups` so `create_dir_all(&backups_dir)` fails.
+        std::fs::write(staging_dir.join("backups"), b"not-a-directory")
+            .expect("create backups obstacle file");
+
+        std::fs::write(artifacts_dir.join("mod-a.so"), b"new-mod-a").expect("stage mod-a");
+        std::fs::write(artifacts_dir.join("mod-b.so"), b"new-mod-b").expect("stage mod-b");
+
+        let modules = vec![
+            RegistryModuleEntry {
+                id: String::from("mod-a"),
+                version: Version::new(1, 0, 0),
+                kind: PluginKind::Extractor,
+                abi: PluginAbi::NativeCAbi,
+                target_triple: String::from("x86_64-unknown-linux-gnu"),
+                filename: String::from("mod-a.so"),
+                sha256_hex: String::from("00"),
+                size_bytes: 9,
+                requires_core: VersionReq::parse(">=0.1.0").expect("req"),
+                companions: Vec::new(),
+            },
+            RegistryModuleEntry {
+                id: String::from("mod-b"),
+                version: Version::new(2, 0, 0),
+                kind: PluginKind::Exporter,
+                abi: PluginAbi::NativeCAbi,
+                target_triple: String::from("x86_64-unknown-linux-gnu"),
+                filename: String::from("mod-b.so"),
+                sha256_hex: String::from("00"),
+                size_bytes: 9,
+                requires_core: VersionReq::parse(">=0.1.0").expect("req"),
+                companions: Vec::new(),
+            },
+        ];
+
+        let err = commit_staged_modules_layout_with(
+            &staging_dir,
+            &modules_dir,
+            &modules,
+            b"new-index",
+            b"new-sig",
+            |src, dst| std::fs::rename(src, dst),
+        )
+        .expect_err("backups_dir creation failure must abort install");
+        assert!(matches!(err, BundleError::Io(_)));
+
+        assert!(
+            !modules_dir.join("mod-a").exists(),
+            "first module must not be left partially installed when backups_dir creation fails"
+        );
+        assert_eq!(
+            std::fs::read(existing_b.join("mod-b.so")).expect("old mod-b preserved"),
+            b"old-mod-b"
         );
     }
 }

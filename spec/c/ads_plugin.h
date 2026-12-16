@@ -329,6 +329,11 @@ typedef struct ads_record_field_v1_2_t {
 
 #define ADS_RECORD_FIELD_V1_2_STRUCT_SIZE sizeof(ads_record_field_v1_2_t)
 
+/*
+ * Pointer lifetime contract:
+ * `format_name_utf8` and `supported_formats_utf8` remain valid for the lifetime of
+ * `state` until `shutdown(state)` is called.
+ */
 typedef struct ads_extractor_capabilities_v1_2_t {
     uint32_t struct_size;
     uint8_t is_container;
@@ -402,6 +407,12 @@ enum {
     ADS_ESCALATE_REASON_FORMAT_SPECIFIC = 8
 };
 
+/*
+ * Pointer lifetime contract:
+ * `encoding_utf8`, `detected_format_utf8`, and `detail_utf8` remain valid until the
+ * next call to any method of this plugin on the same thread, or until `shutdown(state)`
+ * or thread exit. The host MUST copy these strings immediately before the next call.
+ */
 typedef struct ads_extract_outcome_v1_2_t {
     uint32_t struct_size;
     uint32_t kind;

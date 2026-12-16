@@ -627,6 +627,11 @@ pub struct AdsRecordFieldV1_2 {
 pub const ADS_RECORD_FIELD_V1_2_STRUCT_SIZE: u32 = size_of::<AdsRecordFieldV1_2>() as u32;
 
 /// Extractor capabilities matching `ads_extractor_capabilities_v1_2_t` in `spec/c/ads_plugin.h`.
+///
+/// # Pointer Lifetime Contract
+///
+/// `format_name_utf8` and `supported_formats_utf8` remain valid for the lifetime of `state`
+/// until `shutdown(state)` is called.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct AdsExtractorCapabilitiesV1_2 {
@@ -710,6 +715,12 @@ pub struct AdsExtractContextV1_2 {
 pub const ADS_EXTRACT_CONTEXT_V1_2_STRUCT_SIZE: u32 = size_of::<AdsExtractContextV1_2>() as u32;
 
 /// Extraction outcome matching `ads_extract_outcome_v1_2_t` in `spec/c/ads_plugin.h`.
+///
+/// # Pointer Lifetime Contract
+///
+/// `encoding_utf8`, `detected_format_utf8`, and `detail_utf8` remain valid until the next call
+/// to any method of this plugin on the same thread, or until `shutdown(state)` / thread exit.
+/// The host MUST copy these strings immediately before the next call.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct AdsExtractOutcomeV1_2 {

@@ -211,18 +211,11 @@ interface types {
         detail: string,
     }
 
-    /// Completed extraction metadata.
-    record completed-outcome {
+    /// Completed extraction metadata emitted by `extractor-event.completed`.
+    record extract-outcome {
         estimated: bool,
         encoding: option<string>,
         detected-format: option<string>,
-    }
-
-    /// Terminal or escalation outcome of an extraction stream.
-    variant extract-outcome {
-        completed(completed-outcome),
-        skipped(string),
-        escalate(escalate-info),
     }
 
     /// Incremental byte and structural progress delta.
