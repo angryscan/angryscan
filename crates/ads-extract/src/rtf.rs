@@ -483,13 +483,13 @@ impl<'a, S: CanonicalTextSink + ?Sized> RtfParser<'a, S> {
                     self.handle_unicode_escape(val, raw_bytes_read)?;
                 }
             }
-            "par" | "line" => {
+            "par" | "line" | "row" | "nestrow" => {
                 self.flush_hex_buf(raw_bytes_read)?;
                 self.flush_pending_surrogate(raw_bytes_read)?;
                 self.skip_chars = 0;
                 self.push_text_char('\n', raw_bytes_read)?;
             }
-            "tab" => {
+            "tab" | "cell" | "nestcell" => {
                 self.flush_hex_buf(raw_bytes_read)?;
                 self.flush_pending_surrogate(raw_bytes_read)?;
                 self.skip_chars = 0;
@@ -916,6 +916,27 @@ mod tests {
         assert!(
             matches!(err_bomb, ExtractError::Quota(_)),
             "expected quota error, got: {err_bomb:?}"
+        );
+    }
+
+    #[test]
+    fn rtf_table_cell_and_row_delimiters_separate_cells() {
+        let rtf = concat!(
+            r"{\rtf1\ansi",
+            r"\intbl 4276-3800-1234-5679\cell alice@example.com\cell\row",
+            r"\intbl nested1\nestcell nested2\nestcell\nestrow}"
+        );
+        let ext = RtfExtractor::new();
+        let ctx = ExtractContext::new(gov());
+        let mut sink = CollectSink::default();
+        let mut emitter = AttemptEmitter::new(&mut sink, None);
+        let outcome = ext
+            .extract(&mut ExtractInput::from_slice(rtf.as_bytes()), &ctx, &mut emitter)
+            .unwrap();
+        assert!(matches!(outcome, ExtractOutcome::Completed { .. }));
+        assert_eq!(
+            sink.text,
+            "4276-3800-1234-5679\talice@example.com\t\nnested1\tnested2\t\n"
         );
     }
 }

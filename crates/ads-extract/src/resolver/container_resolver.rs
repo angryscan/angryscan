@@ -5,11 +5,12 @@ use std::sync::Arc;
 
 use ads_reveal::{
     DetectorCatalog, KeyLookup, LedgerMasterKey, ResolveLocatorRequest, ResolveOutcome,
-    ResolvedContextMeta,
+    ResolvedContextMeta, ResolvedLocatorSpan, SpanVerifyStatus,
 };
 use ads_types::LocatorSegment;
 use bzip2_rs::DecoderReader as Bzip2DecoderReader;
 use flate2::read::MultiGzDecoder;
+use zeroize::Zeroizing;
 
 use crate::archive::{
     CompressedCountingReader, ContainerQuotaState, MultiFrameZstdReader, QuotaLimitedReader,
@@ -47,7 +48,8 @@ use super::structured::{
     resolve_yaml_from_source,
 };
 use super::verify_util::{
-    CatalogRule, resolve_flat_range_from_source, resolve_text_from_cell_or_node,
+    CatalogRule, MAX_CONTEXT_RADIUS_CHARS, build_context_window, resolve_flat_range_from_source,
+    resolve_text_from_cell_or_node, verify_utf8_span_window,
 };
 
 pub(crate) fn validate_archive_entry_path(path: &str) -> Result<(), Box<ResolveOutcome>> {
@@ -897,6 +899,7 @@ fn resolve_leaf_segments(
                 schema,
                 table,
                 column,
+                byte_range,
                 ..
             },
         ] if schema.as_deref() == Some("eml") && table == "headers" => {
@@ -915,6 +918,54 @@ fn resolve_leaf_segments(
                 archive_path,
                 ..ResolvedContextMeta::default()
             };
+            if let Some((raw_start, raw_end)) = *byte_range {
+                let len_u64 = header_val.len() as u64;
+                let max_match = rule.max_match_bytes() as u64;
+                if raw_start > raw_end || raw_end > len_u64 || (raw_end - raw_start) > max_match {
+                    return ResolveOutcome::Resolved(ResolvedLocatorSpan {
+                        matched_value: Zeroizing::new(String::new()),
+                        status: SpanVerifyStatus::NotAMatch,
+                        context_window: Zeroizing::new(String::new()),
+                        match_range_in_window: 0..0,
+                        metadata: meta,
+                    });
+                }
+                let s = usize::try_from(raw_start).unwrap_or(0);
+                let e = usize::try_from(raw_end).unwrap_or(0);
+                if !header_val.is_char_boundary(s) || !header_val.is_char_boundary(e) {
+                    return ResolveOutcome::Resolved(ResolvedLocatorSpan {
+                        matched_value: Zeroizing::new(String::new()),
+                        status: SpanVerifyStatus::NotAMatch,
+                        context_window: Zeroizing::new(String::new()),
+                        match_range_in_window: 0..0,
+                        metadata: meta,
+                    });
+                }
+                let status = match verify_utf8_span_window(
+                    &header_val,
+                    s..e,
+                    true,
+                    true,
+                    rule,
+                    req.custom_validator,
+                    master_key,
+                    req.expected_value_hmac,
+                ) {
+                    Ok(st) => st,
+                    Err(err) => return *err,
+                };
+                let matched_value = Zeroizing::new(String::from(&header_val[s..e]));
+                let radius = req.context_radius_chars.min(MAX_CONTEXT_RADIUS_CHARS);
+                let (context_window, match_range_in_window) =
+                    build_context_window(&header_val, s..e, radius);
+                return ResolveOutcome::Resolved(ResolvedLocatorSpan {
+                    matched_value,
+                    status,
+                    context_window,
+                    match_range_in_window,
+                    metadata: meta,
+                });
+            }
             resolve_text_from_cell_or_node(&header_val, true, req, rule, master_key, meta)
         }
         [LocatorSegment::FileByteRange { start, end }] => resolve_leaf_file_byte_range(
@@ -1068,6 +1119,18 @@ fn resolve_leaf_file_byte_range(
                 archive_path,
                 ..ResolvedContextMeta::default()
             },
+        );
+    }
+    if source_has_rtf_magic(source) {
+        return resolve_rtf_range_from_source(
+            source,
+            start,
+            end,
+            archive_path,
+            ctx,
+            req,
+            rule,
+            master_key,
         );
     }
     ResolveOutcome::UnsupportedLocator

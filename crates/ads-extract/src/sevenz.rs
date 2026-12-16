@@ -2,13 +2,14 @@
 //! with strict pre-commit encryption preflight, `Sequential` -> `RandomAccess` promotion,
 //! `QuotaLimitedReader` anti-bomb protection (including solid blocks), and `UnsafeArchivePath` rejection.
 
+use std::borrow::Cow;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ads_sink::{SkipReason, StructuralUnit};
 use ads_types::LocatorSegment;
-use sevenz_rust2::{ArchiveReader, EncoderMethod, Error as SevenzError, Password};
+use sevenz_rust2::{Archive, ArchiveReader, BlockDecoder, EncoderMethod, Error as SevenzError, Password};
 
 use crate::archive::{
     CONTAINER_PROBE_PRIORITY, ContainerQuotaState, QuotaLimitedReader, QuotaTripwire,
@@ -132,13 +133,16 @@ impl FormatExtractor for SevenzExtractor {
         let mut callback_err: Option<ExtractError> = None;
 
         let res = reader.for_each_entries(|entry, entry_reader| {
+            if callback_err.is_some() {
+                return Err(SevenzError::Other(Cow::Borrowed("aborted")));
+            }
             if let Err(err) = ctx.check_cancelled() {
                 callback_err = Some(err);
-                return Ok(false);
+                return Err(SevenzError::Other(Cow::Borrowed("aborted")));
             }
             if let Err(err) = quota.tripwire.check() {
                 callback_err = Some(err);
-                return Ok(false);
+                return Err(SevenzError::Other(Cow::Borrowed("aborted")));
             }
             if entry.is_directory() {
                 return Ok(true);
@@ -147,7 +151,7 @@ impl FormatExtractor for SevenzExtractor {
             let entry_name = entry.name().to_owned();
             if let Err(msg) = validate_safe_archive_entry_path(&entry_name) {
                 callback_err = Some(ExtractError::Corrupt(format!("UnsafeArchivePath: {msg}")));
-                return Ok(false);
+                return Err(SevenzError::Other(Cow::Borrowed("aborted")));
             }
 
             let init_compressed = counter.load(Ordering::Relaxed);
@@ -167,7 +171,7 @@ impl FormatExtractor for SevenzExtractor {
                 Ok(d) => d,
                 Err(err) => {
                     callback_err = Some(err);
-                    return Ok(false);
+                    return Err(SevenzError::Other(Cow::Borrowed("aborted")));
                 }
             };
 
@@ -183,14 +187,14 @@ impl FormatExtractor for SevenzExtractor {
                 locator_segment: LocatorSegment::ArchiveEntry { path: entry_name },
             }) {
                 callback_err = Some(err);
-                return Ok(false);
+                return Err(SevenzError::Other(Cow::Borrowed("aborted")));
             }
             if let Err(err) = emitter.emit(ExtractEvent::Progress {
                 scanned_bytes_delta: delta,
                 structural: Some((StructuralUnit::Entries, processed, Some(total_files))),
             }) {
                 callback_err = Some(err);
-                return Ok(false);
+                return Err(SevenzError::Other(Cow::Borrowed("aborted")));
             }
             Ok(true)
         });
@@ -211,6 +215,7 @@ impl FormatExtractor for SevenzExtractor {
 
 /// Extracts a single entry by path from a `.7z` [`RandomAccessSource`] for read-only Reveal,
 /// enforcing `validate_safe_archive_entry_path`, encryption checks, and `ContainerQuotaState`.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn extract_7z_entry_by_name(
     source: &Arc<dyn RandomAccessSource>,
     target_entry: &str,
@@ -221,31 +226,57 @@ pub(crate) fn extract_7z_entry_by_name(
         return Err(ExtractError::Corrupt(format!("UnsafeArchivePath: {msg}")));
     }
 
-    let counting =
+    let mut counting =
         SeekableCountingSource::new(Arc::clone(source), Arc::clone(&quota.tripwire), ctx.cancel);
     let counter = counting.counter();
     let io_error = counting.io_error();
+    let password = Password::empty();
 
-    let mut reader = ArchiveReader::new(counting, Password::empty())
+    let archive = Archive::read(&mut counting, &password)
         .map_err(|err| classify_sevenz_error(err, ctx, &quota.tripwire, &io_error))?;
 
-    if archive_has_encrypted_entries(reader.archive()) {
+    if archive_has_encrypted_entries(&archive) {
         return Err(ExtractError::Corrupt(String::from(
             "7z archive is encrypted",
         )));
     }
 
+    let Some(file_index) = archive
+        .files
+        .iter()
+        .position(|entry| !entry.is_directory() && entry.name() == target_entry)
+    else {
+        return Err(ExtractError::Corrupt(format!(
+            "7z archive entry not found: {target_entry}"
+        )));
+    };
+
+    let Some(block_index) = archive
+        .stream_map
+        .file_block_index
+        .get(file_index)
+        .copied()
+        .flatten()
+    else {
+        return Ok(Arc::new(Vec::<u8>::new()));
+    };
+
+    let target_file_ptr = std::ptr::from_ref(&archive.files[file_index]);
     let mut found: Option<Arc<dyn RandomAccessSource>> = None;
     let mut callback_err: Option<ExtractError> = None;
 
-    let res = reader.for_each_entries(|entry, entry_reader| {
+    let decoder = BlockDecoder::new(1, block_index, &archive, &password, &mut counting);
+    let res = decoder.for_each_entries(&mut |entry, entry_reader| {
+        if found.is_some() || callback_err.is_some() {
+            return Err(SevenzError::Other(Cow::Borrowed("stop")));
+        }
         if let Err(err) = ctx.check_cancelled() {
             callback_err = Some(err);
-            return Ok(false);
+            return Err(SevenzError::Other(Cow::Borrowed("stop")));
         }
         if let Err(err) = quota.tripwire.check() {
             callback_err = Some(err);
-            return Ok(false);
+            return Err(SevenzError::Other(Cow::Borrowed("stop")));
         }
         if entry.is_directory() {
             return Ok(true);
@@ -264,7 +295,7 @@ pub(crate) fn extract_7z_entry_by_name(
             Some(Arc::clone(&io_error)),
         );
 
-        if entry.name() == target_entry {
+        if std::ptr::eq(entry, target_file_ptr) {
             match materialize_child_stream(&mut guarded, Some(entry.size), ctx) {
                 Ok(data) => {
                     found = Some(match data {
@@ -277,7 +308,7 @@ pub(crate) fn extract_7z_entry_by_name(
                     callback_err = Some(err);
                 }
             }
-            return Ok(false);
+            return Err(SevenzError::Other(Cow::Borrowed("stop")));
         }
 
         // Drain non-target entries in solid blocks under quota so solid decompression stays aligned.
@@ -289,7 +320,7 @@ pub(crate) fn extract_7z_entry_by_name(
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
                 Err(err) => {
                     callback_err = Some(guarded.classify_error(&err));
-                    return Ok(false);
+                    return Err(SevenzError::Other(Cow::Borrowed("stop")));
                 }
             }
         }
@@ -299,11 +330,16 @@ pub(crate) fn extract_7z_entry_by_name(
     if let Some(err) = callback_err {
         return Err(err);
     }
+    if let Some(src) = found {
+        return Ok(src);
+    }
     if let Err(err) = res {
         return Err(classify_sevenz_error(err, ctx, &quota.tripwire, &io_error));
     }
 
-    found.ok_or_else(|| ExtractError::Corrupt(format!("7z archive entry not found: {target_entry}")))
+    Err(ExtractError::Corrupt(format!(
+        "7z archive entry not found: {target_entry}"
+    )))
 }
 
 fn archive_has_encrypted_entries(archive: &sevenz_rust2::Archive) -> bool {
@@ -609,5 +645,60 @@ mod tests {
             "expected UnsafeArchivePath rejection, got: {err:?}"
         );
         assert_eq!(sink.children.len(), 0);
+    }
+
+    #[test]
+    fn sevenz_multiblock_reveal_does_not_decode_subsequent_blocks_and_extract_aborts_early() {
+        struct FailOnFirstSink {
+            calls: usize,
+        }
+        impl ExtractSink for FailOnFirstSink {
+            fn on_event(&mut self, event: ExtractEvent<'_>) -> Result<(), ExtractError> {
+                if matches!(event, ExtractEvent::ChildStream { .. }) {
+                    self.calls += 1;
+                    return Err(ExtractError::Cancelled);
+                }
+                Ok(())
+            }
+        }
+
+        // Multi-block (non-solid) 7z:
+        // Block 0: "first.txt" (small)
+        // Block 1: duplicate "first.txt" (or huge bomb exceeding max_expanded_bytes)
+        let zeros = vec![0u8; 256 * 1024];
+        let archive_bytes = build_7z_archive(&[
+            ("first.txt", b"Card 4276-3800-1234-5679"),
+            ("first.txt", &zeros),
+        ]);
+
+        let limits = AntiBombLimits {
+            max_expanded_bytes: 4096,
+            ..AntiBombLimits::default()
+        };
+        let ctx = ExtractContext::new(gov()).with_container_limits(limits);
+        let quota = ContainerQuotaState::from_context(&ctx).unwrap();
+        let src: Arc<dyn RandomAccessSource> = Arc::new(archive_bytes.clone());
+
+        // Reveal of "first.txt" must decode only block 0 and not touch block 1 (which would
+        // overwrite `found` or blow `max_expanded_bytes`).
+        let entry = extract_7z_entry_by_name(&src, "first.txt", &quota, &ctx).unwrap();
+        let mut out = vec![0u8; usize::try_from(entry.len()).unwrap()];
+        entry.read_exact_at(0, &mut out).unwrap();
+        assert_eq!(out, b"Card 4276-3800-1234-5679");
+
+        // Extract must abort immediately on first callback error without decoding block 1.
+        let ext = SevenzExtractor::new();
+        let ctx_abort = ExtractContext::new(gov()).with_container_limits(limits);
+        let mut sink = FailOnFirstSink { calls: 0 };
+        let mut emitter = AttemptEmitter::new(&mut sink, None);
+        let err = ext
+            .extract(
+                &mut ExtractInput::from_slice(&archive_bytes),
+                &ctx_abort,
+                &mut emitter,
+            )
+            .unwrap_err();
+        assert!(matches!(err, ExtractError::Cancelled), "got: {err:?}");
+        assert_eq!(sink.calls, 1);
     }
 }

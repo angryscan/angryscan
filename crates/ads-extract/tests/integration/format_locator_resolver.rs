@@ -266,6 +266,22 @@ fn narrow_trailing_range(
     start: usize,
     end: usize,
 ) {
+    if let Some(LocatorSegment::DbRecord { byte_range, .. }) = segs.last_mut() {
+        let f_start = start as u64;
+        let f_end = end as u64;
+        *byte_range = match *byte_range {
+            Some((base_start, base_end))
+                if base_end.saturating_sub(base_start) == utf8_len as u64 =>
+            {
+                Some((
+                    base_start.saturating_add(f_start),
+                    base_start.saturating_add(f_end),
+                ))
+            }
+            _ => Some((f_start, f_end)),
+        };
+        return;
+    }
     let Some(LocatorSegment::FileByteRange { start: s, end: e }) = segs.last_mut() else {
         return;
     };
@@ -3591,4 +3607,345 @@ fn reveal_eml_mbox_rtf_and_sevenz_verified_with_mask_all_findings() {
         !sz_snip.contains("secret@example.com"),
         "neighbor email in 7z must be redacted: {sz_snip:?}"
     );
+}
+
+#[test]
+fn sevenz_multiblock_reveal_verified_without_touching_subsequent_blocks() {
+    let plan = build_test_plan();
+    let key = LedgerMasterKey::from_bytes([0x67u8; 32]);
+    let limits = AntiBombLimits {
+        max_expanded_bytes: 4096,
+        ..AntiBombLimits::default()
+    };
+    let service = RevealContextService::new(Arc::clone(&plan))
+        .with_resolver(Box::new(FormatLocatorResolver::with_limits(limits)));
+    let dir = tempdir().unwrap();
+
+    // Non-solid multi-block .7z: block 0 has the target file, block 1 has a duplicate name
+    // with 256 KiB of zeros that exceeds `max_expanded_bytes: 4096`.
+    let mut sz_cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut writer = sevenz_rust2::ArchiveWriter::new(&mut sz_cursor).unwrap();
+        writer
+            .push_archive_entry(
+                sevenz_rust2::ArchiveEntry::new_file("first.txt"),
+                Some(std::io::Cursor::new(
+                    b"Card 4276-3800-1234-5679 ok".as_slice(),
+                )),
+            )
+            .unwrap();
+        writer
+            .push_archive_entry(
+                sevenz_rust2::ArchiveEntry::new_file("first.txt"),
+                Some(std::io::Cursor::new(vec![0u8; 256 * 1024])),
+            )
+            .unwrap();
+        writer.finish().unwrap();
+    }
+    let sz_bytes = sz_cursor.into_inner();
+    let sz_path = dir.path().join("multiblock.7z");
+    fs::write(&sz_path, &sz_bytes).unwrap();
+
+    let card = "4276-3800-1234-5679";
+    let start = "Card ".len() as u64;
+    let end = start + card.len() as u64;
+    let hmac = key.compute_value_hmac(
+        "global.payment.card",
+        NORMALIZER_VERSION_V1,
+        b"4276380012345679",
+    );
+    let finding = ScannedFinding {
+        detector_key: String::from("global.payment.card"),
+        value_hmac: hmac,
+        locator: Locator::new(
+            format!("file:///{}", sz_path.display()),
+            vec![
+                LocatorSegment::ArchiveEntry {
+                    path: String::from("first.txt"),
+                },
+                LocatorSegment::FileByteRange { start, end },
+            ],
+        ),
+        encoding: Some(String::from("UTF-8")),
+        matched_text: String::from(card),
+    };
+
+    let (_snip, raw, meta) =
+        assert_context_verified(&service, &key, &sz_path, &finding, ContextDisplayMode::Raw);
+    assert_eq!(raw.as_deref(), Some(card));
+    assert_eq!(meta.archive_path.as_deref(), Some("first.txt"));
+}
+
+#[test]
+fn non_eml_db_record_is_not_supported_without_delegate_and_falls_back_to_source_provider() {
+    use ads_reveal::{SourceLocatorProvider, SourceProviderError, SourceSlice};
+
+    struct SqliteMockProvider;
+
+    impl SourceLocatorProvider for SqliteMockProvider {
+        #[allow(clippy::unnecessary_literal_bound)]
+        fn provider_name(&self) -> &str {
+            "sqlite-mock"
+        }
+
+        fn supports(&self, uri: &str, locator: &Locator) -> bool {
+            uri.ends_with(".sqlite")
+                && matches!(
+                    locator.segments.as_slice(),
+                    [LocatorSegment::DbRecord { table, .. }] if table == "users"
+                )
+        }
+
+        fn read_locator_slice(
+            &self,
+            uri: &str,
+            locator: &Locator,
+            _context_bytes: usize,
+        ) -> Result<SourceSlice, SourceProviderError> {
+            if !self.supports(uri, locator) {
+                return Err(SourceProviderError::UnsupportedLocator);
+            }
+            Ok(SourceSlice::from_text("alice@example.com"))
+        }
+    }
+
+    let resolver = FormatLocatorResolver::new();
+    let sqlite_path = Path::new("/tmp/app.sqlite");
+    let sqlite_uri = "file:///tmp/app.sqlite";
+    let db_loc = Locator::new(
+        sqlite_uri,
+        vec![LocatorSegment::DbRecord {
+            schema: Some(String::from("main")),
+            table: String::from("users"),
+            row_locator: String::from("rowid=1"),
+            column: String::from("email"),
+            byte_range: Some((0, 17)),
+        }],
+    );
+    let nested_db_loc = Locator::new(
+        "file:///tmp/bundle.zip",
+        vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("app.sqlite"),
+            },
+            LocatorSegment::DbRecord {
+                schema: Some(String::from("main")),
+                table: String::from("users"),
+                row_locator: String::from("rowid=1"),
+                column: String::from("email"),
+                byte_range: Some((0, 17)),
+            },
+        ],
+    );
+    let eml_hdr_loc = Locator::new(
+        "file:///tmp/mail.eml",
+        vec![LocatorSegment::DbRecord {
+            schema: Some(String::from("eml")),
+            table: String::from("headers"),
+            row_locator: String::from("0"),
+            column: String::from("Subject"),
+            byte_range: Some((0, 17)),
+        }],
+    );
+
+    assert!(
+        !resolver.supports(sqlite_path, &db_loc),
+        "non-EML DbRecord at depth 0 must not be claimed without a delegate"
+    );
+    assert!(
+        !resolver.supports(Path::new("/tmp/bundle.zip"), &nested_db_loc),
+        "non-EML DbRecord at depth > 0 must not be claimed without a delegate"
+    );
+    assert!(
+        resolver.supports(Path::new("/tmp/mail.eml"), &eml_hdr_loc),
+        "EML headers DbRecord must remain supported"
+    );
+
+    // Without a delegate, FormatLocatorResolver::resolve must fall back to SourceLocatorProvider.
+    let plan = build_test_plan();
+    let catalog = ads_reveal::DetectionPlanCatalog::new(plan);
+    let key = LedgerMasterKey::from_bytes([0x68u8; 32]);
+    let email = "alice@example.com";
+    let hmac = key.compute_value_hmac(
+        "global.contact.email",
+        NORMALIZER_VERSION_V1,
+        email.as_bytes(),
+    );
+    let provider = SqliteMockProvider;
+    let mut req = ads_reveal::ResolveLocatorRequest::new(
+        sqlite_path,
+        &db_loc,
+        "global.contact.email",
+        *key.key_id(),
+        hmac,
+    );
+    req.source_uri = Some(sqlite_uri);
+    req.source_provider = Some(&provider);
+
+    match resolver.resolve(&req, &catalog, &key) {
+        ResolveOutcome::Resolved(span) => {
+            assert_eq!(span.status, SpanVerifyStatus::Verified);
+            assert_eq!(span.matched_value.as_str(), email);
+        }
+        other => panic!("expected SourceLocatorProvider fallback Resolved, got {other:?}"),
+    }
+}
+
+#[test]
+fn disguised_rtf_with_doc_or_txt_extension_at_depth_zero_supported_and_verified() {
+    let plan = build_test_plan();
+    let key = LedgerMasterKey::from_bytes([0x69u8; 32]);
+    let service = make_service(&plan);
+    let resolver = FormatLocatorResolver::new();
+    let dir = tempdir().unwrap();
+
+    // CP1251 RTF disguised with .doc and .txt extensions
+    let rtf = concat!(
+        r"{\rtf1\ansi\ansicpg1251 ",
+        r"\'ca\'e0\'f0\'f2\'e0: 4276-3800-1234-5679 ",
+        r"other@example.com}"
+    );
+
+    for fname in ["resume.doc", "note.txt"] {
+        let path = dir.path().join(fname);
+        fs::write(&path, rtf.as_bytes()).unwrap();
+        let findings = scan_bytes_to_findings(&plan, &key, fname, rtf.as_bytes());
+        let card = findings
+            .iter()
+            .find(|f| f.detector_key == "global.payment.card")
+            .unwrap_or_else(|| panic!("expected card in disguised RTF {fname}"));
+
+        assert!(
+            resolver.supports(&path, &card.locator),
+            "FormatLocatorResolver::supports must return true for disguised RTF {fname}"
+        );
+        let (snip, _, meta) = assert_context_verified(
+            &service,
+            &key,
+            &path,
+            card,
+            ContextDisplayMode::MaskAllFindings,
+        );
+        assert_eq!(meta.format.as_deref(), Some("rtf"));
+        assert!(snip.contains("Карта:"), "expected Cyrillic prefix: {snip:?}");
+        assert!(!snip.contains("other@example.com"));
+    }
+
+    // Plain .txt without RTF magic must NOT be claimed by FormatLocatorResolver
+    let plain_path = dir.path().join("plain.txt");
+    fs::write(&plain_path, b"Card 4276-3800-1234-5679\n").unwrap();
+    let plain_loc = Locator::file_byte_range("file:///plain.txt", 5, 24);
+    assert!(
+        !resolver.supports(&plain_path, &plain_loc),
+        "plain .txt must remain handled by FlatFileLocatorResolver"
+    );
+}
+
+#[test]
+fn eml_header_db_record_respects_byte_range_for_duplicate_values_and_mutations() {
+    let plan = build_test_plan();
+    let catalog = ads_reveal::DetectionPlanCatalog::new(Arc::clone(&plan));
+    let key = LedgerMasterKey::from_bytes([0x6Au8; 32]);
+    let resolver = FormatLocatorResolver::new();
+    let dir = tempdir().unwrap();
+
+    let card = "4276-3800-1234-5679";
+    let pad = " ".repeat(64);
+    let subject_val = format!("ALPHA_CTX {card} ALPHA_END{pad}OMEGA_CTX {card} OMEGA_END");
+    let second_start = subject_val.rfind(card).unwrap() as u64;
+    let second_end = second_start + card.len() as u64;
+
+    let eml = format!(
+        "From: a@example.com\r\nSubject: {subject_val}\r\nMIME-Version: 1.0\r\n\r\nbody\r\n"
+    );
+    let eml_path = dir.path().join("dup_header.eml");
+    fs::write(&eml_path, eml.as_bytes()).unwrap();
+
+    let hmac = key.compute_value_hmac(
+        "global.payment.card",
+        NORMALIZER_VERSION_V1,
+        b"4276380012345679",
+    );
+    let loc_second = Locator::new(
+        format!("file:///{}", eml_path.display()),
+        vec![LocatorSegment::DbRecord {
+            schema: Some(String::from("eml")),
+            table: String::from("headers"),
+            row_locator: String::from("0"),
+            column: String::from("Subject"),
+            byte_range: Some((second_start, second_end)),
+        }],
+    );
+
+    let mut req = ads_reveal::ResolveLocatorRequest::new(
+        &eml_path,
+        &loc_second,
+        "global.payment.card",
+        *key.key_id(),
+        hmac,
+    );
+    req.context_radius_chars = 16;
+
+    match resolver.resolve(&req, &catalog, &key) {
+        ResolveOutcome::Resolved(span) => {
+            assert_eq!(span.status, SpanVerifyStatus::Verified);
+            assert_eq!(span.matched_value.as_str(), card);
+            assert!(
+                span.context_window.contains("OMEGA_CTX"),
+                "expected second occurrence context (OMEGA_CTX), got: {:?}",
+                span.context_window.as_str()
+            );
+            assert!(
+                !span.context_window.contains("ALPHA_CTX"),
+                "must not return first occurrence context: {:?}",
+                span.context_window.as_str()
+            );
+        }
+        other => panic!("expected Verified for second occurrence, got {other:?}"),
+    }
+
+    // Mutate only the second occurrence to another valid Luhn card while keeping the first intact.
+    let mutated_subject =
+        format!("ALPHA_CTX {card} ALPHA_END{pad}OMEGA_CTX 4111-1111-1111-1111 OMEGA_END");
+    let mutated_eml = format!(
+        "From: a@example.com\r\nSubject: {mutated_subject}\r\nMIME-Version: 1.0\r\n\r\nbody\r\n"
+    );
+    fs::write(&eml_path, mutated_eml.as_bytes()).unwrap();
+
+    match resolver.resolve(&req, &catalog, &key) {
+        ResolveOutcome::Resolved(span) => {
+            assert_eq!(
+                span.status,
+                SpanVerifyStatus::ValueChanged,
+                "mutating value at byte_range must report ValueChanged, not match earlier occurrence"
+            );
+        }
+        other => panic!("expected ValueChanged after mutation, got {other:?}"),
+    }
+
+    // byte_range: None falls back to scanning the header text and still finds the intact first card.
+    let loc_none = Locator::new(
+        format!("file:///{}", eml_path.display()),
+        vec![LocatorSegment::DbRecord {
+            schema: Some(String::from("eml")),
+            table: String::from("headers"),
+            row_locator: String::from("0"),
+            column: String::from("Subject"),
+            byte_range: None,
+        }],
+    );
+    let req_none = ads_reveal::ResolveLocatorRequest::new(
+        &eml_path,
+        &loc_none,
+        "global.payment.card",
+        *key.key_id(),
+        hmac,
+    );
+    match resolver.resolve(&req_none, &catalog, &key) {
+        ResolveOutcome::Resolved(span) => {
+            assert_eq!(span.status, SpanVerifyStatus::Verified);
+            assert_eq!(span.matched_value.as_str(), card);
+        }
+        other => panic!("expected Verified for byte_range: None, got {other:?}"),
+    }
 }

@@ -749,6 +749,8 @@ fn split_multipart_ranges(
     let mut offset = body_range.start;
     let mut current_start: Option<u64> = None;
     let mut prev_line_ending_len: u64 = 0;
+    let mut at_line_start = true;
+    let mut closed = false;
     let mut line_buf = Vec::with_capacity(1024);
 
     loop {
@@ -762,29 +764,35 @@ fn split_multipart_ranges(
         let line_end = offset.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
         offset = line_end;
 
-        let line = strip_crlf(&line_buf);
-        if let Some(after) = line.strip_prefix(delim.as_slice()) {
-            let trimmed_after = after.trim_ascii_end();
-            let is_end = trimmed_after == b"--";
-            let is_sep = trimmed_after.is_empty();
-            if is_sep || is_end {
-                if let Some(start) = current_start {
-                    let end = line_start.saturating_sub(prev_line_ending_len);
-                    if end >= start {
-                        if parts.len() >= MAX_MIME_PARTS {
-                            return Err(ExtractError::Corrupt(String::from(
-                                "MIME part count limit exceeded",
-                            )));
+        let was_at_line_start = at_line_start;
+        at_line_start = line_buf.ends_with(b"\n");
+
+        if was_at_line_start {
+            let line = strip_crlf(&line_buf);
+            if let Some(after) = line.strip_prefix(delim.as_slice()) {
+                let trimmed_after = after.trim_ascii_end();
+                let is_end = trimmed_after == b"--";
+                let is_sep = trimmed_after.is_empty();
+                if is_sep || is_end {
+                    if let Some(start) = current_start {
+                        let end = line_start.saturating_sub(prev_line_ending_len);
+                        if end >= start {
+                            if parts.len() >= MAX_MIME_PARTS {
+                                return Err(ExtractError::Corrupt(String::from(
+                                    "MIME part count limit exceeded",
+                                )));
+                            }
+                            parts.push(start..end);
                         }
-                        parts.push(start..end);
                     }
+                    if is_end {
+                        closed = true;
+                        break;
+                    }
+                    current_start = Some(line_end);
+                    prev_line_ending_len = 0;
+                    continue;
                 }
-                if is_end {
-                    break;
-                }
-                current_start = Some(line_end);
-                prev_line_ending_len = 0;
-                continue;
             }
         }
 
@@ -793,6 +801,18 @@ fn split_multipart_ranges(
         } else {
             u64::from(line_buf.ends_with(b"\n"))
         };
+    }
+
+    if !closed && let Some(start) = current_start {
+        let end = offset.saturating_sub(prev_line_ending_len);
+        if end >= start {
+            if parts.len() >= MAX_MIME_PARTS {
+                return Err(ExtractError::Corrupt(String::from(
+                    "MIME part count limit exceeded",
+                )));
+            }
+            parts.push(start..end);
+        }
     }
 
     Ok(parts)
@@ -1182,6 +1202,86 @@ mod tests {
         assert!(
             matches!(err, ExtractError::Corrupt(ref msg) if msg.contains("MIME part count limit")),
             "expected MIME part count limit error, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn eml_truncated_multipart_without_closing_boundary_preserves_last_part() {
+        let eml = concat!(
+            "From: alice@example.com\r\n",
+            "Subject: Truncated\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=\"TRUNC\"\r\n",
+            "\r\n",
+            "--TRUNC\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "\r\n",
+            "First part\r\n",
+            "--TRUNC\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "\r\n",
+            "Last part without closing boundary\r\n"
+        );
+        let ext = EmlExtractor::new();
+        let ctx = ExtractContext::new(gov());
+        let mut sink = CaptureEmailSink::default();
+        let mut emitter = AttemptEmitter::new(&mut sink, None);
+        let outcome = ext
+            .extract(
+                &mut ExtractInput::from_slice(eml.as_bytes()),
+                &ctx,
+                &mut emitter,
+            )
+            .unwrap();
+        assert!(matches!(outcome, ExtractOutcome::Completed { .. }));
+        assert_eq!(sink.children.len(), 2);
+        assert_eq!(sink.children[0].0, "part-001.txt");
+        assert_eq!(String::from_utf8_lossy(&sink.children[0].1), "First part");
+        assert_eq!(sink.children[1].0, "part-002.txt");
+        assert_eq!(
+            String::from_utf8_lossy(&sink.children[1].1),
+            "Last part without closing boundary"
+        );
+    }
+
+    #[test]
+    fn long_lines_above_max_line_bytes_do_not_false_split_mbox_or_mime() {
+        // 1. MBOX: a line > MAX_LINE_BYTES with `From - ...` and `>From ` mid-line must not split or unescape.
+        let mut mbox = Vec::with_capacity(MAX_LINE_BYTES * 2 + 256);
+        mbox.extend_from_slice(b"From - Mon Jan 1 00:00:00 2024\nSubject: Long\n\n");
+        mbox.resize(mbox.len() + MAX_LINE_BYTES, b'A');
+        mbox.extend_from_slice(b"From - Tue Jan 2 00:00:00 2024\n");
+        mbox.resize(mbox.len() + MAX_LINE_BYTES, b'B');
+        mbox.extend_from_slice(b">From mid-line\n");
+
+        let ctx = ExtractContext::new(gov());
+        let mut sink = CaptureEmailSink::default();
+        let mut emitter = AttemptEmitter::new(&mut sink, None);
+        MboxExtractor::new()
+            .extract(&mut ExtractInput::from_slice(&mbox), &ctx, &mut emitter)
+            .unwrap();
+        assert_eq!(
+            sink.children.len(),
+            1,
+            "mid-line `From - ...` after MAX_LINE_BYTES must not split MBOX message"
+        );
+        let msg = &sink.children[0].1;
+        assert!(
+            msg.ends_with(b">From mid-line\n"),
+            "mid-line `>From ` after MAX_LINE_BYTES must not be unescaped"
+        );
+
+        // 2. EML: a line > MAX_LINE_BYTES with `--B1` mid-line must not split MIME part.
+        let mut body = Vec::with_capacity(MAX_LINE_BYTES + 128);
+        body.extend_from_slice(b"--B1\r\nContent-Type: text/plain\r\n\r\n");
+        body.resize(body.len() + MAX_LINE_BYTES, b'X');
+        body.extend_from_slice(b"--B1\r\n--B1--\r\n");
+        let len = body.len() as u64;
+        let parts = split_multipart_ranges(&body, 0..len, b"B1", &ctx).unwrap();
+        assert_eq!(
+            parts.len(),
+            1,
+            "mid-line `--B1` after MAX_LINE_BYTES must not split MIME part"
         );
     }
 }

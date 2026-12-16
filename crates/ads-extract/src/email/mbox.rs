@@ -147,6 +147,7 @@ struct MboxSplitter<'a, R: BufRead> {
     io_error: Arc<Mutex<Option<ExtractError>>>,
     msg_index: usize,
     eof: bool,
+    at_line_start: bool,
     scratch: Vec<u8>,
 }
 
@@ -164,6 +165,7 @@ impl<'a, R: BufRead> MboxSplitter<'a, R> {
             io_error: Arc::new(Mutex::new(None)),
             msg_index: 0,
             eof: false,
+            at_line_start: true,
             scratch: Vec::with_capacity(1024),
         }
     }
@@ -202,13 +204,19 @@ impl<'a, R: BufRead> MboxSplitter<'a, R> {
             }
             let n_u64 = u64::try_from(n).unwrap_or(u64::MAX);
             self.raw_counter.fetch_add(n_u64, Ordering::Relaxed);
-            if is_valid_mbox_from_line(strip_crlf(&self.scratch)) {
+            let was_at_line_start = self.at_line_start;
+            self.at_line_start = self.scratch.ends_with(b"\n");
+            if was_at_line_start && is_valid_mbox_from_line(strip_crlf(&self.scratch)) {
                 // Skip empty messages (consecutive `From ` lines) without incrementing msg_index.
                 continue;
             }
             self.msg_index += 1;
             let idx = self.msg_index;
-            let first_line = unescape_mbox_from_line(&self.scratch).to_vec();
+            let first_line = if was_at_line_start {
+                unescape_mbox_from_line(&self.scratch).to_vec()
+            } else {
+                self.scratch.clone()
+            };
             return Ok(Some((
                 idx,
                 n_u64,
@@ -274,12 +282,18 @@ impl<R: BufRead> Read for MboxMessageReader<'_, '_, R> {
             self.splitter
                 .raw_counter
                 .fetch_add(u64::try_from(n).unwrap_or(u64::MAX), Ordering::Relaxed);
-            if is_valid_mbox_from_line(strip_crlf(&self.splitter.scratch)) {
+            let was_at_line_start = self.splitter.at_line_start;
+            self.splitter.at_line_start = self.splitter.scratch.ends_with(b"\n");
+            if was_at_line_start && is_valid_mbox_from_line(strip_crlf(&self.splitter.scratch)) {
                 self.done = true;
                 return Ok(0);
             }
-            self.line_buf
-                .extend_from_slice(unescape_mbox_from_line(&self.splitter.scratch));
+            let slice = if was_at_line_start {
+                unescape_mbox_from_line(&self.splitter.scratch)
+            } else {
+                &self.splitter.scratch
+            };
+            self.line_buf.extend_from_slice(slice);
         }
         let avail = &self.line_buf[self.line_pos..];
         let take = avail.len().min(buf.len());

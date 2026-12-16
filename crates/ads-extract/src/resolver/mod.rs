@@ -8,12 +8,12 @@ mod verify_util;
 
 use std::fmt;
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 #[cfg(not(unix))]
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Seek, SeekFrom};
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 
@@ -341,7 +341,7 @@ fn supports_segments(segments: &[LocatorSegment], file_path: Option<&Path>) -> b
                 let Some(path) = file_path else {
                     return false;
                 };
-                is_top_level_byte_range_format(path)
+                is_top_level_byte_range_format(path) || file_has_rtf_magic(path)
             }
             [
                 LocatorSegment::SpreadsheetCell { sheet, .. },
@@ -354,13 +354,15 @@ fn supports_segments(segments: &[LocatorSegment], file_path: Option<&Path>) -> b
             | [
                 LocatorSegment::JsonPath { .. }
                 | LocatorSegment::SpreadsheetCell { .. }
-                | LocatorSegment::DocumentPage { .. }
-                | LocatorSegment::DbRecord { .. },
+                | LocatorSegment::DocumentPage { .. },
             ]
             | [
                 LocatorSegment::JsonPath { .. } | LocatorSegment::DocumentPage { .. },
                 LocatorSegment::FileByteRange { .. },
             ] => true,
+            [LocatorSegment::DbRecord { schema, table, .. }] => {
+                schema.as_deref() == Some("eml") && table == "headers"
+            }
             _ => false,
         }
     } else {
@@ -379,12 +381,16 @@ fn supports_segments(segments: &[LocatorSegment], file_path: Option<&Path>) -> b
                     LocatorSegment::JsonPath { .. },
                 ] | [LocatorSegment::JsonPath { .. }
                     | LocatorSegment::SpreadsheetCell { .. }
-                    | LocatorSegment::DocumentPage { .. }
-                    | LocatorSegment::DbRecord { .. },]
+                    | LocatorSegment::DocumentPage { .. },]
                     | [
                         LocatorSegment::JsonPath { .. } | LocatorSegment::DocumentPage { .. },
                         LocatorSegment::FileByteRange { .. },
                     ]
+            )
+            || matches!(
+                tail,
+                [LocatorSegment::DbRecord { schema, table, .. }]
+                    if schema.as_deref() == Some("eml") && table == "headers"
             )
     }
 }
@@ -397,6 +403,23 @@ fn is_top_level_byte_range_format(path: &Path) -> bool {
         ext.to_ascii_lowercase().as_str(),
         "csv" | "tsv" | "tab" | "html" | "htm" | "xhtml" | "rtf"
     )
+}
+
+fn file_has_rtf_magic(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 64];
+    let mut filled = 0usize;
+    while filled < head.len() {
+        match file.read(&mut head[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
+    crate::rtf::is_rtf_magic(&head[..filled])
 }
 
 #[derive(Debug)]
