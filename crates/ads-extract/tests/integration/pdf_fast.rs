@@ -4355,3 +4355,132 @@ fn reportlab_ascii85_flate_and_embedded_files_decode_without_double_buffer() {
         assert_eq!(sink.chunks.len(), 0);
     }
 }
+
+fn build_single_page_pdf_with_content(
+    content_stream: &[u8],
+    extra_xobject_stream: Option<(&str, Option<&str>, &[u8])>,
+) -> Vec<u8> {
+    let mut pdf = PdfBuilder::new();
+    let root = pdf.alloc();
+    let pages = pdf.alloc();
+    let font = pdf.add(
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+            .to_vec(),
+    );
+    let cid = pdf.add(make_stream_obj(content_stream, false));
+    let xobj_res = if let Some((xobj_name, matrix_opt, form_stream)) = extra_xobject_stream {
+        let matrix_entry = matrix_opt
+            .map(|m| format!(" /Matrix {m}"))
+            .unwrap_or_default();
+        let mut form_obj = format!(
+            "<< /Type /XObject /Subtype /Form /BBox [0 0 100 100]{matrix_entry} /Resources << /Font << /F1 {font} 0 R >> >> /Length {} >>\nstream\n",
+            form_stream.len()
+        )
+        .into_bytes();
+        form_obj.extend_from_slice(form_stream);
+        form_obj.extend_from_slice(b"\nendstream");
+        let fid = pdf.add(form_obj);
+        format!(" /XObject << /{xobj_name} {fid} 0 R >>")
+    } else {
+        String::new()
+    };
+    let pid = pdf.add(format!(
+        "<< /Type /Page /Parent {pages} 0 R /Resources << /Font << /F1 {font} 0 R >>{xobj_res} >> /Contents {cid} 0 R >>"
+    ));
+    pdf.set(
+        pages,
+        format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"),
+    );
+    pdf.set(root, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
+    pdf.build_classic(root, None)
+}
+
+#[test]
+fn cm_ctm_rotation_small_scale_form_xobject_and_q_restore() {
+    let ext = PdfFastExtractor::new();
+
+    // 1. Small-scale rotated cm -> Escalate(ComplexLayout) strictly before mark_committed()
+    {
+        let bytes = build_single_page_pdf_with_content(
+            b"q 0 0.0005 -0.0005 0 72 500 cm BT /F1 12 Tf (SmallScaleRot) Tj ET Q",
+            None,
+        );
+        let ctx = ExtractContext::new(test_governor());
+        let mut sink = CapturingSink::default();
+        let mut emitter = AttemptEmitter::new(&mut sink, None);
+        let out = ext
+            .extract(&mut ExtractInput::from_slice(&bytes), &ctx, &mut emitter)
+            .unwrap();
+        assert!(
+            matches!(out, ExtractOutcome::Escalate(EscalateReason::ComplexLayout(_))),
+            "expected ComplexLayout for small-scale rotated cm, got {out:?}"
+        );
+        assert!(!emitter.is_committed());
+        assert_eq!(sink.chunks.len(), 0);
+    }
+
+    // 2. External rotated cm propagated into /Form1 Do -> Escalate(ComplexLayout) before commit
+    {
+        let bytes = build_single_page_pdf_with_content(
+            b"q 0 1 -1 0 100 100 cm /Form1 Do Q",
+            Some(("Form1", None, b"BT /F1 12 Tf (InsideForm) Tj ET")),
+        );
+        let ctx = ExtractContext::new(test_governor());
+        let mut sink = CapturingSink::default();
+        let mut emitter = AttemptEmitter::new(&mut sink, None);
+        let out = ext
+            .extract(&mut ExtractInput::from_slice(&bytes), &ctx, &mut emitter)
+            .unwrap();
+        assert!(
+            matches!(out, ExtractOutcome::Escalate(EscalateReason::ComplexLayout(_))),
+            "expected ComplexLayout for rotated cm into Do, got {out:?}"
+        );
+        assert!(!emitter.is_committed());
+        assert_eq!(sink.chunks.len(), 0);
+    }
+
+    // 3. Form XObject with rotated /Matrix -> Escalate(ComplexLayout) before commit
+    {
+        let bytes = build_single_page_pdf_with_content(
+            b"/Form1 Do",
+            Some((
+                "Form1",
+                Some("[0 1 -1 0 0 0]"),
+                b"BT /F1 12 Tf (MatrixForm) Tj ET",
+            )),
+        );
+        let ctx = ExtractContext::new(test_governor());
+        let mut sink = CapturingSink::default();
+        let mut emitter = AttemptEmitter::new(&mut sink, None);
+        let out = ext
+            .extract(&mut ExtractInput::from_slice(&bytes), &ctx, &mut emitter)
+            .unwrap();
+        assert!(
+            matches!(out, ExtractOutcome::Escalate(EscalateReason::ComplexLayout(_))),
+            "expected ComplexLayout for Form XObject /Matrix rotation, got {out:?}"
+        );
+        assert!(!emitter.is_committed());
+        assert_eq!(sink.chunks.len(), 0);
+    }
+
+    // 4. Closed q <rotated cm> Q before normal text -> Completed without escalation
+    {
+        let bytes = build_single_page_pdf_with_content(
+            b"q 0 1 -1 0 72 500 cm Q BT /F1 12 Tf (UprightAfterQ) Tj ET",
+            None,
+        );
+        let ctx = ExtractContext::new(test_governor());
+        let mut sink = CapturingSink::default();
+        let mut emitter = AttemptEmitter::new(&mut sink, None);
+        let out = ext
+            .extract(&mut ExtractInput::from_slice(&bytes), &ctx, &mut emitter)
+            .unwrap();
+        assert!(
+            matches!(out, ExtractOutcome::Completed { .. }),
+            "expected Completed after restored q/Q, got {out:?}"
+        );
+        assert!(emitter.is_committed());
+        let joined: String = sink.chunks.iter().map(|c| c.0.as_str()).collect();
+        assert!(joined.contains("UprightAfterQ"), "got: {joined:?}");
+    }
+}

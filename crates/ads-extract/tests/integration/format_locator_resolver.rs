@@ -3369,3 +3369,226 @@ fn pdf_embedded_file_with_ascii85_flate_resolves_via_on_demand_reveal() {
     assert_eq!(raw.as_deref(), Some("4276-3800-1234-5679"));
     assert_eq!(meta.archive_path.as_deref(), Some("secret.txt"));
 }
+
+#[test]
+fn reveal_eml_mbox_rtf_and_sevenz_verified_with_mask_all_findings() {
+    let plan = build_test_plan();
+    let key = LedgerMasterKey::from_bytes([0x66u8; 32]);
+    let service = make_service(&plan);
+    let dir = tempdir().unwrap();
+
+    // Verify all 4 new built-ins are registered and not hijacked by csv/html/xml/yaml
+    let reg = ExtractorRegistry::with_builtin_extractors();
+    assert_eq!(
+        reg.route_candidates(&ProbeInfo::new(b"a,b,c\n1,2,3\n").with_file_name("msg.eml"))[0]
+            .capabilities
+            .id,
+        "builtin.eml"
+    );
+    assert_eq!(
+        reg.route_candidates(&ProbeInfo::new(b"a,b,c\n1,2,3\n").with_file_name("mail.mbox"))[0]
+            .capabilities
+            .id,
+        "builtin.mbox"
+    );
+    assert_eq!(
+        reg.route_candidates(&ProbeInfo::new(b"a,b,c\n1,2,3\n").with_file_name("note.rtf"))[0]
+            .capabilities
+            .id,
+        "builtin.rtf"
+    );
+
+    // 1. EML: RFC 2047 Subject (DbRecord), QP text/plain with =\r\n inside card, and base64 CSV attachment
+    // Subject: "Карта 4276-3800-1234-5679 user@example.com"
+    // Base64 of "col,val\nemail,bob@example.org\n" = "Y29sLHZhbAplbWFpbCxib2JAZXhhbXBsZS5vcmcK"
+    let eml = concat!(
+        "From: sender@example.com\r\n",
+        "To: dest@example.com\r\n",
+        "Subject: =?UTF-8?Q?4276-3800-1234-5679?= alice@example.com\r\n",
+        "MIME-Version: 1.0\r\n",
+        "Content-Type: multipart/mixed; boundary=\"BOUND\"\r\n",
+        "\r\n",
+        "--BOUND\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n",
+        "Content-Transfer-Encoding: quoted-printable\r\n",
+        "\r\n",
+        "Pay 4276-3800-=\r\n1234-5679 or mail neighbor@example.com\r\n",
+        "--BOUND\r\n",
+        "Content-Type: text/csv; name=\"report.csv\"\r\n",
+        "Content-Disposition: attachment; filename=\"report.csv\"\r\n",
+        "Content-Transfer-Encoding: base64\r\n",
+        "\r\n",
+        "Y29sLHZhbAplbWFpbCxib2JAZXhhbXBsZS5vcmcK\r\n",
+        "--BOUND--\r\n"
+    );
+    let eml_path = dir.path().join("sample.eml");
+    fs::write(&eml_path, eml.as_bytes()).unwrap();
+    let eml_findings = scan_bytes_to_findings(&plan, &key, "sample.eml", eml.as_bytes());
+
+    let hdr_card = eml_findings
+        .iter()
+        .find(|f| {
+            f.detector_key == "global.payment.card"
+                && matches!(
+                    f.locator.segments.as_slice(),
+                    [LocatorSegment::DbRecord { table, column, .. }]
+                        if table == "headers" && column == "Subject"
+                )
+        })
+        .expect("card in EML Subject header");
+    let (hdr_snip, _, hdr_meta) = assert_context_verified(
+        &service,
+        &key,
+        &eml_path,
+        hdr_card,
+        ContextDisplayMode::MaskAllFindings,
+    );
+    assert_eq!(hdr_meta.format.as_deref(), Some("eml"));
+    assert!(!hdr_snip.contains("alice@example.com"), "neighbor email must be redacted: {hdr_snip:?}");
+
+    let body_card = eml_findings
+        .iter()
+        .find(|f| {
+            f.detector_key == "global.payment.card"
+                && matches!(
+                    f.locator.segments.as_slice(),
+                    [LocatorSegment::ArchiveEntry { path }, LocatorSegment::FileByteRange { .. }]
+                        if path == "part-001.txt"
+                )
+        })
+        .expect("card in EML QP body");
+    let (body_snip, _, _) = assert_context_verified(
+        &service,
+        &key,
+        &eml_path,
+        body_card,
+        ContextDisplayMode::MaskAllFindings,
+    );
+    assert!(
+        !body_snip.contains("neighbor@example.com"),
+        "neighbor email in QP body must be redacted: {body_snip:?}"
+    );
+
+    let att_email = eml_findings
+        .iter()
+        .find(|f| {
+            f.detector_key == "global.contact.email"
+                && f.locator
+                    .segments
+                    .first()
+                    .is_some_and(|s| matches!(s, LocatorSegment::ArchiveEntry { path } if path == "att-002-report.csv"))
+        })
+        .expect("email in base64 CSV attachment");
+    let (_att_snip, att_raw, _) =
+        assert_context_verified(&service, &key, &eml_path, att_email, ContextDisplayMode::Raw);
+    assert_eq!(att_raw.as_deref(), Some("bob@example.org"));
+
+    // 2. MBOX: msg-000001.eml -> part-001.txt
+    let mbox = format!("From - Mon Jan 1 00:00:00 2024\n{eml}");
+    let mbox_path = dir.path().join("archive.mbox");
+    fs::write(&mbox_path, mbox.as_bytes()).unwrap();
+    let mbox_findings = scan_bytes_to_findings(&plan, &key, "archive.mbox", mbox.as_bytes());
+    let mbox_card = mbox_findings
+        .iter()
+        .find(|f| {
+            f.detector_key == "global.payment.card"
+                && matches!(
+                    f.locator.segments.as_slice(),
+                    [
+                        LocatorSegment::ArchiveEntry { path: m },
+                        LocatorSegment::ArchiveEntry { path: p },
+                        LocatorSegment::FileByteRange { .. }
+                    ] if m == "msg-000001.eml" && p == "part-001.txt"
+                )
+        })
+        .expect("card inside mbox -> eml -> part-001.txt");
+    let (mbox_snip, _, _) = assert_context_verified(
+        &service,
+        &key,
+        &mbox_path,
+        mbox_card,
+        ContextDisplayMode::MaskAllFindings,
+    );
+    assert!(!mbox_snip.contains("neighbor@example.com"));
+
+    // 3. RTF: CP1251 \'hh Cyrillic string with neighboring PII
+    // CP1251 "Карта: " = CA E0 F0 F2 E0 3A 20
+    let rtf = concat!(
+        r"{\rtf1\ansi\ansicpg1251 ",
+        r"\'ca\'e0\'f0\'f2\'e0: 4276-3800-1234-5679 ",
+        r"other@example.com}"
+    );
+    let rtf_path = dir.path().join("cyrillic.rtf");
+    fs::write(&rtf_path, rtf.as_bytes()).unwrap();
+    let rtf_findings = scan_bytes_to_findings(&plan, &key, "cyrillic.rtf", rtf.as_bytes());
+    let rtf_card = rtf_findings
+        .iter()
+        .find(|f| f.detector_key == "global.payment.card")
+        .expect("card in RTF");
+    let (rtf_snip, _, rtf_meta) = assert_context_verified(
+        &service,
+        &key,
+        &rtf_path,
+        rtf_card,
+        ContextDisplayMode::MaskAllFindings,
+    );
+    assert_eq!(rtf_meta.format.as_deref(), Some("rtf"));
+    assert!(rtf_snip.contains("Карта:"), "expected Cyrillic prefix: {rtf_snip:?}");
+    assert!(
+        !rtf_snip.contains("other@example.com"),
+        "neighbor email in RTF must be redacted: {rtf_snip:?}"
+    );
+
+    // 3b. RTF magic with non-.rtf extension (e.g. .html) at depth == 0 still routes to RTF decoder
+    let rtf_as_html_path = dir.path().join("disguised.html");
+    fs::write(&rtf_as_html_path, rtf.as_bytes()).unwrap();
+    let rtf_as_html_findings =
+        scan_bytes_to_findings(&plan, &key, "disguised.html", rtf.as_bytes());
+    let rtf_as_html_card = rtf_as_html_findings
+        .iter()
+        .find(|f| f.detector_key == "global.payment.card")
+        .expect("card in RTF with .html extension");
+    let (_disguised_snip, _, disguised_meta) = assert_context_verified(
+        &service,
+        &key,
+        &rtf_as_html_path,
+        rtf_as_html_card,
+        ContextDisplayMode::MaskAllFindings,
+    );
+    assert_eq!(disguised_meta.format.as_deref(), Some("rtf"));
+
+    // 4. 7z: ArchiveEntry -> FileByteRange
+    let mut sz_cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut writer = sevenz_rust2::ArchiveWriter::new(&mut sz_cursor).unwrap();
+        writer
+            .push_archive_entry(
+                sevenz_rust2::ArchiveEntry::new_file("secret.txt"),
+                Some(std::io::Cursor::new(
+                    b"Card 4276-3800-1234-5679 and secret@example.com".as_slice(),
+                )),
+            )
+            .unwrap();
+        writer.finish().unwrap();
+    }
+    let sz_bytes = sz_cursor.into_inner();
+    let sz_path = dir.path().join("bundle.7z");
+    fs::write(&sz_path, &sz_bytes).unwrap();
+    let sz_findings = scan_bytes_to_findings(&plan, &key, "bundle.7z", &sz_bytes);
+    let sz_card = sz_findings
+        .iter()
+        .find(|f| f.detector_key == "global.payment.card")
+        .expect("card in 7z");
+    let (sz_snip, _, sz_meta) = assert_context_verified(
+        &service,
+        &key,
+        &sz_path,
+        sz_card,
+        ContextDisplayMode::MaskAllFindings,
+    );
+    assert_eq!(sz_meta.archive_path.as_deref(), Some("secret.txt"));
+    assert!(
+        !sz_snip.contains("secret@example.com"),
+        "neighbor email in 7z must be redacted: {sz_snip:?}"
+    );
+}

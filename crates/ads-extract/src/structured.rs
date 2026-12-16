@@ -35,7 +35,7 @@ pub(crate) const PROGRESS_BYTE_INTERVAL: u64 = 64 * 1024;
 pub(crate) const PLAIN_TEXT_AND_CODE_EXTENSIONS: &[&str] = &[
     "txt", "log", "md", "markdown", "text", "conf", "cfg", "ini", "env", "sql", "rst", "adoc",
     "rs", "c", "h", "cc", "cpp", "hpp", "java", "js", "jsx", "ts", "tsx", "py", "go", "rb", "php",
-    "cs", "kt", "swift", "sh", "bash", "zsh", "toml", "css", "scss",
+    "cs", "kt", "swift", "sh", "bash", "zsh", "toml", "css", "scss", "eml", "mbox", "rtf",
 ];
 
 const CSV_AND_TSV_EXTENSIONS: &[&str] = &["csv", "tsv", "tab"];

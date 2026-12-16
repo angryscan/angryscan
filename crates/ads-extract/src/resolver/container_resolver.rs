@@ -18,11 +18,17 @@ use crate::archive::{
 use crate::context::ExtractContext;
 use crate::contracts::{ChildStreamData, ExtractError, FormatExtractor, ProbeMatch};
 use crate::csv::CsvExtractor;
+use crate::email::{
+    extract_eml_header_value, extract_eml_part_by_name, extract_mbox_message_by_name, is_eml_magic,
+    is_mbox_magic,
+};
 use crate::html::HtmlExtractor;
 use crate::json::JsonExtractor;
 use crate::office::{find_zip_entry, has_xml_ext, is_supported_zip_entry, is_zip_magic};
 use crate::ooxml::{OoxmlPartDialect, classify_xlsx_aux_part};
 use crate::pdf::{PdfFail, extract_pdf_embedded_file};
+use crate::rtf::is_rtf_magic;
+use crate::sevenz::{extract_7z_entry_by_name, is_7z_magic};
 use crate::source::{ExtractInput, PROBE_HEAD_MAX_BYTES, ProbeInfo, RandomAccessSource};
 use crate::xml::XmlExtractor;
 use crate::yaml::YamlExtractor;
@@ -32,40 +38,21 @@ use super::LocatorResolverDelegate;
 use super::csv_resolver::{CsvTarget, resolve_csv_from_source};
 use super::office_pdf_resolver::{
     resolve_odf_part_range, resolve_ods_cell, resolve_ooxml_text_part,
-    resolve_pdf_page_from_source, resolve_xlsx_aux_part, resolve_xlsx_cell,
+    resolve_pdf_page_from_source, resolve_rtf_range_from_source, resolve_xlsx_aux_part,
+    resolve_xlsx_cell,
 };
 use super::structured::{
     SourceReader, resolve_html_file_range_from_source, resolve_html_structured_from_source,
     resolve_json_from_source, resolve_jsonl_from_source, resolve_xml_from_source,
     resolve_yaml_from_source,
 };
-use super::verify_util::{CatalogRule, resolve_flat_range_from_source};
+use super::verify_util::{
+    CatalogRule, resolve_flat_range_from_source, resolve_text_from_cell_or_node,
+};
 
 pub(crate) fn validate_archive_entry_path(path: &str) -> Result<(), Box<ResolveOutcome>> {
-    if path.is_empty() || path.contains('\0') {
-        return Err(Box::new(ResolveOutcome::IoError(String::from(
-            "invalid empty or NUL archive entry path",
-        ))));
-    }
-    if path.starts_with('/') || path.starts_with('\\') {
-        return Err(Box::new(ResolveOutcome::IoError(format!(
-            "unsafe absolute archive entry path rejected: {path}"
-        ))));
-    }
-    let bytes = path.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        return Err(Box::new(ResolveOutcome::IoError(format!(
-            "unsafe drive-prefixed archive entry path rejected: {path}"
-        ))));
-    }
-    for part in path.split(['/', '\\']) {
-        if part == ".." {
-            return Err(Box::new(ResolveOutcome::IoError(format!(
-                "unsafe path traversal archive entry rejected: {path}"
-            ))));
-        }
-    }
-    Ok(())
+    crate::archive::validate_safe_archive_entry_path(path)
+        .map_err(|msg| Box::new(ResolveOutcome::IoError(msg)))
 }
 
 fn read_probe_head_tail(
@@ -335,10 +322,16 @@ fn resolve_archive_entry_step(
             extract_zstd_child(&**source, entry_path, &quota, ctx)
         } else if head.len() >= 4 && head.starts_with(b"BZh") && (b'1'..=b'9').contains(&head[3]) {
             extract_bzip2_child(&**source, entry_path, &quota, ctx)
+        } else if is_7z_magic(&head) || ext_lower(name_hint).as_deref() == Some("7z") {
+            extract_7z_entry_by_name(source, entry_path, &quota, ctx)
         } else if (head.len() >= 262 && &head[257..262] == b"ustar")
             || ext_lower(name_hint).as_deref() == Some("tar")
         {
             extract_tar_child(&**source, entry_path, &quota, ctx)
+        } else if is_mbox_magic(&head) || ext_lower(name_hint).as_deref() == Some("mbox") {
+            extract_mbox_message_by_name(&**source, entry_path, &quota, ctx)
+        } else if is_eml_magic(&head) || ext_lower(name_hint).as_deref() == Some("eml") {
+            extract_eml_part_by_name(&**source, entry_path, &quota, ctx)
         } else if let Some(delegated) =
             try_delegates_archive_entry(env.delegates, source, name_hint, entry_path, ctx)
         {
@@ -804,6 +797,7 @@ fn extract_tar_child(
     )))
 }
 
+#[allow(clippy::too_many_lines)]
 fn resolve_leaf_segments(
     source: Arc<dyn RandomAccessSource>,
     name_hint: Option<&str>,
@@ -856,6 +850,7 @@ fn resolve_leaf_segments(
             },
             name_hint,
             archive_path,
+            None,
             req,
             rule,
             master_key,
@@ -897,6 +892,31 @@ fn resolve_leaf_segments(
                 master_key,
             )
         }
+        [
+            LocatorSegment::DbRecord {
+                schema,
+                table,
+                column,
+                ..
+            },
+        ] if schema.as_deref() == Some("eml") && table == "headers" => {
+            let quota = match ContainerQuotaState::from_context(ctx) {
+                Ok(q) => q,
+                Err(e) => return ResolveOutcome::IoError(e.to_string()),
+            };
+            let header_val = match extract_eml_header_value(&*source, column, &quota, ctx) {
+                Ok(Some(v)) => v,
+                Ok(None) => String::new(),
+                Err(e) => return ResolveOutcome::IoError(e.to_string()),
+            };
+            let meta = ResolvedContextMeta {
+                format: Some(String::from("eml")),
+                column_name: Some(column.clone()),
+                archive_path,
+                ..ResolvedContextMeta::default()
+            };
+            resolve_text_from_cell_or_node(&header_val, true, req, rule, master_key, meta)
+        }
         [LocatorSegment::FileByteRange { start, end }] => resolve_leaf_file_byte_range(
             &*source,
             name_hint,
@@ -913,7 +933,16 @@ fn resolve_leaf_segments(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+fn source_has_rtf_magic(source: &dyn RandomAccessSource) -> bool {
+    let head_len = usize::try_from(source.len().min(64)).unwrap_or(64);
+    if head_len < 5 {
+        return false;
+    }
+    let mut head = [0u8; 64];
+    source.read_exact_at(0, &mut head[..head_len]).is_ok() && is_rtf_magic(&head[..head_len])
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn resolve_leaf_file_byte_range(
     source: &dyn RandomAccessSource,
     name_hint: Option<&str>,
@@ -926,6 +955,18 @@ fn resolve_leaf_file_byte_range(
     rule: CatalogRule<'_>,
     master_key: &LedgerMasterKey,
 ) -> ResolveOutcome {
+    if ext == Some("rtf") {
+        return resolve_rtf_range_from_source(
+            source,
+            start,
+            end,
+            archive_path,
+            ctx,
+            req,
+            rule,
+            master_key,
+        );
+    }
     if matches!(ext, Some("csv" | "tsv" | "tab")) {
         return resolve_csv_from_source(
             source,
@@ -936,12 +977,25 @@ fn resolve_leaf_file_byte_range(
             },
             name_hint,
             archive_path,
+            Some(ctx),
             req,
             rule,
             master_key,
         );
     }
     if matches!(ext, Some("html" | "htm" | "xhtml")) {
+        if source_has_rtf_magic(source) {
+            return resolve_rtf_range_from_source(
+                source,
+                start,
+                end,
+                archive_path,
+                ctx,
+                req,
+                rule,
+                master_key,
+            );
+        }
         return resolve_html_file_range_from_source(
             source,
             start,
@@ -957,6 +1011,18 @@ fn resolve_leaf_file_byte_range(
             Ok(res) => res,
             Err(e) => return ResolveOutcome::IoError(e.to_string()),
         };
+        if is_rtf_magic(&head) {
+            return resolve_rtf_range_from_source(
+                source,
+                start,
+                end,
+                archive_path,
+                ctx,
+                req,
+                rule,
+                master_key,
+            );
+        }
         let mut probe = ProbeInfo::new(&head).with_total_len(total_len);
         if let Some(n) = name_hint {
             probe = probe.with_file_name(n);
@@ -974,6 +1040,7 @@ fn resolve_leaf_file_byte_range(
                 },
                 name_hint,
                 archive_path,
+                Some(ctx),
                 req,
                 rule,
                 master_key,

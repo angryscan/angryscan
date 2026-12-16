@@ -265,6 +265,50 @@ pub(crate) fn resolve_ooxml_text_part(
     verify_canonical_range(&sink, raw_start, raw_end, req, rule, master_key, meta)
 }
 
+/// Resolves `RTF` logical UTF-8 `[FileByteRange { start, end }]` at `depth >= 0` using
+/// the shared streaming RTF decoder (`crate::rtf::decode_rtf_stream`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_rtf_range_from_source(
+    source: &dyn RandomAccessSource,
+    raw_start: u64,
+    raw_end: u64,
+    archive_path: Option<String>,
+    ctx: &ExtractContext<'_>,
+    req: &ResolveLocatorRequest<'_>,
+    rule: CatalogRule<'_>,
+    master_key: &LedgerMasterKey,
+) -> ResolveOutcome {
+    let meta = ResolvedContextMeta {
+        format: Some(String::from("rtf")),
+        archive_path,
+        ..ResolvedContextMeta::default()
+    };
+
+    if let Some(outcome) = preflight_canonical_range(raw_start, raw_end, rule, &meta) {
+        return outcome;
+    }
+
+    let quota = match ContainerQuotaState::from_context(ctx) {
+        Ok(q) => q,
+        Err(e) => return ResolveOutcome::IoError(e.to_string()),
+    };
+
+    let radius = req.context_radius_chars.min(MAX_CONTEXT_RADIUS_CHARS);
+    let pad = (radius as u64).saturating_mul(4).saturating_add(256);
+    let mut sink = BoundedRangeSink::new(raw_start, raw_end, pad);
+
+    if let Err(e) = crate::rtf::decode_rtf_stream(
+        super::structured::SourceReader::new(source),
+        ctx,
+        &quota,
+        &mut sink,
+    ) {
+        return ResolveOutcome::IoError(e.to_string());
+    }
+
+    verify_canonical_range(&sink, raw_start, raw_end, req, rule, master_key, meta)
+}
+
 /// Resolves `XLSX` auxiliary XML parts (`comments`, `revisions`, `pivotCache`, etc.).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_xlsx_aux_part(

@@ -307,6 +307,10 @@ impl ExtractorRegistry {
         self.register(Arc::new(crate::odf::OdtExtractor::new()));
         self.register(Arc::new(crate::odf::OdpExtractor::new()));
         self.register(Arc::new(crate::pdf::PdfFastExtractor::new()));
+        self.register(Arc::new(crate::email::EmlExtractor::new()));
+        self.register(Arc::new(crate::email::MboxExtractor::new()));
+        self.register(Arc::new(crate::rtf::RtfExtractor::new()));
+        self.register(Arc::new(crate::sevenz::SevenzExtractor::new()));
     }
 
     /// Registers (or replaces by `capabilities().id`) a [`FormatExtractor`].

@@ -7,6 +7,7 @@ pub mod archive;
 pub mod context;
 pub mod contracts;
 pub mod csv;
+pub mod email;
 pub mod emitter;
 pub mod html;
 pub mod json;
@@ -18,6 +19,8 @@ pub mod pdf;
 pub mod registry;
 pub mod resolver;
 pub mod rewriter;
+pub mod rtf;
+pub mod sevenz;
 pub mod source;
 mod structured;
 pub mod text;
@@ -39,6 +42,7 @@ pub use csv::{
     CsvExtractor, MAX_QUOTED_FIELD_BYTES, ParsedCsvRow, SPECULATIVE_STRIPE_THRESHOLD, STRIPE_SIZE,
     SpeculativeStripeScan, StripeQuoteState,
 };
+pub use email::{EmlExtractor, MAX_MIME_DEPTH, MAX_MIME_PARTS, MboxExtractor};
 pub use emitter::{AttemptEmitter, ExtractSink};
 pub use html::HtmlExtractor;
 pub use json::JsonExtractor;
@@ -56,6 +60,8 @@ pub use rewriter::{
     default_mask_dispatcher_with_governor, register_format_rewriters,
     register_format_rewriters_with_governor,
 };
+pub use rtf::{MAX_RTF_DEPTH, RtfExtractor};
+pub use sevenz::SevenzExtractor;
 pub use source::{
     DEFAULT_SEQUENTIAL_REPLAY_CAP, ExtractInput, PROBE_HEAD_MAX_BYTES, ProbeInfo,
     RandomAccessSource,

@@ -32,6 +32,7 @@ use crate::source::RandomAccessSource;
 pub(crate) use container_resolver::is_docx_text_part;
 use container_resolver::{ResolveEnv, resolve_segments_recursive};
 pub(crate) use csv_resolver::resolve_csv_encoding;
+pub(crate) use structured::SourceReader;
 pub(crate) use verify_util::{
     CatalogRule, decode_without_bom, lookup_rule, verify_raw_slice_in_window,
     verify_utf8_span_window,
@@ -353,7 +354,8 @@ fn supports_segments(segments: &[LocatorSegment], file_path: Option<&Path>) -> b
             | [
                 LocatorSegment::JsonPath { .. }
                 | LocatorSegment::SpreadsheetCell { .. }
-                | LocatorSegment::DocumentPage { .. },
+                | LocatorSegment::DocumentPage { .. }
+                | LocatorSegment::DbRecord { .. },
             ]
             | [
                 LocatorSegment::JsonPath { .. } | LocatorSegment::DocumentPage { .. },
@@ -377,7 +379,8 @@ fn supports_segments(segments: &[LocatorSegment], file_path: Option<&Path>) -> b
                     LocatorSegment::JsonPath { .. },
                 ] | [LocatorSegment::JsonPath { .. }
                     | LocatorSegment::SpreadsheetCell { .. }
-                    | LocatorSegment::DocumentPage { .. },]
+                    | LocatorSegment::DocumentPage { .. }
+                    | LocatorSegment::DbRecord { .. },]
                     | [
                         LocatorSegment::JsonPath { .. } | LocatorSegment::DocumentPage { .. },
                         LocatorSegment::FileByteRange { .. },
@@ -392,7 +395,7 @@ fn is_top_level_byte_range_format(path: &Path) -> bool {
     };
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "csv" | "tsv" | "tab" | "html" | "htm" | "xhtml"
+        "csv" | "tsv" | "tab" | "html" | "htm" | "xhtml" | "rtf"
     )
 }
 

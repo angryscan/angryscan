@@ -52,6 +52,67 @@ const ZSTD_MIMES: &[&str] = &["application/zstd", "application/x-zstd"];
 const BZIP2_EXTENSIONS: &[&str] = &["bz2", "tbz2"];
 const BZIP2_MIMES: &[&str] = &["application/x-bzip2", "application/bzip2"];
 
+/// Validates that an archive entry path is safe (non-empty, no NUL, no leading `/` or `\`,
+/// no Windows drive prefix, and no `..` traversal components).
+pub(crate) fn validate_safe_archive_entry_path(path: &str) -> Result<(), String> {
+    if path.is_empty() || path.contains('\0') {
+        return Err(String::from("invalid empty or NUL archive entry path"));
+    }
+    if path.starts_with('/') || path.starts_with('\\') {
+        return Err(format!(
+            "unsafe absolute archive entry path rejected: {path}"
+        ));
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(format!(
+            "unsafe drive-prefixed archive entry path rejected: {path}"
+        ));
+    }
+    for part in path.split(['/', '\\']) {
+        if part == ".." {
+            return Err(format!(
+                "unsafe path traversal archive entry rejected: {path}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Deterministically sanitizes an untrusted MIME attachment filename into a unique,
+/// `validate_safe_archive_entry_path`-compatible entry name (`att-NNN-<safe_name>`).
+pub(crate) fn sanitize_mime_attachment_name(raw_name: Option<&str>, index: usize) -> String {
+    let base = raw_name
+        .unwrap_or("")
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let mut safe = String::with_capacity(base.len().min(96));
+    for ch in base.chars() {
+        if safe.len() >= 96 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric()
+            || matches!(ch, '.' | '-' | '_')
+            || (ch.is_alphanumeric() && !ch.is_control())
+        {
+            safe.push(ch);
+        } else {
+            safe.push('_');
+        }
+    }
+    let trimmed = safe.trim_matches(|c| c == '.' || c == '_');
+    let safe_name = if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "attachment.bin"
+    } else {
+        trimmed
+    };
+    let name = format!("att-{index:03}-{safe_name}");
+    debug_assert!(validate_safe_archive_entry_path(&name).is_ok());
+    name
+}
+
 /// Shared tripwire flag and first recorded [`QuotaError`] across parallel container readers.
 #[derive(Debug, Default)]
 pub struct QuotaTripwire {
