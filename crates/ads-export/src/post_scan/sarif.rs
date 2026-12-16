@@ -11,7 +11,7 @@ use ads_store::{ScanMeta, ScanStore};
 
 use crate::error::ExportError;
 use crate::format_util::{
-    SarifMessage, SarifResult, SarifResultProperties, locator_to_sarif_location,
+    SarifMessage, SarifResult, SarifResultProperties, format_hmac_hex, locator_to_sarif_location,
     severity_to_sarif_level, write_sarif_stream_prefix,
 };
 
@@ -318,6 +318,9 @@ pub(crate) fn write_post_scan_sarif<W: Write>(
             };
             let (raw_val, reveal_status) =
                 resolve_finding_raw_value(meta, encoding, detector_key, finding, options);
+            let value_hmac_hex = options
+                .include_value_hmac
+                .then(|| format_hmac_hex(&finding.value_hmac));
 
             let mut location = locator_to_sarif_location(&finding.locator);
             if let Some((start, _)) = extract_flat_file_range(&finding.locator)
@@ -345,6 +348,7 @@ pub(crate) fn write_post_scan_sarif<W: Write>(
                     sanitized_context: finding.sanitized_context.as_deref(),
                     raw_value: raw_val.as_deref().map(String::as_str),
                     reveal_status,
+                    value_hmac: value_hmac_hex.as_deref(),
                 },
             };
             serde_json::to_writer(&mut out, &sarif_result)?;

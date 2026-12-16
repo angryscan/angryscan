@@ -35,8 +35,8 @@ use zeroize::Zeroizing;
 use crate::dto::{ExportDistinctValueDto, ExportFindingDto, RevealExportStatus};
 use crate::error::{ExportError, ExportFormat};
 use crate::format_util::{
-    SarifDefaultConfiguration, SarifMessage, SarifRule, SarifRuleProperties, format_locator,
-    severity_to_sarif_level,
+    SarifDefaultConfiguration, SarifMessage, SarifRule, SarifRuleProperties, format_hmac_hex,
+    format_locator, hex_encode, severity_to_sarif_level,
 };
 
 pub use registry::{ExporterRegistry, PostScanExporter};
@@ -127,8 +127,10 @@ pub struct PostScanExportOptions<'a> {
     pub shared_packs: &'a [Arc<Pack>],
     /// Prepend UTF-8 BOM `\u{FEFF}` to `CSV` output (for Excel compatibility).
     pub excel_bom: bool,
-    /// Emit raw matched values (`false` by default — `0` raw PII and `0` `value_hmac`).
+    /// Emit raw matched values (`false` by default — `0` raw PII).
     pub include_raw_values: bool,
+    /// Emit 64-character hex `value_hmac` (`false` by default; works even when `include_raw_values == false`).
+    pub include_value_hmac: bool,
     /// Optional live reveal context when `--reveal-on-export` is enabled.
     pub reveal_on_export: Option<RevealOnExportContext<'a>>,
     /// Maximum **total** rows per `XLSX` `Findings` worksheet, **including the 1 header row**.
@@ -150,6 +152,7 @@ impl Default for PostScanExportOptions<'_> {
             shared_packs: &[],
             excel_bom: false,
             include_raw_values: false,
+            include_value_hmac: false,
             reveal_on_export: None,
             xlsx_max_rows_per_sheet: XLSX_MAX_ROWS_PER_SHEET,
             tool_version: String::from(env!("CARGO_PKG_VERSION")),
@@ -167,6 +170,7 @@ impl fmt::Debug for PostScanExportOptions<'_> {
             .field("shared_packs_len", &self.shared_packs.len())
             .field("excel_bom", &self.excel_bom)
             .field("include_raw_values", &self.include_raw_values)
+            .field("include_value_hmac", &self.include_value_hmac)
             .field("reveal_on_export", &self.reveal_on_export)
             .field("xlsx_max_rows_per_sheet", &self.xlsx_max_rows_per_sheet)
             .field("tool_version", &self.tool_version)
@@ -245,16 +249,6 @@ fn validate_export_preconditions(
     }
 
     Ok(meta)
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[usize::from(b >> 4)] as char);
-        out.push(HEX[usize::from(b & 0x0F)] as char);
-    }
-    out
 }
 
 /// Converts a canonical `file://` URI produced by `ads-flow` into a local [`PathBuf`]
@@ -713,7 +707,7 @@ fn into_dto_raw_value(raw: Option<Zeroizing<String>>) -> Option<String> {
     raw.map(|mut z| std::mem::take(&mut *z))
 }
 
-/// Materializes an occurrence [`ExportFindingDto`] without `value_hmac` and with
+/// Materializes an occurrence [`ExportFindingDto`] with `value_hmac == None` and
 /// `raw_value == None` unless explicitly enabled and permitted by `options`.
 #[must_use]
 pub fn build_export_finding_dto(
@@ -733,6 +727,9 @@ pub fn build_export_finding_dto(
     let encoding = summary.and_then(|s| s.encoding.as_deref());
     let (raw_value, reveal_status) =
         resolve_finding_raw_value(meta, encoding, detector_key, finding, options);
+    let value_hmac = options
+        .include_value_hmac
+        .then(|| format_hmac_hex(&finding.value_hmac));
 
     ExportFindingDto {
         object_id: finding.object_id,
@@ -749,10 +746,11 @@ pub fn build_export_finding_dto(
         sanitized_context: finding.sanitized_context.clone(),
         raw_value: into_dto_raw_value(raw_value),
         reveal_status,
+        value_hmac,
     }
 }
 
-/// Materializes an aggregated [`ExportDistinctValueDto`] without `value_hmac` and with
+/// Materializes an aggregated [`ExportDistinctValueDto`] with `value_hmac == None` and
 /// `raw_value == None` unless explicitly enabled and permitted by `options`.
 pub fn build_export_distinct_dto(
     store: &ScanStore,
@@ -769,6 +767,9 @@ pub fn build_export_distinct_dto(
     };
     let (raw_value, reveal_status) =
         resolve_distinct_raw_value(store, meta, distinct, table, options)?;
+    let value_hmac = options
+        .include_value_hmac
+        .then(|| format_hmac_hex(&distinct.value_hmac));
 
     Ok(ExportDistinctValueDto {
         detector_key: String::from(detector_key),
@@ -780,5 +781,6 @@ pub fn build_export_distinct_dto(
         affected_object_count: distinct.affected_object_count,
         raw_value: into_dto_raw_value(raw_value),
         reveal_status,
+        value_hmac,
     })
 }

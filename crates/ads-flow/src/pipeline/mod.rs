@@ -6,6 +6,7 @@ pub mod context;
 pub mod emitter;
 pub mod extract_sink;
 pub mod striping;
+mod text_overlap;
 pub mod workers;
 
 use std::sync::Arc;
@@ -21,12 +22,12 @@ use ads_sink::{
 use ads_types::{ObjectFlags, ReadPlan};
 use crossbeam_channel::bounded;
 
-use config::PipelineShared;
 pub use config::{
     ContextStorePolicy, DEFAULT_ACTIVE_TELEMETRY_THRESHOLD_BYTES, DEFAULT_IO_THREADS,
     DEFAULT_QUEUE_CAPACITY, DEFAULT_STRIPE_SIZE_BYTES, DEFAULT_STRIPE_SPLIT_THRESHOLD_BYTES,
     MAX_STORED_CONTEXT_BYTES, PipelineConfig, PipelineError, PipelineRunReport,
 };
+use config::{ObjectTelemetryWriter, PipelineShared};
 use extract_sink::process_cpu_task;
 use striping::finalize_paused_from_drain;
 use workers::{
@@ -92,6 +93,15 @@ impl ScanPipeline {
             MemoryProfile::EmbeddedUdf { .. }
         ) || self.config.cpu_threads == 0;
 
+        let append_telemetry = self.config.resume_state.is_some();
+        let object_telemetry = match &self.config.object_telemetry_path {
+            Some(path) => Some(Arc::new(ObjectTelemetryWriter::open(
+                path,
+                append_telemetry,
+            )?)),
+            None => None,
+        };
+
         let shared = PipelineShared::new(
             &self.config,
             plan,
@@ -102,13 +112,20 @@ impl ScanPipeline {
             cancel,
             is_synchronous,
         )
-        .with_cpu_thread_limiter(self.cpu_thread_limiter.clone());
+        .with_cpu_thread_limiter(self.cpu_thread_limiter.clone())
+        .with_object_telemetry(object_telemetry);
 
-        if is_synchronous {
+        let result = if is_synchronous {
             run_synchronous(source, &shared)
         } else {
             run_multithreaded(source, &shared)
+        };
+        if let Err(err) = shared.flush_object_telemetry()
+            && result.is_ok()
+        {
+            return Err(err.into());
         }
+        result
     }
 
     fn validate_config(&self) -> Result<(), PipelineError> {

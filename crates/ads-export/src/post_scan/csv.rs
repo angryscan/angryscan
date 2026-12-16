@@ -6,7 +6,9 @@ use std::io::{BufWriter, Write};
 use ads_store::{ScanMeta, ScanStore};
 
 use crate::error::ExportError;
-use crate::format_util::{csv_context_header, format_locator, localized_severity, write_csv_row};
+use crate::format_util::{
+    csv_context_header, format_hmac_hex, format_locator, localized_severity, write_csv_row,
+};
 
 use super::{
     ExportGroupBy, ManifestMetaTable, PostScanExportOptions, for_each_affected_finding,
@@ -59,6 +61,9 @@ fn write_csv_occurrences<W: Write>(
         headers.push(l.t("report-col-value"));
         headers.push(l.t("report-col-reveal-status"));
     }
+    if options.include_value_hmac {
+        headers.push(l.t("report-col-value-hmac"));
+    }
     write_csv_row(out, &headers)?;
 
     for_each_affected_finding(store, |_row, summary, finding| {
@@ -77,6 +82,9 @@ fn write_csv_occurrences<W: Write>(
         let (raw_val, reveal_status) =
             resolve_finding_raw_value(meta, encoding, detector_key, finding, options);
         let reveal_str = reveal_status.map_or_else(String::new, |s| s.to_string());
+        let hmac_str = options
+            .include_value_hmac
+            .then(|| format_hmac_hex(&finding.value_hmac));
 
         let mut cells: Vec<&str> = vec![
             &obj_id,
@@ -93,6 +101,9 @@ fn write_csv_occurrences<W: Write>(
         if options.include_raw_values {
             cells.push(raw_val.as_deref().map_or("", String::as_str));
             cells.push(&reveal_str);
+        }
+        if let Some(ref hmac) = hmac_str {
+            cells.push(hmac.as_str());
         }
         write_csv_row(out, &cells)?;
         Ok(())
@@ -121,6 +132,9 @@ fn write_csv_distinct<W: Write>(
         headers.push(l.t("report-col-value"));
         headers.push(l.t("report-col-reveal-status"));
     }
+    if options.include_value_hmac {
+        headers.push(l.t("report-col-value-hmac"));
+    }
     write_csv_row(out, &headers)?;
 
     for item in stream {
@@ -137,6 +151,9 @@ fn write_csv_distinct<W: Write>(
         let (raw_val, reveal_status) =
             resolve_distinct_raw_value(store, meta, &distinct, table, options)?;
         let reveal_str = reveal_status.map_or_else(String::new, |s| s.to_string());
+        let hmac_str = options
+            .include_value_hmac
+            .then(|| format_hmac_hex(&distinct.value_hmac));
 
         let mut cells: Vec<&str> = vec![
             detector_key,
@@ -150,6 +167,9 @@ fn write_csv_distinct<W: Write>(
         if options.include_raw_values {
             cells.push(raw_val.as_deref().map_or("", String::as_str));
             cells.push(&reveal_str);
+        }
+        if let Some(ref hmac) = hmac_str {
+            cells.push(hmac.as_str());
         }
         write_csv_row(out, &cells)?;
     }

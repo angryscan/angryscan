@@ -2244,3 +2244,203 @@ fn extensible_post_scan_exporter_registry_and_stage_b_helpers_zero_hmac() {
         other => panic!("expected UnsupportedExportFormat, got {other:?}"),
     }
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn post_scan_include_value_hmac_opt_in_across_all_5_formats() {
+    let tmp = TempDir::new().unwrap();
+    let gov = test_governor();
+    let (_, packs) = build_test_plan();
+
+    let store = ScanStore::create(tmp.path().join("scans"), make_store_config(false), gov).unwrap();
+    let scan_dir = store.scan_dir().to_path_buf();
+    let mut w = store.open_worker_writer(0).unwrap();
+
+    let f1 = make_card_finding(
+        1,
+        "file:///tmp/cards.txt",
+        vec![LocatorSegment::FileByteRange { start: 0, end: 19 }],
+        None,
+    );
+    let mut s1 = ObjectScanSummary::new(1, "file:///tmp/cards.txt", ObjectStatus::Affected);
+    s1.occurrence_count = 1;
+    s1.distinct_value_count = 1;
+    s1.max_severity = Some(Severity::High);
+    s1.format = Some(String::from("text"));
+    s1.encoding = Some(String::from("utf-8"));
+
+    w.emit_batch(FindingBatch::new(vec![f1], vec![s1], vec![]))
+        .unwrap();
+    w.flush().unwrap();
+    store.finalize().unwrap();
+    drop(store);
+
+    let ro = ScanStore::open_readonly(&scan_dir).unwrap();
+    let expected_hmac = hmac_hex(&card_hmac());
+    assert_eq!(expected_hmac.len(), 64);
+
+    // 1. JSONL occurrence & distinct
+    {
+        let mut occ_buf = Vec::new();
+        export_scan_to_writer(
+            &ro,
+            &mut occ_buf,
+            &PostScanExportOptions {
+                format: ExportFormat::Jsonl,
+                group_by: ExportGroupBy::Occurrence,
+                include_raw_values: false,
+                include_value_hmac: true,
+                localizer: Localizer::new("en"),
+                packs,
+                ..PostScanExportOptions::default()
+            },
+        )
+        .unwrap();
+        let dto: ExportFindingDto =
+            serde_json::from_str(std::str::from_utf8(&occ_buf).unwrap().trim()).unwrap();
+        assert_eq!(dto.value_hmac.as_deref(), Some(expected_hmac.as_str()));
+        assert_eq!(dto.raw_value, None);
+
+        let mut val_buf = Vec::new();
+        export_scan_to_writer(
+            &ro,
+            &mut val_buf,
+            &PostScanExportOptions {
+                format: ExportFormat::Jsonl,
+                group_by: ExportGroupBy::Value,
+                include_raw_values: false,
+                include_value_hmac: true,
+                localizer: Localizer::new("en"),
+                packs,
+                ..PostScanExportOptions::default()
+            },
+        )
+        .unwrap();
+        let distinct_dto: ExportDistinctValueDto =
+            serde_json::from_str(std::str::from_utf8(&val_buf).unwrap().trim()).unwrap();
+        assert_eq!(
+            distinct_dto.value_hmac.as_deref(),
+            Some(expected_hmac.as_str())
+        );
+        assert_eq!(distinct_dto.raw_value, None);
+    }
+
+    // 2. CSV occurrence & distinct (strictly trailing column)
+    {
+        let l_ru = Localizer::new("ru");
+        let mut csv_occ = Vec::new();
+        export_scan_to_writer(
+            &ro,
+            &mut csv_occ,
+            &PostScanExportOptions {
+                format: ExportFormat::Csv,
+                group_by: ExportGroupBy::Occurrence,
+                include_raw_values: false,
+                include_value_hmac: true,
+                localizer: l_ru.clone(),
+                packs,
+                ..PostScanExportOptions::default()
+            },
+        )
+        .unwrap();
+        let occ_str = std::str::from_utf8(&csv_occ).unwrap();
+        let mut lines = occ_str.lines();
+        let occ_hdr: Vec<&str> = lines.next().unwrap().split(',').collect();
+        let occ_row: Vec<&str> = lines.next().unwrap().split(',').collect();
+        assert_eq!(
+            occ_hdr.last().copied(),
+            Some(l_ru.t("report-col-value-hmac").as_str())
+        );
+        assert_eq!(occ_row.last().copied(), Some(expected_hmac.as_str()));
+
+        let mut csv_val = Vec::new();
+        export_scan_to_writer(
+            &ro,
+            &mut csv_val,
+            &PostScanExportOptions {
+                format: ExportFormat::Csv,
+                group_by: ExportGroupBy::Value,
+                include_raw_values: false,
+                include_value_hmac: true,
+                localizer: Localizer::new("en"),
+                packs,
+                ..PostScanExportOptions::default()
+            },
+        )
+        .unwrap();
+        let val_str = std::str::from_utf8(&csv_val).unwrap();
+        let mut v_lines = val_str.lines();
+        let val_hdr: Vec<&str> = v_lines.next().unwrap().split(',').collect();
+        let val_row: Vec<&str> = v_lines.next().unwrap().split(',').collect();
+        assert_eq!(val_hdr.last().copied(), Some("Value HMAC"));
+        assert_eq!(val_row.last().copied(), Some(expected_hmac.as_str()));
+    }
+
+    // 3. SARIF (`valueHmac` without `rawValue`)
+    {
+        let mut sarif_buf = Vec::new();
+        export_scan_to_writer(
+            &ro,
+            &mut sarif_buf,
+            &PostScanExportOptions {
+                format: ExportFormat::Sarif,
+                include_raw_values: false,
+                include_value_hmac: true,
+                localizer: Localizer::new("en"),
+                packs,
+                ..PostScanExportOptions::default()
+            },
+        )
+        .unwrap();
+        let sarif: serde_json::Value = serde_json::from_slice(&sarif_buf).unwrap();
+        let props = &sarif["runs"][0]["results"][0]["properties"];
+        assert_eq!(props["valueHmac"], expected_hmac);
+        assert!(props.get("rawValue").is_none());
+    }
+
+    // 4. HTML (trailing `Value HMAC` header + cell)
+    {
+        let mut html_buf = Vec::new();
+        export_scan_to_writer(
+            &ro,
+            &mut html_buf,
+            &PostScanExportOptions {
+                format: ExportFormat::Html,
+                include_raw_values: false,
+                include_value_hmac: true,
+                localizer: Localizer::new("en"),
+                packs,
+                ..PostScanExportOptions::default()
+            },
+        )
+        .unwrap();
+        let html = String::from_utf8(html_buf).unwrap();
+        assert!(html.contains("<th>Value HMAC</th></tr>"));
+        assert!(html.contains(&format!("<td><code>{expected_hmac}</code></td></tr>")));
+    }
+
+    // 5. XLSX (both Distinct Values and Findings sheets)
+    {
+        let mut xlsx_buf = Vec::new();
+        export_scan_to_writer(
+            &ro,
+            &mut xlsx_buf,
+            &PostScanExportOptions {
+                format: ExportFormat::Xlsx,
+                include_raw_values: false,
+                include_value_hmac: true,
+                localizer: Localizer::new("en"),
+                packs,
+                ..PostScanExportOptions::default()
+            },
+        )
+        .unwrap();
+        let entries = read_zip_entries(xlsx_buf);
+        let distinct_sheet = entries.get("xl/worksheets/sheet3.xml").unwrap();
+        assert!(distinct_sheet.contains("Value HMAC"));
+        assert!(distinct_sheet.contains(&expected_hmac));
+        let findings_sheet = entries.get("xl/worksheets/sheet4.xml").unwrap();
+        assert!(findings_sheet.contains("Value HMAC"));
+        assert!(findings_sheet.contains(&expected_hmac));
+    }
+}

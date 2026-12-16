@@ -38,9 +38,9 @@ pub enum Normalizer {
     AsciiLower,
     /// Strips leading and trailing Unicode whitespace (`char::is_whitespace`).
     TrimWhitespace,
-    /// Removes ASCII separators `' '`, `'\t'`, `'-'`, `'_'`, `'.'`, `'/'`, `'('`, `')'`.
+    /// Removes separators `' '`, `'\t'`, `'\u{00A0}'`, `'\u{202F}'`, `'-'`, `'_'`, `'.'`, `'/'`, `'('`, `')'`.
     StripSeparators,
-    /// Removes ASCII separators (`' '`, `'\t'`, `'-'`, `'_'`, `'.'`, `'/'`, `'('`, `')'`) and
+    /// Removes separators (`' '`, `'\t'`, `'\u{00A0}'`, `'\u{202F}'`, `'-'`, `'_'`, `'.'`, `'/'`, `'('`, `')'`) and
     /// converts all remaining characters to lowercase via full Unicode [`char::to_lowercase`].
     StripSeparatorsLower,
     /// Trims leading and trailing Unicode whitespace (`char::is_whitespace`), collapses each
@@ -49,8 +49,11 @@ pub enum Normalizer {
     UnicodeLowerCollapseWs,
 }
 
-const fn is_ascii_separator(ch: char) -> bool {
-    matches!(ch, ' ' | '\t' | '-' | '_' | '.' | '/' | '(' | ')')
+const fn is_separator(ch: char) -> bool {
+    matches!(
+        ch,
+        ' ' | '\t' | '\u{00A0}' | '\u{202F}' | '-' | '_' | '.' | '/' | '(' | ')'
+    )
 }
 
 impl Normalizer {
@@ -62,14 +65,11 @@ impl Normalizer {
             Self::DigitsOnly => input.chars().filter(char::is_ascii_digit).collect(),
             Self::AsciiLower => input.to_ascii_lowercase(),
             Self::TrimWhitespace => String::from(input.trim()),
-            Self::StripSeparators => input
-                .chars()
-                .filter(|&ch| !is_ascii_separator(ch))
-                .collect(),
+            Self::StripSeparators => input.chars().filter(|&ch| !is_separator(ch)).collect(),
             Self::StripSeparatorsLower => {
                 let mut out = String::with_capacity(input.len());
                 for ch in input.chars() {
-                    if !is_ascii_separator(ch) {
+                    if !is_separator(ch) {
                         out.extend(ch.to_lowercase());
                     }
                 }

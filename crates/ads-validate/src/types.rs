@@ -184,6 +184,8 @@ pub enum DateOrder {
     Dmy,
     /// Month-Day-Year (`MMDDYYYY` or `MM{sep}DD{sep}YYYY`).
     Mdy,
+    /// Day-Month-Year with Russian nominative/genitive month names (`21 августа 1959 г.`).
+    DmyTextRu,
 }
 
 /// Matching mode across selected tokens for [`ValidatorSpec::TokenSetCheck`].
@@ -354,6 +356,12 @@ pub enum ValidatorSpec {
         token_indices: Vec<u8>,
         /// Enables zero-alloc streaming Unicode lowercase folding when probing the `FstSet`.
         case_fold: bool,
+        /// Strips leading and trailing ASCII punctuation from tokens before lookup.
+        strip_punctuation: bool,
+        /// Splits hyphenated tokens (e.g. `Smith-Jones`) across `FstSet` lookups.
+        split_hyphenated: bool,
+        /// Requires the token at this 0-based index to have a trailing comma `','`.
+        require_comma_after: Option<u8>,
     },
     /// Token count and uniqueness check over whitespace-delimited tokens.
     TokenStats {
@@ -400,6 +408,11 @@ pub enum ValidatorSpec {
         /// Candidate branches evaluated in order; strength comes strictly from passing branches.
         validators: Vec<ValidatorSpec>,
     },
+    /// Conjunction of validator branches (`Fail > Unknown > Pass`, max nesting depth `4`).
+    AllOf {
+        /// Child validators that must all pass; strength is maximum across passing children.
+        validators: Vec<ValidatorSpec>,
+    },
     /// External plugin validator invoked via [`CustomValidator`].
     CustomValidator {
         /// Plugin identifier from the detector specification.
@@ -444,15 +457,15 @@ impl ValidatorSpec {
             | Self::SecretQuality { .. }
             | Self::ShannonEntropy { .. } => ValidatorStrength::StructuralOrDictionary,
 
-            Self::AnyOf { .. } => ValidatorStrength::None,
+            Self::AnyOf { .. } | Self::AllOf { .. } => ValidatorStrength::None,
         }
     }
 
-    /// Returns the `AnyOf` nesting depth (`0` for non-`AnyOf` nodes, `1` for root `AnyOf`).
+    /// Returns the composite (`AnyOf` / `AllOf`) nesting depth (`0` for leaf nodes, `1` for root composite).
     #[must_use]
     pub fn any_of_depth(&self) -> usize {
         match self {
-            Self::AnyOf { validators } => {
+            Self::AnyOf { validators } | Self::AllOf { validators } => {
                 1 + validators.iter().map(Self::any_of_depth).max().unwrap_or(0)
             }
             _ => 0,
@@ -554,6 +567,12 @@ enum ValidatorSpecDef {
         token_indices: Vec<u8>,
         #[serde(default, skip_serializing_if = "is_false")]
         case_fold: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        strip_punctuation: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        split_hyphenated: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        require_comma_after: Option<u8>,
     },
     TokenStats {
         min_tokens: u8,
@@ -588,6 +607,9 @@ enum ValidatorSpecDef {
         min_bits_per_char: f32,
     },
     AnyOf {
+        validators: Vec<ValidatorSpec>,
+    },
+    AllOf {
         validators: Vec<ValidatorSpec>,
     },
     CustomValidator {

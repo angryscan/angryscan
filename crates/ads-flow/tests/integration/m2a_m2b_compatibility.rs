@@ -980,3 +980,64 @@ fn zip_with_cp1251_text_propagates_offset_map_through_recursive_sink() {
         );
     }
 }
+
+#[test]
+fn tsv_tab_with_commas_and_utf16le_csv_propagate_extract_context_and_reveal() {
+    let dir = TempDir::new().unwrap();
+    let corpus = dir.path().join("corpus");
+    let store_root = dir.path().join("store");
+    fs::create_dir_all(&corpus).unwrap();
+    fs::create_dir_all(&store_root).unwrap();
+
+    // 1. `.tab` with commas inside cells (requires ExtractContext.extension -> prefer_tsv = true)
+    let tab_text = "a, b\tc, card\n\"1, 2\"\t4532015112830366\n\"3, 4\"\tclean\n";
+    let tab_path = corpus.join("records.tab");
+    fs::write(&tab_path, tab_text.as_bytes()).unwrap();
+
+    // 2. UTF-16LE BOM `.csv` with Cyrillic before card (requires CsvExtractor OffsetMap)
+    let u16_csv_text = "ФИО,Карта\r\nИванов,4532015112830366\r\n";
+    let u16_csv_raw = encode_utf16(u16_csv_text, false, true);
+    let u16_csv_path = corpus.join("clients_u16.csv");
+    fs::write(&u16_csv_path, &u16_csv_raw).unwrap();
+
+    let master_key = [0x47u8; 32];
+    let plan = build_plan(Vec::new());
+    let (catalog, keys) = build_catalog_and_keys(&plan, master_key);
+    let key_id = compute_key_id(&master_key);
+    let (ro, findings) = run_scan_and_collect(&corpus, &store_root, plan, master_key);
+    assert_eq!(findings.len(), 2, "got {findings:?}");
+
+    for finding in &findings {
+        let obj = ro.object_summary(finding.object_id).unwrap();
+        let file_path = if finding.locator.source_uri.ends_with("records.tab") {
+            assert_eq!(obj.format.as_deref(), Some("csv"));
+            &tab_path
+        } else {
+            assert_eq!(obj.format.as_deref(), Some("csv"));
+            assert_eq!(obj.encoding.as_deref(), Some("UTF-16LE"));
+            &u16_csv_path
+        };
+
+        let reveal = OnDemandReveal::reveal(
+            &RevealRequest {
+                file_path,
+                source_uri: None,
+                locator: &finding.locator,
+                detector_key: &finding.detector_key,
+                key_id,
+                expected_value_hmac: finding.value_hmac,
+                encoding: obj.encoding.clone(),
+            },
+            &catalog,
+            &keys,
+            None,
+        );
+        match reveal {
+            RevealOutcome::Revealed { value, status } => {
+                assert_eq!(value.as_str(), "4532015112830366");
+                assert_eq!(status, SpanVerifyStatus::Verified);
+            }
+            other => panic!("expected Verified reveal for {file_path:?}, got {other:?}"),
+        }
+    }
+}

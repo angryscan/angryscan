@@ -28,6 +28,39 @@ const fn default_kv_gap() -> u8 {
     16
 }
 
+const fn default_max_hyphen_parts() -> u8 {
+    3
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_default_max_hyphen_parts(v: &u8) -> bool {
+    *v == 3
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+/// Positional token-rule template for [`RecognizerSpec::TokenSequence`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TokenSequenceTemplate {
+    /// Indices into `token_rules` for each token position (`1..=24` tokens).
+    pub rules: Vec<u16>,
+    /// Bitmask of positions `i < 32` where single-letter initials (`А.`, `J.`) are allowed.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub allow_initials_mask: u32,
+    /// Optional 0-based token index after which a comma `','` is permitted (e.g. `Last, First`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comma_after_index: Option<u8>,
+}
+
 /// Token alphabet class for [`RecognizerSpec::TokenSequence`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -116,6 +149,18 @@ pub enum RecognizerSpec {
         /// Allows single-letter initials with trailing dot (e.g. `А.` / `J.`).
         #[serde(default)]
         allow_initials: bool,
+        /// Allows hyphen-joined compound words (e.g. `Орлов-Денисов`, `Smith-Jones`).
+        #[serde(default, skip_serializing_if = "is_false")]
+        allow_hyphenated: bool,
+        /// Maximum number of hyphen-separated parts in a compound word (`>= 1`, default `3`).
+        #[serde(
+            default = "default_max_hyphen_parts",
+            skip_serializing_if = "is_default_max_hyphen_parts"
+        )]
+        max_hyphen_parts: u8,
+        /// Optional explicit positional templates overriding cyclic `token_rules` matching.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sequences: Vec<TokenSequenceTemplate>,
     },
     /// Key-operator-value assignment matcher emitting strictly the value span `[val_start, val_end)`.
     KeyValueAssign {
@@ -126,7 +171,8 @@ pub enum RecognizerSpec {
         /// Permits matching quotes around keys and/or values.
         #[serde(default = "default_true")]
         allow_quoted: bool,
-        /// Maximum `[ \t]` gap in bytes before and after the operator (`<= 128`, default `16`).
+        /// Maximum horizontal whitespace gap in characters (`' ' | '\t' | '\u{00A0}' | '\u{202F}'`)
+        /// before and after the operator (`<= 128`, default `16`). Field name kept as `max_gap_bytes` for ABI v1 compatibility.
         #[serde(default = "default_kv_gap")]
         max_gap_bytes: u8,
         /// Also evaluates `det.pattern` directly on cells during `scan_record`.
@@ -141,7 +187,8 @@ pub enum RecognizerSpec {
         left_boundary: BoundarySpec,
         /// Non-empty list of delimiter strings between left and right spans.
         delimiters: Vec<String>,
-        /// Maximum `[ \t]` gap in bytes before and after the delimiter (`<= 32`, default `0`).
+        /// Maximum horizontal whitespace gap in characters (`' ' | '\t' | '\u{00A0}' | '\u{202F}'`)
+        /// before and after the delimiter (`<= 32`, default `0`). Field name kept as `max_gap_bytes` for ABI v1 compatibility.
         #[serde(default)]
         max_gap_bytes: u8,
     },
@@ -178,7 +225,7 @@ impl RecognizerSpec {
                 max_key
                     .saturating_add(2)
                     .saturating_add(max_op)
-                    .saturating_add(usize::from(*max_gap_bytes).saturating_mul(2))
+                    .saturating_add(usize::from(*max_gap_bytes).saturating_mul(6))
                     .saturating_add(usize::from(*allow_quoted))
                     .saturating_add(4)
             }
@@ -193,7 +240,7 @@ impl RecognizerSpec {
                 let max_delim = delimiters.iter().map(String::len).max().unwrap_or(0);
                 left_max
                     .saturating_add(max_delim)
-                    .saturating_add(usize::from(*max_gap_bytes).saturating_mul(2))
+                    .saturating_add(usize::from(*max_gap_bytes).saturating_mul(6))
                     .saturating_add(4)
             }
             Self::AnchoredWindow { max_left_bytes, .. } => usize::from(*max_left_bytes),
@@ -426,7 +473,7 @@ pub(crate) fn validate_any_of_depth(key: &str, validators: &[ValidatorSpec]) -> 
         let depth = spec.any_of_depth();
         if depth > MAX_ANY_OF_DEPTH {
             return Err(format!(
-                "detector '{key}' AnyOf nesting depth {depth} exceeds maximum {MAX_ANY_OF_DEPTH}"
+                "detector '{key}' AnyOf/AllOf nesting depth {depth} exceeds maximum {MAX_ANY_OF_DEPTH}"
             ));
         }
     }
@@ -441,6 +488,8 @@ fn validate_token_sequence(
     max_word_len: u8,
     token_rules: &[TokenRule],
     stop_dict_ref: Option<&str>,
+    max_hyphen_parts: u8,
+    sequences: &[TokenSequenceTemplate],
 ) -> Result<(), String> {
     if word_counts.is_empty() || word_counts.iter().any(|&c| !(1..=24).contains(&c)) {
         return Err(format!(
@@ -450,6 +499,11 @@ fn validate_token_sequence(
     if min_word_len < 1 || min_word_len > max_word_len {
         return Err(format!(
             "detector '{key}' token_sequence invalid word length bounds {min_word_len}..={max_word_len}"
+        ));
+    }
+    if max_hyphen_parts < 1 {
+        return Err(format!(
+            "detector '{key}' token_sequence max_hyphen_parts must be >= 1"
         ));
     }
     if token_rules.is_empty() {
@@ -478,6 +532,29 @@ fn validate_token_sequence(
         return Err(format!(
             "detector '{key}' token_sequence stop_dict_ref cannot be empty"
         ));
+    }
+    for (seq_idx, seq) in sequences.iter().enumerate() {
+        if seq.rules.is_empty() || seq.rules.len() > 24 {
+            return Err(format!(
+                "detector '{key}' token_sequence sequences[{seq_idx}].rules length must be in 1..=24"
+            ));
+        }
+        for &rule_idx in &seq.rules {
+            if usize::from(rule_idx) >= token_rules.len() {
+                return Err(format!(
+                    "detector '{key}' token_sequence sequences[{seq_idx}] rule index {rule_idx} out of bounds for {} token_rules",
+                    token_rules.len()
+                ));
+            }
+        }
+        if let Some(comma_idx) = seq.comma_after_index
+            && usize::from(comma_idx) + 1 >= seq.rules.len()
+        {
+            return Err(format!(
+                "detector '{key}' token_sequence sequences[{seq_idx}] comma_after_index {comma_idx} out of bounds for sequence length {}",
+                seq.rules.len()
+            ));
+        }
     }
     Ok(())
 }
@@ -564,6 +641,8 @@ pub(crate) fn validate_recognizer_spec(key: &str, rec: &RecognizerSpec) -> Resul
             max_word_len,
             token_rules,
             stop_dict_ref,
+            max_hyphen_parts,
+            sequences,
             ..
         } => validate_token_sequence(
             key,
@@ -572,6 +651,8 @@ pub(crate) fn validate_recognizer_spec(key: &str, rec: &RecognizerSpec) -> Resul
             *max_word_len,
             token_rules,
             stop_dict_ref.as_deref(),
+            *max_hyphen_parts,
+            sequences,
         ),
         RecognizerSpec::KeyValueAssign {
             keys,

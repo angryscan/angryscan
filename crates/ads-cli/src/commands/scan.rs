@@ -1,5 +1,6 @@
 //! `angryscan scan` command definition and execution over `ads_app::start_scan` / `resume_scan`.
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
@@ -110,6 +111,10 @@ pub struct ScanArgs {
     #[arg(long, conflicts_with = "resume")]
     pub include_raw_values: bool,
 
+    /// Include 64-character hex `value_hmac` in `--stream-out` output (`false` by default).
+    #[arg(long)]
+    pub include_value_hmac: bool,
+
     /// Override workspace memory profile (`quiet`, `balanced`, `fast`).
     #[arg(long, value_enum, value_name = "quiet|balanced|fast")]
     pub memory_profile: Option<MemoryProfileArg>,
@@ -126,6 +131,10 @@ pub struct ScanArgs {
     #[arg(long)]
     pub strict_errors: bool,
 
+    /// Stream per-object telemetry JSONL (`O(1)` RAM, no `error_message` or raw PII).
+    #[arg(long, value_name = "PATH")]
+    pub object_telemetry: Option<PathBuf>,
+
     /// Pack and public key overrides.
     #[command(flatten)]
     pub pack_opts: PackOverrideArgs,
@@ -138,6 +147,7 @@ struct ScanSummaryJson<'a> {
     affected_objects: u64,
     clean_objects: u64,
     skipped_objects: u64,
+    skipped_by_reason: &'a BTreeMap<String, u64>,
     errored_objects: u64,
     total_occurrences: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -298,6 +308,7 @@ fn run_resume(
         object_stall_timeout: map_stall_timeout(args.stall_timeout),
         store_context_radius: args.store_context,
         cpu_threads: map_threads(args.threads),
+        object_telemetry_path: args.object_telemetry.clone(),
         ..ResumeScanOptions::default()
     };
     let starting_guard = signals.begin_starting_scan();
@@ -350,6 +361,7 @@ fn run_new_scan(
         cpu_threads: map_threads(args.threads),
         job_id: job.map(|j| j.id.clone()),
         trigger: ads_app::ScanTrigger::Cli,
+        object_telemetry_path: args.object_telemetry.clone(),
         ..StartScanOptions::default()
     };
 
@@ -462,6 +474,7 @@ fn build_output_target(
                 writer,
                 excel_bom: args.excel_bom,
                 tool_version,
+                include_value_hmac: args.include_value_hmac,
             });
         }
         return Ok(ScanOutputTarget::Streaming {
@@ -469,6 +482,7 @@ fn build_output_target(
             writer,
             excel_bom: args.excel_bom,
             tool_version,
+            include_value_hmac: args.include_value_hmac,
         });
     }
 
@@ -478,6 +492,7 @@ fn build_output_target(
             writer: Box::new(io::sink()),
             excel_bom: false,
             tool_version: None,
+            include_value_hmac: false,
         });
     }
 
@@ -540,6 +555,7 @@ fn print_scan_outcome(
             affected_objects: outcome.summary.affected_objects,
             clean_objects: outcome.summary.clean_objects,
             skipped_objects: outcome.summary.skipped_objects,
+            skipped_by_reason: &outcome.summary.skipped_by_reason,
             errored_objects: outcome.errored_objects,
             total_occurrences: outcome.summary.total_occurrences,
             distinct_values,

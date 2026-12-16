@@ -251,6 +251,193 @@ impl OffsetMap {
         LocatorSegment::FileByteRange { start, end }
     }
 
+    /// Returns `true` if `utf8_offset` lies on a clean character/unit boundary of this map.
+    #[must_use]
+    pub fn is_clean_utf8_boundary(&self, utf8_offset: usize) -> bool {
+        if utf8_offset > self.utf8_len() {
+            return false;
+        }
+        match self {
+            Self::Identity { .. } => true,
+            Self::Runs { utf8_len, runs, .. } => {
+                if utf8_offset == 0 || utf8_offset == *utf8_len {
+                    return true;
+                }
+                let idx = runs.partition_point(|run| run.utf8_end <= utf8_offset);
+                let Some(run) = runs.get(idx) else {
+                    return false;
+                };
+                if utf8_offset < run.utf8_start {
+                    return false;
+                }
+                let unit = usize::from(run.utf8_unit_len.max(1));
+                (utf8_offset - run.utf8_start) % unit == 0
+            }
+        }
+    }
+
+    /// Aligns `utf8_offset` leftward (`<= utf8_offset`) to the nearest clean character/unit boundary.
+    #[must_use]
+    pub fn floor_utf8_boundary(&self, utf8_offset: usize) -> usize {
+        let clamped = utf8_offset.min(self.utf8_len());
+        match self {
+            Self::Identity { .. } => clamped,
+            Self::Runs { utf8_len, runs, .. } => {
+                if clamped == 0 || clamped >= *utf8_len {
+                    return clamped;
+                }
+                let idx = runs.partition_point(|run| run.utf8_end <= clamped);
+                let Some(run) = runs.get(idx) else {
+                    return runs.last().map_or(0, |r| r.utf8_end).min(clamped);
+                };
+                if clamped < run.utf8_start {
+                    return idx
+                        .checked_sub(1)
+                        .map_or(0, |prev| runs[prev].utf8_end)
+                        .min(clamped);
+                }
+                if clamped == run.utf8_start {
+                    return run.utf8_start;
+                }
+                let unit = usize::from(run.utf8_unit_len.max(1));
+                let rel = clamped - run.utf8_start;
+                run.utf8_start + (rel / unit) * unit
+            }
+        }
+    }
+
+    /// Aligns `utf8_offset` rightward (`>= utf8_offset`) to the nearest clean character/unit boundary.
+    #[must_use]
+    pub fn ceil_utf8_boundary(&self, utf8_offset: usize) -> usize {
+        let clamped = utf8_offset.min(self.utf8_len());
+        match self {
+            Self::Identity { .. } => clamped,
+            Self::Runs { utf8_len, runs, .. } => {
+                if clamped == 0 || clamped >= *utf8_len {
+                    return clamped;
+                }
+                let idx = runs.partition_point(|run| run.utf8_end <= clamped);
+                let Some(run) = runs.get(idx) else {
+                    return *utf8_len;
+                };
+                if clamped <= run.utf8_start {
+                    return run.utf8_start;
+                }
+                let unit = usize::from(run.utf8_unit_len.max(1));
+                let rel = clamped - run.utf8_start;
+                run.utf8_start
+                    .saturating_add(rel.div_ceil(unit).saturating_mul(unit))
+                    .min(run.utf8_end)
+                    .min(*utf8_len)
+            }
+        }
+    }
+
+    /// Slices this [`OffsetMap`] to UTF-8 subrange `[utf8_start, utf8_end)`.
+    ///
+    /// Returns `None` if `utf8_start > utf8_end`, `utf8_end > self.utf8_len()`, or either bound
+    /// splits an [`OffsetRun`] unit.
+    #[must_use]
+    pub fn slice(&self, utf8_start: usize, utf8_end: usize) -> Option<Self> {
+        if utf8_start > utf8_end
+            || utf8_end > self.utf8_len()
+            || !self.is_clean_utf8_boundary(utf8_start)
+            || !self.is_clean_utf8_boundary(utf8_end)
+        {
+            return None;
+        }
+        match self {
+            Self::Identity { raw_start, .. } => Some(Self::Identity {
+                raw_start: raw_start.saturating_add(u64::try_from(utf8_start).unwrap_or(u64::MAX)),
+                len: utf8_end - utf8_start,
+            }),
+            Self::Runs {
+                raw_end,
+                utf8_len,
+                runs,
+                ..
+            } => {
+                if utf8_start == utf8_end {
+                    let pos = self.map_utf8_offset(utf8_start, false);
+                    return Some(Self::Runs {
+                        raw_start: pos,
+                        raw_end: pos,
+                        utf8_len: 0,
+                        runs: Vec::new(),
+                    });
+                }
+                let new_raw_start = self.map_utf8_offset(utf8_start, false);
+                let new_raw_end = if utf8_end == *utf8_len {
+                    *raw_end
+                } else {
+                    self.map_utf8_offset(utf8_end, true)
+                };
+                let mut sliced_runs = Vec::new();
+                let mut idx = runs.partition_point(|run| run.utf8_end <= utf8_start);
+                while let Some(run) = runs.get(idx) {
+                    if run.utf8_start >= utf8_end {
+                        break;
+                    }
+                    let ov_start = run.utf8_start.max(utf8_start);
+                    let ov_end = run.utf8_end.min(utf8_end);
+                    if ov_start < ov_end {
+                        let unit = usize::from(run.utf8_unit_len.max(1));
+                        let chars_skipped = (ov_start - run.utf8_start) / unit;
+                        let raw_delta = u64::try_from(chars_skipped)
+                            .unwrap_or(u64::MAX)
+                            .saturating_mul(u64::from(run.raw_unit_len));
+                        sliced_runs.push(OffsetRun {
+                            utf8_start: ov_start - utf8_start,
+                            utf8_end: ov_end - utf8_start,
+                            raw_start: run.raw_start.saturating_add(raw_delta).min(*raw_end),
+                            raw_unit_len: run.raw_unit_len,
+                            utf8_unit_len: run.utf8_unit_len,
+                        });
+                    }
+                    idx += 1;
+                }
+                Some(Self::Runs {
+                    raw_start: new_raw_start,
+                    raw_end: new_raw_end,
+                    utf8_len: utf8_end - utf8_start,
+                    runs: sliced_runs,
+                })
+            }
+        }
+    }
+
+    /// Concatenates `self` with a contiguous subsequent `next` map where
+    /// `self.raw_range().1 == next.raw_range().0`.
+    #[must_use]
+    pub fn concat(&self, next: &Self) -> Option<Self> {
+        let (a_raw_start, a_raw_end) = self.raw_range();
+        let (b_raw_start, b_raw_end) = next.raw_range();
+        if a_raw_end != b_raw_start {
+            return None;
+        }
+        let a_utf8_len = self.utf8_len();
+        let b_utf8_len = next.utf8_len();
+        let total_utf8_len = a_utf8_len.checked_add(b_utf8_len)?;
+
+        if let (Self::Identity { .. }, Self::Identity { .. }) = (self, next) {
+            return Some(Self::Identity {
+                raw_start: a_raw_start,
+                len: total_utf8_len,
+            });
+        }
+
+        let mut merged_runs = Vec::new();
+        append_offset_map_runs(self, 0, &mut merged_runs);
+        append_offset_map_runs(next, a_utf8_len, &mut merged_runs);
+
+        Some(Self::Runs {
+            raw_start: a_raw_start,
+            raw_end: b_raw_end,
+            utf8_len: total_utf8_len,
+            runs: merged_runs,
+        })
+    }
+
     fn map_utf8_offset(&self, offset: usize, round_up: bool) -> u64 {
         match self {
             Self::Identity { raw_start, len } => {
@@ -288,6 +475,66 @@ impl OffsetMap {
             }
         }
     }
+}
+
+fn append_offset_map_runs(map: &OffsetMap, utf8_shift: usize, out: &mut Vec<OffsetRun>) {
+    match map {
+        OffsetMap::Identity { raw_start, len } => {
+            if *len == 0 {
+                return;
+            }
+            push_shifted_run(
+                out,
+                OffsetRun {
+                    utf8_start: utf8_shift,
+                    utf8_end: utf8_shift + *len,
+                    raw_start: *raw_start,
+                    raw_unit_len: 1,
+                    utf8_unit_len: 1,
+                },
+            );
+        }
+        OffsetMap::Runs { runs, .. } => {
+            for run in runs {
+                push_shifted_run(
+                    out,
+                    OffsetRun {
+                        utf8_start: run.utf8_start + utf8_shift,
+                        utf8_end: run.utf8_end + utf8_shift,
+                        raw_start: run.raw_start,
+                        raw_unit_len: run.raw_unit_len,
+                        utf8_unit_len: run.utf8_unit_len,
+                    },
+                );
+            }
+        }
+    }
+}
+
+fn push_shifted_run(out: &mut Vec<OffsetRun>, run: OffsetRun) {
+    if run.utf8_start >= run.utf8_end {
+        return;
+    }
+    if let Some(last) = out.last_mut()
+        && last.raw_unit_len == run.raw_unit_len
+        && last.utf8_unit_len == run.utf8_unit_len
+        && last.utf8_end == run.utf8_start
+    {
+        let last_unit = usize::from(last.utf8_unit_len.max(1));
+        if (last.utf8_end - last.utf8_start) % last_unit == 0 {
+            let last_chars = (last.utf8_end - last.utf8_start) / last_unit;
+            let last_raw_end = last.raw_start.saturating_add(
+                u64::try_from(last_chars)
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(u64::from(last.raw_unit_len)),
+            );
+            if last_raw_end == run.raw_start {
+                last.utf8_end = run.utf8_end;
+                return;
+            }
+        }
+    }
+    out.push(run);
 }
 
 /// Decoded UTF-8 text chunk paired with its exact reverse byte-offset map [`OffsetMap`].
@@ -2039,5 +2286,92 @@ mod tests {
         let d2 = dec_eof.decode_next(&[], true);
         assert_eq!(d2.text, "");
         assert_eq!(d2.offset_map.raw_range(), (5, 8));
+    }
+
+    #[test]
+    fn offset_map_slice_and_concat_preserve_utf16_surrogates_and_exact_raw_offsets() {
+        // Mix ASCII (1u8 -> 2 raw), Cyrillic 'П' (2u8 -> 2 raw), and emoji '😀' (4u8 -> 4 raw).
+        let text = "A😀П😀B";
+        let mut raw = Vec::new();
+        for unit in text.encode_utf16() {
+            raw.extend_from_slice(&unit.to_le_bytes());
+        }
+        let base = 100u64;
+        let full = decode_slice_with_map(&raw, base, TextEncoding::Utf16Le);
+        assert_eq!(full.text, text);
+
+        // Inside the first emoji '😀' (bytes 1..5 in UTF-8): offsets 2, 3, 4 are NOT clean boundaries.
+        assert!(full.offset_map.is_clean_utf8_boundary(1));
+        assert!(!full.offset_map.is_clean_utf8_boundary(2));
+        assert!(!full.offset_map.is_clean_utf8_boundary(3));
+        assert!(!full.offset_map.is_clean_utf8_boundary(4));
+        assert!(full.offset_map.is_clean_utf8_boundary(5));
+
+        assert_eq!(full.offset_map.floor_utf8_boundary(3), 1);
+        assert_eq!(full.offset_map.ceil_utf8_boundary(3), 5);
+        assert!(full.offset_map.slice(0, 3).is_none());
+
+        let left = full.offset_map.slice(0, 5).expect("clean left slice");
+        let right = full
+            .offset_map
+            .slice(5, text.len())
+            .expect("clean right slice");
+        assert_eq!(left.raw_range(), (100, 106));
+        assert_eq!(right.raw_range(), (106, 114));
+
+        let rejoined = left.concat(&right).expect("contiguous concat");
+        assert_eq!(rejoined, full.offset_map);
+        assert_eq!(
+            rejoined.try_map_utf8_span_to_raw(1, 5),
+            Some((102, 106)),
+            "first surrogate pair raw span"
+        );
+        assert_eq!(
+            rejoined.try_map_utf8_span_to_raw(5, 7),
+            Some((106, 108)),
+            "Cyrillic BMP char raw span"
+        );
+        assert_eq!(
+            rejoined.try_map_utf8_span_to_raw(7, 11),
+            Some((108, 112)),
+            "second surrogate pair raw span"
+        );
+
+        // Non-contiguous raw_range must reject concat.
+        let shifted = decode_slice_with_map(&raw, 999, TextEncoding::Utf16Le);
+        assert!(left.concat(&shifted.offset_map).is_none());
+
+        // Gapped/incomplete Runs must strictly uphold floor_utf8_boundary(x) <= x.
+        let gapped = OffsetMap::Runs {
+            raw_start: 0,
+            raw_end: 20,
+            utf8_len: 12,
+            runs: vec![
+                OffsetRun {
+                    utf8_start: 2,
+                    utf8_end: 4,
+                    raw_start: 0,
+                    raw_unit_len: 2,
+                    utf8_unit_len: 2,
+                },
+                OffsetRun {
+                    utf8_start: 7,
+                    utf8_end: 10,
+                    raw_start: 4,
+                    raw_unit_len: 3,
+                    utf8_unit_len: 3,
+                },
+            ],
+        };
+        for offset in 0..=15 {
+            assert!(
+                gapped.floor_utf8_boundary(offset) <= offset,
+                "floor_utf8_boundary({offset}) exceeded input"
+            );
+        }
+        assert_eq!(gapped.floor_utf8_boundary(1), 0);
+        assert_eq!(gapped.floor_utf8_boundary(5), 4);
+        assert_eq!(gapped.floor_utf8_boundary(11), 10);
+        assert_eq!(gapped.floor_utf8_boundary(12), 12);
     }
 }

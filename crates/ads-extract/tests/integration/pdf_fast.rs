@@ -1260,7 +1260,7 @@ fn additional_strict_preflight_edge_cases_escalate_cleanly() {
         assert!(!emitter.is_committed());
     }
 
-    // 3. Form XObject with /Filter /ASCII85Decode -> UnsupportedFilter
+    // 3. Form XObject with /Filter /LZWDecode -> UnsupportedFilter
     {
         let mut pdf = PdfBuilder::new();
         let root = pdf.alloc();
@@ -1269,7 +1269,7 @@ fn additional_strict_preflight_edge_cases_escalate_cleanly() {
             b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
                 .to_vec(),
         );
-        let form = pdf.add(b"<< /Type /XObject /Subtype /Form /BBox [0 0 10 10] /Filter /ASCII85Decode /Length 2 >>\nstream\n~>\nendstream".to_vec());
+        let form = pdf.add(b"<< /Type /XObject /Subtype /Form /BBox [0 0 10 10] /Filter /LZWDecode /Length 2 >>\nstream\n\x80\x80\nendstream".to_vec());
         let cid = pdf.add(make_stream_obj(b"/Fm1 Do", false));
         let pid = pdf.add(format!(
             "<< /Type /Page /Parent {pages} 0 R /Resources << /Font << /F1 {font} 0 R >> /XObject << /Fm1 {form} 0 R >> >> /Contents {cid} 0 R >>"
@@ -1286,7 +1286,7 @@ fn additional_strict_preflight_edge_cases_escalate_cleanly() {
             .extract(&mut ExtractInput::from_slice(&bytes), &ctx, &mut emitter)
             .unwrap();
         assert!(
-            matches!(out, ExtractOutcome::Escalate(EscalateReason::UnsupportedFilter(ref f)) if f == "ASCII85Decode")
+            matches!(out, ExtractOutcome::Escalate(EscalateReason::UnsupportedFilter(ref f)) if f == "LZWDecode")
         );
         assert!(!emitter.is_committed());
     }
@@ -3990,5 +3990,368 @@ fn review_f2_f3_duplicate_objstm_offsets_escalate_and_preflight_snapshot_avoids_
             .expect("must not falsely trigger ArchiveBombSuspected on pass 2");
         assert!(matches!(out, ExtractOutcome::Completed { .. }));
         assert_eq!(sink.chunks.len(), 2);
+    }
+}
+
+fn ascii85_encode(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() * 5 / 4 + 8);
+    let mut col = 0usize;
+    let mut push_byte = |out: &mut Vec<u8>, b: u8| {
+        out.push(b);
+        col += 1;
+        if col >= 75 {
+            out.push(b'\n');
+            col = 0;
+        }
+    };
+
+    for chunk in data.chunks(4) {
+        if chunk.len() == 4 && chunk == [0, 0, 0, 0] {
+            push_byte(&mut out, b'z');
+            continue;
+        }
+        let mut padded = [0u8; 4];
+        padded[..chunk.len()].copy_from_slice(chunk);
+        let mut val = u32::from_be_bytes(padded);
+        let mut digits = [0u8; 5];
+        for i in (0..5).rev() {
+            digits[i] = b'!' + (val % 85) as u8;
+            val /= 85;
+        }
+        for &d in &digits[..=chunk.len()] {
+            push_byte(&mut out, d);
+        }
+    }
+    out.extend_from_slice(b"~>");
+    out
+}
+
+#[test]
+fn reportlab_ascii85_flate_and_embedded_files_decode_without_double_buffer() {
+    use ads_extract::ChildStreamData;
+
+    #[derive(Default)]
+    struct ChildCaptureSink {
+        chunks: Vec<(String, Vec<LocatorSegment>)>,
+        children: Vec<(String, Option<u64>, Vec<u8>)>,
+    }
+
+    impl ExtractSink for ChildCaptureSink {
+        fn on_event(&mut self, event: ExtractEvent<'_>) -> Result<(), ExtractError> {
+            match event {
+                ExtractEvent::TextChunk {
+                    text,
+                    locator_segments,
+                    ..
+                } => {
+                    self.chunks.push((text.into_owned(), locator_segments));
+                }
+                ExtractEvent::ChildStream {
+                    entry_path,
+                    data,
+                    known_len,
+                    ..
+                } => {
+                    let bytes = match data {
+                        ChildStreamData::Bytes(b) => b,
+                        ChildStreamData::RandomAccess(ra) => {
+                            let mut buf = vec![0u8; ra.len() as usize];
+                            ra.read_exact_at(0, &mut buf).unwrap();
+                            buf
+                        }
+                        ChildStreamData::Reader(_) => panic!("unexpected reader"),
+                    };
+                    self.children.push((entry_path, known_len, bytes));
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    let ext = PdfFastExtractor::new();
+
+    // 1. ReportLab-style [/ASCII85Decode /FlateDecode] under tight PoolKind::ContainerState:
+    //    decoded content is ~12 KiB and compressed zlib payload is ~10 KiB (pseudorandom comment).
+    //    With ContainerState = 16 KiB: single LeasedBytes (12 KiB) succeeds, whereas any
+    //    intermediate double buffering (10 KiB + 12 KiB = 22 KiB) would fail with PoolExhausted!
+    {
+        let mut stream_plain =
+            String::from("BT /F1 12 Tf 72 700 Td (ReportLabCard 4276-3800-1234-5679) Tj ET\n% ");
+        let mut seed = 0x9E37_79B9u32;
+        for _ in 0..12 * 1024 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let ch = char::from(b'!' + ((seed >> 24) as u8 % 94));
+            stream_plain.push(ch);
+        }
+        let zlib = zlib_compress(stream_plain.as_bytes());
+        assert!(
+            zlib.len() > 8 * 1024,
+            "expected incompressible comment so zlib > 8 KiB, got {}",
+            zlib.len()
+        );
+        let a85 = ascii85_encode(&zlib);
+
+        let mut pdf = PdfBuilder::new();
+        let root = pdf.alloc();
+        let pages = pdf.alloc();
+        let font = pdf.add(
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+                .to_vec(),
+        );
+        let mut content_obj = format!(
+            "<< /Filter [/ASCII85Decode /FlateDecode] /Length {} >>\nstream\n",
+            a85.len()
+        )
+        .into_bytes();
+        content_obj.extend_from_slice(&a85);
+        content_obj.extend_from_slice(b"\nendstream");
+        let cid = pdf.add(content_obj);
+        let pid = pdf.add(format!(
+            "<< /Type /Page /Parent {pages} 0 R /Resources << /Font << /F1 {font} 0 R >> >> /Contents {cid} 0 R >>"
+        ));
+        pdf.set(
+            pages,
+            format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"),
+        );
+        pdf.set(root, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
+        let bytes = pdf.build_classic(root, None);
+
+        let tight_plan = MemoryPlan {
+            profile: MemoryProfile::Balanced,
+            host_ram_bytes: 64 * 1024 * 1024,
+            cgroup_v2_max_bytes: None,
+            effective_ceiling_bytes: 64 * 1024 * 1024,
+            total_budget_bytes: 16 * 1024 * 1024,
+            pools: PoolCapacities {
+                compute_scratch: 1024 * 1024,
+                chunk_slab_arena: 1024 * 1024,
+                container_state: 16 * 1024,
+                findings_stream: 1024 * 1024,
+            },
+            io_threads: 1,
+            cpu_threads: 1,
+            container_admission_slots: 1,
+        };
+        let tight_gov = Arc::new(MemoryGovernor::from_plan(tight_plan));
+        let tight_ctx = ExtractContext::new(tight_gov);
+        let mut sink = ChildCaptureSink::default();
+        let mut emitter = AttemptEmitter::new(&mut sink, None);
+        let out = ext
+            .extract(
+                &mut ExtractInput::from_slice(&bytes),
+                &tight_ctx,
+                &mut emitter,
+            )
+            .expect("streaming Ascii85Decoder -> ZlibDecoder must fit without double buffer");
+        assert!(matches!(
+            out,
+            ExtractOutcome::Completed {
+                estimated: false,
+                ..
+            }
+        ));
+        assert_eq!(sink.chunks.len(), 1);
+        assert!(
+            sink.chunks[0]
+                .0
+                .contains("ReportLabCard 4276-3800-1234-5679")
+        );
+    }
+
+    // 2. Single /Filter /ASCII85Decode, /Filter [/ASCII85Decode], and /EmbeddedFiles with ASCII85Decode + FlateDecode
+    {
+        let page1_raw = b"BT /F1 12 Tf (PageOneSingleFilter) Tj ET";
+        let page2_raw = b"BT /F1 12 Tf (PageTwoArrayFilter) Tj ET";
+        let p1_a85 = ascii85_encode(page1_raw);
+        let p2_a85 = ascii85_encode(page2_raw);
+
+        let ef1_plain = b"Attachment 1: 4276-3800-1234-5679\0\0\0\0tail";
+        let ef1_a85 = ascii85_encode(ef1_plain);
+        let ef2_plain = b"Attachment 2: alice@example.com";
+        let ef2_a85_flate = ascii85_encode(&zlib_compress(ef2_plain));
+
+        let mut pdf = PdfBuilder::new();
+        let root = pdf.alloc();
+        let pages = pdf.alloc();
+        let font = pdf.add(
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+                .to_vec(),
+        );
+
+        let mut c1_bytes = format!(
+            "<< /Filter /ASCII85Decode /Length {} >>\nstream\n",
+            p1_a85.len()
+        )
+        .into_bytes();
+        c1_bytes.extend_from_slice(&p1_a85);
+        c1_bytes.extend_from_slice(b"\nendstream");
+        let c1 = pdf.add(c1_bytes);
+
+        let mut c2_bytes = format!(
+            "<< /Filter [/ASCII85Decode] /Length {} >>\nstream\n",
+            p2_a85.len()
+        )
+        .into_bytes();
+        c2_bytes.extend_from_slice(&p2_a85);
+        c2_bytes.extend_from_slice(b"\nendstream");
+        let c2 = pdf.add(c2_bytes);
+
+        let p1 = pdf.add(format!(
+            "<< /Type /Page /Parent {pages} 0 R /Resources << /Font << /F1 {font} 0 R >> >> /Contents {c1} 0 R >>"
+        ));
+        let p2 = pdf.add(format!(
+            "<< /Type /Page /Parent {pages} 0 R /Resources << /Font << /F1 {font} 0 R >> >> /Contents {c2} 0 R >>"
+        ));
+        pdf.set(
+            pages,
+            format!("<< /Type /Pages /Kids [{p1} 0 R {p2} 0 R] /Count 2 >>"),
+        );
+
+        let mut ef1_stream = format!(
+            "<< /Type /EmbeddedFile /Filter /ASCII85Decode /Length {} >>\nstream\n",
+            ef1_a85.len()
+        )
+        .into_bytes();
+        ef1_stream.extend_from_slice(&ef1_a85);
+        ef1_stream.extend_from_slice(b"\nendstream");
+        let ef1_id = pdf.add(ef1_stream);
+        let fs1_id = pdf.add(format!(
+            "<< /Type /Filespec /F (ef1.txt) /EF << /F {ef1_id} 0 R >> >>"
+        ));
+
+        let mut ef2_stream = format!(
+            "<< /Type /EmbeddedFile /Filter [/ASCII85Decode /FlateDecode] /Length {} >>\nstream\n",
+            ef2_a85_flate.len()
+        )
+        .into_bytes();
+        ef2_stream.extend_from_slice(&ef2_a85_flate);
+        ef2_stream.extend_from_slice(b"\nendstream");
+        let ef2_id = pdf.add(ef2_stream);
+        let fs2_id = pdf.add(format!(
+            "<< /Type /Filespec /F (ef2.txt) /EF << /F {ef2_id} 0 R >> >>"
+        ));
+
+        let names_id = pdf.add(format!(
+            "<< /EmbeddedFiles << /Names [(ef1.txt) {fs1_id} 0 R (ef2.txt) {fs2_id} 0 R] >> >>"
+        ));
+        pdf.set(
+            root,
+            format!("<< /Type /Catalog /Pages {pages} 0 R /Names {names_id} 0 R >>"),
+        );
+        let bytes = pdf.build_classic(root, None);
+
+        let ctx = ExtractContext::new(test_governor());
+        let mut sink = ChildCaptureSink::default();
+        let mut emitter = AttemptEmitter::new(&mut sink, None);
+        let out = ext
+            .extract(&mut ExtractInput::from_slice(&bytes), &ctx, &mut emitter)
+            .unwrap();
+        assert!(matches!(
+            out,
+            ExtractOutcome::Completed {
+                estimated: false,
+                ..
+            }
+        ));
+        assert_eq!(sink.chunks.len(), 2);
+        assert!(sink.chunks[0].0.contains("PageOneSingleFilter"));
+        assert!(sink.chunks[1].0.contains("PageTwoArrayFilter"));
+        assert_eq!(sink.children.len(), 2);
+        assert_eq!(sink.children[0].0, "ef1.txt");
+        assert_eq!(sink.children[0].1, None);
+        assert_eq!(sink.children[0].2, ef1_plain);
+        assert_eq!(sink.children[1].0, "ef2.txt");
+        assert_eq!(sink.children[1].1, None);
+        assert_eq!(sink.children[1].2, ef2_plain);
+    }
+
+    // 3. Negative: ASCII85Decode + rotated Tm -> preflight Escalate(ComplexLayout) strictly before mark_committed()
+    {
+        let rotated = ascii85_encode(b"BT /F1 12 Tf 0 1 -1 0 72 500 Tm (RotatedA85) Tj ET");
+        let mut pdf = PdfBuilder::new();
+        let root = pdf.alloc();
+        let pages = pdf.alloc();
+        let font = pdf.add(
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+                .to_vec(),
+        );
+        let mut c_bytes = format!(
+            "<< /Filter /ASCII85Decode /Length {} >>\nstream\n",
+            rotated.len()
+        )
+        .into_bytes();
+        c_bytes.extend_from_slice(&rotated);
+        c_bytes.extend_from_slice(b"\nendstream");
+        let cid = pdf.add(c_bytes);
+        let pid = pdf.add(format!(
+            "<< /Type /Page /Parent {pages} 0 R /Resources << /Font << /F1 {font} 0 R >> >> /Contents {cid} 0 R >>"
+        ));
+        pdf.set(
+            pages,
+            format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"),
+        );
+        pdf.set(root, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
+        let bytes = pdf.build_classic(root, None);
+
+        let ctx = ExtractContext::new(test_governor());
+        let mut sink = CapturingSink::default();
+        let mut emitter = AttemptEmitter::new(&mut sink, None);
+        let out = ext
+            .extract(&mut ExtractInput::from_slice(&bytes), &ctx, &mut emitter)
+            .unwrap();
+        assert!(matches!(
+            out,
+            ExtractOutcome::Escalate(EscalateReason::ComplexLayout(_))
+        ));
+        assert!(!emitter.is_committed());
+        assert_eq!(sink.chunks.len(), 0);
+    }
+
+    // 4. Negative: /EmbeddedFiles with /LZWDecode -> preflight Escalate(UnsupportedFilter("LZWDecode")) before mark_committed()
+    {
+        let mut pdf = PdfBuilder::new();
+        let root = pdf.alloc();
+        let pages = pdf.alloc();
+        let font = pdf.add(
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+                .to_vec(),
+        );
+        let cid = pdf.add(make_stream_obj(b"BT /F1 12 Tf (Hello) Tj ET", false));
+        let pid = pdf.add(format!(
+            "<< /Type /Page /Parent {pages} 0 R /Resources << /Font << /F1 {font} 0 R >> >> /Contents {cid} 0 R >>"
+        ));
+        pdf.set(
+            pages,
+            format!("<< /Type /Pages /Kids [{pid} 0 R] /Count 1 >>"),
+        );
+        let ef_id = pdf.add(
+            b"<< /Type /EmbeddedFile /Filter /LZWDecode /Length 2 >>\nstream\n\x80\x80\nendstream"
+                .to_vec(),
+        );
+        let fs_id = pdf.add(format!(
+            "<< /Type /Filespec /F (bad.txt) /EF << /F {ef_id} 0 R >> >>"
+        ));
+        let names_id = pdf.add(format!(
+            "<< /EmbeddedFiles << /Names [(bad.txt) {fs_id} 0 R] >> >>"
+        ));
+        pdf.set(
+            root,
+            format!("<< /Type /Catalog /Pages {pages} 0 R /Names {names_id} 0 R >>"),
+        );
+        let bytes = pdf.build_classic(root, None);
+
+        let ctx = ExtractContext::new(test_governor());
+        let mut sink = CapturingSink::default();
+        let mut emitter = AttemptEmitter::new(&mut sink, None);
+        let out = ext
+            .extract(&mut ExtractInput::from_slice(&bytes), &ctx, &mut emitter)
+            .unwrap();
+        assert!(matches!(
+            out,
+            ExtractOutcome::Escalate(EscalateReason::UnsupportedFilter(ref f)) if f == "LZWDecode"
+        ));
+        assert!(!emitter.is_committed());
+        assert_eq!(sink.chunks.len(), 0);
     }
 }

@@ -2247,3 +2247,247 @@ fn detector_schema_accepts_and_validates_external_llr_weight() {
         "negative external_llr_weight must fail detector.schema.json validation, got {err:?}"
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn schema_and_compiler_support_all_of_dmy_text_ru_token_set_opts_and_sequences() {
+    use ads_pack::{CURRENT_ENGINE_ABI, RecognizerSpec, TokenSequenceTemplate};
+    use ads_validate::{DateOrder, ValidatorSpec};
+
+    assert_eq!(CURRENT_ENGINE_ABI, 1);
+
+    let dir = tempfile::tempdir().unwrap();
+    let pack_dir = dir.path().join("pack_m25f_01");
+    write_file(
+        &pack_dir.join("pack.toml"),
+        "pack_id = \"ads.m25f.test\"\npack_version = \"1.0.0\"\nmin_engine_abi = 1\n",
+    );
+    write_file(&pack_dir.join("dictionaries/us_first.txt"), "bryan\njohn\n");
+    write_file(
+        &pack_dir.join("dictionaries/us_last.txt"),
+        "brown\nsmith\njones\ngrant\n",
+    );
+    write_file(
+        &pack_dir.join("detectors/us_name.yaml"),
+        r#"key: "us.full_name"
+version: "1.0.0"
+severity: "medium"
+category: "pii"
+pattern: "[A-Za-z.,-]{2,32}(?:,[ \t\r\n\u00A0\u202F]{1,16}|[ \t\r\n\u00A0\u202F]{1,16})[A-Za-z.-]{2,32}"
+boundary: "WordUnicode"
+normalizer: "UnicodeLowerCollapseWs"
+normalizer_version: 1
+validators:
+  - AnyOf:
+      validators:
+        - TokenSetCheck:
+            dict_ref: "us_last"
+            match_mode: "all"
+            token_indices: [1]
+            case_fold: true
+            split_hyphenated: true
+        - AllOf:
+            validators:
+              - TokenSetCheck:
+                  dict_ref: "us_last"
+                  match_mode: "all"
+                  token_indices: [0]
+                  case_fold: true
+                  strip_punctuation: true
+                  split_hyphenated: true
+                  require_comma_after: 0
+              - TokenSetCheck:
+                  dict_ref: "us_first"
+                  match_mode: "all"
+                  token_indices: [1]
+                  case_fold: true
+                  split_hyphenated: true
+recognizer:
+  kind: "token_sequence"
+  alphabet: "latin_title"
+  word_counts: [2]
+  min_word_len: 2
+  max_word_len: 32
+  allow_hyphenated: true
+  max_hyphen_parts: 3
+  token_rules:
+    - op: "dict"
+      dict_ref: "us_first"
+    - op: "dict"
+      dict_ref: "us_last"
+  sequences:
+    - rules: [0, 1]
+      allow_initials_mask: 0
+    - rules: [1, 0]
+      allow_initials_mask: 0
+      comma_after_index: 0
+scoring:
+  prior: -1.0
+  report_threshold: 0.5
+  pattern_llr: 2.0
+  field_weights: {}
+  context_weights: {}
+  left_ctx: 16
+  right_ctx: 16
+mask_default:
+  strategy: "Redact"
+  keep_first: 0
+  keep_last: 0
+  mask_char: "*"
+tests:
+  tp:
+    - text: "Brown, Bryan"
+    - text: "John Smith-Jones"
+  fp:
+    - text: "Grant Permission"
+"#,
+    );
+    write_file(
+        &pack_dir.join("detectors/ru_date.yaml"),
+        r#"key: "ru.birth_date"
+version: "1.0.0"
+severity: "low"
+category: "pii"
+pattern: "\\d{1,2}[ \\t\u00A0\u202F]{1,4}\\p{Cyrillic}{3,16}[ \\t\u00A0\u202F]{1,4}\\d{4}(?:[ \\t\u00A0\u202F]{1,4}(?:г\\.|г|года))?"
+boundary: "WordUnicode"
+normalizer: "TrimWhitespace"
+normalizer_version: 1
+validators:
+  - CalendarDateRange:
+      selector:
+        mode: "full"
+      format: "dmy_text_ru"
+      min_year: 1900
+      max_year: 2030
+scoring:
+  prior: -1.0
+  report_threshold: 0.5
+  pattern_llr: 2.0
+  field_weights: {}
+  context_weights: {}
+  left_ctx: 16
+  right_ctx: 16
+mask_default:
+  strategy: "Redact"
+  keep_first: 0
+  keep_last: 0
+  mask_char: "*"
+tests:
+  tp:
+    - text: "21\u00A0августа\u202F1959\u00A0г."
+    - text: "29 февраля 2024"
+  fp:
+    - text: "30 февраля 1990"
+    - text: "29 февраля 2023"
+"#,
+    );
+
+    let validated = validate_pack_dir(&pack_dir).expect("pack must validate");
+    assert_eq!(validated.min_engine_abi, 1);
+    assert_eq!(validated.detectors_count, 2);
+
+    let sk = SigningKey::from_bytes(&[0x63u8; 32]);
+    let bytes = compile_pack_to_bytes_with_options(
+        &pack_dir,
+        &sk,
+        PackCompileOptions {
+            require_locales: false,
+        },
+    )
+    .expect("compile pack");
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(&sk.verifying_key().to_bytes()).unwrap();
+    let pack = Pack::from_bytes(&bytes, &trust, &PackLoadLimits::default()).unwrap();
+
+    let us_det = pack
+        .detector(pack.find_detector("us.full_name").unwrap())
+        .unwrap();
+    assert!(matches!(
+        &us_det.recognizer,
+        RecognizerSpec::TokenSequence {
+            allow_hyphenated: true,
+            max_hyphen_parts: 3,
+            sequences,
+            ..
+        } if sequences == &[
+            TokenSequenceTemplate {
+                rules: vec![0, 1],
+                allow_initials_mask: 0,
+                comma_after_index: None,
+            },
+            TokenSequenceTemplate {
+                rules: vec![1, 0],
+                allow_initials_mask: 0,
+                comma_after_index: Some(0),
+            },
+        ]
+    ));
+    let date_det = pack
+        .detector(pack.find_detector("ru.birth_date").unwrap())
+        .unwrap();
+    assert!(matches!(
+        date_det.validators.as_slice(),
+        [ValidatorSpec::CalendarDateRange {
+            format: DateOrder::DmyTextRu,
+            ..
+        }]
+    ));
+
+    // Reject out-of-bounds rule index in TokenSequenceTemplate
+    let bad_rule_idx = fs::read_to_string(pack_dir.join("detectors/us_name.yaml"))
+        .unwrap()
+        .replace("rules: [1, 0]", "rules: [1, 9]");
+    write_file(&pack_dir.join("detectors/us_name.yaml"), &bad_rule_idx);
+    assert!(validate_pack_dir(&pack_dir).is_err());
+
+    // Reject out-of-bounds comma_after_index in TokenSequenceTemplate
+    let bad_comma_idx = bad_rule_idx
+        .replace("rules: [1, 9]", "rules: [1, 0]")
+        .replace("comma_after_index: 0", "comma_after_index: 1");
+    write_file(&pack_dir.join("detectors/us_name.yaml"), &bad_comma_idx);
+    assert!(validate_pack_dir(&pack_dir).is_err());
+}
+
+#[test]
+fn default_token_sequence_and_token_set_fields_serialize_bit_identically_to_legacy_json() {
+    use ads_pack::{RecognizerSpec, TokenAlphabet, TokenRule};
+    use ads_validate::{TokenMatchMode, ValidatorSpec};
+
+    let legacy_rec_json = r#"{"kind":"token_sequence","alphabet":"latin_title","word_counts":[2],"min_word_len":2,"max_word_len":24,"token_rules":[{"op":"any_word"}],"stop_dict_ref":null,"allow_all_caps":false,"allow_initials":false}"#;
+    let parsed_rec: RecognizerSpec = serde_json::from_str(legacy_rec_json).unwrap();
+    let explicit_default_rec = RecognizerSpec::TokenSequence {
+        alphabet: TokenAlphabet::LatinTitle,
+        word_counts: vec![2],
+        min_word_len: 2,
+        max_word_len: 24,
+        token_rules: vec![TokenRule::AnyWord],
+        stop_dict_ref: None,
+        allow_all_caps: false,
+        allow_initials: false,
+        allow_hyphenated: false,
+        max_hyphen_parts: 3,
+        sequences: Vec::new(),
+    };
+    assert_eq!(parsed_rec, explicit_default_rec);
+    assert_eq!(
+        serde_json::to_vec(&explicit_default_rec).unwrap(),
+        legacy_rec_json.as_bytes()
+    );
+
+    let legacy_tsc_json = r#"{"TokenSetCheck":{"dict_ref":"names","match_mode":"all"}}"#;
+    let parsed_tsc: ValidatorSpec = serde_json::from_str(legacy_tsc_json).unwrap();
+    let explicit_default_tsc = ValidatorSpec::TokenSetCheck {
+        dict_ref: String::from("names"),
+        match_mode: TokenMatchMode::All,
+        token_indices: Vec::new(),
+        case_fold: false,
+        strip_punctuation: false,
+        split_hyphenated: false,
+        require_comma_after: None,
+    };
+    assert_eq!(parsed_tsc, explicit_default_tsc);
+    assert_eq!(
+        serde_json::to_vec(&explicit_default_tsc).unwrap(),
+        legacy_tsc_json.as_bytes()
+    );
+}

@@ -132,7 +132,7 @@ fn collect_validator_dict_refs(
                 };
                 register_fst_ref(fst_modes, owners, detector_key, dict_ref, mode)?;
             }
-            ValidatorSpec::AnyOf { validators } => {
+            ValidatorSpec::AnyOf { validators } | ValidatorSpec::AllOf { validators } => {
                 collect_validator_dict_refs(
                     detector_key,
                     validators,

@@ -542,13 +542,22 @@ impl SinkState {
     fn build_summary(&self, snapshot: &ScanProgressSnapshot) -> ScanSummary {
         let mut affected_objects = 0u64;
         let mut skipped_objects = 0u64;
+        let mut skipped_by_reason: BTreeMap<String, u64> = BTreeMap::new();
         let mut errored_objects = 0u64;
         let mut total_occurrences = 0u64;
 
         for (object_id, summary) in &self.indexed_objects {
             match summary.status {
                 ObjectStatus::Affected => affected_objects = affected_objects.saturating_add(1),
-                ObjectStatus::Skipped => skipped_objects = skipped_objects.saturating_add(1),
+                ObjectStatus::Skipped => {
+                    skipped_objects = skipped_objects.saturating_add(1);
+                    let code = summary
+                        .skip_reason
+                        .as_ref()
+                        .map_or_else(|| String::from("unknown"), SkipReason::reason_code);
+                    let entry = skipped_by_reason.entry(code).or_insert(0);
+                    *entry = entry.saturating_add(1);
+                }
                 ObjectStatus::Errored => errored_objects = errored_objects.saturating_add(1),
                 ObjectStatus::Clean => {}
             }
@@ -571,6 +580,7 @@ impl SinkState {
             affected_objects,
             clean_objects: self.clean_objects,
             skipped_objects,
+            skipped_by_reason,
             errored_objects,
             total_occurrences,
             plugin_faults: self.plugin_faults.values().cloned().collect(),

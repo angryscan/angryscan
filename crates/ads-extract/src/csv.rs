@@ -13,10 +13,10 @@ use crate::emitter::AttemptEmitter;
 use crate::source::{
     ExtractInput, PROBE_HEAD_MAX_BYTES, ProbeInfo, fast_scan_byte_cap, read_chunk, read_up_to,
 };
-use crate::structured::{PLAIN_TEXT_AND_CODE_EXTENSIONS, ext_matches};
+use crate::structured::{PLAIN_TEXT_AND_CODE_EXTENSIONS, ext_matches, looks_like_header_row};
 use crate::text::{
-    DetectedSample, TextEncoding, decode_slice_with_map, detect_text_encoding,
-    sanitize_utf8_with_sub,
+    DecodedTextChunk, DetectedSample, OffsetMap, TextEncoding, decode_chunk_with_map,
+    decode_slice_with_map, detect_text_encoding, sanitize_utf8_with_sub,
 };
 
 /// Maximum byte length allowed inside an unclosed quoted CSV field (`1 MiB`) before recovery.
@@ -141,7 +141,7 @@ impl FormatExtractor for CsvExtractor {
             .with_random_access_striping(true)
             .with_fast_scan(true)
             .with_structured_records(true)
-            .with_extensions(["csv", "tsv"])
+            .with_extensions(["csv", "tsv", "tab"])
             .with_mime_types(["text/csv", "text/tab-separated-values", "application/csv"])
     }
 
@@ -162,19 +162,29 @@ impl FormatExtractor for CsvExtractor {
         }
 
         let ext = info.effective_extension();
-        let ext_is_csv =
-            ext.is_some_and(|e| e.eq_ignore_ascii_case("csv") || e.eq_ignore_ascii_case("tsv"));
+        let ext_is_csv = ext.is_some_and(|e| e.eq_ignore_ascii_case("csv") || is_tsv_extension(e));
         let mime_is_csv = info.mime_hint.is_some_and(is_csv_mime);
+        let prefer_tsv = prefer_tsv_from_probe(info);
 
         if ext.is_some_and(is_non_csv_text_ext) {
             return ProbeMatch::None;
         }
 
-        let body = &info.head[bom_len..];
+        let raw_body = &info.head[bom_len..];
+        let decoded_utf16;
+        let body = if encoding.is_utf16() {
+            decoded_utf16 = decode_chunk_with_map(raw_body, 0, encoding, !has_more)
+                .0
+                .text;
+            decoded_utf16.as_bytes()
+        } else {
+            raw_body
+        };
+
         let trimmed = trim_ascii_leading_ws(body);
         if !trimmed.is_empty()
             && !matches!(trimmed.first(), Some(b'{' | b'[' | b'<'))
-            && has_strong_csv_structure(body, ext_is_csv || mime_is_csv, has_more)
+            && has_strong_csv_structure(body, ext_is_csv || mime_is_csv, prefer_tsv, has_more)
         {
             return ProbeMatch::Magic;
         }
@@ -221,7 +231,8 @@ impl CsvExtractor {
         }
 
         let bom_u64 = u64::try_from(bom_len).unwrap_or(u64::MAX);
-        let delimiter = detect_delimiter(&head[bom_len..], false);
+        let prefer_tsv = prefer_tsv_from_ctx(ctx);
+        let delimiter = detect_delimiter_encoded(&head[bom_len..], encoding, !has_more, prefer_tsv);
 
         let planned = ctx
             .read_plan
@@ -274,6 +285,39 @@ impl CsvExtractor {
     }
 }
 
+fn is_tsv_extension(ext: &str) -> bool {
+    let trimmed = ext.trim().trim_start_matches('.');
+    trimmed.eq_ignore_ascii_case("tsv") || trimmed.eq_ignore_ascii_case("tab")
+}
+
+fn is_tsv_mime(mime: &str) -> bool {
+    let base = mime.split(';').next().unwrap_or(mime).trim();
+    base.eq_ignore_ascii_case("text/tab-separated-values")
+}
+
+fn prefer_tsv_from_probe(info: &ProbeInfo<'_>) -> bool {
+    info.effective_extension().is_some_and(is_tsv_extension)
+        || info.mime_hint.is_some_and(is_tsv_mime)
+}
+
+fn prefer_tsv_from_ctx(ctx: &ExtractContext<'_>) -> bool {
+    ctx.extension().is_some_and(is_tsv_extension) || ctx.mime_hint().is_some_and(is_tsv_mime)
+}
+
+fn detect_delimiter_encoded(
+    sample: &[u8],
+    encoding: TextEncoding,
+    is_eof: bool,
+    prefer_tsv: bool,
+) -> u8 {
+    if encoding.is_utf16() {
+        let decoded = decode_chunk_with_map(sample, 0, encoding, is_eof).0.text;
+        detect_delimiter(decoded.as_bytes(), prefer_tsv)
+    } else {
+        detect_delimiter(sample, prefer_tsv)
+    }
+}
+
 fn is_csv_mime(mime: &str) -> bool {
     let base = mime.split(';').next().unwrap_or(mime).trim();
     base.eq_ignore_ascii_case("text/csv")
@@ -290,6 +334,8 @@ const fn is_csv_supported_encoding(encoding: TextEncoding) -> bool {
     matches!(
         encoding,
         TextEncoding::Utf8
+            | TextEncoding::Utf16Le
+            | TextEncoding::Utf16Be
             | TextEncoding::Windows1251
             | TextEncoding::Koi8R
             | TextEncoding::Windows1252
@@ -434,9 +480,20 @@ fn sample_line_stats(
     lines
 }
 
-fn has_strong_csv_structure(sample: &[u8], has_csv_hint: bool, has_more: bool) -> bool {
+fn has_strong_csv_structure(
+    sample: &[u8],
+    has_csv_hint: bool,
+    prefer_tsv: bool,
+    has_more: bool,
+) -> bool {
+    const TSV_FIRST_DELIMITERS: &[u8; 4] = b"\t,;|";
+    let delims = if prefer_tsv {
+        TSV_FIRST_DELIMITERS
+    } else {
+        DELIMITERS
+    };
     let min_matching = if has_csv_hint { 2 } else { 3 };
-    for &delim in DELIMITERS {
+    for &delim in delims {
         let lines = sample_line_stats(sample, delim, None, has_more);
         let total_lines = lines.len();
         if total_lines < min_matching {
@@ -539,6 +596,9 @@ pub(crate) enum ParseRowOutcome {
 
 #[inline]
 fn column_name(headers: &[String], col: usize) -> String {
+    if headers.is_empty() {
+        return String::new();
+    }
     if let Some(name) = headers.get(col) {
         name.clone()
     } else {
@@ -1200,6 +1260,12 @@ fn extract_random_access_full(
         })?;
     }
 
+    if encoding.is_utf16() {
+        return extract_random_access_utf16_streaming(
+            input, ctx, emitter, total_len, bom_len, delimiter, encoding,
+        );
+    }
+
     if let Some(full_slice) = input.as_slice() {
         let data_slice = &full_slice[usize::try_from(bom_len).unwrap_or(full_slice.len())..];
         let mut state = StripedEmitState::new(bom_len, encoding);
@@ -1469,8 +1535,258 @@ fn find_speculative_prefix_end(
     (stripe.len(), false)
 }
 
+struct Utf16CsvBuffer {
+    encoding: TextEncoding,
+    raw_tail: Vec<u8>,
+    raw_next_offset: u64,
+    utf8_buf: Vec<u8>,
+    offset_map: Option<OffsetMap>,
+}
+
+impl Utf16CsvBuffer {
+    const fn new(encoding: TextEncoding, start_offset: u64) -> Self {
+        Self {
+            encoding,
+            raw_tail: Vec::new(),
+            raw_next_offset: start_offset,
+            utf8_buf: Vec::new(),
+            offset_map: None,
+        }
+    }
+
+    fn append_decoded(&mut self, decoded: DecodedTextChunk) {
+        if decoded.text.is_empty() {
+            return;
+        }
+        self.utf8_buf.extend_from_slice(decoded.text.as_bytes());
+        self.offset_map = Some(match self.offset_map.take() {
+            Some(existing) => existing
+                .concat(&decoded.offset_map)
+                .unwrap_or(decoded.offset_map),
+            None => decoded.offset_map,
+        });
+    }
+
+    fn push_raw(
+        &mut self,
+        raw: &[u8],
+        is_eof: bool,
+        skip_to_newline: &mut bool,
+        bytes_since_progress: &mut u64,
+    ) {
+        let decoded = if self.raw_tail.is_empty() {
+            let (chunk, consumed) =
+                decode_chunk_with_map(raw, self.raw_next_offset, self.encoding, is_eof);
+            if consumed < raw.len() {
+                self.raw_tail.extend_from_slice(&raw[consumed..]);
+            }
+            self.raw_next_offset = self
+                .raw_next_offset
+                .saturating_add(u64::try_from(consumed).unwrap_or(u64::MAX));
+            chunk
+        } else {
+            self.raw_tail.extend_from_slice(raw);
+            let (chunk, consumed) =
+                decode_chunk_with_map(&self.raw_tail, self.raw_next_offset, self.encoding, is_eof);
+            self.raw_tail.drain(..consumed);
+            self.raw_next_offset = self
+                .raw_next_offset
+                .saturating_add(u64::try_from(consumed).unwrap_or(u64::MAX));
+            chunk
+        };
+
+        if *skip_to_newline {
+            if let Some(nl) = memchr(b'\n', decoded.text.as_bytes()) {
+                let after_nl = nl + 1;
+                let (raw_s, raw_nl_end) = decoded.offset_map.map_utf8_span_to_raw(0, after_nl);
+                *bytes_since_progress =
+                    bytes_since_progress.saturating_add(raw_nl_end.saturating_sub(raw_s));
+                *skip_to_newline = false;
+                if after_nl < decoded.text.len() {
+                    self.utf8_buf
+                        .extend_from_slice(&decoded.text.as_bytes()[after_nl..]);
+                    self.offset_map = decoded.offset_map.slice(after_nl, decoded.text.len());
+                }
+            } else {
+                let (raw_s, raw_e) = decoded.offset_map.raw_range();
+                *bytes_since_progress =
+                    bytes_since_progress.saturating_add(raw_e.saturating_sub(raw_s));
+            }
+        } else {
+            self.append_decoded(decoded);
+        }
+    }
+
+    fn drain_consumed(&mut self, consumed: usize) {
+        if consumed == 0 {
+            return;
+        }
+        if consumed >= self.utf8_buf.len() {
+            self.utf8_buf.clear();
+            self.offset_map = None;
+        } else {
+            self.utf8_buf.drain(..consumed);
+            self.offset_map = self
+                .offset_map
+                .take()
+                .and_then(|map| map.slice(consumed, map.utf8_len()));
+        }
+    }
+
+    fn flush_oversized_utf16_prefix(
+        &mut self,
+        state: &mut StripedEmitState,
+        delimiter: u8,
+        ctx: &ExtractContext<'_>,
+        emitter: &mut AttemptEmitter<'_>,
+    ) -> Result<bool, ExtractError> {
+        let map = self.offset_map.take();
+        let prefix_len = map.as_ref().map_or_else(
+            || self.utf8_buf.len().min(MAX_QUOTED_FIELD_BYTES),
+            |m| m.floor_utf8_boundary(MAX_QUOTED_FIELD_BYTES),
+        );
+        let _ = state.consume_rows_from(
+            &self.utf8_buf[..prefix_len],
+            0,
+            0,
+            delimiter,
+            true,
+            map.as_ref(),
+            ctx,
+            emitter,
+        )?;
+        if let Some(nl_rel) = memchr(b'\n', &self.utf8_buf[prefix_len..]) {
+            let after_nl = prefix_len + nl_rel + 1;
+            if let Some(ref m) = map {
+                let (rs, re) = m.map_utf8_span_to_raw(prefix_len, after_nl);
+                state.bytes_since_progress = state
+                    .bytes_since_progress
+                    .saturating_add(re.saturating_sub(rs));
+            }
+            self.offset_map = map;
+            self.drain_consumed(after_nl);
+            Ok(false)
+        } else {
+            if let Some(ref m) = map {
+                let (rs, re) = m.map_utf8_span_to_raw(prefix_len, self.utf8_buf.len());
+                state.bytes_since_progress = state
+                    .bytes_since_progress
+                    .saturating_add(re.saturating_sub(rs));
+            }
+            self.utf8_buf.clear();
+            self.offset_map = None;
+            Ok(true)
+        }
+    }
+}
+
+fn remap_utf8_fields_with_offset_map(fields: &mut [OwnedRecordField], map: &OffsetMap) {
+    for field in fields {
+        let is_escaped = matches!(
+            field.locator_segments.first(),
+            Some(LocatorSegment::SpreadsheetCell { sheet, .. }) if sheet == "csv"
+        );
+        if let Some(LocatorSegment::FileByteRange { start, end }) =
+            field.locator_segments.last_mut()
+        {
+            let u_start = usize::try_from(*start).unwrap_or(usize::MAX);
+            let u_end = usize::try_from(*end).unwrap_or(usize::MAX);
+            let (raw_start, raw_end) = map.map_utf8_span_to_raw(u_start, u_end);
+            *start = raw_start;
+            *end = raw_end;
+            field.offset_map = if is_escaped {
+                None
+            } else {
+                map.slice(u_start, u_end)
+            };
+        }
+    }
+}
+
+fn extract_random_access_utf16_streaming(
+    input: &mut ExtractInput<'_>,
+    ctx: &ExtractContext<'_>,
+    emitter: &mut AttemptEmitter<'_>,
+    total_len: u64,
+    bom_len: u64,
+    delimiter: u8,
+    encoding: TextEncoding,
+) -> Result<ExtractOutcome, ExtractError> {
+    let mut state = StripedEmitState::new(bom_len, TextEncoding::Utf8);
+    let mut u16_buf = Utf16CsvBuffer::new(encoding, bom_len);
+    let mut pos_abs = bom_len;
+    let mut skip_to_newline = false;
+    let mut buf = vec![0u8; SEQUENTIAL_CHUNK_BYTES];
+
+    while pos_abs < total_len {
+        ctx.check_cancelled()?;
+        let to_read = usize::try_from(
+            (total_len - pos_abs).min(u64::try_from(SEQUENTIAL_CHUNK_BYTES).unwrap_or(u64::MAX)),
+        )
+        .unwrap_or(SEQUENTIAL_CHUNK_BYTES);
+        let chunk_slice = if let Some(full_slice) = input.as_slice() {
+            let s = usize::try_from(pos_abs).unwrap_or(full_slice.len());
+            let e = s.saturating_add(to_read).min(full_slice.len());
+            &full_slice[s..e]
+        } else {
+            input.read_exact_at(pos_abs, &mut buf[..to_read])?;
+            &buf[..to_read]
+        };
+        pos_abs = pos_abs.saturating_add(u64::try_from(chunk_slice.len()).unwrap_or(u64::MAX));
+        let at_eof = pos_abs >= total_len;
+        u16_buf.push_raw(
+            chunk_slice,
+            at_eof,
+            &mut skip_to_newline,
+            &mut state.bytes_since_progress,
+        );
+
+        if u16_buf.utf8_buf.is_empty() {
+            continue;
+        }
+        let consumed = state.consume_rows_from(
+            &u16_buf.utf8_buf,
+            0,
+            0,
+            delimiter,
+            at_eof,
+            u16_buf.offset_map.as_ref(),
+            ctx,
+            emitter,
+        )?;
+        if consumed > 0 {
+            u16_buf.drain_consumed(consumed);
+        } else if !at_eof
+            && u16_buf.utf8_buf.len() > MAX_QUOTED_FIELD_BYTES + SEQUENTIAL_CHUNK_BYTES
+        {
+            skip_to_newline =
+                u16_buf.flush_oversized_utf16_prefix(&mut state, delimiter, ctx, emitter)?;
+        }
+    }
+
+    if !u16_buf.utf8_buf.is_empty() && !skip_to_newline {
+        let _ = state.consume_rows_from(
+            &u16_buf.utf8_buf,
+            0,
+            0,
+            delimiter,
+            true,
+            u16_buf.offset_map.as_ref(),
+            ctx,
+            emitter,
+        )?;
+    }
+
+    state.emit_progress_if_needed(emitter)?;
+    Ok(ExtractOutcome::Completed {
+        estimated: false,
+        encoding: Some(encoding.name().to_string()),
+    })
+}
+
 struct StripedEmitState {
     headers: Vec<String>,
+    first_row_checked: bool,
     global_row: u32,
     emitted_rows: u64,
     bytes_since_progress: u64,
@@ -1485,6 +1801,7 @@ impl StripedEmitState {
     const fn new(bom_len: u64, encoding: TextEncoding) -> Self {
         Self {
             headers: Vec::new(),
+            first_row_checked: false,
             global_row: 0,
             emitted_rows: 0,
             bytes_since_progress: 0,
@@ -1496,6 +1813,28 @@ impl StripedEmitState {
         }
     }
 
+    fn emit_parsed_row(
+        &mut self,
+        mut fields: Vec<OwnedRecordField>,
+        offset_map: Option<&OffsetMap>,
+        emitter: &mut AttemptEmitter<'_>,
+    ) -> Result<(), ExtractError> {
+        if let Some(map) = offset_map {
+            remap_utf8_fields_with_offset_map(&mut fields, map);
+        }
+        emitter.emit(ExtractEvent::RecordBatch { fields })?;
+        self.emitted_rows = self.emitted_rows.saturating_add(1);
+        self.global_row = self.global_row.saturating_add(1);
+        if self.emitted_rows % PROGRESS_ROW_INTERVAL == 0 {
+            emitter.emit(ExtractEvent::Progress {
+                scanned_bytes_delta: self.bytes_since_progress,
+                structural: Some((StructuralUnit::Rows, self.emitted_rows, None)),
+            })?;
+            self.bytes_since_progress = 0;
+        }
+        Ok(())
+    }
+
     fn consume_rows(
         &mut self,
         buf: &[u8],
@@ -1505,7 +1844,22 @@ impl StripedEmitState {
         ctx: &ExtractContext<'_>,
         emitter: &mut AttemptEmitter<'_>,
     ) -> Result<usize, ExtractError> {
-        let mut pos = 0usize;
+        self.consume_rows_from(buf, 0, base_offset, delimiter, is_eof, None, ctx, emitter)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn consume_rows_from(
+        &mut self,
+        buf: &[u8],
+        start_pos: usize,
+        base_offset: u64,
+        delimiter: u8,
+        is_eof: bool,
+        offset_map: Option<&OffsetMap>,
+        ctx: &ExtractContext<'_>,
+        emitter: &mut AttemptEmitter<'_>,
+    ) -> Result<usize, ExtractError> {
+        let mut pos = start_pos;
         loop {
             ctx.check_cancelled()?;
             match parse_single_row(
@@ -1519,27 +1873,30 @@ impl StripedEmitState {
                 self.encoding,
             ) {
                 ParseRowOutcome::Complete { next_pos, row } => {
-                    let delta = u64::try_from(next_pos.saturating_sub(pos)).unwrap_or(u64::MAX);
+                    let delta = if let Some(map) = offset_map {
+                        let (rs, re) = map.map_utf8_span_to_raw(pos, next_pos);
+                        re.saturating_sub(rs)
+                    } else {
+                        u64::try_from(next_pos.saturating_sub(pos)).unwrap_or(u64::MAX)
+                    };
                     self.bytes_since_progress = self.bytes_since_progress.saturating_add(delta);
                     pos = next_pos;
 
-                    if self.global_row == 0 && self.headers.is_empty() {
+                    if !self.first_row_checked {
                         if row.is_blank {
                             continue;
                         }
-                        self.headers = row.fields.into_iter().map(|f| f.value).collect();
-                        self.global_row = 1;
-                    } else if !row.is_blank {
-                        emitter.emit(ExtractEvent::RecordBatch { fields: row.fields })?;
-                        self.emitted_rows = self.emitted_rows.saturating_add(1);
-                        self.global_row = self.global_row.saturating_add(1);
-                        if self.emitted_rows % PROGRESS_ROW_INTERVAL == 0 {
-                            emitter.emit(ExtractEvent::Progress {
-                                scanned_bytes_delta: self.bytes_since_progress,
-                                structural: Some((StructuralUnit::Rows, self.emitted_rows, None)),
-                            })?;
-                            self.bytes_since_progress = 0;
+                        self.first_row_checked = true;
+                        let cell_strs: Vec<&str> =
+                            row.fields.iter().map(|f| f.value.as_str()).collect();
+                        if looks_like_header_row(&cell_strs) {
+                            self.headers = row.fields.into_iter().map(|f| f.value).collect();
+                            self.global_row = 1;
+                        } else {
+                            self.emit_parsed_row(row.fields, offset_map, emitter)?;
                         }
+                    } else if !row.is_blank {
+                        self.emit_parsed_row(row.fields, offset_map, emitter)?;
                     }
                 }
                 ParseRowOutcome::Incomplete { end_state } => {
@@ -1835,7 +2192,7 @@ fn process_subsequent_stripe(
     };
     let no_newline_in_stripe = speculative.prefix_end >= stripe_bytes.len() && !meta.is_last_stripe;
 
-    if quote_dist_exceeded || no_newline_in_stripe || state.headers.is_empty() {
+    if quote_dist_exceeded || no_newline_in_stripe || !state.first_row_checked {
         let mut combined = Vec::with_capacity(state.carry_bytes.len() + stripe_bytes.len());
         combined.extend_from_slice(&state.carry_bytes);
         combined.extend_from_slice(stripe_bytes);
@@ -1856,7 +2213,7 @@ fn process_subsequent_stripe(
         stitched.extend_from_slice(&state.carry_bytes);
         stitched.extend_from_slice(&stripe_bytes[..prefix_len]);
         let seam_eof = meta.is_last_stripe && prefix_len == stripe_bytes.len();
-        let headers_before = state.headers.is_empty();
+        let checked_before = state.first_row_checked;
         let consumed = state.consume_rows(
             &stitched,
             state.carry_base,
@@ -1865,7 +2222,7 @@ fn process_subsequent_stripe(
             ctx,
             emitter,
         )?;
-        if consumed != stitched.len() || headers_before != state.headers.is_empty() {
+        if consumed != stitched.len() || checked_before != state.first_row_checked {
             let mut rest =
                 Vec::with_capacity((stitched.len() - consumed) + (stripe_bytes.len() - prefix_len));
             rest.extend_from_slice(&stitched[consumed..]);
@@ -1905,6 +2262,12 @@ fn extract_speculative_striped(
             scanned_bytes_delta: bom_len,
             structural: None,
         })?;
+    }
+
+    if encoding.is_utf16() {
+        return extract_random_access_utf16_streaming(
+            input, ctx, emitter, total_len, bom_len, delimiter, encoding,
+        );
     }
 
     let stripe_ranges = build_stripe_ranges(bom_len, total_len, stripe_size);
@@ -1987,6 +2350,59 @@ fn read_stripe(input: &ExtractInput<'_>, start: u64, end: u64) -> Result<Vec<u8>
 }
 
 #[allow(clippy::too_many_arguments)]
+fn scan_fast_scan_first_row(
+    state: &mut StripedEmitState,
+    buf: &[u8],
+    base_offset: u64,
+    delimiter: u8,
+    is_eof: bool,
+    encoding: TextEncoding,
+    offset_map: Option<&OffsetMap>,
+    bom_len: u64,
+    emitter: &mut AttemptEmitter<'_>,
+) -> Result<u64, ExtractError> {
+    let mut header_pos = 0usize;
+    while let ParseRowOutcome::Complete { next_pos, row } = parse_single_row(
+        buf,
+        header_pos,
+        base_offset,
+        delimiter,
+        &state.headers,
+        0,
+        is_eof,
+        encoding,
+    ) {
+        header_pos = next_pos;
+        if !row.is_blank {
+            state.first_row_checked = true;
+            let cell_strs: Vec<&str> = row.fields.iter().map(|f| f.value.as_str()).collect();
+            let header_end_abs = if let Some(map) = offset_map {
+                map.map_utf8_span_to_raw(next_pos, next_pos).0
+            } else {
+                bom_len.saturating_add(u64::try_from(next_pos).unwrap_or(u64::MAX))
+            };
+            if looks_like_header_row(&cell_strs) {
+                state.headers = row.fields.into_iter().map(|f| f.value).collect();
+                state.global_row = 1;
+            } else {
+                let raw_delta = if offset_map.is_some() {
+                    header_end_abs.saturating_sub(bom_len)
+                } else {
+                    u64::try_from(next_pos).unwrap_or(u64::MAX)
+                };
+                state.bytes_since_progress = state.bytes_since_progress.saturating_add(raw_delta);
+                state.emit_parsed_row(row.fields, offset_map, emitter)?;
+            }
+            return Ok(header_end_abs);
+        }
+        if next_pos >= buf.len() {
+            break;
+        }
+    }
+    Ok(bom_len)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn extract_random_access_fast_scan(
     input: &mut ExtractInput<'_>,
     ctx: &ExtractContext<'_>,
@@ -2004,60 +2420,134 @@ fn extract_random_access_fast_scan(
         })?;
     }
 
-    let header_probe_len = usize::try_from(
+    let mut header_probe_len = usize::try_from(
         total_len
             .saturating_sub(bom_len)
             .min(u64::try_from(PROBE_HEAD_MAX_BYTES * 8).unwrap_or(u64::MAX)),
     )
     .unwrap_or(PROBE_HEAD_MAX_BYTES);
+    if encoding.is_utf16()
+        && bom_len + u64::try_from(header_probe_len).unwrap_or(u64::MAX) < total_len
+    {
+        header_probe_len &= !1;
+    }
     let header_buf = read_stripe(
         input,
         bom_len,
         bom_len + u64::try_from(header_probe_len).unwrap_or(u64::MAX),
     )?;
-    let mut state = StripedEmitState::new(bom_len, encoding);
-    let mut header_end_abs = bom_len;
     let header_at_eof = bom_len + u64::try_from(header_buf.len()).unwrap_or(0) >= total_len;
-    let mut header_pos = 0usize;
-    while let ParseRowOutcome::Complete { next_pos, row } = parse_single_row(
-        &header_buf,
-        header_pos,
-        bom_len,
-        delimiter,
-        &state.headers,
-        0,
-        header_at_eof,
-        encoding,
-    ) {
-        header_pos = next_pos;
-        if !row.is_blank {
-            state.headers = row.fields.into_iter().map(|f| f.value).collect();
-            state.global_row = 1;
-            header_end_abs = bom_len.saturating_add(u64::try_from(next_pos).unwrap_or(u64::MAX));
-            break;
-        }
-        if next_pos >= header_buf.len() {
-            break;
-        }
-    }
+    let (mut state, header_end_abs) = if encoding.is_utf16() {
+        let mut st = StripedEmitState::new(bom_len, TextEncoding::Utf8);
+        let (decoded_hdr, _) = decode_chunk_with_map(&header_buf, bom_len, encoding, header_at_eof);
+        let end_abs = scan_fast_scan_first_row(
+            &mut st,
+            decoded_hdr.text.as_bytes(),
+            0,
+            delimiter,
+            header_at_eof,
+            TextEncoding::Utf8,
+            Some(&decoded_hdr.offset_map),
+            bom_len,
+            emitter,
+        )?;
+        (st, end_abs)
+    } else {
+        let mut st = StripedEmitState::new(bom_len, encoding);
+        let end_abs = scan_fast_scan_first_row(
+            &mut st,
+            &header_buf,
+            bom_len,
+            delimiter,
+            header_at_eof,
+            encoding,
+            None,
+            bom_len,
+            emitter,
+        )?;
+        (st, end_abs)
+    };
 
     for win in windows {
         ctx.check_cancelled()?;
-        let start = win.start.max(header_end_abs);
-        let end = win.end.min(total_len);
-        if start >= end {
-            continue;
+        scan_fast_scan_window(
+            input,
+            &mut state,
+            win,
+            header_end_abs,
+            total_len,
+            bom_len,
+            delimiter,
+            encoding,
+            ctx,
+            emitter,
+        )?;
+    }
+    state.emit_progress_if_needed(emitter)?;
+
+    Ok(ExtractOutcome::Completed {
+        estimated: true,
+        encoding: Some(encoding.name().to_string()),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_fast_scan_window(
+    input: &mut ExtractInput<'_>,
+    state: &mut StripedEmitState,
+    win: &ByteWindow,
+    header_end_abs: u64,
+    total_len: u64,
+    bom_len: u64,
+    delimiter: u8,
+    encoding: TextEncoding,
+    ctx: &ExtractContext<'_>,
+    emitter: &mut AttemptEmitter<'_>,
+) -> Result<(), ExtractError> {
+    let mut start = win.start.max(header_end_abs);
+    let mut end = win.end.min(total_len);
+    if encoding.is_utf16() {
+        if (start.saturating_sub(bom_len) & 1) == 1 {
+            start = start.saturating_add(1);
         }
-        let slice = read_stripe(input, start, end)?;
-        let mut local_start = 0usize;
-        if win.start > header_end_abs {
-            if let Some(nl) = memchr(b'\n', &slice) {
-                local_start = nl + 1;
-            } else {
-                continue;
-            }
+        if end < total_len && (end.saturating_sub(bom_len) & 1) == 1 {
+            end = end.saturating_sub(1);
         }
-        let at_eof = end >= total_len;
+    }
+    if start >= end {
+        return Ok(());
+    }
+    let slice = read_stripe(input, start, end)?;
+    let at_eof = end >= total_len;
+    if encoding.is_utf16() {
+        let (decoded, _) = decode_chunk_with_map(&slice, start, encoding, at_eof);
+        let local_start = if win.start > header_end_abs {
+            let Some(nl) = memchr(b'\n', decoded.text.as_bytes()) else {
+                return Ok(());
+            };
+            nl + 1
+        } else {
+            0
+        };
+        let _ = state.consume_rows_from(
+            decoded.text.as_bytes(),
+            local_start,
+            0,
+            delimiter,
+            at_eof,
+            Some(&decoded.offset_map),
+            ctx,
+            emitter,
+        )?;
+    } else {
+        let local_start = if win.start > header_end_abs {
+            let Some(nl) = memchr(b'\n', &slice) else {
+                return Ok(());
+            };
+            nl + 1
+        } else {
+            0
+        };
         let _ = state.consume_rows(
             &slice[local_start..],
             start.saturating_add(u64::try_from(local_start).unwrap_or(u64::MAX)),
@@ -2066,13 +2556,8 @@ fn extract_random_access_fast_scan(
             ctx,
             emitter,
         )?;
-        state.emit_progress_if_needed(emitter)?;
     }
-
-    Ok(ExtractOutcome::Completed {
-        estimated: true,
-        encoding: Some(encoding.name().to_string()),
-    })
+    Ok(())
 }
 
 struct SequentialCsvFeed {
@@ -2173,9 +2658,8 @@ fn extract_sequential(
         })?;
     }
 
-    let delimiter = detect_delimiter(&initial[bom_len..], false);
-    let mut state = StripedEmitState::new(bom_u64, encoding);
-    state.carry_bytes = initial[bom_len..].to_vec();
+    let prefer_tsv = prefer_tsv_from_ctx(ctx);
+    let delimiter = detect_delimiter_encoded(&initial[bom_len..], encoding, !has_more, prefer_tsv);
     let mut feed = SequentialCsvFeed {
         max_bytes,
         total_read: u64::try_from(initial.len()).unwrap_or(u64::MAX),
@@ -2184,7 +2668,33 @@ fn extract_sequential(
             .is_some_and(|cap| u64::try_from(initial.len()).unwrap_or(u64::MAX) >= cap),
         skip_to_newline: false,
     };
-    drive_sequential_csv(input, delimiter, &mut state, &mut feed, ctx, emitter)?;
+
+    let mut state = if encoding.is_utf16() {
+        let mut st = StripedEmitState::new(bom_u64, TextEncoding::Utf8);
+        let mut u16_buf = Utf16CsvBuffer::new(encoding, bom_u64);
+        let initial_eof = feed.stream_eof || feed.hit_cap;
+        u16_buf.push_raw(
+            &initial[bom_len..],
+            initial_eof,
+            &mut feed.skip_to_newline,
+            &mut st.bytes_since_progress,
+        );
+        drive_sequential_utf16_csv(
+            input,
+            delimiter,
+            &mut st,
+            &mut u16_buf,
+            &mut feed,
+            ctx,
+            emitter,
+        )?;
+        st
+    } else {
+        let mut st = StripedEmitState::new(bom_u64, encoding);
+        st.carry_bytes = initial[bom_len..].to_vec();
+        drive_sequential_csv(input, delimiter, &mut st, &mut feed, ctx, emitter)?;
+        st
+    };
     state.emit_progress_if_needed(emitter)?;
 
     let estimated = max_bytes.is_some_and(|cap| {
@@ -2195,6 +2705,103 @@ fn extract_sequential(
         estimated,
         encoding: Some(encoding.name().to_string()),
     })
+}
+
+fn drive_sequential_utf16_csv(
+    input: &mut ExtractInput<'_>,
+    delimiter: u8,
+    state: &mut StripedEmitState,
+    u16_buf: &mut Utf16CsvBuffer,
+    feed: &mut SequentialCsvFeed,
+    ctx: &ExtractContext<'_>,
+    emitter: &mut AttemptEmitter<'_>,
+) -> Result<(), ExtractError> {
+    let mut read_buf = vec![0u8; SEQUENTIAL_CHUNK_BYTES];
+    let mut need_more_bytes = u16_buf.utf8_buf.is_empty();
+
+    loop {
+        ctx.check_cancelled()?;
+        if !feed.stream_eof && !feed.hit_cap && need_more_bytes {
+            let allowed = match feed.max_bytes {
+                Some(cap) => usize::try_from(
+                    (cap - feed.total_read).min(u64::try_from(read_buf.len()).unwrap_or(u64::MAX)),
+                )
+                .unwrap_or(read_buf.len()),
+                None => read_buf.len(),
+            };
+            if allowed == 0 {
+                feed.hit_cap = true;
+            } else {
+                let n = read_chunk(input, &mut read_buf[..allowed])?;
+                if n == 0 {
+                    feed.stream_eof = true;
+                } else {
+                    feed.total_read = feed
+                        .total_read
+                        .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+                    if feed.max_bytes.is_some_and(|cap| feed.total_read >= cap) {
+                        feed.hit_cap = true;
+                    }
+                    let at_end_raw = feed.stream_eof || feed.hit_cap;
+                    u16_buf.push_raw(
+                        &read_buf[..n],
+                        at_end_raw,
+                        &mut feed.skip_to_newline,
+                        &mut state.bytes_since_progress,
+                    );
+                }
+            }
+            if (feed.stream_eof || feed.hit_cap) && !u16_buf.raw_tail.is_empty() {
+                u16_buf.push_raw(
+                    &[],
+                    true,
+                    &mut feed.skip_to_newline,
+                    &mut state.bytes_since_progress,
+                );
+            }
+            if feed.skip_to_newline && !(feed.stream_eof || feed.hit_cap) {
+                need_more_bytes = true;
+                continue;
+            }
+        }
+
+        if u16_buf.utf8_buf.is_empty() {
+            if feed.stream_eof || feed.hit_cap {
+                break;
+            }
+            need_more_bytes = true;
+            continue;
+        }
+
+        let at_end = feed.stream_eof || feed.hit_cap;
+        let consumed = state.consume_rows_from(
+            &u16_buf.utf8_buf,
+            0,
+            0,
+            delimiter,
+            at_end,
+            u16_buf.offset_map.as_ref(),
+            ctx,
+            emitter,
+        )?;
+        if consumed > 0 {
+            u16_buf.drain_consumed(consumed);
+            need_more_bytes = u16_buf.utf8_buf.len() < SEQUENTIAL_CHUNK_BYTES;
+        } else if !at_end
+            && u16_buf.utf8_buf.len() > MAX_QUOTED_FIELD_BYTES + SEQUENTIAL_CHUNK_BYTES
+        {
+            feed.skip_to_newline =
+                u16_buf.flush_oversized_utf16_prefix(state, delimiter, ctx, emitter)?;
+            need_more_bytes = true;
+        } else {
+            need_more_bytes = true;
+        }
+
+        if at_end && (u16_buf.utf8_buf.is_empty() || consumed == 0) {
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn drive_sequential_csv(

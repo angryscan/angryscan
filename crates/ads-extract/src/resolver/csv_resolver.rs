@@ -11,6 +11,7 @@ use zeroize::Zeroizing;
 
 use crate::csv::{MAX_QUOTED_FIELD_BYTES, ParseRowOutcome, detect_delimiter, parse_single_row};
 use crate::source::RandomAccessSource;
+use crate::structured::looks_like_header_row;
 use crate::text::{DetectedSample, TextEncoding, detect_text_encoding};
 
 use super::verify_util::{
@@ -34,8 +35,16 @@ struct CsvHeaderInfo {
     bom_len: usize,
     bom_u64: u64,
     delimiter: u8,
+    has_headers: bool,
     headers: Vec<String>,
-    header_line: String,
+    header_line: Option<String>,
+}
+
+fn is_tsv_or_tab_file_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() >= 4
+        && (bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".tsv")
+            || bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".tab"))
 }
 
 fn read_csv_header_info(
@@ -56,30 +65,32 @@ fn read_csv_header_info(
     let (encoding, bom_len) = resolve_csv_encoding(explicit_encoding, &head, has_more)
         .map_err(|msg| Box::new(ResolveOutcome::IoError(msg)))?;
     let bom_u64 = u64::try_from(bom_len).unwrap_or(0);
-    let prefer_tsv = file_name_hint.is_some_and(|n| n.to_ascii_lowercase().ends_with(".tsv"));
+    let prefer_tsv = file_name_hint.is_some_and(is_tsv_or_tab_file_name);
     let body_head = &head[bom_len.min(head.len())..];
-    let (delimiter, headers, header_line) = if encoding.is_utf16() {
+    let (delimiter, has_headers, headers, header_line) = if encoding.is_utf16() {
         let even_len = body_head.len() & !1;
         let head_utf8 = Zeroizing::new(decode_without_bom(encoding, &body_head[..even_len]));
         let delim = detect_delimiter(head_utf8.as_bytes(), prefer_tsv);
-        let (hdrs, h_line) = parse_header_row(
+        let (has_hdr, hdrs, h_line) = parse_header_row(
             head_utf8.as_bytes(),
             0,
             delim,
             !has_more,
             TextEncoding::Utf8,
         );
-        (delim, hdrs, h_line)
+        (delim, has_hdr, hdrs, h_line)
     } else {
         let delim = detect_delimiter(body_head, prefer_tsv);
-        let (hdrs, h_line) = parse_header_row(body_head, bom_u64, delim, !has_more, encoding);
-        (delim, hdrs, h_line)
+        let (has_hdr, hdrs, h_line) =
+            parse_header_row(body_head, bom_u64, delim, !has_more, encoding);
+        (delim, has_hdr, hdrs, h_line)
     };
     Ok(CsvHeaderInfo {
         encoding,
         bom_len,
         bom_u64,
         delimiter,
+        has_headers,
         headers,
         header_line,
     })
@@ -116,8 +127,13 @@ pub(crate) fn resolve_csv_from_source(
         Err(outcome) => return *outcome,
     };
 
+    let base_quoted = MAX_QUOTED_FIELD_BYTES as u64;
     let max_span_allowed = if target.cell.is_some() {
-        (MAX_QUOTED_FIELD_BYTES as u64).saturating_add(64)
+        if hdr.encoding.is_utf16() {
+            base_quoted.saturating_mul(2).saturating_add(64)
+        } else {
+            base_quoted.saturating_add(64)
+        }
     } else {
         let m = rule.max_match_bytes() as u64;
         if hdr.encoding.is_utf16() {
@@ -140,10 +156,12 @@ pub(crate) fn resolve_csv_from_source(
             metadata: ResolvedContextMeta {
                 format: Some(String::from("csv")),
                 archive_path,
-                header_line: Some(hdr.header_line),
+                header_line: hdr.header_line,
                 row: target.cell.map(|(r, _)| r),
                 col: target.cell.map(|(_, c)| c),
-                column_name: target.cell.map(|(_, c)| col_name_for(&hdr.headers, c)),
+                column_name: target
+                    .cell
+                    .and_then(|(_, c)| hdr.has_headers.then(|| col_name_for(&hdr.headers, c))),
                 ..ResolvedContextMeta::default()
             },
         });
@@ -415,7 +433,7 @@ fn resolve_csv_flat_span(
             raw_end,
         )
     };
-    let column_name = Some(col_name_for(&hdr.headers, col_idx));
+    let column_name = hdr.has_headers.then(|| col_name_for(&hdr.headers, col_idx));
 
     let (context_window, match_range_in_window) =
         build_prefixed_context_window(&prefix_str, &matched_value, &suffix_str, radius);
@@ -430,7 +448,7 @@ fn resolve_csv_flat_span(
             column_name,
             col: Some(col_idx),
             archive_path,
-            header_line: Some(hdr.header_line.clone()),
+            header_line: hdr.header_line.clone(),
             ..ResolvedContextMeta::default()
         },
     })
@@ -510,11 +528,11 @@ fn resolve_csv_escaped_cell(
         match_range_in_window,
         metadata: ResolvedContextMeta {
             format: Some(String::from("csv")),
-            column_name: Some(col_name_for(&hdr.headers, col)),
+            column_name: hdr.has_headers.then(|| col_name_for(&hdr.headers, col)),
             row: Some(row),
             col: Some(col),
             archive_path,
-            header_line: Some(hdr.header_line.clone()),
+            header_line: hdr.header_line.clone(),
             ..ResolvedContextMeta::default()
         },
     })
@@ -545,7 +563,7 @@ fn parse_header_row(
     delimiter: u8,
     is_eof: bool,
     encoding: TextEncoding,
-) -> (Vec<String>, String) {
+) -> (bool, Vec<String>, Option<String>) {
     let mut pos = 0usize;
     while pos < body.len() {
         match parse_single_row(body, pos, base_offset, delimiter, &[], 0, is_eof, encoding) {
@@ -561,22 +579,20 @@ fn parse_header_row(
                 if raw_end > pos && body[raw_end - 1] == b'\r' {
                     raw_end -= 1;
                 }
-                let header_line = decode_without_bom(encoding, &body[pos..raw_end]);
-                let headers = row.fields.into_iter().map(|f| f.value).collect();
-                return (headers, header_line);
+                let headers: Vec<String> = row.fields.into_iter().map(|f| f.value).collect();
+                let header_strs: Vec<&str> = headers.iter().map(String::as_str).collect();
+                if looks_like_header_row(&header_strs) {
+                    let header_line = decode_without_bom(encoding, &body[pos..raw_end]);
+                    return (true, headers, Some(header_line));
+                }
+                return (false, Vec::new(), None);
             }
             ParseRowOutcome::Incomplete { .. } => {
-                let end = memchr(b'\n', &body[pos..]).map_or(body.len(), |p| pos + p);
-                let mut trimmed_end = end;
-                if trimmed_end > pos && body[trimmed_end - 1] == b'\r' {
-                    trimmed_end -= 1;
-                }
-                let header_line = decode_without_bom(encoding, &body[pos..trimmed_end]);
-                return (Vec::new(), header_line);
+                return (false, Vec::new(), None);
             }
         }
     }
-    (Vec::new(), String::new())
+    (false, Vec::new(), None)
 }
 
 fn determine_csv_col_index(

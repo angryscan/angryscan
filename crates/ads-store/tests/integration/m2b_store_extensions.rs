@@ -1130,3 +1130,113 @@ fn uri_sanitization_strips_credentials_and_preserves_file_uris_everywhere() {
     let wal_bytes = fs::read(scan_dir.join("ledger").join("wal.seg")).expect("read raw wal.seg");
     assert_no_raw_secrets(&String::from_utf8_lossy(&wal_bytes), "wal.seg");
 }
+
+#[test]
+fn store_preserves_skipped_by_reason_across_pause_resume_and_lazy_readonly() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = ScanStore::create(tmp.path(), make_config(false, Vec::new()), make_governor())
+        .expect("create store");
+    let scan_dir = store.scan_dir().to_path_buf();
+
+    {
+        let mut w = store.open_worker_writer(0).expect("open worker");
+        let mut s1 = ObjectScanSummary::new(1, "file:///enc.zip", ObjectStatus::Skipped);
+        s1.total_bytes = 100;
+        s1.skip_reason = Some(SkipReason::Encrypted);
+
+        let mut s2 = ObjectScanSummary::new(2, "file:///bad.pdf", ObjectStatus::Skipped);
+        s2.total_bytes = 200;
+        s2.skip_reason = Some(SkipReason::EscalationUnavailable {
+            format: String::from("pdf"),
+            reason: String::from("unmappable_font:/SecretFontName"),
+            suggested_plugin: Some(String::from("ads-extractor-pdfium")),
+        });
+        w.emit_batch(FindingBatch::new(Vec::new(), vec![s1, s2], Vec::new()))
+            .expect("emit epoch 0");
+        w.flush().expect("flush epoch 0");
+    }
+
+    store
+        .record_state_transition(ScanLifecycleState::Paused { epoch: 0 })
+        .expect("pause");
+    let paused_summary = store.scan_summary();
+    assert_eq!(paused_summary.skipped_objects, 2);
+    assert_eq!(
+        paused_summary.skipped_by_reason.values().sum::<u64>(),
+        paused_summary.skipped_objects
+    );
+    store.close();
+    drop(store);
+
+    // Resume in epoch 1 and add another skipped object.
+    let resumed = ScanStore::open_for_resume(&scan_dir, make_governor()).expect("open_for_resume");
+    {
+        let mut w = resumed.open_worker_writer(0).expect("open worker 1");
+        let mut s3 = ObjectScanSummary::new(3, "file:///bin.dat", ObjectStatus::Skipped);
+        s3.total_bytes = 50;
+        s3.skip_reason = Some(SkipReason::BinaryUnsupported);
+        w.emit_batch(FindingBatch::new(Vec::new(), vec![s3], Vec::new()))
+            .expect("emit epoch 1");
+        w.flush().expect("flush epoch 1");
+    }
+    let finalized = resumed.finalize().expect("finalize resumed");
+    assert_eq!(finalized.skipped_objects, 3);
+    assert_eq!(
+        finalized.skipped_by_reason.values().sum::<u64>(),
+        finalized.skipped_objects
+    );
+    assert_eq!(finalized.skipped_by_reason.get("encrypted"), Some(&1));
+    assert_eq!(
+        finalized
+            .skipped_by_reason
+            .get("escalation_unavailable:pdf:unmappable_font"),
+        Some(&1)
+    );
+    assert_eq!(
+        finalized.skipped_by_reason.get("binary_unsupported"),
+        Some(&1)
+    );
+    resumed.close();
+    drop(resumed);
+
+    let ro = ScanStore::open_readonly(&scan_dir).expect("open_readonly");
+    let ro_summary = ro.scan_summary();
+    assert_eq!(ro_summary.skipped_by_reason, finalized.skipped_by_reason);
+    assert_eq!(
+        ro_summary.skipped_by_reason.values().sum::<u64>(),
+        ro_summary.skipped_objects
+    );
+
+    // Backward-compatible serde deserialization of ScanSummary without `skipped_by_reason`.
+    let legacy_json = r#"{
+        "stats":{"discovered_total":{"count":0,"bytes":0},"selected_for_scan":{"count":0,"bytes":0},"skipped_pre_scan":{"count":0,"bytes":0},"completed_scanned":{"count":0,"bytes":0},"skipped_during_scan":{"count":0,"bytes":0},"errored_during_scan":{"count":0,"bytes":0},"discovery_finished":true},
+        "affected_objects":0,"clean_objects":0,"skipped_objects":0,"errored_objects":0,"total_occurrences":0,"plugin_faults":[],"byte_progress_ratio":1.0
+    }"#;
+    let parsed: ads_sink::ScanSummary =
+        serde_json::from_str(legacy_json).expect("legacy ScanSummary");
+    assert!(parsed.skipped_by_reason.is_empty());
+
+    // Pre-2.1 manifest without `skipped_by_reason` when `skipped_objects > 0` must fall back
+    // to WAL replay and reconstruct `skipped_by_reason`.
+    let manifest_path = scan_dir.join("index").join("manifest.json");
+    let mut manifest_val: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest_path).expect("read manifest")).expect("json");
+    if let Some(ps) = manifest_val
+        .get_mut("persisted_summary")
+        .and_then(|v| v.as_object_mut())
+    {
+        ps.remove("skipped_by_reason");
+        if let Some(ss) = ps.get_mut("scan_summary").and_then(|v| v.as_object_mut()) {
+            ss.remove("skipped_by_reason");
+        }
+    }
+    fs::write(&manifest_path, serde_json::to_vec(&manifest_val).unwrap()).expect("write legacy");
+
+    let legacy_ro = ScanStore::open_readonly(&scan_dir).expect("open_readonly legacy manifest");
+    let legacy_summary = legacy_ro.scan_summary();
+    assert_eq!(legacy_summary.skipped_objects, 3);
+    assert_eq!(
+        legacy_summary.skipped_by_reason,
+        finalized.skipped_by_reason
+    );
+}

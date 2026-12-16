@@ -35,6 +35,10 @@ use super::context::{
 use super::emitter::{
     BatchEmitter, estimate_finding_record_bytes, estimate_plugin_fault_bytes, max_batch_target,
 };
+use super::text_overlap::{
+    PendingFlushError, PendingTailState, StreamLocatorMeta, classify_chunk_meta,
+    compute_text_overlap_bytes,
+};
 use super::workers::{CpuTask, PreparedInput};
 
 pub(crate) fn process_cpu_task(
@@ -63,7 +67,7 @@ pub(crate) fn process_cpu_task(
 
             let max_batch = max_batch_target(&shared.governor);
             let emitter = BatchEmitter::new(writer, max_batch);
-            let sent_count = emitter.emit_summary(summary)?;
+            let sent_count = emitter.emit_summary(summary, shared.object_telemetry_ref())?;
             guard.finish(ObjectStatus::Errored);
             Ok((1, sent_count))
         }
@@ -312,6 +316,12 @@ fn run_extract_phase(
         .with_cpu_thread_limiter(Arc::clone(&shared.cpu_thread_limiter))
         .with_max_cpu_threads(shared.extractor_cpu_threads)
         .with_cancel_callback(&stop_cb);
+    if let Some(ext) = probe.effective_extension().or(object.extension.as_deref()) {
+        ctx = ctx.with_extension(ext);
+    }
+    if let Some(mime) = probe.mime_hint.or(object.mime_hint.as_deref()) {
+        ctx = ctx.with_mime_hint(mime);
+    }
     if let Some(handle) = active_handle.clone() {
         ctx = ctx.with_active_handle(handle);
     }
@@ -326,20 +336,37 @@ fn run_extract_phase(
         emitter: BatchEmitter::new(writer, max_batch),
         allow_midstream_flush,
         stats: ObjectScanAccum::default(),
+        root_pending_tail: PendingTailState::default(),
         child_frames: Vec::new(),
         fatal_sink_error: None,
         fatal_detect_error: None,
+        deferred_object_error: None,
     };
 
     let noop = NoopAttemptObserver;
     let observer = shared.config.attempt_observer_ref().unwrap_or(&noop);
-    let route_res = shared.registry.extract_recursive_with_observer(
+    let mut route_res = shared.registry.extract_recursive_with_observer(
         probe,
         extract_input,
         &ctx,
         &mut sink,
         observer,
     );
+    if let Some(kind) = sink.deferred_object_error {
+        sink.clear_all_pending_tails();
+        if matches!(route_res, Ok(ExtractRouteOutcome::Completed { .. })) {
+            route_res = Err(ExtractError::Aborted(kind));
+        }
+    } else if matches!(route_res, Ok(ExtractRouteOutcome::Completed { .. }))
+        && sink.fatal_sink_error.is_none()
+        && sink.fatal_detect_error.is_none()
+    {
+        if let Err(err) = sink.flush_root_pending_tail() {
+            route_res = Err(err);
+        }
+    } else {
+        sink.clear_all_pending_tails();
+    }
 
     let state = ObjectExtractState {
         pending_findings: std::mem::take(&mut sink.emitter.pending_findings),
@@ -407,6 +434,7 @@ pub(crate) fn build_completed_summary(
     (final_status, summary)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_errored_object(
     object_id: u64,
     object: DiscoveredObject,
@@ -415,9 +443,10 @@ fn emit_errored_object(
     error_message: String,
     emitter: BatchEmitter<'_>,
     guard: ActiveObjectFinishGuard<'_>,
+    shared: &PipelineShared<'_>,
 ) -> Result<(u64, u64), PipelineError> {
     let summary = build_errored_summary(object_id, object, accum, error_kind, error_message);
-    let sent_count = emitter.emit_summary(summary)?;
+    let sent_count = emitter.emit_summary(summary, shared.object_telemetry_ref())?;
     guard.finish(ObjectStatus::Errored);
     Ok((1, sent_count))
 }
@@ -466,7 +495,7 @@ fn finalize_extract_object(
                 estimated,
                 encoding,
             );
-            let sent_count = emitter.emit_summary(summary)?;
+            let sent_count = emitter.emit_summary(summary, shared.object_telemetry_ref())?;
             guard.finish(final_status);
             Ok((1, sent_count))
         }
@@ -480,7 +509,7 @@ fn finalize_extract_object(
             summary.source_fingerprint = object.source_fingerprint;
             summary.skip_reason = Some(skip_reason);
 
-            let sent_count = emitter.emit_summary(summary)?;
+            let sent_count = emitter.emit_summary(summary, shared.object_telemetry_ref())?;
             guard.finish(ObjectStatus::Skipped);
             Ok((1, sent_count))
         }
@@ -493,7 +522,7 @@ fn finalize_extract_object(
         Err(ExtractError::Cancelled)
             if !shared.is_cancelling() && watchdog.is_some_and(ObjectStallWatchdog::is_stalled) =>
         {
-            emit_stall_errored_object(object_id, object, &state.stats, emitter, guard)
+            emit_stall_errored_object(object_id, object, &state.stats, emitter, guard, shared)
         }
         Err(ExtractError::Cancelled) => Err(PipelineError::Cancelled),
         Err(ExtractError::Sink(sink_err)) => Err(PipelineError::Sink(sink_err)),
@@ -507,6 +536,7 @@ fn finalize_extract_object(
                 err.to_string(),
                 emitter,
                 guard,
+                shared,
             )
         }
     }
@@ -574,6 +604,7 @@ fn emit_stall_errored_object(
     accum: &ObjectScanAccum,
     emitter: BatchEmitter<'_>,
     guard: ActiveObjectFinishGuard<'_>,
+    shared: &PipelineShared<'_>,
 ) -> Result<(u64, u64), PipelineError> {
     let msg = format!("object {} stalled without progress", object.uri);
     emit_errored_object(
@@ -584,6 +615,7 @@ fn emit_stall_errored_object(
         msg,
         emitter,
         guard,
+        shared,
     )
 }
 
@@ -630,7 +662,9 @@ fn finalize_record_stream_completed(
     let format = record_stream_format(&object);
     let (final_status, summary) =
         build_completed_summary(object_id, object, &state.accum, format, estimated, None);
-    let sent_count = state.emitter.emit_summary(summary)?;
+    let sent_count = state
+        .emitter
+        .emit_summary(summary, state.shared.object_telemetry_ref())?;
     guard.finish(final_status);
     Ok((1, sent_count))
 }
@@ -690,6 +724,7 @@ fn process_record_stream_object(
                 &state.accum,
                 state.emitter,
                 guard,
+                shared,
             );
         }
 
@@ -713,6 +748,7 @@ fn process_record_stream_object(
                     err.to_string(),
                     state.emitter,
                     guard,
+                    shared,
                 );
             }
         };
@@ -727,6 +763,7 @@ fn process_record_stream_object(
                 &state.accum,
                 state.emitter,
                 guard,
+                shared,
             );
         }
 
@@ -761,6 +798,7 @@ fn process_record_stream_object(
                         String::from("record scan scratch limit exceeded"),
                         state.emitter,
                         guard,
+                        shared,
                     ),
                     Err(fatal) => Err(fatal),
                 };
@@ -773,6 +811,7 @@ fn process_record_stream_object(
                         &state.accum,
                         state.emitter,
                         guard,
+                        shared,
                     );
                 }
                 wd.touch();
@@ -826,7 +865,7 @@ struct ObjectExtractState {
     fatal_detect_error: Option<DetectError>,
 }
 
-struct ChildAttemptFrame {
+pub(crate) struct ChildAttemptStorage {
     max_in_memory_bytes: u64,
     pending_findings: Vec<FindingRecord>,
     pending_faults: Vec<PluginFaultSummary>,
@@ -836,7 +875,7 @@ struct ChildAttemptFrame {
     preliminary_hits: u64,
 }
 
-impl ChildAttemptFrame {
+impl ChildAttemptStorage {
     fn new(max_in_memory_bytes: u64) -> Self {
         Self {
             max_in_memory_bytes: max_in_memory_bytes.max(1),
@@ -948,33 +987,55 @@ impl ChildAttemptFrame {
     }
 }
 
-enum FindingsStageTarget<'a, 'b> {
+struct ChildAttemptFrame {
+    storage: ChildAttemptStorage,
+    pending_tail: PendingTailState,
+}
+
+impl ChildAttemptFrame {
+    fn new(max_in_memory_bytes: u64) -> Self {
+        Self {
+            storage: ChildAttemptStorage::new(max_in_memory_bytes),
+            pending_tail: PendingTailState::default(),
+        }
+    }
+
+    fn push_fault(&mut self, fault: PluginFaultSummary) -> Result<(), SinkError> {
+        self.storage.push_fault(fault)
+    }
+
+    fn push_finding(&mut self, record: FindingRecord) -> Result<(), SinkError> {
+        self.storage.push_finding(record)
+    }
+}
+
+pub(crate) enum FindingsStageTarget<'a, 'b> {
     Root {
         active_handle: Option<&'a ActiveObjectHandle>,
         stats: &'a mut ObjectScanAccum,
         emitter: &'a mut BatchEmitter<'b>,
         flush_when_full: bool,
     },
-    Child(&'a mut ChildAttemptFrame),
+    Child(&'a mut ChildAttemptStorage),
 }
 
 impl FindingsStageTarget<'_, '_> {
-    fn push_faults(&mut self, faults: Vec<PluginFaultSummary>) -> Result<(), SinkError> {
+    pub(crate) fn push_faults(&mut self, faults: Vec<PluginFaultSummary>) -> Result<(), SinkError> {
         match self {
             Self::Root { emitter, .. } => {
                 emitter.push_faults(faults);
                 Ok(())
             }
-            Self::Child(frame) => {
+            Self::Child(storage) => {
                 for fault in faults {
-                    frame.push_fault(fault)?;
+                    storage.push_fault(fault)?;
                 }
                 Ok(())
             }
         }
     }
 
-    fn add_preliminary_hits(&mut self, hits: u64) {
+    pub(crate) fn add_preliminary_hits(&mut self, hits: u64) {
         if hits == 0 {
             return;
         }
@@ -987,13 +1048,13 @@ impl FindingsStageTarget<'_, '_> {
                 active_handle: None,
                 ..
             } => {}
-            Self::Child(frame) => {
-                frame.preliminary_hits = frame.preliminary_hits.saturating_add(hits);
+            Self::Child(storage) => {
+                storage.preliminary_hits = storage.preliminary_hits.saturating_add(hits);
             }
         }
     }
 
-    fn push_finding(&mut self, record: FindingRecord) -> Result<(), SinkError> {
+    pub(crate) fn push_finding(&mut self, record: FindingRecord) -> Result<(), SinkError> {
         match self {
             Self::Root {
                 stats,
@@ -1007,7 +1068,7 @@ impl FindingsStageTarget<'_, '_> {
                 stats.record_finding(detector_id, value_hmac, severity);
                 Ok(())
             }
-            Self::Child(frame) => frame.push_finding(record),
+            Self::Child(storage) => storage.push_finding(record),
         }
     }
 }
@@ -1022,15 +1083,17 @@ struct PipelineExtractSink<'a, 'b> {
     emitter: BatchEmitter<'b>,
     allow_midstream_flush: bool,
     stats: ObjectScanAccum,
+    root_pending_tail: PendingTailState,
     child_frames: Vec<ChildAttemptFrame>,
     fatal_sink_error: Option<SinkError>,
     fatal_detect_error: Option<DetectError>,
+    deferred_object_error: Option<ErrorKind>,
 }
 
 impl<'b> PipelineExtractSink<'_, 'b> {
     fn stage_target<'s>(&'s mut self) -> FindingsStageTarget<'s, 'b> {
         if let Some(frame) = self.child_frames.last_mut() {
-            FindingsStageTarget::Child(frame)
+            FindingsStageTarget::Child(&mut frame.storage)
         } else {
             FindingsStageTarget::Root {
                 active_handle: self.active_handle.as_ref(),
@@ -1039,6 +1102,74 @@ impl<'b> PipelineExtractSink<'_, 'b> {
                 flush_when_full: self.allow_midstream_flush,
             }
         }
+    }
+
+    fn clear_all_pending_tails(&mut self) {
+        self.root_pending_tail.clear();
+        for frame in &mut self.child_frames {
+            frame.pending_tail.clear();
+        }
+    }
+
+    fn map_pending_flush_error(&mut self, err: PendingFlushError) -> ExtractError {
+        match err {
+            PendingFlushError::FatalDetect(detect_err) => {
+                self.fatal_detect_error = Some(detect_err);
+                ExtractError::Aborted(ErrorKind::PluginError)
+            }
+            PendingFlushError::QuotaDetect => ExtractError::Aborted(ErrorKind::QuotaExceeded),
+            PendingFlushError::Sink(sink_err) => {
+                self.fatal_sink_error = Some(sink_err.clone());
+                ExtractError::Sink(sink_err)
+            }
+        }
+    }
+
+    fn flush_active_pending_tail(&mut self) -> Result<(), ExtractError> {
+        let object_id = self.object_id;
+        let source_uri = self.source_uri;
+        let shared = self.shared;
+        let scratch = &mut *self.scratch;
+        let res = if let Some(frame) = self.child_frames.last_mut() {
+            let mut target = FindingsStageTarget::Child(&mut frame.storage);
+            frame
+                .pending_tail
+                .flush(object_id, source_uri, shared, scratch, &mut target)
+        } else {
+            let mut target = FindingsStageTarget::Root {
+                active_handle: self.active_handle.as_ref(),
+                stats: &mut self.stats,
+                emitter: &mut self.emitter,
+                flush_when_full: self.allow_midstream_flush,
+            };
+            self.root_pending_tail
+                .flush(object_id, source_uri, shared, scratch, &mut target)
+        };
+        res.map_err(|err| self.map_pending_flush_error(err))
+    }
+
+    fn flush_root_pending_tail(&mut self) -> Result<(), ExtractError> {
+        if self.shared.is_cancelling() || self.shared.is_pausing() {
+            self.root_pending_tail.clear();
+            return Err(ExtractError::Cancelled);
+        }
+        if self.watchdog.is_some_and(ObjectStallWatchdog::is_stalled) {
+            self.root_pending_tail.clear();
+            return Err(ExtractError::Aborted(ErrorKind::StallTimeout));
+        }
+        let object_id = self.object_id;
+        let source_uri = self.source_uri;
+        let shared = self.shared;
+        let scratch = &mut *self.scratch;
+        let mut target = FindingsStageTarget::Root {
+            active_handle: self.active_handle.as_ref(),
+            stats: &mut self.stats,
+            emitter: &mut self.emitter,
+            flush_when_full: self.allow_midstream_flush,
+        };
+        self.root_pending_tail
+            .flush(object_id, source_uri, shared, scratch, &mut target)
+            .map_err(|err| self.map_pending_flush_error(err))
     }
 
     fn handle_text_chunk(
@@ -1054,45 +1185,89 @@ impl<'b> PipelineExtractSink<'_, 'b> {
         if let Some(wd) = self.watchdog {
             wd.touch();
         }
-        let output = match scan_text_with_analyzers(
-            &self.shared.plan,
-            self.scratch,
-            text,
-            self.shared.config.scan_profile,
-            self.shared.config.custom_validator_ref(),
-            &self.shared.config.analyzer_backends,
-        ) {
-            Ok(out) => out,
-            Err(err @ DetectError::PlanMismatch { .. }) => {
-                self.fatal_detect_error = Some(err);
-                return Err(ExtractError::Aborted(ErrorKind::PluginError));
+        let curr_meta = classify_chunk_meta(text.len(), locator_segments, base_offset, offset_map);
+        if matches!(curr_meta, StreamLocatorMeta::Isolated) {
+            self.flush_active_pending_tail()?;
+            let output = match scan_text_with_analyzers(
+                &self.shared.plan,
+                self.scratch,
+                text,
+                self.shared.config.scan_profile,
+                self.shared.config.custom_validator_ref(),
+                &self.shared.config.analyzer_backends,
+            ) {
+                Ok(out) => out,
+                Err(err @ DetectError::PlanMismatch { .. }) => {
+                    self.fatal_detect_error = Some(err);
+                    return Err(ExtractError::Aborted(ErrorKind::PluginError));
+                }
+                Err(_err) => {
+                    return Err(ExtractError::Aborted(ErrorKind::QuotaExceeded));
+                }
+            };
+            let object_id = self.object_id;
+            let source_uri = self.source_uri;
+            let shared = self.shared;
+            let mut target = self.stage_target();
+            if let Err(err) = record_scan_output_for_text(
+                object_id,
+                source_uri,
+                text,
+                locator_segments,
+                base_offset,
+                offset_map,
+                output,
+                shared,
+                &mut target,
+            ) {
+                self.fatal_sink_error = Some(err.clone());
+                return Err(ExtractError::Sink(err));
             }
-            Err(_err) => {
-                return Err(ExtractError::Aborted(ErrorKind::QuotaExceeded));
-            }
-        };
+            return Ok(());
+        }
+
+        let overlap_bytes = compute_text_overlap_bytes(self.shared);
         let object_id = self.object_id;
         let source_uri = self.source_uri;
         let shared = self.shared;
-        let mut target = self.stage_target();
-        if let Err(err) = record_scan_output_for_text(
-            object_id,
-            source_uri,
-            text,
-            locator_segments,
-            base_offset,
-            offset_map,
-            output,
-            shared,
-            &mut target,
-        ) {
-            self.fatal_sink_error = Some(err.clone());
-            return Err(ExtractError::Sink(err));
-        }
-        Ok(())
+        let scratch = &mut *self.scratch;
+        let res = if let Some(frame) = self.child_frames.last_mut() {
+            let mut target = FindingsStageTarget::Child(&mut frame.storage);
+            frame.pending_tail.push_and_maybe_scan(
+                object_id,
+                source_uri,
+                text,
+                curr_meta,
+                base_offset,
+                overlap_bytes,
+                shared,
+                scratch,
+                &mut target,
+            )
+        } else {
+            let mut target = FindingsStageTarget::Root {
+                active_handle: self.active_handle.as_ref(),
+                stats: &mut self.stats,
+                emitter: &mut self.emitter,
+                flush_when_full: self.allow_midstream_flush,
+            };
+            self.root_pending_tail.push_and_maybe_scan(
+                object_id,
+                source_uri,
+                text,
+                curr_meta,
+                base_offset,
+                overlap_bytes,
+                shared,
+                scratch,
+                &mut target,
+            )
+        };
+        res.map_err(|err| self.map_pending_flush_error(err))
     }
 
     fn handle_record_batch(&mut self, fields: &[OwnedRecordField]) -> Result<(), ExtractError> {
+        self.flush_active_pending_tail()?;
         if fields.is_empty() {
             return Ok(());
         }
@@ -1144,6 +1319,16 @@ impl ExtractSink for PipelineExtractSink<'_, '_> {
         if let Some(err) = &self.fatal_sink_error {
             return Err(ExtractError::Sink(err.clone()));
         }
+        if let Some(kind) = self.deferred_object_error {
+            return Err(ExtractError::Aborted(kind));
+        }
+        if let Some(err) = &self.fatal_detect_error {
+            let kind = match err {
+                DetectError::PlanMismatch { .. } => ErrorKind::PluginError,
+                _ => ErrorKind::QuotaExceeded,
+            };
+            return Err(ExtractError::Aborted(kind));
+        }
         if self.shared.is_cancelling() || self.shared.is_pausing() {
             return Err(ExtractError::Cancelled);
         }
@@ -1156,7 +1341,10 @@ impl ExtractSink for PipelineExtractSink<'_, '_> {
                 structural,
             } => {
                 if let Some(frame) = self.child_frames.last_mut() {
-                    frame.scanned_bytes = frame.scanned_bytes.saturating_add(scanned_bytes_delta);
+                    frame.storage.scanned_bytes = frame
+                        .storage
+                        .scanned_bytes
+                        .saturating_add(scanned_bytes_delta);
                 } else {
                     self.stats.scanned_bytes =
                         self.stats.scanned_bytes.saturating_add(scanned_bytes_delta);
@@ -1181,12 +1369,14 @@ impl ExtractSink for PipelineExtractSink<'_, '_> {
                 offset_map.as_ref(),
             ),
             ExtractEvent::RecordBatch { fields } => self.handle_record_batch(&fields),
-            ExtractEvent::ChildStream { .. } => Ok(()),
+            ExtractEvent::ChildStream { .. } => self.flush_active_pending_tail(),
         }
     }
 
     fn on_discard_committed(&mut self) -> Result<(), ExtractError> {
+        self.root_pending_tail.clear();
         self.child_frames.clear();
+        self.deferred_object_error = None;
         self.emitter.clear_pending();
         self.emitter.findings_emitted = 0;
         self.stats.reset();
@@ -1198,6 +1388,18 @@ impl ExtractSink for PipelineExtractSink<'_, '_> {
     }
 
     fn begin_child_attempt(&mut self) {
+        if self.fatal_sink_error.is_none()
+            && self.fatal_detect_error.is_none()
+            && self.deferred_object_error.is_none()
+            && !self.shared.is_cancelling()
+            && !self.shared.is_pausing()
+            && let Err(err) = self.flush_active_pending_tail()
+            && self.fatal_sink_error.is_none()
+            && self.fatal_detect_error.is_none()
+        {
+            let kind = err.to_error_kind().unwrap_or(ErrorKind::QuotaExceeded);
+            self.deferred_object_error = Some(kind);
+        }
         self.child_frames
             .push(ChildAttemptFrame::new(self.emitter.max_batch_bytes));
     }
@@ -1207,18 +1409,47 @@ impl ExtractSink for PipelineExtractSink<'_, '_> {
     }
 
     fn commit_child_attempt(&mut self) {
-        let Some(frame) = self.child_frames.pop() else {
+        let Some(mut frame) = self.child_frames.pop() else {
             return;
         };
-        if self.fatal_sink_error.is_some() {
+        if self.fatal_sink_error.is_some()
+            || self.fatal_detect_error.is_some()
+            || self.deferred_object_error.is_some()
+        {
             return;
         }
+        let mut target = FindingsStageTarget::Child(&mut frame.storage);
+        if let Err(err) = frame.pending_tail.flush(
+            self.object_id,
+            self.source_uri,
+            self.shared,
+            self.scratch,
+            &mut target,
+        ) {
+            match err {
+                PendingFlushError::FatalDetect(detect_err) => {
+                    self.fatal_detect_error = Some(detect_err);
+                }
+                PendingFlushError::QuotaDetect => {
+                    self.deferred_object_error = Some(ErrorKind::QuotaExceeded);
+                }
+                PendingFlushError::Sink(sink_err) => {
+                    self.fatal_sink_error = Some(sink_err);
+                }
+            }
+            return;
+        }
+        let storage = frame.storage;
         if let Some(parent) = self.child_frames.last_mut() {
-            parent.scanned_bytes = parent.scanned_bytes.saturating_add(frame.scanned_bytes);
-            parent.preliminary_hits = parent
+            parent.storage.scanned_bytes = parent
+                .storage
+                .scanned_bytes
+                .saturating_add(storage.scanned_bytes);
+            parent.storage.preliminary_hits = parent
+                .storage
                 .preliminary_hits
-                .saturating_add(frame.preliminary_hits);
-            if let Err(err) = frame.drain_into(|item| match item {
+                .saturating_add(storage.preliminary_hits);
+            if let Err(err) = storage.drain_into(|item| match item {
                 SpilledChildItem::Fault(fault) => parent.push_fault(fault),
                 SpilledChildItem::Finding(record) => parent.push_finding(record),
             }) {
@@ -1226,16 +1457,19 @@ impl ExtractSink for PipelineExtractSink<'_, '_> {
             }
             return;
         }
-        self.stats.scanned_bytes = self.stats.scanned_bytes.saturating_add(frame.scanned_bytes);
-        if frame.preliminary_hits > 0
+        self.stats.scanned_bytes = self
+            .stats
+            .scanned_bytes
+            .saturating_add(storage.scanned_bytes);
+        if storage.preliminary_hits > 0
             && let Some(handle) = &self.active_handle
         {
-            handle.add_preliminary_hits(frame.preliminary_hits);
+            handle.add_preliminary_hits(storage.preliminary_hits);
         }
         let allow_midstream = self.allow_midstream_flush;
         let stats = &mut self.stats;
         let emitter = &mut self.emitter;
-        if let Err(err) = frame.drain_into(|item| match item {
+        if let Err(err) = storage.drain_into(|item| match item {
             SpilledChildItem::Fault(fault) => {
                 emitter.push_faults(vec![fault]);
                 Ok(())
@@ -1622,14 +1856,14 @@ mod tests {
                 .push_finding(dummy_child_finding(i, &format!("keep_{i:02}@example.com")))
                 .unwrap();
             assert!(
-                depth2_keep.pending_bytes <= max_batch_bytes,
+                depth2_keep.storage.pending_bytes <= max_batch_bytes,
                 "depth2_keep pending_bytes {} exceeded {}",
-                depth2_keep.pending_bytes,
+                depth2_keep.storage.pending_bytes,
                 max_batch_bytes
             );
         }
         assert!(
-            depth2_keep.spill.is_some(),
+            depth2_keep.storage.spill.is_some(),
             "depth2_keep must spill beyond max_batch_bytes"
         );
         depth2_keep
@@ -1642,22 +1876,23 @@ mod tests {
             .unwrap();
 
         depth2_keep
+            .storage
             .drain_into(|item| match item {
                 SpilledChildItem::Fault(fault) => depth1.push_fault(fault),
                 SpilledChildItem::Finding(record) => {
                     assert!(
-                        depth1.pending_bytes <= max_batch_bytes,
+                        depth1.storage.pending_bytes <= max_batch_bytes,
                         "depth1 pending_bytes {} exceeded {}",
-                        depth1.pending_bytes,
+                        depth1.storage.pending_bytes,
                         max_batch_bytes
                     );
                     depth1.push_finding(record)
                 }
             })
             .unwrap();
-        assert!(depth1.pending_bytes <= max_batch_bytes);
+        assert!(depth1.storage.pending_bytes <= max_batch_bytes);
         assert!(
-            depth1.spill.is_some(),
+            depth1.storage.spill.is_some(),
             "depth1 parent must also spill rather than accumulating unbounded Vec"
         );
 
@@ -1666,14 +1901,15 @@ mod tests {
             depth2_rollback
                 .push_finding(dummy_child_finding(i, &format!("stale_{i}@example.com")))
                 .unwrap();
-            assert!(depth2_rollback.pending_bytes <= max_batch_bytes);
+            assert!(depth2_rollback.storage.pending_bytes <= max_batch_bytes);
         }
-        assert!(depth2_rollback.spill.is_some());
+        assert!(depth2_rollback.storage.spill.is_some());
         drop(depth2_rollback);
 
         let mut drained_raws = Vec::new();
         let mut drained_faults = Vec::new();
         depth1
+            .storage
             .drain_into(|item| {
                 match item {
                     SpilledChildItem::Fault(fault) => drained_faults.push(fault),
@@ -1781,9 +2017,11 @@ mod tests {
             emitter: BatchEmitter::new(&mut writer, 256),
             allow_midstream_flush: true,
             stats: ObjectScanAccum::default(),
+            root_pending_tail: PendingTailState::default(),
             child_frames: Vec::new(),
             fatal_sink_error: Some(SinkError::Closed),
             fatal_detect_error: None,
+            deferred_object_error: None,
         };
 
         sink.begin_child_attempt();
@@ -1798,5 +2036,653 @@ mod tests {
         assert_eq!(sink.fatal_sink_error, Some(SinkError::Closed));
         assert_eq!(sink.stats.occurrence_count, 0);
         assert_eq!(writer.emitted_batches, 0);
+    }
+
+    fn make_test_email_plan(sig_literal: &str) -> Arc<ads_detect::DetectionPlan> {
+        use ads_detect::{DetectionPlan, PlanOptions, UserSigBoundary, UserSignature};
+        use ads_mask::MaskConfig;
+
+        let mut opts = PlanOptions::default();
+        opts.user_signatures.push(UserSignature {
+            key: String::from("test.sig"),
+            literal: String::from(sig_literal),
+            severity: Severity::High,
+            boundary_mode: UserSigBoundary::Substring,
+            case_insensitive: false,
+            mask_default: MaskConfig::redact('*'),
+        });
+        Arc::new(
+            DetectionPlan::from_sources_with_options(Vec::new(), &BTreeSet::new(), &opts).unwrap(),
+        )
+    }
+
+    fn make_test_shared(
+        cfg: &super::super::config::PipelineConfig,
+        plan: Arc<ads_detect::DetectionPlan>,
+    ) -> PipelineShared<'_> {
+        use ads_extract::ExtractorRegistry;
+        use ads_mem::{MemoryGovernor, MemoryPlan, MemoryProfile, PoolCapacities};
+        use ads_sink::TelemetryTracker;
+        use std::sync::atomic::AtomicBool;
+
+        let caps = PoolCapacities {
+            compute_scratch: 1024 * 1024,
+            chunk_slab_arena: 1024 * 1024,
+            container_state: 1024 * 1024,
+            findings_stream: 4 * 1024,
+        };
+        let mem_plan = MemoryPlan {
+            profile: MemoryProfile::Balanced,
+            host_ram_bytes: 16 * 1024 * 1024,
+            cgroup_v2_max_bytes: None,
+            effective_ceiling_bytes: 16 * 1024 * 1024,
+            total_budget_bytes: 4 * 1024 * 1024 + 4 * 1024,
+            pools: caps,
+            io_threads: 1,
+            cpu_threads: 1,
+            container_admission_slots: 2,
+        };
+        let governor = Arc::new(MemoryGovernor::from_plan(mem_plan));
+        let telemetry = Arc::new(TelemetryTracker::new());
+        let mem_sink = Arc::new(ads_sink::MemoryBackedResultSink::with_telemetry(
+            Arc::clone(&governor),
+            Arc::clone(&telemetry),
+        ));
+        PipelineShared::new(
+            cfg,
+            plan,
+            Arc::new(ExtractorRegistry::new()),
+            governor,
+            mem_sink,
+            telemetry,
+            Arc::new(AtomicBool::new(false)),
+            true,
+        )
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn commit_child_attempt_flushes_pending_tail_before_drain_and_propagates_errors() {
+        use ads_detect::{DetectionScratch, ScratchBudget};
+        use ads_sink::{FindingBatch, WorkerResultWriter};
+
+        struct RecordingWriter {
+            fail_on_emit: bool,
+            emitted: Vec<FindingRecord>,
+        }
+
+        impl WorkerResultWriter for RecordingWriter {
+            fn try_emit_batch(&mut self, batch: FindingBatch) -> Result<(), SinkError> {
+                self.emit_batch(batch)
+            }
+            fn emit_batch(&mut self, batch: FindingBatch) -> Result<(), SinkError> {
+                if self.fail_on_emit {
+                    return Err(SinkError::Io(String::from("child emit failure")));
+                }
+                self.emitted.extend(batch.findings);
+                Ok(())
+            }
+            fn flush(&mut self) -> Result<(), SinkError> {
+                Ok(())
+            }
+        }
+
+        let plan = make_test_email_plan("SECRET-CHILD-TAIL");
+        let cfg = super::super::config::PipelineConfig::default();
+        let shared = make_test_shared(&cfg, Arc::clone(&plan));
+
+        // 1. Normal commit flushes child pending_tail strictly before drain_into.
+        let mut scratch = DetectionScratch::new(&plan, ScratchBudget::default()).unwrap();
+        let mut writer = RecordingWriter {
+            fail_on_emit: false,
+            emitted: Vec::new(),
+        };
+        let mut sink = PipelineExtractSink {
+            object_id: 1,
+            source_uri: "file:///a.zip",
+            shared: &shared,
+            scratch: &mut scratch,
+            active_handle: None,
+            watchdog: None,
+            emitter: BatchEmitter::new(&mut writer, 64 * 1024),
+            allow_midstream_flush: true,
+            stats: ObjectScanAccum::default(),
+            root_pending_tail: PendingTailState::default(),
+            child_frames: Vec::new(),
+            fatal_sink_error: None,
+            fatal_detect_error: None,
+            deferred_object_error: None,
+        };
+        sink.begin_child_attempt();
+        sink.on_event(ExtractEvent::TextChunk {
+            text: "prefix SECRET-CHILD-TAIL suffix".into(),
+            locator_segments: vec![
+                LocatorSegment::ArchiveEntry {
+                    path: String::from("inner.txt"),
+                },
+                LocatorSegment::FileByteRange { start: 0, end: 31 },
+            ],
+            base_offset: Some(0),
+            encoding: Some(String::from("UTF-8")),
+            offset_map: None,
+        })
+        .unwrap();
+        assert!(
+            !sink.child_frames[0].pending_tail.is_empty(),
+            "small child chunk must stay buffered in child pending_tail until commit"
+        );
+        assert!(
+            sink.child_frames[0].storage.pending_findings.is_empty(),
+            "no findings should be staged before commit_child_attempt"
+        );
+        sink.commit_child_attempt();
+        assert!(sink.fatal_detect_error.is_none());
+        assert!(sink.fatal_sink_error.is_none());
+        assert_eq!(sink.stats.occurrence_count, 1);
+
+        // 2. DetectError::PlanMismatch during commit_child_attempt propagates to fatal_detect_error.
+        let other_plan = make_test_email_plan("OTHER-SIG");
+        let mut bad_scratch = DetectionScratch::new(&other_plan, ScratchBudget::default()).unwrap();
+        let mut writer2 = RecordingWriter {
+            fail_on_emit: false,
+            emitted: Vec::new(),
+        };
+        let mut sink2 = PipelineExtractSink {
+            object_id: 2,
+            source_uri: "file:///b.zip",
+            shared: &shared,
+            scratch: &mut bad_scratch,
+            active_handle: None,
+            watchdog: None,
+            emitter: BatchEmitter::new(&mut writer2, 64 * 1024),
+            allow_midstream_flush: true,
+            stats: ObjectScanAccum::default(),
+            root_pending_tail: PendingTailState::default(),
+            child_frames: Vec::new(),
+            fatal_sink_error: None,
+            fatal_detect_error: None,
+            deferred_object_error: None,
+        };
+        sink2.begin_child_attempt();
+        sink2
+            .on_event(ExtractEvent::TextChunk {
+                text: "SECRET-CHILD-TAIL".into(),
+                locator_segments: vec![LocatorSegment::FileByteRange { start: 0, end: 17 }],
+                base_offset: Some(0),
+                encoding: Some(String::from("UTF-8")),
+                offset_map: None,
+            })
+            .unwrap();
+        sink2.commit_child_attempt();
+        assert!(matches!(
+            sink2.fatal_detect_error,
+            Some(DetectError::PlanMismatch { .. })
+        ));
+        assert_eq!(sink2.stats.occurrence_count, 0);
+
+        // 3. SinkError during drain_into after flushing child pending_tail propagates to fatal_sink_error.
+        let mut scratch3 = DetectionScratch::new(&plan, ScratchBudget::default()).unwrap();
+        let mut writer3 = RecordingWriter {
+            fail_on_emit: true,
+            emitted: Vec::new(),
+        };
+        let mut sink3 = PipelineExtractSink {
+            object_id: 3,
+            source_uri: "file:///c.zip",
+            shared: &shared,
+            scratch: &mut scratch3,
+            active_handle: None,
+            watchdog: None,
+            emitter: BatchEmitter::new(&mut writer3, 1),
+            allow_midstream_flush: true,
+            stats: ObjectScanAccum::default(),
+            root_pending_tail: PendingTailState::default(),
+            child_frames: Vec::new(),
+            fatal_sink_error: None,
+            fatal_detect_error: None,
+            deferred_object_error: None,
+        };
+        sink3.begin_child_attempt();
+        // Push two findings (one immediate via RecordBatch or two chunks) so push_finding triggers flush_pending_batches.
+        sink3
+            .on_event(ExtractEvent::TextChunk {
+                text: "SECRET-CHILD-TAIL and SECRET-CHILD-TAIL".into(),
+                locator_segments: vec![LocatorSegment::FileByteRange { start: 0, end: 39 }],
+                base_offset: Some(0),
+                encoding: Some(String::from("UTF-8")),
+                offset_map: None,
+            })
+            .unwrap();
+        sink3.commit_child_attempt();
+        assert_eq!(
+            sink3.fatal_sink_error,
+            Some(SinkError::Io(String::from("child emit failure")))
+        );
+    }
+
+    #[test]
+    fn rollback_child_attempt_drops_child_tail_without_scanning_or_touching_root() {
+        use ads_detect::{DetectionScratch, ScratchBudget};
+        use ads_sink::{FindingBatch, WorkerResultWriter};
+
+        struct NoopWriter;
+        impl WorkerResultWriter for NoopWriter {
+            fn try_emit_batch(&mut self, _batch: FindingBatch) -> Result<(), SinkError> {
+                Ok(())
+            }
+            fn emit_batch(&mut self, _batch: FindingBatch) -> Result<(), SinkError> {
+                Ok(())
+            }
+            fn flush(&mut self) -> Result<(), SinkError> {
+                Ok(())
+            }
+        }
+
+        let plan = make_test_email_plan("ROOT-SECRET-TOKEN");
+        let cfg = super::super::config::PipelineConfig::default();
+        let shared = make_test_shared(&cfg, Arc::clone(&plan));
+        let mut scratch = DetectionScratch::new(&plan, ScratchBudget::default()).unwrap();
+        let mut writer = NoopWriter;
+        let mut sink = PipelineExtractSink {
+            object_id: 1,
+            source_uri: "file:///a.zip",
+            shared: &shared,
+            scratch: &mut scratch,
+            active_handle: None,
+            watchdog: None,
+            emitter: BatchEmitter::new(&mut writer, 64 * 1024),
+            allow_midstream_flush: true,
+            stats: ObjectScanAccum::default(),
+            root_pending_tail: PendingTailState::default(),
+            child_frames: Vec::new(),
+            fatal_sink_error: None,
+            fatal_detect_error: None,
+            deferred_object_error: None,
+        };
+
+        // Child attempt buffers a match in its pending_tail, then rolls back.
+        sink.begin_child_attempt();
+        sink.on_event(ExtractEvent::TextChunk {
+            text: "ROOT-SECRET-TOKEN".into(),
+            locator_segments: vec![LocatorSegment::FileByteRange { start: 0, end: 17 }],
+            base_offset: Some(0),
+            encoding: Some(String::from("UTF-8")),
+            offset_map: None,
+        })
+        .unwrap();
+        assert!(!sink.child_frames[0].pending_tail.is_empty());
+        sink.rollback_child_attempt();
+        assert!(sink.child_frames.is_empty());
+        assert_eq!(sink.stats.occurrence_count, 0);
+        assert_eq!(sink.emitter.pending_findings.len(), 0);
+    }
+
+    #[test]
+    fn pending_tail_overlap_clamps_512_to_8192_and_mode_b_continuity_enforces_bounds() {
+        let small_plan = make_test_email_plan("A");
+        let huge_lit = "X".repeat(12_000);
+        let huge_plan = make_test_email_plan(&huge_lit);
+
+        let cfg = super::super::config::PipelineConfig::default();
+        let small_shared = make_test_shared(&cfg, small_plan);
+        let huge_shared = make_test_shared(&cfg, huge_plan);
+
+        assert_eq!(compute_text_overlap_bytes(&small_shared), 512);
+        assert_eq!(compute_text_overlap_bytes(&huge_shared), 8192);
+
+        // Mode B HTML continuity: merges within 256 KiB, rejects > 256 KiB gap, rejects SpreadsheetCell/DocumentPage.
+        let h1 = classify_chunk_meta(
+            100,
+            &[LocatorSegment::FileByteRange {
+                start: 0,
+                end: 66_000,
+            }],
+            None,
+            None,
+        );
+        let h2 = classify_chunk_meta(
+            100,
+            &[LocatorSegment::FileByteRange {
+                start: 66_000,
+                end: 132_000,
+            }],
+            None,
+            None,
+        );
+        let h_far = classify_chunk_meta(
+            100,
+            &[LocatorSegment::FileByteRange {
+                start: 262_145,
+                end: 300_000,
+            }],
+            None,
+            None,
+        );
+        assert!(h1.is_continuous_with(&h2, None));
+        assert!(!h1.is_continuous_with(&h_far, None));
+
+        let cell_meta = classify_chunk_meta(
+            10,
+            &[
+                LocatorSegment::SpreadsheetCell {
+                    sheet: String::from("s"),
+                    row: 0,
+                    col: 0,
+                },
+                LocatorSegment::FileByteRange { start: 0, end: 10 },
+            ],
+            None,
+            None,
+        );
+        assert!(matches!(cell_meta, StreamLocatorMeta::Isolated));
+
+        // F5: Mode A without OffsetMap where trailing FileByteRange length != text_len falls back to Isolated.
+        let mismatched_mode_a = classify_chunk_meta(
+            10,
+            &[LocatorSegment::FileByteRange { start: 0, end: 25 }],
+            Some(0),
+            None,
+        );
+        assert!(matches!(mismatched_mode_a, StreamLocatorMeta::Isolated));
+
+        // F2: LogicalFileRange preserves exact 1:1 raw span narrowing when end - start == text_len.
+        let exact_html = classify_chunk_meta(
+            20,
+            &[LocatorSegment::FileByteRange {
+                start: 100,
+                end: 120,
+            }],
+            None,
+            None,
+        );
+        assert_eq!(
+            super::super::text_overlap::build_test_segments(&exact_html, 4, 12),
+            vec![LocatorSegment::FileByteRange {
+                start: 104,
+                end: 112,
+            }]
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn commit_child_attempt_quota_exceeded_marks_only_object_errored_not_fatal_detect() {
+        use ads_detect::{
+            DetectionPlan, DetectionScratch, PlanOptions, ScratchBudget, UserSigBoundary,
+            UserSignature,
+        };
+        use ads_extract::{
+            AttemptEmitter, ExtractContext, ExtractEvent, ExtractInput, ExtractOutcome,
+            ExtractorCapabilities, ExtractorRegistry, ExtractorTier, FormatExtractor, ProbeInfo,
+            ProbeMatch,
+        };
+        use ads_mask::MaskConfig;
+        use ads_mem::{MemoryGovernor, MemoryPlan, MemoryProfile, PoolCapacities};
+        use ads_sink::{FindingBatch, TelemetryTracker, WorkerResultWriter};
+        use std::sync::atomic::AtomicBool;
+
+        struct ChildQuotaZipExtractor;
+        impl FormatExtractor for ChildQuotaZipExtractor {
+            fn capabilities(&self) -> ExtractorCapabilities {
+                ExtractorCapabilities::new(
+                    "test.quota_arc",
+                    "test_quota",
+                    ExtractorTier::BuiltinStandard,
+                )
+                .with_container(true)
+            }
+            fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
+                if info.head.starts_with(b"QARC") {
+                    ProbeMatch::Magic
+                } else {
+                    ProbeMatch::None
+                }
+            }
+            fn extract(
+                &self,
+                _input: &mut ExtractInput<'_>,
+                _ctx: &ExtractContext<'_>,
+                emitter: &mut AttemptEmitter<'_>,
+            ) -> Result<ExtractOutcome, ExtractError> {
+                emitter.mark_committed()?;
+                emitter.emit(ExtractEvent::ChildStream {
+                    entry_path: String::from("inner.qchild"),
+                    data: ads_extract::ChildStreamData::Bytes(b"QCHILDpayload".to_vec()),
+                    known_len: Some(13),
+                    locator_segment: LocatorSegment::ArchiveEntry {
+                        path: String::from("inner.qchild"),
+                    },
+                })?;
+                Ok(ExtractOutcome::Completed {
+                    estimated: false,
+                    encoding: None,
+                })
+            }
+        }
+
+        struct InnerChildExtractor;
+        impl FormatExtractor for InnerChildExtractor {
+            fn capabilities(&self) -> ExtractorCapabilities {
+                ExtractorCapabilities::new(
+                    "test.quota_child",
+                    "test_qchild",
+                    ExtractorTier::BuiltinStandard,
+                )
+            }
+            fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
+                if info.head.starts_with(b"QCHILD") {
+                    ProbeMatch::Magic
+                } else {
+                    ProbeMatch::None
+                }
+            }
+            fn extract(
+                &self,
+                _input: &mut ExtractInput<'_>,
+                _ctx: &ExtractContext<'_>,
+                emitter: &mut AttemptEmitter<'_>,
+            ) -> Result<ExtractOutcome, ExtractError> {
+                emitter.mark_committed()?;
+                let big = "Q".repeat(500);
+                emitter.emit(ExtractEvent::TextChunk {
+                    text: big.into(),
+                    locator_segments: vec![LocatorSegment::FileByteRange { start: 0, end: 500 }],
+                    base_offset: Some(0),
+                    encoding: Some(String::from("UTF-8")),
+                    offset_map: None,
+                })?;
+                Ok(ExtractOutcome::Completed {
+                    estimated: false,
+                    encoding: Some(String::from("UTF-8")),
+                })
+            }
+        }
+
+        struct SummaryWriter(Vec<ObjectScanSummary>);
+        impl WorkerResultWriter for SummaryWriter {
+            fn try_emit_batch(&mut self, batch: FindingBatch) -> Result<(), SinkError> {
+                self.emit_batch(batch)
+            }
+            fn emit_batch(&mut self, batch: FindingBatch) -> Result<(), SinkError> {
+                self.0.extend(batch.object_summaries);
+                Ok(())
+            }
+            fn flush(&mut self) -> Result<(), SinkError> {
+                Ok(())
+            }
+        }
+
+        let mut opts = PlanOptions::default();
+        opts.user_signatures.push(UserSignature {
+            key: String::from("q.sig"),
+            literal: String::from("Q"),
+            severity: Severity::High,
+            boundary_mode: UserSigBoundary::Substring,
+            case_insensitive: false,
+            mask_default: MaskConfig::redact('*'),
+        });
+        let plan = Arc::new(
+            DetectionPlan::from_sources_with_options(Vec::new(), &BTreeSet::new(), &opts).unwrap(),
+        );
+        // Very tight ScratchBudget triggers ScratchLimitExceeded inside commit_child_attempt.
+        let mut scratch = DetectionScratch::new(
+            &plan,
+            ScratchBudget::new(ads_detect::ADS_SCRATCH_MIN_BYTES).unwrap(),
+        )
+        .unwrap();
+
+        let mut reg = ExtractorRegistry::new();
+        reg.register(Arc::new(ChildQuotaZipExtractor));
+        reg.register(Arc::new(InnerChildExtractor));
+
+        let caps = PoolCapacities {
+            compute_scratch: 1024 * 1024,
+            chunk_slab_arena: 1024 * 1024,
+            container_state: 1024 * 1024,
+            findings_stream: 4 * 1024,
+        };
+        let mem_plan = MemoryPlan {
+            profile: MemoryProfile::Balanced,
+            host_ram_bytes: 16 * 1024 * 1024,
+            cgroup_v2_max_bytes: None,
+            effective_ceiling_bytes: 16 * 1024 * 1024,
+            total_budget_bytes: 4 * 1024 * 1024 + 4 * 1024,
+            pools: caps,
+            io_threads: 1,
+            cpu_threads: 1,
+            container_admission_slots: 2,
+        };
+        let governor = Arc::new(MemoryGovernor::from_plan(mem_plan));
+        let telemetry = Arc::new(TelemetryTracker::new());
+        let mem_sink = Arc::new(ads_sink::MemoryBackedResultSink::with_telemetry(
+            Arc::clone(&governor),
+            Arc::clone(&telemetry),
+        ));
+        let cfg = super::super::config::PipelineConfig::default();
+        let shared = PipelineShared::new(
+            &cfg,
+            plan,
+            Arc::new(reg),
+            governor,
+            mem_sink,
+            telemetry,
+            Arc::new(AtomicBool::new(false)),
+            true,
+        );
+        let obj = DiscoveredObject {
+            uri: String::from("file:///q.qarc"),
+            source_id: String::from("fs"),
+            file_name: Some(String::from("q.qarc")),
+            extension: Some(String::from("qarc")),
+            mime_hint: None,
+            total_bytes: 4,
+            source_fingerprint: None,
+            opaque_key: String::from("q"),
+        };
+        let raw = b"QARC";
+        let head = &raw[..];
+        let mut input = ExtractInput::from_slice(raw);
+        let mut writer = SummaryWriter(Vec::new());
+        let res = run_and_finalize_extract(
+            1,
+            obj,
+            head,
+            None,
+            &mut input,
+            &shared,
+            &mut scratch,
+            &mut writer,
+            64 * 1024,
+            true,
+        );
+        assert!(
+            res.is_ok(),
+            "QuotaExceeded in child commit must not abort pipeline: {res:?}"
+        );
+        assert_eq!(writer.0.len(), 1);
+        assert_eq!(writer.0[0].status, ObjectStatus::Errored);
+        assert_eq!(writer.0[0].error_kind, Some(ErrorKind::QuotaExceeded));
+    }
+
+    #[test]
+    fn pending_meta_preserves_distinct_detectors_with_identical_span_across_core_end() {
+        use ads_detect::{
+            DetectionPlan, DetectionScratch, PlanOptions, ScratchBudget, UserSigBoundary,
+            UserSignature,
+        };
+        use ads_mask::{MaskConfig, MaskStrategy};
+        use ads_sink::{FindingBatch, WorkerResultWriter};
+
+        struct CollectFindingsWriter(Vec<FindingRecord>);
+        impl WorkerResultWriter for CollectFindingsWriter {
+            fn try_emit_batch(&mut self, batch: FindingBatch) -> Result<(), SinkError> {
+                self.emit_batch(batch)
+            }
+            fn emit_batch(&mut self, batch: FindingBatch) -> Result<(), SinkError> {
+                self.0.extend(batch.findings);
+                Ok(())
+            }
+            fn flush(&mut self) -> Result<(), SinkError> {
+                Ok(())
+            }
+        }
+
+        // Two zero-length or same-span detectors? Two UserSignatures with identical literal?
+        // Actually UserSignatures with identical literal have identical span (start, end) and different DetectorId!
+        // Note: resolve_conflicts normally picks one winner for non-zero-length overlapping spans,
+        // EXCEPT two zero-length spans or when testing retain_pending_candidate_meta directly!
+        let mut opts = PlanOptions::default();
+        opts.user_signatures.push(UserSignature {
+            key: String::from("sig.alpha"),
+            literal: String::from("SHARED-TOKEN"),
+            severity: Severity::High,
+            boundary_mode: UserSigBoundary::Substring,
+            case_insensitive: false,
+            mask_default: MaskConfig {
+                strategy: MaskStrategy::KeepFirst,
+                keep_first: 2,
+                keep_last: 0,
+                mask_char: '*',
+            },
+        });
+        opts.user_signatures.push(UserSignature {
+            key: String::from("sig.beta"),
+            literal: String::from("SHARED-TOKEN"),
+            severity: Severity::High,
+            boundary_mode: UserSigBoundary::Substring,
+            case_insensitive: false,
+            mask_default: MaskConfig::redact('#'),
+        });
+        let plan = Arc::new(
+            DetectionPlan::from_sources_with_options(Vec::new(), &BTreeSet::new(), &opts).unwrap(),
+        );
+        let cfg = super::super::config::PipelineConfig {
+            context_store_policy: ContextStorePolicy::SanitizedAllFindings { radius_chars: 16 },
+            ..Default::default()
+        };
+        let shared = make_test_shared(&cfg, Arc::clone(&plan));
+        let mut scratch = DetectionScratch::new(&plan, ScratchBudget::default()).unwrap();
+        let mut writer = CollectFindingsWriter(Vec::new());
+        let mut stats = ObjectScanAccum::default();
+        let mut emitter = BatchEmitter::new(&mut writer, 64 * 1024);
+        let mut target = FindingsStageTarget::Root {
+            active_handle: None,
+            stats: &mut stats,
+            emitter: &mut emitter,
+            flush_when_full: true,
+        };
+
+        // Simulate two zero-length surviving candidates from different detectors at the same (start, end)
+        // crossing a window shift so both are resolved from `pending_meta` on flush!
+        let mut tail = PendingTailState::default();
+        let d0 = plan.find_detector("sig.alpha").unwrap();
+        let d1 = plan.find_detector("sig.beta").unwrap();
+        tail.insert_test_pending_zero_len_pair(10, d0, d1);
+        tail.flush(1, "file:///z.txt", &shared, &mut scratch, &mut target)
+            .unwrap();
+        emitter.flush_pending_batches().unwrap();
+        assert_eq!(writer.0.len(), 2, "both zero-length findings must survive");
+        let keys: BTreeSet<&str> = writer.0.iter().map(|r| r.detector_key.as_str()).collect();
+        assert!(keys.contains("sig.alpha") && keys.contains("sig.beta"));
     }
 }

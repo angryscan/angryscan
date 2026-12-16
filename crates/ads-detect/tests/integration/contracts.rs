@@ -6,8 +6,8 @@ use ads_detect::scorer::{confidence_to_bp, score_candidate, sigmoid};
 use ads_detect::{
     ADS_SCRATCH_MIN_BYTES, DEFAULT_SCRATCH_MAX_BYTES, DetectError, DetectionPlan, DetectionScratch,
     Engine, Program, RecordField, ReferenceEngine, RustEngine, ScanProfile, Scratch, ScratchBudget,
-    WindowSlice, scan_record, scan_record_with_profile, scan_text, scan_text_striped,
-    scan_text_with_profile, scan_window_candidates,
+    WindowSlice, resolve_closed_stream_components_before, scan_record, scan_record_with_profile,
+    scan_text, scan_text_striped, scan_text_with_profile, scan_window_candidates,
 };
 use ads_mask::{MaskConfig, MaskStrategy};
 use ads_pack::{
@@ -1714,6 +1714,136 @@ fn batched_custom_validator_handles_any_of_and_accounts_scratch_budget() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
+fn batched_custom_validator_handles_all_of_and_short_circuits_on_fail() {
+    let sk = signing_key_from_byte(25);
+    let mut dicts = InMemoryDictionaryProvider::new();
+    dicts.insert_bin_table("card_bins", BinTable::from_entries(["SHT-13"]));
+
+    let det_all_of = cbor_detector(
+        "corp.allof",
+        "1.0.0",
+        r"ALL-[0-9]{6}",
+        &[],
+        None,
+        &BoundaryRule::symmetric(BoundarySpec::Alnum),
+        Normalizer::Raw,
+        &[ValidatorSpec::AllOf {
+            validators: vec![
+                ValidatorSpec::NotDegenerate,
+                ValidatorSpec::CustomValidator {
+                    plugin_id: String::from("val.allof"),
+                },
+            ],
+        }],
+        0.0,
+        0.6,
+        2.0,
+        &[],
+        &[],
+        0,
+        0,
+    );
+    let det_short_circuit = cbor_detector(
+        "corp.allof_short",
+        "1.0.0",
+        r"SHT-[0-9]{6}",
+        &[],
+        None,
+        &BoundaryRule::symmetric(BoundarySpec::Alnum),
+        Normalizer::Raw,
+        &[ValidatorSpec::AllOf {
+            validators: vec![
+                ValidatorSpec::CustomValidator {
+                    plugin_id: String::from("val.short"),
+                },
+                ValidatorSpec::BinTableLookup {
+                    dict_ref: String::from("card_bins"),
+                    prefix_lens: None,
+                },
+            ],
+        }],
+        0.0,
+        0.6,
+        2.0,
+        &[],
+        &[],
+        0,
+        0,
+    );
+    let pack = build_signed_pack(&sk, &[det_all_of, det_short_circuit], &dicts);
+    let plan = DetectionPlan::from_pack(pack, &BTreeSet::new()).unwrap();
+    let mut scratch = DetectionScratch::new(&plan, ScratchBudget::default()).unwrap();
+
+    // `corp.allof`:
+    // - ALL-135792: NotDegenerate Pass + CustomValidator Pass -> Pass (ChecksumOrCrypto)
+    // - ALL-999999: NotDegenerate Pass + CustomValidator Fail -> rejected
+    // - ALL-246810: NotDegenerate Pass + CustomValidator Unknown -> Unknown (fail-open in L1 with UNVERIFIED_PLUGIN_ERROR)
+    // `corp.allof_short` (`AllOf([CustomValidator("val.short"), BinTableLookup])`):
+    // - SHT-999999 & SHT-246810 fail BinTableLookup ("SHT-13") -> short-circuited before batching, never sent to `val.short`.
+    // - SHT-135792 passes BinTableLookup -> sent alone to `val.short` and passes.
+    let validator = RecordingBatchValidator {
+        pass_prefix: Some(b"ALL-1"),
+        fail_prefix: Some(b"ALL-9"),
+        ..Default::default()
+    };
+    let text = "ALL-135792 ALL-999999 ALL-246810 SHT-135792 SHT-999999 SHT-246810";
+    let out = scan_text(&plan, &mut scratch, text, Some(&validator)).unwrap();
+    let calls = validator.calls();
+    assert_eq!(calls.len(), 2);
+
+    let short_calls: Vec<_> = calls
+        .iter()
+        .filter(|(pid, _, _)| pid == "val.short")
+        .collect();
+    assert_eq!(short_calls.len(), 1);
+    assert_eq!(short_calls[0].2, vec![b"SHT-135792".to_vec()]);
+
+    let allof_findings: Vec<_> = out
+        .findings
+        .iter()
+        .filter(|f| f.detector_key == "corp.allof")
+        .collect();
+    assert_eq!(allof_findings.len(), 2);
+
+    let f_pass = allof_findings
+        .iter()
+        .find(|f| &text[f.start..f.end] == "ALL-135792")
+        .unwrap();
+    assert_eq!(
+        f_pass.validator_strength,
+        ValidatorStrength::ChecksumOrCrypto
+    );
+    assert_eq!(f_pass.flags, FindingFlags::EMPTY);
+
+    let f_unk = allof_findings
+        .iter()
+        .find(|f| &text[f.start..f.end] == "ALL-246810")
+        .unwrap();
+    assert_eq!(f_unk.validator_strength, ValidatorStrength::None);
+    assert_eq!(f_unk.flags, FindingFlags::UNVERIFIED_PLUGIN_ERROR);
+
+    let short_findings: Vec<_> = out
+        .findings
+        .iter()
+        .filter(|f| f.detector_key == "corp.allof_short")
+        .collect();
+    assert_eq!(short_findings.len(), 1);
+    assert_eq!(
+        &text[short_findings[0].start..short_findings[0].end],
+        "SHT-135792"
+    );
+    assert_eq!(
+        short_findings[0].validator_strength,
+        ValidatorStrength::None
+    );
+    assert_eq!(
+        short_findings[0].flags,
+        FindingFlags::UNVERIFIED_PLUGIN_ERROR
+    );
+}
+
+#[test]
 fn batched_custom_validator_accounts_deferred_buffers_in_scratch_budget() {
     use std::fmt::Write as _;
 
@@ -1763,4 +1893,518 @@ fn batched_custom_validator_accounts_deferred_buffers_in_scratch_budget() {
             ..
         }
     ));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn composite_arbitration_end_to_end_rust_reference_and_striped() {
+    let sk = signing_key_from_byte(31);
+    let mut dicts = InMemoryDictionaryProvider::new();
+    dicts.insert_bin_table("card_bins", BinTable::from_entries(["427638"]));
+
+    // 1. secret.dsn_uri (StructuralOrDictionary) vs nested pii.email (None / high confidence)
+    let dsn_det = cbor_detector(
+        "secret.dsn_uri",
+        "1.0.0",
+        r"postgres://[a-z0-9_.+-]{1,32}@[a-z0-9.-]{1,32}:[0-9]{2,5}/[a-z0-9_]{1,32}",
+        &[],
+        None,
+        &BoundaryRule::symmetric(BoundarySpec::None),
+        Normalizer::Raw,
+        &[ValidatorSpec::NotDegenerate],
+        0.0,
+        0.5,
+        2.0,
+        &[],
+        &[],
+        0,
+        0,
+    );
+    let email_det = cbor_detector(
+        "pii.email",
+        "1.0.0",
+        r"[a-z0-9_.+-]{1,32}@[a-z0-9.-]{1,32}\.[a-z]{2,6}",
+        &[],
+        None,
+        &BoundaryRule::symmetric(BoundarySpec::None),
+        Normalizer::Raw,
+        &[ValidatorSpec::NotDegenerate],
+        0.0,
+        0.5,
+        6.0, // higher confidence than dsn_det
+        &[],
+        &[],
+        0,
+        0,
+    );
+
+    // 2. secret.slack_token (StructuralOrDictionary) vs nested ru.inn.12 (ChecksumOrCrypto)
+    let slack_det = cbor_detector(
+        "secret.slack_token",
+        "1.0.0",
+        r"xoxb-[0-9]{12}-[a-zA-Z0-9]{10}",
+        &[],
+        None,
+        &BoundaryRule::symmetric(BoundarySpec::None),
+        Normalizer::Raw,
+        &[ValidatorSpec::NotDegenerate],
+        0.0,
+        0.5,
+        2.0,
+        &[],
+        &[],
+        0,
+        0,
+    );
+    let inn_det = cbor_detector(
+        "ru.inn.12",
+        "1.0.0",
+        r"\d{12}",
+        &[],
+        None,
+        &BoundaryRule::symmetric(BoundarySpec::Digit),
+        Normalizer::DigitsOnly,
+        &[ValidatorSpec::Luhn],
+        0.0,
+        0.5,
+        6.0,
+        &[],
+        &[],
+        0,
+        0,
+    );
+
+    // 3. Equal spans: aws_secret_key (40) & gcp_api_key (39) vs generic_api_key; generic_api_key vs card.pan
+    let aws_secret_det = cbor_detector(
+        "secret.aws_secret_key",
+        "1.0.0",
+        r"AWSSEC_[A-Za-z0-9]{33}",
+        &[],
+        None,
+        &BoundaryRule::symmetric(BoundarySpec::WordAscii),
+        Normalizer::Raw,
+        &[ValidatorSpec::NotDegenerate],
+        0.0,
+        0.5,
+        2.0,
+        &[],
+        &[],
+        0,
+        0,
+    );
+    let gcp_api_det = cbor_detector(
+        "secret.gcp_api_key",
+        "1.0.0",
+        r"AIza[0-9A-Za-z_-]{35}",
+        &[],
+        None,
+        &BoundaryRule::symmetric(BoundarySpec::WordAscii),
+        Normalizer::Raw,
+        &[ValidatorSpec::NotDegenerate],
+        0.0,
+        0.5,
+        2.0,
+        &[],
+        &[],
+        0,
+        0,
+    );
+    let generic_api_det = cbor_detector(
+        "secret.generic_api_key",
+        "1.0.0",
+        r"(?:AWSSEC_[A-Za-z0-9]{33}|AIza[0-9A-Za-z_-]{35}|GEN[0-9]{16}XYZ|427638[0-9]{10})",
+        &[],
+        None,
+        &BoundaryRule::symmetric(BoundarySpec::None),
+        Normalizer::Raw,
+        &[ValidatorSpec::NotDegenerate],
+        0.0,
+        0.5,
+        6.0, // higher confidence than aws/gcp
+        &[],
+        &[],
+        0,
+        0,
+    );
+
+    // 4. Composite with ValidatorStrength::None must NOT dominate nested ChecksumOrCrypto
+    let tg_none_det = cbor_detector(
+        "secret.telegram_bot_token",
+        "1.0.0",
+        r"tg-[0-9]{12}-[a-z]{6}",
+        &[],
+        None,
+        &BoundaryRule::symmetric(BoundarySpec::None),
+        Normalizer::Raw,
+        &[], // ValidatorStrength::None!
+        0.0,
+        0.5,
+        6.0,
+        &[],
+        &[],
+        0,
+        0,
+    );
+
+    // 5. External conflict C overlapping left edge of composite (card.pan overlapping "4276..." prefix of slack token)
+    let slack_ext_det = cbor_detector(
+        "secret.slack_token",
+        "1.0.0",
+        r"380012345679xoxb-[0-9]{12}-[a-zA-Z0-9]{8}",
+        &[],
+        None,
+        &BoundaryRule::symmetric(BoundarySpec::None),
+        Normalizer::Raw,
+        &[ValidatorSpec::NotDegenerate],
+        0.0,
+        0.5,
+        2.0,
+        &[],
+        &[],
+        0,
+        0,
+    );
+
+    // Pack A: cases 1..4 + 6
+    let pack_a = build_signed_pack(
+        &sk,
+        &[
+            dsn_det,
+            email_det,
+            slack_det,
+            inn_det.clone(),
+            aws_secret_det,
+            gcp_api_det,
+            generic_api_det,
+            card_detector_cbor(0, 0),
+            tg_none_det,
+        ],
+        &dicts,
+    );
+
+    let rust = RustEngine::new();
+    let reference = ReferenceEngine::new();
+    let rust_plan = rust
+        .compile_pack(Arc::clone(&pack_a), &BTreeSet::new())
+        .unwrap();
+    let ref_plan = reference.compile_pack(pack_a, &BTreeSet::new()).unwrap();
+    let mut rust_scratch = rust
+        .new_scratch(&rust_plan, ScratchBudget::default())
+        .unwrap();
+    let mut ref_scratch = reference
+        .new_scratch(&ref_plan, ScratchBudget::default())
+        .unwrap();
+
+    // Case 1: dsn_uri beats nested email
+    // Case 2: slack_token beats nested ru.inn.12 (valid Luhn 12 digits: 424242424242)
+    // Case 3a: aws_secret_key (40) beats generic_api_key (40)
+    // Case 3b: gcp_api_key (39) beats generic_api_key (39)
+    // Case 4a: generic_api_key (enclosing) loses to card.pan (4276380012345679)
+    // Case 4b: generic_api_key (equal 16) loses to card.pan (4276380012345679)
+    // Case 6: telegram_bot_token (None) loses to nested ru.inn.12 (ChecksumOrCrypto)
+    let aws_40 = format!("AWSSEC_{}", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q"); // 7 + 33 = 40
+    let gcp_39 = format!("AIza{}", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r"); // 4 + 35 = 39
+    assert_eq!(aws_40.len(), 40);
+    assert_eq!(gcp_39.len(), 39);
+
+    let text = format!(
+        "dsn=postgres://alice@db.example.org:5432/app slack=xoxb-424242424242-AbCdEf1234 \
+         aws={aws_40} gcp={gcp_39} enc=GEN4276380012345679XYZ eq=4276380012345679 tg=tg-424242424242-abcdef"
+    );
+
+    let full_rust = rust
+        .scan_text(&rust_plan, &mut rust_scratch, &text, None)
+        .unwrap();
+    let full_ref = reference
+        .scan_text(&ref_plan, &mut ref_scratch, &text, None)
+        .unwrap();
+    assert_eq!(full_rust, full_ref);
+
+    let keys: Vec<&str> = full_rust
+        .findings
+        .iter()
+        .map(|f| f.detector_key.as_str())
+        .collect();
+    assert_eq!(
+        keys,
+        vec![
+            "secret.dsn_uri",
+            "secret.slack_token",
+            "secret.aws_secret_key",
+            "secret.gcp_api_key",
+            "card.pan",
+            "card.pan",
+            "ru.inn.12",
+        ]
+    );
+
+    for stripe_size in [32usize, 64, 128] {
+        let striped_rust = rust
+            .scan_text_striped(&rust_plan, &mut rust_scratch, &text, stripe_size, None)
+            .unwrap();
+        let striped_ref = reference
+            .scan_text_striped(&ref_plan, &mut ref_scratch, &text, stripe_size, None)
+            .unwrap();
+        assert_eq!(
+            striped_rust, full_rust,
+            "rust striped mismatch at {stripe_size}"
+        );
+        assert_eq!(
+            striped_ref, full_rust,
+            "ref striped mismatch at {stripe_size}"
+        );
+    }
+
+    // Case 5: External conflict C (card.pan) overlapping left edge of composite A (secret.slack_token)
+    // without touching nested B (ru.inn.12) -> C wins, A rejected, B survives!
+    let pack_ext = build_signed_pack(
+        &sk,
+        &[slack_ext_det, inn_det, card_detector_cbor(0, 0)],
+        &dicts,
+    );
+    let rust_ext_plan = rust
+        .compile_pack(Arc::clone(&pack_ext), &BTreeSet::new())
+        .unwrap();
+    let ref_ext_plan = reference.compile_pack(pack_ext, &BTreeSet::new()).unwrap();
+    let mut rust_ext_scratch = rust
+        .new_scratch(&rust_ext_plan, ScratchBudget::default())
+        .unwrap();
+    let mut ref_ext_scratch = reference
+        .new_scratch(&ref_ext_plan, ScratchBudget::default())
+        .unwrap();
+
+    // card.pan matches [4..20) = "4276380012345679"
+    // slack_ext_det matches [8..45) = "380012345679xoxb-424242424242-AbCdEf12"
+    // ru.inn.12 matches [25..37) = "424242424242" (completely disjoint from card.pan!)
+    let ext_text = "key=4276380012345679xoxb-424242424242-AbCdEf12 end";
+    let ext_full_rust = rust
+        .scan_text(&rust_ext_plan, &mut rust_ext_scratch, ext_text, None)
+        .unwrap();
+    let ext_full_ref = reference
+        .scan_text(&ref_ext_plan, &mut ref_ext_scratch, ext_text, None)
+        .unwrap();
+    assert_eq!(ext_full_rust, ext_full_ref);
+    assert_eq!(
+        ext_full_rust
+            .findings
+            .iter()
+            .map(|f| f.detector_key.as_str())
+            .collect::<Vec<_>>(),
+        vec!["card.pan", "ru.inn.12"]
+    );
+
+    for stripe_size in [8usize, 16, 24, 32] {
+        let striped_rust = rust
+            .scan_text_striped(
+                &rust_ext_plan,
+                &mut rust_ext_scratch,
+                ext_text,
+                stripe_size,
+                None,
+            )
+            .unwrap();
+        let striped_ref = reference
+            .scan_text_striped(
+                &ref_ext_plan,
+                &mut ref_ext_scratch,
+                ext_text,
+                stripe_size,
+                None,
+            )
+            .unwrap();
+        assert_eq!(striped_rust, ext_full_rust);
+        assert_eq!(striped_ref, ext_full_rust);
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pem_4kib_striped_overlap_matches_unstriped_and_preserves_external_conflict_parity() {
+    let sk = signing_key_from_byte(32);
+    let mut dicts = InMemoryDictionaryProvider::new();
+    dicts.insert_bin_table("card_bins", BinTable::from_entries(["427638"]));
+
+    // PEM detector with max_match_bytes == 4096 (4 KiB):
+    // "-----BEGIN PRIVATE KEY-----" (27 B) + body <= 4044 B + "-----END PRIVATE KEY-----" (25 B) = 4096 B
+    let pem_det = cbor_detector(
+        "secret.pem_private_key",
+        "1.0.0",
+        r"-----BEGIN PRIVATE KEY-----[A-Za-z0-9+/=\n]{16,4044}-----END PRIVATE KEY-----",
+        &[],
+        Some(4096),
+        &BoundaryRule::symmetric(BoundarySpec::None),
+        Normalizer::Raw,
+        &[ValidatorSpec::NotDegenerate],
+        0.0,
+        0.5,
+        2.0,
+        &[],
+        &[],
+        0,
+        0,
+    );
+    let inn_det = cbor_detector(
+        "ru.inn.12",
+        "1.0.0",
+        r"\d{12}",
+        &[],
+        None,
+        &BoundaryRule::symmetric(BoundarySpec::None),
+        Normalizer::DigitsOnly,
+        &[ValidatorSpec::Luhn],
+        0.0,
+        0.5,
+        6.0,
+        &[],
+        &[],
+        0,
+        0,
+    );
+    // External card.pan overlapping the tail/boundary of a second PEM if placed adjacent,
+    // or a prefix pattern overlapping "-----BEGIN" on left edge of PEM.
+    let prefix_conflict = cbor_detector(
+        "test.pem_header_conflict",
+        "1.0.0",
+        r"HDR4276380012345679-----BEGIN ",
+        &[],
+        None,
+        &BoundaryRule::symmetric(BoundarySpec::None),
+        Normalizer::DigitsOnly,
+        &[ValidatorSpec::Luhn],
+        0.0,
+        0.5,
+        6.0,
+        &[],
+        &[],
+        0,
+        0,
+    );
+
+    let pack = build_signed_pack(&sk, &[pem_det, inn_det, prefix_conflict], &dicts);
+    let rust = RustEngine::new();
+    let reference = ReferenceEngine::new();
+    let rust_plan = rust
+        .compile_pack(Arc::clone(&pack), &BTreeSet::new())
+        .unwrap();
+    let ref_plan = reference.compile_pack(pack, &BTreeSet::new()).unwrap();
+    assert!(rust_plan.max_match_bytes() >= 4096);
+    assert!(ref_plan.max_match_bytes() >= 4096);
+
+    let mut rust_scratch = rust
+        .new_scratch(&rust_plan, ScratchBudget::default())
+        .unwrap();
+    let mut ref_scratch = reference
+        .new_scratch(&ref_plan, ScratchBudget::default())
+        .unwrap();
+
+    // Build an exact 4096-byte (4 KiB) PEM block embedding a valid 12-digit Luhn inside its middle!
+    let mut pem_4k = String::from("-----BEGIN PRIVATE KEY-----\n");
+    pem_4k.push_str(&"A".repeat(2000));
+    pem_4k.push_str("424242424242"); // nested ru.inn.12 at ~2028..2040
+    pem_4k.push_str(&"B".repeat(2031));
+    pem_4k.push_str("-----END PRIVATE KEY-----");
+    assert_eq!(pem_4k.len(), 4096);
+
+    // Block 1: standalone 4 KiB PEM crossing stripe boundaries (no external conflict) -> PEM wins, suppresses nested INN.
+    // Block 2: 4 KiB PEM whose left edge is overlapped by higher-priority prefix_conflict -> prefix_conflict wins, nested INN survives!
+    let mut text = "x".repeat(500);
+    text.push_str(&pem_4k);
+    text.push_str(&"y".repeat(600));
+    text.push_str("HDR4276380012345679");
+    text.push_str(&pem_4k);
+    text.push_str(&"z".repeat(500));
+
+    let full_rust = rust
+        .scan_text(&rust_plan, &mut rust_scratch, &text, None)
+        .unwrap();
+    let full_ref = reference
+        .scan_text(&ref_plan, &mut ref_scratch, &text, None)
+        .unwrap();
+    assert_eq!(full_rust, full_ref);
+    assert_eq!(
+        full_rust
+            .findings
+            .iter()
+            .map(|f| f.detector_key.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "secret.pem_private_key",
+            "test.pem_header_conflict",
+            "ru.inn.12",
+        ]
+    );
+
+    for stripe_size in [512usize, 1024, 2048, 4096] {
+        let striped_rust = rust
+            .scan_text_striped(&rust_plan, &mut rust_scratch, &text, stripe_size, None)
+            .unwrap();
+        let striped_ref = reference
+            .scan_text_striped(&ref_plan, &mut ref_scratch, &text, stripe_size, None)
+            .unwrap();
+        assert_eq!(
+            striped_rust, full_rust,
+            "PEM 4KiB rust striped mismatch at {stripe_size}"
+        );
+        assert_eq!(
+            striped_ref, full_rust,
+            "PEM 4KiB ref striped mismatch at {stripe_size}"
+        );
+    }
+
+    // Also verify scan_window_candidates + resolve_closed_stream_components_before parity on 4 KiB PEM
+    let windows = ads_types::split_utf8_overlap_windows(
+        text.as_bytes(),
+        1024,
+        rust_plan.max_left_ctx(),
+        rust_plan.max_match_bytes(),
+        rust_plan.max_right_ctx(),
+    );
+    assert!(
+        windows
+            .iter()
+            .filter(|w| !w.is_eof)
+            .all(|w| w.window_end - w.core_end >= 4096),
+        "non-EOF stripe overlap must be >= 4 KiB for 4 KiB PEM"
+    );
+    let mut stream_cands = Vec::new();
+    let mut stream_findings = Vec::new();
+    let win_count = windows.len();
+    for (idx, w) in windows.iter().enumerate() {
+        let out = scan_window_candidates(
+            &rust_plan,
+            &mut rust_scratch,
+            WindowSlice {
+                bytes: &text[w.window_start..w.window_end],
+                window: StreamOverlapWindow {
+                    core_start: w.core_start as u64,
+                    core_end: w.core_end as u64,
+                    window_start: w.window_start as u64,
+                    window_end: w.window_end as u64,
+                    is_bof: w.is_bof,
+                    is_eof: w.is_eof,
+                },
+            },
+            ScanProfile::Balanced,
+            None,
+        )
+        .unwrap();
+        stream_cands.extend(out.candidates);
+        let cutoff = (idx + 1 < win_count).then_some(w.core_end as u64);
+        let flushed = resolve_closed_stream_components_before(&mut stream_cands, cutoff, |id| {
+            rust_plan.detector_key(id)
+        });
+        stream_findings.extend(flushed.findings);
+    }
+    assert_eq!(stream_cands.len(), 0);
+    assert_eq!(
+        stream_findings
+            .iter()
+            .map(|f| (f.detector_key.as_str(), f.start, f.end))
+            .collect::<Vec<_>>(),
+        full_rust
+            .findings
+            .iter()
+            .map(|f| (f.detector_key.as_str(), f.start as u64, f.end as u64))
+            .collect::<Vec<_>>()
+    );
 }

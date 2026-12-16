@@ -5,5 +5,6 @@ mod m2a_m2b_compatibility;
 mod pipeline_execution;
 mod stdin_data_source;
 mod striped_giant_file;
+mod text_chunk_overlap;
 mod watchdog_pause_resume;
 mod xlsx_parallel_limits;

@@ -10,7 +10,9 @@ use quick_xml::reader::Reader as XmlReader;
 
 use crate::source::RandomAccessSource;
 use crate::structured::{JsonPathBuilder, MAX_INLINE_SCALAR_BYTES};
-use crate::xml::{is_ascii_compatible_xml_encoding, normalize_and_unescape_attr};
+use crate::xml::{
+    is_ascii_compatible_xml_encoding, is_xml_prose_leaf_name, normalize_and_unescape_attr,
+};
 
 use super::super::verify_util::CatalogRule;
 use super::{
@@ -196,28 +198,16 @@ fn scan_xml_reader_for_path<R: std::io::BufRead>(
                 }
             }
             Event::End(_) => {
-                let Some(frame) = stack.pop() else {
-                    continue;
-                };
-                let elem_path = path.current();
-                if frame.pushed_index {
-                    path.pop();
-                }
-                path.pop();
-                let trimmed = frame.text_buf.trim();
-                if !trimmed.is_empty() {
-                    let path_matches = if !frame.has_child_elements && !frame.has_attrs {
-                        path.format_with_member(&frame.local_name) == target_path
-                            || (frame.text_buf.len() > MAX_INLINE_SCALAR_BYTES
-                                && elem_path == target_path)
-                    } else {
-                        elem_path == target_path
-                    };
-                    if path_matches
-                        && best.update_from_text(trimmed, true, req, rule, master_key)?
-                    {
-                        return Ok(());
-                    }
+                if handle_xml_end_event(
+                    &mut stack,
+                    &mut path,
+                    target_path,
+                    best,
+                    req,
+                    rule,
+                    master_key,
+                )? {
+                    return Ok(());
                 }
             }
             Event::Text(t) => {
@@ -245,6 +235,44 @@ fn scan_xml_reader_for_path<R: std::io::BufRead>(
         }
     }
     Ok(())
+}
+
+fn handle_xml_end_event(
+    stack: &mut Vec<XmlVisitFrame>,
+    path: &mut JsonPathBuilder,
+    target_path: &str,
+    best: &mut BestCandidate,
+    req: &ResolveLocatorRequest<'_>,
+    rule: CatalogRule<'_>,
+    master_key: &LedgerMasterKey,
+) -> Result<bool, Box<ResolveOutcome>> {
+    let Some(frame) = stack.pop() else {
+        return Ok(false);
+    };
+    let elem_path = path.current();
+    if frame.pushed_index {
+        path.pop();
+    }
+    path.pop();
+    let trimmed = frame.text_buf.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    let is_leaf = !frame.has_child_elements && !frame.has_attrs;
+    let is_prose_leaf = is_leaf && is_xml_prose_leaf_name(&frame.local_name);
+    let path_matches = if elem_path == target_path {
+        true
+    } else if is_leaf && !is_prose_leaf {
+        path.format_with_member(&frame.local_name) == target_path
+    } else {
+        false
+    };
+    let is_cell = !is_prose_leaf && frame.text_buf.len() <= MAX_INLINE_SCALAR_BYTES;
+    if path_matches {
+        best.update_from_text(trimmed, is_cell, req, rule, master_key)
+    } else {
+        Ok(false)
+    }
 }
 
 fn decode_xml_str(

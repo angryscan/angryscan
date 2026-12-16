@@ -71,7 +71,11 @@ fn classify_csv_locator(item: &MaskItem) -> Option<CsvLocatorKind> {
 fn is_csv_or_tsv_path(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("csv") || ext.eq_ignore_ascii_case("tsv"))
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("csv")
+                || ext.eq_ignore_ascii_case("tsv")
+                || ext.eq_ignore_ascii_case("tab")
+        })
 }
 
 impl FormatRewriter for CsvFormatRewriter {
@@ -134,7 +138,7 @@ impl FormatRewriter for CsvFormatRewriter {
         let prefer_tsv = file_path
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("tsv"));
+            .is_some_and(|e| e.eq_ignore_ascii_case("tsv") || e.eq_ignore_ascii_case("tab"));
 
         TransactionalMasker::run_transactional_rewrite(
             file_path,

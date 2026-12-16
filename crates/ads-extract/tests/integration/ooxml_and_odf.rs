@@ -2850,3 +2850,176 @@ fn xlsx_concurrency_respects_profiles_max_cpu_threads_and_shared_limiter() {
     assert!(solo_limiter.peak_active_threads() <= 4);
     assert_eq!(solo_limiter.active_threads(), 0);
 }
+
+#[test]
+fn headerless_xlsx_and_ods_emit_row1_with_empty_name_and_preserve_explicit_headers() {
+    let registry = ExtractorRegistry::with_builtin_extractors();
+    let ctx = ExtractContext::new(default_governor());
+
+    // 1. Headerless XLSX (row 1 has SharedString SNILS + phone)
+    let hl_sst = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>112-233-445 95</t></si><si><t>+7 916 123 45 67</t></si><si><t>alice@example.com</t></si></sst>"#;
+    let workbook = r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+    let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#;
+    let hl_sheet = r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+        <row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>
+        <row r="2"><c r="A2" t="inlineStr"><is><t>223-344-556 12</t></is></c><c r="B2" t="s"><v>2</v></c></row>
+    </sheetData></worksheet>"#;
+    let hl_xlsx = build_zip(&[
+        ZipEntrySpec {
+            name: "[Content_Types].xml",
+            data: b"<Types/>",
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "xl/workbook.xml",
+            data: workbook.as_bytes(),
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "xl/_rels/workbook.xml.rels",
+            data: rels.as_bytes(),
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "xl/sharedStrings.xml",
+            data: hl_sst.as_bytes(),
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "xl/worksheets/sheet1.xml",
+            data: hl_sheet.as_bytes(),
+            method: 8,
+        },
+    ]);
+    let mut xlsx_sink = CapturingSink::default();
+    let mut xlsx_input = ExtractInput::from_slice(&hl_xlsx);
+    let xlsx_out = registry
+        .extract_with_escalation(
+            &ProbeInfo::new(&hl_xlsx),
+            &mut xlsx_input,
+            &ctx,
+            &mut xlsx_sink,
+        )
+        .unwrap();
+    assert!(xlsx_out.is_completed());
+    assert_eq!(xlsx_sink.records.len(), 2);
+    assert_eq!(xlsx_sink.records[0][0].name, "");
+    assert_eq!(xlsx_sink.records[0][0].value, "112-233-445 95");
+    assert_eq!(
+        xlsx_sink.records[0][0].locator_segments[1],
+        LocatorSegment::SpreadsheetCell {
+            sheet: String::from("Sheet1"),
+            row: 1,
+            col: 1,
+        }
+    );
+    assert_eq!(xlsx_sink.records[0][1].name, "");
+    assert_eq!(xlsx_sink.records[0][1].value, "+7 916 123 45 67");
+    assert_eq!(xlsx_sink.records[1][0].name, "");
+    assert_eq!(xlsx_sink.records[1][0].value, "223-344-556 12");
+
+    // 2. Explicit SharedString header regression (`CardCol`, `inn`, `email`, `col_1`, `user_id`, `фио`)
+    let hdr_sst = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>CardCol</t></si><si><t>inn</t></si><si><t>user_id</t></si><si><t>col_1</t></si><si><t>фио</t></si></sst>"#;
+    let hdr_sheet = r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+        <row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c><c r="C1" t="s"><v>2</v></c><c r="D1" t="s"><v>3</v></c><c r="E1" t="s"><v>4</v></c></row>
+        <row r="2"><c r="A2" t="inlineStr"><is><t>4111222233334444</t></is></c><c r="B2"><v>7707083893</v></c><c r="C2"><v>42</v></c><c r="D2" t="inlineStr"><is><t>val</t></is></c><c r="E2" t="inlineStr"><is><t>Иванов</t></is></c></row>
+    </sheetData></worksheet>"#;
+    let hdr_xlsx = build_zip(&[
+        ZipEntrySpec {
+            name: "[Content_Types].xml",
+            data: b"<Types/>",
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "xl/workbook.xml",
+            data: workbook.as_bytes(),
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "xl/_rels/workbook.xml.rels",
+            data: rels.as_bytes(),
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "xl/sharedStrings.xml",
+            data: hdr_sst.as_bytes(),
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "xl/worksheets/sheet1.xml",
+            data: hdr_sheet.as_bytes(),
+            method: 8,
+        },
+    ]);
+    let mut hdr_sink = CapturingSink::default();
+    let mut hdr_input = ExtractInput::from_slice(&hdr_xlsx);
+    registry
+        .extract_with_escalation(
+            &ProbeInfo::new(&hdr_xlsx),
+            &mut hdr_input,
+            &ctx,
+            &mut hdr_sink,
+        )
+        .unwrap();
+    assert_eq!(hdr_sink.records.len(), 1);
+    assert_eq!(hdr_sink.records[0][0].name, "CardCol");
+    assert_eq!(hdr_sink.records[0][1].name, "inn");
+    assert_eq!(hdr_sink.records[0][2].name, "user_id");
+    assert_eq!(hdr_sink.records[0][3].name, "col_1");
+    assert_eq!(hdr_sink.records[0][4].name, "фио");
+
+    // 3. Headerless ODS
+    let ods_content = br#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+  <office:body><office:spreadsheet>
+    <table:table table:name="NoHeader">
+      <table:table-row>
+        <table:table-cell><text:p>112-233-445 95</text:p></table:table-cell>
+        <table:table-cell><text:p>+7 916 123 45 67</text:p></table:table-cell>
+      </table:table-row>
+      <table:table-row>
+        <table:table-cell><text:p>223-344-556 12</text:p></table:table-cell>
+        <table:table-cell><text:p>bob@example.org</text:p></table:table-cell>
+      </table:table-row>
+    </table:table>
+  </office:spreadsheet></office:body>
+</office:document-content>"#;
+    let hl_ods = build_zip(&[
+        ZipEntrySpec {
+            name: "mimetype",
+            data: b"application/vnd.oasis.opendocument.spreadsheet",
+            method: 0,
+        },
+        ZipEntrySpec {
+            name: "content.xml",
+            data: ods_content,
+            method: 8,
+        },
+    ]);
+    let mut ods_sink = CapturingSink::default();
+    let mut ods_input = ExtractInput::from_slice(&hl_ods);
+    let ods_out = registry
+        .extract_with_escalation(
+            &ProbeInfo::new(&hl_ods),
+            &mut ods_input,
+            &ctx,
+            &mut ods_sink,
+        )
+        .unwrap();
+    assert!(ods_out.is_completed());
+    assert_eq!(ods_sink.records.len(), 2);
+    assert_eq!(ods_sink.records[0][0].name, "");
+    assert_eq!(ods_sink.records[0][0].value, "112-233-445 95");
+    assert_eq!(
+        ods_sink.records[0][0].locator_segments[1],
+        LocatorSegment::SpreadsheetCell {
+            sheet: String::from("NoHeader"),
+            row: 1,
+            col: 1,
+        }
+    );
+    assert_eq!(ods_sink.records[0][1].name, "");
+    assert_eq!(ods_sink.records[0][1].value, "+7 916 123 45 67");
+    assert_eq!(ods_sink.records[1][0].name, "");
+    assert_eq!(ods_sink.records[1][1].name, "");
+}

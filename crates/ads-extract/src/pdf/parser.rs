@@ -1094,15 +1094,25 @@ impl<'src, 'a> PdfDocument<'src, 'a> {
             )));
         }
         for (idx, name) in filters.iter().enumerate() {
-            if name != b"FlateDecode" && name != b"Fl" {
+            if name == b"FlateDecode" || name == b"Fl" {
+                let predictor = match decode_parms_list.get(idx).and_then(|o| o.as_ref()) {
+                    Some(parms) => self.parse_predictor_parms(parms, quota, ctx)?,
+                    None => None,
+                };
+                specs.push(StreamFilterSpec::Flate { predictor });
+            } else if name == b"ASCII85Decode" || name == b"A85" {
+                if let Some(parms) = decode_parms_list.get(idx).and_then(|o| o.as_ref())
+                    && !parms.is_empty()
+                {
+                    return Err(PdfFail::Escalate(EscalateReason::UnsupportedFilter(
+                        String::from("ASCII85Decode:DecodeParms"),
+                    )));
+                }
+                specs.push(StreamFilterSpec::Ascii85);
+            } else {
                 let label = String::from_utf8_lossy(name).into_owned();
                 return Err(PdfFail::Escalate(EscalateReason::UnsupportedFilter(label)));
             }
-            let predictor = match decode_parms_list.get(idx).and_then(|o| o.as_ref()) {
-                Some(parms) => self.parse_predictor_parms(parms, quota, ctx)?,
-                None => None,
-            };
-            specs.push(StreamFilterSpec { predictor });
         }
 
         Ok(specs)
@@ -1182,29 +1192,42 @@ impl<'src, 'a> PdfDocument<'src, 'a> {
             );
             read_all_quota_limited(&mut limited, &mut self.objstm_cache, ctx)?
         } else {
-            let zlib_dec = ZlibDecoder::new(slice_reader);
-            let mut limited = QuotaLimitedReader::new(
-                zlib_dec,
-                counter,
-                0,
-                ctx.depth,
-                Arc::clone(&quota.session),
-                quota.local_session(),
-                Arc::clone(&quota.tripwire),
-                ctx.cancel,
-                Some(io_error),
-            );
-            let mut decoded = read_all_quota_limited(&mut limited, &mut self.objstm_cache, ctx)?;
-            if let Some(first_spec) = specs.first()
-                && let Some(parms) = first_spec.predictor
-            {
+            let first_end = specs
+                .iter()
+                .position(|s| s.predictor().is_some())
+                .map_or(specs.len(), |pos| pos + 1);
+            let mut decoded = {
+                let chain = build_streaming_filter_chain(slice_reader, &specs[..first_end]);
+                let mut limited = QuotaLimitedReader::new(
+                    chain,
+                    counter,
+                    0,
+                    ctx.depth,
+                    Arc::clone(&quota.session),
+                    quota.local_session(),
+                    Arc::clone(&quota.tripwire),
+                    ctx.cancel,
+                    Some(io_error),
+                );
+                read_all_quota_limited(&mut limited, &mut self.objstm_cache, ctx)?
+            };
+            if let Some(parms) = specs[first_end - 1].predictor() {
                 decoded = apply_png_predictor(&decoded, parms, &mut self.objstm_cache, ctx)?;
             }
-            for extra in specs.iter().skip(1) {
+
+            let mut offset = first_end;
+            while offset < specs.len() {
+                let seg_end = specs[offset..]
+                    .iter()
+                    .position(|s| s.predictor().is_some())
+                    .map_or(specs.len(), |rel| offset + rel + 1);
                 let next = {
-                    let extra_dec = ZlibDecoder::new(io::Cursor::new(&*decoded));
+                    let chain = build_streaming_filter_chain(
+                        io::Cursor::new(&*decoded),
+                        &specs[offset..seg_end],
+                    );
                     let mut extra_limited = QuotaLimitedReader::new(
-                        extra_dec,
+                        chain,
                         Arc::new(AtomicU64::new(0)),
                         0,
                         ctx.depth,
@@ -1217,9 +1240,10 @@ impl<'src, 'a> PdfDocument<'src, 'a> {
                     read_all_quota_limited(&mut extra_limited, &mut self.objstm_cache, ctx)?
                 };
                 decoded = next;
-                if let Some(parms) = extra.predictor {
+                if let Some(parms) = specs[seg_end - 1].predictor() {
                     decoded = apply_png_predictor(&decoded, parms, &mut self.objstm_cache, ctx)?;
                 }
+                offset = seg_end;
             }
             decoded
         };
@@ -1313,12 +1337,224 @@ fn resolve_optional_int(
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct StreamFilterSpec {
-    pub(crate) predictor: Option<PngPredictorParms>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamFilterSpec {
+    Flate {
+        predictor: Option<PngPredictorParms>,
+    },
+    Ascii85,
 }
 
-#[derive(Debug, Clone, Copy)]
+impl StreamFilterSpec {
+    pub(crate) const fn predictor(self) -> Option<PngPredictorParms> {
+        match self {
+            Self::Flate { predictor } => predictor,
+            Self::Ascii85 => None,
+        }
+    }
+}
+
+/// Composes a streaming PDF filter chain (`Ascii85Decoder`, `ZlibDecoder`) directly over
+/// `reader` without intermediate `LeasedBytes` buffering.
+pub(crate) fn build_streaming_filter_chain<'r, R: Read + 'r>(
+    reader: R,
+    specs: &[StreamFilterSpec],
+) -> Box<dyn Read + 'r> {
+    let mut current: Box<dyn Read + 'r> = Box::new(reader);
+    for spec in specs {
+        current = match spec {
+            StreamFilterSpec::Ascii85 => Box::new(Ascii85Decoder::new(current)),
+            StreamFilterSpec::Flate { .. } => Box::new(ZlibDecoder::new(current)),
+        };
+    }
+    current
+}
+
+/// Streaming pure-Rust PDF `/ASCII85Decode` (`A85`) decoder implementing [`io::Read`].
+pub(crate) struct Ascii85Decoder<R> {
+    inner: R,
+    in_buf: [u8; 4096],
+    in_pos: usize,
+    in_len: usize,
+    out_buf: [u8; 4],
+    out_pos: usize,
+    out_len: usize,
+    group: [u8; 5],
+    group_len: usize,
+    saw_tilde: bool,
+    eod: bool,
+}
+
+impl<R> Ascii85Decoder<R> {
+    pub(crate) const fn new(inner: R) -> Self {
+        Self {
+            inner,
+            in_buf: [0u8; 4096],
+            in_pos: 0,
+            in_len: 0,
+            out_buf: [0u8; 4],
+            out_pos: 0,
+            out_len: 0,
+            group: [0u8; 5],
+            group_len: 0,
+            saw_tilde: false,
+            eod: false,
+        }
+    }
+
+    fn finish_group(&mut self) -> io::Result<()> {
+        match self.group_len {
+            0 => Ok(()),
+            1 => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid 1-byte trailing ASCII85 group",
+            )),
+            n @ 2..=4 => {
+                for slot in &mut self.group[n..] {
+                    *slot = 84;
+                }
+                let val = decode_ascii85_tuple(self.group)?;
+                let bytes = val.to_be_bytes();
+                let emit_len = n - 1;
+                self.out_buf[..emit_len].copy_from_slice(&bytes[..emit_len]);
+                self.out_pos = 0;
+                self.out_len = emit_len;
+                self.group_len = 0;
+                Ok(())
+            }
+            _ => unreachable!(),
+        }
+    }
+    fn emit_four_bytes(&mut self, bytes: [u8; 4], buf: &mut [u8], written: &mut usize) -> bool {
+        if buf.len() - *written >= 4 {
+            buf[*written..*written + 4].copy_from_slice(&bytes);
+            *written += 4;
+            *written < buf.len()
+        } else {
+            self.out_buf = bytes;
+            self.out_pos = 0;
+            self.out_len = 4;
+            false
+        }
+    }
+
+    fn process_buffered_input(&mut self, buf: &mut [u8], written: &mut usize) -> io::Result<()> {
+        while self.in_pos < self.in_len {
+            let b = self.in_buf[self.in_pos];
+            self.in_pos += 1;
+
+            if self.saw_tilde {
+                if b == b'>' {
+                    self.saw_tilde = false;
+                    self.finish_group()?;
+                    self.eod = true;
+                    break;
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid ASCII85 EOD sequence",
+                ));
+            }
+            if is_pdf_ws(b) {
+                continue;
+            }
+            if b == b'~' {
+                self.saw_tilde = true;
+                continue;
+            }
+            if b == b'z' {
+                if self.group_len != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unexpected 'z' inside ASCII85 group",
+                    ));
+                }
+                if !self.emit_four_bytes([0u8; 4], buf, written) {
+                    break;
+                }
+                continue;
+            }
+            if (b'!'..=b'u').contains(&b) {
+                self.group[self.group_len] = b - b'!';
+                self.group_len += 1;
+                if self.group_len == 5 {
+                    let decoded = decode_ascii85_tuple(self.group)?.to_be_bytes();
+                    self.group_len = 0;
+                    if !self.emit_four_bytes(decoded, buf, written) {
+                        break;
+                    }
+                }
+                continue;
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid ASCII85 byte: 0x{b:02X}"),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn decode_ascii85_tuple(g: [u8; 5]) -> io::Result<u32> {
+    let val = u64::from(g[0]) * 52_200_625
+        + u64::from(g[1]) * 614_125
+        + u64::from(g[2]) * 7_225
+        + u64::from(g[3]) * 85
+        + u64::from(g[4]);
+    u32::try_from(val)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ASCII85 group overflow"))
+}
+
+impl<R: Read> Read for Ascii85Decoder<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut written = 0usize;
+        while written < buf.len() {
+            if self.out_pos < self.out_len {
+                let avail = self.out_len - self.out_pos;
+                let n = avail.min(buf.len() - written);
+                buf[written..written + n]
+                    .copy_from_slice(&self.out_buf[self.out_pos..self.out_pos + n]);
+                self.out_pos += n;
+                written += n;
+                continue;
+            }
+            if self.eod {
+                break;
+            }
+            if self.in_pos >= self.in_len {
+                if written > 0 {
+                    break;
+                }
+                match self.inner.read(&mut self.in_buf) {
+                    Ok(0) => {
+                        if self.saw_tilde {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "truncated ASCII85 EOD marker",
+                            ));
+                        }
+                        self.finish_group()?;
+                        self.eod = true;
+                        continue;
+                    }
+                    Ok(n) => {
+                        self.in_pos = 0;
+                        self.in_len = n;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(err),
+                }
+            }
+            self.process_buffered_input(buf, &mut written)?;
+        }
+        Ok(written)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PngPredictorParms {
     pub(crate) columns: usize,
     pub(crate) colors: usize,
@@ -2222,5 +2458,48 @@ mod tests {
 
         drop(cache);
         assert_eq!(gov.pool_stats(PoolKind::ContainerState).used_bytes, 0);
+    }
+
+    #[test]
+    fn ascii85_decoder_handles_eod_z_whitespace_tails_and_errors() {
+        let decode = |input: &[u8]| -> io::Result<Vec<u8>> {
+            let mut dec = Ascii85Decoder::new(io::Cursor::new(input));
+            let mut out = Vec::new();
+            dec.read_to_end(&mut out)?;
+            Ok(out)
+        };
+
+        assert_eq!(decode(b"~>").unwrap(), b"");
+        assert_eq!(decode(b" \t\r\n\x0C\0~>trailing_ignored").unwrap(), b"");
+        assert_eq!(decode(b"z~>").unwrap(), &[0, 0, 0, 0]);
+        assert_eq!(decode(b"5l~>").unwrap(), b"A");
+        assert_eq!(decode(b"5sd~>").unwrap(), b"AB");
+        assert_eq!(decode(b"5sdp~>").unwrap(), b"ABC");
+        assert_eq!(decode(b"5sdq,~>").unwrap(), b"ABCD");
+        assert_eq!(decode(b"5\ns\td q , z 5 l ~>").unwrap(), b"ABCD\0\0\0\0A");
+
+        // 1-byte read buffer checks out_buf buffering across small reads
+        let mut small_dec = Ascii85Decoder::new(io::Cursor::new(b"5sdq,z~>"));
+        let mut small_out = Vec::new();
+        let mut one = [0u8; 1];
+        loop {
+            let n = small_dec.read(&mut one).unwrap();
+            if n == 0 {
+                break;
+            }
+            small_out.push(one[0]);
+        }
+        assert_eq!(small_out, b"ABCD\0\0\0\0");
+
+        // Error cases
+        assert!(decode(b"a~>").is_err(), "1-char tail must fail");
+        assert!(decode(b"az~>").is_err(), "'z' inside group must fail");
+        assert!(
+            decode(b"s8W-\"~>").is_err(),
+            "> u32::MAX overflow must fail"
+        );
+        assert!(decode(b"5sdq,v~>").is_err(), "invalid char 'v' must fail");
+        assert!(decode(b"5sdq,~").is_err(), "truncated '~' must fail");
+        assert!(decode(b"5sdq,~x").is_err(), "'~' without '>' must fail");
     }
 }

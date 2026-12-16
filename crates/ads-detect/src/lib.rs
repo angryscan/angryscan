@@ -14,17 +14,20 @@ mod text;
 
 pub use ads_validate::CustomValidator;
 pub use contracts::{
-    AnalyzerBackend, AnalyzerOutput, CandidateBackend, CandidateProgram, CandidateRule,
-    CandidateScratch, CandidateSpan, CompiledUserRegex, Engine, ExternalSpanSignal, Finding,
-    FlushedStreamComponents, PlanOptions, Program, RecordField, ScanOutput, ScanProfile,
-    ScanWindowContext, Scratch, StreamFinding, UserRegexRule, UserSigBoundary, UserSignature,
-    WindowScanOutput, WindowSlice,
+    AnalyzerBackend, AnalyzerOutput, CalibrationCandidate, CandidateBackend, CandidateProgram,
+    CandidateRule, CandidateScanOutput, CandidateScratch, CandidateSpan, CompiledUserRegex, Engine,
+    ExternalSpanSignal, Finding, FlushedStreamComponents, PlanOptions, Program, RecordField,
+    ScanOutput, ScanProfile, ScanWindowContext, Scratch, StreamFinding, USER_RULE_RAW_LOGIT,
+    UserRegexRule, UserSigBoundary, UserSignature, WindowScanOutput, WindowSlice,
 };
 pub use error::{ADS_SCRATCH_MIN_BYTES, DEFAULT_SCRATCH_MAX_BYTES, DetectError, ScratchBudget};
 pub use plan::{
-    DetectionPlan, DetectionScratch, RustEngine, scan_record, scan_record_with_analyzers,
-    scan_record_with_profile, scan_record_with_signals, scan_text, scan_text_striped,
-    scan_text_striped_with_analyzers, scan_text_striped_with_profile, scan_text_with_analyzers,
+    DetectionPlan, DetectionScratch, RustEngine, scan_record,
+    scan_record_candidates_with_analyzers, scan_record_candidates_with_signals,
+    scan_record_with_analyzers, scan_record_with_candidates, scan_record_with_profile,
+    scan_record_with_signals, scan_text, scan_text_candidates_with_analyzers,
+    scan_text_candidates_with_signals, scan_text_striped, scan_text_striped_with_analyzers,
+    scan_text_striped_with_profile, scan_text_with_analyzers, scan_text_with_candidates,
     scan_text_with_profile, scan_text_with_signals, scan_window_candidates,
     scan_window_candidates_with_analyzers,
 };

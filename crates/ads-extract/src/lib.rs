@@ -60,6 +60,7 @@ pub use source::{
     DEFAULT_SEQUENTIAL_REPLAY_CAP, ExtractInput, PROBE_HEAD_MAX_BYTES, ProbeInfo,
     RandomAccessSource,
 };
+pub use structured::looks_like_header_row;
 pub use text::{
     DecodedTextChunk, DetectedSample, OffsetMap, TEXT_CHUNK_BYTES, TextEncoding, TextExtractor,
     UTF8_BAD_BYTE_MARKER, decode_chunk_with_map, decode_slice_with_map, detect_text_encoding,

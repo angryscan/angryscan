@@ -1,5 +1,6 @@
 //! Deterministic format extractor registry, candidate ranking, and tiered escalation runner.
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -528,8 +529,10 @@ impl ExtractorRegistry {
             None
         };
 
+        let effective_ctx = enrich_context_from_probe(ctx, info);
+
         for candidate in &chain {
-            ctx.check_cancelled()?;
+            effective_ctx.check_cancelled()?;
 
             if !observer.before_attempt(&candidate.capabilities) {
                 continue;
@@ -544,7 +547,9 @@ impl ExtractorRegistry {
             attempted_any = true;
 
             let mut emitter = AttemptEmitter::new(sink, root_active_handle.clone());
-            let result = candidate.extractor.extract(input, ctx, &mut emitter);
+            let result = candidate
+                .extractor
+                .extract(input, &effective_ctx, &mut emitter);
 
             match result {
                 Ok(ExtractOutcome::Completed {
@@ -604,6 +609,25 @@ impl ExtractorRegistry {
             },
         ))
     }
+}
+
+fn enrich_context_from_probe<'a, 'c>(
+    ctx: &'a ExtractContext<'c>,
+    info: &ProbeInfo<'_>,
+) -> Cow<'a, ExtractContext<'c>> {
+    let need_ext = ctx.extension.is_none() && info.effective_extension().is_some();
+    let need_mime = ctx.mime_hint.is_none() && info.mime_hint.is_some();
+    if !need_ext && !need_mime {
+        return Cow::Borrowed(ctx);
+    }
+    let mut cloned = ctx.clone();
+    if need_ext && let Some(ext) = info.effective_extension() {
+        cloned = cloned.with_extension(ext);
+    }
+    if need_mime && let Some(mime) = info.mime_hint {
+        cloned = cloned.with_mime_hint(mime);
+    }
+    Cow::Owned(cloned)
 }
 
 impl fmt::Debug for ExtractorRegistry {

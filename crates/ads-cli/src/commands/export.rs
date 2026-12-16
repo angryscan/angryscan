@@ -35,6 +35,7 @@ impl From<ExportGroupByArg> for ExportGroupBy {
 
 /// Arguments for `angryscan export`.
 #[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ExportArgs {
     /// Scan ULID identifier to export.
     #[arg(value_name = "SCAN_ULID")]
@@ -59,6 +60,10 @@ pub struct ExportArgs {
     /// Include raw matched values in the exported report (opt-in).
     #[arg(long)]
     pub include_raw_values: bool,
+
+    /// Include 64-character hex `value_hmac` in the exported report (opt-in; default `false`).
+    #[arg(long)]
+    pub include_value_hmac: bool,
 
     /// Re-extract and verify live raw values from source files using workspace keys.
     #[arg(long)]
@@ -116,6 +121,7 @@ fn execute_export_in_workspace(
         group_by: args.group_by.into(),
         excel_bom: args.excel_bom,
         include_raw_values: args.include_raw_values,
+        include_value_hmac: args.include_value_hmac,
         reveal_on_export: args.reveal_on_export,
         tool_version: String::from(env!("CARGO_PKG_VERSION")),
         ..ExportScanOptions::default()

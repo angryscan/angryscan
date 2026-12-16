@@ -1173,7 +1173,7 @@ fn recognizer_spec_lookback_lookahead_and_requires_external_context() {
         max_gap_bytes: 16,
         also_cell_only: false,
     };
-    assert_eq!(kv.max_left_lookback_bytes(), 49);
+    assert_eq!(kv.max_left_lookback_bytes(), 113);
     assert_eq!(kv.max_right_lookahead_bytes(), 5);
     assert!(kv.requires_external_context());
 
@@ -1183,7 +1183,7 @@ fn recognizer_spec_lookback_lookahead_and_requires_external_context() {
         delimiters: vec![":".to_owned(), "::".to_owned()],
         max_gap_bytes: 4,
     };
-    assert_eq!(pair.max_left_lookback_bytes(), 24);
+    assert_eq!(pair.max_left_lookback_bytes(), 40);
     assert_eq!(pair.max_right_lookahead_bytes(), 4);
     assert!(pair.requires_external_context());
 
@@ -1233,6 +1233,9 @@ fn recognizer_spec_lookback_lookahead_and_requires_external_context() {
             stop_dict_ref: Some("stop".to_owned()),
             allow_all_caps: true,
             allow_initials: true,
+            allow_hyphenated: false,
+            max_hyphen_parts: 3,
+            sequences: Vec::new(),
         },
     ] {
         assert_eq!(non_ctx.max_left_lookback_bytes(), 0);
@@ -1278,6 +1281,9 @@ fn recognizer_spec_cbor_roundtrip_all_variants() {
                 stop_dict_ref: None,
                 allow_all_caps: false,
                 allow_initials: false,
+                allow_hyphenated: false,
+                max_hyphen_parts: 3,
+                sequences: Vec::new(),
             },
         ),
         (
@@ -1468,6 +1474,9 @@ fn runtime_loader_rejects_invalid_recognizers() {
             stop_dict_ref: None,
             allow_all_caps: false,
             allow_initials: false,
+            allow_hyphenated: false,
+            max_hyphen_parts: 3,
+            sequences: Vec::new(),
         },
     ];
     for bad_rec in invalid_recognizers {
@@ -2069,4 +2078,97 @@ fn scoring_config_external_llr_weight_defaults_skips_default_and_validates() {
             "expected CorruptCbor for external_llr_weight={bad_weight}"
         );
     }
+}
+
+#[test]
+fn default_token_sequence_and_token_set_fields_serialize_bit_identically_to_legacy_cbor() {
+    use ads_validate::{TokenMatchMode, ValidatorSpec};
+
+    let legacy_rec = ciborium::Value::Map(vec![
+        (
+            ciborium::Value::Text(String::from("kind")),
+            ciborium::Value::Text(String::from("token_sequence")),
+        ),
+        (
+            ciborium::Value::Text(String::from("alphabet")),
+            ciborium::Value::Text(String::from("latin_title")),
+        ),
+        (
+            ciborium::Value::Text(String::from("word_counts")),
+            ciborium::Value::Array(vec![ciborium::Value::Integer(2.into())]),
+        ),
+        (
+            ciborium::Value::Text(String::from("min_word_len")),
+            ciborium::Value::Integer(2.into()),
+        ),
+        (
+            ciborium::Value::Text(String::from("max_word_len")),
+            ciborium::Value::Integer(24.into()),
+        ),
+        (
+            ciborium::Value::Text(String::from("token_rules")),
+            ciborium::Value::Array(vec![ciborium::Value::Map(vec![(
+                ciborium::Value::Text(String::from("op")),
+                ciborium::Value::Text(String::from("any_word")),
+            )])]),
+        ),
+        (
+            ciborium::Value::Text(String::from("stop_dict_ref")),
+            ciborium::Value::Null,
+        ),
+        (
+            ciborium::Value::Text(String::from("allow_all_caps")),
+            ciborium::Value::Bool(false),
+        ),
+        (
+            ciborium::Value::Text(String::from("allow_initials")),
+            ciborium::Value::Bool(false),
+        ),
+    ]);
+    let explicit_default_rec = RecognizerSpec::TokenSequence {
+        alphabet: TokenAlphabet::LatinTitle,
+        word_counts: vec![2],
+        min_word_len: 2,
+        max_word_len: 24,
+        token_rules: vec![TokenRule::AnyWord],
+        stop_dict_ref: None,
+        allow_all_caps: false,
+        allow_initials: false,
+        allow_hyphenated: false,
+        max_hyphen_parts: 3,
+        sequences: Vec::new(),
+    };
+    let mut legacy_cbor = Vec::new();
+    ciborium::into_writer(&legacy_rec, &mut legacy_cbor).unwrap();
+    let mut default_cbor = Vec::new();
+    ciborium::into_writer(&explicit_default_rec, &mut default_cbor).unwrap();
+    assert_eq!(default_cbor, legacy_cbor);
+
+    let legacy_tsc = ciborium::Value::Map(vec![(
+        ciborium::Value::Text(String::from("TokenSetCheck")),
+        ciborium::Value::Map(vec![
+            (
+                ciborium::Value::Text(String::from("dict_ref")),
+                ciborium::Value::Text(String::from("names")),
+            ),
+            (
+                ciborium::Value::Text(String::from("match_mode")),
+                ciborium::Value::Text(String::from("all")),
+            ),
+        ]),
+    )]);
+    let explicit_default_tsc = ValidatorSpec::TokenSetCheck {
+        dict_ref: String::from("names"),
+        match_mode: TokenMatchMode::All,
+        token_indices: Vec::new(),
+        case_fold: false,
+        strip_punctuation: false,
+        split_hyphenated: false,
+        require_comma_after: None,
+    };
+    let mut legacy_tsc_cbor = Vec::new();
+    ciborium::into_writer(&legacy_tsc, &mut legacy_tsc_cbor).unwrap();
+    let mut default_tsc_cbor = Vec::new();
+    ciborium::into_writer(&explicit_default_tsc, &mut default_tsc_cbor).unwrap();
+    assert_eq!(default_tsc_cbor, legacy_tsc_cbor);
 }

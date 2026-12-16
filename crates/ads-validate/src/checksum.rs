@@ -555,10 +555,12 @@ pub fn validate_bip39(input: &[u8], wordlist: &BinTable) -> Verdict {
     let mut word_count = 0usize;
     let mut bit_pos = 0usize;
 
-    for word in input
-        .split(u8::is_ascii_whitespace)
-        .filter(|w| !w.is_empty())
-    {
+    let Ok(text) = core::str::from_utf8(input) else {
+        return Verdict::Fail;
+    };
+
+    for word_str in text.split_whitespace() {
+        let word = word_str.as_bytes();
         if word_count >= 24 || word.len() > word_buf.len() || !word.is_ascii() {
             return Verdict::Fail;
         }

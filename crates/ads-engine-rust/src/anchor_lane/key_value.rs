@@ -47,14 +47,14 @@ pub(crate) fn handle_key_value(
         key_end
     };
 
-    let op_pos = skip_horiz_ws(bytes, after_key, kv.max_gap_bytes);
+    let op_pos = skip_horiz_ws(ctx.text, after_key, kv.max_gap_bytes);
     let rest_after_gap1 = &bytes[op_pos..];
 
     for op in &kv.operators {
         if !rest_after_gap1.starts_with(op.as_bytes()) {
             continue;
         }
-        let rhs_start = skip_horiz_ws(bytes, op_pos + op.len(), kv.max_gap_bytes);
+        let rhs_start = skip_horiz_ws(ctx.text, op_pos + op.len(), kv.max_gap_bytes);
         if rhs_start >= bytes.len() {
             continue;
         }
@@ -80,10 +80,17 @@ pub(crate) fn handle_key_value(
     Ok(())
 }
 
-fn skip_horiz_ws(bytes: &[u8], mut pos: usize, max_gap: usize) -> usize {
-    let limit = pos.saturating_add(max_gap).min(bytes.len());
-    while pos < limit && matches!(bytes[pos], b' ' | b'\t') {
-        pos += 1;
+fn skip_horiz_ws(text: &str, mut pos: usize, max_gap_chars: usize) -> usize {
+    let mut chars_skipped = 0usize;
+    while chars_skipped < max_gap_chars && pos < text.len() {
+        let Some(ch) = text[pos..].chars().next() else {
+            break;
+        };
+        if !matches!(ch, ' ' | '\t' | '\u{00A0}' | '\u{202F}') {
+            break;
+        }
+        pos += ch.len_utf8();
+        chars_skipped += 1;
     }
     pos
 }

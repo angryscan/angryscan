@@ -23,14 +23,15 @@ use ads_types::{DetectorId, FindingFlags, split_utf8_overlap_windows};
 use ads_validate::{CustomValidator, ValidatorStrength, Verdict, validate_chain};
 
 use crate::contracts::{
-    CompiledUserRegex, Engine, PlanOptions, Program, RecordField, ScanOutput, ScanProfile, Scratch,
-    UserSignature,
+    CalibrationCandidate, CandidateScanOutput, CompiledUserRegex, Engine, PlanOptions, Program,
+    RecordField, ScanOutput, ScanProfile, Scratch, USER_RULE_RAW_LOGIT, UserSignature,
 };
 use crate::error::{DetectError, ScratchBudget};
 use crate::plan_common::{
     FaultTracker, PhaseCandidate, RecordPhaseBuffers, RecordScanDriver, ResolvedPlanInputs,
     bill_bytes, build_plan_inputs, build_plan_inputs_from_catalog, compute_shared_buffer_bytes,
-    materialize_findings, run_two_phase_record_scan,
+    materialize_findings, phase_candidate_raw_logit, run_two_phase_record_scan,
+    sort_and_mark_survived_arbitration,
 };
 use crate::resolver::{Candidate, resolve_closed_components_before, resolve_conflicts};
 use crate::scorer::{
@@ -218,6 +219,8 @@ fn validate_reference_recognizer(det: &Detector) -> Result<(), DetectError> {
             min_word_len,
             max_word_len,
             token_rules,
+            max_hyphen_parts,
+            sequences,
             ..
         } => {
             if word_counts.is_empty() || word_counts.iter().any(|&c| !(1..=24).contains(&c)) {
@@ -232,11 +235,41 @@ fn validate_reference_recognizer(det: &Detector) -> Result<(), DetectError> {
                     det.key
                 )));
             }
+            if *max_hyphen_parts < 1 {
+                return Err(DetectError::InvalidArgument(format!(
+                    "detector '{}' token_sequence max_hyphen_parts must be >= 1",
+                    det.key
+                )));
+            }
             if token_rules.is_empty() {
                 return Err(DetectError::InvalidArgument(format!(
                     "detector '{}' token_sequence requires non-empty token_rules",
                     det.key
                 )));
+            }
+            for (seq_idx, seq) in sequences.iter().enumerate() {
+                if seq.rules.is_empty() || seq.rules.len() > 24 {
+                    return Err(DetectError::InvalidArgument(format!(
+                        "detector '{}' token_sequence sequences[{seq_idx}].rules length must be in 1..=24",
+                        det.key
+                    )));
+                }
+                for &rule_idx in &seq.rules {
+                    if usize::from(rule_idx) >= token_rules.len() {
+                        return Err(DetectError::InvalidArgument(format!(
+                            "detector '{}' token_sequence sequences[{seq_idx}] rule index {rule_idx} out of bounds",
+                            det.key
+                        )));
+                    }
+                }
+                if let Some(comma_idx) = seq.comma_after_index
+                    && usize::from(comma_idx) + 1 >= seq.rules.len()
+                {
+                    return Err(DetectError::InvalidArgument(format!(
+                        "detector '{}' token_sequence sequences[{seq_idx}] comma_after_index {comma_idx} out of bounds",
+                        det.key
+                    )));
+                }
             }
         }
         RecognizerSpec::DelimitedPair { left_pattern, .. } => {
@@ -357,6 +390,7 @@ impl RecordScanDriver for RefRecordDriver<'_> {
         field_idx: u32,
         field: RecordField<'_>,
         normalized_field: &NormalizedFieldName,
+        collect_subthreshold: bool,
         phase_bufs: &mut RecordPhaseBuffers,
     ) -> Result<(), DetectError> {
         let budget = self.budget;
@@ -371,11 +405,18 @@ impl RecordScanDriver for RefRecordDriver<'_> {
             field_index: Some(field_idx),
             field: Some(normalized_field),
         };
-        collect_window_candidates(self.program, &win, self.profile, self.tracker, |pc| {
-            phase_bufs.phase_candidates.push(pc);
-            let used = compute_shared_buffer_bytes(phase_bufs, &[], &[], 0);
-            bill_bytes(budget, peak_bytes, used)
-        })
+        collect_window_candidates(
+            self.program,
+            &win,
+            self.profile,
+            self.tracker,
+            collect_subthreshold,
+            |pc| {
+                phase_bufs.phase_candidates.push(pc);
+                let used = compute_shared_buffer_bytes(phase_bufs, &[], &[], 0);
+                bill_bytes(budget, peak_bytes, used)
+            },
+        )
     }
 
     fn charge_buffers(
@@ -485,7 +526,7 @@ impl Engine for ReferenceEngine {
             field_index: None,
             field: None,
         };
-        collect_window_candidates(program, &win, profile, &tracker, |pc| {
+        collect_window_candidates(program, &win, profile, &tracker, false, |pc| {
             if pc.passes_phase1 {
                 collected.push(pc.candidate);
             }
@@ -550,6 +591,7 @@ impl Engine for ReferenceEngine {
             &mut scratch.phase_bufs,
             &mut scratch.candidates,
             &mut scratch.accepted_spans,
+            None,
             &mut driver,
         )?;
 
@@ -620,7 +662,7 @@ impl Engine for ReferenceEngine {
             let candidates = &mut scratch.candidates;
             let accepted_spans = &mut scratch.accepted_spans;
             let phase_bufs = &mut scratch.phase_bufs;
-            collect_window_candidates(program, &win, profile, &tracker, |pc| {
+            collect_window_candidates(program, &win, profile, &tracker, false, |pc| {
                 if pc.passes_phase1 {
                     candidates.push(pc.candidate);
                 }
@@ -644,6 +686,128 @@ impl Engine for ReferenceEngine {
             plugin_faults: tracker.into_faults(),
         })
     }
+
+    fn scan_text_with_candidates(
+        &self,
+        program: &Self::Program,
+        scratch: &mut Self::Scratch,
+        text: &str,
+        profile: ScanProfile,
+        custom_validator: Option<&dyn CustomValidator>,
+    ) -> Result<CandidateScanOutput, DetectError> {
+        scratch.ensure_plan(program)?;
+        scratch.reset();
+
+        let tracker = FaultTracker::new(custom_validator);
+        let budget = scratch.budget;
+        let peak_bytes = &mut scratch.peak_bytes;
+        let mut collected = Vec::new();
+        let mut diag_candidates = Vec::new();
+        let win = RefWindow {
+            text,
+            offset: 0,
+            core_window: None,
+            is_bof: true,
+            is_eof: true,
+            is_cell: false,
+            field_index: None,
+            field: None,
+        };
+        collect_window_candidates(program, &win, profile, &tracker, true, |pc| {
+            diag_candidates.push(CalibrationCandidate {
+                detector_id: pc.candidate.detector_id,
+                severity: pc.candidate.severity,
+                field_index: pc.candidate.field_index,
+                flags: pc.candidate.flags,
+                validator_strength: pc.candidate.strength,
+                start: pc.candidate.start,
+                end: pc.candidate.end,
+                confidence_bp: pc.candidate.confidence_bp,
+                raw_logit: phase_candidate_raw_logit(&program.inner.inputs, &pc),
+                passed_threshold: pc.passes_phase1,
+                survived_arbitration: false,
+            });
+            if pc.passes_phase1 {
+                collected.push(pc.candidate);
+            }
+            let used = collected
+                .len()
+                .saturating_mul(size_of::<Candidate>())
+                .saturating_add(
+                    diag_candidates
+                        .len()
+                        .saturating_mul(size_of::<CalibrationCandidate>()),
+                );
+            bill_bytes(budget, peak_bytes, used)
+        })?;
+        scratch.candidates = collected;
+        scratch.charge_working_bytes(
+            diag_candidates
+                .len()
+                .saturating_mul(size_of::<CalibrationCandidate>()),
+        )?;
+
+        let winners =
+            resolve_conflicts(&mut scratch.candidates, &mut scratch.accepted_spans, |id| {
+                program.detector_key(id).unwrap_or_default()
+            });
+        scratch.charge_working_bytes(
+            winners
+                .len()
+                .saturating_mul(size_of::<Candidate>())
+                .saturating_add(
+                    diag_candidates
+                        .len()
+                        .saturating_mul(size_of::<CalibrationCandidate>()),
+                ),
+        )?;
+        sort_and_mark_survived_arbitration(&mut diag_candidates, &winners);
+
+        Ok(CandidateScanOutput {
+            findings: materialize_findings(&program.inner.inputs, winners),
+            candidates: diag_candidates,
+            plugin_faults: tracker.into_faults(),
+        })
+    }
+
+    fn scan_record_with_candidates(
+        &self,
+        program: &Self::Program,
+        scratch: &mut Self::Scratch,
+        fields: &[RecordField<'_>],
+        profile: ScanProfile,
+        custom_validator: Option<&dyn CustomValidator>,
+    ) -> Result<CandidateScanOutput, DetectError> {
+        scratch.ensure_plan(program)?;
+        scratch.reset();
+
+        let tracker = FaultTracker::new(custom_validator);
+        let mut driver = RefRecordDriver {
+            program,
+            budget: scratch.budget,
+            peak_bytes: &mut scratch.peak_bytes,
+            profile,
+            tracker: &tracker,
+        };
+
+        let mut diag_candidates = Vec::new();
+        let findings = run_two_phase_record_scan(
+            &program.inner.inputs,
+            fields,
+            profile,
+            &mut scratch.phase_bufs,
+            &mut scratch.candidates,
+            &mut scratch.accepted_spans,
+            Some(&mut diag_candidates),
+            &mut driver,
+        )?;
+
+        Ok(CandidateScanOutput {
+            findings,
+            candidates: diag_candidates,
+            plugin_faults: tracker.into_faults(),
+        })
+    }
 }
 
 fn collect_window_candidates<F>(
@@ -651,6 +815,7 @@ fn collect_window_candidates<F>(
     win: &RefWindow<'_>,
     profile: ScanProfile,
     tracker: &FaultTracker<'_>,
+    collect_subthreshold: bool,
     mut on_candidate: F,
 ) -> Result<(), DetectError>
 where
@@ -668,7 +833,16 @@ where
             match_recognizer_spans(det, linear, resolved.dictionaries(), win)
         {
             if let Some(pc) = score_and_validate_ref(
-                inputs, rule_idx, resolved, det, win, span_start, span_end, profile, tracker,
+                inputs,
+                rule_idx,
+                resolved,
+                det,
+                win,
+                span_start,
+                span_end,
+                profile,
+                tracker,
+                collect_subthreshold,
             ) {
                 on_candidate(pc)?;
             }
@@ -690,6 +864,7 @@ fn score_and_validate_ref(
     span_end: usize,
     profile: ScanProfile,
     tracker: &FaultTracker<'_>,
+    collect_subthreshold: bool,
 ) -> Option<PhaseCandidate> {
     let field_llr = inputs.compiled_field_scoring[rule_idx].score(win.field);
     let context_llr = compute_context_llr_with_bounds(
@@ -713,7 +888,7 @@ fn score_and_validate_ref(
     let passes_phase1 = base_confidence >= threshold;
 
     let has_peers = win.is_cell && !inputs.peer_entries[rule_idx].is_empty();
-    if !passes_phase1 {
+    if !passes_phase1 && !collect_subthreshold {
         if !has_peers {
             return None;
         }
@@ -798,7 +973,7 @@ where
                     confidence: 1.0,
                     confidence_bp: 10_000,
                 },
-                logit_base: f64::INFINITY,
+                logit_base: USER_RULE_RAW_LOGIT,
                 passes_phase1: true,
                 rejected: false,
             })?;
@@ -834,7 +1009,7 @@ where
                     confidence: 1.0,
                     confidence_bp: 10_000,
                 },
-                logit_base: f64::INFINITY,
+                logit_base: USER_RULE_RAW_LOGIT,
                 passes_phase1: true,
                 rejected: false,
             })?;

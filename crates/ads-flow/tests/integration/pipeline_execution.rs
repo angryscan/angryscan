@@ -4052,3 +4052,304 @@ fn should_skip_incremental_rejects_local_fs_inode_without_mtime_unless_sha256_ma
     );
     assert_eq!(summary.affected_objects, 2);
 }
+
+#[test]
+fn object_telemetry_jsonl_records_schema_without_error_message_or_pii() {
+    struct MixedTelemetrySource {
+        root_dir: std::path::PathBuf,
+        ok_bytes: Vec<u8>,
+        clean_bytes: Vec<u8>,
+        skip_bytes: Vec<u8>,
+    }
+
+    impl DataSource for MixedTelemetrySource {
+        fn source_id(&self) -> &'static str {
+            "test-telemetry"
+        }
+
+        fn discover(
+            &self,
+            _cancel: &dyn Fn() -> bool,
+            emit: &mut dyn FnMut(DiscoveryEvent) -> bool,
+        ) -> Result<(), DataSourceError> {
+            let _ = emit(DiscoveryEvent::Object(DiscoveredObject {
+                uri: format!("file://{}/ok.txt", self.root_dir.display()),
+                source_id: String::from("test-telemetry"),
+                file_name: Some(String::from("ok.txt")),
+                extension: Some(String::from("txt")),
+                mime_hint: Some(String::from("text/plain")),
+                total_bytes: self.ok_bytes.len() as u64,
+                source_fingerprint: None,
+                opaque_key: String::from("ok.txt"),
+            }));
+            let _ = emit(DiscoveryEvent::Object(DiscoveredObject {
+                uri: format!("file://{}/clean.txt", self.root_dir.display()),
+                source_id: String::from("test-telemetry"),
+                file_name: Some(String::from("clean.txt")),
+                extension: Some(String::from("txt")),
+                mime_hint: Some(String::from("text/plain")),
+                total_bytes: self.clean_bytes.len() as u64,
+                source_fingerprint: None,
+                opaque_key: String::from("clean.txt"),
+            }));
+            let _ = emit(DiscoveryEvent::Object(DiscoveredObject {
+                uri: format!("file://{}/font.mockpdf", self.root_dir.display()),
+                source_id: String::from("test-telemetry"),
+                file_name: Some(String::from("font.mockpdf")),
+                extension: Some(String::from("mockpdf")),
+                mime_hint: None,
+                total_bytes: self.skip_bytes.len() as u64,
+                source_fingerprint: None,
+                opaque_key: String::from("font.mockpdf"),
+            }));
+            let _ = emit(DiscoveryEvent::Error {
+                uri: format!("file://{}/secret_err.txt", self.root_dir.display()),
+                source_id: String::from("test-telemetry"),
+                bytes: 12,
+                error_kind: ErrorKind::PermissionDenied,
+                message: String::from("SECRET_ERROR_MSG_DO_NOT_LEAK"),
+            });
+            Ok(())
+        }
+
+        fn open(&self, obj: &DiscoveredObject) -> Result<OpenedObject, DataSourceError> {
+            let bytes = if obj.uri.ends_with("ok.txt") {
+                self.ok_bytes.clone()
+            } else if obj.uri.ends_with("clean.txt") {
+                self.clean_bytes.clone()
+            } else {
+                self.skip_bytes.clone()
+            };
+            Ok(OpenedObject::RandomAccess(Arc::new(bytes)))
+        }
+    }
+
+    struct SecretFontEscalateExtractor;
+
+    impl FormatExtractor for SecretFontEscalateExtractor {
+        fn capabilities(&self) -> ExtractorCapabilities {
+            ExtractorCapabilities::new("test.mockpdf", "pdf", ExtractorTier::BuiltinFast)
+                .with_extensions(["mockpdf"])
+                .with_priority(0)
+        }
+
+        fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
+            if info.effective_extension() == Some("mockpdf") {
+                ProbeMatch::ExtensionOnly
+            } else {
+                ProbeMatch::None
+            }
+        }
+
+        fn extract(
+            &self,
+            _input: &mut ExtractInput<'_>,
+            _ctx: &ExtractContext<'_>,
+            _emitter: &mut AttemptEmitter<'_>,
+        ) -> Result<ExtractOutcome, ExtractError> {
+            Ok(ExtractOutcome::Escalate(EscalateReason::UnmappableFont(
+                String::from("/SecretFontName"),
+            )))
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let telem_path = tmp.path().join("telemetry").join("objects.jsonl");
+    let source = MixedTelemetrySource {
+        root_dir: tmp.path().to_path_buf(),
+        ok_bytes: b"contact alice@example.com for details".to_vec(),
+        clean_bytes: b"nothing sensitive here".to_vec(),
+        skip_bytes: b"%MOCKPDF".to_vec(),
+    };
+
+    let mut registry = ExtractorRegistry::with_builtin_extractors();
+    registry.register(Arc::new(SecretFontEscalateExtractor));
+
+    let governor = Arc::new(MemoryGovernor::new(
+        MemoryProfile::Balanced,
+        64 * 1024 * 1024,
+        None,
+        2,
+    ));
+    let telemetry = Arc::new(ads_sink::TelemetryTracker::new());
+    let sink = Arc::new(MemoryBackedResultSink::with_telemetry(
+        Arc::clone(&governor),
+        Arc::clone(&telemetry),
+    ));
+
+    ScanPipeline::new(PipelineConfig {
+        object_telemetry_path: Some(telem_path.clone()),
+        ..PipelineConfig::default()
+    })
+    .run(
+        &source,
+        email_plan(),
+        Arc::new(registry),
+        governor,
+        sink.clone(),
+        telemetry,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+
+    let summary = sink.finalize().unwrap();
+    assert_eq!(summary.skipped_objects, 1);
+    assert_eq!(
+        summary
+            .skipped_by_reason
+            .get("escalation_unavailable:pdf:unmappable_font"),
+        Some(&1)
+    );
+
+    let body = fs::read_to_string(&telem_path).expect("telemetry file exists");
+    assert!(
+        !body.contains("SecretFontName"),
+        "raw font detail leaked into telemetry: {body}"
+    );
+    assert!(
+        !body.contains("SECRET_ERROR_MSG_DO_NOT_LEAK"),
+        "error_message leaked into telemetry: {body}"
+    );
+    assert!(
+        !body.contains("error_message"),
+        "error_message key present in telemetry: {body}"
+    );
+    assert!(
+        !body.contains("alice@example.com"),
+        "raw PII leaked into telemetry: {body}"
+    );
+
+    let lines: Vec<&str> = body.lines().collect();
+    assert_eq!(lines.len(), 4, "expected 4 object lines, got: {body}");
+    for line in &lines {
+        assert!(line.starts_with('{') && line.ends_with('}'));
+        for key in [
+            "\"object_id\":",
+            "\"source_uri\":",
+            "\"format\":",
+            "\"status\":",
+            "\"skip_reason\":",
+            "\"error_kind\":",
+            "\"total_bytes\":",
+            "\"occurrence_count\":",
+        ] {
+            assert!(line.contains(key), "missing key {key} in line: {line}");
+        }
+    }
+    assert!(
+        lines.iter().any(|l| {
+            l.contains("\"status\":\"Skipped\"")
+                && l.contains("\"skip_reason\":\"escalation_unavailable:pdf:unmappable_font\"")
+        }),
+        "missing skipped line with allowlisted reason_code: {body}"
+    );
+    assert!(
+        lines.iter().any(|l| {
+            l.contains("\"status\":\"Errored\"")
+                && l.contains("\"error_kind\":\"PermissionDenied\"")
+        }),
+        "missing errored line: {body}"
+    );
+    assert!(
+        lines.iter().any(|l| {
+            l.contains("\"status\":\"Affected\"") && l.contains("\"occurrence_count\":1")
+        }),
+        "missing affected line: {body}"
+    );
+    assert!(
+        lines.iter().any(|l| l.contains("\"status\":\"Clean\"")),
+        "missing clean line: {body}"
+    );
+}
+
+#[test]
+fn object_telemetry_sanitizes_embedded_uri_credentials_and_preserves_file_uri() {
+    struct CredentialUriSource;
+
+    impl DataSource for CredentialUriSource {
+        fn source_id(&self) -> &'static str {
+            "cred-src"
+        }
+
+        fn discover(
+            &self,
+            _cancel: &dyn Fn() -> bool,
+            emit: &mut dyn FnMut(DiscoveryEvent) -> bool,
+        ) -> Result<(), DataSourceError> {
+            let _ = emit(DiscoveryEvent::Object(DiscoveredObject {
+                uri: String::from(
+                    "postgres://svc_user:TopSecretPass99@db.internal:5432/prod?sslmode=require",
+                ),
+                source_id: String::from("cred-src"),
+                file_name: None,
+                extension: Some(String::from("txt")),
+                mime_hint: Some(String::from("text/plain")),
+                total_bytes: 5,
+                source_fingerprint: None,
+                opaque_key: String::from("pg"),
+            }));
+            let _ = emit(DiscoveryEvent::Object(DiscoveredObject {
+                uri: String::from("file:///tmp/safe_report.txt?keep=1"),
+                source_id: String::from("cred-src"),
+                file_name: Some(String::from("safe_report.txt")),
+                extension: Some(String::from("txt")),
+                mime_hint: Some(String::from("text/plain")),
+                total_bytes: 5,
+                source_fingerprint: None,
+                opaque_key: String::from("file"),
+            }));
+            Ok(())
+        }
+
+        fn open(&self, _obj: &DiscoveredObject) -> Result<OpenedObject, DataSourceError> {
+            Ok(OpenedObject::RandomAccess(Arc::new(b"clean".to_vec())))
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let telem_path = tmp.path().join("cred_telem.jsonl");
+    let governor = Arc::new(MemoryGovernor::new(
+        MemoryProfile::Balanced,
+        64 * 1024 * 1024,
+        None,
+        2,
+    ));
+    let telemetry = Arc::new(ads_sink::TelemetryTracker::new());
+    let sink = Arc::new(MemoryBackedResultSink::with_telemetry(
+        Arc::clone(&governor),
+        Arc::clone(&telemetry),
+    ));
+
+    ScanPipeline::new(PipelineConfig {
+        object_telemetry_path: Some(telem_path.clone()),
+        ..PipelineConfig::default()
+    })
+    .run(
+        &CredentialUriSource,
+        email_plan(),
+        Arc::new(ExtractorRegistry::with_builtin_extractors()),
+        governor,
+        sink,
+        telemetry,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+
+    let body = fs::read_to_string(&telem_path).expect("telemetry file");
+    assert!(
+        !body.contains("TopSecretPass99"),
+        "password leaked into object telemetry: {body}"
+    );
+    assert!(
+        !body.contains("svc_user"),
+        "username leaked into object telemetry: {body}"
+    );
+    assert!(
+        body.contains("\"source_uri\":\"postgres://db.internal:5432/prod?sslmode=require\""),
+        "expected sanitized postgres URI, got: {body}"
+    );
+    assert!(
+        body.contains("\"source_uri\":\"file:///tmp/safe_report.txt?keep=1\""),
+        "expected preserved file:// URI, got: {body}"
+    );
+}

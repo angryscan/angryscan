@@ -926,7 +926,7 @@ fn resolve_leaf_file_byte_range(
     rule: CatalogRule<'_>,
     master_key: &LedgerMasterKey,
 ) -> ResolveOutcome {
-    if matches!(ext, Some("csv" | "tsv")) {
+    if matches!(ext, Some("csv" | "tsv" | "tab")) {
         return resolve_csv_from_source(
             source,
             CsvTarget {

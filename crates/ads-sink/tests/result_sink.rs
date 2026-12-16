@@ -13,8 +13,8 @@ use ads_sink::{
     ActiveObjectHandle, ActiveObjectProgress, AtomicCountBytes, BaselineObjectEntry, CountBytes,
     DiscoveryStats, ErrorKind, FindingBatch, FindingRecord, GiantFileCheckpoint,
     IncrementalBaseline, MemoryBackedResultSink, ObjectScanSummary, ObjectStatus, ResultSink,
-    ResumeState, ScanLifecycleState, ScanProgressSnapshot, ScanTrigger, SinkError, SkipReason,
-    SourceCheckpoint, StructuralProgress, StructuralUnit, TelemetryTracker,
+    ResumeState, ScanLifecycleState, ScanProgressSnapshot, ScanSummary, ScanTrigger, SinkError,
+    SkipReason, SourceCheckpoint, StructuralProgress, StructuralUnit, TelemetryTracker,
     aggregate_plugin_faults, compute_byte_progress_ratio,
 };
 use ads_types::{
@@ -1817,4 +1817,124 @@ fn interrupted_trigger_source_checkpoint_and_resume_state_serde_contracts() {
     assert_eq!(transition_err.clone(), transition_err);
     assert!(transition_err.to_string().contains("Completed"));
     assert!(transition_err.to_string().contains("Resumed"));
+}
+
+#[test]
+fn skip_reason_code_is_allowlisted_and_sanitized() {
+    assert_eq!(SkipReason::Encrypted.reason_code(), "encrypted");
+    assert_eq!(SkipReason::Encrypted.to_string(), "encrypted");
+    assert_eq!(
+        SkipReason::BinaryUnsupported.reason_code(),
+        "binary_unsupported"
+    );
+    assert_eq!(
+        SkipReason::PreScanFiltered.reason_code(),
+        "pre_scan_filtered"
+    );
+    assert_eq!(
+        SkipReason::UnchangedIncremental.reason_code(),
+        "unchanged_incremental"
+    );
+
+    let font_skip = SkipReason::EscalationUnavailable {
+        format: String::from("pdf"),
+        reason: String::from("unmappable_font:/SecretFontName"),
+        suggested_plugin: Some(String::from("ads-extractor-pdfium")),
+    };
+    assert_eq!(
+        font_skip.reason_code(),
+        "escalation_unavailable:pdf:unmappable_font"
+    );
+    assert_eq!(
+        font_skip.to_string(),
+        "escalation_unavailable:pdf:unmappable_font"
+    );
+    assert!(!font_skip.reason_code().contains("SecretFontName"));
+
+    for cat in [
+        "encrypted",
+        "unsupported_filter",
+        "unmappable_font",
+        "scanned_image_only",
+        "xfa_form",
+        "complex_layout",
+        "corrupt_structure",
+        "legacy_office",
+        "all_extractors_disabled",
+        "other",
+    ] {
+        let skip = SkipReason::EscalationUnavailable {
+            format: String::from("DOCX"),
+            reason: format!("{cat}:arbitrary_secret_detail"),
+            suggested_plugin: None,
+        };
+        assert_eq!(
+            skip.reason_code(),
+            format!("escalation_unavailable:docx:{cat}")
+        );
+    }
+
+    let unknown_cat = SkipReason::EscalationUnavailable {
+        format: String::from("PDF/1.7!!"),
+        reason: String::from("custom_unknown_reason:/leak"),
+        suggested_plugin: None,
+    };
+    assert_eq!(
+        unknown_cat.reason_code(),
+        "escalation_unavailable:pdf_1_7:other"
+    );
+
+    let empty_fmt = SkipReason::EscalationUnavailable {
+        format: String::from("---"),
+        reason: String::new(),
+        suggested_plugin: None,
+    };
+    assert_eq!(
+        empty_fmt.reason_code(),
+        "escalation_unavailable:unknown:other"
+    );
+}
+
+#[test]
+fn memory_sink_aggregates_skipped_by_reason_with_invariant() {
+    let gov = make_governor(64 * KIB);
+    let sink = MemoryBackedResultSink::new(gov);
+    let mut writer = sink.open_worker_writer(0).expect("open worker");
+
+    let mut s_enc = sample_summary(1, ObjectStatus::Skipped, 0);
+    s_enc.skip_reason = Some(SkipReason::Encrypted);
+    let mut s_pdf = sample_summary(2, ObjectStatus::Skipped, 0);
+    s_pdf.skip_reason = Some(SkipReason::EscalationUnavailable {
+        format: String::from("pdf"),
+        reason: String::from("unmappable_font:/SecretFontName"),
+        suggested_plugin: Some(String::from("ads-extractor-pdfium")),
+    });
+    let mut s_none = sample_summary(3, ObjectStatus::Skipped, 0);
+    s_none.skip_reason = None;
+    let s_clean = sample_summary(4, ObjectStatus::Clean, 0);
+
+    writer
+        .emit_batch(FindingBatch::new(
+            Vec::new(),
+            vec![s_enc, s_pdf, s_none, s_clean],
+            Vec::new(),
+        ))
+        .expect("emit batch");
+    writer.flush().expect("flush");
+
+    let summary = sink.finalize().expect("finalize");
+    assert_eq!(summary.skipped_objects, 3);
+    assert_eq!(
+        summary.skipped_by_reason.values().sum::<u64>(),
+        summary.skipped_objects
+    );
+    assert_eq!(summary.skipped_by_reason.get("encrypted"), Some(&1));
+    assert_eq!(
+        summary
+            .skipped_by_reason
+            .get("escalation_unavailable:pdf:unmappable_font"),
+        Some(&1)
+    );
+    assert_eq!(summary.skipped_by_reason.get("unknown"), Some(&1));
+    assert_serde_contract::<ScanSummary>();
 }

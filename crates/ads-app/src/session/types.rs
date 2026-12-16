@@ -73,6 +73,8 @@ pub enum ScanOutputTarget {
         excel_bom: bool,
         /// Tool version string for SARIF output.
         tool_version: Option<String>,
+        /// Include 64-character hex `value_hmac` in streaming output (`false` by default).
+        include_value_hmac: bool,
     },
     /// Persist into `ScanStore` AND simultaneously stream findings via [`StreamingExportSink`](ads_export::StreamingExportSink).
     StoreAndStreaming {
@@ -84,6 +86,8 @@ pub enum ScanOutputTarget {
         excel_bom: bool,
         /// Tool version string for SARIF output.
         tool_version: Option<String>,
+        /// Include 64-character hex `value_hmac` in streaming output (`false` by default).
+        include_value_hmac: bool,
     },
 }
 
@@ -95,23 +99,27 @@ impl fmt::Debug for ScanOutputTarget {
                 format,
                 excel_bom,
                 tool_version,
+                include_value_hmac,
                 ..
             } => f
                 .debug_struct("Streaming")
                 .field("format", format)
                 .field("excel_bom", excel_bom)
                 .field("tool_version", tool_version)
+                .field("include_value_hmac", include_value_hmac)
                 .finish_non_exhaustive(),
             Self::StoreAndStreaming {
                 format,
                 excel_bom,
                 tool_version,
+                include_value_hmac,
                 ..
             } => f
                 .debug_struct("StoreAndStreaming")
                 .field("format", format)
                 .field("excel_bom", excel_bom)
                 .field("tool_version", tool_version)
+                .field("include_value_hmac", include_value_hmac)
                 .finish_non_exhaustive(),
         }
     }
@@ -183,6 +191,8 @@ pub struct StartScanOptions {
     pub extractor_registry: Option<Arc<ExtractorRegistry>>,
     /// Optional per-scan override for [`AttemptObserver`] (`None` inherits from workspace).
     pub attempt_observer: Option<Arc<dyn AttemptObserver + Send + Sync>>,
+    /// Optional JSONL path for O(1)-RAM per-object telemetry (no `error_message` or raw PII).
+    pub object_telemetry_path: Option<PathBuf>,
 }
 
 impl Default for StartScanOptions {
@@ -207,6 +217,7 @@ impl Default for StartScanOptions {
             custom_validator: None,
             extractor_registry: None,
             attempt_observer: None,
+            object_telemetry_path: None,
         }
     }
 }
@@ -239,6 +250,7 @@ impl fmt::Debug for StartScanOptions {
             .field("has_custom_validator", &self.custom_validator.is_some())
             .field("has_extractor_registry", &self.extractor_registry.is_some())
             .field("has_attempt_observer", &self.attempt_observer.is_some())
+            .field("object_telemetry_path", &self.object_telemetry_path)
             .finish()
     }
 }
@@ -275,6 +287,8 @@ pub struct ResumeScanOptions {
     pub extractor_registry: Option<Arc<ExtractorRegistry>>,
     /// Optional per-scan override for [`AttemptObserver`] (`None` inherits from workspace).
     pub attempt_observer: Option<Arc<dyn AttemptObserver + Send + Sync>>,
+    /// Optional JSONL path for O(1)-RAM per-object telemetry (no `error_message` or raw PII).
+    pub object_telemetry_path: Option<PathBuf>,
 }
 
 impl Default for ResumeScanOptions {
@@ -295,6 +309,7 @@ impl Default for ResumeScanOptions {
             custom_validator: None,
             extractor_registry: None,
             attempt_observer: None,
+            object_telemetry_path: None,
         }
     }
 }
@@ -320,6 +335,7 @@ impl fmt::Debug for ResumeScanOptions {
             .field("has_custom_validator", &self.custom_validator.is_some())
             .field("has_extractor_registry", &self.extractor_registry.is_some())
             .field("has_attempt_observer", &self.attempt_observer.is_some())
+            .field("object_telemetry_path", &self.object_telemetry_path)
             .finish()
     }
 }

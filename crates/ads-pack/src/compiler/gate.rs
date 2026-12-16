@@ -137,7 +137,9 @@ fn collect_custom_plugins(validators: &[ValidatorSpec], out: &mut Vec<String>) {
     for spec in validators {
         match spec {
             ValidatorSpec::CustomValidator { plugin_id } => out.push(plugin_id.clone()),
-            ValidatorSpec::AnyOf { validators } => collect_custom_plugins(validators, out),
+            ValidatorSpec::AnyOf { validators } | ValidatorSpec::AllOf { validators } => {
+                collect_custom_plugins(validators, out);
+            }
             _ => {}
         }
     }
@@ -146,7 +148,9 @@ fn collect_custom_plugins(validators: &[ValidatorSpec], out: &mut Vec<String>) {
 fn has_builtin_validator(spec: &ValidatorSpec) -> bool {
     match spec {
         ValidatorSpec::CustomValidator { .. } => false,
-        ValidatorSpec::AnyOf { validators } => validators.iter().any(has_builtin_validator),
+        ValidatorSpec::AnyOf { validators } | ValidatorSpec::AllOf { validators } => {
+            validators.iter().any(has_builtin_validator)
+        }
         _ => true,
     }
 }

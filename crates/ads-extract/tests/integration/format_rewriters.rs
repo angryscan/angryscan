@@ -4424,3 +4424,145 @@ fn csv_format_rewriter_masks_user_regex_without_pack() {
         "name,emp_code\nAlice,emp-######\n"
     );
 }
+
+#[test]
+fn headerless_csv_row0_xlsx_row1_and_tab_mask_cleanly() {
+    let dir = tempdir().unwrap();
+    let catalog = build_catalog();
+    let keys = SingleKeyStore::new();
+    let dispatcher = default_mask_dispatcher();
+
+    let card = "4276-3800-1234-5679";
+    let h_card = value_hmac(&keys.key, &catalog, "global.payment.card", card);
+    let email = "alice@example.com";
+    let h_email = value_hmac(&keys.key, &catalog, "global.contact.email", email);
+
+    // 1. Headerless CSV: mask row 0 (flat and ""-escaped)
+    let csv_path = dir.path().join("headerless.csv");
+    let csv_body = format!("{email},\"\"\"VIP\"\" {card}\"\nbob@example.org,clean\n");
+    fs::write(&csv_path, csv_body.as_bytes()).unwrap();
+    let records = extract_csv_records(&csv_path);
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0][0].name, "");
+    assert_eq!(records[0][1].name, "");
+    let csv_items = vec![
+        MaskItem::new(
+            loc(vec![LocatorSegment::FileByteRange {
+                start: 0,
+                end: email.len() as u64,
+            }]),
+            "global.contact.email",
+            keys.key_id,
+            h_email,
+        ),
+        MaskItem::new(
+            loc(records[0][1].locator_segments.clone()),
+            "global.payment.card",
+            keys.key_id,
+            h_card,
+        ),
+    ];
+    let csv_out = dispatcher.mask_batch(
+        &csv_path,
+        &csv_items,
+        &catalog,
+        &keys,
+        &MaskOptions::default(),
+    );
+    assert!(
+        matches!(
+            csv_out,
+            MaskOutcome::Masked {
+                replaced_count: 2,
+                ..
+            }
+        ),
+        "headerless CSV row 0 mask failed: {csv_out:?}"
+    );
+    let masked_csv = fs::read_to_string(&csv_path).unwrap();
+    assert!(
+        !masked_csv.contains(email),
+        "row 0 email still unmasked: {masked_csv}"
+    );
+    assert!(
+        !masked_csv.contains(card),
+        "row 0 card still unmasked: {masked_csv}"
+    );
+
+    // 2. `.tab` with commas inside cells
+    let tab_path = dir.path().join("data.tab");
+    let tab_body = format!("a, b\tcard, col\n\"x, y\"\t{card}\n");
+    fs::write(&tab_path, tab_body.as_bytes()).unwrap();
+    let tab_records = extract_csv_records(&tab_path);
+    assert_eq!(tab_records.len(), 1);
+    assert_eq!(tab_records[0][1].name, "card, col");
+    let tab_item = MaskItem::new(
+        loc(tab_records[0][1].locator_segments.clone()),
+        "global.payment.card",
+        keys.key_id,
+        h_card,
+    );
+    let tab_out = dispatcher.mask_single(
+        &tab_path,
+        &tab_item,
+        &catalog,
+        &keys,
+        &MaskOptions::default(),
+    );
+    assert!(matches!(
+        tab_out,
+        MaskOutcome::Masked {
+            replaced_count: 1,
+            ..
+        }
+    ));
+    let masked_tab = fs::read_to_string(&tab_path).unwrap();
+    assert!(!masked_tab.contains(card));
+
+    // 3. Headerless XLSX: mask row 1 SharedString cell
+    let hl_workbook = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets>
+</workbook>"#;
+    let hl_rels = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#;
+    let hl_sst = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>{card}</t></si><si><t>{email}</t></si></sst>"#
+    );
+    let hl_sheet = r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row></sheetData></worksheet>"#;
+    let xlsx_bytes = build_zip_bytes(&[
+        ("xl/workbook.xml", hl_workbook),
+        ("xl/_rels/workbook.xml.rels", hl_rels),
+        ("xl/sharedStrings.xml", hl_sst.as_bytes()),
+        ("xl/worksheets/sheet1.xml", hl_sheet.as_bytes()),
+    ]);
+    let xlsx_path = dir.path().join("hl.xlsx");
+    fs::write(&xlsx_path, &xlsx_bytes).unwrap();
+    let (xlsx_records, _) = extract_xlsx_records_and_chunks(&xlsx_path);
+    assert_eq!(xlsx_records.len(), 1);
+    assert_eq!(xlsx_records[0][0].name, "");
+    let xlsx_item = MaskItem::new(
+        loc(xlsx_records[0][0].locator_segments.clone()),
+        "global.payment.card",
+        keys.key_id,
+        h_card,
+    );
+    let xlsx_out = dispatcher.mask_single(
+        &xlsx_path,
+        &xlsx_item,
+        &catalog,
+        &keys,
+        &MaskOptions::default(),
+    );
+    assert!(matches!(
+        xlsx_out,
+        MaskOutcome::Masked {
+            replaced_count: 1,
+            ..
+        }
+    ));
+    let (after_records, _) = extract_xlsx_records_and_chunks(&xlsx_path);
+    assert!(!after_records[0][0].value.contains(card));
+}

@@ -63,6 +63,10 @@ pub const ADS_REFINE_TRIM_WRAPPER: u32 = 1 << 0;
 
 /// Finding flag: external `CustomValidator` returned `Unknown` (fail-open).
 pub const ADS_FLAG_UNVERIFIED_PLUGIN_ERROR: u32 = 1 << 0;
+/// Candidate flag: candidate passed the active profile confidence threshold.
+pub const ADS_CANDIDATE_FLAG_PASSED_THRESHOLD: u32 = 1 << 0;
+/// Candidate flag: candidate survived conflict arbitration.
+pub const ADS_CANDIDATE_FLAG_SURVIVED_ARBITRATION: u32 = 1 << 1;
 /// Sentinel `field_index` for plain text scans.
 pub const ADS_FIELD_INDEX_NONE: u32 = u32::MAX;
 
@@ -152,6 +156,24 @@ pub struct ads_finding_view_t {
     pub end: usize,
     pub confidence_bp: u16,
     pub _reserved: u16,
+}
+
+/// Single diagnostic calibration candidate view (`ads_candidate_view_t`, 48 B POD on 64-bit).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+#[allow(non_camel_case_types, clippy::pub_underscore_fields)]
+pub struct ads_candidate_view_t {
+    pub detector_id: u16,
+    pub severity: u16,
+    pub confidence_bp: u16,
+    pub _reserved0: u16,
+    pub field_index: u32,
+    pub flags: u32,
+    pub validator_strength: u32,
+    pub candidate_flags: u32,
+    pub start: usize,
+    pub end: usize,
+    pub raw_logit: f64,
 }
 
 /// Named field slice (`ads_field_t`).

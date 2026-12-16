@@ -11,7 +11,7 @@ use ads_types::Severity;
 
 use crate::error::ExportError;
 use crate::format_util::{
-    csv_context_header, format_locator, is_ru_locale, localized_object_status,
+    csv_context_header, format_hmac_hex, format_locator, is_ru_locale, localized_object_status,
     localized_scan_status, localized_severity,
 };
 
@@ -481,6 +481,13 @@ fn write_html_findings_table<W: Write>(
             escape_html(&l.t("report-col-reveal-status"))
         )?;
     }
+    if options.include_value_hmac {
+        write!(
+            out,
+            "<th>{}</th>",
+            escape_html(&l.t("report-col-value-hmac"))
+        )?;
+    }
     out.write_all(b"</tr></thead><tbody>")?;
 
     for_each_affected_finding(store, |_row, obj_sum, finding| {
@@ -517,6 +524,12 @@ fn write_html_findings_table<W: Write>(
             out.write_all(b"</code></td><td>")?;
             write_escaped_html(out, &reveal_str)?;
             out.write_all(b"</td>")?;
+        }
+        if options.include_value_hmac {
+            let hmac_str = format_hmac_hex(&finding.value_hmac);
+            out.write_all(b"<td><code>")?;
+            out.write_all(hmac_str.as_bytes())?;
+            out.write_all(b"</code></td>")?;
         }
         out.write_all(b"</tr>")?;
         Ok(())

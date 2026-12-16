@@ -706,3 +706,122 @@ fn f9_long_case_insensitive_user_signature_over_16kib_does_not_panic() {
         }]
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn literal_set_and_gaps_support_unicode_nbsp_nnbsp_and_newlines() {
+    let mut dicts = InMemoryDictionaryProvider::new();
+    dicts.insert_bin_table(
+        "agencies",
+        BinTable::from_entries(["ФСБ России", "мвд россии"]),
+    );
+
+    let det_exact = make_detector(
+        0,
+        "ru.sec.exact",
+        "[\\p{Cyrillic} \t\u{00A0}\u{202F}\n]{3,64}",
+        BoundaryRule::symmetric(BoundarySpec::WordUnicode),
+        RecognizerSpec::LiteralSet {
+            dict_ref: String::from("agencies"),
+            case_insensitive: false,
+            word_stem_ru: false,
+        },
+    );
+    let det_ci = make_detector(
+        1,
+        "ru.sec.ci",
+        "[\\p{Cyrillic} \t\u{00A0}\u{202F}\n]{3,64}",
+        BoundaryRule::symmetric(BoundarySpec::WordUnicode),
+        RecognizerSpec::LiteralSet {
+            dict_ref: String::from("agencies"),
+            case_insensitive: true,
+            word_stem_ru: false,
+        },
+    );
+    let det_kv = make_detector(
+        2,
+        "secret.kv",
+        r"[A-Za-z0-9]{4,16}",
+        BoundaryRule::symmetric(BoundarySpec::WordUnicode),
+        RecognizerSpec::KeyValueAssign {
+            keys: vec![String::from("password")],
+            operators: vec![String::from("="), String::from(":")],
+            allow_quoted: true,
+            max_gap_bytes: 2,
+            also_cell_only: false,
+        },
+    );
+    let det_dp = make_detector(
+        3,
+        "auth.pair",
+        r"[A-Za-z0-9]{4,16}",
+        BoundaryRule::symmetric(BoundarySpec::WordUnicode),
+        RecognizerSpec::DelimitedPair {
+            left_pattern: r"[a-z]{1,32}@[a-z]{1,32}\.[a-z]{1,8}".to_owned(),
+            left_boundary: BoundarySpec::WordUnicode,
+            delimiters: vec![String::from(":")],
+            max_gap_bytes: 2,
+        },
+    );
+
+    let rules = [
+        RuleInput {
+            detector: &det_exact,
+            dictionaries: &dicts,
+        },
+        RuleInput {
+            detector: &det_ci,
+            dictionaries: &dicts,
+        },
+        RuleInput {
+            detector: &det_kv,
+            dictionaries: &dicts,
+        },
+        RuleInput {
+            detector: &det_dp,
+            dictionaries: &dicts,
+        },
+    ];
+    let program = EngineProgram::compile(&rules, &[]).expect("compile");
+    let mut scratch = EngineScratch::new(&program, ADS_SCRATCH_MIN_BYTES).expect("scratch");
+
+    let text = "Сотрудник ФСБ\u{00A0}России, МВД\u{202F}\n\tРоссии, ФСБРоссии, password\u{202F}=\u{00A0}Secr3t1, user@mail.ru\u{00A0}:\u{202F}Passw0rd2";
+    let spans = program
+        .scan_window(
+            &mut scratch,
+            &ScanWindowContext {
+                text,
+                core_range: 0..text.len(),
+                is_bof: true,
+                is_eof: true,
+                is_cell: false,
+            },
+        )
+        .expect("scan");
+
+    let exact_hits: Vec<&str> = spans
+        .iter()
+        .filter(|s| s.rule_index == 0)
+        .map(|s| &text[s.start..s.end])
+        .collect();
+    let ci_hits: Vec<&str> = spans
+        .iter()
+        .filter(|s| s.rule_index == 1)
+        .map(|s| &text[s.start..s.end])
+        .collect();
+    let kv_hits: Vec<&str> = spans
+        .iter()
+        .filter(|s| s.rule_index == 2)
+        .map(|s| &text[s.start..s.end])
+        .collect();
+    let dp_hits: Vec<&str> = spans
+        .iter()
+        .filter(|s| s.rule_index == 3)
+        .map(|s| &text[s.start..s.end])
+        .collect();
+
+    assert_eq!(exact_hits, vec!["ФСБ\u{00A0}России"]);
+    assert_eq!(ci_hits, vec!["ФСБ\u{00A0}России", "МВД\u{202F}\n\tРоссии"]);
+    assert_eq!(kv_hits, vec!["Secr3t1"]);
+    assert_eq!(dp_hits, vec!["Passw0rd2"]);
+}

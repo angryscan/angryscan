@@ -12,7 +12,7 @@ use rust_xlsxwriter::{Workbook, Worksheet};
 
 use crate::error::ExportError;
 use crate::format_util::{
-    csv_context_header, format_locator, is_ru_locale, localized_object_status,
+    csv_context_header, format_hmac_hex, format_locator, is_ru_locale, localized_object_status,
     localized_scan_status, localized_severity,
 };
 
@@ -360,6 +360,9 @@ fn write_distinct_values_sheet(
         headers.push(l.t("report-col-value"));
         headers.push(l.t("report-col-reveal-status"));
     }
+    if options.include_value_hmac {
+        headers.push(l.t("report-col-value-hmac"));
+    }
 
     let mut paged = PagedXlsxSheet::open(workbook, base_name, headers, XLSX_MAX_ROWS_PER_SHEET)?;
 
@@ -377,6 +380,9 @@ fn write_distinct_values_sheet(
         let (raw_val, reveal_status) =
             resolve_distinct_raw_value(store, meta, &distinct, table, options)?;
         let reveal_str = reveal_status.map_or_else(String::new, |s| s.to_string());
+        let hmac_str = options
+            .include_value_hmac
+            .then(|| format_hmac_hex(&distinct.value_hmac));
 
         let mut cells: Vec<&str> = vec![
             detector_key,
@@ -390,6 +396,9 @@ fn write_distinct_values_sheet(
         if options.include_raw_values {
             cells.push(raw_val.as_deref().map_or("", String::as_str));
             cells.push(&reveal_str);
+        }
+        if let Some(ref hmac) = hmac_str {
+            cells.push(hmac.as_str());
         }
         paged.write_row(&cells)?;
     }
@@ -422,6 +431,9 @@ fn write_findings_sheets(
         headers.push(l.t("report-col-value"));
         headers.push(l.t("report-col-reveal-status"));
     }
+    if options.include_value_hmac {
+        headers.push(l.t("report-col-value-hmac"));
+    }
 
     let mut paged = PagedXlsxSheet::open(
         workbook,
@@ -447,6 +459,9 @@ fn write_findings_sheets(
         let (raw_val, reveal_status) =
             resolve_finding_raw_value(meta, encoding, detector_key, finding, options);
         let reveal_str = reveal_status.map_or_else(String::new, |s| s.to_string());
+        let hmac_str = options
+            .include_value_hmac
+            .then(|| format_hmac_hex(&finding.value_hmac));
 
         let mut cells: Vec<&str> = vec![
             &obj_id,
@@ -464,6 +479,9 @@ fn write_findings_sheets(
         if options.include_raw_values {
             cells.push(raw_val.as_deref().map_or("", String::as_str));
             cells.push(&reveal_str);
+        }
+        if let Some(ref hmac) = hmac_str {
+            cells.push(hmac.as_str());
         }
         paged.write_row(&cells)
     })

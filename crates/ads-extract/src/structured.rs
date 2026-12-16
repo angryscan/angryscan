@@ -38,7 +38,7 @@ pub(crate) const PLAIN_TEXT_AND_CODE_EXTENSIONS: &[&str] = &[
     "cs", "kt", "swift", "sh", "bash", "zsh", "toml", "css", "scss",
 ];
 
-const CSV_AND_TSV_EXTENSIONS: &[&str] = &["csv", "tsv"];
+const CSV_AND_TSV_EXTENSIONS: &[&str] = &["csv", "tsv", "tab"];
 
 /// Returns `true` if `ext` is a plain-text, code, or CSV/TSV extension that structured
 /// markup/config `Magic` probes (HTML, XML, YAML) must not hijack.
@@ -115,21 +115,6 @@ pub(crate) fn decode_probe_text(
         let _ = decoder.decode_to_string(body, &mut out, !has_more);
         Some(Cow::Owned(out))
     }
-}
-
-/// Reads up to `PROBE_HEAD_MAX_BYTES` from a random-access input without moving its sequential cursor.
-pub(crate) fn read_probe_head_at_zero(
-    input: &ExtractInput<'_>,
-    total_len: u64,
-) -> Result<Vec<u8>, ExtractError> {
-    let cap =
-        usize::try_from(total_len.min(u64::try_from(PROBE_HEAD_MAX_BYTES).unwrap_or(u64::MAX)))
-            .unwrap_or(PROBE_HEAD_MAX_BYTES);
-    let mut buf = vec![0u8; cap];
-    if cap > 0 {
-        input.read_exact_at(0, &mut buf)?;
-    }
-    Ok(buf)
 }
 
 /// Reads the initial `<= PROBE_HEAD_MAX_BYTES` from `input` and detects encoding + BOM length.
@@ -823,4 +808,111 @@ pub(crate) fn push_record_field(
         flush_record_batch(fields, batch_bytes, total_buffered_bytes, emitter)?;
     }
     Ok(())
+}
+
+/// Returns `true` when the first non-empty row of a tabular file (`CSV`, `XLSX`, `ODS`)
+/// matches a column-header row rather than a data row.
+#[must_use]
+pub fn looks_like_header_row(cells: &[&str]) -> bool {
+    let mut non_empty_cells = 0usize;
+    let mut alpha_cells = 0usize;
+
+    for raw in cells {
+        let s = raw.trim();
+        if s.is_empty() {
+            continue;
+        }
+        non_empty_cells += 1;
+
+        if s.chars().count() > 64 {
+            return false;
+        }
+        if s.contains('@') || s.contains("://") {
+            return false;
+        }
+
+        let bytes = s.as_bytes();
+        if bytes[0].is_ascii_digit()
+            || (bytes[0] == b'+' && bytes.get(1).is_some_and(u8::is_ascii_digit))
+        {
+            return false;
+        }
+
+        if bytes.windows(5).any(|w| {
+            w[0].is_ascii_digit()
+                && w[1].is_ascii_digit()
+                && matches!(w[2], b'.' | b'/' | b'-')
+                && w[3].is_ascii_digit()
+                && w[4].is_ascii_digit()
+        }) {
+            return false;
+        }
+
+        if bytes.iter().filter(|b| b.is_ascii_digit()).count() >= 4 {
+            return false;
+        }
+
+        if s.chars().any(char::is_alphabetic) {
+            alpha_cells += 1;
+        }
+
+        for tok in s.split_whitespace() {
+            if tok.chars().count() >= 8 && is_multiclass_token(tok) {
+                return false;
+            }
+        }
+    }
+
+    non_empty_cells >= 1 && alpha_cells.saturating_mul(2) >= non_empty_cells
+}
+
+fn is_multiclass_token(tok: &str) -> bool {
+    let mut has_alpha = false;
+    let mut has_digit = false;
+    let mut has_special = false;
+    for ch in tok.chars() {
+        if ch.is_alphabetic() {
+            has_alpha = true;
+        } else if ch.is_ascii_digit() {
+            has_digit = true;
+        } else if !ch.is_alphanumeric() {
+            has_special = true;
+        }
+        if has_alpha && has_digit && has_special {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::looks_like_header_row;
+
+    #[test]
+    fn looks_like_header_row_accepts_canonical_headers() {
+        assert!(looks_like_header_row(&[
+            "col_1", "inn", "ssn", "email", "user_id", "фио", "CardCol"
+        ]));
+        assert!(looks_like_header_row(&["id", "-", ""]));
+        assert!(looks_like_header_row(&["  name  ", "card"]));
+    }
+
+    #[test]
+    fn looks_like_header_row_rejects_data_rows_and_edge_cases() {
+        assert!(!looks_like_header_row(&[]));
+        assert!(!looks_like_header_row(&["", "   "]));
+        assert!(!looks_like_header_row(&["name", &"a".repeat(65)]));
+        assert!(!looks_like_header_row(&["alice@example.com", "name"]));
+        assert!(!looks_like_header_row(&["https://example.com", "name"]));
+        assert!(!looks_like_header_row(&["112-233-445 95", "fio"]));
+        assert!(!looks_like_header_row(&["+7 916 123 45 67", "fio"]));
+        assert!(!looks_like_header_row(&["123", "fio"]));
+        assert!(!looks_like_header_row(&["+7", "fio"]));
+        assert!(!looks_like_header_row(&["born 12.05", "fio"]));
+        assert!(!looks_like_header_row(&["val a1b2c3d4", "fio"]));
+        assert!(!looks_like_header_row(&["P@ssw0rd!", "fio"]));
+        assert!(!looks_like_header_row(&["sk_live_abc1", "fio"]));
+        assert!(!looks_like_header_row(&["*", "-", "name"]));
+    }
 }

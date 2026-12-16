@@ -21,6 +21,7 @@ use crate::workspace::Workspace;
 
 /// Options for post-scan export via [`ExportService`].
 #[derive(Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ExportScanOptions<'a> {
     /// Target export format (`jsonl`, `csv`, `sarif`, `html`, `xlsx`).
     pub format: ExportFormat,
@@ -32,6 +33,8 @@ pub struct ExportScanOptions<'a> {
     pub excel_bom: bool,
     /// Emit raw matched values (`false` by default).
     pub include_raw_values: bool,
+    /// Emit 64-character hex `value_hmac` (`false` by default).
+    pub include_value_hmac: bool,
     /// Resolve and verify live raw values from source files using `Workspace` keys + `FormatLocatorResolver`.
     pub reveal_on_export: bool,
     /// Maximum rows per `XLSX` `Findings` sheet (clamped by `ads-export` to `2..=1_048_576`).
@@ -50,6 +53,7 @@ impl Default for ExportScanOptions<'_> {
             group_by: ExportGroupBy::Occurrence,
             excel_bom: false,
             include_raw_values: false,
+            include_value_hmac: false,
             reveal_on_export: false,
             xlsx_max_rows_per_sheet: XLSX_MAX_ROWS_PER_SHEET,
             tool_version: String::from(env!("CARGO_PKG_VERSION")),
@@ -77,6 +81,7 @@ impl fmt::Debug for ExportScanOptions<'_> {
             .field("group_by", &self.group_by)
             .field("excel_bom", &self.excel_bom)
             .field("include_raw_values", &self.include_raw_values)
+            .field("include_value_hmac", &self.include_value_hmac)
             .field("reveal_on_export", &self.reveal_on_export)
             .field("xlsx_max_rows_per_sheet", &self.xlsx_max_rows_per_sheet)
             .field("tool_version", &self.tool_version)
@@ -92,6 +97,8 @@ pub struct StreamingSinkOptions {
     pub format: StreamExportFormat,
     /// Whether raw matched values may be emitted (default `false`).
     pub include_raw_values: bool,
+    /// Whether 64-character hex `value_hmac` may be emitted (default `false`).
+    pub include_value_hmac: bool,
     /// Prepend UTF-8 BOM `\u{FEFF}` to `CSV` output.
     pub excel_bom: bool,
     /// Tool version string emitted in `SARIF` reports.
@@ -103,6 +110,7 @@ impl Default for StreamingSinkOptions {
         Self {
             format: StreamExportFormat::Jsonl,
             include_raw_values: false,
+            include_value_hmac: false,
             excel_bom: false,
             tool_version: String::from(env!("CARGO_PKG_VERSION")),
         }
@@ -204,6 +212,7 @@ impl<'a> ExportService<'a> {
             shared_packs: plan_state.packs.as_slice(),
             excel_bom: options.excel_bom,
             include_raw_values: options.include_raw_values,
+            include_value_hmac: options.include_value_hmac,
             reveal_on_export: reveal_ctx,
             xlsx_max_rows_per_sheet: options.xlsx_max_rows_per_sheet,
             tool_version: options.tool_version.clone(),
@@ -226,6 +235,7 @@ impl<'a> ExportService<'a> {
             format: options.format,
             localizer: self.workspace.localizer().clone(),
             include_raw_values: options.include_raw_values,
+            include_value_hmac: options.include_value_hmac,
             excel_bom: options.excel_bom,
             tool_version: options.tool_version.clone(),
         };

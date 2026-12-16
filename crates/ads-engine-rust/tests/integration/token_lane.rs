@@ -77,6 +77,9 @@ fn token_lane_bip39_12_and_24_words() {
             stop_dict_ref: None,
             allow_all_caps: false,
             allow_initials: false,
+            allow_hyphenated: false,
+            max_hyphen_parts: 3,
+            sequences: Vec::new(),
         },
     );
     let rules = [RuleInput {
@@ -145,6 +148,9 @@ fn token_lane_fio_ru_normal_caps_initials_stopwords_and_separators() {
             stop_dict_ref: Some(String::from("ru_stop")),
             allow_all_caps: true,
             allow_initials: true,
+            allow_hyphenated: false,
+            max_hyphen_parts: 3,
+            sequences: Vec::new(),
         },
     );
     let fio_ru_positional = make_token_detector(
@@ -168,6 +174,9 @@ fn token_lane_fio_ru_normal_caps_initials_stopwords_and_separators() {
             stop_dict_ref: Some(String::from("ru_stop")),
             allow_all_caps: true,
             allow_initials: true,
+            allow_hyphenated: false,
+            max_hyphen_parts: 3,
+            sequences: Vec::new(),
         },
     );
     let rules = [
@@ -294,6 +303,9 @@ fn token_lane_fio_us() {
             stop_dict_ref: None,
             allow_all_caps: true,
             allow_initials: true,
+            allow_hyphenated: false,
+            max_hyphen_parts: 3,
+            sequences: Vec::new(),
         },
     );
     let rules = [RuleInput {
@@ -337,6 +349,9 @@ fn f6_invalid_token_sequence_returns_compile_error_instead_of_panicking() {
             stop_dict_ref: None,
             allow_all_caps: false,
             allow_initials: false,
+            allow_hyphenated: false,
+            max_hyphen_parts: 3,
+            sequences: Vec::new(),
         },
     );
     let zero_wc = make_token_detector(
@@ -352,6 +367,9 @@ fn f6_invalid_token_sequence_returns_compile_error_instead_of_panicking() {
             stop_dict_ref: None,
             allow_all_caps: false,
             allow_initials: false,
+            allow_hyphenated: false,
+            max_hyphen_parts: 3,
+            sequences: Vec::new(),
         },
     );
 
@@ -394,6 +412,9 @@ fn token_lane_latin_title_diacritics_dict_stop_and_suffix() {
             stop_dict_ref: Some(String::from("latin_stop")),
             allow_all_caps: true,
             allow_initials: false,
+            allow_hyphenated: false,
+            max_hyphen_parts: 3,
+            sequences: Vec::new(),
         },
     );
     let without_stop = make_token_detector(
@@ -416,6 +437,9 @@ fn token_lane_latin_title_diacritics_dict_stop_and_suffix() {
             stop_dict_ref: None,
             allow_all_caps: true,
             allow_initials: false,
+            allow_hyphenated: false,
+            max_hyphen_parts: 3,
+            sequences: Vec::new(),
         },
     );
 
@@ -459,4 +483,224 @@ fn token_lane_latin_title_diacritics_dict_stop_and_suffix() {
 
     assert_eq!(r0, vec!["Élodie Bränd", "Ömer Bränd"]);
     assert_eq!(r1, vec!["Élodie Bränd", "Ömer Bränd", "Élodie MÜLLER"]);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn token_lane_unicode_spaces_allow_hyphenated_and_positional_sequences() {
+    use ads_pack::TokenSequenceTemplate;
+
+    let mut dicts = InMemoryDictionaryProvider::new();
+    dicts.insert_fst_set("ru_first", FstSet::from_entries(["иван", "сергей"]));
+    dicts.insert_fst_set(
+        "ru_last",
+        FstSet::from_entries(["орлов", "денисов", "иванов"]),
+    );
+    dicts.insert_fst_set("ru_stop", FstSet::from_entries(["договор"]));
+
+    dicts.insert_fst_set("us_first", FstSet::from_entries(["john", "bryan"]));
+    dicts.insert_fst_set(
+        "us_last",
+        FstSet::from_entries(["smith", "jones", "brown", "grant"]),
+    );
+
+    let ru_fio = make_token_detector(
+        0,
+        "ru.full_name",
+        "[\\p{Cyrillic}.-]{2,40}(?:[ \t\r\n\u{00A0}\u{202F}]{0,16}[\\p{Cyrillic}.-]{2,40}){1,2}",
+        RecognizerSpec::TokenSequence {
+            alphabet: TokenAlphabet::CyrillicTitle,
+            word_counts: vec![2, 3],
+            min_word_len: 2,
+            max_word_len: 32,
+            token_rules: vec![
+                TokenRule::Dict {
+                    dict_ref: String::from("ru_last"),
+                },
+                TokenRule::Dict {
+                    dict_ref: String::from("ru_first"),
+                },
+                TokenRule::SuffixAny {
+                    suffixes: vec![String::from("ович"), String::from("евич")],
+                },
+            ],
+            stop_dict_ref: Some(String::from("ru_stop")),
+            allow_all_caps: true,
+            allow_initials: true,
+            allow_hyphenated: true,
+            max_hyphen_parts: 3,
+            sequences: vec![
+                TokenSequenceTemplate {
+                    rules: vec![0, 1],
+                    allow_initials_mask: 0b10,
+                    comma_after_index: None,
+                },
+                TokenSequenceTemplate {
+                    rules: vec![1, 0],
+                    allow_initials_mask: 0b01,
+                    comma_after_index: None,
+                },
+                TokenSequenceTemplate {
+                    rules: vec![1, 2, 0],
+                    allow_initials_mask: 0b011,
+                    comma_after_index: None,
+                },
+            ],
+        },
+    );
+
+    let us_fio = make_token_detector(
+        1,
+        "us.full_name",
+        "[A-Za-z.,-]{2,32}(?:,[ \t\r\n\u{00A0}\u{202F}]{1,16}|[ \t\r\n\u{00A0}\u{202F}]{1,16})[A-Za-z.-]{2,32}",
+        RecognizerSpec::TokenSequence {
+            alphabet: TokenAlphabet::LatinTitle,
+            word_counts: vec![2],
+            min_word_len: 2,
+            max_word_len: 24,
+            token_rules: vec![
+                TokenRule::Dict {
+                    dict_ref: String::from("us_first"),
+                },
+                TokenRule::Dict {
+                    dict_ref: String::from("us_last"),
+                },
+            ],
+            stop_dict_ref: None,
+            allow_all_caps: true,
+            allow_initials: false,
+            allow_hyphenated: true,
+            max_hyphen_parts: 3,
+            sequences: vec![
+                TokenSequenceTemplate {
+                    rules: vec![0, 1],
+                    allow_initials_mask: 0,
+                    comma_after_index: None,
+                },
+                TokenSequenceTemplate {
+                    rules: vec![1, 0],
+                    allow_initials_mask: 0,
+                    comma_after_index: Some(0),
+                },
+            ],
+        },
+    );
+
+    let rules = [
+        RuleInput {
+            detector: &ru_fio,
+            dictionaries: &dicts,
+        },
+        RuleInput {
+            detector: &us_fio,
+            dictionaries: &dicts,
+        },
+    ];
+    let program = EngineProgram::compile(&rules, &[]).expect("compile");
+    let mut scratch = EngineScratch::new(&program, ADS_SCRATCH_MIN_BYTES).expect("scratch");
+
+    // 1. Unicode spaces with initials (3-byte \u{202F} = 2 chars <= MAX_INITIAL_SEP_CHARS = 2, 6 bytes)
+    let ok_ru_init = "И.\u{202F}И.\u{00A0}Иванов";
+    let ok_ru_init2 = "И.\u{202F}\u{202F}И.\u{00A0}\u{202F}Иванов";
+    let bad_ru_init3 = "И.\u{202F}\u{202F}\u{202F}И.\u{00A0}Иванов";
+    let ok_ru_hyph = "В.Ю. Орлов-Денисов";
+    let bad_ru_stop_hyph = "Иван Орлов-Договор";
+    let bad_ru_all_init = "И. И. И.";
+    let ok_16_nnbsp = format!("Иван{}Иванов", "\u{202F}".repeat(16));
+    let bad_17_nnbsp = format!("Иван{}Иванов", "\u{202F}".repeat(17));
+
+    for text in [ok_ru_init, ok_ru_init2, ok_ru_hyph, ok_16_nnbsp.as_str()] {
+        let spans = program
+            .scan_window(
+                &mut scratch,
+                &ScanWindowContext {
+                    text,
+                    core_range: 0..text.len(),
+                    is_bof: true,
+                    is_eof: true,
+                    is_cell: false,
+                },
+            )
+            .expect("scan");
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.rule_index == 0 && s.start == 0 && s.end == text.len()),
+            "expected full RU match for {text:?}, got {spans:?}"
+        );
+    }
+
+    for text in [
+        bad_ru_init3,
+        bad_ru_stop_hyph,
+        bad_ru_all_init,
+        bad_17_nnbsp.as_str(),
+    ] {
+        let spans = program
+            .scan_window(
+                &mut scratch,
+                &ScanWindowContext {
+                    text,
+                    core_range: 0..text.len(),
+                    is_bof: true,
+                    is_eof: true,
+                    is_cell: false,
+                },
+            )
+            .expect("scan");
+        assert!(
+            !spans
+                .iter()
+                .any(|s| s.rule_index == 0 && s.start == 0 && s.end == text.len()),
+            "unexpected RU match for {text:?}, got {spans:?}"
+        );
+    }
+
+    // 2. US FIO: hyphenated ("John Smith-Jones"), Last, First ("Brown, Bryan", "Smith, John"),
+    //    and rejections ("John-Server Smith", "-John Smith", "John Smith-", "John Smith--Jones").
+    for text in ["John Smith-Jones", "Brown, Bryan", "Smith,\u{00A0}John"] {
+        let spans = program
+            .scan_window(
+                &mut scratch,
+                &ScanWindowContext {
+                    text,
+                    core_range: 0..text.len(),
+                    is_bof: true,
+                    is_eof: true,
+                    is_cell: false,
+                },
+            )
+            .expect("scan");
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.rule_index == 1 && s.start == 0 && s.end == text.len()),
+            "expected full US match for {text:?}, got {spans:?}"
+        );
+    }
+
+    for text in [
+        "John-Server Smith",
+        "-John Smith",
+        "John Smith-",
+        "John Smith--Jones",
+        "John Smith-Jones-Brown-Smith",
+    ] {
+        let spans = program
+            .scan_window(
+                &mut scratch,
+                &ScanWindowContext {
+                    text,
+                    core_range: 0..text.len(),
+                    is_bof: true,
+                    is_eof: true,
+                    is_cell: false,
+                },
+            )
+            .expect("scan");
+        assert!(
+            !spans.iter().any(|s| s.rule_index == 1),
+            "unexpected US match for {text:?}, got {spans:?}"
+        );
+    }
 }
