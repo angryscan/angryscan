@@ -67,7 +67,7 @@ pub use registry::{
     MAX_REGISTRY_INDEX_BYTES, RegistryCompanionEntry, RegistryIndex, RegistryModuleEntry,
     RegistryTrustStore, VerifiedBundle, install_adsbundle_to_modules_dir,
     verify_adsbundle_bytes, verify_adsbundle_file, verify_adsbundle_file_streaming,
-    verify_adsbundle_reader,
+    verify_adsbundle_reader, verify_signed_registry_index,
 };
 pub use supervisor::{
     DEFAULT_MAX_CONSECUTIVE_FAULTS, PluginState, PluginSupervisor, PluginValidatorDispatcher,

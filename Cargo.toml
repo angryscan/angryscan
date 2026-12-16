@@ -14,6 +14,8 @@ members = [
     "crates/ads-extract",
     "crates/ads-flow",
     "crates/ads-plugin",
+    "crates/ads-plugin-runtime",
+    "crates/ads-plugin-host",
     "crates/ads-plugin-sdk",
     "crates/ads-reveal",
     "crates/ads-config",

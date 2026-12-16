@@ -525,6 +525,31 @@ fn is_safe_tar_path(path: &str) -> bool {
         .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
 }
 
+/// Verifies a signed `bundle-index.json` + `bundle-index.sig` pair offline against
+/// `trust_store`, validates the JSON schema and module/companion path safety, and returns the
+/// parsed [`RegistryIndex`] along with its [`NativeTrustOrigin`].
+pub fn verify_signed_registry_index(
+    index_bytes: &[u8],
+    sig_bytes: &[u8],
+    trust_store: &RegistryTrustStore,
+) -> Result<(RegistryIndex, NativeTrustOrigin), BundleError> {
+    if index_bytes.len() > MAX_REGISTRY_INDEX_BYTES {
+        return Err(BundleError::InvalidRegistryIndex(format!(
+            "index.json size {} exceeds limit of {MAX_REGISTRY_INDEX_BYTES} bytes",
+            index_bytes.len()
+        )));
+    }
+    if sig_bytes.len() != ED25519_SIGNATURE_LEN {
+        return Err(BundleError::InvalidRegistrySignature);
+    }
+    let trust_origin = trust_store
+        .verify_signature(index_bytes, sig_bytes)
+        .ok_or(BundleError::InvalidRegistrySignature)?;
+    let index = parse_and_validate_index(index_bytes)?;
+    let _ = validate_index_entries(&index)?;
+    Ok((index, trust_origin))
+}
+
 fn parse_and_validate_index(index_bytes: &[u8]) -> Result<RegistryIndex, BundleError> {
     let json_val: Value = serde_json::from_slice(index_bytes)
         .map_err(|e| BundleError::InvalidRegistryIndex(format!("JSON parse error: {e}")))?;
