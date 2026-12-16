@@ -35,7 +35,7 @@ use crate::zip::ZipArchive;
 use super::LocatorResolverDelegate;
 use super::verify_util::{
     CatalogRule, MAX_CONTEXT_RADIUS_CHARS, build_context_window, resolve_text_from_cell_or_node,
-    verify_utf8_span_window,
+    verify_leaf_text_with_optional_range, verify_utf8_span_window,
 };
 
 const MAX_NON_EMPTY_COL_REPEAT: u64 = 64;
@@ -1248,66 +1248,6 @@ fn merge_pdf_leaf_meta(base: &mut ResolvedContextMeta, extra: ResolvedContextMet
     }
 }
 
-fn verify_pdf_page_text(
-    page_text: &str,
-    range_opt: Option<(u64, u64)>,
-    req: &ResolveLocatorRequest<'_>,
-    rule: CatalogRule<'_>,
-    master_key: &LedgerMasterKey,
-    meta: ResolvedContextMeta,
-) -> ResolveOutcome {
-    if let Some((raw_start, raw_end)) = range_opt {
-        let len_u64 = page_text.len() as u64;
-        let max_match = rule.max_match_bytes() as u64;
-        if raw_start > raw_end || raw_end > len_u64 || (raw_end - raw_start) > max_match {
-            return ResolveOutcome::Resolved(ResolvedLocatorSpan {
-                matched_value: Zeroizing::new(String::new()),
-                status: SpanVerifyStatus::NotAMatch,
-                context_window: Zeroizing::new(String::new()),
-                match_range_in_window: 0..0,
-                metadata: meta,
-            });
-        }
-        let s = usize::try_from(raw_start).unwrap_or(0);
-        let e = usize::try_from(raw_end).unwrap_or(0);
-        if !page_text.is_char_boundary(s) || !page_text.is_char_boundary(e) {
-            return ResolveOutcome::Resolved(ResolvedLocatorSpan {
-                matched_value: Zeroizing::new(String::new()),
-                status: SpanVerifyStatus::NotAMatch,
-                context_window: Zeroizing::new(String::new()),
-                match_range_in_window: 0..0,
-                metadata: meta,
-            });
-        }
-        let status = match verify_utf8_span_window(
-            page_text,
-            s..e,
-            true,
-            true,
-            rule,
-            req.custom_validator,
-            master_key,
-            req.expected_value_hmac,
-        ) {
-            Ok(st) => st,
-            Err(err) => return *err,
-        };
-        let matched_value = Zeroizing::new(String::from(&page_text[s..e]));
-        let radius = req.context_radius_chars.min(MAX_CONTEXT_RADIUS_CHARS);
-        let (context_window, match_range_in_window) =
-            build_context_window(page_text, s..e, radius);
-        return ResolveOutcome::Resolved(ResolvedLocatorSpan {
-            matched_value,
-            status,
-            context_window,
-            match_range_in_window,
-            metadata: meta,
-        });
-    }
-
-    resolve_text_from_cell_or_node(page_text, false, req, rule, master_key, meta)
-}
-
 fn resolve_pdf_page_via_delegates(
     source: &Arc<dyn RandomAccessSource>,
     name_hint: Option<&str>,
@@ -1371,9 +1311,10 @@ pub(crate) fn resolve_pdf_page_from_source(
 
     match builtin_res {
         Ok(Some(text)) => {
-            let primary = verify_pdf_page_text(
+            let primary = verify_leaf_text_with_optional_range(
                 &text,
                 range_opt,
+                false,
                 req,
                 rule,
                 master_key,
@@ -1395,9 +1336,10 @@ pub(crate) fn resolve_pdf_page_from_source(
                 if let Some(m) = opt_meta {
                     merge_pdf_leaf_meta(&mut delegate_meta, m);
                 }
-                let fallback = verify_pdf_page_text(
+                let fallback = verify_leaf_text_with_optional_range(
                     &delegate_text,
                     range_opt,
+                    false,
                     req,
                     rule,
                     master_key,
@@ -1426,7 +1368,9 @@ pub(crate) fn resolve_pdf_page_from_source(
                 if let Some(m) = opt_meta {
                     merge_pdf_leaf_meta(&mut leaf_meta, m);
                 }
-                verify_pdf_page_text(&text, range_opt, req, rule, master_key, leaf_meta)
+                verify_leaf_text_with_optional_range(
+                    &text, range_opt, false, req, rule, master_key, leaf_meta,
+                )
             } else {
                 match other {
                     Ok(None) => ResolveOutcome::Resolved(ResolvedLocatorSpan {

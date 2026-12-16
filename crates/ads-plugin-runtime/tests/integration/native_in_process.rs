@@ -91,7 +91,7 @@ impl RuntimeChildStream for RecordingChild {
     fn abort(self: Box<Self>) {}
 }
 
-impl RuntimeExtractorSink for RecordingSink {
+impl RuntimeExtractorSink<'static> for RecordingSink {
     fn emit_chunk(
         &mut self,
         text: &str,

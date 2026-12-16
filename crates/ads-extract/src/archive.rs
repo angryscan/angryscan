@@ -983,30 +983,21 @@ pub fn materialize_sequential_for_random_access(
         return materialize_zip_source(input, ctx);
     }
 
-    let (session, local_session, tripwire) =
-        if ctx.depth > 0 && ctx.quota_session.is_some() {
-            // Child streams at `depth > 0` are already metered into `ctx.quota_session` by their
-            // parent container's reader. Only enforce `max_depth` on the root session and bound
-            // this 1:1 spill copy with an isolated local session (`max_expanded_bytes`) so we do
-            // not double-count expanded bytes or inflate the parent's compression ratio.
-            let limits = effective_limits(ctx);
-            if let Some(root) = &ctx.quota_session {
-                let mut guard = root.lock().unwrap_or_else(PoisonError::into_inner);
-                guard.record_expansion(ctx.depth, 0, 0)?;
-            }
-            (
-                Arc::new(Mutex::new(ContainerQuotaGuard::new(limits).session())),
-                None,
-                Arc::new(QuotaTripwire::new()),
-            )
-        } else {
-            let quota = ContainerQuotaState::from_context(ctx)?;
-            (
-                Arc::clone(&quota.session),
-                quota.local_session(),
-                Arc::clone(&quota.tripwire),
-            )
-        };
+    // Always isolate 1:1 spill copying in a local `ArchiveQuotaSession` (bounded by
+    // `limits.max_expanded_bytes`) so `ctx.quota_session` does not double-count `compressed`
+    // bytes or pre-inflate `expanded` by `+C` before the actual extractor runs (at any depth).
+    // When `ctx.quota_session` is present, enforce only `max_depth` on it.
+    let limits = effective_limits(ctx);
+    if let Some(root) = &ctx.quota_session {
+        let mut guard = root.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.record_expansion(ctx.depth, 0, 0)?;
+    }
+    let session = Arc::new(Mutex::new(ContainerQuotaGuard::new(limits).session()));
+    {
+        let mut guard = session.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.record_expansion(ctx.depth, 0, 0)?;
+    }
+    let tripwire = Arc::new(QuotaTripwire::new());
     let known = input.known_len();
     let counting = CompressedCountingReader::new(input, Arc::clone(&tripwire), ctx.cancel);
     let counter = counting.counter();
@@ -1017,7 +1008,7 @@ pub fn materialize_sequential_for_random_access(
         0,
         ctx.depth,
         session,
-        local_session,
+        None,
         tripwire,
         ctx.cancel,
         Some(io_error),

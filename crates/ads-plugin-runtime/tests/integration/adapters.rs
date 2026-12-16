@@ -245,7 +245,7 @@ impl ExtractorRuntimeBackend for MockArchiveBackend {
         &self,
         source: &mut dyn RuntimeExtractorSource,
         _ctx: &RuntimeExtractContext,
-        sink: &mut dyn RuntimeExtractorSink,
+        sink: &mut dyn RuntimeExtractorSink<'_>,
         _cancel: Option<&AtomicBool>,
     ) -> Result<RuntimeExtractOutcome, PluginError> {
         let mut buf = [0u8; 64];
@@ -298,11 +298,11 @@ impl ExtractorRuntimeBackend for MockArchiveBackend {
         Ok(None)
     }
 
-    fn resolve_archive_entry(
+    fn resolve_archive_entry<'a>(
         &self,
         source: &mut dyn RuntimeExtractorSource,
         entry_path: &str,
-        mut child_stream: Box<dyn RuntimeChildStream>,
+        mut child_stream: Box<dyn RuntimeChildStream + 'a>,
         _cancel: Option<&AtomicBool>,
     ) -> Result<(), PluginError> {
         let mut tmp = [0u8; 64];
@@ -486,7 +486,7 @@ impl ExtractorRuntimeBackend for MockParquetRevealBackend {
         &self,
         _source: &mut dyn RuntimeExtractorSource,
         _ctx: &RuntimeExtractContext,
-        _sink: &mut dyn RuntimeExtractorSink,
+        _sink: &mut dyn RuntimeExtractorSink<'_>,
         _cancel: Option<&AtomicBool>,
     ) -> Result<RuntimeExtractOutcome, PluginError> {
         Ok(RuntimeExtractOutcome::Completed {
@@ -525,11 +525,11 @@ impl ExtractorRuntimeBackend for MockParquetRevealBackend {
         Ok(None)
     }
 
-    fn resolve_archive_entry(
+    fn resolve_archive_entry<'a>(
         &self,
         _source: &mut dyn RuntimeExtractorSource,
         _entry_path: &str,
-        _child_stream: Box<dyn RuntimeChildStream>,
+        _child_stream: Box<dyn RuntimeChildStream + 'a>,
         _cancel: Option<&AtomicBool>,
     ) -> Result<(), PluginError> {
         Ok(())
@@ -989,7 +989,7 @@ fn plugin_extractor_adapter_progress_commits_and_resets_stall_watchdog_in_scan_p
             &self,
             _source: &mut dyn RuntimeExtractorSource,
             _ctx: &RuntimeExtractContext,
-            sink: &mut dyn RuntimeExtractorSink,
+            sink: &mut dyn RuntimeExtractorSink<'_>,
             _cancel: Option<&AtomicBool>,
         ) -> Result<RuntimeExtractOutcome, PluginError> {
             // Exceed 100ms stall timeout via 10 x 25ms steps, emitting progress each step.
@@ -1019,11 +1019,11 @@ fn plugin_extractor_adapter_progress_commits_and_resets_stall_watchdog_in_scan_p
             Ok(None)
         }
 
-        fn resolve_archive_entry(
+        fn resolve_archive_entry<'a>(
             &self,
             _source: &mut dyn RuntimeExtractorSource,
             _entry_path: &str,
-            _child_stream: Box<dyn RuntimeChildStream>,
+            _child_stream: Box<dyn RuntimeChildStream + 'a>,
             _cancel: Option<&AtomicBool>,
         ) -> Result<(), PluginError> {
             Ok(())
@@ -1240,7 +1240,7 @@ fn plugin_extractor_adapter_child_stream_accounts_prebuffered_and_concurrent_com
             &self,
             source: &mut dyn RuntimeExtractorSource,
             _ctx: &RuntimeExtractContext,
-            sink: &mut dyn RuntimeExtractorSink,
+            sink: &mut dyn RuntimeExtractorSink<'_>,
             _cancel: Option<&AtomicBool>,
         ) -> Result<RuntimeExtractOutcome, PluginError> {
             // Read the entire compressed solid block BEFORE opening any child stream.
@@ -1282,11 +1282,11 @@ fn plugin_extractor_adapter_child_stream_accounts_prebuffered_and_concurrent_com
             Ok(None)
         }
 
-        fn resolve_archive_entry(
+        fn resolve_archive_entry<'a>(
             &self,
             _source: &mut dyn RuntimeExtractorSource,
             _entry_path: &str,
-            _child_stream: Box<dyn RuntimeChildStream>,
+            _child_stream: Box<dyn RuntimeChildStream + 'a>,
             _cancel: Option<&AtomicBool>,
         ) -> Result<(), PluginError> {
             Ok(())
@@ -1392,7 +1392,7 @@ fn plugin_extractor_adapter_disabled_faulted_never_falls_through_to_text_clean()
             &self,
             _source: &mut dyn RuntimeExtractorSource,
             _ctx: &RuntimeExtractContext,
-            _sink: &mut dyn RuntimeExtractorSink,
+            _sink: &mut dyn RuntimeExtractorSink<'_>,
             _cancel: Option<&AtomicBool>,
         ) -> Result<RuntimeExtractOutcome, PluginError> {
             Err(PluginError::PluginInvocationFailed {
@@ -1410,11 +1410,11 @@ fn plugin_extractor_adapter_disabled_faulted_never_falls_through_to_text_clean()
             Ok(None)
         }
 
-        fn resolve_archive_entry(
+        fn resolve_archive_entry<'a>(
             &self,
             _source: &mut dyn RuntimeExtractorSource,
             _entry_path: &str,
-            _child_stream: Box<dyn RuntimeChildStream>,
+            _child_stream: Box<dyn RuntimeChildStream + 'a>,
             _cancel: Option<&AtomicBool>,
         ) -> Result<(), PluginError> {
             Ok(())
@@ -1488,7 +1488,7 @@ fn plugin_extractor_adapter_discards_finished_children_when_source_errors() {
             &self,
             source: &mut dyn RuntimeExtractorSource,
             _ctx: &RuntimeExtractContext,
-            sink: &mut dyn RuntimeExtractorSink,
+            sink: &mut dyn RuntimeExtractorSink<'_>,
             _cancel: Option<&AtomicBool>,
         ) -> Result<RuntimeExtractOutcome, PluginError> {
             let mut child = sink.open_child_stream("partial.txt", None, None, None)?;
@@ -1513,11 +1513,11 @@ fn plugin_extractor_adapter_discards_finished_children_when_source_errors() {
             Ok(None)
         }
 
-        fn resolve_archive_entry(
+        fn resolve_archive_entry<'a>(
             &self,
             _source: &mut dyn RuntimeExtractorSource,
             _entry_path: &str,
-            _child_stream: Box<dyn RuntimeChildStream>,
+            _child_stream: Box<dyn RuntimeChildStream + 'a>,
             _cancel: Option<&AtomicBool>,
         ) -> Result<(), PluginError> {
             Ok(())
@@ -1560,4 +1560,454 @@ fn plugin_extractor_adapter_discards_finished_children_when_source_errors() {
         "finished children must be discarded when source errors, got {} children",
         sink.children.len()
     );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn plugin_locator_delegate_supports_filtering_and_xls_cell_byte_range_reveal() {
+    use ads_extract::FormatLocatorResolver;
+    use ads_mask::MaskConfig;
+    use ads_reveal::{
+        InMemoryDetectorCatalog, LedgerMasterKey, LocatorResolver, ResolveLocatorRequest,
+        ResolveOutcome, SpanVerifyStatus, UserSigBoundary, UserSignatureSpec,
+    };
+    use ads_types::Locator;
+
+    struct MockDbAndXlsBackend;
+
+    impl ExtractorRuntimeBackend for MockDbAndXlsBackend {
+        fn extractor_capabilities(
+            &self,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<Option<RuntimeExtractorCapabilities>, PluginError> {
+            Ok(Some(RuntimeExtractorCapabilities {
+                format_name: String::from("xls"),
+                supported_formats: vec![String::from("xls"), String::from("sqlite")],
+                supports_structured_records: true,
+                supports_reveal_resolve: true,
+                ..RuntimeExtractorCapabilities::default()
+            }))
+        }
+
+        fn probe(
+            &self,
+            info: &RuntimeProbeInfo,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<RuntimeExtractorTierScore, PluginError> {
+            let matched = matches!(info.extension.as_deref(), Some("xls" | "sqlite"));
+            Ok(RuntimeExtractorTierScore {
+                supported: matched,
+                probe_match: if matched {
+                    RuntimeProbeMatch::ExtensionOnly
+                } else {
+                    RuntimeProbeMatch::None
+                },
+                confidence: 100,
+                tier: 150,
+                priority: 100,
+            })
+        }
+
+        fn extract_stream(
+            &self,
+            _source: &mut dyn RuntimeExtractorSource,
+            _ctx: &RuntimeExtractContext,
+            _sink: &mut dyn RuntimeExtractorSink<'_>,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<RuntimeExtractOutcome, PluginError> {
+            Ok(RuntimeExtractOutcome::Completed {
+                estimated: false,
+                encoding: Some(String::from("utf-8")),
+                detected_format: Some(String::from("xls")),
+            })
+        }
+
+        fn resolve_locator_text(
+            &self,
+            _source: &mut dyn RuntimeExtractorSource,
+            segments: &[LocatorSegment],
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<Option<RuntimeResolvedLocatorText>, PluginError> {
+            if matches!(
+                segments,
+                [
+                    LocatorSegment::SpreadsheetCell {
+                        sheet,
+                        row: 2,
+                        col: 3,
+                    },
+                    LocatorSegment::FileByteRange { .. }
+                ] if sheet == "Sheet1"
+            ) {
+                return Ok(Some(RuntimeResolvedLocatorText {
+                    text: String::from("prefix SECRET-CELL-TOKEN suffix"),
+                    format: Some(String::from("xls")),
+                    ..RuntimeResolvedLocatorText::default()
+                }));
+            }
+            Ok(None)
+        }
+
+        fn resolve_archive_entry<'a>(
+            &self,
+            _source: &mut dyn RuntimeExtractorSource,
+            _entry_path: &str,
+            _child_stream: Box<dyn RuntimeChildStream + 'a>,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<(), PluginError> {
+            Ok(())
+        }
+    }
+
+    let delegate = Arc::new(
+        PluginLocatorDelegate::new(
+            "plugin.xls_sqlite",
+            RuntimeExtractorCapabilities {
+                format_name: String::from("xls"),
+                supported_formats: vec![String::from("xls"), String::from("sqlite")],
+                supports_structured_records: true,
+                supports_reveal_resolve: true,
+                ..RuntimeExtractorCapabilities::default()
+            },
+            Arc::new(MockDbAndXlsBackend),
+        )
+        .with_extensions(["xls", "sqlite"]),
+    );
+
+    let resolver = FormatLocatorResolver::new().with_delegate(delegate);
+
+    // (a) Foreign DbRecord with empty file_path (e.g. non-file database URI) must NOT be intercepted.
+    let foreign_db_loc = Locator::new(
+        "postgres://db.internal/app",
+        vec![LocatorSegment::DbRecord {
+            schema: Some(String::from("public")),
+            table: String::from("users"),
+            row_locator: String::from("42"),
+            column: String::from("email"),
+            byte_range: None,
+        }],
+    );
+    assert!(
+        !resolver.supports(std::path::Path::new(""), &foreign_db_loc),
+        "PluginLocatorDelegate must not intercept foreign DbRecord with empty file_path"
+    );
+
+    // (b) Standalone [FileByteRange] on a file with plugin extension must NOT be intercepted.
+    let standalone_range_loc = Locator::new(
+        "file:///report.xls",
+        vec![LocatorSegment::FileByteRange { start: 0, end: 10 }],
+    );
+    assert!(
+        !resolver.supports(std::path::Path::new("report.xls"), &standalone_range_loc),
+        "PluginLocatorDelegate must not intercept standalone [FileByteRange]"
+    );
+
+    // (c) [SpreadsheetCell, FileByteRange] on `.xls` MUST be supported and resolved via delegate.
+    let xls_cell_range_loc = Locator::new(
+        "file:///report.xls",
+        vec![
+            LocatorSegment::SpreadsheetCell {
+                sheet: String::from("Sheet1"),
+                row: 2,
+                col: 3,
+            },
+            LocatorSegment::FileByteRange { start: 7, end: 24 },
+        ],
+    );
+    assert!(
+        resolver.supports(std::path::Path::new("report.xls"), &xls_cell_range_loc),
+        "PluginLocatorDelegate must support [SpreadsheetCell, FileByteRange] on .xls"
+    );
+
+    let sig = UserSignatureSpec {
+        key: String::from("user.sig.xls"),
+        literal: String::from("SECRET-CELL-TOKEN"),
+        boundary_mode: UserSigBoundary::Substring,
+        case_insensitive: false,
+        mask_default: MaskConfig::redact_label(),
+    };
+    let mut catalog = InMemoryDetectorCatalog::new();
+    catalog.insert_user_signature(sig.clone());
+    let key = LedgerMasterKey::from_bytes([0x77u8; 32]);
+    let expected_hmac = key.compute_value_hmac(
+        &sig.key,
+        NORMALIZER_VERSION_V1,
+        sig.normalizer().normalize(&sig.literal).as_bytes(),
+    );
+
+    let req = ResolveLocatorRequest::new(
+        std::path::Path::new("report.xls"),
+        &xls_cell_range_loc,
+        &sig.key,
+        *key.key_id(),
+        expected_hmac,
+    );
+    let fake_xls: Arc<dyn ads_extract::RandomAccessSource> =
+        Arc::new(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1dummy-xls".to_vec());
+    let outcome = resolver.resolve_with_source(fake_xls, &req, &catalog, &key);
+    match outcome {
+        ResolveOutcome::Resolved(span) => {
+            assert_eq!(span.status, SpanVerifyStatus::Verified);
+            assert_eq!(span.matched_value.as_str(), "SECRET-CELL-TOKEN");
+            assert_eq!(span.metadata.sheet_name.as_deref(), Some("Sheet1"));
+            assert_eq!(span.metadata.row, Some(2));
+            assert_eq!(span.metadata.col, Some(3));
+        }
+        other => panic!("expected Verified span for .xls [SpreadsheetCell, FileByteRange], got: {other:?}"),
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn repeated_read_at_zero_cannot_bypass_max_expansion_ratio() {
+    use ads_extract::LocatorResolverDelegate;
+    use ads_mem::{AntiBombLimits, QuotaError};
+
+    struct RepeatedReadAtBombBackend;
+
+    impl ExtractorRuntimeBackend for RepeatedReadAtBombBackend {
+        fn extractor_capabilities(
+            &self,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<Option<RuntimeExtractorCapabilities>, PluginError> {
+            Ok(Some(RuntimeExtractorCapabilities {
+                format_name: String::from("bomb"),
+                supported_formats: vec![String::from("bomb")],
+                is_container: true,
+                supports_reveal_resolve: true,
+                ..RuntimeExtractorCapabilities::default()
+            }))
+        }
+
+        fn probe(
+            &self,
+            _info: &RuntimeProbeInfo,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<RuntimeExtractorTierScore, PluginError> {
+            Ok(RuntimeExtractorTierScore {
+                supported: true,
+                probe_match: RuntimeProbeMatch::Magic,
+                confidence: 100,
+                tier: 150,
+                priority: 100,
+            })
+        }
+
+        fn extract_stream(
+            &self,
+            source: &mut dyn RuntimeExtractorSource,
+            _ctx: &RuntimeExtractContext,
+            sink: &mut dyn RuntimeExtractorSink<'_>,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<RuntimeExtractOutcome, PluginError> {
+            // Re-read the 1 KiB archive 200 times via read_at(0) trying to inflate compressed_bytes.
+            let mut buf = [0u8; 1024];
+            for _ in 0..200 {
+                let _ = source.read_at(0, &mut buf)?;
+            }
+            let mut child = sink.open_child_stream("bomb.txt", None, None, None)?;
+            let chunk = vec![0u8; 32 * 1024];
+            for _ in 0..4 {
+                child.write(&chunk)?;
+            }
+            child.finish()?;
+            Ok(RuntimeExtractOutcome::Completed {
+                estimated: false,
+                encoding: None,
+                detected_format: Some(String::from("bomb")),
+            })
+        }
+
+        fn resolve_locator_text(
+            &self,
+            _source: &mut dyn RuntimeExtractorSource,
+            _segments: &[LocatorSegment],
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<Option<RuntimeResolvedLocatorText>, PluginError> {
+            Ok(None)
+        }
+
+        fn resolve_archive_entry<'a>(
+            &self,
+            source: &mut dyn RuntimeExtractorSource,
+            _entry_path: &str,
+            mut child_stream: Box<dyn RuntimeChildStream + 'a>,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<(), PluginError> {
+            let mut buf = [0u8; 1024];
+            for _ in 0..200 {
+                let _ = source.read_at(0, &mut buf)?;
+            }
+            let chunk = vec![0u8; 32 * 1024];
+            for _ in 0..4 {
+                child_stream.write(&chunk)?;
+            }
+            child_stream.finish()
+        }
+    }
+
+    let limits = AntiBombLimits {
+        max_expansion_ratio: 50,
+        min_ratio_check_bytes: 64 * 1024,
+        max_expanded_bytes: 16 * 1024 * 1024,
+        ..AntiBombLimits::default()
+    };
+    let payload = vec![0x42u8; 1024];
+
+    // 1. Extraction path (`AdapterExtractSource`)
+    let adapter = PluginExtractorAdapter::new(
+        "plugin.bomb",
+        ExtractorTier::PluginNative,
+        RuntimeExtractorCapabilities {
+            format_name: String::from("bomb"),
+            supported_formats: vec![String::from("bomb")],
+            is_container: true,
+            supports_reveal_resolve: true,
+            ..RuntimeExtractorCapabilities::default()
+        },
+        Arc::new(RepeatedReadAtBombBackend),
+    );
+    let mut input = ExtractInput::from_slice(&payload);
+    let ctx = ExtractContext::new(test_governor()).with_container_limits(limits);
+    let mut sink = CaptureSink::default();
+    let mut emitter = AttemptEmitter::new(&mut sink, None);
+    let err = adapter
+        .extract(&mut input, &ctx, &mut emitter)
+        .expect_err("repeated read_at(0) must not bypass max_expansion_ratio in extract");
+    assert!(
+        matches!(
+            err,
+            ExtractError::Quota(QuotaError::ArchiveBombSuspected { .. })
+        ),
+        "expected ArchiveBombSuspected in extract, got: {err:?}"
+    );
+
+    // 2. Reveal path (`RandomAccessPluginSource`)
+    let delegate = PluginLocatorDelegate::new(
+        "plugin.bomb",
+        RuntimeExtractorCapabilities {
+            format_name: String::from("bomb"),
+            supported_formats: vec![String::from("bomb")],
+            is_container: true,
+            supports_reveal_resolve: true,
+            ..RuntimeExtractorCapabilities::default()
+        },
+        Arc::new(RepeatedReadAtBombBackend),
+    );
+    let ra_src: Arc<dyn ads_extract::RandomAccessSource> = Arc::new(payload);
+    let Err(reveal_err) = delegate.resolve_archive_entry(&ra_src, Some("x.bomb"), "bomb.txt", &ctx)
+    else {
+        panic!("repeated read_at(0) must not bypass max_expansion_ratio in reveal");
+    };
+    assert!(
+        matches!(
+            reveal_err,
+            ExtractError::Quota(QuotaError::ArchiveBombSuspected { .. })
+        ),
+        "expected ArchiveBombSuspected in reveal, got: {reveal_err:?}"
+    );
+}
+
+#[test]
+fn metered_child_stream_write_observes_live_cancel_callback_without_source_or_sink_calls() {
+    struct InProcessDecompressLoopBackend {
+        cancel_flag: Arc<AtomicBool>,
+    }
+
+    impl ExtractorRuntimeBackend for InProcessDecompressLoopBackend {
+        fn extractor_capabilities(
+            &self,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<Option<RuntimeExtractorCapabilities>, PluginError> {
+            Ok(Some(RuntimeExtractorCapabilities {
+                format_name: String::from("looparc"),
+                supported_formats: vec![String::from("looparc")],
+                is_container: true,
+                ..RuntimeExtractorCapabilities::default()
+            }))
+        }
+
+        fn probe(
+            &self,
+            _info: &RuntimeProbeInfo,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<RuntimeExtractorTierScore, PluginError> {
+            Ok(RuntimeExtractorTierScore {
+                supported: true,
+                probe_match: RuntimeProbeMatch::Magic,
+                confidence: 100,
+                tier: 150,
+                priority: 100,
+            })
+        }
+
+        fn extract_stream(
+            &self,
+            _source: &mut dyn RuntimeExtractorSource,
+            _ctx: &RuntimeExtractContext,
+            sink: &mut dyn RuntimeExtractorSink<'_>,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<RuntimeExtractOutcome, PluginError> {
+            let mut child = sink.open_child_stream("entry.bin", None, None, None)?;
+            // Flip cancellation mid-decompression without touching `source` or `sink` again.
+            self.cancel_flag.store(true, Ordering::SeqCst);
+            let write_res = child.write(b"decompressed-chunk");
+            assert!(
+                write_res.is_err(),
+                "MeteredChildStream::write must fail immediately when live CancelToken fires"
+            );
+            child.abort();
+            Ok(RuntimeExtractOutcome::Completed {
+                estimated: false,
+                encoding: None,
+                detected_format: Some(String::from("looparc")),
+            })
+        }
+
+        fn resolve_locator_text(
+            &self,
+            _source: &mut dyn RuntimeExtractorSource,
+            _segments: &[LocatorSegment],
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<Option<RuntimeResolvedLocatorText>, PluginError> {
+            Ok(None)
+        }
+
+        fn resolve_archive_entry<'a>(
+            &self,
+            _source: &mut dyn RuntimeExtractorSource,
+            _entry_path: &str,
+            _child_stream: Box<dyn RuntimeChildStream + 'a>,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<(), PluginError> {
+            Ok(())
+        }
+    }
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let backend = Arc::new(InProcessDecompressLoopBackend {
+        cancel_flag: Arc::clone(&cancel_flag),
+    });
+    let adapter = PluginExtractorAdapter::new(
+        "plugin.looparc",
+        ExtractorTier::PluginNative,
+        RuntimeExtractorCapabilities {
+            format_name: String::from("looparc"),
+            supported_formats: vec![String::from("looparc")],
+            is_container: true,
+            ..RuntimeExtractorCapabilities::default()
+        },
+        backend,
+    );
+
+    let cancel_cb = || cancel_flag.load(Ordering::Acquire);
+    let mut input = ExtractInput::from_slice(b"LOOPARC");
+    let ctx = ExtractContext::new(test_governor()).with_cancel_callback(&cancel_cb);
+    let mut sink = CaptureSink::default();
+    let mut emitter = AttemptEmitter::new(&mut sink, None);
+
+    let err = adapter
+        .extract(&mut input, &ctx, &mut emitter)
+        .expect_err("live cancel callback must abort MeteredChildStream::write");
+    assert!(matches!(err, ExtractError::Cancelled), "got: {err:?}");
 }

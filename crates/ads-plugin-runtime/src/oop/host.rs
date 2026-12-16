@@ -789,7 +789,7 @@ struct RpcSinkProxy {
     stream_id: u64,
 }
 
-impl RuntimeExtractorSink for RpcSinkProxy {
+impl RuntimeExtractorSink<'static> for RpcSinkProxy {
     fn emit_chunk(
         &mut self,
         text: &str,

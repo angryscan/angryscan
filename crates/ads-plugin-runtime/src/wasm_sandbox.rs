@@ -575,22 +575,22 @@ impl WasmSandbox {
         &self,
         source: &mut dyn RuntimeExtractorSource,
         ctx: &RuntimeExtractContext,
-        sink: &mut dyn RuntimeExtractorSink,
+        sink: &mut dyn RuntimeExtractorSink<'_>,
         cancel: Option<&AtomicBool>,
     ) -> Result<RuntimeExtractOutcome, PluginError> {
         self.extract_stream_with_cancel(source, ctx, sink, cancel.map(CancelSignal::Flag))
     }
 
     #[allow(clippy::too_many_lines)]
-    pub(crate) fn extract_stream_with_cancel(
+    pub(crate) fn extract_stream_with_cancel<'a>(
         &self,
         source: &mut dyn RuntimeExtractorSource,
         ctx: &RuntimeExtractContext,
-        sink: &mut dyn RuntimeExtractorSink,
+        sink: &mut dyn RuntimeExtractorSink<'a>,
         cancel: Option<CancelSignal<'_>>,
     ) -> Result<RuntimeExtractOutcome, PluginError> {
         self.check_active()?;
-        let mut children: BTreeMap<u64, Box<dyn RuntimeChildStream>> = BTreeMap::new();
+        let mut children: BTreeMap<u64, Box<dyn RuntimeChildStream + 'a>> = BTreeMap::new();
         let call_deadline = self.config.call_deadline;
 
         let res = self.run_with_bridge(
@@ -744,11 +744,11 @@ impl WasmSandbox {
     }
 
     /// Invokes pull-based `extractor.resolve-archive-entry` (`next-chunk` + `close-stream`).
-    pub fn resolve_archive_entry(
+    pub fn resolve_archive_entry<'a>(
         &self,
         source: &mut dyn RuntimeExtractorSource,
         entry_path: &str,
-        child_stream: Box<dyn RuntimeChildStream>,
+        child_stream: Box<dyn RuntimeChildStream + 'a>,
         cancel: Option<&AtomicBool>,
     ) -> Result<(), PluginError> {
         self.resolve_archive_entry_with_cancel(
@@ -759,11 +759,11 @@ impl WasmSandbox {
         )
     }
 
-    pub(crate) fn resolve_archive_entry_with_cancel(
+    pub(crate) fn resolve_archive_entry_with_cancel<'a>(
         &self,
         source: &mut dyn RuntimeExtractorSource,
         entry_path: &str,
-        mut child_stream: Box<dyn RuntimeChildStream>,
+        mut child_stream: Box<dyn RuntimeChildStream + 'a>,
         cancel: Option<CancelSignal<'_>>,
     ) -> Result<(), PluginError> {
         self.check_active()?;
@@ -1296,10 +1296,10 @@ fn map_wit_escalate_reason(reason: &str) -> u32 {
     }
 }
 
-fn apply_wasm_event(
+fn apply_wasm_event<'a>(
     ev: wit_extractor::ads::plugin::types::ExtractorEvent,
-    sink: &mut dyn RuntimeExtractorSink,
-    children: &mut BTreeMap<u64, Box<dyn RuntimeChildStream>>,
+    sink: &mut dyn RuntimeExtractorSink<'a>,
+    children: &mut BTreeMap<u64, Box<dyn RuntimeChildStream + 'a>>,
 ) -> Result<(), WasmCallError> {
     use wit_extractor::ads::plugin::types::ExtractorEvent;
     match ev {

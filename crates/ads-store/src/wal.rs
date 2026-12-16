@@ -561,7 +561,7 @@ fn read_wal_payload_and_decode(
         .map_err(|err| SinkError::Io(format!("WAL frame CBOR decode error at {offset}: {err}")))
 }
 
-fn read_wal_record_from_file(
+pub(crate) fn read_wal_record_from_file(
     file: &mut File,
     file_len: u64,
     offset: u64,

@@ -494,16 +494,6 @@ pub fn for_each_scanned_object<F>(store: &ScanStore, mut f: F) -> Result<(), Exp
 where
     F: FnMut(&ObjectRow, Option<&ObjectScanSummary>) -> Result<(), ExportError>,
 {
-    let mut by_id: std::collections::BTreeMap<u64, ObjectScanSummary> =
-        std::collections::BTreeMap::new();
-    let wal_path = store.scan_dir().join("ledger").join("wal.seg");
-    ads_store::stream_wal_readonly(&wal_path, None, |rec, _offset, _crc| {
-        if let ads_store::WalRecord::ObjectCheckpoint { summary, .. } = rec {
-            by_id.insert(summary.object_id, summary);
-        }
-        Ok(())
-    })?;
-
     let snapshot = store.live_index_snapshot();
     let mut indexed_row_ids: HashMap<u64, u32> = HashMap::new();
     for (_seg_idx, seg) in snapshot.iter_segments() {
@@ -515,12 +505,12 @@ where
         }
     }
 
-    for (object_id, summary) in by_id {
+    store.for_each_object_checkpoint(|summary| {
         let row = if summary.status == ObjectStatus::Clean {
             object_row_from_summary(&summary)
         } else {
             indexed_row_ids
-                .get(&object_id)
+                .get(&summary.object_id)
                 .copied()
                 .and_then(|row_id| snapshot.get_row(row_id))
                 .map_or_else(
@@ -528,9 +518,8 @@ where
                     |row_ref| materialize_object_row(&row_ref, &snapshot),
                 )
         };
-        f(&row, Some(&summary))?;
-    }
-    Ok(())
+        f(&row, Some(&summary))
+    })
 }
 
 /// Streams every affected [`ObjectRow`] and optional [`ObjectScanSummary`] in `object_id` order.

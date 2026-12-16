@@ -1973,3 +1973,84 @@ fn sequential_promotion_at_depth_gt_zero_does_not_double_charge_root_quota_sessi
         "root quota expanded_bytes must remain unchanged after 1:1 child spill"
     );
 }
+
+#[test]
+fn cross_format_escalation_chain_excludes_weaker_probe_match_than_magic_winner() {
+    struct MockLibarchiveMultiFormat;
+
+    impl FormatExtractor for MockLibarchiveMultiFormat {
+        fn capabilities(&self) -> ExtractorCapabilities {
+            ExtractorCapabilities::new("plugin.libarchive", "rar", ExtractorTier::PluginNative)
+                .with_priority(100)
+                .with_container(true)
+                .with_additional_formats(["7z", "cab", "tar", "zip"])
+                .with_extensions(["rar", "7z", "cab"])
+        }
+
+        fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
+            // RAR5 / CAB magic bytes
+            if info.head.starts_with(b"Rar!\x1A\x07") || info.head.starts_with(b"MSCF") {
+                ProbeMatch::Magic
+            } else if matches!(info.effective_extension(), Some("rar" | "7z" | "cab")) {
+                ProbeMatch::ExtensionOnly
+            } else {
+                ProbeMatch::None
+            }
+        }
+
+        fn extract(
+            &self,
+            _input: &mut ExtractInput<'_>,
+            _ctx: &ExtractContext<'_>,
+            _emitter: &mut AttemptEmitter<'_>,
+        ) -> Result<ExtractOutcome, ExtractError> {
+            Ok(ExtractOutcome::Completed {
+                estimated: false,
+                encoding: None,
+                detected_format: Some(String::from("rar")),
+            })
+        }
+    }
+
+    let mut registry = ExtractorRegistry::with_builtin_extractors();
+    registry.register(Arc::new(MockLibarchiveMultiFormat));
+
+    // RAR magic bytes inside a file named `archive.7z`:
+    // `plugin.libarchive` matches via Magic, while `builtin.sevenz` matches only via ExtensionOnly.
+    let rar_bytes = b"Rar!\x1A\x07\x01\x00dummy-rar-payload";
+    let probe = ProbeInfo::new(rar_bytes)
+        .with_file_name("archive.7z")
+        .with_total_len(u64::try_from(rar_bytes.len()).unwrap());
+
+    let chain = registry.escalation_chain(&probe);
+    assert!(
+        !chain.is_empty(),
+        "expected non-empty escalation chain for RAR magic with .7z extension"
+    );
+    assert_eq!(
+        chain[0].capabilities.id, "plugin.libarchive",
+        "Magic-matched libarchive must run first, not ExtensionOnly builtin.sevenz; got: {:?}",
+        chain
+            .iter()
+            .map(|c| (&c.capabilities.id, c.probe_match))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        !chain.iter().any(|c| c.capabilities.id == "builtin.sevenz"),
+        "ExtensionOnly builtin.sevenz must not be pulled into cross-format chain of Magic winner"
+    );
+
+    // CAB magic bytes inside a file named `archive.7z`:
+    let cab_bytes = b"MSCF\x00\x00\x00\x00dummy-cab-payload";
+    let cab_probe = ProbeInfo::new(cab_bytes)
+        .with_file_name("archive.7z")
+        .with_total_len(u64::try_from(cab_bytes.len()).unwrap());
+    let cab_chain = registry.escalation_chain(&cab_probe);
+    assert_eq!(cab_chain[0].capabilities.id, "plugin.libarchive");
+    assert!(
+        !cab_chain
+            .iter()
+            .any(|c| c.capabilities.id == "builtin.sevenz"),
+        "ExtensionOnly builtin.sevenz must not precede Magic libarchive for CAB-as-.7z"
+    );
+}

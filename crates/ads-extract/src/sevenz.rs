@@ -703,4 +703,58 @@ mod tests {
         assert!(matches!(err, ExtractError::Cancelled), "got: {err:?}");
         assert_eq!(sink.calls, 1);
     }
+
+    #[test]
+    fn sequential_sevenz_bomb_150x_at_depth_zero_triggers_archive_bomb_suspected() {
+        // Build a ~150:1 payload: 4 KiB pseudorandom prefix (incompressible) + 600 KiB zeros.
+        // Compressed size is ~4.3 KiB, expanded size is ~618 KiB => ratio ~145:1..155:1.
+        // Without isolated spill accounting, 2x compressed would halve the ratio to ~75:1 (< 100).
+        let mut payload = Vec::with_capacity(4 * 1024 + 600 * 1024);
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        for _ in 0..(4 * 1024) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            payload.push((state & 0xFF) as u8);
+        }
+        payload.resize(payload.len() + 600 * 1024, 0u8);
+
+        let archive_bytes = build_7z_archive(&[("bomb.txt", &payload)]);
+        let ratio = payload.len() / archive_bytes.len();
+        assert!(
+            (110..=190).contains(&ratio),
+            "expected ~150:1 compression ratio, got {ratio}:1 (compressed={}, expanded={})",
+            archive_bytes.len(),
+            payload.len()
+        );
+
+        let limits = AntiBombLimits {
+            max_expansion_ratio: 100,
+            min_ratio_check_bytes: 64 * 1024,
+            max_expanded_bytes: 16 * 1024 * 1024,
+            ..AntiBombLimits::default()
+        };
+        let registry = crate::registry::ExtractorRegistry::with_builtin_extractors();
+        let probe = ProbeInfo::new(&archive_bytes[..archive_bytes.len().min(4096)])
+            .with_file_name("bomb.7z")
+            .with_total_len(u64::try_from(archive_bytes.len()).unwrap());
+        let mut reader = Cursor::new(&archive_bytes);
+        let mut input = ExtractInput::from_sequential(
+            &mut reader,
+            Some(u64::try_from(archive_bytes.len()).unwrap()),
+        );
+        let ctx = ExtractContext::new(gov()).with_container_limits(limits);
+        let mut sink = Capture7zSink::default();
+
+        let err = registry
+            .extract_recursive(&probe, &mut input, &ctx, &mut sink)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ExtractError::Quota(QuotaError::ArchiveBombSuspected { .. })
+            ),
+            "expected ArchiveBombSuspected for ~150:1 streaming 7z bomb at depth 0, got: {err:?}"
+        );
+    }
 }

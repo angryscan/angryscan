@@ -5,12 +5,11 @@ use std::sync::Arc;
 
 use ads_reveal::{
     DetectorCatalog, KeyLookup, LedgerMasterKey, ResolveLocatorRequest, ResolveOutcome,
-    ResolvedContextMeta, ResolvedLocatorSpan, SpanVerifyStatus,
+    ResolvedContextMeta,
 };
 use ads_types::LocatorSegment;
 use bzip2_rs::DecoderReader as Bzip2DecoderReader;
 use flate2::read::MultiGzDecoder;
-use zeroize::Zeroizing;
 
 use crate::archive::{
     CompressedCountingReader, ContainerQuotaState, MultiFrameZstdReader, QuotaLimitedReader,
@@ -48,8 +47,7 @@ use super::structured::{
     resolve_yaml_from_source,
 };
 use super::verify_util::{
-    CatalogRule, MAX_CONTEXT_RADIUS_CHARS, build_context_window, resolve_flat_range_from_source,
-    resolve_text_from_cell_or_node, verify_utf8_span_window,
+    CatalogRule, resolve_flat_range_from_source, verify_leaf_text_with_optional_range,
 };
 
 pub(crate) fn validate_archive_entry_path(path: &str) -> Result<(), Box<ResolveOutcome>> {
@@ -325,7 +323,24 @@ fn resolve_archive_entry_step(
         } else if head.len() >= 4 && head.starts_with(b"BZh") && (b'1'..=b'9').contains(&head[3]) {
             extract_bzip2_child(&**source, entry_path, &quota, ctx)
         } else if is_7z_magic(&head) || ext_lower(name_hint).as_deref() == Some("7z") {
-            extract_7z_entry_by_name(source, entry_path, &quota, ctx)
+            match extract_7z_entry_by_name(source, entry_path, &quota, ctx) {
+                Ok(child) => Ok(child),
+                Err(e) => {
+                    if !matches!(e, ExtractError::Cancelled | ExtractError::Quota(_))
+                        && let Some(delegated) = try_delegates_archive_entry(
+                            env.delegates,
+                            source,
+                            name_hint,
+                            entry_path,
+                            ctx,
+                        )
+                    {
+                        delegated
+                    } else {
+                        Err(e)
+                    }
+                }
+            }
         } else if (head.len() >= 262 && &head[257..262] == b"ustar")
             || ext_lower(name_hint).as_deref() == Some("tar")
         {
@@ -890,6 +905,20 @@ fn resolve_leaf_segments(
             master_key,
         ),
         [
+            LocatorSegment::SpreadsheetCell { .. },
+            LocatorSegment::FileByteRange { start, end },
+        ] => try_resolve_leaf_via_delegates(
+            source,
+            name_hint,
+            segments,
+            Some((*start, *end)),
+            true,
+            archive_path,
+            ctx,
+            env,
+        )
+        .unwrap_or(ResolveOutcome::UnsupportedLocator),
+        [
             LocatorSegment::FileByteRange { start, end },
             LocatorSegment::JsonPath { path },
         ] => resolve_jsonl_from_source(
@@ -1108,65 +1137,6 @@ fn enrich_leaf_meta_from_segments(meta: &mut ResolvedContextMeta, segments: &[Lo
             _ => {}
         }
     }
-}
-
-fn verify_leaf_text_with_optional_range(
-    text: &str,
-    byte_range: Option<(u64, u64)>,
-    is_cell: bool,
-    req: &ResolveLocatorRequest<'_>,
-    rule: CatalogRule<'_>,
-    master_key: &LedgerMasterKey,
-    meta: ResolvedContextMeta,
-) -> ResolveOutcome {
-    if let Some((raw_start, raw_end)) = byte_range {
-        let len_u64 = text.len() as u64;
-        let max_match = rule.max_match_bytes() as u64;
-        if raw_start > raw_end || raw_end > len_u64 || (raw_end - raw_start) > max_match {
-            return ResolveOutcome::Resolved(ResolvedLocatorSpan {
-                matched_value: Zeroizing::new(String::new()),
-                status: SpanVerifyStatus::NotAMatch,
-                context_window: Zeroizing::new(String::new()),
-                match_range_in_window: 0..0,
-                metadata: meta,
-            });
-        }
-        let s = usize::try_from(raw_start).unwrap_or(0);
-        let e = usize::try_from(raw_end).unwrap_or(0);
-        if !text.is_char_boundary(s) || !text.is_char_boundary(e) {
-            return ResolveOutcome::Resolved(ResolvedLocatorSpan {
-                matched_value: Zeroizing::new(String::new()),
-                status: SpanVerifyStatus::NotAMatch,
-                context_window: Zeroizing::new(String::new()),
-                match_range_in_window: 0..0,
-                metadata: meta,
-            });
-        }
-        let status = match verify_utf8_span_window(
-            text,
-            s..e,
-            true,
-            true,
-            rule,
-            req.custom_validator,
-            master_key,
-            req.expected_value_hmac,
-        ) {
-            Ok(st) => st,
-            Err(err) => return *err,
-        };
-        let matched_value = Zeroizing::new(String::from(&text[s..e]));
-        let radius = req.context_radius_chars.min(MAX_CONTEXT_RADIUS_CHARS);
-        let (context_window, match_range_in_window) = build_context_window(text, s..e, radius);
-        return ResolveOutcome::Resolved(ResolvedLocatorSpan {
-            matched_value,
-            status,
-            context_window,
-            match_range_in_window,
-            metadata: meta,
-        });
-    }
-    resolve_text_from_cell_or_node(text, is_cell, req, rule, master_key, meta)
 }
 
 fn source_has_rtf_magic(source: &dyn RandomAccessSource) -> bool {
@@ -1394,7 +1364,9 @@ mod tests {
 
     use ads_mask::MaskConfig;
     use ads_mem::{MemoryGovernor, MemoryPlan, MemoryProfile, PoolCapacities};
-    use ads_reveal::{InMemoryDetectorCatalog, UserSigBoundary, UserSignatureSpec};
+    use ads_reveal::{
+        InMemoryDetectorCatalog, SpanVerifyStatus, UserSigBoundary, UserSignatureSpec,
+    };
     use ads_types::{Hmac256, Locator};
 
     #[test]
@@ -1514,5 +1486,120 @@ mod tests {
         assert_eq!(delegate.calls.load(Ordering::SeqCst), 1);
         assert_eq!(delegate.observed_active.load(Ordering::SeqCst), 1);
         assert_eq!(governor.admission_stats().active, 0);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn sevenz_reveal_falls_back_to_delegate_on_non_quota_error() {
+        struct SevenzFallbackDelegate {
+            calls: AtomicUsize,
+        }
+
+        impl LocatorResolverDelegate for SevenzFallbackDelegate {
+            fn delegate_name(&self) -> &'static str {
+                "sevenz-fallback-delegate"
+            }
+
+            fn resolve_archive_entry(
+                &self,
+                _source: &Arc<dyn RandomAccessSource>,
+                _name_hint: Option<&str>,
+                entry_path: &str,
+                _ctx: &ExtractContext<'_>,
+            ) -> Result<Option<Arc<dyn RandomAccessSource>>, ExtractError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if entry_path == "inner.txt" {
+                    Ok(Some(Arc::new(b"SECRET-7Z-FALLBACK".to_vec())))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+
+        let plan = MemoryPlan {
+            profile: MemoryProfile::Balanced,
+            host_ram_bytes: 16 * 1024 * 1024,
+            cgroup_v2_max_bytes: None,
+            effective_ceiling_bytes: 16 * 1024 * 1024,
+            total_budget_bytes: 8 * 1024 * 1024,
+            pools: PoolCapacities {
+                compute_scratch: 1024 * 1024,
+                chunk_slab_arena: 2 * 1024 * 1024,
+                container_state: 4 * 1024 * 1024,
+                findings_stream: 1024 * 1024,
+            },
+            io_threads: 1,
+            cpu_threads: 1,
+            container_admission_slots: 2,
+        };
+        let governor = Arc::new(MemoryGovernor::from_plan(plan));
+        let ctx = ExtractContext::new(governor);
+
+        let sig = UserSignatureSpec {
+            key: String::from("user.sig.sevenz"),
+            literal: String::from("SECRET-7Z-FALLBACK"),
+            boundary_mode: UserSigBoundary::Substring,
+            case_insensitive: false,
+            mask_default: MaskConfig::redact_label(),
+        };
+        let mut catalog = InMemoryDetectorCatalog::new();
+        catalog.insert_user_signature(sig.clone());
+        let key = LedgerMasterKey::from_bytes([0x55u8; 32]);
+        let expected_hmac = key.compute_value_hmac(
+            &sig.key,
+            ads_types::NORMALIZER_VERSION_V1,
+            sig.normalizer().normalize(&sig.literal).as_bytes(),
+        );
+
+        let loc = Locator::new(
+            "file:///archive.7z",
+            vec![
+                LocatorSegment::ArchiveEntry {
+                    path: String::from("inner.txt"),
+                },
+                LocatorSegment::FileByteRange { start: 0, end: 18 },
+            ],
+        );
+        let req = ResolveLocatorRequest::new(
+            Path::new("archive.7z"),
+            &loc,
+            &sig.key,
+            *key.key_id(),
+            expected_hmac,
+        );
+
+        let delegate = Arc::new(SevenzFallbackDelegate {
+            calls: AtomicUsize::new(0),
+        });
+        let delegates: Vec<Arc<dyn LocatorResolverDelegate>> =
+            vec![Arc::clone(&delegate) as Arc<dyn LocatorResolverDelegate>];
+        let env = ResolveEnv {
+            req: &req,
+            rule: CatalogRule::UserSignature(&sig),
+            master_key: &key,
+            delegates: &delegates,
+            catalog: &catalog,
+            keys: &key,
+        };
+
+        // 7z magic header with corrupt/unsupported body so built-in `extract_7z_entry_by_name` fails.
+        let fake_7z: Arc<dyn RandomAccessSource> =
+            Arc::new(b"7z\xBC\xAF\x27\x1C\x00\x04corrupt-7z-body".to_vec());
+        let outcome = resolve_segments_recursive(
+            &fake_7z,
+            Some("archive.7z"),
+            &loc.segments,
+            Vec::new(),
+            &ctx,
+            env,
+        );
+        match outcome {
+            ResolveOutcome::Resolved(span) => {
+                assert_eq!(span.status, SpanVerifyStatus::Verified);
+                assert_eq!(span.matched_value.as_str(), "SECRET-7Z-FALLBACK");
+            }
+            other => panic!("expected Verified span via 7z delegate fallback, got: {other:?}"),
+        }
+        assert_eq!(delegate.calls.load(Ordering::SeqCst), 1);
     }
 }

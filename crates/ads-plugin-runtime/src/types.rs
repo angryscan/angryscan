@@ -1,6 +1,8 @@
 //! Shared runtime data-transfer objects and host callback traits used uniformly across
 //! `NativeInProcess`, `NativeOutOfProcess`, and `WasmSandbox`.
 
+use std::fmt;
+
 use ads_plugin::{
     ADS_EXPORT_OBJECT_STATUS_AFFECTED, ADS_EXPORT_OBJECT_STATUS_CLEAN,
     ADS_EXPORT_OBJECT_STATUS_ERRORED, ADS_EXPORT_OBJECT_STATUS_SKIPPED,
@@ -9,6 +11,7 @@ use ads_plugin::{
 };
 use ads_types::LocatorSegment;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 /// Static capability descriptor advertised by an extractor plugin (v1.2).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -346,7 +349,7 @@ pub struct RuntimeExportObject {
 }
 
 /// Finding record DTO passed to `write_finding` / `write_finding_v2`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeExportFinding {
     /// Severity code (`ADS_SEVERITY_*`).
     pub severity: u16,
@@ -380,8 +383,45 @@ pub struct RuntimeExportFinding {
     pub value_hmac: Option<String>,
 }
 
+impl fmt::Debug for RuntimeExportFinding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RuntimeExportFinding")
+            .field("severity", &self.severity)
+            .field("confidence_bp", &self.confidence_bp)
+            .field("object_id", &self.object_id)
+            .field("source_uri", &self.source_uri)
+            .field("format", &self.format)
+            .field("detector_key", &self.detector_key)
+            .field("detector_name", &self.detector_name)
+            .field("category", &self.category)
+            .field("jurisdiction", &self.jurisdiction)
+            .field("masked_preview", &"<redacted>")
+            .field("locator", &self.locator)
+            .field(
+                "sanitized_context",
+                &self.sanitized_context.as_ref().map(|_| "<redacted>"),
+            )
+            .field("raw_value", &self.raw_value.as_ref().map(|_| "<redacted>"))
+            .field("reveal_status", &self.reveal_status)
+            .field("value_hmac", &self.value_hmac)
+            .finish()
+    }
+}
+
+impl Drop for RuntimeExportFinding {
+    fn drop(&mut self) {
+        self.masked_preview.zeroize();
+        if let Some(ctx) = &mut self.sanitized_context {
+            ctx.zeroize();
+        }
+        if let Some(raw) = &mut self.raw_value {
+            raw.zeroize();
+        }
+    }
+}
+
 /// Distinct-value summary DTO passed to `write_distinct` / `write_distinct_v2`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeExportDistinct {
     /// Highest observed severity (`ADS_SEVERITY_*`).
     pub severity: u16,
@@ -403,6 +443,32 @@ pub struct RuntimeExportDistinct {
     pub reveal_status: u32,
     /// Optional normalized value HMAC hex (`None` unless `include_value_hmac = true`).
     pub value_hmac: Option<String>,
+}
+
+impl fmt::Debug for RuntimeExportDistinct {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RuntimeExportDistinct")
+            .field("severity", &self.severity)
+            .field("total_count", &self.total_count)
+            .field("affected_object_count", &self.affected_object_count)
+            .field("detector_key", &self.detector_key)
+            .field("detector_name", &self.detector_name)
+            .field("category", &self.category)
+            .field("masked_preview", &"<redacted>")
+            .field("raw_value", &self.raw_value.as_ref().map(|_| "<redacted>"))
+            .field("reveal_status", &self.reveal_status)
+            .field("value_hmac", &self.value_hmac)
+            .finish()
+    }
+}
+
+impl Drop for RuntimeExportDistinct {
+    fn drop(&mut self) {
+        self.masked_preview.zeroize();
+        if let Some(raw) = &mut self.raw_value {
+            raw.zeroize();
+        }
+    }
 }
 
 /// Host-provided sequential and random-access source stream for plugin extractors.
@@ -428,7 +494,7 @@ pub trait RuntimeChildStream: Send {
 }
 
 /// Host-provided extractor event sink receiving chunks, locators, child streams, and progress.
-pub trait RuntimeExtractorSink {
+pub trait RuntimeExtractorSink<'a> {
     /// Receives an extracted UTF-8 text chunk with optional offset map.
     fn emit_chunk(
         &mut self,
@@ -448,7 +514,7 @@ pub trait RuntimeExtractorSink {
         known_len: Option<u64>,
         locator: Option<LocatorSegment>,
         mime_hint: Option<&str>,
-    ) -> Result<Box<dyn RuntimeChildStream>, PluginError>;
+    ) -> Result<Box<dyn RuntimeChildStream + 'a>, PluginError>;
     /// Receives a structured record batch.
     fn emit_record_batch(&mut self, fields: &[RuntimeRecordField]) -> Result<(), PluginError>;
     /// Receives incremental byte and structural progress.
@@ -495,5 +561,74 @@ impl<'a> From<ads_extract::CancelToken<'a>> for CancelSignal<'a> {
             ads_extract::CancelToken::Flag(flag) => Self::Flag(flag),
             ads_extract::CancelToken::Callback(cb) => Self::Callback(cb),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_export_dtos_redact_sensitive_fields_in_debug() {
+        let finding = RuntimeExportFinding {
+            severity: 3,
+            confidence_bp: 9500,
+            object_id: 7,
+            source_uri: String::from("file:///secret.txt"),
+            format: Some(String::from("text")),
+            detector_key: String::from("global.payment.card"),
+            detector_name: String::from("Card"),
+            category: String::from("financial"),
+            jurisdiction: Some(String::from("global")),
+            masked_preview: String::from("4276****5679"),
+            locator: String::from("bytes:0..16"),
+            sanitized_context: Some(String::from("ctx-SENSITIVE-CTX-123")),
+            raw_value: Some(String::from("4276-3800-1234-5679")),
+            reveal_status: 1,
+            value_hmac: None,
+        };
+        let finding_dbg = format!("{finding:?}");
+        assert!(
+            !finding_dbg.contains("4276-3800-1234-5679"),
+            "raw_value must not leak in Debug: {finding_dbg}"
+        );
+        assert!(
+            !finding_dbg.contains("ctx-SENSITIVE-CTX-123"),
+            "sanitized_context must not leak in Debug: {finding_dbg}"
+        );
+        assert!(
+            !finding_dbg.contains("4276****5679"),
+            "masked_preview must not leak in Debug: {finding_dbg}"
+        );
+        assert!(
+            finding_dbg.contains("<redacted>"),
+            "expected <redacted> in Debug output: {finding_dbg}"
+        );
+
+        let distinct = RuntimeExportDistinct {
+            severity: 3,
+            total_count: 2,
+            affected_object_count: 1,
+            detector_key: String::from("global.payment.card"),
+            detector_name: String::from("Card"),
+            category: String::from("financial"),
+            masked_preview: String::from("4276****5679"),
+            raw_value: Some(String::from("4276-3800-1234-5679")),
+            reveal_status: 1,
+            value_hmac: None,
+        };
+        let distinct_dbg = format!("{distinct:?}");
+        assert!(
+            !distinct_dbg.contains("4276-3800-1234-5679"),
+            "raw_value must not leak in Distinct Debug: {distinct_dbg}"
+        );
+        assert!(
+            !distinct_dbg.contains("4276****5679"),
+            "masked_preview must not leak in Distinct Debug: {distinct_dbg}"
+        );
+        assert!(
+            distinct_dbg.contains("<redacted>"),
+            "expected <redacted> in Distinct Debug output: {distinct_dbg}"
+        );
     }
 }

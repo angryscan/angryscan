@@ -558,7 +558,7 @@ impl LoadedNativePlugin {
         &self,
         source: &mut dyn RuntimeExtractorSource,
         ctx: &RuntimeExtractContext,
-        sink: &mut dyn RuntimeExtractorSink,
+        sink: &mut dyn RuntimeExtractorSink<'_>,
     ) -> Result<RuntimeExtractOutcome, PluginError> {
         let AdsPluginOpsV1::Extractor(ops) = self.ops else {
             return Err(PluginError::UnsupportedPluginKind(self.kind));
@@ -777,11 +777,11 @@ impl LoadedNativePlugin {
 
     /// Invokes v1.2 `resolve_archive_entry` to stream a single archive entry into `child_stream`.
     #[allow(unsafe_code)]
-    pub fn resolve_archive_entry(
+    pub fn resolve_archive_entry<'a>(
         &self,
         source: &mut dyn RuntimeExtractorSource,
         entry_path: &str,
-        child_stream: Box<dyn RuntimeChildStream>,
+        child_stream: Box<dyn RuntimeChildStream + 'a>,
     ) -> Result<(), PluginError> {
         let AdsPluginOpsV1::Extractor(ops) = self.ops else {
             return Err(PluginError::UnsupportedPluginKind(self.kind));
@@ -1322,13 +1322,13 @@ struct SourceCallbackState<'a> {
     last_error: Option<PluginError>,
 }
 
-struct SinkCallbackState<'a> {
-    sink: &'a mut dyn RuntimeExtractorSink,
+struct SinkCallbackState<'a, 'b> {
+    sink: &'a mut dyn RuntimeExtractorSink<'b>,
     last_error: Option<PluginError>,
 }
 
-struct ChildStreamBox {
-    inner: Option<Box<dyn RuntimeChildStream>>,
+struct ChildStreamBox<'a> {
+    inner: Option<Box<dyn RuntimeChildStream + 'a>>,
 }
 
 struct ExportSinkHolder<'a> {
@@ -1628,7 +1628,7 @@ fn build_c_source(state: &mut SourceCallbackState<'_>) -> AdsExtractorSourceV1 {
     }
 }
 
-fn build_c_sink(state: &mut SinkCallbackState<'_>) -> AdsExtractorSinkV1 {
+fn build_c_sink(state: &mut SinkCallbackState<'_, '_>) -> AdsExtractorSinkV1 {
     AdsExtractorSinkV1 {
         struct_size: ADS_EXTRACTOR_SINK_V1_2_STRUCT_SIZE,
         reserved: 0,
@@ -1649,7 +1649,7 @@ fn build_c_sink(state: &mut SinkCallbackState<'_>) -> AdsExtractorSinkV1 {
     }
 }
 
-fn build_c_child_stream(child_box: *mut ChildStreamBox) -> AdsChildStreamV1 {
+fn build_c_child_stream(child_box: *mut ChildStreamBox<'_>) -> AdsChildStreamV1 {
     #[allow(clippy::cast_possible_truncation)]
     AdsChildStreamV1 {
         struct_size: size_of::<AdsChildStreamV1>() as u32,
@@ -1661,7 +1661,7 @@ fn build_c_child_stream(child_box: *mut ChildStreamBox) -> AdsChildStreamV1 {
     }
 }
 
-fn build_owning_c_child_stream(child: Box<dyn RuntimeChildStream>) -> AdsChildStreamV1 {
+fn build_owning_c_child_stream<'a>(child: Box<dyn RuntimeChildStream + 'a>) -> AdsChildStreamV1 {
     let raw = Box::into_raw(Box::new(ChildStreamBox { inner: Some(child) }));
     #[allow(clippy::cast_possible_truncation)]
     AdsChildStreamV1 {
@@ -1784,7 +1784,7 @@ unsafe extern "C" fn sink_emit_chunk_v2_cb(
             return ADS_ERR_INVALID_ARGUMENT;
         }
         // SAFETY: `sink_ctx` points to live `SinkCallbackState`.
-        let state = unsafe { &mut *sink_ctx.cast::<SinkCallbackState<'_>>() };
+        let state = unsafe { &mut *sink_ctx.cast::<SinkCallbackState<'_, '_>>() };
         let bytes = if utf8_len == 0 {
             &[][..]
         } else {
@@ -1829,7 +1829,7 @@ unsafe extern "C" fn sink_push_locator_v1_cb(
             return ADS_ERR_INVALID_ARGUMENT;
         }
         // SAFETY: `sink_ctx` and `segment` are valid for the callback.
-        let state = unsafe { &mut *sink_ctx.cast::<SinkCallbackState<'_>>() };
+        let state = unsafe { &mut *sink_ctx.cast::<SinkCallbackState<'_, '_>>() };
         // SAFETY: `segment` is non-null readable.
         let seg = match unsafe { decode_locator_v1(&*segment) } {
             Ok(s) => s,
@@ -1856,7 +1856,7 @@ unsafe extern "C" fn sink_push_locator_v2_cb(
             return ADS_ERR_INVALID_ARGUMENT;
         }
         // SAFETY: `sink_ctx` and `segment` are valid for the callback.
-        let state = unsafe { &mut *sink_ctx.cast::<SinkCallbackState<'_>>() };
+        let state = unsafe { &mut *sink_ctx.cast::<SinkCallbackState<'_, '_>>() };
         // SAFETY: `segment` is non-null readable.
         let seg = match unsafe { decode_locator_segment_v1_2(&*segment) } {
             Ok(s) => s,
@@ -1880,7 +1880,7 @@ unsafe extern "C" fn sink_pop_locator_cb(sink_ctx: *mut c_void) {
             return;
         }
         // SAFETY: `sink_ctx` points to live `SinkCallbackState`.
-        let state = unsafe { &mut *sink_ctx.cast::<SinkCallbackState<'_>>() };
+        let state = unsafe { &mut *sink_ctx.cast::<SinkCallbackState<'_, '_>>() };
         state.sink.pop_locator();
     }));
 }
@@ -1900,7 +1900,7 @@ unsafe extern "C" fn sink_open_child_v1_cb(
             return ADS_ERR_INVALID_ARGUMENT;
         }
         // SAFETY: `sink_ctx` points to live `SinkCallbackState`.
-        let state = unsafe { &mut *sink_ctx.cast::<SinkCallbackState<'_>>() };
+        let state = unsafe { &mut *sink_ctx.cast::<SinkCallbackState<'_, '_>>() };
         // SAFETY: String pointer valid for callback.
         let Ok(entry_path) = (unsafe { decode_utf8_required(entry_path_utf8, entry_path_len) })
         else {
@@ -1952,7 +1952,7 @@ unsafe extern "C" fn sink_open_child_v2_cb(
             return ADS_ERR_INVALID_ARGUMENT;
         }
         // SAFETY: `sink_ctx` points to live `SinkCallbackState`.
-        let state = unsafe { &mut *sink_ctx.cast::<SinkCallbackState<'_>>() };
+        let state = unsafe { &mut *sink_ctx.cast::<SinkCallbackState<'_, '_>>() };
         // SAFETY: String pointer valid for callback.
         let Ok(entry_path) = (unsafe { decode_utf8_required(entry_path_utf8, entry_path_len) })
         else {
@@ -2002,7 +2002,7 @@ unsafe extern "C" fn sink_emit_record_batch_v1_cb(
             return ADS_ERR_INVALID_ARGUMENT;
         }
         // SAFETY: `sink_ctx` points to live `SinkCallbackState`.
-        let state = unsafe { &mut *sink_ctx.cast::<SinkCallbackState<'_>>() };
+        let state = unsafe { &mut *sink_ctx.cast::<SinkCallbackState<'_, '_>>() };
         let raw_fields = if field_count == 0 {
             &[][..]
         } else {
@@ -2064,7 +2064,7 @@ unsafe extern "C" fn sink_emit_record_batch_v2_cb(
             return ADS_ERR_INVALID_ARGUMENT;
         }
         // SAFETY: `sink_ctx` points to live `SinkCallbackState`.
-        let state = unsafe { &mut *sink_ctx.cast::<SinkCallbackState<'_>>() };
+        let state = unsafe { &mut *sink_ctx.cast::<SinkCallbackState<'_, '_>>() };
         let raw_fields = if field_count == 0 {
             &[][..]
         } else {
@@ -2138,7 +2138,7 @@ unsafe extern "C" fn sink_emit_progress_cb(
             return ADS_ERR_INVALID_ARGUMENT;
         }
         // SAFETY: `sink_ctx` points to live `SinkCallbackState`.
-        let state = unsafe { &mut *sink_ctx.cast::<SinkCallbackState<'_>>() };
+        let state = unsafe { &mut *sink_ctx.cast::<SinkCallbackState<'_, '_>>() };
         // SAFETY: Optional string valid for callback.
         let Ok(unit) =
             (unsafe { decode_utf8_optional(structural_unit_utf8, structural_unit_len) })
@@ -2174,7 +2174,7 @@ unsafe extern "C" fn sink_escalate_cb(
             return ADS_ERR_INVALID_ARGUMENT;
         }
         // SAFETY: `sink_ctx` points to live `SinkCallbackState`.
-        let state = unsafe { &mut *sink_ctx.cast::<SinkCallbackState<'_>>() };
+        let state = unsafe { &mut *sink_ctx.cast::<SinkCallbackState<'_, '_>>() };
         // SAFETY: Optional detail string valid for callback.
         let Ok(detail) = (unsafe { decode_utf8_optional(detail_utf8, detail_len) }) else {
             return ADS_ERR_INVALID_ARGUMENT;
@@ -2197,7 +2197,7 @@ unsafe extern "C" fn sink_skip_cb(sink_ctx: *mut c_void, reason_code: u32) -> i3
             return ADS_ERR_INVALID_ARGUMENT;
         }
         // SAFETY: `sink_ctx` points to live `SinkCallbackState`.
-        let state = unsafe { &mut *sink_ctx.cast::<SinkCallbackState<'_>>() };
+        let state = unsafe { &mut *sink_ctx.cast::<SinkCallbackState<'_, '_>>() };
         match state.sink.skip(reason_code) {
             Ok(()) => ADS_OK,
             Err(err) => {
@@ -2216,7 +2216,7 @@ unsafe extern "C" fn sink_check_cancelled_cb(sink_ctx: *mut c_void) -> u8 {
             return 0;
         }
         // SAFETY: `sink_ctx` points to live `SinkCallbackState`.
-        let state = unsafe { &*sink_ctx.cast::<SinkCallbackState<'_>>() };
+        let state = unsafe { &*sink_ctx.cast::<SinkCallbackState<'_, '_>>() };
         u8::from(state.sink.is_cancelled())
     }))
     .unwrap_or(1)
@@ -2233,7 +2233,7 @@ unsafe extern "C" fn child_write_non_owning_cb(
             return ADS_ERR_INVALID_ARGUMENT;
         }
         // SAFETY: `child_ctx` points to live `ChildStreamBox`.
-        let boxed = unsafe { &mut *child_ctx.cast::<ChildStreamBox>() };
+        let boxed = unsafe { &mut *child_ctx.cast::<ChildStreamBox<'_>>() };
         let Some(inner) = boxed.inner.as_mut() else {
             return ADS_ERR_INVALID_ARGUMENT;
         };
@@ -2259,7 +2259,7 @@ unsafe extern "C" fn child_finish_non_owning_cb(child_ctx: *mut c_void) -> i32 {
             return ADS_ERR_INVALID_ARGUMENT;
         }
         // SAFETY: `child_ctx` points to live `ChildStreamBox` reclaimed by caller.
-        let boxed = unsafe { &mut *child_ctx.cast::<ChildStreamBox>() };
+        let boxed = unsafe { &mut *child_ctx.cast::<ChildStreamBox<'_>>() };
         let Some(inner) = boxed.inner.take() else {
             return ADS_ERR_INVALID_ARGUMENT;
         };
@@ -2279,7 +2279,7 @@ unsafe extern "C" fn child_abort_non_owning_cb(child_ctx: *mut c_void) {
             return;
         }
         // SAFETY: `child_ctx` points to live `ChildStreamBox` reclaimed by caller.
-        let boxed = unsafe { &mut *child_ctx.cast::<ChildStreamBox>() };
+        let boxed = unsafe { &mut *child_ctx.cast::<ChildStreamBox<'_>>() };
         if let Some(inner) = boxed.inner.take() {
             inner.abort();
         }
@@ -2294,7 +2294,7 @@ unsafe extern "C" fn child_finish_owning_cb(child_ctx: *mut c_void) -> i32 {
         }
         // SAFETY: `child_ctx` was created via `Box::into_raw` in `build_owning_c_child_stream`
         // and is consumed once here.
-        let mut boxed = unsafe { Box::from_raw(child_ctx.cast::<ChildStreamBox>()) };
+        let mut boxed = unsafe { Box::from_raw(child_ctx.cast::<ChildStreamBox<'_>>()) };
         let Some(inner) = boxed.inner.take() else {
             return ADS_ERR_INVALID_ARGUMENT;
         };
@@ -2315,7 +2315,7 @@ unsafe extern "C" fn child_abort_owning_cb(child_ctx: *mut c_void) {
         }
         // SAFETY: `child_ctx` was created via `Box::into_raw` in `build_owning_c_child_stream`
         // and is consumed once here.
-        let mut boxed = unsafe { Box::from_raw(child_ctx.cast::<ChildStreamBox>()) };
+        let mut boxed = unsafe { Box::from_raw(child_ctx.cast::<ChildStreamBox<'_>>()) };
         if let Some(inner) = boxed.inner.take() {
             inner.abort();
         }

@@ -74,7 +74,7 @@ pub trait ExtractorRuntimeBackend: Send + Sync {
         &self,
         source: &mut dyn RuntimeExtractorSource,
         ctx: &RuntimeExtractContext,
-        sink: &mut dyn RuntimeExtractorSink,
+        sink: &mut dyn RuntimeExtractorSink<'_>,
         cancel: Option<&AtomicBool>,
     ) -> Result<RuntimeExtractOutcome, PluginError>;
 
@@ -84,7 +84,7 @@ pub trait ExtractorRuntimeBackend: Send + Sync {
         &self,
         source: &mut dyn RuntimeExtractorSource,
         ctx: &RuntimeExtractContext,
-        sink: &mut dyn RuntimeExtractorSink,
+        sink: &mut dyn RuntimeExtractorSink<'_>,
         _cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
     ) -> Result<RuntimeExtractOutcome, PluginError> {
         self.extract_stream(source, ctx, sink, None)
@@ -109,20 +109,20 @@ pub trait ExtractorRuntimeBackend: Send + Sync {
     }
 
     /// Streams a single container archive entry into `child_stream` for Reveal.
-    fn resolve_archive_entry(
+    fn resolve_archive_entry<'a>(
         &self,
         source: &mut dyn RuntimeExtractorSource,
         entry_path: &str,
-        child_stream: Box<dyn RuntimeChildStream>,
+        child_stream: Box<dyn RuntimeChildStream + 'a>,
         cancel: Option<&AtomicBool>,
     ) -> Result<(), PluginError>;
 
     /// Streams a single container archive entry with a live cooperative cancellation predicate.
-    fn resolve_archive_entry_with_cancel_fn(
+    fn resolve_archive_entry_with_cancel_fn<'a>(
         &self,
         source: &mut dyn RuntimeExtractorSource,
         entry_path: &str,
-        child_stream: Box<dyn RuntimeChildStream>,
+        child_stream: Box<dyn RuntimeChildStream + 'a>,
         _cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
     ) -> Result<(), PluginError> {
         self.resolve_archive_entry(source, entry_path, child_stream, None)
@@ -149,7 +149,7 @@ impl ExtractorRuntimeBackend for LoadedNativePlugin {
         &self,
         source: &mut dyn RuntimeExtractorSource,
         ctx: &RuntimeExtractContext,
-        sink: &mut dyn RuntimeExtractorSink,
+        sink: &mut dyn RuntimeExtractorSink<'_>,
         _cancel: Option<&AtomicBool>,
     ) -> Result<RuntimeExtractOutcome, PluginError> {
         Self::extract_stream(self, source, ctx, sink)
@@ -164,11 +164,11 @@ impl ExtractorRuntimeBackend for LoadedNativePlugin {
         Self::resolve_locator_text(self, source, segments)
     }
 
-    fn resolve_archive_entry(
+    fn resolve_archive_entry<'a>(
         &self,
         source: &mut dyn RuntimeExtractorSource,
         entry_path: &str,
-        child_stream: Box<dyn RuntimeChildStream>,
+        child_stream: Box<dyn RuntimeChildStream + 'a>,
         _cancel: Option<&AtomicBool>,
     ) -> Result<(), PluginError> {
         Self::resolve_archive_entry(self, source, entry_path, child_stream)
@@ -199,7 +199,7 @@ impl ExtractorRuntimeBackend for OutOfProcessPool {
         &self,
         source: &mut dyn RuntimeExtractorSource,
         ctx: &RuntimeExtractContext,
-        sink: &mut dyn RuntimeExtractorSink,
+        sink: &mut dyn RuntimeExtractorSink<'_>,
         cancel: Option<&AtomicBool>,
     ) -> Result<RuntimeExtractOutcome, PluginError> {
         Self::extract_stream(self, source, ctx, sink, cancel)
@@ -209,7 +209,7 @@ impl ExtractorRuntimeBackend for OutOfProcessPool {
         &self,
         source: &mut dyn RuntimeExtractorSource,
         ctx: &RuntimeExtractContext,
-        sink: &mut dyn RuntimeExtractorSink,
+        sink: &mut dyn RuntimeExtractorSink<'_>,
         cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
     ) -> Result<RuntimeExtractOutcome, PluginError> {
         self.extract_stream_with_cancel(source, ctx, sink, cancel.map(CancelSignal::Callback))
@@ -233,21 +233,21 @@ impl ExtractorRuntimeBackend for OutOfProcessPool {
         self.resolve_locator_text_with_cancel(source, segments, cancel.map(CancelSignal::Callback))
     }
 
-    fn resolve_archive_entry(
+    fn resolve_archive_entry<'a>(
         &self,
         source: &mut dyn RuntimeExtractorSource,
         entry_path: &str,
-        child_stream: Box<dyn RuntimeChildStream>,
+        child_stream: Box<dyn RuntimeChildStream + 'a>,
         cancel: Option<&AtomicBool>,
     ) -> Result<(), PluginError> {
         Self::resolve_archive_entry(self, source, entry_path, child_stream, cancel)
     }
 
-    fn resolve_archive_entry_with_cancel_fn(
+    fn resolve_archive_entry_with_cancel_fn<'a>(
         &self,
         source: &mut dyn RuntimeExtractorSource,
         entry_path: &str,
-        child_stream: Box<dyn RuntimeChildStream>,
+        child_stream: Box<dyn RuntimeChildStream + 'a>,
         cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
     ) -> Result<(), PluginError> {
         self.resolve_archive_entry_with_cancel(
@@ -283,7 +283,7 @@ impl ExtractorRuntimeBackend for WasmSandbox {
         &self,
         source: &mut dyn RuntimeExtractorSource,
         ctx: &RuntimeExtractContext,
-        sink: &mut dyn RuntimeExtractorSink,
+        sink: &mut dyn RuntimeExtractorSink<'_>,
         cancel: Option<&AtomicBool>,
     ) -> Result<RuntimeExtractOutcome, PluginError> {
         Self::extract_stream(self, source, ctx, sink, cancel)
@@ -293,7 +293,7 @@ impl ExtractorRuntimeBackend for WasmSandbox {
         &self,
         source: &mut dyn RuntimeExtractorSource,
         ctx: &RuntimeExtractContext,
-        sink: &mut dyn RuntimeExtractorSink,
+        sink: &mut dyn RuntimeExtractorSink<'_>,
         cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
     ) -> Result<RuntimeExtractOutcome, PluginError> {
         self.extract_stream_with_cancel(source, ctx, sink, cancel.map(CancelSignal::Callback))
@@ -317,21 +317,21 @@ impl ExtractorRuntimeBackend for WasmSandbox {
         self.resolve_locator_text_with_cancel(source, segments, cancel.map(CancelSignal::Callback))
     }
 
-    fn resolve_archive_entry(
+    fn resolve_archive_entry<'a>(
         &self,
         source: &mut dyn RuntimeExtractorSource,
         entry_path: &str,
-        child_stream: Box<dyn RuntimeChildStream>,
+        child_stream: Box<dyn RuntimeChildStream + 'a>,
         cancel: Option<&AtomicBool>,
     ) -> Result<(), PluginError> {
         Self::resolve_archive_entry(self, source, entry_path, child_stream, cancel)
     }
 
-    fn resolve_archive_entry_with_cancel_fn(
+    fn resolve_archive_entry_with_cancel_fn<'a>(
         &self,
         source: &mut dyn RuntimeExtractorSource,
         entry_path: &str,
-        child_stream: Box<dyn RuntimeChildStream>,
+        child_stream: Box<dyn RuntimeChildStream + 'a>,
         cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
     ) -> Result<(), PluginError> {
         self.resolve_archive_entry_with_cancel(
@@ -390,7 +390,7 @@ impl ExtractorRuntimeBackend for PluginExtractorBackend {
         &self,
         source: &mut dyn RuntimeExtractorSource,
         ctx: &RuntimeExtractContext,
-        sink: &mut dyn RuntimeExtractorSink,
+        sink: &mut dyn RuntimeExtractorSink<'_>,
         cancel: Option<&AtomicBool>,
     ) -> Result<RuntimeExtractOutcome, PluginError> {
         match self {
@@ -410,7 +410,7 @@ impl ExtractorRuntimeBackend for PluginExtractorBackend {
         &self,
         source: &mut dyn RuntimeExtractorSource,
         ctx: &RuntimeExtractContext,
-        sink: &mut dyn RuntimeExtractorSink,
+        sink: &mut dyn RuntimeExtractorSink<'_>,
         cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
     ) -> Result<RuntimeExtractOutcome, PluginError> {
         match self {
@@ -466,11 +466,11 @@ impl ExtractorRuntimeBackend for PluginExtractorBackend {
         }
     }
 
-    fn resolve_archive_entry(
+    fn resolve_archive_entry<'a>(
         &self,
         source: &mut dyn RuntimeExtractorSource,
         entry_path: &str,
-        child_stream: Box<dyn RuntimeChildStream>,
+        child_stream: Box<dyn RuntimeChildStream + 'a>,
         cancel: Option<&AtomicBool>,
     ) -> Result<(), PluginError> {
         match self {
@@ -498,11 +498,11 @@ impl ExtractorRuntimeBackend for PluginExtractorBackend {
         }
     }
 
-    fn resolve_archive_entry_with_cancel_fn(
+    fn resolve_archive_entry_with_cancel_fn<'a>(
         &self,
         source: &mut dyn RuntimeExtractorSource,
         entry_path: &str,
-        child_stream: Box<dyn RuntimeChildStream>,
+        child_stream: Box<dyn RuntimeChildStream + 'a>,
         cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
     ) -> Result<(), PluginError> {
         match self {
@@ -657,7 +657,7 @@ impl ExporterRuntimeBackend for PluginExporterBackend {
 // Shared quota-metered child stream (used by both Extraction and Reveal)
 // ---------------------------------------------------------------------------
 
-pub(crate) struct MeteredChildStream<F>
+pub(crate) struct MeteredChildStream<'a, F>
 where
     F: FnOnce(BoundedChildSpillWriter) -> Result<(), ExtractError> + Send,
 {
@@ -666,11 +666,12 @@ where
     pub(crate) unreported_compressed: Arc<AtomicU64>,
     pub(crate) writer: BoundedChildSpillWriter,
     pub(crate) child_error: Arc<Mutex<Option<ExtractError>>>,
+    pub(crate) cancel_signal: Option<CancelSignal<'a>>,
     pub(crate) cancel_bridge: Arc<AtomicBool>,
     pub(crate) on_finish: F,
 }
 
-impl<F> MeteredChildStream<F>
+impl<F> MeteredChildStream<'_, F>
 where
     F: FnOnce(BoundedChildSpillWriter) -> Result<(), ExtractError> + Send,
 {
@@ -692,12 +693,15 @@ where
     }
 }
 
-impl<F> RuntimeChildStream for MeteredChildStream<F>
+impl<F> RuntimeChildStream for MeteredChildStream<'_, F>
 where
     F: FnOnce(BoundedChildSpillWriter) -> Result<(), ExtractError> + Send,
 {
     fn write(&mut self, data: &[u8]) -> Result<(), PluginError> {
-        if self.cancel_bridge.load(Ordering::Relaxed) {
+        if self.cancel_signal.is_some_and(CancelSignal::is_cancelled)
+            || self.cancel_bridge.load(Ordering::Relaxed)
+        {
+            self.cancel_bridge.store(true, Ordering::Relaxed);
             return Err(Self::record_error(&self.child_error, ExtractError::Cancelled));
         }
         // Atomically claim all compressed bytes read since the previous child write across

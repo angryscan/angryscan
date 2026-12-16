@@ -17,8 +17,9 @@ use ads_plugin::{ADS_ERR_INVALID_ARGUMENT, ADS_ERR_RESOURCE_LIMIT, PluginError};
 use ads_types::LocatorSegment;
 
 use crate::types::{
-    RuntimeChildStream, RuntimeExtractOutcome, RuntimeExtractorCapabilities, RuntimeExtractorSink,
-    RuntimeExtractorSource, RuntimeOffsetMap, RuntimeProgressInfo, RuntimeRecordField,
+    CancelSignal, RuntimeChildStream, RuntimeExtractOutcome, RuntimeExtractorCapabilities,
+    RuntimeExtractorSink, RuntimeExtractorSource, RuntimeOffsetMap, RuntimeProgressInfo,
+    RuntimeRecordField,
 };
 
 use super::{
@@ -216,6 +217,7 @@ impl FormatExtractor for PluginExtractorAdapter {
             ctx,
             cancel_bridge: Arc::clone(&cancel_bridge),
             unreported_compressed: Arc::clone(&unreported_compressed),
+            total_compressed_credited: 0,
             last_error: None,
         };
         let mut sink = AdapterExtractorSink {
@@ -316,6 +318,7 @@ struct AdapterExtractSource<'a, 'b, 'c> {
     ctx: &'a ExtractContext<'c>,
     cancel_bridge: Arc<AtomicBool>,
     unreported_compressed: Arc<AtomicU64>,
+    total_compressed_credited: u64,
     last_error: Option<ExtractError>,
 }
 
@@ -329,6 +332,25 @@ impl AdapterExtractSource<'_, '_, '_> {
             });
         }
         Ok(())
+    }
+
+    fn credit_compressed(&mut self, bytes_read: usize) {
+        let delta = u64::try_from(bytes_read).unwrap_or(u64::MAX);
+        if delta == 0 {
+            return;
+        }
+        let credit = if let Some(max_len) = self.total_len() {
+            let remaining = max_len.saturating_sub(self.total_compressed_credited);
+            delta.min(remaining)
+        } else {
+            delta
+        };
+        if credit > 0 {
+            self.total_compressed_credited =
+                self.total_compressed_credited.saturating_add(credit);
+            self.unreported_compressed
+                .fetch_add(credit, Ordering::Relaxed);
+        }
     }
 }
 
@@ -345,10 +367,7 @@ impl RuntimeExtractorSource for AdapterExtractSource<'_, '_, '_> {
         self.check_cancel()?;
         match self.input.read(buf) {
             Ok(n) => {
-                if n > 0 {
-                    self.unreported_compressed
-                        .fetch_add(u64::try_from(n).unwrap_or(u64::MAX), Ordering::Relaxed);
-                }
+                self.credit_compressed(n);
                 Ok(n)
             }
             Err(err) => {
@@ -366,10 +385,7 @@ impl RuntimeExtractorSource for AdapterExtractSource<'_, '_, '_> {
         self.check_cancel()?;
         match self.input.read_at(offset, buf) {
             Ok(n) => {
-                if n > 0 {
-                    self.unreported_compressed
-                        .fetch_add(u64::try_from(n).unwrap_or(u64::MAX), Ordering::Relaxed);
-                }
+                self.credit_compressed(n);
                 Ok(n)
             }
             Err(err) => {
@@ -476,7 +492,7 @@ impl AdapterExtractorSink<'_, '_, '_> {
     }
 }
 
-impl RuntimeExtractorSink for AdapterExtractorSink<'_, '_, '_> {
+impl<'b> RuntimeExtractorSink<'b> for AdapterExtractorSink<'_, 'b, '_> {
     fn emit_chunk(
         &mut self,
         text: &str,
@@ -524,7 +540,7 @@ impl RuntimeExtractorSink for AdapterExtractorSink<'_, '_, '_> {
         known_len: Option<u64>,
         locator: Option<LocatorSegment>,
         _mime_hint: Option<&str>,
-    ) -> Result<Box<dyn RuntimeChildStream>, PluginError> {
+    ) -> Result<Box<dyn RuntimeChildStream + 'b>, PluginError> {
         if self.sync_cancel() {
             return Err(self.record_sink_error(ExtractError::Cancelled));
         }
@@ -559,6 +575,7 @@ impl RuntimeExtractorSink for AdapterExtractorSink<'_, '_, '_> {
             unreported_compressed: Arc::clone(&self.unreported_compressed),
             writer,
             child_error: Arc::clone(&self.child_error),
+            cancel_signal: self.ctx.cancel.map(CancelSignal::from),
             cancel_bridge: Arc::clone(&self.cancel_bridge),
             on_finish: move |writer: BoundedChildSpillWriter| {
                 let data = writer.finish_to_child_data()?;

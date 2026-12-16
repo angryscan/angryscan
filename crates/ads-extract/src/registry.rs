@@ -423,12 +423,21 @@ impl ExtractorRegistry {
         };
         let winning_format = winner.capabilities.format_name.clone();
         let winner_caps = winner.capabilities.clone();
+        let winner_probe = winner.probe_match;
 
         let mut chain: Vec<CandidateMatch> = all
             .into_iter()
             .filter(|candidate| {
-                candidate.capabilities.supports_format(&winning_format)
-                    || winner_caps.supports_format(&candidate.capabilities.format_name)
+                if candidate
+                    .capabilities
+                    .format_name
+                    .eq_ignore_ascii_case(&winning_format)
+                {
+                    return true;
+                }
+                let cross_format_match = candidate.capabilities.supports_format(&winning_format)
+                    || winner_caps.supports_format(&candidate.capabilities.format_name);
+                cross_format_match && candidate.probe_match >= winner_probe
             })
             .collect();
 

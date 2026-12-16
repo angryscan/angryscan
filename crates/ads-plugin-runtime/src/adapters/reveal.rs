@@ -15,7 +15,8 @@ use ads_reveal::ResolvedContextMeta;
 use ads_types::{Locator, LocatorSegment};
 
 use crate::types::{
-    RuntimeExtractorCapabilities, RuntimeExtractorSource, RuntimeProbeInfo, RuntimeProbeMatch,
+    CancelSignal, RuntimeExtractorCapabilities, RuntimeExtractorSource, RuntimeProbeInfo,
+    RuntimeProbeMatch,
 };
 
 use super::{
@@ -129,12 +130,16 @@ impl LocatorResolverDelegate for PluginLocatorDelegate {
             return false;
         }
         let top_ext = file_path.extension().and_then(|e| e.to_str());
-        let has_archive_entry = locator
-            .segments
-            .iter()
-            .any(|s| matches!(s, LocatorSegment::ArchiveEntry { .. }));
-        let last_archive_ext = locator
-            .segments
+        let mut archive_depth = 0usize;
+        for seg in &locator.segments {
+            if matches!(seg, LocatorSegment::ArchiveEntry { .. }) {
+                archive_depth += 1;
+            } else {
+                break;
+            }
+        }
+        let has_archive_entry = archive_depth > 0;
+        let last_archive_ext = locator.segments[..archive_depth]
             .iter()
             .rev()
             .find_map(|s| match s {
@@ -150,23 +155,28 @@ impl LocatorResolverDelegate for PluginLocatorDelegate {
         }
 
         let target_ext = last_archive_ext.or(top_ext);
-        match locator.segments.last() {
-            Some(LocatorSegment::DbRecord { schema, table, .. }) => {
+        let tail = &locator.segments[archive_depth..];
+        let matches_db_target = || match target_ext {
+            Some(ext) => self.matches_extension(ext),
+            None => !file_path.as_os_str().is_empty() && file_path.is_file(),
+        };
+        match tail {
+            [LocatorSegment::DbRecord { schema, table, .. }] => {
                 if schema.as_deref() == Some("eml") && table == "headers" {
                     return false;
                 }
-                self.runtime_caps.supports_structured_records
-                    && target_ext.is_none_or(|e| self.matches_extension(e))
+                self.runtime_caps.supports_structured_records && matches_db_target()
             }
-            Some(LocatorSegment::DbCell { .. }) => {
-                self.runtime_caps.supports_structured_records
-                    && target_ext.is_none_or(|e| self.matches_extension(e))
+            [LocatorSegment::DbCell { .. }] => {
+                self.runtime_caps.supports_structured_records && matches_db_target()
             }
-            Some(
-                LocatorSegment::DocumentPage { .. }
-                | LocatorSegment::SpreadsheetCell { .. }
-                | LocatorSegment::FileByteRange { .. },
-            ) => target_ext.is_some_and(|e| self.matches_extension(e)),
+            [
+                LocatorSegment::DocumentPage { .. } | LocatorSegment::SpreadsheetCell { .. },
+            ]
+            | [
+                LocatorSegment::DocumentPage { .. } | LocatorSegment::SpreadsheetCell { .. },
+                LocatorSegment::FileByteRange { .. },
+            ] => target_ext.is_some_and(|e| self.matches_extension(e)),
             _ => false,
         }
     }
@@ -192,6 +202,7 @@ impl LocatorResolverDelegate for PluginLocatorDelegate {
             source,
             cursor: 0,
             unreported_compressed: Arc::new(AtomicU64::new(0)),
+            total_compressed_credited: 0,
             ctx,
             cancel_bridge: Arc::clone(&cancel_bridge),
         };
@@ -256,6 +267,7 @@ impl LocatorResolverDelegate for PluginLocatorDelegate {
             unreported_compressed: Arc::clone(&unreported_compressed),
             writer,
             child_error: Arc::clone(&child_err),
+            cancel_signal: ctx.cancel.map(CancelSignal::from),
             cancel_bridge: Arc::clone(&cancel_bridge),
             on_finish: move |writer: BoundedChildSpillWriter| {
                 let ra = writer.finish_to_random_access()?;
@@ -268,6 +280,7 @@ impl LocatorResolverDelegate for PluginLocatorDelegate {
             source: &**source,
             cursor: 0,
             unreported_compressed,
+            total_compressed_credited: 0,
             ctx,
             cancel_bridge: Arc::clone(&cancel_bridge),
         };
@@ -311,8 +324,27 @@ struct RandomAccessPluginSource<'a, 'b> {
     source: &'a dyn RandomAccessSource,
     cursor: u64,
     unreported_compressed: Arc<AtomicU64>,
+    total_compressed_credited: u64,
     ctx: &'a ExtractContext<'b>,
     cancel_bridge: Arc<AtomicBool>,
+}
+
+impl RandomAccessPluginSource<'_, '_> {
+    fn credit_compressed(&mut self, bytes_read: usize) {
+        let delta = u64::try_from(bytes_read).unwrap_or(u64::MAX);
+        if delta == 0 {
+            return;
+        }
+        let max_len = self.source.len();
+        let remaining = max_len.saturating_sub(self.total_compressed_credited);
+        let credit = delta.min(remaining);
+        if credit > 0 {
+            self.total_compressed_credited =
+                self.total_compressed_credited.saturating_add(credit);
+            self.unreported_compressed
+                .fetch_add(credit, Ordering::Relaxed);
+        }
+    }
 }
 
 impl RuntimeExtractorSource for RandomAccessPluginSource<'_, '_> {
@@ -340,10 +372,7 @@ impl RuntimeExtractorSource for RandomAccessPluginSource<'_, '_> {
         })?;
         let n_u64 = u64::try_from(n).unwrap_or(u64::MAX);
         self.cursor = self.cursor.saturating_add(n_u64);
-        if n > 0 {
-            self.unreported_compressed
-                .fetch_add(n_u64, Ordering::Relaxed);
-        }
+        self.credit_compressed(n);
         Ok(n)
     }
 
@@ -361,10 +390,7 @@ impl RuntimeExtractorSource for RandomAccessPluginSource<'_, '_> {
                 message: err.to_string(),
             }
         })?;
-        if n > 0 {
-            self.unreported_compressed
-                .fetch_add(u64::try_from(n).unwrap_or(u64::MAX), Ordering::Relaxed);
-        }
+        self.credit_compressed(n);
         Ok(n)
     }
 }

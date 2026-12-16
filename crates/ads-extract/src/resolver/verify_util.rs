@@ -434,6 +434,65 @@ pub(crate) fn resolve_text_from_cell_or_node(
     })
 }
 
+pub(crate) fn verify_leaf_text_with_optional_range(
+    text: &str,
+    byte_range: Option<(u64, u64)>,
+    is_cell: bool,
+    req: &ResolveLocatorRequest<'_>,
+    rule: CatalogRule<'_>,
+    master_key: &LedgerMasterKey,
+    meta: ResolvedContextMeta,
+) -> ResolveOutcome {
+    if let Some((raw_start, raw_end)) = byte_range {
+        let len_u64 = text.len() as u64;
+        let max_match = rule.max_match_bytes() as u64;
+        if raw_start > raw_end || raw_end > len_u64 || (raw_end - raw_start) > max_match {
+            return ResolveOutcome::Resolved(ResolvedLocatorSpan {
+                matched_value: Zeroizing::new(String::new()),
+                status: SpanVerifyStatus::NotAMatch,
+                context_window: Zeroizing::new(String::new()),
+                match_range_in_window: 0..0,
+                metadata: meta,
+            });
+        }
+        let s = usize::try_from(raw_start).unwrap_or(0);
+        let e = usize::try_from(raw_end).unwrap_or(0);
+        if !text.is_char_boundary(s) || !text.is_char_boundary(e) {
+            return ResolveOutcome::Resolved(ResolvedLocatorSpan {
+                matched_value: Zeroizing::new(String::new()),
+                status: SpanVerifyStatus::NotAMatch,
+                context_window: Zeroizing::new(String::new()),
+                match_range_in_window: 0..0,
+                metadata: meta,
+            });
+        }
+        let status = match verify_utf8_span_window(
+            text,
+            s..e,
+            true,
+            true,
+            rule,
+            req.custom_validator,
+            master_key,
+            req.expected_value_hmac,
+        ) {
+            Ok(st) => st,
+            Err(err) => return *err,
+        };
+        let matched_value = Zeroizing::new(String::from(&text[s..e]));
+        let radius = req.context_radius_chars.min(MAX_CONTEXT_RADIUS_CHARS);
+        let (context_window, match_range_in_window) = build_context_window(text, s..e, radius);
+        return ResolveOutcome::Resolved(ResolvedLocatorSpan {
+            matched_value,
+            status,
+            context_window,
+            match_range_in_window,
+            metadata: meta,
+        });
+    }
+    resolve_text_from_cell_or_node(text, is_cell, req, rule, master_key, meta)
+}
+
 pub(crate) fn tail_chars(s: &str, max_chars: usize) -> &str {
     if max_chars == 0 {
         return "";

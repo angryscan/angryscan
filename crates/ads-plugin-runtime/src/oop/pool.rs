@@ -410,17 +410,17 @@ impl OutOfProcessPool {
         &self,
         source: &mut dyn RuntimeExtractorSource,
         ctx: &RuntimeExtractContext,
-        sink: &mut dyn RuntimeExtractorSink,
+        sink: &mut dyn RuntimeExtractorSink<'_>,
         cancel: Option<&AtomicBool>,
     ) -> Result<RuntimeExtractOutcome, PluginError> {
         self.extract_stream_with_cancel(source, ctx, sink, cancel.map(CancelSignal::Flag))
     }
 
-    pub(crate) fn extract_stream_with_cancel(
+    pub(crate) fn extract_stream_with_cancel<'a>(
         &self,
         source: &mut dyn RuntimeExtractorSource,
         ctx: &RuntimeExtractContext,
-        sink: &mut dyn RuntimeExtractorSink,
+        sink: &mut dyn RuntimeExtractorSink<'a>,
         cancel: Option<CancelSignal<'_>>,
     ) -> Result<RuntimeExtractOutcome, PluginError> {
         let mut guard = self.checkout_worker(cancel)?;
@@ -432,7 +432,7 @@ impl OutOfProcessPool {
         };
 
         let mut cache = ReadAheadCache::new(Arc::clone(&self.governor), self.pool_kind);
-        let mut children: BTreeMap<u64, Box<dyn RuntimeChildStream>> = BTreeMap::new();
+        let mut children: BTreeMap<u64, Box<dyn RuntimeChildStream + 'a>> = BTreeMap::new();
         let mut next_child_id: u64 = 1;
 
         let res = self.run_callback_rpc::<RpcExtractReq, RpcExtractResp, _>(
@@ -503,11 +503,11 @@ impl OutOfProcessPool {
     }
 
     /// Invokes v1.2 `resolve_archive_entry` streaming the entry into `child_stream`.
-    pub fn resolve_archive_entry(
+    pub fn resolve_archive_entry<'a>(
         &self,
         source: &mut dyn RuntimeExtractorSource,
         entry_path: &str,
-        child_stream: Box<dyn RuntimeChildStream>,
+        child_stream: Box<dyn RuntimeChildStream + 'a>,
         cancel: Option<&AtomicBool>,
     ) -> Result<(), PluginError> {
         self.resolve_archive_entry_with_cancel(
@@ -518,11 +518,11 @@ impl OutOfProcessPool {
         )
     }
 
-    pub(crate) fn resolve_archive_entry_with_cancel(
+    pub(crate) fn resolve_archive_entry_with_cancel<'a>(
         &self,
         source: &mut dyn RuntimeExtractorSource,
         entry_path: &str,
-        child_stream: Box<dyn RuntimeChildStream>,
+        child_stream: Box<dyn RuntimeChildStream + 'a>,
         cancel: Option<CancelSignal<'_>>,
     ) -> Result<(), PluginError> {
         let mut guard = self.checkout_worker(cancel)?;
@@ -535,7 +535,7 @@ impl OutOfProcessPool {
             child_id,
         };
         let mut cache = ReadAheadCache::new(Arc::clone(&self.governor), self.pool_kind);
-        let mut children: BTreeMap<u64, Box<dyn RuntimeChildStream>> = BTreeMap::new();
+        let mut children: BTreeMap<u64, Box<dyn RuntimeChildStream + 'a>> = BTreeMap::new();
         children.insert(child_id, child_stream);
 
         let res = self.run_callback_rpc::<RpcResolveArchiveEntryReq, (), _>(
@@ -1041,14 +1041,14 @@ impl OutOfProcessPool {
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    fn dispatch_extract_callback(
+    fn dispatch_extract_callback<'a>(
         &self,
         pkt: &RpcPacket,
         ch: &mut ShmChannel,
         source: &mut dyn RuntimeExtractorSource,
         cache: &mut ReadAheadCache,
-        sink: &mut dyn RuntimeExtractorSink,
-        children: &mut BTreeMap<u64, Box<dyn RuntimeChildStream>>,
+        sink: &mut dyn RuntimeExtractorSink<'a>,
+        children: &mut BTreeMap<u64, Box<dyn RuntimeChildStream + 'a>>,
         next_child_id: &mut u64,
         cancel: Option<CancelSignal<'_>>,
     ) -> Result<(), RpcCallError> {
@@ -1241,13 +1241,13 @@ impl OutOfProcessPool {
         }
     }
 
-    fn dispatch_archive_resolve_callback(
+    fn dispatch_archive_resolve_callback<'a>(
         &self,
         pkt: &RpcPacket,
         ch: &mut ShmChannel,
         source: &mut dyn RuntimeExtractorSource,
         cache: &mut ReadAheadCache,
-        children: &mut BTreeMap<u64, Box<dyn RuntimeChildStream>>,
+        children: &mut BTreeMap<u64, Box<dyn RuntimeChildStream + 'a>>,
         cancel: Option<CancelSignal<'_>>,
     ) -> Result<(), RpcCallError> {
         match pkt.op {
@@ -1263,11 +1263,11 @@ impl OutOfProcessPool {
         }
     }
 
-    fn dispatch_child_callback(
+    fn dispatch_child_callback<'a>(
         &self,
         pkt: &RpcPacket,
         ch: &mut ShmChannel,
-        children: &mut BTreeMap<u64, Box<dyn RuntimeChildStream>>,
+        children: &mut BTreeMap<u64, Box<dyn RuntimeChildStream + 'a>>,
         cancel: Option<CancelSignal<'_>>,
     ) -> Result<(), RpcCallError> {
         match pkt.op {

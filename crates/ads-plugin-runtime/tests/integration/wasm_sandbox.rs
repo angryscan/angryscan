@@ -62,7 +62,7 @@ impl RuntimeChildStream for RecordingChild {
     fn abort(self: Box<Self>) {}
 }
 
-impl RuntimeExtractorSink for RecordingSink {
+impl RuntimeExtractorSink<'static> for RecordingSink {
     fn emit_chunk(
         &mut self,
         text: &str,
@@ -292,7 +292,7 @@ fn wasm_sandbox_cancel_does_not_abort_concurrent_sibling_calls() {
 
 struct FailingSink;
 
-impl RuntimeExtractorSink for FailingSink {
+impl RuntimeExtractorSink<'static> for FailingSink {
     fn emit_chunk(
         &mut self,
         _text: &str,
