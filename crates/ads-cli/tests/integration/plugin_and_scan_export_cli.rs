@@ -503,6 +503,26 @@ fn cli_scan_export_modes_and_conflict_exit_codes() {
         .output()
         .expect("run job non-streaming without export_out");
     assert_eq!(job_err.status.code(), Some(1));
+
+    // 8. --export-out without --export -> exit 1
+    let orphan_out = tmp.path().join("orphan.jsonl");
+    let orphan_err = Command::new(angryscan_bin())
+        .args([
+            "--workspace",
+            ws.to_str().unwrap(),
+            "scan",
+            input_dir.to_str().unwrap(),
+            "--packs",
+            pack_path.to_str().unwrap(),
+            "--pubkey",
+            &pk_hex,
+            "--export-out",
+            orphan_out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run --export-out without --export");
+    assert_eq!(orphan_err.status.code(), Some(1));
+    assert!(!orphan_out.exists());
 }
 
 #[test]

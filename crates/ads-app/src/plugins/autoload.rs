@@ -11,8 +11,8 @@ use ads_extract::{
 };
 use ads_mem::{MemoryGovernor, MemoryProfile};
 use ads_plugin::{
-    BundleError, ConfigSchema, DEFAULT_MAX_CONSECUTIVE_FAULTS, ExecutionMode, ExecutionPolicy,
-    PluginAbi, PluginError, PluginIsolation, PluginKind, PluginManifest, PluginSupervisor,
+    BundleError, DEFAULT_MAX_CONSECUTIVE_FAULTS, ExecutionMode, ExecutionPolicy, PluginAbi,
+    PluginError, PluginIsolation, PluginKind, PluginManifest, PluginSupervisor,
     select_execution_mode_with_policy,
 };
 use ads_plugin_runtime::{
@@ -25,9 +25,9 @@ use ads_plugin_runtime::{
 use crate::error::AppError;
 
 use super::{
-    MAX_PLUGIN_META_BYTES, PluginLoadWarning, build_registry_trust_store_from_config,
-    host_core_version, load_manifest_from_path, load_module_config_value, map_isolation_override,
-    read_bounded_regular_text, validate_plugin_config_against_schema,
+    PluginLoadWarning, build_registry_trust_store_from_config, host_core_version,
+    load_module_config_value, load_verified_config_schema, load_verified_manifest,
+    map_isolation_override, validate_plugin_config_against_schema,
     verify_installed_module_auto_target,
 };
 
@@ -273,52 +273,6 @@ pub(crate) fn autoload_workspace_plugins(
         exporter_registry: final_exporter_registry,
         warnings,
     })
-}
-
-fn load_verified_manifest(
-    verified: &VerifiedInstalledModule,
-) -> Result<Option<PluginManifest>, AppError> {
-    let Some(manifest_path) = verified.companion_paths.get("manifest.toml") else {
-        return Ok(None);
-    };
-    let manifest = load_manifest_from_path(manifest_path)?;
-    if manifest.id != verified.module.id {
-        return Err(AppError::Plugin(PluginError::InvalidManifest(format!(
-            "manifest id '{}' does not match signed bundle module id '{}'",
-            manifest.id, verified.module.id
-        ))));
-    }
-    if manifest.kind != verified.module.kind {
-        return Err(AppError::Plugin(PluginError::InvalidManifest(format!(
-            "manifest kind '{}' does not match signed bundle module kind '{}'",
-            manifest.kind.as_str(),
-            verified.module.kind.as_str()
-        ))));
-    }
-    if manifest.abi != verified.module.abi {
-        return Err(AppError::Plugin(PluginError::InvalidManifest(format!(
-            "manifest abi '{}' does not match signed bundle module abi '{}'",
-            manifest.abi.as_str(),
-            verified.module.abi.as_str()
-        ))));
-    }
-    Ok(Some(manifest))
-}
-
-fn load_verified_config_schema(
-    verified: &VerifiedInstalledModule,
-    manifest: Option<&PluginManifest>,
-) -> Result<Option<ConfigSchema>, AppError> {
-    if let Some(m) = manifest
-        && let Some(schema_val) = &m.config_schema
-    {
-        return Ok(Some(ConfigSchema::from_value(schema_val.clone())?));
-    }
-    let Some(schema_path) = verified.companion_paths.get("config.schema.json") else {
-        return Ok(None);
-    };
-    let content = read_bounded_regular_text(schema_path, MAX_PLUGIN_META_BYTES)?;
-    Ok(Some(ConfigSchema::from_json_str(&content)?))
 }
 
 fn load_extractor_backend(

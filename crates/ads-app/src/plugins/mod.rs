@@ -331,6 +331,52 @@ pub(crate) fn load_manifest_from_path(path: &Path) -> Result<PluginManifest, App
     Ok(PluginManifest::from_toml_str(&content, &core_version)?)
 }
 
+pub(crate) fn load_verified_manifest(
+    verified: &VerifiedInstalledModule,
+) -> Result<Option<PluginManifest>, AppError> {
+    let Some(manifest_path) = verified.companion_paths.get("manifest.toml") else {
+        return Ok(None);
+    };
+    let manifest = load_manifest_from_path(manifest_path)?;
+    if manifest.id != verified.module.id {
+        return Err(AppError::Plugin(PluginError::InvalidManifest(format!(
+            "manifest id '{}' does not match signed bundle module id '{}'",
+            manifest.id, verified.module.id
+        ))));
+    }
+    if manifest.kind != verified.module.kind {
+        return Err(AppError::Plugin(PluginError::InvalidManifest(format!(
+            "manifest kind '{}' does not match signed bundle module kind '{}'",
+            manifest.kind.as_str(),
+            verified.module.kind.as_str()
+        ))));
+    }
+    if manifest.abi != verified.module.abi {
+        return Err(AppError::Plugin(PluginError::InvalidManifest(format!(
+            "manifest abi '{}' does not match signed bundle module abi '{}'",
+            manifest.abi.as_str(),
+            verified.module.abi.as_str()
+        ))));
+    }
+    Ok(Some(manifest))
+}
+
+pub(crate) fn load_verified_config_schema(
+    verified: &VerifiedInstalledModule,
+    manifest: Option<&PluginManifest>,
+) -> Result<Option<ConfigSchema>, AppError> {
+    if let Some(m) = manifest
+        && let Some(schema_val) = &m.config_schema
+    {
+        return Ok(Some(ConfigSchema::from_value(schema_val.clone())?));
+    }
+    let Some(schema_path) = verified.companion_paths.get("config.schema.json") else {
+        return Ok(None);
+    };
+    let content = read_bounded_regular_text(schema_path, MAX_PLUGIN_META_BYTES)?;
+    Ok(Some(ConfigSchema::from_json_str(&content)?))
+}
+
 pub(crate) fn load_optional_manifest_in_dir(
     module_dir: &Path,
 ) -> Result<Option<PluginManifest>, AppError> {

@@ -139,13 +139,6 @@ impl LocatorResolverDelegate for PluginLocatorDelegate {
             }
         }
         let has_archive_entry = archive_depth > 0;
-        let last_archive_ext = locator.segments[..archive_depth]
-            .iter()
-            .rev()
-            .find_map(|s| match s {
-                LocatorSegment::ArchiveEntry { path } => extract_ext_from_name(path),
-                _ => None,
-            });
 
         if self.runtime_caps.is_container
             && has_archive_entry
@@ -154,7 +147,14 @@ impl LocatorResolverDelegate for PluginLocatorDelegate {
             return true;
         }
 
-        let target_ext = last_archive_ext.or(top_ext);
+        let target_ext = if has_archive_entry {
+            match &locator.segments[archive_depth - 1] {
+                LocatorSegment::ArchiveEntry { path } => extract_ext_from_name(path),
+                _ => None,
+            }
+        } else {
+            top_ext
+        };
         let tail = &locator.segments[archive_depth..];
         let matches_db_target = || match target_ext {
             Some(ext) => self.matches_extension(ext),
@@ -392,5 +392,173 @@ impl RuntimeExtractorSource for RandomAccessPluginSource<'_, '_> {
         })?;
         self.credit_compressed(n);
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    use ads_extract::LocatorResolverDelegate;
+    use ads_plugin::PluginError;
+    use ads_types::{Locator, LocatorSegment};
+
+    use crate::adapters::ExtractorRuntimeBackend;
+    use crate::types::{
+        RuntimeChildStream, RuntimeExtractContext, RuntimeExtractOutcome,
+        RuntimeExtractorCapabilities, RuntimeExtractorSink, RuntimeExtractorSource,
+        RuntimeExtractorTierScore, RuntimeProbeInfo, RuntimeProbeMatch, RuntimeResolvedLocatorText,
+    };
+
+    use super::PluginLocatorDelegate;
+
+    struct DummyBackend;
+
+    impl ExtractorRuntimeBackend for DummyBackend {
+        fn extractor_capabilities(
+            &self,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<Option<RuntimeExtractorCapabilities>, PluginError> {
+            Ok(None)
+        }
+
+        fn probe(
+            &self,
+            _info: &RuntimeProbeInfo,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<RuntimeExtractorTierScore, PluginError> {
+            Ok(RuntimeExtractorTierScore {
+                supported: false,
+                probe_match: RuntimeProbeMatch::None,
+                confidence: 0,
+                tier: 0,
+                priority: 0,
+            })
+        }
+
+        fn extract_stream(
+            &self,
+            _source: &mut dyn RuntimeExtractorSource,
+            _ctx: &RuntimeExtractContext,
+            _sink: &mut dyn RuntimeExtractorSink<'_>,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<RuntimeExtractOutcome, PluginError> {
+            unreachable!()
+        }
+
+        fn resolve_locator_text(
+            &self,
+            _source: &mut dyn RuntimeExtractorSource,
+            _segments: &[LocatorSegment],
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<Option<RuntimeResolvedLocatorText>, PluginError> {
+            Ok(None)
+        }
+
+        fn resolve_archive_entry<'a>(
+            &self,
+            _source: &mut dyn RuntimeExtractorSource,
+            _entry_path: &str,
+            _child_stream: Box<dyn RuntimeChildStream + 'a>,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<(), PluginError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn supports_extracts_target_ext_strictly_from_last_archive_entry() {
+        let outer_zip = tempfile::Builder::new()
+            .suffix(".zip")
+            .tempfile()
+            .expect("create outer.zip");
+
+        let sqlite_caps = RuntimeExtractorCapabilities {
+            format_name: String::from("sqlite"),
+            supported_formats: vec![String::from("sqlite"), String::from("db")],
+            supports_structured_records: true,
+            supports_reveal_resolve: true,
+            is_container: false,
+            ..RuntimeExtractorCapabilities::default()
+        };
+        let sqlite_delegate =
+            PluginLocatorDelegate::new("ads-extractor-sqlite", sqlite_caps, Arc::new(DummyBackend))
+                .with_extensions(["sqlite", "db"]);
+
+        let zip_doc_caps = RuntimeExtractorCapabilities {
+            format_name: String::from("zip"),
+            supported_formats: vec![String::from("zip"), String::from("tar")],
+            supports_structured_records: false,
+            supports_reveal_resolve: true,
+            is_container: false,
+            ..RuntimeExtractorCapabilities::default()
+        };
+        let zip_doc_delegate =
+            PluginLocatorDelegate::new("ads-extractor-zipdoc", zip_doc_caps, Arc::new(DummyBackend))
+                .with_extensions(["zip", "tar"]);
+
+        // 1. Extensionless DB inside outer.zip must NOT inherit top_ext ("zip").
+        let loc_in_zip = Locator::new(
+            "file:///tmp/outer.zip",
+            vec![
+                LocatorSegment::ArchiveEntry {
+                    path: String::from("my_sqlite_db"),
+                },
+                LocatorSegment::DbRecord {
+                    schema: Some(String::from("main")),
+                    table: String::from("users"),
+                    row_locator: String::from("rowid=1"),
+                    column: String::from("email"),
+                    byte_range: None,
+                },
+            ],
+        );
+        assert!(
+            sqlite_delegate.supports(outer_zip.path(), &loc_in_zip),
+            "sqlite delegate must support extensionless ArchiveEntry DbRecord via probe fallback"
+        );
+
+        // 2. Extensionless DB inside nested inner.tar inside outer.zip must NOT inherit "tar" or "zip".
+        let loc_in_nested = Locator::new(
+            "file:///tmp/outer.zip",
+            vec![
+                LocatorSegment::ArchiveEntry {
+                    path: String::from("inner.tar"),
+                },
+                LocatorSegment::ArchiveEntry {
+                    path: String::from("my_sqlite_db"),
+                },
+                LocatorSegment::DbRecord {
+                    schema: Some(String::from("main")),
+                    table: String::from("users"),
+                    row_locator: String::from("rowid=1"),
+                    column: String::from("email"),
+                    byte_range: None,
+                },
+            ],
+        );
+        assert!(
+            sqlite_delegate.supports(outer_zip.path(), &loc_in_nested),
+            "sqlite delegate must support extensionless nested ArchiveEntry DbRecord"
+        );
+
+        // 3. Extensionless DocumentPage inside outer.zip / inner.tar must NOT match zip/tar delegate.
+        let doc_in_nested = Locator::new(
+            "file:///tmp/outer.zip",
+            vec![
+                LocatorSegment::ArchiveEntry {
+                    path: String::from("inner.tar"),
+                },
+                LocatorSegment::ArchiveEntry {
+                    path: String::from("no_ext_doc"),
+                },
+                LocatorSegment::DocumentPage { page: 1 },
+            ],
+        );
+        assert!(
+            !zip_doc_delegate.supports(outer_zip.path(), &doc_in_nested),
+            "non-container delegate must not fall back to earlier archive segment or top_ext"
+        );
     }
 }

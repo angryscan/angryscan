@@ -790,9 +790,26 @@ capabilities = ["extractor:pdf"]
     fs::write(&bundle_path, bundle_bytes).expect("write bundle");
 
     let svc = PluginService::new(&store);
-    svc.install_bundle(&bundle_path, &[pk_hex], true)
+    svc.install_bundle(&bundle_path, std::slice::from_ref(&pk_hex), true)
         .expect("install");
-    svc.enable("ads-extractor-pdfium").expect("enable");
+
+    // enable() must reject signed manifest.toml whose id mismatches bundle-index.json
+    let enable_err = svc
+        .enable("ads-extractor-pdfium")
+        .expect_err("enable must reject signed manifest.toml with mismatched id");
+    assert!(
+        matches!(enable_err, AppError::Plugin(PluginError::InvalidManifest(_))),
+        "expected InvalidManifest from enable, got {enable_err:?}"
+    );
+
+    // Manually enabling in plugins/state.toml must still be rejected by autoload during Workspace::open
+    store
+        .save_plugin_state(&PluginStateConfig {
+            schema_version: CONFIG_SCHEMA_VERSION,
+            enabled: vec![String::from("ads-extractor-pdfium")],
+            ..PluginStateConfig::default()
+        })
+        .expect("force enable in state.toml");
 
     let mut opts = WorkspaceOpenOptions::portable(&ws_root);
     opts.pack_discovery.env_packs_dir_override = Some(None);
@@ -802,5 +819,272 @@ capabilities = ["extractor:pdf"]
     assert!(
         matches!(err, AppError::Plugin(PluginError::InvalidManifest(_))),
         "expected InvalidManifest, got {err:?}"
+    );
+
+    // Disable mismatched plugin before testing bundle WITHOUT manifest.toml companion
+    svc.disable("ads-extractor-pdfium").expect("disable");
+
+    // Bundle WITHOUT manifest.toml companion, signed as native-c-abi
+    let no_manifest_index = json!({
+        "schema_version": 1,
+        "generated_at": "2026-04-01T00:00:00Z",
+        "modules": [{
+            "id": "ads-extractor-no-manifest",
+            "version": "2.0.0",
+            "kind": "extractor",
+            "abi": "native-c-abi",
+            "target_triple": target,
+            "filename": "libads_extractor_no_manifest.so",
+            "sha256_hex": sha256_hex(main_bin),
+            "size_bytes": main_bin.len(),
+            "requires_core": ">=0.1.0",
+            "companions": []
+        }]
+    });
+    let no_manifest_index_bytes = serde_json::to_vec(&no_manifest_index).expect("index json");
+    let no_manifest_bundle = build_signed_bundle(
+        &sk,
+        &no_manifest_index_bytes,
+        &[("libads_extractor_no_manifest.so", main_bin)],
+    );
+    let no_manifest_path = tmp.path().join("no_manifest.adsbundle");
+    fs::write(&no_manifest_path, no_manifest_bundle).expect("write bundle");
+    svc.install_bundle(&no_manifest_path, std::slice::from_ref(&pk_hex), false)
+        .expect("install no-manifest bundle");
+
+    // Plant an unsigned manifest.toml on disk with foreign id and abi = "wasm-wit"
+    let planted_manifest = br#"
+id = "foreign-evil-id"
+version = "9.9.9"
+kind = "extractor"
+abi = "wasm-wit"
+license = "Apache-2.0"
+requires_core = ">=0.1.0"
+capabilities = ["extractor:evil"]
+description = "Unsigned planted manifest"
+"#;
+    fs::write(
+        store
+            .paths()
+            .plugins_modules_dir()
+            .join("ads-extractor-no-manifest")
+            .join("manifest.toml"),
+        planted_manifest,
+    )
+    .expect("plant unsigned manifest.toml");
+
+    // 1. info() ignores unsigned disk manifest.toml when verified == true
+    let info = svc.info("ads-extractor-no-manifest").expect("info");
+    assert!(info.verified);
+    assert_eq!(info.version.as_deref(), Some("2.0.0"));
+    assert_eq!(info.abi.as_deref(), Some("native-c-abi"));
+    assert_eq!(info.description, None);
+
+    // 2. enable() ignores unsigned disk manifest.toml
+    assert!(svc.enable("ads-extractor-no-manifest").expect("enable"));
+
+    // 3. autoload (Workspace::open) ignores unsigned disk manifest.toml
+    let mut open_opts = WorkspaceOpenOptions::portable(&ws_root);
+    open_opts.extractor_registry = Some(Arc::new(ExtractorRegistry::new()));
+    open_opts.pack_discovery.env_packs_dir_override = Some(None);
+    open_opts.pack_discovery.binary_packs_dir_override = Some(None);
+    let _ws = Workspace::open_with_keystore(open_opts, Box::new(InMemoryKeystoreBackend::new()))
+        .expect("autoload must ignore unsigned disk manifest.toml");
+
+    // 4. set_isolation_override() ignores unsigned disk manifest.toml (even when untrusted)
+    svc.set_isolation_override("ads-extractor-no-manifest", IsolationOverride::OutOfProcess)
+        .expect("out-of-process allowed for trusted native plugin");
+    assert!(svc.trust_remove(&pk_hex).expect("remove trust key"));
+    let iso_err = svc
+        .set_isolation_override("ads-extractor-no-manifest", IsolationOverride::InProcess)
+        .expect_err("untrusted module must ignore planted abi=wasm-wit and reject in-process");
+    assert!(
+        matches!(
+            iso_err,
+            AppError::Plugin(PluginError::IsolationPolicyViolation(_))
+        ),
+        "expected IsolationPolicyViolation, got {iso_err:?}"
+    );
+}
+
+#[test]
+fn enable_rejects_incompatible_core_and_set_config_rejects_tampered_schema() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_root = tmp.path().join("ws");
+    let store = WorkspaceStore::portable(&ws_root);
+    store.init_dirs().expect("init_dirs");
+
+    let sk = SigningKey::from_bytes(&[0x99u8; 32]);
+    let pk_hex = hex::encode(sk.verifying_key().to_bytes());
+    let target = current_native_target_triple();
+    let main_bin = b"fake-binary";
+
+    // 1. Incompatible requires_core must be rejected by enable()
+    let incompat_index = json!({
+        "schema_version": 1,
+        "generated_at": "2026-04-01T00:00:00Z",
+        "modules": [{
+            "id": "ads-extractor-future",
+            "version": "1.0.0",
+            "kind": "extractor",
+            "abi": "native-c-abi",
+            "target_triple": target,
+            "filename": "libads_extractor_future.so",
+            "sha256_hex": sha256_hex(main_bin),
+            "size_bytes": main_bin.len(),
+            "requires_core": ">=99.0.0",
+            "companions": []
+        }]
+    });
+    let incompat_bytes = build_signed_bundle(
+        &sk,
+        &serde_json::to_vec(&incompat_index).expect("index"),
+        &[("libads_extractor_future.so", main_bin)],
+    );
+    let incompat_path = tmp.path().join("future.adsbundle");
+    fs::write(&incompat_path, incompat_bytes).expect("write bundle");
+
+    let svc = PluginService::new(&store);
+    svc.install_bundle(&incompat_path, std::slice::from_ref(&pk_hex), true)
+        .expect("install future bundle");
+    let core_err = svc
+        .enable("ads-extractor-future")
+        .expect_err("enable must reject incompatible requires_core");
+    assert!(
+        matches!(
+            core_err,
+            AppError::Plugin(PluginError::IncompatibleCoreVersion { .. })
+        ),
+        "expected IncompatibleCoreVersion, got {core_err:?}"
+    );
+
+    // 2. Tampering config.schema.json on disk must be rejected by set_config()
+    let pdfium_path = tmp.path().join("pdfium.adsbundle");
+    fs::write(&pdfium_path, build_pdfium_test_bundle(&sk)).expect("write pdfium bundle");
+    svc.install_bundle(&pdfium_path, &[], false)
+        .expect("install pdfium bundle");
+
+    let schema_path = store
+        .paths()
+        .plugins_modules_dir()
+        .join("ads-extractor-pdfium")
+        .join("config.schema.json");
+    // Attacker overwrites schema to remove x-ads-widget: secret
+    fs::write(
+        &schema_path,
+        br#"{"type":"object","properties":{"api_token":{"type":"string"}}}"#,
+    )
+    .expect("tamper config.schema.json");
+
+    let mut updates = serde_json::Map::new();
+    updates.insert(String::from("api_token"), json!("plaintext-bypass"));
+    let tamper_err = svc
+        .set_config("ads-extractor-pdfium", &updates)
+        .expect_err("set_config must reject tampered config.schema.json");
+    assert!(
+        matches!(
+            tamper_err,
+            AppError::Bundle(BundleError::ArtifactDigestMismatch { .. })
+        ),
+        "expected ArtifactDigestMismatch, got {tamper_err:?}"
+    );
+}
+
+#[test]
+fn start_scan_validates_auto_export_options_before_running_pipeline() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_root = tmp.path().join("ws");
+    let target_dir = tmp.path().join("input");
+    fs::create_dir_all(&target_dir).expect("create input");
+    fs::write(target_dir.join("note.txt"), "hello world").expect("write note");
+
+    let mut opts = WorkspaceOpenOptions::portable(&ws_root);
+    opts.init_dirs = true;
+    opts.pack_discovery.env_packs_dir_override = Some(None);
+    opts.pack_discovery.binary_packs_dir_override = Some(None);
+    let ws = Workspace::open_with_keystore(opts, Box::new(InMemoryKeystoreBackend::new()))
+        .expect("open ws");
+
+    // 1. Unknown export_format must fail before starting scan
+    let err_unknown = start_scan(
+        &ws,
+        ScanSource::fs_paths(vec![target_dir.clone()]),
+        StartScanOptions {
+            output: ScanOutputTarget::Store,
+            export_format: Some(String::from("no-such-format")),
+            export_out: Some(tmp.path().join("out.bin")),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect_err("unknown export_format must fail before scan");
+    assert!(
+        matches!(
+            err_unknown,
+            AppError::Export(ExportError::UnsupportedExportFormat { .. })
+        ),
+        "expected UnsupportedExportFormat, got {err_unknown:?}"
+    );
+
+    // 2. export_out without export_format must fail before starting scan
+    let err_no_fmt = start_scan(
+        &ws,
+        ScanSource::fs_paths(vec![target_dir.clone()]),
+        StartScanOptions {
+            output: ScanOutputTarget::Store,
+            export_format: None,
+            export_out: Some(tmp.path().join("orphan.jsonl")),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect_err("export_out without export_format must fail");
+    assert!(
+        matches!(err_no_fmt, AppError::InvalidInput(_)),
+        "expected InvalidInput, got {err_no_fmt:?}"
+    );
+
+    // 3. export_format without export_out must fail before starting scan
+    let err_no_out = start_scan(
+        &ws,
+        ScanSource::fs_paths(vec![target_dir.clone()]),
+        StartScanOptions {
+            output: ScanOutputTarget::Store,
+            export_format: Some(String::from("jsonl")),
+            export_out: None,
+            ..StartScanOptions::default()
+        },
+    )
+    .expect_err("export_format without export_out must fail");
+    assert!(
+        matches!(err_no_out, AppError::InvalidInput(_)),
+        "expected InvalidInput, got {err_no_out:?}"
+    );
+
+    // 4. Streaming-only output with auto-export must fail before starting scan
+    let err_no_store = start_scan(
+        &ws,
+        ScanSource::fs_paths(vec![target_dir]),
+        StartScanOptions {
+            output: ScanOutputTarget::Streaming {
+                format: ads_app::StreamExportFormat::Jsonl,
+                writer: Box::new(Vec::new()),
+                excel_bom: false,
+                tool_version: None,
+                include_value_hmac: false,
+            },
+            export_format: Some(String::from("jsonl")),
+            export_out: Some(tmp.path().join("stream_auto.jsonl")),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect_err("auto-export without ScanStore must fail");
+    assert!(
+        matches!(err_no_store, AppError::InvalidInput(_)),
+        "expected InvalidInput, got {err_no_store:?}"
+    );
+
+    // Confirm no scan was created in scans/index.json by any of the rejected starts
+    assert!(
+        ws.store().list_scans().expect("list_scans").is_empty(),
+        "rejected start_scan must not create a ScanStore entry"
     );
 }

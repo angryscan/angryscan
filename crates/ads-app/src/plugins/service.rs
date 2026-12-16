@@ -18,10 +18,11 @@ use crate::error::AppError;
 
 use super::{
     BundleInstallReport, BundleVerificationReport, InstalledPluginInfo, PluginTrustSummary,
-    build_registry_trust_store_from_config, execution_mode_label, load_module_config_value,
-    load_optional_config_schema_in_dir, load_optional_manifest_in_dir, map_isolation_override,
-    parse_pubkey_arg, summarize_registry_module, trust_origin_label,
-    validate_plugin_config_against_schema, verify_installed_module_auto_target,
+    build_registry_trust_store_from_config, execution_mode_label, host_core_version,
+    load_module_config_value, load_optional_config_schema_in_dir, load_optional_manifest_in_dir,
+    load_verified_config_schema, load_verified_manifest, map_isolation_override, parse_pubkey_arg,
+    summarize_registry_module, trust_origin_label, validate_plugin_config_against_schema,
+    verify_installed_module_auto_target,
 };
 
 /// Service for managing workspace plugins (`plugins/trust.toml`, `plugins/state.toml`,
@@ -257,7 +258,15 @@ impl<'a> PluginService<'a> {
             Err(err) => return Err(AppError::Bundle(err)),
         };
 
-        let manifest_iso = load_optional_manifest_in_dir(&verified.module_dir)?
+        let core_version = host_core_version()?;
+        if !verified.module.requires_core.matches(&core_version) {
+            return Err(AppError::Plugin(PluginError::IncompatibleCoreVersion {
+                required: verified.module.requires_core.to_string(),
+                host: core_version.to_string(),
+            }));
+        }
+
+        let manifest_iso = load_verified_manifest(&verified)?
             .map_or(PluginIsolation::Auto, |m| m.isolation);
         let policy =
             ExecutionPolicy::with_override(manifest_iso, override_iso.map(map_isolation_override));
@@ -342,8 +351,10 @@ impl<'a> PluginService<'a> {
             insert_json_dot_path(map, k, v.clone())?;
         }
 
-        let manifest = load_optional_manifest_in_dir(&module_dir)?;
-        if let Some(schema) = load_optional_config_schema_in_dir(&module_dir, manifest.as_ref())? {
+        let trust_store = self.build_registry_trust_store(&[])?;
+        let verified = verify_installed_module_auto_target(&module_dir, id, &trust_store)?;
+        let manifest = load_verified_manifest(&verified)?;
+        if let Some(schema) = load_verified_config_schema(&verified, manifest.as_ref())? {
             validate_plugin_config_against_schema(&current, &schema)?;
         }
 
@@ -376,11 +387,6 @@ impl<'a> PluginService<'a> {
         trust_store: &RegistryTrustStore,
     ) -> InstalledPluginInfo {
         let module_dir = self.store.paths().plugins_modules_dir().join(id);
-        let manifest = load_optional_manifest_in_dir(&module_dir).ok().flatten();
-        let has_config_schema = load_optional_config_schema_in_dir(&module_dir, manifest.as_ref())
-            .ok()
-            .flatten()
-            .is_some();
         let has_config = self
             .store
             .paths()
@@ -394,6 +400,22 @@ impl<'a> PluginService<'a> {
                 Ok(v) => (true, None, Some(v)),
                 Err(err) => (false, Some(err.to_string()), None),
             };
+
+        let (manifest, has_config_schema) = if let Some(ref v) = verified_mod {
+            let m = load_verified_manifest(v).ok().flatten();
+            let has_schema = load_verified_config_schema(v, m.as_ref())
+                .ok()
+                .flatten()
+                .is_some();
+            (m, has_schema)
+        } else {
+            let m = load_optional_manifest_in_dir(&module_dir).ok().flatten();
+            let has_schema = load_optional_config_schema_in_dir(&module_dir, m.as_ref())
+                .ok()
+                .flatten()
+                .is_some();
+            (m, has_schema)
+        };
 
         let version = manifest
             .as_ref()
@@ -460,20 +482,22 @@ fn validate_isolation_override_policy(
     override_iso: IsolationOverride,
     trust_store: &RegistryTrustStore,
 ) -> Result<(), AppError> {
-    let manifest = load_optional_manifest_in_dir(module_dir)?;
-    let manifest_iso = manifest
-        .as_ref()
-        .map_or(PluginIsolation::Auto, |m| m.isolation);
-
-    let (abi, trust_origin) = match verify_installed_module_auto_target(module_dir, id, trust_store)
-    {
-        Ok(verified) => (verified.module.abi, verified.trust_origin),
-        Err(BundleError::InvalidRegistrySignature) => {
-            let abi = manifest.as_ref().map_or(PluginAbi::NativeCAbi, |m| m.abi);
-            (abi, NativeTrustOrigin::Untrusted)
-        }
-        Err(err) => return Err(AppError::Bundle(err)),
-    };
+    let (abi, trust_origin, manifest_iso) =
+        match verify_installed_module_auto_target(module_dir, id, trust_store) {
+            Ok(verified) => {
+                let manifest = load_verified_manifest(&verified)?;
+                let manifest_iso = manifest
+                    .as_ref()
+                    .map_or(PluginIsolation::Auto, |m| m.isolation);
+                (verified.module.abi, verified.trust_origin, manifest_iso)
+            }
+            Err(BundleError::InvalidRegistrySignature) => (
+                PluginAbi::NativeCAbi,
+                NativeTrustOrigin::Untrusted,
+                PluginIsolation::Auto,
+            ),
+            Err(err) => return Err(AppError::Bundle(err)),
+        };
 
     let policy =
         ExecutionPolicy::with_override(manifest_iso, Some(map_isolation_override(override_iso)));

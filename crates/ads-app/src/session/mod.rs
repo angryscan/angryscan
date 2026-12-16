@@ -285,9 +285,18 @@ fn build_pipeline_config(
 pub fn start_scan(
     workspace: &Workspace,
     source: ScanSource,
-    options: StartScanOptions,
+    mut options: StartScanOptions,
 ) -> Result<ScanSession, AppError> {
     let plan_state = workspace.plan_state();
+    let has_store = !matches!(options.output, ScanOutputTarget::Streaming { .. });
+    let auto_export = build_auto_export_spec(
+        workspace,
+        &plan_state.packs,
+        has_store,
+        options.export_format.take(),
+        options.export_out.take(),
+        options.export_include_value_hmac,
+    )?;
     let plan = Arc::clone(&plan_state.plan);
     let profile = &plan_state.profile;
     let plan_fingerprint = plan_state.plan_fingerprint;
@@ -378,14 +387,6 @@ pub fn start_scan(
         overrides,
     );
 
-    let auto_export = build_auto_export_spec(
-        workspace,
-        &plan_state.packs,
-        options.export_format,
-        options.export_out,
-        options.export_include_value_hmac,
-    );
-
     Ok(spawn_session(SpawnSessionArgs {
         workspace_store: workspace.store().clone(),
         source: boxed_source,
@@ -416,6 +417,14 @@ pub fn resume_scan(
 ) -> Result<ScanSession, AppError> {
     let scan_dir = workspace.scan_dir(scan_ulid)?;
     let plan_state = workspace.plan_state();
+    let auto_export = build_auto_export_spec(
+        workspace,
+        &plan_state.packs,
+        true,
+        options.export_format.take(),
+        options.export_out.take(),
+        options.export_include_value_hmac,
+    )?;
     let plan = Arc::clone(&plan_state.plan);
     let profile = &plan_state.profile;
 
@@ -497,14 +506,6 @@ pub fn resume_scan(
         options.cpu_threads,
         options.object_telemetry_path,
         overrides,
-    );
-
-    let auto_export = build_auto_export_spec(
-        workspace,
-        &plan_state.packs,
-        options.export_format,
-        options.export_out,
-        options.export_include_value_hmac,
     );
 
     Ok(spawn_session(SpawnSessionArgs {
@@ -840,21 +841,51 @@ fn normalize_tick_interval(d: Duration) -> Duration {
 fn build_auto_export_spec(
     workspace: &Workspace,
     shared_packs: &Arc<Vec<Arc<ads_pack::Pack>>>,
+    has_store: bool,
     export_format: Option<String>,
     export_out: Option<PathBuf>,
     include_value_hmac: bool,
-) -> Option<AutoExportSpec> {
-    match (export_format, export_out) {
-        (Some(format), Some(out_path)) => Some(AutoExportSpec {
-            format,
-            out_path,
-            include_value_hmac,
-            exporter_registry: Arc::clone(workspace.exporter_registry()),
-            localizer: workspace.localizer().clone(),
-            shared_packs: Arc::clone(shared_packs),
-        }),
-        _ => None,
+) -> Result<Option<AutoExportSpec>, AppError> {
+    let (format, out_path) = match (export_format, export_out) {
+        (None, None) => return Ok(None),
+        (Some(_), None) => {
+            return Err(AppError::InvalidInput(String::from(
+                "auto-export requires both export_format and export_out (missing export_out)",
+            )));
+        }
+        (None, Some(_)) => {
+            return Err(AppError::InvalidInput(String::from(
+                "auto-export requires both export_format and export_out (missing export_format)",
+            )));
+        }
+        (Some(format), Some(out_path)) => (format, out_path),
+    };
+
+    if !has_store {
+        return Err(AppError::InvalidInput(String::from(
+            "auto-export requires a ScanStore output target (cannot be used with Streaming-only output)",
+        )));
     }
+
+    let selector = ExportFormatSelector::parse_or_plugin(&format);
+    let registry = workspace.exporter_registry();
+    if registry.get(selector.as_str()).is_none() {
+        return Err(AppError::Export(
+            ads_export::ExportError::UnsupportedExportFormat {
+                format: selector.as_str().to_owned(),
+                available: registry.available_formats(),
+            },
+        ));
+    }
+
+    Ok(Some(AutoExportSpec {
+        format,
+        out_path,
+        include_value_hmac,
+        exporter_registry: Arc::clone(registry),
+        localizer: workspace.localizer().clone(),
+        shared_packs: Arc::clone(shared_packs),
+    }))
 }
 
 fn run_auto_export(

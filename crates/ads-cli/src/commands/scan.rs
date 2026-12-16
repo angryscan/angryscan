@@ -206,6 +206,12 @@ pub fn execute_scan(global: &GlobalArgs, args: &ScanArgs, policy: TerminalPolicy
         .clone()
         .or_else(|| job.as_ref().and_then(|j| j.export_out.clone()));
 
+    if effective_export_out.is_some() && effective_export_format.is_none() {
+        return Err(Box::new(SimpleError(String::from(
+            "--export-out requires --export <FORMAT>",
+        ))));
+    }
+
     if effective_export_format.is_some() {
         if args.no_store {
             return Err(Box::new(SimpleError(String::from(
