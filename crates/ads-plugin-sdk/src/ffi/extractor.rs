@@ -1,32 +1,59 @@
 //! C-ABI trampoline for [`ExtractorPlugin`].
 
-use std::ffi::c_void;
+use std::cell::RefCell;
+use std::ffi::{c_char, c_void};
+use std::fmt::Write as _;
+use std::mem::MaybeUninit;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
+use std::slice;
 
 use ads_plugin::native_abi::{
-    AdsChildStreamV1, AdsExtractorOpsV1, AdsExtractorSinkV1, AdsExtractorSourceV1,
-    AdsExtractorTierScoreV1, AdsHostApiV1, AdsProbeInfoV1, AdsRecordFieldV1,
+    ADS_EXTRACT_CONTEXT_V1_2_STRUCT_SIZE, ADS_EXTRACT_OUTCOME_COMPLETED,
+    ADS_EXTRACT_OUTCOME_ESCALATE, ADS_EXTRACT_OUTCOME_SKIPPED, ADS_EXTRACT_OUTCOME_V1_2_STRUCT_SIZE,
+    ADS_EXTRACTOR_CAPABILITIES_V1_2_STRUCT_SIZE, ADS_EXTRACTOR_OPS_V1_2_STRUCT_SIZE,
+    ADS_EXTRACTOR_SINK_MIN_V1_1_STRUCT_SIZE, ADS_MAX_RESOLVE_LOCATOR_JSON_BYTES,
+    ADS_OFFSET_MAP_IDENTITY, ADS_OFFSET_MAP_RUNS, ADS_OFFSET_MAP_V1_2_STRUCT_SIZE,
+    ADS_READ_PLAN_FAST_SCAN, ADS_READ_PLAN_FULL, ADS_RECORD_FIELD_V1_2_STRUCT_SIZE,
+    AdsChildStreamV1,
+    AdsExtractContextV1_2, AdsExtractOutcomeV1_2, AdsExtractorCapabilitiesV1_2, AdsExtractorOpsV1,
+    AdsExtractorSinkV1, AdsExtractorSourceV1, AdsExtractorTierScoreV1, AdsHostApiV1,
+    AdsMutableSliceV1, AdsOffsetMapEntryV1_2, AdsOffsetMapV1_2, AdsProbeInfoV1, AdsRecordFieldV1,
+    AdsRecordFieldV1_2, decode_locator_segment_v1_2,
 };
 
 use super::{
-    StaticVtable, bytes_to_c, err_status, opt_str_to_c, read_bytes, read_optional_str,
-    read_sized_struct, segment_to_c, str_to_c, u32_size_of,
+    StaticVtable, bytes_to_c, copy_extensible_struct, copy_sized_struct, err_status, opt_str_to_c,
+    read_bytes, read_optional_str, read_required_str, read_sized_struct, segment_to_c,
+    segment_to_c_v1_2, str_to_c, u32_size_of,
 };
-use crate::error::{ADS_ERR_INTERNAL_PANIC, ADS_ERR_INVALID_ARGUMENT, ADS_OK, SdkError, SdkResult};
+use crate::error::{
+    ADS_ERR_INTERNAL_PANIC, ADS_ERR_INVALID_ARGUMENT, ADS_ERR_INVALID_STRUCT_SIZE,
+    ADS_ERR_RESOURCE_LIMIT, ADS_OK, SdkError, SdkResult,
+};
 use crate::host::HostContext;
 use crate::traits::{
-    ChildStream, ChildStreamOps, ExtractorPlugin, ExtractorSink, ExtractorSinkOps, ExtractorSource,
-    ExtractorSourceOps, ExtractorTierScore, LocatorSegment, ProbeInfo, RecordField,
+    AntiBombLimits, ChildStream, ChildStreamOps, ExtractContext, ExtractOutcome, ExtractorPlugin,
+    ExtractorSink, ExtractorSinkOps, ExtractorSource, ExtractorSourceOps, ExtractorTierScore,
+    LocatorSegment, MutableSlice, OffsetMap, ProbeInfo, ReadPlan, RecordField, ResolvedLocatorText,
 };
+
+thread_local! {
+    static CAPS_STORAGE: RefCell<(String, String)> = const { RefCell::new((String::new(), String::new())) };
+    static OUTCOME_STORAGE: RefCell<(String, String, String)> = const { RefCell::new((String::new(), String::new(), String::new())) };
+}
 
 /// Builds a sealed [`StaticVtable`] wrapping `AdsExtractorOpsV1` for `T: ExtractorPlugin`.
 #[must_use]
 pub const fn extractor_vtable<T: ExtractorPlugin>() -> StaticVtable<AdsExtractorOpsV1> {
     StaticVtable::new(AdsExtractorOpsV1 {
-        struct_size: u32_size_of::<AdsExtractorOpsV1>(),
+        struct_size: ADS_EXTRACTOR_OPS_V1_2_STRUCT_SIZE,
         probe: Some(extractor_probe::<T>),
         extract_stream: Some(extractor_extract_stream::<T>),
+        get_capabilities: Some(extractor_get_capabilities::<T>),
+        extract_stream_v2: Some(extractor_extract_stream_v2::<T>),
+        resolve_locator_text: Some(extractor_resolve_locator_text::<T>),
+        resolve_archive_entry: Some(extractor_resolve_archive_entry::<T>),
     })
 }
 
@@ -232,11 +259,11 @@ impl ChildStreamOps for FfiChildStream {
     }
 }
 
-struct FfiExtractorSink<'a> {
-    raw: &'a AdsExtractorSinkV1,
+struct FfiExtractorSink {
+    raw: AdsExtractorSinkV1,
 }
 
-impl ExtractorSinkOps for FfiExtractorSink<'_> {
+impl ExtractorSinkOps for FfiExtractorSink {
     #[allow(unsafe_code)]
     fn emit_chunk(
         &mut self,
@@ -275,6 +302,46 @@ impl ExtractorSinkOps for FfiExtractorSink<'_> {
     }
 
     #[allow(unsafe_code)]
+    fn emit_chunk_v2(
+        &mut self,
+        text: &str,
+        base_offset: Option<u64>,
+        encoding: Option<&str>,
+        offset_map: Option<&OffsetMap>,
+    ) -> SdkResult<()> {
+        let Some(emit_v2) = self.raw.emit_chunk_v2 else {
+            return self.emit_chunk(text, base_offset, encoding);
+        };
+        let (ptr, len) = bytes_to_c(text.as_bytes());
+        let (has_base, base) = match base_offset {
+            Some(off) => (1, off),
+            None => (0, 0),
+        };
+        let (enc_ptr, enc_len) = opt_str_to_c(encoding);
+        let mut c_runs = Vec::new();
+        let c_map = offset_map.map(|map| offset_map_to_c(map, &mut c_runs));
+        let map_ptr = c_map.as_ref().map_or(ptr::null(), |m| &raw const *m);
+        // SAFETY: Host sink context, text buffer, and `c_map`/`c_runs` stay alive during `emit_v2`.
+        let status = unsafe {
+            emit_v2(
+                self.raw.sink_ctx,
+                ptr,
+                len,
+                base,
+                has_base,
+                enc_ptr,
+                enc_len,
+                map_ptr,
+            )
+        };
+        if status == ADS_OK {
+            Ok(())
+        } else {
+            Err(SdkError::new(status, "sink emit_chunk_v2 failed"))
+        }
+    }
+
+    #[allow(unsafe_code)]
     fn push_locator(&mut self, segment: LocatorSegment<'_>) -> SdkResult<()> {
         let Some(push_fn) = self.raw.push_locator else {
             return Err(SdkError::invalid_struct_size(
@@ -288,6 +355,21 @@ impl ExtractorSinkOps for FfiExtractorSink<'_> {
             Ok(())
         } else {
             Err(SdkError::new(status, "sink push_locator failed"))
+        }
+    }
+
+    #[allow(unsafe_code)]
+    fn push_locator_v2(&mut self, segment: LocatorSegment<'_>) -> SdkResult<()> {
+        let Some(push_v2) = self.raw.push_locator_v2 else {
+            return self.push_locator(segment);
+        };
+        let c_seg = segment_to_c_v1_2(segment);
+        // SAFETY: `c_seg` borrows strings from `segment` which stay valid during `push_v2`.
+        let status = unsafe { push_v2(self.raw.sink_ctx, &raw const c_seg) };
+        if status == ADS_OK {
+            Ok(())
+        } else {
+            Err(SdkError::new(status, "sink push_locator_v2 failed"))
         }
     }
 
@@ -320,14 +402,7 @@ impl ExtractorSinkOps for FfiExtractorSink<'_> {
         };
         let c_loc = locator.map(segment_to_c);
         let loc_ptr = c_loc.as_ref().map_or(ptr::null(), |s| &raw const *s);
-        let mut out_child = AdsChildStreamV1 {
-            struct_size: 0,
-            reserved: 0,
-            child_ctx: ptr::null_mut(),
-            write: None,
-            finish: None,
-            abort: None,
-        };
+        let mut out_child = empty_child_stream();
         // SAFETY: All borrowed pointers stay alive for the duration of `open_fn`.
         let status = unsafe {
             open_fn(
@@ -340,23 +415,44 @@ impl ExtractorSinkOps for FfiExtractorSink<'_> {
                 &raw mut out_child,
             )
         };
-        if status != ADS_OK {
-            return Err(SdkError::new(status, "sink open_child_stream failed"));
-        }
-        if out_child.struct_size < u32_size_of::<AdsChildStreamV1>() {
-            if let Some(abort_fn) = out_child.abort {
-                // SAFETY: `out_child.child_ctx` was initialized by `open_fn`.
-                unsafe {
-                    abort_fn(out_child.child_ctx);
-                }
-            }
-            return Err(SdkError::invalid_struct_size(
-                "ads_child_stream_v1_t struct_size too small",
-            ));
-        }
-        Ok(ChildStream::new(Box::new(FfiChildStream {
-            raw: out_child,
-        })))
+        wrap_opened_child(status, out_child)
+    }
+
+    #[allow(unsafe_code)]
+    fn open_child_stream_v2<'b>(
+        &'b mut self,
+        entry_path: &str,
+        known_len: Option<u64>,
+        locator: Option<LocatorSegment<'_>>,
+        mime_hint: Option<&str>,
+    ) -> SdkResult<ChildStream<'b>> {
+        let Some(open_v2) = self.raw.open_child_stream_v2 else {
+            return self.open_child_stream(entry_path, known_len, locator);
+        };
+        let (path_ptr, path_len) = str_to_c(entry_path);
+        let (has_known, known) = match known_len {
+            Some(v) => (1, v),
+            None => (0, 0),
+        };
+        let c_loc = locator.map(segment_to_c_v1_2);
+        let loc_ptr = c_loc.as_ref().map_or(ptr::null(), |s| &raw const *s);
+        let (mime_ptr, mime_len) = opt_str_to_c(mime_hint);
+        let mut out_child = empty_child_stream();
+        // SAFETY: All borrowed pointers stay alive for the duration of `open_v2`.
+        let status = unsafe {
+            open_v2(
+                self.raw.sink_ctx,
+                path_ptr,
+                path_len,
+                known,
+                has_known,
+                loc_ptr,
+                mime_ptr,
+                mime_len,
+                &raw mut out_child,
+            )
+        };
+        wrap_opened_child(status, out_child)
     }
 
     #[allow(unsafe_code)]
@@ -417,6 +513,113 @@ impl ExtractorSinkOps for FfiExtractorSink<'_> {
     }
 
     #[allow(unsafe_code)]
+    fn emit_record_batch_v2(&mut self, fields: &[RecordField<'_>]) -> SdkResult<()> {
+        let Some(emit_v2) = self.raw.emit_record_batch_v2 else {
+            return self.emit_record_batch(fields);
+        };
+        if fields.is_empty() {
+            // SAFETY: `fields` count is 0.
+            let status = unsafe { emit_v2(self.raw.sink_ctx, ptr::null(), 0) };
+            return if status == ADS_OK {
+                Ok(())
+            } else {
+                Err(SdkError::new(status, "sink emit_record_batch_v2 failed"))
+            };
+        }
+
+        let total_segs: usize = fields.iter().map(|f| f.locator_segments.len()).sum();
+        let mut c_segs = Vec::with_capacity(total_segs);
+        for field in fields {
+            for seg in field.locator_segments {
+                c_segs.push(segment_to_c_v1_2(*seg));
+            }
+        }
+
+        let mut c_fields = Vec::with_capacity(fields.len());
+        let mut seg_offset = 0usize;
+        for field in fields {
+            let (name_ptr, name_len) = str_to_c(field.name);
+            let (val_ptr, val_len) = str_to_c(field.value);
+            let seg_count = field.locator_segments.len();
+            let seg_ptr = if seg_count == 0 {
+                ptr::null()
+            } else {
+                // SAFETY: `seg_offset < c_segs.len()` and `c_segs` is not mutated further.
+                unsafe { c_segs.as_ptr().add(seg_offset) }
+            };
+            seg_offset += seg_count;
+            c_fields.push(AdsRecordFieldV1_2 {
+                struct_size: ADS_RECORD_FIELD_V1_2_STRUCT_SIZE,
+                reserved: 0,
+                name_utf8: name_ptr,
+                name_len,
+                value_utf8: val_ptr,
+                value_len: val_len,
+                locator_segments: seg_ptr,
+                locator_segment_count: seg_count,
+                offset_map: ptr::null(),
+            });
+        }
+
+        // SAFETY: `c_fields` and `c_segs` remain live until `emit_v2` returns.
+        let status = unsafe { emit_v2(self.raw.sink_ctx, c_fields.as_ptr(), c_fields.len()) };
+        if status == ADS_OK {
+            Ok(())
+        } else {
+            Err(SdkError::new(status, "sink emit_record_batch_v2 failed"))
+        }
+    }
+
+    #[allow(unsafe_code)]
+    fn emit_progress(
+        &mut self,
+        scanned_bytes_delta: u64,
+        structural_unit: Option<&str>,
+        current: u64,
+        total: Option<u64>,
+    ) -> SdkResult<()> {
+        let Some(progress_fn) = self.raw.emit_progress else {
+            return Ok(());
+        };
+        let (unit_ptr, unit_len) = opt_str_to_c(structural_unit);
+        let (has_total, total_val) = match total {
+            Some(v) => (1, v),
+            None => (0, 0),
+        };
+        // SAFETY: `unit_ptr` remains valid during `progress_fn`.
+        let status = unsafe {
+            progress_fn(
+                self.raw.sink_ctx,
+                scanned_bytes_delta,
+                unit_ptr,
+                unit_len,
+                current,
+                has_total,
+                total_val,
+            )
+        };
+        if status == ADS_OK {
+            Ok(())
+        } else {
+            Err(SdkError::new(status, "sink emit_progress failed"))
+        }
+    }
+
+    #[allow(unsafe_code)]
+    fn skip(&mut self, reason_code: u32) -> SdkResult<()> {
+        let Some(skip_fn) = self.raw.skip else {
+            return Ok(());
+        };
+        // SAFETY: `self.raw.sink_ctx` is valid for the duration of extraction.
+        let status = unsafe { skip_fn(self.raw.sink_ctx, reason_code) };
+        if status == ADS_OK {
+            Ok(())
+        } else {
+            Err(SdkError::new(status, "sink skip failed"))
+        }
+    }
+
+    #[allow(unsafe_code)]
     fn escalate(&mut self, reason_code: u32, detail: &str) -> SdkResult<()> {
         let Some(escalate_fn) = self.raw.escalate else {
             return Err(SdkError::invalid_struct_size(
@@ -443,6 +646,82 @@ impl ExtractorSinkOps for FfiExtractorSink<'_> {
     }
 }
 
+const fn empty_child_stream() -> AdsChildStreamV1 {
+    AdsChildStreamV1 {
+        struct_size: 0,
+        reserved: 0,
+        child_ctx: ptr::null_mut(),
+        write: None,
+        finish: None,
+        abort: None,
+    }
+}
+
+#[allow(unsafe_code)]
+fn wrap_opened_child<'b>(status: i32, out_child: AdsChildStreamV1) -> SdkResult<ChildStream<'b>> {
+    if status != ADS_OK {
+        return Err(SdkError::new(status, "sink open_child_stream failed"));
+    }
+    if out_child.struct_size < u32_size_of::<AdsChildStreamV1>() {
+        if let Some(abort_fn) = out_child.abort {
+            // SAFETY: `out_child.child_ctx` was initialized by `open_fn`.
+            unsafe {
+                abort_fn(out_child.child_ctx);
+            }
+        }
+        return Err(SdkError::invalid_struct_size(
+            "ads_child_stream_v1_t struct_size too small",
+        ));
+    }
+    Ok(ChildStream::new(Box::new(FfiChildStream {
+        raw: out_child,
+    })))
+}
+
+fn offset_map_to_c(map: &OffsetMap, runs_buf: &mut Vec<AdsOffsetMapEntryV1_2>) -> AdsOffsetMapV1_2 {
+    match map {
+        OffsetMap::Identity { raw_start, len } => AdsOffsetMapV1_2 {
+            struct_size: ADS_OFFSET_MAP_V1_2_STRUCT_SIZE,
+            kind: ADS_OFFSET_MAP_IDENTITY,
+            raw_start: *raw_start,
+            raw_end: raw_start.saturating_add(*len),
+            utf8_len: *len,
+            entries: ptr::null(),
+            entry_count: 0,
+        },
+        OffsetMap::Runs {
+            raw_start,
+            raw_end,
+            utf8_len,
+            runs,
+        } => {
+            runs_buf.clear();
+            runs_buf.extend(runs.iter().map(|r| AdsOffsetMapEntryV1_2 {
+                utf8_start: r.utf8_start,
+                utf8_end: r.utf8_end,
+                raw_start: r.raw_start,
+                raw_unit_len: r.raw_unit_len,
+                utf8_unit_len: r.utf8_unit_len,
+                reserved: [0; 6],
+            }));
+            let entries = if runs_buf.is_empty() {
+                ptr::null()
+            } else {
+                runs_buf.as_ptr()
+            };
+            AdsOffsetMapV1_2 {
+                struct_size: ADS_OFFSET_MAP_V1_2_STRUCT_SIZE,
+                kind: ADS_OFFSET_MAP_RUNS,
+                raw_start: *raw_start,
+                raw_end: *raw_end,
+                utf8_len: *utf8_len,
+                entries,
+                entry_count: runs_buf.len(),
+            }
+        }
+    }
+}
+
 #[allow(unsafe_code)]
 unsafe extern "C" fn extractor_extract_stream<T: ExtractorPlugin>(
     state: *mut c_void,
@@ -460,7 +739,9 @@ unsafe extern "C" fn extractor_extract_stream<T: ExtractorPlugin>(
             Ok(s) => s,
             Err(code) => return code,
         };
-        let raw_sink = match unsafe { read_sized_struct(sink) } {
+        let raw_sink = match unsafe {
+            copy_extensible_struct(sink, ADS_EXTRACTOR_SINK_MIN_V1_1_STRUCT_SIZE)
+        } {
             Ok(s) => s,
             Err(code) => return code,
         };
@@ -479,4 +760,414 @@ unsafe extern "C" fn extractor_extract_stream<T: ExtractorPlugin>(
         }
     }))
     .unwrap_or(ADS_ERR_INTERNAL_PANIC)
+}
+
+#[allow(unsafe_code)]
+unsafe extern "C" fn extractor_get_capabilities<T: ExtractorPlugin>(
+    state: *mut c_void,
+    out_caps: *mut AdsExtractorCapabilitiesV1_2,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if state.is_null() || out_caps.is_null() {
+            return ADS_ERR_INVALID_ARGUMENT;
+        }
+        // SAFETY: Caller guarantees `out_caps` is writable for at least 4 bytes (`struct_size`).
+        let cap_size = unsafe { ptr::read_unaligned(&raw const (*out_caps).struct_size) };
+        if cap_size != 0 && cap_size < ADS_EXTRACTOR_CAPABILITIES_V1_2_STRUCT_SIZE {
+            return ADS_ERR_INVALID_STRUCT_SIZE;
+        }
+        // SAFETY: `state` was created by `plugin_init_trampoline::<T>`.
+        let plugin = unsafe { &*(state.cast::<T>()) };
+        let Some(caps) = plugin.capabilities() else {
+            // SAFETY: `out_caps` is valid for `AdsExtractorCapabilitiesV1_2`.
+            unsafe {
+                *out_caps = AdsExtractorCapabilitiesV1_2 {
+                    struct_size: ADS_EXTRACTOR_CAPABILITIES_V1_2_STRUCT_SIZE,
+                    is_container: 0,
+                    supports_fast_scan: 0,
+                    supports_structured_records: 0,
+                    supports_random_access_striping: 0,
+                    requires_random_access: 0,
+                    supports_reveal_resolve: 0,
+                    reserved: [0; 6],
+                    format_name_utf8: ptr::null(),
+                    format_name_len: 0,
+                    supported_formats_utf8: ptr::null(),
+                    supported_formats_len: 0,
+                };
+            }
+            return ADS_OK;
+        };
+
+        let joined = if caps.supported_formats.is_empty() {
+            caps.format_name.clone()
+        } else {
+            caps.supported_formats.join(";")
+        };
+
+        CAPS_STORAGE.with(|cell| {
+            let mut storage = cell.borrow_mut();
+            storage.0 = caps.format_name;
+            storage.1 = joined;
+            let (fmt_ptr, fmt_len) = str_to_c(&storage.0);
+            let (supp_ptr, supp_len) = str_to_c(&storage.1);
+            // SAFETY: `out_caps` is valid and non-null.
+            unsafe {
+                *out_caps = AdsExtractorCapabilitiesV1_2 {
+                    struct_size: ADS_EXTRACTOR_CAPABILITIES_V1_2_STRUCT_SIZE,
+                    is_container: u8::from(caps.is_container),
+                    supports_fast_scan: u8::from(caps.supports_fast_scan),
+                    supports_structured_records: u8::from(caps.supports_structured_records),
+                    supports_random_access_striping: u8::from(caps.supports_random_access_striping),
+                    requires_random_access: u8::from(caps.requires_random_access),
+                    supports_reveal_resolve: u8::from(caps.supports_reveal_resolve),
+                    reserved: [0; 6],
+                    format_name_utf8: fmt_ptr,
+                    format_name_len: fmt_len,
+                    supported_formats_utf8: supp_ptr,
+                    supported_formats_len: supp_len,
+                };
+            }
+        });
+        ADS_OK
+    }))
+    .unwrap_or(ADS_ERR_INTERNAL_PANIC)
+}
+
+#[allow(unsafe_code)]
+unsafe extern "C" fn extractor_extract_stream_v2<T: ExtractorPlugin>(
+    state: *mut c_void,
+    host: *const AdsHostApiV1,
+    source: *const AdsExtractorSourceV1,
+    ctx: *const AdsExtractContextV1_2,
+    sink: *const AdsExtractorSinkV1,
+    out_outcome: *mut AdsExtractOutcomeV1_2,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if state.is_null() || out_outcome.is_null() {
+            return ADS_ERR_INVALID_ARGUMENT;
+        }
+        // SAFETY: Caller guarantees `out_outcome` is readable/writable for `AdsExtractOutcomeV1_2`.
+        let out_size = unsafe { ptr::read_unaligned(&raw const (*out_outcome).struct_size) };
+        if out_size != 0 && out_size < ADS_EXTRACT_OUTCOME_V1_2_STRUCT_SIZE {
+            return ADS_ERR_INVALID_STRUCT_SIZE;
+        }
+        // SAFETY: Caller guarantees `source`, `ctx`, and `sink` headers are readable.
+        let raw_source = match unsafe { read_sized_struct(source) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        let raw_ctx = match unsafe { read_sized_struct(ctx) } {
+            Ok(c) => c,
+            Err(code) => return code,
+        };
+        if raw_ctx.struct_size < ADS_EXTRACT_CONTEXT_V1_2_STRUCT_SIZE {
+            return ADS_ERR_INVALID_STRUCT_SIZE;
+        }
+        let raw_sink = match unsafe {
+            copy_extensible_struct(sink, ADS_EXTRACTOR_SINK_MIN_V1_1_STRUCT_SIZE)
+        } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+
+        // SAFETY: Caller guarantees `raw_ctx` string slices are valid for this call.
+        let (Ok(file_name), Ok(extension), Ok(mime_hint)) = (unsafe {
+            (
+                read_optional_str(raw_ctx.file_name_utf8, raw_ctx.file_name_len),
+                read_optional_str(raw_ctx.extension_utf8, raw_ctx.extension_len),
+                read_optional_str(raw_ctx.mime_hint_utf8, raw_ctx.mime_hint_len),
+            )
+        }) else {
+            return ADS_ERR_INVALID_ARGUMENT;
+        };
+
+        let read_plan = match raw_ctx.read_plan_kind {
+            ADS_READ_PLAN_FULL => ReadPlan::Full,
+            ADS_READ_PLAN_FAST_SCAN => ReadPlan::FastScan {
+                seed: raw_ctx.fast_scan_seed,
+                num_windows: raw_ctx.fast_scan_num_windows,
+                window_size: raw_ctx.fast_scan_window_size,
+            },
+            _ => return ADS_ERR_INVALID_ARGUMENT,
+        };
+        let sdk_ctx = ExtractContext {
+            file_name,
+            extension,
+            mime_hint,
+            read_plan,
+            limits: AntiBombLimits {
+                max_depth: raw_ctx.max_depth,
+                current_depth: raw_ctx.current_depth,
+                max_entries: raw_ctx.max_entries,
+                max_expanded_bytes: raw_ctx.max_expanded_bytes,
+                min_ratio_check_bytes: raw_ctx.min_ratio_check_bytes,
+                max_expansion_ratio: raw_ctx.max_expansion_ratio,
+            },
+            max_cpu_threads: raw_ctx.max_cpu_threads,
+        };
+
+        // SAFETY: `state` was created by `plugin_init_trampoline::<T>`.
+        let plugin = unsafe { &*(state.cast::<T>()) };
+        // SAFETY: Caller guarantees `host` validity for `extract_stream_v2`.
+        let host_ctx = unsafe { HostContext::from_raw(host) };
+        let mut ffi_source = FfiExtractorSource { raw: raw_source };
+        let mut ffi_sink = FfiExtractorSink { raw: raw_sink };
+        let mut source_wrap = ExtractorSource::new(&mut ffi_source);
+        let mut sink_wrap = ExtractorSink::new(&mut ffi_sink);
+
+        match plugin.extract_stream_v2(&host_ctx, &mut source_wrap, &sdk_ctx, &mut sink_wrap) {
+            Ok(outcome) => {
+                // SAFETY: `out_outcome` was validated non-null and suitably sized.
+                unsafe { write_extract_outcome_v2(outcome, out_outcome) };
+                ADS_OK
+            }
+            Err(err) => err_status(&err),
+        }
+    }))
+    .unwrap_or(ADS_ERR_INTERNAL_PANIC)
+}
+
+#[allow(unsafe_code)]
+unsafe fn write_extract_outcome_v2(
+    outcome: ExtractOutcome,
+    out_outcome: *mut AdsExtractOutcomeV1_2,
+) {
+    OUTCOME_STORAGE.with(|cell| {
+        let mut storage = cell.borrow_mut();
+        storage.0.clear();
+        storage.1.clear();
+        storage.2.clear();
+        let mut c_out = AdsExtractOutcomeV1_2 {
+            struct_size: ADS_EXTRACT_OUTCOME_V1_2_STRUCT_SIZE,
+            kind: 0,
+            estimated: 0,
+            reserved: [0; 3],
+            skip_reason_code: 0,
+            escalate_reason_code: 0,
+            reserved2: 0,
+            encoding_utf8: ptr::null(),
+            encoding_len: 0,
+            detected_format_utf8: ptr::null(),
+            detected_format_len: 0,
+            detail_utf8: ptr::null(),
+            detail_len: 0,
+        };
+        match outcome {
+            ExtractOutcome::Completed {
+                estimated,
+                encoding,
+                detected_format,
+            } => {
+                c_out.kind = ADS_EXTRACT_OUTCOME_COMPLETED;
+                c_out.estimated = u8::from(estimated);
+                if let Some(enc) = encoding {
+                    storage.0 = enc;
+                    (c_out.encoding_utf8, c_out.encoding_len) = str_to_c(&storage.0);
+                }
+                if let Some(fmt) = detected_format {
+                    storage.1 = fmt;
+                    (c_out.detected_format_utf8, c_out.detected_format_len) = str_to_c(&storage.1);
+                }
+            }
+            ExtractOutcome::Skipped { reason_code } => {
+                c_out.kind = ADS_EXTRACT_OUTCOME_SKIPPED;
+                c_out.skip_reason_code = reason_code;
+            }
+            ExtractOutcome::Escalate {
+                reason_code,
+                detail,
+            } => {
+                c_out.kind = ADS_EXTRACT_OUTCOME_ESCALATE;
+                c_out.escalate_reason_code = reason_code;
+                if !detail.is_empty() {
+                    storage.2 = detail;
+                    (c_out.detail_utf8, c_out.detail_len) = str_to_c(&storage.2);
+                }
+            }
+        }
+        // SAFETY: Caller guarantees `out_outcome` is non-null and suitably sized.
+        unsafe {
+            *out_outcome = c_out;
+        }
+    });
+}
+
+#[allow(unsafe_code)]
+unsafe extern "C" fn extractor_resolve_locator_text<T: ExtractorPlugin>(
+    state: *mut c_void,
+    host: *const AdsHostApiV1,
+    source: *const AdsExtractorSourceV1,
+    segments: *const ads_plugin::native_abi::AdsLocatorSegmentV1_2,
+    segment_count: usize,
+    out_json_buf: *mut AdsMutableSliceV1,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if state.is_null() || out_json_buf.is_null() {
+            return ADS_ERR_INVALID_ARGUMENT;
+        }
+        // SAFETY: `out_json_buf` was checked non-null.
+        let raw_buf = unsafe { &mut *out_json_buf };
+        raw_buf.len = 0;
+
+        // SAFETY: Caller guarantees `source` validity.
+        let raw_source = match unsafe { read_sized_struct(source) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+
+        let owned_segments = if segment_count == 0 {
+            Vec::new()
+        } else {
+            if segments.is_null() {
+                return ADS_ERR_INVALID_ARGUMENT;
+            }
+            // SAFETY: `segments` is non-null and valid for `segment_count` elements.
+            let raw_segs = unsafe { slice::from_raw_parts(segments, segment_count) };
+            let mut decoded = Vec::with_capacity(segment_count);
+            for raw_seg in raw_segs {
+                // SAFETY: Caller guarantees `raw_seg` string pointers are valid for this call.
+                match unsafe { decode_locator_segment_v1_2(raw_seg) } {
+                    Ok(seg) => decoded.push(seg),
+                    Err(code) => return code,
+                }
+            }
+            decoded
+        };
+        let borrowed_segments: Vec<LocatorSegment<'_>> =
+            owned_segments.iter().map(LocatorSegment::from).collect();
+
+        // SAFETY: `state` was created by `plugin_init_trampoline::<T>`.
+        let plugin = unsafe { &*(state.cast::<T>()) };
+        // SAFETY: Caller guarantees `host` validity.
+        let host_ctx = unsafe { HostContext::from_raw(host) };
+        let mut ffi_source = FfiExtractorSource { raw: raw_source };
+        let mut source_wrap = ExtractorSource::new(&mut ffi_source);
+
+        let resolved = match plugin.resolve_locator_text(
+            &host_ctx,
+            &mut source_wrap,
+            &borrowed_segments,
+        ) {
+            Ok(Some(res)) => res,
+            Ok(None) => return ADS_OK,
+            Err(err) => return err_status(&err),
+        };
+
+        let json = serialize_resolved_locator_json(&resolved);
+        if json.len() > ADS_MAX_RESOLVE_LOCATOR_JSON_BYTES {
+            return ADS_ERR_RESOURCE_LIMIT;
+        }
+
+        let uninit_dst = if raw_buf.cap == 0 {
+            &mut []
+        } else {
+            if raw_buf.ptr.is_null() {
+                return ADS_ERR_INVALID_ARGUMENT;
+            }
+            // SAFETY: `raw_buf.ptr` is writable for `raw_buf.cap` bytes.
+            unsafe { slice::from_raw_parts_mut(raw_buf.ptr.cast::<MaybeUninit<u8>>(), raw_buf.cap) }
+        };
+        let mut slice_wrap = MutableSlice::new(uninit_dst);
+        match slice_wrap.write_bytes(json.as_bytes()) {
+            Ok(()) => {
+                raw_buf.len = slice_wrap.output_len();
+                ADS_OK
+            }
+            Err(err) => {
+                if slice_wrap.has_required_len() {
+                    raw_buf.len = slice_wrap.output_len();
+                }
+                err_status(&err)
+            }
+        }
+    }))
+    .unwrap_or(ADS_ERR_INTERNAL_PANIC)
+}
+
+#[allow(unsafe_code)]
+unsafe extern "C" fn extractor_resolve_archive_entry<T: ExtractorPlugin>(
+    state: *mut c_void,
+    host: *const AdsHostApiV1,
+    source: *const AdsExtractorSourceV1,
+    entry_path_utf8: *const c_char,
+    entry_path_len: usize,
+    out_child_stream: *const AdsChildStreamV1,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if state.is_null() {
+            return ADS_ERR_INVALID_ARGUMENT;
+        }
+        // SAFETY: Caller guarantees `source`, `entry_path`, and `out_child_stream` validity.
+        let raw_source = match unsafe { read_sized_struct(source) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        let Ok(entry_path) = (unsafe { read_required_str(entry_path_utf8, entry_path_len) })
+        else {
+            return ADS_ERR_INVALID_ARGUMENT;
+        };
+        let child_copy = match unsafe { copy_sized_struct(out_child_stream) } {
+            Ok(c) => c,
+            Err(code) => return code,
+        };
+
+        // SAFETY: `state` was created by `plugin_init_trampoline::<T>`.
+        let plugin = unsafe { &*(state.cast::<T>()) };
+        // SAFETY: Caller guarantees `host` validity.
+        let host_ctx = unsafe { HostContext::from_raw(host) };
+        let mut ffi_source = FfiExtractorSource { raw: raw_source };
+        let mut source_wrap = ExtractorSource::new(&mut ffi_source);
+        let child_wrap = ChildStream::new(Box::new(FfiChildStream { raw: child_copy }));
+
+        match plugin.resolve_archive_entry(&host_ctx, &mut source_wrap, entry_path, child_wrap) {
+            Ok(()) => ADS_OK,
+            Err(err) => err_status(&err),
+        }
+    }))
+    .unwrap_or(ADS_ERR_INTERNAL_PANIC)
+}
+
+fn push_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn push_opt_json_field(out: &mut String, key: &str, val: Option<&str>) {
+    out.push(',');
+    push_json_str(out, key);
+    out.push(':');
+    match val {
+        Some(v) => push_json_str(out, v),
+        None => out.push_str("null"),
+    }
+}
+
+fn serialize_resolved_locator_json(res: &ResolvedLocatorText) -> String {
+    let mut out = String::with_capacity(res.text.len() + 128);
+    out.push('{');
+    push_json_str(&mut out, "text");
+    out.push(':');
+    push_json_str(&mut out, &res.text);
+    push_opt_json_field(&mut out, "format", res.format.as_deref());
+    push_opt_json_field(&mut out, "schema", res.schema.as_deref());
+    push_opt_json_field(&mut out, "table", res.table.as_deref());
+    push_opt_json_field(&mut out, "row_locator", res.row_locator.as_deref());
+    push_opt_json_field(&mut out, "column_name", res.column_name.as_deref());
+    push_opt_json_field(&mut out, "header_line", res.header_line.as_deref());
+    out.push('}');
+    out
 }

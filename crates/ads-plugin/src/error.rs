@@ -78,6 +78,8 @@ pub enum PluginError {
     },
     /// Native plugin wrote a verdict byte outside `0..=2`.
     InvalidVerdictByte(u8),
+    /// Native plugin `isolation` override violates trust policy (e.g. `Untrusted` forced in-process).
+    IsolationPolicyViolation(String),
     /// `MemoryGovernor` pool lease or quota check failed.
     QuotaExceeded(PoolError),
     /// Shared-memory IPC framing or timeout fault.
@@ -143,6 +145,9 @@ impl fmt::Display for PluginError {
                 write!(f, "plugin invocation failed (status {status}): {message}")
             }
             Self::InvalidVerdictByte(val) => write!(f, "invalid native verdict byte {val}"),
+            Self::IsolationPolicyViolation(msg) => {
+                write!(f, "plugin isolation policy violation: {msg}")
+            }
             Self::QuotaExceeded(err) => write!(f, "plugin memory quota exceeded: {err}"),
             Self::Ipc(fault) => write!(f, "IPC fault: {fault}"),
             Self::Io(err) => write!(f, "I/O error: {err}"),

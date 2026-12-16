@@ -91,6 +91,13 @@
         "requires_core": {
           "type": "string",
           "minLength": 1
+        },
+        "companions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/companionEntry"
+          },
+          "description": "Optional companion artifacts under artifacts/ installed into <module_dir>."
         }
       },
       "if": {
@@ -106,6 +113,38 @@
           "abi": {
             "const": "native-c-abi"
           }
+        }
+      }
+    },
+    "companionEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "filename",
+        "sha256_hex",
+        "size_bytes"
+      ],
+      "properties": {
+        "filename": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]+$",
+          "not": {
+            "enum": [".", ".."]
+          },
+          "description": "Strict basename under artifacts/ with no path separators or traversal."
+        },
+        "sha256_hex": {
+          "type": "string",
+          "pattern": "^[0-9a-fA-F]{64}$"
+        },
+        "size_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "install_relpath": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Safe relative destination path under <module_dir>."
         }
       }
     }

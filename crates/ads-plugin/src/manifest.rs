@@ -722,6 +722,97 @@ fn resolve_description(
         .map(str::to_owned)
 }
 
+/// Execution isolation preference declared in `manifest.toml` (`"auto"` | `"out-of-process"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PluginIsolation {
+    /// Respect trust origin: `OfficialRelease`/`AdminKey` run in-process, `Untrusted` runs out-of-process.
+    #[default]
+    Auto,
+    /// Run native module out-of-process via `ads-plugin-host` regardless of trust origin.
+    OutOfProcess,
+}
+
+impl PluginIsolation {
+    /// Canonical lowercase manifest string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::OutOfProcess => "out-of-process",
+        }
+    }
+
+    /// Parses a manifest `isolation` string.
+    #[must_use]
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s {
+            "auto" => Some(Self::Auto),
+            "out-of-process" => Some(Self::OutOfProcess),
+            _ => None,
+        }
+    }
+}
+
+/// Optional `[extractor]` metadata block in `manifest.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct ExtractorManifestMetadata {
+    /// Primary canonical format name (e.g. `"pdf"`, `"sqlite"`, `"rar"`).
+    pub format_name: String,
+    /// Optional additional format names handled by this extractor.
+    #[serde(default)]
+    pub additional_formats: Vec<String>,
+    /// Optional full list of supported format names.
+    #[serde(default)]
+    pub supported_formats: Vec<String>,
+    /// Optional recognized lowercase file extensions (without leading dot).
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    /// Optional recognized MIME types.
+    #[serde(default)]
+    pub mime_types: Vec<String>,
+    /// Optional tie-breaker priority (`0..=65535`).
+    #[serde(default)]
+    pub priority: Option<u16>,
+    /// Whether this extractor emits nested child streams.
+    #[serde(default)]
+    pub is_container: bool,
+    /// Whether this extractor supports `ReadPlan::FastScan` pushdown.
+    #[serde(default)]
+    pub supports_fast_scan: bool,
+    /// Whether this extractor emits structured record batches.
+    #[serde(default)]
+    pub supports_structured_records: bool,
+    /// Whether this extractor supports random-access byte striping.
+    #[serde(default)]
+    pub supports_random_access_striping: bool,
+    /// Whether this extractor requires random-access reads (`read_at`).
+    #[serde(default)]
+    pub requires_random_access: bool,
+    /// Whether this extractor supports on-demand Reveal resolution.
+    #[serde(default)]
+    pub supports_reveal_resolve: bool,
+}
+
+impl ExtractorManifestMetadata {
+    /// Returns deduplicated canonical format names (`format_name`, `additional_formats`, `supported_formats`).
+    #[must_use]
+    pub fn all_formats(&self) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for fmt in std::iter::once(&self.format_name)
+            .chain(self.additional_formats.iter())
+            .chain(self.supported_formats.iter())
+        {
+            if !fmt.is_empty() && seen.insert(fmt.as_str()) {
+                out.push(fmt.clone());
+            }
+        }
+        out
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct RawManifest {
     id: String,
@@ -733,6 +824,10 @@ struct RawManifest {
     capabilities: Vec<String>,
     #[serde(default)]
     description: Option<String>,
+    #[serde(default)]
+    isolation: PluginIsolation,
+    #[serde(default)]
+    extractor: Option<ExtractorManifestMetadata>,
     #[serde(default)]
     config_schema: Option<Value>,
 }
@@ -756,6 +851,10 @@ pub struct PluginManifest {
     pub capabilities: Vec<String>,
     /// Optional human-readable description.
     pub description: Option<String>,
+    /// Execution isolation preference (`auto` | `out-of-process`).
+    pub isolation: PluginIsolation,
+    /// Optional `[extractor]` metadata block.
+    pub extractor: Option<ExtractorManifestMetadata>,
     /// Optional embedded JSON Schema configuration descriptor.
     pub config_schema: Option<Value>,
 }
@@ -828,6 +927,8 @@ impl PluginManifest {
             requires_core,
             capabilities: raw.capabilities,
             description: raw.description,
+            isolation: raw.isolation,
+            extractor: raw.extractor,
             config_schema: raw.config_schema,
         })
     }

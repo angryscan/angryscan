@@ -4,13 +4,14 @@
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::fmt;
-use std::mem::size_of;
+use std::mem::{MaybeUninit, offset_of, size_of};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{self, NonNull};
 use std::slice;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ads_mem::{AlignedBuffer, MemoryGovernor, PoolKind, PoolStats};
+use ads_types::LocatorSegment;
 use ads_validate::Verdict;
 
 use crate::error::PluginError;
@@ -26,6 +27,8 @@ const MAX_PLUGIN_LOG_ENTRIES: usize = 1024;
 pub const ADS_ABI_V1: u32 = 1;
 /// Native Plugin ABI minor version 1.1 (`ADS_ABI_MINOR_V1_1 = 1` in `spec/c/ads_plugin.h`).
 pub const ADS_ABI_MINOR_V1_1: u32 = 1;
+/// Native Plugin ABI minor version 1.2 (`ADS_ABI_MINOR_V1_2 = 2` in `spec/c/ads_plugin.h`).
+pub const ADS_ABI_MINOR_V1_2: u32 = 2;
 
 /// `ADS_PLUGIN_KIND_VALIDATOR = 1`
 pub const ADS_PLUGIN_KIND_VALIDATOR: u32 = 1;
@@ -91,6 +94,67 @@ pub const ADS_CONNECTOR_OPEN_RECORD_STREAM: u32 = 2;
 /// `ADS_CONNECTOR_OPEN_RANDOM_ACCESS = 3`
 pub const ADS_CONNECTOR_OPEN_RANDOM_ACCESS: u32 = 3;
 
+/// `ADS_MAX_RESOLVE_LOCATOR_JSON_BYTES = 1 MiB`
+pub const ADS_MAX_RESOLVE_LOCATOR_JSON_BYTES: usize = 1024 * 1024;
+
+/// `ADS_OFFSET_MAP_IDENTITY = 1`
+pub const ADS_OFFSET_MAP_IDENTITY: u32 = 1;
+/// `ADS_OFFSET_MAP_RUNS = 2`
+pub const ADS_OFFSET_MAP_RUNS: u32 = 2;
+
+/// `ADS_READ_PLAN_FULL = 0`
+pub const ADS_READ_PLAN_FULL: u32 = 0;
+/// `ADS_READ_PLAN_FAST_SCAN = 1`
+pub const ADS_READ_PLAN_FAST_SCAN: u32 = 1;
+
+/// `ADS_EXTRACT_OUTCOME_COMPLETED = 1`
+pub const ADS_EXTRACT_OUTCOME_COMPLETED: u32 = 1;
+/// `ADS_EXTRACT_OUTCOME_SKIPPED = 2`
+pub const ADS_EXTRACT_OUTCOME_SKIPPED: u32 = 2;
+/// `ADS_EXTRACT_OUTCOME_ESCALATE = 3`
+pub const ADS_EXTRACT_OUTCOME_ESCALATE: u32 = 3;
+
+/// `ADS_SKIP_REASON_NONE = 0`
+pub const ADS_SKIP_REASON_NONE: u32 = 0;
+/// `ADS_SKIP_REASON_ENCRYPTED = 1`
+pub const ADS_SKIP_REASON_ENCRYPTED: u32 = 1;
+/// `ADS_SKIP_REASON_BINARY_UNSUPPORTED = 2`
+pub const ADS_SKIP_REASON_BINARY_UNSUPPORTED: u32 = 2;
+/// `ADS_SKIP_REASON_PRE_SCAN_FILTERED = 3`
+pub const ADS_SKIP_REASON_PRE_SCAN_FILTERED: u32 = 3;
+/// `ADS_SKIP_REASON_UNCHANGED_INCREMENTAL = 4`
+pub const ADS_SKIP_REASON_UNCHANGED_INCREMENTAL: u32 = 4;
+/// `ADS_SKIP_REASON_ESCALATION_UNAVAILABLE = 5`
+pub const ADS_SKIP_REASON_ESCALATION_UNAVAILABLE: u32 = 5;
+
+/// `ADS_ESCALATE_REASON_NONE = 0`
+pub const ADS_ESCALATE_REASON_NONE: u32 = 0;
+/// `ADS_ESCALATE_REASON_ENCRYPTED = 1`
+pub const ADS_ESCALATE_REASON_ENCRYPTED: u32 = 1;
+/// `ADS_ESCALATE_REASON_UNSUPPORTED_FILTER = 2`
+pub const ADS_ESCALATE_REASON_UNSUPPORTED_FILTER: u32 = 2;
+/// `ADS_ESCALATE_REASON_UNMAPPABLE_FONT = 3`
+pub const ADS_ESCALATE_REASON_UNMAPPABLE_FONT: u32 = 3;
+/// `ADS_ESCALATE_REASON_SCANNED_IMAGE_ONLY = 4`
+pub const ADS_ESCALATE_REASON_SCANNED_IMAGE_ONLY: u32 = 4;
+/// `ADS_ESCALATE_REASON_XFA_FORM = 5`
+pub const ADS_ESCALATE_REASON_XFA_FORM: u32 = 5;
+/// `ADS_ESCALATE_REASON_COMPLEX_LAYOUT = 6`
+pub const ADS_ESCALATE_REASON_COMPLEX_LAYOUT: u32 = 6;
+/// `ADS_ESCALATE_REASON_CORRUPT_STRUCTURE = 7`
+pub const ADS_ESCALATE_REASON_CORRUPT_STRUCTURE: u32 = 7;
+/// `ADS_ESCALATE_REASON_FORMAT_SPECIFIC = 8`
+pub const ADS_ESCALATE_REASON_FORMAT_SPECIFIC: u32 = 8;
+
+/// `ADS_EXPORT_OBJECT_STATUS_AFFECTED = 1`
+pub const ADS_EXPORT_OBJECT_STATUS_AFFECTED: u32 = 1;
+/// `ADS_EXPORT_OBJECT_STATUS_CLEAN = 2`
+pub const ADS_EXPORT_OBJECT_STATUS_CLEAN: u32 = 2;
+/// `ADS_EXPORT_OBJECT_STATUS_SKIPPED = 3`
+pub const ADS_EXPORT_OBJECT_STATUS_SKIPPED: u32 = 3;
+/// `ADS_EXPORT_OBJECT_STATUS_ERRORED = 4`
+pub const ADS_EXPORT_OBJECT_STATUS_ERRORED: u32 = 4;
+
 /// Borrowed byte slice matching `ads_slice_t` in `spec/c/ads_plugin.h`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -107,7 +171,7 @@ pub struct AdsSlice {
 pub struct AdsHostApiV1 {
     /// Host ABI version (`ADS_ABI_V1`).
     pub abi_version: u32,
-    /// Size of this struct (`size_of::<AdsHostApiV1>()`).
+    /// Size of this struct (`ADS_HOST_API_MIN_V1_1_STRUCT_SIZE` or `ADS_HOST_API_V1_2_STRUCT_SIZE`).
     pub struct_size: u32,
     /// Opaque host context pointer passed to callbacks.
     pub host_ctx: *mut c_void,
@@ -122,7 +186,21 @@ pub struct AdsHostApiV1 {
     /// Structured host log callback.
     pub log:
         Option<unsafe extern "C" fn(host_ctx: *mut c_void, level: u32, msg: *const u8, len: usize)>,
+    /// Optional v1.2 absolute UTF-8 path to `<plugins_modules_dir>/<id>/`.
+    pub module_dir_utf8: *const c_char,
+    /// Byte length of `module_dir_utf8`.
+    pub module_dir_len: usize,
 }
+
+/// Minimum required `struct_size` for `ads_host_api_v1_t` (v1.1 prefix).
+#[allow(clippy::cast_possible_truncation)]
+pub const ADS_HOST_API_MIN_V1_1_STRUCT_SIZE: u32 = (offset_of!(AdsHostApiV1, log)
+    + size_of::<Option<unsafe extern "C" fn(*mut c_void, u32, *const u8, usize)>>())
+    as u32;
+
+/// Full `struct_size` for `ads_host_api_v1_t` (v1.2).
+#[allow(clippy::cast_possible_truncation)]
+pub const ADS_HOST_API_V1_2_STRUCT_SIZE: u32 = size_of::<AdsHostApiV1>() as u32;
 
 /// Validator operations vtable matching `ads_validator_ops_v1_t` in `spec/c/ads_plugin.h`.
 #[repr(C)]
@@ -434,11 +512,244 @@ pub struct AdsExtractorSourceV1 {
     >,
 }
 
-/// Host sink callbacks passed to `extract_stream`, matching `ads_extractor_sink_v1_t`.
+/// Offset-map entry matching `ads_offset_map_entry_v1_2_t` in `spec/c/ads_plugin.h`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdsOffsetMapEntryV1_2 {
+    /// Inclusive UTF-8 byte start offset in the decoded text chunk.
+    pub utf8_start: u64,
+    /// Exclusive UTF-8 byte end offset in the decoded text chunk.
+    pub utf8_end: u64,
+    /// Inclusive raw byte start offset in the source object.
+    pub raw_start: u64,
+    /// Raw bytes consumed per character in this run.
+    pub raw_unit_len: u8,
+    /// UTF-8 bytes emitted per character in this run.
+    pub utf8_unit_len: u8,
+    /// Explicit alignment padding.
+    pub reserved: [u8; 6],
+}
+
+/// Reverse UTF-8-to-raw offset map matching `ads_offset_map_v1_2_t` in `spec/c/ads_plugin.h`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct AdsOffsetMapV1_2 {
+    /// Size of this struct (`ADS_OFFSET_MAP_V1_2_STRUCT_SIZE`).
+    pub struct_size: u32,
+    /// Offset map variant (`ADS_OFFSET_MAP_IDENTITY` or `ADS_OFFSET_MAP_RUNS`).
+    pub kind: u32,
+    /// Inclusive raw byte start offset of the chunk.
+    pub raw_start: u64,
+    /// Exclusive raw byte end offset of the chunk.
+    pub raw_end: u64,
+    /// Total decoded UTF-8 byte length.
+    pub utf8_len: u64,
+    /// Pointer to run entries (`ADS_OFFSET_MAP_RUNS`).
+    pub entries: *const AdsOffsetMapEntryV1_2,
+    /// Number of entries in `entries`.
+    pub entry_count: usize,
+}
+
+/// Full `struct_size` for `ads_offset_map_v1_2_t`.
+#[allow(clippy::cast_possible_truncation)]
+pub const ADS_OFFSET_MAP_V1_2_STRUCT_SIZE: u32 = size_of::<AdsOffsetMapV1_2>() as u32;
+
+/// 64-bit locator segment matching `ads_locator_segment_v1_2_t` in `spec/c/ads_plugin.h`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct AdsLocatorSegmentV1_2 {
+    /// Size of this struct (`ADS_LOCATOR_SEGMENT_V1_2_STRUCT_SIZE`).
+    pub struct_size: u32,
+    /// Segment kind (`ADS_LOCATOR_*`).
+    pub kind: u32,
+    /// 1-based page index (`DocumentPage`), 0-based row (`SpreadsheetCell`), or 64-bit hint.
+    pub page_or_row: u64,
+    /// 0-based column index (`SpreadsheetCell`).
+    pub col: u64,
+    /// Non-zero when `start`/`end` byte range is populated.
+    pub has_byte_range: u8,
+    /// Explicit alignment padding.
+    pub reserved: [u8; 7],
+    /// Inclusive byte start offset.
+    pub start: u64,
+    /// Exclusive byte end offset.
+    pub end: u64,
+    /// Primary UTF-8 string (`path` / `sheet` / `table` / `json_path`).
+    pub primary_utf8: *const c_char,
+    /// Byte length of `primary_utf8`.
+    pub primary_len: usize,
+    /// Secondary UTF-8 string (`column` for `DbCell`, `row_locator` for `DbRecord`).
+    pub secondary_utf8: *const c_char,
+    /// Byte length of `secondary_utf8`.
+    pub secondary_len: usize,
+    /// Optional schema UTF-8 string (`DbRecord`).
+    pub schema_utf8: *const c_char,
+    /// Byte length of `schema_utf8`.
+    pub schema_len: usize,
+    /// Column UTF-8 string (`DbRecord`).
+    pub column_utf8: *const c_char,
+    /// Byte length of `column_utf8`.
+    pub column_len: usize,
+    /// 16-byte primary-key hash (`DbCell`).
+    pub pk_hash: [u8; 16],
+}
+
+/// Full `struct_size` for `ads_locator_segment_v1_2_t`.
+#[allow(clippy::cast_possible_truncation)]
+pub const ADS_LOCATOR_SEGMENT_V1_2_STRUCT_SIZE: u32 = size_of::<AdsLocatorSegmentV1_2>() as u32;
+
+/// Owned record field v1.2 matching `ads_record_field_v1_2_t` in `spec/c/ads_plugin.h`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct AdsRecordFieldV1_2 {
+    /// Size of this struct (`ADS_RECORD_FIELD_V1_2_STRUCT_SIZE`).
+    pub struct_size: u32,
+    /// Explicit alignment padding.
+    pub reserved: u32,
+    /// UTF-8 field/column name.
+    pub name_utf8: *const c_char,
+    /// Byte length of `name_utf8`.
+    pub name_len: usize,
+    /// UTF-8 field value text.
+    pub value_utf8: *const c_char,
+    /// Byte length of `value_utf8`.
+    pub value_len: usize,
+    /// Optional relative 64-bit locator segments for this field.
+    pub locator_segments: *const AdsLocatorSegmentV1_2,
+    /// Number of entries in `locator_segments`.
+    pub locator_segment_count: usize,
+    /// Optional reverse offset map for `value_utf8`.
+    pub offset_map: *const AdsOffsetMapV1_2,
+}
+
+/// Full `struct_size` for `ads_record_field_v1_2_t`.
+#[allow(clippy::cast_possible_truncation)]
+pub const ADS_RECORD_FIELD_V1_2_STRUCT_SIZE: u32 = size_of::<AdsRecordFieldV1_2>() as u32;
+
+/// Extractor capabilities matching `ads_extractor_capabilities_v1_2_t` in `spec/c/ads_plugin.h`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct AdsExtractorCapabilitiesV1_2 {
+    /// Size of this struct (`ADS_EXTRACTOR_CAPABILITIES_V1_2_STRUCT_SIZE`).
+    pub struct_size: u32,
+    /// Non-zero when the extractor emits nested child streams.
+    pub is_container: u8,
+    /// Non-zero when `ReadPlan::FastScan` sampling is supported.
+    pub supports_fast_scan: u8,
+    /// Non-zero when structured record batches are emitted.
+    pub supports_structured_records: u8,
+    /// Non-zero when random-access byte striping is supported.
+    pub supports_random_access_striping: u8,
+    /// Non-zero when sequential inputs must be materialized to random-access first.
+    pub requires_random_access: u8,
+    /// Non-zero when `resolve_locator_text` / `resolve_archive_entry` is supported.
+    pub supports_reveal_resolve: u8,
+    /// Explicit alignment padding.
+    pub reserved: [u8; 6],
+    /// Primary canonical format name UTF-8 pointer.
+    pub format_name_utf8: *const c_char,
+    /// Byte length of `format_name_utf8`.
+    pub format_name_len: usize,
+    /// Semicolon-separated supported formats UTF-8 pointer (e.g. `"rar;cab;iso"`).
+    pub supported_formats_utf8: *const c_char,
+    /// Byte length of `supported_formats_utf8`.
+    pub supported_formats_len: usize,
+}
+
+/// Full `struct_size` for `ads_extractor_capabilities_v1_2_t`.
+#[allow(clippy::cast_possible_truncation)]
+pub const ADS_EXTRACTOR_CAPABILITIES_V1_2_STRUCT_SIZE: u32 =
+    size_of::<AdsExtractorCapabilitiesV1_2>() as u32;
+
+/// Extraction context matching `ads_extract_context_v1_2_t` in `spec/c/ads_plugin.h`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct AdsExtractContextV1_2 {
+    /// Size of this struct (`ADS_EXTRACT_CONTEXT_V1_2_STRUCT_SIZE`).
+    pub struct_size: u32,
+    /// Read plan kind (`ADS_READ_PLAN_FULL` or `ADS_READ_PLAN_FAST_SCAN`).
+    pub read_plan_kind: u32,
+    /// Deterministic `SplitMix64` seed for `FastScan`.
+    pub fast_scan_seed: u64,
+    /// Number of sampled strata windows for `FastScan`.
+    pub fast_scan_num_windows: u64,
+    /// Byte size per sampled window for `FastScan`.
+    pub fast_scan_window_size: u64,
+    /// Maximum container nesting depth.
+    pub max_depth: u32,
+    /// Current container nesting depth (`0` for root object).
+    pub current_depth: u32,
+    /// Maximum container entries permitted.
+    pub max_entries: u64,
+    /// Maximum cumulative expanded bytes permitted.
+    pub max_expanded_bytes: u64,
+    /// Minimum expanded bytes before ratio checks trigger.
+    pub min_ratio_check_bytes: u64,
+    /// Maximum expansion ratio `expanded / compressed`.
+    pub max_expansion_ratio: u64,
+    /// Maximum nested CPU threads permitted.
+    pub max_cpu_threads: u32,
+    /// Explicit alignment padding.
+    pub reserved: u32,
+    /// Optional filename UTF-8 pointer.
+    pub file_name_utf8: *const c_char,
+    /// Byte length of `file_name_utf8`.
+    pub file_name_len: usize,
+    /// Optional extension UTF-8 pointer (without leading dot).
+    pub extension_utf8: *const c_char,
+    /// Byte length of `extension_utf8`.
+    pub extension_len: usize,
+    /// Optional MIME hint UTF-8 pointer.
+    pub mime_hint_utf8: *const c_char,
+    /// Byte length of `mime_hint_utf8`.
+    pub mime_hint_len: usize,
+}
+
+/// Full `struct_size` for `ads_extract_context_v1_2_t`.
+#[allow(clippy::cast_possible_truncation)]
+pub const ADS_EXTRACT_CONTEXT_V1_2_STRUCT_SIZE: u32 = size_of::<AdsExtractContextV1_2>() as u32;
+
+/// Extraction outcome matching `ads_extract_outcome_v1_2_t` in `spec/c/ads_plugin.h`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct AdsExtractOutcomeV1_2 {
+    /// Size of this struct (`ADS_EXTRACT_OUTCOME_V1_2_STRUCT_SIZE`).
+    pub struct_size: u32,
+    /// Outcome kind (`ADS_EXTRACT_OUTCOME_*`).
+    pub kind: u32,
+    /// Non-zero when sampling skipped portions of the input (`FastScan`).
+    pub estimated: u8,
+    /// Explicit alignment padding.
+    pub reserved: [u8; 3],
+    /// Skip reason code (`ADS_SKIP_REASON_*`).
+    pub skip_reason_code: u32,
+    /// Escalation reason code (`ADS_ESCALATE_REASON_*`).
+    pub escalate_reason_code: u32,
+    /// Explicit alignment padding.
+    pub reserved2: u32,
+    /// Optional detected character encoding UTF-8 pointer.
+    pub encoding_utf8: *const c_char,
+    /// Byte length of `encoding_utf8`.
+    pub encoding_len: usize,
+    /// Optional detected format UTF-8 pointer (for multi-format extractors).
+    pub detected_format_utf8: *const c_char,
+    /// Byte length of `detected_format_utf8`.
+    pub detected_format_len: usize,
+    /// Optional diagnostic detail UTF-8 pointer.
+    pub detail_utf8: *const c_char,
+    /// Byte length of `detail_utf8`.
+    pub detail_len: usize,
+}
+
+/// Full `struct_size` for `ads_extract_outcome_v1_2_t`.
+#[allow(clippy::cast_possible_truncation)]
+pub const ADS_EXTRACT_OUTCOME_V1_2_STRUCT_SIZE: u32 = size_of::<AdsExtractOutcomeV1_2>() as u32;
+
+/// Host sink callbacks passed to `extract_stream` / `extract_stream_v2`, matching `ads_extractor_sink_v1_t`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct AdsExtractorSinkV1 {
-    /// Size of this struct.
+    /// Size of this struct (`>= ADS_EXTRACTOR_SINK_MIN_V1_1_STRUCT_SIZE`).
     pub struct_size: u32,
     /// Explicit alignment padding.
     pub reserved: u32,
@@ -493,7 +804,70 @@ pub struct AdsExtractorSinkV1 {
     >,
     /// Returns non-zero if extraction was cooperatively cancelled.
     pub check_cancelled: Option<unsafe extern "C" fn(sink_ctx: *mut c_void) -> u8>,
+    /// v1.2: Emits an extracted UTF-8 text chunk with an optional [`AdsOffsetMapV1_2`].
+    pub emit_chunk_v2: Option<
+        unsafe extern "C" fn(
+            sink_ctx: *mut c_void,
+            utf8_ptr: *const u8,
+            utf8_len: usize,
+            base_offset: u64,
+            has_base_offset: u8,
+            encoding_utf8: *const c_char,
+            encoding_len: usize,
+            offset_map: *const AdsOffsetMapV1_2,
+        ) -> i32,
+    >,
+    /// v1.2: Pushes a 64-bit locator segment onto the active locator stack.
+    pub push_locator_v2: Option<
+        unsafe extern "C" fn(sink_ctx: *mut c_void, segment: *const AdsLocatorSegmentV1_2) -> i32,
+    >,
+    /// v1.2: Opens a streaming child entry with 64-bit locator and MIME hint.
+    pub open_child_stream_v2: Option<
+        unsafe extern "C" fn(
+            sink_ctx: *mut c_void,
+            entry_path_utf8: *const c_char,
+            entry_path_len: usize,
+            known_len: u64,
+            has_known_len: u8,
+            locator: *const AdsLocatorSegmentV1_2,
+            mime_hint_utf8: *const c_char,
+            mime_hint_len: usize,
+            out_child: *mut AdsChildStreamV1,
+        ) -> i32,
+    >,
+    /// v1.2: Emits a structured record batch with 64-bit locator segments and offset maps.
+    pub emit_record_batch_v2: Option<
+        unsafe extern "C" fn(
+            sink_ctx: *mut c_void,
+            fields: *const AdsRecordFieldV1_2,
+            field_count: usize,
+        ) -> i32,
+    >,
+    /// v1.2: Emits incremental byte and structural progress.
+    pub emit_progress: Option<
+        unsafe extern "C" fn(
+            sink_ctx: *mut c_void,
+            scanned_bytes_delta: u64,
+            structural_unit_utf8: *const c_char,
+            structural_unit_len: usize,
+            current: u64,
+            has_total: u8,
+            total: u64,
+        ) -> i32,
+    >,
+    /// v1.2: Signals intentional object skip (`ADS_SKIP_REASON_*`).
+    pub skip: Option<unsafe extern "C" fn(sink_ctx: *mut c_void, reason_code: u32) -> i32>,
 }
+
+/// Minimum required `struct_size` for `ads_extractor_sink_v1_t` (v1.1 prefix).
+#[allow(clippy::cast_possible_truncation)]
+pub const ADS_EXTRACTOR_SINK_MIN_V1_1_STRUCT_SIZE: u32 =
+    (offset_of!(AdsExtractorSinkV1, check_cancelled)
+        + size_of::<Option<unsafe extern "C" fn(*mut c_void) -> u8>>()) as u32;
+
+/// Full `struct_size` for `ads_extractor_sink_v1_t` (v1.2).
+#[allow(clippy::cast_possible_truncation)]
+pub const ADS_EXTRACTOR_SINK_V1_2_STRUCT_SIZE: u32 = size_of::<AdsExtractorSinkV1>() as u32;
 
 /// Extractor operations vtable matching `ads_extractor_ops_v1_t` in `spec/c/ads_plugin.h`.
 #[repr(C)]
@@ -509,7 +883,7 @@ pub struct AdsExtractorOpsV1 {
             out_tier_score: *mut AdsExtractorTierScoreV1,
         ) -> i32,
     >,
-    /// Extracts text chunks, record batches, or child streams.
+    /// Extracts text chunks, record batches, or child streams (v1.1).
     pub extract_stream: Option<
         unsafe extern "C" fn(
             state: *mut c_void,
@@ -518,11 +892,66 @@ pub struct AdsExtractorOpsV1 {
             sink: *const AdsExtractorSinkV1,
         ) -> i32,
     >,
+    /// v1.2: Returns static extractor capability flags and supported formats.
+    pub get_capabilities: Option<
+        unsafe extern "C" fn(
+            state: *mut c_void,
+            out_caps: *mut AdsExtractorCapabilitiesV1_2,
+        ) -> i32,
+    >,
+    /// v1.2: Extracts text chunks, record batches, or child streams with full context and outcome.
+    pub extract_stream_v2: Option<
+        unsafe extern "C" fn(
+            state: *mut c_void,
+            host: *const AdsHostApiV1,
+            source: *const AdsExtractorSourceV1,
+            ctx: *const AdsExtractContextV1_2,
+            sink: *const AdsExtractorSinkV1,
+            out_outcome: *mut AdsExtractOutcomeV1_2,
+        ) -> i32,
+    >,
+    /// v1.2: Resolves leaf text JSON (`<= 1 MiB`) for Reveal without exposing keys/catalog.
+    pub resolve_locator_text: Option<
+        unsafe extern "C" fn(
+            state: *mut c_void,
+            host: *const AdsHostApiV1,
+            source: *const AdsExtractorSourceV1,
+            segments: *const AdsLocatorSegmentV1_2,
+            segment_count: usize,
+            out_json_buf: *mut AdsMutableSliceV1,
+        ) -> i32,
+    >,
+    /// v1.2: Streams a single archive entry into `out_child_stream` for Reveal.
+    pub resolve_archive_entry: Option<
+        unsafe extern "C" fn(
+            state: *mut c_void,
+            host: *const AdsHostApiV1,
+            source: *const AdsExtractorSourceV1,
+            entry_path_utf8: *const c_char,
+            entry_path_len: usize,
+            out_child_stream: *const AdsChildStreamV1,
+        ) -> i32,
+    >,
 }
 
-/// Minimum required `struct_size` for `ads_extractor_ops_v1_t`.
+/// Minimum required `struct_size` for `ads_extractor_ops_v1_t` (v1.1 prefix).
 #[allow(clippy::cast_possible_truncation)]
-pub const ADS_EXTRACTOR_OPS_MIN_V1_STRUCT_SIZE: u32 = size_of::<AdsExtractorOpsV1>() as u32;
+pub const ADS_EXTRACTOR_OPS_MIN_V1_STRUCT_SIZE: u32 =
+    (offset_of!(AdsExtractorOpsV1, extract_stream)
+        + size_of::<
+            Option<
+                unsafe extern "C" fn(
+                    *mut c_void,
+                    *const AdsHostApiV1,
+                    *const AdsExtractorSourceV1,
+                    *const AdsExtractorSinkV1,
+                ) -> i32,
+            >,
+        >()) as u32;
+
+/// Full `struct_size` for `ads_extractor_ops_v1_t` (v1.2).
+#[allow(clippy::cast_possible_truncation)]
+pub const ADS_EXTRACTOR_OPS_V1_2_STRUCT_SIZE: u32 = size_of::<AdsExtractorOpsV1>() as u32;
 
 /// Discovered object metadata reported by a connector plugin matching `ads_discovered_object_v1_t`.
 #[repr(C)]
@@ -673,11 +1102,11 @@ pub struct AdsConnectorOpsV1 {
 #[allow(clippy::cast_possible_truncation)]
 pub const ADS_CONNECTOR_OPS_MIN_V1_STRUCT_SIZE: u32 = size_of::<AdsConnectorOpsV1>() as u32;
 
-/// Host output sink callbacks passed to `begin_export`, matching `ads_export_sink_v1_t`.
+/// Host output sink callbacks passed to `begin_export` / `begin_export_v2`, matching `ads_export_sink_v1_t`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct AdsExportSinkV1 {
-    /// Size of this struct.
+    /// Size of this struct (`>= ADS_EXPORT_SINK_MIN_V1_1_STRUCT_SIZE`).
     pub struct_size: u32,
     /// Explicit alignment padding.
     pub reserved: u32,
@@ -688,7 +1117,19 @@ pub struct AdsExportSinkV1 {
         Option<unsafe extern "C" fn(sink_ctx: *mut c_void, ptr: *const u8, len: usize) -> i32>,
     /// Flushes buffered output on the host stream.
     pub flush: Option<unsafe extern "C" fn(sink_ctx: *mut c_void) -> i32>,
+    /// v1.2: Returns non-zero if export was cancelled by the host.
+    pub check_cancelled: Option<unsafe extern "C" fn(sink_ctx: *mut c_void) -> u8>,
 }
+
+/// Minimum required `struct_size` for `ads_export_sink_v1_t` (v1.1 prefix).
+#[allow(clippy::cast_possible_truncation)]
+pub const ADS_EXPORT_SINK_MIN_V1_1_STRUCT_SIZE: u32 = (offset_of!(AdsExportSinkV1, flush)
+    + size_of::<Option<unsafe extern "C" fn(*mut c_void) -> i32>>())
+    as u32;
+
+/// Full `struct_size` for `ads_export_sink_v1_t` (v1.2).
+#[allow(clippy::cast_possible_truncation)]
+pub const ADS_EXPORT_SINK_V1_2_STRUCT_SIZE: u32 = size_of::<AdsExportSinkV1>() as u32;
 
 /// Scanned object summary passed to `write_object`, matching `ads_export_object_v1_t`.
 #[repr(C)]
@@ -713,6 +1154,46 @@ pub struct AdsExportObjectV1 {
     /// Total findings emitted for this object.
     pub finding_count: u64,
 }
+
+/// Scanned object summary v1.2 passed to `write_object_v2`, matching `ads_export_object_v1_2_t`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct AdsExportObjectV1_2 {
+    /// Size of this struct (`ADS_EXPORT_OBJECT_V1_2_STRUCT_SIZE`).
+    pub struct_size: u32,
+    /// Terminal object status (`ADS_EXPORT_OBJECT_STATUS_*`).
+    pub status: u32,
+    /// Dense object ID.
+    pub object_id: u64,
+    /// Canonical source URI UTF-8 pointer.
+    pub source_uri_utf8: *const c_char,
+    /// Byte length of `source_uri_utf8`.
+    pub source_uri_len: usize,
+    /// Optional detected format UTF-8 pointer.
+    pub format_utf8: *const c_char,
+    /// Byte length of `format_utf8`.
+    pub format_len: usize,
+    /// Total object bytes.
+    pub total_bytes: u64,
+    /// Total findings emitted for this object.
+    pub finding_count: u64,
+    /// Bytes actually scanned.
+    pub scanned_bytes: u64,
+    /// Distinct normalized values found in this object.
+    pub distinct_value_count: u64,
+    /// Optional skip reason code string (`status == Skipped`).
+    pub skip_reason_utf8: *const c_char,
+    /// Byte length of `skip_reason_utf8`.
+    pub skip_reason_len: usize,
+    /// Optional diagnostic error message (`status == Errored`).
+    pub error_message_utf8: *const c_char,
+    /// Byte length of `error_message_utf8`.
+    pub error_message_len: usize,
+}
+
+/// Full `struct_size` for `ads_export_object_v1_2_t`.
+#[allow(clippy::cast_possible_truncation)]
+pub const ADS_EXPORT_OBJECT_V1_2_STRUCT_SIZE: u32 = size_of::<AdsExportObjectV1_2>() as u32;
 
 /// Finding record DTO passed to `write_finding` (structurally excludes `value_hmac`), matching `ads_export_finding_v1_t`.
 #[repr(C)]
@@ -772,6 +1253,72 @@ pub struct AdsExportFindingV1 {
     pub reserved: u32,
 }
 
+/// Finding record DTO v1.2 passed to `write_finding_v2` (includes optional `value_hmac`), matching `ads_export_finding_v1_2_t`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct AdsExportFindingV1_2 {
+    /// Size of this struct (`ADS_EXPORT_FINDING_V1_2_STRUCT_SIZE`).
+    pub struct_size: u32,
+    /// Severity (`ADS_SEVERITY_*`).
+    pub severity: u16,
+    /// Confidence in basis points (`0..=10_000`).
+    pub confidence_bp: u16,
+    /// Dense object ID.
+    pub object_id: u64,
+    /// Source URI UTF-8 pointer.
+    pub source_uri_utf8: *const c_char,
+    /// Byte length of `source_uri_utf8`.
+    pub source_uri_len: usize,
+    /// Optional format UTF-8 pointer.
+    pub format_utf8: *const c_char,
+    /// Byte length of `format_utf8`.
+    pub format_len: usize,
+    /// Canonical detector key UTF-8 pointer.
+    pub detector_key_utf8: *const c_char,
+    /// Byte length of `detector_key_utf8`.
+    pub detector_key_len: usize,
+    /// Localized detector display name UTF-8 pointer.
+    pub detector_name_utf8: *const c_char,
+    /// Byte length of `detector_name_utf8`.
+    pub detector_name_len: usize,
+    /// Detector category UTF-8 pointer.
+    pub category_utf8: *const c_char,
+    /// Byte length of `category_utf8`.
+    pub category_len: usize,
+    /// Optional jurisdiction UTF-8 pointer.
+    pub jurisdiction_utf8: *const c_char,
+    /// Byte length of `jurisdiction_utf8`.
+    pub jurisdiction_len: usize,
+    /// Masked preview UTF-8 pointer.
+    pub masked_preview_utf8: *const c_char,
+    /// Byte length of `masked_preview_utf8`.
+    pub masked_preview_len: usize,
+    /// Human-readable locator UTF-8 pointer.
+    pub locator_utf8: *const c_char,
+    /// Byte length of `locator_utf8`.
+    pub locator_len: usize,
+    /// Optional sanitized context UTF-8 pointer.
+    pub sanitized_context_utf8: *const c_char,
+    /// Byte length of `sanitized_context_utf8`.
+    pub sanitized_context_len: usize,
+    /// Optional raw matched value UTF-8 pointer (`NULL` when redacted).
+    pub raw_value_utf8: *const c_char,
+    /// Byte length of `raw_value_utf8`.
+    pub raw_value_len: usize,
+    /// Reveal status code.
+    pub reveal_status: u32,
+    /// Explicit alignment padding.
+    pub reserved: u32,
+    /// Optional normalized value HMAC hex UTF-8 pointer (`NULL` unless `include_value_hmac = true`).
+    pub value_hmac_utf8: *const c_char,
+    /// Byte length of `value_hmac_utf8`.
+    pub value_hmac_len: usize,
+}
+
+/// Full `struct_size` for `ads_export_finding_v1_2_t`.
+#[allow(clippy::cast_possible_truncation)]
+pub const ADS_EXPORT_FINDING_V1_2_STRUCT_SIZE: u32 = size_of::<AdsExportFindingV1_2>() as u32;
+
 /// Distinct-value summary DTO passed to `write_distinct` (structurally excludes `value_hmac`), matching `ads_export_distinct_v1_t`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -812,6 +1359,54 @@ pub struct AdsExportDistinctV1 {
     pub reserved2: u32,
 }
 
+/// Distinct-value summary DTO v1.2 passed to `write_distinct_v2` (includes optional `value_hmac`), matching `ads_export_distinct_v1_2_t`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct AdsExportDistinctV1_2 {
+    /// Size of this struct (`ADS_EXPORT_DISTINCT_V1_2_STRUCT_SIZE`).
+    pub struct_size: u32,
+    /// Highest observed severity (`ADS_SEVERITY_*`).
+    pub severity: u16,
+    /// Explicit alignment padding.
+    pub reserved: u16,
+    /// Total occurrences across the scan.
+    pub total_count: u64,
+    /// Number of affected objects containing this value.
+    pub affected_object_count: u64,
+    /// Canonical detector key UTF-8 pointer.
+    pub detector_key_utf8: *const c_char,
+    /// Byte length of `detector_key_utf8`.
+    pub detector_key_len: usize,
+    /// Localized detector display name UTF-8 pointer.
+    pub detector_name_utf8: *const c_char,
+    /// Byte length of `detector_name_utf8`.
+    pub detector_name_len: usize,
+    /// Detector category UTF-8 pointer.
+    pub category_utf8: *const c_char,
+    /// Byte length of `category_utf8`.
+    pub category_len: usize,
+    /// Masked preview UTF-8 pointer.
+    pub masked_preview_utf8: *const c_char,
+    /// Byte length of `masked_preview_utf8`.
+    pub masked_preview_len: usize,
+    /// Optional raw matched value UTF-8 pointer (`NULL` when redacted).
+    pub raw_value_utf8: *const c_char,
+    /// Byte length of `raw_value_utf8`.
+    pub raw_value_len: usize,
+    /// Reveal status code.
+    pub reveal_status: u32,
+    /// Explicit alignment padding.
+    pub reserved2: u32,
+    /// Optional normalized value HMAC hex UTF-8 pointer (`NULL` unless `include_value_hmac = true`).
+    pub value_hmac_utf8: *const c_char,
+    /// Byte length of `value_hmac_utf8`.
+    pub value_hmac_len: usize,
+}
+
+/// Full `struct_size` for `ads_export_distinct_v1_2_t`.
+#[allow(clippy::cast_possible_truncation)]
+pub const ADS_EXPORT_DISTINCT_V1_2_STRUCT_SIZE: u32 = size_of::<AdsExportDistinctV1_2>() as u32;
+
 /// Exporter operations vtable matching `ads_exporter_ops_v1_t` in `spec/c/ads_plugin.h`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -824,7 +1419,7 @@ pub struct AdsExporterOpsV1 {
     pub reserved: [u8; 3],
     /// NUL-terminated UTF-8 format identifier (e.g. `"parquet"`).
     pub format_id_utf8: *const c_char,
-    /// Starts an export session and returns an opaque `export_ctx`.
+    /// Starts an export session and returns an opaque `export_ctx` (v1.1).
     pub begin_export: Option<
         unsafe extern "C" fn(
             state: *mut c_void,
@@ -834,7 +1429,7 @@ pub struct AdsExporterOpsV1 {
             out_export_ctx: *mut *mut c_void,
         ) -> i32,
     >,
-    /// Writes a scanned object summary record.
+    /// Writes a scanned object summary record (v1.1).
     pub write_object: Option<
         unsafe extern "C" fn(
             state: *mut c_void,
@@ -842,7 +1437,7 @@ pub struct AdsExporterOpsV1 {
             object: *const AdsExportObjectV1,
         ) -> i32,
     >,
-    /// Writes an occurrence finding DTO.
+    /// Writes an occurrence finding DTO (v1.1).
     pub write_finding: Option<
         unsafe extern "C" fn(
             state: *mut c_void,
@@ -850,7 +1445,7 @@ pub struct AdsExporterOpsV1 {
             finding: *const AdsExportFindingV1,
         ) -> i32,
     >,
-    /// Writes a distinct-value summary DTO.
+    /// Writes a distinct-value summary DTO (v1.1).
     pub write_distinct: Option<
         unsafe extern "C" fn(
             state: *mut c_void,
@@ -861,11 +1456,54 @@ pub struct AdsExporterOpsV1 {
     /// Finalizes the export session and releases `export_ctx`.
     pub finish_export:
         Option<unsafe extern "C" fn(state: *mut c_void, export_ctx: *mut c_void) -> i32>,
+    /// v1.2: Starts an export session with host callbacks (`module_dir_utf8`, `alloc`, `log`).
+    pub begin_export_v2: Option<
+        unsafe extern "C" fn(
+            state: *mut c_void,
+            host: *const AdsHostApiV1,
+            meta_json: *const u8,
+            meta_json_len: usize,
+            sink_write_cb: *const AdsExportSinkV1,
+            out_export_ctx: *mut *mut c_void,
+        ) -> i32,
+    >,
+    /// v1.2: Writes a scanned object summary record with Stage B status (`Affected`/`Clean`/`Skipped`/`Errored`).
+    pub write_object_v2: Option<
+        unsafe extern "C" fn(
+            state: *mut c_void,
+            export_ctx: *mut c_void,
+            object: *const AdsExportObjectV1_2,
+        ) -> i32,
+    >,
+    /// v1.2: Writes an occurrence finding DTO with optional `value_hmac`.
+    pub write_finding_v2: Option<
+        unsafe extern "C" fn(
+            state: *mut c_void,
+            export_ctx: *mut c_void,
+            finding: *const AdsExportFindingV1_2,
+        ) -> i32,
+    >,
+    /// v1.2: Writes a distinct-value summary DTO with optional `value_hmac`.
+    pub write_distinct_v2: Option<
+        unsafe extern "C" fn(
+            state: *mut c_void,
+            export_ctx: *mut c_void,
+            distinct: *const AdsExportDistinctV1_2,
+        ) -> i32,
+    >,
+    /// v1.2: Aborts and cleans up an in-progress export session on cancellation or error.
+    pub abort_export: Option<unsafe extern "C" fn(state: *mut c_void, export_ctx: *mut c_void)>,
 }
 
-/// Minimum required `struct_size` for `ads_exporter_ops_v1_t`.
+/// Minimum required `struct_size` for `ads_exporter_ops_v1_t` (v1.1 prefix).
 #[allow(clippy::cast_possible_truncation)]
-pub const ADS_EXPORTER_OPS_MIN_V1_STRUCT_SIZE: u32 = size_of::<AdsExporterOpsV1>() as u32;
+pub const ADS_EXPORTER_OPS_MIN_V1_STRUCT_SIZE: u32 = (offset_of!(AdsExporterOpsV1, finish_export)
+    + size_of::<Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32>>())
+    as u32;
+
+/// Full `struct_size` for `ads_exporter_ops_v1_t` (v1.2).
+#[allow(clippy::cast_possible_truncation)]
+pub const ADS_EXPORTER_OPS_V1_2_STRUCT_SIZE: u32 = size_of::<AdsExporterOpsV1>() as u32;
 
 /// Validated operations vtable for any of the 6 `ADS_ABI_V1` plugin roles.
 #[derive(Debug, Clone, Copy)]
@@ -955,11 +1593,12 @@ pub type AdsPluginEntryV1Fn =
 struct AdsHostContext {
     governor: Arc<MemoryGovernor>,
     pool: PoolKind,
+    module_dir: Option<String>,
     allocations: Mutex<HashMap<usize, AlignedBuffer>>,
     logs: Mutex<VecDeque<(u32, String)>>,
 }
 
-/// Quota-backed host API provider (`alloc`/`free`/`log`) for native `ADS_ABI_V1` plugins.
+/// Quota-backed host API provider (`alloc`/`free`/`log`/`module_dir`) for native `ADS_ABI_V1` plugins.
 ///
 /// Tracks all live allocations and releases any remaining heap buffers and `MemoryGovernor`
 /// leases when dropped.
@@ -976,6 +1615,7 @@ impl AdsHostApi {
             ctx: Arc::new(AdsHostContext {
                 governor,
                 pool,
+                module_dir: None,
                 allocations: Mutex::new(HashMap::new()),
                 logs: Mutex::new(VecDeque::new()),
             }),
@@ -988,18 +1628,51 @@ impl AdsHostApi {
         Self::new(governor, pool_for_kind(kind))
     }
 
+    /// Attaches `<plugins_modules_dir>/<id>/` (`module_dir_utf8`) for v1.2 native modules.
+    #[must_use]
+    pub fn with_module_dir(mut self, dir: impl Into<String>) -> Self {
+        let dir_str = dir.into();
+        if let Some(ctx) = Arc::get_mut(&mut self.ctx) {
+            ctx.module_dir = Some(dir_str);
+            return self;
+        }
+        Self {
+            ctx: Arc::new(AdsHostContext {
+                governor: Arc::clone(&self.ctx.governor),
+                pool: self.ctx.pool,
+                module_dir: Some(dir_str),
+                allocations: Mutex::new(HashMap::new()),
+                logs: Mutex::new(VecDeque::new()),
+            }),
+        }
+    }
+
+    /// Returns the configured `module_dir`, if set.
+    #[must_use]
+    pub fn module_dir(&self) -> Option<&str> {
+        self.ctx.module_dir.as_deref()
+    }
+
     /// Builds the `#[repr(C)]` [`AdsHostApiV1`] vtable backed by `self`.
     ///
-    /// The returned `host_ctx` pointer remains valid as long as `self` (or a clone) is alive.
+    /// The returned `host_ctx` and `module_dir_utf8` pointers remain valid as long as `self`
+    /// (or a clone) is alive.
     #[must_use]
     pub fn v1_table(&self) -> AdsHostApiV1 {
+        let (module_dir_utf8, module_dir_len) = match self.ctx.module_dir.as_deref() {
+            Some(dir) if !dir.is_empty() => (dir.as_ptr().cast::<c_char>(), dir.len()),
+            Some(_) => (NonNull::<c_char>::dangling().as_ptr().cast_const(), 0),
+            None => (ptr::null(), 0),
+        };
         AdsHostApiV1 {
             abi_version: ADS_ABI_V1,
-            struct_size: u32::try_from(size_of::<AdsHostApiV1>()).unwrap_or(u32::MAX),
+            struct_size: ADS_HOST_API_V1_2_STRUCT_SIZE,
             host_ctx: Arc::as_ptr(&self.ctx).cast_mut().cast::<c_void>(),
             alloc: Some(host_alloc_trampoline),
             free: Some(host_free_trampoline),
             log: Some(host_log_trampoline),
+            module_dir_utf8,
+            module_dir_len,
         }
     }
 
@@ -1169,8 +1842,20 @@ unsafe fn read_ops_vtable<T: Copy>(
             min: min_size,
         });
     }
-    // SAFETY: `ops_size >= size_of::<T>()` was just verified.
-    Ok(unsafe { ptr::read_unaligned(ops_ptr.cast::<T>()) })
+    let mut out = MaybeUninit::<T>::zeroed();
+    // Never copy a partial v1.2 tail (`min_size < ops_size < size_of::<T>()`), which
+    // would populate `Option<unsafe extern "C" fn>` with a torn pointer.
+    let copy_bytes = if (ops_size as usize) >= size_of::<T>() {
+        size_of::<T>()
+    } else {
+        min_size as usize
+    };
+    // SAFETY: `ops_ptr` is readable for at least `ops_size` bytes (`>= min_size`), and
+    // `copy_bytes <= size_of::<T>()`, leaving any absent or partial trailing v1.2 fields zeroed (`None`).
+    unsafe {
+        ptr::copy_nonoverlapping(ops_ptr.cast::<u8>(), out.as_mut_ptr().cast::<u8>(), copy_bytes);
+        Ok(out.assume_init())
+    }
 }
 
 const fn require_op(present: bool, component: &'static str, min: u32) -> Result<(), PluginError> {
@@ -1426,6 +2111,268 @@ pub unsafe fn validate_plugin_descriptor_v1_1(
                 read_and_validate_exporter_ops(desc.ops).map(AdsPluginOpsV1::Exporter)
             }
         }
+    }
+}
+
+#[allow(unsafe_code)]
+unsafe fn read_and_validate_extractor_ops_v1_2(
+    ops_ptr: *const c_void,
+) -> Result<AdsExtractorOpsV1, PluginError> {
+    // SAFETY: Forwarded from `validate_plugin_descriptor_v1_2`.
+    let ops = unsafe {
+        read_ops_vtable::<AdsExtractorOpsV1>(
+            ops_ptr,
+            "ads_extractor_ops_v1_t",
+            ADS_EXTRACTOR_OPS_MIN_V1_STRUCT_SIZE,
+        )?
+    };
+    require_op(
+        ops.probe.is_some(),
+        "ads_extractor_ops_v1_t.probe",
+        ADS_EXTRACTOR_OPS_MIN_V1_STRUCT_SIZE,
+    )?;
+    if ops.struct_size >= ADS_EXTRACTOR_OPS_V1_2_STRUCT_SIZE {
+        for (present, component) in [
+            (
+                ops.get_capabilities.is_some(),
+                "ads_extractor_ops_v1_t.get_capabilities",
+            ),
+            (
+                ops.extract_stream_v2.is_some(),
+                "ads_extractor_ops_v1_t.extract_stream_v2",
+            ),
+        ] {
+            require_op(present, component, ADS_EXTRACTOR_OPS_V1_2_STRUCT_SIZE)?;
+        }
+    } else {
+        require_op(
+            ops.extract_stream.is_some(),
+            "ads_extractor_ops_v1_t.extract_stream",
+            ADS_EXTRACTOR_OPS_MIN_V1_STRUCT_SIZE,
+        )?;
+    }
+    Ok(ops)
+}
+
+#[allow(unsafe_code)]
+unsafe fn read_and_validate_exporter_ops_v1_2(
+    ops_ptr: *const c_void,
+) -> Result<AdsExporterOpsV1, PluginError> {
+    // SAFETY: Forwarded from `validate_plugin_descriptor_v1_2`.
+    let ops = unsafe {
+        read_ops_vtable::<AdsExporterOpsV1>(
+            ops_ptr,
+            "ads_exporter_ops_v1_t",
+            ADS_EXPORTER_OPS_MIN_V1_STRUCT_SIZE,
+        )?
+    };
+    for (present, component) in [
+        (
+            !ops.format_id_utf8.is_null(),
+            "ads_exporter_ops_v1_t.format_id_utf8",
+        ),
+        (
+            ops.finish_export.is_some(),
+            "ads_exporter_ops_v1_t.finish_export",
+        ),
+    ] {
+        require_op(present, component, ADS_EXPORTER_OPS_MIN_V1_STRUCT_SIZE)?;
+    }
+    if ops.struct_size >= ADS_EXPORTER_OPS_V1_2_STRUCT_SIZE {
+        for (present, component) in [
+            (
+                ops.begin_export_v2.is_some(),
+                "ads_exporter_ops_v1_t.begin_export_v2",
+            ),
+            (
+                ops.write_object_v2.is_some(),
+                "ads_exporter_ops_v1_t.write_object_v2",
+            ),
+            (
+                ops.write_finding_v2.is_some(),
+                "ads_exporter_ops_v1_t.write_finding_v2",
+            ),
+            (
+                ops.write_distinct_v2.is_some(),
+                "ads_exporter_ops_v1_t.write_distinct_v2",
+            ),
+            (
+                ops.abort_export.is_some(),
+                "ads_exporter_ops_v1_t.abort_export",
+            ),
+        ] {
+            require_op(present, component, ADS_EXPORTER_OPS_V1_2_STRUCT_SIZE)?;
+        }
+    } else {
+        for (present, component) in [
+            (
+                ops.begin_export.is_some(),
+                "ads_exporter_ops_v1_t.begin_export",
+            ),
+            (
+                ops.write_object.is_some(),
+                "ads_exporter_ops_v1_t.write_object",
+            ),
+            (
+                ops.write_finding.is_some(),
+                "ads_exporter_ops_v1_t.write_finding",
+            ),
+            (
+                ops.write_distinct.is_some(),
+                "ads_exporter_ops_v1_t.write_distinct",
+            ),
+        ] {
+            require_op(present, component, ADS_EXPORTER_OPS_MIN_V1_STRUCT_SIZE)?;
+        }
+    }
+    Ok(ops)
+}
+
+/// Validates an [`AdsPluginDescriptorV1`] for all 6 `ADS_ABI_V1` (v1.1 and additive v1.2) plugin roles.
+///
+/// Accepts both v1.1 ops tables (`struct_size >= ADS_*_OPS_MIN_V1_STRUCT_SIZE`) and v1.2 ops
+/// tables (`struct_size >= ADS_*_OPS_V1_2_STRUCT_SIZE`), validating v1.2 required callbacks when
+/// a v1.2 ops table is advertised.
+///
+/// # Safety
+///
+/// Same safety invariants as [`validate_plugin_descriptor_v1_1`].
+#[allow(unsafe_code)]
+pub unsafe fn validate_plugin_descriptor_v1_2(
+    desc: &AdsPluginDescriptorV1,
+    expected_kind: PluginKind,
+) -> Result<AdsPluginOpsV1, PluginError> {
+    validate_descriptor_header(desc, expected_kind)?;
+
+    // SAFETY: Caller guarantees `desc.ops` matches `expected_kind` when non-null.
+    unsafe {
+        match expected_kind {
+            PluginKind::Validator => {
+                read_and_validate_validator_ops(desc.ops).map(AdsPluginOpsV1::Validator)
+            }
+            PluginKind::Analyzer => {
+                read_and_validate_analyzer_ops(desc.ops).map(AdsPluginOpsV1::Analyzer)
+            }
+            PluginKind::Engine => {
+                read_and_validate_engine_ops(desc.ops).map(AdsPluginOpsV1::Engine)
+            }
+            PluginKind::Connector => {
+                read_and_validate_connector_ops(desc.ops).map(AdsPluginOpsV1::Connector)
+            }
+            PluginKind::Extractor => {
+                read_and_validate_extractor_ops_v1_2(desc.ops).map(AdsPluginOpsV1::Extractor)
+            }
+            PluginKind::Exporter => {
+                read_and_validate_exporter_ops_v1_2(desc.ops).map(AdsPluginOpsV1::Exporter)
+            }
+        }
+    }
+}
+
+#[allow(unsafe_code)]
+unsafe fn decode_c_utf8_required(ptr: *const c_char, len: usize) -> Result<String, i32> {
+    if len == 0 {
+        return Ok(String::new());
+    }
+    if ptr.is_null() {
+        return Err(ADS_ERR_INVALID_ARGUMENT);
+    }
+    // SAFETY: Caller guarantees `[ptr, ptr + len)` is valid for the duration of this call.
+    let bytes = unsafe { slice::from_raw_parts(ptr.cast::<u8>(), len) };
+    std::str::from_utf8(bytes)
+        .map(str::to_owned)
+        .map_err(|_| ADS_ERR_INVALID_ARGUMENT)
+}
+
+#[allow(unsafe_code)]
+unsafe fn decode_c_utf8_optional(ptr: *const c_char, len: usize) -> Result<Option<String>, i32> {
+    if ptr.is_null() {
+        return if len == 0 {
+            Ok(None)
+        } else {
+            Err(ADS_ERR_INVALID_ARGUMENT)
+        };
+    }
+    // SAFETY: Caller guarantees `[ptr, ptr + len)` is valid for the duration of this call.
+    let bytes = unsafe { slice::from_raw_parts(ptr.cast::<u8>(), len) };
+    std::str::from_utf8(bytes)
+        .map(|s| Some(s.to_owned()))
+        .map_err(|_| ADS_ERR_INVALID_ARGUMENT)
+}
+
+/// Decodes a C-ABI v1.2 [`AdsLocatorSegmentV1_2`] into a core [`LocatorSegment`], enforcing
+/// coordinate bounds (`DocumentPage` and `SpreadsheetCell` reject values `> u32::MAX` with
+/// [`ADS_ERR_INVALID_ARGUMENT`]) while preserving 64-bit/string `DbRecord` `row_locator` without
+/// truncation.
+///
+/// # Safety
+///
+/// All non-null UTF-8 string pointers in `seg` MUST be readable for their corresponding byte
+/// lengths for the duration of this call.
+#[allow(unsafe_code)]
+pub unsafe fn decode_locator_segment_v1_2(
+    seg: &AdsLocatorSegmentV1_2,
+) -> Result<LocatorSegment, i32> {
+    if seg.struct_size < ADS_LOCATOR_SEGMENT_V1_2_STRUCT_SIZE {
+        return Err(ADS_ERR_INVALID_STRUCT_SIZE);
+    }
+    match seg.kind {
+        ADS_LOCATOR_FILE_BYTE_RANGE => Ok(LocatorSegment::FileByteRange {
+            start: seg.start,
+            end: seg.end,
+        }),
+        ADS_LOCATOR_ARCHIVE_ENTRY => {
+            // SAFETY: Forwarded from function safety contract.
+            let path = unsafe { decode_c_utf8_required(seg.primary_utf8, seg.primary_len)? };
+            Ok(LocatorSegment::ArchiveEntry { path })
+        }
+        ADS_LOCATOR_DOCUMENT_PAGE => {
+            let page = u32::try_from(seg.page_or_row).map_err(|_| ADS_ERR_INVALID_ARGUMENT)?;
+            Ok(LocatorSegment::DocumentPage { page })
+        }
+        ADS_LOCATOR_SPREADSHEET_CELL => {
+            let row = u32::try_from(seg.page_or_row).map_err(|_| ADS_ERR_INVALID_ARGUMENT)?;
+            let col = u32::try_from(seg.col).map_err(|_| ADS_ERR_INVALID_ARGUMENT)?;
+            // SAFETY: Forwarded from function safety contract.
+            let sheet = unsafe { decode_c_utf8_required(seg.primary_utf8, seg.primary_len)? };
+            Ok(LocatorSegment::SpreadsheetCell { sheet, row, col })
+        }
+        ADS_LOCATOR_DB_CELL => {
+            // SAFETY: Forwarded from function safety contract.
+            let table = unsafe { decode_c_utf8_required(seg.primary_utf8, seg.primary_len)? };
+            // SAFETY: Forwarded from function safety contract.
+            let column = unsafe { decode_c_utf8_required(seg.secondary_utf8, seg.secondary_len)? };
+            Ok(LocatorSegment::DbCell {
+                table,
+                pk_hash: seg.pk_hash,
+                column,
+            })
+        }
+        ADS_LOCATOR_JSON_PATH => {
+            // SAFETY: Forwarded from function safety contract.
+            let path = unsafe { decode_c_utf8_required(seg.primary_utf8, seg.primary_len)? };
+            Ok(LocatorSegment::JsonPath { path })
+        }
+        ADS_LOCATOR_DB_RECORD => {
+            // SAFETY: Forwarded from function safety contract.
+            let schema = unsafe { decode_c_utf8_optional(seg.schema_utf8, seg.schema_len)? };
+            // SAFETY: Forwarded from function safety contract.
+            let table = unsafe { decode_c_utf8_required(seg.primary_utf8, seg.primary_len)? };
+            // SAFETY: Forwarded from function safety contract.
+            let row_locator =
+                unsafe { decode_c_utf8_required(seg.secondary_utf8, seg.secondary_len)? };
+            // SAFETY: Forwarded from function safety contract.
+            let column = unsafe { decode_c_utf8_required(seg.column_utf8, seg.column_len)? };
+            let byte_range = (seg.has_byte_range != 0).then_some((seg.start, seg.end));
+            Ok(LocatorSegment::DbRecord {
+                schema,
+                table,
+                row_locator,
+                column,
+                byte_range,
+            })
+        }
+        _ => Err(ADS_ERR_INVALID_ARGUMENT),
     }
 }
 

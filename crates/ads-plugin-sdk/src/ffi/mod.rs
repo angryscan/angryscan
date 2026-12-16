@@ -11,7 +11,7 @@ pub mod extractor;
 pub mod validator;
 
 use std::ffi::{c_char, c_void};
-use std::mem::size_of;
+use std::mem::{MaybeUninit, size_of};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{self, NonNull};
 use std::slice;
@@ -20,9 +20,10 @@ use std::str;
 use ads_plugin::native_abi::{
     ADS_ABI_V1, ADS_LOCATOR_ARCHIVE_ENTRY, ADS_LOCATOR_DB_CELL, ADS_LOCATOR_DB_RECORD,
     ADS_LOCATOR_DOCUMENT_PAGE, ADS_LOCATOR_FILE_BYTE_RANGE, ADS_LOCATOR_JSON_PATH,
-    ADS_LOCATOR_SPREADSHEET_CELL, ADS_PLUGIN_MIN_V1_STRUCT_SIZE, AdsAnalyzerOpsV1,
-    AdsConnectorOpsV1, AdsEngineOpsV1, AdsExporterOpsV1, AdsExtractorOpsV1, AdsHostApiV1,
-    AdsLocatorSegmentV1, AdsPluginDescriptorV1, AdsValidatorOpsV1,
+    ADS_LOCATOR_SEGMENT_V1_2_STRUCT_SIZE, ADS_LOCATOR_SPREADSHEET_CELL,
+    ADS_PLUGIN_MIN_V1_STRUCT_SIZE, AdsAnalyzerOpsV1, AdsConnectorOpsV1, AdsEngineOpsV1,
+    AdsExporterOpsV1, AdsExtractorOpsV1, AdsHostApiV1, AdsLocatorSegmentV1, AdsLocatorSegmentV1_2,
+    AdsPluginDescriptorV1, AdsValidatorOpsV1,
 };
 
 use crate::error::{
@@ -100,6 +101,34 @@ pub(super) unsafe fn read_sized_struct<'a, T>(ptr: *const T) -> Result<&'a T, i3
 pub(super) unsafe fn copy_sized_struct<T: Copy>(ptr: *const T) -> Result<T, i32> {
     // SAFETY: Forwarded from `read_sized_struct` safety contract.
     Ok(*unsafe { read_sized_struct(ptr)? })
+}
+
+#[allow(unsafe_code)]
+pub(super) unsafe fn copy_extensible_struct<T: Copy>(
+    ptr: *const T,
+    min_size: u32,
+) -> Result<T, i32> {
+    if ptr.is_null() {
+        return Err(ADS_ERR_INVALID_ARGUMENT);
+    }
+    // SAFETY: Caller guarantees `ptr` points to a readable 4-byte `struct_size` header at offset 0.
+    let struct_size = unsafe { ptr::read_unaligned(ptr.cast::<u32>()) };
+    if struct_size < min_size {
+        return Err(ADS_ERR_INVALID_STRUCT_SIZE);
+    }
+    let mut out = MaybeUninit::<T>::zeroed();
+    // Never copy a partial v1.2 tail (`min_size < struct_size < size_of::<T>()`), which
+    // would populate `Option<unsafe extern "C" fn>` or pointer fields with torn bytes.
+    let copy_bytes = if (struct_size as usize) >= size_of::<T>() {
+        size_of::<T>()
+    } else {
+        min_size as usize
+    };
+    // SAFETY: `ptr` is valid for at least `struct_size` bytes (`>= min_size`) and `copy_bytes <= size_of::<T>()`.
+    unsafe {
+        ptr::copy_nonoverlapping(ptr.cast::<u8>(), out.as_mut_ptr().cast::<u8>(), copy_bytes);
+        Ok(out.assume_init())
+    }
 }
 
 #[allow(unsafe_code)]
@@ -208,6 +237,83 @@ pub(super) const fn segment_to_c(seg: LocatorSegment<'_>) -> AdsLocatorSegmentV1
             (out.primary_utf8, out.primary_len) = str_to_c(sheet);
             out.page_or_row = row;
             out.col = col;
+        }
+        LocatorSegment::DbCell {
+            table,
+            pk_hash,
+            column,
+        } => {
+            out.kind = ADS_LOCATOR_DB_CELL;
+            (out.primary_utf8, out.primary_len) = str_to_c(table);
+            out.pk_hash = pk_hash;
+            (out.secondary_utf8, out.secondary_len) = str_to_c(column);
+        }
+        LocatorSegment::JsonPath { path } => {
+            out.kind = ADS_LOCATOR_JSON_PATH;
+            (out.primary_utf8, out.primary_len) = str_to_c(path);
+        }
+        LocatorSegment::DbRecord {
+            schema,
+            table,
+            row_locator,
+            column,
+            byte_range,
+        } => {
+            out.kind = ADS_LOCATOR_DB_RECORD;
+            (out.schema_utf8, out.schema_len) = opt_str_to_c(schema);
+            (out.primary_utf8, out.primary_len) = str_to_c(table);
+            (out.secondary_utf8, out.secondary_len) = str_to_c(row_locator);
+            (out.column_utf8, out.column_len) = str_to_c(column);
+            if let Some((start, end)) = byte_range {
+                out.has_byte_range = 1;
+                out.start = start;
+                out.end = end;
+            }
+        }
+    }
+    out
+}
+
+pub(super) const fn segment_to_c_v1_2(seg: LocatorSegment<'_>) -> AdsLocatorSegmentV1_2 {
+    let mut out = AdsLocatorSegmentV1_2 {
+        struct_size: ADS_LOCATOR_SEGMENT_V1_2_STRUCT_SIZE,
+        kind: 0,
+        page_or_row: 0,
+        col: 0,
+        has_byte_range: 0,
+        reserved: [0; 7],
+        start: 0,
+        end: 0,
+        primary_utf8: ptr::null(),
+        primary_len: 0,
+        secondary_utf8: ptr::null(),
+        secondary_len: 0,
+        schema_utf8: ptr::null(),
+        schema_len: 0,
+        column_utf8: ptr::null(),
+        column_len: 0,
+        pk_hash: [0; 16],
+    };
+    match seg {
+        LocatorSegment::FileByteRange { start, end } => {
+            out.kind = ADS_LOCATOR_FILE_BYTE_RANGE;
+            out.has_byte_range = 1;
+            out.start = start;
+            out.end = end;
+        }
+        LocatorSegment::ArchiveEntry { path } => {
+            out.kind = ADS_LOCATOR_ARCHIVE_ENTRY;
+            (out.primary_utf8, out.primary_len) = str_to_c(path);
+        }
+        LocatorSegment::DocumentPage { page } => {
+            out.kind = ADS_LOCATOR_DOCUMENT_PAGE;
+            out.page_or_row = page as u64;
+        }
+        LocatorSegment::SpreadsheetCell { sheet, row, col } => {
+            out.kind = ADS_LOCATOR_SPREADSHEET_CELL;
+            (out.primary_utf8, out.primary_len) = str_to_c(sheet);
+            out.page_or_row = row as u64;
+            out.col = col as u64;
         }
         LocatorSegment::DbCell {
             table,
@@ -413,4 +519,88 @@ pub unsafe extern "C" fn plugin_shutdown_trampoline<T: 'static>(state: *mut c_vo
         // SAFETY: `state` was created by `Box::into_raw` in `plugin_init_trampoline::<T>`.
         drop(unsafe { Box::from_raw(state.cast::<T>()) });
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    use core::ffi::c_void;
+    use core::mem::size_of;
+    use core::ptr;
+
+    use ads_plugin::native_abi::{
+        ADS_EXPORT_SINK_MIN_V1_1_STRUCT_SIZE, ADS_EXTRACTOR_SINK_MIN_V1_1_STRUCT_SIZE,
+        AdsExportSinkV1, AdsExtractorSinkV1,
+    };
+
+    use super::copy_extensible_struct;
+
+    #[test]
+    fn copy_extensible_struct_intermediate_size_zeroes_v12_tail() {
+        let mut extractor_sink = AdsExtractorSinkV1 {
+            struct_size: ADS_EXTRACTOR_SINK_MIN_V1_1_STRUCT_SIZE + 4,
+            reserved: 0,
+            sink_ctx: ptr::null_mut(),
+            emit_chunk: None,
+            push_locator: None,
+            pop_locator: None,
+            open_child_stream: None,
+            emit_record_batch: None,
+            escalate: None,
+            check_cancelled: None,
+            emit_chunk_v2: None,
+            push_locator_v2: None,
+            open_child_stream_v2: None,
+            emit_record_batch_v2: None,
+            emit_progress: None,
+            skip: None,
+        };
+        let extractor_v11_end = ADS_EXTRACTOR_SINK_MIN_V1_1_STRUCT_SIZE as usize;
+        #[allow(unsafe_code)]
+        let extractor_bytes = unsafe {
+            core::slice::from_raw_parts_mut(
+                (&raw mut extractor_sink).cast::<u8>(),
+                size_of::<AdsExtractorSinkV1>(),
+            )
+        };
+        extractor_bytes[extractor_v11_end..extractor_v11_end + 4].fill(0xAA);
+        #[allow(unsafe_code)]
+        let copied_extractor = unsafe {
+            copy_extensible_struct(
+                &raw const extractor_sink,
+                ADS_EXTRACTOR_SINK_MIN_V1_1_STRUCT_SIZE,
+            )
+        }
+        .expect("intermediate extractor sink size should succeed");
+        assert!(
+            copied_extractor.emit_chunk_v2.is_none(),
+            "partial v1.2 extractor sink tail pointer must remain None"
+        );
+
+        let mut export_sink = AdsExportSinkV1 {
+            struct_size: ADS_EXPORT_SINK_MIN_V1_1_STRUCT_SIZE + 4,
+            reserved: 0,
+            sink_ctx: ptr::NonNull::<c_void>::dangling().as_ptr(),
+            write: None,
+            flush: None,
+            check_cancelled: None,
+        };
+        let export_v11_end = ADS_EXPORT_SINK_MIN_V1_1_STRUCT_SIZE as usize;
+        #[allow(unsafe_code)]
+        let export_bytes = unsafe {
+            core::slice::from_raw_parts_mut(
+                (&raw mut export_sink).cast::<u8>(),
+                size_of::<AdsExportSinkV1>(),
+            )
+        };
+        export_bytes[export_v11_end..export_v11_end + 4].fill(0xAA);
+        #[allow(unsafe_code)]
+        let copied_export = unsafe {
+            copy_extensible_struct(&raw const export_sink, ADS_EXPORT_SINK_MIN_V1_1_STRUCT_SIZE)
+        }
+        .expect("intermediate export sink size should succeed");
+        assert!(
+            copied_export.check_cancelled.is_none(),
+            "partial v1.2 export sink tail pointer must remain None"
+        );
+    }
 }

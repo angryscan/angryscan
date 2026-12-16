@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ads_plugin::{
-    ConfigSchema, PluginAbi, PluginError, PluginKind, PluginLocales, PluginManifest, UiWidget,
+    ConfigSchema, ExtractorManifestMetadata, PluginAbi, PluginError, PluginIsolation, PluginKind,
+    PluginLocales, PluginManifest, UiWidget,
 };
 use semver::Version;
 
@@ -593,4 +594,82 @@ type = "string"
         )),
         Err(PluginError::InvalidConfigSchema(_))
     ));
+}
+
+#[test]
+fn manifest_validates_isolation_and_extractor_metadata() {
+    let host_v1 = Version::new(1, 0, 0);
+
+    let pdfium_toml = r#"
+id = "ads-extractor-pdfium"
+version = "1.0.0"
+kind = "extractor"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=1.0.0, <2.0.0"
+capabilities = ["pdf", "reveal"]
+isolation = "out-of-process"
+
+[extractor]
+format_name = "pdf"
+additional_formats = ["pdfa"]
+supported_formats = ["pdf", "pdfa"]
+extensions = ["pdf"]
+mime_types = ["application/pdf"]
+priority = 90
+is_container = false
+supports_fast_scan = true
+supports_structured_records = false
+supports_random_access_striping = false
+requires_random_access = true
+supports_reveal_resolve = true
+"#;
+    let parsed = PluginManifest::from_toml_str(pdfium_toml, &host_v1)
+        .expect("valid v1.2 extractor manifest must pass");
+    assert_eq!(parsed.isolation, PluginIsolation::OutOfProcess);
+    let expected_meta = ExtractorManifestMetadata {
+        format_name: String::from("pdf"),
+        additional_formats: vec![String::from("pdfa")],
+        supported_formats: vec![String::from("pdf"), String::from("pdfa")],
+        extensions: vec![String::from("pdf")],
+        mime_types: vec![String::from("application/pdf")],
+        priority: Some(90),
+        is_container: false,
+        supports_fast_scan: true,
+        supports_structured_records: false,
+        supports_random_access_striping: false,
+        requires_random_access: true,
+        supports_reveal_resolve: true,
+    };
+    assert_eq!(parsed.extractor, Some(expected_meta));
+
+    // Omitting isolation and [extractor] preserves backwards-compatible defaults.
+    let minimal_toml = r#"
+id = "simple-validator"
+version = "1.0.0"
+kind = "validator"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=1.0.0"
+capabilities = ["custom"]
+"#;
+    let minimal = PluginManifest::from_toml_str(minimal_toml, &host_v1)
+        .expect("minimal manifest without isolation/[extractor] must pass");
+    assert_eq!(minimal.isolation, PluginIsolation::Auto);
+    assert_eq!(minimal.extractor, None);
+
+    // Invalid isolation must be rejected by module.schema.json & parser.
+    let bad_isolation_toml = r#"
+id = "bad-isolation"
+version = "1.0.0"
+kind = "extractor"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=1.0.0"
+capabilities = ["pdf"]
+isolation = "in-process-unsafe"
+"#;
+    let err = PluginManifest::from_toml_str(bad_isolation_toml, &host_v1)
+        .expect_err("invalid isolation must be rejected");
+    assert!(matches!(err, PluginError::InvalidManifest(_)));
 }

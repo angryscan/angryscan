@@ -68,6 +68,17 @@
     "description": {
       "type": "string"
     },
+    "isolation": {
+      "type": "string",
+      "enum": [
+        "auto",
+        "out-of-process"
+      ],
+      "description": "Execution isolation preference for native-c-abi modules."
+    },
+    "extractor": {
+      "$ref": "#/$defs/extractorMetadata"
+    },
     "config_schema": {
       "$ref": "#/$defs/uiConfigSchema"
     }
@@ -88,6 +99,74 @@
     }
   },
   "$defs": {
+    "extractorMetadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "format_name"
+      ],
+      "properties": {
+        "format_name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "additional_formats": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "supported_formats": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "extensions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "mime_types": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "priority": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "is_container": {
+          "type": "boolean"
+        },
+        "supports_fast_scan": {
+          "type": "boolean"
+        },
+        "supports_structured_records": {
+          "type": "boolean"
+        },
+        "supports_random_access_striping": {
+          "type": "boolean"
+        },
+        "requires_random_access": {
+          "type": "boolean"
+        },
+        "supports_reveal_resolve": {
+          "type": "boolean"
+        }
+      }
+    },
     "uiWidgetKind": {
       "type": "string",
       "enum": [

@@ -74,3 +74,68 @@ fn wit_contract_v1_1_0_validates_and_exposes_expected_interfaces_and_worlds() {
         Err(err) => panic!("invoke wasm-tools component wit: {err:?}"),
     }
 }
+
+const REQUIRED_WIT_V1_2_FRAGMENTS: &[&str] = &[
+    "package ads:plugin@1.2.0;",
+    "record extractor-capabilities",
+    "requires-random-access: bool",
+    "supports-reveal-resolve: bool",
+    "record extract-context",
+    "variant offset-map",
+    "variant extract-outcome",
+    "record progress-info",
+    "record resolved-locator-text",
+    "child-open(",
+    "child-chunk(",
+    "child-finish(",
+    "child-abort(",
+    "total-len: func(source-id: u64) -> option<u64>;",
+    "is-random-access: func(source-id: u64) -> bool;",
+    "capabilities: func() -> result<extractor-capabilities, plugin-error>;",
+    "open-stream: func(source-id: u64, ctx: extract-context) -> result<u64, plugin-error>;",
+    "resolve-locator-text: func(source-id: u64, segments: list<locator-segment-dto>) -> result<option<resolved-locator-text>, plugin-error>;",
+    "resolve-archive-entry: func(source-id: u64, entry-path: string) -> result<option<u64>, plugin-error>;",
+    "world validator-plugin",
+    "world analyzer-plugin",
+    "world extractor-plugin {",
+];
+
+#[test]
+fn wit_contract_v1_2_0_validates_and_exposes_expected_interfaces_and_worlds() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let wit_dir = manifest_dir.join("../../spec/wit-v1_2");
+
+    let raw_wit =
+        std::fs::read_to_string(wit_dir.join("ads-plugin.wit")).expect("read v1.2 ads-plugin.wit");
+
+    for fragment in REQUIRED_WIT_V1_2_FRAGMENTS {
+        assert!(
+            raw_wit.contains(fragment),
+            "missing v1.2 WIT fragment: {fragment}"
+        );
+    }
+
+    match Command::new("wasm-tools")
+        .args(["component", "wit"])
+        .arg(&wit_dir)
+        .output()
+    {
+        Ok(output) => {
+            assert!(
+                output.status.success(),
+                "wasm-tools component wit v1.2 failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let resolved = String::from_utf8(output.stdout).expect("valid utf8 wit output");
+            for fragment in REQUIRED_WIT_V1_2_FRAGMENTS {
+                assert!(
+                    resolved.contains(fragment),
+                    "missing resolved v1.2 WIT fragment: {fragment}"
+                );
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => panic!("invoke wasm-tools component wit v1.2: {err:?}"),
+    }
+}

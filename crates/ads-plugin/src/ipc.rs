@@ -3,8 +3,8 @@
 
 use std::time::Duration;
 
-use crate::error::IpcFault;
-use crate::manifest::PluginAbi;
+use crate::error::{IpcFault, PluginError};
+use crate::manifest::{PluginAbi, PluginIsolation};
 
 /// Fixed size of the SHM ring frame header in bytes.
 pub const SHM_FRAME_HEADER_LEN: usize = 24;
@@ -50,6 +50,94 @@ pub const fn select_execution_mode(abi: PluginAbi, trust: NativeTrustOrigin) -> 
                 ExecutionMode::NativeInProcess
             }
             NativeTrustOrigin::Untrusted => ExecutionMode::NativeOutOfProcess,
+        },
+    }
+}
+
+/// Isolation override policy configured by an administrator or runtime profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum IsolationPolicy {
+    /// Follow the module manifest's `isolation` field and trust origin.
+    #[default]
+    Auto,
+    /// Force out-of-process execution for native modules.
+    OutOfProcess,
+    /// Request in-process execution (strictly forbidden for `Untrusted` modules).
+    InProcess,
+}
+
+/// Combined manifest isolation preference and optional runtime override policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct ExecutionPolicy {
+    /// Isolation preference from `manifest.toml`.
+    pub manifest_isolation: PluginIsolation,
+    /// Optional runtime/admin override (`state.toml`).
+    pub override_isolation: Option<IsolationPolicy>,
+}
+
+impl ExecutionPolicy {
+    /// Default automatic execution policy.
+    #[must_use]
+    pub const fn auto() -> Self {
+        Self {
+            manifest_isolation: PluginIsolation::Auto,
+            override_isolation: None,
+        }
+    }
+
+    /// Creates an [`ExecutionPolicy`] from a manifest's [`PluginIsolation`] without overrides.
+    #[must_use]
+    pub const fn from_manifest(manifest_isolation: PluginIsolation) -> Self {
+        Self {
+            manifest_isolation,
+            override_isolation: None,
+        }
+    }
+
+    /// Creates an [`ExecutionPolicy`] combining manifest isolation with an override.
+    #[must_use]
+    pub const fn with_override(
+        manifest_isolation: PluginIsolation,
+        override_isolation: Option<IsolationPolicy>,
+    ) -> Self {
+        Self {
+            manifest_isolation,
+            override_isolation,
+        }
+    }
+}
+
+/// Determines the [`ExecutionMode`] for a module given its ABI, trust origin, and [`ExecutionPolicy`].
+///
+/// `Untrusted` native modules ALWAYS run in [`ExecutionMode::NativeOutOfProcess`]; attempting to
+/// downgrade an `Untrusted` module via [`IsolationPolicy::InProcess`] returns
+/// [`PluginError::IsolationPolicyViolation`].
+pub fn select_execution_mode_with_policy(
+    abi: PluginAbi,
+    trust: NativeTrustOrigin,
+    policy: ExecutionPolicy,
+) -> Result<ExecutionMode, PluginError> {
+    match abi {
+        PluginAbi::WasmWit => Ok(ExecutionMode::WasmSandbox),
+        PluginAbi::NativeCAbi => match trust {
+            NativeTrustOrigin::Untrusted => {
+                if policy.override_isolation == Some(IsolationPolicy::InProcess) {
+                    return Err(PluginError::IsolationPolicyViolation(String::from(
+                        "untrusted native plugin cannot be downgraded to in-process execution",
+                    )));
+                }
+                Ok(ExecutionMode::NativeOutOfProcess)
+            }
+            NativeTrustOrigin::OfficialRelease | NativeTrustOrigin::AdminKey => {
+                match policy.override_isolation {
+                    Some(IsolationPolicy::OutOfProcess) => Ok(ExecutionMode::NativeOutOfProcess),
+                    Some(IsolationPolicy::InProcess) => Ok(ExecutionMode::NativeInProcess),
+                    Some(IsolationPolicy::Auto) | None => match policy.manifest_isolation {
+                        PluginIsolation::OutOfProcess => Ok(ExecutionMode::NativeOutOfProcess),
+                        PluginIsolation::Auto => Ok(ExecutionMode::NativeInProcess),
+                    },
+                }
+            }
         },
     }
 }
