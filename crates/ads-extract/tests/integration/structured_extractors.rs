@@ -1961,3 +1961,480 @@ fn gate4_minors_f6_f7_f9_f10_regressions() {
         "expected unclosed <textarea> value to flush in finish()"
     );
 }
+
+fn encode_utf16(s: &str, big_endian: bool, with_bom: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len().saturating_mul(2) + 2);
+    if with_bom {
+        out.extend_from_slice(if big_endian { &[0xFE, 0xFF] } else { &[0xFF, 0xFE] });
+    }
+    for u in s.encode_utf16() {
+        out.extend_from_slice(&if big_endian { u.to_be_bytes() } else { u.to_le_bytes() });
+    }
+    out
+}
+
+#[allow(clippy::too_many_lines)]
+#[test]
+fn utf16le_and_utf16be_json_and_jsonl_probe_extract_and_fast_scan() {
+    let registry = ExtractorRegistry::with_builtin_extractors();
+    let ctx = ExtractContext::new(tight_governor());
+    let json_text = r#"{"email":"alice@example.com","password":"S3cr3tPass!"}"#;
+
+    for (big_endian, with_bom, expected_enc) in [
+        (false, true, "UTF-16LE"),
+        (false, false, "UTF-16LE"),
+        (true, true, "UTF-16BE"),
+        (true, false, "UTF-16BE"),
+    ] {
+        let bytes = encode_utf16(json_text, big_endian, with_bom);
+        let probe = ProbeInfo::new(&bytes[..bytes.len().min(8192)]);
+        assert_eq!(
+            JsonExtractor::new().probe(&probe),
+            ProbeMatch::Magic,
+            "JSON probe failed for {expected_enc} bom={with_bom}"
+        );
+        assert_eq!(
+            registry.escalation_chain(&probe)[0].capabilities.id,
+            "builtin.json"
+        );
+
+        // RandomAccess
+        let mut sink = CapturingSink::default();
+        let mut input = ExtractInput::from_slice(&bytes);
+        let outcome = JsonExtractor::new()
+            .extract(
+                &mut input,
+                &ctx,
+                &mut ads_extract::AttemptEmitter::new(&mut sink, None),
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                ExtractOutcome::Completed {
+                    estimated: false,
+                    encoding: Some(ref enc),
+                } if enc.eq_ignore_ascii_case(expected_enc)
+            ),
+            "unexpected outcome for {expected_enc} bom={with_bom}: {outcome:?}"
+        );
+        let (emails, passes, _, _) = scan_records_for_email_and_password(&sink.records);
+        assert_eq!((emails, passes), (1, 1));
+        assert!(sink.records.iter().flatten().any(|f| {
+            f.locator_segments.contains(&LocatorSegment::JsonPath {
+                path: String::from("$.email"),
+            })
+        }));
+
+        // Sequential
+        let mut cursor = io::Cursor::new(bytes.as_slice());
+        let mut input = ExtractInput::from_sequential(&mut cursor, None);
+        let mut sink = CapturingSink::default();
+        let outcome = JsonExtractor::new()
+            .extract(
+                &mut input,
+                &ctx,
+                &mut ads_extract::AttemptEmitter::new(&mut sink, None),
+            )
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            ExtractOutcome::Completed {
+                estimated: false,
+                encoding: Some(ref enc),
+            } if enc.eq_ignore_ascii_case(expected_enc)
+        ));
+        let (emails, passes, _, _) = scan_records_for_email_and_password(&sink.records);
+        assert_eq!((emails, passes), (1, 1));
+    }
+
+    // UTF-16LE / UTF-16BE JSONL (Sequential + RandomAccess + FastScan)
+    let mut jsonl_lines = String::new();
+    for i in 0..80 {
+        let _ = writeln!(
+            jsonl_lines,
+            r#"{{"email":"u{i}@example.com","password":"SecretPass!{i}","pad":"{}"}}"#,
+            "p".repeat(64)
+        );
+    }
+    for (big_endian, with_bom, expected_enc) in [
+        (false, true, "UTF-16LE"),
+        (false, false, "UTF-16LE"),
+        (true, true, "UTF-16BE"),
+    ] {
+        let bytes = encode_utf16(&jsonl_lines, big_endian, with_bom);
+        let probe = ProbeInfo::new(&bytes[..bytes.len().min(8192)])
+            .with_total_len(bytes.len() as u64);
+        assert_eq!(
+            JsonExtractor::new().probe(&probe),
+            ProbeMatch::Magic,
+            "JSONL probe failed for {expected_enc} bom={with_bom}"
+        );
+
+        // Full Sequential
+        let mut cursor = io::Cursor::new(bytes.as_slice());
+        let mut input = ExtractInput::from_sequential(&mut cursor, None);
+        let mut sink = CapturingSink::default();
+        let outcome = JsonExtractor::new()
+            .extract(
+                &mut input,
+                &ctx,
+                &mut ads_extract::AttemptEmitter::new(&mut sink, None),
+            )
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            ExtractOutcome::Completed {
+                estimated: false,
+                encoding: Some(ref enc),
+            } if enc.eq_ignore_ascii_case(expected_enc)
+        ));
+        assert_eq!(sink.records.len(), 80);
+        let bom_len = if with_bom { 2u64 } else { 0u64 };
+        assert!(sink.records[0][0].locator_segments.iter().any(|seg| {
+            matches!(seg, LocatorSegment::FileByteRange { start, end } if *start == bom_len && *end > *start)
+        }));
+        assert!(sink.records[0][0].locator_segments.contains(&LocatorSegment::JsonPath {
+            path: String::from("$[0].email"),
+        }));
+
+        // RandomAccess FastScan
+        let fast_ctx = ExtractContext::new(tight_governor()).with_read_plan(ReadPlan::FastScan {
+            seed: 7,
+            num_windows: 2,
+            window_size: 1024,
+        });
+        let mut sink = CapturingSink::default();
+        let mut input = ExtractInput::from_slice(&bytes);
+        let outcome = JsonExtractor::new()
+            .extract(
+                &mut input,
+                &fast_ctx,
+                &mut ads_extract::AttemptEmitter::new(&mut sink, None),
+            )
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            ExtractOutcome::Completed {
+                estimated: true,
+                encoding: Some(ref enc),
+            } if enc.eq_ignore_ascii_case(expected_enc)
+        ));
+        assert_ne!(sink.records.len(), 0);
+        assert!(sink.records.len() < 80);
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+#[test]
+fn nested_keyless_arrays_group_rows_into_record_batches_while_root_1d_array_stays_text_chunks() {
+    let ctx = ExtractContext::new(tight_governor());
+    let mut email_scoring = make_scoring(-2.0, 0.5, 1.0, 0, 0);
+    email_scoring.full_cell_llr = 2.0;
+
+    let mut pass_scoring = make_scoring(-3.5, 0.5, 1.0, 0, 0);
+    pass_scoring.full_cell_llr = 1.5;
+    pass_scoring
+        .peer_detector_weights
+        .insert("pii.email".to_owned(), 2.0);
+
+    let dets = [
+        DetSpec {
+            key: "pii.email",
+            category: "pii",
+            jurisdiction: "global",
+            pattern: r"[a-zA-Z0-9._%+-]{2,20}@[a-zA-Z0-9.-]{2,20}\.[a-zA-Z]{2,6}",
+            boundary: BoundaryRule::symmetric(BoundarySpec::WordAscii),
+            normalizer: Normalizer::Raw,
+            validators: vec![],
+            recognizer: RecognizerSpec::Regex,
+            scoring: email_scoring,
+        },
+        DetSpec {
+            key: "auth.password",
+            category: "secret",
+            jurisdiction: "global",
+            pattern: r#"[^\s"':;<>]{6,64}"#,
+            boundary: BoundaryRule::default(),
+            normalizer: Normalizer::Raw,
+            validators: vec![],
+            recognizer: RecognizerSpec::CellValueOnly,
+            scoring: pass_scoring,
+        },
+    ];
+    let (container, trust) = build_pack_bytes(&dets);
+    let pack = Arc::new(Pack::from_bytes(&container, &trust, &PackLoadLimits::default()).unwrap());
+    let engine = RustEngine::new();
+    let plan = engine.compile_pack(pack, &BTreeSet::new()).unwrap();
+    let mut scratch = engine.new_scratch(&plan, ScratchBudget::default()).unwrap();
+
+    let count_cell_hits = |records: &[Vec<OwnedRecordField>], scratch: &mut _| -> (usize, usize) {
+        let mut emails = 0usize;
+        let mut passes = 0usize;
+        for batch in records {
+            let borrowed: Vec<RecordField<'_>> =
+                batch.iter().map(OwnedRecordField::as_detect_field).collect();
+            let out = scan_record(&plan, scratch, &borrowed, None).unwrap();
+            for f in out.findings {
+                if f.detector_key == "pii.email" {
+                    emails += 1;
+                } else if f.detector_key == "auth.password" {
+                    passes += 1;
+                }
+            }
+        }
+        (emails, passes)
+    };
+
+    // 1. Root 2D array [[...], [...]] -> row-by-row RecordBatch with name = ""
+    let arr_2d = br#"[["alice@example.com","S3cr3tPass!"],["bob@example.org","Hunter2Pass!"]]"#;
+    let mut sink = CapturingSink::default();
+    let mut input = ExtractInput::from_slice(arr_2d);
+    JsonExtractor::new()
+        .extract(
+            &mut input,
+            &ctx,
+            &mut ads_extract::AttemptEmitter::new(&mut sink, None),
+        )
+        .unwrap();
+    assert_eq!(sink.records.len(), 2, "expected 2 row RecordBatches for [[...]]");
+    assert_eq!(sink.chunks.len(), 0);
+    assert_eq!(sink.records[0].len(), 2);
+    assert!(sink.records[0].iter().all(|f| f.name.is_empty()));
+    assert!(sink.records[0][0].locator_segments.contains(&LocatorSegment::JsonPath {
+        path: String::from("$[0][0]"),
+    }));
+    assert!(sink.records[1][1].locator_segments.contains(&LocatorSegment::JsonPath {
+        path: String::from("$[1][1]"),
+    }));
+    assert_eq!(count_cell_hits(&sink.records, &mut scratch), (2, 2));
+
+    // 2. Object-wrapped 2D array {"rows": [[...], [...]]} -> row-by-row RecordBatch with name = ""
+    let obj_2d =
+        br#"{"rows":[["alice@example.com","S3cr3tPass!"],["bob@example.org","Hunter2Pass!"]]}"#;
+    let mut sink = CapturingSink::default();
+    let mut input = ExtractInput::from_slice(obj_2d);
+    JsonExtractor::new()
+        .extract(
+            &mut input,
+            &ctx,
+            &mut ads_extract::AttemptEmitter::new(&mut sink, None),
+        )
+        .unwrap();
+    assert_eq!(sink.records.len(), 2, "expected 2 row RecordBatches for rows:[[...]]");
+    assert!(sink.records[0].iter().all(|f| f.name.is_empty()));
+    assert!(sink.records[0][0].locator_segments.contains(&LocatorSegment::JsonPath {
+        path: String::from("$.rows[0][0]"),
+    }));
+    assert_eq!(count_cell_hits(&sink.records, &mut scratch), (2, 2));
+
+    // 3. JSONL top-level arrays ["...", "..."]\n["...", "..."]\n -> row RecordBatch with name = ""
+    let jsonl_rows =
+        b"[\"alice@example.com\",\"S3cr3tPass!\"]\n[\"bob@example.org\",\"Hunter2Pass!\"]\n";
+    let mut sink = CapturingSink::default();
+    let mut input = ExtractInput::from_slice(jsonl_rows);
+    JsonExtractor::new()
+        .extract(
+            &mut input,
+            &ctx,
+            &mut ads_extract::AttemptEmitter::new(&mut sink, None),
+        )
+        .unwrap();
+    assert_eq!(sink.records.len(), 2, "expected 2 row RecordBatches for JSONL [...]");
+    assert!(sink.records[0].iter().all(|f| f.name.is_empty()));
+    assert!(sink.records[1][1].locator_segments.contains(&LocatorSegment::JsonPath {
+        path: String::from("$[1][1]"),
+    }));
+    assert_eq!(count_cell_hits(&sink.records, &mut scratch), (2, 2));
+
+    // 4. Flat 1D root array ["p1", "p2"] must remain isolated TextChunks (is_cell = false)
+    let flat_1d = br#"["alice@example.com","S3cr3tPass!"]"#;
+    let mut sink = CapturingSink::default();
+    let mut input = ExtractInput::from_slice(flat_1d);
+    JsonExtractor::new()
+        .extract(
+            &mut input,
+            &ctx,
+            &mut ads_extract::AttemptEmitter::new(&mut sink, None),
+        )
+        .unwrap();
+    assert!(
+        sink.records.is_empty(),
+        "flat 1D root array must NOT emit RecordBatch: {:?}",
+        sink.records
+    );
+    assert_eq!(sink.chunks.len(), 2);
+    for (chunk_text, _, _, _) in &sink.chunks {
+        let out = scan_text(&plan, &mut scratch, chunk_text, None).unwrap();
+        assert_eq!(
+            out.findings.len(),
+            0,
+            "1D root array element must not trigger full_cell_llr/CellValueOnly: {chunk_text}"
+        );
+    }
+}
+
+#[test]
+fn xml_prose_leaves_emit_text_chunks_and_isolate_from_record_batches() {
+    let ctx = ExtractContext::new(tight_governor());
+    let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<document xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+  <user><email>alice@example.com</email><password>S3cr3tPass!</password></user>
+  <item>before_para</item>
+  <paragraph>First prose paragraph</paragraph>
+  <para>Second prose para</para>
+  <p>Third prose p</p>
+  <text:p>Fourth namespaced p</text:p>
+  <P>Fifth uppercase P</P>
+  <p id="attr_p">With attr stays record</p>
+  <paragraph>With child <b>bold</b></paragraph>
+  <note>Domain note stays record</note>
+</document>"#;
+
+    let mut sink = CapturingSink::default();
+    let mut input = ExtractInput::from_slice(xml);
+    XmlExtractor::new()
+        .extract(
+            &mut input,
+            &ctx,
+            &mut ads_extract::AttemptEmitter::new(&mut sink, None),
+        )
+        .unwrap();
+
+    // All 5 plain prose leaves must be emitted as TextChunks with indexed JsonPath.
+    let chunk_paths: Vec<(&str, &str)> = sink
+        .chunks
+        .iter()
+        .map(|(text, segs, _, _)| {
+            let path = segs
+                .iter()
+                .find_map(|s| match s {
+                    LocatorSegment::JsonPath { path } => Some(path.as_str()),
+                    _ => None,
+                })
+                .expect("JsonPath on XML TextChunk");
+            (text.as_str(), path)
+        })
+        .collect();
+    assert_eq!(
+        chunk_paths,
+        vec![
+            ("First prose paragraph", "$.document.paragraph[0]"),
+            ("Second prose para", "$.document.para[0]"),
+            ("Third prose p", "$.document.p[0]"),
+            ("Fourth namespaced p", "$.document.p[1]"),
+            ("Fifth uppercase P", "$.document.P[0]"),
+        ]
+    );
+
+    // <item>before_para</item> must have been flushed into its RecordBatch BEFORE <paragraph>
+    // (isolated from trailing <note>), and domain tags stay in RecordBatch.
+    assert!(
+        sink.records.iter().any(|batch| {
+            batch.iter().any(|f| f.name == "item" && f.value == "before_para")
+                && batch.iter().all(|f| f.name != "note")
+        }),
+        "expected parent <item> to flush before prose leaf: {:?}",
+        sink.records
+    );
+    let (emails, passes, _, _) = scan_records_for_email_and_password(&sink.records);
+    assert_eq!((emails, passes), (1, 1));
+    assert!(sink.records.iter().flatten().any(|f| f.name == "note" && f.value == "Domain note stays record"));
+    assert!(sink.records.iter().flatten().any(|f| f.name == "p" && f.value == "With attr stays record"));
+}
+
+#[test]
+fn oversized_jsonl_fast_scan_flushes_fields_and_preserves_io_errors() {
+    struct FailAtReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        fail_at: usize,
+        kind: io::ErrorKind,
+    }
+
+    impl Read for FailAtReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.pos >= self.fail_at {
+                return Err(io::Error::new(self.kind, "injected i/o error"));
+            }
+            let avail = &self.data[self.pos..self.data.len().min(self.fail_at)];
+            let n = avail.len().min(buf.len()).min(8192);
+            buf[..n].copy_from_slice(&avail[..n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    let pad_utf8 = "z".repeat(4 * 1024 * 1024 + 32 * 1024);
+    let tail_utf8 = "t".repeat(64 * 1024);
+    let oversized_utf8 = format!(
+        "{{\"a\":\"1\"}}\n{{\"pad\":\"{pad_utf8}\",\"email\":\"alice@example.com\",\"password\":\"S3cr3tPass!\",\"tail\":\"{tail_utf8}\"}}\n"
+    );
+    let pad_u16 = "z".repeat(2 * 1024 * 1024 + 16 * 1024);
+    let tail_u16 = "t".repeat(32 * 1024);
+    let oversized_u16_str = format!(
+        "{{\"a\":\"1\"}}\n{{\"pad\":\"{pad_u16}\",\"email\":\"alice@example.com\",\"password\":\"S3cr3tPass!\",\"tail\":\"{tail_u16}\"}}\n"
+    );
+    let oversized_u16 = encode_utf16(&oversized_u16_str, false, true);
+
+    let fast_ctx = ExtractContext::new(tight_governor()).with_read_plan(ReadPlan::FastScan {
+        seed: 1,
+        num_windows: 1,
+        window_size: 4 * 1024 * 1024 + 64 * 1024,
+    });
+
+    // 1. FastScan truncation inside >4 MiB JSONL line must flush buffered email/password fields.
+    for (label, bytes) in [
+        ("utf8", oversized_utf8.as_bytes()),
+        ("utf16le", oversized_u16.as_slice()),
+    ] {
+        let mut cursor = io::Cursor::new(bytes);
+        let mut input = ExtractInput::from_sequential(&mut cursor, None);
+        let mut sink = CapturingSink::default();
+        let outcome = JsonExtractor::new()
+            .extract(&mut input, &fast_ctx, &mut AttemptEmitter::new(&mut sink, None))
+            .unwrap_or_else(|e| panic!("FastScan truncation failed for {label}: {e:?}"));
+        assert!(
+            matches!(
+                outcome,
+                ExtractOutcome::Completed {
+                    estimated: true,
+                    ..
+                }
+            ),
+            "expected estimated: true for truncated oversized {label}: {outcome:?}"
+        );
+        let (emails, passes, _, _) = scan_records_for_email_and_password(&sink.records);
+        assert_eq!(
+            (emails, passes),
+            (1, 1),
+            "lost fields on truncated oversized JSONL line for {label}"
+        );
+    }
+
+    // 2. PermissionDenied inside OversizedLineReader must propagate as Aborted(PermissionDenied), not Corrupt.
+    let ctx = ExtractContext::new(tight_governor());
+    for (label, bytes) in [
+        ("utf8", oversized_utf8.as_bytes()),
+        ("utf16le", oversized_u16.as_slice()),
+    ] {
+        let mut reader = FailAtReader {
+            data: bytes,
+            pos: 0,
+            fail_at: 4 * 1024 * 1024 + 32 * 1024,
+            kind: io::ErrorKind::PermissionDenied,
+        };
+        let mut input = ExtractInput::from_sequential(&mut reader, None);
+        let mut sink = CapturingSink::default();
+        let res = JsonExtractor::new().extract(
+            &mut input,
+            &ctx,
+            &mut AttemptEmitter::new(&mut sink, None),
+        );
+        assert_eq!(
+            res,
+            Err(ExtractError::Aborted(ads_sink::ErrorKind::PermissionDenied)),
+            "expected PermissionDenied to be preserved for {label}, got {res:?}"
+        );
+    }
+}

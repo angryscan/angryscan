@@ -170,6 +170,13 @@ pub(crate) fn is_ascii_compatible_xml_encoding(encoding: TextEncoding) -> bool {
         )
 }
 
+#[inline]
+pub(crate) fn is_xml_prose_leaf_name(local_name: &str) -> bool {
+    local_name.eq_ignore_ascii_case("paragraph")
+        || local_name.eq_ignore_ascii_case("para")
+        || local_name.eq_ignore_ascii_case("p")
+}
+
 trait XmlInnerStream: Read {
     fn take_stream_error(&mut self, ctx: &ExtractContext<'_>) -> Option<ExtractError>;
     fn hit_byte_cap(&self) -> bool;
@@ -598,6 +605,25 @@ impl<'a, 'b> XmlVisitState<'a, 'b> {
 
         if !frame.has_child_elements && frame.fields.is_empty() && !frame.text_streamed_giant {
             if has_text {
+                if is_xml_prose_leaf_name(&frame.local_name) {
+                    if let Some(parent) = self.stack.last_mut() {
+                        flush_record_batch(
+                            &mut parent.fields,
+                            &mut parent.batch_bytes,
+                            &mut self.total_buffered_bytes,
+                            self.emitter,
+                        )?;
+                    }
+                    let loc = self.build_locators(elem_path, frame.start_offset, end_pos);
+                    self.emitter.emit(ExtractEvent::TextChunk {
+                        text: Cow::Borrowed(trimmed),
+                        locator_segments: loc,
+                        base_offset: None,
+                        encoding: Some(String::from("UTF-8")),
+                        offset_map: None,
+                    })?;
+                    return Ok(());
+                }
                 let loc = self.build_locators(
                     self.path.format_with_member(&frame.local_name),
                     frame.start_offset,
@@ -679,6 +705,27 @@ impl<'a, 'b> XmlVisitState<'a, 'b> {
             return Ok(());
         }
 
+        let len = self.stack.len();
+        if len >= 2 {
+            let (parents, top_slice) = self.stack.split_at_mut(len - 1);
+            let top = &mut top_slice[0];
+            if !top.text_streamed_giant
+                && is_xml_prose_leaf_name(&top.local_name)
+                && !top.has_child_elements
+                && top.fields.is_empty()
+            {
+                let parent = &mut parents[len - 2];
+                flush_record_batch(
+                    &mut parent.fields,
+                    &mut parent.batch_bytes,
+                    &mut self.total_buffered_bytes,
+                    self.emitter,
+                )?;
+            }
+        }
+        let Some(top) = self.stack.last_mut() else {
+            return Ok(());
+        };
         top.text_streamed_giant = true;
         let pending_start = top.text_start_offset.unwrap_or(start_pos);
         flush_record_batch(

@@ -13,7 +13,6 @@ use std::sync::Arc;
 
 use ads_sink::StructuralUnit;
 use ads_types::LocatorSegment;
-use flate2::read::ZlibDecoder;
 
 use crate::archive::{
     ContainerQuotaState, QuotaLimitedReader, acquire_root_admission_if_needed,
@@ -34,7 +33,10 @@ use cmap::{FontDecoder, build_font_decoder};
 use content::{ContentInterpreter, FormXObject, MAX_XOBJECT_DEPTH, PageResources};
 #[allow(unused_imports)]
 pub(crate) use parser::PdfFail;
-use parser::{PdfDocument, PdfObj, PdfSliceReader, PdfSource, decode_pdf_text_string, dict_get};
+use parser::{
+    PdfDocument, PdfObj, PdfSliceReader, PdfSource, StreamFilterSpec, build_streaming_filter_chain,
+    decode_pdf_text_string, dict_get,
+};
 
 const PDF_EXTENSIONS: &[&str] = &["pdf"];
 const PDF_MIMES: &[&str] = &["application/pdf"];
@@ -190,7 +192,7 @@ struct EmbeddedFileSpec {
     filename: String,
     dict: BTreeMap<Vec<u8>, PdfObj>,
     data_offset: u64,
-    is_compressed: bool,
+    filter_specs: Vec<StreamFilterSpec>,
 }
 
 struct PreflightCache {
@@ -342,38 +344,43 @@ pub(crate) fn extract_pdf_embedded_file(
         return Ok(None);
     };
     let raw_len = preflight.doc.stream_byte_len(&ef.dict, &quota, ctx)?;
-    let slice_reader = PdfSliceReader::new(&source, ef.data_offset, raw_len)?;
+    let (child_data, _) = materialize_embedded_file_stream(
+        &source,
+        ef.data_offset,
+        raw_len,
+        &ef.filter_specs,
+        &quota,
+        ctx,
+    )?;
+    Ok(Some(child_data))
+}
+
+fn materialize_embedded_file_stream(
+    source: &PdfSource<'_>,
+    data_offset: u64,
+    raw_len: u64,
+    filter_specs: &[StreamFilterSpec],
+    quota: &ContainerQuotaState,
+    ctx: &ExtractContext<'_>,
+) -> Result<(ChildStreamData, Option<u64>), PdfFail> {
+    let slice_reader = PdfSliceReader::new(source, data_offset, raw_len)?;
     let counter = slice_reader.counter();
     let io_error = slice_reader.io_error();
-    let child_data = if ef.is_compressed {
-        let decoder = ZlibDecoder::new(slice_reader);
-        let mut limited = QuotaLimitedReader::new(
-            decoder,
-            counter,
-            0,
-            ctx.depth,
-            Arc::clone(&quota.session),
-            quota.local_session(),
-            Arc::clone(&quota.tripwire),
-            ctx.cancel,
-            Some(io_error),
-        );
-        materialize_child_stream(&mut limited, None, ctx)?
-    } else {
-        let mut limited = QuotaLimitedReader::new(
-            slice_reader,
-            counter,
-            0,
-            ctx.depth,
-            Arc::clone(&quota.session),
-            quota.local_session(),
-            Arc::clone(&quota.tripwire),
-            ctx.cancel,
-            Some(io_error),
-        );
-        materialize_child_stream(&mut limited, Some(raw_len), ctx)?
-    };
-    Ok(Some(child_data))
+    let known_len = filter_specs.is_empty().then_some(raw_len);
+    let chain = build_streaming_filter_chain(slice_reader, filter_specs);
+    let mut limited = QuotaLimitedReader::new(
+        chain,
+        counter,
+        0,
+        ctx.depth,
+        Arc::clone(&quota.session),
+        quota.local_session(),
+        Arc::clone(&quota.tripwire),
+        ctx.cancel,
+        Some(io_error),
+    );
+    let data = materialize_child_stream(&mut limited, known_len, ctx)?;
+    Ok((data, known_len))
 }
 
 fn run_pdf_extract(
@@ -518,40 +525,14 @@ fn emit_embedded_files(
         ctx.check_cancelled()?;
         quota.tripwire.check()?;
         let raw_len = doc.stream_byte_len(&ef.dict, quota, ctx)?;
-        let slice_reader = PdfSliceReader::new(source, ef.data_offset, raw_len)?;
-        let counter = slice_reader.counter();
-        let io_error = slice_reader.io_error();
-
-        let (child_data, known_len) = if ef.is_compressed {
-            let decoder = ZlibDecoder::new(slice_reader);
-            let mut limited = QuotaLimitedReader::new(
-                decoder,
-                counter,
-                0,
-                ctx.depth,
-                Arc::clone(&quota.session),
-                quota.local_session(),
-                Arc::clone(&quota.tripwire),
-                ctx.cancel,
-                Some(io_error),
-            );
-            let data = materialize_child_stream(&mut limited, None, ctx)?;
-            (data, None)
-        } else {
-            let mut limited = QuotaLimitedReader::new(
-                slice_reader,
-                counter,
-                0,
-                ctx.depth,
-                Arc::clone(&quota.session),
-                quota.local_session(),
-                Arc::clone(&quota.tripwire),
-                ctx.cancel,
-                Some(io_error),
-            );
-            let data = materialize_child_stream(&mut limited, Some(raw_len), ctx)?;
-            (data, Some(raw_len))
-        };
+        let (child_data, known_len) = materialize_embedded_file_stream(
+            source,
+            ef.data_offset,
+            raw_len,
+            &ef.filter_specs,
+            quota,
+            ctx,
+        )?;
 
         emitter.emit(ExtractEvent::ChildStream {
             entry_path: ef.filename.clone(),
@@ -1007,13 +988,12 @@ fn parse_filespec(
         return Ok(None);
     };
 
-    let specs = doc.validate_stream_filter(&dict, quota, ctx)?;
-    if specs.len() > 1 || specs.iter().any(|s| s.predictor.is_some()) {
+    let filter_specs = doc.validate_stream_filter(&dict, quota, ctx)?;
+    if filter_specs.iter().any(|s| s.predictor().is_some()) {
         return Err(PdfFail::Escalate(EscalateReason::UnsupportedFilter(
             String::from("embedded_file_filter"),
         )));
     }
-    let is_compressed = !specs.is_empty();
     // Ensure /Length is valid and within source bounds during preflight
     let _ = doc.validate_stream_range(&dict, data_offset, quota, ctx)?;
 
@@ -1021,6 +1001,6 @@ fn parse_filespec(
         filename,
         dict,
         data_offset,
-        is_compressed,
+        filter_specs,
     }))
 }

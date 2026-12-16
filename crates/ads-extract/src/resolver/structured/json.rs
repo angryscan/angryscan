@@ -9,10 +9,14 @@ use struson::reader::{JsonReader, JsonStreamReader, ReaderError, ReaderSettings,
 use zeroize::Zeroizing;
 
 use crate::source::RandomAccessSource;
-use crate::structured::{JsonPathBuilder, strip_utf8_bom};
+use crate::structured::JsonPathBuilder;
+use crate::text::decode_slice_with_map;
 
 use super::super::verify_util::{CatalogRule, MAX_CONTEXT_RADIUS_CHARS, build_context_window};
-use super::{BestCandidate, MAX_STRUCTURED_LINE_BYTES, SourceReader, last_member_from_json_path};
+use super::{
+    BestCandidate, MAX_STRUCTURED_LINE_BYTES, SourceReader, SourceUtf8Transcoder,
+    last_member_from_json_path, read_head_and_detect,
+};
 
 const MAX_JSON_DEPTH: usize = 256;
 
@@ -87,10 +91,21 @@ pub(crate) fn resolve_jsonl_from_source(
         return ResolveOutcome::IoError(e.to_string());
     }
 
+    let (encoding, _) = match read_head_and_detect(source, req.encoding.as_deref()) {
+        Ok(res) => res,
+        Err(e) => return ResolveOutcome::IoError(e.to_string()),
+    };
+
     let line_path = normalize_jsonl_line_path(json_path);
-    let line_str = match std::str::from_utf8(&line_bytes) {
-        Ok(s) => s,
-        Err(e) => return ResolveOutcome::IoError(format!("invalid UTF-8 in JSONL line: {e}")),
+    let decoded_utf8: Zeroizing<String>;
+    let line_str = if encoding.is_utf16() {
+        decoded_utf8 = Zeroizing::new(decode_slice_with_map(&line_bytes, 0, encoding).text);
+        decoded_utf8.as_str()
+    } else {
+        match std::str::from_utf8(&line_bytes) {
+            Ok(s) => s,
+            Err(e) => return ResolveOutcome::IoError(format!("invalid UTF-8 in JSONL line: {e}")),
+        }
     };
 
     let settings = ReaderSettings {
@@ -98,7 +113,7 @@ pub(crate) fn resolve_jsonl_from_source(
         track_path: false,
         ..Default::default()
     };
-    let mut reader = JsonStreamReader::new_custom(Cursor::new(line_bytes.as_slice()), settings);
+    let mut reader = JsonStreamReader::new_custom(Cursor::new(line_str.as_bytes()), settings);
     let mut best = BestCandidate::empty();
     if let Err(err) = find_json_path_values(&mut reader, &line_path, false, &mut |scalar| {
         best.update_from_text(scalar, true, req, rule, master_key)
@@ -137,28 +152,32 @@ pub(crate) fn resolve_json_from_source(
     rule: CatalogRule<'_>,
     master_key: &LedgerMasterKey,
 ) -> ResolveOutcome {
-    let total_len = source.len();
-    let head_len = usize::try_from(total_len.min(3)).unwrap_or(0);
-    let mut head = [0u8; 3];
-    if head_len > 0
-        && let Err(e) = source.read_exact_at(0, &mut head[..head_len])
-    {
-        return ResolveOutcome::IoError(e.to_string());
-    }
-    let (bom_skip_usize, _) = strip_utf8_bom(&head[..head_len]);
-    let bom_skip = u64::try_from(bom_skip_usize).unwrap_or(0);
+    let (encoding, bom_len) = match read_head_and_detect(source, req.encoding.as_deref()) {
+        Ok(res) => res,
+        Err(e) => return ResolveOutcome::IoError(e.to_string()),
+    };
 
     let settings = ReaderSettings {
         allow_multiple_top_level: true,
         track_path: false,
         ..Default::default()
     };
-    let mut reader =
-        JsonStreamReader::new_custom(SourceReader::from_offset(source, bom_skip), settings);
     let mut best = BestCandidate::empty();
-    if let Err(err) = find_json_path_values(&mut reader, json_path, true, &mut |scalar| {
-        best.update_from_text(scalar, true, req, rule, master_key)
-    }) {
+    let res = if encoding.is_utf8() {
+        let bom_skip = u64::try_from(bom_len).unwrap_or(0);
+        let mut reader =
+            JsonStreamReader::new_custom(SourceReader::from_offset(source, bom_skip), settings);
+        find_json_path_values(&mut reader, json_path, true, &mut |scalar| {
+            best.update_from_text(scalar, true, req, rule, master_key)
+        })
+    } else {
+        let transcoder = SourceUtf8Transcoder::new(source, encoding, bom_len);
+        let mut reader = JsonStreamReader::new_custom(transcoder, settings);
+        find_json_path_values(&mut reader, json_path, true, &mut |scalar| {
+            best.update_from_text(scalar, true, req, rule, master_key)
+        })
+    };
+    if let Err(err) = res {
         return *err;
     }
 

@@ -117,21 +117,6 @@ pub(crate) fn decode_probe_text(
     }
 }
 
-/// Reads up to `PROBE_HEAD_MAX_BYTES` from a random-access input without moving its sequential cursor.
-pub(crate) fn read_probe_head_at_zero(
-    input: &ExtractInput<'_>,
-    total_len: u64,
-) -> Result<Vec<u8>, ExtractError> {
-    let cap =
-        usize::try_from(total_len.min(u64::try_from(PROBE_HEAD_MAX_BYTES).unwrap_or(u64::MAX)))
-            .unwrap_or(PROBE_HEAD_MAX_BYTES);
-    let mut buf = vec![0u8; cap];
-    if cap > 0 {
-        input.read_exact_at(0, &mut buf)?;
-    }
-    Ok(buf)
-}
-
 /// Reads the initial `<= PROBE_HEAD_MAX_BYTES` from `input` and detects encoding + BOM length.
 pub(crate) fn read_initial_head_and_encoding(
     input: &mut ExtractInput<'_>,
