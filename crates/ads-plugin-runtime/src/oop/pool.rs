@@ -24,15 +24,15 @@ use serde::{Serialize, de::DeserializeOwned};
 use zeroize::Zeroizing;
 
 use crate::oop::protocol::{
-    MAX_OOP_BULK_CHUNK_BYTES, RpcAnalyzeBatchReq, RpcAnalyzeBatchResp, RpcBeginExportReq,
+    MAX_OOP_BULK_CHUNK_BYTES, RpcAnalyzeBatchReqRef, RpcAnalyzeBatchResp, RpcBeginExportReq,
     RpcCapsResp, RpcCbCancelledResp, RpcCbChildIdReq, RpcCbChildWriteReq, RpcCbEmitChunkReq,
     RpcCbEmitProgressReq, RpcCbEmitRecordBatchReq, RpcCbEscalateReq, RpcCbOpenChildReq,
-    RpcCbOpenChildResp, RpcCbPushLocatorReq, RpcCbReadAtReq, RpcCbReadReq, RpcCbReadResp,
+    RpcCbOpenChildResp, RpcCbPushLocatorReq, RpcCbReadAtReq, RpcCbReadReq, RpcCbReadRespRef,
     RpcCbSkipReq, RpcErrorBody, RpcExportSinkWriteReq, RpcExtractReq, RpcExtractResp, RpcInitReq,
-    RpcInitResp, RpcOp, RpcPacket, RpcProbeReq, RpcProbeResp, RpcResolveArchiveEntryReq,
-    RpcResolveLocatorReq, RpcResolveLocatorResp, RpcValidateBatchReq, RpcValidateBatchResp,
-    RpcWriteDistinctReq, RpcWriteFindingReq, RpcWriteObjectReq, decode_rpc_body, decode_rpc_packet,
-    encode_rpc,
+    RpcInitResp, RpcOp, RpcPacket, RpcProbeReqRef, RpcProbeResp, RpcResolveArchiveEntryReq,
+    RpcResolveLocatorReq, RpcResolveLocatorResp, RpcValidateBatchReqRef, RpcValidateBatchResp,
+    RpcWriteDistinctReqRef, RpcWriteFindingReqRef, RpcWriteObjectReq, decode_rpc_body,
+    decode_rpc_packet, encode_rpc,
 };
 use crate::oop::shm::ShmChannel;
 use crate::types::{
@@ -376,9 +376,14 @@ impl OutOfProcessPool {
     ) -> Result<RuntimeExtractorTierScore, PluginError> {
         let mut guard = self.checkout_worker(cancel)?;
         let call_id = self.next_call_id();
-        let req = RpcProbeReq { info: info.clone() };
-        let res =
-            self.run_simple_rpc::<RpcProbeReq, RpcProbeResp>(&mut guard, call_id, RpcOp::Probe, &req, cancel);
+        let req = RpcProbeReqRef { info };
+        let res = self.run_simple_rpc::<RpcProbeReqRef<'_>, RpcProbeResp>(
+            &mut guard,
+            call_id,
+            RpcOp::Probe,
+            &req,
+            cancel,
+        );
         self.finish_worker_call(guard, res, cancel).map(|r| {
             RuntimeExtractorTierScore {
                 supported: r.supported,
@@ -465,7 +470,7 @@ impl OutOfProcessPool {
         );
         drop(cache);
         self.finish_worker_call(guard, res, cancel)
-            .map(|r| r.resolved)
+            .map(|mut r| r.resolved.take())
     }
 
     /// Invokes v1.2 `resolve_archive_entry` streaming the entry into `child_stream`.
@@ -522,27 +527,39 @@ impl OutOfProcessPool {
     ) -> Result<Vec<Verdict>, PluginError> {
         let mut guard = self.checkout_worker(cancel)?;
         let call_id = self.next_call_id();
-        let req = RpcValidateBatchReq {
-            detector_key: detector_key.to_owned(),
-            candidates: candidates.iter().map(|c| (*c).to_vec()).collect(),
+        let req = RpcValidateBatchReqRef {
+            detector_key,
+            candidates,
         };
-        let res = self.run_simple_rpc::<RpcValidateBatchReq, RpcValidateBatchResp>(
-            &mut guard,
-            call_id,
-            RpcOp::ValidateBatch,
-            &req,
-            cancel,
-        );
-        let resp = self.finish_worker_call(guard, res, cancel)?;
-        resp.verdicts
-            .into_iter()
-            .map(|b| match b {
-                0 => Ok(Verdict::Fail),
-                1 => Ok(Verdict::Pass),
-                2 => Ok(Verdict::Unknown),
-                other => Err(PluginError::InvalidVerdictByte(other)),
-            })
-            .collect()
+        let res = self
+            .run_simple_rpc::<RpcValidateBatchReqRef<'_>, RpcValidateBatchResp>(
+                &mut guard,
+                call_id,
+                RpcOp::ValidateBatch,
+                &req,
+                cancel,
+            )
+            .and_then(|resp| {
+                if resp.verdicts.len() != candidates.len() {
+                    return Err(RpcCallError::Ipc(IpcFault::CorruptFrame(format!(
+                        "validate_batch verdict count mismatch: expected {}, got {}",
+                        candidates.len(),
+                        resp.verdicts.len()
+                    ))));
+                }
+                resp.verdicts
+                    .into_iter()
+                    .map(|b| match b {
+                        0 => Ok(Verdict::Fail),
+                        1 => Ok(Verdict::Pass),
+                        2 => Ok(Verdict::Unknown),
+                        other => Err(RpcCallError::Ipc(IpcFault::CorruptFrame(format!(
+                            "invalid validate_batch verdict byte {other}"
+                        )))),
+                    })
+                    .collect::<Result<Vec<Verdict>, RpcCallError>>()
+            });
+        self.finish_worker_call(guard, res, cancel)
     }
 
     /// Invokes `analyze_batch` on an out-of-process `Analyzer` plugin.
@@ -553,10 +570,8 @@ impl OutOfProcessPool {
     ) -> Result<Vec<RuntimeSpanFinding>, PluginError> {
         let mut guard = self.checkout_worker(cancel)?;
         let call_id = self.next_call_id();
-        let req = RpcAnalyzeBatchReq {
-            chunks: chunks.to_vec(),
-        };
-        let res = self.run_simple_rpc::<RpcAnalyzeBatchReq, RpcAnalyzeBatchResp>(
+        let req = RpcAnalyzeBatchReqRef { chunks };
+        let res = self.run_simple_rpc::<RpcAnalyzeBatchReqRef<'_>, RpcAnalyzeBatchResp>(
             &mut guard,
             call_id,
             RpcOp::AnalyzeBatch,
@@ -708,6 +723,8 @@ impl OutOfProcessPool {
         if let Some(limit) = self.child_memory_limit_bytes {
             cmd.arg("--mem-limit").arg(limit.to_string());
         }
+        cmd.arg("--max-frame-bytes")
+            .arg(self.max_frame_payload_bytes.to_string());
 
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         {
@@ -1140,7 +1157,7 @@ impl OutOfProcessPool {
                         send_cb_ok(
                             ch,
                             pkt,
-                            &RpcCbReadResp { data: buf.to_vec() },
+                            &RpcCbReadRespRef { data: &buf },
                             self.frame_deadline,
                             cancel,
                         )
@@ -1158,9 +1175,7 @@ impl OutOfProcessPool {
                     Ok(data) => send_cb_ok(
                         ch,
                         pkt,
-                        &RpcCbReadResp {
-                            data: data.to_vec(),
-                        },
+                        &RpcCbReadRespRef { data: &data },
                         self.frame_deadline,
                         cancel,
                     ),
@@ -1206,10 +1221,9 @@ impl OutOfProcessPool {
             RpcOp::CbChildWrite => {
                 let req: RpcCbChildWriteReq =
                     decode_rpc_body(&pkt.body).map_err(RpcCallError::Ipc)?;
-                let data = Zeroizing::new(req.data);
                 let _lease = match self
                     .governor
-                    .try_acquire_lease(self.pool_kind, data.len() as u64)
+                    .try_acquire_lease(self.pool_kind, req.data.len() as u64)
                 {
                     Ok(l) => l,
                     Err(e) => {
@@ -1223,7 +1237,7 @@ impl OutOfProcessPool {
                     }
                 };
                 let res = match children.get_mut(&req.child_id) {
-                    Some(child) => child.write(&data),
+                    Some(child) => child.write(&req.data),
                     None => Err(PluginError::PluginInvocationFailed {
                         status: 1,
                         message: format!("unknown child_id {}", req.child_id),
@@ -1268,10 +1282,9 @@ impl OutOfProcessPool {
             RpcOp::CbExportSinkWrite => {
                 let req: RpcExportSinkWriteReq =
                     decode_rpc_body(&pkt.body).map_err(RpcCallError::Ipc)?;
-                let data = Zeroizing::new(req.data);
                 let _lease = match self
                     .governor
-                    .try_acquire_lease(self.pool_kind, data.len() as u64)
+                    .try_acquire_lease(self.pool_kind, req.data.len() as u64)
                 {
                     Ok(l) => l,
                     Err(e) => {
@@ -1284,7 +1297,7 @@ impl OutOfProcessPool {
                         );
                     }
                 };
-                send_cb_unit_result(ch, pkt, sink.write(&data), self.frame_deadline, cancel)
+                send_cb_unit_result(ch, pkt, sink.write(&req.data), self.frame_deadline, cancel)
             }
             RpcOp::CbExportSinkFlush => {
                 send_cb_unit_result(ch, pkt, sink.flush(), self.frame_deadline, cancel)
@@ -1335,17 +1348,13 @@ impl OutOfProcessExportSession<'_> {
 
     /// Sends `WriteFindingV2` to the isolated worker.
     pub fn write_finding(&mut self, finding: &RuntimeExportFinding) -> Result<(), PluginError> {
-        let req = RpcWriteFindingReq {
-            finding: finding.clone(),
-        };
+        let req = RpcWriteFindingReqRef { finding };
         self.call_session_rpc(RpcOp::WriteFindingV2, &req)
     }
 
     /// Sends `WriteDistinctV2` to the isolated worker.
     pub fn write_distinct(&mut self, distinct: &RuntimeExportDistinct) -> Result<(), PluginError> {
-        let req = RpcWriteDistinctReq {
-            distinct: distinct.clone(),
-        };
+        let req = RpcWriteDistinctReqRef { distinct };
         self.call_session_rpc(RpcOp::WriteDistinctV2, &req)
     }
 
@@ -1602,5 +1611,124 @@ fn send_cb_unit_result(
     match res {
         Ok(()) => send_cb_ok(ch, pkt, &(), deadline, cancel),
         Err(err) => send_cb_err(ch, pkt, &err, deadline, cancel),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn inject_mock_validator_worker(
+        pool: &OutOfProcessPool,
+        verdicts_to_return: Vec<u8>,
+    ) -> JoinHandle<()> {
+        let codec = ShmFrameCodec::new(pool.max_frame_payload_bytes, pool.frame_deadline);
+        let (host_ch, child_args, post_spawn) =
+            ShmChannel::create_host(codec).expect("create host shm channel");
+        let mut child_ch = ShmChannel::attach_child(
+            &child_args,
+            ShmFrameCodec::new(pool.max_frame_payload_bytes, pool.frame_deadline),
+        )
+        .expect("attach child shm channel");
+        // `child_ch` now owns the child pipe fds in-process; prevent `post_spawn` double-close.
+        std::mem::forget(post_spawn);
+
+        let dummy_child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn dummy sleep child");
+
+        {
+            let mut slots = pool.slots.lock().unwrap_or_else(PoisonError::into_inner);
+            slots.idle.clear();
+            slots.idle.push_back(Some(OopWorker {
+                child: dummy_child,
+                channel: host_ch,
+            }));
+        }
+
+        thread::spawn(move || {
+            let frame = child_ch
+                .recv_frame(Some(Duration::from_secs(2)), None)
+                .expect("mock worker recv request");
+            let pkt = decode_rpc_packet(&frame.payload).expect("decode rpc packet");
+            assert_eq!(pkt.op, RpcOp::ValidateBatch);
+            let resp = RpcValidateBatchResp {
+                verdicts: verdicts_to_return,
+            };
+            let payload =
+                encode_rpc(pkt.call_id, pkt.stream_id, RpcOp::ResponseOk, &resp).expect("encode");
+            child_ch
+                .send_frame(FrameStatus::Ok, &payload, Some(Duration::from_secs(2)), None)
+                .expect("mock worker send response");
+        })
+    }
+
+    #[test]
+    fn oop_validate_batch_corrupt_length_and_byte_kills_worker_and_records_ipc_fault() {
+        let governor = Arc::new(MemoryGovernor::from_system(MemoryProfile::Balanced));
+        let cfg = OutOfProcessPoolConfig {
+            effective_cpu_threads: 1,
+            max_oop_workers: 1,
+            host_binary_override: Some(PathBuf::from("/nonexistent-unused")),
+            ..OutOfProcessPoolConfig::default()
+        };
+        let pool = OutOfProcessPool::new(
+            "test.val.corrupt",
+            PluginKind::Validator,
+            PathBuf::from("/unused.so"),
+            PathBuf::from("/tmp"),
+            Vec::new(),
+            governor,
+            cfg,
+        )
+        .expect("create pool");
+
+        // 1. Verdict count mismatch (1 verdict for 2 candidates) -> CorruptFrame + worker killed + fault 1
+        let t1 = inject_mock_validator_worker(&pool, vec![1]);
+        let err1 = pool
+            .validate_batch("ru.inn", &[b"A", b"B"], None)
+            .expect_err("verdict length mismatch must fail");
+        t1.join().expect("mock worker 1 join");
+        assert!(
+            matches!(err1, PluginError::Ipc(IpcFault::CorruptFrame(_))),
+            "expected CorruptFrame, got {err1:?}"
+        );
+        assert_eq!(pool.fault_summary().fault_count, 1);
+        assert!(
+            pool.slots
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .idle
+                .front()
+                .is_some_and(Option::is_none),
+            "corrupt worker must be terminated, not returned to idle"
+        );
+
+        // 2. Invalid verdict byte (99) -> CorruptFrame + worker killed + fault 2
+        let t2 = inject_mock_validator_worker(&pool, vec![99, 1]);
+        let err2 = pool
+            .validate_batch("ru.inn", &[b"A", b"B"], None)
+            .expect_err("invalid verdict byte must fail");
+        t2.join().expect("mock worker 2 join");
+        assert!(
+            matches!(err2, PluginError::Ipc(IpcFault::CorruptFrame(_))),
+            "expected CorruptFrame, got {err2:?}"
+        );
+        assert_eq!(pool.fault_summary().fault_count, 2);
+        assert_eq!(pool.supervisor_state(), PluginState::Active);
+
+        // 3. Third corrupt response -> DisabledFaulted
+        let t3 = inject_mock_validator_worker(&pool, vec![0, 1, 2]);
+        let err3 = pool
+            .validate_batch("ru.inn", &[b"A", b"B"], None)
+            .expect_err("third corrupt verdict response must fail");
+        t3.join().expect("mock worker 3 join");
+        assert!(matches!(err3, PluginError::Ipc(IpcFault::CorruptFrame(_))));
+        assert_eq!(pool.fault_summary().fault_count, 3);
+        assert_eq!(pool.supervisor_state(), PluginState::DisabledFaulted);
     }
 }

@@ -393,8 +393,22 @@ static ads_status_t ext_resolve_locator_text(
     (void)state;
     (void)host;
     (void)source;
-    (void)segments;
-    (void)segment_count;
+    if (segment_count > 0 && segments && segments[0].kind == ADS_LOCATOR_JSON_PATH
+        && segments[0].primary_utf8 && segments[0].primary_len == 7
+        && memcmp(segments[0].primary_utf8, "$.large", 7) == 0) {
+        const size_t body_len = 80 * 1024;
+        const char* prefix = "{\"text\":\"";
+        const char* suffix = "\",\"format\":\"testfmt\"}";
+        const size_t prefix_len = strlen(prefix);
+        const size_t suffix_len = strlen(suffix);
+        const size_t total = prefix_len + body_len + suffix_len;
+        out_json_buf->len = total;
+        if (out_json_buf->cap < total) return ADS_ERR_BUFFER_TOO_SMALL;
+        memcpy(out_json_buf->ptr, prefix, prefix_len);
+        memset(out_json_buf->ptr + prefix_len, 'A', body_len);
+        memcpy(out_json_buf->ptr + prefix_len + body_len, suffix, suffix_len);
+        return ADS_OK;
+    }
     const char* json = "{\"text\":\"resolved-leaf\",\"format\":\"testfmt\",\"schema\":\"main\",\"table\":\"users\",\"row_locator\":\"rg=12:row=5000000000\",\"column_name\":\"email\"}";
     size_t n = strlen(json);
     out_json_buf->len = n;
@@ -598,7 +612,9 @@ static ads_status_t val_validate(
 ) {
     (void)state; (void)key_utf8; (void)key_len;
     for (size_t i = 0; i < count; ++i) {
-        if (items[i].len >= 3 && memcmp(items[i].ptr, "OK:", 3) == 0) {
+        if (items[i].len == 11 && memcmp(items[i].ptr, "BAD_VERDICT", 11) == 0) {
+            out_verdicts[i] = 99;
+        } else if (items[i].len >= 3 && memcmp(items[i].ptr, "OK:", 3) == 0) {
             out_verdicts[i] = ADS_VERDICT_PASS;
         } else {
             out_verdicts[i] = ADS_VERDICT_FAIL;

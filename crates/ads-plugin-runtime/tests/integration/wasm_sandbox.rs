@@ -289,3 +289,168 @@ fn wasm_sandbox_cancel_does_not_abort_concurrent_sibling_calls() {
         "cancelled call must not record supervisor fault"
     );
 }
+
+struct FailingSink;
+
+impl RuntimeExtractorSink for FailingSink {
+    fn emit_chunk(
+        &mut self,
+        _text: &str,
+        _base_offset: Option<u64>,
+        _encoding: Option<&str>,
+        _offset_map: Option<&RuntimeOffsetMap>,
+    ) -> Result<(), PluginError> {
+        Err(PluginError::Io(std::io::Error::other("host sink error")))
+    }
+    fn push_locator(&mut self, _segment: LocatorSegment) -> Result<(), PluginError> {
+        Ok(())
+    }
+    fn pop_locator(&mut self) {}
+    fn open_child_stream(
+        &mut self,
+        _entry_path: &str,
+        _known_len: Option<u64>,
+        _locator: Option<LocatorSegment>,
+        _mime_hint: Option<&str>,
+    ) -> Result<Box<dyn RuntimeChildStream>, PluginError> {
+        Err(PluginError::Io(std::io::Error::other("host child open error")))
+    }
+    fn emit_record_batch(&mut self, _fields: &[RuntimeRecordField]) -> Result<(), PluginError> {
+        Ok(())
+    }
+    fn emit_progress(&mut self, _progress: &RuntimeProgressInfo) -> Result<(), PluginError> {
+        Ok(())
+    }
+    fn escalate(&mut self, _reason_code: u32, _detail: &str) -> Result<(), PluginError> {
+        Ok(())
+    }
+    fn skip(&mut self, _reason_code: u32) -> Result<(), PluginError> {
+        Ok(())
+    }
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+}
+
+#[test]
+fn wasm_sandbox_resolve_archive_entry_not_found_does_not_fault_supervisor() {
+    let governor = Arc::new(MemoryGovernor::from_system(MemoryProfile::Balanced));
+    let sandbox = WasmSandbox::from_bytes(
+        "test.wasm.archive_not_found",
+        PluginKind::Extractor,
+        wasm_fixtures::extractor_wasm_bytes(),
+        governor,
+        WasmSandboxConfig::default(),
+    )
+    .expect("compile wasm extractor");
+
+    let mut source = MemSource(b"archive".to_vec());
+    let out = Arc::new(Mutex::new(Vec::new()));
+    for _ in 0..4 {
+        let child = Box::new(RecordingChild {
+            entry_path: String::from("missing.txt"),
+            mime_hint: None,
+            buf: Vec::new(),
+            out: Arc::clone(&out),
+        });
+        assert!(
+            sandbox
+                .resolve_archive_entry(&mut source, "missing.txt", child, None)
+                .is_err()
+        );
+    }
+    assert_eq!(sandbox.fault_summary().fault_count, 0);
+    assert_eq!(sandbox.supervisor_state(), PluginState::Active);
+    assert!(sandbox.extractor_capabilities(None).is_ok());
+}
+
+#[test]
+fn wasm_sandbox_host_sink_errors_do_not_fault_supervisor() {
+    let governor = Arc::new(MemoryGovernor::from_system(MemoryProfile::Balanced));
+    let sandbox = WasmSandbox::from_bytes(
+        "test.wasm.sink_err",
+        PluginKind::Extractor,
+        wasm_fixtures::extractor_wasm_bytes(),
+        governor,
+        WasmSandboxConfig::default(),
+    )
+    .expect("compile wasm extractor");
+
+    let mut source = MemSource(b"hello".to_vec());
+    let mut failing_sink = FailingSink;
+    for _ in 0..4 {
+        assert!(
+            sandbox
+                .extract_stream(
+                    &mut source,
+                    &RuntimeExtractContext::default(),
+                    &mut failing_sink,
+                    None
+                )
+                .is_err()
+        );
+    }
+    assert_eq!(sandbox.fault_summary().fault_count, 0);
+    assert_eq!(sandbox.supervisor_state(), PluginState::Active);
+
+    // Subsequent call with a healthy sink must succeed.
+    let mut ok_sink = RecordingSink::default();
+    sandbox
+        .extract_stream(&mut source, &RuntimeExtractContext::default(), &mut ok_sink, None)
+        .expect("healthy sink call must succeed after host sink errors");
+    assert_eq!(ok_sink.chunks, vec!["wasm-extracted-text"]);
+}
+
+#[test]
+fn wasm_sandbox_validate_batch_length_mismatch_records_fault() {
+    let governor = Arc::new(MemoryGovernor::from_system(MemoryProfile::Balanced));
+    let sandbox = WasmSandbox::from_bytes(
+        "test.wasm.val_len_mismatch",
+        PluginKind::Validator,
+        wasm_fixtures::validator_wasm_bytes(),
+        governor,
+        WasmSandboxConfig::default(),
+    )
+    .expect("compile wasm validator");
+
+    for expected_faults in 1..=3 {
+        let err = sandbox
+            .validate_batch("ru.inn", &[b"SHORT_VERDICTS", b"OK:123"], None)
+            .expect_err("mismatched verdict count must fail");
+        assert!(
+            err.to_string().contains("verdict count mismatch"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(sandbox.fault_summary().fault_count, expected_faults);
+    }
+    assert_eq!(sandbox.supervisor_state(), PluginState::DisabledFaulted);
+}
+
+#[test]
+fn wasm_sandbox_duplicate_child_id_records_fault() {
+    let governor = Arc::new(MemoryGovernor::from_system(MemoryProfile::Balanced));
+    let sandbox = WasmSandbox::from_bytes(
+        "test.wasm.dup_child",
+        PluginKind::Extractor,
+        wasm_fixtures::extractor_wasm_bytes(),
+        governor,
+        WasmSandboxConfig::default(),
+    )
+    .expect("compile wasm extractor");
+
+    let mut source = MemSource(b"hello".to_vec());
+    let mut sink = RecordingSink::default();
+    let ctx = RuntimeExtractContext {
+        file_name: Some(String::from("dup_child")),
+        ..RuntimeExtractContext::default()
+    };
+    let err = sandbox
+        .extract_stream(&mut source, &ctx, &mut sink, None)
+        .expect_err("duplicate child_id must fail");
+    assert!(
+        err.to_string().contains("duplicate WASM child_id"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(sandbox.fault_summary().fault_count, 1);
+    assert_eq!(sandbox.supervisor_state(), PluginState::Active);
+}

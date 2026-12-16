@@ -3,9 +3,13 @@
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use ads_mem::{MemoryGovernor, MemoryProfile};
-use ads_plugin::{FrameStatus, IpcFault, PluginError, ShmFrameCodec};
+use ads_plugin::{
+    ADS_ERR_RESOURCE_LIMIT, DEFAULT_FRAME_DEADLINE_MS, DEFAULT_MAX_FRAME_PAYLOAD_BYTES,
+    FrameStatus, IpcFault, PluginError, ShmFrameCodec,
+};
 use ads_types::LocatorSegment;
 use ads_validate::Verdict;
 use serde::{Serialize, de::DeserializeOwned};
@@ -15,14 +19,14 @@ use crate::native_in_process::{LoadedNativePlugin, NativeInProcessRuntime};
 use crate::oop::containment::apply_child_containment;
 use crate::oop::protocol::{
     MAX_OOP_BULK_CHUNK_BYTES, RpcAnalyzeBatchReq, RpcAnalyzeBatchResp, RpcBeginExportReq,
-    RpcCapsResp, RpcCbCancelledResp, RpcCbChildIdReq, RpcCbChildWriteReq, RpcCbEmitChunkReq,
-    RpcCbEmitProgressReq, RpcCbEmitRecordBatchReq, RpcCbEscalateReq, RpcCbOpenChildReq,
+    RpcCapsResp, RpcCbCancelledResp, RpcCbChildIdReq, RpcCbChildWriteReqRef, RpcCbEmitChunkReqRef,
+    RpcCbEmitProgressReq, RpcCbEmitRecordBatchReqRef, RpcCbEscalateReq, RpcCbOpenChildReq,
     RpcCbOpenChildResp, RpcCbPushLocatorReq, RpcCbReadAtReq, RpcCbReadReq, RpcCbReadResp,
-    RpcCbSkipReq, RpcErrorBody, RpcExportSinkWriteReq, RpcExtractReq, RpcExtractResp, RpcInitReq,
-    RpcInitResp, RpcOp, RpcPacket, RpcProbeReq, RpcProbeResp, RpcResolveArchiveEntryReq,
-    RpcResolveLocatorReq, RpcResolveLocatorResp, RpcValidateBatchReq, RpcValidateBatchResp,
-    RpcWriteDistinctReq, RpcWriteFindingReq, RpcWriteObjectReq, decode_rpc_body, decode_rpc_packet,
-    encode_rpc,
+    RpcCbSkipReq, RpcErrorBody, RpcExportSinkWriteReqRef, RpcExtractReq, RpcExtractResp,
+    RpcInitReq, RpcInitResp, RpcOp, RpcPacket, RpcProbeReq, RpcProbeResp,
+    RpcResolveArchiveEntryReq, RpcResolveLocatorReq, RpcResolveLocatorRespRef, RpcValidateBatchReq,
+    RpcValidateBatchResp, RpcWriteDistinctReq, RpcWriteFindingReq, RpcWriteObjectReq,
+    decode_rpc_body, decode_rpc_packet, encode_rpc,
 };
 use crate::oop::shm::{ChildTransportArgs, ShmChannel};
 use crate::types::{
@@ -47,6 +51,7 @@ struct ParsedArgs {
     transport: ChildTransportArgs,
     ppid: Option<u32>,
     mem_limit: Option<u64>,
+    max_frame_bytes: u32,
 }
 
 fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
@@ -61,6 +66,7 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
 
     let mut ppid: Option<u32> = None;
     let mut mem_limit: Option<u64> = None;
+    let mut max_frame_bytes: u32 = DEFAULT_MAX_FRAME_PAYLOAD_BYTES;
 
     let mut i = 0;
     while i < args.len() {
@@ -94,6 +100,11 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
                         .map_err(|_| format!("invalid --mem-limit: {val}"))?,
                 );
             }
+            "--max-frame-bytes" => {
+                max_frame_bytes = val
+                    .parse()
+                    .map_err(|_| format!("invalid --max-frame-bytes: {val}"))?;
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
         i += 2;
@@ -114,6 +125,7 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
         transport,
         ppid,
         mem_limit,
+        max_frame_bytes,
     })
 }
 
@@ -125,7 +137,11 @@ fn run_host_inner(args: &[String]) -> Result<(), String> {
     apply_child_containment(parsed.ppid, parsed.mem_limit)
         .map_err(|e| format!("containment setup failed: {e}"))?;
 
-    let channel = ShmChannel::attach_child(&parsed.transport, ShmFrameCodec::default())
+    let codec = ShmFrameCodec::new(
+        parsed.max_frame_bytes,
+        Duration::from_millis(DEFAULT_FRAME_DEADLINE_MS),
+    );
+    let channel = ShmChannel::attach_child(&parsed.transport, codec)
         .map_err(|e| format!("SHM attach failed: {e}"))?;
     let channel = Arc::new(Mutex::new(channel));
 
@@ -174,15 +190,19 @@ fn run_host_inner(args: &[String]) -> Result<(), String> {
             }
             RpcOp::GetCapabilities => match plugin.extractor_capabilities() {
                 Ok(capabilities) => {
-                    let _ = send_ok(
+                    if !send_ok_or_handle(
                         &channel,
                         pkt.call_id,
                         pkt.stream_id,
                         &RpcCapsResp { capabilities },
-                    );
+                    ) {
+                        break;
+                    }
                 }
                 Err(err) => {
-                    let _ = send_plugin_err(&channel, pkt.call_id, pkt.stream_id, &err);
+                    if send_plugin_err(&channel, pkt.call_id, pkt.stream_id, &err).is_err() {
+                        break;
+                    }
                 }
             },
             RpcOp::Probe => match decode_rpc_body::<RpcProbeReq>(&pkt.body) {
@@ -195,14 +215,21 @@ fn run_host_inner(args: &[String]) -> Result<(), String> {
                             tier: score.tier,
                             priority: score.priority,
                         };
-                        let _ = send_ok(&channel, pkt.call_id, pkt.stream_id, &resp);
+                        if !send_ok_or_handle(&channel, pkt.call_id, pkt.stream_id, &resp) {
+                            break;
+                        }
                     }
                     Err(err) => {
-                        let _ = send_plugin_err(&channel, pkt.call_id, pkt.stream_id, &err);
+                        if send_plugin_err(&channel, pkt.call_id, pkt.stream_id, &err).is_err() {
+                            break;
+                        }
                     }
                 },
                 Err(err) => {
-                    let _ = send_err(&channel, pkt.call_id, pkt.stream_id, 1, &err.to_string());
+                    if send_err(&channel, pkt.call_id, pkt.stream_id, 1, &err.to_string()).is_err()
+                    {
+                        break;
+                    }
                 }
             },
             RpcOp::ExtractStreamV2 => match decode_rpc_body::<RpcExtractReq>(&pkt.body) {
@@ -221,20 +248,28 @@ fn run_host_inner(args: &[String]) -> Result<(), String> {
                     };
                     match plugin.extract_stream(&mut source, &req.ctx, &mut sink) {
                         Ok(outcome) => {
-                            let _ = send_ok(
+                            if !send_ok_or_handle(
                                 &channel,
                                 pkt.call_id,
                                 pkt.stream_id,
                                 &RpcExtractResp { outcome },
-                            );
+                            ) {
+                                break;
+                            }
                         }
                         Err(err) => {
-                            let _ = send_plugin_err(&channel, pkt.call_id, pkt.stream_id, &err);
+                            if send_plugin_err(&channel, pkt.call_id, pkt.stream_id, &err).is_err()
+                            {
+                                break;
+                            }
                         }
                     }
                 }
                 Err(err) => {
-                    let _ = send_err(&channel, pkt.call_id, pkt.stream_id, 1, &err.to_string());
+                    if send_err(&channel, pkt.call_id, pkt.stream_id, 1, &err.to_string()).is_err()
+                    {
+                        break;
+                    }
                 }
             },
             RpcOp::ResolveLocatorText => match decode_rpc_body::<RpcResolveLocatorReq>(&pkt.body) {
@@ -248,20 +283,30 @@ fn run_host_inner(args: &[String]) -> Result<(), String> {
                     };
                     match plugin.resolve_locator_text(&mut source, &req.segments) {
                         Ok(resolved) => {
-                            let _ = send_ok(
+                            if !send_ok_or_handle(
                                 &channel,
                                 pkt.call_id,
                                 pkt.stream_id,
-                                &RpcResolveLocatorResp { resolved },
-                            );
+                                &RpcResolveLocatorRespRef {
+                                    resolved: resolved.as_ref(),
+                                },
+                            ) {
+                                break;
+                            }
                         }
                         Err(err) => {
-                            let _ = send_plugin_err(&channel, pkt.call_id, pkt.stream_id, &err);
+                            if send_plugin_err(&channel, pkt.call_id, pkt.stream_id, &err).is_err()
+                            {
+                                break;
+                            }
                         }
                     }
                 }
                 Err(err) => {
-                    let _ = send_err(&channel, pkt.call_id, pkt.stream_id, 1, &err.to_string());
+                    if send_err(&channel, pkt.call_id, pkt.stream_id, 1, &err.to_string()).is_err()
+                    {
+                        break;
+                    }
                 }
             },
             RpcOp::ResolveArchiveEntry => {
@@ -282,15 +327,25 @@ fn run_host_inner(args: &[String]) -> Result<(), String> {
                         });
                         match plugin.resolve_archive_entry(&mut source, &req.entry_path, child) {
                             Ok(()) => {
-                                let _ = send_ok(&channel, pkt.call_id, pkt.stream_id, &());
+                                if !send_ok_or_handle(&channel, pkt.call_id, pkt.stream_id, &()) {
+                                    break;
+                                }
                             }
                             Err(err) => {
-                                let _ = send_plugin_err(&channel, pkt.call_id, pkt.stream_id, &err);
+                                if send_plugin_err(&channel, pkt.call_id, pkt.stream_id, &err)
+                                    .is_err()
+                                {
+                                    break;
+                                }
                             }
                         }
                     }
                     Err(err) => {
-                        let _ = send_err(&channel, pkt.call_id, pkt.stream_id, 1, &err.to_string());
+                        if send_err(&channel, pkt.call_id, pkt.stream_id, 1, &err.to_string())
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
                 }
             }
@@ -312,38 +367,53 @@ fn run_host_inner(args: &[String]) -> Result<(), String> {
                                     Verdict::Unknown => 2,
                                 })
                                 .collect();
-                            let _ = send_ok(
+                            if !send_ok_or_handle(
                                 &channel,
                                 pkt.call_id,
                                 pkt.stream_id,
                                 &RpcValidateBatchResp { verdicts: raw },
-                            );
+                            ) {
+                                break;
+                            }
                         }
                         Err(err) => {
-                            let _ = send_plugin_err(&channel, pkt.call_id, pkt.stream_id, &err);
+                            if send_plugin_err(&channel, pkt.call_id, pkt.stream_id, &err).is_err()
+                            {
+                                break;
+                            }
                         }
                     }
                 }
                 Err(err) => {
-                    let _ = send_err(&channel, pkt.call_id, pkt.stream_id, 1, &err.to_string());
+                    if send_err(&channel, pkt.call_id, pkt.stream_id, 1, &err.to_string()).is_err()
+                    {
+                        break;
+                    }
                 }
             },
             RpcOp::AnalyzeBatch => match decode_rpc_body::<RpcAnalyzeBatchReq>(&pkt.body) {
                 Ok(req) => match plugin.analyze_batch(&req.chunks) {
                     Ok(findings) => {
-                        let _ = send_ok(
+                        if !send_ok_or_handle(
                             &channel,
                             pkt.call_id,
                             pkt.stream_id,
                             &RpcAnalyzeBatchResp { findings },
-                        );
+                        ) {
+                            break;
+                        }
                     }
                     Err(err) => {
-                        let _ = send_plugin_err(&channel, pkt.call_id, pkt.stream_id, &err);
+                        if send_plugin_err(&channel, pkt.call_id, pkt.stream_id, &err).is_err() {
+                            break;
+                        }
                     }
                 },
                 Err(err) => {
-                    let _ = send_err(&channel, pkt.call_id, pkt.stream_id, 1, &err.to_string());
+                    if send_err(&channel, pkt.call_id, pkt.stream_id, 1, &err.to_string()).is_err()
+                    {
+                        break;
+                    }
                 }
             },
             other => {
@@ -394,15 +464,14 @@ fn handle_export_session(
 
     let mut session = match plugin.begin_export(&req.meta_json, sink) {
         Ok(s) => {
-            if send_ok(channel, begin_pkt.call_id, begin_pkt.stream_id, &()).is_err() {
+            if !send_ok_or_handle(channel, begin_pkt.call_id, begin_pkt.stream_id, &()) {
                 s.abort();
                 return false;
             }
             s
         }
         Err(err) => {
-            let _ = send_plugin_err(channel, begin_pkt.call_id, begin_pkt.stream_id, &err);
-            return true;
+            return send_plugin_err(channel, begin_pkt.call_id, begin_pkt.stream_id, &err).is_ok();
         }
     };
 
@@ -419,57 +488,78 @@ fn handle_export_session(
             RpcOp::WriteObjectV2 => match decode_rpc_body::<RpcWriteObjectReq>(&pkt.body) {
                 Ok(req) => match session.write_object(&req.object) {
                     Ok(()) => {
-                        let _ = send_ok(channel, pkt.call_id, pkt.stream_id, &());
+                        if !send_ok_or_handle(channel, pkt.call_id, pkt.stream_id, &()) {
+                            session.abort();
+                            return false;
+                        }
                     }
                     Err(err) => {
-                        let _ = send_plugin_err(channel, pkt.call_id, pkt.stream_id, &err);
+                        if send_plugin_err(channel, pkt.call_id, pkt.stream_id, &err).is_err() {
+                            session.abort();
+                            return false;
+                        }
                     }
                 },
                 Err(err) => {
-                    let _ = send_err(channel, pkt.call_id, pkt.stream_id, 1, &err.to_string());
+                    if send_err(channel, pkt.call_id, pkt.stream_id, 1, &err.to_string()).is_err() {
+                        session.abort();
+                        return false;
+                    }
                 }
             },
             RpcOp::WriteFindingV2 => match decode_rpc_body::<RpcWriteFindingReq>(&pkt.body) {
                 Ok(req) => match session.write_finding(&req.finding) {
                     Ok(()) => {
-                        let _ = send_ok(channel, pkt.call_id, pkt.stream_id, &());
+                        if !send_ok_or_handle(channel, pkt.call_id, pkt.stream_id, &()) {
+                            session.abort();
+                            return false;
+                        }
                     }
                     Err(err) => {
-                        let _ = send_plugin_err(channel, pkt.call_id, pkt.stream_id, &err);
+                        if send_plugin_err(channel, pkt.call_id, pkt.stream_id, &err).is_err() {
+                            session.abort();
+                            return false;
+                        }
                     }
                 },
                 Err(err) => {
-                    let _ = send_err(channel, pkt.call_id, pkt.stream_id, 1, &err.to_string());
+                    if send_err(channel, pkt.call_id, pkt.stream_id, 1, &err.to_string()).is_err() {
+                        session.abort();
+                        return false;
+                    }
                 }
             },
             RpcOp::WriteDistinctV2 => match decode_rpc_body::<RpcWriteDistinctReq>(&pkt.body) {
                 Ok(req) => match session.write_distinct(&req.distinct) {
                     Ok(()) => {
-                        let _ = send_ok(channel, pkt.call_id, pkt.stream_id, &());
+                        if !send_ok_or_handle(channel, pkt.call_id, pkt.stream_id, &()) {
+                            session.abort();
+                            return false;
+                        }
                     }
                     Err(err) => {
-                        let _ = send_plugin_err(channel, pkt.call_id, pkt.stream_id, &err);
+                        if send_plugin_err(channel, pkt.call_id, pkt.stream_id, &err).is_err() {
+                            session.abort();
+                            return false;
+                        }
                     }
                 },
                 Err(err) => {
-                    let _ = send_err(channel, pkt.call_id, pkt.stream_id, 1, &err.to_string());
+                    if send_err(channel, pkt.call_id, pkt.stream_id, 1, &err.to_string()).is_err() {
+                        session.abort();
+                        return false;
+                    }
                 }
             },
             RpcOp::FinishExport => {
-                match session.finish() {
-                    Ok(()) => {
-                        let _ = send_ok(channel, pkt.call_id, pkt.stream_id, &());
-                    }
-                    Err(err) => {
-                        let _ = send_plugin_err(channel, pkt.call_id, pkt.stream_id, &err);
-                    }
-                }
-                return true;
+                return match session.finish() {
+                    Ok(()) => send_ok_or_handle(channel, pkt.call_id, pkt.stream_id, &()),
+                    Err(err) => send_plugin_err(channel, pkt.call_id, pkt.stream_id, &err).is_ok(),
+                };
             }
             RpcOp::AbortExport => {
                 session.abort();
-                let _ = send_ok(channel, pkt.call_id, pkt.stream_id, &());
-                return true;
+                return send_ok_or_handle(channel, pkt.call_id, pkt.stream_id, &());
             }
             RpcOp::Shutdown => {
                 session.abort();
@@ -512,6 +602,29 @@ fn send_ok<T: Serialize>(
     let mut ch = channel.lock().unwrap_or_else(PoisonError::into_inner);
     ch.send_frame(FrameStatus::Ok, &payload, None, None)?;
     Ok(())
+}
+
+/// Sends a `ResponseOk` frame. On [`IpcFault::OversizedFrame`], replies with `ResponseErr`
+/// (`ADS_ERR_RESOURCE_LIMIT`) so the host receives an error instead of timing out.
+/// Returns `false` if the channel is closed/broken and the worker loop should exit.
+fn send_ok_or_handle<T: Serialize>(
+    channel: &Arc<Mutex<ShmChannel>>,
+    call_id: u64,
+    stream_id: u64,
+    val: &T,
+) -> bool {
+    match send_ok(channel, call_id, stream_id, val) {
+        Ok(()) => true,
+        Err(err @ IpcFault::OversizedFrame { .. }) => send_err(
+            channel,
+            call_id,
+            stream_id,
+            ADS_ERR_RESOURCE_LIMIT,
+            &err.to_string(),
+        )
+        .is_ok(),
+        Err(_) => false,
+    }
 }
 
 fn send_err(
@@ -641,9 +754,9 @@ impl RuntimeChildStream for RpcChildProxy {
                 self.call_id,
                 self.stream_id,
                 RpcOp::CbChildWrite,
-                &RpcCbChildWriteReq {
+                &RpcCbChildWriteReqRef {
                     child_id: self.child_id,
-                    data: chunk.to_vec(),
+                    data: chunk,
                 },
             )?;
         }
@@ -707,10 +820,10 @@ impl RuntimeExtractorSink for RpcSinkProxy {
                     self.call_id,
                     self.stream_id,
                     RpcOp::CbEmitChunkV2,
-                    &RpcCbEmitChunkReq {
-                        text: slice.to_owned(),
+                    &RpcCbEmitChunkReqRef {
+                        text: slice,
                         base_offset: chunk_base,
-                        encoding: encoding.map(str::to_owned),
+                        encoding,
                         offset_map: None,
                     },
                 )?;
@@ -723,11 +836,11 @@ impl RuntimeExtractorSink for RpcSinkProxy {
             self.call_id,
             self.stream_id,
             RpcOp::CbEmitChunkV2,
-            &RpcCbEmitChunkReq {
-                text: text.to_owned(),
+            &RpcCbEmitChunkReqRef {
+                text,
                 base_offset,
-                encoding: encoding.map(str::to_owned),
-                offset_map: offset_map.cloned(),
+                encoding,
+                offset_map,
             },
         )?;
         Ok(())
@@ -787,9 +900,7 @@ impl RuntimeExtractorSink for RpcSinkProxy {
             self.call_id,
             self.stream_id,
             RpcOp::CbEmitRecordBatchV2,
-            &RpcCbEmitRecordBatchReq {
-                fields: fields.to_vec(),
-            },
+            &RpcCbEmitRecordBatchReqRef { fields },
         )?;
         Ok(())
     }
@@ -859,9 +970,7 @@ impl RuntimeExportSink for RpcExportSinkProxy {
                 call_id,
                 self.stream_id,
                 RpcOp::CbExportSinkWrite,
-                &RpcExportSinkWriteReq {
-                    data: chunk.to_vec(),
-                },
+                &RpcExportSinkWriteReqRef { data: chunk },
             )?;
         }
         Ok(())

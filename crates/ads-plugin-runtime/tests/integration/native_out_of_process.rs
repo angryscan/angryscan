@@ -5,7 +5,7 @@ use std::thread;
 use std::time::Duration;
 
 use ads_mem::{MemoryGovernor, MemoryProfile};
-use ads_plugin::{PluginError, PluginKind, PluginState};
+use ads_plugin::{ADS_ERR_RESOURCE_LIMIT, PluginError, PluginKind, PluginState};
 use ads_plugin_runtime::{
     OutOfProcessPool, OutOfProcessPoolConfig, RuntimeChildStream, RuntimeExportDistinct,
     RuntimeExportFinding, RuntimeExportObject, RuntimeExportObjectStatus, RuntimeExportSink,
@@ -14,6 +14,7 @@ use ads_plugin_runtime::{
     effective_pool_size,
 };
 use ads_types::LocatorSegment;
+use ads_validate::Verdict;
 
 use crate::c_fixtures;
 
@@ -602,4 +603,88 @@ fn oop_pool_hang_and_crash_disable_after_3_faults_while_cancel_does_not_penalize
     let err4 = pool.extract_stream(&mut src, &RuntimeExtractContext::default(), &mut sink, None);
     assert!(err4.is_err());
     assert_eq!(pool.fault_summary().fault_count, 3);
+}
+
+#[test]
+fn oop_pool_validate_batch_and_invalid_verdict_byte() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let governor = Arc::new(MemoryGovernor::from_system(MemoryProfile::Balanced));
+    let cfg = OutOfProcessPoolConfig {
+        effective_cpu_threads: 1,
+        max_oop_workers: 1,
+        host_binary_override: Some(plugin_host_bin_path()),
+        ..OutOfProcessPoolConfig::default()
+    };
+    let pool = OutOfProcessPool::new(
+        "test.validator.oop",
+        PluginKind::Validator,
+        c_fixtures::validator_cdylib_path().to_path_buf(),
+        tmp.path().to_path_buf(),
+        b"{}".to_vec(),
+        governor,
+        cfg,
+    )
+    .expect("create validator pool");
+
+    let verdicts = pool
+        .validate_batch("ru.inn", &[b"OK:123", b"BAD:456"], None)
+        .expect("valid validate_batch");
+    assert_eq!(verdicts, vec![Verdict::Pass, Verdict::Fail]);
+
+    let err = pool
+        .validate_batch("ru.inn", &[b"BAD_VERDICT"], None)
+        .expect_err("invalid verdict byte 99 must fail");
+    assert!(
+        err.to_string().contains("invalid verdict") || err.to_string().contains("99"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn oop_pool_propagates_max_frame_payload_bytes_and_handles_oversized_response() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let governor = Arc::new(MemoryGovernor::from_system(MemoryProfile::Balanced));
+    let cfg = OutOfProcessPoolConfig {
+        effective_cpu_threads: 1,
+        max_oop_workers: 1,
+        max_frame_payload_bytes: 16 * 1024, // 16 KiB limit; $.large returns ~80 KiB
+        frame_deadline: Duration::from_secs(2),
+        host_binary_override: Some(plugin_host_bin_path()),
+        ..OutOfProcessPoolConfig::default()
+    };
+    let pool = OutOfProcessPool::new(
+        "test.extractor.max_frame",
+        PluginKind::Extractor,
+        c_fixtures::extractor_cdylib_path().to_path_buf(),
+        tmp.path().to_path_buf(),
+        b"{}".to_vec(),
+        governor,
+        cfg,
+    )
+    .expect("create extractor pool");
+
+    let mut src = MemSource::new(b"TESTFMT".to_vec());
+    let large_segs = [LocatorSegment::JsonPath {
+        path: String::from("$.large"),
+    }];
+    let err = pool
+        .resolve_locator_text(&mut src, &large_segs, None)
+        .expect_err("80 KiB response must fail against 16 KiB max_frame_payload_bytes");
+    assert!(
+        matches!(
+            err,
+            PluginError::PluginInvocationFailed {
+                status: ADS_ERR_RESOURCE_LIMIT,
+                ..
+            }
+        ),
+        "expected ADS_ERR_RESOURCE_LIMIT, got {err:?}"
+    );
+
+    // Worker must still be healthy and handle a subsequent normal response.
+    let resolved = pool
+        .resolve_locator_text(&mut src, &[], None)
+        .expect("worker must remain healthy after OversizedFrame error")
+        .expect("resolved text");
+    assert_eq!(resolved.text, "resolved-leaf");
 }

@@ -425,3 +425,29 @@ fn native_in_process_exporter_validator_and_analyzer_ops() {
         "ABORTED\n"
     );
 }
+
+#[test]
+fn native_in_process_resolve_locator_text_resizes_buffer_above_64kib() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let governor = Arc::new(MemoryGovernor::from_system(MemoryProfile::Balanced));
+    let plugin = NativeInProcessRuntime::load_from_path(
+        c_fixtures::extractor_cdylib_path(),
+        tmp.path(),
+        PluginKind::Extractor,
+        b"{}",
+        governor,
+    )
+    .expect("load native extractor");
+
+    let mut source = MemSource::new(b"TESTFMT".to_vec());
+    let segs = [LocatorSegment::JsonPath {
+        path: String::from("$.large"),
+    }];
+    let resolved = plugin
+        .resolve_locator_text(&mut source, &segs)
+        .expect("resolve_locator_text must resize on ADS_ERR_BUFFER_TOO_SMALL")
+        .expect("resolved large payload");
+    assert_eq!(resolved.text.len(), 80 * 1024);
+    assert!(resolved.text.bytes().all(|b| b == b'A'));
+    assert_eq!(resolved.format.as_deref(), Some("testfmt"));
+}

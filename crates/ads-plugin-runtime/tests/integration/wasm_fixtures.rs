@@ -185,6 +185,11 @@ pub extern "C" fn validate_batch(list_ptr: *const u32, list_len: usize) -> *mut 
                 core::arch::wasm32::unreachable();
             }
         }
+        if data == b"SHORT_VERDICTS" {
+            // Deliberately return fewer verdicts than candidates (protocol violation).
+            verdicts.clear();
+            break;
+        }
         if data.len() >= 3 && &data[..3] == b"OK:" {
             verdicts.push(0u8); // verdict::pass
         } else {
@@ -330,6 +335,8 @@ pub extern "C" fn open_stream(params_ptr: *const u32) -> *mut u8 {
             mode = 1;
         } else if name == b"oom" {
             mode = 2;
+        } else if name == b"dup_child" {
+            mode = 3;
         }
     }
     MODE.store(mode, Ordering::Relaxed);
@@ -369,6 +376,7 @@ pub extern "C" fn next_event(_handle: u64, _max_bytes: u32) -> *mut u8 {
     }
 
     let step = STEP.fetch_add(1, Ordering::Relaxed);
+    let effective_step = if mode == 3 && step < 2 { 1 } else { step };
     unsafe {
         let p = ret_ptr();
         // Result<Option<ExtractorEvent>, PluginError>:
@@ -377,7 +385,7 @@ pub extern "C" fn next_event(_handle: u64, _max_bytes: u32) -> *mut u8 {
         // [16]: ExtractorEvent disc
         // [24]: ExtractorEvent payload (align 8)
         w_u8(p, 0, 0); // Ok
-        match step {
+        match effective_step {
             0 => {
                 // Some(chunk(chunk-data { data, base-offset: Some(0), encoding: Some("utf-8"), offset-map: None }))
                 let txt = b"wasm-extracted-text";

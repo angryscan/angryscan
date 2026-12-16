@@ -11,7 +11,7 @@ use std::io::Cursor;
 use ads_plugin::{IpcFault, PluginKind};
 use ads_types::LocatorSegment;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::types::{
     RuntimeChunkInput, RuntimeExportDistinct, RuntimeExportFinding, RuntimeExportObject,
@@ -212,6 +212,23 @@ pub struct RpcProbeReq {
     pub info: RuntimeProbeInfo,
 }
 
+impl Drop for RpcProbeReq {
+    fn drop(&mut self) {
+        self.info.head.zeroize();
+        if let Some(tail) = &mut self.info.tail {
+            tail.zeroize();
+        }
+    }
+}
+
+impl ZeroizeOnDrop for RpcProbeReq {}
+
+/// Borrowing serialization wrapper for [`RpcProbeReq`].
+#[derive(Debug, Serialize)]
+pub struct RpcProbeReqRef<'a> {
+    pub info: &'a RuntimeProbeInfo,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RpcProbeResp {
     pub supported: bool,
@@ -244,9 +261,15 @@ pub struct RpcCbReadAtReq {
     pub max_bytes: u32,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct RpcCbReadResp {
     pub data: Vec<u8>,
+}
+
+/// Borrowing serialization wrapper for [`RpcCbReadResp`].
+#[derive(Debug, Serialize)]
+pub struct RpcCbReadRespRef<'a> {
+    pub data: &'a [u8],
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -255,6 +278,23 @@ pub struct RpcCbEmitChunkReq {
     pub base_offset: Option<u64>,
     pub encoding: Option<String>,
     pub offset_map: Option<RuntimeOffsetMap>,
+}
+
+impl Drop for RpcCbEmitChunkReq {
+    fn drop(&mut self) {
+        self.text.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for RpcCbEmitChunkReq {}
+
+/// Borrowing serialization wrapper for [`RpcCbEmitChunkReq`].
+#[derive(Debug, Serialize)]
+pub struct RpcCbEmitChunkReqRef<'a> {
+    pub text: &'a str,
+    pub base_offset: Option<u64>,
+    pub encoding: Option<&'a str>,
+    pub offset_map: Option<&'a RuntimeOffsetMap>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -281,6 +321,21 @@ pub struct RpcCbChildWriteReq {
     pub data: Vec<u8>,
 }
 
+impl Drop for RpcCbChildWriteReq {
+    fn drop(&mut self) {
+        self.data.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for RpcCbChildWriteReq {}
+
+/// Borrowing serialization wrapper for [`RpcCbChildWriteReq`].
+#[derive(Debug, Serialize)]
+pub struct RpcCbChildWriteReqRef<'a> {
+    pub child_id: u64,
+    pub data: &'a [u8],
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RpcCbChildIdReq {
     pub child_id: u64,
@@ -289,6 +344,22 @@ pub struct RpcCbChildIdReq {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RpcCbEmitRecordBatchReq {
     pub fields: Vec<RuntimeRecordField>,
+}
+
+impl Drop for RpcCbEmitRecordBatchReq {
+    fn drop(&mut self) {
+        for field in &mut self.fields {
+            field.value.zeroize();
+        }
+    }
+}
+
+impl ZeroizeOnDrop for RpcCbEmitRecordBatchReq {}
+
+/// Borrowing serialization wrapper for [`RpcCbEmitRecordBatchReq`].
+#[derive(Debug, Serialize)]
+pub struct RpcCbEmitRecordBatchReqRef<'a> {
+    pub fields: &'a [RuntimeRecordField],
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -324,6 +395,25 @@ pub struct RpcResolveLocatorResp {
     pub resolved: Option<RuntimeResolvedLocatorText>,
 }
 
+impl Drop for RpcResolveLocatorResp {
+    fn drop(&mut self) {
+        if let Some(resolved) = &mut self.resolved {
+            resolved.text.zeroize();
+            if let Some(header) = &mut resolved.header_line {
+                header.zeroize();
+            }
+        }
+    }
+}
+
+impl ZeroizeOnDrop for RpcResolveLocatorResp {}
+
+/// Borrowing serialization wrapper for [`RpcResolveLocatorResp`].
+#[derive(Debug, Serialize)]
+pub struct RpcResolveLocatorRespRef<'a> {
+    pub resolved: Option<&'a RuntimeResolvedLocatorText>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RpcResolveArchiveEntryReq {
     pub total_len: Option<u64>,
@@ -347,20 +437,80 @@ pub struct RpcWriteFindingReq {
     pub finding: RuntimeExportFinding,
 }
 
+impl Drop for RpcWriteFindingReq {
+    fn drop(&mut self) {
+        self.finding.masked_preview.zeroize();
+        if let Some(ctx) = &mut self.finding.sanitized_context {
+            ctx.zeroize();
+        }
+        if let Some(raw) = &mut self.finding.raw_value {
+            raw.zeroize();
+        }
+    }
+}
+
+impl ZeroizeOnDrop for RpcWriteFindingReq {}
+
+/// Borrowing serialization wrapper for [`RpcWriteFindingReq`].
+#[derive(Debug, Serialize)]
+pub struct RpcWriteFindingReqRef<'a> {
+    pub finding: &'a RuntimeExportFinding,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RpcWriteDistinctReq {
     pub distinct: RuntimeExportDistinct,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+impl Drop for RpcWriteDistinctReq {
+    fn drop(&mut self) {
+        self.distinct.masked_preview.zeroize();
+        if let Some(raw) = &mut self.distinct.raw_value {
+            raw.zeroize();
+        }
+    }
+}
+
+impl ZeroizeOnDrop for RpcWriteDistinctReq {}
+
+/// Borrowing serialization wrapper for [`RpcWriteDistinctReq`].
+#[derive(Debug, Serialize)]
+pub struct RpcWriteDistinctReqRef<'a> {
+    pub distinct: &'a RuntimeExportDistinct,
+}
+
+#[derive(Debug, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct RpcExportSinkWriteReq {
     pub data: Vec<u8>,
+}
+
+/// Borrowing serialization wrapper for [`RpcExportSinkWriteReq`].
+#[derive(Debug, Serialize)]
+pub struct RpcExportSinkWriteReqRef<'a> {
+    pub data: &'a [u8],
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RpcValidateBatchReq {
     pub detector_key: String,
     pub candidates: Vec<Vec<u8>>,
+}
+
+impl Drop for RpcValidateBatchReq {
+    fn drop(&mut self) {
+        for cand in &mut self.candidates {
+            cand.zeroize();
+        }
+    }
+}
+
+impl ZeroizeOnDrop for RpcValidateBatchReq {}
+
+/// Borrowing serialization wrapper for [`RpcValidateBatchReq`].
+#[derive(Debug, Serialize)]
+pub struct RpcValidateBatchReqRef<'a> {
+    pub detector_key: &'a str,
+    pub candidates: &'a [&'a [u8]],
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -371,6 +521,22 @@ pub struct RpcValidateBatchResp {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RpcAnalyzeBatchReq {
     pub chunks: Vec<RuntimeChunkInput>,
+}
+
+impl Drop for RpcAnalyzeBatchReq {
+    fn drop(&mut self) {
+        for chunk in &mut self.chunks {
+            chunk.data.zeroize();
+        }
+    }
+}
+
+impl ZeroizeOnDrop for RpcAnalyzeBatchReq {}
+
+/// Borrowing serialization wrapper for [`RpcAnalyzeBatchReq`].
+#[derive(Debug, Serialize)]
+pub struct RpcAnalyzeBatchReqRef<'a> {
+    pub chunks: &'a [RuntimeChunkInput],
 }
 
 #[derive(Debug, Serialize, Deserialize)]

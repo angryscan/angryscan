@@ -12,17 +12,19 @@ use std::sync::Arc;
 
 use ads_mem::MemoryGovernor;
 use ads_plugin::{
-    ADS_EXPORT_DISTINCT_V1_2_STRUCT_SIZE, ADS_EXPORT_FINDING_V1_2_STRUCT_SIZE,
-    ADS_EXPORT_OBJECT_V1_2_STRUCT_SIZE, ADS_EXPORT_SINK_V1_2_STRUCT_SIZE,
-    ADS_EXPORTER_OPS_V1_2_STRUCT_SIZE, ADS_EXTRACT_CONTEXT_V1_2_STRUCT_SIZE,
-    ADS_EXTRACT_OUTCOME_COMPLETED, ADS_EXTRACT_OUTCOME_ESCALATE, ADS_EXTRACT_OUTCOME_SKIPPED,
+    ADS_ERR_BUFFER_TOO_SMALL, ADS_ERR_INTERNAL_PANIC, ADS_ERR_INVALID_ARGUMENT,
+    ADS_ERR_RESOURCE_LIMIT, ADS_EXPORT_DISTINCT_V1_2_STRUCT_SIZE,
+    ADS_EXPORT_FINDING_V1_2_STRUCT_SIZE, ADS_EXPORT_OBJECT_V1_2_STRUCT_SIZE,
+    ADS_EXPORT_SINK_V1_2_STRUCT_SIZE, ADS_EXPORTER_OPS_V1_2_STRUCT_SIZE,
+    ADS_EXTRACT_CONTEXT_V1_2_STRUCT_SIZE, ADS_EXTRACT_OUTCOME_COMPLETED,
+    ADS_EXTRACT_OUTCOME_ESCALATE, ADS_EXTRACT_OUTCOME_SKIPPED,
     ADS_EXTRACT_OUTCOME_V1_2_STRUCT_SIZE, ADS_EXTRACTOR_CAPABILITIES_V1_2_STRUCT_SIZE,
     ADS_EXTRACTOR_OPS_V1_2_STRUCT_SIZE, ADS_EXTRACTOR_SINK_V1_2_STRUCT_SIZE,
     ADS_LOCATOR_ARCHIVE_ENTRY, ADS_LOCATOR_DB_CELL, ADS_LOCATOR_DB_RECORD,
     ADS_LOCATOR_DOCUMENT_PAGE, ADS_LOCATOR_FILE_BYTE_RANGE, ADS_LOCATOR_JSON_PATH,
     ADS_LOCATOR_SEGMENT_V1_2_STRUCT_SIZE, ADS_LOCATOR_SPREADSHEET_CELL,
     ADS_MAX_RESOLVE_LOCATOR_JSON_BYTES, ADS_OFFSET_MAP_IDENTITY, ADS_OFFSET_MAP_RUNS,
-    ADS_OFFSET_MAP_V1_2_STRUCT_SIZE, ADS_READ_PLAN_FAST_SCAN, ADS_READ_PLAN_FULL,
+    ADS_OFFSET_MAP_V1_2_STRUCT_SIZE, ADS_OK, ADS_READ_PLAN_FAST_SCAN, ADS_READ_PLAN_FULL,
     ADS_RECORD_FIELD_V1_2_STRUCT_SIZE, AdsChildStreamV1, AdsChunkInputV1, AdsExportDistinctV1,
     AdsExportDistinctV1_2, AdsExportFindingV1, AdsExportFindingV1_2, AdsExportObjectV1,
     AdsExportObjectV1_2, AdsExportSinkV1, AdsExporterOpsV1, AdsExtractContextV1_2,
@@ -46,12 +48,6 @@ use crate::types::{
     RuntimeResolvedLocatorText, RuntimeSpanFinding,
 };
 use crate::verify::VerifiedInstalledModule;
-
-const ADS_OK: i32 = 0;
-const ADS_ERR_INVALID_ARGUMENT: i32 = 1;
-const ADS_ERR_BUFFER_TOO_SMALL: i32 = 10;
-const ADS_ERR_RESOURCE_LIMIT: i32 = 12;
-const ADS_ERR_INTERNAL_PANIC: i32 = 255;
 
 /// Entrypoint facade for loading native `ADS_ABI_V1` plugins in-process.
 #[derive(Debug, Default, Clone, Copy)]
@@ -90,8 +86,9 @@ impl NativeInProcessRuntime {
         })?;
 
         let host = AdsHostApi::for_kind(governor, expected_kind).with_module_dir(module_dir_utf8);
-        let host_table = Box::new(host.v1_table());
-        let host_table_ptr: *const AdsHostApiV1 = &raw const *host_table;
+        #[allow(clippy::arc_with_non_send_sync)]
+        let host_table = Arc::new(host.v1_table());
+        let host_table_ptr: *const AdsHostApiV1 = Arc::as_ptr(&host_table);
 
         // SAFETY: `library_path` points to a native shared library verified by the caller.
         let library = unsafe { Library::new(library_path) }.map_err(|err| {
@@ -178,7 +175,7 @@ pub struct LoadedNativePlugin {
     plugin_id: Option<String>,
     plugin_version: Option<String>,
     host: AdsHostApi,
-    host_table: Box<AdsHostApiV1>,
+    host_table: Arc<AdsHostApiV1>,
     _library: Arc<Library>,
 }
 
@@ -263,16 +260,19 @@ impl LoadedNativePlugin {
             })
             .collect();
         let mut raw_verdicts = vec![2u8; candidates.len()];
+        let (key_ptr, key_len) = str_ptr(detector_key);
+        let slices_ptr = slice_ptr(&slices);
+        let verdicts_ptr = slice_mut_ptr(&mut raw_verdicts);
 
         // SAFETY: All slices and `raw_verdicts` live for the duration of the FFI call.
         let status = catch_unwind(AssertUnwindSafe(|| unsafe {
             validate_fn(
                 self.state,
-                detector_key.as_ptr().cast::<c_char>(),
-                detector_key.len(),
-                slices.as_ptr(),
+                key_ptr,
+                key_len,
+                slices_ptr,
                 slices.len(),
-                raw_verdicts.as_mut_ptr(),
+                verdicts_ptr,
             )
         }))
         .unwrap_or(ADS_ERR_INTERNAL_PANIC);
@@ -335,12 +335,13 @@ impl LoadedNativePlugin {
 
         let mut out_ptr: *mut AdsSpanFindingV1 = ptr::null_mut();
         let mut out_count: usize = 0;
+        let chunks_ptr = slice_ptr(&raw_chunks);
 
         // SAFETY: `raw_chunks` borrows `chunks`, which outlives this call.
         let status = catch_unwind(AssertUnwindSafe(|| unsafe {
             analyze_fn(
                 self.state,
-                raw_chunks.as_ptr(),
+                chunks_ptr,
                 raw_chunks.len(),
                 &raw mut out_ptr,
                 &raw mut out_count,
@@ -573,7 +574,7 @@ impl LoadedNativePlugin {
         };
         let raw_source = build_c_source(&mut source_state);
         let raw_sink = build_c_sink(&mut sink_state);
-        let host_ptr: *const AdsHostApiV1 = &raw const *self.host_table;
+        let host_ptr: *const AdsHostApiV1 = Arc::as_ptr(&self.host_table);
 
         if ops.struct_size >= ADS_EXTRACTOR_OPS_V1_2_STRUCT_SIZE
             && let Some(extract_v2) = ops.extract_stream_v2
@@ -697,9 +698,10 @@ impl LoadedNativePlugin {
             last_error: None,
         };
         let raw_source = build_c_source(&mut source_state);
-        let host_ptr: *const AdsHostApiV1 = &raw const *self.host_table;
+        let host_ptr: *const AdsHostApiV1 = Arc::as_ptr(&self.host_table);
         let raw_segments: Vec<AdsLocatorSegmentV1_2> =
             segments.iter().map(encode_locator_segment_v1_2).collect();
+        let segs_ptr = slice_ptr(&raw_segments);
 
         let mut buf = vec![0u8; 64 * 1024];
         loop {
@@ -714,7 +716,7 @@ impl LoadedNativePlugin {
                     self.state,
                     host_ptr,
                     &raw const raw_source,
-                    raw_segments.as_ptr(),
+                    segs_ptr,
                     raw_segments.len(),
                     &raw mut out_slice,
                 )
@@ -802,11 +804,12 @@ impl LoadedNativePlugin {
             last_error: None,
         };
         let raw_source = build_c_source(&mut source_state);
-        let host_ptr: *const AdsHostApiV1 = &raw const *self.host_table;
+        let host_ptr: *const AdsHostApiV1 = Arc::as_ptr(&self.host_table);
         let child_box = Box::into_raw(Box::new(ChildStreamBox {
             inner: Some(child_stream),
         }));
         let raw_child = build_c_child_stream(child_box);
+        let (entry_ptr, entry_len) = str_ptr(entry_path);
 
         // SAFETY: All pointers remain valid for `resolve_archive_entry`.
         let status = catch_unwind(AssertUnwindSafe(|| unsafe {
@@ -814,8 +817,8 @@ impl LoadedNativePlugin {
                 self.state,
                 host_ptr,
                 &raw const raw_source,
-                entry_path.as_ptr().cast::<c_char>(),
-                entry_path.len(),
+                entry_ptr,
+                entry_len,
                 &raw const raw_child,
             )
         }))
@@ -870,6 +873,24 @@ impl LoadedNativePlugin {
             return Err(PluginError::UnsupportedPluginKind(self.kind));
         };
 
+        // Resolve begin_export function BEFORE allocating `ExportSinkHolder` to avoid leaking on None.
+        let begin_v2 = if ops.struct_size >= ADS_EXPORTER_OPS_V1_2_STRUCT_SIZE {
+            ops.begin_export_v2
+        } else {
+            None
+        };
+        let begin_v1 = if begin_v2.is_none() {
+            Some(
+                ops.begin_export
+                    .ok_or(PluginError::PluginInvocationFailed {
+                        status: ADS_ERR_INVALID_ARGUMENT,
+                        message: String::from("exporter missing begin_export"),
+                    })?,
+            )
+        } else {
+            None
+        };
+
         let sink_holder_ptr = Box::into_raw(Box::new(ExportSinkHolder {
             sink,
             raw_sink: AdsExportSinkV1 {
@@ -887,17 +908,11 @@ impl LoadedNativePlugin {
             (*sink_holder_ptr).raw_sink.sink_ctx = sink_holder_ptr.cast::<c_void>();
             &raw const (*sink_holder_ptr).raw_sink
         };
-        let host_ptr: *const AdsHostApiV1 = &raw const *self.host_table;
-        let meta_ptr = if meta_json.is_empty() {
-            ptr::null()
-        } else {
-            meta_json.as_ptr()
-        };
+        let host_ptr: *const AdsHostApiV1 = Arc::as_ptr(&self.host_table);
+        let meta_ptr = slice_ptr(meta_json);
 
         let mut export_ctx: *mut c_void = ptr::null_mut();
-        let status = if ops.struct_size >= ADS_EXPORTER_OPS_V1_2_STRUCT_SIZE
-            && let Some(begin_v2) = ops.begin_export_v2
-        {
+        let status = if let Some(begin_v2) = begin_v2 {
             // SAFETY: `host_ptr`, `meta_ptr..len`, `raw_sink_ptr`, `&mut export_ctx` are valid.
             catch_unwind(AssertUnwindSafe(|| unsafe {
                 begin_v2(
@@ -910,11 +925,7 @@ impl LoadedNativePlugin {
                 )
             }))
             .unwrap_or(ADS_ERR_INTERNAL_PANIC)
-        } else {
-            let begin_v1 = ops.begin_export.ok_or(PluginError::PluginInvocationFailed {
-                status: ADS_ERR_INVALID_ARGUMENT,
-                message: String::from("exporter missing begin_export"),
-            })?;
+        } else if let Some(begin_v1) = begin_v1 {
             // SAFETY: `meta_ptr..len`, `raw_sink_ptr`, `&mut export_ctx` are valid.
             catch_unwind(AssertUnwindSafe(|| unsafe {
                 begin_v1(
@@ -926,6 +937,8 @@ impl LoadedNativePlugin {
                 )
             }))
             .unwrap_or(ADS_ERR_INTERNAL_PANIC)
+        } else {
+            unreachable!("begin_v1 is Some whenever begin_v2 is None")
         };
 
         if status != ADS_OK {
@@ -1321,6 +1334,22 @@ struct ChildStreamBox {
 struct ExportSinkHolder {
     sink: Box<dyn RuntimeExportSink>,
     raw_sink: AdsExportSinkV1,
+}
+
+fn slice_ptr<T>(s: &[T]) -> *const T {
+    if s.is_empty() {
+        ptr::null()
+    } else {
+        s.as_ptr()
+    }
+}
+
+fn slice_mut_ptr<T>(s: &mut [T]) -> *mut T {
+    if s.is_empty() {
+        ptr::null_mut()
+    } else {
+        s.as_mut_ptr()
+    }
 }
 
 fn str_ptr(s: &str) -> (*const c_char, usize) {

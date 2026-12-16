@@ -196,6 +196,14 @@ impl CallBudget {
     }
 }
 
+/// Internal classification of WASM invocation errors so only plugin-attributed
+/// faults penalize [`PluginSupervisor`], while host sink/child-stream errors and
+/// normal `Ok(None)` archive-entry misses leave the plugin healthy.
+enum WasmCallError {
+    Fault(PluginError),
+    NonFault(PluginError),
+}
+
 /// Unified channel message carrying both `host-source` pull requests and `sink`/archive events
 /// so the caller thread handles every event with zero sleep latency.
 enum BridgeMsg {
@@ -216,7 +224,7 @@ enum BridgeMsg {
     },
     ExtractorEvent {
         event: wit_extractor::ads::plugin::types::ExtractorEvent,
-        ack: mpsc::SyncSender<Result<(), PluginError>>,
+        ack: mpsc::SyncSender<Result<(), WasmCallError>>,
     },
     Escalate {
         reason_code: u32,
@@ -227,7 +235,7 @@ enum BridgeMsg {
     },
     ArchiveChunk {
         data: Vec<u8>,
-        ack: mpsc::SyncSender<Result<(), PluginError>>,
+        ack: mpsc::SyncSender<Result<(), WasmCallError>>,
     },
 }
 
@@ -553,6 +561,7 @@ impl WasmSandbox {
     }
 
     /// Invokes `extractor.open-stream` + `next-event` loop on an `extractor-plugin` component.
+    #[allow(clippy::too_many_lines)]
     pub fn extract_stream(
         &self,
         source: &mut dyn RuntimeExtractorSource,
@@ -577,7 +586,7 @@ impl WasmSandbox {
                     .map_err(map_wasm_trap)?
                     .map_err(map_wit_extractor_err)?;
 
-                let loop_res: Result<RuntimeExtractOutcome, PluginError> = (|| {
+                let loop_res: Result<RuntimeExtractOutcome, WasmCallError> = (|| {
                     loop {
                         // Reset per-call deadline on each active event iteration (heartbeat).
                         store.data_mut().budget.reset(call_deadline);
@@ -624,13 +633,17 @@ impl WasmSandbox {
                                         event: other,
                                         ack: ack_tx,
                                     })
-                                    .map_err(|_| PluginError::PluginInvocationFailed {
-                                        status: 1,
-                                        message: String::from("WASM event sink closed"),
+                                    .map_err(|_| {
+                                        WasmCallError::NonFault(PluginError::PluginInvocationFailed {
+                                            status: 1,
+                                            message: String::from("WASM event sink closed"),
+                                        })
                                     })?;
-                                ack_rx.recv().map_err(|_| PluginError::PluginInvocationFailed {
-                                    status: 1,
-                                    message: String::from("WASM event sink dropped"),
+                                ack_rx.recv().map_err(|_| {
+                                    WasmCallError::NonFault(PluginError::PluginInvocationFailed {
+                                        status: 1,
+                                        message: String::from("WASM event sink dropped"),
+                                    })
                                 })??;
                             }
                         }
@@ -725,12 +738,12 @@ impl WasmSandbox {
                     .map_err(map_wasm_trap)?
                     .map_err(map_wit_extractor_err)?;
                 let Some(handle) = handle_opt else {
-                    return Err(PluginError::PluginInvocationFailed {
+                    return Err(WasmCallError::NonFault(PluginError::PluginInvocationFailed {
                         status: 1,
                         message: format!("archive entry '{entry_owned}' not found"),
-                    });
+                    }));
                 };
-                let pull_res: Result<(), PluginError> = (|| {
+                let pull_res: Result<(), WasmCallError> = (|| {
                     loop {
                         store.data_mut().budget.reset(call_deadline);
                         let chunk = instance
@@ -748,13 +761,17 @@ impl WasmSandbox {
                                     data: bytes,
                                     ack: ack_tx,
                                 })
-                                .map_err(|_| PluginError::PluginInvocationFailed {
-                                    status: 1,
-                                    message: String::from("archive entry sink closed"),
+                                .map_err(|_| {
+                                    WasmCallError::NonFault(PluginError::PluginInvocationFailed {
+                                        status: 1,
+                                        message: String::from("archive entry sink closed"),
+                                    })
                                 })?;
-                            ack_rx.recv().map_err(|_| PluginError::PluginInvocationFailed {
-                                status: 1,
-                                message: String::from("archive entry sink dropped"),
+                            ack_rx.recv().map_err(|_| {
+                                WasmCallError::NonFault(PluginError::PluginInvocationFailed {
+                                    status: 1,
+                                    message: String::from("archive entry sink dropped"),
+                                })
                             })??;
                         }
                     }
@@ -767,7 +784,7 @@ impl WasmSandbox {
             },
             |msg| {
                 if let BridgeMsg::ArchiveChunk { data, ack } = msg {
-                    let _ = ack.send(child_stream.write(&data));
+                    let _ = ack.send(child_stream.write(&data).map_err(WasmCallError::NonFault));
                 }
             },
         );
@@ -810,19 +827,33 @@ impl WasmSandbox {
                     .ads_plugin_lifecycle()
                     .call_configure(&mut store, &cfg)
                     .map_err(map_wasm_trap)?
-                    .map_err(|e| PluginError::PluginInitFailed {
-                        status: i32::try_from(e.code).unwrap_or(1),
-                        message: e.message,
+                    .map_err(|e| {
+                        WasmCallError::Fault(PluginError::PluginInitFailed {
+                            status: i32::try_from(e.code).unwrap_or(1),
+                            message: e.message,
+                        })
                     })?;
             }
             let verdicts = instance
                 .ads_plugin_validator()
                 .call_validate_batch(&mut store, &wit_candidates)
                 .map_err(map_wasm_trap)?
-                .map_err(|e| PluginError::PluginInvocationFailed {
-                    status: i32::try_from(e.code).unwrap_or(1),
-                    message: e.message,
+                .map_err(|e| {
+                    WasmCallError::Fault(PluginError::PluginInvocationFailed {
+                        status: i32::try_from(e.code).unwrap_or(1),
+                        message: e.message,
+                    })
                 })?;
+            if verdicts.len() != candidates.len() {
+                return Err(WasmCallError::Fault(PluginError::PluginInvocationFailed {
+                    status: 1,
+                    message: format!(
+                        "WASM validate_batch verdict count mismatch: expected {}, got {}",
+                        candidates.len(),
+                        verdicts.len()
+                    ),
+                }));
+            }
             Ok(verdicts
                 .into_iter()
                 .map(|v| match v {
@@ -862,18 +893,22 @@ impl WasmSandbox {
                     .ads_plugin_lifecycle()
                     .call_configure(&mut store, &cfg)
                     .map_err(map_wasm_trap)?
-                    .map_err(|e| PluginError::PluginInitFailed {
-                        status: i32::try_from(e.code).unwrap_or(1),
-                        message: e.message,
+                    .map_err(|e| {
+                        WasmCallError::Fault(PluginError::PluginInitFailed {
+                            status: i32::try_from(e.code).unwrap_or(1),
+                            message: e.message,
+                        })
                     })?;
             }
             let findings = instance
                 .ads_plugin_analyzer()
                 .call_analyze_batch(&mut store, &wit_chunks)
                 .map_err(map_wasm_trap)?
-                .map_err(|e| PluginError::PluginInvocationFailed {
-                    status: i32::try_from(e.code).unwrap_or(1),
-                    message: e.message,
+                .map_err(|e| {
+                    WasmCallError::Fault(PluginError::PluginInvocationFailed {
+                        status: i32::try_from(e.code).unwrap_or(1),
+                        message: e.message,
+                    })
                 })?;
             Ok(findings
                 .into_iter()
@@ -909,7 +944,7 @@ impl WasmSandbox {
 
     fn finish_supervised<T>(
         &self,
-        res: Result<T, PluginError>,
+        res: Result<T, WasmCallError>,
         cancel: Option<&AtomicBool>,
     ) -> Result<T, PluginError> {
         match res {
@@ -920,7 +955,7 @@ impl WasmSandbox {
                     .record_success();
                 Ok(v)
             }
-            Err(err) => {
+            Err(WasmCallError::Fault(err)) => {
                 if !cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                     self.supervisor
                         .lock()
@@ -929,6 +964,7 @@ impl WasmSandbox {
                 }
                 Err(err)
             }
+            Err(WasmCallError::NonFault(err)) => Err(err),
         }
     }
 
@@ -967,7 +1003,7 @@ impl WasmSandbox {
         &self,
         bridge_tx: Option<mpsc::SyncSender<BridgeMsg>>,
         local_cancel: Option<Arc<AtomicBool>>,
-    ) -> Result<(Store<ExtractorStoreState>, wit_extractor::ExtractorPlugin), PluginError> {
+    ) -> Result<(Store<ExtractorStoreState>, wit_extractor::ExtractorPlugin), WasmCallError> {
         let state = ExtractorStoreState {
             limiter: GovernorResourceLimiter::new(
                 Arc::clone(&self.governor),
@@ -1009,9 +1045,13 @@ impl WasmSandbox {
     /// Runs `f` directly on the calling thread when `cancel` is `None` (zero extra thread / zero
     /// sleep overhead). When `cancel` is `Some`, mirrors it into an owned `Arc<AtomicBool>` polled
     /// by a lightweight `Condvar` watcher so sibling calls on the shared `Engine` are never affected.
-    fn with_local_cancel<T, F>(&self, cancel: Option<&AtomicBool>, f: F) -> Result<T, PluginError>
+    fn with_local_cancel<T, F>(
+        &self,
+        cancel: Option<&AtomicBool>,
+        f: F,
+    ) -> Result<T, WasmCallError>
     where
-        F: FnOnce(Option<Arc<AtomicBool>>) -> Result<T, PluginError>,
+        F: FnOnce(Option<Arc<AtomicBool>>) -> Result<T, WasmCallError>,
     {
         let Some(ext_cancel) = cancel else {
             return f(None);
@@ -1055,10 +1095,13 @@ impl WasmSandbox {
         cancel: Option<&AtomicBool>,
         wasm_fn: F,
         mut on_event: OnEvent,
-    ) -> Result<T, PluginError>
+    ) -> Result<T, WasmCallError>
     where
         T: Send,
-        F: FnOnce(mpsc::SyncSender<BridgeMsg>, Option<Arc<AtomicBool>>) -> Result<T, PluginError>
+        F: FnOnce(
+                mpsc::SyncSender<BridgeMsg>,
+                Option<Arc<AtomicBool>>,
+            ) -> Result<T, WasmCallError>
             + Send,
         OnEvent: FnMut(BridgeMsg),
     {
@@ -1132,12 +1175,12 @@ impl WasmSandbox {
             while let Ok(msg) = bridge_rx.try_recv() {
                 on_event(msg);
             }
-            handle
-                .join()
-                .unwrap_or_else(|_| Err(PluginError::PluginInvocationFailed {
+            handle.join().unwrap_or_else(|_| {
+                Err(WasmCallError::Fault(PluginError::PluginInvocationFailed {
                     status: 255,
                     message: String::from("WASM execution thread panicked"),
                 }))
+            })
         })
     }
 }
@@ -1211,46 +1254,59 @@ fn apply_wasm_event(
     ev: wit_extractor::ads::plugin::types::ExtractorEvent,
     sink: &mut dyn RuntimeExtractorSink,
     children: &mut BTreeMap<u64, Box<dyn RuntimeChildStream>>,
-) -> Result<(), PluginError> {
+) -> Result<(), WasmCallError> {
     use wit_extractor::ads::plugin::types::ExtractorEvent;
     match ev {
         ExtractorEvent::Chunk(c) => {
-            let text = String::from_utf8(c.data).map_err(|_| PluginError::PluginInvocationFailed {
-                status: 1,
-                message: String::from("WASM extractor emitted invalid UTF-8 chunk"),
+            let text = String::from_utf8(c.data).map_err(|_| {
+                WasmCallError::Fault(PluginError::PluginInvocationFailed {
+                    status: 1,
+                    message: String::from("WASM extractor emitted invalid UTF-8 chunk"),
+                })
             })?;
             let omap = c.offset_map.map(from_wit_offset_map);
             sink.emit_chunk(&text, c.base_offset, c.encoding.as_deref(), omap.as_ref())
+                .map_err(WasmCallError::NonFault)
         }
-        ExtractorEvent::LocatorPush(seg) => sink.push_locator(from_wit_locator_segment(seg)),
+        ExtractorEvent::LocatorPush(seg) => sink
+            .push_locator(from_wit_locator_segment(seg))
+            .map_err(WasmCallError::NonFault),
         ExtractorEvent::LocatorPop => {
             sink.pop_locator();
             Ok(())
         }
         ExtractorEvent::ChildOpen(open) => {
+            if children.contains_key(&open.child_id) {
+                return Err(WasmCallError::Fault(PluginError::PluginInvocationFailed {
+                    status: 1,
+                    message: format!("duplicate WASM child_id {}", open.child_id),
+                }));
+            }
             let loc = from_wit_locator_segment(open.meta.locator);
-            let child = sink.open_child_stream(
-                &open.meta.entry_path,
-                open.meta.known_len,
-                Some(loc),
-                open.meta.mime_hint.as_deref(),
-            )?;
+            let child = sink
+                .open_child_stream(
+                    &open.meta.entry_path,
+                    open.meta.known_len,
+                    Some(loc),
+                    open.meta.mime_hint.as_deref(),
+                )
+                .map_err(WasmCallError::NonFault)?;
             children.insert(open.child_id, child);
             Ok(())
         }
         ExtractorEvent::ChildChunk(chunk) => match children.get_mut(&chunk.child_id) {
-            Some(child) => child.write(&chunk.data),
-            None => Err(PluginError::PluginInvocationFailed {
+            Some(child) => child.write(&chunk.data).map_err(WasmCallError::NonFault),
+            None => Err(WasmCallError::Fault(PluginError::PluginInvocationFailed {
                 status: 1,
                 message: format!("unknown WASM child_id {}", chunk.child_id),
-            }),
+            })),
         },
         ExtractorEvent::ChildFinish(child_id) => match children.remove(&child_id) {
-            Some(child) => child.finish(),
-            None => Err(PluginError::PluginInvocationFailed {
+            Some(child) => child.finish().map_err(WasmCallError::NonFault),
+            None => Err(WasmCallError::Fault(PluginError::PluginInvocationFailed {
                 status: 1,
                 message: format!("unknown WASM child_id {child_id}"),
-            }),
+            })),
         },
         ExtractorEvent::ChildAbort(abort) => {
             if let Some(child) = children.remove(&abort.child_id) {
@@ -1273,13 +1329,16 @@ fn apply_wasm_event(
                 })
                 .collect();
             sink.emit_record_batch(&converted)
+                .map_err(WasmCallError::NonFault)
         }
-        ExtractorEvent::Progress(p) => sink.emit_progress(&RuntimeProgressInfo {
-            scanned_bytes_delta: p.scanned_bytes_delta,
-            structural_unit: p.structural_unit,
-            current: p.current,
-            total: p.total,
-        }),
+        ExtractorEvent::Progress(p) => sink
+            .emit_progress(&RuntimeProgressInfo {
+                scanned_bytes_delta: p.scanned_bytes_delta,
+                structural_unit: p.structural_unit,
+                current: p.current,
+                total: p.total,
+            })
+            .map_err(WasmCallError::NonFault),
         ExtractorEvent::Completed(_) | ExtractorEvent::Escalate(_) | ExtractorEvent::Skipped(_) => {
             Ok(())
         }
@@ -1287,18 +1346,18 @@ fn apply_wasm_event(
 }
 
 #[allow(clippy::needless_pass_by_value)]
-fn map_wasm_trap(err: wasmtime::Error) -> PluginError {
-    PluginError::PluginInvocationFailed {
+fn map_wasm_trap(err: wasmtime::Error) -> WasmCallError {
+    WasmCallError::Fault(PluginError::PluginInvocationFailed {
         status: 12,
         message: format!("WASM trap/execution error: {err}"),
-    }
+    })
 }
 
-fn map_wit_extractor_err(err: wit_extractor::ads::plugin::types::PluginError) -> PluginError {
-    PluginError::PluginInvocationFailed {
+fn map_wit_extractor_err(err: wit_extractor::ads::plugin::types::PluginError) -> WasmCallError {
+    WasmCallError::Fault(PluginError::PluginInvocationFailed {
         status: i32::try_from(err.code).unwrap_or(1),
         message: err.message,
-    }
+    })
 }
 
 fn to_wit_extract_context(
