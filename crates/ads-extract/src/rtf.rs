@@ -96,6 +96,7 @@ impl FormatExtractor for RtfExtractor {
         Ok(ExtractOutcome::Completed {
             estimated: false,
             encoding: Some(String::from("UTF-8")),
+            detected_format: None,
         })
     }
 }

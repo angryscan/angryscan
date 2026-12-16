@@ -29,11 +29,11 @@ use wasmtime::{Config, Engine, ResourceLimiter, Store, UpdateDeadline};
 
 use crate::native_in_process::LoadedNativePlugin;
 use crate::types::{
-    RuntimeAntiBombLimits, RuntimeChildStream, RuntimeChunkInput, RuntimeExtractContext,
-    RuntimeExtractOutcome, RuntimeExtractorCapabilities, RuntimeExtractorSink,
-    RuntimeExtractorSource, RuntimeExtractorTierScore, RuntimeOffsetMap, RuntimeOffsetRun,
-    RuntimeProbeInfo, RuntimeProbeMatch, RuntimeProgressInfo, RuntimeReadPlan, RuntimeRecordField,
-    RuntimeResolvedLocatorText, RuntimeSpanFinding,
+    CancelSignal, RuntimeAntiBombLimits, RuntimeChildStream, RuntimeChunkInput,
+    RuntimeExtractContext, RuntimeExtractOutcome, RuntimeExtractorCapabilities,
+    RuntimeExtractorSink, RuntimeExtractorSource, RuntimeExtractorTierScore, RuntimeOffsetMap,
+    RuntimeOffsetRun, RuntimeProbeInfo, RuntimeProbeMatch, RuntimeProgressInfo, RuntimeReadPlan,
+    RuntimeRecordField, RuntimeResolvedLocatorText, RuntimeSpanFinding,
 };
 use crate::verify::VerifiedInstalledModule;
 
@@ -497,8 +497,9 @@ impl WasmSandbox {
         &self,
         cancel: Option<&AtomicBool>,
     ) -> Result<RuntimeExtractorCapabilities, PluginError> {
+        let sig = cancel.map(CancelSignal::Flag);
         self.check_active()?;
-        let res = self.with_local_cancel(cancel, |local_cancel| {
+        let res = self.with_local_cancel(sig, |local_cancel| {
             let (mut store, instance) = self.instantiate_extractor(None, local_cancel)?;
             let caps = instance
                 .ads_plugin_extractor()
@@ -516,7 +517,7 @@ impl WasmSandbox {
                 supports_reveal_resolve: caps.supports_reveal_resolve,
             })
         });
-        self.finish_supervised(res, cancel)
+        self.finish_supervised(res, sig)
     }
 
     /// Invokes `extractor.probe` on an `extractor-plugin` component.
@@ -524,6 +525,14 @@ impl WasmSandbox {
         &self,
         info: &RuntimeProbeInfo,
         cancel: Option<&AtomicBool>,
+    ) -> Result<RuntimeExtractorTierScore, PluginError> {
+        self.probe_with_cancel(info, cancel.map(CancelSignal::Flag))
+    }
+
+    pub(crate) fn probe_with_cancel(
+        &self,
+        info: &RuntimeProbeInfo,
+        cancel: Option<CancelSignal<'_>>,
     ) -> Result<RuntimeExtractorTierScore, PluginError> {
         self.check_active()?;
         let res = self.with_local_cancel(cancel, |local_cancel| {
@@ -568,6 +577,17 @@ impl WasmSandbox {
         ctx: &RuntimeExtractContext,
         sink: &mut dyn RuntimeExtractorSink,
         cancel: Option<&AtomicBool>,
+    ) -> Result<RuntimeExtractOutcome, PluginError> {
+        self.extract_stream_with_cancel(source, ctx, sink, cancel.map(CancelSignal::Flag))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn extract_stream_with_cancel(
+        &self,
+        source: &mut dyn RuntimeExtractorSource,
+        ctx: &RuntimeExtractContext,
+        sink: &mut dyn RuntimeExtractorSink,
+        cancel: Option<CancelSignal<'_>>,
     ) -> Result<RuntimeExtractOutcome, PluginError> {
         self.check_active()?;
         let mut children: BTreeMap<u64, Box<dyn RuntimeChildStream>> = BTreeMap::new();
@@ -686,6 +706,15 @@ impl WasmSandbox {
         segments: &[LocatorSegment],
         cancel: Option<&AtomicBool>,
     ) -> Result<Option<RuntimeResolvedLocatorText>, PluginError> {
+        self.resolve_locator_text_with_cancel(source, segments, cancel.map(CancelSignal::Flag))
+    }
+
+    pub(crate) fn resolve_locator_text_with_cancel(
+        &self,
+        source: &mut dyn RuntimeExtractorSource,
+        segments: &[LocatorSegment],
+        cancel: Option<CancelSignal<'_>>,
+    ) -> Result<Option<RuntimeResolvedLocatorText>, PluginError> {
         self.check_active()?;
         let wit_segs: Vec<_> = segments.iter().map(to_wit_locator_segment).collect();
         let res = self.run_with_bridge(
@@ -719,8 +748,23 @@ impl WasmSandbox {
         &self,
         source: &mut dyn RuntimeExtractorSource,
         entry_path: &str,
-        mut child_stream: Box<dyn RuntimeChildStream>,
+        child_stream: Box<dyn RuntimeChildStream>,
         cancel: Option<&AtomicBool>,
+    ) -> Result<(), PluginError> {
+        self.resolve_archive_entry_with_cancel(
+            source,
+            entry_path,
+            child_stream,
+            cancel.map(CancelSignal::Flag),
+        )
+    }
+
+    pub(crate) fn resolve_archive_entry_with_cancel(
+        &self,
+        source: &mut dyn RuntimeExtractorSource,
+        entry_path: &str,
+        mut child_stream: Box<dyn RuntimeChildStream>,
+        cancel: Option<CancelSignal<'_>>,
     ) -> Result<(), PluginError> {
         self.check_active()?;
         let entry_owned = entry_path.to_owned();
@@ -807,6 +851,7 @@ impl WasmSandbox {
         candidates: &[&[u8]],
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<Verdict>, PluginError> {
+        let sig = cancel.map(CancelSignal::Flag);
         self.check_active()?;
         let wit_candidates: Vec<_> = candidates
             .iter()
@@ -816,7 +861,7 @@ impl WasmSandbox {
             })
             .collect();
 
-        let res = self.with_local_cancel(cancel, |local_cancel| {
+        let res = self.with_local_cancel(sig, |local_cancel| {
             let mut store = self.new_simple_store(local_cancel);
             let linker = Linker::new(&self.engine);
             let instance =
@@ -863,7 +908,7 @@ impl WasmSandbox {
                 })
                 .collect())
         });
-        self.finish_supervised(res, cancel)
+        self.finish_supervised(res, sig)
     }
 
     /// Invokes `analyzer.analyze-batch` on an `analyzer-plugin` component.
@@ -872,6 +917,7 @@ impl WasmSandbox {
         chunks: &[RuntimeChunkInput],
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<RuntimeSpanFinding>, PluginError> {
+        let sig = cancel.map(CancelSignal::Flag);
         self.check_active()?;
         let wit_chunks: Vec<_> = chunks
             .iter()
@@ -882,7 +928,7 @@ impl WasmSandbox {
             })
             .collect();
 
-        let res = self.with_local_cancel(cancel, |local_cancel| {
+        let res = self.with_local_cancel(sig, |local_cancel| {
             let mut store = self.new_simple_store(local_cancel);
             let linker = Linker::new(&self.engine);
             let instance =
@@ -922,7 +968,7 @@ impl WasmSandbox {
                 })
                 .collect())
         });
-        self.finish_supervised(res, cancel)
+        self.finish_supervised(res, sig)
     }
 
     // -----------------------------------------------------------------------
@@ -945,7 +991,7 @@ impl WasmSandbox {
     fn finish_supervised<T>(
         &self,
         res: Result<T, WasmCallError>,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<CancelSignal<'_>>,
     ) -> Result<T, PluginError> {
         match res {
             Ok(v) => {
@@ -956,7 +1002,7 @@ impl WasmSandbox {
                 Ok(v)
             }
             Err(WasmCallError::Fault(err)) => {
-                if !cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                if !cancel.is_some_and(CancelSignal::is_cancelled) {
                     self.supervisor
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
@@ -1047,7 +1093,7 @@ impl WasmSandbox {
     /// by a lightweight `Condvar` watcher so sibling calls on the shared `Engine` are never affected.
     fn with_local_cancel<T, F>(
         &self,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<CancelSignal<'_>>,
         f: F,
     ) -> Result<T, WasmCallError>
     where
@@ -1056,7 +1102,7 @@ impl WasmSandbox {
         let Some(ext_cancel) = cancel else {
             return f(None);
         };
-        let local_cancel = Arc::new(AtomicBool::new(ext_cancel.load(Ordering::Relaxed)));
+        let local_cancel = Arc::new(AtomicBool::new(ext_cancel.is_cancelled()));
         let done_pair = Arc::new((Mutex::new(false), Condvar::new()));
         let poll_interval = self.config.epoch_tick_interval.max(Duration::from_millis(1));
 
@@ -1067,7 +1113,7 @@ impl WasmSandbox {
                 let (lock, cvar) = &*watcher_pair;
                 let mut finished = lock.lock().unwrap_or_else(PoisonError::into_inner);
                 while !*finished {
-                    if ext_cancel.load(Ordering::Relaxed) {
+                    if ext_cancel.is_cancelled() {
                         mirror.store(true, Ordering::Relaxed);
                         break;
                     }
@@ -1092,7 +1138,7 @@ impl WasmSandbox {
     fn run_with_bridge<T, F, OnEvent>(
         &self,
         source: &mut dyn RuntimeExtractorSource,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<CancelSignal<'_>>,
         wasm_fn: F,
         mut on_event: OnEvent,
     ) -> Result<T, WasmCallError>
@@ -1106,7 +1152,7 @@ impl WasmSandbox {
         OnEvent: FnMut(BridgeMsg),
     {
         let (bridge_tx, bridge_rx) = mpsc::sync_channel::<BridgeMsg>(16);
-        let local_cancel = cancel.map(|c| Arc::new(AtomicBool::new(c.load(Ordering::Relaxed))));
+        let local_cancel = cancel.map(|c| Arc::new(AtomicBool::new(c.is_cancelled())));
         let poll_interval = self.config.epoch_tick_interval.max(Duration::from_millis(1));
 
         thread::scope(|scope| {
@@ -1115,7 +1161,7 @@ impl WasmSandbox {
 
             loop {
                 if let (Some(ext), Some(loc)) = (cancel, local_cancel.as_ref())
-                    && ext.load(Ordering::Relaxed)
+                    && ext.is_cancelled()
                 {
                     loc.store(true, Ordering::Relaxed);
                 }

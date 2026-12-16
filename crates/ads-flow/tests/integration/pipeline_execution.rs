@@ -579,6 +579,7 @@ fn embedded_udf_runs_synchronously_with_zero_background_threads() {
     assert_eq!(summary.affected_objects, 1);
     assert_eq!(summary.total_occurrences, 1);
 
+    sink.drain_all();
     let findings = sink.indexed_findings();
     assert_eq!(findings.len(), 1);
     let f = &findings[0];
@@ -899,6 +900,7 @@ fn record_stream_source_scans_batches_and_activates_field_weights() {
     assert_eq!(summary.affected_objects, 1);
     assert_eq!(summary.total_occurrences, 2);
 
+    sink.drain_all();
     let findings = sink.indexed_findings();
     let found_raw: BTreeSet<String> = findings
         .iter()
@@ -989,6 +991,7 @@ impl FormatExtractor for Tier2Extractor {
         Ok(ExtractOutcome::Completed {
             estimated: false,
             encoding: Some(String::from("UTF-8")),
+            detected_format: None,
         })
     }
 }
@@ -2854,6 +2857,7 @@ fn multithreaded_pipeline_attempt_observer_and_depth1_rollback_respect_findings_
             Ok(ExtractOutcome::Completed {
                 estimated: false,
                 encoding: Some(String::from("UTF-8")),
+                detected_format: None,
             })
         }
     }
@@ -3197,6 +3201,7 @@ fn nested_tar_gz_depth2_spills_bounded_memory_and_isolates_rollback() {
             Ok(ExtractOutcome::Completed {
                 estimated: false,
                 encoding: Some(String::from("UTF-8")),
+                detected_format: None,
             })
         }
     }
@@ -4351,5 +4356,553 @@ fn object_telemetry_sanitizes_embedded_uri_credentials_and_preserves_file_uri() 
     assert!(
         body.contains("\"source_uri\":\"file:///tmp/safe_report.txt?keep=1\""),
         "expected preserved file:// URI, got: {body}"
+    );
+}
+
+#[test]
+#[allow(clippy::items_after_statements, clippy::too_many_lines)]
+fn record_batch_row_isolation_card_in_row0_does_not_boost_cvv_in_row1() {
+    use ads_pack::{
+        ADSPACK_MAGIC, Pack, PackLoadLimits, PackSourceKind, RecognizerSpec, ScoringConfig,
+        TrustStore, compute_pack_key_id,
+    };
+    use ads_pattern::{BoundaryRule, BoundarySpec};
+    use ads_types::Normalizer;
+    use ads_validate::{InMemoryDictionaryProvider, ValidatorSpec};
+    use ciborium::cbor;
+    use ed25519_dalek::{Signer, SigningKey};
+    use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    // Build a 2-detector plan:
+    // - `det.card`: matches 4-digit-4-digit card-like token (always reports)
+    // - `det.cvv`: matches 3-digit number, prior=-3.0, pattern_llr=2.0, report_threshold=0.5,
+    //   peer_detector_weights["det.card"] = +3.0 (ONLY reports when `det.card` is in the SAME RecordBatch!).
+    let sk = SigningKey::from_bytes(&[73u8; 32]);
+    let card_scoring = ScoringConfig {
+        prior: -1.0,
+        report_threshold: 0.5,
+        pattern_llr: 4.0,
+        field_weights: BTreeMap::new(),
+        context_weights: BTreeMap::new(),
+        left_ctx: 0,
+        right_ctx: 0,
+        full_cell_llr: 0.0,
+        field_token_weights: BTreeMap::new(),
+        peer_detector_weights: BTreeMap::new(),
+        high_recall_threshold: None,
+        external_llr_weight: 1.0,
+    };
+    let mut peer_weights = BTreeMap::new();
+    peer_weights.insert(String::from("det.card"), 3.0);
+    let cvv_scoring = ScoringConfig {
+        prior: -3.0,
+        report_threshold: 0.5,
+        pattern_llr: 2.0,
+        field_weights: BTreeMap::new(),
+        context_weights: BTreeMap::new(),
+        left_ctx: 0,
+        right_ctx: 0,
+        full_cell_llr: 0.0,
+        field_token_weights: BTreeMap::new(),
+        peer_detector_weights: peer_weights,
+        high_recall_threshold: None,
+        external_llr_weight: 1.0,
+    };
+    let dets = [
+        cbor!({
+            "key" => "det.card",
+            "version" => "1.0.0",
+            "severity" => "high",
+            "category" => "financial",
+            "jurisdiction" => "global",
+            "pattern" => "4276[0-9]{12}",
+            "capabilities_required" => [],
+            "boundary" => ciborium::Value::serialized(&BoundaryRule::symmetric(BoundarySpec::Digit)).unwrap(),
+            "normalizer" => ciborium::Value::serialized(&Normalizer::DigitsOnly).unwrap(),
+            "normalizer_version" => 1u64,
+            "validators" => ciborium::Value::serialized(&Vec::<ValidatorSpec>::new()).unwrap(),
+            "recognizer" => ciborium::Value::serialized(&RecognizerSpec::Regex).unwrap(),
+            "scoring" => ciborium::Value::serialized(&card_scoring).unwrap(),
+            "mask_default" => ciborium::Value::serialized(&ads_mask::MaskConfig::redact('*')).unwrap()
+        }).unwrap(),
+        cbor!({
+            "key" => "det.cvv",
+            "version" => "1.0.0",
+            "severity" => "high",
+            "category" => "financial",
+            "jurisdiction" => "global",
+            "pattern" => "[0-9]{3}",
+            "capabilities_required" => [],
+            "boundary" => ciborium::Value::serialized(&BoundaryRule::symmetric(BoundarySpec::Digit)).unwrap(),
+            "normalizer" => ciborium::Value::serialized(&Normalizer::Raw).unwrap(),
+            "normalizer_version" => 1u64,
+            "validators" => ciborium::Value::serialized(&Vec::<ValidatorSpec>::new()).unwrap(),
+            "recognizer" => ciborium::Value::serialized(&RecognizerSpec::Regex).unwrap(),
+            "scoring" => ciborium::Value::serialized(&cvv_scoring).unwrap(),
+            "mask_default" => ciborium::Value::serialized(&ads_mask::MaskConfig::redact('*')).unwrap()
+        }).unwrap(),
+    ];
+    let dicts = InMemoryDictionaryProvider::new();
+    let payload = cbor!({
+        "pack_id" => "ads.test.row_isolation",
+        "pack_version" => "1.0.0",
+        "min_engine_abi" => 1u64,
+        "detectors" => dets,
+        "dictionaries" => ciborium::Value::serialized(&dicts).unwrap(),
+        "locales" => ciborium::Value::serialized(&BTreeMap::<String, String>::new()).unwrap()
+    })
+    .unwrap();
+    let mut cbor_bytes = Vec::new();
+    ciborium::into_writer(&payload, &mut cbor_bytes).unwrap();
+    let compressed = compress_to_vec(cbor_bytes.as_slice(), CompressionLevel::Fastest);
+    let vk = sk.verifying_key();
+    let key_id = compute_pack_key_id(vk.as_bytes());
+    let mut header = Vec::with_capacity(64);
+    header.extend_from_slice(ADSPACK_MAGIC);
+    header.extend_from_slice(&64u32.to_le_bytes());
+    header.extend_from_slice(&0u32.to_le_bytes());
+    header.extend_from_slice(&key_id);
+    header.extend_from_slice(&(cbor_bytes.len() as u64).to_le_bytes());
+    header.extend_from_slice(&(compressed.len() as u64).to_le_bytes());
+    let mut sign_input = Vec::with_capacity(header.len() + compressed.len());
+    sign_input.extend_from_slice(&header);
+    sign_input.extend_from_slice(&compressed);
+    let sig = sk.sign(&sign_input);
+    let mut pack_bytes = Vec::with_capacity(sign_input.len() + 64);
+    pack_bytes.extend_from_slice(&header);
+    pack_bytes.extend_from_slice(&sig.to_bytes());
+    pack_bytes.extend_from_slice(&compressed);
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(vk.as_bytes()).unwrap();
+    let pack = Arc::new(Pack::from_bytes(&pack_bytes, &trust, &PackLoadLimits::default()).unwrap());
+    let plan = Arc::new(
+        DetectionPlan::from_sources(vec![(PackSourceKind::Builtin, pack)], &BTreeSet::new())
+            .unwrap(),
+    );
+
+    struct TwoRowTableExtractor;
+    impl FormatExtractor for TwoRowTableExtractor {
+        fn capabilities(&self) -> ExtractorCapabilities {
+            ExtractorCapabilities::new("mock.table", "sqlite", ExtractorTier::PluginNative)
+                .with_structured_records(true)
+                .with_extensions(["sqlite"])
+        }
+
+        fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
+            if info.head.starts_with(b"SQLite format 3\0") {
+                ProbeMatch::Magic
+            } else {
+                ProbeMatch::None
+            }
+        }
+
+        fn extract(
+            &self,
+            _input: &mut ExtractInput<'_>,
+            _ctx: &ExtractContext<'_>,
+            emitter: &mut AttemptEmitter<'_>,
+        ) -> Result<ExtractOutcome, ExtractError> {
+            emitter.mark_committed()?;
+            // Row 0: card only (RecordBatch #0)
+            emitter.emit(ExtractEvent::RecordBatch {
+                fields: vec![OwnedRecordField::new(
+                    "pan",
+                    "4276380012345679",
+                    vec![LocatorSegment::DbRecord {
+                        schema: Some(String::from("main")),
+                        table: String::from("payments"),
+                        row_locator: String::from("rowid=1"),
+                        column: String::from("pan"),
+                        byte_range: None,
+                    }],
+                )],
+            })?;
+            // Row 1: standalone 3-digit number (RecordBatch #1) - MUST NOT be boosted by Row 0's card!
+            emitter.emit(ExtractEvent::RecordBatch {
+                fields: vec![OwnedRecordField::new(
+                    "code",
+                    "739",
+                    vec![LocatorSegment::DbRecord {
+                        schema: Some(String::from("main")),
+                        table: String::from("payments"),
+                        row_locator: String::from("rowid=2"),
+                        column: String::from("code"),
+                        byte_range: None,
+                    }],
+                )],
+            })?;
+            // Row 2: card + 3-digit cvv in the SAME row (RecordBatch #2) - cvv MUST be boosted here!
+            emitter.emit(ExtractEvent::RecordBatch {
+                fields: vec![
+                    OwnedRecordField::new(
+                        "pan",
+                        "4276380012345679",
+                        vec![LocatorSegment::DbRecord {
+                            schema: Some(String::from("main")),
+                            table: String::from("payments"),
+                            row_locator: String::from("rowid=3"),
+                            column: String::from("pan"),
+                            byte_range: None,
+                        }],
+                    ),
+                    OwnedRecordField::new(
+                        "cvv",
+                        "842",
+                        vec![LocatorSegment::DbRecord {
+                            schema: Some(String::from("main")),
+                            table: String::from("payments"),
+                            row_locator: String::from("rowid=3"),
+                            column: String::from("cvv"),
+                            byte_range: None,
+                        }],
+                    ),
+                ],
+            })?;
+            Ok(ExtractOutcome::Completed {
+                estimated: false,
+                encoding: Some(String::from("utf-8")),
+                detected_format: Some(String::from("sqlite")),
+            })
+        }
+    }
+
+    struct SingleDbSource;
+    impl DataSource for SingleDbSource {
+        fn source_id(&self) -> &'static str {
+            "mem-db"
+        }
+        fn discover(
+            &self,
+            _cancel: &dyn Fn() -> bool,
+            emit: &mut dyn FnMut(DiscoveryEvent) -> bool,
+        ) -> Result<(), DataSourceError> {
+            let _ = emit(DiscoveryEvent::Object(DiscoveredObject {
+                uri: String::from("file:///payments.sqlite"),
+                source_id: String::from("mem-db"),
+                file_name: Some(String::from("payments.sqlite")),
+                extension: Some(String::from("sqlite")),
+                mime_hint: None,
+                total_bytes: 32,
+                source_fingerprint: None,
+                opaque_key: String::from("db"),
+            }));
+            Ok(())
+        }
+        fn open(&self, _obj: &DiscoveredObject) -> Result<OpenedObject, DataSourceError> {
+            Ok(OpenedObject::RandomAccess(Arc::new(
+                b"SQLite format 3\0xxxxxxxxxxxxxxxx".to_vec(),
+            )))
+        }
+    }
+
+    let mut reg = ExtractorRegistry::new();
+    reg.register(Arc::new(TwoRowTableExtractor));
+
+    let governor = Arc::new(MemoryGovernor::new(
+        MemoryProfile::Balanced,
+        64 * 1024 * 1024,
+        None,
+        1,
+    ));
+    let telemetry = Arc::new(ads_sink::TelemetryTracker::new());
+    let sink = Arc::new(MemoryBackedResultSink::with_telemetry(
+        Arc::clone(&governor),
+        Arc::clone(&telemetry),
+    ));
+
+    ScanPipeline::new(PipelineConfig::default())
+        .run(
+            &SingleDbSource,
+            plan,
+            Arc::new(reg),
+            governor,
+            Arc::clone(&sink) as Arc<dyn ResultSink>,
+            telemetry,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+
+    sink.drain_all();
+    let findings = sink.indexed_findings();
+    let row2_cvv = findings.iter().any(|f| {
+        f.detector_key == "det.cvv"
+            && f.locator.segments.iter().any(|s| {
+                matches!(
+                    s,
+                    LocatorSegment::DbRecord { row_locator, .. } if row_locator == "rowid=2"
+                )
+            })
+    });
+    let row3_cvv = findings.iter().any(|f| {
+        f.detector_key == "det.cvv"
+            && f.locator.segments.iter().any(|s| {
+                matches!(
+                    s,
+                    LocatorSegment::DbRecord { row_locator, .. } if row_locator == "rowid=3"
+                )
+            })
+    });
+    assert!(
+        !row2_cvv,
+        "Row 0 card MUST NOT boost 3-digit cvv in Row 1 (separate RecordBatch)"
+    );
+    assert!(
+        row3_cvv,
+        "Row 2 card MUST boost 3-digit cvv within the same Row 2 RecordBatch"
+    );
+}
+
+#[test]
+fn emit_progress_resets_coarse_clock_under_100ms_stall_timeout() {
+    struct SlowProgressingPluginExtractor;
+    impl FormatExtractor for SlowProgressingPluginExtractor {
+        fn capabilities(&self) -> ExtractorCapabilities {
+            ExtractorCapabilities::new("mock.slow.progress", "slow", ExtractorTier::PluginNative)
+                .with_extensions(["slow"])
+        }
+
+        fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
+            if info.effective_extension() == Some("slow") {
+                ProbeMatch::ExtensionOnly
+            } else {
+                ProbeMatch::None
+            }
+        }
+
+        fn extract(
+            &self,
+            _input: &mut ExtractInput<'_>,
+            ctx: &ExtractContext<'_>,
+            emitter: &mut AttemptEmitter<'_>,
+        ) -> Result<ExtractOutcome, ExtractError> {
+            emitter.mark_committed()?;
+            // Run for ~240ms (> 100ms object_stall_timeout), emitting progress heartbeats every 30ms.
+            for _ in 0..8 {
+                ctx.check_cancelled()?;
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                emitter.emit(ExtractEvent::Progress {
+                    scanned_bytes_delta: 0,
+                    structural: None,
+                })?;
+            }
+            Ok(ExtractOutcome::Completed {
+                estimated: false,
+                encoding: Some(String::from("utf-8")),
+                detected_format: None,
+            })
+        }
+    }
+
+    struct SlowSource;
+    impl DataSource for SlowSource {
+        fn source_id(&self) -> &'static str {
+            "mem-slow"
+        }
+        fn discover(
+            &self,
+            _cancel: &dyn Fn() -> bool,
+            emit: &mut dyn FnMut(DiscoveryEvent) -> bool,
+        ) -> Result<(), DataSourceError> {
+            let _ = emit(DiscoveryEvent::Object(DiscoveredObject {
+                uri: String::from("file:///slow.slow"),
+                source_id: String::from("mem-slow"),
+                file_name: Some(String::from("slow.slow")),
+                extension: Some(String::from("slow")),
+                mime_hint: None,
+                total_bytes: 16,
+                source_fingerprint: None,
+                opaque_key: String::from("slow"),
+            }));
+            Ok(())
+        }
+        fn open(&self, _obj: &DiscoveredObject) -> Result<OpenedObject, DataSourceError> {
+            Ok(OpenedObject::RandomAccess(Arc::new(b"0123456789abcdef".to_vec())))
+        }
+    }
+
+    let mut reg = ExtractorRegistry::new();
+    reg.register(Arc::new(SlowProgressingPluginExtractor));
+
+    let governor = Arc::new(MemoryGovernor::new(
+        MemoryProfile::Balanced,
+        64 * 1024 * 1024,
+        None,
+        1,
+    ));
+    let telemetry = Arc::new(ads_sink::TelemetryTracker::new());
+    let sink = Arc::new(MemoryBackedResultSink::with_telemetry(
+        Arc::clone(&governor),
+        Arc::clone(&telemetry),
+    ));
+
+    let report = ScanPipeline::new(PipelineConfig {
+        object_stall_timeout: Some(std::time::Duration::from_millis(100)),
+        ..PipelineConfig::default()
+    })
+    .run(
+        &SlowSource,
+        email_plan(),
+        Arc::new(reg),
+        governor,
+        Arc::clone(&sink) as Arc<dyn ResultSink>,
+        telemetry,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+
+    sink.drain_all();
+    assert_eq!(report.objects_processed, 1);
+    let indexed = sink.indexed_objects();
+    assert!(
+        indexed.is_empty(),
+        "slow progressing extractor with emit_progress must finish Clean (no StallTimeout error): {indexed:?}"
+    );
+}
+
+#[test]
+fn pause_mid_extraction_rolls_back_without_errored_or_supervisor_fault() {
+    struct PausablePluginExtractor {
+        entered: Arc<AtomicBool>,
+        pause_flag: Arc<AtomicBool>,
+    }
+    impl FormatExtractor for PausablePluginExtractor {
+        fn capabilities(&self) -> ExtractorCapabilities {
+            ExtractorCapabilities::new("mock.pausable", "pausable", ExtractorTier::PluginNative)
+                .with_extensions(["pausable"])
+        }
+
+        fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
+            if info.effective_extension() == Some("pausable") {
+                ProbeMatch::ExtensionOnly
+            } else {
+                ProbeMatch::None
+            }
+        }
+
+        fn extract(
+            &self,
+            _input: &mut ExtractInput<'_>,
+            ctx: &ExtractContext<'_>,
+            emitter: &mut AttemptEmitter<'_>,
+        ) -> Result<ExtractOutcome, ExtractError> {
+            emitter.mark_committed()?;
+            emitter.emit(ExtractEvent::TextChunk {
+                text: std::borrow::Cow::Borrowed("alice@example.com"),
+                locator_segments: vec![],
+                base_offset: Some(0),
+                encoding: Some(String::from("utf-8")),
+                offset_map: None,
+            })?;
+            self.entered.store(true, Ordering::SeqCst);
+            self.pause_flag.store(true, Ordering::SeqCst);
+            ctx.check_cancelled()?;
+            Ok(ExtractOutcome::Completed {
+                estimated: false,
+                encoding: Some(String::from("utf-8")),
+                detected_format: None,
+            })
+        }
+    }
+
+    struct PausableSource;
+    impl DataSource for PausableSource {
+        fn source_id(&self) -> &'static str {
+            "mem-pausable"
+        }
+        fn discover(
+            &self,
+            _cancel: &dyn Fn() -> bool,
+            emit: &mut dyn FnMut(DiscoveryEvent) -> bool,
+        ) -> Result<(), DataSourceError> {
+            let _ = emit(DiscoveryEvent::Object(DiscoveredObject {
+                uri: String::from("file:///doc.pausable"),
+                source_id: String::from("mem-pausable"),
+                file_name: Some(String::from("doc.pausable")),
+                extension: Some(String::from("pausable")),
+                mime_hint: None,
+                total_bytes: 16,
+                source_fingerprint: None,
+                opaque_key: String::from("p"),
+            }));
+            Ok(())
+        }
+        fn open(&self, _obj: &DiscoveredObject) -> Result<OpenedObject, DataSourceError> {
+            Ok(OpenedObject::RandomAccess(Arc::new(b"0123456789abcdef".to_vec())))
+        }
+    }
+
+    struct ErrorCountingObserver {
+        non_cancel_errors: AtomicUsize,
+    }
+    impl AttemptObserver for ErrorCountingObserver {
+        fn on_error(&self, _caps: &ExtractorCapabilities, err: &ExtractError) {
+            if !matches!(err, ExtractError::Cancelled) {
+                self.non_cancel_errors.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    let entered = Arc::new(AtomicBool::new(false));
+    let pause_flag = Arc::new(AtomicBool::new(false));
+    let governor = Arc::new(MemoryGovernor::new(
+        MemoryProfile::Balanced,
+        64 * 1024 * 1024,
+        None,
+        1,
+    ));
+    let observer = Arc::new(ErrorCountingObserver {
+        non_cancel_errors: AtomicUsize::new(0),
+    });
+
+    let mut reg = ExtractorRegistry::new();
+    reg.register(Arc::new(PausablePluginExtractor {
+        entered: Arc::clone(&entered),
+        pause_flag: Arc::clone(&pause_flag),
+    }));
+
+    let telemetry = Arc::new(ads_sink::TelemetryTracker::new());
+    let sink = Arc::new(MemoryBackedResultSink::with_telemetry(
+        Arc::clone(&governor),
+        Arc::clone(&telemetry),
+    ));
+
+    let res = ScanPipeline::new(PipelineConfig {
+        attempt_observer: Some(Arc::clone(&observer) as Arc<dyn AttemptObserver + Send + Sync>),
+        pause_signal: Some(Arc::clone(&pause_flag)),
+        ..PipelineConfig::default()
+    })
+    .run(
+        &PausableSource,
+        email_plan(),
+        Arc::new(reg),
+        governor,
+        Arc::clone(&sink) as Arc<dyn ResultSink>,
+        telemetry,
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    assert!(entered.load(Ordering::SeqCst));
+    assert!(
+        matches!(
+            res,
+            Ok(ref out) if matches!(out.lifecycle_state, ads_sink::ScanLifecycleState::Paused { .. })
+        ),
+        "expected clean paused outcome, got {res:?}"
+    );
+    sink.drain_all();
+    let summaries = sink.indexed_objects();
+    assert!(
+        summaries.iter().all(|s| s.status != ObjectStatus::Errored),
+        "paused object must NOT be marked Errored: {summaries:?}"
+    );
+    assert!(
+        sink.indexed_findings().is_empty(),
+        "paused uncommitted object must roll back findings"
+    );
+    assert_eq!(
+        observer.non_cancel_errors.load(Ordering::SeqCst),
+        0,
+        "Pause must NOT penalize PluginSupervisor"
     );
 }

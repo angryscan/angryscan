@@ -422,10 +422,14 @@ impl ExtractorRegistry {
             return Vec::new();
         };
         let winning_format = winner.capabilities.format_name.clone();
+        let winner_caps = winner.capabilities.clone();
 
         let mut chain: Vec<CandidateMatch> = all
             .into_iter()
-            .filter(|candidate| candidate.capabilities.format_name == winning_format)
+            .filter(|candidate| {
+                candidate.capabilities.supports_format(&winning_format)
+                    || winner_caps.supports_format(&candidate.capabilities.format_name)
+            })
             .collect();
 
         chain.sort_by(|a, b| {
@@ -535,6 +539,16 @@ impl ExtractorRegistry {
 
         let effective_ctx = enrich_context_from_probe(ctx, info);
 
+        if !input.is_random_access()
+            && chain
+                .iter()
+                .any(|candidate| candidate.capabilities.requires_random_access)
+        {
+            let source =
+                crate::archive::materialize_sequential_for_random_access(input, &effective_ctx)?;
+            input.promote_to_random_access(source);
+        }
+
         for candidate in &chain {
             effective_ctx.check_cancelled()?;
 
@@ -559,13 +573,14 @@ impl ExtractorRegistry {
                 Ok(ExtractOutcome::Completed {
                     estimated,
                     encoding,
+                    detected_format,
                 }) => {
                     emitter.mark_committed()?;
                     input.commit_stream();
                     observer.on_completed(&candidate.capabilities);
                     return Ok(ExtractRouteOutcome::Completed {
                         extractor_id: candidate.capabilities.id.clone(),
-                        format: candidate.capabilities.format_name.clone(),
+                        format: detected_format.unwrap_or_else(|| winning_format.clone()),
                         tier: candidate.capabilities.tier,
                         estimated,
                         encoding,

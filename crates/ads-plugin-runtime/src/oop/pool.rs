@@ -36,8 +36,9 @@ use crate::oop::protocol::{
 };
 use crate::oop::shm::ShmChannel;
 use crate::types::{
-    RuntimeChildStream, RuntimeChunkInput, RuntimeExportDistinct, RuntimeExportFinding,
-    RuntimeExportObject, RuntimeExportSink, RuntimeExtractContext, RuntimeExtractOutcome,
+    CancelSignal, RuntimeChildStream, RuntimeChunkInput, RuntimeExportDistinct,
+    RuntimeExportFinding, RuntimeExportObject, RuntimeExportSink, RuntimeExtractContext,
+    RuntimeExtractOutcome,
     RuntimeExtractorCapabilities, RuntimeExtractorSink, RuntimeExtractorSource,
     RuntimeExtractorTierScore, RuntimeProbeInfo, RuntimeResolvedLocatorText, RuntimeSpanFinding,
 };
@@ -355,16 +356,17 @@ impl OutOfProcessPool {
         &self,
         cancel: Option<&AtomicBool>,
     ) -> Result<Option<RuntimeExtractorCapabilities>, PluginError> {
-        let mut guard = self.checkout_worker(cancel)?;
+        let sig = cancel.map(CancelSignal::Flag);
+        let mut guard = self.checkout_worker(sig)?;
         let call_id = self.next_call_id();
         let res = self.run_simple_rpc::<(), RpcCapsResp>(
             &mut guard,
             call_id,
             RpcOp::GetCapabilities,
             &(),
-            cancel,
+            sig,
         );
-        self.finish_worker_call(guard, res, cancel)
+        self.finish_worker_call(guard, res, sig)
             .map(|r| r.capabilities)
     }
 
@@ -373,6 +375,14 @@ impl OutOfProcessPool {
         &self,
         info: &RuntimeProbeInfo,
         cancel: Option<&AtomicBool>,
+    ) -> Result<RuntimeExtractorTierScore, PluginError> {
+        self.probe_with_cancel(info, cancel.map(CancelSignal::Flag))
+    }
+
+    pub(crate) fn probe_with_cancel(
+        &self,
+        info: &RuntimeProbeInfo,
+        cancel: Option<CancelSignal<'_>>,
     ) -> Result<RuntimeExtractorTierScore, PluginError> {
         let mut guard = self.checkout_worker(cancel)?;
         let call_id = self.next_call_id();
@@ -402,6 +412,16 @@ impl OutOfProcessPool {
         ctx: &RuntimeExtractContext,
         sink: &mut dyn RuntimeExtractorSink,
         cancel: Option<&AtomicBool>,
+    ) -> Result<RuntimeExtractOutcome, PluginError> {
+        self.extract_stream_with_cancel(source, ctx, sink, cancel.map(CancelSignal::Flag))
+    }
+
+    pub(crate) fn extract_stream_with_cancel(
+        &self,
+        source: &mut dyn RuntimeExtractorSource,
+        ctx: &RuntimeExtractContext,
+        sink: &mut dyn RuntimeExtractorSink,
+        cancel: Option<CancelSignal<'_>>,
     ) -> Result<RuntimeExtractOutcome, PluginError> {
         let mut guard = self.checkout_worker(cancel)?;
         let call_id = self.next_call_id();
@@ -452,6 +472,15 @@ impl OutOfProcessPool {
         segments: &[LocatorSegment],
         cancel: Option<&AtomicBool>,
     ) -> Result<Option<RuntimeResolvedLocatorText>, PluginError> {
+        self.resolve_locator_text_with_cancel(source, segments, cancel.map(CancelSignal::Flag))
+    }
+
+    pub(crate) fn resolve_locator_text_with_cancel(
+        &self,
+        source: &mut dyn RuntimeExtractorSource,
+        segments: &[LocatorSegment],
+        cancel: Option<CancelSignal<'_>>,
+    ) -> Result<Option<RuntimeResolvedLocatorText>, PluginError> {
         let mut guard = self.checkout_worker(cancel)?;
         let call_id = self.next_call_id();
         let req = RpcResolveLocatorReq {
@@ -480,6 +509,21 @@ impl OutOfProcessPool {
         entry_path: &str,
         child_stream: Box<dyn RuntimeChildStream>,
         cancel: Option<&AtomicBool>,
+    ) -> Result<(), PluginError> {
+        self.resolve_archive_entry_with_cancel(
+            source,
+            entry_path,
+            child_stream,
+            cancel.map(CancelSignal::Flag),
+        )
+    }
+
+    pub(crate) fn resolve_archive_entry_with_cancel(
+        &self,
+        source: &mut dyn RuntimeExtractorSource,
+        entry_path: &str,
+        child_stream: Box<dyn RuntimeChildStream>,
+        cancel: Option<CancelSignal<'_>>,
     ) -> Result<(), PluginError> {
         let mut guard = self.checkout_worker(cancel)?;
         let call_id = self.next_call_id();
@@ -525,7 +569,8 @@ impl OutOfProcessPool {
         candidates: &[&[u8]],
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<Verdict>, PluginError> {
-        let mut guard = self.checkout_worker(cancel)?;
+        let sig = cancel.map(CancelSignal::Flag);
+        let mut guard = self.checkout_worker(sig)?;
         let call_id = self.next_call_id();
         let req = RpcValidateBatchReqRef {
             detector_key,
@@ -537,7 +582,7 @@ impl OutOfProcessPool {
                 call_id,
                 RpcOp::ValidateBatch,
                 &req,
-                cancel,
+                sig,
             )
             .and_then(|resp| {
                 if resp.verdicts.len() != candidates.len() {
@@ -559,7 +604,7 @@ impl OutOfProcessPool {
                     })
                     .collect::<Result<Vec<Verdict>, RpcCallError>>()
             });
-        self.finish_worker_call(guard, res, cancel)
+        self.finish_worker_call(guard, res, sig)
     }
 
     /// Invokes `analyze_batch` on an out-of-process `Analyzer` plugin.
@@ -568,7 +613,8 @@ impl OutOfProcessPool {
         chunks: &[RuntimeChunkInput],
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<RuntimeSpanFinding>, PluginError> {
-        let mut guard = self.checkout_worker(cancel)?;
+        let sig = cancel.map(CancelSignal::Flag);
+        let mut guard = self.checkout_worker(sig)?;
         let call_id = self.next_call_id();
         let req = RpcAnalyzeBatchReqRef { chunks };
         let res = self.run_simple_rpc::<RpcAnalyzeBatchReqRef<'_>, RpcAnalyzeBatchResp>(
@@ -576,9 +622,9 @@ impl OutOfProcessPool {
             call_id,
             RpcOp::AnalyzeBatch,
             &req,
-            cancel,
+            sig,
         );
-        self.finish_worker_call(guard, res, cancel)
+        self.finish_worker_call(guard, res, sig)
             .map(|r| r.findings)
     }
 
@@ -587,10 +633,11 @@ impl OutOfProcessPool {
     pub fn begin_export<'a>(
         &'a self,
         meta_json: &[u8],
-        mut sink: Box<dyn RuntimeExportSink>,
+        mut sink: Box<dyn RuntimeExportSink + 'a>,
         cancel: Option<&'a AtomicBool>,
     ) -> Result<OutOfProcessExportSession<'a>, PluginError> {
-        let mut guard = self.checkout_worker(cancel)?;
+        let sig = cancel.map(CancelSignal::Flag);
+        let mut guard = self.checkout_worker(sig)?;
         let call_id = self.next_call_id();
         let req = RpcBeginExportReq {
             meta_json: meta_json.to_vec(),
@@ -600,8 +647,8 @@ impl OutOfProcessPool {
             call_id,
             RpcOp::BeginExportV2,
             &req,
-            cancel,
-            |pkt, ch| self.dispatch_export_callback(pkt, ch, &mut *sink, cancel),
+            sig,
+            |pkt, ch| self.dispatch_export_callback(pkt, ch, &mut *sink, sig),
         );
         match res {
             Ok(()) => Ok(OutOfProcessExportSession {
@@ -612,7 +659,7 @@ impl OutOfProcessPool {
                 finished: false,
             }),
             Err(err) => {
-                let err = self.handle_rpc_failure(guard, err, cancel);
+                let err = self.handle_rpc_failure(guard, err, sig);
                 Err(err)
             }
         }
@@ -626,7 +673,10 @@ impl OutOfProcessPool {
         self.next_call_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn checkout_worker(&self, cancel: Option<&AtomicBool>) -> Result<WorkerGuard<'_>, PluginError> {
+    fn checkout_worker(
+        &self,
+        cancel: Option<CancelSignal<'_>>,
+    ) -> Result<WorkerGuard<'_>, PluginError> {
         if self.supervisor_state() == PluginState::DisabledFaulted {
             return Err(PluginError::PluginInvocationFailed {
                 status: 1,
@@ -641,7 +691,7 @@ impl OutOfProcessPool {
         let worker_opt = {
             let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
             loop {
-                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                if cancel.is_some_and(CancelSignal::is_cancelled) {
                     return Err(PluginError::PluginInvocationFailed {
                         status: 12,
                         message: String::from("cancelled while waiting for OOP worker"),
@@ -667,7 +717,7 @@ impl OutOfProcessPool {
             match self.spawn_and_init_worker(cancel) {
                 Ok(w) => guard.worker = Some(w),
                 Err(err) => {
-                    if !cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    if !cancel.is_some_and(CancelSignal::is_cancelled) {
                         self.record_supervisor_fault(&err);
                     }
                     return Err(err);
@@ -679,7 +729,10 @@ impl OutOfProcessPool {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn spawn_and_init_worker(&self, cancel: Option<&AtomicBool>) -> Result<OopWorker, PluginError> {
+    fn spawn_and_init_worker(
+        &self,
+        cancel: Option<CancelSignal<'_>>,
+    ) -> Result<OopWorker, PluginError> {
         let codec = ShmFrameCodec::new(self.max_frame_payload_bytes, self.frame_deadline);
         let (mut channel, child_args, post_spawn) = ShmChannel::create_host(codec)?;
 
@@ -790,10 +843,10 @@ impl OutOfProcessPool {
         let init_outcome: Result<RpcInitResp, RpcCallError> = (|| {
             let payload = encode_rpc(call_id, 0, RpcOp::Init, &init_req).map_err(RpcCallError::Ipc)?;
             channel
-                .send_frame(FrameStatus::Ok, &payload, Some(self.frame_deadline), cancel)
+                .send_frame_with_cancel(FrameStatus::Ok, &payload, Some(self.frame_deadline), cancel)
                 .map_err(RpcCallError::Ipc)?;
             let frame = channel
-                .recv_frame(Some(self.frame_deadline), cancel)
+                .recv_frame_with_cancel(Some(self.frame_deadline), cancel)
                 .map_err(RpcCallError::Ipc)?;
             let raw = Zeroizing::new(frame.payload);
             let pkt = decode_rpc_packet(&raw).map_err(RpcCallError::Ipc)?;
@@ -844,7 +897,7 @@ impl OutOfProcessPool {
         call_id: u64,
         op: RpcOp,
         req: &Req,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<CancelSignal<'_>>,
     ) -> Result<Resp, RpcCallError> {
         self.run_callback_rpc(guard, call_id, op, req, cancel, |pkt, _| {
             Err(RpcCallError::Ipc(IpcFault::CorruptFrame(format!(
@@ -860,7 +913,7 @@ impl OutOfProcessPool {
         call_id: u64,
         op: RpcOp,
         req: &Req,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<CancelSignal<'_>>,
         mut on_callback: F,
     ) -> Result<Resp, RpcCallError>
     where
@@ -877,7 +930,7 @@ impl OutOfProcessPool {
         let payload = encode_rpc(call_id, 0, op, req).map_err(RpcCallError::Ipc)?;
         worker
             .channel
-            .send_frame(FrameStatus::Ok, &payload, Some(self.frame_deadline), cancel)
+            .send_frame_with_cancel(FrameStatus::Ok, &payload, Some(self.frame_deadline), cancel)
             .map_err(RpcCallError::Ipc)?;
 
         // Active heartbeat clock starts strictly now (on active execution, never on queue wait!).
@@ -895,7 +948,7 @@ impl OutOfProcessPool {
             let remaining = self.frame_deadline.saturating_sub(elapsed);
             let frame = worker
                 .channel
-                .recv_frame(Some(remaining), cancel)
+                .recv_frame_with_cancel(Some(remaining), cancel)
                 .map_err(RpcCallError::Ipc)?;
 
             let raw = Zeroizing::new(frame.payload);
@@ -931,7 +984,7 @@ impl OutOfProcessPool {
         &self,
         guard: WorkerGuard<'_>,
         res: Result<T, RpcCallError>,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<CancelSignal<'_>>,
     ) -> Result<T, PluginError> {
         match res {
             Ok(val) => {
@@ -950,9 +1003,9 @@ impl OutOfProcessPool {
         &self,
         mut guard: WorkerGuard<'_>,
         err: RpcCallError,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<CancelSignal<'_>>,
     ) -> PluginError {
-        let was_cancelled = cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+        let was_cancelled = cancel.is_some_and(CancelSignal::is_cancelled);
         match err {
             RpcCallError::Plugin(plugin_err) => {
                 // Application-level plugin error: worker process is still healthy.
@@ -997,7 +1050,7 @@ impl OutOfProcessPool {
         sink: &mut dyn RuntimeExtractorSink,
         children: &mut BTreeMap<u64, Box<dyn RuntimeChildStream>>,
         next_child_id: &mut u64,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<CancelSignal<'_>>,
     ) -> Result<(), RpcCallError> {
         match pkt.op {
             RpcOp::CbRead | RpcOp::CbReadAt => {
@@ -1109,7 +1162,7 @@ impl OutOfProcessPool {
             }
             RpcOp::CbCheckCancelled => {
                 let cancelled =
-                    sink.is_cancelled() || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+                    sink.is_cancelled() || cancel.is_some_and(CancelSignal::is_cancelled);
                 send_cb_ok(
                     ch,
                     pkt,
@@ -1130,7 +1183,7 @@ impl OutOfProcessPool {
         ch: &mut ShmChannel,
         source: &mut dyn RuntimeExtractorSource,
         cache: &mut ReadAheadCache,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<CancelSignal<'_>>,
     ) -> Result<(), RpcCallError> {
         match pkt.op {
             RpcOp::CbRead => {
@@ -1195,7 +1248,7 @@ impl OutOfProcessPool {
         source: &mut dyn RuntimeExtractorSource,
         cache: &mut ReadAheadCache,
         children: &mut BTreeMap<u64, Box<dyn RuntimeChildStream>>,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<CancelSignal<'_>>,
     ) -> Result<(), RpcCallError> {
         match pkt.op {
             RpcOp::CbRead | RpcOp::CbReadAt => {
@@ -1215,7 +1268,7 @@ impl OutOfProcessPool {
         pkt: &RpcPacket,
         ch: &mut ShmChannel,
         children: &mut BTreeMap<u64, Box<dyn RuntimeChildStream>>,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<CancelSignal<'_>>,
     ) -> Result<(), RpcCallError> {
         match pkt.op {
             RpcOp::CbChildWrite => {
@@ -1276,7 +1329,7 @@ impl OutOfProcessPool {
         pkt: &RpcPacket,
         ch: &mut ShmChannel,
         sink: &mut dyn RuntimeExportSink,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<CancelSignal<'_>>,
     ) -> Result<(), RpcCallError> {
         match pkt.op {
             RpcOp::CbExportSinkWrite => {
@@ -1304,7 +1357,7 @@ impl OutOfProcessPool {
             }
             RpcOp::CbExportCheckCancelled => {
                 let cancelled =
-                    sink.is_cancelled() || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+                    sink.is_cancelled() || cancel.is_some_and(CancelSignal::is_cancelled);
                 send_cb_ok(
                     ch,
                     pkt,
@@ -1324,7 +1377,7 @@ impl OutOfProcessPool {
 pub struct OutOfProcessExportSession<'a> {
     pool: &'a OutOfProcessPool,
     guard: Option<WorkerGuard<'a>>,
-    sink: Box<dyn RuntimeExportSink>,
+    sink: Box<dyn RuntimeExportSink + 'a>,
     cancel: Option<&'a AtomicBool>,
     finished: bool,
 }
@@ -1368,15 +1421,16 @@ impl OutOfProcessExportSession<'_> {
             });
         };
         let call_id = self.pool.next_call_id();
+        let sig = self.cancel.map(CancelSignal::Flag);
         let res = self.pool.run_callback_rpc::<(), (), _>(
             &mut guard,
             call_id,
             RpcOp::FinishExport,
             &(),
-            self.cancel,
+            sig,
             |pkt, ch| {
                 self.pool
-                    .dispatch_export_callback(pkt, ch, &mut *self.sink, self.cancel)
+                    .dispatch_export_callback(pkt, ch, &mut *self.sink, sig)
             },
         );
         match res {
@@ -1389,7 +1443,7 @@ impl OutOfProcessExportSession<'_> {
                 drop(guard);
                 Ok(())
             }
-            Err(err) => Err(self.pool.handle_rpc_failure(guard, err, self.cancel)),
+            Err(err) => Err(self.pool.handle_rpc_failure(guard, err, sig)),
         }
     }
 
@@ -1421,7 +1475,9 @@ impl OutOfProcessExportSession<'_> {
             },
         );
         if let Err(err) = res {
-            let _ = self.pool.handle_rpc_failure(guard, err, self.cancel);
+            let _ = self
+                .pool
+                .handle_rpc_failure(guard, err, self.cancel.map(CancelSignal::Flag));
         }
     }
 
@@ -1437,15 +1493,16 @@ impl OutOfProcessExportSession<'_> {
             });
         };
         let call_id = self.pool.next_call_id();
+        let sig = self.cancel.map(CancelSignal::Flag);
         let res = self.pool.run_callback_rpc::<Req, (), _>(
             &mut guard,
             call_id,
             op,
             req,
-            self.cancel,
+            sig,
             |pkt, ch| {
                 self.pool
-                    .dispatch_export_callback(pkt, ch, &mut *self.sink, self.cancel)
+                    .dispatch_export_callback(pkt, ch, &mut *self.sink, sig)
             },
         );
         match res {
@@ -1461,7 +1518,7 @@ impl OutOfProcessExportSession<'_> {
             }
             Err(err @ RpcCallError::Ipc(_)) => {
                 self.finished = true;
-                Err(self.pool.handle_rpc_failure(guard, err, self.cancel))
+                Err(self.pool.handle_rpc_failure(guard, err, sig))
             }
         }
     }
@@ -1568,11 +1625,11 @@ fn send_cb_ok<T: Serialize>(
     pkt: &RpcPacket,
     val: &T,
     deadline: Duration,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<CancelSignal<'_>>,
 ) -> Result<(), RpcCallError> {
     let payload = encode_rpc(pkt.call_id, pkt.stream_id, RpcOp::CbResponseOk, val)
         .map_err(RpcCallError::Ipc)?;
-    ch.send_frame(FrameStatus::Ok, &payload, Some(deadline), cancel)
+    ch.send_frame_with_cancel(FrameStatus::Ok, &payload, Some(deadline), cancel)
         .map_err(RpcCallError::Ipc)?;
     Ok(())
 }
@@ -1582,7 +1639,7 @@ fn send_cb_err(
     pkt: &RpcPacket,
     err: &PluginError,
     deadline: Duration,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<CancelSignal<'_>>,
 ) -> Result<(), RpcCallError> {
     let status = match err {
         PluginError::PluginInitFailed { status, .. }
@@ -1596,7 +1653,7 @@ fn send_cb_err(
     };
     let payload = encode_rpc(pkt.call_id, pkt.stream_id, RpcOp::CbResponseErr, &body)
         .map_err(RpcCallError::Ipc)?;
-    ch.send_frame(FrameStatus::ErrPlugin, &payload, Some(deadline), cancel)
+    ch.send_frame_with_cancel(FrameStatus::ErrPlugin, &payload, Some(deadline), cancel)
         .map_err(RpcCallError::Ipc)?;
     Ok(())
 }
@@ -1606,7 +1663,7 @@ fn send_cb_unit_result(
     pkt: &RpcPacket,
     res: Result<(), PluginError>,
     deadline: Duration,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<CancelSignal<'_>>,
 ) -> Result<(), RpcCallError> {
     match res {
         Ok(()) => send_cb_ok(ch, pkt, &(), deadline, cancel),

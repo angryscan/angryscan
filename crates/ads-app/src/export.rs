@@ -216,6 +216,7 @@ impl<'a> ExportService<'a> {
             reveal_on_export: reveal_ctx,
             xlsx_max_rows_per_sheet: options.xlsx_max_rows_per_sheet,
             tool_version: options.tool_version.clone(),
+            cancel: None,
         };
 
         run(&store, &post_opts)

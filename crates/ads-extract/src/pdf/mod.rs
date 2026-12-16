@@ -432,6 +432,7 @@ fn run_pdf_extract(
     Ok(ExtractOutcome::Completed {
         estimated,
         encoding: emitted_any_text.then(|| String::from("utf-8")),
+        detected_format: None,
     })
 }
 

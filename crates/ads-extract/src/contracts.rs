@@ -49,6 +49,12 @@ pub struct ExtractorCapabilities {
     pub is_container: bool,
     /// Whether this extractor emits structured [`ExtractEvent::RecordBatch`] fields.
     pub supports_structured_records: bool,
+    /// Whether this extractor requires random-access (`read_at`) input, triggering
+    /// bounded `Sequential` -> `RandomAccess` promotion before attempts run.
+    pub requires_random_access: bool,
+    /// Additional canonical format identifiers handled by this extractor (e.g. `libarchive`
+    /// handling `"cab"`, `"iso"`, `"cpio"`, `"7z"` in addition to `"rar"`).
+    pub additional_formats: Vec<String>,
     /// Recognized lowercase file extensions (without leading dot).
     pub extensions: Vec<String>,
     /// Recognized MIME types.
@@ -68,6 +74,8 @@ impl ExtractorCapabilities {
             supports_fast_scan: false,
             is_container: false,
             supports_structured_records: false,
+            requires_random_access: false,
+            additional_formats: Vec::new(),
             extensions: Vec::new(),
             mime_types: Vec::new(),
         }
@@ -106,6 +114,35 @@ impl ExtractorCapabilities {
     pub const fn with_structured_records(mut self, supported: bool) -> Self {
         self.supports_structured_records = supported;
         self
+    }
+
+    /// Sets `requires_random_access`.
+    #[must_use]
+    pub const fn with_requires_random_access(mut self, required: bool) -> Self {
+        self.requires_random_access = required;
+        self
+    }
+
+    /// Sets additional canonical format identifiers handled by this extractor.
+    #[must_use]
+    pub fn with_additional_formats<I, S>(mut self, formats: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.additional_formats = formats.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Returns `true` if `format` matches `format_name` or any entry in `additional_formats`
+    /// (case-insensitive ASCII comparison).
+    #[must_use]
+    pub fn supports_format(&self, format: &str) -> bool {
+        self.format_name.eq_ignore_ascii_case(format)
+            || self
+                .additional_formats
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case(format))
     }
 
     /// Sets recognized file extensions.
@@ -389,7 +426,7 @@ impl EscalateReason {
             "rar" | "7z" | "cab" | "iso" | "lzh" | "arj" | "cpio" => {
                 Some(String::from("ads-extractor-libarchive"))
             }
-            "doc" | "xls" | "ppt" | "legacy_office" => {
+            "doc" | "xls" | "ppt" | "msg" | "ole2" | "legacy_office" => {
                 Some(String::from("ads-extractor-legacy-office"))
             }
             _ => None,
@@ -412,6 +449,8 @@ pub enum ExtractOutcome {
         estimated: bool,
         /// Optional detected character encoding.
         encoding: Option<String>,
+        /// Optional canonical format detected by a multi-format extractor (e.g. `"cab"`, `"doc"`).
+        detected_format: Option<String>,
     },
     /// Object was intentionally skipped (no further tier escalation should run).
     Skipped(SkipReason),

@@ -13,8 +13,13 @@ authors.workspace = true
 doctest = false
 
 [dependencies]
+ads-export = { version = "0.1.0", path = "../ads-export" }
+ads-extract = { version = "0.1.0", path = "../ads-extract" }
 ads-mem = { version = "0.1.0", path = "../ads-mem" }
 ads-plugin = { version = "0.1.0", path = "../ads-plugin" }
+ads-reveal = { version = "0.1.0", path = "../ads-reveal" }
+ads-sink = { version = "0.1.0", path = "../ads-sink" }
+ads-store = { version = "0.1.0", path = "../ads-store" }
 ads-types = { version = "0.1.0", path = "../ads-types" }
 ads-validate = { version = "0.1.0", path = "../ads-validate" }
 ciborium = "0.2"
@@ -43,7 +48,14 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [dev-dependencies]
+ads-config = { version = "0.1.0", path = "../ads-config" }
+ads-detect = { version = "0.1.0", path = "../ads-detect" }
+ads-flow = { version = "0.1.0", path = "../ads-flow" }
+ads-mask = { version = "0.1.0", path = "../ads-mask" }
+ads-pack = { version = "0.1.0", path = "../ads-pack" }
+ads-pattern = { version = "0.1.0", path = "../ads-pattern" }
 ed25519-dalek = { version = "3.0", default-features = false, features = ["fast", "zeroize"] }
+ruzstd = "0.9"
 tar = { version = "0.4", default-features = false }
 tempfile = "3"
 

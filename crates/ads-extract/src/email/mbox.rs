@@ -407,6 +407,7 @@ impl FormatExtractor for MboxExtractor {
         Ok(ExtractOutcome::Completed {
             estimated: false,
             encoding: None,
+            detected_format: None,
         })
     }
 }

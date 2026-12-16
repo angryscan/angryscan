@@ -29,8 +29,12 @@ pub mod yaml;
 pub mod zip;
 
 pub use archive::{
-    Bzip2Extractor, GzipExtractor, QuotaLimitedReader, QuotaTripwire, TarExtractor, ZipExtractor,
-    ZstdExtractor, extract_recursive, extract_recursive_with_observer,
+    BoundedChildSpillWriter, Bzip2Extractor, ContainerQuotaState, GzipExtractor,
+    MAX_IN_MEMORY_CHILD_BYTES, QuotaLimitedReader, QuotaTripwire, SpilledTempFileSource,
+    TarExtractor, ZipExtractor, ZstdExtractor, acquire_root_admission_if_needed, extract_recursive,
+    extract_recursive_with_observer, materialize_bounded_stream,
+    materialize_sequential_for_random_access, sanitize_mime_attachment_name,
+    validate_safe_archive_entry_path,
 };
 pub use context::{CancelToken, CpuThreadLimiter, CpuThreadPermit, ExtractContext};
 pub use contracts::{
@@ -54,7 +58,7 @@ pub use registry::{
     AttemptObserver, CandidateMatch, ExtractorRegistry, NoopAttemptObserver,
     SharedSupervisorAttemptObserver, SupervisorAttemptObserver,
 };
-pub use resolver::{FormatLocatorResolver, LocatorResolverDelegate};
+pub use resolver::{FormatLocatorResolver, LocatorResolverDelegate, ResolvedPluginLeafText};
 pub use rewriter::{
     CsvFormatRewriter, DocxFormatRewriter, XlsxFormatRewriter, default_mask_dispatcher,
     default_mask_dispatcher_with_governor, register_format_rewriters,

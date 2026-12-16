@@ -35,7 +35,8 @@ use crate::zip::{ZIP_METHOD_DEFLATE, ZIP_METHOD_STORE, ZipArchive};
 pub(crate) const CONTAINER_PROBE_PRIORITY: u16 = 20;
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const INITIAL_CHILD_LEASE_BYTES: u64 = 64 * 1024;
-const MAX_IN_MEMORY_CHILD_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum in-memory child stream size (`4 MiB`) before spilling to [`SpilledTempFileSource`].
+pub const MAX_IN_MEMORY_CHILD_BYTES: u64 = 4 * 1024 * 1024;
 
 const ZIP_EXTENSIONS: &[&str] = &["zip"];
 const ZIP_MIMES: &[&str] = &["application/zip", "application/x-zip-compressed"];
@@ -54,7 +55,7 @@ const BZIP2_MIMES: &[&str] = &["application/x-bzip2", "application/bzip2"];
 
 /// Validates that an archive entry path is safe (non-empty, no NUL, no leading `/` or `\`,
 /// no Windows drive prefix, and no `..` traversal components).
-pub(crate) fn validate_safe_archive_entry_path(path: &str) -> Result<(), String> {
+pub fn validate_safe_archive_entry_path(path: &str) -> Result<(), String> {
     if path.is_empty() || path.contains('\0') {
         return Err(String::from("invalid empty or NUL archive entry path"));
     }
@@ -81,7 +82,8 @@ pub(crate) fn validate_safe_archive_entry_path(path: &str) -> Result<(), String>
 
 /// Deterministically sanitizes an untrusted MIME attachment filename into a unique,
 /// `validate_safe_archive_entry_path`-compatible entry name (`att-NNN-<safe_name>`).
-pub(crate) fn sanitize_mime_attachment_name(raw_name: Option<&str>, index: usize) -> String {
+#[must_use]
+pub fn sanitize_mime_attachment_name(raw_name: Option<&str>, index: usize) -> String {
     let base = raw_name
         .unwrap_or("")
         .rsplit(['/', '\\'])
@@ -167,15 +169,29 @@ impl QuotaTripwire {
 }
 
 /// Shared anti-bomb quota state for a container extraction level.
-pub(crate) struct ContainerQuotaState {
-    pub(crate) limits: AntiBombLimits,
-    pub(crate) session: Arc<Mutex<ArchiveQuotaSession>>,
+pub struct ContainerQuotaState {
+    /// Active anti-bomb limits.
+    pub limits: AntiBombLimits,
+    /// Shared root [`ArchiveQuotaSession`] across container nesting depths.
+    pub session: Arc<Mutex<ArchiveQuotaSession>>,
     local_session: Option<Arc<Mutex<ArchiveQuotaSession>>>,
-    pub(crate) tripwire: Arc<QuotaTripwire>,
+    /// Shared tripwire flag capturing the first [`QuotaError`].
+    pub tripwire: Arc<QuotaTripwire>,
+}
+
+impl fmt::Debug for ContainerQuotaState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ContainerQuotaState")
+            .field("limits", &self.limits)
+            .field("has_local_session", &self.local_session.is_some())
+            .field("tripped", &self.tripwire.is_triggered())
+            .finish_non_exhaustive()
+    }
 }
 
 impl ContainerQuotaState {
-    pub(crate) fn from_context(ctx: &ExtractContext<'_>) -> Result<Self, ExtractError> {
+    /// Builds (or joins) the [`ContainerQuotaState`] for `ctx` and enforces `max_depth`.
+    pub fn from_context(ctx: &ExtractContext<'_>) -> Result<Self, ExtractError> {
         let limits = effective_limits(ctx);
         let (session, local_session) = if let Some(existing) = &ctx.quota_session {
             let local = (ctx.depth > 0)
@@ -202,8 +218,44 @@ impl ContainerQuotaState {
         })
     }
 
-    pub(crate) fn local_session(&self) -> Option<Arc<Mutex<ArchiveQuotaSession>>> {
+    /// Returns the optional per-level local quota session (non-`None` when `depth > 0`).
+    #[must_use]
+    pub fn local_session(&self) -> Option<Arc<Mutex<ArchiveQuotaSession>>> {
         self.local_session.as_ref().map(Arc::clone)
+    }
+
+    /// Records `(compressed_delta, expanded_delta)` into the active quota sessions and trips
+    /// `self.tripwire` on violation.
+    pub fn record_expansion(
+        &self,
+        depth: u32,
+        compressed_delta: u64,
+        expanded_delta: u64,
+    ) -> Result<(), ExtractError> {
+        self.tripwire.check()?;
+        if compressed_delta == 0 && expanded_delta == 0 {
+            return Ok(());
+        }
+        let shared_compressed_delta = if let Some(local) = &self.local_session {
+            let mut local_guard = local.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Err(err) = local_guard.record_expansion(depth, compressed_delta, expanded_delta)
+            {
+                drop(local_guard);
+                self.tripwire.trip(err);
+                return Err(ExtractError::Quota(err));
+            }
+            0
+        } else {
+            compressed_delta
+        };
+
+        let mut guard = self.session.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Err(err) = guard.record_expansion(depth, shared_compressed_delta, expanded_delta) {
+            drop(guard);
+            self.tripwire.trip(err);
+            return Err(ExtractError::Quota(err));
+        }
+        Ok(())
     }
 
     pub(crate) fn snapshot_isolated(&self) -> Self {
@@ -427,7 +479,7 @@ impl<R> fmt::Debug for QuotaLimitedReader<'_, R> {
 }
 
 /// Thread-safe `pread`-backed temporary file source for `SpillToDisk` child streams.
-struct SpilledTempFileSource {
+pub struct SpilledTempFileSource {
     _temp: NamedTempFile,
     #[cfg(unix)]
     file: File,
@@ -437,7 +489,8 @@ struct SpilledTempFileSource {
 }
 
 impl SpilledTempFileSource {
-    fn from_temp(temp: NamedTempFile, len: u64) -> Result<Self, ExtractError> {
+    /// Wraps an already-populated [`NamedTempFile`] of `len` bytes as a [`RandomAccessSource`].
+    pub fn from_temp(temp: NamedTempFile, len: u64) -> Result<Self, ExtractError> {
         let file = temp.reopen()?;
         Ok(Self {
             _temp: temp,
@@ -510,10 +563,230 @@ impl fmt::Debug for LeasedBytesSource {
     }
 }
 
+/// Push-based bounded child stream writer that buffers up to [`MAX_IN_MEMORY_CHILD_BYTES`]
+/// (`4 MiB`) under `MemoryGovernor::try_acquire_child_budget` and spills seamlessly to a
+/// [`SpilledTempFileSource`] on disk once the threshold or pool capacity is exceeded.
+pub struct BoundedChildSpillWriter {
+    governor: Arc<ads_mem::MemoryGovernor>,
+    depth: u32,
+    state: ChildSpillWriterState,
+}
+
+enum ChildSpillWriterState {
+    InMemory {
+        buf: Vec<u8>,
+        lease: Option<BufferLease>,
+    },
+    Spilled {
+        temp: NamedTempFile,
+        writer: BufWriter<File>,
+        written: u64,
+    },
+}
+
+impl fmt::Debug for BoundedChildSpillWriter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (spilled, len) = match &self.state {
+            ChildSpillWriterState::InMemory { buf, .. } => (false, buf.len() as u64),
+            ChildSpillWriterState::Spilled { written, .. } => (true, *written),
+        };
+        f.debug_struct("BoundedChildSpillWriter")
+            .field("depth", &self.depth)
+            .field("spilled", &spilled)
+            .field("written_bytes", &len)
+            .finish_non_exhaustive()
+    }
+}
+
+impl BoundedChildSpillWriter {
+    /// Creates a new [`BoundedChildSpillWriter`] using `governor` and `depth`.
+    ///
+    /// If `known_len` exceeds [`MAX_IN_MEMORY_CHILD_BYTES`] (`4 MiB`) or the child memory budget
+    /// requests `SpillToDisk`, writes go straight to a temporary file.
+    pub fn new(
+        governor: Arc<ads_mem::MemoryGovernor>,
+        depth: u32,
+        known_len: Option<u64>,
+    ) -> Result<Self, ExtractError> {
+        if let Some(len) = known_len
+            && len > MAX_IN_MEMORY_CHILD_BYTES
+        {
+            let temp = NamedTempFile::new()?;
+            let writer = BufWriter::new(temp.reopen()?);
+            return Ok(Self {
+                governor,
+                depth,
+                state: ChildSpillWriterState::Spilled {
+                    temp,
+                    writer,
+                    written: 0,
+                },
+            });
+        }
+
+        let initial_request = known_len
+            .unwrap_or(INITIAL_CHILD_LEASE_BYTES)
+            .clamp(1, MAX_IN_MEMORY_CHILD_BYTES);
+        match governor
+            .try_acquire_child_budget(depth, initial_request)?
+            .into_outcome()
+        {
+            LeaseOutcome::InMemory(lease) => Ok(Self {
+                governor,
+                depth,
+                state: ChildSpillWriterState::InMemory {
+                    buf: Vec::new(),
+                    lease: Some(lease),
+                },
+            }),
+            LeaseOutcome::SpillToDisk => {
+                let temp = NamedTempFile::new()?;
+                let writer = BufWriter::new(temp.reopen()?);
+                Ok(Self {
+                    governor,
+                    depth,
+                    state: ChildSpillWriterState::Spilled {
+                        temp,
+                        writer,
+                        written: 0,
+                    },
+                })
+            }
+        }
+    }
+
+    /// Returns `true` if this writer has spilled to a temporary file on disk.
+    #[must_use]
+    pub const fn is_spilled(&self) -> bool {
+        matches!(self.state, ChildSpillWriterState::Spilled { .. })
+    }
+
+    /// Returns total bytes written so far.
+    #[must_use]
+    pub fn written_bytes(&self) -> u64 {
+        match &self.state {
+            ChildSpillWriterState::InMemory { buf, .. } => {
+                u64::try_from(buf.len()).unwrap_or(u64::MAX)
+            }
+            ChildSpillWriterState::Spilled { written, .. } => *written,
+        }
+    }
+
+    /// Appends `data` to the child stream, spilling to disk if the `4 MiB` cap or pool budget is exceeded.
+    pub fn write_chunk(&mut self, data: &[u8]) -> Result<(), ExtractError> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let need_spill = match &mut self.state {
+            ChildSpillWriterState::Spilled {
+                writer, written, ..
+            } => {
+                writer.write_all(data)?;
+                *written = written.saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
+                return Ok(());
+            }
+            ChildSpillWriterState::InMemory { buf, lease } => {
+                let next_len = u64::try_from(buf.len().saturating_add(data.len())).unwrap_or(u64::MAX);
+                let current_lease_bytes = lease.as_ref().map_or(0, BufferLease::bytes);
+                if next_len <= current_lease_bytes {
+                    buf.extend_from_slice(data);
+                    return Ok(());
+                }
+                drop(lease.take());
+                if next_len > MAX_IN_MEMORY_CHILD_BYTES {
+                    true
+                } else {
+                    let target_lease = next_len
+                        .saturating_mul(2)
+                        .clamp(next_len, MAX_IN_MEMORY_CHILD_BYTES);
+                    match self
+                        .governor
+                        .try_acquire_child_budget(self.depth, target_lease)?
+                        .into_outcome()
+                    {
+                        LeaseOutcome::InMemory(new_lease) => {
+                            *lease = Some(new_lease);
+                            buf.extend_from_slice(data);
+                            return Ok(());
+                        }
+                        LeaseOutcome::SpillToDisk => true,
+                    }
+                }
+            }
+        };
+
+        if need_spill {
+            let prefix = match &mut self.state {
+                ChildSpillWriterState::InMemory { buf, lease } => {
+                    drop(lease.take());
+                    std::mem::take(buf)
+                }
+                ChildSpillWriterState::Spilled { .. } => Vec::new(),
+            };
+            let temp = NamedTempFile::new()?;
+            let mut writer = BufWriter::new(temp.reopen()?);
+            let mut written = 0u64;
+            if !prefix.is_empty() {
+                writer.write_all(&prefix)?;
+                written = written.saturating_add(u64::try_from(prefix.len()).unwrap_or(u64::MAX));
+            }
+            drop(prefix);
+            writer.write_all(data)?;
+            written = written.saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
+            self.state = ChildSpillWriterState::Spilled {
+                temp,
+                writer,
+                written,
+            };
+        }
+        Ok(())
+    }
+
+    /// Finalizes the stream into a [`ChildStreamData`] (in-memory leased source or spilled temp file).
+    pub fn finish_to_child_data(self) -> Result<ChildStreamData, ExtractError> {
+        match self.state {
+            ChildSpillWriterState::InMemory { buf, lease } => {
+                if buf.is_empty() {
+                    drop(lease);
+                    return Ok(ChildStreamData::Bytes(buf));
+                }
+                if let Some(lease) = lease {
+                    Ok(ChildStreamData::RandomAccess(Arc::new(LeasedBytesSource {
+                        data: buf,
+                        _lease: lease,
+                    })))
+                } else {
+                    Ok(ChildStreamData::Bytes(buf))
+                }
+            }
+            ChildSpillWriterState::Spilled {
+                temp,
+                mut writer,
+                written,
+            } => {
+                writer.flush()?;
+                drop(writer);
+                Ok(ChildStreamData::RandomAccess(Arc::new(
+                    SpilledTempFileSource::from_temp(temp, written)?,
+                )))
+            }
+        }
+    }
+
+    /// Finalizes the stream into an [`Arc<dyn RandomAccessSource>`].
+    pub fn finish_to_random_access(self) -> Result<Arc<dyn RandomAccessSource>, ExtractError> {
+        match self.finish_to_child_data()? {
+            ChildStreamData::RandomAccess(ra) => Ok(ra),
+            ChildStreamData::Bytes(bytes) => Ok(Arc::new(bytes)),
+            ChildStreamData::Reader(_) => unreachable!("BoundedChildSpillWriter never emits Reader"),
+        }
+    }
+}
+
 /// Acquires a [`ContainerAdmissionPermit`] strictly on `depth == 0`.
 ///
 /// Nested containers (`depth >= 1`) NEVER wait on `ContainerAdmissionGate`, preventing deadlock.
-pub(crate) fn acquire_root_admission_if_needed(
+pub fn acquire_root_admission_if_needed(
     ctx: &ExtractContext<'_>,
 ) -> Result<Option<ContainerAdmissionPermit>, ExtractError> {
     if ctx.depth > 0 {
@@ -578,7 +851,10 @@ where
     )?))
 }
 
-pub(crate) fn materialize_bounded_stream<R: Read, F>(
+/// Materializes a bounded forward-only [`io::Read`] stream into either a leased in-memory
+/// [`RandomAccessSource`] (`<= 4 MiB`) or a disk-backed [`SpilledTempFileSource`] (`> 4 MiB` or
+/// on `LeaseOutcome::SpillToDisk`).
+pub fn materialize_bounded_stream<R: Read, F>(
     reader: &mut R,
     known_len: Option<u64>,
     ctx: &ExtractContext<'_>,
@@ -691,6 +967,66 @@ pub(crate) fn materialize_child_stream<R: Read>(
     ctx: &ExtractContext<'_>,
 ) -> Result<ChildStreamData, ExtractError> {
     materialize_bounded_stream(reader, known_len, ctx, QuotaLimitedReader::classify_error)
+}
+
+/// Materializes a `Sequential` [`ExtractInput`] into a bounded [`RandomAccessSource`]
+/// (spilling to [`SpilledTempFileSource`] beyond `4 MiB` or on pool pressure) while enforcing
+/// [`AntiBombLimits`] and [`ContainerQuotaState`].
+pub fn materialize_sequential_for_random_access(
+    input: &mut ExtractInput<'_>,
+    ctx: &ExtractContext<'_>,
+) -> Result<Arc<dyn RandomAccessSource>, ExtractError> {
+    if let Some(ra) = input.as_random_access() {
+        return Ok(Arc::clone(ra));
+    }
+    if input.as_slice().is_some() {
+        return materialize_zip_source(input, ctx);
+    }
+
+    let (session, local_session, tripwire) =
+        if ctx.depth > 0 && ctx.quota_session.is_some() {
+            // Child streams at `depth > 0` are already metered into `ctx.quota_session` by their
+            // parent container's reader. Only enforce `max_depth` on the root session and bound
+            // this 1:1 spill copy with an isolated local session (`max_expanded_bytes`) so we do
+            // not double-count expanded bytes or inflate the parent's compression ratio.
+            let limits = effective_limits(ctx);
+            if let Some(root) = &ctx.quota_session {
+                let mut guard = root.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.record_expansion(ctx.depth, 0, 0)?;
+            }
+            (
+                Arc::new(Mutex::new(ContainerQuotaGuard::new(limits).session())),
+                None,
+                Arc::new(QuotaTripwire::new()),
+            )
+        } else {
+            let quota = ContainerQuotaState::from_context(ctx)?;
+            (
+                Arc::clone(&quota.session),
+                quota.local_session(),
+                Arc::clone(&quota.tripwire),
+            )
+        };
+    let known = input.known_len();
+    let counting = CompressedCountingReader::new(input, Arc::clone(&tripwire), ctx.cancel);
+    let counter = counting.counter();
+    let io_error = counting.io_error();
+    let mut guarded = QuotaLimitedReader::new(
+        counting,
+        counter,
+        0,
+        ctx.depth,
+        session,
+        local_session,
+        tripwire,
+        ctx.cancel,
+        Some(io_error),
+    );
+    match materialize_child_stream(&mut guarded, known, ctx)? {
+        ChildStreamData::RandomAccess(ra) => Ok(ra),
+        ChildStreamData::Bytes(bytes) => Ok(Arc::new(bytes)),
+        ChildStreamData::Reader(_) => unreachable!("materialize_bounded_stream never emits Reader"),
+    }
 }
 
 pub(crate) fn materialize_zip_source(
@@ -853,6 +1189,7 @@ impl FormatExtractor for ZipExtractor {
         Ok(ExtractOutcome::Completed {
             estimated: false,
             encoding: None,
+            detected_format: None,
         })
     }
 }
@@ -967,6 +1304,7 @@ impl FormatExtractor for TarExtractor {
         Ok(ExtractOutcome::Completed {
             estimated: false,
             encoding: None,
+            detected_format: None,
         })
     }
 }
@@ -1010,6 +1348,7 @@ fn extract_single_stream_container<R: Read>(
     Ok(ExtractOutcome::Completed {
         estimated: false,
         encoding: None,
+        detected_format: None,
     })
 }
 

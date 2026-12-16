@@ -252,6 +252,7 @@ impl FormatExtractor for EmlExtractor {
         Ok(ExtractOutcome::Completed {
             estimated: false,
             encoding: Some(String::from("UTF-8")),
+            detected_format: None,
         })
     }
 }

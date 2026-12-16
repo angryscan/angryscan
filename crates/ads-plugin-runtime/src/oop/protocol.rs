@@ -408,12 +408,6 @@ impl Drop for RpcResolveLocatorResp {
 
 impl ZeroizeOnDrop for RpcResolveLocatorResp {}
 
-/// Borrowing serialization wrapper for [`RpcResolveLocatorResp`].
-#[derive(Debug, Serialize)]
-pub struct RpcResolveLocatorRespRef<'a> {
-    pub resolved: Option<&'a RuntimeResolvedLocatorText>,
-}
-
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RpcResolveArchiveEntryReq {
     pub total_len: Option<u64>,

@@ -35,7 +35,7 @@ use crate::xml::XmlExtractor;
 use crate::yaml::YamlExtractor;
 use crate::zip::ZipArchive;
 
-use super::LocatorResolverDelegate;
+use super::{LocatorResolverDelegate, ResolvedPluginLeafText};
 use super::csv_resolver::{CsvTarget, resolve_csv_from_source};
 use super::office_pdf_resolver::{
     resolve_odf_part_range, resolve_ods_cell, resolve_ooxml_text_part,
@@ -186,7 +186,7 @@ fn try_delegates_archive_entry(
 }
 
 fn advance_to_child_entry(
-    child: Arc<dyn RandomAccessSource>,
+    child: &Arc<dyn RandomAccessSource>,
     entry_path: &str,
     segments: &[LocatorSegment],
     mut archive_chain: Vec<String>,
@@ -206,7 +206,7 @@ fn advance_to_child_entry(
 }
 
 pub(crate) fn resolve_segments_recursive(
-    source: Arc<dyn RandomAccessSource>,
+    source: &Arc<dyn RandomAccessSource>,
     name_hint: Option<&str>,
     segments: &[LocatorSegment],
     archive_chain: Vec<String>,
@@ -224,7 +224,7 @@ pub(crate) fn resolve_segments_recursive(
     let archive_path = (!archive_chain.is_empty()).then(|| archive_chain.join("/"));
     for delegate in env.delegates {
         if let Some(outcome) = delegate.resolve_custom(
-            &source,
+            source,
             name_hint,
             segments,
             archive_path.as_deref(),
@@ -239,7 +239,7 @@ pub(crate) fn resolve_segments_recursive(
 
     if let Some(LocatorSegment::ArchiveEntry { path }) = segments.first() {
         return resolve_archive_entry_step(
-            &source,
+            source,
             name_hint,
             path,
             segments,
@@ -348,7 +348,7 @@ fn resolve_archive_entry_step(
         Err(e) => return ResolveOutcome::IoError(e.to_string()),
     };
 
-    advance_to_child_entry(child, entry_path, segments, archive_chain, ctx, env)
+    advance_to_child_entry(&child, entry_path, segments, archive_chain, ctx, env)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -521,7 +521,7 @@ fn resolve_zip_or_office_step(
             {
                 return match delegated {
                     Ok(child) => {
-                        advance_to_child_entry(child, entry_path, segments, archive_chain, ctx, env)
+                        advance_to_child_entry(&child, entry_path, segments, archive_chain, ctx, env)
                     }
                     Err(d_err) => ResolveOutcome::IoError(d_err.to_string()),
                 };
@@ -627,7 +627,7 @@ fn unwrap_zip_entry_and_recurse(
         ));
     };
 
-    advance_to_child_entry(child_source, entry_path, segments, archive_chain, ctx, env)
+    advance_to_child_entry(&child_source, entry_path, segments, archive_chain, ctx, env)
 }
 
 fn extract_gzip_child(
@@ -801,7 +801,7 @@ fn extract_tar_child(
 
 #[allow(clippy::too_many_lines)]
 fn resolve_leaf_segments(
-    source: Arc<dyn RandomAccessSource>,
+    source: &Arc<dyn RandomAccessSource>,
     name_hint: Option<&str>,
     segments: &[LocatorSegment],
     archive_path: Option<String>,
@@ -813,38 +813,70 @@ fn resolve_leaf_segments(
     let rule = env.rule;
     let master_key = env.master_key;
     match segments {
-        [LocatorSegment::DocumentPage { page }] => resolve_pdf_page_from_source(
-            source,
-            name_hint,
-            *page,
-            None,
-            archive_path,
-            ctx,
-            req,
-            rule,
-            master_key,
-            env.delegates,
-        ),
+        [LocatorSegment::DocumentPage { page }] => {
+            if source_has_pdf_magic(&**source) {
+                resolve_pdf_page_from_source(
+                    source,
+                    name_hint,
+                    *page,
+                    None,
+                    archive_path,
+                    ctx,
+                    req,
+                    rule,
+                    master_key,
+                    env.delegates,
+                )
+            } else {
+                try_resolve_leaf_via_delegates(
+                    source,
+                    name_hint,
+                    segments,
+                    None,
+                    false,
+                    archive_path,
+                    ctx,
+                    env,
+                )
+                .unwrap_or(ResolveOutcome::UnsupportedLocator)
+            }
+        }
         [
             LocatorSegment::DocumentPage { page },
             LocatorSegment::FileByteRange { start, end },
-        ] => resolve_pdf_page_from_source(
-            source,
-            name_hint,
-            *page,
-            Some((*start, *end)),
-            archive_path,
-            ctx,
-            req,
-            rule,
-            master_key,
-            env.delegates,
-        ),
+        ] => {
+            if source_has_pdf_magic(&**source) {
+                resolve_pdf_page_from_source(
+                    source,
+                    name_hint,
+                    *page,
+                    Some((*start, *end)),
+                    archive_path,
+                    ctx,
+                    req,
+                    rule,
+                    master_key,
+                    env.delegates,
+                )
+            } else {
+                try_resolve_leaf_via_delegates(
+                    source,
+                    name_hint,
+                    segments,
+                    Some((*start, *end)),
+                    false,
+                    archive_path,
+                    ctx,
+                    env,
+                )
+                .unwrap_or(ResolveOutcome::UnsupportedLocator)
+            }
+        }
         [
             LocatorSegment::SpreadsheetCell { sheet, row, col },
             LocatorSegment::FileByteRange { start, end },
         ] if sheet == "csv" => resolve_csv_from_source(
-            &*source,
+            &**source,
             CsvTarget {
                 cell: Some((*row, *col)),
                 raw_start: *start,
@@ -861,7 +893,7 @@ fn resolve_leaf_segments(
             LocatorSegment::FileByteRange { start, end },
             LocatorSegment::JsonPath { path },
         ] => resolve_jsonl_from_source(
-            &*source,
+            &**source,
             *start..*end,
             path,
             archive_path,
@@ -872,9 +904,9 @@ fn resolve_leaf_segments(
         [
             LocatorSegment::JsonPath { path },
             LocatorSegment::FileByteRange { .. },
-        ] => resolve_xml_from_source(&*source, path, archive_path, req, rule, master_key),
+        ] => resolve_xml_from_source(&**source, path, archive_path, req, rule, master_key),
         [LocatorSegment::JsonPath { path }] => resolve_json_path_leaf(
-            &*source,
+            &**source,
             name_hint,
             ext.as_deref(),
             path,
@@ -884,8 +916,22 @@ fn resolve_leaf_segments(
             master_key,
         ),
         [LocatorSegment::SpreadsheetCell { sheet, row, col }] => {
+            if !env.delegates.is_empty()
+                && let Some(outcome) = try_resolve_leaf_via_delegates(
+                    source,
+                    name_hint,
+                    segments,
+                    None,
+                    true,
+                    archive_path.clone(),
+                    ctx,
+                    env,
+                )
+            {
+                return outcome;
+            }
             resolve_html_structured_from_source(
-                &*source,
+                &**source,
                 Some((sheet, *row, *col)),
                 None,
                 archive_path,
@@ -898,78 +944,63 @@ fn resolve_leaf_segments(
             LocatorSegment::DbRecord {
                 schema,
                 table,
+                row_locator,
                 column,
                 byte_range,
-                ..
             },
         ] if schema.as_deref() == Some("eml") && table == "headers" => {
             let quota = match ContainerQuotaState::from_context(ctx) {
                 Ok(q) => q,
                 Err(e) => return ResolveOutcome::IoError(e.to_string()),
             };
-            let header_val = match extract_eml_header_value(&*source, column, &quota, ctx) {
+            let header_val = match extract_eml_header_value(&**source, column, &quota, ctx) {
                 Ok(Some(v)) => v,
                 Ok(None) => String::new(),
                 Err(e) => return ResolveOutcome::IoError(e.to_string()),
             };
             let meta = ResolvedContextMeta {
                 format: Some(String::from("eml")),
+                schema: schema.clone(),
+                table: Some(table.clone()),
+                row_locator: Some(row_locator.clone()),
                 column_name: Some(column.clone()),
                 archive_path,
                 ..ResolvedContextMeta::default()
             };
-            if let Some((raw_start, raw_end)) = *byte_range {
-                let len_u64 = header_val.len() as u64;
-                let max_match = rule.max_match_bytes() as u64;
-                if raw_start > raw_end || raw_end > len_u64 || (raw_end - raw_start) > max_match {
-                    return ResolveOutcome::Resolved(ResolvedLocatorSpan {
-                        matched_value: Zeroizing::new(String::new()),
-                        status: SpanVerifyStatus::NotAMatch,
-                        context_window: Zeroizing::new(String::new()),
-                        match_range_in_window: 0..0,
-                        metadata: meta,
-                    });
-                }
-                let s = usize::try_from(raw_start).unwrap_or(0);
-                let e = usize::try_from(raw_end).unwrap_or(0);
-                if !header_val.is_char_boundary(s) || !header_val.is_char_boundary(e) {
-                    return ResolveOutcome::Resolved(ResolvedLocatorSpan {
-                        matched_value: Zeroizing::new(String::new()),
-                        status: SpanVerifyStatus::NotAMatch,
-                        context_window: Zeroizing::new(String::new()),
-                        match_range_in_window: 0..0,
-                        metadata: meta,
-                    });
-                }
-                let status = match verify_utf8_span_window(
-                    &header_val,
-                    s..e,
-                    true,
-                    true,
-                    rule,
-                    req.custom_validator,
-                    master_key,
-                    req.expected_value_hmac,
-                ) {
-                    Ok(st) => st,
-                    Err(err) => return *err,
-                };
-                let matched_value = Zeroizing::new(String::from(&header_val[s..e]));
-                let radius = req.context_radius_chars.min(MAX_CONTEXT_RADIUS_CHARS);
-                let (context_window, match_range_in_window) =
-                    build_context_window(&header_val, s..e, radius);
-                return ResolveOutcome::Resolved(ResolvedLocatorSpan {
-                    matched_value,
-                    status,
-                    context_window,
-                    match_range_in_window,
-                    metadata: meta,
-                });
-            }
-            resolve_text_from_cell_or_node(&header_val, true, req, rule, master_key, meta)
+            verify_leaf_text_with_optional_range(
+                &header_val,
+                *byte_range,
+                true,
+                req,
+                rule,
+                master_key,
+                meta,
+            )
         }
+        [LocatorSegment::DbRecord { byte_range, .. }] => try_resolve_leaf_via_delegates(
+            source,
+            name_hint,
+            segments,
+            *byte_range,
+            true,
+            archive_path,
+            ctx,
+            env,
+        )
+        .unwrap_or(ResolveOutcome::UnsupportedLocator),
+        [LocatorSegment::DbCell { .. }] => try_resolve_leaf_via_delegates(
+            source,
+            name_hint,
+            segments,
+            None,
+            true,
+            archive_path,
+            ctx,
+            env,
+        )
+        .unwrap_or(ResolveOutcome::UnsupportedLocator),
         [LocatorSegment::FileByteRange { start, end }] => resolve_leaf_file_byte_range(
-            &*source,
+            &**source,
             name_hint,
             ext.as_deref(),
             *start,
@@ -982,6 +1013,160 @@ fn resolve_leaf_segments(
         ),
         _ => ResolveOutcome::UnsupportedLocator,
     }
+}
+
+fn source_has_pdf_magic(source: &dyn RandomAccessSource) -> bool {
+    if source.len() < 5 {
+        return false;
+    }
+    let mut head = [0u8; 5];
+    source.read_exact_at(0, &mut head).is_ok() && &head == b"%PDF-"
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_resolve_leaf_via_delegates(
+    source: &Arc<dyn RandomAccessSource>,
+    name_hint: Option<&str>,
+    segments: &[LocatorSegment],
+    byte_range: Option<(u64, u64)>,
+    is_cell: bool,
+    archive_path: Option<String>,
+    ctx: &ExtractContext<'_>,
+    env: ResolveEnv<'_>,
+) -> Option<ResolveOutcome> {
+    let hint = name_hint.unwrap_or("");
+    for delegate in env.delegates {
+        let mut src_handle = Arc::clone(source);
+        match delegate.resolve_locator_text_leaf(&mut src_handle, hint, segments, ctx) {
+            Ok(Some(ResolvedPluginLeafText { text, mut metadata })) => {
+                if metadata.archive_path.is_none() {
+                    metadata.archive_path = archive_path;
+                }
+                enrich_leaf_meta_from_segments(&mut metadata, segments);
+                return Some(verify_leaf_text_with_optional_range(
+                    &text,
+                    byte_range,
+                    is_cell,
+                    env.req,
+                    env.rule,
+                    env.master_key,
+                    metadata,
+                ));
+            }
+            Ok(None) => {}
+            Err(err) => return Some(ResolveOutcome::IoError(err.to_string())),
+        }
+    }
+    None
+}
+
+fn enrich_leaf_meta_from_segments(meta: &mut ResolvedContextMeta, segments: &[LocatorSegment]) {
+    for seg in segments {
+        match seg {
+            LocatorSegment::DbRecord {
+                schema,
+                table,
+                row_locator,
+                column,
+                ..
+            } => {
+                if meta.schema.is_none() {
+                    meta.schema.clone_from(schema);
+                }
+                if meta.table.is_none() {
+                    meta.table = Some(table.clone());
+                }
+                if meta.row_locator.is_none() {
+                    meta.row_locator = Some(row_locator.clone());
+                }
+                if meta.column_name.is_none() {
+                    meta.column_name = Some(column.clone());
+                }
+            }
+            LocatorSegment::DbCell { table, column, .. } => {
+                if meta.table.is_none() {
+                    meta.table = Some(table.clone());
+                }
+                if meta.column_name.is_none() {
+                    meta.column_name = Some(column.clone());
+                }
+            }
+            LocatorSegment::SpreadsheetCell { sheet, row, col } => {
+                if meta.sheet_name.is_none() {
+                    meta.sheet_name = Some(sheet.clone());
+                }
+                if meta.row.is_none() {
+                    meta.row = Some(*row);
+                }
+                if meta.col.is_none() {
+                    meta.col = Some(*col);
+                }
+            }
+            LocatorSegment::DocumentPage { page } if meta.part_path.is_none() => {
+                meta.part_path = Some(format!("page/{page}"));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn verify_leaf_text_with_optional_range(
+    text: &str,
+    byte_range: Option<(u64, u64)>,
+    is_cell: bool,
+    req: &ResolveLocatorRequest<'_>,
+    rule: CatalogRule<'_>,
+    master_key: &LedgerMasterKey,
+    meta: ResolvedContextMeta,
+) -> ResolveOutcome {
+    if let Some((raw_start, raw_end)) = byte_range {
+        let len_u64 = text.len() as u64;
+        let max_match = rule.max_match_bytes() as u64;
+        if raw_start > raw_end || raw_end > len_u64 || (raw_end - raw_start) > max_match {
+            return ResolveOutcome::Resolved(ResolvedLocatorSpan {
+                matched_value: Zeroizing::new(String::new()),
+                status: SpanVerifyStatus::NotAMatch,
+                context_window: Zeroizing::new(String::new()),
+                match_range_in_window: 0..0,
+                metadata: meta,
+            });
+        }
+        let s = usize::try_from(raw_start).unwrap_or(0);
+        let e = usize::try_from(raw_end).unwrap_or(0);
+        if !text.is_char_boundary(s) || !text.is_char_boundary(e) {
+            return ResolveOutcome::Resolved(ResolvedLocatorSpan {
+                matched_value: Zeroizing::new(String::new()),
+                status: SpanVerifyStatus::NotAMatch,
+                context_window: Zeroizing::new(String::new()),
+                match_range_in_window: 0..0,
+                metadata: meta,
+            });
+        }
+        let status = match verify_utf8_span_window(
+            text,
+            s..e,
+            true,
+            true,
+            rule,
+            req.custom_validator,
+            master_key,
+            req.expected_value_hmac,
+        ) {
+            Ok(st) => st,
+            Err(err) => return *err,
+        };
+        let matched_value = Zeroizing::new(String::from(&text[s..e]));
+        let radius = req.context_radius_chars.min(MAX_CONTEXT_RADIUS_CHARS);
+        let (context_window, match_range_in_window) = build_context_window(text, s..e, radius);
+        return ResolveOutcome::Resolved(ResolvedLocatorSpan {
+            matched_value,
+            status,
+            context_window,
+            match_range_in_window,
+            metadata: meta,
+        });
+    }
+    resolve_text_from_cell_or_node(text, is_cell, req, rule, master_key, meta)
 }
 
 fn source_has_rtf_magic(source: &dyn RandomAccessSource) -> bool {
@@ -1315,7 +1500,7 @@ mod tests {
         );
         let pdf_bytes: Arc<dyn RandomAccessSource> = Arc::new(pdf);
         let outcome = resolve_segments_recursive(
-            pdf_bytes,
+            &pdf_bytes,
             Some("doc.pdf"),
             &loc.segments,
             Vec::new(),

@@ -685,6 +685,7 @@ impl FormatExtractor for XlsxExtractor {
         Ok(ExtractOutcome::Completed {
             estimated,
             encoding: None,
+            detected_format: None,
         })
     }
 }

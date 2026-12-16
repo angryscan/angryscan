@@ -344,8 +344,19 @@ dependencies = [
 name = "ads-plugin-runtime"
 version = "0.1.0"
 dependencies = [
+ "ads-config",
+ "ads-detect",
+ "ads-export",
+ "ads-extract",
+ "ads-flow",
+ "ads-mask",
  "ads-mem",
+ "ads-pack",
+ "ads-pattern",
  "ads-plugin",
+ "ads-reveal",
+ "ads-sink",
+ "ads-store",
  "ads-types",
  "ads-validate",
  "ciborium",
@@ -354,6 +365,7 @@ dependencies = [
  "hex",
  "libc",
  "libloading",
+ "ruzstd",
  "serde",
  "serde_json",
  "sha2 0.10.9",

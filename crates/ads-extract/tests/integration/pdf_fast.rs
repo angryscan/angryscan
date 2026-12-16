@@ -856,6 +856,7 @@ impl FormatExtractor for MockPdfTier2 {
         Ok(ExtractOutcome::Completed {
             estimated: false,
             encoding: Some(String::from("utf-8")),
+            detected_format: None,
         })
     }
 }
@@ -2460,6 +2461,7 @@ fn gate7_f4_sequential_pdf_over_256k_promotes_and_rewinds_for_tier2() {
             Ok(ExtractOutcome::Completed {
                 estimated: false,
                 encoding: Some(String::from("utf-8")),
+                detected_format: None,
             })
         }
     }

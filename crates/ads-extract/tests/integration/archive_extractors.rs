@@ -1457,6 +1457,7 @@ impl FormatExtractor for ReaderParentExtractor {
         Ok(ExtractOutcome::Completed {
             estimated: false,
             encoding: None,
+            detected_format: None,
         })
     }
 }
@@ -1486,6 +1487,7 @@ impl FormatExtractor for SpecializedZipExtractor {
         Ok(ExtractOutcome::Completed {
             estimated: false,
             encoding: None,
+            detected_format: None,
         })
     }
 }

@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 use ads_plugin::{DecodedFrame, FrameStatus, IpcFault, SHM_FRAME_HEADER_LEN, ShmFrameCodec};
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::types::CancelSignal;
+
 /// Capacity of each SPSC ring buffer (`8 MiB`, power of two, comfortably fits
 /// `DEFAULT_MAX_FRAME_PAYLOAD_BYTES` = `4 MiB` + 24B SHM header and `1 MiB` Reveal JSON).
 pub const SHM_RING_CAPACITY: usize = 8 * 1024 * 1024;
@@ -377,6 +379,16 @@ impl ShmChannel {
         deadline: Option<Duration>,
         cancel: Option<&AtomicBool>,
     ) -> Result<u64, IpcFault> {
+        self.send_frame_with_cancel(status, payload, deadline, cancel.map(CancelSignal::Flag))
+    }
+
+    pub(crate) fn send_frame_with_cancel(
+        &mut self,
+        status: FrameStatus,
+        payload: &[u8],
+        deadline: Option<Duration>,
+        cancel: Option<CancelSignal<'_>>,
+    ) -> Result<u64, IpcFault> {
         let seq = self.tx_seq;
         let frame = Zeroizing::new(self.codec.encode_frame(seq, status, payload)?);
         if frame.len() > SHM_RING_CAPACITY {
@@ -392,7 +404,7 @@ impl ShmChannel {
         let need = frame.len() as u64;
 
         loop {
-            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            if cancel.is_some_and(CancelSignal::is_cancelled) {
                 return Err(IpcFault::TruncatedOrTimedOutFrame(String::from("cancelled")));
             }
             if ctrl.closed.load(Ordering::Acquire) != 0 {
@@ -429,6 +441,14 @@ impl ShmChannel {
         &mut self,
         deadline: Option<Duration>,
         cancel: Option<&AtomicBool>,
+    ) -> Result<DecodedFrame, IpcFault> {
+        self.recv_frame_with_cancel(deadline, cancel.map(CancelSignal::Flag))
+    }
+
+    pub(crate) fn recv_frame_with_cancel(
+        &mut self,
+        deadline: Option<Duration>,
+        cancel: Option<CancelSignal<'_>>,
     ) -> Result<DecodedFrame, IpcFault> {
         let start = Instant::now();
         let (ctrl, data_ptr) = self.rx_ring();
@@ -485,7 +505,7 @@ impl ShmChannel {
         need: u64,
         start: Instant,
         deadline: Option<Duration>,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<CancelSignal<'_>>,
     ) -> Result<u64, IpcFault> {
         loop {
             let read_pos = ctrl.read_pos.load(Ordering::Relaxed);
@@ -493,7 +513,7 @@ impl ShmChannel {
             if write_pos.saturating_sub(read_pos) >= need {
                 return Ok(read_pos);
             }
-            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            if cancel.is_some_and(CancelSignal::is_cancelled) {
                 return Err(IpcFault::TruncatedOrTimedOutFrame(String::from("cancelled")));
             }
             if ctrl.closed.load(Ordering::Acquire) != 0 {

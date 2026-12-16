@@ -53,6 +53,7 @@ impl FormatExtractor for SevenzExtractor {
         ExtractorCapabilities::new("builtin.sevenz", "7z", ExtractorTier::BuiltinStandard)
             .with_priority(CONTAINER_PROBE_PRIORITY)
             .with_container(true)
+            .with_requires_random_access(true)
             .with_extensions(SEVENZ_EXTENSIONS.iter().copied())
             .with_mime_types(SEVENZ_MIMES.iter().copied())
     }
@@ -209,6 +210,7 @@ impl FormatExtractor for SevenzExtractor {
         Ok(ExtractOutcome::Completed {
             estimated: false,
             encoding: None,
+            detected_format: None,
         })
     }
 }

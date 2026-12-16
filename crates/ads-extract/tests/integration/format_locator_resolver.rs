@@ -3949,3 +3949,344 @@ fn eml_header_db_record_respects_byte_range_for_duplicate_values_and_mutations()
         other => panic!("expected Verified for byte_range: None, got {other:?}"),
     }
 }
+
+#[test]
+fn document_page_non_pdf_skips_pdf_resolver_and_uses_leaf_delegate() {
+    struct PdfGuardAndLegacyDocDelegate {
+        pdf_doc_page_calls: AtomicUsize,
+        leaf_calls: AtomicUsize,
+        doc_text: String,
+    }
+
+    impl LocatorResolverDelegate for PdfGuardAndLegacyDocDelegate {
+        fn delegate_name(&self) -> &'static str {
+            "pdf-guard-and-legacy-doc"
+        }
+
+        fn supports(&self, file_path: &Path, locator: &Locator) -> bool {
+            file_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("doc"))
+                && matches!(
+                    locator.segments.as_slice(),
+                    [LocatorSegment::DocumentPage { .. }]
+                )
+        }
+
+        fn resolve_document_page_text(
+            &self,
+            _source: &Arc<dyn RandomAccessSource>,
+            _name_hint: Option<&str>,
+            _page: u32,
+            _ctx: &ExtractContext<'_>,
+        ) -> Result<Option<String>, ExtractError> {
+            self.pdf_doc_page_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+
+        fn resolve_locator_text_leaf(
+            &self,
+            source: &mut dyn RandomAccessSource,
+            _name_hint: &str,
+            segments: &[LocatorSegment],
+            _ctx: &ExtractContext<'_>,
+        ) -> Result<Option<ads_extract::ResolvedPluginLeafText>, ExtractError> {
+            let mut magic = [0u8; 8];
+            if source.len() >= 8
+                && source.read_exact_at(0, &mut magic).is_ok()
+                && magic == [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]
+                && matches!(segments, [LocatorSegment::DocumentPage { page: 1 }])
+            {
+                self.leaf_calls.fetch_add(1, Ordering::SeqCst);
+                return Ok(Some(ads_extract::ResolvedPluginLeafText {
+                    text: self.doc_text.clone(),
+                    metadata: ads_reveal::ResolvedContextMeta {
+                        format: Some(String::from("doc")),
+                        ..ads_reveal::ResolvedContextMeta::default()
+                    },
+                }));
+            }
+            Ok(None)
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let plan = build_test_plan();
+    let key = LedgerMasterKey::from_bytes([0x55u8; 32]);
+    let email = "legacy.doc@example.com";
+    let card = "4276-3800-1234-5679";
+    let doc_text = format!("Owner email: {email}, backup card: {card}");
+
+    let mut ole2_stub = vec![0u8; 512];
+    ole2_stub[..8].copy_from_slice(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]);
+    let doc_path = dir.path().join("contract.doc");
+    fs::write(&doc_path, &ole2_stub).unwrap();
+
+    let delegate = Arc::new(PdfGuardAndLegacyDocDelegate {
+        pdf_doc_page_calls: AtomicUsize::new(0),
+        leaf_calls: AtomicUsize::new(0),
+        doc_text,
+    });
+    let resolver = FormatLocatorResolver::new().with_delegate(Arc::clone(&delegate) as _);
+    let svc = RevealContextService::new(Arc::clone(&plan)).with_resolver(Box::new(resolver));
+
+    let loc = Locator::new(
+        format!("file:///{}", doc_path.display()),
+        vec![LocatorSegment::DocumentPage { page: 1 }],
+    );
+    let email_hmac = key.compute_value_hmac(
+        "global.contact.email",
+        NORMALIZER_VERSION_V1,
+        email.as_bytes(),
+    );
+    let req = RevealContextRequest::new(
+        &doc_path,
+        &loc,
+        "global.contact.email",
+        *key.key_id(),
+        email_hmac,
+    );
+
+    match svc.reveal_context(&req, &key) {
+        RevealContextOutcome::Revealed {
+            snippet,
+            status,
+            metadata,
+            ..
+        } => {
+            assert_eq!(status, SpanVerifyStatus::Verified);
+            assert_eq!(metadata.format.as_deref(), Some("doc"));
+            assert_eq!(metadata.part_path.as_deref(), Some("page/1"));
+            assert!(
+                !snippet.contains(email),
+                "target email must be masked in MaskAllFindings: {:?}",
+                snippet.as_str()
+            );
+            assert!(
+                !snippet.contains(card),
+                "neighboring card must be masked in MaskAllFindings: {:?}",
+                snippet.as_str()
+            );
+        }
+        other => panic!("expected Revealed for .doc DocumentPage, got {other:?}"),
+    }
+
+    assert_eq!(
+        delegate.pdf_doc_page_calls.load(Ordering::SeqCst),
+        0,
+        "non-PDF .doc must NEVER invoke PDF resolve_document_page_text"
+    );
+    assert_eq!(delegate.leaf_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn db_record_64bit_row_locator_and_zip_nested_delegate_and_no_foreign_interception() {
+    struct MockParquetLeafDelegate {
+        cell_text: String,
+    }
+
+    impl LocatorResolverDelegate for MockParquetLeafDelegate {
+        fn delegate_name(&self) -> &'static str {
+            "mock-parquet-leaf"
+        }
+
+        fn supports(&self, _file_path: &Path, locator: &Locator) -> bool {
+            matches!(
+                locator.segments.last(),
+                Some(LocatorSegment::DbRecord { table, .. }) if table == "parquet_events"
+            )
+        }
+
+        fn resolve_locator_text_leaf(
+            &self,
+            source: &mut dyn RandomAccessSource,
+            _name_hint: &str,
+            segments: &[LocatorSegment],
+            _ctx: &ExtractContext<'_>,
+        ) -> Result<Option<ads_extract::ResolvedPluginLeafText>, ExtractError> {
+            let mut magic = [0u8; 4];
+            if source.len() >= 4
+                && source.read_exact_at(0, &mut magic).is_ok()
+                && &magic == b"PAR1"
+                && let [
+                    LocatorSegment::DbRecord {
+                        schema,
+                        table,
+                        row_locator,
+                        column,
+                        ..
+                    },
+                ] = segments
+                && table == "parquet_events"
+            {
+                return Ok(Some(ads_extract::ResolvedPluginLeafText {
+                    text: self.cell_text.clone(),
+                    metadata: ads_reveal::ResolvedContextMeta {
+                        format: Some(String::from("parquet")),
+                        schema: schema.clone(),
+                        table: Some(table.clone()),
+                        row_locator: Some(row_locator.clone()),
+                        column_name: Some(column.clone()),
+                        ..ads_reveal::ResolvedContextMeta::default()
+                    },
+                }));
+            }
+            Ok(None)
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let plan = build_test_plan();
+    let key = LedgerMasterKey::from_bytes([0x66u8; 32]);
+    let email = "bigrow@example.com";
+    let cell_text = format!("user={email}");
+    let email_hmac = key.compute_value_hmac(
+        "global.contact.email",
+        NORMALIZER_VERSION_V1,
+        email.as_bytes(),
+    );
+
+    // 1. Without delegate, foreign DbRecord is NOT supported (no interception).
+    let bare_resolver = FormatLocatorResolver::new();
+    let foreign_loc = Locator::new(
+        "file:///events.parquet",
+        vec![LocatorSegment::DbRecord {
+            schema: Some(String::from("analytics")),
+            table: String::from("parquet_events"),
+            row_locator: String::from("rg=0:row=5000000000"),
+            column: String::from("contact"),
+            byte_range: None,
+        }],
+    );
+    assert!(
+        !bare_resolver.supports(Path::new("events.parquet"), &foreign_loc),
+        "FormatLocatorResolver must not intercept foreign DbRecord without delegate"
+    );
+
+    // 2. Nested .zip -> data.parquet with 64-bit row_locator "rg=0:row=5000000000"
+    let zip_bytes = build_zip(&[("data.parquet", b"PAR1dummyparquetdataPAR1", 0)]);
+    let zip_path = dir.path().join("bundle.zip");
+    fs::write(&zip_path, &zip_bytes).unwrap();
+
+    let delegate = Arc::new(MockParquetLeafDelegate { cell_text });
+    let resolver = FormatLocatorResolver::new().with_delegate(delegate);
+    let svc = RevealContextService::new(Arc::clone(&plan)).with_resolver(Box::new(resolver));
+
+    let nested_loc = Locator::new(
+        format!("file:///{}", zip_path.display()),
+        vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("data.parquet"),
+            },
+            LocatorSegment::DbRecord {
+                schema: Some(String::from("analytics")),
+                table: String::from("parquet_events"),
+                row_locator: String::from("rg=0:row=5000000000"),
+                column: String::from("contact"),
+                byte_range: None,
+            },
+        ],
+    );
+    let req = RevealContextRequest::new(
+        &zip_path,
+        &nested_loc,
+        "global.contact.email",
+        *key.key_id(),
+        email_hmac,
+    );
+
+    match svc.reveal_context(&req, &key) {
+        RevealContextOutcome::Revealed {
+            status, metadata, ..
+        } => {
+            assert_eq!(status, SpanVerifyStatus::Verified);
+            assert_eq!(metadata.format.as_deref(), Some("parquet"));
+            assert_eq!(metadata.archive_path.as_deref(), Some("data.parquet"));
+            assert_eq!(metadata.schema.as_deref(), Some("analytics"));
+            assert_eq!(metadata.table.as_deref(), Some("parquet_events"));
+            assert_eq!(metadata.row_locator.as_deref(), Some("rg=0:row=5000000000"));
+            assert_eq!(metadata.column_name.as_deref(), Some("contact"));
+        }
+        other => panic!("expected Verified for nested .zip -> .parquet DbRecord, got {other:?}"),
+    }
+}
+
+#[test]
+fn pdf_page_resolver_falls_back_to_delegate_when_builtin_text_fails_hmac_verification() {
+    struct MockPdfiumDelegate {
+        page_text: String,
+    }
+
+    impl LocatorResolverDelegate for MockPdfiumDelegate {
+        fn delegate_name(&self) -> &'static str {
+            "mock.pdfium.delegate"
+        }
+
+        fn supports(&self, _file_path: &Path, _locator: &Locator) -> bool {
+            true
+        }
+
+        fn resolve_document_page_text(
+            &self,
+            _source: &Arc<dyn RandomAccessSource>,
+            _name_hint: Option<&str>,
+            page: u32,
+            _ctx: &ExtractContext<'_>,
+        ) -> Result<Option<String>, ExtractError> {
+            if page == 1 {
+                Ok(Some(self.page_text.clone()))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    let pdf_bytes = build_minimal_pdf_with_text("builtin-only-text");
+    let dir = tempdir().unwrap();
+    let pdf_path = dir.path().join("pdfium_scanned.pdf");
+    fs::write(&pdf_path, &pdf_bytes).unwrap();
+
+    let plan = build_test_plan();
+    let key = LedgerMasterKey::from_bytes([0x77u8; 32]);
+    let email = "pdfium@example.com";
+    let email_hmac = key.compute_value_hmac(
+        "global.contact.email",
+        NORMALIZER_VERSION_V1,
+        email.as_bytes(),
+    );
+
+    let delegate = Arc::new(MockPdfiumDelegate {
+        page_text: format!("Rendered via PDFium: {email}"),
+    });
+    let resolver = FormatLocatorResolver::new().with_delegate(delegate);
+    let svc = RevealContextService::new(Arc::clone(&plan)).with_resolver(Box::new(resolver));
+
+    let loc = Locator::new(
+        format!("file:///{}", pdf_path.display()),
+        vec![LocatorSegment::DocumentPage { page: 1 }],
+    );
+    let mut req = RevealContextRequest::new(
+        &pdf_path,
+        &loc,
+        "global.contact.email",
+        *key.key_id(),
+        email_hmac,
+    );
+    req.mode = ContextDisplayMode::Raw;
+
+    match svc.reveal_context(&req, &key) {
+        RevealContextOutcome::Revealed {
+            status,
+            matched_value,
+            ..
+        } => {
+            assert_eq!(status, SpanVerifyStatus::Verified);
+            assert_eq!(
+                matched_value.as_deref().map(String::as_str),
+                Some(email)
+            );
+        }
+        other => panic!("expected Verified fallback from PDFium delegate, got {other:?}"),
+    }
+}

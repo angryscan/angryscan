@@ -4406,6 +4406,7 @@ fn workspace_and_scan_options_inject_extractor_registry_and_attempt_observer() {
             Ok(ExtractOutcome::Completed {
                 estimated: false,
                 encoding: Some(String::from("UTF-8")),
+                detected_format: None,
             })
         }
     }

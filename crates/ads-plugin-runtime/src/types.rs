@@ -406,7 +406,7 @@ pub struct RuntimeExportDistinct {
 }
 
 /// Host-provided sequential and random-access source stream for plugin extractors.
-pub trait RuntimeExtractorSource: Send {
+pub trait RuntimeExtractorSource {
     /// Returns known total byte length, if available.
     fn total_len(&self) -> Option<u64>;
     /// Returns `true` when [`Self::read_at`] is supported.
@@ -428,7 +428,7 @@ pub trait RuntimeChildStream: Send {
 }
 
 /// Host-provided extractor event sink receiving chunks, locators, child streams, and progress.
-pub trait RuntimeExtractorSink: Send {
+pub trait RuntimeExtractorSink {
     /// Receives an extracted UTF-8 text chunk with optional offset map.
     fn emit_chunk(
         &mut self,
@@ -462,11 +462,38 @@ pub trait RuntimeExtractorSink: Send {
 }
 
 /// Host-provided byte sink for native exporter plugins.
-pub trait RuntimeExportSink: Send {
+pub trait RuntimeExportSink {
     /// Writes encoded export bytes to the host output stream.
     fn write(&mut self, data: &[u8]) -> Result<(), PluginError>;
     /// Flushes buffered output on the host stream.
     fn flush(&mut self) -> Result<(), PluginError>;
     /// Returns `true` if export has been cancelled by the host.
     fn is_cancelled(&self) -> bool;
+}
+
+/// Internal cooperative cancellation signal supporting both `&AtomicBool` and live predicates
+/// (such as `ads_extract::CancelToken::Callback` used for `Pause`/`Cancel`/watchdog).
+#[derive(Clone, Copy)]
+pub(crate) enum CancelSignal<'a> {
+    Flag(&'a std::sync::atomic::AtomicBool),
+    Callback(&'a (dyn Fn() -> bool + Send + Sync)),
+}
+
+impl CancelSignal<'_> {
+    #[must_use]
+    pub(crate) fn is_cancelled(self) -> bool {
+        match self {
+            Self::Flag(flag) => flag.load(std::sync::atomic::Ordering::Relaxed),
+            Self::Callback(cb) => cb(),
+        }
+    }
+}
+
+impl<'a> From<ads_extract::CancelToken<'a>> for CancelSignal<'a> {
+    fn from(token: ads_extract::CancelToken<'a>) -> Self {
+        match token {
+            ads_extract::CancelToken::Flag(flag) => Self::Flag(flag),
+            ads_extract::CancelToken::Callback(cb) => Self::Callback(cb),
+        }
+    }
 }

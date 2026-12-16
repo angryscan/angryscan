@@ -867,7 +867,7 @@ impl LoadedNativePlugin {
     pub fn begin_export<'a>(
         &'a self,
         meta_json: &[u8],
-        sink: Box<dyn RuntimeExportSink>,
+        sink: Box<dyn RuntimeExportSink + 'a>,
     ) -> Result<NativeExportSession<'a>, PluginError> {
         let AdsPluginOpsV1::Exporter(ops) = self.ops else {
             return Err(PluginError::UnsupportedPluginKind(self.kind));
@@ -965,7 +965,7 @@ pub struct NativeExportSession<'a> {
     plugin: &'a LoadedNativePlugin,
     ops: AdsExporterOpsV1,
     export_ctx: *mut c_void,
-    sink_holder_ptr: *mut ExportSinkHolder,
+    sink_holder_ptr: *mut ExportSinkHolder<'a>,
     finished: bool,
 }
 
@@ -1331,8 +1331,8 @@ struct ChildStreamBox {
     inner: Option<Box<dyn RuntimeChildStream>>,
 }
 
-struct ExportSinkHolder {
-    sink: Box<dyn RuntimeExportSink>,
+struct ExportSinkHolder<'a> {
+    sink: Box<dyn RuntimeExportSink + 'a>,
     raw_sink: AdsExportSinkV1,
 }
 
@@ -2333,7 +2333,7 @@ unsafe extern "C" fn export_sink_write_cb(
             return ADS_ERR_INVALID_ARGUMENT;
         }
         // SAFETY: `sink_ctx` points to live `ExportSinkHolder` owned by `NativeExportSession`.
-        let holder = unsafe { &mut *sink_ctx.cast::<ExportSinkHolder>() };
+        let holder = unsafe { &mut *sink_ctx.cast::<ExportSinkHolder<'_>>() };
         let bytes = if len == 0 {
             &[][..]
         } else {
@@ -2356,7 +2356,7 @@ unsafe extern "C" fn export_sink_flush_cb(sink_ctx: *mut c_void) -> i32 {
             return ADS_ERR_INVALID_ARGUMENT;
         }
         // SAFETY: `sink_ctx` points to live `ExportSinkHolder` owned by `NativeExportSession`.
-        let holder = unsafe { &mut *sink_ctx.cast::<ExportSinkHolder>() };
+        let holder = unsafe { &mut *sink_ctx.cast::<ExportSinkHolder<'_>>() };
         if holder.sink.flush().is_ok() {
             ADS_OK
         } else {
@@ -2373,7 +2373,7 @@ unsafe extern "C" fn export_sink_check_cancelled_cb(sink_ctx: *mut c_void) -> u8
             return 0;
         }
         // SAFETY: `sink_ctx` points to live `ExportSinkHolder` owned by `NativeExportSession`.
-        let holder = unsafe { &*sink_ctx.cast::<ExportSinkHolder>() };
+        let holder = unsafe { &*sink_ctx.cast::<ExportSinkHolder<'_>>() };
         u8::from(holder.sink.is_cancelled())
     }))
     .unwrap_or(1)

@@ -18,7 +18,7 @@ use ads_validate::Verdict;
 
 use crate::c_fixtures;
 
-fn plugin_host_bin_path() -> PathBuf {
+pub(crate) fn plugin_host_bin_path() -> PathBuf {
     use std::sync::OnceLock;
     static HOST_BIN: OnceLock<PathBuf> = OnceLock::new();
     HOST_BIN

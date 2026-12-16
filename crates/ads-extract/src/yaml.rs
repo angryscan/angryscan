@@ -132,6 +132,7 @@ impl FormatExtractor for YamlExtractor {
             return Ok(ExtractOutcome::Completed {
                 estimated: false,
                 encoding: Some(encoding.name().to_string()),
+                detected_format: None,
             });
         }
 
@@ -190,6 +191,7 @@ impl FormatExtractor for YamlExtractor {
         Ok(ExtractOutcome::Completed {
             estimated,
             encoding: Some(encoding.name().to_string()),
+            detected_format: None,
         })
     }
 }

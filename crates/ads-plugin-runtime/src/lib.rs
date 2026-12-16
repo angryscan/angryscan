@@ -1,12 +1,17 @@
 //! Live plugin execution runtimes (`NativeInProcess`, `NativeOutOfProcess` pool, `WasmSandbox`)
 //! and runtime verification of installed plugin module directories.
 
+pub mod adapters;
 pub mod native_in_process;
 pub mod oop;
 pub mod types;
 pub mod verify;
 pub mod wasm_sandbox;
 
+pub use adapters::{
+    ExporterRuntimeBackend, ExporterRuntimeSession, ExtractorRuntimeBackend, PluginExporterAdapter,
+    PluginExporterBackend, PluginExtractorAdapter, PluginExtractorBackend, PluginLocatorDelegate,
+};
 pub use native_in_process::{LoadedNativePlugin, NativeExportSession, NativeInProcessRuntime};
 pub use oop::{
     DEFAULT_MAX_OOP_WORKERS, MAX_OOP_BULK_CHUNK_BYTES, NativeOutOfProcessRuntime,

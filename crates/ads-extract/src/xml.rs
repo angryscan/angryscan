@@ -132,6 +132,7 @@ impl FormatExtractor for XmlExtractor {
             return Ok(ExtractOutcome::Completed {
                 estimated: false,
                 encoding: Some(encoding.name().to_owned()),
+                detected_format: None,
             });
         }
 
@@ -286,6 +287,7 @@ fn drive_xml_reader<R: XmlInnerStream>(
     Ok(ExtractOutcome::Completed {
         estimated,
         encoding: Some(encoding_name),
+        detected_format: None,
     })
 }
 

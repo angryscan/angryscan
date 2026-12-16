@@ -22,6 +22,7 @@ use ads_mem::{
 };
 use ads_reveal::{
     DetectorCatalog, KeyLookup, LocatorResolver, ResolveLocatorRequest, ResolveOutcome,
+    ResolvedContextMeta,
 };
 use ads_types::{Locator, LocatorSegment};
 
@@ -37,6 +38,17 @@ pub(crate) use verify_util::{
     CatalogRule, decode_without_bom, lookup_rule, verify_raw_slice_in_window,
     verify_utf8_span_window,
 };
+
+/// Leaf UTF-8 text and structural metadata returned by a [`LocatorResolverDelegate`] for
+/// host-side 4-step HMAC verification and `MaskAllFindings` sanitization (without ever
+/// exposing `LedgerMasterKey` or `DetectionPlan` to plugins).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResolvedPluginLeafText {
+    /// Decoded UTF-8 text of the addressed leaf (`DocumentPage`, `DbRecord`, `DbCell`, `SpreadsheetCell`).
+    pub text: String,
+    /// Optional structural context metadata (`format`, `schema`, `table`, `row_locator`, `column_name`, `header_line`).
+    pub metadata: ResolvedContextMeta,
+}
 
 /// Delegate extending [`FormatLocatorResolver`] for plugin-backed formats and containers
 /// (for example M3 `PDFium` for `DocumentPage` or `libarchive` for `ArchiveEntry`).
@@ -74,6 +86,22 @@ pub trait LocatorResolverDelegate: Send + Sync {
         _page: u32,
         _ctx: &ExtractContext<'_>,
     ) -> Result<Option<String>, ExtractError> {
+        Ok(None)
+    }
+
+    /// Attempts to extract UTF-8 leaf text and structural metadata for plugin-backed leaf
+    /// segments (`DocumentPage`, `DbRecord`, `DbCell`, `SpreadsheetCell`) without receiving
+    /// `LedgerMasterKey` or `DetectionPlan`.
+    ///
+    /// Returns `Ok(Some(leaf))` when handled, `Ok(None)` when this delegate does not handle
+    /// the format/segments, or `Err(ExtractError)` on failure.
+    fn resolve_locator_text_leaf(
+        &self,
+        _source: &mut dyn RandomAccessSource,
+        _name_hint: &str,
+        _segments: &[LocatorSegment],
+        _ctx: &ExtractContext<'_>,
+    ) -> Result<Option<ResolvedPluginLeafText>, ExtractError> {
         Ok(None)
     }
 
@@ -199,6 +227,7 @@ impl FormatLocatorResolver {
 
     /// Resolves a locator against an explicit [`RandomAccessSource`] (for example a read-counting
     /// test wrapper verifying O(1) CSV behavior) without opening `req.file_path` directly.
+    #[allow(clippy::needless_pass_by_value)]
     pub fn resolve_with_source(
         &self,
         source: Arc<dyn RandomAccessSource>,
@@ -224,7 +253,7 @@ impl FormatLocatorResolver {
             keys,
         };
         resolve_segments_recursive(
-            source,
+            &source,
             name_hint,
             &req.locator.segments,
             Vec::new(),
@@ -298,7 +327,7 @@ impl LocatorResolver for FormatLocatorResolver {
             Err(outcome) => return *outcome,
         };
 
-        let source = match FileRandomAccessSource::open(effective_path) {
+        let source: Arc<dyn RandomAccessSource> = match FileRandomAccessSource::open(effective_path) {
             Ok(src) => Arc::new(src),
             Err(err) => return ResolveOutcome::IoError(err.to_string()),
         };
@@ -314,7 +343,7 @@ impl LocatorResolver for FormatLocatorResolver {
             keys,
         };
         resolve_segments_recursive(
-            source,
+            &source,
             name_hint,
             &req.locator.segments,
             Vec::new(),
@@ -406,6 +435,9 @@ fn is_top_level_byte_range_format(path: &Path) -> bool {
 }
 
 fn file_has_rtf_magic(path: &Path) -> bool {
+    if !fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
     let Ok(mut file) = File::open(path) else {
         return false;
     };

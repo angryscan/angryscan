@@ -1,0 +1,370 @@
+//! `PluginLocatorDelegate`: bridges live plugin extractor runtimes into `ads_extract::LocatorResolverDelegate`.
+
+use std::fmt;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use ads_extract::{
+    BoundedChildSpillWriter, CancelToken, ContainerQuotaState, ExtractContext, ExtractError,
+    LocatorResolverDelegate, PROBE_HEAD_MAX_BYTES, RandomAccessSource, ResolvedPluginLeafText,
+    validate_safe_archive_entry_path,
+};
+use ads_plugin::{ADS_ERR_INVALID_ARGUMENT, PluginError};
+use ads_reveal::ResolvedContextMeta;
+use ads_types::{Locator, LocatorSegment};
+
+use crate::types::{
+    RuntimeExtractorCapabilities, RuntimeExtractorSource, RuntimeProbeInfo, RuntimeProbeMatch,
+};
+
+use super::{
+    ADS_ERR_CANCELLED_STATUS, ExtractorRuntimeBackend, MeteredChildStream, extract_ext_from_name,
+    map_plugin_error_to_extract_error,
+};
+
+/// Adapts a live extractor plugin runtime into [`ads_extract::LocatorResolverDelegate`] for
+/// host-verified On-Demand Reveal (`resolve_locator_text_leaf` + streaming `resolve_archive_entry`).
+///
+/// Never transmits `LedgerMasterKey` or `DetectionPlan` to the plugin.
+pub struct PluginLocatorDelegate {
+    plugin_id: String,
+    runtime_caps: RuntimeExtractorCapabilities,
+    extensions: Vec<String>,
+    backend: Arc<dyn ExtractorRuntimeBackend>,
+}
+
+impl fmt::Debug for PluginLocatorDelegate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PluginLocatorDelegate")
+            .field("plugin_id", &self.plugin_id)
+            .field("runtime_caps", &self.runtime_caps)
+            .field("extensions", &self.extensions)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PluginLocatorDelegate {
+    /// Creates a [`PluginLocatorDelegate`] wrapping `backend`.
+    #[must_use]
+    pub fn new(
+        plugin_id: impl Into<String>,
+        runtime_caps: RuntimeExtractorCapabilities,
+        backend: Arc<dyn ExtractorRuntimeBackend>,
+    ) -> Self {
+        Self {
+            plugin_id: plugin_id.into(),
+            runtime_caps,
+            extensions: Vec::new(),
+            backend,
+        }
+    }
+
+    /// Sets recognized file extensions (without leading dot) for fast `supports()` checks.
+    #[must_use]
+    pub fn with_extensions<I, S>(mut self, extensions: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.extensions = extensions.into_iter().map(Into::into).collect();
+        self
+    }
+
+    fn matches_extension(&self, ext: &str) -> bool {
+        self.extensions.iter().any(|e| e.eq_ignore_ascii_case(ext))
+            || self
+                .runtime_caps
+                .supported_formats
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case(ext))
+            || self.runtime_caps.format_name.eq_ignore_ascii_case(ext)
+    }
+
+    fn probe_random_access(
+        &self,
+        source: &dyn RandomAccessSource,
+        name_hint: Option<&str>,
+    ) -> Result<bool, ExtractError> {
+        let total_len = source.len();
+        let head_len = usize::try_from(total_len.min(PROBE_HEAD_MAX_BYTES as u64))
+            .unwrap_or(PROBE_HEAD_MAX_BYTES);
+        let mut head = vec![0u8; head_len];
+        if head_len > 0 {
+            source.read_exact_at(0, &mut head)?;
+        }
+        let tail = if total_len > PROBE_HEAD_MAX_BYTES as u64 {
+            let tail_start = total_len.saturating_sub(PROBE_HEAD_MAX_BYTES as u64);
+            let tail_len =
+                usize::try_from(total_len - tail_start).unwrap_or(PROBE_HEAD_MAX_BYTES);
+            let mut t = vec![0u8; tail_len];
+            source.read_exact_at(tail_start, &mut t)?;
+            Some(t)
+        } else {
+            None
+        };
+        let ext = name_hint.and_then(extract_ext_from_name).map(str::to_owned);
+        let info = RuntimeProbeInfo {
+            head,
+            tail,
+            file_name: name_hint.map(str::to_owned),
+            extension: ext,
+            mime_hint: None,
+            total_len: Some(total_len),
+        };
+        Ok(self
+            .backend
+            .probe(&info, None)
+            .is_ok_and(|score| score.supported && score.probe_match != RuntimeProbeMatch::None))
+    }
+}
+
+impl LocatorResolverDelegate for PluginLocatorDelegate {
+    fn delegate_name(&self) -> &str {
+        &self.plugin_id
+    }
+
+    fn supports(&self, file_path: &Path, locator: &Locator) -> bool {
+        if !self.runtime_caps.supports_reveal_resolve {
+            return false;
+        }
+        let top_ext = file_path.extension().and_then(|e| e.to_str());
+        let has_archive_entry = locator
+            .segments
+            .iter()
+            .any(|s| matches!(s, LocatorSegment::ArchiveEntry { .. }));
+        let last_archive_ext = locator
+            .segments
+            .iter()
+            .rev()
+            .find_map(|s| match s {
+                LocatorSegment::ArchiveEntry { path } => extract_ext_from_name(path),
+                _ => None,
+            });
+
+        if self.runtime_caps.is_container
+            && has_archive_entry
+            && top_ext.is_some_and(|e| self.matches_extension(e))
+        {
+            return true;
+        }
+
+        let target_ext = last_archive_ext.or(top_ext);
+        match locator.segments.last() {
+            Some(LocatorSegment::DbRecord { schema, table, .. }) => {
+                if schema.as_deref() == Some("eml") && table == "headers" {
+                    return false;
+                }
+                self.runtime_caps.supports_structured_records
+                    && target_ext.is_none_or(|e| self.matches_extension(e))
+            }
+            Some(LocatorSegment::DbCell { .. }) => {
+                self.runtime_caps.supports_structured_records
+                    && target_ext.is_none_or(|e| self.matches_extension(e))
+            }
+            Some(
+                LocatorSegment::DocumentPage { .. }
+                | LocatorSegment::SpreadsheetCell { .. }
+                | LocatorSegment::FileByteRange { .. },
+            ) => target_ext.is_some_and(|e| self.matches_extension(e)),
+            _ => false,
+        }
+    }
+
+    fn resolve_locator_text_leaf(
+        &self,
+        source: &mut dyn RandomAccessSource,
+        name_hint: &str,
+        segments: &[LocatorSegment],
+        ctx: &ExtractContext<'_>,
+    ) -> Result<Option<ResolvedPluginLeafText>, ExtractError> {
+        if !self.runtime_caps.supports_reveal_resolve {
+            return Ok(None);
+        }
+        ctx.check_cancelled()?;
+        let hint_opt = (!name_hint.is_empty()).then_some(name_hint);
+        if !self.probe_random_access(source, hint_opt)? {
+            return Ok(None);
+        }
+
+        let cancel_bridge = Arc::new(AtomicBool::new(ctx.is_cancelled()));
+        let mut ra_source = RandomAccessPluginSource {
+            source,
+            cursor: 0,
+            unreported_compressed: Arc::new(AtomicU64::new(0)),
+            ctx,
+            cancel_bridge: Arc::clone(&cancel_bridge),
+        };
+        let resolved = match ctx.cancel {
+            None => self
+                .backend
+                .resolve_locator_text(&mut ra_source, segments, None),
+            Some(CancelToken::Flag(flag)) => {
+                self.backend
+                    .resolve_locator_text(&mut ra_source, segments, Some(flag))
+            }
+            Some(CancelToken::Callback(cb)) => {
+                self.backend
+                    .resolve_locator_text_with_cancel_fn(&mut ra_source, segments, Some(cb))
+            }
+        }
+        .map_err(|err| map_plugin_error_to_extract_error(err, ctx))?;
+
+        Ok(resolved.map(|r| ResolvedPluginLeafText {
+            text: r.text,
+            metadata: ResolvedContextMeta {
+                format: r.format,
+                schema: r.schema,
+                table: r.table,
+                row_locator: r.row_locator,
+                column_name: r.column_name,
+                header_line: r.header_line,
+                ..ResolvedContextMeta::default()
+            },
+        }))
+    }
+
+    fn resolve_archive_entry(
+        &self,
+        source: &Arc<dyn RandomAccessSource>,
+        name_hint: Option<&str>,
+        entry_path: &str,
+        ctx: &ExtractContext<'_>,
+    ) -> Result<Option<Arc<dyn RandomAccessSource>>, ExtractError> {
+        if !self.runtime_caps.supports_reveal_resolve || !self.runtime_caps.is_container {
+            return Ok(None);
+        }
+        ctx.check_cancelled()?;
+        if let Err(msg) = validate_safe_archive_entry_path(entry_path) {
+            return Err(ExtractError::Corrupt(format!("UnsafeArchivePath: {msg}")));
+        }
+        if !self.probe_random_access(&**source, name_hint)? {
+            return Ok(None);
+        }
+
+        let quota = Arc::new(ContainerQuotaState::from_context(ctx)?);
+        let cancel_bridge = Arc::new(AtomicBool::new(ctx.is_cancelled()));
+        let unreported_compressed = Arc::new(AtomicU64::new(0));
+        let writer = BoundedChildSpillWriter::new(Arc::clone(&ctx.governor), ctx.depth, None)?;
+        let out_slot: Arc<Mutex<Option<Arc<dyn RandomAccessSource>>>> = Arc::new(Mutex::new(None));
+        let child_err: Arc<Mutex<Option<ExtractError>>> = Arc::new(Mutex::new(None));
+
+        let out_slot_finish = Arc::clone(&out_slot);
+        let child_stream = Box::new(MeteredChildStream {
+            depth: ctx.depth,
+            quota,
+            unreported_compressed: Arc::clone(&unreported_compressed),
+            writer,
+            child_error: Arc::clone(&child_err),
+            cancel_bridge: Arc::clone(&cancel_bridge),
+            on_finish: move |writer: BoundedChildSpillWriter| {
+                let ra = writer.finish_to_random_access()?;
+                *out_slot_finish.lock().unwrap_or_else(PoisonError::into_inner) = Some(ra);
+                Ok(())
+            },
+        });
+
+        let mut ra_source = RandomAccessPluginSource {
+            source: &**source,
+            cursor: 0,
+            unreported_compressed,
+            ctx,
+            cancel_bridge: Arc::clone(&cancel_bridge),
+        };
+
+        let res = match ctx.cancel {
+            None => self
+                .backend
+                .resolve_archive_entry(&mut ra_source, entry_path, child_stream, None),
+            Some(CancelToken::Flag(flag)) => self.backend.resolve_archive_entry(
+                &mut ra_source,
+                entry_path,
+                child_stream,
+                Some(flag),
+            ),
+            Some(CancelToken::Callback(cb)) => self.backend.resolve_archive_entry_with_cancel_fn(
+                &mut ra_source,
+                entry_path,
+                child_stream,
+                Some(cb),
+            ),
+        };
+
+        if let Some(err) = child_err
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            return Err(err);
+        }
+        res.map_err(|err| map_plugin_error_to_extract_error(err, ctx))?;
+
+        let extracted = out_slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        Ok(extracted)
+    }
+}
+
+struct RandomAccessPluginSource<'a, 'b> {
+    source: &'a dyn RandomAccessSource,
+    cursor: u64,
+    unreported_compressed: Arc<AtomicU64>,
+    ctx: &'a ExtractContext<'b>,
+    cancel_bridge: Arc<AtomicBool>,
+}
+
+impl RuntimeExtractorSource for RandomAccessPluginSource<'_, '_> {
+    fn total_len(&self) -> Option<u64> {
+        Some(self.source.len())
+    }
+
+    fn is_random_access(&self) -> bool {
+        true
+    }
+
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, PluginError> {
+        if self.ctx.is_cancelled() {
+            self.cancel_bridge.store(true, Ordering::Relaxed);
+            return Err(PluginError::PluginInvocationFailed {
+                status: ADS_ERR_CANCELLED_STATUS,
+                message: String::from("reveal cancelled"),
+            });
+        }
+        let n = self.source.read_at(self.cursor, buf).map_err(|err| {
+            PluginError::PluginInvocationFailed {
+                status: ADS_ERR_INVALID_ARGUMENT,
+                message: err.to_string(),
+            }
+        })?;
+        let n_u64 = u64::try_from(n).unwrap_or(u64::MAX);
+        self.cursor = self.cursor.saturating_add(n_u64);
+        if n > 0 {
+            self.unreported_compressed
+                .fetch_add(n_u64, Ordering::Relaxed);
+        }
+        Ok(n)
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize, PluginError> {
+        if self.ctx.is_cancelled() {
+            self.cancel_bridge.store(true, Ordering::Relaxed);
+            return Err(PluginError::PluginInvocationFailed {
+                status: ADS_ERR_CANCELLED_STATUS,
+                message: String::from("reveal cancelled"),
+            });
+        }
+        let n = self.source.read_at(offset, buf).map_err(|err| {
+            PluginError::PluginInvocationFailed {
+                status: ADS_ERR_INVALID_ARGUMENT,
+                message: err.to_string(),
+            }
+        })?;
+        if n > 0 {
+            self.unreported_compressed
+                .fetch_add(u64::try_from(n).unwrap_or(u64::MAX), Ordering::Relaxed);
+        }
+        Ok(n)
+    }
+}

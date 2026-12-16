@@ -1537,6 +1537,7 @@ fn extract_random_access(
         return Ok(ExtractOutcome::Completed {
             estimated: false,
             encoding: Some(enc_name.to_string()),
+            detected_format: None,
         });
     }
 
@@ -1564,6 +1565,7 @@ fn extract_random_access(
     Ok(ExtractOutcome::Completed {
         estimated,
         encoding: Some(enc_name.to_string()),
+        detected_format: None,
     })
 }
 
@@ -1985,6 +1987,7 @@ fn extract_sequential_with(
     Ok(ExtractOutcome::Completed {
         estimated,
         encoding: Some(enc_name.to_string()),
+        detected_format: None,
     })
 }
 

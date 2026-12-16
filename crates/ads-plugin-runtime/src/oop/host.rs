@@ -24,7 +24,7 @@ use crate::oop::protocol::{
     RpcCbOpenChildResp, RpcCbPushLocatorReq, RpcCbReadAtReq, RpcCbReadReq, RpcCbReadResp,
     RpcCbSkipReq, RpcErrorBody, RpcExportSinkWriteReqRef, RpcExtractReq, RpcExtractResp,
     RpcInitReq, RpcInitResp, RpcOp, RpcPacket, RpcProbeReq, RpcProbeResp,
-    RpcResolveArchiveEntryReq, RpcResolveLocatorReq, RpcResolveLocatorRespRef, RpcValidateBatchReq,
+    RpcResolveArchiveEntryReq, RpcResolveLocatorReq, RpcResolveLocatorResp, RpcValidateBatchReq,
     RpcValidateBatchResp, RpcWriteDistinctReq, RpcWriteFindingReq, RpcWriteObjectReq,
     decode_rpc_body, decode_rpc_packet, encode_rpc,
 };
@@ -283,14 +283,8 @@ fn run_host_inner(args: &[String]) -> Result<(), String> {
                     };
                     match plugin.resolve_locator_text(&mut source, &req.segments) {
                         Ok(resolved) => {
-                            if !send_ok_or_handle(
-                                &channel,
-                                pkt.call_id,
-                                pkt.stream_id,
-                                &RpcResolveLocatorRespRef {
-                                    resolved: resolved.as_ref(),
-                                },
-                            ) {
+                            let resp = RpcResolveLocatorResp { resolved };
+                            if !send_ok_or_handle(&channel, pkt.call_id, pkt.stream_id, &resp) {
                                 break;
                             }
                         }

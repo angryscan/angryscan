@@ -1833,6 +1833,7 @@ fn gate6_f4_ole2_sequential_beyond_replay_cap_escalates_and_rewinds_to_tier2() {
             Ok(ExtractOutcome::Completed {
                 estimated: false,
                 encoding: Some(String::from("UTF-8")),
+                detected_format: None,
             })
         }
     }
@@ -2160,6 +2161,7 @@ fn gate7_f9_ole2_respects_custom_sequential_replay_cap_and_distinguishes_eof() {
             Ok(ExtractOutcome::Completed {
                 estimated: false,
                 encoding: Some(String::from("utf-8")),
+                detected_format: None,
             })
         }
     }

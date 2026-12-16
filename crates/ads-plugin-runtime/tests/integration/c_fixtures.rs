@@ -227,7 +227,14 @@ static ads_status_t ext_extract_v1(
 
 static int name_eq(const ads_extract_context_v1_2_t* ctx, const char* s) {
     size_t n = strlen(s);
-    return ctx && ctx->file_name_utf8 && ctx->file_name_len == n && memcmp(ctx->file_name_utf8, s, n) == 0;
+    if (!ctx) return 0;
+    if (ctx->file_name_utf8 && ctx->file_name_len == n && memcmp(ctx->file_name_utf8, s, n) == 0) {
+        return 1;
+    }
+    if (ctx->extension_utf8 && ctx->extension_len == n && memcmp(ctx->extension_utf8, s, n) == 0) {
+        return 1;
+    }
+    return 0;
 }
 
 static ads_status_t ext_extract_v2(
