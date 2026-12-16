@@ -1,0 +1,515 @@
+//! Keyless plugin lifecycle management (`PluginService`) and runtime cryptographic
+//! autoloading into `Workspace` registries (`ExtractorRegistry`, `FormatLocatorResolver`,
+//! `ExporterRegistry`, `SharedSupervisorAttemptObserver`).
+
+mod autoload;
+mod service;
+
+use std::fmt;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::Path;
+
+use ads_config::{ConfigError, IsolationOverride, PluginTrustConfig, SecretRef, WorkspaceStore, expand_tilde};
+use ads_pack::{builtin_pubkeys, parse_pubkey_hex, parse_pubkeys_text};
+use ads_plugin::{
+    BundleError, ConfigSchema, ExecutionMode, IsolationPolicy, NativeTrustOrigin, PluginError,
+    PluginManifest, RegistryModuleEntry, RegistryTrustStore,
+};
+use ads_plugin_runtime::{
+    VerifiedInstalledModule, current_native_target_triple, verify_installed_module_dir,
+};
+use semver::Version;
+use serde::Serialize;
+use serde_json::{Map, Value};
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::error::AppError;
+
+pub(crate) use autoload::autoload_workspace_plugins;
+pub use service::PluginService;
+
+pub(crate) const WASM_TARGET_TRIPLE: &str = "wasm32-wasip2";
+pub(crate) const MAX_PLUGIN_META_BYTES: usize = 1024 * 1024;
+
+/// Non-fatal diagnostic emitted when `Workspace::open` encounters unknown or removed IDs
+/// in `plugins/state.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PluginLoadWarning {
+    /// `plugins/state.toml` enables a plugin ID not present in `plugins/modules/`.
+    UnknownEnabledPlugin {
+        /// Missing plugin module ID.
+        plugin_id: String,
+    },
+    /// `plugins/state.toml` sets an isolation override for a plugin ID not present in `plugins/modules/`.
+    UnknownIsolationOverride {
+        /// Missing plugin module ID.
+        plugin_id: String,
+    },
+    /// `plugins/state.toml` disables an extractor ID not registered in `ExtractorRegistry`.
+    UnknownDisabledExtractor {
+        /// Unknown extractor ID.
+        extractor_id: String,
+    },
+    /// `plugins/state.toml` sets a tier override for an extractor ID not registered in `ExtractorRegistry`.
+    UnknownExtractorTierOverride {
+        /// Unknown extractor ID.
+        extractor_id: String,
+    },
+    /// An enabled plugin kind is not yet auto-wired into `Workspace::open`.
+    UnsupportedPluginKindSkipped {
+        /// Plugin module ID.
+        plugin_id: String,
+        /// Plugin kind string.
+        plugin_kind: String,
+    },
+}
+
+impl fmt::Display for PluginLoadWarning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownEnabledPlugin { plugin_id } => {
+                write!(
+                    f,
+                    "plugins/state.toml references unknown enabled plugin '{plugin_id}'"
+                )
+            }
+            Self::UnknownIsolationOverride { plugin_id } => {
+                write!(
+                    f,
+                    "plugins/state.toml references unknown plugin '{plugin_id}' in isolation_overrides"
+                )
+            }
+            Self::UnknownDisabledExtractor { extractor_id } => {
+                write!(
+                    f,
+                    "plugins/state.toml references unknown extractor '{extractor_id}' in disabled_extractors"
+                )
+            }
+            Self::UnknownExtractorTierOverride { extractor_id } => {
+                write!(
+                    f,
+                    "plugins/state.toml references unknown extractor '{extractor_id}' in extractor_tier_overrides"
+                )
+            }
+            Self::UnsupportedPluginKindSkipped {
+                plugin_id,
+                plugin_kind,
+            } => {
+                write!(
+                    f,
+                    "enabled plugin '{plugin_id}' (kind '{plugin_kind}') is not auto-wired in this runtime"
+                )
+            }
+        }
+    }
+}
+
+/// Summary of configured plugin trust anchors (`plugins/trust.toml` + compile-time keys).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PluginTrustSummary {
+    /// Whether built-in official Ed25519 keys are enabled.
+    pub use_builtin_keys: bool,
+    /// Built-in official Ed25519 public keys (64-char lowercase hex).
+    pub builtin_pubkeys: Vec<String>,
+    /// Workspace-configured trusted Ed25519 public keys (64-char lowercase hex).
+    pub trusted_pubkeys: Vec<String>,
+}
+
+/// Summary of a single module entry inside a verified or installed `.adsbundle`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BundleModuleSummary {
+    /// Module identifier.
+    pub id: String,
+    /// Semantic version string.
+    pub version: String,
+    /// Plugin kind (`extractor`, `exporter`, etc.).
+    pub kind: String,
+    /// Plugin ABI (`native-c-abi` or `wasm-wit`).
+    pub abi: String,
+    /// Target triple (or `wasm32-wasip2`).
+    pub target_triple: String,
+    /// Main artifact filename.
+    pub filename: String,
+    /// Companion relative install paths.
+    pub companions: Vec<String>,
+}
+
+/// Result of [`PluginService::verify_bundle`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BundleVerificationReport {
+    /// Registry index schema version.
+    pub schema_version: u32,
+    /// Registry index RFC 3339 generation timestamp.
+    pub generated_at: String,
+    /// Cryptographic trust provenance (`"official_release"` or `"admin_key"`).
+    pub trust_origin: String,
+    /// Verified modules in the bundle.
+    pub modules: Vec<BundleModuleSummary>,
+    /// Newly persisted trusted public keys when `trust_extra = true`.
+    pub trusted_keys_added: Vec<String>,
+}
+
+/// Result of [`PluginService::install_bundle`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BundleInstallReport {
+    /// Registry index schema version.
+    pub schema_version: u32,
+    /// Registry index RFC 3339 generation timestamp.
+    pub generated_at: String,
+    /// Cryptographic trust provenance (`"official_release"` or `"admin_key"`).
+    pub trust_origin: String,
+    /// Installed modules written into `plugins/modules/<id>/`.
+    pub installed_modules: Vec<BundleModuleSummary>,
+    /// Newly persisted trusted public keys when `trust_extra = true`.
+    pub trusted_keys_added: Vec<String>,
+}
+
+/// Detailed metadata for an installed plugin module directory (`plugins/modules/<id>/`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct InstalledPluginInfo {
+    /// Module identifier.
+    pub id: String,
+    /// Whether `id` is listed in `plugins/state.toml` `enabled`.
+    pub enabled: bool,
+    /// Module version (from `manifest.toml` or verified `bundle-index.json`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Plugin kind (`extractor`, `exporter`, ...).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Plugin ABI (`native-c-abi`, `wasm-wit`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub abi: Option<String>,
+    /// Manifest description, if present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Manifest isolation preference (`"auto"` | `"out-of-process"`).
+    pub manifest_isolation: String,
+    /// Active isolation override from `plugins/state.toml`, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub isolation_override: Option<String>,
+    /// Effective isolation mode (`"wasm-sandbox"`, `"in-process"`, `"out-of-process"`, or diagnostic).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_execution_mode: Option<String>,
+    /// Installed companion relative paths.
+    pub companions: Vec<String>,
+    /// Whether `plugins/config/<id>.toml` exists.
+    pub has_config: bool,
+    /// Whether a `ConfigSchema` is present (`manifest.toml` or `config.schema.json`).
+    pub has_config_schema: bool,
+    /// Whether runtime signature and digest verification currently passes.
+    pub verified: bool,
+    /// Non-fatal verification diagnostic when `verified == false`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<String>,
+}
+
+pub(crate) fn verify_installed_module_auto_target(
+    module_dir: &Path,
+    module_id: &str,
+    trust_store: &RegistryTrustStore,
+) -> Result<VerifiedInstalledModule, BundleError> {
+    let native_target = current_native_target_triple();
+    match verify_installed_module_dir(module_dir, module_id, native_target, trust_store) {
+        Ok(v) => Ok(v),
+        Err(BundleError::InvalidRegistryIndex(msg))
+            if msg.contains("not found in bundle-index.json") =>
+        {
+            verify_installed_module_dir(module_dir, module_id, WASM_TARGET_TRIPLE, trust_store)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+pub(crate) fn build_registry_trust_store_from_config(
+    trust: &PluginTrustConfig,
+    extra_pubkeys: &[String],
+) -> Result<RegistryTrustStore, AppError> {
+    let mut store = RegistryTrustStore::empty();
+    if trust.use_builtin_keys {
+        for pk in builtin_pubkeys() {
+            store.add_official_pubkey(&pk)?;
+        }
+    }
+    for hex_key in &trust.trusted_pubkeys {
+        let pk = parse_pubkey_hex(hex_key).map_err(|err| {
+            AppError::Config(ConfigError::InvalidConfig {
+                reason: format!("invalid plugins/trust.toml trusted_pubkeys entry: {err}"),
+            })
+        })?;
+        store.add_admin_pubkey(&pk)?;
+    }
+    for extra in extra_pubkeys {
+        for pk in parse_pubkey_arg(extra)? {
+            store.add_admin_pubkey(&pk)?;
+        }
+    }
+    Ok(store)
+}
+
+pub(crate) fn parse_pubkey_arg(raw: &str) -> Result<Vec<[u8; 32]>, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::Config(ConfigError::InvalidConfig {
+            reason: String::from("public key argument must not be empty"),
+        }));
+    }
+    match parse_pubkey_hex(trimmed) {
+        Ok(pk) => Ok(vec![pk]),
+        Err(hex_err) => {
+            let candidate = expand_tilde(trimmed);
+            if candidate.is_file() || looks_like_file_path(trimmed) {
+                let text = fs::read_to_string(&candidate)?;
+                let keys = parse_pubkeys_text(&text).map_err(|err| {
+                    AppError::Config(ConfigError::InvalidConfig {
+                        reason: format!("invalid pubkey file {}: {err}", candidate.display()),
+                    })
+                })?;
+                if keys.is_empty() {
+                    return Err(AppError::Config(ConfigError::InvalidConfig {
+                        reason: format!("pubkey file {} contains no keys", candidate.display()),
+                    }));
+                }
+                Ok(keys)
+            } else {
+                Err(AppError::Config(ConfigError::InvalidConfig {
+                    reason: format!("invalid public key '{trimmed}': {hex_err}"),
+                }))
+            }
+        }
+    }
+}
+
+fn looks_like_file_path(raw: &str) -> bool {
+    raw.contains('/')
+        || raw.contains('\\')
+        || raw.starts_with('.')
+        || raw.starts_with('~')
+        || Path::new(raw).extension().is_some()
+}
+
+pub(crate) fn read_bounded_regular_text(path: &Path, max_bytes: usize) -> Result<String, AppError> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(AppError::Bundle(BundleError::UnsafeBundlePath(format!(
+            "refusing to read symlink or non-regular file '{}'",
+            path.display()
+        ))));
+    }
+    let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    if meta.len() > max_u64 {
+        return Err(AppError::InvalidInput(format!(
+            "file '{}' exceeds maximum size of {max_bytes} bytes",
+            path.display()
+        )));
+    }
+    let file = File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(max_u64.saturating_add(1)).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(AppError::InvalidInput(format!(
+            "file '{}' exceeds maximum size of {max_bytes} bytes",
+            path.display()
+        )));
+    }
+    String::from_utf8(buf).map_err(|err| {
+        AppError::InvalidInput(format!("file '{}' is not valid UTF-8: {err}", path.display()))
+    })
+}
+
+pub(crate) fn host_core_version() -> Result<Version, AppError> {
+    Version::parse(env!("CARGO_PKG_VERSION"))
+        .map_err(|err| AppError::InvalidInput(format!("invalid host core semver: {err}")))
+}
+
+pub(crate) fn load_manifest_from_path(path: &Path) -> Result<PluginManifest, AppError> {
+    let content = read_bounded_regular_text(path, MAX_PLUGIN_META_BYTES)?;
+    let core_version = host_core_version()?;
+    Ok(PluginManifest::from_toml_str(&content, &core_version)?)
+}
+
+pub(crate) fn load_optional_manifest_in_dir(
+    module_dir: &Path,
+) -> Result<Option<PluginManifest>, AppError> {
+    let manifest_path = module_dir.join("manifest.toml");
+    match fs::symlink_metadata(&manifest_path) {
+        Ok(_) => Ok(Some(load_manifest_from_path(&manifest_path)?)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(AppError::Io(err)),
+    }
+}
+
+pub(crate) fn load_optional_config_schema_in_dir(
+    module_dir: &Path,
+    manifest: Option<&PluginManifest>,
+) -> Result<Option<ConfigSchema>, AppError> {
+    if let Some(m) = manifest
+        && let Some(schema_val) = &m.config_schema
+    {
+        return Ok(Some(ConfigSchema::from_value(schema_val.clone())?));
+    }
+    let schema_path = module_dir.join("config.schema.json");
+    match fs::symlink_metadata(&schema_path) {
+        Ok(_) => {
+            let content = read_bounded_regular_text(&schema_path, MAX_PLUGIN_META_BYTES)?;
+            Ok(Some(ConfigSchema::from_json_str(&content)?))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(AppError::Io(err)),
+    }
+}
+
+pub(crate) fn load_module_config_value(
+    store: &WorkspaceStore,
+    id: &str,
+) -> Result<Value, AppError> {
+    let Some(raw_toml) = store.load_plugin_config_raw(id)? else {
+        return Ok(Value::Object(Map::new()));
+    };
+    let table: toml::Table = toml::from_str(&raw_toml).map_err(|err| {
+        AppError::Config(ConfigError::InvalidConfig {
+            reason: format!("invalid TOML in plugins/config/{id}.toml: {err}"),
+        })
+    })?;
+    serde_json::to_value(table).map_err(|err| {
+        AppError::InvalidInput(format!(
+            "failed to convert plugins/config/{id}.toml to JSON: {err}"
+        ))
+    })
+}
+
+/// Validates a plugin configuration JSON object against `schema`, enforcing typed [`SecretRef`]
+/// values for all schema-marked secret fields (`x-ads-widget = "secret" | "password"`) and
+/// sanitizing any `ConfigValidationFailed` diagnostics so raw secrets never leak.
+pub(crate) fn validate_plugin_config_against_schema(
+    config: &Value,
+    schema: &ConfigSchema,
+) -> Result<(), AppError> {
+    let secret_paths = schema.secret_field_paths()?;
+    for dot_path in &secret_paths {
+        if let Some(val) = lookup_json_dot_path(config, dot_path) {
+            let Some(raw_str) = val.as_str() else {
+                return Err(AppError::PlaintextSecretRejected {
+                    field: dot_path.clone(),
+                    reason: String::from(
+                        "schema-marked secret field must be a typed SecretRef string (vault:, env:, file:, or prompt)",
+                    ),
+                });
+            };
+            SecretRef::parse(raw_str).map_err(|err| match err {
+                ConfigError::PlaintextSecretRejected { reason, .. } => {
+                    AppError::PlaintextSecretRejected {
+                        field: dot_path.clone(),
+                        reason,
+                    }
+                }
+                other => AppError::Config(other),
+            })?;
+        }
+    }
+
+    if let Err(err) = schema.validate_value(config) {
+        return Err(match err {
+            PluginError::ConfigValidationFailed(errors) => {
+                AppError::Plugin(PluginError::ConfigValidationFailed(
+                    sanitize_plugin_validation_errors(errors, &secret_paths, config),
+                ))
+            }
+            other => AppError::Plugin(other),
+        });
+    }
+    Ok(())
+}
+
+fn sanitize_plugin_validation_errors(
+    mut errors: Vec<String>,
+    secret_paths: &std::collections::BTreeSet<String>,
+    config: &Value,
+) -> Vec<String> {
+    let secret_pointers: Vec<String> = secret_paths
+        .iter()
+        .map(|dot_path| format!("/{}", dot_path.replace('.', "/")))
+        .collect();
+
+    let mut secret_literals: Vec<Zeroizing<String>> = Vec::new();
+    for dot_path in secret_paths {
+        if let Some(Value::String(val)) = lookup_json_dot_path(config, dot_path)
+            && !val.is_empty()
+            && let Ok(encoded) = serde_json::to_string(val)
+        {
+            secret_literals.push(Zeroizing::new(encoded));
+        }
+    }
+
+    for err_msg in &mut errors {
+        if let Some(pointer) = secret_pointers.iter().find(|ptr| {
+            err_msg.starts_with(&format!("{ptr}: ")) || err_msg.starts_with(&format!("{ptr}/"))
+        }) {
+            err_msg.zeroize();
+            *err_msg = format!("{pointer}: secret field failed schema validation");
+            continue;
+        }
+        let mut scrubbed = Zeroizing::new(std::mem::take(err_msg));
+        for lit in &secret_literals {
+            if scrubbed.contains(lit.as_str()) {
+                scrubbed = Zeroizing::new(scrubbed.replace(lit.as_str(), "\"[REDACTED]\""));
+            }
+        }
+        *err_msg = std::mem::take(&mut *scrubbed);
+    }
+
+    errors
+}
+
+fn lookup_json_dot_path<'a>(root: &'a Value, dot_path: &str) -> Option<&'a Value> {
+    let mut segments = dot_path.split('.');
+    let first = segments.next()?;
+    let mut current = root.as_object()?.get(first)?;
+    for seg in segments {
+        current = current.as_object()?.get(seg)?;
+    }
+    Some(current)
+}
+
+pub(crate) fn summarize_registry_module(m: &RegistryModuleEntry) -> BundleModuleSummary {
+    BundleModuleSummary {
+        id: m.id.clone(),
+        version: m.version.to_string(),
+        kind: m.kind.as_str().to_owned(),
+        abi: m.abi.as_str().to_owned(),
+        target_triple: m.target_triple.clone(),
+        filename: m.filename.clone(),
+        companions: m
+            .companions
+            .iter()
+            .map(|c| c.effective_install_relpath().to_owned())
+            .collect(),
+    }
+}
+
+pub(crate) const fn trust_origin_label(origin: NativeTrustOrigin) -> &'static str {
+    match origin {
+        NativeTrustOrigin::OfficialRelease => "official_release",
+        NativeTrustOrigin::AdminKey => "admin_key",
+        NativeTrustOrigin::Untrusted => "untrusted",
+    }
+}
+
+pub(crate) const fn execution_mode_label(mode: ExecutionMode) -> &'static str {
+    match mode {
+        ExecutionMode::WasmSandbox => "wasm-sandbox",
+        ExecutionMode::NativeInProcess => "in-process",
+        ExecutionMode::NativeOutOfProcess => "out-of-process",
+    }
+}
+
+pub(crate) const fn map_isolation_override(ov: IsolationOverride) -> IsolationPolicy {
+    match ov {
+        IsolationOverride::Auto => IsolationPolicy::Auto,
+        IsolationOverride::OutOfProcess => IsolationPolicy::OutOfProcess,
+        IsolationOverride::InProcess => IsolationPolicy::InProcess,
+    }
+}

@@ -30,6 +30,7 @@ use crate::error::AppError;
 use crate::fingerprint::{
     compute_pack_snapshot_digest_hex, compute_profile_plan_fingerprint, plan_options_for_sources,
 };
+use crate::plugins::{PluginLoadWarning, PluginService, autoload_workspace_plugins};
 
 /// Thread-safe [`KeyLookup`] registry backed by [`ads_reveal::KeyStore`].
 #[derive(Debug, Clone)]
@@ -248,6 +249,7 @@ pub struct Workspace {
     composite_source_provider: Option<Arc<CompositeSourceLocatorProvider>>,
     locator_delegates: Arc<[Arc<dyn LocatorResolverDelegate>]>,
     exporter_registry: Arc<ExporterRegistry>,
+    plugin_warnings: Vec<PluginLoadWarning>,
     pack_discovery: RwLock<PackDiscoveryOptions>,
     plan_swap: Arc<ArcSwap<DetectionPlan>>,
     state_swap: Arc<ArcSwap<LoadedPlanState>>,
@@ -277,6 +279,7 @@ impl fmt::Debug for Workspace {
                 "exporter_formats",
                 &self.exporter_registry.available_formats(),
             )
+            .field("plugin_warnings_count", &self.plugin_warnings.len())
             .field("untrusted_packs_allowed", &state.untrusted_packs_allowed)
             .field("untrusted_pack_ids", &state.untrusted_pack_ids)
             .field("profile_id", &state.profile.id)
@@ -339,11 +342,20 @@ impl Workspace {
         });
         let source_locator_providers: Arc<[Arc<dyn SourceLocatorProvider>]> =
             Arc::from(options.source_locator_providers);
+        let memory_profile = config.memory_profile.to_memory_profile();
+        let governor = Arc::new(MemoryGovernor::from_system(memory_profile));
+        let autoloaded = autoload_workspace_plugins(
+            &store,
+            &governor,
+            memory_profile,
+            options.extractor_registry,
+            options.attempt_observer,
+            options.locator_delegates,
+            options.exporter_registry,
+        )?;
         let locator_delegates: Arc<[Arc<dyn LocatorResolverDelegate>]> =
-            Arc::from(options.locator_delegates);
-        let exporter_registry = options
-            .exporter_registry
-            .unwrap_or_else(|| Arc::new(ExporterRegistry::with_builtin_exporters()));
+            Arc::from(autoloaded.locator_delegates);
+        let exporter_registry = autoloaded.exporter_registry;
         let state = compile_plan_and_state(
             &store,
             &options.pack_discovery,
@@ -352,9 +364,6 @@ impl Workspace {
             profile,
         )?;
         let plan_swap = Arc::new(ArcSwap::from(Arc::clone(&state.plan)));
-        let governor = Arc::new(MemoryGovernor::from_system(
-            config.memory_profile.to_memory_profile(),
-        ));
 
         Ok(Self {
             store,
@@ -369,12 +378,13 @@ impl Workspace {
             candidate_backends,
             analyzer_backends,
             custom_validator: options.custom_validator,
-            extractor_registry: options.extractor_registry,
-            attempt_observer: options.attempt_observer,
+            extractor_registry: autoloaded.extractor_registry,
+            attempt_observer: autoloaded.attempt_observer,
             source_locator_providers,
             composite_source_provider,
             locator_delegates,
             exporter_registry,
+            plugin_warnings: autoloaded.warnings,
             pack_discovery: RwLock::new(options.pack_discovery),
             plan_swap,
             state_swap: Arc::new(ArcSwap::from_pointee(state)),
@@ -545,6 +555,18 @@ impl Workspace {
     #[must_use]
     pub fn pack_warnings(&self) -> Vec<PackLoadWarning> {
         self.state_swap.load().warnings.clone()
+    }
+
+    /// Returns non-fatal diagnostic warnings produced while loading workspace plugins.
+    #[must_use]
+    pub fn plugin_warnings(&self) -> &[PluginLoadWarning] {
+        &self.plugin_warnings
+    }
+
+    /// Returns a [`PluginService`] bound to this workspace's [`WorkspaceStore`].
+    #[must_use]
+    pub const fn plugins(&self) -> PluginService<'_> {
+        PluginService::new(self.store())
     }
 
     /// Hot-reloads `.adspack` files using the workspace's current [`PackDiscoveryOptions`] and active

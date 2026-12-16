@@ -10,6 +10,7 @@ pub mod l10n;
 pub mod model;
 pub mod packs;
 pub mod paths;
+pub mod plugins;
 pub mod scan_spec;
 pub mod secret_ref;
 pub mod workspace;
@@ -35,6 +36,10 @@ pub use packs::{
 pub use paths::{
     APP_DIR_NAME, DEFAULT_PORTABLE_DIR, TargetPlatform, WorkspaceMode, WorkspacePaths,
     expand_tilde, expand_tilde_with, validate_safe_id,
+};
+pub use plugins::{
+    ExtractorTierSetting, IsolationOverride, PluginStateConfig, PluginTrustConfig,
+    validate_plugin_state_config, validate_plugin_trust_config,
 };
 pub use scan_spec::{
     SCAN_SPEC_FILE_NAME, SCAN_SPEC_SCHEMA_VERSION, ScanPackSnapshot, ScanSpec, ScanSpecSource,

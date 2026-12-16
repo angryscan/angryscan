@@ -186,7 +186,15 @@ pub fn open_workspace(
     let workspace =
         Workspace::open(options).map_err(|err| localize_and_emit_app_hint(err, &localizer))?;
     emit_pack_warnings(&workspace);
+    emit_plugin_warnings(&workspace);
     Ok(workspace)
+}
+
+/// Emits non-fatal plugin loading warnings to `stderr`.
+pub fn emit_plugin_warnings(workspace: &Workspace) {
+    for warning in workspace.plugin_warnings() {
+        eprintln!("warning: {warning}");
+    }
 }
 
 /// Emits localized pack loading warnings (`cli-warning-untrusted-pack`) to `stderr`.
@@ -354,6 +362,51 @@ pub fn format_severity(sev: Severity, localizer: &Localizer) -> String {
 pub fn print_json<T: Serialize>(value: &T) -> Result<(), Box<dyn Error>> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
+}
+
+/// Parses a CLI `--param` / `--set` scalar literal (`true`/`false`, plain integer, plain float, or string).
+#[must_use]
+pub(crate) fn parse_cli_scalar(raw: &str) -> serde_json::Value {
+    use serde_json::{Number, Value};
+
+    match raw {
+        "true" => Value::Bool(true),
+        "false" => Value::Bool(false),
+        _ => {
+            if is_plain_int_literal(raw)
+                && let Ok(i) = raw.parse::<i64>()
+            {
+                return Value::Number(Number::from(i));
+            }
+            if is_plain_float_literal(raw)
+                && let Ok(f) = raw.parse::<f64>()
+                && let Some(num) = Number::from_f64(f)
+            {
+                return Value::Number(num);
+            }
+            Value::String(raw.to_owned())
+        }
+    }
+}
+
+fn is_plain_int_literal(raw: &str) -> bool {
+    if raw == "0" {
+        return true;
+    }
+    let digits = raw.strip_prefix('-').unwrap_or(raw);
+    let mut bytes = digits.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    matches!(first, b'1'..=b'9') && bytes.all(|b| b.is_ascii_digit())
+}
+
+fn is_plain_float_literal(raw: &str) -> bool {
+    if !raw.contains('.') || raw.starts_with('+') {
+        return false;
+    }
+    raw.bytes()
+        .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'.' | b'e' | b'E' | b'+'))
 }
 
 #[cfg(test)]

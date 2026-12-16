@@ -7,6 +7,7 @@ pub mod export;
 pub mod job;
 pub mod mask;
 pub mod pack;
+pub mod plugin;
 pub mod profile;
 pub mod reveal;
 pub mod scan;
@@ -22,6 +23,7 @@ use export::{ExportArgs, execute_export};
 use job::{JobArgs, execute_job};
 use mask::{MaskArgs, execute_mask};
 use pack::execute_pack;
+use plugin::{PluginArgs, execute_plugin};
 use profile::{ProfileArgs, execute_profile};
 use reveal::{RevealArgs, execute_reveal};
 use scan::{ScanArgs, execute_scan};
@@ -71,6 +73,8 @@ pub enum TopCommand {
     Secret(SecretArgs),
     /// Manage, validate, build, test, inspect, export, and benchmark `.adspack` bundles.
     Pack(PackArgs),
+    /// Manage installed plugin modules, trust anchors, and module configuration.
+    Plugin(PluginArgs),
 }
 
 /// Executes the parsed CLI command and returns a typed [`std::process::ExitCode`].
@@ -91,6 +95,7 @@ pub fn execute(cli: Cli) -> CmdResult {
         TopCommand::Connection(args) => execute_connection(global, args),
         TopCommand::Secret(args) => execute_secret(global, args),
         TopCommand::Pack(args) => execute_pack(args),
+        TopCommand::Plugin(args) => execute_plugin(global, args),
     }
 }
 

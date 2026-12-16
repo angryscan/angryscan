@@ -85,10 +85,17 @@ pub struct RevealArgs {
     pub pack_opts: PackOverrideArgs,
 }
 
+/// JSON DTO for structural locator metadata emitted by `angryscan reveal --json`.
 #[derive(Debug, Serialize)]
-struct RevealMetadataJson<'a> {
+pub struct RevealMetadataJson<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     format: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schema: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    table: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    row_locator: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     column_name: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -111,6 +118,9 @@ impl<'a> From<&'a ResolvedContextMeta> for RevealMetadataJson<'a> {
     fn from(meta: &'a ResolvedContextMeta) -> Self {
         Self {
             format: meta.format.as_deref(),
+            schema: meta.schema.as_deref(),
+            table: meta.table.as_deref(),
+            row_locator: meta.row_locator.as_deref(),
             column_name: meta.column_name.as_deref(),
             sheet_name: meta.sheet_name.as_deref(),
             row: meta.row,
@@ -516,7 +526,7 @@ fn print_reveal_text(
                 masked_preview,
                 status,
                 mode,
-                ..
+                metadata,
             } => {
                 println!(
                     "[finding #{idx}] detector={} severity={} verify={} mode={} preview={masked_preview}",
@@ -525,6 +535,25 @@ fn print_reveal_text(
                     verify_status_label(*status),
                     context_mode_label(*mode),
                 );
+                if metadata.schema.is_some()
+                    || metadata.table.is_some()
+                    || metadata.row_locator.is_some()
+                {
+                    let mut parts = Vec::new();
+                    if let Some(schema) = &metadata.schema {
+                        parts.push(format!("schema={schema}"));
+                    }
+                    if let Some(table) = &metadata.table {
+                        parts.push(format!("table={table}"));
+                    }
+                    if let Some(row_locator) = &metadata.row_locator {
+                        parts.push(format!("row_locator={row_locator}"));
+                    }
+                    if let Some(col) = &metadata.column_name {
+                        parts.push(format!("column={col}"));
+                    }
+                    println!("  location: {}", parts.join(" "));
+                }
                 if let Some(raw) = matched_value {
                     println!("  value: {}", raw.as_str());
                 }

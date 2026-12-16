@@ -4,6 +4,7 @@ use std::fmt;
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use ads_export::{
     ExportError, ExportFormat, ExportFormatSelector, ExportGroupBy, PostScanExportOptions,
@@ -43,6 +44,8 @@ pub struct ExportScanOptions<'a> {
     pub tool_version: String,
     /// Optional external plugin validator host used when `reveal_on_export` is `true`.
     pub custom_validator: Option<&'a dyn CustomValidator>,
+    /// Optional cooperative cancellation flag forwarded to `PostScanExportOptions::cancel`.
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Default for ExportScanOptions<'_> {
@@ -58,6 +61,7 @@ impl Default for ExportScanOptions<'_> {
             xlsx_max_rows_per_sheet: XLSX_MAX_ROWS_PER_SHEET,
             tool_version: String::from(env!("CARGO_PKG_VERSION")),
             custom_validator: None,
+            cancel: None,
         }
     }
 }
@@ -86,6 +90,7 @@ impl fmt::Debug for ExportScanOptions<'_> {
             .field("xlsx_max_rows_per_sheet", &self.xlsx_max_rows_per_sheet)
             .field("tool_version", &self.tool_version)
             .field("has_custom_validator", &self.custom_validator.is_some())
+            .field("has_cancel", &self.cancel.is_some())
             .finish()
     }
 }
@@ -216,7 +221,7 @@ impl<'a> ExportService<'a> {
             reveal_on_export: reveal_ctx,
             xlsx_max_rows_per_sheet: options.xlsx_max_rows_per_sheet,
             tool_version: options.tool_version.clone(),
-            cancel: None,
+            cancel: options.cancel.clone(),
         };
 
         run(&store, &post_opts)
@@ -251,6 +256,23 @@ impl<'a> ExportService<'a> {
     }
 
     /// Validates an [`ExportFormat`] for streaming use with localized hint on `html` / `xlsx`
+    /// and creates a [`StreamingExportSink`] using full [`StreamingSinkOptions`] (including `include_value_hmac`).
+    pub fn create_streaming_sink_for_format_with_options(
+        &self,
+        format: ExportFormat,
+        writer: Box<dyn Write + Send>,
+        governor: Arc<MemoryGovernor>,
+        telemetry: Arc<TelemetryTracker>,
+        options: &StreamingSinkOptions,
+    ) -> Result<StreamingExportSink, AppError> {
+        let stream_format =
+            StreamExportFormat::try_from_with_localizer(format, self.workspace.localizer())?;
+        let mut effective = options.clone();
+        effective.format = stream_format;
+        self.create_streaming_sink(writer, governor, telemetry, &effective)
+    }
+
+    /// Validates an [`ExportFormat`] for streaming use with localized hint on `html` / `xlsx`
     /// and creates a [`StreamingExportSink`].
     pub fn create_streaming_sink_for_format(
         &self,
@@ -261,14 +283,11 @@ impl<'a> ExportService<'a> {
         include_raw_values: bool,
         excel_bom: bool,
     ) -> Result<StreamingExportSink, AppError> {
-        let stream_format =
-            StreamExportFormat::try_from_with_localizer(format, self.workspace.localizer())?;
         let opts = StreamingSinkOptions {
-            format: stream_format,
             include_raw_values,
             excel_bom,
             ..StreamingSinkOptions::default()
         };
-        self.create_streaming_sink(writer, governor, telemetry, &opts)
+        self.create_streaming_sink_for_format_with_options(format, writer, governor, telemetry, &opts)
     }
 }

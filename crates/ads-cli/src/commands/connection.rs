@@ -8,11 +8,11 @@ use ads_app::{AppError, ConnectionConfig, ConnectionService, SecretRef};
 use ads_config::{CONFIG_SCHEMA_VERSION, ConfigError};
 use clap::{Args, Subcommand};
 use serde::Serialize;
-use serde_json::{Map, Number, Value};
+use serde_json::{Map, Value};
 
 use crate::commands::common::{
     CmdResult, GlobalArgs, PackOverrideArgs, localize_and_emit_app_hint, open_workspace_store,
-    print_json, resolve_localizer,
+    parse_cli_scalar, print_json, resolve_localizer,
 };
 
 /// `angryscan connection` command container.
@@ -298,7 +298,7 @@ fn build_config_json_map(
                 "invalid --param '{param}': expected KEY=VAL"
             )));
         };
-        let value = parse_param_scalar(raw_val);
+        let value = parse_cli_scalar(raw_val);
         insert_json_dot_path(&mut root, key_path, value)?;
     }
 
@@ -364,47 +364,6 @@ fn reject_json_nulls_in_map(map: &Map<String, Value>, path: &str) -> Result<(), 
         reject_json_nulls(child, &next)?;
     }
     Ok(())
-}
-
-fn parse_param_scalar(raw: &str) -> Value {
-    match raw {
-        "true" => Value::Bool(true),
-        "false" => Value::Bool(false),
-        _ => {
-            if is_plain_int_literal(raw)
-                && let Ok(i) = raw.parse::<i64>()
-            {
-                return Value::Number(Number::from(i));
-            }
-            if is_plain_float_literal(raw)
-                && let Ok(f) = raw.parse::<f64>()
-                && let Some(num) = Number::from_f64(f)
-            {
-                return Value::Number(num);
-            }
-            Value::String(raw.to_owned())
-        }
-    }
-}
-
-fn is_plain_int_literal(raw: &str) -> bool {
-    if raw == "0" {
-        return true;
-    }
-    let digits = raw.strip_prefix('-').unwrap_or(raw);
-    let mut bytes = digits.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    matches!(first, b'1'..=b'9') && bytes.all(|b| b.is_ascii_digit())
-}
-
-fn is_plain_float_literal(raw: &str) -> bool {
-    if !raw.contains('.') || raw.starts_with('+') {
-        return false;
-    }
-    raw.bytes()
-        .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'.' | b'e' | b'E' | b'+'))
 }
 
 fn insert_json_dot_path(
@@ -473,24 +432,25 @@ mod tests {
     use serde_json::{Value, json};
     use tempfile::TempDir;
 
-    use super::{build_config_json_map, parse_param_scalar, parse_secret_mappings};
+    use super::{build_config_json_map, parse_secret_mappings};
+    use crate::commands::common::parse_cli_scalar;
     use ads_app::SecretRef;
     use ads_config::ConfigError;
 
     #[test]
     fn param_scalar_parses_bool_int_float_and_preserves_strings_and_urls() {
-        assert_eq!(parse_param_scalar("true"), Value::Bool(true));
-        assert_eq!(parse_param_scalar("false"), Value::Bool(false));
-        assert_eq!(parse_param_scalar("0"), json!(0));
-        assert_eq!(parse_param_scalar("5432"), json!(5432));
-        assert_eq!(parse_param_scalar("-42"), json!(-42));
-        assert_eq!(parse_param_scalar("0.75"), json!(0.75));
-        assert_eq!(parse_param_scalar("007"), json!("007"));
+        assert_eq!(parse_cli_scalar("true"), Value::Bool(true));
+        assert_eq!(parse_cli_scalar("false"), Value::Bool(false));
+        assert_eq!(parse_cli_scalar("0"), json!(0));
+        assert_eq!(parse_cli_scalar("5432"), json!(5432));
+        assert_eq!(parse_cli_scalar("-42"), json!(-42));
+        assert_eq!(parse_cli_scalar("0.75"), json!(0.75));
+        assert_eq!(parse_cli_scalar("007"), json!("007"));
         assert_eq!(
-            parse_param_scalar("postgres://db.internal:5432/app"),
+            parse_cli_scalar("postgres://db.internal:5432/app"),
             json!("postgres://db.internal:5432/app")
         );
-        assert_eq!(parse_param_scalar("db.internal"), json!("db.internal"));
+        assert_eq!(parse_cli_scalar("db.internal"), json!("db.internal"));
     }
 
     #[test]

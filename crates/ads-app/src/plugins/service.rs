@@ -1,0 +1,515 @@
+//! Keyless `PluginService` managing `plugins/trust.toml`, `plugins/state.toml`,
+//! `plugins/modules/`, and `plugins/config/<id>.toml` directly over `WorkspaceStore`.
+
+use std::fs;
+use std::path::Path;
+
+use ads_config::{ConfigError, IsolationOverride, PluginStateConfig, WorkspaceStore, validate_safe_id};
+use ads_pack::{builtin_pubkeys, parse_pubkey_hex};
+use ads_plugin::{
+    BundleError, BundleStreamLimits, ExecutionPolicy, NativeTrustOrigin, PluginAbi, PluginError,
+    PluginIsolation, RegistryTrustStore, install_adsbundle_to_modules_dir,
+    select_execution_mode_with_policy, verify_adsbundle_file_streaming,
+};
+use serde_json::{Map, Value};
+use tempfile::TempDir;
+
+use crate::error::AppError;
+
+use super::{
+    BundleInstallReport, BundleVerificationReport, InstalledPluginInfo, PluginTrustSummary,
+    build_registry_trust_store_from_config, execution_mode_label, load_module_config_value,
+    load_optional_config_schema_in_dir, load_optional_manifest_in_dir, map_isolation_override,
+    parse_pubkey_arg, summarize_registry_module, trust_origin_label,
+    validate_plugin_config_against_schema, verify_installed_module_auto_target,
+};
+
+/// Service for managing workspace plugins (`plugins/trust.toml`, `plugins/state.toml`,
+/// `plugins/modules/`, `plugins/config/<id>.toml`) directly over [`WorkspaceStore`]
+/// without unlocking the master key or loading `.adspack` files.
+#[derive(Debug, Clone, Copy)]
+pub struct PluginService<'a> {
+    store: &'a WorkspaceStore,
+}
+
+impl<'a> PluginService<'a> {
+    /// Creates a [`PluginService`] bound directly to `store`.
+    #[must_use]
+    pub const fn new(store: &'a WorkspaceStore) -> Self {
+        Self { store }
+    }
+
+    /// Returns the underlying [`WorkspaceStore`].
+    #[must_use]
+    pub const fn store(&self) -> &'a WorkspaceStore {
+        self.store
+    }
+
+    /// Builds a [`RegistryTrustStore`] from `plugins/trust.toml`, optional built-in keys,
+    /// and any one-off `extra_pubkeys` (64-hex strings or file paths).
+    pub fn build_registry_trust_store(
+        &self,
+        extra_pubkeys: &[String],
+    ) -> Result<RegistryTrustStore, AppError> {
+        let trust = self.store.load_plugin_trust()?;
+        build_registry_trust_store_from_config(&trust, extra_pubkeys)
+    }
+
+    /// Lists configured plugin trust anchors (`plugins/trust.toml` + compile-time keys).
+    pub fn trust_list(&self) -> Result<PluginTrustSummary, AppError> {
+        let trust = self.store.load_plugin_trust()?;
+        let builtin = builtin_pubkeys().iter().map(hex::encode).collect();
+        Ok(PluginTrustSummary {
+            use_builtin_keys: trust.use_builtin_keys,
+            builtin_pubkeys: builtin,
+            trusted_pubkeys: trust.trusted_pubkeys,
+        })
+    }
+
+    /// Parses one or more 32-byte Ed25519 public keys from a 64-hex string or file path and
+    /// atomically adds them to `plugins/trust.toml`.
+    pub fn trust_add(&self, hex_or_file: &str) -> Result<Vec<String>, AppError> {
+        let parsed_keys = parse_pubkey_arg(hex_or_file)?;
+        let mut trust = self.store.load_plugin_trust()?;
+        let mut added = Vec::new();
+        for pk in parsed_keys {
+            let normalized = hex::encode(pk);
+            if !trust
+                .trusted_pubkeys
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&normalized))
+            {
+                trust.trusted_pubkeys.push(normalized.clone());
+                added.push(normalized);
+            }
+        }
+        self.store.save_plugin_trust(&trust)?;
+        Ok(added)
+    }
+
+    /// Removes a 64-hex Ed25519 public key from `plugins/trust.toml`, returning `Ok(true)` if removed.
+    pub fn trust_remove(&self, hex_key: &str) -> Result<bool, AppError> {
+        let pk = parse_pubkey_hex(hex_key.trim()).map_err(|err| {
+            AppError::Config(ConfigError::InvalidConfig {
+                reason: format!("invalid Ed25519 public key: {err}"),
+            })
+        })?;
+        let canonical = hex::encode(pk);
+        let mut trust = self.store.load_plugin_trust()?;
+        let before = trust.trusted_pubkeys.len();
+        trust
+            .trusted_pubkeys
+            .retain(|existing| !existing.eq_ignore_ascii_case(&canonical));
+        let removed = trust.trusted_pubkeys.len() < before;
+        if removed {
+            self.store.save_plugin_trust(&trust)?;
+        }
+        Ok(removed)
+    }
+
+    /// Verifies an `.adsbundle` archive in O(1)-RAM streaming mode against `plugins/trust.toml`
+    /// plus optional `extra_pubkeys`.
+    ///
+    /// When `trust_extra == true`, `extra_pubkeys` are persisted to `plugins/trust.toml`
+    /// **strictly after** bundle verification succeeds.
+    pub fn verify_bundle(
+        &self,
+        bundle_path: &Path,
+        extra_pubkeys: &[String],
+        trust_extra: bool,
+    ) -> Result<BundleVerificationReport, AppError> {
+        let trust_store = self.build_registry_trust_store(extra_pubkeys)?;
+        let staging = TempDir::new()?;
+        let installed = verify_adsbundle_file_streaming(
+            bundle_path,
+            staging.path(),
+            &trust_store,
+            &BundleStreamLimits::default(),
+        )?;
+
+        let trusted_keys_added = if trust_extra {
+            self.persist_extra_pubkeys(extra_pubkeys)?
+        } else {
+            Vec::new()
+        };
+
+        Ok(BundleVerificationReport {
+            schema_version: installed.index.schema_version,
+            generated_at: installed.index.generated_at,
+            trust_origin: trust_origin_label(installed.trust_origin).to_owned(),
+            modules: installed
+                .index
+                .modules
+                .iter()
+                .map(summarize_registry_module)
+                .collect(),
+            trusted_keys_added,
+        })
+    }
+
+    /// Verifies and atomically installs an `.adsbundle` into `plugins/modules/<id>/`.
+    ///
+    /// When `trust_extra == true`, `extra_pubkeys` are persisted to `plugins/trust.toml`
+    /// **strictly after** installation succeeds.
+    pub fn install_bundle(
+        &self,
+        bundle_path: &Path,
+        extra_pubkeys: &[String],
+        trust_extra: bool,
+    ) -> Result<BundleInstallReport, AppError> {
+        let trust_store = self.build_registry_trust_store(extra_pubkeys)?;
+        let modules_dir = self.store.paths().plugins_modules_dir();
+        let installed = install_adsbundle_to_modules_dir(
+            bundle_path,
+            &modules_dir,
+            &trust_store,
+            &BundleStreamLimits::default(),
+        )?;
+
+        let trusted_keys_added = if trust_extra {
+            self.persist_extra_pubkeys(extra_pubkeys)?
+        } else {
+            Vec::new()
+        };
+
+        Ok(BundleInstallReport {
+            schema_version: installed.index.schema_version,
+            generated_at: installed.index.generated_at,
+            trust_origin: trust_origin_label(installed.trust_origin).to_owned(),
+            installed_modules: installed
+                .index
+                .modules
+                .iter()
+                .map(summarize_registry_module)
+                .collect(),
+            trusted_keys_added,
+        })
+    }
+
+    /// Lists all installed plugin modules under `plugins/modules/`, sorted by `id`.
+    pub fn list(&self) -> Result<Vec<InstalledPluginInfo>, AppError> {
+        let modules_dir = self.store.paths().plugins_modules_dir();
+        if !modules_dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let state = self.store.load_plugin_state()?;
+        let trust_store = self.build_registry_trust_store(&[])?;
+
+        let mut ids = Vec::new();
+        for entry in fs::read_dir(&modules_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            ids.push(name);
+        }
+        ids.sort();
+
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            out.push(self.inspect_module(&id, &state, &trust_store));
+        }
+        Ok(out)
+    }
+
+    /// Returns detailed metadata and verification diagnostics for an installed plugin module.
+    pub fn info(&self, id: &str) -> Result<InstalledPluginInfo, AppError> {
+        validate_safe_id(id)?;
+        let module_dir = self.store.paths().plugins_modules_dir().join(id);
+        if !module_dir.is_dir() {
+            return Err(AppError::PluginNotFound { id: id.to_owned() });
+        }
+        let state = self.store.load_plugin_state()?;
+        let trust_store = self.build_registry_trust_store(&[])?;
+        Ok(self.inspect_module(id, &state, &trust_store))
+    }
+
+    /// Enables an installed plugin in `plugins/state.toml` after verifying its signature/digests
+    /// and isolation policy (rejecting untrusted signatures and `Untrusted` -> `in-process` downgrades).
+    pub fn enable(&self, id: &str) -> Result<bool, AppError> {
+        validate_safe_id(id)?;
+        let module_dir = self.store.paths().plugins_modules_dir().join(id);
+        if !module_dir.is_dir() {
+            return Err(AppError::PluginNotFound { id: id.to_owned() });
+        }
+        let mut state = self.store.load_plugin_state()?;
+        let trust_store = self.build_registry_trust_store(&[])?;
+        let override_iso = state.isolation_overrides.get(id).copied();
+
+        let verified = match verify_installed_module_auto_target(&module_dir, id, &trust_store) {
+            Ok(v) => v,
+            Err(BundleError::InvalidRegistrySignature)
+                if override_iso == Some(IsolationOverride::InProcess) =>
+            {
+                return Err(AppError::Plugin(PluginError::IsolationPolicyViolation(
+                    format!(
+                        "untrusted native plugin '{id}' cannot be downgraded to in-process execution"
+                    ),
+                )));
+            }
+            Err(err) => return Err(AppError::Bundle(err)),
+        };
+
+        let manifest_iso = load_optional_manifest_in_dir(&verified.module_dir)?
+            .map_or(PluginIsolation::Auto, |m| m.isolation);
+        let policy =
+            ExecutionPolicy::with_override(manifest_iso, override_iso.map(map_isolation_override));
+        let _ = select_execution_mode_with_policy(
+            verified.module.abi,
+            verified.trust_origin,
+            policy,
+        )?;
+
+        if state.enabled.iter().any(|existing| existing == id) {
+            return Ok(false);
+        }
+        state.enabled.push(id.to_owned());
+        state.enabled.sort();
+        state.enabled.dedup();
+        self.store.save_plugin_state(&state)?;
+        Ok(true)
+    }
+
+    /// Disables a plugin in `plugins/state.toml`, returning `Ok(true)` if it was previously enabled.
+    pub fn disable(&self, id: &str) -> Result<bool, AppError> {
+        validate_safe_id(id)?;
+        let mut state = self.store.load_plugin_state()?;
+        let before = state.enabled.len();
+        state.enabled.retain(|existing| existing != id);
+        let removed = state.enabled.len() < before;
+        if removed {
+            self.store.save_plugin_state(&state)?;
+        }
+        Ok(removed)
+    }
+
+    /// Updates `isolation_overrides` for an installed plugin in `plugins/state.toml`,
+    /// rejecting attempts to downgrade an `Untrusted` native module to `in-process`.
+    pub fn set_isolation_override(
+        &self,
+        id: &str,
+        override_mode: IsolationOverride,
+    ) -> Result<(), AppError> {
+        validate_safe_id(id)?;
+        let module_dir = self.store.paths().plugins_modules_dir().join(id);
+        if !module_dir.is_dir() {
+            return Err(AppError::PluginNotFound { id: id.to_owned() });
+        }
+        let trust_store = self.build_registry_trust_store(&[])?;
+        validate_isolation_override_policy(&module_dir, id, override_mode, &trust_store)?;
+
+        let mut state = self.store.load_plugin_state()?;
+        state
+            .isolation_overrides
+            .insert(id.to_owned(), override_mode);
+        self.store.save_plugin_state(&state)?;
+        Ok(())
+    }
+
+    /// Reads `plugins/config/<id>.toml` as a JSON object (returning `{}` when absent).
+    pub fn get_config(&self, id: &str) -> Result<Value, AppError> {
+        validate_safe_id(id)?;
+        let module_dir = self.store.paths().plugins_modules_dir().join(id);
+        if !module_dir.is_dir() {
+            return Err(AppError::PluginNotFound { id: id.to_owned() });
+        }
+        load_module_config_value(self.store, id)
+    }
+
+    /// Merges `updates` into `plugins/config/<id>.toml`, validates against the module's
+    /// [`ConfigSchema`] (enforcing typed `SecretRef` on secret fields), and atomically persists TOML.
+    pub fn set_config(&self, id: &str, updates: &Map<String, Value>) -> Result<Value, AppError> {
+        validate_safe_id(id)?;
+        let module_dir = self.store.paths().plugins_modules_dir().join(id);
+        if !module_dir.is_dir() {
+            return Err(AppError::PluginNotFound { id: id.to_owned() });
+        }
+
+        let mut current = load_module_config_value(self.store, id)?;
+        let Value::Object(ref mut map) = current else {
+            return Err(AppError::InvalidInput(format!(
+                "plugin '{id}' config root must be a table/object"
+            )));
+        };
+        for (k, v) in updates {
+            insert_json_dot_path(map, k, v.clone())?;
+        }
+
+        let manifest = load_optional_manifest_in_dir(&module_dir)?;
+        if let Some(schema) = load_optional_config_schema_in_dir(&module_dir, manifest.as_ref())? {
+            validate_plugin_config_against_schema(&current, &schema)?;
+        }
+
+        let toml_val: toml::Value = serde_json::from_value(current.clone()).map_err(|err| {
+            AppError::InvalidInput(format!(
+                "failed to convert plugin '{id}' config to TOML: {err}"
+            ))
+        })?;
+        let toml_str = toml::to_string_pretty(&toml_val).map_err(|err| {
+            AppError::Config(ConfigError::TomlSerialize {
+                message: err.to_string(),
+            })
+        })?;
+        self.store.save_plugin_config_raw(id, &toml_str)?;
+        Ok(current)
+    }
+
+    fn persist_extra_pubkeys(self, extra_pubkeys: &[String]) -> Result<Vec<String>, AppError> {
+        let mut added = Vec::new();
+        for entry in extra_pubkeys {
+            added.extend(self.trust_add(entry)?);
+        }
+        Ok(added)
+    }
+
+    fn inspect_module(
+        self,
+        id: &str,
+        state: &PluginStateConfig,
+        trust_store: &RegistryTrustStore,
+    ) -> InstalledPluginInfo {
+        let module_dir = self.store.paths().plugins_modules_dir().join(id);
+        let manifest = load_optional_manifest_in_dir(&module_dir).ok().flatten();
+        let has_config_schema = load_optional_config_schema_in_dir(&module_dir, manifest.as_ref())
+            .ok()
+            .flatten()
+            .is_some();
+        let has_config = self
+            .store
+            .paths()
+            .plugin_config_path(id)
+            .is_ok_and(|p| p.is_file());
+        let enabled = state.enabled.iter().any(|e| e == id);
+        let isolation_override = state.isolation_overrides.get(id).copied();
+
+        let (verified, diagnostic, verified_mod) =
+            match verify_installed_module_auto_target(&module_dir, id, trust_store) {
+                Ok(v) => (true, None, Some(v)),
+                Err(err) => (false, Some(err.to_string()), None),
+            };
+
+        let version = manifest
+            .as_ref()
+            .map(|m| m.version.to_string())
+            .or_else(|| verified_mod.as_ref().map(|v| v.module.version.to_string()));
+        let kind = manifest
+            .as_ref()
+            .map(|m| m.kind.as_str().to_owned())
+            .or_else(|| {
+                verified_mod
+                    .as_ref()
+                    .map(|v| v.module.kind.as_str().to_owned())
+            });
+        let abi_enum = manifest
+            .as_ref()
+            .map(|m| m.abi)
+            .or_else(|| verified_mod.as_ref().map(|v| v.module.abi));
+        let abi = abi_enum.map(|a| a.as_str().to_owned());
+        let description = manifest.as_ref().and_then(|m| m.description.clone());
+        let manifest_isolation_enum = manifest
+            .as_ref()
+            .map_or(PluginIsolation::Auto, |m| m.isolation);
+
+        let companions = verified_mod
+            .as_ref()
+            .map(|v| v.companion_paths.keys().cloned().collect())
+            .unwrap_or_default();
+
+        let trust_origin = verified_mod
+            .as_ref()
+            .map_or(NativeTrustOrigin::Untrusted, |v| v.trust_origin);
+        let effective_execution_mode = abi_enum.and_then(|abi_val| {
+            let policy = ExecutionPolicy::with_override(
+                manifest_isolation_enum,
+                isolation_override.map(map_isolation_override),
+            );
+            select_execution_mode_with_policy(abi_val, trust_origin, policy)
+                .ok()
+                .map(|m| execution_mode_label(m).to_owned())
+        });
+
+        InstalledPluginInfo {
+            id: id.to_owned(),
+            enabled,
+            version,
+            kind,
+            abi,
+            description,
+            manifest_isolation: manifest_isolation_enum.as_str().to_owned(),
+            isolation_override: isolation_override.map(|o| o.as_str().to_owned()),
+            effective_execution_mode,
+            companions,
+            has_config,
+            has_config_schema,
+            verified,
+            diagnostic,
+        }
+    }
+}
+
+fn validate_isolation_override_policy(
+    module_dir: &Path,
+    id: &str,
+    override_iso: IsolationOverride,
+    trust_store: &RegistryTrustStore,
+) -> Result<(), AppError> {
+    let manifest = load_optional_manifest_in_dir(module_dir)?;
+    let manifest_iso = manifest
+        .as_ref()
+        .map_or(PluginIsolation::Auto, |m| m.isolation);
+
+    let (abi, trust_origin) = match verify_installed_module_auto_target(module_dir, id, trust_store)
+    {
+        Ok(verified) => (verified.module.abi, verified.trust_origin),
+        Err(BundleError::InvalidRegistrySignature) => {
+            let abi = manifest.as_ref().map_or(PluginAbi::NativeCAbi, |m| m.abi);
+            (abi, NativeTrustOrigin::Untrusted)
+        }
+        Err(err) => return Err(AppError::Bundle(err)),
+    };
+
+    let policy =
+        ExecutionPolicy::with_override(manifest_iso, Some(map_isolation_override(override_iso)));
+    let _ = select_execution_mode_with_policy(abi, trust_origin, policy)?;
+    Ok(())
+}
+
+fn insert_json_dot_path(
+    root: &mut Map<String, Value>,
+    dot_path: &str,
+    value: Value,
+) -> Result<(), AppError> {
+    if dot_path.trim().is_empty() {
+        return Err(AppError::InvalidInput(String::from(
+            "config key must not be empty",
+        )));
+    }
+    let segments: Vec<&str> = dot_path.split('.').collect();
+    if segments.iter().any(|s| s.trim().is_empty()) {
+        return Err(AppError::InvalidInput(format!(
+            "invalid config key '{dot_path}': empty path segment"
+        )));
+    }
+    let mut current = root;
+    let last_idx = segments.len() - 1;
+    for seg in &segments[..last_idx] {
+        let entry = current
+            .entry((*seg).to_owned())
+            .or_insert_with(|| Value::Object(Map::new()));
+        let Value::Object(child) = entry else {
+            return Err(AppError::InvalidInput(format!(
+                "structural conflict at config key '{dot_path}': '{seg}' is not an object"
+            )));
+        };
+        current = child;
+    }
+    current.insert(segments[last_idx].to_owned(), value);
+    Ok(())
+}

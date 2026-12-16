@@ -12,10 +12,11 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use ads_app::{
-    AppError, ConnectionService, ExportFormat, FsDiscoveryConfig, IncrementalMode, JobConfig,
-    Localizer, ReadPlan, ResumeScanOptions, ScanLifecycleState, ScanOutputTarget, ScanRunOutcome,
-    ScanSession, ScanSource, Severity, StallTimeoutOverride, StartScanOptions, StreamExportFormat,
-    Workspace, WorkspaceStore, resume_scan, start_scan,
+    AppError, ConnectionService, ExportError, ExportFormat, ExportFormatSelector,
+    ExportScanOptions, FsDiscoveryConfig, IncrementalMode, JobConfig, Localizer, ReadPlan,
+    ResumeScanOptions, ScanLifecycleState, ScanOutputTarget, ScanRunOutcome, ScanSession,
+    ScanSource, Severity, StallTimeoutOverride, StartScanOptions, StreamExportFormat, Workspace,
+    WorkspaceStore, resume_scan, start_scan,
 };
 use clap::Args;
 use serde::Serialize;
@@ -111,7 +112,7 @@ pub struct ScanArgs {
     #[arg(long, conflicts_with = "resume")]
     pub include_raw_values: bool,
 
-    /// Include 64-character hex `value_hmac` in `--stream-out` output (`false` by default).
+    /// Include 64-character hex `value_hmac` in `--stream-out` and `--export` output (`false` by default).
     #[arg(long)]
     pub include_value_hmac: bool,
 
@@ -134,6 +135,14 @@ pub struct ScanArgs {
     /// Stream per-object telemetry JSONL (`O(1)` RAM, no `error_message` or raw PII).
     #[arg(long, value_name = "PATH")]
     pub object_telemetry: Option<PathBuf>,
+
+    /// Automatically run post-scan export on `Completed` (`jsonl`, `csv`, `sarif`, `html`, `xlsx`, or plugin format).
+    #[arg(long, value_name = "FORMAT")]
+    pub export: Option<String>,
+
+    /// Output file path for `--export` (required for non-streaming formats like `xlsx`/`parquet`).
+    #[arg(long, value_name = "PATH")]
+    pub export_out: Option<PathBuf>,
 
     /// Pack and public key overrides.
     #[command(flatten)]
@@ -162,6 +171,7 @@ struct ScanSummaryJson<'a> {
 }
 
 /// Executes `angryscan scan`.
+#[allow(clippy::too_many_lines)]
 pub fn execute_scan(global: &GlobalArgs, args: &ScanArgs, policy: TerminalPolicy) -> CmdResult {
     let store = open_workspace_store(global)?;
     let pre_localizer = resolve_localizer(global, Some(&store));
@@ -187,10 +197,69 @@ pub fn execute_scan(global: &GlobalArgs, args: &ScanArgs, policy: TerminalPolicy
     let stream_format = parse_stream_format(args.stream_out.as_deref(), &pre_localizer)?;
     let streaming_to_stdout = stream_format.is_some() && args.out.is_none();
 
+    let effective_export_format = args
+        .export
+        .clone()
+        .or_else(|| job.as_ref().and_then(|j| j.export_format.clone()));
+    let effective_export_out = args
+        .export_out
+        .clone()
+        .or_else(|| job.as_ref().and_then(|j| j.export_out.clone()));
+
+    if effective_export_format.is_some() {
+        if args.no_store {
+            return Err(Box::new(SimpleError(String::from(
+                "--export cannot be used with --no-store",
+            ))));
+        }
+        if args.stream_out.is_some() && !args.save_store {
+            return Err(Box::new(SimpleError(String::from(
+                "--export with --stream-out requires --save-store",
+            ))));
+        }
+    }
+
     let init_dirs =
         args.resume.is_none() && (!args.no_store && (args.stream_out.is_none() || args.save_store));
     let workspace = open_workspace(global, &args.pack_opts, effective_profile, init_dirs)?;
     let localizer = workspace.localizer();
+
+    let export_to_stdout = if let Some(ref fmt) = effective_export_format {
+        let selector = ExportFormatSelector::parse_or_plugin(fmt);
+        let registry = workspace.exporter_registry();
+        let Some(exporter) = registry.get(selector.as_str()) else {
+            return Err(localize_and_emit_app_hint(
+                AppError::Export(ExportError::UnsupportedExportFormat {
+                    format: selector.as_str().to_owned(),
+                    available: registry.available_formats(),
+                }),
+                localizer,
+            ));
+        };
+        if !exporter.supports_streaming() && effective_export_out.is_none() {
+            return Err(Box::new(SimpleError(format!(
+                "export format '{}' requires --export-out <PATH>",
+                exporter.format_id()
+            ))));
+        }
+        if effective_export_out.is_none() {
+            if global.json {
+                return Err(Box::new(SimpleError(String::from(
+                    "streaming --export to stdout conflicts with --json; pass --export-out <PATH>",
+                ))));
+            }
+            if streaming_to_stdout {
+                return Err(Box::new(SimpleError(String::from(
+                    "streaming --export to stdout conflicts with --stream-out to stdout; pass --export-out <PATH> or --out <PATH>",
+                ))));
+            }
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
 
     let signals = SignalController::global();
     if signals.was_interrupted() {
@@ -227,7 +296,21 @@ pub fn execute_scan(global: &GlobalArgs, args: &ScanArgs, policy: TerminalPolicy
         }
     };
 
-    if !streaming_to_stdout {
+    if let Some(ref fmt) = effective_export_format
+        && outcome.final_state == ScanLifecycleState::Completed
+        && !signals.was_interrupted()
+        && let Some(ref scan_ulid) = outcome.scan_ulid
+    {
+        run_post_scan_export(
+            &workspace,
+            scan_ulid,
+            fmt,
+            effective_export_out.as_deref(),
+            args,
+        )?;
+    }
+
+    if !streaming_to_stdout && !export_to_stdout {
         print_scan_outcome(&workspace, &outcome, elapsed, global.json)?;
     }
 
@@ -247,6 +330,42 @@ pub fn execute_scan(global: &GlobalArgs, args: &ScanArgs, policy: TerminalPolicy
         outcome.errored_objects,
     );
     Ok(ExitCode::from(code))
+}
+
+fn run_post_scan_export(
+    workspace: &Workspace,
+    scan_ulid: &str,
+    format: &str,
+    export_out: Option<&Path>,
+    args: &ScanArgs,
+) -> Result<(), Box<dyn Error>> {
+    let selector = ExportFormatSelector::parse_or_plugin(format);
+    let localizer = workspace.localizer();
+    let export_svc = workspace.export_service();
+    let options = ExportScanOptions {
+        format: match &selector {
+            ExportFormatSelector::Builtin(builtin) => *builtin,
+            ExportFormatSelector::Plugin(_) => ExportFormat::Jsonl,
+        },
+        format_selector: Some(selector),
+        excel_bom: args.excel_bom,
+        include_raw_values: args.include_raw_values,
+        include_value_hmac: args.include_value_hmac,
+        tool_version: String::from(env!("CARGO_PKG_VERSION")),
+        ..ExportScanOptions::default()
+    };
+
+    if let Some(out_path) = export_out {
+        export_svc
+            .export_scan_to_path(scan_ulid, out_path, &options)
+            .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
+    } else {
+        let writer = BufWriter::new(io::stdout());
+        export_svc
+            .export_scan_to_writer(scan_ulid, writer, &options)
+            .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
+    }
+    Ok(())
 }
 
 fn parse_stream_format(

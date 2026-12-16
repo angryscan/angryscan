@@ -30,6 +30,7 @@ dependencies = [
  "ads-mem",
  "ads-pack",
  "ads-plugin",
+ "ads-plugin-runtime",
  "ads-reveal",
  "ads-sink",
  "ads-store",
@@ -43,11 +44,14 @@ dependencies = [
  "fs4",
  "hex",
  "ruzstd",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tar",
  "tempfile",
  "thiserror",
+ "toml",
  "zeroize",
 ]
 
@@ -106,6 +110,8 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "tar",
  "tempfile",
  "zeroize",
 ]

@@ -308,6 +308,42 @@ impl WorkspacePaths {
         self.config_dir().join("connections")
     }
 
+    /// Path to `plugins/` configuration directory (`<root>/plugins/` or `<config_dir>/plugins/`).
+    #[must_use]
+    pub fn plugins_config_dir(&self) -> PathBuf {
+        self.config_dir().join("plugins")
+    }
+
+    /// Path to `plugins/modules/` installed binaries directory (`<root>/plugins/modules/` or `<data_dir>/plugins/modules/`).
+    #[must_use]
+    pub fn plugins_modules_dir(&self) -> PathBuf {
+        self.data_dir().join("plugins").join("modules")
+    }
+
+    /// Path to `plugins/trust.toml`.
+    #[must_use]
+    pub fn plugins_trust_path(&self) -> PathBuf {
+        self.plugins_config_dir().join("trust.toml")
+    }
+
+    /// Path to `plugins/state.toml`.
+    #[must_use]
+    pub fn plugins_state_path(&self) -> PathBuf {
+        self.plugins_config_dir().join("state.toml")
+    }
+
+    /// Path to `plugins/config/` per-module configuration directory.
+    #[must_use]
+    pub fn plugins_module_config_dir(&self) -> PathBuf {
+        self.plugins_config_dir().join("config")
+    }
+
+    /// Path to `plugins/config/<id>.toml` after validating `id` against path traversal.
+    pub fn plugin_config_path(&self, id: &str) -> Result<PathBuf, ConfigError> {
+        validate_safe_id(id)?;
+        Ok(self.plugins_module_config_dir().join(format!("{id}.toml")))
+    }
+
     /// Path to `secrets/`.
     #[must_use]
     pub fn secrets_dir(&self) -> PathBuf {
@@ -382,6 +418,9 @@ impl WorkspacePaths {
             self.profiles_dir(),
             self.jobs_dir(),
             self.connections_dir(),
+            self.plugins_config_dir(),
+            self.plugins_module_config_dir(),
+            self.plugins_modules_dir(),
             secrets_dir.clone(),
             self.scans_dir(),
         ];
