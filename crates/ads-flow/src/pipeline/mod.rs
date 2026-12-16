@@ -6,6 +6,7 @@ pub mod context;
 pub mod emitter;
 pub mod extract_sink;
 pub mod striping;
+mod text_overlap;
 pub mod workers;
 
 use std::sync::Arc;
