@@ -80,6 +80,8 @@ _Static_assert(ADS_USER_SIG_BOUNDARY_WORD_PREFIX == 1, "ADS_USER_SIG_BOUNDARY_WO
 _Static_assert(ADS_USER_SIG_BOUNDARY_WHOLE_WORD == 2, "ADS_USER_SIG_BOUNDARY_WHOLE_WORD must be 2");
 _Static_assert(ADS_USER_SIG_CASE_INSENSITIVE == (1u << 0), "ADS_USER_SIG_CASE_INSENSITIVE mismatch");
 _Static_assert(ADS_META_REQUIRES_CONTEXT == (1u << 0), "ADS_META_REQUIRES_CONTEXT mismatch");
+_Static_assert(ADS_CANDIDATE_FLAG_PASSED_THRESHOLD == (1u << 0), "ADS_CANDIDATE_FLAG_PASSED_THRESHOLD mismatch");
+_Static_assert(ADS_CANDIDATE_FLAG_SURVIVED_ARBITRATION == (1u << 1), "ADS_CANDIDATE_FLAG_SURVIVED_ARBITRATION mismatch");
 
 /* Plugin ABI v1 enums */
 _Static_assert(ADS_ABI_V1 == 1, "ADS_ABI_V1 must be 1");
@@ -116,6 +118,9 @@ _Static_assert(offsetof(ads_plan_options_t, struct_size) == 0, "ads_plan_options
 _Static_assert(offsetof(ads_plan_options_t, num_user_signatures) + sizeof(size_t) == sizeof(ads_plan_options_t), "ads_plan_options_t layout mismatch");
 _Static_assert(offsetof(ads_scan_options_t, struct_size) == 0, "ads_scan_options_t.struct_size must be at offset 0");
 _Static_assert(offsetof(ads_scan_options_t, flags) + sizeof(uint32_t) == sizeof(ads_scan_options_t), "ads_scan_options_t layout mismatch");
+_Static_assert(sizeof(size_t) != 8 || sizeof(ads_finding_view_t) == 40, "ads_finding_view_t must be 40 bytes on 64-bit");
+_Static_assert(sizeof(size_t) != 8 || sizeof(ads_candidate_view_t) == 48, "ads_candidate_view_t must be 48 bytes on 64-bit");
+_Static_assert(offsetof(ads_candidate_view_t, raw_logit) + sizeof(double) == sizeof(ads_candidate_view_t), "ads_candidate_view_t layout mismatch");
 
 void ads_smoke_check_signatures(void) {
     uint32_t (*fn_abi_version)(void) = &ads_abi_version;
@@ -155,6 +160,12 @@ void ads_smoke_check_signatures(void) {
     ads_status_t (*fn_findings_get)(const ads_findings_t*, size_t, ads_finding_view_t*) = &ads_findings_get;
     void (*fn_findings_free)(ads_findings_t*) = &ads_findings_free;
 
+    ads_status_t (*fn_scan_text_candidates)(const ads_plan_t*, ads_scratch_t*, const uint8_t*, size_t, const ads_scan_options_t*, ads_candidates_t**) = &ads_scan_text_candidates;
+    ads_status_t (*fn_scan_record_candidates)(const ads_plan_t*, ads_scratch_t*, const ads_field_t*, size_t, const ads_scan_options_t*, ads_candidates_t**) = &ads_scan_record_candidates;
+    size_t (*fn_candidates_len)(const ads_candidates_t*) = &ads_candidates_len;
+    ads_status_t (*fn_candidates_get)(const ads_candidates_t*, size_t, ads_candidate_view_t*) = &ads_candidates_get;
+    void (*fn_candidates_free)(ads_candidates_t*) = &ads_candidates_free;
+
     ads_status_t (*fn_test_panic)(void) = &ads_test_trigger_panic;
     ads_plugin_entry_v1_fn fn_plugin_entry = &ads_plugin_entry_v1;
 
@@ -190,6 +201,11 @@ void ads_smoke_check_signatures(void) {
     (void)fn_findings_len;
     (void)fn_findings_get;
     (void)fn_findings_free;
+    (void)fn_scan_text_candidates;
+    (void)fn_scan_record_candidates;
+    (void)fn_candidates_len;
+    (void)fn_candidates_get;
+    (void)fn_candidates_free;
     (void)fn_test_panic;
     (void)fn_plugin_entry;
 }

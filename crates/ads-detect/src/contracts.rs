@@ -320,6 +320,49 @@ pub struct Finding {
     pub confidence_bp: u16,
 }
 
+/// Finite upper-bound logit assigned to unconditionally matched `UserSignature` and
+/// `UserRegexRule` candidates (`sigmoid(20.0)` rounds to `10_000` bp and stays JSON-safe).
+pub const USER_RULE_RAW_LOGIT: f64 = 20.0;
+
+/// Diagnostic candidate record emitted for sub-threshold calibration and arbitration analysis.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CalibrationCandidate {
+    /// Dense 16-bit detector identifier in the active `Program`.
+    pub detector_id: DetectorId,
+    /// Detector severity level.
+    pub severity: Severity,
+    /// Zero-based field index for `scan_record`, or `None` for plain text scans.
+    pub field_index: Option<u32>,
+    /// Per-finding flags (e.g. `FindingFlags::UNVERIFIED_PLUGIN_ERROR`).
+    pub flags: FindingFlags,
+    /// Maximum confirmed validator strength for this candidate.
+    pub validator_strength: ValidatorStrength,
+    /// Inclusive UTF-8 start byte offset inside the scanned text or field value.
+    pub start: usize,
+    /// Exclusive UTF-8 end byte offset inside the scanned text or field value.
+    pub end: usize,
+    /// Confidence in basis points (`0..=10_000`) corresponding to `raw_logit`.
+    pub confidence_bp: u16,
+    /// Finite calibrated log-likelihood-ratio logit (`20.0` for `UserSignature`/`UserRegex`).
+    pub raw_logit: f64,
+    /// Whether `sigmoid(raw_logit) >= active_threshold` (always `true` for user rules).
+    pub passed_threshold: bool,
+    /// Whether this candidate survived conflict resolution (`false` whenever `!passed_threshold`).
+    pub survived_arbitration: bool,
+}
+
+/// Complete diagnostic scan result including conflict-resolved findings, all validated
+/// candidates (including sub-threshold ones), and aggregated plugin faults.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CandidateScanOutput {
+    /// Conflict-resolved findings in deterministic order.
+    pub findings: Vec<Finding>,
+    /// Validated candidates (both above-threshold and sub-threshold) in deterministic order.
+    pub candidates: Vec<CalibrationCandidate>,
+    /// Aggregated fault summaries for external `CustomValidator` invocations.
+    pub plugin_faults: Vec<PluginFaultSummary>,
+}
+
 /// Complete synchronous scan result including findings and aggregated plugin faults.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ScanOutput {
@@ -506,4 +549,26 @@ pub trait Engine {
         profile: ScanProfile,
         custom_validator: Option<&dyn CustomValidator>,
     ) -> Result<ScanOutput, DetectError>;
+
+    /// Scans a contiguous UTF-8 text buffer under [`ScanProfile`] and collects all validated
+    /// candidates (including sub-threshold ones) for calibration diagnostics.
+    fn scan_text_with_candidates(
+        &self,
+        program: &Self::Program,
+        scratch: &mut Self::Scratch,
+        text: &str,
+        profile: ScanProfile,
+        custom_validator: Option<&dyn CustomValidator>,
+    ) -> Result<CandidateScanOutput, DetectError>;
+
+    /// Scans named record fields under [`ScanProfile`] and collects all validated candidates
+    /// (including sub-threshold ones) for calibration diagnostics.
+    fn scan_record_with_candidates(
+        &self,
+        program: &Self::Program,
+        scratch: &mut Self::Scratch,
+        fields: &[RecordField<'_>],
+        profile: ScanProfile,
+        custom_validator: Option<&dyn CustomValidator>,
+    ) -> Result<CandidateScanOutput, DetectError>;
 }

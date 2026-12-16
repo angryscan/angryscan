@@ -18,17 +18,19 @@ use ads_types::{DetectorId, FindingFlags, split_utf8_overlap_windows};
 use ads_validate::{CustomValidator, ValidatorStrength, Verdict, validate_chain};
 
 use crate::contracts::{
-    AnalyzerBackend, CandidateBackend, CandidateProgram, CandidateRule, CandidateScratch,
-    CompiledUserRegex, Engine, ExternalSpanSignal, PlanOptions, Program, RecordField, ScanOutput,
-    ScanProfile, Scratch, UserSignature, WindowScanOutput, WindowSlice,
+    AnalyzerBackend, CalibrationCandidate, CandidateBackend, CandidateProgram, CandidateRule,
+    CandidateScanOutput, CandidateScratch, CompiledUserRegex, Engine, ExternalSpanSignal,
+    PlanOptions, Program, RecordField, ScanOutput, ScanProfile, Scratch, USER_RULE_RAW_LOGIT,
+    UserSignature, WindowScanOutput, WindowSlice,
 };
 use crate::error::{ADS_SCRATCH_MIN_BYTES, DetectError, ScratchBudget};
 use crate::plan_common::{
     ChainEvalOutcome, CustomBatchScratch, FaultTracker, PhaseCandidate, RecordPhaseBuffers,
     RecordScanDriver, ResolvedPlanInputs, bill_bytes, build_plan_inputs,
-    build_plan_inputs_from_catalog, compute_shared_buffer_bytes, execute_custom_validator_batches,
-    finish_pending_candidate, materialize_findings, pre_evaluate_or_defer_chain,
-    run_two_phase_record_scan,
+    build_plan_inputs_from_catalog, calibration_candidates_bytes, compute_shared_buffer_bytes,
+    execute_custom_validator_batches, finish_pending_candidate, materialize_findings,
+    phase_candidate_raw_logit, pre_evaluate_or_defer_chain, run_two_phase_record_scan,
+    sort_and_mark_survived_arbitration,
 };
 use crate::resolver::{
     Candidate, StreamCandidate, resolve_closed_components_before, resolve_conflicts, spans_overlap,
@@ -718,6 +720,28 @@ impl Engine for RustEngine {
             custom_validator,
         )
     }
+
+    fn scan_text_with_candidates(
+        &self,
+        program: &Self::Program,
+        scratch: &mut Self::Scratch,
+        text: &str,
+        profile: ScanProfile,
+        custom_validator: Option<&dyn CustomValidator>,
+    ) -> Result<CandidateScanOutput, DetectError> {
+        scan_text_with_candidates(program, scratch, text, profile, custom_validator)
+    }
+
+    fn scan_record_with_candidates(
+        &self,
+        program: &Self::Program,
+        scratch: &mut Self::Scratch,
+        fields: &[RecordField<'_>],
+        profile: ScanProfile,
+        custom_validator: Option<&dyn CustomValidator>,
+    ) -> Result<CandidateScanOutput, DetectError> {
+        scan_record_with_candidates(program, scratch, fields, profile, custom_validator)
+    }
 }
 
 struct WindowEvalCtx<'a> {
@@ -944,6 +968,7 @@ fn score_and_validate_pack_candidate(
     span_end: usize,
     include_pattern_llr: bool,
     raw_external_llr: f64,
+    collect_subthreshold: bool,
     engine_peak: usize,
     ctx_lower_buf: &mut Vec<u8>,
     budget: ScratchBudget,
@@ -1002,7 +1027,7 @@ fn score_and_validate_pack_candidate(
     let passes_phase1 = base_confidence >= threshold;
 
     let has_peers = eval.is_cell && !inputs.peer_entries[rule_index].is_empty();
-    if !passes_phase1 {
+    if !passes_phase1 && !collect_subthreshold {
         if !has_peers {
             return Ok(ScoreValidateOutcome::Rejected);
         }
@@ -1099,6 +1124,8 @@ fn validate_or_defer_pack_candidate(
         normalized,
         Some(resolved.dictionaries()),
         base_candidate,
+        logit_base,
+        passes_phase1,
         phase_candidate_idx,
         custom_batch,
     ) {
@@ -1140,6 +1167,7 @@ fn eval_candidate_span(
     eval: &WindowEvalCtx<'_>,
     raw: CandidateSpan,
     active_signals: &mut [ActiveExternalSignal<'_>],
+    collect_subthreshold: bool,
     engine_peak: usize,
     ctx_lower_buf: &mut Vec<u8>,
     budget: ScratchBudget,
@@ -1173,7 +1201,7 @@ fn eval_candidate_span(
                 confidence: 1.0,
                 confidence_bp: 10_000,
             },
-            logit_base: f64::INFINITY,
+            logit_base: USER_RULE_RAW_LOGIT,
             passes_phase1: true,
             rejected: false,
         }));
@@ -1188,6 +1216,7 @@ fn eval_candidate_span(
         raw.end,
         true,
         raw_external_llr,
+        collect_subthreshold,
         engine_peak,
         ctx_lower_buf,
         budget,
@@ -1348,6 +1377,37 @@ fn scan_backends_for_window(
     ))
 }
 
+fn record_ready_candidate(
+    plan: &DetectionPlan,
+    scratch: &mut DetectionScratch,
+    pc: PhaseCandidate,
+    out_candidates: &mut Option<&mut Vec<CalibrationCandidate>>,
+) -> Result<(), DetectError> {
+    if let Some(diag) = out_candidates.as_deref_mut() {
+        diag.push(CalibrationCandidate {
+            detector_id: pc.candidate.detector_id,
+            severity: pc.candidate.severity,
+            field_index: pc.candidate.field_index,
+            flags: pc.candidate.flags,
+            validator_strength: pc.candidate.strength,
+            start: pc.candidate.start,
+            end: pc.candidate.end,
+            confidence_bp: pc.candidate.confidence_bp,
+            raw_logit: phase_candidate_raw_logit(&plan.inner.inputs, &pc),
+            passed_threshold: pc.passes_phase1,
+            survived_arbitration: false,
+        });
+    }
+    if pc.passes_phase1 {
+        scratch.candidates.push(pc.candidate);
+    }
+    if pc.passes_phase1 || out_candidates.is_some() {
+        let extra = calibration_candidates_bytes(out_candidates);
+        scratch.charge_working_bytes(extra)?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments, clippy::similar_names)]
 fn collect_window_text_candidates(
     plan: &DetectionPlan,
@@ -1360,7 +1420,9 @@ fn collect_window_text_candidates(
     profile: ScanProfile,
     tracker: &FaultTracker<'_>,
     external_signals: &[ExternalSpanSignal],
+    mut out_candidates: Option<&mut Vec<CalibrationCandidate>>,
 ) -> Result<(), DetectError> {
+    let collect_subthreshold = out_candidates.is_some();
     let win_ctx = ScanWindowContext {
         text: window_text,
         core_range,
@@ -1373,7 +1435,10 @@ fn collect_window_text_candidates(
         &scratch.phase_bufs,
         &scratch.candidates,
         &scratch.accepted_spans,
-        scratch.custom_batch.byte_usage(),
+        scratch
+            .custom_batch
+            .byte_usage()
+            .saturating_add(calibration_candidates_bytes(&out_candidates)),
     );
     let (engine_live, use_merged) = scan_backends_for_window(
         plan,
@@ -1417,16 +1482,18 @@ fn collect_window_text_candidates(
                 end: span.end,
             }
         };
+        let diag_bytes = calibration_candidates_bytes(&out_candidates);
         let base_other = compute_shared_buffer_bytes(
             &scratch.phase_bufs,
             &scratch.candidates,
             &scratch.accepted_spans,
-            0,
+            diag_bytes,
         );
         if let ScoreValidateOutcome::Ready(pc) = eval_candidate_span(
             &eval,
             raw,
             &mut active_signals,
+            collect_subthreshold,
             engine_live,
             &mut scratch.ctx_lower_buf,
             scratch.budget,
@@ -1434,10 +1501,8 @@ fn collect_window_text_candidates(
             base_other,
             0,
             &mut scratch.custom_batch,
-        )? && pc.passes_phase1
-        {
-            scratch.candidates.push(pc.candidate);
-            scratch.charge_working_bytes(0)?;
+        )? {
+            record_ready_candidate(plan, scratch, pc, &mut out_candidates)?;
         }
     }
 
@@ -1448,11 +1513,17 @@ fn collect_window_text_candidates(
         if !contains_match_start(&win_ctx, item.sig.start, item.sig.end) {
             continue;
         }
-        push_standalone_window_candidate(&eval, item, engine_live, scratch)?;
+        push_standalone_window_candidate(
+            &eval,
+            item,
+            engine_live,
+            scratch,
+            out_candidates.as_deref_mut(),
+        )?;
     }
 
     if !scratch.custom_batch.requests.is_empty() {
-        flush_window_custom_validators(plan, scratch, tracker)?;
+        flush_window_custom_validators(plan, scratch, tracker, out_candidates)?;
     }
     Ok(())
 }
@@ -1461,12 +1532,14 @@ fn flush_window_custom_validators(
     plan: &DetectionPlan,
     scratch: &mut DetectionScratch,
     tracker: &FaultTracker<'_>,
+    mut out_candidates: Option<&mut Vec<CalibrationCandidate>>,
 ) -> Result<(), DetectError> {
     let ext_bytes = external_used_bytes_from(
         &scratch.external_scratches,
         &scratch.ext_raw_buf,
         &scratch.merged_candidates,
     );
+    let diag_bytes = calibration_candidates_bytes(&out_candidates);
     let base_bytes = scratch
         .engine_scratch
         .current_used_bytes()
@@ -1475,7 +1548,7 @@ fn flush_window_custom_validators(
             &scratch.phase_bufs,
             &scratch.candidates,
             &scratch.accepted_spans,
-            0,
+            diag_bytes,
         ));
     let budget = scratch.budget;
     let peak_bytes = &mut scratch.peak_bytes;
@@ -1493,14 +1566,32 @@ fn flush_window_custom_validators(
     )?;
     for pending in &scratch.custom_batch.pending_candidates {
         if let Some((strength, flags)) = finish_pending_candidate(pending, &scratch.custom_batch) {
-            scratch.candidates.push(Candidate {
-                flags,
-                strength,
-                ..pending.candidate
-            });
+            if let Some(diag) = out_candidates.as_deref_mut() {
+                diag.push(CalibrationCandidate {
+                    detector_id: pending.candidate.detector_id,
+                    severity: pending.candidate.severity,
+                    field_index: pending.candidate.field_index,
+                    flags,
+                    validator_strength: strength,
+                    start: pending.candidate.start,
+                    end: pending.candidate.end,
+                    confidence_bp: pending.candidate.confidence_bp,
+                    raw_logit: pending.logit_base,
+                    passed_threshold: pending.passes_phase1,
+                    survived_arbitration: false,
+                });
+            }
+            if pending.passes_phase1 {
+                scratch.candidates.push(Candidate {
+                    flags,
+                    strength,
+                    ..pending.candidate
+                });
+            }
         }
     }
     scratch.custom_batch.clear();
+    let diag_bytes_after = calibration_candidates_bytes(&out_candidates);
     let live_after = scratch
         .engine_scratch
         .current_used_bytes()
@@ -1509,12 +1600,12 @@ fn flush_window_custom_validators(
             &scratch.phase_bufs,
             &scratch.candidates,
             &scratch.accepted_spans,
-            0,
+            diag_bytes_after,
         ));
     scratch
         .custom_batch
         .release_if_over_budget(scratch.budget.max_bytes.saturating_sub(live_after));
-    scratch.charge_working_bytes(0)
+    scratch.charge_working_bytes(diag_bytes_after)
 }
 
 fn push_standalone_window_candidate(
@@ -1522,12 +1613,15 @@ fn push_standalone_window_candidate(
     item: &ActiveExternalSignal<'_>,
     engine_live: usize,
     scratch: &mut DetectionScratch,
+    mut out_candidates: Option<&mut Vec<CalibrationCandidate>>,
 ) -> Result<(), DetectError> {
+    let collect_subthreshold = out_candidates.is_some();
+    let diag_bytes = calibration_candidates_bytes(&out_candidates);
     let base_other = compute_shared_buffer_bytes(
         &scratch.phase_bufs,
         &scratch.candidates,
         &scratch.accepted_spans,
-        0,
+        diag_bytes,
     );
     if let ScoreValidateOutcome::Ready(pc) = score_and_validate_pack_candidate(
         eval,
@@ -1536,6 +1630,7 @@ fn push_standalone_window_candidate(
         item.sig.end,
         false,
         item.ext_llr,
+        collect_subthreshold,
         engine_live,
         &mut scratch.ctx_lower_buf,
         scratch.budget,
@@ -1543,10 +1638,8 @@ fn push_standalone_window_candidate(
         base_other,
         0,
         &mut scratch.custom_batch,
-    )? && pc.passes_phase1
-    {
-        scratch.candidates.push(pc.candidate);
-        scratch.charge_working_bytes(0)?;
+    )? {
+        record_ready_candidate(eval.plan, scratch, pc, &mut out_candidates)?;
     }
     Ok(())
 }
@@ -1605,6 +1698,60 @@ pub fn scan_text_with_signals(
     scan_text_with_signals_tracked(plan, scratch, text, profile, tracker, external_signals)
 }
 
+/// Scans a contiguous UTF-8 `text` buffer under [`ScanProfile`], collecting all validated
+/// candidates (including sub-threshold ones) for calibration diagnostics.
+pub fn scan_text_with_candidates(
+    plan: &DetectionPlan,
+    scratch: &mut DetectionScratch,
+    text: &str,
+    profile: ScanProfile,
+    custom_validator: Option<&dyn CustomValidator>,
+) -> Result<CandidateScanOutput, DetectError> {
+    scan_text_candidates_with_signals(plan, scratch, text, profile, custom_validator, &[])
+}
+
+/// Scans a contiguous UTF-8 `text` buffer under [`ScanProfile`] with [`AnalyzerBackend`]s,
+/// collecting all validated candidates (including sub-threshold ones) for calibration diagnostics.
+pub fn scan_text_candidates_with_analyzers(
+    plan: &DetectionPlan,
+    scratch: &mut DetectionScratch,
+    text: &str,
+    profile: ScanProfile,
+    custom_validator: Option<&dyn CustomValidator>,
+    analyzers: &[Arc<dyn AnalyzerBackend>],
+) -> Result<CandidateScanOutput, DetectError> {
+    scratch.ensure_plan(plan)?;
+    scratch.reset();
+
+    let tracker = FaultTracker::new(custom_validator);
+    let signals = run_analyzers_text(analyzers, text, &tracker);
+    scan_text_candidates_with_signals_tracked(plan, scratch, text, profile, tracker, &signals)
+}
+
+/// Scans a contiguous UTF-8 `text` buffer under [`ScanProfile`] with precomputed
+/// [`ExternalSpanSignal`]s, collecting all validated candidates for calibration diagnostics.
+pub fn scan_text_candidates_with_signals(
+    plan: &DetectionPlan,
+    scratch: &mut DetectionScratch,
+    text: &str,
+    profile: ScanProfile,
+    custom_validator: Option<&dyn CustomValidator>,
+    external_signals: &[ExternalSpanSignal],
+) -> Result<CandidateScanOutput, DetectError> {
+    scratch.ensure_plan(plan)?;
+    scratch.reset();
+
+    let tracker = FaultTracker::new(custom_validator);
+    scan_text_candidates_with_signals_tracked(
+        plan,
+        scratch,
+        text,
+        profile,
+        tracker,
+        external_signals,
+    )
+}
+
 fn scan_text_with_signals_tracked(
     plan: &DetectionPlan,
     scratch: &mut DetectionScratch,
@@ -1624,6 +1771,7 @@ fn scan_text_with_signals_tracked(
         profile,
         &tracker,
         external_signals,
+        None,
     )?;
 
     let winners = resolve_conflicts(&mut scratch.candidates, &mut scratch.accepted_spans, |id| {
@@ -1633,6 +1781,51 @@ fn scan_text_with_signals_tracked(
 
     Ok(ScanOutput {
         findings: materialize_findings(&plan.inner.inputs, winners),
+        plugin_faults: tracker.into_faults(),
+    })
+}
+
+fn scan_text_candidates_with_signals_tracked(
+    plan: &DetectionPlan,
+    scratch: &mut DetectionScratch,
+    text: &str,
+    profile: ScanProfile,
+    tracker: FaultTracker<'_>,
+    external_signals: &[ExternalSpanSignal],
+) -> Result<CandidateScanOutput, DetectError> {
+    let mut diag_candidates = Vec::new();
+    collect_window_text_candidates(
+        plan,
+        scratch,
+        text,
+        0,
+        0..text.len(),
+        true,
+        true,
+        profile,
+        &tracker,
+        external_signals,
+        Some(&mut diag_candidates),
+    )?;
+
+    let winners = resolve_conflicts(&mut scratch.candidates, &mut scratch.accepted_spans, |id| {
+        plan.detector_key(id).unwrap_or_default()
+    });
+    scratch.charge_working_bytes(
+        winners
+            .len()
+            .saturating_mul(size_of::<Candidate>())
+            .saturating_add(
+                diag_candidates
+                    .len()
+                    .saturating_mul(size_of::<CalibrationCandidate>()),
+            ),
+    )?;
+    sort_and_mark_survived_arbitration(&mut diag_candidates, &winners);
+
+    Ok(CandidateScanOutput {
+        findings: materialize_findings(&plan.inner.inputs, winners),
+        candidates: diag_candidates,
         plugin_faults: tracker.into_faults(),
     })
 }
@@ -1698,6 +1891,7 @@ impl RecordScanDriver for RustRecordDriver<'_> {
         field_idx: u32,
         field: RecordField<'_>,
         normalized_field: &NormalizedFieldName,
+        collect_subthreshold: bool,
         phase_bufs: &mut RecordPhaseBuffers,
     ) -> Result<(), DetectError> {
         let win_ctx = ScanWindowContext {
@@ -1762,6 +1956,7 @@ impl RecordScanDriver for RustRecordDriver<'_> {
                 &eval,
                 raw,
                 &mut active_signals,
+                collect_subthreshold,
                 engine_live,
                 self.ctx_lower_buf,
                 self.budget,
@@ -1786,6 +1981,7 @@ impl RecordScanDriver for RustRecordDriver<'_> {
                 item.sig.end,
                 false,
                 item.ext_llr,
+                collect_subthreshold,
                 engine_live,
                 self.ctx_lower_buf,
                 self.budget,
@@ -1923,6 +2119,62 @@ pub fn scan_record_with_signals(
     scan_record_with_signals_tracked(plan, scratch, fields, profile, tracker, external_signals)
 }
 
+/// Scans a slice of named [`RecordField`] values under [`ScanProfile`], collecting all
+/// validated candidates (including sub-threshold ones) for calibration diagnostics.
+pub fn scan_record_with_candidates(
+    plan: &DetectionPlan,
+    scratch: &mut DetectionScratch,
+    fields: &[RecordField<'_>],
+    profile: ScanProfile,
+    custom_validator: Option<&dyn CustomValidator>,
+) -> Result<CandidateScanOutput, DetectError> {
+    scan_record_candidates_with_signals(plan, scratch, fields, profile, custom_validator, &[])
+}
+
+/// Scans a slice of named [`RecordField`] values under [`ScanProfile`] with [`AnalyzerBackend`]s,
+/// collecting all validated candidates for calibration diagnostics.
+pub fn scan_record_candidates_with_analyzers(
+    plan: &DetectionPlan,
+    scratch: &mut DetectionScratch,
+    fields: &[RecordField<'_>],
+    profile: ScanProfile,
+    custom_validator: Option<&dyn CustomValidator>,
+    analyzers: &[Arc<dyn AnalyzerBackend>],
+) -> Result<CandidateScanOutput, DetectError> {
+    scratch.ensure_plan(plan)?;
+    scratch.reset();
+
+    let tracker = FaultTracker::new(custom_validator);
+    let signals = run_analyzers_record(analyzers, fields, &tracker);
+    scan_record_candidates_with_signals_tracked(
+        plan, scratch, fields, profile, tracker, &signals,
+    )
+}
+
+/// Scans a slice of named [`RecordField`] values under [`ScanProfile`] with precomputed
+/// [`ExternalSpanSignal`]s, collecting all validated candidates for calibration diagnostics.
+pub fn scan_record_candidates_with_signals(
+    plan: &DetectionPlan,
+    scratch: &mut DetectionScratch,
+    fields: &[RecordField<'_>],
+    profile: ScanProfile,
+    custom_validator: Option<&dyn CustomValidator>,
+    external_signals: &[ExternalSpanSignal],
+) -> Result<CandidateScanOutput, DetectError> {
+    scratch.ensure_plan(plan)?;
+    scratch.reset();
+
+    let tracker = FaultTracker::new(custom_validator);
+    scan_record_candidates_with_signals_tracked(
+        plan,
+        scratch,
+        fields,
+        profile,
+        tracker,
+        external_signals,
+    )
+}
+
 fn scan_record_with_signals_tracked(
     plan: &DetectionPlan,
     scratch: &mut DetectionScratch,
@@ -1953,11 +2205,54 @@ fn scan_record_with_signals_tracked(
         &mut scratch.phase_bufs,
         &mut scratch.candidates,
         &mut scratch.accepted_spans,
+        None,
         &mut driver,
     )?;
 
     Ok(ScanOutput {
         findings,
+        plugin_faults: tracker.into_faults(),
+    })
+}
+
+fn scan_record_candidates_with_signals_tracked(
+    plan: &DetectionPlan,
+    scratch: &mut DetectionScratch,
+    fields: &[RecordField<'_>],
+    profile: ScanProfile,
+    tracker: FaultTracker<'_>,
+    external_signals: &[ExternalSpanSignal],
+) -> Result<CandidateScanOutput, DetectError> {
+    let mut driver = RustRecordDriver {
+        plan,
+        engine_scratch: &mut scratch.engine_scratch,
+        external_scratches: &mut scratch.external_scratches,
+        ext_raw_buf: &mut scratch.ext_raw_buf,
+        merged_candidates: &mut scratch.merged_candidates,
+        ctx_lower_buf: &mut scratch.ctx_lower_buf,
+        custom_batch: &mut scratch.custom_batch,
+        budget: scratch.budget,
+        peak_bytes: &mut scratch.peak_bytes,
+        profile,
+        tracker: &tracker,
+        external_signals,
+    };
+
+    let mut diag_candidates = Vec::new();
+    let findings = run_two_phase_record_scan(
+        &plan.inner.inputs,
+        fields,
+        profile,
+        &mut scratch.phase_bufs,
+        &mut scratch.candidates,
+        &mut scratch.accepted_spans,
+        Some(&mut diag_candidates),
+        &mut driver,
+    )?;
+
+    Ok(CandidateScanOutput {
+        findings,
+        candidates: diag_candidates,
         plugin_faults: tracker.into_faults(),
     })
 }
@@ -2046,6 +2341,7 @@ pub fn scan_text_striped_with_analyzers(
             profile,
             &tracker,
             &signals,
+            None,
         )?;
         let flush_cutoff = (idx + 1 < window_count).then_some(window.core_end);
         let flushed = resolve_closed_components_before(
@@ -2163,6 +2459,7 @@ pub fn scan_window_candidates_with_analyzers(
         profile,
         &tracker,
         &signals,
+        None,
     )?;
 
     let window_start = window.window.window_start;

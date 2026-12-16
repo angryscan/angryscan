@@ -6,23 +6,25 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use ads_detect::{
-    DetectError, DetectionPlan, DetectionScratch, PlanOptions, RecordField, ScanProfile,
-    ScratchBudget, UserSigBoundary, UserSignature, scan_record_with_profile,
-    scan_text_with_profile,
+    CalibrationCandidate, DetectError, DetectionPlan, DetectionScratch, PlanOptions, RecordField,
+    ScanProfile, ScratchBudget, UserSigBoundary, UserSignature, scan_record_with_candidates,
+    scan_record_with_profile, scan_text_with_candidates, scan_text_with_profile,
 };
 use ads_mask::MaskConfig;
 use ads_pack::PackSourceKind;
 use ads_types::{DetectorId, Severity};
 pub use angryscan_detect::exports::*;
 use angryscan_detect::runtime::{
+    ADS_CANDIDATE_FLAG_PASSED_THRESHOLD, ADS_CANDIDATE_FLAG_SURVIVED_ARBITRATION,
     ADS_ERR_DETECTOR_NOT_FOUND, ADS_ERR_INVALID_STRUCT_SIZE, ADS_ERR_PACK_FORMAT,
     ADS_ERR_RESOURCE_LIMIT, ADS_ERR_UNSUPPORTED_DIALECT, ADS_FIELD_INDEX_NONE,
     ADS_PACK_SOURCE_BUILTIN, ADS_PACK_SOURCE_EXTERNAL, ADS_PROFILE_BALANCED,
     ADS_PROFILE_HIGH_RECALL, ADS_USER_SIG_BOUNDARY_SUBSTRING, ADS_USER_SIG_BOUNDARY_WHOLE_WORD,
-    ADS_USER_SIG_BOUNDARY_WORD_PREFIX, ADS_USER_SIG_CASE_INSENSITIVE, FfiError, ads_field_t,
-    ads_finding_view_t, ads_mask_config_t, ads_pack_entry_t, ads_pack_t, ads_plan_options_t,
-    ads_scan_options_t, ads_slice_t, ads_status_t, ads_user_signature_t, ffi_free_box, ffi_guard,
-    map_pack_error, read_input_utf8, write_bytes_out,
+    ADS_USER_SIG_BOUNDARY_WORD_PREFIX, ADS_USER_SIG_CASE_INSENSITIVE, FfiError,
+    ads_candidate_view_t, ads_field_t, ads_finding_view_t, ads_mask_config_t, ads_pack_entry_t,
+    ads_pack_t, ads_plan_options_t, ads_scan_options_t, ads_slice_t, ads_status_t,
+    ads_user_signature_t, ffi_free_box, ffi_guard, map_pack_error, read_input_utf8,
+    write_bytes_out,
 };
 
 /// Opaque compiled detection plan handle (`ads_plan_t`).
@@ -44,6 +46,13 @@ pub struct ads_scratch_t {
 #[allow(non_camel_case_types)]
 pub struct ads_findings_t {
     views: Vec<ads_finding_view_t>,
+}
+
+/// Opaque owned diagnostic calibration candidates vector handle (`ads_candidates_t`).
+#[derive(Debug)]
+#[allow(non_camel_case_types)]
+pub struct ads_candidates_t {
+    views: Vec<ads_candidate_view_t>,
 }
 
 fn map_detect_error(err: &DetectError) -> FfiError {
@@ -75,6 +84,34 @@ fn materialize_views(findings: &[ads_detect::Finding]) -> Vec<ads_finding_view_t
             end: f.end,
             confidence_bp: f.confidence_bp,
             _reserved: 0,
+        })
+        .collect()
+}
+
+fn materialize_candidate_views(candidates: &[CalibrationCandidate]) -> Vec<ads_candidate_view_t> {
+    candidates
+        .iter()
+        .map(|c| {
+            let mut candidate_flags = 0u32;
+            if c.passed_threshold {
+                candidate_flags |= ADS_CANDIDATE_FLAG_PASSED_THRESHOLD;
+            }
+            if c.survived_arbitration {
+                candidate_flags |= ADS_CANDIDATE_FLAG_SURVIVED_ARBITRATION;
+            }
+            ads_candidate_view_t {
+                detector_id: c.detector_id.as_u16(),
+                severity: c.severity.as_u16(),
+                confidence_bp: c.confidence_bp,
+                _reserved0: 0,
+                field_index: c.field_index.unwrap_or(ADS_FIELD_INDEX_NONE),
+                flags: c.flags.bits(),
+                validator_strength: c.validator_strength.as_u32(),
+                candidate_flags,
+                start: c.start,
+                end: c.end,
+                raw_logit: c.raw_logit,
+            }
         })
         .collect()
 }
@@ -622,21 +659,10 @@ pub unsafe extern "C" fn ads_scan_text_ex(
 }
 
 #[allow(unsafe_code)]
-unsafe fn scan_record_impl(
-    plan: *const ads_plan_t,
-    scratch: *mut ads_scratch_t,
+unsafe fn parse_record_fields<'a>(
     fields: *const ads_field_t,
     num_fields: usize,
-    options: *const ads_scan_options_t,
-    out_findings: *mut *mut ads_findings_t,
-) -> Result<(), FfiError> {
-    if plan.is_null() || scratch.is_null() || out_findings.is_null() {
-        return Err(FfiError::invalid_arg(
-            "plan, scratch, or out_findings pointer is null",
-        ));
-    }
-    // SAFETY: Caller guarantees `options` validity when non-null.
-    let profile = unsafe { parse_scan_options(options)? };
+) -> Result<Vec<RecordField<'a>>, FfiError> {
     let field_slice: &[ads_field_t] = if fields.is_null() {
         if num_fields == 0 {
             &[]
@@ -667,6 +693,27 @@ unsafe fn scan_record_impl(
         };
         rec_fields.push(RecordField { name, value });
     }
+    Ok(rec_fields)
+}
+
+#[allow(unsafe_code)]
+unsafe fn scan_record_impl(
+    plan: *const ads_plan_t,
+    scratch: *mut ads_scratch_t,
+    fields: *const ads_field_t,
+    num_fields: usize,
+    options: *const ads_scan_options_t,
+    out_findings: *mut *mut ads_findings_t,
+) -> Result<(), FfiError> {
+    if plan.is_null() || scratch.is_null() || out_findings.is_null() {
+        return Err(FfiError::invalid_arg(
+            "plan, scratch, or out_findings pointer is null",
+        ));
+    }
+    // SAFETY: Caller guarantees `options` validity when non-null.
+    let profile = unsafe { parse_scan_options(options)? };
+    // SAFETY: Caller guarantees `fields` validity for `num_fields` entries.
+    let rec_fields = unsafe { parse_record_fields(fields, num_fields)? };
 
     // SAFETY: `plan` checked non-null.
     let plan_ref = unsafe { &*plan };
@@ -780,9 +827,169 @@ pub unsafe extern "C" fn ads_findings_free(findings: *mut ads_findings_t) {
     unsafe { ffi_free_box(findings) };
 }
 
+/// Scans a UTF-8 text buffer and collects all validated calibration candidates (including sub-threshold).
+#[unsafe(no_mangle)]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn ads_scan_text_candidates(
+    plan: *const ads_plan_t,
+    scratch: *mut ads_scratch_t,
+    text: *const u8,
+    text_len: usize,
+    options: *const ads_scan_options_t,
+    out_candidates: *mut *mut ads_candidates_t,
+) -> ads_status_t {
+    if !out_candidates.is_null() {
+        // SAFETY: `out_candidates` checked non-null; null on error per C-ABI contract.
+        unsafe {
+            *out_candidates = std::ptr::null_mut();
+        }
+    }
+    ffi_guard(|| {
+        if plan.is_null() || scratch.is_null() || out_candidates.is_null() {
+            return Err(FfiError::invalid_arg(
+                "plan, scratch, or out_candidates pointer is null",
+            ));
+        }
+        // SAFETY: Caller guarantees `options` validity when non-null.
+        let profile = unsafe { parse_scan_options(options)? };
+        // SAFETY: Caller guarantees `text` validity for `text_len` bytes.
+        let text_str = unsafe { read_input_utf8(text, text_len, "text")? };
+        // SAFETY: `plan` checked non-null.
+        let plan_ref = unsafe { &*plan };
+        // SAFETY: `scratch` checked non-null and not aliased.
+        let scratch_ref = unsafe { &mut *scratch };
+        let output = scan_text_with_candidates(
+            &plan_ref.inner,
+            &mut scratch_ref.inner,
+            text_str,
+            profile,
+            None,
+        )
+        .map_err(|e| map_detect_error(&e))?;
+        let views = materialize_candidate_views(&output.candidates);
+        let boxed = Box::new(ads_candidates_t { views });
+        // SAFETY: `out_candidates` checked non-null.
+        unsafe {
+            *out_candidates = Box::into_raw(boxed);
+        }
+        Ok(())
+    })
+}
+
+/// Scans named record fields and collects all validated calibration candidates (including sub-threshold).
+#[unsafe(no_mangle)]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn ads_scan_record_candidates(
+    plan: *const ads_plan_t,
+    scratch: *mut ads_scratch_t,
+    fields: *const ads_field_t,
+    num_fields: usize,
+    options: *const ads_scan_options_t,
+    out_candidates: *mut *mut ads_candidates_t,
+) -> ads_status_t {
+    if !out_candidates.is_null() {
+        // SAFETY: `out_candidates` checked non-null; null on error per C-ABI contract.
+        unsafe {
+            *out_candidates = std::ptr::null_mut();
+        }
+    }
+    ffi_guard(|| {
+        if plan.is_null() || scratch.is_null() || out_candidates.is_null() {
+            return Err(FfiError::invalid_arg(
+                "plan, scratch, or out_candidates pointer is null",
+            ));
+        }
+        // SAFETY: Caller guarantees `options` validity when non-null.
+        let profile = unsafe { parse_scan_options(options)? };
+        // SAFETY: Caller guarantees `fields` validity for `num_fields` entries.
+        let rec_fields = unsafe { parse_record_fields(fields, num_fields)? };
+        // SAFETY: `plan` checked non-null.
+        let plan_ref = unsafe { &*plan };
+        // SAFETY: `scratch` checked non-null and not aliased.
+        let scratch_ref = unsafe { &mut *scratch };
+        let output = scan_record_with_candidates(
+            &plan_ref.inner,
+            &mut scratch_ref.inner,
+            &rec_fields,
+            profile,
+            None,
+        )
+        .map_err(|e| map_detect_error(&e))?;
+        let views = materialize_candidate_views(&output.candidates);
+        let boxed = Box::new(ads_candidates_t { views });
+        // SAFETY: `out_candidates` checked non-null.
+        unsafe {
+            *out_candidates = Box::into_raw(boxed);
+        }
+        Ok(())
+    })
+}
+
+/// Returns the number of candidates in `candidates` (or `0` if `NULL`).
+#[unsafe(no_mangle)]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn ads_candidates_len(candidates: *const ads_candidates_t) -> usize {
+    if candidates.is_null() {
+        return 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `candidates` checked non-null and expected to come from `ads_scan_*_candidates`.
+        let candidates_ref = unsafe { &*candidates };
+        candidates_ref.views.len()
+    }))
+    .unwrap_or(0)
+}
+
+/// Copies the `ads_candidate_view_t` at `index` into `out_view`.
+#[unsafe(no_mangle)]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn ads_candidates_get(
+    candidates: *const ads_candidates_t,
+    index: usize,
+    out_view: *mut ads_candidate_view_t,
+) -> ads_status_t {
+    ffi_guard(|| {
+        if candidates.is_null() || out_view.is_null() {
+            return Err(FfiError::invalid_arg(
+                "candidates or out_view pointer is null",
+            ));
+        }
+        // SAFETY: `candidates` checked non-null.
+        let candidates_ref = unsafe { &*candidates };
+        let view = candidates_ref.views.get(index).copied().ok_or_else(|| {
+            FfiError::invalid_arg(format!(
+                "candidate index {index} out of bounds (len = {})",
+                candidates_ref.views.len()
+            ))
+        })?;
+        // SAFETY: `out_view` checked non-null.
+        unsafe {
+            *out_view = view;
+        }
+        Ok(())
+    })
+}
+
+/// Frees an `ads_candidates_t` handle (no-op on `NULL`).
+#[unsafe(no_mangle)]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn ads_candidates_free(candidates: *mut ads_candidates_t) {
+    // SAFETY: Caller passes null or a pointer returned by `ads_scan_*_candidates`.
+    unsafe { ffi_free_box(candidates) };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn c_abi_view_struct_sizes_match_spec() {
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(std::mem::size_of::<ads_finding_view_t>(), 40);
+            assert_eq!(std::mem::size_of::<ads_candidate_view_t>(), 48);
+        }
+    }
 
     #[test]
     fn map_detect_error_maps_unsupported_capability_to_unsupported_dialect() {

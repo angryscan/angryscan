@@ -49,6 +49,7 @@ typedef struct ads_pack_t ads_pack_t;
 typedef struct ads_plan_t ads_plan_t;
 typedef struct ads_scratch_t ads_scratch_t;
 typedef struct ads_findings_t ads_findings_t;
+typedef struct ads_candidates_t ads_candidates_t;
 
 typedef struct ads_pubkey_t {
     uint8_t bytes[32];
@@ -115,6 +116,8 @@ enum {
 #define ADS_FIELD_INDEX_NONE UINT32_MAX
 #define ADS_REFINE_TRIM_WRAPPER (1u << 0)
 #define ADS_SCRATCH_MIN_BYTES ((size_t)4096u)
+#define ADS_CANDIDATE_FLAG_PASSED_THRESHOLD (1u << 0)
+#define ADS_CANDIDATE_FLAG_SURVIVED_ARBITRATION (1u << 1)
 
 enum {
     ADS_TRUST_REPLACE_BUILTIN = 0,
@@ -196,6 +199,20 @@ typedef struct ads_finding_view_t {
     uint16_t confidence_bp;
     uint16_t _reserved;
 } ads_finding_view_t;
+
+typedef struct ads_candidate_view_t {
+    uint16_t detector_id;
+    uint16_t severity;
+    uint16_t confidence_bp;
+    uint16_t _reserved0;
+    uint32_t field_index;
+    uint32_t flags;
+    uint32_t validator_strength;
+    uint32_t candidate_flags;
+    size_t start;
+    size_t end;
+    double raw_logit;
+} ads_candidate_view_t;
 
 typedef struct ads_field_t {
     const uint8_t* name;
@@ -360,6 +377,27 @@ ads_status_t ads_findings_get(
     size_t idx,
     ads_finding_view_t* out_view);
 void ads_findings_free(ads_findings_t* findings);
+
+ads_status_t ads_scan_text_candidates(
+    const ads_plan_t* plan,
+    ads_scratch_t* scratch,
+    const uint8_t* text,
+    size_t text_len,
+    const ads_scan_options_t* options,
+    ads_candidates_t** out_candidates);
+ads_status_t ads_scan_record_candidates(
+    const ads_plan_t* plan,
+    ads_scratch_t* scratch,
+    const ads_field_t* fields,
+    size_t num_fields,
+    const ads_scan_options_t* options,
+    ads_candidates_t** out_candidates);
+size_t ads_candidates_len(const ads_candidates_t* candidates);
+ads_status_t ads_candidates_get(
+    const ads_candidates_t* candidates,
+    size_t index,
+    ads_candidate_view_t* out_view);
+void ads_candidates_free(ads_candidates_t* candidates);
 
 #ifdef ADS_FFI_TEST_HOOKS
 ads_status_t ads_test_trigger_panic(void);

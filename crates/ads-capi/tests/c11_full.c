@@ -6,6 +6,7 @@
 
 #include "angryscan.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -170,9 +171,9 @@ static void* worker_thread_posix(void* raw) {
 #endif
 
 int main(int argc, char** argv) {
-    if (argc != 6) {
+    if (argc != 7) {
         fprintf(stderr,
-                "usage: %s <fixture.adspack> <fixture.pub> <m1_ru.adspack> <m1_us.adspack> <m1.pub>\n",
+                "usage: %s <fixture.adspack> <fixture.pub> <m1_ru.adspack> <m1_us.adspack> <m1.pub> <m2_calib.adspack>\n",
                 argv[0]);
         return 2;
     }
@@ -181,12 +182,17 @@ int main(int argc, char** argv) {
     const char* m1_ru_path = argv[3];
     const char* m1_us_path = argv[4];
     const char* m1_pub_path = argv[5];
+    const char* m2_calib_path = argv[6];
 
     CHECK(ads_abi_version() == 1u);
+    CHECK(sizeof(size_t) != 8 || sizeof(ads_finding_view_t) == 40);
+    CHECK(sizeof(size_t) != 8 || sizeof(ads_candidate_view_t) == 48);
     CHECK(ads_findings_len(NULL) == 0);
+    CHECK(ads_candidates_len(NULL) == 0);
     ads_plan_free(NULL);
     ads_scratch_free(NULL);
     ads_findings_free(NULL);
+    ads_candidates_free(NULL);
 
     ads_pubkey_t valid_pk;
     CHECK(load_pubkey_hex_file(pub_path, &valid_pk));
@@ -730,6 +736,163 @@ int main(int argc, char** argv) {
 
     ads_scratch_free(mscratch);
     ads_plan_free(mplan);
+
+    /* M2.5f sub-threshold CalibrationCandidate C-ABI checks */
+    ads_pack_t* calib_pack = NULL;
+    CHECK(ads_pack_load_file(m2_calib_path, &m1_pk, 1, ADS_TRUST_REPLACE_BUILTIN, &calib_pack) ==
+          ADS_OK);
+    ads_pack_entry_t calib_entries[1] = {
+        {calib_pack, ADS_PACK_SOURCE_EXTERNAL, 0},
+    };
+    ads_plan_options_t calib_opts;
+    memset(&calib_opts, 0, sizeof(calib_opts));
+    calib_opts.struct_size = sizeof(calib_opts);
+    calib_opts.user_signatures = &sigs[0];
+    calib_opts.num_user_signatures = 1;
+
+    ads_plan_t* cplan = NULL;
+    CHECK(ads_plan_new_multi(calib_entries, 1, &calib_opts, &cplan) == ADS_OK);
+    ads_pack_free(calib_pack);
+
+    uint16_t c_inn_id = 0xFFFFu;
+    uint16_t c_snils_id = 0xFFFFu;
+    uint16_t c_peer_id = 0xFFFFu;
+    uint16_t c_user_id = 0xFFFFu;
+    CHECK(ads_plan_find_detector(cplan, (const uint8_t*)"ru.inn.12", 9, &c_inn_id) == ADS_OK);
+    CHECK(ads_plan_find_detector(cplan, (const uint8_t*)"ru.snils", 8, &c_snils_id) == ADS_OK);
+    CHECK(ads_plan_find_detector(cplan, (const uint8_t*)"ru.snils_peer", 13, &c_peer_id) ==
+          ADS_OK);
+    CHECK(ads_plan_find_detector(cplan, (const uint8_t*)"user.project_codename", 21, &c_user_id) ==
+          ADS_OK);
+
+    ads_scratch_t* cscratch = NULL;
+    CHECK(ads_scratch_new(cplan, 0, &cscratch) == ADS_OK);
+
+    const char* c_text = "ProjectAurora 112-233-445 95 112-233-445 00";
+    ads_candidates_t* tc = (ads_candidates_t*)(uintptr_t)0x1;
+
+    /* Error paths zero out *out_candidates when non-NULL */
+    bad_scan_opts.struct_size = sizeof(bad_scan_opts) - 1;
+    bad_scan_opts.flags = 0;
+    bad_scan_opts.profile = ADS_PROFILE_BALANCED;
+    CHECK(ads_scan_text_candidates(cplan, cscratch, (const uint8_t*)c_text, strlen(c_text),
+                                   &bad_scan_opts, &tc) == ADS_ERR_INVALID_STRUCT_SIZE);
+    CHECK(tc == NULL);
+
+    tc = (ads_candidates_t*)(uintptr_t)0x1;
+    bad_scan_opts.struct_size = sizeof(bad_scan_opts);
+    bad_scan_opts.flags = 1u;
+    CHECK(ads_scan_text_candidates(cplan, cscratch, (const uint8_t*)c_text, strlen(c_text),
+                                   &bad_scan_opts, &tc) == ADS_ERR_INVALID_ARGUMENT);
+    CHECK(tc == NULL);
+
+    /* Text scan with options = NULL (Balanced default) + UserSignature */
+    CHECK(ads_scan_text_candidates(cplan, cscratch, (const uint8_t*)c_text, strlen(c_text), NULL,
+                                   &tc) == ADS_OK);
+    CHECK(tc != NULL);
+    CHECK(ads_candidates_len(tc) == 2);
+
+    ads_candidate_view_t cv0;
+    ads_candidate_view_t cv1;
+    CHECK(ads_candidates_get(tc, 0, &cv0) == ADS_OK);
+    CHECK(ads_candidates_get(tc, 1, &cv1) == ADS_OK);
+    CHECK(ads_candidates_get(tc, 2, &cv0) == ADS_ERR_INVALID_ARGUMENT);
+    CHECK(ads_candidates_get(NULL, 0, &cv0) == ADS_ERR_INVALID_ARGUMENT);
+    CHECK(ads_candidates_get(tc, 0, NULL) == ADS_ERR_INVALID_ARGUMENT);
+
+    /* Deterministic order: ProjectAurora (0..13) then valid SNILS (14..28) */
+    CHECK(cv0.detector_id == c_user_id);
+    CHECK(cv0.field_index == ADS_FIELD_INDEX_NONE);
+    CHECK(cv0.start == 0 && cv0.end == 13);
+    CHECK(cv0.confidence_bp == 10000);
+    CHECK(fabs(cv0.raw_logit - 20.0) < 1e-12);
+    CHECK(cv0.candidate_flags ==
+          (ADS_CANDIDATE_FLAG_PASSED_THRESHOLD | ADS_CANDIDATE_FLAG_SURVIVED_ARBITRATION));
+
+    CHECK(cv1.detector_id == c_snils_id);
+    CHECK(cv1.field_index == ADS_FIELD_INDEX_NONE);
+    CHECK(cv1.start == 14 && cv1.end == 28);
+    CHECK(cv1.validator_strength == ADS_STRENGTH_CHECKSUM_CRYPTO);
+    CHECK(fabs(cv1.raw_logit - (-2.0)) < 1e-12);
+    CHECK(cv1.candidate_flags == 0);
+    ads_candidates_free(tc);
+    tc = NULL;
+
+    /* Text scan with explicit ADS_PROFILE_BALANCED matches options = NULL */
+    CHECK(ads_scan_text_candidates(cplan, cscratch, (const uint8_t*)c_text, strlen(c_text),
+                                   &balanced_opts, &tc) == ADS_OK);
+    CHECK(ads_candidates_len(tc) == 2);
+    ads_candidates_free(tc);
+    tc = NULL;
+
+    /* Record scan: sub-threshold valid SNILS with peer_detector_weights + invalid SNILS + Confirmed_1 isolation */
+    const char* c_rec0 = "112-233-445 95 and 112-233-445 00";
+    const char* c_rec1 = "SNILSPEER-1234";
+    const char* c_rec2 = "500100732259";
+    ads_field_t calib_fields[3] = {
+        {(const uint8_t*)"notes", 5, (const uint8_t*)c_rec0, strlen(c_rec0)},
+        {(const uint8_t*)"col1", 4, (const uint8_t*)c_rec1, strlen(c_rec1)},
+        {(const uint8_t*)"inn", 3, (const uint8_t*)c_rec2, strlen(c_rec2)},
+    };
+    ads_candidates_t* rc = NULL;
+    CHECK(ads_scan_record_candidates(cplan, cscratch, calib_fields, 3, &balanced_opts, &rc) ==
+          ADS_OK);
+    CHECK(ads_candidates_len(rc) == 3);
+
+    ads_candidate_view_t rcv0;
+    ads_candidate_view_t rcv1;
+    ads_candidate_view_t rcv2;
+    CHECK(ads_candidates_get(rc, 0, &rcv0) == ADS_OK);
+    CHECK(ads_candidates_get(rc, 1, &rcv1) == ADS_OK);
+    CHECK(ads_candidates_get(rc, 2, &rcv2) == ADS_OK);
+    CHECK(ads_candidates_get(rc, 3, &rcv0) == ADS_ERR_INVALID_ARGUMENT);
+
+    /* Field 0: valid SNILS gets Phase-2 +1.25 boost from ru.inn.12 (-2.0 + 1.25 = -0.75), still sub-threshold; invalid SNILS filtered */
+    CHECK(rcv0.detector_id == c_snils_id);
+    CHECK(rcv0.field_index == 0);
+    CHECK(rcv0.start == 0 && rcv0.end == 14);
+    CHECK(rcv0.validator_strength == ADS_STRENGTH_CHECKSUM_CRYPTO);
+    CHECK(fabs(rcv0.raw_logit - (-0.75)) < 1e-12);
+    CHECK(rcv0.confidence_bp == 3208);
+    CHECK(rcv0.candidate_flags == 0);
+
+    /* Field 1: ru.snils_peer gets NO Phase-2 boost from sub-threshold SNILS -> stays at -1.5, candidate_flags == 0 */
+    CHECK(rcv1.detector_id == c_peer_id);
+    CHECK(rcv1.field_index == 1);
+    CHECK(fabs(rcv1.raw_logit - (-1.5)) < 1e-12);
+    CHECK(rcv1.candidate_flags == 0);
+
+    /* Field 2: ru.inn.12 confirmed -> raw_logit == 1.0, passed & survived */
+    CHECK(rcv2.detector_id == c_inn_id);
+    CHECK(rcv2.field_index == 2);
+    CHECK(fabs(rcv2.raw_logit - 1.0) < 1e-12);
+    CHECK(rcv2.candidate_flags ==
+          (ADS_CANDIDATE_FLAG_PASSED_THRESHOLD | ADS_CANDIDATE_FLAG_SURVIVED_ARBITRATION));
+
+    ads_candidates_free(rc);
+
+    /* 4096 B ScratchBudget overflow with ads_scan_text_candidates -> ADS_ERR_RESOURCE_LIMIT + NULL out */
+    ads_scratch_t* cmin_scratch = NULL;
+    CHECK(ads_scratch_new(cplan, ADS_SCRATCH_MIN_BYTES, &cmin_scratch) == ADS_OK);
+    const char* c_dense_tok = "ProjectAurora ";
+    size_t c_dense_tok_len = strlen(c_dense_tok);
+    size_t c_dense_rep = 300;
+    char* c_dense = (char*)malloc(c_dense_rep * c_dense_tok_len + 1);
+    CHECK(c_dense != NULL);
+    for (size_t i = 0; i < c_dense_rep; i++) {
+        memcpy(c_dense + i * c_dense_tok_len, c_dense_tok, c_dense_tok_len);
+    }
+    c_dense[c_dense_rep * c_dense_tok_len] = '\0';
+    tc = (ads_candidates_t*)(uintptr_t)0x1;
+    CHECK(ads_scan_text_candidates(cplan, cmin_scratch, (const uint8_t*)c_dense,
+                                   c_dense_rep * c_dense_tok_len, NULL,
+                                   &tc) == ADS_ERR_RESOURCE_LIMIT);
+    CHECK(tc == NULL);
+    free(c_dense);
+    ads_scratch_free(cmin_scratch);
+
+    ads_scratch_free(cscratch);
+    ads_plan_free(cplan);
 
     return 0;
 }

@@ -246,7 +246,141 @@ fn build_us_payload(
     .unwrap()
 }
 
-fn write_m1_multi_packs(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+#[allow(clippy::too_many_lines)]
+fn build_m2_calib_payload(
+    dicts: &ciborium::Value,
+    locales: &ciborium::Value,
+    mask: &ciborium::Value,
+    word_boundary: &ciborium::Value,
+) -> ciborium::Value {
+    let digit_boundary =
+        ciborium::Value::serialized(&BoundaryRule::symmetric(BoundarySpec::Digit)).unwrap();
+    let inn_validators = ciborium::Value::serialized(&vec![
+        ValidatorSpec::NotDegenerate,
+        ValidatorSpec::WeightedMod {
+            weights: vec![7, 2, 4, 10, 3, 5, 9, 4, 6, 8, 0, 0],
+            modulus: 11,
+            secondary_mod: Some(10),
+            check_digit_index: 10,
+            check_len: 1,
+            fallback_weights: None,
+            fallback_trigger: None,
+            char_map: WeightedCharMap::Digits,
+            check_alphabet: None,
+        },
+        ValidatorSpec::WeightedMod {
+            weights: vec![3, 7, 2, 4, 10, 3, 5, 9, 4, 6, 8, 0],
+            modulus: 11,
+            secondary_mod: Some(10),
+            check_digit_index: 11,
+            check_len: 1,
+            fallback_weights: None,
+            fallback_trigger: None,
+            char_map: WeightedCharMap::Digits,
+            check_alphabet: None,
+        },
+    ])
+    .unwrap();
+    let snils_validators = ciborium::Value::serialized(&vec![
+        ValidatorSpec::NotDegenerate,
+        ValidatorSpec::WeightedMod {
+            weights: vec![9, 8, 7, 6, 5, 4, 3, 2, 1],
+            modulus: 101,
+            secondary_mod: Some(100),
+            check_digit_index: 9,
+            check_len: 2,
+            fallback_weights: None,
+            fallback_trigger: None,
+            char_map: WeightedCharMap::Digits,
+            check_alphabet: None,
+        },
+    ])
+    .unwrap();
+
+    cbor!({
+        "pack_id" => "ads.calib.c11",
+        "pack_version" => "1.0.0",
+        "min_engine_abi" => 1u64,
+        "detectors" => [
+            {
+                "key" => "ru.inn.12",
+                "version" => "2.0.0",
+                "severity" => "high",
+                "category" => "pii",
+                "jurisdiction" => "ru",
+                "pattern" => r"\d{12}",
+                "capabilities_required" => [],
+                "boundary" => digit_boundary,
+                "normalizer" => "DigitsOnly",
+                "normalizer_version" => 1u64,
+                "validators" => inn_validators,
+                "scoring" => {
+                    "prior" => -3.0,
+                    "report_threshold" => 0.7,
+                    "pattern_llr" => -0.5,
+                    "field_weights" => { "inn" => 4.5 },
+                    "context_weights" => {},
+                    "left_ctx" => 48,
+                    "right_ctx" => 48
+                },
+                "mask_default" => mask.clone()
+            },
+            {
+                "key" => "ru.snils",
+                "version" => "1.0.0",
+                "severity" => "high",
+                "category" => "pii",
+                "jurisdiction" => "ru",
+                "pattern" => r"\d{3}-\d{3}-\d{3} \d{2}",
+                "capabilities_required" => [],
+                "boundary" => digit_boundary,
+                "normalizer" => "DigitsOnly",
+                "normalizer_version" => 1u64,
+                "validators" => snils_validators,
+                "scoring" => {
+                    "prior" => -2.5,
+                    "report_threshold" => 0.7,
+                    "pattern_llr" => 0.5,
+                    "field_weights" => {},
+                    "context_weights" => {},
+                    "peer_detector_weights" => { "ru.inn.12" => 1.25 },
+                    "left_ctx" => 16,
+                    "right_ctx" => 16
+                },
+                "mask_default" => mask.clone()
+            },
+            {
+                "key" => "ru.snils_peer",
+                "version" => "1.0.0",
+                "severity" => "medium",
+                "category" => "pii",
+                "jurisdiction" => "ru",
+                "pattern" => r"SNILSPEER-[0-9]{4}",
+                "capabilities_required" => [],
+                "boundary" => word_boundary.clone(),
+                "normalizer" => "Raw",
+                "normalizer_version" => 1u64,
+                "validators" => [],
+                "scoring" => {
+                    "prior" => -2.0,
+                    "report_threshold" => 0.7,
+                    "pattern_llr" => 0.5,
+                    "field_weights" => {},
+                    "context_weights" => {},
+                    "peer_detector_weights" => { "ru.snils" => 5.0 },
+                    "left_ctx" => 0,
+                    "right_ctx" => 0
+                },
+                "mask_default" => mask.clone()
+            }
+        ],
+        "dictionaries" => dicts.clone(),
+        "locales" => locales.clone()
+    })
+    .unwrap()
+}
+
+fn write_m1_multi_packs(dir: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
     let sk = SigningKey::from_bytes(&[77u8; 32]);
     let mut vk_hex = String::with_capacity(64);
     for b in sk.verifying_key().as_bytes() {
@@ -276,7 +410,12 @@ fn write_m1_multi_packs(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
     let us_path = dir.join("m1_us.adspack");
     std::fs::write(&us_path, build_signed_cbor_pack(&sk, &us_payload)).expect("write m1_us pack");
 
-    (ru_path, us_path, pub_path)
+    let calib_payload = build_m2_calib_payload(&dicts, &locales, &mask, &word_boundary);
+    let calib_path = dir.join("m2_calib.adspack");
+    std::fs::write(&calib_path, build_signed_cbor_pack(&sk, &calib_payload))
+        .expect("write m2_calib pack");
+
+    (ru_path, us_path, pub_path, calib_path)
 }
 
 #[test]
@@ -321,7 +460,7 @@ fn c11_full_integration() {
         String::from_utf8_lossy(&compile_out.stderr)
     );
 
-    let (m1_ru, m1_us, m1_pub) = write_m1_multi_packs(tmp.path());
+    let (m1_ru, m1_us, m1_pub, m2_calib) = write_m1_multi_packs(tmp.path());
     let fixtures = root.join("crates/ads-capi-detect/tests/fixtures");
     let run_out = Command::new(&exe_path)
         .arg(fixtures.join("fixture.adspack"))
@@ -329,6 +468,7 @@ fn c11_full_integration() {
         .arg(&m1_ru)
         .arg(&m1_us)
         .arg(&m1_pub)
+        .arg(&m2_calib)
         .output()
         .expect("run c11_full binary");
     assert!(

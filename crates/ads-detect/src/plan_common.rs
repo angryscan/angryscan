@@ -18,7 +18,8 @@ use ads_validate::{
 };
 
 use crate::contracts::{
-    CompiledUserRegex, Finding, PlanOptions, RecordField, ScanProfile, UserRegexRule, UserSignature,
+    CalibrationCandidate, CompiledUserRegex, Finding, PlanOptions, RecordField, ScanProfile,
+    USER_RULE_RAW_LOGIT, UserRegexRule, UserSignature,
 };
 use crate::error::{DetectError, ScratchBudget};
 use crate::resolver::{Candidate, resolve_conflicts};
@@ -551,6 +552,8 @@ pub(crate) enum FlatPendingNode {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PendingCustomCandidate {
     pub(crate) candidate: Candidate,
+    pub(crate) logit_base: f64,
+    pub(crate) passes_phase1: bool,
     pub(crate) phase_candidate_idx: usize,
     pub(crate) local_max_strength: ValidatorStrength,
     pub(crate) local_saw_unknown: bool,
@@ -859,6 +862,8 @@ pub(crate) fn pre_evaluate_or_defer_chain(
     normalized: &[u8],
     dictionaries: Option<&dyn DictionaryProvider>,
     candidate: Candidate,
+    logit_base: f64,
+    passes_phase1: bool,
     phase_candidate_idx: usize,
     custom_batch: &mut CustomBatchScratch,
 ) -> ChainEvalOutcome {
@@ -920,6 +925,8 @@ pub(crate) fn pre_evaluate_or_defer_chain(
         .pending_candidates
         .push(PendingCustomCandidate {
             candidate,
+            logit_base,
+            passes_phase1,
             phase_candidate_idx,
             local_max_strength,
             local_saw_unknown,
@@ -1233,12 +1240,68 @@ pub(crate) fn bill_bytes(
     Ok(())
 }
 
+pub(crate) fn sort_and_mark_survived_arbitration(
+    diag_slice: &mut [CalibrationCandidate],
+    winners: &[Candidate],
+) {
+    diag_slice.sort_by(|a, b| {
+        a.field_index
+            .cmp(&b.field_index)
+            .then_with(|| a.start.cmp(&b.start))
+            .then_with(|| a.end.cmp(&b.end))
+            .then_with(|| a.detector_id.cmp(&b.detector_id))
+            .then_with(|| b.passed_threshold.cmp(&a.passed_threshold))
+            .then_with(|| b.raw_logit.total_cmp(&a.raw_logit))
+    });
+    let mut d_idx = 0usize;
+    let mut w_idx = 0usize;
+    while d_idx < diag_slice.len() && w_idx < winners.len() {
+        if !diag_slice[d_idx].passed_threshold {
+            d_idx += 1;
+            continue;
+        }
+        let d = &diag_slice[d_idx];
+        let w = &winners[w_idx];
+        let key_d = (d.field_index, d.start, d.end, d.detector_id);
+        let key_w = (w.field_index, w.start, w.end, w.detector_id);
+        match key_d.cmp(&key_w) {
+            std::cmp::Ordering::Less => d_idx += 1,
+            std::cmp::Ordering::Greater => w_idx += 1,
+            std::cmp::Ordering::Equal => {
+                diag_slice[d_idx].survived_arbitration = true;
+                d_idx += 1;
+                w_idx += 1;
+            }
+        }
+    }
+}
+
+pub(crate) fn calibration_candidates_bytes(
+    out_candidates: &Option<&mut Vec<CalibrationCandidate>>,
+) -> usize {
+    out_candidates.as_ref().map_or(0, |v| {
+        v.len().saturating_mul(size_of::<CalibrationCandidate>())
+    })
+}
+
+pub(crate) fn phase_candidate_raw_logit(
+    inputs: &ResolvedPlanInputs,
+    pc: &PhaseCandidate,
+) -> f64 {
+    if pc.candidate.detector_id.as_usize() < inputs.detectors.len() {
+        pc.logit_base
+    } else {
+        USER_RULE_RAW_LOGIT
+    }
+}
+
 pub(crate) trait RecordScanDriver {
     fn collect_field(
         &mut self,
         field_idx: u32,
         field: RecordField<'_>,
         normalized_field: &NormalizedFieldName,
+        collect_subthreshold: bool,
         phase_bufs: &mut RecordPhaseBuffers,
     ) -> Result<(), DetectError>;
 
@@ -1258,14 +1321,89 @@ pub(crate) trait RecordScanDriver {
     ) -> Result<(), DetectError>;
 }
 
+#[allow(clippy::too_many_arguments)]
+fn resolve_single_pass_field_candidates<D: RecordScanDriver>(
+    inputs: &ResolvedPlanInputs,
+    phase_bufs: &mut RecordPhaseBuffers,
+    candidates_buf: &mut Vec<Candidate>,
+    accepted_spans: &mut Vec<(usize, usize)>,
+    out_candidates: &mut Option<&mut Vec<CalibrationCandidate>>,
+    all_findings: &mut Vec<Finding>,
+    driver: &mut D,
+    range: Option<Range<usize>>,
+) -> Result<(), DetectError> {
+    let field_diag_start = out_candidates.as_ref().map_or(0, |v| v.len());
+    candidates_buf.clear();
+    let push_pc = |pc: PhaseCandidate,
+                   candidates_buf: &mut Vec<Candidate>,
+                   out_cands: &mut Option<&mut Vec<CalibrationCandidate>>| {
+        if pc.rejected {
+            return;
+        }
+        if let Some(diag) = out_cands.as_deref_mut() {
+            diag.push(CalibrationCandidate {
+                detector_id: pc.candidate.detector_id,
+                severity: pc.candidate.severity,
+                field_index: pc.candidate.field_index,
+                flags: pc.candidate.flags,
+                validator_strength: pc.candidate.strength,
+                start: pc.candidate.start,
+                end: pc.candidate.end,
+                confidence_bp: pc.candidate.confidence_bp,
+                raw_logit: phase_candidate_raw_logit(inputs, &pc),
+                passed_threshold: pc.passes_phase1,
+                survived_arbitration: false,
+            });
+        }
+        if pc.passes_phase1 {
+            candidates_buf.push(pc.candidate);
+        }
+    };
+    if let Some(r) = range {
+        for &pc in &phase_bufs.phase_candidates[r] {
+            push_pc(pc, candidates_buf, out_candidates);
+        }
+    } else {
+        for pc in phase_bufs.phase_candidates.drain(..) {
+            push_pc(pc, candidates_buf, out_candidates);
+        }
+    }
+
+    let diag_bytes = calibration_candidates_bytes(out_candidates);
+    driver.charge_buffers(phase_bufs, candidates_buf, accepted_spans, diag_bytes)?;
+
+    let winners = resolve_conflicts(candidates_buf, accepted_spans, |id| {
+        inputs.detector_key(id).unwrap_or_default()
+    });
+    driver.charge_buffers(
+        phase_bufs,
+        candidates_buf,
+        accepted_spans,
+        winners
+            .len()
+            .saturating_mul(size_of::<Candidate>())
+            .saturating_add(diag_bytes),
+    )?;
+    if let Some(diag) = out_candidates.as_deref_mut() {
+        sort_and_mark_survived_arbitration(&mut diag[field_diag_start..], &winners);
+    }
+    all_findings.extend(materialize_findings(inputs, winners));
+    candidates_buf.clear();
+    accepted_spans.clear();
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_single_pass_record_scan<D: RecordScanDriver>(
     inputs: &ResolvedPlanInputs,
     fields: &[RecordField<'_>],
     phase_bufs: &mut RecordPhaseBuffers,
     candidates_buf: &mut Vec<Candidate>,
     accepted_spans: &mut Vec<(usize, usize)>,
+    mut out_candidates: Option<&mut Vec<CalibrationCandidate>>,
     driver: &mut D,
 ) -> Result<Vec<Finding>, DetectError> {
+    let collect_subthreshold = out_candidates.is_some();
     let mut all_findings = Vec::new();
     if !inputs.has_any_custom_validator {
         for (idx, &field) in fields.iter().enumerate() {
@@ -1273,28 +1411,23 @@ fn run_single_pass_record_scan<D: RecordScanDriver>(
             phase_bufs.phase_candidates.clear();
             let normalized_field =
                 NormalizedFieldName::new(field.name, inputs.has_any_field_token_weights);
-            driver.collect_field(field_idx, field, &normalized_field, phase_bufs)?;
-
-            candidates_buf.clear();
-            for pc in phase_bufs.phase_candidates.drain(..) {
-                if !pc.rejected && pc.passes_phase1 {
-                    candidates_buf.push(pc.candidate);
-                }
-            }
-            driver.charge_buffers(phase_bufs, candidates_buf, accepted_spans, 0)?;
-
-            let winners = resolve_conflicts(candidates_buf, accepted_spans, |id| {
-                inputs.detector_key(id).unwrap_or_default()
-            });
-            driver.charge_buffers(
+            driver.collect_field(
+                field_idx,
+                field,
+                &normalized_field,
+                collect_subthreshold,
+                phase_bufs,
+            )?;
+            resolve_single_pass_field_candidates(
+                inputs,
                 phase_bufs,
                 candidates_buf,
                 accepted_spans,
-                winners.len().saturating_mul(size_of::<Candidate>()),
+                &mut out_candidates,
+                &mut all_findings,
+                driver,
+                None,
             )?;
-            all_findings.extend(materialize_findings(inputs, winners));
-            candidates_buf.clear();
-            accepted_spans.clear();
         }
         return Ok(all_findings);
     }
@@ -1304,7 +1437,13 @@ fn run_single_pass_record_scan<D: RecordScanDriver>(
         let range_start = phase_bufs.phase_candidates.len();
         let normalized_field =
             NormalizedFieldName::new(field.name, inputs.has_any_field_token_weights);
-        driver.collect_field(field_idx, field, &normalized_field, phase_bufs)?;
+        driver.collect_field(
+            field_idx,
+            field,
+            &normalized_field,
+            collect_subthreshold,
+            phase_bufs,
+        )?;
         let range_end = phase_bufs.phase_candidates.len();
         phase_bufs.field_ranges.push(range_start..range_end);
         driver.charge_buffers(phase_bufs, candidates_buf, accepted_spans, 0)?;
@@ -1313,27 +1452,18 @@ fn run_single_pass_record_scan<D: RecordScanDriver>(
     driver.flush_custom_validators(phase_bufs)?;
     driver.charge_buffers(phase_bufs, candidates_buf, accepted_spans, 0)?;
 
-    for range in &phase_bufs.field_ranges {
-        candidates_buf.clear();
-        for pc in &phase_bufs.phase_candidates[range.clone()] {
-            if !pc.rejected && pc.passes_phase1 {
-                candidates_buf.push(pc.candidate);
-            }
-        }
-        driver.charge_buffers(phase_bufs, candidates_buf, accepted_spans, 0)?;
-
-        let winners = resolve_conflicts(candidates_buf, accepted_spans, |id| {
-            inputs.detector_key(id).unwrap_or_default()
-        });
-        driver.charge_buffers(
+    for range_idx in 0..phase_bufs.field_ranges.len() {
+        let range = phase_bufs.field_ranges[range_idx].clone();
+        resolve_single_pass_field_candidates(
+            inputs,
             phase_bufs,
             candidates_buf,
             accepted_spans,
-            winners.len().saturating_mul(size_of::<Candidate>()),
+            &mut out_candidates,
+            &mut all_findings,
+            driver,
+            Some(range),
         )?;
-        all_findings.extend(materialize_findings(inputs, winners));
-        candidates_buf.clear();
-        accepted_spans.clear();
     }
     Ok(all_findings)
 }
@@ -1372,6 +1502,7 @@ fn resolve_phase1_field<D: RecordScanDriver>(
 fn run_two_phase_phase1<D: RecordScanDriver>(
     inputs: &ResolvedPlanInputs,
     fields: &[RecordField<'_>],
+    collect_subthreshold: bool,
     phase_bufs: &mut RecordPhaseBuffers,
     candidates_buf: &mut Vec<Candidate>,
     accepted_spans: &mut Vec<(usize, usize)>,
@@ -1384,7 +1515,13 @@ fn run_two_phase_phase1<D: RecordScanDriver>(
             let range_start = phase_bufs.phase_candidates.len();
             let normalized_field =
                 NormalizedFieldName::new(field.name, inputs.has_any_field_token_weights);
-            driver.collect_field(field_idx, field, &normalized_field, phase_bufs)?;
+            driver.collect_field(
+                field_idx,
+                field,
+                &normalized_field,
+                collect_subthreshold,
+                phase_bufs,
+            )?;
             let range_end = phase_bufs.phase_candidates.len();
             phase_bufs.field_ranges.push(range_start..range_end);
             driver.charge_buffers(phase_bufs, candidates_buf, accepted_spans, 0)?;
@@ -1414,7 +1551,13 @@ fn run_two_phase_phase1<D: RecordScanDriver>(
             let range_start = phase_bufs.phase_candidates.len();
             let normalized_field =
                 NormalizedFieldName::new(field.name, inputs.has_any_field_token_weights);
-            driver.collect_field(field_idx, field, &normalized_field, phase_bufs)?;
+            driver.collect_field(
+                field_idx,
+                field,
+                &normalized_field,
+                collect_subthreshold,
+                phase_bufs,
+            )?;
             let range_end = phase_bufs.phase_candidates.len();
             phase_bufs.field_ranges.push(range_start..range_end);
             resolve_phase1_field(
@@ -1431,6 +1574,7 @@ fn run_two_phase_phase1<D: RecordScanDriver>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_two_phase_record_scan<D: RecordScanDriver>(
     inputs: &ResolvedPlanInputs,
     fields: &[RecordField<'_>],
@@ -1438,6 +1582,7 @@ pub(crate) fn run_two_phase_record_scan<D: RecordScanDriver>(
     phase_bufs: &mut RecordPhaseBuffers,
     candidates_buf: &mut Vec<Candidate>,
     accepted_spans: &mut Vec<(usize, usize)>,
+    mut out_candidates: Option<&mut Vec<CalibrationCandidate>>,
     driver: &mut D,
 ) -> Result<Vec<Finding>, DetectError> {
     phase_bufs.clear();
@@ -1450,14 +1595,17 @@ pub(crate) fn run_two_phase_record_scan<D: RecordScanDriver>(
             phase_bufs,
             candidates_buf,
             accepted_spans,
+            out_candidates,
             driver,
         );
     }
 
+    let collect_subthreshold = out_candidates.is_some();
     let mut all_findings = Vec::new();
     run_two_phase_phase1(
         inputs,
         fields,
+        collect_subthreshold,
         phase_bufs,
         candidates_buf,
         accepted_spans,
@@ -1470,6 +1618,7 @@ pub(crate) fn run_two_phase_record_scan<D: RecordScanDriver>(
     // Phase 2: apply 1-hop `peer_detector_weights` from `\bigcup_{j != i} Confirmed_1(j)` per column.
     for (idx, range) in phase_bufs.field_ranges.iter().enumerate() {
         let field_idx = u32::try_from(idx).unwrap_or(u32::MAX);
+        let field_diag_start = out_candidates.as_ref().map_or(0, |v| v.len());
         candidates_buf.clear();
 
         for pc in &phase_bufs.phase_candidates[range.clone()] {
@@ -1478,28 +1627,49 @@ pub(crate) fn run_two_phase_record_scan<D: RecordScanDriver>(
             }
             let mut cand = pc.candidate;
             let det_idx = cand.detector_id.as_usize();
-            if det_idx < inputs.detectors.len() && !inputs.peer_entries[det_idx].is_empty() {
-                let mut logit = pc.logit_base;
-                for &(peer_id, weight) in &inputs.peer_entries[det_idx] {
-                    if phase_bufs.is_peer_confirmed_in_other_column(field_idx, peer_id) {
-                        logit += weight;
+            let (raw_logit, passed_threshold) = if det_idx < inputs.detectors.len() {
+                if inputs.peer_entries[det_idx].is_empty() {
+                    (pc.logit_base, pc.passes_phase1)
+                } else {
+                    let mut logit = pc.logit_base;
+                    for &(peer_id, weight) in &inputs.peer_entries[det_idx] {
+                        if phase_bufs.is_peer_confirmed_in_other_column(field_idx, peer_id) {
+                            logit += weight;
+                        }
                     }
+                    let conf = sigmoid(logit);
+                    let threshold =
+                        active_threshold(&inputs.detectors[det_idx].detector.scoring, profile);
+                    cand.confidence = conf;
+                    cand.confidence_bp = confidence_to_bp(conf);
+                    (logit, conf >= threshold)
                 }
-                let conf = sigmoid(logit);
-                let threshold =
-                    active_threshold(&inputs.detectors[det_idx].detector.scoring, profile);
-                if conf < threshold {
-                    continue;
-                }
-                cand.confidence = conf;
-                cand.confidence_bp = confidence_to_bp(conf);
-            } else if !pc.passes_phase1 {
-                continue;
+            } else {
+                (USER_RULE_RAW_LOGIT, true)
+            };
+
+            if let Some(diag) = out_candidates.as_deref_mut() {
+                diag.push(CalibrationCandidate {
+                    detector_id: cand.detector_id,
+                    severity: cand.severity,
+                    field_index: cand.field_index,
+                    flags: cand.flags,
+                    validator_strength: cand.strength,
+                    start: cand.start,
+                    end: cand.end,
+                    confidence_bp: cand.confidence_bp,
+                    raw_logit,
+                    passed_threshold,
+                    survived_arbitration: false,
+                });
             }
-            candidates_buf.push(cand);
+            if passed_threshold {
+                candidates_buf.push(cand);
+            }
         }
 
-        driver.charge_buffers(phase_bufs, candidates_buf, accepted_spans, 0)?;
+        let diag_bytes = calibration_candidates_bytes(&out_candidates);
+        driver.charge_buffers(phase_bufs, candidates_buf, accepted_spans, diag_bytes)?;
         let winners = resolve_conflicts(candidates_buf, accepted_spans, |id| {
             inputs.detector_key(id).unwrap_or_default()
         });
@@ -1507,8 +1677,14 @@ pub(crate) fn run_two_phase_record_scan<D: RecordScanDriver>(
             phase_bufs,
             candidates_buf,
             accepted_spans,
-            winners.len().saturating_mul(size_of::<Candidate>()),
+            winners
+                .len()
+                .saturating_mul(size_of::<Candidate>())
+                .saturating_add(diag_bytes),
         )?;
+        if let Some(diag) = out_candidates.as_deref_mut() {
+            sort_and_mark_survived_arbitration(&mut diag[field_diag_start..], &winners);
+        }
         all_findings.extend(materialize_findings(inputs, winners));
         candidates_buf.clear();
         accepted_spans.clear();
