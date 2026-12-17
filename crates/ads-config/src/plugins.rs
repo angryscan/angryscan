@@ -157,7 +157,9 @@ pub fn validate_plugin_state_config(state: &PluginStateConfig) -> Result<(), Con
     for extractor_id in &state.disabled_extractors {
         if extractor_id.trim().is_empty() {
             return Err(ConfigError::InvalidConfig {
-                reason: String::from("plugins/state.toml disabled_extractors entry must not be empty"),
+                reason: String::from(
+                    "plugins/state.toml disabled_extractors entry must not be empty",
+                ),
             });
         }
     }

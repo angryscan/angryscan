@@ -286,7 +286,12 @@ fn oop_pool_parallel_v1_2_extraction_and_reveal() {
             let mut source = MemSource::new(payload.as_bytes().to_vec());
             let mut sink = RecordingSink::default();
             let outcome = p
-                .extract_stream(&mut source, &RuntimeExtractContext::default(), &mut sink, None)
+                .extract_stream(
+                    &mut source,
+                    &RuntimeExtractContext::default(),
+                    &mut sink,
+                    None,
+                )
                 .expect("oop extract_stream_v2");
             assert_eq!(
                 outcome,
@@ -317,7 +322,10 @@ fn oop_pool_parallel_v1_2_extraction_and_reveal() {
         .expect("resolve_locator_text")
         .expect("resolved");
     assert_eq!(resolved.text, "resolved-leaf");
-    assert_eq!(resolved.row_locator.as_deref(), Some("rg=12:row=5000000000"));
+    assert_eq!(
+        resolved.row_locator.as_deref(),
+        Some("rg=12:row=5000000000")
+    );
 
     let resolved_children = Arc::new(Mutex::new(Vec::new()));
     let child_stream = Box::new(RecordingChild {
@@ -328,7 +336,10 @@ fn oop_pool_parallel_v1_2_extraction_and_reveal() {
     });
     pool.resolve_archive_entry(&mut rev_src, "dir/item.txt", child_stream, None)
         .expect("resolve_archive_entry");
-    assert_eq!(resolved_children.lock().unwrap()[0].2, b"entry:dir/item.txt");
+    assert_eq!(
+        resolved_children.lock().unwrap()[0].2,
+        b"entry:dir/item.txt"
+    );
 }
 
 #[test]

@@ -686,7 +686,8 @@ impl BoundedChildSpillWriter {
                 return Ok(());
             }
             ChildSpillWriterState::InMemory { buf, lease } => {
-                let next_len = u64::try_from(buf.len().saturating_add(data.len())).unwrap_or(u64::MAX);
+                let next_len =
+                    u64::try_from(buf.len().saturating_add(data.len())).unwrap_or(u64::MAX);
                 let current_lease_bytes = lease.as_ref().map_or(0, BufferLease::bytes);
                 if next_len <= current_lease_bytes {
                     buf.extend_from_slice(data);
@@ -778,7 +779,9 @@ impl BoundedChildSpillWriter {
         match self.finish_to_child_data()? {
             ChildStreamData::RandomAccess(ra) => Ok(ra),
             ChildStreamData::Bytes(bytes) => Ok(Arc::new(bytes)),
-            ChildStreamData::Reader(_) => unreachable!("BoundedChildSpillWriter never emits Reader"),
+            ChildStreamData::Reader(_) => {
+                unreachable!("BoundedChildSpillWriter never emits Reader")
+            }
         }
     }
 }

@@ -288,6 +288,8 @@ impl<'a> ExportService<'a> {
             excel_bom,
             ..StreamingSinkOptions::default()
         };
-        self.create_streaming_sink_for_format_with_options(format, writer, governor, telemetry, &opts)
+        self.create_streaming_sink_for_format_with_options(
+            format, writer, governor, telemetry, &opts,
+        )
     }
 }

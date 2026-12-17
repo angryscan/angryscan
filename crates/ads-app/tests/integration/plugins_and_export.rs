@@ -197,7 +197,11 @@ fn plugin_service_lifecycle_works_without_master_key_or_adspack() {
     let alt_signing_key = SigningKey::from_bytes(&[0x66u8; 32]);
     let alt_pubkey_hex = hex::encode(alt_signing_key.verifying_key().to_bytes());
     let _ = svc
-        .verify_bundle(&bad_bundle_path, std::slice::from_ref(&alt_pubkey_hex), true)
+        .verify_bundle(
+            &bad_bundle_path,
+            std::slice::from_ref(&alt_pubkey_hex),
+            true,
+        )
         .expect_err("tampered bundle must fail");
     assert_eq!(
         svc.trust_list().expect("trust_list").trusted_pubkeys,
@@ -384,10 +388,14 @@ fn workspace_open_detects_tampered_companion_and_warns_on_unknown_state_ids() {
         mime_hint: Some("application/pdf"),
         total_len: Some(9),
     };
-    let reg = ws.extractor_registry().expect("workspace extractor registry");
+    let reg = ws
+        .extractor_registry()
+        .expect("workspace extractor registry");
     let chain = reg.escalation_chain(&pdf_probe);
     assert!(
-        !chain.iter().any(|c| c.capabilities.id == "builtin.pdf.fast"),
+        !chain
+            .iter()
+            .any(|c| c.capabilities.id == "builtin.pdf.fast"),
         "builtin.pdf.fast must be disabled"
     );
 
@@ -798,7 +806,10 @@ capabilities = ["extractor:pdf"]
         .enable("ads-extractor-pdfium")
         .expect_err("enable must reject signed manifest.toml with mismatched id");
     assert!(
-        matches!(enable_err, AppError::Plugin(PluginError::InvalidManifest(_))),
+        matches!(
+            enable_err,
+            AppError::Plugin(PluginError::InvalidManifest(_))
+        ),
         "expected InvalidManifest from enable, got {enable_err:?}"
     );
 

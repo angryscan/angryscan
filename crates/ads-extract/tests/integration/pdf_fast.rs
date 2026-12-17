@@ -4414,7 +4414,10 @@ fn cm_ctm_rotation_small_scale_form_xobject_and_q_restore() {
             .extract(&mut ExtractInput::from_slice(&bytes), &ctx, &mut emitter)
             .unwrap();
         assert!(
-            matches!(out, ExtractOutcome::Escalate(EscalateReason::ComplexLayout(_))),
+            matches!(
+                out,
+                ExtractOutcome::Escalate(EscalateReason::ComplexLayout(_))
+            ),
             "expected ComplexLayout for small-scale rotated cm, got {out:?}"
         );
         assert!(!emitter.is_committed());
@@ -4434,7 +4437,10 @@ fn cm_ctm_rotation_small_scale_form_xobject_and_q_restore() {
             .extract(&mut ExtractInput::from_slice(&bytes), &ctx, &mut emitter)
             .unwrap();
         assert!(
-            matches!(out, ExtractOutcome::Escalate(EscalateReason::ComplexLayout(_))),
+            matches!(
+                out,
+                ExtractOutcome::Escalate(EscalateReason::ComplexLayout(_))
+            ),
             "expected ComplexLayout for rotated cm into Do, got {out:?}"
         );
         assert!(!emitter.is_committed());
@@ -4458,7 +4464,10 @@ fn cm_ctm_rotation_small_scale_form_xobject_and_q_restore() {
             .extract(&mut ExtractInput::from_slice(&bytes), &ctx, &mut emitter)
             .unwrap();
         assert!(
-            matches!(out, ExtractOutcome::Escalate(EscalateReason::ComplexLayout(_))),
+            matches!(
+                out,
+                ExtractOutcome::Escalate(EscalateReason::ComplexLayout(_))
+            ),
             "expected ComplexLayout for Form XObject /Matrix rotation, got {out:?}"
         );
         assert!(!emitter.is_committed());

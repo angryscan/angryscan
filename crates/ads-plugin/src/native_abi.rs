@@ -1866,7 +1866,11 @@ unsafe fn read_ops_vtable<T: Copy>(
     // SAFETY: `ops_ptr` is readable for at least `ops_size` bytes (`>= min_size`), and
     // `copy_bytes <= size_of::<T>()`, leaving any absent or partial trailing v1.2 fields zeroed (`None`).
     unsafe {
-        ptr::copy_nonoverlapping(ops_ptr.cast::<u8>(), out.as_mut_ptr().cast::<u8>(), copy_bytes);
+        ptr::copy_nonoverlapping(
+            ops_ptr.cast::<u8>(),
+            out.as_mut_ptr().cast::<u8>(),
+            copy_bytes,
+        );
         Ok(out.assume_init())
     }
 }

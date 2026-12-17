@@ -34,7 +34,6 @@ use crate::xml::XmlExtractor;
 use crate::yaml::YamlExtractor;
 use crate::zip::ZipArchive;
 
-use super::{LocatorResolverDelegate, ResolvedPluginLeafText};
 use super::csv_resolver::{CsvTarget, resolve_csv_from_source};
 use super::office_pdf_resolver::{
     resolve_odf_part_range, resolve_ods_cell, resolve_ooxml_text_part,
@@ -49,6 +48,7 @@ use super::structured::{
 use super::verify_util::{
     CatalogRule, resolve_flat_range_from_source, verify_leaf_text_with_optional_range,
 };
+use super::{LocatorResolverDelegate, ResolvedPluginLeafText};
 
 pub(crate) fn validate_archive_entry_path(path: &str) -> Result<(), Box<ResolveOutcome>> {
     crate::archive::validate_safe_archive_entry_path(path)
@@ -535,9 +535,14 @@ fn resolve_zip_or_office_step(
                     try_delegates_archive_entry(env.delegates, source, name_hint, entry_path, ctx)
             {
                 return match delegated {
-                    Ok(child) => {
-                        advance_to_child_entry(&child, entry_path, segments, archive_chain, ctx, env)
-                    }
+                    Ok(child) => advance_to_child_entry(
+                        &child,
+                        entry_path,
+                        segments,
+                        archive_chain,
+                        ctx,
+                        env,
+                    ),
                     Err(d_err) => ResolveOutcome::IoError(d_err.to_string()),
                 };
             }

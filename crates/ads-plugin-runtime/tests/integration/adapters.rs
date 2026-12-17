@@ -6,9 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use ads_config::Localizer;
 use ads_detect::DetectionPlan;
-use ads_export::{
-    ExportFormatSelector, ExporterRegistry, PostScanExportOptions, PostScanExporter,
-};
+use ads_export::{ExportFormatSelector, ExporterRegistry, PostScanExportOptions, PostScanExporter};
 use ads_extract::{
     AttemptEmitter, ChildStreamData, ExtractContext, ExtractError, ExtractEvent, ExtractInput,
     ExtractOutcome, ExtractRouteOutcome, ExtractSink, ExtractorRegistry, ExtractorTier,
@@ -35,8 +33,7 @@ use ads_reveal::{
     RevealContextService, SpanVerifyStatus,
 };
 use ads_sink::{
-    ErrorKind, FindingBatch, FindingRecord, ObjectScanSummary, ObjectStatus, ResultSink,
-    SkipReason,
+    ErrorKind, FindingBatch, FindingRecord, ObjectScanSummary, ObjectStatus, ResultSink, SkipReason,
 };
 use ads_store::{
     DEFAULT_DISTINCT_SPILL_THRESHOLD_BYTES, DetectorManifestEntry, ScanStore, ScanStoreConfig,
@@ -208,11 +205,7 @@ impl ExtractorRuntimeBackend for MockArchiveBackend {
     ) -> Result<Option<RuntimeExtractorCapabilities>, PluginError> {
         Ok(Some(RuntimeExtractorCapabilities {
             format_name: String::from("rar"),
-            supported_formats: vec![
-                String::from("rar"),
-                String::from("cab"),
-                String::from("7z"),
-            ],
+            supported_formats: vec![String::from("rar"), String::from("cab"), String::from("7z")],
             is_container: true,
             supports_fast_scan: false,
             supports_structured_records: false,
@@ -363,7 +356,10 @@ fn plugin_extractor_adapter_spills_over_4mib_blocks_traversal_and_enforces_bomb_
             out,
             ExtractRouteOutcome::Completed { ref format, .. } if format == "rar"
         ));
-        assert_eq!(sink.children, vec![(String::from("big.txt"), 5 * 1024 * 1024)]);
+        assert_eq!(
+            sink.children,
+            vec![(String::from("big.txt"), 5 * 1024 * 1024)]
+        );
         assert!(sink.progress_count >= 1);
     }
 
@@ -809,8 +805,12 @@ fn create_populated_scan_store(dir: &Path) -> (ScanStore, Vec<Arc<Pack>>) {
     s4.error_kind = Some(ErrorKind::CorruptFormat);
     s4.error_message = Some(String::from("bad magic"));
 
-    w.emit_batch(FindingBatch::new(vec![finding], vec![s1, s2, s3, s4], vec![]))
-        .unwrap();
+    w.emit_batch(FindingBatch::new(
+        vec![finding],
+        vec![s1, s2, s3, s4],
+        vec![],
+    ))
+    .unwrap();
     w.flush().unwrap();
     drop(w);
     store.finalize().unwrap();
@@ -943,9 +943,7 @@ fn plugin_exporter_adapter_exports_all_statuses_gates_value_hmac_and_aborts_on_c
 #[test]
 #[allow(clippy::too_many_lines)]
 fn plugin_extractor_adapter_progress_commits_and_resets_stall_watchdog_in_scan_pipeline() {
-    use ads_flow::{
-        FsDataSource, FsDiscoveryConfig, PipelineConfig, ScanPipeline,
-    };
+    use ads_flow::{FsDataSource, FsDiscoveryConfig, PipelineConfig, ScanPipeline};
     use ads_sink::TelemetryTracker;
     use std::time::Duration;
 
@@ -1343,9 +1341,9 @@ fn plugin_extractor_adapter_child_stream_accounts_prebuffered_and_concurrent_com
         let ctx = ExtractContext::new(test_governor()).with_container_limits(limits);
         let mut sink = CaptureSink::default();
         let mut emitter = AttemptEmitter::new(&mut sink, None);
-        let err = adapter
-            .extract(&mut input, &ctx, &mut emitter)
-            .expect_err("128:1 bomb across 2 concurrent child streams must trip ArchiveBombSuspected");
+        let err = adapter.extract(&mut input, &ctx, &mut emitter).expect_err(
+            "128:1 bomb across 2 concurrent child streams must trip ArchiveBombSuspected",
+        );
         assert!(
             matches!(
                 err,
@@ -1448,7 +1446,10 @@ fn plugin_extractor_adapter_disabled_faulted_never_falls_through_to_text_clean()
 
     let res = registry.extract_with_escalation(&probe, &mut input, &ctx, &mut sink);
     assert!(
-        matches!(res, Err(ExtractError::Aborted(ads_sink::ErrorKind::PluginError))),
+        matches!(
+            res,
+            Err(ExtractError::Aborted(ads_sink::ErrorKind::PluginError))
+        ),
         "DisabledFaulted plugin MUST fail with PluginError and never fall through to builtin.text Clean; got {res:?}"
     );
 }
@@ -1753,7 +1754,9 @@ fn plugin_locator_delegate_supports_filtering_and_xls_cell_byte_range_reveal() {
             assert_eq!(span.metadata.row, Some(2));
             assert_eq!(span.metadata.col, Some(3));
         }
-        other => panic!("expected Verified span for .xls [SpreadsheetCell, FileByteRange], got: {other:?}"),
+        other => panic!(
+            "expected Verified span for .xls [SpreadsheetCell, FileByteRange], got: {other:?}"
+        ),
     }
 }
 

@@ -77,15 +77,24 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
         match key {
             #[cfg(unix)]
             "--shm-fd" => {
-                shm_fd = Some(val.parse().map_err(|_| format!("invalid --shm-fd: {val}"))?);
+                shm_fd = Some(
+                    val.parse()
+                        .map_err(|_| format!("invalid --shm-fd: {val}"))?,
+                );
             }
             #[cfg(unix)]
             "--h2c-fd" => {
-                h2c_fd = Some(val.parse().map_err(|_| format!("invalid --h2c-fd: {val}"))?);
+                h2c_fd = Some(
+                    val.parse()
+                        .map_err(|_| format!("invalid --h2c-fd: {val}"))?,
+                );
             }
             #[cfg(unix)]
             "--c2h-fd" => {
-                c2h_fd = Some(val.parse().map_err(|_| format!("invalid --c2h-fd: {val}"))?);
+                c2h_fd = Some(
+                    val.parse()
+                        .map_err(|_| format!("invalid --c2h-fd: {val}"))?,
+                );
             }
             #[cfg(windows)]
             "--shm-name" => {

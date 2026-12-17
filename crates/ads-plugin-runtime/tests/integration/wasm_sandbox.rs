@@ -128,7 +128,12 @@ fn wasm_sandbox_extracts_text_and_streaming_child_stream() {
     let mut source = MemSource(b"hello".to_vec());
     let mut sink = RecordingSink::default();
     let outcome = sandbox
-        .extract_stream(&mut source, &RuntimeExtractContext::default(), &mut sink, None)
+        .extract_stream(
+            &mut source,
+            &RuntimeExtractContext::default(),
+            &mut sink,
+            None,
+        )
         .expect("wasm extract_stream");
 
     assert_eq!(
@@ -174,7 +179,11 @@ fn wasm_sandbox_interrupts_infinite_loop_and_memory_limit_leading_to_disabled_fa
         file_name: Some(String::from("hang")),
         ..RuntimeExtractContext::default()
     };
-    assert!(sandbox.extract_stream(&mut source, &hang_ctx, &mut sink, None).is_err());
+    assert!(
+        sandbox
+            .extract_stream(&mut source, &hang_ctx, &mut sink, None)
+            .is_err()
+    );
     assert_eq!(sandbox.fault_summary().fault_count, 1);
     assert_eq!(sandbox.supervisor_state(), PluginState::Active);
 
@@ -183,12 +192,20 @@ fn wasm_sandbox_interrupts_infinite_loop_and_memory_limit_leading_to_disabled_fa
         file_name: Some(String::from("oom")),
         ..RuntimeExtractContext::default()
     };
-    assert!(sandbox.extract_stream(&mut source, &oom_ctx, &mut sink, None).is_err());
+    assert!(
+        sandbox
+            .extract_stream(&mut source, &oom_ctx, &mut sink, None)
+            .is_err()
+    );
     assert_eq!(sandbox.fault_summary().fault_count, 2);
     assert_eq!(sandbox.supervisor_state(), PluginState::Active);
 
     // Fault 3: another epoch timeout -> DisabledFaulted!
-    assert!(sandbox.extract_stream(&mut source, &hang_ctx, &mut sink, None).is_err());
+    assert!(
+        sandbox
+            .extract_stream(&mut source, &hang_ctx, &mut sink, None)
+            .is_err()
+    );
     assert_eq!(sandbox.fault_summary().fault_count, 3);
     assert_eq!(sandbox.supervisor_state(), PluginState::DisabledFaulted);
     assert!(sandbox.fault_summary().disabled_faulted);
@@ -224,7 +241,12 @@ fn wasm_validator_integrates_with_plugin_validator_dispatcher() {
     register_wasm_validator(&mut dispatcher, Arc::clone(&sandbox), supervisor, 64 * 1024);
 
     let mut verdicts = [Verdict::Pass; 2];
-    dispatcher.validate_batch("unknown.plugin", "ru.inn", &[b"OK:1", b"BAD:2"], &mut verdicts);
+    dispatcher.validate_batch(
+        "unknown.plugin",
+        "ru.inn",
+        &[b"OK:1", b"BAD:2"],
+        &mut verdicts,
+    );
     assert_eq!(verdicts, [Verdict::Unknown, Verdict::Unknown]);
 
     dispatcher.validate_batch("val.wasm", "ru.inn", &[b"OK:1", b"BAD:2"], &mut verdicts);
@@ -313,7 +335,9 @@ impl RuntimeExtractorSink<'static> for FailingSink {
         _locator: Option<LocatorSegment>,
         _mime_hint: Option<&str>,
     ) -> Result<Box<dyn RuntimeChildStream>, PluginError> {
-        Err(PluginError::Io(std::io::Error::other("host child open error")))
+        Err(PluginError::Io(std::io::Error::other(
+            "host child open error",
+        )))
     }
     fn emit_record_batch(&mut self, _fields: &[RuntimeRecordField]) -> Result<(), PluginError> {
         Ok(())
@@ -396,7 +420,12 @@ fn wasm_sandbox_host_sink_errors_do_not_fault_supervisor() {
     // Subsequent call with a healthy sink must succeed.
     let mut ok_sink = RecordingSink::default();
     sandbox
-        .extract_stream(&mut source, &RuntimeExtractContext::default(), &mut ok_sink, None)
+        .extract_stream(
+            &mut source,
+            &RuntimeExtractContext::default(),
+            &mut ok_sink,
+            None,
+        )
         .expect("healthy sink call must succeed after host sink errors");
     assert_eq!(ok_sink.chunks, vec!["wasm-extracted-text"]);
 }

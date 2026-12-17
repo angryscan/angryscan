@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use ads_sink::{SkipReason, StructuralUnit};
 use ads_types::LocatorSegment;
-use sevenz_rust2::{Archive, ArchiveReader, BlockDecoder, EncoderMethod, Error as SevenzError, Password};
+use sevenz_rust2::{
+    Archive, ArchiveReader, BlockDecoder, EncoderMethod, Error as SevenzError, Password,
+};
 
 use crate::archive::{
     CONTAINER_PROBE_PRIORITY, ContainerQuotaState, QuotaLimitedReader, QuotaTripwire,
@@ -82,8 +84,11 @@ impl FormatExtractor for SevenzExtractor {
         let quota = ContainerQuotaState::from_context(ctx)?;
 
         let source = materialize_zip_source(input, ctx)?;
-        let counting =
-            SeekableCountingSource::new(Arc::clone(&source), Arc::clone(&quota.tripwire), ctx.cancel);
+        let counting = SeekableCountingSource::new(
+            Arc::clone(&source),
+            Arc::clone(&quota.tripwire),
+            ctx.cancel,
+        );
         let counter = counting.counter();
         let io_error = counting.io_error();
 
@@ -535,7 +540,10 @@ mod tests {
 
     #[test]
     fn sevenz_normal_and_sequential_stdin_promotion() {
-        let data = build_7z_archive(&[("hello.txt", b"secret-4111-1111"), ("dir/b.csv", b"a,b\n1,2\n")]);
+        let data = build_7z_archive(&[
+            ("hello.txt", b"secret-4111-1111"),
+            ("dir/b.csv", b"a,b\n1,2\n"),
+        ]);
         let ext = SevenzExtractor::new();
         assert_eq!(ext.probe(&ProbeInfo::new(&data)), ProbeMatch::Magic);
 

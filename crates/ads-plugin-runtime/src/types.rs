@@ -53,7 +53,9 @@ pub struct RuntimeProbeInfo {
 }
 
 /// Strength of format probe match aligned with `ADS_PROBE_MATCH_*`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 #[repr(u8)]
 pub enum RuntimeProbeMatch {
     /// Format did not match (`0`).

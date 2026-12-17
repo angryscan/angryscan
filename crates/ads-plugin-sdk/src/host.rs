@@ -217,10 +217,7 @@ impl<'a> HostContext<'a> {
 }
 
 #[allow(unsafe_code)]
-unsafe fn read_module_dir<'a>(
-    ptr: *const std::ffi::c_char,
-    len: usize,
-) -> Option<&'a str> {
+unsafe fn read_module_dir<'a>(ptr: *const std::ffi::c_char, len: usize) -> Option<&'a str> {
     if ptr.is_null() || len == 0 {
         return None;
     }

@@ -309,7 +309,8 @@ impl wit_extractor::ads::plugin::host_source::Host for ExtractorStoreState {
     fn total_len(&mut self, _source_id: u64) -> Option<u64> {
         let tx = self.bridge_tx.as_ref()?;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        tx.send(BridgeMsg::SourceTotalLen { reply: reply_tx }).ok()?;
+        tx.send(BridgeMsg::SourceTotalLen { reply: reply_tx })
+            .ok()?;
         reply_rx.recv().ok().flatten()
     }
 
@@ -468,10 +469,7 @@ impl WasmSandbox {
 
     /// Stores JSON configuration to pass to `lifecycle.configure` on each component instantiation.
     pub fn set_config_json(&self, cfg_json: impl Into<String>) {
-        *self
-            .cfg_json
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(cfg_json.into());
+        *self.cfg_json.lock().unwrap_or_else(PoisonError::into_inner) = Some(cfg_json.into());
     }
 
     /// Returns the current [`PluginState`] from the sandbox's [`PluginSupervisor`].
@@ -654,10 +652,12 @@ impl WasmSandbox {
                                         ack: ack_tx,
                                     })
                                     .map_err(|_| {
-                                        WasmCallError::NonFault(PluginError::PluginInvocationFailed {
-                                            status: 1,
-                                            message: String::from("WASM event sink closed"),
-                                        })
+                                        WasmCallError::NonFault(
+                                            PluginError::PluginInvocationFailed {
+                                                status: 1,
+                                                message: String::from("WASM event sink closed"),
+                                            },
+                                        )
                                     })?;
                                 ack_rx.recv().map_err(|_| {
                                     WasmCallError::NonFault(PluginError::PluginInvocationFailed {
@@ -782,10 +782,12 @@ impl WasmSandbox {
                     .map_err(map_wasm_trap)?
                     .map_err(map_wit_extractor_err)?;
                 let Some(handle) = handle_opt else {
-                    return Err(WasmCallError::NonFault(PluginError::PluginInvocationFailed {
-                        status: 1,
-                        message: format!("archive entry '{entry_owned}' not found"),
-                    }));
+                    return Err(WasmCallError::NonFault(
+                        PluginError::PluginInvocationFailed {
+                            status: 1,
+                            message: format!("archive entry '{entry_owned}' not found"),
+                        },
+                    ));
                 };
                 let pull_res: Result<(), WasmCallError> = (|| {
                     loop {
@@ -1104,7 +1106,10 @@ impl WasmSandbox {
         };
         let local_cancel = Arc::new(AtomicBool::new(ext_cancel.is_cancelled()));
         let done_pair = Arc::new((Mutex::new(false), Condvar::new()));
-        let poll_interval = self.config.epoch_tick_interval.max(Duration::from_millis(1));
+        let poll_interval = self
+            .config
+            .epoch_tick_interval
+            .max(Duration::from_millis(1));
 
         thread::scope(|scope| {
             let mirror = Arc::clone(&local_cancel);
@@ -1144,16 +1149,16 @@ impl WasmSandbox {
     ) -> Result<T, WasmCallError>
     where
         T: Send,
-        F: FnOnce(
-                mpsc::SyncSender<BridgeMsg>,
-                Option<Arc<AtomicBool>>,
-            ) -> Result<T, WasmCallError>
+        F: FnOnce(mpsc::SyncSender<BridgeMsg>, Option<Arc<AtomicBool>>) -> Result<T, WasmCallError>
             + Send,
         OnEvent: FnMut(BridgeMsg),
     {
         let (bridge_tx, bridge_rx) = mpsc::sync_channel::<BridgeMsg>(16);
         let local_cancel = cancel.map(|c| Arc::new(AtomicBool::new(c.is_cancelled())));
-        let poll_interval = self.config.epoch_tick_interval.max(Duration::from_millis(1));
+        let poll_interval = self
+            .config
+            .epoch_tick_interval
+            .max(Duration::from_millis(1));
 
         thread::scope(|scope| {
             let wasm_cancel = local_cancel.clone();
@@ -1272,7 +1277,12 @@ pub fn register_native_validator(
 // ---------------------------------------------------------------------------
 
 fn map_wit_skip_reason(reason: &str) -> u32 {
-    match reason.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+    match reason
+        .trim()
+        .to_ascii_lowercase()
+        .replace('-', "_")
+        .as_str()
+    {
         "encrypted" => ADS_SKIP_REASON_ENCRYPTED,
         "binary_unsupported" => ADS_SKIP_REASON_BINARY_UNSUPPORTED,
         "pre_scan_filtered" => ADS_SKIP_REASON_PRE_SCAN_FILTERED,
@@ -1283,7 +1293,12 @@ fn map_wit_skip_reason(reason: &str) -> u32 {
 }
 
 fn map_wit_escalate_reason(reason: &str) -> u32 {
-    match reason.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+    match reason
+        .trim()
+        .to_ascii_lowercase()
+        .replace('-', "_")
+        .as_str()
+    {
         "none" => ADS_ESCALATE_REASON_NONE,
         "encrypted" => ADS_ESCALATE_REASON_ENCRYPTED,
         "unsupported_filter" => ADS_ESCALATE_REASON_UNSUPPORTED_FILTER,

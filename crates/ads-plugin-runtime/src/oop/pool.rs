@@ -38,9 +38,9 @@ use crate::oop::shm::ShmChannel;
 use crate::types::{
     CancelSignal, RuntimeChildStream, RuntimeChunkInput, RuntimeExportDistinct,
     RuntimeExportFinding, RuntimeExportObject, RuntimeExportSink, RuntimeExtractContext,
-    RuntimeExtractOutcome,
-    RuntimeExtractorCapabilities, RuntimeExtractorSink, RuntimeExtractorSource,
-    RuntimeExtractorTierScore, RuntimeProbeInfo, RuntimeResolvedLocatorText, RuntimeSpanFinding,
+    RuntimeExtractOutcome, RuntimeExtractorCapabilities, RuntimeExtractorSink,
+    RuntimeExtractorSource, RuntimeExtractorTierScore, RuntimeProbeInfo,
+    RuntimeResolvedLocatorText, RuntimeSpanFinding,
 };
 use crate::verify::VerifiedInstalledModule;
 
@@ -394,15 +394,14 @@ impl OutOfProcessPool {
             &req,
             cancel,
         );
-        self.finish_worker_call(guard, res, cancel).map(|r| {
-            RuntimeExtractorTierScore {
+        self.finish_worker_call(guard, res, cancel)
+            .map(|r| RuntimeExtractorTierScore {
                 supported: r.supported,
                 probe_match: r.probe_match,
                 confidence: r.confidence,
                 tier: r.tier,
                 priority: r.priority,
-            }
-        })
+            })
     }
 
     /// Invokes `extract_stream_v2` with bidirectional v1.2 callbacks and active heartbeat deadline.
@@ -624,8 +623,7 @@ impl OutOfProcessPool {
             &req,
             sig,
         );
-        self.finish_worker_call(guard, res, sig)
-            .map(|r| r.findings)
+        self.finish_worker_call(guard, res, sig).map(|r| r.findings)
     }
 
     /// Starts an out-of-process export session (`begin_export_v2`), holding a dedicated worker
@@ -841,9 +839,15 @@ impl OutOfProcessPool {
         };
         let call_id = self.next_call_id();
         let init_outcome: Result<RpcInitResp, RpcCallError> = (|| {
-            let payload = encode_rpc(call_id, 0, RpcOp::Init, &init_req).map_err(RpcCallError::Ipc)?;
+            let payload =
+                encode_rpc(call_id, 0, RpcOp::Init, &init_req).map_err(RpcCallError::Ipc)?;
             channel
-                .send_frame_with_cancel(FrameStatus::Ok, &payload, Some(self.frame_deadline), cancel)
+                .send_frame_with_cancel(
+                    FrameStatus::Ok,
+                    &payload,
+                    Some(self.frame_deadline),
+                    cancel,
+                )
                 .map_err(RpcCallError::Ipc)?;
             let frame = channel
                 .recv_frame_with_cancel(Some(self.frame_deadline), cancel)
@@ -1219,8 +1223,7 @@ impl OutOfProcessPool {
                 }
             }
             RpcOp::CbReadAt => {
-                let req: RpcCbReadAtReq =
-                    decode_rpc_body(&pkt.body).map_err(RpcCallError::Ipc)?;
+                let req: RpcCbReadAtReq = decode_rpc_body(&pkt.body).map_err(RpcCallError::Ipc)?;
                 let cap = usize::try_from(req.max_bytes)
                     .unwrap_or(MAX_OOP_BULK_CHUNK_BYTES)
                     .min(MAX_OOP_BULK_CHUNK_BYTES);
@@ -1299,8 +1302,7 @@ impl OutOfProcessPool {
                 send_cb_unit_result(ch, pkt, res, self.frame_deadline, cancel)
             }
             RpcOp::CbChildFinish => {
-                let req: RpcCbChildIdReq =
-                    decode_rpc_body(&pkt.body).map_err(RpcCallError::Ipc)?;
+                let req: RpcCbChildIdReq = decode_rpc_body(&pkt.body).map_err(RpcCallError::Ipc)?;
                 let res = match children.remove(&req.child_id) {
                     Some(child) => child.finish(),
                     None => Err(PluginError::PluginInvocationFailed {
@@ -1311,8 +1313,7 @@ impl OutOfProcessPool {
                 send_cb_unit_result(ch, pkt, res, self.frame_deadline, cancel)
             }
             RpcOp::CbChildAbort => {
-                let req: RpcCbChildIdReq =
-                    decode_rpc_body(&pkt.body).map_err(RpcCallError::Ipc)?;
+                let req: RpcCbChildIdReq = decode_rpc_body(&pkt.body).map_err(RpcCallError::Ipc)?;
                 if let Some(child) = children.remove(&req.child_id) {
                     child.abort();
                 }
@@ -1585,9 +1586,7 @@ impl ReadAheadCache {
             return Ok(Zeroizing::new(Vec::new()));
         }
 
-        let window_end = self
-            .window_start
-            .saturating_add(self.window.len() as u64);
+        let window_end = self.window_start.saturating_add(self.window.len() as u64);
         if !self.window.is_empty() && offset >= self.window_start && offset < window_end {
             let rel = usize::try_from(offset - self.window_start).unwrap_or(0);
             let avail = self.window.len().saturating_sub(rel);
@@ -1600,13 +1599,15 @@ impl ReadAheadCache {
         self.lease = None;
 
         // Try full 256 KiB read-ahead window first; fall back to exact `cap` if pool quota is tight.
-        let (fetch_len, lease) =
-            if let Ok(l) = self.governor.try_acquire_lease(self.pool, MAX_OOP_BULK_CHUNK_BYTES as u64) {
-                (MAX_OOP_BULK_CHUNK_BYTES, l)
-            } else {
-                let l = self.governor.try_acquire_lease(self.pool, cap as u64)?;
-                (cap, l)
-            };
+        let (fetch_len, lease) = if let Ok(l) = self
+            .governor
+            .try_acquire_lease(self.pool, MAX_OOP_BULK_CHUNK_BYTES as u64)
+        {
+            (MAX_OOP_BULK_CHUNK_BYTES, l)
+        } else {
+            let l = self.governor.try_acquire_lease(self.pool, cap as u64)?;
+            (cap, l)
+        };
 
         let mut buf = Zeroizing::new(vec![0u8; fetch_len]);
         let n = source.read_at(offset, &mut buf)?;
@@ -1719,7 +1720,12 @@ mod tests {
             let payload =
                 encode_rpc(pkt.call_id, pkt.stream_id, RpcOp::ResponseOk, &resp).expect("encode");
             child_ch
-                .send_frame(FrameStatus::Ok, &payload, Some(Duration::from_secs(2)), None)
+                .send_frame(
+                    FrameStatus::Ok,
+                    &payload,
+                    Some(Duration::from_secs(2)),
+                    None,
+                )
                 .expect("mock worker send response");
         })
     }

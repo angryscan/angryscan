@@ -415,7 +415,8 @@ fn validate_index_entries(
         if !is_safe_single_segment(&module.id) {
             return Err(BundleError::UnsafeBundlePath(module.id.clone()));
         }
-        if !is_safe_single_segment(&module.filename) || is_reserved_module_filename(&module.filename)
+        if !is_safe_single_segment(&module.filename)
+            || is_reserved_module_filename(&module.filename)
         {
             return Err(BundleError::UnsafeBundlePath(module.filename.clone()));
         }
@@ -1294,7 +1295,10 @@ mod tests {
             std::fs::read(dst.join("bundle-index.json")).expect("restored v1 index"),
             b"v1-index"
         );
-        assert!(src.join("plugin.so").exists(), "staged dir should return to staging");
+        assert!(
+            src.join("plugin.so").exists(),
+            "staged dir should return to staging"
+        );
     }
 
     #[test]

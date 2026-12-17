@@ -229,7 +229,10 @@ fn native_in_process_extractor_v1_2_and_raii_shutdown() {
         assert_eq!(sink.chunks[0].0, "TESTFMT:payload-body");
         assert!(matches!(
             sink.chunks[0].1,
-            Some(RuntimeOffsetMap::Identity { raw_start: 0, len: 20 })
+            Some(RuntimeOffsetMap::Identity {
+                raw_start: 0,
+                len: 20
+            })
         ));
         assert!(matches!(
             sink.locators.first(),
@@ -270,7 +273,10 @@ fn native_in_process_extractor_v1_2_and_raii_shutdown() {
             .expect("resolve_locator_text")
             .expect("resolved text");
         assert_eq!(resolved.text, "resolved-leaf");
-        assert_eq!(resolved.row_locator.as_deref(), Some("rg=12:row=5000000000"));
+        assert_eq!(
+            resolved.row_locator.as_deref(),
+            Some("rg=12:row=5000000000")
+        );
 
         // Reveal: resolve_archive_entry
         let resolved_children = Arc::new(Mutex::new(Vec::new()));

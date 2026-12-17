@@ -259,7 +259,13 @@ fn cli_plugin_commands_work_keyless_without_packs() {
 
     // plugin list --json
     let list_out = Command::new(angryscan_bin())
-        .args(["--workspace", ws.to_str().unwrap(), "--json", "plugin", "list"])
+        .args([
+            "--workspace",
+            ws.to_str().unwrap(),
+            "--json",
+            "plugin",
+            "list",
+        ])
         .output()
         .expect("run plugin list");
     assert!(list_out.status.success());
@@ -369,7 +375,10 @@ fn cli_scan_export_modes_and_conflict_exit_codes() {
         String::from_utf8_lossy(&ok_file.stderr)
     );
     let content = fs::read_to_string(&export_file).expect("read out.jsonl");
-    assert!(content.contains("value_hmac"), "expected value_hmac in export: {content}");
+    assert!(
+        content.contains("value_hmac"),
+        "expected value_hmac in export: {content}"
+    );
 
     // 2. Streaming --export jsonl to stdout (no --export-out): pure JSONL, NO print_scan_outcome
     let ok_stdout = Command::new(angryscan_bin())

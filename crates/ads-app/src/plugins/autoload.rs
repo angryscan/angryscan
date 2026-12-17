@@ -95,8 +95,11 @@ pub(crate) fn autoload_workspace_plugins(
         }
 
         let override_iso = state_cfg.isolation_overrides.get(plugin_id).copied();
-        let verified = match verify_installed_module_auto_target(&plugin_dir, plugin_id, &trust_store)
-        {
+        let verified = match verify_installed_module_auto_target(
+            &plugin_dir,
+            plugin_id,
+            &trust_store,
+        ) {
             Ok(v) => v,
             Err(BundleError::InvalidRegistrySignature)
                 if override_iso == Some(IsolationOverride::InProcess) =>
@@ -136,11 +139,8 @@ pub(crate) fn autoload_workspace_plugins(
             .map_or(PluginIsolation::Auto, |m| m.isolation);
         let policy =
             ExecutionPolicy::with_override(manifest_iso, override_iso.map(map_isolation_override));
-        let mode = select_execution_mode_with_policy(
-            verified.module.abi,
-            verified.trust_origin,
-            policy,
-        )?;
+        let mode =
+            select_execution_mode_with_policy(verified.module.abi, verified.trust_origin, policy)?;
 
         match verified.module.kind {
             PluginKind::Extractor => {
@@ -210,8 +210,13 @@ pub(crate) fn autoload_workspace_plugins(
                 if !build_exporter_reg {
                     continue;
                 }
-                let backend =
-                    load_exporter_backend(&verified, mode, cfg_json_bytes, governor, memory_profile)?;
+                let backend = load_exporter_backend(
+                    &verified,
+                    mode,
+                    cfg_json_bytes,
+                    governor,
+                    memory_profile,
+                )?;
                 let backend_dyn: Arc<dyn ExporterRuntimeBackend> = backend;
                 let format_id = infer_exporter_format_id(plugin_id, manifest.as_ref());
                 let adapter = PluginExporterAdapter::new(format_id, false, backend_dyn);
@@ -357,7 +362,9 @@ fn load_exporter_backend(
                 Arc::clone(governor),
                 oop_cfg,
             )?;
-            Ok(Arc::new(PluginExporterBackend::OutOfProcess(Arc::new(pool))))
+            Ok(Arc::new(PluginExporterBackend::OutOfProcess(Arc::new(
+                pool,
+            ))))
         }
         ExecutionMode::WasmSandbox => Err(AppError::Plugin(PluginError::IncompatibleAbiForKind {
             kind: PluginKind::Exporter,

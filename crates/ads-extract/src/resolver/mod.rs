@@ -327,7 +327,8 @@ impl LocatorResolver for FormatLocatorResolver {
             Err(outcome) => return *outcome,
         };
 
-        let source: Arc<dyn RandomAccessSource> = match FileRandomAccessSource::open(effective_path) {
+        let source: Arc<dyn RandomAccessSource> = match FileRandomAccessSource::open(effective_path)
+        {
             Ok(src) => Arc::new(src),
             Err(err) => return ResolveOutcome::IoError(err.to_string()),
         };

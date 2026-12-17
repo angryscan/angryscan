@@ -8,25 +8,25 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use ads_mem::{MIB, MemoryGovernor, MemoryProfile, PoolKind};
 use ads_plugin::native_abi::{
     ADS_ABI_MINOR_V1_1, ADS_ABI_MINOR_V1_2, ADS_ABI_V1, ADS_CONNECTOR_OPEN_RANDOM_ACCESS,
-    ADS_CONNECTOR_OPEN_READ, ADS_CONNECTOR_OPEN_RECORD_STREAM, ADS_EXPORT_DISTINCT_V1_2_STRUCT_SIZE,
-    ADS_EXPORT_FINDING_V1_2_STRUCT_SIZE, ADS_EXPORT_OBJECT_STATUS_ERRORED,
-    ADS_EXPORT_OBJECT_V1_2_STRUCT_SIZE, ADS_EXPORT_SINK_MIN_V1_1_STRUCT_SIZE,
-    ADS_EXPORT_SINK_V1_2_STRUCT_SIZE, ADS_EXTRACT_CONTEXT_V1_2_STRUCT_SIZE,
-    ADS_EXTRACT_OUTCOME_COMPLETED, ADS_EXTRACT_OUTCOME_V1_2_STRUCT_SIZE,
-    ADS_EXTRACTOR_CAPABILITIES_V1_2_STRUCT_SIZE, ADS_EXTRACTOR_SINK_MIN_V1_1_STRUCT_SIZE,
-    ADS_EXTRACTOR_SINK_V1_2_STRUCT_SIZE, ADS_HOST_API_MIN_V1_1_STRUCT_SIZE, ADS_LOCATOR_DB_RECORD,
-    ADS_LOCATOR_SEGMENT_V1_2_STRUCT_SIZE, ADS_OFFSET_MAP_IDENTITY, ADS_OFFSET_MAP_RUNS,
-    ADS_OFFSET_MAP_V1_2_STRUCT_SIZE, ADS_PLUGIN_MIN_V1_STRUCT_SIZE, ADS_READ_PLAN_FULL,
-    ADS_RECORD_FIELD_V1_2_STRUCT_SIZE, AdsChunkInputV1,
-    AdsDiscoverCallbacksV1, AdsDiscoveredObjectV1, AdsEngineMatchV1, AdsExportDistinctV1,
-    AdsExportDistinctV1_2, AdsExportFindingV1, AdsExportFindingV1_2, AdsExportObjectV1,
-    AdsExportObjectV1_2, AdsExportSinkV1, AdsExtractContextV1_2, AdsExtractOutcomeV1_2,
-    AdsExtractorCapabilitiesV1_2, AdsExtractorSinkV1, AdsExtractorSourceV1,
-    AdsExtractorTierScoreV1, AdsHostApi, AdsHostApiV1, AdsLocatorSegmentV1,
-    AdsLocatorSegmentV1_2, AdsMutableSliceV1, AdsOffsetMapV1_2, AdsPluginDescriptorV1,
-    AdsPluginOpsV1, AdsProbeInfoV1, AdsRecordFieldV1, AdsRecordFieldV1_2, AdsRecordRowV1,
-    AdsSlice, AdsSpanFindingV1, NativeValidatorPlugin, decode_locator_segment_v1_2,
-    validate_plugin_descriptor_v1_1, validate_plugin_descriptor_v1_2,
+    ADS_CONNECTOR_OPEN_READ, ADS_CONNECTOR_OPEN_RECORD_STREAM,
+    ADS_EXPORT_DISTINCT_V1_2_STRUCT_SIZE, ADS_EXPORT_FINDING_V1_2_STRUCT_SIZE,
+    ADS_EXPORT_OBJECT_STATUS_ERRORED, ADS_EXPORT_OBJECT_V1_2_STRUCT_SIZE,
+    ADS_EXPORT_SINK_MIN_V1_1_STRUCT_SIZE, ADS_EXPORT_SINK_V1_2_STRUCT_SIZE,
+    ADS_EXTRACT_CONTEXT_V1_2_STRUCT_SIZE, ADS_EXTRACT_OUTCOME_COMPLETED,
+    ADS_EXTRACT_OUTCOME_V1_2_STRUCT_SIZE, ADS_EXTRACTOR_CAPABILITIES_V1_2_STRUCT_SIZE,
+    ADS_EXTRACTOR_SINK_MIN_V1_1_STRUCT_SIZE, ADS_EXTRACTOR_SINK_V1_2_STRUCT_SIZE,
+    ADS_HOST_API_MIN_V1_1_STRUCT_SIZE, ADS_LOCATOR_DB_RECORD, ADS_LOCATOR_SEGMENT_V1_2_STRUCT_SIZE,
+    ADS_OFFSET_MAP_IDENTITY, ADS_OFFSET_MAP_RUNS, ADS_OFFSET_MAP_V1_2_STRUCT_SIZE,
+    ADS_PLUGIN_MIN_V1_STRUCT_SIZE, ADS_READ_PLAN_FULL, ADS_RECORD_FIELD_V1_2_STRUCT_SIZE,
+    AdsChunkInputV1, AdsDiscoverCallbacksV1, AdsDiscoveredObjectV1, AdsEngineMatchV1,
+    AdsExportDistinctV1, AdsExportDistinctV1_2, AdsExportFindingV1, AdsExportFindingV1_2,
+    AdsExportObjectV1, AdsExportObjectV1_2, AdsExportSinkV1, AdsExtractContextV1_2,
+    AdsExtractOutcomeV1_2, AdsExtractorCapabilitiesV1_2, AdsExtractorSinkV1, AdsExtractorSourceV1,
+    AdsExtractorTierScoreV1, AdsHostApi, AdsHostApiV1, AdsLocatorSegmentV1, AdsLocatorSegmentV1_2,
+    AdsMutableSliceV1, AdsOffsetMapV1_2, AdsPluginDescriptorV1, AdsPluginOpsV1, AdsProbeInfoV1,
+    AdsRecordFieldV1, AdsRecordFieldV1_2, AdsRecordRowV1, AdsSlice, AdsSpanFindingV1,
+    NativeValidatorPlugin, decode_locator_segment_v1_2, validate_plugin_descriptor_v1_1,
+    validate_plugin_descriptor_v1_2,
 };
 use ads_plugin::{PluginError, PluginKind};
 use ads_plugin_sdk::{
@@ -38,10 +38,9 @@ use ads_plugin_sdk::{
     ExtractOutcome, ExtractorCapabilities, ExtractorPlugin, ExtractorSink, ExtractorSource,
     ExtractorTierScore, HostAllocator, HostContext, HostLogger, LocatorSegment, LogLevel,
     MutableSlice, NativePlugin, OffsetMap, OffsetRun, OwnedLocatorSegment, OwnedRecordField,
-    OwnedRecordRow,
-    ProbeInfo, ProbeMatch, ReadPlan, RecordField, RecordFieldV2, ResolvedLocatorText, SdkError,
-    SdkResult,
-    Severity, SpanFinding, ValidatorPlugin, Verdict, export_native_plugin,
+    OwnedRecordRow, ProbeInfo, ProbeMatch, ReadPlan, RecordField, RecordFieldV2,
+    ResolvedLocatorText, SdkError, SdkResult, Severity, SpanFinding, ValidatorPlugin, Verdict,
+    export_native_plugin,
 };
 
 fn governor_with_1mib_compute_scratch() -> Arc<MemoryGovernor> {
@@ -2575,7 +2574,9 @@ impl ExtractorPlugin for SampleV12Extractor {
         let mut child = sink.open_child_stream_v2(
             "part-01.txt",
             Some(4),
-            Some(LocatorSegment::ArchiveEntry { path: "part-01.txt" }),
+            Some(LocatorSegment::ArchiveEntry {
+                path: "part-01.txt",
+            }),
             Some("text/plain"),
         )?;
         child.write(b"body")?;
@@ -2662,15 +2663,7 @@ struct ExtractorSinkV11Prefix {
     reserved: u32,
     sink_ctx: *mut c_void,
     emit_chunk: Option<
-        unsafe extern "C" fn(
-            *mut c_void,
-            *const u8,
-            usize,
-            u64,
-            u8,
-            *const c_char,
-            usize,
-        ) -> i32,
+        unsafe extern "C" fn(*mut c_void, *const u8, usize, u64, u8, *const c_char, usize) -> i32,
     >,
     push_locator: Option<unsafe extern "C" fn(*mut c_void, *const AdsLocatorSegmentV1) -> i32>,
     pop_locator: Option<unsafe extern "C" fn(*mut c_void)>,
@@ -2723,11 +2716,7 @@ fn v12_extractor_works_with_v12_and_v11_hosts() {
             .iter()
             .any(|(_, m)| m == "module_dir=/opt/ads/modules/sqlite")
     );
-    assert!(
-        host.logs()
-            .iter()
-            .any(|(_, m)| m == "v12 extractor init")
-    );
+    assert!(host.logs().iter().any(|(_, m)| m == "v12 extractor init"));
 
     // 2. get_capabilities works.
     let mut caps = AdsExtractorCapabilitiesV1_2 {
@@ -2882,11 +2871,7 @@ fn v12_extractor_works_with_v12_and_v11_hosts() {
         )
     };
     assert_eq!(v11_init_st, ADS_OK);
-    assert!(
-        host.logs()
-            .iter()
-            .any(|(_, m)| m == "module_dir=<none>")
-    );
+    assert!(host.logs().iter().any(|(_, m)| m == "module_dir=<none>"));
 
     let mut v11_rec = SinkRecorder::default();
     let v11_sink = ExtractorSinkV11Prefix {
@@ -3050,9 +3035,7 @@ impl ExporterPlugin for SampleV12Exporter {
         finding: &ExportFindingV2<'_>,
         sink: &mut ExportSink<'_>,
     ) -> SdkResult<()> {
-        sink.write_all(
-            format!("FINDV2:{};", finding.value_hmac.unwrap_or("no_hmac")).as_bytes(),
-        )
+        sink.write_all(format!("FINDV2:{};", finding.value_hmac.unwrap_or("no_hmac")).as_bytes())
     }
 
     fn write_distinct(
@@ -3070,9 +3053,7 @@ impl ExporterPlugin for SampleV12Exporter {
         distinct: &ExportDistinctV2<'_>,
         sink: &mut ExportSink<'_>,
     ) -> SdkResult<()> {
-        sink.write_all(
-            format!("DISTV2:{};", distinct.value_hmac.unwrap_or("no_hmac")).as_bytes(),
-        )
+        sink.write_all(format!("DISTV2:{};", distinct.value_hmac.unwrap_or("no_hmac")).as_bytes())
     }
 
     fn finish_export(
@@ -3206,14 +3187,7 @@ fn v12_exporter_supports_v2_ops_check_cancelled_value_hmac_and_abort() {
     let obj_st = unsafe { ops.write_object_v2.unwrap()(state, export_ctx, &raw const obj_v2) };
     assert_eq!(obj_st, ADS_OK);
 
-    let (key, name, cat, masked, loc, hmac) = (
-        b"k",
-        b"n",
-        b"c",
-        b"m",
-        b"l",
-        b"deadbeef",
-    );
+    let (key, name, cat, masked, loc, hmac) = (b"k", b"n", b"c", b"m", b"l", b"deadbeef");
     let find_v2 = AdsExportFindingV1_2 {
         struct_size: ADS_EXPORT_FINDING_V1_2_STRUCT_SIZE,
         severity: Severity::High.as_u16(),
@@ -3516,11 +3490,21 @@ fn v12_extractor_get_capabilities_pointers_survive_second_instance_on_same_threa
     #[allow(unsafe_code)]
     unsafe {
         assert_eq!(
-            desc.init.unwrap()(&raw const host_table, cfg_a.as_ptr(), cfg_a.len(), &raw mut state_a),
+            desc.init.unwrap()(
+                &raw const host_table,
+                cfg_a.as_ptr(),
+                cfg_a.len(),
+                &raw mut state_a
+            ),
             ADS_OK
         );
         assert_eq!(
-            desc.init.unwrap()(&raw const host_table, cfg_b.as_ptr(), cfg_b.len(), &raw mut state_b),
+            desc.init.unwrap()(
+                &raw const host_table,
+                cfg_b.as_ptr(),
+                cfg_b.len(),
+                &raw mut state_b
+            ),
             ADS_OK
         );
     }
@@ -3544,8 +3528,14 @@ fn v12_extractor_get_capabilities_pointers_survive_second_instance_on_same_threa
     let mut caps_b = empty_caps();
     #[allow(unsafe_code)]
     unsafe {
-        assert_eq!(ops.get_capabilities.unwrap()(state_a, &raw mut caps_a), ADS_OK);
-        assert_eq!(ops.get_capabilities.unwrap()(state_b, &raw mut caps_b), ADS_OK);
+        assert_eq!(
+            ops.get_capabilities.unwrap()(state_a, &raw mut caps_a),
+            ADS_OK
+        );
+        assert_eq!(
+            ops.get_capabilities.unwrap()(state_b, &raw mut caps_b),
+            ADS_OK
+        );
     }
 
     // Both `caps_a` and `caps_b` pointers must remain valid and point to their own instance strings.
@@ -3683,7 +3673,12 @@ export_native_plugin!(
 );
 
 type RecordedOffsetMapSummary = (u32, u64, u64, u64, usize);
-type RecordedChunkV2 = (String, Option<u64>, Option<String>, Option<RecordedOffsetMapSummary>);
+type RecordedChunkV2 = (
+    String,
+    Option<u64>,
+    Option<String>,
+    Option<RecordedOffsetMapSummary>,
+);
 type RecordedChildOpenV2 = (
     String,
     Option<u64>,
@@ -3901,9 +3896,8 @@ fn v12_extractor_sink_dispatches_all_six_v12_callbacks_without_v11_fallback() {
         total: u64,
     ) -> i32 {
         let rec = unsafe { &mut *(ctx.cast::<V12SinkRecorder>()) };
-        let unit = (!structural_unit_utf8.is_null()).then(|| {
-            unsafe { slice_to_str(structural_unit_utf8, structural_unit_len) }.to_owned()
-        });
+        let unit = (!structural_unit_utf8.is_null())
+            .then(|| unsafe { slice_to_str(structural_unit_utf8, structural_unit_len) }.to_owned());
         let total_opt = (has_total != 0).then_some(total);
         rec.progress_events
             .push((scanned_bytes_delta, unit, current, total_opt));
@@ -4076,13 +4070,7 @@ fn v12_extractor_sink_dispatches_all_six_v12_callbacks_without_v11_fallback() {
                 String::from("payload"),
                 String::from("secret"),
                 vec![expected_db_seg],
-                Some((
-                    ADS_OFFSET_MAP_RUNS,
-                    200,
-                    212,
-                    12,
-                    vec![(0, 12, 200, 2, 2)],
-                )),
+                Some((ADS_OFFSET_MAP_RUNS, 200, 212, 12, vec![(0, 12, 200, 2, 2)],)),
             ),
             (String::from("plain"), String::from("ok"), vec![], None),
         ]

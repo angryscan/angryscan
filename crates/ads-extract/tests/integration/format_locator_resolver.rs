@@ -3460,7 +3460,10 @@ fn reveal_eml_mbox_rtf_and_sevenz_verified_with_mask_all_findings() {
         ContextDisplayMode::MaskAllFindings,
     );
     assert_eq!(hdr_meta.format.as_deref(), Some("eml"));
-    assert!(!hdr_snip.contains("alice@example.com"), "neighbor email must be redacted: {hdr_snip:?}");
+    assert!(
+        !hdr_snip.contains("alice@example.com"),
+        "neighbor email must be redacted: {hdr_snip:?}"
+    );
 
     let body_card = eml_findings
         .iter()
@@ -3495,8 +3498,13 @@ fn reveal_eml_mbox_rtf_and_sevenz_verified_with_mask_all_findings() {
                     .is_some_and(|s| matches!(s, LocatorSegment::ArchiveEntry { path } if path == "att-002-report.csv"))
         })
         .expect("email in base64 CSV attachment");
-    let (_att_snip, att_raw, _) =
-        assert_context_verified(&service, &key, &eml_path, att_email, ContextDisplayMode::Raw);
+    let (_att_snip, att_raw, _) = assert_context_verified(
+        &service,
+        &key,
+        &eml_path,
+        att_email,
+        ContextDisplayMode::Raw,
+    );
     assert_eq!(att_raw.as_deref(), Some("bob@example.org"));
 
     // 2. MBOX: msg-000001.eml -> part-001.txt
@@ -3549,7 +3557,10 @@ fn reveal_eml_mbox_rtf_and_sevenz_verified_with_mask_all_findings() {
         ContextDisplayMode::MaskAllFindings,
     );
     assert_eq!(rtf_meta.format.as_deref(), Some("rtf"));
-    assert!(rtf_snip.contains("Карта:"), "expected Cyrillic prefix: {rtf_snip:?}");
+    assert!(
+        rtf_snip.contains("Карта:"),
+        "expected Cyrillic prefix: {rtf_snip:?}"
+    );
     assert!(
         !rtf_snip.contains("other@example.com"),
         "neighbor email in RTF must be redacted: {rtf_snip:?}"
@@ -3827,7 +3838,10 @@ fn disguised_rtf_with_doc_or_txt_extension_at_depth_zero_supported_and_verified(
             ContextDisplayMode::MaskAllFindings,
         );
         assert_eq!(meta.format.as_deref(), Some("rtf"));
-        assert!(snip.contains("Карта:"), "expected Cyrillic prefix: {snip:?}");
+        assert!(
+            snip.contains("Карта:"),
+            "expected Cyrillic prefix: {snip:?}"
+        );
         assert!(!snip.contains("other@example.com"));
     }
 
@@ -4282,10 +4296,7 @@ fn pdf_page_resolver_falls_back_to_delegate_when_builtin_text_fails_hmac_verific
             ..
         } => {
             assert_eq!(status, SpanVerifyStatus::Verified);
-            assert_eq!(
-                matched_value.as_deref().map(String::as_str),
-                Some(email)
-            );
+            assert_eq!(matched_value.as_deref().map(String::as_str), Some(email));
         }
         other => panic!("expected Verified fallback from PDFium delegate, got {other:?}"),
     }

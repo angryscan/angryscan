@@ -11,16 +11,16 @@ use std::sync::OnceLock;
 
 use ads_plugin::native_abi::{
     ADS_EXTRACT_CONTEXT_V1_2_STRUCT_SIZE, ADS_EXTRACT_OUTCOME_COMPLETED,
-    ADS_EXTRACT_OUTCOME_ESCALATE, ADS_EXTRACT_OUTCOME_SKIPPED, ADS_EXTRACT_OUTCOME_V1_2_STRUCT_SIZE,
-    ADS_EXTRACTOR_CAPABILITIES_V1_2_STRUCT_SIZE, ADS_EXTRACTOR_OPS_V1_2_STRUCT_SIZE,
-    ADS_EXTRACTOR_SINK_MIN_V1_1_STRUCT_SIZE, ADS_MAX_RESOLVE_LOCATOR_JSON_BYTES,
-    ADS_OFFSET_MAP_IDENTITY, ADS_OFFSET_MAP_RUNS, ADS_OFFSET_MAP_V1_2_STRUCT_SIZE,
-    ADS_READ_PLAN_FAST_SCAN, ADS_READ_PLAN_FULL, ADS_RECORD_FIELD_V1_2_STRUCT_SIZE,
-    AdsChildStreamV1,
-    AdsExtractContextV1_2, AdsExtractOutcomeV1_2, AdsExtractorCapabilitiesV1_2, AdsExtractorOpsV1,
-    AdsExtractorSinkV1, AdsExtractorSourceV1, AdsExtractorTierScoreV1, AdsHostApiV1,
-    AdsMutableSliceV1, AdsOffsetMapEntryV1_2, AdsOffsetMapV1_2, AdsProbeInfoV1, AdsRecordFieldV1,
-    AdsRecordFieldV1_2, decode_locator_segment_v1_2,
+    ADS_EXTRACT_OUTCOME_ESCALATE, ADS_EXTRACT_OUTCOME_SKIPPED,
+    ADS_EXTRACT_OUTCOME_V1_2_STRUCT_SIZE, ADS_EXTRACTOR_CAPABILITIES_V1_2_STRUCT_SIZE,
+    ADS_EXTRACTOR_OPS_V1_2_STRUCT_SIZE, ADS_EXTRACTOR_SINK_MIN_V1_1_STRUCT_SIZE,
+    ADS_MAX_RESOLVE_LOCATOR_JSON_BYTES, ADS_OFFSET_MAP_IDENTITY, ADS_OFFSET_MAP_RUNS,
+    ADS_OFFSET_MAP_V1_2_STRUCT_SIZE, ADS_READ_PLAN_FAST_SCAN, ADS_READ_PLAN_FULL,
+    ADS_RECORD_FIELD_V1_2_STRUCT_SIZE, AdsChildStreamV1, AdsExtractContextV1_2,
+    AdsExtractOutcomeV1_2, AdsExtractorCapabilitiesV1_2, AdsExtractorOpsV1, AdsExtractorSinkV1,
+    AdsExtractorSourceV1, AdsExtractorTierScoreV1, AdsHostApiV1, AdsMutableSliceV1,
+    AdsOffsetMapEntryV1_2, AdsOffsetMapV1_2, AdsProbeInfoV1, AdsRecordFieldV1, AdsRecordFieldV1_2,
+    decode_locator_segment_v1_2,
 };
 
 use super::{
@@ -587,8 +587,7 @@ impl ExtractorSinkOps for FfiExtractorSink {
     #[allow(unsafe_code)]
     fn emit_record_batch_v2(&mut self, fields: &[RecordFieldV2<'_>]) -> SdkResult<()> {
         let Some(emit_v2) = self.raw.emit_record_batch_v2 else {
-            let v1_fields: Vec<RecordField<'_>> =
-                fields.iter().map(RecordFieldV2::as_v1).collect();
+            let v1_fields: Vec<RecordField<'_>> = fields.iter().map(RecordFieldV2::as_v1).collect();
             return self.emit_record_batch(&v1_fields);
         };
         if fields.is_empty() {
@@ -1283,8 +1282,7 @@ unsafe extern "C" fn extractor_resolve_archive_entry<T: ExtractorPlugin>(
             Ok(s) => s,
             Err(code) => return code,
         };
-        let Ok(entry_path) = (unsafe { read_required_str(entry_path_utf8, entry_path_len) })
-        else {
+        let Ok(entry_path) = (unsafe { read_required_str(entry_path_utf8, entry_path_len) }) else {
             return ADS_ERR_INVALID_ARGUMENT;
         };
         let child_copy = match unsafe { copy_sized_struct(out_child_stream) } {

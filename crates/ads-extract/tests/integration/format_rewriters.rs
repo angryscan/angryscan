@@ -4580,8 +4580,8 @@ fn non_goal_extensions_m3a_rejected_without_modification() {
     let end = start + card.len() as u64;
 
     let non_goal_exts = [
-        "eml", "mbox", "rtf", "7z", "rar", "cab", "iso", "cpio", "epub", "sqlite", "sqlite3",
-        "db", "parquet", "doc", "xls", "ppt", "msg", "ole2",
+        "eml", "mbox", "rtf", "7z", "rar", "cab", "iso", "cpio", "epub", "sqlite", "sqlite3", "db",
+        "parquet", "doc", "xls", "ppt", "msg", "ole2",
     ];
     for ext in non_goal_exts {
         let path = dir.path().join(format!("sample.{ext}"));

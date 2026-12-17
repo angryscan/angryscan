@@ -1706,7 +1706,10 @@ fn multiformat_additional_formats_routing_and_detected_format() {
         }
 
         fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
-            if info.head.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) {
+            if info
+                .head
+                .starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1])
+            {
                 ProbeMatch::Magic
             } else {
                 ProbeMatch::None
@@ -1739,7 +1742,10 @@ fn multiformat_additional_formats_routing_and_detected_format() {
     let sevenz_bytes = b"\x37\x7A\xBC\xAF\x27\x1Cdummy7z";
     let probe_7z = ProbeInfo::new(sevenz_bytes).with_file_name("archive.7z");
     let chain_7z = registry.escalation_chain(&probe_7z);
-    let ids_7z: Vec<&str> = chain_7z.iter().map(|c| c.capabilities.id.as_str()).collect();
+    let ids_7z: Vec<&str> = chain_7z
+        .iter()
+        .map(|c| c.capabilities.id.as_str())
+        .collect();
     assert_eq!(ids_7z, vec!["builtin.sevenz", "ads-extractor-libarchive"]);
 
     let mut sink = RecordingSink::default();
@@ -2028,7 +2034,8 @@ fn cross_format_escalation_chain_excludes_weaker_probe_match_than_magic_winner()
         "expected non-empty escalation chain for RAR magic with .7z extension"
     );
     assert_eq!(
-        chain[0].capabilities.id, "plugin.libarchive",
+        chain[0].capabilities.id,
+        "plugin.libarchive",
         "Magic-matched libarchive must run first, not ExtensionOnly builtin.sevenz; got: {:?}",
         chain
             .iter()

@@ -96,8 +96,7 @@ impl PluginLocatorDelegate {
         }
         let tail = if total_len > PROBE_HEAD_MAX_BYTES as u64 {
             let tail_start = total_len.saturating_sub(PROBE_HEAD_MAX_BYTES as u64);
-            let tail_len =
-                usize::try_from(total_len - tail_start).unwrap_or(PROBE_HEAD_MAX_BYTES);
+            let tail_len = usize::try_from(total_len - tail_start).unwrap_or(PROBE_HEAD_MAX_BYTES);
             let mut t = vec![0u8; tail_len];
             source.read_exact_at(tail_start, &mut t)?;
             Some(t)
@@ -170,9 +169,7 @@ impl LocatorResolverDelegate for PluginLocatorDelegate {
             [LocatorSegment::DbCell { .. }] => {
                 self.runtime_caps.supports_structured_records && matches_db_target()
             }
-            [
-                LocatorSegment::DocumentPage { .. } | LocatorSegment::SpreadsheetCell { .. },
-            ]
+            [LocatorSegment::DocumentPage { .. } | LocatorSegment::SpreadsheetCell { .. }]
             | [
                 LocatorSegment::DocumentPage { .. } | LocatorSegment::SpreadsheetCell { .. },
                 LocatorSegment::FileByteRange { .. },
@@ -271,7 +268,9 @@ impl LocatorResolverDelegate for PluginLocatorDelegate {
             cancel_bridge: Arc::clone(&cancel_bridge),
             on_finish: move |writer: BoundedChildSpillWriter| {
                 let ra = writer.finish_to_random_access()?;
-                *out_slot_finish.lock().unwrap_or_else(PoisonError::into_inner) = Some(ra);
+                *out_slot_finish
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(ra);
                 Ok(())
             },
         });
@@ -286,9 +285,10 @@ impl LocatorResolverDelegate for PluginLocatorDelegate {
         };
 
         let res = match ctx.cancel {
-            None => self
-                .backend
-                .resolve_archive_entry(&mut ra_source, entry_path, child_stream, None),
+            None => {
+                self.backend
+                    .resolve_archive_entry(&mut ra_source, entry_path, child_stream, None)
+            }
             Some(CancelToken::Flag(flag)) => self.backend.resolve_archive_entry(
                 &mut ra_source,
                 entry_path,
@@ -339,8 +339,7 @@ impl RandomAccessPluginSource<'_, '_> {
         let remaining = max_len.saturating_sub(self.total_compressed_credited);
         let credit = delta.min(remaining);
         if credit > 0 {
-            self.total_compressed_credited =
-                self.total_compressed_credited.saturating_add(credit);
+            self.total_compressed_credited = self.total_compressed_credited.saturating_add(credit);
             self.unreported_compressed
                 .fetch_add(credit, Ordering::Relaxed);
         }
@@ -494,9 +493,12 @@ mod tests {
             is_container: false,
             ..RuntimeExtractorCapabilities::default()
         };
-        let zip_doc_delegate =
-            PluginLocatorDelegate::new("ads-extractor-zipdoc", zip_doc_caps, Arc::new(DummyBackend))
-                .with_extensions(["zip", "tar"]);
+        let zip_doc_delegate = PluginLocatorDelegate::new(
+            "ads-extractor-zipdoc",
+            zip_doc_caps,
+            Arc::new(DummyBackend),
+        )
+        .with_extensions(["zip", "tar"]);
 
         // 1. Extensionless DB inside outer.zip must NOT inherit top_ext ("zip").
         let loc_in_zip = Locator::new(

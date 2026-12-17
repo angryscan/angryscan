@@ -62,14 +62,13 @@ pub fn verify_installed_module_dir(
         MAX_REGISTRY_INDEX_BYTES,
         BundleError::InvalidRegistryIndex,
     )?;
-    let sig_bytes = read_bounded_regular_file(
-        &canonical_dir,
-        "bundle-index.sig",
-        ED25519_SIG_LEN,
-        |_| BundleError::InvalidRegistrySignature,
-    )?;
+    let sig_bytes =
+        read_bounded_regular_file(&canonical_dir, "bundle-index.sig", ED25519_SIG_LEN, |_| {
+            BundleError::InvalidRegistrySignature
+        })?;
 
-    let (index, trust_origin) = verify_signed_registry_index(&index_bytes, &sig_bytes, trust_store)?;
+    let (index, trust_origin) =
+        verify_signed_registry_index(&index_bytes, &sig_bytes, trust_store)?;
 
     let mut matching = index
         .modules
@@ -217,13 +216,14 @@ fn verify_file_under_module_dir(
             Err(err) => return Err(err.into()),
         };
         let n_u64 = u64::try_from(n).unwrap_or(u64::MAX);
-        actual_size = actual_size
-            .checked_add(n_u64)
-            .ok_or_else(|| BundleError::ArtifactDigestMismatch {
-                filename: reported_filename.to_owned(),
-                expected: format!("{expected_size} bytes"),
-                actual: String::from("size overflow"),
-            })?;
+        actual_size =
+            actual_size
+                .checked_add(n_u64)
+                .ok_or_else(|| BundleError::ArtifactDigestMismatch {
+                    filename: reported_filename.to_owned(),
+                    expected: format!("{expected_size} bytes"),
+                    actual: String::from("size overflow"),
+                })?;
         if actual_size > expected_size {
             return Err(BundleError::ArtifactDigestMismatch {
                 filename: reported_filename.to_owned(),

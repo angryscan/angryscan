@@ -260,7 +260,10 @@ fn cmd_verify(
         report.modules.len()
     );
     for m in &report.modules {
-        println!("  {} {} ({}, {}, {})", m.id, m.version, m.kind, m.abi, m.target_triple);
+        println!(
+            "  {} {} ({}, {}, {})",
+            m.id, m.version, m.kind, m.abi, m.target_triple
+        );
     }
     if !report.trusted_keys_added.is_empty() {
         println!("trusted keys added: {}", report.trusted_keys_added.len());

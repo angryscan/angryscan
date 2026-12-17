@@ -140,7 +140,10 @@ impl ShmChannel {
         codec: ShmFrameCodec,
     ) -> io::Result<(Self, ChildTransportArgs, ParentPostSpawnFds)> {
         let shm_fd_guard = FdGuard::new(create_unix_shm_fd(SHM_TOTAL_BYTES)?);
-        let base_guard = MmapGuard::new(mmap_shm_fd(shm_fd_guard.fd(), SHM_TOTAL_BYTES)?, SHM_TOTAL_BYTES);
+        let base_guard = MmapGuard::new(
+            mmap_shm_fd(shm_fd_guard.fd(), SHM_TOTAL_BYTES)?,
+            SHM_TOTAL_BYTES,
+        );
 
         let (h2c_r, h2c_w) = create_pipe_pair_cloexec()?;
         let h2c_read_guard = FdGuard::new(h2c_r);
@@ -405,7 +408,9 @@ impl ShmChannel {
 
         loop {
             if cancel.is_some_and(CancelSignal::is_cancelled) {
-                return Err(IpcFault::TruncatedOrTimedOutFrame(String::from("cancelled")));
+                return Err(IpcFault::TruncatedOrTimedOutFrame(String::from(
+                    "cancelled",
+                )));
             }
             if ctrl.closed.load(Ordering::Acquire) != 0 {
                 return Err(IpcFault::TruncatedOrTimedOutFrame(String::from(
@@ -454,7 +459,8 @@ impl ShmChannel {
         let (ctrl, data_ptr) = self.rx_ring();
 
         // 1. Wait until at least 24-byte header is available.
-        let read_pos = self.wait_for_bytes(ctrl, SHM_FRAME_HEADER_LEN as u64, start, deadline, cancel)?;
+        let read_pos =
+            self.wait_for_bytes(ctrl, SHM_FRAME_HEADER_LEN as u64, start, deadline, cancel)?;
         let mut header = [0u8; SHM_FRAME_HEADER_LEN];
         read_ring_bytes(data_ptr, read_pos, &mut header);
 
@@ -514,7 +520,9 @@ impl ShmChannel {
                 return Ok(read_pos);
             }
             if cancel.is_some_and(CancelSignal::is_cancelled) {
-                return Err(IpcFault::TruncatedOrTimedOutFrame(String::from("cancelled")));
+                return Err(IpcFault::TruncatedOrTimedOutFrame(String::from(
+                    "cancelled",
+                )));
             }
             if ctrl.closed.load(Ordering::Acquire) != 0 {
                 // Re-check write_pos once more after observing closed.
@@ -584,7 +592,8 @@ impl ShmChannel {
         if (pfd.revents & libc::POLLIN) != 0 {
             let mut drain = [0u8; 64];
             // SAFETY: Draining non-blocking notify pipe into stack buffer.
-            let n = unsafe { libc::read(self.rx_notify_fd, drain.as_mut_ptr().cast(), drain.len()) };
+            let n =
+                unsafe { libc::read(self.rx_notify_fd, drain.as_mut_ptr().cast(), drain.len()) };
             if n == 0 {
                 return false;
             }
@@ -654,7 +663,11 @@ fn read_ring_bytes(ring_base: *const u8, pos: u64, dst: &mut [u8]) {
     unsafe {
         std::ptr::copy_nonoverlapping(ring_base.add(start), dst.as_mut_ptr(), first);
         if first < dst.len() {
-            std::ptr::copy_nonoverlapping(ring_base, dst.as_mut_ptr().add(first), dst.len() - first);
+            std::ptr::copy_nonoverlapping(
+                ring_base,
+                dst.as_mut_ptr().add(first),
+                dst.len() - first,
+            );
         }
     }
 }

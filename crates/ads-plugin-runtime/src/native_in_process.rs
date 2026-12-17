@@ -78,12 +78,12 @@ impl NativeInProcessRuntime {
         cfg_json: &[u8],
         governor: Arc<MemoryGovernor>,
     ) -> Result<LoadedNativePlugin, PluginError> {
-        let module_dir_utf8 = module_dir.to_str().ok_or_else(|| {
-            PluginError::PluginInitFailed {
+        let module_dir_utf8 = module_dir
+            .to_str()
+            .ok_or_else(|| PluginError::PluginInitFailed {
                 status: ADS_ERR_INVALID_ARGUMENT,
                 message: format!("module_dir is not valid UTF-8: {}", module_dir.display()),
-            }
-        })?;
+            })?;
 
         let host = AdsHostApi::for_kind(governor, expected_kind).with_module_dir(module_dir_utf8);
         #[allow(clippy::arc_with_non_send_sync)]
@@ -91,12 +91,11 @@ impl NativeInProcessRuntime {
         let host_table_ptr: *const AdsHostApiV1 = Arc::as_ptr(&host_table);
 
         // SAFETY: `library_path` points to a native shared library verified by the caller.
-        let library = unsafe { Library::new(library_path) }.map_err(|err| {
-            PluginError::PluginInitFailed {
+        let library =
+            unsafe { Library::new(library_path) }.map_err(|err| PluginError::PluginInitFailed {
                 status: ADS_ERR_INVALID_ARGUMENT,
                 message: format!("failed to load library '{}': {err}", library_path.display()),
-            }
-        })?;
+            })?;
         let library = Arc::new(library);
 
         // SAFETY: Resolving standard `ads_plugin_entry_v1` C-ABI entrypoint symbol.
@@ -247,15 +246,21 @@ impl LoadedNativePlugin {
         let AdsPluginOpsV1::Validator(ops) = self.ops else {
             return Err(PluginError::UnsupportedPluginKind(self.kind));
         };
-        let validate_fn = ops.validate_batch.ok_or(PluginError::PluginInvocationFailed {
-            status: ADS_ERR_INVALID_ARGUMENT,
-            message: String::from("validator missing validate_batch"),
-        })?;
+        let validate_fn = ops
+            .validate_batch
+            .ok_or(PluginError::PluginInvocationFailed {
+                status: ADS_ERR_INVALID_ARGUMENT,
+                message: String::from("validator missing validate_batch"),
+            })?;
 
         let slices: Vec<AdsSlice> = candidates
             .iter()
             .map(|c| AdsSlice {
-                ptr: if c.is_empty() { ptr::null() } else { c.as_ptr() },
+                ptr: if c.is_empty() {
+                    ptr::null()
+                } else {
+                    c.as_ptr()
+                },
                 len: c.len(),
             })
             .collect();
@@ -304,14 +309,18 @@ impl LoadedNativePlugin {
         let AdsPluginOpsV1::Analyzer(ops) = self.ops else {
             return Err(PluginError::UnsupportedPluginKind(self.kind));
         };
-        let analyze_fn = ops.analyze_batch.ok_or(PluginError::PluginInvocationFailed {
-            status: ADS_ERR_INVALID_ARGUMENT,
-            message: String::from("analyzer missing analyze_batch"),
-        })?;
-        let free_fn = ops.free_findings.ok_or(PluginError::PluginInvocationFailed {
-            status: ADS_ERR_INVALID_ARGUMENT,
-            message: String::from("analyzer missing free_findings"),
-        })?;
+        let analyze_fn = ops
+            .analyze_batch
+            .ok_or(PluginError::PluginInvocationFailed {
+                status: ADS_ERR_INVALID_ARGUMENT,
+                message: String::from("analyzer missing analyze_batch"),
+            })?;
+        let free_fn = ops
+            .free_findings
+            .ok_or(PluginError::PluginInvocationFailed {
+                status: ADS_ERR_INVALID_ARGUMENT,
+                message: String::from("analyzer missing free_findings"),
+            })?;
 
         let raw_chunks: Vec<AdsChunkInputV1> = chunks
             .iter()
@@ -362,7 +371,9 @@ impl LoadedNativePlugin {
                 if out_ptr.is_null() {
                     return Err(PluginError::PluginInvocationFailed {
                         status: ADS_ERR_INVALID_ARGUMENT,
-                        message: String::from("analyze_batch returned NULL findings with count > 0"),
+                        message: String::from(
+                            "analyze_batch returned NULL findings with count > 0",
+                        ),
                     });
                 }
                 // SAFETY: Plugin guarantees `[out_ptr, out_ptr + out_count)` is valid until `free_findings`.
@@ -438,7 +449,8 @@ impl LoadedNativePlugin {
         }
 
         // SAFETY: Pointers remain valid for the lifetime of `self.state`.
-        let format_name = unsafe { decode_utf8_required(raw.format_name_utf8, raw.format_name_len) }?;
+        let format_name =
+            unsafe { decode_utf8_required(raw.format_name_utf8, raw.format_name_len) }?;
         // SAFETY: Pointers remain valid for the lifetime of `self.state`.
         let supported_raw =
             unsafe { decode_utf8_optional(raw.supported_formats_utf8, raw.supported_formats_len) }?;
@@ -465,10 +477,7 @@ impl LoadedNativePlugin {
 
     /// Invokes `probe` on an `Extractor` plugin.
     #[allow(unsafe_code)]
-    pub fn probe(
-        &self,
-        info: &RuntimeProbeInfo,
-    ) -> Result<RuntimeExtractorTierScore, PluginError> {
+    pub fn probe(&self, info: &RuntimeProbeInfo) -> Result<RuntimeExtractorTierScore, PluginError> {
         let AdsPluginOpsV1::Extractor(ops) = self.ops else {
             return Err(PluginError::UnsupportedPluginKind(self.kind));
         };
@@ -480,7 +489,11 @@ impl LoadedNativePlugin {
         let (tail_slice, has_tail) = match info.tail.as_deref() {
             Some(t) => (
                 AdsSlice {
-                    ptr: if t.is_empty() { ptr::null() } else { t.as_ptr() },
+                    ptr: if t.is_empty() {
+                        ptr::null()
+                    } else {
+                        t.as_ptr()
+                    },
                     len: t.len(),
                 },
                 1u8,
@@ -632,7 +645,11 @@ impl LoadedNativePlugin {
             .unwrap_or(ADS_ERR_INTERNAL_PANIC);
 
             if status != ADS_OK {
-                if let Some(err) = sink_state.last_error.take().or(source_state.last_error.take()) {
+                if let Some(err) = sink_state
+                    .last_error
+                    .take()
+                    .or(source_state.last_error.take())
+                {
                     return Err(err);
                 }
                 return Err(PluginError::PluginInvocationFailed {
@@ -646,10 +663,12 @@ impl LoadedNativePlugin {
             return decode_extract_outcome(&outcome);
         }
 
-        let extract_v1 = ops.extract_stream.ok_or(PluginError::PluginInvocationFailed {
-            status: ADS_ERR_INVALID_ARGUMENT,
-            message: String::from("extractor missing extract_stream"),
-        })?;
+        let extract_v1 = ops
+            .extract_stream
+            .ok_or(PluginError::PluginInvocationFailed {
+                status: ADS_ERR_INVALID_ARGUMENT,
+                message: String::from("extractor missing extract_stream"),
+            })?;
         // SAFETY: All pointers remain valid for the duration of `extract_stream`.
         let status = catch_unwind(AssertUnwindSafe(|| unsafe {
             extract_v1(
@@ -661,7 +680,11 @@ impl LoadedNativePlugin {
         }))
         .unwrap_or(ADS_ERR_INTERNAL_PANIC);
         if status != ADS_OK {
-            if let Some(err) = sink_state.last_error.take().or(source_state.last_error.take()) {
+            if let Some(err) = sink_state
+                .last_error
+                .take()
+                .or(source_state.last_error.take())
+            {
                 return Err(err);
             }
             return Err(PluginError::PluginInvocationFailed {
@@ -792,12 +815,12 @@ impl LoadedNativePlugin {
                 message: String::from("extractor does not implement v1.2 resolve_archive_entry"),
             });
         }
-        let resolve_fn =
-            ops.resolve_archive_entry
-                .ok_or(PluginError::PluginInvocationFailed {
-                    status: ADS_ERR_INVALID_ARGUMENT,
-                    message: String::from("extractor resolve_archive_entry is NULL"),
-                })?;
+        let resolve_fn = ops
+            .resolve_archive_entry
+            .ok_or(PluginError::PluginInvocationFailed {
+                status: ADS_ERR_INVALID_ARGUMENT,
+                message: String::from("extractor resolve_archive_entry is NULL"),
+            })?;
 
         let mut source_state = SourceCallbackState {
             source,
@@ -1583,7 +1606,8 @@ fn decode_extract_outcome(
     match outcome.kind {
         ADS_EXTRACT_OUTCOME_COMPLETED => {
             // SAFETY: Pointers valid until next plugin call on this thread.
-            let encoding = unsafe { decode_utf8_optional(outcome.encoding_utf8, outcome.encoding_len) }?;
+            let encoding =
+                unsafe { decode_utf8_optional(outcome.encoding_utf8, outcome.encoding_len) }?;
             // SAFETY: Pointers valid until next plugin call on this thread.
             let detected_format = unsafe {
                 decode_utf8_optional(outcome.detected_format_utf8, outcome.detected_format_len)
@@ -2140,8 +2164,7 @@ unsafe extern "C" fn sink_emit_progress_cb(
         // SAFETY: `sink_ctx` points to live `SinkCallbackState`.
         let state = unsafe { &mut *sink_ctx.cast::<SinkCallbackState<'_, '_>>() };
         // SAFETY: Optional string valid for callback.
-        let Ok(unit) =
-            (unsafe { decode_utf8_optional(structural_unit_utf8, structural_unit_len) })
+        let Ok(unit) = (unsafe { decode_utf8_optional(structural_unit_utf8, structural_unit_len) })
         else {
             return ADS_ERR_INVALID_ARGUMENT;
         };
@@ -2179,7 +2202,10 @@ unsafe extern "C" fn sink_escalate_cb(
         let Ok(detail) = (unsafe { decode_utf8_optional(detail_utf8, detail_len) }) else {
             return ADS_ERR_INVALID_ARGUMENT;
         };
-        match state.sink.escalate(reason_code, detail.as_deref().unwrap_or("")) {
+        match state
+            .sink
+            .escalate(reason_code, detail.as_deref().unwrap_or(""))
+        {
             Ok(()) => ADS_OK,
             Err(err) => {
                 state.last_error = Some(err);

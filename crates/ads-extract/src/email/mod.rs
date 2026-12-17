@@ -12,9 +12,7 @@ use encoding_rs::Encoding;
 use crate::source::RandomAccessSource;
 
 pub use eml::{EmlExtractor, MAX_MIME_DEPTH, MAX_MIME_PARTS};
-pub(crate) use eml::{
-    extract_eml_header_value, extract_eml_part_by_name, is_eml_magic,
-};
+pub(crate) use eml::{extract_eml_header_value, extract_eml_part_by_name, is_eml_magic};
 pub use mbox::MboxExtractor;
 pub(crate) use mbox::{extract_mbox_message_by_name, is_mbox_magic};
 
@@ -412,9 +410,9 @@ impl<R: Read> CharsetTranscodingReader<R> {
             if self.out_buf.capacity() - self.out_buf.len() < min_cap {
                 self.out_buf.reserve(min_cap);
             }
-            let (res, read, _) = self
-                .decoder
-                .decode_to_string(&self.in_buf, &mut self.out_buf, self.in_eof);
+            let (res, read, _) =
+                self.decoder
+                    .decode_to_string(&self.in_buf, &mut self.out_buf, self.in_eof);
             if read > 0 {
                 self.in_buf.drain(..read);
             }

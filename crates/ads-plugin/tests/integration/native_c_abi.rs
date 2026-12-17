@@ -15,7 +15,7 @@ use ads_plugin::native_abi::{
     ADS_EXTRACTOR_CAPABILITIES_V1_2_STRUCT_SIZE, ADS_EXTRACTOR_OPS_MIN_V1_STRUCT_SIZE,
     ADS_EXTRACTOR_OPS_V1_2_STRUCT_SIZE, ADS_EXTRACTOR_SINK_MIN_V1_1_STRUCT_SIZE,
     ADS_EXTRACTOR_SINK_V1_2_STRUCT_SIZE, ADS_HOST_API_MIN_V1_1_STRUCT_SIZE,
-    ADS_HOST_API_V1_2_STRUCT_SIZE, ADS_LOCATOR_DOCUMENT_PAGE, ADS_LOCATOR_DB_RECORD,
+    ADS_HOST_API_V1_2_STRUCT_SIZE, ADS_LOCATOR_DB_RECORD, ADS_LOCATOR_DOCUMENT_PAGE,
     ADS_LOCATOR_SEGMENT_V1_2_STRUCT_SIZE, ADS_LOCATOR_SPREADSHEET_CELL,
     ADS_OFFSET_MAP_V1_2_STRUCT_SIZE, ADS_PLUGIN_MIN_V1_STRUCT_SIZE,
     ADS_RECORD_FIELD_V1_2_STRUCT_SIZE, ADS_VALIDATOR_OPS_MIN_V1_STRUCT_SIZE, AdsAnalyzerOpsV1,
@@ -31,8 +31,8 @@ use ads_plugin::native_abi::{
     decode_locator_segment_v1_2, validate_plugin_descriptor, validate_plugin_descriptor_v1_1,
     validate_plugin_descriptor_v1_2,
 };
-use ads_types::LocatorSegment as CoreLocatorSegment;
 use ads_plugin::{PluginError, PluginKind};
+use ads_types::LocatorSegment as CoreLocatorSegment;
 use ads_validate::Verdict;
 use tempfile::TempDir;
 
@@ -1126,12 +1126,10 @@ fn c11_abi_v1_1_struct_layout_parity() {
     }
 
     assert!(
-        (ADS_EXTRACTOR_OPS_MIN_V1_STRUCT_SIZE as usize)
-            <= std::mem::size_of::<AdsExtractorOpsV1>()
+        (ADS_EXTRACTOR_OPS_MIN_V1_STRUCT_SIZE as usize) <= std::mem::size_of::<AdsExtractorOpsV1>()
     );
     assert!(
-        (ADS_EXPORTER_OPS_MIN_V1_STRUCT_SIZE as usize)
-            <= std::mem::size_of::<AdsExporterOpsV1>()
+        (ADS_EXPORTER_OPS_MIN_V1_STRUCT_SIZE as usize) <= std::mem::size_of::<AdsExporterOpsV1>()
     );
     assert_eq!(
         ADS_EXTRACTOR_OPS_V1_2_STRUCT_SIZE as usize,
@@ -1441,7 +1439,9 @@ fn c11_abi_v1_2_struct_layout_parity_descriptors_and_64bit_locators() {
     std::fs::write(&src_path, C11_V1_2_LAYOUT_AND_DESCRIPTORS_SOURCE).expect("write v12.c");
 
     let output = Command::new("cc")
-        .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC"])
+        .args([
+            "-std=c11", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC",
+        ])
         .arg("-I")
         .arg(&include_dir)
         .arg(&src_path)

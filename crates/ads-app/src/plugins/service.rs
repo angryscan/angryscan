@@ -4,7 +4,9 @@
 use std::fs;
 use std::path::Path;
 
-use ads_config::{ConfigError, IsolationOverride, PluginStateConfig, WorkspaceStore, validate_safe_id};
+use ads_config::{
+    ConfigError, IsolationOverride, PluginStateConfig, WorkspaceStore, validate_safe_id,
+};
 use ads_pack::{builtin_pubkeys, parse_pubkey_hex};
 use ads_plugin::{
     BundleError, BundleStreamLimits, ExecutionPolicy, NativeTrustOrigin, PluginAbi, PluginError,
@@ -266,15 +268,12 @@ impl<'a> PluginService<'a> {
             }));
         }
 
-        let manifest_iso = load_verified_manifest(&verified)?
-            .map_or(PluginIsolation::Auto, |m| m.isolation);
+        let manifest_iso =
+            load_verified_manifest(&verified)?.map_or(PluginIsolation::Auto, |m| m.isolation);
         let policy =
             ExecutionPolicy::with_override(manifest_iso, override_iso.map(map_isolation_override));
-        let _ = select_execution_mode_with_policy(
-            verified.module.abi,
-            verified.trust_origin,
-            policy,
-        )?;
+        let _ =
+            select_execution_mode_with_policy(verified.module.abi, verified.trust_origin, policy)?;
 
         if state.enabled.iter().any(|existing| existing == id) {
             return Ok(false);

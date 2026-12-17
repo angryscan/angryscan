@@ -79,16 +79,14 @@ impl PluginExtractorAdapter {
         fallback_format_name: impl Into<String>,
         backend: Arc<dyn ExtractorRuntimeBackend>,
     ) -> Result<Self, PluginError> {
-        let runtime_caps = backend
-            .extractor_capabilities(None)?
-            .unwrap_or_else(|| {
-                let fmt = fallback_format_name.into();
-                RuntimeExtractorCapabilities {
-                    supported_formats: vec![fmt.clone()],
-                    format_name: fmt,
-                    ..RuntimeExtractorCapabilities::default()
-                }
-            });
+        let runtime_caps = backend.extractor_capabilities(None)?.unwrap_or_else(|| {
+            let fmt = fallback_format_name.into();
+            RuntimeExtractorCapabilities {
+                supported_formats: vec![fmt.clone()],
+                format_name: fmt,
+                ..RuntimeExtractorCapabilities::default()
+            }
+        });
         Ok(Self::new(plugin_id, tier, runtime_caps, backend))
     }
 
@@ -242,10 +240,12 @@ impl FormatExtractor for PluginExtractorAdapter {
                 self.backend
                     .extract_stream(&mut source, &rt_ctx, &mut sink, Some(flag))
             }
-            Some(CancelToken::Callback(cb)) => {
-                self.backend
-                    .extract_stream_with_cancel_fn(&mut source, &rt_ctx, &mut sink, Some(cb))
-            }
+            Some(CancelToken::Callback(cb)) => self.backend.extract_stream_with_cancel_fn(
+                &mut source,
+                &rt_ctx,
+                &mut sink,
+                Some(cb),
+            ),
         };
 
         let recorded_child_err = sink.take_child_error();
@@ -346,8 +346,7 @@ impl AdapterExtractSource<'_, '_, '_> {
             delta
         };
         if credit > 0 {
-            self.total_compressed_credited =
-                self.total_compressed_credited.saturating_add(credit);
+            self.total_compressed_credited = self.total_compressed_credited.saturating_add(credit);
             self.unreported_compressed
                 .fetch_add(credit, Ordering::Relaxed);
         }
@@ -548,9 +547,9 @@ impl<'b> RuntimeExtractorSink<'b> for AdapterExtractorSink<'_, 'b, '_> {
             return Err(self.record_sink_error(err));
         }
         if let Err(msg) = validate_safe_archive_entry_path(entry_path) {
-            return Err(self.record_sink_error(ExtractError::Corrupt(format!(
-                "UnsafeArchivePath: {msg}"
-            ))));
+            return Err(
+                self.record_sink_error(ExtractError::Corrupt(format!("UnsafeArchivePath: {msg}")))
+            );
         }
         let quota = match self.ensure_quota() {
             Ok(q) => q,
@@ -612,7 +611,10 @@ impl<'b> RuntimeExtractorSink<'b> for AdapterExtractorSink<'_, 'b, '_> {
                     .with_offset_map(f.offset_map.as_ref().map(convert_offset_map))
             })
             .collect();
-        if let Err(err) = self.emitter.emit(ExtractEvent::RecordBatch { fields: owned }) {
+        if let Err(err) = self
+            .emitter
+            .emit(ExtractEvent::RecordBatch { fields: owned })
+        {
             return Err(self.record_sink_error(err));
         }
         Ok(())
@@ -628,10 +630,13 @@ impl<'b> RuntimeExtractorSink<'b> for AdapterExtractorSink<'_, 'b, '_> {
         if let Err(err) = self.emitter.mark_committed() {
             return Err(self.record_sink_error(err));
         }
-        let structural = progress
-            .structural_unit
-            .as_deref()
-            .map(|unit| (parse_structural_unit(unit), progress.current, progress.total));
+        let structural = progress.structural_unit.as_deref().map(|unit| {
+            (
+                parse_structural_unit(unit),
+                progress.current,
+                progress.total,
+            )
+        });
         if let Err(err) = self.emitter.emit(ExtractEvent::Progress {
             scanned_bytes_delta: progress.scanned_bytes_delta,
             structural,

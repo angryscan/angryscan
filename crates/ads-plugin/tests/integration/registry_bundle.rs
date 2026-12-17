@@ -1068,11 +1068,7 @@ fn streaming_verifier_enforces_max_entries_before_signature_check() {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn companion_json(
-    filename: &str,
-    bytes: &[u8],
-    install_relpath: Option<&str>,
-) -> String {
+fn companion_json(filename: &str, bytes: &[u8], install_relpath: Option<&str>) -> String {
     let sha = hex::encode(Sha256::digest(bytes));
     let rel_field = match install_relpath {
         Some(rel) => format!(r#", "install_relpath": "{}""#, rel.replace('\\', "\\\\")),
@@ -1182,10 +1178,7 @@ fn companions_verified_by_bytes_and_streaming_and_installed_per_module() {
         verified.artifacts.get("libpdfium.so").unwrap(),
         libpdfium_so
     );
-    assert_eq!(
-        verified.artifacts.get("pdfium-ru.ftl").unwrap(),
-        pdfium_ftl
-    );
+    assert_eq!(verified.artifacts.get("pdfium-ru.ftl").unwrap(), pdfium_ftl);
 
     // 2. verify_adsbundle_file_streaming verifies main artifacts + all companions.
     let tmp = tempfile::TempDir::new().expect("tempdir");

@@ -183,8 +183,11 @@ fn plugin_configs_reject_invalid_toml_unknown_fields_and_invalid_enums() {
     ));
 
     // Invalid TOML syntax in trust.toml
-    fs::write(store.paths().plugins_trust_path(), "schema_version = [unclosed")
-        .expect("write syntax error trust.toml");
+    fs::write(
+        store.paths().plugins_trust_path(),
+        "schema_version = [unclosed",
+    )
+    .expect("write syntax error trust.toml");
     assert!(matches!(
         store.load_plugin_trust(),
         Err(ConfigError::InvalidConfig { .. })

@@ -368,7 +368,9 @@ impl ExtractorRuntimeBackend for PluginExtractorBackend {
         cancel: Option<&AtomicBool>,
     ) -> Result<Option<RuntimeExtractorCapabilities>, PluginError> {
         match self {
-            Self::NativeInProcess(p) => ExtractorRuntimeBackend::extractor_capabilities(&**p, cancel),
+            Self::NativeInProcess(p) => {
+                ExtractorRuntimeBackend::extractor_capabilities(&**p, cancel)
+            }
             Self::OutOfProcess(p) => ExtractorRuntimeBackend::extractor_capabilities(&**p, cancel),
             Self::Wasm(p) => ExtractorRuntimeBackend::extractor_capabilities(&**p, cancel),
         }
@@ -675,7 +677,10 @@ impl<F> MeteredChildStream<'_, F>
 where
     F: FnOnce(BoundedChildSpillWriter) -> Result<(), ExtractError> + Send,
 {
-    fn record_error(child_error: &Arc<Mutex<Option<ExtractError>>>, err: ExtractError) -> PluginError {
+    fn record_error(
+        child_error: &Arc<Mutex<Option<ExtractError>>>,
+        err: ExtractError,
+    ) -> PluginError {
         let status = match &err {
             ExtractError::Cancelled => ADS_ERR_CANCELLED_STATUS,
             ExtractError::Quota(_) | ExtractError::Pool(_) => ADS_ERR_RESOURCE_LIMIT,
@@ -702,16 +707,19 @@ where
             || self.cancel_bridge.load(Ordering::Relaxed)
         {
             self.cancel_bridge.store(true, Ordering::Relaxed);
-            return Err(Self::record_error(&self.child_error, ExtractError::Cancelled));
+            return Err(Self::record_error(
+                &self.child_error,
+                ExtractError::Cancelled,
+            ));
         }
         // Atomically claim all compressed bytes read since the previous child write across
         // all open child streams (including pre-buffered headers/solid blocks/read-ahead).
         let compressed_delta = self.unreported_compressed.swap(0, Ordering::Relaxed);
         let expanded_delta = u64::try_from(data.len()).unwrap_or(u64::MAX);
 
-        if let Err(err) =
-            self.quota
-                .record_expansion(self.depth, compressed_delta, expanded_delta)
+        if let Err(err) = self
+            .quota
+            .record_expansion(self.depth, compressed_delta, expanded_delta)
         {
             return Err(Self::record_error(&self.child_error, err));
         }

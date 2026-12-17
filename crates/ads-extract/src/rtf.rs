@@ -304,7 +304,11 @@ impl<'a, S: CanonicalTextSink + ?Sized> RtfParser<'a, S> {
         Ok(())
     }
 
-    fn record_quota(&mut self, raw_bytes_read: u64, expanded_delta: u64) -> Result<(), ExtractError> {
+    fn record_quota(
+        &mut self,
+        raw_bytes_read: u64,
+        expanded_delta: u64,
+    ) -> Result<(), ExtractError> {
         let raw_delta = raw_bytes_read.saturating_sub(self.last_reported_raw);
         self.last_reported_raw = raw_bytes_read;
         if raw_delta == 0 && expanded_delta == 0 {
@@ -376,7 +380,11 @@ impl<'a, S: CanonicalTextSink + ?Sized> RtfParser<'a, S> {
         Ok(())
     }
 
-    fn handle_unicode_escape(&mut self, param: i32, raw_bytes_read: u64) -> Result<(), ExtractError> {
+    fn handle_unicode_escape(
+        &mut self,
+        param: i32,
+        raw_bytes_read: u64,
+    ) -> Result<(), ExtractError> {
         self.flush_hex_buf(raw_bytes_read)?;
         let unit = if param < 0 {
             u16::try_from(param.saturating_add(65_536)).unwrap_or(0xFFFD)
@@ -389,8 +397,7 @@ impl<'a, S: CanonicalTextSink + ?Sized> RtfParser<'a, S> {
             self.pending_high_surrogate = Some(unit);
         } else if (0xDC00..=0xDFFF).contains(&unit) {
             if let Some(hi) = self.pending_high_surrogate.take() {
-                let cp =
-                    0x10000u32 + ((u32::from(hi - 0xD800)) << 10) + u32::from(unit - 0xDC00);
+                let cp = 0x10000u32 + ((u32::from(hi - 0xD800)) << 10) + u32::from(unit - 0xDC00);
                 let ch = char::from_u32(cp).unwrap_or('\u{FFFD}');
                 self.push_text_char(ch, raw_bytes_read)?;
             } else {
@@ -659,10 +666,11 @@ pub(crate) fn decode_rtf_stream<R: Read, S: CanonicalTextSink + ?Sized>(
                                 }
                                 if has_digits {
                                     let signed = if negative { -acc } else { acc };
-                                    param = Some(
-                                        i32::try_from(signed)
-                                            .unwrap_or(if negative { i32::MIN } else { i32::MAX }),
-                                    );
+                                    param = Some(i32::try_from(signed).unwrap_or(if negative {
+                                        i32::MIN
+                                    } else {
+                                        i32::MAX
+                                    }));
                                 } else if negative {
                                     // `'-'` was not followed by a digit (e.g. `\plain-text`):
                                     // restore `'-'` so it is emitted as literal text.
@@ -847,10 +855,18 @@ mod tests {
         assert!(sink.text.contains("Привет"), "got: {:?}", sink.text);
         assert!(sink.text.contains('\u{B1E0}'), "got: {:?}", sink.text);
         assert!(sink.text.contains('😀'), "got: {:?}", sink.text);
-        assert!(!sink.text.contains("SecretGenerator"), "got: {:?}", sink.text);
+        assert!(
+            !sink.text.contains("SecretGenerator"),
+            "got: {:?}",
+            sink.text
+        );
         assert!(!sink.text.contains("89504E47"), "got: {:?}", sink.text);
         assert!(!sink.text.contains("ABCD"), "got: {:?}", sink.text);
-        assert!(sink.text.contains("Tail\nNext\tLine"), "got: {:?}", sink.text);
+        assert!(
+            sink.text.contains("Tail\nNext\tLine"),
+            "got: {:?}",
+            sink.text
+        );
     }
 
     #[test]
@@ -932,7 +948,11 @@ mod tests {
         let mut sink = CollectSink::default();
         let mut emitter = AttemptEmitter::new(&mut sink, None);
         let outcome = ext
-            .extract(&mut ExtractInput::from_slice(rtf.as_bytes()), &ctx, &mut emitter)
+            .extract(
+                &mut ExtractInput::from_slice(rtf.as_bytes()),
+                &ctx,
+                &mut emitter,
+            )
             .unwrap();
         assert!(matches!(outcome, ExtractOutcome::Completed { .. }));
         assert_eq!(

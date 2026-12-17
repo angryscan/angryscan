@@ -67,15 +67,12 @@ fn is_ctime_date(tokens: &[&str]) -> bool {
     let mon_ok = CTIME_MONTHS
         .iter()
         .any(|m| m.eq_ignore_ascii_case(tokens[1]));
-    let mday_ok = tokens[2]
-        .parse::<u8>()
-        .is_ok_and(|d| (1..=31).contains(&d));
+    let mday_ok = tokens[2].parse::<u8>().is_ok_and(|d| (1..=31).contains(&d));
     let time_ok = is_hhmmss(tokens[3]);
     if !(day_ok && mon_ok && mday_ok && time_ok) {
         return false;
     }
-    is_four_digit_year(tokens[4])
-        || (tokens.len() >= 6 && is_four_digit_year(tokens[5]))
+    is_four_digit_year(tokens[4]) || (tokens.len() >= 6 && is_four_digit_year(tokens[5]))
 }
 
 fn is_loose_mbox_date(tokens: &[&str]) -> bool {
@@ -152,11 +149,7 @@ struct MboxSplitter<'a, R: BufRead> {
 }
 
 impl<'a, R: BufRead> MboxSplitter<'a, R> {
-    fn new(
-        reader: R,
-        tripwire: Arc<QuotaTripwire>,
-        cancel: Option<CancelToken<'a>>,
-    ) -> Self {
+    fn new(reader: R, tripwire: Arc<QuotaTripwire>, cancel: Option<CancelToken<'a>>) -> Self {
         Self {
             reader,
             raw_counter: Arc::new(AtomicU64::new(0)),

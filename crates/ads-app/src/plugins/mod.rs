@@ -10,7 +10,9 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 
-use ads_config::{ConfigError, IsolationOverride, PluginTrustConfig, SecretRef, WorkspaceStore, expand_tilde};
+use ads_config::{
+    ConfigError, IsolationOverride, PluginTrustConfig, SecretRef, WorkspaceStore, expand_tilde,
+};
 use ads_pack::{builtin_pubkeys, parse_pubkey_hex, parse_pubkeys_text};
 use ads_plugin::{
     BundleError, ConfigSchema, ExecutionMode, IsolationPolicy, NativeTrustOrigin, PluginError,
@@ -316,7 +318,10 @@ pub(crate) fn read_bounded_regular_text(path: &Path, max_bytes: usize) -> Result
         )));
     }
     String::from_utf8(buf).map_err(|err| {
-        AppError::InvalidInput(format!("file '{}' is not valid UTF-8: {err}", path.display()))
+        AppError::InvalidInput(format!(
+            "file '{}' is not valid UTF-8: {err}",
+            path.display()
+        ))
     })
 }
 

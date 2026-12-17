@@ -4717,7 +4717,9 @@ fn emit_progress_resets_coarse_clock_under_100ms_stall_timeout() {
             Ok(())
         }
         fn open(&self, _obj: &DiscoveredObject) -> Result<OpenedObject, DataSourceError> {
-            Ok(OpenedObject::RandomAccess(Arc::new(b"0123456789abcdef".to_vec())))
+            Ok(OpenedObject::RandomAccess(Arc::new(
+                b"0123456789abcdef".to_vec(),
+            )))
         }
     }
 
@@ -4828,7 +4830,9 @@ fn pause_mid_extraction_rolls_back_without_errored_or_supervisor_fault() {
             Ok(())
         }
         fn open(&self, _obj: &DiscoveredObject) -> Result<OpenedObject, DataSourceError> {
-            Ok(OpenedObject::RandomAccess(Arc::new(b"0123456789abcdef".to_vec())))
+            Ok(OpenedObject::RandomAccess(Arc::new(
+                b"0123456789abcdef".to_vec(),
+            )))
         }
     }
 

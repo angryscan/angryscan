@@ -153,9 +153,7 @@ pub(crate) fn is_eml_magic(head: &[u8]) -> bool {
 fn is_valid_rfc5322_field_name(name: &[u8]) -> bool {
     !name.is_empty()
         && name.len() <= 128
-        && name
-            .iter()
-            .all(|&b| (33..=126).contains(&b) && b != b':')
+        && name.iter().all(|&b| (33..=126).contains(&b) && b != b':')
 }
 
 /// Pure-Rust `EML` (RFC 5322 / MIME) container extractor (`builtin.eml`).
@@ -214,19 +212,20 @@ impl FormatExtractor for EmlExtractor {
         emit_header_record_batch(&headers, emitter)?;
 
         let mut part_counter = 0usize;
-        let mut on_part = |entry_path: String, child_data: ChildStreamData| -> Result<(), ExtractError> {
-            let known_len = match &child_data {
-                ChildStreamData::Bytes(b) => Some(u64::try_from(b.len()).unwrap_or(u64::MAX)),
-                ChildStreamData::RandomAccess(ra) => Some(ra.len()),
-                ChildStreamData::Reader(_) => None,
+        let mut on_part =
+            |entry_path: String, child_data: ChildStreamData| -> Result<(), ExtractError> {
+                let known_len = match &child_data {
+                    ChildStreamData::Bytes(b) => Some(u64::try_from(b.len()).unwrap_or(u64::MAX)),
+                    ChildStreamData::RandomAccess(ra) => Some(ra.len()),
+                    ChildStreamData::Reader(_) => None,
+                };
+                emitter.emit(ExtractEvent::ChildStream {
+                    entry_path: entry_path.clone(),
+                    data: child_data,
+                    known_len,
+                    locator_segment: LocatorSegment::ArchiveEntry { path: entry_path },
+                })
             };
-            emitter.emit(ExtractEvent::ChildStream {
-                entry_path: entry_path.clone(),
-                data: child_data,
-                known_len,
-                locator_segment: LocatorSegment::ArchiveEntry { path: entry_path },
-            })
-        };
 
         walk_mime_entity_streaming(
             &*source,
@@ -270,16 +269,17 @@ pub(crate) fn extract_eml_part_by_name(
 
     let mut part_counter = 0usize;
     let mut found: Option<Arc<dyn RandomAccessSource>> = None;
-    let mut on_part = |_entry_path: String, child_data: ChildStreamData| -> Result<(), ExtractError> {
-        if found.is_none() {
-            found = Some(match child_data {
-                ChildStreamData::RandomAccess(ra) => ra,
-                ChildStreamData::Bytes(b) => Arc::new(b),
-                ChildStreamData::Reader(_) => unreachable!(),
-            });
-        }
-        Ok(())
-    };
+    let mut on_part =
+        |_entry_path: String, child_data: ChildStreamData| -> Result<(), ExtractError> {
+            if found.is_none() {
+                found = Some(match child_data {
+                    ChildStreamData::RandomAccess(ra) => ra,
+                    ChildStreamData::Bytes(b) => Arc::new(b),
+                    ChildStreamData::Reader(_) => unreachable!(),
+                });
+            }
+            Ok(())
+        };
 
     walk_mime_entity_streaming(
         source,
@@ -329,8 +329,8 @@ fn parse_header_block_from_source(
     end: u64,
 ) -> Result<(Vec<RawHeader>, u64), ExtractError> {
     let avail = end.saturating_sub(start);
-    let read_len = usize::try_from(avail.min(MAX_HEADER_BLOCK_BYTES as u64))
-        .unwrap_or(MAX_HEADER_BLOCK_BYTES);
+    let read_len =
+        usize::try_from(avail.min(MAX_HEADER_BLOCK_BYTES as u64)).unwrap_or(MAX_HEADER_BLOCK_BYTES);
     let mut buf = vec![0u8; read_len];
     if read_len > 0 {
         source.read_exact_at(start, &mut buf)?;
@@ -341,8 +341,7 @@ fn parse_header_block_from_source(
 
     while pos < buf.len() {
         let line_start = pos;
-        let line_end =
-            memchr::memchr(b'\n', &buf[pos..]).map_or(buf.len(), |rel| pos + rel + 1);
+        let line_end = memchr::memchr(b'\n', &buf[pos..]).map_or(buf.len(), |rel| pos + rel + 1);
         pos = line_end;
 
         let line = strip_crlf(&buf[line_start..line_end]);
@@ -368,7 +367,9 @@ fn parse_header_block_from_source(
 
         if let Some(colon) = line.iter().position(|&b| b == b':') {
             let name = String::from_utf8_lossy(&line[..colon]).trim().to_owned();
-            let val = String::from_utf8_lossy(&line[colon + 1..]).trim().to_owned();
+            let val = String::from_utf8_lossy(&line[colon + 1..])
+                .trim()
+                .to_owned();
             if !name.is_empty() {
                 headers.push(RawHeader { name, value: val });
             }
@@ -404,10 +405,7 @@ fn group_decoded_headers(headers: &[RawHeader]) -> Vec<(String, String)> {
             map.insert(key, (h.name.clone(), decoded));
         }
     }
-    order
-        .into_iter()
-        .filter_map(|k| map.remove(&k))
-        .collect()
+    order.into_iter().filter_map(|k| map.remove(&k)).collect()
 }
 
 fn emit_header_record_batch(
@@ -615,7 +613,10 @@ where
         || (raw_filename.is_some() && !matches!(content_type.as_str(), "text/plain" | "text/html"));
 
     let (entry_path, transcode_charset) = if is_attachment {
-        (sanitize_mime_attachment_name(raw_filename.as_deref(), idx), None)
+        (
+            sanitize_mime_attachment_name(raw_filename.as_deref(), idx),
+            None,
+        )
     } else if content_type == "message/rfc822" {
         (format!("part-{idx:03}.eml"), None)
     } else if content_type == "text/plain" {
@@ -629,7 +630,10 @@ where
             resolve_non_utf8_encoding(get_param(&ct_params, "charset")),
         )
     } else {
-        (sanitize_mime_attachment_name(raw_filename.as_deref(), idx), None)
+        (
+            sanitize_mime_attachment_name(raw_filename.as_deref(), idx),
+            None,
+        )
     };
 
     if let Some(target) = only_entry
@@ -706,7 +710,9 @@ fn stream_decode_part(
     let io_error = counting.io_error();
 
     let transfer = match cte {
-        "quoted-printable" => TransferDecoder::QuotedPrintable(QuotedPrintableReader::new(counting)),
+        "quoted-printable" => {
+            TransferDecoder::QuotedPrintable(QuotedPrintableReader::new(counting))
+        }
         "base64" => TransferDecoder::Base64(Base64Reader::new(counting)),
         _ => TransferDecoder::Passthrough(counting),
     };
@@ -906,7 +912,10 @@ mod tests {
         );
 
         let ext = EmlExtractor::new();
-        assert_eq!(ext.probe(&ProbeInfo::new(eml.as_bytes())), ProbeMatch::Magic);
+        assert_eq!(
+            ext.probe(&ProbeInfo::new(eml.as_bytes())),
+            ProbeMatch::Magic
+        );
 
         let ctx = ExtractContext::new(gov());
         let mut sink = CaptureEmailSink::default();
@@ -958,7 +967,8 @@ mod tests {
     #[test]
     fn eml_does_not_hijack_yaml_txt_or_forwarded_part_txt() {
         let reg = ExtractorRegistry::with_builtin_extractors();
-        let yaml_alert = b"from: alerts@example.com\nto: ops@example.com\nsubject: Alert\ndate: 2024-01-01\n";
+        let yaml_alert =
+            b"from: alerts@example.com\nto: ops@example.com\nsubject: Alert\ndate: 2024-01-01\n";
         assert_eq!(
             reg.route_candidates(&ProbeInfo::new(yaml_alert).with_file_name("alert.yaml"))[0]
                 .capabilities
@@ -1043,7 +1053,10 @@ mod tests {
         );
 
         let ext = MboxExtractor::new();
-        assert_eq!(ext.probe(&ProbeInfo::new(mbox.as_bytes())), ProbeMatch::Magic);
+        assert_eq!(
+            ext.probe(&ProbeInfo::new(mbox.as_bytes())),
+            ProbeMatch::Magic
+        );
         assert_eq!(
             EmlExtractor::new().probe(&ProbeInfo::new(mbox.as_bytes())),
             ProbeMatch::None
