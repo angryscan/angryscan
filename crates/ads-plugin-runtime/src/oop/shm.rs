@@ -96,6 +96,7 @@ unsafe impl Send for ShmChannel {}
 impl std::fmt::Debug for ShmChannel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ShmChannel")
+            .field("len", &self.len)
             .field("role", &self.role)
             .field("tx_seq", &self.tx_seq)
             .field("rx_seq", &self.rx_seq)
