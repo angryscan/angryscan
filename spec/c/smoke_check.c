@@ -86,6 +86,7 @@ _Static_assert(ADS_CANDIDATE_FLAG_SURVIVED_ARBITRATION == (1u << 1), "ADS_CANDID
 /* Plugin ABI v1 enums */
 _Static_assert(ADS_ABI_V1 == 1, "ADS_ABI_V1 must be 1");
 _Static_assert(ADS_ABI_MINOR_V1_1 == 1, "ADS_ABI_MINOR_V1_1 must be 1");
+_Static_assert(ADS_ABI_MINOR_V1_2 == 2, "ADS_ABI_MINOR_V1_2 must be 2");
 _Static_assert(ADS_PLUGIN_KIND_VALIDATOR == 1, "ADS_PLUGIN_KIND_VALIDATOR must be 1");
 _Static_assert(ADS_PLUGIN_KIND_ANALYZER == 2, "ADS_PLUGIN_KIND_ANALYZER must be 2");
 _Static_assert(ADS_PLUGIN_KIND_ENGINE == 3, "ADS_PLUGIN_KIND_ENGINE must be 3");
@@ -93,21 +94,80 @@ _Static_assert(ADS_PLUGIN_KIND_EXTRACTOR == 4, "ADS_PLUGIN_KIND_EXTRACTOR must b
 _Static_assert(ADS_PLUGIN_KIND_CONNECTOR == 5, "ADS_PLUGIN_KIND_CONNECTOR must be 5");
 _Static_assert(ADS_PLUGIN_KIND_EXPORTER == 6, "ADS_PLUGIN_KIND_EXPORTER must be 6");
 
-/* Struct size invariants */
+/* Plugin ABI v1.2 enums */
+_Static_assert(ADS_MAX_RESOLVE_LOCATOR_JSON_BYTES == 1048576u, "ADS_MAX_RESOLVE_LOCATOR_JSON_BYTES must be 1 MiB");
+_Static_assert(ADS_OFFSET_MAP_IDENTITY == 1, "ADS_OFFSET_MAP_IDENTITY must be 1");
+_Static_assert(ADS_OFFSET_MAP_RUNS == 2, "ADS_OFFSET_MAP_RUNS must be 2");
+_Static_assert(ADS_READ_PLAN_FULL == 0, "ADS_READ_PLAN_FULL must be 0");
+_Static_assert(ADS_READ_PLAN_FAST_SCAN == 1, "ADS_READ_PLAN_FAST_SCAN must be 1");
+_Static_assert(ADS_EXTRACT_OUTCOME_COMPLETED == 1, "ADS_EXTRACT_OUTCOME_COMPLETED must be 1");
+_Static_assert(ADS_EXTRACT_OUTCOME_SKIPPED == 2, "ADS_EXTRACT_OUTCOME_SKIPPED must be 2");
+_Static_assert(ADS_EXTRACT_OUTCOME_ESCALATE == 3, "ADS_EXTRACT_OUTCOME_ESCALATE must be 3");
+_Static_assert(ADS_SKIP_REASON_NONE == 0, "ADS_SKIP_REASON_NONE must be 0");
+_Static_assert(ADS_SKIP_REASON_ENCRYPTED == 1, "ADS_SKIP_REASON_ENCRYPTED must be 1");
+_Static_assert(ADS_SKIP_REASON_BINARY_UNSUPPORTED == 2, "ADS_SKIP_REASON_BINARY_UNSUPPORTED must be 2");
+_Static_assert(ADS_SKIP_REASON_PRE_SCAN_FILTERED == 3, "ADS_SKIP_REASON_PRE_SCAN_FILTERED must be 3");
+_Static_assert(ADS_SKIP_REASON_UNCHANGED_INCREMENTAL == 4, "ADS_SKIP_REASON_UNCHANGED_INCREMENTAL must be 4");
+_Static_assert(ADS_SKIP_REASON_ESCALATION_UNAVAILABLE == 5, "ADS_SKIP_REASON_ESCALATION_UNAVAILABLE must be 5");
+_Static_assert(ADS_ESCALATE_REASON_NONE == 0, "ADS_ESCALATE_REASON_NONE must be 0");
+_Static_assert(ADS_ESCALATE_REASON_ENCRYPTED == 1, "ADS_ESCALATE_REASON_ENCRYPTED must be 1");
+_Static_assert(ADS_ESCALATE_REASON_FORMAT_SPECIFIC == 8, "ADS_ESCALATE_REASON_FORMAT_SPECIFIC must be 8");
+_Static_assert(ADS_EXPORT_OBJECT_STATUS_AFFECTED == 1, "ADS_EXPORT_OBJECT_STATUS_AFFECTED must be 1");
+_Static_assert(ADS_EXPORT_OBJECT_STATUS_CLEAN == 2, "ADS_EXPORT_OBJECT_STATUS_CLEAN must be 2");
+_Static_assert(ADS_EXPORT_OBJECT_STATUS_SKIPPED == 3, "ADS_EXPORT_OBJECT_STATUS_SKIPPED must be 3");
+_Static_assert(ADS_EXPORT_OBJECT_STATUS_ERRORED == 4, "ADS_EXPORT_OBJECT_STATUS_ERRORED must be 4");
+
+/* Struct size invariants (v1.1 and additive v1.2) */
 _Static_assert(sizeof(ads_slice_t) >= sizeof(const uint8_t*) + sizeof(size_t), "ads_slice_t ABI layout mismatch");
 _Static_assert(sizeof(ads_pubkey_t) == 32, "ads_pubkey_t must be 32 bytes");
 _Static_assert(ADS_PLUGIN_MIN_V1_STRUCT_SIZE == sizeof(ads_plugin_descriptor_v1_t), "ADS_PLUGIN_MIN_V1_STRUCT_SIZE mismatch");
 _Static_assert(ADS_VALIDATOR_OPS_MIN_V1_STRUCT_SIZE == sizeof(ads_validator_ops_v1_t), "ADS_VALIDATOR_OPS_MIN_V1_STRUCT_SIZE mismatch");
 _Static_assert(ADS_ANALYZER_OPS_MIN_V1_STRUCT_SIZE == sizeof(ads_analyzer_ops_v1_t), "ADS_ANALYZER_OPS_MIN_V1_STRUCT_SIZE mismatch");
 _Static_assert(ADS_ENGINE_OPS_MIN_V1_STRUCT_SIZE == sizeof(ads_engine_ops_v1_t), "ADS_ENGINE_OPS_MIN_V1_STRUCT_SIZE mismatch");
-_Static_assert(ADS_EXTRACTOR_OPS_MIN_V1_STRUCT_SIZE == sizeof(ads_extractor_ops_v1_t), "ADS_EXTRACTOR_OPS_MIN_V1_STRUCT_SIZE mismatch");
 _Static_assert(ADS_CONNECTOR_OPS_MIN_V1_STRUCT_SIZE == sizeof(ads_connector_ops_v1_t), "ADS_CONNECTOR_OPS_MIN_V1_STRUCT_SIZE mismatch");
-_Static_assert(ADS_EXPORTER_OPS_MIN_V1_STRUCT_SIZE == sizeof(ads_exporter_ops_v1_t), "ADS_EXPORTER_OPS_MIN_V1_STRUCT_SIZE mismatch");
+
+/* v1.1 minimum sizes for structs extended in v1.2 */
+_Static_assert(ADS_HOST_API_MIN_V1_1_STRUCT_SIZE <= sizeof(ads_host_api_v1_t), "ADS_HOST_API_MIN_V1_1_STRUCT_SIZE must fit inside ads_host_api_v1_t");
+_Static_assert(ADS_HOST_API_MIN_V1_1_STRUCT_SIZE < ADS_HOST_API_V1_2_STRUCT_SIZE, "ads_host_api_v1_t v1.2 must extend v1.1");
+_Static_assert(ADS_EXTRACTOR_SINK_MIN_V1_1_STRUCT_SIZE <= sizeof(ads_extractor_sink_v1_t), "ADS_EXTRACTOR_SINK_MIN_V1_1_STRUCT_SIZE must fit inside ads_extractor_sink_v1_t");
+_Static_assert(ADS_EXTRACTOR_SINK_MIN_V1_1_STRUCT_SIZE < ADS_EXTRACTOR_SINK_V1_2_STRUCT_SIZE, "ads_extractor_sink_v1_t v1.2 must extend v1.1");
+_Static_assert(ADS_EXTRACTOR_OPS_MIN_V1_STRUCT_SIZE <= sizeof(ads_extractor_ops_v1_t), "ADS_EXTRACTOR_OPS_MIN_V1_STRUCT_SIZE must fit inside ads_extractor_ops_v1_t");
+_Static_assert(ADS_EXTRACTOR_OPS_MIN_V1_STRUCT_SIZE < ADS_EXTRACTOR_OPS_V1_2_STRUCT_SIZE, "ads_extractor_ops_v1_t v1.2 must extend v1.1");
+_Static_assert(ADS_EXPORT_SINK_MIN_V1_1_STRUCT_SIZE <= sizeof(ads_export_sink_v1_t), "ADS_EXPORT_SINK_MIN_V1_1_STRUCT_SIZE must fit inside ads_export_sink_v1_t");
+_Static_assert(ADS_EXPORT_SINK_MIN_V1_1_STRUCT_SIZE < ADS_EXPORT_SINK_V1_2_STRUCT_SIZE, "ads_export_sink_v1_t v1.2 must extend v1.1");
+_Static_assert(ADS_EXPORTER_OPS_MIN_V1_STRUCT_SIZE <= sizeof(ads_exporter_ops_v1_t), "ADS_EXPORTER_OPS_MIN_V1_STRUCT_SIZE must fit inside ads_exporter_ops_v1_t");
+_Static_assert(ADS_EXPORTER_OPS_MIN_V1_STRUCT_SIZE < ADS_EXPORTER_OPS_V1_2_STRUCT_SIZE, "ads_exporter_ops_v1_t v1.2 must extend v1.1");
+
+/* v1.2 full struct sizes and struct_size offset invariants */
+_Static_assert(ADS_HOST_API_V1_2_STRUCT_SIZE == sizeof(ads_host_api_v1_t), "ADS_HOST_API_V1_2_STRUCT_SIZE mismatch");
+_Static_assert(ADS_EXTRACTOR_SINK_V1_2_STRUCT_SIZE == sizeof(ads_extractor_sink_v1_t), "ADS_EXTRACTOR_SINK_V1_2_STRUCT_SIZE mismatch");
+_Static_assert(ADS_EXTRACTOR_OPS_V1_2_STRUCT_SIZE == sizeof(ads_extractor_ops_v1_t), "ADS_EXTRACTOR_OPS_V1_2_STRUCT_SIZE mismatch");
+_Static_assert(ADS_EXPORT_SINK_V1_2_STRUCT_SIZE == sizeof(ads_export_sink_v1_t), "ADS_EXPORT_SINK_V1_2_STRUCT_SIZE mismatch");
+_Static_assert(ADS_EXPORTER_OPS_V1_2_STRUCT_SIZE == sizeof(ads_exporter_ops_v1_t), "ADS_EXPORTER_OPS_V1_2_STRUCT_SIZE mismatch");
+_Static_assert(ADS_OFFSET_MAP_V1_2_STRUCT_SIZE == sizeof(ads_offset_map_v1_2_t), "ADS_OFFSET_MAP_V1_2_STRUCT_SIZE mismatch");
+_Static_assert(ADS_LOCATOR_SEGMENT_V1_2_STRUCT_SIZE == sizeof(ads_locator_segment_v1_2_t), "ADS_LOCATOR_SEGMENT_V1_2_STRUCT_SIZE mismatch");
+_Static_assert(ADS_RECORD_FIELD_V1_2_STRUCT_SIZE == sizeof(ads_record_field_v1_2_t), "ADS_RECORD_FIELD_V1_2_STRUCT_SIZE mismatch");
+_Static_assert(ADS_EXTRACTOR_CAPABILITIES_V1_2_STRUCT_SIZE == sizeof(ads_extractor_capabilities_v1_2_t), "ADS_EXTRACTOR_CAPABILITIES_V1_2_STRUCT_SIZE mismatch");
+_Static_assert(ADS_EXTRACT_CONTEXT_V1_2_STRUCT_SIZE == sizeof(ads_extract_context_v1_2_t), "ADS_EXTRACT_CONTEXT_V1_2_STRUCT_SIZE mismatch");
+_Static_assert(ADS_EXTRACT_OUTCOME_V1_2_STRUCT_SIZE == sizeof(ads_extract_outcome_v1_2_t), "ADS_EXTRACT_OUTCOME_V1_2_STRUCT_SIZE mismatch");
+_Static_assert(ADS_EXPORT_OBJECT_V1_2_STRUCT_SIZE == sizeof(ads_export_object_v1_2_t), "ADS_EXPORT_OBJECT_V1_2_STRUCT_SIZE mismatch");
+_Static_assert(ADS_EXPORT_FINDING_V1_2_STRUCT_SIZE == sizeof(ads_export_finding_v1_2_t), "ADS_EXPORT_FINDING_V1_2_STRUCT_SIZE mismatch");
+_Static_assert(ADS_EXPORT_DISTINCT_V1_2_STRUCT_SIZE == sizeof(ads_export_distinct_v1_2_t), "ADS_EXPORT_DISTINCT_V1_2_STRUCT_SIZE mismatch");
+
 _Static_assert(offsetof(ads_analyzer_ops_v1_t, struct_size) == 0, "ads_analyzer_ops_v1_t.struct_size must be at offset 0");
 _Static_assert(offsetof(ads_engine_ops_v1_t, struct_size) == 0, "ads_engine_ops_v1_t.struct_size must be at offset 0");
 _Static_assert(offsetof(ads_extractor_ops_v1_t, struct_size) == 0, "ads_extractor_ops_v1_t.struct_size must be at offset 0");
 _Static_assert(offsetof(ads_connector_ops_v1_t, struct_size) == 0, "ads_connector_ops_v1_t.struct_size must be at offset 0");
 _Static_assert(offsetof(ads_exporter_ops_v1_t, struct_size) == 0, "ads_exporter_ops_v1_t.struct_size must be at offset 0");
+_Static_assert(offsetof(ads_offset_map_v1_2_t, struct_size) == 0, "ads_offset_map_v1_2_t.struct_size must be at offset 0");
+_Static_assert(offsetof(ads_locator_segment_v1_2_t, struct_size) == 0, "ads_locator_segment_v1_2_t.struct_size must be at offset 0");
+_Static_assert(offsetof(ads_record_field_v1_2_t, struct_size) == 0, "ads_record_field_v1_2_t.struct_size must be at offset 0");
+_Static_assert(offsetof(ads_extractor_capabilities_v1_2_t, struct_size) == 0, "ads_extractor_capabilities_v1_2_t.struct_size must be at offset 0");
+_Static_assert(offsetof(ads_extract_context_v1_2_t, struct_size) == 0, "ads_extract_context_v1_2_t.struct_size must be at offset 0");
+_Static_assert(offsetof(ads_extract_outcome_v1_2_t, struct_size) == 0, "ads_extract_outcome_v1_2_t.struct_size must be at offset 0");
+_Static_assert(offsetof(ads_export_object_v1_2_t, struct_size) == 0, "ads_export_object_v1_2_t.struct_size must be at offset 0");
+_Static_assert(offsetof(ads_export_finding_v1_2_t, struct_size) == 0, "ads_export_finding_v1_2_t.struct_size must be at offset 0");
+_Static_assert(offsetof(ads_export_distinct_v1_2_t, struct_size) == 0, "ads_export_distinct_v1_2_t.struct_size must be at offset 0");
 _Static_assert(offsetof(ads_detector_meta_t, struct_size) == 0, "ads_detector_meta_t.struct_size must be at offset 0");
 _Static_assert(offsetof(ads_detector_meta_t, jurisdiction_utf8) + sizeof(ads_slice_t) == sizeof(ads_detector_meta_t), "ads_detector_meta_t layout mismatch");
 _Static_assert(offsetof(ads_user_signature_t, struct_size) == 0, "ads_user_signature_t.struct_size must be at offset 0");

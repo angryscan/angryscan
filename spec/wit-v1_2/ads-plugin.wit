@@ -1,0 +1,356 @@
+package ads:plugin@1.2.0;
+
+/// Shared types for ADS Plugin ABI v1.2 (WASM Component Model).
+interface types {
+    /// Validation outcome for a candidate span.
+    enum verdict {
+        pass,
+        fail,
+        unknown,
+    }
+
+    /// Candidate span submitted to a validator plugin.
+    /// Uses canonical `detector-key`, independent of local `Plan` IDs.
+    record candidate {
+        detector-key: string,
+        bytes: list<u8>,
+    }
+
+    /// Text or field chunk submitted to an analyzer plugin.
+    record chunk-batch {
+        chunk-id: u64,
+        data: list<u8>,
+        field-name: option<string>,
+    }
+
+    /// Finding span emitted by an analyzer plugin.
+    record span-finding {
+        chunk-id: u64,
+        detector-key: string,
+        start: u32,
+        end: u32,
+        confidence-bp: u16,
+        external-llr: option<f64>,
+    }
+
+    /// Format detection metadata supplied to `extractor.probe`.
+    record probe-info {
+        head: list<u8>,
+        tail: option<list<u8>>,
+        file-name: option<string>,
+        extension: option<string>,
+        mime-hint: option<string>,
+        total-len: option<u64>,
+    }
+
+    /// Format probe response returned by `extractor.probe`.
+    record probe-result {
+        supported: bool,
+        confidence: u8,
+    }
+
+    /// Static capability descriptor returned by `extractor.capabilities`.
+    record extractor-capabilities {
+        format-name: string,
+        supported-formats: list<string>,
+        is-container: bool,
+        supports-fast-scan: bool,
+        supports-structured-records: bool,
+        supports-random-access-striping: bool,
+        requires-random-access: bool,
+        supports-reveal-resolve: bool,
+    }
+
+    /// Parameters for `read-plan-dto.fast-scan`.
+    record fast-scan-params {
+        seed: u64,
+        num-windows: u64,
+        window-size: u64,
+    }
+
+    /// Sampling/reading strategy passed to `extractor.open-stream`.
+    variant read-plan-dto {
+        full,
+        fast-scan(fast-scan-params),
+    }
+
+    /// Recursive container anti-bomb limits.
+    record anti-bomb-limits {
+        max-depth: u32,
+        current-depth: u32,
+        max-entries: u64,
+        max-expanded-bytes: u64,
+        min-ratio-check-bytes: u64,
+        max-expansion-ratio: u64,
+    }
+
+    /// Execution context passed to `extractor.open-stream`.
+    record extract-context {
+        file-name: option<string>,
+        extension: option<string>,
+        mime-hint: option<string>,
+        read-plan: read-plan-dto,
+        limits: anti-bomb-limits,
+        max-cpu-threads: u32,
+    }
+
+    /// Byte range `[start, end)` within a file or stream.
+    record file-byte-range-dto {
+        start: u64,
+        end: u64,
+    }
+
+    /// Cell coordinate inside a spreadsheet worksheet.
+    record spreadsheet-cell-dto {
+        sheet: string,
+        row: u32,
+        col: u32,
+    }
+
+    /// Column cell within a database row identified by primary-key hash.
+    record db-cell-dto {
+        table: string,
+        pk-hash: list<u8>,
+        column: string,
+    }
+
+    /// Structured database/NoSQL record cell locator with optional byte range.
+    record db-record-dto {
+        schema: option<string>,
+        table: string,
+        row-locator: string,
+        column: string,
+        byte-range: option<file-byte-range-dto>,
+    }
+
+    /// Single step inside a hierarchical locator chain.
+    variant locator-segment-dto {
+        file-byte-range(file-byte-range-dto),
+        archive-entry(string),
+        document-page(u32),
+        spreadsheet-cell(spreadsheet-cell-dto),
+        db-cell(db-cell-dto),
+        json-path(string),
+        db-record(db-record-dto),
+    }
+
+    /// Piecewise-linear run inside `offset-map.runs`.
+    record offset-run {
+        utf8-start: u64,
+        utf8-end: u64,
+        raw-start: u64,
+        raw-unit-len: u8,
+        utf8-unit-len: u8,
+    }
+
+    /// Run-length offset map payload for transcoded text chunks.
+    record offset-runs {
+        raw-start: u64,
+        raw-end: u64,
+        utf8-len: u64,
+        runs: list<offset-run>,
+    }
+
+    /// Identity 1:1 offset map payload.
+    record offset-identity {
+        raw-start: u64,
+        len: u64,
+    }
+
+    /// Reverse byte-offset map from decoded UTF-8 offsets back to raw source bytes.
+    variant offset-map {
+        identity(offset-identity),
+        runs(offset-runs),
+    }
+
+    /// Extracted UTF-8 text chunk with optional offset map and encoding metadata.
+    record chunk-data {
+        data: list<u8>,
+        base-offset: option<u64>,
+        encoding: option<string>,
+        offset-map: option<offset-map>,
+    }
+
+    /// Metadata describing a nested child stream extracted from a container.
+    record child-stream-meta {
+        entry-path: string,
+        known-len: option<u64>,
+        locator: locator-segment-dto,
+        mime-hint: option<string>,
+    }
+
+    /// Streaming event opening a nested child stream with a plugin-assigned `child-id`.
+    record child-open-event {
+        child-id: u64,
+        meta: child-stream-meta,
+    }
+
+    /// Streaming event carrying a data chunk for an open `child-id`.
+    record child-chunk-event {
+        child-id: u64,
+        data: list<u8>,
+    }
+
+    /// Streaming event aborting an open `child-id` with an error.
+    record child-abort-event {
+        child-id: u64,
+        error: plugin-error,
+    }
+
+    /// Owned named record field emitted inside a record batch.
+    record record-field-dto {
+        name: string,
+        value: string,
+        locator-segments: list<locator-segment-dto>,
+        offset-map: option<offset-map>,
+    }
+
+    /// Cooperative escalation details emitted by an extractor.
+    record escalate-info {
+        reason: string,
+        detail: string,
+    }
+
+    /// Completed extraction metadata emitted by `extractor-event.completed`.
+    record extract-outcome {
+        estimated: bool,
+        encoding: option<string>,
+        detected-format: option<string>,
+    }
+
+    /// Incremental byte and structural progress delta.
+    record progress-info {
+        scanned-bytes-delta: u64,
+        structural-unit: option<string>,
+        current: u64,
+        total: option<u64>,
+    }
+
+    /// Resolved leaf text and structural metadata returned by `resolve-locator-text`.
+    record resolved-locator-text {
+        text: string,
+        format: option<string>,
+        schema: option<string>,
+        table: option<string>,
+        row-locator: option<string>,
+        column-name: option<string>,
+        header-line: option<string>,
+    }
+
+    /// Streaming extraction event returned by `extractor.next-event`.
+    variant extractor-event {
+        chunk(chunk-data),
+        locator-push(locator-segment-dto),
+        locator-pop,
+        child-open(child-open-event),
+        child-chunk(child-chunk-event),
+        child-finish(u64),
+        child-abort(child-abort-event),
+        record-batch(list<record-field-dto>),
+        progress(progress-info),
+        completed(extract-outcome),
+        escalate(escalate-info),
+        skipped(string),
+    }
+
+    /// Structured plugin error reported to the host supervisor.
+    record plugin-error {
+        code: u32,
+        message: string,
+    }
+}
+
+/// Lifecycle interface exported by all ADS WASM plugins.
+interface lifecycle {
+    use types.{plugin-error};
+
+    /// Configure the plugin using JSON validated against `config.schema.json`.
+    configure: func(config-json: string) -> result<_, plugin-error>;
+}
+
+/// Host-provided sequential and random-access source stream reader for extractors.
+interface host-source {
+    use types.{plugin-error};
+
+    /// Read up to `max-bytes` from `source-id`. Returns `none` at EOF.
+    read: func(source-id: u64, max-bytes: u32) -> result<option<list<u8>>, plugin-error>;
+
+    /// Read up to `max-bytes` from `source-id` at byte `offset`. Returns `none` at EOF.
+    read-at: func(source-id: u64, offset: u64, max-bytes: u32) -> result<option<list<u8>>, plugin-error>;
+
+    /// Return known total byte length of `source-id`, if available.
+    total-len: func(source-id: u64) -> option<u64>;
+
+    /// Return whether `source-id` supports random-access `read-at`.
+    is-random-access: func(source-id: u64) -> bool;
+}
+
+/// Batched candidate validator interface.
+interface validator {
+    use types.{candidate, verdict, plugin-error};
+
+    /// Validate a batch of candidates. Result length MUST match `candidates` length.
+    validate-batch: func(candidates: list<candidate>) -> result<list<verdict>, plugin-error>;
+}
+
+/// Batched chunk analyzer interface.
+interface analyzer {
+    use types.{chunk-batch, span-finding, plugin-error};
+
+    /// Analyze a batch of chunks and return detected span findings.
+    analyze-batch: func(chunks: list<chunk-batch>) -> result<list<span-finding>, plugin-error>;
+}
+
+/// Streaming container/format extractor interface (`ads:plugin@1.2.0`).
+interface extractor {
+    use types.{
+        plugin-error,
+        extractor-capabilities,
+        probe-info,
+        probe-result,
+        extract-context,
+        extractor-event,
+        locator-segment-dto,
+        resolved-locator-text,
+    };
+
+    /// Return static capabilities advertised by this extractor.
+    capabilities: func() -> result<extractor-capabilities, plugin-error>;
+
+    /// Probe whether this extractor supports the object and with what confidence.
+    probe: func(info: probe-info) -> result<probe-result, plugin-error>;
+
+    /// Open a stream over `source-id` with full extraction context.
+    open-stream: func(source-id: u64, ctx: extract-context) -> result<u64, plugin-error>;
+
+    /// Read the next extracted chunk up to `max-bytes`. Returns `none` at EOF.
+    next-chunk: func(handle: u64, max-bytes: u32) -> result<option<list<u8>>, plugin-error>;
+
+    /// Read the next structured extraction event up to `max-bytes`. Returns `none` at EOF.
+    next-event: func(handle: u64, max-bytes: u32) -> result<option<extractor-event>, plugin-error>;
+
+    /// Close an open stream handle.
+    close-stream: func(handle: u64);
+
+    /// Resolve leaf text and metadata for `segments` without access to keys or detector catalog.
+    resolve-locator-text: func(source-id: u64, segments: list<locator-segment-dto>) -> result<option<resolved-locator-text>, plugin-error>;
+
+    /// Open a pull-stream handle for a single archive entry (`next-chunk`/`close-stream`).
+    resolve-archive-entry: func(source-id: u64, entry-path: string) -> result<option<u64>, plugin-error>;
+}
+
+world validator-plugin {
+    export lifecycle;
+    export validator;
+}
+
+world analyzer-plugin {
+    export lifecycle;
+    export analyzer;
+}
+
+world extractor-plugin {
+    import host-source;
+    export lifecycle;
+    export extractor;
+}

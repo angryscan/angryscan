@@ -469,11 +469,36 @@ pub(crate) fn resolve_span_bounds_in_slice(
 }
 
 pub(crate) fn enrich_metadata_from_locator(meta: &mut ResolvedContextMeta, locator: &Locator) {
-    if let Some(LocatorSegment::DbRecord { column, .. } | LocatorSegment::DbCell { column, .. }) =
-        locator.segments.last()
-        && meta.column_name.is_none()
-    {
-        meta.column_name = Some(column.clone());
+    match locator.segments.last() {
+        Some(LocatorSegment::DbRecord {
+            schema,
+            table,
+            row_locator,
+            column,
+            ..
+        }) => {
+            if meta.schema.is_none() {
+                meta.schema.clone_from(schema);
+            }
+            if meta.table.is_none() {
+                meta.table = Some(table.clone());
+            }
+            if meta.row_locator.is_none() {
+                meta.row_locator = Some(row_locator.clone());
+            }
+            if meta.column_name.is_none() {
+                meta.column_name = Some(column.clone());
+            }
+        }
+        Some(LocatorSegment::DbCell { table, column, .. }) => {
+            if meta.table.is_none() {
+                meta.table = Some(table.clone());
+            }
+            if meta.column_name.is_none() {
+                meta.column_name = Some(column.clone());
+            }
+        }
+        _ => {}
     }
 }
 

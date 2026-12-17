@@ -22,6 +22,7 @@ ads-mask = { version = "0.1.0", path = "../ads-mask" }
 ads-mem = { version = "0.1.0", path = "../ads-mem" }
 ads-pack = { version = "0.1.0", path = "../ads-pack", default-features = false }
 ads-plugin = { version = "0.1.0", path = "../ads-plugin" }
+ads-plugin-runtime = { version = "0.1.0", path = "../ads-plugin-runtime" }
 ads-reveal = { version = "0.1.0", path = "../ads-reveal" }
 ads-sink = { version = "0.1.0", path = "../ads-sink" }
 ads-store = { version = "0.1.0", path = "../ads-store" }
@@ -30,19 +31,22 @@ ads-validate = { version = "0.1.0", path = "../ads-validate" }
 arc-swap = "1"
 crossbeam-channel = "0.5"
 fs4 = "0.13"
+hex = "0.4"
+semver = "1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 tempfile = "3"
 thiserror = "2"
+toml = "1.1"
 zeroize = "1.9"
 
 [dev-dependencies]
 ciborium = "0.2"
 ed25519-dalek = { version = "3.0", default-features = false, features = ["fast", "zeroize"] }
 encoding_rs = "0.8"
-hex = "0.4"
 ruzstd = "0.9"
+tar = "0.4"
 
 [lints]
 workspace = true

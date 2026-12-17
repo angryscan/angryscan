@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::ops::ControlFlow;
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -44,8 +44,9 @@ use crate::state::{
     collect_object_counts, merge_plugin_fault,
 };
 use crate::wal::{
-    RemediationEvent, WalRecord, WalWriter, read_wal_record_at, replay_wal_readonly,
-    stream_wal_and_truncate, stream_wal_readonly, stream_wal_until, verify_wal_tail_at,
+    RemediationEvent, WalRecord, WalWriter, read_wal_record_at, read_wal_record_from_file,
+    replay_wal_readonly, stream_wal_and_truncate, stream_wal_readonly, stream_wal_until,
+    verify_wal_tail_at,
 };
 
 pub use crate::worker::StoreWorkerWriter;
@@ -1018,6 +1019,64 @@ impl ScanStore {
         find_clean_object_summary_in_wal(&self.inner.wal_path, max_len, object_id)
     }
 
+    /// Streams deduplicated [`ObjectScanSummary`] checkpoints from `ledger/wal.seg` in
+    /// deterministic ascending `object_id` order up to the synchronized `wal_valid_len`
+    /// boundary.
+    ///
+    /// Keeps only a compact `(object_id, wal_offset)` index in memory and reads each full
+    /// checkpoint frame on demand from a single open file handle.
+    pub fn for_each_object_checkpoint<F, E>(&self, mut f: F) -> Result<(), E>
+    where
+        F: FnMut(ObjectScanSummary) -> Result<(), E>,
+        E: From<SinkError>,
+    {
+        let wal_valid_len = {
+            let _runtime = self
+                .inner
+                .runtime
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(wal_mutex) = &self.inner.wal {
+                let wal = wal_mutex.lock().unwrap_or_else(PoisonError::into_inner);
+                wal.sync()?;
+                wal.valid_len()
+            } else {
+                self.inner.wal_valid_len
+            }
+        };
+
+        let mut offsets_by_id: BTreeMap<u64, u64> = BTreeMap::new();
+        stream_wal_readonly(
+            &self.inner.wal_path,
+            Some(wal_valid_len),
+            |record, frame_offset, _crc| {
+                if let WalRecord::ObjectCheckpoint { summary, .. } = record {
+                    offsets_by_id.insert(summary.object_id, frame_offset);
+                }
+                Ok(())
+            },
+        )?;
+
+        if offsets_by_id.is_empty() {
+            return Ok(());
+        }
+
+        let mut file = File::open(&self.inner.wal_path).map_err(SinkError::from)?;
+        let scan_limit = file
+            .metadata()
+            .map_err(SinkError::from)?
+            .len()
+            .min(wal_valid_len);
+        for (_object_id, wal_offset) in offsets_by_id {
+            let (record, _next_offset, _crc) =
+                read_wal_record_from_file(&mut file, scan_limit, wal_offset)?;
+            if let WalRecord::ObjectCheckpoint { summary, .. } = record {
+                f(summary)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Exports crash-safe [`ResumeState`] for `ads-flow`.
     #[must_use]
     pub fn export_resume_state(&self) -> ResumeState {
@@ -1544,5 +1603,111 @@ impl ResultSink for ScanStore {
 
     fn record_state_transition(&self, state: ScanLifecycleState) -> Result<(), SinkError> {
         self.record_state_transition_at(state, now_unix_ns())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ads_sink::ObjectStatus;
+    use ads_types::ReadPlan;
+    use tempfile::TempDir;
+
+    #[test]
+    fn for_each_object_checkpoint_deduplicates_orders_and_respects_wal_valid_len() {
+        let dir = TempDir::new().unwrap();
+        let governor = Arc::new(MemoryGovernor::new(
+            MemoryProfile::Balanced,
+            64 * 1024 * 1024,
+            None,
+            1,
+        ));
+        let cfg = ScanStoreConfig {
+            scan_ulid: Some(String::from("01JTESTWALVALIDLEN0000001")),
+            started_at_ns: 1_750_000_000_000,
+            key_id: [0x11; 32],
+            plan_fingerprint: [0x22; 32],
+            read_plan: ReadPlan::Full,
+            scan_profile: String::from("default"),
+            include_raw_values: false,
+            distinct_spill_threshold_bytes: crate::meta::DEFAULT_DISTINCT_SPILL_THRESHOLD_BYTES,
+            detector_manifest: Vec::new(),
+            untrusted_packs_allowed: false,
+            untrusted_pack_ids: Vec::new(),
+            targets: Vec::new(),
+            job_id: None,
+            trigger: ads_sink::ScanTrigger::default(),
+        };
+        let store = ScanStore::create(dir.path(), cfg, governor).unwrap();
+        let scan_dir = store.scan_dir().to_path_buf();
+
+        let make_summary = |object_id: u64, uri: &str, status: ObjectStatus| ObjectScanSummary {
+            object_id,
+            uri: String::from(uri),
+            status,
+            total_bytes: 100,
+            scanned_bytes: 100,
+            occurrence_count: 0,
+            distinct_value_count: 0,
+            max_severity: None,
+            format: Some(String::from("text")),
+            encoding: Some(String::from("utf-8")),
+            source_id: None,
+            source_fingerprint: None,
+            object_flags: ads_types::ObjectFlags::NONE,
+            estimated: false,
+            error_kind: None,
+            error_message: None,
+            skip_reason: None,
+            detector_ids: Vec::new(),
+        };
+
+        let mut writer = store.open_worker_writer(0).unwrap();
+        writer
+            .emit_batch(ads_sink::FindingBatch {
+                findings: Vec::new(),
+                object_summaries: vec![
+                    make_summary(5, "file:///five.txt", ObjectStatus::Clean),
+                    make_summary(2, "file:///two_old.txt", ObjectStatus::Clean),
+                    make_summary(2, "file:///two_new.txt", ObjectStatus::Clean),
+                ],
+                plugin_faults: Vec::new(),
+                batch_bytes: None,
+            })
+            .unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+        store.finalize().unwrap();
+        drop(store);
+
+        // Open readonly (lazy_readonly locks `wal_valid_len` to the committed WAL prefix).
+        let ro = ScanStore::open_readonly(&scan_dir).unwrap();
+
+        // Append an extra checkpoint frame directly to wal.seg AFTER `ro` captured `wal_valid_len`.
+        let wal_path = scan_dir.join("ledger").join("wal.seg");
+        let mut extra_wal = WalWriter::open_append(&wal_path).unwrap();
+        extra_wal
+            .append(&WalRecord::ObjectCheckpoint {
+                summary: make_summary(99, "file:///after_valid_len.txt", ObjectStatus::Clean),
+                occ_refs: Vec::new(),
+            })
+            .unwrap();
+        extra_wal.sync().unwrap();
+
+        let mut seen: Vec<(u64, String)> = Vec::new();
+        ro.for_each_object_checkpoint::<_, SinkError>(|summary| {
+            seen.push((summary.object_id, summary.uri));
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(
+            seen,
+            vec![
+                (2, String::from("file:///two_new.txt")),
+                (5, String::from("file:///five.txt")),
+            ],
+            "must deduplicate by object_id, sort ascending, and stop at wal_valid_len"
+        );
     }
 }

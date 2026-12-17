@@ -298,6 +298,9 @@ pub(crate) fn cleanup_orphaned_temp_files(
         paths.profiles_dir(),
         paths.jobs_dir(),
         paths.connections_dir(),
+        paths.plugins_config_dir(),
+        paths.plugins_module_config_dir(),
+        paths.plugins_modules_dir(),
     ] {
         report.removed_temp_files += remove_temp_files_in_dir(&dir)?;
     }

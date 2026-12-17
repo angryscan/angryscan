@@ -1,0 +1,701 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use ads_mem::{MemoryGovernor, MemoryProfile};
+use ads_plugin::{ADS_ERR_RESOURCE_LIMIT, PluginError, PluginKind, PluginState};
+use ads_plugin_runtime::{
+    OutOfProcessPool, OutOfProcessPoolConfig, RuntimeChildStream, RuntimeExportDistinct,
+    RuntimeExportFinding, RuntimeExportObject, RuntimeExportObjectStatus, RuntimeExportSink,
+    RuntimeExtractContext, RuntimeExtractOutcome, RuntimeExtractorSink, RuntimeExtractorSource,
+    RuntimeOffsetMap, RuntimeProbeInfo, RuntimeProbeMatch, RuntimeProgressInfo, RuntimeRecordField,
+    effective_pool_size,
+};
+use ads_types::LocatorSegment;
+use ads_validate::Verdict;
+
+use crate::c_fixtures;
+
+pub(crate) fn plugin_host_bin_path() -> PathBuf {
+    use std::sync::OnceLock;
+    static HOST_BIN: OnceLock<PathBuf> = OnceLock::new();
+    HOST_BIN
+        .get_or_init(|| {
+            if let Some(p) = std::env::var_os("CARGO_BIN_EXE_ads-plugin-host")
+                && !p.is_empty()
+            {
+                let path = PathBuf::from(p);
+                if path.is_file() {
+                    return path;
+                }
+            }
+            let name = if cfg!(windows) {
+                "ads-plugin-host.exe"
+            } else {
+                "ads-plugin-host"
+            };
+            if let Ok(exe) = std::env::current_exe() {
+                for ancestor in exe.ancestors().skip(1) {
+                    let candidate = ancestor.join(name);
+                    if candidate.is_file() {
+                        return candidate;
+                    }
+                    if ancestor.file_name().is_some_and(|n| n == "target") {
+                        break;
+                    }
+                }
+            }
+            let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .expect("crates")
+                .parent()
+                .expect("workspace root");
+            let status = std::process::Command::new("cargo")
+                .args(["build", "--bin", "ads-plugin-host", "--offline"])
+                .current_dir(workspace_root)
+                .status()
+                .expect("build ads-plugin-host");
+            assert!(status.success(), "cargo build --bin ads-plugin-host failed");
+            workspace_root.join("target").join("debug").join(name)
+        })
+        .clone()
+}
+
+struct MemSource {
+    data: Vec<u8>,
+    pos: usize,
+}
+
+impl MemSource {
+    fn new(data: impl Into<Vec<u8>>) -> Self {
+        Self {
+            data: data.into(),
+            pos: 0,
+        }
+    }
+}
+
+impl RuntimeExtractorSource for MemSource {
+    fn total_len(&self) -> Option<u64> {
+        Some(self.data.len() as u64)
+    }
+
+    fn is_random_access(&self) -> bool {
+        true
+    }
+
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, PluginError> {
+        let avail = &self.data[self.pos..];
+        let n = avail.len().min(buf.len());
+        buf[..n].copy_from_slice(&avail[..n]);
+        self.pos += n;
+        Ok(n)
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize, PluginError> {
+        let off = usize::try_from(offset).unwrap_or(usize::MAX);
+        if off >= self.data.len() {
+            return Ok(0);
+        }
+        let avail = &self.data[off..];
+        let n = avail.len().min(buf.len());
+        buf[..n].copy_from_slice(&avail[..n]);
+        Ok(n)
+    }
+}
+
+type RecordedChildren = Arc<Mutex<Vec<(String, Option<String>, Vec<u8>)>>>;
+
+#[derive(Default)]
+struct RecordingSink {
+    chunks: Vec<(String, Option<RuntimeOffsetMap>)>,
+    locators: Vec<LocatorSegment>,
+    records: Vec<Vec<RuntimeRecordField>>,
+    children: RecordedChildren,
+    progress: Vec<RuntimeProgressInfo>,
+}
+
+struct RecordingChild {
+    entry_path: String,
+    mime_hint: Option<String>,
+    buf: Vec<u8>,
+    out: RecordedChildren,
+}
+
+impl RuntimeChildStream for RecordingChild {
+    fn write(&mut self, data: &[u8]) -> Result<(), PluginError> {
+        self.buf.extend_from_slice(data);
+        Ok(())
+    }
+
+    fn finish(self: Box<Self>) -> Result<(), PluginError> {
+        self.out
+            .lock()
+            .unwrap()
+            .push((self.entry_path, self.mime_hint, self.buf));
+        Ok(())
+    }
+
+    fn abort(self: Box<Self>) {}
+}
+
+impl RuntimeExtractorSink<'static> for RecordingSink {
+    fn emit_chunk(
+        &mut self,
+        text: &str,
+        _base_offset: Option<u64>,
+        _encoding: Option<&str>,
+        offset_map: Option<&RuntimeOffsetMap>,
+    ) -> Result<(), PluginError> {
+        self.chunks.push((text.to_owned(), offset_map.cloned()));
+        Ok(())
+    }
+
+    fn push_locator(&mut self, segment: LocatorSegment) -> Result<(), PluginError> {
+        self.locators.push(segment);
+        Ok(())
+    }
+
+    fn pop_locator(&mut self) {}
+
+    fn open_child_stream(
+        &mut self,
+        entry_path: &str,
+        _known_len: Option<u64>,
+        _locator: Option<LocatorSegment>,
+        mime_hint: Option<&str>,
+    ) -> Result<Box<dyn RuntimeChildStream>, PluginError> {
+        Ok(Box::new(RecordingChild {
+            entry_path: entry_path.to_owned(),
+            mime_hint: mime_hint.map(str::to_owned),
+            buf: Vec::new(),
+            out: Arc::clone(&self.children),
+        }))
+    }
+
+    fn emit_record_batch(&mut self, fields: &[RuntimeRecordField]) -> Result<(), PluginError> {
+        self.records.push(fields.to_vec());
+        Ok(())
+    }
+
+    fn emit_progress(&mut self, progress: &RuntimeProgressInfo) -> Result<(), PluginError> {
+        self.progress.push(progress.clone());
+        Ok(())
+    }
+
+    fn escalate(&mut self, _reason_code: u32, _detail: &str) -> Result<(), PluginError> {
+        Ok(())
+    }
+
+    fn skip(&mut self, _reason_code: u32) -> Result<(), PluginError> {
+        Ok(())
+    }
+
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+}
+
+struct VecExportSink {
+    out: Arc<Mutex<Vec<u8>>>,
+}
+
+impl RuntimeExportSink for VecExportSink {
+    fn write(&mut self, data: &[u8]) -> Result<(), PluginError> {
+        self.out.lock().unwrap().extend_from_slice(data);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), PluginError> {
+        Ok(())
+    }
+
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+}
+
+#[test]
+fn effective_pool_size_respects_memory_profile_and_cpu_threads() {
+    assert_eq!(effective_pool_size(8, 4, MemoryProfile::Balanced), 4);
+    assert_eq!(effective_pool_size(2, 4, MemoryProfile::Balanced), 2);
+    assert_eq!(effective_pool_size(8, 4, MemoryProfile::Quiet), 1);
+    assert_eq!(
+        effective_pool_size(
+            8,
+            4,
+            MemoryProfile::EmbeddedUdf {
+                explicit_budget_bytes: None
+            }
+        ),
+        1
+    );
+}
+
+#[test]
+fn oop_pool_parallel_v1_2_extraction_and_reveal() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let governor = Arc::new(MemoryGovernor::from_system(MemoryProfile::Balanced));
+    let cfg = OutOfProcessPoolConfig {
+        effective_cpu_threads: 4,
+        max_oop_workers: 2,
+        host_binary_override: Some(plugin_host_bin_path()),
+        ..OutOfProcessPoolConfig::default()
+    };
+
+    let pool = Arc::new(
+        OutOfProcessPool::new(
+            "test.extractor.oop",
+            PluginKind::Extractor,
+            c_fixtures::extractor_cdylib_path().to_path_buf(),
+            tmp.path().to_path_buf(),
+            b"{}".to_vec(),
+            governor,
+            cfg,
+        )
+        .expect("create oop pool"),
+    );
+
+    let caps = pool
+        .extractor_capabilities(None)
+        .expect("get_capabilities")
+        .expect("v1.2 caps");
+    assert_eq!(caps.format_name, "testfmt");
+    assert_eq!(caps.supported_formats, vec!["testfmt", "altfmt"]);
+
+    let score = pool
+        .probe(
+            &RuntimeProbeInfo {
+                head: b"TESTFMT:oop".to_vec(),
+                ..RuntimeProbeInfo::default()
+            },
+            None,
+        )
+        .expect("probe");
+    assert!(score.supported);
+    assert_eq!(score.probe_match, RuntimeProbeMatch::Magic);
+
+    // Parallel extraction across 4 threads sharing 2 workers
+    let mut handles = Vec::new();
+    for idx in 0..4 {
+        let p = Arc::clone(&pool);
+        handles.push(thread::spawn(move || {
+            let payload = format!("TESTFMT:worker-{idx}");
+            let mut source = MemSource::new(payload.as_bytes().to_vec());
+            let mut sink = RecordingSink::default();
+            let outcome = p
+                .extract_stream(
+                    &mut source,
+                    &RuntimeExtractContext::default(),
+                    &mut sink,
+                    None,
+                )
+                .expect("oop extract_stream_v2");
+            assert_eq!(
+                outcome,
+                RuntimeExtractOutcome::Completed {
+                    estimated: false,
+                    encoding: Some(String::from("utf-8")),
+                    detected_format: Some(String::from("altfmt")),
+                }
+            );
+            assert_eq!(sink.chunks.len(), 1);
+            assert_eq!(sink.chunks[0].0, payload);
+            assert!(matches!(
+                sink.chunks[0].1,
+                Some(RuntimeOffsetMap::Identity { .. })
+            ));
+            assert_eq!(sink.children.lock().unwrap().len(), 1);
+            assert_eq!(sink.progress.len(), 1);
+        }));
+    }
+    for h in handles {
+        h.join().expect("thread panicked");
+    }
+
+    // Reveal over OOP
+    let mut rev_src = MemSource::new(b"TESTFMT".to_vec());
+    let resolved = pool
+        .resolve_locator_text(&mut rev_src, &[], None)
+        .expect("resolve_locator_text")
+        .expect("resolved");
+    assert_eq!(resolved.text, "resolved-leaf");
+    assert_eq!(
+        resolved.row_locator.as_deref(),
+        Some("rg=12:row=5000000000")
+    );
+
+    let resolved_children = Arc::new(Mutex::new(Vec::new()));
+    let child_stream = Box::new(RecordingChild {
+        entry_path: String::from("dir/item.txt"),
+        mime_hint: None,
+        buf: Vec::new(),
+        out: Arc::clone(&resolved_children),
+    });
+    pool.resolve_archive_entry(&mut rev_src, "dir/item.txt", child_stream, None)
+        .expect("resolve_archive_entry");
+    assert_eq!(
+        resolved_children.lock().unwrap()[0].2,
+        b"entry:dir/item.txt"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn oop_pool_exporter_v1_2_finish_and_abort() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let governor = Arc::new(MemoryGovernor::from_system(MemoryProfile::Balanced));
+    let cfg = OutOfProcessPoolConfig {
+        effective_cpu_threads: 1,
+        max_oop_workers: 1,
+        host_binary_override: Some(plugin_host_bin_path()),
+        ..OutOfProcessPoolConfig::default()
+    };
+
+    let pool = OutOfProcessPool::new(
+        "test.exporter.oop",
+        PluginKind::Exporter,
+        c_fixtures::exporter_cdylib_path().to_path_buf(),
+        tmp.path().to_path_buf(),
+        b"{}".to_vec(),
+        governor,
+        cfg,
+    )
+    .expect("create exporter pool");
+
+    let out_buf = Arc::new(Mutex::new(Vec::new()));
+    let mut sess = pool
+        .begin_export(
+            b"{}",
+            Box::new(VecExportSink {
+                out: Arc::clone(&out_buf),
+            }),
+            None,
+        )
+        .expect("oop begin_export_v2");
+    sess.write_object(&RuntimeExportObject {
+        status: RuntimeExportObjectStatus::Clean,
+        object_id: 9,
+        source_uri: String::from("file:///clean.txt"),
+        format: Some(String::from("text")),
+        total_bytes: 50,
+        finding_count: 0,
+        scanned_bytes: 50,
+        distinct_value_count: 0,
+        skip_reason: None,
+        error_message: None,
+    })
+    .expect("oop write_object_v2");
+    sess.write_finding(&RuntimeExportFinding {
+        severity: 2,
+        confidence_bp: 8500,
+        object_id: 9,
+        source_uri: String::from("file:///clean.txt"),
+        format: None,
+        detector_key: String::from("ru.snils"),
+        detector_name: String::from("SNILS"),
+        category: String::from("pii"),
+        jurisdiction: None,
+        masked_preview: String::from("***"),
+        locator: String::from("0..5"),
+        sanitized_context: None,
+        raw_value: None,
+        reveal_status: 0,
+        value_hmac: Some(String::from("cafebabe")),
+    })
+    .expect("oop write_finding_v2");
+    sess.write_distinct(&RuntimeExportDistinct {
+        severity: 2,
+        total_count: 3,
+        affected_object_count: 1,
+        detector_key: String::from("ru.snils"),
+        detector_name: String::from("SNILS"),
+        category: String::from("pii"),
+        masked_preview: String::from("***"),
+        raw_value: None,
+        reveal_status: 0,
+        value_hmac: Some(String::from("cafebabe")),
+    })
+    .expect("oop write_distinct_v2");
+    sess.finish().expect("oop finish_export");
+
+    assert_eq!(
+        String::from_utf8(out_buf.lock().unwrap().clone()).unwrap(),
+        "OBJ:9:2\nFIND:ru.snils:cafebabe\nDIST:3:cafebabe\nDONE\n"
+    );
+
+    let abort_buf = Arc::new(Mutex::new(Vec::new()));
+    let cancel = AtomicBool::new(false);
+    let abort_sess = pool
+        .begin_export(
+            b"{}",
+            Box::new(VecExportSink {
+                out: Arc::clone(&abort_buf),
+            }),
+            Some(&cancel),
+        )
+        .expect("oop begin_export_v2 for abort");
+    // Even after cancel is set, abort() must still invoke abort_export on the plugin
+    // and leave the worker clean for subsequent sessions!
+    cancel.store(true, Ordering::SeqCst);
+    abort_sess.abort();
+    assert_eq!(
+        String::from_utf8(abort_buf.lock().unwrap().clone()).unwrap(),
+        "ABORTED\n"
+    );
+
+    // Worker must be reusable for a fresh export session immediately after abort.
+    let reuse_buf = Arc::new(Mutex::new(Vec::new()));
+    let reuse_sess = pool
+        .begin_export(
+            b"{}",
+            Box::new(VecExportSink {
+                out: Arc::clone(&reuse_buf),
+            }),
+            None,
+        )
+        .expect("worker must be reusable after cancelled abort");
+    reuse_sess.finish().expect("finish reused export");
+    assert_eq!(
+        String::from_utf8(reuse_buf.lock().unwrap().clone()).unwrap(),
+        "DONE\n"
+    );
+}
+
+#[test]
+fn oop_pool_queue_wait_does_not_trigger_false_timeout_and_heartbeat_resets_deadline() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let governor = Arc::new(MemoryGovernor::from_system(MemoryProfile::Balanced));
+    let cfg = OutOfProcessPoolConfig {
+        effective_cpu_threads: 1,
+        max_oop_workers: 1, // Single worker forces queuing!
+        frame_deadline: Duration::from_millis(250),
+        host_binary_override: Some(plugin_host_bin_path()),
+        ..OutOfProcessPoolConfig::default()
+    };
+
+    let pool = Arc::new(
+        OutOfProcessPool::new(
+            "test.extractor.queue",
+            PluginKind::Extractor,
+            c_fixtures::extractor_cdylib_path().to_path_buf(),
+            tmp.path().to_path_buf(),
+            b"{}".to_vec(),
+            governor,
+            cfg,
+        )
+        .expect("create pool"),
+    );
+
+    // 3 concurrent calls each taking 120ms -> total ~360ms > 250ms deadline,
+    // but deadline starts strictly upon worker checkout, so 0 false timeouts!
+    let mut handles = Vec::new();
+    for _ in 0..3 {
+        let p = Arc::clone(&pool);
+        handles.push(thread::spawn(move || {
+            let mut src = MemSource::new(b"TESTFMT".to_vec());
+            let mut sink = RecordingSink::default();
+            let ctx = RuntimeExtractContext {
+                file_name: Some(String::from("sleep_then_ok")),
+                ..RuntimeExtractContext::default()
+            };
+            p.extract_stream(&mut src, &ctx, &mut sink, None)
+                .expect("queued call must not false-timeout");
+            assert_eq!(sink.chunks[0].0, "queue-ok");
+        }));
+    }
+    for h in handles {
+        h.join().expect("thread join");
+    }
+
+    // Active heartbeat test: 4 steps x 40ms = 160ms with 110ms deadline succeeds!
+    let hb_cfg = OutOfProcessPoolConfig {
+        effective_cpu_threads: 1,
+        max_oop_workers: 1,
+        frame_deadline: Duration::from_millis(110),
+        host_binary_override: Some(plugin_host_bin_path()),
+        ..OutOfProcessPoolConfig::default()
+    };
+    let hb_pool = OutOfProcessPool::new(
+        "test.extractor.hb",
+        PluginKind::Extractor,
+        c_fixtures::extractor_cdylib_path().to_path_buf(),
+        tmp.path().to_path_buf(),
+        b"{}".to_vec(),
+        Arc::new(MemoryGovernor::from_system(MemoryProfile::Balanced)),
+        hb_cfg,
+    )
+    .expect("create hb pool");
+
+    let mut src = MemSource::new(b"TESTFMT".to_vec());
+    let mut sink = RecordingSink::default();
+    let ctx = RuntimeExtractContext {
+        file_name: Some(String::from("slow_heartbeat")),
+        ..RuntimeExtractContext::default()
+    };
+    hb_pool
+        .extract_stream(&mut src, &ctx, &mut sink, None)
+        .expect("heartbeat callbacks must reset active deadline");
+    assert_eq!(sink.progress.len(), 4);
+    assert_eq!(sink.chunks[0].0, "heartbeat-ok");
+}
+
+#[test]
+fn oop_pool_hang_and_crash_disable_after_3_faults_while_cancel_does_not_penalize() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let governor = Arc::new(MemoryGovernor::from_system(MemoryProfile::Balanced));
+    let cfg = OutOfProcessPoolConfig {
+        effective_cpu_threads: 1,
+        max_oop_workers: 1,
+        frame_deadline: Duration::from_millis(150),
+        host_binary_override: Some(plugin_host_bin_path()),
+        ..OutOfProcessPoolConfig::default()
+    };
+
+    let pool = Arc::new(
+        OutOfProcessPool::new(
+            "test.extractor.faults",
+            PluginKind::Extractor,
+            c_fixtures::extractor_cdylib_path().to_path_buf(),
+            tmp.path().to_path_buf(),
+            b"{}".to_vec(),
+            governor,
+            cfg,
+        )
+        .expect("create fault pool"),
+    );
+
+    // 1. Cancel/Pause must interrupt WITHOUT penalizing PluginSupervisor!
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_trigger = Arc::clone(&cancel);
+    let stopper = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(40));
+        cancel_trigger.store(true, Ordering::SeqCst);
+    });
+    let mut src = MemSource::new(b"TESTFMT".to_vec());
+    let mut sink = RecordingSink::default();
+    let hang_ctx = RuntimeExtractContext {
+        file_name: Some(String::from("hang")),
+        ..RuntimeExtractContext::default()
+    };
+    let _ = pool.extract_stream(&mut src, &hang_ctx, &mut sink, Some(&cancel));
+    stopper.join().expect("stopper join");
+    assert_eq!(
+        pool.fault_summary().fault_count,
+        0,
+        "Cancel/Pause must not increment supervisor fault_count"
+    );
+    assert_eq!(pool.supervisor_state(), PluginState::Active);
+
+    // 2. Three consecutive real faults (1 hang timeout + 2 crashes/abort()) -> DisabledFaulted!
+    let crash_ctx = RuntimeExtractContext {
+        file_name: Some(String::from("crash")),
+        ..RuntimeExtractContext::default()
+    };
+    let err1 = pool.extract_stream(&mut src, &hang_ctx, &mut sink, None);
+    assert!(err1.is_err(), "hang must return error");
+    assert_eq!(pool.fault_summary().fault_count, 1);
+    assert_eq!(pool.supervisor_state(), PluginState::Active);
+
+    let err2 = pool.extract_stream(&mut src, &crash_ctx, &mut sink, None);
+    assert!(err2.is_err(), "first crash must return error");
+    assert_eq!(pool.fault_summary().fault_count, 2);
+    assert_eq!(pool.supervisor_state(), PluginState::Active);
+
+    let err3 = pool.extract_stream(&mut src, &crash_ctx, &mut sink, None);
+    assert!(err3.is_err(), "second crash (3rd fault) must return error");
+    assert_eq!(pool.fault_summary().fault_count, 3);
+    assert_eq!(pool.supervisor_state(), PluginState::DisabledFaulted);
+    assert!(pool.fault_summary().disabled_faulted);
+
+    // Subsequent call must fail fast without incrementing fault_count further.
+    let err4 = pool.extract_stream(&mut src, &RuntimeExtractContext::default(), &mut sink, None);
+    assert!(err4.is_err());
+    assert_eq!(pool.fault_summary().fault_count, 3);
+}
+
+#[test]
+fn oop_pool_validate_batch_and_invalid_verdict_byte() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let governor = Arc::new(MemoryGovernor::from_system(MemoryProfile::Balanced));
+    let cfg = OutOfProcessPoolConfig {
+        effective_cpu_threads: 1,
+        max_oop_workers: 1,
+        host_binary_override: Some(plugin_host_bin_path()),
+        ..OutOfProcessPoolConfig::default()
+    };
+    let pool = OutOfProcessPool::new(
+        "test.validator.oop",
+        PluginKind::Validator,
+        c_fixtures::validator_cdylib_path().to_path_buf(),
+        tmp.path().to_path_buf(),
+        b"{}".to_vec(),
+        governor,
+        cfg,
+    )
+    .expect("create validator pool");
+
+    let verdicts = pool
+        .validate_batch("ru.inn", &[b"OK:123", b"BAD:456"], None)
+        .expect("valid validate_batch");
+    assert_eq!(verdicts, vec![Verdict::Pass, Verdict::Fail]);
+
+    let err = pool
+        .validate_batch("ru.inn", &[b"BAD_VERDICT"], None)
+        .expect_err("invalid verdict byte 99 must fail");
+    assert!(
+        err.to_string().contains("invalid verdict") || err.to_string().contains("99"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn oop_pool_propagates_max_frame_payload_bytes_and_handles_oversized_response() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let governor = Arc::new(MemoryGovernor::from_system(MemoryProfile::Balanced));
+    let cfg = OutOfProcessPoolConfig {
+        effective_cpu_threads: 1,
+        max_oop_workers: 1,
+        max_frame_payload_bytes: 16 * 1024, // 16 KiB limit; $.large returns ~80 KiB
+        frame_deadline: Duration::from_secs(2),
+        host_binary_override: Some(plugin_host_bin_path()),
+        ..OutOfProcessPoolConfig::default()
+    };
+    let pool = OutOfProcessPool::new(
+        "test.extractor.max_frame",
+        PluginKind::Extractor,
+        c_fixtures::extractor_cdylib_path().to_path_buf(),
+        tmp.path().to_path_buf(),
+        b"{}".to_vec(),
+        governor,
+        cfg,
+    )
+    .expect("create extractor pool");
+
+    let mut src = MemSource::new(b"TESTFMT".to_vec());
+    let large_segs = [LocatorSegment::JsonPath {
+        path: String::from("$.large"),
+    }];
+    let err = pool
+        .resolve_locator_text(&mut src, &large_segs, None)
+        .expect_err("80 KiB response must fail against 16 KiB max_frame_payload_bytes");
+    assert!(
+        matches!(
+            err,
+            PluginError::PluginInvocationFailed {
+                status: ADS_ERR_RESOURCE_LIMIT,
+                ..
+            }
+        ),
+        "expected ADS_ERR_RESOURCE_LIMIT, got {err:?}"
+    );
+
+    // Worker must still be healthy and handle a subsequent normal response.
+    let resolved = pool
+        .resolve_locator_text(&mut src, &[], None)
+        .expect("worker must remain healthy after OversizedFrame error")
+        .expect("resolved text");
+    assert_eq!(resolved.text, "resolved-leaf");
+}

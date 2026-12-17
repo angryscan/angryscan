@@ -1095,6 +1095,7 @@ fn archive_entries_document_pages_and_record_batches_never_glue() {
             Ok(ExtractOutcome::Completed {
                 estimated: false,
                 encoding: Some(String::from("UTF-8")),
+                detected_format: None,
             })
         }
     }
@@ -1209,6 +1210,7 @@ fn pause_and_escalation_discard_clear_pending_tail_without_leaks() {
             Ok(ExtractOutcome::Completed {
                 estimated: false,
                 encoding: Some(String::from("UTF-8")),
+                detected_format: None,
             })
         }
     }

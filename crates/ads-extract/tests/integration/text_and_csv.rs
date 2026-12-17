@@ -941,6 +941,7 @@ fn probe_tiers_allow_extension_only_formats_and_detect_quoted_csv_delimiters() {
             Ok(ExtractOutcome::Completed {
                 estimated: false,
                 encoding: Some(String::from("UTF-8")),
+                detected_format: None,
             })
         }
     }

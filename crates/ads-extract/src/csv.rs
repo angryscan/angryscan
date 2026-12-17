@@ -251,6 +251,7 @@ impl CsvExtractor {
             return Ok(ExtractOutcome::Completed {
                 estimated: false,
                 encoding: Some(encoding.name().to_string()),
+                detected_format: None,
             });
         }
 
@@ -1274,6 +1275,7 @@ fn extract_random_access_full(
         return Ok(ExtractOutcome::Completed {
             estimated: false,
             encoding: Some(encoding.name().to_string()),
+            detected_format: None,
         });
     }
 
@@ -1350,6 +1352,7 @@ fn extract_random_access_streaming(
     Ok(ExtractOutcome::Completed {
         estimated: false,
         encoding: Some(encoding.name().to_string()),
+        detected_format: None,
     })
 }
 
@@ -1781,6 +1784,7 @@ fn extract_random_access_utf16_streaming(
     Ok(ExtractOutcome::Completed {
         estimated: false,
         encoding: Some(encoding.name().to_string()),
+        detected_format: None,
     })
 }
 
@@ -2320,6 +2324,7 @@ fn extract_speculative_striped(
     Ok(ExtractOutcome::Completed {
         estimated: false,
         encoding: Some(encoding.name().to_string()),
+        detected_format: None,
     })
 }
 
@@ -2488,6 +2493,7 @@ fn extract_random_access_fast_scan(
     Ok(ExtractOutcome::Completed {
         estimated: true,
         encoding: Some(encoding.name().to_string()),
+        detected_format: None,
     })
 }
 
@@ -2704,6 +2710,7 @@ fn extract_sequential(
     Ok(ExtractOutcome::Completed {
         estimated,
         encoding: Some(encoding.name().to_string()),
+        detected_format: None,
     })
 }
 

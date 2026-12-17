@@ -14,6 +14,7 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use ads_config::Localizer;
 use ads_pack::Pack;
@@ -140,6 +141,8 @@ pub struct PostScanExportOptions<'a> {
     pub xlsx_max_rows_per_sheet: u32,
     /// Tool version string emitted in `SARIF` `tool.driver.version`.
     pub tool_version: String,
+    /// Optional cooperative cancellation token checked by Stage B exporters (`check_cancelled` / `abort_export`).
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Default for PostScanExportOptions<'_> {
@@ -156,6 +159,7 @@ impl Default for PostScanExportOptions<'_> {
             reveal_on_export: None,
             xlsx_max_rows_per_sheet: XLSX_MAX_ROWS_PER_SHEET,
             tool_version: String::from(env!("CARGO_PKG_VERSION")),
+            cancel: None,
         }
     }
 }
@@ -174,6 +178,7 @@ impl fmt::Debug for PostScanExportOptions<'_> {
             .field("reveal_on_export", &self.reveal_on_export)
             .field("xlsx_max_rows_per_sheet", &self.xlsx_max_rows_per_sheet)
             .field("tool_version", &self.tool_version)
+            .field("has_cancel", &self.cancel.is_some())
             .finish()
     }
 }
@@ -462,6 +467,59 @@ fn materialize_object_row(row: &IndexedRowRef<'_>, snapshot: &IndexSnapshot) -> 
         skip_reason: row.skip_reason.cloned(),
         detector_ids: row.detector_ids.to_vec(),
     }
+}
+
+fn object_row_from_summary(summary: &ObjectScanSummary) -> ObjectRow {
+    ObjectRow {
+        row_id: 0,
+        object_id: summary.object_id,
+        uri: summary.uri.clone(),
+        dir_id: 0,
+        size: summary.total_bytes,
+        finding_count: summary.occurrence_count,
+        status: summary.status,
+        max_severity: summary.max_severity,
+        format: summary.format.clone(),
+        source_id: summary.source_id.clone(),
+        object_flags: summary.object_flags,
+        error_kind: summary.error_kind,
+        skip_reason: summary.skip_reason.clone(),
+        detector_ids: summary.detector_ids.clone(),
+    }
+}
+
+/// Streams every scanned [`ObjectRow`] (`Affected`, `Clean`, `Skipped`, `Errored`) and optional
+/// [`ObjectScanSummary`] in deterministic `object_id` order.
+pub fn for_each_scanned_object<F>(store: &ScanStore, mut f: F) -> Result<(), ExportError>
+where
+    F: FnMut(&ObjectRow, Option<&ObjectScanSummary>) -> Result<(), ExportError>,
+{
+    let snapshot = store.live_index_snapshot();
+    let mut indexed_row_ids: HashMap<u64, u32> = HashMap::new();
+    for (_seg_idx, seg) in snapshot.iter_segments() {
+        indexed_row_ids.reserve(seg.object_ids.len());
+        for (local_idx, &object_id) in seg.object_ids.iter().enumerate() {
+            if let Ok(local_row) = u32::try_from(local_idx) {
+                indexed_row_ids.insert(object_id, seg.global_row_id(local_row));
+            }
+        }
+    }
+
+    store.for_each_object_checkpoint(|summary| {
+        let row = if summary.status == ObjectStatus::Clean {
+            object_row_from_summary(&summary)
+        } else {
+            indexed_row_ids
+                .get(&summary.object_id)
+                .copied()
+                .and_then(|row_id| snapshot.get_row(row_id))
+                .map_or_else(
+                    || object_row_from_summary(&summary),
+                    |row_ref| materialize_object_row(&row_ref, &snapshot),
+                )
+        };
+        f(&row, Some(&summary))
+    })
 }
 
 /// Streams every affected [`ObjectRow`] and optional [`ObjectScanSummary`] in `object_id` order.

@@ -307,6 +307,10 @@ impl ExtractorRegistry {
         self.register(Arc::new(crate::odf::OdtExtractor::new()));
         self.register(Arc::new(crate::odf::OdpExtractor::new()));
         self.register(Arc::new(crate::pdf::PdfFastExtractor::new()));
+        self.register(Arc::new(crate::email::EmlExtractor::new()));
+        self.register(Arc::new(crate::email::MboxExtractor::new()));
+        self.register(Arc::new(crate::rtf::RtfExtractor::new()));
+        self.register(Arc::new(crate::sevenz::SevenzExtractor::new()));
     }
 
     /// Registers (or replaces by `capabilities().id`) a [`FormatExtractor`].
@@ -418,10 +422,23 @@ impl ExtractorRegistry {
             return Vec::new();
         };
         let winning_format = winner.capabilities.format_name.clone();
+        let winner_caps = winner.capabilities.clone();
+        let winner_probe = winner.probe_match;
 
         let mut chain: Vec<CandidateMatch> = all
             .into_iter()
-            .filter(|candidate| candidate.capabilities.format_name == winning_format)
+            .filter(|candidate| {
+                if candidate
+                    .capabilities
+                    .format_name
+                    .eq_ignore_ascii_case(&winning_format)
+                {
+                    return true;
+                }
+                let cross_format_match = candidate.capabilities.supports_format(&winning_format)
+                    || winner_caps.supports_format(&candidate.capabilities.format_name);
+                cross_format_match && candidate.probe_match >= winner_probe
+            })
             .collect();
 
         chain.sort_by(|a, b| {
@@ -531,6 +548,16 @@ impl ExtractorRegistry {
 
         let effective_ctx = enrich_context_from_probe(ctx, info);
 
+        if !input.is_random_access()
+            && chain
+                .iter()
+                .any(|candidate| candidate.capabilities.requires_random_access)
+        {
+            let source =
+                crate::archive::materialize_sequential_for_random_access(input, &effective_ctx)?;
+            input.promote_to_random_access(source);
+        }
+
         for candidate in &chain {
             effective_ctx.check_cancelled()?;
 
@@ -555,13 +582,14 @@ impl ExtractorRegistry {
                 Ok(ExtractOutcome::Completed {
                     estimated,
                     encoding,
+                    detected_format,
                 }) => {
                     emitter.mark_committed()?;
                     input.commit_stream();
                     observer.on_completed(&candidate.capabilities);
                     return Ok(ExtractRouteOutcome::Completed {
                         extractor_id: candidate.capabilities.id.clone(),
-                        format: candidate.capabilities.format_name.clone(),
+                        format: detected_format.unwrap_or_else(|| winning_format.clone()),
                         tier: candidate.capabilities.tier,
                         estimated,
                         encoding,

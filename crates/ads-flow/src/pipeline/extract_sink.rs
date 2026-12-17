@@ -1338,7 +1338,7 @@ impl ExtractSink for PipelineExtractSink<'_, '_> {
         match event {
             ExtractEvent::Progress {
                 scanned_bytes_delta,
-                structural,
+                ..
             } => {
                 if let Some(frame) = self.child_frames.last_mut() {
                     frame.storage.scanned_bytes = frame
@@ -1349,9 +1349,7 @@ impl ExtractSink for PipelineExtractSink<'_, '_> {
                     self.stats.scanned_bytes =
                         self.stats.scanned_bytes.saturating_add(scanned_bytes_delta);
                 }
-                if (scanned_bytes_delta > 0 || structural.is_some())
-                    && let Some(wd) = self.watchdog
-                {
+                if let Some(wd) = self.watchdog {
                     wd.touch();
                 }
                 Ok(())
@@ -2456,6 +2454,7 @@ mod tests {
                 Ok(ExtractOutcome::Completed {
                     estimated: false,
                     encoding: None,
+                    detected_format: None,
                 })
             }
         }
@@ -2494,6 +2493,7 @@ mod tests {
                 Ok(ExtractOutcome::Completed {
                     estimated: false,
                     encoding: Some(String::from("UTF-8")),
+                    detected_format: None,
                 })
             }
         }

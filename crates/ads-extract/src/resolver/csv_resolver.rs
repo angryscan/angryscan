@@ -38,6 +38,7 @@ struct CsvHeaderInfo {
     has_headers: bool,
     headers: Vec<String>,
     header_line: Option<String>,
+    is_rtf: bool,
 }
 
 fn is_tsv_or_tab_file_name(name: &str) -> bool {
@@ -85,6 +86,7 @@ fn read_csv_header_info(
             parse_header_row(body_head, bom_u64, delim, !has_more, encoding);
         (delim, has_hdr, hdrs, h_line)
     };
+    let is_rtf = crate::rtf::is_rtf_magic(&head);
     Ok(CsvHeaderInfo {
         encoding,
         bom_len,
@@ -93,15 +95,17 @@ fn read_csv_header_info(
         has_headers,
         headers,
         header_line,
+        is_rtf,
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) fn resolve_csv_from_source(
     source: &dyn RandomAccessSource,
     target: CsvTarget,
     file_name_hint: Option<&str>,
     archive_path: Option<String>,
+    rtf_ctx: Option<&crate::context::ExtractContext<'_>>,
     req: &ResolveLocatorRequest<'_>,
     rule: CatalogRule<'_>,
     master_key: &LedgerMasterKey,
@@ -126,6 +130,21 @@ pub(crate) fn resolve_csv_from_source(
         Ok(h) => h,
         Err(outcome) => return *outcome,
     };
+    if target.cell.is_none()
+        && hdr.is_rtf
+        && let Some(ctx) = rtf_ctx
+    {
+        return super::office_pdf_resolver::resolve_rtf_range_from_source(
+            source,
+            target.raw_start,
+            target.raw_end,
+            archive_path,
+            ctx,
+            req,
+            rule,
+            master_key,
+        );
+    }
 
     let base_quoted = MAX_QUOTED_FIELD_BYTES as u64;
     let max_span_allowed = if target.cell.is_some() {

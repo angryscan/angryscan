@@ -150,6 +150,7 @@ impl FormatExtractor for DocxExtractor {
         Ok(ExtractOutcome::Completed {
             estimated,
             encoding: Some(String::from("UTF-8")),
+            detected_format: None,
         })
     }
 }
@@ -256,6 +257,7 @@ impl FormatExtractor for PptxExtractor {
         Ok(ExtractOutcome::Completed {
             estimated,
             encoding: Some(String::from("UTF-8")),
+            detected_format: None,
         })
     }
 }

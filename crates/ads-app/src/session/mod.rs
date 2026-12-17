@@ -14,7 +14,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ads_detect::AnalyzerBackend;
-use ads_export::StreamingExportSink;
+use ads_export::{
+    ExportFormat, ExportFormatSelector, ExportGroupBy, ExporterRegistry, PostScanExportOptions,
+    StreamingExportSink, XLSX_MAX_ROWS_PER_SHEET,
+};
 use ads_extract::{AttemptObserver, ExtractorRegistry};
 use ads_flow::{ContextStorePolicy, DataSource, PipelineConfig, PipelineError, ScanPipeline};
 use ads_mem::{AntiBombLimits, MemoryGovernor, MemoryProfile};
@@ -278,12 +281,22 @@ fn build_pipeline_config(
 }
 
 /// Starts a new scan session in a background coordinator thread using the active [`Workspace`] state.
+#[allow(clippy::too_many_lines)]
 pub fn start_scan(
     workspace: &Workspace,
     source: ScanSource,
-    options: StartScanOptions,
+    mut options: StartScanOptions,
 ) -> Result<ScanSession, AppError> {
     let plan_state = workspace.plan_state();
+    let has_store = !matches!(options.output, ScanOutputTarget::Streaming { .. });
+    let auto_export = build_auto_export_spec(
+        workspace,
+        &plan_state.packs,
+        has_store,
+        options.export_format.take(),
+        options.export_out.take(),
+        options.export_include_value_hmac,
+    )?;
     let plan = Arc::clone(&plan_state.plan);
     let profile = &plan_state.profile;
     let plan_fingerprint = plan_state.plan_fingerprint;
@@ -388,6 +401,7 @@ pub fn start_scan(
         cancel_flag,
         pause_flag,
         tick_interval: normalize_tick_interval(options.event_tick_interval),
+        auto_export,
     }))
 }
 
@@ -403,6 +417,14 @@ pub fn resume_scan(
 ) -> Result<ScanSession, AppError> {
     let scan_dir = workspace.scan_dir(scan_ulid)?;
     let plan_state = workspace.plan_state();
+    let auto_export = build_auto_export_spec(
+        workspace,
+        &plan_state.packs,
+        true,
+        options.export_format.take(),
+        options.export_out.take(),
+        options.export_include_value_hmac,
+    )?;
     let plan = Arc::clone(&plan_state.plan);
     let profile = &plan_state.profile;
 
@@ -500,7 +522,17 @@ pub fn resume_scan(
         cancel_flag,
         pause_flag,
         tick_interval: normalize_tick_interval(options.event_tick_interval),
+        auto_export,
     }))
+}
+
+struct AutoExportSpec {
+    format: String,
+    out_path: PathBuf,
+    include_value_hmac: bool,
+    exporter_registry: Arc<ExporterRegistry>,
+    localizer: ads_config::Localizer,
+    shared_packs: Arc<Vec<Arc<ads_pack::Pack>>>,
 }
 
 struct SpawnSessionArgs {
@@ -517,6 +549,7 @@ struct SpawnSessionArgs {
     cancel_flag: Arc<AtomicBool>,
     pause_flag: Arc<AtomicBool>,
     tick_interval: Duration,
+    auto_export: Option<AutoExportSpec>,
 }
 
 fn spawn_session(args: SpawnSessionArgs) -> ScanSession {
@@ -642,6 +675,11 @@ fn run_coordinator(args: SpawnSessionArgs) -> Result<ScanRunOutcome, AppError> {
                     if let Some(store) = &args.store {
                         let entry = index_entry_from_meta(&store.meta(), args.target_labels);
                         args.workspace_store.upsert_scan(entry)?;
+                    }
+                    if final_state == ScanLifecycleState::Completed
+                        && let (Some(store), Some(auto_export)) = (&args.store, &args.auto_export)
+                    {
+                        run_auto_export(store, auto_export, &args.cancel_flag)?;
                     }
                     (sum, distinct_values)
                 }
@@ -798,6 +836,86 @@ fn normalize_tick_interval(d: Duration) -> Duration {
     } else {
         d
     }
+}
+
+fn build_auto_export_spec(
+    workspace: &Workspace,
+    shared_packs: &Arc<Vec<Arc<ads_pack::Pack>>>,
+    has_store: bool,
+    export_format: Option<String>,
+    export_out: Option<PathBuf>,
+    include_value_hmac: bool,
+) -> Result<Option<AutoExportSpec>, AppError> {
+    let (format, out_path) = match (export_format, export_out) {
+        (None, None) => return Ok(None),
+        (Some(_), None) => {
+            return Err(AppError::InvalidInput(String::from(
+                "auto-export requires both export_format and export_out (missing export_out)",
+            )));
+        }
+        (None, Some(_)) => {
+            return Err(AppError::InvalidInput(String::from(
+                "auto-export requires both export_format and export_out (missing export_format)",
+            )));
+        }
+        (Some(format), Some(out_path)) => (format, out_path),
+    };
+
+    if !has_store {
+        return Err(AppError::InvalidInput(String::from(
+            "auto-export requires a ScanStore output target (cannot be used with Streaming-only output)",
+        )));
+    }
+
+    let selector = ExportFormatSelector::parse_or_plugin(&format);
+    let registry = workspace.exporter_registry();
+    if registry.get(selector.as_str()).is_none() {
+        return Err(AppError::Export(
+            ads_export::ExportError::UnsupportedExportFormat {
+                format: selector.as_str().to_owned(),
+                available: registry.available_formats(),
+            },
+        ));
+    }
+
+    Ok(Some(AutoExportSpec {
+        format,
+        out_path,
+        include_value_hmac,
+        exporter_registry: Arc::clone(registry),
+        localizer: workspace.localizer().clone(),
+        shared_packs: Arc::clone(shared_packs),
+    }))
+}
+
+fn run_auto_export(
+    store: &ads_store::ScanStore,
+    spec: &AutoExportSpec,
+    cancel_flag: &Arc<AtomicBool>,
+) -> Result<(), AppError> {
+    let selector = ExportFormatSelector::parse_or_plugin(&spec.format);
+    let post_format = match &selector {
+        ExportFormatSelector::Builtin(builtin) => *builtin,
+        ExportFormatSelector::Plugin(_) => ExportFormat::Jsonl,
+    };
+    let post_opts = PostScanExportOptions {
+        format: post_format,
+        group_by: ExportGroupBy::Occurrence,
+        localizer: spec.localizer.clone(),
+        packs: &[],
+        shared_packs: spec.shared_packs.as_slice(),
+        excel_bom: false,
+        include_raw_values: store.meta().include_raw_values,
+        include_value_hmac: spec.include_value_hmac,
+        reveal_on_export: None,
+        xlsx_max_rows_per_sheet: XLSX_MAX_ROWS_PER_SHEET,
+        tool_version: String::from(env!("CARGO_PKG_VERSION")),
+        cancel: Some(Arc::clone(cancel_flag)),
+    };
+    let readonly = ads_store::ScanStore::open_readonly(store.scan_dir())?;
+    spec.exporter_registry
+        .export_to_path(&readonly, &selector, &spec.out_path, &post_opts)?;
+    Ok(())
 }
 
 fn now_unix_ns() -> u64 {
@@ -1021,6 +1139,7 @@ mod tests {
             cancel_flag,
             pause_flag,
             tick_interval: DEFAULT_EVENT_TICK_INTERVAL,
+            auto_export: None,
         });
         assert!(res.is_err(), "expected streaming.finalize() error");
 
@@ -1086,6 +1205,7 @@ mod tests {
             cancel_flag,
             pause_flag,
             tick_interval: DEFAULT_EVENT_TICK_INTERVAL,
+            auto_export: None,
         });
         assert!(res.is_err(), "expected store.finalize() error");
         assert_eq!(store_ref.meta().status, ScanLifecycleState::Failed);

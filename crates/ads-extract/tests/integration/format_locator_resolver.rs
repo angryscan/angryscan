@@ -266,6 +266,22 @@ fn narrow_trailing_range(
     start: usize,
     end: usize,
 ) {
+    if let Some(LocatorSegment::DbRecord { byte_range, .. }) = segs.last_mut() {
+        let f_start = start as u64;
+        let f_end = end as u64;
+        *byte_range = match *byte_range {
+            Some((base_start, base_end))
+                if base_end.saturating_sub(base_start) == utf8_len as u64 =>
+            {
+                Some((
+                    base_start.saturating_add(f_start),
+                    base_start.saturating_add(f_end),
+                ))
+            }
+            _ => Some((f_start, f_end)),
+        };
+        return;
+    }
     let Some(LocatorSegment::FileByteRange { start: s, end: e }) = segs.last_mut() else {
         return;
     };
@@ -3368,4 +3384,920 @@ fn pdf_embedded_file_with_ascii85_flate_resolves_via_on_demand_reveal() {
         assert_context_verified(&service, &key, &pdf_path, card, ContextDisplayMode::Raw);
     assert_eq!(raw.as_deref(), Some("4276-3800-1234-5679"));
     assert_eq!(meta.archive_path.as_deref(), Some("secret.txt"));
+}
+
+#[test]
+fn reveal_eml_mbox_rtf_and_sevenz_verified_with_mask_all_findings() {
+    let plan = build_test_plan();
+    let key = LedgerMasterKey::from_bytes([0x66u8; 32]);
+    let service = make_service(&plan);
+    let dir = tempdir().unwrap();
+
+    // Verify all 4 new built-ins are registered and not hijacked by csv/html/xml/yaml
+    let reg = ExtractorRegistry::with_builtin_extractors();
+    assert_eq!(
+        reg.route_candidates(&ProbeInfo::new(b"a,b,c\n1,2,3\n").with_file_name("msg.eml"))[0]
+            .capabilities
+            .id,
+        "builtin.eml"
+    );
+    assert_eq!(
+        reg.route_candidates(&ProbeInfo::new(b"a,b,c\n1,2,3\n").with_file_name("mail.mbox"))[0]
+            .capabilities
+            .id,
+        "builtin.mbox"
+    );
+    assert_eq!(
+        reg.route_candidates(&ProbeInfo::new(b"a,b,c\n1,2,3\n").with_file_name("note.rtf"))[0]
+            .capabilities
+            .id,
+        "builtin.rtf"
+    );
+
+    // 1. EML: RFC 2047 Subject (DbRecord), QP text/plain with =\r\n inside card, and base64 CSV attachment
+    // Subject: "Карта 4276-3800-1234-5679 user@example.com"
+    // Base64 of "col,val\nemail,bob@example.org\n" = "Y29sLHZhbAplbWFpbCxib2JAZXhhbXBsZS5vcmcK"
+    let eml = concat!(
+        "From: sender@example.com\r\n",
+        "To: dest@example.com\r\n",
+        "Subject: =?UTF-8?Q?4276-3800-1234-5679?= alice@example.com\r\n",
+        "MIME-Version: 1.0\r\n",
+        "Content-Type: multipart/mixed; boundary=\"BOUND\"\r\n",
+        "\r\n",
+        "--BOUND\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n",
+        "Content-Transfer-Encoding: quoted-printable\r\n",
+        "\r\n",
+        "Pay 4276-3800-=\r\n1234-5679 or mail neighbor@example.com\r\n",
+        "--BOUND\r\n",
+        "Content-Type: text/csv; name=\"report.csv\"\r\n",
+        "Content-Disposition: attachment; filename=\"report.csv\"\r\n",
+        "Content-Transfer-Encoding: base64\r\n",
+        "\r\n",
+        "Y29sLHZhbAplbWFpbCxib2JAZXhhbXBsZS5vcmcK\r\n",
+        "--BOUND--\r\n"
+    );
+    let eml_path = dir.path().join("sample.eml");
+    fs::write(&eml_path, eml.as_bytes()).unwrap();
+    let eml_findings = scan_bytes_to_findings(&plan, &key, "sample.eml", eml.as_bytes());
+
+    let hdr_card = eml_findings
+        .iter()
+        .find(|f| {
+            f.detector_key == "global.payment.card"
+                && matches!(
+                    f.locator.segments.as_slice(),
+                    [LocatorSegment::DbRecord { table, column, .. }]
+                        if table == "headers" && column == "Subject"
+                )
+        })
+        .expect("card in EML Subject header");
+    let (hdr_snip, _, hdr_meta) = assert_context_verified(
+        &service,
+        &key,
+        &eml_path,
+        hdr_card,
+        ContextDisplayMode::MaskAllFindings,
+    );
+    assert_eq!(hdr_meta.format.as_deref(), Some("eml"));
+    assert!(
+        !hdr_snip.contains("alice@example.com"),
+        "neighbor email must be redacted: {hdr_snip:?}"
+    );
+
+    let body_card = eml_findings
+        .iter()
+        .find(|f| {
+            f.detector_key == "global.payment.card"
+                && matches!(
+                    f.locator.segments.as_slice(),
+                    [LocatorSegment::ArchiveEntry { path }, LocatorSegment::FileByteRange { .. }]
+                        if path == "part-001.txt"
+                )
+        })
+        .expect("card in EML QP body");
+    let (body_snip, _, _) = assert_context_verified(
+        &service,
+        &key,
+        &eml_path,
+        body_card,
+        ContextDisplayMode::MaskAllFindings,
+    );
+    assert!(
+        !body_snip.contains("neighbor@example.com"),
+        "neighbor email in QP body must be redacted: {body_snip:?}"
+    );
+
+    let att_email = eml_findings
+        .iter()
+        .find(|f| {
+            f.detector_key == "global.contact.email"
+                && f.locator
+                    .segments
+                    .first()
+                    .is_some_and(|s| matches!(s, LocatorSegment::ArchiveEntry { path } if path == "att-002-report.csv"))
+        })
+        .expect("email in base64 CSV attachment");
+    let (_att_snip, att_raw, _) = assert_context_verified(
+        &service,
+        &key,
+        &eml_path,
+        att_email,
+        ContextDisplayMode::Raw,
+    );
+    assert_eq!(att_raw.as_deref(), Some("bob@example.org"));
+
+    // 2. MBOX: msg-000001.eml -> part-001.txt
+    let mbox = format!("From - Mon Jan 1 00:00:00 2024\n{eml}");
+    let mbox_path = dir.path().join("archive.mbox");
+    fs::write(&mbox_path, mbox.as_bytes()).unwrap();
+    let mbox_findings = scan_bytes_to_findings(&plan, &key, "archive.mbox", mbox.as_bytes());
+    let mbox_card = mbox_findings
+        .iter()
+        .find(|f| {
+            f.detector_key == "global.payment.card"
+                && matches!(
+                    f.locator.segments.as_slice(),
+                    [
+                        LocatorSegment::ArchiveEntry { path: m },
+                        LocatorSegment::ArchiveEntry { path: p },
+                        LocatorSegment::FileByteRange { .. }
+                    ] if m == "msg-000001.eml" && p == "part-001.txt"
+                )
+        })
+        .expect("card inside mbox -> eml -> part-001.txt");
+    let (mbox_snip, _, _) = assert_context_verified(
+        &service,
+        &key,
+        &mbox_path,
+        mbox_card,
+        ContextDisplayMode::MaskAllFindings,
+    );
+    assert!(!mbox_snip.contains("neighbor@example.com"));
+
+    // 3. RTF: CP1251 \'hh Cyrillic string with neighboring PII
+    // CP1251 "Карта: " = CA E0 F0 F2 E0 3A 20
+    let rtf = concat!(
+        r"{\rtf1\ansi\ansicpg1251 ",
+        r"\'ca\'e0\'f0\'f2\'e0: 4276-3800-1234-5679 ",
+        r"other@example.com}"
+    );
+    let rtf_path = dir.path().join("cyrillic.rtf");
+    fs::write(&rtf_path, rtf.as_bytes()).unwrap();
+    let rtf_findings = scan_bytes_to_findings(&plan, &key, "cyrillic.rtf", rtf.as_bytes());
+    let rtf_card = rtf_findings
+        .iter()
+        .find(|f| f.detector_key == "global.payment.card")
+        .expect("card in RTF");
+    let (rtf_snip, _, rtf_meta) = assert_context_verified(
+        &service,
+        &key,
+        &rtf_path,
+        rtf_card,
+        ContextDisplayMode::MaskAllFindings,
+    );
+    assert_eq!(rtf_meta.format.as_deref(), Some("rtf"));
+    assert!(
+        rtf_snip.contains("Карта:"),
+        "expected Cyrillic prefix: {rtf_snip:?}"
+    );
+    assert!(
+        !rtf_snip.contains("other@example.com"),
+        "neighbor email in RTF must be redacted: {rtf_snip:?}"
+    );
+
+    // 3b. RTF magic with non-.rtf extension (e.g. .html) at depth == 0 still routes to RTF decoder
+    let rtf_as_html_path = dir.path().join("disguised.html");
+    fs::write(&rtf_as_html_path, rtf.as_bytes()).unwrap();
+    let rtf_as_html_findings =
+        scan_bytes_to_findings(&plan, &key, "disguised.html", rtf.as_bytes());
+    let rtf_as_html_card = rtf_as_html_findings
+        .iter()
+        .find(|f| f.detector_key == "global.payment.card")
+        .expect("card in RTF with .html extension");
+    let (_disguised_snip, _, disguised_meta) = assert_context_verified(
+        &service,
+        &key,
+        &rtf_as_html_path,
+        rtf_as_html_card,
+        ContextDisplayMode::MaskAllFindings,
+    );
+    assert_eq!(disguised_meta.format.as_deref(), Some("rtf"));
+
+    // 4. 7z: ArchiveEntry -> FileByteRange
+    let mut sz_cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut writer = sevenz_rust2::ArchiveWriter::new(&mut sz_cursor).unwrap();
+        writer
+            .push_archive_entry(
+                sevenz_rust2::ArchiveEntry::new_file("secret.txt"),
+                Some(std::io::Cursor::new(
+                    b"Card 4276-3800-1234-5679 and secret@example.com".as_slice(),
+                )),
+            )
+            .unwrap();
+        writer.finish().unwrap();
+    }
+    let sz_bytes = sz_cursor.into_inner();
+    let sz_path = dir.path().join("bundle.7z");
+    fs::write(&sz_path, &sz_bytes).unwrap();
+    let sz_findings = scan_bytes_to_findings(&plan, &key, "bundle.7z", &sz_bytes);
+    let sz_card = sz_findings
+        .iter()
+        .find(|f| f.detector_key == "global.payment.card")
+        .expect("card in 7z");
+    let (sz_snip, _, sz_meta) = assert_context_verified(
+        &service,
+        &key,
+        &sz_path,
+        sz_card,
+        ContextDisplayMode::MaskAllFindings,
+    );
+    assert_eq!(sz_meta.archive_path.as_deref(), Some("secret.txt"));
+    assert!(
+        !sz_snip.contains("secret@example.com"),
+        "neighbor email in 7z must be redacted: {sz_snip:?}"
+    );
+}
+
+#[test]
+fn sevenz_multiblock_reveal_verified_without_touching_subsequent_blocks() {
+    let plan = build_test_plan();
+    let key = LedgerMasterKey::from_bytes([0x67u8; 32]);
+    let limits = AntiBombLimits {
+        max_expanded_bytes: 4096,
+        ..AntiBombLimits::default()
+    };
+    let service = RevealContextService::new(Arc::clone(&plan))
+        .with_resolver(Box::new(FormatLocatorResolver::with_limits(limits)));
+    let dir = tempdir().unwrap();
+
+    // Non-solid multi-block .7z: block 0 has the target file, block 1 has a duplicate name
+    // with 256 KiB of zeros that exceeds `max_expanded_bytes: 4096`.
+    let mut sz_cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut writer = sevenz_rust2::ArchiveWriter::new(&mut sz_cursor).unwrap();
+        writer
+            .push_archive_entry(
+                sevenz_rust2::ArchiveEntry::new_file("first.txt"),
+                Some(std::io::Cursor::new(
+                    b"Card 4276-3800-1234-5679 ok".as_slice(),
+                )),
+            )
+            .unwrap();
+        writer
+            .push_archive_entry(
+                sevenz_rust2::ArchiveEntry::new_file("first.txt"),
+                Some(std::io::Cursor::new(vec![0u8; 256 * 1024])),
+            )
+            .unwrap();
+        writer.finish().unwrap();
+    }
+    let sz_bytes = sz_cursor.into_inner();
+    let sz_path = dir.path().join("multiblock.7z");
+    fs::write(&sz_path, &sz_bytes).unwrap();
+
+    let card = "4276-3800-1234-5679";
+    let start = "Card ".len() as u64;
+    let end = start + card.len() as u64;
+    let hmac = key.compute_value_hmac(
+        "global.payment.card",
+        NORMALIZER_VERSION_V1,
+        b"4276380012345679",
+    );
+    let finding = ScannedFinding {
+        detector_key: String::from("global.payment.card"),
+        value_hmac: hmac,
+        locator: Locator::new(
+            format!("file:///{}", sz_path.display()),
+            vec![
+                LocatorSegment::ArchiveEntry {
+                    path: String::from("first.txt"),
+                },
+                LocatorSegment::FileByteRange { start, end },
+            ],
+        ),
+        encoding: Some(String::from("UTF-8")),
+        matched_text: String::from(card),
+    };
+
+    let (_snip, raw, meta) =
+        assert_context_verified(&service, &key, &sz_path, &finding, ContextDisplayMode::Raw);
+    assert_eq!(raw.as_deref(), Some(card));
+    assert_eq!(meta.archive_path.as_deref(), Some("first.txt"));
+}
+
+#[test]
+fn non_eml_db_record_is_not_supported_without_delegate_and_falls_back_to_source_provider() {
+    use ads_reveal::{SourceLocatorProvider, SourceProviderError, SourceSlice};
+
+    struct SqliteMockProvider;
+
+    impl SourceLocatorProvider for SqliteMockProvider {
+        #[allow(clippy::unnecessary_literal_bound)]
+        fn provider_name(&self) -> &str {
+            "sqlite-mock"
+        }
+
+        fn supports(&self, uri: &str, locator: &Locator) -> bool {
+            uri.ends_with(".sqlite")
+                && matches!(
+                    locator.segments.as_slice(),
+                    [LocatorSegment::DbRecord { table, .. }] if table == "users"
+                )
+        }
+
+        fn read_locator_slice(
+            &self,
+            uri: &str,
+            locator: &Locator,
+            _context_bytes: usize,
+        ) -> Result<SourceSlice, SourceProviderError> {
+            if !self.supports(uri, locator) {
+                return Err(SourceProviderError::UnsupportedLocator);
+            }
+            Ok(SourceSlice::from_text("alice@example.com"))
+        }
+    }
+
+    let resolver = FormatLocatorResolver::new();
+    let sqlite_path = Path::new("/tmp/app.sqlite");
+    let sqlite_uri = "file:///tmp/app.sqlite";
+    let db_loc = Locator::new(
+        sqlite_uri,
+        vec![LocatorSegment::DbRecord {
+            schema: Some(String::from("main")),
+            table: String::from("users"),
+            row_locator: String::from("rowid=1"),
+            column: String::from("email"),
+            byte_range: Some((0, 17)),
+        }],
+    );
+    let nested_db_loc = Locator::new(
+        "file:///tmp/bundle.zip",
+        vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("app.sqlite"),
+            },
+            LocatorSegment::DbRecord {
+                schema: Some(String::from("main")),
+                table: String::from("users"),
+                row_locator: String::from("rowid=1"),
+                column: String::from("email"),
+                byte_range: Some((0, 17)),
+            },
+        ],
+    );
+    let eml_hdr_loc = Locator::new(
+        "file:///tmp/mail.eml",
+        vec![LocatorSegment::DbRecord {
+            schema: Some(String::from("eml")),
+            table: String::from("headers"),
+            row_locator: String::from("0"),
+            column: String::from("Subject"),
+            byte_range: Some((0, 17)),
+        }],
+    );
+
+    assert!(
+        !resolver.supports(sqlite_path, &db_loc),
+        "non-EML DbRecord at depth 0 must not be claimed without a delegate"
+    );
+    assert!(
+        !resolver.supports(Path::new("/tmp/bundle.zip"), &nested_db_loc),
+        "non-EML DbRecord at depth > 0 must not be claimed without a delegate"
+    );
+    assert!(
+        resolver.supports(Path::new("/tmp/mail.eml"), &eml_hdr_loc),
+        "EML headers DbRecord must remain supported"
+    );
+
+    // Without a delegate, FormatLocatorResolver::resolve must fall back to SourceLocatorProvider.
+    let plan = build_test_plan();
+    let catalog = ads_reveal::DetectionPlanCatalog::new(plan);
+    let key = LedgerMasterKey::from_bytes([0x68u8; 32]);
+    let email = "alice@example.com";
+    let hmac = key.compute_value_hmac(
+        "global.contact.email",
+        NORMALIZER_VERSION_V1,
+        email.as_bytes(),
+    );
+    let provider = SqliteMockProvider;
+    let mut req = ads_reveal::ResolveLocatorRequest::new(
+        sqlite_path,
+        &db_loc,
+        "global.contact.email",
+        *key.key_id(),
+        hmac,
+    );
+    req.source_uri = Some(sqlite_uri);
+    req.source_provider = Some(&provider);
+
+    match resolver.resolve(&req, &catalog, &key) {
+        ResolveOutcome::Resolved(span) => {
+            assert_eq!(span.status, SpanVerifyStatus::Verified);
+            assert_eq!(span.matched_value.as_str(), email);
+        }
+        other => panic!("expected SourceLocatorProvider fallback Resolved, got {other:?}"),
+    }
+}
+
+#[test]
+fn disguised_rtf_with_doc_or_txt_extension_at_depth_zero_supported_and_verified() {
+    let plan = build_test_plan();
+    let key = LedgerMasterKey::from_bytes([0x69u8; 32]);
+    let service = make_service(&plan);
+    let resolver = FormatLocatorResolver::new();
+    let dir = tempdir().unwrap();
+
+    // CP1251 RTF disguised with .doc and .txt extensions
+    let rtf = concat!(
+        r"{\rtf1\ansi\ansicpg1251 ",
+        r"\'ca\'e0\'f0\'f2\'e0: 4276-3800-1234-5679 ",
+        r"other@example.com}"
+    );
+
+    for fname in ["resume.doc", "note.txt"] {
+        let path = dir.path().join(fname);
+        fs::write(&path, rtf.as_bytes()).unwrap();
+        let findings = scan_bytes_to_findings(&plan, &key, fname, rtf.as_bytes());
+        let card = findings
+            .iter()
+            .find(|f| f.detector_key == "global.payment.card")
+            .unwrap_or_else(|| panic!("expected card in disguised RTF {fname}"));
+
+        assert!(
+            resolver.supports(&path, &card.locator),
+            "FormatLocatorResolver::supports must return true for disguised RTF {fname}"
+        );
+        let (snip, _, meta) = assert_context_verified(
+            &service,
+            &key,
+            &path,
+            card,
+            ContextDisplayMode::MaskAllFindings,
+        );
+        assert_eq!(meta.format.as_deref(), Some("rtf"));
+        assert!(
+            snip.contains("Карта:"),
+            "expected Cyrillic prefix: {snip:?}"
+        );
+        assert!(!snip.contains("other@example.com"));
+    }
+
+    // Plain .txt without RTF magic must NOT be claimed by FormatLocatorResolver
+    let plain_path = dir.path().join("plain.txt");
+    fs::write(&plain_path, b"Card 4276-3800-1234-5679\n").unwrap();
+    let plain_loc = Locator::file_byte_range("file:///plain.txt", 5, 24);
+    assert!(
+        !resolver.supports(&plain_path, &plain_loc),
+        "plain .txt must remain handled by FlatFileLocatorResolver"
+    );
+}
+
+#[test]
+fn eml_header_db_record_respects_byte_range_for_duplicate_values_and_mutations() {
+    let plan = build_test_plan();
+    let catalog = ads_reveal::DetectionPlanCatalog::new(Arc::clone(&plan));
+    let key = LedgerMasterKey::from_bytes([0x6Au8; 32]);
+    let resolver = FormatLocatorResolver::new();
+    let dir = tempdir().unwrap();
+
+    let card = "4276-3800-1234-5679";
+    let pad = " ".repeat(64);
+    let subject_val = format!("ALPHA_CTX {card} ALPHA_END{pad}OMEGA_CTX {card} OMEGA_END");
+    let second_start = subject_val.rfind(card).unwrap() as u64;
+    let second_end = second_start + card.len() as u64;
+
+    let eml = format!(
+        "From: a@example.com\r\nSubject: {subject_val}\r\nMIME-Version: 1.0\r\n\r\nbody\r\n"
+    );
+    let eml_path = dir.path().join("dup_header.eml");
+    fs::write(&eml_path, eml.as_bytes()).unwrap();
+
+    let hmac = key.compute_value_hmac(
+        "global.payment.card",
+        NORMALIZER_VERSION_V1,
+        b"4276380012345679",
+    );
+    let loc_second = Locator::new(
+        format!("file:///{}", eml_path.display()),
+        vec![LocatorSegment::DbRecord {
+            schema: Some(String::from("eml")),
+            table: String::from("headers"),
+            row_locator: String::from("0"),
+            column: String::from("Subject"),
+            byte_range: Some((second_start, second_end)),
+        }],
+    );
+
+    let mut req = ads_reveal::ResolveLocatorRequest::new(
+        &eml_path,
+        &loc_second,
+        "global.payment.card",
+        *key.key_id(),
+        hmac,
+    );
+    req.context_radius_chars = 16;
+
+    match resolver.resolve(&req, &catalog, &key) {
+        ResolveOutcome::Resolved(span) => {
+            assert_eq!(span.status, SpanVerifyStatus::Verified);
+            assert_eq!(span.matched_value.as_str(), card);
+            assert!(
+                span.context_window.contains("OMEGA_CTX"),
+                "expected second occurrence context (OMEGA_CTX), got: {:?}",
+                span.context_window.as_str()
+            );
+            assert!(
+                !span.context_window.contains("ALPHA_CTX"),
+                "must not return first occurrence context: {:?}",
+                span.context_window.as_str()
+            );
+        }
+        other => panic!("expected Verified for second occurrence, got {other:?}"),
+    }
+
+    // Mutate only the second occurrence to another valid Luhn card while keeping the first intact.
+    let mutated_subject =
+        format!("ALPHA_CTX {card} ALPHA_END{pad}OMEGA_CTX 4111-1111-1111-1111 OMEGA_END");
+    let mutated_eml = format!(
+        "From: a@example.com\r\nSubject: {mutated_subject}\r\nMIME-Version: 1.0\r\n\r\nbody\r\n"
+    );
+    fs::write(&eml_path, mutated_eml.as_bytes()).unwrap();
+
+    match resolver.resolve(&req, &catalog, &key) {
+        ResolveOutcome::Resolved(span) => {
+            assert_eq!(
+                span.status,
+                SpanVerifyStatus::ValueChanged,
+                "mutating value at byte_range must report ValueChanged, not match earlier occurrence"
+            );
+        }
+        other => panic!("expected ValueChanged after mutation, got {other:?}"),
+    }
+
+    // byte_range: None falls back to scanning the header text and still finds the intact first card.
+    let loc_none = Locator::new(
+        format!("file:///{}", eml_path.display()),
+        vec![LocatorSegment::DbRecord {
+            schema: Some(String::from("eml")),
+            table: String::from("headers"),
+            row_locator: String::from("0"),
+            column: String::from("Subject"),
+            byte_range: None,
+        }],
+    );
+    let req_none = ads_reveal::ResolveLocatorRequest::new(
+        &eml_path,
+        &loc_none,
+        "global.payment.card",
+        *key.key_id(),
+        hmac,
+    );
+    match resolver.resolve(&req_none, &catalog, &key) {
+        ResolveOutcome::Resolved(span) => {
+            assert_eq!(span.status, SpanVerifyStatus::Verified);
+            assert_eq!(span.matched_value.as_str(), card);
+        }
+        other => panic!("expected Verified for byte_range: None, got {other:?}"),
+    }
+}
+
+#[test]
+fn document_page_non_pdf_skips_pdf_resolver_and_uses_leaf_delegate() {
+    struct PdfGuardAndLegacyDocDelegate {
+        pdf_doc_page_calls: AtomicUsize,
+        leaf_calls: AtomicUsize,
+        doc_text: String,
+    }
+
+    impl LocatorResolverDelegate for PdfGuardAndLegacyDocDelegate {
+        fn delegate_name(&self) -> &'static str {
+            "pdf-guard-and-legacy-doc"
+        }
+
+        fn supports(&self, file_path: &Path, locator: &Locator) -> bool {
+            file_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("doc"))
+                && matches!(
+                    locator.segments.as_slice(),
+                    [LocatorSegment::DocumentPage { .. }]
+                )
+        }
+
+        fn resolve_document_page_text(
+            &self,
+            _source: &Arc<dyn RandomAccessSource>,
+            _name_hint: Option<&str>,
+            _page: u32,
+            _ctx: &ExtractContext<'_>,
+        ) -> Result<Option<String>, ExtractError> {
+            self.pdf_doc_page_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+
+        fn resolve_locator_text_leaf(
+            &self,
+            source: &mut dyn RandomAccessSource,
+            _name_hint: &str,
+            segments: &[LocatorSegment],
+            _ctx: &ExtractContext<'_>,
+        ) -> Result<Option<ads_extract::ResolvedPluginLeafText>, ExtractError> {
+            let mut magic = [0u8; 8];
+            if source.len() >= 8
+                && source.read_exact_at(0, &mut magic).is_ok()
+                && magic == [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]
+                && matches!(segments, [LocatorSegment::DocumentPage { page: 1 }])
+            {
+                self.leaf_calls.fetch_add(1, Ordering::SeqCst);
+                return Ok(Some(ads_extract::ResolvedPluginLeafText {
+                    text: self.doc_text.clone(),
+                    metadata: ads_reveal::ResolvedContextMeta {
+                        format: Some(String::from("doc")),
+                        ..ads_reveal::ResolvedContextMeta::default()
+                    },
+                }));
+            }
+            Ok(None)
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let plan = build_test_plan();
+    let key = LedgerMasterKey::from_bytes([0x55u8; 32]);
+    let email = "legacy.doc@example.com";
+    let card = "4276-3800-1234-5679";
+    let doc_text = format!("Owner email: {email}, backup card: {card}");
+
+    let mut ole2_stub = vec![0u8; 512];
+    ole2_stub[..8].copy_from_slice(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]);
+    let doc_path = dir.path().join("contract.doc");
+    fs::write(&doc_path, &ole2_stub).unwrap();
+
+    let delegate = Arc::new(PdfGuardAndLegacyDocDelegate {
+        pdf_doc_page_calls: AtomicUsize::new(0),
+        leaf_calls: AtomicUsize::new(0),
+        doc_text,
+    });
+    let resolver = FormatLocatorResolver::new().with_delegate(Arc::clone(&delegate) as _);
+    let svc = RevealContextService::new(Arc::clone(&plan)).with_resolver(Box::new(resolver));
+
+    let loc = Locator::new(
+        format!("file:///{}", doc_path.display()),
+        vec![LocatorSegment::DocumentPage { page: 1 }],
+    );
+    let email_hmac = key.compute_value_hmac(
+        "global.contact.email",
+        NORMALIZER_VERSION_V1,
+        email.as_bytes(),
+    );
+    let req = RevealContextRequest::new(
+        &doc_path,
+        &loc,
+        "global.contact.email",
+        *key.key_id(),
+        email_hmac,
+    );
+
+    match svc.reveal_context(&req, &key) {
+        RevealContextOutcome::Revealed {
+            snippet,
+            status,
+            metadata,
+            ..
+        } => {
+            assert_eq!(status, SpanVerifyStatus::Verified);
+            assert_eq!(metadata.format.as_deref(), Some("doc"));
+            assert_eq!(metadata.part_path.as_deref(), Some("page/1"));
+            assert!(
+                !snippet.contains(email),
+                "target email must be masked in MaskAllFindings: {:?}",
+                snippet.as_str()
+            );
+            assert!(
+                !snippet.contains(card),
+                "neighboring card must be masked in MaskAllFindings: {:?}",
+                snippet.as_str()
+            );
+        }
+        other => panic!("expected Revealed for .doc DocumentPage, got {other:?}"),
+    }
+
+    assert_eq!(
+        delegate.pdf_doc_page_calls.load(Ordering::SeqCst),
+        0,
+        "non-PDF .doc must NEVER invoke PDF resolve_document_page_text"
+    );
+    assert_eq!(delegate.leaf_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn db_record_64bit_row_locator_and_zip_nested_delegate_and_no_foreign_interception() {
+    struct MockParquetLeafDelegate {
+        cell_text: String,
+    }
+
+    impl LocatorResolverDelegate for MockParquetLeafDelegate {
+        fn delegate_name(&self) -> &'static str {
+            "mock-parquet-leaf"
+        }
+
+        fn supports(&self, _file_path: &Path, locator: &Locator) -> bool {
+            matches!(
+                locator.segments.last(),
+                Some(LocatorSegment::DbRecord { table, .. }) if table == "parquet_events"
+            )
+        }
+
+        fn resolve_locator_text_leaf(
+            &self,
+            source: &mut dyn RandomAccessSource,
+            _name_hint: &str,
+            segments: &[LocatorSegment],
+            _ctx: &ExtractContext<'_>,
+        ) -> Result<Option<ads_extract::ResolvedPluginLeafText>, ExtractError> {
+            let mut magic = [0u8; 4];
+            if source.len() >= 4
+                && source.read_exact_at(0, &mut magic).is_ok()
+                && &magic == b"PAR1"
+                && let [
+                    LocatorSegment::DbRecord {
+                        schema,
+                        table,
+                        row_locator,
+                        column,
+                        ..
+                    },
+                ] = segments
+                && table == "parquet_events"
+            {
+                return Ok(Some(ads_extract::ResolvedPluginLeafText {
+                    text: self.cell_text.clone(),
+                    metadata: ads_reveal::ResolvedContextMeta {
+                        format: Some(String::from("parquet")),
+                        schema: schema.clone(),
+                        table: Some(table.clone()),
+                        row_locator: Some(row_locator.clone()),
+                        column_name: Some(column.clone()),
+                        ..ads_reveal::ResolvedContextMeta::default()
+                    },
+                }));
+            }
+            Ok(None)
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let plan = build_test_plan();
+    let key = LedgerMasterKey::from_bytes([0x66u8; 32]);
+    let email = "bigrow@example.com";
+    let cell_text = format!("user={email}");
+    let email_hmac = key.compute_value_hmac(
+        "global.contact.email",
+        NORMALIZER_VERSION_V1,
+        email.as_bytes(),
+    );
+
+    // 1. Without delegate, foreign DbRecord is NOT supported (no interception).
+    let bare_resolver = FormatLocatorResolver::new();
+    let foreign_loc = Locator::new(
+        "file:///events.parquet",
+        vec![LocatorSegment::DbRecord {
+            schema: Some(String::from("analytics")),
+            table: String::from("parquet_events"),
+            row_locator: String::from("rg=0:row=5000000000"),
+            column: String::from("contact"),
+            byte_range: None,
+        }],
+    );
+    assert!(
+        !bare_resolver.supports(Path::new("events.parquet"), &foreign_loc),
+        "FormatLocatorResolver must not intercept foreign DbRecord without delegate"
+    );
+
+    // 2. Nested .zip -> data.parquet with 64-bit row_locator "rg=0:row=5000000000"
+    let zip_bytes = build_zip(&[("data.parquet", b"PAR1dummyparquetdataPAR1", 0)]);
+    let zip_path = dir.path().join("bundle.zip");
+    fs::write(&zip_path, &zip_bytes).unwrap();
+
+    let delegate = Arc::new(MockParquetLeafDelegate { cell_text });
+    let resolver = FormatLocatorResolver::new().with_delegate(delegate);
+    let svc = RevealContextService::new(Arc::clone(&plan)).with_resolver(Box::new(resolver));
+
+    let nested_loc = Locator::new(
+        format!("file:///{}", zip_path.display()),
+        vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("data.parquet"),
+            },
+            LocatorSegment::DbRecord {
+                schema: Some(String::from("analytics")),
+                table: String::from("parquet_events"),
+                row_locator: String::from("rg=0:row=5000000000"),
+                column: String::from("contact"),
+                byte_range: None,
+            },
+        ],
+    );
+    let req = RevealContextRequest::new(
+        &zip_path,
+        &nested_loc,
+        "global.contact.email",
+        *key.key_id(),
+        email_hmac,
+    );
+
+    match svc.reveal_context(&req, &key) {
+        RevealContextOutcome::Revealed {
+            status, metadata, ..
+        } => {
+            assert_eq!(status, SpanVerifyStatus::Verified);
+            assert_eq!(metadata.format.as_deref(), Some("parquet"));
+            assert_eq!(metadata.archive_path.as_deref(), Some("data.parquet"));
+            assert_eq!(metadata.schema.as_deref(), Some("analytics"));
+            assert_eq!(metadata.table.as_deref(), Some("parquet_events"));
+            assert_eq!(metadata.row_locator.as_deref(), Some("rg=0:row=5000000000"));
+            assert_eq!(metadata.column_name.as_deref(), Some("contact"));
+        }
+        other => panic!("expected Verified for nested .zip -> .parquet DbRecord, got {other:?}"),
+    }
+}
+
+#[test]
+fn pdf_page_resolver_falls_back_to_delegate_when_builtin_text_fails_hmac_verification() {
+    struct MockPdfiumDelegate {
+        page_text: String,
+    }
+
+    impl LocatorResolverDelegate for MockPdfiumDelegate {
+        fn delegate_name(&self) -> &'static str {
+            "mock.pdfium.delegate"
+        }
+
+        fn supports(&self, _file_path: &Path, _locator: &Locator) -> bool {
+            true
+        }
+
+        fn resolve_document_page_text(
+            &self,
+            _source: &Arc<dyn RandomAccessSource>,
+            _name_hint: Option<&str>,
+            page: u32,
+            _ctx: &ExtractContext<'_>,
+        ) -> Result<Option<String>, ExtractError> {
+            if page == 1 {
+                Ok(Some(self.page_text.clone()))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    let pdf_bytes = build_minimal_pdf_with_text("builtin-only-text");
+    let dir = tempdir().unwrap();
+    let pdf_path = dir.path().join("pdfium_scanned.pdf");
+    fs::write(&pdf_path, &pdf_bytes).unwrap();
+
+    let plan = build_test_plan();
+    let key = LedgerMasterKey::from_bytes([0x77u8; 32]);
+    let email = "pdfium@example.com";
+    let email_hmac = key.compute_value_hmac(
+        "global.contact.email",
+        NORMALIZER_VERSION_V1,
+        email.as_bytes(),
+    );
+
+    let delegate = Arc::new(MockPdfiumDelegate {
+        page_text: format!("Rendered via PDFium: {email}"),
+    });
+    let resolver = FormatLocatorResolver::new().with_delegate(delegate);
+    let svc = RevealContextService::new(Arc::clone(&plan)).with_resolver(Box::new(resolver));
+
+    let loc = Locator::new(
+        format!("file:///{}", pdf_path.display()),
+        vec![LocatorSegment::DocumentPage { page: 1 }],
+    );
+    let mut req = RevealContextRequest::new(
+        &pdf_path,
+        &loc,
+        "global.contact.email",
+        *key.key_id(),
+        email_hmac,
+    );
+    req.mode = ContextDisplayMode::Raw;
+
+    match svc.reveal_context(&req, &key) {
+        RevealContextOutcome::Revealed {
+            status,
+            matched_value,
+            ..
+        } => {
+            assert_eq!(status, SpanVerifyStatus::Verified);
+            assert_eq!(matched_value.as_deref().map(String::as_str), Some(email));
+        }
+        other => panic!("expected Verified fallback from PDFium delegate, got {other:?}"),
+    }
 }

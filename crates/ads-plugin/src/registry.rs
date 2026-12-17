@@ -115,6 +115,27 @@ pub struct RegistryIndex {
     pub modules: Vec<RegistryModuleEntry>,
 }
 
+/// Single companion artifact descriptor inside [`RegistryModuleEntry::companions`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegistryCompanionEntry {
+    /// Strict basename under `artifacts/` inside the `.adsbundle` tar.
+    pub filename: String,
+    /// Expected lowercase/uppercase hex SHA-256 digest of the companion artifact.
+    pub sha256_hex: String,
+    /// Expected exact companion artifact size in bytes.
+    pub size_bytes: u64,
+    /// Optional safe relative install path under `<module_dir>` (defaults to `filename`).
+    pub install_relpath: Option<String>,
+}
+
+impl RegistryCompanionEntry {
+    /// Returns the effective install path relative to `<module_dir>`.
+    #[must_use]
+    pub fn effective_install_relpath(&self) -> &str {
+        self.install_relpath.as_deref().unwrap_or(&self.filename)
+    }
+}
+
 /// Single module descriptor entry inside `index.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegistryModuleEntry {
@@ -136,6 +157,8 @@ pub struct RegistryModuleEntry {
     pub size_bytes: u64,
     /// Compatible core version requirement.
     pub requires_core: VersionReq,
+    /// Optional companion artifacts installed under `<module_dir>`.
+    pub companions: Vec<RegistryCompanionEntry>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -143,6 +166,15 @@ struct RawRegistryIndex {
     schema_version: u32,
     generated_at: String,
     modules: Vec<RawModuleEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCompanionEntry {
+    filename: String,
+    sha256_hex: String,
+    size_bytes: u64,
+    #[serde(default)]
+    install_relpath: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -156,6 +188,8 @@ struct RawModuleEntry {
     sha256_hex: String,
     size_bytes: u64,
     requires_core: String,
+    #[serde(default)]
+    companions: Vec<RawCompanionEntry>,
 }
 
 /// Fully verified `.adsbundle` contents ready for installation or execution.
@@ -239,7 +273,24 @@ pub fn verify_adsbundle_file_streaming(
 ) -> Result<InstalledBundle, BundleError> {
     let mut file = File::open(path.as_ref())?;
     let pass1 = verify_bundle_pass1(&mut file, trust_store, limits)?;
-    extract_and_verify_pass2(&mut file, dest_dir.as_ref(), pass1, limits)
+    extract_and_verify_pass2(&mut file, dest_dir.as_ref(), pass1, limits, false)
+}
+
+/// Verifies an uncompressed POSIX `tar` `.adsbundle` and atomically installs each module into
+/// `<modules_dir>/<module_id>/` along with its `companions` (by `install_relpath` or `filename`)
+/// and signed `bundle-index.json` / `bundle-index.sig`.
+///
+/// Any signature, schema, path-safety, duplicate-target, or digest/size error cleans up staging
+/// and leaves `modules_dir` untouched.
+pub fn install_adsbundle_to_modules_dir(
+    path: impl AsRef<Path>,
+    modules_dir: impl AsRef<Path>,
+    trust_store: &RegistryTrustStore,
+    limits: &BundleStreamLimits,
+) -> Result<InstalledBundle, BundleError> {
+    let mut file = File::open(path.as_ref())?;
+    let pass1 = verify_bundle_pass1(&mut file, trust_store, limits)?;
+    extract_and_verify_pass2(&mut file, modules_dir.as_ref(), pass1, limits, true)
 }
 
 /// Verifies an in-memory uncompressed POSIX `tar` `.adsbundle` archive offline.
@@ -313,49 +364,147 @@ pub fn verify_adsbundle_reader<R: Read>(
     })
 }
 
-fn verify_bundle_artifacts(
+#[derive(Clone, Copy)]
+struct ExpectedArtifact<'a> {
+    filename: &'a str,
+    sha256_hex: &'a str,
+    size_bytes: u64,
+}
+
+fn is_reserved_module_filename(rel: &str) -> bool {
+    let first = rel.split('/').next().unwrap_or(rel);
+    first.eq_ignore_ascii_case("bundle-index.json")
+        || first.eq_ignore_ascii_case("bundle-index.sig")
+}
+
+fn register_module_target<'a>(
+    files: &mut BTreeSet<&'a str>,
+    dirs: &mut BTreeSet<&'a str>,
+    target: &'a str,
+) -> Result<(), BundleError> {
+    if files.contains(target) {
+        return Err(BundleError::DuplicateArtifactFilename(target.to_owned()));
+    }
+    if dirs.contains(target) {
+        return Err(BundleError::UnsafeBundlePath(target.to_owned()));
+    }
+    let mut prefix_end = 0usize;
+    while let Some(rel_slash) = target[prefix_end..].find('/') {
+        let dir = &target[..prefix_end + rel_slash];
+        if files.contains(dir) {
+            return Err(BundleError::UnsafeBundlePath(target.to_owned()));
+        }
+        dirs.insert(dir);
+        prefix_end += rel_slash + 1;
+    }
+    files.insert(target);
+    Ok(())
+}
+
+fn is_safe_single_segment(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0', ':'])
+}
+
+fn validate_index_entries(
     index: &RegistryIndex,
-    raw_entries: BTreeMap<String, Vec<u8>>,
-) -> Result<BTreeMap<String, Vec<u8>>, BundleError> {
-    let mut expected_filenames = BTreeSet::new();
+) -> Result<BTreeMap<&str, ExpectedArtifact<'_>>, BundleError> {
+    let mut expected_by_filename: BTreeMap<&str, ExpectedArtifact<'_>> = BTreeMap::new();
+    let mut per_module_targets: BTreeMap<&str, (BTreeSet<&str>, BTreeSet<&str>)> = BTreeMap::new();
+
     for module in &index.modules {
-        if !expected_filenames.insert(module.filename.clone()) {
+        if !is_safe_single_segment(&module.id) {
+            return Err(BundleError::UnsafeBundlePath(module.id.clone()));
+        }
+        if !is_safe_single_segment(&module.filename)
+            || is_reserved_module_filename(&module.filename)
+        {
+            return Err(BundleError::UnsafeBundlePath(module.filename.clone()));
+        }
+        if expected_by_filename
+            .insert(
+                module.filename.as_str(),
+                ExpectedArtifact {
+                    filename: module.filename.as_str(),
+                    sha256_hex: module.sha256_hex.as_str(),
+                    size_bytes: module.size_bytes,
+                },
+            )
+            .is_some()
+        {
             return Err(BundleError::DuplicateArtifactFilename(
                 module.filename.clone(),
             ));
         }
+
+        let (module_files, module_dirs) = per_module_targets.entry(module.id.as_str()).or_default();
+        register_module_target(module_files, module_dirs, module.filename.as_str())?;
+
+        for comp in &module.companions {
+            if !is_safe_single_segment(&comp.filename) {
+                return Err(BundleError::UnsafeBundlePath(comp.filename.clone()));
+            }
+            let target = comp.effective_install_relpath();
+            if !is_safe_tar_path(target) || is_reserved_module_filename(target) {
+                return Err(BundleError::UnsafeBundlePath(target.to_owned()));
+            }
+            if expected_by_filename
+                .insert(
+                    comp.filename.as_str(),
+                    ExpectedArtifact {
+                        filename: comp.filename.as_str(),
+                        sha256_hex: comp.sha256_hex.as_str(),
+                        size_bytes: comp.size_bytes,
+                    },
+                )
+                .is_some()
+            {
+                return Err(BundleError::DuplicateArtifactFilename(
+                    comp.filename.clone(),
+                ));
+            }
+            register_module_target(module_files, module_dirs, target)?;
+        }
     }
+
+    Ok(expected_by_filename)
+}
+
+fn verify_bundle_artifacts(
+    index: &RegistryIndex,
+    raw_entries: BTreeMap<String, Vec<u8>>,
+) -> Result<BTreeMap<String, Vec<u8>>, BundleError> {
+    let expected_artifacts = validate_index_entries(index)?;
 
     let mut artifacts_by_filename: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     for (entry_path, data) in raw_entries {
         let Some(filename) = entry_path.strip_prefix("artifacts/") else {
             return Err(BundleError::UnexpectedBundleEntry(entry_path));
         };
-        if filename.contains('/') || !expected_filenames.contains(filename) {
+        if filename.contains('/') || !expected_artifacts.contains_key(filename) {
             return Err(BundleError::UnexpectedBundleEntry(entry_path));
         }
         artifacts_by_filename.insert(filename.to_owned(), data);
     }
 
-    for module in &index.modules {
+    for expected in expected_artifacts.values() {
         let data = artifacts_by_filename
-            .get(&module.filename)
-            .ok_or_else(|| BundleError::MissingBundleArtifact(module.filename.clone()))?;
+            .get(expected.filename)
+            .ok_or_else(|| BundleError::MissingBundleArtifact(expected.filename.to_owned()))?;
 
         let actual_size = data.len() as u64;
-        if actual_size != module.size_bytes {
+        if actual_size != expected.size_bytes {
             return Err(BundleError::ArtifactDigestMismatch {
-                filename: module.filename.clone(),
-                expected: format!("{} bytes", module.size_bytes),
+                filename: expected.filename.to_owned(),
+                expected: format!("{} bytes", expected.size_bytes),
                 actual: format!("{actual_size} bytes"),
             });
         }
 
         let actual_sha = hex::encode(Sha256::digest(data));
-        if !actual_sha.eq_ignore_ascii_case(&module.sha256_hex) {
+        if !actual_sha.eq_ignore_ascii_case(expected.sha256_hex) {
             return Err(BundleError::ArtifactDigestMismatch {
-                filename: module.filename.clone(),
-                expected: module.sha256_hex.clone(),
+                filename: expected.filename.to_owned(),
+                expected: expected.sha256_hex.to_owned(),
                 actual: actual_sha,
             });
         }
@@ -375,6 +524,31 @@ fn is_safe_tar_path(path: &str) -> bool {
     }
     path.split('/')
         .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+/// Verifies a signed `bundle-index.json` + `bundle-index.sig` pair offline against
+/// `trust_store`, validates the JSON schema and module/companion path safety, and returns the
+/// parsed [`RegistryIndex`] along with its [`NativeTrustOrigin`].
+pub fn verify_signed_registry_index(
+    index_bytes: &[u8],
+    sig_bytes: &[u8],
+    trust_store: &RegistryTrustStore,
+) -> Result<(RegistryIndex, NativeTrustOrigin), BundleError> {
+    if index_bytes.len() > MAX_REGISTRY_INDEX_BYTES {
+        return Err(BundleError::InvalidRegistryIndex(format!(
+            "index.json size {} exceeds limit of {MAX_REGISTRY_INDEX_BYTES} bytes",
+            index_bytes.len()
+        )));
+    }
+    if sig_bytes.len() != ED25519_SIGNATURE_LEN {
+        return Err(BundleError::InvalidRegistrySignature);
+    }
+    let trust_origin = trust_store
+        .verify_signature(index_bytes, sig_bytes)
+        .ok_or(BundleError::InvalidRegistrySignature)?;
+    let index = parse_and_validate_index(index_bytes)?;
+    let _ = validate_index_entries(&index)?;
+    Ok((index, trust_origin))
 }
 
 fn parse_and_validate_index(index_bytes: &[u8]) -> Result<RegistryIndex, BundleError> {
@@ -407,6 +581,16 @@ fn parse_and_validate_index(index_bytes: &[u8]) -> Result<RegistryIndex, BundleE
                 m.requires_core
             ))
         })?;
+        let companions = m
+            .companions
+            .into_iter()
+            .map(|c| RegistryCompanionEntry {
+                filename: c.filename,
+                sha256_hex: c.sha256_hex,
+                size_bytes: c.size_bytes,
+                install_relpath: c.install_relpath,
+            })
+            .collect();
         modules.push(RegistryModuleEntry {
             id: m.id,
             version,
@@ -417,6 +601,7 @@ fn parse_and_validate_index(index_bytes: &[u8]) -> Result<RegistryIndex, BundleE
             sha256_hex: m.sha256_hex,
             size_bytes: m.size_bytes,
             requires_core,
+            companions,
         });
     }
 
@@ -430,6 +615,8 @@ fn parse_and_validate_index(index_bytes: &[u8]) -> Result<RegistryIndex, BundleE
 struct Pass1Result {
     index: RegistryIndex,
     trust_origin: NativeTrustOrigin,
+    index_json_bytes: Vec<u8>,
+    index_sig_bytes: Vec<u8>,
 }
 
 struct StagingDirGuard {
@@ -603,7 +790,7 @@ fn verify_bundle_pass1(
         }
     }
 
-    let _sig_bytes = index_sig_bytes.ok_or(BundleError::InvalidRegistrySignature)?;
+    let sig_bytes = index_sig_bytes.ok_or(BundleError::InvalidRegistrySignature)?;
     let index_bytes = index_json_bytes
         .ok_or_else(|| BundleError::InvalidRegistryIndex(String::from("missing index.json")))?;
     let trust_origin = verified_origin.ok_or(BundleError::InvalidRegistrySignature)?;
@@ -614,6 +801,8 @@ fn verify_bundle_pass1(
     Ok(Pass1Result {
         index,
         trust_origin,
+        index_json_bytes: index_bytes,
+        index_sig_bytes: sig_bytes,
     })
 }
 
@@ -622,39 +811,34 @@ fn validate_pass1_manifest(
     entry_declared_sizes: &BTreeMap<String, u64>,
     limits: &BundleStreamLimits,
 ) -> Result<(), BundleError> {
-    let mut expected_filenames = BTreeSet::new();
-    for module in &index.modules {
-        if !expected_filenames.insert(module.filename.as_str()) {
-            return Err(BundleError::DuplicateArtifactFilename(
-                module.filename.clone(),
-            ));
-        }
-    }
+    let expected_artifacts = validate_index_entries(index)?;
 
     let mut declared_by_filename: BTreeMap<&str, u64> = BTreeMap::new();
     for (entry_path, &declared_size) in entry_declared_sizes {
         let Some(filename) = entry_path.strip_prefix("artifacts/") else {
             return Err(BundleError::UnexpectedBundleEntry(entry_path.clone()));
         };
-        if filename.contains('/') || !expected_filenames.contains(filename) {
+        if filename.contains('/') || !expected_artifacts.contains_key(filename) {
             return Err(BundleError::UnexpectedBundleEntry(entry_path.clone()));
         }
         declared_by_filename.insert(filename, declared_size);
     }
 
     let mut total_declared_bytes: u64 = 0;
-    for module in &index.modules {
-        let Some(&declared_size) = declared_by_filename.get(module.filename.as_str()) else {
-            return Err(BundleError::MissingBundleArtifact(module.filename.clone()));
+    for expected in expected_artifacts.values() {
+        let Some(&declared_size) = declared_by_filename.get(expected.filename) else {
+            return Err(BundleError::MissingBundleArtifact(
+                expected.filename.to_owned(),
+            ));
         };
-        if module.size_bytes > limits.max_artifact_bytes {
+        if expected.size_bytes > limits.max_artifact_bytes {
             return Err(BundleError::InvalidRegistryIndex(format!(
                 "artifact '{}' declared size {} exceeds max_artifact_bytes {}",
-                module.filename, module.size_bytes, limits.max_artifact_bytes
+                expected.filename, expected.size_bytes, limits.max_artifact_bytes
             )));
         }
         total_declared_bytes = total_declared_bytes
-            .checked_add(module.size_bytes)
+            .checked_add(expected.size_bytes)
             .ok_or_else(|| {
                 BundleError::InvalidRegistryIndex(String::from("total bundle size overflow"))
             })?;
@@ -664,10 +848,10 @@ fn validate_pass1_manifest(
                 limits.max_total_bytes
             )));
         }
-        if declared_size != module.size_bytes {
+        if declared_size != expected.size_bytes {
             return Err(BundleError::ArtifactDigestMismatch {
-                filename: module.filename.clone(),
-                expected: format!("{} bytes", module.size_bytes),
+                filename: expected.filename.to_owned(),
+                expected: format!("{} bytes", expected.size_bytes),
                 actual: format!("{declared_size} bytes"),
             });
         }
@@ -681,6 +865,7 @@ fn extract_and_verify_pass2(
     dest_dir: &Path,
     pass1: Pass1Result,
     limits: &BundleStreamLimits,
+    per_module_layout: bool,
 ) -> Result<InstalledBundle, BundleError> {
     file.seek(SeekFrom::Start(0))?;
     std::fs::create_dir_all(dest_dir)?;
@@ -688,12 +873,7 @@ fn extract_and_verify_pass2(
     let staged_artifacts_dir = staging.path().join("artifacts");
     std::fs::create_dir(&staged_artifacts_dir)?;
 
-    let modules_by_filename: BTreeMap<&str, &RegistryModuleEntry> = pass1
-        .index
-        .modules
-        .iter()
-        .map(|m| (m.filename.as_str(), m))
-        .collect();
+    let expected_artifacts = validate_index_entries(&pass1.index)?;
 
     let reader = BufReader::with_capacity(BUNDLE_STREAM_CHUNK_BYTES, file);
     let mut archive = tar::Archive::new(reader);
@@ -714,27 +894,37 @@ fn extract_and_verify_pass2(
         if filename.contains('/') {
             return Err(BundleError::UnexpectedBundleEntry(raw_path));
         }
-        let Some(&module) = modules_by_filename.get(filename) else {
+        let Some(&expected) = expected_artifacts.get(filename) else {
             return Err(BundleError::UnexpectedBundleEntry(raw_path));
         };
         stream_verify_artifact(
             &mut entry,
-            module,
+            expected,
             &staged_artifacts_dir,
             limits,
             &mut chunk_buf,
             &mut total_written,
         )?;
-        extracted_filenames.insert(module.filename.clone());
+        extracted_filenames.insert(expected.filename.to_owned());
     }
 
-    for module in &pass1.index.modules {
-        if !extracted_filenames.contains(&module.filename) {
-            return Err(BundleError::MissingBundleArtifact(module.filename.clone()));
+    for filename in expected_artifacts.keys() {
+        if !extracted_filenames.contains(*filename) {
+            return Err(BundleError::MissingBundleArtifact((*filename).to_owned()));
         }
     }
 
-    let artifacts = commit_staged_artifacts(staging.path(), dest_dir, &pass1.index.modules)?;
+    let artifacts = if per_module_layout {
+        commit_staged_modules_layout(
+            staging.path(),
+            dest_dir,
+            &pass1.index.modules,
+            &pass1.index_json_bytes,
+            &pass1.index_sig_bytes,
+        )?
+    } else {
+        commit_staged_flat_artifacts(staging.path(), dest_dir, &pass1.index.modules)?
+    };
     staging.cleanup_now()?;
 
     Ok(InstalledBundle {
@@ -746,17 +936,17 @@ fn extract_and_verify_pass2(
 
 fn stream_verify_artifact<R: Read>(
     entry: &mut tar::Entry<'_, R>,
-    module: &RegistryModuleEntry,
+    expected: ExpectedArtifact<'_>,
     staged_artifacts_dir: &Path,
     limits: &BundleStreamLimits,
     chunk_buf: &mut [u8],
     total_written: &mut u64,
 ) -> Result<(), BundleError> {
-    let staged_path = staged_artifacts_dir.join(&module.filename);
+    let staged_path = staged_artifacts_dir.join(expected.filename);
     let mut out_file = File::create(&staged_path)?;
     let mut hasher = Sha256::new();
     let mut written: u64 = 0;
-    let max_allowed = module.size_bytes.min(limits.max_artifact_bytes);
+    let max_allowed = expected.size_bytes.min(limits.max_artifact_bytes);
 
     loop {
         let n = match entry.read(chunk_buf) {
@@ -771,14 +961,14 @@ fn stream_verify_artifact<R: Read>(
             written
                 .checked_add(n_u64)
                 .ok_or_else(|| BundleError::ArtifactDigestMismatch {
-                    filename: module.filename.clone(),
-                    expected: format!("{} bytes", module.size_bytes),
+                    filename: expected.filename.to_owned(),
+                    expected: format!("{} bytes", expected.size_bytes),
                     actual: String::from("size overflow"),
                 })?;
         if next_written > max_allowed {
             return Err(BundleError::ArtifactDigestMismatch {
-                filename: module.filename.clone(),
-                expected: format!("{} bytes", module.size_bytes),
+                filename: expected.filename.to_owned(),
+                expected: format!("{} bytes", expected.size_bytes),
                 actual: format!(">= {next_written} bytes"),
             });
         }
@@ -802,19 +992,19 @@ fn stream_verify_artifact<R: Read>(
     out_file.flush()?;
     drop(out_file);
 
-    if written != module.size_bytes {
+    if written != expected.size_bytes {
         return Err(BundleError::ArtifactDigestMismatch {
-            filename: module.filename.clone(),
-            expected: format!("{} bytes", module.size_bytes),
+            filename: expected.filename.to_owned(),
+            expected: format!("{} bytes", expected.size_bytes),
             actual: format!("{written} bytes"),
         });
     }
 
     let actual_sha = hex::encode(hasher.finalize());
-    if !actual_sha.eq_ignore_ascii_case(&module.sha256_hex) {
+    if !actual_sha.eq_ignore_ascii_case(expected.sha256_hex) {
         return Err(BundleError::ArtifactDigestMismatch {
-            filename: module.filename.clone(),
-            expected: module.sha256_hex.clone(),
+            filename: expected.filename.to_owned(),
+            expected: expected.sha256_hex.to_owned(),
             actual: actual_sha,
         });
     }
@@ -872,37 +1062,139 @@ where
     Ok(Some(bkp))
 }
 
-fn commit_staged_artifacts(
+fn commit_staged_flat_artifacts(
     staging_dir: &Path,
     dest_dir: &Path,
     modules: &[RegistryModuleEntry],
 ) -> Result<BTreeMap<String, PathBuf>, BundleError> {
     let artifacts_dir = staging_dir.join("artifacts");
     let backups_dir = staging_dir.join("backups");
-    let mut committed: Vec<(PathBuf, PathBuf, Option<PathBuf>)> = Vec::with_capacity(modules.len());
+    let mut committed: Vec<(PathBuf, PathBuf, Option<PathBuf>)> = Vec::new();
     let mut artifacts = BTreeMap::new();
 
     for module in modules {
-        let src = artifacts_dir.join(&module.filename);
-        let dst = dest_dir.join(&module.filename);
-        let backup = match backup_existing_dest(&dst, &backups_dir, &module.filename) {
-            Ok(bkp) => bkp,
+        for filename in std::iter::once(module.filename.as_str())
+            .chain(module.companions.iter().map(|c| c.filename.as_str()))
+        {
+            let src = artifacts_dir.join(filename);
+            let dst = dest_dir.join(filename);
+            let backup = match backup_existing_dest(&dst, &backups_dir, filename) {
+                Ok(bkp) => bkp,
+                Err(err) => {
+                    rollback_committed(&committed);
+                    return Err(err);
+                }
+            };
+
+            if let Err(err) = std::fs::rename(&src, &dst) {
+                if let Some(ref bkp) = backup {
+                    let _ = std::fs::rename(bkp, &dst);
+                }
+                rollback_committed(&committed);
+                return Err(err.into());
+            }
+
+            committed.push((src, dst.clone(), backup));
+            artifacts.insert(filename.to_owned(), dst);
+        }
+    }
+
+    Ok(artifacts)
+}
+
+fn commit_staged_modules_layout(
+    staging_dir: &Path,
+    modules_dir: &Path,
+    modules: &[RegistryModuleEntry],
+    index_json_bytes: &[u8],
+    index_sig_bytes: &[u8],
+) -> Result<BTreeMap<String, PathBuf>, BundleError> {
+    commit_staged_modules_layout_with(
+        staging_dir,
+        modules_dir,
+        modules,
+        index_json_bytes,
+        index_sig_bytes,
+        |src, dst| std::fs::rename(src, dst),
+    )
+}
+
+fn commit_staged_modules_layout_with<F>(
+    staging_dir: &Path,
+    modules_dir: &Path,
+    modules: &[RegistryModuleEntry],
+    index_json_bytes: &[u8],
+    index_sig_bytes: &[u8],
+    mut commit_rename: F,
+) -> Result<BTreeMap<String, PathBuf>, BundleError>
+where
+    F: FnMut(&Path, &Path) -> io::Result<()>,
+{
+    let artifacts_dir = staging_dir.join("artifacts");
+    let staged_modules_root = staging_dir.join("modules");
+    let backups_dir = staging_dir.join("backups");
+    std::fs::create_dir(&staged_modules_root)?;
+
+    let mut unique_module_ids: BTreeSet<&str> = BTreeSet::new();
+    let mut artifacts = BTreeMap::new();
+
+    for module in modules {
+        let staged_mod_dir = staged_modules_root.join(&module.id);
+        if unique_module_ids.insert(module.id.as_str()) {
+            std::fs::create_dir_all(&staged_mod_dir)?;
+            std::fs::write(staged_mod_dir.join("bundle-index.json"), index_json_bytes)?;
+            std::fs::write(staged_mod_dir.join("bundle-index.sig"), index_sig_bytes)?;
+        }
+
+        let dest_mod_dir = modules_dir.join(&module.id);
+        let main_src = artifacts_dir.join(&module.filename);
+        let main_staged = staged_mod_dir.join(&module.filename);
+        std::fs::rename(&main_src, &main_staged)?;
+        artifacts.insert(module.filename.clone(), dest_mod_dir.join(&module.filename));
+
+        for comp in &module.companions {
+            let rel = comp.effective_install_relpath();
+            let comp_src = artifacts_dir.join(&comp.filename);
+            let comp_staged = staged_mod_dir.join(rel);
+            if let Some(parent) = comp_staged.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::rename(&comp_src, &comp_staged)?;
+            artifacts.insert(comp.filename.clone(), dest_mod_dir.join(rel));
+        }
+    }
+
+    std::fs::create_dir_all(&backups_dir)?;
+
+    let mut committed: Vec<(PathBuf, PathBuf, Option<PathBuf>)> =
+        Vec::with_capacity(unique_module_ids.len());
+    for module_id in unique_module_ids {
+        let src = staged_modules_root.join(module_id);
+        let dst = modules_dir.join(module_id);
+        let backup = match dst.symlink_metadata() {
+            Ok(_) => {
+                let bkp = backups_dir.join(module_id);
+                if let Err(err) = std::fs::rename(&dst, &bkp) {
+                    rollback_committed(&committed);
+                    return Err(err.into());
+                }
+                Some(bkp)
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
             Err(err) => {
                 rollback_committed(&committed);
-                return Err(err);
+                return Err(err.into());
             }
         };
 
-        if let Err(err) = std::fs::rename(&src, &dst) {
+        if let Err(err) = commit_rename(&src, &dst) {
             if let Some(ref bkp) = backup {
                 let _ = std::fs::rename(bkp, &dst);
             }
             rollback_committed(&committed);
             return Err(err.into());
         }
-
-        committed.push((src, dst.clone(), backup));
-        artifacts.insert(module.filename.clone(), dst);
+        committed.push((src, dst, backup));
     }
 
     Ok(artifacts)
@@ -910,10 +1202,12 @@ fn commit_staged_artifacts(
 
 fn rollback_committed(committed: &[(PathBuf, PathBuf, Option<PathBuf>)]) {
     for (src, dst, backup) in committed.iter().rev() {
+        // Move the newly installed directory back into staging first so `dst` is vacated
+        // before restoring any pre-existing directory backup (POSIX/Windows `rename` rejects
+        // overwriting a non-empty directory).
+        let _ = std::fs::rename(dst, src);
         if let Some(bkp) = backup {
             let _ = std::fs::rename(bkp, dst);
-        } else {
-            let _ = std::fs::rename(dst, src);
         }
     }
 }
@@ -961,6 +1255,213 @@ mod tests {
         assert_eq!(
             std::fs::read(&err_dst).expect("dst preserved"),
             b"keep-bytes"
+        );
+    }
+
+    #[test]
+    fn rollback_committed_restores_overwritten_non_empty_module_directory() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let modules_dir = tmp.path().join("modules");
+        let staging_dir = tmp.path().join("staging");
+        let staged_modules_root = staging_dir.join("modules");
+        let backups_dir = staging_dir.join("backups");
+
+        let src = staged_modules_root.join("mod-a");
+        let dst = modules_dir.join("mod-a");
+        let bkp = backups_dir.join("mod-a");
+
+        std::fs::create_dir_all(&dst).expect("create existing module dir");
+        std::fs::write(dst.join("plugin.so"), b"v1-so").expect("write v1 so");
+        std::fs::write(dst.join("bundle-index.json"), b"v1-index").expect("write v1 index");
+
+        std::fs::create_dir_all(&src).expect("create staged module dir");
+        std::fs::write(src.join("plugin.so"), b"v2-so").expect("write v2 so");
+        std::fs::write(src.join("bundle-index.json"), b"v2-index").expect("write v2 index");
+
+        // Simulate commit of module 1 overwriting existing non-empty `dst`:
+        std::fs::create_dir_all(&backups_dir).expect("create backups dir");
+        std::fs::rename(&dst, &bkp).expect("move old dst to backup");
+        std::fs::rename(&src, &dst).expect("move staged module into dst");
+
+        // Subsequent failure triggers rollback of already-committed entries:
+        let committed = vec![(src.clone(), dst.clone(), Some(bkp))];
+        rollback_committed(&committed);
+
+        assert_eq!(
+            std::fs::read(dst.join("plugin.so")).expect("restored v1 so"),
+            b"v1-so"
+        );
+        assert_eq!(
+            std::fs::read(dst.join("bundle-index.json")).expect("restored v1 index"),
+            b"v1-index"
+        );
+        assert!(
+            src.join("plugin.so").exists(),
+            "staged dir should return to staging"
+        );
+    }
+
+    #[test]
+    fn commit_staged_modules_layout_rolls_back_first_module_when_second_commit_fails() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let modules_dir = tmp.path().join("modules");
+        let staging_dir = tmp.path().join("staging");
+        let artifacts_dir = staging_dir.join("artifacts");
+        std::fs::create_dir_all(&artifacts_dir).expect("create artifacts dir");
+
+        // Pre-existing installed first module directory (`mod-a`) with prior version files.
+        let existing_a = modules_dir.join("mod-a");
+        std::fs::create_dir_all(&existing_a).expect("create existing mod-a");
+        std::fs::write(existing_a.join("mod-a.so"), b"old-mod-a").expect("write old mod-a");
+        std::fs::write(existing_a.join("bundle-index.json"), b"old-index")
+            .expect("write old index");
+        std::fs::write(existing_a.join("manifest.toml"), b"old-manifest")
+            .expect("write old manifest");
+
+        // Stage two modules (`mod-a` and `mod-b`) for upgrade/install.
+        std::fs::write(artifacts_dir.join("mod-a.so"), b"new-mod-a").expect("stage mod-a");
+        std::fs::write(artifacts_dir.join("mod-a.manifest.toml"), b"new-manifest")
+            .expect("stage mod-a manifest");
+        std::fs::write(artifacts_dir.join("mod-b.so"), b"new-mod-b").expect("stage mod-b");
+
+        let modules = vec![
+            RegistryModuleEntry {
+                id: String::from("mod-a"),
+                version: Version::new(2, 0, 0),
+                kind: PluginKind::Extractor,
+                abi: PluginAbi::NativeCAbi,
+                target_triple: String::from("x86_64-unknown-linux-gnu"),
+                filename: String::from("mod-a.so"),
+                sha256_hex: String::from("00"),
+                size_bytes: 9,
+                requires_core: VersionReq::parse(">=0.1.0").expect("req"),
+                companions: vec![RegistryCompanionEntry {
+                    filename: String::from("mod-a.manifest.toml"),
+                    sha256_hex: String::from("00"),
+                    size_bytes: 12,
+                    install_relpath: Some(String::from("manifest.toml")),
+                }],
+            },
+            RegistryModuleEntry {
+                id: String::from("mod-b"),
+                version: Version::new(1, 0, 0),
+                kind: PluginKind::Exporter,
+                abi: PluginAbi::NativeCAbi,
+                target_triple: String::from("x86_64-unknown-linux-gnu"),
+                filename: String::from("mod-b.so"),
+                sha256_hex: String::from("00"),
+                size_bytes: 9,
+                requires_core: VersionReq::parse(">=0.1.0").expect("req"),
+                companions: Vec::new(),
+            },
+        ];
+
+        let mut commit_calls = 0usize;
+        let err = commit_staged_modules_layout_with(
+            &staging_dir,
+            &modules_dir,
+            &modules,
+            b"new-index",
+            b"new-sig",
+            |src, dst| {
+                commit_calls += 1;
+                if commit_calls == 2 {
+                    Err(io::Error::other("simulated second module commit fault"))
+                } else {
+                    std::fs::rename(src, dst)
+                }
+            },
+        )
+        .expect_err("second module commit failure must abort install");
+        assert!(matches!(
+            err,
+            BundleError::Io(ref io_err) if io_err.kind() == io::ErrorKind::Other
+        ));
+
+        // First module directory must contain exact original files, not partial upgrade files.
+        assert_eq!(
+            std::fs::read(existing_a.join("mod-a.so")).expect("mod-a.so restored"),
+            b"old-mod-a"
+        );
+        assert_eq!(
+            std::fs::read(existing_a.join("bundle-index.json")).expect("old index restored"),
+            b"old-index"
+        );
+        assert_eq!(
+            std::fs::read(existing_a.join("manifest.toml")).expect("old manifest restored"),
+            b"old-manifest"
+        );
+        assert!(
+            !modules_dir.join("mod-b").exists(),
+            "failed second module must not leave partial directory in modules_dir"
+        );
+    }
+
+    #[test]
+    fn commit_staged_modules_layout_rolls_back_first_module_when_backups_dir_creation_fails() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let modules_dir = tmp.path().join("modules");
+        let staging_dir = tmp.path().join("staging");
+        let artifacts_dir = staging_dir.join("artifacts");
+        std::fs::create_dir_all(&artifacts_dir).expect("create artifacts dir");
+
+        // `mod-a` does NOT exist yet in `modules_dir`, while `mod-b` already exists.
+        let existing_b = modules_dir.join("mod-b");
+        std::fs::create_dir_all(&existing_b).expect("create existing mod-b");
+        std::fs::write(existing_b.join("mod-b.so"), b"old-mod-b").expect("write old mod-b");
+
+        // Place a regular file at `staging_dir/backups` so `create_dir_all(&backups_dir)` fails.
+        std::fs::write(staging_dir.join("backups"), b"not-a-directory")
+            .expect("create backups obstacle file");
+
+        std::fs::write(artifacts_dir.join("mod-a.so"), b"new-mod-a").expect("stage mod-a");
+        std::fs::write(artifacts_dir.join("mod-b.so"), b"new-mod-b").expect("stage mod-b");
+
+        let modules = vec![
+            RegistryModuleEntry {
+                id: String::from("mod-a"),
+                version: Version::new(1, 0, 0),
+                kind: PluginKind::Extractor,
+                abi: PluginAbi::NativeCAbi,
+                target_triple: String::from("x86_64-unknown-linux-gnu"),
+                filename: String::from("mod-a.so"),
+                sha256_hex: String::from("00"),
+                size_bytes: 9,
+                requires_core: VersionReq::parse(">=0.1.0").expect("req"),
+                companions: Vec::new(),
+            },
+            RegistryModuleEntry {
+                id: String::from("mod-b"),
+                version: Version::new(2, 0, 0),
+                kind: PluginKind::Exporter,
+                abi: PluginAbi::NativeCAbi,
+                target_triple: String::from("x86_64-unknown-linux-gnu"),
+                filename: String::from("mod-b.so"),
+                sha256_hex: String::from("00"),
+                size_bytes: 9,
+                requires_core: VersionReq::parse(">=0.1.0").expect("req"),
+                companions: Vec::new(),
+            },
+        ];
+
+        let err = commit_staged_modules_layout_with(
+            &staging_dir,
+            &modules_dir,
+            &modules,
+            b"new-index",
+            b"new-sig",
+            |src, dst| std::fs::rename(src, dst),
+        )
+        .expect_err("backups_dir creation failure must abort install");
+        assert!(matches!(err, BundleError::Io(_)));
+
+        assert!(
+            !modules_dir.join("mod-a").exists(),
+            "first module must not be left partially installed when backups_dir creation fails"
+        );
+        assert_eq!(
+            std::fs::read(existing_b.join("mod-b.so")).expect("old mod-b preserved"),
+            b"old-mod-b"
         );
     }
 }

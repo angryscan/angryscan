@@ -8,6 +8,7 @@ pub mod error;
 pub mod export;
 pub mod fingerprint;
 pub mod mask;
+pub mod plugins;
 pub mod reveal;
 pub mod secrets;
 pub mod session;
@@ -26,6 +27,10 @@ pub use mask::{
     MaskMode, MaskObjectDisposition, MaskObjectResult, MaskRequestOptions, MaskScanReport,
     MaskService, plan_batch_output_paths, resolve_single_out_path,
 };
+pub use plugins::{
+    BundleInstallReport, BundleModuleSummary, BundleVerificationReport, InstalledPluginInfo,
+    PluginLoadWarning, PluginService, PluginTrustSummary,
+};
 pub use reveal::{RevealContextOptions, RevealContextService};
 pub use secrets::{
     NonInteractivePromptProvider, SecretPromptProvider, SecretResolver, SecretVaultService,
@@ -41,8 +46,9 @@ pub use workspace::{LoadedPlanState, Workspace, WorkspaceKeyRegistry, WorkspaceO
 
 // Re-export commonly used L2 domain contracts so callers (CLI/TUI/Desktop) need minimal boilerplate.
 pub use ads_config::{
-    ConfigError, ConnectionConfig, JobConfig, Localizer, PackDiscoveryOptions, PackDiscoveryOrigin,
-    PackLoadWarning, SCAN_SPEC_FILE_NAME, SCAN_SPEC_SCHEMA_VERSION, ScanIndexEntry,
+    ConfigError, ConnectionConfig, ExtractorTierSetting, IsolationOverride, JobConfig, Localizer,
+    PackDiscoveryOptions, PackDiscoveryOrigin, PackLoadWarning, PluginStateConfig,
+    PluginTrustConfig, SCAN_SPEC_FILE_NAME, SCAN_SPEC_SCHEMA_VERSION, ScanIndexEntry,
     ScanPackSnapshot, ScanProfileConfig, ScanSpec, ScanSpecSource, SecretRef, TrustConfig,
     UserRegexConfig, WorkspaceConfig, WorkspaceMode, WorkspacePaths, WorkspaceStore,
     validate_connection_config,

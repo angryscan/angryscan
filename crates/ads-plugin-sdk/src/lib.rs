@@ -17,11 +17,11 @@ pub mod host;
 pub mod traits;
 
 pub use ads_plugin::native_abi::{
-    ADS_ABI_MINOR_V1_1, ADS_ABI_V1, ADS_PLUGIN_KIND_ANALYZER, ADS_PLUGIN_KIND_CONNECTOR,
-    ADS_PLUGIN_KIND_ENGINE, ADS_PLUGIN_KIND_EXPORTER, ADS_PLUGIN_KIND_EXTRACTOR,
-    ADS_PLUGIN_KIND_VALIDATOR, ADS_PLUGIN_MIN_V1_STRUCT_SIZE, AdsAnalyzerOpsV1, AdsConnectorOpsV1,
-    AdsEngineOpsV1, AdsExporterOpsV1, AdsExtractorOpsV1, AdsHostApiV1, AdsPluginDescriptorV1,
-    AdsValidatorOpsV1,
+    ADS_ABI_MINOR_V1_1, ADS_ABI_MINOR_V1_2, ADS_ABI_V1, ADS_PLUGIN_KIND_ANALYZER,
+    ADS_PLUGIN_KIND_CONNECTOR, ADS_PLUGIN_KIND_ENGINE, ADS_PLUGIN_KIND_EXPORTER,
+    ADS_PLUGIN_KIND_EXTRACTOR, ADS_PLUGIN_KIND_VALIDATOR, ADS_PLUGIN_MIN_V1_STRUCT_SIZE,
+    AdsAnalyzerOpsV1, AdsConnectorOpsV1, AdsEngineOpsV1, AdsExporterOpsV1, AdsExtractorOpsV1,
+    AdsHostApiV1, AdsPluginDescriptorV1, AdsValidatorOpsV1,
 };
 pub use ads_types::Severity;
 pub use ads_validate::Verdict;
@@ -34,12 +34,14 @@ pub use error::{
 };
 pub use host::{HostAllocator, HostBuffer, HostContext, HostLogger, LogLevel};
 pub use traits::{
-    AnalyzerPlugin, ChildStream, ChunkInput, ConnectorOpenMode, ConnectorPlugin, DiscoverCallbacks,
-    DiscoveredObject, EngineMatch, EnginePlugin, ExportDistinct, ExportFinding, ExportObject,
-    ExportSink, ExporterPlugin, ExtractorPlugin, ExtractorSink, ExtractorSource,
-    ExtractorTierScore, LocatorSegment, MutableSlice, NativePlugin, OwnedLocatorSegment,
-    OwnedRecordField, OwnedRecordRow, ProbeInfo, ProbeMatch, RecordField, SpanFinding,
-    ValidatorPlugin,
+    AnalyzerPlugin, AntiBombLimits, ChildStream, ChunkInput, ConnectorOpenMode, ConnectorPlugin,
+    DiscoverCallbacks, DiscoveredObject, EngineMatch, EnginePlugin, ExportDistinct,
+    ExportDistinctV2, ExportFinding, ExportFindingV2, ExportObject, ExportObjectStatus,
+    ExportObjectV2, ExportSink, ExporterPlugin, ExtractContext, ExtractOutcome,
+    ExtractorCapabilities, ExtractorPlugin, ExtractorSink, ExtractorSource, ExtractorTierScore,
+    LocatorSegment, MutableSlice, NativePlugin, OffsetMap, OffsetRun, OwnedLocatorSegment,
+    OwnedRecordField, OwnedRecordRow, ProbeInfo, ProbeMatch, ReadPlan, RecordField, RecordFieldV2,
+    ResolvedLocatorText, SpanFinding, ValidatorPlugin,
 };
 
 #[doc(hidden)]
@@ -57,7 +59,7 @@ pub mod __private {
     pub use crate::ffi::connector::connector_vtable;
     pub use crate::ffi::engine::engine_vtable;
     pub use crate::ffi::exporter::exporter_vtable;
-    pub use crate::ffi::extractor::extractor_vtable;
+    pub use crate::ffi::extractor::{ExtractorState, extractor_init_trampoline, extractor_vtable};
     pub use crate::ffi::validator::validator_vtable;
     pub use crate::ffi::{
         StaticVtable, plugin_init_trampoline, plugin_shutdown_trampoline, write_descriptor,
@@ -305,8 +307,8 @@ macro_rules! export_native_plugin {
             ADS_PLUGIN_KIND_EXTRACTOR,
             $crate::__private::AdsExtractorOpsV1,
             $crate::__private::extractor_vtable::<$plugin>(),
-            $crate::__private::plugin_init_trampoline::<$plugin>,
-            $crate::__private::plugin_shutdown_trampoline::<$plugin>,
+            $crate::__private::extractor_init_trampoline::<$plugin>,
+            $crate::__private::plugin_shutdown_trampoline::<$crate::__private::ExtractorState<$plugin>>,
             $id,
             $version,
             $flags

@@ -3,7 +3,8 @@ use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use ads_plugin::{
     BUNDLE_STREAM_CHUNK_BYTES, BundleError, BundleStreamLimits, DEFAULT_MAX_BUNDLE_ENTRIES,
     ExecutionMode, MAX_REGISTRY_INDEX_BYTES, NativeTrustOrigin, RegistryTrustStore,
-    verify_adsbundle_bytes, verify_adsbundle_file, verify_adsbundle_file_streaming,
+    install_adsbundle_to_modules_dir, verify_adsbundle_bytes, verify_adsbundle_file,
+    verify_adsbundle_file_streaming,
 };
 use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
@@ -1064,4 +1065,428 @@ fn streaming_verifier_enforces_max_entries_before_signature_check() {
         std::fs::read(installed.artifacts.get("libentry.so").unwrap()).expect("read libentry.so"),
         artifact_bytes
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn companion_json(filename: &str, bytes: &[u8], install_relpath: Option<&str>) -> String {
+    let sha = hex::encode(Sha256::digest(bytes));
+    let rel_field = match install_relpath {
+        Some(rel) => format!(r#", "install_relpath": "{}""#, rel.replace('\\', "\\\\")),
+        None => String::new(),
+    };
+    format!(
+        r#"{{ "filename": "{filename}", "sha256_hex": "{sha}", "size_bytes": {}{rel_field} }}"#,
+        bytes.len()
+    )
+}
+
+fn module_with_companions_json(
+    id: &str,
+    kind: &str,
+    filename: &str,
+    artifact: &[u8],
+    companions_json: &[String],
+) -> String {
+    let sha = hex::encode(Sha256::digest(artifact));
+    format!(
+        r#"{{
+    "id": "{id}",
+    "version": "1.0.0",
+    "kind": "{kind}",
+    "abi": "native-c-abi",
+    "target_triple": "x86_64-unknown-linux-gnu",
+    "filename": "{filename}",
+    "sha256_hex": "{sha}",
+    "size_bytes": {},
+    "requires_core": ">=1.0.0",
+    "companions": [{}]
+}}"#,
+        artifact.len(),
+        companions_json.join(", ")
+    )
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn companions_verified_by_bytes_and_streaming_and_installed_per_module() {
+    let official_sk = SigningKey::from_bytes(&[0xAAu8; 32]);
+    let mut trust = RegistryTrustStore::empty();
+    trust
+        .add_official_pubkey(&official_sk.verifying_key().to_bytes())
+        .expect("valid pubkey");
+
+    let pdfium_so = b"\x7fELF-pdfium-plugin";
+    let libpdfium_so = b"\x7fELF-libpdfium-companion";
+    let pdfium_manifest = b"id = \"ads-extractor-pdfium\"\n";
+    let pdfium_schema = b"{\"type\":\"object\"}";
+    let pdfium_ftl = b"plugin-title = PDFium\n";
+
+    let parquet_so = b"\x7fELF-parquet-exporter";
+    let parquet_manifest = b"id = \"ads-exporter-parquet\"\n";
+
+    let mod1 = module_with_companions_json(
+        "ads-extractor-pdfium",
+        "extractor",
+        "libads_extractor_pdfium.so",
+        pdfium_so,
+        &[
+            companion_json("libpdfium.so", libpdfium_so, None),
+            companion_json(
+                "pdfium-manifest.toml",
+                pdfium_manifest,
+                Some("manifest.toml"),
+            ),
+            companion_json(
+                "pdfium-config.schema.json",
+                pdfium_schema,
+                Some("config.schema.json"),
+            ),
+            companion_json("pdfium-ru.ftl", pdfium_ftl, Some("locales/ru.ftl")),
+        ],
+    );
+    let mod2 = module_with_companions_json(
+        "ads-exporter-parquet",
+        "exporter",
+        "libads_exporter_parquet.so",
+        parquet_so,
+        &[companion_json(
+            "parquet-manifest.toml",
+            parquet_manifest,
+            Some("manifest.toml"),
+        )],
+    );
+
+    let index_json = build_index_json(&format!("[{mod1}, {mod2}]"));
+    let sig = official_sk.sign(&index_json).to_bytes();
+    let tar_bytes = build_tar_entries(&[
+        ("index.json", &index_json),
+        ("index.sig", &sig),
+        ("artifacts/libads_extractor_pdfium.so", pdfium_so),
+        ("artifacts/libpdfium.so", libpdfium_so),
+        ("artifacts/pdfium-manifest.toml", pdfium_manifest),
+        ("artifacts/pdfium-config.schema.json", pdfium_schema),
+        ("artifacts/pdfium-ru.ftl", pdfium_ftl),
+        ("artifacts/libads_exporter_parquet.so", parquet_so),
+        ("artifacts/parquet-manifest.toml", parquet_manifest),
+    ]);
+
+    // 1. verify_adsbundle_bytes verifies main artifacts + all companions.
+    let verified = verify_adsbundle_bytes(&tar_bytes, &trust).expect("bytes verify");
+    assert_eq!(verified.index.modules.len(), 2);
+    assert_eq!(verified.index.modules[0].companions.len(), 4);
+    assert_eq!(
+        verified.artifacts.get("libpdfium.so").unwrap(),
+        libpdfium_so
+    );
+    assert_eq!(verified.artifacts.get("pdfium-ru.ftl").unwrap(), pdfium_ftl);
+
+    // 2. verify_adsbundle_file_streaming verifies main artifacts + all companions.
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let bundle_path = tmp.path().join("multi.adsbundle");
+    std::fs::write(&bundle_path, &tar_bytes).expect("write bundle");
+    let stream_dest = tmp.path().join("stream-dest");
+    let streamed = verify_adsbundle_file_streaming(
+        &bundle_path,
+        &stream_dest,
+        &trust,
+        &BundleStreamLimits::default(),
+    )
+    .expect("streaming verify");
+    assert_eq!(
+        std::fs::read(streamed.artifacts.get("libpdfium.so").unwrap()).unwrap(),
+        libpdfium_so
+    );
+
+    // 3. install_adsbundle_to_modules_dir installs per-module directories with bundle-index.{json,sig}.
+    let modules_dir = tmp.path().join("modules");
+    let installed = install_adsbundle_to_modules_dir(
+        &bundle_path,
+        &modules_dir,
+        &trust,
+        &BundleStreamLimits::default(),
+    )
+    .expect("per-module install");
+    assert_eq!(installed.trust_origin, NativeTrustOrigin::OfficialRelease);
+
+    let pdfium_dir = modules_dir.join("ads-extractor-pdfium");
+    assert_eq!(
+        std::fs::read(pdfium_dir.join("libads_extractor_pdfium.so")).unwrap(),
+        pdfium_so
+    );
+    assert_eq!(
+        std::fs::read(pdfium_dir.join("libpdfium.so")).unwrap(),
+        libpdfium_so
+    );
+    assert_eq!(
+        std::fs::read(pdfium_dir.join("manifest.toml")).unwrap(),
+        pdfium_manifest
+    );
+    assert_eq!(
+        std::fs::read(pdfium_dir.join("config.schema.json")).unwrap(),
+        pdfium_schema
+    );
+    assert_eq!(
+        std::fs::read(pdfium_dir.join("locales/ru.ftl")).unwrap(),
+        pdfium_ftl
+    );
+    assert_eq!(
+        std::fs::read(pdfium_dir.join("bundle-index.json")).unwrap(),
+        index_json
+    );
+    assert_eq!(
+        std::fs::read(pdfium_dir.join("bundle-index.sig")).unwrap(),
+        sig
+    );
+
+    let parquet_dir = modules_dir.join("ads-exporter-parquet");
+    assert_eq!(
+        std::fs::read(parquet_dir.join("libads_exporter_parquet.so")).unwrap(),
+        parquet_so
+    );
+    assert_eq!(
+        std::fs::read(parquet_dir.join("manifest.toml")).unwrap(),
+        parquet_manifest
+    );
+    assert_eq!(
+        std::fs::read(parquet_dir.join("bundle-index.json")).unwrap(),
+        index_json
+    );
+    assert_eq!(
+        std::fs::read(parquet_dir.join("bundle-index.sig")).unwrap(),
+        sig
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn companions_reject_tampered_digest_traversal_reserved_names_and_duplicate_targets() {
+    let official_sk = SigningKey::from_bytes(&[0xBBu8; 32]);
+    let mut trust = RegistryTrustStore::empty();
+    trust
+        .add_official_pubkey(&official_sk.verifying_key().to_bytes())
+        .expect("valid pubkey");
+
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let main_so = b"main-plugin";
+    let comp_bytes = b"good-companion";
+
+    // 1. Tampered companion -> ArtifactDigestMismatch in BOTH bytes & streaming & install_adsbundle_to_modules_dir.
+    let mod_tamper = module_with_companions_json(
+        "tamper-mod",
+        "extractor",
+        "libtamper.so",
+        main_so,
+        &[companion_json("libcomp.so", comp_bytes, None)],
+    );
+    let idx_tamper = build_index_json(&format!("[{mod_tamper}]"));
+    let sig_tamper = official_sk.sign(&idx_tamper).to_bytes();
+    let tamper_tar = build_tar_entries(&[
+        ("index.json", &idx_tamper),
+        ("index.sig", &sig_tamper),
+        ("artifacts/libtamper.so", main_so),
+        ("artifacts/libcomp.so", b"evil-companion"),
+    ]);
+    assert!(matches!(
+        verify_adsbundle_bytes(&tamper_tar, &trust),
+        Err(BundleError::ArtifactDigestMismatch { ref filename, .. }) if filename == "libcomp.so"
+    ));
+
+    let tamper_path = tmp.path().join("tamper.adsbundle");
+    std::fs::write(&tamper_path, &tamper_tar).expect("write tamper");
+    let stream_dest = tmp.path().join("tamper-stream-dest");
+    std::fs::create_dir(&stream_dest).expect("create stream_dest");
+    assert!(matches!(
+        verify_adsbundle_file_streaming(
+            &tamper_path,
+            &stream_dest,
+            &trust,
+            &BundleStreamLimits::default()
+        ),
+        Err(BundleError::ArtifactDigestMismatch { ref filename, .. }) if filename == "libcomp.so"
+    ));
+    assert_dir_empty(&stream_dest);
+
+    let modules_dest = tmp.path().join("tamper-modules-dest");
+    std::fs::create_dir(&modules_dest).expect("create modules_dest");
+    assert!(matches!(
+        install_adsbundle_to_modules_dir(
+            &tamper_path,
+            &modules_dest,
+            &trust,
+            &BundleStreamLimits::default()
+        ),
+        Err(BundleError::ArtifactDigestMismatch { ref filename, .. }) if filename == "libcomp.so"
+    ));
+    assert_dir_empty(&modules_dest);
+
+    // 2. Traversal, absolute, backslash, drive letter, reserved bundle-index.* -> UnsafeBundlePath.
+    for bad_rel in [
+        "../evil",
+        "/etc/passwd",
+        "sub\\evil",
+        "C:evil",
+        "bundle-index.json",
+        "bundle-index.sig",
+    ] {
+        let mod_bad_rel = module_with_companions_json(
+            "bad-rel-mod",
+            "extractor",
+            "libmain.so",
+            main_so,
+            &[companion_json("comp.bin", comp_bytes, Some(bad_rel))],
+        );
+        let idx = build_index_json(&format!("[{mod_bad_rel}]"));
+        let sig = official_sk.sign(&idx).to_bytes();
+        let tar = build_tar_entries(&[
+            ("index.json", &idx),
+            ("index.sig", &sig),
+            ("artifacts/libmain.so", main_so),
+            ("artifacts/comp.bin", comp_bytes),
+        ]);
+        assert!(
+            matches!(
+                verify_adsbundle_bytes(&tar, &trust),
+                Err(BundleError::UnsafeBundlePath(_))
+            ),
+            "bytes must reject unsafe install_relpath '{bad_rel}'"
+        );
+        let p = tmp.path().join("bad-rel.adsbundle");
+        std::fs::write(&p, &tar).unwrap();
+        assert!(
+            matches!(
+                verify_adsbundle_file_streaming(
+                    &p,
+                    &stream_dest,
+                    &trust,
+                    &BundleStreamLimits::default()
+                ),
+                Err(BundleError::UnsafeBundlePath(_))
+            ),
+            "streaming must reject unsafe install_relpath '{bad_rel}'"
+        );
+        assert_dir_empty(&stream_dest);
+    }
+
+    // Reserved filename without install_relpath -> UnsafeBundlePath.
+    for reserved_name in ["bundle-index.json", "bundle-index.sig"] {
+        let mod_res = module_with_companions_json(
+            "res-mod",
+            "extractor",
+            "libmain.so",
+            main_so,
+            &[companion_json(reserved_name, comp_bytes, None)],
+        );
+        let idx = build_index_json(&format!("[{mod_res}]"));
+        let sig = official_sk.sign(&idx).to_bytes();
+        let tar = build_tar_entries(&[
+            ("index.json", &idx),
+            ("index.sig", &sig),
+            ("artifacts/libmain.so", main_so),
+            (&format!("artifacts/{reserved_name}"), comp_bytes),
+        ]);
+        assert!(matches!(
+            verify_adsbundle_bytes(&tar, &trust),
+            Err(BundleError::UnsafeBundlePath(_))
+        ));
+    }
+
+    // 3. Duplicate install_relpath target within the same module -> DuplicateArtifactFilename.
+    let mod_dup_target = module_with_companions_json(
+        "dup-target-mod",
+        "extractor",
+        "libmain.so",
+        main_so,
+        &[
+            companion_json("a.toml", comp_bytes, Some("manifest.toml")),
+            companion_json("b.toml", comp_bytes, Some("manifest.toml")),
+        ],
+    );
+    let idx_dup = build_index_json(&format!("[{mod_dup_target}]"));
+    let sig_dup = official_sk.sign(&idx_dup).to_bytes();
+    let tar_dup = build_tar_entries(&[
+        ("index.json", &idx_dup),
+        ("index.sig", &sig_dup),
+        ("artifacts/libmain.so", main_so),
+        ("artifacts/a.toml", comp_bytes),
+        ("artifacts/b.toml", comp_bytes),
+    ]);
+    assert!(matches!(
+        verify_adsbundle_bytes(&tar_dup, &trust),
+        Err(BundleError::DuplicateArtifactFilename(_))
+    ));
+    let dup_path = tmp.path().join("dup-target.adsbundle");
+    std::fs::write(&dup_path, &tar_dup).unwrap();
+    assert!(matches!(
+        verify_adsbundle_file_streaming(
+            &dup_path,
+            &stream_dest,
+            &trust,
+            &BundleStreamLimits::default()
+        ),
+        Err(BundleError::DuplicateArtifactFilename(_))
+    ));
+
+    // 4. Reserved path prefixes (e.g. `bundle-index.json/sub`, `bundle-index.sig/foo`) -> UnsafeBundlePath.
+    for bad_prefix in [
+        "bundle-index.json/sub",
+        "bundle-index.sig/foo",
+        "BUNDLE-INDEX.JSON/nested/file",
+    ] {
+        let mod_bad_prefix = module_with_companions_json(
+            "bad-prefix-mod",
+            "extractor",
+            "libmain.so",
+            main_so,
+            &[companion_json("comp.bin", comp_bytes, Some(bad_prefix))],
+        );
+        let idx = build_index_json(&format!("[{mod_bad_prefix}]"));
+        let sig = official_sk.sign(&idx).to_bytes();
+        let tar = build_tar_entries(&[
+            ("index.json", &idx),
+            ("index.sig", &sig),
+            ("artifacts/libmain.so", main_so),
+            ("artifacts/comp.bin", comp_bytes),
+        ]);
+        assert!(
+            matches!(
+                verify_adsbundle_bytes(&tar, &trust),
+                Err(BundleError::UnsafeBundlePath(_))
+            ),
+            "bytes must reject reserved prefix '{bad_prefix}'"
+        );
+    }
+
+    // 5. File-vs-directory prefix conflicts within a module (both orderings) -> UnsafeBundlePath.
+    for (first_rel, second_rel) in [
+        ("locales", "locales/ru.ftl"),
+        ("locales/ru.ftl", "locales"),
+        ("a/b", "a/b/c.txt"),
+    ] {
+        let mod_conflict = module_with_companions_json(
+            "conflict-mod",
+            "extractor",
+            "libmain.so",
+            main_so,
+            &[
+                companion_json("c1.bin", comp_bytes, Some(first_rel)),
+                companion_json("c2.bin", comp_bytes, Some(second_rel)),
+            ],
+        );
+        let idx = build_index_json(&format!("[{mod_conflict}]"));
+        let sig = official_sk.sign(&idx).to_bytes();
+        let tar = build_tar_entries(&[
+            ("index.json", &idx),
+            ("index.sig", &sig),
+            ("artifacts/libmain.so", main_so),
+            ("artifacts/c1.bin", comp_bytes),
+            ("artifacts/c2.bin", comp_bytes),
+        ]);
+        assert!(
+            matches!(
+                verify_adsbundle_bytes(&tar, &trust),
+                Err(BundleError::UnsafeBundlePath(_))
+            ),
+            "bytes must reject file/dir conflict '{first_rel}' vs '{second_rel}'"
+        );
+    }
 }

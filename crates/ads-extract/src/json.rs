@@ -139,6 +139,7 @@ impl FormatExtractor for JsonExtractor {
             return Ok(ExtractOutcome::Completed {
                 estimated: false,
                 encoding: Some(encoding.name().to_owned()),
+                detected_format: None,
             });
         }
 
@@ -352,6 +353,7 @@ fn extract_json(
         Ok(ExtractOutcome::Completed {
             estimated,
             encoding: Some(encoding.name().to_owned()),
+            detected_format: None,
         })
     } else {
         let mut chained = Cursor::new(head).chain(input);
@@ -373,6 +375,7 @@ fn extract_json(
         Ok(ExtractOutcome::Completed {
             estimated,
             encoding: Some(String::from("UTF-8")),
+            detected_format: None,
         })
     }
 }
@@ -1303,6 +1306,7 @@ fn extract_jsonl_random_access_fast_scan(
     Ok(ExtractOutcome::Completed {
         estimated: true,
         encoding: Some(encoding.name().to_owned()),
+        detected_format: None,
     })
 }
 
@@ -1622,6 +1626,7 @@ fn extract_jsonl_from_reader(
     Ok(ExtractOutcome::Completed {
         estimated,
         encoding: Some(encoding.name().to_owned()),
+        detected_format: None,
     })
 }
 

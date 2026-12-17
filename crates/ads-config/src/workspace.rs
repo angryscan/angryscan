@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use ads_pack::TrustStore;
 
-use crate::atomic::{read_toml_file, write_toml_atomic};
+use crate::atomic::{read_toml_file, write_atomic_bytes, write_toml_atomic};
 use crate::error::ConfigError;
 use crate::index::{
     CleanupReport, ScanIndex, ScanIndexEntry, cleanup_orphaned_temp_files, load_or_rebuild_index,
@@ -22,6 +22,10 @@ use crate::packs::{
     load_trust_config_or_default,
 };
 use crate::paths::{WorkspaceMode, WorkspacePaths, resolve_id_or_path, validate_safe_id};
+use crate::plugins::{
+    PluginStateConfig, PluginTrustConfig, validate_plugin_state_config,
+    validate_plugin_trust_config,
+};
 use crate::scan_spec::ScanSpec;
 
 /// Database-free workspace manager for configs, trust, profiles, jobs, and `scans/index.json`.
@@ -264,6 +268,80 @@ impl WorkspaceStore {
     pub fn try_load_scan_spec(&self, scan_ulid: &str) -> Result<Option<ScanSpec>, ConfigError> {
         let path = self.paths.scan_spec_file(scan_ulid)?;
         ScanSpec::try_read(&path)
+    }
+
+    /// Loads `plugins/trust.toml` or returns [`PluginTrustConfig::default`] when absent.
+    ///
+    /// Invalid TOML syntax, unknown fields, and invalid Ed25519 hex keys fail with
+    /// [`ConfigError::InvalidConfig`].
+    pub fn load_plugin_trust(&self) -> Result<PluginTrustConfig, ConfigError> {
+        let path = self.paths.plugins_trust_path();
+        match read_toml_file::<PluginTrustConfig>(&path) {
+            Ok(trust) => {
+                validate_plugin_trust_config(&trust).map_err(|err| err.with_path(&path))?;
+                Ok(trust)
+            }
+            Err(ConfigError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
+                Ok(PluginTrustConfig::default())
+            }
+            Err(ConfigError::TomlParse { message, .. }) => Err(ConfigError::InvalidConfig {
+                reason: format!("invalid {}: {message}", path.display()),
+            }),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Validates and atomically persists `plugins/trust.toml`.
+    pub fn save_plugin_trust(&self, trust: &PluginTrustConfig) -> Result<(), ConfigError> {
+        validate_plugin_trust_config(trust)?;
+        write_toml_atomic(&self.paths.plugins_trust_path(), trust)
+    }
+
+    /// Loads `plugins/state.toml` or returns [`PluginStateConfig::default`] when absent.
+    ///
+    /// Invalid TOML syntax, unknown fields, and invalid isolation/tier enum values fail with
+    /// [`ConfigError::InvalidConfig`].
+    pub fn load_plugin_state(&self) -> Result<PluginStateConfig, ConfigError> {
+        let path = self.paths.plugins_state_path();
+        match read_toml_file::<PluginStateConfig>(&path) {
+            Ok(state) => {
+                validate_plugin_state_config(&state).map_err(|err| err.with_path(&path))?;
+                Ok(state)
+            }
+            Err(ConfigError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
+                Ok(PluginStateConfig::default())
+            }
+            Err(ConfigError::TomlParse { message, .. }) => Err(ConfigError::InvalidConfig {
+                reason: format!("invalid {}: {message}", path.display()),
+            }),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Validates and atomically persists `plugins/state.toml`.
+    pub fn save_plugin_state(&self, state: &PluginStateConfig) -> Result<(), ConfigError> {
+        validate_plugin_state_config(state)?;
+        write_toml_atomic(&self.paths.plugins_state_path(), state)
+    }
+
+    /// Loads raw TOML text for `plugins/config/<id>.toml`, returning `Ok(None)` when absent.
+    pub fn load_plugin_config_raw(&self, id: &str) -> Result<Option<String>, ConfigError> {
+        let path = self.paths.plugin_config_path(id)?;
+        match fs::read_to_string(&path) {
+            Ok(content) => Ok(Some(content)),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(ConfigError::io(&path, err)),
+        }
+    }
+
+    /// Validates `id` and TOML syntax, then atomically persists raw TOML text to
+    /// `plugins/config/<id>.toml`.
+    pub fn save_plugin_config_raw(&self, id: &str, toml_content: &str) -> Result<(), ConfigError> {
+        let path = self.paths.plugin_config_path(id)?;
+        toml::from_str::<toml::Table>(toml_content).map_err(|err| ConfigError::InvalidConfig {
+            reason: format!("invalid TOML for plugin '{id}': {err}"),
+        })?;
+        write_atomic_bytes(&path, toml_content.as_bytes())
     }
 }
 

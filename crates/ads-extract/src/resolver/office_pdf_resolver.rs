@@ -35,7 +35,7 @@ use crate::zip::ZipArchive;
 use super::LocatorResolverDelegate;
 use super::verify_util::{
     CatalogRule, MAX_CONTEXT_RADIUS_CHARS, build_context_window, resolve_text_from_cell_or_node,
-    verify_utf8_span_window,
+    verify_leaf_text_with_optional_range, verify_utf8_span_window,
 };
 
 const MAX_NON_EMPTY_COL_REPEAT: u64 = 64;
@@ -259,6 +259,50 @@ pub(crate) fn resolve_ooxml_text_part(
     if let Err(e) =
         extract_ooxml_text_part_to_sink(archive, entry, quota, ctx, None, dialect, &mut sink)
     {
+        return ResolveOutcome::IoError(e.to_string());
+    }
+
+    verify_canonical_range(&sink, raw_start, raw_end, req, rule, master_key, meta)
+}
+
+/// Resolves `RTF` logical UTF-8 `[FileByteRange { start, end }]` at `depth >= 0` using
+/// the shared streaming RTF decoder (`crate::rtf::decode_rtf_stream`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_rtf_range_from_source(
+    source: &dyn RandomAccessSource,
+    raw_start: u64,
+    raw_end: u64,
+    archive_path: Option<String>,
+    ctx: &ExtractContext<'_>,
+    req: &ResolveLocatorRequest<'_>,
+    rule: CatalogRule<'_>,
+    master_key: &LedgerMasterKey,
+) -> ResolveOutcome {
+    let meta = ResolvedContextMeta {
+        format: Some(String::from("rtf")),
+        archive_path,
+        ..ResolvedContextMeta::default()
+    };
+
+    if let Some(outcome) = preflight_canonical_range(raw_start, raw_end, rule, &meta) {
+        return outcome;
+    }
+
+    let quota = match ContainerQuotaState::from_context(ctx) {
+        Ok(q) => q,
+        Err(e) => return ResolveOutcome::IoError(e.to_string()),
+    };
+
+    let radius = req.context_radius_chars.min(MAX_CONTEXT_RADIUS_CHARS);
+    let pad = (radius as u64).saturating_mul(4).saturating_add(256);
+    let mut sink = BoundedRangeSink::new(raw_start, raw_end, pad);
+
+    if let Err(e) = crate::rtf::decode_rtf_stream(
+        super::structured::SourceReader::new(source),
+        ctx,
+        &quota,
+        &mut sink,
+    ) {
         return ResolveOutcome::IoError(e.to_string());
     }
 
@@ -1180,10 +1224,70 @@ fn scan_ods_content_for_cell(
     ))
 }
 
+fn merge_pdf_leaf_meta(base: &mut ResolvedContextMeta, extra: ResolvedContextMeta) {
+    if extra.format.is_some() {
+        base.format = extra.format;
+    }
+    if extra.part_path.is_some() {
+        base.part_path = extra.part_path;
+    }
+    if extra.schema.is_some() {
+        base.schema = extra.schema;
+    }
+    if extra.table.is_some() {
+        base.table = extra.table;
+    }
+    if extra.row_locator.is_some() {
+        base.row_locator = extra.row_locator;
+    }
+    if extra.column_name.is_some() {
+        base.column_name = extra.column_name;
+    }
+    if extra.header_line.is_some() {
+        base.header_line = extra.header_line;
+    }
+}
+
+fn resolve_pdf_page_via_delegates(
+    source: &Arc<dyn RandomAccessSource>,
+    name_hint: Option<&str>,
+    page: u32,
+    range_opt: Option<(u64, u64)>,
+    ctx: &ExtractContext<'_>,
+    delegates: &[Arc<dyn LocatorResolverDelegate>],
+) -> Result<Option<(String, Option<ResolvedContextMeta>)>, String> {
+    // 1. Try delegate `resolve_document_page_text`.
+    for delegate in delegates {
+        match delegate.resolve_document_page_text(source, name_hint, page, ctx) {
+            Ok(Some(text)) => return Ok(Some((text, None))),
+            Ok(None) => {}
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    // 2. Fall back to v1.2 `resolve_locator_text_leaf`.
+    let leaf_segments: Vec<ads_types::LocatorSegment> = match range_opt {
+        Some((start, end)) => vec![
+            ads_types::LocatorSegment::DocumentPage { page },
+            ads_types::LocatorSegment::FileByteRange { start, end },
+        ],
+        None => vec![ads_types::LocatorSegment::DocumentPage { page }],
+    };
+    let hint = name_hint.unwrap_or("");
+    for delegate in delegates {
+        let mut src_handle = Arc::clone(source);
+        match delegate.resolve_locator_text_leaf(&mut src_handle, hint, &leaf_segments, ctx) {
+            Ok(Some(leaf)) => return Ok(Some((leaf.text, Some(leaf.metadata)))),
+            Ok(None) => {}
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    Ok(None)
+}
+
 /// Resolves `PDF` `[DocumentPage { page }]` or `[DocumentPage { page }, FileByteRange { start, end }]`.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) fn resolve_pdf_page_from_source(
-    source: Arc<dyn RandomAccessSource>,
+    source: &Arc<dyn RandomAccessSource>,
     name_hint: Option<&str>,
     page: u32,
     range_opt: Option<(u64, u64)>,
@@ -1194,102 +1298,95 @@ pub(crate) fn resolve_pdf_page_from_source(
     master_key: &LedgerMasterKey,
     delegates: &[Arc<dyn LocatorResolverDelegate>],
 ) -> ResolveOutcome {
-    let mut delegated_text: Option<String> = None;
-    for delegate in delegates {
-        match delegate.resolve_document_page_text(&source, name_hint, page, ctx) {
-            Ok(Some(text)) => {
-                delegated_text = Some(text);
-                break;
-            }
-            Ok(None) => {}
-            Err(err) => return ResolveOutcome::IoError(err.to_string()),
-        }
-    }
+    // 1. Try built-in pure-Rust PDF page extractor first.
+    let mut input = ExtractInput::from_random_access(Arc::clone(source));
+    let builtin_res = extract_pdf_page_text(&mut input, ctx, page);
 
-    let page_text = if let Some(text) = delegated_text {
-        text
-    } else {
-        let mut input = ExtractInput::from_random_access(source);
-        match extract_pdf_page_text(&mut input, ctx, page) {
-            Ok(Some(text)) => text,
-            Ok(None) => {
-                return ResolveOutcome::Resolved(ResolvedLocatorSpan {
-                    matched_value: Zeroizing::new(String::new()),
-                    status: SpanVerifyStatus::NotAMatch,
-                    context_window: Zeroizing::new(String::new()),
-                    match_range_in_window: 0..0,
-                    metadata: ResolvedContextMeta {
-                        format: Some(String::from("pdf")),
-                        part_path: Some(format!("page/{page}")),
-                        archive_path,
-                        ..ResolvedContextMeta::default()
-                    },
-                });
-            }
-            Err(PdfFail::Escalate(reason)) => {
-                return ResolveOutcome::IoError(format!(
-                    "PDF unsupported in fast resolver: {reason:?}"
-                ));
-            }
-            Err(PdfFail::Hard(err)) => return ResolveOutcome::IoError(err.to_string()),
-        }
-    };
-
-    let meta = ResolvedContextMeta {
+    let mut leaf_meta = ResolvedContextMeta {
         format: Some(String::from("pdf")),
         part_path: Some(format!("page/{page}")),
         archive_path,
         ..ResolvedContextMeta::default()
     };
 
-    if let Some((raw_start, raw_end)) = range_opt {
-        let len_u64 = page_text.len() as u64;
-        let max_match = rule.max_match_bytes() as u64;
-        if raw_start > raw_end || raw_end > len_u64 || (raw_end - raw_start) > max_match {
-            return ResolveOutcome::Resolved(ResolvedLocatorSpan {
-                matched_value: Zeroizing::new(String::new()),
-                status: SpanVerifyStatus::NotAMatch,
-                context_window: Zeroizing::new(String::new()),
-                match_range_in_window: 0..0,
-                metadata: meta,
-            });
+    match builtin_res {
+        Ok(Some(text)) => {
+            let primary = verify_leaf_text_with_optional_range(
+                &text,
+                range_opt,
+                false,
+                req,
+                rule,
+                master_key,
+                leaf_meta.clone(),
+            );
+            if matches!(
+                &primary,
+                ResolveOutcome::Resolved(span) if span.status == SpanVerifyStatus::Verified
+            ) || delegates.is_empty()
+            {
+                return primary;
+            }
+            // Built-in PDF text did not verify (e.g. scan ran with PDFium-first or escalated
+            // on another page); try delegates and prefer a verified delegate span.
+            if let Ok(Some((delegate_text, opt_meta))) =
+                resolve_pdf_page_via_delegates(source, name_hint, page, range_opt, ctx, delegates)
+            {
+                let mut delegate_meta = leaf_meta;
+                if let Some(m) = opt_meta {
+                    merge_pdf_leaf_meta(&mut delegate_meta, m);
+                }
+                let fallback = verify_leaf_text_with_optional_range(
+                    &delegate_text,
+                    range_opt,
+                    false,
+                    req,
+                    rule,
+                    master_key,
+                    delegate_meta,
+                );
+                if matches!(
+                    &fallback,
+                    ResolveOutcome::Resolved(span) if span.status == SpanVerifyStatus::Verified
+                ) {
+                    return fallback;
+                }
+            }
+            primary
         }
-        let s = usize::try_from(raw_start).unwrap_or(0);
-        let e = usize::try_from(raw_end).unwrap_or(0);
-        if !page_text.is_char_boundary(s) || !page_text.is_char_boundary(e) {
-            return ResolveOutcome::Resolved(ResolvedLocatorSpan {
-                matched_value: Zeroizing::new(String::new()),
-                status: SpanVerifyStatus::NotAMatch,
-                context_window: Zeroizing::new(String::new()),
-                match_range_in_window: 0..0,
-                metadata: meta,
-            });
+        other => {
+            if matches!(other, Err(PdfFail::Hard(ExtractError::Cancelled))) {
+                return ResolveOutcome::IoError(ExtractError::Cancelled.to_string());
+            }
+            let plugin_res = match resolve_pdf_page_via_delegates(
+                source, name_hint, page, range_opt, ctx, delegates,
+            ) {
+                Ok(res) => res,
+                Err(err) => return ResolveOutcome::IoError(err),
+            };
+            if let Some((text, opt_meta)) = plugin_res {
+                if let Some(m) = opt_meta {
+                    merge_pdf_leaf_meta(&mut leaf_meta, m);
+                }
+                verify_leaf_text_with_optional_range(
+                    &text, range_opt, false, req, rule, master_key, leaf_meta,
+                )
+            } else {
+                match other {
+                    Ok(None) => ResolveOutcome::Resolved(ResolvedLocatorSpan {
+                        matched_value: Zeroizing::new(String::new()),
+                        status: SpanVerifyStatus::NotAMatch,
+                        context_window: Zeroizing::new(String::new()),
+                        match_range_in_window: 0..0,
+                        metadata: leaf_meta,
+                    }),
+                    Err(PdfFail::Escalate(reason)) => ResolveOutcome::IoError(format!(
+                        "PDF unsupported in fast resolver: {reason:?}"
+                    )),
+                    Err(PdfFail::Hard(err)) => ResolveOutcome::IoError(err.to_string()),
+                    Ok(Some(_)) => unreachable!(),
+                }
+            }
         }
-        let status = match verify_utf8_span_window(
-            &page_text,
-            s..e,
-            true,
-            true,
-            rule,
-            req.custom_validator,
-            master_key,
-            req.expected_value_hmac,
-        ) {
-            Ok(st) => st,
-            Err(err) => return *err,
-        };
-        let matched_value = Zeroizing::new(String::from(&page_text[s..e]));
-        let radius = req.context_radius_chars.min(MAX_CONTEXT_RADIUS_CHARS);
-        let (context_window, match_range_in_window) =
-            build_context_window(&page_text, s..e, radius);
-        return ResolveOutcome::Resolved(ResolvedLocatorSpan {
-            matched_value,
-            status,
-            context_window,
-            match_range_in_window,
-            metadata: meta,
-        });
     }
-
-    resolve_text_from_cell_or_node(&page_text, false, req, rule, master_key, meta)
 }

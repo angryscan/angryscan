@@ -2022,6 +2022,7 @@ fn utf16le_and_utf16be_json_and_jsonl_probe_extract_and_fast_scan() {
                 ExtractOutcome::Completed {
                     estimated: false,
                     encoding: Some(ref enc),
+                    ..
                 } if enc.eq_ignore_ascii_case(expected_enc)
             ),
             "unexpected outcome for {expected_enc} bom={with_bom}: {outcome:?}"
@@ -2050,6 +2051,7 @@ fn utf16le_and_utf16be_json_and_jsonl_probe_extract_and_fast_scan() {
             ExtractOutcome::Completed {
                 estimated: false,
                 encoding: Some(ref enc),
+                ..
             } if enc.eq_ignore_ascii_case(expected_enc)
         ));
         let (emails, passes, _, _) = scan_records_for_email_and_password(&sink.records);
@@ -2095,6 +2097,7 @@ fn utf16le_and_utf16be_json_and_jsonl_probe_extract_and_fast_scan() {
             ExtractOutcome::Completed {
                 estimated: false,
                 encoding: Some(ref enc),
+                ..
             } if enc.eq_ignore_ascii_case(expected_enc)
         ));
         assert_eq!(sink.records.len(), 80);
@@ -2130,6 +2133,7 @@ fn utf16le_and_utf16be_json_and_jsonl_probe_extract_and_fast_scan() {
             ExtractOutcome::Completed {
                 estimated: true,
                 encoding: Some(ref enc),
+                ..
             } if enc.eq_ignore_ascii_case(expected_enc)
         ));
         assert_ne!(sink.records.len(), 0);

@@ -18,54 +18,41 @@ use crate::archive::{
 use crate::context::ExtractContext;
 use crate::contracts::{ChildStreamData, ExtractError, FormatExtractor, ProbeMatch};
 use crate::csv::CsvExtractor;
+use crate::email::{
+    extract_eml_header_value, extract_eml_part_by_name, extract_mbox_message_by_name, is_eml_magic,
+    is_mbox_magic,
+};
 use crate::html::HtmlExtractor;
 use crate::json::JsonExtractor;
 use crate::office::{find_zip_entry, has_xml_ext, is_supported_zip_entry, is_zip_magic};
 use crate::ooxml::{OoxmlPartDialect, classify_xlsx_aux_part};
 use crate::pdf::{PdfFail, extract_pdf_embedded_file};
+use crate::rtf::is_rtf_magic;
+use crate::sevenz::{extract_7z_entry_by_name, is_7z_magic};
 use crate::source::{ExtractInput, PROBE_HEAD_MAX_BYTES, ProbeInfo, RandomAccessSource};
 use crate::xml::XmlExtractor;
 use crate::yaml::YamlExtractor;
 use crate::zip::ZipArchive;
 
-use super::LocatorResolverDelegate;
 use super::csv_resolver::{CsvTarget, resolve_csv_from_source};
 use super::office_pdf_resolver::{
     resolve_odf_part_range, resolve_ods_cell, resolve_ooxml_text_part,
-    resolve_pdf_page_from_source, resolve_xlsx_aux_part, resolve_xlsx_cell,
+    resolve_pdf_page_from_source, resolve_rtf_range_from_source, resolve_xlsx_aux_part,
+    resolve_xlsx_cell,
 };
 use super::structured::{
     SourceReader, resolve_html_file_range_from_source, resolve_html_structured_from_source,
     resolve_json_from_source, resolve_jsonl_from_source, resolve_xml_from_source,
     resolve_yaml_from_source,
 };
-use super::verify_util::{CatalogRule, resolve_flat_range_from_source};
+use super::verify_util::{
+    CatalogRule, resolve_flat_range_from_source, verify_leaf_text_with_optional_range,
+};
+use super::{LocatorResolverDelegate, ResolvedPluginLeafText};
 
 pub(crate) fn validate_archive_entry_path(path: &str) -> Result<(), Box<ResolveOutcome>> {
-    if path.is_empty() || path.contains('\0') {
-        return Err(Box::new(ResolveOutcome::IoError(String::from(
-            "invalid empty or NUL archive entry path",
-        ))));
-    }
-    if path.starts_with('/') || path.starts_with('\\') {
-        return Err(Box::new(ResolveOutcome::IoError(format!(
-            "unsafe absolute archive entry path rejected: {path}"
-        ))));
-    }
-    let bytes = path.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        return Err(Box::new(ResolveOutcome::IoError(format!(
-            "unsafe drive-prefixed archive entry path rejected: {path}"
-        ))));
-    }
-    for part in path.split(['/', '\\']) {
-        if part == ".." {
-            return Err(Box::new(ResolveOutcome::IoError(format!(
-                "unsafe path traversal archive entry rejected: {path}"
-            ))));
-        }
-    }
-    Ok(())
+    crate::archive::validate_safe_archive_entry_path(path)
+        .map_err(|msg| Box::new(ResolveOutcome::IoError(msg)))
 }
 
 fn read_probe_head_tail(
@@ -197,7 +184,7 @@ fn try_delegates_archive_entry(
 }
 
 fn advance_to_child_entry(
-    child: Arc<dyn RandomAccessSource>,
+    child: &Arc<dyn RandomAccessSource>,
     entry_path: &str,
     segments: &[LocatorSegment],
     mut archive_chain: Vec<String>,
@@ -217,7 +204,7 @@ fn advance_to_child_entry(
 }
 
 pub(crate) fn resolve_segments_recursive(
-    source: Arc<dyn RandomAccessSource>,
+    source: &Arc<dyn RandomAccessSource>,
     name_hint: Option<&str>,
     segments: &[LocatorSegment],
     archive_chain: Vec<String>,
@@ -235,7 +222,7 @@ pub(crate) fn resolve_segments_recursive(
     let archive_path = (!archive_chain.is_empty()).then(|| archive_chain.join("/"));
     for delegate in env.delegates {
         if let Some(outcome) = delegate.resolve_custom(
-            &source,
+            source,
             name_hint,
             segments,
             archive_path.as_deref(),
@@ -250,7 +237,7 @@ pub(crate) fn resolve_segments_recursive(
 
     if let Some(LocatorSegment::ArchiveEntry { path }) = segments.first() {
         return resolve_archive_entry_step(
-            &source,
+            source,
             name_hint,
             path,
             segments,
@@ -335,10 +322,33 @@ fn resolve_archive_entry_step(
             extract_zstd_child(&**source, entry_path, &quota, ctx)
         } else if head.len() >= 4 && head.starts_with(b"BZh") && (b'1'..=b'9').contains(&head[3]) {
             extract_bzip2_child(&**source, entry_path, &quota, ctx)
+        } else if is_7z_magic(&head) || ext_lower(name_hint).as_deref() == Some("7z") {
+            match extract_7z_entry_by_name(source, entry_path, &quota, ctx) {
+                Ok(child) => Ok(child),
+                Err(e) => {
+                    if !matches!(e, ExtractError::Cancelled | ExtractError::Quota(_))
+                        && let Some(delegated) = try_delegates_archive_entry(
+                            env.delegates,
+                            source,
+                            name_hint,
+                            entry_path,
+                            ctx,
+                        )
+                    {
+                        delegated
+                    } else {
+                        Err(e)
+                    }
+                }
+            }
         } else if (head.len() >= 262 && &head[257..262] == b"ustar")
             || ext_lower(name_hint).as_deref() == Some("tar")
         {
             extract_tar_child(&**source, entry_path, &quota, ctx)
+        } else if is_mbox_magic(&head) || ext_lower(name_hint).as_deref() == Some("mbox") {
+            extract_mbox_message_by_name(&**source, entry_path, &quota, ctx)
+        } else if is_eml_magic(&head) || ext_lower(name_hint).as_deref() == Some("eml") {
+            extract_eml_part_by_name(&**source, entry_path, &quota, ctx)
         } else if let Some(delegated) =
             try_delegates_archive_entry(env.delegates, source, name_hint, entry_path, ctx)
         {
@@ -353,7 +363,7 @@ fn resolve_archive_entry_step(
         Err(e) => return ResolveOutcome::IoError(e.to_string()),
     };
 
-    advance_to_child_entry(child, entry_path, segments, archive_chain, ctx, env)
+    advance_to_child_entry(&child, entry_path, segments, archive_chain, ctx, env)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -525,9 +535,14 @@ fn resolve_zip_or_office_step(
                     try_delegates_archive_entry(env.delegates, source, name_hint, entry_path, ctx)
             {
                 return match delegated {
-                    Ok(child) => {
-                        advance_to_child_entry(child, entry_path, segments, archive_chain, ctx, env)
-                    }
+                    Ok(child) => advance_to_child_entry(
+                        &child,
+                        entry_path,
+                        segments,
+                        archive_chain,
+                        ctx,
+                        env,
+                    ),
                     Err(d_err) => ResolveOutcome::IoError(d_err.to_string()),
                 };
             }
@@ -632,7 +647,7 @@ fn unwrap_zip_entry_and_recurse(
         ));
     };
 
-    advance_to_child_entry(child_source, entry_path, segments, archive_chain, ctx, env)
+    advance_to_child_entry(&child_source, entry_path, segments, archive_chain, ctx, env)
 }
 
 fn extract_gzip_child(
@@ -804,8 +819,9 @@ fn extract_tar_child(
     )))
 }
 
+#[allow(clippy::too_many_lines)]
 fn resolve_leaf_segments(
-    source: Arc<dyn RandomAccessSource>,
+    source: &Arc<dyn RandomAccessSource>,
     name_hint: Option<&str>,
     segments: &[LocatorSegment],
     archive_path: Option<String>,
@@ -817,38 +833,70 @@ fn resolve_leaf_segments(
     let rule = env.rule;
     let master_key = env.master_key;
     match segments {
-        [LocatorSegment::DocumentPage { page }] => resolve_pdf_page_from_source(
-            source,
-            name_hint,
-            *page,
-            None,
-            archive_path,
-            ctx,
-            req,
-            rule,
-            master_key,
-            env.delegates,
-        ),
+        [LocatorSegment::DocumentPage { page }] => {
+            if source_has_pdf_magic(&**source) {
+                resolve_pdf_page_from_source(
+                    source,
+                    name_hint,
+                    *page,
+                    None,
+                    archive_path,
+                    ctx,
+                    req,
+                    rule,
+                    master_key,
+                    env.delegates,
+                )
+            } else {
+                try_resolve_leaf_via_delegates(
+                    source,
+                    name_hint,
+                    segments,
+                    None,
+                    false,
+                    archive_path,
+                    ctx,
+                    env,
+                )
+                .unwrap_or(ResolveOutcome::UnsupportedLocator)
+            }
+        }
         [
             LocatorSegment::DocumentPage { page },
             LocatorSegment::FileByteRange { start, end },
-        ] => resolve_pdf_page_from_source(
-            source,
-            name_hint,
-            *page,
-            Some((*start, *end)),
-            archive_path,
-            ctx,
-            req,
-            rule,
-            master_key,
-            env.delegates,
-        ),
+        ] => {
+            if source_has_pdf_magic(&**source) {
+                resolve_pdf_page_from_source(
+                    source,
+                    name_hint,
+                    *page,
+                    Some((*start, *end)),
+                    archive_path,
+                    ctx,
+                    req,
+                    rule,
+                    master_key,
+                    env.delegates,
+                )
+            } else {
+                try_resolve_leaf_via_delegates(
+                    source,
+                    name_hint,
+                    segments,
+                    Some((*start, *end)),
+                    false,
+                    archive_path,
+                    ctx,
+                    env,
+                )
+                .unwrap_or(ResolveOutcome::UnsupportedLocator)
+            }
+        }
         [
             LocatorSegment::SpreadsheetCell { sheet, row, col },
             LocatorSegment::FileByteRange { start, end },
         ] if sheet == "csv" => resolve_csv_from_source(
-            &*source,
+            &**source,
             CsvTarget {
                 cell: Some((*row, *col)),
                 raw_start: *start,
@@ -856,15 +904,30 @@ fn resolve_leaf_segments(
             },
             name_hint,
             archive_path,
+            None,
             req,
             rule,
             master_key,
         ),
         [
+            LocatorSegment::SpreadsheetCell { .. },
+            LocatorSegment::FileByteRange { start, end },
+        ] => try_resolve_leaf_via_delegates(
+            source,
+            name_hint,
+            segments,
+            Some((*start, *end)),
+            true,
+            archive_path,
+            ctx,
+            env,
+        )
+        .unwrap_or(ResolveOutcome::UnsupportedLocator),
+        [
             LocatorSegment::FileByteRange { start, end },
             LocatorSegment::JsonPath { path },
         ] => resolve_jsonl_from_source(
-            &*source,
+            &**source,
             *start..*end,
             path,
             archive_path,
@@ -875,9 +938,9 @@ fn resolve_leaf_segments(
         [
             LocatorSegment::JsonPath { path },
             LocatorSegment::FileByteRange { .. },
-        ] => resolve_xml_from_source(&*source, path, archive_path, req, rule, master_key),
+        ] => resolve_xml_from_source(&**source, path, archive_path, req, rule, master_key),
         [LocatorSegment::JsonPath { path }] => resolve_json_path_leaf(
-            &*source,
+            &**source,
             name_hint,
             ext.as_deref(),
             path,
@@ -887,8 +950,22 @@ fn resolve_leaf_segments(
             master_key,
         ),
         [LocatorSegment::SpreadsheetCell { sheet, row, col }] => {
+            if !env.delegates.is_empty()
+                && let Some(outcome) = try_resolve_leaf_via_delegates(
+                    source,
+                    name_hint,
+                    segments,
+                    None,
+                    true,
+                    archive_path.clone(),
+                    ctx,
+                    env,
+                )
+            {
+                return outcome;
+            }
             resolve_html_structured_from_source(
-                &*source,
+                &**source,
                 Some((sheet, *row, *col)),
                 None,
                 archive_path,
@@ -897,8 +974,67 @@ fn resolve_leaf_segments(
                 master_key,
             )
         }
+        [
+            LocatorSegment::DbRecord {
+                schema,
+                table,
+                row_locator,
+                column,
+                byte_range,
+            },
+        ] if schema.as_deref() == Some("eml") && table == "headers" => {
+            let quota = match ContainerQuotaState::from_context(ctx) {
+                Ok(q) => q,
+                Err(e) => return ResolveOutcome::IoError(e.to_string()),
+            };
+            let header_val = match extract_eml_header_value(&**source, column, &quota, ctx) {
+                Ok(Some(v)) => v,
+                Ok(None) => String::new(),
+                Err(e) => return ResolveOutcome::IoError(e.to_string()),
+            };
+            let meta = ResolvedContextMeta {
+                format: Some(String::from("eml")),
+                schema: schema.clone(),
+                table: Some(table.clone()),
+                row_locator: Some(row_locator.clone()),
+                column_name: Some(column.clone()),
+                archive_path,
+                ..ResolvedContextMeta::default()
+            };
+            verify_leaf_text_with_optional_range(
+                &header_val,
+                *byte_range,
+                true,
+                req,
+                rule,
+                master_key,
+                meta,
+            )
+        }
+        [LocatorSegment::DbRecord { byte_range, .. }] => try_resolve_leaf_via_delegates(
+            source,
+            name_hint,
+            segments,
+            *byte_range,
+            true,
+            archive_path,
+            ctx,
+            env,
+        )
+        .unwrap_or(ResolveOutcome::UnsupportedLocator),
+        [LocatorSegment::DbCell { .. }] => try_resolve_leaf_via_delegates(
+            source,
+            name_hint,
+            segments,
+            None,
+            true,
+            archive_path,
+            ctx,
+            env,
+        )
+        .unwrap_or(ResolveOutcome::UnsupportedLocator),
         [LocatorSegment::FileByteRange { start, end }] => resolve_leaf_file_byte_range(
-            &*source,
+            &**source,
             name_hint,
             ext.as_deref(),
             *start,
@@ -913,7 +1049,111 @@ fn resolve_leaf_segments(
     }
 }
 
+fn source_has_pdf_magic(source: &dyn RandomAccessSource) -> bool {
+    if source.len() < 5 {
+        return false;
+    }
+    let mut head = [0u8; 5];
+    source.read_exact_at(0, &mut head).is_ok() && &head == b"%PDF-"
+}
+
 #[allow(clippy::too_many_arguments)]
+fn try_resolve_leaf_via_delegates(
+    source: &Arc<dyn RandomAccessSource>,
+    name_hint: Option<&str>,
+    segments: &[LocatorSegment],
+    byte_range: Option<(u64, u64)>,
+    is_cell: bool,
+    archive_path: Option<String>,
+    ctx: &ExtractContext<'_>,
+    env: ResolveEnv<'_>,
+) -> Option<ResolveOutcome> {
+    let hint = name_hint.unwrap_or("");
+    for delegate in env.delegates {
+        let mut src_handle = Arc::clone(source);
+        match delegate.resolve_locator_text_leaf(&mut src_handle, hint, segments, ctx) {
+            Ok(Some(ResolvedPluginLeafText { text, mut metadata })) => {
+                if metadata.archive_path.is_none() {
+                    metadata.archive_path = archive_path;
+                }
+                enrich_leaf_meta_from_segments(&mut metadata, segments);
+                return Some(verify_leaf_text_with_optional_range(
+                    &text,
+                    byte_range,
+                    is_cell,
+                    env.req,
+                    env.rule,
+                    env.master_key,
+                    metadata,
+                ));
+            }
+            Ok(None) => {}
+            Err(err) => return Some(ResolveOutcome::IoError(err.to_string())),
+        }
+    }
+    None
+}
+
+fn enrich_leaf_meta_from_segments(meta: &mut ResolvedContextMeta, segments: &[LocatorSegment]) {
+    for seg in segments {
+        match seg {
+            LocatorSegment::DbRecord {
+                schema,
+                table,
+                row_locator,
+                column,
+                ..
+            } => {
+                if meta.schema.is_none() {
+                    meta.schema.clone_from(schema);
+                }
+                if meta.table.is_none() {
+                    meta.table = Some(table.clone());
+                }
+                if meta.row_locator.is_none() {
+                    meta.row_locator = Some(row_locator.clone());
+                }
+                if meta.column_name.is_none() {
+                    meta.column_name = Some(column.clone());
+                }
+            }
+            LocatorSegment::DbCell { table, column, .. } => {
+                if meta.table.is_none() {
+                    meta.table = Some(table.clone());
+                }
+                if meta.column_name.is_none() {
+                    meta.column_name = Some(column.clone());
+                }
+            }
+            LocatorSegment::SpreadsheetCell { sheet, row, col } => {
+                if meta.sheet_name.is_none() {
+                    meta.sheet_name = Some(sheet.clone());
+                }
+                if meta.row.is_none() {
+                    meta.row = Some(*row);
+                }
+                if meta.col.is_none() {
+                    meta.col = Some(*col);
+                }
+            }
+            LocatorSegment::DocumentPage { page } if meta.part_path.is_none() => {
+                meta.part_path = Some(format!("page/{page}"));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn source_has_rtf_magic(source: &dyn RandomAccessSource) -> bool {
+    let head_len = usize::try_from(source.len().min(64)).unwrap_or(64);
+    if head_len < 5 {
+        return false;
+    }
+    let mut head = [0u8; 64];
+    source.read_exact_at(0, &mut head[..head_len]).is_ok() && is_rtf_magic(&head[..head_len])
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn resolve_leaf_file_byte_range(
     source: &dyn RandomAccessSource,
     name_hint: Option<&str>,
@@ -926,6 +1166,18 @@ fn resolve_leaf_file_byte_range(
     rule: CatalogRule<'_>,
     master_key: &LedgerMasterKey,
 ) -> ResolveOutcome {
+    if ext == Some("rtf") {
+        return resolve_rtf_range_from_source(
+            source,
+            start,
+            end,
+            archive_path,
+            ctx,
+            req,
+            rule,
+            master_key,
+        );
+    }
     if matches!(ext, Some("csv" | "tsv" | "tab")) {
         return resolve_csv_from_source(
             source,
@@ -936,12 +1188,25 @@ fn resolve_leaf_file_byte_range(
             },
             name_hint,
             archive_path,
+            Some(ctx),
             req,
             rule,
             master_key,
         );
     }
     if matches!(ext, Some("html" | "htm" | "xhtml")) {
+        if source_has_rtf_magic(source) {
+            return resolve_rtf_range_from_source(
+                source,
+                start,
+                end,
+                archive_path,
+                ctx,
+                req,
+                rule,
+                master_key,
+            );
+        }
         return resolve_html_file_range_from_source(
             source,
             start,
@@ -957,6 +1222,18 @@ fn resolve_leaf_file_byte_range(
             Ok(res) => res,
             Err(e) => return ResolveOutcome::IoError(e.to_string()),
         };
+        if is_rtf_magic(&head) {
+            return resolve_rtf_range_from_source(
+                source,
+                start,
+                end,
+                archive_path,
+                ctx,
+                req,
+                rule,
+                master_key,
+            );
+        }
         let mut probe = ProbeInfo::new(&head).with_total_len(total_len);
         if let Some(n) = name_hint {
             probe = probe.with_file_name(n);
@@ -974,6 +1251,7 @@ fn resolve_leaf_file_byte_range(
                 },
                 name_hint,
                 archive_path,
+                Some(ctx),
                 req,
                 rule,
                 master_key,
@@ -1001,6 +1279,18 @@ fn resolve_leaf_file_byte_range(
                 archive_path,
                 ..ResolvedContextMeta::default()
             },
+        );
+    }
+    if source_has_rtf_magic(source) {
+        return resolve_rtf_range_from_source(
+            source,
+            start,
+            end,
+            archive_path,
+            ctx,
+            req,
+            rule,
+            master_key,
         );
     }
     ResolveOutcome::UnsupportedLocator
@@ -1079,7 +1369,9 @@ mod tests {
 
     use ads_mask::MaskConfig;
     use ads_mem::{MemoryGovernor, MemoryPlan, MemoryProfile, PoolCapacities};
-    use ads_reveal::{InMemoryDetectorCatalog, UserSigBoundary, UserSignatureSpec};
+    use ads_reveal::{
+        InMemoryDetectorCatalog, SpanVerifyStatus, UserSigBoundary, UserSignatureSpec,
+    };
     use ads_types::{Hmac256, Locator};
 
     #[test]
@@ -1185,7 +1477,7 @@ mod tests {
         );
         let pdf_bytes: Arc<dyn RandomAccessSource> = Arc::new(pdf);
         let outcome = resolve_segments_recursive(
-            pdf_bytes,
+            &pdf_bytes,
             Some("doc.pdf"),
             &loc.segments,
             Vec::new(),
@@ -1199,5 +1491,120 @@ mod tests {
         assert_eq!(delegate.calls.load(Ordering::SeqCst), 1);
         assert_eq!(delegate.observed_active.load(Ordering::SeqCst), 1);
         assert_eq!(governor.admission_stats().active, 0);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn sevenz_reveal_falls_back_to_delegate_on_non_quota_error() {
+        struct SevenzFallbackDelegate {
+            calls: AtomicUsize,
+        }
+
+        impl LocatorResolverDelegate for SevenzFallbackDelegate {
+            fn delegate_name(&self) -> &'static str {
+                "sevenz-fallback-delegate"
+            }
+
+            fn resolve_archive_entry(
+                &self,
+                _source: &Arc<dyn RandomAccessSource>,
+                _name_hint: Option<&str>,
+                entry_path: &str,
+                _ctx: &ExtractContext<'_>,
+            ) -> Result<Option<Arc<dyn RandomAccessSource>>, ExtractError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if entry_path == "inner.txt" {
+                    Ok(Some(Arc::new(b"SECRET-7Z-FALLBACK".to_vec())))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+
+        let plan = MemoryPlan {
+            profile: MemoryProfile::Balanced,
+            host_ram_bytes: 16 * 1024 * 1024,
+            cgroup_v2_max_bytes: None,
+            effective_ceiling_bytes: 16 * 1024 * 1024,
+            total_budget_bytes: 8 * 1024 * 1024,
+            pools: PoolCapacities {
+                compute_scratch: 1024 * 1024,
+                chunk_slab_arena: 2 * 1024 * 1024,
+                container_state: 4 * 1024 * 1024,
+                findings_stream: 1024 * 1024,
+            },
+            io_threads: 1,
+            cpu_threads: 1,
+            container_admission_slots: 2,
+        };
+        let governor = Arc::new(MemoryGovernor::from_plan(plan));
+        let ctx = ExtractContext::new(governor);
+
+        let sig = UserSignatureSpec {
+            key: String::from("user.sig.sevenz"),
+            literal: String::from("SECRET-7Z-FALLBACK"),
+            boundary_mode: UserSigBoundary::Substring,
+            case_insensitive: false,
+            mask_default: MaskConfig::redact_label(),
+        };
+        let mut catalog = InMemoryDetectorCatalog::new();
+        catalog.insert_user_signature(sig.clone());
+        let key = LedgerMasterKey::from_bytes([0x55u8; 32]);
+        let expected_hmac = key.compute_value_hmac(
+            &sig.key,
+            ads_types::NORMALIZER_VERSION_V1,
+            sig.normalizer().normalize(&sig.literal).as_bytes(),
+        );
+
+        let loc = Locator::new(
+            "file:///archive.7z",
+            vec![
+                LocatorSegment::ArchiveEntry {
+                    path: String::from("inner.txt"),
+                },
+                LocatorSegment::FileByteRange { start: 0, end: 18 },
+            ],
+        );
+        let req = ResolveLocatorRequest::new(
+            Path::new("archive.7z"),
+            &loc,
+            &sig.key,
+            *key.key_id(),
+            expected_hmac,
+        );
+
+        let delegate = Arc::new(SevenzFallbackDelegate {
+            calls: AtomicUsize::new(0),
+        });
+        let delegates: Vec<Arc<dyn LocatorResolverDelegate>> =
+            vec![Arc::clone(&delegate) as Arc<dyn LocatorResolverDelegate>];
+        let env = ResolveEnv {
+            req: &req,
+            rule: CatalogRule::UserSignature(&sig),
+            master_key: &key,
+            delegates: &delegates,
+            catalog: &catalog,
+            keys: &key,
+        };
+
+        // 7z magic header with corrupt/unsupported body so built-in `extract_7z_entry_by_name` fails.
+        let fake_7z: Arc<dyn RandomAccessSource> =
+            Arc::new(b"7z\xBC\xAF\x27\x1C\x00\x04corrupt-7z-body".to_vec());
+        let outcome = resolve_segments_recursive(
+            &fake_7z,
+            Some("archive.7z"),
+            &loc.segments,
+            Vec::new(),
+            &ctx,
+            env,
+        );
+        match outcome {
+            ResolveOutcome::Resolved(span) => {
+                assert_eq!(span.status, SpanVerifyStatus::Verified);
+                assert_eq!(span.matched_value.as_str(), "SECRET-7Z-FALLBACK");
+            }
+            other => panic!("expected Verified span via 7z delegate fallback, got: {other:?}"),
+        }
+        assert_eq!(delegate.calls.load(Ordering::SeqCst), 1);
     }
 }

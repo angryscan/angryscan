@@ -39,6 +39,10 @@ pub enum AppError {
     #[error(transparent)]
     Plugin(#[from] ads_plugin::PluginError),
 
+    /// Plugin bundle verification, signature, or digest error.
+    #[error(transparent)]
+    Bundle(#[from] ads_plugin::BundleError),
+
     /// Post-scan or streaming export error.
     #[error(transparent)]
     Export(#[from] ads_export::ExportError),
@@ -69,6 +73,13 @@ pub enum AppError {
     #[error("connection '{id}' not found")]
     ConnectionNotFound {
         /// Requested connection identifier.
+        id: String,
+    },
+
+    /// Requested plugin module is not installed in the workspace.
+    #[error("plugin '{id}' is not installed")]
+    PluginNotFound {
+        /// Requested plugin identifier.
         id: String,
     },
 

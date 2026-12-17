@@ -193,6 +193,13 @@ pub struct StartScanOptions {
     pub attempt_observer: Option<Arc<dyn AttemptObserver + Send + Sync>>,
     /// Optional JSONL path for O(1)-RAM per-object telemetry (no `error_message` or raw PII).
     pub object_telemetry_path: Option<PathBuf>,
+    /// Optional post-scan export format executed automatically upon `ScanLifecycleState::Completed`
+    /// when `export_out` is also specified.
+    pub export_format: Option<String>,
+    /// Optional post-scan export file path executed automatically upon `ScanLifecycleState::Completed`.
+    pub export_out: Option<PathBuf>,
+    /// Whether automatic post-scan export includes 64-character hex `value_hmac` (default `false`).
+    pub export_include_value_hmac: bool,
 }
 
 impl Default for StartScanOptions {
@@ -218,6 +225,9 @@ impl Default for StartScanOptions {
             extractor_registry: None,
             attempt_observer: None,
             object_telemetry_path: None,
+            export_format: None,
+            export_out: None,
+            export_include_value_hmac: false,
         }
     }
 }
@@ -251,6 +261,9 @@ impl fmt::Debug for StartScanOptions {
             .field("has_extractor_registry", &self.extractor_registry.is_some())
             .field("has_attempt_observer", &self.attempt_observer.is_some())
             .field("object_telemetry_path", &self.object_telemetry_path)
+            .field("export_format", &self.export_format)
+            .field("export_out", &self.export_out)
+            .field("export_include_value_hmac", &self.export_include_value_hmac)
             .finish()
     }
 }
@@ -289,6 +302,13 @@ pub struct ResumeScanOptions {
     pub attempt_observer: Option<Arc<dyn AttemptObserver + Send + Sync>>,
     /// Optional JSONL path for O(1)-RAM per-object telemetry (no `error_message` or raw PII).
     pub object_telemetry_path: Option<PathBuf>,
+    /// Optional post-scan export format executed automatically upon `ScanLifecycleState::Completed`
+    /// when `export_out` is also specified.
+    pub export_format: Option<String>,
+    /// Optional post-scan export file path executed automatically upon `ScanLifecycleState::Completed`.
+    pub export_out: Option<PathBuf>,
+    /// Whether automatic post-scan export includes 64-character hex `value_hmac` (default `false`).
+    pub export_include_value_hmac: bool,
 }
 
 impl Default for ResumeScanOptions {
@@ -310,6 +330,9 @@ impl Default for ResumeScanOptions {
             extractor_registry: None,
             attempt_observer: None,
             object_telemetry_path: None,
+            export_format: None,
+            export_out: None,
+            export_include_value_hmac: false,
         }
     }
 }
@@ -336,6 +359,9 @@ impl fmt::Debug for ResumeScanOptions {
             .field("has_extractor_registry", &self.extractor_registry.is_some())
             .field("has_attempt_observer", &self.attempt_observer.is_some())
             .field("object_telemetry_path", &self.object_telemetry_path)
+            .field("export_format", &self.export_format)
+            .field("export_out", &self.export_out)
+            .field("export_include_value_hmac", &self.export_include_value_hmac)
             .finish()
     }
 }

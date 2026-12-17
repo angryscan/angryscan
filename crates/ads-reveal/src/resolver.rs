@@ -113,6 +113,12 @@ pub struct ResolvedContextMeta {
     pub line_number: Option<u64>,
     /// Header line associated with a tabular record.
     pub header_line: Option<String>,
+    /// Database or structured container schema/catalog name (e.g. `"main"`, `"eml"`).
+    pub schema: Option<String>,
+    /// Database or columnar table name (e.g. `"users"`, `"parquet"`).
+    pub table: Option<String>,
+    /// Row locator string preserving 64-bit / composite coordinates (e.g. `"rg=0:row=5000000000"`).
+    pub row_locator: Option<String>,
 }
 
 /// Verified live span together with its surrounding UTF-8 context window.

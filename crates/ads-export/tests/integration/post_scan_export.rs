@@ -2444,3 +2444,76 @@ fn post_scan_include_value_hmac_opt_in_across_all_5_formats() {
         assert!(findings_sheet.contains(&expected_hmac));
     }
 }
+
+#[test]
+fn stage_b_for_each_scanned_object_iterates_all_statuses() {
+    let tmp = TempDir::new().unwrap();
+    let gov = test_governor();
+    let store = ScanStore::create(tmp.path().join("scans"), make_store_config(false), gov).unwrap();
+    let scan_dir = store.scan_dir().to_path_buf();
+
+    let mut w = store.open_worker_writer(0).unwrap();
+
+    // 1. Affected
+    let f = make_card_finding(
+        1,
+        "file:///a.txt",
+        vec![LocatorSegment::FileByteRange { start: 0, end: 19 }],
+        None,
+    );
+    let mut s1 = ObjectScanSummary::new(1, "file:///a.txt", ObjectStatus::Affected);
+    s1.total_bytes = 128;
+    s1.scanned_bytes = 128;
+    s1.occurrence_count = 1;
+    s1.distinct_value_count = 1;
+    s1.format = Some(String::from("text"));
+
+    // 2. Clean
+    let mut s2 = ObjectScanSummary::new(2, "file:///clean.txt", ObjectStatus::Clean);
+    s2.total_bytes = 64;
+    s2.scanned_bytes = 64;
+    s2.format = Some(String::from("text"));
+
+    // 3. Skipped
+    let mut s3 = ObjectScanSummary::new(3, "file:///locked.7z", ObjectStatus::Skipped);
+    s3.total_bytes = 256;
+    s3.skip_reason = Some(ads_sink::SkipReason::Encrypted);
+
+    // 4. Errored
+    let mut s4 = ObjectScanSummary::new(4, "file:///broken.bin", ObjectStatus::Errored);
+    s4.total_bytes = 512;
+    s4.error_kind = Some(ads_sink::ErrorKind::CorruptFormat);
+    s4.error_message = Some(String::from("corrupt header"));
+
+    w.emit_batch(FindingBatch::new(vec![f], vec![s1, s2, s3, s4], vec![]))
+        .unwrap();
+    w.flush().unwrap();
+    drop(w);
+    store.finalize().unwrap();
+    drop(store);
+
+    let ro = ScanStore::open_readonly(&scan_dir).unwrap();
+    let mut seen = Vec::new();
+    ads_export::stage_b::for_each_scanned_object(&ro, |row, summary| {
+        seen.push((
+            row.object_id,
+            row.status,
+            row.skip_reason.clone(),
+            summary.and_then(|s| s.error_message.clone()),
+        ));
+        Ok(())
+    })
+    .unwrap();
+
+    assert_eq!(seen.len(), 4);
+    assert_eq!(seen[0].0, 1);
+    assert_eq!(seen[0].1, ObjectStatus::Affected);
+    assert_eq!(seen[1].0, 2);
+    assert_eq!(seen[1].1, ObjectStatus::Clean);
+    assert_eq!(seen[2].0, 3);
+    assert_eq!(seen[2].1, ObjectStatus::Skipped);
+    assert_eq!(seen[2].2, Some(ads_sink::SkipReason::Encrypted));
+    assert_eq!(seen[3].0, 4);
+    assert_eq!(seen[3].1, ObjectStatus::Errored);
+    assert_eq!(seen[3].3.as_deref(), Some("corrupt header"));
+}

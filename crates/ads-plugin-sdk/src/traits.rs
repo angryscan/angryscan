@@ -7,6 +7,8 @@ use std::mem::MaybeUninit;
 
 use ads_plugin::native_abi::{
     ADS_CONNECTOR_OPEN_RANDOM_ACCESS, ADS_CONNECTOR_OPEN_READ, ADS_CONNECTOR_OPEN_RECORD_STREAM,
+    ADS_EXPORT_OBJECT_STATUS_AFFECTED, ADS_EXPORT_OBJECT_STATUS_CLEAN,
+    ADS_EXPORT_OBJECT_STATUS_ERRORED, ADS_EXPORT_OBJECT_STATUS_SKIPPED,
     ADS_PROBE_MATCH_CONTAINER_SPECIALIZED, ADS_PROBE_MATCH_EXTENSION_ONLY, ADS_PROBE_MATCH_MAGIC,
     ADS_PROBE_MATCH_NONE,
 };
@@ -291,6 +293,31 @@ pub struct RecordField<'a> {
     pub locator_segments: &'a [LocatorSegment<'a>],
 }
 
+/// Borrowed v1.2 record field emitted via [`ExtractorSink::emit_record_batch_v2`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordFieldV2<'a> {
+    /// Column or field name.
+    pub name: &'a str,
+    /// UTF-8 field text.
+    pub value: &'a str,
+    /// Relative locator segments for this field.
+    pub locator_segments: &'a [LocatorSegment<'a>],
+    /// Optional reverse UTF-8-to-raw offset map for `value`.
+    pub offset_map: Option<&'a OffsetMap>,
+}
+
+impl<'a> RecordFieldV2<'a> {
+    /// Projects this v1.2 DTO to the v1.1 [`RecordField`] view.
+    #[must_use]
+    pub const fn as_v1(&self) -> RecordField<'a> {
+        RecordField {
+            name: self.name,
+            value: self.value,
+            locator_segments: self.locator_segments,
+        }
+    }
+}
+
 #[doc(hidden)]
 pub trait ExtractorSourceOps {
     fn total_len(&self) -> Option<u64>;
@@ -430,7 +457,15 @@ pub trait ExtractorSinkOps {
         base_offset: Option<u64>,
         encoding: Option<&str>,
     ) -> SdkResult<()>;
+    fn emit_chunk_v2(
+        &mut self,
+        text: &str,
+        base_offset: Option<u64>,
+        encoding: Option<&str>,
+        offset_map: Option<&OffsetMap>,
+    ) -> SdkResult<()>;
     fn push_locator(&mut self, segment: LocatorSegment<'_>) -> SdkResult<()>;
+    fn push_locator_v2(&mut self, segment: LocatorSegment<'_>) -> SdkResult<()>;
     fn pop_locator(&mut self);
     fn open_child_stream<'b>(
         &'b mut self,
@@ -438,7 +473,23 @@ pub trait ExtractorSinkOps {
         known_len: Option<u64>,
         locator: Option<LocatorSegment<'_>>,
     ) -> SdkResult<ChildStream<'b>>;
+    fn open_child_stream_v2<'b>(
+        &'b mut self,
+        entry_path: &str,
+        known_len: Option<u64>,
+        locator: Option<LocatorSegment<'_>>,
+        mime_hint: Option<&str>,
+    ) -> SdkResult<ChildStream<'b>>;
     fn emit_record_batch(&mut self, fields: &[RecordField<'_>]) -> SdkResult<()>;
+    fn emit_record_batch_v2(&mut self, fields: &[RecordFieldV2<'_>]) -> SdkResult<()>;
+    fn emit_progress(
+        &mut self,
+        scanned_bytes_delta: u64,
+        structural_unit: Option<&str>,
+        current: u64,
+        total: Option<u64>,
+    ) -> SdkResult<()>;
+    fn skip(&mut self, reason_code: u32) -> SdkResult<()>;
     fn escalate(&mut self, reason_code: u32, detail: &str) -> SdkResult<()>;
     fn is_cancelled(&self) -> bool;
 }
@@ -472,9 +523,26 @@ impl<'a> ExtractorSink<'a> {
         self.ops.emit_chunk(text, base_offset, encoding)
     }
 
+    /// v1.2: Emits an extracted UTF-8 text chunk with an optional reverse [`OffsetMap`].
+    pub fn emit_chunk_v2(
+        &mut self,
+        text: &str,
+        base_offset: Option<u64>,
+        encoding: Option<&str>,
+        offset_map: Option<&OffsetMap>,
+    ) -> SdkResult<()> {
+        self.ops
+            .emit_chunk_v2(text, base_offset, encoding, offset_map)
+    }
+
     /// Pushes a locator segment onto the active locator stack.
     pub fn push_locator(&mut self, segment: LocatorSegment<'_>) -> SdkResult<()> {
         self.ops.push_locator(segment)
+    }
+
+    /// v1.2: Pushes a 64-bit locator segment onto the active locator stack.
+    pub fn push_locator_v2(&mut self, segment: LocatorSegment<'_>) -> SdkResult<()> {
+        self.ops.push_locator_v2(segment)
     }
 
     /// Pops the top locator segment from the active locator stack.
@@ -492,9 +560,43 @@ impl<'a> ExtractorSink<'a> {
         self.ops.open_child_stream(entry_path, known_len, locator)
     }
 
+    /// v1.2: Opens a streaming child entry with 64-bit locator and optional MIME hint.
+    pub fn open_child_stream_v2(
+        &mut self,
+        entry_path: &str,
+        known_len: Option<u64>,
+        locator: Option<LocatorSegment<'_>>,
+        mime_hint: Option<&str>,
+    ) -> SdkResult<ChildStream<'_>> {
+        self.ops
+            .open_child_stream_v2(entry_path, known_len, locator, mime_hint)
+    }
+
     /// Emits a structured record batch of named fields.
     pub fn emit_record_batch(&mut self, fields: &[RecordField<'_>]) -> SdkResult<()> {
         self.ops.emit_record_batch(fields)
+    }
+
+    /// v1.2: Emits a structured record batch using 64-bit locator segments and optional offset maps.
+    pub fn emit_record_batch_v2(&mut self, fields: &[RecordFieldV2<'_>]) -> SdkResult<()> {
+        self.ops.emit_record_batch_v2(fields)
+    }
+
+    /// v1.2: Emits incremental byte and structural progress.
+    pub fn emit_progress(
+        &mut self,
+        scanned_bytes_delta: u64,
+        structural_unit: Option<&str>,
+        current: u64,
+        total: Option<u64>,
+    ) -> SdkResult<()> {
+        self.ops
+            .emit_progress(scanned_bytes_delta, structural_unit, current, total)
+    }
+
+    /// v1.2: Signals intentional object skip (`ADS_SKIP_REASON_*`).
+    pub fn skip(&mut self, reason_code: u32) -> SdkResult<()> {
+        self.ops.skip(reason_code)
     }
 
     /// Signals cooperative escalation to a higher-tier extractor.
@@ -509,19 +611,233 @@ impl<'a> ExtractorSink<'a> {
     }
 }
 
+/// Static capability descriptor advertised by an `ADS_ABI_V1` v1.2 [`ExtractorPlugin`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct ExtractorCapabilities {
+    /// Primary canonical format name (e.g. `"pdf"`, `"sqlite"`, `"rar"`).
+    pub format_name: String,
+    /// Full list of supported format names (for multi-format extractors like `libarchive`).
+    pub supported_formats: Vec<String>,
+    /// Whether this extractor emits nested child streams.
+    pub is_container: bool,
+    /// Whether `ReadPlan::FastScan` sampling is supported.
+    pub supports_fast_scan: bool,
+    /// Whether structured record batches are emitted.
+    pub supports_structured_records: bool,
+    /// Whether random-access byte striping is supported.
+    pub supports_random_access_striping: bool,
+    /// Whether sequential inputs must be materialized to random-access first.
+    pub requires_random_access: bool,
+    /// Whether on-demand Reveal (`resolve_locator_text` / `resolve_archive_entry`) is supported.
+    pub supports_reveal_resolve: bool,
+}
+
+/// Sampling/reading strategy passed in [`ExtractContext::read_plan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReadPlan {
+    /// Read the full stream.
+    #[default]
+    Full,
+    /// Deterministic stratified sampling.
+    FastScan {
+        /// `SplitMix64` PRNG seed.
+        seed: u64,
+        /// Number of sampled strata windows.
+        num_windows: u64,
+        /// Byte size of each sampled window.
+        window_size: u64,
+    },
+}
+
+/// Recursive container anti-bomb limits passed in [`ExtractContext::limits`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AntiBombLimits {
+    /// Maximum allowed inclusive container nesting depth.
+    pub max_depth: u32,
+    /// Current container nesting depth (`0` for root object).
+    pub current_depth: u32,
+    /// Maximum allowed container entries.
+    pub max_entries: u64,
+    /// Maximum allowed cumulative expanded bytes.
+    pub max_expanded_bytes: u64,
+    /// Minimum expanded byte volume before ratio checks trigger.
+    pub min_ratio_check_bytes: u64,
+    /// Maximum allowed integer expansion ratio `expanded / compressed`.
+    pub max_expansion_ratio: u64,
+}
+
+impl Default for AntiBombLimits {
+    fn default() -> Self {
+        Self {
+            max_depth: 8,
+            current_depth: 0,
+            max_entries: 10_000,
+            max_expanded_bytes: 512 * 1024 * 1024,
+            min_ratio_check_bytes: 10 * 1024 * 1024,
+            max_expansion_ratio: 100,
+        }
+    }
+}
+
+/// Execution parameters passed to [`ExtractorPlugin::extract_stream_v2`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtractContext<'a> {
+    /// Optional filename.
+    pub file_name: Option<&'a str>,
+    /// Optional lowercase extension without leading dot.
+    pub extension: Option<&'a str>,
+    /// Optional MIME type hint.
+    pub mime_hint: Option<&'a str>,
+    /// Read plan (`Full` or `FastScan`).
+    pub read_plan: ReadPlan,
+    /// Anti-bomb limits and current nesting depth.
+    pub limits: AntiBombLimits,
+    /// Maximum nested CPU threads permitted.
+    pub max_cpu_threads: u32,
+}
+
+/// Piecewise-linear run inside [`OffsetMap::Runs`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OffsetRun {
+    /// Inclusive UTF-8 byte start offset in the decoded text chunk.
+    pub utf8_start: u64,
+    /// Exclusive UTF-8 byte end offset in the decoded text chunk.
+    pub utf8_end: u64,
+    /// Inclusive raw byte start offset in the source object.
+    pub raw_start: u64,
+    /// Raw bytes consumed per character in this run.
+    pub raw_unit_len: u8,
+    /// UTF-8 bytes emitted per character in this run.
+    pub utf8_unit_len: u8,
+}
+
+/// Reverse UTF-8-to-raw byte offset map compatible with `ads_extract::text::OffsetMap`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OffsetMap {
+    /// Strict 1:1 mapping (`raw = raw_start + utf8_offset`).
+    Identity {
+        /// Inclusive raw byte start offset.
+        raw_start: u64,
+        /// Byte length of both UTF-8 text and raw input slice.
+        len: u64,
+    },
+    /// Compressed run-length mapping for transcoded encodings.
+    Runs {
+        /// Inclusive raw byte start offset.
+        raw_start: u64,
+        /// Exclusive raw byte end offset.
+        raw_end: u64,
+        /// Total decoded UTF-8 byte length.
+        utf8_len: u64,
+        /// Contiguous runs covering `[0, utf8_len)`.
+        runs: Vec<OffsetRun>,
+    },
+}
+
+/// Terminal or escalation outcome returned by [`ExtractorPlugin::extract_stream_v2`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtractOutcome {
+    /// Extraction completed cleanly.
+    Completed {
+        /// `true` when sampling skipped portions of the input (`FastScan`).
+        estimated: bool,
+        /// Optional detected character encoding.
+        encoding: Option<String>,
+        /// Optional detected canonical format (for multi-format extractors).
+        detected_format: Option<String>,
+    },
+    /// Object was intentionally skipped (`ADS_SKIP_REASON_*`).
+    Skipped {
+        /// Skip reason code (`ADS_SKIP_REASON_*`).
+        reason_code: u32,
+    },
+    /// Cooperative escalation requested (`ADS_ESCALATE_REASON_*`).
+    Escalate {
+        /// Escalation reason code (`ADS_ESCALATE_REASON_*`).
+        reason_code: u32,
+        /// Optional diagnostic detail.
+        detail: String,
+    },
+}
+
+/// Leaf text and structural metadata returned by [`ExtractorPlugin::resolve_locator_text`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResolvedLocatorText {
+    /// Resolved UTF-8 text content.
+    pub text: String,
+    /// Optional logical format name.
+    pub format: Option<String>,
+    /// Optional database schema/catalog name.
+    pub schema: Option<String>,
+    /// Optional table name.
+    pub table: Option<String>,
+    /// Optional 64-bit/string row locator.
+    pub row_locator: Option<String>,
+    /// Optional column name.
+    pub column_name: Option<String>,
+    /// Optional tabular header line.
+    pub header_line: Option<String>,
+}
+
 /// Streaming container/format extractor plugin (`ADS_PLUGIN_KIND_EXTRACTOR`).
 pub trait ExtractorPlugin: NativePlugin {
     /// Probes format compatibility and returns a tier score.
     fn probe(&self, info: &ProbeInfo<'_>) -> SdkResult<ExtractorTierScore>;
 
     /// Extracts UTF-8 chunks, structured record batches, or child streams from `source` into
-    /// `sink`.
+    /// `sink` (v1.1 entrypoint).
     fn extract_stream(
         &self,
         host: &HostContext<'_>,
         source: &mut ExtractorSource<'_>,
         sink: &mut ExtractorSink<'_>,
     ) -> SdkResult<()>;
+
+    /// v1.2: Returns static extractor capabilities (`None` if not advertised).
+    fn capabilities(&self) -> Option<ExtractorCapabilities> {
+        None
+    }
+
+    /// v1.2: Extracts text, records, or child streams with full [`ExtractContext`] and returns
+    /// [`ExtractOutcome`]. Defaults to delegating to [`Self::extract_stream`].
+    fn extract_stream_v2(
+        &self,
+        host: &HostContext<'_>,
+        source: &mut ExtractorSource<'_>,
+        _ctx: &ExtractContext<'_>,
+        sink: &mut ExtractorSink<'_>,
+    ) -> SdkResult<ExtractOutcome> {
+        self.extract_stream(host, source, sink)?;
+        Ok(ExtractOutcome::Completed {
+            estimated: false,
+            encoding: None,
+            detected_format: None,
+        })
+    }
+
+    /// v1.2: Resolves leaf text and metadata for `segments` during Reveal (without keys/catalog).
+    fn resolve_locator_text(
+        &self,
+        _host: &HostContext<'_>,
+        _source: &mut ExtractorSource<'_>,
+        _segments: &[LocatorSegment<'_>],
+    ) -> SdkResult<Option<ResolvedLocatorText>> {
+        Ok(None)
+    }
+
+    /// v1.2: Streams a single archive entry into `out_child` during Reveal.
+    fn resolve_archive_entry(
+        &self,
+        _host: &HostContext<'_>,
+        _source: &mut ExtractorSource<'_>,
+        _entry_path: &str,
+        _out_child: ChildStream<'_>,
+    ) -> SdkResult<()> {
+        Err(SdkError::unsupported_dialect(
+            "resolve_archive_entry is not supported",
+        ))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -867,6 +1183,7 @@ pub trait ConnectorPlugin: NativePlugin {
 pub trait ExportSinkOps {
     fn write(&mut self, bytes: &[u8]) -> SdkResult<()>;
     fn flush(&mut self) -> SdkResult<()>;
+    fn is_cancelled(&self) -> bool;
 }
 
 /// Safe wrapper over `ads_export_sink_v1_t`.
@@ -876,7 +1193,9 @@ pub struct ExportSink<'a> {
 
 impl fmt::Debug for ExportSink<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ExportSink").finish_non_exhaustive()
+        f.debug_struct("ExportSink")
+            .field("is_cancelled", &self.is_cancelled())
+            .finish_non_exhaustive()
     }
 }
 
@@ -894,6 +1213,12 @@ impl<'a> ExportSink<'a> {
     /// Flushes buffered output on the host stream.
     pub fn flush(&mut self) -> SdkResult<()> {
         self.ops.flush()
+    }
+
+    /// v1.2: Returns `true` if the host cancelled the export (`false` on v1.1 hosts).
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.ops.is_cancelled()
     }
 }
 
@@ -985,6 +1310,174 @@ pub struct ExportDistinct<'a> {
     pub reveal_status: u32,
 }
 
+/// Terminal status of a scanned object in Stage B export (`ADS_EXPORT_OBJECT_STATUS_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum ExportObjectStatus {
+    /// Object had at least one finding (`ADS_EXPORT_OBJECT_STATUS_AFFECTED = 1`).
+    Affected = ADS_EXPORT_OBJECT_STATUS_AFFECTED,
+    /// Object was scanned cleanly with zero findings (`ADS_EXPORT_OBJECT_STATUS_CLEAN = 2`).
+    Clean = ADS_EXPORT_OBJECT_STATUS_CLEAN,
+    /// Object was skipped during scan (`ADS_EXPORT_OBJECT_STATUS_SKIPPED = 3`).
+    Skipped = ADS_EXPORT_OBJECT_STATUS_SKIPPED,
+    /// Object failed to scan due to an error (`ADS_EXPORT_OBJECT_STATUS_ERRORED = 4`).
+    Errored = ADS_EXPORT_OBJECT_STATUS_ERRORED,
+}
+
+impl ExportObjectStatus {
+    /// Parses a raw `ADS_EXPORT_OBJECT_STATUS_*` integer.
+    #[must_use]
+    pub const fn from_u32(raw: u32) -> Option<Self> {
+        match raw {
+            ADS_EXPORT_OBJECT_STATUS_AFFECTED => Some(Self::Affected),
+            ADS_EXPORT_OBJECT_STATUS_CLEAN => Some(Self::Clean),
+            ADS_EXPORT_OBJECT_STATUS_SKIPPED => Some(Self::Skipped),
+            ADS_EXPORT_OBJECT_STATUS_ERRORED => Some(Self::Errored),
+            _ => None,
+        }
+    }
+}
+
+/// Scanned object summary v1.2 passed to [`ExporterPlugin::write_object_v2`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExportObjectV2<'a> {
+    /// Terminal disposition of the scanned object.
+    pub status: ExportObjectStatus,
+    /// Dense object ID.
+    pub object_id: u64,
+    /// Canonical source URI.
+    pub source_uri: &'a str,
+    /// Optional detected format.
+    pub format: Option<&'a str>,
+    /// Total object bytes.
+    pub total_bytes: u64,
+    /// Total findings emitted for this object.
+    pub finding_count: u64,
+    /// Bytes actually scanned.
+    pub scanned_bytes: u64,
+    /// Distinct normalized values found in this object.
+    pub distinct_value_count: u64,
+    /// Optional skip reason code string (`status == Skipped`).
+    pub skip_reason: Option<&'a str>,
+    /// Optional error diagnostic message (`status == Errored`).
+    pub error_message: Option<&'a str>,
+}
+
+impl<'a> ExportObjectV2<'a> {
+    /// Projects this v1.2 DTO to the v1.1 [`ExportObject`] view.
+    #[must_use]
+    pub const fn as_v1(&self) -> ExportObject<'a> {
+        ExportObject {
+            object_id: self.object_id,
+            source_uri: self.source_uri,
+            format: self.format,
+            total_bytes: self.total_bytes,
+            finding_count: self.finding_count,
+        }
+    }
+}
+
+/// Finding record DTO v1.2 passed to [`ExporterPlugin::write_finding_v2`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExportFindingV2<'a> {
+    /// Finding severity (`ADS_SEVERITY_*`).
+    pub severity: Severity,
+    /// Confidence in basis points (`0..=10_000`).
+    pub confidence_bp: u16,
+    /// Dense object ID.
+    pub object_id: u64,
+    /// Source URI.
+    pub source_uri: &'a str,
+    /// Optional detected format.
+    pub format: Option<&'a str>,
+    /// Canonical detector key.
+    pub detector_key: &'a str,
+    /// Localized detector display name.
+    pub detector_name: &'a str,
+    /// Detector category.
+    pub category: &'a str,
+    /// Optional jurisdiction.
+    pub jurisdiction: Option<&'a str>,
+    /// Masked preview string.
+    pub masked_preview: &'a str,
+    /// Human-readable locator string.
+    pub locator: &'a str,
+    /// Optional sanitized surrounding context.
+    pub sanitized_context: Option<&'a str>,
+    /// Optional raw matched value (`None` when redacted).
+    pub raw_value: Option<&'a str>,
+    /// Reveal status code.
+    pub reveal_status: u32,
+    /// Optional normalized value HMAC hex (`Some` only when `include_value_hmac = true`).
+    pub value_hmac: Option<&'a str>,
+}
+
+impl<'a> ExportFindingV2<'a> {
+    /// Projects this v1.2 DTO to the v1.1 [`ExportFinding`] view.
+    #[must_use]
+    pub const fn as_v1(&self) -> ExportFinding<'a> {
+        ExportFinding {
+            severity: self.severity,
+            confidence_bp: self.confidence_bp,
+            object_id: self.object_id,
+            source_uri: self.source_uri,
+            format: self.format,
+            detector_key: self.detector_key,
+            detector_name: self.detector_name,
+            category: self.category,
+            jurisdiction: self.jurisdiction,
+            masked_preview: self.masked_preview,
+            locator: self.locator,
+            sanitized_context: self.sanitized_context,
+            raw_value: self.raw_value,
+            reveal_status: self.reveal_status,
+        }
+    }
+}
+
+/// Distinct-value summary DTO v1.2 passed to [`ExporterPlugin::write_distinct_v2`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExportDistinctV2<'a> {
+    /// Highest observed severity (`ADS_SEVERITY_*`).
+    pub severity: Severity,
+    /// Total occurrences across the scan.
+    pub total_count: u64,
+    /// Number of affected objects containing this value.
+    pub affected_object_count: u64,
+    /// Canonical detector key.
+    pub detector_key: &'a str,
+    /// Localized detector display name.
+    pub detector_name: &'a str,
+    /// Detector category.
+    pub category: &'a str,
+    /// Masked preview string.
+    pub masked_preview: &'a str,
+    /// Optional raw matched value (`None` when redacted).
+    pub raw_value: Option<&'a str>,
+    /// Reveal status code.
+    pub reveal_status: u32,
+    /// Optional normalized value HMAC hex (`Some` only when `include_value_hmac = true`).
+    pub value_hmac: Option<&'a str>,
+}
+
+impl<'a> ExportDistinctV2<'a> {
+    /// Projects this v1.2 DTO to the v1.1 [`ExportDistinct`] view.
+    #[must_use]
+    pub const fn as_v1(&self) -> ExportDistinct<'a> {
+        ExportDistinct {
+            severity: self.severity,
+            total_count: self.total_count,
+            affected_object_count: self.affected_object_count,
+            detector_key: self.detector_key,
+            detector_name: self.detector_name,
+            category: self.category,
+            masked_preview: self.masked_preview,
+            raw_value: self.raw_value,
+            reveal_status: self.reveal_status,
+        }
+    }
+}
+
 /// External post-scan exporter plugin (`ADS_PLUGIN_KIND_EXPORTER`).
 pub trait ExporterPlugin: NativePlugin {
     /// Per-export session state created by [`Self::begin_export`] and finalized by
@@ -998,14 +1491,14 @@ pub trait ExporterPlugin: NativePlugin {
     /// Whether the exporter streams directly into `sink` without buffering the whole export.
     const SUPPORTS_STREAMING: bool = true;
 
-    /// Starts a new export session from JSON scan metadata and a host output `sink`.
+    /// Starts a new export session from JSON scan metadata and a host output `sink` (v1.1).
     fn begin_export(
         &self,
         meta_json: &[u8],
         sink: &mut ExportSink<'_>,
     ) -> SdkResult<Self::ExportSession>;
 
-    /// Writes a scanned object summary record into `session`.
+    /// Writes a scanned object summary record into `session` (v1.1).
     fn write_object(
         &self,
         session: &mut Self::ExportSession,
@@ -1013,7 +1506,7 @@ pub trait ExporterPlugin: NativePlugin {
         sink: &mut ExportSink<'_>,
     ) -> SdkResult<()>;
 
-    /// Writes an occurrence finding DTO into `session`.
+    /// Writes an occurrence finding DTO into `session` (v1.1).
     fn write_finding(
         &self,
         session: &mut Self::ExportSession,
@@ -1021,7 +1514,7 @@ pub trait ExporterPlugin: NativePlugin {
         sink: &mut ExportSink<'_>,
     ) -> SdkResult<()>;
 
-    /// Writes a distinct-value summary DTO into `session`.
+    /// Writes a distinct-value summary DTO into `session` (v1.1).
     fn write_distinct(
         &self,
         session: &mut Self::ExportSession,
@@ -1035,4 +1528,47 @@ pub trait ExporterPlugin: NativePlugin {
         session: Self::ExportSession,
         sink: &mut ExportSink<'_>,
     ) -> SdkResult<()>;
+
+    /// v1.2: Starts a new export session with host callbacks (`module_dir`, `alloc`, `log`).
+    fn begin_export_v2(
+        &self,
+        _host: &HostContext<'_>,
+        meta_json: &[u8],
+        sink: &mut ExportSink<'_>,
+    ) -> SdkResult<Self::ExportSession> {
+        self.begin_export(meta_json, sink)
+    }
+
+    /// v1.2: Writes a scanned object summary record with Stage B status.
+    fn write_object_v2(
+        &self,
+        session: &mut Self::ExportSession,
+        object: &ExportObjectV2<'_>,
+        sink: &mut ExportSink<'_>,
+    ) -> SdkResult<()> {
+        self.write_object(session, &object.as_v1(), sink)
+    }
+
+    /// v1.2: Writes an occurrence finding DTO with optional `value_hmac`.
+    fn write_finding_v2(
+        &self,
+        session: &mut Self::ExportSession,
+        finding: &ExportFindingV2<'_>,
+        sink: &mut ExportSink<'_>,
+    ) -> SdkResult<()> {
+        self.write_finding(session, &finding.as_v1(), sink)
+    }
+
+    /// v1.2: Writes a distinct-value summary DTO with optional `value_hmac`.
+    fn write_distinct_v2(
+        &self,
+        session: &mut Self::ExportSession,
+        distinct: &ExportDistinctV2<'_>,
+        sink: &mut ExportSink<'_>,
+    ) -> SdkResult<()> {
+        self.write_distinct(session, &distinct.as_v1(), sink)
+    }
+
+    /// v1.2: Aborts and cleans up an in-progress export session on cancellation or error.
+    fn abort_export(&self, _session: Self::ExportSession, _sink: &mut ExportSink<'_>) {}
 }

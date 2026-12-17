@@ -53,8 +53,51 @@ enum StreamToken<'a> {
     ArrayEnd,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Matrix2D {
+    a: f64,
+    b: f64,
+    c: f64,
+    d: f64,
+    e: f64,
+    f: f64,
+}
+
+impl Matrix2D {
+    const IDENTITY: Self = Self {
+        a: 1.0,
+        b: 0.0,
+        c: 0.0,
+        d: 1.0,
+        e: 0.0,
+        f: 0.0,
+    };
+
+    /// ISO 32000-1 2D affine matrix multiplication: `self × rhs`.
+    fn mul(self, rhs: Self) -> Self {
+        Self {
+            a: self.a * rhs.a + self.b * rhs.c,
+            b: self.a * rhs.b + self.b * rhs.d,
+            c: self.c * rhs.a + self.d * rhs.c,
+            d: self.c * rhs.b + self.d * rhs.d,
+            e: self.e * rhs.a + self.f * rhs.c + rhs.e,
+            f: self.e * rhs.b + self.f * rhs.d + rhs.f,
+        }
+    }
+
+    fn is_skewed_or_rotated(self) -> bool {
+        !self.a.is_finite()
+            || !self.b.is_finite()
+            || !self.c.is_finite()
+            || !self.d.is_finite()
+            || self.b.abs() > TM_SKEW_EPSILON * self.a.hypot(self.b)
+            || self.c.abs() > TM_SKEW_EPSILON * self.c.hypot(self.d)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct GraphicsState {
+    ctm: Matrix2D,
     font: Option<Arc<FontDecoder>>,
     font_size: f64,
     horiz_scale: f64,
@@ -66,6 +109,7 @@ struct GraphicsState {
 impl Default for GraphicsState {
     fn default() -> Self {
         Self {
+            ctm: Matrix2D::IDENTITY,
             font: None,
             font_size: 0.0,
             horiz_scale: 100.0,
@@ -81,8 +125,7 @@ impl Default for GraphicsState {
 struct ContentExecState {
     gs_stack: Vec<GraphicsState>,
     gs: GraphicsState,
-    tm_a: f64,
-    tm_d: f64,
+    tm: Matrix2D,
     line_x: f64,
     line_y: f64,
     cur_x: f64,
@@ -95,8 +138,7 @@ impl Default for ContentExecState {
         Self {
             gs_stack: Vec::new(),
             gs: GraphicsState::default(),
-            tm_a: 1.0,
-            tm_d: 1.0,
+            tm: Matrix2D::IDENTITY,
             line_x: 0.0,
             line_y: 0.0,
             cur_x: 0.0,
@@ -120,12 +162,22 @@ pub(crate) struct ContentInterpreter {
 
 impl ContentInterpreter {
     pub(crate) fn new() -> Self {
-        Self::with_depth_and_invocations(0, MAX_XOBJECT_INVOCATIONS_PER_PAGE)
+        Self::with_depth_invocations_and_ctm(
+            0,
+            MAX_XOBJECT_INVOCATIONS_PER_PAGE,
+            Matrix2D::IDENTITY,
+        )
     }
 
-    fn with_depth_and_invocations(depth: usize, invocations_remaining: usize) -> Self {
+    fn with_depth_invocations_and_ctm(
+        depth: usize,
+        invocations_remaining: usize,
+        initial_ctm: Matrix2D,
+    ) -> Self {
+        let mut state = ContentExecState::default();
+        state.gs.ctm = initial_ctm;
         Self {
-            state: ContentExecState::default(),
+            state,
             operands: Vec::new(),
             array_stack: Vec::new(),
             array_elem_count: 0,
@@ -257,7 +309,7 @@ impl ContentInterpreter {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn execute_operator(
     op: &[u8],
     operands: &[ContentOperand],
@@ -283,6 +335,35 @@ fn execute_operator(
         b"Q" => {
             if let Some(prev) = state.gs_stack.pop() {
                 state.gs = prev;
+            }
+        }
+        b"cm" => {
+            if operands.len() >= 6
+                && let (
+                    ContentOperand::Number(a),
+                    ContentOperand::Number(b),
+                    ContentOperand::Number(c),
+                    ContentOperand::Number(d),
+                    ContentOperand::Number(e),
+                    ContentOperand::Number(f),
+                ) = (
+                    &operands[operands.len() - 6],
+                    &operands[operands.len() - 5],
+                    &operands[operands.len() - 4],
+                    &operands[operands.len() - 3],
+                    &operands[operands.len() - 2],
+                    &operands[operands.len() - 1],
+                )
+            {
+                let m = Matrix2D {
+                    a: *a,
+                    b: *b,
+                    c: *c,
+                    d: *d,
+                    e: *e,
+                    f: *f,
+                };
+                state.gs.ctm = m.mul(state.gs.ctm);
             }
         }
         b"Tf" => {
@@ -319,11 +400,13 @@ fn execute_operator(
             execute_text_positioning(op, operands, state, out)?;
         }
         b"Tj" | b"'" | b"\"" => {
+            check_effective_text_matrix(state)?;
             if let Some(out) = out {
                 execute_show_string(op, operands, state, scratch, out);
             }
         }
         b"TJ" => {
+            check_effective_text_matrix(state)?;
             if let Some(out) = out {
                 execute_tj_array(operands, state, scratch, out);
             }
@@ -344,6 +427,16 @@ fn execute_operator(
     Ok(())
 }
 
+fn check_effective_text_matrix(state: &ContentExecState) -> Result<(), PdfFail> {
+    let eff = state.tm.mul(state.gs.ctm);
+    if eff.is_skewed_or_rotated() {
+        return Err(PdfFail::Escalate(EscalateReason::ComplexLayout(
+            String::from("rotated or skewed text matrix (Tm * CTM)"),
+        )));
+    }
+    Ok(())
+}
+
 fn execute_text_positioning(
     op: &[u8],
     operands: &[ContentOperand],
@@ -352,8 +445,7 @@ fn execute_text_positioning(
 ) -> Result<(), PdfFail> {
     match op {
         b"BT" => {
-            state.tm_a = 1.0;
-            state.tm_d = 1.0;
+            state.tm = Matrix2D::IDENTITY;
             state.line_x = 0.0;
             state.line_y = 0.0;
             state.cur_x = 0.0;
@@ -364,8 +456,8 @@ fn execute_text_positioning(
                 && let (ContentOperand::Number(tx), ContentOperand::Number(ty)) =
                     (&operands[operands.len() - 2], &operands[operands.len() - 1])
             {
-                state.line_x += *tx * state.tm_a;
-                state.line_y += *ty * state.tm_d;
+                state.line_x += *tx * state.tm.a;
+                state.line_y += *ty * state.tm.d;
                 state.cur_x = state.line_x;
                 state.cur_y = state.line_y;
             }
@@ -376,14 +468,14 @@ fn execute_text_positioning(
                     (&operands[operands.len() - 2], &operands[operands.len() - 1])
             {
                 state.gs.leading = -*ty;
-                state.line_x += *tx * state.tm_a;
-                state.line_y += *ty * state.tm_d;
+                state.line_x += *tx * state.tm.a;
+                state.line_y += *ty * state.tm.d;
                 state.cur_x = state.line_x;
                 state.cur_y = state.line_y;
             }
         }
         b"T*" => {
-            state.line_y -= state.gs.leading * state.tm_d;
+            state.line_y -= state.gs.leading * state.tm.d;
             state.cur_x = state.line_x;
             state.cur_y = state.line_y;
             if let Some(out) = out {
@@ -408,17 +500,20 @@ fn execute_text_positioning(
                     &operands[operands.len() - 1],
                 )
             {
-                if !b.is_finite()
-                    || !c.is_finite()
-                    || b.abs() > TM_SKEW_EPSILON
-                    || c.abs() > TM_SKEW_EPSILON
-                {
+                let m = Matrix2D {
+                    a: *a,
+                    b: *b,
+                    c: *c,
+                    d: *d,
+                    e: *e,
+                    f: *f,
+                };
+                if m.is_skewed_or_rotated() {
                     return Err(PdfFail::Escalate(EscalateReason::ComplexLayout(
                         String::from("rotated or skewed text matrix (Tm)"),
                     )));
                 }
-                state.tm_a = *a;
-                state.tm_d = *d;
+                state.tm = m;
                 state.line_x = *e;
                 state.line_y = *f;
                 state.cur_x = *e;
@@ -447,7 +542,7 @@ fn execute_show_string(
     }
 
     if op != b"Tj" {
-        state.line_y -= state.gs.leading * state.tm_d;
+        state.line_y -= state.gs.leading * state.tm.d;
         state.cur_x = state.line_x;
         state.cur_y = state.line_y;
         push_newline_if_needed(out);
@@ -458,7 +553,7 @@ fn execute_show_string(
                 if emitted {
                     out.push_str(scratch);
                 }
-                state.cur_x += compute_advance_user(&state.gs, state.tm_a, measure);
+                state.cur_x += compute_advance_user(&state.gs, state.tm.a, measure);
                 if emitted {
                     state.last_emitted_pos = Some((state.cur_x, state.cur_y));
                 }
@@ -472,7 +567,7 @@ fn execute_show_string(
                 apply_position_separator(out, state, scratch);
                 out.push_str(scratch);
             }
-            state.cur_x += compute_advance_user(&state.gs, state.tm_a, measure);
+            state.cur_x += compute_advance_user(&state.gs, state.tm.a, measure);
             if emitted {
                 state.last_emitted_pos = Some((state.cur_x, state.cur_y));
             }
@@ -511,14 +606,53 @@ fn execute_do_xobject(
             push_newline_if_needed(out_ref);
         }
         let form_bytes = doc.decode_stream_bytes(&form.dict, form.data_offset, quota, ctx)?;
+        let form_matrix = parse_form_matrix(&form.dict, doc, quota, ctx)?;
+        let nested_ctm = form_matrix.mul(state.gs.ctm);
         let form_res = form.resources.as_ref().unwrap_or(resources);
-        let mut nested =
-            ContentInterpreter::with_depth_and_invocations(depth + 1, *invocations_remaining);
+        let mut nested = ContentInterpreter::with_depth_invocations_and_ctm(
+            depth + 1,
+            *invocations_remaining,
+            nested_ctm,
+        );
         nested.feed_stream_inner(&form_bytes, form_res, doc, quota, ctx, out)?;
         *invocations_remaining = nested.invocations_remaining;
         state.last_emitted_pos = None;
     }
     Ok(())
+}
+
+fn parse_form_matrix(
+    dict: &BTreeMap<Vec<u8>, PdfObj>,
+    doc: &mut PdfDocument<'_, '_>,
+    quota: &ContainerQuotaState,
+    ctx: &ExtractContext<'_>,
+) -> Result<Matrix2D, PdfFail> {
+    let Some(raw_obj) = dict.get(b"Matrix".as_slice()) else {
+        return Ok(Matrix2D::IDENTITY);
+    };
+    let resolved = doc.resolve(raw_obj, quota, ctx)?;
+    let Some(arr) = resolved.as_array() else {
+        return Ok(Matrix2D::IDENTITY);
+    };
+    if arr.len() < 6 {
+        return Ok(Matrix2D::IDENTITY);
+    }
+    let mut vals = [0.0f64; 6];
+    for (dst, elem) in vals.iter_mut().zip(arr.iter().take(6)) {
+        let elem_resolved = doc.resolve(elem, quota, ctx)?;
+        let Some(num) = elem_resolved.as_number() else {
+            return Ok(Matrix2D::IDENTITY);
+        };
+        *dst = num;
+    }
+    Ok(Matrix2D {
+        a: vals[0],
+        b: vals[1],
+        c: vals[2],
+        d: vals[3],
+        e: vals[4],
+        f: vals[5],
+    })
 }
 
 fn execute_tj_array(
@@ -541,14 +675,14 @@ fn execute_tj_array(
                         apply_position_separator(out, state, scratch);
                         out.push_str(scratch);
                     }
-                    state.cur_x += compute_advance_user(&state.gs, state.tm_a, measure);
+                    state.cur_x += compute_advance_user(&state.gs, state.tm.a, measure);
                     if emitted {
                         state.last_emitted_pos = Some((state.cur_x, state.cur_y));
                     }
                 }
             }
             ContentOperand::Number(adj) => {
-                state.cur_x += -(*adj / 1000.0) * state.gs.font_size * th * state.tm_a;
+                state.cur_x += -(*adj / 1000.0) * state.gs.font_size * th * state.tm.a;
             }
             _ => {}
         }
@@ -578,7 +712,7 @@ fn apply_position_separator(out: &mut String, state: &ContentExecState, incoming
     let Some((prev_x, prev_y)) = state.last_emitted_pos else {
         return;
     };
-    let eff_y_size = (state.gs.font_size * state.tm_d).abs();
+    let eff_y_size = (state.gs.font_size * state.tm.d).abs();
     let y_threshold = if eff_y_size > 1e-6 {
         (eff_y_size * 0.3).min(0.5)
     } else {
@@ -589,7 +723,7 @@ fn apply_position_separator(out: &mut String, state: &ContentExecState, incoming
         return;
     }
 
-    let eff_scale = (state.gs.font_size * (state.gs.horiz_scale / 100.0) * state.tm_a).abs();
+    let eff_scale = (state.gs.font_size * (state.gs.horiz_scale / 100.0) * state.tm.a).abs();
     let space_w_1000 = state
         .gs
         .font

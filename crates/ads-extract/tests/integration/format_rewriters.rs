@@ -4566,3 +4566,39 @@ fn headerless_csv_row0_xlsx_row1_and_tab_mask_cleanly() {
     let (after_records, _) = extract_xlsx_records_and_chunks(&xlsx_path);
     assert!(!after_records[0][0].value.contains(card));
 }
+
+#[test]
+fn non_goal_extensions_m3a_rejected_without_modification() {
+    let dir = tempdir().unwrap();
+    let catalog = build_catalog();
+    let keys = SingleKeyStore::new();
+    let dispatcher = default_mask_dispatcher();
+    let card = "4276-3800-1234-5679";
+    let h_card = value_hmac(&keys.key, &catalog, "global.payment.card", card);
+    let content = format!("prefix {card} suffix\n");
+    let start = 7u64;
+    let end = start + card.len() as u64;
+
+    let non_goal_exts = [
+        "eml", "mbox", "rtf", "7z", "rar", "cab", "iso", "cpio", "epub", "sqlite", "sqlite3", "db",
+        "parquet", "doc", "xls", "ppt", "msg", "ole2",
+    ];
+    for ext in non_goal_exts {
+        let path = dir.path().join(format!("sample.{ext}"));
+        fs::write(&path, content.as_bytes()).unwrap();
+        let item = MaskItem::new(
+            loc(vec![LocatorSegment::FileByteRange { start, end }]),
+            "global.payment.card",
+            keys.key_id,
+            h_card,
+        );
+        let outcome =
+            dispatcher.mask_single(&path, &item, &catalog, &keys, &MaskOptions::default());
+        assert!(
+            matches!(outcome, MaskOutcome::UnsupportedLocator),
+            "expected UnsupportedLocator for .{ext}, got {outcome:?}"
+        );
+        let after = fs::read_to_string(&path).unwrap();
+        assert_eq!(after, content, "file .{ext} must not be modified");
+    }
+}

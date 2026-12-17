@@ -47,7 +47,8 @@ enum {
 
 enum {
     ADS_ABI_V1 = 1,
-    ADS_ABI_MINOR_V1_1 = 1
+    ADS_ABI_MINOR_V1_1 = 1,
+    ADS_ABI_MINOR_V1_2 = 2
 };
 
 enum {
@@ -66,7 +67,14 @@ typedef struct ads_host_api_v1_t {
     void* (*alloc)(void* host_ctx, size_t size, size_t align);
     void (*free)(void* host_ctx, void* ptr, size_t size, size_t align);
     void (*log)(void* host_ctx, uint32_t level, const uint8_t* msg, size_t len);
+    /* v1.2 tail */
+    const char* module_dir_utf8;
+    size_t module_dir_len;
 } ads_host_api_v1_t;
+
+#define ADS_HOST_API_MIN_V1_1_STRUCT_SIZE \
+    (offsetof(ads_host_api_v1_t, log) + sizeof(((ads_host_api_v1_t*)0)->log))
+#define ADS_HOST_API_V1_2_STRUCT_SIZE sizeof(ads_host_api_v1_t)
 
 typedef struct ads_validator_ops_v1_t {
     uint32_t struct_size;
@@ -249,6 +257,180 @@ typedef struct ads_extractor_source_v1_t {
         size_t* out_read);
 } ads_extractor_source_v1_t;
 
+typedef struct ads_mutable_slice_v1_t {
+    uint8_t* ptr;
+    size_t cap;
+    size_t len;
+} ads_mutable_slice_v1_t;
+
+enum {
+    ADS_MAX_RESOLVE_LOCATOR_JSON_BYTES = 1024u * 1024u
+};
+
+enum {
+    ADS_OFFSET_MAP_IDENTITY = 1,
+    ADS_OFFSET_MAP_RUNS = 2
+};
+
+typedef struct ads_offset_map_entry_v1_2_t {
+    uint64_t utf8_start;
+    uint64_t utf8_end;
+    uint64_t raw_start;
+    uint8_t raw_unit_len;
+    uint8_t utf8_unit_len;
+    uint8_t reserved[6];
+} ads_offset_map_entry_v1_2_t;
+
+typedef struct ads_offset_map_v1_2_t {
+    uint32_t struct_size;
+    uint32_t kind;
+    uint64_t raw_start;
+    uint64_t raw_end;
+    uint64_t utf8_len;
+    const ads_offset_map_entry_v1_2_t* entries;
+    size_t entry_count;
+} ads_offset_map_v1_2_t;
+
+#define ADS_OFFSET_MAP_V1_2_STRUCT_SIZE sizeof(ads_offset_map_v1_2_t)
+
+typedef struct ads_locator_segment_v1_2_t {
+    uint32_t struct_size;
+    uint32_t kind;
+    uint64_t page_or_row;
+    uint64_t col;
+    uint8_t has_byte_range;
+    uint8_t reserved[7];
+    uint64_t start;
+    uint64_t end;
+    const char* primary_utf8;
+    size_t primary_len;
+    const char* secondary_utf8;
+    size_t secondary_len;
+    const char* schema_utf8;
+    size_t schema_len;
+    const char* column_utf8;
+    size_t column_len;
+    uint8_t pk_hash[16];
+} ads_locator_segment_v1_2_t;
+
+#define ADS_LOCATOR_SEGMENT_V1_2_STRUCT_SIZE sizeof(ads_locator_segment_v1_2_t)
+
+typedef struct ads_record_field_v1_2_t {
+    uint32_t struct_size;
+    uint32_t reserved;
+    const char* name_utf8;
+    size_t name_len;
+    const char* value_utf8;
+    size_t value_len;
+    const ads_locator_segment_v1_2_t* locator_segments;
+    size_t locator_segment_count;
+    const ads_offset_map_v1_2_t* offset_map;
+} ads_record_field_v1_2_t;
+
+#define ADS_RECORD_FIELD_V1_2_STRUCT_SIZE sizeof(ads_record_field_v1_2_t)
+
+/*
+ * Pointer lifetime contract:
+ * `format_name_utf8` and `supported_formats_utf8` remain valid for the lifetime of
+ * `state` until `shutdown(state)` is called.
+ */
+typedef struct ads_extractor_capabilities_v1_2_t {
+    uint32_t struct_size;
+    uint8_t is_container;
+    uint8_t supports_fast_scan;
+    uint8_t supports_structured_records;
+    uint8_t supports_random_access_striping;
+    uint8_t requires_random_access;
+    uint8_t supports_reveal_resolve;
+    uint8_t reserved[6];
+    const char* format_name_utf8;
+    size_t format_name_len;
+    const char* supported_formats_utf8;
+    size_t supported_formats_len;
+} ads_extractor_capabilities_v1_2_t;
+
+#define ADS_EXTRACTOR_CAPABILITIES_V1_2_STRUCT_SIZE sizeof(ads_extractor_capabilities_v1_2_t)
+
+enum {
+    ADS_READ_PLAN_FULL = 0,
+    ADS_READ_PLAN_FAST_SCAN = 1
+};
+
+typedef struct ads_extract_context_v1_2_t {
+    uint32_t struct_size;
+    uint32_t read_plan_kind;
+    uint64_t fast_scan_seed;
+    uint64_t fast_scan_num_windows;
+    uint64_t fast_scan_window_size;
+    uint32_t max_depth;
+    uint32_t current_depth;
+    uint64_t max_entries;
+    uint64_t max_expanded_bytes;
+    uint64_t min_ratio_check_bytes;
+    uint64_t max_expansion_ratio;
+    uint32_t max_cpu_threads;
+    uint32_t reserved;
+    const char* file_name_utf8;
+    size_t file_name_len;
+    const char* extension_utf8;
+    size_t extension_len;
+    const char* mime_hint_utf8;
+    size_t mime_hint_len;
+} ads_extract_context_v1_2_t;
+
+#define ADS_EXTRACT_CONTEXT_V1_2_STRUCT_SIZE sizeof(ads_extract_context_v1_2_t)
+
+enum {
+    ADS_EXTRACT_OUTCOME_COMPLETED = 1,
+    ADS_EXTRACT_OUTCOME_SKIPPED = 2,
+    ADS_EXTRACT_OUTCOME_ESCALATE = 3
+};
+
+enum {
+    ADS_SKIP_REASON_NONE = 0,
+    ADS_SKIP_REASON_ENCRYPTED = 1,
+    ADS_SKIP_REASON_BINARY_UNSUPPORTED = 2,
+    ADS_SKIP_REASON_PRE_SCAN_FILTERED = 3,
+    ADS_SKIP_REASON_UNCHANGED_INCREMENTAL = 4,
+    ADS_SKIP_REASON_ESCALATION_UNAVAILABLE = 5
+};
+
+enum {
+    ADS_ESCALATE_REASON_NONE = 0,
+    ADS_ESCALATE_REASON_ENCRYPTED = 1,
+    ADS_ESCALATE_REASON_UNSUPPORTED_FILTER = 2,
+    ADS_ESCALATE_REASON_UNMAPPABLE_FONT = 3,
+    ADS_ESCALATE_REASON_SCANNED_IMAGE_ONLY = 4,
+    ADS_ESCALATE_REASON_XFA_FORM = 5,
+    ADS_ESCALATE_REASON_COMPLEX_LAYOUT = 6,
+    ADS_ESCALATE_REASON_CORRUPT_STRUCTURE = 7,
+    ADS_ESCALATE_REASON_FORMAT_SPECIFIC = 8
+};
+
+/*
+ * Pointer lifetime contract:
+ * `encoding_utf8`, `detected_format_utf8`, and `detail_utf8` remain valid until the
+ * next call to any method of this plugin on the same thread, or until `shutdown(state)`
+ * or thread exit. The host MUST copy these strings immediately before the next call.
+ */
+typedef struct ads_extract_outcome_v1_2_t {
+    uint32_t struct_size;
+    uint32_t kind;
+    uint8_t estimated;
+    uint8_t reserved[3];
+    uint32_t skip_reason_code;
+    uint32_t escalate_reason_code;
+    uint32_t reserved2;
+    const char* encoding_utf8;
+    size_t encoding_len;
+    const char* detected_format_utf8;
+    size_t detected_format_len;
+    const char* detail_utf8;
+    size_t detail_len;
+} ads_extract_outcome_v1_2_t;
+
+#define ADS_EXTRACT_OUTCOME_V1_2_STRUCT_SIZE sizeof(ads_extract_outcome_v1_2_t)
+
 typedef struct ads_extractor_sink_v1_t {
     uint32_t struct_size;
     uint32_t reserved;
@@ -283,7 +465,49 @@ typedef struct ads_extractor_sink_v1_t {
         const char* detail_utf8,
         size_t detail_len);
     uint8_t (*check_cancelled)(void* sink_ctx);
+    /* v1.2 tail */
+    ads_status_t (*emit_chunk_v2)(
+        void* sink_ctx,
+        const uint8_t* utf8_ptr,
+        size_t utf8_len,
+        uint64_t base_offset,
+        uint8_t has_base_offset,
+        const char* encoding_utf8,
+        size_t encoding_len,
+        const ads_offset_map_v1_2_t* offset_map);
+    ads_status_t (*push_locator_v2)(
+        void* sink_ctx,
+        const ads_locator_segment_v1_2_t* segment);
+    ads_status_t (*open_child_stream_v2)(
+        void* sink_ctx,
+        const char* entry_path_utf8,
+        size_t entry_path_len,
+        uint64_t known_len,
+        uint8_t has_known_len,
+        const ads_locator_segment_v1_2_t* locator,
+        const char* mime_hint_utf8,
+        size_t mime_hint_len,
+        ads_child_stream_v1_t* out_child);
+    ads_status_t (*emit_record_batch_v2)(
+        void* sink_ctx,
+        const ads_record_field_v1_2_t* fields,
+        size_t field_count);
+    ads_status_t (*emit_progress)(
+        void* sink_ctx,
+        uint64_t scanned_bytes_delta,
+        const char* structural_unit_utf8,
+        size_t structural_unit_len,
+        uint64_t current,
+        uint8_t has_total,
+        uint64_t total);
+    ads_status_t (*skip)(
+        void* sink_ctx,
+        uint32_t reason_code);
 } ads_extractor_sink_v1_t;
+
+#define ADS_EXTRACTOR_SINK_MIN_V1_1_STRUCT_SIZE \
+    (offsetof(ads_extractor_sink_v1_t, check_cancelled) + sizeof(((ads_extractor_sink_v1_t*)0)->check_cancelled))
+#define ADS_EXTRACTOR_SINK_V1_2_STRUCT_SIZE sizeof(ads_extractor_sink_v1_t)
 
 typedef struct ads_extractor_ops_v1_t {
     uint32_t struct_size;
@@ -296,9 +520,36 @@ typedef struct ads_extractor_ops_v1_t {
         const ads_host_api_v1_t* host,
         const ads_extractor_source_v1_t* source,
         const ads_extractor_sink_v1_t* sink);
+    /* v1.2 tail */
+    ads_status_t (*get_capabilities)(
+        void* state,
+        ads_extractor_capabilities_v1_2_t* out_caps);
+    ads_status_t (*extract_stream_v2)(
+        void* state,
+        const ads_host_api_v1_t* host,
+        const ads_extractor_source_v1_t* source,
+        const ads_extract_context_v1_2_t* ctx,
+        const ads_extractor_sink_v1_t* sink,
+        ads_extract_outcome_v1_2_t* out_outcome);
+    ads_status_t (*resolve_locator_text)(
+        void* state,
+        const ads_host_api_v1_t* host,
+        const ads_extractor_source_v1_t* source,
+        const ads_locator_segment_v1_2_t* segments,
+        size_t segment_count,
+        ads_mutable_slice_v1_t* out_json_buf);
+    ads_status_t (*resolve_archive_entry)(
+        void* state,
+        const ads_host_api_v1_t* host,
+        const ads_extractor_source_v1_t* source,
+        const char* entry_path_utf8,
+        size_t entry_path_len,
+        const ads_child_stream_v1_t* out_child_stream);
 } ads_extractor_ops_v1_t;
 
-#define ADS_EXTRACTOR_OPS_MIN_V1_STRUCT_SIZE sizeof(ads_extractor_ops_v1_t)
+#define ADS_EXTRACTOR_OPS_MIN_V1_STRUCT_SIZE \
+    (offsetof(ads_extractor_ops_v1_t, extract_stream) + sizeof(((ads_extractor_ops_v1_t*)0)->extract_stream))
+#define ADS_EXTRACTOR_OPS_V1_2_STRUCT_SIZE sizeof(ads_extractor_ops_v1_t)
 
 enum {
     ADS_CONNECTOR_OPEN_READ = 1,
@@ -351,12 +602,6 @@ typedef struct ads_record_row_v1_t {
     size_t field_count;
 } ads_record_row_v1_t;
 
-typedef struct ads_mutable_slice_v1_t {
-    uint8_t* ptr;
-    size_t cap;
-    size_t len;
-} ads_mutable_slice_v1_t;
-
 typedef struct ads_connector_ops_v1_t {
     uint32_t struct_size;
     ads_status_t (*discover)(
@@ -391,7 +636,13 @@ typedef struct ads_export_sink_v1_t {
     void* sink_ctx;
     ads_status_t (*write)(void* sink_ctx, const uint8_t* ptr, size_t len);
     ads_status_t (*flush)(void* sink_ctx);
+    /* v1.2 tail */
+    uint8_t (*check_cancelled)(void* sink_ctx);
 } ads_export_sink_v1_t;
+
+#define ADS_EXPORT_SINK_MIN_V1_1_STRUCT_SIZE \
+    (offsetof(ads_export_sink_v1_t, flush) + sizeof(((ads_export_sink_v1_t*)0)->flush))
+#define ADS_EXPORT_SINK_V1_2_STRUCT_SIZE sizeof(ads_export_sink_v1_t)
 
 typedef struct ads_export_object_v1_t {
     uint32_t struct_size;
@@ -404,6 +655,33 @@ typedef struct ads_export_object_v1_t {
     uint64_t total_bytes;
     uint64_t finding_count;
 } ads_export_object_v1_t;
+
+enum {
+    ADS_EXPORT_OBJECT_STATUS_AFFECTED = 1,
+    ADS_EXPORT_OBJECT_STATUS_CLEAN = 2,
+    ADS_EXPORT_OBJECT_STATUS_SKIPPED = 3,
+    ADS_EXPORT_OBJECT_STATUS_ERRORED = 4
+};
+
+typedef struct ads_export_object_v1_2_t {
+    uint32_t struct_size;
+    uint32_t status;
+    uint64_t object_id;
+    const char* source_uri_utf8;
+    size_t source_uri_len;
+    const char* format_utf8;
+    size_t format_len;
+    uint64_t total_bytes;
+    uint64_t finding_count;
+    uint64_t scanned_bytes;
+    uint64_t distinct_value_count;
+    const char* skip_reason_utf8;
+    size_t skip_reason_len;
+    const char* error_message_utf8;
+    size_t error_message_len;
+} ads_export_object_v1_2_t;
+
+#define ADS_EXPORT_OBJECT_V1_2_STRUCT_SIZE sizeof(ads_export_object_v1_2_t)
 
 typedef struct ads_export_finding_v1_t {
     uint32_t struct_size;
@@ -434,6 +712,39 @@ typedef struct ads_export_finding_v1_t {
     uint32_t reserved;
 } ads_export_finding_v1_t;
 
+typedef struct ads_export_finding_v1_2_t {
+    uint32_t struct_size;
+    uint16_t severity;
+    uint16_t confidence_bp;
+    uint64_t object_id;
+    const char* source_uri_utf8;
+    size_t source_uri_len;
+    const char* format_utf8;
+    size_t format_len;
+    const char* detector_key_utf8;
+    size_t detector_key_len;
+    const char* detector_name_utf8;
+    size_t detector_name_len;
+    const char* category_utf8;
+    size_t category_len;
+    const char* jurisdiction_utf8;
+    size_t jurisdiction_len;
+    const char* masked_preview_utf8;
+    size_t masked_preview_len;
+    const char* locator_utf8;
+    size_t locator_len;
+    const char* sanitized_context_utf8;
+    size_t sanitized_context_len;
+    const char* raw_value_utf8;
+    size_t raw_value_len;
+    uint32_t reveal_status;
+    uint32_t reserved;
+    const char* value_hmac_utf8;
+    size_t value_hmac_len;
+} ads_export_finding_v1_2_t;
+
+#define ADS_EXPORT_FINDING_V1_2_STRUCT_SIZE sizeof(ads_export_finding_v1_2_t)
+
 typedef struct ads_export_distinct_v1_t {
     uint32_t struct_size;
     uint16_t severity;
@@ -453,6 +764,30 @@ typedef struct ads_export_distinct_v1_t {
     uint32_t reveal_status;
     uint32_t reserved2;
 } ads_export_distinct_v1_t;
+
+typedef struct ads_export_distinct_v1_2_t {
+    uint32_t struct_size;
+    uint16_t severity;
+    uint16_t reserved;
+    uint64_t total_count;
+    uint64_t affected_object_count;
+    const char* detector_key_utf8;
+    size_t detector_key_len;
+    const char* detector_name_utf8;
+    size_t detector_name_len;
+    const char* category_utf8;
+    size_t category_len;
+    const char* masked_preview_utf8;
+    size_t masked_preview_len;
+    const char* raw_value_utf8;
+    size_t raw_value_len;
+    uint32_t reveal_status;
+    uint32_t reserved2;
+    const char* value_hmac_utf8;
+    size_t value_hmac_len;
+} ads_export_distinct_v1_2_t;
+
+#define ADS_EXPORT_DISTINCT_V1_2_STRUCT_SIZE sizeof(ads_export_distinct_v1_2_t)
 
 typedef struct ads_exporter_ops_v1_t {
     uint32_t struct_size;
@@ -478,9 +813,32 @@ typedef struct ads_exporter_ops_v1_t {
         void* export_ctx,
         const ads_export_distinct_v1_t* distinct);
     ads_status_t (*finish_export)(void* state, void* export_ctx);
+    /* v1.2 tail */
+    ads_status_t (*begin_export_v2)(
+        void* state,
+        const ads_host_api_v1_t* host,
+        const uint8_t* meta_json,
+        size_t meta_json_len,
+        const ads_export_sink_v1_t* sink_write_cb,
+        void** out_export_ctx);
+    ads_status_t (*write_object_v2)(
+        void* state,
+        void* export_ctx,
+        const ads_export_object_v1_2_t* object);
+    ads_status_t (*write_finding_v2)(
+        void* state,
+        void* export_ctx,
+        const ads_export_finding_v1_2_t* finding);
+    ads_status_t (*write_distinct_v2)(
+        void* state,
+        void* export_ctx,
+        const ads_export_distinct_v1_2_t* distinct);
+    void (*abort_export)(void* state, void* export_ctx);
 } ads_exporter_ops_v1_t;
 
-#define ADS_EXPORTER_OPS_MIN_V1_STRUCT_SIZE sizeof(ads_exporter_ops_v1_t)
+#define ADS_EXPORTER_OPS_MIN_V1_STRUCT_SIZE \
+    (offsetof(ads_exporter_ops_v1_t, finish_export) + sizeof(((ads_exporter_ops_v1_t*)0)->finish_export))
+#define ADS_EXPORTER_OPS_V1_2_STRUCT_SIZE sizeof(ads_exporter_ops_v1_t)
 
 typedef struct ads_plugin_descriptor_v1_t {
     uint32_t abi_version;

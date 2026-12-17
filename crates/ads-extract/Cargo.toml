@@ -32,6 +32,7 @@ memchr = "2"
 quick-xml = { version = "0.41", features = ["encoding"] }
 ruzstd = "0.9"
 saphyr-parser = "0.4"
+sevenz-rust2 = { version = "0.21.1", default-features = false, features = ["aes256", "deflate", "ppmd", "util"] }
 simdutf8 = "0.1"
 struson = "0.7"
 tar = "0.4"
@@ -42,6 +43,7 @@ zeroize = "1.9"
 ads-mask = { version = "0.1.0", path = "../ads-mask" }
 ciborium = "0.2"
 ed25519-dalek = { version = "3.0", default-features = false, features = ["fast", "zeroize"] }
+sevenz-rust2 = { version = "0.21.1", default-features = false, features = ["compress"] }
 
 [lints]
 workspace = true

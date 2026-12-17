@@ -5,19 +5,34 @@ use std::sync::Arc;
 
 use ads_mem::{MIB, MemoryGovernor, MemoryProfile};
 use ads_plugin::native_abi::{
-    ADS_ABI_MINOR_V1_1, ADS_ABI_V1, ADS_ANALYZER_OPS_MIN_V1_STRUCT_SIZE,
+    ADS_ABI_MINOR_V1_1, ADS_ABI_MINOR_V1_2, ADS_ABI_V1, ADS_ANALYZER_OPS_MIN_V1_STRUCT_SIZE,
     ADS_CONNECTOR_OPS_MIN_V1_STRUCT_SIZE, ADS_ENGINE_OPS_MIN_V1_STRUCT_SIZE,
-    ADS_EXPORTER_OPS_MIN_V1_STRUCT_SIZE, ADS_EXTRACTOR_OPS_MIN_V1_STRUCT_SIZE,
-    ADS_PLUGIN_MIN_V1_STRUCT_SIZE, ADS_VALIDATOR_OPS_MIN_V1_STRUCT_SIZE, AdsAnalyzerOpsV1,
+    ADS_ERR_INVALID_ARGUMENT, ADS_EXPORT_DISTINCT_V1_2_STRUCT_SIZE,
+    ADS_EXPORT_FINDING_V1_2_STRUCT_SIZE, ADS_EXPORT_OBJECT_V1_2_STRUCT_SIZE,
+    ADS_EXPORT_SINK_MIN_V1_1_STRUCT_SIZE, ADS_EXPORT_SINK_V1_2_STRUCT_SIZE,
+    ADS_EXPORTER_OPS_MIN_V1_STRUCT_SIZE, ADS_EXPORTER_OPS_V1_2_STRUCT_SIZE,
+    ADS_EXTRACT_CONTEXT_V1_2_STRUCT_SIZE, ADS_EXTRACT_OUTCOME_V1_2_STRUCT_SIZE,
+    ADS_EXTRACTOR_CAPABILITIES_V1_2_STRUCT_SIZE, ADS_EXTRACTOR_OPS_MIN_V1_STRUCT_SIZE,
+    ADS_EXTRACTOR_OPS_V1_2_STRUCT_SIZE, ADS_EXTRACTOR_SINK_MIN_V1_1_STRUCT_SIZE,
+    ADS_EXTRACTOR_SINK_V1_2_STRUCT_SIZE, ADS_HOST_API_MIN_V1_1_STRUCT_SIZE,
+    ADS_HOST_API_V1_2_STRUCT_SIZE, ADS_LOCATOR_DB_RECORD, ADS_LOCATOR_DOCUMENT_PAGE,
+    ADS_LOCATOR_SEGMENT_V1_2_STRUCT_SIZE, ADS_LOCATOR_SPREADSHEET_CELL,
+    ADS_OFFSET_MAP_V1_2_STRUCT_SIZE, ADS_PLUGIN_MIN_V1_STRUCT_SIZE,
+    ADS_RECORD_FIELD_V1_2_STRUCT_SIZE, ADS_VALIDATOR_OPS_MIN_V1_STRUCT_SIZE, AdsAnalyzerOpsV1,
     AdsChildStreamV1, AdsChunkInputV1, AdsConnectorOpsV1, AdsDiscoverCallbacksV1,
     AdsDiscoveredObjectV1, AdsEngineMatchV1, AdsEngineOpsV1, AdsExportDistinctV1,
-    AdsExportFindingV1, AdsExportObjectV1, AdsExportSinkV1, AdsExporterOpsV1, AdsExtractorOpsV1,
-    AdsExtractorSinkV1, AdsExtractorSourceV1, AdsExtractorTierScoreV1, AdsHostApi,
-    AdsLocatorSegmentV1, AdsMutableSliceV1, AdsPluginDescriptorV1, AdsPluginEntryV1Fn,
-    AdsPluginOpsV1, AdsProbeInfoV1, AdsRecordFieldV1, AdsRecordRowV1, AdsSpanFindingV1,
-    NativeValidatorPlugin, validate_plugin_descriptor, validate_plugin_descriptor_v1_1,
+    AdsExportDistinctV1_2, AdsExportFindingV1, AdsExportFindingV1_2, AdsExportObjectV1,
+    AdsExportObjectV1_2, AdsExportSinkV1, AdsExporterOpsV1, AdsExtractContextV1_2,
+    AdsExtractOutcomeV1_2, AdsExtractorCapabilitiesV1_2, AdsExtractorOpsV1, AdsExtractorSinkV1,
+    AdsExtractorSourceV1, AdsExtractorTierScoreV1, AdsHostApi, AdsHostApiV1, AdsLocatorSegmentV1,
+    AdsLocatorSegmentV1_2, AdsMutableSliceV1, AdsOffsetMapEntryV1_2, AdsOffsetMapV1_2,
+    AdsPluginDescriptorV1, AdsPluginEntryV1Fn, AdsPluginOpsV1, AdsProbeInfoV1, AdsRecordFieldV1,
+    AdsRecordFieldV1_2, AdsRecordRowV1, AdsSpanFindingV1, NativeValidatorPlugin,
+    decode_locator_segment_v1_2, validate_plugin_descriptor, validate_plugin_descriptor_v1_1,
+    validate_plugin_descriptor_v1_2,
 };
 use ads_plugin::{PluginError, PluginKind};
+use ads_types::LocatorSegment as CoreLocatorSegment;
 use ads_validate::Verdict;
 use tempfile::TempDir;
 
@@ -1103,20 +1118,27 @@ fn c11_abi_v1_1_struct_layout_parity() {
             std::mem::size_of::<AdsEngineOpsV1>(),
         ),
         (
-            ADS_EXTRACTOR_OPS_MIN_V1_STRUCT_SIZE,
-            std::mem::size_of::<AdsExtractorOpsV1>(),
-        ),
-        (
             ADS_CONNECTOR_OPS_MIN_V1_STRUCT_SIZE,
             std::mem::size_of::<AdsConnectorOpsV1>(),
-        ),
-        (
-            ADS_EXPORTER_OPS_MIN_V1_STRUCT_SIZE,
-            std::mem::size_of::<AdsExporterOpsV1>(),
         ),
     ] {
         assert_eq!(min_const as usize, rust_sz);
     }
+
+    assert!(
+        (ADS_EXTRACTOR_OPS_MIN_V1_STRUCT_SIZE as usize) <= std::mem::size_of::<AdsExtractorOpsV1>()
+    );
+    assert!(
+        (ADS_EXPORTER_OPS_MIN_V1_STRUCT_SIZE as usize) <= std::mem::size_of::<AdsExporterOpsV1>()
+    );
+    assert_eq!(
+        ADS_EXTRACTOR_OPS_V1_2_STRUCT_SIZE as usize,
+        std::mem::size_of::<AdsExtractorOpsV1>()
+    );
+    assert_eq!(
+        ADS_EXPORTER_OPS_V1_2_STRUCT_SIZE as usize,
+        std::mem::size_of::<AdsExporterOpsV1>()
+    );
 }
 
 #[test]
@@ -1262,5 +1284,715 @@ fn c11_abi_v1_1_rejects_bad_abi_version_descriptor_size_null_ops_and_null_fn() {
     assert!(matches!(
         err_missing_fn,
         Err(PluginError::InvalidStructSize { found: 0, .. })
+    ));
+}
+
+const C11_V1_2_LAYOUT_AND_DESCRIPTORS_SOURCE: &str = r#"
+#include "ads_plugin.h"
+#include <stddef.h>
+#include <stdint.h>
+
+static ads_status_t v12_probe(
+    void* state,
+    const ads_probe_info_v1_t* probe_info,
+    ads_extractor_tier_score_v1_t* out_tier_score)
+{
+    (void)state;
+    (void)probe_info;
+    (void)out_tier_score;
+    return ADS_OK;
+}
+
+static ads_status_t v12_get_caps(
+    void* state,
+    ads_extractor_capabilities_v1_2_t* out_caps)
+{
+    (void)state;
+    out_caps->struct_size = (uint32_t)ADS_EXTRACTOR_CAPABILITIES_V1_2_STRUCT_SIZE;
+    out_caps->format_name_utf8 = "rar";
+    out_caps->format_name_len = 3;
+    out_caps->supported_formats_utf8 = "rar;cab;iso";
+    out_caps->supported_formats_len = 11;
+    out_caps->is_container = 1;
+    out_caps->requires_random_access = 1;
+    out_caps->supports_reveal_resolve = 1;
+    return ADS_OK;
+}
+
+static ads_status_t v12_extract_stream_v2(
+    void* state,
+    const ads_host_api_v1_t* host,
+    const ads_extractor_source_v1_t* source,
+    const ads_extract_context_v1_2_t* ctx,
+    const ads_extractor_sink_v1_t* sink,
+    ads_extract_outcome_v1_2_t* out_outcome)
+{
+    (void)state;
+    (void)host;
+    (void)source;
+    (void)ctx;
+    (void)sink;
+    out_outcome->struct_size = (uint32_t)ADS_EXTRACT_OUTCOME_V1_2_STRUCT_SIZE;
+    out_outcome->kind = ADS_EXTRACT_OUTCOME_COMPLETED;
+    return ADS_OK;
+}
+
+static ads_status_t v12_resolve_locator_text(
+    void* state,
+    const ads_host_api_v1_t* host,
+    const ads_extractor_source_v1_t* source,
+    const ads_locator_segment_v1_2_t* segments,
+    size_t segment_count,
+    ads_mutable_slice_v1_t* out_json_buf)
+{
+    (void)state;
+    (void)host;
+    (void)source;
+    (void)segments;
+    (void)segment_count;
+    (void)out_json_buf;
+    return ADS_OK;
+}
+
+static ads_status_t v12_resolve_archive_entry(
+    void* state,
+    const ads_host_api_v1_t* host,
+    const ads_extractor_source_v1_t* source,
+    const char* entry_path_utf8,
+    size_t entry_path_len,
+    const ads_child_stream_v1_t* out_child_stream)
+{
+    (void)state;
+    (void)host;
+    (void)source;
+    (void)entry_path_utf8;
+    (void)entry_path_len;
+    (void)out_child_stream;
+    return ADS_OK;
+}
+
+static const ads_extractor_ops_v1_t V12_EXTRACTOR_OPS = {
+    .struct_size = (uint32_t)ADS_EXTRACTOR_OPS_V1_2_STRUCT_SIZE,
+    .probe = &v12_probe,
+    .extract_stream = NULL,
+    .get_capabilities = &v12_get_caps,
+    .extract_stream_v2 = &v12_extract_stream_v2,
+    .resolve_locator_text = &v12_resolve_locator_text,
+    .resolve_archive_entry = &v12_resolve_archive_entry,
+};
+
+ads_status_t entry_v12_extractor(const ads_host_api_v1_t* host, ads_plugin_descriptor_v1_t* out_desc) {
+    (void)host;
+    out_desc->abi_version = ADS_ABI_V1;
+    out_desc->struct_size = (uint32_t)ADS_PLUGIN_MIN_V1_STRUCT_SIZE;
+    out_desc->kind = ADS_PLUGIN_KIND_EXTRACTOR;
+    out_desc->flags = ADS_ABI_MINOR_V1_2;
+    out_desc->id_utf8 = "v12-extractor";
+    out_desc->version_utf8 = "1.2.0";
+    out_desc->init = NULL;
+    out_desc->shutdown = NULL;
+    out_desc->ops = &V12_EXTRACTOR_OPS;
+    return ADS_OK;
+}
+
+size_t ads_c11_v12_struct_sizes(size_t* out_sizes, size_t cap) {
+    size_t sizes[] = {
+        sizeof(ads_host_api_v1_t),
+        ADS_HOST_API_MIN_V1_1_STRUCT_SIZE,
+        sizeof(ads_offset_map_entry_v1_2_t),
+        sizeof(ads_offset_map_v1_2_t),
+        sizeof(ads_locator_segment_v1_2_t),
+        sizeof(ads_record_field_v1_2_t),
+        sizeof(ads_extractor_capabilities_v1_2_t),
+        sizeof(ads_extract_context_v1_2_t),
+        sizeof(ads_extract_outcome_v1_2_t),
+        sizeof(ads_extractor_sink_v1_t),
+        ADS_EXTRACTOR_SINK_MIN_V1_1_STRUCT_SIZE,
+        sizeof(ads_extractor_ops_v1_t),
+        ADS_EXTRACTOR_OPS_MIN_V1_STRUCT_SIZE,
+        sizeof(ads_export_sink_v1_t),
+        ADS_EXPORT_SINK_MIN_V1_1_STRUCT_SIZE,
+        sizeof(ads_export_object_v1_2_t),
+        sizeof(ads_export_finding_v1_2_t),
+        sizeof(ads_export_distinct_v1_2_t),
+        sizeof(ads_exporter_ops_v1_t),
+        ADS_EXPORTER_OPS_MIN_V1_STRUCT_SIZE,
+    };
+    size_t count = sizeof(sizes) / sizeof(sizes[0]);
+    for (size_t i = 0; i < count && i < cap; i++) {
+        out_sizes[i] = sizes[i];
+    }
+    return count;
+}
+"#;
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn c11_abi_v1_2_struct_layout_parity_descriptors_and_64bit_locators() {
+    assert_eq!(ADS_ABI_MINOR_V1_2, 2);
+
+    let tmp = TempDir::new().expect("tempdir");
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let include_dir = manifest_dir.join("../../spec/c");
+    let src_path = tmp.path().join("test_plugin_v12.c");
+    let so_path = tmp.path().join("libtest_plugin_v12.so");
+    std::fs::write(&src_path, C11_V1_2_LAYOUT_AND_DESCRIPTORS_SOURCE).expect("write v12.c");
+
+    let output = Command::new("cc")
+        .args([
+            "-std=c11", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC",
+        ])
+        .arg("-I")
+        .arg(&include_dir)
+        .arg(&src_path)
+        .arg("-o")
+        .arg(&so_path)
+        .output()
+        .expect("invoke cc");
+    assert!(
+        output.status.success(),
+        "C11 v1.2 compilation failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let lib = LoadedSharedLib::open(&so_path);
+    let c_sizes_sym = CString::new("ads_c11_v12_struct_sizes").unwrap();
+    #[allow(unsafe_code)]
+    let c_sizes_ptr = unsafe { libc::dlsym(lib.handle, c_sizes_sym.as_ptr()) };
+    assert!(!c_sizes_ptr.is_null());
+    #[allow(unsafe_code)]
+    let c_sizes_fn: unsafe extern "C" fn(*mut usize, usize) -> usize =
+        unsafe { std::mem::transmute(c_sizes_ptr) };
+
+    let mut c_sizes = [0usize; 32];
+    #[allow(unsafe_code)]
+    let count = unsafe { c_sizes_fn(c_sizes.as_mut_ptr(), c_sizes.len()) };
+
+    let rust_sizes = [
+        ("AdsHostApiV1", std::mem::size_of::<AdsHostApiV1>()),
+        (
+            "ADS_HOST_API_MIN_V1_1_STRUCT_SIZE",
+            ADS_HOST_API_MIN_V1_1_STRUCT_SIZE as usize,
+        ),
+        (
+            "AdsOffsetMapEntryV1_2",
+            std::mem::size_of::<AdsOffsetMapEntryV1_2>(),
+        ),
+        ("AdsOffsetMapV1_2", std::mem::size_of::<AdsOffsetMapV1_2>()),
+        (
+            "AdsLocatorSegmentV1_2",
+            std::mem::size_of::<AdsLocatorSegmentV1_2>(),
+        ),
+        (
+            "AdsRecordFieldV1_2",
+            std::mem::size_of::<AdsRecordFieldV1_2>(),
+        ),
+        (
+            "AdsExtractorCapabilitiesV1_2",
+            std::mem::size_of::<AdsExtractorCapabilitiesV1_2>(),
+        ),
+        (
+            "AdsExtractContextV1_2",
+            std::mem::size_of::<AdsExtractContextV1_2>(),
+        ),
+        (
+            "AdsExtractOutcomeV1_2",
+            std::mem::size_of::<AdsExtractOutcomeV1_2>(),
+        ),
+        (
+            "AdsExtractorSinkV1",
+            std::mem::size_of::<AdsExtractorSinkV1>(),
+        ),
+        (
+            "ADS_EXTRACTOR_SINK_MIN_V1_1_STRUCT_SIZE",
+            ADS_EXTRACTOR_SINK_MIN_V1_1_STRUCT_SIZE as usize,
+        ),
+        (
+            "AdsExtractorOpsV1",
+            std::mem::size_of::<AdsExtractorOpsV1>(),
+        ),
+        (
+            "ADS_EXTRACTOR_OPS_MIN_V1_STRUCT_SIZE",
+            ADS_EXTRACTOR_OPS_MIN_V1_STRUCT_SIZE as usize,
+        ),
+        ("AdsExportSinkV1", std::mem::size_of::<AdsExportSinkV1>()),
+        (
+            "ADS_EXPORT_SINK_MIN_V1_1_STRUCT_SIZE",
+            ADS_EXPORT_SINK_MIN_V1_1_STRUCT_SIZE as usize,
+        ),
+        (
+            "AdsExportObjectV1_2",
+            std::mem::size_of::<AdsExportObjectV1_2>(),
+        ),
+        (
+            "AdsExportFindingV1_2",
+            std::mem::size_of::<AdsExportFindingV1_2>(),
+        ),
+        (
+            "AdsExportDistinctV1_2",
+            std::mem::size_of::<AdsExportDistinctV1_2>(),
+        ),
+        ("AdsExporterOpsV1", std::mem::size_of::<AdsExporterOpsV1>()),
+        (
+            "ADS_EXPORTER_OPS_MIN_V1_STRUCT_SIZE",
+            ADS_EXPORTER_OPS_MIN_V1_STRUCT_SIZE as usize,
+        ),
+    ];
+    assert_eq!(count, rust_sizes.len());
+    for (idx, (name, rust_sz)) in rust_sizes.iter().enumerate() {
+        assert_eq!(
+            c_sizes[idx], *rust_sz,
+            "v1.2 ABI struct size mismatch for {name}: C={}, Rust={rust_sz}",
+            c_sizes[idx]
+        );
+    }
+
+    assert_eq!(
+        ADS_HOST_API_V1_2_STRUCT_SIZE as usize,
+        std::mem::size_of::<AdsHostApiV1>()
+    );
+    assert_eq!(
+        ADS_OFFSET_MAP_V1_2_STRUCT_SIZE as usize,
+        std::mem::size_of::<AdsOffsetMapV1_2>()
+    );
+    assert_eq!(
+        ADS_LOCATOR_SEGMENT_V1_2_STRUCT_SIZE as usize,
+        std::mem::size_of::<AdsLocatorSegmentV1_2>()
+    );
+    assert_eq!(
+        ADS_RECORD_FIELD_V1_2_STRUCT_SIZE as usize,
+        std::mem::size_of::<AdsRecordFieldV1_2>()
+    );
+    assert_eq!(
+        ADS_EXTRACTOR_CAPABILITIES_V1_2_STRUCT_SIZE as usize,
+        std::mem::size_of::<AdsExtractorCapabilitiesV1_2>()
+    );
+    assert_eq!(
+        ADS_EXTRACT_CONTEXT_V1_2_STRUCT_SIZE as usize,
+        std::mem::size_of::<AdsExtractContextV1_2>()
+    );
+    assert_eq!(
+        ADS_EXTRACT_OUTCOME_V1_2_STRUCT_SIZE as usize,
+        std::mem::size_of::<AdsExtractOutcomeV1_2>()
+    );
+    assert_eq!(
+        ADS_EXTRACTOR_SINK_V1_2_STRUCT_SIZE as usize,
+        std::mem::size_of::<AdsExtractorSinkV1>()
+    );
+    assert_eq!(
+        ADS_EXPORT_SINK_V1_2_STRUCT_SIZE as usize,
+        std::mem::size_of::<AdsExportSinkV1>()
+    );
+    assert_eq!(
+        ADS_EXPORT_OBJECT_V1_2_STRUCT_SIZE as usize,
+        std::mem::size_of::<AdsExportObjectV1_2>()
+    );
+    assert_eq!(
+        ADS_EXPORT_FINDING_V1_2_STRUCT_SIZE as usize,
+        std::mem::size_of::<AdsExportFindingV1_2>()
+    );
+    assert_eq!(
+        ADS_EXPORT_DISTINCT_V1_2_STRUCT_SIZE as usize,
+        std::mem::size_of::<AdsExportDistinctV1_2>()
+    );
+
+    // Host API carries module_dir_utf8 cleanly.
+    let governor = governor_with_1mib_compute_scratch();
+    let host = AdsHostApi::for_kind(Arc::clone(&governor), PluginKind::Extractor)
+        .with_module_dir("/opt/ads/plugins/modules/ads-extractor-pdfium");
+    let table = host.v1_table();
+    assert_eq!(table.struct_size, ADS_HOST_API_V1_2_STRUCT_SIZE);
+    assert!(!table.module_dir_utf8.is_null());
+    #[allow(unsafe_code)]
+    let dir_bytes = unsafe {
+        std::slice::from_raw_parts(table.module_dir_utf8.cast::<u8>(), table.module_dir_len)
+    };
+    assert_eq!(
+        std::str::from_utf8(dir_bytes).unwrap(),
+        "/opt/ads/plugins/modules/ads-extractor-pdfium"
+    );
+
+    // validate_plugin_descriptor_v1_2 accepts v1.2 extractor descriptor.
+    let entry = lib.get_entry("entry_v12_extractor");
+    let mut desc = AdsPluginDescriptorV1::pre_populated();
+    #[allow(unsafe_code)]
+    let st = unsafe { entry(&raw const table, &raw mut desc) };
+    assert_eq!(st, 0);
+    #[allow(unsafe_code)]
+    let ops = unsafe { validate_plugin_descriptor_v1_2(&desc, PluginKind::Extractor) }
+        .expect("v1.2 extractor descriptor must validate");
+    assert!(matches!(ops, AdsPluginOpsV1::Extractor(e) if e.extract_stream_v2.is_some()));
+
+    // validate_plugin_descriptor_v1_2 also accepts v1.1 descriptors!
+    let v11_so = compile_c11_v11_plugin(&tmp);
+    let v11_lib = LoadedSharedLib::open(&v11_so);
+    let v11_entry = v11_lib.get_entry("entry_v11_extractor");
+    let mut v11_desc = AdsPluginDescriptorV1::pre_populated();
+    #[allow(unsafe_code)]
+    let v11_status = unsafe { v11_entry(&raw const table, &raw mut v11_desc) };
+    assert_eq!(v11_status, 0);
+    #[allow(unsafe_code)]
+    let v11_ops = unsafe { validate_plugin_descriptor_v1_2(&v11_desc, PluginKind::Extractor) }
+        .expect("v1.2 validator must remain backwards-compatible with v1.1 extractor");
+    assert!(matches!(
+        v11_ops,
+        AdsPluginOpsV1::Extractor(e) if e.extract_stream.is_some() && e.extract_stream_v2.is_none()
+    ));
+
+    // 64-bit DbRecord row_locator > 2^32 preserved without truncation; DocumentPage/SpreadsheetCell overflow -> ADS_ERR_INVALID_ARGUMENT.
+    let table_name = b"records";
+    let row_loc = b"rg=12:row=5000000000";
+    let col_name = b"ssn";
+    let db_seg = AdsLocatorSegmentV1_2 {
+        struct_size: ADS_LOCATOR_SEGMENT_V1_2_STRUCT_SIZE,
+        kind: ADS_LOCATOR_DB_RECORD,
+        page_or_row: 5_000_000_000,
+        col: 0,
+        has_byte_range: 0,
+        reserved: [0; 7],
+        start: 0,
+        end: 0,
+        primary_utf8: table_name.as_ptr().cast(),
+        primary_len: table_name.len(),
+        secondary_utf8: row_loc.as_ptr().cast(),
+        secondary_len: row_loc.len(),
+        schema_utf8: std::ptr::null(),
+        schema_len: 0,
+        column_utf8: col_name.as_ptr().cast(),
+        column_len: col_name.len(),
+        pk_hash: [0; 16],
+    };
+    #[allow(unsafe_code)]
+    let decoded_db = unsafe { decode_locator_segment_v1_2(&db_seg) }
+        .expect("DbRecord 64-bit row_locator must decode cleanly");
+    assert_eq!(
+        decoded_db,
+        CoreLocatorSegment::DbRecord {
+            schema: None,
+            table: String::from("records"),
+            row_locator: String::from("rg=12:row=5000000000"),
+            column: String::from("ssn"),
+            byte_range: None,
+        }
+    );
+
+    let overflow_page = AdsLocatorSegmentV1_2 {
+        struct_size: ADS_LOCATOR_SEGMENT_V1_2_STRUCT_SIZE,
+        kind: ADS_LOCATOR_DOCUMENT_PAGE,
+        page_or_row: u64::from(u32::MAX) + 1,
+        col: 0,
+        has_byte_range: 0,
+        reserved: [0; 7],
+        start: 0,
+        end: 0,
+        primary_utf8: std::ptr::null(),
+        primary_len: 0,
+        secondary_utf8: std::ptr::null(),
+        secondary_len: 0,
+        schema_utf8: std::ptr::null(),
+        schema_len: 0,
+        column_utf8: std::ptr::null(),
+        column_len: 0,
+        pk_hash: [0; 16],
+    };
+    #[allow(unsafe_code)]
+    let page_err = unsafe { decode_locator_segment_v1_2(&overflow_page) }
+        .expect_err("DocumentPage > u32::MAX must return ADS_ERR_INVALID_ARGUMENT");
+    assert_eq!(page_err, ADS_ERR_INVALID_ARGUMENT);
+
+    let sheet = b"Sheet1";
+    let overflow_cell = AdsLocatorSegmentV1_2 {
+        struct_size: ADS_LOCATOR_SEGMENT_V1_2_STRUCT_SIZE,
+        kind: ADS_LOCATOR_SPREADSHEET_CELL,
+        page_or_row: 1,
+        col: u64::from(u32::MAX) + 1,
+        has_byte_range: 0,
+        reserved: [0; 7],
+        start: 0,
+        end: 0,
+        primary_utf8: sheet.as_ptr().cast(),
+        primary_len: sheet.len(),
+        secondary_utf8: std::ptr::null(),
+        secondary_len: 0,
+        schema_utf8: std::ptr::null(),
+        schema_len: 0,
+        column_utf8: std::ptr::null(),
+        column_len: 0,
+        pk_hash: [0; 16],
+    };
+    #[allow(unsafe_code)]
+    let cell_err = unsafe { decode_locator_segment_v1_2(&overflow_cell) }
+        .expect_err("SpreadsheetCell col > u32::MAX must return ADS_ERR_INVALID_ARGUMENT");
+    assert_eq!(cell_err, ADS_ERR_INVALID_ARGUMENT);
+}
+
+#[test]
+fn descriptor_v12_intermediate_ops_struct_size_does_not_copy_torn_tail_pointer() {
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn dummy_probe(
+        _state: *mut c_void,
+        _probe_info: *const AdsProbeInfoV1,
+        _out_tier_score: *mut AdsExtractorTierScoreV1,
+    ) -> i32 {
+        0
+    }
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn dummy_extract_stream(
+        _state: *mut c_void,
+        _host: *const AdsHostApiV1,
+        _source: *const AdsExtractorSourceV1,
+        _sink: *const AdsExtractorSinkV1,
+    ) -> i32 {
+        0
+    }
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn dummy_init(
+        _host: *const AdsHostApiV1,
+        _cfg_json: *const u8,
+        _cfg_len: usize,
+        _out_state: *mut *mut c_void,
+    ) -> i32 {
+        0
+    }
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn dummy_shutdown(_state: *mut c_void) {}
+
+    let v11_end = ADS_EXTRACTOR_OPS_MIN_V1_STRUCT_SIZE as usize;
+    let intermediate_size = ADS_EXTRACTOR_OPS_MIN_V1_STRUCT_SIZE + 4;
+    let mut raw_ops = AdsExtractorOpsV1 {
+        struct_size: intermediate_size,
+        probe: Some(dummy_probe),
+        extract_stream: Some(dummy_extract_stream),
+        get_capabilities: None,
+        extract_stream_v2: None,
+        resolve_locator_text: None,
+        resolve_archive_entry: None,
+    };
+    #[allow(unsafe_code)]
+    let raw_bytes = unsafe {
+        std::slice::from_raw_parts_mut(
+            (&raw mut raw_ops).cast::<u8>(),
+            std::mem::size_of::<AdsExtractorOpsV1>(),
+        )
+    };
+    raw_bytes[v11_end..v11_end + 4].fill(0xAA);
+
+    let desc = AdsPluginDescriptorV1 {
+        abi_version: ADS_ABI_V1,
+        struct_size: ADS_PLUGIN_MIN_V1_STRUCT_SIZE,
+        kind: PluginKind::Extractor.as_c_u32(),
+        flags: 0,
+        id_utf8: c"test.intermediate.ops".as_ptr(),
+        version_utf8: c"1.0.0".as_ptr(),
+        init: Some(dummy_init),
+        shutdown: Some(dummy_shutdown),
+        ops: (&raw const raw_ops).cast(),
+    };
+
+    #[allow(unsafe_code)]
+    let ops = unsafe { validate_plugin_descriptor_v1_2(&desc, PluginKind::Extractor) }
+        .expect("intermediate ops struct_size >= min_v1 should validate as v1.1 ops");
+    assert!(matches!(
+        ops,
+        AdsPluginOpsV1::Extractor(e)
+            if e.struct_size == ADS_EXTRACTOR_OPS_MIN_V1_STRUCT_SIZE + 4
+                && e.probe.is_some()
+                && e.extract_stream.is_some()
+                && e.get_capabilities.is_none()
+    ));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn validate_plugin_descriptor_v1_2_rejects_null_required_v1_2_ops() {
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn dummy_init(
+        _host: *const AdsHostApiV1,
+        _cfg_json: *const u8,
+        _cfg_len: usize,
+        _out_state: *mut *mut c_void,
+    ) -> i32 {
+        0
+    }
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn dummy_shutdown(_state: *mut c_void) {}
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn dummy_probe(
+        _state: *mut c_void,
+        _probe_info: *const AdsProbeInfoV1,
+        _out_tier_score: *mut AdsExtractorTierScoreV1,
+    ) -> i32 {
+        0
+    }
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn dummy_get_capabilities(
+        _state: *mut c_void,
+        _out_caps: *mut AdsExtractorCapabilitiesV1_2,
+    ) -> i32 {
+        0
+    }
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn dummy_extract_stream_v2(
+        _state: *mut c_void,
+        _host: *const AdsHostApiV1,
+        _source: *const AdsExtractorSourceV1,
+        _ctx: *const AdsExtractContextV1_2,
+        _sink: *const AdsExtractorSinkV1,
+        _out_outcome: *mut AdsExtractOutcomeV1_2,
+    ) -> i32 {
+        0
+    }
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn dummy_finish_export(_state: *mut c_void, _export_ctx: *mut c_void) -> i32 {
+        0
+    }
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn dummy_begin_export_v2(
+        _state: *mut c_void,
+        _host: *const AdsHostApiV1,
+        _meta_json: *const u8,
+        _meta_len: usize,
+        _sink: *const AdsExportSinkV1,
+        _out_export_ctx: *mut *mut c_void,
+    ) -> i32 {
+        0
+    }
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn dummy_write_object_v2(
+        _state: *mut c_void,
+        _export_ctx: *mut c_void,
+        _object: *const AdsExportObjectV1_2,
+    ) -> i32 {
+        0
+    }
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn dummy_write_finding_v2(
+        _state: *mut c_void,
+        _export_ctx: *mut c_void,
+        _finding: *const AdsExportFindingV1_2,
+    ) -> i32 {
+        0
+    }
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn dummy_write_distinct_v2(
+        _state: *mut c_void,
+        _export_ctx: *mut c_void,
+        _distinct: *const AdsExportDistinctV1_2,
+    ) -> i32 {
+        0
+    }
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn dummy_abort_export(_state: *mut c_void, _export_ctx: *mut c_void) {}
+
+    let make_desc = |kind: PluginKind, ops_ptr: *const c_void| AdsPluginDescriptorV1 {
+        abi_version: ADS_ABI_V1,
+        struct_size: ADS_PLUGIN_MIN_V1_STRUCT_SIZE,
+        kind: kind.as_c_u32(),
+        flags: ADS_ABI_MINOR_V1_2,
+        id_utf8: c"test.v12.null.ops".as_ptr(),
+        version_utf8: c"1.2.0".as_ptr(),
+        init: Some(dummy_init),
+        shutdown: Some(dummy_shutdown),
+        ops: ops_ptr,
+    };
+
+    // 1. Extractor v1.2 ops: NULL `get_capabilities` -> InvalidStructSize
+    let ext_missing_caps = AdsExtractorOpsV1 {
+        struct_size: ADS_EXTRACTOR_OPS_V1_2_STRUCT_SIZE,
+        probe: Some(dummy_probe),
+        extract_stream: None,
+        get_capabilities: None,
+        extract_stream_v2: Some(dummy_extract_stream_v2),
+        resolve_locator_text: None,
+        resolve_archive_entry: None,
+    };
+    let desc = make_desc(PluginKind::Extractor, (&raw const ext_missing_caps).cast());
+    #[allow(unsafe_code)]
+    let err = unsafe { validate_plugin_descriptor_v1_2(&desc, PluginKind::Extractor) }
+        .expect_err("NULL get_capabilities must be rejected");
+    assert!(matches!(
+        err,
+        PluginError::InvalidStructSize {
+            component: "ads_extractor_ops_v1_t.get_capabilities",
+            found: 0,
+            min: ADS_EXTRACTOR_OPS_V1_2_STRUCT_SIZE,
+        }
+    ));
+
+    // 2. Extractor v1.2 ops: NULL `extract_stream_v2` -> InvalidStructSize
+    let ext_missing_v2 = AdsExtractorOpsV1 {
+        struct_size: ADS_EXTRACTOR_OPS_V1_2_STRUCT_SIZE,
+        probe: Some(dummy_probe),
+        extract_stream: None,
+        get_capabilities: Some(dummy_get_capabilities),
+        extract_stream_v2: None,
+        resolve_locator_text: None,
+        resolve_archive_entry: None,
+    };
+    let desc = make_desc(PluginKind::Extractor, (&raw const ext_missing_v2).cast());
+    #[allow(unsafe_code)]
+    let err = unsafe { validate_plugin_descriptor_v1_2(&desc, PluginKind::Extractor) }
+        .expect_err("NULL extract_stream_v2 must be rejected");
+    assert!(matches!(
+        err,
+        PluginError::InvalidStructSize {
+            component: "ads_extractor_ops_v1_t.extract_stream_v2",
+            found: 0,
+            min: ADS_EXTRACTOR_OPS_V1_2_STRUCT_SIZE,
+        }
+    ));
+
+    // 3. Exporter v1.2 ops: NULL `begin_export_v2` -> InvalidStructSize
+    let base_exp_ops = AdsExporterOpsV1 {
+        struct_size: ADS_EXPORTER_OPS_V1_2_STRUCT_SIZE,
+        supports_streaming: 1,
+        reserved: [0; 3],
+        format_id_utf8: c"parquet".as_ptr(),
+        begin_export: None,
+        write_object: None,
+        write_finding: None,
+        write_distinct: None,
+        finish_export: Some(dummy_finish_export),
+        begin_export_v2: Some(dummy_begin_export_v2),
+        write_object_v2: Some(dummy_write_object_v2),
+        write_finding_v2: Some(dummy_write_finding_v2),
+        write_distinct_v2: Some(dummy_write_distinct_v2),
+        abort_export: Some(dummy_abort_export),
+    };
+
+    let exp_missing_begin = AdsExporterOpsV1 {
+        begin_export_v2: None,
+        ..base_exp_ops
+    };
+    let desc = make_desc(PluginKind::Exporter, (&raw const exp_missing_begin).cast());
+    #[allow(unsafe_code)]
+    let err = unsafe { validate_plugin_descriptor_v1_2(&desc, PluginKind::Exporter) }
+        .expect_err("NULL begin_export_v2 must be rejected");
+    assert!(matches!(
+        err,
+        PluginError::InvalidStructSize {
+            component: "ads_exporter_ops_v1_t.begin_export_v2",
+            found: 0,
+            min: ADS_EXPORTER_OPS_V1_2_STRUCT_SIZE,
+        }
+    ));
+
+    // 4. Exporter v1.2 ops: NULL `abort_export` -> InvalidStructSize
+    let exp_missing_abort = AdsExporterOpsV1 {
+        abort_export: None,
+        ..base_exp_ops
+    };
+    let desc = make_desc(PluginKind::Exporter, (&raw const exp_missing_abort).cast());
+    #[allow(unsafe_code)]
+    let err = unsafe { validate_plugin_descriptor_v1_2(&desc, PluginKind::Exporter) }
+        .expect_err("NULL abort_export must be rejected");
+    assert!(matches!(
+        err,
+        PluginError::InvalidStructSize {
+            component: "ads_exporter_ops_v1_t.abort_export",
+            found: 0,
+            min: ADS_EXPORTER_OPS_V1_2_STRUCT_SIZE,
+        }
     ));
 }

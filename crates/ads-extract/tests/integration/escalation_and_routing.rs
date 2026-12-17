@@ -199,6 +199,7 @@ impl FormatExtractor for MockPdfTier2Native {
         Ok(ExtractOutcome::Completed {
             estimated: false,
             encoding: Some(String::from("utf-8")),
+            detected_format: None,
         })
     }
 }
@@ -404,6 +405,7 @@ impl FormatExtractor for StubExtractor {
                 Ok(ExtractOutcome::Completed {
                     estimated: false,
                     encoding: None,
+                    detected_format: None,
                 })
             }
             StubOutcome::Skip(reason) => Ok(ExtractOutcome::Skipped(reason.clone())),
@@ -1017,6 +1019,7 @@ impl FormatExtractor for StreamingCommittedExtractor {
         Ok(ExtractOutcome::Completed {
             estimated: false,
             encoding: None,
+            detected_format: None,
         })
     }
 }
@@ -1241,6 +1244,7 @@ impl FormatExtractor for MockPdfiumExtractor {
         Ok(ExtractOutcome::Completed {
             estimated: false,
             encoding: Some(String::from("UTF-8")),
+            detected_format: None,
         })
     }
 }
@@ -1607,5 +1611,453 @@ fn shared_supervisor_observer_and_extract_recursive_isolate_depth1_rollback() {
             "escalate:mock.pdf.tier1",
             "completed:builtin.zip",
         ]
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn multiformat_additional_formats_routing_and_detected_format() {
+    struct MockLibarchiveExtractor;
+    impl FormatExtractor for MockLibarchiveExtractor {
+        fn capabilities(&self) -> ExtractorCapabilities {
+            ExtractorCapabilities::new(
+                "ads-extractor-libarchive",
+                "rar",
+                ExtractorTier::PluginNative,
+            )
+            .with_container(true)
+            .with_additional_formats(["cab", "iso", "cpio", "7z"])
+            .with_extensions(["rar", "cab", "iso", "cpio", "7z"])
+        }
+
+        fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
+            if info.head.starts_with(b"Rar!")
+                || info.head.starts_with(b"MSCF")
+                || info.head.starts_with(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C])
+            {
+                ProbeMatch::Magic
+            } else {
+                ProbeMatch::None
+            }
+        }
+
+        fn extract(
+            &self,
+            input: &mut ExtractInput<'_>,
+            _ctx: &ExtractContext<'_>,
+            emitter: &mut AttemptEmitter<'_>,
+        ) -> Result<ExtractOutcome, ExtractError> {
+            let mut head = [0u8; 6];
+            let n = input.read(&mut head)?;
+            emitter.mark_committed()?;
+            let detected = if head[..n].starts_with(b"MSCF") {
+                Some(String::from("cab"))
+            } else {
+                // Intentionally return None for .7z fallback to verify winning_format ("7z") is preserved!
+                None
+            };
+            Ok(ExtractOutcome::Completed {
+                estimated: false,
+                encoding: None,
+                detected_format: detected,
+            })
+        }
+    }
+
+    struct MockSevenzEscalate;
+    impl FormatExtractor for MockSevenzEscalate {
+        fn capabilities(&self) -> ExtractorCapabilities {
+            ExtractorCapabilities::new("builtin.sevenz", "7z", ExtractorTier::BuiltinStandard)
+                .with_priority(20)
+                .with_container(true)
+                .with_requires_random_access(true)
+                .with_extensions(["7z"])
+        }
+
+        fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
+            if info.head.starts_with(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]) {
+                ProbeMatch::Magic
+            } else {
+                ProbeMatch::None
+            }
+        }
+
+        fn extract(
+            &self,
+            _input: &mut ExtractInput<'_>,
+            _ctx: &ExtractContext<'_>,
+            _emitter: &mut AttemptEmitter<'_>,
+        ) -> Result<ExtractOutcome, ExtractError> {
+            Ok(ExtractOutcome::Escalate(EscalateReason::UnsupportedFilter(
+                String::from("PPMd"),
+            )))
+        }
+    }
+
+    struct MockLegacyOffice;
+    impl FormatExtractor for MockLegacyOffice {
+        fn capabilities(&self) -> ExtractorCapabilities {
+            ExtractorCapabilities::new(
+                "ads-extractor-legacy-office",
+                "legacy_office",
+                ExtractorTier::PluginNative,
+            )
+            .with_extensions(["doc", "xls", "ppt", "msg"])
+        }
+
+        fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
+            if info
+                .head
+                .starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1])
+            {
+                ProbeMatch::Magic
+            } else {
+                ProbeMatch::None
+            }
+        }
+
+        fn extract(
+            &self,
+            _input: &mut ExtractInput<'_>,
+            ctx: &ExtractContext<'_>,
+            emitter: &mut AttemptEmitter<'_>,
+        ) -> Result<ExtractOutcome, ExtractError> {
+            emitter.mark_committed()?;
+            Ok(ExtractOutcome::Completed {
+                estimated: false,
+                encoding: Some(String::from("utf-8")),
+                detected_format: ctx.extension.clone(),
+            })
+        }
+    }
+
+    let mut registry = ExtractorRegistry::with_builtin_extractors();
+    registry.register(Arc::new(MockSevenzEscalate));
+    registry.register(Arc::new(MockLibarchiveExtractor));
+    registry.register(Arc::new(MockLegacyOffice));
+
+    let ctx = ExtractContext::new(test_governor());
+
+    // 1. .7z -> builtin.sevenz escalates -> libarchive fallback, preserving format = "7z"
+    let sevenz_bytes = b"\x37\x7A\xBC\xAF\x27\x1Cdummy7z";
+    let probe_7z = ProbeInfo::new(sevenz_bytes).with_file_name("archive.7z");
+    let chain_7z = registry.escalation_chain(&probe_7z);
+    let ids_7z: Vec<&str> = chain_7z
+        .iter()
+        .map(|c| c.capabilities.id.as_str())
+        .collect();
+    assert_eq!(ids_7z, vec!["builtin.sevenz", "ads-extractor-libarchive"]);
+
+    let mut sink = RecordingSink::default();
+    let out_7z = registry
+        .extract_with_escalation(
+            &probe_7z,
+            &mut ExtractInput::from_slice(sevenz_bytes),
+            &ctx,
+            &mut sink,
+        )
+        .expect("7z fallback succeeds");
+    assert!(
+        matches!(
+            out_7z,
+            ExtractRouteOutcome::Completed {
+                ref extractor_id,
+                ref format,
+                ..
+            } if extractor_id == "ads-extractor-libarchive" && format == "7z"
+        ),
+        "expected libarchive with preserved format='7z', got {out_7z:?}"
+    );
+
+    // 2. .cab -> libarchive with detected_format = Some("cab")
+    let cab_bytes = b"MSCF\x00\x00\x00\x00";
+    let probe_cab = ProbeInfo::new(cab_bytes).with_file_name("setup.cab");
+    let out_cab = registry
+        .extract_with_escalation(
+            &probe_cab,
+            &mut ExtractInput::from_slice(cab_bytes),
+            &ctx,
+            &mut sink,
+        )
+        .expect("cab extraction succeeds");
+    assert!(
+        matches!(
+            out_cab,
+            ExtractRouteOutcome::Completed {
+                ref extractor_id,
+                ref format,
+                ..
+            } if extractor_id == "ads-extractor-libarchive" && format == "cab"
+        ),
+        "expected libarchive with detected format='cab', got {out_cab:?}"
+    );
+
+    // 3. OLE2 .msg -> builtin.ole2 escalates -> legacy-office with detected_format = Some("msg")
+    let mut ole2_bytes = vec![0u8; 512];
+    ole2_bytes[..8].copy_from_slice(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]);
+    ole2_bytes[30..32].copy_from_slice(&9u16.to_le_bytes()); // sector_shift = 9 (512B)
+    ole2_bytes[48..52].copy_from_slice(&0xFFFF_FFFEu32.to_le_bytes()); // ENDOFCHAIN dir sector
+    let probe_msg = ProbeInfo::new(&ole2_bytes).with_file_name("mail.msg");
+    let out_msg = registry
+        .extract_with_escalation(
+            &probe_msg,
+            &mut ExtractInput::from_slice(&ole2_bytes),
+            &ctx,
+            &mut sink,
+        )
+        .expect("ole2 msg escalation succeeds");
+    assert!(
+        matches!(
+            out_msg,
+            ExtractRouteOutcome::Completed {
+                ref extractor_id,
+                ref format,
+                ..
+            } if extractor_id == "ads-extractor-legacy-office" && format == "msg"
+        ),
+        "expected legacy_office with detected format='msg', got {out_msg:?}"
+    );
+
+    // 4. EscalateReason::suggested_plugin maps "msg" -> "ads-extractor-legacy-office"
+    assert_eq!(
+        EscalateReason::Encrypted.suggested_plugin("msg").as_deref(),
+        Some("ads-extractor-legacy-office")
+    );
+}
+
+#[test]
+fn sequential_over_4mib_promotes_to_random_access_before_escalation_rewind() {
+    struct Tier1ReadsPast256KibThenEscalates;
+    impl FormatExtractor for Tier1ReadsPast256KibThenEscalates {
+        fn capabilities(&self) -> ExtractorCapabilities {
+            ExtractorCapabilities::new("mock.pdf.t1", "pdf", ExtractorTier::BuiltinFast)
+                .with_priority(10)
+        }
+
+        fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
+            if info.head.starts_with(b"%PDF-") {
+                ProbeMatch::Magic
+            } else {
+                ProbeMatch::None
+            }
+        }
+
+        fn extract(
+            &self,
+            input: &mut ExtractInput<'_>,
+            _ctx: &ExtractContext<'_>,
+            _emitter: &mut AttemptEmitter<'_>,
+        ) -> Result<ExtractOutcome, ExtractError> {
+            // Read 512 KiB (> DEFAULT_SEQUENTIAL_REPLAY_CAP = 256 KiB) before escalating!
+            let mut buf = vec![0u8; 512 * 1024];
+            input.read_exact(&mut buf)?;
+            Ok(ExtractOutcome::Escalate(EscalateReason::ComplexLayout(
+                String::from("late rotated text"),
+            )))
+        }
+    }
+
+    struct Tier2RequiresRandomAccess;
+    impl FormatExtractor for Tier2RequiresRandomAccess {
+        fn capabilities(&self) -> ExtractorCapabilities {
+            ExtractorCapabilities::new("mock.pdf.t2", "pdf", ExtractorTier::PluginNative)
+                .with_requires_random_access(true)
+        }
+
+        fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
+            if info.head.starts_with(b"%PDF-") {
+                ProbeMatch::Magic
+            } else {
+                ProbeMatch::None
+            }
+        }
+
+        fn extract(
+            &self,
+            input: &mut ExtractInput<'_>,
+            _ctx: &ExtractContext<'_>,
+            emitter: &mut AttemptEmitter<'_>,
+        ) -> Result<ExtractOutcome, ExtractError> {
+            assert!(
+                input.is_random_access(),
+                "input must be promoted to RandomAccess before attempts"
+            );
+            let total = input.known_len().expect("known_len after promotion");
+            let mut head = [0u8; 5];
+            input.read_exact_at(0, &mut head)?;
+            assert_eq!(&head, b"%PDF-");
+            let mut tail = [0u8; 5];
+            input.read_exact_at(total - 5, &mut tail)?;
+            assert_eq!(&tail, b"%%EOF");
+            emitter.mark_committed()?;
+            emitter.emit(ExtractEvent::TextChunk {
+                text: Cow::Borrowed("promoted-ok"),
+                locator_segments: vec![LocatorSegment::DocumentPage { page: 1 }],
+                base_offset: None,
+                encoding: Some(String::from("utf-8")),
+                offset_map: None,
+            })?;
+            Ok(ExtractOutcome::Completed {
+                estimated: false,
+                encoding: Some(String::from("utf-8")),
+                detected_format: None,
+            })
+        }
+    }
+
+    let mut registry = ExtractorRegistry::new();
+    registry.register(Arc::new(Tier1ReadsPast256KibThenEscalates));
+    registry.register(Arc::new(Tier2RequiresRandomAccess));
+
+    // > 4 MiB payload forces spill to SpilledTempFileSource
+    let total_size = 4 * 1024 * 1024 + 64 * 1024;
+    let mut payload = vec![b'A'; total_size];
+    payload[..5].copy_from_slice(b"%PDF-");
+    payload[total_size - 5..].copy_from_slice(b"%%EOF");
+
+    let head = payload[..64].to_vec();
+    let probe = ProbeInfo::new(&head).with_file_name("big.pdf");
+    let mut cursor = io::Cursor::new(payload);
+    let mut input = ExtractInput::from_sequential(&mut cursor, None);
+    let ctx = ExtractContext::new(test_governor());
+    let mut sink = RecordingSink::default();
+
+    let out = registry
+        .extract_with_escalation(&probe, &mut input, &ctx, &mut sink)
+        .expect("promoted sequential > 4 MiB escalates cleanly");
+    assert!(
+        matches!(
+            out,
+            ExtractRouteOutcome::Completed {
+                ref extractor_id,
+                ref format,
+                ..
+            } if extractor_id == "mock.pdf.t2" && format == "pdf"
+        ),
+        "got {out:?}"
+    );
+    assert_eq!(sink.committed_chunks, vec!["promoted-ok"]);
+}
+
+#[test]
+fn sequential_promotion_at_depth_gt_zero_does_not_double_charge_root_quota_session() {
+    use ads_extract::archive::materialize_sequential_for_random_access;
+    use ads_mem::{AntiBombLimits, ContainerQuotaGuard};
+    use std::sync::{Arc, Mutex};
+
+    let limits = AntiBombLimits {
+        max_depth: 5,
+        max_expanded_bytes: 64 * 1024 * 1024,
+        min_ratio_check_bytes: 1024,
+        max_expansion_ratio: 100,
+    };
+    // Root archive already expanded 100 KiB compressed -> 6 MiB expanded (60:1 < 100:1).
+    let mut root_session = ContainerQuotaGuard::new(limits).session();
+    root_session
+        .record_expansion(1, 100 * 1024, 6 * 1024 * 1024)
+        .expect("60:1 ratio within 100:1 limit");
+    let shared_session = Arc::new(Mutex::new(root_session));
+
+    // Promoting a 6 MiB child sequential stream at depth = 1 must NOT charge another
+    // 6 MiB with compressed_delta = 0 into `shared_session` (which would become 120:1 -> bomb).
+    let child_payload = vec![b'X'; 6 * 1024 * 1024];
+    let mut cursor = io::Cursor::new(child_payload);
+    let mut input = ExtractInput::from_sequential(&mut cursor, None);
+    let ctx = ExtractContext::new(test_governor())
+        .with_depth(1)
+        .with_container_limits(limits)
+        .with_quota_session(Arc::clone(&shared_session));
+
+    let ra = materialize_sequential_for_random_access(&mut input, &ctx)
+        .expect("child sequential promotion must not double-charge root quota");
+    assert_eq!(ra.len(), 6 * 1024 * 1024);
+
+    let after = *shared_session.lock().unwrap();
+    assert_eq!(
+        after.total_expanded_bytes(),
+        6 * 1024 * 1024,
+        "root quota expanded_bytes must remain unchanged after 1:1 child spill"
+    );
+}
+
+#[test]
+fn cross_format_escalation_chain_excludes_weaker_probe_match_than_magic_winner() {
+    struct MockLibarchiveMultiFormat;
+
+    impl FormatExtractor for MockLibarchiveMultiFormat {
+        fn capabilities(&self) -> ExtractorCapabilities {
+            ExtractorCapabilities::new("plugin.libarchive", "rar", ExtractorTier::PluginNative)
+                .with_priority(100)
+                .with_container(true)
+                .with_additional_formats(["7z", "cab", "tar", "zip"])
+                .with_extensions(["rar", "7z", "cab"])
+        }
+
+        fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
+            // RAR5 / CAB magic bytes
+            if info.head.starts_with(b"Rar!\x1A\x07") || info.head.starts_with(b"MSCF") {
+                ProbeMatch::Magic
+            } else if matches!(info.effective_extension(), Some("rar" | "7z" | "cab")) {
+                ProbeMatch::ExtensionOnly
+            } else {
+                ProbeMatch::None
+            }
+        }
+
+        fn extract(
+            &self,
+            _input: &mut ExtractInput<'_>,
+            _ctx: &ExtractContext<'_>,
+            _emitter: &mut AttemptEmitter<'_>,
+        ) -> Result<ExtractOutcome, ExtractError> {
+            Ok(ExtractOutcome::Completed {
+                estimated: false,
+                encoding: None,
+                detected_format: Some(String::from("rar")),
+            })
+        }
+    }
+
+    let mut registry = ExtractorRegistry::with_builtin_extractors();
+    registry.register(Arc::new(MockLibarchiveMultiFormat));
+
+    // RAR magic bytes inside a file named `archive.7z`:
+    // `plugin.libarchive` matches via Magic, while `builtin.sevenz` matches only via ExtensionOnly.
+    let rar_bytes = b"Rar!\x1A\x07\x01\x00dummy-rar-payload";
+    let probe = ProbeInfo::new(rar_bytes)
+        .with_file_name("archive.7z")
+        .with_total_len(u64::try_from(rar_bytes.len()).unwrap());
+
+    let chain = registry.escalation_chain(&probe);
+    assert!(
+        !chain.is_empty(),
+        "expected non-empty escalation chain for RAR magic with .7z extension"
+    );
+    assert_eq!(
+        chain[0].capabilities.id,
+        "plugin.libarchive",
+        "Magic-matched libarchive must run first, not ExtensionOnly builtin.sevenz; got: {:?}",
+        chain
+            .iter()
+            .map(|c| (&c.capabilities.id, c.probe_match))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        !chain.iter().any(|c| c.capabilities.id == "builtin.sevenz"),
+        "ExtensionOnly builtin.sevenz must not be pulled into cross-format chain of Magic winner"
+    );
+
+    // CAB magic bytes inside a file named `archive.7z`:
+    let cab_bytes = b"MSCF\x00\x00\x00\x00dummy-cab-payload";
+    let cab_probe = ProbeInfo::new(cab_bytes)
+        .with_file_name("archive.7z")
+        .with_total_len(u64::try_from(cab_bytes.len()).unwrap());
+    let cab_chain = registry.escalation_chain(&cab_probe);
+    assert_eq!(cab_chain[0].capabilities.id, "plugin.libarchive");
+    assert!(
+        !cab_chain
+            .iter()
+            .any(|c| c.capabilities.id == "builtin.sevenz"),
+        "ExtensionOnly builtin.sevenz must not precede Magic libarchive for CAB-as-.7z"
     );
 }

@@ -3,9 +3,11 @@ use std::time::Duration;
 
 use ads_mem::{MIB, MemoryGovernor, MemoryProfile};
 use ads_plugin::{
-    DEFAULT_FRAME_DEADLINE_MS, DEFAULT_MAX_FRAME_PAYLOAD_BYTES, ExecutionMode, FrameStatus,
-    IpcFault, NativeTrustOrigin, PluginAbi, PluginKind, PluginState, PluginSupervisor,
-    SHM_FRAME_HEADER_LEN, SHM_FRAME_MAGIC, ShmFrameCodec, ShmFrameSession, select_execution_mode,
+    DEFAULT_FRAME_DEADLINE_MS, DEFAULT_MAX_FRAME_PAYLOAD_BYTES, ExecutionMode, ExecutionPolicy,
+    FrameStatus, IpcFault, IsolationPolicy, NativeTrustOrigin, PluginAbi, PluginError,
+    PluginIsolation, PluginKind, PluginState, PluginSupervisor, SHM_FRAME_HEADER_LEN,
+    SHM_FRAME_MAGIC, ShmFrameCodec, ShmFrameSession, select_execution_mode,
+    select_execution_mode_with_policy,
 };
 
 #[test]
@@ -184,4 +186,98 @@ fn shm_frame_fault_detection_feeds_supervisor() {
 
     assert_eq!(supervisor.consecutive_faults(), 5);
     assert_eq!(supervisor.state(), PluginState::DisabledFaulted);
+}
+
+#[test]
+fn execution_policy_forces_untrusted_oop_and_honors_manifest_and_override() {
+    // Untrusted native always goes OOP; downgrading to in-process is rejected.
+    for manifest_iso in [PluginIsolation::Auto, PluginIsolation::OutOfProcess] {
+        for override_iso in [
+            None,
+            Some(IsolationPolicy::Auto),
+            Some(IsolationPolicy::OutOfProcess),
+        ] {
+            let mode = select_execution_mode_with_policy(
+                PluginAbi::NativeCAbi,
+                NativeTrustOrigin::Untrusted,
+                ExecutionPolicy {
+                    manifest_isolation: manifest_iso,
+                    override_isolation: override_iso,
+                },
+            )
+            .expect("untrusted non-in-process policy must succeed");
+            assert_eq!(mode, ExecutionMode::NativeOutOfProcess);
+        }
+
+        let err = select_execution_mode_with_policy(
+            PluginAbi::NativeCAbi,
+            NativeTrustOrigin::Untrusted,
+            ExecutionPolicy {
+                manifest_isolation: manifest_iso,
+                override_isolation: Some(IsolationPolicy::InProcess),
+            },
+        )
+        .expect_err("untrusted in-process downgrade must be rejected");
+        assert!(matches!(err, PluginError::IsolationPolicyViolation(_)));
+    }
+
+    // Trusted origins honor manifest isolation and overrides.
+    for trust in [
+        NativeTrustOrigin::OfficialRelease,
+        NativeTrustOrigin::AdminKey,
+    ] {
+        assert_eq!(
+            select_execution_mode_with_policy(
+                PluginAbi::NativeCAbi,
+                trust,
+                ExecutionPolicy::from_manifest(PluginIsolation::Auto),
+            )
+            .unwrap(),
+            ExecutionMode::NativeInProcess
+        );
+        assert_eq!(
+            select_execution_mode_with_policy(
+                PluginAbi::NativeCAbi,
+                trust,
+                ExecutionPolicy::from_manifest(PluginIsolation::OutOfProcess),
+            )
+            .unwrap(),
+            ExecutionMode::NativeOutOfProcess
+        );
+        assert_eq!(
+            select_execution_mode_with_policy(
+                PluginAbi::NativeCAbi,
+                trust,
+                ExecutionPolicy {
+                    manifest_isolation: PluginIsolation::Auto,
+                    override_isolation: Some(IsolationPolicy::OutOfProcess),
+                },
+            )
+            .unwrap(),
+            ExecutionMode::NativeOutOfProcess
+        );
+        assert_eq!(
+            select_execution_mode_with_policy(
+                PluginAbi::NativeCAbi,
+                trust,
+                ExecutionPolicy {
+                    manifest_isolation: PluginIsolation::OutOfProcess,
+                    override_isolation: Some(IsolationPolicy::InProcess),
+                },
+            )
+            .unwrap(),
+            ExecutionMode::NativeInProcess
+        );
+    }
+
+    // WasmWit always resolves to WasmSandbox.
+    assert_eq!(
+        select_execution_mode_with_policy(
+            PluginAbi::WasmWit,
+            NativeTrustOrigin::Untrusted,
+            ExecutionPolicy::from_manifest(PluginIsolation::OutOfProcess),
+        )
+        .unwrap(),
+        ExecutionMode::WasmSandbox
+    );
 }

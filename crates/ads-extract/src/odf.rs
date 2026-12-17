@@ -137,6 +137,7 @@ impl FormatExtractor for OdsExtractor {
         Ok(ExtractOutcome::Completed {
             estimated,
             encoding: Some(String::from("UTF-8")),
+            detected_format: None,
         })
     }
 }
@@ -290,6 +291,7 @@ fn extract_odf_document(
     Ok(ExtractOutcome::Completed {
         estimated,
         encoding: Some(String::from("UTF-8")),
+        detected_format: None,
     })
 }
 
