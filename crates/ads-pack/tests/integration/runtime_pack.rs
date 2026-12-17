@@ -1192,10 +1192,12 @@ fn pack_id_and_engine_abi_version_checks() {
         }
     ));
 
-    // Non-finite standalone_prior / standalone_llr_weight in CBOR are rejected as CorruptCbor.
+    // Non-finite standalone_prior / standalone_llr_weight and negative standalone_llr_weight
+    // in CBOR are rejected as CorruptCbor.
     for (field, bad_val) in [
         ("standalone_prior", f64::NAN),
         ("standalone_llr_weight", f64::INFINITY),
+        ("standalone_llr_weight", -0.5),
     ] {
         let mut bad_det = pack_cbor_detector("bad.ext", "2.0.0", r"\d{6}", &[], None, 1, &[]);
         bad_det.as_map_mut().unwrap().push((

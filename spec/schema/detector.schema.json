@@ -1333,7 +1333,8 @@
           "type": ["number", "null"]
         },
         "standalone_llr_weight": {
-          "type": ["number", "null"]
+          "type": ["number", "null"],
+          "minimum": 0
         },
         "standalone_threshold_override": {
           "type": ["number", "null"],

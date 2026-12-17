@@ -534,10 +534,10 @@ pub(crate) fn validate_external_policy(key: &str, external: &ExternalPolicy) -> 
         ));
     }
     if let Some(weight) = external.standalone_llr_weight
-        && !weight.is_finite()
+        && (!weight.is_finite() || weight < 0.0)
     {
         return Err(format!(
-            "detector '{key}' has non-finite external.standalone_llr_weight {weight}"
+            "detector '{key}' has invalid external.standalone_llr_weight {weight}"
         ));
     }
     if let Some(thr) = external.standalone_threshold_override

@@ -1681,7 +1681,11 @@ fn build_text_finding_segments(
     }
     narrow_trailing_file_byte_range(&mut segs, chunk_len, base_offset, offset_map, finding);
     if is_external && is_utf8_span_leaf(segs.last()) {
-        let leaf_base = base_offset.unwrap_or(0);
+        let leaf_base = if offset_map.is_none() {
+            base_offset.unwrap_or(0)
+        } else {
+            0
+        };
         let f_start = u64::try_from(finding.start).unwrap_or(u64::MAX);
         let f_end = u64::try_from(finding.end).unwrap_or(u64::MAX);
         segs.push(LocatorSegment::Utf8Span {
@@ -2909,6 +2913,19 @@ mod tests {
         assert_eq!(
             build_text_finding_segments(40, &flat_base, Some(50), None, &ml_finding),
             vec![LocatorSegment::FileByteRange { start: 55, end: 67 }]
+        );
+
+        // When offset_map is Some and base_offset is non-zero, Utf8Span must NOT add raw base_offset
+        let offset_map = OffsetMap::Identity {
+            raw_start: 200,
+            len: 40,
+        };
+        assert_eq!(
+            build_text_finding_segments(40, &page_base, Some(200), Some(&offset_map), &ml_finding),
+            vec![
+                LocatorSegment::DocumentPage { page: 3 },
+                LocatorSegment::Utf8Span { start: 5, end: 17 },
+            ]
         );
     }
 }

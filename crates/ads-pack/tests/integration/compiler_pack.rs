@@ -2631,13 +2631,14 @@ tests:
     };
     assert_eq!(ext_det.external, Some(expected_ext));
 
-    // 3. Thresholds out of [0.0, 1.0] are rejected with InvalidSchema.
+    // 3. Thresholds out of [0.0, 1.0] and negative standalone_llr_weight are rejected with InvalidSchema.
     for (name, field_line) in [
         ("bad_thr", "  standalone_threshold_override: 1.5"),
         (
             "bad_hr_thr",
             "  standalone_high_recall_threshold_override: -0.1",
         ),
+        ("neg_llr_weight", "  standalone_llr_weight: -0.5"),
     ] {
         let bad_thr_dir = dir.path().join(format!("pack_{name}"));
         write_file(

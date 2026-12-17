@@ -134,7 +134,7 @@ pub struct DeferredVerifyStats {
 pub struct LazyVerifiedInstalledModule {
     verified: VerifiedInstalledModule,
     /// Artifacts/companions larger than the lazy threshold awaiting preflight fd verification.
-    pub deferred_files: Vec<DeferredVerifiedFile>,
+    deferred_files: Vec<DeferredVerifiedFile>,
 }
 
 impl LazyVerifiedInstalledModule {
@@ -160,6 +160,12 @@ impl LazyVerifiedInstalledModule {
     #[must_use]
     pub const fn companion_paths(&self) -> &BTreeMap<String, PathBuf> {
         &self.verified.companion_paths
+    }
+
+    /// Returns the artifacts/companions larger than the lazy threshold awaiting preflight verification.
+    #[must_use]
+    pub fn deferred_files(&self) -> &[DeferredVerifiedFile] {
+        &self.deferred_files
     }
 
     /// Verifies all deferred `> 4 MiB` files using the process-wide `fstat` digest cache,

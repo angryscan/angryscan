@@ -1,7 +1,7 @@
 use std::fs;
 use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -11,6 +11,7 @@ use ads_plugin::{
     ADS_SPAN_SIGNAL_BOOST_ONLY, AnalyzerManifestMetadata, BundleError, PluginError, PluginKind,
     PluginState, RegistryTrustStore,
 };
+use ads_types::PluginFaultSummary;
 use ads_plugin_runtime::oop::protocol::RpcAnalyzeBatchResp;
 use ads_plugin_runtime::{
     AnalyzerLaunchMode, AnalyzerRuntimeBackend, DeferredDigestCache,
@@ -327,7 +328,7 @@ fn lazy_once_lock_init_defers_over_4mib_companions_caches_fstat_and_detects_tamp
         &trust_store,
     )
     .expect("lazy verify must succeed");
-    assert_eq!(lazy.deferred_files.len(), 2);
+    assert_eq!(lazy.deferred_files().len(), 2);
 
     let cache = Arc::new(DeferredDigestCache::new());
     let adapter = PluginAnalyzerAdapter::from_lazy_verified_with_cache(
@@ -898,4 +899,280 @@ fn plugin_analyzer_adapter_works_through_dyn_ads_detect_analyzer_backend() {
     assert!(!rec_out.signals[0].boost_only);
     assert_eq!(rec_out.signals[1].field_index, Some(1));
     assert!(rec_out.signals[1].boost_only);
+}
+
+// ---------------------------------------------------------------------------
+// 6. Regression tests: OOP semaphore cap, post-acquire DisabledFaulted re-check,
+//    non-analyzer kind rejection before load+init, and backend fault propagation
+// ---------------------------------------------------------------------------
+
+fn make_signed_lazy_module(
+    dir: &std::path::Path,
+    module_id: &str,
+    kind: &str,
+    artifact_name: &str,
+    artifact_bytes: &[u8],
+) -> ads_plugin_runtime::LazyVerifiedInstalledModule {
+    let module_dir = dir.join(module_id);
+    fs::create_dir_all(&module_dir).expect("mkdir module_dir");
+    fs::write(module_dir.join(artifact_name), artifact_bytes).expect("write artifact");
+
+    let target = current_native_target_triple();
+    let sk = SigningKey::from_bytes(&[23u8; 32]);
+    let index = serde_json::json!({
+        "schema_version": 1,
+        "generated_at": "2026-04-01T00:00:00Z",
+        "modules": [
+            {
+                "id": module_id,
+                "version": "1.0.0",
+                "kind": kind,
+                "abi": "native-c-abi",
+                "target_triple": target,
+                "filename": artifact_name,
+                "sha256_hex": sha256_hex(artifact_bytes),
+                "size_bytes": artifact_bytes.len(),
+                "requires_core": ">=0.1.0",
+                "companions": []
+            }
+        ]
+    });
+    let index_bytes = serde_json::to_vec(&index).expect("serialize index");
+    let sig = sk.sign(&index_bytes);
+    fs::write(module_dir.join("bundle-index.json"), &index_bytes).expect("write index");
+    fs::write(module_dir.join("bundle-index.sig"), sig.to_bytes()).expect("write sig");
+
+    let mut trust_store = RegistryTrustStore::empty();
+    trust_store
+        .add_official_pubkey(&sk.verifying_key().to_bytes())
+        .expect("add pubkey");
+
+    verify_installed_module_dir_lazy(&module_dir, module_id, target, &trust_store)
+        .expect("lazy verify must succeed")
+}
+
+#[test]
+fn oop_lazy_adapter_caps_semaphore_permits_to_one_even_when_config_requests_two() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let lazy = make_signed_lazy_module(
+        tmp.path(),
+        "ads-analyzer-oop-cap",
+        "analyzer",
+        "libdummy.so",
+        b"dummy-binary",
+    );
+
+    let cfg_two = PluginAnalyzerConfig {
+        max_concurrent_inferences: 2,
+        ..PluginAnalyzerConfig::default()
+    };
+
+    let adapter_oop = PluginAnalyzerAdapter::from_lazy_verified_with_cache(
+        lazy.clone(),
+        AnalyzerManifestMetadata::default(),
+        AnalyzerLaunchMode::NativeOutOfProcess(OutOfProcessPoolConfig::default()),
+        br#"{"max_concurrent_inferences": 2}"#.to_vec(),
+        governor(),
+        cfg_two.clone(),
+        None,
+    );
+    assert_eq!(
+        adapter_oop.max_concurrent_inferences(),
+        1,
+        "NativeOutOfProcess has 1 worker and must cap semaphore permits to 1"
+    );
+
+    // Sanity check: NativeInProcess still honors max_concurrent_inferences = 2.
+    let adapter_in_proc = PluginAnalyzerAdapter::from_lazy_verified_with_cache(
+        lazy,
+        AnalyzerManifestMetadata::default(),
+        AnalyzerLaunchMode::NativeInProcess,
+        br#"{"max_concurrent_inferences": 2}"#.to_vec(),
+        governor(),
+        cfg_two,
+        None,
+    );
+    assert_eq!(adapter_in_proc.max_concurrent_inferences(), 2);
+}
+
+struct BlockingFaultingBackend {
+    calls: AtomicUsize,
+    entered: (Mutex<bool>, Condvar),
+    release: (Mutex<bool>, Condvar),
+}
+
+impl AnalyzerRuntimeBackend for BlockingFaultingBackend {
+    fn analyze_batch(
+        &self,
+        _chunks: &[RuntimeChunkInput],
+        _cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<RuntimeSpanFinding>, PluginError> {
+        let call_num = self.calls.fetch_add(1, Ordering::SeqCst);
+        if call_num == 0 {
+            {
+                let mut entered = self.entered.0.lock().unwrap();
+                *entered = true;
+                self.entered.1.notify_all();
+            }
+            let mut released = self.release.0.lock().unwrap();
+            while !*released {
+                released = self.release.1.wait(released).unwrap();
+            }
+        }
+        Err(PluginError::PluginInvocationFailed {
+            status: 9,
+            message: String::from("fatal inference fault"),
+        })
+    }
+}
+
+#[test]
+fn queued_thread_rechecks_disabled_faulted_after_acquiring_semaphore_permit() {
+    let backend = Arc::new(BlockingFaultingBackend {
+        calls: AtomicUsize::new(0),
+        entered: (Mutex::new(false), Condvar::new()),
+        release: (Mutex::new(false), Condvar::new()),
+    });
+
+    let adapter = Arc::new(PluginAnalyzerAdapter::from_backend(
+        "queued.fault.ner",
+        AnalyzerManifestMetadata {
+            target_detectors: vec![String::from("ru.full_name")],
+            ..AnalyzerManifestMetadata::default()
+        },
+        PluginAnalyzerConfig {
+            max_concurrent_inferences: 1,
+            max_consecutive_faults: 1,
+            call_timeout: None,
+        },
+        governor(),
+        Arc::clone(&backend) as Arc<dyn AnalyzerRuntimeBackend>,
+    ));
+
+    let a1 = Arc::clone(&adapter);
+    let t1 = thread::spawn(move || a1.analyze_text("Иван Петров"));
+
+    // Wait until thread 1 holds the single semaphore permit inside analyze_batch.
+    {
+        let mut entered = backend.entered.0.lock().unwrap();
+        while !*entered {
+            entered = backend.entered.1.wait(entered).unwrap();
+        }
+    }
+
+    // Spawn thread 2 while adapter is still Active; it passes the pre-semaphore check
+    // and blocks waiting on semaphore.acquire().
+    let a2 = Arc::clone(&adapter);
+    let t2 = thread::spawn(move || a2.analyze_text("Анна Сидорова"));
+    thread::sleep(Duration::from_millis(30));
+
+    // Release thread 1 so it returns an error and trips supervisor to DisabledFaulted.
+    {
+        let mut released = backend.release.0.lock().unwrap();
+        *released = true;
+        backend.release.1.notify_all();
+    }
+
+    let out1 = t1.join().expect("t1 panicked");
+    let out2 = t2.join().expect("t2 panicked");
+
+    assert!(out1.fault.as_ref().is_some_and(|f| f.disabled_faulted));
+    assert!(out2.fault.as_ref().is_some_and(|f| f.disabled_faulted));
+    assert_eq!(
+        backend.calls.load(Ordering::SeqCst),
+        1,
+        "thread 2 must not invoke analyze_batch after thread 1 tripped DisabledFaulted"
+    );
+}
+
+#[test]
+fn lazy_verified_adapter_rejects_non_analyzer_plugin_kind_before_load_and_init() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // Use invalid binary bytes so any attempt to dlopen/load would fail with a loader error
+    // instead of UnsupportedPluginKind.
+    let lazy = make_signed_lazy_module(
+        tmp.path(),
+        "ads-validator-wrong-kind",
+        "validator",
+        "libvalidator.so",
+        b"not-an-elf-binary",
+    );
+
+    let adapter = PluginAnalyzerAdapter::from_lazy_verified_with_cache(
+        lazy,
+        AnalyzerManifestMetadata::default(),
+        AnalyzerLaunchMode::NativeInProcess,
+        b"{}".to_vec(),
+        governor(),
+        PluginAnalyzerConfig::default(),
+        None,
+    );
+
+    let err = adapter
+        .ensure_initialized()
+        .expect_err("non-analyzer plugin kind must be rejected before load+init");
+    let expected = PluginError::UnsupportedPluginKind(PluginKind::Validator).to_string();
+    assert_eq!(err, expected);
+}
+
+struct PreFaultedBackend {
+    summary: Option<PluginFaultSummary>,
+}
+
+impl AnalyzerRuntimeBackend for PreFaultedBackend {
+    fn is_disabled_faulted(&self) -> bool {
+        true
+    }
+
+    fn runtime_fault_summary(&self) -> Option<PluginFaultSummary> {
+        self.summary.clone()
+    }
+
+    fn analyze_batch(
+        &self,
+        _chunks: &[RuntimeChunkInput],
+        _cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<RuntimeSpanFinding>, PluginError> {
+        unreachable!("disabled backend must not be called")
+    }
+}
+
+#[test]
+fn supervisor_state_and_fault_summary_reflect_disabled_underlying_backend() {
+    let backend_summary = PluginFaultSummary {
+        plugin_id: String::from("underlying.faulted.ner"),
+        fault_count: 3,
+        disabled_faulted: true,
+        last_error: Some(String::from("worker crashed 3 times")),
+    };
+    let adapter = PluginAnalyzerAdapter::from_backend(
+        "underlying.faulted.ner",
+        AnalyzerManifestMetadata::default(),
+        PluginAnalyzerConfig::default(),
+        governor(),
+        Arc::new(PreFaultedBackend {
+            summary: Some(backend_summary.clone()),
+        }),
+    );
+
+    // Local adapter supervisor has 0 faults, yet underlying backend is DisabledFaulted.
+    assert_eq!(adapter.supervisor_state(), PluginState::DisabledFaulted);
+    let summary = adapter.fault_summary();
+    assert!(summary.disabled_faulted);
+    assert_eq!(summary.fault_count, 3);
+    assert_eq!(summary.last_error, backend_summary.last_error);
+
+    // Even when backend.runtime_fault_summary() is None, disabled_faulted must still be true.
+    let adapter_no_summary = PluginAnalyzerAdapter::from_backend(
+        "underlying.faulted.nosummary",
+        AnalyzerManifestMetadata::default(),
+        PluginAnalyzerConfig::default(),
+        governor(),
+        Arc::new(PreFaultedBackend { summary: None }),
+    );
+    assert_eq!(
+        adapter_no_summary.supervisor_state(),
+        PluginState::DisabledFaulted
+    );
+    assert!(adapter_no_summary.fault_summary().disabled_faulted);
 }

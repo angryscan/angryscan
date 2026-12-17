@@ -434,7 +434,10 @@ impl PluginAnalyzerAdapter {
         cache: Option<Arc<DeferredDigestCache>>,
     ) -> Self {
         let plugin_id = lazy_module.module().id.clone();
-        let effective_cfg = config.with_config_json(&cfg_json);
+        let mut effective_cfg = config.with_config_json(&cfg_json);
+        if matches!(mode, AnalyzerLaunchMode::NativeOutOfProcess(_)) {
+            effective_cfg.max_concurrent_inferences = MIN_CONCURRENT_INFERENCES;
+        }
         let loader_gov = Arc::clone(&governor);
         let loader: LazyBackendLoader = Box::new(move || {
             let (verified, stats) = match &cache {
@@ -445,6 +448,9 @@ impl PluginAnalyzerAdapter {
                 status: 1,
                 message: err.to_string(),
             })?;
+            if verified.module.kind != PluginKind::Analyzer {
+                return Err(PluginError::UnsupportedPluginKind(verified.module.kind));
+            }
             let backend: Arc<dyn AnalyzerRuntimeBackend> = match mode {
                 AnalyzerLaunchMode::NativeInProcess => {
                     let loaded = NativeInProcessRuntime::load_verified(
@@ -552,22 +558,46 @@ impl PluginAnalyzerAdapter {
         self.verify_stats.get().copied()
     }
 
-    /// Returns the current [`PluginState`] from the adapter's [`PluginSupervisor`].
+    /// Returns the current [`PluginState`] from the adapter's [`PluginSupervisor`] and underlying backend.
     #[must_use]
     pub fn supervisor_state(&self) -> PluginState {
-        self.supervisor
+        let local = self
+            .supervisor
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .state()
+            .state();
+        if local == PluginState::DisabledFaulted {
+            return PluginState::DisabledFaulted;
+        }
+        if let Some(Ok(backend)) = self.runtime.get()
+            && backend.is_disabled_faulted()
+        {
+            return PluginState::DisabledFaulted;
+        }
+        local
     }
 
-    /// Returns a [`PluginFaultSummary`] snapshot from the adapter's [`PluginSupervisor`].
+    /// Returns a [`PluginFaultSummary`] snapshot from the adapter's [`PluginSupervisor`] and underlying backend.
     #[must_use]
     pub fn fault_summary(&self) -> PluginFaultSummary {
-        self.supervisor
+        let mut local = self
+            .supervisor
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .fault_summary()
+            .fault_summary();
+        if local.disabled_faulted {
+            return local;
+        }
+        if let Some(Ok(backend)) = self.runtime.get()
+            && backend.is_disabled_faulted()
+        {
+            if let Some(mut runtime_summary) = backend.runtime_fault_summary() {
+                runtime_summary.disabled_faulted = true;
+                return runtime_summary;
+            }
+            local.disabled_faulted = true;
+        }
+        local
     }
 
     /// Returns deterministic sanitization drop counters accumulated across all calls.
@@ -661,6 +691,27 @@ impl PluginAnalyzerAdapter {
         self.execute_prepared_chunks(&prepared)
     }
 
+    fn check_disabled_fault(
+        &self,
+        backend: &Arc<dyn AnalyzerRuntimeBackend>,
+    ) -> Option<PluginFaultSummary> {
+        let sup = self
+            .supervisor
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if sup.state() == PluginState::DisabledFaulted {
+            return Some(sup.fault_summary());
+        }
+        if backend.is_disabled_faulted() {
+            return Some(backend.runtime_fault_summary().unwrap_or_else(|| {
+                let mut summary = sup.fault_summary();
+                summary.disabled_faulted = true;
+                summary
+            }));
+        }
+        None
+    }
+
     fn execute_prepared_chunks(&self, prepared: &[PreparedChunk<'_>]) -> AnalyzerOutput {
         // Fast-path bypass when already DisabledFaulted.
         {
@@ -698,21 +749,9 @@ impl PluginAnalyzerAdapter {
 
         for batch in prepared.chunks(max_batch_chunks) {
             // Check adapter and backend supervisors before each batch.
-            {
-                let sup = self
-                    .supervisor
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if sup.state() == PluginState::DisabledFaulted {
-                    latest_fault = Some(sup.fault_summary());
-                    break;
-                }
-                if backend.is_disabled_faulted() {
-                    latest_fault = backend
-                        .runtime_fault_summary()
-                        .or_else(|| Some(sup.fault_summary()));
-                    break;
-                }
+            if let Some(fault) = self.check_disabled_fault(backend) {
+                latest_fault = Some(fault);
+                break;
             }
 
             let runtime_inputs: Vec<RuntimeChunkInput> = batch
@@ -726,10 +765,18 @@ impl PluginAnalyzerAdapter {
 
             // Acquire concurrency semaphore strictly BEFORE starting timeout / supervisor accounting.
             let permit = self.semaphore.acquire();
+
+            // Re-check adapter and backend supervisors after acquiring the permit so a queued
+            // thread does not invoke a plugin that tripped into DisabledFaulted while waiting.
+            if let Some(fault) = self.check_disabled_fault(backend) {
+                latest_fault = Some(fault);
+                drop(permit);
+                break;
+            }
+
             let started = Instant::now();
             let call_res = backend.analyze_batch(&runtime_inputs, None);
             let elapsed = started.elapsed();
-            drop(permit);
 
             match call_res {
                 Ok(raw_findings) => {
@@ -745,6 +792,7 @@ impl PluginAnalyzerAdapter {
                             self.plugin_id
                         ));
                         latest_fault = Some(sup.fault_summary());
+                        drop(permit);
                         continue;
                     }
                     {
@@ -754,6 +802,7 @@ impl PluginAnalyzerAdapter {
                             .unwrap_or_else(PoisonError::into_inner);
                         sup.record_success();
                     }
+                    drop(permit);
                     self.sanitize_batch_findings(batch, raw_findings, &mut all_signals);
                 }
                 Err(err) => {
@@ -763,6 +812,7 @@ impl PluginAnalyzerAdapter {
                         .unwrap_or_else(PoisonError::into_inner);
                     sup.record_fault(err.to_string());
                     latest_fault = Some(sup.fault_summary());
+                    drop(permit);
                 }
             }
         }
