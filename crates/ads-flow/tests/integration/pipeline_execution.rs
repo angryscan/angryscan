@@ -2476,6 +2476,7 @@ fn pipeline_batches_custom_validator_and_persists_fault_summary_to_scan_store() 
             targets: Vec::new(),
             job_id: None,
             trigger: ads_store::ScanTrigger::default(),
+            active_analyzers: Vec::new(),
         };
         Arc::new(
             ScanStore::create_with_telemetry(dir, cfg, Arc::clone(governor), Arc::clone(telemetry))
@@ -3037,6 +3038,7 @@ fn multithreaded_pipeline_attempt_observer_and_depth1_rollback_respect_findings_
         targets: Vec::new(),
         job_id: None,
         trigger: ads_store::ScanTrigger::default(),
+        active_analyzers: Vec::new(),
     };
     let store = Arc::new(
         ScanStore::create_with_telemetry(
@@ -3395,6 +3397,7 @@ fn nested_tar_gz_depth2_spills_bounded_memory_and_isolates_rollback() {
         targets: Vec::new(),
         job_id: None,
         trigger: ads_store::ScanTrigger::default(),
+        active_analyzers: Vec::new(),
     };
     let store = Arc::new(
         ScanStore::create_with_telemetry(

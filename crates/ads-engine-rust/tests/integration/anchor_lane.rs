@@ -56,6 +56,7 @@ fn make_detector(
             keep_last: 0,
             mask_char: '*',
         },
+        external: None,
     }
 }
 

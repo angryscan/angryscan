@@ -51,6 +51,7 @@ fn make_det(id: u16, key: &str, pattern: &str, rec: RecognizerSpec) -> Detector 
             keep_last: 0,
             mask_char: '*',
         },
+        external: None,
     }
 }
 

@@ -386,6 +386,9 @@ pub(crate) fn estimate_record_uncompressed_bytes(record: &FindingRecord) -> usiz
         match seg {
             ads_types::LocatorSegment::FileByteRange { .. }
             | ads_types::LocatorSegment::DocumentPage { .. } => {}
+            ads_types::LocatorSegment::Utf8Span { .. } => {
+                batch_probe = batch_probe.saturating_add(16);
+            }
             ads_types::LocatorSegment::ArchiveEntry { path }
             | ads_types::LocatorSegment::JsonPath { path } => {
                 batch_probe = batch_probe.saturating_add(path.len());
@@ -474,5 +477,33 @@ mod tests {
             "expected db_size ({db_size}) >= base_size ({base_size}) + {expected_min_delta}"
         );
         assert_eq!(db_size, db_size_no_range + 16);
+    }
+
+    #[test]
+    fn estimate_record_uncompressed_bytes_accounts_for_utf8_span() {
+        let base_record = FindingRecord {
+            object_id: 2,
+            detector_id: DetectorId(0),
+            severity: Severity::High,
+            flags: FindingFlags::EXTERNAL_ANALYZER,
+            value_hmac: Hmac256([0x22; 32]),
+            masked_preview: MaskedPreview::new("***"),
+            locator: Locator::new("file:///doc.pdf", vec![LocatorSegment::DocumentPage { page: 1 }]),
+            confidence_bp: 9000,
+            detector_key: String::from("ru.full_name"),
+            normalizer: Normalizer::UnicodeLowerCollapseWs,
+            normalizer_version: NORMALIZER_VERSION_V1,
+            raw_value: None,
+            sanitized_context: None,
+        };
+        let without_span = estimate_record_uncompressed_bytes(&base_record);
+
+        let mut with_span = base_record;
+        with_span
+            .locator
+            .segments
+            .push(LocatorSegment::Utf8Span { start: 12, end: 34 });
+        let with_span_bytes = estimate_record_uncompressed_bytes(&with_span);
+        assert_eq!(with_span_bytes, without_span + 32 + 16);
     }
 }

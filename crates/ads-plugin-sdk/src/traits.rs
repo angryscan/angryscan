@@ -242,7 +242,8 @@ pub enum LocatorSegment<'a> {
 impl<'a> From<&'a ads_types::LocatorSegment> for LocatorSegment<'a> {
     fn from(seg: &'a ads_types::LocatorSegment) -> Self {
         match seg {
-            ads_types::LocatorSegment::FileByteRange { start, end } => Self::FileByteRange {
+            ads_types::LocatorSegment::FileByteRange { start, end }
+            | ads_types::LocatorSegment::Utf8Span { start, end } => Self::FileByteRange {
                 start: *start,
                 end: *end,
             },

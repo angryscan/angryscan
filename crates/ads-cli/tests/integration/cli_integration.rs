@@ -1954,6 +1954,7 @@ fn scans_lightweight_without_passphrase_and_reconciles_crashed_running() {
             targets: vec![data.display().to_string()],
             job_id: None,
             trigger: ads_app::ScanTrigger::Cli,
+            active_analyzers: Vec::new(),
         },
         std::sync::Arc::clone(facade_ws.governor()),
     )
@@ -1978,6 +1979,7 @@ fn scans_lightweight_without_passphrase_and_reconciles_crashed_running() {
             targets: vec![data.display().to_string()],
             job_id: None,
             trigger: ads_app::ScanTrigger::Cli,
+            active_analyzers: Vec::new(),
         },
         std::sync::Arc::clone(facade_ws.governor()),
     )
@@ -2501,6 +2503,7 @@ fn cli_reveal_and_mask_handle_mixed_file_and_postgres_scan_without_invalid_file_
             targets: vec![data_dir.display().to_string(), String::from(pg_uri)],
             job_id: None,
             trigger: ads_app::ScanTrigger::Cli,
+            active_analyzers: Vec::new(),
         },
         std::sync::Arc::clone(ws.governor()),
     )

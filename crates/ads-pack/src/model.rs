@@ -5,15 +5,17 @@ use std::collections::BTreeMap;
 use ads_mask::MaskConfig;
 use ads_pattern::{BoundaryRule, BoundarySpec, LinearPattern, PatternSpec};
 use ads_types::{DetectorId, Normalizer, Severity};
-use ads_validate::{InMemoryDictionaryProvider, MAX_ANY_OF_DEPTH, ValidatorSpec};
+use ads_validate::{
+    InMemoryDictionaryProvider, MAX_ANY_OF_DEPTH, ValidatorSpec, ValidatorStrength,
+};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
-/// Current engine ABI version supported by this `ads-pack` loader (`1`).
-pub const CURRENT_ENGINE_ABI: u16 = 1;
+/// Current engine ABI version supported by this `ads-pack` loader (`2`).
+pub const CURRENT_ENGINE_ABI: u16 = 2;
 
-pub(crate) const fn default_engine_abi() -> u16 {
-    CURRENT_ENGINE_ABI
+pub(crate) const fn default_legacy_engine_abi() -> u16 {
+    1
 }
 
 pub(crate) fn default_jurisdiction() -> String {
@@ -332,6 +334,35 @@ fn is_default_external_llr_weight(weight: &f64) -> bool {
     (*weight - 1.0).abs() <= f64::EPSILON
 }
 
+/// Declarative external analyzer (`ML`/`NER`) policy attached to a detector.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalPolicy {
+    /// Whether external analyzer signals may create standalone findings without a regex candidate.
+    #[serde(default)]
+    pub allow_standalone: bool,
+    /// Optional base log-odds prior for standalone ML findings (falls back to `scoring.prior`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standalone_prior: Option<f64>,
+    /// Optional weight applied to `external_llr` for standalone ML findings
+    /// (falls back to `scoring.external_llr_weight`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standalone_llr_weight: Option<f64>,
+    /// Optional reporting threshold override in `[0.0, 1.0]` for standalone ML in `Balanced`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standalone_threshold_override: Option<f64>,
+    /// Optional reporting threshold override in `[0.0, 1.0]` for standalone ML in `HighRecall`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standalone_high_recall_threshold_override: Option<f64>,
+    /// Lightweight structural validators evaluated for standalone ML and offline `Reveal`/`Mask`
+    /// (strictly without `ValidatorSpec::CustomValidator`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub standalone_validators: Vec<ValidatorSpec>,
+    /// Optional explicit validator strength override for conflict resolution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standalone_validator_strength: Option<ValidatorStrength>,
+}
+
 /// Compiled, validated runtime detector loaded from an `.adspack` container.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Detector {
@@ -367,6 +398,8 @@ pub struct Detector {
     pub scoring: ScoringConfig,
     /// Default masking configuration for previews and redaction.
     pub mask_default: MaskConfig,
+    /// Optional external analyzer (`ML`/`NER`) policy (requires `min_engine_abi >= 2`).
+    pub external: Option<ExternalPolicy>,
 }
 
 impl Detector {
@@ -417,6 +450,8 @@ pub(crate) struct DetectorWire {
     pub recognizer: RecognizerSpec,
     pub scoring: ScoringConfig,
     pub mask_default: MaskConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external: Option<ExternalPolicy>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -425,7 +460,7 @@ pub(crate) struct PackPayloadWire {
     #[serde(default)]
     pub pack_id: String,
     pub pack_version: Version,
-    #[serde(default = "default_engine_abi")]
+    #[serde(default = "default_legacy_engine_abi")]
     pub min_engine_abi: u16,
     pub detectors: Vec<DetectorWire>,
     pub dictionaries: InMemoryDictionaryProvider,
@@ -477,6 +512,54 @@ pub(crate) fn validate_any_of_depth(key: &str, validators: &[ValidatorSpec]) -> 
             ));
         }
     }
+    Ok(())
+}
+
+pub(crate) fn contains_custom_validator(validators: &[ValidatorSpec]) -> bool {
+    validators.iter().any(|spec| match spec {
+        ValidatorSpec::CustomValidator { .. } => true,
+        ValidatorSpec::AnyOf { validators } | ValidatorSpec::AllOf { validators } => {
+            contains_custom_validator(validators)
+        }
+        _ => false,
+    })
+}
+
+pub(crate) fn validate_external_policy(key: &str, external: &ExternalPolicy) -> Result<(), String> {
+    if let Some(prior) = external.standalone_prior
+        && !prior.is_finite()
+    {
+        return Err(format!(
+            "detector '{key}' has non-finite external.standalone_prior {prior}"
+        ));
+    }
+    if let Some(weight) = external.standalone_llr_weight
+        && !weight.is_finite()
+    {
+        return Err(format!(
+            "detector '{key}' has non-finite external.standalone_llr_weight {weight}"
+        ));
+    }
+    if let Some(thr) = external.standalone_threshold_override
+        && (!thr.is_finite() || !(0.0..=1.0).contains(&thr))
+    {
+        return Err(format!(
+            "detector '{key}' has invalid external.standalone_threshold_override {thr}"
+        ));
+    }
+    if let Some(thr) = external.standalone_high_recall_threshold_override
+        && (!thr.is_finite() || !(0.0..=1.0).contains(&thr))
+    {
+        return Err(format!(
+            "detector '{key}' has invalid external.standalone_high_recall_threshold_override {thr}"
+        ));
+    }
+    if contains_custom_validator(&external.standalone_validators) {
+        return Err(format!(
+            "detector '{key}' external.standalone_validators must not contain CustomValidator"
+        ));
+    }
+    validate_any_of_depth(key, &external.standalone_validators)?;
     Ok(())
 }
 

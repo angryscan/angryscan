@@ -761,6 +761,7 @@ fn create_populated_scan_store(dir: &Path) -> (ScanStore, Vec<Arc<Pack>>) {
         targets: Vec::new(),
         job_id: None,
         trigger: ScanTrigger::default(),
+        active_analyzers: Vec::new(),
     };
     let store = ScanStore::create(dir.join("scans"), cfg, test_governor()).unwrap();
     let scan_dir = store.scan_dir().to_path_buf();
@@ -1078,6 +1079,7 @@ fn plugin_extractor_adapter_progress_commits_and_resets_stall_watchdog_in_scan_p
         targets: Vec::new(),
         job_id: None,
         trigger: ScanTrigger::default(),
+        active_analyzers: Vec::new(),
     };
     let store = Arc::new(
         ScanStore::create_with_telemetry(

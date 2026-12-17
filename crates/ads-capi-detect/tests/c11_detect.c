@@ -94,7 +94,7 @@ static int load_pubkey_hex_file(const char* path, ads_pubkey_t* out_pk) {
 int main(int argc, char** argv) {
     if (argc != 6) {
         fprintf(stderr,
-                "usage: %s <fixture.adspack> <fixture.pub> <m1.adspack> <m1.pub> <abi_v2.adspack>\n",
+                "usage: %s <fixture.adspack> <fixture.pub> <m1.adspack> <m1.pub> <abi_v3.adspack>\n",
                 argv[0]);
         return 2;
     }
@@ -102,7 +102,7 @@ int main(int argc, char** argv) {
     const char* pub_path = argv[2];
     const char* m1_pack_path = argv[3];
     const char* m1_pub_path = argv[4];
-    const char* abi_v2_path = argv[5];
+    const char* abi_v3_path = argv[5];
 
     CHECK(ads_abi_version() == 1u);
 
@@ -418,21 +418,21 @@ int main(int argc, char** argv) {
 
     ads_pack_free(pack);
 
-    /* M1 pack_id, ADS_META_REQUIRES_CONTEXT on KeyValueAssign, and min_engine_abi=2 -> ADS_ERR_ABI_VERSION */
+    /* M1 pack_id, ADS_META_REQUIRES_CONTEXT on KeyValueAssign, and min_engine_abi=3 -> ADS_ERR_ABI_VERSION */
     ads_pubkey_t m1_pk;
     CHECK(load_pubkey_hex_file(m1_pub_path, &m1_pk));
 
-    ads_pack_t* abi_v2_pack = NULL;
-    CHECK(ads_pack_load_file(abi_v2_path, &m1_pk, 1, ADS_TRUST_REPLACE_BUILTIN, &abi_v2_pack) ==
+    ads_pack_t* abi_v3_pack = NULL;
+    CHECK(ads_pack_load_file(abi_v3_path, &m1_pk, 1, ADS_TRUST_REPLACE_BUILTIN, &abi_v3_pack) ==
           ADS_ERR_ABI_VERSION);
-    CHECK(abi_v2_pack == NULL);
+    CHECK(abi_v3_pack == NULL);
 
-    uint8_t* abi_v2_bytes = NULL;
-    size_t abi_v2_len = 0;
-    CHECK(read_entire_file(abi_v2_path, &abi_v2_bytes, &abi_v2_len));
-    CHECK(ads_pack_load_bytes(abi_v2_bytes, abi_v2_len, &m1_pk, 1, ADS_TRUST_REPLACE_BUILTIN,
-                              &abi_v2_pack) == ADS_ERR_ABI_VERSION);
-    free(abi_v2_bytes);
+    uint8_t* abi_v3_bytes = NULL;
+    size_t abi_v3_len = 0;
+    CHECK(read_entire_file(abi_v3_path, &abi_v3_bytes, &abi_v3_len));
+    CHECK(ads_pack_load_bytes(abi_v3_bytes, abi_v3_len, &m1_pk, 1, ADS_TRUST_REPLACE_BUILTIN,
+                              &abi_v3_pack) == ADS_ERR_ABI_VERSION);
+    free(abi_v3_bytes);
 
     ads_pack_t* m1_pack = NULL;
     CHECK(ads_pack_load_file(m1_pack_path, &m1_pk, 1, ADS_TRUST_REPLACE_BUILTIN, &m1_pack) ==

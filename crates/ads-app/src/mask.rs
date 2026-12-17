@@ -1102,6 +1102,7 @@ mod tests {
             targets: Vec::new(),
             job_id: None,
             trigger: ads_sink::ScanTrigger::default(),
+            active_analyzers: Vec::new(),
         };
         let store = ScanStore::create(tmp.path(), cfg, gov).expect("create store");
         let scan_dir = store.scan_dir().to_path_buf();

@@ -163,7 +163,9 @@ pub(crate) fn estimate_finding_record_bytes(record: &FindingRecord) -> u64 {
         .map(|seg| {
             let base = u64::try_from(size_of::<LocatorSegment>()).unwrap_or(64);
             let extra = match seg {
-                LocatorSegment::FileByteRange { .. } | LocatorSegment::DocumentPage { .. } => 0,
+                LocatorSegment::FileByteRange { .. }
+                | LocatorSegment::DocumentPage { .. }
+                | LocatorSegment::Utf8Span { .. } => 0,
                 LocatorSegment::ArchiveEntry { path } | LocatorSegment::JsonPath { path } => {
                     u64::try_from(path.len()).unwrap_or(u64::MAX)
                 }

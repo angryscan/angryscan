@@ -1423,3 +1423,37 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn finding_flags_external_analyzer_and_from_bits_contract() {
+    assert_eq!(FindingFlags::EXTERNAL_ANALYZER.bits(), 1 << 1);
+    assert_eq!(
+        FindingFlags::from_bits(FindingFlags::EMPTY.bits()),
+        Some(FindingFlags::EMPTY)
+    );
+    assert_eq!(
+        FindingFlags::from_bits(FindingFlags::UNVERIFIED_PLUGIN_ERROR.bits()),
+        Some(FindingFlags::UNVERIFIED_PLUGIN_ERROR)
+    );
+    assert_eq!(
+        FindingFlags::from_bits(FindingFlags::EXTERNAL_ANALYZER.bits()),
+        Some(FindingFlags::EXTERNAL_ANALYZER)
+    );
+    let combined = FindingFlags::UNVERIFIED_PLUGIN_ERROR | FindingFlags::EXTERNAL_ANALYZER;
+    assert_eq!(FindingFlags::from_bits(combined.bits()), Some(combined));
+    assert!(combined.contains(FindingFlags::UNVERIFIED_PLUGIN_ERROR));
+    assert!(combined.contains(FindingFlags::EXTERNAL_ANALYZER));
+    assert_eq!(FindingFlags::from_bits(1 << 2), None);
+    assert_eq!(FindingFlags::from_bits(1 << 31), None);
+}
+
+#[test]
+fn locator_utf8_span_serde_json_roundtrip() {
+    let seg = LocatorSegment::Utf8Span { start: 4, end: 24 };
+    let json = serde_json::to_string(&seg).expect("serialize Utf8Span");
+    let decoded: LocatorSegment = serde_json::from_str(&json).expect("deserialize Utf8Span");
+    assert_eq!(decoded, seg);
+
+    let unknown_json = r#"{"FutureUnknownSegment":{"x":1}}"#;
+    assert!(serde_json::from_str::<LocatorSegment>(unknown_json).is_err());
+}

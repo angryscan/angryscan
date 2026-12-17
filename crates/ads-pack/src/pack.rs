@@ -22,8 +22,9 @@ use crate::format::{
     ADSPACK_FIXED_HEADER_LEN, ADSPACK_MAGIC, ADSPACK_SIGNATURE_LEN, PackLoadLimits,
 };
 use crate::model::{
-    CURRENT_ENGINE_ABI, Detector, DetectorWire, PackPayloadWire, RecognizerSpec, ScoringConfig,
-    default_engine_abi, validate_any_of_depth, validate_recognizer_spec, validate_scoring_config,
+    CURRENT_ENGINE_ABI, Detector, DetectorWire, ExternalPolicy, PackPayloadWire, RecognizerSpec,
+    ScoringConfig, default_legacy_engine_abi, validate_any_of_depth, validate_external_policy,
+    validate_recognizer_spec, validate_scoring_config,
 };
 use crate::trust::TrustStore;
 
@@ -201,29 +202,30 @@ impl Pack {
     ) -> Result<Self, PackError> {
         #[derive(Deserialize)]
         struct PackAbiProbe {
-            #[serde(default = "default_engine_abi")]
+            #[serde(default = "default_legacy_engine_abi")]
             min_engine_abi: u16,
         }
 
-        let mut cursor = cbor_bytes;
-        let payload: PackPayloadWire = match ciborium::from_reader(&mut cursor) {
-            Ok(payload) => payload,
-            Err(decode_err) => {
-                let mut probe_cursor = cbor_bytes;
-                if let Ok(probe) = ciborium::from_reader::<PackAbiProbe, _>(&mut probe_cursor)
-                    && probe_cursor.is_empty()
-                    && probe.min_engine_abi > CURRENT_ENGINE_ABI
-                {
-                    return Err(PackError::UnsupportedEngineAbi {
-                        required: probe.min_engine_abi,
-                        supported: CURRENT_ENGINE_ABI,
-                    });
-                }
-                return Err(PackError::CorruptCbor(format!(
-                    "CBOR decode error: {decode_err}"
+        let mut probe_cursor = cbor_bytes;
+        if let Ok(probe) = ciborium::from_reader::<PackAbiProbe, _>(&mut probe_cursor)
+            && probe_cursor.is_empty()
+        {
+            if probe.min_engine_abi == 0 {
+                return Err(PackError::CorruptCbor(String::from(
+                    "min_engine_abi must be >= 1",
                 )));
             }
-        };
+            if probe.min_engine_abi > CURRENT_ENGINE_ABI {
+                return Err(PackError::UnsupportedEngineAbi {
+                    required: probe.min_engine_abi,
+                    supported: CURRENT_ENGINE_ABI,
+                });
+            }
+        }
+
+        let mut cursor = cbor_bytes;
+        let payload: PackPayloadWire = ciborium::from_reader(&mut cursor)
+            .map_err(|decode_err| PackError::CorruptCbor(format!("CBOR decode error: {decode_err}")))?;
         if !cursor.is_empty() {
             return Err(PackError::CorruptCbor(String::from(
                 "unexpected trailing bytes after CBOR payload",
@@ -307,6 +309,7 @@ impl Pack {
                 &det.scoring,
                 &det.validators,
                 &det.recognizer,
+                det.external.as_ref(),
                 &mut seen_keys,
             )?;
         }
@@ -506,6 +509,7 @@ fn validate_detector_invariants(
     scoring: &ScoringConfig,
     validators: &[ValidatorSpec],
     recognizer: &RecognizerSpec,
+    external: Option<&ExternalPolicy>,
     seen_keys: &mut BTreeSet<String>,
 ) -> Result<(), PackError> {
     if key.is_empty() {
@@ -534,6 +538,9 @@ fn validate_detector_invariants(
     validate_scoring_config(key, scoring).map_err(PackError::CorruptCbor)?;
     validate_any_of_depth(key, validators).map_err(PackError::CorruptCbor)?;
     validate_recognizer_spec(key, recognizer).map_err(PackError::CorruptCbor)?;
+    if let Some(ext) = external {
+        validate_external_policy(key, ext).map_err(PackError::CorruptCbor)?;
+    }
     Ok(())
 }
 
@@ -549,6 +556,7 @@ fn build_detector_from_wire(
         &raw.scoring,
         &raw.validators,
         &raw.recognizer,
+        raw.external.as_ref(),
         seen_keys,
     )?;
 
@@ -576,6 +584,7 @@ fn build_detector_from_wire(
         recognizer: raw.recognizer,
         scoring: raw.scoring,
         mask_default: raw.mask_default,
+        external: raw.external,
     })
 }
 

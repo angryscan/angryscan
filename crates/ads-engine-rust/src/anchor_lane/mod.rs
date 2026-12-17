@@ -921,6 +921,7 @@ mod tests {
                 keep_last: 0,
                 mask_char: '*',
             },
+            external: None,
         }
     }
 

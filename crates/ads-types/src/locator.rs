@@ -91,6 +91,14 @@ pub enum LocatorSegment {
         /// Optional `[start, end)` UTF-8 byte range within the field's value.
         byte_range: Option<(u64, u64)>,
     },
+    /// Absolute UTF-8 byte range `[start, end)` relative to byte `0` of the canonical extracted
+    /// text of the preceding structural leaf segment.
+    Utf8Span {
+        /// Inclusive UTF-8 byte offset of the span start.
+        start: u64,
+        /// Exclusive UTF-8 byte offset of the span end.
+        end: u64,
+    },
 }
 
 /// Snapshot fingerprint of a scanned source object for TOCTOU and incremental checks.

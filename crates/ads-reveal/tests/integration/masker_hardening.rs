@@ -62,6 +62,7 @@ fn card_detector() -> Detector {
         recognizer: RecognizerSpec::Regex,
         scoring: default_scoring(),
         mask_default: MaskConfig::preserve_format(4, 4, '*'),
+        external: None,
     }
 }
 
@@ -84,6 +85,7 @@ fn surname_detector() -> Detector {
         recognizer: RecognizerSpec::Regex,
         scoring: default_scoring(),
         mask_default: MaskConfig::keep_first(2, '*'),
+        external: None,
     }
 }
 
@@ -106,6 +108,7 @@ fn euro_name_detector() -> Detector {
         recognizer: RecognizerSpec::Regex,
         scoring: default_scoring(),
         mask_default: MaskConfig::keep_first(2, '*'),
+        external: None,
     }
 }
 

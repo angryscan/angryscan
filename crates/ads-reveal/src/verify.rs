@@ -121,6 +121,7 @@ impl UserRegexSpec {
                 external_llr_weight: 1.0,
             },
             mask_default: self.mask_default,
+            external: None,
         }
     }
 }

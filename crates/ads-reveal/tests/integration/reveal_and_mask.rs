@@ -63,6 +63,7 @@ fn card_detector() -> Detector {
         recognizer: RecognizerSpec::Regex,
         scoring: default_scoring(),
         mask_default: MaskConfig::preserve_format(4, 4, '*'),
+        external: None,
     }
 }
 
@@ -85,6 +86,7 @@ fn name_detector() -> Detector {
         recognizer: RecognizerSpec::Regex,
         scoring: default_scoring(),
         mask_default: MaskConfig::keep_first(2, '*'),
+        external: None,
     }
 }
 
@@ -107,6 +109,7 @@ fn pcre2_detector() -> Detector {
         recognizer: RecognizerSpec::Regex,
         scoring: default_scoring(),
         mask_default: MaskConfig::redact('*'),
+        external: None,
     }
 }
 
@@ -131,6 +134,7 @@ fn plugin_detector() -> Detector {
         recognizer: RecognizerSpec::Regex,
         scoring: default_scoring(),
         mask_default: MaskConfig::keep_first(4, '*'),
+        external: None,
     }
 }
 
@@ -1582,6 +1586,7 @@ fn key_value_assign_scan_via_rust_engine_reveals_and_masks_strictly_inside_quote
         },
         scoring: default_scoring(),
         mask_default: MaskConfig::redact('*'),
+        external: None,
     };
 
     let pack = build_single_detector_signed_pack(&pass_det, raw_pattern);
@@ -2131,6 +2136,7 @@ fn kv_password_detector(report_threshold: f64) -> Detector {
         },
         scoring,
         mask_default: MaskConfig::redact('*'),
+        external: None,
     }
 }
 

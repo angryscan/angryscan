@@ -131,6 +131,7 @@ fn create_scan_store(
         targets: params.targets,
         job_id: params.job_id,
         trigger: params.trigger,
+        active_analyzers: Vec::new(),
     };
     let store = ads_store::ScanStore::create_with_telemetry(
         workspace.paths().data_dir(),

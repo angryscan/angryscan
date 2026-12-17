@@ -406,6 +406,7 @@ fn format_segment(segment: &LocatorSegment) -> String {
             column,
             byte_range,
         } => format_db_record_label(schema.as_deref(), table, row_locator, column, *byte_range),
+        LocatorSegment::Utf8Span { start, end } => format!("utf8 {start}..{end}"),
     }
 }
 
@@ -446,7 +447,7 @@ pub fn locator_to_sarif_location(locator: &Locator) -> SarifLocation {
 
     for seg in &locator.segments {
         let (name, kind) = match seg {
-            LocatorSegment::FileByteRange { .. } => continue,
+            LocatorSegment::FileByteRange { .. } | LocatorSegment::Utf8Span { .. } => continue,
             LocatorSegment::ArchiveEntry { path } => (path.clone(), "archive-entry"),
             LocatorSegment::DocumentPage { page } => (format!("page {page}"), "page"),
             LocatorSegment::SpreadsheetCell { sheet, row, col } => {

@@ -23,8 +23,8 @@ use unic_langid::LanguageIdentifier;
 use crate::PackError;
 use crate::format::{ADSPACK_FIXED_HEADER_LEN, ADSPACK_MAGIC};
 use crate::model::{
-    Detector, DetectorWire, PackPayloadWire, default_engine_abi, validate_any_of_depth,
-    validate_recognizer_spec, validate_scoring_config,
+    Detector, DetectorWire, PackPayloadWire, default_legacy_engine_abi, validate_any_of_depth,
+    validate_external_policy, validate_recognizer_spec, validate_scoring_config,
 };
 use crate::pack::{Pack, detector_ftl_slug};
 use crate::trust::{compute_pack_key_id, parse_seed_hex};
@@ -165,7 +165,7 @@ struct PackManifestToml {
     #[serde(default)]
     pack_id: String,
     pack_version: String,
-    #[serde(default = "default_engine_abi")]
+    #[serde(default = "default_legacy_engine_abi")]
     min_engine_abi: u16,
 }
 
@@ -250,6 +250,7 @@ fn load_pack_source_impl(
                 recognizer: w.recognizer,
                 scoring: w.scoring,
                 mask_default: w.mask_default,
+                external: w.external,
             },
             tp: item.tp,
             fp: item.fp,
@@ -519,6 +520,12 @@ fn parse_detector_file(
             details,
         }
     })?;
+    if let Some(ext) = &det.external {
+        validate_external_policy(&det.key, ext).map_err(|details| CompileError::InvalidSchema {
+            file: file.to_path_buf(),
+            details,
+        })?;
+    }
 
     let pattern_spec = PatternSpec::parse(
         &det.pattern,
@@ -602,6 +609,7 @@ fn prepare_pack(
                 recognizer: det.recognizer,
                 scoring: det.scoring,
                 mask_default: det.mask_default,
+                external: det.external,
             },
             pattern: pattern_spec,
             tp: det.tests.tp,
@@ -611,10 +619,16 @@ fn prepare_pack(
 
     prepared_detectors.sort_by(|a, b| a.wire.key.cmp(&b.wire.key));
 
+    let any_detector_has_external = prepared_detectors
+        .iter()
+        .any(|d| d.wire.external.is_some());
+    let effective_min_engine_abi =
+        min_engine_abi.max(if any_detector_has_external { 2 } else { 1 });
+
     Ok(PreparedPack {
         pack_id,
         pack_version,
-        min_engine_abi,
+        min_engine_abi: effective_min_engine_abi,
         detectors: prepared_detectors,
         dictionaries,
         locales,

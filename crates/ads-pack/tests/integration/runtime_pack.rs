@@ -1080,8 +1080,9 @@ fn loads_m0_fixture_adspack_with_default_m1_metadata() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn pack_id_and_engine_abi_version_checks() {
-    assert_eq!(CURRENT_ENGINE_ABI, 1);
+    assert_eq!(CURRENT_ENGINE_ABI, 2);
     let sk = signing_key_from_byte(51);
     let mut trust = TrustStore::empty();
     trust.add_pubkey(sk.verifying_key().as_bytes()).unwrap();
@@ -1089,6 +1090,30 @@ fn pack_id_and_engine_abi_version_checks() {
     let det = pack_cbor_detector("ru.inn", "1.0.0", r"\d{12}", &[], None, 1, &[]);
     let dicts = ciborium::Value::serialized(&InMemoryDictionaryProvider::default()).unwrap();
     let locales = ciborium::Value::serialized(&BTreeMap::<&str, &str>::new()).unwrap();
+
+    // Legacy M0/M1 payload WITHOUT `min_engine_abi` field must decode with `min_engine_abi() == 1`.
+    let legacy_payload = cbor!({
+        "pack_id" => "ads.legacy.m0",
+        "pack_version" => "1.0.0",
+        "detectors" => [det.clone()],
+        "dictionaries" => dicts.clone(),
+        "locales" => locales.clone()
+    })
+    .unwrap();
+    let mut legacy_cbor = Vec::new();
+    ciborium::into_writer(&legacy_payload, &mut legacy_cbor).unwrap();
+    let legacy_compressed = compress_to_vec(legacy_cbor.as_slice(), CompressionLevel::Fastest);
+    let legacy_bytes = sign_adspack_container(
+        &sk,
+        &[],
+        0,
+        None,
+        None,
+        &legacy_compressed,
+        legacy_cbor.len() as u64,
+    );
+    let legacy_pack = Pack::from_bytes(&legacy_bytes, &trust, &PackLoadLimits::default()).unwrap();
+    assert_eq!(legacy_pack.min_engine_abi(), 1);
 
     let build_with_meta = |pack_id: &str, min_abi: u16| -> Vec<u8> {
         let payload = cbor!({
@@ -1111,40 +1136,44 @@ fn pack_id_and_engine_abi_version_checks() {
     assert_eq!(pack.pack_id(), "ads.pii.ru");
     assert_eq!(pack.min_engine_abi(), 1);
 
+    let ok_v2_bytes = build_with_meta("ads.pii.ru", 2);
+    let pack_v2 = Pack::from_bytes(&ok_v2_bytes, &trust, &PackLoadLimits::default()).unwrap();
+    assert_eq!(pack_v2.min_engine_abi(), 2);
+
     let zero_abi_bytes = build_with_meta("ads.pii.ru", 0);
     assert!(matches!(
         Pack::from_bytes(&zero_abi_bytes, &trust, &PackLoadLimits::default()).unwrap_err(),
         PackError::CorruptCbor(_)
     ));
 
-    let future_abi_bytes = build_with_meta("ads.pii.ru", 2);
+    let future_abi_bytes = build_with_meta("ads.pii.ru", 3);
     assert!(matches!(
         Pack::from_bytes(&future_abi_bytes, &trust, &PackLoadLimits::default()).unwrap_err(),
         PackError::UnsupportedEngineAbi {
-            required: 2,
-            supported: 1
+            required: 3,
+            supported: 2
         }
     ));
 
-    // F1: ABI v2 pack containing unknown payload fields and unknown recognizer/validator variants
-    // must still return UnsupportedEngineAbi instead of CorruptCbor.
-    let mut future_det = pack_cbor_detector("future.det", "2.0.0", r"\d{6}", &[], None, 1, &[]);
+    // ABI v3 pack containing unknown payload fields and unknown recognizer/validator variants
+    // must still return UnsupportedEngineAbi via early PackAbiProbe instead of CorruptCbor.
+    let mut future_det = pack_cbor_detector("future.det", "3.0.0", r"\d{6}", &[], None, 1, &[]);
     future_det.as_map_mut().unwrap().push((
         ciborium::Value::Text("recognizer".to_owned()),
-        cbor!({ "kind" => "future_ml_ner", "model" => "v2" }).unwrap(),
+        cbor!({ "kind" => "future_ml_ner", "model" => "v3" }).unwrap(),
     ));
-    let future_v2_payload = cbor!({
+    let future_v3_payload = cbor!({
         "pack_id" => "ads.future",
-        "pack_version" => "2.0.0",
-        "min_engine_abi" => 2,
-        "future_v2_header" => { "flag" => true },
+        "pack_version" => "3.0.0",
+        "min_engine_abi" => 3,
+        "future_v3_header" => { "flag" => true },
         "detectors" => [future_det],
         "dictionaries" => dicts,
         "locales" => locales
     })
     .unwrap();
     let mut future_cbor = Vec::new();
-    ciborium::into_writer(&future_v2_payload, &mut future_cbor).unwrap();
+    ciborium::into_writer(&future_v3_payload, &mut future_cbor).unwrap();
     let future_compressed = compress_to_vec(future_cbor.as_slice(), CompressionLevel::Fastest);
     let future_signed = sign_adspack_container(
         &sk,
@@ -1158,10 +1187,54 @@ fn pack_id_and_engine_abi_version_checks() {
     assert!(matches!(
         Pack::from_bytes(&future_signed, &trust, &PackLoadLimits::default()).unwrap_err(),
         PackError::UnsupportedEngineAbi {
-            required: 2,
-            supported: 1
+            required: 3,
+            supported: 2
         }
     ));
+
+    // Non-finite standalone_prior / standalone_llr_weight in CBOR are rejected as CorruptCbor.
+    for (field, bad_val) in [
+        ("standalone_prior", f64::NAN),
+        ("standalone_llr_weight", f64::INFINITY),
+    ] {
+        let mut bad_det = pack_cbor_detector("bad.ext", "2.0.0", r"\d{6}", &[], None, 1, &[]);
+        bad_det.as_map_mut().unwrap().push((
+            ciborium::Value::Text("external".to_owned()),
+            cbor!({
+                "allow_standalone" => true,
+                field => bad_val
+            })
+            .unwrap(),
+        ));
+        let bad_payload = cbor!({
+            "pack_id" => "ads.bad.ext",
+            "pack_version" => "2.0.0",
+            "min_engine_abi" => 2,
+            "detectors" => [bad_det],
+            "dictionaries" => ciborium::Value::serialized(&InMemoryDictionaryProvider::default()).unwrap(),
+            "locales" => ciborium::Value::serialized(&BTreeMap::<&str, &str>::new()).unwrap()
+        })
+        .unwrap();
+        let mut bad_cbor = Vec::new();
+        ciborium::into_writer(&bad_payload, &mut bad_cbor).unwrap();
+        let bad_compressed = compress_to_vec(bad_cbor.as_slice(), CompressionLevel::Fastest);
+        let bad_signed = sign_adspack_container(
+            &sk,
+            &[],
+            0,
+            None,
+            None,
+            &bad_compressed,
+            bad_cbor.len() as u64,
+        );
+        assert!(
+            matches!(
+                Pack::from_bytes(&bad_signed, &trust, &PackLoadLimits::default()).unwrap_err(),
+                PackError::CorruptCbor(_)
+            ),
+            "{field}={bad_val} must be rejected as CorruptCbor"
+        );
+    }
 }
 
 #[test]
@@ -1731,13 +1804,13 @@ fn allow_untrusted_enforces_limits_and_abi_for_unknown_key() {
         PackError::PackTooLarge { .. }
     ));
 
-    // min_engine_abi = 2 -> UnsupportedEngineAbi
+    // min_engine_abi = 3 -> UnsupportedEngineAbi
     let dicts = ciborium::Value::serialized(&InMemoryDictionaryProvider::default()).unwrap();
     let locales = ciborium::Value::serialized(&BTreeMap::<&str, &str>::new()).unwrap();
     let future_payload = cbor!({
         "pack_id" => "untrusted.future",
-        "pack_version" => "2.0.0",
-        "min_engine_abi" => 2,
+        "pack_version" => "3.0.0",
+        "min_engine_abi" => 3,
         "detectors" => [det],
         "dictionaries" => dicts,
         "locales" => locales
@@ -1755,23 +1828,23 @@ fn allow_untrusted_enforces_limits_and_abi_for_unknown_key() {
         &future_compressed,
         future_cbor.len() as u64,
     );
-    let future_k2_path = dir.path().join("k2_abi2.adspack");
+    let future_k2_path = dir.path().join("k2_abi3.adspack");
     std::fs::write(&future_k2_path, &future_k2).unwrap();
 
     assert!(matches!(
         Pack::from_bytes_allow_untrusted(&future_k2, &trust, &PackLoadLimits::default())
             .unwrap_err(),
         PackError::UnsupportedEngineAbi {
-            required: 2,
-            supported: 1
+            required: 3,
+            supported: 2
         }
     ));
     assert!(matches!(
         Pack::load_file_allow_untrusted(&future_k2_path, &trust, &PackLoadLimits::default())
             .unwrap_err(),
         PackError::UnsupportedEngineAbi {
-            required: 2,
-            supported: 1
+            required: 3,
+            supported: 2
         }
     ));
 }

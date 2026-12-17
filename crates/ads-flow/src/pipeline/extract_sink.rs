@@ -1612,6 +1612,18 @@ pub(crate) fn update_accum(stats: &mut ObjectScanAccum, record: &FindingRecord) 
     stats.record_finding(record.detector_id, record.value_hmac, record.severity);
 }
 
+pub(crate) fn is_utf8_span_leaf(seg: Option<&LocatorSegment>) -> bool {
+    matches!(
+        seg,
+        Some(
+            LocatorSegment::SpreadsheetCell { .. }
+                | LocatorSegment::JsonPath { .. }
+                | LocatorSegment::DocumentPage { .. }
+                | LocatorSegment::ArchiveEntry { .. }
+        )
+    )
+}
+
 fn is_csv_escaped_cell_locator(segs: &[LocatorSegment]) -> bool {
     matches!(
         segs.iter().rev().nth(1),
@@ -1655,7 +1667,28 @@ fn build_text_finding_segments(
     finding: &Finding,
 ) -> Vec<LocatorSegment> {
     let mut segs = base_segments.to_vec();
+    let is_external = finding.flags.contains(FindingFlags::EXTERNAL_ANALYZER);
+    if is_csv_escaped_cell_locator(&segs) {
+        if is_external {
+            let f_start = u64::try_from(finding.start).unwrap_or(u64::MAX);
+            let f_end = u64::try_from(finding.end).unwrap_or(u64::MAX);
+            segs.push(LocatorSegment::Utf8Span {
+                start: f_start,
+                end: f_end,
+            });
+        }
+        return segs;
+    }
     narrow_trailing_file_byte_range(&mut segs, chunk_len, base_offset, offset_map, finding);
+    if is_external && is_utf8_span_leaf(segs.last()) {
+        let leaf_base = base_offset.unwrap_or(0);
+        let f_start = u64::try_from(finding.start).unwrap_or(u64::MAX);
+        let f_end = u64::try_from(finding.end).unwrap_or(u64::MAX);
+        segs.push(LocatorSegment::Utf8Span {
+            start: leaf_base.saturating_add(f_start),
+            end: leaf_base.saturating_add(f_end),
+        });
+    }
     segs
 }
 
@@ -1664,7 +1697,16 @@ fn build_field_finding_segments(
     finding: &Finding,
 ) -> Vec<LocatorSegment> {
     let mut segs = field.locator_segments.clone();
+    let is_external = finding.flags.contains(FindingFlags::EXTERNAL_ANALYZER);
     if is_csv_escaped_cell_locator(&segs) {
+        if is_external {
+            let f_start = u64::try_from(finding.start).unwrap_or(u64::MAX);
+            let f_end = u64::try_from(finding.end).unwrap_or(u64::MAX);
+            segs.push(LocatorSegment::Utf8Span {
+                start: f_start,
+                end: f_end,
+            });
+        }
         return segs;
     }
     if let Some(LocatorSegment::DbRecord { byte_range, .. }) = segs.last_mut() {
@@ -1689,6 +1731,14 @@ fn build_field_finding_segments(
         field.offset_map.as_ref(),
         finding,
     );
+    if is_external && is_utf8_span_leaf(segs.last()) {
+        let f_start = u64::try_from(finding.start).unwrap_or(u64::MAX);
+        let f_end = u64::try_from(finding.end).unwrap_or(u64::MAX);
+        segs.push(LocatorSegment::Utf8Span {
+            start: f_start,
+            end: f_end,
+        });
+    }
     segs
 }
 
@@ -2684,5 +2734,181 @@ mod tests {
         assert_eq!(writer.0.len(), 2, "both zero-length findings must survive");
         let keys: BTreeSet<&str> = writer.0.iter().map(|r| r.detector_key.as_str()).collect();
         assert!(keys.contains("sig.alpha") && keys.contains("sig.beta"));
+    }
+
+    fn make_dummy_finding(start: usize, end: usize, flags: FindingFlags) -> Finding {
+        Finding {
+            detector_id: DetectorId(0),
+            detector_key: String::from("ru.full_name"),
+            severity: Severity::High,
+            field_index: Some(0),
+            flags,
+            validator_strength: ads_validate::ValidatorStrength::None,
+            start,
+            end,
+            confidence: 0.9,
+            confidence_bp: 9000,
+        }
+    }
+
+    #[test]
+    fn external_analyzer_appends_utf8_span_for_csv_escaped_cell_and_leaves_non_ml_unchanged() {
+        let field = OwnedRecordField {
+            name: String::from("name"),
+            value: String::from("He said \"Иван Иванов\""),
+            locator_segments: vec![
+                LocatorSegment::SpreadsheetCell {
+                    sheet: String::from("csv"),
+                    row: 1,
+                    col: 2,
+                },
+                LocatorSegment::FileByteRange { start: 10, end: 60 },
+            ],
+            offset_map: None,
+        };
+        let ml_finding = make_dummy_finding(9, 30, FindingFlags::EXTERNAL_ANALYZER);
+        let ml_segs = build_field_finding_segments(&field, &ml_finding);
+        assert_eq!(
+            ml_segs,
+            vec![
+                LocatorSegment::SpreadsheetCell {
+                    sheet: String::from("csv"),
+                    row: 1,
+                    col: 2,
+                },
+                LocatorSegment::FileByteRange { start: 10, end: 60 },
+                LocatorSegment::Utf8Span { start: 9, end: 30 },
+            ]
+        );
+
+        let regex_finding = make_dummy_finding(9, 30, FindingFlags::EMPTY);
+        let regex_segs = build_field_finding_segments(&field, &regex_finding);
+        assert_eq!(regex_segs, field.locator_segments);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn external_analyzer_appends_utf8_span_for_structured_leaves_and_skips_exact_ranges() {
+        let ml_finding = make_dummy_finding(5, 17, FindingFlags::EXTERNAL_ANALYZER);
+        let regex_finding = make_dummy_finding(5, 17, FindingFlags::EMPTY);
+
+        // SpreadsheetCell (XLSX)
+        let xlsx_field = OwnedRecordField {
+            name: String::from("B2"),
+            value: String::from("Name: Ivan Petrov"),
+            locator_segments: vec![LocatorSegment::SpreadsheetCell {
+                sheet: String::from("Sheet1"),
+                row: 2,
+                col: 1,
+            }],
+            offset_map: None,
+        };
+        assert_eq!(
+            build_field_finding_segments(&xlsx_field, &ml_finding),
+            vec![
+                LocatorSegment::SpreadsheetCell {
+                    sheet: String::from("Sheet1"),
+                    row: 2,
+                    col: 1,
+                },
+                LocatorSegment::Utf8Span { start: 5, end: 17 },
+            ]
+        );
+        assert_eq!(
+            build_field_finding_segments(&xlsx_field, &regex_finding),
+            xlsx_field.locator_segments
+        );
+
+        // JsonPath (field)
+        let json_field = OwnedRecordField {
+            name: String::from("user"),
+            value: String::from("Name: Ivan Petrov"),
+            locator_segments: vec![LocatorSegment::JsonPath {
+                path: String::from("$.user.name"),
+            }],
+            offset_map: None,
+        };
+        assert_eq!(
+            build_field_finding_segments(&json_field, &ml_finding),
+            vec![
+                LocatorSegment::JsonPath {
+                    path: String::from("$.user.name"),
+                },
+                LocatorSegment::Utf8Span { start: 5, end: 17 },
+            ]
+        );
+        assert_eq!(
+            build_field_finding_segments(&json_field, &regex_finding),
+            json_field.locator_segments
+        );
+
+        // DocumentPage with chunk base_offset
+        let page_base = vec![LocatorSegment::DocumentPage { page: 3 }];
+        assert_eq!(
+            build_text_finding_segments(40, &page_base, Some(100), None, &ml_finding),
+            vec![
+                LocatorSegment::DocumentPage { page: 3 },
+                LocatorSegment::Utf8Span {
+                    start: 105,
+                    end: 117,
+                },
+            ]
+        );
+        assert_eq!(
+            build_text_finding_segments(40, &page_base, Some(100), None, &regex_finding),
+            page_base
+        );
+
+        // ArchiveEntry without FileByteRange, with chunk base_offset
+        let archive_base = vec![LocatorSegment::ArchiveEntry {
+            path: String::from("notes.txt"),
+        }];
+        assert_eq!(
+            build_text_finding_segments(40, &archive_base, Some(200), None, &ml_finding),
+            vec![
+                LocatorSegment::ArchiveEntry {
+                    path: String::from("notes.txt"),
+                },
+                LocatorSegment::Utf8Span {
+                    start: 205,
+                    end: 217,
+                },
+            ]
+        );
+        assert_eq!(
+            build_text_finding_segments(40, &archive_base, Some(200), None, &regex_finding),
+            archive_base
+        );
+
+        // DbRecord uses its own byte_range without extra Utf8Span
+        let db_field = OwnedRecordField {
+            name: String::from("notes"),
+            value: String::from("Name: Ivan Petrov"),
+            locator_segments: vec![LocatorSegment::DbRecord {
+                schema: None,
+                table: String::from("users"),
+                row_locator: String::from("id=1"),
+                column: String::from("notes"),
+                byte_range: None,
+            }],
+            offset_map: None,
+        };
+        assert_eq!(
+            build_field_finding_segments(&db_field, &ml_finding),
+            vec![LocatorSegment::DbRecord {
+                schema: None,
+                table: String::from("users"),
+                row_locator: String::from("id=1"),
+                column: String::from("notes"),
+                byte_range: Some((5, 17)),
+            }]
+        );
+
+        // Flat FileByteRange narrows in place without extra Utf8Span
+        let flat_base = vec![LocatorSegment::FileByteRange { start: 50, end: 90 }];
+        assert_eq!(
+            build_text_finding_segments(40, &flat_base, Some(50), None, &ml_finding),
+            vec![LocatorSegment::FileByteRange { start: 55, end: 67 }]
+        );
     }
 }

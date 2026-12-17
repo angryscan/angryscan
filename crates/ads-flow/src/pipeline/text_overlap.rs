@@ -8,11 +8,11 @@ use ads_detect::{
 };
 use ads_extract::OffsetMap;
 use ads_sink::SinkError;
-use ads_types::{DetectorId, LocatorSegment, StreamOverlapWindow};
+use ads_types::{DetectorId, FindingFlags, LocatorSegment, StreamOverlapWindow};
 
 use super::config::{ContextStorePolicy, MAX_STORED_CONTEXT_BYTES, PipelineShared};
 use super::context::{ContextSpan, ContextSpanIndex, build_sanitized_context_with_index};
-use super::extract_sink::{FindingsStageTarget, build_finding_record};
+use super::extract_sink::{FindingsStageTarget, build_finding_record, is_utf8_span_leaf};
 
 const HTML_MAX_MERGED_RANGE_BYTES: u64 = 256 * 1024;
 const PENDING_TAIL_MIN_BYTES: usize = 512;
@@ -56,9 +56,13 @@ pub(crate) enum StreamLocatorMeta {
         prefix_segments: Vec<LocatorSegment>,
         has_trailing_file_range: bool,
         offset_map: OffsetMap,
+        utf8_base_offset: u64,
     },
     /// Mode B1 (`base_offset.is_none()`): `JsonExtractor` / `YamlExtractor` trailing `JsonPath`.
-    LogicalJsonPath { full_locator: Vec<LocatorSegment> },
+    LogicalJsonPath {
+        full_locator: Vec<LocatorSegment>,
+        utf8_base_offset: u64,
+    },
     /// Mode B2 (`base_offset.is_none()`): `HtmlExtractor` prose with trailing `FileByteRange`.
     LogicalFileRange {
         prefix_segments: Vec<LocatorSegment>,
@@ -119,6 +123,7 @@ pub(crate) fn classify_chunk_meta(
             prefix_segments: prefix.to_vec(),
             has_trailing_file_range: trailing_range.is_some(),
             offset_map: map,
+            utf8_base_offset: if offset_map.is_none() { base } else { 0 },
         };
     }
 
@@ -128,6 +133,7 @@ pub(crate) fn classify_chunk_meta(
     ) {
         return StreamLocatorMeta::LogicalJsonPath {
             full_locator: locator_segments.to_vec(),
+            utf8_base_offset: 0,
         };
     }
 
@@ -273,11 +279,13 @@ impl StreamLocatorMeta {
                     prefix_segments: a_pref,
                     has_trailing_file_range: a_has,
                     offset_map: a_map,
+                    ..
                 },
                 Self::RawOffset {
                     prefix_segments: b_pref,
                     has_trailing_file_range: b_has,
                     offset_map: b_map,
+                    ..
                 },
             ) => {
                 a_pref == b_pref
@@ -286,8 +294,12 @@ impl StreamLocatorMeta {
                     && next_base_offset == Some(a_map.raw_range().1)
             }
             (
-                Self::LogicalJsonPath { full_locator: a },
-                Self::LogicalJsonPath { full_locator: b },
+                Self::LogicalJsonPath {
+                    full_locator: a, ..
+                },
+                Self::LogicalJsonPath {
+                    full_locator: b, ..
+                },
             ) => a == b,
             (
                 Self::LogicalFileRange {
@@ -325,6 +337,7 @@ impl StreamLocatorMeta {
                     prefix_segments,
                     has_trailing_file_range,
                     offset_map: a_map,
+                    utf8_base_offset,
                 },
                 Self::RawOffset {
                     offset_map: b_map, ..
@@ -333,12 +346,18 @@ impl StreamLocatorMeta {
                 prefix_segments: prefix_segments.clone(),
                 has_trailing_file_range: *has_trailing_file_range,
                 offset_map: a_map.concat(b_map)?,
+                utf8_base_offset: *utf8_base_offset,
             }),
-            (Self::LogicalJsonPath { full_locator }, Self::LogicalJsonPath { .. }) => {
-                Some(Self::LogicalJsonPath {
-                    full_locator: full_locator.clone(),
-                })
-            }
+            (
+                Self::LogicalJsonPath {
+                    full_locator,
+                    utf8_base_offset,
+                },
+                Self::LogicalJsonPath { .. },
+            ) => Some(Self::LogicalJsonPath {
+                full_locator: full_locator.clone(),
+                utf8_base_offset: *utf8_base_offset,
+            }),
             (
                 Self::LogicalFileRange {
                     prefix_segments,
@@ -356,18 +375,25 @@ impl StreamLocatorMeta {
     }
 
     fn slice(&self, start: usize, end: usize) -> Option<Self> {
+        let start_u64 = u64::try_from(start).unwrap_or(u64::MAX);
         match self {
             Self::RawOffset {
                 prefix_segments,
                 has_trailing_file_range,
                 offset_map,
+                utf8_base_offset,
             } => Some(Self::RawOffset {
                 prefix_segments: prefix_segments.clone(),
                 has_trailing_file_range: *has_trailing_file_range,
                 offset_map: offset_map.slice(start, end)?,
+                utf8_base_offset: utf8_base_offset.saturating_add(start_u64),
             }),
-            Self::LogicalJsonPath { full_locator } => Some(Self::LogicalJsonPath {
+            Self::LogicalJsonPath {
+                full_locator,
+                utf8_base_offset,
+            } => Some(Self::LogicalJsonPath {
                 full_locator: full_locator.clone(),
+                utf8_base_offset: utf8_base_offset.saturating_add(start_u64),
             }),
             Self::LogicalFileRange {
                 prefix_segments,
@@ -380,12 +406,21 @@ impl StreamLocatorMeta {
         }
     }
 
-    fn build_segments(&self, rel_start: usize, rel_end: usize) -> Vec<LocatorSegment> {
+    fn build_segments(
+        &self,
+        rel_start: usize,
+        rel_end: usize,
+        flags: FindingFlags,
+    ) -> Vec<LocatorSegment> {
+        let is_external = flags.contains(FindingFlags::EXTERNAL_ANALYZER);
+        let rel_start_u64 = u64::try_from(rel_start).unwrap_or(u64::MAX);
+        let rel_end_u64 = u64::try_from(rel_end).unwrap_or(u64::MAX);
         match self {
             Self::RawOffset {
                 prefix_segments,
                 has_trailing_file_range,
                 offset_map,
+                utf8_base_offset,
             } => {
                 let mut segs = prefix_segments.clone();
                 if *has_trailing_file_range {
@@ -393,10 +428,27 @@ impl StreamLocatorMeta {
                         .try_map_utf8_span_to_raw(rel_start, rel_end)
                         .unwrap_or_else(|| offset_map.raw_range());
                     segs.push(LocatorSegment::FileByteRange { start, end });
+                } else if is_external && is_utf8_span_leaf(segs.last()) {
+                    segs.push(LocatorSegment::Utf8Span {
+                        start: utf8_base_offset.saturating_add(rel_start_u64),
+                        end: utf8_base_offset.saturating_add(rel_end_u64),
+                    });
                 }
                 segs
             }
-            Self::LogicalJsonPath { full_locator } => full_locator.clone(),
+            Self::LogicalJsonPath {
+                full_locator,
+                utf8_base_offset,
+            } => {
+                let mut segs = full_locator.clone();
+                if is_external && is_utf8_span_leaf(segs.last()) {
+                    segs.push(LocatorSegment::Utf8Span {
+                        start: utf8_base_offset.saturating_add(rel_start_u64),
+                        end: utf8_base_offset.saturating_add(rel_end_u64),
+                    });
+                }
+                segs
+            }
             Self::LogicalFileRange {
                 prefix_segments,
                 pieces,
@@ -769,12 +821,14 @@ impl PendingTailState {
         Some(ContextSpanIndex::new(spans))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_window_candidate_meta(
         window_buf: &str,
         window_meta: &StreamLocatorMeta,
         rel_s: usize,
         rel_e: usize,
         detector_id: DetectorId,
+        flags: FindingFlags,
         span_index: Option<&ContextSpanIndex>,
         shared: &PipelineShared<'_>,
     ) -> PendingCandidateMeta {
@@ -793,7 +847,7 @@ impl PendingTailState {
             }
             _ => None,
         };
-        let segments = window_meta.build_segments(rel_s, rel_e);
+        let segments = window_meta.build_segments(rel_s, rel_e, flags);
         PendingCandidateMeta {
             matched_raw,
             sanitized_context,
@@ -828,6 +882,7 @@ impl PendingTailState {
                     rel_s,
                     rel_e,
                     cand.detector_id,
+                    cand.flags,
                     span_index,
                     shared,
                 );
@@ -865,6 +920,7 @@ impl PendingTailState {
                     rel_s,
                     rel_e,
                     f.detector_id,
+                    f.flags,
                     span_index,
                     shared,
                 )
@@ -1043,5 +1099,74 @@ pub(crate) fn build_test_segments(
     rel_start: usize,
     rel_end: usize,
 ) -> Vec<LocatorSegment> {
-    meta.build_segments(rel_start, rel_end)
+    meta.build_segments(rel_start, rel_end, FindingFlags::EMPTY)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_locator_meta_utf8_span_for_logical_json_path_and_raw_offset() {
+        let json_loc = vec![LocatorSegment::JsonPath {
+            path: String::from("$.bio"),
+        }];
+        let j1 = classify_chunk_meta(100, &json_loc, None, None);
+        let j2 = classify_chunk_meta(80, &json_loc, None, None);
+        assert!(j1.is_continuous_with(&j2, None));
+        let j_concat = j1.concat_window(100, &j2).expect("concat json");
+        let j_sliced = j_concat.slice(60, 180).expect("slice json");
+
+        assert_eq!(
+            j_sliced.build_segments(10, 25, FindingFlags::EXTERNAL_ANALYZER),
+            vec![
+                LocatorSegment::JsonPath {
+                    path: String::from("$.bio"),
+                },
+                LocatorSegment::Utf8Span { start: 70, end: 85 },
+            ]
+        );
+        assert_eq!(
+            j_sliced.build_segments(10, 25, FindingFlags::EMPTY),
+            json_loc
+        );
+
+        // RawOffset without trailing FileByteRange (e.g. ArchiveEntry)
+        let arch_loc = vec![LocatorSegment::ArchiveEntry {
+            path: String::from("member.txt"),
+        }];
+        let r1 = classify_chunk_meta(100, &arch_loc, Some(50), None);
+        let r2 = classify_chunk_meta(80, &arch_loc, Some(150), None);
+        assert!(r1.is_continuous_with(&r2, Some(150)));
+        let r_concat = r1.concat_window(100, &r2).expect("concat raw");
+        let r_sliced = r_concat.slice(40, 180).expect("slice raw");
+
+        assert_eq!(
+            r_sliced.build_segments(12, 30, FindingFlags::EXTERNAL_ANALYZER),
+            vec![
+                LocatorSegment::ArchiveEntry {
+                    path: String::from("member.txt"),
+                },
+                LocatorSegment::Utf8Span {
+                    start: 102,
+                    end: 120,
+                },
+            ]
+        );
+        assert_eq!(
+            r_sliced.build_segments(12, 30, FindingFlags::EMPTY),
+            arch_loc
+        );
+
+        // RawOffset WITH trailing FileByteRange narrows FileByteRange without extra Utf8Span
+        let flat_loc = vec![LocatorSegment::FileByteRange {
+            start: 10,
+            end: 110,
+        }];
+        let f1 = classify_chunk_meta(100, &flat_loc, Some(10), None);
+        assert_eq!(
+            f1.build_segments(5, 20, FindingFlags::EXTERNAL_ANALYZER),
+            vec![LocatorSegment::FileByteRange { start: 15, end: 30 }]
+        );
+    }
 }

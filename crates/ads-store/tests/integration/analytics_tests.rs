@@ -89,6 +89,7 @@ fn make_config(key_byte: u8, detector_manifest: Vec<DetectorManifestEntry>) -> S
         targets: Vec::new(),
         job_id: None,
         trigger: ads_store::ScanTrigger::default(),
+        active_analyzers: Vec::new(),
     }
 }
 

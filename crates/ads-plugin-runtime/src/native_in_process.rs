@@ -1536,7 +1536,7 @@ fn encode_locator_segment_v1_2(seg: &LocatorSegment) -> AdsLocatorSegmentV1_2 {
         pk_hash: [0; 16],
     };
     match seg {
-        LocatorSegment::FileByteRange { start, end } => {
+        LocatorSegment::FileByteRange { start, end } | LocatorSegment::Utf8Span { start, end } => {
             raw.kind = ADS_LOCATOR_FILE_BYTE_RANGE;
             raw.has_byte_range = 1;
             raw.start = *start;

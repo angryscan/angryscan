@@ -1533,7 +1533,7 @@ fn to_wit_locator_segment(
         DbCellDto, DbRecordDto, FileByteRangeDto, LocatorSegmentDto, SpreadsheetCellDto,
     };
     match seg {
-        LocatorSegment::FileByteRange { start, end } => {
+        LocatorSegment::FileByteRange { start, end } | LocatorSegment::Utf8Span { start, end } => {
             LocatorSegmentDto::FileByteRange(FileByteRangeDto {
                 start: *start,
                 end: *end,

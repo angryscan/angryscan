@@ -286,6 +286,7 @@ fn make_store_config(plan: &DetectionPlan, include_raw_values: bool) -> ScanStor
         targets: Vec::new(),
         job_id: None,
         trigger: ads_store::ScanTrigger::default(),
+        active_analyzers: Vec::new(),
     }
 }
 

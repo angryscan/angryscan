@@ -49,6 +49,7 @@ fn make_token_detector(id: u16, key: &str, pattern: &str, recognizer: Recognizer
             keep_last: 0,
             mask_char: '*',
         },
+        external: None,
     }
 }
 

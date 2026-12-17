@@ -202,6 +202,10 @@
         }
       }
     },
+    "external": {
+      "$ref": "#/$defs/externalPolicy",
+      "description": "Optional external analyzer (ML/NER) policy (requires min_engine_abi >= 2)."
+    },
     "tests": {
       "type": "object",
       "additionalProperties": false,
@@ -1266,6 +1270,92 @@
           }
         }
       ]
+    },
+    "standaloneValidatorNode": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/validatorNode"
+        },
+        {
+          "not": {
+            "type": "object",
+            "required": ["CustomValidator"]
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "required": ["AnyOf"]
+          },
+          "then": {
+            "properties": {
+              "AnyOf": {
+                "properties": {
+                  "validators": {
+                    "items": {
+                      "$ref": "#/$defs/standaloneValidatorNode"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "required": ["AllOf"]
+          },
+          "then": {
+            "properties": {
+              "AllOf": {
+                "properties": {
+                  "validators": {
+                    "items": {
+                      "$ref": "#/$defs/standaloneValidatorNode"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "externalPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allow_standalone": {
+          "type": "boolean"
+        },
+        "standalone_prior": {
+          "type": ["number", "null"]
+        },
+        "standalone_llr_weight": {
+          "type": ["number", "null"]
+        },
+        "standalone_threshold_override": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "maximum": 1
+        },
+        "standalone_high_recall_threshold_override": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "maximum": 1
+        },
+        "standalone_validators": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/standaloneValidatorNode"
+          }
+        },
+        "standalone_validator_strength": {
+          "type": ["string", "null"],
+          "enum": ["None", "StructuralOrDictionary", "ChecksumOrCrypto", null]
+        }
+      }
     }
   }
 }

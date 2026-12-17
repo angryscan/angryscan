@@ -2232,6 +2232,7 @@ fn resume_scan_rejects_non_resumable_sources_and_supports_legacy_missing_scan_sp
                 targets: Vec::new(),
                 job_id: None,
                 trigger: ScanTrigger::Manual,
+                active_analyzers: Vec::new(),
             },
             Arc::clone(ws.governor()),
         )
@@ -2509,6 +2510,7 @@ fn reconcile_interrupted_scans_rebuilds_index_preserves_targets_and_skips_active
                 targets,
                 job_id: None,
                 trigger: ScanTrigger::Manual,
+                active_analyzers: Vec::new(),
             },
             Arc::clone(ws.governor()),
         )
@@ -2942,6 +2944,7 @@ fn reconcile_interrupted_scans_syncs_stale_index_entry_when_meta_already_non_act
             targets: vec![String::from("/tmp/final_target")],
             job_id: None,
             trigger: ScanTrigger::Manual,
+            active_analyzers: Vec::new(),
         },
         Arc::clone(ws.governor()),
     )
@@ -4905,6 +4908,7 @@ fn non_fs_source_providers_locator_delegates_custom_validator_and_mixed_mask_sca
             targets: vec![data_dir.display().to_string(), String::from(pg_uri)],
             job_id: None,
             trigger: ads_app::ScanTrigger::Cli,
+            active_analyzers: Vec::new(),
         },
         Arc::clone(ws.governor()),
     )

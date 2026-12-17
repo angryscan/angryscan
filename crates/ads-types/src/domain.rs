@@ -73,6 +73,8 @@ impl FindingFlags {
     pub const NONE: Self = Self(0);
     /// Finding passed thresholds while an external `CustomValidator` returned `Unknown` (fail-open).
     pub const UNVERIFIED_PLUGIN_ERROR: Self = Self(1 << 0);
+    /// Finding originated from or was promoted by an external `Analyzer` plugin (e.g. ML/NER).
+    pub const EXTERNAL_ANALYZER: Self = Self(1 << 1);
 
     /// Constructs flags from a raw `u32` bitmask, preserving all bits.
     #[must_use]
@@ -83,7 +85,8 @@ impl FindingFlags {
     /// Constructs flags from a raw `u32` bitmask if only known flags are set.
     #[must_use]
     pub const fn from_bits(bits: u32) -> Option<Self> {
-        if bits & !Self::UNVERIFIED_PLUGIN_ERROR.0 == 0 {
+        let known = Self::UNVERIFIED_PLUGIN_ERROR.0 | Self::EXTERNAL_ANALYZER.0;
+        if bits & !known == 0 {
             Some(Self(bits))
         } else {
             None
