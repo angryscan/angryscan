@@ -86,6 +86,12 @@ pub struct WindowsJobGuard {
     handle: windows_sys::Win32::Foundation::HANDLE,
 }
 
+// SAFETY: `WindowsJobGuard` has exclusive ownership of its Windows Job Object handle,
+// which is not thread-affine and is only closed once in `Drop`.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+unsafe impl Send for WindowsJobGuard {}
+
 #[cfg(windows)]
 impl std::fmt::Debug for WindowsJobGuard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
