@@ -16,8 +16,10 @@ pub use ipc::{
     select_execution_mode_with_policy,
 };
 pub use manifest::{
-    ConfigSchema, ExtractorManifestMetadata, PluginAbi, PluginIsolation, PluginKind, PluginLocales,
-    PluginManifest, UiFieldDescriptor, UiWidget,
+    AnalyzerManifestMetadata, ConfigSchema, DEFAULT_ANALYZER_MAX_BATCH_CHUNKS,
+    DEFAULT_ANALYZER_MAX_CHUNK_BYTES, ExtractorManifestMetadata, MIN_ANALYZER_CHUNK_BYTES,
+    PluginAbi, PluginIsolation, PluginKind, PluginLocales, PluginManifest, UiFieldDescriptor,
+    UiWidget,
 };
 pub use native_abi::{
     ADS_ABI_MINOR_V1_1, ADS_ABI_MINOR_V1_2, ADS_ABI_V1, ADS_ANALYZER_OPS_MIN_V1_STRUCT_SIZE,
@@ -51,7 +53,7 @@ pub use native_abi::{
     ADS_RECORD_FIELD_V1_2_STRUCT_SIZE, ADS_SKIP_REASON_BINARY_UNSUPPORTED,
     ADS_SKIP_REASON_ENCRYPTED, ADS_SKIP_REASON_ESCALATION_UNAVAILABLE, ADS_SKIP_REASON_NONE,
     ADS_SKIP_REASON_PRE_SCAN_FILTERED, ADS_SKIP_REASON_UNCHANGED_INCREMENTAL,
-    ADS_VALIDATOR_OPS_MIN_V1_STRUCT_SIZE, AdsAnalyzerOpsV1, AdsChildStreamV1, AdsChunkInputV1,
+    ADS_SPAN_SIGNAL_BOOST_ONLY, ADS_VALIDATOR_OPS_MIN_V1_STRUCT_SIZE, AdsAnalyzerOpsV1, AdsChildStreamV1, AdsChunkInputV1,
     AdsConnectorOpsV1, AdsDiscoverCallbacksV1, AdsDiscoveredObjectV1, AdsEngineMatchV1,
     AdsEngineOpsV1, AdsExportDistinctV1, AdsExportDistinctV1_2, AdsExportFindingV1,
     AdsExportFindingV1_2, AdsExportObjectV1, AdsExportObjectV1_2, AdsExportSinkV1,

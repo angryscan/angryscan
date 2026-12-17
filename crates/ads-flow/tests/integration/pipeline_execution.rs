@@ -2272,6 +2272,7 @@ fn pipeline_propagates_analyzer_backends_and_faults_across_extract_and_striping(
                     field_index: None,
                     confidence_bp: 9500,
                     external_llr: 5.0,
+                    boost_only: false,
                 });
                 search_from = end;
             }

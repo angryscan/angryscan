@@ -2,6 +2,7 @@
 //! `WasmSandbox`) into `ads-extract` (`FormatExtractor`, `LocatorResolverDelegate`) and
 //! `ads-export` (`PostScanExporter`).
 
+mod analyzer;
 mod exporter;
 mod extractor;
 mod reveal;
@@ -38,6 +39,12 @@ use crate::types::{
 };
 use crate::wasm_sandbox::WasmSandbox;
 
+pub use analyzer::{
+    AnalyzerLaunchMode, AnalyzerRuntimeBackend, AnalyzerSanitizationStats,
+    DEFAULT_MAX_CONCURRENT_INFERENCES, MAX_CONCURRENT_INFERENCES, MAX_EXTERNAL_LLR,
+    MIN_CONCURRENT_INFERENCES, MIN_EXTERNAL_LLR, PluginAnalyzerAdapter, PluginAnalyzerBackend,
+    PluginAnalyzerConfig, parse_max_concurrent_inferences_from_json,
+};
 pub use exporter::PluginExporterAdapter;
 pub use extractor::PluginExtractorAdapter;
 pub use reveal::PluginLocatorDelegate;

@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ads_plugin::{
-    ConfigSchema, ExtractorManifestMetadata, PluginAbi, PluginError, PluginIsolation, PluginKind,
-    PluginLocales, PluginManifest, UiWidget,
+    AnalyzerManifestMetadata, ConfigSchema, ExtractorManifestMetadata, PluginAbi, PluginError,
+    PluginIsolation, PluginKind, PluginLocales, PluginManifest, UiWidget,
 };
 use semver::Version;
 
@@ -672,4 +672,177 @@ isolation = "in-process-unsafe"
     let err = PluginManifest::from_toml_str(bad_isolation_toml, &host_v1)
         .expect_err("invalid isolation must be rejected");
     assert!(matches!(err, PluginError::InvalidManifest(_)));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn manifest_validates_analyzer_metadata_and_rejects_invalid_or_non_analyzer_kind() {
+    let host_v1 = Version::new(1, 0, 0);
+
+    // Valid full [analyzer] manifest.
+    let valid_toml = r#"
+id = "ads-analyzer-onnx-ner"
+version = "1.0.0"
+kind = "analyzer"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=1.0.0, <2.0.0"
+capabilities = ["ner", "ru", "en"]
+isolation = "auto"
+
+[analyzer]
+target_detectors = ["ru.full_name", "us.full_name"]
+max_batch_chunks = 16
+max_chunk_bytes = 65536
+supports_field_names = true
+estimated_rss_mib = 320
+ort_abi_version = "1.20"
+"#;
+    let parsed = PluginManifest::from_toml_str(valid_toml, &host_v1)
+        .expect("valid analyzer manifest must pass");
+    assert_eq!(
+        parsed.analyzer,
+        Some(AnalyzerManifestMetadata {
+            target_detectors: vec![String::from("ru.full_name"), String::from("us.full_name")],
+            max_batch_chunks: 16,
+            max_chunk_bytes: 65536,
+            supports_field_names: true,
+            estimated_rss_mib: Some(320),
+            ort_abi_version: Some(String::from("1.20")),
+        })
+    );
+
+    // Defaults when optional fields in [analyzer] are omitted.
+    let defaults_toml = r#"
+id = "ads-analyzer-minimal"
+version = "1.0.0"
+kind = "analyzer"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=1.0.0"
+capabilities = ["ner"]
+
+[analyzer]
+target_detectors = ["ru.full_name"]
+"#;
+    let defaults_parsed = PluginManifest::from_toml_str(defaults_toml, &host_v1)
+        .expect("minimal [analyzer] manifest must use defaults");
+    assert_eq!(
+        defaults_parsed.analyzer,
+        Some(AnalyzerManifestMetadata {
+            target_detectors: vec![String::from("ru.full_name")],
+            max_batch_chunks: 16,
+            max_chunk_bytes: 65536,
+            supports_field_names: true,
+            estimated_rss_mib: None,
+            ort_abi_version: None,
+        })
+    );
+
+    // Invalid cases: empty target_detectors, empty element, max_batch_chunks=0,
+    // max_chunk_bytes=512, estimated_rss_mib=0, [analyzer] on kind="extractor".
+    let invalid_cases = [
+        (
+            "empty target_detectors",
+            r#"
+id = "bad-empty-targets"
+version = "1.0.0"
+kind = "analyzer"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=1.0.0"
+capabilities = ["ner"]
+
+[analyzer]
+target_detectors = []
+"#,
+        ),
+        (
+            "empty detector key string",
+            r#"
+id = "bad-empty-key"
+version = "1.0.0"
+kind = "analyzer"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=1.0.0"
+capabilities = ["ner"]
+
+[analyzer]
+target_detectors = [""]
+"#,
+        ),
+        (
+            "max_batch_chunks = 0",
+            r#"
+id = "bad-batch-chunks"
+version = "1.0.0"
+kind = "analyzer"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=1.0.0"
+capabilities = ["ner"]
+
+[analyzer]
+target_detectors = ["ru.full_name"]
+max_batch_chunks = 0
+"#,
+        ),
+        (
+            "max_chunk_bytes = 512",
+            r#"
+id = "bad-chunk-bytes"
+version = "1.0.0"
+kind = "analyzer"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=1.0.0"
+capabilities = ["ner"]
+
+[analyzer]
+target_detectors = ["ru.full_name"]
+max_chunk_bytes = 512
+"#,
+        ),
+        (
+            "estimated_rss_mib = 0",
+            r#"
+id = "bad-rss"
+version = "1.0.0"
+kind = "analyzer"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=1.0.0"
+capabilities = ["ner"]
+
+[analyzer]
+target_detectors = ["ru.full_name"]
+estimated_rss_mib = 0
+"#,
+        ),
+        (
+            "[analyzer] on kind = extractor",
+            r#"
+id = "bad-kind-extractor"
+version = "1.0.0"
+kind = "extractor"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=1.0.0"
+capabilities = ["pdf"]
+
+[analyzer]
+target_detectors = ["ru.full_name"]
+"#,
+        ),
+    ];
+
+    for (label, toml_str) in invalid_cases {
+        let err = PluginManifest::from_toml_str(toml_str, &host_v1)
+            .expect_err(&format!("invalid manifest ({label}) must be rejected"));
+        assert!(
+            matches!(err, PluginError::InvalidManifest(_)),
+            "expected InvalidManifest for {label}, got {err:?}"
+        );
+    }
 }

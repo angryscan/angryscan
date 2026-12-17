@@ -3388,6 +3388,7 @@ fn workspace_and_start_scan_analyzer_backends_record_findings_and_faults_in_stor
                     field_index: None,
                     confidence_bp: 9000,
                     external_llr: 3.0,
+                    boost_only: false,
                 })
                 .into_iter()
                 .collect();
@@ -3570,6 +3571,7 @@ fn resume_scan_inherits_and_overrides_analyzer_backends() {
                     field_index: None,
                     confidence_bp: 9000,
                     external_llr: 3.0,
+                    boost_only: false,
                 })
                 .into_iter()
                 .collect();

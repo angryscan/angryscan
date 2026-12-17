@@ -309,6 +309,9 @@ pub struct RuntimeSpanFinding {
     pub confidence_bp: u16,
     /// Optional external log-likelihood ratio.
     pub external_llr: Option<f64>,
+    /// Bitflags controlling how the host interprets this span signal (`ADS_SPAN_SIGNAL_*`).
+    #[serde(default)]
+    pub signal_flags: u8,
 }
 
 /// Terminal object status for Stage B export (`ADS_EXPORT_OBJECT_STATUS_*`).

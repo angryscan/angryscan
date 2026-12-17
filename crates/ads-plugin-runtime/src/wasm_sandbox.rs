@@ -967,6 +967,7 @@ impl WasmSandbox {
                     end: f.end,
                     confidence_bp: f.confidence_bp,
                     external_llr: f.external_llr,
+                    signal_flags: 0,
                 })
                 .collect())
         });

@@ -5,8 +5,8 @@ use std::io;
 /// Applies child-side containment inside `ads-plugin-host` before calling `dlopen`/`LoadLibrary`.
 ///
 /// - **Linux**: `PR_SET_NO_NEW_PRIVS`, `PR_SET_PDEATHSIG(SIGKILL)` (with `getppid()` race check),
-///   and optional `setrlimit(RLIMIT_AS)` / `setrlimit(RLIMIT_DATA)`.
-/// - **macOS**: optional `setrlimit(RLIMIT_DATA)`.
+///   optional `setrlimit(RLIMIT_AS)`, and optional `setrlimit(RLIMIT_CPU)`.
+/// - **macOS**: optional `setrlimit(RLIMIT_DATA)` and optional `setrlimit(RLIMIT_CPU)`.
 /// - **Windows**: containment is enforced by the parent via a Job Object (`KILL_ON_JOB_CLOSE` +
 ///   optional `ProcessMemoryLimit`).
 #[cfg(target_os = "linux")]
@@ -14,6 +14,17 @@ use std::io;
 pub fn apply_child_containment(
     expected_ppid: Option<u32>,
     memory_limit_bytes: Option<u64>,
+) -> io::Result<()> {
+    apply_child_containment_with_limits(expected_ppid, memory_limit_bytes, None)
+}
+
+/// Applies child-side containment with optional `RLIMIT_AS` and `RLIMIT_CPU` limits on Linux.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+pub fn apply_child_containment_with_limits(
+    expected_ppid: Option<u32>,
+    memory_limit_bytes: Option<u64>,
+    cpu_limit_secs: Option<u64>,
 ) -> io::Result<()> {
     // SAFETY: `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)` is a process-local syscall with no pointers.
     let rc = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
@@ -47,6 +58,18 @@ pub fn apply_child_containment(
             return Err(io::Error::last_os_error());
         }
     }
+
+    if let Some(secs) = cpu_limit_secs {
+        let rlim = libc::rlimit {
+            rlim_cur: secs,
+            rlim_max: secs,
+        };
+        // SAFETY: `rlim` is a valid stack-allocated `libc::rlimit`.
+        let rc = unsafe { libc::setrlimit(libc::RLIMIT_CPU, &raw const rlim) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
     Ok(())
 }
 
@@ -54,8 +77,19 @@ pub fn apply_child_containment(
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 pub fn apply_child_containment(
+    expected_ppid: Option<u32>,
+    memory_limit_bytes: Option<u64>,
+) -> io::Result<()> {
+    apply_child_containment_with_limits(expected_ppid, memory_limit_bytes, None)
+}
+
+/// Applies child-side `RLIMIT_DATA` and optional `RLIMIT_CPU` containment on macOS.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn apply_child_containment_with_limits(
     _expected_ppid: Option<u32>,
     memory_limit_bytes: Option<u64>,
+    cpu_limit_secs: Option<u64>,
 ) -> io::Result<()> {
     if let Some(limit) = memory_limit_bytes {
         let rlim = libc::rlimit {
@@ -68,6 +102,17 @@ pub fn apply_child_containment(
             return Err(io::Error::last_os_error());
         }
     }
+    if let Some(secs) = cpu_limit_secs {
+        let rlim = libc::rlimit {
+            rlim_cur: secs,
+            rlim_max: secs,
+        };
+        // SAFETY: `rlim` is a valid stack-allocated `libc::rlimit`.
+        let rc = unsafe { libc::setrlimit(libc::RLIMIT_CPU, &raw const rlim) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
     Ok(())
 }
 
@@ -76,6 +121,16 @@ pub fn apply_child_containment(
 pub fn apply_child_containment(
     _expected_ppid: Option<u32>,
     _memory_limit_bytes: Option<u64>,
+) -> io::Result<()> {
+    Ok(())
+}
+
+/// No-op on Windows (containment is applied via parent-side Job Object).
+#[cfg(windows)]
+pub fn apply_child_containment_with_limits(
+    _expected_ppid: Option<u32>,
+    _memory_limit_bytes: Option<u64>,
+    _cpu_limit_secs: Option<u64>,
 ) -> io::Result<()> {
     Ok(())
 }

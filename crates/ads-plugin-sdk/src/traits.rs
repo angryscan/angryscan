@@ -10,7 +10,7 @@ use ads_plugin::native_abi::{
     ADS_EXPORT_OBJECT_STATUS_AFFECTED, ADS_EXPORT_OBJECT_STATUS_CLEAN,
     ADS_EXPORT_OBJECT_STATUS_ERRORED, ADS_EXPORT_OBJECT_STATUS_SKIPPED,
     ADS_PROBE_MATCH_CONTAINER_SPECIALIZED, ADS_PROBE_MATCH_EXTENSION_ONLY, ADS_PROBE_MATCH_MAGIC,
-    ADS_PROBE_MATCH_NONE,
+    ADS_PROBE_MATCH_NONE, ADS_SPAN_SIGNAL_BOOST_ONLY,
 };
 use ads_types::Severity;
 use ads_validate::Verdict;
@@ -73,6 +73,27 @@ pub struct SpanFinding {
     pub confidence_bp: u16,
     /// Optional external log-likelihood ratio contribution (`ads_span_finding_v1_t.external_llr`).
     pub external_llr: Option<f64>,
+    /// Bitflags controlling how the host interprets this span signal (`ADS_SPAN_SIGNAL_*`).
+    pub signal_flags: u8,
+}
+
+impl SpanFinding {
+    /// Returns `true` when `ADS_SPAN_SIGNAL_BOOST_ONLY` is set.
+    #[must_use]
+    pub const fn is_boost_only(&self) -> bool {
+        (self.signal_flags & ADS_SPAN_SIGNAL_BOOST_ONLY) != 0
+    }
+
+    /// Sets or clears `ADS_SPAN_SIGNAL_BOOST_ONLY` on this finding.
+    #[must_use]
+    pub const fn with_boost_only(mut self, boost_only: bool) -> Self {
+        if boost_only {
+            self.signal_flags |= ADS_SPAN_SIGNAL_BOOST_ONLY;
+        } else {
+            self.signal_flags &= !ADS_SPAN_SIGNAL_BOOST_ONLY;
+        }
+        self
+    }
 }
 
 /// Batched span/chunk analyzer plugin (`ADS_PLUGIN_KIND_ANALYZER`).

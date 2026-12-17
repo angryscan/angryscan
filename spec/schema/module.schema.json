@@ -79,25 +79,44 @@
     "extractor": {
       "$ref": "#/$defs/extractorMetadata"
     },
+    "analyzer": {
+      "$ref": "#/$defs/analyzerMetadata"
+    },
     "config_schema": {
       "$ref": "#/$defs/uiConfigSchema"
     }
   },
-  "if": {
-    "properties": {
-      "kind": {
-        "enum": ["engine", "connector", "exporter"]
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "enum": ["engine", "connector", "exporter"]
+          }
+        },
+        "required": ["kind"]
+      },
+      "then": {
+        "properties": {
+          "abi": {
+            "const": "native-c-abi"
+          }
+        }
       }
     },
-    "required": ["kind"]
-  },
-  "then": {
-    "properties": {
-      "abi": {
-        "const": "native-c-abi"
+    {
+      "if": {
+        "required": ["analyzer"]
+      },
+      "then": {
+        "properties": {
+          "kind": {
+            "const": "analyzer"
+          }
+        }
       }
     }
-  },
+  ],
   "$defs": {
     "extractorMetadata": {
       "type": "object",
@@ -164,6 +183,46 @@
         },
         "supports_reveal_resolve": {
           "type": "boolean"
+        }
+      }
+    },
+    "analyzerMetadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "target_detectors"
+      ],
+      "properties": {
+        "target_detectors": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "max_batch_chunks": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "max_chunk_bytes": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 4294967295
+        },
+        "supports_field_names": {
+          "type": "boolean"
+        },
+        "estimated_rss_mib": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "ort_abi_version": {
+          "type": "string",
+          "minLength": 1
         }
       }
     },

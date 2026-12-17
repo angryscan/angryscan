@@ -25,7 +25,8 @@ use ads_plugin::{
     ADS_LOCATOR_SEGMENT_V1_2_STRUCT_SIZE, ADS_LOCATOR_SPREADSHEET_CELL,
     ADS_MAX_RESOLVE_LOCATOR_JSON_BYTES, ADS_OFFSET_MAP_IDENTITY, ADS_OFFSET_MAP_RUNS,
     ADS_OFFSET_MAP_V1_2_STRUCT_SIZE, ADS_OK, ADS_READ_PLAN_FAST_SCAN, ADS_READ_PLAN_FULL,
-    ADS_RECORD_FIELD_V1_2_STRUCT_SIZE, AdsChildStreamV1, AdsChunkInputV1, AdsExportDistinctV1,
+    ADS_RECORD_FIELD_V1_2_STRUCT_SIZE, ADS_SPAN_SIGNAL_BOOST_ONLY, AdsChildStreamV1,
+    AdsChunkInputV1, AdsExportDistinctV1,
     AdsExportDistinctV1_2, AdsExportFindingV1, AdsExportFindingV1_2, AdsExportObjectV1,
     AdsExportObjectV1_2, AdsExportSinkV1, AdsExporterOpsV1, AdsExtractContextV1_2,
     AdsExtractOutcomeV1_2, AdsExtractorCapabilitiesV1_2, AdsExtractorSinkV1, AdsExtractorSourceV1,
@@ -379,6 +380,14 @@ impl LoadedNativePlugin {
                 // SAFETY: Plugin guarantees `[out_ptr, out_ptr + out_count)` is valid until `free_findings`.
                 let raw_slice = unsafe { slice::from_raw_parts(out_ptr, out_count) };
                 for item in raw_slice {
+                    if item.reserved != [0; 4] {
+                        return Err(PluginError::PluginInvocationFailed {
+                            status: ADS_ERR_INVALID_ARGUMENT,
+                            message: String::from(
+                                "analyze_batch returned non-zero reserved bytes in ads_span_finding_v1_t",
+                            ),
+                        });
+                    }
                     // SAFETY: String pointer valid until `free_findings`.
                     let detector_key = unsafe {
                         decode_utf8_required(item.detector_key_utf8, item.detector_key_len)
@@ -390,6 +399,7 @@ impl LoadedNativePlugin {
                         end: item.end,
                         confidence_bp: item.confidence_bp,
                         external_llr: (item.has_external_llr != 0).then_some(item.external_llr),
+                        signal_flags: item.signal_flags & ADS_SPAN_SIGNAL_BOOST_ONLY,
                     });
                 }
             }

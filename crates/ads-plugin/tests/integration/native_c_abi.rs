@@ -1996,3 +1996,26 @@ fn validate_plugin_descriptor_v1_2_rejects_null_required_v1_2_ops() {
         }
     ));
 }
+
+#[test]
+fn ads_span_finding_v1_signal_flags_layout_invariants() {
+    use std::mem::{align_of, offset_of, size_of};
+
+    assert_eq!(ads_plugin::ADS_SPAN_SIGNAL_BOOST_ONLY, 1u8 << 0);
+    if size_of::<usize>() == 8 {
+        assert_eq!(size_of::<AdsSpanFindingV1>(), 48);
+        assert_eq!(align_of::<AdsSpanFindingV1>(), 8);
+    }
+    assert_eq!(
+        offset_of!(AdsSpanFindingV1, signal_flags),
+        offset_of!(AdsSpanFindingV1, has_external_llr) + 1
+    );
+    assert_eq!(
+        offset_of!(AdsSpanFindingV1, reserved),
+        offset_of!(AdsSpanFindingV1, signal_flags) + 1
+    );
+    assert_eq!(
+        offset_of!(AdsSpanFindingV1, external_llr) + size_of::<f64>(),
+        size_of::<AdsSpanFindingV1>()
+    );
+}

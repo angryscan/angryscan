@@ -210,6 +210,9 @@ pub struct ExternalSpanSignal {
     pub confidence_bp: u16,
     /// External log-likelihood ratio evidence scaled by `scoring.external_llr_weight`.
     pub external_llr: f64,
+    /// When `true` (`ADS_SPAN_SIGNAL_BOOST_ONLY`), this signal can only boost an existing
+    /// regex/recognizer candidate and MUST NOT create a standalone ML finding.
+    pub boost_only: bool,
 }
 
 /// Output returned by [`AnalyzerBackend::analyze_text`] or [`AnalyzerBackend::analyze_record`].
@@ -227,6 +230,11 @@ pub trait AnalyzerBackend: Send + Sync {
     #[allow(clippy::unnecessary_literal_bound)]
     fn backend_id(&self) -> &str {
         "analyzer"
+    }
+
+    /// Ensures the analyzer backend is verified, loaded, and initialized before scanning starts.
+    fn ensure_initialized(&self) -> Result<(), String> {
+        Ok(())
     }
 
     /// Analyzes a UTF-8 text buffer or window and returns span signals plus optional fault summary.

@@ -8,6 +8,7 @@ struct CompiledWasmFixtures {
     _dir: TempDir,
     extractor_component: Vec<u8>,
     validator_component: Vec<u8>,
+    analyzer_component: Vec<u8>,
 }
 
 static WASM_FIXTURES: OnceLock<CompiledWasmFixtures> = OnceLock::new();
@@ -95,10 +96,17 @@ fn wasm_fixtures() -> &'static CompiledWasmFixtures {
             "validator-plugin",
             VALIDATOR_WASM_RS,
         );
+        let analyzer_component = build_component(
+            dir.path(),
+            "test_wasm_analyzer",
+            "analyzer-plugin",
+            ANALYZER_WASM_RS,
+        );
         CompiledWasmFixtures {
             _dir: dir,
             extractor_component,
             validator_component,
+            analyzer_component,
         }
     })
 }
@@ -109,6 +117,10 @@ pub fn extractor_wasm_bytes() -> &'static [u8] {
 
 pub fn validator_wasm_bytes() -> &'static [u8] {
     &wasm_fixtures().validator_component
+}
+
+pub fn analyzer_wasm_bytes() -> &'static [u8] {
+    &wasm_fixtures().analyzer_component
 }
 
 /// Pure `no_std`-style `wasm32-unknown-unknown` Component Model (`ads:plugin@1.2.0`) validator.
@@ -199,6 +211,116 @@ pub extern "C" fn validate_batch(list_ptr: *const u32, list_len: usize) -> *mut 
     let out_len = verdicts.len();
     let out_ptr = verdicts.as_mut_ptr();
     core::mem::forget(verdicts);
+    unsafe {
+        let ret = core::ptr::addr_of_mut!(RET_AREA.0) as *mut u32;
+        *ret.add(0) = 0; // Ok
+        *ret.add(1) = out_ptr as u32;
+        *ret.add(2) = out_len as u32;
+        ret as *mut u8
+    }
+}
+"#;
+
+/// Pure `no_std`-style `wasm32-unknown-unknown` Component Model (`ads:plugin@1.2.0`) analyzer.
+/// Emits a `custom.secret` span whenever `"SECRET"` appears in a chunk.
+const ANALYZER_WASM_RS: &str = r#"
+use std::alloc::{Layout, alloc, dealloc};
+use std::slice;
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cabi_realloc(
+    old_ptr: *mut u8,
+    old_len: usize,
+    align: usize,
+    new_len: usize,
+) -> *mut u8 {
+    if new_len == 0 {
+        return align as *mut u8;
+    }
+    let layout = Layout::from_size_align(new_len, align.max(1)).unwrap();
+    let new_ptr = unsafe { alloc(layout) };
+    if new_ptr.is_null() {
+        core::arch::wasm32::unreachable();
+    }
+    if !old_ptr.is_null() && old_len > 0 {
+        let copy_len = old_len.min(new_len);
+        unsafe {
+            core::ptr::copy_nonoverlapping(old_ptr, new_ptr, copy_len);
+            let old_layout = Layout::from_size_align(old_len, align.max(1)).unwrap();
+            dealloc(old_ptr, old_layout);
+        }
+    }
+    new_ptr
+}
+
+#[repr(C)]
+struct RetArea([u32; 8]);
+static mut RET_AREA: RetArea = RetArea([0; 8]);
+
+#[repr(C)]
+struct RawChunkBatch {
+    chunk_id: u64,
+    data_ptr: u32,
+    data_len: u32,
+    has_field_name: u8,
+    _pad0: [u8; 3],
+    field_name_ptr: u32,
+    field_name_len: u32,
+    _pad1: u32,
+}
+
+#[repr(C)]
+struct RawSpanFinding {
+    chunk_id: u64,
+    key_ptr: u32,
+    key_len: u32,
+    start: u32,
+    end: u32,
+    confidence_bp: u16,
+    _pad0: [u8; 6],
+    has_llr: u8,
+    _pad1: [u8; 7],
+    external_llr: f64,
+}
+
+#[unsafe(export_name = "ads:plugin/lifecycle@1.2.0#configure")]
+pub extern "C" fn configure(_ptr: *const u8, _len: usize) -> *mut u8 {
+    unsafe {
+        let ret = core::ptr::addr_of_mut!(RET_AREA.0) as *mut u32;
+        *ret.add(0) = 0; // Ok(())
+        ret as *mut u8
+    }
+}
+
+#[unsafe(export_name = "ads:plugin/analyzer@1.2.0#analyze-batch")]
+pub extern "C" fn analyze_batch(list_ptr: *const RawChunkBatch, list_len: usize) -> *mut u8 {
+    static KEY: &[u8] = b"custom.secret";
+    let mut findings: Vec<RawSpanFinding> = Vec::new();
+    for i in 0..list_len {
+        let item = unsafe { &*list_ptr.add(i) };
+        let data = if item.data_len == 0 {
+            &[][..]
+        } else {
+            unsafe { slice::from_raw_parts(item.data_ptr as *const u8, item.data_len as usize) }
+        };
+        if let Some(pos) = data.windows(6).position(|w| w == b"SECRET") {
+            findings.push(RawSpanFinding {
+                chunk_id: item.chunk_id,
+                key_ptr: KEY.as_ptr() as u32,
+                key_len: KEY.len() as u32,
+                start: pos as u32,
+                end: (pos + 6) as u32,
+                confidence_bp: 9100,
+                _pad0: [0; 6],
+                has_llr: 1,
+                _pad1: [0; 7],
+                external_llr: 2.5,
+            });
+        }
+    }
+    let out_len = findings.len();
+    let out_ptr = findings.as_mut_ptr();
+    core::mem::forget(findings);
     unsafe {
         let ret = core::ptr::addr_of_mut!(RET_AREA.0) as *mut u32;
         *ret.add(0) = 0; // Ok

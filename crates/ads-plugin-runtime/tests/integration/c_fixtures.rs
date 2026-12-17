@@ -676,7 +676,53 @@ static ads_status_t ana_analyze(
             arr[found].end = 6;
             arr[found].confidence_bp = 9200;
             arr[found].has_external_llr = 1;
+            arr[found].signal_flags = 0;
             arr[found].external_llr = 2.5;
+            found++;
+        } else if (len >= 6 && memcmp(data, "BOOST!", 6) == 0) {
+            arr[found].chunk_id = chunks[i].chunk_id;
+            arr[found].detector_key_utf8 = "ru.address";
+            arr[found].detector_key_len = 10;
+            arr[found].start = 0;
+            arr[found].end = 6;
+            arr[found].confidence_bp = 8500;
+            arr[found].has_external_llr = 1;
+            arr[found].signal_flags = ADS_SPAN_SIGNAL_BOOST_ONLY;
+            arr[found].external_llr = 1.75;
+            found++;
+        } else if (len >= 6 && memcmp(data, "UNKBIT", 6) == 0) {
+            arr[found].chunk_id = chunks[i].chunk_id;
+            arr[found].detector_key_utf8 = "ru.full_name";
+            arr[found].detector_key_len = 12;
+            arr[found].start = 0;
+            arr[found].end = 6;
+            arr[found].confidence_bp = 8000;
+            arr[found].has_external_llr = 1;
+            arr[found].signal_flags = (uint8_t)(1u << 7);
+            arr[found].external_llr = 1.25;
+            found++;
+        } else if (len >= 6 && memcmp(data, "BOSTUK", 6) == 0) {
+            arr[found].chunk_id = chunks[i].chunk_id;
+            arr[found].detector_key_utf8 = "ru.address";
+            arr[found].detector_key_len = 10;
+            arr[found].start = 0;
+            arr[found].end = 6;
+            arr[found].confidence_bp = 8100;
+            arr[found].has_external_llr = 1;
+            arr[found].signal_flags = (uint8_t)(ADS_SPAN_SIGNAL_BOOST_ONLY | (1u << 7));
+            arr[found].external_llr = 1.5;
+            found++;
+        } else if (len >= 6 && memcmp(data, "BADRES", 6) == 0) {
+            arr[found].chunk_id = chunks[i].chunk_id;
+            arr[found].detector_key_utf8 = "ru.full_name";
+            arr[found].detector_key_len = 12;
+            arr[found].start = 0;
+            arr[found].end = 6;
+            arr[found].confidence_bp = 8000;
+            arr[found].has_external_llr = 1;
+            arr[found].signal_flags = 0;
+            arr[found].reserved[2] = 0x42;
+            arr[found].external_llr = 1.0;
             found++;
         }
     }
@@ -688,6 +734,28 @@ static ads_status_t ana_analyze(
 static void ana_free(void* state, ads_span_finding_v1_t* findings, size_t count) {
     (void)state; (void)count;
     free(findings);
+}
+
+static ads_status_t ana_init(
+    const ads_host_api_v1_t* host,
+    const uint8_t* cfg_json,
+    size_t cfg_len,
+    void** out_state
+) {
+    (void)host;
+    *out_state = NULL;
+    if (cfg_json != NULL && cfg_len >= 9) {
+        for (size_t i = 0; i + 9 <= cfg_len; ++i) {
+            if (memcmp(cfg_json + i, "FAIL_INIT", 9) == 0) {
+                return ADS_ERR_INVALID_ARGUMENT;
+            }
+        }
+    }
+    return ADS_OK;
+}
+
+static void ana_shutdown(void* state) {
+    (void)state;
 }
 
 static const ads_analyzer_ops_v1_t ANA_OPS = {
@@ -704,8 +772,8 @@ ads_status_t ads_plugin_entry_v1(const ads_host_api_v1_t* host, ads_plugin_descr
     out_desc->flags = ADS_ABI_MINOR_V1_1;
     out_desc->id_utf8 = "test.analyzer";
     out_desc->version_utf8 = "1.0.0";
-    out_desc->init = NULL;
-    out_desc->shutdown = NULL;
+    out_desc->init = ana_init;
+    out_desc->shutdown = ana_shutdown;
     out_desc->ops = &ANA_OPS;
     return ADS_OK;
 }

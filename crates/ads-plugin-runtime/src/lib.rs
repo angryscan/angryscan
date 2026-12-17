@@ -9,8 +9,12 @@ pub mod verify;
 pub mod wasm_sandbox;
 
 pub use adapters::{
-    ExporterRuntimeBackend, ExporterRuntimeSession, ExtractorRuntimeBackend, PluginExporterAdapter,
-    PluginExporterBackend, PluginExtractorAdapter, PluginExtractorBackend, PluginLocatorDelegate,
+    AnalyzerLaunchMode, AnalyzerRuntimeBackend, AnalyzerSanitizationStats,
+    DEFAULT_MAX_CONCURRENT_INFERENCES, ExporterRuntimeBackend, ExporterRuntimeSession,
+    ExtractorRuntimeBackend, MAX_CONCURRENT_INFERENCES, MAX_EXTERNAL_LLR,
+    MIN_CONCURRENT_INFERENCES, MIN_EXTERNAL_LLR, PluginAnalyzerAdapter, PluginAnalyzerBackend,
+    PluginAnalyzerConfig, PluginExporterAdapter, PluginExporterBackend, PluginExtractorAdapter,
+    PluginExtractorBackend, PluginLocatorDelegate, parse_max_concurrent_inferences_from_json,
 };
 pub use native_in_process::{LoadedNativePlugin, NativeExportSession, NativeInProcessRuntime};
 pub use oop::{
@@ -26,7 +30,12 @@ pub use types::{
     RuntimeOffsetRun, RuntimeProbeInfo, RuntimeProbeMatch, RuntimeProgressInfo, RuntimeReadPlan,
     RuntimeRecordField, RuntimeResolvedLocatorText, RuntimeSpanFinding,
 };
-pub use verify::{VerifiedInstalledModule, verify_installed_module_dir};
+pub use verify::{
+    DeferredDigestCache, DeferredVerifiedFile, DeferredVerifyStats, FileStatFingerprint,
+    LAZY_COMPANION_THRESHOLD_BYTES, LazyVerifiedInstalledModule, VerifiedInstalledModule,
+    verify_installed_module_dir, verify_installed_module_dir_lazy,
+    verify_installed_module_dir_with_threshold,
+};
 pub use wasm_sandbox::{
     WasmSandbox, WasmSandboxConfig, register_native_validator, register_wasm_validator,
 };
