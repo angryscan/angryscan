@@ -170,6 +170,10 @@ fn field_weighted_email_plan() -> Arc<DetectionPlan> {
     let recognizer = RecognizerSpec::Regex;
     let mask_val = ciborium::Value::serialized(&MaskConfig::redact('*')).unwrap();
 
+    let external = ads_pack::ExternalPolicy {
+        allow_standalone: true,
+        ..ads_pack::ExternalPolicy::default()
+    };
     let det = cbor!({
         "key" => "pii.weighted_email",
         "version" => "1.0.0",
@@ -184,7 +188,8 @@ fn field_weighted_email_plan() -> Arc<DetectionPlan> {
         "validators" => ciborium::Value::serialized(&validators).unwrap(),
         "recognizer" => ciborium::Value::serialized(&recognizer).unwrap(),
         "scoring" => ciborium::Value::serialized(&scoring).unwrap(),
-        "mask_default" => mask_val
+        "mask_default" => mask_val,
+        "external" => ciborium::Value::serialized(&external).unwrap()
     })
     .unwrap();
 

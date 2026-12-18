@@ -29,7 +29,7 @@ pub use plan::{
     scan_text_candidates_with_signals, scan_text_striped, scan_text_striped_with_analyzers,
     scan_text_striped_with_profile, scan_text_with_analyzers, scan_text_with_candidates,
     scan_text_with_profile, scan_text_with_signals, scan_window_candidates,
-    scan_window_candidates_with_analyzers,
+    scan_window_candidates_with_analyzers, scan_window_candidates_with_analyzers_and_core,
 };
 pub use plan_common::filter_pure_rust_capabilities;
 pub use reference::{ReferenceEngine, ReferencePlan, ReferenceScratch};

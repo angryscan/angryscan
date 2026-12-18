@@ -26,19 +26,18 @@ use crate::contracts::{
 use crate::error::{ADS_SCRATCH_MIN_BYTES, DetectError, ScratchBudget};
 use crate::plan_common::{
     ChainEvalOutcome, CustomBatchScratch, FaultTracker, PhaseCandidate, RecordPhaseBuffers,
-    RecordScanDriver, ResolvedPlanInputs, bill_bytes, build_plan_inputs,
-    build_plan_inputs_from_catalog, calibration_candidates_bytes, compute_shared_buffer_bytes,
-    execute_custom_validator_batches, finish_pending_candidate, materialize_findings,
-    phase_candidate_raw_logit, pre_evaluate_or_defer_chain, run_two_phase_record_scan,
-    sort_and_mark_survived_arbitration,
+    RecordScanDriver, ResolvedPlanInputs, active_candidate_threshold, bill_bytes,
+    build_plan_inputs, build_plan_inputs_from_catalog, calibration_candidates_bytes,
+    compute_shared_buffer_bytes, execute_custom_validator_batches, finish_pending_candidate,
+    materialize_findings, phase_candidate_raw_logit, pre_evaluate_or_defer_chain,
+    run_two_phase_record_scan, sort_and_mark_survived_arbitration, spec_has_custom_validator,
 };
 use crate::resolver::{
-    Candidate, StreamCandidate, resolve_closed_components_before, resolve_conflicts, spans_overlap,
+    Candidate, StreamCandidate, resolve_closed_components_before, resolve_conflicts,
 };
 use crate::rust_backend::compile_engine_program;
 use crate::scorer::{
-    ContextScorer, NormalizedFieldName, active_threshold, compute_full_cell_llr, confidence_to_bp,
-    sigmoid,
+    ContextScorer, NormalizedFieldName, compute_full_cell_llr, confidence_to_bp, sigmoid,
 };
 use crate::text::fold_lowercase_into;
 
@@ -309,6 +308,14 @@ impl DetectionPlan {
     #[must_use]
     pub fn max_match_bytes(&self) -> usize {
         self.inner.inputs.max_match_bytes
+    }
+
+    /// Returns the maximum match bytes across linear standalone-enabled detectors in this plan
+    /// (`allow_standalone == true` and linear pattern), falling back to `640` bytes when
+    /// standalone detectors exist without a linear limit, or `0` when none exist.
+    #[must_use]
+    pub fn max_standalone_match_bytes(&self) -> usize {
+        self.inner.inputs.max_standalone_match_bytes
     }
 
     /// Returns `true` if `RegexLane` promoted to an immutable Tier 0 `dense::DFA`.
@@ -856,12 +863,9 @@ fn prepare_active_signals<'a>(
         if !sig.external_llr.is_finite() {
             continue;
         }
-        if plan.inner.inputs.detectors[detector_id.as_usize()]
-            .detector
-            .scoring
-            .external_llr_weight
-            == 0.0
-        {
+        let det = &plan.inner.inputs.detectors[detector_id.as_usize()].detector;
+        let allow_standalone = det.external.as_ref().is_some_and(|e| e.allow_standalone);
+        if det.scoring.external_llr_weight == 0.0 && !allow_standalone {
             continue;
         }
         active.push(ActiveExternalSignal {
@@ -875,36 +879,41 @@ fn prepare_active_signals<'a>(
 }
 
 fn match_external_llr(
-    active_signals: &mut [ActiveExternalSignal<'_>],
+    active_signals: &[ActiveExternalSignal<'_>],
     detector_id: DetectorId,
     span_start: usize,
     span_end: usize,
-) -> f64 {
+) -> (f64, Option<usize>) {
     if active_signals.is_empty() {
-        return 0.0;
+        return (0.0, None);
     }
-    let mut best: Option<(bool, usize, f64)> = None;
-    for item in active_signals.iter_mut() {
+    let mut best: Option<(bool, usize, f64, usize)> = None;
+    for (idx, item) in active_signals.iter().enumerate() {
         if item.detector_id != detector_id {
             continue;
         }
-        let is_exact = item.sig.start == span_start && item.sig.end == span_end;
-        let overlap_len = if is_exact {
-            span_end.saturating_sub(span_start)
-        } else if spans_overlap(span_start, span_end, item.sig.start, item.sig.end) {
-            let ov_start = span_start.max(item.sig.start);
-            let ov_end = span_end.min(item.sig.end);
-            ov_end.saturating_sub(ov_start)
-        } else {
+        let ov_start = span_start.max(item.sig.start);
+        let ov_end = span_end.min(item.sig.end);
+        let inter = ov_end.saturating_sub(ov_start);
+        if inter == 0 {
             continue;
-        };
-        item.matched = true;
-        let cand = (is_exact, overlap_len, item.ext_llr);
+        }
+        let union_start = span_start.min(item.sig.start);
+        let union_end = span_end.max(item.sig.end);
+        let union = union_end.saturating_sub(union_start);
+        let matches_iou = (inter as u128).saturating_mul(2) >= (union as u128);
+        let matches_boost_contains =
+            item.sig.boost_only && item.sig.start >= span_start && item.sig.end <= span_end;
+        if !(matches_iou || matches_boost_contains) {
+            continue;
+        }
+        let is_exact = item.sig.start == span_start && item.sig.end == span_end;
+        let cand = (is_exact, inter, item.ext_llr, idx);
         let replace = match best {
             None => true,
-            Some((b_exact, b_len, b_llr)) => {
-                (is_exact, overlap_len) > (b_exact, b_len)
-                    || ((is_exact, overlap_len) == (b_exact, b_len)
+            Some((b_exact, b_len, b_llr, _)) => {
+                (is_exact, inter) > (b_exact, b_len)
+                    || ((is_exact, inter) == (b_exact, b_len)
                         && item.ext_llr.total_cmp(&b_llr).is_gt())
             }
         };
@@ -912,7 +921,103 @@ fn match_external_llr(
             best = Some(cand);
         }
     }
-    best.map_or(0.0, |(_, _, llr)| llr)
+    best.map_or((0.0, None), |(_, _, llr, idx)| (llr, Some(idx)))
+}
+
+const ANALYZER_LEFT_PAD_BYTES: usize = 128;
+const ANALYZER_MIN_RIGHT_PAD_BYTES: usize = 128;
+const ANALYZER_WORD_ALIGN_MAX_BYTES: usize = 64;
+
+fn compute_analyzer_slice_bounds(
+    text: &str,
+    core_range: &Range<usize>,
+    max_standalone_match_bytes: usize,
+) -> Range<usize> {
+    let slice_start = if core_range.start == 0 {
+        0
+    } else {
+        let raw_left = core_range.start.saturating_sub(ANALYZER_LEFT_PAD_BYTES);
+        let mut pos = raw_left;
+        while pos < core_range.start && !text.is_char_boundary(pos) {
+            pos += 1;
+        }
+        if pos > 0
+            && pos < core_range.start
+            && text[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric)
+        {
+            while pos < core_range.start {
+                let Some(ch) = text[pos..core_range.start].chars().next() else {
+                    break;
+                };
+                if !ch.is_alphanumeric() {
+                    break;
+                }
+                pos += ch.len_utf8();
+            }
+        }
+        pos
+    };
+
+    let right_pad = ANALYZER_MIN_RIGHT_PAD_BYTES.max(max_standalone_match_bytes);
+    let raw_right = core_range.end.saturating_add(right_pad).min(text.len());
+    let slice_end = if raw_right >= text.len() {
+        text.len()
+    } else {
+        let mut pos = raw_right;
+        while pos < text.len() && !text.is_char_boundary(pos) {
+            pos += 1;
+        }
+        let limit = pos
+            .saturating_add(ANALYZER_WORD_ALIGN_MAX_BYTES)
+            .min(text.len());
+        if pos > 0
+            && pos < limit
+            && text[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric)
+        {
+            while pos < limit {
+                let Some(ch) = text[pos..].chars().next() else {
+                    break;
+                };
+                if !ch.is_alphanumeric() || pos.saturating_add(ch.len_utf8()) > limit {
+                    break;
+                }
+                pos += ch.len_utf8();
+            }
+        }
+        pos
+    };
+
+    slice_start..slice_end
+}
+
+fn run_analyzers_window_slice(
+    plan: &DetectionPlan,
+    analyzers: &[Arc<dyn AnalyzerBackend>],
+    window_text: &str,
+    core_range: &Range<usize>,
+    tracker: &FaultTracker<'_>,
+) -> Vec<ExternalSpanSignal> {
+    if analyzers.is_empty() {
+        return Vec::new();
+    }
+    let slice_range =
+        compute_analyzer_slice_bounds(window_text, core_range, plan.max_standalone_match_bytes());
+    let slice_text = &window_text[slice_range.clone()];
+    let mut signals = run_analyzers_text(analyzers, slice_text, tracker);
+    signals.retain(|sig| sig.start <= sig.end && sig.end <= slice_text.len());
+    if slice_range.start > 0 {
+        for sig in &mut signals {
+            sig.start = sig.start.saturating_add(slice_range.start);
+            sig.end = sig.end.saturating_add(slice_range.start);
+        }
+    }
+    signals
 }
 
 fn run_analyzers_text(
@@ -960,14 +1065,15 @@ enum ScoreValidateOutcome {
     Deferred(PhaseCandidate),
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn score_and_validate_pack_candidate(
     eval: &WindowEvalCtx<'_>,
     rule_index: usize,
     span_start: usize,
     span_end: usize,
-    include_pattern_llr: bool,
+    from_recognizer: bool,
     raw_external_llr: f64,
+    matched_signal_idx: Option<usize>,
     collect_subthreshold: bool,
     engine_peak: usize,
     ctx_lower_buf: &mut Vec<u8>,
@@ -998,32 +1104,45 @@ fn score_and_validate_pack_candidate(
         base_other_bytes.saturating_add(custom_batch.byte_usage()),
     )?;
 
-    let full_cell_llr = if eval.is_cell {
-        compute_full_cell_llr(&det.scoring, eval.window_text, span_start, span_end)
+    let (logit_base, threshold) = if from_recognizer {
+        let full_cell_llr = if eval.is_cell {
+            compute_full_cell_llr(&det.scoring, eval.window_text, span_start, span_end)
+        } else {
+            0.0
+        };
+        let positive_ext = raw_external_llr.max(0.0);
+        let weighted_ext = positive_ext * det.scoring.external_llr_weight;
+        let external_llr_contrib = if weighted_ext.is_finite() {
+            weighted_ext
+        } else {
+            0.0
+        };
+        let logit = det.scoring.prior
+            + det.scoring.pattern_llr
+            + field_llr
+            + context_llr
+            + full_cell_llr
+            + external_llr_contrib;
+        (logit, active_candidate_threshold(det, eval.profile, false))
     } else {
-        0.0
+        let external = det.external.as_ref();
+        let prior = external
+            .and_then(|e| e.standalone_prior)
+            .unwrap_or(det.scoring.prior);
+        let ext_weight = external
+            .and_then(|e| e.standalone_llr_weight)
+            .unwrap_or(det.scoring.external_llr_weight);
+        let weighted_ext = raw_external_llr * ext_weight;
+        let external_llr_contrib = if weighted_ext.is_finite() {
+            weighted_ext
+        } else {
+            0.0
+        };
+        let logit = prior + context_llr + field_llr + external_llr_contrib;
+        (logit, active_candidate_threshold(det, eval.profile, true))
     };
 
-    let pattern_llr = if include_pattern_llr {
-        det.scoring.pattern_llr
-    } else {
-        0.0
-    };
-    let weighted_ext = raw_external_llr * det.scoring.external_llr_weight;
-    let external_llr_contrib = if weighted_ext.is_finite() {
-        weighted_ext
-    } else {
-        0.0
-    };
-
-    let logit_base = det.scoring.prior
-        + pattern_llr
-        + field_llr
-        + context_llr
-        + full_cell_llr
-        + external_llr_contrib;
     let base_confidence = sigmoid(logit_base);
-    let threshold = active_threshold(&det.scoring, eval.profile);
     let passes_phase1 = base_confidence >= threshold;
 
     let has_peers = eval.is_cell && !inputs.peer_entries[rule_index].is_empty();
@@ -1040,11 +1159,16 @@ fn score_and_validate_pack_candidate(
     let normalized = det
         .normalizer
         .normalize(&eval.window_text[span_start..span_end]);
+    let base_flags = if from_recognizer {
+        FindingFlags::EMPTY
+    } else {
+        FindingFlags::EXTERNAL_ANALYZER
+    };
     let base_candidate = Candidate {
         detector_id: resolved.id,
         severity: det.severity,
         field_index: eval.field_index,
-        flags: FindingFlags::EMPTY,
+        flags: base_flags,
         strength: ValidatorStrength::None,
         start: abs_start,
         end: abs_end,
@@ -1056,6 +1180,8 @@ fn score_and_validate_pack_candidate(
         inputs,
         rule_index,
         resolved,
+        from_recognizer,
+        matched_signal_idx,
         normalized.as_bytes(),
         base_candidate,
         logit_base,
@@ -1075,6 +1201,8 @@ fn validate_or_defer_pack_candidate(
     inputs: &ResolvedPlanInputs,
     rule_index: usize,
     resolved: &ResolvedDetector,
+    from_recognizer: bool,
+    matched_signal_idx: Option<usize>,
     normalized: &[u8],
     base_candidate: Candidate,
     logit_base: f64,
@@ -1088,7 +1216,32 @@ fn validate_or_defer_pack_candidate(
     custom_batch: &mut CustomBatchScratch,
 ) -> Result<ScoreValidateOutcome, DetectError> {
     let det = &resolved.detector;
-    if !inputs.has_custom_validator[rule_index] {
+    let (validators, has_custom, strength_override) = if from_recognizer {
+        (
+            det.validators.as_slice(),
+            inputs.has_custom_validator[rule_index],
+            None,
+        )
+    } else {
+        let standalone_validators = det
+            .external
+            .as_ref()
+            .map_or(&[][..], |e| e.standalone_validators.as_slice());
+        let standalone_has_custom = standalone_validators
+            .iter()
+            .any(spec_has_custom_validator);
+        let standalone_strength = det
+            .external
+            .as_ref()
+            .and_then(|e| e.standalone_validator_strength);
+        (
+            standalone_validators,
+            standalone_has_custom,
+            standalone_strength,
+        )
+    };
+
+    if !has_custom {
         let used_without_ctx = engine_peak
             .saturating_add(base_other_bytes)
             .saturating_add(custom_batch.byte_usage())
@@ -1096,7 +1249,7 @@ fn validate_or_defer_pack_candidate(
         bill_with_idle_ctx_buf(budget, peak_bytes, ctx_lower_buf, used_without_ctx)?;
 
         let validation = validate_chain(
-            &det.validators,
+            validators,
             &det.key,
             normalized,
             Some(resolved.dictionaries()),
@@ -1107,8 +1260,8 @@ fn validate_or_defer_pack_candidate(
         }
         return Ok(ScoreValidateOutcome::Ready(PhaseCandidate {
             candidate: Candidate {
-                flags: validation.flags,
-                strength: validation.strength,
+                flags: base_candidate.flags | validation.flags,
+                strength: strength_override.unwrap_or(validation.strength),
                 ..base_candidate
             },
             logit_base,
@@ -1118,7 +1271,7 @@ fn validate_or_defer_pack_candidate(
     }
 
     match pre_evaluate_or_defer_chain(
-        &det.validators,
+        validators,
         inputs,
         &det.key,
         normalized,
@@ -1127,6 +1280,8 @@ fn validate_or_defer_pack_candidate(
         logit_base,
         passes_phase1,
         phase_candidate_idx,
+        matched_signal_idx,
+        strength_override,
         custom_batch,
     ) {
         ChainEvalOutcome::Rejected => Ok(ScoreValidateOutcome::Rejected),
@@ -1138,8 +1293,8 @@ fn validate_or_defer_pack_candidate(
             bill_with_idle_ctx_buf(budget, peak_bytes, ctx_lower_buf, used_without_ctx)?;
             Ok(ScoreValidateOutcome::Ready(PhaseCandidate {
                 candidate: Candidate {
-                    flags,
-                    strength,
+                    flags: base_candidate.flags | flags,
+                    strength: strength_override.unwrap_or(strength),
                     ..base_candidate
                 },
                 logit_base,
@@ -1175,7 +1330,7 @@ fn eval_candidate_span(
     base_other_bytes: usize,
     phase_candidate_idx: usize,
     custom_batch: &mut CustomBatchScratch,
-) -> Result<ScoreValidateOutcome, DetectError> {
+) -> Result<(ScoreValidateOutcome, Option<usize>), DetectError> {
     let inputs = &eval.plan.inner.inputs;
     let pack_count = inputs.detectors.len();
     let abs_start = eval.window_offset + raw.start;
@@ -1189,33 +1344,38 @@ fn eval_candidate_span(
         } else {
             inputs.user_regexes[raw.rule_index - sig_end].rule.severity
         };
-        return Ok(ScoreValidateOutcome::Ready(PhaseCandidate {
-            candidate: Candidate {
-                detector_id: id,
-                severity,
-                field_index: eval.field_index,
-                flags: FindingFlags::EMPTY,
-                strength: ValidatorStrength::None,
-                start: abs_start,
-                end: abs_end,
-                confidence: 1.0,
-                confidence_bp: 10_000,
-            },
-            logit_base: USER_RULE_RAW_LOGIT,
-            passes_phase1: true,
-            rejected: false,
-        }));
+        return Ok((
+            ScoreValidateOutcome::Ready(PhaseCandidate {
+                candidate: Candidate {
+                    detector_id: id,
+                    severity,
+                    field_index: eval.field_index,
+                    flags: FindingFlags::EMPTY,
+                    strength: ValidatorStrength::None,
+                    start: abs_start,
+                    end: abs_end,
+                    confidence: 1.0,
+                    confidence_bp: 10_000,
+                },
+                logit_base: USER_RULE_RAW_LOGIT,
+                passes_phase1: true,
+                rejected: false,
+            }),
+            None,
+        ));
     }
 
     let detector_id = inputs.detectors[raw.rule_index].id;
-    let raw_external_llr = match_external_llr(active_signals, detector_id, raw.start, raw.end);
-    score_and_validate_pack_candidate(
+    let (raw_external_llr, matched_signal_idx) =
+        match_external_llr(active_signals, detector_id, raw.start, raw.end);
+    let outcome = score_and_validate_pack_candidate(
         eval,
         raw.rule_index,
         raw.start,
         raw.end,
         true,
         raw_external_llr,
+        matched_signal_idx,
         collect_subthreshold,
         engine_peak,
         ctx_lower_buf,
@@ -1224,7 +1384,14 @@ fn eval_candidate_span(
         base_other_bytes,
         phase_candidate_idx,
         custom_batch,
-    )
+    )?;
+    if let ScoreValidateOutcome::Ready(pc) = outcome
+        && pc.passes_phase1
+        && let Some(sig_idx) = matched_signal_idx
+    {
+        active_signals[sig_idx].matched = true;
+    }
+    Ok((outcome, matched_signal_idx))
 }
 
 #[inline]
@@ -1408,13 +1575,65 @@ fn record_ready_candidate(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments, clippy::similar_names)]
+#[allow(clippy::similar_names)]
+fn select_deduped_standalone_signals<'a>(
+    plan: &DetectionPlan,
+    active_signals: &'a [ActiveExternalSignal<'a>],
+    text: &str,
+    standalone_core: Option<&Range<usize>>,
+    is_bof: bool,
+    is_eof: bool,
+) -> Vec<&'a ActiveExternalSignal<'a>> {
+    let mut best_by_span: std::collections::BTreeMap<(DetectorId, usize, usize), &'a ActiveExternalSignal<'a>> =
+        std::collections::BTreeMap::new();
+    for item in active_signals {
+        if item.matched || item.sig.boost_only || item.ext_llr <= 0.0 {
+            continue;
+        }
+        let det = &plan.inner.inputs.detectors[item.detector_id.as_usize()].detector;
+        if !det.external.as_ref().is_some_and(|e| e.allow_standalone) {
+            continue;
+        }
+        let start = item.sig.start;
+        let end = item.sig.end;
+        if start >= end
+            || end > text.len()
+            || !text.is_char_boundary(start)
+            || !text.is_char_boundary(end)
+        {
+            continue;
+        }
+        if let Some(core) = standalone_core
+            && !(start >= core.start && start < core.end)
+        {
+            continue;
+        }
+        if !det.boundary.check_boundaries(text, start, end, is_bof, is_eof) {
+            continue;
+        }
+        let key = (item.detector_id, start, end);
+        match best_by_span.get_mut(&key) {
+            Some(existing) => {
+                if item.ext_llr.total_cmp(&existing.ext_llr).is_gt() {
+                    *existing = item;
+                }
+            }
+            None => {
+                best_by_span.insert(key, item);
+            }
+        }
+    }
+    best_by_span.into_values().collect()
+}
+
+#[allow(clippy::too_many_arguments, clippy::similar_names, clippy::too_many_lines)]
 fn collect_window_text_candidates(
     plan: &DetectionPlan,
     scratch: &mut DetectionScratch,
     window_text: &str,
     window_offset: usize,
     core_range: Range<usize>,
+    standalone_core_range: Range<usize>,
     is_bof: bool,
     is_eof: bool,
     profile: ScanProfile,
@@ -1489,7 +1708,7 @@ fn collect_window_text_candidates(
             &scratch.accepted_spans,
             diag_bytes,
         );
-        if let ScoreValidateOutcome::Ready(pc) = eval_candidate_span(
+        let (outcome, _) = eval_candidate_span(
             &eval,
             raw,
             &mut active_signals,
@@ -1501,18 +1720,33 @@ fn collect_window_text_candidates(
             base_other,
             0,
             &mut scratch.custom_batch,
-        )? {
+        )?;
+        if let ScoreValidateOutcome::Ready(pc) = outcome {
             record_ready_candidate(plan, scratch, pc, &mut out_candidates)?;
         }
     }
 
-    for item in &active_signals {
-        if item.matched || item.sig.start >= item.sig.end || item.ext_llr <= 0.0 {
-            continue;
-        }
-        if !contains_match_start(&win_ctx, item.sig.start, item.sig.end) {
-            continue;
-        }
+    // Flush deferred regex custom validators BEFORE evaluating standalone ML signals so
+    // surviving deferred regex candidates absorb their matched ML signals and rejected ones do not.
+    if !scratch.custom_batch.requests.is_empty() {
+        flush_window_custom_validators(
+            plan,
+            scratch,
+            tracker,
+            &mut active_signals,
+            out_candidates.as_deref_mut(),
+        )?;
+    }
+
+    let standalone_items = select_deduped_standalone_signals(
+        plan,
+        &active_signals,
+        window_text,
+        Some(&standalone_core_range),
+        is_bof,
+        is_eof,
+    );
+    for item in standalone_items {
         push_standalone_window_candidate(
             &eval,
             item,
@@ -1523,7 +1757,7 @@ fn collect_window_text_candidates(
     }
 
     if !scratch.custom_batch.requests.is_empty() {
-        flush_window_custom_validators(plan, scratch, tracker, out_candidates)?;
+        flush_window_custom_validators(plan, scratch, tracker, &mut [], out_candidates)?;
     }
     Ok(())
 }
@@ -1532,6 +1766,7 @@ fn flush_window_custom_validators(
     plan: &DetectionPlan,
     scratch: &mut DetectionScratch,
     tracker: &FaultTracker<'_>,
+    active_signals: &mut [ActiveExternalSignal<'_>],
     mut out_candidates: Option<&mut Vec<CalibrationCandidate>>,
 ) -> Result<(), DetectError> {
     let ext_bytes = external_used_bytes_from(
@@ -1566,12 +1801,19 @@ fn flush_window_custom_validators(
     )?;
     for pending in &scratch.custom_batch.pending_candidates {
         if let Some((strength, flags)) = finish_pending_candidate(pending, &scratch.custom_batch) {
+            let merged_flags = pending.candidate.flags | flags;
+            if pending.passes_phase1
+                && let Some(sig_idx) = pending.matched_signal_idx
+                && let Some(sig) = active_signals.get_mut(sig_idx)
+            {
+                sig.matched = true;
+            }
             if let Some(diag) = out_candidates.as_deref_mut() {
                 diag.push(CalibrationCandidate {
                     detector_id: pending.candidate.detector_id,
                     severity: pending.candidate.severity,
                     field_index: pending.candidate.field_index,
-                    flags,
+                    flags: merged_flags,
                     validator_strength: strength,
                     start: pending.candidate.start,
                     end: pending.candidate.end,
@@ -1583,7 +1825,7 @@ fn flush_window_custom_validators(
             }
             if pending.passes_phase1 {
                 scratch.candidates.push(Candidate {
-                    flags,
+                    flags: merged_flags,
                     strength,
                     ..pending.candidate
                 });
@@ -1623,13 +1865,14 @@ fn push_standalone_window_candidate(
         &scratch.accepted_spans,
         diag_bytes,
     );
-    if let ScoreValidateOutcome::Ready(pc) = score_and_validate_pack_candidate(
+    match score_and_validate_pack_candidate(
         eval,
         item.detector_id.as_usize(),
         item.sig.start,
         item.sig.end,
         false,
         item.ext_llr,
+        None,
         collect_subthreshold,
         engine_live,
         &mut scratch.ctx_lower_buf,
@@ -1639,7 +1882,10 @@ fn push_standalone_window_candidate(
         0,
         &mut scratch.custom_batch,
     )? {
-        record_ready_candidate(eval.plan, scratch, pc, &mut out_candidates)?;
+        ScoreValidateOutcome::Ready(pc) => {
+            record_ready_candidate(eval.plan, scratch, pc, &mut out_candidates)?;
+        }
+        ScoreValidateOutcome::Deferred(_) | ScoreValidateOutcome::Rejected => {}
     }
     Ok(())
 }
@@ -1766,6 +2012,7 @@ fn scan_text_with_signals_tracked(
         text,
         0,
         0..text.len(),
+        0..text.len(),
         true,
         true,
         profile,
@@ -1799,6 +2046,7 @@ fn scan_text_candidates_with_signals_tracked(
         scratch,
         text,
         0,
+        0..text.len(),
         0..text.len(),
         true,
         true,
@@ -1883,9 +2131,65 @@ impl RustRecordDriver<'_> {
             used_without_ctx,
         )
     }
+
+    fn flush_custom_validators_with_signals(
+        &mut self,
+        phase_bufs: &mut RecordPhaseBuffers,
+        mut active_signals: Option<&mut [ActiveExternalSignal<'_>]>,
+    ) -> Result<(), DetectError> {
+        if self.custom_batch.requests.is_empty() {
+            return Ok(());
+        }
+        let ext_bytes = external_used_bytes_from(
+            self.external_scratches,
+            self.ext_raw_buf,
+            self.merged_candidates,
+        );
+        let base_bytes = self
+            .engine_scratch
+            .current_used_bytes()
+            .saturating_add(ext_bytes)
+            .saturating_add(phase_bufs.byte_usage());
+        let budget = self.budget;
+        let peak_bytes = &mut *self.peak_bytes;
+        let ctx_lower_buf = &mut *self.ctx_lower_buf;
+
+        execute_custom_validator_batches(
+            &self.plan.inner.inputs,
+            self.custom_batch,
+            self.tracker,
+            |batch, extra| {
+                let used = base_bytes
+                    .saturating_add(batch.byte_usage())
+                    .saturating_add(extra);
+                bill_with_idle_ctx_buf(budget, peak_bytes, ctx_lower_buf, used)
+            },
+        )?;
+
+        for pending in &self.custom_batch.pending_candidates {
+            if let Some((strength, flags)) = finish_pending_candidate(pending, self.custom_batch) {
+                let pc = &mut phase_bufs.phase_candidates[pending.phase_candidate_idx];
+                pc.candidate.strength = strength;
+                pc.candidate.flags |= flags;
+                pc.rejected = false;
+                if pending.passes_phase1
+                    && let Some(sig_idx) = pending.matched_signal_idx
+                    && let Some(sigs) = active_signals.as_deref_mut()
+                    && let Some(sig) = sigs.get_mut(sig_idx)
+                {
+                    sig.matched = true;
+                }
+            }
+        }
+        self.custom_batch.clear();
+        self.custom_batch
+            .release_if_over_budget(self.budget.max_bytes.saturating_sub(base_bytes));
+        Ok(())
+    }
 }
 
 impl RecordScanDriver for RustRecordDriver<'_> {
+    #[allow(clippy::too_many_lines)]
     fn collect_field(
         &mut self,
         field_idx: u32,
@@ -1939,6 +2243,7 @@ impl RecordScanDriver for RustRecordDriver<'_> {
         } else {
             self.engine_scratch.candidates().len()
         };
+        let mut had_deferred_signal_match = false;
         for i in 0..raw_len {
             let raw = if use_merged {
                 self.merged_candidates[i]
@@ -1952,7 +2257,7 @@ impl RecordScanDriver for RustRecordDriver<'_> {
             };
             let base_phase = phase_bufs.byte_usage();
             let phase_idx = phase_bufs.phase_candidates.len();
-            let outcome = eval_candidate_span(
+            let (outcome, matched_sig_idx) = eval_candidate_span(
                 &eval,
                 raw,
                 &mut active_signals,
@@ -1965,13 +2270,25 @@ impl RecordScanDriver for RustRecordDriver<'_> {
                 phase_idx,
                 self.custom_batch,
             )?;
+            if matches!(outcome, ScoreValidateOutcome::Deferred(_)) && matched_sig_idx.is_some() {
+                had_deferred_signal_match = true;
+            }
             self.push_field_outcome(outcome, engine_live, phase_bufs)?;
         }
 
-        for item in &active_signals {
-            if item.matched || item.sig.start >= item.sig.end || item.ext_llr <= 0.0 {
-                continue;
-            }
+        if had_deferred_signal_match && !self.custom_batch.requests.is_empty() {
+            self.flush_custom_validators_with_signals(phase_bufs, Some(&mut active_signals))?;
+        }
+
+        let standalone_items = select_deduped_standalone_signals(
+            self.plan,
+            &active_signals,
+            field.value,
+            None,
+            true,
+            true,
+        );
+        for item in standalone_items {
             let base_phase = phase_bufs.byte_usage();
             let phase_idx = phase_bufs.phase_candidates.len();
             let outcome = score_and_validate_pack_candidate(
@@ -1981,6 +2298,7 @@ impl RecordScanDriver for RustRecordDriver<'_> {
                 item.sig.end,
                 false,
                 item.ext_llr,
+                None,
                 collect_subthreshold,
                 engine_live,
                 self.ctx_lower_buf,
@@ -1999,47 +2317,7 @@ impl RecordScanDriver for RustRecordDriver<'_> {
         &mut self,
         phase_bufs: &mut RecordPhaseBuffers,
     ) -> Result<(), DetectError> {
-        if self.custom_batch.requests.is_empty() {
-            return Ok(());
-        }
-        let ext_bytes = external_used_bytes_from(
-            self.external_scratches,
-            self.ext_raw_buf,
-            self.merged_candidates,
-        );
-        let base_bytes = self
-            .engine_scratch
-            .current_used_bytes()
-            .saturating_add(ext_bytes)
-            .saturating_add(phase_bufs.byte_usage());
-        let budget = self.budget;
-        let peak_bytes = &mut *self.peak_bytes;
-        let ctx_lower_buf = &mut *self.ctx_lower_buf;
-
-        execute_custom_validator_batches(
-            &self.plan.inner.inputs,
-            self.custom_batch,
-            self.tracker,
-            |batch, extra| {
-                let used = base_bytes
-                    .saturating_add(batch.byte_usage())
-                    .saturating_add(extra);
-                bill_with_idle_ctx_buf(budget, peak_bytes, ctx_lower_buf, used)
-            },
-        )?;
-
-        for pending in &self.custom_batch.pending_candidates {
-            if let Some((strength, flags)) = finish_pending_candidate(pending, self.custom_batch) {
-                let pc = &mut phase_bufs.phase_candidates[pending.phase_candidate_idx];
-                pc.candidate.strength = strength;
-                pc.candidate.flags = flags;
-                pc.rejected = false;
-            }
-        }
-        self.custom_batch.clear();
-        self.custom_batch
-            .release_if_over_budget(self.budget.max_bytes.saturating_sub(base_bytes));
-        Ok(())
+        self.flush_custom_validators_with_signals(phase_bufs, None)
     }
 
     fn charge_buffers(
@@ -2313,11 +2591,21 @@ pub fn scan_text_striped_with_analyzers(
     scratch.reset();
 
     let tracker = FaultTracker::new(custom_validator);
+    let (left_ctx, match_bytes) = if analyzers.is_empty() {
+        (plan.max_left_ctx(), plan.max_match_bytes())
+    } else {
+        (
+            plan.max_left_ctx().max(ANALYZER_LEFT_PAD_BYTES),
+            plan.max_match_bytes()
+                .max(ANALYZER_MIN_RIGHT_PAD_BYTES)
+                .max(plan.max_standalone_match_bytes()),
+        )
+    };
     let windows = split_utf8_overlap_windows(
         text.as_bytes(),
         stripe_size,
-        plan.max_left_ctx(),
-        plan.max_match_bytes(),
+        left_ctx,
+        match_bytes,
         plan.max_right_ctx(),
     );
 
@@ -2327,12 +2615,13 @@ pub fn scan_text_striped_with_analyzers(
         let window_text = &text[window.window_start..window.window_end];
         let core_range =
             (window.core_start - window.window_start)..(window.core_end - window.window_start);
-        let signals = run_analyzers_text(analyzers, window_text, &tracker);
+        let signals = run_analyzers_window_slice(plan, analyzers, window_text, &core_range, &tracker);
         collect_window_text_candidates(
             plan,
             scratch,
             window_text,
             window.window_start,
+            core_range.clone(),
             core_range,
             window.is_bof,
             window.is_eof,
@@ -2434,8 +2723,52 @@ pub fn scan_window_candidates_with_analyzers(
     custom_validator: Option<&dyn CustomValidator>,
     analyzers: &[Arc<dyn AnalyzerBackend>],
 ) -> Result<WindowScanOutput, DetectError> {
+    scan_window_candidates_with_analyzers_and_core(
+        plan,
+        scratch,
+        window,
+        None,
+        profile,
+        custom_validator,
+        analyzers,
+    )
+}
+
+/// Scans a single UTF-8 [`WindowSlice`] independently using [`DetectionScratch`] and external
+/// [`AnalyzerBackend`]s, allowing callers (such as `PendingTailState`) to pass a tighter
+/// `analyzer_core_range` (`core_start_rel..core_end_rel`) separately from the full window used
+/// for regex context and neighbor masking.
+///
+/// When `analyzer_core_range` is `Some`, external analyzers are invoked on a bounded UTF-8 slice
+/// around `analyzer_core_range` (`left_pad <= 128 B`, `right_pad = max(128, plan.max_standalone_match_bytes())`),
+/// returned signals are shifted back into full-window coordinates, and standalone ML candidates
+/// are accepted strictly for `start ∈ analyzer_core_range` with deduplication by `(detector_id, start, end)`.
+pub fn scan_window_candidates_with_analyzers_and_core(
+    plan: &DetectionPlan,
+    scratch: &mut DetectionScratch,
+    window: WindowSlice<'_>,
+    analyzer_core_range: Option<Range<usize>>,
+    profile: ScanProfile,
+    custom_validator: Option<&dyn CustomValidator>,
+    analyzers: &[Arc<dyn AnalyzerBackend>],
+) -> Result<WindowScanOutput, DetectError> {
     scratch.ensure_plan(plan)?;
     let core_range = validate_window_slice(&window)?;
+    let standalone_core = match analyzer_core_range {
+        Some(r) => {
+            if r.start > r.end
+                || r.end > window.bytes.len()
+                || !window.bytes.is_char_boundary(r.start)
+                || !window.bytes.is_char_boundary(r.end)
+            {
+                return Err(DetectError::InvalidArgument(String::from(
+                    "analyzer_core_range must be a valid UTF-8 sub-range within window.bytes",
+                )));
+            }
+            r
+        }
+        None => core_range.clone(),
+    };
     scratch.reset();
 
     if core_range.is_empty()
@@ -2445,13 +2778,14 @@ pub fn scan_window_candidates_with_analyzers(
     }
 
     let tracker = FaultTracker::new(custom_validator);
-    let signals = run_analyzers_text(analyzers, window.bytes, &tracker);
+    let signals = run_analyzers_window_slice(plan, analyzers, window.bytes, &standalone_core, &tracker);
     collect_window_text_candidates(
         plan,
         scratch,
         window.bytes,
         0,
         core_range,
+        standalone_core,
         window.window.is_bof,
         window.window.is_eof,
         profile,
@@ -2501,4 +2835,428 @@ pub fn scan_window_candidates_with_analyzers(
         candidates,
         plugin_faults: tracker.into_faults(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contracts::AnalyzerOutput;
+    use crate::plan_common::{DEFAULT_STANDALONE_MAX_MATCH_BYTES, finalize_plan_inputs_for_test};
+    use ads_mask::{MaskConfig, MaskStrategy};
+    use ads_pack::{
+        ADSPACK_MAGIC, Detector, ExternalPolicy, Pack, PackLoadLimits, PackSourceKind,
+        RecognizerSpec, ScoringConfig, TrustStore, compute_pack_key_id,
+    };
+    use ads_pattern::{BoundaryRule, BoundarySpec, LinearPattern, PatternSpec};
+    use ads_types::{Normalizer, Severity};
+    use ads_validate::{InMemoryDictionaryProvider, ValidatorSpec};
+    use ciborium::cbor;
+    use ed25519_dalek::{Signer, SigningKey};
+    use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+    use std::collections::BTreeMap;
+
+    fn dummy_pack() -> Arc<Pack> {
+        let sk = SigningKey::from_bytes(&[99u8; 32]);
+        let dicts = InMemoryDictionaryProvider::new();
+        let payload = cbor!({
+            "pack_version" => "1.0.0",
+            "detectors" => Vec::<ciborium::Value>::new(),
+            "dictionaries" => ciborium::Value::serialized(&dicts).unwrap(),
+            "locales" => ciborium::Value::serialized(&BTreeMap::<String, String>::new()).unwrap()
+        })
+        .unwrap();
+        let mut cbor_bytes = Vec::new();
+        ciborium::into_writer(&payload, &mut cbor_bytes).unwrap();
+        let compressed = compress_to_vec(cbor_bytes.as_slice(), CompressionLevel::Fastest);
+        let vk = sk.verifying_key();
+        let key_id = compute_pack_key_id(vk.as_bytes());
+        let mut header = Vec::with_capacity(64);
+        header.extend_from_slice(ADSPACK_MAGIC);
+        header.extend_from_slice(&64u32.to_le_bytes());
+        header.extend_from_slice(&0u32.to_le_bytes());
+        header.extend_from_slice(&key_id);
+        header.extend_from_slice(&(cbor_bytes.len() as u64).to_le_bytes());
+        header.extend_from_slice(&(compressed.len() as u64).to_le_bytes());
+        let mut signed_msg = Vec::with_capacity(header.len() + compressed.len());
+        signed_msg.extend_from_slice(&header);
+        signed_msg.extend_from_slice(&compressed);
+        let sig = sk.sign(&signed_msg);
+        let mut container = Vec::with_capacity(header.len() + 64 + compressed.len());
+        container.extend_from_slice(&header);
+        container.extend_from_slice(&sig.to_bytes());
+        container.extend_from_slice(&compressed);
+        let mut trust = TrustStore::empty();
+        trust.add_pubkey(vk.as_bytes()).unwrap();
+        Arc::new(Pack::from_bytes(&container, &trust, &PackLoadLimits::default()).unwrap())
+    }
+
+    struct StaticCv(Verdict);
+    impl CustomValidator for StaticCv {
+        fn validate_batch(
+            &self,
+            _plugin_id: &str,
+            _detector_key: &str,
+            _candidates: &[&[u8]],
+            out_verdicts: &mut [Verdict],
+        ) {
+            out_verdicts.fill(self.0);
+        }
+    }
+
+    struct StaticAnalyzer {
+        key: &'static str,
+    }
+    impl AnalyzerBackend for StaticAnalyzer {
+        fn analyze_text(&self, text: &str) -> AnalyzerOutput {
+            AnalyzerOutput {
+                signals: vec![ExternalSpanSignal {
+                    detector_key: self.key.to_owned(),
+                    start: 0,
+                    end: text.len(),
+                    field_index: None,
+                    confidence_bp: 9500,
+                    external_llr: 3.0,
+                    boost_only: false,
+                }],
+                fault: None,
+            }
+        }
+    }
+
+    fn make_resolved_detector(
+        key: &str,
+        pattern: PatternSpec,
+        external: Option<ExternalPolicy>,
+    ) -> ResolvedDetector {
+        ResolvedDetector {
+            id: DetectorId(0),
+            source: PackSourceKind::Builtin,
+            source_pack: dummy_pack(),
+            detector: Detector {
+                id: DetectorId(0),
+                key: key.to_owned(),
+                version: semver::Version::new(1, 0, 0),
+                severity: Severity::High,
+                category: String::from("pii"),
+                jurisdiction: String::from("global"),
+                tags: Vec::new(),
+                pattern,
+                capabilities_required: Vec::new(),
+                boundary: BoundaryRule::symmetric(BoundarySpec::WordUnicode),
+                normalizer: Normalizer::Raw,
+                normalizer_version: 1,
+                validators: Vec::new(),
+                recognizer: RecognizerSpec::Regex,
+                scoring: ScoringConfig {
+                    prior: -1.0,
+                    report_threshold: 0.5,
+                    pattern_llr: 0.0,
+                    left_ctx: 16,
+                    right_ctx: 16,
+                    context_weights: BTreeMap::new(),
+                    field_weights: BTreeMap::new(),
+                    full_cell_llr: 0.0,
+                    field_token_weights: BTreeMap::new(),
+                    peer_detector_weights: BTreeMap::new(),
+                    high_recall_threshold: None,
+                    external_llr_weight: 1.0,
+                },
+                mask_default: MaskConfig {
+                    strategy: MaskStrategy::PreserveFormat,
+                    keep_first: 2,
+                    keep_last: 2,
+                    mask_char: '*',
+                },
+                external,
+            },
+        }
+    }
+
+    #[test]
+    fn deferred_standalone_ml_preserves_external_analyzer_flag_via_bitor() {
+        let linear = LinearPattern::parse("NEVER_MATCH_XYZ").unwrap();
+        let det = make_resolved_detector(
+            "ner.deferred_ml",
+            PatternSpec::Linear(linear),
+            Some(ExternalPolicy {
+                allow_standalone: true,
+                standalone_validators: vec![ValidatorSpec::CustomValidator {
+                    plugin_id: String::from("test.cv"),
+                }],
+                standalone_validator_strength: Some(ValidatorStrength::StructuralOrDictionary),
+                ..ExternalPolicy::default()
+            }),
+        );
+        let inputs = finalize_plan_inputs_for_test(vec![det]).unwrap();
+        let plan = DetectionPlan::from_inputs_with_backends(inputs, &[]).unwrap();
+        let mut scratch = plan
+            .new_scratch(ScratchBudget::new(crate::DEFAULT_SCRATCH_MAX_BYTES).unwrap())
+            .unwrap();
+        let analyzer: Arc<dyn AnalyzerBackend> = Arc::new(StaticAnalyzer {
+            key: "ner.deferred_ml",
+        });
+
+        let cv_unk = StaticCv(Verdict::Unknown);
+        let out_text = scan_text_with_analyzers(
+            &plan,
+            &mut scratch,
+            "Сбербанк",
+            ScanProfile::Balanced,
+            Some(&cv_unk),
+            &[Arc::clone(&analyzer)],
+        )
+        .unwrap();
+        assert_eq!(out_text.findings.len(), 1);
+        assert!(
+            out_text.findings[0]
+                .flags
+                .contains(FindingFlags::EXTERNAL_ANALYZER | FindingFlags::UNVERIFIED_PLUGIN_ERROR)
+        );
+        assert_eq!(
+            out_text.findings[0].validator_strength,
+            ValidatorStrength::StructuralOrDictionary
+        );
+
+        let out_rec = scan_record_with_analyzers(
+            &plan,
+            &mut scratch,
+            &[RecordField {
+                name: "org",
+                value: "Сбербанк",
+            }],
+            ScanProfile::Balanced,
+            Some(&cv_unk),
+            &[analyzer],
+        )
+        .unwrap();
+        assert_eq!(out_rec.findings.len(), 1);
+        assert!(
+            out_rec.findings[0]
+                .flags
+                .contains(FindingFlags::EXTERNAL_ANALYZER | FindingFlags::UNVERIFIED_PLUGIN_ERROR)
+        );
+        assert_eq!(
+            out_rec.findings[0].validator_strength,
+            ValidatorStrength::StructuralOrDictionary
+        );
+    }
+
+    #[test]
+    fn non_linear_standalone_detector_uses_640_fallback_and_window_bounds() {
+        let pcre_det = make_resolved_detector(
+            "ner.nonlinear",
+            PatternSpec::Pcre2 {
+                raw_pattern: String::from("(?<=x)foo"),
+                max_match_bytes: 0,
+            },
+            Some(ExternalPolicy {
+                allow_standalone: true,
+                ..ExternalPolicy::default()
+            }),
+        );
+        let inputs = finalize_plan_inputs_for_test(vec![pcre_det]).unwrap();
+        assert_eq!(
+            inputs.max_standalone_match_bytes,
+            DEFAULT_STANDALONE_MAX_MATCH_BYTES
+        );
+        assert!(inputs.max_left_ctx >= 16);
+        assert!(inputs.max_right_ctx >= 16);
+        assert!(inputs.max_match_bytes >= DEFAULT_STANDALONE_MAX_MATCH_BYTES);
+    }
+
+    #[test]
+    fn mixed_linear_and_nonlinear_standalone_detectors_preserve_640_fallback() {
+        let short_linear = LinearPattern::parse("SHORT_[A-Z]{1,10}").unwrap();
+        let linear_det = make_resolved_detector(
+            "ner.short_linear",
+            PatternSpec::Linear(short_linear),
+            Some(ExternalPolicy {
+                allow_standalone: true,
+                ..ExternalPolicy::default()
+            }),
+        );
+        let pcre_det = make_resolved_detector(
+            "ner.nonlinear",
+            PatternSpec::Pcre2 {
+                raw_pattern: String::from("(?<=x)foo"),
+                max_match_bytes: 0,
+            },
+            Some(ExternalPolicy {
+                allow_standalone: true,
+                ..ExternalPolicy::default()
+            }),
+        );
+        let inputs = finalize_plan_inputs_for_test(vec![linear_det, pcre_det]).unwrap();
+        assert_eq!(
+            inputs.max_standalone_match_bytes,
+            DEFAULT_STANDALONE_MAX_MATCH_BYTES
+        );
+    }
+
+    #[test]
+    fn compute_analyzer_slice_bounds_multibyte_utf8_right_word_align_does_not_panic() {
+        // Construct text where `raw_right` ends inside a Cyrillic word and
+        // `pos + ANALYZER_WORD_ALIGN_MAX_BYTES` lands inside a 2-byte Cyrillic char
+        // or a 3-byte UTF-8 punctuation char (`«`/`—`/`№`).
+        let mut cyrillic_text = "a".repeat(20);
+        // 128 B right pad + 64 B word align = 192 B; fill with Cyrillic + 3-byte chars.
+        // Add an odd ASCII byte so 2-byte Cyrillic chars straddle even offsets like +64.
+        cyrillic_text.push('x');
+        for _ in 0..160 {
+            cyrillic_text.push('Б'); // 2 bytes each
+        }
+        let core = 0..20;
+        let bounds = compute_analyzer_slice_bounds(&cyrillic_text, &core, 0);
+        assert!(cyrillic_text.is_char_boundary(bounds.start));
+        assert!(cyrillic_text.is_char_boundary(bounds.end));
+        assert!(bounds.end <= cyrillic_text.len());
+
+        // 3-byte UTF-8 (`—`, `№`, `«`, `»`) right at `pos + 64`.
+        let mut three_byte_text = "a".repeat(20);
+        three_byte_text.push_str(&"б".repeat(65)); // 130 bytes (pos lands right inside or at boundary)
+        three_byte_text.push_str(&"в".repeat(31)); // 62 bytes of alphanumeric after pos
+        three_byte_text.push_str("№—«»"); // 3-byte chars straddling pos + 64
+        three_byte_text.push_str("конец");
+        for shift in 0..4 {
+            let core_end = 20 + shift;
+            if three_byte_text.is_char_boundary(core_end) {
+                let b = compute_analyzer_slice_bounds(&three_byte_text, &(0..core_end), 0);
+                assert!(three_byte_text.is_char_boundary(b.start));
+                assert!(three_byte_text.is_char_boundary(b.end));
+            }
+        }
+    }
+
+    #[test]
+    fn run_analyzers_window_slice_filters_out_of_slice_signals() {
+        struct OutOfBoundsAnalyzer;
+        impl AnalyzerBackend for OutOfBoundsAnalyzer {
+            fn analyze_text(&self, text: &str) -> AnalyzerOutput {
+                AnalyzerOutput {
+                    signals: vec![
+                        // Valid signal inside slice
+                        ExternalSpanSignal {
+                            detector_key: String::from("ner.oob"),
+                            start: 0,
+                            end: 4.min(text.len()),
+                            field_index: None,
+                            confidence_bp: 9500,
+                            external_llr: 3.0,
+                            boost_only: false,
+                        },
+                        // Out-of-slice signal (end > slice.len(), but would fit in full window_text)
+                        ExternalSpanSignal {
+                            detector_key: String::from("ner.oob"),
+                            start: 0,
+                            end: text.len() + 10,
+                            field_index: None,
+                            confidence_bp: 9500,
+                            external_llr: 3.0,
+                            boost_only: false,
+                        },
+                        // Inverted range (start > end)
+                        ExternalSpanSignal {
+                            detector_key: String::from("ner.oob"),
+                            start: 4,
+                            end: 2,
+                            field_index: None,
+                            confidence_bp: 9500,
+                            external_llr: 3.0,
+                            boost_only: false,
+                        },
+                    ],
+                    fault: None,
+                }
+            }
+        }
+
+        let linear = LinearPattern::parse("NEVER_MATCH_OOB").unwrap();
+        let det = make_resolved_detector(
+            "ner.oob",
+            PatternSpec::Linear(linear),
+            Some(ExternalPolicy {
+                allow_standalone: true,
+                ..ExternalPolicy::default()
+            }),
+        );
+        let inputs = finalize_plan_inputs_for_test(vec![det]).unwrap();
+        let plan = DetectionPlan::from_inputs_with_backends(inputs, &[]).unwrap();
+        let analyzer: Arc<dyn AnalyzerBackend> = Arc::new(OutOfBoundsAnalyzer);
+        let tracker = FaultTracker::new(None);
+        // Make window_text much larger than slice_range so `text.len() + 10` would be <= window_text.len().
+        let window_text = "a ".repeat(400);
+        let core_range = 300..320;
+        let signals =
+            run_analyzers_window_slice(&plan, &[analyzer], &window_text, &core_range, &tracker);
+        assert_eq!(signals.len(), 1);
+        let slice_range = compute_analyzer_slice_bounds(
+            &window_text,
+            &core_range,
+            plan.max_standalone_match_bytes(),
+        );
+        assert_eq!(signals[0].start, slice_range.start);
+        assert_eq!(signals[0].end, slice_range.start + 4);
+    }
+
+    #[test]
+    fn scan_text_striped_with_analyzers_guarantees_min_analyzer_padding_for_short_patterns() {
+        use std::sync::Mutex;
+
+        struct RecordingSliceLenAnalyzer {
+            slices: Arc<Mutex<Vec<String>>>,
+        }
+        impl AnalyzerBackend for RecordingSliceLenAnalyzer {
+            fn analyze_text(&self, text: &str) -> AnalyzerOutput {
+                self.slices.lock().unwrap().push(text.to_owned());
+                AnalyzerOutput {
+                    signals: Vec::new(),
+                    fault: None,
+                }
+            }
+        }
+
+        // Short linear boost-only detector: max_left_ctx=0, max_right_ctx=0, max_match_bytes=5,
+        // max_standalone_match_bytes=0.
+        let linear = LinearPattern::parse("TOKEN").unwrap();
+        let mut det = make_resolved_detector("boost.short", PatternSpec::Linear(linear), None);
+        det.detector.scoring.left_ctx = 0;
+        det.detector.scoring.right_ctx = 0;
+        let inputs = finalize_plan_inputs_for_test(vec![det]).unwrap();
+        assert_eq!(inputs.max_left_ctx, 0);
+        assert_eq!(inputs.max_right_ctx, 0);
+        assert_eq!(inputs.max_standalone_match_bytes, 0);
+        assert!(inputs.max_match_bytes < ANALYZER_MIN_RIGHT_PAD_BYTES);
+
+        let plan = DetectionPlan::from_inputs_with_backends(inputs, &[]).unwrap();
+        let mut scratch = plan
+            .new_scratch(ScratchBudget::new(crate::DEFAULT_SCRATCH_MAX_BYTES).unwrap())
+            .unwrap();
+        let slices = Arc::new(Mutex::new(Vec::new()));
+        let analyzer: Arc<dyn AnalyzerBackend> = Arc::new(RecordingSliceLenAnalyzer {
+            slices: Arc::clone(&slices),
+        });
+
+        // 3 stripes of 256 B each = 768 B total
+        let text = "abcd ".repeat(160);
+        let _ = scan_text_striped_with_analyzers(
+            &plan,
+            &mut scratch,
+            &text,
+            256,
+            ScanProfile::Balanced,
+            None,
+            &[analyzer],
+        )
+        .unwrap();
+
+        let recorded = slices.lock().unwrap();
+        assert!(recorded.len() >= 3, "expected at least 3 stripes");
+        // Middle stripe (index 1) has both left and right neighbors in `text`, so it must receive
+        // stripe_size (~256 B) + ~128 B left pad + ~128 B right pad (> 256 + 200 B).
+        assert!(
+            recorded[1].len() >= 256 + 200,
+            "middle stripe analyzer slice must include >=128 B left & right padding, got len={}",
+            recorded[1].len()
+        );
+    }
 }

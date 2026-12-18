@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ads_detect::{
     DetectError, DetectionScratch, StreamCandidate, StreamFinding, WindowSlice,
-    resolve_closed_stream_components_before, scan_window_candidates_with_analyzers,
+    resolve_closed_stream_components_before, scan_window_candidates_with_analyzers_and_core,
 };
 use ads_extract::OffsetMap;
 use ads_sink::SinkError;
@@ -26,6 +26,11 @@ pub(crate) fn compute_text_overlap_bytes(shared: &PipelineShared<'_>) -> usize {
             .saturating_mul(4)
             .saturating_add(shared.plan.max_match_bytes()),
     };
+    let analyzer_right_pad = if shared.config.analyzer_backends.is_empty() {
+        0
+    } else {
+        128usize.max(shared.plan.max_standalone_match_bytes())
+    };
     let match_plus_right = shared
         .plan
         .max_match_bytes()
@@ -34,7 +39,8 @@ pub(crate) fn compute_text_overlap_bytes(shared: &PipelineShared<'_>) -> usize {
         .plan
         .max_left_ctx()
         .max(match_plus_right)
-        .max(sanitized_margin);
+        .max(sanitized_margin)
+        .max(analyzer_right_pad);
     match_plus_right
         .max(context_margin)
         .clamp(PENDING_TAIL_MIN_BYTES, PENDING_TAIL_MAX_BYTES)
@@ -576,6 +582,14 @@ impl PendingTailState {
         scratch: &mut DetectionScratch,
         target: &mut FindingsStageTarget<'_, '_>,
     ) -> Result<(), PendingFlushError> {
+        let overlap_bytes = if shared.config.analyzer_backends.is_empty() {
+            overlap_bytes
+        } else {
+            overlap_bytes
+                .max(128usize.max(shared.plan.max_standalone_match_bytes()))
+                .min(PENDING_TAIL_MAX_BYTES)
+        };
+
         if !self.is_empty() && !self.is_continuous_with(&curr_meta, curr_base_offset) {
             self.flush(object_id, source_uri, shared, scratch, target)?;
         }
@@ -980,13 +994,14 @@ impl PendingTailState {
             is_eof,
         };
 
-        let output = match scan_window_candidates_with_analyzers(
+        let output = match scan_window_candidates_with_analyzers_and_core(
             &shared.plan,
             scratch,
             WindowSlice {
                 bytes: window_buf,
                 window: full_window,
             },
+            Some(core_start_rel..core_end_rel),
             shared.config.scan_profile,
             shared.config.custom_validator_ref(),
             &shared.config.analyzer_backends,

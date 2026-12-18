@@ -3440,6 +3440,14 @@ fn workspace_and_start_scan_analyzer_backends_record_findings_and_faults_in_stor
             ciborium::Value::Text(String::from("external_llr_weight")),
             ciborium::Value::Float(1.5),
         ));
+        map.push((
+            ciborium::Value::Text(String::from("external")),
+            ciborium::Value::serialized(&ads_pack::ExternalPolicy {
+                allow_standalone: true,
+                ..ads_pack::ExternalPolicy::default()
+            })
+            .expect("external"),
+        ));
     }
 
     let pack_bytes =
@@ -3621,6 +3629,14 @@ fn resume_scan_inherits_and_overrides_analyzer_backends() {
         map[idx].1.as_map_mut().expect("scoring map").push((
             ciborium::Value::Text(String::from("external_llr_weight")),
             ciborium::Value::Float(1.5),
+        ));
+        map.push((
+            ciborium::Value::Text(String::from("external")),
+            ciborium::Value::serialized(&ads_pack::ExternalPolicy {
+                allow_standalone: true,
+                ..ads_pack::ExternalPolicy::default()
+            })
+            .expect("external"),
         ));
     }
 
