@@ -14,9 +14,9 @@ use std::time::{Duration, Instant};
 
 use ads_mem::{BufferLease, MemoryGovernor, MemoryProfile, PoolKind};
 use ads_plugin::{
-    DEFAULT_FRAME_DEADLINE_MS, DEFAULT_MAX_CONSECUTIVE_FAULTS, DEFAULT_MAX_FRAME_PAYLOAD_BYTES,
-    FrameStatus, IpcFault, PluginError, PluginKind, PluginState, PluginSupervisor, ShmFrameCodec,
-    pool_for_kind,
+    ADS_SPAN_SIGNAL_BOOST_ONLY, DEFAULT_FRAME_DEADLINE_MS, DEFAULT_MAX_CONSECUTIVE_FAULTS,
+    DEFAULT_MAX_FRAME_PAYLOAD_BYTES, FrameStatus, IpcFault, PluginError, PluginKind, PluginState,
+    PluginSupervisor, ShmFrameCodec, pool_for_kind,
 };
 use ads_types::{LocatorSegment, PluginFaultSummary};
 use ads_validate::Verdict;
@@ -118,9 +118,28 @@ pub struct OutOfProcessPoolConfig {
     /// Consecutive fault threshold before [`PluginState::DisabledFaulted`] (default `3`).
     pub max_consecutive_faults: u32,
     /// Optional OS memory limit (`RLIMIT_AS`/`RLIMIT_DATA`/Job Object) passed to child workers.
+    /// Forced to `None` for [`PluginKind::Analyzer`] so ORT/mmap does not fail with `ENOMEM`.
     pub child_memory_limit_bytes: Option<u64>,
+    /// Optional OS CPU time limit (`RLIMIT_CPU` in seconds on Unix) passed to child workers.
+    pub child_cpu_limit_secs: Option<u64>,
     /// Optional explicit path override for `ads-plugin-host` (defaults to [`resolve_plugin_host_binary`]).
     pub host_binary_override: Option<PathBuf>,
+}
+
+impl OutOfProcessPoolConfig {
+    /// Normalizes OOP pool settings for `kind`.
+    ///
+    /// For [`PluginKind::Analyzer`], enforces `max_oop_workers = 1` (never multiplying a heavy
+    /// ML model across workers) and disables `child_memory_limit_bytes` (`RLIMIT_AS` on Linux)
+    /// while preserving `child_cpu_limit_secs` (`RLIMIT_CPU`) and `frame_deadline` kill-on-hang.
+    #[must_use]
+    pub const fn for_kind(mut self, kind: PluginKind) -> Self {
+        if matches!(kind, PluginKind::Analyzer) {
+            self.max_oop_workers = 1;
+            self.child_memory_limit_bytes = None;
+        }
+        self
+    }
 }
 
 impl Default for OutOfProcessPoolConfig {
@@ -134,6 +153,7 @@ impl Default for OutOfProcessPoolConfig {
             max_frame_payload_bytes: DEFAULT_MAX_FRAME_PAYLOAD_BYTES,
             max_consecutive_faults: DEFAULT_MAX_CONSECUTIVE_FAULTS,
             child_memory_limit_bytes: None,
+            child_cpu_limit_secs: None,
             host_binary_override: None,
         }
     }
@@ -197,6 +217,7 @@ pub struct OutOfProcessPool {
     frame_deadline: Duration,
     max_frame_payload_bytes: u32,
     child_memory_limit_bytes: Option<u64>,
+    child_cpu_limit_secs: Option<u64>,
     pool_size: usize,
     governor: Arc<MemoryGovernor>,
     supervisor: Mutex<PluginSupervisor>,
@@ -273,6 +294,7 @@ impl OutOfProcessPool {
         governor: Arc<MemoryGovernor>,
         config: OutOfProcessPoolConfig,
     ) -> Result<Self, PluginError> {
+        let config = config.for_kind(kind);
         let host_binary = match config.host_binary_override {
             Some(path) => path,
             None => resolve_plugin_host_binary()?,
@@ -316,6 +338,7 @@ impl OutOfProcessPool {
             frame_deadline: config.frame_deadline,
             max_frame_payload_bytes: config.max_frame_payload_bytes,
             child_memory_limit_bytes: config.child_memory_limit_bytes,
+            child_cpu_limit_secs: config.child_cpu_limit_secs,
             pool_size,
             governor,
             supervisor: Mutex::new(supervisor),
@@ -331,6 +354,18 @@ impl OutOfProcessPool {
     #[must_use]
     pub const fn pool_size(&self) -> usize {
         self.pool_size
+    }
+
+    /// Returns the effective child OS memory limit (`None` for [`PluginKind::Analyzer`]).
+    #[must_use]
+    pub const fn child_memory_limit_bytes(&self) -> Option<u64> {
+        self.child_memory_limit_bytes
+    }
+
+    /// Returns the effective child OS CPU time limit in seconds (`RLIMIT_CPU` on Unix).
+    #[must_use]
+    pub const fn child_cpu_limit_secs(&self) -> Option<u64> {
+        self.child_cpu_limit_secs
     }
 
     /// Returns the current [`PluginState`] from the pool's [`PluginSupervisor`].
@@ -349,6 +384,13 @@ impl OutOfProcessPool {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .fault_summary()
+    }
+
+    /// Eagerly spawns and initializes an isolated worker (`dlopen` + `init()`), returning the
+    /// worker to the idle pool on success.
+    pub fn warmup(&self) -> Result<(), PluginError> {
+        let _guard = self.checkout_worker(None)?;
+        Ok(())
     }
 
     /// Queries v1.2 `get_capabilities`.
@@ -623,7 +665,12 @@ impl OutOfProcessPool {
             &req,
             sig,
         );
-        self.finish_worker_call(guard, res, sig).map(|r| r.findings)
+        self.finish_worker_call(guard, res, sig).map(|mut r| {
+            for f in &mut r.findings {
+                f.signal_flags &= ADS_SPAN_SIGNAL_BOOST_ONLY;
+            }
+            r.findings
+        })
     }
 
     /// Starts an out-of-process export session (`begin_export_v2`), holding a dedicated worker
@@ -773,6 +820,9 @@ impl OutOfProcessPool {
         }
         if let Some(limit) = self.child_memory_limit_bytes {
             cmd.arg("--mem-limit").arg(limit.to_string());
+        }
+        if let Some(secs) = self.child_cpu_limit_secs {
+            cmd.arg("--cpu-limit").arg(secs.to_string());
         }
         cmd.arg("--max-frame-bytes")
             .arg(self.max_frame_payload_bytes.to_string());

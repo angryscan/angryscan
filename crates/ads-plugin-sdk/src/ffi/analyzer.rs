@@ -166,11 +166,14 @@ unsafe extern "C" fn analyzer_analyze_batch<T: AnalyzerPlugin>(
                 finding.end,
                 finding.confidence_bp,
                 finding.external_llr,
+                finding.signal_flags,
             ));
         }
 
         let mut c_findings = Vec::with_capacity(count);
-        for (key, (chunk_id, start, end, confidence_bp, ext_llr)) in keys.iter().zip(metadata) {
+        for (key, (chunk_id, start, end, confidence_bp, ext_llr, signal_flags)) in
+            keys.iter().zip(metadata)
+        {
             let (key_ptr, key_len) = str_to_c(key);
             let (has_external_llr, external_llr) = match ext_llr {
                 Some(val) => (1, val),
@@ -184,7 +187,8 @@ unsafe extern "C" fn analyzer_analyze_batch<T: AnalyzerPlugin>(
                 end,
                 confidence_bp,
                 has_external_llr,
-                reserved: [0; 5],
+                signal_flags,
+                reserved: [0; 4],
                 external_llr,
             });
         }

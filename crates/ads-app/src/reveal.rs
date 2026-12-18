@@ -7,10 +7,12 @@ use std::sync::Arc;
 
 use ads_reveal::{
     ContextDisplayMode, DEFAULT_CONTEXT_RADIUS_CHARS, RevealContextOutcome, RevealContextRequest,
-    RevealContextService as CoreRevealContextService, SourceLocatorProvider, is_non_file_uri,
+    RevealContextService as CoreRevealContextService, SiblingFindingSpan, SourceLocatorProvider,
+    extract_leaf_and_byte_range, has_trailing_utf8_span, is_non_file_uri,
 };
 use ads_sink::FindingRecord;
 use ads_store::ScanStore;
+use ads_types::{FindingFlags, ObjectFlags};
 use ads_validate::CustomValidator;
 
 use crate::error::AppError;
@@ -29,6 +31,10 @@ pub struct RevealContextOptions<'a> {
     pub custom_validator: Option<&'a dyn CustomValidator>,
     /// Optional URI-agnostic source provider overriding workspace-registered providers.
     pub source_provider: Option<&'a dyn SourceLocatorProvider>,
+    /// Optional explicit override for whether the scan had external ML analyzers enabled.
+    /// When `None`, inferred from `ScanMeta.active_analyzers` (for scan reveals) or from
+    /// `finding.flags`, trailing `Utf8Span`, and `workspace.analyzer_backends()` (for direct reveals).
+    pub scan_had_analyzers: Option<bool>,
 }
 
 impl Default for RevealContextOptions<'_> {
@@ -38,6 +44,7 @@ impl Default for RevealContextOptions<'_> {
             context_radius_chars: DEFAULT_CONTEXT_RADIUS_CHARS,
             custom_validator: None,
             source_provider: None,
+            scan_had_analyzers: None,
         }
     }
 }
@@ -49,6 +56,7 @@ impl fmt::Debug for RevealContextOptions<'_> {
             .field("context_radius_chars", &self.context_radius_chars)
             .field("has_custom_validator", &self.custom_validator.is_some())
             .field("has_source_provider", &self.source_provider.is_some())
+            .field("scan_had_analyzers", &self.scan_had_analyzers)
             .finish()
     }
 }
@@ -79,8 +87,82 @@ impl<'a> RevealContextService<'a> {
         finding: &FindingRecord,
         options: &RevealContextOptions<'_>,
     ) -> Result<RevealContextOutcome, AppError> {
-        let (meta, summary) = self.load_object_meta_and_summary(scan_ulid, object_id)?;
-        self.reveal_scan_object_finding(&meta, &summary, finding, options)
+        let (meta, summary, all_findings) =
+            self.load_object_meta_summary_and_findings(scan_ulid, object_id)?;
+        self.reveal_scan_object_finding(&meta, &summary, &all_findings, finding, options)
+    }
+
+    /// Reveals and formats context for multiple `targets` belonging to `(scan_ulid, object_id)`
+    /// while loading `ScanMeta`, `ObjectScanSummary`, and the object's finding ledger once.
+    pub fn reveal_findings_in_scan(
+        &self,
+        scan_ulid: &str,
+        object_id: u64,
+        targets: &[&FindingRecord],
+        options: &RevealContextOptions<'_>,
+    ) -> Result<Vec<RevealContextOutcome>, AppError> {
+        let (meta, summary, all_findings) =
+            self.load_object_meta_summary_and_findings(scan_ulid, object_id)?;
+        let plan = self.workspace.plan();
+        let siblings = build_sibling_findings(&all_findings, &meta, &plan);
+        let ledger_truncated = summary
+            .object_flags
+            .contains(ObjectFlags::LOCATORS_TRUNCATED);
+        let is_non_file = is_non_file_uri(&summary.uri);
+        let parsed_path = if is_non_file {
+            None
+        } else {
+            Some(parse_file_uri_to_path(&summary.uri)?)
+        };
+        let file_path = parsed_path.as_deref().unwrap_or_else(|| Path::new(""));
+        let resolver = self.workspace.build_format_resolver();
+        let service =
+            CoreRevealContextService::new(Arc::clone(&plan)).with_resolver(Box::new(resolver));
+        let effective_validator = options.custom_validator.or_else(|| {
+            self.workspace
+                .custom_validator()
+                .map(|v| &**v as &dyn CustomValidator)
+        });
+        let effective_provider = options
+            .source_provider
+            .or_else(|| self.workspace.composite_source_provider());
+
+        let mut outcomes = Vec::with_capacity(targets.len());
+        for &finding in targets {
+            let detector_key = resolve_detector_key(
+                &finding.detector_key,
+                finding.detector_id,
+                &meta.detector_manifest,
+                &plan,
+            );
+            let scan_had_analyzers = options.scan_had_analyzers.unwrap_or_else(|| {
+                !meta.active_analyzers.is_empty()
+                    || finding.flags.contains(FindingFlags::EXTERNAL_ANALYZER)
+                    || has_trailing_utf8_span(&finding.locator)
+            });
+            let req = RevealContextRequest {
+                file_path,
+                source_uri: Some(summary.uri.as_str()),
+                locator: &finding.locator,
+                detector_key,
+                key_id: meta.key_id,
+                expected_value_hmac: finding.value_hmac,
+                finding_flags: finding.flags,
+                encoding: summary.encoding.clone(),
+                mode: options.mode,
+                context_radius_chars: options.context_radius_chars,
+                custom_validator: effective_validator,
+                sibling_findings: &siblings,
+                scan_had_analyzers,
+                ledger_unavailable_or_truncated: ledger_truncated,
+            };
+            outcomes.push(service.reveal_context_with_provider(
+                &req,
+                self.workspace.key_registry(),
+                effective_provider,
+            ));
+        }
+        Ok(outcomes)
     }
 
     /// Reveals the `finding_index`-th finding of `(scan_ulid, object_id)`.
@@ -91,16 +173,8 @@ impl<'a> RevealContextService<'a> {
         finding_index: usize,
         options: &RevealContextOptions<'_>,
     ) -> Result<RevealContextOutcome, AppError> {
-        let scan_dir = self.workspace.scan_dir(scan_ulid)?;
-        let store = ScanStore::open_readonly(&scan_dir)?;
-        let meta = store.meta();
-        let summary = store
-            .object_summary(object_id)
-            .ok_or_else(|| AppError::ObjectNotFound {
-                scan_ulid: scan_ulid.to_owned(),
-                object_id,
-            })?;
-        let findings = store.read_object_findings(object_id)?;
+        let (meta, summary, findings) =
+            self.load_object_meta_summary_and_findings(scan_ulid, object_id)?;
         let finding = findings.get(finding_index).ok_or_else(|| {
             AppError::InvalidInput(format!(
                 "finding index {finding_index} out of bounds (object {object_id} has {} findings)",
@@ -108,7 +182,7 @@ impl<'a> RevealContextService<'a> {
             ))
         })?;
 
-        self.reveal_scan_object_finding(&meta, &summary, finding, options)
+        self.reveal_scan_object_finding(&meta, &summary, &findings, finding, options)
     }
 
     /// Reveals and formats context for `finding` against an explicit `file_path`, `key_id`, and `encoding`.
@@ -126,6 +200,7 @@ impl<'a> RevealContextService<'a> {
         if detector_key.is_empty() {
             return Ok(RevealContextOutcome::DetectorNotFound);
         }
+        let scan_had_analyzers = self.infer_direct_scan_had_analyzers(finding, options);
 
         Ok(self.execute_reveal_request(
             &plan,
@@ -135,6 +210,9 @@ impl<'a> RevealContextService<'a> {
             detector_key,
             key_id,
             encoding,
+            &[],
+            scan_had_analyzers,
+            true,
             options,
         ))
     }
@@ -157,6 +235,7 @@ impl<'a> RevealContextService<'a> {
         if detector_key.is_empty() {
             return Ok(RevealContextOutcome::DetectorNotFound);
         }
+        let scan_had_analyzers = self.infer_direct_scan_had_analyzers(finding, options);
 
         if is_non_file_uri(source_uri) {
             return Ok(self.execute_reveal_request(
@@ -167,6 +246,9 @@ impl<'a> RevealContextService<'a> {
                 detector_key,
                 key_id,
                 encoding,
+                &[],
+                scan_had_analyzers,
+                true,
                 options,
             ));
         }
@@ -180,15 +262,37 @@ impl<'a> RevealContextService<'a> {
             detector_key,
             key_id,
             encoding,
+            &[],
+            scan_had_analyzers,
+            true,
             options,
         ))
     }
 
-    fn load_object_meta_and_summary(
+    fn infer_direct_scan_had_analyzers(
+        self,
+        finding: &FindingRecord,
+        options: &RevealContextOptions<'_>,
+    ) -> bool {
+        options.scan_had_analyzers.unwrap_or_else(|| {
+            finding.flags.contains(FindingFlags::EXTERNAL_ANALYZER)
+                || has_trailing_utf8_span(&finding.locator)
+                || !self.workspace.analyzer_backends().is_empty()
+        })
+    }
+
+    fn load_object_meta_summary_and_findings(
         self,
         scan_ulid: &str,
         object_id: u64,
-    ) -> Result<(ads_store::ScanMeta, ads_sink::ObjectScanSummary), AppError> {
+    ) -> Result<
+        (
+            ads_store::ScanMeta,
+            ads_sink::ObjectScanSummary,
+            Vec<FindingRecord>,
+        ),
+        AppError,
+    > {
         let scan_dir = self.workspace.scan_dir(scan_ulid)?;
         let store = ScanStore::open_readonly(&scan_dir)?;
         let meta = store.meta();
@@ -198,13 +302,15 @@ impl<'a> RevealContextService<'a> {
                 scan_ulid: scan_ulid.to_owned(),
                 object_id,
             })?;
-        Ok((meta, summary))
+        let findings = store.read_object_findings(object_id)?;
+        Ok((meta, summary, findings))
     }
 
     fn reveal_scan_object_finding(
         self,
         meta: &ads_store::ScanMeta,
         summary: &ads_sink::ObjectScanSummary,
+        all_findings: &[FindingRecord],
         finding: &FindingRecord,
         options: &RevealContextOptions<'_>,
     ) -> Result<RevealContextOutcome, AppError> {
@@ -215,6 +321,15 @@ impl<'a> RevealContextService<'a> {
             &meta.detector_manifest,
             &plan,
         );
+        let siblings = build_sibling_findings(all_findings, meta, &plan);
+        let scan_had_analyzers = options.scan_had_analyzers.unwrap_or_else(|| {
+            !meta.active_analyzers.is_empty()
+                || finding.flags.contains(FindingFlags::EXTERNAL_ANALYZER)
+                || has_trailing_utf8_span(&finding.locator)
+        });
+        let ledger_truncated = summary
+            .object_flags
+            .contains(ObjectFlags::LOCATORS_TRUNCATED);
 
         if is_non_file_uri(&summary.uri) {
             return Ok(self.execute_reveal_request(
@@ -225,6 +340,9 @@ impl<'a> RevealContextService<'a> {
                 detector_key,
                 meta.key_id,
                 summary.encoding.clone(),
+                &siblings,
+                scan_had_analyzers,
+                ledger_truncated,
                 options,
             ));
         }
@@ -238,6 +356,9 @@ impl<'a> RevealContextService<'a> {
             detector_key,
             meta.key_id,
             summary.encoding.clone(),
+            &siblings,
+            scan_had_analyzers,
+            ledger_truncated,
             options,
         ))
     }
@@ -252,6 +373,9 @@ impl<'a> RevealContextService<'a> {
         detector_key: &str,
         key_id: [u8; 32],
         encoding: Option<String>,
+        sibling_findings: &[SiblingFindingSpan],
+        scan_had_analyzers: bool,
+        ledger_unavailable_or_truncated: bool,
         options: &RevealContextOptions<'_>,
     ) -> RevealContextOutcome {
         let resolver = self.workspace.build_format_resolver();
@@ -272,10 +396,14 @@ impl<'a> RevealContextService<'a> {
             detector_key,
             key_id,
             expected_value_hmac: finding.value_hmac,
+            finding_flags: finding.flags,
             encoding,
             mode: options.mode,
             context_radius_chars: options.context_radius_chars,
             custom_validator: effective_validator,
+            sibling_findings,
+            scan_had_analyzers,
+            ledger_unavailable_or_truncated,
         };
         service.reveal_context_with_provider(
             &req,
@@ -283,4 +411,41 @@ impl<'a> RevealContextService<'a> {
             effective_provider,
         )
     }
+}
+
+fn build_sibling_findings(
+    all_findings: &[FindingRecord],
+    meta: &ads_store::ScanMeta,
+    plan: &ads_detect::DetectionPlan,
+) -> Vec<SiblingFindingSpan> {
+    let mut siblings = Vec::with_capacity(all_findings.len());
+    for finding in all_findings {
+        let (leaf_segments, Some(byte_range)) =
+            extract_leaf_and_byte_range(&finding.locator.segments)
+        else {
+            continue;
+        };
+        let detector_key = resolve_detector_key(
+            &finding.detector_key,
+            finding.detector_id,
+            &meta.detector_manifest,
+            plan,
+        );
+        let mask_default = plan
+            .find_detector(detector_key)
+            .and_then(|det_id| {
+                plan.detector(det_id)
+                    .map(|d| d.detector.mask_default)
+                    .or_else(|| plan.user_signature(det_id).map(|s| s.mask_default))
+                    .or_else(|| plan.user_regex(det_id).map(|r| r.rule.mask_default))
+            })
+            .unwrap_or_default();
+        siblings.push(SiblingFindingSpan {
+            detector_key: detector_key.to_owned(),
+            leaf_segments,
+            byte_range,
+            mask_default,
+        });
+    }
+    siblings
 }

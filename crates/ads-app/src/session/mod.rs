@@ -31,7 +31,10 @@ use ads_validate::CustomValidator;
 use crossbeam_channel::{Receiver, Sender, bounded};
 
 use crate::error::AppError;
-use crate::fingerprint::detector_manifest_from_plan;
+use crate::fingerprint::{
+    collect_active_analyzer_fingerprint_meta, compute_profile_plan_fingerprint_with_analyzers,
+    detector_manifest_from_plan,
+};
 use crate::workspace::Workspace;
 
 use events::{EVENT_CHANNEL_CAPACITY, EventSubscribers, ObserverArgs, run_event_observer};
@@ -299,7 +302,29 @@ pub fn start_scan(
     )?;
     let plan = Arc::clone(&plan_state.plan);
     let profile = &plan_state.profile;
-    let plan_fingerprint = plan_state.plan_fingerprint;
+    let overrides = RuntimeScanOverrides::resolve(
+        workspace,
+        options.analyzer_backends.take(),
+        options.custom_validator.take(),
+        options.extractor_registry.take(),
+        options.attempt_observer.take(),
+    );
+    let active_analyzer_fp = collect_active_analyzer_fingerprint_meta(&overrides.analyzer_backends);
+    let active_analyzers_store: Vec<ads_store::ActiveAnalyzerMeta> = active_analyzer_fp
+        .iter()
+        .map(|meta| ads_store::ActiveAnalyzerMeta {
+            plugin_id: meta.plugin_id.clone(),
+            version: meta.version.clone(),
+            config_sha256: meta.config_sha256.clone(),
+            companion_digest_sha256: meta.companion_digest_sha256.clone(),
+        })
+        .collect();
+    let plan_fingerprint = compute_profile_plan_fingerprint_with_analyzers(
+        &plan,
+        &plan_state.plan_options,
+        profile,
+        &active_analyzer_fp,
+    );
 
     let (memory_profile, governor) =
         build_governor(workspace, options.memory_profile, options.anti_bomb_limits);
@@ -335,6 +360,7 @@ pub fn start_scan(
             targets: target_labels.clone(),
             job_id: options.job_id.clone(),
             trigger: options.trigger.clone(),
+            active_analyzers: active_analyzers_store,
         },
     )?;
 
@@ -357,13 +383,6 @@ pub fn start_scan(
         )?;
     }
 
-    let overrides = RuntimeScanOverrides::resolve(
-        workspace,
-        options.analyzer_backends,
-        options.custom_validator,
-        options.extractor_registry,
-        options.attempt_observer,
-    );
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let pause_flag = Arc::new(AtomicBool::new(false));
     let (pipeline_config, extractor_registry) = build_pipeline_config(
@@ -410,6 +429,7 @@ pub fn start_scan(
 /// Memory sizing uses `options.memory_profile` when explicitly provided, otherwise falling back
 /// to the current host's `workspace.config().memory_profile` (never a stale host snapshot from
 /// `scan_spec.json`).
+#[allow(clippy::too_many_lines)]
 pub fn resume_scan(
     workspace: &Workspace,
     scan_ulid: &str,
@@ -427,9 +447,23 @@ pub fn resume_scan(
     )?;
     let plan = Arc::clone(&plan_state.plan);
     let profile = &plan_state.profile;
+    let overrides = RuntimeScanOverrides::resolve(
+        workspace,
+        options.analyzer_backends.take(),
+        options.custom_validator.take(),
+        options.extractor_registry.take(),
+        options.attempt_observer.take(),
+    );
+    let active_analyzer_fp = collect_active_analyzer_fingerprint_meta(&overrides.analyzer_backends);
+    let effective_plan_fingerprint = compute_profile_plan_fingerprint_with_analyzers(
+        &plan,
+        &plan_state.plan_options,
+        profile,
+        &active_analyzer_fp,
+    );
 
     let pre_meta = ads_store::ScanMeta::read(&scan_dir)?;
-    if pre_meta.plan_fingerprint != plan_state.plan_fingerprint {
+    if pre_meta.plan_fingerprint != effective_plan_fingerprint {
         return Err(AppError::InvalidInput(format!(
             "cannot resume scan '{scan_ulid}': workspace plan fingerprint changed since pause"
         )));
@@ -478,13 +512,6 @@ pub fn resume_scan(
     let (context_radius, object_stall_timeout) =
         resolve_resume_runtime_overrides(&options, scan_spec.as_ref(), profile);
 
-    let overrides = RuntimeScanOverrides::resolve(
-        workspace,
-        options.analyzer_backends.take(),
-        options.custom_validator.take(),
-        options.extractor_registry.take(),
-        options.attempt_observer.take(),
-    );
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let pause_flag = Arc::new(AtomicBool::new(false));
     let (pipeline_config, extractor_registry) = build_pipeline_config(
@@ -1056,6 +1083,7 @@ mod tests {
             targets: Vec::new(),
             job_id: None,
             trigger: ads_sink::ScanTrigger::default(),
+            active_analyzers: Vec::new(),
         }
     }
 

@@ -13,7 +13,9 @@ use ads_engine_rust::{
 use ads_mask::MaskConfig;
 use ads_pack::{Detector, Pack, RecognizerSpec, ResolvedCatalog, ScoringConfig};
 use ads_pattern::{BoundaryRule, BoundarySpec, LinearPattern, PatternSpec};
-use ads_types::{Hmac256, Locator, LocatorSegment, NORMALIZER_VERSION_V1, Normalizer, Severity};
+use ads_types::{
+    FindingFlags, Hmac256, Locator, LocatorSegment, NORMALIZER_VERSION_V1, Normalizer, Severity,
+};
 use ads_validate::{
     CustomValidator, DictionaryProvider, InMemoryDictionaryProvider, Verdict, validate_chain,
 };
@@ -24,6 +26,9 @@ use crate::key::LedgerMasterKey;
 
 /// Default core window size in bytes for streaming `LOCATORS_TRUNCATED` passes (`64 KiB`).
 pub const DEFAULT_STREAMING_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Maximum span byte length accepted for offline `EXTERNAL_ANALYZER` / `Utf8Span` verification (`4096 B`).
+pub const EXTERNAL_ANALYZER_MAX_SPAN_BYTES: usize = 4096;
 
 /// Result of live 4-step span verification against current file bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -38,6 +43,9 @@ pub enum SpanVerifyStatus {
     ValueChanged,
     /// Verification passed pattern, boundary, and `value_hmac`, but a `CustomValidator` returned `Verdict::Unknown`.
     UnverifiedPluginError,
+    /// External-analyzer finding cannot be verified offline (missing exact span, `LOCATORS_TRUNCATED`,
+    /// out-of-bounds offset, or invalid UTF-8 boundary).
+    Unverifiable,
 }
 
 /// Marker error indicating a detector uses `pcre2` and has no linear L0 matcher.
@@ -121,6 +129,7 @@ impl UserRegexSpec {
                 external_llr_weight: 1.0,
             },
             mask_default: self.mask_default,
+            external: None,
         }
     }
 }
@@ -330,6 +339,86 @@ pub fn extract_flat_file_range(locator: &Locator) -> Option<(u64, u64)> {
     }
 }
 
+/// Returns the `(start, end)` byte range if `segments` ends with [`LocatorSegment::Utf8Span`].
+#[must_use]
+pub fn trailing_utf8_span(segments: &[LocatorSegment]) -> Option<(u64, u64)> {
+    match segments.last() {
+        Some(LocatorSegment::Utf8Span { start, end }) => Some((*start, *end)),
+        _ => None,
+    }
+}
+
+/// Returns `true` if `locator` ends with [`LocatorSegment::Utf8Span`].
+#[must_use]
+pub fn has_trailing_utf8_span(locator: &Locator) -> bool {
+    trailing_utf8_span(&locator.segments).is_some()
+}
+
+/// Splits off a trailing [`LocatorSegment::Utf8Span`] from `segments`, returning
+/// `(parent_segments, Some((start, end)))` if present, or `(segments, None)` otherwise.
+#[must_use]
+pub fn strip_trailing_utf8_span(
+    segments: &[LocatorSegment],
+) -> (&[LocatorSegment], Option<(u64, u64)>) {
+    match segments.last() {
+        Some(LocatorSegment::Utf8Span { start, end }) => {
+            (&segments[..segments.len() - 1], Some((*start, *end)))
+        }
+        _ => (segments, None),
+    }
+}
+
+/// Returns `true` when offline external-analyzer verification mode applies (either
+/// [`FindingFlags::EXTERNAL_ANALYZER`] is set or `locator` carries a trailing `Utf8Span`).
+#[must_use]
+pub fn is_external_analyzer_locator(flags: FindingFlags, locator: &Locator) -> bool {
+    is_external_analyzer_segments(flags, &locator.segments)
+}
+
+/// Returns `true` when offline external-analyzer verification mode applies for `(flags, segments)`.
+#[must_use]
+pub fn is_external_analyzer_segments(flags: FindingFlags, segments: &[LocatorSegment]) -> bool {
+    flags.contains(FindingFlags::EXTERNAL_ANALYZER) || trailing_utf8_span(segments).is_some()
+}
+
+/// Normalizes `segments` into `(leaf_segments, exact_byte_range)` for ledger projection in
+/// `MaskAllFindings`.
+#[must_use]
+pub fn extract_leaf_and_byte_range(
+    segments: &[LocatorSegment],
+) -> (Vec<LocatorSegment>, Option<(u64, u64)>) {
+    let normalize_db_record = |prefix: &[LocatorSegment]| -> Vec<LocatorSegment> {
+        let mut out = prefix.to_vec();
+        if let Some(LocatorSegment::DbRecord { byte_range, .. }) = out.last_mut() {
+            *byte_range = None;
+        }
+        out
+    };
+
+    if let Some(LocatorSegment::Utf8Span { start, end }) = segments.last() {
+        let prefix = &segments[..segments.len() - 1];
+        return (normalize_db_record(prefix), Some((*start, *end)));
+    }
+
+    if let Some(LocatorSegment::FileByteRange { start, end }) = segments.last() {
+        let prefix = &segments[..segments.len() - 1];
+        if matches!(
+            prefix.last(),
+            Some(LocatorSegment::SpreadsheetCell { sheet, .. }) if sheet == "csv"
+        ) || matches!(prefix.last(), Some(LocatorSegment::JsonPath { .. }))
+        {
+            return (segments.to_vec(), None);
+        }
+        return (prefix.to_vec(), Some((*start, *end)));
+    }
+
+    if let Some(LocatorSegment::DbRecord { byte_range, .. }) = segments.last() {
+        return (normalize_db_record(segments), *byte_range);
+    }
+
+    (segments.to_vec(), None)
+}
+
 const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
 const UTF16LE_BOM: [u8; 2] = [0xFF, 0xFE];
 const UTF16BE_BOM: [u8; 2] = [0xFE, 0xFF];
@@ -521,6 +610,17 @@ pub(crate) enum WindowVerifyError {
     Io(io::Error),
 }
 
+pub(crate) fn effective_max_match_bytes(
+    rule: ResolvedCatalogRule<'_>,
+    is_external_analyzer: bool,
+) -> Result<usize, WindowVerifyError> {
+    if is_external_analyzer {
+        Ok(EXTERNAL_ANALYZER_MAX_SPAN_BYTES)
+    } else {
+        rule_max_match_bytes(rule)
+    }
+}
+
 pub(crate) fn rule_max_match_bytes(
     rule: ResolvedCatalogRule<'_>,
 ) -> Result<usize, WindowVerifyError> {
@@ -568,18 +668,24 @@ pub(crate) fn verify_decoded_window_slice(
     raw_end: u64,
     codec: TextCodec,
     rule: ResolvedCatalogRule<'_>,
+    is_external_analyzer: bool,
     custom_validator: Option<&dyn CustomValidator>,
     master_key: &LedgerMasterKey,
     expected_value_hmac: Hmac256,
 ) -> Result<(Zeroizing<String>, SpanVerifyStatus), WindowVerifyError> {
+    let invalid_status = if is_external_analyzer {
+        SpanVerifyStatus::Unverifiable
+    } else {
+        SpanVerifyStatus::NotAMatch
+    };
     let Ok(rel_start) = usize::try_from(raw_start - window_start) else {
-        return Ok((Zeroizing::new(String::new()), SpanVerifyStatus::NotAMatch));
+        return Ok((Zeroizing::new(String::new()), invalid_status));
     };
     let Ok(rel_end) = usize::try_from(raw_end - window_start) else {
-        return Ok((Zeroizing::new(String::new()), SpanVerifyStatus::NotAMatch));
+        return Ok((Zeroizing::new(String::new()), invalid_status));
     };
     if rel_start > rel_end || rel_end > window_bytes.len() {
-        return Ok((Zeroizing::new(String::new()), SpanVerifyStatus::NotAMatch));
+        return Ok((Zeroizing::new(String::new()), invalid_status));
     }
 
     if codec == TextCodec::Utf8 {
@@ -603,6 +709,7 @@ pub(crate) fn verify_decoded_window_slice(
         let status = verify_live_rule_span_window(
             &window,
             rule,
+            is_external_analyzer,
             custom_validator,
             master_key,
             expected_value_hmac,
@@ -648,6 +755,7 @@ pub(crate) fn verify_decoded_window_slice(
     let status = verify_live_rule_span_window(
         &window,
         rule,
+        is_external_analyzer,
         custom_validator,
         master_key,
         expected_value_hmac,
@@ -665,11 +773,17 @@ pub(crate) fn verify_file_span_window(
     raw_end: u64,
     codec: TextCodec,
     rule: ResolvedCatalogRule<'_>,
+    is_external_analyzer: bool,
     custom_validator: Option<&dyn CustomValidator>,
     master_key: &LedgerMasterKey,
     expected_value_hmac: Hmac256,
 ) -> Result<(Zeroizing<String>, SpanVerifyStatus), WindowVerifyError> {
-    let max_match_bytes = rule_max_match_bytes(rule)?;
+    let invalid_status = if is_external_analyzer {
+        SpanVerifyStatus::Unverifiable
+    } else {
+        SpanVerifyStatus::NotAMatch
+    };
+    let max_match_bytes = effective_max_match_bytes(rule, is_external_analyzer)?;
     let max_raw_span_bytes = if codec.is_utf16() {
         max_match_bytes.saturating_mul(2)
     } else {
@@ -677,19 +791,19 @@ pub(crate) fn verify_file_span_window(
     };
 
     if raw_start > raw_end || raw_end > file_len {
-        return Ok((Zeroizing::new(String::new()), SpanVerifyStatus::NotAMatch));
+        return Ok((Zeroizing::new(String::new()), invalid_status));
     }
 
     let span_len = raw_end - raw_start;
     if span_len > max_raw_span_bytes as u64 {
         // Beyond max_match_bytes, anchored L0/signature match is impossible; avoid allocating large
         // buffers for bogus or oversized locators.
-        return Ok((Zeroizing::new(String::new()), SpanVerifyStatus::NotAMatch));
+        return Ok((Zeroizing::new(String::new()), invalid_status));
     }
 
     let (window_start, window_end) = compute_window_bounds(file_len, raw_start, raw_end, codec);
     let Ok(window_len) = usize::try_from(window_end - window_start) else {
-        return Ok((Zeroizing::new(String::new()), SpanVerifyStatus::NotAMatch));
+        return Ok((Zeroizing::new(String::new()), invalid_status));
     };
 
     file.seek(SeekFrom::Start(window_start))
@@ -709,6 +823,7 @@ pub(crate) fn verify_file_span_window(
         raw_end,
         codec,
         rule,
+        is_external_analyzer,
         custom_validator,
         master_key,
         expected_value_hmac,
@@ -722,12 +837,18 @@ pub(crate) fn verify_bytes_span_window(
     raw_end: u64,
     codec: TextCodec,
     rule: ResolvedCatalogRule<'_>,
+    is_external_analyzer: bool,
     custom_validator: Option<&dyn CustomValidator>,
     master_key: &LedgerMasterKey,
     expected_value_hmac: Hmac256,
 ) -> Result<(Zeroizing<String>, SpanVerifyStatus), WindowVerifyError> {
+    let invalid_status = if is_external_analyzer {
+        SpanVerifyStatus::Unverifiable
+    } else {
+        SpanVerifyStatus::NotAMatch
+    };
     let file_len = file_bytes.len() as u64;
-    let max_match_bytes = rule_max_match_bytes(rule)?;
+    let max_match_bytes = effective_max_match_bytes(rule, is_external_analyzer)?;
     let max_raw_span_bytes = if codec.is_utf16() {
         max_match_bytes.saturating_mul(2)
     } else {
@@ -735,18 +856,18 @@ pub(crate) fn verify_bytes_span_window(
     };
 
     if raw_start > raw_end || raw_end > file_len {
-        return Ok((Zeroizing::new(String::new()), SpanVerifyStatus::NotAMatch));
+        return Ok((Zeroizing::new(String::new()), invalid_status));
     }
     if (raw_end - raw_start) > max_raw_span_bytes as u64 {
-        return Ok((Zeroizing::new(String::new()), SpanVerifyStatus::NotAMatch));
+        return Ok((Zeroizing::new(String::new()), invalid_status));
     }
 
     let (window_start, window_end) = compute_window_bounds(file_len, raw_start, raw_end, codec);
     let Ok(ws) = usize::try_from(window_start) else {
-        return Ok((Zeroizing::new(String::new()), SpanVerifyStatus::NotAMatch));
+        return Ok((Zeroizing::new(String::new()), invalid_status));
     };
     let Ok(we) = usize::try_from(window_end) else {
-        return Ok((Zeroizing::new(String::new()), SpanVerifyStatus::NotAMatch));
+        return Ok((Zeroizing::new(String::new()), invalid_status));
     };
 
     verify_decoded_window_slice(
@@ -758,6 +879,7 @@ pub(crate) fn verify_bytes_span_window(
         raw_end,
         codec,
         rule,
+        is_external_analyzer,
         custom_validator,
         master_key,
         expected_value_hmac,
@@ -771,11 +893,17 @@ pub(crate) fn verify_slice_span_window(
     raw_end: u64,
     codec: TextCodec,
     rule: ResolvedCatalogRule<'_>,
+    is_external_analyzer: bool,
     custom_validator: Option<&dyn CustomValidator>,
     master_key: &LedgerMasterKey,
     expected_value_hmac: Hmac256,
 ) -> Result<(Zeroizing<String>, SpanVerifyStatus), WindowVerifyError> {
-    let max_match_bytes = rule_max_match_bytes(rule)?;
+    let invalid_status = if is_external_analyzer {
+        SpanVerifyStatus::Unverifiable
+    } else {
+        SpanVerifyStatus::NotAMatch
+    };
+    let max_match_bytes = effective_max_match_bytes(rule, is_external_analyzer)?;
     let max_raw_span_bytes = if codec.is_utf16() {
         max_match_bytes.saturating_mul(2)
     } else {
@@ -791,7 +919,7 @@ pub(crate) fn verify_slice_span_window(
         || raw_end > window_end
         || (raw_end - raw_start) > max_raw_span_bytes as u64
     {
-        return Ok((Zeroizing::new(String::new()), SpanVerifyStatus::NotAMatch));
+        return Ok((Zeroizing::new(String::new()), invalid_status));
     }
 
     let (bound_start, bound_end) = compute_window_bounds(total_len, raw_start, raw_end, codec);
@@ -807,10 +935,10 @@ pub(crate) fn verify_slice_span_window(
     }
 
     let Ok(slice_start) = usize::try_from(local_start - window_start) else {
-        return Ok((Zeroizing::new(String::new()), SpanVerifyStatus::NotAMatch));
+        return Ok((Zeroizing::new(String::new()), invalid_status));
     };
     let Ok(slice_end) = usize::try_from(local_end - window_start) else {
-        return Ok((Zeroizing::new(String::new()), SpanVerifyStatus::NotAMatch));
+        return Ok((Zeroizing::new(String::new()), invalid_status));
     };
 
     verify_decoded_window_slice(
@@ -822,6 +950,7 @@ pub(crate) fn verify_slice_span_window(
         raw_end,
         codec,
         rule,
+        is_external_analyzer,
         custom_validator,
         master_key,
         expected_value_hmac,
@@ -850,6 +979,32 @@ pub fn verify_live_span(
     master_key: &LedgerMasterKey,
     expected_value_hmac: Hmac256,
 ) -> Result<SpanVerifyStatus, UnsupportedDetectorError> {
+    verify_live_span_with_flags(
+        file_bytes,
+        span,
+        detector,
+        FindingFlags::EMPTY,
+        dictionaries,
+        custom_validator,
+        master_key,
+        expected_value_hmac,
+    )
+}
+
+/// Executes live span verification on `file_bytes[span]` honoring `finding_flags`
+/// (when [`FindingFlags::EXTERNAL_ANALYZER`] is set, runs 100% offline verification using
+/// `BoundaryRule` + `external.standalone_validators` + `value_hmac` without `is_anchored_match`).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_live_span_with_flags(
+    file_bytes: &[u8],
+    span: Range<usize>,
+    detector: &Detector,
+    finding_flags: FindingFlags,
+    dictionaries: Option<&dyn DictionaryProvider>,
+    custom_validator: Option<&dyn CustomValidator>,
+    master_key: &LedgerMasterKey,
+    expected_value_hmac: Hmac256,
+) -> Result<SpanVerifyStatus, UnsupportedDetectorError> {
     verify_live_rule_span(
         file_bytes,
         span,
@@ -857,6 +1012,7 @@ pub fn verify_live_span(
             detector,
             dictionaries,
         },
+        finding_flags.contains(FindingFlags::EXTERNAL_ANALYZER),
         custom_validator,
         master_key,
         expected_value_hmac,
@@ -867,6 +1023,7 @@ pub(crate) fn verify_live_rule_span(
     file_bytes: &[u8],
     span: Range<usize>,
     rule: ResolvedCatalogRule<'_>,
+    is_external_analyzer: bool,
     custom_validator: Option<&dyn CustomValidator>,
     master_key: &LedgerMasterKey,
     expected_value_hmac: Hmac256,
@@ -880,6 +1037,7 @@ pub(crate) fn verify_live_rule_span(
     verify_live_rule_span_window(
         &window,
         rule,
+        is_external_analyzer,
         custom_validator,
         master_key,
         expected_value_hmac,
@@ -889,6 +1047,7 @@ pub(crate) fn verify_live_rule_span(
 pub(crate) fn verify_live_rule_span_window(
     window: &ByteWindowSlice<'_>,
     rule: ResolvedCatalogRule<'_>,
+    is_external_analyzer: bool,
     custom_validator: Option<&dyn CustomValidator>,
     master_key: &LedgerMasterKey,
     expected_value_hmac: Hmac256,
@@ -900,6 +1059,7 @@ pub(crate) fn verify_live_rule_span_window(
         } => verify_live_span_window(
             window,
             detector,
+            is_external_analyzer,
             dictionaries,
             custom_validator,
             master_key,
@@ -1003,16 +1163,63 @@ fn verify_live_user_regex_window(
 pub(crate) fn verify_live_span_window(
     window: &ByteWindowSlice<'_>,
     detector: &Detector,
+    is_external_analyzer: bool,
     dictionaries: Option<&dyn DictionaryProvider>,
     custom_validator: Option<&dyn CustomValidator>,
     master_key: &LedgerMasterKey,
     expected_value_hmac: Hmac256,
 ) -> Result<SpanVerifyStatus, UnsupportedDetectorError> {
+    let (start, end) = (window.span.start, window.span.end);
+    if is_external_analyzer {
+        if start >= end
+            || end > window.bytes.len()
+            || (end - start) > EXTERNAL_ANALYZER_MAX_SPAN_BYTES
+        {
+            return Ok(SpanVerifyStatus::Unverifiable);
+        }
+        let Ok(span_str) = std::str::from_utf8(&window.bytes[start..end]) else {
+            return Ok(SpanVerifyStatus::Unverifiable);
+        };
+        if !check_window_boundaries(&detector.boundary, window) {
+            return Ok(SpanVerifyStatus::BoundaryBroken);
+        }
+        let normalized = detector.normalizer.normalize(span_str);
+        let standalone_validators = detector
+            .external
+            .as_ref()
+            .map_or(&[][..], |ext| ext.standalone_validators.as_slice());
+        let mut validator_unknown = false;
+        if !standalone_validators.is_empty() {
+            let validation = validate_chain(
+                standalone_validators,
+                &detector.key,
+                normalized.as_bytes(),
+                dictionaries,
+                custom_validator,
+            );
+            if validation.verdict == Verdict::Fail {
+                return Ok(SpanVerifyStatus::NotAMatch);
+            }
+            validator_unknown = validation.verdict == Verdict::Unknown;
+        }
+        let actual_hmac = master_key.compute_value_hmac(
+            &detector.key,
+            detector.normalizer_version,
+            normalized.as_bytes(),
+        );
+        if actual_hmac != expected_value_hmac {
+            return Ok(SpanVerifyStatus::ValueChanged);
+        }
+        if validator_unknown {
+            return Ok(SpanVerifyStatus::UnverifiedPluginError);
+        }
+        return Ok(SpanVerifyStatus::Verified);
+    }
+
     let Some(linear) = detector.pattern.as_linear() else {
         return Err(UnsupportedDetectorError);
     };
 
-    let (start, end) = (window.span.start, window.span.end);
     if start > end || end > window.bytes.len() {
         return Ok(SpanVerifyStatus::NotAMatch);
     }

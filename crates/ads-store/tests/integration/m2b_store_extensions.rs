@@ -68,6 +68,7 @@ fn make_config(untrusted_packs_allowed: bool, untrusted_pack_ids: Vec<String>) -
         targets: Vec::new(),
         job_id: None,
         trigger: ScanTrigger::default(),
+        active_analyzers: Vec::new(),
     }
 }
 
@@ -1239,4 +1240,103 @@ fn store_preserves_skipped_by_reason_across_pause_resume_and_lazy_readonly() {
         legacy_summary.skipped_by_reason,
         finalized.skipped_by_reason
     );
+}
+
+#[test]
+fn m3b_external_analyzer_utf8_span_and_active_analyzers_roundtrip() {
+    use ads_store::ActiveAnalyzerMeta;
+    use ads_types::LocatorSegment;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let analyzer_meta = ActiveAnalyzerMeta {
+        plugin_id: String::from("org.angryscan.onnx_ner"),
+        version: String::from("0.1.0"),
+        config_sha256: "a".repeat(64),
+        companion_digest_sha256: "b".repeat(64),
+    };
+    let mut cfg = make_config(false, Vec::new());
+    cfg.active_analyzers = vec![analyzer_meta.clone()];
+
+    let store = ScanStore::create(tmp.path(), cfg, make_governor()).expect("create store");
+    let scan_dir = store.scan_dir().to_path_buf();
+    assert_eq!(store.meta().active_analyzers, vec![analyzer_meta.clone()]);
+
+    let mut finding = make_finding(1, 0, 1);
+    finding.flags = FindingFlags::EXTERNAL_ANALYZER;
+    finding.locator = Locator::new(
+        "file:///data/sample.csv",
+        vec![
+            LocatorSegment::SpreadsheetCell {
+                sheet: String::from("csv"),
+                row: 2,
+                col: 1,
+            },
+            LocatorSegment::FileByteRange { start: 10, end: 50 },
+            LocatorSegment::Utf8Span { start: 12, end: 34 },
+        ],
+    );
+
+    let mut summary = ObjectScanSummary::new(
+        1,
+        String::from("file:///data/sample.csv"),
+        ObjectStatus::Affected,
+    );
+    summary.occurrence_count = 1;
+    summary.distinct_value_count = 1;
+    summary.detector_ids = vec![DetectorId(0)];
+    summary.max_severity = Some(Severity::High);
+    summary.source_fingerprint = Some(make_fp(1));
+
+    let mut writer = store.open_worker_writer(0).expect("open worker");
+    writer
+        .emit_batch(FindingBatch::new(
+            vec![finding.clone()],
+            vec![summary],
+            Vec::new(),
+        ))
+        .expect("emit batch");
+    writer.flush().expect("flush");
+    drop(writer);
+
+    store.finalize().expect("finalize");
+    drop(store);
+
+    let ro = ScanStore::open_readonly(&scan_dir).expect("open_readonly");
+    assert_eq!(ro.meta().active_analyzers, vec![analyzer_meta]);
+    let restored = ro.read_object_findings(1).expect("read_object_findings");
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].flags, FindingFlags::EXTERNAL_ANALYZER);
+    assert_eq!(restored[0].locator, finding.locator);
+
+    // Legacy M3a meta.json without `active_analyzers` deserializes cleanly.
+    let mut legacy_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(scan_dir.join("meta.json")).expect("read raw meta"))
+            .expect("parse json");
+    let obj = legacy_json.as_object_mut().expect("json object");
+    assert!(obj.remove("active_analyzers").is_some());
+    let legacy_meta: ScanMeta =
+        serde_json::from_value(legacy_json).expect("deserialize legacy M3a ScanMeta");
+    assert_eq!(
+        legacy_meta.active_analyzers,
+        Vec::<ActiveAnalyzerMeta>::new()
+    );
+
+    // Empty `active_analyzers` is omitted on serialization (`skip_serializing_if`).
+    let serialized_empty = serde_json::to_value(&legacy_meta).expect("serialize empty");
+    assert!(
+        serialized_empty
+            .as_object()
+            .expect("obj")
+            .get("active_analyzers")
+            .is_none()
+    );
+
+    // Unknown LocatorSegment variant in CBOR fails cleanly without panic.
+    let mut unknown_cbor = Vec::new();
+    let fake_map = ciborium::Value::Map(vec![(
+        ciborium::Value::Text(String::from("FutureUnknownSegment")),
+        ciborium::Value::Map(vec![]),
+    )]);
+    ciborium::into_writer(&fake_map, &mut unknown_cbor).expect("encode fake cbor");
+    assert!(ciborium::from_reader::<LocatorSegment, _>(unknown_cbor.as_slice()).is_err());
 }

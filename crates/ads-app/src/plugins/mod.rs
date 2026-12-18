@@ -19,7 +19,8 @@ use ads_plugin::{
     PluginManifest, RegistryModuleEntry, RegistryTrustStore,
 };
 use ads_plugin_runtime::{
-    VerifiedInstalledModule, current_native_target_triple, verify_installed_module_dir,
+    LazyVerifiedInstalledModule, VerifiedInstalledModule, current_native_target_triple,
+    verify_installed_module_dir, verify_installed_module_dir_lazy,
 };
 use semver::Version;
 use serde::Serialize;
@@ -66,6 +67,16 @@ pub enum PluginLoadWarning {
         /// Plugin kind string.
         plugin_kind: String,
     },
+    /// An enabled `Analyzer` plugin was skipped because its estimated RSS exceeds the
+    /// `MemoryGovernor` analyzer budget (`total_budget_mib / 2`).
+    AnalyzerSkippedMemoryBudget {
+        /// Plugin module ID.
+        plugin_id: String,
+        /// Estimated RSS footprint in MiB from `[analyzer].estimated_rss_mib` (default `256`).
+        estimated_rss_mib: u32,
+        /// Effective analyzer budget ceiling in MiB (`(total_budget_bytes / 1 MiB) / 2`).
+        budget_mib: u64,
+    },
 }
 
 impl fmt::Display for PluginLoadWarning {
@@ -102,6 +113,16 @@ impl fmt::Display for PluginLoadWarning {
                 write!(
                     f,
                     "enabled plugin '{plugin_id}' (kind '{plugin_kind}') is not auto-wired in this runtime"
+                )
+            }
+            Self::AnalyzerSkippedMemoryBudget {
+                plugin_id,
+                estimated_rss_mib,
+                budget_mib,
+            } => {
+                write!(
+                    f,
+                    "skipped analyzer plugin '{plugin_id}': estimated RSS {estimated_rss_mib} MiB exceeds analyzer memory budget {budget_mib} MiB"
                 )
             }
         }
@@ -207,6 +228,23 @@ pub struct InstalledPluginInfo {
     /// Non-fatal verification diagnostic when `verified == false`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diagnostic: Option<String>,
+}
+
+pub(crate) fn verify_installed_module_auto_target_lazy(
+    module_dir: &Path,
+    module_id: &str,
+    trust_store: &RegistryTrustStore,
+) -> Result<LazyVerifiedInstalledModule, BundleError> {
+    let native_target = current_native_target_triple();
+    match verify_installed_module_dir_lazy(module_dir, module_id, native_target, trust_store) {
+        Ok(v) => Ok(v),
+        Err(BundleError::InvalidRegistryIndex(msg))
+            if msg.contains("not found in bundle-index.json") =>
+        {
+            verify_installed_module_dir_lazy(module_dir, module_id, WASM_TARGET_TRIPLE, trust_store)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 pub(crate) fn verify_installed_module_auto_target(
@@ -336,38 +374,45 @@ pub(crate) fn load_manifest_from_path(path: &Path) -> Result<PluginManifest, App
     Ok(PluginManifest::from_toml_str(&content, &core_version)?)
 }
 
-pub(crate) fn load_verified_manifest(
-    verified: &VerifiedInstalledModule,
+pub(crate) fn load_verified_manifest_from_parts(
+    module: &RegistryModuleEntry,
+    companion_paths: &std::collections::BTreeMap<String, std::path::PathBuf>,
 ) -> Result<Option<PluginManifest>, AppError> {
-    let Some(manifest_path) = verified.companion_paths.get("manifest.toml") else {
+    let Some(manifest_path) = companion_paths.get("manifest.toml") else {
         return Ok(None);
     };
     let manifest = load_manifest_from_path(manifest_path)?;
-    if manifest.id != verified.module.id {
+    if manifest.id != module.id {
         return Err(AppError::Plugin(PluginError::InvalidManifest(format!(
             "manifest id '{}' does not match signed bundle module id '{}'",
-            manifest.id, verified.module.id
+            manifest.id, module.id
         ))));
     }
-    if manifest.kind != verified.module.kind {
+    if manifest.kind != module.kind {
         return Err(AppError::Plugin(PluginError::InvalidManifest(format!(
             "manifest kind '{}' does not match signed bundle module kind '{}'",
             manifest.kind.as_str(),
-            verified.module.kind.as_str()
+            module.kind.as_str()
         ))));
     }
-    if manifest.abi != verified.module.abi {
+    if manifest.abi != module.abi {
         return Err(AppError::Plugin(PluginError::InvalidManifest(format!(
             "manifest abi '{}' does not match signed bundle module abi '{}'",
             manifest.abi.as_str(),
-            verified.module.abi.as_str()
+            module.abi.as_str()
         ))));
     }
     Ok(Some(manifest))
 }
 
-pub(crate) fn load_verified_config_schema(
+pub(crate) fn load_verified_manifest(
     verified: &VerifiedInstalledModule,
+) -> Result<Option<PluginManifest>, AppError> {
+    load_verified_manifest_from_parts(&verified.module, &verified.companion_paths)
+}
+
+pub(crate) fn load_verified_config_schema_from_companions(
+    companion_paths: &std::collections::BTreeMap<String, std::path::PathBuf>,
     manifest: Option<&PluginManifest>,
 ) -> Result<Option<ConfigSchema>, AppError> {
     if let Some(m) = manifest
@@ -375,11 +420,18 @@ pub(crate) fn load_verified_config_schema(
     {
         return Ok(Some(ConfigSchema::from_value(schema_val.clone())?));
     }
-    let Some(schema_path) = verified.companion_paths.get("config.schema.json") else {
+    let Some(schema_path) = companion_paths.get("config.schema.json") else {
         return Ok(None);
     };
     let content = read_bounded_regular_text(schema_path, MAX_PLUGIN_META_BYTES)?;
     Ok(Some(ConfigSchema::from_json_str(&content)?))
+}
+
+pub(crate) fn load_verified_config_schema(
+    verified: &VerifiedInstalledModule,
+    manifest: Option<&PluginManifest>,
+) -> Result<Option<ConfigSchema>, AppError> {
+    load_verified_config_schema_from_companions(&verified.companion_paths, manifest)
 }
 
 pub(crate) fn load_optional_manifest_in_dir(

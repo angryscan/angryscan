@@ -150,14 +150,18 @@ impl AnalyzerPlugin for SampleAnalyzer {
             let text = std::str::from_utf8(chunk.data)
                 .map_err(|_| SdkError::invalid_argument("chunk is not valid UTF-8"))?;
             if let Some(idx) = text.find("Alice") {
-                out.push(SpanFinding {
-                    chunk_id: chunk.chunk_id,
-                    detector_key: String::from("pii.person_name"),
-                    start: u32::try_from(idx).unwrap_or(0),
-                    end: u32::try_from(idx + 5).unwrap_or(0),
-                    confidence_bp: 9200,
-                    external_llr: chunk.field_name.map(|_| 3.25),
-                });
+                out.push(
+                    SpanFinding {
+                        chunk_id: chunk.chunk_id,
+                        detector_key: String::from("pii.person_name"),
+                        start: u32::try_from(idx).unwrap_or(0),
+                        end: u32::try_from(idx + 5).unwrap_or(0),
+                        confidence_bp: 9200,
+                        external_llr: chunk.field_name.map(|_| 3.25),
+                        signal_flags: 0,
+                    }
+                    .with_boost_only(chunk.field_name == Some("boost_field")),
+                );
             }
         }
         Ok(out)
@@ -628,6 +632,7 @@ fn validator_loads_via_native_validator_plugin_and_validates_batch() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn analyzer_round_trip_and_free_findings() {
     let governor = governor_with_1mib_compute_scratch();
     let host = AdsHostApi::for_kind(governor, PluginKind::Analyzer);
@@ -682,6 +687,8 @@ fn analyzer_round_trip_and_free_findings() {
     assert_eq!(findings[0].end, 11);
     assert_eq!(findings[0].confidence_bp, 9200);
     assert_eq!(findings[0].has_external_llr, 1);
+    assert_eq!(findings[0].signal_flags, 0);
+    assert_eq!(findings[0].reserved, [0; 4]);
     assert!((findings[0].external_llr - 3.25).abs() < f64::EPSILON);
     #[allow(unsafe_code)]
     let key = unsafe { slice_to_str(findings[0].detector_key_utf8, findings[0].detector_key_len) };
@@ -690,6 +697,61 @@ fn analyzer_round_trip_and_free_findings() {
     #[allow(unsafe_code)]
     unsafe {
         ops.free_findings.unwrap()(state, out_ptr, out_count);
+    }
+
+    // Verify boost_only helper and FFI propagation of ADS_SPAN_SIGNAL_BOOST_ONLY.
+    let helper_finding = SpanFinding {
+        chunk_id: 1,
+        detector_key: String::from("ru.address"),
+        start: 0,
+        end: 6,
+        confidence_bp: 8000,
+        external_llr: Some(1.5),
+        signal_flags: 0,
+    };
+    assert!(!helper_finding.is_boost_only());
+    let boosted = helper_finding.with_boost_only(true);
+    assert!(boosted.is_boost_only());
+    assert_eq!(boosted.signal_flags, ads_plugin::ADS_SPAN_SIGNAL_BOOST_ONLY);
+    let cleared = boosted.with_boost_only(false);
+    assert!(!cleared.is_boost_only());
+    assert_eq!(cleared.signal_flags, 0);
+
+    let boost_field = "boost_field";
+    let boost_chunk = AdsChunkInputV1 {
+        chunk_id: 8,
+        data: AdsSlice {
+            ptr: text.as_ptr(),
+            len: text.len(),
+        },
+        field_name_utf8: boost_field.as_ptr().cast::<c_char>(),
+        field_name_len: boost_field.len(),
+    };
+    let mut boost_ptr: *mut AdsSpanFindingV1 = ptr::null_mut();
+    let mut boost_count: usize = 0;
+    #[allow(unsafe_code)]
+    let st2 = unsafe {
+        ops.analyze_batch.unwrap()(
+            state,
+            &raw const boost_chunk,
+            1,
+            &raw mut boost_ptr,
+            &raw mut boost_count,
+        )
+    };
+    assert_eq!(st2, ADS_OK);
+    assert_eq!(boost_count, 1);
+    #[allow(unsafe_code)]
+    let boost_findings = unsafe { slice::from_raw_parts(boost_ptr, boost_count) };
+    assert_eq!(
+        boost_findings[0].signal_flags,
+        ads_plugin::ADS_SPAN_SIGNAL_BOOST_ONLY
+    );
+    assert_eq!(boost_findings[0].reserved, [0; 4]);
+
+    #[allow(unsafe_code)]
+    unsafe {
+        ops.free_findings.unwrap()(state, boost_ptr, boost_count);
         desc.shutdown.unwrap()(state);
     }
 }

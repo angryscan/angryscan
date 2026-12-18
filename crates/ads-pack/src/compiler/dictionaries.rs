@@ -351,6 +351,15 @@ pub(super) fn compile_dictionaries(
             &mut fst_modes,
             &mut owners,
         )?;
+        if let Some(ext) = &det.external {
+            collect_validator_dict_refs(
+                &det.key,
+                &ext.standalone_validators,
+                &mut bin_modes,
+                &mut fst_modes,
+                &mut owners,
+            )?;
+        }
         collect_recognizer_dict_refs(
             &det.key,
             &det.recognizer,

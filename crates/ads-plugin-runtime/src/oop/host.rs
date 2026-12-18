@@ -16,7 +16,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use zeroize::Zeroizing;
 
 use crate::native_in_process::{LoadedNativePlugin, NativeInProcessRuntime};
-use crate::oop::containment::apply_child_containment;
+use crate::oop::containment::apply_child_containment_with_limits;
 use crate::oop::protocol::{
     MAX_OOP_BULK_CHUNK_BYTES, RpcAnalyzeBatchReq, RpcAnalyzeBatchResp, RpcBeginExportReq,
     RpcCapsResp, RpcCbCancelledResp, RpcCbChildIdReq, RpcCbChildWriteReqRef, RpcCbEmitChunkReqRef,
@@ -51,6 +51,7 @@ struct ParsedArgs {
     transport: ChildTransportArgs,
     ppid: Option<u32>,
     mem_limit: Option<u64>,
+    cpu_limit: Option<u64>,
     max_frame_bytes: u32,
 }
 
@@ -66,6 +67,7 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
 
     let mut ppid: Option<u32> = None;
     let mut mem_limit: Option<u64> = None;
+    let mut cpu_limit: Option<u64> = None;
     let mut max_frame_bytes: u32 = DEFAULT_MAX_FRAME_PAYLOAD_BYTES;
 
     let mut i = 0;
@@ -109,6 +111,12 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
                         .map_err(|_| format!("invalid --mem-limit: {val}"))?,
                 );
             }
+            "--cpu-limit" => {
+                cpu_limit = Some(
+                    val.parse()
+                        .map_err(|_| format!("invalid --cpu-limit: {val}"))?,
+                );
+            }
             "--max-frame-bytes" => {
                 max_frame_bytes = val
                     .parse()
@@ -134,6 +142,7 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
         transport,
         ppid,
         mem_limit,
+        cpu_limit,
         max_frame_bytes,
     })
 }
@@ -143,7 +152,7 @@ fn run_host_inner(args: &[String]) -> Result<(), String> {
     let parsed = parse_args(args)?;
 
     // Apply OS containment strictly BEFORE loading any plugin library.
-    apply_child_containment(parsed.ppid, parsed.mem_limit)
+    apply_child_containment_with_limits(parsed.ppid, parsed.mem_limit, parsed.cpu_limit)
         .map_err(|e| format!("containment setup failed: {e}"))?;
 
     let codec = ShmFrameCodec::new(

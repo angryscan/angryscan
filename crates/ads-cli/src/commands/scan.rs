@@ -23,8 +23,8 @@ use serde::Serialize;
 
 use crate::commands::common::{
     CmdResult, GlobalArgs, MemoryProfileArg, PackOverrideArgs, SeverityArg, SimpleError,
-    format_lifecycle_status, localize_and_emit_app_hint, localize_config_error, open_workspace,
-    open_workspace_store, print_json, resolve_localizer,
+    format_lifecycle_status, localize_and_emit_app_hint, localize_config_error,
+    open_workspace_store, open_workspace_with_scan_opts, print_json, resolve_localizer,
 };
 use crate::signals::{SignalController, StartingScanGuard};
 use crate::terminal::{TerminalPolicy, consume_scan_events};
@@ -144,6 +144,10 @@ pub struct ScanArgs {
     #[arg(long, value_name = "PATH")]
     pub export_out: Option<PathBuf>,
 
+    /// Disable autoloading and execution of external `Analyzer` plugins (zero-ML mode).
+    #[arg(long)]
+    pub no_analyzers: bool,
+
     /// Pack and public key overrides.
     #[command(flatten)]
     pub pack_opts: PackOverrideArgs,
@@ -227,7 +231,14 @@ pub fn execute_scan(global: &GlobalArgs, args: &ScanArgs, policy: TerminalPolicy
 
     let init_dirs =
         args.resume.is_none() && (!args.no_store && (args.stream_out.is_none() || args.save_store));
-    let workspace = open_workspace(global, &args.pack_opts, effective_profile, init_dirs)?;
+    let workspace = open_workspace_with_scan_opts(
+        global,
+        &args.pack_opts,
+        effective_profile,
+        init_dirs,
+        args.no_analyzers,
+        args.memory_profile.map(Into::into),
+    )?;
     let localizer = workspace.localizer();
 
     let export_to_stdout = if let Some(ref fmt) = effective_export_format {

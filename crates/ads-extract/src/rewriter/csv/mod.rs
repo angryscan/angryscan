@@ -52,7 +52,8 @@ enum CsvLocatorKind {
 }
 
 fn classify_csv_locator(item: &MaskItem) -> Option<CsvLocatorKind> {
-    match item.locator.segments.as_slice() {
+    let (base, _) = ads_reveal::strip_trailing_utf8_span(&item.locator.segments);
+    match base {
         [LocatorSegment::FileByteRange { start, end }] => Some(CsvLocatorKind::Flat {
             start: *start,
             end: *end,
@@ -288,7 +289,11 @@ fn plan_flat_csv_replacement(
 ) -> RewriteResult<ByteReplacement> {
     let total_len = raw_bytes.len() as u64;
     if start < bom_len as u64 || start > end || end > total_len {
-        return abort_rewrite(MaskOutcome::AbortedSourceModified);
+        return abort_rewrite(if target.is_external_analyzer() {
+            MaskOutcome::AbortedUnverifiable
+        } else {
+            MaskOutcome::AbortedSourceModified
+        });
     }
 
     let field = find_enclosing_field(fields, start, end)
@@ -330,9 +335,20 @@ fn plan_flat_csv_replacement_from_cell(
     target: &PreparedTarget<'_>,
     options: &MaskOptions<'_>,
 ) -> RewriteResult<Vec<u8>> {
+    let is_ext = target.is_external_analyzer();
+    let max_match = target.rule.effective_max_match_bytes(is_ext) as u64;
+    let max_raw_span = if encoding.is_utf16() {
+        max_match.saturating_mul(2)
+    } else {
+        max_match
+    };
     let cell_len = cell_bytes.len() as u64;
-    if rel_start > rel_end || rel_end > cell_len {
-        return abort_rewrite(MaskOutcome::AbortedSourceModified);
+    if rel_start > rel_end || rel_end > cell_len || (rel_end - rel_start) > max_raw_span {
+        return abort_rewrite(if is_ext {
+            MaskOutcome::AbortedUnverifiable
+        } else {
+            MaskOutcome::AbortedSourceModified
+        });
     }
 
     let (_, status) = verify_raw_slice_in_window(
@@ -345,6 +361,7 @@ fn plan_flat_csv_replacement_from_cell(
         rel_end,
         encoding,
         target.rule,
+        is_ext,
         options.custom_validator,
         &target.master_key,
         target.expected_value_hmac,
@@ -363,6 +380,9 @@ fn plan_flat_csv_replacement_from_cell(
         SpanVerifyStatus::Verified => {}
         SpanVerifyStatus::UnverifiedPluginError => {
             return abort_rewrite(MaskOutcome::AbortedUnverifiedPlugin);
+        }
+        SpanVerifyStatus::Unverifiable => {
+            return abort_rewrite(MaskOutcome::AbortedUnverifiable);
         }
         SpanVerifyStatus::NotAMatch
         | SpanVerifyStatus::BoundaryBroken
@@ -416,7 +436,14 @@ fn plan_escaped_csv_replacement(
 ) -> RewriteResult<(ByteReplacement, usize)> {
     let total_len = raw_bytes.len() as u64;
     if cell_start < bom_len as u64 || cell_start >= cell_end || cell_end > total_len {
-        return abort_rewrite(MaskOutcome::AbortedSourceModified);
+        let has_ext = item_indices
+            .iter()
+            .any(|&idx| prepared[idx].is_external_analyzer());
+        return abort_rewrite(if has_ext {
+            MaskOutcome::AbortedUnverifiable
+        } else {
+            MaskOutcome::AbortedSourceModified
+        });
     }
     let s_usize =
         usize::try_from(cell_start).map_err(|_| Box::new(MaskOutcome::AbortedSourceModified))?;
@@ -511,6 +538,9 @@ fn rewrite_csv_truncated(
     prepared: &[PreparedTarget<'_>],
     options: &MaskOptions<'_>,
 ) -> RewriteResult<(usize, Vec<MaskWarning>)> {
+    if prepared.iter().any(PreparedTarget::is_external_analyzer) {
+        return abort_rewrite(MaskOutcome::AbortedUnverifiable);
+    }
     let unique_targets = super::dedup_targets(prepared);
     let mut text_matcher = PreparedTextMatcher::new(&unique_targets)?;
 
@@ -707,6 +737,9 @@ fn rewrite_csv_file_streaming(
     let bom_u64 = bom_len as u64;
 
     if truncated {
+        if prepared.iter().any(PreparedTarget::is_external_analyzer) {
+            return abort_rewrite(MaskOutcome::AbortedUnverifiable);
+        }
         return rewrite_csv_truncated_streaming(
             resolved_source,
             src_file,
@@ -720,14 +753,25 @@ fn rewrite_csv_file_streaming(
         );
     }
 
-    for &(_, start, end) in flat_items {
+    for &(idx, start, end) in flat_items {
         if start < bom_u64 || start > end || end > file_len {
-            return abort_rewrite(MaskOutcome::AbortedSourceModified);
+            return abort_rewrite(if prepared[idx].is_external_analyzer() {
+                MaskOutcome::AbortedUnverifiable
+            } else {
+                MaskOutcome::AbortedSourceModified
+            });
         }
     }
-    for &(cell_start, cell_end) in escaped_groups.keys() {
+    for (&(cell_start, cell_end), indices) in escaped_groups {
         if cell_start < bom_u64 || cell_start >= cell_end || cell_end > file_len {
-            return abort_rewrite(MaskOutcome::AbortedSourceModified);
+            let has_ext = indices
+                .iter()
+                .any(|&idx| prepared[idx].is_external_analyzer());
+            return abort_rewrite(if has_ext {
+                MaskOutcome::AbortedUnverifiable
+            } else {
+                MaskOutcome::AbortedSourceModified
+            });
         }
     }
 

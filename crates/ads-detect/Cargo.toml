@@ -20,6 +20,7 @@ ads-pattern = { version = "0.1.0", path = "../ads-pattern" }
 ads-types = { version = "0.1.0", path = "../ads-types" }
 ads-validate = { version = "0.1.0", path = "../ads-validate" }
 aho-corasick = "1.1"
+serde = { version = "1.0", features = ["derive"] }
 
 [dev-dependencies]
 ciborium = "0.2"

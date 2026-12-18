@@ -366,7 +366,7 @@ fn resolve_archive_entry_step(
     advance_to_child_entry(&child, entry_path, segments, archive_chain, ctx, env)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn try_resolve_ooxml_zip_leaf(
     archive: &ZipArchive,
     ext: Option<&str>,
@@ -380,68 +380,24 @@ fn try_resolve_ooxml_zip_leaf(
 ) -> Option<ResolveOutcome> {
     let arch_owned = || archive_path.map(str::to_owned);
 
+    let (base_segments, utf8_span) = ads_reveal::strip_trailing_utf8_span(segments);
     let is_docx = find_zip_entry(archive, "word/document.xml").is_some()
         || matches!(ext, Some("docx" | "docm" | "dotx" | "dotm"));
-    if is_docx
-        && let [
-            LocatorSegment::ArchiveEntry { path },
-            LocatorSegment::FileByteRange { start, end },
-        ] = segments
-        && is_docx_text_part(path)
-    {
-        return Some(resolve_ooxml_text_part(
-            archive,
-            path,
-            OoxmlPartDialect::Docx,
-            *start,
-            *end,
-            arch_owned(),
-            quota,
-            ctx,
-            req,
-            rule,
-            master_key,
-        ));
-    }
-
-    let is_pptx = find_zip_entry(archive, "ppt/presentation.xml").is_some()
-        || matches!(ext, Some("pptx" | "pptm" | "potx" | "potm"));
-    if is_pptx
-        && let [
-            LocatorSegment::ArchiveEntry { path },
-            LocatorSegment::FileByteRange { start, end },
-        ] = segments
-        && is_pptx_text_part(path)
-    {
-        return Some(resolve_ooxml_text_part(
-            archive,
-            path,
-            OoxmlPartDialect::Pptx,
-            *start,
-            *end,
-            arch_owned(),
-            quota,
-            ctx,
-            req,
-            rule,
-            master_key,
-        ));
-    }
-
-    let is_xlsx = find_zip_entry(archive, "xl/workbook.xml").is_some()
-        || matches!(ext, Some("xlsx" | "xlsm" | "xltx" | "xltm"));
-    if is_xlsx {
-        match segments {
-            [
-                LocatorSegment::ArchiveEntry { path },
-                LocatorSegment::SpreadsheetCell { sheet, row, col },
-            ] => {
-                return Some(resolve_xlsx_cell(
+    if is_docx {
+        match (base_segments, utf8_span) {
+            (
+                [
+                    LocatorSegment::ArchiveEntry { path },
+                    LocatorSegment::FileByteRange { start, end },
+                ],
+                _,
+            ) if is_docx_text_part(path) => {
+                return Some(resolve_ooxml_text_part(
                     archive,
                     path,
-                    sheet,
-                    *row,
-                    *col,
+                    OoxmlPartDialect::Docx,
+                    *start,
+                    *end,
                     arch_owned(),
                     quota,
                     ctx,
@@ -450,10 +406,106 @@ fn try_resolve_ooxml_zip_leaf(
                     master_key,
                 ));
             }
-            [
-                LocatorSegment::ArchiveEntry { path },
-                LocatorSegment::FileByteRange { start, end },
-            ] if classify_xlsx_aux_part(path).is_some() => {
+            ([LocatorSegment::ArchiveEntry { path }], Some((start, end)))
+                if is_docx_text_part(path) =>
+            {
+                return Some(resolve_ooxml_text_part(
+                    archive,
+                    path,
+                    OoxmlPartDialect::Docx,
+                    start,
+                    end,
+                    arch_owned(),
+                    quota,
+                    ctx,
+                    req,
+                    rule,
+                    master_key,
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    let is_pptx = find_zip_entry(archive, "ppt/presentation.xml").is_some()
+        || matches!(ext, Some("pptx" | "pptm" | "potx" | "potm"));
+    if is_pptx {
+        match (base_segments, utf8_span) {
+            (
+                [
+                    LocatorSegment::ArchiveEntry { path },
+                    LocatorSegment::FileByteRange { start, end },
+                ],
+                _,
+            ) if is_pptx_text_part(path) => {
+                return Some(resolve_ooxml_text_part(
+                    archive,
+                    path,
+                    OoxmlPartDialect::Pptx,
+                    *start,
+                    *end,
+                    arch_owned(),
+                    quota,
+                    ctx,
+                    req,
+                    rule,
+                    master_key,
+                ));
+            }
+            ([LocatorSegment::ArchiveEntry { path }], Some((start, end)))
+                if is_pptx_text_part(path) =>
+            {
+                return Some(resolve_ooxml_text_part(
+                    archive,
+                    path,
+                    OoxmlPartDialect::Pptx,
+                    start,
+                    end,
+                    arch_owned(),
+                    quota,
+                    ctx,
+                    req,
+                    rule,
+                    master_key,
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    let is_xlsx = find_zip_entry(archive, "xl/workbook.xml").is_some()
+        || matches!(ext, Some("xlsx" | "xlsm" | "xltx" | "xltm"));
+    if is_xlsx {
+        match (base_segments, utf8_span) {
+            (
+                [
+                    LocatorSegment::ArchiveEntry { path },
+                    LocatorSegment::SpreadsheetCell { sheet, row, col },
+                ],
+                utf8_span,
+            ) => {
+                return Some(resolve_xlsx_cell(
+                    archive,
+                    path,
+                    sheet,
+                    *row,
+                    *col,
+                    utf8_span,
+                    arch_owned(),
+                    quota,
+                    ctx,
+                    req,
+                    rule,
+                    master_key,
+                ));
+            }
+            (
+                [
+                    LocatorSegment::ArchiveEntry { path },
+                    LocatorSegment::FileByteRange { start, end },
+                ],
+                _,
+            ) if classify_xlsx_aux_part(path).is_some() => {
                 let kind = classify_xlsx_aux_part(path).expect("checked above");
                 return Some(resolve_xlsx_aux_part(
                     archive,
@@ -461,6 +513,24 @@ fn try_resolve_ooxml_zip_leaf(
                     kind,
                     *start,
                     *end,
+                    arch_owned(),
+                    quota,
+                    ctx,
+                    req,
+                    rule,
+                    master_key,
+                ));
+            }
+            ([LocatorSegment::ArchiveEntry { path }], Some((start, end)))
+                if classify_xlsx_aux_part(path).is_some() =>
+            {
+                let kind = classify_xlsx_aux_part(path).expect("checked above");
+                return Some(resolve_xlsx_aux_part(
+                    archive,
+                    path,
+                    kind,
+                    start,
+                    end,
                     arch_owned(),
                     quota,
                     ctx,
@@ -491,25 +561,43 @@ fn try_resolve_odf_zip_leaf(
 ) -> Option<ResolveOutcome> {
     let odf_fmt = detect_odf_format(archive, name_hint, quota, ctx)?;
     let arch_owned = archive_path.map(str::to_owned);
-    match segments {
-        [
-            LocatorSegment::ArchiveEntry { path },
-            LocatorSegment::SpreadsheetCell { sheet, row, col },
-        ] if odf_fmt == "ods" && path.eq_ignore_ascii_case("content.xml") => {
+    let (base_segments, utf8_span) = ads_reveal::strip_trailing_utf8_span(segments);
+    match (base_segments, utf8_span) {
+        (
+            [
+                LocatorSegment::ArchiveEntry { path },
+                LocatorSegment::SpreadsheetCell { sheet, row, col },
+            ],
+            utf8_span,
+        ) if odf_fmt == "ods" && path.eq_ignore_ascii_case("content.xml") => {
             Some(resolve_ods_cell(
-                archive, path, sheet, *row, *col, arch_owned, quota, ctx, req, rule, master_key,
+                archive, path, sheet, *row, *col, utf8_span, arch_owned, quota, ctx, req, rule,
+                master_key,
             ))
         }
-        [
-            LocatorSegment::ArchiveEntry { path },
-            LocatorSegment::FileByteRange { start, end },
-        ] if path.eq_ignore_ascii_case("content.xml")
+        (
+            [
+                LocatorSegment::ArchiveEntry { path },
+                LocatorSegment::FileByteRange { start, end },
+            ],
+            _,
+        ) if path.eq_ignore_ascii_case("content.xml")
             || path.eq_ignore_ascii_case("styles.xml") =>
         {
             let is_ods_aux = odf_fmt == "ods" && path.eq_ignore_ascii_case("content.xml");
             Some(resolve_odf_part_range(
                 archive, odf_fmt, path, is_ods_aux, *start, *end, arch_owned, quota, ctx, req,
                 rule, master_key,
+            ))
+        }
+        ([LocatorSegment::ArchiveEntry { path }], Some((start, end)))
+            if path.eq_ignore_ascii_case("content.xml")
+                || path.eq_ignore_ascii_case("styles.xml") =>
+        {
+            let is_ods_aux = odf_fmt == "ods" && path.eq_ignore_ascii_case("content.xml");
+            Some(resolve_odf_part_range(
+                archive, odf_fmt, path, is_ods_aux, start, end, arch_owned, quota, ctx, req, rule,
+                master_key,
             ))
         }
         _ => None,
@@ -832,14 +920,15 @@ fn resolve_leaf_segments(
     let req = env.req;
     let rule = env.rule;
     let master_key = env.master_key;
-    match segments {
+    let (base_segments, utf8_span) = ads_reveal::strip_trailing_utf8_span(segments);
+    match base_segments {
         [LocatorSegment::DocumentPage { page }] => {
             if source_has_pdf_magic(&**source) {
                 resolve_pdf_page_from_source(
                     source,
                     name_hint,
                     *page,
-                    None,
+                    utf8_span,
                     archive_path,
                     ctx,
                     req,
@@ -851,8 +940,8 @@ fn resolve_leaf_segments(
                 try_resolve_leaf_via_delegates(
                     source,
                     name_hint,
-                    segments,
-                    None,
+                    base_segments,
+                    utf8_span,
                     false,
                     archive_path,
                     ctx,
@@ -865,12 +954,13 @@ fn resolve_leaf_segments(
             LocatorSegment::DocumentPage { page },
             LocatorSegment::FileByteRange { start, end },
         ] => {
+            let effective_range = utf8_span.or(Some((*start, *end)));
             if source_has_pdf_magic(&**source) {
                 resolve_pdf_page_from_source(
                     source,
                     name_hint,
                     *page,
-                    Some((*start, *end)),
+                    effective_range,
                     archive_path,
                     ctx,
                     req,
@@ -882,8 +972,8 @@ fn resolve_leaf_segments(
                 try_resolve_leaf_via_delegates(
                     source,
                     name_hint,
-                    segments,
-                    Some((*start, *end)),
+                    base_segments,
+                    effective_range,
                     false,
                     archive_path,
                     ctx,
@@ -901,6 +991,7 @@ fn resolve_leaf_segments(
                 cell: Some((*row, *col)),
                 raw_start: *start,
                 raw_end: *end,
+                utf8_span,
             },
             name_hint,
             archive_path,
@@ -915,8 +1006,8 @@ fn resolve_leaf_segments(
         ] => try_resolve_leaf_via_delegates(
             source,
             name_hint,
-            segments,
-            Some((*start, *end)),
+            base_segments,
+            utf8_span.or(Some((*start, *end))),
             true,
             archive_path,
             ctx,
@@ -954,8 +1045,8 @@ fn resolve_leaf_segments(
                 && let Some(outcome) = try_resolve_leaf_via_delegates(
                     source,
                     name_hint,
-                    segments,
-                    None,
+                    base_segments,
+                    utf8_span,
                     true,
                     archive_path.clone(),
                     ctx,
@@ -1003,7 +1094,7 @@ fn resolve_leaf_segments(
             };
             verify_leaf_text_with_optional_range(
                 &header_val,
-                *byte_range,
+                utf8_span.or(*byte_range),
                 true,
                 req,
                 rule,
@@ -1014,8 +1105,8 @@ fn resolve_leaf_segments(
         [LocatorSegment::DbRecord { byte_range, .. }] => try_resolve_leaf_via_delegates(
             source,
             name_hint,
-            segments,
-            *byte_range,
+            base_segments,
+            utf8_span.or(*byte_range),
             true,
             archive_path,
             ctx,
@@ -1025,8 +1116,8 @@ fn resolve_leaf_segments(
         [LocatorSegment::DbCell { .. }] => try_resolve_leaf_via_delegates(
             source,
             name_hint,
-            segments,
-            None,
+            base_segments,
+            utf8_span,
             true,
             archive_path,
             ctx,
@@ -1045,6 +1136,21 @@ fn resolve_leaf_segments(
             rule,
             master_key,
         ),
+        [] if utf8_span.is_some() => {
+            let (start, end) = utf8_span.expect("checked above");
+            resolve_leaf_file_byte_range(
+                &**source,
+                name_hint,
+                ext.as_deref(),
+                start,
+                end,
+                archive_path,
+                ctx,
+                req,
+                rule,
+                master_key,
+            )
+        }
         _ => ResolveOutcome::UnsupportedLocator,
     }
 }
@@ -1185,6 +1291,7 @@ fn resolve_leaf_file_byte_range(
                 cell: None,
                 raw_start: start,
                 raw_end: end,
+                utf8_span: None,
             },
             name_hint,
             archive_path,
@@ -1248,6 +1355,7 @@ fn resolve_leaf_file_byte_range(
                     cell: None,
                     raw_start: start,
                     raw_end: end,
+                    utf8_span: None,
                 },
                 name_hint,
                 archive_path,

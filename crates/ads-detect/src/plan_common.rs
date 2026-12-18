@@ -27,6 +27,8 @@ use crate::scorer::{
     CompiledFieldScoring, NormalizedFieldName, active_threshold, confidence_to_bp, sigmoid,
 };
 
+pub(crate) const DEFAULT_STANDALONE_MAX_MATCH_BYTES: usize = 640;
+
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedPlanInputs {
     pub(crate) detectors: Vec<ResolvedDetector>,
@@ -37,6 +39,7 @@ pub(crate) struct ResolvedPlanInputs {
     pub(crate) max_left_ctx: usize,
     pub(crate) max_right_ctx: usize,
     pub(crate) max_match_bytes: usize,
+    pub(crate) max_standalone_match_bytes: usize,
     pub(crate) peer_entries: Vec<Vec<(DetectorId, f64)>>,
     pub(crate) positive_peer_boost_sum: Vec<f64>,
     pub(crate) has_any_peer_weights: bool,
@@ -251,7 +254,8 @@ fn validate_user_rules(
 }
 
 fn detector_window_bounds(det: &ads_pack::Detector) -> (usize, usize, usize) {
-    if det.pattern.as_linear().is_none() {
+    let allow_standalone = det.external.as_ref().is_some_and(|e| e.allow_standalone);
+    if det.pattern.as_linear().is_none() && !allow_standalone {
         return (0, 0, 0);
     }
     let ctx_left = if det.scoring.left_ctx > 0 || !det.scoring.context_weights.is_empty() {
@@ -264,10 +268,17 @@ fn detector_window_bounds(det: &ads_pack::Detector) -> (usize, usize, usize) {
     } else {
         0
     };
+    let match_bytes = if det.pattern.as_linear().is_some() {
+        det.pattern.max_match_bytes()
+    } else {
+        det.pattern
+            .max_match_bytes()
+            .max(DEFAULT_STANDALONE_MAX_MATCH_BYTES)
+    };
     (
         ctx_left.max(det.recognizer.max_left_lookback_bytes()),
         ctx_right.max(det.recognizer.max_right_lookahead_bytes()),
-        det.pattern.max_match_bytes(),
+        match_bytes,
     )
 }
 
@@ -282,6 +293,7 @@ fn checked_detector_id(idx: usize, total_count: usize) -> Result<DetectorId, Det
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn finalize_plan_inputs(
     mut detectors: Vec<ResolvedDetector>,
     pack_keys: &BTreeSet<String>,
@@ -306,6 +318,8 @@ fn finalize_plan_inputs(
     let mut max_left_ctx = 0usize;
     let mut max_right_ctx = 0usize;
     let mut max_match_bytes = 0usize;
+    let mut has_any_standalone = false;
+    let mut max_standalone_match_bytes = 0usize;
 
     for (idx, resolved) in detectors.iter_mut().enumerate() {
         let id = checked_detector_id(idx, total_count)?;
@@ -317,7 +331,23 @@ fn finalize_plan_inputs(
         max_left_ctx = max_left_ctx.max(left_b);
         max_right_ctx = max_right_ctx.max(right_b);
         max_match_bytes = max_match_bytes.max(match_b);
+
+        if resolved
+            .detector
+            .external
+            .as_ref()
+            .is_some_and(|e| e.allow_standalone)
+        {
+            has_any_standalone = true;
+            max_standalone_match_bytes = max_standalone_match_bytes.max(match_b);
+        }
     }
+
+    let max_standalone_match_bytes = if has_any_standalone && max_standalone_match_bytes == 0 {
+        DEFAULT_STANDALONE_MAX_MATCH_BYTES
+    } else {
+        max_standalone_match_bytes
+    };
 
     let base = detectors.len();
     for (offset, sig) in user_signatures.iter().enumerate() {
@@ -374,6 +404,7 @@ fn finalize_plan_inputs(
         max_left_ctx,
         max_right_ctx,
         max_match_bytes,
+        max_standalone_match_bytes,
         peer_entries,
         positive_peer_boost_sum,
         has_any_peer_weights,
@@ -384,6 +415,14 @@ fn finalize_plan_inputs(
         custom_pairs: custom_index.custom_pairs,
         custom_pair_lookup: custom_index.custom_pair_lookup,
     })
+}
+
+#[cfg(test)]
+pub(crate) fn finalize_plan_inputs_for_test(
+    detectors: Vec<ResolvedDetector>,
+) -> Result<ResolvedPlanInputs, DetectError> {
+    let pack_keys: BTreeSet<String> = detectors.iter().map(|d| d.detector.key.clone()).collect();
+    finalize_plan_inputs(detectors, &pack_keys, &[], &[], Vec::new())
 }
 
 struct CustomValidatorIndex {
@@ -408,7 +447,18 @@ fn build_custom_validator_index(detectors: &[ResolvedDetector]) -> CustomValidat
                 &mut custom_pair_set,
             );
         }
-        has_any_custom_validator |= det_has_custom;
+        let mut standalone_has_custom = false;
+        if let Some(ext) = &resolved.detector.external {
+            for spec in &ext.standalone_validators {
+                collect_custom_validator_pairs(
+                    spec,
+                    &resolved.detector.key,
+                    &mut standalone_has_custom,
+                    &mut custom_pair_set,
+                );
+            }
+        }
+        has_any_custom_validator |= det_has_custom | standalone_has_custom;
         has_custom_validator.push(det_has_custom);
     }
 
@@ -555,6 +605,8 @@ pub(crate) struct PendingCustomCandidate {
     pub(crate) logit_base: f64,
     pub(crate) passes_phase1: bool,
     pub(crate) phase_candidate_idx: usize,
+    pub(crate) matched_rel_span: Option<(usize, usize)>,
+    pub(crate) strength_override: Option<ValidatorStrength>,
     pub(crate) local_max_strength: ValidatorStrength,
     pub(crate) local_saw_unknown: bool,
     pub(crate) nodes_start: usize,
@@ -654,7 +706,7 @@ impl CustomBatchScratch {
     }
 }
 
-fn spec_has_custom_validator(spec: &ValidatorSpec) -> bool {
+pub(crate) fn spec_has_custom_validator(spec: &ValidatorSpec) -> bool {
     match spec {
         ValidatorSpec::CustomValidator { .. } => true,
         ValidatorSpec::AnyOf { validators } | ValidatorSpec::AllOf { validators } => {
@@ -865,6 +917,8 @@ pub(crate) fn pre_evaluate_or_defer_chain(
     logit_base: f64,
     passes_phase1: bool,
     phase_candidate_idx: usize,
+    matched_rel_span: Option<(usize, usize)>,
+    strength_override: Option<ValidatorStrength>,
     custom_batch: &mut CustomBatchScratch,
 ) -> ChainEvalOutcome {
     let req_checkpoint = custom_batch.requests.len();
@@ -928,6 +982,8 @@ pub(crate) fn pre_evaluate_or_defer_chain(
             logit_base,
             passes_phase1,
             phase_candidate_idx,
+            matched_rel_span,
+            strength_override,
             local_max_strength,
             local_saw_unknown,
             nodes_start,
@@ -1035,7 +1091,26 @@ pub(crate) fn finish_pending_candidate(
     } else {
         ads_types::FindingFlags::EMPTY
     };
-    Some((max_strength, flags))
+    let effective_strength = pending.strength_override.unwrap_or(max_strength);
+    Some((effective_strength, flags))
+}
+
+#[must_use]
+pub(crate) fn active_candidate_threshold(
+    det: &ads_pack::Detector,
+    profile: ScanProfile,
+    is_standalone: bool,
+) -> f64 {
+    if is_standalone && let Some(ext) = &det.external {
+        let override_thr = match profile {
+            ScanProfile::Balanced => ext.standalone_threshold_override,
+            ScanProfile::HighRecall => ext.standalone_high_recall_threshold_override,
+        };
+        if let Some(thr) = override_thr {
+            return thr;
+        }
+    }
+    active_threshold(&det.scoring, profile)
 }
 
 pub(crate) fn execute_custom_validator_batches<F>(
@@ -1339,6 +1414,10 @@ fn resolve_single_pass_field_candidates<D: RecordScanDriver>(
         }
         if let Some(diag) = out_cands.as_deref_mut() {
             diag.push(CalibrationCandidate {
+                detector_key: inputs
+                    .detector_key(pc.candidate.detector_id)
+                    .unwrap_or_default()
+                    .to_owned(),
                 detector_id: pc.candidate.detector_id,
                 severity: pc.candidate.severity,
                 field_index: pc.candidate.field_index,
@@ -1571,7 +1650,7 @@ fn run_two_phase_phase1<D: RecordScanDriver>(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) fn run_two_phase_record_scan<D: RecordScanDriver>(
     inputs: &ResolvedPlanInputs,
     fields: &[RecordField<'_>],
@@ -1635,8 +1714,14 @@ pub(crate) fn run_two_phase_record_scan<D: RecordScanDriver>(
                         }
                     }
                     let conf = sigmoid(logit);
-                    let threshold =
-                        active_threshold(&inputs.detectors[det_idx].detector.scoring, profile);
+                    let is_standalone = cand
+                        .flags
+                        .contains(ads_types::FindingFlags::EXTERNAL_ANALYZER);
+                    let threshold = active_candidate_threshold(
+                        &inputs.detectors[det_idx].detector,
+                        profile,
+                        is_standalone,
+                    );
                     cand.confidence = conf;
                     cand.confidence_bp = confidence_to_bp(conf);
                     (logit, conf >= threshold)
@@ -1647,6 +1732,10 @@ pub(crate) fn run_two_phase_record_scan<D: RecordScanDriver>(
 
             if let Some(diag) = out_candidates.as_deref_mut() {
                 diag.push(CalibrationCandidate {
+                    detector_key: inputs
+                        .detector_key(cand.detector_id)
+                        .unwrap_or_default()
+                        .to_owned(),
                     detector_id: cand.detector_id,
                     severity: cand.severity,
                     field_index: cand.field_index,

@@ -1099,3 +1099,284 @@ fn start_scan_validates_auto_export_options_before_running_pipeline() {
         "rejected start_scan must not create a ScanStore entry"
     );
 }
+
+fn build_analyzer_test_bundle(
+    signing_key: &SigningKey,
+    plugin_id: &str,
+    estimated_rss_mib: Option<u32>,
+    large_companion_bytes: Option<&[u8]>,
+) -> Vec<u8> {
+    let target = current_native_target_triple();
+    let main_so = b"fake-analyzer-so-binary";
+    let rss_line = estimated_rss_mib
+        .map(|v| format!("estimated_rss_mib = {v}\n"))
+        .unwrap_or_default();
+    let manifest_toml = format!(
+        r#"
+id = "{plugin_id}"
+version = "1.0.0"
+kind = "analyzer"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=0.1.0"
+capabilities = ["analyzer:ner"]
+isolation = "auto"
+description = "Test ONNX NER analyzer"
+
+[analyzer]
+target_detectors = ["ru.full_name"]
+max_chunk_bytes = 8192
+max_batch_chunks = 4
+supports_field_names = true
+{rss_line}"#
+    );
+    let schema_json = serde_json::to_vec(&json!({
+        "type": "object",
+        "properties": {
+            "org_mode": { "type": "string", "enum": ["boost", "standalone", "off"] }
+        },
+        "additionalProperties": false
+    }))
+    .expect("schema json");
+
+    let mut companions = vec![
+        json!({
+            "filename": "manifest.toml",
+            "sha256_hex": sha256_hex(manifest_toml.as_bytes()),
+            "size_bytes": manifest_toml.len()
+        }),
+        json!({
+            "filename": "config.schema.json",
+            "sha256_hex": sha256_hex(&schema_json),
+            "size_bytes": schema_json.len()
+        }),
+    ];
+    let mut artifacts: Vec<(&str, &[u8])> = vec![
+        ("libads_analyzer_test.so", main_so),
+        ("manifest.toml", manifest_toml.as_bytes()),
+        ("config.schema.json", &schema_json),
+    ];
+    if let Some(model_bytes) = large_companion_bytes {
+        companions.push(json!({
+            "filename": "model.int8.onnx",
+            "sha256_hex": sha256_hex(model_bytes),
+            "size_bytes": model_bytes.len()
+        }));
+        artifacts.push(("model.int8.onnx", model_bytes));
+    }
+
+    let index = json!({
+        "schema_version": 1,
+        "generated_at": "2026-04-01T00:00:00Z",
+        "modules": [
+            {
+                "id": plugin_id,
+                "version": "1.0.0",
+                "kind": "analyzer",
+                "abi": "native-c-abi",
+                "target_triple": target,
+                "filename": "libads_analyzer_test.so",
+                "sha256_hex": sha256_hex(main_so),
+                "size_bytes": main_so.len(),
+                "requires_core": ">=0.1.0",
+                "companions": companions
+            }
+        ]
+    });
+    let index_bytes = serde_json::to_vec(&index).expect("index json");
+    build_signed_bundle(signing_key, &index_bytes, &artifacts)
+}
+
+#[test]
+fn analyzer_autoload_respects_memory_budget_disable_analyzers_lazy_4mib_and_preflight_tamper() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_root = tmp.path().join("ws");
+    let store = WorkspaceStore::portable(&ws_root);
+    store.init_dirs().expect("init dirs");
+
+    let signing_key = SigningKey::from_bytes(&[0x42; 32]);
+    let pubkey_hex = hex::encode(signing_key.verifying_key().to_bytes());
+    let big_model = vec![0xCDu8; 4 * 1024 * 1024 + 128];
+
+    // Install two analyzers:
+    // 1) 320 MiB with >4 MiB companion
+    // 2) omitted estimated_rss_mib (defaults to 256 MiB)
+    let bundle_320 = build_analyzer_test_bundle(
+        &signing_key,
+        "ads-analyzer-onnx-ner",
+        Some(320),
+        Some(&big_model),
+    );
+    let bundle_320_path = tmp.path().join("ner_320.adsbundle");
+    fs::write(&bundle_320_path, &bundle_320).expect("write bundle_320");
+
+    let bundle_default =
+        build_analyzer_test_bundle(&signing_key, "ads-analyzer-z-default-rss", None, None);
+    let bundle_default_path = tmp.path().join("ner_default.adsbundle");
+    fs::write(&bundle_default_path, &bundle_default).expect("write bundle_default");
+
+    let svc = PluginService::new(&store);
+    svc.install_bundle(&bundle_320_path, std::slice::from_ref(&pubkey_hex), true)
+        .expect("install 320");
+    svc.install_bundle(
+        &bundle_default_path,
+        std::slice::from_ref(&pubkey_hex),
+        true,
+    )
+    .expect("install default");
+    svc.enable("ads-analyzer-onnx-ner").expect("enable 320");
+    svc.enable("ads-analyzer-z-default-rss")
+        .expect("enable default");
+
+    // 1. Quiet under cgroup memory.max = 854 MiB -> total_budget_mib = 128 -> analyzer_budget_mib = 64
+    let gov_quiet_cgroup = Arc::new(MemoryGovernor::new(
+        MemoryProfile::Quiet,
+        854 * 1024 * 1024,
+        Some(854 * 1024 * 1024),
+        4,
+    ));
+    assert_eq!(
+        (gov_quiet_cgroup.plan().total_budget_bytes / (1024 * 1024)) / 2,
+        64
+    );
+    let ws_cgroup = Workspace::open(WorkspaceOpenOptions {
+        mode: ads_app::WorkspaceMode::Portable {
+            root: ws_root.clone(),
+        },
+        keystore_backend: Some(Box::new(InMemoryKeystoreBackend::new())),
+        memory_profile_override: Some(MemoryProfile::Quiet),
+        governor_override: Some(gov_quiet_cgroup),
+        ..WorkspaceOpenOptions::default()
+    })
+    .expect("open quiet cgroup");
+    assert!(ws_cgroup.analyzer_backends().is_empty());
+    assert!(ws_cgroup.plugin_warnings().contains(
+        &PluginLoadWarning::AnalyzerSkippedMemoryBudget {
+            plugin_id: String::from("ads-analyzer-onnx-ner"),
+            estimated_rss_mib: 320,
+            budget_mib: 64,
+        }
+    ));
+    assert!(ws_cgroup.plugin_warnings().contains(
+        &PluginLoadWarning::AnalyzerSkippedMemoryBudget {
+            plugin_id: String::from("ads-analyzer-z-default-rss"),
+            estimated_rss_mib: 256,
+            budget_mib: 64,
+        }
+    ));
+
+    // 2. Quiet on 8 GiB RAM -> total_budget_mib = 256 -> analyzer_budget_mib = 128
+    let gov_quiet_8g = Arc::new(MemoryGovernor::new(
+        MemoryProfile::Quiet,
+        8 * 1024 * 1024 * 1024,
+        None,
+        4,
+    ));
+    assert_eq!(
+        (gov_quiet_8g.plan().total_budget_bytes / (1024 * 1024)) / 2,
+        128
+    );
+    let ws_quiet = Workspace::open(WorkspaceOpenOptions {
+        mode: ads_app::WorkspaceMode::Portable {
+            root: ws_root.clone(),
+        },
+        keystore_backend: Some(Box::new(InMemoryKeystoreBackend::new())),
+        memory_profile_override: Some(MemoryProfile::Quiet),
+        governor_override: Some(gov_quiet_8g),
+        ..WorkspaceOpenOptions::default()
+    })
+    .expect("open quiet 8g");
+    assert!(ws_quiet.analyzer_backends().is_empty());
+    assert!(
+        ws_quiet
+            .plugin_warnings()
+            .contains(&PluginLoadWarning::AnalyzerSkippedMemoryBudget {
+                plugin_id: String::from("ads-analyzer-onnx-ner"),
+                estimated_rss_mib: 320,
+                budget_mib: 128,
+            })
+    );
+
+    // 3. Balanced on 8 GiB RAM -> total_budget_mib = 1024 -> analyzer_budget_mib = 512.
+    //    First analyzer (320 <= 512) loads lazily; second (320 + 256 = 576 > 512) is skipped!
+    //    Tamper the >4 MiB model BEFORE Workspace::open to prove lazy verification does NOT
+    //    read/hash >4 MiB companions during Workspace::open.
+    let model_path = store
+        .paths()
+        .plugins_modules_dir()
+        .join("ads-analyzer-onnx-ner")
+        .join("model.int8.onnx");
+    let mut tampered = big_model;
+    tampered[0] ^= 0xFF;
+    fs::write(&model_path, &tampered).expect("tamper model");
+
+    let gov_balanced_8g = Arc::new(MemoryGovernor::new(
+        MemoryProfile::Balanced,
+        8 * 1024 * 1024 * 1024,
+        None,
+        4,
+    ));
+    assert_eq!(
+        (gov_balanced_8g.plan().total_budget_bytes / (1024 * 1024)) / 2,
+        512
+    );
+    let ws_balanced = Workspace::open(WorkspaceOpenOptions {
+        mode: ads_app::WorkspaceMode::Portable {
+            root: ws_root.clone(),
+        },
+        keystore_backend: Some(Box::new(InMemoryKeystoreBackend::new())),
+        memory_profile_override: Some(MemoryProfile::Balanced),
+        governor_override: Some(Arc::clone(&gov_balanced_8g)),
+        ..WorkspaceOpenOptions::default()
+    })
+    .expect("open balanced must succeed lazily without hashing >4 MiB companion");
+    assert_eq!(ws_balanced.analyzer_backends().len(), 1);
+    assert_eq!(
+        ws_balanced.analyzer_backends()[0].backend_id(),
+        "ads-analyzer-onnx-ner"
+    );
+    assert!(ws_balanced.plugin_warnings().contains(
+        &PluginLoadWarning::AnalyzerSkippedMemoryBudget {
+            plugin_id: String::from("ads-analyzer-z-default-rss"),
+            estimated_rss_mib: 256,
+            budget_mib: 512,
+        }
+    ));
+
+    // 4. Starting a scan runs ScanPipeline::run preflight -> ensure_initialized() catches tampered >4 MiB model!
+    let target_dir = tmp.path().join("scan_target");
+    fs::create_dir_all(&target_dir).expect("target dir");
+    fs::write(target_dir.join("doc.txt"), "Иван Петров").expect("write doc");
+    let session = start_scan(
+        &ws_balanced,
+        ScanSource::fs_paths(vec![target_dir]),
+        StartScanOptions {
+            output: ScanOutputTarget::Store,
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("spawn session");
+    let err = session
+        .wait()
+        .expect_err("tampered >4 MiB model must fail preflight in ScanPipeline::run");
+    assert!(
+        matches!(
+            err,
+            AppError::Pipeline(ads_flow::PipelineError::AnalyzerPreflightFailed { .. })
+        ),
+        "expected AnalyzerPreflightFailed, got {err:?}"
+    );
+
+    // 5. disable_analyzers = true (`--no-analyzers`) skips all analyzers with 0 warnings.
+    let ws_no_analyzers = Workspace::open(WorkspaceOpenOptions {
+        mode: ads_app::WorkspaceMode::Portable { root: ws_root },
+        keystore_backend: Some(Box::new(InMemoryKeystoreBackend::new())),
+        disable_analyzers: true,
+        memory_profile_override: Some(MemoryProfile::Balanced),
+        governor_override: Some(gov_balanced_8g),
+        ..WorkspaceOpenOptions::default()
+    })
+    .expect("open with disable_analyzers");
+    assert!(ws_no_analyzers.analyzer_backends().is_empty());
+    assert_eq!(ws_no_analyzers.plugin_warnings(), &[]);
+}

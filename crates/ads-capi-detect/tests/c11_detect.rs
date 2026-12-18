@@ -225,21 +225,21 @@ fn write_m1_test_packs(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
     let m1_path = dir.join("m1.adspack");
     std::fs::write(&m1_path, build_signed_cbor_pack(&sk, &m1_payload)).expect("write m1 pack");
 
-    let abi_v2_payload = cbor!({
+    let abi_v3_payload = cbor!({
         "pack_id" => "ads.future",
-        "pack_version" => "2.0.0",
-        "min_engine_abi" => 2u64,
+        "pack_version" => "3.0.0",
+        "min_engine_abi" => 3u64,
         "future_header" => true,
         "detectors" => [],
         "dictionaries" => dicts,
         "locales" => locales
     })
     .unwrap();
-    let abi_v2_path = dir.join("abi_v2.adspack");
-    std::fs::write(&abi_v2_path, build_signed_cbor_pack(&sk, &abi_v2_payload))
-        .expect("write abi_v2 pack");
+    let abi_v3_path = dir.join("abi_v3.adspack");
+    std::fs::write(&abi_v3_path, build_signed_cbor_pack(&sk, &abi_v3_payload))
+        .expect("write abi_v3 pack");
 
-    (m1_path, pub_path, abi_v2_path)
+    (m1_path, pub_path, abi_v3_path)
 }
 
 #[test]
@@ -281,14 +281,14 @@ fn c11_detect_integration() {
         String::from_utf8_lossy(&compile_out.stderr)
     );
 
-    let (m1_pack, m1_pub, abi_v2_pack) = write_m1_test_packs(tmp.path());
+    let (m1_pack, m1_pub, abi_v3_pack) = write_m1_test_packs(tmp.path());
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let run_out = Command::new(&exe_path)
         .arg(fixtures.join("fixture.adspack"))
         .arg(fixtures.join("fixture.pub"))
         .arg(&m1_pack)
         .arg(&m1_pub)
-        .arg(&abi_v2_pack)
+        .arg(&abi_v3_pack)
         .output()
         .expect("run c11_detect binary");
     assert!(

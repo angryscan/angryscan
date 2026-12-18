@@ -813,6 +813,60 @@ impl ExtractorManifestMetadata {
     }
 }
 
+/// Default maximum chunks per `analyze_batch` invocation (`16`).
+pub const DEFAULT_ANALYZER_MAX_BATCH_CHUNKS: u32 = 16;
+/// Default maximum UTF-8 bytes per analyzer chunk (`65536`).
+pub const DEFAULT_ANALYZER_MAX_CHUNK_BYTES: u32 = 65_536;
+/// Minimum allowed `max_chunk_bytes` for an analyzer manifest (`1024`).
+pub const MIN_ANALYZER_CHUNK_BYTES: u32 = 1024;
+
+const fn default_analyzer_max_batch_chunks() -> u32 {
+    DEFAULT_ANALYZER_MAX_BATCH_CHUNKS
+}
+
+const fn default_analyzer_max_chunk_bytes() -> u32 {
+    DEFAULT_ANALYZER_MAX_CHUNK_BYTES
+}
+
+const fn default_analyzer_supports_field_names() -> bool {
+    true
+}
+
+/// Optional `[analyzer]` metadata block in `manifest.toml` (strictly for `kind = "analyzer"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnalyzerManifestMetadata {
+    /// Non-empty list of canonical detector keys targeted by this analyzer.
+    pub target_detectors: Vec<String>,
+    /// Maximum chunks per `analyze_batch` call (`>= 1`, default `16`).
+    #[serde(default = "default_analyzer_max_batch_chunks")]
+    pub max_batch_chunks: u32,
+    /// Maximum UTF-8 bytes per chunk (`>= 1024`, default `65536`).
+    #[serde(default = "default_analyzer_max_chunk_bytes")]
+    pub max_chunk_bytes: u32,
+    /// Whether this analyzer consumes structured `field_name` metadata (default `true`).
+    #[serde(default = "default_analyzer_supports_field_names")]
+    pub supports_field_names: bool,
+    /// Declarative peak RSS estimate in MiB (`>= 1` when specified).
+    #[serde(default)]
+    pub estimated_rss_mib: Option<u32>,
+    /// Optional required ONNX Runtime ABI version label (e.g. `"1.20"`).
+    #[serde(default)]
+    pub ort_abi_version: Option<String>,
+}
+
+impl Default for AnalyzerManifestMetadata {
+    fn default() -> Self {
+        Self {
+            target_detectors: Vec::new(),
+            max_batch_chunks: DEFAULT_ANALYZER_MAX_BATCH_CHUNKS,
+            max_chunk_bytes: DEFAULT_ANALYZER_MAX_CHUNK_BYTES,
+            supports_field_names: true,
+            estimated_rss_mib: None,
+            ort_abi_version: None,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct RawManifest {
     id: String,
@@ -828,6 +882,8 @@ struct RawManifest {
     isolation: PluginIsolation,
     #[serde(default)]
     extractor: Option<ExtractorManifestMetadata>,
+    #[serde(default)]
+    analyzer: Option<AnalyzerManifestMetadata>,
     #[serde(default)]
     config_schema: Option<Value>,
 }
@@ -855,6 +911,8 @@ pub struct PluginManifest {
     pub isolation: PluginIsolation,
     /// Optional `[extractor]` metadata block.
     pub extractor: Option<ExtractorManifestMetadata>,
+    /// Optional `[analyzer]` metadata block (strictly for `kind = "analyzer"`).
+    pub analyzer: Option<AnalyzerManifestMetadata>,
     /// Optional embedded JSON Schema configuration descriptor.
     pub config_schema: Option<Value>,
 }
@@ -914,6 +972,37 @@ impl PluginManifest {
             ))
         })?;
 
+        if let Some(ref analyzer_meta) = raw.analyzer {
+            if raw.kind != PluginKind::Analyzer {
+                return Err(PluginError::InvalidManifest(format!(
+                    "[analyzer] section is only allowed for kind = \"analyzer\", got \"{}\"",
+                    raw.kind.as_str()
+                )));
+            }
+            if analyzer_meta.target_detectors.is_empty()
+                || analyzer_meta.target_detectors.iter().any(String::is_empty)
+            {
+                return Err(PluginError::InvalidManifest(String::from(
+                    "[analyzer].target_detectors must be a non-empty list of non-empty detector keys",
+                )));
+            }
+            if analyzer_meta.max_batch_chunks < 1 {
+                return Err(PluginError::InvalidManifest(String::from(
+                    "[analyzer].max_batch_chunks must be >= 1",
+                )));
+            }
+            if analyzer_meta.max_chunk_bytes < MIN_ANALYZER_CHUNK_BYTES {
+                return Err(PluginError::InvalidManifest(format!(
+                    "[analyzer].max_chunk_bytes must be >= {MIN_ANALYZER_CHUNK_BYTES}"
+                )));
+            }
+            if analyzer_meta.estimated_rss_mib.is_some_and(|v| v < 1) {
+                return Err(PluginError::InvalidManifest(String::from(
+                    "[analyzer].estimated_rss_mib must be >= 1",
+                )));
+            }
+        }
+
         if let Some(ref cfg_schema) = raw.config_schema {
             let _ = ConfigSchema::from_value(cfg_schema.clone())?;
         }
@@ -929,6 +1018,7 @@ impl PluginManifest {
             description: raw.description,
             isolation: raw.isolation,
             extractor: raw.extractor,
+            analyzer: raw.analyzer,
             config_schema: raw.config_schema,
         })
     }

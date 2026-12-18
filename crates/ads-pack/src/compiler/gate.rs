@@ -9,7 +9,9 @@ use ads_validate::{InMemoryDictionaryProvider, ValidatorSpec, Verdict, validate_
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
-use crate::model::{RecognizerSpec, ScoringConfig, default_jurisdiction};
+use crate::model::{
+    ExternalPolicy, RecognizerSpec, ScoringConfig, contains_custom_validator, default_jurisdiction,
+};
 
 use super::error::{CompileError, CompileWarning};
 
@@ -107,6 +109,7 @@ pub(super) struct TestsYaml {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct DetectorYaml {
     pub key: String,
     pub version: Version,
@@ -130,6 +133,8 @@ pub(super) struct DetectorYaml {
     pub recognizer: RecognizerSpec,
     pub scoring: ScoringConfig,
     pub mask_default: MaskConfig,
+    #[serde(default)]
+    pub external: Option<ExternalPolicy>,
     pub tests: TestsYaml,
 }
 
@@ -197,6 +202,17 @@ pub(super) fn run_l0_test_gate(
     let mut custom_plugins = Vec::new();
     collect_custom_plugins(&det.validators, &mut custom_plugins);
 
+    if let Some(ext) = &det.external
+        && contains_custom_validator(&ext.standalone_validators)
+    {
+        return Err(CompileError::TestVectorGateFailed {
+            detector_key: det.key.clone(),
+            kind: "tp",
+            index: 0,
+            reason: String::from("external.standalone_validators must not contain CustomValidator"),
+        });
+    }
+
     if !custom_plugins.is_empty() {
         warnings.push(CompileWarning::CustomValidatorSkipped {
             detector_key: det.key.clone(),
@@ -212,6 +228,7 @@ pub(super) fn run_l0_test_gate(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn run_linear_test_gate(
     det: &DetectorYaml,
     linear: &LinearPattern,
@@ -234,6 +251,10 @@ fn run_linear_test_gate(
                 reason: String::from("no match satisfied Pattern IR and BoundarySpec"),
             });
         }
+        let standalone_validators = det
+            .external
+            .as_ref()
+            .map_or(&[][..], |e| e.standalone_validators.as_slice());
         let passed = boundary_valid.iter().any(|s| {
             let normalized = det.normalizer.normalize(&eff[s.start..s.end]);
             let res = validate_chain(
@@ -243,7 +264,22 @@ fn run_linear_test_gate(
                 Some(dictionaries),
                 None,
             );
-            matches!(res.verdict, Verdict::Pass | Verdict::Unknown)
+            if !matches!(res.verdict, Verdict::Pass | Verdict::Unknown) {
+                return false;
+            }
+            if !standalone_validators.is_empty() {
+                let sa_res = validate_chain(
+                    standalone_validators,
+                    &det.key,
+                    normalized.as_bytes(),
+                    Some(dictionaries),
+                    None,
+                );
+                if !matches!(sa_res.verdict, Verdict::Pass) {
+                    return false;
+                }
+            }
+            true
         });
         if !passed {
             return Err(CompileError::TestVectorGateFailed {
@@ -322,6 +358,30 @@ fn run_pcre2_test_gate(
     warnings.push(CompileWarning::Pcre2MatchingSkipped {
         detector_key: det.key.clone(),
     });
+    let standalone_validators = det
+        .external
+        .as_ref()
+        .map_or(&[][..], |e| e.standalone_validators.as_slice());
+    if !standalone_validators.is_empty() {
+        for (idx, tp) in det.tests.tp.iter().enumerate() {
+            let normalized = det.normalizer.normalize(&tp.text);
+            let sa_res = validate_chain(
+                standalone_validators,
+                &det.key,
+                normalized.as_bytes(),
+                Some(dictionaries),
+                None,
+            );
+            if !matches!(sa_res.verdict, Verdict::Pass) {
+                return Err(CompileError::TestVectorGateFailed {
+                    detector_key: det.key.clone(),
+                    kind: "tp",
+                    index: idx,
+                    reason: String::from("PCRE2 tp vector failed standalone_validators"),
+                });
+            }
+        }
+    }
     let has_builtin = det.validators.iter().any(has_builtin_validator);
     if !has_builtin {
         warnings.push(CompileWarning::TestVectorValidatorSkipped {

@@ -154,7 +154,8 @@ impl LocatorResolverDelegate for PluginLocatorDelegate {
         } else {
             top_ext
         };
-        let tail = &locator.segments[archive_depth..];
+        let raw_tail = &locator.segments[archive_depth..];
+        let (tail, _) = ads_reveal::strip_trailing_utf8_span(raw_tail);
         let matches_db_target = || match target_ext {
             Some(ext) => self.matches_extension(ext),
             None => !file_path.as_os_str().is_empty() && file_path.is_file(),
@@ -203,20 +204,21 @@ impl LocatorResolverDelegate for PluginLocatorDelegate {
             ctx,
             cancel_bridge: Arc::clone(&cancel_bridge),
         };
-        let resolved = match ctx.cancel {
-            None => self
-                .backend
-                .resolve_locator_text(&mut ra_source, segments, None),
-            Some(CancelToken::Flag(flag)) => {
-                self.backend
-                    .resolve_locator_text(&mut ra_source, segments, Some(flag))
+        let (parent_segments, _) = ads_reveal::strip_trailing_utf8_span(segments);
+        let resolved =
+            match ctx.cancel {
+                None => self
+                    .backend
+                    .resolve_locator_text(&mut ra_source, parent_segments, None),
+                Some(CancelToken::Flag(flag)) => {
+                    self.backend
+                        .resolve_locator_text(&mut ra_source, parent_segments, Some(flag))
+                }
+                Some(CancelToken::Callback(cb)) => self
+                    .backend
+                    .resolve_locator_text_with_cancel_fn(&mut ra_source, parent_segments, Some(cb)),
             }
-            Some(CancelToken::Callback(cb)) => {
-                self.backend
-                    .resolve_locator_text_with_cancel_fn(&mut ra_source, segments, Some(cb))
-            }
-        }
-        .map_err(|err| map_plugin_error_to_extract_error(err, ctx))?;
+            .map_err(|err| map_plugin_error_to_extract_error(err, ctx))?;
 
         Ok(resolved.map(|r| ResolvedPluginLeafText {
             text: r.text,
@@ -561,6 +563,209 @@ mod tests {
         assert!(
             !zip_doc_delegate.supports(outer_zip.path(), &doc_in_nested),
             "non-container delegate must not fall back to earlier archive segment or top_ext"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines, clippy::items_after_statements)]
+    fn plugin_locator_delegate_strips_trailing_utf8_span_before_v1_2_c_abi_and_verifies_400b_ml() {
+        use std::collections::BTreeMap;
+        use std::sync::Mutex;
+
+        use ads_extract::FormatLocatorResolver;
+        use ads_mask::MaskConfig;
+        use ads_pack::{Detector, ExternalPolicy, RecognizerSpec, ScoringConfig};
+        use ads_pattern::{BoundaryRule, BoundarySpec, LinearPattern, PatternSpec};
+        use ads_reveal::{
+            InMemoryDetectorCatalog, LedgerMasterKey, LocatorResolver, ResolveLocatorRequest,
+            ResolveOutcome, SpanVerifyStatus,
+        };
+        use ads_types::{FindingFlags, NORMALIZER_VERSION_V1, Normalizer, Severity};
+
+        let long_entity = format!("Dr. {}", "A".repeat(396));
+        assert_eq!(long_entity.len(), 400);
+        let page_text = format!("Header: {long_entity} end.");
+        let span_start = page_text.find(&long_entity).unwrap() as u64;
+        let span_end = span_start + long_entity.len() as u64;
+
+        let observed_segments: Arc<Mutex<Vec<Vec<LocatorSegment>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+
+        struct RecordingPdfBackend {
+            page_text: String,
+            observed_segments: Arc<Mutex<Vec<Vec<LocatorSegment>>>>,
+        }
+
+        impl ExtractorRuntimeBackend for RecordingPdfBackend {
+            fn extractor_capabilities(
+                &self,
+                _cancel: Option<&AtomicBool>,
+            ) -> Result<Option<RuntimeExtractorCapabilities>, PluginError> {
+                Ok(None)
+            }
+
+            fn probe(
+                &self,
+                _info: &RuntimeProbeInfo,
+                _cancel: Option<&AtomicBool>,
+            ) -> Result<RuntimeExtractorTierScore, PluginError> {
+                Ok(RuntimeExtractorTierScore {
+                    supported: true,
+                    probe_match: RuntimeProbeMatch::Magic,
+                    confidence: 100,
+                    tier: 1,
+                    priority: 10,
+                })
+            }
+
+            fn extract_stream(
+                &self,
+                _source: &mut dyn RuntimeExtractorSource,
+                _ctx: &RuntimeExtractContext,
+                _sink: &mut dyn RuntimeExtractorSink<'_>,
+                _cancel: Option<&AtomicBool>,
+            ) -> Result<RuntimeExtractOutcome, PluginError> {
+                unreachable!()
+            }
+
+            fn resolve_locator_text(
+                &self,
+                _source: &mut dyn RuntimeExtractorSource,
+                segments: &[LocatorSegment],
+                _cancel: Option<&AtomicBool>,
+            ) -> Result<Option<RuntimeResolvedLocatorText>, PluginError> {
+                self.observed_segments
+                    .lock()
+                    .unwrap()
+                    .push(segments.to_vec());
+                Ok(Some(RuntimeResolvedLocatorText {
+                    text: self.page_text.clone(),
+                    format: Some(String::from("pdf")),
+                    schema: None,
+                    table: None,
+                    row_locator: None,
+                    column_name: None,
+                    header_line: None,
+                }))
+            }
+
+            fn resolve_archive_entry<'a>(
+                &self,
+                _source: &mut dyn RuntimeExtractorSource,
+                _entry_path: &str,
+                _child_stream: Box<dyn RuntimeChildStream + 'a>,
+                _cancel: Option<&AtomicBool>,
+            ) -> Result<(), PluginError> {
+                Ok(())
+            }
+        }
+
+        let pdf_caps = RuntimeExtractorCapabilities {
+            format_name: String::from("pdf"),
+            supported_formats: vec![String::from("pdf")],
+            supports_structured_records: false,
+            supports_reveal_resolve: true,
+            is_container: false,
+            ..RuntimeExtractorCapabilities::default()
+        };
+        let backend = Arc::new(RecordingPdfBackend {
+            page_text: page_text.clone(),
+            observed_segments: Arc::clone(&observed_segments),
+        });
+        let delegate = Arc::new(
+            PluginLocatorDelegate::new("ads-extractor-pdfium", pdf_caps, backend)
+                .with_extensions(["pdf"]),
+        );
+
+        let pdf_file = tempfile::Builder::new()
+            .suffix(".pdf")
+            .tempfile()
+            .expect("create stub pdf");
+        std::fs::write(pdf_file.path(), b"%PDF-1.7\n%%stub-delegated-only\n").unwrap();
+
+        let loc = Locator::new(
+            format!("file://{}", pdf_file.path().display()),
+            vec![
+                LocatorSegment::DocumentPage { page: 1 },
+                LocatorSegment::Utf8Span {
+                    start: span_start,
+                    end: span_end,
+                },
+            ],
+        );
+        assert!(
+            delegate.supports(pdf_file.path(), &loc),
+            "PluginLocatorDelegate::supports must accept trailing Utf8Span"
+        );
+
+        let detector = Detector {
+            id: ads_types::DetectorId(1),
+            key: String::from("ml.person.name"),
+            version: "1.0.0".parse().unwrap(),
+            severity: Severity::High,
+            category: String::from("pii"),
+            jurisdiction: String::from("global"),
+            tags: Vec::new(),
+            pattern: PatternSpec::Linear(LinearPattern::parse(r"SHORT[0-9]{2}").unwrap()),
+            capabilities_required: Vec::new(),
+            boundary: BoundaryRule::new(BoundarySpec::WordUnicode, BoundarySpec::WordUnicode),
+            normalizer: Normalizer::Raw,
+            normalizer_version: NORMALIZER_VERSION_V1,
+            validators: Vec::new(),
+            recognizer: RecognizerSpec::Regex,
+            scoring: ScoringConfig {
+                prior: 0.0,
+                report_threshold: 0.5,
+                pattern_llr: 1.0,
+                field_weights: BTreeMap::new(),
+                context_weights: BTreeMap::new(),
+                left_ctx: 0,
+                right_ctx: 0,
+                full_cell_llr: 0.0,
+                field_token_weights: BTreeMap::new(),
+                peer_detector_weights: BTreeMap::new(),
+                high_recall_threshold: None,
+                external_llr_weight: 1.0,
+            },
+            mask_default: MaskConfig::redact_label(),
+            external: Some(ExternalPolicy {
+                allow_standalone: true,
+                ..ExternalPolicy::default()
+            }),
+        };
+        let mut catalog = InMemoryDetectorCatalog::new();
+        catalog.insert(detector);
+        let key = LedgerMasterKey::from_bytes([0x21u8; 32]);
+        let hmac = key.compute_value_hmac(
+            "ml.person.name",
+            NORMALIZER_VERSION_V1,
+            long_entity.as_bytes(),
+        );
+
+        let resolver = FormatLocatorResolver::new().with_delegate(delegate);
+        let mut req = ResolveLocatorRequest::new(
+            pdf_file.path(),
+            &loc,
+            "ml.person.name",
+            *key.key_id(),
+            hmac,
+        );
+        req.finding_flags = FindingFlags::EXTERNAL_ANALYZER;
+
+        match resolver.resolve(&req, &catalog, &key) {
+            ResolveOutcome::Resolved(span) => {
+                assert_eq!(span.status, SpanVerifyStatus::Verified);
+                assert_eq!(span.matched_value.as_str(), long_entity);
+            }
+            other => panic!("expected Verified via PluginLocatorDelegate, got {other:?}"),
+        }
+
+        let recorded = observed_segments.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0],
+            vec![LocatorSegment::DocumentPage { page: 1 }],
+            "C-ABI v1.2 backend must NEVER receive trailing Utf8Span"
         );
     }
 }

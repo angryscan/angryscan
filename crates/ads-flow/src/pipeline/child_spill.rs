@@ -22,6 +22,7 @@ const SEG_SPREADSHEET_CELL: u8 = 3;
 const SEG_DB_CELL: u8 = 4;
 const SEG_JSON_PATH: u8 = 5;
 const SEG_DB_RECORD: u8 = 6;
+const SEG_UTF8_SPAN: u8 = 7;
 
 static SPILL_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -291,6 +292,11 @@ fn write_segment(w: &mut impl Write, seg: &LocatorSegment) -> io::Result<()> {
                 None => w.write_all(&[0]),
             }
         }
+        LocatorSegment::Utf8Span { start, end } => {
+            w.write_all(&[SEG_UTF8_SPAN])?;
+            write_u64(w, *start)?;
+            write_u64(w, *end)
+        }
     }
 }
 
@@ -342,6 +348,10 @@ fn read_segment(r: &mut impl Read) -> io::Result<LocatorSegment> {
                 byte_range,
             })
         }
+        SEG_UTF8_SPAN => Ok(LocatorSegment::Utf8Span {
+            start: read_u64(r)?,
+            end: read_u64(r)?,
+        }),
         other => Err(io::Error::new(
             ErrorKind::InvalidData,
             format!("unknown locator segment tag {other}"),

@@ -31,8 +31,8 @@ pub use index::{
     StringDict, UNSET_DICT_ID,
 };
 pub use meta::{
-    DEFAULT_DISTINCT_SPILL_THRESHOLD_BYTES, DetectorManifestEntry, SCAN_META_SCHEMA_VERSION,
-    ScanMeta, ScanStoreConfig, generate_scan_ulid,
+    ActiveAnalyzerMeta, DEFAULT_DISTINCT_SPILL_THRESHOLD_BYTES, DetectorManifestEntry,
+    SCAN_META_SCHEMA_VERSION, ScanMeta, ScanStoreConfig, generate_scan_ulid,
 };
 pub use occ::{OCC_TARGET_FRAME_BYTES, OccFrameRef, OccSegmentReader, OccSegmentWriter};
 pub use store::{ScanStore, StoreWorkerWriter};

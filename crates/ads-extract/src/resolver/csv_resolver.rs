@@ -3,7 +3,7 @@
 
 use ads_reveal::{
     LedgerMasterKey, ResolveLocatorRequest, ResolveOutcome, ResolvedContextMeta,
-    ResolvedLocatorSpan, SpanVerifyStatus,
+    ResolvedLocatorSpan, SpanVerifyStatus, is_external_analyzer_locator,
 };
 use ads_types::LocatorSegment;
 use memchr::{memchr, memrchr};
@@ -16,8 +16,9 @@ use crate::text::{DetectedSample, TextEncoding, detect_text_encoding};
 
 use super::verify_util::{
     CatalogRule, MAX_CONTEXT_RADIUS_CHARS, align_window_affix_bytes, bom_len_for_encoding,
-    build_prefixed_context_window, decode_without_bom, head_chars, parse_encoding_label,
-    search_and_verify_in_text, verify_raw_slice_in_window,
+    build_context_window, build_prefixed_context_window, decode_without_bom, head_chars,
+    parse_encoding_label, search_and_verify_in_text, verify_raw_slice_in_window,
+    verify_utf8_span_window,
 };
 
 const CSV_HEAD_READ_BYTES: usize = 64 * 1024;
@@ -28,6 +29,7 @@ pub(crate) struct CsvTarget {
     pub(crate) cell: Option<(u32, u32)>,
     pub(crate) raw_start: u64,
     pub(crate) raw_end: u64,
+    pub(crate) utf8_span: Option<(u64, u64)>,
 }
 
 struct CsvHeaderInfo {
@@ -110,13 +112,21 @@ pub(crate) fn resolve_csv_from_source(
     rule: CatalogRule<'_>,
     master_key: &LedgerMasterKey,
 ) -> ResolveOutcome {
+    let is_ext = is_external_analyzer_locator(req.finding_flags, req.locator);
+    let invalid_status = if is_ext {
+        SpanVerifyStatus::Unverifiable
+    } else {
+        SpanVerifyStatus::NotAMatch
+    };
     let total_len = source.len();
     if total_len == 0 {
         return ResolveOutcome::Resolved(ResolvedLocatorSpan {
             matched_value: Zeroizing::new(String::new()),
-            status: SpanVerifyStatus::NotAMatch,
+            status: invalid_status,
             context_window: Zeroizing::new(String::new()),
             match_range_in_window: 0..0,
+            leaf_window_byte_offset: 0,
+            leaf_coordinates_non_utf8: false,
             metadata: ResolvedContextMeta {
                 format: Some(String::from("csv")),
                 archive_path,
@@ -154,7 +164,7 @@ pub(crate) fn resolve_csv_from_source(
             base_quoted.saturating_add(64)
         }
     } else {
-        let m = rule.max_match_bytes() as u64;
+        let m = rule.effective_max_match_bytes(is_ext) as u64;
         if hdr.encoding.is_utf16() {
             m.saturating_mul(2)
         } else {
@@ -169,9 +179,11 @@ pub(crate) fn resolve_csv_from_source(
     {
         return ResolveOutcome::Resolved(ResolvedLocatorSpan {
             matched_value: Zeroizing::new(String::new()),
-            status: SpanVerifyStatus::NotAMatch,
+            status: invalid_status,
             context_window: Zeroizing::new(String::new()),
             match_range_in_window: 0..0,
+            leaf_window_byte_offset: 0,
+            leaf_coordinates_non_utf8: hdr.encoding != TextEncoding::Utf8,
             metadata: ResolvedContextMeta {
                 format: Some(String::from("csv")),
                 archive_path,
@@ -221,6 +233,7 @@ pub(crate) fn resolve_csv_from_source(
             archive_path,
             row,
             col,
+            target.utf8_span,
             radius,
             req,
             rule,
@@ -379,7 +392,7 @@ fn find_line_bounds(
     (line_start_rel, line_end_no_nl, line_end_with_nl)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn resolve_csv_flat_span(
     win: &CsvRowWindow,
     hdr: &CsvHeaderInfo,
@@ -392,6 +405,7 @@ fn resolve_csv_flat_span(
     rule: CatalogRule<'_>,
     master_key: &LedgerMasterKey,
 ) -> ResolveOutcome {
+    let is_ext = is_external_analyzer_locator(req.finding_flags, req.locator);
     let (matched_value, status) = match verify_raw_slice_in_window(
         &win.win_bytes,
         win.win_start,
@@ -402,6 +416,7 @@ fn resolve_csv_flat_span(
         raw_end,
         hdr.encoding,
         rule,
+        is_ext,
         req.custom_validator,
         master_key,
         req.expected_value_hmac,
@@ -410,29 +425,35 @@ fn resolve_csv_flat_span(
         Err(err) => return *err,
     };
 
-    let (prefix_bytes, suffix_bytes) = align_window_affix_bytes(
-        &win.win_bytes[win.line_start_rel..win.rel_start],
-        &win.win_bytes[win.rel_end..win.line_end_no_nl],
-        win.win_start,
-        0,
-        !(win.line_start_rel == 0 && win.win_start > hdr.bom_u64),
-        !(win.line_end_no_nl == win.win_bytes.len() && win.win_end < total_len),
-        hdr.encoding,
-    );
+    let line_starts_at_row_start = !(win.line_start_rel == 0 && win.win_start > hdr.bom_u64);
+    let line_ends_at_row_end =
+        !(win.line_end_no_nl == win.win_bytes.len() && win.win_end < total_len);
 
-    let prefix_str = Zeroizing::new(decode_without_bom(hdr.encoding, prefix_bytes));
-    let suffix_str = Zeroizing::new(decode_without_bom(hdr.encoding, suffix_bytes));
+    let (col_idx, prefix_str, suffix_str) = if hdr.encoding.is_utf16() {
+        let (prefix_bytes, suffix_bytes) = align_window_affix_bytes(
+            &win.win_bytes[win.line_start_rel..win.rel_start],
+            &win.win_bytes[win.rel_end..win.line_end_no_nl],
+            win.win_start,
+            0,
+            line_starts_at_row_start,
+            line_ends_at_row_end,
+            hdr.encoding,
+        );
+        let mut prefix_str = Zeroizing::new(decode_without_bom(hdr.encoding, prefix_bytes));
+        let mut suffix_str = Zeroizing::new(decode_without_bom(hdr.encoding, suffix_bytes));
 
-    let col_idx = if hdr.encoding.is_utf16() {
         let mut line_utf8 = Zeroizing::new(String::with_capacity(
             prefix_str.len() + matched_value.len() + suffix_str.len(),
         ));
         line_utf8.push_str(&prefix_str);
-        let span_s = u64::try_from(line_utf8.len()).unwrap_or(u64::MAX);
+        let match_start_utf8 = line_utf8.len();
+        let span_s = u64::try_from(match_start_utf8).unwrap_or(u64::MAX);
         line_utf8.push_str(&matched_value);
-        let span_e = u64::try_from(line_utf8.len()).unwrap_or(u64::MAX);
+        let match_end_utf8 = line_utf8.len();
+        let span_e = u64::try_from(match_end_utf8).unwrap_or(u64::MAX);
         line_utf8.push_str(&suffix_str);
-        determine_csv_col_index(
+
+        let (col_idx, cell_range) = locate_csv_col_and_cell_range(
             line_utf8.as_bytes(),
             0,
             hdr.delimiter,
@@ -440,9 +461,28 @@ fn resolve_csv_flat_span(
             TextEncoding::Utf8,
             span_s,
             span_e,
-        )
+        );
+        if req.restrict_context_to_leaf {
+            if line_starts_at_row_start
+                && line_ends_at_row_end
+                && let Some((cs, ce)) = cell_range
+                && let (Ok(cs), Ok(ce)) = (usize::try_from(cs), usize::try_from(ce))
+                && cs <= match_start_utf8
+                && match_end_utf8 <= ce
+                && ce <= line_utf8.len()
+                && line_utf8.is_char_boundary(cs)
+                && line_utf8.is_char_boundary(ce)
+            {
+                prefix_str = Zeroizing::new(line_utf8[cs..match_start_utf8].to_owned());
+                suffix_str = Zeroizing::new(line_utf8[match_end_utf8..ce].to_owned());
+            } else {
+                prefix_str.clear();
+                suffix_str.clear();
+            }
+        }
+        (col_idx, prefix_str, suffix_str)
     } else {
-        determine_csv_col_index(
+        let (col_idx, cell_range) = locate_csv_col_and_cell_range(
             &win.win_bytes[win.line_start_rel..win.line_end_with_nl],
             win.win_start + u64::try_from(win.line_start_rel).unwrap_or(0),
             hdr.delimiter,
@@ -450,18 +490,59 @@ fn resolve_csv_flat_span(
             hdr.encoding,
             raw_start,
             raw_end,
-        )
+        );
+        let (prefix_bytes, suffix_bytes) = if req.restrict_context_to_leaf {
+            if line_starts_at_row_start
+                && line_ends_at_row_end
+                && let Some((cell_start, cell_end)) = cell_range
+            {
+                let c_start_rel = usize::try_from(cell_start.saturating_sub(win.win_start))
+                    .unwrap_or(win.rel_start)
+                    .clamp(win.line_start_rel, win.rel_start);
+                let c_end_rel = usize::try_from(cell_end.saturating_sub(win.win_start))
+                    .unwrap_or(win.rel_end)
+                    .clamp(win.rel_end, win.line_end_no_nl);
+                align_window_affix_bytes(
+                    &win.win_bytes[c_start_rel..win.rel_start],
+                    &win.win_bytes[win.rel_end..c_end_rel],
+                    win.win_start,
+                    0,
+                    true,
+                    true,
+                    hdr.encoding,
+                )
+            } else {
+                (&[][..], &[][..])
+            }
+        } else {
+            align_window_affix_bytes(
+                &win.win_bytes[win.line_start_rel..win.rel_start],
+                &win.win_bytes[win.rel_end..win.line_end_no_nl],
+                win.win_start,
+                0,
+                line_starts_at_row_start,
+                line_ends_at_row_end,
+                hdr.encoding,
+            )
+        };
+        let prefix_str = Zeroizing::new(decode_without_bom(hdr.encoding, prefix_bytes));
+        let suffix_str = Zeroizing::new(decode_without_bom(hdr.encoding, suffix_bytes));
+        (col_idx, prefix_str, suffix_str)
     };
     let column_name = hdr.has_headers.then(|| col_name_for(&hdr.headers, col_idx));
 
     let (context_window, match_range_in_window) =
         build_prefixed_context_window(&prefix_str, &matched_value, &suffix_str, radius);
+    let leaf_window_byte_offset =
+        raw_start.saturating_sub(u64::try_from(match_range_in_window.start).unwrap_or(0));
 
     ResolveOutcome::Resolved(ResolvedLocatorSpan {
         matched_value,
         status,
         context_window,
         match_range_in_window,
+        leaf_window_byte_offset,
+        leaf_coordinates_non_utf8: hdr.encoding != TextEncoding::Utf8,
         metadata: ResolvedContextMeta {
             format: Some(String::from("csv")),
             column_name,
@@ -473,7 +554,7 @@ fn resolve_csv_flat_span(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn resolve_csv_escaped_cell(
     win: &CsvRowWindow,
     hdr: &CsvHeaderInfo,
@@ -481,6 +562,7 @@ fn resolve_csv_escaped_cell(
     archive_path: Option<String>,
     row: u32,
     col: u32,
+    utf8_span: Option<(u64, u64)>,
     radius: usize,
     req: &ResolveLocatorRequest<'_>,
     rule: CatalogRule<'_>,
@@ -488,17 +570,59 @@ fn resolve_csv_escaped_cell(
 ) -> ResolveOutcome {
     let raw_cell = &win.win_bytes[win.rel_start..win.rel_end];
     let cell_text = Zeroizing::new(unescape_raw_quoted_cell(raw_cell, hdr.encoding));
+    let is_ext = is_external_analyzer_locator(req.finding_flags, req.locator);
+    let invalid_status = if is_ext {
+        SpanVerifyStatus::Unverifiable
+    } else {
+        SpanVerifyStatus::NotAMatch
+    };
 
-    let (span_in_cell, matched_value, status) = match search_and_verify_in_text(
-        &cell_text,
-        true,
-        rule,
-        req.custom_validator,
-        master_key,
-        req.expected_value_hmac,
-    ) {
-        Ok(res) => res,
-        Err(err) => return *err,
+    let (span_in_cell, matched_value, status) = if let Some((us, ue)) = utf8_span {
+        let len_u64 = cell_text.len() as u64;
+        let max_match = rule.effective_max_match_bytes(is_ext) as u64;
+        if us > ue || ue > len_u64 || (ue - us) > max_match {
+            (0..0, Zeroizing::new(String::new()), invalid_status)
+        } else {
+            let s = usize::try_from(us).unwrap_or(0);
+            let e = usize::try_from(ue).unwrap_or(0);
+            if !cell_text.is_char_boundary(s) || !cell_text.is_char_boundary(e) {
+                (0..0, Zeroizing::new(String::new()), invalid_status)
+            } else {
+                let st = match verify_utf8_span_window(
+                    &cell_text,
+                    s..e,
+                    true,
+                    true,
+                    rule,
+                    is_ext,
+                    req.custom_validator,
+                    master_key,
+                    req.expected_value_hmac,
+                ) {
+                    Ok(st) => st,
+                    Err(err) => return *err,
+                };
+                (s..e, Zeroizing::new(String::from(&cell_text[s..e])), st)
+            }
+        }
+    } else if is_ext {
+        (
+            0..0,
+            Zeroizing::new(String::new()),
+            SpanVerifyStatus::Unverifiable,
+        )
+    } else {
+        match search_and_verify_in_text(
+            &cell_text,
+            true,
+            rule,
+            req.custom_validator,
+            master_key,
+            req.expected_value_hmac,
+        ) {
+            Ok(res) => res,
+            Err(err) => return *err,
+        }
     };
 
     let (row_prefix_bytes, row_suffix_bytes) = align_window_affix_bytes(
@@ -514,8 +638,18 @@ fn resolve_csv_escaped_cell(
     let row_prefix_str = Zeroizing::new(decode_without_bom(hdr.encoding, row_prefix_bytes));
     let row_suffix_str = Zeroizing::new(decode_without_bom(hdr.encoding, row_suffix_bytes));
 
-    let (context_window, match_range_in_window) =
-        if span_in_cell.start < span_in_cell.end || !matched_value.is_empty() {
+    let (context_window, match_range_in_window, leaf_window_byte_offset) =
+        if req.restrict_context_to_leaf || is_ext {
+            if span_in_cell.start < span_in_cell.end || !matched_value.is_empty() {
+                let (win_s, range) = build_context_window(&cell_text, span_in_cell.clone(), radius);
+                let off =
+                    u64::try_from(span_in_cell.start.saturating_sub(range.start)).unwrap_or(0);
+                (win_s, range, off)
+            } else {
+                let trunc = head_chars(&cell_text, radius.saturating_mul(2).max(128));
+                (Zeroizing::new(String::from(trunc)), 0..0, 0)
+            }
+        } else if span_in_cell.start < span_in_cell.end || !matched_value.is_empty() {
             let mut full_prefix = Zeroizing::new(String::with_capacity(
                 row_prefix_str.len() + span_in_cell.start,
             ));
@@ -528,7 +662,10 @@ fn resolve_csv_escaped_cell(
             full_suffix.push_str(&cell_text[span_in_cell.end..]);
             full_suffix.push_str(&row_suffix_str);
 
-            build_prefixed_context_window(&full_prefix, &matched_value, &full_suffix, radius)
+            let (win_s, range) =
+                build_prefixed_context_window(&full_prefix, &matched_value, &full_suffix, radius);
+            let off = u64::try_from(span_in_cell.start.saturating_sub(range.start)).unwrap_or(0);
+            (win_s, range, off)
         } else {
             let mut row_full = Zeroizing::new(String::with_capacity(
                 row_prefix_str.len() + cell_text.len() + row_suffix_str.len(),
@@ -537,7 +674,7 @@ fn resolve_csv_escaped_cell(
             row_full.push_str(&cell_text);
             row_full.push_str(&row_suffix_str);
             let trunc = head_chars(&row_full, radius.saturating_mul(2).max(128));
-            (Zeroizing::new(String::from(trunc)), 0..0)
+            (Zeroizing::new(String::from(trunc)), 0..0, 0)
         };
 
     ResolveOutcome::Resolved(ResolvedLocatorSpan {
@@ -545,6 +682,8 @@ fn resolve_csv_escaped_cell(
         status,
         context_window,
         match_range_in_window,
+        leaf_window_byte_offset,
+        leaf_coordinates_non_utf8: false,
         metadata: ResolvedContextMeta {
             format: Some(String::from("csv")),
             column_name: hdr.has_headers.then(|| col_name_for(&hdr.headers, col)),
@@ -614,7 +753,7 @@ fn parse_header_row(
     (false, Vec::new(), None)
 }
 
-fn determine_csv_col_index(
+fn locate_csv_col_and_cell_range(
     line_bytes: &[u8],
     line_base: u64,
     delimiter: u8,
@@ -622,7 +761,7 @@ fn determine_csv_col_index(
     encoding: TextEncoding,
     raw_start: u64,
     raw_end: u64,
-) -> u32 {
+) -> (u32, Option<(u64, u64)>) {
     if let ParseRowOutcome::Complete { row, .. } = parse_single_row(
         line_bytes, 0, line_base, delimiter, headers, 1, true, encoding,
     ) {
@@ -632,7 +771,7 @@ fn determine_csv_col_index(
                 && *start <= raw_start
                 && raw_end <= *end
             {
-                return u32::try_from(idx).unwrap_or(u32::MAX);
+                return (u32::try_from(idx).unwrap_or(u32::MAX), Some((*start, *end)));
             }
         }
     }
@@ -655,7 +794,7 @@ fn determine_csv_col_index(
         }
         i += 1;
     }
-    col
+    (col, None)
 }
 
 fn unescape_raw_quoted_cell(raw: &[u8], encoding: TextEncoding) -> String {

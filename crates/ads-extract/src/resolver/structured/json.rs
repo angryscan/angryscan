@@ -75,7 +75,11 @@ pub(crate) fn resolve_jsonl_from_source(
     };
 
     if raw_start > raw_end || raw_end > total_len {
-        return BestCandidate::empty().into_outcome(meta);
+        let mut empty = BestCandidate::empty();
+        if ads_reveal::is_external_analyzer_locator(req.finding_flags, req.locator) {
+            empty.status = SpanVerifyStatus::Unverifiable;
+        }
+        return empty.into_outcome(meta);
     }
     let span_len = raw_end - raw_start;
     if span_len > MAX_STRUCTURED_LINE_BYTES {
@@ -127,6 +131,8 @@ pub(crate) fn resolve_jsonl_from_source(
         best.status,
         SpanVerifyStatus::Verified | SpanVerifyStatus::UnverifiedPluginError
     ) && !best.matched_value.is_empty()
+        && !req.restrict_context_to_leaf
+        && !ads_reveal::is_external_analyzer_locator(req.finding_flags, req.locator)
     {
         let needle = best.matched_value.as_str();
         if let Some(first) = line_str.find(needle)

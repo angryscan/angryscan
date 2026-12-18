@@ -10,7 +10,7 @@ use ads_detect::{
 };
 use ads_mask::{MaskConfig, MaskStrategy, mask_str_with_label};
 use ads_pack::Detector;
-use ads_types::{DetectorId, Hmac256, Locator};
+use ads_types::{DetectorId, FindingFlags, Hmac256, Locator, LocatorSegment};
 use ads_validate::{CustomValidator, DictionaryProvider};
 use zeroize::Zeroizing;
 
@@ -21,12 +21,32 @@ use crate::resolver::{
 };
 use crate::source_provider::{SourceLocatorProvider, is_non_file_uri, parse_file_uri_to_path};
 use crate::verify::{
-    DetectorCatalog, SpanVerifyStatus, UserRegexSpec, UserSignatureSpec, lookup_catalog_rule,
+    DetectorCatalog, SpanVerifyStatus, UserRegexSpec, UserSignatureSpec,
+    extract_leaf_and_byte_range, lookup_catalog_rule,
 };
 
 /// Extra characters requested around the display radius so neighboring PII near window edges
 /// is still recognized before final snippet slicing in [`ContextDisplayMode::MaskAllFindings`].
 pub const DEFAULT_SCAN_MARGIN_CHARS: usize = 64;
+
+/// Deterministic fail-closed marker emitted instead of surrounding context in
+/// [`ContextDisplayMode::MaskAllFindings`] when external ML analyzers were active and the
+/// object's finding ledger is unavailable or truncated (`ObjectFlags::LOCATORS_TRUNCATED`).
+pub const CONTEXT_REDACTED_ML_LEDGER_UNAVAILABLE: &str = "[CONTEXT_REDACTED_ML_LEDGER_UNAVAILABLE]";
+
+/// Sibling finding span projected from `ScanStore` for [`ContextDisplayMode::MaskAllFindings`]
+/// without re-running external ML analyzers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiblingFindingSpan {
+    /// Canonical detector key (used for `RedactLabel` masking).
+    pub detector_key: String,
+    /// Normalized leaf locator segments (without trailing `Utf8Span` / narrowed `FileByteRange`).
+    pub leaf_segments: Vec<LocatorSegment>,
+    /// Byte range `[start, end)` within the canonical UTF-8 text of `leaf_segments`.
+    pub byte_range: (u64, u64),
+    /// Masking configuration for this sibling finding.
+    pub mask_default: MaskConfig,
+}
 
 /// Context sanitization mode for [`RevealContextService`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -56,6 +76,8 @@ pub struct RevealContextRequest<'a> {
     pub key_id: [u8; 32],
     /// Expected injective `value_hmac` recorded at scan time.
     pub expected_value_hmac: Hmac256,
+    /// Finding flags recorded at scan time (e.g. [`FindingFlags::EXTERNAL_ANALYZER`]).
+    pub finding_flags: FindingFlags,
     /// Optional explicit text encoding label (`None` auto-detects BOM or defaults to UTF-8).
     pub encoding: Option<String>,
     /// Context display/sanitization mode (defaults to [`ContextDisplayMode::MaskAllFindings`]).
@@ -64,6 +86,12 @@ pub struct RevealContextRequest<'a> {
     pub context_radius_chars: usize,
     /// Optional external plugin validator host.
     pub custom_validator: Option<&'a dyn CustomValidator>,
+    /// Sibling findings from the same object ledger projected into [`ContextDisplayMode::MaskAllFindings`].
+    pub sibling_findings: &'a [SiblingFindingSpan],
+    /// Whether external ML analyzers were active for this scan or workspace.
+    pub scan_had_analyzers: bool,
+    /// Whether the object's finding ledger is unavailable or truncated (`LOCATORS_TRUNCATED`).
+    pub ledger_unavailable_or_truncated: bool,
 }
 
 impl<'a> RevealContextRequest<'a> {
@@ -84,10 +112,14 @@ impl<'a> RevealContextRequest<'a> {
             detector_key,
             key_id,
             expected_value_hmac,
+            finding_flags: FindingFlags::EMPTY,
             encoding: None,
             mode: ContextDisplayMode::MaskAllFindings,
             context_radius_chars: DEFAULT_CONTEXT_RADIUS_CHARS,
             custom_validator: None,
+            sibling_findings: &[],
+            scan_had_analyzers: false,
+            ledger_unavailable_or_truncated: false,
         }
     }
 }
@@ -100,10 +132,17 @@ impl fmt::Debug for RevealContextRequest<'_> {
             .field("locator", &self.locator)
             .field("detector_key", &self.detector_key)
             .field("key_id", &hex::encode(self.key_id))
+            .field("finding_flags", &self.finding_flags)
             .field("encoding", &self.encoding)
             .field("mode", &self.mode)
             .field("context_radius_chars", &self.context_radius_chars)
             .field("has_custom_validator", &self.custom_validator.is_some())
+            .field("sibling_findings_len", &self.sibling_findings.len())
+            .field("scan_had_analyzers", &self.scan_had_analyzers)
+            .field(
+                "ledger_unavailable_or_truncated",
+                &self.ledger_unavailable_or_truncated,
+            )
             .finish()
     }
 }
@@ -373,10 +412,13 @@ impl RevealContextService {
             detector_key: req.detector_key,
             key_id: req.key_id,
             expected_value_hmac: req.expected_value_hmac,
+            finding_flags: req.finding_flags,
             encoding: req.encoding.clone(),
             context_radius_chars: resolve_radius,
             custom_validator: req.custom_validator,
             source_provider: effective_provider,
+            restrict_context_to_leaf: req.scan_had_analyzers
+                && req.mode == ContextDisplayMode::MaskAllFindings,
         };
 
         let outcome = if let Some(uri) = req.source_uri.filter(|u| is_non_file_uri(u)) {
@@ -495,6 +537,21 @@ impl RevealContextService {
                 }
             }
             ContextDisplayMode::MaskAllFindings => {
+                if req.scan_had_analyzers
+                    && (req.ledger_unavailable_or_truncated || span.leaf_coordinates_non_utf8)
+                {
+                    return RevealContextOutcome::Revealed {
+                        snippet: Zeroizing::new(String::from(
+                            CONTEXT_REDACTED_ML_LEDGER_UNAVAILABLE,
+                        )),
+                        matched_value: None,
+                        masked_preview,
+                        status: span.status,
+                        mode: ContextDisplayMode::MaskAllFindings,
+                        metadata: span.metadata,
+                    };
+                }
+
                 let findings = match self
                     .scan_window_high_recall(span.context_window.as_str(), req.custom_validator)
                 {
@@ -502,12 +559,21 @@ impl RevealContextService {
                     Err(msg) => return RevealContextOutcome::IoError(msg),
                 };
 
-                let (masked_prefix, masked_suffix) = mask_prefix_and_suffix(
+                let mut mask_spans = collect_mask_spans(
                     &self.plan,
+                    span.context_window.as_str(),
+                    span.leaf_window_byte_offset,
+                    req.locator,
+                    &findings,
+                    req.sibling_findings,
+                );
+                mask_spans.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| b.end.cmp(&a.end)));
+
+                let (masked_prefix, masked_suffix) = mask_prefix_and_suffix(
                     span.context_window.as_str(),
                     match_start,
                     match_end,
-                    &findings,
+                    &mask_spans,
                 );
                 let masked_target =
                     mask_str_with_label(target_in_win, &target_mask_cfg, req.detector_key);
@@ -576,18 +642,85 @@ fn mask_config_and_key_for_detector(
     }
 }
 
+struct MaskSpan {
+    start: usize,
+    end: usize,
+    cfg: MaskConfig,
+    detector_key: String,
+}
+
+fn collect_mask_spans(
+    plan: &DetectionPlan,
+    window: &str,
+    leaf_window_byte_offset: u64,
+    target_locator: &Locator,
+    regex_findings: &[Finding],
+    sibling_findings: &[SiblingFindingSpan],
+) -> Vec<MaskSpan> {
+    let mut out = Vec::with_capacity(regex_findings.len() + sibling_findings.len());
+    for f in regex_findings {
+        if f.start < f.end && f.end <= window.len() {
+            let (cfg, detector_key) = mask_config_and_key_for_detector(plan, f.detector_id);
+            out.push(MaskSpan {
+                start: f.start,
+                end: f.end,
+                cfg,
+                detector_key: detector_key.to_owned(),
+            });
+        }
+    }
+
+    if !sibling_findings.is_empty() && !window.is_empty() {
+        let (target_leaf, _) = extract_leaf_and_byte_range(&target_locator.segments);
+        let win_start = leaf_window_byte_offset;
+        let win_end = win_start.saturating_add(u64::try_from(window.len()).unwrap_or(u64::MAX));
+        for sib in sibling_findings {
+            if sib.leaf_segments != target_leaf {
+                continue;
+            }
+            let (s, e) = sib.byte_range;
+            if s >= e || e <= win_start || s >= win_end {
+                continue;
+            }
+            let mut local_s = usize::try_from(s.saturating_sub(win_start))
+                .unwrap_or(0)
+                .min(window.len());
+            let mut local_e = usize::try_from(e.min(win_end).saturating_sub(win_start))
+                .unwrap_or(window.len())
+                .min(window.len());
+            while local_s > 0 && !window.is_char_boundary(local_s) {
+                local_s -= 1;
+            }
+            while local_e < window.len() && !window.is_char_boundary(local_e) {
+                local_e += 1;
+            }
+            if local_s < local_e {
+                out.push(MaskSpan {
+                    start: local_s,
+                    end: local_e,
+                    cfg: sib.mask_default,
+                    detector_key: sib.detector_key.clone(),
+                });
+            }
+        }
+    }
+
+    out
+}
+
 fn push_masked_segment(
     out: &mut Zeroizing<String>,
     window: &str,
-    finding: &Finding,
+    span_start: usize,
+    span_end: usize,
     seg: std::ops::Range<usize>,
     cfg: &MaskConfig,
     full_masked: &str,
 ) -> Option<()> {
-    let skipped = window.get(finding.start..seg.start)?;
+    let skipped = window.get(span_start..seg.start)?;
     let covered = window.get(seg.start..seg.end)?;
-    let full_orig = window.get(finding.start..finding.end)?;
-    let is_unclipped = seg.start == finding.start && seg.end == finding.end;
+    let full_orig = window.get(span_start..span_end)?;
+    let is_unclipped = seg.start == span_start && seg.end == span_end;
     let is_redact_label = cfg.strategy == MaskStrategy::RedactLabel
         || full_masked.chars().count() != full_orig.chars().count();
     let covered_chars = covered.chars().count();
@@ -621,11 +754,10 @@ fn slice_by_char_range(s: &str, char_start: usize, char_end: usize) -> &str {
 }
 
 fn mask_prefix_and_suffix(
-    plan: &DetectionPlan,
     window: &str,
     match_start: usize,
     match_end: usize,
-    findings: &[Finding],
+    spans: &[MaskSpan],
 ) -> (Zeroizing<String>, Zeroizing<String>) {
     let mut masked_prefix = Zeroizing::new(String::with_capacity(match_start));
     let mut prefix_cursor = 0usize;
@@ -633,44 +765,45 @@ fn mask_prefix_and_suffix(
     let mut masked_suffix = Zeroizing::new(String::with_capacity(window.len() - match_end));
     let mut suffix_cursor = match_end;
 
-    for finding in findings {
-        if finding.start >= finding.end || finding.end > window.len() {
+    for span in spans {
+        if span.start >= span.end || span.end > window.len() {
             continue;
         }
-        let Some(full_orig) = window.get(finding.start..finding.end) else {
+        let Some(full_orig) = window.get(span.start..span.end) else {
             continue;
         };
-        let (cfg, detector_key) = mask_config_and_key_for_detector(plan, finding.detector_id);
-        let full_masked = mask_str_with_label(full_orig, &cfg, detector_key);
+        let full_masked = mask_str_with_label(full_orig, &span.cfg, &span.detector_key);
 
-        if finding.start < match_start {
-            let seg_start = finding.start.max(prefix_cursor);
-            let seg_end = finding.end.min(match_start);
-            if seg_start < seg_end && window.get(finding.start..seg_end).is_some() {
+        if span.start < match_start {
+            let seg_start = span.start.max(prefix_cursor);
+            let seg_end = span.end.min(match_start);
+            if seg_start < seg_end && window.get(span.start..seg_end).is_some() {
                 masked_prefix.push_str(&window[prefix_cursor..seg_start]);
                 let _ = push_masked_segment(
                     &mut masked_prefix,
                     window,
-                    finding,
+                    span.start,
+                    span.end,
                     seg_start..seg_end,
-                    &cfg,
+                    &span.cfg,
                     &full_masked,
                 );
                 prefix_cursor = seg_end;
             }
         }
 
-        if finding.end > match_end {
-            let seg_start = finding.start.max(suffix_cursor);
-            let seg_end = finding.end;
-            if seg_start < seg_end && window.get(finding.start..seg_end).is_some() {
+        if span.end > match_end {
+            let seg_start = span.start.max(suffix_cursor);
+            let seg_end = span.end;
+            if seg_start < seg_end && window.get(span.start..seg_end).is_some() {
                 masked_suffix.push_str(&window[suffix_cursor..seg_start]);
                 let _ = push_masked_segment(
                     &mut masked_suffix,
                     window,
-                    finding,
+                    span.start,
+                    span.end,
                     seg_start..seg_end,
-                    &cfg,
+                    &span.cfg,
                     &full_masked,
                 );
                 suffix_cursor = seg_end;

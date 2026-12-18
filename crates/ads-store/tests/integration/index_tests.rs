@@ -52,6 +52,7 @@ fn make_config_with_detectors(detector_manifest: Vec<DetectorManifestEntry>) -> 
         targets: Vec::new(),
         job_id: None,
         trigger: ads_store::ScanTrigger::default(),
+        active_analyzers: Vec::new(),
     }
 }
 

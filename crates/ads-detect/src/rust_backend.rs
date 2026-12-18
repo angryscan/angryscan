@@ -197,5 +197,6 @@ fn user_regex_to_detector(compiled: &CompiledUserRegex) -> Result<Detector, Dete
             external_llr_weight: 1.0,
         },
         mask_default: compiled.rule.mask_default,
+        external: None,
     })
 }

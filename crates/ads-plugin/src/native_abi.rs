@@ -65,6 +65,9 @@ pub const ADS_VERDICT_PASS: u8 = 1;
 /// `ADS_VERDICT_UNKNOWN = 2`
 pub const ADS_VERDICT_UNKNOWN: u8 = 2;
 
+/// `ADS_SPAN_SIGNAL_BOOST_ONLY = 1 << 0`
+pub const ADS_SPAN_SIGNAL_BOOST_ONLY: u8 = 1 << 0;
+
 /// `ADS_PROBE_MATCH_NONE = 0`
 pub const ADS_PROBE_MATCH_NONE: u8 = 0;
 /// `ADS_PROBE_MATCH_EXTENSION_ONLY = 1`
@@ -259,8 +262,10 @@ pub struct AdsSpanFindingV1 {
     pub confidence_bp: u16,
     /// Non-zero when `external_llr` is populated.
     pub has_external_llr: u8,
+    /// Bitflags controlling how the host interprets this span signal (`ADS_SPAN_SIGNAL_*`).
+    pub signal_flags: u8,
     /// Explicit alignment padding (must be zeroed).
-    pub reserved: [u8; 5],
+    pub reserved: [u8; 4],
     /// External log-likelihood ratio contribution (valid when `has_external_llr != 0`).
     pub external_llr: f64,
 }

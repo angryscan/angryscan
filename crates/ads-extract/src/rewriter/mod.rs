@@ -22,7 +22,7 @@ use ads_reveal::{
     MaskItem, MaskOptions, MaskOutcome, SpanVerifyStatus, UserRegexSpec, UserSignatureSpec,
     apply_mask_for_detector,
 };
-use ads_types::Hmac256;
+use ads_types::{FindingFlags, Hmac256};
 use ads_validate::{CustomValidator, DictionaryProvider, InMemoryDictionaryProvider};
 use zeroize::Zeroizing;
 
@@ -128,11 +128,17 @@ pub(crate) struct PreparedTarget<'a> {
     pub(crate) master_key: LedgerMasterKey,
     pub(crate) expected_value_hmac: Hmac256,
     pub(crate) mask_config: MaskConfig,
+    pub(crate) finding_flags: FindingFlags,
+    pub(crate) utf8_span: Option<(u64, u64)>,
 }
 
 impl PreparedTarget<'_> {
     pub(crate) fn detector_key(&self) -> &str {
         self.rule.detector_key()
+    }
+
+    pub(crate) const fn is_external_analyzer(&self) -> bool {
+        self.finding_flags.contains(FindingFlags::EXTERNAL_ANALYZER) || self.utf8_span.is_some()
     }
 }
 
@@ -156,11 +162,14 @@ pub(crate) fn prepare_targets<'a>(
             return abort_rewrite(MaskOutcome::AbortedKeyUnavailable);
         };
         let mask_config = item.mask_config.unwrap_or_else(|| rule.mask_default());
+        let (_, utf8_span) = ads_reveal::strip_trailing_utf8_span(&item.locator.segments);
         out.push(PreparedTarget {
             rule,
             master_key,
             expected_value_hmac: item.expected_value_hmac,
             mask_config,
+            finding_flags: item.finding_flags,
+            utf8_span,
         });
     }
     Ok(out)
@@ -193,12 +202,19 @@ pub(crate) fn verify_utf8_span_for_mask(
     target: &PreparedTarget<'_>,
     custom_validator: Option<&dyn CustomValidator>,
 ) -> RewriteResult<Zeroizing<String>> {
+    let is_ext = target.is_external_analyzer();
+    let max_match = target.rule.effective_max_match_bytes(is_ext);
     if span.start > span.end
         || span.end > text.len()
         || !text.is_char_boundary(span.start)
         || !text.is_char_boundary(span.end)
+        || (span.end - span.start) > max_match
     {
-        return abort_rewrite(MaskOutcome::AbortedSourceModified);
+        return abort_rewrite(if is_ext {
+            MaskOutcome::AbortedUnverifiable
+        } else {
+            MaskOutcome::AbortedSourceModified
+        });
     }
 
     let status = verify_utf8_span_window(
@@ -207,6 +223,7 @@ pub(crate) fn verify_utf8_span_for_mask(
         is_at_start,
         is_at_end,
         target.rule,
+        is_ext,
         custom_validator,
         &target.master_key,
         target.expected_value_hmac,
@@ -226,6 +243,7 @@ pub(crate) fn verify_utf8_span_for_mask(
         SpanVerifyStatus::UnverifiedPluginError => {
             abort_rewrite(MaskOutcome::AbortedUnverifiedPlugin)
         }
+        SpanVerifyStatus::Unverifiable => abort_rewrite(MaskOutcome::AbortedUnverifiable),
         SpanVerifyStatus::NotAMatch
         | SpanVerifyStatus::BoundaryBroken
         | SpanVerifyStatus::ValueChanged => abort_rewrite(MaskOutcome::AbortedSourceModified),
@@ -477,12 +495,15 @@ pub(crate) fn find_all_verified_matches_in_text(
     if text.is_empty() || targets.is_empty() {
         return Ok((Vec::new(), false));
     }
+    if targets.iter().any(|t| t.is_external_analyzer()) {
+        return abort_rewrite(MaskOutcome::AbortedUnverifiable);
+    }
     let mut prepared = PreparedTextMatcher::new(targets)?;
     prepared.find_all_verified_matches(text, is_cell, custom_validator)
 }
 
 /// Assigns every explicit target in `targets` to a distinct non-overlapping verified occurrence in
-/// `text`, returning `AbortedSourceModified`, `AbortedUnverifiedPlugin`, or
+/// `text`, returning `AbortedSourceModified`, `AbortedUnverifiedPlugin`, `AbortedUnverifiable`, or
 /// `AbortedOverlappingLocators` if any target cannot be satisfied.
 pub(crate) fn assign_explicit_targets_in_text(
     text: &str,
@@ -493,55 +514,93 @@ pub(crate) fn assign_explicit_targets_in_text(
     if targets.is_empty() {
         return Ok(Vec::new());
     }
-    let mut prepared = PreparedTextMatcher::new(targets)?;
-    let (candidates, saw_unverified) =
-        prepared.scan_verified_candidates(text, is_cell, custom_validator)?;
-
-    let mut per_target: Vec<Vec<VerifiedTextMatch>> = vec![Vec::new(); targets.len()];
-    for m in candidates {
-        per_target[m.target_index].push(m);
-    }
-    for list in &mut per_target {
-        list.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.end.cmp(&b.end)));
-    }
-
-    if per_target.iter().any(Vec::is_empty) {
-        return abort_rewrite(if saw_unverified {
-            MaskOutcome::AbortedUnverifiedPlugin
-        } else {
-            MaskOutcome::AbortedSourceModified
-        });
-    }
-
-    // Assign targets with the fewest candidate occurrences first (MRV).
-    let mut order: Vec<usize> = (0..targets.len()).collect();
-    order.sort_by_key(|&idx| per_target[idx].len());
 
     let mut assigned: Vec<VerifiedTextMatch> = Vec::with_capacity(targets.len());
-    for t_idx in order {
-        let mut chosen: Option<VerifiedTextMatch> = None;
-        for cand in &per_target[t_idx] {
-            if !assigned
+    let mut regex_indices: Vec<usize> = Vec::new();
+    let mut regex_targets: Vec<&PreparedTarget<'_>> = Vec::new();
+
+    for (orig_idx, &target) in targets.iter().enumerate() {
+        if target.is_external_analyzer() {
+            let Some((us, ue)) = target.utf8_span else {
+                return abort_rewrite(MaskOutcome::AbortedUnverifiable);
+            };
+            let (Ok(s), Ok(e)) = (usize::try_from(us), usize::try_from(ue)) else {
+                return abort_rewrite(MaskOutcome::AbortedUnverifiable);
+            };
+            let live_value =
+                verify_utf8_span_for_mask(text, s..e, true, true, target, custom_validator)?;
+            if assigned
                 .iter()
-                .any(|ex| spans_overlap(cand.start, cand.end, ex.start, ex.end))
+                .any(|ex| spans_overlap(s, e, ex.start, ex.end))
             {
-                chosen = Some(cand.clone());
-                break;
+                return abort_rewrite(MaskOutcome::AbortedOverlappingLocators);
             }
-        }
-        let Some(m) = chosen else {
-            // Distinguish identical-only single occurrence (missing occurrence) from partial overlap.
-            let only_exact_same = per_target[t_idx].len() == 1
-                && assigned.iter().any(|ex| {
-                    ex.start == per_target[t_idx][0].start && ex.end == per_target[t_idx][0].end
-                });
-            return abort_rewrite(if only_exact_same {
-                MaskOutcome::AbortedSourceModified
-            } else {
-                MaskOutcome::AbortedOverlappingLocators
+            let masked_value =
+                apply_mask_for_detector(&live_value, &target.mask_config, target.detector_key());
+            assigned.push(VerifiedTextMatch {
+                start: s,
+                end: e,
+                masked_value,
+                target_index: orig_idx,
             });
-        };
-        assigned.push(m);
+        } else {
+            regex_indices.push(orig_idx);
+            regex_targets.push(target);
+        }
+    }
+
+    if !regex_targets.is_empty() {
+        let mut prepared = PreparedTextMatcher::new(&regex_targets)?;
+        let (candidates, saw_unverified) =
+            prepared.scan_verified_candidates(text, is_cell, custom_validator)?;
+
+        let mut per_target: Vec<Vec<VerifiedTextMatch>> = vec![Vec::new(); regex_targets.len()];
+        for mut m in candidates {
+            let local_idx = m.target_index;
+            m.target_index = regex_indices[local_idx];
+            per_target[local_idx].push(m);
+        }
+        for list in &mut per_target {
+            list.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.end.cmp(&b.end)));
+        }
+
+        if per_target.iter().any(Vec::is_empty) {
+            return abort_rewrite(if saw_unverified {
+                MaskOutcome::AbortedUnverifiedPlugin
+            } else {
+                MaskOutcome::AbortedSourceModified
+            });
+        }
+
+        // Assign targets with the fewest candidate occurrences first (MRV).
+        let mut order: Vec<usize> = (0..regex_targets.len()).collect();
+        order.sort_by_key(|&idx| per_target[idx].len());
+
+        for t_idx in order {
+            let mut chosen: Option<VerifiedTextMatch> = None;
+            for cand in &per_target[t_idx] {
+                if !assigned
+                    .iter()
+                    .any(|ex| spans_overlap(cand.start, cand.end, ex.start, ex.end))
+                {
+                    chosen = Some(cand.clone());
+                    break;
+                }
+            }
+            let Some(m) = chosen else {
+                // Distinguish identical-only single occurrence (missing occurrence) from partial overlap.
+                let only_exact_same = per_target[t_idx].len() == 1
+                    && assigned.iter().any(|ex| {
+                        ex.start == per_target[t_idx][0].start && ex.end == per_target[t_idx][0].end
+                    });
+                return abort_rewrite(if only_exact_same {
+                    MaskOutcome::AbortedSourceModified
+                } else {
+                    MaskOutcome::AbortedOverlappingLocators
+                });
+            };
+            assigned.push(m);
+        }
     }
 
     assigned.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.end.cmp(&b.end)));

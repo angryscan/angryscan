@@ -93,6 +93,7 @@ _Static_assert(ADS_PLUGIN_KIND_ENGINE == 3, "ADS_PLUGIN_KIND_ENGINE must be 3");
 _Static_assert(ADS_PLUGIN_KIND_EXTRACTOR == 4, "ADS_PLUGIN_KIND_EXTRACTOR must be 4");
 _Static_assert(ADS_PLUGIN_KIND_CONNECTOR == 5, "ADS_PLUGIN_KIND_CONNECTOR must be 5");
 _Static_assert(ADS_PLUGIN_KIND_EXPORTER == 6, "ADS_PLUGIN_KIND_EXPORTER must be 6");
+_Static_assert(ADS_SPAN_SIGNAL_BOOST_ONLY == (1u << 0), "ADS_SPAN_SIGNAL_BOOST_ONLY mismatch");
 
 /* Plugin ABI v1.2 enums */
 _Static_assert(ADS_MAX_RESOLVE_LOCATOR_JSON_BYTES == 1048576u, "ADS_MAX_RESOLVE_LOCATOR_JSON_BYTES must be 1 MiB");
@@ -181,6 +182,10 @@ _Static_assert(offsetof(ads_scan_options_t, flags) + sizeof(uint32_t) == sizeof(
 _Static_assert(sizeof(size_t) != 8 || sizeof(ads_finding_view_t) == 40, "ads_finding_view_t must be 40 bytes on 64-bit");
 _Static_assert(sizeof(size_t) != 8 || sizeof(ads_candidate_view_t) == 48, "ads_candidate_view_t must be 48 bytes on 64-bit");
 _Static_assert(offsetof(ads_candidate_view_t, raw_logit) + sizeof(double) == sizeof(ads_candidate_view_t), "ads_candidate_view_t layout mismatch");
+_Static_assert(sizeof(size_t) != 8 || sizeof(ads_span_finding_v1_t) == 48, "ads_span_finding_v1_t must be 48 bytes on 64-bit");
+_Static_assert(offsetof(ads_span_finding_v1_t, signal_flags) == offsetof(ads_span_finding_v1_t, has_external_llr) + 1, "ads_span_finding_v1_t.signal_flags offset mismatch");
+_Static_assert(offsetof(ads_span_finding_v1_t, reserved) == offsetof(ads_span_finding_v1_t, signal_flags) + 1, "ads_span_finding_v1_t.reserved offset mismatch");
+_Static_assert(offsetof(ads_span_finding_v1_t, external_llr) + sizeof(double) == sizeof(ads_span_finding_v1_t), "ads_span_finding_v1_t layout mismatch");
 
 void ads_smoke_check_signatures(void) {
     uint32_t (*fn_abi_version)(void) = &ads_abi_version;

@@ -454,10 +454,13 @@ pub(crate) fn resolve_span_bounds_in_slice(
         return Some((start, end));
     }
     match locator.segments.last() {
-        Some(LocatorSegment::DbRecord {
-            byte_range: Some((start, end)),
-            ..
-        }) => Some((*start, *end)),
+        Some(
+            LocatorSegment::Utf8Span { start, end }
+            | LocatorSegment::DbRecord {
+                byte_range: Some((start, end)),
+                ..
+            },
+        ) => Some((*start, *end)),
         Some(
             LocatorSegment::DbRecord {
                 byte_range: None, ..
@@ -468,8 +471,25 @@ pub(crate) fn resolve_span_bounds_in_slice(
     }
 }
 
+pub(crate) fn has_explicit_slice_span(locator: &Locator, slice: &SourceSlice) -> bool {
+    if slice.span_range.is_some() || extract_flat_file_range(locator).is_some() {
+        return true;
+    }
+    matches!(
+        locator.segments.last(),
+        Some(
+            LocatorSegment::Utf8Span { .. }
+                | LocatorSegment::DbRecord {
+                    byte_range: Some(_),
+                    ..
+                }
+        )
+    )
+}
+
 pub(crate) fn enrich_metadata_from_locator(meta: &mut ResolvedContextMeta, locator: &Locator) {
-    match locator.segments.last() {
+    let (base_segments, _) = crate::verify::strip_trailing_utf8_span(&locator.segments);
+    match base_segments.last() {
         Some(LocatorSegment::DbRecord {
             schema,
             table,

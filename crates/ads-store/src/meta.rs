@@ -57,6 +57,19 @@ pub struct DetectorManifestEntry {
     pub normalizer_version: u16,
 }
 
+/// Metadata describing an active external `Analyzer` plugin recorded in `meta.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveAnalyzerMeta {
+    /// Canonical plugin identifier (e.g. `"org.angryscan.onnx_ner"`).
+    pub plugin_id: String,
+    /// Semantic version of the analyzer plugin.
+    pub version: String,
+    /// Hex-encoded SHA-256 digest of the effective analyzer configuration.
+    pub config_sha256: String,
+    /// Hex-encoded SHA-256 digest of the verified companion artifact(s).
+    pub companion_digest_sha256: String,
+}
+
 /// Top-level scan metadata persisted atomically in `scans/<scan_ulid>/meta.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanMeta {
@@ -104,6 +117,9 @@ pub struct ScanMeta {
     /// Origin trigger that initiated this scan run.
     #[serde(default)]
     pub trigger: ScanTrigger,
+    /// Active external `Analyzer` plugins that participated in this scan.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_analyzers: Vec<ActiveAnalyzerMeta>,
 }
 
 /// Configuration for creating a new [`crate::ScanStore`].
@@ -137,6 +153,30 @@ pub struct ScanStoreConfig {
     pub job_id: Option<String>,
     /// Origin trigger that initiated this scan run.
     pub trigger: ScanTrigger,
+    /// Active external `Analyzer` plugins that participated in this scan.
+    pub active_analyzers: Vec<ActiveAnalyzerMeta>,
+}
+
+impl Default for ScanStoreConfig {
+    fn default() -> Self {
+        Self {
+            scan_ulid: None,
+            started_at_ns: 0,
+            key_id: [0u8; 32],
+            plan_fingerprint: [0u8; 32],
+            read_plan: ReadPlan::Full,
+            scan_profile: String::new(),
+            include_raw_values: false,
+            distinct_spill_threshold_bytes: DEFAULT_DISTINCT_SPILL_THRESHOLD_BYTES,
+            detector_manifest: Vec::new(),
+            untrusted_packs_allowed: false,
+            untrusted_pack_ids: Vec::new(),
+            targets: Vec::new(),
+            job_id: None,
+            trigger: ScanTrigger::default(),
+            active_analyzers: Vec::new(),
+        }
+    }
 }
 
 impl ScanMeta {

@@ -159,6 +159,18 @@ pub fn open_workspace(
     profile_selector: Option<String>,
     init_dirs: bool,
 ) -> Result<Workspace, Box<dyn Error>> {
+    open_workspace_with_scan_opts(global, pack_opts, profile_selector, init_dirs, false, None)
+}
+
+/// Opens the [`Workspace`] facade with explicit analyzer/memory overrides for `angryscan scan`.
+pub fn open_workspace_with_scan_opts(
+    global: &GlobalArgs,
+    pack_opts: &PackOverrideArgs,
+    profile_selector: Option<String>,
+    init_dirs: bool,
+    disable_analyzers: bool,
+    memory_profile_override: Option<MemoryProfile>,
+) -> Result<Workspace, Box<dyn Error>> {
     let store = open_workspace_store(global)?;
     let localizer = resolve_localizer(global, Some(&store));
     let mode = store.paths().mode().clone();
@@ -179,6 +191,8 @@ pub fn open_workspace(
             ..PackDiscoveryOptions::default()
         },
         profile_selector,
+        disable_analyzers,
+        memory_profile_override,
         init_dirs,
         ..WorkspaceOpenOptions::default()
     };

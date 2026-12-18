@@ -2284,21 +2284,19 @@ fn format_locator_resolver_delegates_document_page_and_archive_entry() {
     );
 
     // 1. Top-level DocumentPage { page: 2 } routed to delegate.
-    let req_pdf = RevealContextRequest {
-        file_path: &pdf_path,
-        source_uri: None,
-        locator: &Locator::new(
-            "file:///scanned.pdf",
-            vec![LocatorSegment::DocumentPage { page: 2 }],
-        ),
-        detector_key: "global.contact.email",
-        key_id: *key.key_id(),
-        expected_value_hmac: expected_hmac,
-        encoding: None,
-        mode: ContextDisplayMode::Raw,
-        context_radius_chars: 32,
-        custom_validator: None,
-    };
+    let loc_pdf = Locator::new(
+        "file:///scanned.pdf",
+        vec![LocatorSegment::DocumentPage { page: 2 }],
+    );
+    let mut req_pdf = RevealContextRequest::new(
+        &pdf_path,
+        &loc_pdf,
+        "global.contact.email",
+        *key.key_id(),
+        expected_hmac,
+    );
+    req_pdf.mode = ContextDisplayMode::Raw;
+    req_pdf.context_radius_chars = 32;
     let out_pdf = service.reveal_context(&req_pdf, &key);
     let RevealContextOutcome::Revealed {
         matched_value: raw_pdf,
@@ -2316,26 +2314,24 @@ fn format_locator_resolver_delegates_document_page_and_archive_entry() {
     assert_eq!(delegate.pdf_page_calls.load(Ordering::SeqCst), 1);
 
     // 2. Nested [ArchiveEntry("inner.pdf"), DocumentPage { page: 2 }] inside RAR stub.
-    let req_rar = RevealContextRequest {
-        file_path: &rar_path,
-        source_uri: None,
-        locator: &Locator::new(
-            "file:///bundle.rar",
-            vec![
-                LocatorSegment::ArchiveEntry {
-                    path: String::from("inner.pdf"),
-                },
-                LocatorSegment::DocumentPage { page: 2 },
-            ],
-        ),
-        detector_key: "global.contact.email",
-        key_id: *key.key_id(),
-        expected_value_hmac: expected_hmac,
-        encoding: None,
-        mode: ContextDisplayMode::Raw,
-        context_radius_chars: 32,
-        custom_validator: None,
-    };
+    let loc_rar = Locator::new(
+        "file:///bundle.rar",
+        vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("inner.pdf"),
+            },
+            LocatorSegment::DocumentPage { page: 2 },
+        ],
+    );
+    let mut req_rar = RevealContextRequest::new(
+        &rar_path,
+        &loc_rar,
+        "global.contact.email",
+        *key.key_id(),
+        expected_hmac,
+    );
+    req_rar.mode = ContextDisplayMode::Raw;
+    req_rar.context_radius_chars = 32;
     let out_rar = service.reveal_context(&req_rar, &key);
     let RevealContextOutcome::Revealed {
         matched_value: raw_rar,
@@ -2417,29 +2413,27 @@ fn format_locator_resolver_delegates_pdf_embedded_ok_none_and_unopenable_zip() {
         (&pdf_path, "file:///no_embedded.pdf"),
         (&zip_path, "file:///custom.zip"),
     ] {
-        let req = RevealContextRequest {
-            file_path: path,
-            source_uri: None,
-            locator: &Locator::new(
-                uri,
-                vec![
-                    LocatorSegment::ArchiveEntry {
-                        path: String::from("attached.txt"),
-                    },
-                    LocatorSegment::FileByteRange {
-                        start: email_start,
-                        end: email_end,
-                    },
-                ],
-            ),
-            detector_key: "global.contact.email",
-            key_id: *key.key_id(),
-            expected_value_hmac: expected_hmac,
-            encoding: None,
-            mode: ContextDisplayMode::Raw,
-            context_radius_chars: 16,
-            custom_validator: None,
-        };
+        let loc = Locator::new(
+            uri,
+            vec![
+                LocatorSegment::ArchiveEntry {
+                    path: String::from("attached.txt"),
+                },
+                LocatorSegment::FileByteRange {
+                    start: email_start,
+                    end: email_end,
+                },
+            ],
+        );
+        let mut req = RevealContextRequest::new(
+            path,
+            &loc,
+            "global.contact.email",
+            *key.key_id(),
+            expected_hmac,
+        );
+        req.mode = ContextDisplayMode::Raw;
+        req.context_radius_chars = 16;
         let out = service.reveal_context(&req, &key);
         let RevealContextOutcome::Revealed {
             matched_value,
@@ -4299,5 +4293,1052 @@ fn pdf_page_resolver_falls_back_to_delegate_when_builtin_text_fails_hmac_verific
             assert_eq!(matched_value.as_deref().map(String::as_str), Some(email));
         }
         other => panic!("expected Verified fallback from PDFium delegate, got {other:?}"),
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn external_analyzer_400b_offline_reveal_and_rewriters_csv_xlsx_docx() {
+    use ads_extract::default_mask_dispatcher;
+    use ads_pack::{Detector, ExternalPolicy, RecognizerSpec, ScoringConfig};
+    use ads_pattern::{BoundaryRule, BoundarySpec, LinearPattern, PatternSpec};
+    use ads_reveal::{
+        InMemoryDetectorCatalog, MaskItem, MaskOptions, MaskOutcome, ResolveLocatorRequest,
+        ResolveOutcome,
+    };
+    use ads_types::{FindingFlags, ObjectFlags};
+
+    let ml_det = Detector {
+        id: ads_types::DetectorId(91),
+        key: String::from("ml.person.name"),
+        version: "1.0.0".parse().unwrap(),
+        severity: Severity::High,
+        category: String::from("pii"),
+        jurisdiction: String::from("global"),
+        tags: Vec::new(),
+        pattern: PatternSpec::Linear(LinearPattern::parse(r"TINY[0-9]{2}").unwrap()),
+        capabilities_required: Vec::new(),
+        boundary: BoundaryRule::new(BoundarySpec::WordUnicode, BoundarySpec::WordUnicode),
+        normalizer: Normalizer::Raw,
+        normalizer_version: NORMALIZER_VERSION_V1,
+        validators: Vec::new(),
+        recognizer: RecognizerSpec::Regex,
+        scoring: ScoringConfig {
+            prior: 0.0,
+            report_threshold: 0.5,
+            pattern_llr: 1.0,
+            field_weights: BTreeMap::new(),
+            context_weights: BTreeMap::new(),
+            left_ctx: 0,
+            right_ctx: 0,
+            full_cell_llr: 0.0,
+            field_token_weights: BTreeMap::new(),
+            peer_detector_weights: BTreeMap::new(),
+            high_recall_threshold: None,
+            external_llr_weight: 1.0,
+        },
+        mask_default: MaskConfig::redact_label(),
+        external: Some(ExternalPolicy {
+            allow_standalone: true,
+            ..ExternalPolicy::default()
+        }),
+    };
+    let mut catalog = InMemoryDetectorCatalog::new();
+    catalog.insert(ml_det);
+    let key = LedgerMasterKey::from_bytes([0x66u8; 32]);
+    let resolver = FormatLocatorResolver::new();
+    let dispatcher = default_mask_dispatcher();
+
+    let long_name = format!("John {}", "M".repeat(395));
+    assert_eq!(long_name.len(), 400);
+    let hmac = key.compute_value_hmac(
+        "ml.person.name",
+        NORMALIZER_VERSION_V1,
+        long_name.as_bytes(),
+    );
+    let dir = tempdir().unwrap();
+
+    // 1. Escaped CSV cell: [SpreadsheetCell("csv"), FileByteRange { raw_cell }, Utf8Span]
+    let csv_path = dir.path().join("escaped.csv");
+    let raw_cell = format!("\"Note \"\"quote\"\" {long_name} tail\"");
+    let csv_body = format!("id,notes\n1,{raw_cell}\n");
+    fs::write(&csv_path, &csv_body).unwrap();
+    let cell_start = csv_body.find(&raw_cell).unwrap() as u64;
+    let cell_end = cell_start + raw_cell.len() as u64;
+    let unescaped_cell = format!("Note \"quote\" {long_name} tail");
+    let u_start = unescaped_cell.find(&long_name).unwrap() as u64;
+    let u_end = u_start + long_name.len() as u64;
+
+    let csv_loc = Locator::new(
+        format!("file://{}", csv_path.display()),
+        vec![
+            LocatorSegment::SpreadsheetCell {
+                sheet: String::from("csv"),
+                row: 1,
+                col: 1,
+            },
+            LocatorSegment::FileByteRange {
+                start: cell_start,
+                end: cell_end,
+            },
+            LocatorSegment::Utf8Span {
+                start: u_start,
+                end: u_end,
+            },
+        ],
+    );
+    let mut csv_req =
+        ResolveLocatorRequest::new(&csv_path, &csv_loc, "ml.person.name", *key.key_id(), hmac);
+    csv_req.finding_flags = FindingFlags::EXTERNAL_ANALYZER;
+    match resolver.resolve(&csv_req, &catalog, &key) {
+        ResolveOutcome::Resolved(span) => {
+            assert_eq!(span.status, SpanVerifyStatus::Verified);
+            assert_eq!(span.matched_value.as_str(), long_name);
+        }
+        other => panic!("expected Verified for escaped CSV Utf8Span, got {other:?}"),
+    }
+
+    // CSV missing Utf8Span with EXTERNAL_ANALYZER -> Unverifiable / AbortedUnverifiable
+    let csv_loc_no_span = Locator::new(
+        format!("file://{}", csv_path.display()),
+        vec![
+            LocatorSegment::SpreadsheetCell {
+                sheet: String::from("csv"),
+                row: 1,
+                col: 1,
+            },
+            LocatorSegment::FileByteRange {
+                start: cell_start,
+                end: cell_end,
+            },
+        ],
+    );
+    let mut csv_no_span_req = ResolveLocatorRequest::new(
+        &csv_path,
+        &csv_loc_no_span,
+        "ml.person.name",
+        *key.key_id(),
+        hmac,
+    );
+    csv_no_span_req.finding_flags = FindingFlags::EXTERNAL_ANALYZER;
+    match resolver.resolve(&csv_no_span_req, &catalog, &key) {
+        ResolveOutcome::Resolved(span) => assert_eq!(span.status, SpanVerifyStatus::Unverifiable),
+        other => panic!("expected Unverifiable for CSV without Utf8Span, got {other:?}"),
+    }
+
+    let csv_item_no_span = MaskItem::new(csv_loc_no_span, "ml.person.name", *key.key_id(), hmac)
+        .with_finding_flags(FindingFlags::EXTERNAL_ANALYZER);
+    assert_eq!(
+        dispatcher.mask_single(
+            &csv_path,
+            &csv_item_no_span,
+            &catalog,
+            &key,
+            &MaskOptions::default()
+        ),
+        MaskOutcome::AbortedUnverifiable
+    );
+
+    // CSV LOCATORS_TRUNCATED -> AbortedUnverifiable without modifying file
+    let csv_item = MaskItem::new(csv_loc, "ml.person.name", *key.key_id(), hmac)
+        .with_finding_flags(FindingFlags::EXTERNAL_ANALYZER);
+    let trunc_opts = MaskOptions {
+        object_flags: ObjectFlags::LOCATORS_TRUNCATED,
+        ..Default::default()
+    };
+    assert_eq!(
+        dispatcher.mask_single(&csv_path, &csv_item, &catalog, &key, &trunc_opts),
+        MaskOutcome::AbortedUnverifiable
+    );
+    assert_eq!(fs::read_to_string(&csv_path).unwrap(), csv_body);
+
+    // CSV with exact Utf8Span -> Masked, preserving RFC-4180 quote escaping
+    assert!(matches!(
+        dispatcher.mask_single(
+            &csv_path,
+            &csv_item,
+            &catalog,
+            &key,
+            &MaskOptions::default()
+        ),
+        MaskOutcome::Masked {
+            replaced_count: 1,
+            ..
+        }
+    ));
+    let masked_csv = fs::read_to_string(&csv_path).unwrap();
+    assert!(!masked_csv.contains(&long_name));
+    assert!(masked_csv.contains("\"Note \"\"quote\"\" [ML_PERSON_NAME] tail\""));
+
+    // 2. XLSX: [ArchiveEntry("xl/worksheets/sheet1.xml"), SpreadsheetCell, Utf8Span]
+    let xlsx_cell_text = format!("Owner: {long_name} end");
+    let xu_start = xlsx_cell_text.find(&long_name).unwrap() as u64;
+    let xu_end = xu_start + long_name.len() as u64;
+    let xlsx_bytes = build_zip(&[
+        (
+            "xl/workbook.xml",
+            br#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+            0,
+        ),
+        (
+            "xl/worksheets/sheet1.xml",
+            format!(
+                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>owner</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>{xlsx_cell_text}</t></is></c></row></sheetData></worksheet>"#
+            )
+            .as_bytes(),
+            0,
+        ),
+    ]);
+    let xlsx_path = dir.path().join("ml.xlsx");
+    fs::write(&xlsx_path, &xlsx_bytes).unwrap();
+    let xlsx_loc = Locator::new(
+        format!("file://{}", xlsx_path.display()),
+        vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("xl/worksheets/sheet1.xml"),
+            },
+            LocatorSegment::SpreadsheetCell {
+                sheet: String::from("Sheet1"),
+                row: 2,
+                col: 1,
+            },
+            LocatorSegment::Utf8Span {
+                start: xu_start,
+                end: xu_end,
+            },
+        ],
+    );
+    let mut xlsx_req =
+        ResolveLocatorRequest::new(&xlsx_path, &xlsx_loc, "ml.person.name", *key.key_id(), hmac);
+    xlsx_req.finding_flags = FindingFlags::EXTERNAL_ANALYZER;
+    match resolver.resolve(&xlsx_req, &catalog, &key) {
+        ResolveOutcome::Resolved(span) => {
+            assert_eq!(span.status, SpanVerifyStatus::Verified);
+            assert_eq!(span.matched_value.as_str(), long_name);
+        }
+        other => panic!("expected Verified for XLSX Utf8Span, got {other:?}"),
+    }
+    let xlsx_item = MaskItem::new(xlsx_loc, "ml.person.name", *key.key_id(), hmac)
+        .with_finding_flags(FindingFlags::EXTERNAL_ANALYZER);
+    assert!(matches!(
+        dispatcher.mask_single(
+            &xlsx_path,
+            &xlsx_item,
+            &catalog,
+            &key,
+            &MaskOptions::default()
+        ),
+        MaskOutcome::Masked {
+            replaced_count: 1,
+            ..
+        }
+    ));
+
+    // 3. DOCX: [ArchiveEntry("word/document.xml"), FileByteRange] with EXTERNAL_ANALYZER
+    let docx_text = format!("Signer: {long_name} ok");
+    let d_start = docx_text.find(&long_name).unwrap() as u64;
+    let d_end = d_start + long_name.len() as u64;
+    let docx_bytes = build_zip(&[(
+        "word/document.xml",
+        format!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>{docx_text}</w:t></w:r></w:p></w:body></w:document>"#
+        )
+        .as_bytes(),
+        0,
+    )]);
+    let docx_path = dir.path().join("ml.docx");
+    fs::write(&docx_path, &docx_bytes).unwrap();
+    let docx_loc = Locator::new(
+        format!("file://{}", docx_path.display()),
+        vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("word/document.xml"),
+            },
+            LocatorSegment::FileByteRange {
+                start: d_start,
+                end: d_end,
+            },
+        ],
+    );
+    let mut docx_req =
+        ResolveLocatorRequest::new(&docx_path, &docx_loc, "ml.person.name", *key.key_id(), hmac);
+    docx_req.finding_flags = FindingFlags::EXTERNAL_ANALYZER;
+    match resolver.resolve(&docx_req, &catalog, &key) {
+        ResolveOutcome::Resolved(span) => {
+            assert_eq!(span.status, SpanVerifyStatus::Verified);
+            assert_eq!(span.matched_value.as_str(), long_name);
+        }
+        other => panic!("expected Verified for DOCX EXTERNAL_ANALYZER, got {other:?}"),
+    }
+    let docx_item = MaskItem::new(docx_loc.clone(), "ml.person.name", *key.key_id(), hmac)
+        .with_finding_flags(FindingFlags::EXTERNAL_ANALYZER);
+    assert!(matches!(
+        dispatcher.mask_single(
+            &docx_path,
+            &docx_item,
+            &catalog,
+            &key,
+            &MaskOptions::default()
+        ),
+        MaskOutcome::Masked {
+            replaced_count: 1,
+            ..
+        }
+    ));
+
+    // 4. DOCX with <w:delText> tracked changes + EXTERNAL_ANALYZER -> AbortedUnverifiable without modifying file
+    let docx_del_bytes = build_zip(&[(
+        "word/document.xml",
+        format!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>{docx_text}</w:t></w:r><w:del><w:r><w:delText>old tracked text</w:delText></w:r></w:del></w:p></w:body></w:document>"#
+        )
+        .as_bytes(),
+        0,
+    )]);
+    let docx_del_path = dir.path().join("ml_tracked.docx");
+    fs::write(&docx_del_path, &docx_del_bytes).unwrap();
+    let docx_del_item = MaskItem::new(
+        Locator::new(
+            format!("file://{}", docx_del_path.display()),
+            vec![
+                LocatorSegment::ArchiveEntry {
+                    path: String::from("word/document.xml"),
+                },
+                LocatorSegment::FileByteRange {
+                    start: d_start,
+                    end: d_end,
+                },
+            ],
+        ),
+        "ml.person.name",
+        *key.key_id(),
+        hmac,
+    )
+    .with_finding_flags(FindingFlags::EXTERNAL_ANALYZER);
+    assert_eq!(
+        dispatcher.mask_single(
+            &docx_del_path,
+            &docx_del_item,
+            &catalog,
+            &key,
+            &MaskOptions::default()
+        ),
+        MaskOutcome::AbortedUnverifiable
+    );
+    assert_eq!(fs::read(&docx_del_path).unwrap(), docx_del_bytes);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn mask_all_findings_restricts_csv_escaped_and_jsonl_to_leaf_and_html_ml_not_a_match() {
+    use ads_mask::MaskConfig;
+    use ads_pack::{Detector, ExternalPolicy, RecognizerSpec, ScoringConfig};
+    use ads_pattern::{BoundaryRule, BoundarySpec, LinearPattern, PatternSpec};
+    use ads_reveal::{
+        ContextDisplayMode, InMemoryDetectorCatalog, LedgerMasterKey, LocatorResolver,
+        ResolveLocatorRequest, ResolveOutcome, RevealContextOutcome, RevealContextRequest,
+        RevealContextService, SiblingFindingSpan, SpanVerifyStatus,
+    };
+    use ads_types::{FindingFlags, NORMALIZER_VERSION_V1, Normalizer, Severity};
+    use ads_validate::ValidatorSpec;
+
+    let plan = build_test_plan();
+    let service =
+        RevealContextService::new(plan).with_resolver(Box::new(FormatLocatorResolver::new()));
+    let key = LedgerMasterKey::from_bytes([0x66u8; 32]);
+    let dir = tempdir().unwrap();
+
+    // 1. Escaped CSV cell with adjacent columns + sibling ML finding in same cell
+    let csv_body = "left_secret,note,right_secret\n\"Alice Secret\",\"Card 4276-3800-1234-5679 for \"\"John Smith\"\"\",\"Bob Secret\"\n";
+    let csv_path = dir.path().join("escaped_ml.csv");
+    fs::write(&csv_path, csv_body).unwrap();
+    let raw_cell = "\"Card 4276-3800-1234-5679 for \"\"John Smith\"\"\"";
+    let raw_cell_start = csv_body.find(raw_cell).unwrap() as u64;
+    let raw_cell_end = raw_cell_start + raw_cell.len() as u64;
+    let unescaped_cell = "Card 4276-3800-1234-5679 for \"John Smith\"";
+    let john_start = unescaped_cell.find("John Smith").unwrap() as u64;
+    let john_end = john_start + "John Smith".len() as u64;
+    let pan_hmac = key.compute_value_hmac(
+        "global.payment.card",
+        NORMALIZER_VERSION_V1,
+        b"4276380012345679",
+    );
+    let csv_leaf = vec![
+        LocatorSegment::SpreadsheetCell {
+            sheet: String::from("csv"),
+            row: 1,
+            col: 1,
+        },
+        LocatorSegment::FileByteRange {
+            start: raw_cell_start,
+            end: raw_cell_end,
+        },
+    ];
+    let csv_loc = Locator::new(format!("file://{}", csv_path.display()), csv_leaf.clone());
+    let mut csv_req = RevealContextRequest::new(
+        &csv_path,
+        &csv_loc,
+        "global.payment.card",
+        *key.key_id(),
+        pan_hmac,
+    );
+    csv_req.mode = ContextDisplayMode::MaskAllFindings;
+    csv_req.context_radius_chars = 64;
+    csv_req.scan_had_analyzers = true;
+    let csv_siblings = [SiblingFindingSpan {
+        detector_key: String::from("ml.person.name"),
+        leaf_segments: csv_leaf,
+        byte_range: (john_start, john_end),
+        mask_default: MaskConfig::redact_label(),
+    }];
+    csv_req.sibling_findings = &csv_siblings;
+    match service.reveal_context(&csv_req, &key) {
+        RevealContextOutcome::Revealed {
+            snippet, status, ..
+        } => {
+            assert_eq!(status, SpanVerifyStatus::Verified);
+            assert!(
+                !snippet.contains("John Smith"),
+                "sibling ML span in escaped CSV cell leaked: {}",
+                snippet.as_str()
+            );
+            assert!(
+                snippet.contains("[ML_PERSON_NAME]"),
+                "expected redacted label in CSV snippet: {}",
+                snippet.as_str()
+            );
+            assert!(
+                !snippet.contains("Alice Secret") && !snippet.contains("Bob Secret"),
+                "adjacent CSV columns must not leak in ML MaskAllFindings: {}",
+                snippet.as_str()
+            );
+        }
+        other => panic!("expected Revealed for escaped CSV, got {other:?}"),
+    }
+
+    // 2. JSONL line with regex PAN target + sibling ML finding in same scalar + ML PII in adjacent field
+    let jsonl_line =
+        "{\"other\":\"Hidden Neighbor\",\"msg\":\"Card 4276-3800-1234-5679 for John Smith\"}\n";
+    let jsonl_path = dir.path().join("events.jsonl");
+    fs::write(&jsonl_path, jsonl_line).unwrap();
+    let msg_scalar = "Card 4276-3800-1234-5679 for John Smith";
+    let j_john_start = msg_scalar.find("John Smith").unwrap() as u64;
+    let j_john_end = j_john_start + "John Smith".len() as u64;
+    let jsonl_leaf = vec![
+        LocatorSegment::FileByteRange {
+            start: 0,
+            end: (jsonl_line.len() - 1) as u64,
+        },
+        LocatorSegment::JsonPath {
+            path: String::from("$.msg"),
+        },
+    ];
+    let jsonl_loc = Locator::new(
+        format!("file://{}", jsonl_path.display()),
+        jsonl_leaf.clone(),
+    );
+    let mut jsonl_req = RevealContextRequest::new(
+        &jsonl_path,
+        &jsonl_loc,
+        "global.payment.card",
+        *key.key_id(),
+        pan_hmac,
+    );
+    jsonl_req.mode = ContextDisplayMode::MaskAllFindings;
+    jsonl_req.context_radius_chars = 64;
+    jsonl_req.scan_had_analyzers = true;
+    let jsonl_siblings = [SiblingFindingSpan {
+        detector_key: String::from("ml.person.name"),
+        leaf_segments: jsonl_leaf,
+        byte_range: (j_john_start, j_john_end),
+        mask_default: MaskConfig::redact_label(),
+    }];
+    jsonl_req.sibling_findings = &jsonl_siblings;
+    match service.reveal_context(&jsonl_req, &key) {
+        RevealContextOutcome::Revealed {
+            snippet, status, ..
+        } => {
+            assert_eq!(status, SpanVerifyStatus::Verified);
+            assert!(
+                !snippet.contains("John Smith"),
+                "sibling ML span in JSONL scalar leaked: {}",
+                snippet.as_str()
+            );
+            assert!(
+                snippet.contains("[ML_PERSON_NAME]"),
+                "expected redacted label in JSONL snippet: {}",
+                snippet.as_str()
+            );
+            assert!(
+                !snippet.contains("Hidden Neighbor"),
+                "adjacent JSONL field must not leak in ML MaskAllFindings: {}",
+                snippet.as_str()
+            );
+        }
+        other => panic!("expected Revealed for JSONL, got {other:?}"),
+    }
+
+    // 3. HTML EXTERNAL_ANALYZER with failing standalone_validators -> NotAMatch (not Unverifiable)
+    let ml_det = Detector {
+        id: ads_types::DetectorId(79),
+        key: String::from("ml.html.entity"),
+        version: "1.0.0".parse().unwrap(),
+        severity: Severity::High,
+        category: String::from("pii"),
+        jurisdiction: String::from("global"),
+        tags: Vec::new(),
+        pattern: PatternSpec::Linear(LinearPattern::parse(r"TINY[0-9]{2}").unwrap()),
+        capabilities_required: Vec::new(),
+        boundary: BoundaryRule::new(BoundarySpec::WordUnicode, BoundarySpec::WordUnicode),
+        normalizer: Normalizer::Raw,
+        normalizer_version: NORMALIZER_VERSION_V1,
+        validators: Vec::new(),
+        recognizer: RecognizerSpec::Regex,
+        scoring: ScoringConfig {
+            prior: 0.0,
+            report_threshold: 0.5,
+            pattern_llr: 1.0,
+            field_weights: BTreeMap::new(),
+            context_weights: BTreeMap::new(),
+            left_ctx: 0,
+            right_ctx: 0,
+            full_cell_llr: 0.0,
+            field_token_weights: BTreeMap::new(),
+            peer_detector_weights: BTreeMap::new(),
+            high_recall_threshold: None,
+            external_llr_weight: 1.0,
+        },
+        mask_default: MaskConfig::redact_label(),
+        external: Some(ExternalPolicy {
+            standalone_validators: vec![ValidatorSpec::NotDegenerate],
+            ..ExternalPolicy::default()
+        }),
+    };
+    let mut catalog = InMemoryDetectorCatalog::new();
+    catalog.insert(ml_det);
+    let html_body = "<html><body><p>Value aaaaaa here</p></body></html>";
+    let html_path = dir.path().join("ml_fail.html");
+    fs::write(&html_path, html_body).unwrap();
+    let h_start = html_body.find("aaaaaa").unwrap() as u64;
+    let h_end = h_start + "aaaaaa".len() as u64;
+    let html_hmac = key.compute_value_hmac("ml.html.entity", NORMALIZER_VERSION_V1, b"aaaaaa");
+    let html_loc =
+        Locator::file_byte_range(format!("file://{}", html_path.display()), h_start, h_end);
+    let mut html_req = ResolveLocatorRequest::new(
+        &html_path,
+        &html_loc,
+        "ml.html.entity",
+        *key.key_id(),
+        html_hmac,
+    );
+    html_req.finding_flags = FindingFlags::EXTERNAL_ANALYZER;
+    let resolver = FormatLocatorResolver::new();
+    match resolver.resolve(&html_req, &catalog, &key) {
+        ResolveOutcome::Resolved(span) => {
+            assert_eq!(span.status, SpanVerifyStatus::NotAMatch);
+        }
+        other => panic!("expected NotAMatch for HTML ML standalone_validators fail, got {other:?}"),
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn gate5_f1_xml_json_path_file_range_reveal_and_mask_all_findings() {
+    use ads_mask::MaskConfig;
+    use ads_pack::{Detector, ExternalPolicy, RecognizerSpec, ScoringConfig};
+    use ads_pattern::{BoundaryRule, BoundarySpec, LinearPattern, PatternSpec};
+    use ads_reveal::{
+        ContextDisplayMode, InMemoryDetectorCatalog, LedgerMasterKey, LocatorResolver,
+        ResolveLocatorRequest, ResolveOutcome, RevealContextOutcome, RevealContextRequest,
+        RevealContextService, SiblingFindingSpan, SpanVerifyStatus, extract_leaf_and_byte_range,
+    };
+    use ads_types::{FindingFlags, NORMALIZER_VERSION_V1, Normalizer, Severity};
+
+    let dir = tempdir().unwrap();
+    let key = LedgerMasterKey::from_bytes([0x71u8; 32]);
+    let xml_body = "<root><record><note>Prefix ok Card 4276-3800-1234-5679 for John Smith suffix</note></record></root>";
+    let xml_path = dir.path().join("doc.xml");
+    fs::write(&xml_path, xml_body).unwrap();
+
+    let elem_start = xml_body.find("<note>").unwrap() as u64;
+    let elem_end = (xml_body.find("</note>").unwrap() + "</note>".len()) as u64;
+    let node_text = "Prefix ok Card 4276-3800-1234-5679 for John Smith suffix";
+    let john_start = node_text.find("John Smith").unwrap() as u64;
+    let john_end = john_start + "John Smith".len() as u64;
+
+    let xml_base_segs = vec![
+        LocatorSegment::JsonPath {
+            path: String::from("$.root.record[0].note"),
+        },
+        LocatorSegment::FileByteRange {
+            start: elem_start,
+            end: elem_end,
+        },
+    ];
+    // 1. extract_leaf_and_byte_range must NOT treat XML raw FileByteRange as node-text byte range.
+    assert_eq!(
+        extract_leaf_and_byte_range(&xml_base_segs),
+        (xml_base_segs.clone(), None)
+    );
+
+    let mut xml_ml_segs = xml_base_segs.clone();
+    xml_ml_segs.push(LocatorSegment::Utf8Span {
+        start: john_start,
+        end: john_end,
+    });
+    assert_eq!(
+        extract_leaf_and_byte_range(&xml_ml_segs),
+        (xml_base_segs.clone(), Some((john_start, john_end)))
+    );
+
+    // 2. MaskAllFindings on XML [JsonPath, FileByteRange] does NOT over-mask arbitrary text,
+    //    while properly masking an ML sibling with [JsonPath, FileByteRange, Utf8Span].
+    let plan = build_test_plan();
+    let service =
+        RevealContextService::new(plan).with_resolver(Box::new(FormatLocatorResolver::new()));
+    let pan_hmac = key.compute_value_hmac(
+        "global.payment.card",
+        NORMALIZER_VERSION_V1,
+        b"4276380012345679",
+    );
+    let xml_pan_loc = Locator::new(
+        format!("file://{}", xml_path.display()),
+        xml_base_segs.clone(),
+    );
+    let mut siblings = Vec::new();
+    if let (leaf, Some(range)) = extract_leaf_and_byte_range(&xml_base_segs) {
+        siblings.push(SiblingFindingSpan {
+            detector_key: String::from("global.payment.card"),
+            leaf_segments: leaf,
+            byte_range: range,
+            mask_default: MaskConfig::redact_label(),
+        });
+    }
+    if let (leaf, Some(range)) = extract_leaf_and_byte_range(&xml_ml_segs) {
+        siblings.push(SiblingFindingSpan {
+            detector_key: String::from("ml.person.name"),
+            leaf_segments: leaf,
+            byte_range: range,
+            mask_default: MaskConfig::redact_label(),
+        });
+    }
+    assert_eq!(siblings.len(), 1);
+
+    let mut req = RevealContextRequest::new(
+        &xml_path,
+        &xml_pan_loc,
+        "global.payment.card",
+        *key.key_id(),
+        pan_hmac,
+    );
+    req.mode = ContextDisplayMode::MaskAllFindings;
+    req.context_radius_chars = 64;
+    req.scan_had_analyzers = true;
+    req.sibling_findings = &siblings;
+
+    match service.reveal_context(&req, &key) {
+        RevealContextOutcome::Revealed {
+            snippet, status, ..
+        } => {
+            assert_eq!(status, SpanVerifyStatus::Verified);
+            assert!(
+                snippet.contains("Prefix ok Card ") && snippet.contains(" suffix"),
+                "XML MaskAllFindings over-masked non-PII context: {}",
+                snippet.as_str()
+            );
+            assert!(
+                !snippet.contains("John Smith") && snippet.contains("[ML_PERSON_NAME]"),
+                "expected ML sibling to be masked in XML snippet: {}",
+                snippet.as_str()
+            );
+        }
+        other => panic!("expected Revealed for XML MaskAllFindings, got {other:?}"),
+    }
+
+    // 3. EXTERNAL_ANALYZER in UTF-8 XML with [JsonPath, FileByteRange, Utf8Span] -> Verified.
+    let ml_det = Detector {
+        id: ads_types::DetectorId(81),
+        key: String::from("ml.person.name"),
+        version: "1.0.0".parse().unwrap(),
+        severity: Severity::High,
+        category: String::from("pii"),
+        jurisdiction: String::from("global"),
+        tags: Vec::new(),
+        pattern: PatternSpec::Linear(LinearPattern::parse(r"UNUSED[0-9]{2}").unwrap()),
+        capabilities_required: Vec::new(),
+        boundary: BoundaryRule::new(BoundarySpec::WordUnicode, BoundarySpec::WordUnicode),
+        normalizer: Normalizer::Raw,
+        normalizer_version: NORMALIZER_VERSION_V1,
+        validators: Vec::new(),
+        recognizer: RecognizerSpec::Regex,
+        scoring: ScoringConfig {
+            prior: 0.0,
+            report_threshold: 0.5,
+            pattern_llr: 1.0,
+            field_weights: BTreeMap::new(),
+            context_weights: BTreeMap::new(),
+            left_ctx: 0,
+            right_ctx: 0,
+            full_cell_llr: 0.0,
+            field_token_weights: BTreeMap::new(),
+            peer_detector_weights: BTreeMap::new(),
+            high_recall_threshold: None,
+            external_llr_weight: 1.0,
+        },
+        mask_default: MaskConfig::redact_label(),
+        external: Some(ExternalPolicy::default()),
+    };
+    let mut catalog = InMemoryDetectorCatalog::new();
+    catalog.insert(ml_det);
+    let john_hmac = key.compute_value_hmac("ml.person.name", NORMALIZER_VERSION_V1, b"John Smith");
+    let xml_ml_loc = Locator::new(format!("file://{}", xml_path.display()), xml_ml_segs);
+    let mut ml_req = ResolveLocatorRequest::new(
+        &xml_path,
+        &xml_ml_loc,
+        "ml.person.name",
+        *key.key_id(),
+        john_hmac,
+    );
+    ml_req.finding_flags = FindingFlags::EXTERNAL_ANALYZER;
+    let resolver = FormatLocatorResolver::new();
+    match resolver.resolve(&ml_req, &catalog, &key) {
+        ResolveOutcome::Resolved(span) => {
+            assert_eq!(span.status, SpanVerifyStatus::Verified);
+            assert_eq!(span.matched_value.as_str(), "John Smith");
+        }
+        other => panic!("expected Verified for XML EXTERNAL_ANALYZER with Utf8Span, got {other:?}"),
+    }
+}
+
+#[test]
+fn gate5_f2_csv_flat_span_restrict_context_to_leaf_blocks_adjacent_escaped_ml_cell() {
+    use ads_reveal::{
+        ContextDisplayMode, LedgerMasterKey, RevealContextOutcome, RevealContextRequest,
+        RevealContextService, SpanVerifyStatus,
+    };
+    use ads_types::NORMALIZER_VERSION_V1;
+
+    let plan = build_test_plan();
+    let service =
+        RevealContextService::new(plan).with_resolver(Box::new(FormatLocatorResolver::new()));
+    let key = LedgerMasterKey::from_bytes([0x72u8; 32]);
+    let dir = tempdir().unwrap();
+
+    // Row contains a flat unescaped cell with a PAN and an adjacent RFC-4180 ""-escaped cell
+    // containing ML PII ("John Secret") which has a different leaf_segments shape.
+    let csv_body = "card_col,escaped_note,tail\nCard 4276-3800-1234-5679 ok,\"He said \"\"John Secret\"\" here\",RightNeighbor\n";
+    let csv_path = dir.path().join("flat_and_escaped.csv");
+    fs::write(&csv_path, csv_body).unwrap();
+
+    let pan = "4276-3800-1234-5679";
+    let pan_start = csv_body.find(pan).unwrap() as u64;
+    let pan_end = pan_start + pan.len() as u64;
+    let pan_hmac = key.compute_value_hmac(
+        "global.payment.card",
+        NORMALIZER_VERSION_V1,
+        b"4276380012345679",
+    );
+    let loc =
+        Locator::file_byte_range(format!("file://{}", csv_path.display()), pan_start, pan_end);
+    let mut req = RevealContextRequest::new(
+        &csv_path,
+        &loc,
+        "global.payment.card",
+        *key.key_id(),
+        pan_hmac,
+    );
+    req.mode = ContextDisplayMode::MaskAllFindings;
+    req.context_radius_chars = 64;
+    req.scan_had_analyzers = true;
+
+    match service.reveal_context(&req, &key) {
+        RevealContextOutcome::Revealed {
+            snippet,
+            status,
+            metadata,
+            ..
+        } => {
+            assert_eq!(status, SpanVerifyStatus::Verified);
+            assert_eq!(metadata.col, Some(0));
+            assert_eq!(metadata.column_name.as_deref(), Some("card_col"));
+            assert!(
+                snippet.contains("Card ") && snippet.contains(" ok"),
+                "current CSV cell context should be preserved: {}",
+                snippet.as_str()
+            );
+            assert!(
+                !snippet.contains("John Secret") && !snippet.contains("RightNeighbor"),
+                "adjacent CSV escaped ML cell leaked into flat cell context_window: {}",
+                snippet.as_str()
+            );
+        }
+        other => panic!("expected Revealed for CSV flat span, got {other:?}"),
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn gate5_f3_xlsx_external_analyzer_allows_comments_and_blocks_pivot_or_revisions() {
+    use ads_mask::MaskConfig;
+    use ads_pack::{Detector, ExternalPolicy, RecognizerSpec, ScoringConfig};
+    use ads_pattern::{BoundaryRule, BoundarySpec, LinearPattern, PatternSpec};
+    use ads_reveal::{
+        InMemoryDetectorCatalog, LedgerMasterKey, MaskItem, MaskOptions, MaskOutcome,
+    };
+    use ads_types::{FindingFlags, NORMALIZER_VERSION_V1, Normalizer, Severity};
+
+    let ml_det = Detector {
+        id: ads_types::DetectorId(82),
+        key: String::from("ml.person.name"),
+        version: "1.0.0".parse().unwrap(),
+        severity: Severity::High,
+        category: String::from("pii"),
+        jurisdiction: String::from("global"),
+        tags: Vec::new(),
+        pattern: PatternSpec::Linear(LinearPattern::parse(r"UNUSED[0-9]{2}").unwrap()),
+        capabilities_required: Vec::new(),
+        boundary: BoundaryRule::new(BoundarySpec::WordUnicode, BoundarySpec::WordUnicode),
+        normalizer: Normalizer::Raw,
+        normalizer_version: NORMALIZER_VERSION_V1,
+        validators: Vec::new(),
+        recognizer: RecognizerSpec::Regex,
+        scoring: ScoringConfig {
+            prior: 0.0,
+            report_threshold: 0.5,
+            pattern_llr: 1.0,
+            field_weights: BTreeMap::new(),
+            context_weights: BTreeMap::new(),
+            left_ctx: 0,
+            right_ctx: 0,
+            full_cell_llr: 0.0,
+            field_token_weights: BTreeMap::new(),
+            peer_detector_weights: BTreeMap::new(),
+            high_recall_threshold: None,
+            external_llr_weight: 1.0,
+        },
+        mask_default: MaskConfig::redact_label(),
+        external: Some(ExternalPolicy::default()),
+    };
+    let mut catalog = InMemoryDetectorCatalog::new();
+    catalog.insert(ml_det);
+    let key = LedgerMasterKey::from_bytes([0x73u8; 32]);
+    let dispatcher = ads_extract::default_mask_dispatcher();
+    let dir = tempdir().unwrap();
+
+    let name = "Ivan Petrov";
+    let cell_text = format!("Owner: {name} ok");
+    let u_start = cell_text.find(name).unwrap() as u64;
+    let u_end = u_start + name.len() as u64;
+    let hmac = key.compute_value_hmac("ml.person.name", NORMALIZER_VERSION_V1, name.as_bytes());
+    let workbook_xml = br#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+    let sheet_xml = format!(
+        r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>{cell_text}</t></is></c></row></sheetData></worksheet>"#
+    );
+
+    // 1. XLSX with non-empty xl/comments1.xml: masking worksheet EXTERNAL_ANALYZER cell succeeds!
+    let comments_xml = br#"<comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><authors><author>Reviewer</author></authors><commentList><comment ref="A1" authorId="0"><text><t>General review note</t></text></comment></commentList></comments>"#;
+    let with_comments = build_zip(&[
+        ("xl/workbook.xml", workbook_xml, 0),
+        ("xl/worksheets/sheet1.xml", sheet_xml.as_bytes(), 0),
+        ("xl/comments1.xml", comments_xml, 0),
+    ]);
+    let comments_path = dir.path().join("with_comments.xlsx");
+    fs::write(&comments_path, &with_comments).unwrap();
+    let cell_loc = |path: &Path| {
+        Locator::new(
+            format!("file://{}", path.display()),
+            vec![
+                LocatorSegment::ArchiveEntry {
+                    path: String::from("xl/worksheets/sheet1.xml"),
+                },
+                LocatorSegment::SpreadsheetCell {
+                    sheet: String::from("Sheet1"),
+                    row: 1,
+                    col: 1,
+                },
+                LocatorSegment::Utf8Span {
+                    start: u_start,
+                    end: u_end,
+                },
+            ],
+        )
+    };
+    let item_comments = MaskItem::new(
+        cell_loc(&comments_path),
+        "ml.person.name",
+        *key.key_id(),
+        hmac,
+    )
+    .with_finding_flags(FindingFlags::EXTERNAL_ANALYZER);
+    assert!(matches!(
+        dispatcher.mask_single(
+            &comments_path,
+            &item_comments,
+            &catalog,
+            &key,
+            &MaskOptions::default()
+        ),
+        MaskOutcome::Masked {
+            replaced_count: 1,
+            ..
+        }
+    ));
+
+    // 2. XLSX with PivotCache: masking worksheet EXTERNAL_ANALYZER cell fails closed -> AbortedUnverifiable.
+    let pivot_def = br#"<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cacheFields count="1"><cacheField name="Owner"><sharedItems count="1"><s v="Ivan Petrov"/></sharedItems></cacheField></cacheFields></pivotCacheDefinition>"#;
+    let with_pivot = build_zip(&[
+        ("xl/workbook.xml", workbook_xml, 0),
+        ("xl/worksheets/sheet1.xml", sheet_xml.as_bytes(), 0),
+        ("xl/pivotCache/pivotCacheDefinition1.xml", pivot_def, 0),
+    ]);
+    let pivot_path = dir.path().join("with_pivot.xlsx");
+    fs::write(&pivot_path, &with_pivot).unwrap();
+    let item_pivot = MaskItem::new(cell_loc(&pivot_path), "ml.person.name", *key.key_id(), hmac)
+        .with_finding_flags(FindingFlags::EXTERNAL_ANALYZER);
+    assert_eq!(
+        dispatcher.mask_single(
+            &pivot_path,
+            &item_pivot,
+            &catalog,
+            &key,
+            &MaskOptions::default()
+        ),
+        MaskOutcome::AbortedUnverifiable
+    );
+
+    // 3. XLSX with RevisionLog: masking worksheet EXTERNAL_ANALYZER cell fails closed -> AbortedUnverifiable.
+    let rev_log = br#"<revisions xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><rcc rId="1" sId="1"><nc r="A1" t="inlineStr"><is><t>Owner: Ivan Petrov ok</t></is></nc></rcc></revisions>"#;
+    let with_rev = build_zip(&[
+        ("xl/workbook.xml", workbook_xml, 0),
+        ("xl/worksheets/sheet1.xml", sheet_xml.as_bytes(), 0),
+        ("xl/revisions/revisionLog1.xml", rev_log, 0),
+    ]);
+    let rev_path = dir.path().join("with_rev.xlsx");
+    fs::write(&rev_path, &with_rev).unwrap();
+    let item_rev = MaskItem::new(cell_loc(&rev_path), "ml.person.name", *key.key_id(), hmac)
+        .with_finding_flags(FindingFlags::EXTERNAL_ANALYZER);
+    assert_eq!(
+        dispatcher.mask_single(
+            &rev_path,
+            &item_rev,
+            &catalog,
+            &key,
+            &MaskOptions::default()
+        ),
+        MaskOutcome::AbortedUnverifiable
+    );
+}
+
+#[test]
+fn gate5_f4_out_of_bounds_external_analyzer_returns_unverifiable_consistently() {
+    use ads_mask::MaskConfig;
+    use ads_pack::{Detector, ExternalPolicy, RecognizerSpec, ScoringConfig};
+    use ads_pattern::{BoundaryRule, BoundarySpec, LinearPattern, PatternSpec};
+    use ads_reveal::{
+        InMemoryDetectorCatalog, LedgerMasterKey, LocatorResolver, MaskItem, MaskOptions,
+        MaskOutcome, ResolveLocatorRequest, ResolveOutcome, SpanVerifyStatus,
+    };
+    use ads_types::{FindingFlags, NORMALIZER_VERSION_V1, Normalizer, Severity};
+
+    let ml_det = Detector {
+        id: ads_types::DetectorId(83),
+        key: String::from("ml.person.name"),
+        version: "1.0.0".parse().unwrap(),
+        severity: Severity::High,
+        category: String::from("pii"),
+        jurisdiction: String::from("global"),
+        tags: Vec::new(),
+        pattern: PatternSpec::Linear(LinearPattern::parse(r"UNUSED[0-9]{2}").unwrap()),
+        capabilities_required: Vec::new(),
+        boundary: BoundaryRule::new(BoundarySpec::WordUnicode, BoundarySpec::WordUnicode),
+        normalizer: Normalizer::Raw,
+        normalizer_version: NORMALIZER_VERSION_V1,
+        validators: Vec::new(),
+        recognizer: RecognizerSpec::Regex,
+        scoring: ScoringConfig {
+            prior: 0.0,
+            report_threshold: 0.5,
+            pattern_llr: 1.0,
+            field_weights: BTreeMap::new(),
+            context_weights: BTreeMap::new(),
+            left_ctx: 0,
+            right_ctx: 0,
+            full_cell_llr: 0.0,
+            field_token_weights: BTreeMap::new(),
+            peer_detector_weights: BTreeMap::new(),
+            high_recall_threshold: None,
+            external_llr_weight: 1.0,
+        },
+        mask_default: MaskConfig::redact_label(),
+        external: Some(ExternalPolicy::default()),
+    };
+    let mut catalog = InMemoryDetectorCatalog::new();
+    catalog.insert(ml_det);
+    let key = LedgerMasterKey::from_bytes([0x74u8; 32]);
+    let hmac = key.compute_value_hmac("ml.person.name", NORMALIZER_VERSION_V1, b"Ivan Petrov");
+    let dir = tempdir().unwrap();
+
+    // 1. In-memory CsvFormatRewriter plan_escaped_csv_replacement OOB + EXTERNAL_ANALYZER -> AbortedUnverifiable
+    let csv_path = dir.path().join("oob.csv");
+    fs::write(&csv_path, "a,b\n1,\"\"\"hello\"\"\"\n").unwrap();
+    let oob_csv_loc = Locator::new(
+        format!("file://{}", csv_path.display()),
+        vec![
+            LocatorSegment::SpreadsheetCell {
+                sheet: String::from("csv"),
+                row: 1,
+                col: 1,
+            },
+            LocatorSegment::FileByteRange {
+                start: 1000,
+                end: 1050,
+            },
+            LocatorSegment::Utf8Span { start: 0, end: 5 },
+        ],
+    );
+    let oob_csv_item = MaskItem::new(oob_csv_loc, "ml.person.name", *key.key_id(), hmac)
+        .with_finding_flags(FindingFlags::EXTERNAL_ANALYZER);
+    let dispatcher = ads_extract::default_mask_dispatcher();
+    assert_eq!(
+        dispatcher.mask_single(
+            &csv_path,
+            &oob_csv_item,
+            &catalog,
+            &key,
+            &MaskOptions::default()
+        ),
+        MaskOutcome::AbortedUnverifiable
+    );
+
+    // 2. JSONL resolver OOB + EXTERNAL_ANALYZER -> SpanVerifyStatus::Unverifiable (not NotAMatch)
+    let jsonl_path = dir.path().join("oob.jsonl");
+    fs::write(&jsonl_path, "{\"name\":\"Ivan Petrov\"}\n").unwrap();
+    let oob_jsonl_loc = Locator::new(
+        format!("file://{}", jsonl_path.display()),
+        vec![
+            LocatorSegment::FileByteRange {
+                start: 500,
+                end: 550,
+            },
+            LocatorSegment::JsonPath {
+                path: String::from("$.name"),
+            },
+            LocatorSegment::Utf8Span { start: 0, end: 11 },
+        ],
+    );
+    let mut oob_jsonl_req = ResolveLocatorRequest::new(
+        &jsonl_path,
+        &oob_jsonl_loc,
+        "ml.person.name",
+        *key.key_id(),
+        hmac,
+    );
+    oob_jsonl_req.finding_flags = FindingFlags::EXTERNAL_ANALYZER;
+    let resolver = FormatLocatorResolver::new();
+    match resolver.resolve(&oob_jsonl_req, &catalog, &key) {
+        ResolveOutcome::Resolved(span) => {
+            assert_eq!(span.status, SpanVerifyStatus::Unverifiable);
+        }
+        other => panic!("expected Unverifiable for JSONL OOB EXTERNAL_ANALYZER, got {other:?}"),
     }
 }

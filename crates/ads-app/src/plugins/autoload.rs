@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use ads_config::{ExtractorTierSetting, IsolationOverride, WorkspaceStore};
+use ads_detect::AnalyzerBackend;
 use ads_export::ExporterRegistry;
 use ads_extract::{
     AttemptObserver, ExtractorRegistry, ExtractorTier, LocatorResolverDelegate,
@@ -11,28 +12,32 @@ use ads_extract::{
 };
 use ads_mem::{MemoryGovernor, MemoryProfile};
 use ads_plugin::{
-    BundleError, DEFAULT_MAX_CONSECUTIVE_FAULTS, ExecutionMode, ExecutionPolicy, PluginAbi,
-    PluginError, PluginIsolation, PluginKind, PluginManifest, PluginSupervisor,
-    select_execution_mode_with_policy,
+    AnalyzerManifestMetadata, BundleError, DEFAULT_MAX_CONSECUTIVE_FAULTS, ExecutionMode,
+    ExecutionPolicy, PluginAbi, PluginError, PluginIsolation, PluginKind, PluginManifest,
+    PluginSupervisor, select_execution_mode_with_policy,
 };
 use ads_plugin_runtime::{
-    ExporterRuntimeBackend, ExtractorRuntimeBackend, NativeInProcessRuntime, OutOfProcessPool,
-    OutOfProcessPoolConfig, PluginExporterAdapter, PluginExporterBackend, PluginExtractorAdapter,
-    PluginExtractorBackend, PluginLocatorDelegate, VerifiedInstalledModule, WasmSandbox,
-    WasmSandboxConfig,
+    AnalyzerLaunchMode, ExporterRuntimeBackend, ExtractorRuntimeBackend, NativeInProcessRuntime,
+    OutOfProcessPool, OutOfProcessPoolConfig, PluginAnalyzerAdapter, PluginAnalyzerConfig,
+    PluginExporterAdapter, PluginExporterBackend, PluginExtractorAdapter, PluginExtractorBackend,
+    PluginLocatorDelegate, VerifiedInstalledModule, WasmSandbox, WasmSandboxConfig,
 };
 
 use crate::error::AppError;
 
 use super::{
     PluginLoadWarning, build_registry_trust_store_from_config, host_core_version,
-    load_module_config_value, load_verified_config_schema, load_verified_manifest,
-    map_isolation_override, validate_plugin_config_against_schema,
-    verify_installed_module_auto_target,
+    load_module_config_value, load_verified_config_schema_from_companions,
+    load_verified_manifest_from_parts, map_isolation_override,
+    validate_plugin_config_against_schema, verify_installed_module_auto_target_lazy,
 };
+
+/// Default estimated RSS footprint (MiB) when `[analyzer].estimated_rss_mib` is omitted.
+const DEFAULT_ANALYZER_ESTIMATED_RSS_MIB: u32 = 256;
 
 /// Result of autoloading workspace plugins during [`crate::Workspace::open`].
 pub(crate) struct AutoloadedPlugins {
+    pub(crate) analyzer_backends: Vec<Arc<dyn AnalyzerBackend>>,
     pub(crate) extractor_registry: Option<Arc<ExtractorRegistry>>,
     pub(crate) attempt_observer: Option<Arc<dyn AttemptObserver + Send + Sync>>,
     pub(crate) locator_delegates: Vec<Arc<dyn LocatorResolverDelegate>>,
@@ -40,14 +45,17 @@ pub(crate) struct AutoloadedPlugins {
     pub(crate) warnings: Vec<PluginLoadWarning>,
 }
 
-/// Cryptographically verifies and loads enabled workspace plugins into `ExtractorRegistry`,
-/// `FormatLocatorResolver` delegates, `ExporterRegistry`, and `SharedSupervisorAttemptObserver`,
-/// while strictly preserving priority of explicit `WorkspaceOpenOptions` overrides.
+/// Cryptographically verifies and loads enabled workspace plugins into `AnalyzerBackend`s,
+/// `ExtractorRegistry`, `FormatLocatorResolver` delegates, `ExporterRegistry`, and
+/// `SharedSupervisorAttemptObserver`, while strictly preserving priority of explicit
+/// `WorkspaceOpenOptions` overrides.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) fn autoload_workspace_plugins(
     store: &WorkspaceStore,
     governor: &Arc<MemoryGovernor>,
     memory_profile: MemoryProfile,
+    disable_analyzers: bool,
+    explicit_analyzer_backends: Vec<Arc<dyn AnalyzerBackend>>,
     explicit_extractor_registry: Option<Arc<ExtractorRegistry>>,
     explicit_attempt_observer: Option<Arc<dyn AttemptObserver + Send + Sync>>,
     explicit_locator_delegates: Vec<Arc<dyn LocatorResolverDelegate>>,
@@ -81,6 +89,14 @@ pub(crate) fn autoload_workspace_plugins(
     let build_exporter_reg = explicit_exporter_registry.is_none();
     let mut exporter_reg = ExporterRegistry::with_builtin_exporters();
 
+    let mut analyzer_backends = if disable_analyzers {
+        Vec::new()
+    } else {
+        explicit_analyzer_backends
+    };
+    let analyzer_budget_mib = (governor.plan().total_budget_bytes / (1024 * 1024)) / 2;
+    let mut used_analyzer_rss_mib: u64 = 0;
+
     let mut seen_enabled = BTreeSet::new();
     for plugin_id in &state_cfg.enabled {
         if !seen_enabled.insert(plugin_id.as_str()) {
@@ -95,7 +111,7 @@ pub(crate) fn autoload_workspace_plugins(
         }
 
         let override_iso = state_cfg.isolation_overrides.get(plugin_id).copied();
-        let verified = match verify_installed_module_auto_target(
+        let lazy_verified = match verify_installed_module_auto_target_lazy(
             &plugin_dir,
             plugin_id,
             &trust_store,
@@ -113,18 +129,28 @@ pub(crate) fn autoload_workspace_plugins(
             Err(err) => return Err(AppError::Bundle(err)),
         };
 
-        if !verified.module.requires_core.matches(&core_version) {
+        if lazy_verified.module().kind == PluginKind::Analyzer && disable_analyzers {
+            continue;
+        }
+
+        if !lazy_verified.module().requires_core.matches(&core_version) {
             return Err(AppError::Plugin(PluginError::IncompatibleCoreVersion {
-                required: verified.module.requires_core.to_string(),
+                required: lazy_verified.module().requires_core.to_string(),
                 host: core_version.to_string(),
             }));
         }
 
         // Load manifest.toml and config.schema.json strictly from cryptographically verified
         // companion_paths — never from unverified files on disk.
-        let manifest = load_verified_manifest(&verified)?;
+        let manifest = load_verified_manifest_from_parts(
+            lazy_verified.module(),
+            lazy_verified.companion_paths(),
+        )?;
         let config_val = load_module_config_value(store, plugin_id)?;
-        if let Some(schema) = load_verified_config_schema(&verified, manifest.as_ref())? {
+        if let Some(schema) = load_verified_config_schema_from_companions(
+            lazy_verified.companion_paths(),
+            manifest.as_ref(),
+        )? {
             validate_plugin_config_against_schema(&config_val, &schema)?;
         }
         let cfg_json_str = serde_json::to_string(&config_val).map_err(|err| {
@@ -139,16 +165,65 @@ pub(crate) fn autoload_workspace_plugins(
             .map_or(PluginIsolation::Auto, |m| m.isolation);
         let policy =
             ExecutionPolicy::with_override(manifest_iso, override_iso.map(map_isolation_override));
-        let mode =
-            select_execution_mode_with_policy(verified.module.abi, verified.trust_origin, policy)?;
+        let mode = select_execution_mode_with_policy(
+            lazy_verified.module().abi,
+            lazy_verified.trust_origin(),
+            policy,
+        )?;
 
-        match verified.module.kind {
+        match lazy_verified.module().kind {
+            PluginKind::Analyzer => {
+                let analyzer_meta = manifest
+                    .as_ref()
+                    .and_then(|m| m.analyzer.clone())
+                    .unwrap_or_else(AnalyzerManifestMetadata::default);
+                let est_rss_mib = analyzer_meta
+                    .estimated_rss_mib
+                    .unwrap_or(DEFAULT_ANALYZER_ESTIMATED_RSS_MIB);
+                let next_used = used_analyzer_rss_mib.saturating_add(u64::from(est_rss_mib));
+                if next_used > analyzer_budget_mib {
+                    warnings.push(PluginLoadWarning::AnalyzerSkippedMemoryBudget {
+                        plugin_id: plugin_id.clone(),
+                        estimated_rss_mib: est_rss_mib,
+                        budget_mib: analyzer_budget_mib,
+                    });
+                    continue;
+                }
+                used_analyzer_rss_mib = next_used;
+
+                let launch_mode = match mode {
+                    ExecutionMode::NativeInProcess => AnalyzerLaunchMode::NativeInProcess,
+                    ExecutionMode::NativeOutOfProcess => {
+                        let oop_cfg = OutOfProcessPoolConfig {
+                            effective_cpu_threads: governor.plan().cpu_threads,
+                            memory_profile,
+                            ..OutOfProcessPoolConfig::default()
+                        }
+                        .for_kind(PluginKind::Analyzer);
+                        AnalyzerLaunchMode::NativeOutOfProcess(oop_cfg)
+                    }
+                    ExecutionMode::WasmSandbox => {
+                        AnalyzerLaunchMode::WasmSandbox(WasmSandboxConfig::default())
+                    }
+                };
+
+                let adapter = PluginAnalyzerAdapter::from_lazy_verified(
+                    lazy_verified,
+                    analyzer_meta,
+                    launch_mode,
+                    cfg_json_bytes,
+                    Arc::clone(governor),
+                    PluginAnalyzerConfig::default(),
+                );
+                analyzer_backends.push(Arc::new(adapter));
+            }
             PluginKind::Extractor => {
                 if !build_extractor_reg {
                     continue;
                 }
+                let (verified, _) = lazy_verified.verify_deferred_files()?;
                 let (backend, default_tier) = load_extractor_backend(
-                    &verified,
+                    verified,
                     mode,
                     &cfg_json_str,
                     cfg_json_bytes,
@@ -210,8 +285,9 @@ pub(crate) fn autoload_workspace_plugins(
                 if !build_exporter_reg {
                     continue;
                 }
+                let (verified, _) = lazy_verified.verify_deferred_files()?;
                 let backend = load_exporter_backend(
-                    &verified,
+                    verified,
                     mode,
                     cfg_json_bytes,
                     governor,
@@ -272,6 +348,7 @@ pub(crate) fn autoload_workspace_plugins(
         explicit_exporter_registry.unwrap_or_else(|| Arc::new(exporter_reg));
 
     Ok(AutoloadedPlugins {
+        analyzer_backends,
         extractor_registry: final_extractor_registry,
         attempt_observer: final_attempt_observer,
         locator_delegates,

@@ -536,6 +536,8 @@ impl LocatorResolver for MockArchiveResolver {
             status: SpanVerifyStatus::Verified,
             context_window: Zeroizing::new(String::from(text)),
             match_range_in_window: start..end,
+            leaf_window_byte_offset: 0,
+            leaf_coordinates_non_utf8: false,
             metadata: ResolvedContextMeta {
                 format: Some(String::from("zip")),
                 archive_path,
@@ -570,6 +572,8 @@ impl LocatorResolver for MockPriorityFlatResolver {
             status: SpanVerifyStatus::Verified,
             context_window: Zeroizing::new(String::from("custom: 4276-3800-1234-5679")),
             match_range_in_window: 8..27,
+            leaf_window_byte_offset: 0,
+            leaf_coordinates_non_utf8: false,
             metadata: ResolvedContextMeta {
                 format: Some(String::from("mock-priority")),
                 ..ResolvedContextMeta::default()
@@ -1180,5 +1184,565 @@ fn reveal_context_and_flat_resolver_route_non_file_uri_through_source_provider()
             assert_eq!(span.matched_value.as_str(), "4276 3800 1234 5679");
         }
         other => panic!("expected Resolved for file:// via source_provider, got {other:?}"),
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn external_analyzer_offline_verify_mask_400b_and_error_statuses() {
+    use ads_pack::{Detector, ExternalPolicy, RecognizerSpec, ScoringConfig};
+    use ads_pattern::{BoundaryRule, BoundarySpec, LinearPattern, PatternSpec};
+    use ads_reveal::{
+        MaskItem, MaskOptions, MaskOutcome, TransactionalMasker, verify_live_span_with_flags,
+    };
+    use ads_types::{FindingFlags, ObjectFlags};
+    use ads_validate::ValidatorSpec;
+
+    let ml_det = Detector {
+        id: ads_types::DetectorId(77),
+        key: String::from("ml.person.name"),
+        version: "1.0.0".parse().unwrap(),
+        severity: Severity::High,
+        category: String::from("pii"),
+        jurisdiction: String::from("global"),
+        tags: Vec::new(),
+        pattern: PatternSpec::Linear(LinearPattern::parse(r"TINY[0-9]{2}").unwrap()),
+        capabilities_required: Vec::new(),
+        boundary: BoundaryRule::new(BoundarySpec::WordUnicode, BoundarySpec::WordUnicode),
+        normalizer: Normalizer::Raw,
+        normalizer_version: NORMALIZER_VERSION_V1,
+        validators: vec![ValidatorSpec::Luhn],
+        recognizer: RecognizerSpec::Regex,
+        scoring: ScoringConfig {
+            prior: 0.0,
+            report_threshold: 0.5,
+            pattern_llr: 1.0,
+            field_weights: BTreeMap::new(),
+            context_weights: BTreeMap::new(),
+            left_ctx: 0,
+            right_ctx: 0,
+            full_cell_llr: 0.0,
+            field_token_weights: BTreeMap::new(),
+            peer_detector_weights: BTreeMap::new(),
+            high_recall_threshold: None,
+            external_llr_weight: 1.0,
+        },
+        mask_default: MaskConfig::redact_label(),
+        external: Some(ExternalPolicy {
+            allow_standalone: true,
+            standalone_validators: vec![ValidatorSpec::NotDegenerate],
+            ..ExternalPolicy::default()
+        }),
+    };
+
+    let key = LedgerMasterKey::from_bytes([0x33u8; 32]);
+    let mut catalog = ads_reveal::InMemoryDetectorCatalog::new();
+    catalog.insert(ml_det.clone());
+
+    // 400 B span (> rule_max_match_bytes = 16, <= 4096 B)
+    let long_val = format!("Ivanov {}", "X".repeat(393));
+    assert_eq!(long_val.len(), 400);
+    let content = format!("Client: {long_val} signed.");
+    let start = content.find(&long_val).unwrap();
+    let end = start + long_val.len();
+    let hmac = key.compute_value_hmac("ml.person.name", NORMALIZER_VERSION_V1, long_val.as_bytes());
+
+    let dir = tempdir().unwrap();
+    let txt_path = dir.path().join("ml_note.txt");
+    fs::write(&txt_path, &content).unwrap();
+
+    // 1. Offline verify -> Verified (bypasses is_anchored_match & 16 B cap)
+    let loc = Locator::file_byte_range(
+        format!("file://{}", txt_path.display()),
+        start as u64,
+        end as u64,
+    );
+    let mut req =
+        ResolveLocatorRequest::new(&txt_path, &loc, "ml.person.name", *key.key_id(), hmac);
+    req.finding_flags = FindingFlags::EXTERNAL_ANALYZER;
+    match FlatFileLocatorResolver.resolve(&req, &catalog, &key) {
+        ResolveOutcome::Resolved(span) => {
+            assert_eq!(span.status, SpanVerifyStatus::Verified);
+            assert_eq!(span.matched_value.as_str(), long_val);
+        }
+        other => panic!("expected Verified for 400 B ML span, got {other:?}"),
+    }
+
+    // 2. Boundary broken -> BoundaryBroken / AbortedSourceModified
+    let broken_boundary = format!("Client:Z{long_val} signed.");
+    let b_start = broken_boundary.find(&long_val).unwrap();
+    let b_end = b_start + long_val.len();
+    assert_eq!(
+        verify_live_span_with_flags(
+            broken_boundary.as_bytes(),
+            b_start..b_end,
+            &ml_det,
+            FindingFlags::EXTERNAL_ANALYZER,
+            None,
+            None,
+            &key,
+            hmac,
+        )
+        .unwrap(),
+        SpanVerifyStatus::BoundaryBroken
+    );
+
+    // 3. Value changed (still passes standalone_validators MinLength(10)) -> ValueChanged
+    let changed_val = format!("Petrov {}", "Y".repeat(393));
+    let changed_text = format!("Client: {changed_val} signed.");
+    assert_eq!(
+        verify_live_span_with_flags(
+            changed_text.as_bytes(),
+            start..end,
+            &ml_det,
+            FindingFlags::EXTERNAL_ANALYZER,
+            None,
+            None,
+            &key,
+            hmac,
+        )
+        .unwrap(),
+        SpanVerifyStatus::ValueChanged
+    );
+
+    // 4. standalone_validators fail (NotDegenerate fails on "aaaaaa") -> NotAMatch
+    let short_text = "Client: aaaaaa signed.";
+    let short_hmac = key.compute_value_hmac("ml.person.name", NORMALIZER_VERSION_V1, b"aaaaaa");
+    assert_eq!(
+        verify_live_span_with_flags(
+            short_text.as_bytes(),
+            8..14,
+            &ml_det,
+            FindingFlags::EXTERNAL_ANALYZER,
+            None,
+            None,
+            &key,
+            short_hmac,
+        )
+        .unwrap(),
+        SpanVerifyStatus::NotAMatch
+    );
+
+    // 5. Invalid UTF-8 boundary / out of bounds -> Unverifiable
+    let cyr = "Имя: Иван";
+    let bad_utf8_start = 1; // middle of 'И'
+    assert_eq!(
+        verify_live_span_with_flags(
+            cyr.as_bytes(),
+            bad_utf8_start..cyr.len(),
+            &ml_det,
+            FindingFlags::EXTERNAL_ANALYZER,
+            None,
+            None,
+            &key,
+            hmac,
+        )
+        .unwrap(),
+        SpanVerifyStatus::Unverifiable
+    );
+
+    // 6. LOCATORS_TRUNCATED in TransactionalMasker -> AbortedUnverifiable without modifying file
+    let item = MaskItem::new(loc.clone(), "ml.person.name", *key.key_id(), hmac)
+        .with_finding_flags(FindingFlags::EXTERNAL_ANALYZER);
+    let trunc_opts = MaskOptions {
+        object_flags: ObjectFlags::LOCATORS_TRUNCATED,
+        ..Default::default()
+    };
+    let trunc_out = TransactionalMasker::mask_single(&txt_path, &item, &catalog, &key, &trunc_opts);
+    assert_eq!(trunc_out, MaskOutcome::AbortedUnverifiable);
+    assert_eq!(fs::read_to_string(&txt_path).unwrap(), content);
+
+    // 7. Exact span in TransactionalMasker -> Masked
+    let mask_out =
+        TransactionalMasker::mask_single(&txt_path, &item, &catalog, &key, &MaskOptions::default());
+    assert!(
+        matches!(
+            mask_out,
+            MaskOutcome::Masked {
+                replaced_count: 1,
+                ..
+            }
+        ),
+        "expected Masked, got {mask_out:?}"
+    );
+    let masked_content = fs::read_to_string(&txt_path).unwrap();
+    assert!(!masked_content.contains(&long_val));
+    assert!(masked_content.contains("[ML_PERSON_NAME]"));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn mask_all_findings_projects_ml_sibling_via_leaf_window_offset_and_fail_closes() {
+    use ads_reveal::{CONTEXT_REDACTED_ML_LEDGER_UNAVAILABLE, SiblingFindingSpan};
+
+    let plan = build_test_plan();
+    let key = LedgerMasterKey::from_bytes([0x44u8; 32]);
+    let line = "Семён Ёлкин перевёл 4276-3800-1234-5679 Джон Смиту";
+    let card_num = "4276-3800-1234-5679";
+    let pan_start = line.find(card_num).unwrap() as u64;
+    let pan_end = pan_start + card_num.len() as u64;
+    let john = "Джон Смиту";
+    let john_start = line.find(john).unwrap() as u64;
+    let john_end = john_start + john.len() as u64;
+
+    let pan_hmac = key.compute_value_hmac(
+        "global.payment.card",
+        NORMALIZER_VERSION_V1,
+        b"4276380012345679",
+    );
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("transfer.txt");
+    fs::write(&path, line).unwrap();
+
+    let loc = Locator::file_byte_range(format!("file://{}", path.display()), pan_start, pan_end);
+    let service = RevealContextService::new(plan);
+
+    // 1. Ledger available: sibling ML finding "Джон Смиту" is masked via leaf_window_byte_offset
+    let mut req =
+        RevealContextRequest::new(&path, &loc, "global.payment.card", *key.key_id(), pan_hmac);
+    req.mode = ContextDisplayMode::MaskAllFindings;
+    req.context_radius_chars = 64;
+    req.scan_had_analyzers = true;
+    req.ledger_unavailable_or_truncated = false;
+    let siblings = [SiblingFindingSpan {
+        detector_key: String::from("ml.person.name"),
+        leaf_segments: Vec::new(),
+        byte_range: (john_start, john_end),
+        mask_default: MaskConfig::redact_label(),
+    }];
+    req.sibling_findings = &siblings;
+
+    match service.reveal_context(&req, &key) {
+        RevealContextOutcome::Revealed {
+            snippet,
+            matched_value,
+            status,
+            ..
+        } => {
+            assert_eq!(status, SpanVerifyStatus::Verified);
+            assert!(matched_value.is_none());
+            assert!(
+                !snippet.contains("Джон Смиту"),
+                "sibling ML finding must be masked in snippet: {}",
+                snippet.as_str()
+            );
+            assert!(
+                snippet.contains("[ML_PERSON_NAME]"),
+                "expected redacted label in snippet: {}",
+                snippet.as_str()
+            );
+            assert!(!snippet.contains(card_num));
+        }
+        other => panic!("expected Revealed, got {other:?}"),
+    }
+
+    // 2. Fail-closed when scan_had_analyzers && ledger_unavailable_or_truncated
+    req.ledger_unavailable_or_truncated = true;
+    match service.reveal_context(&req, &key) {
+        RevealContextOutcome::Revealed {
+            snippet,
+            matched_value,
+            masked_preview,
+            status,
+            ..
+        } => {
+            assert_eq!(status, SpanVerifyStatus::Verified);
+            assert!(matched_value.is_none());
+            assert_eq!(snippet.as_str(), CONTEXT_REDACTED_ML_LEDGER_UNAVAILABLE);
+            assert_ne!(masked_preview.as_str(), "");
+            assert!(!masked_preview.contains("3800"));
+        }
+        other => panic!("expected fail-closed Revealed, got {other:?}"),
+    }
+
+    // 3. Non-UTF-8 (CP1251) flat file in MaskAllFindings with scan_had_analyzers must fail-closed
+    //    (raw CP1251 FileByteRange offsets do not match UTF-8 context_window coordinates).
+    let (cp1251_bytes, _, _) = encoding_rs::WINDOWS_1251.encode(line);
+    let cp1251_path = dir.path().join("transfer_cp1251.txt");
+    fs::write(&cp1251_path, cp1251_bytes.as_ref()).unwrap();
+    let cp1251_pan_start = cp1251_bytes
+        .windows(card_num.len())
+        .position(|w| w == card_num.as_bytes())
+        .unwrap() as u64;
+    let cp1251_pan_end = cp1251_pan_start + card_num.len() as u64;
+    let (cp1251_john, _, _) = encoding_rs::WINDOWS_1251.encode(john);
+    let cp1251_john_start = cp1251_bytes
+        .windows(cp1251_john.len())
+        .position(|w| w == cp1251_john.as_ref())
+        .unwrap() as u64;
+    let cp1251_john_end = cp1251_john_start + cp1251_john.len() as u64;
+    let cp1251_loc = Locator::file_byte_range(
+        format!("file://{}", cp1251_path.display()),
+        cp1251_pan_start,
+        cp1251_pan_end,
+    );
+    let mut cp_req = RevealContextRequest::new(
+        &cp1251_path,
+        &cp1251_loc,
+        "global.payment.card",
+        *key.key_id(),
+        pan_hmac,
+    );
+    cp_req.mode = ContextDisplayMode::MaskAllFindings;
+    cp_req.encoding = Some(String::from("windows-1251"));
+    cp_req.context_radius_chars = 64;
+    cp_req.scan_had_analyzers = true;
+    cp_req.ledger_unavailable_or_truncated = false;
+    let cp_siblings = [SiblingFindingSpan {
+        detector_key: String::from("ml.person.name"),
+        leaf_segments: Vec::new(),
+        byte_range: (cp1251_john_start, cp1251_john_end),
+        mask_default: MaskConfig::redact_label(),
+    }];
+    cp_req.sibling_findings = &cp_siblings;
+    match service.reveal_context(&cp_req, &key) {
+        RevealContextOutcome::Revealed {
+            snippet, status, ..
+        } => {
+            assert_eq!(status, SpanVerifyStatus::Verified);
+            assert_eq!(snippet.as_str(), CONTEXT_REDACTED_ML_LEDGER_UNAVAILABLE);
+        }
+        other => panic!("expected CP1251 fail-closed Revealed, got {other:?}"),
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines, clippy::items_after_statements)]
+fn external_analyzer_custom_validator_and_db_source_provider_unverifiable() {
+    use ads_pack::{Detector, ExternalPolicy, RecognizerSpec, ScoringConfig};
+    use ads_pattern::{BoundaryRule, BoundarySpec, LinearPattern, PatternSpec};
+    use ads_reveal::{
+        MaskItem, MaskOptions, MaskOutcome, ResolveLocatorRequest, ResolveOutcome,
+        SourceLocatorProvider, SourceProviderError, SourceSlice, TransactionalMasker,
+        resolve_with_source_provider, verify_live_span_with_flags,
+    };
+    use ads_types::FindingFlags;
+    use ads_validate::{CustomValidator, ValidatorSpec, Verdict};
+
+    struct FixedCustomValidator(Verdict);
+    impl CustomValidator for FixedCustomValidator {
+        fn validate_batch(
+            &self,
+            _plugin_id: &str,
+            _detector_key: &str,
+            _candidates: &[&[u8]],
+            out_verdicts: &mut [Verdict],
+        ) {
+            for slot in out_verdicts {
+                *slot = self.0;
+            }
+        }
+    }
+
+    let ml_det = Detector {
+        id: ads_types::DetectorId(78),
+        key: String::from("ml.custom.entity"),
+        version: "1.0.0".parse().unwrap(),
+        severity: Severity::High,
+        category: String::from("pii"),
+        jurisdiction: String::from("global"),
+        tags: Vec::new(),
+        pattern: PatternSpec::Linear(LinearPattern::parse(r"TINY[0-9]{2}").unwrap()),
+        capabilities_required: Vec::new(),
+        boundary: BoundaryRule::new(BoundarySpec::WordUnicode, BoundarySpec::WordUnicode),
+        normalizer: Normalizer::Raw,
+        normalizer_version: NORMALIZER_VERSION_V1,
+        validators: Vec::new(),
+        recognizer: RecognizerSpec::Regex,
+        scoring: ScoringConfig {
+            prior: 0.0,
+            report_threshold: 0.5,
+            pattern_llr: 1.0,
+            field_weights: BTreeMap::new(),
+            context_weights: BTreeMap::new(),
+            left_ctx: 0,
+            right_ctx: 0,
+            full_cell_llr: 0.0,
+            field_token_weights: BTreeMap::new(),
+            peer_detector_weights: BTreeMap::new(),
+            high_recall_threshold: None,
+            external_llr_weight: 1.0,
+        },
+        mask_default: MaskConfig::redact_label(),
+        external: Some(ExternalPolicy {
+            standalone_validators: vec![ValidatorSpec::CustomValidator {
+                plugin_id: String::from("plugin.ml.check"),
+            }],
+            ..ExternalPolicy::default()
+        }),
+    };
+    let mut catalog = ads_reveal::InMemoryDetectorCatalog::new();
+    catalog.insert(ml_det.clone());
+    let key = LedgerMasterKey::from_bytes([0x55u8; 32]);
+    let entity = "Ivan Petrov";
+    let content = format!("Client: {entity} signed.");
+    let start_idx = content.find(entity).unwrap();
+    let end_idx = start_idx + entity.len();
+    let start = start_idx as u64;
+    let end = end_idx as u64;
+    let hmac = key.compute_value_hmac("ml.custom.entity", NORMALIZER_VERSION_V1, entity.as_bytes());
+
+    let dir = tempdir().unwrap();
+    let txt_path = dir.path().join("custom_ml.txt");
+    fs::write(&txt_path, &content).unwrap();
+    let loc = Locator::file_byte_range(format!("file://{}", txt_path.display()), start, end);
+
+    // 1. CustomValidator absent -> UnverifiedPluginError (and AbortedUnverifiedPlugin in masker)
+    assert_eq!(
+        verify_live_span_with_flags(
+            content.as_bytes(),
+            start_idx..end_idx,
+            &ml_det,
+            FindingFlags::EXTERNAL_ANALYZER,
+            None,
+            None,
+            &key,
+            hmac,
+        )
+        .unwrap(),
+        SpanVerifyStatus::UnverifiedPluginError
+    );
+    let item = MaskItem::new(loc.clone(), "ml.custom.entity", *key.key_id(), hmac)
+        .with_finding_flags(FindingFlags::EXTERNAL_ANALYZER);
+    assert_eq!(
+        TransactionalMasker::mask_single(&txt_path, &item, &catalog, &key, &MaskOptions::default()),
+        MaskOutcome::AbortedUnverifiedPlugin
+    );
+
+    // 2. CustomValidator returns Fail -> NotAMatch
+    let fail_cv = FixedCustomValidator(Verdict::Fail);
+    assert_eq!(
+        verify_live_span_with_flags(
+            content.as_bytes(),
+            start_idx..end_idx,
+            &ml_det,
+            FindingFlags::EXTERNAL_ANALYZER,
+            None,
+            Some(&fail_cv),
+            &key,
+            hmac,
+        )
+        .unwrap(),
+        SpanVerifyStatus::NotAMatch
+    );
+
+    // 3. CustomValidator returns Pass -> Verified
+    let pass_cv = FixedCustomValidator(Verdict::Pass);
+    assert_eq!(
+        verify_live_span_with_flags(
+            content.as_bytes(),
+            start_idx..end_idx,
+            &ml_det,
+            FindingFlags::EXTERNAL_ANALYZER,
+            None,
+            Some(&pass_cv),
+            &key,
+            hmac,
+        )
+        .unwrap(),
+        SpanVerifyStatus::Verified
+    );
+
+    // 4. SourceLocatorProvider with DbRecord { byte_range: None } + EXTERNAL_ANALYZER -> Unverifiable
+    //    and [DbRecord { .. }, Utf8Span] enriches DB metadata.
+    struct StaticDbProvider(Vec<u8>);
+    impl SourceLocatorProvider for StaticDbProvider {
+        fn provider_name(&self) -> &'static str {
+            "static-db"
+        }
+        fn supports(&self, uri: &str, _locator: &Locator) -> bool {
+            uri.starts_with("pg://")
+        }
+        fn read_locator_slice(
+            &self,
+            _uri: &str,
+            _locator: &Locator,
+            _context_bytes: usize,
+        ) -> Result<SourceSlice, SourceProviderError> {
+            Ok(SourceSlice {
+                bytes: Zeroizing::new(self.0.clone()),
+                base_offset: 0,
+                total_len: Some(self.0.len() as u64),
+                span_range: None,
+                metadata: ResolvedContextMeta::default(),
+            })
+        }
+    }
+
+    let provider = StaticDbProvider(content.as_bytes().to_vec());
+    let db_no_span = Locator::new(
+        "pg://db/public/clients",
+        vec![LocatorSegment::DbRecord {
+            schema: Some(String::from("public")),
+            table: String::from("clients"),
+            row_locator: String::from("id=42"),
+            column: String::from("note"),
+            byte_range: None,
+        }],
+    );
+    let mut req_no_span = ResolveLocatorRequest::new(
+        &txt_path,
+        &db_no_span,
+        "ml.custom.entity",
+        *key.key_id(),
+        hmac,
+    );
+    req_no_span.finding_flags = FindingFlags::EXTERNAL_ANALYZER;
+    req_no_span.custom_validator = Some(&pass_cv);
+    match resolve_with_source_provider(
+        Some(&provider),
+        "pg://db/public/clients",
+        &req_no_span,
+        &catalog,
+        &key,
+    ) {
+        ResolveOutcome::Resolved(span) => {
+            assert_eq!(span.status, SpanVerifyStatus::Unverifiable);
+            assert_eq!(span.metadata.schema.as_deref(), Some("public"));
+            assert_eq!(span.metadata.table.as_deref(), Some("clients"));
+            assert_eq!(span.metadata.row_locator.as_deref(), Some("id=42"));
+            assert_eq!(span.metadata.column_name.as_deref(), Some("note"));
+        }
+        other => panic!("expected Unverifiable for DbRecord without byte_range, got {other:?}"),
+    }
+
+    let db_with_utf8 = Locator::new(
+        "pg://db/public/clients",
+        vec![
+            LocatorSegment::DbRecord {
+                schema: Some(String::from("public")),
+                table: String::from("clients"),
+                row_locator: String::from("id=42"),
+                column: String::from("note"),
+                byte_range: None,
+            },
+            LocatorSegment::Utf8Span { start, end },
+        ],
+    );
+    let mut req_utf8 = ResolveLocatorRequest::new(
+        &txt_path,
+        &db_with_utf8,
+        "ml.custom.entity",
+        *key.key_id(),
+        hmac,
+    );
+    req_utf8.finding_flags = FindingFlags::EXTERNAL_ANALYZER;
+    req_utf8.custom_validator = Some(&pass_cv);
+    match resolve_with_source_provider(
+        Some(&provider),
+        "pg://db/public/clients",
+        &req_utf8,
+        &catalog,
+        &key,
+    ) {
+        ResolveOutcome::Resolved(span) => {
+            assert_eq!(span.status, SpanVerifyStatus::Verified);
+            assert_eq!(span.metadata.schema.as_deref(), Some("public"));
+            assert_eq!(span.metadata.table.as_deref(), Some("clients"));
+            assert_eq!(span.metadata.row_locator.as_deref(), Some("id=42"));
+            assert_eq!(span.metadata.column_name.as_deref(), Some("note"));
+        }
+        other => panic!("expected Verified for DbRecord + Utf8Span, got {other:?}"),
     }
 }

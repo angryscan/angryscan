@@ -627,6 +627,7 @@ pub(crate) fn resolve_finding_raw_value(
     );
     req.source_uri = Some(finding.locator.source_uri.as_str());
     req.source_provider = ctx.source_provider;
+    req.finding_flags = finding.flags;
     req.encoding = obj_encoding.map(str::to_owned);
     req.context_radius_chars = 0;
     req.custom_validator = ctx.custom_validator;
@@ -659,6 +660,7 @@ fn map_resolve_outcome(
             SpanVerifyStatus::UnverifiedPluginError => {
                 (None, RevealExportStatus::UnsupportedDetector)
             }
+            SpanVerifyStatus::Unverifiable => (None, RevealExportStatus::Unverifiable),
         },
         ResolveOutcome::UnsupportedLocator => (None, RevealExportStatus::UnsupportedLocator),
         ResolveOutcome::UnsupportedDetector | ResolveOutcome::DetectorNotFound => {

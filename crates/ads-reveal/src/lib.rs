@@ -14,8 +14,9 @@ mod windows_acl;
 
 pub use ads_mask::MaskConfig;
 pub use context::{
-    ContextDisplayMode, DEFAULT_SCAN_MARGIN_CHARS, DetectionPlanCatalog, RevealContextOutcome,
-    RevealContextRequest, RevealContextService,
+    CONTEXT_REDACTED_ML_LEDGER_UNAVAILABLE, ContextDisplayMode, DEFAULT_SCAN_MARGIN_CHARS,
+    DetectionPlanCatalog, RevealContextOutcome, RevealContextRequest, RevealContextService,
+    SiblingFindingSpan,
 };
 pub use key::{
     ARGON2_SALT_LEN, ARGON2ID_M_COST_KIB, ARGON2ID_P_COST, ARGON2ID_T_COST,
@@ -53,7 +54,9 @@ pub use vault::{
     VAULT_MAGIC, validate_secret_key,
 };
 pub use verify::{
-    DEFAULT_STREAMING_CHUNK_BYTES, DetectorCatalog, InMemoryDetectorCatalog, SpanVerifyStatus,
-    UnsupportedDetectorError, UserRegexSpec, UserSigBoundary, UserSignatureSpec,
-    extract_flat_file_range, verify_live_span,
+    DEFAULT_STREAMING_CHUNK_BYTES, DetectorCatalog, EXTERNAL_ANALYZER_MAX_SPAN_BYTES,
+    InMemoryDetectorCatalog, SpanVerifyStatus, UnsupportedDetectorError, UserRegexSpec,
+    UserSigBoundary, UserSignatureSpec, extract_flat_file_range, extract_leaf_and_byte_range,
+    has_trailing_utf8_span, is_external_analyzer_locator, is_external_analyzer_segments,
+    strip_trailing_utf8_span, trailing_utf8_span, verify_live_span, verify_live_span_with_flags,
 };

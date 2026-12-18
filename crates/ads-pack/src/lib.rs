@@ -27,8 +27,8 @@ pub use format::{
     PACK_KEY_ID_DOMAIN_V1, PackLoadLimits,
 };
 pub use model::{
-    AnchorGroup, CURRENT_ENGINE_ABI, Detector, RecognizerSpec, ScoringConfig, TokenAlphabet,
-    TokenRule, TokenSequenceTemplate,
+    AnchorGroup, CURRENT_ENGINE_ABI, Detector, ExternalPolicy, RecognizerSpec, ScoringConfig,
+    TokenAlphabet, TokenRule, TokenSequenceTemplate,
 };
 pub use overlay::{
     OverlayDiagnostic, OverlayResolver, PackSourceKind, ResolvedCatalog, ResolvedDetector,

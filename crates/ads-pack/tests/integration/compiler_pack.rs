@@ -2254,7 +2254,7 @@ fn schema_and_compiler_support_all_of_dmy_text_ru_token_set_opts_and_sequences()
     use ads_pack::{CURRENT_ENGINE_ABI, RecognizerSpec, TokenSequenceTemplate};
     use ads_validate::{DateOrder, ValidatorSpec};
 
-    assert_eq!(CURRENT_ENGINE_ABI, 1);
+    assert_eq!(CURRENT_ENGINE_ABI, 2);
 
     let dir = tempfile::tempdir().unwrap();
     let pack_dir = dir.path().join("pack_m25f_01");
@@ -2489,5 +2489,322 @@ fn default_token_sequence_and_token_set_fields_serialize_bit_identically_to_lega
     assert_eq!(
         serde_json::to_vec(&explicit_default_tsc).unwrap(),
         legacy_tsc_json.as_bytes()
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn external_policy_schema_conditional_abi_and_validator_gates() {
+    use ads_pack::compiler::compile_pack_to_bytes;
+    use ads_pack::{CURRENT_ENGINE_ABI, ExternalPolicy};
+    use ads_validate::{ValidatorSpec, ValidatorStrength};
+    use ed25519_dalek::SigningKey;
+
+    assert_eq!(CURRENT_ENGINE_ABI, 2);
+
+    let dir = tempfile::tempdir().unwrap();
+    let sk = SigningKey::from_bytes(&[77u8; 32]);
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(sk.verifying_key().as_bytes()).unwrap();
+
+    // 1. Pack WITHOUT `external` compiles with min_engine_abi = 1 even when pack.toml omits it.
+    let plain_dir = dir.path().join("pack_plain");
+    write_file(
+        &plain_dir.join("pack.toml"),
+        "pack_id = \"ads.plain\"\npack_version = \"1.0.0\"\n",
+    );
+    write_file(
+        &plain_dir.join("detectors/plain.yaml"),
+        r#"key: "test.plain"
+version: "1.0.0"
+severity: "medium"
+category: "pii"
+pattern: "[A-Z][a-z]{1,20} [A-Z][a-z]{1,20}"
+boundary: "WordAscii"
+normalizer: "Raw"
+normalizer_version: 1
+scoring:
+  prior: -1.0
+  report_threshold: 0.5
+  pattern_llr: 2.0
+  field_weights: {}
+  context_weights: {}
+  left_ctx: 32
+  right_ctx: 32
+mask_default:
+  strategy: "Redact"
+  keep_first: 0
+  keep_last: 0
+  mask_char: "*"
+tests:
+  tp:
+    - text: "John Smith"
+  fp:
+    - text: "12345"
+"#,
+    );
+    let (plain_bytes, plain_res) = compile_pack_to_bytes(&plain_dir, None, &sk).unwrap();
+    assert_eq!(plain_res.min_engine_abi, 1);
+    let plain_pack = Pack::from_bytes(&plain_bytes, &trust, &PackLoadLimits::default()).unwrap();
+    assert_eq!(plain_pack.min_engine_abi(), 1);
+    let plain_det = plain_pack
+        .detector(plain_pack.find_detector("test.plain").unwrap())
+        .unwrap();
+    assert!(plain_det.external.is_none());
+
+    // 2. Pack WITH `external` compiles with min_engine_abi = 2 and compiles standalone dict refs.
+    let ext_dir = dir.path().join("pack_ext");
+    write_file(
+        &ext_dir.join("pack.toml"),
+        "pack_id = \"ads.ext\"\npack_version = \"1.0.0\"\nmin_engine_abi = 1\n",
+    );
+    write_file(
+        &ext_dir.join("dictionaries/allow_words.txt"),
+        "john\nsmith\n",
+    );
+    write_file(
+        &ext_dir.join("detectors/ext_name.yaml"),
+        r#"key: "us.full_name"
+version: "1.0.0"
+severity: "medium"
+category: "pii"
+pattern: "[A-Z][a-z]{1,20} [A-Z][a-z]{1,20}"
+boundary: "WordAscii"
+normalizer: "UnicodeLowerCollapseWs"
+normalizer_version: 1
+scoring:
+  prior: -1.0
+  report_threshold: 0.5
+  pattern_llr: 2.0
+  field_weights: {}
+  context_weights: {}
+  left_ctx: 32
+  right_ctx: 32
+mask_default:
+  strategy: "Redact"
+  keep_first: 0
+  keep_last: 0
+  mask_char: "*"
+external:
+  allow_standalone: true
+  standalone_prior: -2.2
+  standalone_llr_weight: 1.0
+  standalone_threshold_override: 0.65
+  standalone_high_recall_threshold_override: 0.45
+  standalone_validators:
+    - "NotDegenerate"
+    - TokenSetCheck:
+        dict_ref: "allow_words"
+        match_mode: "any"
+        case_fold: true
+  standalone_validator_strength: "StructuralOrDictionary"
+tests:
+  tp:
+    - text: "John Smith"
+  fp:
+    - text: "12345"
+"#,
+    );
+    let (ext_bytes, ext_res) = compile_pack_to_bytes(&ext_dir, None, &sk).unwrap();
+    assert_eq!(ext_res.min_engine_abi, 2);
+    let ext_pack = Pack::from_bytes(&ext_bytes, &trust, &PackLoadLimits::default()).unwrap();
+    assert_eq!(ext_pack.min_engine_abi(), 2);
+    let ext_det = ext_pack
+        .detector(ext_pack.find_detector("us.full_name").unwrap())
+        .unwrap();
+    let expected_ext = ExternalPolicy {
+        allow_standalone: true,
+        standalone_prior: Some(-2.2),
+        standalone_llr_weight: Some(1.0),
+        standalone_threshold_override: Some(0.65),
+        standalone_high_recall_threshold_override: Some(0.45),
+        standalone_validators: vec![
+            ValidatorSpec::NotDegenerate,
+            ValidatorSpec::TokenSetCheck {
+                dict_ref: String::from("allow_words"),
+                match_mode: ads_validate::TokenMatchMode::Any,
+                token_indices: Vec::new(),
+                case_fold: true,
+                strip_punctuation: false,
+                split_hyphenated: false,
+                require_comma_after: None,
+            },
+        ],
+        standalone_validator_strength: Some(ValidatorStrength::StructuralOrDictionary),
+    };
+    assert_eq!(ext_det.external, Some(expected_ext));
+
+    // 3. Thresholds out of [0.0, 1.0] and negative standalone_llr_weight are rejected with InvalidSchema.
+    for (name, field_line) in [
+        ("bad_thr", "  standalone_threshold_override: 1.5"),
+        (
+            "bad_hr_thr",
+            "  standalone_high_recall_threshold_override: -0.1",
+        ),
+        ("neg_llr_weight", "  standalone_llr_weight: -0.5"),
+    ] {
+        let bad_thr_dir = dir.path().join(format!("pack_{name}"));
+        write_file(
+            &bad_thr_dir.join("pack.toml"),
+            "pack_id = \"ads.bad\"\npack_version = \"1.0.0\"\n",
+        );
+        write_file(
+            &bad_thr_dir.join("detectors/bad.yaml"),
+            &format!(
+                r#"key: "test.{name}"
+version: "1.0.0"
+severity: "medium"
+category: "pii"
+pattern: "[A-Z][a-z]{{1,20}}"
+boundary: "WordAscii"
+normalizer: "Raw"
+normalizer_version: 1
+scoring:
+  prior: -1.0
+  report_threshold: 0.5
+  pattern_llr: 2.0
+  field_weights: {{}}
+  context_weights: {{}}
+  left_ctx: 16
+  right_ctx: 16
+mask_default:
+  strategy: "Redact"
+  keep_first: 0
+  keep_last: 0
+  mask_char: "*"
+external:
+  allow_standalone: true
+{field_line}
+tests:
+  tp:
+    - text: "Alice"
+  fp:
+    - text: "12345"
+"#
+            ),
+        );
+        let err = validate_pack_dir(&bad_thr_dir).unwrap_err();
+        assert!(
+            matches!(err, CompileError::InvalidSchema { .. }),
+            "{name} expected InvalidSchema, got {err:?}"
+        );
+    }
+
+    // 4. CustomValidator in standalone_validators (top-level, AnyOf, AllOf) is rejected with InvalidSchema.
+    for (name, val_yaml) in [
+        (
+            "top_custom",
+            "    - CustomValidator:\n        plugin_id: \"org.bad.plugin\"",
+        ),
+        (
+            "nested_any_of_custom",
+            "    - AnyOf:\n        validators:\n          - CustomValidator:\n              plugin_id: \"org.bad.plugin\"",
+        ),
+        (
+            "nested_all_of_custom",
+            "    - AllOf:\n        validators:\n          - CustomValidator:\n              plugin_id: \"org.bad.plugin\"",
+        ),
+    ] {
+        let bad_val_dir = dir.path().join(format!("pack_{name}"));
+        write_file(
+            &bad_val_dir.join("pack.toml"),
+            "pack_id = \"ads.badval\"\npack_version = \"1.0.0\"\n",
+        );
+        write_file(
+            &bad_val_dir.join("detectors/bad.yaml"),
+            &format!(
+                r#"key: "test.{name}"
+version: "1.0.0"
+severity: "medium"
+category: "pii"
+pattern: "[A-Z][a-z]{{1,20}}"
+boundary: "WordAscii"
+normalizer: "Raw"
+normalizer_version: 1
+scoring:
+  prior: -1.0
+  report_threshold: 0.5
+  pattern_llr: 2.0
+  field_weights: {{}}
+  context_weights: {{}}
+  left_ctx: 16
+  right_ctx: 16
+mask_default:
+  strategy: "Redact"
+  keep_first: 0
+  keep_last: 0
+  mask_char: "*"
+external:
+  allow_standalone: true
+  standalone_validators:
+{val_yaml}
+tests:
+  tp:
+    - text: "Alice"
+  fp:
+    - text: "12345"
+"#
+            ),
+        );
+        let err = validate_pack_dir(&bad_val_dir).unwrap_err();
+        assert!(
+            matches!(err, CompileError::InvalidSchema { .. }),
+            "{name} expected InvalidSchema, got {err:?}"
+        );
+    }
+
+    // 5. PCRE2 detector with empty `validators` still evaluates `standalone_validators` on `tp`.
+    let pcre2_bad_dir = dir.path().join("pack_pcre2_standalone_fail");
+    write_file(
+        &pcre2_bad_dir.join("pack.toml"),
+        "pack_id = \"ads.pcre2.sa\"\npack_version = \"1.0.0\"\n",
+    );
+    write_file(
+        &pcre2_bad_dir.join("detectors/pcre2_sa.yaml"),
+        r#"key: "test.pcre2_sa"
+version: "1.0.0"
+severity: "medium"
+category: "pii"
+pattern: "(?<=id=)[A-Z]{4}"
+capabilities_required: ["pcre2"]
+max_match_bytes: 16
+boundary: "None"
+normalizer: "Raw"
+normalizer_version: 1
+scoring:
+  prior: -1.0
+  report_threshold: 0.5
+  pattern_llr: 2.0
+  field_weights: {}
+  context_weights: {}
+  left_ctx: 16
+  right_ctx: 16
+mask_default:
+  strategy: "Redact"
+  keep_first: 0
+  keep_last: 0
+  mask_char: "*"
+external:
+  allow_standalone: true
+  standalone_validators:
+    - "NotDegenerate"
+tests:
+  tp:
+    - text: "AAAA"
+  fp:
+    - text: "1234"
+"#,
+    );
+    let err = validate_pack_dir(&pcre2_bad_dir).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CompileError::TestVectorGateFailed {
+                kind: "tp",
+                index: 0,
+                ..
+            }
+        ),
+        "PCRE2 tp failing standalone_validators must fail TestVectorGateFailed, got {err:?}"
     );
 }

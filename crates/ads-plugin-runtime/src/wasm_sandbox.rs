@@ -967,6 +967,7 @@ impl WasmSandbox {
                     end: f.end,
                     confidence_bp: f.confidence_bp,
                     external_llr: f.external_llr,
+                    signal_flags: 0,
                 })
                 .collect())
         });
@@ -1533,7 +1534,7 @@ fn to_wit_locator_segment(
         DbCellDto, DbRecordDto, FileByteRangeDto, LocatorSegmentDto, SpreadsheetCellDto,
     };
     match seg {
-        LocatorSegment::FileByteRange { start, end } => {
+        LocatorSegment::FileByteRange { start, end } | LocatorSegment::Utf8Span { start, end } => {
             LocatorSegmentDto::FileByteRange(FileByteRangeDto {
                 start: *start,
                 end: *end,

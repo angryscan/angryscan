@@ -96,6 +96,8 @@ typedef struct ads_chunk_input_v1_t {
     size_t field_name_len;
 } ads_chunk_input_v1_t;
 
+#define ADS_SPAN_SIGNAL_BOOST_ONLY ((uint8_t)(1u << 0))
+
 typedef struct ads_span_finding_v1_t {
     uint64_t chunk_id;
     const char* detector_key_utf8;
@@ -104,7 +106,8 @@ typedef struct ads_span_finding_v1_t {
     uint32_t end;
     uint16_t confidence_bp;
     uint8_t has_external_llr;
-    uint8_t reserved[5];
+    uint8_t signal_flags;
+    uint8_t reserved[4];
     double external_llr;
 } ads_span_finding_v1_t;
 

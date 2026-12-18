@@ -88,6 +88,17 @@ impl ScanPipeline {
             return Err(PipelineError::Cancelled);
         }
 
+        // Preflight active external analyzers (verifying > 4 MiB companions and running init())
+        // before traversing objects so digest mismatches or init failures abort immediately.
+        for analyzer in &self.config.analyzer_backends {
+            if let Err(reason) = analyzer.ensure_initialized() {
+                return Err(PipelineError::AnalyzerPreflightFailed {
+                    plugin_id: analyzer.backend_id().to_owned(),
+                    reason,
+                });
+            }
+        }
+
         let is_synchronous = matches!(
             self.config.memory_profile,
             MemoryProfile::EmbeddedUdf { .. }

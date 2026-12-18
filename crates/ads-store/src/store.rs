@@ -341,6 +341,7 @@ impl ScanStore {
             targets,
             job_id: config.job_id,
             trigger: config.trigger,
+            active_analyzers: config.active_analyzers,
         };
         ScanMeta::write_atomic(&scan_dir, &meta)?;
 
@@ -1637,6 +1638,7 @@ mod tests {
             targets: Vec::new(),
             job_id: None,
             trigger: ads_sink::ScanTrigger::default(),
+            active_analyzers: Vec::new(),
         };
         let store = ScanStore::create(dir.path(), cfg, governor).unwrap();
         let scan_dir = store.scan_dir().to_path_buf();

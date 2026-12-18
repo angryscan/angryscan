@@ -243,6 +243,7 @@ fn make_store_config(include_raw_values: bool) -> ScanStoreConfig {
         targets: Vec::new(),
         job_id: None,
         trigger: ads_store::ScanTrigger::default(),
+        active_analyzers: Vec::new(),
     }
 }
 
@@ -2516,4 +2517,184 @@ fn stage_b_for_each_scanned_object_iterates_all_statuses() {
     assert_eq!(seen[3].0, 4);
     assert_eq!(seen[3].1, ObjectStatus::Errored);
     assert_eq!(seen[3].3.as_deref(), Some("corrupt header"));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn utf8_span_formatting_and_reveal_on_export_external_analyzer_statuses() {
+    use ads_export::{format_locator, locator_to_sarif_location};
+    use ads_pack::{Detector, ExternalPolicy};
+    use ads_pattern::{LinearPattern, PatternSpec};
+    use ads_reveal::InMemoryDetectorCatalog;
+
+    // 1. format_locator & locator_to_sarif_location with Utf8Span
+    let loc_utf8 = Locator::new(
+        "file:///tmp/doc.xlsx",
+        vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("xl/worksheets/sheet1.xml"),
+            },
+            LocatorSegment::SpreadsheetCell {
+                sheet: String::from("Sheet1"),
+                row: 2,
+                col: 1,
+            },
+            LocatorSegment::Utf8Span { start: 4, end: 24 },
+        ],
+    );
+    assert_eq!(
+        format_locator(&loc_utf8),
+        "entry:xl/worksheets/sheet1.xml > Sheet1!R2C1 > utf8 4..24"
+    );
+    let sarif_loc = locator_to_sarif_location(&loc_utf8);
+    assert_eq!(sarif_loc.logical_locations.len(), 2);
+    assert_eq!(sarif_loc.logical_locations[1].kind, "spreadsheet-cell");
+
+    // 2. reveal_on_export for EXTERNAL_ANALYZER (400 B > rule_max_match_bytes) + Unverifiable / BoundaryBroken / ValueChanged
+    let tmp = TempDir::new().unwrap();
+    let long_entity = format!("Alice {}", "Z".repeat(394));
+    assert_eq!(long_entity.len(), 400);
+    let txt_path = tmp.path().join("ml_export.txt");
+    let content = format!("Owner: {long_entity} ok");
+    fs::write(&txt_path, &content).unwrap();
+    let uri = format!("file://{}", txt_path.display());
+    let start = content.find(&long_entity).unwrap() as u64;
+    let end = start + long_entity.len() as u64;
+
+    let ml_det = Detector {
+        id: DetectorId(1),
+        key: String::from("ml.person.name"),
+        version: "1.0.0".parse().unwrap(),
+        severity: Severity::High,
+        category: String::from("pii"),
+        jurisdiction: String::from("global"),
+        tags: Vec::new(),
+        pattern: PatternSpec::Linear(LinearPattern::parse(r"TINY[0-9]{2}").unwrap()),
+        capabilities_required: Vec::new(),
+        boundary: BoundaryRule::new(BoundarySpec::WordUnicode, BoundarySpec::WordUnicode),
+        normalizer: Normalizer::Raw,
+        normalizer_version: 1,
+        validators: Vec::new(),
+        recognizer: RecognizerSpec::Regex,
+        scoring: ScoringConfig {
+            prior: 0.0,
+            report_threshold: 0.5,
+            pattern_llr: 1.0,
+            field_weights: BTreeMap::new(),
+            context_weights: BTreeMap::new(),
+            left_ctx: 0,
+            right_ctx: 0,
+            full_cell_llr: 0.0,
+            field_token_weights: BTreeMap::new(),
+            peer_detector_weights: BTreeMap::new(),
+            high_recall_threshold: None,
+            external_llr_weight: 1.0,
+        },
+        mask_default: MaskConfig::redact_label(),
+        external: Some(ExternalPolicy {
+            allow_standalone: true,
+            ..ExternalPolicy::default()
+        }),
+    };
+    let mut catalog = InMemoryDetectorCatalog::new();
+    catalog.insert(ml_det);
+    let master_key = LedgerMasterKey::from_bytes(TEST_MASTER_KEY);
+    let hmac = master_key.compute_value_hmac("ml.person.name", 1, long_entity.as_bytes());
+
+    let gov = test_governor();
+    let mut store_cfg = make_store_config(false);
+    store_cfg.scan_ulid = Some(String::from("01JEXPMLEXPORT000000000001"));
+    store_cfg.key_id = *master_key.key_id();
+    store_cfg.detector_manifest = vec![DetectorManifestEntry {
+        detector_id: DetectorId(1),
+        key: String::from("ml.person.name"),
+        category: String::from("pii"),
+        jurisdiction: Some(String::from("global")),
+        severity: Severity::High,
+        normalizer: Normalizer::Raw,
+        normalizer_version: 1,
+    }];
+    let store = ScanStore::create(tmp.path().join("scans_ml"), store_cfg, gov).unwrap();
+    let scan_dir = store.scan_dir().to_path_buf();
+    let mut w = store.open_worker_writer(0).unwrap();
+
+    let make_ml_finding = |locator: Locator, value_hmac: Hmac256| FindingRecord {
+        object_id: 1,
+        detector_id: DetectorId(1),
+        severity: Severity::High,
+        flags: FindingFlags::EXTERNAL_ANALYZER,
+        value_hmac,
+        masked_preview: MaskedPreview::from("[ML_PERSON_NAME]"),
+        locator,
+        confidence_bp: 9000,
+        detector_key: String::from("ml.person.name"),
+        normalizer: Normalizer::Raw,
+        normalizer_version: 1,
+        raw_value: None,
+        sanitized_context: None,
+    };
+
+    // Finding 0: valid 400 B ML span -> Revealed
+    let f_ok = make_ml_finding(Locator::file_byte_range(&uri, start, end), hmac);
+
+    // Finding 1: out-of-bounds ML span -> Unverifiable
+    let f_unverifiable = make_ml_finding(Locator::file_byte_range(&uri, 9999, 10020), hmac);
+
+    // Finding 2: changed value (wrong HMAC) -> ValueChanged
+    let f_changed = make_ml_finding(
+        Locator::file_byte_range(&uri, start, end),
+        Hmac256([0xAAu8; 32]),
+    );
+
+    let mut summary = ObjectScanSummary::new(1, &uri, ObjectStatus::Affected);
+    summary.occurrence_count = 3;
+    summary.detector_ids = vec![DetectorId(1)];
+    w.emit_batch(FindingBatch::new(
+        vec![f_ok, f_unverifiable, f_changed],
+        vec![summary],
+        Vec::new(),
+    ))
+    .unwrap();
+    w.flush().unwrap();
+    drop(w);
+    store
+        .record_state_transition(ScanLifecycleState::Completed)
+        .unwrap();
+    store.finalize().unwrap();
+    drop(store);
+
+    let ro = ScanStore::open_readonly(&scan_dir).unwrap();
+    let mut out = Vec::new();
+    let opts = PostScanExportOptions {
+        format: ExportFormat::Jsonl,
+        include_raw_values: true,
+        reveal_on_export: Some(RevealOnExportContext {
+            catalog: &catalog,
+            keys: &master_key,
+            resolver: &FlatFileLocatorResolver,
+            custom_validator: None,
+            source_provider: None,
+        }),
+        ..PostScanExportOptions::default()
+    };
+    export_scan_to_writer(&ro, &mut out, &opts).unwrap();
+    let lines: Vec<ExportFindingDto> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0].reveal_status, Some(RevealExportStatus::Revealed));
+    assert_eq!(lines[0].raw_value.as_deref(), Some(long_entity.as_str()));
+    assert_eq!(
+        lines[1].reveal_status,
+        Some(RevealExportStatus::Unverifiable)
+    );
+    assert_eq!(lines[1].raw_value, None);
+    assert_eq!(
+        lines[2].reveal_status,
+        Some(RevealExportStatus::ValueChanged)
+    );
+    assert_eq!(lines[2].raw_value, None);
+    assert_eq!(RevealExportStatus::Unverifiable.to_string(), "unverifiable");
 }

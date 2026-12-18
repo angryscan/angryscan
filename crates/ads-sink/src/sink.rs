@@ -306,7 +306,9 @@ impl FindingRecord {
 fn locator_segment_bytes(segment: &LocatorSegment) -> u64 {
     let base = size_of::<LocatorSegment>() as u64;
     let extra = match segment {
-        LocatorSegment::FileByteRange { .. } | LocatorSegment::DocumentPage { .. } => 0,
+        LocatorSegment::FileByteRange { .. }
+        | LocatorSegment::DocumentPage { .. }
+        | LocatorSegment::Utf8Span { .. } => 0,
         LocatorSegment::ArchiveEntry { path } | LocatorSegment::JsonPath { path } => {
             path.len() as u64
         }

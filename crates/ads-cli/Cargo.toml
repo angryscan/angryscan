@@ -20,8 +20,11 @@ path = "src/main.rs"
 ads-app = { version = "0.1.0", path = "../ads-app" }
 ads-config = { version = "0.1.0", path = "../ads-config" }
 ads-detect = { version = "0.1.0", path = "../ads-detect" }
+ads-mem = { version = "0.1.0", path = "../ads-mem" }
 ads-pack = { version = "0.1.0", path = "../ads-pack", features = ["compiler"] }
 ads-pattern = { version = "0.1.0", path = "../ads-pattern" }
+ads-plugin = { version = "0.1.0", path = "../ads-plugin" }
+ads-plugin-runtime = { version = "0.1.0", path = "../ads-plugin-runtime" }
 ads-reveal = { version = "0.1.0", path = "../ads-reveal" }
 ads-store = { version = "0.1.0", path = "../ads-store" }
 ads-types = { version = "0.1.0", path = "../ads-types" }

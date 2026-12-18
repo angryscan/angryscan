@@ -1273,6 +1273,39 @@ fn cbor_detector_with_ext_weight(
     det
 }
 
+#[allow(clippy::too_many_arguments)]
+fn cbor_detector_with_ext_weight_and_standalone(
+    key: &str,
+    pattern: &str,
+    prior: f64,
+    report_threshold: f64,
+    pattern_llr: f64,
+    external_llr_weight: f64,
+    peer_weights: &[(&str, f64)],
+    allow_standalone: bool,
+) -> ciborium::Value {
+    let mut det = cbor_detector_with_ext_weight(
+        key,
+        pattern,
+        prior,
+        report_threshold,
+        pattern_llr,
+        external_llr_weight,
+        peer_weights,
+    );
+    if allow_standalone {
+        let ext = ads_pack::ExternalPolicy {
+            allow_standalone: true,
+            ..ads_pack::ExternalPolicy::default()
+        };
+        det.as_map_mut().unwrap().push((
+            ciborium::Value::Text(String::from("external")),
+            ciborium::Value::serialized(&ext).unwrap(),
+        ));
+    }
+    det
+}
+
 #[test]
 #[allow(clippy::too_many_lines)]
 fn analyzer_backend_external_llr_weight_boosts_standalone_and_collects_faults() {
@@ -1285,7 +1318,7 @@ fn analyzer_backend_external_llr_weight_boosts_standalone_and_collects_faults() 
         cbor_detector_with_ext_weight("ner.boosted", r"BOOST-\d{4}", -3.0, 0.6, -1.0, 1.5, &[]);
     // 2. `ner.person`: linear regex NEVER matches "Alice Smith", standalone Analyzer span with
     //    prior = -2.0, external_llr = 3.0, weight = 1.5 => logit = -2.0 + 4.5 = 2.5 (sigmoid = 0.924 >= 0.7).
-    let d_person = cbor_detector_with_ext_weight(
+    let d_person = cbor_detector_with_ext_weight_and_standalone(
         "ner.person",
         r"NEVER_MATCH_LITERAL_XYZ",
         -2.0,
@@ -1293,6 +1326,7 @@ fn analyzer_backend_external_llr_weight_boosts_standalone_and_collects_faults() 
         0.0,
         1.5,
         &[],
+        true,
     );
     // 3. `ner.weak_overlap`: linear regex matches "Alice", prior = -1.0, pattern_llr = 1.2 -> logit = 0.2 (sigmoid = 0.55 >= 0.5).
     //    Overlaps standalone `ner.person` on "Alice Smith" (higher confidence + longer span wins!).
@@ -1327,6 +1361,7 @@ fn analyzer_backend_external_llr_weight_boosts_standalone_and_collects_faults() 
                     field_index: None,
                     confidence_bp: 9000,
                     external_llr: 3.0,
+                    boost_only: false,
                 });
             }
             if let Some(p) = t.find("Alice Smith") {
@@ -1337,6 +1372,7 @@ fn analyzer_backend_external_llr_weight_boosts_standalone_and_collects_faults() 
                     field_index: None,
                     confidence_bp: 9200,
                     external_llr: 3.0,
+                    boost_only: false,
                 });
             }
             // Unregistered detector & out-of-bounds span must be ignored safely without panic.
@@ -1347,6 +1383,7 @@ fn analyzer_backend_external_llr_weight_boosts_standalone_and_collects_faults() 
                 field_index: None,
                 confidence_bp: 9999,
                 external_llr: 10.0,
+                boost_only: false,
             });
             signals.push(ExternalSpanSignal {
                 detector_key: String::from("ner.person"),
@@ -1355,6 +1392,7 @@ fn analyzer_backend_external_llr_weight_boosts_standalone_and_collects_faults() 
                 field_index: None,
                 confidence_bp: 9999,
                 external_llr: 10.0,
+                boost_only: false,
             });
             AnalyzerOutput {
                 signals,
@@ -1381,6 +1419,7 @@ fn analyzer_backend_external_llr_weight_boosts_standalone_and_collects_faults() 
                     field_index: None,
                     confidence_bp: 0,
                     external_llr: f64::NAN,
+                    boost_only: false,
                 });
             }
             AnalyzerOutput {
@@ -1429,7 +1468,7 @@ fn analyzer_backend_external_llr_weight_boosts_standalone_and_collects_faults() 
     );
 
     // Non-finite standalone signal does NOT trigger false positive even when prior + context >= threshold.
-    let d_high_prior = cbor_detector_with_ext_weight(
+    let d_high_prior = cbor_detector_with_ext_weight_and_standalone(
         "ner.high_prior",
         r"NEVER_MATCH_HIGH_PRIOR",
         1.5, // sigmoid(1.5) = 0.817 >= 0.6 without any external_llr
@@ -1437,13 +1476,14 @@ fn analyzer_backend_external_llr_weight_boosts_standalone_and_collects_faults() 
         0.0,
         1.0,
         &[],
+        true,
     );
     let d_neg_suppression = cbor_detector_with_ext_weight(
         "ner.neg_suppressed",
         r"SUPPRESS-\d{4}",
         0.5,
         0.6,
-        0.5, // base logit = 1.0 (0.731 >= 0.6); valid external_llr = -2.0 suppresses it to -1.0 (0.269 < 0.6)
+        0.5, // base logit = 1.0 (0.731 >= 0.6); negative external_llr = -2.0 must NOT penalize regex
         1.0,
         &[],
     );
@@ -1479,6 +1519,7 @@ fn analyzer_backend_external_llr_weight_boosts_standalone_and_collects_faults() 
                     field_index: None,
                     confidence_bp: 9000,
                     external_llr: 3.0,
+                    boost_only: false,
                 },
                 ExternalSpanSignal {
                     detector_key: String::from("ner.boosted"),
@@ -1487,6 +1528,7 @@ fn analyzer_backend_external_llr_weight_boosts_standalone_and_collects_faults() 
                     field_index: None,
                     confidence_bp: 0,
                     external_llr: f64::NAN,
+                    boost_only: false,
                 },
                 // (a2) Valid negative signal (-2.0) + NaN signal on exact same span: NaN must NOT overwrite -2.0.
                 ExternalSpanSignal {
@@ -1496,6 +1538,7 @@ fn analyzer_backend_external_llr_weight_boosts_standalone_and_collects_faults() 
                     field_index: None,
                     confidence_bp: 1000,
                     external_llr: -2.0,
+                    boost_only: false,
                 },
                 ExternalSpanSignal {
                     detector_key: String::from("ner.neg_suppressed"),
@@ -1504,6 +1547,7 @@ fn analyzer_backend_external_llr_weight_boosts_standalone_and_collects_faults() 
                     field_index: None,
                     confidence_bp: 0,
                     external_llr: f64::NAN,
+                    boost_only: false,
                 },
                 // (b) Standalone NaN / -inf / +inf signals must NOT produce findings even with prior > threshold.
                 ExternalSpanSignal {
@@ -1513,6 +1557,7 @@ fn analyzer_backend_external_llr_weight_boosts_standalone_and_collects_faults() 
                     field_index: None,
                     confidence_bp: 9900,
                     external_llr: f64::NAN,
+                    boost_only: false,
                 },
                 ExternalSpanSignal {
                     detector_key: String::from("ner.high_prior"),
@@ -1521,6 +1566,7 @@ fn analyzer_backend_external_llr_weight_boosts_standalone_and_collects_faults() 
                     field_index: None,
                     confidence_bp: 9900,
                     external_llr: f64::NEG_INFINITY,
+                    boost_only: false,
                 },
                 ExternalSpanSignal {
                     detector_key: String::from("ner.high_prior"),
@@ -1529,6 +1575,7 @@ fn analyzer_backend_external_llr_weight_boosts_standalone_and_collects_faults() 
                     field_index: None,
                     confidence_bp: 9900,
                     external_llr: f64::INFINITY,
+                    boost_only: false,
                 },
             ],
             fault: None,
@@ -1543,9 +1590,11 @@ fn analyzer_backend_external_llr_weight_boosts_standalone_and_collects_faults() 
         &reg_analyzer,
     )
     .unwrap();
-    assert_eq!(reg_out.findings.len(), 1);
+    assert_eq!(reg_out.findings.len(), 2);
     assert_eq!(reg_out.findings[0].detector_key, "ner.boosted");
     assert!((reg_out.findings[0].confidence - sigmoid(0.5)).abs() < 1e-12);
+    assert_eq!(reg_out.findings[1].detector_key, "ner.neg_suppressed");
+    assert!((reg_out.findings[1].confidence - sigmoid(1.0)).abs() < 1e-12);
 }
 
 #[test]
@@ -1555,8 +1604,16 @@ fn analyzer_backend_record_and_striped_window_dedup_and_faults() {
     let dicts = InMemoryDictionaryProvider::new();
 
     // `ner.person` standalone in field 0 boosts `ner.phone_peer` in field 1 via `peer_detector_weights`!
-    let d_person =
-        cbor_detector_with_ext_weight("ner.person", r"NEVER_MATCH_XYZ", -2.0, 0.7, 0.0, 1.5, &[]);
+    let d_person = cbor_detector_with_ext_weight_and_standalone(
+        "ner.person",
+        r"NEVER_MATCH_XYZ",
+        -2.0,
+        0.7,
+        0.0,
+        1.5,
+        &[],
+        true,
+    );
     let d_phone_peer = cbor_detector_with_ext_weight(
         "ner.phone_peer",
         r"\d{7}",
@@ -1585,6 +1642,7 @@ fn analyzer_backend_record_and_striped_window_dedup_and_faults() {
                     field_index: None,
                     confidence_bp: 9200,
                     external_llr: 3.0,
+                    boost_only: false,
                 })
                 .into_iter()
                 .collect(),
@@ -1931,6 +1989,7 @@ impl AnalyzerBackend for RecF1Analyzer {
                     field_index: Some(0),
                     confidence_bp: 9900,
                     external_llr: 5.0,
+                    boost_only: false,
                 },
                 ExternalSpanSignal {
                     detector_key: String::from("ner.active_weight"),
@@ -1939,6 +1998,7 @@ impl AnalyzerBackend for RecF1Analyzer {
                     field_index: Some(1),
                     confidence_bp: 5000,
                     external_llr: 0.0,
+                    boost_only: false,
                 },
                 ExternalSpanSignal {
                     detector_key: String::from("ner.active_weight"),
@@ -1947,6 +2007,7 @@ impl AnalyzerBackend for RecF1Analyzer {
                     field_index: Some(2),
                     confidence_bp: 1000,
                     external_llr: -2.0,
+                    boost_only: false,
                 },
                 ExternalSpanSignal {
                     detector_key: String::from("ner.active_weight"),
@@ -1955,6 +2016,7 @@ impl AnalyzerBackend for RecF1Analyzer {
                     field_index: Some(3),
                     confidence_bp: 9000,
                     external_llr: 0.5,
+                    boost_only: false,
                 },
             ],
             fault: None,
@@ -1974,7 +2036,7 @@ fn build_f1_plan() -> DetectionPlan {
         0.0,
         &[],
     );
-    let d_active_weight = cbor_detector_with_ext_weight(
+    let d_active_weight = cbor_detector_with_ext_weight_and_standalone(
         "ner.active_weight",
         r"NEVER_MATCH_ACTIVE_WEIGHT",
         2.0,
@@ -1982,12 +2044,14 @@ fn build_f1_plan() -> DetectionPlan {
         0.0,
         1.0,
         &[],
+        true,
     );
     let pack = build_signed_pack(&sk, &[d_zero_weight, d_active_weight], &dicts);
     DetectionPlan::from_pack(pack, &BTreeSet::new()).unwrap()
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn external_llr_zero_weight_and_non_positive_standalone_signals_do_not_emit_findings() {
     let plan = build_f1_plan();
     let mut scratch = plan
@@ -2015,6 +2079,7 @@ fn external_llr_zero_weight_and_non_positive_standalone_signals_do_not_emit_find
                     field_index: None,
                     confidence_bp: 9900,
                     external_llr: 5.0,
+                    boost_only: false,
                 },
                 ExternalSpanSignal {
                     detector_key: String::from("ner.active_weight"),
@@ -2023,6 +2088,7 @@ fn external_llr_zero_weight_and_non_positive_standalone_signals_do_not_emit_find
                     field_index: None,
                     confidence_bp: 5000,
                     external_llr: 0.0,
+                    boost_only: false,
                 },
                 ExternalSpanSignal {
                     detector_key: String::from("ner.active_weight"),
@@ -2031,6 +2097,7 @@ fn external_llr_zero_weight_and_non_positive_standalone_signals_do_not_emit_find
                     field_index: None,
                     confidence_bp: 1000,
                     external_llr: -2.0,
+                    boost_only: false,
                 },
                 ExternalSpanSignal {
                     detector_key: String::from("ner.active_weight"),
@@ -2039,6 +2106,7 @@ fn external_llr_zero_weight_and_non_positive_standalone_signals_do_not_emit_find
                     field_index: None,
                     confidence_bp: 9000,
                     external_llr: 0.5,
+                    boost_only: false,
                 },
             ],
             fault: None,
