@@ -3580,8 +3580,8 @@ fn plan_fingerprint_with_analyzers_preserves_m3a_parity_and_persists_active_anal
     .expect("wait with-ml");
     assert_eq!(out_with_ml.summary.skipped_objects, 0);
     let scan_ml_id = out_with_ml.scan_ulid.as_deref().expect("ml scan ulid");
-    let meta_ml = ads_store::ScanMeta::read(&ws.paths().scan_dir(scan_ml_id).unwrap())
-        .expect("read meta_ml");
+    let meta_ml =
+        ads_store::ScanMeta::read(&ws.paths().scan_dir(scan_ml_id).unwrap()).expect("read meta_ml");
     assert_eq!(meta_ml.active_analyzers.len(), 1);
     assert_eq!(meta_ml.active_analyzers[0].plugin_id, meta_boost.plugin_id);
     assert_eq!(

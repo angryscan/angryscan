@@ -403,7 +403,10 @@ pub(crate) fn search_and_verify_in_text(
             SpanVerifyStatus::BoundaryBroken => {
                 if !matches!(
                     best_mismatch,
-                    Some((_, SpanVerifyStatus::Unverifiable | SpanVerifyStatus::ValueChanged))
+                    Some((
+                        _,
+                        SpanVerifyStatus::Unverifiable | SpanVerifyStatus::ValueChanged
+                    ))
                 ) {
                     best_mismatch = Some((span, status));
                 }
@@ -767,7 +770,10 @@ pub(crate) fn verify_raw_slice_in_window(
         && encoding == TextEncoding::Utf8
         && std::str::from_utf8(span_bytes).is_err()
     {
-        return Ok((Zeroizing::new(String::new()), SpanVerifyStatus::Unverifiable));
+        return Ok((
+            Zeroizing::new(String::new()),
+            SpanVerifyStatus::Unverifiable,
+        ));
     }
 
     let prefix_str = Zeroizing::new(decode_without_bom(encoding, prefix_bytes));

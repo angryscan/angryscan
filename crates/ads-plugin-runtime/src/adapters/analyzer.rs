@@ -329,8 +329,10 @@ impl Drop for InferencePermit<'_> {
 // ---------------------------------------------------------------------------
 
 type LazyBackendLoader = Box<
-    dyn FnOnce() -> Result<(Arc<dyn AnalyzerRuntimeBackend>, Option<DeferredVerifyStats>), PluginError>
-        + Send,
+    dyn FnOnce() -> Result<
+            (Arc<dyn AnalyzerRuntimeBackend>, Option<DeferredVerifyStats>),
+            PluginError,
+        > + Send,
 >;
 
 /// Host adapter bridging live analyzer runtimes (`NativeInProcess`, `OutOfProcessPool`,
@@ -472,11 +474,8 @@ impl PluginAnalyzerAdapter {
             })?;
             let backend: Arc<dyn AnalyzerRuntimeBackend> = match mode {
                 AnalyzerLaunchMode::NativeInProcess => {
-                    let loaded = NativeInProcessRuntime::load_verified(
-                        verified,
-                        &cfg_json,
-                        loader_gov,
-                    )?;
+                    let loaded =
+                        NativeInProcessRuntime::load_verified(verified, &cfg_json, loader_gov)?;
                     Arc::new(loaded)
                 }
                 AnalyzerLaunchMode::NativeOutOfProcess(oop_cfg) => {
@@ -492,13 +491,12 @@ impl PluginAnalyzerAdapter {
                 AnalyzerLaunchMode::WasmSandbox(wasm_cfg) => {
                     let sandbox = WasmSandbox::from_verified(verified, loader_gov, wasm_cfg)?;
                     if !cfg_json.is_empty() {
-                        let cfg_str =
-                            String::from_utf8(cfg_json).map_err(|err| {
-                                PluginError::PluginInitFailed {
-                                    status: 1,
-                                    message: format!("invalid UTF-8 analyzer config JSON: {err}"),
-                                }
-                            })?;
+                        let cfg_str = String::from_utf8(cfg_json).map_err(|err| {
+                            PluginError::PluginInitFailed {
+                                status: 1,
+                                message: format!("invalid UTF-8 analyzer config JSON: {err}"),
+                            }
+                        })?;
                         sandbox.set_config_json(cfg_str);
                     }
                     Arc::new(sandbox)
@@ -768,8 +766,7 @@ impl PluginAnalyzerAdapter {
             }
         };
 
-        let max_batch_chunks =
-            usize::try_from(self.metadata.max_batch_chunks.max(1)).unwrap_or(1);
+        let max_batch_chunks = usize::try_from(self.metadata.max_batch_chunks.max(1)).unwrap_or(1);
         let mut all_signals = Vec::new();
         let mut latest_fault: Option<PluginFaultSummary> = None;
 
@@ -1069,7 +1066,11 @@ fn compute_companion_digest_sha256_hex(module: &RegistryModuleEntry) -> String {
         })
         .collect();
     companions.sort();
-    hasher.update(u64::try_from(companions.len()).unwrap_or(u64::MAX).to_le_bytes());
+    hasher.update(
+        u64::try_from(companions.len())
+            .unwrap_or(u64::MAX)
+            .to_le_bytes(),
+    );
     for (relpath, sha256_lower, size_bytes) in companions {
         hash_len_str(&mut hasher, relpath);
         hash_len_str(&mut hasher, &sha256_lower);

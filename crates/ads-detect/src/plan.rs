@@ -890,8 +890,7 @@ fn signal_matches_span(sig: &ExternalSpanSignal, span_start: usize, span_end: us
     let union_end = span_end.max(sig.end);
     let union = union_end.saturating_sub(union_start);
     let matches_iou = (inter as u128).saturating_mul(2) >= (union as u128);
-    let matches_boost_contains =
-        sig.boost_only && sig.start >= span_start && sig.end <= span_end;
+    let matches_boost_contains = sig.boost_only && sig.start >= span_start && sig.end <= span_end;
     matches_iou || matches_boost_contains
 }
 
@@ -1248,9 +1247,7 @@ fn validate_or_defer_pack_candidate(
             .external
             .as_ref()
             .map_or(&[][..], |e| e.standalone_validators.as_slice());
-        let standalone_has_custom = standalone_validators
-            .iter()
-            .any(spec_has_custom_validator);
+        let standalone_has_custom = standalone_validators.iter().any(spec_has_custom_validator);
         let standalone_strength = det
             .external
             .as_ref()
@@ -1612,8 +1609,10 @@ fn select_deduped_standalone_signals<'a>(
     is_bof: bool,
     is_eof: bool,
 ) -> Vec<&'a ActiveExternalSignal<'a>> {
-    let mut best_by_span: std::collections::BTreeMap<(DetectorId, usize, usize), &'a ActiveExternalSignal<'a>> =
-        std::collections::BTreeMap::new();
+    let mut best_by_span: std::collections::BTreeMap<
+        (DetectorId, usize, usize),
+        &'a ActiveExternalSignal<'a>,
+    > = std::collections::BTreeMap::new();
     for item in active_signals {
         if item.matched || item.sig.boost_only || item.ext_llr <= 0.0 {
             continue;
@@ -1636,7 +1635,10 @@ fn select_deduped_standalone_signals<'a>(
         {
             continue;
         }
-        if !det.boundary.check_boundaries(text, start, end, is_bof, is_eof) {
+        if !det
+            .boundary
+            .check_boundaries(text, start, end, is_bof, is_eof)
+        {
             continue;
         }
         let key = (item.detector_id, start, end);
@@ -1654,7 +1656,11 @@ fn select_deduped_standalone_signals<'a>(
     best_by_span.into_values().collect()
 }
 
-#[allow(clippy::too_many_arguments, clippy::similar_names, clippy::too_many_lines)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::similar_names,
+    clippy::too_many_lines
+)]
 fn collect_window_text_candidates(
     plan: &DetectionPlan,
     scratch: &mut DetectionScratch,
@@ -2654,7 +2660,8 @@ pub fn scan_text_striped_with_analyzers(
         let window_text = &text[window.window_start..window.window_end];
         let core_range =
             (window.core_start - window.window_start)..(window.core_end - window.window_start);
-        let signals = run_analyzers_window_slice(plan, analyzers, window_text, &core_range, &tracker);
+        let signals =
+            run_analyzers_window_slice(plan, analyzers, window_text, &core_range, &tracker);
         collect_window_text_candidates(
             plan,
             scratch,
@@ -2820,7 +2827,8 @@ pub fn scan_window_candidates_with_analyzers_and_core(
     }
 
     let tracker = FaultTracker::new(custom_validator);
-    let signals = run_analyzers_window_slice(plan, analyzers, window.bytes, &analyzer_core, &tracker);
+    let signals =
+        run_analyzers_window_slice(plan, analyzers, window.bytes, &analyzer_core, &tracker);
     collect_window_text_candidates(
         plan,
         scratch,

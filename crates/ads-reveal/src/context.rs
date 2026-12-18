@@ -32,8 +32,7 @@ pub const DEFAULT_SCAN_MARGIN_CHARS: usize = 64;
 /// Deterministic fail-closed marker emitted instead of surrounding context in
 /// [`ContextDisplayMode::MaskAllFindings`] when external ML analyzers were active and the
 /// object's finding ledger is unavailable or truncated (`ObjectFlags::LOCATORS_TRUNCATED`).
-pub const CONTEXT_REDACTED_ML_LEDGER_UNAVAILABLE: &str =
-    "[CONTEXT_REDACTED_ML_LEDGER_UNAVAILABLE]";
+pub const CONTEXT_REDACTED_ML_LEDGER_UNAVAILABLE: &str = "[CONTEXT_REDACTED_ML_LEDGER_UNAVAILABLE]";
 
 /// Sibling finding span projected from `ScanStore` for [`ContextDisplayMode::MaskAllFindings`]
 /// without re-running external ML analyzers.

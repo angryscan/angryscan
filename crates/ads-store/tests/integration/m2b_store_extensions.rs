@@ -1276,7 +1276,11 @@ fn m3b_external_analyzer_utf8_span_and_active_analyzers_roundtrip() {
         ],
     );
 
-    let mut summary = ObjectScanSummary::new(1, String::from("file:///data/sample.csv"), ObjectStatus::Affected);
+    let mut summary = ObjectScanSummary::new(
+        1,
+        String::from("file:///data/sample.csv"),
+        ObjectStatus::Affected,
+    );
     summary.occurrence_count = 1;
     summary.distinct_value_count = 1;
     summary.detector_ids = vec![DetectorId(0)];
@@ -1312,7 +1316,10 @@ fn m3b_external_analyzer_utf8_span_and_active_analyzers_roundtrip() {
     assert!(obj.remove("active_analyzers").is_some());
     let legacy_meta: ScanMeta =
         serde_json::from_value(legacy_json).expect("deserialize legacy M3a ScanMeta");
-    assert_eq!(legacy_meta.active_analyzers, Vec::<ActiveAnalyzerMeta>::new());
+    assert_eq!(
+        legacy_meta.active_analyzers,
+        Vec::<ActiveAnalyzerMeta>::new()
+    );
 
     // Empty `active_analyzers` is omitted on serialization (`skip_serializing_if`).
     let serialized_empty = serde_json::to_value(&legacy_meta).expect("serialize empty");

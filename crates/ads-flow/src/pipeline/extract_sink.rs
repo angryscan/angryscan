@@ -1633,7 +1633,10 @@ fn is_csv_escaped_cell_locator(segs: &[LocatorSegment]) -> bool {
 
 pub(crate) fn is_xml_element_range_locator(segs: &[LocatorSegment]) -> bool {
     matches!(segs.last(), Some(LocatorSegment::FileByteRange { .. }))
-        && matches!(segs.iter().rev().nth(1), Some(LocatorSegment::JsonPath { .. }))
+        && matches!(
+            segs.iter().rev().nth(1),
+            Some(LocatorSegment::JsonPath { .. })
+        )
 }
 
 fn narrow_trailing_file_byte_range(
@@ -3080,8 +3083,10 @@ mod tests {
                 ),
                 (
                     ciborium::Value::Text(String::from("boundary")),
-                    ciborium::Value::serialized(&BoundaryRule::symmetric(BoundarySpec::WordUnicode))
-                        .unwrap(),
+                    ciborium::Value::serialized(&BoundaryRule::symmetric(
+                        BoundarySpec::WordUnicode,
+                    ))
+                    .unwrap(),
                 ),
                 (
                     ciborium::Value::Text(String::from("normalizer")),
@@ -3224,7 +3229,10 @@ mod tests {
         };
         let shared = make_test_shared(&cfg, Arc::clone(&plan));
         let overlap_bytes = compute_text_overlap_bytes(&shared);
-        assert!(overlap_bytes >= 1500, "unexpected overlap_bytes={overlap_bytes}");
+        assert!(
+            overlap_bytes >= 1500,
+            "unexpected overlap_bytes={overlap_bytes}"
+        );
 
         let mut scratch = DetectionScratch::new(&plan, ScratchBudget::default()).unwrap();
         let mut writer = CollectFindingsWriter(Vec::new());

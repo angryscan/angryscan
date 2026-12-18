@@ -205,23 +205,20 @@ impl LocatorResolverDelegate for PluginLocatorDelegate {
             cancel_bridge: Arc::clone(&cancel_bridge),
         };
         let (parent_segments, _) = ads_reveal::strip_trailing_utf8_span(segments);
-        let resolved = match ctx.cancel {
-            None => self
-                .backend
-                .resolve_locator_text(&mut ra_source, parent_segments, None),
-            Some(CancelToken::Flag(flag)) => {
-                self.backend
-                    .resolve_locator_text(&mut ra_source, parent_segments, Some(flag))
+        let resolved =
+            match ctx.cancel {
+                None => self
+                    .backend
+                    .resolve_locator_text(&mut ra_source, parent_segments, None),
+                Some(CancelToken::Flag(flag)) => {
+                    self.backend
+                        .resolve_locator_text(&mut ra_source, parent_segments, Some(flag))
+                }
+                Some(CancelToken::Callback(cb)) => self
+                    .backend
+                    .resolve_locator_text_with_cancel_fn(&mut ra_source, parent_segments, Some(cb)),
             }
-            Some(CancelToken::Callback(cb)) => {
-                self.backend.resolve_locator_text_with_cancel_fn(
-                    &mut ra_source,
-                    parent_segments,
-                    Some(cb),
-                )
-            }
-        }
-        .map_err(|err| map_plugin_error_to_extract_error(err, ctx))?;
+            .map_err(|err| map_plugin_error_to_extract_error(err, ctx))?;
 
         Ok(resolved.map(|r| ResolvedPluginLeafText {
             text: r.text,

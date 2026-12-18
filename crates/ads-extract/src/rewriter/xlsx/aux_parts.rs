@@ -395,7 +395,14 @@ pub(super) fn rewrite_xlsx_comments_or_revisions(
     options: &MaskOptions<'_>,
 ) -> RewriteResult<(Option<Vec<u8>>, usize)> {
     let (canonical, events, text_elems, pieces) = parse_xlsx_aux_canonical_stream(kind, xml_bytes)?;
-    let all_edits = collect_aux_edits(kind, &canonical, explicit, prepared, unique_targets, options)?;
+    let all_edits = collect_aux_edits(
+        kind,
+        &canonical,
+        explicit,
+        prepared,
+        unique_targets,
+        options,
+    )?;
     if all_edits.is_empty() {
         return Ok((None, 0));
     }
@@ -478,12 +485,8 @@ fn collect_aux_edits(
     } else {
         unique_targets
     };
-    let (opp_matches, saw_unverified) = find_all_verified_matches_in_text(
-        canonical,
-        false,
-        opp_targets,
-        options.custom_validator,
-    )?;
+    let (opp_matches, saw_unverified) =
+        find_all_verified_matches_in_text(canonical, false, opp_targets, options.custom_validator)?;
     if saw_unverified {
         return abort_rewrite(MaskOutcome::AbortedUnverifiedPlugin);
     }

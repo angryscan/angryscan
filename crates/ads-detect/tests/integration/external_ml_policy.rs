@@ -599,7 +599,11 @@ fn standalone_ml_checks_boundaries_bof_eof_and_rejects_mid_word() {
         &[Arc::clone(&analyzer)],
     )
     .unwrap();
-    assert_eq!(out.findings.len(), 2, "mid-word 'Иван' in 'Ивановка' must be rejected");
+    assert_eq!(
+        out.findings.len(),
+        2,
+        "mid-word 'Иван' in 'Ивановка' must be rejected"
+    );
     assert_eq!((out.findings[0].start, out.findings[0].end), (bof_s, bof_e));
     assert_eq!((out.findings[1].start, out.findings[1].end), (eof_s, eof_e));
 
@@ -1069,11 +1073,15 @@ fn window_analyzer_slicing_max_standalone_match_bytes_and_dedup() {
         .iter()
         .filter(|c| plan.detector_key(c.detector_id) == Some("ru.org"))
         .collect();
-    assert_eq!(ml_hits.len(), 1, "duplicate standalone signals must be deduped");
+    assert_eq!(
+        ml_hits.len(),
+        1,
+        "duplicate standalone signals must be deduped"
+    );
     assert!(ml_hits[0].flags.contains(FindingFlags::EXTERNAL_ANALYZER));
     assert_eq!(
-        &full_text[usize::try_from(ml_hits[0].start).unwrap()
-            ..usize::try_from(ml_hits[0].end).unwrap()],
+        &full_text
+            [usize::try_from(ml_hits[0].start).unwrap()..usize::try_from(ml_hits[0].end).unwrap()],
         entity
     );
     assert!((ml_hits[0].confidence - sigmoid(3.0)).abs() < 1e-12);

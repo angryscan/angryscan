@@ -4351,7 +4351,11 @@ fn external_analyzer_400b_offline_reveal_and_rewriters_csv_xlsx_docx() {
 
     let long_name = format!("John {}", "M".repeat(395));
     assert_eq!(long_name.len(), 400);
-    let hmac = key.compute_value_hmac("ml.person.name", NORMALIZER_VERSION_V1, long_name.as_bytes());
+    let hmac = key.compute_value_hmac(
+        "ml.person.name",
+        NORMALIZER_VERSION_V1,
+        long_name.as_bytes(),
+    );
     let dir = tempdir().unwrap();
 
     // 1. Escaped CSV cell: [SpreadsheetCell("csv"), FileByteRange { raw_cell }, Utf8Span]
@@ -4383,7 +4387,8 @@ fn external_analyzer_400b_offline_reveal_and_rewriters_csv_xlsx_docx() {
             },
         ],
     );
-    let mut csv_req = ResolveLocatorRequest::new(&csv_path, &csv_loc, "ml.person.name", *key.key_id(), hmac);
+    let mut csv_req =
+        ResolveLocatorRequest::new(&csv_path, &csv_loc, "ml.person.name", *key.key_id(), hmac);
     csv_req.finding_flags = FindingFlags::EXTERNAL_ANALYZER;
     match resolver.resolve(&csv_req, &catalog, &key) {
         ResolveOutcome::Resolved(span) => {
@@ -4424,7 +4429,13 @@ fn external_analyzer_400b_offline_reveal_and_rewriters_csv_xlsx_docx() {
     let csv_item_no_span = MaskItem::new(csv_loc_no_span, "ml.person.name", *key.key_id(), hmac)
         .with_finding_flags(FindingFlags::EXTERNAL_ANALYZER);
     assert_eq!(
-        dispatcher.mask_single(&csv_path, &csv_item_no_span, &catalog, &key, &MaskOptions::default()),
+        dispatcher.mask_single(
+            &csv_path,
+            &csv_item_no_span,
+            &catalog,
+            &key,
+            &MaskOptions::default()
+        ),
         MaskOutcome::AbortedUnverifiable
     );
 
@@ -4443,8 +4454,17 @@ fn external_analyzer_400b_offline_reveal_and_rewriters_csv_xlsx_docx() {
 
     // CSV with exact Utf8Span -> Masked, preserving RFC-4180 quote escaping
     assert!(matches!(
-        dispatcher.mask_single(&csv_path, &csv_item, &catalog, &key, &MaskOptions::default()),
-        MaskOutcome::Masked { replaced_count: 1, .. }
+        dispatcher.mask_single(
+            &csv_path,
+            &csv_item,
+            &catalog,
+            &key,
+            &MaskOptions::default()
+        ),
+        MaskOutcome::Masked {
+            replaced_count: 1,
+            ..
+        }
     ));
     let masked_csv = fs::read_to_string(&csv_path).unwrap();
     assert!(!masked_csv.contains(&long_name));
@@ -4488,7 +4508,8 @@ fn external_analyzer_400b_offline_reveal_and_rewriters_csv_xlsx_docx() {
             },
         ],
     );
-    let mut xlsx_req = ResolveLocatorRequest::new(&xlsx_path, &xlsx_loc, "ml.person.name", *key.key_id(), hmac);
+    let mut xlsx_req =
+        ResolveLocatorRequest::new(&xlsx_path, &xlsx_loc, "ml.person.name", *key.key_id(), hmac);
     xlsx_req.finding_flags = FindingFlags::EXTERNAL_ANALYZER;
     match resolver.resolve(&xlsx_req, &catalog, &key) {
         ResolveOutcome::Resolved(span) => {
@@ -4500,8 +4521,17 @@ fn external_analyzer_400b_offline_reveal_and_rewriters_csv_xlsx_docx() {
     let xlsx_item = MaskItem::new(xlsx_loc, "ml.person.name", *key.key_id(), hmac)
         .with_finding_flags(FindingFlags::EXTERNAL_ANALYZER);
     assert!(matches!(
-        dispatcher.mask_single(&xlsx_path, &xlsx_item, &catalog, &key, &MaskOptions::default()),
-        MaskOutcome::Masked { replaced_count: 1, .. }
+        dispatcher.mask_single(
+            &xlsx_path,
+            &xlsx_item,
+            &catalog,
+            &key,
+            &MaskOptions::default()
+        ),
+        MaskOutcome::Masked {
+            replaced_count: 1,
+            ..
+        }
     ));
 
     // 3. DOCX: [ArchiveEntry("word/document.xml"), FileByteRange] with EXTERNAL_ANALYZER
@@ -4530,7 +4560,8 @@ fn external_analyzer_400b_offline_reveal_and_rewriters_csv_xlsx_docx() {
             },
         ],
     );
-    let mut docx_req = ResolveLocatorRequest::new(&docx_path, &docx_loc, "ml.person.name", *key.key_id(), hmac);
+    let mut docx_req =
+        ResolveLocatorRequest::new(&docx_path, &docx_loc, "ml.person.name", *key.key_id(), hmac);
     docx_req.finding_flags = FindingFlags::EXTERNAL_ANALYZER;
     match resolver.resolve(&docx_req, &catalog, &key) {
         ResolveOutcome::Resolved(span) => {
@@ -4542,8 +4573,17 @@ fn external_analyzer_400b_offline_reveal_and_rewriters_csv_xlsx_docx() {
     let docx_item = MaskItem::new(docx_loc.clone(), "ml.person.name", *key.key_id(), hmac)
         .with_finding_flags(FindingFlags::EXTERNAL_ANALYZER);
     assert!(matches!(
-        dispatcher.mask_single(&docx_path, &docx_item, &catalog, &key, &MaskOptions::default()),
-        MaskOutcome::Masked { replaced_count: 1, .. }
+        dispatcher.mask_single(
+            &docx_path,
+            &docx_item,
+            &catalog,
+            &key,
+            &MaskOptions::default()
+        ),
+        MaskOutcome::Masked {
+            replaced_count: 1,
+            ..
+        }
     ));
 
     // 4. DOCX with <w:delText> tracked changes + EXTERNAL_ANALYZER -> AbortedUnverifiable without modifying file
@@ -4576,7 +4616,13 @@ fn external_analyzer_400b_offline_reveal_and_rewriters_csv_xlsx_docx() {
     )
     .with_finding_flags(FindingFlags::EXTERNAL_ANALYZER);
     assert_eq!(
-        dispatcher.mask_single(&docx_del_path, &docx_del_item, &catalog, &key, &MaskOptions::default()),
+        dispatcher.mask_single(
+            &docx_del_path,
+            &docx_del_item,
+            &catalog,
+            &key,
+            &MaskOptions::default()
+        ),
         MaskOutcome::AbortedUnverifiable
     );
     assert_eq!(fs::read(&docx_del_path).unwrap(), docx_del_bytes);
@@ -4597,8 +4643,8 @@ fn mask_all_findings_restricts_csv_escaped_and_jsonl_to_leaf_and_html_ml_not_a_m
     use ads_validate::ValidatorSpec;
 
     let plan = build_test_plan();
-    let service = RevealContextService::new(plan)
-        .with_resolver(Box::new(FormatLocatorResolver::new()));
+    let service =
+        RevealContextService::new(plan).with_resolver(Box::new(FormatLocatorResolver::new()));
     let key = LedgerMasterKey::from_bytes([0x66u8; 32]);
     let dir = tempdir().unwrap();
 
@@ -4671,7 +4717,8 @@ fn mask_all_findings_restricts_csv_escaped_and_jsonl_to_leaf_and_html_ml_not_a_m
     }
 
     // 2. JSONL line with regex PAN target + sibling ML finding in same scalar + ML PII in adjacent field
-    let jsonl_line = "{\"other\":\"Hidden Neighbor\",\"msg\":\"Card 4276-3800-1234-5679 for John Smith\"}\n";
+    let jsonl_line =
+        "{\"other\":\"Hidden Neighbor\",\"msg\":\"Card 4276-3800-1234-5679 for John Smith\"}\n";
     let jsonl_path = dir.path().join("events.jsonl");
     fs::write(&jsonl_path, jsonl_line).unwrap();
     let msg_scalar = "Card 4276-3800-1234-5679 for John Smith";
@@ -4775,9 +4822,15 @@ fn mask_all_findings_restricts_csv_escaped_and_jsonl_to_leaf_and_html_ml_not_a_m
     let h_start = html_body.find("aaaaaa").unwrap() as u64;
     let h_end = h_start + "aaaaaa".len() as u64;
     let html_hmac = key.compute_value_hmac("ml.html.entity", NORMALIZER_VERSION_V1, b"aaaaaa");
-    let html_loc = Locator::file_byte_range(format!("file://{}", html_path.display()), h_start, h_end);
-    let mut html_req =
-        ResolveLocatorRequest::new(&html_path, &html_loc, "ml.html.entity", *key.key_id(), html_hmac);
+    let html_loc =
+        Locator::file_byte_range(format!("file://{}", html_path.display()), h_start, h_end);
+    let mut html_req = ResolveLocatorRequest::new(
+        &html_path,
+        &html_loc,
+        "ml.html.entity",
+        *key.key_id(),
+        html_hmac,
+    );
     html_req.finding_flags = FindingFlags::EXTERNAL_ANALYZER;
     let resolver = FormatLocatorResolver::new();
     match resolver.resolve(&html_req, &catalog, &key) {
@@ -4841,14 +4894,17 @@ fn gate5_f1_xml_json_path_file_range_reveal_and_mask_all_findings() {
     // 2. MaskAllFindings on XML [JsonPath, FileByteRange] does NOT over-mask arbitrary text,
     //    while properly masking an ML sibling with [JsonPath, FileByteRange, Utf8Span].
     let plan = build_test_plan();
-    let service = RevealContextService::new(plan)
-        .with_resolver(Box::new(FormatLocatorResolver::new()));
+    let service =
+        RevealContextService::new(plan).with_resolver(Box::new(FormatLocatorResolver::new()));
     let pan_hmac = key.compute_value_hmac(
         "global.payment.card",
         NORMALIZER_VERSION_V1,
         b"4276380012345679",
     );
-    let xml_pan_loc = Locator::new(format!("file://{}", xml_path.display()), xml_base_segs.clone());
+    let xml_pan_loc = Locator::new(
+        format!("file://{}", xml_path.display()),
+        xml_base_segs.clone(),
+    );
     let mut siblings = Vec::new();
     if let (leaf, Some(range)) = extract_leaf_and_byte_range(&xml_base_segs) {
         siblings.push(SiblingFindingSpan {
@@ -4963,8 +5019,8 @@ fn gate5_f2_csv_flat_span_restrict_context_to_leaf_blocks_adjacent_escaped_ml_ce
     use ads_types::NORMALIZER_VERSION_V1;
 
     let plan = build_test_plan();
-    let service = RevealContextService::new(plan)
-        .with_resolver(Box::new(FormatLocatorResolver::new()));
+    let service =
+        RevealContextService::new(plan).with_resolver(Box::new(FormatLocatorResolver::new()));
     let key = LedgerMasterKey::from_bytes([0x72u8; 32]);
     let dir = tempdir().unwrap();
 
@@ -4982,7 +5038,8 @@ fn gate5_f2_csv_flat_span_restrict_context_to_leaf_blocks_adjacent_escaped_ml_ce
         NORMALIZER_VERSION_V1,
         b"4276380012345679",
     );
-    let loc = Locator::file_byte_range(format!("file://{}", csv_path.display()), pan_start, pan_end);
+    let loc =
+        Locator::file_byte_range(format!("file://{}", csv_path.display()), pan_start, pan_end);
     let mut req = RevealContextRequest::new(
         &csv_path,
         &loc,
@@ -5106,11 +5163,25 @@ fn gate5_f3_xlsx_external_analyzer_allows_comments_and_blocks_pivot_or_revisions
             ],
         )
     };
-    let item_comments = MaskItem::new(cell_loc(&comments_path), "ml.person.name", *key.key_id(), hmac)
-        .with_finding_flags(FindingFlags::EXTERNAL_ANALYZER);
+    let item_comments = MaskItem::new(
+        cell_loc(&comments_path),
+        "ml.person.name",
+        *key.key_id(),
+        hmac,
+    )
+    .with_finding_flags(FindingFlags::EXTERNAL_ANALYZER);
     assert!(matches!(
-        dispatcher.mask_single(&comments_path, &item_comments, &catalog, &key, &MaskOptions::default()),
-        MaskOutcome::Masked { replaced_count: 1, .. }
+        dispatcher.mask_single(
+            &comments_path,
+            &item_comments,
+            &catalog,
+            &key,
+            &MaskOptions::default()
+        ),
+        MaskOutcome::Masked {
+            replaced_count: 1,
+            ..
+        }
     ));
 
     // 2. XLSX with PivotCache: masking worksheet EXTERNAL_ANALYZER cell fails closed -> AbortedUnverifiable.
@@ -5125,7 +5196,13 @@ fn gate5_f3_xlsx_external_analyzer_allows_comments_and_blocks_pivot_or_revisions
     let item_pivot = MaskItem::new(cell_loc(&pivot_path), "ml.person.name", *key.key_id(), hmac)
         .with_finding_flags(FindingFlags::EXTERNAL_ANALYZER);
     assert_eq!(
-        dispatcher.mask_single(&pivot_path, &item_pivot, &catalog, &key, &MaskOptions::default()),
+        dispatcher.mask_single(
+            &pivot_path,
+            &item_pivot,
+            &catalog,
+            &key,
+            &MaskOptions::default()
+        ),
         MaskOutcome::AbortedUnverifiable
     );
 
@@ -5141,7 +5218,13 @@ fn gate5_f3_xlsx_external_analyzer_allows_comments_and_blocks_pivot_or_revisions
     let item_rev = MaskItem::new(cell_loc(&rev_path), "ml.person.name", *key.key_id(), hmac)
         .with_finding_flags(FindingFlags::EXTERNAL_ANALYZER);
     assert_eq!(
-        dispatcher.mask_single(&rev_path, &item_rev, &catalog, &key, &MaskOptions::default()),
+        dispatcher.mask_single(
+            &rev_path,
+            &item_rev,
+            &catalog,
+            &key,
+            &MaskOptions::default()
+        ),
         MaskOutcome::AbortedUnverifiable
     );
 }
@@ -5217,7 +5300,13 @@ fn gate5_f4_out_of_bounds_external_analyzer_returns_unverifiable_consistently() 
         .with_finding_flags(FindingFlags::EXTERNAL_ANALYZER);
     let dispatcher = ads_extract::default_mask_dispatcher();
     assert_eq!(
-        dispatcher.mask_single(&csv_path, &oob_csv_item, &catalog, &key, &MaskOptions::default()),
+        dispatcher.mask_single(
+            &csv_path,
+            &oob_csv_item,
+            &catalog,
+            &key,
+            &MaskOptions::default()
+        ),
         MaskOutcome::AbortedUnverifiable
     );
 

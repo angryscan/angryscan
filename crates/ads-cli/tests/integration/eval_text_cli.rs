@@ -231,7 +231,10 @@ fn build_signed_c_analyzer_module_dir(dir: &Path, signing_key: &SigningKey) -> P
         ])
         .status()
         .expect("invoke cc");
-    assert!(status.success(), "cc failed to compile test analyzer cdylib");
+    assert!(
+        status.success(),
+        "cc failed to compile test analyzer cdylib"
+    );
 
     let lib_bytes = fs::read(&lib_path).expect("read cdylib");
     let manifest_toml = r#"
@@ -344,8 +347,11 @@ fn eval_text_is_hidden_ephemeral_and_supports_text_record_scores_and_security_ga
 
     let plugin_sk = SigningKey::from_bytes(&[0x22; 32]);
     let plugin_pk_hex = hex::encode(plugin_sk.verifying_key().to_bytes());
-    let wrong_plugin_pk_hex =
-        hex::encode(SigningKey::from_bytes(&[0x33; 32]).verifying_key().to_bytes());
+    let wrong_plugin_pk_hex = hex::encode(
+        SigningKey::from_bytes(&[0x33; 32])
+            .verifying_key()
+            .to_bytes(),
+    );
     let module_dir = build_signed_c_analyzer_module_dir(tmp.path(), &plugin_sk);
 
     let input_jsonl = concat!(
@@ -452,8 +458,20 @@ fn eval_text_is_hidden_ephemeral_and_supports_text_record_scores_and_security_ga
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(no_ml_lines[0]["balanced"]["findings"].as_array().unwrap().len(), 1);
-    assert_eq!(no_ml_lines[1]["balanced"]["findings"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        no_ml_lines[0]["balanced"]["findings"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        no_ml_lines[1]["balanced"]["findings"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     assert!(no_ml_lines[0].get("high_recall").is_none());
 
     // 3. Missing --plugin-pubkey with --plugin-dir -> exit code 1.
@@ -707,12 +725,18 @@ fn eval_text_flushes_each_line_persistently_handles_chunk_fallback_and_multitarg
     assert_eq!(chunk_lines[0]["chunk_fallback"], true);
     assert_eq!(chunk_lines[0]["resource_limit"], false);
     assert_eq!(
-        chunk_lines[0]["balanced"]["findings"].as_array().unwrap().len(),
+        chunk_lines[0]["balanced"]["findings"]
+            .as_array()
+            .unwrap()
+            .len(),
         800,
         "chunk fallback must preserve all 800 findings"
     );
     assert_eq!(
-        chunk_lines[0]["balanced"]["candidates"].as_array().unwrap().len(),
+        chunk_lines[0]["balanced"]["candidates"]
+            .as_array()
+            .unwrap()
+            .len(),
         800,
         "chunk fallback must preserve all 800 candidates"
     );

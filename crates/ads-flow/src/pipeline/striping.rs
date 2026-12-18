@@ -3703,7 +3703,11 @@ mod tests {
         let nearby = findings
             .iter()
             .find(|r| {
-                r.locator.segments == vec![LocatorSegment::FileByteRange { start: 620, end: 630 }]
+                r.locator.segments
+                    == vec![LocatorSegment::FileByteRange {
+                        start: 620,
+                        end: 630,
+                    }]
             })
             .expect("SHORT-9999 finding at 620..630 must be emitted");
         let ctx = nearby

@@ -426,7 +426,8 @@ fn resolve_csv_flat_span(
     };
 
     let line_starts_at_row_start = !(win.line_start_rel == 0 && win.win_start > hdr.bom_u64);
-    let line_ends_at_row_end = !(win.line_end_no_nl == win.win_bytes.len() && win.win_end < total_len);
+    let line_ends_at_row_end =
+        !(win.line_end_no_nl == win.win_bytes.len() && win.win_end < total_len);
 
     let (col_idx, prefix_str, suffix_str) = if hdr.encoding.is_utf16() {
         let (prefix_bytes, suffix_bytes) = align_window_affix_bytes(

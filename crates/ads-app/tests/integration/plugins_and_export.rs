@@ -1218,8 +1218,12 @@ fn analyzer_autoload_respects_memory_budget_disable_analyzers_lazy_4mib_and_pref
     let svc = PluginService::new(&store);
     svc.install_bundle(&bundle_320_path, std::slice::from_ref(&pubkey_hex), true)
         .expect("install 320");
-    svc.install_bundle(&bundle_default_path, std::slice::from_ref(&pubkey_hex), true)
-        .expect("install default");
+    svc.install_bundle(
+        &bundle_default_path,
+        std::slice::from_ref(&pubkey_hex),
+        true,
+    )
+    .expect("install default");
     svc.enable("ads-analyzer-onnx-ner").expect("enable 320");
     svc.enable("ads-analyzer-z-default-rss")
         .expect("enable default");
@@ -1283,13 +1287,15 @@ fn analyzer_autoload_respects_memory_budget_disable_analyzers_lazy_4mib_and_pref
     })
     .expect("open quiet 8g");
     assert!(ws_quiet.analyzer_backends().is_empty());
-    assert!(ws_quiet.plugin_warnings().contains(
-        &PluginLoadWarning::AnalyzerSkippedMemoryBudget {
-            plugin_id: String::from("ads-analyzer-onnx-ner"),
-            estimated_rss_mib: 320,
-            budget_mib: 128,
-        }
-    ));
+    assert!(
+        ws_quiet
+            .plugin_warnings()
+            .contains(&PluginLoadWarning::AnalyzerSkippedMemoryBudget {
+                plugin_id: String::from("ads-analyzer-onnx-ner"),
+                estimated_rss_mib: 320,
+                budget_mib: 128,
+            })
+    );
 
     // 3. Balanced on 8 GiB RAM -> total_budget_mib = 1024 -> analyzer_budget_mib = 512.
     //    First analyzer (320 <= 512) loads lazily; second (320 + 256 = 576 > 512) is skipped!

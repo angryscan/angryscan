@@ -535,11 +535,8 @@ pub(crate) fn assign_explicit_targets_in_text(
             {
                 return abort_rewrite(MaskOutcome::AbortedOverlappingLocators);
             }
-            let masked_value = apply_mask_for_detector(
-                &live_value,
-                &target.mask_config,
-                target.detector_key(),
-            );
+            let masked_value =
+                apply_mask_for_detector(&live_value, &target.mask_config, target.detector_key());
             assigned.push(VerifiedTextMatch {
                 start: s,
                 end: e,

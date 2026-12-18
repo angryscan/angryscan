@@ -488,7 +488,10 @@ mod tests {
             flags: FindingFlags::EXTERNAL_ANALYZER,
             value_hmac: Hmac256([0x22; 32]),
             masked_preview: MaskedPreview::new("***"),
-            locator: Locator::new("file:///doc.pdf", vec![LocatorSegment::DocumentPage { page: 1 }]),
+            locator: Locator::new(
+                "file:///doc.pdf",
+                vec![LocatorSegment::DocumentPage { page: 1 }],
+            ),
             confidence_bp: 9000,
             detector_key: String::from("ru.full_name"),
             normalizer: Normalizer::UnicodeLowerCollapseWs,

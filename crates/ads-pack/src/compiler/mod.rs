@@ -619,9 +619,7 @@ fn prepare_pack(
 
     prepared_detectors.sort_by(|a, b| a.wire.key.cmp(&b.wire.key));
 
-    let any_detector_has_external = prepared_detectors
-        .iter()
-        .any(|d| d.wire.external.is_some());
+    let any_detector_has_external = prepared_detectors.iter().any(|d| d.wire.external.is_some());
     let effective_min_engine_abi =
         min_engine_abi.max(if any_detector_has_external { 2 } else { 1 });
 

@@ -1342,7 +1342,9 @@ pub(crate) fn resolve_pdf_page_from_source(
         ..ResolvedContextMeta::default()
     };
 
-    let delegate_range = (!has_trailing_utf8_span(req.locator)).then_some(range_opt).flatten();
+    let delegate_range = (!has_trailing_utf8_span(req.locator))
+        .then_some(range_opt)
+        .flatten();
     match builtin_res {
         Ok(Some(text)) => {
             let primary = verify_leaf_text_with_optional_range(

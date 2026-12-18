@@ -26,14 +26,14 @@ use ads_plugin::{
     ADS_MAX_RESOLVE_LOCATOR_JSON_BYTES, ADS_OFFSET_MAP_IDENTITY, ADS_OFFSET_MAP_RUNS,
     ADS_OFFSET_MAP_V1_2_STRUCT_SIZE, ADS_OK, ADS_READ_PLAN_FAST_SCAN, ADS_READ_PLAN_FULL,
     ADS_RECORD_FIELD_V1_2_STRUCT_SIZE, ADS_SPAN_SIGNAL_BOOST_ONLY, AdsChildStreamV1,
-    AdsChunkInputV1, AdsExportDistinctV1,
-    AdsExportDistinctV1_2, AdsExportFindingV1, AdsExportFindingV1_2, AdsExportObjectV1,
-    AdsExportObjectV1_2, AdsExportSinkV1, AdsExporterOpsV1, AdsExtractContextV1_2,
-    AdsExtractOutcomeV1_2, AdsExtractorCapabilitiesV1_2, AdsExtractorSinkV1, AdsExtractorSourceV1,
-    AdsExtractorTierScoreV1, AdsHostApi, AdsHostApiV1, AdsLocatorSegmentV1, AdsLocatorSegmentV1_2,
-    AdsMutableSliceV1, AdsOffsetMapV1_2, AdsPluginDescriptorV1, AdsPluginEntryV1Fn, AdsPluginOpsV1,
-    AdsProbeInfoV1, AdsRecordFieldV1, AdsRecordFieldV1_2, AdsSlice, AdsSpanFindingV1, PluginError,
-    PluginKind, decode_locator_segment_v1_2, validate_plugin_descriptor_v1_2,
+    AdsChunkInputV1, AdsExportDistinctV1, AdsExportDistinctV1_2, AdsExportFindingV1,
+    AdsExportFindingV1_2, AdsExportObjectV1, AdsExportObjectV1_2, AdsExportSinkV1,
+    AdsExporterOpsV1, AdsExtractContextV1_2, AdsExtractOutcomeV1_2, AdsExtractorCapabilitiesV1_2,
+    AdsExtractorSinkV1, AdsExtractorSourceV1, AdsExtractorTierScoreV1, AdsHostApi, AdsHostApiV1,
+    AdsLocatorSegmentV1, AdsLocatorSegmentV1_2, AdsMutableSliceV1, AdsOffsetMapV1_2,
+    AdsPluginDescriptorV1, AdsPluginEntryV1Fn, AdsPluginOpsV1, AdsProbeInfoV1, AdsRecordFieldV1,
+    AdsRecordFieldV1_2, AdsSlice, AdsSpanFindingV1, PluginError, PluginKind,
+    decode_locator_segment_v1_2, validate_plugin_descriptor_v1_2,
 };
 use ads_types::LocatorSegment;
 use ads_validate::Verdict;

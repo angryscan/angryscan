@@ -1257,7 +1257,8 @@ fn external_analyzer_offline_verify_mask_400b_and_error_statuses() {
         start as u64,
         end as u64,
     );
-    let mut req = ResolveLocatorRequest::new(&txt_path, &loc, "ml.person.name", *key.key_id(), hmac);
+    let mut req =
+        ResolveLocatorRequest::new(&txt_path, &loc, "ml.person.name", *key.key_id(), hmac);
     req.finding_flags = FindingFlags::EXTERNAL_ANALYZER;
     match FlatFileLocatorResolver.resolve(&req, &catalog, &key) {
         ResolveOutcome::Resolved(span) => {
@@ -1355,7 +1356,13 @@ fn external_analyzer_offline_verify_mask_400b_and_error_statuses() {
     let mask_out =
         TransactionalMasker::mask_single(&txt_path, &item, &catalog, &key, &MaskOptions::default());
     assert!(
-        matches!(mask_out, MaskOutcome::Masked { replaced_count: 1, .. }),
+        matches!(
+            mask_out,
+            MaskOutcome::Masked {
+                replaced_count: 1,
+                ..
+            }
+        ),
         "expected Masked, got {mask_out:?}"
     );
     let masked_content = fs::read_to_string(&txt_path).unwrap();
@@ -1674,8 +1681,13 @@ fn external_analyzer_custom_validator_and_db_source_provider_unverifiable() {
             byte_range: None,
         }],
     );
-    let mut req_no_span =
-        ResolveLocatorRequest::new(&txt_path, &db_no_span, "ml.custom.entity", *key.key_id(), hmac);
+    let mut req_no_span = ResolveLocatorRequest::new(
+        &txt_path,
+        &db_no_span,
+        "ml.custom.entity",
+        *key.key_id(),
+        hmac,
+    );
     req_no_span.finding_flags = FindingFlags::EXTERNAL_ANALYZER;
     req_no_span.custom_validator = Some(&pass_cv);
     match resolve_with_source_provider(

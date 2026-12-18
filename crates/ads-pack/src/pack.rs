@@ -224,8 +224,10 @@ impl Pack {
         }
 
         let mut cursor = cbor_bytes;
-        let payload: PackPayloadWire = ciborium::from_reader(&mut cursor)
-            .map_err(|decode_err| PackError::CorruptCbor(format!("CBOR decode error: {decode_err}")))?;
+        let payload: PackPayloadWire =
+            ciborium::from_reader(&mut cursor).map_err(|decode_err| {
+                PackError::CorruptCbor(format!("CBOR decode error: {decode_err}"))
+            })?;
         if !cursor.is_empty() {
             return Err(PackError::CorruptCbor(String::from(
                 "unexpected trailing bytes after CBOR payload",

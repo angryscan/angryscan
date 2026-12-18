@@ -2558,7 +2558,10 @@ tests:
         &ext_dir.join("pack.toml"),
         "pack_id = \"ads.ext\"\npack_version = \"1.0.0\"\nmin_engine_abi = 1\n",
     );
-    write_file(&ext_dir.join("dictionaries/allow_words.txt"), "john\nsmith\n");
+    write_file(
+        &ext_dir.join("dictionaries/allow_words.txt"),
+        "john\nsmith\n",
+    );
     write_file(
         &ext_dir.join("detectors/ext_name.yaml"),
         r#"key: "us.full_name"

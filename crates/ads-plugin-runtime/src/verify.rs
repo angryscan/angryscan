@@ -593,6 +593,11 @@ fn verify_file_under_module_dir(
 ) -> Result<PathBuf, BundleError> {
     let path = resolve_safe_regular_path(canonical_dir, relpath)?;
     let mut file = open_regular_nofollow(&path, relpath)?;
-    let _ = stream_verify_open_file(&mut file, reported_filename, expected_size, expected_sha256_hex)?;
+    let _ = stream_verify_open_file(
+        &mut file,
+        reported_filename,
+        expected_size,
+        expected_sha256_hex,
+    )?;
     Ok(path)
 }

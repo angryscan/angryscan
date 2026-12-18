@@ -11,7 +11,6 @@ use ads_plugin::{
     ADS_SPAN_SIGNAL_BOOST_ONLY, AnalyzerManifestMetadata, BundleError, PluginError, PluginKind,
     PluginState, RegistryTrustStore,
 };
-use ads_types::PluginFaultSummary;
 use ads_plugin_runtime::oop::protocol::RpcAnalyzeBatchResp;
 use ads_plugin_runtime::{
     AnalyzerLaunchMode, AnalyzerRuntimeBackend, DeferredDigestCache,
@@ -20,6 +19,7 @@ use ads_plugin_runtime::{
     RuntimeChunkInput, RuntimeSpanFinding, WasmSandbox, WasmSandboxConfig,
     current_native_target_triple, verify_installed_module_dir_lazy,
 };
+use ads_types::PluginFaultSummary;
 use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
 
@@ -860,10 +860,7 @@ fn plugin_analyzer_adapter_works_through_dyn_ads_detect_analyzer_backend() {
     let backend: Arc<dyn AnalyzerBackend> = Arc::new(PluginAnalyzerAdapter::from_backend(
         "dyn.analyzer.test",
         AnalyzerManifestMetadata {
-            target_detectors: vec![
-                String::from("custom.secret"),
-                String::from("ru.address"),
-            ],
+            target_detectors: vec![String::from("custom.secret"), String::from("ru.address")],
             ..AnalyzerManifestMetadata::default()
         },
         PluginAnalyzerConfig::default(),
@@ -1204,7 +1201,7 @@ fn supervisor_state_and_fault_summary_reflect_disabled_underlying_backend() {
 
 #[test]
 fn lazy_verified_adapter_checks_kind_before_deferred_file_verification_and_exposes_fingerprint_meta()
-{
+ {
     let tmp = tempfile::tempdir().expect("tempdir");
     // Build a >4 MiB fake artifact for a non-analyzer kind so it becomes a deferred file.
     let big_bytes = vec![0xABu8; 4 * 1024 * 1024 + 64];

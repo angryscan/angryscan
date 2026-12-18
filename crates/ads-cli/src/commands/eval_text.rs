@@ -331,7 +331,15 @@ fn eval_doc_for_profile(
     match doc.mode.as_str() {
         "text" => {
             let text = doc.text.as_deref().unwrap_or("");
-            match scan_text_once(plan, scratch, text, profile, include_scores, analyzers, faults) {
+            match scan_text_once(
+                plan,
+                scratch,
+                text,
+                profile,
+                include_scores,
+                analyzers,
+                faults,
+            ) {
                 Ok(output) => Ok(ProfileScanOutcome {
                     output,
                     chunk_fallback: false,
@@ -434,7 +442,8 @@ fn scan_text_once(
     faults: &mut Vec<PluginFaultSummary>,
 ) -> Result<EvalProfileOutput, DetectError> {
     if include_scores {
-        let out = scan_text_candidates_with_analyzers(plan, scratch, text, profile, None, analyzers)?;
+        let out =
+            scan_text_candidates_with_analyzers(plan, scratch, text, profile, None, analyzers)?;
         merge_faults(faults, out.plugin_faults);
         Ok(EvalProfileOutput {
             findings: out.findings.iter().map(EvalFindingJson::from).collect(),
@@ -537,9 +546,8 @@ fn scan_text_chunked(
     analyzers: &[Arc<dyn AnalyzerBackend>],
     faults: &mut Vec<PluginFaultSummary>,
 ) -> Result<EvalProfileOutput, DetectError> {
-    let mut chunk_bytes = MIN_FALLBACK_CHUNK_BYTES.max(
-        DEFAULT_FALLBACK_CHUNK_BYTES.min((text.len() / 2).max(MIN_FALLBACK_CHUNK_BYTES)),
-    );
+    let mut chunk_bytes = MIN_FALLBACK_CHUNK_BYTES
+        .max(DEFAULT_FALLBACK_CHUNK_BYTES.min((text.len() / 2).max(MIN_FALLBACK_CHUNK_BYTES)));
     loop {
         let overlap = DEFAULT_FALLBACK_OVERLAP_BYTES.min((chunk_bytes / 4).max(32));
         let windows = compute_utf8_overlap_windows(text, chunk_bytes, overlap);
@@ -680,7 +688,15 @@ fn scan_record_chunked(
     while idx < n {
         let end = n.min(idx + batch_size);
         let batch = &fields[idx..end];
-        match scan_record_once(plan, scratch, batch, profile, include_scores, analyzers, faults) {
+        match scan_record_once(
+            plan,
+            scratch,
+            batch,
+            profile,
+            include_scores,
+            analyzers,
+            faults,
+        ) {
             Ok(out) => {
                 let base_idx = u32::try_from(idx).unwrap_or(u32::MAX);
                 for mut f in out.findings {
@@ -881,7 +897,9 @@ fn load_ephemeral_packs(
     Ok(packs)
 }
 
-fn parse_plugin_config_args(raw_args: &[String]) -> Result<BTreeMap<String, Value>, Box<dyn Error>> {
+fn parse_plugin_config_args(
+    raw_args: &[String],
+) -> Result<BTreeMap<String, Value>, Box<dyn Error>> {
     let mut configs = BTreeMap::new();
     for raw in raw_args {
         let Some((plugin_id, json_str)) = raw.split_once('=') else {

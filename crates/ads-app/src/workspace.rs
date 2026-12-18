@@ -650,7 +650,8 @@ impl Workspace {
             .unwrap_or_else(PoisonError::into_inner);
         let profile = self.store.load_profile(profile_selector)?;
         let current = self.state_swap.load_full();
-        let active_analyzer_meta = collect_active_analyzer_fingerprint_meta(&self.analyzer_backends);
+        let active_analyzer_meta =
+            collect_active_analyzer_fingerprint_meta(&self.analyzer_backends);
         let state = build_plan_from_shared_packs(
             Arc::clone(&current.packs),
             current.source_paths.clone(),
@@ -675,7 +676,8 @@ impl Workspace {
         discovery: &PackDiscoveryOptions,
         profile: ScanProfileConfig,
     ) -> Result<Arc<LoadedPlanState>, AppError> {
-        let active_analyzer_meta = collect_active_analyzer_fingerprint_meta(&self.analyzer_backends);
+        let active_analyzer_meta =
+            collect_active_analyzer_fingerprint_meta(&self.analyzer_backends);
         let state = compile_plan_and_state(
             &self.store,
             discovery,
