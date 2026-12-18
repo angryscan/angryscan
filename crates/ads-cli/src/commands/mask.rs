@@ -348,6 +348,7 @@ fn outcome_parts(
             MaskOutcome::AbortedUnverifiedPlugin => {
                 ("aborted_unverified_plugin", 0, Vec::new(), None)
             }
+            MaskOutcome::AbortedUnverifiable => ("aborted_unverifiable", 0, Vec::new(), None),
             MaskOutcome::AbortedReadOnly => ("aborted_read_only", 0, Vec::new(), None),
             MaskOutcome::AbortedFileLocked => ("aborted_file_locked", 0, Vec::new(), None),
             MaskOutcome::AbortedEncodingUnmappable {

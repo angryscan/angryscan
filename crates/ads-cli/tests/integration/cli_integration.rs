@@ -2881,3 +2881,263 @@ fn cli_include_value_hmac_opt_in_for_stream_out_and_post_scan_export() {
         Some(expected_hmac)
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_reveal_multi_target_projects_ml_ledger_and_handles_unverifiable_and_fail_closed() {
+    use ads_app::{
+        ContextDisplayMode, FindingBatch, FindingRecord, ObjectScanSummary, ObjectStatus, ReadPlan,
+        ResultSink, RevealContextOptions, RevealContextOutcome, ScanLifecycleState, Severity,
+        Workspace, WorkspaceOpenOptions,
+    };
+    use ads_reveal::CONTEXT_REDACTED_ML_LEDGER_UNAVAILABLE;
+    use ads_store::{ActiveAnalyzerMeta, ScanStore, ScanStoreConfig};
+    use ads_types::{
+        FindingFlags, Locator, MaskedPreview, NORMALIZER_VERSION_V1, Normalizer, ObjectFlags,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let card_fix = build_pack_fixture(tmp.path(), "card", "pack.card", CARD_PAN_YAML, "card.pan");
+    let ws_dir = setup_workspace_with_packs(tmp.path(), &[("card.adspack", &card_fix)]);
+
+    let line = "Семён Ёлкин перевёл 4276-3800-1234-5679 Джон Смиту";
+    let card_num = "4276-3800-1234-5679";
+    let pan_start = line.find(card_num).unwrap() as u64;
+    let pan_end = pan_start + card_num.len() as u64;
+    let john = "Джон Смиту";
+    let john_start = line.find(john).unwrap() as u64;
+    let john_end = john_start + john.len() as u64;
+
+    let txt_path = tmp.path().join("transfer.txt");
+    fs::write(&txt_path, line).unwrap();
+    let file_uri = format!("file://{}", txt_path.display());
+
+    let ws = Workspace::open(WorkspaceOpenOptions::portable(&ws_dir)).unwrap();
+    let plan = ws.plan();
+    let det_id = plan.find_detector("card.pan").unwrap();
+    let key = ws.active_key();
+
+    let pan_hmac = key.compute_value_hmac("card.pan", NORMALIZER_VERSION_V1, b"4276380012345679");
+    let john_hmac = key.compute_value_hmac(
+        "card.pan",
+        NORMALIZER_VERSION_V1,
+        Normalizer::DigitsOnly.normalize(john).as_bytes(),
+    );
+
+    let scan_ulid = "01JMLREVEALMULTI0000000001";
+    let store = ScanStore::create(
+        ws.paths().data_dir(),
+        ScanStoreConfig {
+            scan_ulid: Some(String::from(scan_ulid)),
+            started_at_ns: 1_700_000_000,
+            key_id: *key.key_id(),
+            plan_fingerprint: ws.plan_fingerprint(),
+            read_plan: ReadPlan::Full,
+            scan_profile: ws.active_profile().id,
+            include_raw_values: false,
+            distinct_spill_threshold_bytes: 0,
+            detector_manifest: ads_app::detector_manifest_from_plan(&plan),
+            untrusted_packs_allowed: false,
+            untrusted_pack_ids: Vec::new(),
+            targets: vec![file_uri.clone()],
+            job_id: None,
+            trigger: ads_app::ScanTrigger::Cli,
+            active_analyzers: vec![ActiveAnalyzerMeta {
+                plugin_id: String::from("ads-analyzer-onnx-ner"),
+                version: String::from("0.1.0"),
+                config_sha256: String::from(
+                    "1111111111111111111111111111111111111111111111111111111111111111",
+                ),
+                companion_digest_sha256: String::from(
+                    "2222222222222222222222222222222222222222222222222222222222222222",
+                ),
+            }],
+        },
+        std::sync::Arc::clone(ws.governor()),
+    )
+    .unwrap();
+    let mut writer = store.open_worker_writer(0).unwrap();
+
+    let make_finding = |object_id: u64,
+                        flags: FindingFlags,
+                        value_hmac: ads_types::Hmac256,
+                        locator: Locator| FindingRecord {
+        object_id,
+        detector_id: det_id,
+        severity: Severity::High,
+        flags,
+        value_hmac,
+        masked_preview: MaskedPreview::from("4276-****-****-5679"),
+        locator,
+        confidence_bp: 9500,
+        detector_key: String::from("card.pan"),
+        normalizer: Normalizer::DigitsOnly,
+        normalizer_version: NORMALIZER_VERSION_V1,
+        raw_value: None,
+        sanitized_context: None,
+    };
+
+    // Object 1: normal ML scan with 2 findings (PAN + ML "Джон Смиту") -> targets.len() == 2!
+    let f1_pan = make_finding(
+        1,
+        FindingFlags::EMPTY,
+        pan_hmac,
+        Locator::file_byte_range(&file_uri, pan_start, pan_end),
+    );
+    let f1_ml = make_finding(
+        1,
+        FindingFlags::EXTERNAL_ANALYZER,
+        john_hmac,
+        Locator::file_byte_range(&file_uri, john_start, john_end),
+    );
+    let mut s1 = ObjectScanSummary::new(1, &file_uri, ObjectStatus::Affected);
+    s1.occurrence_count = 2;
+    s1.detector_ids = vec![det_id];
+
+    // Object 2: ML scan with ObjectFlags::LOCATORS_TRUNCATED -> fail-closed & AbortedUnverifiable
+    let mut f2_ml = f1_ml.clone();
+    f2_ml.object_id = 2;
+    let mut s2 = ObjectScanSummary::new(2, &file_uri, ObjectStatus::Affected);
+    s2.occurrence_count = 1;
+    s2.detector_ids = vec![det_id];
+    s2.object_flags = ObjectFlags::LOCATORS_TRUNCATED;
+
+    // Object 3: ML finding with out-of-bounds offset -> verify_status == "unverifiable"
+    let f3_bad = make_finding(
+        3,
+        FindingFlags::EXTERNAL_ANALYZER,
+        john_hmac,
+        Locator::file_byte_range(&file_uri, 999, 1020),
+    );
+    let mut s3 = ObjectScanSummary::new(3, &file_uri, ObjectStatus::Affected);
+    s3.occurrence_count = 1;
+    s3.detector_ids = vec![det_id];
+
+    writer
+        .emit_batch(FindingBatch::new(
+            vec![f1_pan.clone(), f1_ml.clone(), f2_ml.clone(), f3_bad],
+            vec![s1, s2, s3],
+            Vec::new(),
+        ))
+        .unwrap();
+    writer.flush().unwrap();
+    drop(writer);
+    store
+        .record_state_transition(ScanLifecycleState::Completed)
+        .unwrap();
+    store.finalize().unwrap();
+    drop(store);
+
+    // Direct reveal_finding_for_source / reveal_finding_at_path without ScanStore (EXTERNAL_ANALYZER)
+    // must infer scan_had_analyzers = true and fail-close to CONTEXT_REDACTED_ML_LEDGER_UNAVAILABLE.
+    let reveal_svc = ws.reveal_service();
+    let direct_opts = RevealContextOptions {
+        mode: ContextDisplayMode::MaskAllFindings,
+        context_radius_chars: 64,
+        ..RevealContextOptions::default()
+    };
+    match reveal_svc
+        .reveal_finding_for_source(&file_uri, &f1_ml, *key.key_id(), None, &direct_opts)
+        .unwrap()
+    {
+        RevealContextOutcome::Revealed { snippet, .. } => {
+            assert_eq!(snippet.as_str(), CONTEXT_REDACTED_ML_LEDGER_UNAVAILABLE);
+        }
+        other => panic!("expected fail-closed Revealed, got {other:?}"),
+    }
+    match reveal_svc
+        .reveal_finding_at_path(&txt_path, &f1_ml, *key.key_id(), None, &direct_opts)
+        .unwrap()
+    {
+        RevealContextOutcome::Revealed { snippet, .. } => {
+            assert_eq!(snippet.as_str(), CONTEXT_REDACTED_ML_LEDGER_UNAVAILABLE);
+        }
+        other => panic!("expected fail-closed Revealed, got {other:?}"),
+    }
+    drop(ws);
+
+    // 1. CLI `angryscan reveal --scan <ID> --object 1 --context --json` (targets.len() == 2)
+    //    must load ledger & active_analyzers and mask sibling "Джон Смиту" in finding #0!
+    let rev1 = run_cli(&[
+        "--workspace",
+        ws_dir.to_str().unwrap(),
+        "--json",
+        "reveal",
+        "--scan",
+        scan_ulid,
+        "--object",
+        "1",
+        "--context",
+    ]);
+    assert!(
+        rev1.status.success(),
+        "cli reveal obj 1 failed: {}",
+        String::from_utf8_lossy(&rev1.stderr)
+    );
+    let rev1_json: Value = serde_json::from_slice(&rev1.stdout).unwrap();
+    let findings1 = rev1_json["findings"].as_array().unwrap();
+    assert_eq!(findings1.len(), 2);
+    let pan_snippet = findings1[0]["snippet"].as_str().unwrap();
+    assert!(
+        !pan_snippet.contains("Джон Смиту"),
+        "multi-target CLI reveal must mask sibling ML span via ledger projection: {pan_snippet}"
+    );
+
+    // 2. CLI `angryscan reveal --scan <ID> --object 2 --context --json` (LOCATORS_TRUNCATED)
+    //    must deterministically emit "[CONTEXT_REDACTED_ML_LEDGER_UNAVAILABLE]"
+    let rev2 = run_cli(&[
+        "--workspace",
+        ws_dir.to_str().unwrap(),
+        "--json",
+        "reveal",
+        "--scan",
+        scan_ulid,
+        "--object",
+        "2",
+        "--context",
+    ]);
+    assert!(rev2.status.success());
+    let rev2_json: Value = serde_json::from_slice(&rev2.stdout).unwrap();
+    assert_eq!(
+        rev2_json["findings"][0]["snippet"].as_str(),
+        Some(CONTEXT_REDACTED_ML_LEDGER_UNAVAILABLE)
+    );
+
+    // 3. CLI `angryscan reveal --scan <ID> --object 3 --json` -> verify_status == "unverifiable"
+    let rev3 = run_cli(&[
+        "--workspace",
+        ws_dir.to_str().unwrap(),
+        "--json",
+        "reveal",
+        "--scan",
+        scan_ulid,
+        "--object",
+        "3",
+    ]);
+    assert!(rev3.status.success());
+    let rev3_json: Value = serde_json::from_slice(&rev3.stdout).unwrap();
+    assert_eq!(
+        rev3_json["findings"][0]["verify_status"].as_str(),
+        Some("unverifiable")
+    );
+
+    // 4. CLI `angryscan mask --scan <ID> --object 2 --dry-run --json` -> status == "aborted_unverifiable"
+    let mask2 = run_cli(&[
+        "--workspace",
+        ws_dir.to_str().unwrap(),
+        "--json",
+        "mask",
+        "--scan",
+        scan_ulid,
+        "--object",
+        "2",
+        "--dry-run",
+    ]);
+    assert_eq!(mask2.status.code(), Some(1));
+    let mask2_json: Value = serde_json::from_slice(&mask2.stdout).unwrap();
+    assert_eq!(
+        mask2_json["objects"][0]["status"].as_str(),
+        Some("aborted_unverifiable")
+    );
+    assert_eq!(fs::read_to_string(&txt_path).unwrap(), line);
+}

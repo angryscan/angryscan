@@ -915,5 +915,6 @@ pub(crate) const fn encode_reveal_status(status: Option<RevealExportStatus>) -> 
         Some(RevealExportStatus::UnsupportedDetector) => 7,
         Some(RevealExportStatus::KeyUnavailable) => 8,
         Some(RevealExportStatus::IoError) => 9,
+        Some(RevealExportStatus::Unverifiable) => 10,
     }
 }

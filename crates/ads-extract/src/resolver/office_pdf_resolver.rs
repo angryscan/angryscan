@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use ads_reveal::{
     LedgerMasterKey, ResolveLocatorRequest, ResolveOutcome, ResolvedContextMeta,
-    ResolvedLocatorSpan, SpanVerifyStatus,
+    ResolvedLocatorSpan, SpanVerifyStatus, has_trailing_utf8_span, is_external_analyzer_locator,
 };
 use quick_xml::events::Event;
 use quick_xml::reader::Reader;
@@ -34,7 +34,7 @@ use crate::zip::ZipArchive;
 
 use super::LocatorResolverDelegate;
 use super::verify_util::{
-    CatalogRule, MAX_CONTEXT_RADIUS_CHARS, build_context_window, resolve_text_from_cell_or_node,
+    CatalogRule, MAX_CONTEXT_RADIUS_CHARS, build_context_window,
     verify_leaf_text_with_optional_range, verify_utf8_span_window,
 };
 
@@ -113,15 +113,25 @@ impl CanonicalTextSink for BoundedRangeSink {
 fn preflight_canonical_range(
     raw_start: u64,
     raw_end: u64,
+    req: &ResolveLocatorRequest<'_>,
     rule: CatalogRule<'_>,
     meta: &ResolvedContextMeta,
 ) -> Option<ResolveOutcome> {
-    if raw_start > raw_end || (raw_end - raw_start) > rule.max_match_bytes() as u64 {
+    let is_ext = is_external_analyzer_locator(req.finding_flags, req.locator);
+    let invalid_status = if is_ext {
+        SpanVerifyStatus::Unverifiable
+    } else {
+        SpanVerifyStatus::NotAMatch
+    };
+    if raw_start > raw_end || (raw_end - raw_start) > rule.effective_max_match_bytes(is_ext) as u64
+    {
         return Some(ResolveOutcome::Resolved(ResolvedLocatorSpan {
             matched_value: Zeroizing::new(String::new()),
-            status: SpanVerifyStatus::NotAMatch,
+            status: invalid_status,
             context_window: Zeroizing::new(String::new()),
             match_range_in_window: 0..0,
+            leaf_window_byte_offset: 0,
+            leaf_coordinates_non_utf8: false,
             metadata: meta.clone(),
         }));
     }
@@ -138,16 +148,24 @@ fn verify_canonical_range(
     master_key: &LedgerMasterKey,
     meta: ResolvedContextMeta,
 ) -> ResolveOutcome {
-    let max_match = rule.max_match_bytes() as u64;
+    let is_ext = is_external_analyzer_locator(req.finding_flags, req.locator);
+    let invalid_status = if is_ext {
+        SpanVerifyStatus::Unverifiable
+    } else {
+        SpanVerifyStatus::NotAMatch
+    };
+    let max_match = rule.effective_max_match_bytes(is_ext) as u64;
     if target_start > target_end
         || target_end > sink.total_len
         || (target_end - target_start) > max_match
     {
         return ResolveOutcome::Resolved(ResolvedLocatorSpan {
             matched_value: Zeroizing::new(String::new()),
-            status: SpanVerifyStatus::NotAMatch,
+            status: invalid_status,
             context_window: Zeroizing::new(String::new()),
             match_range_in_window: 0..0,
+            leaf_window_byte_offset: 0,
+            leaf_coordinates_non_utf8: false,
             metadata: meta,
         });
     }
@@ -155,9 +173,11 @@ fn verify_canonical_range(
     let Some(base) = sink.actual_start else {
         return ResolveOutcome::Resolved(ResolvedLocatorSpan {
             matched_value: Zeroizing::new(String::new()),
-            status: SpanVerifyStatus::NotAMatch,
+            status: invalid_status,
             context_window: Zeroizing::new(String::new()),
             match_range_in_window: 0..0,
+            leaf_window_byte_offset: 0,
+            leaf_coordinates_non_utf8: false,
             metadata: meta,
         });
     };
@@ -165,9 +185,11 @@ fn verify_canonical_range(
     if target_start < base || target_end > base + sink.buf.len() as u64 {
         return ResolveOutcome::Resolved(ResolvedLocatorSpan {
             matched_value: Zeroizing::new(String::new()),
-            status: SpanVerifyStatus::NotAMatch,
+            status: invalid_status,
             context_window: Zeroizing::new(String::new()),
             match_range_in_window: 0..0,
+            leaf_window_byte_offset: 0,
+            leaf_coordinates_non_utf8: false,
             metadata: meta,
         });
     }
@@ -177,9 +199,11 @@ fn verify_canonical_range(
     if !sink.buf.is_char_boundary(rel_s) || !sink.buf.is_char_boundary(rel_e) {
         return ResolveOutcome::Resolved(ResolvedLocatorSpan {
             matched_value: Zeroizing::new(String::new()),
-            status: SpanVerifyStatus::NotAMatch,
+            status: invalid_status,
             context_window: Zeroizing::new(String::new()),
             match_range_in_window: 0..0,
+            leaf_window_byte_offset: 0,
+            leaf_coordinates_non_utf8: false,
             metadata: meta,
         });
     }
@@ -192,6 +216,7 @@ fn verify_canonical_range(
         is_at_start,
         is_at_end,
         rule,
+        is_ext,
         req.custom_validator,
         master_key,
         req.expected_value_hmac,
@@ -204,12 +229,16 @@ fn verify_canonical_range(
     let radius = req.context_radius_chars.min(MAX_CONTEXT_RADIUS_CHARS);
     let (context_window, match_range_in_window) =
         build_context_window(&sink.buf, rel_s..rel_e, radius);
+    let leaf_window_byte_offset =
+        target_start.saturating_sub(u64::try_from(match_range_in_window.start).unwrap_or(0));
 
     ResolveOutcome::Resolved(ResolvedLocatorSpan {
         matched_value,
         status,
         context_window,
         match_range_in_window,
+        leaf_window_byte_offset,
+        leaf_coordinates_non_utf8: false,
         metadata: meta,
     })
 }
@@ -248,7 +277,7 @@ pub(crate) fn resolve_ooxml_text_part(
             "unsupported or encrypted OOXML part: {part_path}"
         ));
     }
-    if let Some(outcome) = preflight_canonical_range(raw_start, raw_end, rule, &meta) {
+    if let Some(outcome) = preflight_canonical_range(raw_start, raw_end, req, rule, &meta) {
         return outcome;
     }
 
@@ -284,7 +313,7 @@ pub(crate) fn resolve_rtf_range_from_source(
         ..ResolvedContextMeta::default()
     };
 
-    if let Some(outcome) = preflight_canonical_range(raw_start, raw_end, rule, &meta) {
+    if let Some(outcome) = preflight_canonical_range(raw_start, raw_end, req, rule, &meta) {
         return outcome;
     }
 
@@ -339,7 +368,7 @@ pub(crate) fn resolve_xlsx_aux_part(
             "unsupported or encrypted XLSX aux part: {part_path}"
         ));
     }
-    if let Some(outcome) = preflight_canonical_range(raw_start, raw_end, rule, &meta) {
+    if let Some(outcome) = preflight_canonical_range(raw_start, raw_end, req, rule, &meta) {
         return outcome;
     }
 
@@ -354,7 +383,8 @@ pub(crate) fn resolve_xlsx_aux_part(
     verify_canonical_range(&sink, raw_start, raw_end, req, rule, master_key, meta)
 }
 
-/// Resolves `XLSX` `[ArchiveEntry { path }, SpreadsheetCell { sheet, row, col }]` (**1-based**).
+/// Resolves `XLSX` `[ArchiveEntry { path }, SpreadsheetCell { sheet, row, col }]` (**1-based**),
+/// with optional trailing `Utf8Span`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_xlsx_cell(
     archive: &ZipArchive,
@@ -362,6 +392,7 @@ pub(crate) fn resolve_xlsx_cell(
     sheet_name: &str,
     target_row: u32,
     target_col: u32,
+    utf8_span: Option<(u64, u64)>,
     archive_path: Option<String>,
     quota: &ContainerQuotaState,
     ctx: &ExtractContext<'_>,
@@ -445,7 +476,7 @@ pub(crate) fn resolve_xlsx_cell(
         ..ResolvedContextMeta::default()
     };
 
-    resolve_text_from_cell_or_node(&cell_text, true, req, rule, master_key, meta)
+    verify_leaf_text_with_optional_range(&cell_text, utf8_span, true, req, rule, master_key, meta)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -831,7 +862,7 @@ pub(crate) fn resolve_odf_part_range(
     if !is_supported_zip_entry(entry) {
         return ResolveOutcome::IoError(format!("unsupported or encrypted ODF part: {part_path}"));
     }
-    if let Some(outcome) = preflight_canonical_range(raw_start, raw_end, rule, &meta) {
+    if let Some(outcome) = preflight_canonical_range(raw_start, raw_end, req, rule, &meta) {
         return outcome;
     }
 
@@ -861,7 +892,8 @@ pub(crate) fn resolve_odf_part_range(
     verify_canonical_range(&sink, raw_start, raw_end, req, rule, master_key, meta)
 }
 
-/// Resolves `ODS` `[ArchiveEntry { path: "content.xml" }, SpreadsheetCell { sheet, row, col }]` (**1-based**).
+/// Resolves `ODS` `[ArchiveEntry { path: "content.xml" }, SpreadsheetCell { sheet, row, col }]` (**1-based**),
+/// with optional trailing `Utf8Span`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_ods_cell(
     archive: &ZipArchive,
@@ -869,6 +901,7 @@ pub(crate) fn resolve_ods_cell(
     sheet_name: &str,
     target_row: u32,
     target_col: u32,
+    utf8_span: Option<(u64, u64)>,
     archive_path: Option<String>,
     quota: &ContainerQuotaState,
     ctx: &ExtractContext<'_>,
@@ -907,7 +940,7 @@ pub(crate) fn resolve_ods_cell(
     };
 
     let text = cell_opt.unwrap_or_default();
-    resolve_text_from_cell_or_node(&text, true, req, rule, master_key, meta)
+    verify_leaf_text_with_optional_range(&text, utf8_span, true, req, rule, master_key, meta)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1309,6 +1342,7 @@ pub(crate) fn resolve_pdf_page_from_source(
         ..ResolvedContextMeta::default()
     };
 
+    let delegate_range = (!has_trailing_utf8_span(req.locator)).then_some(range_opt).flatten();
     match builtin_res {
         Ok(Some(text)) => {
             let primary = verify_leaf_text_with_optional_range(
@@ -1329,9 +1363,14 @@ pub(crate) fn resolve_pdf_page_from_source(
             }
             // Built-in PDF text did not verify (e.g. scan ran with PDFium-first or escalated
             // on another page); try delegates and prefer a verified delegate span.
-            if let Ok(Some((delegate_text, opt_meta))) =
-                resolve_pdf_page_via_delegates(source, name_hint, page, range_opt, ctx, delegates)
-            {
+            if let Ok(Some((delegate_text, opt_meta))) = resolve_pdf_page_via_delegates(
+                source,
+                name_hint,
+                page,
+                delegate_range,
+                ctx,
+                delegates,
+            ) {
                 let mut delegate_meta = leaf_meta;
                 if let Some(m) = opt_meta {
                     merge_pdf_leaf_meta(&mut delegate_meta, m);
@@ -1359,7 +1398,12 @@ pub(crate) fn resolve_pdf_page_from_source(
                 return ResolveOutcome::IoError(ExtractError::Cancelled.to_string());
             }
             let plugin_res = match resolve_pdf_page_via_delegates(
-                source, name_hint, page, range_opt, ctx, delegates,
+                source,
+                name_hint,
+                page,
+                delegate_range,
+                ctx,
+                delegates,
             ) {
                 Ok(res) => res,
                 Err(err) => return ResolveOutcome::IoError(err),
@@ -1372,12 +1416,19 @@ pub(crate) fn resolve_pdf_page_from_source(
                     &text, range_opt, false, req, rule, master_key, leaf_meta,
                 )
             } else {
+                let is_ext = is_external_analyzer_locator(req.finding_flags, req.locator);
                 match other {
                     Ok(None) => ResolveOutcome::Resolved(ResolvedLocatorSpan {
                         matched_value: Zeroizing::new(String::new()),
-                        status: SpanVerifyStatus::NotAMatch,
+                        status: if is_ext {
+                            SpanVerifyStatus::Unverifiable
+                        } else {
+                            SpanVerifyStatus::NotAMatch
+                        },
                         context_window: Zeroizing::new(String::new()),
                         match_range_in_window: 0..0,
+                        leaf_window_byte_offset: 0,
+                        leaf_coordinates_non_utf8: false,
                         metadata: leaf_meta,
                     }),
                     Err(PdfFail::Escalate(reason)) => ResolveOutcome::IoError(format!(

@@ -80,11 +80,20 @@ pub(super) fn io_err(err: impl std::fmt::Display) -> Box<MaskOutcome> {
 }
 
 fn classify_docx_locator(item: &MaskItem) -> Option<(&str, u64, u64)> {
-    match item.locator.segments.as_slice() {
-        [
-            LocatorSegment::ArchiveEntry { path },
-            LocatorSegment::FileByteRange { start, end },
-        ] if is_docx_text_part(path) => Some((path.as_str(), *start, *end)),
+    let (base, utf8_span) = ads_reveal::strip_trailing_utf8_span(&item.locator.segments);
+    match (base, utf8_span) {
+        (
+            [
+                LocatorSegment::ArchiveEntry { path },
+                LocatorSegment::FileByteRange { start, end },
+            ],
+            _,
+        ) if is_docx_text_part(path) => Some((path.as_str(), *start, *end)),
+        ([LocatorSegment::ArchiveEntry { path }], Some((start, end)))
+            if is_docx_text_part(path) =>
+        {
+            Some((path.as_str(), start, end))
+        }
         _ => None,
     }
 }
@@ -126,6 +135,12 @@ impl FormatRewriter for DocxFormatRewriter {
             .object_flags
             .contains(ObjectFlags::LOCATORS_TRUNCATED)
         {
+            if items
+                .iter()
+                .any(|i| ads_reveal::is_external_analyzer_locator(i.finding_flags, &i.locator))
+            {
+                return MaskOutcome::AbortedUnverifiable;
+            }
             return MaskOutcome::UnsupportedLocator;
         }
 

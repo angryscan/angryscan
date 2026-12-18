@@ -13,7 +13,7 @@ use crate::source::RandomAccessSource;
 use super::super::verify_util::{
     CatalogRule, MAX_CONTEXT_RADIUS_CHARS, build_context_window, resolve_flat_range_from_source,
     resolve_text_from_cell_or_node, search_and_verify_in_text, skip_leading_utf8_continuations,
-    trim_trailing_incomplete_utf8, verify_utf8_span_window,
+    trim_trailing_incomplete_utf8, verify_leaf_text_with_optional_range, verify_utf8_span_window,
 };
 use super::{
     BestCandidate, SourceUtf8Transcoder, last_member_from_json_path, read_head_and_detect,
@@ -429,7 +429,10 @@ fn build_html_structured_outcome(
             archive_path,
             ..ResolvedContextMeta::default()
         };
-        return resolve_text_from_cell_or_node(&cell_text, true, req, rule, master_key, meta);
+        let (_, utf8_span) = ads_reveal::strip_trailing_utf8_span(&req.locator.segments);
+        return verify_leaf_text_with_optional_range(
+            &cell_text, utf8_span, true, req, rule, master_key, meta,
+        );
     }
 
     let meta = ResolvedContextMeta {
@@ -605,10 +608,12 @@ pub(crate) fn resolve_html_file_range_from_source(
     // Preserve `Verified`, `UnverifiedPluginError`, `BoundaryBroken`, `ValueChanged`, and all
     // error outcomes directly so raw HTML spans never bypass step-3 boundary checks or lose
     // surrounding context.
-    if !matches!(
-        direct,
-        ResolveOutcome::Resolved(ref span) if span.status == SpanVerifyStatus::NotAMatch
-    ) {
+    if ads_reveal::is_external_analyzer_locator(req.finding_flags, req.locator)
+        || !matches!(
+            direct,
+            ResolveOutcome::Resolved(ref span) if span.status == SpanVerifyStatus::NotAMatch
+        )
+    {
         return direct;
     }
 
@@ -708,6 +713,7 @@ fn resolve_padded_html_chunk(
                 inner_offset > 0 || raw_start == 0,
                 padded.len() > inner_offset + extracted.len() || raw_end >= total_len,
                 rule,
+                false,
                 req.custom_validator,
                 master_key,
                 req.expected_value_hmac,
@@ -717,12 +723,20 @@ fn resolve_padded_html_chunk(
             };
             let radius = req.context_radius_chars.min(MAX_CONTEXT_RADIUS_CHARS);
             let (context_window, match_range_in_window) =
-                build_context_window(&padded, padded_span, radius);
+                build_context_window(&padded, padded_span.clone(), radius);
+            let leaf_window_byte_offset = u64::try_from(
+                padded_span
+                    .start
+                    .saturating_sub(match_range_in_window.start),
+            )
+            .unwrap_or(0);
             return ResolveOutcome::Resolved(ResolvedLocatorSpan {
                 matched_value: unpadded_matched,
                 status,
                 context_window,
                 match_range_in_window,
+                leaf_window_byte_offset,
+                leaf_coordinates_non_utf8: false,
                 metadata: span.metadata.clone(),
             });
         }

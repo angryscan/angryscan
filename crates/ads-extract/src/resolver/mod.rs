@@ -364,7 +364,8 @@ fn supports_segments(segments: &[LocatorSegment], file_path: Option<&Path>) -> b
         }
     }
 
-    let tail = &segments[archive_depth..];
+    let raw_tail = &segments[archive_depth..];
+    let (tail, utf8_span) = ads_reveal::strip_trailing_utf8_span(raw_tail);
     if archive_depth == 0 {
         match tail {
             [LocatorSegment::FileByteRange { .. }] => {
@@ -396,7 +397,8 @@ fn supports_segments(segments: &[LocatorSegment], file_path: Option<&Path>) -> b
             _ => false,
         }
     } else {
-        matches!(tail, [LocatorSegment::FileByteRange { .. }])
+        (tail.is_empty() && utf8_span.is_some())
+            || matches!(tail, [LocatorSegment::FileByteRange { .. }])
             || matches!(
                 tail,
                 [

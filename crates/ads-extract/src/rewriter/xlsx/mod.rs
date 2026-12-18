@@ -114,11 +114,15 @@ enum XlsxLocatorKind<'a> {
 }
 
 fn classify_xlsx_locator(item: &MaskItem) -> Option<XlsxLocatorKind<'_>> {
-    match item.locator.segments.as_slice() {
-        [
-            LocatorSegment::ArchiveEntry { path },
-            LocatorSegment::SpreadsheetCell { row, col, .. },
-        ] if path.to_ascii_lowercase().starts_with("xl/")
+    let (base, utf8_span) = ads_reveal::strip_trailing_utf8_span(&item.locator.segments);
+    match (base, utf8_span) {
+        (
+            [
+                LocatorSegment::ArchiveEntry { path },
+                LocatorSegment::SpreadsheetCell { row, col, .. },
+            ],
+            _,
+        ) if path.to_ascii_lowercase().starts_with("xl/")
             && !path.to_ascii_lowercase().starts_with("xl/embeddings/") =>
         {
             Some(XlsxLocatorKind::WorksheetCell {
@@ -127,14 +131,24 @@ fn classify_xlsx_locator(item: &MaskItem) -> Option<XlsxLocatorKind<'_>> {
                 col: *col,
             })
         }
-        [
-            LocatorSegment::ArchiveEntry { path },
-            LocatorSegment::FileByteRange { start, end },
-        ] => classify_xlsx_aux_part(path).map(|_| XlsxLocatorKind::AuxByteRange {
+        (
+            [
+                LocatorSegment::ArchiveEntry { path },
+                LocatorSegment::FileByteRange { start, end },
+            ],
+            _,
+        ) => classify_xlsx_aux_part(path).map(|_| XlsxLocatorKind::AuxByteRange {
             part_path: path.as_str(),
             start: *start,
             end: *end,
         }),
+        ([LocatorSegment::ArchiveEntry { path }], Some((start, end))) => {
+            classify_xlsx_aux_part(path).map(|_| XlsxLocatorKind::AuxByteRange {
+                part_path: path.as_str(),
+                start,
+                end,
+            })
+        }
         _ => None,
     }
 }
@@ -185,6 +199,12 @@ impl FormatRewriter for XlsxFormatRewriter {
             .object_flags
             .contains(ObjectFlags::LOCATORS_TRUNCATED)
         {
+            if items
+                .iter()
+                .any(|i| ads_reveal::is_external_analyzer_locator(i.finding_flags, &i.locator))
+            {
+                return MaskOutcome::AbortedUnverifiable;
+            }
             return MaskOutcome::UnsupportedLocator;
         }
 

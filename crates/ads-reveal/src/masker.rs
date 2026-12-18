@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ads_mask::{MaskConfig, mask_str, mask_str_with_label};
-use ads_types::{Hmac256, Locator, ObjectFlags, SourceFingerprint};
+use ads_types::{FindingFlags, Hmac256, Locator, ObjectFlags, SourceFingerprint};
 use ads_validate::CustomValidator;
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
@@ -17,9 +17,9 @@ use zeroize::Zeroizing;
 use crate::key::{KeyLookup, LedgerMasterKey};
 use crate::verify::{
     DEFAULT_STREAMING_CHUNK_BYTES, DetectorCatalog, ResolvedCatalogRule, SpanVerifyStatus,
-    StreamTarget, TextCodec, WindowVerifyError, extract_flat_file_range, lookup_catalog_rule,
-    resolve_bytes_codec, resolve_file_codec, stream_find_matching_spans_with_codec,
-    verify_bytes_span_window, verify_file_span_window,
+    StreamTarget, TextCodec, WindowVerifyError, extract_flat_file_range,
+    is_external_analyzer_locator, lookup_catalog_rule, resolve_bytes_codec, resolve_file_codec,
+    stream_find_matching_spans_with_codec, verify_bytes_span_window, verify_file_span_window,
 };
 
 /// Default file size threshold in bytes above which [`TransactionalMasker::mask_batch`]
@@ -56,6 +56,8 @@ pub struct MaskItem {
     pub expected_value_hmac: Hmac256,
     /// Optional explicit mask configuration overriding `detector.mask_default`.
     pub mask_config: Option<MaskConfig>,
+    /// Finding flags recorded at scan time (e.g. [`FindingFlags::EXTERNAL_ANALYZER`]).
+    pub finding_flags: FindingFlags,
 }
 
 impl MaskItem {
@@ -73,6 +75,7 @@ impl MaskItem {
             key_id,
             expected_value_hmac,
             mask_config: None,
+            finding_flags: FindingFlags::EMPTY,
         }
     }
 
@@ -80,6 +83,13 @@ impl MaskItem {
     #[must_use]
     pub const fn with_mask_config(mut self, mask_config: MaskConfig) -> Self {
         self.mask_config = Some(mask_config);
+        self
+    }
+
+    /// Sets [`FindingFlags`] for this masking target.
+    #[must_use]
+    pub const fn with_finding_flags(mut self, finding_flags: FindingFlags) -> Self {
+        self.finding_flags = finding_flags;
         self
     }
 }
@@ -96,6 +106,8 @@ pub struct TruncatedMaskTarget {
     pub expected_value_hmac: Hmac256,
     /// Optional explicit mask configuration overriding `detector.mask_default`.
     pub mask_config: Option<MaskConfig>,
+    /// Finding flags recorded at scan time (e.g. [`FindingFlags::EXTERNAL_ANALYZER`]).
+    pub finding_flags: FindingFlags,
 }
 
 impl TruncatedMaskTarget {
@@ -111,6 +123,7 @@ impl TruncatedMaskTarget {
             key_id,
             expected_value_hmac,
             mask_config: None,
+            finding_flags: FindingFlags::EMPTY,
         }
     }
 
@@ -118,6 +131,13 @@ impl TruncatedMaskTarget {
     #[must_use]
     pub const fn with_mask_config(mut self, mask_config: MaskConfig) -> Self {
         self.mask_config = Some(mask_config);
+        self
+    }
+
+    /// Sets [`FindingFlags`] for this truncated target.
+    #[must_use]
+    pub const fn with_finding_flags(mut self, finding_flags: FindingFlags) -> Self {
+        self.finding_flags = finding_flags;
         self
     }
 }
@@ -242,6 +262,9 @@ pub enum MaskOutcome {
     AbortedSourceModified,
     /// A `CustomValidator` returned `Verdict::Unknown`; destructive masking aborted safely.
     AbortedUnverifiedPlugin,
+    /// An `EXTERNAL_ANALYZER` target lacked an exact verifiable span (or `LOCATORS_TRUNCATED` /
+    /// invalid UTF-8 offset); destructive masking aborted safely without modifying the file.
+    AbortedUnverifiable,
     /// Source file has `FILE_ATTRIBUTE_READONLY` set on Windows in `--in-place` mode.
     AbortedReadOnly,
     /// Target file remained locked across all `persist()` retries on Windows.
@@ -292,6 +315,7 @@ enum MaskAbort {
     AbortedMultiplyLinked,
     AbortedSourceModified,
     AbortedUnverifiedPlugin,
+    AbortedUnverifiable,
     AbortedReadOnly,
     AbortedEncodingUnmappable { encoding: String, mask_char: char },
     AbortedBackupExists { backup_path: PathBuf },
@@ -309,6 +333,7 @@ impl From<MaskAbort> for MaskOutcome {
             MaskAbort::AbortedMultiplyLinked => Self::AbortedMultiplyLinked,
             MaskAbort::AbortedSourceModified => Self::AbortedSourceModified,
             MaskAbort::AbortedUnverifiedPlugin => Self::AbortedUnverifiedPlugin,
+            MaskAbort::AbortedUnverifiable => Self::AbortedUnverifiable,
             MaskAbort::AbortedReadOnly => Self::AbortedReadOnly,
             MaskAbort::AbortedEncodingUnmappable {
                 encoding,
@@ -334,6 +359,7 @@ struct PreparedItem<'a> {
     master_key: LedgerMasterKey,
     expected_value_hmac: Hmac256,
     mask_config: MaskConfig,
+    is_external_analyzer: bool,
     start: u64,
     end: u64,
 }
@@ -906,13 +932,28 @@ fn collect_unique_truncated_targets(items: &[MaskItem]) -> Vec<TruncatedMaskTarg
                 && t.key_id == item.key_id
                 && t.expected_value_hmac == item.expected_value_hmac
         });
+        let is_ext = crate::verify::is_external_analyzer_locator(item.finding_flags, &item.locator);
+        let effective_flags = if is_ext {
+            item.finding_flags | FindingFlags::EXTERNAL_ANALYZER
+        } else {
+            item.finding_flags
+        };
         if !already_present {
             targets.push(TruncatedMaskTarget {
                 detector_key: item.detector_key.clone(),
                 key_id: item.key_id,
                 expected_value_hmac: item.expected_value_hmac,
                 mask_config: item.mask_config,
+                finding_flags: effective_flags,
             });
+        } else if is_ext
+            && let Some(existing) = targets.iter_mut().find(|t| {
+                t.detector_key == item.detector_key
+                    && t.key_id == item.key_id
+                    && t.expected_value_hmac == item.expected_value_hmac
+            })
+        {
+            existing.finding_flags |= FindingFlags::EXTERNAL_ANALYZER;
         }
     }
     targets
@@ -940,6 +981,7 @@ fn prepare_batch_items<'a>(
             master_key,
             expected_value_hmac: item.expected_value_hmac,
             mask_config: item.mask_config.unwrap_or_else(|| rule.mask_default()),
+            is_external_analyzer: is_external_analyzer_locator(item.finding_flags, &item.locator),
             start: raw_start,
             end: raw_end,
         });
@@ -1091,6 +1133,7 @@ fn verify_and_build_in_memory_replacements(
             item.end,
             codec,
             item.rule,
+            item.is_external_analyzer,
             custom_validator,
             &item.master_key,
             item.expected_value_hmac,
@@ -1100,6 +1143,9 @@ fn verify_and_build_in_memory_replacements(
             }
             Ok((_, SpanVerifyStatus::UnverifiedPluginError)) => {
                 saw_unverified_plugin = true;
+            }
+            Ok((_, SpanVerifyStatus::Unverifiable)) => {
+                return Err(MaskAbort::AbortedUnverifiable);
             }
             Ok((
                 _,
@@ -1154,6 +1200,7 @@ fn verify_and_build_streaming_replacements(
             item.end,
             codec,
             item.rule,
+            item.is_external_analyzer,
             custom_validator,
             &item.master_key,
             item.expected_value_hmac,
@@ -1163,6 +1210,9 @@ fn verify_and_build_streaming_replacements(
             }
             Ok((_, SpanVerifyStatus::UnverifiedPluginError)) => {
                 saw_unverified_plugin = true;
+            }
+            Ok((_, SpanVerifyStatus::Unverifiable)) => {
+                return Err(MaskAbort::AbortedUnverifiable);
             }
             Ok((
                 _,
@@ -1204,6 +1254,9 @@ fn resolve_truncated_targets<'a>(
 ) -> Result<Vec<ResolvedTruncatedTarget<'a>>, MaskAbort> {
     let mut resolved = Vec::with_capacity(targets.len());
     for t in targets {
+        if t.finding_flags.contains(FindingFlags::EXTERNAL_ANALYZER) {
+            return Err(MaskAbort::AbortedUnverifiable);
+        }
         let Some(rule) = lookup_catalog_rule(catalog, &t.detector_key) else {
             return Err(MaskAbort::DetectorNotFound);
         };

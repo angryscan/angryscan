@@ -28,6 +28,9 @@ pub enum RevealExportStatus {
     KeyUnavailable,
     /// I/O failure occurred while reading the source file.
     IoError,
+    /// External-analyzer finding cannot be verified offline (missing exact span, `LOCATORS_TRUNCATED`,
+    /// out-of-bounds offset, or invalid UTF-8 boundary).
+    Unverifiable,
     /// Reveal was not requested for this export.
     NotRequested,
 }
@@ -44,6 +47,7 @@ impl fmt::Display for RevealExportStatus {
             Self::UnsupportedDetector => "unsupported_detector",
             Self::KeyUnavailable => "key_unavailable",
             Self::IoError => "io_error",
+            Self::Unverifiable => "unverifiable",
             Self::NotRequested => "not_requested",
         };
         f.write_str(label)

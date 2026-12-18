@@ -852,7 +852,8 @@ fn build_mask_items_with_filters(
             detector_key,
             meta.key_id,
             finding.value_hmac,
-        );
+        )
+        .with_finding_flags(finding.flags);
         let effective_cfg =
             resolve_effective_mask_config(mask_config, mask_char_override, plan, detector_key);
         if let Some(cfg) = effective_cfg {

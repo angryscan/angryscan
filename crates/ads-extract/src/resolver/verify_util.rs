@@ -10,11 +10,12 @@ use ads_engine_rust::{
 use ads_pack::Detector;
 use ads_pattern::{BoundaryRule, BoundarySpec};
 use ads_reveal::{
-    DetectorCatalog, KeyLookup, LedgerMasterKey, ResolveLocatorRequest, ResolveOutcome,
-    ResolvedContextMeta, ResolvedLocatorSpan, SpanVerifyStatus, UserRegexSpec, UserSigBoundary,
-    UserSignatureSpec, verify_live_span,
+    DetectorCatalog, EXTERNAL_ANALYZER_MAX_SPAN_BYTES, KeyLookup, LedgerMasterKey,
+    ResolveLocatorRequest, ResolveOutcome, ResolvedContextMeta, ResolvedLocatorSpan,
+    SpanVerifyStatus, UserRegexSpec, UserSigBoundary, UserSignatureSpec,
+    is_external_analyzer_locator, verify_live_span_with_flags,
 };
-use ads_types::{Hmac256, NORMALIZER_VERSION_V1};
+use ads_types::{FindingFlags, Hmac256, NORMALIZER_VERSION_V1};
 use ads_validate::{CustomValidator, DictionaryProvider, InMemoryDictionaryProvider};
 use encoding_rs::{Encoding, KOI8_R, UTF_8, UTF_16BE, UTF_16LE, WINDOWS_1251, WINDOWS_1252};
 use zeroize::Zeroizing;
@@ -39,6 +40,14 @@ pub(crate) enum CatalogRule<'a> {
 }
 
 impl<'a> CatalogRule<'a> {
+    pub(crate) fn effective_max_match_bytes(self, is_external_analyzer: bool) -> usize {
+        if is_external_analyzer {
+            EXTERNAL_ANALYZER_MAX_SPAN_BYTES
+        } else {
+            self.max_match_bytes()
+        }
+    }
+
     pub(crate) fn max_match_bytes(self) -> usize {
         match self {
             Self::Detector { detector, .. } => detector
@@ -214,32 +223,41 @@ pub(crate) fn verify_utf8_span_window(
     is_at_start: bool,
     is_at_end: bool,
     rule: CatalogRule<'_>,
+    is_external_analyzer: bool,
     custom_validator: Option<&dyn CustomValidator>,
     master_key: &LedgerMasterKey,
     expected_value_hmac: Hmac256,
 ) -> Result<SpanVerifyStatus, Box<ResolveOutcome>> {
+    let invalid_status = if is_external_analyzer {
+        SpanVerifyStatus::Unverifiable
+    } else {
+        SpanVerifyStatus::NotAMatch
+    };
     if span.start > span.end
         || span.end > text.len()
         || !text.is_char_boundary(span.start)
         || !text.is_char_boundary(span.end)
     {
-        return Ok(SpanVerifyStatus::NotAMatch);
+        return Ok(invalid_status);
     }
+
+    let flags = if is_external_analyzer {
+        FindingFlags::EXTERNAL_ANALYZER
+    } else {
+        FindingFlags::EMPTY
+    };
 
     match rule {
         CatalogRule::Detector {
             detector,
             dictionaries,
         } => {
-            // `ads_reveal::verify_live_span` sets `at_file_start = true` and `at_file_end = true`,
-            // which only affects boundary checks when `span.start == 0` or `span.end == text.len()`.
-            // If our caller could not supply left/right padding at a non-BOF/non-EOF edge, pad
-            // with a non-boundary-breaking sentinel only if needed; normally callers include padding.
             if (is_at_start || span.start > 0) && (is_at_end || span.end < text.len()) {
-                verify_live_span(
+                verify_live_span_with_flags(
                     text.as_bytes(),
                     span,
                     detector,
+                    flags,
                     dictionaries,
                     custom_validator,
                     master_key,
@@ -257,10 +275,11 @@ pub(crate) fn verify_utf8_span_window(
                 if !is_at_end && span.end == text.len() {
                     adjusted.push(' ');
                 }
-                verify_live_span(
+                verify_live_span_with_flags(
                     adjusted.as_bytes(),
                     (span.start + shift)..(span.end + shift),
                     detector,
+                    flags,
                     dictionaries,
                     custom_validator,
                     master_key,
@@ -363,6 +382,7 @@ pub(crate) fn search_and_verify_in_text(
             true,
             true,
             rule,
+            false,
             custom_validator,
             master_key,
             expected_value_hmac,
@@ -372,11 +392,19 @@ pub(crate) fn search_and_verify_in_text(
                 let matched = Zeroizing::new(String::from(&text[span.clone()]));
                 return Ok((span, matched, status));
             }
-            SpanVerifyStatus::ValueChanged => {
+            SpanVerifyStatus::Unverifiable => {
                 best_mismatch = Some((span, status));
             }
+            SpanVerifyStatus::ValueChanged => {
+                if !matches!(best_mismatch, Some((_, SpanVerifyStatus::Unverifiable))) {
+                    best_mismatch = Some((span, status));
+                }
+            }
             SpanVerifyStatus::BoundaryBroken => {
-                if !matches!(best_mismatch, Some((_, SpanVerifyStatus::ValueChanged))) {
+                if !matches!(
+                    best_mismatch,
+                    Some((_, SpanVerifyStatus::Unverifiable | SpanVerifyStatus::ValueChanged))
+                ) {
                     best_mismatch = Some((span, status));
                 }
             }
@@ -404,6 +432,18 @@ pub(crate) fn resolve_text_from_cell_or_node(
     master_key: &LedgerMasterKey,
     meta: ResolvedContextMeta,
 ) -> ResolveOutcome {
+    if is_external_analyzer_locator(req.finding_flags, req.locator) {
+        return ResolveOutcome::Resolved(ResolvedLocatorSpan {
+            matched_value: Zeroizing::new(String::new()),
+            status: SpanVerifyStatus::Unverifiable,
+            context_window: Zeroizing::new(String::new()),
+            match_range_in_window: 0..0,
+            leaf_window_byte_offset: 0,
+            leaf_coordinates_non_utf8: false,
+            metadata: meta,
+        });
+    }
+
     let (span, matched_value, status) = match search_and_verify_in_text(
         text,
         is_cell,
@@ -417,12 +457,14 @@ pub(crate) fn resolve_text_from_cell_or_node(
     };
 
     let radius = req.context_radius_chars.min(MAX_CONTEXT_RADIUS_CHARS);
-    let (context_window, match_range_in_window) =
+    let (context_window, match_range_in_window, leaf_window_byte_offset) =
         if span.start < span.end || !matched_value.is_empty() {
-            build_context_window(text, span, radius)
+            let (win, range) = build_context_window(text, span.clone(), radius);
+            let off = u64::try_from(span.start.saturating_sub(range.start)).unwrap_or(0);
+            (win, range, off)
         } else {
             let truncated = head_chars(text, radius.saturating_mul(2).max(128));
-            (Zeroizing::new(String::from(truncated)), 0..0)
+            (Zeroizing::new(String::from(truncated)), 0..0, 0)
         };
 
     ResolveOutcome::Resolved(ResolvedLocatorSpan {
@@ -430,6 +472,8 @@ pub(crate) fn resolve_text_from_cell_or_node(
         status,
         context_window,
         match_range_in_window,
+        leaf_window_byte_offset,
+        leaf_coordinates_non_utf8: false,
         metadata: meta,
     })
 }
@@ -443,15 +487,23 @@ pub(crate) fn verify_leaf_text_with_optional_range(
     master_key: &LedgerMasterKey,
     meta: ResolvedContextMeta,
 ) -> ResolveOutcome {
+    let is_ext = is_external_analyzer_locator(req.finding_flags, req.locator);
+    let invalid_status = if is_ext {
+        SpanVerifyStatus::Unverifiable
+    } else {
+        SpanVerifyStatus::NotAMatch
+    };
     if let Some((raw_start, raw_end)) = byte_range {
         let len_u64 = text.len() as u64;
-        let max_match = rule.max_match_bytes() as u64;
+        let max_match = rule.effective_max_match_bytes(is_ext) as u64;
         if raw_start > raw_end || raw_end > len_u64 || (raw_end - raw_start) > max_match {
             return ResolveOutcome::Resolved(ResolvedLocatorSpan {
                 matched_value: Zeroizing::new(String::new()),
-                status: SpanVerifyStatus::NotAMatch,
+                status: invalid_status,
                 context_window: Zeroizing::new(String::new()),
                 match_range_in_window: 0..0,
+                leaf_window_byte_offset: 0,
+                leaf_coordinates_non_utf8: false,
                 metadata: meta,
             });
         }
@@ -460,9 +512,11 @@ pub(crate) fn verify_leaf_text_with_optional_range(
         if !text.is_char_boundary(s) || !text.is_char_boundary(e) {
             return ResolveOutcome::Resolved(ResolvedLocatorSpan {
                 matched_value: Zeroizing::new(String::new()),
-                status: SpanVerifyStatus::NotAMatch,
+                status: invalid_status,
                 context_window: Zeroizing::new(String::new()),
                 match_range_in_window: 0..0,
+                leaf_window_byte_offset: 0,
+                leaf_coordinates_non_utf8: false,
                 metadata: meta,
             });
         }
@@ -472,6 +526,7 @@ pub(crate) fn verify_leaf_text_with_optional_range(
             true,
             true,
             rule,
+            is_ext,
             req.custom_validator,
             master_key,
             req.expected_value_hmac,
@@ -482,11 +537,15 @@ pub(crate) fn verify_leaf_text_with_optional_range(
         let matched_value = Zeroizing::new(String::from(&text[s..e]));
         let radius = req.context_radius_chars.min(MAX_CONTEXT_RADIUS_CHARS);
         let (context_window, match_range_in_window) = build_context_window(text, s..e, radius);
+        let leaf_window_byte_offset =
+            u64::try_from(s.saturating_sub(match_range_in_window.start)).unwrap_or(0);
         return ResolveOutcome::Resolved(ResolvedLocatorSpan {
             matched_value,
             status,
             context_window,
             match_range_in_window,
+            leaf_window_byte_offset,
+            leaf_coordinates_non_utf8: false,
             metadata: meta,
         });
     }
@@ -670,18 +729,24 @@ pub(crate) fn verify_raw_slice_in_window(
     raw_end: u64,
     encoding: TextEncoding,
     rule: CatalogRule<'_>,
+    is_external_analyzer: bool,
     custom_validator: Option<&dyn CustomValidator>,
     master_key: &LedgerMasterKey,
     expected_value_hmac: Hmac256,
 ) -> Result<(Zeroizing<String>, SpanVerifyStatus), Box<ResolveOutcome>> {
+    let invalid_status = if is_external_analyzer {
+        SpanVerifyStatus::Unverifiable
+    } else {
+        SpanVerifyStatus::NotAMatch
+    };
     let Ok(rel_start) = usize::try_from(raw_start.saturating_sub(win_start)) else {
-        return Ok((Zeroizing::new(String::new()), SpanVerifyStatus::NotAMatch));
+        return Ok((Zeroizing::new(String::new()), invalid_status));
     };
     let Ok(rel_end) = usize::try_from(raw_end.saturating_sub(win_start)) else {
-        return Ok((Zeroizing::new(String::new()), SpanVerifyStatus::NotAMatch));
+        return Ok((Zeroizing::new(String::new()), invalid_status));
     };
     if raw_start < win_start || rel_start > rel_end || rel_end > win_bytes.len() {
-        return Ok((Zeroizing::new(String::new()), SpanVerifyStatus::NotAMatch));
+        return Ok((Zeroizing::new(String::new()), invalid_status));
     }
 
     let min_start = u64::try_from(bom_len).unwrap_or(0);
@@ -698,6 +763,12 @@ pub(crate) fn verify_raw_slice_in_window(
         encoding,
     );
     let span_bytes = &win_bytes[rel_start..rel_end];
+    if is_external_analyzer
+        && encoding == TextEncoding::Utf8
+        && std::str::from_utf8(span_bytes).is_err()
+    {
+        return Ok((Zeroizing::new(String::new()), SpanVerifyStatus::Unverifiable));
+    }
 
     let prefix_str = Zeroizing::new(decode_without_bom(encoding, prefix_bytes));
     let span_str = Zeroizing::new(decode_without_bom(encoding, span_bytes));
@@ -718,6 +789,7 @@ pub(crate) fn verify_raw_slice_in_window(
         is_at_start,
         is_at_end,
         rule,
+        is_external_analyzer,
         custom_validator,
         master_key,
         expected_value_hmac,
@@ -794,6 +866,7 @@ fn detect_source_encoding(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn resolve_flat_range_from_source(
     source: &dyn RandomAccessSource,
     raw_start: u64,
@@ -810,7 +883,13 @@ pub(crate) fn resolve_flat_range_from_source(
             Err(outcome) => return *outcome,
         };
 
-    let max_match = rule.max_match_bytes();
+    let is_ext = is_external_analyzer_locator(req.finding_flags, req.locator);
+    let invalid_status = if is_ext {
+        SpanVerifyStatus::Unverifiable
+    } else {
+        SpanVerifyStatus::NotAMatch
+    };
+    let max_match = rule.effective_max_match_bytes(is_ext);
     let max_raw_span = if encoding.is_utf16() {
         max_match.saturating_mul(2)
     } else {
@@ -820,9 +899,11 @@ pub(crate) fn resolve_flat_range_from_source(
     if raw_start > raw_end || raw_end > total_len || (raw_end - raw_start) > max_raw_span as u64 {
         return ResolveOutcome::Resolved(ResolvedLocatorSpan {
             matched_value: Zeroizing::new(String::new()),
-            status: SpanVerifyStatus::NotAMatch,
+            status: invalid_status,
             context_window: Zeroizing::new(String::new()),
             match_range_in_window: 0..0,
+            leaf_window_byte_offset: 0,
+            leaf_coordinates_non_utf8: encoding != TextEncoding::Utf8,
             metadata: meta,
         });
     }
@@ -872,6 +953,7 @@ pub(crate) fn resolve_flat_range_from_source(
         raw_end,
         encoding,
         rule,
+        is_ext,
         req.custom_validator,
         master_key,
         req.expected_value_hmac,
@@ -901,12 +983,16 @@ pub(crate) fn resolve_flat_range_from_source(
     let suffix_str = Zeroizing::new(decode_without_bom(encoding, suffix_bytes));
     let (context_window, match_range_in_window) =
         build_prefixed_context_window(&prefix_str, &matched_value, &suffix_str, radius);
+    let leaf_window_byte_offset =
+        raw_start.saturating_sub(u64::try_from(match_range_in_window.start).unwrap_or(0));
 
     ResolveOutcome::Resolved(ResolvedLocatorSpan {
         matched_value,
         status,
         context_window,
         match_range_in_window,
+        leaf_window_byte_offset,
+        leaf_coordinates_non_utf8: encoding != TextEncoding::Utf8,
         metadata: meta,
     })
 }

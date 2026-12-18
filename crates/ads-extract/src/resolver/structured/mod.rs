@@ -22,7 +22,7 @@ use crate::text::{DetectedSample, TextEncoding, detect_text_encoding, incomplete
 
 use super::verify_util::{
     CatalogRule, MAX_CONTEXT_RADIUS_CHARS, build_context_window, head_chars, parse_encoding_label,
-    search_and_verify_in_text,
+    search_and_verify_in_text, verify_leaf_text_with_optional_range,
 };
 
 pub(crate) use html::{resolve_html_file_range_from_source, resolve_html_structured_from_source};
@@ -284,13 +284,15 @@ pub(super) struct BestCandidate {
     pub(super) status: SpanVerifyStatus,
     pub(super) context_window: Zeroizing<String>,
     pub(super) match_range_in_window: std::ops::Range<usize>,
+    pub(super) leaf_window_byte_offset: u64,
 }
 
 impl BestCandidate {
     pub(super) fn rank(status: SpanVerifyStatus) -> u8 {
         match status {
-            SpanVerifyStatus::Verified => 4,
-            SpanVerifyStatus::UnverifiedPluginError => 3,
+            SpanVerifyStatus::Verified => 5,
+            SpanVerifyStatus::UnverifiedPluginError => 4,
+            SpanVerifyStatus::Unverifiable => 3,
             SpanVerifyStatus::ValueChanged => 2,
             SpanVerifyStatus::BoundaryBroken => 1,
             SpanVerifyStatus::NotAMatch => 0,
@@ -305,6 +307,40 @@ impl BestCandidate {
         rule: CatalogRule<'_>,
         master_key: &LedgerMasterKey,
     ) -> Result<bool, Box<ResolveOutcome>> {
+        let (_, utf8_span) = ads_reveal::strip_trailing_utf8_span(&req.locator.segments);
+        if utf8_span.is_some()
+            || ads_reveal::is_external_analyzer_locator(req.finding_flags, req.locator)
+        {
+            match verify_leaf_text_with_optional_range(
+                text,
+                utf8_span,
+                is_cell,
+                req,
+                rule,
+                master_key,
+                ResolvedContextMeta::default(),
+            ) {
+                ResolveOutcome::Resolved(span) => {
+                    if Self::rank(span.status) > Self::rank(self.status)
+                        || (Self::rank(span.status) == Self::rank(self.status)
+                            && self.context_window.is_empty()
+                            && !span.context_window.is_empty())
+                    {
+                        self.matched_value = span.matched_value;
+                        self.status = span.status;
+                        self.context_window = span.context_window;
+                        self.match_range_in_window = span.match_range_in_window;
+                        self.leaf_window_byte_offset = span.leaf_window_byte_offset;
+                    }
+                    return Ok(matches!(
+                        self.status,
+                        SpanVerifyStatus::Verified | SpanVerifyStatus::UnverifiedPluginError
+                    ));
+                }
+                other => return Err(Box::new(other)),
+            }
+        }
+
         let (span, matched, status) = search_and_verify_in_text(
             text,
             is_cell,
@@ -314,17 +350,20 @@ impl BestCandidate {
             req.expected_value_hmac,
         )?;
         let radius = req.context_radius_chars.min(MAX_CONTEXT_RADIUS_CHARS);
-        let (win, range) = if span.start < span.end || !matched.is_empty() {
-            build_context_window(text, span, radius)
+        let (win, range, leaf_off) = if span.start < span.end || !matched.is_empty() {
+            let (win, range) = build_context_window(text, span.clone(), radius);
+            let off = u64::try_from(span.start.saturating_sub(range.start)).unwrap_or(0);
+            (win, range, off)
         } else {
             let truncated = head_chars(text, radius.saturating_mul(2).max(128));
-            (Zeroizing::new(String::from(truncated)), 0..0)
+            (Zeroizing::new(String::from(truncated)), 0..0, 0)
         };
         if Self::rank(status) > Self::rank(self.status) || self.context_window.is_empty() {
             self.matched_value = matched;
             self.status = status;
             self.context_window = win;
             self.match_range_in_window = range;
+            self.leaf_window_byte_offset = leaf_off;
         }
         Ok(matches!(
             status,
@@ -338,6 +377,7 @@ impl BestCandidate {
             status: SpanVerifyStatus::NotAMatch,
             context_window: Zeroizing::new(String::new()),
             match_range_in_window: 0..0,
+            leaf_window_byte_offset: 0,
         }
     }
 
@@ -347,6 +387,8 @@ impl BestCandidate {
             status: self.status,
             context_window: self.context_window,
             match_range_in_window: self.match_range_in_window,
+            leaf_window_byte_offset: self.leaf_window_byte_offset,
+            leaf_coordinates_non_utf8: false,
             metadata: meta,
         })
     }
@@ -465,5 +507,67 @@ mod tests {
         assert_eq!(best.status, SpanVerifyStatus::NotAMatch);
         assert_eq!(best.match_range_in_window, 0..0);
         assert_eq!(best.context_window.chars().count(), 128);
+    }
+
+    #[test]
+    fn best_candidate_rank_orders_unverifiable_between_plugin_error_and_value_changed() {
+        assert!(
+            BestCandidate::rank(SpanVerifyStatus::Verified)
+                > BestCandidate::rank(SpanVerifyStatus::UnverifiedPluginError)
+        );
+        assert!(
+            BestCandidate::rank(SpanVerifyStatus::UnverifiedPluginError)
+                > BestCandidate::rank(SpanVerifyStatus::Unverifiable)
+        );
+        assert!(
+            BestCandidate::rank(SpanVerifyStatus::Unverifiable)
+                > BestCandidate::rank(SpanVerifyStatus::ValueChanged)
+        );
+        assert!(
+            BestCandidate::rank(SpanVerifyStatus::ValueChanged)
+                > BestCandidate::rank(SpanVerifyStatus::BoundaryBroken)
+        );
+        assert!(
+            BestCandidate::rank(SpanVerifyStatus::BoundaryBroken)
+                > BestCandidate::rank(SpanVerifyStatus::NotAMatch)
+        );
+
+        // Unverifiable (empty context_window) must not be overwritten by lower-ranked NotAMatch
+        // even when the second node produces a non-empty context_window.
+        let mut best = BestCandidate::empty();
+        best.status = SpanVerifyStatus::Unverifiable;
+        let loc = Locator::new(
+            "file:///test.json",
+            vec![
+                ads_types::LocatorSegment::JsonPath {
+                    path: String::from("$.items[*]"),
+                },
+                ads_types::LocatorSegment::Utf8Span { start: 0, end: 5 },
+            ],
+        );
+        let master_key = LedgerMasterKey::from_bytes([0x11; 32]);
+        let req = ResolveLocatorRequest::new(
+            Path::new("test.json"),
+            &loc,
+            "user.sig.nonmatch",
+            *master_key.key_id(),
+            Hmac256([0u8; 32]),
+        );
+        let sig = UserSignatureSpec {
+            key: String::from("user.sig.nonmatch"),
+            literal: String::from("needle"),
+            case_insensitive: false,
+            boundary_mode: UserSigBoundary::WholeWord,
+            mask_default: MaskConfig::redact('*'),
+        };
+        best.update_from_text(
+            "unrelated text",
+            true,
+            &req,
+            CatalogRule::UserSignature(&sig),
+            &master_key,
+        )
+        .unwrap();
+        assert_eq!(best.status, SpanVerifyStatus::Unverifiable);
     }
 }

@@ -127,6 +127,8 @@ pub(crate) fn resolve_jsonl_from_source(
         best.status,
         SpanVerifyStatus::Verified | SpanVerifyStatus::UnverifiedPluginError
     ) && !best.matched_value.is_empty()
+        && !req.restrict_context_to_leaf
+        && !ads_reveal::is_external_analyzer_locator(req.finding_flags, req.locator)
     {
         let needle = best.matched_value.as_str();
         if let Some(first) = line_str.find(needle)

@@ -181,7 +181,7 @@ pub fn execute_reveal(global: &GlobalArgs, args: &RevealArgs) -> CmdResult {
 
     let view = workspace.scan_view();
     let reveal_svc = workspace.reveal_service();
-    let (object_id, summary) = resolve_target_object(
+    let (object_id, _summary) = resolve_target_object(
         &view,
         &args.scan,
         args.object,
@@ -211,37 +211,17 @@ pub fn execute_reveal(global: &GlobalArgs, args: &RevealArgs) -> CmdResult {
     let mut entries = Vec::with_capacity(targets.len());
     let mut had_failure = false;
 
-    if targets.len() > 1 {
-        let overview = view
-            .show_scan(&args.scan)
+    if !targets.is_empty() {
+        let target_records: Vec<&FindingRecord> = targets.iter().map(|&(_, f)| f).collect();
+        let outcomes = reveal_svc
+            .reveal_findings_in_scan(&args.scan, object_id, &target_records, &options)
             .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
-
-        for (idx, finding) in targets {
-            let outcome = if finding.detector_key.is_empty() {
-                reveal_svc.reveal_finding_in_scan(&args.scan, object_id, finding, &options)
-            } else {
-                reveal_svc.reveal_finding_for_source(
-                    &summary.uri,
-                    finding,
-                    overview.meta.key_id,
-                    summary.encoding.clone(),
-                    &options,
-                )
-            }
-            .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
+        for ((idx, finding), outcome) in targets.into_iter().zip(outcomes) {
             if !matches!(outcome, RevealContextOutcome::Revealed { .. }) {
                 had_failure = true;
             }
             entries.push((idx, finding, outcome));
         }
-    } else if let Some((idx, finding)) = targets.into_iter().next() {
-        let outcome = reveal_svc
-            .reveal_finding_in_scan(&args.scan, object_id, finding, &options)
-            .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
-        if !matches!(outcome, RevealContextOutcome::Revealed { .. }) {
-            had_failure = true;
-        }
-        entries.push((idx, finding, outcome));
     }
 
     if global.json {
@@ -602,6 +582,7 @@ const fn verify_status_label(status: SpanVerifyStatus) -> &'static str {
         SpanVerifyStatus::ValueChanged => "value_changed",
         SpanVerifyStatus::BoundaryBroken => "boundary_broken",
         SpanVerifyStatus::UnverifiedPluginError => "unverified_plugin_error",
+        SpanVerifyStatus::Unverifiable => "unverifiable",
     }
 }
 

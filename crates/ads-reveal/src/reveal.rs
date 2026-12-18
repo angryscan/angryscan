@@ -6,7 +6,7 @@ use std::fs::{self, File};
 use std::io::{Seek, SeekFrom};
 use std::path::Path;
 
-use ads_types::{Hmac256, Locator, ObjectFlags};
+use ads_types::{FindingFlags, Hmac256, Locator, ObjectFlags};
 use ads_validate::CustomValidator;
 use zeroize::Zeroizing;
 
@@ -17,8 +17,8 @@ use crate::source_provider::{
 };
 use crate::verify::{
     DEFAULT_STREAMING_CHUNK_BYTES, DetectorCatalog, ResolvedCatalogRule, SpanVerifyStatus,
-    StreamTarget, WindowVerifyError, extract_flat_file_range, lookup_catalog_rule,
-    resolve_bytes_codec, resolve_file_codec, resolve_slice_codec,
+    StreamTarget, WindowVerifyError, extract_flat_file_range, is_external_analyzer_locator,
+    lookup_catalog_rule, resolve_bytes_codec, resolve_file_codec, resolve_slice_codec,
     stream_find_matching_spans_with_codec, verify_file_span_window, verify_slice_span_window,
 };
 
@@ -282,6 +282,7 @@ impl OnDemandReveal {
             raw_end,
             codec,
             rule,
+            is_external_analyzer_locator(FindingFlags::EMPTY, request.locator),
             options.custom_validator,
             &master_key,
             request.expected_value_hmac,
@@ -485,6 +486,7 @@ fn verify_locator_from_provider(
         raw_end,
         codec,
         rule,
+        is_external_analyzer_locator(FindingFlags::EMPTY, locator),
         custom_validator,
         master_key,
         expected_value_hmac,
@@ -775,6 +777,7 @@ fn reveal_direct_locators(
             raw_end,
             codec,
             rule,
+            is_external_analyzer_locator(FindingFlags::EMPTY, loc),
             custom_validator,
             master_key,
             request.expected_value_hmac,

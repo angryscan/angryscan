@@ -6,7 +6,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::Path;
 
-use ads_types::{Hmac256, Locator};
+use ads_types::{FindingFlags, Hmac256, Locator};
 use ads_validate::CustomValidator;
 use zeroize::Zeroizing;
 
@@ -16,9 +16,9 @@ use crate::source_provider::{
     is_non_file_uri, parse_file_uri_to_path, resolve_span_bounds_in_slice,
 };
 use crate::verify::{
-    DetectorCatalog, SpanVerifyStatus, TextCodec, WindowVerifyError, extract_flat_file_range,
-    lookup_catalog_rule, resolve_file_codec, resolve_slice_codec, rule_max_match_bytes,
-    verify_file_span_window, verify_slice_span_window,
+    DetectorCatalog, SpanVerifyStatus, TextCodec, WindowVerifyError, effective_max_match_bytes,
+    extract_flat_file_range, is_external_analyzer_locator, lookup_catalog_rule, resolve_file_codec,
+    resolve_slice_codec, verify_file_span_window, verify_slice_span_window,
 };
 
 /// Default context window radius in Unicode scalar values (`64` characters on each side).
@@ -41,6 +41,8 @@ pub struct ResolveLocatorRequest<'a> {
     pub key_id: [u8; 32],
     /// Expected injective `value_hmac` recorded at scan time.
     pub expected_value_hmac: Hmac256,
+    /// Finding flags recorded at scan time (e.g. [`FindingFlags::EXTERNAL_ANALYZER`]).
+    pub finding_flags: FindingFlags,
     /// Optional explicit text encoding label (`None` auto-detects BOM or defaults to UTF-8).
     pub encoding: Option<String>,
     /// Requested context radius in characters around the matched span.
@@ -49,6 +51,10 @@ pub struct ResolveLocatorRequest<'a> {
     pub custom_validator: Option<&'a dyn CustomValidator>,
     /// Optional URI-agnostic [`SourceLocatorProvider`] for non-`file://` sources.
     pub source_provider: Option<&'a dyn SourceLocatorProvider>,
+    /// When `true`, format resolvers MUST NOT expand `context_window` beyond the leaf segment
+    /// text (e.g. adjacent CSV columns or surrounding raw JSONL fields) so `leaf_window_byte_offset`
+    /// remains aligned with leaf-scoped sibling ML findings.
+    pub restrict_context_to_leaf: bool,
 }
 
 impl<'a> ResolveLocatorRequest<'a> {
@@ -68,10 +74,12 @@ impl<'a> ResolveLocatorRequest<'a> {
             detector_key,
             key_id,
             expected_value_hmac,
+            finding_flags: FindingFlags::EMPTY,
             encoding: None,
             context_radius_chars: DEFAULT_CONTEXT_RADIUS_CHARS,
             custom_validator: None,
             source_provider: None,
+            restrict_context_to_leaf: false,
         }
     }
 }
@@ -84,10 +92,12 @@ impl fmt::Debug for ResolveLocatorRequest<'_> {
             .field("locator", &self.locator)
             .field("detector_key", &self.detector_key)
             .field("key_id", &hex::encode(self.key_id))
+            .field("finding_flags", &self.finding_flags)
             .field("encoding", &self.encoding)
             .field("context_radius_chars", &self.context_radius_chars)
             .field("has_custom_validator", &self.custom_validator.is_some())
             .field("has_source_provider", &self.source_provider.is_some())
+            .field("restrict_context_to_leaf", &self.restrict_context_to_leaf)
             .finish()
     }
 }
@@ -132,6 +142,11 @@ pub struct ResolvedLocatorSpan {
     pub context_window: Zeroizing<String>,
     /// Valid UTF-8 byte range of `matched_value` inside `context_window`.
     pub match_range_in_window: Range<usize>,
+    /// Byte offset of `context_window[0]` within the canonical UTF-8 text of the leaf segment.
+    pub leaf_window_byte_offset: u64,
+    /// `true` when raw source offsets (e.g. `CP1251`, `KOI8-R`, `UTF-16`) do not share the
+    /// UTF-8 coordinate space of `context_window`, so sibling ML projection must fail-closed.
+    pub leaf_coordinates_non_utf8: bool,
     /// Structural format metadata, if available.
     pub metadata: ResolvedContextMeta,
 }
@@ -143,6 +158,8 @@ impl fmt::Debug for ResolvedLocatorSpan {
             .field("status", &self.status)
             .field("context_window", &"[REDACTED]")
             .field("match_range_in_window", &self.match_range_in_window)
+            .field("leaf_window_byte_offset", &self.leaf_window_byte_offset)
+            .field("leaf_coordinates_non_utf8", &self.leaf_coordinates_non_utf8)
             .field("metadata", &self.metadata)
             .finish()
     }
@@ -269,6 +286,7 @@ fn resolve_local_file_span(
         Err(e) => return ResolveOutcome::IoError(e.to_string()),
     };
 
+    let is_ext = is_external_analyzer_locator(req.finding_flags, req.locator);
     let (matched_value, status) = match verify_file_span_window(
         &mut file,
         file_len,
@@ -276,6 +294,7 @@ fn resolve_local_file_span(
         raw_end,
         codec,
         rule,
+        is_ext,
         req.custom_validator,
         master_key,
         req.expected_value_hmac,
@@ -287,7 +306,7 @@ fn resolve_local_file_span(
         Err(WindowVerifyError::Io(e)) => return ResolveOutcome::IoError(e.to_string()),
     };
 
-    let max_match_bytes = match rule_max_match_bytes(rule) {
+    let max_match_bytes = match effective_max_match_bytes(rule, is_ext) {
         Ok(n) => n,
         Err(WindowVerifyError::UnsupportedDetector) => {
             return ResolveOutcome::UnsupportedDetector;
@@ -309,6 +328,8 @@ fn resolve_local_file_span(
             status,
             context_window: Zeroizing::new(String::new()),
             match_range_in_window: 0..0,
+            leaf_window_byte_offset: 0,
+            leaf_coordinates_non_utf8: !matches!(codec, TextCodec::Utf8),
             metadata: ResolvedContextMeta::default(),
         });
     }
@@ -326,12 +347,17 @@ fn resolve_local_file_span(
         Ok(res) => res,
         Err(e) => return ResolveOutcome::IoError(e.to_string()),
     };
+    let leaf_coordinates_non_utf8 = !matches!(codec, TextCodec::Utf8);
+    let leaf_window_byte_offset =
+        raw_start.saturating_sub(u64::try_from(match_range_in_window.start).unwrap_or(0));
 
     ResolveOutcome::Resolved(ResolvedLocatorSpan {
         matched_value,
         status,
         context_window,
         match_range_in_window,
+        leaf_window_byte_offset,
+        leaf_coordinates_non_utf8,
         metadata: ResolvedContextMeta::default(),
     })
 }
@@ -339,6 +365,7 @@ fn resolve_local_file_span(
 /// Resolves, verifies, and extracts a context window for `req` against `uri` via
 /// [`SourceLocatorProvider`].
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn resolve_with_source_provider(
     provider: Option<&dyn SourceLocatorProvider>,
     uri: &str,
@@ -371,9 +398,23 @@ pub fn resolve_with_source_provider(
         Err(SourceProviderError::Io(msg)) => return ResolveOutcome::IoError(msg),
     };
 
+    let is_ext = is_external_analyzer_locator(req.finding_flags, req.locator);
     let Some((raw_start, raw_end)) = resolve_span_bounds_in_slice(req.locator, &slice) else {
         return ResolveOutcome::UnsupportedLocator;
     };
+
+    if is_ext && !crate::source_provider::has_explicit_slice_span(req.locator, &slice) {
+        enrich_metadata_from_locator(&mut slice.metadata, req.locator);
+        return ResolveOutcome::Resolved(ResolvedLocatorSpan {
+            matched_value: Zeroizing::new(String::new()),
+            status: SpanVerifyStatus::Unverifiable,
+            context_window: Zeroizing::new(String::new()),
+            match_range_in_window: 0..0,
+            leaf_window_byte_offset: 0,
+            leaf_coordinates_non_utf8: false,
+            metadata: slice.metadata,
+        });
+    }
 
     let codec = match resolve_slice_codec(provider, uri, req.encoding.as_deref(), &slice) {
         Ok(c) => c,
@@ -386,6 +427,7 @@ pub fn resolve_with_source_provider(
         raw_end,
         codec,
         rule,
+        is_ext,
         req.custom_validator,
         &master_key,
         req.expected_value_hmac,
@@ -395,7 +437,7 @@ pub fn resolve_with_source_provider(
         Err(WindowVerifyError::Io(e)) => return ResolveOutcome::IoError(e.to_string()),
     };
 
-    let max_match_bytes = match rule_max_match_bytes(rule) {
+    let max_match_bytes = match effective_max_match_bytes(rule, is_ext) {
         Ok(n) => n,
         Err(WindowVerifyError::UnsupportedDetector) => return ResolveOutcome::UnsupportedDetector,
         Err(WindowVerifyError::Io(e)) => return ResolveOutcome::IoError(e.to_string()),
@@ -410,6 +452,7 @@ pub fn resolve_with_source_provider(
 
     let slice_end = slice.base_offset.saturating_add(slice.bytes.len() as u64);
     let total_len = slice.total_len.unwrap_or(slice_end).max(slice_end);
+    let leaf_coordinates_non_utf8 = !matches!(codec, TextCodec::Utf8);
     if raw_start < slice.base_offset
         || raw_start > raw_end
         || raw_end > slice_end
@@ -420,6 +463,8 @@ pub fn resolve_with_source_provider(
             status,
             context_window: Zeroizing::new(String::new()),
             match_range_in_window: 0..0,
+            leaf_window_byte_offset: 0,
+            leaf_coordinates_non_utf8,
             metadata: slice.metadata,
         });
     }
@@ -433,12 +478,16 @@ pub fn resolve_with_source_provider(
         &matched_value,
         radius_chars,
     );
+    let leaf_window_byte_offset =
+        raw_start.saturating_sub(u64::try_from(match_range_in_window.start).unwrap_or(0));
 
     ResolveOutcome::Resolved(ResolvedLocatorSpan {
         matched_value,
         status,
         context_window,
         match_range_in_window,
+        leaf_window_byte_offset,
+        leaf_coordinates_non_utf8,
         metadata: slice.metadata,
     })
 }
