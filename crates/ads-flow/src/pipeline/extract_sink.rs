@@ -1631,6 +1631,11 @@ fn is_csv_escaped_cell_locator(segs: &[LocatorSegment]) -> bool {
     )
 }
 
+pub(crate) fn is_xml_element_range_locator(segs: &[LocatorSegment]) -> bool {
+    matches!(segs.last(), Some(LocatorSegment::FileByteRange { .. }))
+        && matches!(segs.iter().rev().nth(1), Some(LocatorSegment::JsonPath { .. }))
+}
+
 fn narrow_trailing_file_byte_range(
     segs: &mut [LocatorSegment],
     utf8_len: usize,
@@ -1668,7 +1673,7 @@ fn build_text_finding_segments(
 ) -> Vec<LocatorSegment> {
     let mut segs = base_segments.to_vec();
     let is_external = finding.flags.contains(FindingFlags::EXTERNAL_ANALYZER);
-    if is_csv_escaped_cell_locator(&segs) {
+    if is_csv_escaped_cell_locator(&segs) || is_xml_element_range_locator(&segs) {
         if is_external {
             let f_start = u64::try_from(finding.start).unwrap_or(u64::MAX);
             let f_end = u64::try_from(finding.end).unwrap_or(u64::MAX);
@@ -1702,7 +1707,7 @@ fn build_field_finding_segments(
 ) -> Vec<LocatorSegment> {
     let mut segs = field.locator_segments.clone();
     let is_external = finding.flags.contains(FindingFlags::EXTERNAL_ANALYZER);
-    if is_csv_escaped_cell_locator(&segs) {
+    if is_csv_escaped_cell_locator(&segs) || is_xml_element_range_locator(&segs) {
         if is_external {
             let f_start = u64::try_from(finding.start).unwrap_or(u64::MAX);
             let f_end = u64::try_from(finding.end).unwrap_or(u64::MAX);
@@ -2926,6 +2931,48 @@ mod tests {
                 LocatorSegment::DocumentPage { page: 3 },
                 LocatorSegment::Utf8Span { start: 5, end: 17 },
             ]
+        );
+
+        // XML [JsonPath, FileByteRange]: EXTERNAL_ANALYZER appends Utf8Span; non-ML stays unchanged
+        let xml_base = vec![
+            LocatorSegment::JsonPath {
+                path: String::from("$.root.note[0]"),
+            },
+            LocatorSegment::FileByteRange { start: 20, end: 80 },
+        ];
+        let xml_field = OwnedRecordField {
+            name: String::from("note"),
+            value: String::from("Name: Ivan Petrov"),
+            locator_segments: xml_base.clone(),
+            offset_map: None,
+        };
+        assert_eq!(
+            build_field_finding_segments(&xml_field, &ml_finding),
+            vec![
+                LocatorSegment::JsonPath {
+                    path: String::from("$.root.note[0]"),
+                },
+                LocatorSegment::FileByteRange { start: 20, end: 80 },
+                LocatorSegment::Utf8Span { start: 5, end: 17 },
+            ]
+        );
+        assert_eq!(
+            build_field_finding_segments(&xml_field, &regex_finding),
+            xml_base
+        );
+        assert_eq!(
+            build_text_finding_segments(17, &xml_base, None, None, &ml_finding),
+            vec![
+                LocatorSegment::JsonPath {
+                    path: String::from("$.root.note[0]"),
+                },
+                LocatorSegment::FileByteRange { start: 20, end: 80 },
+                LocatorSegment::Utf8Span { start: 5, end: 17 },
+            ]
+        );
+        assert_eq!(
+            build_text_finding_segments(17, &xml_base, None, None, &regex_finding),
+            xml_base
         );
     }
 

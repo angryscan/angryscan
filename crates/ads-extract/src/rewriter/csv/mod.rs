@@ -436,7 +436,14 @@ fn plan_escaped_csv_replacement(
 ) -> RewriteResult<(ByteReplacement, usize)> {
     let total_len = raw_bytes.len() as u64;
     if cell_start < bom_len as u64 || cell_start >= cell_end || cell_end > total_len {
-        return abort_rewrite(MaskOutcome::AbortedSourceModified);
+        let has_ext = item_indices
+            .iter()
+            .any(|&idx| prepared[idx].is_external_analyzer());
+        return abort_rewrite(if has_ext {
+            MaskOutcome::AbortedUnverifiable
+        } else {
+            MaskOutcome::AbortedSourceModified
+        });
     }
     let s_usize =
         usize::try_from(cell_start).map_err(|_| Box::new(MaskOutcome::AbortedSourceModified))?;

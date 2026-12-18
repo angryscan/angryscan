@@ -75,7 +75,11 @@ pub(crate) fn resolve_jsonl_from_source(
     };
 
     if raw_start > raw_end || raw_end > total_len {
-        return BestCandidate::empty().into_outcome(meta);
+        let mut empty = BestCandidate::empty();
+        if ads_reveal::is_external_analyzer_locator(req.finding_flags, req.locator) {
+            empty.status = SpanVerifyStatus::Unverifiable;
+        }
+        return empty.into_outcome(meta);
     }
     let span_len = raw_end - raw_start;
     if span_len > MAX_STRUCTURED_LINE_BYTES {

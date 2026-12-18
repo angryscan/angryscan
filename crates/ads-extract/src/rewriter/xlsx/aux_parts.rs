@@ -395,7 +395,7 @@ pub(super) fn rewrite_xlsx_comments_or_revisions(
     options: &MaskOptions<'_>,
 ) -> RewriteResult<(Option<Vec<u8>>, usize)> {
     let (canonical, events, text_elems, pieces) = parse_xlsx_aux_canonical_stream(kind, xml_bytes)?;
-    let all_edits = collect_aux_edits(&canonical, explicit, prepared, unique_targets, options)?;
+    let all_edits = collect_aux_edits(kind, &canonical, explicit, prepared, unique_targets, options)?;
     if all_edits.is_empty() {
         return Ok((None, 0));
     }
@@ -425,6 +425,7 @@ pub(super) fn rewrite_xlsx_comments_or_revisions(
 }
 
 fn collect_aux_edits(
+    kind: XlsxAuxPartKind,
     canonical: &str,
     explicit: &[(usize, u64, u64)],
     prepared: &[PreparedTarget<'_>],
@@ -459,10 +460,28 @@ fn collect_aux_edits(
         covered_ranges.push((s, e));
     }
 
+    // Comments / threadedComments are scanned independently rather than caching worksheet
+    // cell values, so opportunistic scanning skips `EXTERNAL_ANALYZER` worksheet targets
+    // while preserving explicit (`Utf8Span`) masking inside the comment part itself.
+    // `RevisionLog` retains cached cell copies and stays fail-closed (`AbortedUnverifiable`).
+    let filtered_opp_targets: Vec<&PreparedTarget<'_>>;
+    let opp_targets: &[&PreparedTarget<'_>] = if matches!(
+        kind,
+        XlsxAuxPartKind::Comments | XlsxAuxPartKind::ThreadedComments
+    ) {
+        filtered_opp_targets = unique_targets
+            .iter()
+            .copied()
+            .filter(|t| !t.is_external_analyzer())
+            .collect();
+        &filtered_opp_targets
+    } else {
+        unique_targets
+    };
     let (opp_matches, saw_unverified) = find_all_verified_matches_in_text(
         canonical,
         false,
-        unique_targets,
+        opp_targets,
         options.custom_validator,
     )?;
     if saw_unverified {

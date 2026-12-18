@@ -12,7 +12,9 @@ use ads_types::{DetectorId, FindingFlags, LocatorSegment, StreamOverlapWindow};
 
 use super::config::{ContextStorePolicy, MAX_STORED_CONTEXT_BYTES, PipelineShared};
 use super::context::{ContextSpan, ContextSpanIndex, build_sanitized_context_with_index};
-use super::extract_sink::{FindingsStageTarget, build_finding_record, is_utf8_span_leaf};
+use super::extract_sink::{
+    FindingsStageTarget, build_finding_record, is_utf8_span_leaf, is_xml_element_range_locator,
+};
 
 const HTML_MAX_MERGED_RANGE_BYTES: u64 = 256 * 1024;
 const PENDING_TAIL_MIN_BYTES: usize = 512;
@@ -69,10 +71,11 @@ pub(crate) enum StreamLocatorMeta {
         full_locator: Vec<LocatorSegment>,
         utf8_base_offset: u64,
     },
-    /// Mode B2 (`base_offset.is_none()`): `HtmlExtractor` prose with trailing `FileByteRange`.
+    /// Mode B2 (`base_offset.is_none()`): `HtmlExtractor` / `XmlExtractor` prose with trailing `FileByteRange`.
     LogicalFileRange {
         prefix_segments: Vec<LocatorSegment>,
         pieces: Vec<HtmlRangePiece>,
+        utf8_base_offset: u64,
     },
     /// Non-continuous stream (`DocumentPage`, empty locators, `SpreadsheetCell`, etc.).
     Isolated,
@@ -159,6 +162,7 @@ pub(crate) fn classify_chunk_meta(
                 file_end: end,
                 exact_raw_start,
             }],
+            utf8_base_offset: 0,
         };
     }
 
@@ -311,10 +315,12 @@ impl StreamLocatorMeta {
                 Self::LogicalFileRange {
                     prefix_segments: a_pref,
                     pieces: a_pieces,
+                    ..
                 },
                 Self::LogicalFileRange {
                     prefix_segments: b_pref,
                     pieces: b_pieces,
+                    ..
                 },
             ) => {
                 if a_pref != b_pref {
@@ -368,6 +374,7 @@ impl StreamLocatorMeta {
                 Self::LogicalFileRange {
                     prefix_segments,
                     pieces: a_pieces,
+                    utf8_base_offset,
                 },
                 Self::LogicalFileRange {
                     pieces: b_pieces, ..
@@ -375,6 +382,7 @@ impl StreamLocatorMeta {
             ) => Some(Self::LogicalFileRange {
                 prefix_segments: prefix_segments.clone(),
                 pieces: merge_html_pieces(a_pieces, a_len, b_pieces),
+                utf8_base_offset: *utf8_base_offset,
             }),
             _ => None,
         }
@@ -404,9 +412,11 @@ impl StreamLocatorMeta {
             Self::LogicalFileRange {
                 prefix_segments,
                 pieces,
+                utf8_base_offset,
             } => Some(Self::LogicalFileRange {
                 prefix_segments: prefix_segments.clone(),
                 pieces: slice_html_pieces(pieces, start, end),
+                utf8_base_offset: utf8_base_offset.saturating_add(start_u64),
             }),
             Self::Isolated => None,
         }
@@ -458,11 +468,14 @@ impl StreamLocatorMeta {
             Self::LogicalFileRange {
                 prefix_segments,
                 pieces,
+                utf8_base_offset,
             } => {
                 let mut segs = prefix_segments.clone();
-                if let Some(p) = pieces
-                    .iter()
-                    .find(|p| p.utf8_start <= rel_start && rel_end <= p.utf8_end)
+                let is_xml = matches!(segs.last(), Some(LocatorSegment::JsonPath { .. }));
+                if !is_xml
+                    && let Some(p) = pieces
+                        .iter()
+                        .find(|p| p.utf8_start <= rel_start && rel_end <= p.utf8_end)
                     && let Some(rs) = p.exact_raw_start
                 {
                     let start = rs.saturating_add(
@@ -492,6 +505,12 @@ impl StreamLocatorMeta {
                     segs.push(LocatorSegment::FileByteRange {
                         start: first.file_start,
                         end: last.file_end,
+                    });
+                }
+                if is_external && is_xml_element_range_locator(&segs) {
+                    segs.push(LocatorSegment::Utf8Span {
+                        start: utf8_base_offset.saturating_add(rel_start_u64),
+                        end: utf8_base_offset.saturating_add(rel_end_u64),
                     });
                 }
                 segs
@@ -1122,6 +1141,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn stream_locator_meta_utf8_span_for_logical_json_path_and_raw_offset() {
         let json_loc = vec![LocatorSegment::JsonPath {
             path: String::from("$.bio"),
@@ -1182,6 +1202,56 @@ mod tests {
         assert_eq!(
             f1.build_segments(5, 20, FindingFlags::EXTERNAL_ANALYZER),
             vec![LocatorSegment::FileByteRange { start: 15, end: 30 }]
+        );
+
+        // LogicalFileRange for XML [JsonPath, FileByteRange]: EXTERNAL_ANALYZER appends Utf8Span
+        let xml_loc_1 = vec![
+            LocatorSegment::JsonPath {
+                path: String::from("$.doc.p[0]"),
+            },
+            LocatorSegment::FileByteRange {
+                start: 15,
+                end: 120,
+            },
+        ];
+        let xml_loc_2 = vec![
+            LocatorSegment::JsonPath {
+                path: String::from("$.doc.p[0]"),
+            },
+            LocatorSegment::FileByteRange {
+                start: 120,
+                end: 210,
+            },
+        ];
+        let x1 = classify_chunk_meta(100, &xml_loc_1, None, None);
+        let x2 = classify_chunk_meta(80, &xml_loc_2, None, None);
+        assert!(x1.is_continuous_with(&x2, None));
+        let x_concat = x1.concat_window(100, &x2).expect("concat xml");
+        let x_sliced = x_concat.slice(60, 180).expect("slice xml");
+        assert_eq!(
+            x_sliced.build_segments(10, 25, FindingFlags::EXTERNAL_ANALYZER),
+            vec![
+                LocatorSegment::JsonPath {
+                    path: String::from("$.doc.p[0]"),
+                },
+                LocatorSegment::FileByteRange {
+                    start: 15,
+                    end: 120,
+                },
+                LocatorSegment::Utf8Span { start: 70, end: 85 },
+            ]
+        );
+        assert_eq!(
+            x_sliced.build_segments(10, 25, FindingFlags::EMPTY),
+            vec![
+                LocatorSegment::JsonPath {
+                    path: String::from("$.doc.p[0]"),
+                },
+                LocatorSegment::FileByteRange {
+                    start: 15,
+                    end: 120,
+                },
+            ]
         );
     }
 }

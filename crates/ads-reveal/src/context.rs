@@ -88,7 +88,7 @@ pub struct RevealContextRequest<'a> {
     /// Optional external plugin validator host.
     pub custom_validator: Option<&'a dyn CustomValidator>,
     /// Sibling findings from the same object ledger projected into [`ContextDisplayMode::MaskAllFindings`].
-    pub sibling_findings: Vec<SiblingFindingSpan>,
+    pub sibling_findings: &'a [SiblingFindingSpan],
     /// Whether external ML analyzers were active for this scan or workspace.
     pub scan_had_analyzers: bool,
     /// Whether the object's finding ledger is unavailable or truncated (`LOCATORS_TRUNCATED`).
@@ -118,7 +118,7 @@ impl<'a> RevealContextRequest<'a> {
             mode: ContextDisplayMode::MaskAllFindings,
             context_radius_chars: DEFAULT_CONTEXT_RADIUS_CHARS,
             custom_validator: None,
-            sibling_findings: Vec::new(),
+            sibling_findings: &[],
             scan_had_analyzers: false,
             ledger_unavailable_or_truncated: false,
         }
@@ -566,7 +566,7 @@ impl RevealContextService {
                     span.leaf_window_byte_offset,
                     req.locator,
                     &findings,
-                    &req.sibling_findings,
+                    req.sibling_findings,
                 );
                 mask_spans.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| b.end.cmp(&a.end)));
 

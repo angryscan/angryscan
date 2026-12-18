@@ -115,6 +115,17 @@ impl<'a> RevealContextService<'a> {
             Some(parse_file_uri_to_path(&summary.uri)?)
         };
         let file_path = parsed_path.as_deref().unwrap_or_else(|| Path::new(""));
+        let resolver = self.workspace.build_format_resolver();
+        let service =
+            CoreRevealContextService::new(Arc::clone(&plan)).with_resolver(Box::new(resolver));
+        let effective_validator = options.custom_validator.or_else(|| {
+            self.workspace
+                .custom_validator()
+                .map(|v| &**v as &dyn CustomValidator)
+        });
+        let effective_provider = options
+            .source_provider
+            .or_else(|| self.workspace.composite_source_provider());
 
         let mut outcomes = Vec::with_capacity(targets.len());
         for &finding in targets {
@@ -129,18 +140,26 @@ impl<'a> RevealContextService<'a> {
                     || finding.flags.contains(FindingFlags::EXTERNAL_ANALYZER)
                     || has_trailing_utf8_span(&finding.locator)
             });
-            outcomes.push(self.execute_reveal_request(
-                &plan,
+            let req = RevealContextRequest {
                 file_path,
-                Some(summary.uri.as_str()),
-                finding,
+                source_uri: Some(summary.uri.as_str()),
+                locator: &finding.locator,
                 detector_key,
-                meta.key_id,
-                summary.encoding.clone(),
-                siblings.clone(),
+                key_id: meta.key_id,
+                expected_value_hmac: finding.value_hmac,
+                finding_flags: finding.flags,
+                encoding: summary.encoding.clone(),
+                mode: options.mode,
+                context_radius_chars: options.context_radius_chars,
+                custom_validator: effective_validator,
+                sibling_findings: &siblings,
                 scan_had_analyzers,
-                ledger_truncated,
-                options,
+                ledger_unavailable_or_truncated: ledger_truncated,
+            };
+            outcomes.push(service.reveal_context_with_provider(
+                &req,
+                self.workspace.key_registry(),
+                effective_provider,
             ));
         }
         Ok(outcomes)
@@ -191,7 +210,7 @@ impl<'a> RevealContextService<'a> {
             detector_key,
             key_id,
             encoding,
-            Vec::new(),
+            &[],
             scan_had_analyzers,
             true,
             options,
@@ -227,7 +246,7 @@ impl<'a> RevealContextService<'a> {
                 detector_key,
                 key_id,
                 encoding,
-                Vec::new(),
+                &[],
                 scan_had_analyzers,
                 true,
                 options,
@@ -243,7 +262,7 @@ impl<'a> RevealContextService<'a> {
             detector_key,
             key_id,
             encoding,
-            Vec::new(),
+            &[],
             scan_had_analyzers,
             true,
             options,
@@ -321,7 +340,7 @@ impl<'a> RevealContextService<'a> {
                 detector_key,
                 meta.key_id,
                 summary.encoding.clone(),
-                siblings,
+                &siblings,
                 scan_had_analyzers,
                 ledger_truncated,
                 options,
@@ -337,7 +356,7 @@ impl<'a> RevealContextService<'a> {
             detector_key,
             meta.key_id,
             summary.encoding.clone(),
-            siblings,
+            &siblings,
             scan_had_analyzers,
             ledger_truncated,
             options,
@@ -354,7 +373,7 @@ impl<'a> RevealContextService<'a> {
         detector_key: &str,
         key_id: [u8; 32],
         encoding: Option<String>,
-        sibling_findings: Vec<SiblingFindingSpan>,
+        sibling_findings: &[SiblingFindingSpan],
         scan_had_analyzers: bool,
         ledger_unavailable_or_truncated: bool,
         options: &RevealContextOptions<'_>,

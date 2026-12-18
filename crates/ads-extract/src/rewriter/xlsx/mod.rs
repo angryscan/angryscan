@@ -142,11 +142,20 @@ fn classify_xlsx_locator(item: &MaskItem) -> Option<XlsxLocatorKind<'_>> {
             start: *start,
             end: *end,
         }),
+        // Only independently-scanned comment parts accept `[ArchiveEntry, Utf8Span]`.
+        // `RevisionLog` and `PivotCache*` may retain cached copies of worksheet cells and
+        // therefore stay fail-closed (`AbortedUnverifiable`) under `EXTERNAL_ANALYZER`.
         ([LocatorSegment::ArchiveEntry { path }], Some((start, end))) => {
-            classify_xlsx_aux_part(path).map(|_| XlsxLocatorKind::AuxByteRange {
-                part_path: path.as_str(),
-                start,
-                end,
+            classify_xlsx_aux_part(path).and_then(|kind| {
+                matches!(
+                    kind,
+                    XlsxAuxPartKind::Comments | XlsxAuxPartKind::ThreadedComments
+                )
+                .then_some(XlsxLocatorKind::AuxByteRange {
+                    part_path: path.as_str(),
+                    start,
+                    end,
+                })
             })
         }
         _ => None,

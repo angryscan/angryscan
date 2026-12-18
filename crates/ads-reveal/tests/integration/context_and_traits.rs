@@ -1398,12 +1398,13 @@ fn mask_all_findings_projects_ml_sibling_via_leaf_window_offset_and_fail_closes(
     req.context_radius_chars = 64;
     req.scan_had_analyzers = true;
     req.ledger_unavailable_or_truncated = false;
-    req.sibling_findings = vec![SiblingFindingSpan {
+    let siblings = [SiblingFindingSpan {
         detector_key: String::from("ml.person.name"),
         leaf_segments: Vec::new(),
         byte_range: (john_start, john_end),
         mask_default: MaskConfig::redact_label(),
     }];
+    req.sibling_findings = &siblings;
 
     match service.reveal_context(&req, &key) {
         RevealContextOutcome::Revealed {
@@ -1481,12 +1482,13 @@ fn mask_all_findings_projects_ml_sibling_via_leaf_window_offset_and_fail_closes(
     cp_req.context_radius_chars = 64;
     cp_req.scan_had_analyzers = true;
     cp_req.ledger_unavailable_or_truncated = false;
-    cp_req.sibling_findings = vec![SiblingFindingSpan {
+    let cp_siblings = [SiblingFindingSpan {
         detector_key: String::from("ml.person.name"),
         leaf_segments: Vec::new(),
         byte_range: (cp1251_john_start, cp1251_john_end),
         mask_default: MaskConfig::redact_label(),
     }];
+    cp_req.sibling_findings = &cp_siblings;
     match service.reveal_context(&cp_req, &key) {
         RevealContextOutcome::Revealed {
             snippet, status, ..

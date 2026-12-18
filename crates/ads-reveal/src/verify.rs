@@ -405,7 +405,8 @@ pub fn extract_leaf_and_byte_range(
         if matches!(
             prefix.last(),
             Some(LocatorSegment::SpreadsheetCell { sheet, .. }) if sheet == "csv"
-        ) {
+        ) || matches!(prefix.last(), Some(LocatorSegment::JsonPath { .. }))
+        {
             return (segments.to_vec(), None);
         }
         return (prefix.to_vec(), Some((*start, *end)));
