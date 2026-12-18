@@ -57,18 +57,58 @@ const LEFT_READ_PAD_EXTRA: usize = 8;
 const RIGHT_READ_PAD_EXTRA: usize = 12;
 /// Granularity (`64 KiB`) for `ChunkSlabPool` stripe buffer size classes.
 pub(crate) const STRIPE_SLAB_ALIGN_BYTES: usize = 64 * 1024;
+/// Minimum left padding for external analyzers (aligned with `ads_detect` and `PendingTailState`).
+const ANALYZER_MIN_LEFT_PAD_BYTES: usize = 128;
+/// Minimum right padding for external analyzers (aligned with `ads_detect` and `PendingTailState`).
+const ANALYZER_MIN_RIGHT_PAD_BYTES: usize = 128;
+/// Maximum word-alignment extension applied by `ads_detect::compute_analyzer_slice_bounds`.
+const ANALYZER_WORD_ALIGN_MAX_BYTES: usize = 64;
+
+fn effective_stripe_padding(
+    plan: &ads_detect::DetectionPlan,
+    has_analyzers: bool,
+) -> (usize, usize, usize) {
+    if !has_analyzers {
+        return (
+            plan.max_left_ctx(),
+            plan.max_match_bytes(),
+            plan.max_right_ctx(),
+        );
+    }
+    let left_ctx = plan.max_left_ctx().max(ANALYZER_MIN_LEFT_PAD_BYTES);
+    let min_right = ANALYZER_MIN_RIGHT_PAD_BYTES.max(plan.max_standalone_match_bytes());
+    let match_bytes = plan.max_match_bytes().max(min_right);
+    (left_ctx, match_bytes, plan.max_right_ctx())
+}
+
+/// Upper bound on how far a candidate starting in stripe `i` can extend past `core_end`
+/// into stripe `i + 1` (used for boundary partitioning, interior context safety, and resume lookback).
+fn effective_boundary_max_match_bytes(
+    plan: &ads_detect::DetectionPlan,
+    has_analyzers: bool,
+) -> usize {
+    if !has_analyzers {
+        return plan.max_match_bytes();
+    }
+    let (_, match_bytes, right_ctx) = effective_stripe_padding(plan, true);
+    match_bytes
+        .saturating_add(right_ctx.min(ANALYZER_WORD_ALIGN_MAX_BYTES))
+        .saturating_add(4)
+}
 
 /// Computes the aligned Pool B slab size reserved for a single stripe read window.
 pub(crate) fn stripe_slab_size_for(
     stripe_size_bytes: u64,
     plan: &ads_detect::DetectionPlan,
+    has_analyzers: bool,
 ) -> u64 {
+    let (left_ctx, match_bytes, right_ctx) = effective_stripe_padding(plan, has_analyzers);
     let pad_bytes = u64::try_from(
-        plan.max_left_ctx()
+        left_ctx
             .max(1)
             .saturating_add(LEFT_READ_PAD_EXTRA)
-            .saturating_add(plan.max_match_bytes())
-            .saturating_add(plan.max_right_ctx())
+            .saturating_add(match_bytes)
+            .saturating_add(right_ctx)
             .saturating_add(RIGHT_READ_PAD_EXTRA),
     )
     .unwrap_or(u64::MAX);
@@ -239,7 +279,11 @@ pub(crate) fn striping_slab_size_for_mode(
     {
         return None;
     }
-    let slab_size = stripe_slab_size_for(config.stripe_size_bytes, plan);
+    let slab_size = stripe_slab_size_for(
+        config.stripe_size_bytes,
+        plan,
+        !config.analyzer_backends.is_empty(),
+    );
     (slab_size <= arena_cap).then_some(slab_size)
 }
 
@@ -712,19 +756,17 @@ fn build_sanitized_context_from_source(
 ) -> String {
     let bounded_radius = radius_chars.min(MAX_STORED_CONTEXT_BYTES);
     let left_ctx_bytes = u64::try_from(bounded_radius.saturating_mul(4)).unwrap_or(u64::MAX);
+    let (left_ctx, match_bytes, right_ctx) =
+        effective_stripe_padding(&shared.plan, !shared.config.analyzer_backends.is_empty());
     let detect_left_pad = u64::try_from(
-        shared
-            .plan
-            .max_match_bytes()
-            .saturating_add(shared.plan.max_left_ctx())
+        match_bytes
+            .saturating_add(left_ctx)
             .saturating_add(LEFT_READ_PAD_EXTRA),
     )
     .unwrap_or(u64::MAX);
     let detect_right_pad = u64::try_from(
-        shared
-            .plan
-            .max_match_bytes()
-            .saturating_add(shared.plan.max_right_ctx())
+        match_bytes
+            .saturating_add(right_ctx)
             .saturating_add(RIGHT_READ_PAD_EXTRA),
     )
     .unwrap_or(u64::MAX);
@@ -921,19 +963,13 @@ fn load_window_buffer(
     shared: &PipelineShared<'_>,
 ) -> Result<BufferLoad, PipelineError> {
     let content_len = state.total_len.saturating_sub(state.bom_len);
-    let left_pad = u64::try_from(
-        shared
-            .plan
-            .max_left_ctx()
-            .max(1)
-            .saturating_add(LEFT_READ_PAD_EXTRA),
-    )
-    .unwrap_or(u64::MAX);
+    let (left_ctx, match_bytes, right_ctx) =
+        effective_stripe_padding(&shared.plan, !shared.config.analyzer_backends.is_empty());
+    let left_pad =
+        u64::try_from(left_ctx.max(1).saturating_add(LEFT_READ_PAD_EXTRA)).unwrap_or(u64::MAX);
     let right_pad = u64::try_from(
-        shared
-            .plan
-            .max_match_bytes()
-            .saturating_add(shared.plan.max_right_ctx())
+        match_bytes
+            .saturating_add(right_ctx)
             .saturating_add(RIGHT_READ_PAD_EXTRA),
     )
     .unwrap_or(u64::MAX);
@@ -1127,7 +1163,11 @@ fn resolve_interior_and_collect_boundary(
     shared: &PipelineShared<'_>,
     scratch: &mut DetectionScratch,
 ) -> ResolvedStripeParts {
-    let max_match_u64 = u64::try_from(shared.plan.max_match_bytes()).unwrap_or(u64::MAX);
+    let max_match_u64 = u64::try_from(effective_boundary_max_match_bytes(
+        &shared.plan,
+        !shared.config.analyzer_backends.is_empty(),
+    ))
+    .unwrap_or(u64::MAX);
     let is_first_stripe = stripe_idx == 0 || state.is_resumed_first_stripe(stripe_idx);
     let is_last_stripe = stripe_idx.saturating_add(1) == state.total_stripes;
     let (mut interior, boundary) = partition_interior_and_boundary(
@@ -1219,6 +1259,7 @@ fn needs_left_prefix_extension(
     needs_more
 }
 
+#[allow(clippy::too_many_arguments)]
 fn align_abs_stripe_window(
     sanitized_bytes: &[u8],
     bom_len: u64,
@@ -1227,16 +1268,18 @@ fn align_abs_stripe_window(
     raw_core_start_rel: u64,
     raw_core_end_rel: u64,
     plan: &ads_detect::DetectionPlan,
+    has_analyzers: bool,
 ) -> StreamOverlapWindow {
+    let (left_ctx, match_bytes, right_ctx) = effective_stripe_padding(plan, has_analyzers);
     let local_win = align_stream_stripe_window(
         sanitized_bytes,
         read_start_rel,
         content_len,
         raw_core_start_rel,
         raw_core_end_rel,
-        plan.max_left_ctx(),
-        plan.max_match_bytes(),
-        plan.max_right_ctx(),
+        left_ctx,
+        match_bytes,
+        right_ctx,
     );
     StreamOverlapWindow {
         core_start: bom_len + local_win.core_start,
@@ -1308,6 +1351,7 @@ fn scan_window_from_range(
         raw_core_start_rel,
         raw_core_end_rel,
         &shared.plan,
+        !shared.config.analyzer_backends.is_empty(),
     );
     let base_rel = state.bom_len + read_start_rel;
     let win_rel_start = usize::try_from(abs_win.window_start.saturating_sub(base_rel)).unwrap_or(0);
@@ -1375,7 +1419,10 @@ fn extend_resumed_prefix_candidates(
     plugin_faults: &mut Vec<PluginFaultSummary>,
     raw_slices: &mut BTreeMap<(u64, u64), String>,
 ) -> Result<PrefixExtendOutcome, PipelineError> {
-    let max_match_bytes = shared.plan.max_match_bytes();
+    let max_match_bytes = effective_boundary_max_match_bytes(
+        &shared.plan,
+        !shared.config.analyzer_backends.is_empty(),
+    );
     if max_match_bytes == 0 {
         return Ok(PrefixExtendOutcome::Complete);
     }
@@ -1531,6 +1578,7 @@ fn read_and_scan_stripe(
         raw_core_start_rel,
         raw_core_end_rel,
         &shared.plan,
+        !shared.config.analyzer_backends.is_empty(),
     );
     let base_rel = state.bom_len + read_start_rel;
     let win_rel_start = usize::try_from(abs_win.window_start.saturating_sub(base_rel)).unwrap_or(0);
@@ -2778,7 +2826,7 @@ mod tests {
 
         let stripe_size = 512 * 1024u64;
         let total_len = 2 * stripe_size;
-        let exact_slab_cap = stripe_slab_size_for(stripe_size, &plan);
+        let exact_slab_cap = stripe_slab_size_for(stripe_size, &plan, false);
         assert_eq!(exact_slab_cap, 576 * 1024);
 
         let mut raw = vec![b' '; usize::try_from(total_len).unwrap()];
@@ -2841,7 +2889,7 @@ mod tests {
         // and still cross `resume_wm_abs`.
         let stripe_size = 8u64;
         let total_len = 64u64;
-        let slab_cap = stripe_slab_size_for(stripe_size, &plan);
+        let slab_cap = stripe_slab_size_for(stripe_size, &plan, false);
 
         let mut raw = vec![b' '; usize::try_from(total_len).unwrap()];
         raw[1..10].copy_from_slice(b"AAAA-9999");
@@ -3110,5 +3158,561 @@ mod tests {
         assert_eq!(ctx, "xxxxxxxxxxxxxxxx*********xxxxxxxxxxxxx***");
         assert!(!ctx.contains("1234"));
         assert!(!ctx.contains("AAAA"));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn striping_with_analyzer_preserves_minimum_padding_for_short_plan() {
+        use ads_detect::{
+            AnalyzerBackend, AnalyzerOutput, DetectionPlan, DetectionScratch, ExternalSpanSignal,
+            ScratchBudget,
+        };
+        use ads_extract::ExtractorRegistry;
+        use ads_mask::{MaskConfig, MaskStrategy};
+        use ads_pack::{
+            ADSPACK_MAGIC, ExternalPolicy, Pack, PackLoadLimits, RecognizerSpec, TrustStore,
+            compute_pack_key_id,
+        };
+        use ads_pattern::{BoundaryRule, BoundarySpec};
+        use ads_sink::{MemoryBackedResultSink, ResultSink};
+        use ads_types::Normalizer;
+        use ads_validate::InMemoryDictionaryProvider;
+        use ciborium::cbor;
+        use ed25519_dalek::{Signer, SigningKey};
+        use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+        use std::collections::BTreeSet;
+
+        struct RecordingBoundaryAnalyzer {
+            entity: String,
+            left_cue: String,
+            seen_slices: Arc<Mutex<Vec<String>>>,
+        }
+        impl AnalyzerBackend for RecordingBoundaryAnalyzer {
+            fn backend_id(&self) -> &'static str {
+                "recording-stripe-boundary"
+            }
+            fn analyze_text(&self, text: &str) -> AnalyzerOutput {
+                self.seen_slices.lock().unwrap().push(text.to_owned());
+                let mut signals = Vec::new();
+                if let Some(pos) = text.find(&self.entity) {
+                    signals.push(ExternalSpanSignal {
+                        detector_key: String::from("test.short_ml"),
+                        start: pos,
+                        end: pos + self.entity.len(),
+                        field_index: None,
+                        confidence_bp: 9500,
+                        external_llr: 4.0,
+                        boost_only: false,
+                    });
+                }
+                if text.contains(&self.left_cue)
+                    && let Some(pos) = text.find("TARGET_WITH_LEFT_CUE")
+                {
+                    signals.push(ExternalSpanSignal {
+                        detector_key: String::from("test.short_ml"),
+                        start: pos,
+                        end: pos + "TARGET_WITH_LEFT_CUE".len(),
+                        field_index: None,
+                        confidence_bp: 9500,
+                        external_llr: 4.0,
+                        boost_only: false,
+                    });
+                }
+                AnalyzerOutput {
+                    signals,
+                    fault: None,
+                }
+            }
+        }
+
+        // Build a short plan: max_left_ctx = 0 (< 128), max_right_ctx = 0, max_match_bytes = 10 (< 128).
+        let sk = SigningKey::from_bytes(&[77u8; 32]);
+        let dicts = InMemoryDictionaryProvider::new();
+        let d_short = ciborium::Value::Map(vec![
+            (
+                ciborium::Value::Text(String::from("key")),
+                ciborium::Value::Text(String::from("test.short_ml")),
+            ),
+            (
+                ciborium::Value::Text(String::from("version")),
+                ciborium::Value::Text(String::from("1.0.0")),
+            ),
+            (
+                ciborium::Value::Text(String::from("severity")),
+                ciborium::Value::serialized(&ads_types::Severity::High).unwrap(),
+            ),
+            (
+                ciborium::Value::Text(String::from("category")),
+                ciborium::Value::Text(String::from("pii")),
+            ),
+            (
+                ciborium::Value::Text(String::from("tags")),
+                ciborium::Value::Array(Vec::new()),
+            ),
+            (
+                ciborium::Value::Text(String::from("pattern")),
+                ciborium::Value::Text(String::from(r"SHORT-\d{4}")),
+            ),
+            (
+                ciborium::Value::Text(String::from("capabilities_required")),
+                ciborium::Value::Array(Vec::new()),
+            ),
+            (
+                ciborium::Value::Text(String::from("boundary")),
+                ciborium::Value::serialized(&BoundaryRule::symmetric(BoundarySpec::WordUnicode))
+                    .unwrap(),
+            ),
+            (
+                ciborium::Value::Text(String::from("normalizer")),
+                ciborium::Value::serialized(&Normalizer::Raw).unwrap(),
+            ),
+            (
+                ciborium::Value::Text(String::from("normalizer_version")),
+                ciborium::Value::Integer(1u16.into()),
+            ),
+            (
+                ciborium::Value::Text(String::from("validators")),
+                ciborium::Value::Array(Vec::new()),
+            ),
+            (
+                ciborium::Value::Text(String::from("recognizer")),
+                ciborium::Value::serialized(&RecognizerSpec::Regex).unwrap(),
+            ),
+            (
+                ciborium::Value::Text(String::from("scoring")),
+                cbor!({
+                    "prior" => -5.0f64,
+                    "report_threshold" => 0.5f64,
+                    "pattern_llr" => 0.0f64,
+                    "left_ctx" => 0usize,
+                    "right_ctx" => 0usize,
+                    "context_weights" => BTreeMap::<String, f64>::new(),
+                    "field_weights" => BTreeMap::<String, f64>::new(),
+                    "external_llr_weight" => 1.0f64,
+                })
+                .unwrap(),
+            ),
+            (
+                ciborium::Value::Text(String::from("mask_default")),
+                ciborium::Value::serialized(&MaskConfig {
+                    strategy: MaskStrategy::PreserveFormat,
+                    keep_first: 2,
+                    keep_last: 2,
+                    mask_char: '*',
+                })
+                .unwrap(),
+            ),
+            (
+                ciborium::Value::Text(String::from("external")),
+                ciborium::Value::serialized(&ExternalPolicy {
+                    allow_standalone: true,
+                    standalone_prior: Some(-1.0),
+                    standalone_llr_weight: Some(1.0),
+                    ..ExternalPolicy::default()
+                })
+                .unwrap(),
+            ),
+        ]);
+
+        let payload = cbor!({
+            "pack_version" => "1.0.0",
+            "min_engine_abi" => 2u16,
+            "detectors" => [d_short],
+            "dictionaries" => ciborium::Value::serialized(&dicts).unwrap(),
+            "locales" => ciborium::Value::serialized(&BTreeMap::<String, String>::new()).unwrap()
+        })
+        .unwrap();
+        let mut cbor_bytes = Vec::new();
+        ciborium::into_writer(&payload, &mut cbor_bytes).unwrap();
+        let compressed = compress_to_vec(cbor_bytes.as_slice(), CompressionLevel::Fastest);
+        let vk = sk.verifying_key();
+        let key_id = compute_pack_key_id(vk.as_bytes());
+        let mut header = Vec::with_capacity(64);
+        header.extend_from_slice(ADSPACK_MAGIC);
+        header.extend_from_slice(&64u32.to_le_bytes());
+        header.extend_from_slice(&0u32.to_le_bytes());
+        header.extend_from_slice(&key_id);
+        header.extend_from_slice(&(cbor_bytes.len() as u64).to_le_bytes());
+        header.extend_from_slice(&(compressed.len() as u64).to_le_bytes());
+        let mut signed_msg = Vec::with_capacity(header.len() + compressed.len());
+        signed_msg.extend_from_slice(&header);
+        signed_msg.extend_from_slice(&compressed);
+        let sig = sk.sign(&signed_msg);
+        let mut container = Vec::with_capacity(header.len() + 64 + compressed.len());
+        container.extend_from_slice(&header);
+        container.extend_from_slice(&sig.to_bytes());
+        container.extend_from_slice(&compressed);
+        let mut trust = TrustStore::empty();
+        trust.add_pubkey(vk.as_bytes()).unwrap();
+        let pack =
+            Arc::new(Pack::from_bytes(&container, &trust, &PackLoadLimits::default()).unwrap());
+        let plan = Arc::new(DetectionPlan::from_pack(pack, &BTreeSet::new()).unwrap());
+        assert_eq!(plan.max_left_ctx(), 0);
+        assert_eq!(plan.max_right_ctx(), 0);
+        assert_eq!(plan.max_match_bytes(), 10);
+
+        // 1. Slab size check: stripe_size near 64 KiB boundary must grow when analyzers are present.
+        let near_boundary_stripe = (STRIPE_SLAB_ALIGN_BYTES - 100) as u64;
+        let cfg_no_analyzer = PipelineConfig {
+            cpu_threads: 2,
+            stripe_size_bytes: near_boundary_stripe,
+            ..PipelineConfig::default()
+        };
+        let slab_without =
+            striping_slab_size_for_mode(&cfg_no_analyzer, &plan, 512 * 1024, false).unwrap();
+        assert_eq!(slab_without, 64 * 1024);
+
+        // 110 B entity crossing stripe 0 -> stripe 1 boundary (starts 10 B before boundary, extends 100 B past it)
+        // and a left context cue 100 B before stripe 1's core_start.
+        let entity = format!("CrossBoundaryEntity_{}", "Z".repeat(90));
+        assert_eq!(entity.len(), 110);
+        let left_cue = String::from("LEFT_CUE_MARKER");
+        let seen_slices = Arc::new(Mutex::new(Vec::new()));
+        let analyzer: Arc<dyn AnalyzerBackend> = Arc::new(RecordingBoundaryAnalyzer {
+            entity: entity.clone(),
+            left_cue: left_cue.clone(),
+            seen_slices: Arc::clone(&seen_slices),
+        });
+
+        let cfg_with_analyzer = PipelineConfig {
+            cpu_threads: 2,
+            stripe_size_bytes: near_boundary_stripe,
+            analyzer_backends: vec![Arc::clone(&analyzer)],
+            ..PipelineConfig::default()
+        };
+        let slab_with =
+            striping_slab_size_for_mode(&cfg_with_analyzer, &plan, 512 * 1024, false).unwrap();
+        assert_eq!(
+            slab_with,
+            128 * 1024,
+            "slab size with active analyzers must include >=128 B left + >=128 B right padding"
+        );
+
+        // 2. End-to-end striping check with stripe_size = 512 B across 2 stripes (total 1024 B):
+        let stripe_size = 512u64;
+        let mut raw = vec![b' '; 1024];
+        // Place left_cue at offset 410 (102 B left of stripe 1's core_start = 512, inside 128 B left pad).
+        raw[410..410 + left_cue.len()].copy_from_slice(left_cue.as_bytes());
+        // Place crossing entity starting at 502 (10 B before core_end = 512, ending at 612 = 100 B past core_end).
+        raw[502..502 + entity.len()].copy_from_slice(entity.as_bytes());
+        // Place target marker at 620..640 inside stripe 1 (requires `left_cue` from stripe 1's left pad).
+        let target_marker = b"TARGET_WITH_LEFT_CUE";
+        raw[620..620 + target_marker.len()].copy_from_slice(target_marker);
+
+        let tel = Arc::new(TelemetryTracker::new());
+        let gov = make_exact_slab_gov(4 * 1024 * 1024);
+        let mem = Arc::new(MemoryBackedResultSink::with_telemetry(
+            Arc::clone(&gov),
+            Arc::clone(&tel),
+        ));
+        let sink: Arc<dyn ResultSink> = mem.clone();
+        let cfg_run = PipelineConfig {
+            cpu_threads: 2,
+            stripe_size_bytes: stripe_size,
+            analyzer_backends: vec![analyzer],
+            ..PipelineConfig::default()
+        };
+        let shared = PipelineShared::new(
+            &cfg_run,
+            Arc::clone(&plan),
+            Arc::new(ExtractorRegistry::with_builtin_extractors()),
+            gov,
+            Arc::clone(&sink),
+            Arc::clone(&tel),
+            Arc::new(AtomicBool::new(false)),
+            false,
+        );
+        let state = make_chain_test_state(raw, stripe_size, &tel, None);
+        shared.active_stripes.register(Arc::clone(&state));
+
+        let mut scratch =
+            DetectionScratch::new(&plan, ScratchBudget::new(1024 * 1024).unwrap()).unwrap();
+        let mut writer = sink.open_worker_writer(0).unwrap();
+        while let Some(idx) = state.claim_next_stripe(None) {
+            process_stripe(&state, idx, &shared, &mut scratch, writer.as_mut()).unwrap();
+        }
+        writer.flush().unwrap();
+        drop(writer);
+        sink.finalize().unwrap();
+
+        let slices = seen_slices.lock().unwrap();
+        assert_eq!(slices.len(), 2, "expected 2 analyzer stripe slices");
+        assert!(
+            slices[0].contains(&entity),
+            "stripe 0 analyzer slice must include full boundary-crossing entity via >=128 B right pad"
+        );
+        assert!(
+            slices[1].contains(&left_cue),
+            "stripe 1 analyzer slice must include left_cue via >=128 B left pad"
+        );
+
+        let findings = mem.indexed_findings();
+        assert_eq!(
+            findings.len(),
+            2,
+            "both boundary-crossing entity (via >=128 B right pad) and target needing >=128 B left cue must be detected, got {:?}",
+            findings
+                .iter()
+                .map(|r| (&r.detector_key, &r.locator.segments))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn striping_boundary_arbitration_and_sanitized_context_respect_analyzer_match_extension() {
+        use ads_detect::{
+            AnalyzerBackend, AnalyzerOutput, DetectionPlan, DetectionScratch, ExternalSpanSignal,
+            ScratchBudget,
+        };
+        use ads_extract::ExtractorRegistry;
+        use ads_mask::{MaskConfig, MaskStrategy};
+        use ads_pack::{
+            ADSPACK_MAGIC, ExternalPolicy, Pack, PackLoadLimits, RecognizerSpec, TrustStore,
+            compute_pack_key_id,
+        };
+        use ads_pattern::{BoundaryRule, BoundarySpec};
+        use ads_sink::{MemoryBackedResultSink, ResultSink};
+        use ads_types::Normalizer;
+        use ads_validate::InMemoryDictionaryProvider;
+        use ciborium::cbor;
+        use ed25519_dalek::{Signer, SigningKey};
+        use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+        use std::collections::BTreeSet;
+
+        struct CrossingEntityAnalyzer {
+            entity: String,
+        }
+        impl AnalyzerBackend for CrossingEntityAnalyzer {
+            fn backend_id(&self) -> &'static str {
+                "crossing-entity-ml"
+            }
+            fn analyze_text(&self, text: &str) -> AnalyzerOutput {
+                let signals = text
+                    .find(&self.entity)
+                    .map(|pos| ExternalSpanSignal {
+                        detector_key: String::from("test.short_ml"),
+                        start: pos,
+                        end: pos + self.entity.len(),
+                        field_index: None,
+                        confidence_bp: 9800,
+                        external_llr: 6.0,
+                        boost_only: false,
+                    })
+                    .into_iter()
+                    .collect();
+                AnalyzerOutput {
+                    signals,
+                    fault: None,
+                }
+            }
+        }
+
+        // Short plan: max_left_ctx = 0, max_right_ctx = 0, max_match_bytes = 10 (`SHORT-\d{4}`).
+        // Regex match gets base logit = 0.2 + 0.5 = 0.7 (sigmoid = 0.668);
+        // Standalone ML match gets logit = -1.0 + 6.0 = 5.0 (sigmoid = 0.993) -> ML wins overlap arbitration!
+        let sk = SigningKey::from_bytes(&[78u8; 32]);
+        let dicts = InMemoryDictionaryProvider::new();
+        let d_short = ciborium::Value::Map(vec![
+            (
+                ciborium::Value::Text(String::from("key")),
+                ciborium::Value::Text(String::from("test.short_ml")),
+            ),
+            (
+                ciborium::Value::Text(String::from("version")),
+                ciborium::Value::Text(String::from("1.0.0")),
+            ),
+            (
+                ciborium::Value::Text(String::from("severity")),
+                ciborium::Value::serialized(&ads_types::Severity::High).unwrap(),
+            ),
+            (
+                ciborium::Value::Text(String::from("category")),
+                ciborium::Value::Text(String::from("pii")),
+            ),
+            (
+                ciborium::Value::Text(String::from("tags")),
+                ciborium::Value::Array(Vec::new()),
+            ),
+            (
+                ciborium::Value::Text(String::from("pattern")),
+                ciborium::Value::Text(String::from(r"SHORT-\d{4}")),
+            ),
+            (
+                ciborium::Value::Text(String::from("capabilities_required")),
+                ciborium::Value::Array(Vec::new()),
+            ),
+            (
+                ciborium::Value::Text(String::from("boundary")),
+                ciborium::Value::serialized(&BoundaryRule::symmetric(BoundarySpec::WordUnicode))
+                    .unwrap(),
+            ),
+            (
+                ciborium::Value::Text(String::from("normalizer")),
+                ciborium::Value::serialized(&Normalizer::Raw).unwrap(),
+            ),
+            (
+                ciborium::Value::Text(String::from("normalizer_version")),
+                ciborium::Value::Integer(1u16.into()),
+            ),
+            (
+                ciborium::Value::Text(String::from("validators")),
+                ciborium::Value::Array(Vec::new()),
+            ),
+            (
+                ciborium::Value::Text(String::from("recognizer")),
+                ciborium::Value::serialized(&RecognizerSpec::Regex).unwrap(),
+            ),
+            (
+                ciborium::Value::Text(String::from("scoring")),
+                cbor!({
+                    "prior" => 0.2f64,
+                    "report_threshold" => 0.5f64,
+                    "pattern_llr" => 0.5f64,
+                    "left_ctx" => 0usize,
+                    "right_ctx" => 0usize,
+                    "context_weights" => BTreeMap::<String, f64>::new(),
+                    "field_weights" => BTreeMap::<String, f64>::new(),
+                    "external_llr_weight" => 1.0f64,
+                })
+                .unwrap(),
+            ),
+            (
+                ciborium::Value::Text(String::from("mask_default")),
+                ciborium::Value::serialized(&MaskConfig {
+                    strategy: MaskStrategy::PreserveFormat,
+                    keep_first: 2,
+                    keep_last: 2,
+                    mask_char: '*',
+                })
+                .unwrap(),
+            ),
+            (
+                ciborium::Value::Text(String::from("external")),
+                ciborium::Value::serialized(&ExternalPolicy {
+                    allow_standalone: true,
+                    standalone_prior: Some(-1.0),
+                    standalone_llr_weight: Some(1.0),
+                    ..ExternalPolicy::default()
+                })
+                .unwrap(),
+            ),
+        ]);
+
+        let payload = cbor!({
+            "pack_version" => "1.0.0",
+            "min_engine_abi" => 2u16,
+            "detectors" => [d_short],
+            "dictionaries" => ciborium::Value::serialized(&dicts).unwrap(),
+            "locales" => ciborium::Value::serialized(&BTreeMap::<String, String>::new()).unwrap()
+        })
+        .unwrap();
+        let mut cbor_bytes = Vec::new();
+        ciborium::into_writer(&payload, &mut cbor_bytes).unwrap();
+        let compressed = compress_to_vec(cbor_bytes.as_slice(), CompressionLevel::Fastest);
+        let vk = sk.verifying_key();
+        let key_id = compute_pack_key_id(vk.as_bytes());
+        let mut header = Vec::with_capacity(64);
+        header.extend_from_slice(ADSPACK_MAGIC);
+        header.extend_from_slice(&64u32.to_le_bytes());
+        header.extend_from_slice(&0u32.to_le_bytes());
+        header.extend_from_slice(&key_id);
+        header.extend_from_slice(&(cbor_bytes.len() as u64).to_le_bytes());
+        header.extend_from_slice(&(compressed.len() as u64).to_le_bytes());
+        let mut signed_msg = Vec::with_capacity(header.len() + compressed.len());
+        signed_msg.extend_from_slice(&header);
+        signed_msg.extend_from_slice(&compressed);
+        let sig = sk.sign(&signed_msg);
+        let mut container = Vec::with_capacity(header.len() + 64 + compressed.len());
+        container.extend_from_slice(&header);
+        container.extend_from_slice(&sig.to_bytes());
+        container.extend_from_slice(&compressed);
+        let mut trust = TrustStore::empty();
+        trust.add_pubkey(vk.as_bytes()).unwrap();
+        let pack =
+            Arc::new(Pack::from_bytes(&container, &trust, &PackLoadLimits::default()).unwrap());
+        let plan = Arc::new(DetectionPlan::from_pack(pack, &BTreeSet::new()).unwrap());
+        assert_eq!(plan.max_match_bytes(), 10);
+
+        // 110 B standalone ML entity crossing stripe 0 -> stripe 1 boundary (502..612):
+        // Contains `SHORT-1234` at offset 550..560 (inside stripe 1, past core_start + plan.max_match_bytes = 522)
+        // and a distinctive tail `TAILSECRET` at 602..612.
+        let entity = format!(
+            "CrossEntity_{} SHORT-1234 {}TAILSECRET",
+            "A".repeat(35),
+            "B".repeat(41)
+        );
+        assert_eq!(entity.len(), 110);
+        let stripe_size = 512u64;
+        let mut raw = vec![b' '; 1024];
+        raw[502..502 + entity.len()].copy_from_slice(entity.as_bytes());
+        // Nearby regex finding at 620..630 whose radius=32 sanitized_context reaches back to 588 (inside 502..612).
+        raw[620..630].copy_from_slice(b"SHORT-9999");
+
+        let analyzer: Arc<dyn AnalyzerBackend> = Arc::new(CrossingEntityAnalyzer { entity });
+        let tel = Arc::new(TelemetryTracker::new());
+        let gov = make_exact_slab_gov(4 * 1024 * 1024);
+        let mem = Arc::new(MemoryBackedResultSink::with_telemetry(
+            Arc::clone(&gov),
+            Arc::clone(&tel),
+        ));
+        let sink: Arc<dyn ResultSink> = mem.clone();
+        let cfg = PipelineConfig {
+            cpu_threads: 2,
+            stripe_size_bytes: stripe_size,
+            context_store_policy: ContextStorePolicy::SanitizedAllFindings { radius_chars: 32 },
+            analyzer_backends: vec![analyzer],
+            ..PipelineConfig::default()
+        };
+        let shared = PipelineShared::new(
+            &cfg,
+            Arc::clone(&plan),
+            Arc::new(ExtractorRegistry::with_builtin_extractors()),
+            gov,
+            Arc::clone(&sink),
+            Arc::clone(&tel),
+            Arc::new(AtomicBool::new(false)),
+            false,
+        );
+        let state = make_chain_test_state(raw, stripe_size, &tel, None);
+        shared.active_stripes.register(Arc::clone(&state));
+
+        let mut scratch =
+            DetectionScratch::new(&plan, ScratchBudget::new(1024 * 1024).unwrap()).unwrap();
+        let mut writer = sink.open_worker_writer(0).unwrap();
+        while let Some(idx) = state.claim_next_stripe(None) {
+            process_stripe(&state, idx, &shared, &mut scratch, writer.as_mut()).unwrap();
+        }
+        writer.flush().unwrap();
+        drop(writer);
+        sink.finalize().unwrap();
+
+        let findings = mem.indexed_findings();
+        // Expect exactly 2 findings: winning crossing ML entity (502..612) and SHORT-9999 (620..630).
+        // Overlapping SHORT-1234 (550..560) must be arbitrated in BoundaryMergeState, NOT emitted as interior!
+        assert_eq!(
+            findings.len(),
+            2,
+            "overlapping SHORT-1234 inside crossing ML entity tail must be arbitrated, got {:?}",
+            findings
+                .iter()
+                .map(|r| (&r.detector_key, &r.locator.segments))
+                .collect::<Vec<_>>()
+        );
+
+        let nearby = findings
+            .iter()
+            .find(|r| {
+                r.locator.segments == vec![LocatorSegment::FileByteRange { start: 620, end: 630 }]
+            })
+            .expect("SHORT-9999 finding at 620..630 must be emitted");
+        let ctx = nearby
+            .sanitized_context
+            .as_deref()
+            .expect("SHORT-9999 sanitized_context must be present");
+        assert!(
+            !ctx.contains("TAILSECRET"),
+            "SanitizedAllFindings must mask crossing ML entity tail in SHORT-9999 context: {ctx}"
+        );
     }
 }

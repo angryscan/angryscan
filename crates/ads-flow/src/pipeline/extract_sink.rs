@@ -3364,4 +3364,353 @@ mod tests {
             "window 3 analyzer slice must NOT re-scan LONGSECRET- starting 190 B left of core_start (>128 B)"
         );
     }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn pending_tail_sanitized_all_findings_masks_standalone_ml_neighbors_across_core_boundaries() {
+        use ads_detect::{
+            AnalyzerBackend, AnalyzerOutput, DetectionPlan, DetectionScratch, ExternalSpanSignal,
+            ScratchBudget,
+        };
+        use ads_mask::{MaskConfig, MaskStrategy};
+        use ads_pack::{
+            ADSPACK_MAGIC, ExternalPolicy, Pack, PackLoadLimits, RecognizerSpec, TrustStore,
+            compute_pack_key_id,
+        };
+        use ads_pattern::{BoundaryRule, BoundarySpec};
+        use ads_sink::{FindingBatch, WorkerResultWriter};
+        use ads_types::Normalizer;
+        use ads_validate::InMemoryDictionaryProvider;
+        use ciborium::cbor;
+        use ed25519_dalek::{Signer, SigningKey};
+        use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+        use std::collections::{BTreeMap, BTreeSet};
+
+        struct MultiTermAnalyzer {
+            terms: Vec<String>,
+        }
+
+        impl AnalyzerBackend for MultiTermAnalyzer {
+            fn backend_id(&self) -> &'static str {
+                "test.multi_term_ml"
+            }
+
+            fn analyze_text(&self, text: &str) -> AnalyzerOutput {
+                let mut signals = Vec::new();
+                for term in &self.terms {
+                    let mut search_from = 0;
+                    while let Some(rel) = text[search_from..].find(term.as_str()) {
+                        let start = search_from + rel;
+                        let end = start + term.len();
+                        signals.push(ExternalSpanSignal {
+                            detector_key: String::from("ru.person_name"),
+                            start,
+                            end,
+                            field_index: None,
+                            confidence_bp: 9200,
+                            external_llr: 4.0,
+                            boost_only: false,
+                        });
+                        search_from = end;
+                    }
+                }
+                AnalyzerOutput {
+                    signals,
+                    fault: None,
+                }
+            }
+        }
+
+        struct CollectFindingsWriter(Vec<FindingRecord>);
+        impl WorkerResultWriter for CollectFindingsWriter {
+            fn try_emit_batch(&mut self, batch: FindingBatch) -> Result<(), SinkError> {
+                self.emit_batch(batch)
+            }
+            fn emit_batch(&mut self, batch: FindingBatch) -> Result<(), SinkError> {
+                self.0.extend(batch.findings);
+                Ok(())
+            }
+            fn flush(&mut self) -> Result<(), SinkError> {
+                Ok(())
+            }
+        }
+
+        let sk = SigningKey::from_bytes(&[43u8; 32]);
+        let dicts = InMemoryDictionaryProvider::new();
+        let d_person = ciborium::Value::Map(vec![
+            (
+                ciborium::Value::Text(String::from("key")),
+                ciborium::Value::Text(String::from("ru.person_name")),
+            ),
+            (
+                ciborium::Value::Text(String::from("version")),
+                ciborium::Value::Text(String::from("1.0.0")),
+            ),
+            (
+                ciborium::Value::Text(String::from("severity")),
+                ciborium::Value::serialized(&Severity::High).unwrap(),
+            ),
+            (
+                ciborium::Value::Text(String::from("category")),
+                ciborium::Value::Text(String::from("pii")),
+            ),
+            (
+                ciborium::Value::Text(String::from("tags")),
+                ciborium::Value::Array(Vec::new()),
+            ),
+            (
+                ciborium::Value::Text(String::from("pattern")),
+                ciborium::Value::Text(String::from(r"NEVER_MATCH_PERSON_[A-Za-z]{1,64}")),
+            ),
+            (
+                ciborium::Value::Text(String::from("capabilities_required")),
+                ciborium::Value::Array(Vec::new()),
+            ),
+            (
+                ciborium::Value::Text(String::from("boundary")),
+                ciborium::Value::serialized(&BoundaryRule::symmetric(BoundarySpec::WordUnicode))
+                    .unwrap(),
+            ),
+            (
+                ciborium::Value::Text(String::from("normalizer")),
+                ciborium::Value::serialized(&Normalizer::Raw).unwrap(),
+            ),
+            (
+                ciborium::Value::Text(String::from("normalizer_version")),
+                ciborium::Value::Integer(1u16.into()),
+            ),
+            (
+                ciborium::Value::Text(String::from("validators")),
+                ciborium::Value::Array(Vec::new()),
+            ),
+            (
+                ciborium::Value::Text(String::from("recognizer")),
+                ciborium::Value::serialized(&RecognizerSpec::Regex).unwrap(),
+            ),
+            (
+                ciborium::Value::Text(String::from("scoring")),
+                cbor!({
+                    "prior" => -5.0f64,
+                    "report_threshold" => 0.5f64,
+                    "pattern_llr" => 0.0f64,
+                    "left_ctx" => 0usize,
+                    "right_ctx" => 0usize,
+                    "context_weights" => BTreeMap::<String, f64>::new(),
+                    "field_weights" => BTreeMap::<String, f64>::new(),
+                    "external_llr_weight" => 1.0f64,
+                })
+                .unwrap(),
+            ),
+            (
+                ciborium::Value::Text(String::from("mask_default")),
+                ciborium::Value::serialized(&MaskConfig {
+                    strategy: MaskStrategy::PreserveFormat,
+                    keep_first: 2,
+                    keep_last: 2,
+                    mask_char: '*',
+                })
+                .unwrap(),
+            ),
+            (
+                ciborium::Value::Text(String::from("external")),
+                ciborium::Value::serialized(&ExternalPolicy {
+                    allow_standalone: true,
+                    standalone_prior: Some(-1.0),
+                    standalone_llr_weight: Some(1.0),
+                    ..ExternalPolicy::default()
+                })
+                .unwrap(),
+            ),
+        ]);
+
+        let payload = cbor!({
+            "pack_version" => "1.0.0",
+            "min_engine_abi" => 2u16,
+            "detectors" => [d_person],
+            "dictionaries" => ciborium::Value::serialized(&dicts).unwrap(),
+            "locales" => ciborium::Value::serialized(&BTreeMap::<String, String>::new()).unwrap()
+        })
+        .unwrap();
+        let mut cbor_bytes = Vec::new();
+        ciborium::into_writer(&payload, &mut cbor_bytes).unwrap();
+        let compressed = compress_to_vec(cbor_bytes.as_slice(), CompressionLevel::Fastest);
+        let vk = sk.verifying_key();
+        let key_id = compute_pack_key_id(vk.as_bytes());
+        let mut header = Vec::with_capacity(64);
+        header.extend_from_slice(ADSPACK_MAGIC);
+        header.extend_from_slice(&64u32.to_le_bytes());
+        header.extend_from_slice(&0u32.to_le_bytes());
+        header.extend_from_slice(&key_id);
+        header.extend_from_slice(&(cbor_bytes.len() as u64).to_le_bytes());
+        header.extend_from_slice(&(compressed.len() as u64).to_le_bytes());
+        let mut signed_msg = Vec::with_capacity(header.len() + compressed.len());
+        signed_msg.extend_from_slice(&header);
+        signed_msg.extend_from_slice(&compressed);
+        let sig = sk.sign(&signed_msg);
+        let mut container = Vec::with_capacity(header.len() + 64 + compressed.len());
+        container.extend_from_slice(&header);
+        container.extend_from_slice(&sig.to_bytes());
+        container.extend_from_slice(&compressed);
+        let mut trust = TrustStore::empty();
+        trust.add_pubkey(vk.as_bytes()).unwrap();
+        let pack =
+            Arc::new(Pack::from_bytes(&container, &trust, &PackLoadLimits::default()).unwrap());
+        let plan = Arc::new(DetectionPlan::from_pack(pack, &BTreeSet::new()).unwrap());
+
+        let left_person = "AliceLeftNeighbor";
+        let right_person = "BobRightNeighbor";
+        let analyzer: Arc<dyn AnalyzerBackend> = Arc::new(MultiTermAnalyzer {
+            terms: vec![left_person.to_owned(), right_person.to_owned()],
+        });
+
+        let cfg = super::super::config::PipelineConfig {
+            context_store_policy: ContextStorePolicy::SanitizedAllFindings { radius_chars: 120 },
+            analyzer_backends: vec![analyzer],
+            ..Default::default()
+        };
+        let shared = make_test_shared(&cfg, Arc::clone(&plan));
+        let overlap_bytes = compute_text_overlap_bytes(&shared);
+
+        // Place `left_person` just before window 1's `core_end` (4000) and `right_person`
+        // just after window 1's `core_end` (within the 128 B analyzer right/left pad):
+        // - In window 1 (`core = 0..4000`): `left_person` is in core, `right_person` is in right pad.
+        // - In window 2 (`core = 4000..end`): `left_person` is in left pad, `right_person` is in core.
+        let boundary = 4000usize;
+        let mut full_stream = String::new();
+        while full_stream.len() < boundary - 30 {
+            full_stream.push_str("aa ");
+        }
+        let left_start = full_stream.len();
+        full_stream.push_str(left_person);
+        let left_end = full_stream.len();
+        assert!(left_end < boundary);
+        while full_stream.len() < boundary + 10 {
+            full_stream.push(' ');
+        }
+        let right_start = full_stream.len();
+        full_stream.push_str(right_person);
+        let right_end = full_stream.len();
+        full_stream.push(' ');
+        assert!(right_start > boundary && right_end < boundary + 128);
+        let chunk1_len = boundary + overlap_bytes;
+        while full_stream.len() < chunk1_len + 300 {
+            full_stream.push_str("bb ");
+        }
+
+        let mut scratch = DetectionScratch::new(&plan, ScratchBudget::default()).unwrap();
+        let mut writer = CollectFindingsWriter(Vec::new());
+        let mut stats = ObjectScanAccum::default();
+        let mut emitter = BatchEmitter::new(&mut writer, 64 * 1024);
+        let mut target = FindingsStageTarget::Root {
+            active_handle: None,
+            stats: &mut stats,
+            emitter: &mut emitter,
+            flush_when_full: true,
+        };
+
+        let chunk1 = &full_stream[..chunk1_len];
+        let chunk2 = &full_stream[chunk1_len..];
+        let mut tail = PendingTailState::default();
+        let loc1 = vec![LocatorSegment::FileByteRange {
+            start: 0,
+            end: chunk1.len() as u64,
+        }];
+        let meta1 = classify_chunk_meta(chunk1.len(), &loc1, Some(0), None);
+        tail.push_and_maybe_scan(
+            1,
+            "file:///ml_neighbors.txt",
+            chunk1,
+            meta1,
+            Some(0),
+            overlap_bytes,
+            &shared,
+            &mut scratch,
+            &mut target,
+        )
+        .unwrap();
+
+        let loc2 = vec![LocatorSegment::FileByteRange {
+            start: chunk1.len() as u64,
+            end: full_stream.len() as u64,
+        }];
+        let meta2 = classify_chunk_meta(chunk2.len(), &loc2, Some(chunk1.len() as u64), None);
+        tail.push_and_maybe_scan(
+            1,
+            "file:///ml_neighbors.txt",
+            chunk2,
+            meta2,
+            Some(chunk1.len() as u64),
+            overlap_bytes,
+            &shared,
+            &mut scratch,
+            &mut target,
+        )
+        .unwrap();
+        tail.flush(
+            1,
+            "file:///ml_neighbors.txt",
+            &shared,
+            &mut scratch,
+            &mut target,
+        )
+        .unwrap();
+        emitter.flush_pending_batches().unwrap();
+
+        // Both standalone ML entities must be emitted exactly once (no duplicates!).
+        assert_eq!(
+            writer.0.len(),
+            2,
+            "expected exactly 2 standalone ML findings without duplication, got {}",
+            writer.0.len()
+        );
+
+        let left_finding = writer
+            .0
+            .iter()
+            .find(|r| {
+                r.locator.segments
+                    == vec![LocatorSegment::FileByteRange {
+                        start: left_start as u64,
+                        end: left_end as u64,
+                    }]
+            })
+            .expect("left standalone ML finding must be emitted");
+        let right_finding = writer
+            .0
+            .iter()
+            .find(|r| {
+                r.locator.segments
+                    == vec![LocatorSegment::FileByteRange {
+                        start: right_start as u64,
+                        end: right_end as u64,
+                    }]
+            })
+            .expect("right standalone ML finding must be emitted");
+
+        let left_ctx = left_finding
+            .sanitized_context
+            .as_deref()
+            .expect("left finding sanitized_context must be present");
+        assert!(
+            !left_ctx.contains(right_person),
+            "left finding sanitized_context must mask right-padding standalone ML neighbor: {left_ctx}"
+        );
+        assert!(
+            left_ctx.contains("Bo************or"),
+            "left finding sanitized_context must contain masked right neighbor: {left_ctx}"
+        );
+
+        let right_ctx = right_finding
+            .sanitized_context
+            .as_deref()
+            .expect("right finding sanitized_context must be present");
+        assert!(
+            !right_ctx.contains(left_person),
+            "right finding sanitized_context must mask left-padding standalone ML neighbor: {right_ctx}"
+        );
+        assert!(
+            right_ctx.contains("Al*************or"),
+            "right finding sanitized_context must contain masked left neighbor: {right_ctx}"
+        );
+    }
 }

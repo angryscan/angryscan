@@ -1078,3 +1078,244 @@ fn window_analyzer_slicing_max_standalone_match_bytes_and_dedup() {
     );
     assert!((ml_hits[0].confidence - sigmoid(3.0)).abs() < 1e-12);
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn surviving_regex_absorbs_all_matching_signals_from_multiple_analyzers() {
+    let sk = signing_key(108);
+    let dicts = InMemoryDictionaryProvider::new();
+
+    // Test both immediate (no custom validator) and deferred (custom validator) regex paths.
+    for with_custom_validator in [false, true] {
+        let validators: Vec<ValidatorSpec> = if with_custom_validator {
+            vec![ValidatorSpec::CustomValidator {
+                plugin_id: String::from("test.pass"),
+            }]
+        } else {
+            Vec::new()
+        };
+        let d_fio = make_detector(
+            "ru.full_name",
+            r"Иван Петров",
+            &BoundaryRule::symmetric(BoundarySpec::WordUnicode),
+            &validators,
+            0.5,
+            0.6,
+            0.5,
+            1.0,
+            Some(&ExternalPolicy {
+                allow_standalone: true,
+                standalone_prior: Some(-1.0),
+                standalone_llr_weight: Some(1.0),
+                ..ExternalPolicy::default()
+            }),
+        );
+
+        let pack = build_signed_pack(&sk, &[d_fio], &dicts);
+        let plan = DetectionPlan::from_pack(pack, &BTreeSet::new()).unwrap();
+        let mut scratch = plan
+            .new_scratch(ScratchBudget::new(DEFAULT_SCRATCH_MAX_BYTES).unwrap())
+            .unwrap();
+
+        let text = "Иван Петров";
+        // Analyzer 1 emits boost_only exact signal with higher LLR (4.0) so it wins match_external_llr.
+        let a1: Arc<dyn AnalyzerBackend> = Arc::new(FnAnalyzer {
+            id: "boost-exact",
+            f: Box::new(|t| AnalyzerOutput {
+                signals: vec![ExternalSpanSignal {
+                    detector_key: String::from("ru.full_name"),
+                    start: 0,
+                    end: t.len(),
+                    field_index: None,
+                    confidence_bp: 9500,
+                    external_llr: 4.0,
+                    boost_only: true,
+                }],
+                fault: None,
+            }),
+        });
+        // Analyzer 2 emits standalone-capable exact/overlapping signal (3.0) on the same regex span.
+        let a2: Arc<dyn AnalyzerBackend> = Arc::new(FnAnalyzer {
+            id: "standalone-dup",
+            f: Box::new(|t| AnalyzerOutput {
+                signals: vec![ExternalSpanSignal {
+                    detector_key: String::from("ru.full_name"),
+                    start: 0,
+                    end: t.len(),
+                    field_index: None,
+                    confidence_bp: 9000,
+                    external_llr: 3.0,
+                    boost_only: false,
+                }],
+                fault: None,
+            }),
+        });
+
+        let pass_validator = FixedCustomValidator {
+            verdict: Verdict::Pass,
+        };
+        let custom: Option<&dyn CustomValidator> = if with_custom_validator {
+            Some(&pass_validator)
+        } else {
+            None
+        };
+
+        let win = StreamOverlapWindow {
+            window_start: 0,
+            window_end: text.len() as u64,
+            core_start: 0,
+            core_end: text.len() as u64,
+            is_bof: true,
+            is_eof: true,
+        };
+        let out = scan_window_candidates_with_analyzers(
+            &plan,
+            &mut scratch,
+            WindowSlice {
+                bytes: text,
+                window: win,
+            },
+            ScanProfile::Balanced,
+            custom,
+            &[Arc::clone(&a1), Arc::clone(&a2)],
+        )
+        .unwrap();
+
+        assert_eq!(
+            out.candidates.len(),
+            1,
+            "with_custom={with_custom_validator}: surviving regex must absorb ALL matching ML signals, got {:?}",
+            out.candidates
+        );
+        assert!(
+            !out.candidates[0]
+                .flags
+                .contains(FindingFlags::EXTERNAL_ANALYZER),
+            "with_custom={with_custom_validator}: surviving candidate must be regex, not leaked standalone ML"
+        );
+        assert!((out.candidates[0].confidence - sigmoid(5.0)).abs() < 1e-12);
+
+        // Also check record path (RustRecordDriver).
+        let out_rec = scan_record_with_analyzers(
+            &plan,
+            &mut scratch,
+            &[RecordField {
+                name: "fio",
+                value: text,
+            }],
+            ScanProfile::Balanced,
+            custom,
+            &[a1, a2],
+        )
+        .unwrap();
+        assert_eq!(out_rec.findings.len(), 1);
+        assert!(
+            !out_rec.findings[0]
+                .flags
+                .contains(FindingFlags::EXTERNAL_ANALYZER)
+        );
+        assert!((out_rec.findings[0].confidence - sigmoid(5.0)).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn negative_exact_signal_does_not_shadow_positive_overlapping_signal() {
+    let sk = signing_key(109);
+    let dicts = InMemoryDictionaryProvider::new();
+
+    // Base logit = -2.0 + 0.5 = -1.5 (sigmoid = 0.182 < 0.6) -> regex alone fails threshold.
+    // With positive boost +3.0 => logit = +1.5 (sigmoid = 0.818 >= 0.6) -> regex survives!
+    let d_fio = make_detector(
+        "ru.full_name",
+        r"Иван Петров",
+        &BoundaryRule::symmetric(BoundarySpec::WordUnicode),
+        &[],
+        -2.0,
+        0.6,
+        0.5,
+        1.0,
+        Some(&ExternalPolicy {
+            allow_standalone: true,
+            standalone_prior: Some(-1.0),
+            standalone_llr_weight: Some(1.0),
+            ..ExternalPolicy::default()
+        }),
+    );
+
+    let pack = build_signed_pack(&sk, &[d_fio], &dicts);
+    let plan = DetectionPlan::from_pack(pack, &BTreeSet::new()).unwrap();
+    let mut scratch = plan
+        .new_scratch(ScratchBudget::new(DEFAULT_SCRATCH_MAX_BYTES).unwrap())
+        .unwrap();
+
+    let text = "Иван Петров";
+    let overlap_end = "Иван Петр".len(); // 17 B of 21 B => IoU = 17/21 >= 0.5
+
+    // Analyzer 1 emits a negative (-2.0) signal on the EXACT span.
+    let neg_exact: Arc<dyn AnalyzerBackend> = Arc::new(FnAnalyzer {
+        id: "neg-exact",
+        f: Box::new(|t| AnalyzerOutput {
+            signals: vec![ExternalSpanSignal {
+                detector_key: String::from("ru.full_name"),
+                start: 0,
+                end: t.len(),
+                field_index: None,
+                confidence_bp: 1000,
+                external_llr: -2.0,
+                boost_only: false,
+            }],
+            fault: None,
+        }),
+    });
+    // Analyzer 2 emits a positive (+3.0) standalone-capable signal on an overlapping span (IoU >= 0.5).
+    let pos_overlap: Arc<dyn AnalyzerBackend> = Arc::new(FnAnalyzer {
+        id: "pos-overlap",
+        f: Box::new(move |_| AnalyzerOutput {
+            signals: vec![ExternalSpanSignal {
+                detector_key: String::from("ru.full_name"),
+                start: 0,
+                end: overlap_end,
+                field_index: None,
+                confidence_bp: 9000,
+                external_llr: 3.0,
+                boost_only: false,
+            }],
+            fault: None,
+        }),
+    });
+
+    let win = StreamOverlapWindow {
+        window_start: 0,
+        window_end: text.len() as u64,
+        core_start: 0,
+        core_end: text.len() as u64,
+        is_bof: true,
+        is_eof: true,
+    };
+    let out = scan_window_candidates_with_analyzers(
+        &plan,
+        &mut scratch,
+        WindowSlice {
+            bytes: text,
+            window: win,
+        },
+        ScanProfile::Balanced,
+        None,
+        &[Arc::clone(&neg_exact), Arc::clone(&pos_overlap)],
+    )
+    .unwrap();
+
+    assert_eq!(
+        out.candidates.len(),
+        1,
+        "regex must receive +3.0 boost (not shadowed by -2.0) and absorb the positive signal: {:?}",
+        out.candidates
+    );
+    assert!(
+        !out.candidates[0]
+            .flags
+            .contains(FindingFlags::EXTERNAL_ANALYZER),
+        "positive overlapping signal must be absorbed by surviving regex"
+    );
+    assert!((out.candidates[0].confidence - sigmoid(1.5)).abs() < 1e-12);
+}

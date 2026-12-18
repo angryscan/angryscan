@@ -860,7 +860,7 @@ fn prepare_active_signals<'a>(
         if detector_id.as_usize() >= pack_count {
             continue;
         }
-        if !sig.external_llr.is_finite() {
+        if !sig.external_llr.is_finite() || sig.external_llr <= 0.0 {
             continue;
         }
         let det = &plan.inner.inputs.detectors[detector_id.as_usize()].detector;
@@ -878,40 +878,61 @@ fn prepare_active_signals<'a>(
     active
 }
 
+#[inline]
+fn signal_matches_span(sig: &ExternalSpanSignal, span_start: usize, span_end: usize) -> bool {
+    let ov_start = span_start.max(sig.start);
+    let ov_end = span_end.min(sig.end);
+    let inter = ov_end.saturating_sub(ov_start);
+    if inter == 0 {
+        return false;
+    }
+    let union_start = span_start.min(sig.start);
+    let union_end = span_end.max(sig.end);
+    let union = union_end.saturating_sub(union_start);
+    let matches_iou = (inter as u128).saturating_mul(2) >= (union as u128);
+    let matches_boost_contains =
+        sig.boost_only && sig.start >= span_start && sig.end <= span_end;
+    matches_iou || matches_boost_contains
+}
+
+fn mark_matching_signals_absorbed(
+    active_signals: &mut [ActiveExternalSignal<'_>],
+    detector_id: DetectorId,
+    span_start: usize,
+    span_end: usize,
+) {
+    for item in active_signals.iter_mut() {
+        if item.detector_id == detector_id && signal_matches_span(item.sig, span_start, span_end) {
+            item.matched = true;
+        }
+    }
+}
+
 fn match_external_llr(
     active_signals: &[ActiveExternalSignal<'_>],
     detector_id: DetectorId,
     span_start: usize,
     span_end: usize,
-) -> (f64, Option<usize>) {
+) -> (f64, bool) {
     if active_signals.is_empty() {
-        return (0.0, None);
+        return (0.0, false);
     }
-    let mut best: Option<(bool, usize, f64, usize)> = None;
-    for (idx, item) in active_signals.iter().enumerate() {
+    let mut best: Option<(bool, usize, f64)> = None;
+    for item in active_signals {
         if item.detector_id != detector_id {
+            continue;
+        }
+        if !signal_matches_span(item.sig, span_start, span_end) {
             continue;
         }
         let ov_start = span_start.max(item.sig.start);
         let ov_end = span_end.min(item.sig.end);
         let inter = ov_end.saturating_sub(ov_start);
-        if inter == 0 {
-            continue;
-        }
-        let union_start = span_start.min(item.sig.start);
-        let union_end = span_end.max(item.sig.end);
-        let union = union_end.saturating_sub(union_start);
-        let matches_iou = (inter as u128).saturating_mul(2) >= (union as u128);
-        let matches_boost_contains =
-            item.sig.boost_only && item.sig.start >= span_start && item.sig.end <= span_end;
-        if !(matches_iou || matches_boost_contains) {
-            continue;
-        }
         let is_exact = item.sig.start == span_start && item.sig.end == span_end;
-        let cand = (is_exact, inter, item.ext_llr, idx);
+        let cand = (is_exact, inter, item.ext_llr);
         let replace = match best {
             None => true,
-            Some((b_exact, b_len, b_llr, _)) => {
+            Some((b_exact, b_len, b_llr)) => {
                 (is_exact, inter) > (b_exact, b_len)
                     || ((is_exact, inter) == (b_exact, b_len)
                         && item.ext_llr.total_cmp(&b_llr).is_gt())
@@ -921,7 +942,7 @@ fn match_external_llr(
             best = Some(cand);
         }
     }
-    best.map_or((0.0, None), |(_, _, llr, idx)| (llr, Some(idx)))
+    best.map_or((0.0, false), |(_, _, llr)| (llr, true))
 }
 
 const ANALYZER_LEFT_PAD_BYTES: usize = 128;
@@ -1073,7 +1094,7 @@ fn score_and_validate_pack_candidate(
     span_end: usize,
     from_recognizer: bool,
     raw_external_llr: f64,
-    matched_signal_idx: Option<usize>,
+    matched_rel_span: Option<(usize, usize)>,
     collect_subthreshold: bool,
     engine_peak: usize,
     ctx_lower_buf: &mut Vec<u8>,
@@ -1181,7 +1202,7 @@ fn score_and_validate_pack_candidate(
         rule_index,
         resolved,
         from_recognizer,
-        matched_signal_idx,
+        matched_rel_span,
         normalized.as_bytes(),
         base_candidate,
         logit_base,
@@ -1202,7 +1223,7 @@ fn validate_or_defer_pack_candidate(
     rule_index: usize,
     resolved: &ResolvedDetector,
     from_recognizer: bool,
-    matched_signal_idx: Option<usize>,
+    matched_rel_span: Option<(usize, usize)>,
     normalized: &[u8],
     base_candidate: Candidate,
     logit_base: f64,
@@ -1280,7 +1301,7 @@ fn validate_or_defer_pack_candidate(
         logit_base,
         passes_phase1,
         phase_candidate_idx,
-        matched_signal_idx,
+        matched_rel_span,
         strength_override,
         custom_batch,
     ) {
@@ -1330,7 +1351,7 @@ fn eval_candidate_span(
     base_other_bytes: usize,
     phase_candidate_idx: usize,
     custom_batch: &mut CustomBatchScratch,
-) -> Result<(ScoreValidateOutcome, Option<usize>), DetectError> {
+) -> Result<(ScoreValidateOutcome, bool), DetectError> {
     let inputs = &eval.plan.inner.inputs;
     let pack_count = inputs.detectors.len();
     let abs_start = eval.window_offset + raw.start;
@@ -1361,13 +1382,14 @@ fn eval_candidate_span(
                 passes_phase1: true,
                 rejected: false,
             }),
-            None,
+            false,
         ));
     }
 
     let detector_id = inputs.detectors[raw.rule_index].id;
-    let (raw_external_llr, matched_signal_idx) =
+    let (raw_external_llr, has_signal_match) =
         match_external_llr(active_signals, detector_id, raw.start, raw.end);
+    let matched_rel_span = has_signal_match.then_some((raw.start, raw.end));
     let outcome = score_and_validate_pack_candidate(
         eval,
         raw.rule_index,
@@ -1375,7 +1397,7 @@ fn eval_candidate_span(
         raw.end,
         true,
         raw_external_llr,
-        matched_signal_idx,
+        matched_rel_span,
         collect_subthreshold,
         engine_peak,
         ctx_lower_buf,
@@ -1387,11 +1409,11 @@ fn eval_candidate_span(
     )?;
     if let ScoreValidateOutcome::Ready(pc) = outcome
         && pc.passes_phase1
-        && let Some(sig_idx) = matched_signal_idx
+        && let Some((rel_start, rel_end)) = matched_rel_span
     {
-        active_signals[sig_idx].matched = true;
+        mark_matching_signals_absorbed(active_signals, detector_id, rel_start, rel_end);
     }
-    Ok((outcome, matched_signal_idx))
+    Ok((outcome, has_signal_match))
 }
 
 #[inline]
@@ -1633,7 +1655,6 @@ fn collect_window_text_candidates(
     window_text: &str,
     window_offset: usize,
     core_range: Range<usize>,
-    standalone_core_range: Range<usize>,
     is_bof: bool,
     is_eof: bool,
     profile: ScanProfile,
@@ -1742,7 +1763,7 @@ fn collect_window_text_candidates(
         plan,
         &active_signals,
         window_text,
-        Some(&standalone_core_range),
+        Some(&win_ctx.core_range),
         is_bof,
         is_eof,
     );
@@ -1803,10 +1824,14 @@ fn flush_window_custom_validators(
         if let Some((strength, flags)) = finish_pending_candidate(pending, &scratch.custom_batch) {
             let merged_flags = pending.candidate.flags | flags;
             if pending.passes_phase1
-                && let Some(sig_idx) = pending.matched_signal_idx
-                && let Some(sig) = active_signals.get_mut(sig_idx)
+                && let Some((rel_start, rel_end)) = pending.matched_rel_span
             {
-                sig.matched = true;
+                mark_matching_signals_absorbed(
+                    active_signals,
+                    pending.candidate.detector_id,
+                    rel_start,
+                    rel_end,
+                );
             }
             if let Some(diag) = out_candidates.as_deref_mut() {
                 diag.push(CalibrationCandidate {
@@ -2012,7 +2037,6 @@ fn scan_text_with_signals_tracked(
         text,
         0,
         0..text.len(),
-        0..text.len(),
         true,
         true,
         profile,
@@ -2046,7 +2070,6 @@ fn scan_text_candidates_with_signals_tracked(
         scratch,
         text,
         0,
-        0..text.len(),
         0..text.len(),
         true,
         true,
@@ -2173,11 +2196,15 @@ impl RustRecordDriver<'_> {
                 pc.candidate.flags |= flags;
                 pc.rejected = false;
                 if pending.passes_phase1
-                    && let Some(sig_idx) = pending.matched_signal_idx
+                    && let Some((rel_start, rel_end)) = pending.matched_rel_span
                     && let Some(sigs) = active_signals.as_deref_mut()
-                    && let Some(sig) = sigs.get_mut(sig_idx)
                 {
-                    sig.matched = true;
+                    mark_matching_signals_absorbed(
+                        sigs,
+                        pending.candidate.detector_id,
+                        rel_start,
+                        rel_end,
+                    );
                 }
             }
         }
@@ -2257,7 +2284,7 @@ impl RecordScanDriver for RustRecordDriver<'_> {
             };
             let base_phase = phase_bufs.byte_usage();
             let phase_idx = phase_bufs.phase_candidates.len();
-            let (outcome, matched_sig_idx) = eval_candidate_span(
+            let (outcome, has_signal_match) = eval_candidate_span(
                 &eval,
                 raw,
                 &mut active_signals,
@@ -2270,7 +2297,7 @@ impl RecordScanDriver for RustRecordDriver<'_> {
                 phase_idx,
                 self.custom_batch,
             )?;
-            if matches!(outcome, ScoreValidateOutcome::Deferred(_)) && matched_sig_idx.is_some() {
+            if matches!(outcome, ScoreValidateOutcome::Deferred(_)) && has_signal_match {
                 had_deferred_signal_match = true;
             }
             self.push_field_outcome(outcome, engine_live, phase_bufs)?;
@@ -2621,7 +2648,6 @@ pub fn scan_text_striped_with_analyzers(
             scratch,
             window_text,
             window.window_start,
-            core_range.clone(),
             core_range,
             window.is_bof,
             window.is_eof,
@@ -2741,8 +2767,12 @@ pub fn scan_window_candidates_with_analyzers(
 ///
 /// When `analyzer_core_range` is `Some`, external analyzers are invoked on a bounded UTF-8 slice
 /// around `analyzer_core_range` (`left_pad <= 128 B`, `right_pad = max(128, plan.max_standalone_match_bytes())`),
-/// returned signals are shifted back into full-window coordinates, and standalone ML candidates
-/// are accepted strictly for `start ∈ analyzer_core_range` with deduplication by `(detector_id, start, end)`.
+/// returned signals are shifted back into full-window coordinates, and candidate ownership (both
+/// regex and standalone ML, deduplicated by `(detector_id, start, end)`) is governed by
+/// `window.window.core_start..window.window.core_end`. Callers that pass a full-window core (such
+/// as `PendingTailState` for `SanitizedAllFindings` neighbor masking) therefore receive standalone
+/// ML candidates from the analyzer's left/right padding and filter emitted candidates to their own
+/// emission core range.
 pub fn scan_window_candidates_with_analyzers_and_core(
     plan: &DetectionPlan,
     scratch: &mut DetectionScratch,
@@ -2754,7 +2784,7 @@ pub fn scan_window_candidates_with_analyzers_and_core(
 ) -> Result<WindowScanOutput, DetectError> {
     scratch.ensure_plan(plan)?;
     let core_range = validate_window_slice(&window)?;
-    let standalone_core = match analyzer_core_range {
+    let analyzer_core = match analyzer_core_range {
         Some(r) => {
             if r.start > r.end
                 || r.end > window.bytes.len()
@@ -2778,14 +2808,13 @@ pub fn scan_window_candidates_with_analyzers_and_core(
     }
 
     let tracker = FaultTracker::new(custom_validator);
-    let signals = run_analyzers_window_slice(plan, analyzers, window.bytes, &standalone_core, &tracker);
+    let signals = run_analyzers_window_slice(plan, analyzers, window.bytes, &analyzer_core, &tracker);
     collect_window_text_candidates(
         plan,
         scratch,
         window.bytes,
         0,
         core_range,
-        standalone_core,
         window.window.is_bof,
         window.window.is_eof,
         profile,
