@@ -309,29 +309,15 @@ pub(crate) fn verify_utf8_span_window(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn search_and_verify_in_text(
-    text: &str,
-    is_cell: bool,
+fn compile_catalog_rule_program(
     rule: CatalogRule<'_>,
-    custom_validator: Option<&dyn CustomValidator>,
-    master_key: &LedgerMasterKey,
-    expected_value_hmac: Hmac256,
-) -> Result<(Range<usize>, Zeroizing<String>, SpanVerifyStatus), Box<ResolveOutcome>> {
-    if text.is_empty() {
-        return Ok((
-            0..0,
-            Zeroizing::new(String::new()),
-            SpanVerifyStatus::NotAMatch,
-        ));
-    }
-
+) -> Result<EngineProgram, Box<ResolveOutcome>> {
     let empty_dicts = InMemoryDictionaryProvider::new();
     let synthetic_det = match rule {
         CatalogRule::UserRegex(regex) => Some(regex.to_synthetic_detector()),
         _ => None,
     };
-    let program = match rule {
+    match rule {
         CatalogRule::Detector {
             detector,
             dictionaries,
@@ -358,7 +344,27 @@ pub(crate) fn search_and_verify_in_text(
             &[],
         ),
     }
-    .map_err(|e| Box::new(ResolveOutcome::IoError(e.to_string())))?;
+    .map_err(|e| Box::new(ResolveOutcome::IoError(e.to_string())))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn search_and_verify_in_text(
+    text: &str,
+    is_cell: bool,
+    rule: CatalogRule<'_>,
+    custom_validator: Option<&dyn CustomValidator>,
+    master_key: &LedgerMasterKey,
+    expected_value_hmac: Hmac256,
+) -> Result<(Range<usize>, Zeroizing<String>, SpanVerifyStatus), Box<ResolveOutcome>> {
+    if text.is_empty() {
+        return Ok((
+            0..0,
+            Zeroizing::new(String::new()),
+            SpanVerifyStatus::NotAMatch,
+        ));
+    }
+
+    let program = compile_catalog_rule_program(rule)?;
 
     let mut scratch = EngineScratch::new(&program, DEFAULT_SCRATCH_MAX_BYTES)
         .map_err(|e| Box::new(ResolveOutcome::IoError(e.to_string())))?;

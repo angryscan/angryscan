@@ -556,36 +556,19 @@ fn standalone_ml_checks_boundaries_bof_eof_and_rejects_mid_word() {
     let analyzer: Arc<dyn AnalyzerBackend> = Arc::new(FnAnalyzer {
         id: "boundary-check",
         f: Box::new(move |_| AnalyzerOutput {
-            signals: vec![
-                ExternalSpanSignal {
+            // Includes `mid_s..mid_e` inside "Ивановка", which MUST be rejected by check_boundaries.
+            signals: [(bof_s, bof_e), (mid_s, mid_e), (eof_s, eof_e)]
+                .into_iter()
+                .map(|(start, end)| ExternalSpanSignal {
                     detector_key: String::from("ru.full_name"),
-                    start: bof_s,
-                    end: bof_e,
+                    start,
+                    end,
                     field_index: None,
                     confidence_bp: 9000,
                     external_llr: 3.0,
                     boost_only: false,
-                },
-                // Inside "Ивановка" -> MUST be rejected by check_boundaries!
-                ExternalSpanSignal {
-                    detector_key: String::from("ru.full_name"),
-                    start: mid_s,
-                    end: mid_e,
-                    field_index: None,
-                    confidence_bp: 9000,
-                    external_llr: 3.0,
-                    boost_only: false,
-                },
-                ExternalSpanSignal {
-                    detector_key: String::from("ru.full_name"),
-                    start: eof_s,
-                    end: eof_e,
-                    field_index: None,
-                    confidence_bp: 9000,
-                    external_llr: 3.0,
-                    boost_only: false,
-                },
-            ],
+                })
+                .collect(),
             fault: None,
         }),
     });

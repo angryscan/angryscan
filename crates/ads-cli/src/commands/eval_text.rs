@@ -319,6 +319,49 @@ fn eval_single_doc(
     })
 }
 
+fn run_with_chunk_fallback<FOnce, FChunked>(
+    scratch: &mut DetectionScratch,
+    faults: &mut Vec<PluginFaultSummary>,
+    include_scores: bool,
+    once: FOnce,
+    chunked: FChunked,
+) -> Result<ProfileScanOutcome, Box<dyn Error>>
+where
+    FOnce: FnOnce(
+        &mut DetectionScratch,
+        &mut Vec<PluginFaultSummary>,
+    ) -> Result<EvalProfileOutput, DetectError>,
+    FChunked: FnOnce(
+        &mut DetectionScratch,
+        &mut Vec<PluginFaultSummary>,
+    ) -> Result<EvalProfileOutput, DetectError>,
+{
+    match once(scratch, faults) {
+        Ok(output) => Ok(ProfileScanOutcome {
+            output,
+            chunk_fallback: false,
+            resource_limit: false,
+        }),
+        Err(DetectError::ScratchLimitExceeded { .. }) => match chunked(scratch, faults) {
+            Ok(output) => Ok(ProfileScanOutcome {
+                output,
+                chunk_fallback: true,
+                resource_limit: false,
+            }),
+            Err(DetectError::ScratchLimitExceeded { .. }) => Ok(ProfileScanOutcome {
+                output: EvalProfileOutput {
+                    findings: Vec::new(),
+                    candidates: include_scores.then(Vec::new),
+                },
+                chunk_fallback: true,
+                resource_limit: true,
+            }),
+            Err(err) => Err(Box::new(err)),
+        },
+        Err(err) => Err(Box::new(err)),
+    }
+}
+
 fn eval_doc_for_profile(
     plan: &DetectionPlan,
     scratch: &mut DetectionScratch,
@@ -331,48 +374,13 @@ fn eval_doc_for_profile(
     match doc.mode.as_str() {
         "text" => {
             let text = doc.text.as_deref().unwrap_or("");
-            match scan_text_once(
-                plan,
+            run_with_chunk_fallback(
                 scratch,
-                text,
-                profile,
-                include_scores,
-                analyzers,
                 faults,
-            ) {
-                Ok(output) => Ok(ProfileScanOutcome {
-                    output,
-                    chunk_fallback: false,
-                    resource_limit: false,
-                }),
-                Err(DetectError::ScratchLimitExceeded { .. }) => {
-                    match scan_text_chunked(
-                        plan,
-                        scratch,
-                        text,
-                        profile,
-                        include_scores,
-                        analyzers,
-                        faults,
-                    ) {
-                        Ok(output) => Ok(ProfileScanOutcome {
-                            output,
-                            chunk_fallback: true,
-                            resource_limit: false,
-                        }),
-                        Err(DetectError::ScratchLimitExceeded { .. }) => Ok(ProfileScanOutcome {
-                            output: EvalProfileOutput {
-                                findings: Vec::new(),
-                                candidates: include_scores.then(Vec::new),
-                            },
-                            chunk_fallback: true,
-                            resource_limit: true,
-                        }),
-                        Err(err) => Err(Box::new(err)),
-                    }
-                }
-                Err(err) => Err(Box::new(err)),
-            }
+                include_scores,
+                |s, f| scan_text_once(plan, s, text, profile, include_scores, analyzers, f),
+                |s, f| scan_text_chunked(plan, s, text, profile, include_scores, analyzers, f),
+            )
         }
         "record" => {
             let raw_fields = doc.fields.as_deref().unwrap_or(&[]);
@@ -383,48 +391,17 @@ fn eval_doc_for_profile(
                     value: f.value.as_str(),
                 })
                 .collect();
-            match scan_record_once(
-                plan,
+            run_with_chunk_fallback(
                 scratch,
-                &rec_fields,
-                profile,
-                include_scores,
-                analyzers,
                 faults,
-            ) {
-                Ok(output) => Ok(ProfileScanOutcome {
-                    output,
-                    chunk_fallback: false,
-                    resource_limit: false,
-                }),
-                Err(DetectError::ScratchLimitExceeded { .. }) => {
-                    match scan_record_chunked(
-                        plan,
-                        scratch,
-                        &rec_fields,
-                        profile,
-                        include_scores,
-                        analyzers,
-                        faults,
-                    ) {
-                        Ok(output) => Ok(ProfileScanOutcome {
-                            output,
-                            chunk_fallback: true,
-                            resource_limit: false,
-                        }),
-                        Err(DetectError::ScratchLimitExceeded { .. }) => Ok(ProfileScanOutcome {
-                            output: EvalProfileOutput {
-                                findings: Vec::new(),
-                                candidates: include_scores.then(Vec::new),
-                            },
-                            chunk_fallback: true,
-                            resource_limit: true,
-                        }),
-                        Err(err) => Err(Box::new(err)),
-                    }
-                }
-                Err(err) => Err(Box::new(err)),
-            }
+                include_scores,
+                |s, f| {
+                    scan_record_once(plan, s, &rec_fields, profile, include_scores, analyzers, f)
+                },
+                |s, f| {
+                    scan_record_chunked(plan, s, &rec_fields, profile, include_scores, analyzers, f)
+                },
+            )
         }
         other => Err(Box::new(SimpleError(format!(
             "unsupported eval-text document mode '{other}' (expected 'text' or 'record')"
