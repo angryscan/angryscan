@@ -326,6 +326,13 @@ pub enum PipelineError {
     InvalidConfig(String),
     /// One of the spawned I/O or CPU worker threads panicked.
     WorkerPanicked(String),
+    /// An active external [`AnalyzerBackend`] failed preflight verification or initialization.
+    AnalyzerPreflightFailed {
+        /// Identifier of the failing analyzer backend.
+        plugin_id: String,
+        /// Diagnostic failure reason returned by `ensure_initialized()`.
+        reason: String,
+    },
 }
 
 impl fmt::Display for PipelineError {
@@ -338,6 +345,9 @@ impl fmt::Display for PipelineError {
             Self::Source(err) => write!(f, "pipeline data source error: {err}"),
             Self::InvalidConfig(msg) => write!(f, "invalid pipeline configuration: {msg}"),
             Self::WorkerPanicked(msg) => write!(f, "pipeline worker panicked: {msg}"),
+            Self::AnalyzerPreflightFailed { plugin_id, reason } => {
+                write!(f, "analyzer '{plugin_id}' preflight failed: {reason}")
+            }
         }
     }
 }
@@ -349,7 +359,10 @@ impl std::error::Error for PipelineError {
             Self::Detect(err) => Some(err),
             Self::Pool(err) => Some(err),
             Self::Source(err) => Some(err),
-            Self::Cancelled | Self::InvalidConfig(_) | Self::WorkerPanicked(_) => None,
+            Self::Cancelled
+            | Self::InvalidConfig(_)
+            | Self::WorkerPanicked(_)
+            | Self::AnalyzerPreflightFailed { .. } => None,
         }
     }
 }

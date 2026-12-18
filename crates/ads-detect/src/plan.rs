@@ -1574,6 +1574,12 @@ fn record_ready_candidate(
 ) -> Result<(), DetectError> {
     if let Some(diag) = out_candidates.as_deref_mut() {
         diag.push(CalibrationCandidate {
+            detector_key: plan
+                .inner
+                .inputs
+                .detector_key(pc.candidate.detector_id)
+                .unwrap_or_default()
+                .to_owned(),
             detector_id: pc.candidate.detector_id,
             severity: pc.candidate.severity,
             field_index: pc.candidate.field_index,
@@ -1835,6 +1841,12 @@ fn flush_window_custom_validators(
             }
             if let Some(diag) = out_candidates.as_deref_mut() {
                 diag.push(CalibrationCandidate {
+                    detector_key: plan
+                        .inner
+                        .inputs
+                        .detector_key(pending.candidate.detector_id)
+                        .unwrap_or_default()
+                        .to_owned(),
                     detector_id: pending.candidate.detector_id,
                     severity: pending.candidate.severity,
                     field_index: pending.candidate.field_index,

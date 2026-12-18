@@ -3365,6 +3365,314 @@ fn plan_fingerprint_preserves_legacy_for_default_external_llr_weight_and_changes
 }
 
 #[test]
+fn plan_fingerprint_with_analyzers_preserves_m3a_parity_and_persists_active_analyzers() {
+    use ads_app::{
+        AnalyzerFingerprintMeta, IncrementalMode, compute_profile_plan_fingerprint_with_analyzers,
+        plan_options_from_profile,
+    };
+
+    struct MockMetaAnalyzer {
+        meta: AnalyzerFingerprintMeta,
+    }
+
+    impl AnalyzerBackend for MockMetaAnalyzer {
+        fn backend_id(&self) -> &str {
+            &self.meta.plugin_id
+        }
+
+        fn fingerprint_meta(&self) -> Option<AnalyzerFingerprintMeta> {
+            Some(self.meta.clone())
+        }
+
+        fn analyze_text(&self, _text: &str) -> ads_app::AnalyzerOutput {
+            ads_app::AnalyzerOutput::default()
+        }
+    }
+
+    let sk = signing_key(45);
+    let mut pk = [0u8; 32];
+    pk.copy_from_slice(sk.verifying_key().as_bytes());
+    let trust = TrustStore::new(false, &[pk]).expect("trust store");
+    let limits = PackLoadLimits::default();
+    let locales = BTreeMap::new();
+    let caps = BTreeSet::new();
+
+    let make_det = |external_opt: Option<(bool, f64)>| {
+        let mut det = cbor_detector(
+            "ru.full_name",
+            "1.0.0",
+            r"NER-\d{4}",
+            "WordUnicode",
+            "WordUnicode",
+            "high",
+            "Raw",
+        );
+        if let Some((allow_standalone, threshold)) = external_opt {
+            det.as_map_mut().expect("map").push((
+                ciborium::Value::Text(String::from("external")),
+                ciborium::Value::Map(vec![
+                    (
+                        ciborium::Value::Text(String::from("allow_standalone")),
+                        ciborium::Value::Bool(allow_standalone),
+                    ),
+                    (
+                        ciborium::Value::Text(String::from("standalone_threshold_override")),
+                        ciborium::Value::Float(threshold),
+                    ),
+                ]),
+            ));
+        }
+        det
+    };
+
+    let bytes_no_ext =
+        build_signed_pack_bytes(&sk, "pack.ner.fp", "1.0.0", &[make_det(None)], &locales);
+    let bytes_ext_a = build_signed_pack_bytes(
+        &sk,
+        "pack.ner.fp",
+        "1.0.0",
+        &[make_det(Some((true, 0.85)))],
+        &locales,
+    );
+    let bytes_ext_b = build_signed_pack_bytes(
+        &sk,
+        "pack.ner.fp",
+        "1.0.0",
+        &[make_det(Some((false, 0.95)))],
+        &locales,
+    );
+
+    let pack_no_ext = Arc::new(Pack::from_bytes(&bytes_no_ext, &trust, &limits).expect("no_ext"));
+    let pack_ext_a = Arc::new(Pack::from_bytes(&bytes_ext_a, &trust, &limits).expect("ext_a"));
+    let pack_ext_b = Arc::new(Pack::from_bytes(&bytes_ext_b, &trust, &limits).expect("ext_b"));
+
+    let profile = ScanProfileConfig::default();
+    let opts = plan_options_from_profile(&profile);
+    let plan_no_ext = ads_detect::DetectionPlan::from_sources_with_options(
+        [(PackSourceKind::External, pack_no_ext)],
+        &caps,
+        &opts,
+    )
+    .expect("plan_no_ext");
+    let plan_ext_a = ads_detect::DetectionPlan::from_sources_with_options(
+        [(PackSourceKind::External, pack_ext_a)],
+        &caps,
+        &opts,
+    )
+    .expect("plan_ext_a");
+    let plan_ext_b = ads_detect::DetectionPlan::from_sources_with_options(
+        [(PackSourceKind::External, pack_ext_b)],
+        &caps,
+        &opts,
+    )
+    .expect("plan_ext_b");
+
+    // 1. Empty active_analyzers on v2 pack with ExternalPolicy MUST match no-external bit-for-bit.
+    let fp_no_ext = compute_profile_plan_fingerprint(&plan_no_ext, &opts, &profile);
+    let fp_ext_empty =
+        compute_profile_plan_fingerprint_with_analyzers(&plan_ext_a, &opts, &profile, &[]);
+    assert_eq!(fp_no_ext, fp_ext_empty);
+    assert_eq!(
+        fp_ext_empty,
+        compute_profile_plan_fingerprint(&plan_ext_a, &opts, &profile)
+    );
+
+    // 2. Non-empty active_analyzers hashes ExternalPolicy + config_sha256 + companion_digest_sha256.
+    let meta_boost = AnalyzerFingerprintMeta {
+        plugin_id: String::from("ads-analyzer-onnx-ner"),
+        version: String::from("1.0.0"),
+        config_sha256: String::from(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ),
+        companion_digest_sha256: String::from(
+            "1111111111111111111111111111111111111111111111111111111111111111",
+        ),
+    };
+    let meta_standalone = AnalyzerFingerprintMeta {
+        config_sha256: String::from(
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        ),
+        ..meta_boost.clone()
+    };
+    let meta_other_model = AnalyzerFingerprintMeta {
+        companion_digest_sha256: String::from(
+            "2222222222222222222222222222222222222222222222222222222222222222",
+        ),
+        ..meta_boost.clone()
+    };
+
+    let fp_boost = compute_profile_plan_fingerprint_with_analyzers(
+        &plan_ext_a,
+        &opts,
+        &profile,
+        std::slice::from_ref(&meta_boost),
+    );
+    let fp_standalone = compute_profile_plan_fingerprint_with_analyzers(
+        &plan_ext_a,
+        &opts,
+        &profile,
+        std::slice::from_ref(&meta_standalone),
+    );
+    let fp_other_model = compute_profile_plan_fingerprint_with_analyzers(
+        &plan_ext_a,
+        &opts,
+        &profile,
+        std::slice::from_ref(&meta_other_model),
+    );
+    let fp_ext_b_boost = compute_profile_plan_fingerprint_with_analyzers(
+        &plan_ext_b,
+        &opts,
+        &profile,
+        std::slice::from_ref(&meta_boost),
+    );
+
+    assert_ne!(fp_ext_empty, fp_boost);
+    assert_ne!(fp_boost, fp_standalone);
+    assert_ne!(fp_boost, fp_other_model);
+    assert_ne!(fp_boost, fp_ext_b_boost);
+
+    // 3. Real scan persists ScanMeta.active_analyzers and invalidates UnchangedIncremental.
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_root = tmp.path().join("ws_inc");
+    let target_dir = tmp.path().join("files");
+    fs::create_dir_all(&target_dir).expect("mkdir");
+    fs::write(target_dir.join("sample.txt"), "hello world").expect("write sample");
+
+    let ws = Workspace::open(WorkspaceOpenOptions {
+        mode: ads_app::WorkspaceMode::Portable { root: ws_root },
+        init_dirs: true,
+        keystore_backend: Some(Box::new(InMemoryKeystoreBackend::new())),
+        disable_analyzers: true,
+        ..WorkspaceOpenOptions::default()
+    })
+    .expect("open ws");
+
+    let out_no_ml = start_scan(
+        &ws,
+        ScanSource::fs_paths(vec![target_dir.clone()]),
+        StartScanOptions {
+            output: ScanOutputTarget::Store,
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start no-ml")
+    .wait()
+    .expect("wait no-ml");
+    let scan_no_ml_id = out_no_ml.scan_ulid.as_deref().expect("scan ulid");
+    let meta_no_ml = ads_store::ScanMeta::read(&ws.paths().scan_dir(scan_no_ml_id).unwrap())
+        .expect("read meta_no_ml");
+    assert_eq!(meta_no_ml.active_analyzers, Vec::new());
+
+    let out_with_ml = start_scan(
+        &ws,
+        ScanSource::fs_paths(vec![target_dir]),
+        StartScanOptions {
+            output: ScanOutputTarget::Store,
+            incremental: IncrementalMode::LatestCompleted,
+            analyzer_backends: Some(vec![Arc::new(MockMetaAnalyzer {
+                meta: meta_boost.clone(),
+            })]),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start with-ml")
+    .wait()
+    .expect("wait with-ml");
+    assert_eq!(out_with_ml.summary.skipped_objects, 0);
+    let scan_ml_id = out_with_ml.scan_ulid.as_deref().expect("ml scan ulid");
+    let meta_ml = ads_store::ScanMeta::read(&ws.paths().scan_dir(scan_ml_id).unwrap())
+        .expect("read meta_ml");
+    assert_eq!(meta_ml.active_analyzers.len(), 1);
+    assert_eq!(meta_ml.active_analyzers[0].plugin_id, meta_boost.plugin_id);
+    assert_eq!(
+        meta_ml.active_analyzers[0].config_sha256,
+        meta_boost.config_sha256
+    );
+    assert_eq!(
+        meta_ml.active_analyzers[0].companion_digest_sha256,
+        meta_boost.companion_digest_sha256
+    );
+    assert_ne!(meta_no_ml.plan_fingerprint, meta_ml.plan_fingerprint);
+
+    // 4. resume_scan MUST check pre_meta.plan_fingerprint against effective fingerprint with options.analyzer_backends.
+    let paused_dir = tmp.path().join("paused_files");
+    fs::create_dir_all(&paused_dir).expect("mkdir paused");
+    fs::write(paused_dir.join("a.txt"), "hello").expect("write a");
+    let pause_scan_id = "01JRESANALYZERTEST00000001";
+    let paused_out = start_scan(
+        &ws,
+        ScanSource::fs_paths(vec![paused_dir]),
+        StartScanOptions {
+            scan_ulid: Some(String::from(pause_scan_id)),
+            output: ScanOutputTarget::Store,
+            analyzer_backends: Some(vec![Arc::new(MockMetaAnalyzer {
+                meta: meta_boost.clone(),
+            })]),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start ml scan")
+    .wait()
+    .expect("wait ml scan");
+    assert_eq!(paused_out.scan_ulid.as_deref(), Some(pause_scan_id));
+
+    // Mark scan Paused in meta.json so resume_scan exercises the fingerprint gate.
+    let paused_scan_dir = ws.paths().scan_dir(pause_scan_id).unwrap();
+    let mut paused_meta = ads_store::ScanMeta::read(&paused_scan_dir).expect("read paused meta");
+    paused_meta.status = ScanLifecycleState::Paused { epoch: 0 };
+    ads_store::ScanMeta::write_atomic(&paused_scan_dir, &paused_meta).expect("write paused meta");
+
+    // Resuming WITHOUT analyzer_backends (mismatched) MUST fail with InvalidInput.
+    let err_no_ml_resume = resume_scan(
+        &ws,
+        pause_scan_id,
+        ResumeScanOptions {
+            analyzer_backends: Some(Vec::new()),
+            ..ResumeScanOptions::default()
+        },
+    )
+    .expect_err("resuming ML scan without analyzer must fail fingerprint check");
+    assert!(
+        matches!(err_no_ml_resume, AppError::InvalidInput(_)),
+        "expected InvalidInput, got {err_no_ml_resume:?}"
+    );
+
+    // Resuming with DIFFERENT analyzer config_sha256 MUST also fail.
+    let err_diff_cfg_resume = resume_scan(
+        &ws,
+        pause_scan_id,
+        ResumeScanOptions {
+            analyzer_backends: Some(vec![Arc::new(MockMetaAnalyzer {
+                meta: meta_standalone,
+            })]),
+            ..ResumeScanOptions::default()
+        },
+    )
+    .expect_err("resuming ML scan with changed analyzer config must fail");
+    assert!(
+        matches!(err_diff_cfg_resume, AppError::InvalidInput(_)),
+        "expected InvalidInput, got {err_diff_cfg_resume:?}"
+    );
+
+    // Resuming with MATCHING analyzer_backends MUST succeed!
+    let resumed_out = resume_scan(
+        &ws,
+        pause_scan_id,
+        ResumeScanOptions {
+            analyzer_backends: Some(vec![Arc::new(MockMetaAnalyzer { meta: meta_boost })]),
+            ..ResumeScanOptions::default()
+        },
+    )
+    .expect("resuming ML scan with matching analyzer must succeed")
+    .wait()
+    .expect("wait resumed ml scan");
+    assert_eq!(
+        resumed_out.report.lifecycle_state,
+        ScanLifecycleState::Completed
+    );
+}
+
+#[test]
 fn workspace_and_start_scan_analyzer_backends_record_findings_and_faults_in_store() {
     struct MockNerAnalyzer {
         id: &'static str,

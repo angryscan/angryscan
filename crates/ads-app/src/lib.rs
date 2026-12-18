@@ -20,7 +20,8 @@ pub use connections::{ConnectionService, ResolvedPluginConfig, zeroize_json_valu
 pub use error::AppError;
 pub use export::{ExportScanOptions, ExportService, StreamingSinkOptions};
 pub use fingerprint::{
-    compute_plan_fingerprint, compute_profile_plan_fingerprint, detector_manifest_from_plan,
+    compute_plan_fingerprint, compute_profile_plan_fingerprint,
+    compute_profile_plan_fingerprint_with_analyzers, detector_manifest_from_plan,
     plan_options_for_sources, plan_options_from_profile,
 };
 pub use mask::{
@@ -54,9 +55,9 @@ pub use ads_config::{
     validate_connection_config,
 };
 pub use ads_detect::{
-    AnalyzerBackend, AnalyzerOutput, CandidateBackend, CandidateProgram, CandidateRule,
-    CandidateScratch, CompiledUserRegex, DetectionPlan, ExternalSpanSignal, PlanOptions,
-    ScanProfile, UserRegexRule, UserSignature,
+    AnalyzerBackend, AnalyzerFingerprintMeta, AnalyzerOutput, CandidateBackend, CandidateProgram,
+    CandidateRule, CandidateScratch, CompiledUserRegex, DetectionPlan, ExternalSpanSignal,
+    PlanOptions, ScanProfile, UserRegexRule, UserSignature,
 };
 pub use ads_export::{
     ExportError, ExportFormat, ExportFormatSelector, ExportGroupBy, ExporterRegistry,
@@ -68,7 +69,7 @@ pub use ads_extract::{
 };
 pub use ads_flow::{FsDiscoveryConfig, STDIN_SOURCE_URI};
 pub use ads_mask::{MaskConfig, MaskStrategy};
-pub use ads_mem::{AntiBombLimits, MemoryProfile};
+pub use ads_mem::{AntiBombLimits, MemoryGovernor, MemoryProfile};
 pub use ads_reveal::{
     CompositeSourceLocatorProvider, ContextDisplayMode, InMemoryKeystoreBackend, KeyLookup,
     KeyProviderConfig, KeyProviderError, KeyProviderWarning, KeySource, KeyStore, LedgerMasterKey,

@@ -11,12 +11,15 @@ use ads_config::{
     PackDiscoveryOptions, PackDiscoveryOrigin, PackLoadWarning, ScanPackSnapshot,
     ScanProfileConfig, WorkspaceConfig, WorkspaceMode, WorkspacePaths, WorkspaceStore,
 };
-use ads_detect::{AnalyzerBackend, CandidateBackend, DetectionPlan, PlanOptions, ScanProfile};
+use ads_detect::{
+    AnalyzerBackend, AnalyzerFingerprintMeta, CandidateBackend, DetectionPlan, PlanOptions,
+    ScanProfile,
+};
 use ads_export::ExporterRegistry;
 use ads_extract::{
     AttemptObserver, ExtractorRegistry, FormatLocatorResolver, LocatorResolverDelegate,
 };
-use ads_mem::MemoryGovernor;
+use ads_mem::{MemoryGovernor, MemoryProfile};
 use ads_pack::{Pack, PackSourceKind};
 use ads_reveal::{
     CompositeSourceLocatorProvider, KeyLookup, KeyProviderWarning, KeySource, KeyStore,
@@ -28,7 +31,8 @@ use zeroize::Zeroizing;
 
 use crate::error::AppError;
 use crate::fingerprint::{
-    compute_pack_snapshot_digest_hex, compute_profile_plan_fingerprint, plan_options_for_sources,
+    collect_active_analyzer_fingerprint_meta, compute_pack_snapshot_digest_hex,
+    compute_profile_plan_fingerprint_with_analyzers, plan_options_for_sources,
 };
 use crate::plugins::{PluginLoadWarning, PluginService, autoload_workspace_plugins};
 
@@ -94,6 +98,12 @@ pub struct WorkspaceOpenOptions {
     pub candidate_backends: Vec<Arc<dyn CandidateBackend>>,
     /// Optional external [`AnalyzerBackend`]s invoked during scans opened from this workspace.
     pub analyzer_backends: Vec<Arc<dyn AnalyzerBackend>>,
+    /// When `true`, disables autoloading and registration of all external `Analyzer` plugins (`--no-analyzers`).
+    pub disable_analyzers: bool,
+    /// Optional memory profile override applied during `Workspace::open` (e.g. CLI `--memory-profile`).
+    pub memory_profile_override: Option<MemoryProfile>,
+    /// Optional pre-configured [`MemoryGovernor`] override (primarily for deterministic budget tests).
+    pub governor_override: Option<Arc<MemoryGovernor>>,
     /// Optional external [`CustomValidator`] invoked during scans opened from this workspace.
     pub custom_validator: Option<Arc<dyn CustomValidator + Send + Sync>>,
     /// Optional [`ExtractorRegistry`] overriding the built-in extractors for scans opened from this workspace.
@@ -124,6 +134,9 @@ impl Default for WorkspaceOpenOptions {
             keystore_backend: None,
             candidate_backends: Vec::new(),
             analyzer_backends: Vec::new(),
+            disable_analyzers: false,
+            memory_profile_override: None,
+            governor_override: None,
             custom_validator: None,
             extractor_registry: None,
             attempt_observer: None,
@@ -167,6 +180,9 @@ impl fmt::Debug for WorkspaceOpenOptions {
             .field("has_custom_keystore", &self.keystore_backend.is_some())
             .field("candidate_backends", &backend_ids)
             .field("analyzer_backends", &analyzer_ids)
+            .field("disable_analyzers", &self.disable_analyzers)
+            .field("memory_profile_override", &self.memory_profile_override)
+            .field("has_governor_override", &self.governor_override.is_some())
             .field("has_custom_validator", &self.custom_validator.is_some())
             .field("has_extractor_registry", &self.extractor_registry.is_some())
             .field("has_attempt_observer", &self.attempt_observer.is_some())
@@ -333,8 +349,6 @@ impl Workspace {
 
         let candidate_backends: Arc<[Arc<dyn CandidateBackend>]> =
             Arc::from(options.candidate_backends);
-        let analyzer_backends: Arc<[Arc<dyn AnalyzerBackend>]> =
-            Arc::from(options.analyzer_backends);
         let composite_source_provider = (!options.source_locator_providers.is_empty()).then(|| {
             Arc::new(CompositeSourceLocatorProvider::from_providers(
                 options.source_locator_providers.clone(),
@@ -342,17 +356,26 @@ impl Workspace {
         });
         let source_locator_providers: Arc<[Arc<dyn SourceLocatorProvider>]> =
             Arc::from(options.source_locator_providers);
-        let memory_profile = config.memory_profile.to_memory_profile();
-        let governor = Arc::new(MemoryGovernor::from_system(memory_profile));
+        let memory_profile = options
+            .memory_profile_override
+            .unwrap_or_else(|| config.memory_profile.to_memory_profile());
+        let governor = options
+            .governor_override
+            .unwrap_or_else(|| Arc::new(MemoryGovernor::from_system(memory_profile)));
         let autoloaded = autoload_workspace_plugins(
             &store,
             &governor,
             memory_profile,
+            options.disable_analyzers,
+            options.analyzer_backends,
             options.extractor_registry,
             options.attempt_observer,
             options.locator_delegates,
             options.exporter_registry,
         )?;
+        let analyzer_backends: Arc<[Arc<dyn AnalyzerBackend>]> =
+            Arc::from(autoloaded.analyzer_backends);
+        let active_analyzer_meta = collect_active_analyzer_fingerprint_meta(&analyzer_backends);
         let locator_delegates: Arc<[Arc<dyn LocatorResolverDelegate>]> =
             Arc::from(autoloaded.locator_delegates);
         let exporter_registry = autoloaded.exporter_registry;
@@ -361,6 +384,7 @@ impl Workspace {
             &options.pack_discovery,
             &options.host_capabilities,
             &candidate_backends,
+            &active_analyzer_meta,
             profile,
         )?;
         let plan_swap = Arc::new(ArcSwap::from(Arc::clone(&state.plan)));
@@ -626,6 +650,7 @@ impl Workspace {
             .unwrap_or_else(PoisonError::into_inner);
         let profile = self.store.load_profile(profile_selector)?;
         let current = self.state_swap.load_full();
+        let active_analyzer_meta = collect_active_analyzer_fingerprint_meta(&self.analyzer_backends);
         let state = build_plan_from_shared_packs(
             Arc::clone(&current.packs),
             current.source_paths.clone(),
@@ -635,6 +660,7 @@ impl Workspace {
             current.warnings.clone(),
             &self.host_capabilities,
             &self.candidate_backends,
+            &active_analyzer_meta,
             profile,
         )?;
         let next_state = Arc::new(state);
@@ -649,11 +675,13 @@ impl Workspace {
         discovery: &PackDiscoveryOptions,
         profile: ScanProfileConfig,
     ) -> Result<Arc<LoadedPlanState>, AppError> {
+        let active_analyzer_meta = collect_active_analyzer_fingerprint_meta(&self.analyzer_backends);
         let state = compile_plan_and_state(
             &self.store,
             discovery,
             &self.host_capabilities,
             &self.candidate_backends,
+            &active_analyzer_meta,
             profile,
         )?;
         let next_state = Arc::new(state);
@@ -741,6 +769,7 @@ fn compile_plan_and_state(
     discovery: &PackDiscoveryOptions,
     host_capabilities: &BTreeSet<String>,
     candidate_backends: &[Arc<dyn CandidateBackend>],
+    active_analyzers: &[AnalyzerFingerprintMeta],
     profile: ScanProfileConfig,
 ) -> Result<LoadedPlanState, AppError> {
     let LoadedPacks {
@@ -763,6 +792,7 @@ fn compile_plan_and_state(
         warnings,
         host_capabilities,
         candidate_backends,
+        active_analyzers,
         profile,
     )
 }
@@ -777,6 +807,7 @@ fn build_plan_from_shared_packs(
     warnings: Vec<PackLoadWarning>,
     host_capabilities: &BTreeSet<String>,
     candidate_backends: &[Arc<dyn CandidateBackend>],
+    active_analyzers: &[AnalyzerFingerprintMeta],
     profile: ScanProfileConfig,
 ) -> Result<LoadedPlanState, AppError> {
     let sources: Vec<(PackSourceKind, Arc<Pack>)> = shared_packs
@@ -792,7 +823,12 @@ fn build_plan_from_shared_packs(
         &plan_options,
         candidate_backends,
     )?);
-    let plan_fingerprint = compute_profile_plan_fingerprint(&plan, &plan_options, &profile);
+    let plan_fingerprint = compute_profile_plan_fingerprint_with_analyzers(
+        &plan,
+        &plan_options,
+        &profile,
+        active_analyzers,
+    );
     let packs_snapshot = build_packs_snapshot(&shared_packs, &source_paths);
 
     Ok(LoadedPlanState {

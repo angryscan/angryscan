@@ -12,6 +12,7 @@ use ads_types::{
     DetectorId, FindingFlags, Normalizer, PluginFaultSummary, Severity, StreamOverlapWindow,
 };
 use ads_validate::{CustomValidator, ValidatorStrength};
+use serde::Serialize;
 
 use crate::error::{DetectError, ScratchBudget};
 use crate::resolver::StreamCandidate;
@@ -224,12 +225,30 @@ pub struct AnalyzerOutput {
     pub fault: Option<PluginFaultSummary>,
 }
 
+/// Canonical metadata describing an active [`AnalyzerBackend`] for `plan_fingerprint` and `ScanMeta`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AnalyzerFingerprintMeta {
+    /// Canonical plugin identifier (e.g. `"ads-analyzer-onnx-ner"`).
+    pub plugin_id: String,
+    /// Semantic version string of the analyzer plugin.
+    pub version: String,
+    /// Hex-encoded SHA-256 digest of the canonical analyzer JSON configuration.
+    pub config_sha256: String,
+    /// Hex-encoded SHA-256 digest over verified bundle artifact and companion digests.
+    pub companion_digest_sha256: String,
+}
+
 /// Pluggable synchronous external span/NER analyzer backend (`Send + Sync`, `0 tokio`, `0 rayon`).
 pub trait AnalyzerBackend: Send + Sync {
     /// Canonical identifier for this analyzer backend (used for diagnostics and logging).
     #[allow(clippy::unnecessary_literal_bound)]
     fn backend_id(&self) -> &str {
         "analyzer"
+    }
+
+    /// Returns deterministic fingerprint metadata for this analyzer, when available.
+    fn fingerprint_meta(&self) -> Option<AnalyzerFingerprintMeta> {
+        None
     }
 
     /// Ensures the analyzer backend is verified, loaded, and initialized before scanning starts.
@@ -333,8 +352,10 @@ pub struct Finding {
 pub const USER_RULE_RAW_LOGIT: f64 = 20.0;
 
 /// Diagnostic candidate record emitted for sub-threshold calibration and arbitration analysis.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CalibrationCandidate {
+    /// Canonical detector key string.
+    pub detector_key: String,
     /// Dense 16-bit detector identifier in the active `Program`.
     pub detector_id: DetectorId,
     /// Detector severity level.

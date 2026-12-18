@@ -14,11 +14,12 @@ mod text;
 
 pub use ads_validate::CustomValidator;
 pub use contracts::{
-    AnalyzerBackend, AnalyzerOutput, CalibrationCandidate, CandidateBackend, CandidateProgram,
-    CandidateRule, CandidateScanOutput, CandidateScratch, CandidateSpan, CompiledUserRegex, Engine,
-    ExternalSpanSignal, Finding, FlushedStreamComponents, PlanOptions, Program, RecordField,
-    ScanOutput, ScanProfile, ScanWindowContext, Scratch, StreamFinding, USER_RULE_RAW_LOGIT,
-    UserRegexRule, UserSigBoundary, UserSignature, WindowScanOutput, WindowSlice,
+    AnalyzerBackend, AnalyzerFingerprintMeta, AnalyzerOutput, CalibrationCandidate,
+    CandidateBackend, CandidateProgram, CandidateRule, CandidateScanOutput, CandidateScratch,
+    CandidateSpan, CompiledUserRegex, Engine, ExternalSpanSignal, Finding, FlushedStreamComponents,
+    PlanOptions, Program, RecordField, ScanOutput, ScanProfile, ScanWindowContext, Scratch,
+    StreamFinding, USER_RULE_RAW_LOGIT, UserRegexRule, UserSigBoundary, UserSignature,
+    WindowScanOutput, WindowSlice,
 };
 pub use error::{ADS_SCRATCH_MIN_BYTES, DEFAULT_SCRATCH_MAX_BYTES, DetectError, ScratchBudget};
 pub use plan::{

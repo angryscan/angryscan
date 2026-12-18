@@ -1414,6 +1414,10 @@ fn resolve_single_pass_field_candidates<D: RecordScanDriver>(
         }
         if let Some(diag) = out_cands.as_deref_mut() {
             diag.push(CalibrationCandidate {
+                detector_key: inputs
+                    .detector_key(pc.candidate.detector_id)
+                    .unwrap_or_default()
+                    .to_owned(),
                 detector_id: pc.candidate.detector_id,
                 severity: pc.candidate.severity,
                 field_index: pc.candidate.field_index,
@@ -1728,6 +1732,10 @@ pub(crate) fn run_two_phase_record_scan<D: RecordScanDriver>(
 
             if let Some(diag) = out_candidates.as_deref_mut() {
                 diag.push(CalibrationCandidate {
+                    detector_key: inputs
+                        .detector_key(cand.detector_id)
+                        .unwrap_or_default()
+                        .to_owned(),
                     detector_id: cand.detector_id,
                     severity: cand.severity,
                     field_index: cand.field_index,

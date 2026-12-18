@@ -8,13 +8,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use ads_detect::{AnalyzerBackend, AnalyzerOutput, ExternalSpanSignal, RecordField};
+use ads_detect::{
+    AnalyzerBackend, AnalyzerFingerprintMeta, AnalyzerOutput, ExternalSpanSignal, RecordField,
+};
 use ads_mem::MemoryGovernor;
 use ads_plugin::{
     ADS_SPAN_SIGNAL_BOOST_ONLY, AnalyzerManifestMetadata, DEFAULT_MAX_CONSECUTIVE_FAULTS,
-    PluginError, PluginKind, PluginState, PluginSupervisor,
+    PluginError, PluginKind, PluginState, PluginSupervisor, RegistryModuleEntry,
 };
 use ads_types::PluginFaultSummary;
+use sha2::{Digest, Sha256};
 
 use crate::native_in_process::{LoadedNativePlugin, NativeInProcessRuntime};
 use crate::oop::{OutOfProcessPool, OutOfProcessPoolConfig};
@@ -338,6 +341,7 @@ pub struct PluginAnalyzerAdapter {
     metadata: AnalyzerManifestMetadata,
     target_detectors: BTreeSet<String>,
     config: PluginAnalyzerConfig,
+    fingerprint_meta: Option<AnalyzerFingerprintMeta>,
     semaphore: InferenceSemaphore,
     supervisor: Mutex<PluginSupervisor>,
     counters: AtomicSanitizationCounters,
@@ -370,7 +374,15 @@ impl PluginAnalyzerAdapter {
     ) -> Self {
         let runtime = OnceLock::new();
         let _ = runtime.set(Ok(backend));
-        Self::new_inner(plugin_id.into(), metadata, config, governor, None, runtime)
+        Self::new_inner(
+            plugin_id.into(),
+            metadata,
+            config,
+            None,
+            governor,
+            None,
+            runtime,
+        )
     }
 
     /// Creates a lazily-initialized [`PluginAnalyzerAdapter`] using a custom `OnceLock` loader.
@@ -393,6 +405,7 @@ impl PluginAnalyzerAdapter {
             plugin_id.into(),
             metadata,
             config,
+            None,
             governor,
             Some(boxed),
             OnceLock::new(),
@@ -434,12 +447,21 @@ impl PluginAnalyzerAdapter {
         cache: Option<Arc<DeferredDigestCache>>,
     ) -> Self {
         let plugin_id = lazy_module.module().id.clone();
+        let fingerprint_meta = Some(compute_analyzer_fingerprint_meta(
+            lazy_module.module(),
+            &cfg_json,
+        ));
         let mut effective_cfg = config.with_config_json(&cfg_json);
         if matches!(mode, AnalyzerLaunchMode::NativeOutOfProcess(_)) {
             effective_cfg.max_concurrent_inferences = MIN_CONCURRENT_INFERENCES;
         }
         let loader_gov = Arc::clone(&governor);
         let loader: LazyBackendLoader = Box::new(move || {
+            if lazy_module.module().kind != PluginKind::Analyzer {
+                return Err(PluginError::UnsupportedPluginKind(
+                    lazy_module.module().kind,
+                ));
+            }
             let (verified, stats) = match &cache {
                 Some(custom_cache) => lazy_module.verify_deferred_files_with_cache(custom_cache),
                 None => lazy_module.verify_deferred_files(),
@@ -448,9 +470,6 @@ impl PluginAnalyzerAdapter {
                 status: 1,
                 message: err.to_string(),
             })?;
-            if verified.module.kind != PluginKind::Analyzer {
-                return Err(PluginError::UnsupportedPluginKind(verified.module.kind));
-            }
             let backend: Arc<dyn AnalyzerRuntimeBackend> = match mode {
                 AnalyzerLaunchMode::NativeInProcess => {
                     let loaded = NativeInProcessRuntime::load_verified(
@@ -491,16 +510,25 @@ impl PluginAnalyzerAdapter {
             plugin_id,
             metadata,
             effective_cfg,
+            fingerprint_meta,
             governor,
             Some(loader),
             OnceLock::new(),
         )
     }
 
+    /// Attaches explicit [`AnalyzerFingerprintMeta`] (primarily for custom/mock adapters).
+    #[must_use]
+    pub fn with_fingerprint_meta(mut self, meta: AnalyzerFingerprintMeta) -> Self {
+        self.fingerprint_meta = Some(meta);
+        self
+    }
+
     fn new_inner(
         plugin_id: String,
         metadata: AnalyzerManifestMetadata,
         config: PluginAnalyzerConfig,
+        fingerprint_meta: Option<AnalyzerFingerprintMeta>,
         governor: Arc<MemoryGovernor>,
         loader: Option<LazyBackendLoader>,
         runtime: OnceLock<Result<Arc<dyn AnalyzerRuntimeBackend>, String>>,
@@ -519,6 +547,7 @@ impl PluginAnalyzerAdapter {
             metadata,
             target_detectors,
             config,
+            fingerprint_meta,
             semaphore: InferenceSemaphore::new(permits),
             supervisor: Mutex::new(supervisor),
             counters: AtomicSanitizationCounters::default(),
@@ -580,15 +609,25 @@ impl PluginAnalyzerAdapter {
     /// Returns a [`PluginFaultSummary`] snapshot from the adapter's [`PluginSupervisor`] and underlying backend.
     #[must_use]
     pub fn fault_summary(&self) -> PluginFaultSummary {
-        let mut local = self
-            .supervisor
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .fault_summary();
+        let backend = self.runtime.get().and_then(|r| r.as_ref().ok());
+        self.build_fault_summary(backend)
+    }
+
+    fn build_fault_summary(
+        &self,
+        backend: Option<&Arc<dyn AnalyzerRuntimeBackend>>,
+    ) -> PluginFaultSummary {
+        let mut local = {
+            let sup = self
+                .supervisor
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            sup.fault_summary()
+        };
         if local.disabled_faulted {
             return local;
         }
-        if let Some(Ok(backend)) = self.runtime.get()
+        if let Some(backend) = backend
             && backend.is_disabled_faulted()
         {
             if let Some(mut runtime_summary) = backend.runtime_fault_summary() {
@@ -695,21 +734,8 @@ impl PluginAnalyzerAdapter {
         &self,
         backend: &Arc<dyn AnalyzerRuntimeBackend>,
     ) -> Option<PluginFaultSummary> {
-        let sup = self
-            .supervisor
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if sup.state() == PluginState::DisabledFaulted {
-            return Some(sup.fault_summary());
-        }
-        if backend.is_disabled_faulted() {
-            return Some(backend.runtime_fault_summary().unwrap_or_else(|| {
-                let mut summary = sup.fault_summary();
-                summary.disabled_faulted = true;
-                summary
-            }));
-        }
-        None
+        let summary = self.build_fault_summary(Some(backend));
+        summary.disabled_faulted.then_some(summary)
     }
 
     fn execute_prepared_chunks(&self, prepared: &[PreparedChunk<'_>]) -> AnalyzerOutput {
@@ -783,15 +809,17 @@ impl PluginAnalyzerAdapter {
                     if let Some(timeout) = self.config.call_timeout
                         && elapsed > timeout
                     {
-                        let mut sup = self
-                            .supervisor
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner);
-                        sup.record_fault(format!(
-                            "analyzer '{}' batch exceeded timeout ({elapsed:?} > {timeout:?})",
-                            self.plugin_id
-                        ));
-                        latest_fault = Some(sup.fault_summary());
+                        {
+                            let mut sup = self
+                                .supervisor
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner);
+                            sup.record_fault(format!(
+                                "analyzer '{}' batch exceeded timeout ({elapsed:?} > {timeout:?})",
+                                self.plugin_id
+                            ));
+                            latest_fault = Some(sup.fault_summary());
+                        }
                         drop(permit);
                         continue;
                     }
@@ -806,12 +834,14 @@ impl PluginAnalyzerAdapter {
                     self.sanitize_batch_findings(batch, raw_findings, &mut all_signals);
                 }
                 Err(err) => {
-                    let mut sup = self
-                        .supervisor
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    sup.record_fault(err.to_string());
-                    latest_fault = Some(sup.fault_summary());
+                    {
+                        let mut sup = self
+                            .supervisor
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        sup.record_fault(err.to_string());
+                        latest_fault = Some(sup.fault_summary());
+                    }
                     drop(permit);
                 }
             }
@@ -927,6 +957,10 @@ impl AnalyzerBackend for PluginAnalyzerAdapter {
         self.plugin_id()
     }
 
+    fn fingerprint_meta(&self) -> Option<AnalyzerFingerprintMeta> {
+        self.fingerprint_meta.clone()
+    }
+
     fn ensure_initialized(&self) -> Result<(), String> {
         Self::ensure_initialized(self)
     }
@@ -938,4 +972,113 @@ impl AnalyzerBackend for PluginAnalyzerAdapter {
     fn analyze_record(&self, fields: &[RecordField<'_>]) -> AnalyzerOutput {
         Self::analyze_record(self, fields)
     }
+}
+
+/// Computes deterministic [`AnalyzerFingerprintMeta`] from verified `bundle-index.json` metadata
+/// and effective JSON configuration without reading any `> 4 MiB` companion files from disk.
+#[must_use]
+pub fn compute_analyzer_fingerprint_meta(
+    module: &RegistryModuleEntry,
+    cfg_json: &[u8],
+) -> AnalyzerFingerprintMeta {
+    AnalyzerFingerprintMeta {
+        plugin_id: module.id.clone(),
+        version: module.version.to_string(),
+        config_sha256: compute_canonical_config_sha256_hex(cfg_json),
+        companion_digest_sha256: compute_companion_digest_sha256_hex(module),
+    }
+}
+
+fn compute_canonical_config_sha256_hex(cfg_json: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"ads.v1.analyzer_config\0");
+    if cfg_json.is_empty() {
+        let empty = serde_json::Value::Object(serde_json::Map::new());
+        hash_canonical_json(&mut hasher, &empty);
+    } else if let Ok(val) = serde_json::from_slice::<serde_json::Value>(cfg_json) {
+        hash_canonical_json(&mut hasher, &val);
+    } else {
+        hasher.update(cfg_json);
+    }
+    hex::encode(hasher.finalize())
+}
+
+fn hash_canonical_json(hasher: &mut Sha256, val: &serde_json::Value) {
+    match val {
+        serde_json::Value::Null => hasher.update(b"null"),
+        serde_json::Value::Bool(b) => {
+            hasher.update(if *b { &b"true"[..] } else { &b"false"[..] });
+        }
+        serde_json::Value::Number(n) => hasher.update(n.to_string().as_bytes()),
+        serde_json::Value::String(s) => {
+            if let Ok(encoded) = serde_json::to_string(s) {
+                hasher.update(encoded.as_bytes());
+            } else {
+                hasher.update(s.as_bytes());
+            }
+        }
+        serde_json::Value::Array(items) => {
+            hasher.update(b"[");
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    hasher.update(b",");
+                }
+                hash_canonical_json(hasher, item);
+            }
+            hasher.update(b"]");
+        }
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            hasher.update(b"{");
+            for (idx, key) in keys.into_iter().enumerate() {
+                if idx > 0 {
+                    hasher.update(b",");
+                }
+                if let Ok(encoded) = serde_json::to_string(key) {
+                    hasher.update(encoded.as_bytes());
+                } else {
+                    hasher.update(key.as_bytes());
+                }
+                hasher.update(b":");
+                if let Some(child) = map.get(key) {
+                    hash_canonical_json(hasher, child);
+                }
+            }
+            hasher.update(b"}");
+        }
+    }
+}
+
+fn compute_companion_digest_sha256_hex(module: &RegistryModuleEntry) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"ads.v1.analyzer_companion_digest\0");
+    hash_len_str(&mut hasher, &module.filename);
+    hash_len_str(&mut hasher, &module.sha256_hex.to_ascii_lowercase());
+    hasher.update(module.size_bytes.to_le_bytes());
+
+    let mut companions: Vec<(&str, String, u64)> = module
+        .companions
+        .iter()
+        .map(|c| {
+            (
+                c.effective_install_relpath(),
+                c.sha256_hex.to_ascii_lowercase(),
+                c.size_bytes,
+            )
+        })
+        .collect();
+    companions.sort();
+    hasher.update(u64::try_from(companions.len()).unwrap_or(u64::MAX).to_le_bytes());
+    for (relpath, sha256_lower, size_bytes) in companions {
+        hash_len_str(&mut hasher, relpath);
+        hash_len_str(&mut hasher, &sha256_lower);
+        hasher.update(size_bytes.to_le_bytes());
+    }
+    hex::encode(hasher.finalize())
+}
+
+fn hash_len_str(hasher: &mut Sha256, s: &str) {
+    hasher.update(u64::try_from(s.len()).unwrap_or(u64::MAX).to_le_bytes());
+    hasher.update(s.as_bytes());
 }

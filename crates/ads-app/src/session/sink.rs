@@ -32,6 +32,7 @@ pub(super) struct StoreCreateParams {
     pub(super) targets: Vec<String>,
     pub(super) job_id: Option<String>,
     pub(super) trigger: ScanTrigger,
+    pub(super) active_analyzers: Vec<ads_store::ActiveAnalyzerMeta>,
 }
 
 pub(super) type BuiltSinks = (
@@ -131,7 +132,7 @@ fn create_scan_store(
         targets: params.targets,
         job_id: params.job_id,
         trigger: params.trigger,
-        active_analyzers: Vec::new(),
+        active_analyzers: params.active_analyzers,
     };
     let store = ads_store::ScanStore::create_with_telemetry(
         workspace.paths().data_dir(),

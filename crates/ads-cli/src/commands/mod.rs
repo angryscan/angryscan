@@ -3,6 +3,7 @@
 pub mod common;
 pub mod config;
 pub mod connection;
+pub mod eval_text;
 pub mod export;
 pub mod job;
 pub mod mask;
@@ -19,6 +20,7 @@ use clap::{Parser, Subcommand};
 use common::{CmdResult, GlobalArgs};
 use config::{ConfigArgs, execute_config};
 use connection::{ConnectionArgs, execute_connection};
+use eval_text::{EvalTextArgs, execute_eval_text};
 use export::{ExportArgs, execute_export};
 use job::{JobArgs, execute_job};
 use mask::{MaskArgs, execute_mask};
@@ -75,6 +77,9 @@ pub enum TopCommand {
     Pack(PackArgs),
     /// Manage installed plugin modules, trust anchors, and module configuration.
     Plugin(PluginArgs),
+    /// Hidden ephemeral JSONL text/record evaluator for calibration and Boundary 1 benchmarks.
+    #[command(hide = true, name = "eval-text")]
+    EvalText(EvalTextArgs),
 }
 
 /// Executes the parsed CLI command and returns a typed [`std::process::ExitCode`].
@@ -96,6 +101,7 @@ pub fn execute(cli: Cli) -> CmdResult {
         TopCommand::Secret(args) => execute_secret(global, args),
         TopCommand::Pack(args) => execute_pack(args),
         TopCommand::Plugin(args) => execute_plugin(global, args),
+        TopCommand::EvalText(args) => execute_eval_text(global, &args),
     }
 }
 

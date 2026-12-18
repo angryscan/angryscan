@@ -95,8 +95,11 @@ dependencies = [
  "ads-config",
  "ads-detect",
  "ads-extract",
+ "ads-mem",
  "ads-pack",
  "ads-pattern",
+ "ads-plugin",
+ "ads-plugin-runtime",
  "ads-reveal",
  "ads-store",
  "ads-types",
@@ -156,6 +159,7 @@ dependencies = [
  "proptest",
  "ruzstd",
  "semver",
+ "serde",
 ]
 
 [[package]]

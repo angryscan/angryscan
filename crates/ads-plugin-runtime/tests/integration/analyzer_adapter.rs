@@ -1175,4 +1175,97 @@ fn supervisor_state_and_fault_summary_reflect_disabled_underlying_backend() {
         PluginState::DisabledFaulted
     );
     assert!(adapter_no_summary.fault_summary().disabled_faulted);
+
+    // When backend.is_disabled_faulted() is true but runtime_fault_summary() reports
+    // disabled_faulted = false, both fault_summary() and analyze_text() (check_disabled_fault)
+    // must normalize disabled_faulted = true.
+    let inconsistent_summary = PluginFaultSummary {
+        plugin_id: String::from("underlying.faulted.inconsistent"),
+        fault_count: 2,
+        disabled_faulted: false,
+        last_error: Some(String::from("inconsistent summary")),
+    };
+    let adapter_inconsistent = PluginAnalyzerAdapter::from_backend(
+        "underlying.faulted.inconsistent",
+        AnalyzerManifestMetadata::default(),
+        PluginAnalyzerConfig::default(),
+        governor(),
+        Arc::new(PreFaultedBackend {
+            summary: Some(inconsistent_summary),
+        }),
+    );
+    assert!(adapter_inconsistent.fault_summary().disabled_faulted);
+    let out = adapter_inconsistent.analyze_text("hello world");
+    assert!(
+        out.fault.as_ref().is_some_and(|f| f.disabled_faulted),
+        "check_disabled_fault must guarantee disabled_faulted = true"
+    );
+}
+
+#[test]
+fn lazy_verified_adapter_checks_kind_before_deferred_file_verification_and_exposes_fingerprint_meta()
+{
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // Build a >4 MiB fake artifact for a non-analyzer kind so it becomes a deferred file.
+    let big_bytes = vec![0xABu8; 4 * 1024 * 1024 + 64];
+    let lazy = make_signed_lazy_module(
+        tmp.path(),
+        "ads-validator-big-wrong-kind",
+        "validator",
+        "libvalidator_big.so",
+        &big_bytes,
+    );
+    assert_eq!(
+        lazy.deferred_files().len(),
+        1,
+        "artifact > 4 MiB must be deferred"
+    );
+    // Tamper the deferred >4 MiB file on disk: if kind check ran AFTER verify_deferred_files,
+    // ensure_initialized would fail with ArtifactDigestMismatch instead of UnsupportedPluginKind.
+    let artifact_path = lazy.module_dir().join("libvalidator_big.so");
+    let mut tampered = big_bytes;
+    tampered[0] ^= 0xFF;
+    std::fs::write(&artifact_path, &tampered).expect("tamper deferred file");
+
+    let cache = Arc::new(DeferredDigestCache::new());
+    let adapter_a = PluginAnalyzerAdapter::from_lazy_verified_with_cache(
+        lazy.clone(),
+        AnalyzerManifestMetadata::default(),
+        AnalyzerLaunchMode::NativeInProcess,
+        br#"{"b":2,"a":1}"#.to_vec(),
+        governor(),
+        PluginAnalyzerConfig::default(),
+        Some(Arc::clone(&cache)),
+    );
+    let adapter_b = PluginAnalyzerAdapter::from_lazy_verified_with_cache(
+        lazy,
+        AnalyzerManifestMetadata::default(),
+        AnalyzerLaunchMode::NativeInProcess,
+        br#"{"a":1,"b":2}"#.to_vec(),
+        governor(),
+        PluginAnalyzerConfig::default(),
+        Some(Arc::clone(&cache)),
+    );
+
+    // fingerprint_meta is available lazily without reading the >4 MiB file and is canonical over JSON key order.
+    let meta_a = AnalyzerBackend::fingerprint_meta(&adapter_a).expect("fingerprint_meta");
+    let meta_b = AnalyzerBackend::fingerprint_meta(&adapter_b).expect("fingerprint_meta");
+    assert_eq!(meta_a, meta_b);
+    assert_eq!(meta_a.plugin_id, "ads-validator-big-wrong-kind");
+    assert_eq!(meta_a.config_sha256.len(), 64);
+    assert_eq!(meta_a.companion_digest_sha256.len(), 64);
+    assert!(!adapter_a.is_initialized());
+    assert!(cache.is_empty());
+
+    let err = adapter_a
+        .ensure_initialized()
+        .expect_err("wrong kind must fail before hashing >4 MiB file");
+    assert_eq!(
+        err,
+        PluginError::UnsupportedPluginKind(PluginKind::Validator).to_string()
+    );
+    assert!(
+        cache.is_empty(),
+        "deferred verification must not have run for wrong plugin kind"
+    );
 }

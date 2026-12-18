@@ -715,6 +715,12 @@ impl Engine for ReferenceEngine {
         };
         collect_window_candidates(program, &win, profile, &tracker, true, |pc| {
             diag_candidates.push(CalibrationCandidate {
+                detector_key: program
+                    .inner
+                    .inputs
+                    .detector_key(pc.candidate.detector_id)
+                    .unwrap_or_default()
+                    .to_owned(),
                 detector_id: pc.candidate.detector_id,
                 severity: pc.candidate.severity,
                 field_index: pc.candidate.field_index,

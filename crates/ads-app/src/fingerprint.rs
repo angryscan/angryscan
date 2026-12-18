@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use ads_config::{ScanProfileConfig, UserRegexConfig, UserSignatureConfig};
 use ads_detect::{
-    CompiledUserRegex, DetectionPlan, PlanOptions, ScanProfile, UserRegexRule, UserSigBoundary,
-    UserSignature,
+    AnalyzerBackend, AnalyzerFingerprintMeta, CompiledUserRegex, DetectionPlan, PlanOptions,
+    ScanProfile, UserRegexRule, UserSigBoundary, UserSignature,
 };
 use ads_pack::{MaskConfig, OverlayResolver, Pack, PackSourceKind, ResolvedDetector};
 use ads_store::DetectorManifestEntry;
@@ -170,18 +170,38 @@ pub fn compute_plan_fingerprint(
     options: &PlanOptions,
     scan_profile: ScanProfile,
 ) -> [u8; 32] {
-    compute_plan_fingerprint_internal(plan, options, scan_profile, &[], None)
+    compute_plan_fingerprint_internal(plan, options, scan_profile, &[], None, &[])
 }
 
 /// Computes a deterministic 32-byte SHA-256 fingerprint incorporating `profile.disabled_categories`
 /// and `profile.min_severity` in addition to [`compute_plan_fingerprint`].
 ///
-/// Matches the exact fingerprint computed by [`crate::Workspace::plan_fingerprint`].
+/// Delegates to [`compute_profile_plan_fingerprint_with_analyzers`] with `&[]` so scans without
+/// external analyzers remain bit-for-bit identical to M3a even on v2 packs with `Detector.external`.
 #[must_use]
 pub fn compute_profile_plan_fingerprint(
     plan: &DetectionPlan,
     options: &PlanOptions,
     profile: &ScanProfileConfig,
+) -> [u8; 32] {
+    compute_profile_plan_fingerprint_with_analyzers(plan, options, profile, &[])
+}
+
+/// Computes a deterministic 32-byte SHA-256 fingerprint incorporating `profile.disabled_categories`,
+/// `profile.min_severity`, and active external analyzers.
+///
+/// When `active_analyzers` is empty, neither `Detector.external` nor any analyzer section is
+/// hashed, preserving exact bit-for-bit M3a fingerprint parity.
+/// When `active_analyzers` is non-empty, both `Detector.external` for every active detector and
+/// the sorted `active_analyzers` metadata (`plugin_id`, `version`, `config_sha256`,
+/// `companion_digest_sha256`) are hashed so switching `--no-analyzers -> boost -> standalone ->
+/// another model` deterministically invalidates `UnchangedIncremental`.
+#[must_use]
+pub fn compute_profile_plan_fingerprint_with_analyzers(
+    plan: &DetectionPlan,
+    options: &PlanOptions,
+    profile: &ScanProfileConfig,
+    active_analyzers: &[AnalyzerFingerprintMeta],
 ) -> [u8; 32] {
     compute_plan_fingerprint_internal(
         plan,
@@ -189,7 +209,28 @@ pub fn compute_profile_plan_fingerprint(
         profile.scan_profile.into(),
         &profile.disabled_categories,
         profile.min_severity,
+        active_analyzers,
     )
+}
+
+/// Collects deterministic, sorted [`AnalyzerFingerprintMeta`] entries from active analyzer backends.
+#[must_use]
+pub(crate) fn collect_active_analyzer_fingerprint_meta(
+    analyzers: &[Arc<dyn AnalyzerBackend>],
+) -> Vec<AnalyzerFingerprintMeta> {
+    let mut metas: Vec<AnalyzerFingerprintMeta> = analyzers
+        .iter()
+        .filter_map(|backend| backend.fingerprint_meta())
+        .collect();
+    metas.sort_by(|a, b| {
+        a.plugin_id
+            .cmp(&b.plugin_id)
+            .then_with(|| a.version.cmp(&b.version))
+            .then_with(|| a.config_sha256.cmp(&b.config_sha256))
+            .then_with(|| a.companion_digest_sha256.cmp(&b.companion_digest_sha256))
+    });
+    metas.dedup();
+    metas
 }
 
 fn compute_plan_fingerprint_internal(
@@ -198,6 +239,7 @@ fn compute_plan_fingerprint_internal(
     scan_profile: ScanProfile,
     disabled_categories: &[String],
     min_severity: Option<ads_types::Severity>,
+    active_analyzers: &[AnalyzerFingerprintMeta],
 ) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(PLAN_FINGERPRINT_DOMAIN);
@@ -245,7 +287,7 @@ fn compute_plan_fingerprint_internal(
     let mut detectors: Vec<&ResolvedDetector> = plan.detectors().iter().collect();
     detectors.sort_by(|a, b| a.detector.key.cmp(&b.detector.key));
     hash_usize(&mut hasher, detectors.len());
-    for resolved in detectors {
+    for resolved in &detectors {
         hash_resolved_detector(&mut hasher, resolved);
     }
 
@@ -297,7 +339,43 @@ fn compute_plan_fingerprint_internal(
         }
     }
 
+    // 7. ExternalPolicy + active analyzers (hashed STRICTLY when `!active_analyzers.is_empty()`
+    //    so zero-ML / `--no-analyzers` scans remain bit-for-bit identical to M3a even on v2 packs).
+    if !active_analyzers.is_empty() {
+        hash_active_analyzers(&mut hasher, &detectors, active_analyzers);
+    }
+
     hasher.finalize().into()
+}
+
+fn hash_active_analyzers(
+    hasher: &mut Sha256,
+    detectors: &[&ResolvedDetector],
+    active_analyzers: &[AnalyzerFingerprintMeta],
+) {
+    hasher.update(b"ads.v1.active_analyzers\0");
+    hash_usize(hasher, detectors.len());
+    for resolved in detectors {
+        hash_str(hasher, &resolved.detector.key);
+        hash_json(hasher, &resolved.detector.external);
+    }
+
+    let mut sorted_analyzers: Vec<&AnalyzerFingerprintMeta> = active_analyzers.iter().collect();
+    sorted_analyzers.sort_by(|a, b| {
+        a.plugin_id
+            .cmp(&b.plugin_id)
+            .then_with(|| a.version.cmp(&b.version))
+            .then_with(|| a.config_sha256.cmp(&b.config_sha256))
+            .then_with(|| a.companion_digest_sha256.cmp(&b.companion_digest_sha256))
+    });
+    sorted_analyzers.dedup();
+    hash_usize(hasher, sorted_analyzers.len());
+    for meta in sorted_analyzers {
+        hash_str(hasher, &meta.plugin_id);
+        hash_str(hasher, &meta.version);
+        hash_str(hasher, &meta.config_sha256);
+        hash_str(hasher, &meta.companion_digest_sha256);
+    }
 }
 
 fn hash_detector_definition(hasher: &mut Sha256, det: &ads_pack::Detector) {
