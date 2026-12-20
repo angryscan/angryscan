@@ -13,10 +13,15 @@ pub use adapters::{
     DEFAULT_MAX_CONCURRENT_INFERENCES, ExporterRuntimeBackend, ExporterRuntimeSession,
     ExtractorRuntimeBackend, MAX_CONCURRENT_INFERENCES, MAX_EXTERNAL_LLR,
     MIN_CONCURRENT_INFERENCES, MIN_EXTERNAL_LLR, PluginAnalyzerAdapter, PluginAnalyzerBackend,
-    PluginAnalyzerConfig, PluginExporterAdapter, PluginExporterBackend, PluginExtractorAdapter,
-    PluginExtractorBackend, PluginLocatorDelegate, parse_max_concurrent_inferences_from_json,
+    PluginAnalyzerConfig, PluginEngineAdapter, PluginExporterAdapter, PluginExporterBackend,
+    PluginExtractorAdapter, PluginExtractorBackend, PluginLocatorDelegate,
+    parse_max_concurrent_inferences_from_json,
 };
-pub use native_in_process::{LoadedNativePlugin, NativeExportSession, NativeInProcessRuntime};
+pub use native_in_process::{
+    INITIAL_ENGINE_MATCH_BUF_CAP, LoadedNativePlugin, NativeEngineCompileOutcome,
+    NativeEngineProgram, NativeEngineRuleStatus, NativeEngineScratch, NativeExportSession,
+    NativeInProcessRuntime,
+};
 pub use oop::{
     DEFAULT_MAX_OOP_WORKERS, MAX_OOP_BULK_CHUNK_BYTES, NativeOutOfProcessRuntime,
     OutOfProcessExportSession, OutOfProcessPool, OutOfProcessPoolConfig, effective_pool_size,

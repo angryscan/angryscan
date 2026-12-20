@@ -3,6 +3,7 @@
 //! `ads-export` (`PostScanExporter`).
 
 mod analyzer;
+mod engine;
 mod exporter;
 mod extractor;
 mod reveal;
@@ -45,6 +46,7 @@ pub use analyzer::{
     MIN_CONCURRENT_INFERENCES, MIN_EXTERNAL_LLR, PluginAnalyzerAdapter, PluginAnalyzerBackend,
     PluginAnalyzerConfig, parse_max_concurrent_inferences_from_json,
 };
+pub use engine::PluginEngineAdapter;
 pub use exporter::PluginExporterAdapter;
 pub use extractor::PluginExtractorAdapter;
 pub use reveal::PluginLocatorDelegate;
