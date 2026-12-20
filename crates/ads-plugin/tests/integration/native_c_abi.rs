@@ -5,31 +5,33 @@ use std::sync::Arc;
 
 use ads_mem::{MIB, MemoryGovernor, MemoryProfile};
 use ads_plugin::native_abi::{
-    ADS_ABI_MINOR_V1_1, ADS_ABI_MINOR_V1_2, ADS_ABI_V1, ADS_ANALYZER_OPS_MIN_V1_STRUCT_SIZE,
-    ADS_CONNECTOR_OPS_MIN_V1_STRUCT_SIZE, ADS_ENGINE_OPS_MIN_V1_STRUCT_SIZE,
-    ADS_ERR_INVALID_ARGUMENT, ADS_EXPORT_DISTINCT_V1_2_STRUCT_SIZE,
-    ADS_EXPORT_FINDING_V1_2_STRUCT_SIZE, ADS_EXPORT_OBJECT_V1_2_STRUCT_SIZE,
-    ADS_EXPORT_SINK_MIN_V1_1_STRUCT_SIZE, ADS_EXPORT_SINK_V1_2_STRUCT_SIZE,
-    ADS_EXPORTER_OPS_MIN_V1_STRUCT_SIZE, ADS_EXPORTER_OPS_V1_2_STRUCT_SIZE,
-    ADS_EXTRACT_CONTEXT_V1_2_STRUCT_SIZE, ADS_EXTRACT_OUTCOME_V1_2_STRUCT_SIZE,
-    ADS_EXTRACTOR_CAPABILITIES_V1_2_STRUCT_SIZE, ADS_EXTRACTOR_OPS_MIN_V1_STRUCT_SIZE,
-    ADS_EXTRACTOR_OPS_V1_2_STRUCT_SIZE, ADS_EXTRACTOR_SINK_MIN_V1_1_STRUCT_SIZE,
-    ADS_EXTRACTOR_SINK_V1_2_STRUCT_SIZE, ADS_HOST_API_MIN_V1_1_STRUCT_SIZE,
-    ADS_HOST_API_V1_2_STRUCT_SIZE, ADS_LOCATOR_DB_RECORD, ADS_LOCATOR_DOCUMENT_PAGE,
-    ADS_LOCATOR_SEGMENT_V1_2_STRUCT_SIZE, ADS_LOCATOR_SPREADSHEET_CELL,
+    ADS_ABI_MINOR_V1_1, ADS_ABI_MINOR_V1_2, ADS_ABI_MINOR_V1_3, ADS_ABI_V1,
+    ADS_ANALYZER_OPS_MIN_V1_STRUCT_SIZE, ADS_CONNECTOR_OPS_MIN_V1_STRUCT_SIZE,
+    ADS_ENGINE_MATCH_END_ONLY, ADS_ENGINE_OPS_MIN_V1_STRUCT_SIZE, ADS_ENGINE_OPS_V1_3_STRUCT_SIZE,
+    ADS_ENGINE_PROGRAM_INFO_V1_STRUCT_SIZE, ADS_ENGINE_RULE_STATUS_END_ONLY,
+    ADS_ENGINE_RULE_STATUS_REJECTED, ADS_ENGINE_RULE_STATUS_SOM_LEFTMOST, ADS_ERR_INVALID_ARGUMENT,
+    ADS_ERR_UNSUPPORTED, ADS_EXPORT_DISTINCT_V1_2_STRUCT_SIZE, ADS_EXPORT_FINDING_V1_2_STRUCT_SIZE,
+    ADS_EXPORT_OBJECT_V1_2_STRUCT_SIZE, ADS_EXPORT_SINK_MIN_V1_1_STRUCT_SIZE,
+    ADS_EXPORT_SINK_V1_2_STRUCT_SIZE, ADS_EXPORTER_OPS_MIN_V1_STRUCT_SIZE,
+    ADS_EXPORTER_OPS_V1_2_STRUCT_SIZE, ADS_EXTRACT_CONTEXT_V1_2_STRUCT_SIZE,
+    ADS_EXTRACT_OUTCOME_V1_2_STRUCT_SIZE, ADS_EXTRACTOR_CAPABILITIES_V1_2_STRUCT_SIZE,
+    ADS_EXTRACTOR_OPS_MIN_V1_STRUCT_SIZE, ADS_EXTRACTOR_OPS_V1_2_STRUCT_SIZE,
+    ADS_EXTRACTOR_SINK_MIN_V1_1_STRUCT_SIZE, ADS_EXTRACTOR_SINK_V1_2_STRUCT_SIZE,
+    ADS_HOST_API_MIN_V1_1_STRUCT_SIZE, ADS_HOST_API_V1_2_STRUCT_SIZE, ADS_LOCATOR_DB_RECORD,
+    ADS_LOCATOR_DOCUMENT_PAGE, ADS_LOCATOR_SEGMENT_V1_2_STRUCT_SIZE, ADS_LOCATOR_SPREADSHEET_CELL,
     ADS_OFFSET_MAP_V1_2_STRUCT_SIZE, ADS_PLUGIN_MIN_V1_STRUCT_SIZE,
     ADS_RECORD_FIELD_V1_2_STRUCT_SIZE, ADS_VALIDATOR_OPS_MIN_V1_STRUCT_SIZE, AdsAnalyzerOpsV1,
     AdsChildStreamV1, AdsChunkInputV1, AdsConnectorOpsV1, AdsDiscoverCallbacksV1,
-    AdsDiscoveredObjectV1, AdsEngineMatchV1, AdsEngineOpsV1, AdsExportDistinctV1,
-    AdsExportDistinctV1_2, AdsExportFindingV1, AdsExportFindingV1_2, AdsExportObjectV1,
-    AdsExportObjectV1_2, AdsExportSinkV1, AdsExporterOpsV1, AdsExtractContextV1_2,
-    AdsExtractOutcomeV1_2, AdsExtractorCapabilitiesV1_2, AdsExtractorOpsV1, AdsExtractorSinkV1,
-    AdsExtractorSourceV1, AdsExtractorTierScoreV1, AdsHostApi, AdsHostApiV1, AdsLocatorSegmentV1,
-    AdsLocatorSegmentV1_2, AdsMutableSliceV1, AdsOffsetMapEntryV1_2, AdsOffsetMapV1_2,
-    AdsPluginDescriptorV1, AdsPluginEntryV1Fn, AdsPluginOpsV1, AdsProbeInfoV1, AdsRecordFieldV1,
-    AdsRecordFieldV1_2, AdsRecordRowV1, AdsSpanFindingV1, NativeValidatorPlugin,
+    AdsDiscoveredObjectV1, AdsEngineMatchV1, AdsEngineOpsV1, AdsEngineProgramInfoV1,
+    AdsExportDistinctV1, AdsExportDistinctV1_2, AdsExportFindingV1, AdsExportFindingV1_2,
+    AdsExportObjectV1, AdsExportObjectV1_2, AdsExportSinkV1, AdsExporterOpsV1,
+    AdsExtractContextV1_2, AdsExtractOutcomeV1_2, AdsExtractorCapabilitiesV1_2, AdsExtractorOpsV1,
+    AdsExtractorSinkV1, AdsExtractorSourceV1, AdsExtractorTierScoreV1, AdsHostApi, AdsHostApiV1,
+    AdsLocatorSegmentV1, AdsLocatorSegmentV1_2, AdsMutableSliceV1, AdsOffsetMapEntryV1_2,
+    AdsOffsetMapV1_2, AdsPluginDescriptorV1, AdsPluginEntryV1Fn, AdsPluginOpsV1, AdsProbeInfoV1,
+    AdsRecordFieldV1, AdsRecordFieldV1_2, AdsRecordRowV1, AdsSpanFindingV1, NativeValidatorPlugin,
     decode_locator_segment_v1_2, validate_plugin_descriptor, validate_plugin_descriptor_v1_1,
-    validate_plugin_descriptor_v1_2,
+    validate_plugin_descriptor_v1_2, validate_plugin_descriptor_v1_3,
 };
 use ads_plugin::{PluginError, PluginKind};
 use ads_types::LocatorSegment as CoreLocatorSegment;
@@ -1114,16 +1116,18 @@ fn c11_abi_v1_1_struct_layout_parity() {
             std::mem::size_of::<AdsAnalyzerOpsV1>(),
         ),
         (
-            ADS_ENGINE_OPS_MIN_V1_STRUCT_SIZE,
-            std::mem::size_of::<AdsEngineOpsV1>(),
-        ),
-        (
             ADS_CONNECTOR_OPS_MIN_V1_STRUCT_SIZE,
             std::mem::size_of::<AdsConnectorOpsV1>(),
         ),
     ] {
         assert_eq!(min_const as usize, rust_sz);
     }
+
+    assert!((ADS_ENGINE_OPS_MIN_V1_STRUCT_SIZE as usize) < std::mem::size_of::<AdsEngineOpsV1>());
+    assert_eq!(
+        ADS_ENGINE_OPS_V1_3_STRUCT_SIZE as usize,
+        std::mem::size_of::<AdsEngineOpsV1>()
+    );
 
     assert!(
         (ADS_EXTRACTOR_OPS_MIN_V1_STRUCT_SIZE as usize) <= std::mem::size_of::<AdsExtractorOpsV1>()
@@ -2018,4 +2022,263 @@ fn ads_span_finding_v1_signal_flags_layout_invariants() {
         offset_of!(AdsSpanFindingV1, external_llr) + size_of::<f64>(),
         size_of::<AdsSpanFindingV1>()
     );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn c11_abi_v1_3_engine_layout_and_descriptor_validation() {
+    use std::mem::{align_of, offset_of, size_of};
+
+    assert_eq!(ADS_ABI_MINOR_V1_3, 3);
+    assert_eq!(ADS_ERR_UNSUPPORTED, 15);
+    assert_eq!(ADS_ENGINE_MATCH_END_ONLY, 1u8 << 0);
+    assert_eq!(ADS_ENGINE_RULE_STATUS_REJECTED, 0);
+    assert_eq!(ADS_ENGINE_RULE_STATUS_END_ONLY, 1);
+    assert_eq!(ADS_ENGINE_RULE_STATUS_SOM_LEFTMOST, 2);
+
+    // AdsEngineMatchV1 layout invariants (reuse reserved without changing size/align).
+    if size_of::<usize>() == 8 {
+        assert_eq!(size_of::<AdsEngineMatchV1>(), 24);
+        assert_eq!(align_of::<AdsEngineMatchV1>(), 8);
+    }
+    assert_eq!(offset_of!(AdsEngineMatchV1, rule_index), 0);
+    assert_eq!(offset_of!(AdsEngineMatchV1, match_flags), 4);
+    assert_eq!(offset_of!(AdsEngineMatchV1, reserved), 5);
+
+    // AdsEngineProgramInfoV1 layout invariants.
+    assert_eq!(size_of::<AdsEngineProgramInfoV1>(), 40);
+    assert_eq!(ADS_ENGINE_PROGRAM_INFO_V1_STRUCT_SIZE, 40);
+    assert_eq!(offset_of!(AdsEngineProgramInfoV1, struct_size), 0);
+    assert_eq!(offset_of!(AdsEngineProgramInfoV1, database_bytes), 24);
+    assert_eq!(offset_of!(AdsEngineProgramInfoV1, scratch_bytes), 32);
+
+    // AdsEngineOpsV1 v1.1 vs v1.3 struct_size invariants.
+    const {
+        assert!(ADS_ENGINE_OPS_MIN_V1_STRUCT_SIZE < ADS_ENGINE_OPS_V1_3_STRUCT_SIZE);
+    }
+    assert_eq!(
+        ADS_ENGINE_OPS_V1_3_STRUCT_SIZE as usize,
+        size_of::<AdsEngineOpsV1>()
+    );
+    assert_eq!(offset_of!(AdsEngineOpsV1, struct_size), 0);
+
+    // PluginError::EngineAbiTooOld displays cleanly and is distinct from InvalidStructSize.
+    let err_old = PluginError::EngineAbiTooOld {
+        plugin_id: String::from("legacy-engine"),
+        found_struct_size: ADS_ENGINE_OPS_MIN_V1_STRUCT_SIZE,
+        required_struct_size: ADS_ENGINE_OPS_V1_3_STRUCT_SIZE,
+    };
+    let msg = err_old.to_string();
+    assert!(msg.contains("legacy-engine"));
+    assert!(msg.contains(&ADS_ENGINE_OPS_V1_3_STRUCT_SIZE.to_string()));
+
+    // Compile a C11 v1.3 engine snippet alongside v1.1 engine and verify layout parity + validation.
+    let c_src = r#"
+#include "ads_plugin.h"
+#include <stddef.h>
+#include <stdint.h>
+
+static ads_status_t v13_compile_rules(
+    void* state, const ads_host_api_v1_t* host,
+    const uint8_t* rules_json, size_t rules_len, void** out_prog)
+{
+    (void)state; (void)host; (void)rules_json; (void)rules_len;
+    if (out_prog) { *out_prog = NULL; }
+    return ADS_OK;
+}
+static void v13_destroy_program(void* state, void* prog) { (void)state; (void)prog; }
+static ads_status_t v13_new_scratch(void* state, const void* prog, void** out_scratch) {
+    (void)state; (void)prog;
+    if (out_scratch) { *out_scratch = NULL; }
+    return ADS_OK;
+}
+static void v13_destroy_scratch(void* state, void* scratch) { (void)state; (void)scratch; }
+static ads_status_t v13_scan_window(
+    void* state, const void* prog, void* scratch,
+    const uint8_t* data, size_t data_len,
+    ads_engine_match_v1_t* out_matches, size_t matches_cap, size_t* out_match_count)
+{
+    (void)state; (void)prog; (void)scratch; (void)data; (void)data_len;
+    (void)out_matches; (void)matches_cap;
+    if (out_match_count) { *out_match_count = 0; }
+    return ADS_OK;
+}
+static ads_status_t v13_probe_platform(void* state) {
+    (void)state;
+    return ADS_OK;
+}
+static ads_status_t v13_get_program_info(
+    void* state, const void* prog, ads_engine_program_info_v1_t* out_info,
+    uint8_t* out_rule_statuses, size_t rule_statuses_cap, size_t* out_rule_status_count)
+{
+    (void)state; (void)prog; (void)out_info; (void)out_rule_statuses; (void)rule_statuses_cap;
+    if (out_rule_status_count) { *out_rule_status_count = 0; }
+    return ADS_ERR_UNSUPPORTED;
+}
+
+static const ads_engine_ops_v1_t V13_ENGINE_OPS = {
+    .struct_size = (uint32_t)ADS_ENGINE_OPS_V1_3_STRUCT_SIZE,
+    .compile_rules = &v13_compile_rules,
+    .destroy_program = &v13_destroy_program,
+    .new_scratch = &v13_new_scratch,
+    .destroy_scratch = &v13_destroy_scratch,
+    .scan_window = &v13_scan_window,
+    .probe_platform = &v13_probe_platform,
+    .get_program_info = &v13_get_program_info,
+};
+
+ads_status_t entry_v13_engine(
+    const ads_host_api_v1_t* host,
+    ads_plugin_descriptor_v1_t* out_desc)
+{
+    (void)host;
+    out_desc->abi_version = ADS_ABI_V1;
+    out_desc->struct_size = (uint32_t)ADS_PLUGIN_MIN_V1_STRUCT_SIZE;
+    out_desc->kind = ADS_PLUGIN_KIND_ENGINE;
+    out_desc->flags = ADS_ABI_MINOR_V1_3;
+    out_desc->id_utf8 = "c11-v13-engine";
+    out_desc->version_utf8 = "1.3.0";
+    out_desc->ops = &V13_ENGINE_OPS;
+    return ADS_OK;
+}
+
+size_t ads_c11_v13_sizes(size_t* out, size_t cap) {
+    const size_t vals[] = {
+        sizeof(ads_engine_match_v1_t),
+        sizeof(ads_engine_program_info_v1_t),
+        ADS_ENGINE_OPS_MIN_V1_STRUCT_SIZE,
+        ADS_ENGINE_OPS_V1_3_STRUCT_SIZE,
+        sizeof(ads_engine_ops_v1_t),
+    };
+    size_t n = sizeof(vals) / sizeof(vals[0]);
+    for (size_t i = 0; i < n && i < cap; i++) {
+        out[i] = vals[i];
+    }
+    return n;
+}
+"#;
+    let tmp = TempDir::new().expect("tempdir");
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let include_dir = manifest_dir.join("../../spec/c");
+    let src_path = tmp.path().join("test_v13_engine.c");
+    let so_path = tmp.path().join("libtest_v13_engine.so");
+    std::fs::write(&src_path, c_src).expect("write v13.c");
+
+    let output = Command::new("cc")
+        .args([
+            "-std=c11", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC",
+        ])
+        .arg("-I")
+        .arg(&include_dir)
+        .arg(&src_path)
+        .arg("-o")
+        .arg(&so_path)
+        .output()
+        .expect("invoke cc");
+    assert!(
+        output.status.success(),
+        "C11 v1.3 compilation failed:\nstderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let lib = LoadedSharedLib::open(&so_path);
+    let sym = CString::new("ads_c11_v13_sizes").unwrap();
+    #[allow(unsafe_code)]
+    let ptr = unsafe { libc::dlsym(lib.handle, sym.as_ptr()) };
+    assert!(!ptr.is_null());
+    #[allow(unsafe_code)]
+    let sizes_fn: unsafe extern "C" fn(*mut usize, usize) -> usize =
+        unsafe { std::mem::transmute(ptr) };
+    let mut c_sizes = [0usize; 8];
+    #[allow(unsafe_code)]
+    let n = unsafe { sizes_fn(c_sizes.as_mut_ptr(), c_sizes.len()) };
+    assert_eq!(n, 5);
+    assert_eq!(c_sizes[0], size_of::<AdsEngineMatchV1>());
+    assert_eq!(c_sizes[1], size_of::<AdsEngineProgramInfoV1>());
+    assert_eq!(c_sizes[2], ADS_ENGINE_OPS_MIN_V1_STRUCT_SIZE as usize);
+    assert_eq!(c_sizes[3], ADS_ENGINE_OPS_V1_3_STRUCT_SIZE as usize);
+    assert_eq!(c_sizes[4], size_of::<AdsEngineOpsV1>());
+
+    // Validate v1.3 engine descriptor via validate_plugin_descriptor_v1_3.
+    let governor = governor_with_1mib_compute_scratch();
+    let host = AdsHostApi::for_kind(governor, PluginKind::Engine);
+    let table = host.v1_table();
+
+    let v13_entry = lib.get_entry("entry_v13_engine");
+    let mut v13_desc = AdsPluginDescriptorV1::pre_populated();
+    #[allow(unsafe_code)]
+    let st = unsafe { v13_entry(&raw const table, &raw mut v13_desc) };
+    assert_eq!(st, 0);
+    #[allow(unsafe_code)]
+    let v13_ops = unsafe { validate_plugin_descriptor_v1_3(&v13_desc, PluginKind::Engine) }
+        .expect("v1.3 engine descriptor must validate");
+    assert!(matches!(
+        v13_ops,
+        AdsPluginOpsV1::Engine(e)
+            if e.struct_size == ADS_ENGINE_OPS_V1_3_STRUCT_SIZE
+                && e.probe_platform.is_some()
+                && e.get_program_info.is_some()
+    ));
+
+    // Validate v1.1 5-callback engine descriptor via validate_plugin_descriptor_v1_3 ->
+    // v1.3 tail fields must be zeroed (None).
+    let v11_so = compile_c11_v11_plugin(&tmp);
+    let v11_lib = LoadedSharedLib::open(&v11_so);
+    let v11_entry = v11_lib.get_entry("entry_v11_engine");
+    let mut v11_desc = AdsPluginDescriptorV1::pre_populated();
+    #[allow(unsafe_code)]
+    let v11_status = unsafe { v11_entry(&raw const table, &raw mut v11_desc) };
+    assert_eq!(v11_status, 0);
+    #[allow(unsafe_code)]
+    let v11_ops = unsafe { validate_plugin_descriptor_v1_3(&v11_desc, PluginKind::Engine) }
+        .expect("v1.1 engine descriptor must validate in v1.3 validator");
+    assert!(matches!(
+        v11_ops,
+        AdsPluginOpsV1::Engine(e)
+            if e.struct_size == ADS_ENGINE_OPS_MIN_V1_STRUCT_SIZE
+                && e.probe_platform.is_none()
+                && e.get_program_info.is_none()
+    ));
+
+    // Reject too-small ops struct_size.
+    let bad_size_entry = v11_lib.get_entry("entry_v11_small_engine_ops");
+    let mut bad_size_desc = AdsPluginDescriptorV1::pre_populated();
+    #[allow(unsafe_code)]
+    let _ = unsafe { bad_size_entry(&raw const table, &raw mut bad_size_desc) };
+    #[allow(unsafe_code)]
+    let err_small = unsafe { validate_plugin_descriptor_v1_3(&bad_size_desc, PluginKind::Engine) }
+        .expect_err("too-small engine ops struct_size must be rejected");
+    assert!(matches!(
+        err_small,
+        PluginError::InvalidStructSize { found: 4, .. }
+    ));
+
+    // Reject invalid abi_minor (flags == 0 or flags > ADS_ABI_MINOR_V1_3).
+    let mut bad_minor_zero = v13_desc;
+    bad_minor_zero.flags = 0;
+    #[allow(unsafe_code)]
+    let err_minor_zero =
+        unsafe { validate_plugin_descriptor_v1_3(&bad_minor_zero, PluginKind::Engine) }
+            .expect_err("abi_minor == 0 must be rejected by v1.3 validator");
+    assert!(matches!(
+        err_minor_zero,
+        PluginError::UnsupportedAbiVersion {
+            found: 0,
+            expected: ADS_ABI_MINOR_V1_3,
+        }
+    ));
+
+    let mut bad_minor_future = v13_desc;
+    bad_minor_future.flags = 99;
+    #[allow(unsafe_code)]
+    let err_minor_future =
+        unsafe { validate_plugin_descriptor_v1_3(&bad_minor_future, PluginKind::Engine) }
+            .expect_err("abi_minor > 3 must be rejected by v1.3 validator");
+    assert!(matches!(
+        err_minor_future,
+        PluginError::UnsupportedAbiVersion {
+            found: 99,
+            expected: ADS_ABI_MINOR_V1_3,
+        }
+    ));
 }

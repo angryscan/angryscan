@@ -7,8 +7,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use ads_mem::{MIB, MemoryGovernor, MemoryProfile, PoolKind};
 use ads_plugin::native_abi::{
-    ADS_ABI_MINOR_V1_1, ADS_ABI_MINOR_V1_2, ADS_ABI_V1, ADS_CONNECTOR_OPEN_RANDOM_ACCESS,
-    ADS_CONNECTOR_OPEN_READ, ADS_CONNECTOR_OPEN_RECORD_STREAM,
+    ADS_ABI_MINOR_V1_1, ADS_ABI_MINOR_V1_2, ADS_ABI_MINOR_V1_3, ADS_ABI_V1,
+    ADS_CONNECTOR_OPEN_RANDOM_ACCESS, ADS_CONNECTOR_OPEN_READ, ADS_CONNECTOR_OPEN_RECORD_STREAM,
+    ADS_ENGINE_MATCH_END_ONLY, ADS_ENGINE_OPS_V1_3_STRUCT_SIZE,
+    ADS_ENGINE_PROGRAM_INFO_V1_STRUCT_SIZE, ADS_ENGINE_RULE_STATUS_END_ONLY,
+    ADS_ENGINE_RULE_STATUS_REJECTED, ADS_ENGINE_RULE_STATUS_SOM_LEFTMOST,
     ADS_EXPORT_DISTINCT_V1_2_STRUCT_SIZE, ADS_EXPORT_FINDING_V1_2_STRUCT_SIZE,
     ADS_EXPORT_OBJECT_STATUS_ERRORED, ADS_EXPORT_OBJECT_V1_2_STRUCT_SIZE,
     ADS_EXPORT_SINK_MIN_V1_1_STRUCT_SIZE, ADS_EXPORT_SINK_V1_2_STRUCT_SIZE,
@@ -19,28 +22,29 @@ use ads_plugin::native_abi::{
     ADS_OFFSET_MAP_IDENTITY, ADS_OFFSET_MAP_RUNS, ADS_OFFSET_MAP_V1_2_STRUCT_SIZE,
     ADS_PLUGIN_MIN_V1_STRUCT_SIZE, ADS_READ_PLAN_FULL, ADS_RECORD_FIELD_V1_2_STRUCT_SIZE,
     AdsChunkInputV1, AdsDiscoverCallbacksV1, AdsDiscoveredObjectV1, AdsEngineMatchV1,
-    AdsExportDistinctV1, AdsExportDistinctV1_2, AdsExportFindingV1, AdsExportFindingV1_2,
-    AdsExportObjectV1, AdsExportObjectV1_2, AdsExportSinkV1, AdsExtractContextV1_2,
-    AdsExtractOutcomeV1_2, AdsExtractorCapabilitiesV1_2, AdsExtractorSinkV1, AdsExtractorSourceV1,
-    AdsExtractorTierScoreV1, AdsHostApi, AdsHostApiV1, AdsLocatorSegmentV1, AdsLocatorSegmentV1_2,
-    AdsMutableSliceV1, AdsOffsetMapV1_2, AdsPluginDescriptorV1, AdsPluginOpsV1, AdsProbeInfoV1,
-    AdsRecordFieldV1, AdsRecordFieldV1_2, AdsRecordRowV1, AdsSlice, AdsSpanFindingV1,
-    NativeValidatorPlugin, decode_locator_segment_v1_2, validate_plugin_descriptor_v1_1,
-    validate_plugin_descriptor_v1_2,
+    AdsEngineProgramInfoV1, AdsExportDistinctV1, AdsExportDistinctV1_2, AdsExportFindingV1,
+    AdsExportFindingV1_2, AdsExportObjectV1, AdsExportObjectV1_2, AdsExportSinkV1,
+    AdsExtractContextV1_2, AdsExtractOutcomeV1_2, AdsExtractorCapabilitiesV1_2, AdsExtractorSinkV1,
+    AdsExtractorSourceV1, AdsExtractorTierScoreV1, AdsHostApi, AdsHostApiV1, AdsLocatorSegmentV1,
+    AdsLocatorSegmentV1_2, AdsMutableSliceV1, AdsOffsetMapV1_2, AdsPluginDescriptorV1,
+    AdsPluginOpsV1, AdsProbeInfoV1, AdsRecordFieldV1, AdsRecordFieldV1_2, AdsRecordRowV1, AdsSlice,
+    AdsSpanFindingV1, NativeValidatorPlugin, decode_locator_segment_v1_2,
+    validate_plugin_descriptor_v1_1, validate_plugin_descriptor_v1_2,
+    validate_plugin_descriptor_v1_3,
 };
 use ads_plugin::{PluginError, PluginKind};
 use ads_plugin_sdk::{
     ADS_ERR_ABI_VERSION, ADS_ERR_BUFFER_TOO_SMALL, ADS_ERR_INTERNAL_PANIC,
-    ADS_ERR_INVALID_ARGUMENT, ADS_ERR_INVALID_STRUCT_SIZE, ADS_ERR_IO, ADS_OK, AnalyzerPlugin,
-    ChildStream, ChunkInput, ConnectorOpenMode, ConnectorPlugin, DiscoverCallbacks,
-    DiscoveredObject, EngineMatch, EnginePlugin, ExportDistinct, ExportDistinctV2, ExportFinding,
-    ExportFindingV2, ExportObject, ExportObjectV2, ExportSink, ExporterPlugin, ExtractContext,
-    ExtractOutcome, ExtractorCapabilities, ExtractorPlugin, ExtractorSink, ExtractorSource,
-    ExtractorTierScore, HostAllocator, HostContext, HostLogger, LocatorSegment, LogLevel,
-    MutableSlice, NativePlugin, OffsetMap, OffsetRun, OwnedLocatorSegment, OwnedRecordField,
-    OwnedRecordRow, ProbeInfo, ProbeMatch, ReadPlan, RecordField, RecordFieldV2,
-    ResolvedLocatorText, SdkError, SdkResult, Severity, SpanFinding, ValidatorPlugin, Verdict,
-    export_native_plugin,
+    ADS_ERR_INVALID_ARGUMENT, ADS_ERR_INVALID_STRUCT_SIZE, ADS_ERR_IO, ADS_ERR_UNSUPPORTED, ADS_OK,
+    AnalyzerPlugin, ChildStream, ChunkInput, ConnectorOpenMode, ConnectorPlugin, DiscoverCallbacks,
+    DiscoveredObject, EngineMatch, EnginePlugin, EngineProgramInfo, EngineRuleStatus,
+    ExportDistinct, ExportDistinctV2, ExportFinding, ExportFindingV2, ExportObject, ExportObjectV2,
+    ExportSink, ExporterPlugin, ExtractContext, ExtractOutcome, ExtractorCapabilities,
+    ExtractorPlugin, ExtractorSink, ExtractorSource, ExtractorTierScore, HostAllocator,
+    HostContext, HostLogger, LocatorSegment, LogLevel, MutableSlice, NativePlugin, OffsetMap,
+    OffsetRun, OwnedLocatorSegment, OwnedRecordField, OwnedRecordRow, ProbeInfo, ProbeMatch,
+    ReadPlan, RecordField, RecordFieldV2, ResolvedLocatorText, SdkError, SdkResult, Severity,
+    SpanFinding, ValidatorPlugin, Verdict, export_native_plugin,
 };
 
 fn governor_with_1mib_compute_scratch() -> Arc<MemoryGovernor> {
@@ -227,6 +231,7 @@ impl EnginePlugin for SampleEngine {
             if &data[pos..pos + len] == program.needle.as_slice() {
                 out_matches.push(EngineMatch {
                     rule_index: 0,
+                    match_flags: 0,
                     start: pos,
                     end: pos + len,
                 });
@@ -800,7 +805,8 @@ fn engine_round_trip_including_buffer_too_small() {
     let hay = b"SSN-1 SSN-2";
     let mut small_matches = [AdsEngineMatchV1 {
         rule_index: 0,
-        reserved: 0,
+        match_flags: 0,
+        reserved: [0; 3],
         start: 0,
         end: 0,
     }; 1];
@@ -823,7 +829,8 @@ fn engine_round_trip_including_buffer_too_small() {
 
     let mut full_matches = [AdsEngineMatchV1 {
         rule_index: 0,
-        reserved: 0,
+        match_flags: 0,
+        reserved: [0; 3],
         start: 0,
         end: 0,
     }; 4];
@@ -4149,6 +4156,549 @@ fn v12_extractor_sink_dispatches_all_six_v12_callbacks_without_v11_fallback() {
 
     #[allow(unsafe_code)]
     unsafe {
+        desc.shutdown.unwrap()(state);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Engine ABI v1.3: probe_platform, get_program_info, match_flags, shrink guard
+// ---------------------------------------------------------------------------
+
+struct V13EnginePlugin {
+    unsupported_platform: bool,
+    return_program_info: bool,
+}
+
+struct V13EngineProgram;
+
+struct V13EngineScratch {
+    last_observed_capacity: usize,
+}
+
+impl NativePlugin for V13EnginePlugin {
+    fn init(_host: &HostContext<'_>, cfg_json: &[u8]) -> SdkResult<Self> {
+        let cfg = std::str::from_utf8(cfg_json).unwrap_or("");
+        Ok(Self {
+            unsupported_platform: cfg.contains("no_cpu"),
+            return_program_info: !cfg.contains("no_info"),
+        })
+    }
+}
+
+impl EnginePlugin for V13EnginePlugin {
+    type Program = V13EngineProgram;
+    type Scratch = V13EngineScratch;
+
+    fn compile_rules(
+        &self,
+        _host: &HostContext<'_>,
+        _rules_json: &[u8],
+    ) -> SdkResult<Self::Program> {
+        Ok(V13EngineProgram)
+    }
+
+    fn new_scratch(&self, _program: &Self::Program) -> SdkResult<Self::Scratch> {
+        Ok(V13EngineScratch {
+            last_observed_capacity: 0,
+        })
+    }
+
+    fn scan_window(
+        &self,
+        _program: &Self::Program,
+        scratch: &mut Self::Scratch,
+        data: &[u8],
+        out_matches: &mut Vec<EngineMatch>,
+    ) -> SdkResult<()> {
+        scratch.last_observed_capacity = out_matches.capacity();
+        match data {
+            b"end_only" => {
+                out_matches.push(
+                    EngineMatch {
+                        rule_index: 7,
+                        match_flags: 0,
+                        start: 0,
+                        end: 8,
+                    }
+                    .with_end_only(),
+                );
+                Ok(())
+            }
+            b"burst_ok" => {
+                for i in 0..5000usize {
+                    out_matches.push(EngineMatch {
+                        rule_index: 0,
+                        match_flags: 0,
+                        start: i,
+                        end: i + 1,
+                    });
+                }
+                Ok(())
+            }
+            b"burst_err" => {
+                for i in 0..5000usize {
+                    out_matches.push(EngineMatch {
+                        rule_index: 0,
+                        match_flags: 0,
+                        start: i,
+                        end: i + 1,
+                    });
+                }
+                Err(SdkError::io("forced scan failure"))
+            }
+            b"burst_panic" => {
+                for i in 0..5000usize {
+                    out_matches.push(EngineMatch {
+                        rule_index: 0,
+                        match_flags: 0,
+                        start: i,
+                        end: i + 1,
+                    });
+                }
+                panic!("forced scan panic");
+            }
+            b"observe_cap" => {
+                out_matches.push(EngineMatch {
+                    rule_index: u32::try_from(scratch.last_observed_capacity).unwrap_or(u32::MAX),
+                    match_flags: 0,
+                    start: 0,
+                    end: 0,
+                });
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn probe_platform(&self) -> SdkResult<()> {
+        if self.unsupported_platform {
+            Err(SdkError::unsupported("missing SSE4.2"))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn program_info(&self, _prog: &Self::Program) -> SdkResult<Option<EngineProgramInfo>> {
+        if !self.return_program_info {
+            return Ok(None);
+        }
+        Ok(Some(EngineProgramInfo {
+            database_bytes: 16_384,
+            scratch_bytes: 4_096,
+            rule_statuses: vec![
+                EngineRuleStatus::SomLeftmost,
+                EngineRuleStatus::EndOnly,
+                EngineRuleStatus::Rejected,
+                EngineRuleStatus::SomLeftmost,
+            ],
+        }))
+    }
+}
+
+export_native_plugin!(
+    entry: test_v13_engine_entry_v1,
+    kind: engine,
+    plugin: V13EnginePlugin,
+    id: "sdk.v13.engine",
+    version: "1.3.0",
+    flags: ADS_ABI_MINOR_V1_3,
+);
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn engine_v1_3_probe_platform_program_info_match_flags_and_shrink_guard() {
+    #[repr(C, align(8))]
+    struct GuardedInfo {
+        bytes: [u8; 40],
+    }
+
+    let m_default = EngineMatch {
+        rule_index: 1,
+        match_flags: 0,
+        start: 2,
+        end: 5,
+    };
+    assert!(!m_default.is_end_only());
+    let m_end = m_default.with_end_only();
+    assert!(m_end.is_end_only());
+    assert_eq!(m_end.match_flags, ADS_ENGINE_MATCH_END_ONLY);
+
+    let governor = governor_with_1mib_compute_scratch();
+    let host = AdsHostApi::for_kind(governor, PluginKind::Engine);
+    let host_table = host.v1_table();
+
+    let mut desc = AdsPluginDescriptorV1::pre_populated();
+    #[allow(unsafe_code)]
+    let st = unsafe { test_v13_engine_entry_v1(&raw const host_table, &raw mut desc) };
+    assert_eq!(st, ADS_OK);
+    assert_eq!(desc.flags, ADS_ABI_MINOR_V1_3);
+    #[allow(unsafe_code)]
+    let AdsPluginOpsV1::Engine(ops) =
+        (unsafe { validate_plugin_descriptor_v1_3(&desc, PluginKind::Engine).unwrap() })
+    else {
+        panic!("expected engine ops");
+    };
+    assert_eq!(ops.struct_size, ADS_ENGINE_OPS_V1_3_STRUCT_SIZE);
+    let probe_fn = ops.probe_platform.expect("v1.3 probe_platform");
+    let info_fn = ops.get_program_info.expect("v1.3 get_program_info");
+
+    // 1. probe_platform: unsupported returns ADS_ERR_UNSUPPORTED
+    let mut unsupported_state = ptr::null_mut();
+    let cfg_no_cpu = b"no_cpu";
+    #[allow(unsafe_code)]
+    let init_st = unsafe {
+        desc.init.unwrap()(
+            &raw const host_table,
+            cfg_no_cpu.as_ptr(),
+            cfg_no_cpu.len(),
+            &raw mut unsupported_state,
+        )
+    };
+    assert_eq!(init_st, ADS_OK);
+    #[allow(unsafe_code)]
+    let probe_err = unsafe { probe_fn(unsupported_state) };
+    assert_eq!(probe_err, ADS_ERR_UNSUPPORTED);
+    #[allow(unsafe_code)]
+    unsafe {
+        desc.shutdown.unwrap()(unsupported_state);
+    }
+
+    // 2. get_program_info: Ok(None) strictly returns ADS_ERR_UNSUPPORTED (never ADS_OK)
+    let mut no_info_state = ptr::null_mut();
+    let cfg_no_info = b"no_info";
+    #[allow(unsafe_code)]
+    let init_st = unsafe {
+        desc.init.unwrap()(
+            &raw const host_table,
+            cfg_no_info.as_ptr(),
+            cfg_no_info.len(),
+            &raw mut no_info_state,
+        )
+    };
+    assert_eq!(init_st, ADS_OK);
+    let mut no_info_prog = ptr::null_mut();
+    #[allow(unsafe_code)]
+    let comp_st = unsafe {
+        ops.compile_rules.unwrap()(
+            no_info_state,
+            &raw const host_table,
+            b"{}".as_ptr(),
+            2,
+            &raw mut no_info_prog,
+        )
+    };
+    assert_eq!(comp_st, ADS_OK);
+    let mut info = AdsEngineProgramInfoV1 {
+        struct_size: ADS_ENGINE_PROGRAM_INFO_V1_STRUCT_SIZE,
+        compiled_rule_count: 0,
+        som_rule_count: 0,
+        end_only_rule_count: 0,
+        rejected_rule_count: 0,
+        reserved: 0,
+        database_bytes: 0,
+        scratch_bytes: 0,
+    };
+    let mut status_count = 99usize;
+    #[allow(unsafe_code)]
+    let none_st = unsafe {
+        info_fn(
+            no_info_state,
+            no_info_prog,
+            &raw mut info,
+            ptr::null_mut(),
+            0,
+            &raw mut status_count,
+        )
+    };
+    assert_eq!(none_st, ADS_ERR_UNSUPPORTED);
+    assert_eq!(status_count, 0);
+    #[allow(unsafe_code)]
+    unsafe {
+        ops.destroy_program.unwrap()(no_info_state, no_info_prog);
+        desc.shutdown.unwrap()(no_info_state);
+    }
+
+    // 3. Full v1.3 engine: probe_platform Ok, get_program_info Ok/BufferTooSmall/truncated host struct_size
+    let mut state = ptr::null_mut();
+    #[allow(unsafe_code)]
+    let init_st =
+        unsafe { desc.init.unwrap()(&raw const host_table, ptr::null(), 0, &raw mut state) };
+    assert_eq!(init_st, ADS_OK);
+    #[allow(unsafe_code)]
+    let probe_ok = unsafe { probe_fn(state) };
+    assert_eq!(probe_ok, ADS_OK);
+
+    let mut prog = ptr::null_mut();
+    #[allow(unsafe_code)]
+    let comp_st = unsafe {
+        ops.compile_rules.unwrap()(
+            state,
+            &raw const host_table,
+            b"{}".as_ptr(),
+            2,
+            &raw mut prog,
+        )
+    };
+    assert_eq!(comp_st, ADS_OK);
+
+    // 3a. Too-small rule_statuses_cap -> ADS_ERR_BUFFER_TOO_SMALL with exact out_rule_status_count
+    let mut small_statuses = [0u8; 2];
+    let mut out_status_count = 0usize;
+    info.struct_size = ADS_ENGINE_PROGRAM_INFO_V1_STRUCT_SIZE;
+    #[allow(unsafe_code)]
+    let small_info_st = unsafe {
+        info_fn(
+            state,
+            prog,
+            &raw mut info,
+            small_statuses.as_mut_ptr(),
+            small_statuses.len(),
+            &raw mut out_status_count,
+        )
+    };
+    assert_eq!(small_info_st, ADS_ERR_BUFFER_TOO_SMALL);
+    assert_eq!(out_status_count, 4);
+    assert_eq!(info.compiled_rule_count, 3);
+    assert_eq!(info.som_rule_count, 2);
+    assert_eq!(info.end_only_rule_count, 1);
+    assert_eq!(info.rejected_rule_count, 1);
+    assert_eq!(info.database_bytes, 16_384);
+    assert_eq!(info.scratch_bytes, 4_096);
+
+    // 3b. Full buffer -> ADS_OK with exact statuses
+    let mut full_statuses = [0u8; 4];
+    info.struct_size = ADS_ENGINE_PROGRAM_INFO_V1_STRUCT_SIZE;
+    #[allow(unsafe_code)]
+    let ok_info_st = unsafe {
+        info_fn(
+            state,
+            prog,
+            &raw mut info,
+            full_statuses.as_mut_ptr(),
+            full_statuses.len(),
+            &raw mut out_status_count,
+        )
+    };
+    assert_eq!(ok_info_st, ADS_OK);
+    assert_eq!(out_status_count, 4);
+    assert_eq!(
+        full_statuses,
+        [
+            ADS_ENGINE_RULE_STATUS_SOM_LEFTMOST,
+            ADS_ENGINE_RULE_STATUS_END_ONLY,
+            ADS_ENGINE_RULE_STATUS_REJECTED,
+            ADS_ENGINE_RULE_STATUS_SOM_LEFTMOST,
+        ]
+    );
+
+    // 3c. Smaller host struct_size (16 bytes) -> writes strictly <= 16 bytes without clobbering canary
+    let mut guarded = GuardedInfo { bytes: [0xCC; 40] };
+    guarded.bytes[..4].copy_from_slice(&16u32.to_ne_bytes());
+    #[allow(unsafe_code)]
+    let trunc_st = unsafe {
+        info_fn(
+            state,
+            prog,
+            (&raw mut guarded).cast::<AdsEngineProgramInfoV1>(),
+            full_statuses.as_mut_ptr(),
+            full_statuses.len(),
+            &raw mut out_status_count,
+        )
+    };
+    assert_eq!(trunc_st, ADS_OK);
+    assert_eq!(
+        u32::from_ne_bytes(guarded.bytes[0..4].try_into().unwrap()),
+        16
+    );
+    assert_eq!(
+        u32::from_ne_bytes(guarded.bytes[4..8].try_into().unwrap()),
+        3
+    );
+    assert_eq!(
+        u32::from_ne_bytes(guarded.bytes[8..12].try_into().unwrap()),
+        2
+    );
+    assert_eq!(
+        u32::from_ne_bytes(guarded.bytes[12..16].try_into().unwrap()),
+        1
+    );
+    assert!(
+        guarded.bytes[16..].iter().all(|&b| b == 0xCC),
+        "bytes beyond host struct_size must not be overwritten"
+    );
+
+    // 3d. Invalid struct_size (< 4) -> ADS_ERR_INVALID_STRUCT_SIZE
+    info.struct_size = 0;
+    #[allow(unsafe_code)]
+    let bad_sz_st = unsafe {
+        info_fn(
+            state,
+            prog,
+            &raw mut info,
+            full_statuses.as_mut_ptr(),
+            full_statuses.len(),
+            &raw mut out_status_count,
+        )
+    };
+    assert_eq!(bad_sz_st, ADS_ERR_INVALID_STRUCT_SIZE);
+
+    // 4. scan_window: match_flags propagation & shrink-to-256 on Ok, Err, BufferTooSmall, Panic
+    let mut scratch = ptr::null_mut();
+    #[allow(unsafe_code)]
+    let scr_st = unsafe { ops.new_scratch.unwrap()(state, prog, &raw mut scratch) };
+    assert_eq!(scr_st, ADS_OK);
+
+    let mut out_matches = [AdsEngineMatchV1 {
+        rule_index: 0,
+        match_flags: 0xFF,
+        reserved: [0xAA; 3],
+        start: 0,
+        end: 0,
+    }; 4];
+    let mut match_count = 0usize;
+    #[allow(unsafe_code)]
+    let end_only_st = unsafe {
+        ops.scan_window.unwrap()(
+            state,
+            prog,
+            scratch,
+            b"end_only".as_ptr(),
+            8,
+            out_matches.as_mut_ptr(),
+            out_matches.len(),
+            &raw mut match_count,
+        )
+    };
+    assert_eq!(end_only_st, ADS_OK);
+    assert_eq!(match_count, 1);
+    assert_eq!(out_matches[0].rule_index, 7);
+    assert_eq!(out_matches[0].match_flags, ADS_ENGINE_MATCH_END_ONLY);
+    assert_eq!(out_matches[0].reserved, [0; 3]);
+    assert_eq!(out_matches[0].end, 8);
+
+    let observe_cap = |scratch: *mut c_void| -> usize {
+        let mut obs = [AdsEngineMatchV1 {
+            rule_index: 0,
+            match_flags: 0,
+            reserved: [0; 3],
+            start: 0,
+            end: 0,
+        }; 1];
+        let mut cnt = 0usize;
+        #[allow(unsafe_code)]
+        let s = unsafe {
+            ops.scan_window.unwrap()(
+                state,
+                prog,
+                scratch,
+                b"observe_cap".as_ptr(),
+                11,
+                obs.as_mut_ptr(),
+                obs.len(),
+                &raw mut cnt,
+            )
+        };
+        assert_eq!(s, ADS_OK);
+        assert_eq!(cnt, 1);
+        obs[0].rule_index as usize
+    };
+
+    // 4a. Burst -> ADS_OK path shrinks capacity back down (<= 256)
+    let mut big_out = vec![
+        AdsEngineMatchV1 {
+            rule_index: 0,
+            match_flags: 0,
+            reserved: [0; 3],
+            start: 0,
+            end: 0,
+        };
+        5000
+    ];
+    #[allow(unsafe_code)]
+    let ok_burst = unsafe {
+        ops.scan_window.unwrap()(
+            state,
+            prog,
+            scratch,
+            b"burst_ok".as_ptr(),
+            8,
+            big_out.as_mut_ptr(),
+            big_out.len(),
+            &raw mut match_count,
+        )
+    };
+    assert_eq!(ok_burst, ADS_OK);
+    assert_eq!(match_count, 5000);
+    assert!(
+        observe_cap(scratch) <= 256,
+        "Ok path must shrink matches vec to <= 256"
+    );
+
+    // 4b. Burst -> ADS_ERR_BUFFER_TOO_SMALL without retry shrinks capacity back down (<= 256)
+    #[allow(unsafe_code)]
+    let small_burst = unsafe {
+        ops.scan_window.unwrap()(
+            state,
+            prog,
+            scratch,
+            b"burst_ok".as_ptr(),
+            8,
+            out_matches.as_mut_ptr(),
+            1,
+            &raw mut match_count,
+        )
+    };
+    assert_eq!(small_burst, ADS_ERR_BUFFER_TOO_SMALL);
+    assert_eq!(match_count, 5000);
+    assert!(
+        observe_cap(scratch) <= 256,
+        "BufferTooSmall path without retry must shrink matches vec to <= 256"
+    );
+
+    // 4c. Burst -> Err path shrinks capacity back down (<= 256)
+    #[allow(unsafe_code)]
+    let err_burst = unsafe {
+        ops.scan_window.unwrap()(
+            state,
+            prog,
+            scratch,
+            b"burst_err".as_ptr(),
+            9,
+            out_matches.as_mut_ptr(),
+            out_matches.len(),
+            &raw mut match_count,
+        )
+    };
+    assert_eq!(err_burst, ADS_ERR_IO);
+    assert!(
+        observe_cap(scratch) <= 256,
+        "Err path must shrink matches vec to <= 256"
+    );
+
+    // 4d. Burst -> Panic path shrinks capacity back down (<= 256)
+    #[allow(unsafe_code)]
+    let panic_burst = unsafe {
+        ops.scan_window.unwrap()(
+            state,
+            prog,
+            scratch,
+            b"burst_panic".as_ptr(),
+            11,
+            out_matches.as_mut_ptr(),
+            out_matches.len(),
+            &raw mut match_count,
+        )
+    };
+    assert_eq!(panic_burst, ADS_ERR_INTERNAL_PANIC);
+    assert!(
+        observe_cap(scratch) <= 256,
+        "Panic path must shrink matches vec to <= 256"
+    );
+
+    #[allow(unsafe_code)]
+    unsafe {
+        ops.destroy_scratch.unwrap()(state, scratch);
+        ops.destroy_program.unwrap()(state, prog);
         desc.shutdown.unwrap()(state);
     }
 }

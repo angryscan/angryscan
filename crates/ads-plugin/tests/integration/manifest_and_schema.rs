@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ads_plugin::{
-    AnalyzerManifestMetadata, ConfigSchema, ExtractorManifestMetadata, PluginAbi, PluginError,
-    PluginIsolation, PluginKind, PluginLocales, PluginManifest, UiWidget,
+    AnalyzerManifestMetadata, ConfigSchema, EngineManifestMetadata, ExtractorManifestMetadata,
+    PluginAbi, PluginError, PluginIsolation, PluginKind, PluginLocales, PluginManifest, UiWidget,
 };
 use semver::Version;
 
@@ -833,6 +833,190 @@ capabilities = ["pdf"]
 
 [analyzer]
 target_detectors = ["ru.full_name"]
+"#,
+        ),
+    ];
+
+    for (label, toml_str) in invalid_cases {
+        let err = PluginManifest::from_toml_str(toml_str, &host_v1)
+            .expect_err(&format!("invalid manifest ({label}) must be rejected"));
+        assert!(
+            matches!(err, PluginError::InvalidManifest(_)),
+            "expected InvalidManifest for {label}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn manifest_validates_engine_metadata_and_rejects_invalid_or_non_engine_kind() {
+    let host_v1 = Version::new(1, 0, 0);
+
+    // Valid full [engine] manifest.
+    let valid_toml = r#"
+id = "ads-engine-vectorscan"
+version = "1.0.0"
+kind = "engine"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=1.0.0, <2.0.0"
+capabilities = ["vectorscan", "som-leftmost"]
+isolation = "auto"
+
+[engine]
+dialect = "vectorscan"
+supports_utf8 = true
+supports_som_leftmost = false
+min_cpu_features = ["sse4.2", "avx2"]
+estimated_db_mib = 12
+"#;
+    let parsed = PluginManifest::from_toml_str(valid_toml, &host_v1)
+        .expect("valid engine manifest must pass");
+    assert_eq!(
+        parsed.engine,
+        Some(EngineManifestMetadata {
+            dialect: String::from("vectorscan"),
+            supports_utf8: true,
+            supports_som_leftmost: false,
+            min_cpu_features: vec![String::from("sse4.2"), String::from("avx2")],
+            estimated_db_mib: Some(12),
+        })
+    );
+
+    // Defaults when optional fields in [engine] are omitted.
+    let defaults_toml = r#"
+id = "ads-engine-minimal"
+version = "1.0.0"
+kind = "engine"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=1.0.0"
+capabilities = ["vectorscan"]
+
+[engine]
+dialect = "vectorscan"
+"#;
+    let defaults_parsed = PluginManifest::from_toml_str(defaults_toml, &host_v1)
+        .expect("minimal [engine] manifest must use defaults");
+    assert_eq!(
+        defaults_parsed.engine,
+        Some(EngineManifestMetadata {
+            dialect: String::from("vectorscan"),
+            supports_utf8: true,
+            supports_som_leftmost: true,
+            min_cpu_features: Vec::new(),
+            estimated_db_mib: None,
+        })
+    );
+
+    // Invalid cases: pcre2 dialect, unknown dialect, empty dialect, estimated_db_mib=0,
+    // unknown field, [engine] on kind != "engine".
+    let invalid_cases = [
+        (
+            "pcre2 dialect",
+            r#"
+id = "bad-engine-pcre2"
+version = "1.0.0"
+kind = "engine"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=1.0.0"
+capabilities = ["regex"]
+
+[engine]
+dialect = "pcre2"
+"#,
+        ),
+        (
+            "unknown dialect",
+            r#"
+id = "bad-engine-unknown"
+version = "1.0.0"
+kind = "engine"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=1.0.0"
+capabilities = ["regex"]
+
+[engine]
+dialect = "re2"
+"#,
+        ),
+        (
+            "empty dialect",
+            r#"
+id = "bad-engine-empty-dialect"
+version = "1.0.0"
+kind = "engine"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=1.0.0"
+capabilities = ["regex"]
+
+[engine]
+dialect = ""
+"#,
+        ),
+        (
+            "estimated_db_mib = 0",
+            r#"
+id = "bad-engine-zero-db"
+version = "1.0.0"
+kind = "engine"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=1.0.0"
+capabilities = ["vectorscan"]
+
+[engine]
+dialect = "vectorscan"
+estimated_db_mib = 0
+"#,
+        ),
+        (
+            "empty min_cpu_features element",
+            r#"
+id = "bad-engine-empty-cpu"
+version = "1.0.0"
+kind = "engine"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=1.0.0"
+capabilities = ["vectorscan"]
+
+[engine]
+dialect = "vectorscan"
+min_cpu_features = [""]
+"#,
+        ),
+        (
+            "[engine] on kind = validator",
+            r#"
+id = "bad-engine-on-validator"
+version = "1.0.0"
+kind = "validator"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=1.0.0"
+capabilities = ["validate"]
+
+[engine]
+dialect = "vectorscan"
+"#,
+        ),
+        (
+            "[engine] on kind = analyzer",
+            r#"
+id = "bad-engine-on-analyzer"
+version = "1.0.0"
+kind = "analyzer"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=1.0.0"
+capabilities = ["ner"]
+
+[engine]
+dialect = "vectorscan"
 "#,
         ),
     ];

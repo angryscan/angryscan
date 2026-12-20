@@ -24,6 +24,7 @@ _Static_assert(ADS_ERR_IO == 11, "ADS_ERR_IO must be 11");
 _Static_assert(ADS_ERR_RESOURCE_LIMIT == 12, "ADS_ERR_RESOURCE_LIMIT must be 12");
 _Static_assert(ADS_ERR_ABI_VERSION == 13, "ADS_ERR_ABI_VERSION must be 13");
 _Static_assert(ADS_ERR_INVALID_STRUCT_SIZE == 14, "ADS_ERR_INVALID_STRUCT_SIZE must be 14");
+_Static_assert(ADS_ERR_UNSUPPORTED == 15, "ADS_ERR_UNSUPPORTED must be 15");
 _Static_assert(ADS_ERR_INTERNAL_PANIC == 255, "ADS_ERR_INTERNAL_PANIC must be 255");
 
 /* Verdict & strength enums */
@@ -87,6 +88,7 @@ _Static_assert(ADS_CANDIDATE_FLAG_SURVIVED_ARBITRATION == (1u << 1), "ADS_CANDID
 _Static_assert(ADS_ABI_V1 == 1, "ADS_ABI_V1 must be 1");
 _Static_assert(ADS_ABI_MINOR_V1_1 == 1, "ADS_ABI_MINOR_V1_1 must be 1");
 _Static_assert(ADS_ABI_MINOR_V1_2 == 2, "ADS_ABI_MINOR_V1_2 must be 2");
+_Static_assert(ADS_ABI_MINOR_V1_3 == 3, "ADS_ABI_MINOR_V1_3 must be 3");
 _Static_assert(ADS_PLUGIN_KIND_VALIDATOR == 1, "ADS_PLUGIN_KIND_VALIDATOR must be 1");
 _Static_assert(ADS_PLUGIN_KIND_ANALYZER == 2, "ADS_PLUGIN_KIND_ANALYZER must be 2");
 _Static_assert(ADS_PLUGIN_KIND_ENGINE == 3, "ADS_PLUGIN_KIND_ENGINE must be 3");
@@ -94,6 +96,10 @@ _Static_assert(ADS_PLUGIN_KIND_EXTRACTOR == 4, "ADS_PLUGIN_KIND_EXTRACTOR must b
 _Static_assert(ADS_PLUGIN_KIND_CONNECTOR == 5, "ADS_PLUGIN_KIND_CONNECTOR must be 5");
 _Static_assert(ADS_PLUGIN_KIND_EXPORTER == 6, "ADS_PLUGIN_KIND_EXPORTER must be 6");
 _Static_assert(ADS_SPAN_SIGNAL_BOOST_ONLY == (1u << 0), "ADS_SPAN_SIGNAL_BOOST_ONLY mismatch");
+_Static_assert(ADS_ENGINE_MATCH_END_ONLY == 1u, "ADS_ENGINE_MATCH_END_ONLY must be 1");
+_Static_assert(ADS_ENGINE_RULE_STATUS_REJECTED == 0u, "ADS_ENGINE_RULE_STATUS_REJECTED must be 0");
+_Static_assert(ADS_ENGINE_RULE_STATUS_END_ONLY == 1u, "ADS_ENGINE_RULE_STATUS_END_ONLY must be 1");
+_Static_assert(ADS_ENGINE_RULE_STATUS_SOM_LEFTMOST == 2u, "ADS_ENGINE_RULE_STATUS_SOM_LEFTMOST must be 2");
 
 /* Plugin ABI v1.2 enums */
 _Static_assert(ADS_MAX_RESOLVE_LOCATOR_JSON_BYTES == 1048576u, "ADS_MAX_RESOLVE_LOCATOR_JSON_BYTES must be 1 MiB");
@@ -124,8 +130,21 @@ _Static_assert(sizeof(ads_pubkey_t) == 32, "ads_pubkey_t must be 32 bytes");
 _Static_assert(ADS_PLUGIN_MIN_V1_STRUCT_SIZE == sizeof(ads_plugin_descriptor_v1_t), "ADS_PLUGIN_MIN_V1_STRUCT_SIZE mismatch");
 _Static_assert(ADS_VALIDATOR_OPS_MIN_V1_STRUCT_SIZE == sizeof(ads_validator_ops_v1_t), "ADS_VALIDATOR_OPS_MIN_V1_STRUCT_SIZE mismatch");
 _Static_assert(ADS_ANALYZER_OPS_MIN_V1_STRUCT_SIZE == sizeof(ads_analyzer_ops_v1_t), "ADS_ANALYZER_OPS_MIN_V1_STRUCT_SIZE mismatch");
-_Static_assert(ADS_ENGINE_OPS_MIN_V1_STRUCT_SIZE == sizeof(ads_engine_ops_v1_t), "ADS_ENGINE_OPS_MIN_V1_STRUCT_SIZE mismatch");
 _Static_assert(ADS_CONNECTOR_OPS_MIN_V1_STRUCT_SIZE == sizeof(ads_connector_ops_v1_t), "ADS_CONNECTOR_OPS_MIN_V1_STRUCT_SIZE mismatch");
+
+/* v1.1 minimum sizes for structs extended in v1.3 */
+_Static_assert(ADS_ENGINE_OPS_MIN_V1_STRUCT_SIZE <= sizeof(ads_engine_ops_v1_t), "ADS_ENGINE_OPS_MIN_V1_STRUCT_SIZE must fit inside ads_engine_ops_v1_t");
+_Static_assert(ADS_ENGINE_OPS_MIN_V1_STRUCT_SIZE < ADS_ENGINE_OPS_V1_3_STRUCT_SIZE, "ads_engine_ops_v1_t v1.3 must extend v1.1");
+_Static_assert(ADS_ENGINE_OPS_V1_3_STRUCT_SIZE == sizeof(ads_engine_ops_v1_t), "ADS_ENGINE_OPS_V1_3_STRUCT_SIZE mismatch");
+
+/* v1.3 engine match & program info layout invariants */
+_Static_assert(sizeof(size_t) != 8 || sizeof(ads_engine_match_v1_t) == 24, "ads_engine_match_v1_t must be 24 bytes on 64-bit");
+_Static_assert(offsetof(ads_engine_match_v1_t, rule_index) == 0, "ads_engine_match_v1_t.rule_index offset mismatch");
+_Static_assert(offsetof(ads_engine_match_v1_t, match_flags) == 4, "ads_engine_match_v1_t.match_flags must be at offset 4");
+_Static_assert(offsetof(ads_engine_match_v1_t, reserved) == 5, "ads_engine_match_v1_t.reserved must be at offset 5");
+_Static_assert(offsetof(ads_engine_program_info_v1_t, struct_size) == 0, "ads_engine_program_info_v1_t.struct_size must be at offset 0");
+_Static_assert(offsetof(ads_engine_program_info_v1_t, database_bytes) == 24, "ads_engine_program_info_v1_t.database_bytes must be at offset 24");
+_Static_assert(sizeof(ads_engine_program_info_v1_t) == 40, "ads_engine_program_info_v1_t must be 40 bytes");
 
 /* v1.1 minimum sizes for structs extended in v1.2 */
 _Static_assert(ADS_HOST_API_MIN_V1_1_STRUCT_SIZE <= sizeof(ads_host_api_v1_t), "ADS_HOST_API_MIN_V1_1_STRUCT_SIZE must fit inside ads_host_api_v1_t");

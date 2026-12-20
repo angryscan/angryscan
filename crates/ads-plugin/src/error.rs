@@ -53,6 +53,15 @@ pub enum PluginError {
         /// Minimum required struct size.
         min: u32,
     },
+    /// Native engine plugin ops table is older than required ABI v1.3 (`ADS_ENGINE_OPS_V1_3_STRUCT_SIZE`).
+    EngineAbiTooOld {
+        /// Plugin identifier (from manifest or descriptor).
+        plugin_id: String,
+        /// Reported `ads_engine_ops_v1_t.struct_size`.
+        found_struct_size: u32,
+        /// Minimum required `struct_size` (`ADS_ENGINE_OPS_V1_3_STRUCT_SIZE`).
+        required_struct_size: u32,
+    },
     /// Native plugin descriptor `kind` does not match the manifest `kind`.
     PluginKindMismatch {
         /// Expected plugin kind from the manifest.
@@ -122,6 +131,14 @@ impl fmt::Display for PluginError {
             } => write!(
                 f,
                 "invalid struct size for {component}: got {found}, minimum {min}"
+            ),
+            Self::EngineAbiTooOld {
+                plugin_id,
+                found_struct_size,
+                required_struct_size,
+            } => write!(
+                f,
+                "engine plugin '{plugin_id}' ABI is too old: ops struct_size is {found_struct_size}, required at least {required_struct_size}"
             ),
             Self::PluginKindMismatch { expected, found } => write!(
                 f,

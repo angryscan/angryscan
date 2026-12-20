@@ -32,6 +32,8 @@ pub const ADS_ERR_RESOURCE_LIMIT: i32 = 12;
 pub const ADS_ERR_ABI_VERSION: i32 = 13;
 /// `ADS_ERR_INVALID_STRUCT_SIZE = 14`
 pub const ADS_ERR_INVALID_STRUCT_SIZE: i32 = 14;
+/// `ADS_ERR_UNSUPPORTED = 15`
+pub const ADS_ERR_UNSUPPORTED: i32 = 15;
 /// `ADS_ERR_INTERNAL_PANIC = 255`
 pub const ADS_ERR_INTERNAL_PANIC: i32 = 255;
 
@@ -104,6 +106,12 @@ impl SdkError {
     #[must_use]
     pub fn invalid_struct_size(message: impl Into<String>) -> Self {
         Self::new(ADS_ERR_INVALID_STRUCT_SIZE, message)
+    }
+
+    /// Creates an `ADS_ERR_UNSUPPORTED` error.
+    #[must_use]
+    pub fn unsupported(message: impl Into<String>) -> Self {
+        Self::new(ADS_ERR_UNSUPPORTED, message)
     }
 
     /// Creates an `ADS_ERR_INTERNAL_PANIC` error.
