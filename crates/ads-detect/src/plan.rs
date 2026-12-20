@@ -2,7 +2,7 @@
 //! `DetectionScratch`) backed by `ads-engine-rust` and optional [`CandidateBackend`]s.
 
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::marker::PhantomData;
 use std::mem::size_of;
@@ -11,19 +11,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ads_engine_rust::{
-    CandidateSpan, EngineProgram, EngineScratch, ScanWindowContext, UserSignatureInput,
+    CandidateSpan, DenseDfaStatus, EngineProgram, EngineScratch, EngineTier, RustEngineDiagnostics,
+    ScanWindowContext, UserSignatureInput,
 };
 use ads_pack::{OverlayDiagnostic, Pack, PackSourceKind, ResolvedCatalog, ResolvedDetector};
 use ads_types::{DetectorId, FindingFlags, split_utf8_overlap_windows};
 use ads_validate::{CustomValidator, ValidatorStrength, Verdict, validate_chain};
 
 use crate::contracts::{
-    AnalyzerBackend, CalibrationCandidate, CandidateBackend, CandidateProgram, CandidateRule,
-    CandidateScanOutput, CandidateScratch, CompiledUserRegex, Engine, ExternalSpanSignal,
-    PlanOptions, Program, RecordField, ScanOutput, ScanProfile, Scratch, USER_RULE_RAW_LOGIT,
-    UserSignature, WindowScanOutput, WindowSlice,
+    AnalyzerBackend, BackendDiagnostics, BackendEngineMeta, CalibrationCandidate, CandidateBackend,
+    CandidateCompileWarning, CandidateProgram, CandidateRule, CandidateScanOutput,
+    CandidateScratch, CompiledUserRegex, DetectionPlanDiagnostics, Engine, ExternalSpanSignal,
+    PlanOptions, Program, RecordField, RuleEnginePlacement, ScanOutput, ScanProfile, Scratch,
+    USER_RULE_RAW_LOGIT, UserRuleDiagnostic, UserSignature, WindowScanOutput, WindowSlice,
 };
-use crate::error::{ADS_SCRATCH_MIN_BYTES, DetectError, ScratchBudget};
+use crate::error::{ADS_SCRATCH_MIN_BYTES, DEFAULT_SCRATCH_MAX_BYTES, DetectError, ScratchBudget};
 use crate::plan_common::{
     ChainEvalOutcome, CustomBatchScratch, FaultTracker, PhaseCandidate, RecordPhaseBuffers,
     RecordScanDriver, ResolvedPlanInputs, active_candidate_threshold, bill_bytes,
@@ -45,18 +47,43 @@ static NEXT_PLAN_ID: AtomicU64 = AtomicU64::new(1);
 
 struct CompiledExternalBackend {
     backend_id: String,
+    engine_meta: Option<BackendEngineMeta>,
     program: Box<dyn CandidateProgram>,
-    rule_to_plan: Vec<usize>,
+    rule_to_plan: Vec<Option<usize>>,
+    fallback_rule_count: usize,
 }
 
 impl fmt::Debug for CompiledExternalBackend {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CompiledExternalBackend")
             .field("backend_id", &self.backend_id)
+            .field("engine_meta", &self.engine_meta)
             .field("claimed_rules", &self.rule_to_plan.len())
+            .field("fallback_rule_count", &self.fallback_rule_count)
             .field("scratch_bytes", &self.program.scratch_bytes())
             .finish_non_exhaustive()
     }
+}
+
+fn external_backend_diagnostics(
+    ext: &CompiledExternalBackend,
+    budget: ScratchBudget,
+) -> BackendDiagnostics {
+    ext.program
+        .program_diagnostics(budget)
+        .unwrap_or_else(|| BackendDiagnostics {
+            backend_id: ext.backend_id.clone(),
+            database_bytes: 0,
+            scratch_bytes: ext.program.scratch_bytes() as u64,
+            claimed_rule_count: ext.rule_to_plan.len(),
+            som_rule_count: ext
+                .rule_to_plan
+                .len()
+                .saturating_sub(ext.fallback_rule_count),
+            end_only_rule_count: 0,
+            fallback_rule_count: ext.fallback_rule_count,
+            compact_fallback_active: false,
+        })
 }
 
 #[derive(Debug)]
@@ -66,6 +93,8 @@ struct DetectionPlanInner {
     engine_program: EngineProgram,
     rust_rule_to_plan: Vec<usize>,
     external_backends: Vec<CompiledExternalBackend>,
+    compile_warnings: Vec<CandidateCompileWarning>,
+    rejected_plan_indices: BTreeSet<usize>,
     context_scorer: ContextScorer,
 }
 
@@ -74,6 +103,61 @@ struct DetectionPlanInner {
 #[derive(Debug, Clone)]
 pub struct DetectionPlan {
     inner: Arc<DetectionPlanInner>,
+}
+
+fn compile_external_backend_bucket<'a>(
+    backend: &dyn CandidateBackend,
+    bucket: Vec<(usize, CandidateRule<'a>)>,
+    rust_rules: &mut Vec<CandidateRule<'a>>,
+    rust_rule_to_plan: &mut Vec<usize>,
+    rejected_plan_indices: &mut BTreeSet<usize>,
+    compile_warnings: &mut Vec<CandidateCompileWarning>,
+) -> Result<Option<CompiledExternalBackend>, DetectError> {
+    let plan_indices: Vec<usize> = bucket.iter().map(|(idx, _)| *idx).collect();
+    let claimed: Vec<CandidateRule<'a>> = bucket.into_iter().map(|(_, r)| r).collect();
+    let output = backend.compile_with_fallback(&claimed)?;
+    compile_warnings.extend(output.warnings);
+
+    let mut unique_rejected = BTreeSet::new();
+    for idx in output.rejected_indices {
+        if idx >= claimed.len() {
+            return Err(DetectError::InvalidArgument(format!(
+                "backend '{}' returned out-of-range rejected rule index {} (claimed {})",
+                backend.backend_id(),
+                idx,
+                claimed.len()
+            )));
+        }
+        unique_rejected.insert(idx);
+    }
+
+    if let Some(program) = output.program {
+        let mut rule_to_plan = Vec::with_capacity(claimed.len());
+        for (local_idx, (&plan_idx, &rule)) in plan_indices.iter().zip(claimed.iter()).enumerate() {
+            if unique_rejected.contains(&local_idx) {
+                rule_to_plan.push(None);
+                rejected_plan_indices.insert(plan_idx);
+                rust_rule_to_plan.push(plan_idx);
+                rust_rules.push(rule);
+            } else {
+                rule_to_plan.push(Some(plan_idx));
+            }
+        }
+        Ok(Some(CompiledExternalBackend {
+            backend_id: backend.backend_id().to_owned(),
+            engine_meta: backend.engine_meta(),
+            program,
+            rule_to_plan,
+            fallback_rule_count: unique_rejected.len(),
+        }))
+    } else {
+        for (&plan_idx, &rule) in plan_indices.iter().zip(claimed.iter()) {
+            rejected_plan_indices.insert(plan_idx);
+            rust_rule_to_plan.push(plan_idx);
+            rust_rules.push(rule);
+        }
+        Ok(None)
+    }
 }
 
 impl DetectionPlan {
@@ -174,18 +258,23 @@ impl DetectionPlan {
         }
 
         let mut external_backends = Vec::new();
+        let mut compile_warnings = Vec::new();
+        let mut rejected_plan_indices = BTreeSet::new();
+
         for (b_idx, bucket) in ext_buckets.into_iter().enumerate() {
             if bucket.is_empty() {
                 continue;
             }
-            let rule_to_plan: Vec<usize> = bucket.iter().map(|(idx, _)| *idx).collect();
-            let claimed: Vec<CandidateRule<'_>> = bucket.into_iter().map(|(_, r)| r).collect();
-            let program = backends[b_idx].compile(&claimed)?;
-            external_backends.push(CompiledExternalBackend {
-                backend_id: backends[b_idx].backend_id().to_owned(),
-                program,
-                rule_to_plan,
-            });
+            if let Some(compiled_ext) = compile_external_backend_bucket(
+                backends[b_idx].as_ref(),
+                bucket,
+                &mut rust_rules,
+                &mut rust_rule_to_plan,
+                &mut rejected_plan_indices,
+                &mut compile_warnings,
+            )? {
+                external_backends.push(compiled_ext);
+            }
         }
 
         let user_sigs: Vec<UserSignatureInput<'_>> = inputs
@@ -210,6 +299,8 @@ impl DetectionPlan {
                 engine_program,
                 rust_rule_to_plan,
                 external_backends,
+                compile_warnings,
+                rejected_plan_indices,
                 context_scorer,
             }),
         })
@@ -322,6 +413,153 @@ impl DetectionPlan {
     #[must_use]
     pub fn has_dense_dfa(&self) -> bool {
         self.inner.engine_program.has_dense_dfa()
+    }
+
+    /// Returns typed compilation warnings emitted by external backends during plan compilation.
+    #[must_use]
+    pub fn compile_warnings(&self) -> &[CandidateCompileWarning] {
+        &self.inner.compile_warnings
+    }
+
+    /// Returns the identifiers of active external backends attached to this plan in registration order.
+    #[must_use]
+    pub fn backend_ids(&self) -> Vec<&str> {
+        self.inner
+            .external_backends
+            .iter()
+            .map(|ext| ext.backend_id.as_str())
+            .collect()
+    }
+
+    /// Returns pure-Rust engine compilation and tier diagnostics for `budget`.
+    #[must_use]
+    pub fn rust_engine_diagnostics(&self, budget: ScratchBudget) -> RustEngineDiagnostics {
+        self.inner.engine_program.diagnostics(budget.max_bytes())
+    }
+
+    /// Returns metadata and diagnostics (evaluated under [`ScratchBudget::default()`] /
+    /// [`DEFAULT_SCRATCH_MAX_BYTES`]) for all active external backends that supply
+    /// [`BackendEngineMeta`].
+    #[must_use]
+    pub fn active_engine_meta(&self) -> Vec<(String, BackendEngineMeta, BackendDiagnostics)> {
+        let default_budget = ScratchBudget::default();
+        self.inner
+            .external_backends
+            .iter()
+            .filter_map(|ext| {
+                let meta = ext.engine_meta.clone()?;
+                let diag = external_backend_diagnostics(ext, default_budget);
+                Some((ext.backend_id.clone(), meta, diag))
+            })
+            .collect()
+    }
+
+    /// Returns a complete compilation, tier, and per-user-regex diagnostics snapshot for `budget`.
+    #[must_use]
+    pub fn plan_diagnostics(&self, budget: ScratchBudget) -> DetectionPlanDiagnostics {
+        let active_backends: Vec<BackendDiagnostics> = self
+            .inner
+            .external_backends
+            .iter()
+            .map(|ext| external_backend_diagnostics(ext, budget))
+            .collect();
+
+        let effective_total_budget = if budget.max_bytes() == 0 {
+            DEFAULT_SCRATCH_MAX_BYTES
+        } else {
+            budget.max_bytes()
+        };
+        let ext_scratch_bytes = active_backends.iter().fold(0usize, |acc, b| {
+            acc.saturating_add(usize::try_from(b.scratch_bytes).unwrap_or(usize::MAX))
+        });
+        let remaining_rust_budget = effective_total_budget
+            .saturating_sub(ext_scratch_bytes)
+            .max(ADS_SCRATCH_MIN_BYTES);
+        let rust_diag = self.inner.engine_program.diagnostics(remaining_rust_budget);
+
+        let mut ext_plan_lookup: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+        for (ext_idx, ext) in self.inner.external_backends.iter().enumerate() {
+            for (local_rule_idx, maybe_plan_idx) in ext.rule_to_plan.iter().enumerate() {
+                if let Some(plan_idx) = maybe_plan_idx {
+                    ext_plan_lookup.insert(*plan_idx, (ext_idx, local_rule_idx));
+                }
+            }
+        }
+
+        let dense_built = matches!(rust_diag.dense_dfa_status, DenseDfaStatus::Built { .. });
+        let regex_base =
+            self.inner.inputs.detectors.len() + self.inner.inputs.user_signatures.len();
+        let mut user_regex_diagnostics = Vec::with_capacity(self.inner.inputs.user_regexes.len());
+
+        for (offset, compiled) in self.inner.inputs.user_regexes.iter().enumerate() {
+            let plan_idx = regex_base + offset;
+            let (placement, triggers_dense_dfa_fallback) = if let Some(&(ext_idx, local_rule_idx)) =
+                ext_plan_lookup.get(&plan_idx)
+            {
+                let placement = self.inner.external_backends[ext_idx]
+                    .program
+                    .rule_placement(local_rule_idx)
+                    .unwrap_or(RuleEnginePlacement::ExternalEngineSom);
+                (placement, false)
+            } else if self.inner.rejected_plan_indices.contains(&plan_idx) {
+                let in_regex_lane = compiled.pattern.required_literal_prefixes().is_empty();
+                (
+                    RuleEnginePlacement::RustFallbackFromBackend,
+                    in_regex_lane && !dense_built,
+                )
+            } else if !compiled.pattern.required_literal_prefixes().is_empty() {
+                (RuleEnginePlacement::AnchorLanePrefix, false)
+            } else {
+                let placement = match rust_diag.tier {
+                    EngineTier::DenseDfa | EngineTier::Empty => RuleEnginePlacement::RustDenseDfa,
+                    EngineTier::HybridDfa => RuleEnginePlacement::RustHybridDfa,
+                    EngineTier::CompactFallback => RuleEnginePlacement::RustCompactFallback,
+                };
+                (placement, !dense_built)
+            };
+
+            user_regex_diagnostics.push(UserRuleDiagnostic {
+                key: compiled.rule.key.clone(),
+                pattern_bytes: compiled.rule.pattern.len(),
+                max_match_bytes: compiled.pattern.max_match_bytes(),
+                placement,
+                triggers_dense_dfa_fallback,
+            });
+        }
+
+        let mut warnings: Vec<String> = self
+            .inner
+            .compile_warnings
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+
+        let fallback_keys: Vec<&str> = user_regex_diagnostics
+            .iter()
+            .filter(|d| d.triggers_dense_dfa_fallback)
+            .map(|d| d.key.as_str())
+            .collect();
+        if !fallback_keys.is_empty() {
+            warnings.push(format!(
+                "user regex rule(s) [{}] routed to pure-Rust RegexLane without dense DFA (tier={:?}, status={:?})",
+                fallback_keys.join(", "),
+                rust_diag.tier,
+                rust_diag.dense_dfa_status,
+            ));
+        }
+
+        DetectionPlanDiagnostics {
+            rust_tier: rust_diag.tier,
+            dense_dfa_status: rust_diag.dense_dfa_status,
+            regex_lane_rule_count: rust_diag.regex_lane_rule_count,
+            anchor_lane_rule_count: rust_diag.anchor_lane_rule_count,
+            token_lane_rule_count: rust_diag.token_lane_rule_count,
+            active_backends,
+            total_rules: self.detector_count(),
+            user_regex_diagnostics,
+            estimated_rust_fallback_rules: self.inner.rejected_plan_indices.len(),
+            warnings,
+        }
     }
 }
 
@@ -1433,13 +1671,22 @@ fn append_validated_external_spans(
     merged_candidates: &mut Vec<CandidateSpan>,
 ) -> Result<(), DetectError> {
     for &raw in raw_spans {
-        let Some(&plan_rule_idx) = ext.rule_to_plan.get(raw.rule_index) else {
-            return Err(DetectError::InvalidArgument(format!(
-                "backend '{}' emitted out-of-range rule_index {} (claimed {})",
-                ext.backend_id,
-                raw.rule_index,
-                ext.rule_to_plan.len()
-            )));
+        let plan_rule_idx = match ext.rule_to_plan.get(raw.rule_index) {
+            None => {
+                return Err(DetectError::InvalidArgument(format!(
+                    "backend '{}' emitted out-of-range rule_index {} (claimed {})",
+                    ext.backend_id,
+                    raw.rule_index,
+                    ext.rule_to_plan.len()
+                )));
+            }
+            Some(None) => {
+                return Err(DetectError::InvalidArgument(format!(
+                    "backend '{}' emitted rejected rule_index {}",
+                    ext.backend_id, raw.rule_index
+                )));
+            }
+            Some(Some(plan_idx)) => *plan_idx,
         };
         if raw.start > raw.end
             || raw.end > win_ctx.text.len()
