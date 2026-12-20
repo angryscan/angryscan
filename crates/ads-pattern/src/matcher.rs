@@ -9,7 +9,7 @@ use unicode_general_category::{GeneralCategory, get_general_category};
 use crate::error::{PatternError, ScratchBudgetExceeded};
 use crate::ir::{CharClass, ClassItem, Expr, LinearPattern, Shorthand, UnicodeProperty};
 
-/// Maximum permitted number of compiled Thompson NFA states for a [`LinearPattern`].
+/// Maximum permitted number of compiled Thompson NFA states for a [`crate::LinearPattern`].
 pub const MAX_NFA_STATES: usize = 262_144;
 
 const INLINE_NFA_STATES: usize = 4096;
@@ -198,7 +198,7 @@ pub struct MatchSpan {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum CharMatcher {
+pub(crate) enum CharMatcher {
     Dot,
     Literal(char),
     Shorthand(Shorthand),
@@ -210,7 +210,7 @@ enum CharMatcher {
 }
 
 impl CharMatcher {
-    fn matches(&self, ch: char, case_insensitive: bool) -> bool {
+    pub(crate) fn matches(&self, ch: char, case_insensitive: bool) -> bool {
         match self {
             Self::Dot => ch != '\n',
             Self::Literal(expected) => matches_literal(*expected, ch, case_insensitive),
@@ -219,10 +219,23 @@ impl CharMatcher {
             Self::CharClass(class) => matches_char_class(class, ch, case_insensitive),
         }
     }
+
+    pub(crate) fn can_match_non_ascii(&self) -> bool {
+        match self {
+            Self::Dot
+            | Self::Unicode { .. }
+            | Self::Shorthand(Shorthand::NonDigit | Shorthand::NonWord | Shorthand::NonSpace) => {
+                true
+            }
+            Self::Literal(ch) => !ch.is_ascii(),
+            Self::Shorthand(Shorthand::Digit | Shorthand::Word | Shorthand::Space) => false,
+            Self::CharClass(class) => class.can_match_non_ascii(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum NfaState {
+pub(crate) enum NfaState {
     Match,
     Split(usize, usize),
     Step {
@@ -234,8 +247,8 @@ enum NfaState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CompiledNfa {
-    states: Vec<NfaState>,
-    entry: usize,
+    pub(crate) states: Vec<NfaState>,
+    pub(crate) entry: usize,
 }
 
 impl CompiledNfa {

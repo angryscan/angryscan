@@ -1,7 +1,8 @@
 use ads_pattern::{
     BoundaryRule, BoundarySpec, CharClass, ClassItem, Dialect, ExportedPattern, Expr,
     LinearPattern, LiteralPrefix, MAX_MATCH_BYTES, MAX_NFA_STATES, MatchSpan, PatternError,
-    PatternScratch, PatternSpec, ScratchBudgetExceeded, Shorthand, UnicodeProperty,
+    PatternScratch, PatternSpec, ScratchBudgetExceeded, Shorthand, SuffixOverlapClass,
+    UnicodeProperty,
 };
 use proptest::prelude::{prop_assert, prop_assert_eq, proptest};
 
@@ -260,20 +261,29 @@ fn golden_export_across_all_six_dialects() {
     }
 
     let shorthands = LinearPattern::parse(r"\d\w\s\D\W\S").expect("shorthands must parse");
-    let expected_shorthands = r"[0-9][A-Za-z0-9_][ \t\r\n\f\v][^0-9][^A-Za-z0-9_][^ \t\r\n\f\v]";
+    let expected_shorthands_hex =
+        r"[0-9][A-Za-z0-9_][ \t\r\n\f\x0B][^0-9][^A-Za-z0-9_][^ \t\r\n\f\x0B]";
+    let expected_shorthands_pg =
+        r"[0-9][A-Za-z0-9_][ \t\r\n\f\u000B][^0-9][^A-Za-z0-9_][^ \t\r\n\f\u000B]";
     for dialect in [
         Dialect::RustRegex,
         Dialect::Vectorscan,
         Dialect::RE2,
         Dialect::PCRE2,
-        Dialect::PostgreSQL,
         Dialect::ClickHouse,
     ] {
         let exported = shorthands
             .export(dialect, BoundaryRule::symmetric(BoundarySpec::None))
             .expect("shorthands must export to all 6 dialects");
-        assert_eq!(exported.core_pattern, expected_shorthands);
+        assert_eq!(exported.core_pattern, expected_shorthands_hex);
     }
+    let exported_pg = shorthands
+        .export(
+            Dialect::PostgreSQL,
+            BoundaryRule::symmetric(BoundarySpec::None),
+        )
+        .expect("shorthands must export to PostgreSQL");
+    assert_eq!(exported_pg.core_pattern, expected_shorthands_pg);
 
     let dot = LinearPattern::parse("a.b").expect("dot pattern must parse");
     for dialect in [
@@ -1618,4 +1628,485 @@ fn export_scoped_ci_nested_groups_and_quantifiers() {
             }
         }
     }
+}
+
+#[test]
+fn boundary_left_and_right_helpers_match_check_boundaries() {
+    let digit = BoundaryRule::symmetric(BoundarySpec::Digit);
+    let asym = BoundaryRule::new(BoundarySpec::WordUnicode, BoundarySpec::Alnum);
+    let none = BoundaryRule::default();
+    let custom = BoundaryRule::new(
+        BoundarySpec::CustomClass(vec!['/', '—']),
+        BoundarySpec::CustomClass(vec!['=', '€']),
+    );
+
+    // Edge cases: is_bof / is_eof, non-UTF-8 char boundaries, out-of-range offsets.
+    assert!(digit.check_left_boundary("1234", 0, true));
+    assert!(!digit.check_left_boundary("1234", 0, false));
+    assert!(digit.check_right_boundary("1234", 4, true));
+    assert!(!digit.check_right_boundary("1234", 4, false));
+
+    assert!(none.check_left_boundary("1234", 0, false));
+    assert!(none.check_right_boundary("1234", 4, false));
+
+    // Mid-UTF-8 byte offset and out-of-bounds must return false.
+    assert!(!none.check_left_boundary("абв", 1, true));
+    assert!(!none.check_right_boundary("абв", 1, true));
+    assert!(!none.check_left_boundary("abc", 4, true));
+    assert!(!none.check_right_boundary("abc", 4, true));
+
+    // Custom non-ASCII forbidden characters.
+    assert!(!custom.check_left_boundary("—1234€", "—".len(), true));
+    assert!(!custom.check_right_boundary("—1234€", "—1234".len(), true));
+    assert!(custom.check_left_boundary(" 1234 ", 1, true));
+    assert!(custom.check_right_boundary(" 1234 ", 5, true));
+
+    // Exhaustive equivalence with check_boundaries across rules, offsets, and BOF/EOF flags.
+    let texts = ["", "1234", "a1234b", "012349", "я1234_", "—1234€", "абв"];
+    let rules = [&digit, &asym, &none, &custom];
+    for rule in rules {
+        for text in texts {
+            for start in 0..=text.len() + 1 {
+                for end in 0..=text.len() + 1 {
+                    for is_bof in [false, true] {
+                        for is_eof in [false, true] {
+                            let expected = start <= end
+                                && rule.check_left_boundary(text, start, is_bof)
+                                && rule.check_right_boundary(text, end, is_eof);
+                            assert_eq!(
+                                rule.check_boundaries(text, start, end, is_bof, is_eof),
+                                expected,
+                                "mismatch for rule={rule:?} text={text:?} [{start}..{end}] bof={is_bof} eof={is_eof}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn can_match_non_ascii_covers_all_expr_variants() {
+    // Pure ASCII patterns -> false.
+    for ascii_pat in [
+        "abc",
+        r"\d{4}",
+        r"\w{1,8}",
+        r"\s{1,3}",
+        r"[a-z0-9_\-\s\d\w]",
+        r"(?i:secret)_\d{4}",
+        r"(?:б){0}a",
+        r".{0}a",
+        r"\D{0}[a-z]",
+    ] {
+        let pat = LinearPattern::parse(ascii_pat).unwrap();
+        assert!(
+            !pat.can_match_non_ascii(),
+            "expected can_match_non_ascii() == false for `{ascii_pat}`"
+        );
+        assert!(!pat.expr().can_match_non_ascii());
+    }
+
+    // Patterns capable of matching non-ASCII -> true.
+    for non_ascii_pat in [
+        ".",
+        r"a.b",
+        r"\D",
+        r"\W",
+        r"\S",
+        r"[^a-z]",
+        r"[a\D]",
+        r"[a\W]",
+        r"[a\S]",
+        r"[a\p{Cyrillic}]",
+        r"[aб]",
+        r"[а-я]",
+        r"[a-я]",
+        r"\p{Cyrillic}",
+        r"\p{L}",
+        r"\p{N}",
+        r"\P{L}",
+        "б",
+        r"a|б",
+        r"(?:a|.)",
+    ] {
+        let pat = LinearPattern::parse(non_ascii_pat).unwrap();
+        assert!(
+            pat.can_match_non_ascii(),
+            "expected can_match_non_ascii() == true for `{non_ascii_pat}`"
+        );
+        assert!(pat.expr().can_match_non_ascii());
+    }
+
+    // Direct AST checks for Expr::Empty and zero-max Repeat.
+    assert!(!Expr::Empty.can_match_non_ascii());
+    assert!(
+        !Expr::Repeat {
+            atom: Box::new(Expr::Dot),
+            min: 0,
+            max: 0,
+        }
+        .can_match_non_ascii()
+    );
+    assert!(
+        !Expr::Repeat {
+            atom: Box::new(Expr::Literal('б')),
+            min: 0,
+            max: 0,
+        }
+        .can_match_non_ascii()
+    );
+}
+
+#[test]
+fn dialect_aware_space_shorthand_export_and_vertical_tab_semantics() {
+    let in_class = LinearPattern::parse(r"[a\s]").unwrap();
+    for dialect in [
+        Dialect::RustRegex,
+        Dialect::Vectorscan,
+        Dialect::RE2,
+        Dialect::PCRE2,
+        Dialect::ClickHouse,
+    ] {
+        assert_eq!(
+            in_class
+                .export(dialect, BoundaryRule::default())
+                .unwrap()
+                .core_pattern,
+            r"[a \t\r\n\f\x0B]"
+        );
+    }
+    assert_eq!(
+        in_class
+            .export(Dialect::PostgreSQL, BoundaryRule::default())
+            .unwrap()
+            .core_pattern,
+        r"[a \t\r\n\f\u000B]"
+    );
+
+    // Negated class containing \s shorthand: `[^\s]`
+    let negated_space = LinearPattern::parse(r"[^\s]").unwrap();
+    for dialect in [
+        Dialect::RustRegex,
+        Dialect::Vectorscan,
+        Dialect::RE2,
+        Dialect::PCRE2,
+        Dialect::ClickHouse,
+    ] {
+        assert_eq!(
+            negated_space
+                .export(dialect, BoundaryRule::default())
+                .unwrap()
+                .core_pattern,
+            r"[^ \t\r\n\f\x0B]"
+        );
+    }
+    assert_eq!(
+        negated_space
+            .export(Dialect::PostgreSQL, BoundaryRule::default())
+            .unwrap()
+            .core_pattern,
+        r"[^ \t\r\n\f\u000B]"
+    );
+
+    // Multi-branch class with negated \S shorthand.
+    let mixed_non_space = LinearPattern::parse(r"[a\S]").unwrap();
+    for dialect in [
+        Dialect::RustRegex,
+        Dialect::Vectorscan,
+        Dialect::RE2,
+        Dialect::PCRE2,
+        Dialect::ClickHouse,
+    ] {
+        assert_eq!(
+            mixed_non_space
+                .export(dialect, BoundaryRule::default())
+                .unwrap()
+                .core_pattern,
+            r"(?:[a]|[^ \t\r\n\f\x0B])"
+        );
+    }
+    assert_eq!(
+        mixed_non_space
+            .export(Dialect::PostgreSQL, BoundaryRule::default())
+            .unwrap()
+            .core_pattern,
+        r"(?:[a]|[^ \t\r\n\f\u000B])"
+    );
+
+    // Vertical-tab semantics: \s must NOT match U+0085 (NEL), U+2028 (LS), U+2029 (PS); \S MUST match them.
+    let space = LinearPattern::parse(r"\s").unwrap();
+    let non_space = LinearPattern::parse(r"\S").unwrap();
+    for ch in ["\u{0085}", "\u{2028}", "\u{2029}"] {
+        assert!(
+            !space.is_anchored_match(ch),
+            "\\s must not match Unicode vertical whitespace {ch:?}"
+        );
+        assert!(
+            non_space.is_anchored_match(ch),
+            "\\S must match Unicode vertical whitespace {ch:?}"
+        );
+    }
+    assert!(space.is_anchored_match("\x0B"));
+    assert!(!non_space.is_anchored_match("\x0B"));
+}
+
+#[test]
+fn vectorscan_export_lowers_ascii_case_insensitive_groups() {
+    let pat = LinearPattern::parse(r"(?i:bearer)\s+[a-z0-9]{4}").unwrap_err();
+    assert!(matches!(pat, PatternError::RequiresPcre2Capability { .. }));
+
+    let linear = LinearPattern::parse(r"(?i:bearer)\s{1,2}[a-z0-9]{4}").unwrap();
+    let exported = linear
+        .export(
+            Dialect::Vectorscan,
+            BoundaryRule::symmetric(BoundarySpec::WordAscii),
+        )
+        .unwrap();
+    assert_eq!(exported.dialect, Dialect::Vectorscan);
+    assert_eq!(
+        exported.core_pattern,
+        r"(?:[Bb][Ee][Aa][Rr][Ee][Rr])[ \t\r\n\f\x0B]{1,2}[a-z0-9]{4}"
+    );
+}
+
+#[test]
+fn suffix_overlap_classification_contracts() {
+    // 1. FixedLength
+    let fixed_digits = LinearPattern::parse(r"[0-9]{4}").unwrap();
+    assert_eq!(
+        fixed_digits.classify_suffix_overlap(&BoundaryRule::default()),
+        SuffixOverlapClass::FixedLength
+    );
+    let fixed_ci = LinearPattern::parse(r"(?i:abc)").unwrap();
+    assert_eq!(
+        fixed_ci.classify_suffix_overlap(&BoundaryRule::default()),
+        SuffixOverlapClass::FixedLength
+    );
+
+    // 2. SafeUniqueStart: disjoint prefix prevents any proper suffix in L(R)
+    let prefixed = LinearPattern::parse(r"AB[0-9]{1,4}").unwrap();
+    assert_eq!(
+        prefixed.classify_suffix_overlap(&BoundaryRule::default()),
+        SuffixOverlapClass::SafeUniqueStart
+    );
+
+    // 3. SafeUniqueStart (OverlapBlockedByLeft)
+    let var_digits = LinearPattern::parse(r"[0-9]{1,4}").unwrap();
+    assert_eq!(
+        var_digits
+            .classify_suffix_overlap(&BoundaryRule::new(BoundarySpec::Digit, BoundarySpec::None,)),
+        SuffixOverlapClass::SafeUniqueStart
+    );
+    assert_eq!(
+        var_digits.classify_suffix_overlap(&BoundaryRule::default()),
+        SuffixOverlapClass::MayHaveLeftOkOverlap
+    );
+
+    // Nullable variable-length pattern `a?`: empty suffix `""` is in L(R) after `"a"`.
+    let nullable_a = LinearPattern::parse(r"a?").unwrap();
+    assert_eq!(
+        nullable_a.classify_suffix_overlap(&BoundaryRule::default()),
+        SuffixOverlapClass::MayHaveLeftOkOverlap
+    );
+    assert_eq!(
+        nullable_a.classify_suffix_overlap(&BoundaryRule::new(
+            BoundarySpec::WordAscii,
+            BoundarySpec::None,
+        )),
+        SuffixOverlapClass::SafeUniqueStart
+    );
+
+    // Fixed 16-digit PAN has no proper suffix in L(R) because every match requires 16 digits.
+    let fixed_group_pan = LinearPattern::parse(r"[0-9]{4}(?:[- ]?[0-9]{4}){3}").unwrap();
+    assert_eq!(
+        fixed_group_pan.classify_suffix_overlap(&BoundaryRule::symmetric(BoundarySpec::Digit)),
+        SuffixOverlapClass::SafeUniqueStart
+    );
+
+    // 4. MayHaveLeftOkOverlap: variable-group PAN with optional separator under left = Digit
+    let var_group_pan = LinearPattern::parse(r"[0-9]{4}(?:[- ]?[0-9]{4}){2,3}").unwrap();
+    assert_eq!(
+        var_group_pan.classify_suffix_overlap(&BoundaryRule::symmetric(BoundarySpec::Digit)),
+        SuffixOverlapClass::MayHaveLeftOkOverlap
+    );
+
+    // Phone with optional country code + separator under left = Digit
+    let phone =
+        LinearPattern::parse(r"(?:\+7|8)?[ -]?[0-9]{3}[ -]?[0-9]{3}[ -]?[0-9]{2}[ -]?[0-9]{2}")
+            .unwrap();
+    assert_eq!(
+        phone.classify_suffix_overlap(&BoundaryRule::symmetric(BoundarySpec::Digit)),
+        SuffixOverlapClass::MayHaveLeftOkOverlap
+    );
+}
+
+#[test]
+fn suffix_overlap_non_ascii_and_custom_class_contracts() {
+    // `\p{L}` and `\p{N}` match only `char::is_alphanumeric()`, so `WordUnicode` blocks all overlaps.
+    let letter_word = LinearPattern::parse(r"\p{L}{2,5}").unwrap();
+    assert_eq!(
+        letter_word.classify_suffix_overlap(&BoundaryRule::new(
+            BoundarySpec::WordUnicode,
+            BoundarySpec::None,
+        )),
+        SuffixOverlapClass::SafeUniqueStart
+    );
+    let number_word = LinearPattern::parse(r"\p{N}{2,5}").unwrap();
+    assert_eq!(
+        number_word.classify_suffix_overlap(&BoundaryRule::new(
+            BoundarySpec::WordUnicode,
+            BoundarySpec::None,
+        )),
+        SuffixOverlapClass::SafeUniqueStart
+    );
+
+    // `\p{Cyrillic}` includes non-alphanumeric symbols like U+0482 (CYRILLIC THOUSANDS SIGN),
+    // which are NOT forbidden by `WordUnicode` -> soundness requires `MayHaveLeftOkOverlap`.
+    let cyr_word = LinearPattern::parse(r"\p{Cyrillic}{2,5}").unwrap();
+    assert!(cyr_word.is_anchored_match("а\u{0482}аа"));
+    assert!(cyr_word.is_anchored_match("аа"));
+    assert!(!BoundarySpec::WordUnicode.matches_forbidden('\u{0482}'));
+    assert_eq!(
+        cyr_word.classify_suffix_overlap(&BoundaryRule::new(
+            BoundarySpec::WordUnicode,
+            BoundarySpec::None,
+        )),
+        SuffixOverlapClass::MayHaveLeftOkOverlap
+    );
+    let cyr_class = LinearPattern::parse(r"[\p{Cyrillic}]{2,5}").unwrap();
+    assert_eq!(
+        cyr_class.classify_suffix_overlap(&BoundaryRule::new(
+            BoundarySpec::WordUnicode,
+            BoundarySpec::None,
+        )),
+        SuffixOverlapClass::MayHaveLeftOkOverlap
+    );
+
+    // Non-ASCII non-alphanumeric separator ('—', '€') allowed under left = WordUnicode
+    let em_dash = LinearPattern::parse(r"(?:—|€)?[а-я]{2,4}").unwrap();
+    assert_eq!(
+        em_dash.classify_suffix_overlap(&BoundaryRule::symmetric(BoundarySpec::WordUnicode)),
+        SuffixOverlapClass::MayHaveLeftOkOverlap
+    );
+    let class_with_em_dash = LinearPattern::parse(r"[а-я—]{2,4}").unwrap();
+    assert_eq!(
+        class_with_em_dash
+            .classify_suffix_overlap(&BoundaryRule::symmetric(BoundarySpec::WordUnicode)),
+        SuffixOverlapClass::MayHaveLeftOkOverlap
+    );
+
+    // Cyrillic transition is NOT forbidden by WordAscii -> MayHaveLeftOkOverlap
+    assert_eq!(
+        cyr_word.classify_suffix_overlap(&BoundaryRule::symmetric(BoundarySpec::WordAscii)),
+        SuffixOverlapClass::MayHaveLeftOkOverlap
+    );
+
+    // Non-ASCII transition intersection: (?:а|б)[а-я]{1,3} and а[а-я]{1,3}
+    let cyr_alt_prefix = LinearPattern::parse(r"(?:а|б)[а-я]{1,3}").unwrap();
+    assert_eq!(
+        cyr_alt_prefix.classify_suffix_overlap(&BoundaryRule::default()),
+        SuffixOverlapClass::MayHaveLeftOkOverlap
+    );
+    let cyr_lit_prefix = LinearPattern::parse(r"а[а-я]{1,3}").unwrap();
+    assert_eq!(
+        cyr_lit_prefix.classify_suffix_overlap(&BoundaryRule::default()),
+        SuffixOverlapClass::MayHaveLeftOkOverlap
+    );
+
+    // Disjoint Unicode properties: \p{N}\p{Cyrillic}{1,3} has no proper suffix in L(R)
+    let disjoint_unicode = LinearPattern::parse(r"\p{N}\p{Cyrillic}{1,3}").unwrap();
+    assert_eq!(
+        disjoint_unicode.classify_suffix_overlap(&BoundaryRule::default()),
+        SuffixOverlapClass::SafeUniqueStart
+    );
+
+    // Intersecting distinct Unicode properties: Cyrillic ∩ Letter != ∅ (both argument orders)
+    let cyr_then_letter = LinearPattern::parse(r"\p{Cyrillic}\p{L}{1,3}").unwrap();
+    assert_eq!(
+        cyr_then_letter.classify_suffix_overlap(&BoundaryRule::default()),
+        SuffixOverlapClass::MayHaveLeftOkOverlap
+    );
+    let letter_then_cyr = LinearPattern::parse(r"\p{L}\p{Cyrillic}{1,3}").unwrap();
+    assert_eq!(
+        letter_then_cyr.classify_suffix_overlap(&BoundaryRule::default()),
+        SuffixOverlapClass::MayHaveLeftOkOverlap
+    );
+
+    // Left-hand Literal arm in `transitions_intersect`: `(Literal(ch), other)`
+    // Matching case: `p` at `Literal('а')`, `q` at `\p{Cyrillic}` -> intersects.
+    let cyr_suffix_lit = LinearPattern::parse(r"\p{Cyrillic}{1,2}а").unwrap();
+    assert_eq!(
+        cyr_suffix_lit.classify_suffix_overlap(&BoundaryRule::default()),
+        SuffixOverlapClass::MayHaveLeftOkOverlap
+    );
+    // Disjoint case: `p` at `Literal('а')`, `q` at `\p{N}` -> must NOT fall through to `_ => true`.
+    let num_then_cyr_lit = LinearPattern::parse(r"\p{N}а{1,2}").unwrap();
+    assert_eq!(
+        num_then_cyr_lit.classify_suffix_overlap(&BoundaryRule::default()),
+        SuffixOverlapClass::SafeUniqueStart
+    );
+}
+
+#[test]
+fn suffix_overlap_custom_class_and_range_cap_contracts() {
+    // CustomClass left boundary blocking non-ASCII literal '—'
+    let only_dash_prefix = LinearPattern::parse(r"—?[а-я]{2}").unwrap();
+    assert_eq!(
+        only_dash_prefix.classify_suffix_overlap(&BoundaryRule::new(
+            BoundarySpec::CustomClass(vec!['—']),
+            BoundarySpec::None,
+        )),
+        SuffixOverlapClass::SafeUniqueStart
+    );
+    assert_eq!(
+        only_dash_prefix.classify_suffix_overlap(&BoundaryRule::new(
+            BoundarySpec::CustomClass(vec!['€']),
+            BoundarySpec::None,
+        )),
+        SuffixOverlapClass::MayHaveLeftOkOverlap
+    );
+
+    // CustomClass with non-ASCII Range and negated CharClass.
+    let small_cyr_range = LinearPattern::parse(r"[а-в]{2,4}").unwrap();
+    assert_eq!(
+        small_cyr_range.classify_suffix_overlap(&BoundaryRule::new(
+            BoundarySpec::CustomClass(vec!['а', 'б', 'в']),
+            BoundarySpec::None,
+        )),
+        SuffixOverlapClass::SafeUniqueStart
+    );
+    assert_eq!(
+        small_cyr_range.classify_suffix_overlap(&BoundaryRule::new(
+            BoundarySpec::CustomClass(vec!['а', 'б']),
+            BoundarySpec::None,
+        )),
+        SuffixOverlapClass::MayHaveLeftOkOverlap
+    );
+    let negated_non_ascii = LinearPattern::parse(r"[^a-z]{2,4}").unwrap();
+    assert_eq!(
+        negated_non_ascii.classify_suffix_overlap(&BoundaryRule::new(
+            BoundarySpec::CustomClass(vec!['—']),
+            BoundarySpec::None,
+        )),
+        SuffixOverlapClass::MayHaveLeftOkOverlap
+    );
+
+    // Large non-ASCII Range stays bounded (conservative fallback to MayHaveLeftOkOverlap).
+    let large_cjk_range = LinearPattern::parse("[\u{20000}-\u{2A6DF}]{1,100}").unwrap();
+    assert_eq!(
+        large_cjk_range.classify_suffix_overlap(&BoundaryRule::new(
+            BoundarySpec::WordUnicode,
+            BoundarySpec::None,
+        )),
+        SuffixOverlapClass::MayHaveLeftOkOverlap
+    );
+    assert_eq!(
+        large_cjk_range.classify_suffix_overlap(&BoundaryRule::new(
+            BoundarySpec::CustomClass(vec!['а']),
+            BoundarySpec::None,
+        )),
+        SuffixOverlapClass::MayHaveLeftOkOverlap
+    );
 }

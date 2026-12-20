@@ -111,6 +111,54 @@ impl BoundaryRule {
         }
     }
 
+    /// Verifies the left boundary rule immediately preceding `start`.
+    ///
+    /// When `start == 0`, `is_bof` indicates whether index `0` is the true beginning of file/input;
+    /// if `is_bof == false` (e.g., an interior read window) and `!left.is_unrestricted()`, the
+    /// left boundary cannot be confirmed and returns `false`.
+    #[must_use]
+    pub fn check_left_boundary(&self, text: &str, start: usize, is_bof: bool) -> bool {
+        if start > text.len() || !text.is_char_boundary(start) {
+            return false;
+        }
+        if !self.left.is_unrestricted() {
+            if start == 0 {
+                if !is_bof {
+                    return false;
+                }
+            } else if let Some(prev) = text[..start].chars().next_back()
+                && self.left.matches_forbidden(prev)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Verifies the right boundary rule immediately following `end`.
+    ///
+    /// When `end == text.len()`, `is_eof` indicates whether `text.len()` is the true end of
+    /// file/input; if `is_eof == false` (e.g., an interior read window) and
+    /// `!right.is_unrestricted()`, the right boundary cannot be confirmed and returns `false`.
+    #[must_use]
+    pub fn check_right_boundary(&self, text: &str, end: usize, is_eof: bool) -> bool {
+        if end > text.len() || !text.is_char_boundary(end) {
+            return false;
+        }
+        if !self.right.is_unrestricted() {
+            if end == text.len() {
+                if !is_eof {
+                    return false;
+                }
+            } else if let Some(next) = text[end..].chars().next()
+                && self.right.matches_forbidden(next)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Verifies left and right boundary rules for `text[val_start..val_end]`.
     ///
     /// When `val_start == 0`, `is_bof` indicates whether index `0` is the true beginning of file/input;
@@ -127,37 +175,8 @@ impl BoundaryRule {
         is_bof: bool,
         is_eof: bool,
     ) -> bool {
-        if val_start > val_end || val_end > text.len() {
-            return false;
-        }
-        if !text.is_char_boundary(val_start) || !text.is_char_boundary(val_end) {
-            return false;
-        }
-
-        if !self.left.is_unrestricted() {
-            if val_start == 0 {
-                if !is_bof {
-                    return false;
-                }
-            } else if let Some(prev) = text[..val_start].chars().next_back()
-                && self.left.matches_forbidden(prev)
-            {
-                return false;
-            }
-        }
-
-        if !self.right.is_unrestricted() {
-            if val_end == text.len() {
-                if !is_eof {
-                    return false;
-                }
-            } else if let Some(next) = text[val_end..].chars().next()
-                && self.right.matches_forbidden(next)
-            {
-                return false;
-            }
-        }
-
-        true
+        val_start <= val_end
+            && self.check_left_boundary(text, val_start, is_bof)
+            && self.check_right_boundary(text, val_end, is_eof)
     }
 }

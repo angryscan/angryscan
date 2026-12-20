@@ -9,6 +9,7 @@ use crate::boundary::BoundaryRule;
 use crate::error::{Dialect, MAX_MATCH_BYTES, PatternError, ScratchBudgetExceeded};
 use crate::export::{ExportedPattern, export_linear_expr};
 use crate::matcher::{CompiledNfa, MatchSpan, PatternScratch, matches_char_class};
+use crate::overlap::SuffixOverlapClass;
 pub use crate::prefix::LiteralPrefix;
 use crate::prefix::extract_required_literal_prefixes;
 
@@ -23,9 +24,9 @@ pub enum Shorthand {
     Word,
     /// `\W` -> `[^A-Za-z0-9_]` (`max_bytes = 4`).
     NonWord,
-    /// `\s` -> `[ \t\r\n\f\v]` (`max_bytes = 1`).
+    /// `\s` -> `[ \t\r\n\f\x0B]` (ASCII vertical tab; exported as `\u000B` in PostgreSQL; `max_bytes = 1`).
     Space,
-    /// `\S` -> `[^ \t\r\n\f\v]` (`max_bytes = 4`).
+    /// `\S` -> `[^ \t\r\n\f\x0B]` (ASCII vertical tab; exported as `\u000B` in PostgreSQL; `max_bytes = 4`).
     NonSpace,
 }
 
@@ -158,6 +159,23 @@ impl CharClass {
             .max()
             .unwrap_or(0)
     }
+
+    /// Returns `true` if this character class can match a non-ASCII scalar value.
+    #[must_use]
+    pub fn can_match_non_ascii(&self) -> bool {
+        if self.negated {
+            return true;
+        }
+        self.items.iter().any(|item| match item {
+            ClassItem::Shorthand(
+                Shorthand::NonDigit | Shorthand::NonWord | Shorthand::NonSpace,
+            )
+            | ClassItem::Unicode { .. } => true,
+            ClassItem::Shorthand(Shorthand::Digit | Shorthand::Word | Shorthand::Space) => false,
+            ClassItem::Char(ch) => !ch.is_ascii(),
+            ClassItem::Range(lo, hi) => !lo.is_ascii() || !hi.is_ascii(),
+        })
+    }
 }
 
 /// Abstract syntax tree for linear `Pattern IR`.
@@ -245,6 +263,25 @@ impl Expr {
             Self::Repeat { atom, max, .. } => atom.max_bytes().saturating_mul(*max),
         }
     }
+
+    /// Returns `true` if this expression can match at least one non-ASCII scalar value.
+    #[must_use]
+    pub fn can_match_non_ascii(&self) -> bool {
+        match self {
+            Self::Empty
+            | Self::Shorthand(Shorthand::Digit | Shorthand::Word | Shorthand::Space) => false,
+            Self::Literal(ch) => !ch.is_ascii(),
+            Self::Dot
+            | Self::Unicode { .. }
+            | Self::Shorthand(Shorthand::NonDigit | Shorthand::NonWord | Shorthand::NonSpace) => {
+                true
+            }
+            Self::CharClass(class) => class.can_match_non_ascii(),
+            Self::Concat(items) | Self::Alt(items) => items.iter().any(Self::can_match_non_ascii),
+            Self::Group { inner, .. } => inner.can_match_non_ascii(),
+            Self::Repeat { atom, max, .. } => *max != 0 && atom.can_match_non_ascii(),
+        }
+    }
 }
 
 /// Parsed, validated, and compiled linear-time pattern (`max_match_bytes <= 4096`).
@@ -316,6 +353,34 @@ impl LinearPattern {
     #[must_use]
     pub fn nfa_state_count(&self) -> usize {
         self.nfa.state_count()
+    }
+
+    /// Returns `true` if this pattern can match at least one non-ASCII scalar value.
+    #[must_use]
+    pub fn can_match_non_ascii(&self) -> bool {
+        self.expr.can_match_non_ascii()
+    }
+
+    /// Classifies whether proper suffixes of matches can overlap with a left-boundary-permitted
+    /// preceding character under `boundary`.
+    #[must_use]
+    pub fn classify_suffix_overlap(&self, boundary: &BoundaryRule) -> SuffixOverlapClass {
+        self.nfa
+            .classify_suffix_overlap(self.min_match_bytes, self.max_match_bytes, boundary)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn classify_suffix_overlap_with_cap(
+        &self,
+        boundary: &BoundaryRule,
+        max_pairs: usize,
+    ) -> SuffixOverlapClass {
+        self.nfa.classify_suffix_overlap_with_cap(
+            self.min_match_bytes,
+            self.max_match_bytes,
+            boundary,
+            max_pairs,
+        )
     }
 
     /// Extracts a sorted, deduplicated list of mandatory literal prefixes from the AST.

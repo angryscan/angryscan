@@ -55,7 +55,9 @@ fn write_expr(
                 out.push('.');
             }
         }
-        Expr::Shorthand(shorthand) => out.push_str(expand_shorthand_standalone(*shorthand)),
+        Expr::Shorthand(shorthand) => {
+            out.push_str(expand_shorthand_standalone(*shorthand, dialect));
+        }
         Expr::Unicode { property, negated } => {
             if matches!(dialect, Dialect::PostgreSQL | Dialect::Vectorscan) {
                 let prefix = if *negated { "\\P" } else { "\\p" };
@@ -124,14 +126,20 @@ fn write_expr(
     Ok(())
 }
 
-const fn expand_shorthand_standalone(shorthand: Shorthand) -> &'static str {
+const fn expand_shorthand_standalone(shorthand: Shorthand, dialect: Dialect) -> &'static str {
     match shorthand {
         Shorthand::Digit => "[0-9]",
         Shorthand::NonDigit => "[^0-9]",
         Shorthand::Word => "[A-Za-z0-9_]",
         Shorthand::NonWord => "[^A-Za-z0-9_]",
-        Shorthand::Space => r"[ \t\r\n\f\v]",
-        Shorthand::NonSpace => r"[^ \t\r\n\f\v]",
+        Shorthand::Space => match dialect {
+            Dialect::PostgreSQL => r"[ \t\r\n\f\u000B]",
+            _ => r"[ \t\r\n\f\x0B]",
+        },
+        Shorthand::NonSpace => match dialect {
+            Dialect::PostgreSQL => r"[^ \t\r\n\f\u000B]",
+            _ => r"[^ \t\r\n\f\x0B]",
+        },
     }
 }
 
@@ -191,7 +199,7 @@ fn write_char_class(
     if class.items.len() == 1
         && let Some(ClassItem::Shorthand(shorthand)) = class.items.first()
     {
-        out.push_str(expand_shorthand_standalone(*shorthand));
+        out.push_str(expand_shorthand_standalone(*shorthand, dialect));
         return Ok(());
     }
 
@@ -220,7 +228,7 @@ fn write_char_class(
         if !first_branch {
             out.push('|');
         }
-        out.push_str(expand_shorthand_standalone(shorthand));
+        out.push_str(expand_shorthand_standalone(shorthand, dialect));
         first_branch = false;
     }
     out.push(')');
@@ -247,7 +255,10 @@ fn write_class_item(item: &ClassItem, dialect: Dialect, case_insensitive: bool, 
         }
         ClassItem::Shorthand(Shorthand::Digit) => out.push_str("0-9"),
         ClassItem::Shorthand(Shorthand::Word) => out.push_str("A-Za-z0-9_"),
-        ClassItem::Shorthand(Shorthand::Space) => out.push_str(r" \t\r\n\f\v"),
+        ClassItem::Shorthand(Shorthand::Space) => match dialect {
+            Dialect::PostgreSQL => out.push_str(r" \t\r\n\f\u000B"),
+            _ => out.push_str(r" \t\r\n\f\x0B"),
+        },
         ClassItem::Shorthand(Shorthand::NonDigit | Shorthand::NonWord | Shorthand::NonSpace) => {}
         ClassItem::Unicode { property, negated } => {
             let prefix = if *negated { "\\P" } else { "\\p" };
