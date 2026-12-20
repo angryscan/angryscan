@@ -498,3 +498,275 @@ fn joint_anchor_candidates_and_hybrid_fwd_cache_respects_budget_limit() {
     );
     assert!(scratch.peak_bytes() <= budget);
 }
+
+#[test]
+fn diagnostics_empty_regex_lane_returns_empty_tier_even_at_min_budget() {
+    use ads_engine_rust::{
+        DEFAULT_SCRATCH_MAX_BYTES, DenseDfaStatus, UserSigBoundary, UserSignatureInput,
+    };
+
+    // Completely empty program
+    let empty_program = EngineProgram::compile(&[], &[]).expect("compile empty");
+    assert!(!empty_program.has_dense_dfa());
+    let empty_scratch =
+        EngineScratch::new(&empty_program, ADS_SCRATCH_MIN_BYTES).expect("empty scratch");
+    assert_eq!(empty_scratch.tier(), EngineTier::Empty);
+    let empty_diag = empty_program.diagnostics(ADS_SCRATCH_MIN_BYTES);
+    assert_eq!(empty_diag.tier, EngineTier::Empty);
+    assert_eq!(empty_diag.dense_dfa_status, DenseDfaStatus::Empty);
+    assert_eq!(empty_diag.regex_lane_rule_count, 0);
+    assert_eq!(empty_diag.anchor_lane_rule_count, 0);
+    assert_eq!(empty_diag.token_lane_rule_count, 0);
+
+    // Anchor-only program (0 RegexLane rules)
+    let cvv = make_regex_detector(
+        0,
+        "card.cvv",
+        r"\d{3,4}",
+        BoundaryRule::symmetric(BoundarySpec::Digit),
+        RecognizerSpec::CellValueOnly,
+    );
+    let noop = NoopDictionaryProvider;
+    let rules = [RuleInput {
+        detector: &cvv,
+        dictionaries: &noop,
+    }];
+    let sigs = [UserSignatureInput {
+        literal: "secret",
+        boundary_mode: UserSigBoundary::WholeWord,
+        case_insensitive: true,
+    }];
+    let anchor_program = EngineProgram::compile(&rules, &sigs).expect("compile anchor");
+    assert!(!anchor_program.has_dense_dfa());
+    let min_scratch =
+        EngineScratch::new(&anchor_program, ADS_SCRATCH_MIN_BYTES).expect("min scratch");
+    assert_eq!(min_scratch.tier(), EngineTier::Empty);
+    let min_diag = anchor_program.diagnostics(ADS_SCRATCH_MIN_BYTES);
+    assert_eq!(min_diag.tier, EngineTier::Empty);
+    assert_eq!(min_diag.dense_dfa_status, DenseDfaStatus::Empty);
+    assert_eq!(min_diag.regex_lane_rule_count, 0);
+    assert_eq!(min_diag.anchor_lane_rule_count, 2);
+    assert_eq!(min_diag.token_lane_rule_count, 0);
+
+    let default_diag = anchor_program.diagnostics(DEFAULT_SCRATCH_MAX_BYTES);
+    assert_eq!(default_diag.tier, EngineTier::Empty);
+}
+
+#[test]
+fn diagnostics_dense_dfa_built_and_compact_fallback_at_min_budget() {
+    use ads_engine_rust::{DEFAULT_SCRATCH_MAX_BYTES, DenseDfaStatus, TIER0_DENSE_DFA_LIMIT_BYTES};
+
+    let var_digits = make_regex_detector(
+        0,
+        "test.var_digits",
+        r"\d{4,6}",
+        BoundaryRule::default(),
+        RecognizerSpec::Regex,
+    );
+    let fixed_snils = make_regex_detector(
+        1,
+        "ru.snils_compact",
+        r"\d{11}",
+        BoundaryRule::symmetric(BoundarySpec::Digit),
+        RecognizerSpec::Regex,
+    );
+    let noop = NoopDictionaryProvider;
+    let rules = [
+        RuleInput {
+            detector: &var_digits,
+            dictionaries: &noop,
+        },
+        RuleInput {
+            detector: &fixed_snils,
+            dictionaries: &noop,
+        },
+    ];
+    let program = EngineProgram::compile(&rules, &[]).expect("compile");
+    assert!(program.has_dense_dfa());
+
+    let diag = program.diagnostics(DEFAULT_SCRATCH_MAX_BYTES);
+    assert_eq!(diag.tier, EngineTier::DenseDfa);
+    assert_eq!(diag.regex_lane_rule_count, 2);
+    assert_eq!(diag.anchor_lane_rule_count, 0);
+    assert_eq!(diag.token_lane_rule_count, 0);
+    match diag.dense_dfa_status {
+        DenseDfaStatus::Built {
+            used_bytes,
+            limit_bytes,
+        } => {
+            assert_eq!(limit_bytes, TIER0_DENSE_DFA_LIMIT_BYTES);
+            assert!(used_bytes > 0);
+            assert!(used_bytes <= limit_bytes);
+        }
+        other => panic!("expected DenseDfaStatus::Built, got {other:?}"),
+    }
+
+    // 0 budget maps to DEFAULT_SCRATCH_MAX_BYTES
+    assert_eq!(program.diagnostics(0).tier, EngineTier::DenseDfa);
+
+    // 4096 B minimum budget -> CompactFallback for non-empty RegexLane
+    let compact_scratch =
+        EngineScratch::new(&program, ADS_SCRATCH_MIN_BYTES).expect("compact scratch");
+    assert_eq!(compact_scratch.tier(), EngineTier::CompactFallback);
+    assert_eq!(
+        program.diagnostics(ADS_SCRATCH_MIN_BYTES).tier,
+        EngineTier::CompactFallback
+    );
+}
+
+#[test]
+fn diagnostics_hybrid_dfa_exceeded_limit_and_compact_fallback() {
+    use ads_engine_rust::{DEFAULT_SCRATCH_MAX_BYTES, DenseDfaStatus, TIER0_DENSE_DFA_LIMIT_BYTES};
+
+    let blowup = make_regex_detector(
+        0,
+        "test.blowup",
+        r"[01]{1,18}1[01]{1,18}",
+        BoundaryRule::default(),
+        RecognizerSpec::Regex,
+    );
+    let noop = NoopDictionaryProvider;
+    let rules = [RuleInput {
+        detector: &blowup,
+        dictionaries: &noop,
+    }];
+    let program = EngineProgram::compile(&rules, &[]).expect("compile");
+    assert!(!program.has_dense_dfa());
+
+    let hybrid_scratch =
+        EngineScratch::new(&program, DEFAULT_SCRATCH_MAX_BYTES).expect("hybrid scratch");
+    let diag = program.diagnostics(DEFAULT_SCRATCH_MAX_BYTES);
+    assert_eq!(diag.tier, EngineTier::HybridDfa);
+    assert_eq!(diag.tier, hybrid_scratch.tier());
+    assert!(
+        matches!(
+            diag.dense_dfa_status,
+            DenseDfaStatus::ExceededSizeLimit {
+                limit_bytes: TIER0_DENSE_DFA_LIMIT_BYTES
+            } | DenseDfaStatus::ExceededDeterminizeLimit { .. }
+        ),
+        "expected ExceededSizeLimit or ExceededDeterminizeLimit, got {:?}",
+        diag.dense_dfa_status
+    );
+
+    let budget_64k = 64 * 1024;
+    let compact_scratch = EngineScratch::new(&program, budget_64k).expect("compact scratch");
+    let compact_diag = program.diagnostics(budget_64k);
+    assert_eq!(compact_diag.tier, EngineTier::CompactFallback);
+    assert_eq!(compact_diag.tier, compact_scratch.tier());
+}
+
+#[test]
+fn diagnostics_fwd_dense_rev_hybrid_reports_hybrid_tier_and_rev_status() {
+    use ads_engine_rust::{DEFAULT_SCRATCH_MAX_BYTES, DenseDfaStatus, TIER0_DENSE_DFA_LIMIT_BYTES};
+
+    // Unanchored forward DFA is deterministic after `[23]` (~40 states),
+    // while anchored reverse DFA branches on every `1` in `[01]{0,18}` (> 256 KiB).
+    let asym = make_regex_detector(
+        0,
+        "test.fwd_dense_rev_hybrid",
+        r"[23][01]{17}1[01]{0,18}",
+        BoundaryRule::default(),
+        RecognizerSpec::Regex,
+    );
+    let noop = NoopDictionaryProvider;
+    let rules = [RuleInput {
+        detector: &asym,
+        dictionaries: &noop,
+    }];
+    let program = EngineProgram::compile(&rules, &[]).expect("compile");
+    // Preserves existing has_dense_dfa() behavior (fwd is Dense).
+    assert!(
+        program.has_dense_dfa(),
+        "expected fwd engine to be Dense for asymmetric pattern"
+    );
+
+    let scratch = EngineScratch::new(&program, DEFAULT_SCRATCH_MAX_BYTES).expect("scratch");
+    let diag = program.diagnostics(DEFAULT_SCRATCH_MAX_BYTES);
+    assert_eq!(scratch.tier(), EngineTier::HybridDfa);
+    assert_eq!(diag.tier, EngineTier::HybridDfa);
+    assert!(
+        matches!(
+            diag.dense_dfa_status,
+            DenseDfaStatus::ExceededSizeLimit {
+                limit_bytes: TIER0_DENSE_DFA_LIMIT_BYTES
+            } | DenseDfaStatus::ExceededDeterminizeLimit { .. }
+        ),
+        "expected non-Built rev failure status, got {:?}",
+        diag.dense_dfa_status
+    );
+}
+
+#[test]
+fn diagnostics_counts_all_three_lanes_and_types_implement_serde() {
+    use ads_engine_rust::{
+        DEFAULT_SCRATCH_MAX_BYTES, DenseDfaStatus, RustEngineDiagnostics, UserSigBoundary,
+        UserSignatureInput,
+    };
+    use ads_pack::{TokenAlphabet, TokenRule};
+
+    fn assert_serde<T: serde::Serialize + serde::de::DeserializeOwned>() {}
+    assert_serde::<EngineTier>();
+    assert_serde::<DenseDfaStatus>();
+    assert_serde::<RustEngineDiagnostics>();
+
+    let regex_det = make_regex_detector(
+        0,
+        "test.regex",
+        r"\d{4,6}",
+        BoundaryRule::default(),
+        RecognizerSpec::Regex,
+    );
+    let anchor_det = make_regex_detector(
+        1,
+        "test.anchor",
+        r"\d{3,4}",
+        BoundaryRule::symmetric(BoundarySpec::Digit),
+        RecognizerSpec::CellValueOnly,
+    );
+    let token_det = make_regex_detector(
+        2,
+        "test.token",
+        r"[A-Z][a-z]{2,8} [A-Z][a-z]{2,8}",
+        BoundaryRule::default(),
+        RecognizerSpec::TokenSequence {
+            alphabet: TokenAlphabet::LatinTitle,
+            word_counts: vec![2],
+            min_word_len: 3,
+            max_word_len: 9,
+            token_rules: vec![TokenRule::AnyWord],
+            stop_dict_ref: None,
+            allow_all_caps: false,
+            allow_initials: false,
+            allow_hyphenated: false,
+            max_hyphen_parts: 1,
+            sequences: Vec::new(),
+        },
+    );
+    let noop = NoopDictionaryProvider;
+    let rules = [
+        RuleInput {
+            detector: &regex_det,
+            dictionaries: &noop,
+        },
+        RuleInput {
+            detector: &anchor_det,
+            dictionaries: &noop,
+        },
+        RuleInput {
+            detector: &token_det,
+            dictionaries: &noop,
+        },
+    ];
+    let sigs = [UserSignatureInput {
+        literal: "token",
+        boundary_mode: UserSigBoundary::Substring,
+        case_insensitive: false,
+    }];
+    let program = EngineProgram::compile(&rules, &sigs).expect("compile");
+    let diag = program.diagnostics(DEFAULT_SCRATCH_MAX_BYTES);
+    assert_eq!(diag.tier, EngineTier::DenseDfa);
+    assert_eq!(diag.regex_lane_rule_count, 1);
+    assert_eq!(diag.anchor_lane_rule_count, 2);
+    assert_eq!(diag.token_lane_rule_count, 1);
+}
