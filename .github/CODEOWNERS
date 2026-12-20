@@ -1,0 +1,25 @@
+# Code owners for guardrails, CI, dependencies, contracts, and security-critical crates.
+# Default branch protection + CI remain the merge gate for autonomous sessions.
+
+# Guardrails, CI, and agent configuration
+/.github/                       @StellaLupus
+/.agents/                       @StellaLupus
+/scripts/check.sh               @StellaLupus
+/AGENTS.md                      @StellaLupus
+/REVIEW.md                      @StellaLupus
+
+# Toolchain, workspace manifests, and license/dependency policy
+/Cargo.toml                     @StellaLupus
+/Cargo.lock                     @StellaLupus
+/deny.toml                      @StellaLupus
+/rust-toolchain.toml            @StellaLupus
+
+# Normative contracts (WIT, C11 headers, JSON schemas)
+/spec/                          @StellaLupus
+
+# FFI boundary, signed pack codec, masking, and on-demand reveal
+/crates/ads-capi/               @StellaLupus
+/crates/ads-capi-detect/        @StellaLupus
+/crates/ads-pack/               @StellaLupus
+/crates/ads-mask/               @StellaLupus
+/crates/ads-reveal/             @StellaLupus
