@@ -5,11 +5,20 @@ use std::sync::Arc;
 
 use ads_mem::{MIB, MemoryGovernor, MemoryProfile};
 use ads_plugin::native_abi::{
-    ADS_ABI_MINOR_V1_1, ADS_ABI_MINOR_V1_2, ADS_ABI_MINOR_V1_3, ADS_ABI_V1,
-    ADS_ANALYZER_OPS_MIN_V1_STRUCT_SIZE, ADS_CONNECTOR_OPS_MIN_V1_STRUCT_SIZE,
+    ADS_ABI_MINOR_V1_1, ADS_ABI_MINOR_V1_2, ADS_ABI_MINOR_V1_3, ADS_ABI_MINOR_V1_4, ADS_ABI_V1,
+    ADS_ANALYZER_OPS_MIN_V1_STRUCT_SIZE, ADS_CONNECTOR_CAP_BYTE_READ,
+    ADS_CONNECTOR_CAP_CURSOR_RESUME, ADS_CONNECTOR_CAP_FAST_SCAN_PUSHDOWN,
+    ADS_CONNECTOR_CAP_RANDOM_ACCESS, ADS_CONNECTOR_CAP_RECORD_STREAM,
+    ADS_CONNECTOR_CAP_TEST_CONNECTION, ADS_CONNECTOR_CAP_WRITE_BACK,
+    ADS_CONNECTOR_CAPABILITIES_V1_4_STRUCT_SIZE, ADS_CONNECTOR_DISCOVER_CTX_V1_4_STRUCT_SIZE,
+    ADS_CONNECTOR_OBJECT_META_V1_4_STRUCT_SIZE, ADS_CONNECTOR_OPEN_OPTS_V1_4_STRUCT_SIZE,
+    ADS_CONNECTOR_OPS_MIN_V1_STRUCT_SIZE, ADS_CONNECTOR_OPS_V1_4_STRUCT_SIZE,
+    ADS_CONNECTOR_WRITE_REQ_V1_4_STRUCT_SIZE, ADS_CONNECTOR_WRITE_RESULT_V1_4_STRUCT_SIZE,
     ADS_ENGINE_MATCH_END_ONLY, ADS_ENGINE_OPS_MIN_V1_STRUCT_SIZE, ADS_ENGINE_OPS_V1_3_STRUCT_SIZE,
     ADS_ENGINE_PROGRAM_INFO_V1_STRUCT_SIZE, ADS_ENGINE_RULE_STATUS_END_ONLY,
-    ADS_ENGINE_RULE_STATUS_REJECTED, ADS_ENGINE_RULE_STATUS_SOM_LEFTMOST, ADS_ERR_INVALID_ARGUMENT,
+    ADS_ENGINE_RULE_STATUS_REJECTED, ADS_ENGINE_RULE_STATUS_SOM_LEFTMOST, ADS_ERR_ALREADY_EXISTS,
+    ADS_ERR_AUTH_FAILED, ADS_ERR_CANCELLED, ADS_ERR_CURSOR_INVALID, ADS_ERR_INVALID_ARGUMENT,
+    ADS_ERR_LOCKED, ADS_ERR_NOT_FOUND, ADS_ERR_PERMISSION_DENIED, ADS_ERR_PRECONDITION_FAILED,
     ADS_ERR_UNSUPPORTED, ADS_EXPORT_DISTINCT_V1_2_STRUCT_SIZE, ADS_EXPORT_FINDING_V1_2_STRUCT_SIZE,
     ADS_EXPORT_OBJECT_V1_2_STRUCT_SIZE, ADS_EXPORT_SINK_MIN_V1_1_STRUCT_SIZE,
     ADS_EXPORT_SINK_V1_2_STRUCT_SIZE, ADS_EXPORTER_OPS_MIN_V1_STRUCT_SIZE,
@@ -20,18 +29,22 @@ use ads_plugin::native_abi::{
     ADS_HOST_API_MIN_V1_1_STRUCT_SIZE, ADS_HOST_API_V1_2_STRUCT_SIZE, ADS_LOCATOR_DB_RECORD,
     ADS_LOCATOR_DOCUMENT_PAGE, ADS_LOCATOR_SEGMENT_V1_2_STRUCT_SIZE, ADS_LOCATOR_SPREADSHEET_CELL,
     ADS_OFFSET_MAP_V1_2_STRUCT_SIZE, ADS_PLUGIN_MIN_V1_STRUCT_SIZE,
-    ADS_RECORD_FIELD_V1_2_STRUCT_SIZE, ADS_VALIDATOR_OPS_MIN_V1_STRUCT_SIZE, AdsAnalyzerOpsV1,
-    AdsChildStreamV1, AdsChunkInputV1, AdsConnectorOpsV1, AdsDiscoverCallbacksV1,
-    AdsDiscoveredObjectV1, AdsEngineMatchV1, AdsEngineOpsV1, AdsEngineProgramInfoV1,
-    AdsExportDistinctV1, AdsExportDistinctV1_2, AdsExportFindingV1, AdsExportFindingV1_2,
-    AdsExportObjectV1, AdsExportObjectV1_2, AdsExportSinkV1, AdsExporterOpsV1,
-    AdsExtractContextV1_2, AdsExtractOutcomeV1_2, AdsExtractorCapabilitiesV1_2, AdsExtractorOpsV1,
-    AdsExtractorSinkV1, AdsExtractorSourceV1, AdsExtractorTierScoreV1, AdsHostApi, AdsHostApiV1,
-    AdsLocatorSegmentV1, AdsLocatorSegmentV1_2, AdsMutableSliceV1, AdsOffsetMapEntryV1_2,
-    AdsOffsetMapV1_2, AdsPluginDescriptorV1, AdsPluginEntryV1Fn, AdsPluginOpsV1, AdsProbeInfoV1,
-    AdsRecordFieldV1, AdsRecordFieldV1_2, AdsRecordRowV1, AdsSpanFindingV1, NativeValidatorPlugin,
-    decode_locator_segment_v1_2, validate_plugin_descriptor, validate_plugin_descriptor_v1_1,
-    validate_plugin_descriptor_v1_2, validate_plugin_descriptor_v1_3,
+    ADS_RECORD_FIELD_V1_2_STRUCT_SIZE, ADS_RECORD_ROW_V1_4_STRUCT_SIZE,
+    ADS_VALIDATOR_OPS_MIN_V1_STRUCT_SIZE, AdsAnalyzerOpsV1, AdsChildStreamV1, AdsChunkInputV1,
+    AdsConnectorCapabilitiesV1_4, AdsConnectorDiscoverCtxV1_4, AdsConnectorObjectMetaV1_4,
+    AdsConnectorOpenOptsV1_4, AdsConnectorOpsV1, AdsConnectorWriteReqV1_4,
+    AdsConnectorWriteResultV1_4, AdsDiscoverCallbacksV1, AdsDiscoveredObjectV1, AdsEngineMatchV1,
+    AdsEngineOpsV1, AdsEngineProgramInfoV1, AdsExportDistinctV1, AdsExportDistinctV1_2,
+    AdsExportFindingV1, AdsExportFindingV1_2, AdsExportObjectV1, AdsExportObjectV1_2,
+    AdsExportSinkV1, AdsExporterOpsV1, AdsExtractContextV1_2, AdsExtractOutcomeV1_2,
+    AdsExtractorCapabilitiesV1_2, AdsExtractorOpsV1, AdsExtractorSinkV1, AdsExtractorSourceV1,
+    AdsExtractorTierScoreV1, AdsHostApi, AdsHostApiV1, AdsLocatorSegmentV1, AdsLocatorSegmentV1_2,
+    AdsMutableSliceV1, AdsOffsetMapEntryV1_2, AdsOffsetMapV1_2, AdsPluginDescriptorV1,
+    AdsPluginEntryV1Fn, AdsPluginOpsV1, AdsProbeInfoV1, AdsRecordFieldV1, AdsRecordFieldV1_2,
+    AdsRecordRowV1, AdsRecordRowV1_4, AdsSpanFindingV1, NativeValidatorPlugin,
+    decode_locator_segment_v1_2, validate_connector_ops_for_capabilities,
+    validate_plugin_descriptor, validate_plugin_descriptor_v1_1, validate_plugin_descriptor_v1_2,
+    validate_plugin_descriptor_v1_3, validate_plugin_descriptor_v1_4,
 };
 use ads_plugin::{PluginError, PluginKind};
 use ads_types::LocatorSegment as CoreLocatorSegment;
@@ -1110,18 +1123,18 @@ fn c11_abi_v1_1_struct_layout_parity() {
         );
     }
 
-    for (min_const, rust_sz) in [
-        (
-            ADS_ANALYZER_OPS_MIN_V1_STRUCT_SIZE,
-            std::mem::size_of::<AdsAnalyzerOpsV1>(),
-        ),
-        (
-            ADS_CONNECTOR_OPS_MIN_V1_STRUCT_SIZE,
-            std::mem::size_of::<AdsConnectorOpsV1>(),
-        ),
-    ] {
-        assert_eq!(min_const as usize, rust_sz);
-    }
+    assert_eq!(
+        ADS_ANALYZER_OPS_MIN_V1_STRUCT_SIZE as usize,
+        std::mem::size_of::<AdsAnalyzerOpsV1>()
+    );
+
+    assert!(
+        (ADS_CONNECTOR_OPS_MIN_V1_STRUCT_SIZE as usize) < std::mem::size_of::<AdsConnectorOpsV1>()
+    );
+    assert_eq!(
+        ADS_CONNECTOR_OPS_V1_4_STRUCT_SIZE as usize,
+        std::mem::size_of::<AdsConnectorOpsV1>()
+    );
 
     assert!((ADS_ENGINE_OPS_MIN_V1_STRUCT_SIZE as usize) < std::mem::size_of::<AdsEngineOpsV1>());
     assert_eq!(
@@ -2279,6 +2292,396 @@ size_t ads_c11_v13_sizes(size_t* out, size_t cap) {
         PluginError::UnsupportedAbiVersion {
             found: 99,
             expected: ADS_ABI_MINOR_V1_3,
+        }
+    ));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn c11_abi_v1_4_connector_layout_constants_and_descriptor_validation() {
+    use std::mem::{offset_of, size_of};
+    type OpsMutator = fn(&mut AdsConnectorOpsV1);
+
+    assert_eq!(ADS_ABI_MINOR_V1_4, 4);
+    assert_eq!(ADS_ERR_PRECONDITION_FAILED, 16);
+    assert_eq!(ADS_ERR_PERMISSION_DENIED, 17);
+    assert_eq!(ADS_ERR_CANCELLED, 18);
+    assert_eq!(ADS_ERR_NOT_FOUND, 19);
+    assert_eq!(ADS_ERR_AUTH_FAILED, 20);
+    assert_eq!(ADS_ERR_LOCKED, 21);
+    assert_eq!(ADS_ERR_ALREADY_EXISTS, 22);
+    assert_eq!(ADS_ERR_CURSOR_INVALID, 23);
+
+    assert_eq!(ADS_CONNECTOR_CAP_RECORD_STREAM, 1 << 0);
+    assert_eq!(ADS_CONNECTOR_CAP_BYTE_READ, 1 << 1);
+    assert_eq!(ADS_CONNECTOR_CAP_RANDOM_ACCESS, 1 << 2);
+    assert_eq!(ADS_CONNECTOR_CAP_WRITE_BACK, 1 << 3);
+    assert_eq!(ADS_CONNECTOR_CAP_CURSOR_RESUME, 1 << 4);
+    assert_eq!(ADS_CONNECTOR_CAP_TEST_CONNECTION, 1 << 5);
+    assert_eq!(ADS_CONNECTOR_CAP_FAST_SCAN_PUSHDOWN, 1 << 6);
+
+    // Zero implicit padding and struct_size at offset 0 for all v1.4 structs.
+    assert_eq!(offset_of!(AdsConnectorCapabilitiesV1_4, struct_size), 0);
+    assert_eq!(
+        offset_of!(AdsConnectorCapabilitiesV1_4, uri_schemes_utf8),
+        16
+    );
+    assert_eq!(
+        ADS_CONNECTOR_CAPABILITIES_V1_4_STRUCT_SIZE as usize,
+        size_of::<AdsConnectorCapabilitiesV1_4>()
+    );
+
+    assert_eq!(offset_of!(AdsConnectorDiscoverCtxV1_4, struct_size), 0);
+    assert_eq!(
+        offset_of!(AdsConnectorDiscoverCtxV1_4, max_file_size_bytes),
+        8
+    );
+    assert_eq!(
+        ADS_CONNECTOR_DISCOVER_CTX_V1_4_STRUCT_SIZE as usize,
+        size_of::<AdsConnectorDiscoverCtxV1_4>()
+    );
+
+    assert_eq!(offset_of!(AdsConnectorOpenOptsV1_4, struct_size), 0);
+    assert_eq!(offset_of!(AdsConnectorOpenOptsV1_4, fast_scan_max_rows), 16);
+    assert_eq!(
+        ADS_CONNECTOR_OPEN_OPTS_V1_4_STRUCT_SIZE as usize,
+        size_of::<AdsConnectorOpenOptsV1_4>()
+    );
+
+    assert_eq!(offset_of!(AdsConnectorObjectMetaV1_4, struct_size), 0);
+    assert_eq!(offset_of!(AdsConnectorObjectMetaV1_4, total_len), 8);
+    assert_eq!(
+        ADS_CONNECTOR_OBJECT_META_V1_4_STRUCT_SIZE as usize,
+        size_of::<AdsConnectorObjectMetaV1_4>()
+    );
+
+    assert_eq!(offset_of!(AdsRecordRowV1_4, struct_size), 0);
+    assert_eq!(offset_of!(AdsRecordRowV1_4, fields), 8);
+    assert_eq!(
+        ADS_RECORD_ROW_V1_4_STRUCT_SIZE as usize,
+        size_of::<AdsRecordRowV1_4>()
+    );
+
+    assert_eq!(offset_of!(AdsConnectorWriteReqV1_4, struct_size), 0);
+    assert_eq!(offset_of!(AdsConnectorWriteReqV1_4, total_bytes), 16);
+    assert_eq!(offset_of!(AdsConnectorWriteReqV1_4, content_sha256), 40);
+    assert_eq!(offset_of!(AdsConnectorWriteReqV1_4, opaque_key_utf8), 72);
+    assert_eq!(
+        ADS_CONNECTOR_WRITE_REQ_V1_4_STRUCT_SIZE as usize,
+        size_of::<AdsConnectorWriteReqV1_4>()
+    );
+
+    assert_eq!(offset_of!(AdsConnectorWriteResultV1_4, struct_size), 0);
+    assert_eq!(offset_of!(AdsConnectorWriteResultV1_4, new_size_bytes), 8);
+    assert_eq!(offset_of!(AdsConnectorWriteResultV1_4, new_etag_buf), 24);
+    assert_eq!(
+        offset_of!(AdsConnectorWriteResultV1_4, backup_uri_buf),
+        24 + size_of::<AdsMutableSliceV1>()
+    );
+    assert_eq!(
+        offset_of!(AdsConnectorWriteResultV1_4, new_content_sha256),
+        24 + 2 * size_of::<AdsMutableSliceV1>()
+    );
+    assert_eq!(
+        ADS_CONNECTOR_WRITE_RESULT_V1_4_STRUCT_SIZE as usize,
+        size_of::<AdsConnectorWriteResultV1_4>()
+    );
+
+    // Compile a C11 shared library to verify exact C vs Rust sizeof parity for all v1.4 structs
+    // and exercise v1.4 connector descriptor validation.
+    let tmp = TempDir::new().expect("tempdir");
+    let c_src = tmp.path().join("v14_connector_test.c");
+    let so_path = tmp.path().join("libv14_connector_test.so");
+
+    let source = r#"
+#include "ads_plugin.h"
+#include <stddef.h>
+
+size_t ads_c11_v14_sizes(size_t* out, size_t cap) {
+    size_t vals[] = {
+        sizeof(ads_connector_capabilities_v1_4_t),
+        sizeof(ads_connector_discover_ctx_v1_4_t),
+        sizeof(ads_connector_open_opts_v1_4_t),
+        sizeof(ads_connector_object_meta_v1_4_t),
+        sizeof(ads_record_row_v1_4_t),
+        sizeof(ads_connector_write_req_v1_4_t),
+        sizeof(ads_connector_write_result_v1_4_t),
+        ADS_CONNECTOR_OPS_MIN_V1_STRUCT_SIZE,
+        ADS_CONNECTOR_OPS_V1_4_STRUCT_SIZE,
+        sizeof(ads_connector_ops_v1_t)
+    };
+    size_t n = sizeof(vals) / sizeof(vals[0]);
+    for (size_t i = 0; i < n && i < cap; ++i) {
+        out[i] = vals[i];
+    }
+    return n;
+}
+
+static void stub_close_object(void* s, void* h) { (void)s; (void)h; }
+static ads_status_t stub_get_caps(void* s, ads_connector_capabilities_v1_4_t* c) { (void)s; (void)c; return ADS_OK; }
+static ads_status_t stub_test_conn(void* s, const ads_host_api_v1_t* h, void* cc, uint8_t (*chk)(void*), ads_mutable_slice_v1_t* d) {
+    (void)s; (void)h; (void)cc; (void)chk; (void)d; return ADS_OK;
+}
+static ads_status_t stub_discover_v2(void* s, const ads_host_api_v1_t* h, const ads_connector_discover_ctx_v1_4_t* ctx, const ads_discover_callbacks_v1_t* cb) {
+    (void)s; (void)h; (void)ctx; (void)cb; return ADS_OK;
+}
+static ads_status_t stub_open_v2(void* s, const ads_host_api_v1_t* h, const char* k, size_t kl, const ads_connector_open_opts_v1_4_t* o, void** oh) {
+    (void)s; (void)h; (void)k; (void)kl; (void)o; (void)oh; return ADS_OK;
+}
+static ads_status_t stub_get_meta(void* s, void* h, ads_connector_object_meta_v1_4_t* m) { (void)s; (void)h; (void)m; return ADS_OK; }
+static ads_status_t stub_read_bytes(void* s, void* h, uint8_t* b, size_t m, size_t* r) { (void)s; (void)h; (void)b; (void)m; (void)r; return ADS_OK; }
+static ads_status_t stub_read_bytes_at(void* s, void* h, uint64_t o, uint8_t* b, size_t m, size_t* r) { (void)s; (void)h; (void)o; (void)b; (void)m; (void)r; return ADS_OK; }
+static ads_status_t stub_next_batch_v2(void* s, void* h, const ads_record_row_v1_4_t** r, size_t* rc, const char** c, size_t* cl) {
+    (void)s; (void)h; (void)r; (void)rc; (void)c; (void)cl; return ADS_OK;
+}
+static ads_status_t stub_write_obj(void* s, const ads_host_api_v1_t* h, const ads_connector_write_req_v1_4_t* q, ads_connector_write_result_v1_4_t* res) {
+    (void)s; (void)h; (void)q; (void)res; return ADS_OK;
+}
+static ads_status_t stub_resolve_uri(void* s, const char* u, size_t ul, ads_mutable_slice_v1_t* k) {
+    (void)s; (void)u; (void)ul; (void)k; return ADS_OK;
+}
+
+static const ads_connector_ops_v1_t V14_CONNECTOR_OPS = {
+    .struct_size = ADS_CONNECTOR_OPS_V1_4_STRUCT_SIZE,
+    .close_object = stub_close_object,
+    .get_capabilities = stub_get_caps,
+    .test_connection = stub_test_conn,
+    .discover_v2 = stub_discover_v2,
+    .open_object_v2 = stub_open_v2,
+    .get_object_meta = stub_get_meta,
+    .read_bytes = stub_read_bytes,
+    .read_bytes_at = stub_read_bytes_at,
+    .next_row_batch_v2 = stub_next_batch_v2,
+    .write_object = stub_write_obj,
+    .resolve_uri_to_key = stub_resolve_uri
+};
+
+ads_status_t entry_v14_connector(const ads_host_api_v1_t* host, ads_plugin_descriptor_v1_t* out_desc) {
+    (void)host;
+    out_desc->abi_version = ADS_ABI_V1;
+    out_desc->struct_size = ADS_PLUGIN_MIN_V1_STRUCT_SIZE;
+    out_desc->kind = ADS_PLUGIN_KIND_CONNECTOR;
+    out_desc->flags = ADS_ABI_MINOR_V1_4;
+    out_desc->id_utf8 = "test.v14.connector";
+    out_desc->version_utf8 = "1.4.0";
+    out_desc->ops = &V14_CONNECTOR_OPS;
+    return ADS_OK;
+}
+"#;
+
+    std::fs::write(&c_src, source).expect("write v14 C source");
+    let spec_inc = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../spec/c");
+    let output = Command::new("cc")
+        .args([
+            "-std=c11", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC",
+        ])
+        .arg(format!("-I{}", spec_inc.display()))
+        .arg(&c_src)
+        .arg("-o")
+        .arg(&so_path)
+        .output()
+        .expect("invoke cc");
+    assert!(
+        output.status.success(),
+        "C11 v1.4 compilation failed:\nstderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let lib = LoadedSharedLib::open(&so_path);
+    let sym = CString::new("ads_c11_v14_sizes").unwrap();
+    #[allow(unsafe_code)]
+    let ptr = unsafe { libc::dlsym(lib.handle, sym.as_ptr()) };
+    assert!(!ptr.is_null());
+    #[allow(unsafe_code)]
+    let sizes_fn: unsafe extern "C" fn(*mut usize, usize) -> usize =
+        unsafe { std::mem::transmute(ptr) };
+    let mut c_sizes = [0usize; 12];
+    #[allow(unsafe_code)]
+    let n = unsafe { sizes_fn(c_sizes.as_mut_ptr(), c_sizes.len()) };
+    assert_eq!(n, 10);
+    assert_eq!(c_sizes[0], size_of::<AdsConnectorCapabilitiesV1_4>());
+    assert_eq!(c_sizes[1], size_of::<AdsConnectorDiscoverCtxV1_4>());
+    assert_eq!(c_sizes[2], size_of::<AdsConnectorOpenOptsV1_4>());
+    assert_eq!(c_sizes[3], size_of::<AdsConnectorObjectMetaV1_4>());
+    assert_eq!(c_sizes[4], size_of::<AdsRecordRowV1_4>());
+    assert_eq!(c_sizes[5], size_of::<AdsConnectorWriteReqV1_4>());
+    assert_eq!(c_sizes[6], size_of::<AdsConnectorWriteResultV1_4>());
+    assert_eq!(c_sizes[7], ADS_CONNECTOR_OPS_MIN_V1_STRUCT_SIZE as usize);
+    assert_eq!(c_sizes[8], ADS_CONNECTOR_OPS_V1_4_STRUCT_SIZE as usize);
+    assert_eq!(c_sizes[9], size_of::<AdsConnectorOpsV1>());
+
+    // Validate v1.4 connector descriptor.
+    let governor = governor_with_1mib_compute_scratch();
+    let host = AdsHostApi::for_kind(governor, PluginKind::Connector);
+    let table = host.v1_table();
+
+    let v14_entry = lib.get_entry("entry_v14_connector");
+    let mut v14_desc = AdsPluginDescriptorV1::pre_populated();
+    #[allow(unsafe_code)]
+    let st = unsafe { v14_entry(&raw const table, &raw mut v14_desc) };
+    assert_eq!(st, 0);
+    #[allow(unsafe_code)]
+    let v14_ops = unsafe { validate_plugin_descriptor_v1_4(&v14_desc, PluginKind::Connector) }
+        .expect("v1.4 connector descriptor must validate");
+    let AdsPluginOpsV1::Connector(full_ops) = v14_ops else {
+        panic!("expected Connector ops");
+    };
+    assert_eq!(full_ops.struct_size, ADS_CONNECTOR_OPS_V1_4_STRUCT_SIZE);
+
+    // v1.1 connector must fail with ConnectorAbiTooOld under validate_plugin_descriptor_v1_4.
+    let v11_so = compile_c11_v11_plugin(&tmp);
+    let v11_lib = LoadedSharedLib::open(&v11_so);
+    let v11_conn_entry = v11_lib.get_entry("entry_v11_connector");
+    let mut v11_conn_desc = AdsPluginDescriptorV1::pre_populated();
+    #[allow(unsafe_code)]
+    let _ = unsafe { v11_conn_entry(&raw const table, &raw mut v11_conn_desc) };
+    #[allow(unsafe_code)]
+    let err_old = unsafe { validate_plugin_descriptor_v1_4(&v11_conn_desc, PluginKind::Connector) }
+        .expect_err("v1.1 connector must be rejected as ConnectorAbiTooOld");
+    assert!(
+        matches!(
+            &err_old,
+            PluginError::ConnectorAbiTooOld {
+                found_struct_size,
+                required_struct_size,
+                ..
+            } if *found_struct_size == ADS_CONNECTOR_OPS_MIN_V1_STRUCT_SIZE
+                && *required_struct_size == ADS_CONNECTOR_OPS_V1_4_STRUCT_SIZE
+        ),
+        "expected ConnectorAbiTooOld, got {err_old:?}"
+    );
+    assert!(err_old.to_string().contains("ABI is too old"));
+
+    // Backward compatibility: v1.1, v1.2, and v1.3 roles other than Connector still validate
+    // under validate_plugin_descriptor_v1_4.
+    for (sym_name, kind, minor_flag) in [
+        (
+            "entry_v11_validator",
+            PluginKind::Validator,
+            ADS_ABI_MINOR_V1_1,
+        ),
+        (
+            "entry_v11_analyzer",
+            PluginKind::Analyzer,
+            ADS_ABI_MINOR_V1_2,
+        ),
+        ("entry_v11_engine", PluginKind::Engine, ADS_ABI_MINOR_V1_3),
+        (
+            "entry_v11_extractor",
+            PluginKind::Extractor,
+            ADS_ABI_MINOR_V1_2,
+        ),
+        (
+            "entry_v11_exporter",
+            PluginKind::Exporter,
+            ADS_ABI_MINOR_V1_2,
+        ),
+    ] {
+        let entry = v11_lib.get_entry(sym_name);
+        let mut desc = AdsPluginDescriptorV1::pre_populated();
+        #[allow(unsafe_code)]
+        let rc = unsafe { entry(&raw const table, &raw mut desc) };
+        assert_eq!(rc, 0);
+        desc.flags = minor_flag;
+        #[allow(unsafe_code)]
+        let res = unsafe { validate_plugin_descriptor_v1_4(&desc, kind) };
+        assert!(
+            res.is_ok(),
+            "v1.{minor_flag} {kind:?} must remain compatible with validate_plugin_descriptor_v1_4: {res:?}"
+        );
+    }
+
+    // Reject missing always-required callbacks on v1.4 connector -> InvalidDescriptor.
+    let required_null_mutations: [(&str, OpsMutator); 6] = [
+        ("close_object", |o| o.close_object = None),
+        ("get_capabilities", |o| o.get_capabilities = None),
+        ("discover_v2", |o| o.discover_v2 = None),
+        ("open_object_v2", |o| o.open_object_v2 = None),
+        ("get_object_meta", |o| o.get_object_meta = None),
+        ("resolve_uri_to_key", |o| o.resolve_uri_to_key = None),
+    ];
+    for (field_name, mutate) in required_null_mutations {
+        let mut bad_ops = full_ops;
+        mutate(&mut bad_ops);
+        let mut bad_desc = v14_desc;
+        bad_desc.ops = (&raw const bad_ops).cast();
+        #[allow(unsafe_code)]
+        let err = unsafe { validate_plugin_descriptor_v1_4(&bad_desc, PluginKind::Connector) }
+            .expect_err(&format!("missing {field_name} must fail"));
+        assert!(
+            matches!(&err, PluginError::InvalidDescriptor(msg) if msg.contains(field_name)),
+            "expected InvalidDescriptor mentioning {field_name}, got {err:?}"
+        );
+    }
+
+    // Optional callbacks may be null when their cap_flags bit is unset, and must be non-null when set.
+    let mut minimal_ops = full_ops;
+    minimal_ops.test_connection = None;
+    minimal_ops.read_bytes = None;
+    minimal_ops.read_bytes_at = None;
+    minimal_ops.next_row_batch_v2 = None;
+    minimal_ops.write_object = None;
+
+    let mut minimal_desc = v14_desc;
+    minimal_desc.ops = (&raw const minimal_ops).cast();
+    #[allow(unsafe_code)]
+    unsafe { validate_plugin_descriptor_v1_4(&minimal_desc, PluginKind::Connector) }
+        .expect("v1.4 connector with only required callbacks must pass pre-init validation");
+    validate_connector_ops_for_capabilities(&minimal_ops, 0)
+        .expect("zero cap_flags allows all optional callbacks to be null");
+    validate_connector_ops_for_capabilities(
+        &full_ops,
+        ADS_CONNECTOR_CAP_RECORD_STREAM
+            | ADS_CONNECTOR_CAP_BYTE_READ
+            | ADS_CONNECTOR_CAP_RANDOM_ACCESS
+            | ADS_CONNECTOR_CAP_WRITE_BACK
+            | ADS_CONNECTOR_CAP_CURSOR_RESUME
+            | ADS_CONNECTOR_CAP_TEST_CONNECTION
+            | ADS_CONNECTOR_CAP_FAST_SCAN_PUSHDOWN,
+    )
+    .expect("full ops satisfies all cap_flags");
+
+    for (flag, callback_name) in [
+        (ADS_CONNECTOR_CAP_TEST_CONNECTION, "test_connection"),
+        (ADS_CONNECTOR_CAP_BYTE_READ, "read_bytes"),
+        (ADS_CONNECTOR_CAP_RANDOM_ACCESS, "read_bytes_at"),
+        (ADS_CONNECTOR_CAP_RECORD_STREAM, "next_row_batch_v2"),
+        (ADS_CONNECTOR_CAP_WRITE_BACK, "write_object"),
+    ] {
+        let err = validate_connector_ops_for_capabilities(&minimal_ops, flag).expect_err(&format!(
+            "cap flag for {callback_name} with null op must fail"
+        ));
+        assert!(
+            matches!(&err, PluginError::InvalidDescriptor(msg) if msg.contains(callback_name)),
+            "expected InvalidDescriptor mentioning {callback_name}, got {err:?}"
+        );
+    }
+
+    // Reject invalid abi_minor (flags == 0 and flags > 4) in v1.4 validator.
+    let mut bad_minor_zero = v14_desc;
+    bad_minor_zero.flags = 0;
+    #[allow(unsafe_code)]
+    let err_minor_zero =
+        unsafe { validate_plugin_descriptor_v1_4(&bad_minor_zero, PluginKind::Connector) }
+            .expect_err("abi_minor == 0 must be rejected");
+    assert!(matches!(
+        err_minor_zero,
+        PluginError::UnsupportedAbiVersion {
+            found: 0,
+            expected: ADS_ABI_MINOR_V1_4,
+        }
+    ));
+
+    let mut bad_minor = v14_desc;
+    bad_minor.flags = 5;
+    #[allow(unsafe_code)]
+    let err_minor = unsafe { validate_plugin_descriptor_v1_4(&bad_minor, PluginKind::Connector) }
+        .expect_err("abi_minor > 4 must be rejected");
+    assert!(matches!(
+        err_minor,
+        PluginError::UnsupportedAbiVersion {
+            found: 5,
+            expected: ADS_ABI_MINOR_V1_4,
         }
     ));
 }

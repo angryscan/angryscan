@@ -30,6 +30,14 @@ enum {
     ADS_ERR_ABI_VERSION = 13,
     ADS_ERR_INVALID_STRUCT_SIZE = 14,
     ADS_ERR_UNSUPPORTED = 15,
+    ADS_ERR_PRECONDITION_FAILED = 16,
+    ADS_ERR_PERMISSION_DENIED = 17,
+    ADS_ERR_CANCELLED = 18,
+    ADS_ERR_NOT_FOUND = 19,
+    ADS_ERR_AUTH_FAILED = 20,
+    ADS_ERR_LOCKED = 21,
+    ADS_ERR_ALREADY_EXISTS = 22,
+    ADS_ERR_CURSOR_INVALID = 23,
     ADS_ERR_INTERNAL_PANIC = 255
 };
 
@@ -50,7 +58,8 @@ enum {
     ADS_ABI_V1 = 1,
     ADS_ABI_MINOR_V1_1 = 1,
     ADS_ABI_MINOR_V1_2 = 2,
-    ADS_ABI_MINOR_V1_3 = 3
+    ADS_ABI_MINOR_V1_3 = 3,
+    ADS_ABI_MINOR_V1_4 = 4
 };
 
 enum {
@@ -636,6 +645,154 @@ typedef struct ads_record_row_v1_t {
     size_t field_count;
 } ads_record_row_v1_t;
 
+#define ADS_CONNECTOR_CAP_RECORD_STREAM      (1u << 0)
+#define ADS_CONNECTOR_CAP_BYTE_READ          (1u << 1)
+#define ADS_CONNECTOR_CAP_RANDOM_ACCESS      (1u << 2)
+#define ADS_CONNECTOR_CAP_WRITE_BACK         (1u << 3)
+#define ADS_CONNECTOR_CAP_CURSOR_RESUME      (1u << 4)
+#define ADS_CONNECTOR_CAP_TEST_CONNECTION    (1u << 5)
+#define ADS_CONNECTOR_CAP_FAST_SCAN_PUSHDOWN (1u << 6)
+
+/*
+ * Pointer lifetime & struct_size contract:
+ * - On input, the host zeroes `*out_caps` (setting `struct_size` to either `0` or
+ *   `ADS_CONNECTOR_CAPABILITIES_V1_4_STRUCT_SIZE`); on output, the plugin writes
+ *   `struct_size = ADS_CONNECTOR_CAPABILITIES_V1_4_STRUCT_SIZE`.
+ * - `uri_schemes_utf8` (semicolon-separated schemes) remains valid for the lifetime of `state`
+ *   until `shutdown(state)` is called.
+ */
+typedef struct ads_connector_capabilities_v1_4_t {
+    uint32_t struct_size;
+    uint32_t cap_flags;
+    uint32_t max_concurrent_opens;
+    uint32_t reserved;
+    const char* uri_schemes_utf8;
+    size_t uri_schemes_len;
+} ads_connector_capabilities_v1_4_t;
+
+#define ADS_CONNECTOR_CAPABILITIES_V1_4_STRUCT_SIZE sizeof(ads_connector_capabilities_v1_4_t)
+
+typedef struct ads_connector_discover_ctx_v1_4_t {
+    uint32_t struct_size;
+    uint32_t read_plan_kind;
+    uint64_t max_file_size_bytes;
+    const char* include_globs_json_utf8;
+    size_t include_globs_json_len;
+    const char* exclude_globs_json_utf8;
+    size_t exclude_globs_json_len;
+} ads_connector_discover_ctx_v1_4_t;
+
+#define ADS_CONNECTOR_DISCOVER_CTX_V1_4_STRUCT_SIZE sizeof(ads_connector_discover_ctx_v1_4_t)
+
+/*
+ * Pointer lifetime contract:
+ * `cancel_ctx` MUST live in pinned/heap state inside the host handle until `close_object(state, handle)`
+ * returns (never on the stack). On cooperative cancellation, the plugin returns `ADS_ERR_CANCELLED`.
+ */
+typedef struct ads_connector_open_opts_v1_4_t {
+    uint32_t struct_size;
+    uint32_t mode;
+    uint32_t read_plan_kind;
+    uint32_t reserved;
+    uint64_t fast_scan_max_rows;
+    uint64_t fast_scan_max_bytes;
+    const char* resume_cursor_utf8;
+    size_t resume_cursor_len;
+    void* cancel_ctx;
+    uint8_t (*check_cancelled)(void* cancel_ctx);
+} ads_connector_open_opts_v1_4_t;
+
+#define ADS_CONNECTOR_OPEN_OPTS_V1_4_STRUCT_SIZE sizeof(ads_connector_open_opts_v1_4_t)
+
+/*
+ * Pointer lifetime & struct_size contract:
+ * - On input, the host zeroes `*out_meta` (setting `struct_size` to either `0` or
+ *   `ADS_CONNECTOR_OBJECT_META_V1_4_STRUCT_SIZE`); on output, the plugin writes
+ *   `struct_size = ADS_CONNECTOR_OBJECT_META_V1_4_STRUCT_SIZE`.
+ * - `etag_or_inode_utf8` and `content_type_utf8` are captured atomically from the open READ handle
+ *   and remain valid until the next call on `handle` or `close_object`; the host MUST copy immediately.
+ */
+typedef struct ads_connector_object_meta_v1_4_t {
+    uint32_t struct_size;
+    uint8_t has_total_len;
+    uint8_t has_mtime_ns;
+    uint8_t supports_random_access;
+    uint8_t reserved;
+    uint64_t total_len;
+    int64_t mtime_ns;
+    const char* etag_or_inode_utf8;
+    size_t etag_or_inode_len;
+    const char* content_type_utf8;
+    size_t content_type_len;
+} ads_connector_object_meta_v1_4_t;
+
+#define ADS_CONNECTOR_OBJECT_META_V1_4_STRUCT_SIZE sizeof(ads_connector_object_meta_v1_4_t)
+
+typedef struct ads_record_row_v1_4_t {
+    uint32_t struct_size;
+    uint32_t reserved;
+    const ads_record_field_v1_2_t* fields;
+    size_t field_count;
+} ads_record_row_v1_4_t;
+
+#define ADS_RECORD_ROW_V1_4_STRUCT_SIZE sizeof(ads_record_row_v1_4_t)
+
+typedef struct ads_connector_write_req_v1_4_t {
+    uint32_t struct_size;
+    uint8_t has_expected_mtime_ns;
+    uint8_t has_expected_size_bytes;
+    uint8_t has_expected_etag;
+    uint8_t has_content_sha256;
+    uint8_t create_backup_copy;
+    uint8_t reserved[7];
+    uint64_t total_bytes;
+    uint64_t expected_size_bytes;
+    int64_t expected_mtime_ns;
+    uint8_t content_sha256[32];
+    const char* opaque_key_utf8;
+    size_t opaque_key_len;
+    const char* expected_etag_utf8;
+    size_t expected_etag_len;
+    const char* content_type_utf8;
+    size_t content_type_len;
+    const char* backup_ext_utf8;
+    size_t backup_ext_len;
+    void* reader_ctx;
+    ads_status_t (*read)(
+        void* reader_ctx,
+        uint8_t* out_buf,
+        size_t max_bytes,
+        size_t* out_read);
+    uint8_t (*check_cancelled)(void* reader_ctx);
+} ads_connector_write_req_v1_4_t;
+
+#define ADS_CONNECTOR_WRITE_REQ_V1_4_STRUCT_SIZE sizeof(ads_connector_write_req_v1_4_t)
+
+/*
+ * Pre-population & no-retry-after-mutation contract:
+ * - Because `new_etag_buf` and `backup_uri_buf` are caller-provided in-out buffers, the host MUST
+ *   pre-populate `out_result->struct_size = ADS_CONNECTOR_WRITE_RESULT_V1_4_STRUCT_SIZE` on input
+ *   (a smaller or zero `struct_size` returns `ADS_ERR_INVALID_STRUCT_SIZE`).
+ * - The plugin MUST validate `backup_uri_buf.cap` strictly BEFORE any remote mutation (returning
+ *   `ADS_ERR_BUFFER_TOO_SMALL` safely before mutating). After committing the write, returning
+ *   `ADS_ERR_BUFFER_TOO_SMALL` is FORBIDDEN: if `new_etag` exceeds `new_etag_buf.cap`, the plugin
+ *   writes a prefix, sets `new_etag_truncated = 1`, and returns `ADS_OK`.
+ */
+typedef struct ads_connector_write_result_v1_4_t {
+    uint32_t struct_size;
+    uint8_t has_new_mtime_ns;
+    uint8_t has_new_sha256;
+    uint8_t new_etag_truncated;
+    uint8_t reserved;
+    uint64_t new_size_bytes;
+    int64_t new_mtime_ns;
+    ads_mutable_slice_v1_t new_etag_buf;
+    ads_mutable_slice_v1_t backup_uri_buf;
+    uint8_t new_content_sha256[32];
+} ads_connector_write_result_v1_4_t;
+
+#define ADS_CONNECTOR_WRITE_RESULT_V1_4_STRUCT_SIZE sizeof(ads_connector_write_result_v1_4_t)
+
 typedef struct ads_connector_ops_v1_t {
     uint32_t struct_size;
     ads_status_t (*discover)(
@@ -660,9 +817,67 @@ typedef struct ads_connector_ops_v1_t {
         const uint8_t* segments_json,
         size_t segments_json_len,
         ads_mutable_slice_v1_t* out_buf);
+    /* v1.4 tail */
+    ads_status_t (*get_capabilities)(
+        void* state,
+        ads_connector_capabilities_v1_4_t* out_caps);
+    ads_status_t (*test_connection)(
+        void* state,
+        const ads_host_api_v1_t* host,
+        void* cancel_ctx,
+        uint8_t (*check_cancelled)(void* cancel_ctx),
+        ads_mutable_slice_v1_t* out_detail_utf8);
+    ads_status_t (*discover_v2)(
+        void* state,
+        const ads_host_api_v1_t* host,
+        const ads_connector_discover_ctx_v1_4_t* ctx,
+        const ads_discover_callbacks_v1_t* discover_cb);
+    ads_status_t (*open_object_v2)(
+        void* state,
+        const ads_host_api_v1_t* host,
+        const char* opaque_key_utf8,
+        size_t opaque_key_len,
+        const ads_connector_open_opts_v1_4_t* opts,
+        void** out_handle);
+    ads_status_t (*get_object_meta)(
+        void* state,
+        void* handle,
+        ads_connector_object_meta_v1_4_t* out_meta);
+    ads_status_t (*read_bytes)(
+        void* state,
+        void* handle,
+        uint8_t* out_buf,
+        size_t max_bytes,
+        size_t* out_read);
+    ads_status_t (*read_bytes_at)(
+        void* state,
+        void* handle,
+        uint64_t offset,
+        uint8_t* out_buf,
+        size_t max_bytes,
+        size_t* out_read);
+    ads_status_t (*next_row_batch_v2)(
+        void* state,
+        void* handle,
+        const ads_record_row_v1_4_t** out_rows,
+        size_t* out_row_count,
+        const char** out_cursor_utf8,
+        size_t* out_cursor_len);
+    ads_status_t (*write_object)(
+        void* state,
+        const ads_host_api_v1_t* host,
+        const ads_connector_write_req_v1_4_t* req,
+        ads_connector_write_result_v1_4_t* out_result);
+    ads_status_t (*resolve_uri_to_key)(
+        void* state,
+        const char* uri_utf8,
+        size_t uri_len,
+        ads_mutable_slice_v1_t* out_opaque_key);
 } ads_connector_ops_v1_t;
 
-#define ADS_CONNECTOR_OPS_MIN_V1_STRUCT_SIZE sizeof(ads_connector_ops_v1_t)
+#define ADS_CONNECTOR_OPS_MIN_V1_STRUCT_SIZE \
+    (offsetof(ads_connector_ops_v1_t, fetch_locator_slice) + sizeof(((ads_connector_ops_v1_t*)0)->fetch_locator_slice))
+#define ADS_CONNECTOR_OPS_V1_4_STRUCT_SIZE sizeof(ads_connector_ops_v1_t)
 
 typedef struct ads_export_sink_v1_t {
     uint32_t struct_size;

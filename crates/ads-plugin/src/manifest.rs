@@ -210,7 +210,7 @@ impl UiWidget {
 }
 
 /// Extracted UI form field metadata derived from `config.schema.json` and `.ftl` locales.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct UiFieldDescriptor {
     /// Property key in `config.schema.json`.
     pub key: String,
@@ -898,6 +898,43 @@ pub struct EngineManifestMetadata {
     pub estimated_db_mib: Option<u32>,
 }
 
+/// Connector category declared in `[connector].category` (`"tabular"` | `"file_object"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectorCategory {
+    /// Tabular database/NoSQL connector emitting structured record streams (write-back forbidden).
+    Tabular,
+    /// File/object storage connector emitting byte streams (optional write-back).
+    FileObject,
+}
+
+const fn default_connector_supports_test_connection() -> bool {
+    true
+}
+
+/// Optional `[connector]` metadata block in `manifest.toml` (strictly for `kind = "connector"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct ConnectorManifestMetadata {
+    /// Connector category (`"tabular"` or `"file_object"`).
+    pub category: ConnectorCategory,
+    /// Non-empty unique list of URI schemes handled by this connector (e.g. `["s3", "s3a"]`).
+    pub uri_schemes: Vec<String>,
+    /// Whether in-place write-back masking is supported (default `false`; forbidden for `tabular`).
+    #[serde(default)]
+    pub supports_write_back: bool,
+    /// Whether `SourceCheckpoint` cursor resumption is supported (default `false`).
+    #[serde(default)]
+    pub supports_cursor_resume: bool,
+    /// Whether thread-safe random-access reads (`read_bytes_at`) are supported (default `false`).
+    #[serde(default)]
+    pub supports_random_access: bool,
+    /// Whether `test_connection` health probing is supported (default `true`).
+    #[serde(default = "default_connector_supports_test_connection")]
+    pub supports_test_connection: bool,
+}
+
 #[derive(Debug, Deserialize)]
 struct RawManifest {
     id: String,
@@ -917,6 +954,8 @@ struct RawManifest {
     analyzer: Option<AnalyzerManifestMetadata>,
     #[serde(default)]
     engine: Option<EngineManifestMetadata>,
+    #[serde(default)]
+    connector: Option<ConnectorManifestMetadata>,
     #[serde(default)]
     config_schema: Option<Value>,
 }
@@ -948,6 +987,8 @@ pub struct PluginManifest {
     pub analyzer: Option<AnalyzerManifestMetadata>,
     /// Optional `[engine]` metadata block (strictly for `kind = "engine"`).
     pub engine: Option<EngineManifestMetadata>,
+    /// Optional `[connector]` metadata block (strictly for `kind = "connector"`).
+    pub connector: Option<ConnectorManifestMetadata>,
     /// Optional embedded JSON Schema configuration descriptor.
     pub config_schema: Option<Value>,
 }
@@ -1015,6 +1056,10 @@ impl PluginManifest {
             validate_engine_metadata(raw.kind, engine_meta)?;
         }
 
+        if let Some(ref connector_meta) = raw.connector {
+            validate_connector_metadata(raw.kind, connector_meta)?;
+        }
+
         if let Some(ref cfg_schema) = raw.config_schema {
             let _ = ConfigSchema::from_value(cfg_schema.clone())?;
         }
@@ -1032,6 +1077,7 @@ impl PluginManifest {
             extractor: raw.extractor,
             analyzer: raw.analyzer,
             engine: raw.engine,
+            connector: raw.connector,
             config_schema: raw.config_schema,
         })
     }
@@ -1113,6 +1159,41 @@ fn validate_engine_metadata(
     if engine_meta.estimated_db_mib.is_some_and(|v| v < 1) {
         return Err(PluginError::InvalidManifest(String::from(
             "[engine].estimated_db_mib must be >= 1",
+        )));
+    }
+    Ok(())
+}
+
+fn validate_connector_metadata(
+    kind: PluginKind,
+    connector_meta: &ConnectorManifestMetadata,
+) -> Result<(), PluginError> {
+    if kind != PluginKind::Connector {
+        return Err(PluginError::InvalidManifest(format!(
+            "[connector] section is only allowed for kind = \"connector\", got \"{}\"",
+            kind.as_str()
+        )));
+    }
+    if connector_meta.uri_schemes.is_empty()
+        || connector_meta.uri_schemes.iter().any(String::is_empty)
+    {
+        return Err(PluginError::InvalidManifest(String::from(
+            "[connector].uri_schemes must be a non-empty list of non-empty URI schemes",
+        )));
+    }
+    let unique: BTreeSet<&str> = connector_meta
+        .uri_schemes
+        .iter()
+        .map(String::as_str)
+        .collect();
+    if unique.len() != connector_meta.uri_schemes.len() {
+        return Err(PluginError::InvalidManifest(String::from(
+            "[connector].uri_schemes must not contain duplicate entries",
+        )));
+    }
+    if connector_meta.category == ConnectorCategory::Tabular && connector_meta.supports_write_back {
+        return Err(PluginError::InvalidManifest(String::from(
+            "[connector].supports_write_back cannot be true when category = \"tabular\"",
         )));
     }
     Ok(())

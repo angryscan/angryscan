@@ -62,6 +62,18 @@ pub enum PluginError {
         /// Minimum required `struct_size` (`ADS_ENGINE_OPS_V1_3_STRUCT_SIZE`).
         required_struct_size: u32,
     },
+    /// Native connector plugin ops table is older than required ABI v1.4 (`ADS_CONNECTOR_OPS_V1_4_STRUCT_SIZE`).
+    ConnectorAbiTooOld {
+        /// Plugin identifier (from manifest or descriptor).
+        plugin_id: String,
+        /// Reported `ads_connector_ops_v1_t.struct_size`.
+        found_struct_size: u32,
+        /// Minimum required `struct_size` (`ADS_CONNECTOR_OPS_V1_4_STRUCT_SIZE`).
+        required_struct_size: u32,
+    },
+    /// Native plugin descriptor or operations vtable is missing required callbacks or is inconsistent
+    /// with its declared capabilities.
+    InvalidDescriptor(String),
     /// Native plugin descriptor `kind` does not match the manifest `kind`.
     PluginKindMismatch {
         /// Expected plugin kind from the manifest.
@@ -140,6 +152,15 @@ impl fmt::Display for PluginError {
                 f,
                 "engine plugin '{plugin_id}' ABI is too old: ops struct_size is {found_struct_size}, required at least {required_struct_size}"
             ),
+            Self::ConnectorAbiTooOld {
+                plugin_id,
+                found_struct_size,
+                required_struct_size,
+            } => write!(
+                f,
+                "connector plugin '{plugin_id}' ABI is too old: ops struct_size is {found_struct_size}, required at least {required_struct_size}"
+            ),
+            Self::InvalidDescriptor(msg) => write!(f, "invalid plugin descriptor: {msg}"),
             Self::PluginKindMismatch { expected, found } => write!(
                 f,
                 "plugin kind mismatch: manifest expects '{}', descriptor reported {found}",

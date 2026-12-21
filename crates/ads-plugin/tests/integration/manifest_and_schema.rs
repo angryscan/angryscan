@@ -1030,3 +1030,233 @@ dialect = "vectorscan"
         );
     }
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn manifest_connector_metadata_validation_and_defaults() {
+    use ads_plugin::{ConnectorCategory, ConnectorManifestMetadata};
+
+    let host_v1 = Version::parse("1.0.0").unwrap();
+
+    // Full file_object connector with write-back enabled.
+    let valid_file_obj = r#"
+id = "ads-connector-s3"
+version = "1.0.0"
+kind = "connector"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=1.0.0"
+capabilities = ["s3", "write_back"]
+
+[connector]
+category = "file_object"
+uri_schemes = ["s3", "s3a"]
+supports_write_back = true
+supports_cursor_resume = true
+supports_random_access = true
+supports_test_connection = true
+"#;
+    let parsed = PluginManifest::from_toml_str(valid_file_obj, &host_v1)
+        .expect("valid file_object connector manifest must pass");
+    assert_eq!(
+        parsed.connector,
+        Some(ConnectorManifestMetadata {
+            category: ConnectorCategory::FileObject,
+            uri_schemes: vec![String::from("s3"), String::from("s3a")],
+            supports_write_back: true,
+            supports_cursor_resume: true,
+            supports_random_access: true,
+            supports_test_connection: true,
+        })
+    );
+
+    // Minimal tabular connector uses defaults (supports_write_back=false, supports_test_connection=true).
+    let minimal_tabular = r#"
+id = "ads-connector-postgres"
+version = "1.0.0"
+kind = "connector"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=1.0.0"
+capabilities = ["postgres"]
+
+[connector]
+category = "tabular"
+uri_schemes = ["postgres", "postgresql"]
+"#;
+    let parsed_tab = PluginManifest::from_toml_str(minimal_tabular, &host_v1)
+        .expect("minimal tabular connector manifest must use defaults");
+    assert_eq!(
+        parsed_tab.connector,
+        Some(ConnectorManifestMetadata {
+            category: ConnectorCategory::Tabular,
+            uri_schemes: vec![String::from("postgres"), String::from("postgresql")],
+            supports_write_back: false,
+            supports_cursor_resume: false,
+            supports_random_access: false,
+            supports_test_connection: true,
+        })
+    );
+
+    let invalid_cases = [
+        (
+            "tabular + supports_write_back = true",
+            r#"
+id = "bad-tabular-wb"
+version = "1.0.0"
+kind = "connector"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=1.0.0"
+capabilities = ["postgres"]
+
+[connector]
+category = "tabular"
+uri_schemes = ["postgres"]
+supports_write_back = true
+"#,
+        ),
+        (
+            "[connector] on kind = extractor",
+            r#"
+id = "bad-conn-on-extractor"
+version = "1.0.0"
+kind = "extractor"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=1.0.0"
+capabilities = ["pdf"]
+
+[connector]
+category = "file_object"
+uri_schemes = ["s3"]
+"#,
+        ),
+        (
+            "empty uri_schemes",
+            r#"
+id = "bad-empty-schemes"
+version = "1.0.0"
+kind = "connector"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=1.0.0"
+capabilities = ["s3"]
+
+[connector]
+category = "file_object"
+uri_schemes = []
+"#,
+        ),
+        (
+            "empty string in uri_schemes",
+            r#"
+id = "bad-blank-scheme"
+version = "1.0.0"
+kind = "connector"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=1.0.0"
+capabilities = ["s3"]
+
+[connector]
+category = "file_object"
+uri_schemes = [""]
+"#,
+        ),
+        (
+            "duplicate uri_schemes",
+            r#"
+id = "bad-dup-schemes"
+version = "1.0.0"
+kind = "connector"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=1.0.0"
+capabilities = ["s3"]
+
+[connector]
+category = "file_object"
+uri_schemes = ["s3", "s3"]
+"#,
+        ),
+        (
+            "unknown category",
+            r#"
+id = "bad-category"
+version = "1.0.0"
+kind = "connector"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=1.0.0"
+capabilities = ["s3"]
+
+[connector]
+category = "stream"
+uri_schemes = ["kafka"]
+"#,
+        ),
+    ];
+
+    for (label, toml_str) in invalid_cases {
+        let err = PluginManifest::from_toml_str(toml_str, &host_v1)
+            .expect_err(&format!("invalid manifest ({label}) must be rejected"));
+        assert!(
+            matches!(err, PluginError::InvalidManifest(_)),
+            "expected InvalidManifest for {label}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn ui_field_descriptor_serializes_to_json() {
+    let schema = ConfigSchema::from_json_str(
+        r#"{
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "required": ["endpoint", "secret_key"],
+            "properties": {
+                "endpoint": {
+                    "type": "string",
+                    "title": "S3 Endpoint",
+                    "description": "Endpoint URL",
+                    "minLength": 1,
+                    "x-ads-widget": "text"
+                },
+                "secret_key": {
+                    "type": "string",
+                    "title": "Secret Key",
+                    "x-ads-widget": "secret"
+                }
+            }
+        }"#,
+    )
+    .expect("schema must compile");
+
+    let fields = schema
+        .ui_descriptors(None, "en")
+        .expect("ui_descriptors must succeed");
+    let json = serde_json::to_value(&fields).expect("UiFieldDescriptor must serialize to JSON");
+    let arr = json
+        .as_array()
+        .expect("serialized descriptors must be array");
+    assert_eq!(arr.len(), 2);
+
+    let endpoint = arr
+        .iter()
+        .find(|v| v["key"] == "endpoint")
+        .expect("endpoint field");
+    assert_eq!(endpoint["widget"], "text");
+    assert_eq!(endpoint["explicit_widget"], "text");
+    assert_eq!(endpoint["required"], true);
+    assert_eq!(endpoint["min_length"], 1);
+    assert_eq!(endpoint["label"], "S3 Endpoint");
+    assert_eq!(endpoint["description"], "Endpoint URL");
+
+    let secret = arr
+        .iter()
+        .find(|v| v["key"] == "secret_key")
+        .expect("secret_key field");
+    assert_eq!(secret["widget"], "secret");
+    assert_eq!(secret["required"], true);
+}

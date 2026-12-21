@@ -85,6 +85,9 @@
     "engine": {
       "$ref": "#/$defs/engineMetadata"
     },
+    "connector": {
+      "$ref": "#/$defs/connectorMetadata"
+    },
     "config_schema": {
       "$ref": "#/$defs/uiConfigSchema"
     }
@@ -127,6 +130,18 @@
         "properties": {
           "kind": {
             "const": "engine"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["connector"]
+      },
+      "then": {
+        "properties": {
+          "kind": {
+            "const": "connector"
           }
         }
       }
@@ -273,6 +288,64 @@
           "maximum": 4294967295
         }
       }
+    },
+    "connectorMetadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "category",
+        "uri_schemes"
+      ],
+      "properties": {
+        "category": {
+          "type": "string",
+          "enum": ["tabular", "file_object"]
+        },
+        "uri_schemes": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "supports_write_back": {
+          "type": "boolean",
+          "default": false
+        },
+        "supports_cursor_resume": {
+          "type": "boolean",
+          "default": false
+        },
+        "supports_random_access": {
+          "type": "boolean",
+          "default": false
+        },
+        "supports_test_connection": {
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "category": {
+                "const": "tabular"
+              }
+            },
+            "required": ["category"]
+          },
+          "then": {
+            "properties": {
+              "supports_write_back": {
+                "const": false
+              }
+            }
+          }
+        }
+      ]
     },
     "uiWidgetKind": {
       "type": "string",

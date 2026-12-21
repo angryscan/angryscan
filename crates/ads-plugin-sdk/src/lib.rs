@@ -1,12 +1,12 @@
-//! Safe Rust SDK and `export_native_plugin!` macro for Angry Data Scanner `ADS_ABI_V1` (v1.1)
-//! native plugins.
+//! Safe Rust SDK and `export_native_plugin!` macro for Angry Data Scanner `ADS_ABI_V1`
+//! (v1.1–v1.4) native plugins.
 //!
 //! # Architecture & Safety
 //! - `unsafe_code = "deny"` across the crate; `#[allow(unsafe_code)]` is strictly isolated to
 //!   [`HostAllocator`] / [`HostLogger`] wrappers and internal C-ABI trampolines guarded by
 //!   `std::panic::catch_unwind`.
 //! - Zero `tokio`, zero `rayon`, zero internal SQLite.
-//! - Supports all 6 `ADS_ABI_V1` v1.1 plugin roles: [`ValidatorPlugin`], [`AnalyzerPlugin`],
+//! - Supports all 6 `ADS_ABI_V1` plugin roles: [`ValidatorPlugin`], [`AnalyzerPlugin`],
 //!   [`EnginePlugin`], [`ExtractorPlugin`], [`ConnectorPlugin`], and [`ExporterPlugin`].
 
 #![deny(unsafe_code)]
@@ -17,35 +17,51 @@ pub mod host;
 pub mod traits;
 
 pub use ads_plugin::native_abi::{
-    ADS_ABI_MINOR_V1_1, ADS_ABI_MINOR_V1_2, ADS_ABI_MINOR_V1_3, ADS_ABI_V1,
-    ADS_ENGINE_MATCH_END_ONLY, ADS_ENGINE_OPS_V1_3_STRUCT_SIZE,
-    ADS_ENGINE_PROGRAM_INFO_V1_STRUCT_SIZE, ADS_ENGINE_RULE_STATUS_END_ONLY,
-    ADS_ENGINE_RULE_STATUS_REJECTED, ADS_ENGINE_RULE_STATUS_SOM_LEFTMOST, ADS_PLUGIN_KIND_ANALYZER,
-    ADS_PLUGIN_KIND_CONNECTOR, ADS_PLUGIN_KIND_ENGINE, ADS_PLUGIN_KIND_EXPORTER,
-    ADS_PLUGIN_KIND_EXTRACTOR, ADS_PLUGIN_KIND_VALIDATOR, ADS_PLUGIN_MIN_V1_STRUCT_SIZE,
-    AdsAnalyzerOpsV1, AdsConnectorOpsV1, AdsEngineOpsV1, AdsEngineProgramInfoV1, AdsExporterOpsV1,
-    AdsExtractorOpsV1, AdsHostApiV1, AdsPluginDescriptorV1, AdsValidatorOpsV1,
+    ADS_ABI_MINOR_V1_1, ADS_ABI_MINOR_V1_2, ADS_ABI_MINOR_V1_3, ADS_ABI_MINOR_V1_4, ADS_ABI_V1,
+    ADS_CONNECTOR_CAP_BYTE_READ, ADS_CONNECTOR_CAP_CURSOR_RESUME,
+    ADS_CONNECTOR_CAP_FAST_SCAN_PUSHDOWN, ADS_CONNECTOR_CAP_RANDOM_ACCESS,
+    ADS_CONNECTOR_CAP_RECORD_STREAM, ADS_CONNECTOR_CAP_TEST_CONNECTION,
+    ADS_CONNECTOR_CAP_WRITE_BACK, ADS_CONNECTOR_CAPABILITIES_V1_4_STRUCT_SIZE,
+    ADS_CONNECTOR_DISCOVER_CTX_V1_4_STRUCT_SIZE, ADS_CONNECTOR_OBJECT_META_V1_4_STRUCT_SIZE,
+    ADS_CONNECTOR_OPEN_OPTS_V1_4_STRUCT_SIZE, ADS_CONNECTOR_OPS_MIN_V1_STRUCT_SIZE,
+    ADS_CONNECTOR_OPS_V1_4_STRUCT_SIZE, ADS_CONNECTOR_WRITE_REQ_V1_4_STRUCT_SIZE,
+    ADS_CONNECTOR_WRITE_RESULT_V1_4_STRUCT_SIZE, ADS_ENGINE_MATCH_END_ONLY,
+    ADS_ENGINE_OPS_V1_3_STRUCT_SIZE, ADS_ENGINE_PROGRAM_INFO_V1_STRUCT_SIZE,
+    ADS_ENGINE_RULE_STATUS_END_ONLY, ADS_ENGINE_RULE_STATUS_REJECTED,
+    ADS_ENGINE_RULE_STATUS_SOM_LEFTMOST, ADS_PLUGIN_KIND_ANALYZER, ADS_PLUGIN_KIND_CONNECTOR,
+    ADS_PLUGIN_KIND_ENGINE, ADS_PLUGIN_KIND_EXPORTER, ADS_PLUGIN_KIND_EXTRACTOR,
+    ADS_PLUGIN_KIND_VALIDATOR, ADS_PLUGIN_MIN_V1_STRUCT_SIZE, ADS_RECORD_ROW_V1_4_STRUCT_SIZE,
+    AdsAnalyzerOpsV1, AdsConnectorCapabilitiesV1_4, AdsConnectorDiscoverCtxV1_4,
+    AdsConnectorObjectMetaV1_4, AdsConnectorOpenOptsV1_4, AdsConnectorOpsV1,
+    AdsConnectorWriteReqV1_4, AdsConnectorWriteResultV1_4, AdsEngineOpsV1, AdsEngineProgramInfoV1,
+    AdsExporterOpsV1, AdsExtractorOpsV1, AdsHostApiV1, AdsPluginDescriptorV1, AdsRecordRowV1_4,
+    AdsValidatorOpsV1,
 };
 pub use ads_types::Severity;
 pub use ads_validate::Verdict;
 pub use error::{
-    ADS_ERR_ABI_VERSION, ADS_ERR_BOUNDARY_MISMATCH, ADS_ERR_BUFFER_TOO_SMALL,
+    ADS_ERR_ABI_VERSION, ADS_ERR_ALREADY_EXISTS, ADS_ERR_AUTH_FAILED, ADS_ERR_BOUNDARY_MISMATCH,
+    ADS_ERR_BUFFER_TOO_SMALL, ADS_ERR_CANCELLED, ADS_ERR_CURSOR_INVALID,
     ADS_ERR_DETECTOR_NOT_FOUND, ADS_ERR_INTERNAL_PANIC, ADS_ERR_INVALID_ARGUMENT,
-    ADS_ERR_INVALID_SIGNATURE, ADS_ERR_INVALID_STRUCT_SIZE, ADS_ERR_IO, ADS_ERR_NO_BUILTIN_PACK,
-    ADS_ERR_PACK_FORMAT, ADS_ERR_PACK_TOO_LARGE, ADS_ERR_RESOURCE_LIMIT,
+    ADS_ERR_INVALID_SIGNATURE, ADS_ERR_INVALID_STRUCT_SIZE, ADS_ERR_IO, ADS_ERR_LOCKED,
+    ADS_ERR_NO_BUILTIN_PACK, ADS_ERR_NOT_FOUND, ADS_ERR_PACK_FORMAT, ADS_ERR_PACK_TOO_LARGE,
+    ADS_ERR_PERMISSION_DENIED, ADS_ERR_PRECONDITION_FAILED, ADS_ERR_RESOURCE_LIMIT,
     ADS_ERR_UNKNOWN_SIGNING_KEY, ADS_ERR_UNSUPPORTED, ADS_ERR_UNSUPPORTED_DIALECT, ADS_OK,
-    SdkError, SdkResult,
+    SdkError, SdkErrorKind, SdkResult,
 };
+pub use ffi::connector::{ConnectorCallCancel, ConnectorCancelToken};
 pub use host::{HostAllocator, HostBuffer, HostContext, HostLogger, LogLevel};
 pub use traits::{
-    AnalyzerPlugin, AntiBombLimits, ChildStream, ChunkInput, ConnectorOpenMode, ConnectorPlugin,
-    DiscoverCallbacks, DiscoveredObject, EngineMatch, EnginePlugin, EngineProgramInfo,
-    EngineRuleStatus, ExportDistinct, ExportDistinctV2, ExportFinding, ExportFindingV2,
-    ExportObject, ExportObjectStatus, ExportObjectV2, ExportSink, ExporterPlugin, ExtractContext,
-    ExtractOutcome, ExtractorCapabilities, ExtractorPlugin, ExtractorSink, ExtractorSource,
-    ExtractorTierScore, LocatorSegment, MutableSlice, NativePlugin, OffsetMap, OffsetRun,
-    OwnedLocatorSegment, OwnedRecordField, OwnedRecordRow, ProbeInfo, ProbeMatch, ReadPlan,
-    RecordField, RecordFieldV2, ResolvedLocatorText, SpanFinding, ValidatorPlugin,
+    AnalyzerPlugin, AntiBombLimits, ChildStream, ChunkInput, ConnectorCapabilities,
+    ConnectorDiscoverContext, ConnectorObjectMeta, ConnectorOpenMode, ConnectorOpenOptions,
+    ConnectorPlugin, ConnectorRowBatchV2, ConnectorWriteReader, ConnectorWriteRequest,
+    ConnectorWriteResult, DiscoverCallbacks, DiscoveredObject, EngineMatch, EnginePlugin,
+    EngineProgramInfo, EngineRuleStatus, ExportDistinct, ExportDistinctV2, ExportFinding,
+    ExportFindingV2, ExportObject, ExportObjectStatus, ExportObjectV2, ExportSink, ExporterPlugin,
+    ExtractContext, ExtractOutcome, ExtractorCapabilities, ExtractorPlugin, ExtractorSink,
+    ExtractorSource, ExtractorTierScore, LocatorSegment, MutableSlice, NativePlugin, OffsetMap,
+    OffsetRun, OwnedLocatorSegment, OwnedRecordField, OwnedRecordRow, ProbeInfo, ProbeMatch,
+    ReadPlan, RecordField, RecordFieldV2, ResolvedLocatorText, SpanFinding, ValidatorPlugin,
 };
 
 #[doc(hidden)]
@@ -60,7 +76,7 @@ pub mod __private {
     };
 
     pub use crate::ffi::analyzer::{AnalyzerState, analyzer_init_trampoline, analyzer_vtable};
-    pub use crate::ffi::connector::connector_vtable;
+    pub use crate::ffi::connector::{ConnectorState, connector_init_trampoline, connector_vtable};
     pub use crate::ffi::engine::engine_vtable;
     pub use crate::ffi::exporter::exporter_vtable;
     pub use crate::ffi::extractor::{ExtractorState, extractor_init_trampoline, extractor_vtable};
@@ -348,8 +364,8 @@ macro_rules! export_native_plugin {
             ADS_PLUGIN_KIND_CONNECTOR,
             $crate::__private::AdsConnectorOpsV1,
             $crate::__private::connector_vtable::<$plugin>(),
-            $crate::__private::plugin_init_trampoline::<$plugin>,
-            $crate::__private::plugin_shutdown_trampoline::<$plugin>,
+            $crate::__private::connector_init_trampoline::<$plugin>,
+            $crate::__private::plugin_shutdown_trampoline::<$crate::__private::ConnectorState<$plugin>>,
             $id,
             $version,
             $flags

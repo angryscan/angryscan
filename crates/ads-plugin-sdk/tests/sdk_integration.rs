@@ -4702,3 +4702,1368 @@ fn engine_v1_3_probe_platform_program_info_match_flags_and_shrink_guard() {
         desc.shutdown.unwrap()(state);
     }
 }
+
+// ===========================================================================
+// C-ABI v1.4 Connector SDK & Error Mapping Integration Tests
+// ===========================================================================
+
+#[test]
+fn sdk_error_v1_4_status_codes_roundtrip_without_collisions() {
+    use ads_plugin_sdk::{
+        ADS_ERR_ALREADY_EXISTS, ADS_ERR_AUTH_FAILED, ADS_ERR_CANCELLED, ADS_ERR_CURSOR_INVALID,
+        ADS_ERR_LOCKED, ADS_ERR_NOT_FOUND, ADS_ERR_PERMISSION_DENIED, ADS_ERR_PRECONDITION_FAILED,
+        ADS_ERR_UNSUPPORTED, SdkError, SdkErrorKind,
+    };
+
+    let cases = [
+        (
+            SdkError::precondition_failed("etag mismatch"),
+            SdkErrorKind::PreconditionFailed,
+            ADS_ERR_PRECONDITION_FAILED,
+            16,
+        ),
+        (
+            SdkError::permission_denied("403"),
+            SdkErrorKind::PermissionDenied,
+            ADS_ERR_PERMISSION_DENIED,
+            17,
+        ),
+        (
+            SdkError::cancelled("stopped"),
+            SdkErrorKind::Cancelled,
+            ADS_ERR_CANCELLED,
+            18,
+        ),
+        (
+            SdkError::not_found("missing"),
+            SdkErrorKind::NotFound,
+            ADS_ERR_NOT_FOUND,
+            19,
+        ),
+        (
+            SdkError::auth_failed("401"),
+            SdkErrorKind::AuthFailed,
+            ADS_ERR_AUTH_FAILED,
+            20,
+        ),
+        (
+            SdkError::locked("sharing violation"),
+            SdkErrorKind::Locked,
+            ADS_ERR_LOCKED,
+            21,
+        ),
+        (
+            SdkError::already_exists("backup exists"),
+            SdkErrorKind::AlreadyExists,
+            ADS_ERR_ALREADY_EXISTS,
+            22,
+        ),
+        (
+            SdkError::cursor_invalid("stale cursor"),
+            SdkErrorKind::CursorInvalid,
+            ADS_ERR_CURSOR_INVALID,
+            23,
+        ),
+    ];
+
+    // Ensure Cancelled (18) does not collide with Unsupported (15).
+    assert_ne!(ADS_ERR_CANCELLED, ADS_ERR_UNSUPPORTED);
+
+    for (err, kind, constant, expected_code) in cases {
+        assert_eq!(constant, expected_code);
+        assert_eq!(err.status(), expected_code);
+        assert_eq!(err.kind(), Some(kind));
+        assert_eq!(kind.as_status(), expected_code);
+        assert_eq!(SdkErrorKind::from_status(expected_code), Some(kind));
+        assert_eq!(SdkErrorKind::try_from(expected_code), Ok(kind));
+        assert_eq!(i32::from(kind), expected_code);
+        let rebuilt = SdkError::from_kind(kind, "rebuilt");
+        assert_eq!(rebuilt.status(), expected_code);
+        assert_eq!(rebuilt.kind(), Some(kind));
+    }
+    assert_eq!(SdkErrorKind::from_status(0), None);
+    assert_eq!(SdkErrorKind::from_status(999), None);
+}
+
+struct V14ConnectorState {
+    writes_committed: std::sync::atomic::AtomicUsize,
+    leaked_cancel: std::sync::Mutex<Option<ads_plugin_sdk::ConnectorCancelToken>>,
+}
+
+struct V14ConnectorHandle {
+    data: Vec<u8>,
+    pos: usize,
+    rows_emitted: bool,
+    etag: String,
+    content_type: String,
+    cancel: ads_plugin_sdk::ConnectorCancelToken,
+}
+
+impl NativePlugin for V14ConnectorState {
+    fn init(_host: &HostContext<'_>, _cfg_json: &[u8]) -> SdkResult<Self> {
+        Ok(Self {
+            writes_committed: std::sync::atomic::AtomicUsize::new(0),
+            leaked_cancel: std::sync::Mutex::new(None),
+        })
+    }
+}
+
+impl ConnectorPlugin for V14ConnectorState {
+    type ObjectHandle = V14ConnectorHandle;
+
+    fn discover(&self, _callbacks: &mut DiscoverCallbacks<'_>) -> SdkResult<()> {
+        Ok(())
+    }
+
+    fn open_object(
+        &self,
+        _opaque_key: &str,
+        _mode: ConnectorOpenMode,
+    ) -> SdkResult<Self::ObjectHandle> {
+        Err(SdkError::unsupported("use open_object_v2"))
+    }
+
+    fn next_row_batch(
+        &self,
+        _handle: &mut Self::ObjectHandle,
+    ) -> SdkResult<Option<Vec<OwnedRecordRow>>> {
+        Ok(None)
+    }
+
+    fn fetch_locator_slice(
+        &self,
+        _uri: &str,
+        _segments_json: &[u8],
+        _out_buf: &mut MutableSlice<'_>,
+    ) -> SdkResult<()> {
+        Err(SdkError::unsupported("not used"))
+    }
+
+    fn capabilities(&self) -> ads_plugin_sdk::ConnectorCapabilities {
+        use ads_plugin_sdk::{
+            ADS_CONNECTOR_CAP_BYTE_READ, ADS_CONNECTOR_CAP_CURSOR_RESUME,
+            ADS_CONNECTOR_CAP_FAST_SCAN_PUSHDOWN, ADS_CONNECTOR_CAP_RANDOM_ACCESS,
+            ADS_CONNECTOR_CAP_RECORD_STREAM, ADS_CONNECTOR_CAP_TEST_CONNECTION,
+            ADS_CONNECTOR_CAP_WRITE_BACK,
+        };
+        ads_plugin_sdk::ConnectorCapabilities {
+            cap_flags: ADS_CONNECTOR_CAP_RECORD_STREAM
+                | ADS_CONNECTOR_CAP_BYTE_READ
+                | ADS_CONNECTOR_CAP_RANDOM_ACCESS
+                | ADS_CONNECTOR_CAP_WRITE_BACK
+                | ADS_CONNECTOR_CAP_CURSOR_RESUME
+                | ADS_CONNECTOR_CAP_TEST_CONNECTION
+                | ADS_CONNECTOR_CAP_FAST_SCAN_PUSHDOWN,
+            max_concurrent_opens: 8,
+            uri_schemes: vec![String::from("s3"), String::from("s3a")],
+        }
+    }
+
+    fn test_connection(
+        &self,
+        _host: &HostContext<'_>,
+        cancel: &ads_plugin_sdk::ConnectorCallCancel<'_>,
+        out_detail: &mut MutableSlice<'_>,
+    ) -> SdkResult<()> {
+        if cancel.is_cancelled() {
+            return Err(SdkError::cancelled("test_connection cancelled"));
+        }
+        out_detail.write_bytes(b"s3://bucket ok (region=us-east-1)")
+    }
+
+    fn discover_v2(
+        &self,
+        _host: &HostContext<'_>,
+        ctx: &ads_plugin_sdk::ConnectorDiscoverContext<'_>,
+        callbacks: &mut DiscoverCallbacks<'_>,
+    ) -> SdkResult<()> {
+        if ctx.max_file_size_bytes == 1 {
+            return callbacks.emit_skipped(999, 3);
+        }
+        callbacks.emit_object(&DiscoveredObject {
+            uri: "s3://bucket/report.txt",
+            source_id: "src-s3",
+            total_bytes: 16,
+            mtime_ns: Some(1_700_000_000),
+            file_name: Some("report.txt"),
+            extension: Some("txt"),
+            mime_hint: Some("text/plain"),
+            opaque_key: "bucket/report.txt",
+            etag_or_inode: Some("\"etag-v1\""),
+            content_sha256: None,
+        })
+    }
+
+    fn open_object_v2(
+        &self,
+        _host: &HostContext<'_>,
+        opaque_key: &str,
+        opts: &ads_plugin_sdk::ConnectorOpenOptions<'_>,
+    ) -> SdkResult<Self::ObjectHandle> {
+        if opts.cancel.is_cancelled() {
+            return Err(SdkError::cancelled("open cancelled"));
+        }
+        if opts.resume_cursor == Some("stale-cursor") {
+            return Err(SdkError::cursor_invalid("cursor expired"));
+        }
+        if opaque_key == "missing" {
+            return Err(SdkError::not_found("object not found"));
+        }
+        if opaque_key == "leak-cancel-token" {
+            *self.leaked_cancel.lock().unwrap() = Some(opts.cancel.clone());
+        }
+        Ok(V14ConnectorHandle {
+            data: b"0123456789ABCDEF".to_vec(),
+            pos: 0,
+            rows_emitted: false,
+            etag: String::from("\"etag-v1\""),
+            content_type: String::from("text/plain"),
+            cancel: opts.cancel.clone(),
+        })
+    }
+
+    fn get_object_meta(
+        &self,
+        handle: &Self::ObjectHandle,
+    ) -> SdkResult<ads_plugin_sdk::ConnectorObjectMeta> {
+        Ok(ads_plugin_sdk::ConnectorObjectMeta {
+            total_len: Some(handle.data.len() as u64),
+            mtime_ns: Some(1_700_000_000),
+            supports_random_access: true,
+            etag_or_inode: Some(handle.etag.clone()),
+            content_type: Some(handle.content_type.clone()),
+        })
+    }
+
+    fn read_bytes(&self, handle: &mut Self::ObjectHandle, out_buf: &mut [u8]) -> SdkResult<usize> {
+        if handle.cancel.is_cancelled() {
+            return Err(SdkError::cancelled("read cancelled"));
+        }
+        if handle.pos >= handle.data.len() {
+            return Ok(0);
+        }
+        let n = (handle.data.len() - handle.pos).min(out_buf.len());
+        out_buf[..n].copy_from_slice(&handle.data[handle.pos..handle.pos + n]);
+        handle.pos += n;
+        Ok(n)
+    }
+
+    fn read_bytes_at(
+        &self,
+        handle: &Self::ObjectHandle,
+        offset: u64,
+        out_buf: &mut [u8],
+    ) -> SdkResult<usize> {
+        let off = usize::try_from(offset).unwrap_or(usize::MAX);
+        if off >= handle.data.len() {
+            return Ok(0);
+        }
+        let n = (handle.data.len() - off).min(out_buf.len());
+        out_buf[..n].copy_from_slice(&handle.data[off..off + n]);
+        Ok(n)
+    }
+
+    fn next_row_batch_v2(
+        &self,
+        handle: &mut Self::ObjectHandle,
+    ) -> SdkResult<Option<ads_plugin_sdk::ConnectorRowBatchV2>> {
+        if handle.cancel.is_cancelled() {
+            return Err(SdkError::cancelled("batch cancelled"));
+        }
+        if handle.rows_emitted {
+            return Ok(None);
+        }
+        handle.rows_emitted = true;
+        Ok(Some(ads_plugin_sdk::ConnectorRowBatchV2 {
+            rows: vec![OwnedRecordRow {
+                fields: vec![OwnedRecordField {
+                    name: String::from("email"),
+                    value: String::from("alice@example.com"),
+                    locator_segments: vec![OwnedLocatorSegment::DbRecord {
+                        schema: Some(String::from("public")),
+                        table: String::from("users"),
+                        row_locator: String::from("42"),
+                        column: String::from("email"),
+                        byte_range: Some((0, 17)),
+                    }],
+                }],
+            }],
+            cursor: Some(String::from("cursor-row-42")),
+        }))
+    }
+
+    fn write_object(
+        &self,
+        _host: &HostContext<'_>,
+        req: &ads_plugin_sdk::ConnectorWriteRequest<'_>,
+        reader: &mut ads_plugin_sdk::ConnectorWriteReader<'_>,
+        backup_uri: &mut MutableSlice<'_>,
+    ) -> SdkResult<ads_plugin_sdk::ConnectorWriteResult> {
+        // Verify F1: calling a leaked cancel token after close_object must safely return false.
+        if req.opaque_key == "check-leaked-cancel" {
+            if let Some(tok) = self.leaked_cancel.lock().unwrap().as_ref()
+                && tok.is_cancelled()
+            {
+                return Err(SdkError::cancelled("leaked token was not revoked"));
+            }
+            return Ok(ads_plugin_sdk::ConnectorWriteResult {
+                new_size_bytes: 0,
+                new_mtime_ns: None,
+                new_etag: None,
+                new_content_sha256: None,
+            });
+        }
+        // Verify F2: plugin ignores BUFFER_TOO_SMALL on backup_uri and returns Ok.
+        if req.opaque_key == "ignore-backup-overflow" {
+            let _ = backup_uri.write_bytes(b"s3://much-longer-than-caller-buffer");
+            return Ok(ads_plugin_sdk::ConnectorWriteResult {
+                new_size_bytes: 0,
+                new_mtime_ns: None,
+                new_etag: None,
+                new_content_sha256: None,
+            });
+        }
+        // Precondition check before mutation.
+        if let Some(expected) = req.expected_etag
+            && expected != "\"etag-v1\""
+        {
+            return Err(SdkError::precondition_failed("If-Match mismatch"));
+        }
+        // Strictly validate backup_uri_buf.cap BEFORE any remote mutation!
+        if req.create_backup_copy {
+            let ext = req.backup_ext.unwrap_or(".bak");
+            let uri = format!("s3://{}{ext}", req.opaque_key);
+            backup_uri.write_bytes(uri.as_bytes())?;
+        }
+        // Stream payload from reader.
+        let mut received = Vec::new();
+        let mut chunk = [0u8; 8];
+        loop {
+            if reader.is_cancelled() {
+                return Err(SdkError::cancelled("write cancelled"));
+            }
+            let n = reader.read_chunk(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            received.extend_from_slice(&chunk[..n]);
+        }
+        // Commit mutation.
+        self.writes_committed
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+        let new_etag = if req.opaque_key == "oversized-etag" {
+            Some("E".repeat(64))
+        } else if req.opaque_key == "multibyte-etag" {
+            Some(String::from("ééé"))
+        } else {
+            Some(String::from("\"etag-v2\""))
+        };
+
+        Ok(ads_plugin_sdk::ConnectorWriteResult {
+            new_size_bytes: received.len() as u64,
+            new_mtime_ns: Some(1_700_000_123),
+            new_etag,
+            new_content_sha256: Some([0xAB; 32]),
+        })
+    }
+
+    fn resolve_uri_to_key(
+        &self,
+        uri: &str,
+        out_opaque_key: &mut MutableSlice<'_>,
+    ) -> SdkResult<()> {
+        let key = uri
+            .strip_prefix("s3://")
+            .ok_or_else(|| SdkError::invalid_argument("unsupported URI scheme"))?;
+        out_opaque_key.write_bytes(key.as_bytes())
+    }
+}
+
+ads_plugin_sdk::export_native_plugin!(
+    entry: v14_connector_entry_v1,
+    kind: connector,
+    plugin: V14ConnectorState,
+    id: "test.v14.sdk.connector",
+    version: "1.4.0",
+    flags: ads_plugin_sdk::ADS_ABI_MINOR_V1_4,
+);
+
+struct PanickingV14Connector;
+
+impl NativePlugin for PanickingV14Connector {
+    fn init(_host: &HostContext<'_>, _cfg_json: &[u8]) -> SdkResult<Self> {
+        Ok(Self)
+    }
+}
+
+impl ConnectorPlugin for PanickingV14Connector {
+    type ObjectHandle = ();
+
+    fn discover(&self, _callbacks: &mut DiscoverCallbacks<'_>) -> SdkResult<()> {
+        panic!("boom discover");
+    }
+
+    fn open_object(&self, _opaque_key: &str, _mode: ConnectorOpenMode) -> SdkResult<()> {
+        panic!("boom open");
+    }
+
+    fn next_row_batch(&self, _handle: &mut ()) -> SdkResult<Option<Vec<OwnedRecordRow>>> {
+        panic!("boom batch");
+    }
+
+    fn fetch_locator_slice(
+        &self,
+        _uri: &str,
+        _segments_json: &[u8],
+        _out_buf: &mut MutableSlice<'_>,
+    ) -> SdkResult<()> {
+        panic!("boom slice");
+    }
+
+    fn capabilities(&self) -> ads_plugin_sdk::ConnectorCapabilities {
+        panic!("boom capabilities");
+    }
+
+    fn test_connection(
+        &self,
+        _host: &HostContext<'_>,
+        _cancel: &ads_plugin_sdk::ConnectorCallCancel<'_>,
+        _out_detail: &mut MutableSlice<'_>,
+    ) -> SdkResult<()> {
+        panic!("boom test_connection");
+    }
+
+    fn discover_v2(
+        &self,
+        _host: &HostContext<'_>,
+        _ctx: &ads_plugin_sdk::ConnectorDiscoverContext<'_>,
+        _callbacks: &mut DiscoverCallbacks<'_>,
+    ) -> SdkResult<()> {
+        panic!("boom discover_v2");
+    }
+
+    fn open_object_v2(
+        &self,
+        _host: &HostContext<'_>,
+        opaque_key: &str,
+        _opts: &ads_plugin_sdk::ConnectorOpenOptions<'_>,
+    ) -> SdkResult<()> {
+        if opaque_key == "ok-handle" {
+            return Ok(());
+        }
+        panic!("boom open_object_v2");
+    }
+
+    fn get_object_meta(&self, _handle: &()) -> SdkResult<ads_plugin_sdk::ConnectorObjectMeta> {
+        panic!("boom get_object_meta");
+    }
+
+    fn read_bytes(&self, _handle: &mut (), _out_buf: &mut [u8]) -> SdkResult<usize> {
+        panic!("boom read_bytes");
+    }
+
+    fn read_bytes_at(&self, _handle: &(), _offset: u64, _out_buf: &mut [u8]) -> SdkResult<usize> {
+        panic!("boom read_bytes_at");
+    }
+
+    fn next_row_batch_v2(
+        &self,
+        _handle: &mut (),
+    ) -> SdkResult<Option<ads_plugin_sdk::ConnectorRowBatchV2>> {
+        panic!("boom next_row_batch_v2");
+    }
+
+    fn write_object(
+        &self,
+        _host: &HostContext<'_>,
+        _req: &ads_plugin_sdk::ConnectorWriteRequest<'_>,
+        _reader: &mut ads_plugin_sdk::ConnectorWriteReader<'_>,
+        _backup_uri: &mut MutableSlice<'_>,
+    ) -> SdkResult<ads_plugin_sdk::ConnectorWriteResult> {
+        panic!("boom write_object");
+    }
+
+    fn resolve_uri_to_key(
+        &self,
+        _uri: &str,
+        _out_opaque_key: &mut MutableSlice<'_>,
+    ) -> SdkResult<()> {
+        panic!("boom resolve_uri");
+    }
+}
+
+ads_plugin_sdk::export_native_plugin!(
+    entry: panicking_v14_connector_entry_v1,
+    kind: connector,
+    plugin: PanickingV14Connector,
+    id: "test.v14.panicking.connector",
+    version: "1.4.0",
+    flags: ads_plugin_sdk::ADS_ABI_MINOR_V1_4,
+);
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    clippy::items_after_statements,
+    clippy::similar_names,
+    clippy::cast_possible_truncation
+)]
+fn connector_v1_4_ffi_trampolines_end_to_end_and_catch_unwind() {
+    use ads_plugin::native_abi::{
+        ADS_CONNECTOR_CAPABILITIES_V1_4_STRUCT_SIZE, ADS_CONNECTOR_DISCOVER_CTX_V1_4_STRUCT_SIZE,
+        ADS_CONNECTOR_OBJECT_META_V1_4_STRUCT_SIZE, ADS_CONNECTOR_OPEN_OPTS_V1_4_STRUCT_SIZE,
+        ADS_CONNECTOR_OPS_V1_4_STRUCT_SIZE, ADS_CONNECTOR_WRITE_REQ_V1_4_STRUCT_SIZE,
+        ADS_CONNECTOR_WRITE_RESULT_V1_4_STRUCT_SIZE, ADS_ERR_CANCELLED, ADS_ERR_CURSOR_INVALID,
+        ADS_ERR_PRECONDITION_FAILED, ADS_READ_PLAN_FULL, AdsConnectorCapabilitiesV1_4,
+        AdsConnectorDiscoverCtxV1_4, AdsConnectorObjectMetaV1_4, AdsConnectorOpenOptsV1_4,
+        AdsConnectorWriteReqV1_4, AdsConnectorWriteResultV1_4, AdsRecordRowV1_4,
+        validate_connector_ops_for_capabilities, validate_plugin_descriptor_v1_4,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let host = AdsHostApi::for_kind(governor_with_1mib_compute_scratch(), PluginKind::Connector);
+    let host_table = host.v1_table();
+
+    let mut desc = AdsPluginDescriptorV1::pre_populated();
+    #[allow(unsafe_code)]
+    let entry_st = unsafe { v14_connector_entry_v1(&raw const host_table, &raw mut desc) };
+    assert_eq!(entry_st, ADS_OK);
+    assert_eq!(desc.flags, ads_plugin_sdk::ADS_ABI_MINOR_V1_4);
+
+    #[allow(unsafe_code)]
+    let AdsPluginOpsV1::Connector(ops) =
+        (unsafe { validate_plugin_descriptor_v1_4(&desc, PluginKind::Connector) })
+            .expect("v1.4 connector descriptor must validate")
+    else {
+        panic!("expected connector ops");
+    };
+    assert_eq!(ops.struct_size, ADS_CONNECTOR_OPS_V1_4_STRUCT_SIZE);
+
+    let mut state = ptr::null_mut();
+    #[allow(unsafe_code)]
+    let init_st =
+        unsafe { desc.init.unwrap()(&raw const host_table, ptr::null(), 0, &raw mut state) };
+    assert_eq!(init_st, ADS_OK);
+
+    // 1. get_capabilities (also verifies F3: struct_size == 0 is accepted for pure out struct)
+    let mut caps = AdsConnectorCapabilitiesV1_4 {
+        struct_size: 0,
+        cap_flags: 0,
+        max_concurrent_opens: 0,
+        reserved: 0,
+        uri_schemes_utf8: ptr::null(),
+        uri_schemes_len: 0,
+    };
+    #[allow(unsafe_code)]
+    let caps_st = unsafe { ops.get_capabilities.unwrap()(state, &raw mut caps) };
+    assert_eq!(caps_st, ADS_OK);
+    assert_eq!(
+        caps.struct_size,
+        ADS_CONNECTOR_CAPABILITIES_V1_4_STRUCT_SIZE
+    );
+    assert_eq!(caps.max_concurrent_opens, 8);
+    #[allow(unsafe_code)]
+    let schemes = unsafe {
+        std::str::from_utf8(std::slice::from_raw_parts(
+            caps.uri_schemes_utf8.cast::<u8>(),
+            caps.uri_schemes_len,
+        ))
+        .unwrap()
+    };
+    assert_eq!(schemes, "s3;s3a");
+    validate_connector_ops_for_capabilities(&ops, caps.cap_flags)
+        .expect("vtable must satisfy all advertised cap_flags");
+
+    // 2. test_connection: buffer too small -> retry -> ok, plus cancellation
+    let mut tiny_buf = [0u8; 4];
+    let mut detail_slice = AdsMutableSliceV1 {
+        ptr: tiny_buf.as_mut_ptr(),
+        cap: tiny_buf.len(),
+        len: 0,
+    };
+    #[allow(unsafe_code)]
+    let tc_small = unsafe {
+        ops.test_connection.unwrap()(
+            state,
+            &raw const host_table,
+            ptr::null_mut(),
+            None,
+            &raw mut detail_slice,
+        )
+    };
+    assert_eq!(tc_small, ADS_ERR_BUFFER_TOO_SMALL);
+    assert!(detail_slice.len > tiny_buf.len());
+
+    let mut big_buf = vec![0u8; detail_slice.len];
+    detail_slice.ptr = big_buf.as_mut_ptr();
+    detail_slice.cap = big_buf.len();
+    detail_slice.len = 0;
+    #[allow(unsafe_code)]
+    let tc_ok = unsafe {
+        ops.test_connection.unwrap()(
+            state,
+            &raw const host_table,
+            ptr::null_mut(),
+            None,
+            &raw mut detail_slice,
+        )
+    };
+    assert_eq!(tc_ok, ADS_OK);
+    assert_eq!(
+        std::str::from_utf8(&big_buf[..detail_slice.len]).unwrap(),
+        "s3://bucket ok (region=us-east-1)"
+    );
+
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn check_flag_cancelled(ctx: *mut c_void) -> u8 {
+        let flag = unsafe { &*(ctx.cast::<AtomicBool>()) };
+        u8::from(flag.load(Ordering::SeqCst))
+    }
+
+    let cancelled_flag = Box::new(AtomicBool::new(true));
+    #[allow(unsafe_code)]
+    let tc_cancel = unsafe {
+        ops.test_connection.unwrap()(
+            state,
+            &raw const host_table,
+            (&raw const *cancelled_flag).cast_mut().cast(),
+            Some(check_flag_cancelled),
+            &raw mut detail_slice,
+        )
+    };
+    assert_eq!(tc_cancel, ADS_ERR_CANCELLED);
+
+    // 3. discover_v2
+    let mut discovered = Vec::<String>::new();
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn on_obj_cb(ctx: *mut c_void, obj: *const AdsDiscoveredObjectV1) -> i32 {
+        let vec = unsafe { &mut *(ctx.cast::<Vec<String>>()) };
+        let o = unsafe { &*obj };
+        let uri = unsafe {
+            std::str::from_utf8(std::slice::from_raw_parts(
+                o.uri_utf8.cast::<u8>(),
+                o.uri_len,
+            ))
+            .unwrap()
+        };
+        vec.push(uri.to_owned());
+        ADS_OK
+    }
+    let dctx = AdsConnectorDiscoverCtxV1_4 {
+        struct_size: ADS_CONNECTOR_DISCOVER_CTX_V1_4_STRUCT_SIZE,
+        read_plan_kind: ADS_READ_PLAN_FULL,
+        max_file_size_bytes: 0,
+        include_globs_json_utf8: ptr::null(),
+        include_globs_json_len: 0,
+        exclude_globs_json_utf8: ptr::null(),
+        exclude_globs_json_len: 0,
+    };
+    let dcb = AdsDiscoverCallbacksV1 {
+        struct_size: std::mem::size_of::<AdsDiscoverCallbacksV1>() as u32,
+        reserved: 0,
+        ctx: (&raw mut discovered).cast(),
+        on_object: Some(on_obj_cb),
+        on_skipped: None,
+        on_error: None,
+        check_cancelled: None,
+    };
+    #[allow(unsafe_code)]
+    let disc_st = unsafe {
+        ops.discover_v2.unwrap()(
+            state,
+            &raw const host_table,
+            &raw const dctx,
+            &raw const dcb,
+        )
+    };
+    assert_eq!(disc_st, ADS_OK);
+    assert_eq!(discovered, vec!["s3://bucket/report.txt"]);
+
+    // 4. open_object_v2 (invalid cursor -> ADS_ERR_CURSOR_INVALID; valid open -> handle)
+    let key = "bucket/report.txt";
+    let stale = "stale-cursor";
+    let bad_opts = AdsConnectorOpenOptsV1_4 {
+        struct_size: ADS_CONNECTOR_OPEN_OPTS_V1_4_STRUCT_SIZE,
+        mode: ConnectorOpenMode::Read as u32,
+        read_plan_kind: ADS_READ_PLAN_FULL,
+        reserved: 0,
+        fast_scan_max_rows: 0,
+        fast_scan_max_bytes: 0,
+        resume_cursor_utf8: stale.as_ptr().cast(),
+        resume_cursor_len: stale.len(),
+        cancel_ctx: ptr::null_mut(),
+        check_cancelled: None,
+    };
+    let mut handle = ptr::null_mut();
+    #[allow(unsafe_code)]
+    let stale_st = unsafe {
+        ops.open_object_v2.unwrap()(
+            state,
+            &raw const host_table,
+            key.as_ptr().cast(),
+            key.len(),
+            &raw const bad_opts,
+            &raw mut handle,
+        )
+    };
+    assert_eq!(stale_st, ADS_ERR_CURSOR_INVALID);
+    assert!(handle.is_null());
+
+    let handle_cancel = Box::new(AtomicBool::new(false));
+    let good_opts = AdsConnectorOpenOptsV1_4 {
+        struct_size: ADS_CONNECTOR_OPEN_OPTS_V1_4_STRUCT_SIZE,
+        mode: ConnectorOpenMode::Read as u32,
+        read_plan_kind: ADS_READ_PLAN_FULL,
+        reserved: 0,
+        fast_scan_max_rows: 0,
+        fast_scan_max_bytes: 0,
+        resume_cursor_utf8: ptr::null(),
+        resume_cursor_len: 0,
+        cancel_ctx: (&raw const *handle_cancel).cast_mut().cast(),
+        check_cancelled: Some(check_flag_cancelled),
+    };
+    #[allow(unsafe_code)]
+    let open_st = unsafe {
+        ops.open_object_v2.unwrap()(
+            state,
+            &raw const host_table,
+            key.as_ptr().cast(),
+            key.len(),
+            &raw const good_opts,
+            &raw mut handle,
+        )
+    };
+    assert_eq!(open_st, ADS_OK);
+    assert!(!handle.is_null());
+
+    // 5. get_object_meta (also verifies F3: struct_size == 0 is accepted for pure out struct)
+    let mut meta = AdsConnectorObjectMetaV1_4 {
+        struct_size: 0,
+        has_total_len: 0,
+        has_mtime_ns: 0,
+        supports_random_access: 0,
+        reserved: 0,
+        total_len: 0,
+        mtime_ns: 0,
+        etag_or_inode_utf8: ptr::null(),
+        etag_or_inode_len: 0,
+        content_type_utf8: ptr::null(),
+        content_type_len: 0,
+    };
+    #[allow(unsafe_code)]
+    let meta_st = unsafe { ops.get_object_meta.unwrap()(state, handle, &raw mut meta) };
+    assert_eq!(meta_st, ADS_OK);
+    assert_eq!(meta.struct_size, ADS_CONNECTOR_OBJECT_META_V1_4_STRUCT_SIZE);
+    assert_eq!(meta.has_total_len, 1);
+    assert_eq!(meta.total_len, 16);
+    assert_eq!(meta.has_mtime_ns, 1);
+    assert_eq!(meta.supports_random_access, 1);
+    #[allow(unsafe_code)]
+    let meta_etag = unsafe {
+        std::str::from_utf8(std::slice::from_raw_parts(
+            meta.etag_or_inode_utf8.cast::<u8>(),
+            meta.etag_or_inode_len,
+        ))
+        .unwrap()
+    };
+    assert_eq!(meta_etag, "\"etag-v1\"");
+
+    // 6. read_bytes (sequential)
+    let mut read_buf = [0u8; 6];
+    let mut nread = 0usize;
+    #[allow(unsafe_code)]
+    let r1 =
+        unsafe { ops.read_bytes.unwrap()(state, handle, read_buf.as_mut_ptr(), 6, &raw mut nread) };
+    assert_eq!(r1, ADS_OK);
+    assert_eq!(&read_buf[..nread], b"012345");
+
+    // 7. read_bytes_at (thread-safe concurrent &self reads on the same handle)
+    let state_addr = state as usize;
+    let handle_addr = handle as usize;
+    let read_at_fn = ops.read_bytes_at.unwrap();
+    let threads: Vec<_> = (0u64..4)
+        .map(|tid| {
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4];
+                let mut got = 0usize;
+                let off = tid * 4;
+                #[allow(unsafe_code)]
+                let st = unsafe {
+                    read_at_fn(
+                        state_addr as *mut c_void,
+                        handle_addr as *mut c_void,
+                        off,
+                        buf.as_mut_ptr(),
+                        buf.len(),
+                        &raw mut got,
+                    )
+                };
+                assert_eq!(st, ADS_OK);
+                assert_eq!(got, 4);
+                buf
+            })
+        })
+        .collect();
+    let results: Vec<[u8; 4]> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    assert_eq!(results, vec![*b"0123", *b"4567", *b"89AB", *b"CDEF"]);
+
+    // 8. next_row_batch_v2 (64-bit rows + cursor, then EOF)
+    let mut rows_ptr: *const AdsRecordRowV1_4 = ptr::null();
+    let mut row_count = 0usize;
+    let mut cursor_ptr: *const std::ffi::c_char = ptr::null();
+    let mut cursor_len = 0usize;
+    #[allow(unsafe_code)]
+    let b1 = unsafe {
+        ops.next_row_batch_v2.unwrap()(
+            state,
+            handle,
+            &raw mut rows_ptr,
+            &raw mut row_count,
+            &raw mut cursor_ptr,
+            &raw mut cursor_len,
+        )
+    };
+    assert_eq!(b1, ADS_OK);
+    assert_eq!(row_count, 1);
+    #[allow(unsafe_code)]
+    let cursor_str = unsafe {
+        std::str::from_utf8(std::slice::from_raw_parts(
+            cursor_ptr.cast::<u8>(),
+            cursor_len,
+        ))
+        .unwrap()
+    };
+    assert_eq!(cursor_str, "cursor-row-42");
+
+    #[allow(unsafe_code)]
+    let b2 = unsafe {
+        ops.next_row_batch_v2.unwrap()(
+            state,
+            handle,
+            &raw mut rows_ptr,
+            &raw mut row_count,
+            &raw mut cursor_ptr,
+            &raw mut cursor_len,
+        )
+    };
+    assert_eq!(b2, ADS_OK);
+    assert_eq!(row_count, 0);
+
+    #[allow(unsafe_code)]
+    unsafe {
+        ops.close_object.unwrap()(state, handle);
+    }
+
+    // 9. write_object: pre-mutation backup_uri_buf too small, retry, precondition failure,
+    //    and post-mutation oversized new_etag truncation (NEVER ADS_ERR_BUFFER_TOO_SMALL!).
+    struct SliceReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+    }
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn slice_read_cb(
+        ctx: *mut c_void,
+        out: *mut u8,
+        max: usize,
+        out_read: *mut usize,
+    ) -> i32 {
+        let r = unsafe { &mut *(ctx.cast::<SliceReader<'_>>()) };
+        if r.pos >= r.data.len() {
+            unsafe { *out_read = 0 };
+            return ADS_OK;
+        }
+        let n = (r.data.len() - r.pos).min(max);
+        unsafe {
+            ptr::copy_nonoverlapping(r.data.as_ptr().add(r.pos), out, n);
+            *out_read = n;
+        }
+        r.pos += n;
+        ADS_OK
+    }
+
+    let payload = b"masked-payload";
+    let mut reader = SliceReader {
+        data: payload,
+        pos: 0,
+    };
+    let backup_ext = ".bak";
+    let bad_etag = "\"wrong\"";
+    let mut write_req = AdsConnectorWriteReqV1_4 {
+        struct_size: ADS_CONNECTOR_WRITE_REQ_V1_4_STRUCT_SIZE,
+        has_expected_mtime_ns: 0,
+        has_expected_size_bytes: 0,
+        has_expected_etag: 1,
+        has_content_sha256: 0,
+        create_backup_copy: 1,
+        reserved: [0; 7],
+        total_bytes: payload.len() as u64,
+        expected_size_bytes: 0,
+        expected_mtime_ns: 0,
+        content_sha256: [0; 32],
+        opaque_key_utf8: key.as_ptr().cast(),
+        opaque_key_len: key.len(),
+        expected_etag_utf8: bad_etag.as_ptr().cast(),
+        expected_etag_len: bad_etag.len(),
+        content_type_utf8: ptr::null(),
+        content_type_len: 0,
+        backup_ext_utf8: backup_ext.as_ptr().cast(),
+        backup_ext_len: backup_ext.len(),
+        reader_ctx: (&raw mut reader).cast(),
+        read: Some(slice_read_cb),
+        check_cancelled: None,
+    };
+    let mut etag_buf = [0u8; 64];
+    let mut tiny_backup_buf = [0u8; 4];
+    let mut write_res = AdsConnectorWriteResultV1_4 {
+        struct_size: ADS_CONNECTOR_WRITE_RESULT_V1_4_STRUCT_SIZE,
+        has_new_mtime_ns: 0,
+        has_new_sha256: 0,
+        new_etag_truncated: 0,
+        reserved: 0,
+        new_size_bytes: 0,
+        new_mtime_ns: 0,
+        new_etag_buf: AdsMutableSliceV1 {
+            ptr: etag_buf.as_mut_ptr(),
+            cap: etag_buf.len(),
+            len: 0,
+        },
+        backup_uri_buf: AdsMutableSliceV1 {
+            ptr: tiny_backup_buf.as_mut_ptr(),
+            cap: tiny_backup_buf.len(),
+            len: 0,
+        },
+        new_content_sha256: [0; 32],
+    };
+
+    // 9a. Precondition failure
+    #[allow(unsafe_code)]
+    let w_precond = unsafe {
+        ops.write_object.unwrap()(
+            state,
+            &raw const host_table,
+            &raw const write_req,
+            &raw mut write_res,
+        )
+    };
+    assert_eq!(w_precond, ADS_ERR_PRECONDITION_FAILED);
+
+    // 9b. has_expected_etag == 0 ignores expected_etag_utf8; tiny backup_uri_buf fails BEFORE mutation
+    write_req.has_expected_etag = 0;
+    #[allow(unsafe_code)]
+    let w_small_backup = unsafe {
+        ops.write_object.unwrap()(
+            state,
+            &raw const host_table,
+            &raw const write_req,
+            &raw mut write_res,
+        )
+    };
+    assert_eq!(w_small_backup, ADS_ERR_BUFFER_TOO_SMALL);
+    assert_eq!(
+        write_res.backup_uri_buf.len,
+        "s3://bucket/report.txt.bak".len()
+    );
+    // Reader was not consumed (no mutation happened).
+    assert_eq!(reader.pos, 0);
+
+    // 9c. Retry with sufficient backup_uri_buf -> ADS_OK
+    let mut backup_buf = vec![0u8; write_res.backup_uri_buf.len];
+    write_res.backup_uri_buf.ptr = backup_buf.as_mut_ptr();
+    write_res.backup_uri_buf.cap = backup_buf.len();
+    #[allow(unsafe_code)]
+    let w_ok = unsafe {
+        ops.write_object.unwrap()(
+            state,
+            &raw const host_table,
+            &raw const write_req,
+            &raw mut write_res,
+        )
+    };
+    assert_eq!(w_ok, ADS_OK);
+    assert_eq!(write_res.new_size_bytes, payload.len() as u64);
+    assert_eq!(write_res.has_new_mtime_ns, 1);
+    assert_eq!(write_res.has_new_sha256, 1);
+    assert_eq!(write_res.new_etag_truncated, 0);
+    assert_eq!(
+        std::str::from_utf8(&etag_buf[..write_res.new_etag_buf.len]).unwrap(),
+        "\"etag-v2\""
+    );
+    assert_eq!(
+        std::str::from_utf8(&backup_buf[..write_res.backup_uri_buf.len]).unwrap(),
+        "s3://bucket/report.txt.bak"
+    );
+
+    // 9d. Post-mutation oversized new_etag -> truncated prefix + new_etag_truncated = 1 + ADS_OK!
+    let oversized_key = "oversized-etag";
+    reader.pos = 0;
+    write_req.opaque_key_utf8 = oversized_key.as_ptr().cast();
+    write_req.opaque_key_len = oversized_key.len();
+    write_req.create_backup_copy = 0;
+    let mut small_etag_buf = [0u8; 8];
+    write_res.new_etag_buf = AdsMutableSliceV1 {
+        ptr: small_etag_buf.as_mut_ptr(),
+        cap: small_etag_buf.len(),
+        len: 0,
+    };
+    #[allow(unsafe_code)]
+    let w_trunc = unsafe {
+        ops.write_object.unwrap()(
+            state,
+            &raw const host_table,
+            &raw const write_req,
+            &raw mut write_res,
+        )
+    };
+    assert_eq!(w_trunc, ADS_OK);
+    assert_eq!(reader.pos, payload.len());
+    assert_eq!(write_res.new_etag_truncated, 1);
+    assert_eq!(write_res.new_etag_buf.len, 8);
+    assert_eq!(&small_etag_buf, b"EEEEEEEE");
+
+    // 9e (F5): Multi-byte UTF-8 new_etag truncation respects char boundary, and cap == 0 works.
+    let mb_key = "multibyte-etag";
+    reader.pos = 0;
+    write_req.opaque_key_utf8 = mb_key.as_ptr().cast();
+    write_req.opaque_key_len = mb_key.len();
+    let mut mb_etag_buf = [0u8; 3];
+    write_res.new_etag_buf = AdsMutableSliceV1 {
+        ptr: mb_etag_buf.as_mut_ptr(),
+        cap: mb_etag_buf.len(),
+        len: 0,
+    };
+    #[allow(unsafe_code)]
+    let w_mb = unsafe {
+        ops.write_object.unwrap()(
+            state,
+            &raw const host_table,
+            &raw const write_req,
+            &raw mut write_res,
+        )
+    };
+    assert_eq!(w_mb, ADS_OK);
+    assert_eq!(reader.pos, payload.len());
+    assert_eq!(write_res.new_etag_truncated, 1);
+    assert_eq!(write_res.new_etag_buf.len, 2);
+    assert_eq!(std::str::from_utf8(&mb_etag_buf[..2]).unwrap(), "é");
+
+    reader.pos = 0;
+    write_res.new_etag_buf = AdsMutableSliceV1 {
+        ptr: ptr::null_mut(),
+        cap: 0,
+        len: 0,
+    };
+    #[allow(unsafe_code)]
+    let w_zero_cap = unsafe {
+        ops.write_object.unwrap()(
+            state,
+            &raw const host_table,
+            &raw const write_req,
+            &raw mut write_res,
+        )
+    };
+    assert_eq!(w_zero_cap, ADS_OK);
+    assert_eq!(reader.pos, payload.len());
+    assert_eq!(write_res.new_etag_truncated, 1);
+    assert_eq!(write_res.new_etag_buf.len, 0);
+
+    // 9f (F5): has_expected_etag == 0 ignores invalid non-UTF-8 expected_etag_utf8 bytes.
+    let invalid_utf8: [u8; 2] = [0xFF, 0xFE];
+    reader.pos = 0;
+    write_req.has_expected_etag = 0;
+    write_req.expected_etag_utf8 = invalid_utf8.as_ptr().cast();
+    write_req.expected_etag_len = invalid_utf8.len();
+    #[allow(unsafe_code)]
+    let w_ignored_etag = unsafe {
+        ops.write_object.unwrap()(
+            state,
+            &raw const host_table,
+            &raw const write_req,
+            &raw mut write_res,
+        )
+    };
+    assert_eq!(w_ignored_etag, ADS_OK);
+    assert_eq!(reader.pos, payload.len());
+    write_req.expected_etag_utf8 = ptr::null();
+    write_req.expected_etag_len = 0;
+
+    // 9g (F2): If plugin ignores Err from backup_uri.write_bytes(too_big) and returns Ok,
+    // backup_uri_buf.len MUST be 0 (never exposing uninitialized bytes).
+    let ignore_key = "ignore-backup-overflow";
+    write_req.opaque_key_utf8 = ignore_key.as_ptr().cast();
+    write_req.opaque_key_len = ignore_key.len();
+    let mut uninit_backup_buf = [0xCCu8; 4];
+    write_res.backup_uri_buf = AdsMutableSliceV1 {
+        ptr: uninit_backup_buf.as_mut_ptr(),
+        cap: uninit_backup_buf.len(),
+        len: 99,
+    };
+    #[allow(unsafe_code)]
+    let w_ignore_err = unsafe {
+        ops.write_object.unwrap()(
+            state,
+            &raw const host_table,
+            &raw const write_req,
+            &raw mut write_res,
+        )
+    };
+    assert_eq!(w_ignore_err, ADS_OK);
+    assert_eq!(write_res.backup_uri_buf.len, 0);
+
+    // 9h (F3): in-out out_result with struct_size == 0 is rejected.
+    write_res.struct_size = 0;
+    #[allow(unsafe_code)]
+    let w_bad_res_size = unsafe {
+        ops.write_object.unwrap()(
+            state,
+            &raw const host_table,
+            &raw const write_req,
+            &raw mut write_res,
+        )
+    };
+    assert_eq!(w_bad_res_size, ads_plugin_sdk::ADS_ERR_INVALID_STRUCT_SIZE);
+    write_res.struct_size = ADS_CONNECTOR_WRITE_RESULT_V1_4_STRUCT_SIZE;
+
+    // 9i (F4): host write reader returning out_read > max_bytes returns ADS_ERR_INVALID_ARGUMENT.
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn overread_cb(
+        _ctx: *mut c_void,
+        _out: *mut u8,
+        max: usize,
+        out_read: *mut usize,
+    ) -> i32 {
+        unsafe {
+            *out_read = max + 1;
+        }
+        ADS_OK
+    }
+    write_req.opaque_key_utf8 = key.as_ptr().cast();
+    write_req.opaque_key_len = key.len();
+    write_req.read = Some(overread_cb);
+    #[allow(unsafe_code)]
+    let w_overread = unsafe {
+        ops.write_object.unwrap()(
+            state,
+            &raw const host_table,
+            &raw const write_req,
+            &raw mut write_res,
+        )
+    };
+    assert_eq!(w_overread, ADS_ERR_INVALID_ARGUMENT);
+    write_req.read = Some(slice_read_cb);
+
+    // 9j (F1): leaked ConnectorCancelToken from open_object_v2 is revoked on close_object
+    // before the host frees cancel_ctx (no UAF, returns false even though flag was set to true).
+    {
+        let leak_flag = Box::new(AtomicBool::new(false));
+        let leak_key = "leak-cancel-token";
+        let leak_opts = AdsConnectorOpenOptsV1_4 {
+            struct_size: ADS_CONNECTOR_OPEN_OPTS_V1_4_STRUCT_SIZE,
+            mode: ConnectorOpenMode::Read as u32,
+            read_plan_kind: ADS_READ_PLAN_FULL,
+            reserved: 0,
+            fast_scan_max_rows: 0,
+            fast_scan_max_bytes: 0,
+            resume_cursor_utf8: ptr::null(),
+            resume_cursor_len: 0,
+            cancel_ctx: (&raw const *leak_flag).cast_mut().cast(),
+            check_cancelled: Some(check_flag_cancelled),
+        };
+        let mut leak_handle = ptr::null_mut();
+        #[allow(unsafe_code)]
+        let st_open = unsafe {
+            ops.open_object_v2.unwrap()(
+                state,
+                &raw const host_table,
+                leak_key.as_ptr().cast(),
+                leak_key.len(),
+                &raw const leak_opts,
+                &raw mut leak_handle,
+            )
+        };
+        assert_eq!(st_open, ADS_OK);
+        leak_flag.store(true, Ordering::SeqCst);
+        #[allow(unsafe_code)]
+        unsafe {
+            ops.close_object.unwrap()(state, leak_handle);
+        }
+        drop(leak_flag);
+    }
+    let check_leaked_key = "check-leaked-cancel";
+    write_req.opaque_key_utf8 = check_leaked_key.as_ptr().cast();
+    write_req.opaque_key_len = check_leaked_key.len();
+    #[allow(unsafe_code)]
+    let w_leaked_check = unsafe {
+        ops.write_object.unwrap()(
+            state,
+            &raw const host_table,
+            &raw const write_req,
+            &raw mut write_res,
+        )
+    };
+    assert_eq!(w_leaked_check, ADS_OK);
+
+    // 10. resolve_uri_to_key (buffer too small -> retry -> ok)
+    let uri = "s3://bucket/path/file.csv";
+    let mut small_key = [0u8; 4];
+    let mut key_slice = AdsMutableSliceV1 {
+        ptr: small_key.as_mut_ptr(),
+        cap: small_key.len(),
+        len: 0,
+    };
+    #[allow(unsafe_code)]
+    let r_small = unsafe {
+        ops.resolve_uri_to_key.unwrap()(state, uri.as_ptr().cast(), uri.len(), &raw mut key_slice)
+    };
+    assert_eq!(r_small, ADS_ERR_BUFFER_TOO_SMALL);
+    assert_eq!(key_slice.len, "bucket/path/file.csv".len());
+
+    let mut key_buf = vec![0u8; key_slice.len];
+    key_slice.ptr = key_buf.as_mut_ptr();
+    key_slice.cap = key_buf.len();
+    #[allow(unsafe_code)]
+    let r_ok = unsafe {
+        ops.resolve_uri_to_key.unwrap()(state, uri.as_ptr().cast(), uri.len(), &raw mut key_slice)
+    };
+    assert_eq!(r_ok, ADS_OK);
+    assert_eq!(
+        std::str::from_utf8(&key_buf[..key_slice.len]).unwrap(),
+        "bucket/path/file.csv"
+    );
+
+    #[allow(unsafe_code)]
+    unsafe {
+        desc.shutdown.unwrap()(state);
+    }
+
+    // 11 (F5): catch_unwind panic safety on ALL 10 v1.4 connector trampolines.
+    let mut p_desc = AdsPluginDescriptorV1::pre_populated();
+    #[allow(unsafe_code)]
+    let p_entry =
+        unsafe { panicking_v14_connector_entry_v1(&raw const host_table, &raw mut p_desc) };
+    assert_eq!(p_entry, ADS_OK);
+    #[allow(unsafe_code)]
+    let AdsPluginOpsV1::Connector(p_ops) =
+        (unsafe { validate_plugin_descriptor_v1_4(&p_desc, PluginKind::Connector) }).unwrap()
+    else {
+        panic!("expected connector ops");
+    };
+    let mut p_state = ptr::null_mut();
+    #[allow(unsafe_code)]
+    let p_init_st =
+        unsafe { p_desc.init.unwrap()(&raw const host_table, ptr::null(), 0, &raw mut p_state) };
+    assert_eq!(p_init_st, ADS_OK);
+    #[allow(unsafe_code)]
+    let p_caps_st = unsafe { p_ops.get_capabilities.unwrap()(p_state, &raw mut caps) };
+    assert_eq!(p_caps_st, ADS_ERR_INTERNAL_PANIC);
+    #[allow(unsafe_code)]
+    let p_tc_st = unsafe {
+        p_ops.test_connection.unwrap()(
+            p_state,
+            &raw const host_table,
+            ptr::null_mut(),
+            None,
+            &raw mut detail_slice,
+        )
+    };
+    assert_eq!(p_tc_st, ADS_ERR_INTERNAL_PANIC);
+    #[allow(unsafe_code)]
+    let p_disc_st = unsafe {
+        p_ops.discover_v2.unwrap()(
+            p_state,
+            &raw const host_table,
+            &raw const dctx,
+            &raw const dcb,
+        )
+    };
+    assert_eq!(p_disc_st, ADS_ERR_INTERNAL_PANIC);
+    let mut p_handle = ptr::null_mut();
+    #[allow(unsafe_code)]
+    let p_open_panic_st = unsafe {
+        p_ops.open_object_v2.unwrap()(
+            p_state,
+            &raw const host_table,
+            key.as_ptr().cast(),
+            key.len(),
+            &raw const good_opts,
+            &raw mut p_handle,
+        )
+    };
+    assert_eq!(p_open_panic_st, ADS_ERR_INTERNAL_PANIC);
+    assert!(p_handle.is_null());
+
+    // Open a valid handle on the panicking connector to test handle-bound panicking trampolines.
+    let ok_handle_key = "ok-handle";
+    #[allow(unsafe_code)]
+    let p_open_ok_st = unsafe {
+        p_ops.open_object_v2.unwrap()(
+            p_state,
+            &raw const host_table,
+            ok_handle_key.as_ptr().cast(),
+            ok_handle_key.len(),
+            &raw const good_opts,
+            &raw mut p_handle,
+        )
+    };
+    assert_eq!(p_open_ok_st, ADS_OK);
+    #[allow(unsafe_code)]
+    let p_meta_st = unsafe { p_ops.get_object_meta.unwrap()(p_state, p_handle, &raw mut meta) };
+    assert_eq!(p_meta_st, ADS_ERR_INTERNAL_PANIC);
+    #[allow(unsafe_code)]
+    let p_read_st = unsafe {
+        p_ops.read_bytes.unwrap()(p_state, p_handle, read_buf.as_mut_ptr(), 4, &raw mut nread)
+    };
+    assert_eq!(p_read_st, ADS_ERR_INTERNAL_PANIC);
+    #[allow(unsafe_code)]
+    let p_read_at_st = unsafe {
+        p_ops.read_bytes_at.unwrap()(
+            p_state,
+            p_handle,
+            0,
+            read_buf.as_mut_ptr(),
+            4,
+            &raw mut nread,
+        )
+    };
+    assert_eq!(p_read_at_st, ADS_ERR_INTERNAL_PANIC);
+    #[allow(unsafe_code)]
+    let p_batch_st = unsafe {
+        p_ops.next_row_batch_v2.unwrap()(
+            p_state,
+            p_handle,
+            &raw mut rows_ptr,
+            &raw mut row_count,
+            &raw mut cursor_ptr,
+            &raw mut cursor_len,
+        )
+    };
+    assert_eq!(p_batch_st, ADS_ERR_INTERNAL_PANIC);
+    #[allow(unsafe_code)]
+    unsafe {
+        p_ops.close_object.unwrap()(p_state, p_handle);
+    }
+    #[allow(unsafe_code)]
+    let p_write_st = unsafe {
+        p_ops.write_object.unwrap()(
+            p_state,
+            &raw const host_table,
+            &raw const write_req,
+            &raw mut write_res,
+        )
+    };
+    assert_eq!(p_write_st, ADS_ERR_INTERNAL_PANIC);
+    #[allow(unsafe_code)]
+    let p_res_st = unsafe {
+        p_ops.resolve_uri_to_key.unwrap()(
+            p_state,
+            uri.as_ptr().cast(),
+            uri.len(),
+            &raw mut key_slice,
+        )
+    };
+    assert_eq!(p_res_st, ADS_ERR_INTERNAL_PANIC);
+    #[allow(unsafe_code)]
+    unsafe {
+        p_desc.shutdown.unwrap()(p_state);
+    }
+}
