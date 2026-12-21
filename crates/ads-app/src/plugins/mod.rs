@@ -30,6 +30,9 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::error::AppError;
 
 pub(crate) use autoload::autoload_workspace_plugins;
+pub use autoload::{
+    LoadedWorkspaceEngines, autoload_workspace_engines_keyless, load_verified_engine_from_lazy,
+};
 pub use service::PluginService;
 
 pub(crate) const WASM_TARGET_TRIPLE: &str = "wasm32-wasip2";
@@ -76,6 +79,35 @@ pub enum PluginLoadWarning {
         estimated_rss_mib: u32,
         /// Effective analyzer budget ceiling in MiB (`(total_budget_bytes / 1 MiB) / 2`).
         budget_mib: u64,
+    },
+    /// An enabled `Engine` plugin was skipped because it cannot run in trusted `NativeInProcess` mode
+    /// (e.g., `Untrusted` or `isolation = "out-of-process"`).
+    UnsupportedEngineIsolation {
+        /// Plugin module ID.
+        plugin_id: String,
+    },
+    /// An enabled `Engine` plugin was skipped because its C-ABI ops table is older than v1.3
+    /// (or does not support required `get_program_info`).
+    EngineAbiTooOld {
+        /// Plugin module ID.
+        plugin_id: String,
+    },
+    /// An enabled `Engine` plugin was skipped because its estimated or compiled database footprint
+    /// exceeds the `MemoryGovernor` engine budget (`total_budget_bytes / 8`).
+    EngineSkippedMemoryBudget {
+        /// Plugin module ID.
+        plugin_id: String,
+        /// Estimated or compiled database size in MiB (rounded up for post-compile sizes).
+        estimated_db_mib: u64,
+        /// Effective engine budget ceiling in MiB (`(total_budget_bytes / 1 MiB) / 8`).
+        budget_mib: u64,
+    },
+    /// An enabled `Engine` plugin was skipped because `probe_platform()` reported `ADS_ERR_UNSUPPORTED`.
+    EnginePlatformUnsupported {
+        /// Plugin module ID.
+        plugin_id: String,
+        /// Diagnostic reason from `probe_platform()`.
+        reason: String,
     },
 }
 
@@ -125,7 +157,58 @@ impl fmt::Display for PluginLoadWarning {
                     "skipped analyzer plugin '{plugin_id}': estimated RSS {estimated_rss_mib} MiB exceeds analyzer memory budget {budget_mib} MiB"
                 )
             }
+            Self::UnsupportedEngineIsolation { plugin_id } => {
+                write!(
+                    f,
+                    "skipped engine plugin '{plugin_id}': engine plugins require trusted native in-process execution"
+                )
+            }
+            Self::EngineAbiTooOld { plugin_id } => {
+                write!(
+                    f,
+                    "skipped engine plugin '{plugin_id}': engine plugin ABI is older than required v1.3"
+                )
+            }
+            Self::EngineSkippedMemoryBudget {
+                plugin_id,
+                estimated_db_mib,
+                budget_mib,
+            } => {
+                write!(
+                    f,
+                    "skipped engine plugin '{plugin_id}': database {estimated_db_mib} MiB exceeds engine memory budget {budget_mib} MiB"
+                )
+            }
+            Self::EnginePlatformUnsupported { plugin_id, reason } => {
+                write!(
+                    f,
+                    "skipped engine plugin '{plugin_id}': platform unsupported ({reason})"
+                )
+            }
         }
+    }
+}
+
+/// Maps a compile-time [`ads_detect::CandidateCompileWarning`] to a [`PluginLoadWarning`].
+#[must_use]
+pub fn map_compile_warning(warning: &ads_detect::CandidateCompileWarning) -> PluginLoadWarning {
+    const MIB: u64 = 1024 * 1024;
+    match warning {
+        ads_detect::CandidateCompileWarning::EngineProgramInfoUnsupported { plugin_id, .. } => {
+            PluginLoadWarning::EngineAbiTooOld {
+                plugin_id: plugin_id.clone(),
+            }
+        }
+        ads_detect::CandidateCompileWarning::EngineSkippedMemoryBudget {
+            plugin_id,
+            database_bytes,
+            budget_bytes,
+            ..
+        } => PluginLoadWarning::EngineSkippedMemoryBudget {
+            plugin_id: plugin_id.clone(),
+            estimated_db_mib: database_bytes.div_ceil(MIB),
+            budget_mib: budget_bytes / MIB,
+        },
     }
 }
 
@@ -230,7 +313,9 @@ pub struct InstalledPluginInfo {
     pub diagnostic: Option<String>,
 }
 
-pub(crate) fn verify_installed_module_auto_target_lazy(
+/// Verifies an installed module directory against `trust_store`, trying the native target triple
+/// first and falling back to `wasm32-wasip2`, with lazy companion digest verification.
+pub fn verify_installed_module_auto_target_lazy(
     module_dir: &Path,
     module_id: &str,
     trust_store: &RegistryTrustStore,
@@ -363,7 +448,8 @@ pub(crate) fn read_bounded_regular_text(path: &Path, max_bytes: usize) -> Result
     })
 }
 
-pub(crate) fn host_core_version() -> Result<Version, AppError> {
+/// Returns the parsed host core semantic version (`CARGO_PKG_VERSION`).
+pub fn host_core_version() -> Result<Version, AppError> {
     Version::parse(env!("CARGO_PKG_VERSION"))
         .map_err(|err| AppError::InvalidInput(format!("invalid host core semver: {err}")))
 }
@@ -374,7 +460,8 @@ pub(crate) fn load_manifest_from_path(path: &Path) -> Result<PluginManifest, App
     Ok(PluginManifest::from_toml_str(&content, &core_version)?)
 }
 
-pub(crate) fn load_verified_manifest_from_parts(
+/// Loads and validates `manifest.toml` strictly from cryptographically verified `companion_paths`.
+pub fn load_verified_manifest_from_parts(
     module: &RegistryModuleEntry,
     companion_paths: &std::collections::BTreeMap<String, std::path::PathBuf>,
 ) -> Result<Option<PluginManifest>, AppError> {
@@ -411,7 +498,8 @@ pub(crate) fn load_verified_manifest(
     load_verified_manifest_from_parts(&verified.module, &verified.companion_paths)
 }
 
-pub(crate) fn load_verified_config_schema_from_companions(
+/// Loads and compiles `config.schema.json` (or inline manifest schema) strictly from verified companions.
+pub fn load_verified_config_schema_from_companions(
     companion_paths: &std::collections::BTreeMap<String, std::path::PathBuf>,
     manifest: Option<&PluginManifest>,
 ) -> Result<Option<ConfigSchema>, AppError> {
@@ -487,7 +575,7 @@ pub(crate) fn load_module_config_value(
 /// Validates a plugin configuration JSON object against `schema`, enforcing typed [`SecretRef`]
 /// values for all schema-marked secret fields (`x-ads-widget = "secret" | "password"`) and
 /// sanitizing any `ConfigValidationFailed` diagnostics so raw secrets never leak.
-pub(crate) fn validate_plugin_config_against_schema(
+pub fn validate_plugin_config_against_schema(
     config: &Value,
     schema: &ConfigSchema,
 ) -> Result<(), AppError> {

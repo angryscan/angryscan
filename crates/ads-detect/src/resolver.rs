@@ -399,38 +399,39 @@ impl BlockingGraph {
 }
 
 struct SccScratch {
-    visited: Vec<bool>,
-    finish_order: Vec<usize>,
+    visited_epoch: Vec<u32>,
+    disc: Vec<u32>,
+    low: Vec<u32>,
+    epoch: u32,
+    min_active_cursor: usize,
     dfs_stack: Vec<(usize, usize)>,
-    scc_id: Vec<usize>,
-    rev_stack: Vec<usize>,
-    scc_has_incoming: Vec<bool>,
+    tarjan_stack: Vec<usize>,
     deactivated_buf: Vec<usize>,
 }
 
 impl SccScratch {
     const fn new() -> Self {
         Self {
-            visited: Vec::new(),
-            finish_order: Vec::new(),
+            visited_epoch: Vec::new(),
+            disc: Vec::new(),
+            low: Vec::new(),
+            epoch: 0,
+            min_active_cursor: 0,
             dfs_stack: Vec::new(),
-            scc_id: Vec::new(),
-            rev_stack: Vec::new(),
-            scc_has_incoming: Vec::new(),
+            tarjan_stack: Vec::new(),
             deactivated_buf: Vec::new(),
         }
     }
 
     fn working_bytes(&self) -> usize {
-        self.visited
+        self.visited_epoch
             .capacity()
-            .saturating_add(self.scc_has_incoming.capacity())
-            .saturating_mul(size_of::<bool>())
+            .saturating_add(self.disc.capacity())
+            .saturating_add(self.low.capacity())
+            .saturating_mul(size_of::<u32>())
             .saturating_add(
-                self.finish_order
+                self.tarjan_stack
                     .capacity()
-                    .saturating_add(self.scc_id.capacity())
-                    .saturating_add(self.rev_stack.capacity())
                     .saturating_add(self.deactivated_buf.capacity())
                     .saturating_mul(size_of::<usize>()),
             )
@@ -441,84 +442,95 @@ impl SccScratch {
             )
     }
 
-    /// Finds the highest-priority (smallest `idx`) active candidate in any source SCC of the
-    /// blocking graph so cycle-breaking cannot eliminate downstream composites via nested spans.
+    /// Finds the highest-priority (smallest `idx`) active candidate in a source SCC of the
+    /// blocking graph via a local iterative Tarjan DFS on the transposed graph `G^T`
+    /// (`graph.in_adj`). The first SCC closed in `G^T` is guaranteed to be a sink SCC in `G^T`
+    /// (hence a source SCC in `G`), avoiding full `O(N + E)` sweeps on every cycle break.
     fn find_source_scc_winner(&mut self, graph: &BlockingGraph, active: &[bool]) -> Option<usize> {
         let n = active.len();
-        self.visited.clear();
-        self.visited.resize(n, false);
-        self.finish_order.clear();
+        while self.min_active_cursor < n && !active[self.min_active_cursor] {
+            self.min_active_cursor += 1;
+        }
+        if self.min_active_cursor >= n {
+            return None;
+        }
+        let start = self.min_active_cursor;
+
+        if self.visited_epoch.len() < n {
+            self.visited_epoch.resize(n, 0);
+            self.disc.resize(n, 0);
+            self.low.resize(n, 0);
+        }
+        if self.epoch == u32::MAX {
+            self.visited_epoch.fill(0);
+            self.epoch = 1;
+        } else {
+            self.epoch += 1;
+        }
+        let epoch = self.epoch;
+
         self.dfs_stack.clear();
+        self.tarjan_stack.clear();
 
-        for start in 0..n {
-            if !active[start] || self.visited[start] {
-                continue;
-            }
-            self.visited[start] = true;
-            self.dfs_stack.push((start, graph.out_offsets[start]));
-            while let Some((u, next_pos)) = self.dfs_stack.last_mut() {
-                let u_idx = *u;
-                let end_pos = graph.out_offsets[u_idx + 1];
-                let mut pushed = false;
-                while *next_pos < end_pos {
-                    let v = graph.out_adj[*next_pos];
-                    *next_pos += 1;
-                    if active[v] && !self.visited[v] {
-                        self.visited[v] = true;
-                        self.dfs_stack.push((v, graph.out_offsets[v]));
-                        pushed = true;
-                        break;
-                    }
-                }
-                if !pushed {
-                    self.dfs_stack.pop();
-                    self.finish_order.push(u_idx);
-                }
-            }
-        }
+        let mut timer = 0u32;
+        self.visited_epoch[start] = epoch;
+        self.disc[start] = timer;
+        self.low[start] = timer;
+        timer += 1;
+        self.tarjan_stack.push(start);
+        self.dfs_stack.push((start, graph.in_offsets[start]));
 
-        self.scc_id.clear();
-        self.scc_id.resize(n, usize::MAX);
-        let mut num_sccs = 0usize;
-        self.rev_stack.clear();
-
-        for &root in self.finish_order.iter().rev() {
-            if self.scc_id[root] != usize::MAX {
-                continue;
-            }
-            let cid = num_sccs;
-            num_sccs += 1;
-            self.scc_id[root] = cid;
-            self.rev_stack.push(root);
-            while let Some(v) = self.rev_stack.pop() {
-                for &u in &graph.in_adj[graph.in_offsets[v]..graph.in_offsets[v + 1]] {
-                    if active[u] && self.scc_id[u] == usize::MAX {
-                        self.scc_id[u] = cid;
-                        self.rev_stack.push(u);
-                    }
-                }
-            }
-        }
-
-        self.scc_has_incoming.clear();
-        self.scc_has_incoming.resize(num_sccs, false);
-        for u in 0..n {
-            if !active[u] {
-                continue;
-            }
-            let su = self.scc_id[u];
-            for &v in &graph.out_adj[graph.out_offsets[u]..graph.out_offsets[u + 1]] {
-                if !active[v] {
+        while let Some((u, next_pos)) = self.dfs_stack.last_mut() {
+            let u_idx = *u;
+            let end_pos = graph.in_offsets[u_idx + 1];
+            let mut pushed = false;
+            while *next_pos < end_pos {
+                let w = graph.in_adj[*next_pos];
+                *next_pos += 1;
+                if !active[w] {
                     continue;
                 }
-                let sv = self.scc_id[v];
-                if su != sv {
-                    self.scc_has_incoming[sv] = true;
+                if self.visited_epoch[w] != epoch {
+                    self.visited_epoch[w] = epoch;
+                    self.disc[w] = timer;
+                    self.low[w] = timer;
+                    timer += 1;
+                    self.tarjan_stack.push(w);
+                    self.dfs_stack.push((w, graph.in_offsets[w]));
+                    pushed = true;
+                    break;
+                }
+                // Before the first SCC closes, every vertex visited in this epoch is still on
+                // `tarjan_stack`, so `disc[w]` is always a valid back/cross-edge lowlink bound.
+                if self.disc[w] < self.low[u_idx] {
+                    self.low[u_idx] = self.disc[w];
+                }
+            }
+            if !pushed {
+                self.dfs_stack.pop();
+                if self.low[u_idx] == self.disc[u_idx] {
+                    let mut min_idx = u_idx;
+                    while let Some(member) = self.tarjan_stack.pop() {
+                        if member < min_idx {
+                            min_idx = member;
+                        }
+                        if member == u_idx {
+                            break;
+                        }
+                    }
+                    self.dfs_stack.clear();
+                    self.tarjan_stack.clear();
+                    return Some(min_idx);
+                }
+                if let Some(&(parent, _)) = self.dfs_stack.last()
+                    && self.low[u_idx] < self.low[parent]
+                {
+                    self.low[parent] = self.low[u_idx];
                 }
             }
         }
 
-        (0..n).find(|&idx| active[idx] && !self.scc_has_incoming[self.scc_id[idx]])
+        None
     }
 }
 
@@ -2361,5 +2373,62 @@ mod tests {
             assert_eq!(finding.start, winner.start as u64);
             assert_eq!(finding.end, winner.end as u64);
         }
+    }
+
+    #[test]
+    fn multiple_independent_source_sccs_match_reference() {
+        // Two independent 3-cycles (source SCC A at [0..20] and source SCC B at [40..60])
+        // joined into a single overlap-connected component by a low-priority downstream
+        // bridge candidate spanning [15..45]. Local Tarjan may break either source SCC first;
+        // both orders must produce exact parity with `reference_resolve_component_with_composites`.
+        let keys = ["secret.slack_token", "ru.inn.12", "card.pan"];
+        let lookup_str = |id: DetectorId| keys[id.as_usize()];
+
+        let input = vec![
+            // Source SCC A (3-cycle):
+            // C_A [0..20] (StructuralOrDictionary, conf 0.80) dominates nested N_A [2..16];
+            // N_A [2..16] (ChecksumOrCrypto, conf 0.99) beats E_A [12..24] by confidence;
+            // E_A [12..24] (ChecksumOrCrypto, conf 0.90) beats C_A [0..20] by strength/confidence.
+            cand(
+                0,
+                None,
+                ValidatorStrength::StructuralOrDictionary,
+                0,
+                20,
+                0.80,
+            ),
+            cand(1, None, ValidatorStrength::ChecksumOrCrypto, 2, 16, 0.99),
+            cand(2, None, ValidatorStrength::ChecksumOrCrypto, 12, 24, 0.90),
+            // Source SCC B (3-cycle) at [40..64], independent of SCC A.
+            cand(
+                0,
+                None,
+                ValidatorStrength::StructuralOrDictionary,
+                40,
+                60,
+                0.78,
+            ),
+            cand(1, None, ValidatorStrength::ChecksumOrCrypto, 42, 56, 0.98),
+            cand(2, None, ValidatorStrength::ChecksumOrCrypto, 52, 64, 0.88),
+            // Low-priority downstream bridge overlapping both E_A [12..24] and C_B [40..60]
+            // so SCC A and SCC B share one overlap-connected component while remaining
+            // independent source SCCs.
+            cand(2, None, ValidatorStrength::None, 20, 44, 0.50),
+        ];
+
+        let mut sorted = input.clone();
+        sorted.sort_by(|a, b| cmp_priority(a, b, &lookup_str));
+        let first_comp = sorted
+            .iter()
+            .position(|c| {
+                c.start < c.end && is_enclosing_composite(lookup_str(c.detector_id), c.strength)
+            })
+            .expect("component has composites");
+        let expected =
+            reference_resolve_component_with_composites(&sorted, first_comp, &lookup_str);
+
+        let mut accepted = Vec::new();
+        let actual = resolve_conflicts(&mut input.clone(), &mut accepted, lookup_str);
+        assert_eq!(actual, expected);
     }
 }

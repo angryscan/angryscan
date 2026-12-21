@@ -16,9 +16,10 @@ use regex_automata::{Anchored, Input, MatchErrorKind, MatchKind, PatternID};
 use crate::case_fold::{align_utf8_left, align_utf8_right};
 use crate::common::{CompiledRuleMeta, EngineScratch};
 use crate::hir::expr_to_hir;
-use crate::{EngineError, EngineTier, ScanWindowContext};
+use crate::{DenseDfaStatus, EngineError, EngineTier, ScanWindowContext};
 
-const TIER0_DENSE_DFA_LIMIT_BYTES: usize = 256 * 1024;
+/// Tier 0 immutable `dense::DFA` size limit in bytes (`256 KiB`).
+pub const TIER0_DENSE_DFA_LIMIT_BYTES: usize = 256 * 1024;
 const DETERMINIZE_LIMIT_BYTES: usize = 2 * 1024 * 1024;
 const HYBRID_FWD_CAP_BYTES: usize = 1024 * 1024;
 const HYBRID_REV_CAP_BYTES: usize = 256 * 1024;
@@ -44,6 +45,7 @@ pub(crate) struct RegexLane {
     rules: Vec<CompiledRuleMeta>,
     fwd: FwdEngine,
     rev: RevEngine,
+    dense_dfa_status: DenseDfaStatus,
 }
 
 impl RegexLane {
@@ -78,21 +80,33 @@ impl RegexLane {
                 rules: compiled_rules,
                 fwd: FwdEngine::Empty,
                 rev: RevEngine::None,
+                dense_dfa_status: DenseDfaStatus::Empty,
             });
         }
 
-        let fwd = build_fwd_engine(&hirs, HYBRID_FWD_CAP_BYTES)?;
-        let rev = if any_variable_len {
-            build_rev_engine(&hirs, HYBRID_REV_CAP_BYTES)?
+        let (fwd, fwd_status) = build_fwd_engine(&hirs, HYBRID_FWD_CAP_BYTES)?;
+        let (rev, rev_status) = if any_variable_len {
+            let (rev_engine, status) = build_rev_engine(&hirs, HYBRID_REV_CAP_BYTES)?;
+            (rev_engine, Some(status))
         } else {
-            RevEngine::None
+            (RevEngine::None, None)
         };
+        let dense_dfa_status = combine_dense_dfa_status(fwd_status, rev_status);
 
         Ok(Self {
             rules: compiled_rules,
             fwd,
             rev,
+            dense_dfa_status,
         })
+    }
+
+    pub(crate) fn rule_count(&self) -> usize {
+        self.rules.len()
+    }
+
+    pub(crate) const fn dense_dfa_status(&self) -> &DenseDfaStatus {
+        &self.dense_dfa_status
     }
 
     pub(crate) const fn has_dense_dfa(&self) -> bool {
@@ -109,6 +123,10 @@ impl RegexLane {
         usize,
         usize,
     ) {
+        if self.rules.is_empty() || matches!(self.fwd, FwdEngine::Empty) {
+            return (EngineTier::Empty, None, None, 0, 0);
+        }
+
         let needs_fwd_cache = matches!(self.fwd, FwdEngine::Hybrid(_));
         let needs_rev_cache = matches!(self.rev, RevEngine::Hybrid(_));
 
@@ -511,16 +529,72 @@ fn reset_fresh_cache(dfa: &hybrid_dfa::DFA, slot: Option<&mut hybrid_dfa::Cache>
     }
 }
 
+fn classify_dense_build_error(err: &dense::BuildError) -> DenseDfaStatus {
+    classify_dense_build_error_message(&err.to_string())
+}
+
+fn classify_dense_build_error_message(msg: &str) -> DenseDfaStatus {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("dfa exceeded size limit") || lower.contains("dfa size limit") {
+        DenseDfaStatus::ExceededSizeLimit {
+            limit_bytes: TIER0_DENSE_DFA_LIMIT_BYTES,
+        }
+    } else if lower.contains("determiniz") {
+        DenseDfaStatus::ExceededDeterminizeLimit {
+            limit_bytes: DETERMINIZE_LIMIT_BYTES,
+        }
+    } else if lower.contains("size limit") {
+        DenseDfaStatus::ExceededSizeLimit {
+            limit_bytes: TIER0_DENSE_DFA_LIMIT_BYTES,
+        }
+    } else {
+        DenseDfaStatus::BuildFailed(msg.to_owned())
+    }
+}
+
+fn combine_dense_dfa_status(
+    fwd_status: DenseDfaStatus,
+    rev_status: Option<DenseDfaStatus>,
+) -> DenseDfaStatus {
+    match (fwd_status, rev_status) {
+        (
+            DenseDfaStatus::Built {
+                used_bytes: fwd_bytes,
+                limit_bytes,
+            },
+            None,
+        ) => DenseDfaStatus::Built {
+            used_bytes: fwd_bytes,
+            limit_bytes,
+        },
+        (
+            DenseDfaStatus::Built {
+                used_bytes: fwd_bytes,
+                limit_bytes,
+            },
+            Some(DenseDfaStatus::Built {
+                used_bytes: rev_bytes,
+                ..
+            }),
+        ) => DenseDfaStatus::Built {
+            used_bytes: fwd_bytes.saturating_add(rev_bytes),
+            limit_bytes,
+        },
+        (DenseDfaStatus::Built { .. }, Some(rev_non_built)) => rev_non_built,
+        (fwd_non_built, _) => fwd_non_built,
+    }
+}
+
 fn build_fwd_engine(
     hirs: &[regex_syntax::hir::Hir],
     hybrid_cap_bytes: usize,
-) -> Result<FwdEngine, EngineError> {
+) -> Result<(FwdEngine, DenseDfaStatus), EngineError> {
     let fwd_nfa = NFA::compiler()
         .configure(NFA::config().utf8(true).which_captures(WhichCaptures::None))
         .build_many_from_hir(hirs)
         .map_err(|e| EngineError::CompileError(format!("RegexLane fwd NFA error: {e}")))?;
 
-    if let Ok(dense) = dense::DFA::builder()
+    match dense::DFA::builder()
         .configure(
             dense::DFA::config()
                 .match_kind(MatchKind::All)
@@ -530,29 +604,37 @@ fn build_fwd_engine(
         )
         .build_from_nfa(&fwd_nfa)
     {
-        Ok(FwdEngine::Dense(dense))
-    } else {
-        let hybrid = hybrid_dfa::DFA::builder()
-            .configure(
-                hybrid_dfa::DFA::config()
-                    .match_kind(MatchKind::All)
-                    .cache_capacity(hybrid_cap_bytes)
-                    .skip_cache_capacity_check(true)
-                    .minimum_cache_clear_count(Some(3))
-                    .minimum_bytes_per_state(Some(10)),
-            )
-            .build_from_nfa(fwd_nfa)
-            .map_err(|e| {
-                EngineError::CompileError(format!("RegexLane fwd hybrid DFA error: {e}"))
-            })?;
-        Ok(FwdEngine::Hybrid(hybrid))
+        Ok(dense) => {
+            let status = DenseDfaStatus::Built {
+                used_bytes: dense.memory_usage(),
+                limit_bytes: TIER0_DENSE_DFA_LIMIT_BYTES,
+            };
+            Ok((FwdEngine::Dense(dense), status))
+        }
+        Err(err) => {
+            let status = classify_dense_build_error(&err);
+            let hybrid = hybrid_dfa::DFA::builder()
+                .configure(
+                    hybrid_dfa::DFA::config()
+                        .match_kind(MatchKind::All)
+                        .cache_capacity(hybrid_cap_bytes)
+                        .skip_cache_capacity_check(true)
+                        .minimum_cache_clear_count(Some(3))
+                        .minimum_bytes_per_state(Some(10)),
+                )
+                .build_from_nfa(fwd_nfa)
+                .map_err(|e| {
+                    EngineError::CompileError(format!("RegexLane fwd hybrid DFA error: {e}"))
+                })?;
+            Ok((FwdEngine::Hybrid(hybrid), status))
+        }
     }
 }
 
 fn build_rev_engine(
     hirs: &[regex_syntax::hir::Hir],
     hybrid_cap_bytes: usize,
-) -> Result<RevEngine, EngineError> {
+) -> Result<(RevEngine, DenseDfaStatus), EngineError> {
     let rev_nfa = NFA::compiler()
         .configure(
             NFA::config()
@@ -563,7 +645,7 @@ fn build_rev_engine(
         .build_many_from_hir(hirs)
         .map_err(|e| EngineError::CompileError(format!("RegexLane rev NFA error: {e}")))?;
 
-    if let Ok(dense) = dense::DFA::builder()
+    match dense::DFA::builder()
         .configure(
             dense::DFA::config()
                 .match_kind(MatchKind::All)
@@ -574,23 +656,31 @@ fn build_rev_engine(
         )
         .build_from_nfa(&rev_nfa)
     {
-        Ok(RevEngine::Dense(dense))
-    } else {
-        let hybrid = hybrid_dfa::DFA::builder()
-            .configure(
-                hybrid_dfa::DFA::config()
-                    .match_kind(MatchKind::All)
-                    .starts_for_each_pattern(true)
-                    .cache_capacity(hybrid_cap_bytes)
-                    .skip_cache_capacity_check(true)
-                    .minimum_cache_clear_count(Some(3))
-                    .minimum_bytes_per_state(Some(10)),
-            )
-            .build_from_nfa(rev_nfa)
-            .map_err(|e| {
-                EngineError::CompileError(format!("RegexLane rev hybrid DFA error: {e}"))
-            })?;
-        Ok(RevEngine::Hybrid(hybrid))
+        Ok(dense) => {
+            let status = DenseDfaStatus::Built {
+                used_bytes: dense.memory_usage(),
+                limit_bytes: TIER0_DENSE_DFA_LIMIT_BYTES,
+            };
+            Ok((RevEngine::Dense(dense), status))
+        }
+        Err(err) => {
+            let status = classify_dense_build_error(&err);
+            let hybrid = hybrid_dfa::DFA::builder()
+                .configure(
+                    hybrid_dfa::DFA::config()
+                        .match_kind(MatchKind::All)
+                        .starts_for_each_pattern(true)
+                        .cache_capacity(hybrid_cap_bytes)
+                        .skip_cache_capacity_check(true)
+                        .minimum_cache_clear_count(Some(3))
+                        .minimum_bytes_per_state(Some(10)),
+                )
+                .build_from_nfa(rev_nfa)
+                .map_err(|e| {
+                    EngineError::CompileError(format!("RegexLane rev hybrid DFA error: {e}"))
+                })?;
+            Ok((RevEngine::Hybrid(hybrid), status))
+        }
     }
 }
 
@@ -675,6 +765,9 @@ mod tests {
             )],
             fwd: FwdEngine::Hybrid(fwd),
             rev: RevEngine::Hybrid(rev),
+            dense_dfa_status: DenseDfaStatus::ExceededSizeLimit {
+                limit_bytes: TIER0_DENSE_DFA_LIMIT_BYTES,
+            },
         };
 
         let mut text = String::with_capacity(2048);
@@ -794,6 +887,9 @@ mod tests {
             )],
             fwd: FwdEngine::Hybrid(fwd),
             rev: RevEngine::Hybrid(rev),
+            dense_dfa_status: DenseDfaStatus::ExceededSizeLimit {
+                limit_bytes: TIER0_DENSE_DFA_LIMIT_BYTES,
+            },
         };
 
         let mut text = String::with_capacity(512);
@@ -883,6 +979,9 @@ mod tests {
             )],
             fwd: FwdEngine::Hybrid(fwd),
             rev: RevEngine::None,
+            dense_dfa_status: DenseDfaStatus::ExceededSizeLimit {
+                limit_bytes: TIER0_DENSE_DFA_LIMIT_BYTES,
+            },
         };
 
         let mut noise = String::with_capacity(200);
@@ -930,5 +1029,95 @@ mod tests {
             "expected budget overrun to trigger fallback"
         );
         assert!(scratch.peak_bytes() <= budget);
+    }
+
+    #[test]
+    fn classify_dense_build_error_matches_real_regex_automata_errors() {
+        let pat = LinearPattern::parse(r"[01]{1,12}1[01]{1,12}").expect("valid");
+        let hir = expr_to_hir(pat.expr());
+        let nfa = NFA::compiler()
+            .configure(NFA::config().utf8(true).which_captures(WhichCaptures::None))
+            .build_many_from_hir(std::slice::from_ref(&hir))
+            .expect("nfa");
+
+        let size_err = dense::DFA::builder()
+            .configure(
+                dense::DFA::config()
+                    .match_kind(MatchKind::All)
+                    .start_kind(StartKind::Unanchored)
+                    .dfa_size_limit(Some(64))
+                    .determinize_size_limit(None),
+            )
+            .build_from_nfa(&nfa)
+            .expect_err("tiny dfa_size_limit must fail");
+        assert_eq!(
+            classify_dense_build_error(&size_err),
+            DenseDfaStatus::ExceededSizeLimit {
+                limit_bytes: TIER0_DENSE_DFA_LIMIT_BYTES,
+            },
+            "unexpected Display for dfa_size_limit error: {size_err}"
+        );
+
+        let det_err = dense::DFA::builder()
+            .configure(
+                dense::DFA::config()
+                    .match_kind(MatchKind::All)
+                    .start_kind(StartKind::Unanchored)
+                    .dfa_size_limit(None)
+                    .determinize_size_limit(Some(64)),
+            )
+            .build_from_nfa(&nfa)
+            .expect_err("tiny determinize_size_limit must fail");
+        assert_eq!(
+            classify_dense_build_error(&det_err),
+            DenseDfaStatus::ExceededDeterminizeLimit {
+                limit_bytes: DETERMINIZE_LIMIT_BYTES,
+            },
+            "unexpected Display for determinize_size_limit error: {det_err}"
+        );
+
+        assert_eq!(
+            classify_dense_build_error_message("unexpected dense dfa build error"),
+            DenseDfaStatus::BuildFailed(String::from("unexpected dense dfa build error"))
+        );
+    }
+
+    #[test]
+    fn combine_dense_dfa_status_prioritizes_fwd_then_rev_then_sums_built() {
+        let built_fwd = DenseDfaStatus::Built {
+            used_bytes: 1024,
+            limit_bytes: TIER0_DENSE_DFA_LIMIT_BYTES,
+        };
+        let built_rev = DenseDfaStatus::Built {
+            used_bytes: 2048,
+            limit_bytes: TIER0_DENSE_DFA_LIMIT_BYTES,
+        };
+        let size_err = DenseDfaStatus::ExceededSizeLimit {
+            limit_bytes: TIER0_DENSE_DFA_LIMIT_BYTES,
+        };
+        let det_err = DenseDfaStatus::ExceededDeterminizeLimit {
+            limit_bytes: DETERMINIZE_LIMIT_BYTES,
+        };
+
+        assert_eq!(combine_dense_dfa_status(built_fwd.clone(), None), built_fwd);
+        assert_eq!(
+            combine_dense_dfa_status(built_fwd.clone(), Some(built_rev.clone())),
+            DenseDfaStatus::Built {
+                used_bytes: 3072,
+                limit_bytes: TIER0_DENSE_DFA_LIMIT_BYTES,
+            }
+        );
+        assert_eq!(
+            combine_dense_dfa_status(built_fwd, Some(size_err.clone())),
+            size_err
+        );
+        assert_eq!(
+            combine_dense_dfa_status(size_err.clone(), Some(built_rev)),
+            size_err
+        );
+        assert_eq!(
+            combine_dense_dfa_status(det_err.clone(), Some(size_err)),
+            det_err
+        );
     }
 }

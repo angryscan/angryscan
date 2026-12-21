@@ -867,6 +867,37 @@ impl Default for AnalyzerManifestMetadata {
     }
 }
 
+/// Default declarative compiled database footprint estimate in MiB (`4`).
+pub const DEFAULT_ENGINE_ESTIMATED_DB_MIB: u32 = 4;
+
+const fn default_engine_supports_utf8() -> bool {
+    true
+}
+
+const fn default_engine_supports_som_leftmost() -> bool {
+    true
+}
+
+/// Optional `[engine]` metadata block in `manifest.toml` (strictly for `kind = "engine"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EngineManifestMetadata {
+    /// Regex engine dialect (strictly `"vectorscan"`).
+    pub dialect: String,
+    /// Whether the engine supports UTF-8 mode (default `true`).
+    #[serde(default = "default_engine_supports_utf8")]
+    pub supports_utf8: bool,
+    /// Whether the engine supports `SOM_LEFTMOST` start-of-match tracking (default `true`).
+    #[serde(default = "default_engine_supports_som_leftmost")]
+    pub supports_som_leftmost: bool,
+    /// Optional minimum CPU feature flags required by the engine binary.
+    #[serde(default)]
+    pub min_cpu_features: Vec<String>,
+    /// Declarative compiled database footprint estimate in MiB (`>= 1` when specified).
+    #[serde(default)]
+    pub estimated_db_mib: Option<u32>,
+}
+
 #[derive(Debug, Deserialize)]
 struct RawManifest {
     id: String,
@@ -884,6 +915,8 @@ struct RawManifest {
     extractor: Option<ExtractorManifestMetadata>,
     #[serde(default)]
     analyzer: Option<AnalyzerManifestMetadata>,
+    #[serde(default)]
+    engine: Option<EngineManifestMetadata>,
     #[serde(default)]
     config_schema: Option<Value>,
 }
@@ -913,6 +946,8 @@ pub struct PluginManifest {
     pub extractor: Option<ExtractorManifestMetadata>,
     /// Optional `[analyzer]` metadata block (strictly for `kind = "analyzer"`).
     pub analyzer: Option<AnalyzerManifestMetadata>,
+    /// Optional `[engine]` metadata block (strictly for `kind = "engine"`).
+    pub engine: Option<EngineManifestMetadata>,
     /// Optional embedded JSON Schema configuration descriptor.
     pub config_schema: Option<Value>,
 }
@@ -973,34 +1008,11 @@ impl PluginManifest {
         })?;
 
         if let Some(ref analyzer_meta) = raw.analyzer {
-            if raw.kind != PluginKind::Analyzer {
-                return Err(PluginError::InvalidManifest(format!(
-                    "[analyzer] section is only allowed for kind = \"analyzer\", got \"{}\"",
-                    raw.kind.as_str()
-                )));
-            }
-            if analyzer_meta.target_detectors.is_empty()
-                || analyzer_meta.target_detectors.iter().any(String::is_empty)
-            {
-                return Err(PluginError::InvalidManifest(String::from(
-                    "[analyzer].target_detectors must be a non-empty list of non-empty detector keys",
-                )));
-            }
-            if analyzer_meta.max_batch_chunks < 1 {
-                return Err(PluginError::InvalidManifest(String::from(
-                    "[analyzer].max_batch_chunks must be >= 1",
-                )));
-            }
-            if analyzer_meta.max_chunk_bytes < MIN_ANALYZER_CHUNK_BYTES {
-                return Err(PluginError::InvalidManifest(format!(
-                    "[analyzer].max_chunk_bytes must be >= {MIN_ANALYZER_CHUNK_BYTES}"
-                )));
-            }
-            if analyzer_meta.estimated_rss_mib.is_some_and(|v| v < 1) {
-                return Err(PluginError::InvalidManifest(String::from(
-                    "[analyzer].estimated_rss_mib must be >= 1",
-                )));
-            }
+            validate_analyzer_metadata(raw.kind, analyzer_meta)?;
+        }
+
+        if let Some(ref engine_meta) = raw.engine {
+            validate_engine_metadata(raw.kind, engine_meta)?;
         }
 
         if let Some(ref cfg_schema) = raw.config_schema {
@@ -1019,6 +1031,7 @@ impl PluginManifest {
             isolation: raw.isolation,
             extractor: raw.extractor,
             analyzer: raw.analyzer,
+            engine: raw.engine,
             config_schema: raw.config_schema,
         })
     }
@@ -1039,6 +1052,70 @@ impl PluginManifest {
     pub const fn pool(&self) -> PoolKind {
         self.kind.pool()
     }
+}
+
+fn validate_analyzer_metadata(
+    kind: PluginKind,
+    analyzer_meta: &AnalyzerManifestMetadata,
+) -> Result<(), PluginError> {
+    if kind != PluginKind::Analyzer {
+        return Err(PluginError::InvalidManifest(format!(
+            "[analyzer] section is only allowed for kind = \"analyzer\", got \"{}\"",
+            kind.as_str()
+        )));
+    }
+    if analyzer_meta.target_detectors.is_empty()
+        || analyzer_meta.target_detectors.iter().any(String::is_empty)
+    {
+        return Err(PluginError::InvalidManifest(String::from(
+            "[analyzer].target_detectors must be a non-empty list of non-empty detector keys",
+        )));
+    }
+    if analyzer_meta.max_batch_chunks < 1 {
+        return Err(PluginError::InvalidManifest(String::from(
+            "[analyzer].max_batch_chunks must be >= 1",
+        )));
+    }
+    if analyzer_meta.max_chunk_bytes < MIN_ANALYZER_CHUNK_BYTES {
+        return Err(PluginError::InvalidManifest(format!(
+            "[analyzer].max_chunk_bytes must be >= {MIN_ANALYZER_CHUNK_BYTES}"
+        )));
+    }
+    if analyzer_meta.estimated_rss_mib.is_some_and(|v| v < 1) {
+        return Err(PluginError::InvalidManifest(String::from(
+            "[analyzer].estimated_rss_mib must be >= 1",
+        )));
+    }
+    Ok(())
+}
+
+fn validate_engine_metadata(
+    kind: PluginKind,
+    engine_meta: &EngineManifestMetadata,
+) -> Result<(), PluginError> {
+    if kind != PluginKind::Engine {
+        return Err(PluginError::InvalidManifest(format!(
+            "[engine] section is only allowed for kind = \"engine\", got \"{}\"",
+            kind.as_str()
+        )));
+    }
+    if engine_meta.dialect != "vectorscan" {
+        return Err(PluginError::InvalidManifest(format!(
+            "[engine].dialect must be \"vectorscan\", got \"{}\"",
+            engine_meta.dialect
+        )));
+    }
+    if engine_meta.min_cpu_features.iter().any(String::is_empty) {
+        return Err(PluginError::InvalidManifest(String::from(
+            "[engine].min_cpu_features entries must be non-empty",
+        )));
+    }
+    if engine_meta.estimated_db_mib.is_some_and(|v| v < 1) {
+        return Err(PluginError::InvalidManifest(String::from(
+            "[engine].estimated_db_mib must be >= 1",
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

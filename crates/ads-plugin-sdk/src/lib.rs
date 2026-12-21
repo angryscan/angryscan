@@ -17,11 +17,14 @@ pub mod host;
 pub mod traits;
 
 pub use ads_plugin::native_abi::{
-    ADS_ABI_MINOR_V1_1, ADS_ABI_MINOR_V1_2, ADS_ABI_V1, ADS_PLUGIN_KIND_ANALYZER,
+    ADS_ABI_MINOR_V1_1, ADS_ABI_MINOR_V1_2, ADS_ABI_MINOR_V1_3, ADS_ABI_V1,
+    ADS_ENGINE_MATCH_END_ONLY, ADS_ENGINE_OPS_V1_3_STRUCT_SIZE,
+    ADS_ENGINE_PROGRAM_INFO_V1_STRUCT_SIZE, ADS_ENGINE_RULE_STATUS_END_ONLY,
+    ADS_ENGINE_RULE_STATUS_REJECTED, ADS_ENGINE_RULE_STATUS_SOM_LEFTMOST, ADS_PLUGIN_KIND_ANALYZER,
     ADS_PLUGIN_KIND_CONNECTOR, ADS_PLUGIN_KIND_ENGINE, ADS_PLUGIN_KIND_EXPORTER,
     ADS_PLUGIN_KIND_EXTRACTOR, ADS_PLUGIN_KIND_VALIDATOR, ADS_PLUGIN_MIN_V1_STRUCT_SIZE,
-    AdsAnalyzerOpsV1, AdsConnectorOpsV1, AdsEngineOpsV1, AdsExporterOpsV1, AdsExtractorOpsV1,
-    AdsHostApiV1, AdsPluginDescriptorV1, AdsValidatorOpsV1,
+    AdsAnalyzerOpsV1, AdsConnectorOpsV1, AdsEngineOpsV1, AdsEngineProgramInfoV1, AdsExporterOpsV1,
+    AdsExtractorOpsV1, AdsHostApiV1, AdsPluginDescriptorV1, AdsValidatorOpsV1,
 };
 pub use ads_types::Severity;
 pub use ads_validate::Verdict;
@@ -30,18 +33,19 @@ pub use error::{
     ADS_ERR_DETECTOR_NOT_FOUND, ADS_ERR_INTERNAL_PANIC, ADS_ERR_INVALID_ARGUMENT,
     ADS_ERR_INVALID_SIGNATURE, ADS_ERR_INVALID_STRUCT_SIZE, ADS_ERR_IO, ADS_ERR_NO_BUILTIN_PACK,
     ADS_ERR_PACK_FORMAT, ADS_ERR_PACK_TOO_LARGE, ADS_ERR_RESOURCE_LIMIT,
-    ADS_ERR_UNKNOWN_SIGNING_KEY, ADS_ERR_UNSUPPORTED_DIALECT, ADS_OK, SdkError, SdkResult,
+    ADS_ERR_UNKNOWN_SIGNING_KEY, ADS_ERR_UNSUPPORTED, ADS_ERR_UNSUPPORTED_DIALECT, ADS_OK,
+    SdkError, SdkResult,
 };
 pub use host::{HostAllocator, HostBuffer, HostContext, HostLogger, LogLevel};
 pub use traits::{
     AnalyzerPlugin, AntiBombLimits, ChildStream, ChunkInput, ConnectorOpenMode, ConnectorPlugin,
-    DiscoverCallbacks, DiscoveredObject, EngineMatch, EnginePlugin, ExportDistinct,
-    ExportDistinctV2, ExportFinding, ExportFindingV2, ExportObject, ExportObjectStatus,
-    ExportObjectV2, ExportSink, ExporterPlugin, ExtractContext, ExtractOutcome,
-    ExtractorCapabilities, ExtractorPlugin, ExtractorSink, ExtractorSource, ExtractorTierScore,
-    LocatorSegment, MutableSlice, NativePlugin, OffsetMap, OffsetRun, OwnedLocatorSegment,
-    OwnedRecordField, OwnedRecordRow, ProbeInfo, ProbeMatch, ReadPlan, RecordField, RecordFieldV2,
-    ResolvedLocatorText, SpanFinding, ValidatorPlugin,
+    DiscoverCallbacks, DiscoveredObject, EngineMatch, EnginePlugin, EngineProgramInfo,
+    EngineRuleStatus, ExportDistinct, ExportDistinctV2, ExportFinding, ExportFindingV2,
+    ExportObject, ExportObjectStatus, ExportObjectV2, ExportSink, ExporterPlugin, ExtractContext,
+    ExtractOutcome, ExtractorCapabilities, ExtractorPlugin, ExtractorSink, ExtractorSource,
+    ExtractorTierScore, LocatorSegment, MutableSlice, NativePlugin, OffsetMap, OffsetRun,
+    OwnedLocatorSegment, OwnedRecordField, OwnedRecordRow, ProbeInfo, ProbeMatch, ReadPlan,
+    RecordField, RecordFieldV2, ResolvedLocatorText, SpanFinding, ValidatorPlugin,
 };
 
 #[doc(hidden)]

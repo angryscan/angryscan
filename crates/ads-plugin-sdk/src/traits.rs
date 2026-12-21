@@ -7,10 +7,12 @@ use std::mem::MaybeUninit;
 
 use ads_plugin::native_abi::{
     ADS_CONNECTOR_OPEN_RANDOM_ACCESS, ADS_CONNECTOR_OPEN_READ, ADS_CONNECTOR_OPEN_RECORD_STREAM,
-    ADS_EXPORT_OBJECT_STATUS_AFFECTED, ADS_EXPORT_OBJECT_STATUS_CLEAN,
-    ADS_EXPORT_OBJECT_STATUS_ERRORED, ADS_EXPORT_OBJECT_STATUS_SKIPPED,
-    ADS_PROBE_MATCH_CONTAINER_SPECIALIZED, ADS_PROBE_MATCH_EXTENSION_ONLY, ADS_PROBE_MATCH_MAGIC,
-    ADS_PROBE_MATCH_NONE, ADS_SPAN_SIGNAL_BOOST_ONLY,
+    ADS_ENGINE_MATCH_END_ONLY, ADS_ENGINE_RULE_STATUS_END_ONLY, ADS_ENGINE_RULE_STATUS_REJECTED,
+    ADS_ENGINE_RULE_STATUS_SOM_LEFTMOST, ADS_EXPORT_OBJECT_STATUS_AFFECTED,
+    ADS_EXPORT_OBJECT_STATUS_CLEAN, ADS_EXPORT_OBJECT_STATUS_ERRORED,
+    ADS_EXPORT_OBJECT_STATUS_SKIPPED, ADS_PROBE_MATCH_CONTAINER_SPECIALIZED,
+    ADS_PROBE_MATCH_EXTENSION_ONLY, ADS_PROBE_MATCH_MAGIC, ADS_PROBE_MATCH_NONE,
+    ADS_SPAN_SIGNAL_BOOST_ONLY,
 };
 use ads_types::Severity;
 use ads_validate::Verdict;
@@ -111,10 +113,50 @@ pub trait AnalyzerPlugin: NativePlugin {
 pub struct EngineMatch {
     /// Zero-based index of the matched rule in the compiled rule array.
     pub rule_index: u32,
-    /// Inclusive byte start offset within the scanned window.
+    /// Match bitflags (`ADS_ENGINE_MATCH_END_ONLY`).
+    pub match_flags: u8,
+    /// Inclusive byte start offset within the scanned window (ignored when end-only).
     pub start: usize,
     /// Exclusive byte end offset within the scanned window.
     pub end: usize,
+}
+
+impl EngineMatch {
+    /// Marks this match with `ADS_ENGINE_MATCH_END_ONLY`.
+    #[must_use]
+    pub const fn with_end_only(mut self) -> Self {
+        self.match_flags |= ADS_ENGINE_MATCH_END_ONLY;
+        self
+    }
+
+    /// Returns `true` when `ADS_ENGINE_MATCH_END_ONLY` is set.
+    #[must_use]
+    pub const fn is_end_only(&self) -> bool {
+        (self.match_flags & ADS_ENGINE_MATCH_END_ONLY) != 0
+    }
+}
+
+/// Per-rule compilation status reported by [`EnginePlugin::program_info`].
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EngineRuleStatus {
+    /// Rule was rejected during compilation (`ADS_ENGINE_RULE_STATUS_REJECTED = 0`).
+    Rejected = ADS_ENGINE_RULE_STATUS_REJECTED,
+    /// Rule compiled in end-only mode without start-of-match (`ADS_ENGINE_RULE_STATUS_END_ONLY = 1`).
+    EndOnly = ADS_ENGINE_RULE_STATUS_END_ONLY,
+    /// Rule compiled with `SOM_LEFTMOST` support (`ADS_ENGINE_RULE_STATUS_SOM_LEFTMOST = 2`).
+    SomLeftmost = ADS_ENGINE_RULE_STATUS_SOM_LEFTMOST,
+}
+
+/// Compiled engine program metadata and per-rule statuses returned by [`EnginePlugin::program_info`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineProgramInfo {
+    /// Compiled database memory footprint in bytes.
+    pub database_bytes: u64,
+    /// Per-thread scratch memory footprint in bytes.
+    pub scratch_bytes: u64,
+    /// Per-rule compilation status indexed by rule index.
+    pub rule_statuses: Vec<EngineRuleStatus>,
 }
 
 /// Native linear scan engine plugin (`ADS_PLUGIN_KIND_ENGINE`).
@@ -141,6 +183,17 @@ pub trait EnginePlugin: NativePlugin {
         data: &[u8],
         out_matches: &mut Vec<EngineMatch>,
     ) -> SdkResult<()>;
+
+    /// Probes whether the current CPU/platform supports this engine.
+    fn probe_platform(&self) -> SdkResult<()> {
+        Ok(())
+    }
+
+    /// Returns compiled program metadata and per-rule compilation statuses, or `Ok(None)` if
+    /// unsupported (mapped to `ADS_ERR_UNSUPPORTED` across FFI).
+    fn program_info(&self, _prog: &Self::Program) -> SdkResult<Option<EngineProgramInfo>> {
+        Ok(None)
+    }
 }
 
 // ---------------------------------------------------------------------------

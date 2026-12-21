@@ -361,6 +361,7 @@ pub fn start_scan(
             job_id: options.job_id.clone(),
             trigger: options.trigger.clone(),
             active_analyzers: active_analyzers_store,
+            active_engines: crate::workspace::active_engine_metas_from_plan(&plan),
         },
     )?;
 
@@ -786,7 +787,11 @@ fn finalize_successful_run(
         Ok(store
             .map(ads_store::ScanStore::scan_summary)
             .or(stream_summary)
-            .unwrap_or_else(|| telemetry.snapshot().into_summary()))
+            .unwrap_or_else(|| {
+                let mut summary = telemetry.snapshot().into_summary();
+                summary.hybrid_gave_up_count = coord.hybrid_gave_up_count();
+                summary
+            }))
     } else {
         Ok(coord.finalize()?)
     }
@@ -1084,6 +1089,7 @@ mod tests {
             job_id: None,
             trigger: ads_sink::ScanTrigger::default(),
             active_analyzers: Vec::new(),
+            active_engines: Vec::new(),
         }
     }
 

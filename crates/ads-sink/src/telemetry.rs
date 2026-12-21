@@ -555,6 +555,9 @@ pub struct ScanSummary {
     pub plugin_faults: Vec<PluginFaultSummary>,
     /// Final byte-weighted progress ratio in `0.0..=1.0`.
     pub byte_progress_ratio: f64,
+    /// Total count of pure-Rust `HybridDfa` `GaveUp` fallbacks observed across workers.
+    #[serde(default)]
+    pub hybrid_gave_up_count: u64,
 }
 
 /// Merges a [`PluginFaultSummary`] into an ordered map keyed by `plugin_id`.

@@ -113,6 +113,10 @@ impl TokenLane {
         Ok(Self { rules: compiled })
     }
 
+    pub(crate) fn rule_count(&self) -> usize {
+        self.rules.len()
+    }
+
     pub(crate) fn scan(
         &self,
         scratch: &mut EngineScratch,

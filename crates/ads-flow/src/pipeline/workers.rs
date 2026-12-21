@@ -269,7 +269,7 @@ pub(crate) fn cpu_worker_loop(
     rx: crossbeam_channel::Receiver<CpuTask>,
     shared: &PipelineShared<'_>,
     cpu_threads: usize,
-) -> (u64, u64) {
+) -> (u64, u64, u64) {
     let panic_guard = WorkerPanicGuard::new(shared, "CPU");
     if matches!(shared.config.memory_profile, MemoryProfile::Quiet) {
         let _ = apply_quiet_worker_thread_hint();
@@ -281,7 +281,7 @@ pub(crate) fn cpu_worker_loop(
         Ok(counts) => counts,
         Err(err) => {
             shared.record_fatal_error(err);
-            (0, 0)
+            (0, 0, 0)
         }
     };
     panic_guard.disarm();
@@ -318,7 +318,7 @@ fn cpu_worker_inner(
     rx: &crossbeam_channel::Receiver<CpuTask>,
     shared: &PipelineShared<'_>,
     cpu_threads: usize,
-) -> Result<(u64, u64), PipelineError> {
+) -> Result<(u64, u64, u64), PipelineError> {
     let (mut scratch, _scratch_lease) =
         open_worker_scratch(&shared.plan, &shared.governor, cpu_threads)?;
     let mut writer = shared.sink.open_worker_writer(tid)?;
@@ -403,11 +403,17 @@ fn cpu_worker_inner(
         }
     }
 
+    let mut hybrid_gave_up_count = 0u64;
     if !shared.is_cancelling() {
         writer.flush()?;
+        let gave_up = scratch.hybrid_gave_up_count();
+        if gave_up > 0 {
+            shared.sink.report_hybrid_gave_up(gave_up)?;
+            hybrid_gave_up_count = gave_up;
+        }
     }
 
-    Ok((objects_processed, findings_emitted))
+    Ok((objects_processed, findings_emitted, hybrid_gave_up_count))
 }
 
 pub(crate) fn open_worker_scratch(

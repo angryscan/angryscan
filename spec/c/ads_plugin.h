@@ -29,6 +29,7 @@ enum {
     ADS_ERR_RESOURCE_LIMIT = 12,
     ADS_ERR_ABI_VERSION = 13,
     ADS_ERR_INVALID_STRUCT_SIZE = 14,
+    ADS_ERR_UNSUPPORTED = 15,
     ADS_ERR_INTERNAL_PANIC = 255
 };
 
@@ -48,7 +49,8 @@ enum {
 enum {
     ADS_ABI_V1 = 1,
     ADS_ABI_MINOR_V1_1 = 1,
-    ADS_ABI_MINOR_V1_2 = 2
+    ADS_ABI_MINOR_V1_2 = 2,
+    ADS_ABI_MINOR_V1_3 = 3
 };
 
 enum {
@@ -127,12 +129,30 @@ typedef struct ads_analyzer_ops_v1_t {
 
 #define ADS_ANALYZER_OPS_MIN_V1_STRUCT_SIZE sizeof(ads_analyzer_ops_v1_t)
 
+#define ADS_ENGINE_MATCH_END_ONLY (1u << 0)
+
 typedef struct ads_engine_match_v1_t {
     uint32_t rule_index;
-    uint32_t reserved;
-    size_t start;
+    uint8_t match_flags;    /* ADS_ENGINE_MATCH_END_ONLY; unknown bits ignored */
+    uint8_t reserved[3];    /* MUST be zeroed */
+    size_t start;           /* byte offset when SOM known; ignored when END_ONLY set */
     size_t end;
 } ads_engine_match_v1_t;
+
+#define ADS_ENGINE_RULE_STATUS_REJECTED     0u
+#define ADS_ENGINE_RULE_STATUS_END_ONLY     1u
+#define ADS_ENGINE_RULE_STATUS_SOM_LEFTMOST 2u
+
+typedef struct ads_engine_program_info_v1_t {
+    uint32_t struct_size;   /* set by host on input; plugin writes up to min(host, plugin) */
+    uint32_t compiled_rule_count;
+    uint32_t som_rule_count;
+    uint32_t end_only_rule_count;
+    uint32_t rejected_rule_count;
+    uint32_t reserved;
+    uint64_t database_bytes;
+    uint64_t scratch_bytes;
+} ads_engine_program_info_v1_t;
 
 typedef struct ads_engine_ops_v1_t {
     uint32_t struct_size;
@@ -157,9 +177,20 @@ typedef struct ads_engine_ops_v1_t {
         ads_engine_match_v1_t* out_matches,
         size_t matches_cap,
         size_t* out_match_count);
+    /* v1.3 tail */
+    ads_status_t (*probe_platform)(void* state);
+    ads_status_t (*get_program_info)(
+        void* state,
+        const void* prog,
+        ads_engine_program_info_v1_t* out_info,
+        uint8_t* out_rule_statuses,
+        size_t rule_statuses_cap,
+        size_t* out_rule_status_count);
 } ads_engine_ops_v1_t;
 
-#define ADS_ENGINE_OPS_MIN_V1_STRUCT_SIZE sizeof(ads_engine_ops_v1_t)
+#define ADS_ENGINE_OPS_MIN_V1_STRUCT_SIZE \
+    (offsetof(ads_engine_ops_v1_t, scan_window) + sizeof(((ads_engine_ops_v1_t*)0)->scan_window))
+#define ADS_ENGINE_OPS_V1_3_STRUCT_SIZE sizeof(ads_engine_ops_v1_t)
 
 enum {
     ADS_PROBE_MATCH_NONE = 0,

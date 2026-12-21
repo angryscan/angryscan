@@ -1955,6 +1955,7 @@ fn scans_lightweight_without_passphrase_and_reconciles_crashed_running() {
             job_id: None,
             trigger: ads_app::ScanTrigger::Cli,
             active_analyzers: Vec::new(),
+            active_engines: Vec::new(),
         },
         std::sync::Arc::clone(facade_ws.governor()),
     )
@@ -1980,6 +1981,7 @@ fn scans_lightweight_without_passphrase_and_reconciles_crashed_running() {
             job_id: None,
             trigger: ads_app::ScanTrigger::Cli,
             active_analyzers: Vec::new(),
+            active_engines: Vec::new(),
         },
         std::sync::Arc::clone(facade_ws.governor()),
     )
@@ -2504,6 +2506,7 @@ fn cli_reveal_and_mask_handle_mixed_file_and_postgres_scan_without_invalid_file_
             job_id: None,
             trigger: ads_app::ScanTrigger::Cli,
             active_analyzers: Vec::new(),
+            active_engines: Vec::new(),
         },
         std::sync::Arc::clone(ws.governor()),
     )
@@ -2952,6 +2955,7 @@ fn cli_reveal_multi_target_projects_ml_ledger_and_handles_unverifiable_and_fail_
                     "2222222222222222222222222222222222222222222222222222222222222222",
                 ),
             }],
+            active_engines: Vec::new(),
         },
         std::sync::Arc::clone(ws.governor()),
     )
@@ -3140,4 +3144,574 @@ fn cli_reveal_multi_target_projects_ml_ledger_and_handles_unverifiable_and_fail_
         Some("aborted_unverifiable")
     );
     assert_eq!(fs::read_to_string(&txt_path).unwrap(), line);
+}
+
+#[test]
+fn scan_no_engines_json_emits_engine_diagnostics_and_hybrid_gave_up_count() {
+    let tmp = TempDir::new().unwrap();
+    let tok_fix = build_pack_fixture(
+        tmp.path(),
+        "tok",
+        "ads.secrets",
+        TOKEN_YAML,
+        "sec.api_token",
+    );
+    let ws = setup_workspace_with_packs(tmp.path(), &[("tokens.adspack", &tok_fix)]);
+
+    let corpus = tmp.path().join("corpus");
+    write_file(&corpus.join("doc.txt"), b"api key TOK-A1B2C3D4 found\n");
+
+    let out = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "scan",
+        "--no-engines",
+        corpus.to_str().unwrap(),
+    ]);
+    assert!(
+        out.status.success(),
+        "scan --no-engines failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: Value = serde_json::from_slice(&out.stdout).expect("valid scan summary JSON");
+    assert_eq!(json["total_occurrences"].as_u64(), Some(1));
+    assert!(json["hybrid_gave_up_count"].as_u64().is_some());
+    assert!(json["engine_diagnostics"]["rust_tier"].is_string());
+    assert_eq!(json["engine_diagnostics"]["total_rules"].as_u64(), Some(1));
+    assert_eq!(
+        json["engine_diagnostics"]["active_backends"]
+            .as_array()
+            .map(Vec::len),
+        Some(0)
+    );
+}
+
+#[test]
+fn profile_show_backward_compat_and_keyless_diagnose_with_passphrase_workspace() {
+    let tmp = TempDir::new().unwrap();
+    let tok_fix = build_pack_fixture(
+        tmp.path(),
+        "tok",
+        "ads.secrets",
+        TOKEN_YAML,
+        "sec.api_token",
+    );
+    let ws = setup_workspace_with_packs(tmp.path(), &[("tokens.adspack", &tok_fix)]);
+
+    // Configure passphrase key_provider WITHOUT supplying ADS_PASSPHRASE
+    let store = WorkspaceStore::portable(&ws);
+    store
+        .save_config(&ads_config::WorkspaceConfig {
+            key_provider: ads_config::KeyProviderSetting::Passphrase { meta_path: None },
+            ..ads_config::WorkspaceConfig::default()
+        })
+        .unwrap();
+
+    // Save a profile with a UserRegexConfig
+    let profile = ads_app::ScanProfileConfig {
+        id: String::from("diag-prof"),
+        description: Some(String::from("Diagnostic profile")),
+        user_regexes: vec![ads_app::UserRegexConfig {
+            key: String::from("user.custom_ticket"),
+            pattern: String::from(r"TKT-[0-9]{6}"),
+            severity: ads_app::Severity::Medium,
+            boundary_mode: ads_config::UserSigBoundarySetting::WholeWord,
+            case_insensitive: false,
+            mask_default: ads_app::MaskConfig::default(),
+        }],
+        ..ads_app::ScanProfileConfig::default()
+    };
+    store.save_profile(&profile).unwrap();
+
+    // 1. `profile show <id> --json` WITHOUT `--diagnose` MUST return raw ScanProfileConfig
+    let raw_out = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "profile",
+        "show",
+        "diag-prof",
+    ]);
+    assert!(
+        raw_out.status.success(),
+        "profile show --json failed: {}",
+        String::from_utf8_lossy(&raw_out.stderr)
+    );
+    let raw_json: Value = serde_json::from_slice(&raw_out.stdout).expect("raw profile json");
+    assert_eq!(raw_json["id"].as_str(), Some("diag-prof"));
+    assert!(raw_json.get("scan_profile").is_some());
+    assert!(raw_json.get("engine_diagnostics").is_none());
+    assert!(raw_json.get("profile").is_none());
+
+    // 2. `profile show <id> --diagnose --no-engines --json` works keylessly (even with passphrase)
+    let diag_out = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "profile",
+        "show",
+        "diag-prof",
+        "--diagnose",
+        "--no-engines",
+    ]);
+    assert!(
+        diag_out.status.success(),
+        "profile show --diagnose failed: {}",
+        String::from_utf8_lossy(&diag_out.stderr)
+    );
+    let diag_json: Value = serde_json::from_slice(&diag_out.stdout).expect("diagnose json");
+    assert_eq!(diag_json["profile"]["id"].as_str(), Some("diag-prof"));
+    assert_eq!(
+        diag_json["engine_diagnostics"]["total_rules"].as_u64(),
+        Some(2)
+    );
+    let ur_diags = diag_json["engine_diagnostics"]["user_regex_diagnostics"]
+        .as_array()
+        .expect("user_regex_diagnostics array");
+    assert_eq!(ur_diags.len(), 1);
+    assert_eq!(ur_diags[0]["key"].as_str(), Some("user.custom_ticket"));
+    assert_eq!(
+        diag_json["plugin_warnings"].as_array().map(Vec::len),
+        Some(0)
+    );
+}
+
+#[test]
+fn pack_bench_json_multithreaded_stripe_bytes_and_peak_rss() {
+    let tmp = TempDir::new().unwrap();
+    let tok_fix = build_pack_fixture(
+        tmp.path(),
+        "tok",
+        "ads.secrets",
+        TOKEN_YAML,
+        "sec.api_token",
+    );
+    let input_path = tmp.path().join("bench_input.txt");
+    let content = "prefix TOK-A1B2C3D4 suffix\n".repeat(128);
+    let input_len = content.len() as u64;
+    write_file(&input_path, content.as_bytes());
+
+    let out = run_cli(&[
+        "pack",
+        "bench",
+        "--packs",
+        tok_fix.pack_path.to_str().unwrap(),
+        "--pubkey",
+        tok_fix.pubkey_path.to_str().unwrap(),
+        "--input",
+        input_path.to_str().unwrap(),
+        "--iterations",
+        "2",
+        "--threads",
+        "4",
+        "--stripe-bytes",
+        "262144",
+        "--no-engines",
+        "--format",
+        "json",
+    ]);
+    assert!(
+        out.status.success(),
+        "pack bench failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let json: Value = serde_json::from_slice(&out.stdout).expect("valid pack bench JSON");
+    assert_eq!(json["threads"].as_u64(), Some(4));
+    assert_eq!(json["stripe_bytes"].as_u64(), Some(262_144));
+    assert_eq!(json["aggregate_bytes"].as_u64(), Some(4 * input_len));
+    assert_eq!(json["iterations"].as_u64(), Some(2));
+    assert_eq!(json["warmup"].as_u64(), Some(1));
+    assert_eq!(json["findings"].as_u64(), Some(128));
+    assert!(json["hybrid_gave_up_count"].as_u64().is_some());
+    assert_eq!(json["engine_diagnostics"]["total_rules"].as_u64(), Some(1));
+    assert!(json["plugin_warnings"].is_array());
+    #[cfg(target_os = "linux")]
+    {
+        let rss = json["peak_rss_bytes"]
+            .as_u64()
+            .expect("peak_rss_bytes must be Some on Linux");
+        assert!(rss > 0);
+    }
+}
+
+#[test]
+fn eval_text_no_engines_summary_includes_hybrid_gave_up_count_and_engine_diagnostics() {
+    let tmp = TempDir::new().unwrap();
+    let tok_fix = build_pack_fixture(
+        tmp.path(),
+        "tok",
+        "ads.secrets",
+        TOKEN_YAML,
+        "sec.api_token",
+    );
+
+    let stdin_jsonl = "{\"doc_id\":\"d1\",\"mode\":\"text\",\"text\":\"token TOK-A1B2C3D4\"}\n";
+    let out = run_cli_with_stdin(
+        &[
+            "eval-text",
+            "--packs-dir",
+            tok_fix.pack_path.to_str().unwrap(),
+            "--pubkey",
+            tok_fix.pubkey_path.to_str().unwrap(),
+            "--no-engines",
+        ],
+        stdin_jsonl.as_bytes(),
+    );
+    assert!(
+        out.status.success(),
+        "eval-text --no-engines failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let stdout_str = String::from_utf8(out.stdout).expect("utf8 stdout");
+    let lines: Vec<&str> = stdout_str
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    assert_eq!(lines.len(), 2, "expected 1 doc line + 1 summary line");
+
+    let doc_json: Value = serde_json::from_str(lines[0]).expect("doc json");
+    assert_eq!(doc_json["doc_id"].as_str(), Some("d1"));
+    assert_eq!(
+        doc_json["balanced"]["findings"].as_array().map(Vec::len),
+        Some(1)
+    );
+
+    let summary_json: Value = serde_json::from_str(lines[1]).expect("summary json");
+    assert_eq!(summary_json["type"].as_str(), Some("summary"));
+    assert_eq!(summary_json["docs"].as_u64(), Some(1));
+    assert!(summary_json["hybrid_gave_up_count"].as_u64().is_some());
+    assert_eq!(
+        summary_json["engine_diagnostics"]["total_rules"].as_u64(),
+        Some(1)
+    );
+    assert_eq!(
+        summary_json["engine_diagnostics"]["active_backends"]
+            .as_array()
+            .map(Vec::len),
+        Some(0)
+    );
+}
+
+const CLI_ENGINE_V1_3_C: &str = r#"
+#include "ads_plugin.h"
+#include <stddef.h>
+#include <stdint.h>
+
+static ads_status_t eng_init(const ads_host_api_v1_t* h, const uint8_t* c, size_t l, void** o) {
+    (void)h; (void)c; (void)l; *o = (void*)1; return ADS_OK;
+}
+static void eng_shutdown(void* st) { (void)st; }
+static ads_status_t eng_compile(const void* st_unused, const ads_host_api_v1_t* h, const uint8_t* j, size_t l, void** o) {
+    (void)st_unused; (void)h; (void)j; (void)l; *o = (void*)1; return ADS_OK;
+}
+static ads_status_t eng_compile_v1(void* st, const ads_host_api_v1_t* h, const uint8_t* j, size_t l, void** o) {
+    return eng_compile(st, h, j, l, o);
+}
+static void eng_destroy_prog(void* st, void* p) { (void)st; (void)p; }
+static ads_status_t eng_new_scratch(void* st, const void* p, void** o) {
+    (void)st; (void)p; *o = (void*)1; return ADS_OK;
+}
+static void eng_destroy_scratch(void* st, void* s) { (void)st; (void)s; }
+static int is_alnum_upper(uint8_t c) {
+    return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+}
+static ads_status_t eng_scan(void* st, const void* p, void* s, const uint8_t* d, size_t l, ads_engine_match_v1_t* o, size_t c, size_t* n) {
+    (void)st; (void)p; (void)s;
+    size_t count = 0;
+    if (d && l >= 12) {
+        for (size_t i = 0; i + 12 <= l; ++i) {
+            if (d[i] == 'T' && d[i+1] == 'O' && d[i+2] == 'K' && d[i+3] == '-') {
+                int ok = 1;
+                for (size_t k = 4; k < 12; ++k) {
+                    if (!is_alnum_upper(d[i + k])) { ok = 0; break; }
+                }
+                if (ok) {
+                    if (count < c) {
+                        o[count].rule_index = 0;
+                        o[count].start = i;
+                        o[count].end = i + 12;
+                        o[count].match_flags = 0;
+                        o[count].reserved[0] = 0;
+                        o[count].reserved[1] = 0;
+                        o[count].reserved[2] = 0;
+                    }
+                    count++;
+                }
+            }
+        }
+    }
+    *n = count;
+    if (count > c) return ADS_ERR_BUFFER_TOO_SMALL;
+    return ADS_OK;
+}
+static ads_status_t eng_probe(void* st) { (void)st; return ADS_OK; }
+static ads_status_t eng_info(void* st, const void* p, ads_engine_program_info_v1_t* info, uint8_t* statuses, size_t cap, size_t* out_count) {
+    (void)st; (void)p;
+    info->database_bytes = 2048;
+    info->scratch_bytes = 256;
+    info->compiled_rule_count = 1;
+    info->som_rule_count = 1;
+    info->end_only_rule_count = 0;
+    info->rejected_rule_count = 0;
+    *out_count = 1;
+    if (cap < 1) return ADS_ERR_BUFFER_TOO_SMALL;
+    statuses[0] = ADS_ENGINE_RULE_STATUS_SOM_LEFTMOST;
+    return ADS_OK;
+}
+
+static const ads_engine_ops_v1_t ENG_OPS = {
+    .struct_size = ADS_ENGINE_OPS_V1_3_STRUCT_SIZE,
+    .compile_rules = eng_compile_v1,
+    .destroy_program = eng_destroy_prog,
+    .new_scratch = eng_new_scratch,
+    .destroy_scratch = eng_destroy_scratch,
+    .scan_window = eng_scan,
+    .probe_platform = eng_probe,
+    .get_program_info = eng_info,
+};
+
+ads_status_t ads_plugin_entry_v1(const ads_host_api_v1_t* host, ads_plugin_descriptor_v1_t* out_desc) {
+    (void)host;
+    out_desc->abi_version = ADS_ABI_V1;
+    out_desc->struct_size = ADS_PLUGIN_MIN_V1_STRUCT_SIZE;
+    out_desc->kind = ADS_PLUGIN_KIND_ENGINE;
+    out_desc->flags = ADS_ABI_MINOR_V1_3;
+    out_desc->id_utf8 = "ads-engine-vectorscan";
+    out_desc->version_utf8 = "1.3.0";
+    out_desc->init = eng_init;
+    out_desc->shutdown = eng_shutdown;
+    out_desc->ops = &ENG_OPS;
+    return ADS_OK;
+}
+"#;
+
+#[test]
+fn cli_loads_signed_v1_3_engine_in_profile_diagnose_eval_text_and_pack_bench() {
+    use ed25519_dalek::{Signer, SigningKey};
+    use sha2::{Digest, Sha256};
+
+    let tmp = TempDir::new().unwrap();
+    let tok_fix = build_pack_fixture(
+        tmp.path(),
+        "tok",
+        "ads.secrets",
+        TOKEN_YAML,
+        "sec.api_token",
+    );
+    let ws = setup_workspace_with_packs(tmp.path(), &[("tokens.adspack", &tok_fix)]);
+
+    // Compile minimal C11 v1.3 engine cdylib
+    let src_c = tmp.path().join("cli_engine.c");
+    let lib_name = if cfg!(target_os = "macos") {
+        "libcli_engine.dylib"
+    } else if cfg!(target_os = "windows") {
+        "cli_engine.dll"
+    } else {
+        "libcli_engine.so"
+    };
+    let so_path = tmp.path().join(lib_name);
+    fs::write(&src_c, CLI_ENGINE_V1_3_C).unwrap();
+    let spec_c_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/c");
+    let cc_out = Command::new("cc")
+        .args([
+            "-std=c11",
+            "-shared",
+            "-fPIC",
+            "-I",
+            spec_c_dir.to_str().unwrap(),
+            src_c.to_str().unwrap(),
+            "-o",
+            so_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("invoke cc");
+    assert!(
+        cc_out.status.success(),
+        "cc failed: {}",
+        String::from_utf8_lossy(&cc_out.stderr)
+    );
+    let so_bytes = fs::read(&so_path).unwrap();
+
+    // Package signed .adsbundle and install/enable in workspace
+    let sk = SigningKey::from_bytes(&[0x71u8; 32]);
+    let pk_hex = hex::encode(sk.verifying_key().to_bytes());
+    let manifest_bytes = br#"id = "ads-engine-vectorscan"
+version = "1.3.0"
+kind = "engine"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=0.1.0"
+capabilities = ["vectorscan"]
+isolation = "auto"
+
+[engine]
+dialect = "vectorscan"
+estimated_db_mib = 4
+"#;
+    let index_json = serde_json::to_vec(&serde_json::json!({
+        "schema_version": 1,
+        "generated_at": "2026-04-01T00:00:00Z",
+        "modules": [{
+            "id": "ads-engine-vectorscan",
+            "version": "1.3.0",
+            "kind": "engine",
+            "abi": "native-c-abi",
+            "target_triple": ads_plugin_runtime::current_native_target_triple(),
+            "filename": lib_name,
+            "sha256_hex": hex::encode(Sha256::digest(&so_bytes)),
+            "size_bytes": so_bytes.len(),
+            "requires_core": ">=0.1.0",
+            "companions": [{
+                "filename": "engine.manifest.toml",
+                "sha256_hex": hex::encode(Sha256::digest(manifest_bytes)),
+                "size_bytes": manifest_bytes.len(),
+                "install_relpath": "manifest.toml"
+            }]
+        }]
+    }))
+    .unwrap();
+    let sig = sk.sign(&index_json);
+    let mut tar_builder = tar::Builder::new(Vec::new());
+    for (entry_path, data) in [
+        ("index.json", index_json.as_slice()),
+        ("index.sig", sig.to_bytes().as_slice()),
+        (&format!("artifacts/{lib_name}"), so_bytes.as_slice()),
+        ("artifacts/engine.manifest.toml", manifest_bytes.as_slice()),
+    ] {
+        let mut hdr = tar::Header::new_gnu();
+        hdr.set_size(data.len() as u64);
+        hdr.set_mode(0o644);
+        hdr.set_cksum();
+        tar_builder
+            .append_data(&mut hdr, entry_path, Cursor::new(data))
+            .unwrap();
+    }
+    let bundle_path = tmp.path().join("engine.adsbundle");
+    fs::write(&bundle_path, tar_builder.into_inner().unwrap()).unwrap();
+
+    let store = WorkspaceStore::portable(&ws);
+    let svc = ads_app::PluginService::new(&store);
+    svc.install_bundle(&bundle_path, std::slice::from_ref(&pk_hex), true)
+        .unwrap();
+    svc.enable("ads-engine-vectorscan").unwrap();
+
+    // Configure passphrase mode WITHOUT setting ADS_PASSPHRASE
+    store
+        .save_config(&ads_config::WorkspaceConfig {
+            key_provider: ads_config::KeyProviderSetting::Passphrase { meta_path: None },
+            ..ads_config::WorkspaceConfig::default()
+        })
+        .unwrap();
+    store
+        .save_profile(&ads_app::ScanProfileConfig {
+            id: String::from("eng-prof"),
+            ..ads_app::ScanProfileConfig::default()
+        })
+        .unwrap();
+
+    // 1. `profile show --diagnose --json` (WITHOUT --no-engines, WITHOUT passphrase)
+    let diag_out = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "profile",
+        "show",
+        "eng-prof",
+        "--diagnose",
+    ]);
+    assert!(
+        diag_out.status.success(),
+        "profile show --diagnose with engine failed: {}",
+        String::from_utf8_lossy(&diag_out.stderr)
+    );
+    let diag_json: Value = serde_json::from_slice(&diag_out.stdout).unwrap();
+    let backends = diag_json["engine_diagnostics"]["active_backends"]
+        .as_array()
+        .expect("active_backends array");
+    assert_eq!(backends.len(), 1);
+    assert_eq!(backends[0]["backend_id"].as_str(), Some("vectorscan"));
+    assert_eq!(backends[0]["claimed_rule_count"].as_u64(), Some(1));
+    assert_eq!(backends[0]["som_rule_count"].as_u64(), Some(1));
+    assert_eq!(
+        diag_json["plugin_warnings"].as_array().map(Vec::len),
+        Some(0)
+    );
+
+    let module_dir = ws.join("plugins/modules/ads-engine-vectorscan");
+
+    // 2. `eval-text --plugin-dir ... --plugin-pubkey ... --no-analyzers`
+    let eval_out = run_cli_with_stdin(
+        &[
+            "eval-text",
+            "--packs-dir",
+            tok_fix.pack_path.to_str().unwrap(),
+            "--pubkey",
+            tok_fix.pubkey_path.to_str().unwrap(),
+            "--plugin-dir",
+            module_dir.to_str().unwrap(),
+            "--plugin-pubkey",
+            &pk_hex,
+            "--no-analyzers",
+        ],
+        b"{\"doc_id\":\"e1\",\"mode\":\"text\",\"text\":\"key TOK-A1B2C3D4 ok\"}\n",
+    );
+    assert!(
+        eval_out.status.success(),
+        "eval-text with engine failed: {}",
+        String::from_utf8_lossy(&eval_out.stderr)
+    );
+    let eval_stdout = String::from_utf8(eval_out.stdout).unwrap();
+    let eval_lines: Vec<&str> = eval_stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    assert_eq!(eval_lines.len(), 2);
+    let eval_doc: Value = serde_json::from_str(eval_lines[0]).unwrap();
+    assert_eq!(
+        eval_doc["balanced"]["findings"].as_array().map(Vec::len),
+        Some(1)
+    );
+    let eval_summary: Value = serde_json::from_str(eval_lines[1]).unwrap();
+    assert_eq!(
+        eval_summary["engine_diagnostics"]["active_backends"][0]["backend_id"].as_str(),
+        Some("vectorscan")
+    );
+
+    // 3. `pack bench --plugin-dir ... --plugin-pubkey ... --threads 2 --format json`
+    let bench_input = tmp.path().join("eng_bench.txt");
+    write_file(&bench_input, b"one TOK-A1B2C3D4 two TOK-Z9Y8X7W6\n");
+    let bench_out = run_cli(&[
+        "pack",
+        "bench",
+        "--packs",
+        tok_fix.pack_path.to_str().unwrap(),
+        "--pubkey",
+        tok_fix.pubkey_path.to_str().unwrap(),
+        "--input",
+        bench_input.to_str().unwrap(),
+        "--plugin-dir",
+        module_dir.to_str().unwrap(),
+        "--plugin-pubkey",
+        &pk_hex,
+        "--iterations",
+        "2",
+        "--threads",
+        "2",
+        "--format",
+        "json",
+    ]);
+    assert!(
+        bench_out.status.success(),
+        "pack bench with engine failed: {}",
+        String::from_utf8_lossy(&bench_out.stderr)
+    );
+    let bench_json: Value = serde_json::from_slice(&bench_out.stdout).unwrap();
+    assert_eq!(bench_json["findings"].as_u64(), Some(2));
+    assert_eq!(
+        bench_json["engine_diagnostics"]["active_backends"][0]["backend_id"].as_str(),
+        Some("vectorscan")
+    );
 }

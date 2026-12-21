@@ -1378,5 +1378,5 @@ fn analyzer_autoload_respects_memory_budget_disable_analyzers_lazy_4mib_and_pref
     })
     .expect("open with disable_analyzers");
     assert!(ws_no_analyzers.analyzer_backends().is_empty());
-    assert_eq!(ws_no_analyzers.plugin_warnings(), &[]);
+    assert_eq!(ws_no_analyzers.plugin_warnings(), Vec::new());
 }

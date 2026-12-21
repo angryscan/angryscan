@@ -371,6 +371,16 @@ impl AnchorLane {
         })
     }
 
+    pub(crate) fn rule_count(&self) -> usize {
+        self.prefix_rules.len()
+            + self.literal_set_rules.len()
+            + self.user_sigs.len()
+            + self.kv_rules.len()
+            + self.dp_rules.len()
+            + self.aw_rules.len()
+            + self.cell_only_rules.len()
+    }
+
     pub(crate) fn scan(
         &self,
         scratch: &mut EngineScratch,

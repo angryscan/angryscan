@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ads_pack::Detector;
 use ads_validate::DictionaryProvider;
+use serde::{Deserialize, Serialize};
 
 use anchor_lane::AnchorLane;
 pub use case_fold::{
@@ -27,6 +28,7 @@ pub use common::EngineScratch;
 use common::validate_budget;
 pub use hir::expr_to_hir;
 use regex_lane::RegexLane;
+pub use regex_lane::TIER0_DENSE_DFA_LIMIT_BYTES;
 use token_lane::TokenLane;
 
 /// Minimum allowed non-zero scratch buffer budget in bytes (`4 KiB`).
@@ -38,14 +40,57 @@ pub const DEFAULT_SCRATCH_MAX_BYTES: usize = 4 * 1024 * 1024;
 static NEXT_PLAN_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Active execution tier selected for a worker's [`EngineScratch`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EngineTier {
+    /// No rules routed to `RegexLane`.
+    Empty,
     /// Tier 0: immutable `dense::DFA` (`<= 256 KiB`) in `EngineProgram` (`0 B` lazy cache).
     DenseDfa,
     /// Tier 1: RE2-style `hybrid::dfa::DFA` with bounded lazy caches in `EngineScratch`.
     HybridDfa,
     /// Tier 2: compact `0 B` lazy-cache fallback using `dense::DFA` (if built) or `PatternScratch`.
     CompactFallback,
+}
+
+/// Compilation outcome of Tier 0 `dense::DFA` promotion for `RegexLane`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DenseDfaStatus {
+    /// No rules routed to `RegexLane`.
+    Empty,
+    /// Required dense DFA(s) compiled within `limit_bytes`.
+    Built {
+        /// Combined memory usage in bytes of compiled dense DFA(s).
+        used_bytes: usize,
+        /// Configured Tier 0 dense DFA size limit in bytes.
+        limit_bytes: usize,
+    },
+    /// Dense DFA compilation exceeded the configured DFA size limit and fell back to hybrid DFA.
+    ExceededSizeLimit {
+        /// Configured DFA size limit in bytes.
+        limit_bytes: usize,
+    },
+    /// Dense DFA determinization exceeded the configured determinization limit and fell back to hybrid DFA.
+    ExceededDeterminizeLimit {
+        /// Configured determinization size limit in bytes.
+        limit_bytes: usize,
+    },
+    /// Dense DFA compilation failed for another reason and fell back to hybrid DFA.
+    BuildFailed(String),
+}
+
+/// Pure-Rust engine compilation and tier diagnostics snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RustEngineDiagnostics {
+    /// Active execution tier selected for the requested scratch budget.
+    pub tier: EngineTier,
+    /// Combined dense DFA compilation status for `RegexLane`.
+    pub dense_dfa_status: DenseDfaStatus,
+    /// Number of rules routed to `RegexLane`.
+    pub regex_lane_rule_count: usize,
+    /// Number of rules routed to `AnchorLane`.
+    pub anchor_lane_rule_count: usize,
+    /// Number of rules routed to `TokenLane`.
+    pub token_lane_rule_count: usize,
 }
 
 /// Errors produced during engine compilation, scratch allocation, and scanning.
@@ -225,6 +270,24 @@ impl EngineProgram {
     #[must_use]
     pub const fn has_dense_dfa(&self) -> bool {
         self.regex_lane.has_dense_dfa()
+    }
+
+    /// Returns pure-Rust engine compilation diagnostics and selected execution tier for `scratch_budget_bytes`.
+    #[must_use]
+    pub fn diagnostics(&self, scratch_budget_bytes: usize) -> RustEngineDiagnostics {
+        let effective_budget = if scratch_budget_bytes == 0 {
+            DEFAULT_SCRATCH_MAX_BYTES
+        } else {
+            scratch_budget_bytes
+        };
+        let (tier, _, _, _, _) = self.regex_lane.allocate_scratch_caches(effective_budget);
+        RustEngineDiagnostics {
+            tier,
+            dense_dfa_status: self.regex_lane.dense_dfa_status().clone(),
+            regex_lane_rule_count: self.regex_lane.rule_count(),
+            anchor_lane_rule_count: self.anchor_lane.rule_count(),
+            token_lane_rule_count: self.token_lane.rule_count(),
+        }
     }
 
     /// Scans `ctx` in a single pass across all active lanes and returns deduplicated candidate spans.

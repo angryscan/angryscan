@@ -466,6 +466,10 @@ fn run_synchronous(
         Err(err) => return Err(err.into()),
     }
     writer.flush()?;
+    let hybrid_gave_up_count = scratch.hybrid_gave_up_count();
+    if hybrid_gave_up_count > 0 {
+        shared.sink.report_hybrid_gave_up(hybrid_gave_up_count)?;
+    }
 
     let lifecycle_state = if paused {
         let state = ScanLifecycleState::Paused {
@@ -485,6 +489,7 @@ fn run_synchronous(
         objects_processed,
         findings_emitted,
         lifecycle_state,
+        hybrid_gave_up_count,
     })
 }
 
@@ -568,6 +573,7 @@ fn run_multithreaded(
 
     let mut total_objects = 0u64;
     let mut total_findings = 0u64;
+    let mut total_hybrid_gave_up = 0u64;
 
     let discover_res = std::thread::scope(|scope| {
         let mut cpu_handles = Vec::with_capacity(cpu_threads);
@@ -615,9 +621,10 @@ fn run_multithreaded(
 
         for handle in cpu_handles {
             match handle.join() {
-                Ok((objs, finds)) => {
+                Ok((objs, finds, gave_up)) => {
                     total_objects = total_objects.saturating_add(objs);
                     total_findings = total_findings.saturating_add(finds);
+                    total_hybrid_gave_up = total_hybrid_gave_up.saturating_add(gave_up);
                 }
                 Err(_) => {
                     shared.record_fatal_error(PipelineError::WorkerPanicked(String::from(
@@ -644,7 +651,12 @@ fn run_multithreaded(
     }
 
     let lifecycle_state = if paused {
-        finalize_paused_multithreaded(shared, &mut total_objects, &mut total_findings)?
+        finalize_paused_multithreaded(
+            shared,
+            &mut total_objects,
+            &mut total_findings,
+            &mut total_hybrid_gave_up,
+        )?
     } else {
         ScanLifecycleState::Completed
     };
@@ -656,6 +668,7 @@ fn run_multithreaded(
         objects_processed: total_objects,
         findings_emitted: total_findings,
         lifecycle_state,
+        hybrid_gave_up_count: total_hybrid_gave_up,
     })
 }
 
@@ -663,6 +676,7 @@ fn finalize_paused_multithreaded(
     shared: &PipelineShared<'_>,
     total_objects: &mut u64,
     total_findings: &mut u64,
+    total_hybrid_gave_up: &mut u64,
 ) -> Result<ScanLifecycleState, PipelineError> {
     let unfinished = shared.active_stripes.drain_unfinished();
     if !unfinished.is_empty() {
@@ -681,10 +695,389 @@ fn finalize_paused_multithreaded(
             *total_findings = total_findings.saturating_add(finds);
         }
         drain_writer.flush()?;
+        if let Some((ref sc, _)) = drain_scratch {
+            let gave_up = sc.hybrid_gave_up_count();
+            if gave_up > 0 {
+                shared.sink.report_hybrid_gave_up(gave_up)?;
+                *total_hybrid_gave_up = total_hybrid_gave_up.saturating_add(gave_up);
+            }
+        }
     }
     let lifecycle_state = ScanLifecycleState::Paused {
         epoch: shared.active_epoch,
     };
     shared.sink.record_state_transition(lifecycle_state)?;
     Ok(lifecycle_state)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Mutex;
+
+    use ads_detect::StreamCandidate;
+    use ads_extract::RandomAccessSource;
+    use ads_mask::{MaskConfig, MaskStrategy};
+    use ads_mem::{MemoryPlan, MemoryProfile, PoolCapacities};
+    use ads_pack::{
+        ADSPACK_MAGIC, Pack, PackLoadLimits, RecognizerSpec, ScoringConfig, TrustStore,
+        compute_pack_key_id,
+    };
+    use ads_pattern::{BoundaryRule, BoundarySpec};
+    use ads_sink::{
+        FindingBatch, ScanProgressSnapshot, ScanSummary, SinkError, WorkerResultWriter,
+    };
+    use ads_types::{DetectorId, Normalizer, PluginFaultSummary, Severity};
+    use ads_validate::{InMemoryDictionaryProvider, ValidatorSpec, ValidatorStrength};
+    use ciborium::cbor;
+    use ed25519_dalek::{Signer, SigningKey};
+    use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+
+    use super::*;
+    use crate::pipeline::striping::StripedObjectState;
+    use crate::source::DiscoveredObject;
+
+    struct MemRandomAccess(Vec<u8>);
+
+    impl RandomAccessSource for MemRandomAccess {
+        fn len(&self) -> u64 {
+            u64::try_from(self.0.len()).unwrap_or(u64::MAX)
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            let start = usize::try_from(offset)
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "offset"))?;
+            if start >= self.0.len() {
+                return Ok(0);
+            }
+            let avail = self.0.len() - start;
+            let n = avail.min(buf.len());
+            buf[..n].copy_from_slice(&self.0[start..start + n]);
+            Ok(n)
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum DrainSinkEvent {
+        HybridGaveUp(u64),
+        StateTransition(ScanLifecycleState),
+    }
+
+    struct NoopWriter;
+    impl WorkerResultWriter for NoopWriter {
+        fn try_emit_batch(&mut self, _batch: FindingBatch) -> Result<(), SinkError> {
+            Ok(())
+        }
+        fn emit_batch(&mut self, _batch: FindingBatch) -> Result<(), SinkError> {
+            Ok(())
+        }
+        fn flush(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    struct RecordingDrainSink {
+        telemetry: Arc<TelemetryTracker>,
+        events: Mutex<Vec<DrainSinkEvent>>,
+    }
+
+    impl ResultSink for RecordingDrainSink {
+        fn open_worker_writer(
+            &self,
+            _worker_id: usize,
+        ) -> Result<Box<dyn WorkerResultWriter>, SinkError> {
+            Ok(Box::new(NoopWriter))
+        }
+        fn report_plugin_fault(&self, _fault: PluginFaultSummary) -> Result<(), SinkError> {
+            Ok(())
+        }
+        fn progress_snapshot(&self) -> ScanProgressSnapshot {
+            self.telemetry.snapshot()
+        }
+        fn finalize(&self) -> Result<ScanSummary, SinkError> {
+            Ok(ScanSummary::default())
+        }
+        fn close(&self) {}
+        fn record_state_transition(&self, state: ScanLifecycleState) -> Result<(), SinkError> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(DrainSinkEvent::StateTransition(state));
+            Ok(())
+        }
+        fn report_hybrid_gave_up(&self, delta: u64) -> Result<(), SinkError> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(DrainSinkEvent::HybridGaveUp(delta));
+            Ok(())
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn build_drain_stress_plan() -> Arc<DetectionPlan> {
+        let sk = SigningKey::from_bytes(&[14u8; 32]);
+        let dicts = InMemoryDictionaryProvider::new();
+        let scoring = ScoringConfig {
+            prior: 0.0,
+            report_threshold: 0.5,
+            pattern_llr: 2.0,
+            field_weights: BTreeMap::new(),
+            context_weights: BTreeMap::new(),
+            left_ctx: 0,
+            right_ctx: 0,
+            full_cell_llr: 0.0,
+            field_token_weights: BTreeMap::new(),
+            peer_detector_weights: BTreeMap::new(),
+            high_recall_threshold: None,
+            external_llr_weight: 1.0,
+        };
+        let mask_val = ciborium::Value::serialized(&MaskConfig {
+            strategy: MaskStrategy::PreserveFormat,
+            keep_first: 2,
+            keep_last: 2,
+            mask_char: '*',
+        })
+        .unwrap();
+        let normalizer = ciborium::Value::serialized(&Normalizer::Raw).unwrap();
+        let validators = ciborium::Value::serialized(&Vec::<ValidatorSpec>::new()).unwrap();
+        let recognizer = ciborium::Value::serialized(&RecognizerSpec::Regex).unwrap();
+        let scoring_val = ciborium::Value::serialized(&scoring).unwrap();
+
+        let mut owned_keys = Vec::with_capacity(66);
+        let mut owned_pats = Vec::with_capacity(66);
+        for i in 0..64 {
+            owned_keys.push(format!("stress.rule.{i:02}"));
+            if i == 0 {
+                owned_pats.push(String::from(r"[ab]{1,18}a[ab]{1,18}Z"));
+            } else {
+                owned_pats.push(format!(r"R{i:02}[A-Z]{{4}}[0-9]{{4}}"));
+            }
+        }
+        owned_keys.push(String::from("stress.dense.overlap"));
+        owned_pats.push(String::from(r"\d{2,4}"));
+        owned_keys.push(String::from("stress.card"));
+        owned_pats.push(String::from(r"\d{4} \d{4} \d{4} \d{4}"));
+
+        let mut detectors = Vec::with_capacity(66);
+        for i in 0..owned_keys.len() {
+            let boundary = if i == 65 {
+                BoundaryRule::symmetric(BoundarySpec::Digit)
+            } else {
+                BoundaryRule::default()
+            };
+            detectors.push(
+                cbor!({
+                    "key" => owned_keys[i].as_str(),
+                    "version" => "1.0.0",
+                    "severity" => "medium",
+                    "category" => "stress",
+                    "jurisdiction" => "global",
+                    "pattern" => owned_pats[i].as_str(),
+                    "capabilities_required" => [],
+                    "boundary" => ciborium::Value::serialized(&boundary).unwrap(),
+                    "normalizer" => normalizer.clone(),
+                    "normalizer_version" => 1u64,
+                    "validators" => validators.clone(),
+                    "recognizer" => recognizer.clone(),
+                    "scoring" => scoring_val.clone(),
+                    "mask_default" => mask_val.clone(),
+                })
+                .unwrap(),
+            );
+        }
+
+        let payload = cbor!({
+            "pack_id" => "ads.stress.drain",
+            "pack_version" => "1.0.0",
+            "min_engine_abi" => 1u64,
+            "detectors" => detectors,
+            "dictionaries" => ciborium::Value::serialized(&dicts).unwrap(),
+            "locales" => ciborium::Value::serialized(&BTreeMap::<String, String>::new()).unwrap()
+        })
+        .unwrap();
+        let mut cbor_bytes = Vec::new();
+        ciborium::into_writer(&payload, &mut cbor_bytes).unwrap();
+        let compressed = compress_to_vec(cbor_bytes.as_slice(), CompressionLevel::Fastest);
+
+        let vk = sk.verifying_key();
+        let key_id = compute_pack_key_id(vk.as_bytes());
+        let mut header = Vec::with_capacity(64);
+        header.extend_from_slice(ADSPACK_MAGIC);
+        header.extend_from_slice(&64u32.to_le_bytes());
+        header.extend_from_slice(&0u32.to_le_bytes());
+        header.extend_from_slice(&key_id);
+        header.extend_from_slice(&(cbor_bytes.len() as u64).to_le_bytes());
+        header.extend_from_slice(&(compressed.len() as u64).to_le_bytes());
+
+        let mut sign_input = Vec::with_capacity(header.len() + compressed.len());
+        sign_input.extend_from_slice(&header);
+        sign_input.extend_from_slice(&compressed);
+        let sig = sk.sign(&sign_input);
+
+        let mut pack_bytes = Vec::with_capacity(sign_input.len() + 64);
+        pack_bytes.extend_from_slice(&header);
+        pack_bytes.extend_from_slice(&sig.to_bytes());
+        pack_bytes.extend_from_slice(&compressed);
+
+        let mut trust = TrustStore::empty();
+        trust.add_pubkey(vk.as_bytes()).unwrap();
+        let pack =
+            Arc::new(Pack::from_bytes(&pack_bytes, &trust, &PackLoadLimits::default()).unwrap());
+        Arc::new(DetectionPlan::from_pack(pack, &BTreeSet::new()).unwrap())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn finalize_paused_multithreaded_reports_drain_scratch_hybrid_gave_up_before_paused() {
+        let plan = build_drain_stress_plan();
+        let caps = PoolCapacities {
+            compute_scratch: 4 * 1024 * 1024,
+            chunk_slab_arena: 8 * 1024 * 1024,
+            container_state: 4 * 1024 * 1024,
+            findings_stream: 8 * 1024 * 1024,
+        };
+        let total = caps.compute_scratch
+            + caps.chunk_slab_arena
+            + caps.container_state
+            + caps.findings_stream;
+        let governor = Arc::new(MemoryGovernor::from_plan(MemoryPlan {
+            profile: MemoryProfile::Balanced,
+            host_ram_bytes: total.max(64 * 1024 * 1024),
+            cgroup_v2_max_bytes: None,
+            effective_ceiling_bytes: total.max(64 * 1024 * 1024),
+            total_budget_bytes: total,
+            pools: caps,
+            container_admission_slots: 2,
+            io_threads: 1,
+            cpu_threads: 2,
+        }));
+        let telemetry = Arc::new(TelemetryTracker::new());
+        let sink = Arc::new(RecordingDrainSink {
+            telemetry: Arc::clone(&telemetry),
+            events: Mutex::new(Vec::new()),
+        });
+        let config = PipelineConfig {
+            io_threads: 1,
+            cpu_threads: 2,
+            stripe_size_bytes: 256 * 1024,
+            stripe_split_threshold_bytes: 256 * 1024,
+            context_store_policy: ContextStorePolicy::SanitizedAllFindings { radius_chars: 256 },
+            ..PipelineConfig::default()
+        };
+        let shared = PipelineShared::new(
+            &config,
+            Arc::clone(&plan),
+            Arc::new(ExtractorRegistry::with_builtin_extractors()),
+            Arc::clone(&governor),
+            Arc::clone(&sink) as Arc<dyn ResultSink>,
+            Arc::clone(&telemetry),
+            Arc::new(AtomicBool::new(false)),
+            false,
+        );
+
+        // Build 512 KiB of binary thrash so 80 boundary candidates span ~160 KiB of context scans
+        // in `drain_scratch`, reliably triggering `HybridDfa GaveUp`.
+        let mut thrash = String::with_capacity(512 * 1024);
+        let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+        for idx in 0..500_000 {
+            rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            thrash.push(if (rng >> 63) == 1 { 'a' } else { 'b' });
+            if idx > 0 && idx % 1_000 == 0 {
+                thrash.push('Z');
+            }
+        }
+        let raw_bytes = thrash.into_bytes();
+        let total_len = u64::try_from(raw_bytes.len()).unwrap();
+        let source: Arc<dyn RandomAccessSource> = Arc::new(MemRandomAccess(raw_bytes.clone()));
+        let obj = DiscoveredObject {
+            uri: String::from("file:///drain_thrash.txt"),
+            source_id: String::from("test"),
+            file_name: Some(String::from("drain_thrash.txt")),
+            extension: Some(String::from("txt")),
+            mime_hint: None,
+            total_bytes: total_len,
+            source_fingerprint: None,
+            opaque_key: String::from("drain_thrash.txt"),
+        };
+        let slot_guard = shared
+            .active_stripes
+            .acquire_slot(&shared)
+            .expect("acquire slot");
+        let state = StripedObjectState::new(
+            1,
+            obj,
+            source,
+            total_len,
+            0,
+            256 * 1024,
+            Arc::clone(&telemetry),
+            slot_guard,
+            None,
+            None,
+        );
+
+        let mut candidates = Vec::new();
+        for idx in 0..80u64 {
+            let start = 2_000 + idx * 2_000;
+            let end = start + 10;
+            let raw = String::from_utf8(
+                raw_bytes[usize::try_from(start).unwrap()..usize::try_from(end).unwrap()].to_vec(),
+            )
+            .unwrap();
+            candidates.push((
+                StreamCandidate {
+                    detector_id: DetectorId(0),
+                    severity: Severity::Medium,
+                    field_index: None,
+                    flags: ads_types::FindingFlags::EMPTY,
+                    validator_strength: ValidatorStrength::None,
+                    start,
+                    end,
+                    confidence: 1.0,
+                    confidence_bp: 10_000,
+                },
+                raw,
+            ));
+        }
+        state.seed_paused_boundary_for_test(256 * 1024, candidates);
+        shared.active_stripes.register(state);
+
+        let mut total_objects = 0u64;
+        let mut total_findings = 0u64;
+        let mut total_hybrid_gave_up = 0u64;
+        let lifecycle = finalize_paused_multithreaded(
+            &shared,
+            &mut total_objects,
+            &mut total_findings,
+            &mut total_hybrid_gave_up,
+        )
+        .expect("finalize_paused_multithreaded");
+
+        assert_eq!(lifecycle, ScanLifecycleState::Paused { epoch: 0 });
+        assert!(
+            total_hybrid_gave_up > 0,
+            "expected drain_scratch in finalize_paused_multithreaded to trigger HybridDfa GaveUp"
+        );
+        assert!(total_findings > 0);
+
+        let events = sink.events.lock().unwrap().clone();
+        let paused_idx = events
+            .iter()
+            .position(|e| {
+                *e == DrainSinkEvent::StateTransition(ScanLifecycleState::Paused { epoch: 0 })
+            })
+            .expect("must record Paused transition");
+        let mut recorded_sum = 0u64;
+        for (idx, event) in events.iter().enumerate() {
+            if let DrainSinkEvent::HybridGaveUp(delta) = *event {
+                assert!(
+                    idx < paused_idx,
+                    "drain_scratch report_hybrid_gave_up({delta}) at idx {idx} must precede Paused at idx {paused_idx}"
+                );
+                recorded_sum = recorded_sum.saturating_add(delta);
+            }
+        }
+        assert_eq!(recorded_sum, total_hybrid_gave_up);
+    }
 }

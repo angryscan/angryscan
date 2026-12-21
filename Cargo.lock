@@ -177,6 +177,7 @@ dependencies = [
  "regex-automata",
  "regex-syntax",
  "semver",
+ "serde",
 ]
 
 [[package]]

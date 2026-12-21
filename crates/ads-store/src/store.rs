@@ -172,7 +172,8 @@ fn export_lazy_resume_state(wal_path: &Path, wal_valid_len: u64, meta: &ScanMeta
             | WalRecord::PluginFault { .. }
             | WalRecord::StateTransition { .. }
             | WalRecord::RemediationEvent { .. }
-            | WalRecord::ObjectDiscarded { .. } => {}
+            | WalRecord::ObjectDiscarded { .. }
+            | WalRecord::EngineMetrics { .. } => {}
         }
         Ok(())
     });
@@ -342,6 +343,7 @@ impl ScanStore {
             job_id: config.job_id,
             trigger: config.trigger,
             active_analyzers: config.active_analyzers,
+            active_engines: config.active_engines,
         };
         ScanMeta::write_atomic(&scan_dir, &meta)?;
 
@@ -1499,6 +1501,7 @@ impl ResultSink for ScanStore {
             total_occurrences: counts.total_occurrences,
             plugin_faults: runtime.plugin_faults.values().cloned().collect(),
             byte_progress_ratio: snapshot.byte_progress_ratio,
+            hybrid_gave_up_count: runtime.hybrid_gave_up_count,
         })
     }
 
@@ -1605,6 +1608,24 @@ impl ResultSink for ScanStore {
     fn record_state_transition(&self, state: ScanLifecycleState) -> Result<(), SinkError> {
         self.record_state_transition_at(state, now_unix_ns())
     }
+
+    fn report_hybrid_gave_up(&self, delta: u64) -> Result<(), SinkError> {
+        let wal_mutex = self.inner.ensure_writable()?;
+        if delta == 0 {
+            return Ok(());
+        }
+        let mut runtime = self
+            .inner
+            .runtime
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut wal = wal_mutex.lock().unwrap_or_else(PoisonError::into_inner);
+        wal.append(&WalRecord::EngineMetrics {
+            hybrid_gave_up_delta: delta,
+        })?;
+        runtime.hybrid_gave_up_count = runtime.hybrid_gave_up_count.saturating_add(delta);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1639,6 +1660,7 @@ mod tests {
             job_id: None,
             trigger: ads_sink::ScanTrigger::default(),
             active_analyzers: Vec::new(),
+            active_engines: Vec::new(),
         };
         let store = ScanStore::create(dir.path(), cfg, governor).unwrap();
         let scan_dir = store.scan_dir().to_path_buf();

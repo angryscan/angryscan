@@ -70,6 +70,25 @@ pub struct ActiveAnalyzerMeta {
     pub companion_digest_sha256: String,
 }
 
+/// Metadata describing an active external `Engine` plugin recorded in `meta.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveEngineMeta {
+    /// Canonical plugin identifier (e.g. `"org.angryscan.vectorscan"`).
+    pub plugin_id: String,
+    /// Semantic version of the engine plugin.
+    pub version: String,
+    /// Backend engine identifier (e.g. `"vectorscan-5.4.11"`).
+    pub backend_id: String,
+    /// Total number of rules claimed by this engine plugin.
+    pub rules_claimed: u32,
+    /// Number of claimed rules using start-of-match (`SOM`) mode.
+    pub som_rules: u32,
+    /// Number of claimed rules using end-only mode.
+    pub end_only_rules: u32,
+    /// Number of rules that fell back to the built-in Rust engine.
+    pub fallback_rules: u32,
+}
+
 /// Top-level scan metadata persisted atomically in `scans/<scan_ulid>/meta.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanMeta {
@@ -120,6 +139,9 @@ pub struct ScanMeta {
     /// Active external `Analyzer` plugins that participated in this scan.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_analyzers: Vec<ActiveAnalyzerMeta>,
+    /// Active external `Engine` plugins that participated in this scan.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_engines: Vec<ActiveEngineMeta>,
 }
 
 /// Configuration for creating a new [`crate::ScanStore`].
@@ -155,6 +177,8 @@ pub struct ScanStoreConfig {
     pub trigger: ScanTrigger,
     /// Active external `Analyzer` plugins that participated in this scan.
     pub active_analyzers: Vec<ActiveAnalyzerMeta>,
+    /// Active external `Engine` plugins that participated in this scan.
+    pub active_engines: Vec<ActiveEngineMeta>,
 }
 
 impl Default for ScanStoreConfig {
@@ -175,6 +199,7 @@ impl Default for ScanStoreConfig {
             job_id: None,
             trigger: ScanTrigger::default(),
             active_analyzers: Vec::new(),
+            active_engines: Vec::new(),
         }
     }
 }

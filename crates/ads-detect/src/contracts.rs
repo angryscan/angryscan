@@ -2,9 +2,13 @@
 
 use std::any::Any;
 use std::collections::BTreeSet;
+use std::fmt;
 use std::sync::Arc;
 
-pub use ads_engine_rust::{CandidateSpan, ScanWindowContext, UserSigBoundary};
+pub use ads_engine_rust::{
+    CandidateSpan, DenseDfaStatus, EngineTier, RustEngineDiagnostics, ScanWindowContext,
+    UserSigBoundary,
+};
 use ads_mask::MaskConfig;
 use ads_pack::{OverlayDiagnostic, Pack, PackSourceKind, ResolvedDetector};
 use ads_pattern::{BoundaryRule, BoundarySpec, LinearPattern, PatternError};
@@ -12,7 +16,7 @@ use ads_types::{
     DetectorId, FindingFlags, Normalizer, PluginFaultSummary, Severity, StreamOverlapWindow,
 };
 use ads_validate::{CustomValidator, ValidatorStrength};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::{DetectError, ScratchBudget};
 use crate::resolver::StreamCandidate;
@@ -159,6 +163,177 @@ pub trait CandidateScratch: Send {
     }
 }
 
+/// Typed warning emitted when an external [`CandidateBackend`] skips compilation
+/// or falls back to the pure-Rust engine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub enum CandidateCompileWarning {
+    /// External backend database exceeded the configured memory budget and was skipped.
+    EngineSkippedMemoryBudget {
+        /// Canonical backend identifier (e.g. `"vectorscan"`).
+        backend_id: String,
+        /// Plugin identifier from [`BackendEngineMeta`].
+        plugin_id: String,
+        /// Semantic version string from [`BackendEngineMeta`].
+        version: String,
+        /// Compiled database size in bytes.
+        database_bytes: u64,
+        /// Configured memory budget in bytes.
+        budget_bytes: u64,
+    },
+    /// External backend does not support required program-info inspection and was skipped.
+    EngineProgramInfoUnsupported {
+        /// Canonical backend identifier.
+        backend_id: String,
+        /// Plugin identifier from [`BackendEngineMeta`].
+        plugin_id: String,
+        /// Semantic version string from [`BackendEngineMeta`].
+        version: String,
+    },
+}
+
+impl fmt::Display for CandidateCompileWarning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const MIB: u64 = 1024 * 1024;
+        match self {
+            Self::EngineSkippedMemoryBudget {
+                backend_id,
+                plugin_id,
+                version,
+                database_bytes,
+                budget_bytes,
+            } => {
+                let db_mib = database_bytes.div_ceil(MIB);
+                let budget_mib = budget_bytes.div_ceil(MIB);
+                write!(
+                    f,
+                    "backend '{backend_id}' (plugin '{plugin_id}' v{version}) skipped: database {db_mib} MiB exceeds memory budget {budget_mib} MiB; falling back to pure-Rust engine"
+                )
+            }
+            Self::EngineProgramInfoUnsupported {
+                backend_id,
+                plugin_id,
+                version,
+            } => write!(
+                f,
+                "backend '{backend_id}' (plugin '{plugin_id}' v{version}) skipped: program info unsupported; falling back to pure-Rust engine"
+            ),
+        }
+    }
+}
+
+/// Canonical identity metadata for an external [`CandidateBackend`] engine plugin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendEngineMeta {
+    /// Canonical plugin identifier (e.g. `"ads-engine-vectorscan"`).
+    pub plugin_id: String,
+    /// Semantic version string of the engine plugin.
+    pub version: String,
+}
+
+/// Execution placement of a compiled rule across pure-Rust lanes and external backends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RuleEnginePlacement {
+    /// Routed to pure-Rust `AnchorLane` via required literal prefixes.
+    AnchorLanePrefix,
+    /// Routed to pure-Rust `TokenLane` (dictionary / token recognizer).
+    TokenLane,
+    /// Routed to pure-Rust `RegexLane` Tier 0 immutable `dense::DFA`.
+    RustDenseDfa,
+    /// Routed to pure-Rust `RegexLane` Tier 1 `hybrid::dfa::DFA`.
+    RustHybridDfa,
+    /// Routed to pure-Rust `RegexLane` Tier 2 `CompactFallback`.
+    RustCompactFallback,
+    /// Executed by an external backend in exact start-of-match (SOM) mode.
+    ExternalEngineSom,
+    /// Executed by an external backend in SOM mode with inner left-boundary verification.
+    ExternalEngineSomInnerCheck,
+    /// Executed by an external backend in end-only mode with reverse NFA start resolution.
+    ExternalEngineEndOnly,
+    /// Claimed by an external backend but rejected back to the pure-Rust engine.
+    RustFallbackFromBackend,
+}
+
+/// Diagnostic summary for a single dynamic [`UserRegexRule`] compiled into a [`crate::DetectionPlan`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserRuleDiagnostic {
+    /// Canonical detector key of the user regex rule.
+    pub key: String,
+    /// Source pattern length in UTF-8 bytes.
+    pub pattern_bytes: usize,
+    /// Upper bound on matched byte length computed by `ads-pattern`.
+    pub max_match_bytes: usize,
+    /// Effective execution placement of this rule.
+    pub placement: RuleEnginePlacement,
+    /// `true` iff this rule is executed in pure-Rust `RegexLane` and `dense_dfa_status` is not `Built`.
+    pub triggers_dense_dfa_fallback: bool,
+}
+
+/// Compilation and runtime diagnostics for an active external [`CandidateBackend`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendDiagnostics {
+    /// Canonical backend identifier.
+    pub backend_id: String,
+    /// Compiled database memory footprint in bytes.
+    pub database_bytes: u64,
+    /// Estimated per-worker scratch memory footprint in bytes.
+    pub scratch_bytes: u64,
+    /// Total rules originally claimed by this backend before per-rule rejection.
+    pub claimed_rule_count: usize,
+    /// Claimed rules compiled in SOM (or SOM inner-check) mode.
+    pub som_rule_count: usize,
+    /// Claimed rules compiled in end-only mode.
+    pub end_only_rule_count: usize,
+    /// Claimed rules rejected back to the pure-Rust engine (`rejected_indices.len()`).
+    pub fallback_rule_count: usize,
+    /// `true` when this backend is running in a compact memory-saving fallback mode.
+    pub compact_fallback_active: bool,
+}
+
+/// Complete compilation and tier diagnostics snapshot for a [`crate::DetectionPlan`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectionPlanDiagnostics {
+    /// Active pure-Rust `RegexLane` execution tier for the requested [`ScratchBudget`].
+    pub rust_tier: EngineTier,
+    /// Compilation status of Tier 0 immutable `dense::DFA` in pure-Rust `RegexLane`.
+    pub dense_dfa_status: DenseDfaStatus,
+    /// Number of rules routed to pure-Rust `RegexLane`.
+    pub regex_lane_rule_count: usize,
+    /// Number of rules routed to pure-Rust `AnchorLane`.
+    pub anchor_lane_rule_count: usize,
+    /// Number of rules routed to pure-Rust `TokenLane`.
+    pub token_lane_rule_count: usize,
+    /// Diagnostics for each active external backend attached to this plan.
+    pub active_backends: Vec<BackendDiagnostics>,
+    /// Total active detectors in this plan (pack + user signatures + user regexes).
+    pub total_rules: usize,
+    /// Per-rule diagnostics for all dynamic [`UserRegexRule`]s in this plan.
+    pub user_regex_diagnostics: Vec<UserRuleDiagnostic>,
+    /// Total number of rules rejected by external backends back to pure-Rust (including skipped backends).
+    pub estimated_rust_fallback_rules: usize,
+    /// Human-readable compilation and tier fallback warnings.
+    pub warnings: Vec<String>,
+}
+
+/// Result of compiling claimed rules in [`CandidateBackend::compile_with_fallback`].
+pub struct CandidateCompileOutput {
+    /// Compiled program, or `None` if the backend declined all claimed rules and fell back.
+    pub program: Option<Box<dyn CandidateProgram>>,
+    /// Zero-based indices into the `rules` slice rejected by this backend for pure-Rust fallback.
+    pub rejected_indices: Vec<usize>,
+    /// Structured compilation warnings recorded during compilation.
+    pub warnings: Vec<CandidateCompileWarning>,
+}
+
+impl fmt::Debug for CandidateCompileOutput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CandidateCompileOutput")
+            .field("has_program", &self.program.is_some())
+            .field("rejected_indices", &self.rejected_indices)
+            .field("warnings", &self.warnings)
+            .finish()
+    }
+}
+
 /// Compiled, immutable, thread-safe linear candidate matcher program (`Send + Sync`).
 pub trait CandidateProgram: Send + Sync {
     /// Allocates a per-worker mutable [`CandidateScratch`] constrained by `budget`.
@@ -176,6 +351,16 @@ pub trait CandidateProgram: Send + Sync {
         ctx: &ScanWindowContext<'_>,
         out: &mut Vec<CandidateSpan>,
     ) -> Result<(), DetectError>;
+
+    /// Returns optional backend-specific compilation and scratch diagnostics for `budget`.
+    fn program_diagnostics(&self, _budget: ScratchBudget) -> Option<BackendDiagnostics> {
+        None
+    }
+
+    /// Returns optional per-rule execution placement for `rule_index` in the claimed `rules` slice.
+    fn rule_placement(&self, _rule_index: usize) -> Option<RuleEnginePlacement> {
+        None
+    }
 }
 
 /// Pluggable synchronous linear candidate detection backend (`Send + Sync`, `0 tokio`, `0 rayon`, `0 JIT`).
@@ -194,6 +379,25 @@ pub trait CandidateBackend: Send + Sync {
         &self,
         rules: &[CandidateRule<'_>],
     ) -> Result<Box<dyn CandidateProgram>, DetectError>;
+
+    /// Compiles claimed `rules`, optionally rejecting individual rules or declining the entire
+    /// batch (`program: None`) so the coordinator falls back to `RustCandidateBackend`.
+    fn compile_with_fallback(
+        &self,
+        rules: &[CandidateRule<'_>],
+    ) -> Result<CandidateCompileOutput, DetectError> {
+        let program = self.compile(rules)?;
+        Ok(CandidateCompileOutput {
+            program: Some(program),
+            rejected_indices: Vec::new(),
+            warnings: Vec::new(),
+        })
+    }
+
+    /// Returns optional plugin identity metadata for this backend.
+    fn engine_meta(&self) -> Option<BackendEngineMeta> {
+        None
+    }
 }
 
 /// External span-level signal emitted by an [`AnalyzerBackend`] (e.g., NER or ML analyzer).

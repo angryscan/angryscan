@@ -82,6 +82,9 @@
     "analyzer": {
       "$ref": "#/$defs/analyzerMetadata"
     },
+    "engine": {
+      "$ref": "#/$defs/engineMetadata"
+    },
     "config_schema": {
       "$ref": "#/$defs/uiConfigSchema"
     }
@@ -112,6 +115,18 @@
         "properties": {
           "kind": {
             "const": "analyzer"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["engine"]
+      },
+      "then": {
+        "properties": {
+          "kind": {
+            "const": "engine"
           }
         }
       }
@@ -223,6 +238,39 @@
         "ort_abi_version": {
           "type": "string",
           "minLength": 1
+        }
+      }
+    },
+    "engineMetadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "dialect"
+      ],
+      "properties": {
+        "dialect": {
+          "type": "string",
+          "enum": ["vectorscan"]
+        },
+        "supports_utf8": {
+          "type": "boolean",
+          "default": true
+        },
+        "supports_som_leftmost": {
+          "type": "boolean",
+          "default": true
+        },
+        "min_cpu_features": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "estimated_db_mib": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
         }
       }
     },

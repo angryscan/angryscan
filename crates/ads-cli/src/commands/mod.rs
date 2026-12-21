@@ -9,6 +9,7 @@ pub mod job;
 pub mod mask;
 pub mod pack;
 pub mod plugin;
+pub(crate) mod plugin_loader;
 pub mod profile;
 pub mod reveal;
 pub mod scan;

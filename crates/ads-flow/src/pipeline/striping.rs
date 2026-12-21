@@ -469,6 +469,27 @@ impl Drop for StripedObjectState {
 }
 
 impl StripedObjectState {
+    #[cfg(test)]
+    pub(crate) fn seed_paused_boundary_for_test(
+        &self,
+        flushed_watermark_byte: u64,
+        candidates: Vec<(StreamCandidate, String)>,
+    ) {
+        // Simulate stripe 0 already claimed & flushed while stripe 1+ remain unclaimed.
+        self.next_stripe.store(1, Ordering::Release);
+        self.remaining_stripes
+            .store(self.total_stripes.saturating_sub(1), Ordering::Release);
+        let mut merge = self
+            .boundary_merge
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _ = merge.record_flushed_stripe(0, flushed_watermark_byte, 0);
+        for (cand, raw) in candidates {
+            merge.raw_slices.insert((cand.start, cand.end), raw);
+            merge.boundary_candidates.push(cand);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         object_id: u64,

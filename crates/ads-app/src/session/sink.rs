@@ -33,6 +33,7 @@ pub(super) struct StoreCreateParams {
     pub(super) job_id: Option<String>,
     pub(super) trigger: ScanTrigger,
     pub(super) active_analyzers: Vec<ads_store::ActiveAnalyzerMeta>,
+    pub(super) active_engines: Vec<ads_store::ActiveEngineMeta>,
 }
 
 pub(super) type BuiltSinks = (
@@ -133,6 +134,7 @@ fn create_scan_store(
         job_id: params.job_id,
         trigger: params.trigger,
         active_analyzers: params.active_analyzers,
+        active_engines: params.active_engines,
     };
     let store = ads_store::ScanStore::create_with_telemetry(
         workspace.paths().data_dir(),
@@ -183,6 +185,7 @@ pub(super) struct CoordinatedSink {
     telemetry: Arc<TelemetryTracker>,
     checkpoint_written: AtomicBool,
     stream_stats: Option<Arc<StreamStats>>,
+    hybrid_gave_up_count: AtomicU64,
 }
 
 impl CoordinatedSink {
@@ -198,7 +201,12 @@ impl CoordinatedSink {
             telemetry,
             checkpoint_written: AtomicBool::new(false),
             stream_stats,
+            hybrid_gave_up_count: AtomicU64::new(0),
         }
+    }
+
+    pub(super) fn hybrid_gave_up_count(&self) -> u64 {
+        self.hybrid_gave_up_count.load(Ordering::Acquire)
     }
 
     pub(super) fn ensure_discovery_checkpoint(&self) -> Result<(), SinkError> {
@@ -354,6 +362,7 @@ impl ResultSink for CoordinatedSink {
             .or(stream_summary)
             .unwrap_or_else(|| ScanSummary {
                 stats: self.telemetry.stats(),
+                hybrid_gave_up_count: self.hybrid_gave_up_count(),
                 ..ScanSummary::default()
             }))
     }
@@ -419,6 +428,27 @@ impl ResultSink for CoordinatedSink {
         }
         Ok(())
     }
+
+    fn report_hybrid_gave_up(&self, delta: u64) -> Result<(), SinkError> {
+        if let Some(s) = &self.store {
+            s.report_hybrid_gave_up(delta)?;
+        }
+        if let Some(s) = &self.streaming {
+            s.report_hybrid_gave_up(delta)?;
+        }
+        if delta > 0 {
+            let mut cur = self.hybrid_gave_up_count.load(Ordering::Acquire);
+            while let Err(next) = self.hybrid_gave_up_count.compare_exchange_weak(
+                cur,
+                cur.saturating_add(delta),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                cur = next;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -477,5 +507,93 @@ mod tests {
         let (max_sev, errored) = sink.tracked_max_severity_and_errors();
         assert_eq!(max_sev, Some(Severity::High));
         assert_eq!(errored, 1);
+    }
+
+    #[test]
+    fn coordinated_sink_forwards_hybrid_gave_up_to_store_streaming_and_fallback() {
+        use std::collections::BTreeSet;
+        use std::io::Write;
+        use std::sync::Mutex;
+
+        use ads_detect::DetectionPlan;
+        use ads_export::StreamExportFormat;
+        use ads_mem::{MemoryGovernor, MemoryProfile};
+        use ads_store::{ScanStore, ScanStoreConfig};
+        use tempfile::TempDir;
+
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+        impl Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // 1. Fallback (no store, no streaming)
+        let fallback = CoordinatedSink::new(None, None, Arc::new(TelemetryTracker::new()));
+        fallback.report_hybrid_gave_up(4).expect("fallback delta 1");
+        fallback.report_hybrid_gave_up(3).expect("fallback delta 2");
+        let fallback_summary = fallback.finalize().expect("finalize fallback");
+        assert_eq!(fallback_summary.hybrid_gave_up_count, 7);
+
+        // 2. Store + Streaming
+        let tmp = TempDir::new().expect("tempdir");
+        let gov = Arc::new(MemoryGovernor::from_system(MemoryProfile::Balanced));
+        let telemetry = Arc::new(TelemetryTracker::new());
+        let store = Arc::new(
+            ScanStore::create_with_telemetry(
+                tmp.path(),
+                ScanStoreConfig::default(),
+                Arc::clone(&gov),
+                Arc::clone(&telemetry),
+            )
+            .expect("create store"),
+        );
+        let scan_dir = store.scan_dir().to_path_buf();
+
+        let plan = DetectionPlan::from_sources(Vec::new(), &BTreeSet::new()).expect("empty plan");
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let streaming = Arc::new(
+            StreamingExportSink::with_telemetry_packs(
+                Box::new(SharedBuf(Arc::clone(&buf))),
+                &plan,
+                &[] as &[Arc<ads_pack::Pack>],
+                Arc::clone(&gov),
+                Arc::clone(&telemetry),
+                StreamingExportConfig {
+                    format: StreamExportFormat::Jsonl,
+                    ..StreamingExportConfig::default()
+                },
+            )
+            .expect("streaming sink"),
+        );
+
+        let coord = CoordinatedSink::new(
+            Some(Arc::clone(&store)),
+            Some(Arc::clone(&streaming)),
+            Arc::clone(&telemetry),
+        );
+        coord.report_hybrid_gave_up(5).expect("coord delta 1");
+        coord.report_hybrid_gave_up(6).expect("coord delta 2");
+        assert_eq!(coord.hybrid_gave_up_count(), 11);
+
+        // Finalize streaming directly to assert it received the forwarded deltas too
+        let stream_only =
+            CoordinatedSink::new(None, Some(Arc::clone(&streaming)), Arc::clone(&telemetry));
+        let stream_summary = stream_only.finalize().expect("finalize streaming");
+        assert_eq!(stream_summary.hybrid_gave_up_count, 11);
+
+        let store_only = CoordinatedSink::new(Some(Arc::clone(&store)), None, telemetry);
+        let store_summary = store_only.finalize().expect("finalize store");
+        assert_eq!(store_summary.hybrid_gave_up_count, 11);
+
+        drop(coord);
+        drop(store_only);
+        drop(store);
+        let ro = ScanStore::open_readonly(&scan_dir).expect("open_readonly");
+        assert_eq!(ro.scan_summary().hybrid_gave_up_count, 11);
     }
 }

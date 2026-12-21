@@ -492,6 +492,11 @@ pub trait ResultSink: Send + Sync {
     fn record_state_transition(&self, _state: ScanLifecycleState) -> Result<(), SinkError> {
         Ok(())
     }
+
+    /// Records an incremental count of pure-Rust `HybridDfa` `GaveUp` fallbacks observed by workers.
+    fn report_hybrid_gave_up(&self, _delta: u64) -> Result<(), SinkError> {
+        Ok(())
+    }
 }
 
 /// Per-worker batch writer handle obtained from [`ResultSink::open_worker_writer`].
@@ -514,6 +519,7 @@ struct SinkState {
     clean_objects: u64,
     findings_by_object: BTreeMap<u64, Vec<FindingRecord>>,
     plugin_faults: BTreeMap<String, PluginFaultSummary>,
+    hybrid_gave_up_count: u64,
 }
 
 impl SinkState {
@@ -587,6 +593,7 @@ impl SinkState {
             total_occurrences,
             plugin_faults: self.plugin_faults.values().cloned().collect(),
             byte_progress_ratio: snapshot.byte_progress_ratio,
+            hybrid_gave_up_count: self.hybrid_gave_up_count,
         }
     }
 }
@@ -951,6 +958,21 @@ impl ResultSink for MemoryBackedResultSink {
     fn record_state_transition(&self, _state: ScanLifecycleState) -> Result<(), SinkError> {
         if self.is_closed() {
             return Err(SinkError::Closed);
+        }
+        Ok(())
+    }
+
+    fn report_hybrid_gave_up(&self, delta: u64) -> Result<(), SinkError> {
+        let mut state = self
+            .core
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if state.closed {
+            return Err(SinkError::Closed);
+        }
+        if delta > 0 {
+            state.hybrid_gave_up_count = state.hybrid_gave_up_count.saturating_add(delta);
         }
         Ok(())
     }
