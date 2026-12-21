@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use ads_config::{ExtractorTierSetting, IsolationOverride, WorkspaceStore};
-use ads_detect::AnalyzerBackend;
+use ads_detect::{AnalyzerBackend, CandidateBackend};
 use ads_export::ExporterRegistry;
 use ads_extract::{
     AttemptObserver, ExtractorRegistry, ExtractorTier, LocatorResolverDelegate,
@@ -12,15 +12,17 @@ use ads_extract::{
 };
 use ads_mem::{MemoryGovernor, MemoryProfile};
 use ads_plugin::{
-    AnalyzerManifestMetadata, BundleError, DEFAULT_MAX_CONSECUTIVE_FAULTS, ExecutionMode,
-    ExecutionPolicy, PluginAbi, PluginError, PluginIsolation, PluginKind, PluginManifest,
-    PluginSupervisor, select_execution_mode_with_policy,
+    ADS_ERR_UNSUPPORTED, AnalyzerManifestMetadata, BundleError, DEFAULT_ENGINE_ESTIMATED_DB_MIB,
+    DEFAULT_MAX_CONSECUTIVE_FAULTS, ExecutionMode, ExecutionPolicy, NativeTrustOrigin, PluginAbi,
+    PluginError, PluginIsolation, PluginKind, PluginManifest, PluginSupervisor,
+    select_execution_mode_with_policy,
 };
 use ads_plugin_runtime::{
-    AnalyzerLaunchMode, ExporterRuntimeBackend, ExtractorRuntimeBackend, NativeInProcessRuntime,
-    OutOfProcessPool, OutOfProcessPoolConfig, PluginAnalyzerAdapter, PluginAnalyzerConfig,
-    PluginExporterAdapter, PluginExporterBackend, PluginExtractorAdapter, PluginExtractorBackend,
-    PluginLocatorDelegate, VerifiedInstalledModule, WasmSandbox, WasmSandboxConfig,
+    AnalyzerLaunchMode, ExporterRuntimeBackend, ExtractorRuntimeBackend,
+    LazyVerifiedInstalledModule, NativeInProcessRuntime, OutOfProcessPool, OutOfProcessPoolConfig,
+    PluginAnalyzerAdapter, PluginAnalyzerConfig, PluginEngineAdapter, PluginExporterAdapter,
+    PluginExporterBackend, PluginExtractorAdapter, PluginExtractorBackend, PluginLocatorDelegate,
+    VerifiedInstalledModule, WasmSandbox, WasmSandboxConfig,
 };
 
 use crate::error::AppError;
@@ -35,8 +37,245 @@ use super::{
 /// Default estimated RSS footprint (MiB) when `[analyzer].estimated_rss_mib` is omitted.
 const DEFAULT_ANALYZER_ESTIMATED_RSS_MIB: u32 = 256;
 
+/// Result of keylessly loading enabled workspace `PluginKind::Engine` plugins.
+pub struct LoadedWorkspaceEngines {
+    /// Loaded external [`CandidateBackend`]s (`PluginKind::Engine`).
+    pub engines: Vec<Arc<dyn CandidateBackend>>,
+    /// Non-fatal load-time warnings (isolation, ABI, platform, budget, unknown IDs).
+    pub warnings: Vec<PluginLoadWarning>,
+}
+
+impl std::fmt::Debug for LoadedWorkspaceEngines {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let engine_ids: Vec<&str> = self.engines.iter().map(|e| e.backend_id()).collect();
+        f.debug_struct("LoadedWorkspaceEngines")
+            .field("engines", &engine_ids)
+            .field("warnings", &self.warnings)
+            .finish()
+    }
+}
+
+/// Keylessly loads enabled workspace `PluginKind::Engine` plugins directly from [`WorkspaceStore`]
+/// without unlocking `LedgerMasterKey`, preserving the exact same trust, isolation, schema/secret
+/// validation, and `MemoryGovernor` admission rules as [`crate::Workspace::open`].
+#[allow(clippy::too_many_lines)]
+pub fn autoload_workspace_engines_keyless(
+    store: &WorkspaceStore,
+    disable_engines: bool,
+) -> Result<LoadedWorkspaceEngines, AppError> {
+    if disable_engines {
+        return Ok(LoadedWorkspaceEngines {
+            engines: Vec::new(),
+            warnings: Vec::new(),
+        });
+    }
+
+    let trust_cfg = store.load_plugin_trust()?;
+    let state_cfg = store.load_plugin_state()?;
+    let ws_cfg = store.load_or_default_config()?;
+    let trust_store = build_registry_trust_store_from_config(&trust_cfg, &[])?;
+    let modules_dir = store.paths().plugins_modules_dir();
+    let core_version = host_core_version()?;
+    let governor = Arc::new(MemoryGovernor::from_system(
+        ws_cfg.memory_profile.to_memory_profile(),
+    ));
+
+    let mut warnings = Vec::new();
+    for id in state_cfg.isolation_overrides.keys() {
+        if !modules_dir.join(id).is_dir() {
+            warnings.push(PluginLoadWarning::UnknownIsolationOverride {
+                plugin_id: id.clone(),
+            });
+        }
+    }
+
+    let engine_db_budget_bytes = governor.plan().total_budget_bytes / 8;
+    let engine_budget_mib = (governor.plan().total_budget_bytes / (1024 * 1024)) / 8;
+    let mut used_engine_db_bytes: u64 = 0;
+    let mut engines: Vec<Arc<dyn CandidateBackend>> = Vec::new();
+    let mut seen_enabled = BTreeSet::new();
+
+    for plugin_id in &state_cfg.enabled {
+        if !seen_enabled.insert(plugin_id.as_str()) {
+            continue;
+        }
+        let plugin_dir = modules_dir.join(plugin_id);
+        if !plugin_dir.is_dir() {
+            warnings.push(PluginLoadWarning::UnknownEnabledPlugin {
+                plugin_id: plugin_id.clone(),
+            });
+            continue;
+        }
+
+        let override_iso = state_cfg.isolation_overrides.get(plugin_id).copied();
+        let lazy_verified = match verify_installed_module_auto_target_lazy(
+            &plugin_dir,
+            plugin_id,
+            &trust_store,
+        ) {
+            Ok(v) => v,
+            Err(BundleError::InvalidRegistrySignature)
+                if override_iso == Some(IsolationOverride::InProcess) =>
+            {
+                return Err(AppError::Plugin(PluginError::IsolationPolicyViolation(
+                    format!(
+                        "untrusted native plugin '{plugin_id}' cannot be downgraded to in-process execution"
+                    ),
+                )));
+            }
+            Err(err) => return Err(AppError::Bundle(err)),
+        };
+
+        if lazy_verified.module().kind != PluginKind::Engine {
+            continue;
+        }
+
+        if !lazy_verified.module().requires_core.matches(&core_version) {
+            return Err(AppError::Plugin(PluginError::IncompatibleCoreVersion {
+                required: lazy_verified.module().requires_core.to_string(),
+                host: core_version.to_string(),
+            }));
+        }
+
+        let manifest = load_verified_manifest_from_parts(
+            lazy_verified.module(),
+            lazy_verified.companion_paths(),
+        )?;
+        let config_val = load_module_config_value(store, plugin_id)?;
+        if let Some(schema) = load_verified_config_schema_from_companions(
+            lazy_verified.companion_paths(),
+            manifest.as_ref(),
+        )? {
+            validate_plugin_config_against_schema(&config_val, &schema)?;
+        }
+        let cfg_json_bytes = serde_json::to_vec(&config_val).map_err(|err| {
+            AppError::InvalidInput(format!(
+                "failed to serialize plugin '{plugin_id}' config: {err}"
+            ))
+        })?;
+
+        let manifest_iso = manifest
+            .as_ref()
+            .map_or(PluginIsolation::Auto, |m| m.isolation);
+        let policy =
+            ExecutionPolicy::with_override(manifest_iso, override_iso.map(map_isolation_override));
+        let mode = match select_execution_mode_with_policy(
+            lazy_verified.module().abi,
+            lazy_verified.trust_origin(),
+            policy,
+        ) {
+            Ok(mode) => mode,
+            Err(PluginError::IsolationPolicyViolation(_)) => {
+                warnings.push(PluginLoadWarning::UnsupportedEngineIsolation {
+                    plugin_id: plugin_id.clone(),
+                });
+                continue;
+            }
+            Err(err) => return Err(AppError::Plugin(err)),
+        };
+
+        if let Some(adapter) = load_verified_engine_from_lazy(
+            &lazy_verified,
+            manifest.as_ref(),
+            mode,
+            &cfg_json_bytes,
+            &governor,
+            engine_db_budget_bytes,
+            engine_budget_mib,
+            &mut used_engine_db_bytes,
+            &mut warnings,
+        )? {
+            engines.push(adapter);
+        }
+    }
+
+    Ok(LoadedWorkspaceEngines { engines, warnings })
+}
+
+/// Validates isolation, admission memory budget, ABI v1.3, and `probe_platform()` for a
+/// lazy-verified `PluginKind::Engine` module, returning `Ok(Some(adapter))` on success or
+/// `Ok(None)` after recording a typed [`PluginLoadWarning`] on non-fatal fallback conditions.
+#[allow(clippy::too_many_arguments)]
+pub fn load_verified_engine_from_lazy(
+    lazy_verified: &LazyVerifiedInstalledModule,
+    manifest: Option<&PluginManifest>,
+    mode: ExecutionMode,
+    cfg_json_bytes: &[u8],
+    governor: &Arc<MemoryGovernor>,
+    engine_db_budget_bytes: u64,
+    engine_budget_mib: u64,
+    used_engine_db_bytes: &mut u64,
+    warnings: &mut Vec<PluginLoadWarning>,
+) -> Result<Option<Arc<dyn CandidateBackend>>, AppError> {
+    let plugin_id = lazy_verified.module().id.clone();
+
+    if lazy_verified.trust_origin() == NativeTrustOrigin::Untrusted
+        || mode != ExecutionMode::NativeInProcess
+    {
+        warnings.push(PluginLoadWarning::UnsupportedEngineIsolation { plugin_id });
+        return Ok(None);
+    }
+
+    let estimated_db_mib = manifest
+        .and_then(|m| m.engine.as_ref())
+        .and_then(|e| e.estimated_db_mib)
+        .unwrap_or(DEFAULT_ENGINE_ESTIMATED_DB_MIB);
+    let estimated_db_bytes = u64::from(estimated_db_mib).saturating_mul(1024 * 1024);
+    let next_used = used_engine_db_bytes.saturating_add(estimated_db_bytes);
+    if next_used > engine_db_budget_bytes {
+        warnings.push(PluginLoadWarning::EngineSkippedMemoryBudget {
+            plugin_id,
+            estimated_db_mib: u64::from(estimated_db_mib),
+            budget_mib: engine_budget_mib,
+        });
+        return Ok(None);
+    }
+
+    let (verified, _) = lazy_verified.verify_deferred_files()?;
+    let remaining_db_budget = engine_db_budget_bytes.saturating_sub(*used_engine_db_bytes);
+    let adapter = match PluginEngineAdapter::load_in_process(
+        verified,
+        cfg_json_bytes,
+        Arc::clone(governor),
+        remaining_db_budget,
+    ) {
+        Ok(mut adapter) => {
+            if let Some(dialect) = manifest
+                .and_then(|m| m.engine.as_ref())
+                .map(|e| e.dialect.as_str())
+                .filter(|d| !d.is_empty())
+            {
+                adapter = adapter.with_dialect(dialect);
+            }
+            adapter
+        }
+        Err(PluginError::EngineAbiTooOld { .. }) => {
+            warnings.push(PluginLoadWarning::EngineAbiTooOld { plugin_id });
+            return Ok(None);
+        }
+        Err(PluginError::PluginInvocationFailed { status, message })
+            if status == ADS_ERR_UNSUPPORTED =>
+        {
+            warnings.push(PluginLoadWarning::EnginePlatformUnsupported {
+                plugin_id,
+                reason: message,
+            });
+            return Ok(None);
+        }
+        Err(PluginError::IsolationPolicyViolation(_)) => {
+            warnings.push(PluginLoadWarning::UnsupportedEngineIsolation { plugin_id });
+            return Ok(None);
+        }
+        Err(err) => return Err(AppError::Plugin(err)),
+    };
+
+    *used_engine_db_bytes = next_used;
+    Ok(Some(Arc::new(adapter)))
+}
+
 /// Result of autoloading workspace plugins during [`crate::Workspace::open`].
 pub(crate) struct AutoloadedPlugins {
+    pub(crate) candidate_backends: Vec<Arc<dyn CandidateBackend>>,
     pub(crate) analyzer_backends: Vec<Arc<dyn AnalyzerBackend>>,
     pub(crate) extractor_registry: Option<Arc<ExtractorRegistry>>,
     pub(crate) attempt_observer: Option<Arc<dyn AttemptObserver + Send + Sync>>,
@@ -45,15 +284,17 @@ pub(crate) struct AutoloadedPlugins {
     pub(crate) warnings: Vec<PluginLoadWarning>,
 }
 
-/// Cryptographically verifies and loads enabled workspace plugins into `AnalyzerBackend`s,
-/// `ExtractorRegistry`, `FormatLocatorResolver` delegates, `ExporterRegistry`, and
-/// `SharedSupervisorAttemptObserver`, while strictly preserving priority of explicit
+/// Cryptographically verifies and loads enabled workspace plugins into `CandidateBackend`s,
+/// `AnalyzerBackend`s, `ExtractorRegistry`, `FormatLocatorResolver` delegates, `ExporterRegistry`,
+/// and `SharedSupervisorAttemptObserver`, while strictly preserving priority of explicit
 /// `WorkspaceOpenOptions` overrides.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) fn autoload_workspace_plugins(
     store: &WorkspaceStore,
     governor: &Arc<MemoryGovernor>,
     memory_profile: MemoryProfile,
+    disable_engines: bool,
+    explicit_candidate_backends: Vec<Arc<dyn CandidateBackend>>,
     disable_analyzers: bool,
     explicit_analyzer_backends: Vec<Arc<dyn AnalyzerBackend>>,
     explicit_extractor_registry: Option<Arc<ExtractorRegistry>>,
@@ -88,6 +329,15 @@ pub(crate) fn autoload_workspace_plugins(
 
     let build_exporter_reg = explicit_exporter_registry.is_none();
     let mut exporter_reg = ExporterRegistry::with_builtin_exporters();
+
+    let mut candidate_backends = if disable_engines {
+        Vec::new()
+    } else {
+        explicit_candidate_backends
+    };
+    let engine_db_budget_bytes = governor.plan().total_budget_bytes / 8;
+    let engine_budget_mib = (governor.plan().total_budget_bytes / (1024 * 1024)) / 8;
+    let mut used_engine_db_bytes: u64 = 0;
 
     let mut analyzer_backends = if disable_analyzers {
         Vec::new()
@@ -132,6 +382,9 @@ pub(crate) fn autoload_workspace_plugins(
         if lazy_verified.module().kind == PluginKind::Analyzer && disable_analyzers {
             continue;
         }
+        if lazy_verified.module().kind == PluginKind::Engine && disable_engines {
+            continue;
+        }
 
         if !lazy_verified.module().requires_core.matches(&core_version) {
             return Err(AppError::Plugin(PluginError::IncompatibleCoreVersion {
@@ -165,13 +418,39 @@ pub(crate) fn autoload_workspace_plugins(
             .map_or(PluginIsolation::Auto, |m| m.isolation);
         let policy =
             ExecutionPolicy::with_override(manifest_iso, override_iso.map(map_isolation_override));
-        let mode = select_execution_mode_with_policy(
+        let mode = match select_execution_mode_with_policy(
             lazy_verified.module().abi,
             lazy_verified.trust_origin(),
             policy,
-        )?;
+        ) {
+            Ok(mode) => mode,
+            Err(PluginError::IsolationPolicyViolation(_))
+                if lazy_verified.module().kind == PluginKind::Engine =>
+            {
+                warnings.push(PluginLoadWarning::UnsupportedEngineIsolation {
+                    plugin_id: plugin_id.clone(),
+                });
+                continue;
+            }
+            Err(err) => return Err(AppError::Plugin(err)),
+        };
 
         match lazy_verified.module().kind {
+            PluginKind::Engine => {
+                if let Some(adapter) = load_verified_engine_from_lazy(
+                    &lazy_verified,
+                    manifest.as_ref(),
+                    mode,
+                    &cfg_json_bytes,
+                    governor,
+                    engine_db_budget_bytes,
+                    engine_budget_mib,
+                    &mut used_engine_db_bytes,
+                    &mut warnings,
+                )? {
+                    candidate_backends.push(adapter);
+                }
+            }
             PluginKind::Analyzer => {
                 let analyzer_meta = manifest
                     .as_ref()
@@ -348,6 +627,7 @@ pub(crate) fn autoload_workspace_plugins(
         explicit_exporter_registry.unwrap_or_else(|| Arc::new(exporter_reg));
 
     Ok(AutoloadedPlugins {
+        candidate_backends,
         analyzer_backends,
         extractor_registry: final_extractor_registry,
         attempt_observer: final_attempt_observer,

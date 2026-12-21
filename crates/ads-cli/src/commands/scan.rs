@@ -12,11 +12,11 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use ads_app::{
-    AppError, ConnectionService, ExportError, ExportFormat, ExportFormatSelector,
-    ExportScanOptions, FsDiscoveryConfig, IncrementalMode, JobConfig, Localizer, ReadPlan,
-    ResumeScanOptions, ScanLifecycleState, ScanOutputTarget, ScanRunOutcome, ScanSession,
-    ScanSource, Severity, StallTimeoutOverride, StartScanOptions, StreamExportFormat, Workspace,
-    WorkspaceStore, resume_scan, start_scan,
+    AppError, ConnectionService, DetectionPlanDiagnostics, ExportError, ExportFormat,
+    ExportFormatSelector, ExportScanOptions, FsDiscoveryConfig, IncrementalMode, JobConfig,
+    Localizer, ReadPlan, ResumeScanOptions, ScanLifecycleState, ScanOutputTarget, ScanRunOutcome,
+    ScanSession, ScanSource, Severity, StallTimeoutOverride, StartScanOptions, StreamExportFormat,
+    Workspace, WorkspaceStore, resume_scan, start_scan,
 };
 use clap::Args;
 use serde::Serialize;
@@ -148,6 +148,10 @@ pub struct ScanArgs {
     #[arg(long)]
     pub no_analyzers: bool,
 
+    /// Disable autoloading and execution of external `Engine` plugins (pure-Rust engine only).
+    #[arg(long)]
+    pub no_engines: bool,
+
     /// Pack and public key overrides.
     #[command(flatten)]
     pub pack_opts: PackOverrideArgs,
@@ -172,6 +176,8 @@ struct ScanSummaryJson<'a> {
     duration_ms: u128,
     untrusted_packs_allowed: bool,
     untrusted_pack_ids: &'a [String],
+    hybrid_gave_up_count: u64,
+    engine_diagnostics: DetectionPlanDiagnostics,
 }
 
 /// Executes `angryscan scan`.
@@ -236,6 +242,7 @@ pub fn execute_scan(global: &GlobalArgs, args: &ScanArgs, policy: TerminalPolicy
         &args.pack_opts,
         effective_profile,
         init_dirs,
+        args.no_engines,
         args.no_analyzers,
         args.memory_profile.map(Into::into),
     )?;
@@ -702,6 +709,8 @@ fn print_scan_outcome(
             duration_ms: elapsed.as_millis(),
             untrusted_packs_allowed: plan_state.untrusted_packs_allowed,
             untrusted_pack_ids: &plan_state.untrusted_pack_ids,
+            hybrid_gave_up_count: outcome.summary.hybrid_gave_up_count,
+            engine_diagnostics: workspace.plan_diagnostics(None),
         };
         return print_json(&payload);
     }

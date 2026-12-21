@@ -3,43 +3,32 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
-use std::fs::{self, File};
-use std::io::{self, BufRead, BufWriter, Read, Write};
+use std::fs;
+use std::io::{self, BufRead, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
 use ads_detect::{
-    AnalyzerBackend, CalibrationCandidate, DetectError, DetectionPlan, DetectionScratch, Finding,
-    PlanOptions, RecordField, ScanProfile, ScratchBudget, scan_record_candidates_with_analyzers,
-    scan_record_with_analyzers, scan_text_candidates_with_analyzers, scan_text_with_analyzers,
+    AnalyzerBackend, CalibrationCandidate, DetectError, DetectionPlan, DetectionPlanDiagnostics,
+    DetectionScratch, Finding, PlanOptions, RecordField, ScanProfile, ScratchBudget,
+    scan_record_candidates_with_analyzers, scan_record_with_analyzers,
+    scan_text_candidates_with_analyzers, scan_text_with_analyzers,
 };
-use ads_mem::{MemoryGovernor, MemoryProfile};
-use ads_pack::{
-    Pack, PackLoadLimits, PackSourceKind, TrustStore, parse_pubkey_hex, parse_pubkeys_text,
-};
-use ads_plugin::{
-    AnalyzerManifestMetadata, ConfigSchema, ExecutionMode, ExecutionPolicy, PluginIsolation,
-    PluginKind, PluginManifest, RegistryTrustStore, select_execution_mode_with_policy,
-};
-use ads_plugin_runtime::{
-    AnalyzerLaunchMode, LazyVerifiedInstalledModule, OutOfProcessPoolConfig, PluginAnalyzerAdapter,
-    PluginAnalyzerConfig, WasmSandboxConfig, current_native_target_triple,
-    verify_installed_module_dir_lazy,
-};
+use ads_pack::{Pack, PackLoadLimits, PackSourceKind, TrustStore};
 use ads_types::{DetectorId, FindingFlags, PluginFaultSummary, Severity};
 use ads_validate::ValidatorStrength;
 use clap::{Args, ValueEnum};
-use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::commands::common::{CmdResult, GlobalArgs, SimpleError};
+use crate::commands::plugin_loader::{
+    load_ephemeral_plugins, parse_pubkey_list, read_peak_rss_kib,
+};
 use crate::commands::scan::EXIT_OK;
 
-const WASM_TARGET_TRIPLE: &str = "wasm32-wasip2";
-const MAX_META_BYTES: usize = 1024 * 1024;
 const DEFAULT_EVAL_SCRATCH_MAX_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_FALLBACK_CHUNK_BYTES: usize = 256 * 1024;
 const DEFAULT_FALLBACK_OVERLAP_BYTES: usize = 4096;
@@ -92,6 +81,10 @@ pub struct EvalTextArgs {
     /// Disable loading and running external analyzer plugins (pure-Rust parity mode).
     #[arg(long)]
     pub no_analyzers: bool,
+
+    /// Disable loading and running external engine plugins (pure-Rust engine only).
+    #[arg(long)]
+    pub no_engines: bool,
 
     /// Maximum per-scan scratch budget in bytes (default: 64 MiB, matching `eval_boundary1.py`).
     #[arg(long = "max-scratch-bytes", default_value_t = DEFAULT_EVAL_SCRATCH_MAX_BYTES, value_name = "BYTES")]
@@ -174,6 +167,8 @@ struct EvalSummaryOutput {
     record_type: &'static str,
     ru_maxrss_kib: u64,
     docs: u64,
+    hybrid_gave_up_count: u64,
+    engine_diagnostics: DetectionPlanDiagnostics,
 }
 
 /// Executes hidden ephemeral `angryscan eval-text`.
@@ -183,19 +178,36 @@ pub fn execute_eval_text(global: &GlobalArgs, args: &EvalTextArgs) -> CmdResult 
         .into_iter()
         .map(|pack| (PackSourceKind::External, Arc::new(pack)))
         .collect();
-    let plan = DetectionPlan::from_sources_with_options(
+
+    let parsed_configs = parse_plugin_config_args(&args.plugin_configs)?;
+    let load_analyzers = !args.no_analyzers;
+    let load_engines = !args.no_engines && (!args.no_analyzers || !args.plugin_pubkeys.is_empty());
+    let loaded_plugins = load_ephemeral_plugins(
+        &args.plugin_dirs,
+        &args.plugin_pubkeys,
+        &parsed_configs,
+        load_analyzers,
+        load_engines,
+        false,
+    )?;
+
+    let plan = DetectionPlan::from_sources_with_backends(
         sources,
         &BTreeSet::new(),
         &PlanOptions::default(),
+        &loaded_plugins.engines,
     )?;
 
-    let parsed_configs = parse_plugin_config_args(&args.plugin_configs)?;
+    if !global.quiet {
+        for warning in &loaded_plugins.warnings {
+            eprintln!("warning: {warning}");
+        }
+        for warning in plan.compile_warnings() {
+            eprintln!("warning: {}", ads_app::map_compile_warning(warning));
+        }
+    }
 
-    let analyzers: Vec<Arc<dyn AnalyzerBackend>> = if args.no_analyzers {
-        Vec::new()
-    } else {
-        load_ephemeral_analyzers(&args.plugin_dirs, &args.plugin_pubkeys, &parsed_configs)?
-    };
+    let analyzers = loaded_plugins.analyzers;
 
     // Preflight initialize all active analyzers before reading stdin.
     for analyzer in &analyzers {
@@ -207,7 +219,8 @@ pub fn execute_eval_text(global: &GlobalArgs, args: &EvalTextArgs) -> CmdResult 
         }
     }
 
-    let mut scratch = DetectionScratch::new(&plan, ScratchBudget::new(args.max_scratch_bytes)?)?;
+    let scratch_budget = ScratchBudget::new(args.max_scratch_bytes)?;
+    let mut scratch = DetectionScratch::new(&plan, scratch_budget)?;
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut writer = BufWriter::new(stdout.lock());
@@ -242,8 +255,10 @@ pub fn execute_eval_text(global: &GlobalArgs, args: &EvalTextArgs) -> CmdResult 
 
     let summary = EvalSummaryOutput {
         record_type: "summary",
-        ru_maxrss_kib: read_peak_rss_kib(),
+        ru_maxrss_kib: read_peak_rss_kib().unwrap_or(0),
         docs: docs_processed,
+        hybrid_gave_up_count: scratch.hybrid_gave_up_count(),
+        engine_diagnostics: plan.plan_diagnostics(scratch_budget),
     };
     serde_json::to_writer(&mut writer, &summary)?;
     writer.write_all(b"\n")?;
@@ -903,379 +918,6 @@ fn parse_plugin_config_args(
         configs.insert(plugin_id.to_owned(), val);
     }
     Ok(configs)
-}
-
-#[allow(clippy::too_many_lines)]
-fn load_ephemeral_analyzers(
-    plugin_dirs: &[PathBuf],
-    plugin_pubkey_args: &[String],
-    configs: &BTreeMap<String, Value>,
-) -> Result<Vec<Arc<dyn AnalyzerBackend>>, Box<dyn Error>> {
-    if plugin_dirs.is_empty() {
-        if let Some(unknown_id) = configs.keys().next() {
-            return Err(Box::new(SimpleError(format!(
-                "--plugin-config specifies unknown plugin '{unknown_id}' (no --plugin-dir provided)"
-            ))));
-        }
-        return Ok(Vec::new());
-    }
-
-    if plugin_pubkey_args.is_empty() {
-        return Err(Box::new(SimpleError(String::from(
-            "--plugin-dir requires --plugin-pubkey <PATH_OR_HEX> for cryptographic bundle verification",
-        ))));
-    }
-
-    let keys = parse_pubkey_list(plugin_pubkey_args)?;
-    let mut trust_store = RegistryTrustStore::empty();
-    for key in keys {
-        trust_store.add_admin_pubkey(&key)?;
-    }
-
-    let module_dirs = collect_plugin_module_dirs(plugin_dirs)?;
-    if module_dirs.is_empty() {
-        return Err(Box::new(SimpleError(String::from(
-            "no unpacked plugin module directories containing bundle-index.json found in --plugin-dir",
-        ))));
-    }
-
-    let core_version = Version::parse(env!("CARGO_PKG_VERSION"))?;
-    let governor = Arc::new(MemoryGovernor::from_system(MemoryProfile::Balanced));
-    let mut loaded_ids = BTreeSet::new();
-    let mut analyzers: Vec<Arc<dyn AnalyzerBackend>> = Vec::new();
-
-    for module_dir in module_dirs {
-        let module_id = infer_module_id_from_dir(&module_dir)?;
-        let lazy = verify_module_lazy_auto_target(&module_dir, &module_id, &trust_store)?;
-        if !loaded_ids.insert(lazy.module().id.clone()) {
-            continue;
-        }
-        if lazy.module().kind != PluginKind::Analyzer {
-            return Err(Box::new(SimpleError(format!(
-                "plugin '{}' in '{}' has kind '{}' (expected 'analyzer')",
-                lazy.module().id,
-                module_dir.display(),
-                lazy.module().kind.as_str()
-            ))));
-        }
-        if !lazy.module().requires_core.matches(&core_version) {
-            return Err(Box::new(SimpleError(format!(
-                "plugin '{}' requires core '{}', host is '{core_version}'",
-                lazy.module().id,
-                lazy.module().requires_core
-            ))));
-        }
-
-        let manifest = load_verified_manifest_lazy(&lazy, &core_version)?;
-        let config_val = configs
-            .get(&lazy.module().id)
-            .cloned()
-            .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
-        if let Some(schema) = load_verified_schema_lazy(&lazy, manifest.as_ref())? {
-            schema.validate_value(&config_val)?;
-        }
-
-        let cfg_json_bytes = serde_json::to_vec(&config_val)?;
-        let manifest_iso = manifest
-            .as_ref()
-            .map_or(PluginIsolation::Auto, |m| m.isolation);
-        let policy = ExecutionPolicy::with_override(manifest_iso, None);
-        let mode =
-            select_execution_mode_with_policy(lazy.module().abi, lazy.trust_origin(), policy)?;
-        let launch_mode = match mode {
-            ExecutionMode::NativeInProcess => AnalyzerLaunchMode::NativeInProcess,
-            ExecutionMode::NativeOutOfProcess => {
-                let oop_cfg = OutOfProcessPoolConfig {
-                    effective_cpu_threads: governor.plan().cpu_threads,
-                    memory_profile: MemoryProfile::Balanced,
-                    ..OutOfProcessPoolConfig::default()
-                }
-                .for_kind(PluginKind::Analyzer);
-                AnalyzerLaunchMode::NativeOutOfProcess(oop_cfg)
-            }
-            ExecutionMode::WasmSandbox => {
-                AnalyzerLaunchMode::WasmSandbox(WasmSandboxConfig::default())
-            }
-        };
-
-        let analyzer_meta = manifest
-            .as_ref()
-            .and_then(|m| m.analyzer.clone())
-            .unwrap_or_else(AnalyzerManifestMetadata::default);
-
-        let adapter = PluginAnalyzerAdapter::from_lazy_verified(
-            lazy,
-            analyzer_meta,
-            launch_mode,
-            cfg_json_bytes,
-            Arc::clone(&governor),
-            PluginAnalyzerConfig::default(),
-        );
-        analyzers.push(Arc::new(adapter));
-    }
-
-    for cfg_id in configs.keys() {
-        if !loaded_ids.contains(cfg_id) {
-            return Err(Box::new(SimpleError(format!(
-                "--plugin-config references unknown plugin '{cfg_id}'"
-            ))));
-        }
-    }
-
-    Ok(analyzers)
-}
-
-fn collect_plugin_module_dirs(plugin_dirs: &[PathBuf]) -> Result<Vec<PathBuf>, Box<dyn Error>> {
-    let mut out = Vec::new();
-    let mut seen_canonical = BTreeSet::new();
-    let mut push_unique = |path: PathBuf| {
-        let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        if seen_canonical.insert(key) {
-            out.push(path);
-        }
-    };
-    for dir in plugin_dirs {
-        if !dir.is_dir() {
-            return Err(Box::new(SimpleError(format!(
-                "--plugin-dir '{}' is not a directory",
-                dir.display()
-            ))));
-        }
-        if dir.join("bundle-index.json").is_file() {
-            push_unique(dir.clone());
-        } else {
-            let mut subdirs = Vec::new();
-            for entry in fs::read_dir(dir)? {
-                let path = entry?.path();
-                if path.is_dir() && path.join("bundle-index.json").is_file() {
-                    subdirs.push(path);
-                }
-            }
-            subdirs.sort();
-            for sub in subdirs {
-                push_unique(sub);
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn infer_module_id_from_dir(module_dir: &Path) -> Result<String, Box<dyn Error>> {
-    let index_path = module_dir.join("bundle-index.json");
-    if let Ok(raw) = read_bounded_text(&index_path, MAX_META_BYTES)
-        && let Ok(val) = serde_json::from_str::<Value>(&raw)
-        && let Some(modules) = val.get("modules").and_then(Value::as_array)
-    {
-        let native_target = current_native_target_triple();
-        let matching_ids: BTreeSet<&str> = modules
-            .iter()
-            .filter(|m| {
-                m.get("target_triple")
-                    .and_then(Value::as_str)
-                    .is_some_and(|t| t == native_target || t == WASM_TARGET_TRIPLE)
-            })
-            .filter_map(|m| m.get("id").and_then(Value::as_str))
-            .filter(|id| !id.is_empty())
-            .collect();
-        if matching_ids.len() == 1
-            && let Some(id) = matching_ids.into_iter().next()
-        {
-            return Ok(id.to_owned());
-        }
-
-        let all_ids: BTreeSet<&str> = modules
-            .iter()
-            .filter_map(|m| m.get("id").and_then(Value::as_str))
-            .filter(|id| !id.is_empty())
-            .collect();
-        if all_ids.len() == 1
-            && let Some(id) = all_ids.into_iter().next()
-        {
-            return Ok(id.to_owned());
-        }
-    }
-    module_dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            Box::new(SimpleError(format!(
-                "cannot infer plugin module id from directory '{}'",
-                module_dir.display()
-            ))) as Box<dyn Error>
-        })
-}
-
-fn verify_module_lazy_auto_target(
-    module_dir: &Path,
-    module_id: &str,
-    trust_store: &RegistryTrustStore,
-) -> Result<LazyVerifiedInstalledModule, Box<dyn Error>> {
-    let native_target = current_native_target_triple();
-    match verify_installed_module_dir_lazy(module_dir, module_id, native_target, trust_store) {
-        Ok(v) => Ok(v),
-        Err(ads_plugin::BundleError::InvalidRegistryIndex(msg))
-            if msg.contains("not found in bundle-index.json") =>
-        {
-            Ok(verify_installed_module_dir_lazy(
-                module_dir,
-                module_id,
-                WASM_TARGET_TRIPLE,
-                trust_store,
-            )?)
-        }
-        Err(err) => Err(Box::new(err)),
-    }
-}
-
-fn load_verified_manifest_lazy(
-    lazy: &LazyVerifiedInstalledModule,
-    core_version: &Version,
-) -> Result<Option<PluginManifest>, Box<dyn Error>> {
-    let Some(path) = lazy.companion_paths().get("manifest.toml") else {
-        return Ok(None);
-    };
-    let text = read_bounded_text(path, MAX_META_BYTES)?;
-    let manifest = PluginManifest::from_toml_str(&text, core_version)?;
-    if manifest.id != lazy.module().id {
-        return Err(Box::new(SimpleError(format!(
-            "manifest id '{}' does not match signed bundle module id '{}'",
-            manifest.id,
-            lazy.module().id
-        ))));
-    }
-    if manifest.kind != lazy.module().kind {
-        return Err(Box::new(SimpleError(format!(
-            "manifest kind '{}' does not match signed bundle module kind '{}'",
-            manifest.kind.as_str(),
-            lazy.module().kind.as_str()
-        ))));
-    }
-    if manifest.abi != lazy.module().abi {
-        return Err(Box::new(SimpleError(format!(
-            "manifest abi '{}' does not match signed bundle module abi '{}'",
-            manifest.abi.as_str(),
-            lazy.module().abi.as_str()
-        ))));
-    }
-    Ok(Some(manifest))
-}
-
-fn load_verified_schema_lazy(
-    lazy: &LazyVerifiedInstalledModule,
-    manifest: Option<&PluginManifest>,
-) -> Result<Option<ConfigSchema>, Box<dyn Error>> {
-    if let Some(m) = manifest
-        && let Some(val) = &m.config_schema
-    {
-        return Ok(Some(ConfigSchema::from_value(val.clone())?));
-    }
-    let Some(path) = lazy.companion_paths().get("config.schema.json") else {
-        return Ok(None);
-    };
-    let text = read_bounded_text(path, MAX_META_BYTES)?;
-    Ok(Some(ConfigSchema::from_json_str(&text)?))
-}
-
-fn read_bounded_text(path: &Path, max_bytes: usize) -> Result<String, Box<dyn Error>> {
-    let meta = fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(Box::new(SimpleError(format!(
-            "refusing to read symlink or non-regular file '{}'",
-            path.display()
-        ))));
-    }
-    let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
-    if meta.len() > max_u64 {
-        return Err(Box::new(SimpleError(format!(
-            "file '{}' exceeds maximum size of {max_bytes} bytes",
-            path.display()
-        ))));
-    }
-    let mut buf = Vec::new();
-    File::open(path)?
-        .take(max_u64.saturating_add(1))
-        .read_to_end(&mut buf)?;
-    if buf.len() > max_bytes {
-        return Err(Box::new(SimpleError(format!(
-            "file '{}' exceeds maximum size of {max_bytes} bytes",
-            path.display()
-        ))));
-    }
-    Ok(String::from_utf8(buf)?)
-}
-
-fn parse_pubkey_list(args: &[String]) -> Result<Vec<[u8; 32]>, Box<dyn Error>> {
-    let mut out = Vec::new();
-    for raw in args {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Err(Box::new(SimpleError(String::from(
-                "public key argument must not be empty",
-            ))));
-        }
-        if let Ok(pk) = parse_pubkey_hex(trimmed) {
-            out.push(pk);
-            continue;
-        }
-        let path = Path::new(trimmed);
-        if path.is_dir() {
-            let mut files = Vec::new();
-            for entry in fs::read_dir(path)? {
-                let p = entry?.path();
-                if p.is_file()
-                    && p.extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("pub"))
-                {
-                    files.push(p);
-                }
-            }
-            files.sort();
-            for file in files {
-                let text = fs::read_to_string(&file)?;
-                out.extend(parse_pubkeys_text(&text)?);
-            }
-        } else if path.is_file() {
-            let text = fs::read_to_string(path)?;
-            let keys = parse_pubkeys_text(&text)?;
-            if keys.is_empty() {
-                return Err(Box::new(SimpleError(format!(
-                    "pubkey file '{}' contains no keys",
-                    path.display()
-                ))));
-            }
-            out.extend(keys);
-        } else {
-            return Err(Box::new(SimpleError(format!(
-                "invalid public key or missing file '{trimmed}'"
-            ))));
-        }
-    }
-    Ok(out)
-}
-
-fn read_peak_rss_kib() -> u64 {
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(status) = fs::read_to_string("/proc/self/status") {
-            for line in status.lines() {
-                if let Some(rest) = line.strip_prefix("VmHWM:") {
-                    if let Some(tok) = rest.split_whitespace().next()
-                        && let Ok(kib) = tok.parse::<u64>()
-                    {
-                        return kib;
-                    }
-                }
-            }
-        }
-        0
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        0
-    }
 }
 
 #[cfg(test)]

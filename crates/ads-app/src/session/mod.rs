@@ -361,6 +361,7 @@ pub fn start_scan(
             job_id: options.job_id.clone(),
             trigger: options.trigger.clone(),
             active_analyzers: active_analyzers_store,
+            active_engines: crate::workspace::active_engine_metas_from_plan(&plan),
         },
     )?;
 
@@ -1088,6 +1089,7 @@ mod tests {
             job_id: None,
             trigger: ads_sink::ScanTrigger::default(),
             active_analyzers: Vec::new(),
+            active_engines: Vec::new(),
         }
     }
 

@@ -12,8 +12,8 @@ use ads_config::{
     ScanProfileConfig, WorkspaceConfig, WorkspaceMode, WorkspacePaths, WorkspaceStore,
 };
 use ads_detect::{
-    AnalyzerBackend, AnalyzerFingerprintMeta, CandidateBackend, DetectionPlan, PlanOptions,
-    ScanProfile,
+    AnalyzerBackend, AnalyzerFingerprintMeta, CandidateBackend, DetectionPlan,
+    DetectionPlanDiagnostics, PlanOptions, ScanProfile, ScratchBudget,
 };
 use ads_export::ExporterRegistry;
 use ads_extract::{
@@ -34,7 +34,9 @@ use crate::fingerprint::{
     collect_active_analyzer_fingerprint_meta, compute_pack_snapshot_digest_hex,
     compute_profile_plan_fingerprint_with_analyzers, plan_options_for_sources,
 };
-use crate::plugins::{PluginLoadWarning, PluginService, autoload_workspace_plugins};
+use crate::plugins::{
+    PluginLoadWarning, PluginService, autoload_workspace_plugins, map_compile_warning,
+};
 
 /// Thread-safe [`KeyLookup`] registry backed by [`ads_reveal::KeyStore`].
 #[derive(Debug, Clone)]
@@ -96,6 +98,8 @@ pub struct WorkspaceOpenOptions {
     pub keystore_backend: Option<Box<dyn OsKeystoreBackend>>,
     /// Optional external linear [`CandidateBackend`]s evaluated before pure-Rust fallback.
     pub candidate_backends: Vec<Arc<dyn CandidateBackend>>,
+    /// When `true`, disables autoloading and registration of all external `Engine` plugins (`--no-engines`).
+    pub disable_engines: bool,
     /// Optional external [`AnalyzerBackend`]s invoked during scans opened from this workspace.
     pub analyzer_backends: Vec<Arc<dyn AnalyzerBackend>>,
     /// When `true`, disables autoloading and registration of all external `Analyzer` plugins (`--no-analyzers`).
@@ -133,6 +137,7 @@ impl Default for WorkspaceOpenOptions {
             host_capabilities: BTreeSet::new(),
             keystore_backend: None,
             candidate_backends: Vec::new(),
+            disable_engines: false,
             analyzer_backends: Vec::new(),
             disable_analyzers: false,
             memory_profile_override: None,
@@ -179,6 +184,7 @@ impl fmt::Debug for WorkspaceOpenOptions {
             .field("host_capabilities", &self.host_capabilities)
             .field("has_custom_keystore", &self.keystore_backend.is_some())
             .field("candidate_backends", &backend_ids)
+            .field("disable_engines", &self.disable_engines)
             .field("analyzer_backends", &analyzer_ids)
             .field("disable_analyzers", &self.disable_analyzers)
             .field("memory_profile_override", &self.memory_profile_override)
@@ -347,8 +353,6 @@ impl Workspace {
             &config.default_scan_profile,
         )?;
 
-        let candidate_backends: Arc<[Arc<dyn CandidateBackend>]> =
-            Arc::from(options.candidate_backends);
         let composite_source_provider = (!options.source_locator_providers.is_empty()).then(|| {
             Arc::new(CompositeSourceLocatorProvider::from_providers(
                 options.source_locator_providers.clone(),
@@ -366,6 +370,8 @@ impl Workspace {
             &store,
             &governor,
             memory_profile,
+            options.disable_engines,
+            options.candidate_backends,
             options.disable_analyzers,
             options.analyzer_backends,
             options.extractor_registry,
@@ -373,6 +379,8 @@ impl Workspace {
             options.locator_delegates,
             options.exporter_registry,
         )?;
+        let candidate_backends: Arc<[Arc<dyn CandidateBackend>]> =
+            Arc::from(autoloaded.candidate_backends);
         let analyzer_backends: Arc<[Arc<dyn AnalyzerBackend>]> =
             Arc::from(autoloaded.analyzer_backends);
         let active_analyzer_meta = collect_active_analyzer_fingerprint_meta(&analyzer_backends);
@@ -581,10 +589,34 @@ impl Workspace {
         self.state_swap.load().warnings.clone()
     }
 
-    /// Returns non-fatal diagnostic warnings produced while loading workspace plugins.
+    /// Returns non-fatal diagnostic warnings produced while loading workspace plugins
+    /// and compiling the active [`DetectionPlan`].
     #[must_use]
-    pub fn plugin_warnings(&self) -> &[PluginLoadWarning] {
-        &self.plugin_warnings
+    pub fn plugin_warnings(&self) -> Vec<PluginLoadWarning> {
+        let mut out = self.plugin_warnings.clone();
+        let state = self.state_swap.load();
+        for warning in state.plan.compile_warnings() {
+            out.push(map_compile_warning(warning));
+        }
+        out
+    }
+
+    /// Returns compilation, tier, backend, and user-regex diagnostics for the currently active
+    /// [`DetectionPlan`]. Uses [`ScratchBudget::default()`] when `scratch_budget` is `None`.
+    #[must_use]
+    pub fn plan_diagnostics(
+        &self,
+        scratch_budget: Option<ScratchBudget>,
+    ) -> DetectionPlanDiagnostics {
+        let budget = scratch_budget.unwrap_or_default();
+        self.state_swap.load().plan.plan_diagnostics(budget)
+    }
+
+    /// Returns metadata for all active external `Engine` plugins attached to the currently active
+    /// [`DetectionPlan`].
+    #[must_use]
+    pub fn active_engine_metas(&self) -> Vec<ads_store::ActiveEngineMeta> {
+        active_engine_metas_from_plan(&self.state_swap.load().plan)
     }
 
     /// Returns a [`PluginService`] bound to this workspace's [`WorkspaceStore`].
@@ -743,6 +775,23 @@ impl Workspace {
         }
         Ok(dir)
     }
+}
+
+pub(crate) fn active_engine_metas_from_plan(
+    plan: &DetectionPlan,
+) -> Vec<ads_store::ActiveEngineMeta> {
+    plan.active_engine_meta()
+        .into_iter()
+        .map(|(backend_id, meta, diag)| ads_store::ActiveEngineMeta {
+            plugin_id: meta.plugin_id,
+            version: meta.version,
+            backend_id,
+            rules_claimed: u32::try_from(diag.claimed_rule_count).unwrap_or(u32::MAX),
+            som_rules: u32::try_from(diag.som_rule_count).unwrap_or(u32::MAX),
+            end_only_rules: u32::try_from(diag.end_only_rule_count).unwrap_or(u32::MAX),
+            fallback_rules: u32::try_from(diag.fallback_rule_count).unwrap_or(u32::MAX),
+        })
+        .collect()
 }
 
 fn load_effective_profile(

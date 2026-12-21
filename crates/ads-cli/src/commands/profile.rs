@@ -1,15 +1,22 @@
 //! `angryscan profile <list|show|create>` command definitions and handlers.
 
+use std::collections::BTreeSet;
 use std::process::ExitCode;
+use std::sync::Arc;
 
-use ads_app::ScanProfileConfig;
+use ads_app::{
+    DetectionPlan, DetectionPlanDiagnostics, PackDiscoveryOptions, PluginLoadWarning,
+    ScanProfileConfig, ScratchBudget, autoload_workspace_engines_keyless, map_compile_warning,
+    plan_options_for_sources,
+};
 use ads_config::{ReadPlanSetting, ScanProfileSetting};
+use ads_pack::{Pack, PackSourceKind};
 use clap::{Args, Subcommand, ValueEnum};
 use serde::Serialize;
 
 use crate::commands::common::{
-    CmdResult, GlobalArgs, PackOverrideArgs, SeverityArg, localize_config_error,
-    open_workspace_store, print_json, resolve_localizer,
+    CmdResult, GlobalArgs, PackOverrideArgs, SeverityArg, localize_and_emit_app_hint,
+    localize_config_error, open_workspace_store, print_json, resolve_localizer,
 };
 
 /// Scan scoring sensitivity profile setting.
@@ -72,6 +79,15 @@ pub enum ProfileCommand {
         /// Profile ID or path to a `.toml` profile file.
         #[arg(value_name = "ID_OR_PATH")]
         id_or_path: String,
+        /// Compile the detection plan keylessly and emit engine/tier/user-regex diagnostics.
+        #[arg(long)]
+        diagnose: bool,
+        /// Disable loading workspace `Engine` plugins when running `--diagnose`.
+        #[arg(long)]
+        no_engines: bool,
+        /// Scratch budget in bytes for `--diagnose` tier estimation.
+        #[arg(long, value_name = "BYTES")]
+        max_scratch_bytes: Option<usize>,
     },
     /// Create and persist `<workspace>/profiles/<ID>.toml`.
     Create {
@@ -104,6 +120,13 @@ struct ProfileCreatedJson {
     id: String,
     path: String,
     profile: ScanProfileConfig,
+}
+
+#[derive(Debug, Serialize)]
+struct ProfileDiagnoseJson {
+    profile: ScanProfileConfig,
+    engine_diagnostics: DetectionPlanDiagnostics,
+    plugin_warnings: Vec<PluginLoadWarning>,
 }
 
 /// Executes `angryscan profile <subcommand>`.
@@ -139,24 +162,29 @@ pub fn execute_profile(global: &GlobalArgs, args: ProfileArgs) -> CmdResult {
                 }
             }
         }
-        ProfileCommand::Show { id_or_path } => {
+        ProfileCommand::Show {
+            id_or_path,
+            diagnose,
+            no_engines,
+            max_scratch_bytes,
+        } => {
             let profile = store
                 .load_profile(&id_or_path)
                 .map_err(|err| localize_config_error(err, &localizer))?;
-            if global.json {
+            if diagnose {
+                execute_profile_show_diagnose(
+                    global,
+                    &store,
+                    &localizer,
+                    args.pack_opts,
+                    profile,
+                    no_engines,
+                    max_scratch_bytes,
+                )?;
+            } else if global.json {
                 print_json(&profile)?;
             } else {
-                println!("id: {}", profile.id);
-                if let Some(desc) = &profile.description {
-                    println!("description: {desc}");
-                }
-                println!("scan_profile: {:?}", profile.scan_profile);
-                println!("read_plan: {:?}", profile.read_plan);
-                println!("enabled_detectors: {:?}", profile.enabled_detectors);
-                println!("disabled_detectors: {:?}", profile.disabled_detectors);
-                println!("min_severity: {:?}", profile.min_severity);
-                println!("include_raw_values: {}", profile.include_raw_values);
-                println!("store_context_radius: {:?}", profile.store_context_radius);
+                print_profile_text(&profile);
             }
         }
         ProfileCommand::Create {
@@ -195,4 +223,135 @@ pub fn execute_profile(global: &GlobalArgs, args: ProfileArgs) -> CmdResult {
     }
 
     Ok(ExitCode::SUCCESS)
+}
+
+fn print_profile_text(profile: &ScanProfileConfig) {
+    println!("id: {}", profile.id);
+    if let Some(desc) = &profile.description {
+        println!("description: {desc}");
+    }
+    println!("scan_profile: {:?}", profile.scan_profile);
+    println!("read_plan: {:?}", profile.read_plan);
+    println!("enabled_detectors: {:?}", profile.enabled_detectors);
+    println!("disabled_detectors: {:?}", profile.disabled_detectors);
+    println!("min_severity: {:?}", profile.min_severity);
+    println!("include_raw_values: {}", profile.include_raw_values);
+    println!("store_context_radius: {:?}", profile.store_context_radius);
+}
+
+#[allow(clippy::too_many_lines)]
+fn execute_profile_show_diagnose(
+    global: &GlobalArgs,
+    store: &ads_app::WorkspaceStore,
+    localizer: &ads_app::Localizer,
+    pack_opts: PackOverrideArgs,
+    profile: ScanProfileConfig,
+    no_engines: bool,
+    max_scratch_bytes: Option<usize>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let discovery = PackDiscoveryOptions {
+        explicit_packs: pack_opts.packs,
+        explicit_pubkeys: pack_opts.pubkeys,
+        allow_untrusted_packs: global.allow_untrusted_packs,
+        ..PackDiscoveryOptions::default()
+    };
+    let loaded_packs = store
+        .load_packs(&discovery)
+        .map_err(|err| localize_config_error(err, localizer))?;
+    for warning in &loaded_packs.warnings {
+        if !global.quiet {
+            eprintln!("{}", warning.format_localized(localizer));
+        }
+    }
+    let sources: Vec<(PackSourceKind, Arc<Pack>)> = loaded_packs
+        .packs
+        .into_iter()
+        .map(|p| (PackSourceKind::External, Arc::new(p)))
+        .collect();
+
+    let loaded_engines = autoload_workspace_engines_keyless(store, no_engines)
+        .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
+    let mut plugin_warnings = loaded_engines.warnings;
+
+    let host_caps = BTreeSet::new();
+    let plan_options = plan_options_for_sources(&profile, &sources, &host_caps)
+        .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
+    let plan = DetectionPlan::from_sources_with_backends(
+        sources,
+        &host_caps,
+        &plan_options,
+        &loaded_engines.engines,
+    )?;
+    for warning in plan.compile_warnings() {
+        plugin_warnings.push(map_compile_warning(warning));
+    }
+
+    let budget = match max_scratch_bytes {
+        Some(bytes) => ScratchBudget::new(bytes)?,
+        None => ScratchBudget::default(),
+    };
+    let engine_diagnostics = plan.plan_diagnostics(budget);
+
+    if global.json {
+        print_json(&ProfileDiagnoseJson {
+            profile,
+            engine_diagnostics,
+            plugin_warnings,
+        })?;
+    } else {
+        print_profile_text(&profile);
+        println!("--- engine_diagnostics ---");
+        println!("rust_tier: {:?}", engine_diagnostics.rust_tier);
+        println!(
+            "dense_dfa_status: {:?}",
+            engine_diagnostics.dense_dfa_status
+        );
+        println!("total_rules: {}", engine_diagnostics.total_rules);
+        println!(
+            "regex_lane_rule_count: {}",
+            engine_diagnostics.regex_lane_rule_count
+        );
+        println!(
+            "anchor_lane_rule_count: {}",
+            engine_diagnostics.anchor_lane_rule_count
+        );
+        println!(
+            "token_lane_rule_count: {}",
+            engine_diagnostics.token_lane_rule_count
+        );
+        println!(
+            "estimated_rust_fallback_rules: {}",
+            engine_diagnostics.estimated_rust_fallback_rules
+        );
+        for backend in &engine_diagnostics.active_backends {
+            println!(
+                "active_backend: {} (claimed={}, som={}, end_only={}, fallback={}, db_bytes={}, scratch_bytes={}, compact_fallback={})",
+                backend.backend_id,
+                backend.claimed_rule_count,
+                backend.som_rule_count,
+                backend.end_only_rule_count,
+                backend.fallback_rule_count,
+                backend.database_bytes,
+                backend.scratch_bytes,
+                backend.compact_fallback_active
+            );
+        }
+        for ur in &engine_diagnostics.user_regex_diagnostics {
+            println!(
+                "user_regex: {} (placement={:?}, pattern_bytes={}, max_match_bytes={}, triggers_dense_dfa_fallback={})",
+                ur.key,
+                ur.placement,
+                ur.pattern_bytes,
+                ur.max_match_bytes,
+                ur.triggers_dense_dfa_fallback
+            );
+        }
+        for w in &engine_diagnostics.warnings {
+            println!("diagnostic_warning: {w}");
+        }
+        for w in &plugin_warnings {
+            println!("plugin_warning: {w}");
+        }
+    }
+    Ok(())
 }

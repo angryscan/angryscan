@@ -30,7 +30,8 @@ pub use mask::{
 };
 pub use plugins::{
     BundleInstallReport, BundleModuleSummary, BundleVerificationReport, InstalledPluginInfo,
-    PluginLoadWarning, PluginService, PluginTrustSummary,
+    LoadedWorkspaceEngines, PluginLoadWarning, PluginService, PluginTrustSummary,
+    autoload_workspace_engines_keyless, map_compile_warning,
 };
 pub use reveal::{RevealContextOptions, RevealContextService};
 pub use secrets::{
@@ -55,9 +56,11 @@ pub use ads_config::{
     validate_connection_config,
 };
 pub use ads_detect::{
-    AnalyzerBackend, AnalyzerFingerprintMeta, AnalyzerOutput, CandidateBackend, CandidateProgram,
-    CandidateRule, CandidateScratch, CompiledUserRegex, DetectionPlan, ExternalSpanSignal,
-    PlanOptions, ScanProfile, UserRegexRule, UserSignature,
+    AnalyzerBackend, AnalyzerFingerprintMeta, AnalyzerOutput, BackendDiagnostics,
+    BackendEngineMeta, CandidateBackend, CandidateCompileWarning, CandidateProgram, CandidateRule,
+    CandidateScratch, CompiledUserRegex, DEFAULT_SCRATCH_MAX_BYTES, DenseDfaStatus, DetectionPlan,
+    DetectionPlanDiagnostics, EngineTier, ExternalSpanSignal, PlanOptions, RuleEnginePlacement,
+    ScanProfile, ScratchBudget, UserRegexRule, UserRuleDiagnostic, UserSignature,
 };
 pub use ads_export::{
     ExportError, ExportFormat, ExportFormatSelector, ExportGroupBy, ExporterRegistry,
@@ -83,8 +86,8 @@ pub use ads_sink::{
     WorkerResultWriter,
 };
 pub use ads_store::{
-    DiffOptions, FacetCounts, ObjectFilter, ObjectPageRequest, ObjectPageResponse, ObjectRow,
-    ObjectSort, ScanDiff, ScanMeta,
+    ActiveEngineMeta, DiffOptions, FacetCounts, ObjectFilter, ObjectPageRequest,
+    ObjectPageResponse, ObjectRow, ObjectSort, ScanDiff, ScanMeta,
 };
 pub use ads_types::{IncludeRawValues, Locator, PluginFaultSummary, ReadPlan, Severity};
 pub use ads_validate::{CustomValidator, NoopCustomValidator, Verdict};

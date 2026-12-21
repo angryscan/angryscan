@@ -6,12 +6,13 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use ads_app::PluginLoadWarning;
 use ads_detect::{
-    DetectionPlan, DetectionScratch, PlanOptions, ReferencePlan, ReferenceScratch, ScratchBudget,
-    scan_text_striped,
+    DetectionPlan, DetectionPlanDiagnostics, DetectionScratch, PlanOptions, ReferencePlan,
+    ReferenceScratch, ScratchBudget, scan_text_striped,
 };
 use ads_pack::compiler::{
     BuildOptions, PackCompileOptions, SigningSource, build_pack_to_file,
@@ -30,6 +31,7 @@ use semver::Version;
 use serde::Serialize;
 
 use crate::commands::common::{CmdResult, SimpleError};
+use crate::commands::plugin_loader::{load_ephemeral_plugins, read_peak_rss_kib};
 use crate::corpus::{
     CorpusMiss, CorpusReport, CorpusRunOptions, CorpusSplit, DetectorMetrics, ParityMismatch,
     run_corpus_with_parity,
@@ -259,6 +261,24 @@ pub enum PackCommand {
         /// Number of timed iterations (>= 1).
         #[arg(long, default_value_t = 5)]
         iterations: usize,
+        /// Unpacked installed plugin module directory (or parent directory of module directories).
+        #[arg(long = "plugin-dir", action = clap::ArgAction::Append, value_name = "DIR")]
+        plugin_dirs: Vec<PathBuf>,
+        /// Ed25519 public key (64-hex string, `.pub` file, or directory of `.pub` files) for plugins.
+        #[arg(long = "plugin-pubkey", action = clap::ArgAction::Append, value_name = "PATH_OR_HEX")]
+        plugin_pubkeys: Vec<String>,
+        /// Disable loading external `Engine` plugins (pure-Rust engine only).
+        #[arg(long)]
+        no_engines: bool,
+        /// Number of concurrent worker threads (>= 1).
+        #[arg(long, default_value_t = 1)]
+        threads: usize,
+        /// Stripe chunk size in bytes passed to `scan_text_striped` (> 0).
+        #[arg(long, default_value_t = 65_536)]
+        stripe_bytes: usize,
+        /// Output format (`text` or `json`).
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
     },
 }
 
@@ -336,7 +356,24 @@ pub fn execute_pack(pack_args: PackArgs) -> CmdResult {
             pubkey,
             input,
             iterations,
-        } => cmd_bench(&packs, &pubkey, &input, iterations)?,
+            plugin_dirs,
+            plugin_pubkeys,
+            no_engines,
+            threads,
+            stripe_bytes,
+            format,
+        } => cmd_bench(&PackBenchOptions {
+            packs: &packs,
+            pubkeys: &pubkey,
+            input: &input,
+            iterations,
+            plugin_dirs: &plugin_dirs,
+            plugin_pubkeys: &plugin_pubkeys,
+            no_engines,
+            threads,
+            stripe_bytes,
+            format,
+        })?,
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -1377,52 +1414,250 @@ fn cmd_export(
     Ok(())
 }
 
-fn cmd_bench(
-    packs: &[PathBuf],
-    pubkeys: &[PathBuf],
-    input: &Path,
+struct PackBenchOptions<'a> {
+    packs: &'a [PathBuf],
+    pubkeys: &'a [PathBuf],
+    input: &'a Path,
     iterations: usize,
-) -> Result<(), Box<dyn Error>> {
-    const BENCH_STRIPE_BYTES: usize = 64 * 1024;
+    plugin_dirs: &'a [PathBuf],
+    plugin_pubkeys: &'a [String],
+    no_engines: bool,
+    threads: usize,
+    stripe_bytes: usize,
+    format: OutputFormat,
+}
 
-    if iterations < 1 {
+#[derive(Debug, Serialize)]
+struct PackBenchJsonReport {
+    packs: usize,
+    detectors: usize,
+    input_bytes: usize,
+    threads: usize,
+    stripe_bytes: usize,
+    aggregate_bytes: usize,
+    iterations: usize,
+    warmup: usize,
+    findings: usize,
+    compile_ms: f64,
+    median_ms: f64,
+    mean_ms: f64,
+    throughput_mb_s: f64,
+    throughput_mib_s: f64,
+    peak_rss: String,
+    peak_rss_bytes: Option<u64>,
+    hybrid_gave_up_count: u64,
+    engine_diagnostics: DetectionPlanDiagnostics,
+    plugin_warnings: Vec<PluginLoadWarning>,
+}
+
+struct BarrierState {
+    arrived: usize,
+    generation: usize,
+    aborted: bool,
+}
+
+/// Reusable multi-thread barrier that immediately unblocks waiting threads if any worker
+/// exits early or panics (preventing `std::sync::Barrier` deadlocks in `std::thread::scope`).
+struct AbortableBarrier {
+    total: usize,
+    state: Mutex<BarrierState>,
+    condvar: Condvar,
+}
+
+impl AbortableBarrier {
+    fn new(total: usize) -> Self {
+        Self {
+            total,
+            state: Mutex::new(BarrierState {
+                arrived: 0,
+                generation: 0,
+                aborted: false,
+            }),
+            condvar: Condvar::new(),
+        }
+    }
+
+    fn abort(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.aborted = true;
+        self.condvar.notify_all();
+    }
+
+    fn wait(&self) -> Result<(), String> {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.aborted {
+            return Err(String::from("benchmark aborted due to worker failure"));
+        }
+        let generation = guard.generation;
+        guard.arrived += 1;
+        if guard.arrived == self.total {
+            guard.arrived = 0;
+            guard.generation = guard.generation.wrapping_add(1);
+            self.condvar.notify_all();
+            return Ok(());
+        }
+        while !guard.aborted && guard.generation == generation {
+            guard = self
+                .condvar
+                .wait(guard)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        if guard.aborted {
+            Err(String::from("benchmark aborted due to worker failure"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+struct BarrierAbortGuard<'a> {
+    barrier: &'a AbortableBarrier,
+    disarmed: bool,
+}
+
+impl<'a> BarrierAbortGuard<'a> {
+    const fn new(barrier: &'a AbortableBarrier) -> Self {
+        Self {
+            barrier,
+            disarmed: false,
+        }
+    }
+
+    const fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for BarrierAbortGuard<'_> {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.barrier.abort();
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn cmd_bench(opts: &PackBenchOptions<'_>) -> Result<(), Box<dyn Error>> {
+    const WARMUP_ITERATIONS: usize = 1;
+
+    if opts.iterations < 1 {
         return Err(Box::new(SimpleError(String::from(
             "--iterations must be >= 1",
         ))));
     }
+    if opts.threads < 1 {
+        return Err(Box::new(SimpleError(String::from(
+            "--threads must be >= 1",
+        ))));
+    }
+    if opts.stripe_bytes == 0 {
+        return Err(Box::new(SimpleError(String::from(
+            "--stripe-bytes must be > 0",
+        ))));
+    }
 
-    let loaded = load_verified_packs(packs, pubkeys)?;
+    let loaded = load_verified_packs(opts.packs, opts.pubkeys)?;
     let sources: Vec<(PackSourceKind, Arc<Pack>)> = loaded
         .iter()
         .cloned()
         .map(|p| (PackSourceKind::External, p))
         .collect();
 
+    let loaded_plugins = load_ephemeral_plugins(
+        opts.plugin_dirs,
+        opts.plugin_pubkeys,
+        &BTreeMap::new(),
+        false,
+        !opts.no_engines,
+        true,
+    )?;
+
     let compile_start = Instant::now();
-    let plan = DetectionPlan::from_sources_with_options(
+    let plan = Arc::new(DetectionPlan::from_sources_with_backends(
         sources,
         &BTreeSet::new(),
         &PlanOptions::default(),
-    )?;
+        &loaded_plugins.engines,
+    )?);
     let compile_elapsed = compile_start.elapsed();
-    let mut scratch = DetectionScratch::new(&plan, ScratchBudget::default())?;
 
-    let raw_bytes = fs::read(input)?;
+    let mut plugin_warnings = loaded_plugins.warnings;
+    for warning in plan.compile_warnings() {
+        plugin_warnings.push(ads_app::map_compile_warning(warning));
+    }
+
+    let raw_bytes = fs::read(opts.input)?;
     let input_cow = String::from_utf8_lossy(&raw_bytes);
     let text = input_cow.as_ref();
     let input_bytes = text.len();
+    let aggregate_bytes = opts.threads.saturating_mul(input_bytes);
+    let stripe_bytes = opts.stripe_bytes;
+    let iterations = opts.iterations;
+    let threads = opts.threads;
 
-    // Warmup iteration
-    let warmup = scan_text_striped(&plan, &mut scratch, text, BENCH_STRIPE_BYTES, None)?;
-    let findings_count = warmup.findings.len();
-
+    let barrier = Arc::new(AbortableBarrier::new(threads));
     let mut durations = Vec::with_capacity(iterations);
-    for _ in 0..iterations {
-        let start = Instant::now();
-        let out = scan_text_striped(&plan, &mut scratch, text, BENCH_STRIPE_BYTES, None)?;
-        std::hint::black_box(out.findings.len());
-        durations.push(start.elapsed());
-    }
+    let mut findings_count = 0usize;
+    let mut total_hybrid_gave_up: u64 = 0;
+
+    std::thread::scope(|scope| -> Result<(), Box<dyn Error>> {
+        let mut handles = Vec::with_capacity(threads);
+        for tid in 0..threads {
+            let plan_ref = Arc::clone(&plan);
+            let barrier_ref = Arc::clone(&barrier);
+            handles.push(
+                scope.spawn(move || -> Result<(usize, u64, Vec<Duration>), String> {
+                    let mut abort_guard = BarrierAbortGuard::new(&barrier_ref);
+                    let mut scratch = DetectionScratch::new(&plan_ref, ScratchBudget::default())
+                        .map_err(|e| e.to_string())?;
+                    // Warmup iteration (excluded from hybrid_gave_up_count delta)
+                    let warmup_out =
+                        scan_text_striped(&plan_ref, &mut scratch, text, stripe_bytes, None)
+                            .map_err(|e| e.to_string())?;
+                    let warmup_findings = warmup_out.findings.len();
+                    let after_warmup_gave_up = scratch.hybrid_gave_up_count();
+
+                    let mut thread_durations = if tid == 0 {
+                        Vec::with_capacity(iterations)
+                    } else {
+                        Vec::new()
+                    };
+
+                    for _ in 0..iterations {
+                        barrier_ref.wait()?;
+                        let start = (tid == 0).then(Instant::now);
+                        let out =
+                            scan_text_striped(&plan_ref, &mut scratch, text, stripe_bytes, None)
+                                .map_err(|e| e.to_string())?;
+                        std::hint::black_box(out.findings.len());
+                        barrier_ref.wait()?;
+                        if let Some(s) = start {
+                            thread_durations.push(s.elapsed());
+                        }
+                    }
+
+                    abort_guard.disarm();
+                    let post_warmup_gave_up = scratch
+                        .hybrid_gave_up_count()
+                        .saturating_sub(after_warmup_gave_up);
+                    Ok((warmup_findings, post_warmup_gave_up, thread_durations))
+                }),
+            );
+        }
+
+        for (tid, handle) in handles.into_iter().enumerate() {
+            let (wf, gave_up, td) = handle
+                .join()
+                .map_err(|_| SimpleError(String::from("bench worker thread panicked")))?
+                .map_err(SimpleError)?;
+            if tid == 0 {
+                findings_count = wf;
+                durations = td;
+            }
+            total_hybrid_gave_up = total_hybrid_gave_up.saturating_add(gave_up);
+        }
+        Ok(())
+    })?;
 
     durations.sort();
     let median = median_duration(&durations);
@@ -1431,22 +1666,62 @@ fn cmd_bench(
 
     let median_secs = median.as_secs_f64().max(1e-9);
     #[allow(clippy::cast_precision_loss)]
-    let bytes_f64 = input_bytes as f64;
+    let bytes_f64 = aggregate_bytes as f64;
     let decimal_mb_per_sec = (bytes_f64 / 1_000_000.0) / median_secs;
     let binary_mib_per_sec = (bytes_f64 / (1024.0 * 1024.0)) / median_secs;
-    let peak_rss = read_peak_rss_display();
+    let peak_rss_kib = read_peak_rss_kib();
+    let peak_rss_bytes = peak_rss_kib.map(|kib| kib.saturating_mul(1024));
+    let peak_rss = peak_rss_kib.map_or_else(|| String::from("N/A"), |kib| format!("{kib} kB"));
+    let engine_diagnostics = plan.plan_diagnostics(ScratchBudget::default());
 
-    println!("packs={}", loaded.len());
-    println!("detectors={}", plan.detector_count());
-    println!("input_bytes={input_bytes}");
-    println!("compile_ms={:.3}", compile_elapsed.as_secs_f64() * 1000.0);
-    println!("findings={findings_count}");
-    println!("iterations={iterations}");
-    println!("median_ms={:.3}", median.as_secs_f64() * 1000.0);
-    println!("mean_ms={:.3}", mean.as_secs_f64() * 1000.0);
-    println!("throughput_mb_s={decimal_mb_per_sec:.2} MB/s");
-    println!("throughput_mib_s={binary_mib_per_sec:.2} MiB/s");
-    println!("peak_rss={peak_rss}");
+    match opts.format {
+        OutputFormat::Json => {
+            let report = PackBenchJsonReport {
+                packs: loaded.len(),
+                detectors: plan.detector_count(),
+                input_bytes,
+                threads,
+                stripe_bytes,
+                aggregate_bytes,
+                iterations,
+                warmup: WARMUP_ITERATIONS,
+                findings: findings_count,
+                compile_ms: compile_elapsed.as_secs_f64() * 1000.0,
+                median_ms: median.as_secs_f64() * 1000.0,
+                mean_ms: mean.as_secs_f64() * 1000.0,
+                throughput_mb_s: decimal_mb_per_sec,
+                throughput_mib_s: binary_mib_per_sec,
+                peak_rss,
+                peak_rss_bytes,
+                hybrid_gave_up_count: total_hybrid_gave_up,
+                engine_diagnostics,
+                plugin_warnings,
+            };
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        OutputFormat::Text => {
+            for warning in &plugin_warnings {
+                eprintln!("warning: {warning}");
+            }
+            println!("packs={}", loaded.len());
+            println!("detectors={}", plan.detector_count());
+            println!("input_bytes={input_bytes}");
+            println!("threads={threads}");
+            println!("stripe_bytes={stripe_bytes}");
+            println!("aggregate_bytes={aggregate_bytes}");
+            println!("compile_ms={:.3}", compile_elapsed.as_secs_f64() * 1000.0);
+            println!("findings={findings_count}");
+            println!("iterations={iterations}");
+            println!("warmup={WARMUP_ITERATIONS}");
+            println!("median_ms={:.3}", median.as_secs_f64() * 1000.0);
+            println!("mean_ms={:.3}", mean.as_secs_f64() * 1000.0);
+            println!("throughput_mb_s={decimal_mb_per_sec:.2} MB/s");
+            println!("throughput_mib_s={binary_mib_per_sec:.2} MiB/s");
+            println!("peak_rss={peak_rss}");
+            println!("hybrid_gave_up_count={total_hybrid_gave_up}");
+            println!("rust_tier={:?}", engine_diagnostics.rust_tier);
+        }
+    }
     Ok(())
 }
 
@@ -1459,24 +1734,6 @@ fn median_duration(sorted: &[Duration]) -> Duration {
         sorted[n / 2]
     } else {
         (sorted[n / 2 - 1] + sorted[n / 2]) / 2
-    }
-}
-
-fn read_peak_rss_display() -> String {
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(status) = fs::read_to_string("/proc/self/status") {
-            for line in status.lines() {
-                if let Some(rest) = line.strip_prefix("VmHWM:") {
-                    return rest.trim().to_owned();
-                }
-            }
-        }
-        String::from("N/A")
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        String::from("N/A")
     }
 }
 
@@ -1872,6 +2129,30 @@ tests:
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn abortable_barrier_unblocks_waiting_threads_when_worker_exits_early() {
+        let barrier = std::sync::Arc::new(super::AbortableBarrier::new(2));
+        let res = std::thread::scope(|scope| {
+            let b0 = std::sync::Arc::clone(&barrier);
+            let h0 = scope.spawn(move || -> Result<(), String> {
+                let mut guard = super::BarrierAbortGuard::new(&b0);
+                b0.wait()?;
+                guard.disarm();
+                Ok(())
+            });
+
+            let b1 = std::sync::Arc::clone(&barrier);
+            let h1 = scope.spawn(move || -> Result<(), String> {
+                let _guard = super::BarrierAbortGuard::new(&b1);
+                Err(String::from("simulated worker failure"))
+            });
+
+            (h0.join().unwrap(), h1.join().unwrap())
+        });
+        assert!(res.0.is_err(), "waiting thread must unblock with Err");
+        assert!(res.1.is_err());
     }
 
     #[test]

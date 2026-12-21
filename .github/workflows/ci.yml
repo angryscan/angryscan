@@ -58,6 +58,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run Rust format, tree invariants, clippy, tests & C-ABI audits
         run: bash scripts/check.sh --skip-deny --skip-specs --release-abi
+      - name: Enforce zero libloading in pure-Rust core & C-ABI crates
+        run: |
+          tree="$(cargo tree -e normal,build -p ads-pattern -p ads-engine-rust -p ads-detect -p ads-capi -p ads-capi-detect)"
+          if grep -E '(^|[^a-zA-Z0-9_-])libloading v' <<< "$tree"; then
+            echo "ERROR: forbidden libloading dependency found in ads-pattern/ads-engine-rust/ads-detect/ads-capi/ads-capi-detect" >&2
+            exit 1
+          fi
 
   windows-latest:
     name: Windows (ads-mem, ads-reveal & workspace check)
