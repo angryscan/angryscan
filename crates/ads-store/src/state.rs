@@ -61,6 +61,7 @@ pub(crate) struct RuntimeState {
     pub(crate) next_object_id: u64,
     pub(crate) object_checkpoint_count: u64,
     pub(crate) saw_completed_in_wal: bool,
+    pub(crate) hybrid_gave_up_count: u64,
     pub(crate) live_index: Option<LiveIndexBuilder>,
 }
 
@@ -155,6 +156,13 @@ impl RuntimeState {
                         cursor,
                     },
                 );
+            }
+            WalRecord::EngineMetrics {
+                hybrid_gave_up_delta,
+            } => {
+                self.hybrid_gave_up_count = self
+                    .hybrid_gave_up_count
+                    .saturating_add(hybrid_gave_up_delta);
             }
         }
     }
@@ -471,6 +479,7 @@ pub(crate) fn build_scan_summary_from_runtime(
         total_occurrences: counts.total_occurrences,
         plugin_faults,
         byte_progress_ratio,
+        hybrid_gave_up_count: runtime.hybrid_gave_up_count,
     }
 }
 

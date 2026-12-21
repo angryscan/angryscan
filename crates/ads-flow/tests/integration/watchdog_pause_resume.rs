@@ -2664,6 +2664,7 @@ fn pause_during_non_striped_zip_extraction_discards_staged_and_resumes_cleanly()
         job_id: None,
         trigger: ads_store::ScanTrigger::default(),
         active_analyzers: Vec::new(),
+        active_engines: Vec::new(),
     };
     let store1 = Arc::new(
         ScanStore::create_with_telemetry(

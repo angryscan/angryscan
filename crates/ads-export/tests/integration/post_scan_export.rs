@@ -244,6 +244,7 @@ fn make_store_config(include_raw_values: bool) -> ScanStoreConfig {
         job_id: None,
         trigger: ads_store::ScanTrigger::default(),
         active_analyzers: Vec::new(),
+        active_engines: Vec::new(),
     }
 }
 

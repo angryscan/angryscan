@@ -1082,6 +1082,8 @@ fn snapshot_never_dips_across_record_selected_and_mark_discovery_finished() {
 
 #[derive(Clone)]
 enum TestDeVal {
+    Bool(bool),
+    F64(f64),
     U64(u64),
     U32(u32),
     U16(u16),
@@ -1244,6 +1246,8 @@ impl<'de> serde::Deserializer<'de> for TestDeVal {
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
         match self {
+            Self::Bool(v) => visitor.visit_bool(v),
+            Self::F64(v) => visitor.visit_f64(v),
             Self::U64(v) => visitor.visit_u64(v),
             Self::U32(v) => visitor.visit_u32(v),
             Self::U16(v) => visitor.visit_u16(v),
@@ -1937,4 +1941,84 @@ fn memory_sink_aggregates_skipped_by_reason_with_invariant() {
     );
     assert_eq!(summary.skipped_by_reason.get("unknown"), Some(&1));
     assert_serde_contract::<ScanSummary>();
+}
+
+#[test]
+fn memory_sink_accumulates_hybrid_gave_up_count() {
+    let gov = make_governor(64 * KIB);
+    let sink = MemoryBackedResultSink::new(gov);
+
+    sink.report_hybrid_gave_up(0).expect("zero delta");
+    sink.report_hybrid_gave_up(3).expect("first delta");
+    sink.report_hybrid_gave_up(5).expect("second delta");
+
+    let summary = sink.finalize().expect("finalize");
+    assert_eq!(summary.hybrid_gave_up_count, 8);
+
+    sink.close();
+    assert_eq!(sink.report_hybrid_gave_up(1), Err(SinkError::Closed));
+}
+
+#[test]
+fn scan_summary_deserializes_legacy_without_hybrid_gave_up_count() {
+    use serde::Deserialize;
+
+    let legacy_stats = TestDeVal::Map(vec![
+        (
+            "discovered_total",
+            TestDeVal::Map(vec![
+                ("count", TestDeVal::U64(1)),
+                ("bytes", TestDeVal::U64(10)),
+            ]),
+        ),
+        (
+            "selected_for_scan",
+            TestDeVal::Map(vec![
+                ("count", TestDeVal::U64(1)),
+                ("bytes", TestDeVal::U64(10)),
+            ]),
+        ),
+        (
+            "skipped_pre_scan",
+            TestDeVal::Map(vec![
+                ("count", TestDeVal::U64(0)),
+                ("bytes", TestDeVal::U64(0)),
+            ]),
+        ),
+        (
+            "completed_scanned",
+            TestDeVal::Map(vec![
+                ("count", TestDeVal::U64(1)),
+                ("bytes", TestDeVal::U64(10)),
+            ]),
+        ),
+        (
+            "skipped_during_scan",
+            TestDeVal::Map(vec![
+                ("count", TestDeVal::U64(0)),
+                ("bytes", TestDeVal::U64(0)),
+            ]),
+        ),
+        (
+            "errored_during_scan",
+            TestDeVal::Map(vec![
+                ("count", TestDeVal::U64(0)),
+                ("bytes", TestDeVal::U64(0)),
+            ]),
+        ),
+        ("discovery_finished", TestDeVal::Bool(true)),
+    ]);
+    let legacy_summary = TestDeVal::Map(vec![
+        ("stats", legacy_stats),
+        ("affected_objects", TestDeVal::U64(0)),
+        ("clean_objects", TestDeVal::U64(1)),
+        ("skipped_objects", TestDeVal::U64(0)),
+        ("errored_objects", TestDeVal::U64(0)),
+        ("total_occurrences", TestDeVal::U64(0)),
+        ("plugin_faults", TestDeVal::Seq(Vec::new())),
+        ("byte_progress_ratio", TestDeVal::F64(1.0)),
+    ]);
+    let summary = ScanSummary::deserialize(legacy_summary).expect("deserialize legacy ScanSummary");
+    assert_eq!(summary.clean_objects, 1);
+    assert_eq!(summary.hybrid_gave_up_count, 0);
 }

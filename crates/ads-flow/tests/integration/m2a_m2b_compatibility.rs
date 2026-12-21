@@ -266,6 +266,7 @@ fn run_scan_and_collect(
         job_id: None,
         trigger: ads_store::ScanTrigger::default(),
         active_analyzers: Vec::new(),
+        active_engines: Vec::new(),
     };
 
     let governor = make_balanced_governor();

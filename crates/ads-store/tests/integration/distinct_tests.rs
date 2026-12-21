@@ -74,6 +74,7 @@ fn make_config(spill_threshold_bytes: usize) -> ScanStoreConfig {
         job_id: None,
         trigger: ads_store::ScanTrigger::default(),
         active_analyzers: Vec::new(),
+        active_engines: Vec::new(),
     }
 }
 

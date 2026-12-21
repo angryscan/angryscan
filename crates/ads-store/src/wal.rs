@@ -100,6 +100,11 @@ pub enum WalRecord {
         /// Opaque UTF-8 resume cursor supplied by the data source or connector.
         cursor: String,
     },
+    /// Incremental engine-level telemetry counters (e.g. `HybridDfa` `GaveUp` fallbacks).
+    EngineMetrics {
+        /// Incremental count of pure-Rust `HybridDfa` `GaveUp` fallbacks observed.
+        hybrid_gave_up_delta: u64,
+    },
 }
 
 /// Result of replaying `ledger/wal.seg`.

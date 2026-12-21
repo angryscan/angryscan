@@ -1124,3 +1124,232 @@ fn streaming_include_value_hmac_opt_in_and_skipped_by_reason() {
         }
     }
 }
+
+#[test]
+fn streaming_sink_accumulates_hybrid_gave_up_count() {
+    let (plan, packs) = build_test_plan();
+    let gov = test_governor();
+    let (writer, _buf) = SharedBufferWriter::new();
+    let sink = StreamingExportSink::new(
+        Box::new(writer),
+        &plan,
+        &packs,
+        gov,
+        StreamingExportConfig {
+            format: StreamExportFormat::Jsonl,
+            ..StreamingExportConfig::default()
+        },
+    )
+    .unwrap();
+
+    sink.report_hybrid_gave_up(0).expect("zero delta");
+    sink.report_hybrid_gave_up(6).expect("first delta");
+    sink.report_hybrid_gave_up(9).expect("second delta");
+
+    let summary = sink.finalize().expect("finalize");
+    assert_eq!(summary.hybrid_gave_up_count, 15);
+
+    sink.close();
+    assert_eq!(
+        sink.report_hybrid_gave_up(1),
+        Err(ads_sink::SinkError::Closed)
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn multithreaded_pipeline_propagates_hybrid_gave_up_to_streaming_export_sink() {
+    use std::sync::atomic::AtomicBool;
+
+    use ads_extract::ExtractorRegistry;
+    use ads_flow::{FsDataSource, FsDiscoveryConfig, PipelineConfig, ScanPipeline};
+    use ads_mem::{MemoryPlan, MemoryProfile, PoolCapacities};
+    use ads_sink::TelemetryTracker;
+    use tempfile::TempDir;
+
+    let sk = SigningKey::from_bytes(&[14u8; 32]);
+    let dicts = InMemoryDictionaryProvider::new();
+    let scoring = ScoringConfig {
+        prior: 0.0,
+        report_threshold: 0.5,
+        pattern_llr: 2.0,
+        field_weights: BTreeMap::new(),
+        context_weights: BTreeMap::new(),
+        left_ctx: 0,
+        right_ctx: 0,
+        full_cell_llr: 0.0,
+        field_token_weights: BTreeMap::new(),
+        peer_detector_weights: BTreeMap::new(),
+        high_recall_threshold: None,
+        external_llr_weight: 1.0,
+    };
+    let mask_val = ciborium::Value::serialized(&MaskConfig {
+        strategy: MaskStrategy::PreserveFormat,
+        keep_first: 2,
+        keep_last: 2,
+        mask_char: '*',
+    })
+    .unwrap();
+    let normalizer = ciborium::Value::serialized(&Normalizer::Raw).unwrap();
+    let validators = ciborium::Value::serialized(&Vec::<ValidatorSpec>::new()).unwrap();
+    let recognizer = ciborium::Value::serialized(&RecognizerSpec::Regex).unwrap();
+    let scoring_val = ciborium::Value::serialized(&scoring).unwrap();
+
+    let mut owned_keys = Vec::with_capacity(66);
+    let mut owned_pats = Vec::with_capacity(66);
+    for i in 0..64 {
+        owned_keys.push(format!("stress.rule.{i:02}"));
+        if i == 0 {
+            owned_pats.push(String::from(r"[ab]{1,18}a[ab]{1,18}Z"));
+        } else {
+            owned_pats.push(format!(r"R{i:02}[A-Z]{{4}}[0-9]{{4}}"));
+        }
+    }
+    owned_keys.push(String::from("stress.dense.overlap"));
+    owned_pats.push(String::from(r"\d{2,4}"));
+    owned_keys.push(String::from("stress.card"));
+    owned_pats.push(String::from(r"\d{4} \d{4} \d{4} \d{4}"));
+
+    let mut detectors = Vec::with_capacity(66);
+    for i in 0..owned_keys.len() {
+        let boundary = if i == 65 {
+            BoundaryRule::symmetric(BoundarySpec::Digit)
+        } else {
+            BoundaryRule::default()
+        };
+        detectors.push(
+            cbor!({
+                "key" => owned_keys[i].as_str(),
+                "version" => "1.0.0",
+                "severity" => "medium",
+                "category" => "stress",
+                "jurisdiction" => "global",
+                "pattern" => owned_pats[i].as_str(),
+                "capabilities_required" => [],
+                "boundary" => ciborium::Value::serialized(&boundary).unwrap(),
+                "normalizer" => normalizer.clone(),
+                "normalizer_version" => 1u64,
+                "validators" => validators.clone(),
+                "recognizer" => recognizer.clone(),
+                "scoring" => scoring_val.clone(),
+                "mask_default" => mask_val.clone(),
+            })
+            .unwrap(),
+        );
+    }
+
+    let payload = cbor!({
+        "pack_id" => "ads.stress.export",
+        "pack_version" => "1.0.0",
+        "min_engine_abi" => 1u64,
+        "detectors" => detectors,
+        "dictionaries" => ciborium::Value::serialized(&dicts).unwrap(),
+        "locales" => ciborium::Value::serialized(&BTreeMap::<String, String>::new()).unwrap()
+    })
+    .unwrap();
+    let mut cbor_bytes = Vec::new();
+    ciborium::into_writer(&payload, &mut cbor_bytes).unwrap();
+    let compressed = compress_to_vec(cbor_bytes.as_slice(), CompressionLevel::Fastest);
+
+    let vk = sk.verifying_key();
+    let key_id = compute_pack_key_id(vk.as_bytes());
+    let mut header = Vec::with_capacity(64);
+    header.extend_from_slice(ADSPACK_MAGIC);
+    header.extend_from_slice(&64u32.to_le_bytes());
+    header.extend_from_slice(&0u32.to_le_bytes());
+    header.extend_from_slice(&key_id);
+    header.extend_from_slice(&(cbor_bytes.len() as u64).to_le_bytes());
+    header.extend_from_slice(&(compressed.len() as u64).to_le_bytes());
+
+    let mut sign_input = Vec::with_capacity(header.len() + compressed.len());
+    sign_input.extend_from_slice(&header);
+    sign_input.extend_from_slice(&compressed);
+    let sig = sk.sign(&sign_input);
+
+    let mut pack_bytes = Vec::with_capacity(sign_input.len() + 64);
+    pack_bytes.extend_from_slice(&header);
+    pack_bytes.extend_from_slice(&sig.to_bytes());
+    pack_bytes.extend_from_slice(&compressed);
+
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(vk.as_bytes()).unwrap();
+    let pack = Arc::new(Pack::from_bytes(&pack_bytes, &trust, &PackLoadLimits::default()).unwrap());
+    let plan = Arc::new(DetectionPlan::from_pack(Arc::clone(&pack), &BTreeSet::new()).unwrap());
+
+    let mut thrash = String::with_capacity(140_000);
+    let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+    for idx in 0..120_000 {
+        rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        thrash.push(if (rng >> 63) == 1 { 'a' } else { 'b' });
+        if idx > 0 && idx % 30_000 == 0 {
+            thrash.push('Z');
+        }
+    }
+    thrash.push('Z');
+
+    let input_dir = TempDir::new().unwrap();
+    std::fs::write(input_dir.path().join("thrash_a.txt"), &thrash).unwrap();
+    std::fs::write(input_dir.path().join("thrash_b.txt"), &thrash).unwrap();
+
+    let caps = PoolCapacities {
+        compute_scratch: 16 * 1024 * 1024,
+        chunk_slab_arena: 16 * 1024 * 1024,
+        container_state: 8 * 1024 * 1024,
+        findings_stream: 16 * 1024 * 1024,
+    };
+    let total =
+        caps.compute_scratch + caps.chunk_slab_arena + caps.container_state + caps.findings_stream;
+    let gov = Arc::new(MemoryGovernor::from_plan(MemoryPlan {
+        profile: MemoryProfile::Balanced,
+        host_ram_bytes: total.max(64 * 1024 * 1024),
+        cgroup_v2_max_bytes: None,
+        effective_ceiling_bytes: total.max(64 * 1024 * 1024),
+        total_budget_bytes: total,
+        pools: caps,
+        container_admission_slots: 2,
+        io_threads: 1,
+        cpu_threads: 2,
+    }));
+    let telemetry = Arc::new(TelemetryTracker::new());
+    let (writer, _buf) = SharedBufferWriter::new();
+    let sink = Arc::new(
+        StreamingExportSink::with_telemetry_packs(
+            Box::new(writer),
+            &plan,
+            &[pack],
+            Arc::clone(&gov),
+            Arc::clone(&telemetry),
+            StreamingExportConfig {
+                format: StreamExportFormat::Jsonl,
+                ..StreamingExportConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+
+    let source = FsDataSource::new(FsDiscoveryConfig::new(vec![input_dir.path().to_path_buf()]))
+        .expect("fs source");
+    let pipeline = ScanPipeline::new(PipelineConfig {
+        io_threads: 1,
+        cpu_threads: 2,
+        ..PipelineConfig::default()
+    });
+    let report = pipeline
+        .run(
+            &source,
+            Arc::clone(&plan),
+            Arc::new(ExtractorRegistry::with_builtin_extractors()),
+            Arc::clone(&gov),
+            Arc::clone(&sink) as Arc<dyn ResultSink>,
+            Arc::clone(&telemetry),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("multithreaded streaming run");
+
+    assert!(
+        report.hybrid_gave_up_count > 0,
+        "expected multithreaded streaming run to trigger HybridDfa GaveUp"
+    );
+    let summary = sink.finalize().expect("finalize streaming sink");
+    assert_eq!(summary.hybrid_gave_up_count, report.hybrid_gave_up_count);
+}

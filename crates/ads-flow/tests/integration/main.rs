@@ -1,6 +1,7 @@
 mod context_store_policy;
 mod e2e_flow_extract_store;
 mod fs_data_source;
+mod hybrid_gave_up_telemetry;
 mod m2a_m2b_compatibility;
 mod pipeline_execution;
 mod stdin_data_source;

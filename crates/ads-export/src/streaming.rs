@@ -202,6 +202,7 @@ struct SinkState {
     findings_written: u64,
     summary_occurrences: u64,
     plugin_faults: BTreeMap<String, PluginFaultSummary>,
+    hybrid_gave_up_count: u64,
 }
 
 impl fmt::Debug for SinkState {
@@ -619,6 +620,7 @@ impl StreamingExportSink {
             findings_written: 0,
             summary_occurrences: 0,
             plugin_faults: BTreeMap::new(),
+            hybrid_gave_up_count: 0,
         };
 
         Ok(Self {
@@ -742,6 +744,7 @@ impl ResultSink for StreamingExportSink {
             total_occurrences: state.summary_occurrences.max(state.findings_written),
             plugin_faults: aggregate_plugin_faults(state.plugin_faults.values()),
             byte_progress_ratio: snapshot.byte_progress_ratio,
+            hybrid_gave_up_count: state.hybrid_gave_up_count,
         })
     }
 
@@ -785,6 +788,21 @@ impl ResultSink for StreamingExportSink {
     fn record_state_transition(&self, _state: ScanLifecycleState) -> Result<(), SinkError> {
         if self.core.is_closed() {
             return Err(SinkError::Closed);
+        }
+        Ok(())
+    }
+
+    fn report_hybrid_gave_up(&self, delta: u64) -> Result<(), SinkError> {
+        let mut state = self
+            .core
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if state.closed {
+            return Err(SinkError::Closed);
+        }
+        if delta > 0 {
+            state.hybrid_gave_up_count = state.hybrid_gave_up_count.saturating_add(delta);
         }
         Ok(())
     }

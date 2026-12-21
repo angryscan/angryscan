@@ -69,6 +69,7 @@ fn make_config(untrusted_packs_allowed: bool, untrusted_pack_ids: Vec<String>) -
         job_id: None,
         trigger: ScanTrigger::default(),
         active_analyzers: Vec::new(),
+        active_engines: Vec::new(),
     }
 }
 
@@ -1339,4 +1340,150 @@ fn m3b_external_analyzer_utf8_span_and_active_analyzers_roundtrip() {
     )]);
     ciborium::into_writer(&fake_map, &mut unknown_cbor).expect("encode fake cbor");
     assert!(ciborium::from_reader::<LocatorSegment, _>(unknown_cbor.as_slice()).is_err());
+}
+
+#[test]
+fn active_engines_roundtrip_legacy_and_resume_preservation() {
+    use ads_store::{ActiveEngineMeta, SCAN_META_SCHEMA_VERSION};
+
+    assert_eq!(SCAN_META_SCHEMA_VERSION, 1);
+
+    let tmp = TempDir::new().expect("tempdir");
+    let engine_meta = ActiveEngineMeta {
+        plugin_id: String::from("org.angryscan.vectorscan"),
+        version: String::from("0.1.0"),
+        backend_id: String::from("vectorscan-5.4.11"),
+        rules_claimed: 42,
+        som_rules: 30,
+        end_only_rules: 12,
+        fallback_rules: 3,
+    };
+    let mut cfg = make_config(false, Vec::new());
+    cfg.active_engines = vec![engine_meta.clone()];
+
+    let store = ScanStore::create(tmp.path(), cfg, make_governor()).expect("create store");
+    let scan_dir = store.scan_dir().to_path_buf();
+    assert_eq!(store.meta().active_engines, vec![engine_meta.clone()]);
+
+    store
+        .record_state_transition(ScanLifecycleState::Paused { epoch: 0 })
+        .expect("pause");
+    drop(store);
+
+    let resumed = ScanStore::open_for_resume(&scan_dir, make_governor()).expect("open_for_resume");
+    assert_eq!(resumed.meta().epoch, 1);
+    assert_eq!(resumed.meta().active_engines, vec![engine_meta.clone()]);
+    resumed.finalize().expect("finalize");
+    drop(resumed);
+
+    let ro = ScanStore::open_readonly(&scan_dir).expect("open_readonly");
+    assert_eq!(ro.meta().active_engines, vec![engine_meta]);
+
+    // Legacy meta.json without `active_engines` deserializes cleanly.
+    let mut legacy_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(scan_dir.join("meta.json")).expect("read raw meta"))
+            .expect("parse json");
+    let obj = legacy_json.as_object_mut().expect("json object");
+    assert!(obj.remove("active_engines").is_some());
+    let legacy_meta: ScanMeta =
+        serde_json::from_value(legacy_json).expect("deserialize legacy ScanMeta");
+    assert_eq!(legacy_meta.schema_version, 1);
+    assert_eq!(legacy_meta.active_engines, Vec::<ActiveEngineMeta>::new());
+
+    // Empty `active_engines` is omitted on serialization (`skip_serializing_if`).
+    let serialized_empty = serde_json::to_value(&legacy_meta).expect("serialize empty");
+    assert!(
+        serialized_empty
+            .as_object()
+            .expect("obj")
+            .get("active_engines")
+            .is_none()
+    );
+}
+
+#[test]
+fn report_hybrid_gave_up_zero_skips_wal_and_nonzero_persists_through_replay_and_manifest() {
+    use ads_store::IndexManifest;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let cfg = make_config(false, Vec::new());
+    let store = ScanStore::create(tmp.path(), cfg, make_governor()).expect("create store");
+    let scan_dir = store.scan_dir().to_path_buf();
+    let wal_path = scan_dir.join("ledger").join("wal.seg");
+
+    let wal_len_before = fs::metadata(&wal_path).expect("wal meta before").len();
+    store
+        .report_hybrid_gave_up(0)
+        .expect("zero delta should succeed");
+    let wal_len_after_zero = fs::metadata(&wal_path).expect("wal meta after zero").len();
+    assert_eq!(
+        wal_len_after_zero, wal_len_before,
+        "report_hybrid_gave_up(0) must NOT write a record to wal.seg"
+    );
+
+    store.report_hybrid_gave_up(4).expect("report 4");
+    store.report_hybrid_gave_up(7).expect("report 7");
+    let wal_len_after_nonzero = fs::metadata(&wal_path)
+        .expect("wal meta after nonzero")
+        .len();
+    assert!(
+        wal_len_after_nonzero > wal_len_before,
+        "non-zero delta must append WalRecord::EngineMetrics to wal.seg"
+    );
+
+    store
+        .record_state_transition(ScanLifecycleState::Paused { epoch: 0 })
+        .expect("pause");
+    drop(store);
+
+    // Lazy readonly path + export_lazy_resume_state
+    let ro_paused = ScanStore::open_readonly(&scan_dir).expect("open_readonly paused");
+    assert_eq!(ro_paused.scan_summary().hybrid_gave_up_count, 11);
+    let _lazy_resume = ro_paused.export_resume_state();
+    drop(ro_paused);
+
+    // Resume and add more gave-up counts
+    let resumed = ScanStore::open_for_resume(&scan_dir, make_governor()).expect("open_for_resume");
+    resumed.report_hybrid_gave_up(5).expect("report 5");
+    let final_summary = resumed.finalize().expect("finalize");
+    assert_eq!(final_summary.hybrid_gave_up_count, 16);
+    resumed.close();
+    assert_eq!(resumed.report_hybrid_gave_up(0), Err(SinkError::Closed));
+    drop(resumed);
+
+    // Reopen readonly (lazy manifest path)
+    let ro_manifest = ScanStore::open_readonly(&scan_dir).expect("open_readonly manifest");
+    assert_eq!(ro_manifest.scan_summary().hybrid_gave_up_count, 16);
+    assert!(matches!(
+        ro_manifest.report_hybrid_gave_up(0),
+        Err(SinkError::Io(_))
+    ));
+    drop(ro_manifest);
+
+    // Legacy index/manifest.json without `hybrid_gave_up_count` deserializes cleanly as 0
+    let manifest_path = scan_dir.join("index").join("manifest.json");
+    let mut manifest_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest_path).expect("read manifest"))
+            .expect("parse manifest");
+    let removed = manifest_json
+        .get_mut("persisted_summary")
+        .and_then(|v| v.get_mut("scan_summary"))
+        .and_then(|v| v.as_object_mut())
+        .and_then(|obj| obj.remove("hybrid_gave_up_count"));
+    assert!(removed.is_some());
+    let legacy_manifest: IndexManifest =
+        serde_json::from_value(manifest_json).expect("deserialize legacy manifest");
+    assert_eq!(
+        legacy_manifest
+            .persisted_summary
+            .expect("persisted_summary")
+            .scan_summary
+            .hybrid_gave_up_count,
+        0
+    );
+
+    // Remove manifest to force full WAL replay path on open_readonly
+    fs::remove_file(&manifest_path).expect("remove manifest");
+    let ro_replay = ScanStore::open_readonly(&scan_dir).expect("open_readonly replay");
+    assert_eq!(ro_replay.scan_summary().hybrid_gave_up_count, 16);
 }

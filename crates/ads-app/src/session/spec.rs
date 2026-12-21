@@ -689,6 +689,7 @@ mod tests {
             job_id: None,
             trigger: ScanTrigger::Manual,
             active_analyzers: Vec::new(),
+            active_engines: Vec::new(),
         };
         let entry = index_entry_from_meta(&meta, raw_targets);
         assert_eq!(

@@ -294,6 +294,8 @@ pub struct PipelineRunReport {
     pub findings_emitted: u64,
     /// Terminal lifecycle state reached by the pipeline run (`Completed` or `Paused`).
     pub lifecycle_state: ScanLifecycleState,
+    /// Total count of pure-Rust `HybridDfa` `GaveUp` fallbacks observed across workers.
+    pub hybrid_gave_up_count: u64,
 }
 
 impl Default for PipelineRunReport {
@@ -305,6 +307,7 @@ impl Default for PipelineRunReport {
             objects_processed: 0,
             findings_emitted: 0,
             lifecycle_state: ScanLifecycleState::Completed,
+            hybrid_gave_up_count: 0,
         }
     }
 }
