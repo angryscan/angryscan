@@ -1,4 +1,4 @@
-//! In-process native `ADS_ABI_V1` (v1.1 + v1.2) loader backed by `libloading` with strict RAII
+//! In-process native `ADS_ABI_V1` (v1.1 + v1.2 + v1.3) loader backed by `libloading` with strict RAII
 //! teardown (`shutdown(state)` executes strictly before `dlclose`).
 
 use std::cell::Cell;

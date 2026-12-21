@@ -1469,3 +1469,186 @@ fn s1_scratch_budget_4096_sparse_passes_dense_exceeds() {
         "expected ScratchLimitExceeded(limit=4096), got {err:?}"
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn plan_diagnostics_deducts_external_budget_sequentially_and_normalizes_zero_budget() {
+    use std::sync::Mutex;
+
+    struct BudgetRecordingBackend {
+        backend_id: &'static str,
+        claim_key: &'static str,
+        scratch_bytes: usize,
+        observed_budgets: Arc<Mutex<Vec<usize>>>,
+    }
+
+    struct BudgetRecordingProgram {
+        backend_id: String,
+        scratch_bytes: usize,
+        observed_budgets: Arc<Mutex<Vec<usize>>>,
+    }
+
+    struct DummyScratch(usize);
+
+    impl CandidateScratch for DummyScratch {
+        fn memory_bytes(&self) -> usize {
+            self.0
+        }
+
+        fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
+            Some(self)
+        }
+    }
+
+    impl CandidateProgram for BudgetRecordingProgram {
+        fn new_scratch(
+            &self,
+            budget: ScratchBudget,
+        ) -> Result<Box<dyn CandidateScratch>, DetectError> {
+            let validated = ScratchBudget::new(budget.max_bytes)?;
+            if self.scratch_bytes > validated.max_bytes {
+                return Err(DetectError::ScratchLimitExceeded {
+                    used_or_requested: self.scratch_bytes,
+                    limit: validated.max_bytes,
+                });
+            }
+            Ok(Box::new(DummyScratch(self.scratch_bytes)))
+        }
+
+        fn scratch_bytes(&self) -> usize {
+            self.scratch_bytes
+        }
+
+        fn scan_window(
+            &self,
+            _scratch: &mut dyn CandidateScratch,
+            _ctx: &ScanWindowContext<'_>,
+            _out: &mut Vec<CandidateSpan>,
+        ) -> Result<(), DetectError> {
+            Ok(())
+        }
+
+        fn program_diagnostics(&self, budget: ScratchBudget) -> Option<BackendDiagnostics> {
+            self.observed_budgets.lock().unwrap().push(budget.max_bytes);
+            Some(BackendDiagnostics {
+                backend_id: self.backend_id.clone(),
+                database_bytes: 1024,
+                scratch_bytes: self.scratch_bytes as u64,
+                claimed_rule_count: 1,
+                som_rule_count: 1,
+                end_only_rule_count: 0,
+                fallback_rule_count: 0,
+                compact_fallback_active: false,
+            })
+        }
+    }
+
+    impl CandidateBackend for BudgetRecordingBackend {
+        fn backend_id(&self) -> &str {
+            self.backend_id
+        }
+
+        fn supported_capabilities(&self) -> &[&str] {
+            &[]
+        }
+
+        fn claim_rule(&self, rule: CandidateRule<'_>) -> bool {
+            rule.key() == self.claim_key
+        }
+
+        fn compile(
+            &self,
+            _rules: &[CandidateRule<'_>],
+        ) -> Result<Box<dyn CandidateProgram>, DetectError> {
+            Ok(Box::new(BudgetRecordingProgram {
+                backend_id: self.backend_id.to_owned(),
+                scratch_bytes: self.scratch_bytes,
+                observed_budgets: Arc::clone(&self.observed_budgets),
+            }))
+        }
+    }
+
+    let obs_a = Arc::new(Mutex::new(Vec::new()));
+    let obs_b = Arc::new(Mutex::new(Vec::new()));
+    let backend_a: Arc<dyn CandidateBackend> = Arc::new(BudgetRecordingBackend {
+        backend_id: "ext_a",
+        claim_key: "u.a",
+        scratch_bytes: 20_000,
+        observed_budgets: Arc::clone(&obs_a),
+    });
+    let backend_b: Arc<dyn CandidateBackend> = Arc::new(BudgetRecordingBackend {
+        backend_id: "ext_b",
+        claim_key: "u.b",
+        scratch_bytes: 12_000,
+        observed_budgets: Arc::clone(&obs_b),
+    });
+
+    let options = PlanOptions {
+        user_regexes: vec![
+            UserRegexRule {
+                key: String::from("u.a"),
+                pattern: String::from("AAA[0-9]{4}"),
+                severity: Severity::Medium,
+                boundary_mode: UserSigBoundary::WholeWord,
+                case_insensitive: false,
+                mask_default: default_mask(),
+            },
+            UserRegexRule {
+                key: String::from("u.b"),
+                pattern: String::from("BBB[0-9]{4}"),
+                severity: Severity::Medium,
+                boundary_mode: UserSigBoundary::WholeWord,
+                case_insensitive: false,
+                mask_default: default_mask(),
+            },
+            UserRegexRule {
+                key: String::from("u.rust"),
+                pattern: String::from(r"\p{Cyrillic}{4}"),
+                severity: Severity::Medium,
+                boundary_mode: UserSigBoundary::WholeWord,
+                case_insensitive: false,
+                mask_default: default_mask(),
+            },
+        ],
+        ..PlanOptions::default()
+    };
+
+    let plan = DetectionPlan::from_sources_with_backends(
+        std::iter::empty(),
+        &BTreeSet::new(),
+        &options,
+        &[backend_a, backend_b],
+    )
+    .unwrap();
+
+    // 1. Explicit budget 50_000 -> ext_a gets 50_000, ext_b gets 30_000, Rust gets 18_000 -> DenseDfa
+    let diag_50k = plan.plan_diagnostics(ScratchBudget::new(50_000).unwrap());
+    assert_eq!(diag_50k.rust_tier, EngineTier::DenseDfa);
+    assert_eq!(*obs_a.lock().unwrap(), vec![50_000]);
+    assert_eq!(*obs_b.lock().unwrap(), vec![30_000]);
+
+    // 2. Zero budget normalizes to DEFAULT_SCRATCH_MAX_BYTES before sequential deduction
+    obs_a.lock().unwrap().clear();
+    obs_b.lock().unwrap().clear();
+    let diag_zero = plan.plan_diagnostics(ScratchBudget { max_bytes: 0 });
+    assert_eq!(diag_zero.rust_tier, EngineTier::DenseDfa);
+    assert_eq!(
+        *obs_a.lock().unwrap(),
+        vec![ads_detect::DEFAULT_SCRATCH_MAX_BYTES]
+    );
+    assert_eq!(
+        *obs_b.lock().unwrap(),
+        vec![ads_detect::DEFAULT_SCRATCH_MAX_BYTES - 20_000]
+    );
+
+    // 3. Tight budget 22_000 -> ext_b clamped to ADS_SCRATCH_MIN_BYTES (4096), Rust -> CompactFallback
+    obs_a.lock().unwrap().clear();
+    obs_b.lock().unwrap().clear();
+    let diag_22k = plan.plan_diagnostics(ScratchBudget::new(22_000).unwrap());
+    assert_eq!(diag_22k.rust_tier, EngineTier::CompactFallback);
+    assert_eq!(*obs_a.lock().unwrap(), vec![22_000]);
+    assert_eq!(
+        *obs_b.lock().unwrap(),
+        vec![ads_detect::ADS_SCRATCH_MIN_BYTES]
+    );
+}

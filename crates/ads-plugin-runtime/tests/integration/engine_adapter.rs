@@ -1149,3 +1149,235 @@ fn load_in_process_enforces_trust_and_loads_verified_engine() {
     assert_eq!(meta.plugin_id, "test.engine.v13");
     assert_eq!(meta.version, "1.3.0");
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn normal_mode_incremental_budget_check_in_scan_normal_and_nfa_starts() {
+    let dir = TempDir::new().expect("tempdir");
+    let budget_13k = ScratchBudget::new(13_000).expect("13000 budget");
+
+    // 1. EndOnly variable-length dense input triggers ScratchLimitExceeded inside emit_nfa_verified_starts
+    {
+        let adapter = load_v13_adapter(
+            &dir,
+            r#"{"scenario":"end_only_var","rule_statuses":"1","scratch_bytes":1024}"#,
+            16 * 1024 * 1024,
+        );
+        let rule = user_regex_rule(
+            "u.dense_end",
+            "a[a-z]{0,500}b",
+            UserSigBoundary::Substring,
+            false,
+        );
+        let program = adapter
+            .compile_with_fallback(&[CandidateRule::UserRegex(&rule)])
+            .expect("compile")
+            .program
+            .expect("program");
+        assert!(
+            !program
+                .program_diagnostics(budget_13k)
+                .expect("diag")
+                .compact_fallback_active
+        );
+        let mut scratch = program.new_scratch(budget_13k).expect("normal scratch");
+        let text = format!("{}b", "a".repeat(400));
+        let ctx = ScanWindowContext {
+            text: &text,
+            core_range: 0..text.len(),
+            is_bof: true,
+            is_eof: true,
+            is_cell: false,
+        };
+        let mut out = Vec::new();
+        let err = program
+            .scan_window(scratch.as_mut(), &ctx, &mut out)
+            .expect_err("dense EndOnly input must fail incrementally with ScratchLimitExceeded");
+        assert!(
+            matches!(err, DetectError::ScratchLimitExceeded { limit: 13_000, .. }),
+            "expected ScratchLimitExceeded(limit=13000), got {err:?}"
+        );
+        assert!(
+            out.len()
+                .saturating_mul(std::mem::size_of::<ads_detect::CandidateSpan>())
+                < 13_000,
+            "out grew beyond budget before failing: {} spans",
+            out.len()
+        );
+    }
+
+    // 2. MayHaveLeftOkOverlap dense input triggers ScratchLimitExceeded inside emit_nfa_verified_starts
+    {
+        let adapter = load_v13_adapter(
+            &dir,
+            r#"{"scenario":"som_overlap_stripe","rule_statuses":"2","scratch_bytes":1024}"#,
+            16 * 1024 * 1024,
+        );
+        let rule = user_regex_rule(
+            "u.dense_overlap",
+            "a[a-z]{0,500}b",
+            UserSigBoundary::Substring,
+            false,
+        );
+        let program = adapter
+            .compile_with_fallback(&[CandidateRule::UserRegex(&rule)])
+            .expect("compile")
+            .program
+            .expect("program");
+        assert_eq!(
+            program.rule_placement(0),
+            Some(RuleEnginePlacement::ExternalEngineSomInnerCheck)
+        );
+        let mut scratch = program.new_scratch(budget_13k).expect("normal scratch");
+        let text = format!("{}b", "a".repeat(400));
+        let ctx = ScanWindowContext {
+            text: &text,
+            core_range: 0..text.len(),
+            is_bof: true,
+            is_eof: true,
+            is_cell: false,
+        };
+        let mut out = Vec::new();
+        let err = program
+            .scan_window(scratch.as_mut(), &ctx, &mut out)
+            .expect_err("dense MayHaveLeftOkOverlap input must fail incrementally with ScratchLimitExceeded");
+        assert!(
+            matches!(err, DetectError::ScratchLimitExceeded { limit: 13_000, .. }),
+            "expected ScratchLimitExceeded(limit=13000), got {err:?}"
+        );
+        assert!(
+            out.len()
+                .saturating_mul(std::mem::size_of::<ads_detect::CandidateSpan>())
+                < 13_000,
+            "out grew beyond budget before failing: {} spans",
+            out.len()
+        );
+    }
+
+    // 3. scan_normal fixed-length push checks budget incrementally (overflow_300 fits match_buf in 13_000 B,
+    //    but pushing 300 CandidateSpans exceeds 13_000 B).
+    {
+        let adapter = load_v13_adapter(
+            &dir,
+            r#"{"scenario":"overflow_300","rule_statuses":"1","scratch_bytes":1024}"#,
+            16 * 1024 * 1024,
+        );
+        let rule = user_regex_rule("u.fixed", "ABCD", UserSigBoundary::Substring, false);
+        let program = adapter
+            .compile_with_fallback(&[CandidateRule::UserRegex(&rule)])
+            .expect("compile")
+            .program
+            .expect("program");
+        let mut scratch = program.new_scratch(budget_13k).expect("normal scratch");
+        let text = "ABCD";
+        let ctx = ScanWindowContext {
+            text,
+            core_range: 0..text.len(),
+            is_bof: true,
+            is_eof: true,
+            is_cell: false,
+        };
+        let mut out = Vec::new();
+        let err = program
+            .scan_window(scratch.as_mut(), &ctx, &mut out)
+            .expect_err("300 fixed-length pushes must exceed 13000 B budget");
+        assert!(
+            matches!(err, DetectError::ScratchLimitExceeded { limit: 13_000, .. }),
+            "expected ScratchLimitExceeded(limit=13000), got {err:?}"
+        );
+        assert!(
+            out.len()
+                .saturating_mul(std::mem::size_of::<ads_detect::CandidateSpan>())
+                < 13_000,
+            "out grew beyond budget before failing: {} spans",
+            out.len()
+        );
+    }
+}
+
+#[test]
+fn compact_fallback_diagnostics_scratch_bytes_and_hybrid_rust_tier_consistency() {
+    let dir = TempDir::new().expect("tempdir");
+    let adapter = Arc::new(load_v13_adapter(
+        &dir,
+        r#"{"rule_statuses":"2","scratch_bytes":65536}"#,
+        16 * 1024 * 1024,
+    ));
+
+    let r_ascii = user_regex_rule("u.tok", "TOK-[0-9]{4}", UserSigBoundary::WholeWord, false);
+    let program = adapter
+        .compile_with_fallback(&[CandidateRule::UserRegex(&r_ascii)])
+        .expect("compile")
+        .program
+        .expect("program");
+
+    let budget_64k = ScratchBudget::new(65_536).expect("64 KiB budget");
+    let pdiag = program.program_diagnostics(budget_64k).expect("diag");
+    assert!(pdiag.compact_fallback_active);
+    assert_eq!(
+        pdiag.scratch_bytes,
+        std::mem::size_of::<ads_pattern::PatternScratch>() as u64
+    );
+
+    let options = PlanOptions {
+        user_regexes: vec![
+            UserRegexRule {
+                key: "u.tok".to_owned(),
+                pattern: "TOK-[0-9]{4}".to_owned(),
+                severity: Severity::High,
+                boundary_mode: UserSigBoundary::WholeWord,
+                case_insensitive: false,
+                mask_default: MaskConfig::default(),
+            },
+            UserRegexRule {
+                key: "u.cyr".to_owned(),
+                pattern: r"\p{Cyrillic}{4}".to_owned(),
+                severity: Severity::High,
+                boundary_mode: UserSigBoundary::WholeWord,
+                case_insensitive: false,
+                mask_default: MaskConfig::default(),
+            },
+        ],
+        ..PlanOptions::default()
+    };
+    let plan = DetectionPlan::from_sources_with_backends(
+        std::iter::empty(),
+        &BTreeSet::new(),
+        &options,
+        &[adapter],
+    )
+    .expect("compile hybrid plan");
+
+    let diag = plan.plan_diagnostics(budget_64k);
+    assert_eq!(diag.active_backends.len(), 1);
+    assert!(diag.active_backends[0].compact_fallback_active);
+    assert_eq!(
+        diag.active_backends[0].scratch_bytes,
+        std::mem::size_of::<ads_pattern::PatternScratch>() as u64
+    );
+    assert_eq!(
+        diag.rust_tier,
+        ads_detect::EngineTier::DenseDfa,
+        "compact fallback external backend must not falsely push pure-Rust lane to CompactFallback"
+    );
+
+    let scratch = plan
+        .new_scratch(budget_64k)
+        .expect("new_scratch at 64 KiB must succeed");
+    assert!(scratch.memory_bytes() <= 65_536);
+}
+
+#[test]
+fn compile_with_fallback_rejects_nullable_pattern_directly() {
+    let dir = TempDir::new().expect("tempdir");
+    let adapter = load_v13_adapter(&dir, "{}", 16 * 1024 * 1024);
+    let r_nullable = user_regex_rule("u.nullable", "a?", UserSigBoundary::Substring, false);
+
+    let err = adapter
+        .compile_with_fallback(&[CandidateRule::UserRegex(&r_nullable)])
+        .expect_err("compile_with_fallback must reject nullable pattern (min_match_bytes == 0)");
+    assert!(
+        matches!(err, DetectError::InvalidArgument(_)),
+        "expected InvalidArgument, got {err:?}"
+    );
+}

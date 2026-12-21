@@ -457,21 +457,26 @@ impl DetectionPlan {
     /// Returns a complete compilation, tier, and per-user-regex diagnostics snapshot for `budget`.
     #[must_use]
     pub fn plan_diagnostics(&self, budget: ScratchBudget) -> DetectionPlanDiagnostics {
-        let active_backends: Vec<BackendDiagnostics> = self
-            .inner
-            .external_backends
-            .iter()
-            .map(|ext| external_backend_diagnostics(ext, budget))
-            .collect();
-
         let effective_total_budget = if budget.max_bytes() == 0 {
             DEFAULT_SCRATCH_MAX_BYTES
         } else {
             budget.max_bytes()
         };
-        let ext_scratch_bytes = active_backends.iter().fold(0usize, |acc, b| {
-            acc.saturating_add(usize::try_from(b.scratch_bytes).unwrap_or(usize::MAX))
-        });
+
+        let mut active_backends = Vec::with_capacity(self.inner.external_backends.len());
+        let mut ext_scratch_bytes = 0usize;
+        for ext in &self.inner.external_backends {
+            let remaining = ScratchBudget {
+                max_bytes: effective_total_budget
+                    .saturating_sub(ext_scratch_bytes)
+                    .max(ADS_SCRATCH_MIN_BYTES),
+            };
+            let diag = external_backend_diagnostics(ext, remaining);
+            ext_scratch_bytes = ext_scratch_bytes
+                .saturating_add(usize::try_from(diag.scratch_bytes).unwrap_or(usize::MAX));
+            active_backends.push(diag);
+        }
+
         let remaining_rust_budget = effective_total_budget
             .saturating_sub(ext_scratch_bytes)
             .max(ADS_SCRATCH_MIN_BYTES);

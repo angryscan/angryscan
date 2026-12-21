@@ -212,6 +212,12 @@ impl CandidateBackend for PluginEngineAdapter {
                     rule.key()
                 ))
             })?;
+            if linear.min_match_bytes() == 0 {
+                return Err(DetectError::InvalidArgument(format!(
+                    "rule '{}' at index {rule_index} is nullable (min_match_bytes == 0)",
+                    rule.key()
+                )));
+            }
             let boundary = rule.boundary().clone();
             let exported = linear
                 .export(Dialect::Vectorscan, boundary.clone())
@@ -480,15 +486,21 @@ impl CandidateProgram for PluginEngineProgram {
     }
 
     fn program_diagnostics(&self, budget: ScratchBudget) -> Option<BackendDiagnostics> {
+        let compact_fallback_active = self.uses_compact_fallback(budget);
+        let scratch_bytes = if compact_fallback_active {
+            size_of::<PatternScratch>() as u64
+        } else {
+            self.scratch_bytes() as u64
+        };
         Some(BackendDiagnostics {
             backend_id: self.backend_id.clone(),
             database_bytes: self.native_program.database_bytes(),
-            scratch_bytes: self.scratch_bytes() as u64,
+            scratch_bytes,
             claimed_rule_count: self.rules.len(),
             som_rule_count: self.som_rule_count,
             end_only_rule_count: self.end_only_rule_count,
             fallback_rule_count: self.fallback_rule_count,
-            compact_fallback_active: self.uses_compact_fallback(budget),
+            compact_fallback_active,
         })
     }
 
@@ -554,23 +566,17 @@ impl PluginEngineProgram {
                                 {
                                     return Ok(());
                                 }
-                                let projected_bytes = out
-                                    .len()
-                                    .saturating_add(1)
-                                    .saturating_mul(size_of::<CandidateSpan>())
-                                    .saturating_add(ps_bytes);
-                                if projected_bytes > max_budget_bytes {
-                                    return Err(DetectError::ScratchLimitExceeded {
-                                        used_or_requested: projected_bytes,
-                                        limit: max_budget_bytes,
-                                    });
-                                }
-                                out.push(CandidateSpan {
-                                    rule_index,
-                                    start: pos,
-                                    end,
-                                });
-                                Ok(())
+                                push_candidate_checked(
+                                    out,
+                                    CandidateSpan {
+                                        rule_index,
+                                        start: pos,
+                                        end,
+                                    },
+                                    0,
+                                    ps_bytes,
+                                    max_budget_bytes,
+                                )
                             },
                         )
                         .map_err(map_pattern_budget_err)?;
@@ -595,6 +601,7 @@ impl PluginEngineProgram {
     ) -> Result<(), DetectError> {
         let (raw_matches, pattern_scratch, ps_limit) =
             native.scan_window_with_pattern_scratch(ctx.text.as_bytes(), max_budget_bytes)?;
+        let base_bytes = max_budget_bytes.saturating_sub(ps_limit);
         let rule_statuses = self.native_program.rule_statuses();
 
         for m in raw_matches {
@@ -658,11 +665,17 @@ impl PluginEngineProgram {
                             .boundary
                             .check_left_boundary(ctx.text, start, ctx.is_bof)
                     {
-                        out.push(CandidateSpan {
-                            rule_index,
-                            start,
-                            end,
-                        });
+                        push_candidate_checked(
+                            out,
+                            CandidateSpan {
+                                rule_index,
+                                start,
+                                end,
+                            },
+                            base_bytes,
+                            pattern_scratch.total_bytes(),
+                            max_budget_bytes,
+                        )?;
                     }
                 } else {
                     let lo = align_utf8_right(ctx.text, end.saturating_sub(rule.max_match_bytes))
@@ -680,7 +693,8 @@ impl PluginEngineProgram {
                             hi,
                             end,
                             pattern_scratch,
-                            ps_limit,
+                            base_bytes,
+                            max_budget_bytes,
                             out,
                         )?;
                     }
@@ -704,11 +718,17 @@ impl PluginEngineProgram {
                         .boundary
                         .check_left_boundary(ctx.text, som_start, ctx.is_bof)
                 {
-                    out.push(CandidateSpan {
-                        rule_index,
-                        start: som_start,
-                        end,
-                    });
+                    push_candidate_checked(
+                        out,
+                        CandidateSpan {
+                            rule_index,
+                            start: som_start,
+                            end,
+                        },
+                        base_bytes,
+                        pattern_scratch.total_bytes(),
+                        max_budget_bytes,
+                    )?;
                 }
 
                 if rule.overlap_class == SuffixOverlapClass::MayHaveLeftOkOverlap
@@ -733,7 +753,8 @@ impl PluginEngineProgram {
                             hi,
                             end,
                             pattern_scratch,
-                            ps_limit,
+                            base_bytes,
+                            max_budget_bytes,
                             out,
                         )?;
                     }
@@ -745,6 +766,30 @@ impl PluginEngineProgram {
     }
 }
 
+fn push_candidate_checked(
+    out: &mut Vec<CandidateSpan>,
+    span: CandidateSpan,
+    base_bytes: usize,
+    pattern_scratch_bytes: usize,
+    max_budget_bytes: usize,
+) -> Result<(), DetectError> {
+    let projected_bytes = base_bytes
+        .saturating_add(pattern_scratch_bytes)
+        .saturating_add(
+            out.len()
+                .saturating_add(1)
+                .saturating_mul(size_of::<CandidateSpan>()),
+        );
+    if projected_bytes > max_budget_bytes {
+        return Err(DetectError::ScratchLimitExceeded {
+            used_or_requested: projected_bytes,
+            limit: max_budget_bytes,
+        });
+    }
+    out.push(span);
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_nfa_verified_starts(
     rule_index: usize,
@@ -754,9 +799,19 @@ fn emit_nfa_verified_starts(
     hi: usize,
     end: usize,
     pattern_scratch: &mut PatternScratch,
-    ps_limit: usize,
+    base_bytes: usize,
+    max_budget_bytes: usize,
     out: &mut Vec<CandidateSpan>,
 ) -> Result<(), DetectError> {
+    let out_bytes = out.len().saturating_mul(size_of::<CandidateSpan>());
+    let used_before_ps = base_bytes.saturating_add(out_bytes);
+    if used_before_ps >= max_budget_bytes {
+        return Err(DetectError::ScratchLimitExceeded {
+            used_or_requested: used_before_ps.saturating_add(pattern_scratch.total_bytes()),
+            limit: max_budget_bytes,
+        });
+    }
+    let ps_limit = max_budget_bytes.saturating_sub(used_before_ps);
     pattern_scratch
         .prepare_for(&rule.pattern, ps_limit)
         .map_err(map_pattern_budget_err)?;
@@ -768,11 +823,17 @@ fn emit_nfa_verified_starts(
                 .is_anchored_match_with_scratch(&ctx.text[s..end], pattern_scratch)
                 .map_err(map_pattern_budget_err)?
         {
-            out.push(CandidateSpan {
-                rule_index,
-                start: s,
-                end,
-            });
+            push_candidate_checked(
+                out,
+                CandidateSpan {
+                    rule_index,
+                    start: s,
+                    end,
+                },
+                base_bytes,
+                pattern_scratch.total_bytes(),
+                max_budget_bytes,
+            )?;
         }
         if s == hi {
             break;
