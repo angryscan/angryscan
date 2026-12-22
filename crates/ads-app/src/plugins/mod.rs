@@ -3,6 +3,7 @@
 //! `ExporterRegistry`, `SharedSupervisorAttemptObserver`).
 
 mod autoload;
+mod connectors;
 mod service;
 
 use std::fmt;
@@ -33,6 +34,7 @@ pub(crate) use autoload::autoload_workspace_plugins;
 pub use autoload::{
     LoadedWorkspaceEngines, autoload_workspace_engines_keyless, load_verified_engine_from_lazy,
 };
+pub use connectors::{ConnectorFactory, ConnectorRegistry, OpenedConnection};
 pub use service::PluginService;
 
 pub(crate) const WASM_TARGET_TRIPLE: &str = "wasm32-wasip2";
@@ -83,6 +85,12 @@ pub enum PluginLoadWarning {
     /// An enabled `Engine` plugin was skipped because it cannot run in trusted `NativeInProcess` mode
     /// (e.g., `Untrusted` or `isolation = "out-of-process"`).
     UnsupportedEngineIsolation {
+        /// Plugin module ID.
+        plugin_id: String,
+    },
+    /// An enabled `Connector` plugin was blocked because it cannot run in trusted `NativeInProcess` mode
+    /// (e.g., `Untrusted` with auto-policy or explicit `isolation = "out-of-process"`).
+    UnsupportedConnectorIsolation {
         /// Plugin module ID.
         plugin_id: String,
     },
@@ -161,6 +169,12 @@ impl fmt::Display for PluginLoadWarning {
                 write!(
                     f,
                     "skipped engine plugin '{plugin_id}': engine plugins require trusted native in-process execution"
+                )
+            }
+            Self::UnsupportedConnectorIsolation { plugin_id } => {
+                write!(
+                    f,
+                    "blocked connector plugin '{plugin_id}': connector plugins require trusted native in-process execution"
                 )
             }
             Self::EngineAbiTooOld { plugin_id } => {

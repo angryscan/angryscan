@@ -1,6 +1,6 @@
 //! Workspace initialization, `KeyStore`, `Localizer`, and hot-reloadable `ArcSwap<DetectionPlan>`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::ErrorKind;
 use std::path::PathBuf;
@@ -35,7 +35,8 @@ use crate::fingerprint::{
     compute_profile_plan_fingerprint_with_analyzers, plan_options_for_sources,
 };
 use crate::plugins::{
-    PluginLoadWarning, PluginService, autoload_workspace_plugins, map_compile_warning,
+    ConnectorFactory, ConnectorRegistry, PluginLoadWarning, PluginService,
+    autoload_workspace_plugins, map_compile_warning,
 };
 
 /// Thread-safe [`KeyLookup`] registry backed by [`ads_reveal::KeyStore`].
@@ -120,6 +121,8 @@ pub struct WorkspaceOpenOptions {
     pub locator_delegates: Vec<Arc<dyn LocatorResolverDelegate>>,
     /// Optional [`ExporterRegistry`] overriding the built-in post-scan exporters (`jsonl`, `csv`, `sarif`, `html`, `xlsx`).
     pub exporter_registry: Option<Arc<ExporterRegistry>>,
+    /// Optional injected [`ConnectorFactory`] overrides keyed by `plugin_id` (primarily for tests).
+    pub connector_factories: BTreeMap<String, Arc<dyn ConnectorFactory>>,
     /// Whether to ensure workspace directories exist on open.
     pub init_dirs: bool,
 }
@@ -148,6 +151,7 @@ impl Default for WorkspaceOpenOptions {
             source_locator_providers: Vec::new(),
             locator_delegates: Vec::new(),
             exporter_registry: None,
+            connector_factories: BTreeMap::new(),
             init_dirs: false,
         }
     }
@@ -175,6 +179,11 @@ impl fmt::Debug for WorkspaceOpenOptions {
             .iter()
             .map(|d| d.delegate_name())
             .collect();
+        let connector_factory_ids: Vec<&str> = self
+            .connector_factories
+            .keys()
+            .map(String::as_str)
+            .collect();
         f.debug_struct("WorkspaceOpenOptions")
             .field("mode", &self.mode)
             .field("locale_override", &self.locale_override)
@@ -195,6 +204,7 @@ impl fmt::Debug for WorkspaceOpenOptions {
             .field("source_locator_providers", &provider_names)
             .field("locator_delegates", &delegate_names)
             .field("has_exporter_registry", &self.exporter_registry.is_some())
+            .field("connector_factories", &connector_factory_ids)
             .field("init_dirs", &self.init_dirs)
             .finish()
     }
@@ -271,6 +281,7 @@ pub struct Workspace {
     composite_source_provider: Option<Arc<CompositeSourceLocatorProvider>>,
     locator_delegates: Arc<[Arc<dyn LocatorResolverDelegate>]>,
     exporter_registry: Arc<ExporterRegistry>,
+    connector_registry: Arc<ConnectorRegistry>,
     plugin_warnings: Vec<PluginLoadWarning>,
     pack_discovery: RwLock<PackDiscoveryOptions>,
     plan_swap: Arc<ArcSwap<DetectionPlan>>,
@@ -301,6 +312,7 @@ impl fmt::Debug for Workspace {
                 "exporter_formats",
                 &self.exporter_registry.available_formats(),
             )
+            .field("connector_plugins", &self.connector_registry.list_ids())
             .field("plugin_warnings_count", &self.plugin_warnings.len())
             .field("untrusted_packs_allowed", &state.untrusted_packs_allowed)
             .field("untrusted_pack_ids", &state.untrusted_pack_ids)
@@ -378,6 +390,7 @@ impl Workspace {
             options.attempt_observer,
             options.locator_delegates,
             options.exporter_registry,
+            options.connector_factories,
         )?;
         let candidate_backends: Arc<[Arc<dyn CandidateBackend>]> =
             Arc::from(autoloaded.candidate_backends);
@@ -387,6 +400,7 @@ impl Workspace {
         let locator_delegates: Arc<[Arc<dyn LocatorResolverDelegate>]> =
             Arc::from(autoloaded.locator_delegates);
         let exporter_registry = autoloaded.exporter_registry;
+        let connector_registry = autoloaded.connector_registry;
         let state = compile_plan_and_state(
             &store,
             &options.pack_discovery,
@@ -416,6 +430,7 @@ impl Workspace {
             composite_source_provider,
             locator_delegates,
             exporter_registry,
+            connector_registry,
             plugin_warnings: autoloaded.warnings,
             pack_discovery: RwLock::new(options.pack_discovery),
             plan_swap,
@@ -470,6 +485,12 @@ impl Workspace {
     #[must_use]
     pub const fn exporter_registry(&self) -> &Arc<ExporterRegistry> {
         &self.exporter_registry
+    }
+
+    /// Returns the lazy [`ConnectorRegistry`] configured on this workspace.
+    #[must_use]
+    pub fn connector_registry(&self) -> &ConnectorRegistry {
+        &self.connector_registry
     }
 
     pub(crate) fn composite_source_provider(&self) -> Option<Arc<dyn SourceLocatorProvider>> {

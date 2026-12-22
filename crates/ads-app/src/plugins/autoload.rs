@@ -1,6 +1,6 @@
 //! Runtime cryptographic autoloading of enabled workspace plugins during `Workspace::open`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use ads_config::{ExtractorTierSetting, IsolationOverride, WorkspaceStore};
@@ -27,6 +27,7 @@ use ads_plugin_runtime::{
 
 use crate::error::AppError;
 
+use super::connectors::{ConnectorFactory, ConnectorRegistry, ReadyConnectorEntry};
 use super::{
     PluginLoadWarning, build_registry_trust_store_from_config, host_core_version,
     load_module_config_value, load_verified_config_schema_from_companions,
@@ -281,6 +282,7 @@ pub(crate) struct AutoloadedPlugins {
     pub(crate) attempt_observer: Option<Arc<dyn AttemptObserver + Send + Sync>>,
     pub(crate) locator_delegates: Vec<Arc<dyn LocatorResolverDelegate>>,
     pub(crate) exporter_registry: Arc<ExporterRegistry>,
+    pub(crate) connector_registry: Arc<ConnectorRegistry>,
     pub(crate) warnings: Vec<PluginLoadWarning>,
 }
 
@@ -301,10 +303,11 @@ pub(crate) fn autoload_workspace_plugins(
     explicit_attempt_observer: Option<Arc<dyn AttemptObserver + Send + Sync>>,
     explicit_locator_delegates: Vec<Arc<dyn LocatorResolverDelegate>>,
     explicit_exporter_registry: Option<Arc<ExporterRegistry>>,
+    connector_factories: BTreeMap<String, Arc<dyn ConnectorFactory>>,
 ) -> Result<AutoloadedPlugins, AppError> {
     let trust_cfg = store.load_plugin_trust()?;
     let state_cfg = store.load_plugin_state()?;
-    let trust_store = build_registry_trust_store_from_config(&trust_cfg, &[])?;
+    let trust_store = Arc::new(build_registry_trust_store_from_config(&trust_cfg, &[])?);
     let modules_dir = store.paths().plugins_modules_dir();
     let core_version = host_core_version()?;
 
@@ -329,6 +332,11 @@ pub(crate) fn autoload_workspace_plugins(
 
     let build_exporter_reg = explicit_exporter_registry.is_none();
     let mut exporter_reg = ExporterRegistry::with_builtin_exporters();
+
+    let mut connector_registry = ConnectorRegistry::new(Arc::clone(governor));
+    for (plugin_id, factory) in connector_factories {
+        connector_registry.register_factory(plugin_id, factory);
+    }
 
     let mut candidate_backends = if disable_engines {
         Vec::new()
@@ -399,19 +407,27 @@ pub(crate) fn autoload_workspace_plugins(
             lazy_verified.module(),
             lazy_verified.companion_paths(),
         )?;
-        let config_val = load_module_config_value(store, plugin_id)?;
-        if let Some(schema) = load_verified_config_schema_from_companions(
+        let config_schema = load_verified_config_schema_from_companions(
             lazy_verified.companion_paths(),
             manifest.as_ref(),
-        )? {
-            validate_plugin_config_against_schema(&config_val, &schema)?;
-        }
-        let cfg_json_str = serde_json::to_string(&config_val).map_err(|err| {
-            AppError::InvalidInput(format!(
-                "failed to serialize plugin '{plugin_id}' config: {err}"
-            ))
-        })?;
-        let cfg_json_bytes = cfg_json_str.as_bytes().to_vec();
+        )?;
+        let (cfg_json_str, cfg_json_bytes) = if lazy_verified.module().kind == PluginKind::Connector
+        {
+            // Connector connection parameters live in `connections/<id>.toml`, not `plugins/config/<id>.toml`.
+            (String::new(), Vec::new())
+        } else {
+            let config_val = load_module_config_value(store, plugin_id)?;
+            if let Some(ref schema) = config_schema {
+                validate_plugin_config_against_schema(&config_val, schema)?;
+            }
+            let json_str = serde_json::to_string(&config_val).map_err(|err| {
+                AppError::InvalidInput(format!(
+                    "failed to serialize plugin '{plugin_id}' config: {err}"
+                ))
+            })?;
+            let json_bytes = json_str.as_bytes().to_vec();
+            (json_str, json_bytes)
+        };
 
         let manifest_iso = manifest
             .as_ref()
@@ -577,7 +593,36 @@ pub(crate) fn autoload_workspace_plugins(
                 let adapter = PluginExporterAdapter::new(format_id, false, backend_dyn);
                 exporter_reg.register(Arc::new(adapter));
             }
-            other => {
+            PluginKind::Connector => {
+                if connector_registry.has_plugin(plugin_id) {
+                    continue;
+                }
+                if mode != ExecutionMode::NativeInProcess
+                    || lazy_verified.trust_origin() == NativeTrustOrigin::Untrusted
+                {
+                    let reason = format!(
+                        "connector plugin '{plugin_id}' requires trusted native in-process execution (selected mode: {mode:?})"
+                    );
+                    connector_registry.register_blocked_isolation(plugin_id.clone(), reason);
+                    warnings.push(PluginLoadWarning::UnsupportedConnectorIsolation {
+                        plugin_id: plugin_id.clone(),
+                    });
+                    continue;
+                }
+                let connector_dir = lazy_verified.module_dir().to_path_buf();
+                let library_path = connector_dir.join(&lazy_verified.module().filename);
+                connector_registry.register_ready(ReadyConnectorEntry {
+                    plugin_id: plugin_id.clone(),
+                    target_triple: lazy_verified.module().target_triple.clone(),
+                    module_dir: connector_dir,
+                    library_path,
+                    expected_artifact_sha256: lazy_verified.module().sha256_hex.clone(),
+                    trust_store: Arc::clone(&trust_store),
+                    connector_meta: manifest.as_ref().and_then(|m| m.connector.clone()),
+                    config_schema: config_schema.map(Arc::new),
+                });
+            }
+            other @ PluginKind::Validator => {
                 warnings.push(PluginLoadWarning::UnsupportedPluginKindSkipped {
                     plugin_id: plugin_id.clone(),
                     plugin_kind: other.as_str().to_owned(),
@@ -633,6 +678,7 @@ pub(crate) fn autoload_workspace_plugins(
         attempt_observer: final_attempt_observer,
         locator_delegates,
         exporter_registry: final_exporter_registry,
+        connector_registry: Arc::new(connector_registry),
         warnings,
     })
 }

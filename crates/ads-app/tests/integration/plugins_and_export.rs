@@ -1380,3 +1380,605 @@ fn analyzer_autoload_respects_memory_budget_disable_analyzers_lazy_4mib_and_pref
     assert!(ws_no_analyzers.analyzer_backends().is_empty());
     assert_eq!(ws_no_analyzers.plugin_warnings(), Vec::new());
 }
+
+fn build_connector_test_bundle(
+    signing_key: &SigningKey,
+    plugin_id: &str,
+    isolation: &str,
+    extra_companions: &[(&str, &str, &[u8])],
+) -> Vec<u8> {
+    let target = current_native_target_triple();
+    // Deliberately non-ELF bytes: if `Workspace::open` attempted `dlopen`, it would fail.
+    let main_bytes = b"fake-non-elf-connector-cdylib-bytes";
+    let manifest_toml = format!(
+        r#"
+id = "{plugin_id}"
+version = "1.4.0"
+kind = "connector"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=0.1.0"
+capabilities = ["connector:s3"]
+isolation = "{isolation}"
+description = "S3 object storage connector"
+
+[connector]
+category = "file_object"
+uri_schemes = ["s3", "s3a"]
+supports_write_back = true
+supports_random_access = true
+"#
+    );
+    let schema_bytes = serde_json::to_vec(&json!({
+        "type": "object",
+        "properties": {
+            "host": {
+                "type": "string",
+                "title": "Endpoint Host",
+                "x-ads-i18n-key": "field-host"
+            },
+            "bucket": {
+                "type": "string",
+                "title": "Bucket Name",
+                "x-ads-i18n-key": "field-bucket"
+            },
+            "access_secret": {
+                "type": "string",
+                "x-ads-widget": "secret",
+                "x-ads-i18n-key": "field-secret"
+            }
+        },
+        "required": ["host", "bucket"],
+        "additionalProperties": false
+    }))
+    .expect("schema json");
+
+    let mut companions_json = vec![
+        json!({
+            "filename": "connector.manifest.toml",
+            "sha256_hex": sha256_hex(manifest_toml.as_bytes()),
+            "size_bytes": manifest_toml.len(),
+            "install_relpath": "manifest.toml"
+        }),
+        json!({
+            "filename": "connector.config.schema.json",
+            "sha256_hex": sha256_hex(&schema_bytes),
+            "size_bytes": schema_bytes.len(),
+            "install_relpath": "config.schema.json"
+        }),
+    ];
+    let mut artifacts: Vec<(&str, &[u8])> = vec![
+        ("libads_connector_s3.so", main_bytes),
+        ("connector.manifest.toml", manifest_toml.as_bytes()),
+        ("connector.config.schema.json", &schema_bytes),
+    ];
+    for (artifact_name, install_relpath, bytes) in extra_companions {
+        companions_json.push(json!({
+            "filename": artifact_name,
+            "sha256_hex": sha256_hex(bytes),
+            "size_bytes": bytes.len(),
+            "install_relpath": install_relpath
+        }));
+        artifacts.push((artifact_name, bytes));
+    }
+
+    let index = json!({
+        "schema_version": 1,
+        "generated_at": "2026-04-01T00:00:00Z",
+        "modules": [
+            {
+                "id": plugin_id,
+                "version": "1.4.0",
+                "kind": "connector",
+                "abi": "native-c-abi",
+                "target_triple": target,
+                "filename": "libads_connector_s3.so",
+                "sha256_hex": sha256_hex(main_bytes),
+                "size_bytes": main_bytes.len(),
+                "requires_core": ">=0.1.0",
+                "companions": companions_json
+            }
+        ]
+    });
+    let index_bytes = serde_json::to_vec(&index).expect("serialize index");
+    build_signed_bundle(signing_key, &index_bytes, &artifacts)
+}
+
+#[test]
+fn connector_autoload_trusted_registers_lazily_without_dlopen_or_global_config() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_root = tmp.path().join("ws");
+    let store = WorkspaceStore::portable(&ws_root);
+    store.init_dirs().expect("init_dirs");
+
+    let sk = SigningKey::from_bytes(&[0x61u8; 32]);
+    let pk_hex = hex::encode(sk.verifying_key().to_bytes());
+    let bundle_path = tmp.path().join("s3-connector.adsbundle");
+    fs::write(
+        &bundle_path,
+        build_connector_test_bundle(&sk, "ads-connector-s3", "auto", &[]),
+    )
+    .expect("write bundle");
+
+    let svc = PluginService::new(&store);
+    svc.install_bundle(&bundle_path, std::slice::from_ref(&pk_hex), true)
+        .expect("install connector");
+    svc.enable("ads-connector-s3").expect("enable connector");
+
+    // No plugins/config/ads-connector-s3.toml exists even though schema requires `host` & `bucket`.
+    // Artifact is non-ELF bytes, so `Workspace::open` proves 0 `dlopen` calls.
+    let mut opts = WorkspaceOpenOptions::portable(&ws_root);
+    opts.pack_discovery.env_packs_dir_override = Some(None);
+    opts.pack_discovery.binary_packs_dir_override = Some(None);
+    let ws = Workspace::open_with_keystore(opts, Box::new(InMemoryKeystoreBackend::new()))
+        .expect("Workspace::open must succeed for trusted connector without global config");
+
+    assert!(
+        ws.plugin_warnings().is_empty(),
+        "got {:?}",
+        ws.plugin_warnings()
+    );
+    let reg = ws.connector_registry();
+    assert!(reg.has_plugin("ads-connector-s3"));
+    assert!(!reg.is_blocked("ads-connector-s3"));
+    assert_eq!(reg.list_ids(), vec![String::from("ads-connector-s3")]);
+    let meta = reg
+        .get_metadata("ads-connector-s3")
+        .expect("connector metadata");
+    assert_eq!(meta.category, ads_plugin::ConnectorCategory::FileObject);
+    assert_eq!(meta.uri_schemes, vec!["s3", "s3a"]);
+    assert!(meta.supports_write_back);
+}
+
+#[test]
+fn connector_autoload_out_of_process_blocks_isolation_without_failing_open() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_root = tmp.path().join("ws");
+    let store = WorkspaceStore::portable(&ws_root);
+    store.init_dirs().expect("init_dirs");
+
+    let sk = SigningKey::from_bytes(&[0x62u8; 32]);
+    let pk_hex = hex::encode(sk.verifying_key().to_bytes());
+    let bundle_path = tmp.path().join("s3-oop.adsbundle");
+    fs::write(
+        &bundle_path,
+        build_connector_test_bundle(&sk, "ads-connector-oop", "out-of-process", &[]),
+    )
+    .expect("write bundle");
+
+    let svc = PluginService::new(&store);
+    svc.install_bundle(&bundle_path, std::slice::from_ref(&pk_hex), true)
+        .expect("install oop connector");
+    svc.enable("ads-connector-oop")
+        .expect("enable oop connector");
+
+    let mut opts = WorkspaceOpenOptions::portable(&ws_root);
+    opts.pack_discovery.env_packs_dir_override = Some(None);
+    opts.pack_discovery.binary_packs_dir_override = Some(None);
+    let ws = Workspace::open_with_keystore(opts, Box::new(InMemoryKeystoreBackend::new()))
+        .expect("Workspace::open must succeed with BlockedIsolation warning");
+
+    assert!(
+        ws.plugin_warnings()
+            .contains(&PluginLoadWarning::UnsupportedConnectorIsolation {
+                plugin_id: String::from("ads-connector-oop"),
+            }),
+        "expected UnsupportedConnectorIsolation, got {:?}",
+        ws.plugin_warnings()
+    );
+    assert!(ws.connector_registry().has_plugin("ads-connector-oop"));
+    assert!(ws.connector_registry().is_blocked("ads-connector-oop"));
+
+    let conn: ads_app::ConnectionConfig = serde_json::from_value(json!({
+        "schema_version": CONFIG_SCHEMA_VERSION,
+        "id": "oop-s3",
+        "plugin_id": "ads-connector-oop",
+        "config": { "host": "s3.internal", "bucket": "data" },
+        "secrets": {}
+    }))
+    .expect("connection config");
+    ws.connections().create(&conn).expect("create connection");
+
+    let err = ws
+        .connector_registry()
+        .open_connection(&ws.connections(), "oop-s3", &ads_app::SecretResolver::new())
+        .expect_err("blocked connector must return IsolationPolicyViolation");
+    assert!(
+        matches!(
+            err,
+            AppError::Plugin(PluginError::IsolationPolicyViolation(_))
+        ),
+        "expected IsolationPolicyViolation, got {err:?}"
+    );
+}
+
+#[test]
+fn connector_autoload_untrusted_in_process_override_fails_fast() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_root = tmp.path().join("ws");
+    let store = WorkspaceStore::portable(&ws_root);
+    store.init_dirs().expect("init_dirs");
+
+    let sk = SigningKey::from_bytes(&[0x63u8; 32]);
+    let pk_hex = hex::encode(sk.verifying_key().to_bytes());
+    let bundle_path = tmp.path().join("s3-untrusted.adsbundle");
+    fs::write(
+        &bundle_path,
+        build_connector_test_bundle(&sk, "ads-connector-untrusted", "auto", &[]),
+    )
+    .expect("write bundle");
+
+    let svc = PluginService::new(&store);
+    svc.install_bundle(&bundle_path, std::slice::from_ref(&pk_hex), true)
+        .expect("install connector");
+    svc.enable("ads-connector-untrusted").expect("enable");
+
+    // Remove trust key -> module is now Untrusted, then force IsolationOverride::InProcess in state.toml.
+    assert!(svc.trust_remove(&pk_hex).expect("remove trust key"));
+    let mut iso_overrides = BTreeMap::new();
+    iso_overrides.insert(
+        String::from("ads-connector-untrusted"),
+        IsolationOverride::InProcess,
+    );
+    store
+        .save_plugin_state(&PluginStateConfig {
+            enabled: vec![String::from("ads-connector-untrusted")],
+            isolation_overrides: iso_overrides,
+            ..PluginStateConfig::default()
+        })
+        .expect("save state");
+
+    let mut opts = WorkspaceOpenOptions::portable(&ws_root);
+    opts.pack_discovery.env_packs_dir_override = Some(None);
+    opts.pack_discovery.binary_packs_dir_override = Some(None);
+    let err = Workspace::open_with_keystore(opts, Box::new(InMemoryKeystoreBackend::new()))
+        .expect_err("Untrusted + InProcess must fail fast in Workspace::open");
+    assert!(
+        matches!(
+            err,
+            AppError::Plugin(PluginError::IsolationPolicyViolation(_))
+        ),
+        "expected IsolationPolicyViolation, got {err:?}"
+    );
+}
+
+#[test]
+fn connector_open_connection_re_verifies_small_files_sha256_before_dlopen() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_root = tmp.path().join("ws");
+    let store = WorkspaceStore::portable(&ws_root);
+    store.init_dirs().expect("init_dirs");
+
+    let sk = SigningKey::from_bytes(&[0x64u8; 32]);
+    let pk_hex = hex::encode(sk.verifying_key().to_bytes());
+    let bundle_path = tmp.path().join("s3-tamper.adsbundle");
+    fs::write(
+        &bundle_path,
+        build_connector_test_bundle(&sk, "ads-connector-tamper", "auto", &[]),
+    )
+    .expect("write bundle");
+
+    let svc = PluginService::new(&store);
+    svc.install_bundle(&bundle_path, std::slice::from_ref(&pk_hex), true)
+        .expect("install connector");
+    svc.enable("ads-connector-tamper").expect("enable");
+
+    let mut opts = WorkspaceOpenOptions::portable(&ws_root);
+    opts.pack_discovery.env_packs_dir_override = Some(None);
+    opts.pack_discovery.binary_packs_dir_override = Some(None);
+    let ws = Workspace::open_with_keystore(opts, Box::new(InMemoryKeystoreBackend::new()))
+        .expect("Workspace::open succeeds before tampering");
+
+    let conn: ads_app::ConnectionConfig = serde_json::from_value(json!({
+        "schema_version": CONFIG_SCHEMA_VERSION,
+        "id": "tamper-conn",
+        "plugin_id": "ads-connector-tamper",
+        "config": { "host": "s3.internal", "bucket": "data" },
+        "secrets": {}
+    }))
+    .expect("connection config");
+    ws.connections().create(&conn).expect("create connection");
+
+    // Tamper with the small (<= 4 MiB) library binary on disk AFTER Workspace::open!
+    let lib_path = store
+        .paths()
+        .plugins_modules_dir()
+        .join("ads-connector-tamper")
+        .join("libads_connector_s3.so");
+    fs::write(&lib_path, b"tampered-connector-binary-after-open!").expect("tamper lib");
+
+    let err = ws
+        .connector_registry()
+        .open_connection(
+            &ws.connections(),
+            "tamper-conn",
+            &ads_app::SecretResolver::new(),
+        )
+        .expect_err("runtime SHA-256 re-verification must reject tampered <= 4 MiB file");
+    assert!(
+        matches!(
+            err,
+            AppError::Bundle(BundleError::ArtifactDigestMismatch { .. })
+        ),
+        "expected ArtifactDigestMismatch, got {err:?}"
+    );
+}
+
+#[test]
+fn workspace_open_options_connector_factories_injects_mock_and_resolves_secrets() {
+    use ads_plugin_runtime::{
+        ConnectorCapabilities, ConnectorDiscoverContext, ConnectorOpError, ConnectorOpenOptions,
+        ConnectorRuntimeBackend, ConnectorRuntimeHandle, ConnectorWriteRequest,
+        ConnectorWriteResult, PluginConnectorAdapter,
+    };
+
+    struct MockBackend {
+        caps: ConnectorCapabilities,
+    }
+
+    impl ConnectorRuntimeBackend for MockBackend {
+        fn capabilities(&self) -> &ConnectorCapabilities {
+            &self.caps
+        }
+        fn test_connection(
+            &self,
+            _cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
+        ) -> Result<String, ConnectorOpError> {
+            Ok(String::from("ok"))
+        }
+        fn discover(
+            &self,
+            _ctx: &ConnectorDiscoverContext,
+            _cancel: &dyn Fn() -> bool,
+            _emit: &mut dyn FnMut(DiscoveryEvent) -> bool,
+        ) -> Result<(), ConnectorOpError> {
+            Ok(())
+        }
+        fn open_object(
+            &self,
+            _opaque_key: &str,
+            _opts: &ConnectorOpenOptions,
+        ) -> Result<Box<dyn ConnectorRuntimeHandle>, ConnectorOpError> {
+            Err(ConnectorOpError::Unsupported(String::from("mock")))
+        }
+        fn fetch_locator_slice(
+            &self,
+            _uri: &str,
+            _segments_json: &[u8],
+        ) -> Result<Option<Vec<u8>>, ConnectorOpError> {
+            Ok(None)
+        }
+        fn write_object(
+            &self,
+            _req: &ConnectorWriteRequest,
+            _reader: &mut (dyn io::Read + Send),
+            _cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
+        ) -> Result<ConnectorWriteResult, ConnectorOpError> {
+            Err(ConnectorOpError::Unsupported(String::from("mock")))
+        }
+        fn resolve_uri_to_key(&self, uri: &str) -> Result<String, ConnectorOpError> {
+            Ok(uri.to_owned())
+        }
+    }
+
+    struct MockFactory {
+        seen_runtime_json: Arc<Mutex<Option<String>>>,
+        schema: Arc<ads_plugin::ConfigSchema>,
+    }
+
+    impl ads_app::ConnectorFactory for MockFactory {
+        fn open(
+            &self,
+            plugin_id: &str,
+            connection_id: &str,
+            runtime_config_json: &[u8],
+        ) -> Result<Arc<PluginConnectorAdapter>, AppError> {
+            let text = String::from_utf8(runtime_config_json.to_vec())
+                .map_err(|e| AppError::InvalidInput(e.to_string()))?;
+            *self.seen_runtime_json.lock().expect("lock") = Some(text);
+            let backend = Arc::new(MockBackend {
+                caps: ConnectorCapabilities {
+                    cap_flags: ads_plugin::ADS_CONNECTOR_CAP_TEST_CONNECTION,
+                    max_concurrent_opens: 4,
+                    uri_schemes: vec![String::from("mock")],
+                },
+            });
+            Ok(Arc::new(PluginConnectorAdapter::new(
+                format!("{plugin_id}:{connection_id}"),
+                backend,
+            )))
+        }
+
+        fn metadata(&self) -> Option<ads_plugin::ConnectorManifestMetadata> {
+            Some(ads_plugin::ConnectorManifestMetadata {
+                category: ads_plugin::ConnectorCategory::FileObject,
+                uri_schemes: vec![String::from("mock")],
+                supports_write_back: false,
+                supports_cursor_resume: false,
+                supports_random_access: false,
+                supports_test_connection: true,
+            })
+        }
+
+        fn config_schema(&self) -> Option<Arc<ads_plugin::ConfigSchema>> {
+            Some(Arc::clone(&self.schema))
+        }
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_root = tmp.path().join("ws");
+    let store = WorkspaceStore::portable(&ws_root);
+    store.init_dirs().expect("init_dirs");
+
+    let seen_runtime_json = Arc::new(Mutex::new(None));
+    let schema = Arc::new(
+        ads_plugin::ConfigSchema::from_value(json!({
+            "type": "object",
+            "properties": {
+                "host": { "type": "string" },
+                "auth": {
+                    "type": "object",
+                    "properties": {
+                        "token": { "type": "string", "x-ads-widget": "secret" }
+                    },
+                    "required": ["token"]
+                }
+            },
+            "required": ["host", "auth"]
+        }))
+        .expect("schema"),
+    );
+
+    let factory = Arc::new(MockFactory {
+        seen_runtime_json: Arc::clone(&seen_runtime_json),
+        schema,
+    });
+
+    let mut opts = WorkspaceOpenOptions::portable(&ws_root);
+    opts.connector_factories
+        .insert(String::from("mock-connector"), factory);
+    opts.pack_discovery.env_packs_dir_override = Some(None);
+    opts.pack_discovery.binary_packs_dir_override = Some(None);
+    let ws = Workspace::open_with_keystore(opts, Box::new(InMemoryKeystoreBackend::new()))
+        .expect("open workspace with mock factory");
+
+    ws.secret_vault()
+        .set("mock_tok", "top-secret-token-value")
+        .expect("set secret");
+
+    let conn: ads_app::ConnectionConfig = serde_json::from_value(json!({
+        "schema_version": CONFIG_SCHEMA_VERSION,
+        "id": "mock-conn",
+        "plugin_id": "mock-connector",
+        "config": { "host": "mock.internal" },
+        "secrets": { "auth.token": "vault:mock_tok" }
+    }))
+    .expect("conn");
+    ws.connections().create(&conn).expect("create conn");
+
+    let resolver = ads_app::SecretResolver::new().with_vault(ws.secret_vault());
+    let opened = ws
+        .connector_registry()
+        .open_connection(&ws.connections(), "mock-conn", &resolver)
+        .expect("open mock connection");
+
+    assert_eq!(opened.plugin_id, "mock-connector");
+    assert_eq!(opened.connection_id, "mock-conn");
+    assert_eq!(
+        opened.config_redacted,
+        json!({
+            "host": "mock.internal",
+            "auth": { "token": "[REDACTED]" }
+        })
+    );
+    assert!(opened.connector_meta.is_some());
+    assert_eq!(
+        opened
+            .adapter
+            .test_connection(None)
+            .expect("test_connection"),
+        "ok"
+    );
+
+    let captured = seen_runtime_json
+        .lock()
+        .expect("lock")
+        .clone()
+        .expect("factory received runtime JSON");
+    let captured_val: Value = serde_json::from_str(&captured).expect("valid JSON");
+    assert_eq!(captured_val["auth"]["token"], "top-secret-token-value");
+
+    // Uninstalled connector plugin returns ConnectorNotInstalled
+    let missing_conn: ads_app::ConnectionConfig = serde_json::from_value(json!({
+        "schema_version": CONFIG_SCHEMA_VERSION,
+        "id": "missing-conn",
+        "plugin_id": "nonexistent-connector",
+        "config": {},
+        "secrets": {}
+    }))
+    .expect("missing conn");
+    ws.connections()
+        .create(&missing_conn)
+        .expect("create missing conn");
+    let err = ws
+        .connector_registry()
+        .open_connection(&ws.connections(), "missing-conn", &resolver)
+        .expect_err("uninstalled plugin must fail");
+    assert!(
+        matches!(err, AppError::ConnectorNotInstalled { .. }),
+        "expected ConnectorNotInstalled, got {err:?}"
+    );
+}
+
+#[test]
+fn plugin_service_ui_fields_loads_localized_descriptors_lazily_with_large_companion() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_root = tmp.path().join("ws");
+    let store = WorkspaceStore::portable(&ws_root);
+    store.init_dirs().expect("init_dirs");
+
+    let sk = SigningKey::from_bytes(&[0x65u8; 32]);
+    let pk_hex = hex::encode(sk.verifying_key().to_bytes());
+    let ru_ftl = b"field-host = \xd0\xa5\xd0\xbe\xd1\x81\xd1\x82 \xd1\x81\xd0\xb5\xd1\x80\xd0\xb2\xd0\xb5\xd1\x80\xd0\xb0\n    .description = \xd0\x90\xd0\xb4\xd1\x80\xd0\xb5\xd1\x81 \xd0\xbf\xd0\xbe\xd0\xb4\xd0\xba\xd0\xbb\xd1\x8e\xd1\x87\xd0\xb5\xd0\xbd\xd0\xb8\xd1\x8f\nfield-bucket = \xd0\x91\xd0\xb0\xd0\xba\xd0\xb5\xd1\x82\nfield-secret = \xd0\xa1\xd0\xb5\xd0\xba\xd1\x80\xd0\xb5\xd1\x82\xd0\xbd\xd1\x8b\xd0\xb9 \xd0\xba\xd0\xbb\xd1\x8e\xd1\x87\n";
+    let en_ftl = b"field-host = Server Host\n    .description = Connection endpoint\nfield-bucket = Bucket\nfield-secret = Secret Key\n";
+    // Large (> 4 MiB) companion blob to prove ui_fields uses lazy verification without hashing it.
+    let large_companion = vec![0x42u8; 4 * 1024 * 1024 + 65_536];
+
+    let bundle_path = tmp.path().join("s3-ui.adsbundle");
+    fs::write(
+        &bundle_path,
+        build_connector_test_bundle(
+            &sk,
+            "ads-connector-ui",
+            "auto",
+            &[
+                ("ru.ftl", "locales/ru.ftl", ru_ftl),
+                ("en.ftl", "locales/en.ftl", en_ftl),
+                (
+                    "large-model.bin",
+                    "models/large-model.bin",
+                    &large_companion,
+                ),
+            ],
+        ),
+    )
+    .expect("write bundle");
+
+    let svc = PluginService::new(&store);
+    svc.install_bundle(&bundle_path, std::slice::from_ref(&pk_hex), true)
+        .expect("install bundle");
+
+    // Mutate bytes of the > 4 MiB companion (same length) after install:
+    // if `ui_fields` hashed the > 4 MiB companion, it would fail with ArtifactDigestMismatch.
+    let large_path = store
+        .paths()
+        .plugins_modules_dir()
+        .join("ads-connector-ui")
+        .join("models")
+        .join("large-model.bin");
+    let mut modified = large_companion;
+    modified[0] ^= 0xFF;
+    fs::write(&large_path, &modified).expect("modify >4MiB companion");
+
+    let fields = svc
+        .ui_fields("ads-connector-ui", "ru")
+        .expect("ui_fields must succeed lazily without hashing >4MiB companion");
+    assert_eq!(fields.len(), 3);
+
+    let host_field = fields.iter().find(|f| f.key == "host").expect("host field");
+    assert_eq!(host_field.label, "Хост сервера");
+    assert_eq!(host_field.description.as_deref(), Some("Адрес подключения"));
+    assert!(host_field.required);
+
+    let secret_field = fields
+        .iter()
+        .find(|f| f.key == "access_secret")
+        .expect("access_secret field");
+    assert_eq!(secret_field.label, "Секретный ключ");
+    assert_eq!(secret_field.widget, ads_plugin::UiWidget::Secret);
+    assert!(!secret_field.required);
+
+    // Must serialize cleanly to JSON.
+    let serialized = serde_json::to_value(&fields).expect("serialize UiFieldDescriptor");
+    assert!(serialized.is_array());
+}

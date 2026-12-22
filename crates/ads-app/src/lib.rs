@@ -29,9 +29,10 @@ pub use mask::{
     MaskService, plan_batch_output_paths, resolve_single_out_path,
 };
 pub use plugins::{
-    BundleInstallReport, BundleModuleSummary, BundleVerificationReport, InstalledPluginInfo,
-    LoadedWorkspaceEngines, PluginLoadWarning, PluginService, PluginTrustSummary,
-    autoload_workspace_engines_keyless, map_compile_warning,
+    BundleInstallReport, BundleModuleSummary, BundleVerificationReport, ConnectorFactory,
+    ConnectorRegistry, InstalledPluginInfo, LoadedWorkspaceEngines, OpenedConnection,
+    PluginLoadWarning, PluginService, PluginTrustSummary, autoload_workspace_engines_keyless,
+    map_compile_warning,
 };
 pub use reveal::{RevealContextOptions, RevealContextService};
 pub use secrets::{
