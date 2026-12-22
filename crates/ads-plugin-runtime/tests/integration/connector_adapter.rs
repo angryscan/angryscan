@@ -1564,3 +1564,182 @@ fn record_batch_reader_delays_cursor_until_buffered_batch_drained() {
         Some("cursor-after-5")
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn sdk_random_access_connector_prefers_random_access_over_fetch_locator_slice_and_rejects_db_record()
+ {
+    use std::sync::atomic::AtomicUsize;
+
+    struct RaHandle {
+        data: Vec<u8>,
+        handle_supports_ra: bool,
+    }
+    impl ConnectorRuntimeHandle for RaHandle {
+        fn get_object_meta(&mut self) -> Result<ConnectorObjectMeta, ConnectorOpError> {
+            Ok(ConnectorObjectMeta {
+                total_len: Some(self.data.len() as u64),
+                mtime_ns: None,
+                supports_random_access: self.handle_supports_ra,
+                etag_or_inode: None,
+                content_type: Some(String::from("text/plain")),
+            })
+        }
+        fn read_bytes(&mut self, _buf: &mut [u8]) -> Result<usize, ConnectorOpError> {
+            Ok(0)
+        }
+        fn read_bytes_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, ConnectorOpError> {
+            let off = usize::try_from(offset).unwrap_or(self.data.len());
+            if off >= self.data.len() {
+                return Ok(0);
+            }
+            let n = (self.data.len() - off).min(buf.len());
+            buf[..n].copy_from_slice(&self.data[off..off + n]);
+            Ok(n)
+        }
+        fn next_row_batch(&mut self) -> Result<Option<ConnectorRecordBatch>, ConnectorOpError> {
+            Ok(None)
+        }
+    }
+
+    struct SdkFileObjectBackend {
+        caps: ConnectorCapabilities,
+        data: Vec<u8>,
+        handle_supports_ra: bool,
+        fetch_calls: Arc<AtomicUsize>,
+    }
+    impl ConnectorRuntimeBackend for SdkFileObjectBackend {
+        fn capabilities(&self) -> &ConnectorCapabilities {
+            &self.caps
+        }
+        fn supports_fetch_locator_slice(&self) -> bool {
+            // Mirrors SDK plugins that export a stub `fetch_locator_slice` symbol.
+            true
+        }
+        fn test_connection(
+            &self,
+            _cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
+        ) -> Result<String, ConnectorOpError> {
+            Ok(String::from("ok"))
+        }
+        fn discover(
+            &self,
+            _ctx: &ConnectorDiscoverContext,
+            _cancel: &dyn Fn() -> bool,
+            _emit: &mut dyn FnMut(DiscoveryEvent) -> bool,
+        ) -> Result<(), ConnectorOpError> {
+            Ok(())
+        }
+        fn open_object(
+            &self,
+            _opaque_key: &str,
+            _opts: &ConnectorOpenOptions,
+        ) -> Result<Box<dyn ConnectorRuntimeHandle>, ConnectorOpError> {
+            Ok(Box::new(RaHandle {
+                data: self.data.clone(),
+                handle_supports_ra: self.handle_supports_ra,
+            }))
+        }
+        fn fetch_locator_slice(
+            &self,
+            _uri: &str,
+            _segments_json: &[u8],
+        ) -> Result<Option<Vec<u8>>, ConnectorOpError> {
+            self.fetch_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(b"fallback-slice".to_vec()))
+        }
+        fn write_object(
+            &self,
+            _req: &ConnectorWriteRequest,
+            _reader: &mut (dyn Read + Send),
+            _cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
+        ) -> Result<ConnectorWriteResult, ConnectorOpError> {
+            Err(ConnectorOpError::Unsupported(String::from("ro")))
+        }
+        fn resolve_uri_to_key(&self, uri: &str) -> Result<String, ConnectorOpError> {
+            uri.strip_prefix("s3://")
+                .map(str::to_owned)
+                .ok_or_else(|| ConnectorOpError::NotFound(uri.to_owned()))
+        }
+    }
+
+    let file_loc = Locator {
+        source_uri: String::from("s3://bucket/doc.txt"),
+        segments: vec![LocatorSegment::FileByteRange { start: 4, end: 10 }],
+    };
+    let db_loc = Locator {
+        source_uri: String::from("s3://bucket/doc.txt"),
+        segments: vec![LocatorSegment::DbRecord {
+            schema: None,
+            table: String::from("t"),
+            row_locator: String::from("1"),
+            column: String::from("c"),
+            byte_range: None,
+        }],
+    };
+
+    let fetch_calls = Arc::new(AtomicUsize::new(0));
+    let adapter = PluginConnectorAdapter::new(
+        "sdk-s3",
+        Arc::new(SdkFileObjectBackend {
+            caps: ConnectorCapabilities {
+                cap_flags: ADS_CONNECTOR_CAP_BYTE_READ | ADS_CONNECTOR_CAP_RANDOM_ACCESS,
+                max_concurrent_opens: 2,
+                uri_schemes: vec![String::from("s3")],
+            },
+            data: b"0123SECRET6789".to_vec(),
+            handle_supports_ra: true,
+            fetch_calls: Arc::clone(&fetch_calls),
+        }),
+    );
+
+    assert!(adapter.supports("s3://bucket/doc.txt", &file_loc));
+    assert!(
+        !adapter.supports("s3://bucket/doc.txt", &db_loc),
+        "file_object connector without RECORD_STREAM must not claim DbRecord locators"
+    );
+    assert!(
+        matches!(
+            adapter.read_locator_slice("s3://bucket/doc.txt", &db_loc, 2),
+            Err(SourceProviderError::UnsupportedLocator)
+        ),
+        "direct read_locator_slice on DbRecord without RECORD_STREAM must return UnsupportedLocator"
+    );
+    assert_eq!(
+        fetch_calls.load(Ordering::SeqCst),
+        0,
+        "DbRecord without RECORD_STREAM must not invoke fetch_locator_slice"
+    );
+
+    let slice = adapter
+        .read_locator_slice("s3://bucket/doc.txt", &file_loc, 2)
+        .expect("random access slice");
+    assert_eq!(
+        fetch_calls.load(Ordering::SeqCst),
+        0,
+        "read_locator_slice must prefer random access and avoid calling fetch_locator_slice"
+    );
+    assert_eq!(slice.base_offset, 2);
+    assert_eq!(&*slice.bytes, b"23SECRET67");
+
+    // When random access reports UnsupportedLocator on the handle, fall back to fetch_locator_slice.
+    let fallback_calls = Arc::new(AtomicUsize::new(0));
+    let fallback_adapter = PluginConnectorAdapter::new(
+        "sdk-s3-fallback",
+        Arc::new(SdkFileObjectBackend {
+            caps: ConnectorCapabilities {
+                cap_flags: ADS_CONNECTOR_CAP_BYTE_READ | ADS_CONNECTOR_CAP_RANDOM_ACCESS,
+                max_concurrent_opens: 2,
+                uri_schemes: vec![String::from("s3")],
+            },
+            data: b"0123SECRET6789".to_vec(),
+            handle_supports_ra: false,
+            fetch_calls: Arc::clone(&fallback_calls),
+        }),
+    );
+    let fallback_slice = fallback_adapter
+        .read_locator_slice("s3://bucket/doc.txt", &file_loc, 2)
+        .expect("fallback fetch_locator_slice");
+    assert_eq!(fallback_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(&*fallback_slice.bytes, b"fallback-slice");
+}

@@ -473,10 +473,28 @@ impl FormatLocatorResolver {
                         return self.resolve_with_remote_source(&ra_source, name_hint, env);
                     }
                     Err(err) if err.kind() == io::ErrorKind::Unsupported => {}
+                    Err(_) if is_top_level_byte_range && !has_format_ext => {
+                        return ads_reveal::resolve_with_source_provider(
+                            req.source_provider.as_deref(),
+                            uri,
+                            req,
+                            catalog,
+                            keys,
+                        );
+                    }
                     Err(err) => return ResolveOutcome::IoError(err.to_string()),
                 }
             }
             Ok(None) | Err(SourceProviderError::UnsupportedLocator) => {}
+            Err(SourceProviderError::Io(_)) if is_top_level_byte_range && !has_format_ext => {
+                return ads_reveal::resolve_with_source_provider(
+                    req.source_provider.as_deref(),
+                    uri,
+                    req,
+                    catalog,
+                    keys,
+                );
+            }
             Err(SourceProviderError::Io(msg)) => return ResolveOutcome::IoError(msg),
         }
 
@@ -486,9 +504,15 @@ impl FormatLocatorResolver {
                 let staged = if is_top_level_byte_range && !has_format_ext {
                     // Probe first 64 bytes directly from stream before staging to disk.
                     let mut head = [0u8; 64];
-                    let filled = match read_head_from_reader(&mut *reader, &mut head) {
-                        Ok(n) => n,
-                        Err(err) => return ResolveOutcome::IoError(err.to_string()),
+                    let Ok(filled) = read_head_from_reader(&mut *reader, &mut head) else {
+                        drop(reader);
+                        return ads_reveal::resolve_with_source_provider(
+                            req.source_provider.as_deref(),
+                            uri,
+                            req,
+                            catalog,
+                            keys,
+                        );
                     };
                     if !crate::rtf::is_rtf_magic(&head[..filled]) {
                         drop(reader);
@@ -515,6 +539,15 @@ impl FormatLocatorResolver {
                 return self.resolve_with_remote_source(&source, name_hint, env);
             }
             Ok(None) | Err(SourceProviderError::UnsupportedLocator) => {}
+            Err(SourceProviderError::Io(_)) if is_top_level_byte_range && !has_format_ext => {
+                return ads_reveal::resolve_with_source_provider(
+                    req.source_provider.as_deref(),
+                    uri,
+                    req,
+                    catalog,
+                    keys,
+                );
+            }
             Err(SourceProviderError::Io(msg)) => return ResolveOutcome::IoError(msg),
         }
 

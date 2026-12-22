@@ -726,6 +726,15 @@ fn extract_flat_file_range(locator: &Locator) -> Option<(u64, u64)> {
     }
 }
 
+fn contains_db_segment(locator: &Locator) -> bool {
+    locator.segments.iter().any(|seg| {
+        matches!(
+            seg,
+            LocatorSegment::DbRecord { .. } | LocatorSegment::DbCell { .. }
+        )
+    })
+}
+
 fn read_exact_at_loop(
     handle: &dyn ConnectorRuntimeHandle,
     offset: u64,
@@ -836,10 +845,13 @@ impl SourceLocatorProvider for PluginConnectorAdapter {
         if !caps.matches_uri_scheme(uri) {
             return false;
         }
-        if self.backend.supports_fetch_locator_slice() {
-            return true;
+        if contains_db_segment(locator) {
+            return caps.supports_record_stream() && self.backend.supports_fetch_locator_slice();
         }
-        extract_flat_file_range(locator).is_some() && caps.supports_random_access()
+        if extract_flat_file_range(locator).is_some() {
+            return caps.supports_random_access() || self.backend.supports_fetch_locator_slice();
+        }
+        self.backend.supports_fetch_locator_slice()
     }
 
     fn read_locator_slice(
@@ -852,6 +864,18 @@ impl SourceLocatorProvider for PluginConnectorAdapter {
         if !caps.matches_uri_scheme(uri) {
             return Err(SourceProviderError::UnsupportedLocator);
         }
+        if contains_db_segment(locator) && !caps.supports_record_stream() {
+            return Err(SourceProviderError::UnsupportedLocator);
+        }
+        if let Some((start, end)) = extract_flat_file_range(locator)
+            && caps.supports_random_access()
+        {
+            match self.read_file_byte_range_via_random_access(uri, start, end, context_bytes) {
+                Ok(slice) => return Ok(slice),
+                Err(SourceProviderError::UnsupportedLocator) => {}
+                Err(err) => return Err(err),
+            }
+        }
         if self.backend.supports_fetch_locator_slice() {
             let segments_json = serde_json::to_vec(&locator.segments)
                 .map_err(|e| SourceProviderError::Io(e.to_string()))?;
@@ -860,11 +884,6 @@ impl SourceLocatorProvider for PluginConnectorAdapter {
                 Ok(None) | Err(ConnectorOpError::Unsupported(_)) => {}
                 Err(err) => return Err(SourceProviderError::Io(err.to_string())),
             }
-        }
-        if let Some((start, end)) = extract_flat_file_range(locator)
-            && caps.supports_random_access()
-        {
-            return self.read_file_byte_range_via_random_access(uri, start, end, context_bytes);
         }
         Err(SourceProviderError::UnsupportedLocator)
     }

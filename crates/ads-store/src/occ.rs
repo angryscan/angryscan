@@ -248,14 +248,14 @@ impl OccSegmentReader {
         Ok(Arc::clone(entry))
     }
 
-    fn for_each_object_record<F>(
+    fn try_for_each_object_record<F>(
         &self,
         object_id: u64,
         refs: &[OccFrameRef],
         mut on_record: F,
     ) -> Result<(), SinkError>
     where
-        F: FnMut(FindingRecord),
+        F: FnMut(FindingRecord) -> Result<(), SinkError>,
     {
         if refs.is_empty() {
             return Ok(());
@@ -297,10 +297,25 @@ impl OccSegmentReader {
                 .decompress(&compressed, MAX_OCC_FRAME_UNCOMPRESSED_BYTES)
                 .map_err(|err| SinkError::Io(err.to_string()))?;
 
-            decode_records_for_each(&decompressed, object_id, &mut on_record)?;
+            decode_records_try_for_each(&decompressed, object_id, &mut on_record)?;
         }
 
         Ok(())
+    }
+
+    fn for_each_object_record<F>(
+        &self,
+        object_id: u64,
+        refs: &[OccFrameRef],
+        mut on_record: F,
+    ) -> Result<(), SinkError>
+    where
+        F: FnMut(FindingRecord),
+    {
+        self.try_for_each_object_record(object_id, refs, |record| {
+            on_record(record);
+            Ok(())
+        })
     }
 
     /// Reads and decodes findings belonging to `object_id` across `refs`.
@@ -327,6 +342,20 @@ impl OccSegmentReader {
     {
         self.for_each_object_record(object_id, refs, |record| f(record.value_hmac))
     }
+
+    /// Fallibly streams `value_hmac` for each finding belonging to `object_id` across `refs`,
+    /// short-circuiting on the first callback error.
+    pub fn try_for_each_object_hmac<F>(
+        &self,
+        object_id: u64,
+        refs: &[OccFrameRef],
+        mut f: F,
+    ) -> Result<(), SinkError>
+    where
+        F: FnMut(Hmac256) -> Result<(), SinkError>,
+    {
+        self.try_for_each_object_record(object_id, refs, |record| f(record.value_hmac))
+    }
 }
 
 fn encode_record_framed(buf: &mut Vec<u8>, record: &FindingRecord) -> Result<(), SinkError> {
@@ -340,13 +369,13 @@ fn encode_record_framed(buf: &mut Vec<u8>, record: &FindingRecord) -> Result<(),
     Ok(())
 }
 
-fn decode_records_for_each<F>(
+fn decode_records_try_for_each<F>(
     frame_bytes: &[u8],
     object_id: u64,
     on_record: &mut F,
 ) -> Result<(), SinkError>
 where
-    F: FnMut(FindingRecord),
+    F: FnMut(FindingRecord) -> Result<(), SinkError>,
 {
     let mut cursor = frame_bytes;
     while !cursor.is_empty() {
@@ -363,7 +392,7 @@ where
         let record: FindingRecord =
             ciborium::from_reader(payload).map_err(|err| SinkError::Io(err.to_string()))?;
         if record.object_id == object_id {
-            on_record(record);
+            on_record(record)?;
         }
     }
     Ok(())

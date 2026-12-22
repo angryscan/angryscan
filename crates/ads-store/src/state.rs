@@ -309,17 +309,20 @@ impl RuntimeState {
         }
     }
 
-    pub(crate) fn validate_commit_object(
+    pub(crate) fn validate_commit_batch(
         &self,
-        summary: &ObjectScanSummary,
+        summaries: &[ObjectScanSummary],
     ) -> Result<(), SinkError> {
-        if summary.status.is_indexed()
-            && !self.completed_objects.contains_key(&summary.object_id)
-            && let Some(builder) = self.live_index.as_ref()
-        {
-            builder.validate_push_object(summary)?;
-        }
-        Ok(())
+        let Some(builder) = self.live_index.as_ref() else {
+            return Ok(());
+        };
+        let mut seen_ids = std::collections::HashSet::with_capacity(summaries.len());
+        let new_indexed = summaries.iter().filter(|summary| {
+            summary.status.is_indexed()
+                && !self.completed_objects.contains_key(&summary.object_id)
+                && seen_ids.insert(summary.object_id)
+        });
+        builder.validate_push_batch(new_indexed)
     }
 
     pub(crate) fn commit_object_with_refs(

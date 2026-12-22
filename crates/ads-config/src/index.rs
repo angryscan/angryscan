@@ -77,7 +77,8 @@ impl Default for ScanIndex {
 /// Summary of files removed by [`crate::WorkspaceStore::cleanup_orphaned_temp_files`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CleanupReport {
-    /// Count of orphaned `.tmp*` files deleted across config/packs/profiles/jobs/connections/secrets/scans directories.
+    /// Count of orphaned `.tmp*` files deleted across config/packs/profiles/jobs/connections/secrets/scans directories,
+    /// plus removed orphaned `tmp/mask-stage/run-*` directories.
     pub removed_temp_files: usize,
     /// Count of orphaned spill/merge files deleted inside `Completed` scan `runs/` directories.
     pub removed_run_files: usize,
@@ -490,7 +491,41 @@ fn remove_temp_files_in_dir(dir: &Path) -> Result<usize, ConfigError> {
 }
 
 fn cleanup_completed_runs_dir(runs_dir: &Path) -> Result<usize, ConfigError> {
-    remove_matching_files_in_dir(runs_dir, |_| true)
+    if !is_real_dir(runs_dir) {
+        return Ok(0);
+    }
+    let entries = match fs::read_dir(runs_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(ConfigError::io(runs_dir, err)),
+    };
+    let mut removed = 0usize;
+    for entry in entries {
+        let entry = entry.map_err(|err| ConfigError::io(runs_dir, err))?;
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if ft.is_file() {
+            match fs::remove_file(&path) {
+                Ok(()) => removed += 1,
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => return Err(ConfigError::io(&path, err)),
+            }
+        } else if ft.is_dir()
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("distinct-recount-"))
+        {
+            match fs::remove_dir_all(&path) {
+                Ok(()) => removed += 1,
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => return Err(ConfigError::io(&path, err)),
+            }
+        }
+    }
+    Ok(removed)
 }
 
 fn remove_matching_files_in_dir<F>(dir: &Path, should_remove: F) -> Result<usize, ConfigError>
@@ -550,5 +585,23 @@ mod tests {
             cleanup_mask_stage_dir(&stage_dir, Duration::ZERO).expect("cleanup past grace");
         assert_eq!(removed, 1);
         assert!(!run_dir.exists());
+    }
+
+    #[test]
+    fn cleanup_completed_runs_dir_removes_orphaned_distinct_recount_dirs() {
+        let temp = TempDir::new().expect("temp dir");
+        let runs_dir = temp.path().join("runs");
+        let recount_dir = runs_dir.join("distinct-recount-crash123");
+        let other_dir = runs_dir.join("keep-other");
+        fs::create_dir_all(&recount_dir).expect("create recount dir");
+        fs::create_dir_all(&other_dir).expect("create other dir");
+        fs::write(recount_dir.join("p00.bin"), [0u8; 32]).expect("write partition");
+        fs::write(runs_dir.join("p00_e0_0.run"), b"run").expect("write run file");
+
+        let removed = cleanup_completed_runs_dir(&runs_dir).expect("cleanup runs");
+        assert_eq!(removed, 2);
+        assert!(!recount_dir.exists());
+        assert!(!runs_dir.join("p00_e0_0.run").exists());
+        assert!(other_dir.is_dir());
     }
 }

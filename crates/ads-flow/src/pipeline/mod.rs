@@ -191,7 +191,8 @@ fn should_skip_incremental(
     if baseline.plan_fingerprint != config.plan_fingerprint {
         return false;
     }
-    let Some(entry) = baseline.entries.get(&object.uri) else {
+    let lookup_uri = ads_types::sanitize_uri(&object.uri);
+    let Some(entry) = baseline.entries.get(lookup_uri.as_ref()) else {
         return false;
     };
     if entry.status == ObjectStatus::Errored {
@@ -262,7 +263,8 @@ fn classify_discovered_object(
     }
 
     if let Some(rs) = &shared.config.resume_state {
-        match rs.completed_uris.get(&object.uri) {
+        let lookup_uri = ads_types::sanitize_uri(&object.uri);
+        match rs.completed_uris.get(lookup_uri.as_ref()) {
             Some(ObjectStatus::Clean | ObjectStatus::Affected | ObjectStatus::Skipped) => {
                 return DiscoveryDisposition::SkipPreScan;
             }
@@ -278,7 +280,7 @@ fn classify_discovered_object(
             }
             None => {}
         }
-        if let Some(cp) = rs.giant_checkpoints.get(&object.uri)
+        if let Some(cp) = rs.giant_checkpoints.get(lookup_uri.as_ref())
             && giant_checkpoint_matches(cp, object)
         {
             return DiscoveryDisposition::Scan {
@@ -287,7 +289,7 @@ fn classify_discovered_object(
                 resume_source: None,
             };
         }
-        if let Some(cp) = rs.source_checkpoints.get(&object.uri) {
+        if let Some(cp) = rs.source_checkpoints.get(lookup_uri.as_ref()) {
             return DiscoveryDisposition::Scan {
                 object_id: cp.object_id,
                 resume_giant: None,
@@ -316,7 +318,8 @@ fn should_skip_discovery_error(uri: &str, source_id: &str, shared: &PipelineShar
     let Some(rs) = &shared.config.resume_state else {
         return false;
     };
-    match rs.completed_uris.get(uri) {
+    let lookup_uri = ads_types::sanitize_uri(uri);
+    match rs.completed_uris.get(lookup_uri.as_ref()) {
         Some(ObjectStatus::Clean | ObjectStatus::Affected | ObjectStatus::Skipped) => true,
         Some(ObjectStatus::Errored) => !shared.config.retry_errors,
         None => false,

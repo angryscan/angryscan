@@ -344,8 +344,12 @@ impl SegmentBuilder {
         self.inner.len as usize >= SEGMENT_CAPACITY
     }
 
-    pub(crate) fn validate_push_row(&self, summary: &ObjectScanSummary) -> Result<(), SinkError> {
-        self.checked_row_ends(summary).map(|_| ())
+    pub(crate) fn uri_bytes_len(&self) -> usize {
+        self.inner.uri_bytes.len()
+    }
+
+    pub(crate) fn detector_ids_len(&self) -> usize {
+        self.inner.detector_ids.len()
     }
 
     fn checked_row_ends(&self, summary: &ObjectScanSummary) -> Result<(u32, u32), SinkError> {

@@ -250,7 +250,7 @@ fn validate_scan_ulid(scan_ulid: &str) -> Result<(), SinkError> {
 /// Lock-free native scan store implementing [`ResultSink`].
 #[derive(Debug, Clone)]
 pub struct ScanStore {
-    inner: Arc<StoreInner>,
+    pub(crate) inner: Arc<StoreInner>,
 }
 
 fn acquire_and_validate_resume_lock(

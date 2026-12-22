@@ -201,21 +201,83 @@ impl LiveIndexBuilder {
         &self,
         summary: &ObjectScanSummary,
     ) -> Result<(), SinkError> {
-        if !summary.status.is_indexed() {
-            return Ok(());
-        }
-        if let Some(fmt) = summary.format.as_deref() {
-            self.format_dict.ensure_can_intern(fmt)?;
-        }
-        if let Some(src) = summary.source_id.as_deref() {
-            self.source_dict.ensure_can_intern(src)?;
-        }
-        self.tail.validate_push_row(summary)?;
-        if self.tail.len() + 1 >= SEGMENT_CAPACITY {
-            u32::try_from(self.frozen_segments.len() + 1)
-                .map_err(|_| SinkError::Io(String::from("segment count exceeds u32")))?;
+        self.validate_push_batch(std::iter::once(summary))
+    }
+
+    /// Cumulatively validates that all newly indexed summaries in a batch can be pushed
+    /// without exceeding `StringDict` or `SegmentBuilder` limits (including segment rollover).
+    pub(crate) fn validate_push_batch<'a, I>(&self, summaries: I) -> Result<(), SinkError>
+    where
+        I: IntoIterator<Item = &'a ObjectScanSummary>,
+    {
+        let mut new_formats: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut new_sources: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut cur_len = self.tail.len();
+        let mut cur_uri_bytes = self.tail.uri_bytes_len();
+        let mut cur_det_ids = self.tail.detector_ids_len();
+        let mut frozen_count = self.frozen_segments.len();
+
+        for summary in summaries {
+            if !summary.status.is_indexed() {
+                continue;
+            }
+            if let Some(fmt) = summary.format.as_deref()
+                && self.format_dict.id_of(fmt).is_none()
+                && new_formats.insert(fmt)
+                && self.format_dict.as_slice().len() + new_formats.len()
+                    > usize::from(UNSET_DICT_ID)
+            {
+                return Err(SinkError::Io(String::from(
+                    "StringDict capacity exceeded (max 65535 distinct values)",
+                )));
+            }
+            if let Some(src) = summary.source_id.as_deref()
+                && self.source_dict.id_of(src).is_none()
+                && new_sources.insert(src)
+                && self.source_dict.as_slice().len() + new_sources.len()
+                    > usize::from(UNSET_DICT_ID)
+            {
+                return Err(SinkError::Io(String::from(
+                    "StringDict capacity exceeded (max 65535 distinct values)",
+                )));
+            }
+            if cur_len >= SEGMENT_CAPACITY {
+                return Err(SinkError::Io(String::from(
+                    "SegmentBuilder is already full",
+                )));
+            }
+            let next_uri_bytes = cur_uri_bytes
+                .checked_add(summary.uri.len())
+                .filter(|&n| u32::try_from(n).is_ok())
+                .ok_or_else(|| {
+                    SinkError::Io(String::from("segment uri_bytes exceeded u32::MAX"))
+                })?;
+            let next_det_ids = cur_det_ids
+                .checked_add(summary.detector_ids.len())
+                .filter(|&n| u32::try_from(n).is_ok())
+                .ok_or_else(|| {
+                    SinkError::Io(String::from("segment detector_ids exceeded u32::MAX"))
+                })?;
+            cur_len += 1;
+            cur_uri_bytes = next_uri_bytes;
+            cur_det_ids = next_det_ids;
+            if cur_len >= SEGMENT_CAPACITY {
+                frozen_count = frozen_count
+                    .checked_add(1)
+                    .ok_or_else(|| SinkError::Io(String::from("segment count exceeds u32")))?;
+                u32::try_from(frozen_count)
+                    .map_err(|_| SinkError::Io(String::from("segment count exceeds u32")))?;
+                cur_len = 0;
+                cur_uri_bytes = 0;
+                cur_det_ids = 0;
+            }
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn format_dict_intern_for_test(&mut self, value: &str) -> Result<u16, SinkError> {
+        self.format_dict.intern(value)
     }
 
     /// Records a newly committed [`ObjectScanSummary`].

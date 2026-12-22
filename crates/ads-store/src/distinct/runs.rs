@@ -295,9 +295,17 @@ pub(crate) fn cleanup_runs_dir(runs_dir: &Path) -> Result<(), SinkError> {
     }
     for entry in fs::read_dir(runs_dir)? {
         let entry = entry?;
+        let file_type = entry.file_type()?;
         let path = entry.path();
-        if path.is_file() {
+        if file_type.is_file() {
             fs::remove_file(path)?;
+        } else if file_type.is_dir()
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("distinct-recount-"))
+        {
+            fs::remove_dir_all(path)?;
         }
     }
     Ok(())

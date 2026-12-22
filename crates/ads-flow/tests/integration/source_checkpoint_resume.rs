@@ -1378,3 +1378,335 @@ fn lazy_cursor_invalid_after_midstream_flush_resets_findings_emitted_report_coun
         "findings_emitted must be reset on lazy CursorInvalid rollback"
     );
 }
+
+#[test]
+fn resume_matches_sanitized_uris_for_completed_and_source_checkpoints() {
+    let plan = build_email_plan();
+    let registry = Arc::new(ExtractorRegistry::new());
+
+    // 1. Completed URI with userinfo: ScanStore stores sanitized key (`postgres://host/db/done`),
+    // while DataSource rediscovers the raw URI with credentials.
+    let raw_done_uri = "postgres://user:secret@host/db/done";
+    let sanitized_done_uri = ads_types::sanitize_uri(raw_done_uri).into_owned();
+    assert_ne!(raw_done_uri, sanitized_done_uri);
+
+    let mut rs_done = ResumeState {
+        epoch: 1,
+        next_object_id: 10,
+        ..ResumeState::default()
+    };
+    rs_done
+        .completed_uris
+        .insert(sanitized_done_uri, ObjectStatus::Affected);
+
+    let telem1 = Arc::new(TelemetryTracker::new());
+    let sink1 = Arc::new(RecordingSink::new(Arc::clone(&telem1)));
+    let src1 = TabularDataSource::new(raw_done_uri, 2_000, 1_000, true, TabularFailureMode::None);
+    let rep1 = ScanPipeline::new(PipelineConfig {
+        cpu_threads: 0,
+        io_threads: 0,
+        epoch: 1,
+        resume_state: Some(rs_done),
+        ..PipelineConfig::default()
+    })
+    .run(
+        &src1,
+        Arc::clone(&plan),
+        Arc::clone(&registry),
+        make_governor(),
+        Arc::new(RecordingSinkHandle(Arc::clone(&sink1))),
+        telem1,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("resume completed sanitized URI");
+    assert_eq!(
+        rep1.objects_processed, 0,
+        "completed URI with credentials must be skipped pre-scan on resume"
+    );
+    assert_eq!(sink1.summaries().len(), 0);
+
+    // 2. SourceCheckpoint URI with sensitive query param: ScanStore stores sanitized key,
+    // while DataSource rediscovers the raw URI with `?sig=abc`.
+    let raw_cp_uri = "https://host/export.csv?sig=abc";
+    let sanitized_cp_uri = ads_types::sanitize_uri(raw_cp_uri).into_owned();
+    assert_ne!(raw_cp_uri, sanitized_cp_uri);
+
+    let mut rs_cp = ResumeState {
+        epoch: 1,
+        next_object_id: 100,
+        ..ResumeState::default()
+    };
+    rs_cp.source_checkpoints.insert(
+        sanitized_cp_uri.clone(),
+        SourceCheckpoint {
+            object_id: 77,
+            source_uri: sanitized_cp_uri,
+            epoch: 0,
+            cursor: String::from("row:2"),
+            scanned_bytes: 500,
+            row_count: 2,
+            occurrence_count: 2,
+            detector_ids: Vec::new(),
+            max_severity: None,
+        },
+    );
+
+    let telem2 = Arc::new(TelemetryTracker::new());
+    let sink2 = Arc::new(RecordingSink::new(Arc::clone(&telem2)));
+    let src2 = TabularDataSource::new(raw_cp_uri, 2_000, 1_000, true, TabularFailureMode::None);
+    let rep2 = ScanPipeline::new(PipelineConfig {
+        cpu_threads: 0,
+        io_threads: 0,
+        epoch: 1,
+        resume_state: Some(rs_cp),
+        ..PipelineConfig::default()
+    })
+    .run(
+        &src2,
+        plan,
+        registry,
+        make_governor(),
+        Arc::new(RecordingSinkHandle(Arc::clone(&sink2))),
+        telem2,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("resume source checkpoint sanitized URI");
+    assert_eq!(rep2.objects_processed, 1);
+    let summary = sink2.summaries().pop().expect("resumed summary");
+    assert_eq!(
+        summary.object_id, 77,
+        "resumed object must reuse object_id from sanitized SourceCheckpoint"
+    );
+}
+
+#[test]
+fn resume_and_incremental_match_sanitized_uris_for_giant_baseline_and_discovery_error() {
+    use ads_extract::RandomAccessSource;
+    use ads_sink::{BaselineObjectEntry, ErrorKind, GiantFileCheckpoint, IncrementalBaseline};
+    use ads_types::{ObjectFlags, SourceFingerprint};
+
+    struct VecRaSource(Vec<u8>);
+    impl RandomAccessSource for VecRaSource {
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            let off = usize::try_from(offset).unwrap_or(self.0.len());
+            if off >= self.0.len() {
+                return Ok(0);
+            }
+            let n = (self.0.len() - off).min(buf.len());
+            buf[..n].copy_from_slice(&self.0[off..off + n]);
+            Ok(n)
+        }
+    }
+
+    struct SingleRaSource {
+        uri: String,
+        bytes: Vec<u8>,
+        fp: Option<SourceFingerprint>,
+    }
+    impl DataSource for SingleRaSource {
+        fn source_id(&self) -> &'static str {
+            "mock-https"
+        }
+        fn discover(
+            &self,
+            _cancel: &dyn Fn() -> bool,
+            emit: &mut dyn FnMut(DiscoveryEvent) -> bool,
+        ) -> Result<(), DataSourceError> {
+            let _ = emit(DiscoveryEvent::Object(DiscoveredObject {
+                source_id: String::from("mock-https"),
+                uri: self.uri.clone(),
+                opaque_key: self.uri.clone(),
+                total_bytes: self.bytes.len() as u64,
+                source_fingerprint: self.fp.clone(),
+                file_name: Some(String::from("giant.txt")),
+                extension: Some(String::from("txt")),
+                mime_hint: Some(String::from("text/plain")),
+            }));
+            Ok(())
+        }
+        fn open(&self, _object: &DiscoveredObject) -> Result<OpenedObject, DataSourceError> {
+            Ok(OpenedObject::RandomAccess(Arc::new(VecRaSource(
+                self.bytes.clone(),
+            ))))
+        }
+    }
+
+    struct DiscoveryErrorSource {
+        uri: String,
+    }
+    impl DataSource for DiscoveryErrorSource {
+        fn source_id(&self) -> &'static str {
+            "mock-pg"
+        }
+        fn discover(
+            &self,
+            _cancel: &dyn Fn() -> bool,
+            emit: &mut dyn FnMut(DiscoveryEvent) -> bool,
+        ) -> Result<(), DataSourceError> {
+            let _ = emit(DiscoveryEvent::Error {
+                uri: self.uri.clone(),
+                source_id: String::from("mock-pg"),
+                bytes: 0,
+                error_kind: ErrorKind::PermissionDenied,
+                message: String::from("denied"),
+            });
+            Ok(())
+        }
+        fn open(&self, _object: &DiscoveredObject) -> Result<OpenedObject, DataSourceError> {
+            unreachable!("discovery error should not open object")
+        }
+    }
+
+    let plan = build_email_plan();
+    let registry = Arc::new(ExtractorRegistry::with_builtin_extractors());
+
+    // 1. GiantFileCheckpoint stored under sanitized URI matches raw URI with query secret.
+    let raw_giant_uri = "https://host/giant.txt?token=secret";
+    let sanitized_giant_uri = ads_types::sanitize_uri(raw_giant_uri).into_owned();
+    assert_ne!(raw_giant_uri, sanitized_giant_uri);
+    let giant_bytes = b"0123456789abcdef hello alice@example.com trailing".to_vec();
+    let mut rs_giant = ResumeState {
+        epoch: 1,
+        next_object_id: 200,
+        ..ResumeState::default()
+    };
+    rs_giant.giant_checkpoints.insert(
+        sanitized_giant_uri.clone(),
+        GiantFileCheckpoint {
+            object_id: 88,
+            source_uri: sanitized_giant_uri,
+            source_fingerprint: None,
+            watermark_byte: 16,
+            total_bytes: giant_bytes.len() as u64,
+            findings_count: 0,
+            epoch: 0,
+        },
+    );
+    let telem1 = Arc::new(TelemetryTracker::new());
+    let sink1 = Arc::new(RecordingSink::new(Arc::clone(&telem1)));
+    let src1 = SingleRaSource {
+        uri: String::from(raw_giant_uri),
+        bytes: giant_bytes,
+        fp: None,
+    };
+    let rep1 = ScanPipeline::new(PipelineConfig {
+        cpu_threads: 1,
+        io_threads: 1,
+        stripe_split_threshold_bytes: 16,
+        stripe_size_bytes: 16,
+        epoch: 1,
+        resume_state: Some(rs_giant),
+        ..PipelineConfig::default()
+    })
+    .run(
+        &src1,
+        Arc::clone(&plan),
+        Arc::clone(&registry),
+        make_governor(),
+        Arc::new(RecordingSinkHandle(Arc::clone(&sink1))),
+        telem1,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("resume giant checkpoint sanitized URI");
+    assert_eq!(rep1.objects_processed, 1);
+    assert_eq!(
+        sink1.summaries().pop().expect("giant summary").object_id,
+        88,
+        "resumed giant file must reuse object_id from sanitized GiantFileCheckpoint"
+    );
+
+    // 2. IncrementalBaseline stored under sanitized URI skips unchanged raw URI with userinfo.
+    let raw_inc_uri = "https://user:pass@host/unchanged.txt";
+    let sanitized_inc_uri = ads_types::sanitize_uri(raw_inc_uri).into_owned();
+    assert_ne!(raw_inc_uri, sanitized_inc_uri);
+    let fp = SourceFingerprint {
+        size_bytes: 16,
+        mtime_ns: Some(1_000_000_000),
+        etag_or_inode: Some(String::from("etag-1")),
+        content_sha256: None,
+    };
+    let mut entries = BTreeMap::new();
+    entries.insert(
+        sanitized_inc_uri,
+        BaselineObjectEntry {
+            status: ObjectStatus::Clean,
+            source_fingerprint: fp.clone(),
+            object_flags: ObjectFlags::NONE,
+        },
+    );
+    let baseline = IncrementalBaseline {
+        plan_fingerprint: [0x33; 32],
+        baseline_started_at_ns: 10_000_000_000,
+        entries,
+    };
+    let telem2 = Arc::new(TelemetryTracker::new());
+    let sink2 = Arc::new(RecordingSink::new(Arc::clone(&telem2)));
+    let src2 = SingleRaSource {
+        uri: String::from(raw_inc_uri),
+        bytes: vec![b'a'; 16],
+        fp: Some(fp),
+    };
+    let rep2 = ScanPipeline::new(PipelineConfig {
+        cpu_threads: 0,
+        io_threads: 0,
+        plan_fingerprint: [0x33; 32],
+        incremental_baseline: Some(baseline),
+        ..PipelineConfig::default()
+    })
+    .run(
+        &src2,
+        Arc::clone(&plan),
+        Arc::clone(&registry),
+        make_governor(),
+        Arc::new(RecordingSinkHandle(Arc::clone(&sink2))),
+        telem2,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("incremental skip sanitized URI");
+    assert_eq!(
+        rep2.objects_processed, 0,
+        "unchanged URI with credentials must be skipped via sanitized IncrementalBaseline"
+    );
+
+    // 3. DiscoveryEvent::Error with credentials is skipped when sanitized URI is in completed_uris.
+    let raw_err_uri = "postgres://user:secret@host/db/errored";
+    let sanitized_err_uri = ads_types::sanitize_uri(raw_err_uri).into_owned();
+    let mut rs_err = ResumeState {
+        epoch: 1,
+        next_object_id: 10,
+        ..ResumeState::default()
+    };
+    rs_err
+        .completed_uris
+        .insert(sanitized_err_uri, ObjectStatus::Errored);
+    let telem3 = Arc::new(TelemetryTracker::new());
+    let sink3 = Arc::new(RecordingSink::new(Arc::clone(&telem3)));
+    let src3 = DiscoveryErrorSource {
+        uri: String::from(raw_err_uri),
+    };
+    let rep3 = ScanPipeline::new(PipelineConfig {
+        cpu_threads: 0,
+        io_threads: 0,
+        epoch: 1,
+        retry_errors: false,
+        resume_state: Some(rs_err),
+        ..PipelineConfig::default()
+    })
+    .run(
+        &src3,
+        plan,
+        registry,
+        make_governor(),
+        Arc::new(RecordingSinkHandle(Arc::clone(&sink3))),
+        telem3,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("discovery error skip sanitized URI");
+    assert_eq!(
+        rep3.objects_processed, 0,
+        "DiscoveryEvent::Error with credentials must be skipped on resume when retry_errors=false"
+    );
+}

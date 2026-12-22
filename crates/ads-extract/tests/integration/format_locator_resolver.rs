@@ -6062,3 +6062,154 @@ fn remote_resolver_short_read_rtf_sequential_txt_fallback_and_preflight_order() 
         "preflight must reject DetectorNotFound before any remote I/O"
     );
 }
+
+#[test]
+fn remote_non_format_uri_rtf_probe_io_error_falls_back_to_source_provider() {
+    use ads_reveal::{
+        ResolveLocatorRequest, SourceLocatorProvider, SourceProviderError, SourceSlice,
+    };
+
+    #[derive(Clone, Copy)]
+    enum ProbeFault {
+        ContentLen,
+        ReadAt,
+        OpenSequential,
+        ReadSequentialHead,
+    }
+
+    struct FailingHeadReader;
+    impl std::io::Read for FailingHeadReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other(
+                "simulated sequential head read error",
+            ))
+        }
+    }
+
+    struct FailingProbeProvider {
+        uri: String,
+        bytes: Vec<u8>,
+        fault: ProbeFault,
+    }
+
+    impl SourceLocatorProvider for FailingProbeProvider {
+        fn provider_name(&self) -> &'static str {
+            "failing-probe-provider"
+        }
+
+        fn supports(&self, uri: &str, _locator: &Locator) -> bool {
+            uri == self.uri
+        }
+
+        fn read_locator_slice(
+            &self,
+            uri: &str,
+            _locator: &Locator,
+            _context_bytes: usize,
+        ) -> Result<SourceSlice, SourceProviderError> {
+            if uri != self.uri {
+                return Err(SourceProviderError::UnsupportedLocator);
+            }
+            Ok(SourceSlice::from_bytes(self.bytes.clone())
+                .with_base_offset(0)
+                .with_total_len(self.bytes.len() as u64))
+        }
+
+        fn content_len(&self, uri: &str) -> Result<Option<u64>, SourceProviderError> {
+            if uri != self.uri {
+                return Ok(None);
+            }
+            match self.fault {
+                ProbeFault::ContentLen => Err(SourceProviderError::Io(String::from(
+                    "simulated HEAD error",
+                ))),
+                ProbeFault::ReadAt => Ok(Some(self.bytes.len() as u64)),
+                ProbeFault::OpenSequential | ProbeFault::ReadSequentialHead => Ok(None),
+            }
+        }
+
+        fn read_at(
+            &self,
+            uri: &str,
+            _offset: u64,
+            _len: usize,
+        ) -> Result<Option<Vec<u8>>, SourceProviderError> {
+            if uri != self.uri {
+                return Ok(None);
+            }
+            match self.fault {
+                ProbeFault::ReadAt => Err(SourceProviderError::Io(String::from(
+                    "simulated range GET error",
+                ))),
+                _ => Ok(None),
+            }
+        }
+
+        fn open_sequential(
+            &self,
+            uri: &str,
+        ) -> Result<Option<Box<dyn std::io::Read + Send>>, SourceProviderError> {
+            if uri != self.uri {
+                return Ok(None);
+            }
+            match self.fault {
+                ProbeFault::OpenSequential => Err(SourceProviderError::Io(String::from(
+                    "simulated stream open error",
+                ))),
+                ProbeFault::ReadSequentialHead => Ok(Some(Box::new(FailingHeadReader))),
+                _ => Ok(None),
+            }
+        }
+    }
+
+    let plan = build_test_plan();
+    let catalog = ads_reveal::DetectionPlanCatalog::new(Arc::clone(&plan));
+    let key = LedgerMasterKey::from_bytes([0x55; 32]);
+
+    let txt_uri = "https://files.example.com/report.txt";
+    let txt_bytes = b"hello alice@example.com world".to_vec();
+    let start = txt_bytes
+        .windows(b"alice@example.com".len())
+        .position(|w| w == b"alice@example.com")
+        .unwrap() as u64;
+    let end = start + b"alice@example.com".len() as u64;
+    let loc = Locator::file_byte_range(txt_uri, start, end);
+    let hmac = key.compute_value_hmac(
+        "global.contact.email",
+        NORMALIZER_VERSION_V1,
+        b"alice@example.com",
+    );
+
+    let resolver = FormatLocatorResolver::new();
+    for fault in [
+        ProbeFault::ContentLen,
+        ProbeFault::ReadAt,
+        ProbeFault::OpenSequential,
+        ProbeFault::ReadSequentialHead,
+    ] {
+        let provider: Arc<dyn SourceLocatorProvider> = Arc::new(FailingProbeProvider {
+            uri: String::from(txt_uri),
+            bytes: txt_bytes.clone(),
+            fault,
+        });
+        let mut req = ResolveLocatorRequest::new(
+            Path::new(""),
+            &loc,
+            "global.contact.email",
+            *key.key_id(),
+            hmac,
+        );
+        req.source_uri = Some(txt_uri);
+        req.source_provider = Some(provider);
+
+        match resolver.resolve(&req, &catalog, &key) {
+            ResolveOutcome::Resolved(span) => {
+                assert_eq!(span.status, SpanVerifyStatus::Verified);
+                assert_eq!(span.matched_value.as_str(), "alice@example.com");
+            }
+            other => panic!(
+                "expected fallback to resolve_with_source_provider on RTF probe I/O error, got {other:?}"
+            ),
+        }
+    }
+}

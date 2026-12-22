@@ -1755,3 +1755,116 @@ fn source_checkpoint_crash_recovers_runs_under_discard_gen_and_recounts_distinct
     );
     assert_eq!(find_val(2, 100).map(|v| v.total_count), Some(1));
 }
+
+#[test]
+fn resumed_object_exact_distinct_recount_spills_with_small_threshold_and_cleans_temp_files() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut cfg = make_config(false, Vec::new());
+    // 1024 bytes / 64 bytes per HMAC = 16 entries before spilling to 64-partition temp files.
+    cfg.distinct_spill_threshold_bytes = 1024;
+
+    let mut expected_set = std::collections::HashSet::new();
+    let scan_dir;
+
+    // Epoch 0: emit tags 0..150 (spread across all 64 partitions, with intra-epoch duplicates)
+    // and record SourceCheckpoint.
+    {
+        let store = ScanStore::create(dir.path(), cfg, make_governor()).expect("create ep0");
+        scan_dir = store.scan_dir().to_path_buf();
+        {
+            let mut w = store.open_worker_writer(0).expect("open w0");
+            let mut findings = Vec::with_capacity(180);
+            for tag in 0u32..150 {
+                let rec = make_finding(10, (tag % 64) as u8, tag);
+                expected_set.insert(rec.value_hmac);
+                findings.push(rec);
+            }
+            for tag in 0u32..30 {
+                findings.push(make_finding(10, (tag % 64) as u8, tag));
+            }
+            w.emit_batch(FindingBatch::new(findings, Vec::new(), Vec::new()))
+                .expect("emit ep0");
+            w.flush().expect("flush ep0");
+        }
+        store
+            .record_source_checkpoint(&SourceCheckpoint {
+                object_id: 10,
+                source_uri: String::from("pg://db/large_table"),
+                epoch: 0,
+                cursor: String::from("row:150"),
+                scanned_bytes: 1500,
+                row_count: 150,
+                occurrence_count: 180,
+                detector_ids: vec![DetectorId(0)],
+                max_severity: Some(Severity::High),
+            })
+            .expect("record source checkpoint");
+        store
+            .record_state_transition(ScanLifecycleState::Paused { epoch: 0 })
+            .expect("pause ep0");
+    }
+
+    // Epoch 1: resume, emit overlapping tags 100..250 (plus intra-epoch duplicates), and commit.
+    let ep1 = ScanStore::open_for_resume(&scan_dir, make_governor()).expect("open_for_resume");
+    assert_eq!(ep1.epoch(), 1);
+    {
+        let mut w = ep1.open_worker_writer(0).expect("open w0 ep1");
+        let mut findings = Vec::with_capacity(180);
+        for tag in 100u32..250 {
+            let rec = make_finding(10, (tag % 64) as u8, tag);
+            expected_set.insert(rec.value_hmac);
+            findings.push(rec);
+        }
+        for tag in 220u32..250 {
+            findings.push(make_finding(10, (tag % 64) as u8, tag));
+        }
+        let mut s10 = ObjectScanSummary::new(10, "pg://db/large_table", ObjectStatus::Affected);
+        s10.total_bytes = 3000;
+        s10.scanned_bytes = 3000;
+        s10.occurrence_count = 360;
+        s10.distinct_value_count = 1; // intentionally wrong; must be overwritten by spilled recount
+        s10.detector_ids = vec![DetectorId(0)];
+        s10.max_severity = Some(Severity::High);
+
+        w.emit_batch(FindingBatch::new(findings, vec![s10], Vec::new()))
+            .expect("emit ep1");
+        w.flush().expect("flush ep1");
+    }
+
+    // Verify no temporary distinct-recount-* directories remain in runs/ after commit.
+    let runs_dir = scan_dir.join("runs");
+    let leftover_recount_dirs: Vec<_> = fs::read_dir(&runs_dir)
+        .expect("read runs dir")
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("distinct-recount-"))
+        })
+        .collect();
+    assert!(
+        leftover_recount_dirs.is_empty(),
+        "temporary recount partition directories must be cleaned up after commit: {leftover_recount_dirs:?}"
+    );
+
+    let summary10 = ep1.object_summary(10).expect("summary 10");
+    assert_eq!(
+        summary10.distinct_value_count,
+        expected_set.len() as u64,
+        "spilled exact distinct recount must match HashSet exactly (250)"
+    );
+    assert_eq!(summary10.distinct_value_count, 250);
+
+    // Simulate an orphaned distinct-recount-* dir left by a SIGKILL crash; finalize() must remove it.
+    let orphan_recount = runs_dir.join("distinct-recount-simulated-crash");
+    fs::create_dir_all(&orphan_recount).expect("create orphan recount dir");
+    fs::write(orphan_recount.join("p00.bin"), [0u8; 32]).expect("write orphan partition");
+
+    ep1.finalize().expect("finalize");
+    assert!(
+        !orphan_recount.exists(),
+        "cleanup_runs_dir on finalize must remove orphaned distinct-recount-* dirs"
+    );
+    let all_distinct = ep1.iter_distinct_values().expect("iter distinct");
+    assert_eq!(all_distinct.len(), 250);
+}
