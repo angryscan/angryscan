@@ -5,12 +5,15 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use ads_config::ConnectionConfig;
 use ads_mem::MemoryGovernor;
 use ads_plugin::{
-    BundleError, ConfigSchema, ConnectorManifestMetadata, PluginError, RegistryTrustStore,
+    BundleError, ConfigSchema, ConnectorManifestMetadata, PluginError, PluginKind,
+    RegistryModuleEntry, RegistryTrustStore,
 };
 use ads_plugin_runtime::{
-    NativeConnectorInstance, PluginConnectorAdapter, verify_installed_module_dir,
+    NativeConnectorInstance, PluginConnectorAdapter, VerifiedInstalledModule,
+    verify_installed_module_dir,
 };
 use serde_json::Value;
 
@@ -75,6 +78,7 @@ pub(crate) struct ReadyConnectorEntry {
     pub(crate) module_dir: PathBuf,
     pub(crate) library_path: PathBuf,
     pub(crate) expected_artifact_sha256: String,
+    pub(crate) expected_companion_sha256: BTreeMap<String, String>,
     pub(crate) trust_store: Arc<RegistryTrustStore>,
     pub(crate) connector_meta: Option<ConnectorManifestMetadata>,
     pub(crate) config_schema: Option<Arc<ConfigSchema>>,
@@ -83,11 +87,7 @@ pub(crate) struct ReadyConnectorEntry {
 enum ConnectorEntry {
     Ready(ReadyConnectorEntry),
     Factory(Arc<dyn ConnectorFactory>),
-    BlockedIsolation {
-        #[allow(dead_code)]
-        plugin_id: String,
-        reason: String,
-    },
+    BlockedIsolation { reason: String },
 }
 
 /// Lazy registry of enabled connector plugins and injected [`ConnectorFactory`] overrides.
@@ -139,11 +139,9 @@ impl ConnectorRegistry {
         plugin_id: impl Into<String>,
         reason: impl Into<String>,
     ) {
-        let plugin_id = plugin_id.into();
         self.entries.insert(
-            plugin_id.clone(),
+            plugin_id.into(),
             ConnectorEntry::BlockedIsolation {
-                plugin_id,
                 reason: reason.into(),
             },
         );
@@ -190,6 +188,16 @@ impl ConnectorRegistry {
         secret_resolver: &SecretResolver<'_>,
     ) -> Result<OpenedConnection, AppError> {
         let conn = connections.get(id_or_path)?;
+        self.open_loaded_connection(connections, conn, secret_resolver)
+    }
+
+    /// Opens an already-loaded [`ConnectionConfig`] without re-reading the profile from disk.
+    pub fn open_loaded_connection(
+        &self,
+        connections: &ConnectionService<'_>,
+        conn: ConnectionConfig,
+        secret_resolver: &SecretResolver<'_>,
+    ) -> Result<OpenedConnection, AppError> {
         let Some(entry) = self.entries.get(&conn.plugin_id) else {
             return Err(AppError::ConnectorNotInstalled {
                 connection_id: conn.id,
@@ -204,32 +212,9 @@ impl ConnectorRegistry {
             ConnectorEntry::Ready(ready) => {
                 // Runtime O_NOFOLLOW + full streaming SHA-256 re-verification of artifact AND all
                 // module companions (including <= 4 MiB files not covered by `deferred_files`).
-                let verified = verify_installed_module_dir(
-                    &ready.module_dir,
-                    &ready.plugin_id,
-                    &ready.target_triple,
-                    &ready.trust_store,
-                )?;
-                if !verified
-                    .module
-                    .sha256_hex
-                    .eq_ignore_ascii_case(&ready.expected_artifact_sha256)
-                {
-                    return Err(AppError::Bundle(BundleError::ArtifactDigestMismatch {
-                        filename: verified.module.filename,
-                        expected: ready.expected_artifact_sha256.clone(),
-                        actual: verified.module.sha256_hex,
-                    }));
-                }
-                if verified.artifact_path != ready.library_path {
-                    return Err(AppError::Bundle(BundleError::UnsafeBundlePath(format!(
-                        "connector artifact path changed on disk: expected '{}', got '{}'",
-                        ready.library_path.display(),
-                        verified.artifact_path.display()
-                    ))));
-                }
+                let verified = verify_ready_connector(ready)?;
 
-                let resolved = connections.resolve_runtime_config(
+                let mut resolved = connections.resolve_runtime_config(
                     &conn,
                     ready.config_schema.as_deref(),
                     secret_resolver,
@@ -239,7 +224,7 @@ impl ConnectorRegistry {
                     resolved.runtime_config_json.as_bytes(),
                     Arc::clone(&self.governor),
                 );
-                let config_redacted = resolved.config_redacted.clone();
+                let config_redacted = std::mem::take(&mut resolved.config_redacted);
                 // Immediately drop & zeroize resolved runtime JSON before propagating any result.
                 drop(resolved);
 
@@ -258,7 +243,7 @@ impl ConnectorRegistry {
             }
             ConnectorEntry::Factory(factory) => {
                 let config_schema = factory.config_schema();
-                let resolved = connections.resolve_runtime_config(
+                let mut resolved = connections.resolve_runtime_config(
                     &conn,
                     config_schema.as_deref(),
                     secret_resolver,
@@ -268,7 +253,7 @@ impl ConnectorRegistry {
                     &conn.id,
                     resolved.runtime_config_json.as_bytes(),
                 );
-                let config_redacted = resolved.config_redacted.clone();
+                let config_redacted = std::mem::take(&mut resolved.config_redacted);
                 // Immediately drop & zeroize resolved runtime JSON before propagating any result.
                 drop(resolved);
 
@@ -283,4 +268,83 @@ impl ConnectorRegistry {
             }
         }
     }
+}
+
+pub(crate) fn companion_sha256_map(module: &RegistryModuleEntry) -> BTreeMap<String, String> {
+    module
+        .companions
+        .iter()
+        .map(|c| {
+            (
+                c.effective_install_relpath().to_owned(),
+                c.sha256_hex.clone(),
+            )
+        })
+        .collect()
+}
+
+fn verify_ready_connector(
+    ready: &ReadyConnectorEntry,
+) -> Result<VerifiedInstalledModule, AppError> {
+    let verified = verify_installed_module_dir(
+        &ready.module_dir,
+        &ready.plugin_id,
+        &ready.target_triple,
+        &ready.trust_store,
+    )?;
+    if verified.module.kind != PluginKind::Connector {
+        return Err(AppError::Plugin(PluginError::InvalidManifest(format!(
+            "plugin '{}' changed kind on disk: expected 'connector', got '{}'",
+            ready.plugin_id,
+            verified.module.kind.as_str()
+        ))));
+    }
+    if !verified
+        .module
+        .sha256_hex
+        .eq_ignore_ascii_case(&ready.expected_artifact_sha256)
+    {
+        return Err(AppError::Bundle(BundleError::ArtifactDigestMismatch {
+            filename: verified.module.filename,
+            expected: ready.expected_artifact_sha256.clone(),
+            actual: verified.module.sha256_hex,
+        }));
+    }
+    if verified.artifact_path != ready.library_path {
+        return Err(AppError::Bundle(BundleError::UnsafeBundlePath(format!(
+            "connector artifact path changed on disk: expected '{}', got '{}'",
+            ready.library_path.display(),
+            verified.artifact_path.display()
+        ))));
+    }
+    let actual_companions = companion_sha256_map(&verified.module);
+    for (relpath, expected_sha) in &ready.expected_companion_sha256 {
+        match actual_companions.get(relpath) {
+            Some(actual_sha) if actual_sha.eq_ignore_ascii_case(expected_sha) => {}
+            Some(actual_sha) => {
+                return Err(AppError::Bundle(BundleError::ArtifactDigestMismatch {
+                    filename: relpath.clone(),
+                    expected: expected_sha.clone(),
+                    actual: actual_sha.clone(),
+                }));
+            }
+            None => {
+                return Err(AppError::Bundle(BundleError::ArtifactDigestMismatch {
+                    filename: relpath.clone(),
+                    expected: expected_sha.clone(),
+                    actual: String::from("<missing>"),
+                }));
+            }
+        }
+    }
+    for (relpath, actual_sha) in &actual_companions {
+        if !ready.expected_companion_sha256.contains_key(relpath) {
+            return Err(AppError::Bundle(BundleError::ArtifactDigestMismatch {
+                filename: relpath.clone(),
+                expected: String::from("<absent>"),
+                actual: actual_sha.clone(),
+            }));
+        }
+    }
+    Ok(verified)
 }

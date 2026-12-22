@@ -34,6 +34,11 @@ pub enum ScanSource {
         /// Target labels recorded in `scans/index.json`.
         targets: Vec<String>,
     },
+    /// Installed connector plugin opened from a workspace connection profile (`connections/<id>.toml`).
+    Connector {
+        /// Connection profile identifier or explicit `.toml` file path.
+        connection_id: String,
+    },
 }
 
 impl fmt::Debug for ScanSource {
@@ -46,6 +51,10 @@ impl fmt::Debug for ScanSource {
                 .debug_struct("Custom")
                 .field("targets", targets)
                 .finish_non_exhaustive(),
+            Self::Connector { connection_id } => f
+                .debug_struct("Connector")
+                .field("connection_id", connection_id)
+                .finish(),
         }
     }
 }

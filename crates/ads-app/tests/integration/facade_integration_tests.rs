@@ -2288,7 +2288,7 @@ fn resume_scan_rejects_non_resumable_sources_and_supports_legacy_missing_scan_sp
             "01ARZ3NDEKTSV4RRFFQ69CONN1",
             ResumeScanOptions::default()
         ),
-        Err(AppError::InvalidInput(_))
+        Err(AppError::ConnectionNotFound { ref id }) if id == "prod"
     ));
 
     create_paused_with_spec(

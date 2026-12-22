@@ -1705,6 +1705,74 @@ fn connector_open_connection_re_verifies_small_files_sha256_before_dlopen() {
 }
 
 #[test]
+fn connector_registry_re_verifies_small_companion_and_rejects_post_open_tampering() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_root = tmp.path().join("ws");
+    let store = WorkspaceStore::portable(&ws_root);
+    store.init_dirs().expect("init_dirs");
+
+    let sk = SigningKey::from_bytes(&[0x67u8; 32]);
+    let pk_hex = hex::encode(sk.verifying_key().to_bytes());
+    let helper_bytes = b"small-companion-helper-bytes-under-4mib";
+    let bundle_path = tmp.path().join("s3-comp-tamper.adsbundle");
+    fs::write(
+        &bundle_path,
+        build_connector_test_bundle(
+            &sk,
+            "ads-connector-comp-tamper",
+            "auto",
+            &[("helper.bin", "helper.bin", helper_bytes)],
+        ),
+    )
+    .expect("write bundle");
+
+    let svc = PluginService::new(&store);
+    svc.install_bundle(&bundle_path, std::slice::from_ref(&pk_hex), true)
+        .expect("install connector");
+    svc.enable("ads-connector-comp-tamper").expect("enable");
+
+    let mut opts = WorkspaceOpenOptions::portable(&ws_root);
+    opts.pack_discovery.env_packs_dir_override = Some(None);
+    opts.pack_discovery.binary_packs_dir_override = Some(None);
+    let ws = Workspace::open_with_keystore(opts, Box::new(InMemoryKeystoreBackend::new()))
+        .expect("Workspace::open succeeds before companion tampering");
+
+    let conn: ads_app::ConnectionConfig = serde_json::from_value(json!({
+        "schema_version": CONFIG_SCHEMA_VERSION,
+        "id": "comp-tamper-conn",
+        "plugin_id": "ads-connector-comp-tamper",
+        "config": { "host": "s3.internal", "bucket": "data" },
+        "secrets": {}
+    }))
+    .expect("connection config");
+    ws.connections().create(&conn).expect("create connection");
+
+    // Tamper with a small (<= 4 MiB) companion file on disk AFTER Workspace::open!
+    let comp_path = store
+        .paths()
+        .plugins_modules_dir()
+        .join("ads-connector-comp-tamper")
+        .join("helper.bin");
+    fs::write(&comp_path, b"tampered-small-companion-after-open!").expect("tamper companion");
+
+    let err = ws
+        .connector_registry()
+        .open_connection(
+            &ws.connections(),
+            "comp-tamper-conn",
+            &ads_app::SecretResolver::new(),
+        )
+        .expect_err("runtime SHA-256 re-verification must reject tampered <= 4 MiB companion");
+    assert!(
+        matches!(
+            err,
+            AppError::Bundle(BundleError::ArtifactDigestMismatch { .. })
+        ),
+        "expected ArtifactDigestMismatch, got {err:?}"
+    );
+}
+
+#[test]
 fn workspace_open_options_connector_factories_injects_mock_and_resolves_secrets() {
     use ads_plugin_runtime::{
         ConnectorCapabilities, ConnectorDiscoverContext, ConnectorOpError, ConnectorOpenOptions,

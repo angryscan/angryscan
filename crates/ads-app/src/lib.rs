@@ -31,9 +31,9 @@ pub use mask::{
 };
 pub use plugins::{
     BundleInstallReport, BundleModuleSummary, BundleVerificationReport, ConnectorFactory,
-    ConnectorRegistry, InstalledPluginInfo, LoadedWorkspaceEngines, OpenedConnection,
-    PluginLoadWarning, PluginService, PluginTrustSummary, autoload_workspace_engines_keyless,
-    map_compile_warning,
+    ConnectorRegistry, InstalledPluginInfo, LoadedWorkspaceConnectors, LoadedWorkspaceEngines,
+    OpenedConnection, PluginLoadWarning, PluginService, PluginTrustSummary,
+    autoload_workspace_connectors_keyless, autoload_workspace_engines_keyless, map_compile_warning,
 };
 pub use reveal::{RevealContextOptions, RevealContextService};
 pub use secrets::{

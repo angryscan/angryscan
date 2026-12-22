@@ -6,7 +6,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use ads_sink::ScanTrigger;
-use ads_types::{ReadPlan, sanitize_uri};
+use ads_types::{ReadPlan, sanitize_connection_string, sanitize_uri};
 use serde::{Deserialize, Serialize};
 
 use crate::atomic::write_json_atomic;
@@ -187,7 +187,7 @@ impl ScanSpec {
 
 fn sanitize_json_value_uris(val: &serde_json::Value) -> Cow<'_, serde_json::Value> {
     match val {
-        serde_json::Value::String(s) => match sanitize_uri(s) {
+        serde_json::Value::String(s) => match sanitize_connection_string(s) {
             Cow::Owned(redacted) => Cow::Owned(serde_json::Value::String(redacted)),
             Cow::Borrowed(_) => Cow::Borrowed(val),
         },
@@ -360,5 +360,67 @@ mod tests {
                 config_redacted: clean_config,
             }
         );
+    }
+
+    #[test]
+    fn scan_spec_write_atomic_sanitizes_key_value_dsn_strings_in_connector_config() {
+        let temp = TempDir::new().expect("temp dir");
+        let spec_path = temp.path().join(SCAN_SPEC_FILE_NAME);
+
+        let original_config = json!({
+            "odbc_dsn": "Server=db.corp;Database=app;Uid=svc;Password=SuperSecretDsnPass!;Encrypt=yes",
+            "nested": {
+                "azure_blob": "DefaultEndpointsProtocol=https;AccountName=prod;AccountKey=base64SecretKey==;EndpointSuffix=core.windows.net",
+                "pg_kv": "host=db.internal port=5432 user=svc password=pg_kv_secret sslmode=require"
+            },
+            "uri_dsn": "postgres://alice:uri_secret@db.internal:5432/app?token=tok_secret"
+        });
+        let spec = connector_spec(original_config);
+        spec.write_atomic(&spec_path).expect("write_atomic");
+
+        let raw_json = fs::read_to_string(&spec_path).expect("read scan_spec.json");
+        for leaked in [
+            "SuperSecretDsnPass!",
+            "base64SecretKey==",
+            "pg_kv_secret",
+            "uri_secret",
+            "tok_secret",
+        ] {
+            assert!(
+                !raw_json.contains(leaked),
+                "scan_spec.json leaked DSN secret '{leaked}': {raw_json}"
+            );
+        }
+
+        let loaded = ScanSpec::read(&spec_path).expect("ScanSpec::read");
+        match loaded.source {
+            ScanSpecSource::Connector {
+                config_redacted, ..
+            } => {
+                assert!(
+                    config_redacted["odbc_dsn"]
+                        .as_str()
+                        .unwrap()
+                        .contains("[REDACTED]")
+                );
+                assert!(
+                    config_redacted["nested"]["azure_blob"]
+                        .as_str()
+                        .unwrap()
+                        .contains("[REDACTED]")
+                );
+                assert!(
+                    config_redacted["nested"]["pg_kv"]
+                        .as_str()
+                        .unwrap()
+                        .contains("[REDACTED]")
+                );
+                assert_eq!(
+                    config_redacted["uri_dsn"],
+                    "postgres://db.internal:5432/app?token=[REDACTED]"
+                );
+            }
+            other => panic!("expected Connector, got {other:?}"),
+        }
     }
 }

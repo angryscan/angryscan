@@ -27,7 +27,9 @@ use ads_plugin_runtime::{
 
 use crate::error::AppError;
 
-use super::connectors::{ConnectorFactory, ConnectorRegistry, ReadyConnectorEntry};
+use super::connectors::{
+    ConnectorFactory, ConnectorRegistry, ReadyConnectorEntry, companion_sha256_map,
+};
 use super::{
     PluginLoadWarning, build_registry_trust_store_from_config, host_core_version,
     load_module_config_value, load_verified_config_schema_from_companions,
@@ -191,6 +193,164 @@ pub fn autoload_workspace_engines_keyless(
     }
 
     Ok(LoadedWorkspaceEngines { engines, warnings })
+}
+
+/// Result of keylessly indexing enabled workspace `PluginKind::Connector` plugins.
+#[derive(Debug)]
+pub struct LoadedWorkspaceConnectors {
+    /// Lazy [`ConnectorRegistry`] populated with verified connector metadata (zero `dlopen`).
+    pub registry: ConnectorRegistry,
+    /// Non-fatal load-time warnings (isolation, unknown IDs).
+    pub warnings: Vec<PluginLoadWarning>,
+}
+
+/// Keylessly indexes enabled workspace `PluginKind::Connector` plugins directly from
+/// [`WorkspaceStore`] without unlocking `LedgerMasterKey` or loading `.adspack` files.
+///
+/// Mirrors the exact trust, isolation, and SHA-256 verification rules used by
+/// [`crate::Workspace::open`]. Zero `dlopen` calls happen here; modules are verified and
+/// loaded lazily on [`ConnectorRegistry::open_connection`].
+#[allow(clippy::too_many_lines)]
+pub fn autoload_workspace_connectors_keyless(
+    store: &WorkspaceStore,
+) -> Result<LoadedWorkspaceConnectors, AppError> {
+    let trust_cfg = store.load_plugin_trust()?;
+    let state_cfg = store.load_plugin_state()?;
+    let ws_cfg = store.load_or_default_config()?;
+    let trust_store = Arc::new(build_registry_trust_store_from_config(&trust_cfg, &[])?);
+    let modules_dir = store.paths().plugins_modules_dir();
+    let core_version = host_core_version()?;
+    let governor = Arc::new(MemoryGovernor::from_system(
+        ws_cfg.memory_profile.to_memory_profile(),
+    ));
+
+    let mut registry = ConnectorRegistry::new(governor);
+    let mut warnings = Vec::new();
+    for id in state_cfg.isolation_overrides.keys() {
+        if !modules_dir.join(id).is_dir() {
+            warnings.push(PluginLoadWarning::UnknownIsolationOverride {
+                plugin_id: id.clone(),
+            });
+        }
+    }
+
+    let mut seen_enabled = BTreeSet::new();
+    for plugin_id in &state_cfg.enabled {
+        if !seen_enabled.insert(plugin_id.as_str()) {
+            continue;
+        }
+        let plugin_dir = modules_dir.join(plugin_id);
+        if !plugin_dir.is_dir() {
+            warnings.push(PluginLoadWarning::UnknownEnabledPlugin {
+                plugin_id: plugin_id.clone(),
+            });
+            continue;
+        }
+
+        let override_iso = state_cfg.isolation_overrides.get(plugin_id).copied();
+        let lazy_verified = match verify_installed_module_auto_target_lazy(
+            &plugin_dir,
+            plugin_id,
+            &trust_store,
+        ) {
+            Ok(v) => v,
+            Err(BundleError::InvalidRegistrySignature)
+                if override_iso == Some(IsolationOverride::InProcess) =>
+            {
+                return Err(AppError::Plugin(PluginError::IsolationPolicyViolation(
+                    format!(
+                        "untrusted native plugin '{plugin_id}' cannot be downgraded to in-process execution"
+                    ),
+                )));
+            }
+            Err(err) => return Err(AppError::Bundle(err)),
+        };
+
+        if lazy_verified.module().kind != PluginKind::Connector {
+            continue;
+        }
+
+        if !lazy_verified.module().requires_core.matches(&core_version) {
+            return Err(AppError::Plugin(PluginError::IncompatibleCoreVersion {
+                required: lazy_verified.module().requires_core.to_string(),
+                host: core_version.to_string(),
+            }));
+        }
+
+        let manifest = load_verified_manifest_from_parts(
+            lazy_verified.module(),
+            lazy_verified.companion_paths(),
+        )?;
+        let config_schema = load_verified_config_schema_from_companions(
+            lazy_verified.companion_paths(),
+            manifest.as_ref(),
+        )?;
+        let manifest_iso = manifest
+            .as_ref()
+            .map_or(PluginIsolation::Auto, |m| m.isolation);
+        let policy =
+            ExecutionPolicy::with_override(manifest_iso, override_iso.map(map_isolation_override));
+        let mode = select_execution_mode_with_policy(
+            lazy_verified.module().abi,
+            lazy_verified.trust_origin(),
+            policy,
+        )?;
+
+        register_connector_from_lazy(
+            &mut registry,
+            plugin_id,
+            &lazy_verified,
+            manifest.as_ref(),
+            config_schema,
+            mode,
+            &trust_store,
+            &mut warnings,
+        );
+    }
+
+    Ok(LoadedWorkspaceConnectors { registry, warnings })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn register_connector_from_lazy(
+    connector_registry: &mut ConnectorRegistry,
+    plugin_id: &str,
+    lazy_verified: &LazyVerifiedInstalledModule,
+    manifest: Option<&PluginManifest>,
+    config_schema: Option<ads_plugin::ConfigSchema>,
+    mode: ExecutionMode,
+    trust_store: &Arc<ads_plugin::RegistryTrustStore>,
+    warnings: &mut Vec<PluginLoadWarning>,
+) {
+    if connector_registry.has_plugin(plugin_id) {
+        return;
+    }
+    if mode != ExecutionMode::NativeInProcess
+        || lazy_verified.trust_origin() == NativeTrustOrigin::Untrusted
+    {
+        let reason = format!(
+            "connector plugin '{plugin_id}' requires trusted native in-process execution (selected mode: {mode:?})"
+        );
+        connector_registry.register_blocked_isolation(plugin_id.to_owned(), reason);
+        warnings.push(PluginLoadWarning::UnsupportedConnectorIsolation {
+            plugin_id: plugin_id.to_owned(),
+        });
+        return;
+    }
+
+    let connector_dir = lazy_verified.module_dir().to_path_buf();
+    let library_path = connector_dir.join(&lazy_verified.module().filename);
+    connector_registry.register_ready(ReadyConnectorEntry {
+        plugin_id: plugin_id.to_owned(),
+        target_triple: lazy_verified.module().target_triple.clone(),
+        module_dir: connector_dir,
+        library_path,
+        expected_artifact_sha256: lazy_verified.module().sha256_hex.clone(),
+        expected_companion_sha256: companion_sha256_map(lazy_verified.module()),
+        trust_store: Arc::clone(trust_store),
+        connector_meta: manifest.and_then(|m| m.connector.clone()),
+        config_schema: config_schema.map(Arc::new),
+    });
 }
 
 /// Validates isolation, admission memory budget, ABI v1.3, and `probe_platform()` for a
@@ -594,33 +754,16 @@ pub(crate) fn autoload_workspace_plugins(
                 exporter_reg.register(Arc::new(adapter));
             }
             PluginKind::Connector => {
-                if connector_registry.has_plugin(plugin_id) {
-                    continue;
-                }
-                if mode != ExecutionMode::NativeInProcess
-                    || lazy_verified.trust_origin() == NativeTrustOrigin::Untrusted
-                {
-                    let reason = format!(
-                        "connector plugin '{plugin_id}' requires trusted native in-process execution (selected mode: {mode:?})"
-                    );
-                    connector_registry.register_blocked_isolation(plugin_id.clone(), reason);
-                    warnings.push(PluginLoadWarning::UnsupportedConnectorIsolation {
-                        plugin_id: plugin_id.clone(),
-                    });
-                    continue;
-                }
-                let connector_dir = lazy_verified.module_dir().to_path_buf();
-                let library_path = connector_dir.join(&lazy_verified.module().filename);
-                connector_registry.register_ready(ReadyConnectorEntry {
-                    plugin_id: plugin_id.clone(),
-                    target_triple: lazy_verified.module().target_triple.clone(),
-                    module_dir: connector_dir,
-                    library_path,
-                    expected_artifact_sha256: lazy_verified.module().sha256_hex.clone(),
-                    trust_store: Arc::clone(&trust_store),
-                    connector_meta: manifest.as_ref().and_then(|m| m.connector.clone()),
-                    config_schema: config_schema.map(Arc::new),
-                });
+                register_connector_from_lazy(
+                    &mut connector_registry,
+                    plugin_id,
+                    &lazy_verified,
+                    manifest.as_ref(),
+                    config_schema,
+                    mode,
+                    &trust_store,
+                    &mut warnings,
+                );
             }
             other @ PluginKind::Validator => {
                 warnings.push(PluginLoadWarning::UnsupportedPluginKindSkipped {

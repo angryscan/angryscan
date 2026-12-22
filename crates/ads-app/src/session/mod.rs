@@ -42,8 +42,8 @@ use sink::{CoordinatedSink, StoreCreateParams, build_sinks};
 pub(crate) use spec::labels_from_spec;
 use spec::{
     StartScanSpecArgs, index_entry_from_meta, persist_start_scan_metadata,
-    resolve_resume_runtime_overrides, resolve_resume_source, resolve_scan_source,
-    resolve_start_run_options, spec_source_from_scan_source,
+    resolve_resume_runtime_overrides, resolve_resume_source, resolve_scan_source_with_spec,
+    resolve_start_run_options,
 };
 use types::DEFAULT_EVENT_TICK_INTERVAL;
 
@@ -333,8 +333,10 @@ pub fn start_scan(
 
     let incremental_baseline =
         resolve_incremental_baseline(workspace, &options.incremental, plan_fingerprint)?;
-    let spec_source = spec_source_from_scan_source(&source);
-    let (boxed_source, target_labels) = resolve_scan_source(source)?;
+    let resolved_source = resolve_scan_source_with_spec(workspace, source, has_store)?;
+    let boxed_source = resolved_source.source;
+    let target_labels = resolved_source.target_labels;
+    let spec_source = resolved_source.spec_source;
 
     let telemetry = Arc::new(TelemetryTracker::new());
     let master_key = workspace.active_key();
@@ -486,6 +488,7 @@ pub fn resume_scan(
         .map(|e| e.targets)
         .unwrap_or_default();
     let (boxed_source, effective_labels) = resolve_resume_source(
+        workspace,
         scan_ulid,
         &mut options,
         scan_spec.as_ref(),

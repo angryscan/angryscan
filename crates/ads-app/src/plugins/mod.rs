@@ -32,7 +32,8 @@ use crate::error::AppError;
 
 pub(crate) use autoload::autoload_workspace_plugins;
 pub use autoload::{
-    LoadedWorkspaceEngines, autoload_workspace_engines_keyless, load_verified_engine_from_lazy,
+    LoadedWorkspaceConnectors, LoadedWorkspaceEngines, autoload_workspace_connectors_keyless,
+    autoload_workspace_engines_keyless, load_verified_engine_from_lazy,
 };
 pub use connectors::{ConnectorFactory, ConnectorRegistry, OpenedConnection};
 pub use service::PluginService;

@@ -18,7 +18,7 @@ use zeroize::Zeroizing;
 
 use crate::commands::common::{
     CmdResult, GlobalArgs, PackOverrideArgs, localize_and_emit_app_hint, localize_config_error,
-    open_workspace_store, print_json, resolve_localizer,
+    open_workspace_store, passphrase_from_env, print_json, resolve_localizer,
 };
 
 /// `angryscan secret` command container.
@@ -93,13 +93,6 @@ pub fn open_vault_for_cli(
         passphrase.as_deref().map(String::as_str),
     )?;
     Ok((store, localizer, handle))
-}
-
-fn passphrase_from_env() -> Option<Zeroizing<String>> {
-    std::env::var("ADS_PASSPHRASE")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .map(Zeroizing::new)
 }
 
 fn open_key_for_store(

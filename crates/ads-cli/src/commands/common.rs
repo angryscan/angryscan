@@ -170,6 +170,15 @@ pub fn open_workspace(
     )
 }
 
+/// Reads a non-empty `ADS_PASSPHRASE` environment variable into a zeroizing buffer.
+#[must_use]
+pub(crate) fn passphrase_from_env() -> Option<Zeroizing<String>> {
+    std::env::var("ADS_PASSPHRASE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(Zeroizing::new)
+}
+
 /// Opens the [`Workspace`] facade with explicit engine/analyzer/memory overrides for `angryscan scan`.
 pub fn open_workspace_with_scan_opts(
     global: &GlobalArgs,
@@ -184,10 +193,7 @@ pub fn open_workspace_with_scan_opts(
     let localizer = resolve_localizer(global, Some(&store));
     let mode = store.paths().mode().clone();
 
-    let passphrase = std::env::var("ADS_PASSPHRASE")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .map(Zeroizing::new);
+    let passphrase = passphrase_from_env();
 
     let options = WorkspaceOpenOptions {
         mode,
