@@ -144,6 +144,14 @@ pub trait SourceLocatorProvider: Send + Sync {
     fn content_len(&self, _uri: &str) -> Result<Option<u64>, SourceProviderError> {
         Ok(None)
     }
+
+    /// Optional forward-only sequential byte reader for remote/streaming sources without random access.
+    fn open_sequential(
+        &self,
+        _uri: &str,
+    ) -> Result<Option<Box<dyn Read + Send>>, SourceProviderError> {
+        Ok(None)
+    }
 }
 
 /// Returns `true` when `uri` has a syntactically valid URI scheme other than `file://`.
@@ -438,6 +446,20 @@ impl SourceLocatorProvider for CompositeSourceLocatorProvider {
         }
         Ok(None)
     }
+
+    fn open_sequential(
+        &self,
+        uri: &str,
+    ) -> Result<Option<Box<dyn Read + Send>>, SourceProviderError> {
+        for provider in &self.providers {
+            match provider.open_sequential(uri) {
+                Ok(Some(reader)) => return Ok(Some(reader)),
+                Ok(None) | Err(SourceProviderError::UnsupportedLocator) => {}
+                Err(err @ SourceProviderError::Io(_)) => return Err(err),
+            }
+        }
+        Ok(None)
+    }
 }
 
 pub(crate) fn resolve_span_bounds_in_slice(
@@ -586,5 +608,73 @@ impl Read for SourceProviderReader<'_> {
         out[..n].copy_from_slice(&self.buf[self.buf_pos..self.buf_pos + n]);
         self.buf_pos += n;
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    struct SeqStubProvider {
+        prefix: &'static str,
+        payload: &'static [u8],
+    }
+
+    impl SourceLocatorProvider for SeqStubProvider {
+        #[allow(clippy::unnecessary_literal_bound)]
+        fn provider_name(&self) -> &str {
+            "seq-stub"
+        }
+
+        fn supports(&self, uri: &str, _locator: &Locator) -> bool {
+            uri.starts_with(self.prefix)
+        }
+
+        fn read_locator_slice(
+            &self,
+            _uri: &str,
+            _locator: &Locator,
+            _context_bytes: usize,
+        ) -> Result<SourceSlice, SourceProviderError> {
+            Err(SourceProviderError::UnsupportedLocator)
+        }
+
+        fn open_sequential(
+            &self,
+            uri: &str,
+        ) -> Result<Option<Box<dyn Read + Send>>, SourceProviderError> {
+            if uri.starts_with(self.prefix) {
+                Ok(Some(Box::new(Cursor::new(self.payload.to_vec()))))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    #[test]
+    fn composite_forwards_open_sequential() {
+        let composite = CompositeSourceLocatorProvider::with_local_file_provider().with_provider(
+            Arc::new(SeqStubProvider {
+                prefix: "s3://",
+                payload: b"hello sequential",
+            }),
+        );
+
+        assert!(
+            composite
+                .open_sequential("unknown://x")
+                .expect("ok")
+                .is_none()
+        );
+
+        let mut reader = composite
+            .open_sequential("s3://bucket/key")
+            .expect("ok")
+            .expect("some reader");
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).expect("read");
+        assert_eq!(out, b"hello sequential");
     }
 }
