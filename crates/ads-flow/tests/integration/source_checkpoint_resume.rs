@@ -1,0 +1,1380 @@
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::similar_names,
+    clippy::too_many_lines
+)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+use ads_detect::DetectionPlan;
+use ads_extract::{ExtractorRegistry, OwnedRecordField};
+use ads_flow::{
+    DataSource, DataSourceError, DiscoveredObject, DiscoveryEvent, OpenObjectOptions, OpenedObject,
+    PipelineConfig, RecordBatchReader, ScanPipeline,
+};
+use ads_mask::{MaskConfig, MaskStrategy};
+use ads_mem::{MemoryGovernor, MemoryProfile};
+use ads_pack::{
+    ADSPACK_MAGIC, Pack, PackLoadLimits, RecognizerSpec, ScoringConfig, TrustStore,
+    compute_pack_key_id,
+};
+use ads_pattern::{BoundaryRule, BoundarySpec};
+use ads_sink::{
+    FindingBatch, FindingRecord, ObjectScanSummary, ObjectStatus, ResultSink, ResumeState,
+    ScanLifecycleState, ScanProgressSnapshot, ScanSummary, SinkError, SourceCheckpoint,
+    TelemetryTracker, WorkerResultWriter,
+};
+use ads_types::{LocatorSegment, Normalizer, PluginFaultSummary};
+use ads_validate::{InMemoryDictionaryProvider, ValidatorSpec};
+use ciborium::cbor;
+use ed25519_dalek::{Signer, SigningKey};
+use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+
+fn build_email_plan() -> Arc<DetectionPlan> {
+    static PLAN: OnceLock<Arc<DetectionPlan>> = OnceLock::new();
+    Arc::clone(PLAN.get_or_init(|| {
+        let sk = SigningKey::from_bytes(&[73u8; 32]);
+        let dicts = InMemoryDictionaryProvider::new();
+        let scoring = ScoringConfig {
+            prior: -3.0,
+            report_threshold: 0.5,
+            pattern_llr: 4.5,
+            field_weights: BTreeMap::new(),
+            context_weights: BTreeMap::new(),
+            left_ctx: 0,
+            right_ctx: 0,
+            full_cell_llr: 0.0,
+            field_token_weights: BTreeMap::new(),
+            peer_detector_weights: BTreeMap::new(),
+            high_recall_threshold: None,
+            external_llr_weight: 1.0,
+        };
+        let boundary = BoundaryRule::symmetric(BoundarySpec::WordAscii);
+        let normalizer = Normalizer::AsciiLower;
+        let validators: Vec<ValidatorSpec> = Vec::new();
+        let recognizer = RecognizerSpec::Regex;
+        let mask_val = ciborium::Value::serialized(&MaskConfig {
+            strategy: MaskStrategy::KeepFirst,
+            keep_first: 3,
+            keep_last: 0,
+            mask_char: '*',
+        })
+        .unwrap();
+
+        let det = cbor!({
+            "key" => "pii.email",
+            "version" => "1.0.0",
+            "severity" => "high",
+            "category" => "pii",
+            "jurisdiction" => "global",
+            "pattern" => r"[a-zA-Z0-9._%+-]{2,20}@[a-zA-Z0-9.-]{2,20}\.[a-zA-Z]{2,6}",
+            "capabilities_required" => [],
+            "boundary" => ciborium::Value::serialized(&boundary).unwrap(),
+            "normalizer" => ciborium::Value::serialized(&normalizer).unwrap(),
+            "normalizer_version" => 1u64,
+            "validators" => ciborium::Value::serialized(&validators).unwrap(),
+            "recognizer" => ciborium::Value::serialized(&recognizer).unwrap(),
+            "scoring" => ciborium::Value::serialized(&scoring).unwrap(),
+            "mask_default" => mask_val
+        })
+        .unwrap();
+
+        let payload = cbor!({
+            "pack_id" => "ads.test.source_cp",
+            "pack_version" => "1.0.0",
+            "min_engine_abi" => 1u64,
+            "detectors" => vec![det],
+            "dictionaries" => ciborium::Value::serialized(&dicts).unwrap(),
+            "locales" => ciborium::Value::serialized(&BTreeMap::<String, String>::new()).unwrap()
+        })
+        .unwrap();
+
+        let mut cbor_bytes = Vec::new();
+        ciborium::into_writer(&payload, &mut cbor_bytes).unwrap();
+        let compressed = compress_to_vec(cbor_bytes.as_slice(), CompressionLevel::Fastest);
+
+        let vk = sk.verifying_key();
+        let key_id = compute_pack_key_id(vk.as_bytes());
+        let mut header = Vec::with_capacity(64);
+        header.extend_from_slice(ADSPACK_MAGIC);
+        header.extend_from_slice(&64u32.to_le_bytes());
+        header.extend_from_slice(&0u32.to_le_bytes());
+        header.extend_from_slice(&key_id);
+        header.extend_from_slice(&(cbor_bytes.len() as u64).to_le_bytes());
+        header.extend_from_slice(&(compressed.len() as u64).to_le_bytes());
+
+        let mut sign_input = Vec::with_capacity(header.len() + compressed.len());
+        sign_input.extend_from_slice(&header);
+        sign_input.extend_from_slice(&compressed);
+        let sig = sk.sign(&sign_input);
+
+        let mut pack_bytes = Vec::with_capacity(sign_input.len() + 64);
+        pack_bytes.extend_from_slice(&header);
+        pack_bytes.extend_from_slice(&sig.to_bytes());
+        pack_bytes.extend_from_slice(&compressed);
+
+        let mut trust = TrustStore::empty();
+        trust.add_pubkey(vk.as_bytes()).unwrap();
+        let pack =
+            Arc::new(Pack::from_bytes(&pack_bytes, &trust, &PackLoadLimits::default()).unwrap());
+        Arc::new(DetectionPlan::from_pack(pack, &BTreeSet::new()).unwrap())
+    }))
+}
+
+fn make_governor() -> Arc<MemoryGovernor> {
+    let budget = 32 * 1024 * 1024;
+    Arc::new(MemoryGovernor::new(
+        MemoryProfile::EmbeddedUdf {
+            explicit_budget_bytes: Some(budget),
+        },
+        budget,
+        None,
+        2,
+    ))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SinkEvent {
+    EmitFindings(usize),
+    EmitSummary(u64, ObjectStatus),
+    Flush,
+    SourceCheckpoint(SourceCheckpoint),
+    DiscardStaged(u64),
+    StateTransition(ScanLifecycleState),
+}
+
+struct RecordingSink {
+    telemetry: Arc<TelemetryTracker>,
+    events: Mutex<Vec<SinkEvent>>,
+    findings: Mutex<Vec<FindingRecord>>,
+    summaries: Mutex<Vec<ObjectScanSummary>>,
+}
+
+impl RecordingSink {
+    fn new(telemetry: Arc<TelemetryTracker>) -> Self {
+        Self {
+            telemetry,
+            events: Mutex::new(Vec::new()),
+            findings: Mutex::new(Vec::new()),
+            summaries: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn events(&self) -> Vec<SinkEvent> {
+        self.events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn findings(&self) -> Vec<FindingRecord> {
+        self.findings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn summaries(&self) -> Vec<ObjectScanSummary> {
+        self.summaries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+struct RecordingWriter {
+    sink: Arc<RecordingSink>,
+}
+
+impl WorkerResultWriter for RecordingWriter {
+    fn try_emit_batch(&mut self, batch: FindingBatch) -> Result<(), SinkError> {
+        self.emit_batch(batch)
+    }
+
+    fn emit_batch(&mut self, batch: FindingBatch) -> Result<(), SinkError> {
+        if !batch.findings.is_empty() {
+            self.sink
+                .events
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(SinkEvent::EmitFindings(batch.findings.len()));
+            self.sink
+                .findings
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(batch.findings);
+        }
+        for summary in batch.object_summaries {
+            self.sink
+                .events
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(SinkEvent::EmitSummary(summary.object_id, summary.status));
+            self.sink
+                .summaries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(summary);
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), SinkError> {
+        self.sink
+            .events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(SinkEvent::Flush);
+        Ok(())
+    }
+}
+
+impl ResultSink for RecordingSink {
+    fn open_worker_writer(
+        &self,
+        _worker_id: usize,
+    ) -> Result<Box<dyn WorkerResultWriter>, SinkError> {
+        unreachable!("use RecordingSinkHandle")
+    }
+
+    fn report_plugin_fault(&self, _fault: PluginFaultSummary) -> Result<(), SinkError> {
+        Ok(())
+    }
+
+    fn progress_snapshot(&self) -> ScanProgressSnapshot {
+        self.telemetry.snapshot()
+    }
+
+    fn finalize(&self) -> Result<ScanSummary, SinkError> {
+        Ok(ScanSummary::default())
+    }
+
+    fn close(&self) {}
+}
+
+struct RecordingSinkHandle(Arc<RecordingSink>);
+
+impl ResultSink for RecordingSinkHandle {
+    fn open_worker_writer(
+        &self,
+        _worker_id: usize,
+    ) -> Result<Box<dyn WorkerResultWriter>, SinkError> {
+        Ok(Box::new(RecordingWriter {
+            sink: Arc::clone(&self.0),
+        }))
+    }
+
+    fn report_plugin_fault(&self, _fault: PluginFaultSummary) -> Result<(), SinkError> {
+        Ok(())
+    }
+
+    fn progress_snapshot(&self) -> ScanProgressSnapshot {
+        self.0.telemetry.snapshot()
+    }
+
+    fn finalize(&self) -> Result<ScanSummary, SinkError> {
+        Ok(ScanSummary::default())
+    }
+
+    fn close(&self) {}
+
+    fn record_source_checkpoint(&self, checkpoint: &SourceCheckpoint) -> Result<(), SinkError> {
+        self.0
+            .events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(SinkEvent::SourceCheckpoint(checkpoint.clone()));
+        Ok(())
+    }
+
+    fn discard_staged_object(&self, object_id: u64) -> Result<(), SinkError> {
+        self.0
+            .events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(SinkEvent::DiscardStaged(object_id));
+        Ok(())
+    }
+
+    fn record_state_transition(&self, state: ScanLifecycleState) -> Result<(), SinkError> {
+        self.0
+            .events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(SinkEvent::StateTransition(state));
+        Ok(())
+    }
+}
+
+fn make_row(row_idx: usize) -> Vec<OwnedRecordField> {
+    // Put an email in every 500th row (50 findings total across 25,000 rows).
+    let value = if row_idx % 500 == 0 {
+        format!("user{row_idx}@example.com")
+    } else {
+        format!("clean-row-{row_idx}")
+    };
+    vec![OwnedRecordField {
+        name: String::from("contact"),
+        value,
+        locator_segments: vec![LocatorSegment::DbRecord {
+            schema: Some(String::from("public")),
+            table: String::from("customers"),
+            row_locator: format!("id={row_idx}"),
+            column: String::from("contact"),
+            byte_range: None,
+        }],
+        offset_map: None,
+    }]
+}
+
+#[derive(Clone)]
+enum TabularFailureMode {
+    None,
+    PauseAfterRow(usize, Arc<AtomicBool>),
+    DropCursorAndPauseAfterRow(usize, Arc<AtomicBool>),
+    CursorInvalidOnOpenOnce,
+    CursorInvalidOnOpenAlways,
+    CursorInvalidOnOpenThenLazyOnSecondOpen,
+    LazyCursorInvalidOnFirstNextBatch,
+    LazyCursorInvalidAfterFirstBatch,
+    IoErrorOnOpen,
+    CancelledOnOpenWhilePausing(Arc<AtomicBool>),
+    CancelledOnNextBatchAfterRowWhilePausing(usize, Arc<AtomicBool>),
+}
+
+struct TabularDataSource {
+    uri: String,
+    total_rows: usize,
+    batch_size: usize,
+    emit_cursors: bool,
+    mode: TabularFailureMode,
+    open_cursors_seen: Mutex<Vec<Option<String>>>,
+    open_calls: AtomicUsize,
+}
+
+impl TabularDataSource {
+    fn new(
+        uri: &str,
+        total_rows: usize,
+        batch_size: usize,
+        emit_cursors: bool,
+        mode: TabularFailureMode,
+    ) -> Self {
+        Self {
+            uri: String::from(uri),
+            total_rows,
+            batch_size,
+            emit_cursors,
+            mode,
+            open_cursors_seen: Mutex::new(Vec::new()),
+            open_calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn open_cursors(&self) -> Vec<Option<String>> {
+        self.open_cursors_seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+struct TabularReader {
+    next_row: usize,
+    total_rows: usize,
+    batch_size: usize,
+    emit_cursors: bool,
+    cursor: Option<String>,
+    pause_after_row: Option<(usize, Arc<AtomicBool>)>,
+    drop_cursor_and_pause_after_row: Option<(usize, Arc<AtomicBool>)>,
+    lazy_cursor_invalid_once: bool,
+    lazy_cursor_invalid_after_batches: Option<usize>,
+    batches_emitted: usize,
+    cancel_on_next_after_row: Option<(usize, Arc<AtomicBool>)>,
+}
+
+impl RecordBatchReader for TabularReader {
+    fn next_batch(&mut self) -> Result<Option<Vec<OwnedRecordField>>, DataSourceError> {
+        unreachable!("pipeline uses next_row_batch")
+    }
+
+    fn next_row_batch(&mut self) -> Result<Option<Vec<Vec<OwnedRecordField>>>, DataSourceError> {
+        if self.lazy_cursor_invalid_once {
+            self.lazy_cursor_invalid_once = false;
+            return Err(DataSourceError::CursorInvalid(String::from(
+                "lazy cursor expired",
+            )));
+        }
+        if let Some(after) = self.lazy_cursor_invalid_after_batches
+            && self.batches_emitted >= after
+        {
+            self.lazy_cursor_invalid_after_batches = None;
+            return Err(DataSourceError::CursorInvalid(String::from(
+                "lazy cursor expired mid-stream",
+            )));
+        }
+        if let Some((limit, ref pause_flag)) = self.cancel_on_next_after_row
+            && self.next_row >= limit
+        {
+            pause_flag.store(true, Ordering::Release);
+            return Err(DataSourceError::Cancelled);
+        }
+        if self.next_row >= self.total_rows {
+            return Ok(None);
+        }
+        let end = (self.next_row + self.batch_size).min(self.total_rows);
+        let mut rows = Vec::with_capacity(end - self.next_row);
+        for idx in self.next_row..end {
+            rows.push(make_row(idx));
+        }
+        self.next_row = end;
+        self.batches_emitted += 1;
+        if let Some((limit, ref pause_flag)) = self.drop_cursor_and_pause_after_row
+            && self.next_row >= limit
+        {
+            self.cursor = None;
+            pause_flag.store(true, Ordering::Release);
+        } else if self.emit_cursors {
+            self.cursor = Some(format!("row:{end}"));
+        }
+        if let Some((limit, ref pause_flag)) = self.pause_after_row
+            && self.next_row >= limit
+        {
+            pause_flag.store(true, Ordering::Release);
+        }
+        Ok(Some(rows))
+    }
+
+    fn checkpoint_cursor(&self) -> Option<String> {
+        self.cursor.clone()
+    }
+}
+
+impl DataSource for TabularDataSource {
+    #[allow(clippy::unnecessary_literal_bound)]
+    fn source_id(&self) -> &str {
+        "pg"
+    }
+
+    fn discover(
+        &self,
+        cancel: &dyn Fn() -> bool,
+        emit: &mut dyn FnMut(DiscoveryEvent) -> bool,
+    ) -> Result<(), DataSourceError> {
+        if cancel() {
+            return Err(DataSourceError::Cancelled);
+        }
+        let _ = emit(DiscoveryEvent::Object(DiscoveredObject {
+            uri: self.uri.clone(),
+            source_id: String::from("pg"),
+            file_name: Some(String::from("customers")),
+            extension: None,
+            mime_hint: Some(String::from("postgres")),
+            total_bytes: 0,
+            source_fingerprint: None,
+            opaque_key: self.uri.clone(),
+        }));
+        Ok(())
+    }
+
+    fn open(&self, _object: &DiscoveredObject) -> Result<OpenedObject, DataSourceError> {
+        unreachable!("pipeline must call open_with_options")
+    }
+
+    fn open_with_options(
+        &self,
+        _object: &DiscoveredObject,
+        opts: &OpenObjectOptions,
+    ) -> Result<OpenedObject, DataSourceError> {
+        let call_idx = self.open_calls.fetch_add(1, Ordering::AcqRel);
+        self.open_cursors_seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(opts.resume_cursor.clone());
+
+        match &self.mode {
+            TabularFailureMode::CursorInvalidOnOpenOnce
+            | TabularFailureMode::CursorInvalidOnOpenThenLazyOnSecondOpen
+                if opts.resume_cursor.is_some() =>
+            {
+                return Err(DataSourceError::CursorInvalid(String::from(
+                    "cursor invalid on open",
+                )));
+            }
+            TabularFailureMode::CursorInvalidOnOpenAlways => {
+                return Err(DataSourceError::CursorInvalid(String::from(
+                    "permanent cursor invalid",
+                )));
+            }
+            TabularFailureMode::IoErrorOnOpen => {
+                return Err(DataSourceError::Io(String::from("transient db disconnect")));
+            }
+            TabularFailureMode::CancelledOnOpenWhilePausing(pause_flag) => {
+                pause_flag.store(true, Ordering::Release);
+                assert!(
+                    opts.cancel.as_ref().is_some_and(|c| c()),
+                    "open_with_options cancel predicate must reflect pause_signal"
+                );
+                return Err(DataSourceError::Cancelled);
+            }
+            _ => {}
+        }
+
+        let start_row = opts
+            .resume_cursor
+            .as_deref()
+            .and_then(|c| c.strip_prefix("row:"))
+            .and_then(|n| n.parse::<usize>().ok())
+            .unwrap_or(0);
+
+        let pause_after_row = match &self.mode {
+            TabularFailureMode::PauseAfterRow(limit, flag) => Some((*limit, Arc::clone(flag))),
+            _ => None,
+        };
+        let drop_cursor_and_pause_after_row = match &self.mode {
+            TabularFailureMode::DropCursorAndPauseAfterRow(limit, flag) => {
+                Some((*limit, Arc::clone(flag)))
+            }
+            _ => None,
+        };
+        let lazy_cursor_invalid_once = match self.mode {
+            TabularFailureMode::LazyCursorInvalidOnFirstNextBatch => call_idx == 0,
+            TabularFailureMode::CursorInvalidOnOpenThenLazyOnSecondOpen => call_idx == 1,
+            _ => false,
+        };
+        let lazy_cursor_invalid_after_batches = match self.mode {
+            TabularFailureMode::LazyCursorInvalidAfterFirstBatch if call_idx == 0 => Some(1),
+            _ => None,
+        };
+        let cancel_on_next_after_row = match &self.mode {
+            TabularFailureMode::CancelledOnNextBatchAfterRowWhilePausing(limit, flag) => {
+                Some((*limit, Arc::clone(flag)))
+            }
+            _ => None,
+        };
+
+        Ok(OpenedObject::RecordStream(Box::new(TabularReader {
+            next_row: start_row,
+            total_rows: self.total_rows,
+            batch_size: self.batch_size,
+            emit_cursors: self.emit_cursors,
+            cursor: opts.resume_cursor.clone(),
+            pause_after_row,
+            drop_cursor_and_pause_after_row,
+            lazy_cursor_invalid_once,
+            lazy_cursor_invalid_after_batches,
+            batches_emitted: 0,
+            cancel_on_next_after_row,
+        })))
+    }
+}
+
+#[test]
+fn tabular_source_pause_checkpoints_after_flush_and_resumes_without_duplicates() {
+    let plan = build_email_plan();
+    let registry = Arc::new(ExtractorRegistry::new());
+    let total_rows = 25_000;
+    let batch_size = 1_000;
+
+    // Baseline single-pass full scan for ground-truth counters.
+    let baseline_telem = Arc::new(TelemetryTracker::new());
+    let baseline_sink = Arc::new(RecordingSink::new(Arc::clone(&baseline_telem)));
+    let baseline_source = TabularDataSource::new(
+        "pg://db/public.customers",
+        total_rows,
+        batch_size,
+        true,
+        TabularFailureMode::None,
+    );
+    let baseline_cfg = PipelineConfig {
+        cpu_threads: 0,
+        io_threads: 0,
+        ..PipelineConfig::default()
+    };
+    let baseline_report = ScanPipeline::new(baseline_cfg)
+        .run(
+            &baseline_source,
+            Arc::clone(&plan),
+            Arc::clone(&registry),
+            make_governor(),
+            Arc::new(RecordingSinkHandle(Arc::clone(&baseline_sink))),
+            baseline_telem,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("baseline run");
+    assert_eq!(
+        baseline_report.lifecycle_state,
+        ScanLifecycleState::Completed
+    );
+    let baseline_summary = baseline_sink.summaries().pop().expect("baseline summary");
+    assert_eq!(baseline_summary.occurrence_count, 50);
+
+    // Run 1: Pause after 12,000 rows (also crosses periodic 10,000-row checkpoint).
+    let pause_flag = Arc::new(AtomicBool::new(false));
+    let telem1 = Arc::new(TelemetryTracker::new());
+    let sink1 = Arc::new(RecordingSink::new(Arc::clone(&telem1)));
+    let src1 = TabularDataSource::new(
+        "pg://db/public.customers",
+        total_rows,
+        batch_size,
+        true,
+        TabularFailureMode::PauseAfterRow(12_000, Arc::clone(&pause_flag)),
+    );
+    let cfg1 = PipelineConfig {
+        cpu_threads: 0,
+        io_threads: 0,
+        pause_signal: Some(Arc::clone(&pause_flag)),
+        epoch: 0,
+        ..PipelineConfig::default()
+    };
+    let rep1 = ScanPipeline::new(cfg1)
+        .run(
+            &src1,
+            Arc::clone(&plan),
+            Arc::clone(&registry),
+            make_governor(),
+            Arc::new(RecordingSinkHandle(Arc::clone(&sink1))),
+            telem1,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("paused run");
+    assert_eq!(
+        rep1.lifecycle_state,
+        ScanLifecycleState::Paused { epoch: 0 }
+    );
+
+    let events1 = sink1.events();
+    assert!(
+        !events1
+            .iter()
+            .any(|e| matches!(e, SinkEvent::DiscardStaged(_))),
+        "cursor-based pause must NOT call discard_staged_object: {events1:?}"
+    );
+    // Every SourceCheckpoint must be immediately preceded by Flush.
+    let mut checkpoints = Vec::new();
+    for (idx, ev) in events1.iter().enumerate() {
+        if let SinkEvent::SourceCheckpoint(cp) = ev {
+            assert!(
+                idx > 0 && events1[idx - 1] == SinkEvent::Flush,
+                "SourceCheckpoint at {idx} must be immediately preceded by writer.flush(), got {:?}",
+                events1.get(idx.saturating_sub(1))
+            );
+            checkpoints.push(cp.clone());
+        }
+    }
+    assert!(
+        checkpoints.len() >= 2,
+        "expected periodic (10k) + pause (12k) checkpoints, got {checkpoints:?}"
+    );
+    let last_cp = checkpoints.last().expect("last cp").clone();
+    assert_eq!(last_cp.cursor, "row:12000");
+    assert_eq!(last_cp.row_count, 12_000);
+    assert_eq!(last_cp.occurrence_count, 24);
+    assert!(last_cp.scanned_bytes > 0);
+    assert_eq!(last_cp.detector_ids.len(), 1);
+    assert!(last_cp.max_severity.is_some());
+
+    // Run 2: Resume from last_cp in epoch 1.
+    let mut resume_state = ResumeState {
+        epoch: 1,
+        next_object_id: last_cp.object_id + 1,
+        ..ResumeState::default()
+    };
+    resume_state
+        .source_checkpoints
+        .insert(last_cp.source_uri.clone(), last_cp.clone());
+
+    let telem2 = Arc::new(TelemetryTracker::new());
+    let sink2 = Arc::new(RecordingSink::new(Arc::clone(&telem2)));
+    let src2 = TabularDataSource::new(
+        "pg://db/public.customers",
+        total_rows,
+        batch_size,
+        true,
+        TabularFailureMode::None,
+    );
+    let cfg2 = PipelineConfig {
+        cpu_threads: 0,
+        io_threads: 0,
+        epoch: 1,
+        resume_state: Some(resume_state),
+        ..PipelineConfig::default()
+    };
+    let rep2 = ScanPipeline::new(cfg2)
+        .run(
+            &src2,
+            Arc::clone(&plan),
+            Arc::clone(&registry),
+            make_governor(),
+            Arc::new(RecordingSinkHandle(Arc::clone(&sink2))),
+            telem2,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("resumed run");
+    assert_eq!(rep2.lifecycle_state, ScanLifecycleState::Completed);
+    assert_eq!(src2.open_cursors(), vec![Some(String::from("row:12000"))]);
+
+    let summary2 = sink2.summaries().pop().expect("resumed summary");
+    assert_eq!(summary2.object_id, last_cp.object_id);
+    assert_eq!(summary2.scanned_bytes, baseline_summary.scanned_bytes);
+    assert_eq!(summary2.occurrence_count, baseline_summary.occurrence_count);
+    assert_eq!(summary2.detector_ids, baseline_summary.detector_ids);
+    assert_eq!(summary2.max_severity, baseline_summary.max_severity);
+
+    // Total emitted findings across run 1 + run 2 must equal baseline with zero duplicates.
+    let mut combined_findings = sink1.findings();
+    combined_findings.extend(sink2.findings());
+    assert_eq!(combined_findings.len(), 50);
+    let unique_locators: std::collections::BTreeSet<_> = combined_findings
+        .iter()
+        .map(|f| format!("{:?}", f.locator.segments))
+        .collect();
+    assert_eq!(unique_locators.len(), 50);
+}
+
+#[test]
+fn cursor_invalid_from_open_and_lazy_next_batch_discards_and_restarts_cleanly() {
+    let plan = build_email_plan();
+    let registry = Arc::new(ExtractorRegistry::new());
+    let total_rows = 2_000;
+    let batch_size = 500;
+
+    let make_resume = || {
+        let mut rs = ResumeState {
+            epoch: 1,
+            next_object_id: 43,
+            ..ResumeState::default()
+        };
+        rs.source_checkpoints.insert(
+            String::from("pg://db/public.customers"),
+            SourceCheckpoint {
+                object_id: 42,
+                source_uri: String::from("pg://db/public.customers"),
+                epoch: 0,
+                cursor: String::from("row:1000"),
+                scanned_bytes: 99_999,
+                row_count: 1_000,
+                occurrence_count: 77,
+                detector_ids: Vec::new(),
+                max_severity: None,
+            },
+        );
+        rs
+    };
+
+    // Case 1: CursorInvalid from prepare_object (open_with_options)
+    let telem1 = Arc::new(TelemetryTracker::new());
+    let sink1 = Arc::new(RecordingSink::new(Arc::clone(&telem1)));
+    let src1 = TabularDataSource::new(
+        "pg://db/public.customers",
+        total_rows,
+        batch_size,
+        true,
+        TabularFailureMode::CursorInvalidOnOpenOnce,
+    );
+    let rep1 = ScanPipeline::new(PipelineConfig {
+        cpu_threads: 0,
+        io_threads: 0,
+        epoch: 1,
+        resume_state: Some(make_resume()),
+        ..PipelineConfig::default()
+    })
+    .run(
+        &src1,
+        Arc::clone(&plan),
+        Arc::clone(&registry),
+        make_governor(),
+        Arc::new(RecordingSinkHandle(Arc::clone(&sink1))),
+        telem1,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("open cursor invalid retry");
+    assert_eq!(rep1.lifecycle_state, ScanLifecycleState::Completed);
+    assert_eq!(
+        src1.open_cursors(),
+        vec![Some(String::from("row:1000")), None]
+    );
+    assert!(sink1.events().contains(&SinkEvent::DiscardStaged(42)));
+    let s1 = sink1.summaries().pop().expect("summary 1");
+    assert_eq!(s1.object_id, 42);
+    assert_eq!(s1.status, ObjectStatus::Affected);
+    assert_eq!(s1.occurrence_count, 4); // rows 0, 500, 1000, 1500 — stale 77 was reset!
+
+    // Case 2: Permanent CursorInvalid on open must error after 1 retry (no infinite loop)
+    let telem_perm = Arc::new(TelemetryTracker::new());
+    let sink_perm = Arc::new(RecordingSink::new(Arc::clone(&telem_perm)));
+    let src_perm = TabularDataSource::new(
+        "pg://db/public.customers",
+        total_rows,
+        batch_size,
+        true,
+        TabularFailureMode::CursorInvalidOnOpenAlways,
+    );
+    let rep_perm = ScanPipeline::new(PipelineConfig {
+        cpu_threads: 0,
+        io_threads: 0,
+        epoch: 1,
+        resume_state: Some(make_resume()),
+        ..PipelineConfig::default()
+    })
+    .run(
+        &src_perm,
+        Arc::clone(&plan),
+        Arc::clone(&registry),
+        make_governor(),
+        Arc::new(RecordingSinkHandle(Arc::clone(&sink_perm))),
+        telem_perm,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("permanent cursor invalid completes as errored object");
+    assert_eq!(rep_perm.lifecycle_state, ScanLifecycleState::Completed);
+    assert_eq!(src_perm.open_cursors().len(), 2);
+    let s_perm = sink_perm.summaries().pop().expect("summary perm");
+    assert_eq!(s_perm.status, ObjectStatus::Errored);
+
+    // Case 3: Lazy CursorInvalid from next_row_batch()
+    let telem2 = Arc::new(TelemetryTracker::new());
+    let sink2 = Arc::new(RecordingSink::new(Arc::clone(&telem2)));
+    let src2 = TabularDataSource::new(
+        "pg://db/public.customers",
+        total_rows,
+        batch_size,
+        true,
+        TabularFailureMode::LazyCursorInvalidOnFirstNextBatch,
+    );
+    let rep2 = ScanPipeline::new(PipelineConfig {
+        cpu_threads: 0,
+        io_threads: 0,
+        epoch: 1,
+        resume_state: Some(make_resume()),
+        ..PipelineConfig::default()
+    })
+    .run(
+        &src2,
+        Arc::clone(&plan),
+        Arc::clone(&registry),
+        make_governor(),
+        Arc::new(RecordingSinkHandle(Arc::clone(&sink2))),
+        telem2,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("lazy cursor invalid retry");
+    assert_eq!(rep2.lifecycle_state, ScanLifecycleState::Completed);
+    assert_eq!(
+        src2.open_cursors(),
+        vec![Some(String::from("row:1000")), None]
+    );
+    assert!(sink2.events().contains(&SinkEvent::DiscardStaged(42)));
+    let s2 = sink2.summaries().pop().expect("summary 2");
+    assert_eq!(s2.object_id, 42);
+    assert_eq!(s2.status, ObjectStatus::Affected);
+    assert_eq!(s2.occurrence_count, 4);
+    assert_eq!(s2.scanned_bytes, s1.scanned_bytes);
+}
+
+#[test]
+fn cancelled_during_pause_in_open_and_next_batch_is_clean_pause_not_fatal_error() {
+    let plan = build_email_plan();
+    let registry = Arc::new(ExtractorRegistry::new());
+
+    // Case 1: open_with_options returns Cancelled while pausing
+    let pause1 = Arc::new(AtomicBool::new(false));
+    let telem1 = Arc::new(TelemetryTracker::new());
+    let sink1 = Arc::new(RecordingSink::new(Arc::clone(&telem1)));
+    let src1 = TabularDataSource::new(
+        "pg://db/public.customers",
+        2_000,
+        500,
+        true,
+        TabularFailureMode::CancelledOnOpenWhilePausing(Arc::clone(&pause1)),
+    );
+    let rep1 = ScanPipeline::new(PipelineConfig {
+        cpu_threads: 0,
+        io_threads: 0,
+        pause_signal: Some(pause1),
+        epoch: 0,
+        ..PipelineConfig::default()
+    })
+    .run(
+        &src1,
+        Arc::clone(&plan),
+        Arc::clone(&registry),
+        make_governor(),
+        Arc::new(RecordingSinkHandle(Arc::clone(&sink1))),
+        telem1,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("cancelled during pause on open must not fail with PipelineError::Cancelled");
+    assert_eq!(
+        rep1.lifecycle_state,
+        ScanLifecycleState::Paused { epoch: 0 }
+    );
+    assert_eq!(sink1.summaries(), Vec::new());
+
+    // Case 2: next_row_batch returns Cancelled while pausing after 1st batch (with cursor)
+    let pause2 = Arc::new(AtomicBool::new(false));
+    let telem2 = Arc::new(TelemetryTracker::new());
+    let sink2 = Arc::new(RecordingSink::new(Arc::clone(&telem2)));
+    let src2 = TabularDataSource::new(
+        "pg://db/public.customers",
+        2_000,
+        500,
+        true,
+        TabularFailureMode::CancelledOnNextBatchAfterRowWhilePausing(500, Arc::clone(&pause2)),
+    );
+    let rep2 = ScanPipeline::new(PipelineConfig {
+        cpu_threads: 0,
+        io_threads: 0,
+        pause_signal: Some(pause2),
+        epoch: 0,
+        ..PipelineConfig::default()
+    })
+    .run(
+        &src2,
+        Arc::clone(&plan),
+        Arc::clone(&registry),
+        make_governor(),
+        Arc::new(RecordingSinkHandle(Arc::clone(&sink2))),
+        telem2,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("cancelled during pause on next_row_batch must be clean pause");
+    assert_eq!(
+        rep2.lifecycle_state,
+        ScanLifecycleState::Paused { epoch: 0 }
+    );
+    assert!(
+        sink2
+            .events()
+            .iter()
+            .any(|e| matches!(e, SinkEvent::SourceCheckpoint(cp) if cp.cursor == "row:500"))
+    );
+    assert!(
+        !sink2
+            .events()
+            .iter()
+            .any(|e| matches!(e, SinkEvent::DiscardStaged(_)))
+    );
+}
+
+#[test]
+fn pause_with_no_cursor_clears_pending_and_discards_staged_object() {
+    let plan = build_email_plan();
+    let registry = Arc::new(ExtractorRegistry::new());
+    let pause_flag = Arc::new(AtomicBool::new(false));
+    let telem = Arc::new(TelemetryTracker::new());
+    let sink = Arc::new(RecordingSink::new(Arc::clone(&telem)));
+    let src = TabularDataSource::new(
+        "pg://db/public.no_cursor_table",
+        2_000,
+        500,
+        false, // checkpoint_cursor() returns None
+        TabularFailureMode::PauseAfterRow(500, Arc::clone(&pause_flag)),
+    );
+    let rep = ScanPipeline::new(PipelineConfig {
+        cpu_threads: 0,
+        io_threads: 0,
+        pause_signal: Some(pause_flag),
+        epoch: 0,
+        ..PipelineConfig::default()
+    })
+    .run(
+        &src,
+        plan,
+        registry,
+        make_governor(),
+        Arc::new(RecordingSinkHandle(Arc::clone(&sink))),
+        telem,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("pause without cursor must succeed cleanly");
+    assert_eq!(rep.lifecycle_state, ScanLifecycleState::Paused { epoch: 0 });
+    let events = sink.events();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, SinkEvent::SourceCheckpoint(_))),
+        "must not emit SourceCheckpoint when last_cursor is None"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, SinkEvent::DiscardStaged(_))),
+        "must call discard_staged_object when pausing with last_cursor == None"
+    );
+    assert!(
+        sink.findings().is_empty(),
+        "pending findings must be cleared"
+    );
+}
+
+#[test]
+fn batch_returning_none_cursor_clears_stale_cursor_and_discards_on_pause() {
+    let plan = build_email_plan();
+    let registry = Arc::new(ExtractorRegistry::new());
+    let pause_flag = Arc::new(AtomicBool::new(false));
+    let telem = Arc::new(TelemetryTracker::new());
+    let sink = Arc::new(RecordingSink::new(Arc::clone(&telem)));
+    // Batch 1 (rows 0..500) emits cursor "row:500"; batch 2 (rows 500..1000) returns cursor None and triggers pause.
+    let src = TabularDataSource::new(
+        "pg://db/public.dropping_cursor",
+        2_000,
+        500,
+        true,
+        TabularFailureMode::DropCursorAndPauseAfterRow(1_000, Arc::clone(&pause_flag)),
+    );
+    let rep = ScanPipeline::new(PipelineConfig {
+        cpu_threads: 0,
+        io_threads: 0,
+        pause_signal: Some(pause_flag),
+        epoch: 0,
+        ..PipelineConfig::default()
+    })
+    .run(
+        &src,
+        plan,
+        registry,
+        make_governor(),
+        Arc::new(RecordingSinkHandle(Arc::clone(&sink))),
+        telem,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("pause after cursor dropped to None must succeed cleanly");
+    assert_eq!(rep.lifecycle_state, ScanLifecycleState::Paused { epoch: 0 });
+    let events = sink.events();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, SinkEvent::SourceCheckpoint(_))),
+        "must NOT write SourceCheckpoint with stale cursor after batch returned None: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, SinkEvent::DiscardStaged(_))),
+        "must call discard_staged_object when batch drops cursor to None before pause"
+    );
+    assert!(
+        sink.findings().is_empty(),
+        "pending findings must be cleared on cursor-less pause"
+    );
+}
+
+#[test]
+fn multithreaded_pipeline_pause_and_resume_threads_source_checkpoint() {
+    let plan = build_email_plan();
+    let registry = Arc::new(ExtractorRegistry::new());
+    let total_rows = 2_000;
+    let batch_size = 500;
+
+    // Run 1: multithreaded (io_threads=1, cpu_threads=1), pause after 1,000 rows.
+    let pause_flag = Arc::new(AtomicBool::new(false));
+    let telem1 = Arc::new(TelemetryTracker::new());
+    let sink1 = Arc::new(RecordingSink::new(Arc::clone(&telem1)));
+    let src1 = TabularDataSource::new(
+        "pg://db/public.mt_customers",
+        total_rows,
+        batch_size,
+        true,
+        TabularFailureMode::PauseAfterRow(1_000, Arc::clone(&pause_flag)),
+    );
+    let rep1 = ScanPipeline::new(PipelineConfig {
+        io_threads: 1,
+        cpu_threads: 1,
+        pause_signal: Some(pause_flag),
+        epoch: 0,
+        ..PipelineConfig::default()
+    })
+    .run(
+        &src1,
+        Arc::clone(&plan),
+        Arc::clone(&registry),
+        make_governor(),
+        Arc::new(RecordingSinkHandle(Arc::clone(&sink1))),
+        telem1,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("mt pause run");
+    assert_eq!(
+        rep1.lifecycle_state,
+        ScanLifecycleState::Paused { epoch: 0 }
+    );
+    let cp = sink1
+        .events()
+        .into_iter()
+        .rev()
+        .find_map(|e| match e {
+            SinkEvent::SourceCheckpoint(cp) => Some(cp),
+            _ => None,
+        })
+        .expect("expected SourceCheckpoint from multithreaded pause");
+    assert_eq!(cp.cursor, "row:1000");
+    assert_eq!(cp.row_count, 1_000);
+    assert_eq!(cp.occurrence_count, 2);
+
+    // Run 2: multithreaded resume from cp in epoch 1.
+    let mut resume_state = ResumeState {
+        epoch: 1,
+        next_object_id: cp.object_id + 1,
+        ..ResumeState::default()
+    };
+    resume_state
+        .source_checkpoints
+        .insert(cp.source_uri.clone(), cp.clone());
+
+    let telem2 = Arc::new(TelemetryTracker::new());
+    let sink2 = Arc::new(RecordingSink::new(Arc::clone(&telem2)));
+    let src2 = TabularDataSource::new(
+        "pg://db/public.mt_customers",
+        total_rows,
+        batch_size,
+        true,
+        TabularFailureMode::None,
+    );
+    let rep2 = ScanPipeline::new(PipelineConfig {
+        io_threads: 1,
+        cpu_threads: 1,
+        epoch: 1,
+        resume_state: Some(resume_state),
+        ..PipelineConfig::default()
+    })
+    .run(
+        &src2,
+        plan,
+        registry,
+        make_governor(),
+        Arc::new(RecordingSinkHandle(Arc::clone(&sink2))),
+        telem2,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("mt resume run");
+    assert_eq!(rep2.lifecycle_state, ScanLifecycleState::Completed);
+    assert_eq!(src2.open_cursors(), vec![Some(String::from("row:1000"))]);
+    let summary = sink2.summaries().pop().expect("mt resumed summary");
+    assert_eq!(summary.object_id, cp.object_id);
+    assert_eq!(summary.occurrence_count, 4);
+}
+
+#[test]
+fn cursor_invalid_budget_is_shared_across_open_and_next_batch_and_fresh_scan_does_not_retry() {
+    let plan = build_email_plan();
+    let registry = Arc::new(ExtractorRegistry::new());
+
+    let mut rs = ResumeState {
+        epoch: 1,
+        next_object_id: 43,
+        ..ResumeState::default()
+    };
+    rs.source_checkpoints.insert(
+        String::from("pg://db/public.shared_budget"),
+        SourceCheckpoint {
+            object_id: 42,
+            source_uri: String::from("pg://db/public.shared_budget"),
+            epoch: 0,
+            cursor: String::from("row:500"),
+            scanned_bytes: 1024,
+            row_count: 500,
+            occurrence_count: 1,
+            detector_ids: Vec::new(),
+            max_severity: None,
+        },
+    );
+
+    // Case 1: open_with_options(Some) -> CursorInvalid, retry open_with_options(None) -> Ok,
+    // then next_row_batch() -> CursorInvalid. Must NOT retry a 2nd time!
+    let telem1 = Arc::new(TelemetryTracker::new());
+    let sink1 = Arc::new(RecordingSink::new(Arc::clone(&telem1)));
+    let src1 = TabularDataSource::new(
+        "pg://db/public.shared_budget",
+        2_000,
+        500,
+        true,
+        TabularFailureMode::CursorInvalidOnOpenThenLazyOnSecondOpen,
+    );
+    let rep1 = ScanPipeline::new(PipelineConfig {
+        cpu_threads: 0,
+        io_threads: 0,
+        epoch: 1,
+        resume_state: Some(rs.clone()),
+        ..PipelineConfig::default()
+    })
+    .run(
+        &src1,
+        Arc::clone(&plan),
+        Arc::clone(&registry),
+        make_governor(),
+        Arc::new(RecordingSinkHandle(Arc::clone(&sink1))),
+        telem1,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("shared retry budget completes as errored");
+    assert_eq!(rep1.lifecycle_state, ScanLifecycleState::Completed);
+    assert_eq!(
+        src1.open_cursors(),
+        vec![Some(String::from("row:500")), None],
+        "must not perform a 3rd open_with_options call after prepare_object already retried"
+    );
+    let s1 = sink1.summaries().pop().expect("summary 1");
+    assert_eq!(s1.status, ObjectStatus::Errored);
+
+    // Case 2: Fresh scan with no resume_source and no cursor yet: CursorInvalid from next_row_batch
+    // must immediately error without retrying.
+    let telem2 = Arc::new(TelemetryTracker::new());
+    let sink2 = Arc::new(RecordingSink::new(Arc::clone(&telem2)));
+    let src2 = TabularDataSource::new(
+        "pg://db/public.fresh_no_cursor",
+        2_000,
+        500,
+        false,
+        TabularFailureMode::LazyCursorInvalidOnFirstNextBatch,
+    );
+    let rep2 = ScanPipeline::new(PipelineConfig {
+        cpu_threads: 0,
+        io_threads: 0,
+        ..PipelineConfig::default()
+    })
+    .run(
+        &src2,
+        Arc::clone(&plan),
+        Arc::clone(&registry),
+        make_governor(),
+        Arc::new(RecordingSinkHandle(Arc::clone(&sink2))),
+        telem2,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("fresh scan cursor invalid errors cleanly");
+    assert_eq!(rep2.lifecycle_state, ScanLifecycleState::Completed);
+    assert_eq!(src2.open_cursors(), vec![None]);
+    assert!(
+        !sink2
+            .events()
+            .iter()
+            .any(|e| matches!(e, SinkEvent::DiscardStaged(_)))
+    );
+    assert_eq!(
+        sink2.summaries().pop().expect("summary 2").status,
+        ObjectStatus::Errored
+    );
+
+    // Case 3: Non-CursorInvalid Io error on open with resume_source must discard staged prior-epoch refs.
+    let telem3 = Arc::new(TelemetryTracker::new());
+    let sink3 = Arc::new(RecordingSink::new(Arc::clone(&telem3)));
+    let src3 = TabularDataSource::new(
+        "pg://db/public.shared_budget",
+        2_000,
+        500,
+        true,
+        TabularFailureMode::IoErrorOnOpen,
+    );
+    let rep3 = ScanPipeline::new(PipelineConfig {
+        cpu_threads: 0,
+        io_threads: 0,
+        epoch: 1,
+        resume_state: Some(rs),
+        ..PipelineConfig::default()
+    })
+    .run(
+        &src3,
+        plan,
+        registry,
+        make_governor(),
+        Arc::new(RecordingSinkHandle(Arc::clone(&sink3))),
+        telem3,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("io error on resumed open");
+    assert_eq!(rep3.lifecycle_state, ScanLifecycleState::Completed);
+    assert!(
+        sink3.events().contains(&SinkEvent::DiscardStaged(42)),
+        "non-CursorInvalid open error with resume_source must discard staged prior-epoch data"
+    );
+    assert_eq!(
+        sink3.summaries().pop().expect("summary 3").status,
+        ObjectStatus::Errored
+    );
+}
+
+#[test]
+fn lazy_cursor_invalid_after_midstream_flush_resets_findings_emitted_report_counter() {
+    let plan = build_email_plan();
+    let registry = Arc::new(ExtractorRegistry::new());
+
+    // Use a tiny FindingsStream pool so flush_when_full triggers during batch 1 before CursorInvalid on batch 2.
+    let small_budget = 8 * 1024 * 1024;
+    let mut rs = ResumeState {
+        epoch: 1,
+        next_object_id: 43,
+        ..ResumeState::default()
+    };
+    rs.source_checkpoints.insert(
+        String::from("pg://db/public.midstream_flush"),
+        SourceCheckpoint {
+            object_id: 42,
+            source_uri: String::from("pg://db/public.midstream_flush"),
+            epoch: 0,
+            cursor: String::from("row:0"),
+            scanned_bytes: 0,
+            row_count: 0,
+            occurrence_count: 0,
+            detector_ids: Vec::new(),
+            max_severity: None,
+        },
+    );
+
+    let telem = Arc::new(TelemetryTracker::new());
+    let sink = Arc::new(RecordingSink::new(Arc::clone(&telem)));
+    let tiny_plan = ads_mem::MemoryPlan {
+        profile: MemoryProfile::EmbeddedUdf {
+            explicit_budget_bytes: Some(small_budget),
+        },
+        host_ram_bytes: 64 * 1024 * 1024,
+        cgroup_v2_max_bytes: None,
+        effective_ceiling_bytes: 64 * 1024 * 1024,
+        total_budget_bytes: small_budget,
+        pools: ads_mem::PoolCapacities {
+            compute_scratch: 4 * 1024 * 1024,
+            chunk_slab_arena: 2 * 1024 * 1024,
+            container_state: 1024 * 1024,
+            findings_stream: 1024, // max_batch_target = 512 bytes -> flushes on 2nd finding
+        },
+        container_admission_slots: 1,
+        cpu_threads: 1,
+        io_threads: 1,
+    };
+    let tiny_gov = Arc::new(MemoryGovernor::from_plan(tiny_plan));
+
+    let src = TabularDataSource::new(
+        "pg://db/public.midstream_flush",
+        2_000,
+        1_000,
+        true,
+        TabularFailureMode::LazyCursorInvalidAfterFirstBatch,
+    );
+    let rep = ScanPipeline::new(PipelineConfig {
+        cpu_threads: 0,
+        io_threads: 0,
+        epoch: 1,
+        resume_state: Some(rs),
+        ..PipelineConfig::default()
+    })
+    .run(
+        &src,
+        plan,
+        registry,
+        tiny_gov,
+        Arc::new(RecordingSinkHandle(Arc::clone(&sink))),
+        telem,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("midstream cursor invalid retry");
+    assert_eq!(rep.lifecycle_state, ScanLifecycleState::Completed);
+    assert!(sink.events().contains(&SinkEvent::DiscardStaged(42)));
+    let summary = sink.summaries().pop().expect("summary");
+    assert_eq!(summary.occurrence_count, 4);
+    assert_eq!(
+        rep.findings_emitted, summary.occurrence_count,
+        "findings_emitted must be reset on lazy CursorInvalid rollback"
+    );
+}

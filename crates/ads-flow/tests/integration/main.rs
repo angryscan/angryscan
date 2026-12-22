@@ -4,6 +4,7 @@ mod fs_data_source;
 mod hybrid_gave_up_telemetry;
 mod m2a_m2b_compatibility;
 mod pipeline_execution;
+mod source_checkpoint_resume;
 mod stdin_data_source;
 mod striped_giant_file;
 mod text_chunk_overlap;

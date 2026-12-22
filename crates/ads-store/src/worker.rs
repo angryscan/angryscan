@@ -1,12 +1,12 @@
 //! Per-worker writer handle (`StoreWorkerWriter`) buffering `occ` frames and committing WAL checkpoints.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ads_mem::{BufferLease, PoolError, PoolKind};
 use ads_sink::{FindingBatch, FindingRecord, ObjectScanSummary, SinkError, WorkerResultWriter};
-use ads_types::PluginFaultSummary;
+use ads_types::{Hmac256, PluginFaultSummary};
 
 use crate::distinct::WorkerDistinctState;
 use crate::occ::{OCC_TARGET_FRAME_BYTES, OccSegmentWriter, estimate_record_uncompressed_bytes};
@@ -149,44 +149,105 @@ impl StoreWorkerWriter {
         distinct.spill_all(&self.inner)
     }
 
-    fn commit_summaries_and_faults(
-        &self,
-        object_summaries: Vec<ObjectScanSummary>,
-        plugin_faults: Vec<PluginFaultSummary>,
-    ) -> Result<(), SinkError> {
-        let prev_snapshot = {
+    fn commit_single_summary(&self, mut summary: ObjectScanSummary) -> Result<bool, SinkError> {
+        sanitize_uri_in_place(&mut summary.uri);
+        loop {
+            let (snap_refs, snap_gen) = {
+                let wal_mutex = self.inner.ensure_writable()?;
+                let mut runtime = self
+                    .inner
+                    .runtime
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let staged_refs = runtime
+                    .staged_occ_refs
+                    .get(&summary.object_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let has_prior_epoch = staged_refs.iter().any(|r| r.epoch < self.inner.epoch);
+                if !has_prior_epoch {
+                    let mut wal = wal_mutex.lock().unwrap_or_else(PoisonError::into_inner);
+                    runtime.validate_commit_object(&summary)?;
+                    wal.append(&WalRecord::ObjectCheckpoint {
+                        summary: summary.clone(),
+                        occ_refs: staged_refs.clone(),
+                    })?;
+                    let wal_offset = wal.last_frame_offset();
+                    return runtime.commit_object_with_refs(summary, staged_refs, wal_offset);
+                }
+                let disc_gen = runtime.discard_generation(summary.object_id);
+                (staged_refs, disc_gen)
+            };
+
+            // Phase 2: Stream all occ_refs across prior and current epochs outside locks
+            // to compute the exact distinct value count without double-counting shared values.
+            let mut unique_hmacs: HashSet<Hmac256> = HashSet::new();
+            self.inner
+                .occ_reader
+                .for_each_object_hmac(summary.object_id, &snap_refs, |hmac| {
+                    unique_hmacs.insert(hmac);
+                })?;
+            let exact_distinct = u64::try_from(unique_hmacs.len()).unwrap_or(u64::MAX);
+
+            // Phase 3: Re-acquire locks and verify staged state did not change mid-recount.
             let wal_mutex = self.inner.ensure_writable()?;
             let mut runtime = self
                 .inner
                 .runtime
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            let current_generation = runtime.discard_generation(summary.object_id);
+            if current_generation != snap_gen {
+                return Err(SinkError::Io(format!(
+                    "object {} discard generation changed during commit ({snap_gen} -> {current_generation})",
+                    summary.object_id
+                )));
+            }
+            let current_ref_count = runtime
+                .staged_occ_refs
+                .get(&summary.object_id)
+                .map_or(0, Vec::len);
+            if current_ref_count != snap_refs.len() {
+                continue;
+            }
             let mut wal = wal_mutex.lock().unwrap_or_else(PoisonError::into_inner);
+            summary.distinct_value_count = exact_distinct;
+            runtime.validate_commit_object(&summary)?;
+            wal.append(&WalRecord::ObjectCheckpoint {
+                summary: summary.clone(),
+                occ_refs: snap_refs.clone(),
+            })?;
+            let wal_offset = wal.last_frame_offset();
+            return runtime.commit_object_with_refs(summary, snap_refs, wal_offset);
+        }
+    }
 
-            let mut should_publish = false;
-            for mut summary in object_summaries {
-                sanitize_uri_in_place(&mut summary.uri);
-                runtime.validate_commit_object(&summary)?;
-                let occ_refs = runtime
-                    .staged_occ_refs
-                    .get(&summary.object_id)
-                    .cloned()
-                    .unwrap_or_default();
-                wal.append(&WalRecord::ObjectCheckpoint {
-                    summary: summary.clone(),
-                    occ_refs: occ_refs.clone(),
-                })?;
-                let wal_offset = wal.last_frame_offset();
-                should_publish |= runtime.commit_object_with_refs(summary, occ_refs, wal_offset)?;
+    fn commit_summaries_and_faults(
+        &self,
+        object_summaries: Vec<ObjectScanSummary>,
+        plugin_faults: Vec<PluginFaultSummary>,
+    ) -> Result<(), SinkError> {
+        let mut should_publish = false;
+        for summary in object_summaries {
+            should_publish |= self.commit_single_summary(summary)?;
+        }
+
+        let prev_snapshot = if !plugin_faults.is_empty() || should_publish {
+            let wal_mutex = self.inner.ensure_writable()?;
+            let mut runtime = self
+                .inner
+                .runtime
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !plugin_faults.is_empty() {
+                let mut wal = wal_mutex.lock().unwrap_or_else(PoisonError::into_inner);
+                for fault in plugin_faults {
+                    wal.append(&WalRecord::PluginFault {
+                        fault: fault.clone(),
+                    })?;
+                    merge_plugin_fault(&mut runtime.plugin_faults, &fault);
+                }
             }
-
-            for fault in plugin_faults {
-                wal.append(&WalRecord::PluginFault {
-                    fault: fault.clone(),
-                })?;
-                merge_plugin_fault(&mut runtime.plugin_faults, &fault);
-            }
-
             if should_publish {
                 runtime.live_index.as_mut().map(|builder| {
                     self.inner
@@ -196,6 +257,8 @@ impl StoreWorkerWriter {
             } else {
                 None
             }
+        } else {
+            None
         };
 
         drop(prev_snapshot);

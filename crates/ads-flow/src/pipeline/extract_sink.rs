@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use ads_detect::{
     DetectError, DetectionScratch, Finding, RecordField, ScanOutput, scan_record_with_analyzers,
@@ -14,7 +15,7 @@ use ads_extract::{
 use ads_mask::mask_str_with_label;
 use ads_sink::{
     ActiveObjectHandle, ErrorKind, FindingRecord, ObjectScanSummary, ObjectStatus, SinkError,
-    TelemetryTracker, WorkerResultWriter,
+    SourceCheckpoint, TelemetryTracker, WorkerResultWriter,
 };
 use ads_types::{
     DetectorId, FindingFlags, Hmac256, IncludeRawValues, Locator, LocatorSegment, MaskedPreview,
@@ -23,7 +24,10 @@ use ads_types::{
 };
 
 use crate::distinct::BoundedDistinctCounter;
-use crate::source::{DataSourceError, DiscoveredObject, RecordBatchReader, SequentialReader};
+use crate::source::{
+    DataSource, DataSourceError, DiscoveredObject, OpenObjectOptions, OpenedObject,
+    RecordBatchReader, SequentialReader,
+};
 use crate::watchdog::ObjectStallWatchdog;
 
 use super::child_spill::{ChildSpillFile, SpilledChildItem};
@@ -43,6 +47,7 @@ use super::workers::{CpuTask, PreparedInput};
 
 pub(crate) fn process_cpu_task(
     task: CpuTask,
+    source: &dyn DataSource,
     shared: &PipelineShared<'_>,
     scratch: &mut DetectionScratch,
     writer: &mut dyn WorkerResultWriter,
@@ -75,7 +80,19 @@ pub(crate) fn process_cpu_task(
             object_id,
             object,
             input,
-        } => process_scan_object(object_id, object, input, shared, scratch, writer),
+            resume_source,
+            cursor_invalid_retried,
+        } => process_scan_object(
+            object_id,
+            object,
+            input,
+            resume_source.map(|cp| *cp),
+            cursor_invalid_retried,
+            source,
+            shared,
+            scratch,
+            writer,
+        ),
         CpuTask::Stripe(_) => {
             debug_assert!(false, "CpuTask::Stripe must be dispatched by run_cpu_task");
             Ok((0, 0))
@@ -165,10 +182,14 @@ fn run_and_finalize_extract(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_scan_object(
     object_id: u64,
     object: DiscoveredObject,
     input: PreparedInput,
+    resume_source: Option<SourceCheckpoint>,
+    cursor_invalid_retried: bool,
+    source: &dyn DataSource,
     shared: &PipelineShared<'_>,
     scratch: &mut DetectionScratch,
     writer: &mut dyn WorkerResultWriter,
@@ -256,7 +277,16 @@ fn process_scan_object(
             )
         }
         PreparedInput::RecordStream { reader } => process_record_stream_object(
-            object_id, object, reader, shared, scratch, writer, max_batch,
+            object_id,
+            object,
+            reader,
+            resume_source,
+            cursor_invalid_retried,
+            source,
+            shared,
+            scratch,
+            writer,
+            max_batch,
         ),
     }
 }
@@ -669,11 +699,81 @@ fn finalize_record_stream_completed(
     Ok((1, sent_count))
 }
 
-#[allow(clippy::too_many_lines)]
+const SOURCE_CHECKPOINT_ROW_INTERVAL: u64 = 10_000;
+const SOURCE_CHECKPOINT_TIME_INTERVAL: Duration = Duration::from_secs(30);
+
+fn build_source_checkpoint(
+    object_id: u64,
+    uri: &str,
+    epoch: u32,
+    cursor: String,
+    accum: &ObjectScanAccum,
+    row_count: u64,
+) -> SourceCheckpoint {
+    SourceCheckpoint {
+        object_id,
+        source_uri: uri.to_owned(),
+        epoch,
+        cursor,
+        scanned_bytes: accum.scanned_bytes,
+        row_count,
+        occurrence_count: accum.occurrence_count,
+        detector_ids: accum.detector_ids.iter().copied().collect(),
+        max_severity: accum.max_severity,
+    }
+}
+
+fn flush_and_record_source_checkpoint(
+    object_id: u64,
+    uri: &str,
+    cursor: String,
+    state: &mut RecordStreamState<'_, '_>,
+    row_count: u64,
+    shared: &PipelineShared<'_>,
+) -> Result<(), PipelineError> {
+    state.emitter.flush_pending_batches()?;
+    state.emitter.writer.flush()?;
+    let cp = build_source_checkpoint(
+        object_id,
+        uri,
+        shared.active_epoch,
+        cursor,
+        &state.accum,
+        row_count,
+    );
+    shared.sink.record_source_checkpoint(&cp)?;
+    Ok(())
+}
+
+fn handle_record_stream_pause(
+    object_id: u64,
+    uri: &str,
+    last_cursor: Option<String>,
+    state: &mut RecordStreamState<'_, '_>,
+    row_count: u64,
+    guard: ActiveObjectFinishGuard<'_>,
+    shared: &PipelineShared<'_>,
+) -> Result<(u64, u64), PipelineError> {
+    if let Some(cursor) = last_cursor {
+        flush_and_record_source_checkpoint(object_id, uri, cursor, state, row_count, shared)?;
+        guard.disarm_for_pause();
+        Ok((0, 0))
+    } else {
+        state.emitter.clear_pending();
+        shared.sink.discard_staged_object(object_id)?;
+        guard.disarm_for_pause();
+        Ok((0, 0))
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn process_record_stream_object(
     object_id: u64,
     object: DiscoveredObject,
     mut reader: Box<dyn RecordBatchReader>,
+    resume_source: Option<SourceCheckpoint>,
+    mut cursor_invalid_retried: bool,
+    source: &dyn DataSource,
     shared: &PipelineShared<'_>,
     scratch: &mut DetectionScratch,
     writer: &mut dyn WorkerResultWriter,
@@ -693,26 +793,55 @@ fn process_record_stream_object(
     let watchdog = shared.make_object_watchdog();
     let fast_scan_cap = fast_scan_byte_cap(shared.config.read_plan);
 
+    let mut accum = ObjectScanAccum::default();
+    let mut row_count = 0u64;
+    let mut last_cursor: Option<String> = None;
+    let had_resume_source = resume_source.is_some();
+
+    if let Some(cp) = resume_source {
+        accum.scanned_bytes = cp.scanned_bytes;
+        accum.occurrence_count = cp.occurrence_count;
+        accum.detector_ids = cp.detector_ids.into_iter().collect();
+        accum.max_severity = cp.max_severity;
+        row_count = cp.row_count;
+        last_cursor = Some(cp.cursor);
+        if let Some(handle) = &active_handle {
+            handle.set_scanned_bytes(accum.scanned_bytes);
+            if accum.occurrence_count > 0 {
+                handle.add_preliminary_hits(accum.occurrence_count);
+            }
+            if row_count > 0 {
+                handle.set_structural(ads_sink::StructuralUnit::Rows, row_count, None);
+            }
+        }
+    }
+
     let mut state = RecordStreamState {
         object_id,
         shared,
         scratch,
         active_handle,
         emitter: BatchEmitter::new(writer, max_batch),
-        accum: ObjectScanAccum::default(),
+        accum,
     };
-    let mut row_count = 0u64;
     let mut estimated = false;
+    let mut last_checkpoint_rows = row_count;
+    let mut last_checkpoint_time = Instant::now();
 
     'outer: loop {
         if shared.is_cancelling() {
             return Err(PipelineError::Cancelled);
         }
         if shared.is_pausing() {
-            state.emitter.clear_pending();
-            shared.sink.discard_staged_object(object_id)?;
-            guard.disarm_for_pause();
-            return Ok((0, 0));
+            return handle_record_stream_pause(
+                object_id,
+                &object.uri,
+                last_cursor,
+                &mut state,
+                row_count,
+                guard,
+                shared,
+            );
         }
         if watchdog
             .as_ref()
@@ -732,12 +861,76 @@ fn process_record_stream_object(
             Ok(Some(rows)) => rows,
             Ok(None) => break,
             Err(DataSourceError::Cancelled) if shared.is_pausing() && !shared.is_cancelling() => {
-                state.emitter.clear_pending();
-                shared.sink.discard_staged_object(object_id)?;
-                guard.disarm_for_pause();
-                return Ok((0, 0));
+                return handle_record_stream_pause(
+                    object_id,
+                    &object.uri,
+                    last_cursor,
+                    &mut state,
+                    row_count,
+                    guard,
+                    shared,
+                );
             }
             Err(DataSourceError::Cancelled) => return Err(PipelineError::Cancelled),
+            Err(DataSourceError::CursorInvalid(_))
+                if !cursor_invalid_retried && (had_resume_source || last_cursor.is_some()) =>
+            {
+                cursor_invalid_retried = true;
+                state.emitter.clear_pending();
+                state.emitter.findings_emitted = 0;
+                shared.sink.discard_staged_object(object_id)?;
+                state.accum.reset();
+                row_count = 0;
+                last_cursor = None;
+                last_checkpoint_rows = 0;
+                last_checkpoint_time = Instant::now();
+                if let Some(handle) = &state.active_handle {
+                    handle.reset_progress();
+                }
+                let reopen_opts = OpenObjectOptions {
+                    resume_cursor: None,
+                    read_plan: shared.config.read_plan,
+                    cancel: Some(shared.make_stop_predicate()),
+                };
+                match source.open_with_options(&object, &reopen_opts) {
+                    Ok(OpenedObject::RecordStream(new_reader)) => {
+                        reader = new_reader;
+                        continue 'outer;
+                    }
+                    Ok(_) => {
+                        return emit_errored_object(
+                            object_id,
+                            object,
+                            &state.accum,
+                            ErrorKind::Io,
+                            String::from("data source reopened non-record stream on cursor reset"),
+                            state.emitter,
+                            guard,
+                            shared,
+                        );
+                    }
+                    Err(DataSourceError::Cancelled)
+                        if shared.is_pausing() && !shared.is_cancelling() =>
+                    {
+                        guard.disarm_for_pause();
+                        return Ok((0, 0));
+                    }
+                    Err(DataSourceError::Cancelled) => return Err(PipelineError::Cancelled),
+                    Err(reopen_err) => {
+                        let kind = reopen_err.to_error_kind().unwrap_or(ErrorKind::Io);
+                        return emit_errored_object(
+                            object_id,
+                            object,
+                            &state.accum,
+                            kind,
+                            reopen_err.to_string(),
+                            state.emitter,
+                            guard,
+                            shared,
+                        );
+                    }
+                }
+            }
             Err(err) => {
                 let kind = err.to_error_kind().unwrap_or(ErrorKind::Io);
                 return emit_errored_object(
@@ -770,12 +963,6 @@ fn process_record_stream_object(
         for row in rows {
             if shared.is_cancelling() {
                 return Err(PipelineError::Cancelled);
-            }
-            if shared.is_pausing() {
-                state.emitter.clear_pending();
-                shared.sink.discard_staged_object(object_id)?;
-                guard.disarm_for_pause();
-                return Ok((0, 0));
             }
             if row.is_empty() {
                 continue;
@@ -816,6 +1003,37 @@ fn process_record_stream_object(
                 }
                 wd.touch();
             }
+        }
+
+        last_cursor = reader.checkpoint_cursor();
+
+        if shared.is_pausing() && !shared.is_cancelling() {
+            return handle_record_stream_pause(
+                object_id,
+                &object.uri,
+                last_cursor,
+                &mut state,
+                row_count,
+                guard,
+                shared,
+            );
+        }
+
+        if !shared.is_cancelling()
+            && let Some(cursor) = last_cursor.as_ref()
+            && (row_count.saturating_sub(last_checkpoint_rows) >= SOURCE_CHECKPOINT_ROW_INTERVAL
+                || last_checkpoint_time.elapsed() >= SOURCE_CHECKPOINT_TIME_INTERVAL)
+        {
+            flush_and_record_source_checkpoint(
+                object_id,
+                &object.uri,
+                cursor.clone(),
+                &mut state,
+                row_count,
+                shared,
+            )?;
+            last_checkpoint_rows = row_count;
+            last_checkpoint_time = Instant::now();
         }
     }
 

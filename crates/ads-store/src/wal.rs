@@ -8,7 +8,7 @@ use std::path::Path;
 use ads_sink::{
     DiscoveryStats, GiantFileCheckpoint, ObjectScanSummary, ScanLifecycleState, SinkError,
 };
-use ads_types::{PluginFaultSummary, SourceFingerprint};
+use ads_types::{DetectorId, PluginFaultSummary, Severity, SourceFingerprint};
 use serde::{Deserialize, Serialize};
 
 use crate::occ::OccFrameRef;
@@ -99,6 +99,24 @@ pub enum WalRecord {
         epoch: u32,
         /// Opaque UTF-8 resume cursor supplied by the data source or connector.
         cursor: String,
+        /// Cumulative scanned bytes recorded up to `cursor`.
+        #[serde(default)]
+        scanned_bytes: u64,
+        /// Cumulative rows processed up to `cursor`.
+        #[serde(default)]
+        row_count: u64,
+        /// Cumulative findings count recorded up to `cursor`.
+        #[serde(default)]
+        occurrence_count: u64,
+        /// Distinct detector identifiers observed up to `cursor`.
+        #[serde(default)]
+        detector_ids: Vec<DetectorId>,
+        /// Highest finding severity observed up to `cursor`.
+        #[serde(default)]
+        max_severity: Option<Severity>,
+        /// Cumulative `occ` frame references accumulated up to `cursor`.
+        #[serde(default)]
+        occ_refs: Vec<OccFrameRef>,
     },
     /// Incremental engine-level telemetry counters (e.g. `HybridDfa` `GaveUp` fallbacks).
     EngineMetrics {
@@ -705,5 +723,44 @@ mod tests {
             bad_offset,
             0x1234_5678
         ));
+    }
+
+    #[test]
+    fn legacy_source_checkpoint_wal_record_deserializes_with_defaults() {
+        #[derive(Serialize)]
+        enum LegacyWalRecord {
+            SourceCheckpoint {
+                object_id: u64,
+                source_uri: String,
+                epoch: u32,
+                cursor: String,
+            },
+        }
+
+        let legacy = LegacyWalRecord::SourceCheckpoint {
+            object_id: 42,
+            source_uri: String::from("pg://db/users"),
+            epoch: 1,
+            cursor: String::from("id:500"),
+        };
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&legacy, &mut bytes).expect("encode legacy wal record");
+        let decoded: WalRecord =
+            ciborium::from_reader(bytes.as_slice()).expect("decode legacy SourceCheckpoint");
+        assert_eq!(
+            decoded,
+            WalRecord::SourceCheckpoint {
+                object_id: 42,
+                source_uri: String::from("pg://db/users"),
+                epoch: 1,
+                cursor: String::from("id:500"),
+                scanned_bytes: 0,
+                row_count: 0,
+                occurrence_count: 0,
+                detector_ids: Vec::new(),
+                max_severity: None,
+                occ_refs: Vec::new(),
+            }
+        );
     }
 }

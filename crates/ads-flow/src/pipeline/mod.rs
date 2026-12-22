@@ -17,7 +17,7 @@ use ads_extract::{CpuThreadLimiter, ExtractorRegistry};
 use ads_mem::{MemoryGovernor, MemoryProfile};
 use ads_sink::{
     ErrorKind, GiantFileCheckpoint, IncrementalBaseline, ObjectStatus, ResultSink,
-    ScanLifecycleState, TelemetryTracker, WorkerResultWriter,
+    ScanLifecycleState, SourceCheckpoint, TelemetryTracker, WorkerResultWriter,
 };
 use ads_types::{ObjectFlags, ReadPlan};
 use crossbeam_channel::bounded;
@@ -164,7 +164,8 @@ enum DiscoveryDisposition {
     SkipPreScan,
     Scan {
         object_id: u64,
-        resume_giant: Option<GiantFileCheckpoint>,
+        resume_giant: Option<Box<GiantFileCheckpoint>>,
+        resume_source: Option<Box<SourceCheckpoint>>,
     },
 }
 
@@ -256,6 +257,7 @@ fn classify_discovered_object(
         return DiscoveryDisposition::Scan {
             object_id: shared.alloc_object_id(),
             resume_giant: None,
+            resume_source: None,
         };
     }
 
@@ -269,6 +271,7 @@ fn classify_discovered_object(
                     return DiscoveryDisposition::Scan {
                         object_id: shared.alloc_object_id(),
                         resume_giant: None,
+                        resume_source: None,
                     };
                 }
                 return DiscoveryDisposition::SkipPreScan;
@@ -280,7 +283,15 @@ fn classify_discovered_object(
         {
             return DiscoveryDisposition::Scan {
                 object_id: cp.object_id,
-                resume_giant: Some(cp.clone()),
+                resume_giant: Some(Box::new(cp.clone())),
+                resume_source: None,
+            };
+        }
+        if let Some(cp) = rs.source_checkpoints.get(&object.uri) {
+            return DiscoveryDisposition::Scan {
+                object_id: cp.object_id,
+                resume_giant: None,
+                resume_source: Some(Box::new(cp.clone())),
             };
         }
     }
@@ -294,6 +305,7 @@ fn classify_discovered_object(
     DiscoveryDisposition::Scan {
         object_id: shared.alloc_object_id(),
         resume_giant: None,
+        resume_source: None,
     }
 }
 
@@ -335,13 +347,14 @@ fn discovery_error_task(
 
 fn run_sync_task(
     task: CpuTask,
+    source: &dyn DataSource,
     shared: &PipelineShared<'_>,
     scratch: &mut DetectionScratch,
     writer: &mut dyn WorkerResultWriter,
     objects_processed: &mut u64,
     findings_emitted: &mut u64,
 ) -> bool {
-    match process_cpu_task(task, shared, scratch, writer) {
+    match process_cpu_task(task, source, shared, scratch, writer) {
         Ok((objs, sent_count)) => {
             *objects_processed = objects_processed.saturating_add(objs);
             *findings_emitted = findings_emitted.saturating_add(sent_count);
@@ -388,6 +401,7 @@ fn handle_sync_discovery_event(
             let task = discovery_error_task(uri, source_id, bytes, error_kind, message, shared);
             run_sync_task(
                 task,
+                source,
                 shared,
                 scratch,
                 writer,
@@ -397,29 +411,40 @@ fn handle_sync_discovery_event(
         }
         DiscoveryEvent::Object(object) => {
             shared.telemetry.record_discovered(object.total_bytes);
-            let (object_id, resume_giant) = match classify_discovered_object(&object, shared) {
-                DiscoveryDisposition::SkipPreScan => {
-                    shared.telemetry.record_skipped_pre_scan(object.total_bytes);
-                    return true;
-                }
-                DiscoveryDisposition::Scan {
-                    object_id,
-                    resume_giant,
-                } => (object_id, resume_giant),
-            };
-            shared.telemetry.record_selected(object.total_bytes);
-            let task =
-                match prepare_object(object_id, object, resume_giant, source, shared, false, 0) {
-                    Ok(Some(PreparedTaskBatch::Single(task))) => *task,
-                    Ok(Some(PreparedTaskBatch::Striped { .. })) => unreachable!(),
-                    Ok(None) => return false,
-                    Err(err) => {
-                        shared.record_fatal_error(err);
-                        return false;
+            let (object_id, resume_giant, resume_source) =
+                match classify_discovered_object(&object, shared) {
+                    DiscoveryDisposition::SkipPreScan => {
+                        shared.telemetry.record_skipped_pre_scan(object.total_bytes);
+                        return true;
                     }
+                    DiscoveryDisposition::Scan {
+                        object_id,
+                        resume_giant,
+                        resume_source,
+                    } => (object_id, resume_giant, resume_source),
                 };
+            shared.telemetry.record_selected(object.total_bytes);
+            let task = match prepare_object(
+                object_id,
+                object,
+                resume_giant.map(|cp| *cp),
+                resume_source.map(|cp| *cp),
+                source,
+                shared,
+                false,
+                0,
+            ) {
+                Ok(Some(PreparedTaskBatch::Single(task))) => *task,
+                Ok(Some(PreparedTaskBatch::Striped { .. })) => unreachable!(),
+                Ok(None) => return false,
+                Err(err) => {
+                    shared.record_fatal_error(err);
+                    return false;
+                }
+            };
             run_sync_task(
                 task,
+                source,
                 shared,
                 scratch,
                 writer,
@@ -536,23 +561,26 @@ fn dispatch_multithreaded_discovery(
         }
         DiscoveryEvent::Object(object) => {
             shared.telemetry.record_discovered(object.total_bytes);
-            let (object_id, resume_giant) = match classify_discovered_object(&object, shared) {
-                DiscoveryDisposition::SkipPreScan => {
-                    shared.telemetry.record_skipped_pre_scan(object.total_bytes);
-                    return true;
-                }
-                DiscoveryDisposition::Scan {
-                    object_id,
-                    resume_giant,
-                } => (object_id, resume_giant),
-            };
+            let (object_id, resume_giant, resume_source) =
+                match classify_discovered_object(&object, shared) {
+                    DiscoveryDisposition::SkipPreScan => {
+                        shared.telemetry.record_skipped_pre_scan(object.total_bytes);
+                        return true;
+                    }
+                    DiscoveryDisposition::Scan {
+                        object_id,
+                        resume_giant,
+                        resume_source,
+                    } => (object_id, resume_giant, resume_source),
+                };
             shared.telemetry.record_selected(object.total_bytes);
             send_with_stop(
                 disc_tx,
                 DiscoveredItem::Object {
                     object_id,
                     object: Box::new(object),
-                    resume_giant,
+                    resume_giant: resume_giant.map(|cp| *cp),
+                    resume_source,
                 },
                 shared,
             )
@@ -579,7 +607,8 @@ fn run_multithreaded(
         let mut cpu_handles = Vec::with_capacity(cpu_threads);
         for tid in 0..cpu_threads {
             let rx = cpu_rx.clone();
-            cpu_handles.push(scope.spawn(move || cpu_worker_loop(tid, rx, shared, cpu_threads)));
+            cpu_handles
+                .push(scope.spawn(move || cpu_worker_loop(tid, rx, source, shared, cpu_threads)));
         }
         drop(cpu_rx);
 

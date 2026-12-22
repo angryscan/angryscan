@@ -365,6 +365,7 @@ pub(crate) fn rebuild_all_runs_from_runtime(
 }
 
 /// Recovers or preserves `runs/` for `prev_epoch` during `open_for_resume`.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn recover_runs_for_previous_epoch(
     prev_epoch: u32,
     runs_dir: &Path,
@@ -466,6 +467,31 @@ pub(crate) fn recover_runs_for_previous_epoch(
                 }
             }
             _ => {}
+        }
+    }
+
+    for entry in runtime.source_checkpoints.values() {
+        if entry.occ_refs.is_empty() {
+            continue;
+        }
+        let prev_refs: Vec<_> = entry
+            .occ_refs
+            .iter()
+            .copied()
+            .filter(|r| r.epoch == prev_epoch)
+            .collect();
+        if prev_refs.is_empty() {
+            continue;
+        }
+        let valid_gen = runtime.discard_generation(entry.checkpoint.object_id);
+        let findings = occ_reader.read_object_findings(entry.checkpoint.object_id, &prev_refs)?;
+        for f in &findings {
+            let delta = insert_accum(&mut partitions, f, valid_gen);
+            approx_bytes = approx_bytes.saturating_add(delta);
+        }
+        if approx_bytes >= RECOVERY_SPILL_THRESHOLD_BYTES {
+            flush_recovery_partitions(runs_dir, prev_epoch, &mut partitions, &mut spill_seq)?;
+            approx_bytes = 0;
         }
     }
 

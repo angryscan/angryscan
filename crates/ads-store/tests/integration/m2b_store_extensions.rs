@@ -770,18 +770,25 @@ fn source_checkpoint_persists_in_wal_and_restores_across_resume() {
         source_uri: String::from("s3://bucket/a"),
         epoch: 0,
         cursor: String::from("cursor-1"),
+        ..SourceCheckpoint::default()
     };
     let cp1_updated = SourceCheckpoint {
         object_id: 12,
         source_uri: String::from("s3://bucket/a"),
         epoch: 0,
         cursor: String::from("cursor-2"),
+        scanned_bytes: 4096,
+        row_count: 100,
+        occurrence_count: 3,
+        detector_ids: vec![DetectorId(0)],
+        max_severity: Some(Severity::High),
     };
     let cp2 = SourceCheckpoint {
         object_id: 11,
         source_uri: String::from("pg://db/users"),
         epoch: 0,
         cursor: String::from("lsn-999"),
+        ..SourceCheckpoint::default()
     };
 
     store.record_source_checkpoint(&cp1).expect("record cp1");
@@ -820,7 +827,15 @@ fn source_checkpoint_persists_in_wal_and_restores_across_resume() {
             source_uri,
             epoch: 0,
             cursor,
-        } if source_uri == "s3://bucket/a" && cursor == "cursor-2"
+            scanned_bytes: 4096,
+            row_count: 100,
+            occurrence_count: 3,
+            detector_ids,
+            max_severity: Some(Severity::High),
+            occ_refs: _,
+        } if source_uri == "s3://bucket/a"
+            && cursor == "cursor-2"
+            && detector_ids == &[DetectorId(0)]
     )));
     drop(store);
 
@@ -1023,6 +1038,7 @@ fn record_and_verify_checkpoints(
                 source_uri: String::from(source_uri),
                 epoch: 0,
                 cursor: String::from(cursor),
+                ..SourceCheckpoint::default()
             })
             .expect("record source checkpoint");
     }
@@ -1486,4 +1502,256 @@ fn report_hybrid_gave_up_zero_skips_wal_and_nonzero_persists_through_replay_and_
     fs::remove_file(&manifest_path).expect("remove manifest");
     let ro_replay = ScanStore::open_readonly(&scan_dir).expect("open_readonly replay");
     assert_eq!(ro_replay.scan_summary().hybrid_gave_up_count, 16);
+}
+
+#[test]
+fn source_checkpoint_records_occ_refs_and_cleans_up_on_commit_and_discard_including_lazy_readonly()
+{
+    let tmp = TempDir::new().expect("tempdir");
+    let store = ScanStore::create(tmp.path(), make_config(false, Vec::new()), make_governor())
+        .expect("create store");
+    let scan_dir = store.scan_dir().to_path_buf();
+
+    // Emit staged findings for object 10 and object 20 without committing ObjectCheckpoint yet.
+    {
+        let mut w = store.open_worker_writer(0).expect("open worker");
+        w.emit_batch(FindingBatch::new(
+            vec![make_finding(10, 1, 100), make_finding(20, 2, 200)],
+            Vec::new(),
+            Vec::new(),
+        ))
+        .expect("emit staged");
+        w.flush().expect("flush staged");
+    }
+
+    let cp10 = SourceCheckpoint {
+        object_id: 10,
+        source_uri: String::from("pg://db/table_commit"),
+        epoch: 0,
+        cursor: String::from("row:50"),
+        scanned_bytes: 2048,
+        row_count: 50,
+        occurrence_count: 1,
+        detector_ids: vec![DetectorId(0)],
+        max_severity: Some(Severity::High),
+    };
+    let cp20 = SourceCheckpoint {
+        object_id: 20,
+        source_uri: String::from("pg://db/table_discard"),
+        epoch: 0,
+        cursor: String::from("row:25"),
+        scanned_bytes: 1024,
+        row_count: 25,
+        occurrence_count: 1,
+        detector_ids: vec![DetectorId(0)],
+        max_severity: Some(Severity::High),
+    };
+    store.record_source_checkpoint(&cp10).expect("cp10");
+    store.record_source_checkpoint(&cp20).expect("cp20");
+
+    // Verify WAL contains occ_refs and partial counters for cp10.
+    let wal_records = store.wal_records().expect("wal_records");
+    assert!(wal_records.iter().any(|r| matches!(
+        r,
+        WalRecord::SourceCheckpoint {
+            object_id: 10,
+            scanned_bytes: 2048,
+            row_count: 50,
+            occurrence_count: 1,
+            occ_refs,
+            ..
+        } if !occ_refs.is_empty()
+    )));
+
+    // Commit object 10 -> must remove cp10 from source_checkpoints.
+    {
+        let mut w = store.open_worker_writer(0).expect("open worker");
+        let s10 = make_affected_summary(10, "pg://db/table_commit", 2048, "pg", "pg");
+        w.emit_batch(FindingBatch::new(Vec::new(), vec![s10], Vec::new()))
+            .expect("commit 10");
+        w.flush().expect("flush 10");
+    }
+    let live_after_commit = store.export_resume_state();
+    assert!(
+        !live_after_commit
+            .source_checkpoints
+            .contains_key("pg://db/table_commit")
+    );
+    assert!(
+        live_after_commit
+            .source_checkpoints
+            .contains_key("pg://db/table_discard")
+    );
+
+    // Discard object 20 -> must remove cp20 from source_checkpoints.
+    store.discard_staged_object(20).expect("discard 20");
+    let live_after_discard = store.export_resume_state();
+    assert!(live_after_discard.source_checkpoints.is_empty());
+
+    // Pause so index/manifest.json is persisted (enabling lazy_readonly path).
+    store
+        .record_state_transition(ScanLifecycleState::Paused { epoch: 0 })
+        .expect("pause");
+    drop(store);
+
+    // Verify lazy_readonly (`export_lazy_resume_state`) also cleared both cp10 and cp20.
+    let ro_lazy = ScanStore::open_readonly(&scan_dir).expect("open_readonly lazy");
+    assert!(ro_lazy.loaded_index_from_disk());
+    let lazy_rs = ro_lazy.export_resume_state();
+    assert!(
+        lazy_rs.source_checkpoints.is_empty(),
+        "lazy resume state must clear source_checkpoints on ObjectCheckpoint and ObjectDiscarded"
+    );
+    drop(ro_lazy);
+
+    // Verify full WAL replay path (via open_for_resume) also cleared both cp10 and cp20.
+    let resumed = ScanStore::open_for_resume(&scan_dir, make_governor()).expect("open_for_resume");
+    assert!(resumed.export_resume_state().source_checkpoints.is_empty());
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn source_checkpoint_crash_recovers_runs_under_discard_gen_and_recounts_distinct_across_epochs() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = ScanStore::create(tmp.path(), make_config(false, Vec::new()), make_governor())
+        .expect("create store");
+    let scan_dir = store.scan_dir().to_path_buf();
+
+    // Epoch 0: object 5 emits values {tag=1, tag=2}, object 6 emits {tag=99} (will be discarded in ep1).
+    {
+        let mut w = store.open_worker_writer(0).expect("open w0");
+        w.emit_batch(FindingBatch::new(
+            vec![
+                make_finding(5, 1, 1),
+                make_finding(5, 1, 2),
+                make_finding(6, 2, 99),
+            ],
+            Vec::new(),
+            Vec::new(),
+        ))
+        .expect("emit ep0");
+        w.flush().expect("flush ep0");
+    }
+    store
+        .record_source_checkpoint(&SourceCheckpoint {
+            object_id: 5,
+            source_uri: String::from("pg://db/orders"),
+            epoch: 0,
+            cursor: String::from("id:100"),
+            scanned_bytes: 500,
+            row_count: 100,
+            occurrence_count: 2,
+            detector_ids: vec![DetectorId(0)],
+            max_severity: Some(Severity::High),
+        })
+        .expect("cp5");
+    store
+        .record_source_checkpoint(&SourceCheckpoint {
+            object_id: 6,
+            source_uri: String::from("pg://db/will_discard"),
+            epoch: 0,
+            cursor: String::from("id:10"),
+            scanned_bytes: 100,
+            row_count: 10,
+            occurrence_count: 1,
+            detector_ids: vec![DetectorId(0)],
+            max_severity: Some(Severity::High),
+        })
+        .expect("cp6");
+
+    // Simulate crash (!cleanly_paused): drop store WITHOUT Paused transition, and wipe runs/
+    // to prove `recover_runs_for_previous_epoch` reconstructs runs from surviving SourceCheckpoint occ_refs.
+    drop(store);
+    let runs_dir = scan_dir.join("runs");
+    for entry in fs::read_dir(&runs_dir).expect("read runs") {
+        let p = entry.expect("entry").path();
+        if p.is_file() {
+            fs::remove_file(p).expect("remove run");
+        }
+    }
+
+    // Resume in Epoch 1.
+    let ep1 = ScanStore::open_for_resume(&scan_dir, make_governor()).expect("open_for_resume");
+    assert_eq!(ep1.epoch(), 1);
+    let rs = ep1.export_resume_state();
+    assert_eq!(
+        rs.source_checkpoints
+            .get("pg://db/orders")
+            .map(|c| c.cursor.as_str()),
+        Some("id:100")
+    );
+    assert!(
+        !ep1.object_occ_refs(5).is_empty(),
+        "finalize_wal_replay must restore staged_occ_refs for surviving SourceCheckpoint"
+    );
+
+    // Discard object 6 in Epoch 1 (e.g. CursorInvalid) and re-emit with tag=100 only.
+    ep1.discard_staged_object(6).expect("discard 6");
+
+    // Epoch 1: object 5 emits overlapping tag=2 and new tag=3.
+    // Intentionally pass a stale/partial distinct_value_count=2 in ObjectScanSummary;
+    // `worker.rs` two-phase recount must overwrite it to exact 3 ({tag=1, tag=2, tag=3})!
+    {
+        let mut w = ep1.open_worker_writer(0).expect("open w0 ep1");
+        let mut s5 = ObjectScanSummary::new(5, "pg://db/orders", ObjectStatus::Affected);
+        s5.total_bytes = 1000;
+        s5.scanned_bytes = 1000;
+        s5.occurrence_count = 4;
+        s5.distinct_value_count = 2; // intentionally wrong partial count from ep1 only
+        s5.detector_ids = vec![DetectorId(0)];
+        s5.max_severity = Some(Severity::High);
+
+        let mut s6 = ObjectScanSummary::new(6, "pg://db/will_discard", ObjectStatus::Affected);
+        s6.total_bytes = 200;
+        s6.scanned_bytes = 200;
+        s6.occurrence_count = 1;
+        s6.distinct_value_count = 1;
+        s6.detector_ids = vec![DetectorId(0)];
+        s6.max_severity = Some(Severity::High);
+
+        w.emit_batch(FindingBatch::new(
+            vec![
+                make_finding(5, 1, 2),
+                make_finding(5, 1, 3),
+                make_finding(6, 2, 100),
+            ],
+            vec![s5, s6],
+            Vec::new(),
+        ))
+        .expect("emit ep1");
+        w.flush().expect("flush ep1");
+    }
+
+    ep1.finalize().expect("finalize");
+
+    // Verify exact distinct_value_count on ObjectScanSummary for resumed object 5.
+    let summary5 = ep1.object_summary(5).expect("summary 5");
+    assert_eq!(
+        summary5.distinct_value_count, 3,
+        "two-phase recount must deduplicate overlapping values across epochs"
+    );
+
+    // Verify all 4 findings for object 5 are readable across epochs 0 and 1.
+    let findings5 = ep1.read_object_findings(5).expect("read findings 5");
+    assert_eq!(findings5.len(), 4);
+
+    // Verify distinct index has {tag=1 (count 1), tag=2 (count 2), tag=3 (count 1)} for obj 5,
+    // and ONLY {tag=100 (count 1)} for obj 6 (discarded tag=99 from ep0 must NOT appear!).
+    let all_distinct = ep1.iter_distinct_values().expect("iter distinct");
+    assert_eq!(all_distinct.len(), 4, "distinct entries: {all_distinct:?}");
+    let find_val = |part: u8, tag: u32| -> Option<&StoredDistinctValue> {
+        let mut h = [0u8; 32];
+        h[0] = part;
+        h[1..5].copy_from_slice(&tag.to_le_bytes());
+        all_distinct.iter().find(|v| v.value_hmac == Hmac256(h))
+    };
+    assert_eq!(find_val(1, 1).map(|v| v.total_count), Some(1));
+    assert_eq!(find_val(1, 2).map(|v| v.total_count), Some(2));
+    assert_eq!(find_val(1, 3).map(|v| v.total_count), Some(1));
+    assert_eq!(
+        find_val(2, 99),
+        None,
+        "discarded epoch-0 finding must be excluded by discard_generation"
+    );
+    assert_eq!(find_val(2, 100).map(|v| v.total_count), Some(1));
 }

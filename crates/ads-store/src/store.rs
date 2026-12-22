@@ -40,8 +40,8 @@ use crate::occ::{
     build_encoder_dictionary,
 };
 use crate::state::{
-    PendingGiantEntry, RuntimeState, ScanLockGuard, StoreInner, build_scan_summary_from_runtime,
-    collect_object_counts, merge_plugin_fault,
+    PendingGiantEntry, RuntimeState, ScanLockGuard, SourceCheckpointEntry, StoreInner,
+    build_scan_summary_from_runtime, collect_object_counts, merge_plugin_fault,
 };
 use crate::wal::{
     RemediationEvent, WalRecord, WalWriter, read_wal_record_at, read_wal_record_from_file,
@@ -117,6 +117,7 @@ fn export_lazy_resume_state(wal_path: &Path, wal_valid_len: u64, meta: &ScanMeta
             WalRecord::ObjectCheckpoint { summary, .. } => {
                 committed_giant.remove(&summary.uri);
                 pending_giant.remove(&summary.uri);
+                source_checkpoints.remove(&summary.uri);
                 next_object_id = next_object_id.max(summary.object_id.saturating_add(1));
                 if summary.status.is_indexed() {
                     indexed_object_ids.insert(summary.object_id);
@@ -151,11 +152,20 @@ fn export_lazy_resume_state(wal_path: &Path, wal_valid_len: u64, meta: &ScanMeta
                 pending_giant.clear();
                 current_epoch = new_epoch;
             }
+            WalRecord::ObjectDiscarded { object_id, .. } => {
+                source_checkpoints.retain(|_, cp| cp.object_id != object_id);
+            }
             WalRecord::SourceCheckpoint {
                 object_id,
                 source_uri,
                 epoch,
                 cursor,
+                scanned_bytes,
+                row_count,
+                occurrence_count,
+                detector_ids,
+                max_severity,
+                ..
             } => {
                 next_object_id = next_object_id.max(object_id.saturating_add(1));
                 source_checkpoints.insert(
@@ -165,6 +175,11 @@ fn export_lazy_resume_state(wal_path: &Path, wal_valid_len: u64, meta: &ScanMeta
                         source_uri,
                         epoch,
                         cursor,
+                        scanned_bytes,
+                        row_count,
+                        occurrence_count,
+                        detector_ids,
+                        max_severity,
                     },
                 );
             }
@@ -172,7 +187,6 @@ fn export_lazy_resume_state(wal_path: &Path, wal_valid_len: u64, meta: &ScanMeta
             | WalRecord::PluginFault { .. }
             | WalRecord::StateTransition { .. }
             | WalRecord::RemediationEvent { .. }
-            | WalRecord::ObjectDiscarded { .. }
             | WalRecord::EngineMetrics { .. } => {}
         }
         Ok(())
@@ -376,6 +390,7 @@ impl ScanStore {
                 distinct_dir,
                 index_dir,
                 wal_path,
+                epoch: 0,
                 readonly: false,
                 lazy_readonly: false,
                 loaded_index_from_disk: false,
@@ -469,6 +484,7 @@ impl ScanStore {
             1,
         ));
 
+        let meta_epoch = meta.epoch;
         Ok(Self {
             inner: Arc::new(StoreInner {
                 scan_dir,
@@ -477,6 +493,7 @@ impl ScanStore {
                 distinct_dir,
                 index_dir,
                 wal_path,
+                epoch: meta_epoch,
                 readonly: true,
                 lazy_readonly,
                 loaded_index_from_disk,
@@ -601,6 +618,7 @@ impl ScanStore {
                 distinct_dir,
                 index_dir,
                 wal_path,
+                epoch: new_epoch,
                 readonly: false,
                 lazy_readonly: false,
                 loaded_index_from_disk,
@@ -650,11 +668,7 @@ impl ScanStore {
     /// Returns the current store epoch.
     #[must_use]
     pub fn epoch(&self) -> u32 {
-        self.inner
-            .meta
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .epoch
+        self.inner.epoch
     }
 
     /// Returns the shared [`TelemetryTracker`].
@@ -1569,20 +1583,35 @@ impl ResultSink for ScanStore {
             .runtime
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let occ_refs = runtime
+            .staged_occ_refs
+            .get(&checkpoint.object_id)
+            .cloned()
+            .unwrap_or_default();
         let mut wal = wal_mutex.lock().unwrap_or_else(PoisonError::into_inner);
         wal.append(&WalRecord::SourceCheckpoint {
             object_id: checkpoint.object_id,
             source_uri: checkpoint.source_uri.clone(),
             epoch: checkpoint.epoch,
             cursor: checkpoint.cursor.clone(),
+            scanned_bytes: checkpoint.scanned_bytes,
+            row_count: checkpoint.row_count,
+            occurrence_count: checkpoint.occurrence_count,
+            detector_ids: checkpoint.detector_ids.clone(),
+            max_severity: checkpoint.max_severity,
+            occ_refs: occ_refs.clone(),
         })?;
         wal.sync()?;
         runtime.next_object_id = runtime
             .next_object_id
             .max(checkpoint.object_id.saturating_add(1));
-        runtime
-            .source_checkpoints
-            .insert(checkpoint.source_uri.clone(), checkpoint);
+        runtime.source_checkpoints.insert(
+            checkpoint.source_uri.clone(),
+            SourceCheckpointEntry {
+                checkpoint,
+                occ_refs,
+            },
+        );
         Ok(())
     }
 
@@ -1600,6 +1629,9 @@ impl ResultSink for ScanStore {
             generation: next_gen,
         })?;
         runtime.staged_occ_refs.remove(&object_id);
+        runtime
+            .source_checkpoints
+            .retain(|_, entry| entry.checkpoint.object_id != object_id);
         runtime.discard_generations.insert(object_id, next_gen);
         self.inner.discard_seq.fetch_add(1, Ordering::AcqRel);
         Ok(())

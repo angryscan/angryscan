@@ -40,6 +40,12 @@ pub(crate) struct CommittedGiantEntry {
     pub(crate) wal_offset: u64,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct SourceCheckpointEntry {
+    pub(crate) checkpoint: SourceCheckpoint,
+    pub(crate) occ_refs: Vec<OccFrameRef>,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct RuntimeState {
     pub(crate) completed_objects: BTreeMap<u64, ObjectScanSummary>,
@@ -49,7 +55,7 @@ pub(crate) struct RuntimeState {
     pub(crate) clean_counts: CountBytes,
     pub(crate) committed_giant: BTreeMap<String, CommittedGiantEntry>,
     pub(crate) pending_giant: BTreeMap<String, PendingGiantEntry>,
-    pub(crate) source_checkpoints: BTreeMap<String, SourceCheckpoint>,
+    pub(crate) source_checkpoints: BTreeMap<String, SourceCheckpointEntry>,
     pub(crate) staged_occ_refs: HashMap<u64, Vec<OccFrameRef>>,
     pub(crate) discard_generations: HashMap<u64, u64>,
     pub(crate) committed_generations: HashMap<u64, u64>,
@@ -66,6 +72,7 @@ pub(crate) struct RuntimeState {
 }
 
 impl RuntimeState {
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn apply_wal_record_at(
         &mut self,
         record: WalRecord,
@@ -139,21 +146,37 @@ impl RuntimeState {
             } => {
                 let entry = self.discard_generations.entry(object_id).or_insert(0);
                 *entry = (*entry).max(generation);
+                self.source_checkpoints
+                    .retain(|_, cp_entry| cp_entry.checkpoint.object_id != object_id);
             }
             WalRecord::SourceCheckpoint {
                 object_id,
                 source_uri,
                 epoch,
                 cursor,
+                scanned_bytes,
+                row_count,
+                occurrence_count,
+                detector_ids,
+                max_severity,
+                occ_refs,
             } => {
                 self.next_object_id = self.next_object_id.max(object_id.saturating_add(1));
                 self.source_checkpoints.insert(
                     source_uri.clone(),
-                    SourceCheckpoint {
-                        object_id,
-                        source_uri,
-                        epoch,
-                        cursor,
+                    SourceCheckpointEntry {
+                        checkpoint: SourceCheckpoint {
+                            object_id,
+                            source_uri,
+                            epoch,
+                            cursor,
+                            scanned_bytes,
+                            row_count,
+                            occurrence_count,
+                            detector_ids,
+                            max_severity,
+                        },
+                        occ_refs,
                     },
                 );
             }
@@ -176,6 +199,7 @@ impl RuntimeState {
         self.staged_occ_refs.remove(&summary.object_id);
         self.committed_giant.remove(&summary.uri);
         self.pending_giant.remove(&summary.uri);
+        self.source_checkpoints.remove(&summary.uri);
         self.next_object_id = self.next_object_id.max(summary.object_id.saturating_add(1));
         self.object_checkpoint_count = self.object_checkpoint_count.saturating_add(1);
         if summary.status.is_indexed() {
@@ -207,6 +231,17 @@ impl RuntimeState {
                 .max(entry.checkpoint.object_id.saturating_add(1));
             self.staged_occ_refs
                 .insert(entry.checkpoint.object_id, entry.occ_refs.clone());
+        }
+
+        for entry in self.source_checkpoints.values() {
+            self.next_object_id = self
+                .next_object_id
+                .max(entry.checkpoint.object_id.saturating_add(1));
+            if !entry.occ_refs.is_empty() {
+                self.staged_occ_refs
+                    .entry(entry.checkpoint.object_id)
+                    .or_insert_with(|| entry.occ_refs.clone());
+            }
         }
     }
 
@@ -296,6 +331,7 @@ impl RuntimeState {
         self.staged_occ_refs.remove(&summary.object_id);
         self.committed_giant.remove(&summary.uri);
         self.pending_giant.remove(&summary.uri);
+        self.source_checkpoints.remove(&summary.uri);
         self.next_object_id = self.next_object_id.max(summary.object_id.saturating_add(1));
         self.object_checkpoint_count = self.object_checkpoint_count.saturating_add(1);
 
@@ -355,12 +391,18 @@ impl RuntimeState {
             next_object_id = next_object_id.max(entry.checkpoint.object_id.saturating_add(1));
         }
 
+        let mut source_checkpoints = BTreeMap::new();
+        for (uri, entry) in &self.source_checkpoints {
+            source_checkpoints.insert(uri.clone(), entry.checkpoint.clone());
+            next_object_id = next_object_id.max(entry.checkpoint.object_id.saturating_add(1));
+        }
+
         ResumeState {
             epoch: meta.epoch,
             plan_fingerprint: meta.plan_fingerprint,
             completed_uris,
             giant_checkpoints,
-            source_checkpoints: self.source_checkpoints.clone(),
+            source_checkpoints,
             next_object_id,
         }
     }
@@ -586,6 +628,7 @@ pub(crate) struct StoreInner {
     pub(crate) distinct_dir: PathBuf,
     pub(crate) index_dir: PathBuf,
     pub(crate) wal_path: PathBuf,
+    pub(crate) epoch: u32,
     pub(crate) readonly: bool,
     pub(crate) lazy_readonly: bool,
     pub(crate) loaded_index_from_disk: bool,
