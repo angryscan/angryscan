@@ -4,9 +4,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
-use ads_flow::source::OpenObjectOptions;
 use ads_flow::{
-    DataSource, DataSourceError, DiscoveredObject, DiscoveryEvent, OpenedObject, RandomAccessSource,
+    DataSource, DataSourceError, DiscoveredObject, DiscoveryEvent, OpenObjectOptions, OpenedObject,
+    RandomAccessSource,
 };
 use ads_mem::{MemoryGovernor, MemoryProfile};
 use ads_plugin::{
@@ -886,4 +886,681 @@ fn open_with_options_falls_back_from_random_access_to_sequential() {
     let mut buf = Vec::new();
     seq.read_to_end(&mut buf).expect("read");
     assert_eq!(buf, b"ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+}
+
+#[test]
+fn write_reader_cb_zeroes_buf_and_out_read_and_returns_ads_err_io() {
+    struct FailingReader;
+    impl Read for FailingReader {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("disk boom"))
+        }
+    }
+
+    struct OverflowingReader;
+    impl Read for OverflowingReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            Ok(buf.len() + 1)
+        }
+    }
+
+    struct AssertZeroedReader;
+    impl Read for AssertZeroedReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            assert!(
+                buf.iter().all(|&b| b == 0),
+                "write_reader_read_cb must zero-initialize out_buf before creating &mut [u8]"
+            );
+            Ok(0)
+        }
+    }
+
+    let adapter = PluginConnectorAdapter::new("mock", load_full_connector("{}"));
+
+    // 1. Failing reader -> C receives ADS_ERR_IO (11) with *out_read == 0
+    let mut failing = FailingReader;
+    let req_err = ConnectorWriteRequest {
+        opaque_key: String::from("check_read_io_err"),
+        total_bytes: 16,
+        ..ConnectorWriteRequest::default()
+    };
+    let err = adapter
+        .write_object(&req_err, &mut failing, None)
+        .expect_err("failing reader must fail");
+    assert!(
+        matches!(&err, ConnectorOpError::Io(msg) if msg.contains("disk boom")),
+        "expected Io(disk boom), got {err:?}"
+    );
+
+    // 2. Reader returning n > max_bytes -> C receives ADS_ERR_IO (11) with *out_read == 0
+    let mut overflowing = OverflowingReader;
+    let err2 = adapter
+        .write_object(&req_err, &mut overflowing, None)
+        .expect_err("n > max_bytes must fail");
+    assert!(
+        matches!(&err2, ConnectorOpError::Io(msg) if msg.contains("max_bytes")),
+        "expected Io(max_bytes), got {err2:?}"
+    );
+
+    // 3. Uninitialized (0xCC-filled) C buffer is zeroed before Read::read observes it
+    let mut assert_zeroed = AssertZeroedReader;
+    let req_zero = ConnectorWriteRequest {
+        opaque_key: String::from("check_read_buf_zeroed"),
+        total_bytes: 0,
+        ..ConnectorWriteRequest::default()
+    };
+    adapter
+        .write_object(&req_zero, &mut assert_zeroed, None)
+        .expect("zero-initialized buffer check must pass");
+}
+
+#[test]
+fn discover_rejects_truncated_object_struct_size() {
+    let backend = load_full_connector(r#"{"scenario":"truncated_discover_obj"}"#);
+    let err = backend
+        .discover(&ConnectorDiscoverContext::default(), &|| false, &mut |_| {
+            true
+        })
+        .expect_err("truncated AdsDiscoveredObjectV1 must be rejected");
+    assert!(
+        matches!(err, ConnectorOpError::InvalidArgument(_)),
+        "expected InvalidArgument, got {err:?}"
+    );
+}
+
+#[test]
+fn write_object_preserves_some_empty_etag_and_handles_utf8_truncated_tail() {
+    let adapter = PluginConnectorAdapter::new("mock", load_full_connector("{}"));
+
+    // F4: Some("") passes non-NULL pointer with len == 0; None passes NULL with len == 0
+    let mut c1 = Cursor::new(Vec::new());
+    let empty_etag_req = ConnectorWriteRequest {
+        opaque_key: String::from("check_empty_etag"),
+        total_bytes: 0,
+        expected_etag: Some(String::new()),
+        ..ConnectorWriteRequest::default()
+    };
+    let r1 = adapter
+        .write_object(&empty_etag_req, &mut c1, None)
+        .expect("Some(\"\") must pass non-NULL pointer");
+    assert_eq!(r1.new_etag.as_deref(), Some("empty-etag-ok"));
+
+    let mut c2 = Cursor::new(Vec::new());
+    let none_etag_req = ConnectorWriteRequest {
+        opaque_key: String::from("check_none_etag"),
+        total_bytes: 0,
+        expected_etag: None,
+        ..ConnectorWriteRequest::default()
+    };
+    let r2 = adapter
+        .write_object(&none_etag_req, &mut c2, None)
+        .expect("None must pass NULL pointer");
+    assert_eq!(r2.new_etag.as_deref(), Some("none-etag-ok"));
+
+    // F3: Truncated UTF-8 tail at end drops incomplete trailing bytes instead of failing post-commit
+    let mut c3 = Cursor::new(b"ok".to_vec());
+    let utf8_trunc_req = ConnectorWriteRequest {
+        opaque_key: String::from("truncate_etag_utf8"),
+        total_bytes: 2,
+        ..ConnectorWriteRequest::default()
+    };
+    let r3 = adapter
+        .write_object(&utf8_trunc_req, &mut c3, None)
+        .expect("truncated UTF-8 tail must trim incomplete trailing codepoint");
+    assert!(r3.new_etag_truncated);
+    assert_eq!(r3.new_etag.as_deref(), Some("etag-"));
+
+    // F3: Invalid UTF-8 byte in the middle is still rejected
+    let mut c4 = Cursor::new(b"ok".to_vec());
+    let invalid_mid_req = ConnectorWriteRequest {
+        opaque_key: String::from("invalid_etag_mid"),
+        total_bytes: 2,
+        ..ConnectorWriteRequest::default()
+    };
+    let err = adapter
+        .write_object(&invalid_mid_req, &mut c4, None)
+        .expect_err("invalid byte in middle of new_etag must fail");
+    assert!(
+        matches!(err, ConnectorOpError::InvalidArgument(_)),
+        "expected InvalidArgument, got {err:?}"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn file_object_connector_without_fetch_locator_slice_resolves_file_byte_range_and_supports() {
+    use ads_mask::MaskConfig;
+    use ads_reveal::{
+        InMemoryDetectorCatalog, LedgerMasterKey, ResolveLocatorRequest, ResolveOutcome,
+        SpanVerifyStatus, UserSigBoundary, UserSignatureSpec, resolve_with_source_provider,
+    };
+    use ads_types::NORMALIZER_VERSION_V1;
+    use std::path::Path;
+
+    struct RaFileHandle {
+        data: Vec<u8>,
+        max_chunk: usize,
+    }
+    impl ConnectorRuntimeHandle for RaFileHandle {
+        fn get_object_meta(&mut self) -> Result<ConnectorObjectMeta, ConnectorOpError> {
+            Ok(ConnectorObjectMeta {
+                total_len: Some(self.data.len() as u64),
+                mtime_ns: None,
+                supports_random_access: true,
+                etag_or_inode: None,
+                content_type: Some(String::from("text/plain")),
+            })
+        }
+        fn read_bytes(&mut self, _buf: &mut [u8]) -> Result<usize, ConnectorOpError> {
+            Ok(0)
+        }
+        fn read_bytes_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, ConnectorOpError> {
+            let off = usize::try_from(offset).unwrap_or(self.data.len());
+            if off >= self.data.len() {
+                return Ok(0);
+            }
+            let rem = &self.data[off..];
+            let n = rem.len().min(buf.len()).min(self.max_chunk);
+            buf[..n].copy_from_slice(&rem[..n]);
+            Ok(n)
+        }
+        fn next_row_batch(&mut self) -> Result<Option<ConnectorRecordBatch>, ConnectorOpError> {
+            Ok(None)
+        }
+    }
+
+    struct FileObjectBackend {
+        caps: ConnectorCapabilities,
+        data: Vec<u8>,
+        max_chunk: usize,
+    }
+    impl ConnectorRuntimeBackend for FileObjectBackend {
+        fn capabilities(&self) -> &ConnectorCapabilities {
+            &self.caps
+        }
+        fn test_connection(
+            &self,
+            _cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
+        ) -> Result<String, ConnectorOpError> {
+            Ok(String::from("ok"))
+        }
+        fn discover(
+            &self,
+            _ctx: &ConnectorDiscoverContext,
+            _cancel: &dyn Fn() -> bool,
+            _emit: &mut dyn FnMut(DiscoveryEvent) -> bool,
+        ) -> Result<(), ConnectorOpError> {
+            Ok(())
+        }
+        fn open_object(
+            &self,
+            _opaque_key: &str,
+            _opts: &ConnectorOpenOptions,
+        ) -> Result<Box<dyn ConnectorRuntimeHandle>, ConnectorOpError> {
+            Ok(Box::new(RaFileHandle {
+                data: self.data.clone(),
+                max_chunk: self.max_chunk,
+            }))
+        }
+        fn fetch_locator_slice(
+            &self,
+            _uri: &str,
+            _segments_json: &[u8],
+        ) -> Result<Option<Vec<u8>>, ConnectorOpError> {
+            Ok(None)
+        }
+        fn write_object(
+            &self,
+            _req: &ConnectorWriteRequest,
+            _reader: &mut (dyn Read + Send),
+            _cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
+        ) -> Result<ConnectorWriteResult, ConnectorOpError> {
+            Err(ConnectorOpError::Unsupported(String::from("ro")))
+        }
+        fn resolve_uri_to_key(&self, uri: &str) -> Result<String, ConnectorOpError> {
+            uri.strip_prefix("s3://")
+                .map(str::to_owned)
+                .ok_or_else(|| ConnectorOpError::NotFound(uri.to_owned()))
+        }
+    }
+
+    let payload = b"prefix padding before SECRET-TOKEN-9999 trailing context bytes".to_vec();
+    let start = 22u64;
+    let end = 39u64;
+    assert_eq!(&payload[22..39], b"SECRET-TOKEN-9999");
+
+    let file_loc = Locator {
+        source_uri: String::from("s3://bucket/doc.txt"),
+        segments: vec![LocatorSegment::FileByteRange { start, end }],
+    };
+    let db_loc = Locator {
+        source_uri: String::from("s3://bucket/doc.txt"),
+        segments: vec![LocatorSegment::DbRecord {
+            schema: None,
+            table: String::from("t"),
+            row_locator: String::from("1"),
+            column: String::from("c"),
+            byte_range: None,
+        }],
+    };
+
+    // Seq-only connector without fetch_locator_slice or RANDOM_ACCESS must NOT promise FileByteRange
+    let seq_adapter = PluginConnectorAdapter::new(
+        "s3-seq",
+        Arc::new(FileObjectBackend {
+            caps: ConnectorCapabilities {
+                cap_flags: ADS_CONNECTOR_CAP_BYTE_READ,
+                max_concurrent_opens: 2,
+                uri_schemes: vec![String::from("s3")],
+            },
+            data: payload.clone(),
+            max_chunk: 64,
+        }),
+    );
+    assert!(!seq_adapter.supports("s3://bucket/doc.txt", &file_loc));
+    assert!(matches!(
+        seq_adapter.read_locator_slice("s3://bucket/doc.txt", &file_loc, 8),
+        Err(SourceProviderError::UnsupportedLocator)
+    ));
+
+    // RandomAccess file_object connector without fetch_locator_slice (returning 3-byte short reads!)
+    let ra_adapter = PluginConnectorAdapter::new(
+        "s3-ra",
+        Arc::new(FileObjectBackend {
+            caps: ConnectorCapabilities {
+                cap_flags: ADS_CONNECTOR_CAP_BYTE_READ | ADS_CONNECTOR_CAP_RANDOM_ACCESS,
+                max_concurrent_opens: 2,
+                uri_schemes: vec![String::from("s3")],
+            },
+            data: payload.clone(),
+            max_chunk: 3,
+        }),
+    );
+    assert!(ra_adapter.supports("s3://bucket/doc.txt", &file_loc));
+    assert!(!ra_adapter.supports("s3://bucket/doc.txt", &db_loc));
+
+    // F14: read_at loops over 3-byte short reads to return all 10 bytes
+    let partial_read = ra_adapter
+        .read_at("s3://bucket/doc.txt", 22, 10)
+        .expect("read_at")
+        .expect("some");
+    assert_eq!(partial_read, b"SECRET-TOK");
+
+    // F11: read_locator_slice computes window with context_bytes, base_offset, and total_len
+    let slice = ra_adapter
+        .read_locator_slice("s3://bucket/doc.txt", &file_loc, 7)
+        .expect("read_locator_slice via random access");
+    assert_eq!(slice.base_offset, 15);
+    assert_eq!(slice.total_len, Some(payload.len() as u64));
+    assert_eq!(&*slice.bytes, &payload[15..46]);
+
+    // F11 end-to-end via resolve_with_source_provider
+    let mut catalog = InMemoryDetectorCatalog::new();
+    catalog.insert_user_signature(UserSignatureSpec {
+        key: String::from("user.secret_token"),
+        literal: String::from("SECRET-TOKEN-9999"),
+        boundary_mode: UserSigBoundary::WholeWord,
+        case_insensitive: false,
+        mask_default: MaskConfig::default(),
+    });
+    let key = LedgerMasterKey::from_bytes([0x42; 32]);
+    let hmac = key.compute_value_hmac(
+        "user.secret_token",
+        NORMALIZER_VERSION_V1,
+        b"SECRET-TOKEN-9999",
+    );
+    let mut req = ResolveLocatorRequest::new(
+        Path::new("unused"),
+        &file_loc,
+        "user.secret_token",
+        *key.key_id(),
+        hmac,
+    );
+    req.context_radius_chars = 8;
+    let outcome = resolve_with_source_provider(
+        Some(&ra_adapter),
+        "s3://bucket/doc.txt",
+        &req,
+        &catalog,
+        &key,
+    );
+    match outcome {
+        ResolveOutcome::Resolved(span) => {
+            assert_eq!(span.status, SpanVerifyStatus::Verified);
+            assert_eq!(&*span.matched_value, "SECRET-TOKEN-9999");
+        }
+        other => panic!("expected ResolveOutcome::Resolved, got {other:?}"),
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn adapter_unsupported_maps_to_none_ra_fallback_and_fast_scan_max_bytes() {
+    use ads_plugin_runtime::ConnectorOpenMode;
+    use std::sync::Mutex;
+
+    struct DummyHandle {
+        data: Vec<u8>,
+        pos: usize,
+        unsupported_meta: bool,
+    }
+    impl ConnectorRuntimeHandle for DummyHandle {
+        fn get_object_meta(&mut self) -> Result<ConnectorObjectMeta, ConnectorOpError> {
+            if self.unsupported_meta {
+                return Err(ConnectorOpError::Unsupported(String::from("no meta")));
+            }
+            Ok(ConnectorObjectMeta {
+                total_len: Some(self.data.len() as u64),
+                mtime_ns: None,
+                supports_random_access: false,
+                etag_or_inode: None,
+                content_type: None,
+            })
+        }
+        fn read_bytes(&mut self, buf: &mut [u8]) -> Result<usize, ConnectorOpError> {
+            let rem = &self.data[self.pos..];
+            let n = rem.len().min(buf.len());
+            buf[..n].copy_from_slice(&rem[..n]);
+            self.pos += n;
+            Ok(n)
+        }
+        fn read_bytes_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, ConnectorOpError> {
+            Err(ConnectorOpError::Unsupported(String::from("no ra")))
+        }
+        fn next_row_batch(&mut self) -> Result<Option<ConnectorRecordBatch>, ConnectorOpError> {
+            Ok(None)
+        }
+    }
+
+    struct FallbackBackend {
+        caps: ConnectorCapabilities,
+        recorded_opts: Mutex<Vec<(ConnectorOpenMode, u64)>>,
+        unsupported_all_opens: bool,
+        unsupported_meta: bool,
+    }
+    impl ConnectorRuntimeBackend for FallbackBackend {
+        fn capabilities(&self) -> &ConnectorCapabilities {
+            &self.caps
+        }
+        fn test_connection(
+            &self,
+            _cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
+        ) -> Result<String, ConnectorOpError> {
+            Ok(String::from("ok"))
+        }
+        fn discover(
+            &self,
+            _ctx: &ConnectorDiscoverContext,
+            _cancel: &dyn Fn() -> bool,
+            _emit: &mut dyn FnMut(DiscoveryEvent) -> bool,
+        ) -> Result<(), ConnectorOpError> {
+            Ok(())
+        }
+        fn open_object(
+            &self,
+            _opaque_key: &str,
+            opts: &ConnectorOpenOptions,
+        ) -> Result<Box<dyn ConnectorRuntimeHandle>, ConnectorOpError> {
+            self.recorded_opts
+                .lock()
+                .unwrap()
+                .push((opts.mode, opts.fast_scan_max_bytes));
+            if self.unsupported_all_opens || opts.mode == ConnectorOpenMode::RandomAccess {
+                return Err(ConnectorOpError::Unsupported(String::from(
+                    "ra unsupported",
+                )));
+            }
+            Ok(Box::new(DummyHandle {
+                data: b"seq-fallback".to_vec(),
+                pos: 0,
+                unsupported_meta: self.unsupported_meta,
+            }))
+        }
+        fn fetch_locator_slice(
+            &self,
+            _uri: &str,
+            _segments_json: &[u8],
+        ) -> Result<Option<Vec<u8>>, ConnectorOpError> {
+            Ok(None)
+        }
+        fn write_object(
+            &self,
+            _req: &ConnectorWriteRequest,
+            _reader: &mut (dyn Read + Send),
+            _cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
+        ) -> Result<ConnectorWriteResult, ConnectorOpError> {
+            Err(ConnectorOpError::Unsupported(String::from("ro")))
+        }
+        fn resolve_uri_to_key(&self, uri: &str) -> Result<String, ConnectorOpError> {
+            Ok(uri.to_owned())
+        }
+    }
+
+    let caps = ConnectorCapabilities {
+        cap_flags: ADS_CONNECTOR_CAP_BYTE_READ | ADS_CONNECTOR_CAP_RANDOM_ACCESS,
+        max_concurrent_opens: 2,
+        uri_schemes: vec![String::from("mem")],
+    };
+
+    // F12: open_object(RandomAccess) -> Unsupported falls back to BYTE_READ & propagates fast_scan_max_bytes
+    let backend = Arc::new(FallbackBackend {
+        caps: caps.clone(),
+        recorded_opts: Mutex::new(Vec::new()),
+        unsupported_all_opens: false,
+        unsupported_meta: false,
+    });
+    let adapter = PluginConnectorAdapter::new(
+        "mem",
+        Arc::clone(&backend) as Arc<dyn ConnectorRuntimeBackend>,
+    );
+    let obj = sample_discovered_object("k1");
+    let opened = adapter
+        .open_with_options(
+            &obj,
+            &OpenObjectOptions {
+                resume_cursor: None,
+                read_plan: ReadPlan::FastScan {
+                    seed: 7,
+                    num_windows: 4,
+                    window_size: 1024,
+                },
+                cancel: None,
+            },
+        )
+        .expect("RandomAccess Unsupported must fall back to BYTE_READ");
+    let OpenedObject::Sequential(mut seq) = opened else {
+        panic!("expected Sequential");
+    };
+    let mut out = Vec::new();
+    seq.read_to_end(&mut out).expect("read");
+    assert_eq!(out, b"seq-fallback");
+    assert_eq!(
+        *backend.recorded_opts.lock().unwrap(),
+        vec![
+            (ConnectorOpenMode::RandomAccess, 4096),
+            (ConnectorOpenMode::Read, 4096),
+        ]
+    );
+
+    // F2: Unsupported from open_object or get_object_meta maps to Ok(None) in content_len and open_sequential
+    let unsup_open = PluginConnectorAdapter::new(
+        "mem",
+        Arc::new(FallbackBackend {
+            caps: caps.clone(),
+            recorded_opts: Mutex::new(Vec::new()),
+            unsupported_all_opens: true,
+            unsupported_meta: false,
+        }),
+    );
+    assert_eq!(unsup_open.content_len("mem://k1").expect("ok"), None);
+    assert!(
+        unsup_open
+            .open_sequential("mem://k1")
+            .expect("ok")
+            .is_none()
+    );
+
+    let unsup_meta = PluginConnectorAdapter::new(
+        "mem",
+        Arc::new(FallbackBackend {
+            caps: ConnectorCapabilities {
+                cap_flags: ADS_CONNECTOR_CAP_BYTE_READ,
+                max_concurrent_opens: 2,
+                uri_schemes: vec![String::from("mem")],
+            },
+            recorded_opts: Mutex::new(Vec::new()),
+            unsupported_all_opens: false,
+            unsupported_meta: true,
+        }),
+    );
+    assert_eq!(unsup_meta.content_len("mem://k1").expect("ok"), None);
+    assert!(
+        unsup_meta
+            .open_sequential("mem://k1")
+            .expect("ok")
+            .is_none()
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn record_batch_reader_delays_cursor_until_buffered_batch_drained() {
+    use ads_extract::OwnedRecordField;
+    use ads_plugin::ADS_CONNECTOR_CAP_RECORD_STREAM;
+    use std::collections::VecDeque;
+
+    struct MultiRowHandle {
+        batches: VecDeque<ConnectorRecordBatch>,
+    }
+    impl ConnectorRuntimeHandle for MultiRowHandle {
+        fn get_object_meta(&mut self) -> Result<ConnectorObjectMeta, ConnectorOpError> {
+            Ok(ConnectorObjectMeta::default())
+        }
+        fn read_bytes(&mut self, _buf: &mut [u8]) -> Result<usize, ConnectorOpError> {
+            Ok(0)
+        }
+        fn read_bytes_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, ConnectorOpError> {
+            Ok(0)
+        }
+        fn next_row_batch(&mut self) -> Result<Option<ConnectorRecordBatch>, ConnectorOpError> {
+            Ok(self.batches.pop_front())
+        }
+    }
+
+    struct MultiRowBackend;
+    impl ConnectorRuntimeBackend for MultiRowBackend {
+        fn capabilities(&self) -> &ConnectorCapabilities {
+            static CAPS: std::sync::OnceLock<ConnectorCapabilities> = std::sync::OnceLock::new();
+            CAPS.get_or_init(|| ConnectorCapabilities {
+                cap_flags: ADS_CONNECTOR_CAP_RECORD_STREAM,
+                max_concurrent_opens: 1,
+                uri_schemes: vec![String::from("db")],
+            })
+        }
+        fn test_connection(
+            &self,
+            _cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
+        ) -> Result<String, ConnectorOpError> {
+            Ok(String::from("ok"))
+        }
+        fn discover(
+            &self,
+            _ctx: &ConnectorDiscoverContext,
+            _cancel: &dyn Fn() -> bool,
+            _emit: &mut dyn FnMut(DiscoveryEvent) -> bool,
+        ) -> Result<(), ConnectorOpError> {
+            Ok(())
+        }
+        fn open_object(
+            &self,
+            _opaque_key: &str,
+            _opts: &ConnectorOpenOptions,
+        ) -> Result<Box<dyn ConnectorRuntimeHandle>, ConnectorOpError> {
+            let row = |val: &str| {
+                vec![OwnedRecordField {
+                    name: String::from("v"),
+                    value: val.to_owned(),
+                    locator_segments: Vec::new(),
+                    offset_map: None,
+                }]
+            };
+            let mut batches = VecDeque::new();
+            batches.push_back(ConnectorRecordBatch {
+                rows: vec![row("r1"), row("r2"), row("r3")],
+                cursor: Some(String::from("cursor-after-3")),
+            });
+            batches.push_back(ConnectorRecordBatch {
+                rows: vec![row("r4"), row("r5")],
+                cursor: Some(String::from("cursor-after-5")),
+            });
+            Ok(Box::new(MultiRowHandle { batches }))
+        }
+        fn fetch_locator_slice(
+            &self,
+            _uri: &str,
+            _segments_json: &[u8],
+        ) -> Result<Option<Vec<u8>>, ConnectorOpError> {
+            Ok(None)
+        }
+        fn write_object(
+            &self,
+            _req: &ConnectorWriteRequest,
+            _reader: &mut (dyn Read + Send),
+            _cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
+        ) -> Result<ConnectorWriteResult, ConnectorOpError> {
+            Err(ConnectorOpError::Unsupported(String::from("ro")))
+        }
+        fn resolve_uri_to_key(&self, uri: &str) -> Result<String, ConnectorOpError> {
+            Ok(uri.to_owned())
+        }
+    }
+
+    let adapter = PluginConnectorAdapter::new("db", Arc::new(MultiRowBackend));
+    let OpenedObject::RecordStream(mut reader) = adapter
+        .open_with_options(
+            &sample_discovered_object("t"),
+            &OpenObjectOptions::default(),
+        )
+        .expect("open record stream")
+    else {
+        panic!("expected RecordStream");
+    };
+
+    assert_eq!(reader.checkpoint_cursor(), None);
+    assert_eq!(reader.next_batch().unwrap().unwrap()[0].value, "r1");
+    assert_eq!(
+        reader.checkpoint_cursor(),
+        None,
+        "mid-batch 1 must not advance cursor"
+    );
+    assert_eq!(reader.next_batch().unwrap().unwrap()[0].value, "r2");
+    assert_eq!(
+        reader.checkpoint_cursor(),
+        None,
+        "mid-batch 1 must not advance cursor"
+    );
+    assert_eq!(reader.next_batch().unwrap().unwrap()[0].value, "r3");
+    assert_eq!(
+        reader.checkpoint_cursor().as_deref(),
+        Some("cursor-after-3"),
+        "draining last row of batch 1 must advance cursor"
+    );
+
+    assert_eq!(reader.next_batch().unwrap().unwrap()[0].value, "r4");
+    assert_eq!(
+        reader.checkpoint_cursor().as_deref(),
+        Some("cursor-after-3"),
+        "mid-batch 2 must keep batch 1 cursor"
+    );
+    assert_eq!(reader.next_batch().unwrap().unwrap()[0].value, "r5");
+    assert_eq!(
+        reader.checkpoint_cursor().as_deref(),
+        Some("cursor-after-5"),
+        "draining last row of batch 2 must advance cursor"
+    );
+    assert!(reader.next_batch().unwrap().is_none());
+    assert_eq!(
+        reader.checkpoint_cursor().as_deref(),
+        Some("cursor-after-5")
+    );
 }

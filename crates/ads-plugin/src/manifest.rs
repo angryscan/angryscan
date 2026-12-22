@@ -1175,16 +1175,19 @@ fn validate_connector_metadata(
         )));
     }
     if connector_meta.uri_schemes.is_empty()
-        || connector_meta.uri_schemes.iter().any(String::is_empty)
+        || connector_meta
+            .uri_schemes
+            .iter()
+            .any(|s| s.trim().is_empty())
     {
         return Err(PluginError::InvalidManifest(String::from(
             "[connector].uri_schemes must be a non-empty list of non-empty URI schemes",
         )));
     }
-    let unique: BTreeSet<&str> = connector_meta
+    let unique: BTreeSet<String> = connector_meta
         .uri_schemes
         .iter()
-        .map(String::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
         .collect();
     if unique.len() != connector_meta.uri_schemes.len() {
         return Err(PluginError::InvalidManifest(String::from(

@@ -39,6 +39,15 @@ pub trait RecordBatchReader: Send {
     }
 
     /// Returns the most recent opaque checkpoint cursor emitted by this stream, if any.
+    ///
+    /// # Batch-Boundary Semantics
+    ///
+    /// A cursor returned by an underlying multi-row batch represents the position *after* all rows
+    /// in that batch have been yielded. When consuming row-by-row via [`Self::next_batch`],
+    /// implementations that buffer multi-row batches MUST NOT advance `checkpoint_cursor()` to the
+    /// batch's cursor until the last row of that buffered batch has been returned, so resuming from
+    /// the checkpoint never skips unconsumed rows. When consuming whole batches via
+    /// [`Self::next_row_batch`], the cursor advances as soon as the batch is returned.
     fn checkpoint_cursor(&self) -> Option<String> {
         None
     }

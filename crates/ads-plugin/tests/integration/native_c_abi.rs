@@ -2382,6 +2382,7 @@ fn c11_abi_v1_4_connector_layout_constants_and_descriptor_validation() {
         offset_of!(AdsConnectorWriteResultV1_4, new_content_sha256),
         24 + 2 * size_of::<AdsMutableSliceV1>()
     );
+    assert_eq!(ads_plugin::ADS_ERR_IO, 11);
     assert_eq!(
         ADS_CONNECTOR_WRITE_RESULT_V1_4_STRUCT_SIZE as usize,
         size_of::<AdsConnectorWriteResultV1_4>()

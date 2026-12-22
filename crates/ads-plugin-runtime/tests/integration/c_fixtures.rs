@@ -1800,9 +1800,14 @@ static ads_status_t conn_discover_v2(
     const ads_connector_discover_ctx_v1_4_t* ctx,
     const ads_discover_callbacks_v1_t* cb
 ) {
-    (void)state; (void)host; (void)ctx;
+    conn_state_t* st = (conn_state_t*)state;
+    (void)host; (void)ctx;
     if (cb->check_cancelled && cb->check_cancelled(cb->ctx)) {
         return ADS_ERR_CANCELLED;
+    }
+    if (st && strcmp(st->scenario, "truncated_discover_obj") == 0) {
+        struct { uint32_t struct_size; } tiny = { 4 };
+        return cb->on_object(cb->ctx, (const ads_discovered_object_v1_t*)&tiny);
     }
     ads_discovered_object_v1_t obj;
     memset(&obj, 0, sizeof(obj));
@@ -2036,6 +2041,53 @@ static ads_status_t conn_write_object(
         size_t n = 0;
         return req->read(req->reader_ctx, tmp, sizeof(tmp), &n);
     }
+    if (req->opaque_key_len == 17 && memcmp(req->opaque_key_utf8, "check_read_io_err", 17) == 0) {
+        uint8_t tmp[16];
+        size_t n = 9999;
+        ads_status_t rc = req->read(req->reader_ctx, tmp, sizeof(tmp), &n);
+        if (rc != ADS_ERR_IO || n != 0) {
+            return ADS_ERR_INTERNAL_PANIC;
+        }
+        return rc;
+    }
+    if (req->opaque_key_len == 21 && memcmp(req->opaque_key_utf8, "check_read_buf_zeroed", 21) == 0) {
+        uint8_t tmp[16];
+        memset(tmp, 0xCC, sizeof(tmp));
+        size_t n = 9999;
+        ads_status_t rc = req->read(req->reader_ctx, tmp, sizeof(tmp), &n);
+        if (rc != ADS_OK || n != 0) {
+            return ADS_ERR_INVALID_ARGUMENT;
+        }
+        out_res->struct_size = ADS_CONNECTOR_WRITE_RESULT_V1_4_STRUCT_SIZE;
+        out_res->new_size_bytes = 0;
+        out_res->new_etag_buf.len = 0;
+        out_res->backup_uri_buf.len = 0;
+        return ADS_OK;
+    }
+    if (req->opaque_key_len == 16 && memcmp(req->opaque_key_utf8, "check_empty_etag", 16) == 0) {
+        if (req->has_expected_etag != 1 || req->expected_etag_utf8 == NULL || req->expected_etag_len != 0) {
+            return ADS_ERR_INVALID_ARGUMENT;
+        }
+        out_res->struct_size = ADS_CONNECTOR_WRITE_RESULT_V1_4_STRUCT_SIZE;
+        out_res->new_size_bytes = 0;
+        const char* etag = "empty-etag-ok";
+        memcpy(out_res->new_etag_buf.ptr, etag, strlen(etag));
+        out_res->new_etag_buf.len = strlen(etag);
+        out_res->backup_uri_buf.len = 0;
+        return ADS_OK;
+    }
+    if (req->opaque_key_len == 15 && memcmp(req->opaque_key_utf8, "check_none_etag", 15) == 0) {
+        if (req->has_expected_etag != 0 || req->expected_etag_utf8 != NULL || req->expected_etag_len != 0) {
+            return ADS_ERR_INVALID_ARGUMENT;
+        }
+        out_res->struct_size = ADS_CONNECTOR_WRITE_RESULT_V1_4_STRUCT_SIZE;
+        out_res->new_size_bytes = 0;
+        const char* etag = "none-etag-ok";
+        memcpy(out_res->new_etag_buf.ptr, etag, strlen(etag));
+        out_res->new_etag_buf.len = strlen(etag);
+        out_res->backup_uri_buf.len = 0;
+        return ADS_OK;
+    }
     if (req->check_cancelled && req->check_cancelled(req->reader_ctx)) {
         return ADS_ERR_CANCELLED;
     }
@@ -2086,6 +2138,18 @@ static ads_status_t conn_write_object(
     if (req->opaque_key_len == 13 && memcmp(req->opaque_key_utf8, "truncate_etag", 13) == 0) {
         memset(out_res->new_etag_buf.ptr, 'E', out_res->new_etag_buf.cap);
         out_res->new_etag_buf.len = out_res->new_etag_buf.cap;
+        out_res->new_etag_truncated = 1;
+    } else if (req->opaque_key_len == 18 && memcmp(req->opaque_key_utf8, "truncate_etag_utf8", 18) == 0) {
+        /* Valid prefix "etag-" followed by first 2 bytes of 3-byte UTF-8 U+20AC (0xE2 0x82 0xAC) */
+        const uint8_t partial[] = { 'e', 't', 'a', 'g', '-', 0xE2, 0x82 };
+        memcpy(out_res->new_etag_buf.ptr, partial, sizeof(partial));
+        out_res->new_etag_buf.len = sizeof(partial);
+        out_res->new_etag_truncated = 1;
+    } else if (req->opaque_key_len == 16 && memcmp(req->opaque_key_utf8, "invalid_etag_mid", 16) == 0) {
+        /* Invalid byte 0xFF in the middle — must still be rejected even with new_etag_truncated == 1 */
+        const uint8_t bad[] = { 'e', 't', 0xFF, 'a', 'g' };
+        memcpy(out_res->new_etag_buf.ptr, bad, sizeof(bad));
+        out_res->new_etag_buf.len = sizeof(bad);
         out_res->new_etag_truncated = 1;
     } else {
         const char* etag = "new-etag-42";

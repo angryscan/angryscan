@@ -776,7 +776,8 @@ typedef struct ads_connector_write_req_v1_4_t {
  * - The plugin MUST validate `backup_uri_buf.cap` strictly BEFORE any remote mutation (returning
  *   `ADS_ERR_BUFFER_TOO_SMALL` safely before mutating). After committing the write, returning
  *   `ADS_ERR_BUFFER_TOO_SMALL` is FORBIDDEN: if `new_etag` exceeds `new_etag_buf.cap`, the plugin
- *   writes a prefix, sets `new_etag_truncated = 1`, and returns `ADS_OK`.
+ *   writes a prefix ending on a valid UTF-8 character boundary, sets `new_etag_truncated = 1`,
+ *   and returns `ADS_OK`.
  */
 typedef struct ads_connector_write_result_v1_4_t {
     uint32_t struct_size;

@@ -8,10 +8,9 @@ use std::io::{self, Read};
 use std::sync::Arc;
 
 use ads_extract::{OwnedRecordField, RandomAccessSource};
-use ads_flow::source::OpenObjectOptions;
 use ads_flow::{
-    DataSource, DataSourceError, DiscoveredObject, DiscoveryEvent, OpenedObject, RecordBatchReader,
-    SequentialReader,
+    DataSource, DataSourceError, DiscoveredObject, DiscoveryEvent, OpenObjectOptions, OpenedObject,
+    RecordBatchReader, SequentialReader,
 };
 use ads_plugin::{
     ADS_CONNECTOR_CAP_BYTE_READ, ADS_CONNECTOR_CAP_CURSOR_RESUME,
@@ -388,6 +387,11 @@ pub trait ConnectorRuntimeBackend: Send + Sync {
     /// Returns static connector capabilities and supported URI schemes.
     fn capabilities(&self) -> &ConnectorCapabilities;
 
+    /// Returns `true` if `fetch_locator_slice` is implemented by this backend.
+    fn supports_fetch_locator_slice(&self) -> bool {
+        false
+    }
+
     /// Tests connectivity to the external source.
     fn test_connection(
         &self,
@@ -617,12 +621,22 @@ impl DataSource for PluginConnectorAdapter {
         opts: &OpenObjectOptions,
     ) -> Result<OpenedObject, DataSourceError> {
         let caps = self.backend.capabilities();
+        let fast_scan_max_bytes = match opts.read_plan {
+            ReadPlan::Full => 0,
+            ReadPlan::FastScan {
+                num_windows,
+                window_size,
+                ..
+            } => u64::try_from(num_windows)
+                .unwrap_or(u64::MAX)
+                .saturating_mul(window_size),
+        };
         if caps.supports_record_stream() {
             let open_opts = ConnectorOpenOptions {
                 mode: ConnectorOpenMode::RecordStream,
                 read_plan: opts.read_plan,
                 fast_scan_max_rows: 0,
-                fast_scan_max_bytes: 0,
+                fast_scan_max_bytes,
                 resume_cursor: opts.resume_cursor.clone(),
                 cancel: opts.cancel.clone(),
             };
@@ -634,6 +648,7 @@ impl DataSource for PluginConnectorAdapter {
                 ConnectorRecordBatchReader {
                     handle,
                     last_cursor: None,
+                    pending_cursor: None,
                     buffered_rows: VecDeque::new(),
                 },
             )));
@@ -644,26 +659,30 @@ impl DataSource for PluginConnectorAdapter {
                 mode: ConnectorOpenMode::RandomAccess,
                 read_plan: opts.read_plan,
                 fast_scan_max_rows: 0,
-                fast_scan_max_bytes: 0,
+                fast_scan_max_bytes,
                 resume_cursor: None,
                 cancel: opts.cancel.clone(),
             };
-            let mut handle = self
-                .backend
-                .open_object(&object.opaque_key, &open_opts)
-                .map_err(ConnectorOpError::into_data_source_error)?;
-            let meta = handle
-                .get_object_meta()
-                .map_err(ConnectorOpError::into_data_source_error)?;
-            if meta.supports_random_access
-                && let Some(total_len) = meta.total_len
-            {
-                return Ok(OpenedObject::RandomAccess(Arc::new(
-                    ConnectorRandomAccessSource { handle, total_len },
-                )));
+            match self.backend.open_object(&object.opaque_key, &open_opts) {
+                Ok(mut handle) => {
+                    let meta = handle
+                        .get_object_meta()
+                        .map_err(ConnectorOpError::into_data_source_error)?;
+                    if meta.supports_random_access
+                        && let Some(total_len) = meta.total_len
+                    {
+                        return Ok(OpenedObject::RandomAccess(Arc::new(
+                            ConnectorRandomAccessSource { handle, total_len },
+                        )));
+                    }
+                    drop(handle);
+                    // Fall through to sequential BYTE_READ if supported.
+                }
+                Err(ConnectorOpError::Unsupported(_)) if caps.supports_byte_read() => {
+                    // Fall through to sequential BYTE_READ when RandomAccess is unsupported.
+                }
+                Err(err) => return Err(err.into_data_source_error()),
             }
-            drop(handle);
-            // Fall through to sequential BYTE_READ if supported.
         }
 
         if caps.supports_byte_read() {
@@ -671,7 +690,7 @@ impl DataSource for PluginConnectorAdapter {
                 mode: ConnectorOpenMode::Read,
                 read_plan: opts.read_plan,
                 fast_scan_max_rows: 0,
-                fast_scan_max_bytes: 0,
+                fast_scan_max_bytes,
                 resume_cursor: None,
                 cancel: opts.cancel.clone(),
             };
@@ -697,6 +716,116 @@ impl DataSource for PluginConnectorAdapter {
     }
 }
 
+const MAX_CONNECTOR_SLICE_CONTEXT_BYTES: usize = 65_536 * 4 + 16;
+const MAX_CONNECTOR_SLICE_SPAN_BYTES: u64 = 1024 * 1024;
+
+fn extract_flat_file_range(locator: &Locator) -> Option<(u64, u64)> {
+    match locator.segments.as_slice() {
+        [LocatorSegment::FileByteRange { start, end }] => Some((*start, *end)),
+        _ => None,
+    }
+}
+
+fn read_exact_at_loop(
+    handle: &dyn ConnectorRuntimeHandle,
+    offset: u64,
+    len: usize,
+) -> Result<Option<Vec<u8>>, SourceProviderError> {
+    let mut buf = vec![0u8; len];
+    let mut total = 0usize;
+    while total < len {
+        let Some(cur_offset) = offset.checked_add(total as u64) else {
+            return Err(SourceProviderError::Io(String::from(
+                "read_bytes_at offset overflow",
+            )));
+        };
+        let remaining = len - total;
+        let n = match handle.read_bytes_at(cur_offset, &mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) if n > remaining => {
+                return Err(SourceProviderError::Io(format!(
+                    "read_bytes_at returned {n} > remaining {remaining}"
+                )));
+            }
+            Ok(n) => n,
+            Err(ConnectorOpError::Unsupported(_)) => return Ok(None),
+            Err(err) => return Err(SourceProviderError::Io(err.to_string())),
+        };
+        total += n;
+    }
+    buf.truncate(total);
+    Ok(Some(buf))
+}
+
+impl PluginConnectorAdapter {
+    fn read_file_byte_range_via_random_access(
+        &self,
+        uri: &str,
+        raw_start: u64,
+        raw_end: u64,
+        context_bytes: usize,
+    ) -> Result<SourceSlice, SourceProviderError> {
+        let key = match self.backend.resolve_uri_to_key(uri) {
+            Ok(k) => k,
+            Err(ConnectorOpError::Unsupported(_)) => {
+                return Err(SourceProviderError::UnsupportedLocator);
+            }
+            Err(err) => return Err(SourceProviderError::Io(err.to_string())),
+        };
+        let opts = ConnectorOpenOptions {
+            mode: ConnectorOpenMode::RandomAccess,
+            ..ConnectorOpenOptions::default()
+        };
+        let mut handle = match self.backend.open_object(&key, &opts) {
+            Ok(h) => h,
+            Err(ConnectorOpError::Unsupported(_)) => {
+                return Err(SourceProviderError::UnsupportedLocator);
+            }
+            Err(err) => return Err(SourceProviderError::Io(err.to_string())),
+        };
+        let meta = match handle.get_object_meta() {
+            Ok(m) => m,
+            Err(ConnectorOpError::Unsupported(_)) => {
+                return Err(SourceProviderError::UnsupportedLocator);
+            }
+            Err(err) => return Err(SourceProviderError::Io(err.to_string())),
+        };
+        if !meta.supports_random_access {
+            return Err(SourceProviderError::UnsupportedLocator);
+        }
+
+        if raw_start > raw_end
+            || (raw_end - raw_start) > MAX_CONNECTOR_SLICE_SPAN_BYTES
+            || meta.total_len.is_some_and(|total| raw_start > total)
+        {
+            let slice = SourceSlice::from_bytes(Vec::new());
+            return Ok(match meta.total_len {
+                Some(total_len) => slice.with_total_len(total_len),
+                None => slice,
+            });
+        }
+
+        let bounded_ctx = context_bytes.min(MAX_CONNECTOR_SLICE_CONTEXT_BYTES);
+        let pad = u64::try_from(bounded_ctx).unwrap_or(MAX_CONNECTOR_SLICE_CONTEXT_BYTES as u64);
+        let (win_start, win_end) = match meta.total_len {
+            Some(total_len) => (
+                raw_start.saturating_sub(pad).min(total_len),
+                raw_end.saturating_add(pad).min(total_len),
+            ),
+            None => (raw_start.saturating_sub(pad), raw_end.saturating_add(pad)),
+        };
+        let read_len = usize::try_from(win_end.saturating_sub(win_start)).unwrap_or(0);
+        let Some(bytes) = read_exact_at_loop(handle.as_ref(), win_start, read_len)? else {
+            return Err(SourceProviderError::UnsupportedLocator);
+        };
+        let slice = SourceSlice::from_bytes(bytes).with_base_offset(win_start);
+        Ok(match meta.total_len {
+            Some(total_len) => slice.with_total_len(total_len),
+            None => slice,
+        })
+    }
+}
+
 impl SourceLocatorProvider for PluginConnectorAdapter {
     fn provider_name(&self) -> &str {
         &self.source_id
@@ -707,36 +836,37 @@ impl SourceLocatorProvider for PluginConnectorAdapter {
         if !caps.matches_uri_scheme(uri) {
             return false;
         }
-        let has_db_segment = locator.segments.iter().any(|s| {
-            matches!(
-                s,
-                LocatorSegment::DbRecord { .. } | LocatorSegment::DbCell { .. }
-            )
-        });
-        if has_db_segment {
+        if self.backend.supports_fetch_locator_slice() {
             return true;
         }
-        caps.supports_random_access() || caps.supports_byte_read()
+        extract_flat_file_range(locator).is_some() && caps.supports_random_access()
     }
 
     fn read_locator_slice(
         &self,
         uri: &str,
         locator: &Locator,
-        _context_bytes: usize,
+        context_bytes: usize,
     ) -> Result<SourceSlice, SourceProviderError> {
-        if !self.backend.capabilities().matches_uri_scheme(uri) {
+        let caps = self.backend.capabilities();
+        if !caps.matches_uri_scheme(uri) {
             return Err(SourceProviderError::UnsupportedLocator);
         }
-        let segments_json = serde_json::to_vec(&locator.segments)
-            .map_err(|e| SourceProviderError::Io(e.to_string()))?;
-        match self.backend.fetch_locator_slice(uri, &segments_json) {
-            Ok(Some(bytes)) => Ok(SourceSlice::from_bytes(bytes)),
-            Ok(None) | Err(ConnectorOpError::Unsupported(_)) => {
-                Err(SourceProviderError::UnsupportedLocator)
+        if self.backend.supports_fetch_locator_slice() {
+            let segments_json = serde_json::to_vec(&locator.segments)
+                .map_err(|e| SourceProviderError::Io(e.to_string()))?;
+            match self.backend.fetch_locator_slice(uri, &segments_json) {
+                Ok(Some(bytes)) => return Ok(SourceSlice::from_bytes(bytes)),
+                Ok(None) | Err(ConnectorOpError::Unsupported(_)) => {}
+                Err(err) => return Err(SourceProviderError::Io(err.to_string())),
             }
-            Err(err) => Err(SourceProviderError::Io(err.to_string())),
         }
+        if let Some((start, end)) = extract_flat_file_range(locator)
+            && caps.supports_random_access()
+        {
+            return self.read_file_byte_range_via_random_access(uri, start, end, context_bytes);
+        }
+        Err(SourceProviderError::UnsupportedLocator)
     }
 
     fn read_at(
@@ -766,14 +896,7 @@ impl SourceLocatorProvider for PluginConnectorAdapter {
             Err(ConnectorOpError::Unsupported(_)) => return Ok(None),
             Err(err) => return Err(SourceProviderError::Io(err.to_string())),
         };
-        let mut buf = vec![0u8; len];
-        let n = match handle.read_bytes_at(offset, &mut buf) {
-            Ok(n) => n,
-            Err(ConnectorOpError::Unsupported(_)) => return Ok(None),
-            Err(err) => return Err(SourceProviderError::Io(err.to_string())),
-        };
-        buf.truncate(n);
-        Ok(Some(buf))
+        read_exact_at_loop(handle.as_ref(), offset, len)
     }
 
     fn content_len(&self, uri: &str) -> Result<Option<u64>, SourceProviderError> {
@@ -797,13 +920,16 @@ impl SourceLocatorProvider for PluginConnectorAdapter {
             mode,
             ..ConnectorOpenOptions::default()
         };
-        let mut handle = self
-            .backend
-            .open_object(&key, &opts)
-            .map_err(|e| SourceProviderError::Io(e.to_string()))?;
-        let meta = handle
-            .get_object_meta()
-            .map_err(|e| SourceProviderError::Io(e.to_string()))?;
+        let mut handle = match self.backend.open_object(&key, &opts) {
+            Ok(h) => h,
+            Err(ConnectorOpError::Unsupported(_)) => return Ok(None),
+            Err(err) => return Err(SourceProviderError::Io(err.to_string())),
+        };
+        let meta = match handle.get_object_meta() {
+            Ok(m) => m,
+            Err(ConnectorOpError::Unsupported(_)) => return Ok(None),
+            Err(err) => return Err(SourceProviderError::Io(err.to_string())),
+        };
         Ok(meta.total_len)
     }
 
@@ -820,9 +946,11 @@ impl SourceLocatorProvider for PluginConnectorAdapter {
             Err(ConnectorOpError::Unsupported(_)) => return Ok(None),
             Err(err) => return Err(SourceProviderError::Io(err.to_string())),
         };
-        let (_, reader) = self
-            .open_for_meta_and_read(&key, None)
-            .map_err(|e| SourceProviderError::Io(e.to_string()))?;
+        let (_, reader) = match self.open_for_meta_and_read(&key, None) {
+            Ok(pair) => pair,
+            Err(ConnectorOpError::Unsupported(_)) => return Ok(None),
+            Err(err) => return Err(SourceProviderError::Io(err.to_string())),
+        };
         Ok(Some(Box::new(reader)))
     }
 }
@@ -834,6 +962,7 @@ impl SourceLocatorProvider for PluginConnectorAdapter {
 struct ConnectorRecordBatchReader {
     handle: Box<dyn ConnectorRuntimeHandle>,
     last_cursor: Option<String>,
+    pending_cursor: Option<String>,
     buffered_rows: VecDeque<Vec<OwnedRecordField>>,
 }
 
@@ -841,17 +970,36 @@ impl RecordBatchReader for ConnectorRecordBatchReader {
     fn next_batch(&mut self) -> Result<Option<Vec<OwnedRecordField>>, DataSourceError> {
         loop {
             if let Some(row) = self.buffered_rows.pop_front() {
+                if self.buffered_rows.is_empty()
+                    && let Some(cursor) = self.pending_cursor.take()
+                {
+                    self.last_cursor = Some(cursor);
+                }
                 return Ok(Some(row));
             }
-            let Some(rows) = self.next_row_batch()? else {
+            let Some(batch) = self
+                .handle
+                .next_row_batch()
+                .map_err(ConnectorOpError::into_data_source_error)?
+            else {
                 return Ok(None);
             };
-            self.buffered_rows.extend(rows);
+            if batch.rows.is_empty() {
+                if let Some(cursor) = batch.cursor {
+                    self.last_cursor = Some(cursor);
+                }
+                continue;
+            }
+            self.buffered_rows.extend(batch.rows);
+            self.pending_cursor = batch.cursor;
         }
     }
 
     fn next_row_batch(&mut self) -> Result<Option<Vec<Vec<OwnedRecordField>>>, DataSourceError> {
         if !self.buffered_rows.is_empty() {
+            if let Some(cursor) = self.pending_cursor.take() {
+                self.last_cursor = Some(cursor);
+            }
             return Ok(Some(self.buffered_rows.drain(..).collect()));
         }
         let Some(batch) = self

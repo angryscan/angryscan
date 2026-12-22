@@ -21,7 +21,7 @@ pub use pipeline::{
     MAX_STORED_CONTEXT_BYTES, PipelineConfig, PipelineError, PipelineRunReport, ScanPipeline,
 };
 pub use source::{
-    DataSource, DataSourceError, DiscoveredObject, DiscoveryEvent, OpenedObject,
+    DataSource, DataSourceError, DiscoveredObject, DiscoveryEvent, OpenObjectOptions, OpenedObject,
     RandomAccessReader, RandomAccessSource, RecordBatchReader, SequentialReader,
     classify_io_error_kind,
 };

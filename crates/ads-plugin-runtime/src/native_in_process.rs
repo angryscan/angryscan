@@ -1,4 +1,4 @@
-//! In-process native `ADS_ABI_V1` (v1.1 + v1.2 + v1.3) loader backed by `libloading` with strict RAII
+//! In-process native `ADS_ABI_V1` (v1.1–v1.4) loader backed by `libloading` with strict RAII
 //! teardown (`shutdown(state)` executes strictly before `dlclose`).
 
 use std::cell::Cell;
@@ -25,11 +25,12 @@ use ads_plugin::{
     ADS_ENGINE_OPS_V1_3_STRUCT_SIZE, ADS_ENGINE_PROGRAM_INFO_V1_STRUCT_SIZE,
     ADS_ENGINE_RULE_STATUS_END_ONLY, ADS_ENGINE_RULE_STATUS_REJECTED,
     ADS_ENGINE_RULE_STATUS_SOM_LEFTMOST, ADS_ERR_BUFFER_TOO_SMALL, ADS_ERR_CANCELLED,
-    ADS_ERR_INTERNAL_PANIC, ADS_ERR_INVALID_ARGUMENT, ADS_ERR_RESOURCE_LIMIT, ADS_ERR_UNSUPPORTED,
-    ADS_EXPORT_DISTINCT_V1_2_STRUCT_SIZE, ADS_EXPORT_FINDING_V1_2_STRUCT_SIZE,
-    ADS_EXPORT_OBJECT_V1_2_STRUCT_SIZE, ADS_EXPORT_SINK_V1_2_STRUCT_SIZE,
-    ADS_EXPORTER_OPS_V1_2_STRUCT_SIZE, ADS_EXTRACT_CONTEXT_V1_2_STRUCT_SIZE,
-    ADS_EXTRACT_OUTCOME_COMPLETED, ADS_EXTRACT_OUTCOME_ESCALATE, ADS_EXTRACT_OUTCOME_SKIPPED,
+    ADS_ERR_INTERNAL_PANIC, ADS_ERR_INVALID_ARGUMENT, ADS_ERR_INVALID_STRUCT_SIZE, ADS_ERR_IO,
+    ADS_ERR_RESOURCE_LIMIT, ADS_ERR_UNSUPPORTED, ADS_EXPORT_DISTINCT_V1_2_STRUCT_SIZE,
+    ADS_EXPORT_FINDING_V1_2_STRUCT_SIZE, ADS_EXPORT_OBJECT_V1_2_STRUCT_SIZE,
+    ADS_EXPORT_SINK_V1_2_STRUCT_SIZE, ADS_EXPORTER_OPS_V1_2_STRUCT_SIZE,
+    ADS_EXTRACT_CONTEXT_V1_2_STRUCT_SIZE, ADS_EXTRACT_OUTCOME_COMPLETED,
+    ADS_EXTRACT_OUTCOME_ESCALATE, ADS_EXTRACT_OUTCOME_SKIPPED,
     ADS_EXTRACT_OUTCOME_V1_2_STRUCT_SIZE, ADS_EXTRACTOR_CAPABILITIES_V1_2_STRUCT_SIZE,
     ADS_EXTRACTOR_OPS_V1_2_STRUCT_SIZE, ADS_EXTRACTOR_SINK_V1_2_STRUCT_SIZE,
     ADS_LOCATOR_ARCHIVE_ENTRY, ADS_LOCATOR_DB_CELL, ADS_LOCATOR_DB_RECORD,
@@ -2037,6 +2038,14 @@ fn opt_str_ptr(s: Option<&str>) -> (*const c_char, usize) {
     }
 }
 
+fn opt_non_null_str_ptr(s: Option<&str>) -> (*const c_char, usize) {
+    match s {
+        Some("") => (ptr::NonNull::<c_char>::dangling().as_ptr(), 0),
+        Some(v) => (v.as_ptr().cast::<c_char>(), v.len()),
+        None => (ptr::null(), 0),
+    }
+}
+
 #[allow(unsafe_code)]
 fn read_optional_cstr(ptr: *const c_char) -> Option<String> {
     if ptr.is_null() {
@@ -3361,7 +3370,7 @@ impl NativeConnectorInstance {
             };
 
         let (key_ptr, key_len) = str_ptr(opaque_key);
-        let (cur_ptr, cur_len) = opt_str_ptr(opts.resume_cursor.as_deref());
+        let (cur_ptr, cur_len) = opt_non_null_str_ptr(opts.resume_cursor.as_deref());
         let read_plan_kind = match opts.read_plan {
             ReadPlan::Full => ADS_READ_PLAN_FULL,
             ReadPlan::FastScan { .. } => ADS_READ_PLAN_FAST_SCAN,
@@ -3472,9 +3481,9 @@ impl NativeConnectorInstance {
         })?;
 
         let (key_ptr, key_len) = str_ptr(&req.opaque_key);
-        let (etag_ptr, etag_len) = opt_str_ptr(req.expected_etag.as_deref());
-        let (ct_ptr, ct_len) = opt_str_ptr(req.content_type.as_deref());
-        let (bext_ptr, bext_len) = opt_str_ptr(req.backup_ext.as_deref());
+        let (etag_ptr, etag_len) = opt_non_null_str_ptr(req.expected_etag.as_deref());
+        let (ct_ptr, ct_len) = opt_non_null_str_ptr(req.content_type.as_deref());
+        let (bext_ptr, bext_len) = opt_non_null_str_ptr(req.backup_ext.as_deref());
         let host_ptr: *const AdsHostApiV1 = Arc::as_ptr(&self.plugin.host_table);
 
         let mut new_etag_buf = vec![0u8; MIN_CONNECTOR_WRITE_ETAG_BUF_BYTES];
@@ -3588,15 +3597,23 @@ impl NativeConnectorInstance {
             let new_etag = if raw_out.new_etag_buf.len == 0 {
                 None
             } else {
-                Some(
-                    std::str::from_utf8(&new_etag_buf[..raw_out.new_etag_buf.len])
-                        .map(str::to_owned)
-                        .map_err(|_| {
-                            ConnectorOpError::InvalidArgument(String::from(
-                                "write_object returned non-UTF-8 new_etag",
-                            ))
-                        })?,
-                )
+                let raw_bytes = &new_etag_buf[..raw_out.new_etag_buf.len];
+                match std::str::from_utf8(raw_bytes) {
+                    Ok(s) => Some(s.to_owned()),
+                    Err(err) if raw_out.new_etag_truncated != 0 && err.error_len().is_none() => {
+                        let valid = &raw_bytes[..err.valid_up_to()];
+                        if valid.is_empty() {
+                            None
+                        } else {
+                            std::str::from_utf8(valid).ok().map(str::to_owned)
+                        }
+                    }
+                    Err(_) => {
+                        return Err(ConnectorOpError::InvalidArgument(String::from(
+                            "write_object returned non-UTF-8 new_etag",
+                        )));
+                    }
+                }
             };
 
             let backup_uri = if raw_out.backup_uri_buf.len == 0 {
@@ -3658,6 +3675,10 @@ impl NativeConnectorInstance {
 impl ConnectorRuntimeBackend for NativeConnectorInstance {
     fn capabilities(&self) -> &ConnectorCapabilities {
         Self::capabilities(self)
+    }
+
+    fn supports_fetch_locator_slice(&self) -> bool {
+        self.ops.fetch_locator_slice.is_some()
     }
 
     fn test_connection(
@@ -4093,14 +4114,15 @@ unsafe extern "C" fn discover_on_object_cb(
         if ctx.is_null() || raw_obj.is_null() {
             return ADS_ERR_INVALID_ARGUMENT;
         }
+        // SAFETY: `raw_obj` is non-null; read leading `struct_size` header before creating `&AdsDiscoveredObjectV1`.
+        let struct_size = unsafe { ptr::read_unaligned(raw_obj.cast::<u32>()) };
+        if (struct_size as usize) < size_of::<AdsDiscoveredObjectV1>() {
+            return ADS_ERR_INVALID_STRUCT_SIZE;
+        }
         // SAFETY: `ctx` points to live `DiscoverCallbackState`, `raw_obj` is valid for callback.
         let state = unsafe { &mut *ctx.cast::<DiscoverCallbackState<'_>>() };
-        // SAFETY: `raw_obj` is non-null readable.
+        // SAFETY: `raw_obj` is non-null readable with validated `struct_size`.
         let obj = unsafe { &*raw_obj };
-        #[allow(clippy::cast_possible_truncation)]
-        if (obj.struct_size as usize) < size_of::<AdsDiscoveredObjectV1>() {
-            return ADS_ERR_INVALID_ARGUMENT;
-        }
         // SAFETY: All strings in `obj` are valid for the duration of `on_object`.
         let Ok(uri) = (unsafe { decode_utf8_required(obj.uri_utf8, obj.uri_len) }) else {
             return ADS_ERR_INVALID_ARGUMENT;
@@ -4266,7 +4288,12 @@ unsafe extern "C" fn write_reader_read_cb(
     out_read: *mut usize,
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
-        if reader_ctx.is_null() || out_read.is_null() || (max_bytes > 0 && out_buf.is_null()) {
+        if out_read.is_null() {
+            return ADS_ERR_INVALID_ARGUMENT;
+        }
+        // SAFETY: `out_read` is non-null writable; zero on entry so all error paths leave `*out_read == 0`.
+        unsafe { *out_read = 0 };
+        if reader_ctx.is_null() || (max_bytes > 0 && out_buf.is_null()) {
             return ADS_ERR_INVALID_ARGUMENT;
         }
         // SAFETY: `reader_ctx` points to live `WriteReaderCallbackState`.
@@ -4282,10 +4309,20 @@ unsafe extern "C" fn write_reader_read_cb(
         let buf = if max_bytes == 0 {
             &mut [][..]
         } else {
-            // SAFETY: Plugin guarantees `[out_buf, out_buf + max_bytes)` is writable.
-            unsafe { slice::from_raw_parts_mut(out_buf, max_bytes) }
+            // SAFETY: Plugin guarantees `[out_buf, out_buf + max_bytes)` is writable; zero-initialize
+            // before creating `&mut [u8]` because C callers may pass uninitialized stack buffers.
+            unsafe {
+                ptr::write_bytes(out_buf, 0, max_bytes);
+                slice::from_raw_parts_mut(out_buf, max_bytes)
+            }
         };
         match state.reader.read(buf) {
+            Ok(n) if n > max_bytes => {
+                state.last_error = Some(ConnectorOpError::Io(format!(
+                    "write_reader_read_cb reader returned {n} > max_bytes {max_bytes}"
+                )));
+                ADS_ERR_IO
+            }
             Ok(n) => {
                 // SAFETY: `out_read` is non-null writable.
                 unsafe { *out_read = n };
@@ -4293,7 +4330,7 @@ unsafe extern "C" fn write_reader_read_cb(
             }
             Err(err) => {
                 state.last_error = Some(ConnectorOpError::Io(err.to_string()));
-                ADS_ERR_RESOURCE_LIMIT
+                ADS_ERR_IO
             }
         }
     }))

@@ -53,6 +53,8 @@ pub const ADS_OK: i32 = 0;
 pub const ADS_ERR_INVALID_ARGUMENT: i32 = 1;
 /// `ADS_ERR_BUFFER_TOO_SMALL = 2`
 pub const ADS_ERR_BUFFER_TOO_SMALL: i32 = 2;
+/// `ADS_ERR_IO = 11`
+pub const ADS_ERR_IO: i32 = 11;
 /// `ADS_ERR_RESOURCE_LIMIT = 12`
 pub const ADS_ERR_RESOURCE_LIMIT: i32 = 12;
 /// `ADS_ERR_ABI_VERSION = 13`
@@ -1392,7 +1394,8 @@ pub const ADS_CONNECTOR_WRITE_REQ_V1_4_STRUCT_SIZE: u32 =
 /// The plugin MUST check `backup_uri_buf.cap` strictly BEFORE any remote mutation (returning
 /// `ADS_ERR_BUFFER_TOO_SMALL` safely before mutating). After committing the write, returning
 /// `ADS_ERR_BUFFER_TOO_SMALL` is forbidden: if `new_etag` exceeds `new_etag_buf.cap`, the plugin
-/// writes a prefix, sets `new_etag_truncated = 1`, and returns `ADS_OK`.
+/// writes a prefix ending on a valid UTF-8 character boundary, sets `new_etag_truncated = 1`,
+/// and returns `ADS_OK`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct AdsConnectorWriteResultV1_4 {

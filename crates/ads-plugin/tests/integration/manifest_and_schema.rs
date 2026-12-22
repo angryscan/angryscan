@@ -1165,6 +1165,22 @@ uri_schemes = [""]
 "#,
         ),
         (
+            "whitespace-only string in uri_schemes",
+            r#"
+id = "bad-ws-scheme"
+version = "1.0.0"
+kind = "connector"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=1.0.0"
+capabilities = ["s3"]
+
+[connector]
+category = "file_object"
+uri_schemes = ["   "]
+"#,
+        ),
+        (
             "duplicate uri_schemes",
             r#"
 id = "bad-dup-schemes"
@@ -1178,6 +1194,22 @@ capabilities = ["s3"]
 [connector]
 category = "file_object"
 uri_schemes = ["s3", "s3"]
+"#,
+        ),
+        (
+            "case-insensitive duplicate uri_schemes",
+            r#"
+id = "bad-case-dup-schemes"
+version = "1.0.0"
+kind = "connector"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=1.0.0"
+capabilities = ["s3"]
+
+[connector]
+category = "file_object"
+uri_schemes = ["s3", "S3"]
 "#,
         ),
         (
