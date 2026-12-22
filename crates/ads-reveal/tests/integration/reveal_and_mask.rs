@@ -3806,7 +3806,7 @@ fn utf16_slice_with_odd_base_offset_verifies_boundary_and_decodes_context_cleanl
         expected_hmac,
     );
     resolve_req.source_uri = Some(ok_uri);
-    resolve_req.source_provider = Some(&ok_provider);
+    resolve_req.source_provider = Some(std::sync::Arc::new(ok_provider));
     match FlatFileLocatorResolver.resolve(&resolve_req, &catalog, &key) {
         ResolveOutcome::Resolved(span) => {
             assert_eq!(span.status, SpanVerifyStatus::Verified);

@@ -6,25 +6,35 @@ mod office_pdf_resolver;
 mod structured;
 mod verify_util;
 
+use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 #[cfg(not(unix))]
 use std::io::{Seek, SeekFrom};
 #[cfg(unix)]
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, PermissionsExt};
 
 use ads_mem::{
     AntiBombLimits, ContainerQuotaGuard, MemoryGovernor, MemoryPlan, MemoryProfile, PoolCapacities,
 };
 use ads_reveal::{
     DetectorCatalog, KeyLookup, LocatorResolver, ResolveLocatorRequest, ResolveOutcome,
-    ResolvedContextMeta,
+    ResolvedContextMeta, SourceLocatorProvider, SourceProviderError,
 };
 use ads_types::{Locator, LocatorSegment};
+use tempfile::NamedTempFile;
+use zeroize::Zeroizing;
+
+/// Default maximum bytes buffered into a private temporary file when staging sequential
+/// non-`file://` sources for format-aware reveal (`256 MiB`).
+pub const DEFAULT_MAX_REVEAL_STAGE_BYTES: u64 = 256 * 1024 * 1024;
+
+const SOURCE_BYTE_READER_BLOCK_SIZE: usize = 64 * 1024;
+const SOURCE_BYTE_READER_MAX_BLOCKS: usize = 64; // 64 * 64 KiB = 4 MiB max per reader
 
 use crate::context::ExtractContext;
 use crate::contracts::ExtractError;
@@ -132,6 +142,7 @@ pub struct FormatLocatorResolver {
     governor: Arc<MemoryGovernor>,
     limits: AntiBombLimits,
     delegates: Vec<Arc<dyn LocatorResolverDelegate>>,
+    max_reveal_stage_bytes: u64,
 }
 
 impl fmt::Debug for FormatLocatorResolver {
@@ -181,7 +192,15 @@ impl FormatLocatorResolver {
             governor,
             limits,
             delegates: Vec::new(),
+            max_reveal_stage_bytes: DEFAULT_MAX_REVEAL_STAGE_BYTES,
         }
+    }
+
+    /// Overrides the maximum bytes permitted for bounded sequential temp staging during remote reveal.
+    #[must_use]
+    pub const fn with_max_reveal_stage_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_reveal_stage_bytes = max_bytes;
+        self
     }
 
     /// Registers a [`LocatorResolverDelegate`] for plugin-backed locators.
@@ -276,6 +295,14 @@ impl LocatorResolver for FormatLocatorResolver {
                 .any(|d| d.supports(file_path, locator))
     }
 
+    fn supports_remote(&self, _source_uri: &str, name_hint: &Path, locator: &Locator) -> bool {
+        supports_segments_remote(&locator.segments)
+            || self
+                .delegates
+                .iter()
+                .any(|d| d.supports(name_hint, locator))
+    }
+
     fn resolve(
         &self,
         req: &ResolveLocatorRequest<'_>,
@@ -283,13 +310,7 @@ impl LocatorResolver for FormatLocatorResolver {
         keys: &dyn KeyLookup,
     ) -> ResolveOutcome {
         if let Some(uri) = req.source_uri.filter(|u| ads_reveal::is_non_file_uri(u)) {
-            return ads_reveal::resolve_with_source_provider(
-                req.source_provider,
-                uri,
-                req,
-                catalog,
-                keys,
-            );
+            return self.resolve_remote_uri(uri, req, catalog, keys);
         }
 
         let parsed_fallback;
@@ -307,10 +328,11 @@ impl LocatorResolver for FormatLocatorResolver {
             if let Some(uri) = req.source_uri
                 && req
                     .source_provider
+                    .as_deref()
                     .is_some_and(|p| p.supports(uri, req.locator))
             {
                 return ads_reveal::resolve_with_source_provider(
-                    req.source_provider,
+                    req.source_provider.as_deref(),
                     uri,
                     req,
                     catalog,
@@ -352,6 +374,200 @@ impl LocatorResolver for FormatLocatorResolver {
             env,
         )
     }
+}
+
+impl FormatLocatorResolver {
+    fn resolve_with_remote_source(
+        &self,
+        source: &Arc<dyn RandomAccessSource>,
+        name_hint: Option<&str>,
+        env: ResolveEnv<'_>,
+    ) -> ResolveOutcome {
+        let ctx = self.make_resolve_context();
+        resolve_segments_recursive(
+            source,
+            name_hint,
+            &env.req.locator.segments,
+            Vec::new(),
+            &ctx,
+            env,
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn resolve_remote_uri(
+        &self,
+        uri: &str,
+        req: &ResolveLocatorRequest<'_>,
+        catalog: &dyn DetectorCatalog,
+        keys: &dyn KeyLookup,
+    ) -> ResolveOutcome {
+        let Some(provider) = req.source_provider.as_ref() else {
+            return ResolveOutcome::UnsupportedLocator;
+        };
+        let virtual_path = ads_reveal::uri_name_hint_path(uri);
+        if !self.supports_remote(uri, &virtual_path, req.locator) {
+            return ads_reveal::resolve_with_source_provider(
+                req.source_provider.as_deref(),
+                uri,
+                req,
+                catalog,
+                keys,
+            );
+        }
+
+        // Preflight rule and master key before any remote I/O or temp staging.
+        let (rule, master_key) = match verify_util::preflight_rule_and_key(req, catalog, keys) {
+            Ok(v) => v,
+            Err(outcome) => return *outcome,
+        };
+
+        let env = ResolveEnv {
+            req,
+            rule,
+            master_key: &master_key,
+            delegates: &self.delegates,
+            catalog,
+            keys,
+        };
+        let name_hint = virtual_path.file_name().and_then(|n| n.to_str());
+        let is_top_level_byte_range = is_top_level_file_byte_range(&req.locator.segments);
+        let has_format_ext = is_top_level_byte_range_format(&virtual_path);
+
+        // 1. Prefer random-access SourceByteReader when content_len + read_at are available.
+        match provider.content_len(uri) {
+            Ok(Some(total_len)) => {
+                let source = Arc::new(SourceByteReader::new(
+                    Arc::clone(provider),
+                    uri.to_owned(),
+                    total_len,
+                ));
+                let probe_result: io::Result<([u8; 64], usize)> = if total_len == 0 {
+                    match provider.read_at(uri, 0, 0) {
+                        Ok(Some(_)) => Ok(([0u8; 64], 0)),
+                        Ok(None) | Err(SourceProviderError::UnsupportedLocator) => Err(
+                            io::Error::new(io::ErrorKind::Unsupported, "read_at unsupported"),
+                        ),
+                        Err(SourceProviderError::Io(msg)) => Err(io::Error::other(msg)),
+                    }
+                } else {
+                    let mut head = [0u8; 64];
+                    read_head_from_source(&*source, &mut head).map(|filled| (head, filled))
+                };
+
+                match probe_result {
+                    Ok((head, filled)) => {
+                        if is_top_level_byte_range
+                            && !has_format_ext
+                            && !crate::rtf::is_rtf_magic(&head[..filled])
+                        {
+                            return ads_reveal::resolve_with_source_provider(
+                                req.source_provider.as_deref(),
+                                uri,
+                                req,
+                                catalog,
+                                keys,
+                            );
+                        }
+                        let ra_source: Arc<dyn RandomAccessSource> = source;
+                        return self.resolve_with_remote_source(&ra_source, name_hint, env);
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Unsupported => {}
+                    Err(err) => return ResolveOutcome::IoError(err.to_string()),
+                }
+            }
+            Ok(None) | Err(SourceProviderError::UnsupportedLocator) => {}
+            Err(SourceProviderError::Io(msg)) => return ResolveOutcome::IoError(msg),
+        }
+
+        // 2. Fallback to bounded sequential temp staging when open_sequential is available.
+        match provider.open_sequential(uri) {
+            Ok(Some(mut reader)) => {
+                let staged = if is_top_level_byte_range && !has_format_ext {
+                    // Probe first 64 bytes directly from stream before staging to disk.
+                    let mut head = [0u8; 64];
+                    let filled = match read_head_from_reader(&mut *reader, &mut head) {
+                        Ok(n) => n,
+                        Err(err) => return ResolveOutcome::IoError(err.to_string()),
+                    };
+                    if !crate::rtf::is_rtf_magic(&head[..filled]) {
+                        drop(reader);
+                        return ads_reveal::resolve_with_source_provider(
+                            req.source_provider.as_deref(),
+                            uri,
+                            req,
+                            catalog,
+                            keys,
+                        );
+                    }
+                    let mut chained = io::Cursor::new(&head[..filled]).chain(reader);
+                    match stage_sequential_to_temp(&mut chained, self.max_reveal_stage_bytes) {
+                        Ok(s) => s,
+                        Err(msg) => return ResolveOutcome::IoError(msg),
+                    }
+                } else {
+                    match stage_sequential_to_temp(&mut *reader, self.max_reveal_stage_bytes) {
+                        Ok(s) => s,
+                        Err(msg) => return ResolveOutcome::IoError(msg),
+                    }
+                };
+                let source: Arc<dyn RandomAccessSource> = Arc::new(staged);
+                return self.resolve_with_remote_source(&source, name_hint, env);
+            }
+            Ok(None) | Err(SourceProviderError::UnsupportedLocator) => {}
+            Err(SourceProviderError::Io(msg)) => return ResolveOutcome::IoError(msg),
+        }
+
+        // 3. Fast path for DbRecord / slice-only providers.
+        ads_reveal::resolve_with_source_provider(
+            req.source_provider.as_deref(),
+            uri,
+            req,
+            catalog,
+            keys,
+        )
+    }
+}
+
+fn is_top_level_file_byte_range(segments: &[LocatorSegment]) -> bool {
+    if matches!(segments.first(), Some(LocatorSegment::ArchiveEntry { .. })) {
+        return false;
+    }
+    let (tail, _) = ads_reveal::strip_trailing_utf8_span(segments);
+    matches!(tail, [LocatorSegment::FileByteRange { .. }])
+}
+
+fn supports_segments_remote(segments: &[LocatorSegment]) -> bool {
+    if is_top_level_file_byte_range(segments) {
+        return true;
+    }
+    supports_segments(segments, None)
+}
+
+fn read_head_from_source(source: &dyn RandomAccessSource, head: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0usize;
+    while filled < head.len() {
+        match source.read_at(filled as u64, &mut head[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(filled)
+}
+
+fn read_head_from_reader(reader: &mut dyn Read, head: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0usize;
+    while filled < head.len() {
+        match reader.read(&mut head[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(filled)
 }
 
 fn supports_segments(segments: &[LocatorSegment], file_path: Option<&Path>) -> bool {
@@ -471,14 +687,253 @@ impl FileRandomAccessSource {
         let canonical = fs::canonicalize(path)?;
         let file = File::open(&canonical)?;
         let len = file.metadata()?.len();
-        Ok(Self {
+        Ok(Self::from_file(file, len))
+    }
+
+    pub(crate) fn from_file(file: File, len: u64) -> Self {
+        Self {
             #[cfg(unix)]
             file,
             #[cfg(not(unix))]
             file: Mutex::new(file),
             len,
-        })
+        }
     }
+}
+
+struct BlockLruEntry {
+    last_used: u64,
+    data: Arc<[u8]>,
+}
+
+struct BlockLruState {
+    tick: u64,
+    blocks: HashMap<u64, BlockLruEntry>,
+}
+
+impl BlockLruState {
+    fn new() -> Self {
+        Self {
+            tick: 0,
+            blocks: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, block_index: u64) -> Option<Arc<[u8]>> {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let entry = self.blocks.get_mut(&block_index)?;
+        entry.last_used = tick;
+        Some(Arc::clone(&entry.data))
+    }
+
+    fn insert(&mut self, block_index: u64, data: Arc<[u8]>) {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        if !self.blocks.contains_key(&block_index)
+            && self.blocks.len() >= SOURCE_BYTE_READER_MAX_BLOCKS
+        {
+            if let Some((&evict_key, _)) = self.blocks.iter().min_by_key(|(_, e)| e.last_used) {
+                self.blocks.remove(&evict_key);
+            }
+        }
+        self.blocks.insert(
+            block_index,
+            BlockLruEntry {
+                last_used: tick,
+                data,
+            },
+        );
+    }
+}
+
+/// Thread-safe [`RandomAccessSource`] backed by a remote [`SourceLocatorProvider::read_at`]
+/// with a 64 KiB read-ahead LRU block cache (bounded to `<= 4 MiB` per object).
+pub struct SourceByteReader {
+    provider: Arc<dyn SourceLocatorProvider>,
+    uri: String,
+    total_len: u64,
+    cache: Mutex<BlockLruState>,
+}
+
+impl fmt::Debug for SourceByteReader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SourceByteReader")
+            .field("provider", &self.provider.provider_name())
+            .field("uri", &self.uri)
+            .field("total_len", &self.total_len)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SourceByteReader {
+    /// Creates a [`SourceByteReader`] over `provider` for `uri` with known `total_len`.
+    #[must_use]
+    pub fn new(provider: Arc<dyn SourceLocatorProvider>, uri: String, total_len: u64) -> Self {
+        Self {
+            provider,
+            uri,
+            total_len,
+            cache: Mutex::new(BlockLruState::new()),
+        }
+    }
+
+    fn load_block(&self, block_index: u64) -> io::Result<Arc<[u8]>> {
+        {
+            let mut guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(hit) = guard.get(block_index) {
+                return Ok(hit);
+            }
+        }
+
+        let block_start = block_index.saturating_mul(SOURCE_BYTE_READER_BLOCK_SIZE as u64);
+        if block_start >= self.total_len {
+            return Ok(Arc::from([]));
+        }
+        let want = usize::try_from(
+            (self.total_len - block_start).min(SOURCE_BYTE_READER_BLOCK_SIZE as u64),
+        )
+        .unwrap_or(SOURCE_BYTE_READER_BLOCK_SIZE);
+
+        let mut block = Vec::with_capacity(want);
+        while block.len() < want {
+            let cur_off = block_start.saturating_add(block.len() as u64);
+            let rem = want - block.len();
+            let chunk = self
+                .provider
+                .read_at(&self.uri, cur_off, rem)
+                .map_err(|e| match e {
+                    SourceProviderError::UnsupportedLocator => {
+                        io::Error::new(io::ErrorKind::Unsupported, e.to_string())
+                    }
+                    SourceProviderError::Io(msg) => io::Error::other(msg),
+                })?
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "source provider does not support read_at",
+                    )
+                })?;
+            if chunk.is_empty() {
+                break;
+            }
+            let take = chunk.len().min(rem);
+            block.extend_from_slice(&chunk[..take]);
+        }
+
+        let arc: Arc<[u8]> = Arc::from(block);
+        let mut guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(block_index, Arc::clone(&arc));
+        Ok(arc)
+    }
+}
+
+impl RandomAccessSource for SourceByteReader {
+    fn len(&self) -> u64 {
+        self.total_len
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        if offset >= self.total_len || buf.is_empty() {
+            return Ok(0);
+        }
+        let max_total =
+            usize::try_from((self.total_len - offset).min(buf.len() as u64)).unwrap_or(0);
+        if max_total == 0 {
+            return Ok(0);
+        }
+
+        let mut written = 0usize;
+        while written < max_total {
+            let cur_off = offset.saturating_add(written as u64);
+            let block_index = cur_off / (SOURCE_BYTE_READER_BLOCK_SIZE as u64);
+            let block_offset =
+                usize::try_from(cur_off % (SOURCE_BYTE_READER_BLOCK_SIZE as u64)).unwrap_or(0);
+            let block = self.load_block(block_index)?;
+            let slice: &[u8] = &block;
+            if block_offset >= slice.len() {
+                break;
+            }
+            let avail = slice.len() - block_offset;
+            let to_copy = avail.min(max_total - written);
+            buf[written..written + to_copy]
+                .copy_from_slice(&slice[block_offset..block_offset + to_copy]);
+            written += to_copy;
+        }
+        Ok(written)
+    }
+}
+
+#[derive(Debug)]
+struct StagedTempFileSource {
+    inner: FileRandomAccessSource,
+    _temp: NamedTempFile,
+}
+
+impl RandomAccessSource for StagedTempFileSource {
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read_at(offset, buf)
+    }
+}
+
+fn stage_sequential_to_temp(
+    reader: &mut dyn Read,
+    max_bytes: u64,
+) -> Result<StagedTempFileSource, String> {
+    let mut tmp = tempfile::Builder::new()
+        .prefix("ads-reveal-stage-")
+        .tempfile()
+        .map_err(|e| format!("failed to create sequential reveal stage file: {e}"))?;
+
+    #[cfg(unix)]
+    tmp.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("failed to set 0600 permissions on reveal stage file: {e}"))?;
+
+    #[cfg(windows)]
+    ads_reveal::set_restricted_file_dacl(tmp.path())
+        .map_err(|e| format!("failed to restrict Windows DACL on reveal stage file: {e}"))?;
+
+    let mut limited = reader.take(max_bytes.saturating_add(1));
+    let mut total_written = 0u64;
+    let mut buf = Zeroizing::new(vec![0u8; 64 * 1024]);
+    loop {
+        let n = match limited.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(format!("sequential reveal read failed: {err}")),
+        };
+        total_written = total_written.saturating_add(n as u64);
+        if total_written > max_bytes {
+            return Err(format!(
+                "sequential reveal staging exceeded limit of {max_bytes} bytes"
+            ));
+        }
+        tmp.as_file_mut()
+            .write_all(&buf[..n])
+            .map_err(|e| format!("sequential reveal stage write failed: {e}"))?;
+    }
+    tmp.as_file_mut()
+        .flush()
+        .map_err(|e| format!("sequential reveal stage flush failed: {e}"))?;
+    let read_file = tmp
+        .reopen()
+        .map_err(|e| format!("failed to reopen sequential reveal stage file: {e}"))?;
+    Ok(StagedTempFileSource {
+        inner: FileRandomAccessSource::from_file(read_file, total_written),
+        _temp: tmp,
+    })
 }
 
 impl RandomAccessSource for FileRandomAccessSource {

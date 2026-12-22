@@ -1529,7 +1529,7 @@ fn assert_reveal_jsonl(
         &PostScanExportOptions {
             format: ExportFormat::Jsonl,
             include_raw_values: true,
-            reveal_on_export: Some(ctx),
+            reveal_on_export: Some(ctx.clone()),
             localizer: l.clone(),
             packs,
             ..PostScanExportOptions::default()
@@ -1648,7 +1648,7 @@ fn assert_reveal_jsonl_and_csv(
     ctx: RevealOnExportContext<'_>,
     l: &Localizer,
 ) {
-    assert_reveal_jsonl(ro, packs, ctx, l);
+    assert_reveal_jsonl(ro, packs, ctx.clone(), l);
     assert_reveal_csv(ro, packs, ctx, l);
 }
 
@@ -1665,7 +1665,7 @@ fn assert_reveal_sarif_and_html(
         &PostScanExportOptions {
             format: ExportFormat::Sarif,
             include_raw_values: true,
-            reveal_on_export: Some(ctx),
+            reveal_on_export: Some(ctx.clone()),
             localizer: l.clone(),
             packs,
             ..PostScanExportOptions::default()
@@ -1728,7 +1728,7 @@ fn assert_reveal_sarif_html_xlsx(
     ctx: RevealOnExportContext<'_>,
     l: &Localizer,
 ) {
-    assert_reveal_sarif_and_html(ro, packs, ctx, l);
+    assert_reveal_sarif_and_html(ro, packs, ctx.clone(), l);
 
     let mut xlsx_buf = Vec::new();
     export_scan_to_writer(
@@ -1844,8 +1844,8 @@ fn include_raw_values_and_reveal_on_export_across_all_five_formats() {
 
     for locale in ["en", "ru"] {
         let l = Localizer::new(locale);
-        assert_reveal_jsonl_and_csv(&ro, &packs, ctx, &l);
-        assert_reveal_sarif_html_xlsx(&ro, &packs, &hmacs, ctx, &l);
+        assert_reveal_jsonl_and_csv(&ro, &packs, ctx.clone(), &l);
+        assert_reveal_sarif_html_xlsx(&ro, &packs, &hmacs, ctx.clone(), &l);
     }
 }
 

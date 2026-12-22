@@ -472,10 +472,10 @@ impl Workspace {
         &self.exporter_registry
     }
 
-    pub(crate) fn composite_source_provider(&self) -> Option<&dyn SourceLocatorProvider> {
+    pub(crate) fn composite_source_provider(&self) -> Option<Arc<dyn SourceLocatorProvider>> {
         self.composite_source_provider
-            .as_deref()
-            .map(|p| p as &dyn SourceLocatorProvider)
+            .as_ref()
+            .map(|p| Arc::clone(p) as Arc<dyn SourceLocatorProvider>)
     }
 
     pub(crate) fn build_format_resolver(&self) -> FormatLocatorResolver {

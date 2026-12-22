@@ -21,7 +21,7 @@ use crate::uri::parse_file_uri_to_path;
 use crate::workspace::Workspace;
 
 /// Options controlling [`RevealContextService`] sanitization mode and window size.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct RevealContextOptions<'a> {
     /// Context sanitization mode (defaults to [`ContextDisplayMode::MaskAllFindings`]).
     pub mode: ContextDisplayMode,
@@ -30,7 +30,7 @@ pub struct RevealContextOptions<'a> {
     /// Optional external plugin validator host.
     pub custom_validator: Option<&'a dyn CustomValidator>,
     /// Optional URI-agnostic source provider overriding workspace-registered providers.
-    pub source_provider: Option<&'a dyn SourceLocatorProvider>,
+    pub source_provider: Option<Arc<dyn SourceLocatorProvider>>,
     /// Optional explicit override for whether the scan had external ML analyzers enabled.
     /// When `None`, inferred from `ScanMeta.active_analyzers` (for scan reveals) or from
     /// `finding.flags`, trailing `Utf8Span`, and `workspace.analyzer_backends()` (for direct reveals).
@@ -125,6 +125,7 @@ impl<'a> RevealContextService<'a> {
         });
         let effective_provider = options
             .source_provider
+            .clone()
             .or_else(|| self.workspace.composite_source_provider());
 
         let mut outcomes = Vec::with_capacity(targets.len());
@@ -159,7 +160,7 @@ impl<'a> RevealContextService<'a> {
             outcomes.push(service.reveal_context_with_provider(
                 &req,
                 self.workspace.key_registry(),
-                effective_provider,
+                effective_provider.clone(),
             ));
         }
         Ok(outcomes)
@@ -388,6 +389,7 @@ impl<'a> RevealContextService<'a> {
         });
         let effective_provider = options
             .source_provider
+            .clone()
             .or_else(|| self.workspace.composite_source_provider());
         let req = RevealContextRequest {
             file_path,

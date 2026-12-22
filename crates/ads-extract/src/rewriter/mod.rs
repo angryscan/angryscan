@@ -58,6 +58,10 @@ impl FormatRewriter for NonGoalExtensionRewriter {
         "non-goal-guard"
     }
 
+    fn is_rejection_guard(&self) -> bool {
+        true
+    }
+
     fn supports(&self, file_path: &Path, _items: &[MaskItem], _options: &MaskOptions<'_>) -> bool {
         has_non_goal_extension(file_path)
     }

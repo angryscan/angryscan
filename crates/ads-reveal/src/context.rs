@@ -18,6 +18,7 @@ use crate::key::KeyLookup;
 use crate::resolver::{
     DEFAULT_CONTEXT_RADIUS_CHARS, FlatFileLocatorResolver, LocatorResolver, ResolveLocatorRequest,
     ResolveOutcome, ResolvedContextMeta, head_chars, resolve_with_source_provider, tail_chars,
+    uri_name_hint_path,
 };
 use crate::source_provider::{SourceLocatorProvider, is_non_file_uri, parse_file_uri_to_path};
 use crate::verify::{
@@ -393,9 +394,9 @@ impl RevealContextService {
         &self,
         req: &RevealContextRequest<'_>,
         keys: &dyn KeyLookup,
-        source_provider: Option<&dyn SourceLocatorProvider>,
+        source_provider: Option<Arc<dyn SourceLocatorProvider>>,
     ) -> RevealContextOutcome {
-        let effective_provider = source_provider.or(self.source_provider.as_deref());
+        let effective_provider = source_provider.or_else(|| self.source_provider.clone());
         let resolve_radius = match req.mode {
             ContextDisplayMode::MaskAllFindings => req
                 .context_radius_chars
@@ -416,19 +417,20 @@ impl RevealContextService {
             encoding: req.encoding.clone(),
             context_radius_chars: resolve_radius,
             custom_validator: req.custom_validator,
-            source_provider: effective_provider,
+            source_provider: effective_provider.clone(),
             restrict_context_to_leaf: req.scan_had_analyzers
                 && req.mode == ContextDisplayMode::MaskAllFindings,
         };
 
         let outcome = if let Some(uri) = req.source_uri.filter(|u| is_non_file_uri(u)) {
-            let Some(provider) = effective_provider else {
+            let Some(provider) = effective_provider.as_deref() else {
                 return RevealContextOutcome::UnsupportedLocator;
             };
+            let virtual_path = uri_name_hint_path(uri);
             if let Some(resolver) = self
                 .resolvers
                 .iter()
-                .find(|r| r.supports(req.file_path, req.locator))
+                .find(|r| r.supports_remote(uri, &virtual_path, req.locator))
             {
                 resolver.resolve(&resolve_req, &self.catalog, keys)
             } else {
@@ -452,10 +454,12 @@ impl RevealContextService {
             {
                 resolver.resolve(&resolve_req, &self.catalog, keys)
             } else if let Some(uri) = req.source_uri
-                && effective_provider.is_some_and(|p| p.supports(uri, req.locator))
+                && effective_provider
+                    .as_deref()
+                    .is_some_and(|p| p.supports(uri, req.locator))
             {
                 resolve_with_source_provider(
-                    effective_provider,
+                    effective_provider.as_deref(),
                     uri,
                     &resolve_req,
                     &self.catalog,

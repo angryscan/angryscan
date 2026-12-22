@@ -243,7 +243,8 @@ pub(crate) fn inspect_file_dacl(
     }))
 }
 
-pub(crate) fn set_restricted_file_dacl(path: &Path) -> Result<(), KeyProviderError> {
+/// Restricts the file DACL at `path` to the current user, `LocalSystem`, and `Administrators`.
+pub fn set_restricted_file_dacl(path: &Path) -> Result<(), KeyProviderError> {
     let token_buf = current_process_token_user_bytes()?;
     let token_user = unsafe { &*(token_buf.as_ptr().cast::<TOKEN_USER>()) };
     let user_sid = token_user.User.Sid;

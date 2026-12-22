@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
 use std::path::Path;
+use std::time::{Duration, SystemTime};
 
 use ads_sink::ScanLifecycleState;
 use ads_types::{ReadPlan, sanitize_uri};
@@ -335,7 +336,71 @@ pub(crate) fn cleanup_orphaned_temp_files(
         }
     }
 
+    report.removed_temp_files +=
+        cleanup_mask_stage_dir(&paths.mask_stage_dir(), Duration::from_secs(60))?;
+
     Ok(report)
+}
+
+fn cleanup_mask_stage_dir(mask_stage_dir: &Path, grace: Duration) -> Result<usize, ConfigError> {
+    if !is_real_dir(mask_stage_dir) {
+        return Ok(0);
+    }
+    let entries = match fs::read_dir(mask_stage_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(ConfigError::io(mask_stage_dir, err)),
+    };
+    let mut removed = 0usize;
+    for entry in entries {
+        let entry = entry.map_err(|err| ConfigError::io(mask_stage_dir, err))?;
+        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !name.starts_with("run-") {
+            continue;
+        }
+        let run_dir = entry.path();
+        let lock_path = run_dir.join(".run.lock");
+        match OpenOptions::new().read(true).write(true).open(&lock_path) {
+            Ok(lock_file) => {
+                let acquired = match FileExt::try_lock_exclusive(&lock_file) {
+                    Ok(true) => true,
+                    Ok(false) => false,
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => false,
+                    Err(err) => return Err(ConfigError::io(&lock_path, err)),
+                };
+                if !acquired {
+                    continue;
+                }
+                let _ = FileExt::unlock(&lock_file);
+                // Explicitly drop handle before remove_dir_all (required on Windows).
+                drop(lock_file);
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                let is_within_grace = entry
+                    .metadata()
+                    .and_then(|meta| meta.modified())
+                    .ok()
+                    .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
+                    .is_none_or(|age| age < grace);
+                if is_within_grace {
+                    continue;
+                }
+            }
+            Err(err) => return Err(ConfigError::io(&lock_path, err)),
+        }
+
+        match fs::remove_dir_all(&run_dir) {
+            Ok(()) => removed += 1,
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(ConfigError::io(&run_dir, err)),
+        }
+    }
+    Ok(removed)
 }
 
 fn read_valid_index(index_path: &Path) -> Option<ScanIndex> {
@@ -459,4 +524,31 @@ where
         }
     }
     Ok(removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn cleanup_mask_stage_dir_removes_unlocked_run_without_lock_file_after_grace_window() {
+        let temp = TempDir::new().expect("temp dir");
+        let stage_dir = temp.path().join("tmp").join("mask-stage");
+        let run_dir = stage_dir.join("run-expired-no-lock");
+        fs::create_dir_all(&run_dir).expect("create run dir");
+        fs::write(run_dir.join("staged.csv"), b"orphan").expect("write staged file");
+
+        // Within 60s grace window -> preserved
+        let kept = cleanup_mask_stage_dir(&stage_dir, Duration::from_secs(60))
+            .expect("cleanup within grace");
+        assert_eq!(kept, 0);
+        assert!(run_dir.is_dir());
+
+        // Past grace window (Duration::ZERO) -> removed
+        let removed =
+            cleanup_mask_stage_dir(&stage_dir, Duration::ZERO).expect("cleanup past grace");
+        assert_eq!(removed, 1);
+        assert!(!run_dir.exists());
+    }
 }

@@ -393,6 +393,12 @@ impl WorkspacePaths {
         self.scans_dir().join(".index.lock")
     }
 
+    /// Path to `tmp/mask-stage/` under `data_dir` (never `config_dir` in `Installed` mode).
+    #[must_use]
+    pub fn mask_stage_dir(&self) -> PathBuf {
+        self.data_dir().join("tmp").join("mask-stage")
+    }
+
     /// Returns a deterministic workspace identifier derived from the canonicalized data directory path
     /// (stable before and after `init_dirs()`).
     #[must_use]

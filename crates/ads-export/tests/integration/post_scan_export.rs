@@ -1037,7 +1037,7 @@ fn post_scan_reveal_on_export_supports_distinct_jsonl_and_csv_columns() {
             format: ExportFormat::Jsonl,
             group_by: ExportGroupBy::Value,
             include_raw_values: true,
-            reveal_on_export: Some(ctx),
+            reveal_on_export: Some(ctx.clone()),
             localizer: localizer.clone(),
             packs,
             ..PostScanExportOptions::default()
@@ -1682,7 +1682,7 @@ fn gate8_f2_distinct_reveal_skips_deleted_file_with_many_occurrences_to_intact_f
             format: ExportFormat::Jsonl,
             group_by: ExportGroupBy::Value,
             include_raw_values: true,
-            reveal_on_export: Some(ctx),
+            reveal_on_export: Some(ctx.clone()),
             localizer: Localizer::new("en"),
             packs,
             ..PostScanExportOptions::default()
@@ -1738,7 +1738,7 @@ fn gate8_f3_reveal_on_export_succeeds_for_sarif_html_xlsx_and_csv() {
         &PostScanExportOptions {
             format: ExportFormat::Sarif,
             include_raw_values: true,
-            reveal_on_export: Some(ctx),
+            reveal_on_export: Some(ctx.clone()),
             localizer: Localizer::new("en"),
             packs,
             ..PostScanExportOptions::default()
@@ -1759,7 +1759,7 @@ fn gate8_f3_reveal_on_export_succeeds_for_sarif_html_xlsx_and_csv() {
         &PostScanExportOptions {
             format: ExportFormat::Html,
             include_raw_values: true,
-            reveal_on_export: Some(ctx),
+            reveal_on_export: Some(ctx.clone()),
             localizer: Localizer::new("en"),
             packs,
             ..PostScanExportOptions::default()
@@ -2046,7 +2046,7 @@ fn post_scan_reveal_on_export_supports_non_file_uri_with_provider_and_marks_unsu
                 keys: &valid_key,
                 resolver: &resolver,
                 custom_validator: None,
-                source_provider: Some(&PgExportProvider),
+                source_provider: Some(Arc::new(PgExportProvider)),
             }),
             localizer: Localizer::new("en"),
             packs,

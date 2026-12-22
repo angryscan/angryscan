@@ -15,6 +15,12 @@ pub trait FormatRewriter: Send + Sync {
     /// Returns `true` if this rewriter handles `(file_path, items, options)`.
     fn supports(&self, file_path: &Path, items: &[MaskItem], options: &MaskOptions<'_>) -> bool;
 
+    /// Returns `true` when this rewriter is a rejection guard (such as a non-goal extension guard)
+    /// that intentionally rejects matching files with `UnsupportedLocator`.
+    fn is_rejection_guard(&self) -> bool {
+        false
+    }
+
     /// Executes transactional masking for `items` in `file_path`.
     fn mask_batch(
         &self,
@@ -111,6 +117,23 @@ impl MaskDispatcher {
     #[must_use]
     pub fn rewriter_names(&self) -> Vec<&'static str> {
         self.rewriters.iter().map(|r| r.rewriter_name()).collect()
+    }
+
+    /// Returns `true` if a non-guard [`FormatRewriter`] supports `(virtual_path, items, opts)`
+    /// without performing any disk I/O.
+    #[must_use]
+    pub fn can_handle(
+        &self,
+        virtual_path: &Path,
+        items: &[MaskItem],
+        opts: &MaskOptions<'_>,
+    ) -> bool {
+        for rewriter in &self.rewriters {
+            if rewriter.supports(virtual_path, items, opts) {
+                return !rewriter.is_rejection_guard();
+            }
+        }
+        false
     }
 
     /// Dispatches a single [`MaskItem`] to the first supporting [`FormatRewriter`].
