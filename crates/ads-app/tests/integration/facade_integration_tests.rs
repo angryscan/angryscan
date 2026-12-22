@@ -1051,6 +1051,7 @@ fn mask_service_dry_run_out_multi_root_collision_inplace_and_signed_docx() {
             obj_a_id,
             &MaskRequestOptions::new(MaskMode::InPlace {
                 backup_ext: Some(String::from(".bak")),
+                fallback_out: None,
             }),
         )
         .expect("inplace");
@@ -4306,7 +4307,10 @@ fn profile_user_regexes_scan_reveal_mask_manifest_and_fingerprint_stability() {
     let mask_report = mask_svc
         .mask_scan(
             scan_ulid,
-            &MaskRequestOptions::new(MaskMode::InPlace { backup_ext: None }),
+            &MaskRequestOptions::new(MaskMode::InPlace {
+                backup_ext: None,
+                fallback_out: None,
+            }),
         )
         .expect("mask_scan");
     assert_eq!(mask_report.masked_objects, 1);
