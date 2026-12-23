@@ -939,6 +939,7 @@ fn rejects_tampered_type_spec_version_length_and_sha256() {
             &tmp.path().join("staging"),
             &trust,
             &BundleStreamLimits::default(),
+            NOW_UNIX,
         ),
         Err(TufError::HashMismatch { .. })
     ));
@@ -1184,6 +1185,7 @@ fn target_name_validation_rejects_traversal_before_transport_call() {
                 &tmp.path().join("staging"),
                 &trust,
                 &BundleStreamLimits::default(),
+                NOW_UNIX,
             )
             .expect_err("unsafe target must fail");
         assert!(matches!(err, TufError::UnsafeTargetName(_)));
@@ -1284,6 +1286,7 @@ fn target_install_enforces_bundle_signature_and_custom_metadata_match() {
             &staging_ok,
             &full_trust,
             &BundleStreamLimits::default(),
+            NOW_UNIX,
         )
         .expect("happy path install");
     assert_eq!(installed.index.modules.len(), 1);
@@ -1312,6 +1315,7 @@ fn target_install_enforces_bundle_signature_and_custom_metadata_match() {
             &staging_bad_sig,
             &root_only_trust,
             &BundleStreamLimits::default(),
+            NOW_UNIX,
         )
         .expect_err("untrusted index.sig must fail");
     assert!(matches!(err, TufError::Bundle(_)));
@@ -1368,6 +1372,7 @@ fn target_install_enforces_bundle_signature_and_custom_metadata_match() {
             &staging_mm,
             &full_trust,
             &BundleStreamLimits::default(),
+            NOW_UNIX,
         )
         .expect_err("custom metadata mismatch must fail before install");
     assert!(matches!(err, TufError::BundleMetadataMismatch(_)));
@@ -1572,6 +1577,7 @@ fn hashing_writer_rejects_oversized_target_from_unbounded_transport() {
             &staging_dir,
             &trust,
             &BundleStreamLimits::default(),
+            NOW_UNIX,
         )
         .expect_err("oversized stream must fail");
     assert!(matches!(err, TufError::SizeLimitExceeded { .. }));
@@ -1817,6 +1823,7 @@ fn fetch_and_install_consistent_snapshot_false_and_file_transport_target_checks(
             &staging_dir,
             &full_trust,
             &BundleStreamLimits::default(),
+            NOW_UNIX,
         )
         .expect("install consistent_snapshot=false");
     assert_eq!(installed.index.modules.len(), 1);
@@ -1929,4 +1936,340 @@ fn root_keyid_computed_over_raw_key_json_with_extra_fields() {
     let root = verify_bootstrap_root(&root_bytes, &RegistryTrustStore::empty(), None, true)
         .expect("root with extra keyid_hash_algorithms field must verify");
     assert_eq!(root.version, 1);
+}
+
+// =========================================================================
+// 17. Gate 3 regressions: F8 (freeze check in fetch_and_install_target),
+//     F2/F9 (full TufModuleDescriptor match), F3 (same-version equivocation
+//     for timestamp & targets), F5 (pre-transport target length vs limits)
+// =========================================================================
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn fetch_and_install_target_rejects_expired_cached_roles_without_transport_call() {
+    let fixture = TestRepoFixture::build(true);
+    let trust = fixture.trust_store();
+
+    let custom = TargetBundleCustom {
+        modules: vec![TufModuleDescriptor {
+            id: String::from("my-validator"),
+            version: Version::new(1, 0, 0),
+            kind: PluginKind::Validator,
+            abi: PluginAbi::NativeCAbi,
+            target_triple: String::from("x86_64-unknown-linux-gnu"),
+            requires_core: VersionReq::parse(">=1.0.0").expect("req"),
+        }],
+    };
+
+    for expired_role in ["root", "timestamp", "snapshot", "targets"] {
+        let root_exp = if expired_role == "root" {
+            PAST_UNIX
+        } else {
+            FUTURE_UNIX
+        };
+        let ts_exp = if expired_role == "timestamp" {
+            PAST_UNIX
+        } else {
+            FUTURE_UNIX
+        };
+        let snap_exp = if expired_role == "snapshot" {
+            PAST_UNIX
+        } else {
+            FUTURE_UNIX
+        };
+        let targets_exp = if expired_role == "targets" {
+            PAST_UNIX
+        } else {
+            FUTURE_UNIX
+        };
+
+        let mut targets_map = BTreeMap::new();
+        targets_map.insert(
+            fixture.target_name.clone(),
+            target_file_meta_from_bytes(&fixture.bundle_bytes, Some(custom.clone())),
+        );
+        let targets = build_targets_metadata(1, targets_exp, targets_map);
+        let targets_bytes = sign_metadata(targets, &[&fixture.targets_sk]).expect("sign targets");
+
+        let snap = build_snapshot_metadata(1, snap_exp, 1, &targets_bytes);
+        let snap_bytes = sign_metadata(snap, &[&fixture.snap_sk]).expect("sign snap");
+
+        let ts = build_timestamp_metadata(1, ts_exp, 1, &snap_bytes);
+        let ts_bytes = sign_metadata(ts, &[&fixture.ts_sk]).expect("sign ts");
+
+        let root = build_root_metadata(
+            1,
+            root_exp,
+            true,
+            RoleKeys {
+                keys: &[&fixture.root_sk],
+                threshold: 1,
+            },
+            RoleKeys {
+                keys: &[&fixture.ts_sk],
+                threshold: 1,
+            },
+            RoleKeys {
+                keys: &[&fixture.snap_sk],
+                threshold: 1,
+            },
+            RoleKeys {
+                keys: &[&fixture.targets_sk],
+                threshold: 1,
+            },
+        )
+        .expect("build root");
+        let root_bytes = sign_metadata(root, &[&fixture.root_sk]).expect("sign root");
+
+        let client = TufClient::from_cached_raw(ads_plugin::tuf::TufMetadataRaw {
+            root: root_bytes,
+            timestamp: ts_bytes,
+            snapshot: snap_bytes,
+            targets: targets_bytes,
+        })
+        .expect("from_cached_raw allows expired cache for refresh");
+
+        let transport = fixture.to_map_transport();
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let err = client
+            .fetch_and_install_target(
+                &fixture.target_name,
+                &transport,
+                &tmp.path().join("modules"),
+                &tmp.path().join("staging"),
+                &trust,
+                &BundleStreamLimits::default(),
+                NOW_UNIX,
+            )
+            .expect_err("expired cached role must be rejected");
+        assert!(
+            matches!(err, TufError::MetadataExpired { ref role, .. } if role == expired_role),
+            "expected MetadataExpired for '{expired_role}', got {err:?}"
+        );
+        assert_eq!(
+            transport.call_count(),
+            0,
+            "transport must NOT be called when cached '{expired_role}' is expired"
+        );
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn verify_custom_matches_index_rejects_kind_abi_and_requires_core_mismatch() {
+    let fixture = TestRepoFixture::build(true);
+    let trust = fixture.trust_store();
+
+    let mismatch_cases: [(&str, TufModuleDescriptor); 3] = [
+        (
+            "kind",
+            TufModuleDescriptor {
+                id: String::from("my-validator"),
+                version: Version::new(1, 0, 0),
+                kind: PluginKind::Analyzer,
+                abi: PluginAbi::NativeCAbi,
+                target_triple: String::from("x86_64-unknown-linux-gnu"),
+                requires_core: VersionReq::parse(">=1.0.0").expect("req"),
+            },
+        ),
+        (
+            "abi",
+            TufModuleDescriptor {
+                id: String::from("my-validator"),
+                version: Version::new(1, 0, 0),
+                kind: PluginKind::Validator,
+                abi: PluginAbi::WasmWit,
+                target_triple: String::from("x86_64-unknown-linux-gnu"),
+                requires_core: VersionReq::parse(">=1.0.0").expect("req"),
+            },
+        ),
+        (
+            "requires_core",
+            TufModuleDescriptor {
+                id: String::from("my-validator"),
+                version: Version::new(1, 0, 0),
+                kind: PluginKind::Validator,
+                abi: PluginAbi::NativeCAbi,
+                target_triple: String::from("x86_64-unknown-linux-gnu"),
+                requires_core: VersionReq::parse(">=2.0.0").expect("req"),
+            },
+        ),
+    ];
+
+    let sha = hex::encode(Sha256::digest(&fixture.bundle_bytes));
+    for (field_name, bad_desc) in mismatch_cases {
+        let mut targets_map = BTreeMap::new();
+        targets_map.insert(
+            fixture.target_name.clone(),
+            target_file_meta_from_bytes(
+                &fixture.bundle_bytes,
+                Some(TargetBundleCustom {
+                    modules: vec![bad_desc],
+                }),
+            ),
+        );
+        let targets = build_targets_metadata(1, FUTURE_UNIX, targets_map);
+        let targets_bytes = sign_metadata(targets, &[&fixture.targets_sk]).expect("t1");
+        let snap = build_snapshot_metadata(1, FUTURE_UNIX, 1, &targets_bytes);
+        let snap_bytes = sign_metadata(snap, &[&fixture.snap_sk]).expect("s1");
+        let ts = build_timestamp_metadata(1, FUTURE_UNIX, 1, &snap_bytes);
+        let ts_bytes = sign_metadata(ts, &[&fixture.ts_sk]).expect("ts1");
+
+        let mut transport = MapTransport::new();
+        transport.insert("metadata/timestamp.json", ts_bytes);
+        transport.insert("metadata/1.snapshot.json", snap_bytes);
+        transport.insert("metadata/1.targets.json", targets_bytes);
+        transport.insert(
+            format!("targets/{sha}.{}", fixture.target_name),
+            fixture.bundle_bytes.clone(),
+        );
+
+        let mut client =
+            TufClient::from_bootstrap_root(fixture.root_bytes.clone(), &trust, None, false)
+                .expect("bootstrap");
+        client.refresh(&transport, NOW_UNIX).expect("refresh");
+
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let modules_dir = tmp.path().join("modules");
+        let staging_dir = tmp.path().join("staging");
+        let err = client
+            .fetch_and_install_target(
+                &fixture.target_name,
+                &transport,
+                &modules_dir,
+                &staging_dir,
+                &trust,
+                &BundleStreamLimits::default(),
+                NOW_UNIX,
+            )
+            .expect_err("custom descriptor mismatch must fail");
+        assert!(
+            matches!(err, TufError::BundleMetadataMismatch(_)),
+            "expected BundleMetadataMismatch for mismatched '{field_name}', got {err:?}"
+        );
+        assert!(
+            !modules_dir.exists(),
+            "modules_dir must remain untouched on '{field_name}' mismatch"
+        );
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn same_version_equivocation_rejected_for_timestamp_and_targets() {
+    let fixture = TestRepoFixture::build(true);
+    let trust = fixture.trust_store();
+    let t = fixture.to_map_transport();
+
+    let mut client =
+        TufClient::from_bootstrap_root(fixture.root_bytes.clone(), &trust, None, false)
+            .expect("bootstrap");
+    client.refresh(&t, NOW_UNIX).expect("initial refresh v1");
+
+    // 1. Timestamp same-version equivocation: v1 with different expires
+    let ts_v1_equiv = build_timestamp_metadata(1, FUTURE_UNIX + 60, 1, &fixture.snap_bytes);
+    let ts_v1_equiv_bytes = sign_metadata(ts_v1_equiv, &[&fixture.ts_sk]).expect("ts1 equiv");
+    let mut t_ts_equiv = fixture.to_map_transport();
+    t_ts_equiv.insert("metadata/timestamp.json", ts_v1_equiv_bytes);
+    assert!(
+        client.refresh(&t_ts_equiv, NOW_UNIX).is_err(),
+        "same-version timestamp equivocation must be rejected"
+    );
+
+    // 2. Targets same-version equivocation after timestamp/snapshot key rotation:
+    //    root v2 rotates timestamp & snapshot keys (resetting cached ts/snap),
+    //    while targets stays at v1 with modified content.
+    let new_ts_sk = key(120);
+    let new_snap_sk = key(121);
+    let root2 = build_root_metadata(
+        2,
+        FUTURE_UNIX,
+        true,
+        RoleKeys {
+            keys: &[&fixture.root_sk],
+            threshold: 1,
+        },
+        RoleKeys {
+            keys: &[&new_ts_sk],
+            threshold: 1,
+        },
+        RoleKeys {
+            keys: &[&new_snap_sk],
+            threshold: 1,
+        },
+        RoleKeys {
+            keys: &[&fixture.targets_sk],
+            threshold: 1,
+        },
+    )
+    .expect("root2");
+    let root2_bytes = sign_metadata(root2, &[&fixture.root_sk]).expect("sign root2");
+
+    // Different targets.json still claiming version 1 (empty targets map instead of 1 target)
+    let targets_v1_equiv = build_targets_metadata(1, FUTURE_UNIX, BTreeMap::new());
+    let targets_v1_equiv_bytes =
+        sign_metadata(targets_v1_equiv, &[&fixture.targets_sk]).expect("t1 equiv");
+    let snap_v1_new = build_snapshot_metadata(1, FUTURE_UNIX, 1, &targets_v1_equiv_bytes);
+    let snap_v1_new_bytes = sign_metadata(snap_v1_new, &[&new_snap_sk]).expect("s1 new");
+    let ts_v1_new = build_timestamp_metadata(1, FUTURE_UNIX, 1, &snap_v1_new_bytes);
+    let ts_v1_new_bytes = sign_metadata(ts_v1_new, &[&new_ts_sk]).expect("ts1 new");
+
+    let mut t_targets_equiv = MapTransport::new();
+    t_targets_equiv.insert("metadata/2.root.json", root2_bytes);
+    t_targets_equiv.insert("metadata/timestamp.json", ts_v1_new_bytes);
+    t_targets_equiv.insert("metadata/1.snapshot.json", snap_v1_new_bytes);
+    t_targets_equiv.insert("metadata/1.targets.json", targets_v1_equiv_bytes);
+
+    assert!(
+        client.refresh(&t_targets_equiv, NOW_UNIX).is_err(),
+        "same-version targets equivocation after ts/snap key rotation must be rejected"
+    );
+    // State must remain unchanged at root v1
+    assert_eq!(client.root().version, 1);
+    assert_eq!(client.targets().expect("targets").targets.len(), 1);
+}
+
+#[test]
+fn fetch_and_install_target_rejects_oversized_target_meta_before_transport_call() {
+    let fixture = TestRepoFixture::build(true);
+    let trust = fixture.trust_store();
+    let t = fixture.to_map_transport();
+
+    let mut client =
+        TufClient::from_bootstrap_root(fixture.root_bytes.clone(), &trust, None, false)
+            .expect("bootstrap");
+    client.refresh(&t, NOW_UNIX).expect("refresh");
+
+    let calls_before = t.call_count();
+    let tight_limits = BundleStreamLimits {
+        max_index_bytes: 64,
+        max_artifact_bytes: 64,
+        max_total_bytes: 64,
+        max_entries: 1,
+    };
+    let tmp = tempfile::TempDir::new().expect("tmp");
+    let modules_dir = tmp.path().join("modules");
+    let staging_dir = tmp.path().join("staging");
+    let err = client
+        .fetch_and_install_target(
+            &fixture.target_name,
+            &t,
+            &modules_dir,
+            &staging_dir,
+            &trust,
+            &tight_limits,
+            NOW_UNIX,
+        )
+        .expect_err("target_meta.length exceeding BundleStreamLimits must fail pre-transport");
+    assert!(
+        matches!(err, TufError::SizeLimitExceeded { .. }),
+        "expected SizeLimitExceeded, got {err:?}"
+    );
+    assert_eq!(
+        t.call_count(),
+        calls_before,
+        "transport must NOT be called when target_meta.length exceeds BundleStreamLimits"
+    );
+    assert!(!modules_dir.exists());
+    assert!(!staging_dir.exists());
 }

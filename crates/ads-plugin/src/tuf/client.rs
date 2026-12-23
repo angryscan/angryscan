@@ -11,9 +11,10 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::manifest::{PluginAbi, PluginKind};
 use crate::registry::{
-    BundleStreamLimits, InstalledBundle, RegistryIndex, RegistryTrustStore,
-    install_adsbundle_to_modules_dir_with_index_check, is_safe_single_segment,
+    BundleStreamLimits, InstalledBundle, MAX_REGISTRY_INDEX_BYTES, RegistryIndex,
+    RegistryTrustStore, install_adsbundle_to_modules_dir_with_index_check, is_safe_single_segment,
 };
 use crate::tuf::canonical::canonical_json_bytes;
 use crate::tuf::rfc3339::parse_rfc3339_utc;
@@ -249,20 +250,32 @@ impl TufClient {
         } else {
             self.timestamp.as_ref()
         };
+        let cached_ts_raw = if ts_or_snap_role_changed {
+            None
+        } else {
+            self.timestamp_raw.as_deref()
+        };
         let cached_snap = if ts_or_snap_role_changed {
             None
         } else {
             self.snapshot.as_ref()
         };
 
-        let (ts_meta, ts_raw) =
-            refresh_timestamp(&cur_root, cached_ts, cached_snap, transport, now_unix_secs)?;
+        let (ts_meta, ts_raw) = refresh_timestamp(
+            &cur_root,
+            cached_ts,
+            cached_ts_raw,
+            cached_snap,
+            transport,
+            now_unix_secs,
+        )?;
         let (snap_meta, snap_raw) =
             refresh_snapshot(&cur_root, &ts_meta, cached_snap, transport, now_unix_secs)?;
         let (targets_meta, targets_raw) = refresh_targets(
             &cur_root,
             &snap_meta,
             self.targets.as_ref(),
+            self.targets_raw.as_deref(),
             transport,
             now_unix_secs,
         )?;
@@ -293,6 +306,7 @@ impl TufClient {
 
     /// Streams, hashes, double-verifies (TUF target hash + `.adsbundle` `index.sig` + `custom`
     /// module descriptors), and installs `target_name` into `modules_dir`.
+    #[allow(clippy::too_many_arguments)]
     pub fn fetch_and_install_target(
         &self,
         target_name: &str,
@@ -301,17 +315,15 @@ impl TufClient {
         staging_dir: &Path,
         trust_store: &RegistryTrustStore,
         limits: &BundleStreamLimits,
+        now_unix_secs: u64,
     ) -> Result<InstalledBundle, TufError> {
         // Validate target name strictly BEFORE any transport or filesystem interaction.
         validate_target_name(target_name)?;
 
-        let targets = self
-            .targets
-            .as_ref()
-            .ok_or_else(|| TufError::InvalidMetadata {
-                role: String::from("targets"),
-                details: String::from("targets metadata has not been refreshed yet"),
-            })?;
+        // TUF §5.7 freeze protection: require all 4 roles to be present and unexpired at
+        // `now_unix_secs` before contacting the transport (important when restored from cache).
+        let targets = self.ensure_all_roles_unexpired(now_unix_secs)?;
+
         let target_meta = targets
             .targets
             .get(target_name)
@@ -326,10 +338,19 @@ impl TufClient {
             format!("targets/{target_name}")
         };
 
+        // Pre-transport upper bound check against BundleStreamLimits to avoid downloading
+        // arbitrarily large archives that would fail bundle streaming limits anyway.
+        let max_archive_bytes = max_bundle_archive_bytes(limits);
+        if target_meta.length > max_archive_bytes {
+            return Err(TufError::SizeLimitExceeded {
+                path: rel_path,
+                max_bytes: max_archive_bytes,
+            });
+        }
+
         std::fs::create_dir_all(staging_dir)?;
-        let temp_guard = TempFileGuard::create_in(staging_dir)?;
+        let (temp_guard, file) = TempFileGuard::create_in(staging_dir)?;
         let (written_bytes, actual_sha256) = {
-            let file = File::create(temp_guard.path())?;
             let mut hashing_writer = HashingWriter::new(file, target_meta.length);
             let reported = match transport.fetch_target_to_writer(
                 &rel_path,
@@ -390,6 +411,35 @@ impl TufClient {
         // TempFileGuard deletes the temporary .adsbundle file on drop.
         drop(temp_guard);
         Ok(installed)
+    }
+
+    fn ensure_all_roles_unexpired(&self, now_unix_secs: u64) -> Result<&TargetsMetadata, TufError> {
+        let timestamp = self
+            .timestamp
+            .as_ref()
+            .ok_or_else(|| TufError::InvalidMetadata {
+                role: String::from("timestamp"),
+                details: String::from("timestamp metadata has not been refreshed yet"),
+            })?;
+        let snapshot = self
+            .snapshot
+            .as_ref()
+            .ok_or_else(|| TufError::InvalidMetadata {
+                role: String::from("snapshot"),
+                details: String::from("snapshot metadata has not been refreshed yet"),
+            })?;
+        let targets = self
+            .targets
+            .as_ref()
+            .ok_or_else(|| TufError::InvalidMetadata {
+                role: String::from("targets"),
+                details: String::from("targets metadata has not been refreshed yet"),
+            })?;
+        check_not_expired("root", &self.root.expires, now_unix_secs)?;
+        check_not_expired("timestamp", &timestamp.expires, now_unix_secs)?;
+        check_not_expired("snapshot", &snapshot.expires, now_unix_secs)?;
+        check_not_expired("targets", &targets.expires, now_unix_secs)?;
+        Ok(targets)
     }
 }
 
@@ -602,6 +652,7 @@ fn refresh_root(
 fn refresh_timestamp(
     root: &RootMetadata,
     cached_ts: Option<&TimestampMetadata>,
+    cached_ts_raw: Option<&[u8]>,
     cached_snap: Option<&SnapshotMetadata>,
     transport: &dyn TufTransport,
     now_unix_secs: u64,
@@ -639,6 +690,21 @@ fn refresh_timestamp(
                 previous: prev_ts.version,
                 found: ts_meta.version,
             });
+        }
+        if ts_meta.version == prev_ts.version {
+            let canonical_differs = cached_ts_raw
+                .map(|raw| canonical_signed_from_raw(raw, "timestamp"))
+                .transpose()?
+                .is_some_and(|prev_canon| prev_canon != ts_env.canonical_signed);
+            if ts_meta != *prev_ts || canonical_differs {
+                return Err(TufError::InvalidMetadata {
+                    role: String::from("timestamp"),
+                    details: format!(
+                        "same-version equivocation detected for timestamp version {}: signed content differs from cached metadata",
+                        ts_meta.version
+                    ),
+                });
+            }
         }
         if let Some(prev_snap_ref) = prev_ts.meta.get("snapshot.json") {
             if ts_snap_file.version < prev_snap_ref.version {
@@ -787,6 +853,7 @@ fn refresh_targets(
     root: &RootMetadata,
     snap_meta: &SnapshotMetadata,
     cached_targets: Option<&TargetsMetadata>,
+    cached_targets_raw: Option<&[u8]>,
     transport: &dyn TufTransport,
     now_unix_secs: u64,
 ) -> Result<(TargetsMetadata, Vec<u8>), TufError> {
@@ -836,14 +903,29 @@ fn refresh_targets(
             ),
         });
     }
-    if let Some(prev_targets) = cached_targets
-        && targets_meta.version < prev_targets.version
-    {
-        return Err(TufError::RollbackDetected {
-            role: String::from("targets"),
-            previous: prev_targets.version,
-            found: targets_meta.version,
-        });
+    if let Some(prev_targets) = cached_targets {
+        if targets_meta.version < prev_targets.version {
+            return Err(TufError::RollbackDetected {
+                role: String::from("targets"),
+                previous: prev_targets.version,
+                found: targets_meta.version,
+            });
+        }
+        if targets_meta.version == prev_targets.version {
+            let canonical_differs = cached_targets_raw
+                .map(|raw| canonical_signed_from_raw(raw, "targets"))
+                .transpose()?
+                .is_some_and(|prev_canon| prev_canon != targets_env.canonical_signed);
+            if targets_meta != *prev_targets || canonical_differs {
+                return Err(TufError::InvalidMetadata {
+                    role: String::from("targets"),
+                    details: format!(
+                        "same-version equivocation detected for targets version {}: signed content differs from cached metadata",
+                        targets_meta.version
+                    ),
+                });
+            }
+        }
     }
     check_not_expired("targets", &targets_meta.expires, now_unix_secs)?;
     Ok((targets_meta, targets_raw))
@@ -1173,28 +1255,102 @@ fn verify_exact_length_and_sha256(
     Ok(())
 }
 
+fn canonical_signed_from_raw(bytes: &[u8], role: &str) -> Result<Vec<u8>, TufError> {
+    let raw_val: Value = serde_json::from_slice(bytes).map_err(|e| TufError::InvalidMetadata {
+        role: role.to_owned(),
+        details: format!("JSON parse error: {e}"),
+    })?;
+    let signed_val = raw_val
+        .as_object()
+        .and_then(|obj| obj.get("signed"))
+        .ok_or_else(|| TufError::InvalidMetadata {
+            role: role.to_owned(),
+            details: String::from("missing 'signed' field"),
+        })?;
+    canonical_json_bytes(signed_val)
+}
+
+fn max_bundle_archive_bytes(limits: &BundleStreamLimits) -> u64 {
+    // Upper bound for a valid `.adsbundle` tar archive:
+    // - cumulative artifact payload bytes (`max_total_bytes`)
+    // - `index.json` capped at `MAX_REGISTRY_INDEX_BYTES`
+    // - `index.sig` (64 bytes)
+    // - per-entry tar header + optional PAX/GNU extended header + 512B block padding
+    // - 1024-byte tar EOF trailer
+    const TAR_ENTRY_OVERHEAD_BYTES: u64 = 2048;
+    const TAR_EOF_BYTES: u64 = 1024;
+    const INDEX_SIG_BYTES: u64 = 64;
+
+    let max_index =
+        u64::try_from(limits.max_index_bytes.min(MAX_REGISTRY_INDEX_BYTES)).unwrap_or(u64::MAX);
+    let max_entries = u64::try_from(limits.max_entries).unwrap_or(u64::MAX);
+    let entry_overhead = max_entries.saturating_mul(TAR_ENTRY_OVERHEAD_BYTES);
+
+    limits
+        .max_total_bytes
+        .saturating_add(max_index)
+        .saturating_add(INDEX_SIG_BYTES)
+        .saturating_add(entry_overhead)
+        .saturating_add(TAR_EOF_BYTES)
+}
+
 fn verify_custom_matches_index(
     target_name: &str,
     custom: &TargetBundleCustom,
     index: &RegistryIndex,
 ) -> Result<(), TufError> {
-    let mut expected_triples: Vec<(&str, &semver::Version, &str)> = custom
+    type DescriptorTuple<'a> = (
+        &'a str,
+        &'a semver::Version,
+        &'a str,
+        PluginKind,
+        PluginAbi,
+        &'a semver::VersionReq,
+    );
+
+    let mut expected: Vec<DescriptorTuple<'_>> = custom
         .modules
         .iter()
-        .map(|m| (m.id.as_str(), &m.version, m.target_triple.as_str()))
+        .map(|m| {
+            (
+                m.id.as_str(),
+                &m.version,
+                m.target_triple.as_str(),
+                m.kind,
+                m.abi,
+                &m.requires_core,
+            )
+        })
         .collect();
-    expected_triples.sort_unstable();
+    expected.sort_unstable_by(|a, b| {
+        (a.0, a.1, a.2, a.3, a.4)
+            .cmp(&(b.0, b.1, b.2, b.3, b.4))
+            .then_with(|| a.5.to_string().cmp(&b.5.to_string()))
+    });
 
-    let mut actual_triples: Vec<(&str, &semver::Version, &str)> = index
+    let mut actual: Vec<DescriptorTuple<'_>> = index
         .modules
         .iter()
-        .map(|m| (m.id.as_str(), &m.version, m.target_triple.as_str()))
+        .map(|m| {
+            (
+                m.id.as_str(),
+                &m.version,
+                m.target_triple.as_str(),
+                m.kind,
+                m.abi,
+                &m.requires_core,
+            )
+        })
         .collect();
-    actual_triples.sort_unstable();
+    actual.sort_unstable_by(|a, b| {
+        (a.0, a.1, a.2, a.3, a.4)
+            .cmp(&(b.0, b.1, b.2, b.3, b.4))
+            .then_with(|| a.5.to_string().cmp(&b.5.to_string()))
+    });
 
-    if expected_triples != actual_triples {
+    if expected != actual {
         return Err(TufError::BundleMetadataMismatch(format!(
-            "target '{target_name}' targets.json custom modules {expected_triples:?} do not match verified bundle index.json modules {actual_triples:?}"
+            "target '{target_name}' targets.json custom modules {expected:?} do not match verified bundle index.json modules {actual:?}"
         )));
     }
     Ok(())
@@ -1251,7 +1407,7 @@ struct TempFileGuard {
 }
 
 impl TempFileGuard {
-    fn create_in(parent: &Path) -> io::Result<Self> {
+    fn create_in(parent: &Path) -> io::Result<(Self, File)> {
         let pid = std::process::id();
         loop {
             let seq = TARGET_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1261,7 +1417,7 @@ impl TempFileGuard {
                 .create_new(true)
                 .open(&candidate)
             {
-                Ok(_) => return Ok(Self { path: candidate }),
+                Ok(file) => return Ok((Self { path: candidate }, file)),
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(err) => return Err(err),
             }
