@@ -30,11 +30,15 @@ pub use mask::{
     MaskRequestOptions, MaskScanReport, MaskService, plan_batch_output_paths,
     resolve_single_out_path,
 };
+#[cfg(feature = "online-registry")]
+pub use plugins::HttpTufTransport;
 pub use plugins::{
     BundleInstallReport, BundleModuleSummary, BundleVerificationReport, CompositeCustomValidator,
     ConnectorFactory, ConnectorRegistry, InstalledPluginInfo, LoadedWorkspaceConnectors,
     LoadedWorkspaceEngines, OpenedConnection, PluginLoadWarning, PluginService, PluginTrustSummary,
-    autoload_workspace_connectors_keyless, autoload_workspace_engines_keyless, map_compile_warning,
+    TufMetadataStore, autoload_workspace_connectors_keyless, autoload_workspace_engines_keyless,
+    map_compile_warning, open_tuf_transport, parse_registry_file_url, resolve_registry_candidates,
+    try_registry_candidates,
 };
 pub use reveal::{RevealContextOptions, RevealContextService};
 pub use secrets::{

@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::path::{Component, Path};
 
 use ads_pack::parse_pubkey_hex;
+use ads_types::dsn_has_embedded_credentials;
 use serde::{Deserialize, Serialize};
 
 use crate::error::ConfigError;
@@ -200,6 +201,13 @@ fn validate_registry_url(
     }
 
     if let Some(rest) = raw.strip_prefix("https://") {
+        if dsn_has_embedded_credentials(raw) {
+            return Err(ConfigError::InvalidConfig {
+                reason: format!(
+                    "plugins/registry.toml {field} must not contain embedded credentials"
+                ),
+            });
+        }
         return validate_registry_http_url(rest, field);
     }
 
@@ -208,6 +216,13 @@ fn validate_registry_url(
             return Err(ConfigError::InvalidConfig {
                 reason: format!(
                     "plugins/registry.toml {field} uses insecure http:// while allow_insecure_http = false"
+                ),
+            });
+        }
+        if dsn_has_embedded_credentials(raw) {
+            return Err(ConfigError::InvalidConfig {
+                reason: format!(
+                    "plugins/registry.toml {field} must not contain embedded credentials"
                 ),
             });
         }
@@ -225,80 +240,113 @@ fn validate_registry_url(
     })
 }
 
-fn validate_registry_http_url(rest: &str, field: &str) -> Result<(), ConfigError> {
+fn is_valid_tcp_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && matches!(port.parse::<u16>(), Ok(1..=65535))
+}
+
+/// Validates an HTTP(S) URL authority (`host` or `host:port` or `[ipv6]:port`) after the scheme,
+/// rejecting whitespace, embedded `userinfo@` credentials, malformed IPv6 brackets, extra colons
+/// in non-IPv6 hosts, empty hosts, and ports outside `1..=65535`.
+pub fn validate_http_authority(rest: &str) -> Result<(), String> {
     if rest.chars().any(char::is_whitespace) {
-        return Err(ConfigError::InvalidConfig {
-            reason: format!("plugins/registry.toml {field} must not contain whitespace"),
-        });
+        return Err(String::from("must not contain whitespace"));
     }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let hostport = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
-    let host = if let Some(after_open) = hostport.strip_prefix('[') {
+    if authority.contains('@') {
+        return Err(String::from("must not contain embedded credentials"));
+    }
+    let host = if let Some(after_open) = authority.strip_prefix('[') {
         let Some((ipv6_host, after_close)) = after_open.split_once(']') else {
-            return Err(ConfigError::InvalidConfig {
-                reason: format!("plugins/registry.toml {field} has malformed IPv6 host"),
-            });
+            return Err(String::from("has malformed IPv6 host"));
         };
         if !after_close.is_empty() {
             let Some(port) = after_close.strip_prefix(':') else {
-                return Err(ConfigError::InvalidConfig {
-                    reason: format!("plugins/registry.toml {field} has malformed host authority"),
-                });
+                return Err(String::from("has malformed host authority"));
             };
-            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(ConfigError::InvalidConfig {
-                    reason: format!("plugins/registry.toml {field} has invalid port"),
-                });
+            if !is_valid_tcp_port(port) {
+                return Err(String::from("has invalid TCP port (expected 1..=65535)"));
             }
         }
         ipv6_host
-    } else if let Some((h, port)) = hostport.rsplit_once(':') {
-        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(ConfigError::InvalidConfig {
-                reason: format!("plugins/registry.toml {field} has invalid port"),
-            });
+    } else if let Some((h, port)) = authority.rsplit_once(':') {
+        if h.contains(':') {
+            return Err(String::from(
+                "has malformed host authority (unexpected ':')",
+            ));
+        }
+        if !is_valid_tcp_port(port) {
+            return Err(String::from("has invalid TCP port (expected 1..=65535)"));
         }
         h
     } else {
-        hostport
+        authority
     };
     if host.is_empty() {
-        return Err(ConfigError::InvalidConfig {
-            reason: format!("plugins/registry.toml {field} must include a non-empty host"),
-        });
+        return Err(String::from("must include a non-empty host"));
     }
     Ok(())
 }
 
-fn validate_registry_file_url(rest: &str, field: &str) -> Result<(), ConfigError> {
-    // Require absolute path: Unix `file:///abs/path` or Windows `file:///C:/...`.
-    if !rest.starts_with('/') {
+fn validate_registry_http_url(rest: &str, field: &str) -> Result<(), ConfigError> {
+    if rest.contains(['?', '#']) {
         return Err(ConfigError::InvalidConfig {
             reason: format!(
-                "plugins/registry.toml {field} file:// URL must use an absolute path (file:///...)"
+                "plugins/registry.toml {field} must not contain query '?' or fragment '#' components"
             ),
         });
+    }
+    validate_http_authority(rest).map_err(|reason| ConfigError::InvalidConfig {
+        reason: format!("plugins/registry.toml {field} {reason}"),
+    })
+}
+
+/// Validates and converts a strict `file://` registry URL to a local filesystem path string.
+///
+/// Requires an absolute path (`file:///abs/path` or Windows `file:///C:/...`) and rejects
+/// relative paths, `?` query / `#` fragment components, `..` traversal segments, NUL/control
+/// characters, and percent-encoded traversal or separator sequences.
+pub fn parse_registry_file_url_for(url: &str, windows_style: bool) -> Result<String, String> {
+    if url.is_empty() || url.trim().is_empty() || url != url.trim() {
+        return Err(String::from(
+            "file:// URL must be non-empty without surrounding whitespace",
+        ));
+    }
+    if url.contains('\0') || url.chars().any(char::is_control) {
+        return Err(String::from(
+            "file:// URL must not contain NUL or control characters",
+        ));
+    }
+    let Some(rest) = url.strip_prefix("file://") else {
+        return Err(String::from("URL must start with 'file://'"));
+    };
+    // Require absolute path: Unix `file:///abs/path` or Windows `file:///C:/...`.
+    if !rest.starts_with('/') {
+        return Err(String::from(
+            "file:// URL must use an absolute path (file:///...)",
+        ));
+    }
+    if rest.contains(['?', '#']) {
+        return Err(String::from(
+            "file:// URL must not contain query '?' or fragment '#' components",
+        ));
     }
     let lower = rest.to_ascii_lowercase();
     for forbidden in ["%2e%2e", "%2e.", ".%2e", "%2f", "%5c", "%00"] {
         if lower.contains(forbidden) {
-            return Err(ConfigError::InvalidConfig {
-                reason: format!(
-                    "plugins/registry.toml {field} file:// URL must not contain percent-encoded traversal, separator, or NUL sequences"
-                ),
-            });
+            return Err(String::from(
+                "file:// URL must not contain percent-encoded traversal, separator, or NUL sequences",
+            ));
         }
     }
-    let path_part = if rest.len() >= 3
-        && rest.as_bytes()[1].is_ascii_alphabetic()
-        && rest.as_bytes()[2] == b':'
-    {
+    let is_windows_drive =
+        rest.len() >= 3 && rest.as_bytes()[1].is_ascii_alphabetic() && rest.as_bytes()[2] == b':';
+    let path_part = if is_windows_drive {
         if rest.len() < 4 || !matches!(rest.as_bytes()[3], b'/' | b'\\') {
-            return Err(ConfigError::InvalidConfig {
-                reason: format!(
-                    "plugins/registry.toml {field} Windows file:// URL must include a path separator after the drive letter (e.g. file:///C:/...)"
-                ),
-            });
+            return Err(String::from(
+                "Windows file:// URL must include a path separator after the drive letter (e.g. file:///C:/...)",
+            ));
         }
         &rest[1..]
     } else {
@@ -306,24 +354,31 @@ fn validate_registry_file_url(rest: &str, field: &str) -> Result<(), ConfigError
     };
     for seg in path_part.split(['/', '\\']) {
         if seg == ".." {
-            return Err(ConfigError::InvalidConfig {
-                reason: format!(
-                    "plugins/registry.toml {field} file:// URL must not contain '..' segments"
-                ),
-            });
+            return Err(String::from("file:// URL must not contain '..' segments"));
         }
     }
     if Path::new(path_part)
         .components()
         .any(|c| matches!(c, Component::ParentDir))
     {
-        return Err(ConfigError::InvalidConfig {
-            reason: format!(
-                "plugins/registry.toml {field} file:// URL must not contain parent directory segments"
-            ),
-        });
+        return Err(String::from(
+            "file:// URL must not contain parent directory segments",
+        ));
     }
-    Ok(())
+    if is_windows_drive && windows_style {
+        Ok(path_part.replace('/', r"\"))
+    } else {
+        Ok(path_part.to_owned())
+    }
+}
+
+fn validate_registry_file_url(rest: &str, field: &str) -> Result<(), ConfigError> {
+    let full = format!("file://{rest}");
+    parse_registry_file_url_for(&full, false)
+        .map(|_| ())
+        .map_err(|reason| ConfigError::InvalidConfig {
+            reason: format!("plugins/registry.toml {field} {reason}"),
+        })
 }
 
 /// Validates a [`PluginTrustConfig`] (`schema_version == 1` and strict 64-hex Ed25519 public keys).

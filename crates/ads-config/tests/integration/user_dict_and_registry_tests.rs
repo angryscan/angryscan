@@ -25,6 +25,17 @@ fn workspace_paths_dictionaries_and_registry_layout() {
         data_dir.join("plugins").join("registry")
     );
     assert_eq!(
+        paths.plugins_registry_lock_file(),
+        data_dir
+            .join("plugins")
+            .join("registry")
+            .join(".registry.lock")
+    );
+    assert_eq!(
+        paths.plugins_registry_tuf_dir(),
+        data_dir.join("plugins").join("registry").join("tuf")
+    );
+    assert_eq!(
         paths.plugins_registry_config_path(),
         config_dir.join("plugins").join("registry.toml")
     );
@@ -123,6 +134,19 @@ fn plugin_registry_config_defaults_roundtrip_and_validation() {
         "https://#frag",
         "https://:8080",
         "https://user@",
+        "https://user:pass@example.com/repo",
+        "https://token@example.com/repo",
+        "https://example.com:0/repo",
+        "https://example.com:99999/repo",
+        "https://[::1]:0/repo",
+        "https://[::1]:99999/repo",
+        "https://a:b:8080/repo",
+        "https://example.com/repo?foo=bar",
+        "https://example.com/repo#frag",
+        "file:///opt/ads/..#x",
+        "file:///opt/ads/..?x",
+        "file:///opt/ads/repo?query=1",
+        "file:///opt/ads/repo#frag",
         "https://example.com /path",
     ] {
         let cfg = PluginRegistryConfig {
@@ -435,4 +459,71 @@ fn user_dictionary_file_loading_bom_crlf_comments_and_security_limits() {
         load_user_dictionary_entries("dictionaries/long_entry.txt", Some(&config_dir)).is_err(),
         "entry > 4096 bytes in dictionary file must be rejected"
     );
+}
+
+#[test]
+fn cleanup_orphaned_temp_files_cleans_registry_tuf_staging_and_preserves_lock_and_active_gen() {
+    use fs4::fs_std::FileExt;
+
+    let dir = TempDir::new().expect("tempdir");
+    let store = WorkspaceStore::portable(dir.path());
+    store.init_dirs().expect("init_dirs");
+
+    let reg_dir = store.paths().plugins_registry_dir();
+    let tuf_dir = store.paths().plugins_registry_tuf_dir();
+    let lock_path = store.paths().plugins_registry_lock_file();
+    let active_gen = tuf_dir.join("gen-0001");
+    let orphan_stage = tuf_dir.join("stage-9999");
+
+    fs::create_dir_all(&active_gen).expect("create active gen");
+    fs::create_dir_all(&orphan_stage).expect("create orphan stage");
+    fs::write(&lock_path, b"").expect("create lock file");
+    fs::write(reg_dir.join(".tmp1234"), b"orphan").expect("write reg tmp");
+    fs::write(tuf_dir.join(".tmp5678"), b"orphan").expect("write tuf tmp");
+    fs::write(
+        tuf_dir.join("current.json"),
+        br#"{"generation":"gen-0001"}"#,
+    )
+    .expect("write current.json");
+    fs::write(active_gen.join("root.json"), b"{}").expect("write root.json");
+    fs::write(orphan_stage.join("root.json"), b"{}").expect("write staged root.json");
+
+    // While another handle holds an exclusive lock on .registry.lock, cleanup must skip registry staging/tmps.
+    {
+        let lock_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .expect("open lock file");
+        FileExt::lock_exclusive(&lock_file).expect("acquire exclusive lock");
+
+        let skipped_report = store
+            .cleanup_orphaned_temp_files()
+            .expect("cleanup while locked");
+        assert_eq!(skipped_report.removed_temp_files, 0);
+        assert!(orphan_stage.is_dir(), "locked stage dir must be preserved");
+        assert!(reg_dir.join(".tmp1234").is_file());
+        assert!(tuf_dir.join(".tmp5678").is_file());
+
+        let _ = FileExt::unlock(&lock_file);
+    }
+
+    // Once unlocked, cleanup removes orphan .tmp* files and stage-* dir, preserving .registry.lock,
+    // current.json, and active gen-0001.
+    let report = store
+        .cleanup_orphaned_temp_files()
+        .expect("cleanup when unlocked");
+    assert_eq!(report.removed_temp_files, 3);
+    assert!(lock_path.is_file(), ".registry.lock must be preserved");
+    assert!(
+        tuf_dir.join("current.json").is_file(),
+        "current.json must be preserved"
+    );
+    assert!(
+        active_gen.join("root.json").is_file(),
+        "active generation must be preserved"
+    );
+    assert!(!reg_dir.join(".tmp1234").exists());
+    assert!(!tuf_dir.join(".tmp5678").exists());
+    assert!(!orphan_stage.exists());
 }

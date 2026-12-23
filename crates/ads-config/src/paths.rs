@@ -332,6 +332,18 @@ impl WorkspacePaths {
         self.data_dir().join("plugins").join("registry")
     }
 
+    /// Path to `plugins/registry/.registry.lock` cross-process lock file.
+    #[must_use]
+    pub fn plugins_registry_lock_file(&self) -> PathBuf {
+        self.plugins_registry_dir().join(".registry.lock")
+    }
+
+    /// Path to `plugins/registry/tuf/` TUF metadata generations directory.
+    #[must_use]
+    pub fn plugins_registry_tuf_dir(&self) -> PathBuf {
+        self.plugins_registry_dir().join("tuf")
+    }
+
     /// Path to `plugins/registry.toml`.
     #[must_use]
     pub fn plugins_registry_config_path(&self) -> PathBuf {

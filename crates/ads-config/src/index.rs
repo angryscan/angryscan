@@ -205,6 +205,16 @@ impl FileLockGuard {
     fn acquire_exclusive_restricted(lock_path: &Path) -> Result<Self, ConfigError> {
         Self::acquire_exclusive_with_mode(lock_path, true)
     }
+
+    fn try_acquire_exclusive(lock_path: &Path) -> Result<Option<Self>, ConfigError> {
+        let file = Self::open_lock_file_with_mode(lock_path, false)?;
+        match FileExt::try_lock_exclusive(&file) {
+            Ok(true) => Ok(Some(Self { file })),
+            Ok(false) => Ok(None),
+            Err(err) if err.kind() == ErrorKind::WouldBlock => Ok(None),
+            Err(err) => Err(ConfigError::io(lock_path, err)),
+        }
+    }
 }
 
 impl Drop for FileLockGuard {
@@ -312,6 +322,19 @@ pub(crate) fn cleanup_orphaned_temp_files(
         let _exclusive =
             FileLockGuard::acquire_exclusive_restricted(&paths.secret_vault_lock_file())?;
         report.removed_temp_files += remove_temp_files_in_dir(&secrets_dir)?;
+    }
+
+    let registry_dir = paths.plugins_registry_dir();
+    if is_real_dir(&registry_dir)
+        && let Some(_exclusive) =
+            FileLockGuard::try_acquire_exclusive(&paths.plugins_registry_lock_file())?
+    {
+        report.removed_temp_files += remove_temp_files_in_dir(&registry_dir)?;
+        let tuf_dir = paths.plugins_registry_tuf_dir();
+        if is_real_dir(&tuf_dir) {
+            report.removed_temp_files += remove_temp_files_in_dir(&tuf_dir)?;
+            report.removed_temp_files += cleanup_tuf_stage_dirs(&tuf_dir)?;
+        }
     }
 
     let scans_dir = paths.scans_dir();
@@ -471,10 +494,42 @@ fn is_hidden_entry(name: &std::ffi::OsStr) -> bool {
     name.to_str().is_some_and(|s| s.starts_with('.'))
 }
 
+fn cleanup_tuf_stage_dirs(tuf_dir: &Path) -> Result<usize, ConfigError> {
+    if !is_real_dir(tuf_dir) {
+        return Ok(0);
+    }
+    let entries = match fs::read_dir(tuf_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(ConfigError::io(tuf_dir, err)),
+    };
+    let mut removed = 0usize;
+    for entry in entries {
+        let entry = entry.map_err(|err| ConfigError::io(tuf_dir, err))?;
+        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !name.starts_with("stage-") {
+            continue;
+        }
+        let stage_dir = entry.path();
+        match fs::remove_dir_all(&stage_dir) {
+            Ok(()) => removed += 1,
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(ConfigError::io(&stage_dir, err)),
+        }
+    }
+    Ok(removed)
+}
+
 fn is_orphan_temp_filename(name: &str) -> bool {
     name != ".index.lock"
         && name != ".wal.lock"
         && name != ".vault.lock"
+        && name != ".registry.lock"
         && name != "vault.enc"
         && (name.starts_with(".tmp")
             || Path::new(name)

@@ -4,7 +4,9 @@
 
 mod autoload;
 mod connectors;
+mod registry_store;
 mod service;
+mod tuf_transport;
 
 use std::fmt;
 use std::fs::{self, File};
@@ -38,7 +40,17 @@ pub use autoload::{
     load_verified_engine_from_lazy,
 };
 pub use connectors::{ConnectorFactory, ConnectorRegistry, OpenedConnection};
+pub use registry_store::TufMetadataStore;
 pub use service::PluginService;
+#[cfg(feature = "online-registry")]
+pub use tuf_transport::{
+    DEFAULT_HTTP_CONNECT_TIMEOUT, DEFAULT_HTTP_MAX_REDIRECTS, DEFAULT_HTTP_READ_TIMEOUT,
+    HttpTufTransport,
+};
+pub use tuf_transport::{
+    open_tuf_transport, parse_registry_file_url, resolve_registry_candidates,
+    try_registry_candidates,
+};
 
 pub(crate) const WASM_TARGET_TRIPLE: &str = "wasm32-wasip2";
 pub(crate) const MAX_PLUGIN_META_BYTES: usize = 1024 * 1024;
